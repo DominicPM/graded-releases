@@ -1,0 +1,159 @@
+/// The elimination stack of the CDCL engine and the reconstruction of
+/// models.
+///
+/// Bounded variable elimination and equivalent-literal substitution remove
+/// variables from the formula together with the clauses that mention them.
+/// A model of the remaining clauses still extends to a model of the
+/// removed ones, by the method of Järvisalo, Heule and Biere (2012): each
+/// removed clause is [pushed][`push`] with a witness, one of its literals,
+/// and the blocks are then visited from the last pushed to the first,
+/// making the witness true whenever its clause is false ([`extend`]). A
+/// variable eliminated by resolution pushes every clause on it, each with
+/// its own literal of that variable as witness; a literal substituted by
+/// its representative pushes the two binary clauses of their equivalence.
+/// Both removals keep the condition that makes the visit correct: a block's
+/// clause mentions only variables that remain or are removed later, so no
+/// later block mentions the variable of an earlier witness.
+///
+/// The removed clauses are weakened, not deleted: each block keeps the LRAT
+/// identifier of its clause, which stays in the proof, so incremental
+/// solving can return a clause to the formula without a proof step when a
+/// new clause, assumption or observation mentions a removed variable
+/// ([`restore`]). Restoring visits the blocks in push order: a block whose
+/// witness variable is tainted is restored and taints the variables of its
+/// clause, and since those are removed later, if at all, their blocks come
+/// later in the same visit.
+///
+/// The stack is three vectors of naturals: the literal codes of all blocks,
+/// the position where each block starts and the identifier of each block's
+/// clause. Models are values arrays indexed by literal codes, as the engine
+/// keeps them (`Logic.Propositional.SAT.CDCL.Literal`). Extension visits
+/// every stored literal once.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Reconstruct where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Literal
+
+section The stack
+
+/// The removed clauses, in blocks pushed in order of removal.
+structure extension = Extension
+  /// The literal codes of the blocks in push order; each block is its
+  /// witness followed by the other literals of its clause.
+  literals : Vector.vector ℕ,
+  /// The position in `literals` at which each block starts.
+  starts : Vector.vector ℕ,
+  /// The LRAT identifier of each block's clause.
+  identifiers : Vector.vector ℕ
+
+/// The stack without blocks.
+def empty : extension where
+  empty = Extension Vector.empty Vector.empty Vector.empty
+
+/// The number of blocks.
+def blocks : extension → ℕ where
+  blocks e = Vector.size (starts e)
+
+/// Push the clause with the given literal codes and identifier, with a
+/// witness among its literals; the witness is stored first.
+fun push : extension → ℕ → list ℕ → ℕ → extension where
+  push (Extension stored begins names) witness clause identifier =
+    (let start = Vector.size stored in
+     Extension (Vector.push_list (Vector.push stored witness) (filter (λl. notb (l == witness)) clause))
+       (Vector.push begins start) (Vector.push names identifier))
+
+/// The entry at an index of a vector of naturals, zero beyond its size.
+def entry : Vector.vector ℕ → ℕ → ℕ where
+  entry v i = default 0 (Vector.get v i)
+
+/// The positions of block `b`: where it starts and where the next block,
+/// or the stack, ends.
+def bounds : extension → ℕ → ℕ × ℕ where
+  bounds e b =
+    (entry (starts e) b,
+     (if Suc b == blocks e then Vector.size (literals e) else entry (starts e) (Suc b)))
+
+section Extending models
+
+/// The value of a literal code; a code beyond the array is unassigned.
+def value_at : Array.array truth → ℕ → truth where
+  value_at values l = default Unassigned (Array.get values l)
+
+/// Make a literal true and its complement false.
+def satisfy : Array.array truth → ℕ → Array.array truth where
+  satisfy values l = Array.set (Array.set values l Holds) (complement l) Fails
+
+/// Make every unassigned variable among the `count` variables from `v`
+/// false.
+fun default_false : ℕ → ℕ → Array.array truth → Array.array truth where
+  default_false Zero v values = values |
+  default_false (Suc count) v values =
+    default_false count (Suc v)
+      (if value_at values (positive v) == Unassigned then satisfy values (negative v) else values)
+
+/// Whether one of the `count` literals stored from position `i` holds.
+fun satisfied_from : ℕ → Array.array truth → Vector.vector ℕ → ℕ → bool where
+  satisfied_from Zero values stored i = False |
+  satisfied_from (Suc count) values stored i =
+    (value_at values (entry stored i) == Holds || satisfied_from count values stored (Suc i))
+
+/// Visit the blocks below `b` from the last to the first, making the
+/// witness of each false clause true.
+fun extend_below : ℕ → extension → Array.array truth → Array.array truth where
+  extend_below Zero e values = values |
+  extend_below (Suc b) e values =
+    (let (start, finish) = bounds e b in
+     extend_below b e
+       (if satisfied_from (finish - start) values (literals e) start then values
+        else satisfy values (entry (literals e) start)))
+
+/// Extend an assignment of the `variables` variables that satisfies the
+/// remaining clauses to one that also satisfies every removed clause; the
+/// removed variables, still unassigned, are first read as false.
+def extend : extension → ℕ → Array.array truth → Array.array truth where
+  extend e variables values = extend_below (blocks e) e (default_false variables 0 values)
+
+section Restoring removed clauses
+
+/// The `count` literal codes stored from position `i`, in order.
+fun block_literals : ℕ → Vector.vector ℕ → ℕ → list ℕ where
+  block_literals Zero stored i = [] |
+  block_literals (Suc count) stored i = entry stored i # block_literals count stored (Suc i)
+
+/// Taint the variables of the given literal codes.
+fun taint : list ℕ → Array.array bool → Array.array bool where
+  taint [] tainted = tainted |
+  taint (l # rest) tainted = taint rest (Array.set tainted (variable l) True)
+
+/// Visit `count` blocks from block `b` in push order. A block whose witness
+/// variable is tainted is restored: its clause and identifier join the
+/// restored list, most recent first, and its variables are tainted. Every
+/// other block is pushed onto `kept`.
+fun restore_from : ℕ → extension → ℕ → extension → Array.array bool → list (list ℕ × ℕ) →
+    extension × Array.array bool × list (list ℕ × ℕ) where
+  restore_from Zero e b kept tainted restored = (kept, tainted, restored) |
+  restore_from (Suc count) e b kept tainted restored =
+    (let (start, finish) = bounds e b in
+     let clause = block_literals (finish - start) (literals e) start in
+     let witness = entry (literals e) start in
+     let identifier = entry (identifiers e) b in
+     if default False (Array.get tainted (variable witness)) then
+       restore_from count e (Suc b) kept (taint clause tainted) ((clause, identifier) # restored)
+     else restore_from count e (Suc b) (push kept witness clause identifier) tainted restored)
+
+/// Restore every block whose witness variable is tainted, directly or
+/// through an earlier restored clause. The result is the stack of the
+/// remaining blocks, the tainted variables, which include every variable
+/// to make active again, and the restored clauses with their identifiers,
+/// most recently pushed first.
+def restore : extension → Array.array bool → extension × Array.array bool × list (list ℕ × ℕ) where
+  restore e tainted = restore_from (blocks e) e 0 empty tainted []

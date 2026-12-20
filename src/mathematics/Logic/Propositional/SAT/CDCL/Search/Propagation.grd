@@ -1,0 +1,1033 @@
+/// A successful propagation leaves no conflicting clause in the
+/// arena. To repeat this argument during search, each step must keep
+/// the watch lists complete and preserve a true literal for every
+/// clause whose watches both failed in a processed prefix.
+theory Logic.Propositional.SAT.CDCL.Search.Propagation where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Vector.Pool.Accounting
+open import Data.Vector.Pool.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Decide.Completeness
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+open import Logic.Propositional.SAT.CDCL.Decide.Lucky
+import Logic.Propositional.SAT.CDCL.Incremental.Assumptions as Assumptions
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Interval
+open import Logic.Propositional.SAT.CDCL.Proof.Load.Problem
+open import Logic.Propositional.SAT.CDCL.Proof.Root
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Discard
+open import Logic.Propositional.SAT.CDCL.Propagate.Prefixes
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Saturation
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.Search.Accounting
+import Logic.Propositional.SAT.CDCL.Search.Basic as Run
+open import Logic.Propositional.SAT.CDCL.Search.Bounds
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Eager
+open import Logic.Propositional.SAT.CDCL.Search.Explanations
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Loop
+open import Logic.Propositional.SAT.CDCL.Search.Lucky
+open import Logic.Propositional.SAT.CDCL.Search.Reasons
+open import Logic.Propositional.SAT.CDCL.Search.Strengthening
+open import Logic.Propositional.SAT.CDCL.Search.Support
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.Watch.Coverage
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+section Watch lists and propagated prefixes
+
+/// Every watch occurs in its list. If a processed prefix falsifies
+/// both watches of a clause, a literal of the clause holds on the
+/// trail. The same property holds at every saved decision boundary.
+def propagation_ready : solver τ γ → prop where
+  propagation_ready s =
+    watches_complete (arena s) (watches s) ∧ prefixes_supported s (propagated s)
+
+/// Propagation retains the earlier boundaries even when interrupted
+/// by a conflict. If it finishes, no live clause is false.
+theorem propagation_scan:
+  assumes ready: search_invariant s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and result: propagate s 0 = (u, c)
+    shows watches_complete (arena u) (watches u) ∧ supported_levels u ∧
+      (c = 0 ⇒ propagation_ready u ∧ propagated u = assigned u ∧
+        ∀r. ¬conflicting (values u) (arena u) r)
+proof -
+  have kept: trail_invariant s
+      and formed: watches_formed (arena s) (watches s)
+      and laid: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and fits: saved_fits (arena s) (variables s) (saved s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have exact: live_exact (watches s)
+      and room: 4 ⋅ variables s ≤ count (watches s)
+    using bounds
+    by (simp add: scan_bounds.def watch_counts.def)
+  have complete: watches_complete (arena s) (watches s)
+      and previous: prefixes_supported s (propagated s)
+    using before
+    by (simp add: propagation_ready.def)
+  show ?thesis
+    using propagate_complete[OF kept formed laid fit fits exact room complete previous result]
+      scan_bounds_propagate[OF ready bounds result]
+    by (auto simp: propagation_ready.def)
+qed
+
+section Loading the clauses
+
+/// Placing a unit or an empty clause does not touch the watches.
+/// A longer clause connects both watches when it is stored.
+lemma watches_complete_place:
+  assumes laid: Layout.well_formed (arena s)
+      and formed: watches_formed (arena s) (watches s)
+      and room: 4 ⋅ n ≤ count (watches s)
+      and complete: watches_complete (arena s) (watches s)
+      and fit: clauses_fit (arena (place s i ls)) n
+    shows watches_complete (arena (place s i ls)) (watches (place s i ls))
+proof (cases ls)
+  case Nil
+  then show ?thesis
+    using complete
+    by (simp add: place.def)
+next
+  case (Cons l rest)
+  note shape = Cons
+  show ?thesis
+  proof (cases rest)
+    case Nil
+    show ?thesis
+      using complete shape Nil
+      by (simp add: place.def let_in.def assign.def assign_at.def)
+  next
+    case (Cons k more)
+    obtain u r where stored: store s i False 0 ls = (u, r)
+      by (cases (store s i False 0 ls)) auto
+    have same: place s i ls = u
+      using shape Cons stored
+      by (simp add: place.def)
+    have fits: clauses_fit (arena u) n
+      using fit same
+      by simp
+    show ?thesis
+      using watches_complete_store[OF laid formed room complete stored fits] same
+      by simp
+  qed
+qed
+
+/// Simplification changes only the proof log and the temporary
+/// marks before placing a clause.
+lemma watches_complete_load_clause:
+  assumes invariant: load_invariant n s
+      and counts: watch_counts s
+      and complete: watches_complete (arena s) (watches s)
+      and codes: ∀x. x ∈ ls ⇒ x < variables s + variables s
+    shows watches_complete (arena (load_clause s i ls)) (watches (load_clause s i ls))
+proof -
+  let ?u = load_clause s i ls
+  obtain ms retained hints changed satisfied
+    where normalised: normalise ls (values s) (units s) (marks s) [] [] False False =
+        (ms, retained, hints, changed, satisfied)
+    by (cases (normalise ls (values s) (units s) (marks s) [] [] False False)) auto
+  show ?thesis
+  proof (cases (inconsistent s = True ∨ satisfied = True ∨ retained = []))
+    case True
+    show ?thesis
+      using complete normalised True
+      by (auto simp: load_clause.def let_in.def)
+  next
+    case False
+    have open_problem: inconsistent s = False
+        and active: satisfied = False
+        and present: retained ≠ []
+      using False
+      by auto
+    obtain t j where placed: ?u = place t j retained
+                 and same: arena t = arena s ∧ watches t = watches s
+      using open_problem active present normalised
+      by (cases retained; cases changed; auto simp: load_clause.def let_in.def)
+    have laid: Layout.well_formed (arena t)
+        and formed: watches_formed (arena t) (watches t)
+        and room: 4 ⋅ variables s ≤ count (watches t)
+        and lists: watches_complete (arena t) (watches t)
+      using same invariant counts complete
+      by (auto simp: load_invariant.def search_invariant.def idle_invariant.def
+        engine_invariant.def watch_counts.def)
+    have fit: clauses_fit (arena (place t j retained)) (variables s)
+      using load_clause_invariant[OF invariant codes, of i] placed
+      by (auto simp: load_invariant.def search_invariant.def idle_invariant.def engine_invariant.def)
+    show ?thesis
+      using placed watches_complete_place[OF laid formed room lists fit]
+      by simp
+  qed
+qed
+
+/// Each input clause leaves the lists ready for the next one.
+lemma watches_complete_inputs:
+  assumes invariant: load_invariant n s
+      and counts: watch_counts s
+      and complete: watches_complete (arena s) (watches s)
+      and fits: ∀c x. c ∈ cs ⇒ x ∈ c ⇒ x < variables s + variables s
+    shows load_invariant n (add_inputs s i cs) ∧
+      watches_complete (arena (add_inputs s i cs)) (watches (add_inputs s i cs))
+using invariant counts complete fits
+proof (induct cs arbitrary: s i)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons c rest t j)
+  let ?u = load_clause t j c
+  have initial: load_invariant n t
+      and counted: watch_counts t
+      and lists: watches_complete (arena t) (watches t)
+      and first: ∀x. x ∈ c ⇒ x < variables t + variables t
+      and tail: ∀d x. d ∈ rest ⇒ x ∈ d ⇒ x < variables ?u + variables ?u
+    using Cons.prems
+    by auto
+  have valid: load_invariant n ?u
+    using load_clause_invariant[OF initial first, of j]
+    by simp
+  have size: watch_counts ?u
+    by (rule load_clause_watch_counts[OF counted])
+  have covered: watches_complete (arena ?u) (watches ?u)
+    by (rule watches_complete_load_clause[OF initial counted lists first])
+  show ?case
+    using Cons.IH[OF valid size covered tail, where i = Suc j]
+    by simp
+qed
+
+/// A theory lemma obtains a fresh identifier and then goes through
+/// the same loader as an input clause.
+lemma watches_complete_lemma:
+  assumes invariant: load_invariant n s
+      and counts: watch_counts s
+      and complete: watches_complete (arena s) (watches s)
+      and fits: ∀x. x ∈ ls ⇒ x < variables s + variables s
+    shows load_invariant n (add_lemma s ls g) ∧
+      watches_complete (arena (add_lemma s ls g)) (watches (add_lemma s ls g))
+proof (cases (inconsistent s))
+  case True
+  show ?thesis
+    using True invariant complete
+    by (simp add: add_lemma.def)
+next
+  case False
+  let ?j = next_id s
+  let ?t = with_next_id (Suc ?j) (with_log (Proof.add_lemma (log s) ?j ls g) s)
+  have named: add_lemma s ls g = load_clause ?t ?j ls
+    using False
+    by (simp add: add_lemma.def let_in.def)
+  have ready: search_invariant s
+    using invariant
+    by (simp add: load_invariant.def)
+  have same: keeps_engine ?t s
+    by (simp add: keeps_engine.def)
+  have room: Array.length (marks ?t) = Array.length (marks s)
+      and untouched: touched ?t = touched s
+    by simp
+  have valid: search_invariant ?t
+    by (rule keeps_engine_search[OF same room untouched ready])
+  have initial: load_invariant n ?t
+    using invariant valid
+    by (simp add: load_invariant.def marks_clear.def all_active.def value.def reason_of.def)
+  have size: watch_counts ?t
+      and lists: watches_complete (arena ?t) (watches ?t)
+      and codes: ∀x. x ∈ ls ⇒ x < variables ?t + variables ?t
+    using counts complete fits
+    by simp
+  show ?thesis
+    using named load_clause_invariant[OF initial codes, of ?j]
+      watches_complete_load_clause[OF initial size lists codes, of ?j]
+    by simp
+qed
+
+/// Loading any list of bounded theory lemmas keeps both watches
+/// available for every live clause.
+lemma watches_complete_lemmas:
+  assumes invariant: load_invariant n s
+      and counts: watch_counts s
+      and complete: watches_complete (arena s) (watches s)
+      and fits: ∀ls g x. (ls, g) ∈ extra ⇒ x ∈ ls ⇒ x < variables s + variables s
+    shows watches_complete (arena (add_lemmas s extra)) (watches (add_lemmas s extra))
+using invariant counts complete fits
+proof (induct extra arbitrary: s)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons item rest t)
+  obtain ls g where pair: item = (ls, g)
+    by (cases item) auto
+  let ?u = add_lemma t ls g
+  have initial: load_invariant n t
+      and counted: watch_counts t
+      and lists: watches_complete (arena t) (watches t)
+      and first: ∀x. x ∈ ls ⇒ x < variables t + variables t
+      and tail: ∀ys h x. (ys, h) ∈ rest ⇒ x ∈ ys ⇒ x < variables ?u + variables ?u
+    using Cons.prems pair
+    by auto
+  have valid: load_invariant n ?u
+      and covered: watches_complete (arena ?u) (watches ?u)
+    using watches_complete_lemma[OF initial counted lists first, where g = g]
+    by auto
+  have size: watch_counts ?u
+    by (rule add_lemma_watch_counts[OF counted])
+  show ?case
+    using Cons.IH[OF valid size covered tail] pair
+    by simp
+qed
+
+/// All initial watches are present. The propagation cursor starts
+/// at zero even if the loader has already assigned root units.
+theorem propagation_load:
+    fixes t : τ
+      and extra : list (list ℕ × γ)
+  assumes formed: well_formed p
+      and fitting: ∀ls g x. (ls, g) ∈ extra ⇒ x ∈ ls ⇒ x < variable_count p + variable_count p
+    shows propagation_ready (load o t p extra)
+proof -
+  let ?n = variable_count p
+  let ?cs = clause_list p
+  let ?s = (initial o ?n (length ?cs) t : solver τ γ)
+  let ?u = add_inputs ?s 0 (codes ?cs)
+  let ?w = load o t p extra
+  have frame: level ?s = 0 ∧ marks_clear ?s ∧ all_active ?s ∧ variables ?s = ?n ∧
+      (∀k. value ?s k = Unassigned) ∧ Layout.references (arena ?s) = []
+    by (rule initial_frame)
+  have invariant: load_invariant ?n ?s
+    using initial_search[of o ?n (length ?cs) t] frame
+    by (simp add: load_invariant.def)
+  have counts: watch_counts ?s
+    by (rule initial_watch_counts)
+  have empty: watches_complete (arena ?s) (watches ?s)
+    using frame
+    by (simp add: watches_complete.def long_watch.def)
+  have bounds: ∀d. d ∈ ?cs ⇒ ∀l. l ∈ d ⇒ literal_index l < ?n
+    using formed
+    by (simp add: well_formed.def bounded_variables.def all_member)
+  have fits: ∀d x. d ∈ codes ?cs ⇒ x ∈ d ⇒ x < variables ?s + variables ?s
+    using bounds frame literal_code_below[where n = ?n]
+    by (auto simp: codes.def)
+  have inputs: load_invariant ?n ?u ∧ watches_complete (arena ?u) (watches ?u)
+    by (rule watches_complete_inputs[OF invariant counts empty fits])
+  have valid: load_invariant ?n ?u
+      and covered: watches_complete (arena ?u) (watches ?u)
+    using inputs
+    by auto
+  have size: watch_counts ?u
+    by (rule add_inputs_watch_counts[OF counts])
+  have extras: ∀ls g x. (ls, g) ∈ extra ⇒ x ∈ ls ⇒ x < variables ?u + variables ?u
+    using frame fitting
+    by simp
+  have complete: watches_complete (arena ?w) (watches ?w)
+    by (simp only: load.def let_in.def; rule watches_complete_lemmas[OF valid size covered extras])
+  have root: level ?w = 0
+      and fit: clauses_fit (arena ?w) (variables ?w)
+    using load_invariants[OF formed fitting, where t = t and o = o]
+    by (auto simp: load_invariant.def search_invariant.def idle_invariant.def engine_invariant.def)
+  have start: propagated ?w = 0
+    using scan_bounds_load[of o t p extra]
+    by simp
+  show ?thesis
+    using start root complete supported_zero[OF fit, where q = assigned ?w]
+    by (simp add: propagation_ready.def prefixes_supported.def supported_levels.def)
+qed
+
+section Deleting subsumed clauses
+
+/// Each candidate for deletion is a clause of the arena. Removing
+/// its watches cannot invalidate another clause's witnesses.
+lemma propagation_candidates:
+  assumes invariant: engine_invariant s
+      and listed: ∀d. d ∈ ds ⇒ d ∈ Layout.references (arena s)
+      and before: propagation_ready s
+    shows propagation_ready (subsume_candidates ds r n s)
+using invariant listed before
+proof (induct ds arbitrary: s)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons d rest t)
+  let ?hit = subsumed (values t) (reasons t) (arena t) (marks t) r n d
+  let ?u = if ?hit then discard t d else t
+  have valid: engine_invariant t
+      and member: d ∈ Layout.references (arena t)
+      and earlier: ∀e. e ∈ rest ⇒ e ∈ Layout.references (arena t)
+      and prior: propagation_ready t
+    using Cons.prems
+    by auto
+  have single: ∀e. e ∈ [d] ⇒ e ∈ Layout.references (arena t)
+    using member
+    by simp
+  have next_state: engine_invariant ?u
+      and refs: Layout.references (arena ?u) = Layout.references (arena t)
+    using subsume_candidates_invariants[OF valid single, where r = r and n = n]
+    by simp
+  have remaining: ∀e. e ∈ rest ⇒ e ∈ Layout.references (arena ?u)
+    using earlier refs
+    by simp
+  have after: propagation_ready ?u
+  proof (cases ?hit)
+    case False
+    show ?thesis
+      using False prior
+      by simp
+  next
+    case True
+    have laid: Layout.well_formed (arena t)
+        and formed: watches_formed (arena t) (watches t)
+        and previous: prefixes_supported t (propagated t)
+        and complete: watches_complete (arena t) (watches t)
+      using valid prior
+      by (auto simp: engine_invariant.def propagation_ready.def)
+    show ?thesis
+      using True discard_support[OF laid formed member previous complete]
+      by (simp add: propagation_ready.def)
+  qed
+  show ?case
+    using Cons.IH[OF next_state remaining after]
+    by simp
+qed
+
+/// Temporary marks change neither the watches nor the trail.
+lemma propagation_marks [simp]:
+  shows propagation_ready (with_marks ms s) = propagation_ready s
+by (simp add: propagation_ready.def prefixes_supported.def supported_levels.def
+  supported.def false_before.def level_start.def trail_at.def)
+
+/// Recording a newly learned clause in the ring has no effect on
+/// propagation.
+lemma propagation_recent [simp]:
+  shows propagation_ready (with_recent rs s) = propagation_ready s
+by (simp add: propagation_ready.def prefixes_supported.def supported_levels.def
+  supported.def false_before.def level_start.def trail_at.def)
+
+/// Eager subsumption checks only references from the ring of
+/// recently learned clauses.
+theorem propagation_subsume:
+  assumes ready: search_invariant s
+      and before: propagation_ready s
+    shows propagation_ready (subsume_learned s)
+proof -
+  have valid: engine_invariant s
+      and ring: ∀d. d ∈ ring_references (recent s) ⇒ d ∈ Layout.references (arena s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def)
+  have deleted: propagation_ready (subsume_recent s r (ring_references (recent s))) for r
+  proof -
+    let ?ls = Arena.literals (arena s) r
+    let ?t = with_marks (mark_literals ?ls (marks s)) s
+    have same: keeps_engine ?t s
+      by (simp add: keeps_engine.def)
+    have invariant: engine_invariant ?t
+      by (rule keeps_engine_invariants[OF same valid])
+    have listed: ∀d. d ∈ ring_references (recent s) ⇒ d ∈ Layout.references (arena ?t)
+        and marked: propagation_ready ?t
+      using ring before
+      by simp
+    show ?thesis
+      using propagation_candidates[OF invariant listed marked, where r = r and n = length ?ls]
+      by (simp add: subsume_recent.def)
+  qed
+  show ?thesis
+    using deleted before
+    by (simp add: subsume_learned.def let_in.def if_distrib[of propagation_ready])
+qed
+
+/// A continuing resolution step learns a clause above the root
+/// and may then delete subsumed clauses.
+theorem propagation_resolve:
+  assumes ready: search_invariant s
+      and explained: boolean_reasons s
+      and bounds: scan_bounds s
+      and previous: supported_levels s
+      and complete: watches_complete (arena s) (watches s)
+      and clear: marks_clear s
+      and conflict: conflicting (values s) (arena s) c
+      and result: Run.resolve (λt v. t) s c = Run.Next u
+    shows propagation_ready u
+proof -
+  obtain w where above: 0 < conflict_level s c
+             and learned: learn (λt v. t) s c = (w, True)
+             and named: u = subsume_learned w
+    by (rule resolve_next[OF result])
+  have idle: idle_invariant s
+    using ready
+    by (simp add: search_invariant.def)
+  have room: 4 ⋅ variables s ≤ count (watches s)
+    using bounds
+    by (simp add: scan_bounds.def watch_counts.def)
+  have fresh: ∀v. has (mark_of (marks s) v) seen = False
+    by (simp add: marks_clear_has[OF clear])
+  have after: propagation_ready w
+    using learn_support[OF idle explained previous complete room fresh conflict above learned]
+    by (simp add: propagation_ready.def)
+  have valid: search_invariant w
+    by (rule learn_search[OF ready above conflict explainer_identity learned])
+  show ?thesis
+    using named propagation_subsume[OF valid after]
+    by simp
+qed
+
+section Decisions
+
+/// Justifying a root unit changes the record of its reason, but
+/// leaves the trail and the watches in place.
+lemma propagation_unit:
+  shows propagation_ready (justify_unit s l r) = propagation_ready s ∧
+    propagated (justify_unit s l r) = propagated s ∧ assigned (justify_unit s l r) = assigned s
+by (cases (units_recorded (reasons s) (variable l) (Arena.literals (arena s) r)))
+  (simp add: justify_unit.def derive_unit_updates propagation_ready.def
+    prefixes_supported.def supported_levels.def supported.def false_before.def
+    level_start.def trail_at.def)
+
+/// With no theory callback to add new clauses, deriving units at
+/// the root leaves the entire propagated prefix unchanged.
+lemma propagation_derive:
+  assumes before: propagation_ready s
+      and done: propagated s = assigned s
+      and result: u = derive_units (λt v. t) s
+    shows propagation_ready u ∧ propagated u = assigned u
+proof -
+  have ready: propagation_ready (derive_from k (λt v. t) x p) = propagation_ready x
+      for k x p
+    by (induct k arbitrary: x p)
+      (simp add: let_in.def if_distrib[of propagation_ready] propagation_unit)
+  have position: propagated (derive_from k (λt v. t) x p) = propagated x for k x p
+    by (induct k arbitrary: x p)
+      (simp add: let_in.def if_distrib[of propagated] propagation_unit)
+  have size: assigned (derive_from k (λt v. t) x p) = assigned x for k x p
+    by (induct k arbitrary: x p)
+      (simp add: let_in.def if_distrib[of assigned] propagation_unit)
+  have fixed: propagation_ready (with_fixed n t) = propagation_ready t for n t
+    by (simp add: propagation_ready.def prefixes_supported.def supported_levels.def
+      supported.def false_before.def level_start.def trail_at.def)
+  show ?thesis
+    using before done result
+    by (cases (level s == 0))
+      (simp add: derive_units.def let_in.def fixed ready position size)
+qed
+
+/// An assumption opens a decision level. If the assumed literal
+/// was unassigned, propagation resumes just before that literal.
+lemma propagation_assume:
+  assumes ready: search_invariant s
+      and before: propagation_ready s
+      and done: propagated s = assigned s
+      and room: Suc (level s) < Array.length (control s)
+      and result: Assumptions.next_assumption explain s = Assumptions.Assumed u
+    shows propagation_ready u
+proof -
+  have fit: assumptions_fit s
+      and ordered: levels_ordered s
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  have previous: prefixes_supported s (assigned s)
+      and lists: watches_complete (arena s) (watches s)
+    using before done
+    by (simp add: propagation_ready.def)
+  have opened: propagation_ready (open_level s)
+    using prefixes_open[OF ordered room previous] lists done
+    by (simp add: propagation_ready.def open_level.def)
+  have decided: propagation_ready (decide_literal s l) for l
+  proof -
+    have complete: watches_complete (arena (decide_literal s l)) (watches (decide_literal s l))
+      using lists
+      by (simp add: decide_literal.def assign.def assign_at.def open_level.def)
+    show ?thesis
+      using prefixes_decide_literal[OF ordered room previous, of l] complete done
+      by (simp add: propagation_ready.def)
+  qed
+  show ?thesis
+    using next_assumption_assumed[OF fit result] opened decided
+    by auto
+qed
+
+/// A decision or assumption extends the trail without changing
+/// any watch. The new decision boundary records a processed prefix.
+lemma propagation_choice:
+  assumes ready: search_invariant s
+      and before: propagation_ready s
+      and done: propagated s = assigned s
+      and room: Suc (level s) < Array.length (control s)
+      and step: Assumptions.next_assumption explain s = Assumptions.Assumed u ∨
+        decide s = (u, True)
+    shows propagation_ready u
+using step
+proof
+  assume result: Assumptions.next_assumption explain s = Assumptions.Assumed u
+  show ?thesis
+    by (rule propagation_assume[OF ready before done room result])
+next
+  assume result: decide s = (u, True)
+  have ordered: levels_ordered s
+    using ready
+    by (simp add: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  have previous: prefixes_supported s (assigned s)
+      and lists: watches_complete (arena s) (watches s)
+    using before done
+    by (simp add: propagation_ready.def)
+  show ?thesis
+    using support_decide[OF ordered room previous lists result] propagated_decide[OF result] done
+    by (simp add: propagation_ready.def)
+qed
+
+section Trial assignments
+
+/// The propagation cursor never retreats during a scan, even
+/// when the scan stops at a conflict.
+lemma propagation_position:
+  assumes ready: search_invariant s
+      and bounds: scan_bounds s
+      and result: propagate s 0 = (u, c)
+    shows propagated s ≤ propagated u
+proof -
+  have kept: trail_invariant s
+      and formed: watches_formed (arena s) (watches s)
+      and laid: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and fits: saved_fits (arena s) (variables s) (saved s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have exact: live_exact (watches s)
+      and inside: propagated s ≤ assigned s
+    using bounds
+    by (simp add: scan_bounds.def watch_counts.def)
+  show ?thesis
+    using propagate_finished[OF kept formed laid fit fits exact inside result]
+    by simp
+qed
+
+/// A failed trial has already propagated every root assignment.
+/// Returning to the root restores its witnesses and leaves the
+/// cursor at the end of the shortened trail.
+lemma propagation_return:
+  assumes above: 0 < level s
+      and scanned: level_start s 1 ≤ propagated s
+      and previous: supported_levels s
+      and complete: watches_complete (arena s) (watches s)
+    shows propagation_ready (backtrack s 0) ∧ propagated (backtrack s 0) = assigned (backtrack s 0)
+proof -
+  let ?t = backtrack s 0
+  have prefix: prefixes_supported ?t (propagated ?t)
+    by (rule prefixes_backtrack[OF previous above])
+  have high: ¬(level s ≤ 0)
+    using above
+    by omega
+  have lists: watches_complete (arena ?t) (watches ?t)
+      and done: propagated ?t = assigned ?t
+    using high scanned complete
+    by (cases (Mode.stable (mode s))) (simp add: backtrack.def let_in.def)
+  show ?thesis
+    using prefix lists done
+    by (simp add: propagation_ready.def)
+qed
+
+/// A trial either propagates the whole extended trail or returns
+/// to the root. In either case the next trial starts with no pending
+/// assignments.
+lemma propagation_trial:
+  assumes ready: search_invariant s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and done: propagated s = assigned s
+      and small: i < variables s
+      and free: undecided s i = True
+      and room: Suc (level s) < Array.length (control s)
+      and result: propagate (decide_literal s (if up then positive i else negative i)) 0 = (w, c)
+      and named: t = (if c == 0 then w else backtrack w 0)
+    shows search_invariant t ∧ scan_bounds t ∧ propagation_ready t ∧ propagated t = assigned t
+proof -
+  let ?l = if up then positive i else negative i
+  let ?u = decide_literal s ?l
+  have valid: search_invariant ?u
+    by (rule lucky_decision[OF ready small free room])
+  have size: scan_bounds ?u
+    by (rule scan_bounds_literal[OF bounds])
+  have ordered: levels_ordered s
+      and earlier: prefixes_supported s (assigned s)
+      and complete: watches_complete (arena s) (watches s)
+    using ready before done
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def
+      trail_invariant.def propagation_ready.def)
+  have prefix: prefixes_supported ?u (assigned s)
+    by (rule prefixes_decide_literal[OF ordered room earlier])
+  have covered: watches_complete (arena ?u) (watches ?u)
+    using complete
+    by (simp add: decide_literal.def assign.def assign_at.def open_level.def)
+  have previous: propagation_ready ?u
+    using prefix covered done
+    by (simp add: propagation_ready.def)
+  have after: search_invariant w
+    by (rule propagate_search[OF valid result])
+  have counted: scan_bounds w
+    using scan_bounds_propagate[OF valid size result]
+    by simp
+  have lists: watches_complete (arena w) (watches w)
+      and saved: supported_levels w
+      and clear: c = 0 ⇒ propagation_ready w ∧ propagated w = assigned w
+    using propagation_scan[OF valid size previous result]
+    by blast
+  show ?thesis
+  proof (cases (c = 0))
+    case True
+    show ?thesis
+      using True named after counted clear
+      by simp
+  next
+    case False
+    have depth: level w = Suc (level s)
+      using lucky_step[OF ready small free room result]
+      by simp
+    have stack: levels_ordered w
+      using after
+      by (simp add: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+    have start: level_start ?u (Suc (level s)) = assigned s
+      using levels_ordered_open_level[OF ordered room]
+      by (simp add: decide_literal.def assign.def assign_at.def level_start.def)
+    have boundary: level_start w (level w) = assigned s
+      using propagate_frame[OF result] start depth
+      by (simp add: level_start.def)
+    have above: 0 < level w
+        and low: 1 ≤ level w
+        and current: level w ≤ level w
+      using depth
+      by simp
+    have scanned: level_start w 1 ≤ propagated w
+      using level_start_monotone[OF stack low current] boundary done
+        propagation_position[OF valid size result]
+      by (simp; omega)
+    have returned: t = backtrack w 0
+      using False named
+      by simp
+    show ?thesis
+      using returned backtrack_search[OF after, of 0] scan_bounds_backtrack[OF counted, of 0]
+        propagation_return[OF above scanned saved lists]
+      by simp
+  qed
+qed
+
+/// Both orders of trial assignments leave a fully processed trail,
+/// whether a model was found or the search must continue.
+theorem propagation_lucky:
+  assumes ready: search_invariant s
+      and stack: variables s < Array.length (control s)
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and done: propagated s = assigned s
+      and result: lucky s = (u, found)
+    shows search_invariant u ∧ scan_bounds u ∧ propagation_ready u ∧ propagated u = assigned u
+proof -
+  let ?P = λt. search_invariant t ∧ scan_bounds t ∧ propagation_ready t ∧ propagated t = assigned t
+  have initial: ?P s
+    using ready bounds before done
+    by simp
+  have advance: ?P (if c == 0 then w else backtrack w 0) ∧
+        dimensions w = dimensions t ∧ level w = Suc (level t)
+      if valid: ?P t
+     and small: i < variables t
+     and free: undecided t i = True
+     and room: Suc (level t) < Array.length (control t)
+     and step: propagate (decide_literal t (if b then positive i else negative i)) 0 = (w, c)
+      for t i b w c
+  proof -
+    have state: search_invariant t
+        and size: scan_bounds t
+        and previous: propagation_ready t
+        and scanned: propagated t = assigned t
+      using valid
+      by auto
+    let ?r = if c == 0 then w else backtrack w 0
+    have named: ?r = (if c == 0 then w else backtrack w 0)
+      by simp
+    show ?thesis
+      using propagation_trial[OF state size previous scanned small free room step named]
+        lucky_step[OF state small free room step]
+      by simp
+  qed
+  have stable: trial_stable ?P
+    using advance
+    by (simp add: trial_stable.def)
+  show ?thesis
+    by (rule lucky_trial[where P = ?P, OF stable ready stack initial result])
+qed
+
+/// A successful root scan followed by the initial guesses leaves
+/// no conflicting clause. A failed guess restores the fully
+/// propagated root before handing control to the main search.
+theorem propagation_initial:
+  assumes ready: search_invariant s
+      and stack: variables s < Array.length (control s)
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and result: propagate s 0 = (t, 0)
+      and tried: lucky (derive_units (λu v. u) t) = (w, found)
+    shows scan_bounds w ∧ propagation_ready w ∧ propagated w = assigned w ∧
+      ∀r. ¬conflicting (values w) (arena w) r
+proof -
+  let ?v = derive_units (λu v. u) t
+  have valid: search_invariant t
+    by (rule propagate_search[OF ready result])
+  have scanned: propagation_ready t
+      and done: propagated t = assigned t
+    using propagation_scan[OF ready bounds before result]
+    by simp
+  have derived: ?v = derive_units (λu v. u) t
+    by simp
+  have recorded: search_invariant ?v
+    by (rule derive_units_search[OF valid explainer_identity])
+  have size: scan_bounds ?v
+    using scan_bounds_propagate[OF ready bounds result]
+    by (simp add: scan_bounds_derive)
+  have room: variables ?v < Array.length (control ?v)
+    using stack dimensions_propagate[OF result] dimensions_derive_units[of t]
+    by (simp add: dimensions.def)
+  have initial: propagation_ready ?v
+      and finished: propagated ?v = assigned ?v
+    using propagation_derive[OF scanned done derived]
+    by auto
+  have state: search_invariant w
+      and counted: scan_bounds w
+      and after: propagation_ready w
+      and drained: propagated w = assigned w
+    using propagation_lucky[OF recorded room size initial finished tried]
+    by auto
+  have consistent: trail_consistent w
+    using state
+    by (simp add: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  have witnesses: supported w (propagated w) (assigned w)
+    using after
+    by (simp add: propagation_ready.def prefixes_supported.def)
+  show ?thesis
+    using counted after drained supported_no_conflict[OF consistent witnesses drained]
+    by simp
+qed
+
+section Uninterrupted search
+
+/// Conflict analysis needs clear marks and a Boolean reason for
+/// each implication. A round without a conflict instead starts the
+/// next level at the end of the propagated trail.
+theorem propagation_round:
+  assumes ready: search_invariant s
+      and explained: boolean_reasons s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and clear: marks_clear s
+      and quiet: uninterrupted s
+      and spent: Run.run (Suc Zero) (λt v. t) s = Run.Exhausted t
+    shows propagation_ready t
+proof -
+  let ?explain = λu v. u
+  obtain u c where propagated: propagate s 0 = (u, c)
+    by (cases (propagate s 0)) auto
+  have valid: search_invariant u
+    by (rule propagate_search[OF ready propagated])
+  have complete: watches_complete (arena u) (watches u)
+      and previous: supported_levels u
+      and settled: c = 0 ⇒ propagation_ready u ∧ propagated u = assigned u
+    using propagation_scan[OF ready bounds before propagated]
+    by blast
+  show ?thesis
+  proof (cases (c = 0))
+    case False
+    have found: 0 < c
+      using False
+      by omega
+    have ordinary: boolean_reasons u
+      by (rule boolean_reasons_propagate[OF ready explained propagated])
+    have room: scan_bounds u
+      using scan_bounds_propagate[OF ready bounds propagated]
+      by simp
+    have fresh: marks_clear u
+      using clear propagate_frame[OF propagated]
+      by (simp add: marks_clear.def)
+    have conflict: conflicting (values u) (arena u) c
+      by (rule propagate_conflict[OF ready propagated found])
+    have resolved: Run.resolve ?explain u c = Run.Next t
+      by (rule exhausted_conflict[OF spent propagated found])
+    show ?thesis
+      by (rule propagation_resolve[OF valid ordinary room previous complete fresh conflict resolved])
+  next
+    case True
+    let ?v = derive_units ?explain u
+    have stable: propagation_ready u
+        and finished: propagated u = assigned u
+      using settled True
+      by simp
+    have ready_v: search_invariant ?v
+      by (rule derive_units_search[OF valid explainer_identity])
+    have scanned: propagate s 0 = (u, 0)
+      using propagated True
+      by simp
+    have derived: ?v = derive_units ?explain u
+      by simp
+    have idle: Run.maintain ?v = (?v, False)
+      using quiet scanned
+      by (auto simp: uninterrupted.def)
+    have after: propagation_ready ?v
+        and done: propagated ?v = assigned ?v
+      using propagation_derive[OF stable finished derived]
+      by auto
+    have room: Suc (level ?v) < Array.length (control ?v)
+        and choice: Assumptions.next_assumption ?explain ?v = Assumptions.Assumed t ∨
+          decide ?v = (t, True)
+      using exhausted_choice[OF spent scanned derived idle]
+      by auto
+    show ?thesis
+      by (rule propagation_choice[OF ready_v after done room choice])
+  qed
+qed
+
+/// After any number of uninterrupted rounds the next scan still
+/// has complete watch lists and a supported prefix.
+theorem propagation_interval:
+    fixes s : solver τ γ
+  assumes ready: search_invariant s
+      and clear: marks_clear s
+      and explained: boolean_reasons s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and quiet: uninterrupted_for fuel s
+      and spent: Run.run fuel (λt v. t) s = Run.Exhausted t
+    shows propagation_ready t
+proof -
+  let ?P = λu. marks_clear u ∧ boolean_reasons u ∧ scan_bounds u ∧ propagation_ready u
+  have start: ?P s
+    using clear explained bounds before
+    by simp
+  have next_state: ?P v
+      if valid: search_invariant u
+     and prior: ?P u
+     and ordinary: uninterrupted u
+     and result: Run.run (Suc Zero) (λt i. t) u = Run.Exhausted v for u v
+  proof -
+    have marked: marks_clear u
+        and reasons: boolean_reasons u
+        and size: scan_bounds u
+        and previous: propagation_ready u
+      using prior
+      by auto
+    show ?thesis
+      using step_marks_clear[OF valid marked result] boolean_reasons_round[OF valid reasons ordinary result]
+        scan_bounds_round[OF valid size ordinary result]
+        propagation_round[OF valid reasons size previous marked ordinary result]
+      by simp
+  qed
+  have step: ∀(u : solver τ γ) v. search_invariant u ⇒ ?P u ⇒ uninterrupted u ⇒
+      Run.run (Suc Zero) (λt i. t) u = Run.Exhausted v ⇒ ?P v
+    using next_state
+    by iprover
+  show ?thesis
+    using uninterrupted_prefix[where P = ?P, OF ready start step quiet spent]
+    by simp
+qed
+
+/// In the final round a scan without a conflict is followed by
+/// unit derivation and the last variable search. Neither changes
+/// the arena or the assignment.
+lemma propagation_terminal:
+  assumes ready: search_invariant s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and quiet: uninterrupted s
+      and found: Run.run (Suc Zero) (λt v. t) s = Run.Satisfied t
+    shows ∀r. ¬conflicting (values t) (arena t) r
+proof -
+  let ?explain = λu v. u
+  obtain u where clear: propagate s 0 = (u, 0)
+             and stopped: decide (derive_units ?explain u) = (t, False)
+    by (rule terminal_choice[OF quiet found])
+  have none: ∀r. ¬conflicting (values u) (arena u) r
+    using propagation_scan[OF ready bounds before clear]
+    by simp
+  let ?v = derive_units ?explain u
+  have arena_v: arena ?v = arena u
+    by (rule derive_units_arena) simp
+  have stable: values (derive_from k ?explain u p) = values u for k p
+    using derive_from_values[where explain = ?explain and s = u and k = k and p = p]
+    by simp
+  have values_v: values ?v = values u
+    using stable
+    by (simp add: derive_units.def if_distrib[of values])
+  have same: keeps_engine t ?v
+    using pick_keeps[OF decide_none_picked[OF stopped]]
+    by simp
+  show ?thesis
+    using none arena_v values_v same
+    by (simp add: keeps_engine.def)
+qed
+
+/// A model returned during an uninterrupted interval cannot
+/// falsify a live clause.
+theorem propagation_success:
+  assumes ready: search_invariant s
+      and clear: marks_clear s
+      and explained: boolean_reasons s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and quiet: uninterrupted_for fuel s
+      and found: Run.run fuel (λt v. t) s = Run.Satisfied t
+    shows ∀r. ¬conflicting (values t) (arena t) r
+proof -
+  obtain k u where below: k < fuel
+               and spent: Run.run k (λt v. t) s = Run.Exhausted u
+               and last: Run.run (Suc Zero) (λt v. t) u = Run.Satisfied t
+    using satisfied_round[OF found]
+    by blast
+  have earlier: j < fuel if j < k for j
+    using that below
+    by omega
+  have prefix: uninterrupted_for k s
+      and terminal: uninterrupted u
+    using quiet earlier below spent
+    by (auto simp: uninterrupted_for.def)
+  have valid: search_invariant u
+    using run_search[OF ready explainer_identity, of k] spent
+    by simp
+  have size: scan_bounds u
+    by (rule scan_bounds_interval[OF ready bounds prefix spent])
+  have prior: propagation_ready u
+    by (rule propagation_interval[OF ready clear explained bounds before prefix spent])
+  show ?thesis
+    by (rule propagation_terminal[OF valid size prior terminal last])
+qed

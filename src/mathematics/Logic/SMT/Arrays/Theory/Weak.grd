@@ -1,0 +1,201 @@
+/// The weak equivalence of arrays: the classes of arrays that a final check
+/// of the array theory solver must make agree at each index class, and the
+/// stores whose read-over-write instances settle a disagreement.
+///
+/// Two classes of arrays are *weakly equivalent at* an index class $J$ when
+/// stores join them along a path none of whose store indices lies in $J$
+/// (Christ and Hoenicke, 2014): arrays of the two classes then read alike
+/// at every index of $J$, unless the index of a store on the path equals
+/// it. The solver sends the instances of a read with the stores of its own
+/// class as they meet, which carry the read down to the base arrays below,
+/// but not those of a read with the stores built on its array. A final
+/// check instead searches, for each index class read, the classes weakly
+/// equivalent at it to a class with a read there or a constant array
+/// ([`spread`]). Two of them holding different element classes are joined
+/// by a path of stores, whose instances at the index ([`weak_check`]) make
+/// them agree unless an index on the path equals the one read. Without a
+/// disagreement, the classes reached are the points at which the arrays of
+/// the model hold an element class other than their default.
+theory Logic.SMT.Arrays.Theory.Weak where
+
+open import Data.Boolean.Basic
+import Data.Hash.Basic
+import Data.Hash.Map as Hash
+import Data.Linked.Registry as Registry
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Arrays.Theory.Lemmas
+open import Logic.SMT.Arrays.Theory.Merge
+open import Logic.SMT.Arrays.Theory.State
+open import Logic.SMT.EGraph.Basic
+import Logic.SMT.EGraph.Query as Query
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// The graph.
+section Graph
+
+/// A registered store as an edge between the class of the store and the
+/// class of its base, each named by its slot term, labelled with the root
+/// of the class of its index.
+structure edge = Edge
+  /// The store.
+  store : ℕ,
+  /// The slot term of the class of the store.
+  upper : ℕ,
+  /// The slot term of the class of the base.
+  lower : ℕ,
+  /// The root of the class of the index.
+  label : ℕ
+
+/// The other end of the edge `e` from the class `x`.
+def across_edge : edge → ℕ → ℕ where
+  across_edge e x = (if upper e == x then lower e else upper e)
+
+/// Add the stores of `remaining` registrations from the `i`-th to the
+/// edges at each class.
+fun adjacency :
+    Registry.registry → egraph → table → ℕ → ℕ → Hash.hash_map ℕ (list edge) →
+      Hash.hash_map ℕ (list edge) where
+  adjacency _ _ _ _ Zero at = at |
+  adjacency items g terms i (Suc remaining) at =
+    (let s = Registry.value_of items i in
+     let (a, j, _) = store_parts (arguments_of terms s) in
+     let e = Edge s (Query.slot_term g Arrays s) (Query.slot_term g Arrays a) (Query.find g j) in
+     let add = λm x. Hash.insert m x (e # default [] (Hash.lookup m x)) in
+     let kept = (Registry.kind_of items i == kind.index Bases) in
+     let at = (if kept then add (add at (upper e)) (lower e) else at) in
+     adjacency items g terms (Suc i) remaining at)
+
+/// The search.
+section Search
+
+/// The stores along the edges by which the search reached the class `x`
+/// from a class holding its element class, following at most `fuel` edges.
+fun path : Hash.hash_map ℕ (ℕ × maybe edge) → ℕ → ℕ → list ℕ where
+  path _ _ Zero = [] |
+  path labels x (Suc fuel) =
+    (case Hash.lookup labels x of
+       Just (_, Just e) ⇒ store e # path labels (across_edge e x) fuel
+     | _ ⇒ [])
+
+/// Follow the edges of the class `x`, holding the element class `v`, whose
+/// labels are not the index class `j`: label each class reached first with
+/// `v` and the edge, and add the stores joining `x` to each class below it
+/// labelled with another element class, so that the search adds each such
+/// edge once, from its upper end.
+def follow :
+    Hash.hash_map ℕ (list edge) → ℕ → ℕ → ℕ → ℕ →
+      list ℕ × Hash.hash_map ℕ (ℕ × maybe edge) × list ℕ →
+      list ℕ × Hash.hash_map ℕ (ℕ × maybe edge) × list ℕ where
+  follow at j x v fuel state =
+    foldl
+      (λ(work, labels, stores) e.
+         let y = across_edge e x in
+         if label e == j then (work, labels, stores)
+         else
+           (case Hash.lookup labels y of
+              Nothing ⇒ (y # work, Hash.insert labels y (v, Just e), stores)
+            | Just (w, _) ⇒
+                (if (upper e == x) && notb (w == v) then
+                   (let joining = path labels x fuel ++ path labels y fuel in
+                    (work, labels, store e # joining ++ stores))
+                 else (work, labels, stores))))
+      state (default [] (Hash.lookup at x))
+
+/// Search from the classes `work` for at most `fuel` steps, through the
+/// edges whose labels are not the index class `j`.
+fun spread :
+    Hash.hash_map ℕ (list edge) → ℕ → list ℕ → Hash.hash_map ℕ (ℕ × maybe edge) → list ℕ → ℕ →
+      Hash.hash_map ℕ (ℕ × maybe edge) × list ℕ where
+  spread _ _ [] labels stores _ = (labels, stores) |
+  spread _ _ (_ # _) labels stores Zero = (labels, stores) |
+  spread at j (x # rest) labels stores (Suc fuel) =
+    (let (v, _) = default (Zero, Nothing) (Hash.lookup labels x) in
+     let (work, labels, stores) = follow at j x v (Suc fuel) (rest, labels, stores) in
+     spread at j work labels stores fuel)
+
+/// The check.
+section Check
+
+/// The outcome of the weak-equivalence check.
+structure weak = Weak
+  /// The stores and indices whose read-over-write instances settle a
+  /// disagreement.
+  conflicts : list (ℕ × ℕ),
+  /// For each class of arrays, keyed by its slot term, the index classes at
+  /// which the search reached it, each with the element class it holds.
+  points : Hash.hash_map ℕ (list (ℕ × ℕ))
+
+/// Add the reads among `remaining` registrations from the `i`-th to the
+/// reads at each index class: the index of its first read, and the classes
+/// of the arrays read with the element classes read.
+fun reads_at :
+    Registry.registry → egraph → table → ℕ → ℕ → Hash.hash_map ℕ (ℕ × list (ℕ × ℕ)) →
+      Hash.hash_map ℕ (ℕ × list (ℕ × ℕ)) where
+  reads_at _ _ _ _ Zero m = m |
+  reads_at items g terms i (Suc remaining) m =
+    (let j = index_of terms items i in
+     let k = Query.find g j in
+     let x = Query.slot_term g Arrays (Registry.owner_of items i) in
+     let source = (x, Query.find g (Registry.value_of items i)) in
+     let (first, sources) = default (j, []) (Hash.lookup m k) in
+     let kept = (Registry.kind_of items i == kind.index Reads) in
+     reads_at items g terms (Suc i) remaining
+       (if kept then Hash.insert m k (first, source # sources) else m))
+
+/// The classes of the constant arrays among `remaining` registrations from
+/// the `i`-th, each with the class of its value, before `found`.
+fun constants_from :
+    Registry.registry → egraph → table → ℕ → ℕ → list (ℕ × ℕ) → list (ℕ × ℕ) where
+  constants_from _ _ _ _ Zero found = found |
+  constants_from items g terms i (Suc remaining) found =
+    (let c = Registry.value_of items i in
+     let v = Query.find g (constant_value (arguments_of terms c)) in
+     let kept = (Registry.kind_of items i == kind.index Constants) in
+     constants_from items g terms (Suc i) remaining
+       (if kept then (Query.slot_term g Arrays c, v) # found else found))
+
+/// Label each class of `sources` with its element class, unless it has a
+/// label.
+fun seed : list (ℕ × ℕ) → Hash.hash_map ℕ (ℕ × maybe edge) → Hash.hash_map ℕ (ℕ × maybe edge) where
+  seed [] labels = labels |
+  seed ((x, v) # rest) labels =
+    seed rest (if Hash.contains labels x then labels else Hash.insert labels x (v, Nothing))
+
+/// Add the point at the index class `k` of each class labelled.
+fun add_points :
+    ℕ → list (ℕ × ℕ × maybe edge) → Hash.hash_map ℕ (list (ℕ × ℕ)) →
+      Hash.hash_map ℕ (list (ℕ × ℕ)) where
+  add_points _ [] points = points |
+  add_points k ((x, v, _) # rest) points =
+    add_points k rest (Hash.insert points x ((k, v) # default [] (Hash.lookup points x)))
+
+/// Search at each index class of `groups`, from its reads and the constant
+/// arrays `constants`, for at most `fuel` steps each, adding the instances
+/// at the index of its first read of the stores joining two classes that
+/// hold different element classes, and the points of the classes reached.
+fun search_all :
+    Hash.hash_map ℕ (list edge) → list (ℕ × ℕ) → ℕ → list (ℕ × ℕ × list (ℕ × ℕ)) → weak → weak where
+  search_all _ _ _ [] result = result |
+  search_all at constants fuel ((k, j, reads) # rest) (Weak conflicts points) =
+    (let sources = reads ++ constants in
+     let starts = List.map (λ(x, _). x) sources in
+     let (labels, stores) = spread at k starts (seed sources Hash.empty) [] fuel in
+     let conflicts = List.map (λs. (s, j)) stores ++ conflicts in
+     search_all at constants fuel rest (Weak conflicts (add_points k (Hash.entries labels) points)))
+
+/// The weak-equivalence check of the classes of arrays: for each index
+/// class read, the instances that settle the disagreements of the classes
+/// weakly equivalent at it, and the points of the classes reached.
+def weak_check : array_state → egraph → table → weak where
+  weak_check state g terms =
+    (let items = lists state in
+     let n = Registry.item_count items in
+     let at = adjacency items g terms Zero n Hash.empty in
+     let groups = Hash.entries (reads_at items g terms Zero n Hash.empty) in
+     let constants = constants_from items g terms Zero n [] in
+     search_all at constants (Suc (n + n)) groups (Weak [] Hash.empty))

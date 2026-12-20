@@ -1,0 +1,1140 @@
+/// The relational algebra as a fragment of the core language.
+///
+/// [`embed`] translates a query of the bag relational algebra
+/// `Language.SQL.Algebra` into the core language. Tables, literals and the
+/// bag operations translate to themselves; a column `$i` of the algebra is
+/// the column `Column 0 i` of the current row; `AND`, `OR`, `NOT`,
+/// `IS NULL` and `CASE` are the core's own; and the algebra's arithmetic,
+/// equality and order comparisons become the dialect's operators `+`, `-`,
+/// `*`, `=`, `<` and `<=` ([`operator_name`]), its negation the dialect's
+/// `-` of one operand. The algebra's `NOT EXISTS` anti-join is the core
+/// [`AntiJoin`] and its `NOT IN` anti-join the [`NullAwareAntiJoin`]. An
+/// aggregation computes its keys and the arguments of its aggregates with
+/// one projection, then groups by the leading key columns and aggregates
+/// the argument columns that follow ([`embed_aggregates`]); `SUM`, `MIN`
+/// and `MAX` become the dialect's aggregates of those names, and the counts
+/// the core's counts.
+///
+/// A dialect agrees with the algebra ([`agrees_with_algebra`]) when these
+/// operators and aggregates compute the algebra's operations on data of the
+/// types the algebra's typing admits. The embedding theorem
+/// [`embed_outcomes`] shows that under such a dialect a well-typed query of
+/// the algebra, on an instance of its schema, has exactly one outcome in
+/// every environment, the bag the algebra gives it: the core semantics
+/// restricted to the algebra neither fails nor chooses. Everything holds at
+/// grade `I`.
+theory Language.SQL.Core.Embedding where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Container
+import Data.List.Equality
+open import Data.List.Relation
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+import Data.Maybe.Equality
+open import Data.Maybe.Lists
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Bind as Bind
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Group
+open import Data.Multiset.Map as MultisetMap
+open import Data.Multiset.Product
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Syntax as Algebra
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Core.Aggregate
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Scalar as Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// The translation of the algebra's queries, scalars and aggregates into
+/// the core language.
+section Embedding
+
+/// The name of the dialect's operator computing a binary operator of the
+/// algebra. `AND` and `OR` are the core's own and are not looked up.
+fun operator_name : Algebra.binary_operator → string where
+  operator_name Algebra.Add = "+" |
+  operator_name Algebra.Subtract = "-" |
+  operator_name Algebra.Multiply = "*" |
+  operator_name Algebra.Equal = "=" |
+  operator_name Algebra.Less = "<" |
+  operator_name Algebra.LessEqual = "<=" |
+  operator_name Algebra.And = "AND" |
+  operator_name Algebra.Or = "OR"
+
+/// A binary operator of the algebra applied to two core expressions.
+fun embed_binary : Algebra.binary_operator → scalar σ → scalar σ → scalar σ where
+  embed_binary Algebra.And a b = And a b |
+  embed_binary Algebra.Or a b = Or a b |
+  embed_binary op a b = Operator (operator_name op) [a; b]
+
+/// A unary operator of the algebra applied to a core expression.
+fun embed_unary : Algebra.unary_operator → scalar σ → scalar σ where
+  embed_unary Algebra.Negate a = Operator "-" [a] |
+  embed_unary Algebra.Not a = Not a |
+  embed_unary Algebra.IsNull a = IsNull a
+
+/// An expression of the algebra as a core expression without subqueries,
+/// reading the current row.
+fun embed_scalar : Algebra.scalar → scalar σ where
+  embed_scalar (Algebra.Constant d) = Constant d |
+  embed_scalar (Algebra.Column i) = Column Zero i |
+  embed_scalar (Algebra.Unary op e) = embed_unary op (embed_scalar e) |
+  embed_scalar (Algebra.Binary op e f) = embed_binary op (embed_scalar e) (embed_scalar f) |
+  embed_scalar (Algebra.If c a b) = If (embed_scalar c) (embed_scalar a) (embed_scalar b)
+
+/// The argument of an aggregate of the algebra. `COUNT(*)` reads none, and
+/// its argument column holds the constant `TRUE`, which it ignores.
+fun aggregate_argument : Algebra.aggregate → Algebra.scalar where
+  aggregate_argument Algebra.CountRows = Algebra.Constant (Just (BooleanValue True)) |
+  aggregate_argument (Algebra.Count e) = e |
+  aggregate_argument (Algebra.CountDistinct e) = e |
+  aggregate_argument (Algebra.Sum e) = e |
+  aggregate_argument (Algebra.Min e) = e |
+  aggregate_argument (Algebra.Max e) = e
+
+/// An aggregate of the algebra as a core aggregate reading its argument
+/// from the column at position `i`.
+fun embed_aggregate : ℕ → Algebra.aggregate → aggregate where
+  embed_aggregate i Algebra.CountRows = CountRows |
+  embed_aggregate i (Algebra.Count e) = Count i |
+  embed_aggregate i (Algebra.CountDistinct e) = CountDistinct i |
+  embed_aggregate i (Algebra.Sum e) = Named "SUM" [i] |
+  embed_aggregate i (Algebra.Min e) = Named "MIN" [i] |
+  embed_aggregate i (Algebra.Max e) = Named "MAX" [i]
+
+/// Aggregates of the algebra as core aggregates reading their arguments
+/// from consecutive columns, from position `i` on.
+fun embed_aggregates : ℕ → list Algebra.aggregate → list aggregate where
+  embed_aggregates i [] = [] |
+  embed_aggregates i (a # as) = embed_aggregate i a # embed_aggregates (Suc i) as
+
+/// A query of the algebra as a core query. An aggregation projects each
+/// row to its key values followed by its aggregates' arguments, and groups
+/// the projection by its leading key columns.
+fun embed : Algebra.query τ → query τ where
+  embed (Algebra.Table t) = Table t |
+  embed (Algebra.Literal rs) = Literal rs |
+  embed (Algebra.Project es q) = Project (List.map embed_scalar es) (embed q) |
+  embed (Algebra.Where c q) = Where (embed_scalar c) (embed q) |
+  embed (Algebra.Cross a b) = Cross (embed a) (embed b) |
+  embed (Algebra.LeftJoin width c a b) = LeftJoin width (embed_scalar c) (embed a) (embed b) |
+  embed (Algebra.SemiJoin c a b) = SemiJoin (embed_scalar c) (embed a) (embed b) |
+  embed (Algebra.AntiJoin Algebra.NotExists c a b) = AntiJoin (embed_scalar c) (embed a) (embed b) |
+  embed (Algebra.AntiJoin Algebra.NotIn c a b) = NullAwareAntiJoin (embed_scalar c) (embed a) (embed b) |
+  embed (Algebra.Distinct q) = Distinct (embed q) |
+  embed (Algebra.UnionAll a b) = UnionAll (embed a) (embed b) |
+  embed (Algebra.IntersectAll a b) = IntersectAll (embed a) (embed b) |
+  embed (Algebra.ExceptAll a b) = ExceptAll (embed a) (embed b) |
+  embed (Algebra.Aggregate ks as q) =
+    Aggregate (List.map embed_scalar (Algebra.column_range Zero (length ks))) (embed_aggregates (length ks) as)
+      (Project (List.map embed_scalar (ks ++ List.map aggregate_argument as)) (embed q))
+
+/// Embedded expressions have no subqueries, so mapping over their
+/// subqueries leaves them unchanged.
+lemma map_embed_scalar [simp]:
+  shows scalar.map f (embed_scalar e) = embed_scalar e
+proof (induct e)
+  case (Unary op e)
+  then show ?case
+    by (cases op) simp
+next
+  case (Binary op e e')
+  then show ?case
+    by (cases op) simp
+qed auto
+
+/// Agreement of a dialect with the algebra's operators and aggregates.
+section Agreement
+
+/// A function computes a binary operator of the algebra on operands of the
+/// types the algebra's typing admits.
+def computes_binary : Algebra.binary_operator → function_spec → prop where
+  computes_binary op f =
+    (∀c d t x y. binary_type op c d = Just t ⇒ datum_has_type c x ⇒ datum_has_type d y ⇒
+       call f [x; y] = pure (apply_binary op x y))
+
+/// A function computes the algebra's negation on integers, possibly NULL.
+def computes_negation : function_spec → prop where
+  computes_negation f =
+    (∀x. datum_has_type (ColumnType IntegerType True) x ⇒ call f [x] = pure (apply_unary Algebra.Negate x))
+
+/// An aggregate computes an aggregate of the algebra over the first
+/// argument of each row, on groups of one integer argument, possibly NULL.
+def computes_summary : (Algebra.scalar → Algebra.aggregate) → aggregate_spec → prop where
+  computes_summary summary a =
+    (∀group.
+       List.all (λarguments. ∃x. arguments = [x] ∧ datum_has_type (ColumnType IntegerType True) x) group ⇒
+         combine a group = pure (eval_aggregate (summary (Algebra.Column Zero)) (of_list group)))
+
+/// A dialect agrees with the algebra when its operators named by
+/// [`operator_name`] compute the algebra's binary operators other than
+/// `AND` and `OR`, its `-` of one operand the algebra's negation, and its
+/// aggregates `SUM`, `MIN` and `MAX` the algebra's, each on the data the
+/// algebra's typing admits.
+def agrees_with_algebra : dialect → prop where
+  agrees_with_algebra dialect =
+    ((∀op. op ≠ Algebra.And ⇒ op ≠ Algebra.Or ⇒
+       (∃f. operators dialect (operator_name op) = Just f ∧ computes_binary op f)) ∧
+     (∃f. operators dialect "-" = Just f ∧ computes_negation f) ∧
+     (∃a. aggregates dialect "SUM" = Just a ∧ computes_summary Algebra.Sum a) ∧
+     (∃a. aggregates dialect "MIN" = Just a ∧ computes_summary Algebra.Min a) ∧
+     (∃a. aggregates dialect "MAX" = Just a ∧ computes_summary Algebra.Max a))
+
+/// A datum of an integer column fits the nullable integer column.
+lemma integer_datum_nullable_column:
+  assumes integer: base c = IntegerType
+      and typed: datum_has_type c x
+    shows datum_has_type (ColumnType IntegerType True) x
+using integer typed
+by (cases c; cases x) auto
+
+/// Embedded scalars have the algebra's value as their single outcome.
+section Expressions
+
+/// Under a dialect agreeing with the algebra, an embedded expression typed
+/// by the algebra has exactly one outcome on a typed row: the algebra's
+/// value.
+theorem evaluate_embed_scalar:
+  assumes agrees: agrees_with_algebra dialect
+      and row: related datum_has_type cs r
+      and typed: scalar_type cs e = Just t
+    shows evaluate dialect env r (embed_scalar e) = pure (eval_scalar e r)
+using typed
+proof (induct e arbitrary: t)
+  case (Constant d u)
+  then show ?case
+    by simp
+next
+  case (Column i u)
+  then show ?case
+    by (simp add: column_value.def)
+next
+  case (Unary op inner u)
+  obtain c where operand: scalar_type cs inner = Just c
+             and result: unary_type op c = Just u
+    using Unary.prems
+    by (cases scalar_type cs inner) auto
+  have value: evaluate dialect env r (embed_scalar inner) = pure (eval_scalar inner r)
+    using Unary.IH operand
+    by blast
+  have operand_typed: datum_has_type c (eval_scalar inner r)
+    by (rule scalar_type_sound[OF row operand])
+  have negated: evaluate dialect env r (Operator "-" [embed_scalar inner]) =
+      pure (apply_unary Algebra.Negate (eval_scalar inner r))
+    if negate: op = Algebra.Negate
+  proof -
+    obtain f where named: operators dialect "-" = Just f
+               and negation: computes_negation f
+      using agrees
+      by (auto simp add: agrees_with_algebra.def)
+    have integer: base c = IntegerType
+      using result negate
+      by (cases base c == IntegerType) auto
+    have call f [eval_scalar inner r] = pure (apply_unary Algebra.Negate (eval_scalar inner r))
+      using negation integer_datum_nullable_column[OF integer operand_typed]
+      by (simp add: computes_negation.def)
+    then show ?thesis
+      using value named
+      by simp
+  qed
+  show ?case
+    using negated value
+    by (cases op) auto
+next
+  case (Binary op a b u)
+  obtain c d where left: scalar_type cs a = Just c
+               and right: scalar_type cs b = Just d
+               and result: binary_type op c d = Just u
+    using Binary.prems
+    by (cases scalar_type cs a; cases scalar_type cs b) (auto simp add: map2_eq_just)
+  have left_value: evaluate dialect env r (embed_scalar a) = pure (eval_scalar a r)
+    using Binary.IH left
+    by blast
+  have right_value: evaluate dialect env r (embed_scalar b) = pure (eval_scalar b r)
+    using Binary.IH right
+    by blast
+  have left_typed: datum_has_type c (eval_scalar a r)
+    by (rule scalar_type_sound[OF row left])
+  have right_typed: datum_has_type d (eval_scalar b r)
+    by (rule scalar_type_sound[OF row right])
+  have named: evaluate dialect env r (Operator (operator_name op) [embed_scalar a; embed_scalar b]) =
+      pure (apply_binary op (eval_scalar a r) (eval_scalar b r))
+    if strict: op ≠ Algebra.And ∧ op ≠ Algebra.Or
+  proof -
+    obtain f where found: operators dialect (operator_name op) = Just f
+               and computes: computes_binary op f
+      using agrees strict
+      by (auto simp add: agrees_with_algebra.def)
+    have call f [eval_scalar a r; eval_scalar b r] = pure (apply_binary op (eval_scalar a r) (eval_scalar b r))
+      using computes result left_typed right_typed
+      by (auto simp add: computes_binary.def)
+    then show ?thesis
+      using found left_value right_value
+      by simp
+  qed
+  show ?case
+    using named left_value right_value
+    by (cases op) auto
+next
+  case (If c a b u)
+  obtain s v w where condition: scalar_type cs c = Just s
+                 and first: scalar_type cs a = Just v
+                 and second: scalar_type cs b = Just w
+    using If.prems
+    by (cases scalar_type cs c; cases scalar_type cs a; cases scalar_type cs b) (auto simp add: map2_eq_just)
+  have values: evaluate dialect env r (embed_scalar c) = pure (eval_scalar c r) ∧
+      evaluate dialect env r (embed_scalar a) = pure (eval_scalar a r) ∧
+      evaluate dialect env r (embed_scalar b) = pure (eval_scalar b r)
+    using If.IH condition first second
+    by blast
+  show ?case
+    using values
+    by (cases truth (eval_scalar c r) == Truth) auto
+qed
+
+/// Embedded expressions have no subqueries, so mapping over the
+/// subqueries of a list of them leaves it unchanged.
+lemma map_embed_scalars [simp]:
+  shows List.map (scalar.map f) (List.map embed_scalar es) = List.map embed_scalar es
+by (induct es) simp
+
+/// Under a dialect agreeing with the algebra, a list of embedded
+/// expressions typed by the algebra has exactly one outcome on a typed row:
+/// the algebra's projection of the row.
+lemma any_order_embed_scalars:
+  assumes agrees: agrees_with_algebra dialect
+      and row: related datum_has_type cs r
+      and typed: traverse (scalar_type cs) es = Just ts
+    shows any_order (List.map (evaluate dialect env r) (List.map embed_scalar es)) = pure (project_row es r)
+using typed
+proof (induct es arbitrary: ts)
+  case Nil
+  then show ?case
+    by (simp add: project_row.def)
+next
+  case (Cons e rest us)
+  obtain t vs where head: scalar_type cs e = Just t
+                and tail: traverse (scalar_type cs) rest = Just vs
+    using Cons.prems
+    by (cases scalar_type cs e; cases traverse (scalar_type cs) rest) (auto simp add: map2_eq_just)
+  have first: evaluate dialect env r (embed_scalar e) = pure (eval_scalar e r)
+    by (rule evaluate_embed_scalar[OF agrees row head])
+  have others: any_order (List.map (evaluate dialect env r) (List.map embed_scalar rest)) = pure (project_row rest r)
+    using Cons.IH tail
+    by blast
+  show ?case
+    using first others
+    by (simp add: project_row.def)
+qed
+
+/// Embedded filters, products and joins have the algebra's rows as their
+/// single outcome.
+section Rows
+
+/// Under a dialect agreeing with the algebra, the rows of typed rows on
+/// which an embedded condition typed by the algebra is true are those the
+/// algebra keeps.
+lemma where_rows_embed:
+  assumes agrees: agrees_with_algebra dialect
+      and rows: ∀r ∈# M. related datum_has_type cs r
+      and typed: scalar_type cs c = Just t
+    shows where_rows dialect env (embed_scalar c) M = pure (Multiset.filter (holds c) M)
+proof -
+  have value: evaluate dialect env r (embed_scalar c) = pure (eval_scalar c r) if member: r ∈# M for r
+  proof -
+    have row: related datum_has_type cs r
+      using rows member
+      by blast
+    show ?thesis
+      by (rule evaluate_embed_scalar[OF agrees row typed])
+  qed
+  have pointwise: ∀r ∈# M. map_result (λx. if truth x == Truth then {#r#} else Multiset.empty)
+      (evaluate dialect env r (embed_scalar c)) = pure (if holds c r then {#r#} else Multiset.empty)
+    using value
+    by (auto simp add: holds.def)
+  show ?thesis
+    using flat_each_pure[OF pointwise]
+    by (simp add: where_rows.def bind_guarded_singleton)
+qed
+
+/// Under a dialect agreeing with the algebra, an embedded condition typed
+/// by the algebra over the concatenated columns of two typed inputs has
+/// exactly one outcome on each concatenation of their rows.
+lemma evaluate_embed_pair:
+  assumes agrees: agrees_with_algebra dialect
+      and left_row: related datum_has_type cs r
+      and right_row: related datum_has_type ds s
+      and typed: scalar_type (cs ++ ds) c = Just t
+    shows evaluate dialect env (r ++ s) (embed_scalar c) = pure (eval_scalar c (r ++ s))
+proof -
+  have row: related datum_has_type (cs ++ ds) (r ++ s)
+    by (rule related_append[OF left_row right_row])
+  show ?thesis
+    by (rule evaluate_embed_scalar[OF agrees row typed])
+qed
+
+/// Under a dialect agreeing with the algebra, an embedded left outer join
+/// with a condition typed by the algebra, on typed inputs with single
+/// outcomes, has the single outcome of the algebra's left outer join.
+lemma left_join_embed:
+  assumes agrees: agrees_with_algebra dialect
+      and left: m env = pure A
+      and right: n env = pure B
+      and left_rows: ∀r ∈# A. related datum_has_type cs r
+      and right_rows: ∀s ∈# B. related datum_has_type ds s
+      and typed: scalar_type (cs ++ ds) c = Just t
+    shows left_join_query dialect width (embed_scalar c) m n env =
+      pure (Bind.bind A (λr. left_join_rows width c r B))
+proof -
+  have matched: matching_rows dialect env (embed_scalar c) r B = pure (matches c r B) if member: r ∈# A for r
+  proof -
+    have concatenated: ∀x ∈# Multiset.map (List.append r) B. related datum_has_type (cs ++ ds) x
+      using left_rows right_rows member
+      by (auto simp add: member_map intro: related_append)
+    show ?thesis
+      using where_rows_embed[OF agrees concatenated typed]
+      by (simp add: matching_rows.def matches.def MultisetMap.filter_map compose_eq)
+  qed
+  have pointwise: ∀r ∈# A. map_result (pad_unmatched width r) (matching_rows dialect env (embed_scalar c) r B) =
+      pure (left_join_rows width c r B)
+    using matched
+    by (simp add: pad_unmatched.def left_join_rows.def)
+  show ?thesis
+    using flat_each_pure[OF pointwise] left right
+    by (simp add: left_join_query.def)
+qed
+
+/// Under a dialect agreeing with the algebra, an embedded semi- or
+/// anti-join with a condition typed by the algebra, on typed inputs with
+/// single outcomes, keeps the left rows that `keep` accepts of the truths of
+/// the condition with all their partners, when a deciding truth fixes the
+/// test: stopping early changes nothing.
+lemma filter_join_embed:
+  assumes agrees: agrees_with_algebra dialect
+      and decisive: ∀y N. decides y ⇒ y ∈# N ⇒ keep N = keep {#y#}
+      and left: m env = pure A
+      and right: n env = pure B
+      and left_rows: ∀r ∈# A. related datum_has_type cs r
+      and right_rows: ∀s ∈# B. related datum_has_type ds s
+      and typed: scalar_type (cs ++ ds) c = Just t
+    shows filter_join_query decides keep dialect (embed_scalar c) m n env =
+      pure (Multiset.filter (λr. keep (Multiset.map (λs. truth (eval_scalar c (r ++ s))) B)) A)
+proof -
+  have kept: map_result (λT. keep_if (keep T) r) (partner_truths decides dialect env (embed_scalar c) r B) =
+      pure (keep_if (keep (Multiset.map (λs. truth (eval_scalar c (r ++ s))) B)) r)
+    if member: r ∈# A for r
+  proof -
+    have left_row: related datum_has_type cs r
+      using left_rows member
+      by blast
+    have value: map_result truth (evaluate dialect env (r ++ s) (embed_scalar c)) =
+        pure (truth (eval_scalar c (r ++ s)))
+      if partner: s ∈# B for s
+    proof -
+      have right_row: related datum_has_type ds s
+        using right_rows partner
+        by blast
+      show ?thesis
+        using evaluate_embed_pair[OF agrees left_row right_row typed]
+        by simp
+    qed
+    have truths: partner_truths decides dialect env (embed_scalar c) r B =
+        decide_any decides (λs. pure (truth (eval_scalar c (r ++ s)))) B
+      using decide_any_congruence[OF value]
+      by (simp add: partner_truths.def)
+    have decided_keep: keep_if (keep N) r = keep_if (keep {#y#}) r if decided: decides y and present: y ∈# N for y N
+    proof -
+      have keep N = keep {#y#}
+        using decisive decided present
+        by blast
+      then show ?thesis
+        by simp
+    qed
+    have finished: ∀y N. decides y ⇒ y ∈# N ⇒ keep_if (keep N) r = keep_if (keep {#y#}) r
+      using decided_keep
+      by blast
+    show ?thesis
+      using decide_any_pure[OF finished] truths
+      by simp
+  qed
+  have pointwise: ∀r ∈# A.
+      map_result (λT. keep_if (keep T) r) (partner_truths decides dialect env (embed_scalar c) r B) =
+        pure (keep_if (keep (Multiset.map (λs. truth (eval_scalar c (r ++ s))) B)) r)
+    using kept
+    by blast
+  show ?thesis
+    using flat_each_pure[OF pointwise] left right
+    by (simp add: filter_join_query.def keep_if.def bind_guarded_singleton)
+qed
+
+/// Embedded grouping and aggregation have the algebra's groups and
+/// summaries as their single outcome.
+section Aggregates
+
+/// The non-NULL values of an argument column of rows `h r` are those of an
+/// expression over the rows `r` when the column holds its value.
+lemma present_values_projected:
+  assumes column: ∀r ∈# G. column_value (h r) i = eval_scalar e r
+    shows Language.SQL.Algebra.Denotation.present_values (Algebra.Column i) (Multiset.map h G) =
+      Language.SQL.Algebra.Denotation.present_values e G
+proof -
+  have parts: ∀r ∈# G. present_part (column_value (h r) i) = present_part (eval_scalar e r)
+    using column
+    by simp
+  show ?thesis
+    using bind_congruence[OF parts]
+    by (simp add: Language.SQL.Algebra.Denotation.present_values.def Bind.bind_map compose_eq)
+qed
+
+/// The integer values of the only argument of rows listing column `i` of
+/// rows `h r` are those of an expression over the rows `r` when the column
+/// holds its value.
+lemma integers_projected:
+  assumes column: ∀r ∈# G. column_value (h r) i = eval_scalar e r
+    shows integers (Algebra.Column Zero) (Multiset.map (argument_data [i]) (Multiset.map h G)) = integers e G
+proof -
+  have parts: ∀r ∈# G. integer_part (column_value (h r) i) = integer_part (eval_scalar e r)
+    using column
+    by simp
+  show ?thesis
+    using bind_congruence[OF parts]
+    by (simp add: integers.def argument_data.def column_value.def Bind.bind_map compose_eq)
+qed
+
+/// An aggregate computing an aggregate of the algebra on groups of one
+/// integer argument has the algebra's single outcome on every multiset of
+/// such arguments, whatever its listing.
+lemma combine_summary:
+  assumes computes: computes_summary summary a
+      and integers: ∀arguments ∈# M. ∃x. arguments = [x] ∧ datum_has_type (ColumnType IntegerType True) x
+    shows combine_multiset a M = pure (eval_aggregate (summary (Algebra.Column Zero)) M)
+proof -
+  have listed: combine a group = pure (eval_aggregate (summary (Algebra.Column Zero)) M)
+    if enumeration: of_list group = M for group
+  proof -
+    have List.all (λarguments. ∃x. arguments = [x] ∧ datum_has_type (ColumnType IntegerType True) x) group
+      using integers enumeration
+      by (auto simp add: list.every_member Multiset.member.spec)
+    then show ?thesis
+      using computes enumeration
+      by (simp add: computes_summary.def)
+  qed
+  obtain group where enumeration: of_list group = M
+    using multiset.cases
+    by force
+  have ∀o. o ∈ combine_multiset a M ⇔ o = Done (eval_aggregate (summary (Algebra.Column Zero)) M)
+    using listed enumeration
+    by (auto simp add: combine_multiset.def simp del: of_list_eq)
+  then show ?thesis
+    by auto
+qed
+
+/// The argument column of an aggregate of the algebra whose argument is an
+/// integer expression holds integers, possibly NULL.
+lemma integer_arguments:
+  assumes rows: ∀r ∈# G. related datum_has_type cs r
+      and typed: scalar_type cs e = Just c
+      and integer: base c = IntegerType
+      and column: ∀r ∈# G. column_value (h r) i = eval_scalar e r
+    shows ∀arguments ∈# Multiset.map (argument_data [i]) (Multiset.map h G).
+      ∃x. arguments = [x] ∧ datum_has_type (ColumnType IntegerType True) x
+proof -
+  have each_row: datum_has_type (ColumnType IntegerType True) (column_value (h r) i) if member: r ∈# G for r
+  proof -
+    have row: related datum_has_type cs r
+      using rows member
+      by blast
+    have datum_has_type c (column_value (h r) i)
+      using scalar_type_sound[OF row typed] column member
+      by simp
+    then show ?thesis
+      by (rule integer_datum_nullable_column[OF integer])
+  qed
+  show ?thesis
+    using each_row
+    by (auto simp add: member_map argument_data.def)
+qed
+
+/// Under a dialect agreeing with the algebra, the embedding of an aggregate
+/// typed by the algebra, over rows `h r` whose argument column holds the
+/// value of its argument on `r`, has the single outcome of the aggregate
+/// over the rows `r`.
+lemma aggregate_outcomes_embed:
+  assumes agrees: agrees_with_algebra dialect
+      and typed: aggregate_type cs a = Just t
+      and rows: ∀r ∈# G. related datum_has_type cs r
+      and column: ∀r ∈# G. column_value (h r) i = eval_scalar (aggregate_argument a) r
+    shows aggregate_outcomes dialect (embed_aggregate i a) (Multiset.map h G) = pure (eval_aggregate a G)
+proof (cases a)
+  case CountRows
+  then show ?thesis
+    by simp
+next
+  case (Count e)
+  have values: ∀r ∈# G. column_value (h r) i = eval_scalar e r
+    using column Count
+    by simp
+  show ?thesis
+    using present_values_projected[OF values] Count
+    by simp
+next
+  case (CountDistinct e)
+  have values: ∀r ∈# G. column_value (h r) i = eval_scalar e r
+    using column CountDistinct
+    by simp
+  show ?thesis
+    using present_values_projected[OF values] CountDistinct
+    by simp
+next
+  case (Sum e)
+  obtain c where argument: scalar_type cs e = Just c
+             and integer: base c = IntegerType
+    using typed Sum
+    by (cases scalar_type cs e) (auto simp add: summary_type.def)
+  obtain s where named: aggregates dialect "SUM" = Just s
+             and computes: computes_summary Algebra.Sum s
+    using agrees
+    by (auto simp add: agrees_with_algebra.def)
+  have values: ∀r ∈# G. column_value (h r) i = eval_scalar e r
+    using column Sum
+    by simp
+  show ?thesis
+    using combine_summary[OF computes integer_arguments[OF rows argument integer values]]
+          integers_projected[OF values]
+          named Sum
+    by simp
+next
+  case (Min e)
+  obtain c where argument: scalar_type cs e = Just c
+             and integer: base c = IntegerType
+    using typed Min
+    by (cases scalar_type cs e) (auto simp add: summary_type.def)
+  obtain s where named: aggregates dialect "MIN" = Just s
+             and computes: computes_summary Algebra.Min s
+    using agrees
+    by (auto simp add: agrees_with_algebra.def)
+  have values: ∀r ∈# G. column_value (h r) i = eval_scalar e r
+    using column Min
+    by simp
+  show ?thesis
+    using combine_summary[OF computes integer_arguments[OF rows argument integer values]]
+          integers_projected[OF values]
+          named Min
+    by simp
+next
+  case (Max e)
+  obtain c where argument: scalar_type cs e = Just c
+             and integer: base c = IntegerType
+    using typed Max
+    by (cases scalar_type cs e) (auto simp add: summary_type.def)
+  obtain s where named: aggregates dialect "MAX" = Just s
+             and computes: computes_summary Algebra.Max s
+    using agrees
+    by (auto simp add: agrees_with_algebra.def)
+  have values: ∀r ∈# G. column_value (h r) i = eval_scalar e r
+    using column Max
+    by simp
+  show ?thesis
+    using combine_summary[OF computes integer_arguments[OF rows argument integer values]]
+          integers_projected[OF values]
+          named Max
+    by simp
+qed
+
+/// Under a dialect agreeing with the algebra, the embeddings of aggregates
+/// typed by the algebra, reading consecutive argument columns of rows `h r`
+/// that hold the values of their arguments on `r`, have the single outcome
+/// of the aggregates' row over the rows `r`.
+lemma aggregate_row_outcomes_embed:
+  assumes agrees: agrees_with_algebra dialect
+      and typed: traverse (aggregate_type cs) as = Just ts
+      and rows: ∀r ∈# G. related datum_has_type cs r
+      and columns: ∀r ∈# G. project_row (Algebra.column_range i (length as)) (h r) =
+                     project_row (List.map aggregate_argument as) r
+    shows aggregate_row_outcomes dialect (embed_aggregates i as) (Multiset.map h G) = pure (aggregate_row as G)
+using typed columns
+proof (induct as arbitrary: i ts)
+  case Nil
+  then show ?case
+    by (simp add: aggregate_row.def)
+next
+  case (Cons a rest j us)
+  obtain t vs where head: aggregate_type cs a = Just t
+                and tail: traverse (aggregate_type cs) rest = Just vs
+    using Cons.prems(1)
+    by (cases aggregate_type cs a; cases traverse (aggregate_type cs) rest) (auto simp add: map2_eq_just)
+  have first_column: ∀r ∈# G. column_value (h r) j = eval_scalar (aggregate_argument a) r
+    using Cons.prems(2)
+    by (simp add: project_row.def)
+  have other_columns: ∀r ∈# G. project_row (Algebra.column_range (Suc j) (length rest)) (h r) =
+      project_row (List.map aggregate_argument rest) r
+    using Cons.prems(2)
+    by (simp add: project_row.def)
+  have first: aggregate_outcomes dialect (embed_aggregate j a) (Multiset.map h G) = pure (eval_aggregate a G)
+    by (rule aggregate_outcomes_embed[OF agrees head rows first_column])
+  have others: aggregate_row_outcomes dialect (embed_aggregates (Suc j) rest) (Multiset.map h G) =
+      pure (aggregate_row rest G)
+    using Cons.IH tail other_columns
+    by blast
+  show ?case
+    using first others
+    by (simp add: aggregate_row_outcomes.def aggregate_row.def)
+qed
+
+/// Embedded columns of the current row always have the single outcome of
+/// the row's values in those columns.
+lemma any_order_embed_columns:
+  shows any_order (List.map (evaluate dialect env r) (List.map embed_scalar (Algebra.column_range i n))) =
+    pure (project_row (Algebra.column_range i n) r)
+by (induct n arbitrary: i) (auto simp add: project_row.def column_value.def)
+
+/// Under a dialect agreeing with the algebra, the embedding of a grouping
+/// typed by the algebra, over typed rows projected to their keys followed
+/// by their aggregates' arguments, has the single outcome of the algebra's
+/// grouping.
+lemma grouped_outcomes_embed:
+  assumes agrees: agrees_with_algebra dialect
+      and keys: traverse (scalar_type cs) ks = Just key_types
+      and typed: traverse (aggregate_type cs) as = Just ts
+      and rows: ∀r ∈# M. related datum_has_type cs r
+    shows grouped_outcomes dialect env (List.map embed_scalar (Algebra.column_range Zero (length ks)))
+        (embed_aggregates (length ks) as) (Multiset.map (project_row (ks ++ List.map aggregate_argument as)) M) =
+      pure (group_rows ks as M)
+proof -
+  let ?h = project_row (ks ++ List.map aggregate_argument as)
+  have leading: project_row (Algebra.column_range Zero (length ks)) (?h r) = project_row ks r for r
+    using project_row_column_range_left[of (project_row ks r) (project_row (List.map aggregate_argument as) r)]
+    by (simp add: project_row_append)
+  have trailing: project_row (Algebra.column_range (length ks) (length as)) (?h r) =
+      project_row (List.map aggregate_argument as) r for r
+    using project_row_column_range_right[of (project_row ks r) (project_row (List.map aggregate_argument as) r)]
+    by (simp add: project_row_append)
+  have row_outcomes: aggregate_row_outcomes dialect (embed_aggregates (length ks) as) (Multiset.map ?h G) =
+      pure (aggregate_row as G)
+    if group_rows: ∀r ∈# G. related datum_has_type cs r for G
+    using trailing
+    by (auto intro: aggregate_row_outcomes_embed[OF agrees typed group_rows])
+  show ?thesis
+  proof (cases ks)
+    case Nil
+    have whole: aggregate_row_outcomes dialect (embed_aggregates Zero as) (Multiset.map ?h M) =
+        pure (aggregate_row as M)
+      using row_outcomes[OF rows] Nil
+      by simp
+    show ?thesis
+      using whole Nil
+      by simp
+  next
+    case (Cons k rest)
+    let ?key = λr. project_row ks r
+    let ?keyed = Multiset.map (λr. (?key r, ?h r)) M
+    let ?result = λentry : row × multiset (row × row).
+      fst entry ++ aggregate_row as (Multiset.filter (λr. ?key r == fst entry) M)
+    let ?columns = (List.map embed_scalar (Algebra.column_range Zero (length ks)) : list (scalar meaning))
+    have keyed: each (λx. map_result (λkey. (key, x)) (any_order (List.map (evaluate dialect env x) ?columns)))
+        (Multiset.map ?h M) = pure ?keyed
+      using any_order_embed_columns leading
+      by (simp add: each_pure MultisetMap.map_compose compose_eq)
+    let ?aggregates = embed_aggregates (length ks) as
+    have per_group: (λ(key, G). map_result (List.append key) (aggregate_row_outcomes dialect ?aggregates
+        (Multiset.map snd G))) entry = pure (?result entry)
+      if grouped: entry ∈# group_by fst ?keyed for entry
+    proof -
+      obtain key G where pair: entry = (key, G)
+        by (cases entry) auto
+      have filtered: G = Multiset.filter (λx. fst x == key) ?keyed
+        using grouped pair
+        by (simp add: member_group_by)
+      have projected: Multiset.map snd G = Multiset.map ?h (Multiset.filter (λr. ?key r == key) M)
+        using filtered
+        by (simp add: MultisetMap.filter_map MultisetMap.map_compose compose_eq)
+      have group_typed: ∀r ∈# Multiset.filter (λr. ?key r == key) M. related datum_has_type cs r
+        using rows
+        by simp
+      show ?thesis
+        using row_outcomes[OF group_typed] projected pair
+        by simp
+    qed
+    have groups: each (λ(key, G). map_result (List.append key) (aggregate_row_outcomes dialect ?aggregates
+        (Multiset.map snd G))) (group_by fst ?keyed) = pure (Multiset.map ?result (group_by fst ?keyed))
+      using per_group
+      by (auto intro: each_pure_on)
+    have regrouped: Multiset.map ?result (group_by fst ?keyed) = group_rows ks as M
+    proof -
+      have each_group: ∀entry ∈# group_by ?key M.
+          (?result ∘ (λ(key, G). (key, Multiset.map (λr. (?key r, ?h r)) G))) entry =
+            (λ(key, G). key ++ aggregate_row as G) entry
+        by (auto simp add: member_group_by compose_eq)
+      show ?thesis
+        using MultisetMap.map_congruence[OF each_group] Cons
+        by (simp add: group_by_map MultisetMap.map_compose compose_eq)
+    qed
+    show ?thesis
+      using keyed groups regrouped Cons
+      by (simp add: group_outcomes.def)
+  qed
+qed
+
+/// The arguments of aggregates typed by the algebra are typed.
+lemma aggregate_arguments_typed:
+  assumes typed: traverse (aggregate_type cs) as = Just ts
+    shows ∃us. traverse (scalar_type cs) (List.map aggregate_argument as) = Just us
+using typed
+proof (induct as arbitrary: ts)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons a rest vs)
+  obtain t ws where head: aggregate_type cs a = Just t
+                and tail: traverse (aggregate_type cs) rest = Just ws
+    using Cons.prems
+    by (cases aggregate_type cs a; cases traverse (aggregate_type cs) rest) (auto simp add: map2_eq_just)
+  obtain us where others: traverse (scalar_type cs) (List.map aggregate_argument rest) = Just us
+    using Cons.IH tail
+    by blast
+  obtain u where argument: scalar_type cs (aggregate_argument a) = Just u
+    using head
+    by (cases a) (auto simp add: summary_type.def)
+  show ?case
+    using argument others
+    by simp
+qed
+
+/// Projection, and the partner truths deciding semi-joins and anti-joins
+/// as the algebra decides them.
+section Combinators
+
+/// Under a dialect agreeing with the algebra, an embedded projection typed
+/// by the algebra, on a typed input with a single outcome, has the single
+/// outcome of the algebra's projection.
+lemma project_embed:
+  assumes agrees: agrees_with_algebra dialect
+      and input: m env = pure M
+      and rows: ∀r ∈# M. related datum_has_type cs r
+      and typed: traverse (scalar_type cs) es = Just ts
+    shows project_query dialect (List.map embed_scalar es) m env = pure (Multiset.map (project_row es) M)
+proof -
+  have projected: any_order (List.map (evaluate dialect env r) (List.map embed_scalar es)) = pure (project_row es r)
+    if member: r ∈# M for r
+  proof -
+    have row: related datum_has_type cs r
+      using rows member
+      by blast
+    show ?thesis
+      by (rule any_order_embed_scalars[OF agrees row typed])
+  qed
+  have each (λr. any_order (List.map (evaluate dialect env r) (List.map embed_scalar es))) M =
+      pure (Multiset.map (project_row es) M)
+    using projected
+    by (auto intro: each_pure_on)
+  then show ?thesis
+    using input
+    by (simp add: project_query.def)
+qed
+
+/// A semi-join stopping at a true partner keeps the row as the algebra's
+/// does. The statement quantifies the partner truth `y` and the multiset `N`
+/// because it discharges the `decisive` hypothesis of [`filter_join_embed`],
+/// which the embedding theorem supplies with `[OF …]`.
+lemma semi_join_decisive:
+  shows ∀y N. y = Truth ⇒ y ∈# N ⇒
+    (notb (Multiset.every (λt. notb (t == Truth)) N)) = (notb (Multiset.every (λt. notb (t == Truth)) {#y#}))
+using every_false[of Truth]
+by auto
+
+/// An anti-join stopping at a true partner drops the row as the algebra's
+/// does. Like [`semi_join_decisive`], it is stated for every `y` and `N` to
+/// discharge the `decisive` hypothesis of [`filter_join_embed`].
+lemma anti_join_decisive:
+  shows ∀y N. y = Truth ⇒ y ∈# N ⇒
+    Multiset.every (λt. notb (t == Truth)) N = Multiset.every (λt. notb (t == Truth)) {#y#}
+using every_false[of Truth]
+by auto
+
+/// A null-aware anti-join stopping at a partner that is not false drops the
+/// row as the algebra's does. Like [`semi_join_decisive`], it is stated for
+/// every `y` and `N` to discharge the `decisive` hypothesis of
+/// [`filter_join_embed`].
+lemma null_aware_anti_join_decisive:
+  shows ∀y N. y ≠ Falsehood ⇒ y ∈# N ⇒
+    Multiset.every (· == Falsehood) N = Multiset.every (· == Falsehood) {#y#}
+proof -
+  have deciding: Multiset.every (· == Falsehood) N = Multiset.every (· == Falsehood) {#y#}
+    if undecided: y ≠ Falsehood and present: y ∈# N for y N
+    using every_false[of y N] every_false[of y {#y#}] undecided present
+    by auto
+  show ?thesis
+    using deciding
+    by blast
+qed
+
+/// The truths of the condition with every partner decide a semi-join as
+/// the algebra does.
+lemma semi_join_keeps:
+  shows (notb (Multiset.every (λt. notb (t == Truth)) (Multiset.map (λs. truth (eval_scalar c (r ++ s))) B))) =
+    has_partner c r B
+by (simp add: has_partner.def holds.def Multiset.every.def MultisetMap.filter_map compose_eq)
+
+/// The truths of the condition with every partner decide `NOT EXISTS` as
+/// the algebra does.
+lemma anti_join_keeps:
+  shows Multiset.every (λt. notb (t == Truth)) (Multiset.map (λs. truth (eval_scalar c (r ++ s))) B) =
+    anti_keeps Algebra.NotExists c r B
+by (simp add: holds.def Multiset.every.def MultisetMap.filter_map compose_eq)
+
+/// The truths of the condition with every partner decide `NOT IN` as the
+/// algebra does.
+lemma null_aware_anti_join_keeps:
+  shows Multiset.every (· == Falsehood) (Multiset.map (λs. truth (eval_scalar c (r ++ s))) B) =
+    anti_keeps Algebra.NotIn c r B
+by (simp add: Multiset.every.def MultisetMap.filter_map compose_eq)
+
+/// The embedding theorem: a typed query of the algebra has the algebra's
+/// bag as its single outcome.
+section Queries
+
+/// The embedding theorem: under a dialect agreeing with the algebra, a
+/// query of the algebra typed by a schema has, on every instance of the
+/// schema and in every environment, exactly one outcome, the algebra's
+/// denotation.
+///
+/// **Proof idea.** By induction on the query. The rows each combinator
+/// reads are typed by [`type_safety`], so its embedded expressions have the
+/// algebra's values ([`evaluate_embed_scalar`]); evaluation over a bag of
+/// single outcomes is the image of the bag ([`each_pure_on`]); and a join
+/// that may stop at a deciding partner decides as the algebra does
+/// ([`filter_join_embed`]).
+theorem embed_outcomes:
+    fixes S : schema τ
+      and D : τ → multiset row
+      and q : Algebra.query τ
+  assumes agrees: agrees_with_algebra dialect
+      and stored: instance_of S D
+      and typed: type_of S q = Just cs
+    shows outcomes dialect D (embed q) env = pure (eval D q)
+using typed
+proof (induct q arbitrary: cs)
+  case (Table t ts)
+  then show ?case
+    by simp
+next
+  case (Literal rs ts)
+  then show ?case
+    by simp
+next
+  case (Project es input ts)
+  obtain ds where input_typed: type_of S input = Just ds
+              and projected: traverse (scalar_type ds) es = Just ts
+    using Project.prems
+    by (cases type_of S input) auto
+  have input_value: outcomes dialect D (embed input) env = pure (eval D input)
+    using Project.IH input_typed
+    by blast
+  have rows: ∀r ∈# eval D input. related datum_has_type ds r
+    using type_safety[OF stored input_typed]
+    by blast
+  show ?case
+    using project_embed[OF agrees input_value rows projected]
+    by simp
+next
+  case (Where c input ts)
+  obtain t where input_typed: type_of S input = Just ts
+             and condition: scalar_type ts c = Just t
+    using Where.prems
+    by (cases type_of S input; cases scalar_type ts c) (auto simp add: condition_typed.def)
+  have input_value: outcomes dialect D (embed input) env = pure (eval D input)
+    using Where.IH input_typed
+    by blast
+  have rows: ∀r ∈# eval D input. related datum_has_type ts r
+    using type_safety[OF stored input_typed]
+    by blast
+  show ?case
+    using where_rows_embed[OF agrees rows condition] input_value
+    by (simp add: where_query.def)
+next
+  case (Cross a b ts)
+  obtain ds es where left_typed: type_of S a = Just ds
+                 and right_typed: type_of S b = Just es
+    using Cross.prems
+    by (cases type_of S a; cases type_of S b) (auto simp add: map2_eq_just)
+  have values: outcomes dialect D (embed a) env = pure (eval D a) ∧
+      outcomes dialect D (embed b) env = pure (eval D b)
+    using Cross.IH left_typed right_typed
+    by blast
+  show ?case
+    using values
+    by (simp add: cross_query.def combine_query.def)
+next
+  case (LeftJoin width c a b ts)
+  obtain ds es where left_typed: type_of S a = Just ds
+                 and right_typed: type_of S b = Just es
+                 and joined: left_join_type width c ds es = Just ts
+    using LeftJoin.prems
+    by (cases type_of S a; cases type_of S b) (auto simp add: map2_eq_just)
+  obtain t where condition: scalar_type (ds ++ es) c = Just t
+    using joined
+    by (cases scalar_type (ds ++ es) c) (auto simp add: left_join_type.def condition_typed.def)
+  have left_value: outcomes dialect D (embed a) env = pure (eval D a)
+    using LeftJoin.IH left_typed
+    by blast
+  have right_value: outcomes dialect D (embed b) env = pure (eval D b)
+    using LeftJoin.IH right_typed
+    by blast
+  have left_rows: ∀r ∈# eval D a. related datum_has_type ds r
+    using type_safety[OF stored left_typed]
+    by blast
+  have right_rows: ∀s ∈# eval D b. related datum_has_type es s
+    using type_safety[OF stored right_typed]
+    by blast
+  show ?case
+    using left_join_embed[OF agrees left_value right_value left_rows right_rows condition]
+    by simp
+next
+  case (SemiJoin c a b ts)
+  obtain ds es where left_typed: type_of S a = Just ds
+                 and right_typed: type_of S b = Just es
+                 and joined: semi_join_type c ds es = Just ts
+    using SemiJoin.prems
+    by (cases type_of S a; cases type_of S b) (auto simp add: map2_eq_just)
+  obtain t where condition: scalar_type (ds ++ es) c = Just t
+    using joined
+    by (cases scalar_type (ds ++ es) c) (auto simp add: semi_join_type.def condition_typed.def)
+  have left_value: outcomes dialect D (embed a) env = pure (eval D a)
+    using SemiJoin.IH left_typed
+    by blast
+  have right_value: outcomes dialect D (embed b) env = pure (eval D b)
+    using SemiJoin.IH right_typed
+    by blast
+  have left_rows: ∀r ∈# eval D a. related datum_has_type ds r
+    using type_safety[OF stored left_typed]
+    by blast
+  have right_rows: ∀s ∈# eval D b. related datum_has_type es s
+    using type_safety[OF stored right_typed]
+    by blast
+  show ?case
+    using filter_join_embed[OF agrees semi_join_decisive left_value right_value left_rows right_rows condition]
+    by (simp add: semi_join_keeps)
+next
+  case (AntiJoin mode c a b ts)
+  obtain ds es where left_typed: type_of S a = Just ds
+                 and right_typed: type_of S b = Just es
+                 and joined: semi_join_type c ds es = Just ts
+    using AntiJoin.prems
+    by (cases type_of S a; cases type_of S b) (auto simp add: map2_eq_just)
+  obtain t where condition: scalar_type (ds ++ es) c = Just t
+    using joined
+    by (cases scalar_type (ds ++ es) c) (auto simp add: semi_join_type.def condition_typed.def)
+  have left_value: outcomes dialect D (embed a) env = pure (eval D a)
+    using AntiJoin.IH left_typed
+    by blast
+  have right_value: outcomes dialect D (embed b) env = pure (eval D b)
+    using AntiJoin.IH right_typed
+    by blast
+  have left_rows: ∀r ∈# eval D a. related datum_has_type ds r
+    using type_safety[OF stored left_typed]
+    by blast
+  have right_rows: ∀s ∈# eval D b. related datum_has_type es s
+    using type_safety[OF stored right_typed]
+    by blast
+  show ?case
+  proof (cases mode)
+    case NotExists
+    then show ?thesis
+      using filter_join_embed[OF agrees anti_join_decisive left_value right_value left_rows right_rows condition]
+      by (simp add: anti_join_keeps)
+  next
+    case NotIn
+    then show ?thesis
+      using filter_join_embed[OF agrees null_aware_anti_join_decisive left_value right_value left_rows right_rows
+                                 condition]
+      by (simp add: null_aware_anti_join_keeps)
+  qed
+next
+  case (Distinct input ts)
+  have input_value: outcomes dialect D (embed input) env = pure (eval D input)
+    using Distinct.IH Distinct.prems
+    by auto
+  then show ?case
+    by simp
+next
+  case (UnionAll a b ts)
+  obtain ds es where left_typed: type_of S a = Just ds
+                 and right_typed: type_of S b = Just es
+    using UnionAll.prems
+    by (cases type_of S a; cases type_of S b) (auto simp add: map2_eq_just)
+  have values: outcomes dialect D (embed a) env = pure (eval D a) ∧
+      outcomes dialect D (embed b) env = pure (eval D b)
+    using UnionAll.IH left_typed right_typed
+    by blast
+  show ?case
+    using values
+    by (simp add: combine_query.def)
+next
+  case (IntersectAll a b ts)
+  obtain ds es where left_typed: type_of S a = Just ds
+                 and right_typed: type_of S b = Just es
+    using IntersectAll.prems
+    by (cases type_of S a; cases type_of S b) (auto simp add: map2_eq_just)
+  have values: outcomes dialect D (embed a) env = pure (eval D a) ∧
+      outcomes dialect D (embed b) env = pure (eval D b)
+    using IntersectAll.IH left_typed right_typed
+    by blast
+  show ?case
+    using values
+    by (simp add: combine_query.def)
+next
+  case (ExceptAll a b ts)
+  obtain ds es where left_typed: type_of S a = Just ds
+                 and right_typed: type_of S b = Just es
+    using ExceptAll.prems
+    by (cases type_of S a; cases type_of S b) (auto simp add: map2_eq_just)
+  have values: outcomes dialect D (embed a) env = pure (eval D a) ∧
+      outcomes dialect D (embed b) env = pure (eval D b)
+    using ExceptAll.IH left_typed right_typed
+    by blast
+  show ?case
+    using values
+    by (simp add: combine_query.def)
+next
+  case (Aggregate ks as input ts)
+  obtain ds where input_typed: type_of S input = Just ds
+              and grouped: map2 List.append (traverse (scalar_type ds) ks) (traverse (aggregate_type ds) as) = Just ts
+    using Aggregate.prems
+    by (cases type_of S input) auto
+  obtain key_types value_types where keys: traverse (scalar_type ds) ks = Just key_types
+                                 and aggregated: traverse (aggregate_type ds) as = Just value_types
+    using grouped
+    by (cases traverse (scalar_type ds) ks; cases traverse (aggregate_type ds) as) (auto simp add: map2_eq_just)
+  obtain argument_types where arguments: traverse (scalar_type ds) (List.map aggregate_argument as) = Just argument_types
+    using aggregate_arguments_typed[OF aggregated]
+    by blast
+  have projected: traverse (scalar_type ds) (ks ++ List.map aggregate_argument as) = Just (key_types ++ argument_types)
+    using traverse_append keys arguments
+    by simp
+  have input_value: outcomes dialect D (embed input) env = pure (eval D input)
+    using Aggregate.IH input_typed
+    by blast
+  have rows: ∀r ∈# eval D input. related datum_has_type ds r
+    using type_safety[OF stored input_typed]
+    by blast
+  show ?case
+    using project_embed[OF agrees input_value rows projected] grouped_outcomes_embed[OF agrees keys aggregated rows]
+    by (simp add: aggregate_query.def)
+qed

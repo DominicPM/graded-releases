@@ -1,0 +1,692 @@
+/// The configurations of the OCaml abstract machine: its controls, frames,
+/// threads, shared state and outcomes, the headers of its memory blocks, and
+/// the evaluation policy.
+///
+/// The machine is a CEK machine over the nominal terms of
+/// [`theory@Language.OCaml.Syntax.Terms`]. A [`thread`] has a [`control`],
+/// the term it evaluates in an environment or the value it returns or
+/// raises; a stack of [`frame`]s, the continuation, innermost first; the
+/// view of the memory model; and the domain it runs, with that domain's
+/// local storage. Threads share a [`state`]: the memory, whose blocks carry
+/// the [`block_header`]s defined here, the counters that give objects,
+/// extension constructors and domains their identities, the slots of the
+/// predefined exceptions, the values registered with the runtime, the
+/// compilation units linked so far, and the external world of
+/// [`theory@Language.OCaml.Semantics.World`]: the files and streams of the
+/// program's descriptors, the output it has produced and the channels of
+/// the runtime.
+///
+/// The controls and frames are shaped so that the step relation is
+/// compositional, and the bundle [`MachineNotation`] writes its rules over
+/// [`configuration`]s, the control and frames of a thread. A thread is finished exactly when it returns or raises
+/// with no frame left, and its [`outcome`] is read off by
+/// [`finished`] without search. A frame records only what the steps of the
+/// frames above it cannot change, so a step that does not reach the bottom of
+/// a stack is a step of every extension of it. Every memory access is a step
+/// of its own: a nonatomic store first claims its cell and then completes in
+/// the control [`Storing`], matching loads mutable fields one at a time in
+/// the control [`constant@Matching`], structural comparison and hashing walk
+/// values in the controls [`Comparing`] and [`Hashing`], and a copy loads
+/// the cells of a block one at a time in the control [`Copying`] and stores
+/// into cells one at a time under the frame [`Writing`].
+///
+/// OCaml leaves the evaluation order of the subterms of a node unspecified,
+/// so the machine takes it from a [`policy`], which also says which mutable
+/// record fields are deliberately racy. Statements about programs quantify
+/// over policies.
+theory Language.OCaml.Semantics.Configuration where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Container
+open import Data.List.Equality
+open import Data.List.Prefix
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Data.Word.Type
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Semantics.World
+open import Language.OCaml.Syntax.Flags
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Programs
+open import Language.OCaml.Syntax.References
+open import Language.OCaml.Syntax.Terms
+open import Sets.Finite.Dimension
+
+/// The cases a search tries, which say what a failed search does.
+data case_kind
+  /// The value cases of a `match`, `function`, `let` or parameter, which
+  /// also hold the exception cases of a `match`: a value no case matches
+  /// raises `Match_failure`, and an exception no case matches is raised
+  /// again.
+  = ValueCases
+  /// The cases of a `try`, which match the exception raised as a value: an
+  /// exception no case matches is raised again.
+  | ExceptionCases
+  /// The effect cases of a `match`, with the block of the continuation
+  /// captured: an effect no case matches is performed again.
+  | EffectCases block
+
+/// A search for the case that matches a value, as `match`, `try`, `function`
+/// and `let` make.
+structure case_search α =
+  /// The symbol of the node searching, whose source location a
+  /// `Match_failure` reports.
+  search_symbol : symbol,
+  /// The cases searched.
+  search_kind : case_kind,
+  /// What is matched: the value returned or the exception raised, which
+  /// the cases of `try` match as a value.
+  search_scrutinee : subject α,
+  /// The cases not yet tried, in order.
+  search_cases : cases α,
+  /// The environment of the cases.
+  search_environment : environment α
+
+/// The mutable cells a search has loaded so far, with their values.
+alias loaded_cells α = list (location × value α)
+
+/// The extension slots of the predefined exceptions, by name.
+alias exception_slots = list (string × block)
+
+/// The polymorphic comparisons of the standard library.
+data comparison
+  /// `compare`, a total order in which `nan` equals itself and is below every
+  /// other float.
+  = TotalCompare
+  /// `=`.
+  | StructuralEqual
+  /// `<>`.
+  | StructuralNotEqual
+  /// `<`.
+  | StructuralLess
+  /// `<=`.
+  | StructuralLessEqual
+  /// `>`.
+  | StructuralGreater
+  /// `>=`.
+  | StructuralGreaterEqual
+
+/// A class body whose fields an object's construction is walking: the
+/// fields left, the methods the fields walked define, the environment of
+/// the body, its self pattern, and the inherited methods, by name, whose
+/// atoms the body that inherits it binds once its walk is done.
+structure field_walk α =
+  /// The fields not yet walked, in order.
+  walk_fields : list (term α),
+  /// The methods the fields walked define, in order, each by its name and
+  /// the chain of its function of the object, closed in the body's
+  /// environment once the walk is done, when the ancestors' methods that
+  /// `super#m` calls are bound.
+  walk_methods : list (string × term α),
+  /// The environment of the class body.
+  walk_environment : environment α,
+  /// The pattern binding the object in the body's initialisers.
+  walk_self : term α,
+  /// The atoms of the inheriting body that stand for the inherited methods,
+  /// by name.
+  walk_inherited : list (string × α)
+
+/// An object under construction: what the fields walked so far define.
+structure construction α =
+  /// The object's identity.
+  construction_identity : ℕ,
+  /// Its instance variables by name, in the order of their cells, each with
+  /// the discipline of its cell and its initial value.
+  construction_variables : list (string × discipline × value α),
+  /// Its methods by name, each a function of the object.
+  construction_methods : list (string × value α),
+  /// Its initialisers in order, each with the environment of its class body
+  /// and that body's self pattern.
+  construction_initialisers : list (term α × environment α × term α),
+  /// The class bodies being walked, the innermost, an inherited one, first.
+  construction_walks : list (field_walk α)
+
+/// The copy `{< x₁ = e₁; … >}` of an object, once the cells of the object
+/// have been loaded: what its block will hold.
+structure object_copy α =
+  /// The copy's identity.
+  copy_identity : ℕ,
+  /// Its instance variables by name, in the order of their cells, each with
+  /// the discipline of its cell.
+  copy_variables : list (string × discipline),
+  /// Its methods by name, those of the object copied.
+  copy_methods : list (string × value α),
+  /// The values of its cells: the object's, with those of the instance
+  /// variables overridden so far replaced.
+  copy_values : list (value α)
+
+/// A group of simultaneous nonrecursive bindings after opening its one
+/// common scope. Each pattern and the continuation use the same free atoms
+/// throughout evaluation of the group, in every order the policy permits.
+structure binding_group α =
+  /// The source symbol, an expression let or a structure definition.
+  group_symbol : symbol,
+  /// The right-hand sides, in source order and outside the binding scope.
+  group_expressions : list (term α),
+  /// The patterns in the chosen opening of the scope.
+  group_patterns : list (term α),
+  /// The expression body or remaining structure in that same opening.
+  group_body : term α
+
+/// A frame of the continuation: what to do with the value or exception of
+/// the computation above it.
+data frame α
+  /// Evaluate the strict subterms of a node, in the order the policy chose:
+  /// the node, its environment, the values computed so far by position, and
+  /// the positions still to evaluate. When none remains, the node's rule
+  /// combines the values.
+  = Gather (term α) (environment α) (list (ℕ × value α)) (list ℕ)
+  /// Apply the value returned to the remaining arguments, as an application
+  /// of a function to more arguments than its parameters takes.
+  | ApplyRest (list (value α))
+  /// Apply the function to the value returned, the default of its optional
+  /// parameter, followed by the remaining arguments.
+  | Defaulting (value α) (list (value α))
+  /// Return the value returned, that of a function applied to the
+  /// arguments of a partial application before an omitted one, as the
+  /// partial application of it to the remaining arguments.
+  | Omitting (list (argument_label × maybe (value α)))
+  /// Handle the value, exception or effect of a scrutinee with the cases of a
+  /// `match` or `try`: the node's symbol, its cases and their environment.
+  | Handler symbol (cases α) (environment α)
+  /// Continue a case whose guard is being evaluated: on `true` evaluate the
+  /// body in the environment of the case, on `false` resume the search.
+  | Guard (term α) (environment α) (case_search α)
+  /// Resume a search that is forcing the lazy value of the block, with the
+  /// cells loaded so far, once the lazy value returns its value.
+  | ResumeMatching block (case_search α) (loaded_cells α)
+  /// Run the body of a `for` loop: its direction, the next value of the
+  /// index and the bound, the body binding the index, and its environment.
+  | ForLoop direction ℤ ℤ (term α) (environment α)
+  /// Store the values left into the cells of the block from the position
+  /// on, one cell at a time, and then return the value.
+  | Writing block ℕ (list (value α)) (value α)
+  /// Match the value returned by the expression of a binding of a `let`
+  /// without `rec`, or of a `let` item, against its pattern, and then
+  /// evaluate the next binding's expression, or the body or the rest once
+  /// none is left: the opened group, its environment, the bindings of the patterns
+  /// matched so far, and the positions of the bindings left, the one being
+  /// evaluated first, in the order the policy chose.
+  | Binding (binding_group α) (environment α) (environment α) (list ℕ)
+  /// Record in the block of the lazy value being forced the value returned,
+  /// or the exception raised, which forcing it again raises again.
+  | Forcing block
+  /// Return the value a primitive returns at the kind of result its
+  /// declaration gives it: a character returned at `int` as its code, and
+  /// an `int` returned at `char` as the character with that code.
+  | Declaring declared_kind
+  /// Initialise the fixed cells of a block allocated for a recursive
+  /// definition with the components of the value returned.
+  | Filling block
+  /// Evaluate the definitions left of the values of a `let rec` into their
+  /// blocks, each under a [`Filling`] frame, and then the body of the
+  /// `let rec`, or the rest of its item, in the environment of the group.
+  | RecursiveValues (list (block × term α)) (term α) (environment α)
+  /// Continue defining the values of a `let rec` with the value returned by
+  /// its next definition that does not use the group: the `let rec`
+  /// expression or item, its environment, the blocks allocated and the
+  /// values of such definitions so far.
+  | Computing (term α) (environment α) (list block) (list (value α))
+  /// Add components to the module value the rest of a structure returns:
+  /// the components of the items evaluated before it, by name and name
+  /// space.
+  | Export (components α)
+  /// Restrict the module value returned by the coercion the type checker
+  /// computed for its signature.
+  | Restrict coercion
+  /// Run the initialisers of a new object, each in its environment, which
+  /// binds the object to its class body's self pattern, then return the
+  /// object.
+  | RunInitialisers (value α) (list (term α × environment α))
+  /// Continue the construction of an object with the value of the field
+  /// expression evaluated: the initial value of an instance variable, or the
+  /// class an `inherit` field inherits.
+  | FieldValue (construction α) (term α)
+  /// Create an object of the class body returned, as `new c`, an immediate
+  /// object and applying `new c` of a class `c` with parameters do, or
+  /// return `new` of the class function returned when the class still
+  /// takes parameters.
+  | Instantiate
+  /// Override the instance variables left of the copy of an object, each in
+  /// order with the value of its expression in the environment, and then
+  /// allocate the copy: the copy, the variables left by name with their
+  /// expressions, and the environment.
+  | Overriding (object_copy α) (list (string × term α)) (environment α)
+  /// Override the instance variable of the name in the copy of an object
+  /// with the value returned, and then continue as an [`Overriding`] frame
+  /// with the variables left.
+  | Overridden (object_copy α) string (list (string × term α)) (environment α)
+  /// Write the outcome of a spawned domain into the result cell of its
+  /// block, then return `()`.
+  | JoinWrite block
+  /// The bottom of a stack that a deep handler of effects runs a
+  /// computation on: the handler's functions for a value returned, an
+  /// exception raised and an effect performed, as the fields `retc`, `exnc`
+  /// and `effc` of `Effect.Deep.handler` give them.
+  | DeepHandler (value α) (value α) (value α)
+  /// Consume a continuation whose handler has been replaced: answer the
+  /// stack returned, or no stack if the continuation was already resumed.
+  | Consume block
+  /// Store the result returned into the termination state of a spawned
+  /// domain's block.
+  | JoinStore block
+  /// Link the module returned as the compilation unit of the name, then run
+  /// the units left.
+  | LinkUnit string (program α)
+  /// Initialise the block of a module of a `module rec`, or of a class of a
+  /// `class … and …`, with the module or class returned, then evaluate the
+  /// bodies left into their blocks, and then the rest of the structure in
+  /// its environment.
+  | FillBlock block (list (block × term α)) (term α) (environment α)
+  /// Register the channel whose block is returned with the runtime, on the
+  /// descriptor, as an output channel when the flag is set and an input
+  /// channel otherwise, then return it.
+  | Registering bool ℕ
+  /// Write the text returned to the channel, as `caml_ml_output_bytes`
+  /// does once the bytes it writes have been copied out of their block.
+  | Outputting (value α)
+  /// Put the bytes left into the channel's buffer one at a time, writing
+  /// the buffer out when it is full, as `caml_putword` puts the bytes of a
+  /// word, and then flush the channel if it is unbuffered.
+  | Putting (value α) (list ℕ)
+  /// Add the byte returned to the word read so far from the channel, as
+  /// `caml_getword` does, given the number of bytes still to read after
+  /// it: read the next, or answer the word, sign-extended from 32 bits,
+  /// when none is left.
+  | Getting (value α) ℕ ℕ
+
+/// A continuation: a stack of frames, innermost first.
+alias stack α = list (frame α)
+
+/// What a comparison or a hash visits: a value, the content of a mutable
+/// cell, which is read with one load when it is visited, or a part of the
+/// runtime's representation of a value that the machine does not hold as a
+/// value.
+data visited α
+  /// A value.
+  = Known (value α)
+  /// The content of a mutable cell, not yet read.
+  | InCell location
+  /// A byte sequence being read cell by cell, as hashing reads it before
+  /// mixing it as a string: the codes of the bytes read, in order, and the
+  /// cells still to read.
+  | ReadingBytes (list ℕ) (list location)
+  /// A block of the tag with the fields, whose tag reading a cell decided:
+  /// a nonempty array once its first element has been read.
+  | ReadBlock ℕ (list (visited α))
+  /// A function of the runtime that the machine does not represent: the
+  /// closure that the cell of a lazy value holds while it is not forced, or
+  /// after its forcing raised.
+  | HiddenClosure
+
+/// The pairs a polymorphic comparison has still to compare, in order.
+alias comparison_worklist α = list (visited α × visited α)
+
+/// What a polymorphic hash has still to visit, breadth first.
+alias hashing_queue α = list (visited α)
+
+/// What a copy does with the values it has loaded from the cells of a
+/// block, in order.
+data copy_purpose α
+  /// Return the characters loaded as a string, as `%bytes_to_string` does.
+  = ToText
+  /// Store the values loaded into the cells of the block from the position
+  /// on, as the blits of byte sequences do, and then return `()`.
+  | StoreInto block ℕ
+  /// Allocate a mutable record of the shape, whose type has the fields of
+  /// the first labels, holding the values loaded with the fields of the
+  /// second labels replaced by the values given: the copy
+  /// `{r with l₁ = e₁; …}` of a record with a mutable field.
+  | CopyRecord shape (list label_reference) (list label_reference) (list (value α))
+  /// Copy an object with the instance variables and the methods given, as
+  /// `{< x₁ = e₁; … >}` does: the copy takes the next identity, and then the
+  /// instance variables of the names given are overridden, in order, with
+  /// the values of their expressions in the environment.
+  | CopyObject (list (string × discipline)) (list (string × value α)) (list (string × term α)) (environment α)
+
+/// The control of a thread: what it is doing now.
+data control α
+  /// Evaluate a term in an environment.
+  = Evaluating (term α) (environment α)
+  /// Return a value to the innermost frame.
+  | Return (value α)
+  /// Raise an exception, unwinding to the innermost handler.
+  | Raise (value α)
+  /// Perform an effect, with the frames captured so far, innermost first,
+  /// unwinding to the innermost handler with effect cases.
+  | Perform (value α) (stack α)
+  /// Give an effect to the handler below, its frames captured as the stack
+  /// of the block: the handler is given the effect and a new continuation
+  /// of that stack.
+  | Captured (value α) block
+  /// Complete a nonatomic store to a claimed location.
+  | Storing location (value α)
+  /// Load the cells left, one at a time, after the values loaded so far,
+  /// and then use the values as the purpose says.
+  | Copying (list location) (list (value α)) (copy_purpose α)
+  /// Select the case of a search that matches its scrutinee, with the
+  /// mutable cells loaded so far in this selection and their values.
+  | Matching (case_search α) (loaded_cells α)
+  /// Combine the values of the strict subterms of a node, in the order of
+  /// their positions, by the node's rule: the node and its environment.
+  | Combining (term α) (environment α) (list (value α))
+  /// Apply a function to arguments.
+  | Applying (value α) (list (value α))
+  /// Call a primitive declared by `external`, by its declared name, with as
+  /// many arguments as it takes.
+  | Calling string (list (value α))
+  /// Allocate the blocks of the modules of a `module rec`, one at a time:
+  /// the atoms and source names of the modules left, the blocks allocated
+  /// so far by name, the bodies of the modules, the rest of the structure
+  /// and its environment.
+  | DefiningModules (list (α × name)) (list (name × block)) (list (term α)) (term α)
+      (environment α)
+  /// Allocate the blocks of the classes of a `class … and …`, one at a time:
+  /// the atoms and source names of the classes left, the blocks allocated
+  /// so far by name, the bodies of the classes, the rest of the structure
+  /// and its environment.
+  | DefiningClasses (list (α × name)) (list (name × block)) (list (term α)) (term α)
+      (environment α)
+  /// Construct an object by walking the fields of its class.
+  | Constructing (construction α)
+  /// Define the values of a `let rec` that are not functions: allocate the
+  /// blocks of its constructive values one at a time, and then evaluate its
+  /// definitions that do not use the group in order. It holds the
+  /// `let rec` expression or item, its environment, the blocks allocated so
+  /// far and the values of the definitions evaluated so far.
+  | DefiningValues (term α) (environment α) (list block) (list (value α))
+  /// Initialise the fixed cells of a block from a position onwards with the
+  /// values left, then return a value.
+  | Initialising block ℕ (list (value α)) (value α)
+  /// Compare pairs of values left to right, the first difference deciding.
+  | Comparing comparison (comparison_worklist α)
+  /// Hash values breadth first: the values queued, the number of meaningful
+  /// values still to mix, the room left in the queue, and the hash so far.
+  | Hashing (hashing_queue α) ℕ ℕ (word 32)
+  /// The program has ended by `exit` with this status: the thread acts no
+  /// more, whatever frames it had.
+  | Exiting ℤ
+
+/// The header of a memory block: what the block represents.
+data block_header α
+  /// An immutable structured value built by a recursive definition, whose
+  /// fixed cells are its components.
+  = ImmutableBlock shape
+  /// A mutable structured value, such as a `ref`, a record with a mutable
+  /// field or a constructor with a mutable inline record, whose cells are
+  /// its fields.
+  | MutableBlock shape
+  /// An array, whose cells are its elements.
+  | ArrayBlock
+  /// A byte sequence of type `bytes`, whose cells hold its characters.
+  | ByteBlock
+  /// An `Atomic.t`, whose single cell is accessed atomically.
+  | AtomicBlock
+  /// A lazy value, whose single cell holds its state: [`Suspended`],
+  /// [`BeingForced`], [`Forced`] or [`Failed`].
+  | LazyBlock
+  /// An object: its identity, its instance variables by name in the order
+  /// of its cells, which hold them, each with the discipline of its cell,
+  /// and its methods by name.
+  | ObjectBlock ℕ (list (string × discipline)) (list (string × value α))
+  /// The stack of a fiber: its frames, innermost first. It has no cells.
+  | StackBlock (stack α)
+  /// A continuation of an effect. Its first cell holds the continuation's
+  /// stack until the continuation is resumed, and then no stack; its
+  /// second, fixed, holds the stack of the continuation's last fiber, which
+  /// `%field1` reads for the standard library.
+  | ContinuationBlock
+  /// The slot of an extension constructor: its name and identity.
+  | SlotBlock string ℕ
+  /// A module of a `module rec`, whose single fixed cell holds the module
+  /// once its body has been evaluated.
+  | ModuleBlock
+  /// A class of a `class … and …`, whose single fixed cell holds the class
+  /// once its body has been evaluated.
+  | ClassBlock
+  /// A block owned by the runtime, such as a mutex, a condition, a domain
+  /// or a channel, by its kind.
+  | RuntimeBlock string
+
+/// The shape of an immutable block, the header observation of
+/// [`unfolds`].
+fun header_shape : block_header α → maybe shape where
+  header_shape (ImmutableBlock form) = Just form |
+  header_shape h = Nothing
+
+/// The header of a `ref`: the predefined record type
+/// `'a ref = { mutable contents : 'a }`.
+def reference_header : block_header α where
+  reference_header = MutableBlock (RecordShape RegularRecord ["contents"])
+
+/// The change of `Atomic.exchange` storing `w`: it replaces the value read
+/// by `w`.
+def exchange_change : value α → value α → maybe (value α) → prop where
+  exchange_change w v outcome = outcome = Just w
+
+/// The change of `Atomic.compare_and_set` replacing `expected` by `desired`,
+/// where `equality v expected answer` holds of the answers the comparison of
+/// the value read `v` with `expected` may give: the value is replaced when
+/// the answer is true and kept when it is false.
+def compare_and_set_change :
+    (value α → value α → bool → prop) → value α → value α → value α → maybe (value α) → prop where
+  compare_and_set_change equality expected desired v outcome =
+    ∃answer. equality v expected answer ∧ outcome = if answer then Just desired else Nothing
+
+/// The shape of a block of mutable structured data, the header observation
+/// a match makes of a constructor with a mutable inline record.
+fun header_mutable_shape : block_header α → maybe shape where
+  header_mutable_shape (MutableBlock form) = Just form |
+  header_mutable_shape h = Nothing
+
+/// The memory models of the machine, over memory states `σ` and views `ν`:
+/// their blocks carry the machine's headers and their cells its values.
+alias machine_memory σ ν α = memory_model σ ν (block_header α) (value α)
+
+/// The part of a thread that most steps change: its control and its
+/// continuation, written `⟨c; K⟩` in [`MachineNotation`].
+structure configuration α =
+  /// What the thread is doing.
+  configuration_control : control α,
+  /// The continuation, innermost frame first.
+  configuration_frames : stack α
+
+/// Notation for the machine's configurations and steps, in the forms that
+/// the rules of the step relations are written in.
+///
+/// - `⟨c; K⟩` is the configuration of the control `c` with the frames `K`.
+/// - `x ⟶[R] y` is a step `R x y` between configurations, such as a
+///   head step, which changes nothing else.
+/// - `⟨c; K; m; V⟩ ⟶[R] ⟨c'; K'; m'; V'⟩` is a step that also changes the
+///   memory `m` and the view `V` of the thread, as a memory access does.
+/// - `(t, s) ⟶[R] (t', s') ⊳ forks` is a step of the thread `t` in the
+///   state `s`, starting the threads `forks`.
+///
+/// The step forms are read with any relation `R`; each relation's theory
+/// gives the notation that prints it in the same form.
+bundle MachineNotation where
+  notation configuration_brackets : "⟨" c:0 ";" K:0 "⟩" at 1001 = mk_configuration c K
+  notation (input) configuration_transition : x:7 "⟶[" R:0 "]" y:7 at 6 = R x y
+  notation (input) memory_transition :
+      "⟨" c:0 ";" K:0 ";" m:0 ";" V:0 "⟩" "⟶[" R:0 "]" "⟨" c':0 ";" K':0 ";" m':0 ";" V':0 "⟩" at 6 =
+    R (mk_configuration c K) m V (mk_configuration c' K') m' V'
+  notation (input) thread_transition :
+      "(" t:0 "," s:0 ")" "⟶[" R:0 "]" "(" t':0 "," s':0 ")" "⊳" forks:7 at 6 = R t s t' s' forks
+end
+
+/// A thread of the machine with views `ν` of the memory.
+structure thread α ν =
+  /// What the thread is doing.
+  thread_control : control α,
+  /// The continuation, innermost frame first.
+  thread_frames : stack α,
+  /// The thread's view of the memory.
+  thread_view : ν,
+  /// The identity of the domain the thread runs, as `Domain.self` gives it.
+  thread_domain : ℕ,
+  /// The root of the domain's local storage.
+  thread_storage : value α
+
+/// The modules of the compilation units linked so far, by name.
+alias linked_modules α = list (string × value α)
+
+/// The state the threads share, over memory states `σ`.
+structure state α σ =
+  /// The memory.
+  state_memory : σ,
+  /// The identity of the next object created.
+  next_object : ℕ,
+  /// The identity of the next extension constructor defined.
+  next_extension : ℕ,
+  /// The extension slots of the predefined exceptions by name, which the
+  /// initial configuration allocates.
+  predefined_slots : exception_slots,
+  /// The identity of the next domain spawned.
+  next_domain : ℕ,
+  /// The values registered by name with the runtime, as
+  /// `Callback.register` and `Callback.register_exception` do.
+  named_values : list (string × value α),
+  /// The compilation units linked so far, by name, with their modules.
+  linked_units : linked_modules α,
+  /// The external world: the files and streams that the descriptors refer
+  /// to, the output produced so far, and the runtime's channels.
+  state_world : world
+
+/// A step relation between configurations, such as a head step.
+alias configuration_step α = configuration α → configuration α → prop
+
+/// A step relation between configurations that also changes the memory,
+/// over memory states `σ`, and the thread's view of it, over views `ν`.
+alias access_relation α σ ν = configuration α → σ → ν → configuration α → σ → ν → prop
+
+/// A step relation of threads with views `ν` in states over memory states
+/// `σ`, starting a list of threads.
+alias thread_relation α σ ν = thread α ν → state α σ → thread α ν → state α σ → list (thread α ν) → prop
+
+/// How a finished thread ended.
+data outcome α
+  /// It returned a value.
+  = Returned (value α)
+  /// It raised an exception that no handler caught.
+  | Uncaught (value α)
+  /// The program ended by `exit` with this status, whether this thread
+  /// called it or another did.
+  | Exited ℤ
+
+/// The outcome of a control with a continuation, when the thread is
+/// finished: it returns or raises with no frame left, or the program has
+/// ended by `exit`, under any frames. An effect that no handler catches is
+/// not finished: it raises `Effect.Unhandled` where it was performed.
+fun finished : control α → stack α → maybe (outcome α) where
+  finished (Return v) [] = Just (Returned v) |
+  finished (Raise v) [] = Just (Uncaught v) |
+  finished (Exiting status) frames = Just (Exited status) |
+  finished c frames = Nothing
+
+/// The controls that await a frame: a return, a raise, a performed or a
+/// captured effect, and a match, which the innermost frame receives. A
+/// configuration with any other control takes the same steps whatever
+/// frames lie below its own; one awaiting a frame takes the same steps
+/// only when it has a frame of its own.
+fun awaits_frame : control α → prop where
+  awaits_frame (Return v) = ⊤ |
+  awaits_frame (Raise v) = ⊤ |
+  awaits_frame (Perform v inner) = ⊤ |
+  awaits_frame (Captured v s) = ⊤ |
+  awaits_frame (Matching search loads) = ⊤ |
+  awaits_frame c = ⊥
+
+/// The frames `K` above the frames `below` make up a stack with the frame
+/// `f` on top exactly when `K` is empty and `below` is that stack, or `K`
+/// has `f` on top of frames that make up the rest with `below`.
+lemma push_eq_append:
+  fixes rest K below : stack α
+  shows f # rest = K ++ below ⇔ K = [] ∧ below = f # rest ∨ ∃K'. K = f # K' ∧ rest = K' ++ below
+by (cases K) auto
+
+/// The frames `K` above the frames `below` make up the empty stack exactly
+/// when both are empty.
+lemma empty_eq_append:
+  fixes K below : stack α
+  shows [] = K ++ below ⇔ K = [] ∧ below = []
+by (cases K) auto
+
+/// A frame pushed onto the frames `K` above the frames `below` is pushed
+/// onto `K`.
+lemma push_append:
+  fixes K below : stack α
+  shows f # K ++ below = (f # K) ++ below
+by simp
+
+/// Two stacks above the same frames `below` are equal exactly when the
+/// stacks are.
+lemma append_below_cancel:
+  fixes K K' below : stack α
+  shows K ++ below = K' ++ below ⇔ K = K'
+proof -
+  have K = K' if joined: K ++ below = K' ++ below
+  proof -
+    have length K + length below = length K' + length below
+      using joined
+      by (simp flip: length_append)
+    then have length K = length K'
+      by omega
+    then show ?thesis
+      using joined append_fixed_length_injective
+      by blast
+  qed
+  then show ?thesis
+    by auto
+qed
+
+/// The predefined exception of the name applied to arguments, if the state
+/// has its slot.
+def predefined_exception : state α σ → string → list (value α) → maybe (value α) where
+  predefined_exception s text arguments =
+    case lookup text (predefined_slots s) of
+      Nothing ⇒ Nothing |
+      Just b ⇒ Just (Structured (ExtensionShape b) arguments)
+
+/// A thread has ended with an outcome.
+def thread_result : thread α ν → outcome α → prop where
+  thread_result t o = finished (thread_control t) (thread_frames t) = Just o
+
+/// The block of a function, a functor, a class or a primitive taken as a
+/// value, as the compiler lays it out and polymorphic hashing reads it.
+structure closure_block α =
+  /// The words mixed without being counted: the offset of a pointer into
+  /// the block of a group of recursive functions, and the block's header.
+  uncounted_words : list ℕ,
+  /// The code pointers and closure information, each mixed and counted.
+  code_words : list ℕ,
+  /// The values of the environment, which are queued.
+  environment_values : list (value α)
+
+/// The evaluation policy: the choices OCaml leaves to the implementation.
+structure policy α =
+  /// The order in which a node evaluates the given positions of its strict
+  /// subterms. A node whose order is not a permutation of the positions is
+  /// stuck.
+  evaluation_order : term α → list ℕ → list ℕ,
+  /// Whether a mutable record field is allocated as a racy cell, on which the
+  /// program races deliberately.
+  racy_field : label_reference → bool,
+  /// The block of a functional value, which only hashing observes.
+  closure_layout : value α → closure_block α
+
+/// A thread has ended exactly when it returns or raises with no frame left,
+/// or the program has ended by `exit`.
+lemma thread_result_iff:
+  shows thread_result t o ⇔
+    thread_frames t = [] ∧
+      ((∃v. thread_control t = Return v ∧ o = Returned v) ∨
+       ∃v. thread_control t = Raise v ∧ o = Uncaught v) ∨
+      ∃status. thread_control t = Exiting status ∧ o = Exited status
+by (cases thread_control t; cases thread_frames t) (auto simp: thread_result.def finished.simps)

@@ -1,0 +1,605 @@
+/// A variant of EXP3 for bandits with losses fixed in advance.
+///
+/// In each round every arm incurs a loss between zero and one. The player
+/// observes only the loss of the arm drawn. As in EXP3 (Auer, Cesa-Bianchi,
+/// Freund and Schapire, *The nonstochastic multiarmed bandit problem*, 2002),
+/// the player estimates the chosen arm’s loss by dividing it by the
+/// probability of drawing that arm. All other estimates are zero
+/// ([`estimate`]). Each estimate is unbiased ([`estimate_unbiased`]).
+///
+/// This variant draws in proportion to the weights ([`probability`], [`draw`]).
+/// For estimated loss $L$ and rate $\eta$, [`update`] multiplies each weight
+/// by $1/(1+\eta L)$ using [`theory@MachineLearning.Hedge`].
+///
+/// The expected total loss is a finite sum, defined by recursion on the rounds: the
+/// mean over the drawn arm of its loss and of the expected loss from then on
+/// ([`expected_loss`]). For $n$ entries with positive initial weights totalling
+/// $W$, $T$ rounds and rate $\eta>0$, the expected loss for comparison with
+/// any entry of weight $w$ and arm $x$ is at most
+/// $$\sum_t\ell_t(x)+\frac{\ln(W/w)}\eta+\eta\,nT$$
+/// ([`expected_loss_regret`]). For equal weights $W/w=n$. When $n>1$ and $T>0$, the rate
+/// $\sqrt{\ln n/(nT)}$ makes the last two terms $2\sqrt{nT\ln n}$.
+///
+/// The algorithm uses field operations, so it can run exactly over the
+/// rationals. Numerators and denominators may grow. The regret theorem
+/// assumes exact updates and a complete ordered field.
+theory MachineLearning.Bandits.ExponentialWeights where
+
+open import Algebra.BigOperators.List
+open import Algebra.BigOperators.Ordered.Basic
+open import Algebra.BigOperators.Weighted.Normalized
+open import Algebra.BigOperators.Weighted.Reweighting
+open import Algebra.Field.Basic
+open import Algebra.Field.Complete
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+import Algebra.Numeral
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Ring.Power
+open import Algebra.Semiring
+open import Analysis.Logarithm
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.Product.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import MachineLearning.Hedge
+open import Order.Linear
+
+/// The probabilities of the arms.
+section Probabilities
+
+/// The probability of an arm: its share of the total weight. An arm listed more
+/// than once has the sum of its shares.
+def probability : (field γ, eq ι) ⇒ list (γ × ι) → ι → γ where
+  probability weights arm = weighted_node_mean weights (λother. if other == arm then 1 else 0)
+
+/// Draw an arm by a threshold between zero and the total weight: the first arm at
+/// which the running total of the weights exceeds the threshold, and nothing when
+/// the threshold reaches the total.
+fun draw : (ring γ, decidable_order γ) ⇒ γ → list (γ × ι) → maybe ι where
+  draw threshold [] = Nothing |
+  draw threshold ((weight, arm) # rest) = if threshold <? weight then Just arm else draw (threshold - weight) rest
+
+/// **A draw follows the weights.** An arm is drawn by the thresholds of an interval
+/// whose length is the weight of one of its entries, and the intervals follow one
+/// another in list order. A threshold spread evenly below the total therefore draws
+/// each arm with its [`probability`].
+theorem draw_interval:
+    fixes γ : {linear_ordered_field, decidable_order}
+      and threshold : γ
+      and weights : list (γ × ι)
+  assumes start: 0 ≤ threshold
+      and drawn: draw threshold weights = Just arm
+    shows ∃before weight after. weights = before ++ (weight, arm) # after ∧
+      (Σentry ← before. fst entry) ≤ threshold ∧ threshold < (Σentry ← before. fst entry) + weight
+using start drawn
+proof (induct weights arbitrary: threshold)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons entry rest level)
+  obtain share first where entry: entry = (share, first)
+    by (cases entry) auto
+  show ?case
+  proof (cases level <? share)
+    case True
+    then have entry # rest = [] ++ (share, arm) # rest ∧
+        (Σentry ← []. fst entry) ≤ level ∧ level < (Σentry ← []. fst entry) + share
+      using Cons.prems
+      by (simp add: entry)
+    then show ?thesis
+      by blast
+  next
+    case False
+    have later_start: 0 ≤ level - share
+      using False
+      by (simp; arith)
+    have later_drawn: draw (level - share) rest = Just arm
+      using Cons.prems(2) False
+      by (simp add: entry)
+    obtain before weight after where parts: rest = before ++ (weight, arm) # after
+                                 and lower: (Σentry ← before. fst entry) ≤ level - share
+                                 and upper: level - share < (Σentry ← before. fst entry) + weight
+      using Cons.IH[OF later_start later_drawn] Cons.prems
+      by blast
+    have entry # rest = (entry # before) ++ (weight, arm) # after ∧
+        (Σentry ← entry # before. fst entry) ≤ level ∧ level < (Σentry ← entry # before. fst entry) + weight
+      using lower upper
+      by (simp add: parts entry; arith)
+    then show ?thesis
+      by blast
+  qed
+qed
+
+/// A threshold below the total weight draws an arm.
+lemma draw_exists:
+    fixes γ : {linear_ordered_field, decidable_order}
+      and threshold : γ
+      and weights : list (γ × ι)
+  assumes below: threshold < (Σentry ← weights. fst entry)
+      and start: 0 ≤ threshold
+    shows ∃arm. draw threshold weights = Just arm
+using below start
+proof (induct weights arbitrary: threshold)
+  case (Nil level)
+  then show ?case
+    by (simp; arith)
+next
+  case (Cons entry rest level)
+  obtain share first where entry: entry = (share, first)
+    by (cases entry) auto
+  show ?case
+  proof (cases level <? share)
+    case True
+    then show ?thesis
+      by (simp add: entry)
+  next
+    case False
+    have later_below: level - share < (Σentry ← rest. fst entry)
+      using Cons.prems(1)
+      by (simp add: entry; arith)
+    have later_start: 0 ≤ level - share
+      using False
+      by (simp; arith)
+    show ?thesis
+      using Cons.IH[OF later_below later_start] Cons.prems False
+      by (simp add: entry)
+  qed
+qed
+
+/// The share of one entry is at most the probability of its arm.
+lemma probability_share:
+    fixes γ : {linear_ordered_field}
+      and ι : {eq}
+      and weight : γ
+      and weights : list (γ × ι)
+      and arm : ι
+  assumes nonnegative: ∀entry ← weights. 0 ≤ fst entry
+      and listed: (weight, arm) ∈ weights
+    shows weight / (Σentry ← weights. fst entry) ≤ probability weights arm
+proof -
+  let ?term = λ(entry : γ × ι). (if snd entry == arm then 1 else 0) ⋅ fst entry
+  have signs: 0 ≤ ?term entry if member: entry ∈ weights for entry
+    using nonnegative member
+    by (cases snd entry == arm; simp add: list.every_member)
+  have total: 0 ≤ (Σentry ← weights. fst entry)
+    using nonnegative
+    by (simp only: list.every_member; rule sum_nonneg; assumption)
+  have ?term (weight, arm) ≤ (Σentry ← weights. ?term entry)
+    by (rule term_le_sum[where f = ?term]; blast intro: signs listed)
+  then have below: weight ≤ (Σentry ← weights. ?term entry)
+    by simp
+  show ?thesis
+    by (simp only: probability.def weighted_node_mean.def normalized_list_mean.def compose_apply fraction.def;
+      rule mul_right_mono[OF below inverse_nonneg[OF total]])
+qed
+
+/// An arm with positive weight has positive probability.
+lemma probability_positive:
+    fixes γ : {linear_ordered_field}
+      and ι : {eq}
+      and weight : γ
+      and weights : list (γ × ι)
+      and arm : ι
+  assumes nonnegative: ∀entry ← weights. 0 ≤ fst entry
+      and listed: (weight, arm) ∈ weights
+      and positive: 0 < weight
+    shows 0 < probability weights arm
+proof -
+  have below: weight ≤ (Σentry ← weights. fst entry)
+    using term_le_sum[where f = fst and a = (weight, arm) and xs = weights] nonnegative listed
+    by (simp add: list.every_member)
+  have total: 0 < (Σentry ← weights. fst entry)
+    by (rule less_le_trans[OF positive below])
+  have 0 < weight / (Σentry ← weights. fst entry)
+    by (simp only: fraction.def; rule mul_pos[OF positive inverse_pos[OF total]])
+  then show ?thesis
+    using probability_share[OF nonnegative listed]
+    by (rule less_le_trans)
+qed
+
+/// Estimating every loss from the one observed.
+section Estimated losses
+
+/// The estimated loss of each arm after the arm `drawn` lost `loss`: that loss over
+/// the drawn arm's probability, and zero for every other arm.
+def estimate : (field γ, eq ι) ⇒ list (γ × ι) → ι → γ → ι → γ where
+  estimate weights drawn loss arm = if arm == drawn then loss / probability weights drawn else 0
+
+/// **The estimate is unbiased.** Averaged over the drawn arm, the estimated loss of an
+/// arm is its loss.
+theorem estimate_unbiased:
+    fixes γ : {field}
+      and ι : {eq}
+      and loss : ι → γ
+      and weights : list (γ × ι)
+      and arm : ι
+  assumes possible: probability weights arm ≠ 0
+    shows weighted_node_mean weights (λdrawn. estimate weights drawn (loss drawn) arm) = loss arm
+proof -
+  have term: estimate weights drawn (loss drawn) arm =
+      loss arm / probability weights arm ⋅ (if drawn == arm then 1 else 0) for drawn
+    by (cases arm == drawn; auto simp: estimate.def)
+  have loss arm / probability weights arm ⋅ probability weights arm = loss arm
+    using possible
+    by field
+  then show ?thesis
+    by (simp only: term weighted_node_mean_scale probability.def[symmetric])
+qed
+
+/// The mean of the estimated losses of the arms is the loss observed.
+lemma estimate_mean:
+    fixes γ : {field}
+      and ι : {eq}
+      and loss : γ
+      and weights : list (γ × ι)
+      and drawn : ι
+  assumes possible: probability weights drawn ≠ 0
+    shows weighted_node_mean weights (estimate weights drawn loss) = loss
+proof -
+  have term: estimate weights drawn loss =
+      (λarm. loss / probability weights drawn ⋅ (if arm == drawn then 1 else 0))
+    by (ext; simp add: estimate.def; auto)
+  have loss / probability weights drawn ⋅ probability weights drawn = loss
+    using possible
+    by field
+  then show ?thesis
+    by (simp only: term weighted_node_mean_scale probability.def[symmetric])
+qed
+
+/// The mean of the squares of the estimated losses.
+lemma estimate_square:
+    fixes γ : {field}
+      and ι : {eq}
+      and loss : γ
+      and weights : list (γ × ι)
+      and drawn : ι
+  assumes possible: probability weights drawn ≠ 0
+    shows weighted_node_mean weights (λarm. estimate weights drawn loss arm ^ 2) = loss ^ 2 / probability weights drawn
+proof -
+  let ?p = probability weights drawn
+  have term: estimate weights drawn loss arm ^ 2 = (loss / ?p) ^ 2 ⋅ (if arm == drawn then 1 else 0) for arm
+    by (cases arm == drawn; simp add: estimate.def power_two)
+  have (loss / ?p) ^ 2 ⋅ ?p = loss ^ 2 / ?p
+    using possible
+    by field
+  then show ?thesis
+    by (simp only: term weighted_node_mean_scale probability.def[symmetric])
+qed
+
+/// A nonnegative loss has nonnegative estimates.
+lemma estimate_nonnegative:
+    fixes γ : {linear_ordered_field}
+      and ι : {eq}
+      and loss : γ
+      and drawn arm : ι
+  assumes loss_nonnegative: 0 ≤ loss
+      and possible: 0 < probability weights drawn
+    shows 0 ≤ estimate weights drawn loss arm
+using divide_nonneg[OF loss_nonnegative less_le[OF possible]]
+by (cases arm == drawn; simp add: estimate.def)
+
+/// Averaged over the drawn arm, the squares of the estimates have mean at most the
+/// number of listed arms, when losses lie between zero and one. Each arm adds
+/// $p\,\ell^2/p\le1$.
+lemma estimate_second_moment:
+    fixes γ : {linear_ordered_field}
+      and ι : {eq}
+      and loss : ι → γ
+      and weights : list (γ × ι)
+  assumes positive: ∀entry ← weights. 0 < fst entry
+      and losses: ∀entry ← weights. 0 ≤ loss (snd entry) ∧ loss (snd entry) ≤ 1
+    shows weighted_node_mean weights (λdrawn. loss drawn ^ 2 / probability weights drawn) ≤ length weights • 1
+proof -
+  let ?total = Σentry ← weights. fst entry
+  have nonnegative: ∀entry ← weights. 0 ≤ fst entry
+    using positive
+    by (simp only: list.every_member; blast intro: less_le)
+  have each: loss (snd entry) ^ 2 / probability weights (snd entry) ⋅ fst entry ⋅ ?total⁻¹ ≤ 1
+      if member: entry ∈ weights for entry
+  proof -
+    let ?p = probability weights (snd entry)
+    have listed: (fst entry, snd entry) ∈ weights
+      using member
+      by simp
+    have weight: 0 < fst entry
+      using positive member
+      by (simp only: list.every_member; blast)
+    have possible: 0 < ?p
+      by (rule probability_positive[OF nonnegative listed weight])
+    have share: fst entry ⋅ ?total⁻¹ ≤ ?p
+      using probability_share[OF nonnegative listed]
+      by (simp only: fraction.def)
+    have range: 0 ≤ loss (snd entry) ∧ loss (snd entry) ≤ 1
+      using losses member
+      by (simp only: list.every_member; blast)
+    have square: loss (snd entry) ^ 2 ≤ 1
+      using mul_left_mono[of (loss (snd entry)) 1 (loss (snd entry))] range
+      by (simp add: power_two; arith)
+    have sign: 0 ≤ loss (snd entry) ^ 2 / ?p
+      using range possible
+      by (simp only: power_two; blast intro: divide_nonneg mul_nonneg less_le)
+    have loss (snd entry) ^ 2 / ?p ⋅ (fst entry ⋅ ?total⁻¹) ≤ loss (snd entry) ^ 2 / ?p ⋅ ?p
+      by (rule mul_left_mono[OF share sign])
+    also have ... = loss (snd entry) ^ 2
+      using possible
+      by (field; arith)
+    also have ... ≤ 1
+      by (rule square)
+    finally show ?thesis
+      by (simp only: multiplicative_monoid.assoc)
+  qed
+  have (Σentry ← weights. loss (snd entry) ^ 2 / probability weights (snd entry) ⋅ fst entry ⋅ ?total⁻¹) ≤
+      (Σentry ← weights. 1)
+    by (rule sum_mono[OF each])
+  then show ?thesis
+    by (simp only: weighted_node_mean.def normalized_list_mean.def compose_apply fraction.def sum_mul sum_constant)
+qed
+
+/// The policy and its expected loss.
+section Regret
+
+/// The weights after the arm `drawn` lost `loss`: the Hedge update by the estimated
+/// losses.
+def update : (field γ, eq ι) ⇒ γ → ι → γ → list (γ × ι) → list (γ × ι) where
+  update rate drawn loss weights = hedge_update rate (estimate weights drawn loss) weights
+
+/// The expected total loss over a sequence of rounds fixed in advance: the mean, over
+/// the arm drawn first, of its loss and the expected loss of the later rounds under
+/// the updated weights.
+fun expected_loss : (field γ, eq ι) ⇒ γ → list (ι → γ) → list (γ × ι) → γ where
+  expected_loss rate [] weights = 0 |
+  expected_loss rate (loss # later) weights =
+    weighted_node_mean weights (λdrawn. loss drawn + expected_loss rate later (update rate drawn (loss drawn) weights))
+
+/// An update keeps the number of entries.
+lemma length_update [simp]:
+  fixes γ : {field}
+    and ι : {eq}
+    and rate : γ
+    and drawn : ι
+  shows length (update rate drawn loss weights) = length weights
+by (simp add: update.def hedge_update.def reweigh.def)
+
+/// An update keeps positive weights positive.
+lemma update_positive:
+    fixes γ : {linear_ordered_field}
+      and ι : {eq}
+      and rate loss : γ
+      and drawn : ι
+  assumes rate_nonnegative: 0 ≤ rate
+      and loss_nonnegative: 0 ≤ loss
+      and possible: 0 < probability weights drawn
+      and positive: ∀entry ← weights. 0 < fst entry
+    shows ∀entry ← update rate drawn loss weights. 0 < fst entry
+proof -
+  have factor: 0 < hedge_factor rate (estimate weights drawn loss) arm for arm
+    by (rule hedge_factor_positive[OF rate_nonnegative estimate_nonnegative[OF loss_nonnegative possible]])
+  have ∀entry ← reweigh (hedge_factor rate (estimate weights drawn loss)) held. 0 < fst entry
+      if ∀entry ← held. 0 < fst entry for held
+    using that
+    by (induct held) (auto simp: reweigh.def intro: mul_pos factor)
+  then show ?thesis
+    using positive
+    by (simp only: update.def hedge_update.def)
+qed
+
+/// One round of the policy: the round of Hedge, with the estimated losses replaced by
+/// their means.
+lemma (at grade C) update_round:
+    fixes γ : {complete_ordered_field}
+      and ι : {eq}
+      and rate weight loss : γ
+      and weights : list (γ × ι)
+      and drawn arm : ι
+  assumes rate_nonnegative: 0 ≤ rate
+      and positive: ∀entry ← weights. 0 < fst entry
+      and loss_nonnegative: 0 ≤ loss
+      and possible: 0 < probability weights drawn
+      and listed: (weight, arm) ∈ weights
+    shows ∃kept. (kept, arm) ∈ update rate drawn loss weights ∧
+      ln (Σentry ← update rate drawn loss weights. fst entry) - ln kept + rate ⋅ loss ≤
+        ln (Σentry ← weights. fst entry) - ln weight +
+          (rate ⋅ estimate weights drawn loss arm + rate ^ 2 ⋅ (loss ^ 2 / probability weights drawn))
+proof -
+  let ?estimate = estimate weights drawn loss
+  let ?kept = weight ⋅ hedge_factor rate ?estimate arm
+  have nonnegative: ∀entry ← weights. 0 ≤ fst entry
+    using positive
+    by (simp only: list.every_member; blast intro: less_le)
+  have estimates: ∀entry ← weights. 0 ≤ ?estimate (snd entry)
+    by (simp only: list.every_member; blast intro: estimate_nonnegative[OF loss_nonnegative possible])
+  have weight_positive: 0 < weight
+    using positive listed
+    by (auto simp: list.every_member)
+  have nonzero: probability weights drawn ≠ 0
+    using possible
+    by arith
+  have member: (?kept, arm) ∈ update rate drawn loss weights
+    by (simp only: update.def hedge_update.def; rule reweigh_member[OF listed])
+  have ln (Σentry ← update rate drawn loss weights. fst entry) - ln ?kept + rate ⋅ loss ≤
+      ln (Σentry ← weights. fst entry) - ln weight +
+        (rate ⋅ ?estimate arm + rate ^ 2 ⋅ (loss ^ 2 / probability weights drawn))
+    using hedge_round[OF rate_nonnegative nonnegative estimates listed weight_positive]
+    by (simp only: update.def estimate_mean[OF nonzero] estimate_square[OF nonzero]; arith)
+  then show ?thesis
+    using member
+    by blast
+qed
+
+/// The regret bound before dividing by the rate.
+///
+/// **Proof idea.** Induction on the rounds. For each arm that may be drawn first, the
+/// bound for the later rounds and [`update_round`] combine, and the loss suffered
+/// cancels the mean estimate. Averaging over that arm turns its estimated losses into
+/// true ones by [`estimate_unbiased`] and its squares into at most the number of arms
+/// by [`estimate_second_moment`].
+lemma (at grade C) expected_loss_potential:
+    fixes γ : {complete_ordered_field}
+      and ι : {eq}
+      and rate weight : γ
+      and losses : list (ι → γ)
+      and weights : list (γ × ι)
+      and arm : ι
+  assumes rate_nonnegative: 0 ≤ rate
+      and positive: ∀entry ← weights. 0 < fst entry
+      and bounded: ∀loss ← losses. ∀entry ← weights. 0 ≤ loss (snd entry) ∧ loss (snd entry) ≤ 1
+      and listed: (weight, arm) ∈ weights
+    shows rate ⋅ expected_loss rate losses weights ≤
+      rate ⋅ (Σloss ← losses. loss arm) + (ln (Σentry ← weights. fst entry) - ln weight) +
+        rate ^ 2 ⋅ (length losses • length weights • 1)
+using positive bounded listed
+proof (induct losses arbitrary: weight weights)
+  case (Nil share held)
+  have share_positive: 0 < share
+    using Nil.prems(1) Nil.prems(3)
+    by (auto simp: list.every_member)
+  have below: share ≤ (Σentry ← held. fst entry)
+    using term_le_sum[where f = fst and a = (share, arm) and xs = held] Nil.prems(1) Nil.prems(3)
+    by (auto simp: list.every_member intro: less_le)
+  have ln share ≤ ln (Σentry ← held. fst entry)
+    by (rule ln_mono[OF share_positive below])
+  then show ?case
+    by (simp; arith)
+next
+  case (Cons loss later share held)
+  let ?size = length held • (1 : γ)
+  let ?ahead = λdrawn. expected_loss rate later (update rate drawn (loss drawn) held)
+  let ?estimate = λdrawn. estimate held drawn (loss drawn) arm
+  let ?square = λdrawn. loss drawn ^ 2 / probability held drawn
+  let ?rest = rate ⋅ (Σother ← later. other arm) + (ln (Σentry ← held. fst entry) - ln share) +
+    rate ^ 2 ⋅ (length later • ?size)
+  have nonnegative: ∀entry ← held. 0 ≤ fst entry
+    using Cons.prems(1)
+    by (simp only: list.every_member; blast intro: less_le)
+  have range: ∀entry ← held. 0 ≤ loss (snd entry) ∧ loss (snd entry) ≤ 1
+    using Cons.prems(2)
+    by simp
+  have later_bounded: ∀other ← later. ∀entry ← update rate drawn (loss drawn) held.
+      0 ≤ other (snd entry) ∧ other (snd entry) ≤ 1 for drawn
+    using Cons.prems(2)
+    by (simp add: update.def hedge_update.def
+      reweigh_every_round[where P = λ(other : ι → γ) node. 0 ≤ other node ∧ other node ≤ 1])
+  have share_positive: 0 < share
+    using Cons.prems(1) Cons.prems(3)
+    by (auto simp: list.every_member)
+  have total_nonzero: (Σentry ← held. fst entry) ≠ 0
+    using term_le_sum[where f = fst and a = (share, arm) and xs = held] nonnegative Cons.prems(3) share_positive
+    by (simp add: list.every_member; arith)
+  have possible: probability held arm ≠ 0
+    using probability_positive[OF nonnegative Cons.prems(3) share_positive]
+    by arith
+  have each: rate ⋅ (loss (snd entry) + ?ahead (snd entry)) ≤
+      ?rest + (rate ⋅ ?estimate (snd entry) + rate ^ 2 ⋅ ?square (snd entry)) if member: entry ∈ held for entry
+  proof -
+    let ?drawn = snd entry
+    let ?updated = update rate ?drawn (loss ?drawn) held
+    have entry_listed: (fst entry, ?drawn) ∈ held
+      using member
+      by simp
+    have entry_positive: 0 < fst entry
+      using Cons.prems(1) member
+      by (simp only: list.every_member; blast)
+    have drawn_possible: 0 < probability held ?drawn
+      by (rule probability_positive[OF nonnegative entry_listed entry_positive])
+    have loss_sign: 0 ≤ loss ?drawn
+      using range member
+      by (simp only: list.every_member; blast)
+    have still_positive: ∀entry ← ?updated. 0 < fst entry
+      by (rule update_positive[OF rate_nonnegative loss_sign drawn_possible Cons.prems(1)])
+    obtain kept where kept_listed: (kept, arm) ∈ ?updated
+                  and step: ln (Σentry ← ?updated. fst entry) - ln kept + rate ⋅ loss ?drawn ≤
+                    ln (Σentry ← held. fst entry) - ln share + (rate ⋅ ?estimate ?drawn + rate ^ 2 ⋅ ?square ?drawn)
+      using update_round[OF rate_nonnegative Cons.prems(1) loss_sign drawn_possible Cons.prems(3)]
+      by blast
+    have rate ⋅ ?ahead ?drawn ≤ rate ⋅ (Σother ← later. other arm) +
+        (ln (Σentry ← ?updated. fst entry) - ln kept) + rate ^ 2 ⋅ (length later • ?size)
+      using Cons.IH[OF still_positive later_bounded kept_listed]
+      by (simp only: length_update)
+    then show ?thesis
+      using step
+      by (simp only: semiring.left_distrib; arith)
+  qed
+  have pointwise: ∀entry ← held. rate ⋅ (loss (snd entry) + ?ahead (snd entry)) ≤
+      ?rest + (rate ⋅ ?estimate (snd entry) + rate ^ 2 ⋅ ?square (snd entry))
+    by (simp only: list.every_member; blast intro: each)
+  have moment: weighted_node_mean held ?square ≤ ?size
+    by (rule estimate_second_moment[OF Cons.prems(1) range])
+  have square_sign: 0 ≤ rate ^ 2
+    using mul_nonneg[OF rate_nonnegative rate_nonnegative]
+    by (simp add: power_two)
+  have rate ⋅ expected_loss rate (loss # later) held =
+      weighted_node_mean held (λdrawn. rate ⋅ (loss drawn + ?ahead drawn))
+    by (simp only: expected_loss.simps weighted_node_mean_scale)
+  also have ... ≤ weighted_node_mean held (λdrawn. ?rest + (rate ⋅ ?estimate drawn + rate ^ 2 ⋅ ?square drawn))
+    by (rule weighted_node_mean_mono[OF nonnegative]; rule pointwise)
+  also have ... = ?rest + (rate ⋅ loss arm + rate ^ 2 ⋅ weighted_node_mean held ?square)
+    by (simp only: weighted_node_mean_add weighted_node_mean_scale weighted_node_mean_constant[OF total_nonzero]
+      estimate_unbiased[OF possible])
+  finally have bound: rate ⋅ expected_loss rate (loss # later) held ≤
+      ?rest + (rate ⋅ loss arm + rate ^ 2 ⋅ weighted_node_mean held ?square)
+    by assumption
+  have scaled: rate ^ 2 ⋅ weighted_node_mean held ?square ≤ rate ^ 2 ⋅ ?size
+    by (rule mul_left_mono[OF moment square_sign])
+  have count: rate ^ 2 ⋅ (length (loss # later) • ?size) = rate ^ 2 ⋅ ?size + rate ^ 2 ⋅ (length later • ?size)
+    by (simp add: semiring.left_distrib)
+  show ?case
+    using bound scaled
+    by (simp only: count sum_cons semiring.left_distrib; arith)
+qed
+
+/// **Expected regret.** Assume a positive rate and positive initial weights.
+/// For losses in $[0,1]$ fixed in advance, compare with any entry for arm
+/// $x$ of weight $w$ among $n$ entries of total weight $W$. Over $T$ rounds
+/// the expected total loss is at most
+/// $$\sum_t\ell_t(x)+\frac{\ln(W/w)}\eta+\eta\,nT.$$
+theorem (at grade C) expected_loss_regret:
+    fixes γ : {complete_ordered_field}
+      and ι : {eq}
+      and rate weight : γ
+      and losses : list (ι → γ)
+      and weights : list (γ × ι)
+      and arm : ι
+  assumes rate_positive: 0 < rate
+      and positive: ∀entry ← weights. 0 < fst entry
+      and bounded: ∀loss ← losses. ∀entry ← weights. 0 ≤ loss (snd entry) ∧ loss (snd entry) ≤ 1
+      and listed: (weight, arm) ∈ weights
+    shows expected_loss rate losses weights ≤
+      (Σloss ← losses. loss arm) + ln ((Σentry ← weights. fst entry) / weight) / rate +
+        rate ⋅ (length losses • length weights • 1)
+proof -
+  let ?total = Σentry ← weights. fst entry
+  let ?loss = Σloss ← losses. loss arm
+  let ?count = length losses • length weights • (1 : γ)
+  have weight_positive: 0 < weight
+    using positive listed
+    by (auto simp: list.every_member)
+  have below: weight ≤ ?total
+    using term_le_sum[where f = fst and a = (weight, arm) and xs = weights] positive listed
+    by (auto simp: list.every_member intro: less_le)
+  have total_positive: 0 < ?total
+    by (rule less_le_trans[OF weight_positive below])
+  have nonzero: rate ≠ 0
+    using rate_positive
+    by arith
+  have potential: rate ⋅ expected_loss rate losses weights ≤
+      rate ⋅ ?loss + ln (?total / weight) + rate ^ 2 ⋅ ?count
+    using expected_loss_potential[OF less_le[OF rate_positive] positive bounded listed]
+    by (simp only: ln_divide[OF total_positive weight_positive])
+  have scaled: rate ⋅ (?loss + ln (?total / weight) / rate + rate ⋅ ?count) =
+      rate ⋅ ?loss + ln (?total / weight) + rate ^ 2 ⋅ ?count
+    using nonzero
+    by field
+  have rate ⋅ expected_loss rate losses weights ≤ rate ⋅ (?loss + ln (?total / weight) / rate + rate ⋅ ?count)
+    using potential
+    by (simp only: scaled)
+  then show ?thesis
+    by (simp only: mul_le_cancel_left[OF rate_positive])
+qed

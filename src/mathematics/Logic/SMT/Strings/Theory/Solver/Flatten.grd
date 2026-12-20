@@ -1,0 +1,226 @@
+/// Flattening string terms towards normal forms: the step of the string
+/// solver that makes every concatenation and literal equal, in the E-graph,
+/// to a *flat* node, a concatenation of atoms and nonempty literals of which
+/// no two are adjacent literals, each atom the atom of its class
+/// ([`class_atom`]), so that equal atoms of flat nodes are one node, and
+/// each literal a maximal run of letters.
+///
+/// The *base* of a class is its first literal, or else its first
+/// concatenation that is not cyclic, one with no argument in its own class
+/// ([`base`]); a class without a base is *atomic*, and behaves as an atom.
+/// A step of flattening replaces each argument `x` of a concatenation `s`
+/// by the literal of its class when `x` is not a literal, or else by the
+/// base of its class when `x` is not a concatenation, or else, for an atom
+/// of an atomic class, by the atom of its class ([`replacement`]). The
+/// resulting node `m` is congruent to `s`, and its expansion
+/// (`Logic.SMT.Strings.Theory.Nodes`) is a word of atoms and letters.
+/// The flat node `f` of that word, with each maximal run of letters as one
+/// literal ([`flat_node`]), has the same expansion, so the lemma
+/// `Associate m f` makes `s` equal to `f` ([`flatten_step`]). A word of
+/// letters alone flattens to one literal, and a literal is its own flat
+/// node. Since `f` is a concatenation of the class of `s`, or its literal,
+/// it is flattened in turn, until the class holds a node that flattens to
+/// itself. When classes merge, a flat node whose atom is no longer the atom
+/// of its class flattens again.
+///
+/// An argument $x_k$ of `s` that lies in the class of `s` makes `s`
+/// cyclic: the lemmas `Cycle s k j` make every other argument empty, and
+/// `s` is not flattened ([`flatten`]), nor taken as a base. A cycle through
+/// other classes appears as such an argument once the nodes along it are
+/// flattened.
+///
+/// Every lemma is sent once, as the sent table of the state records.
+theory Logic.SMT.Strings.Theory.Solver.Flatten where
+
+open import Data.Boolean.Basic
+import Data.Linked.Registry as Registry
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Query as Query
+import Logic.SMT.Strings.Theory.Certificate as Leaf
+open import Logic.SMT.Strings.Theory.Nodes
+import Logic.SMT.Strings.Theory.Operator as Str
+open import Logic.SMT.Strings.Theory.Solver.Lemmas
+open import Logic.SMT.Strings.Theory.Solver.NormalForm
+open import Logic.SMT.Strings.Theory.Solver.Propagate
+open import Logic.SMT.Strings.Theory.Solver.State
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Bases of classes.
+section Bases
+
+/// The position of the first of the arguments, counted from `k`, that lies
+/// in the class of `s`.
+fun cycle_position : egraph → ℕ → list ℕ → ℕ → maybe ℕ where
+  cycle_position g s [] k = Nothing |
+  cycle_position g s (x # xs) k = (if same g s x then Just k else cycle_position g s xs (Suc k))
+
+/// Whether the concatenation `s` is cyclic: one of its arguments lies in
+/// its class.
+def cyclic : egraph → table → ℕ → bool where
+  cyclic g terms s =
+    (case cycle_position g s (arguments_of terms s) Zero of Just k ⇒ True | Nothing ⇒ False)
+
+/// The first of a list of concatenations that is not cyclic.
+fun first_acyclic : egraph → table → list ℕ → maybe ℕ where
+  first_acyclic g terms [] = Nothing |
+  first_acyclic g terms (s # rest) =
+    (if cyclic g terms s then first_acyclic g terms rest else Just s)
+
+/// The base of a node's class: its first literal, or else its first
+/// concatenation that is not cyclic, if it has either.
+def base : string_state → egraph → table → ℕ → maybe ℕ where
+  base state g terms x =
+    (case class_first state g Literals x of
+       Just l ⇒ Just l
+     | Nothing ⇒ first_acyclic g terms (class_listed state g Concatenations x))
+
+/// Whether a node's class is atomic: it has no base.
+def atomic_class : string_state → egraph → table → ℕ → bool where
+  atomic_class state g terms x = (case base state g terms x of Just b ⇒ False | Nothing ⇒ True)
+
+/// The atom of a node's class, by which flat nodes name the class: its
+/// root, or, when the root is a concatenation, which an expansion takes
+/// apart, its first member in ring order from the root that is not one. An
+/// atomic class has such a member: each of its concatenations is cyclic,
+/// with an argument in the class, and following such arguments down a
+/// finite term ends at one. When every member is a concatenation, which
+/// happens only in a class with a base, the root stands in.
+def class_atom : egraph → table → ℕ → ℕ where
+  class_atom g terms x =
+    (let r = Query.find g x in
+     if notb (operator_of terms r == Text Str.Concatenate) then r
+     else
+       default r
+         (Query.fold_members
+            (λfound m.
+               case found of
+                 Just _ ⇒ found
+               | Nothing ⇒
+                   (if operator_of terms m == Text Str.Concatenate then Nothing else Just m))
+            Nothing g x))
+
+/// Steps of flattening.
+section Steps
+
+/// The node replacing an argument `x` of a concatenation in a step of
+/// flattening: `x` itself when it is a literal; otherwise the literal of
+/// its class, when the class holds one; otherwise `x` itself when it is a
+/// concatenation, or else the base of its class, or else, in an atomic
+/// class, the atom of the class ([`class_atom`]).
+def replacement : string_state → egraph → table → ℕ → ℕ where
+  replacement state g terms x =
+    (let o = operator_of terms x in
+     if is_literal o then x
+     else
+       (case base state g terms x of
+          Just b ⇒
+            (if is_literal (operator_of terms b) || notb (o == Text Str.Concatenate) then b else x)
+        | Nothing ⇒ (if o == Text Str.Concatenate then x else class_atom g terms x)))
+
+/// The literal node of a word of character codes.
+def literal_node : workspace → list ℕ → workspace × ℕ where
+  literal_node ws w = intern_node ws (Node (Text (Str.Literal w)) [] String)
+
+/// The concatenation of string nodes in order: the empty literal for none
+/// and the node itself for one.
+fun concatenation_node : workspace → list ℕ → workspace × ℕ where
+  concatenation_node ws [] = literal_node ws [] |
+  concatenation_node ws (x # []) = (ws, x) |
+  concatenation_node ws xs = intern_node ws (Node (Text Str.Concatenate) xs String)
+
+/// The reversed list `done` of nodes with the literal of the run of
+/// letters `run`, given in reverse, in front, unless the run is empty.
+fun run_node : workspace → list ℕ → list ℕ → workspace × list ℕ where
+  run_node ws [] done = (ws, done) |
+  run_node ws (c # cs) done =
+    (let (ws, l) = literal_node ws (reverse (c # cs)) in
+     (ws, l # done))
+
+/// The nodes of a word of components, each atom itself and each maximal
+/// run of letters one literal, put in front of the reversed list `done`, in
+/// order, after the letters `run` read since the last atom, in reverse.
+fun run_nodes : workspace → list component → list ℕ → list ℕ → workspace × list ℕ where
+  run_nodes ws [] run done =
+    (let (ws, done) = run_node ws run done in
+     (ws, reverse done)) |
+  run_nodes ws (Letter c # rest) run done = run_nodes ws rest (c # run) done |
+  run_nodes ws (Atom x # rest) run done =
+    (let (ws, done) = run_node ws run done in
+     run_nodes ws rest [] (x # done))
+
+/// The flat node of a word of components: the concatenation of its atoms
+/// and of the literals of its maximal runs of letters, a single one of them
+/// itself, and the empty literal for none.
+def flat_node : workspace → list component → workspace × ℕ where
+  flat_node ws form =
+    (let (ws, xs) = run_nodes ws form [] [] in
+     concatenation_node ws xs)
+
+/// Flatten the concatenation or literal `s` by one step, unless it is
+/// flat or already equal to its flattening: send `Associate m f` for the
+/// node `m` that replaces each argument of a concatenation by its
+/// [`replacement`], or `s` itself for a literal, and the flat node `f` of
+/// the expansion of `m`. An expansion beyond the fuel of the table's size
+/// is left alone.
+def flatten_step : string_state → egraph → workspace → ℕ → string_state × workspace where
+  flatten_step state g ws s =
+    (let is_word = is_literal (operator_of (terms ws) s) in
+     let ys =
+       (if is_word then []
+        else List.map (replacement state g (terms ws)) (arguments_of (terms ws) s)) in
+     case expand (Suc (size (terms ws))) (terms ws) (if is_word then [s] else ys) [] of
+       Nothing ⇒ (state, ws)
+     | Just form ⇒
+         (let (ws, f) = flat_node ws form in
+          if f == s || same g s f then (state, ws)
+          else
+            (let (ws, m) =
+               (if is_word then (ws, s)
+                else intern_node ws (Node (Text Str.Concatenate) ys String)) in
+             let reason = Leaf.Associate m f in
+             if was_sent state reason then (state, ws)
+             else (record_sent state reason, send_lemma ws reason))))
+
+/// Cycles.
+section Cycles
+
+/// Send the lemmas `Cycle s k j` for `remaining` positions `j` from the
+/// given one, other than `k`, unless they have been sent.
+fun send_cycles : string_state → workspace → ℕ → ℕ → ℕ → ℕ → string_state × workspace where
+  send_cycles state ws s k j Zero = (state, ws) |
+  send_cycles state ws s k j (Suc remaining) =
+    (let reason = Leaf.Cycle s k j in
+     if j == k || was_sent state reason then send_cycles state ws s k (Suc j) remaining
+     else send_cycles (record_sent state reason) (send_lemma ws reason) s k (Suc j) remaining)
+
+/// Flattening the registered nodes.
+section Flattening
+
+/// Send the cycle lemmas of the concatenation or literal `s` when one of
+/// its arguments lies in its class, and flatten it by one step otherwise.
+def flatten : string_state → egraph → workspace → ℕ → string_state × workspace where
+  flatten state g ws s =
+    (let xs = arguments_of (terms ws) s in
+     case cycle_position g s xs Zero of
+       Just k ⇒ send_cycles state ws s k Zero (length xs)
+     | Nothing ⇒ flatten_step state g ws s)
+
+/// Flatten the registered concatenations and literals from the item `i`,
+/// `remaining` of them.
+fun flatten_from : string_state → egraph → workspace → ℕ → ℕ → string_state × workspace where
+  flatten_from state g ws i Zero = (state, ws) |
+  flatten_from state g ws i (Suc remaining) =
+    (let (state, ws) = flatten state g ws (Registry.value_of (lists state) i) in
+     flatten_from state g ws (Suc i) remaining)
+
+/// Flatten every registered concatenation and literal by one step.
+def flatten_all : string_state → egraph → workspace → string_state × workspace where
+  flatten_all state g ws = flatten_from state g ws Zero (Registry.item_count (lists state))

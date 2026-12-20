@@ -1,0 +1,528 @@
+/// Reconstructing models across the rounds of the Boolean search.
+///
+/// An ordinary round keeps the reconstruction stack, the active
+/// variables and the clauses witnessed by the arena or root trail.
+/// Restarts, reduction and rephasing have the same property.
+/// Inprocessing may eliminate variables, so it must also account
+/// for the new entries in the reconstruction stack.
+theory Logic.Propositional.SAT.CDCL.Search.Recovery where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Decide.Rephase
+open import Logic.Propositional.SAT.CDCL.Inprocess.Models
+open import Logic.Propositional.SAT.CDCL.Inprocess.Reconstruct as Reconstruct
+open import Logic.Propositional.SAT.CDCL.Model
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Interval
+open import Logic.Propositional.SAT.CDCL.Proof.Marks
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Frame
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.Search.Accounting
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Bounds
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.Search.Explanations
+open import Logic.Propositional.SAT.CDCL.Search.Failure
+open import Logic.Propositional.SAT.CDCL.Search.Fuel
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Parameters
+open import Logic.Propositional.SAT.CDCL.Search.Prefix
+open import Logic.Propositional.SAT.CDCL.Search.Propagation
+open import Logic.Propositional.SAT.CDCL.Search.Reduce.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Restart
+open import Logic.Propositional.SAT.CDCL.Search.Retention
+open import Logic.Propositional.SAT.CDCL.Search.Roots
+open import Logic.Propositional.SAT.CDCL.Search.Simplification
+open import Logic.Propositional.SAT.CDCL.Search.Strengthening
+open import Logic.Propositional.SAT.CDCL.Search.Termination
+open import Logic.Propositional.SAT.CDCL.Search.Units
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Frame
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.Certify
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+import Relation.Basic as Relation
+
+/// Every residual model can be extended to a model of the input.
+/// Each live irredundant clause uses only active variables, and the
+/// solver can resume propagation from its present cursor.
+def model_ready : problem → solver τ γ → prop where
+  model_ready p s =
+    variables s = variable_count p ∧
+    recovers (extension s) (codes (clause_list p)) (residual s) ∧
+    active_clauses s ∧ scan_bounds s ∧ propagation_ready s
+
+/// Steps that retain the input and the reconstruction stack preserve
+/// the interpretation of residual models.
+lemma model_ready_retained:
+  assumes previous: model_ready p s
+      and step: retained s t
+    shows model_ready p t
+proof -
+  have size: variables s = variable_count p
+      and recovered: recovers (extension s) (codes (clause_list p)) (residual s)
+      and active: active_clauses s
+    using previous
+    by (auto simp: model_ready.def)
+  have stack: extension t = extension s
+      and same: variables t = variables s
+      and flags: active t = active s
+      and kept: preserves_input s t
+      and coverage: ∀ls. covered s ls ⇒ covered t ls
+    using step
+    by (auto simp: retained.def keeps_variables.def preserves_input.def)
+  show ?thesis
+    using step size same recovers_transfer[OF recovered stack same coverage]
+      active_clauses_transfer[OF active flags kept]
+    by (simp add: model_ready.def retained.def)
+qed
+
+/// Ordinary rounds retain the model data whether they resolve a
+/// conflict or open a decision level.
+lemma retained_round:
+  assumes ready: search_invariant s
+      and explained: boolean_reasons s
+      and marked: marks_clear s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and quiet: uninterrupted s
+      and spent: run (Suc Zero) (λt v. t) s = Exhausted t
+    shows retained s t
+using model_data_round[OF ready quiet spent] round_input[OF ready quiet spent]
+  propagation_round[OF ready explained bounds before marked quiet spent]
+  scan_bounds_round[OF ready bounds quiet spent]
+by (simp add: retained.def model_data.def keeps_variables.def)
+
+/// Propagation and derivation of root units run before each maintenance
+/// action. They preserve coverage and leave the cursor at the end of
+/// the trail.
+lemma retained_derive:
+  assumes ready: search_invariant s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and clear: propagate s 0 = (u, 0)
+      and derived: v = derive_units (λt i. t) u
+    shows retained s v ∧ propagated v = assigned v
+proof -
+  have kept: preserves_input s v
+    using derived preserves_input_transitive[OF propagate_input[OF ready clear] units_input]
+    by simp
+  have same: model_data v = model_data s
+    using derived model_data_propagate[OF clear] model_data_derive_units[of u]
+    by simp
+  have scanned: scan_bounds v
+    using derived scan_bounds_propagate[OF ready bounds clear] scan_bounds_derive[of u]
+    by simp
+  have prepared: propagation_ready u
+      and done: propagated u = assigned u
+    using propagation_scan[OF ready bounds before clear]
+    by simp
+  show ?thesis
+    using kept same scanned propagation_derive[OF prepared done derived]
+    by (simp add: retained.def model_data.def keeps_variables.def)
+qed
+
+section Maintenance
+
+/// Inprocessing is the only scheduled operation that may need to
+/// change the active variables or the reconstruction stack.
+lemma scheduled_retained:
+  assumes ready: search_invariant s
+      and roots: roots_fixed s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+    shows retained s (fst (scheduled s)) ∨ fst (scheduled s) = inprocess_round s
+proof -
+  let ?P = λu. retained s u ∨ u = inprocess_round s
+  have idle: retained s s
+    by (rule retained_keeps[OF bounds before]) (simp add: keeps_engine.def)
+  show ?thesis
+    by (rule scheduled_property[where P = ?P])
+      (simp add: retained_switch[OF bounds before] retained_restart[OF ready roots bounds before]
+        retained_reduce[OF ready before] retained_rephase[OF ready roots bounds before] idle)
+qed
+
+/// Postponing the next maintenance opportunity changes only the
+/// schedule. In particular, it cannot change a reconstructed model.
+lemma model_ready_maintain_at:
+  assumes ready: search_invariant s
+      and roots: roots_fixed s
+      and previous: model_ready p s
+      and inprocess: inconsistent (inprocess_round s) = inconsistent t ⇒ model_ready p (inprocess_round s)
+      and action: maintain s = (t, True)
+    shows model_ready p t
+proof -
+  let ?u = fst (scheduled s)
+  have bounds: scan_bounds s
+      and before: propagation_ready s
+    using previous
+    by (auto simp: model_ready.def)
+  have flag: inconsistent t = inconsistent ?u
+    using maintain_cases[of s] action
+    by (auto simp: postpone.def)
+  have after: model_ready p ?u
+    using model_ready_retained[OF previous, where t = ?u]
+      scheduled_retained[OF ready roots bounds before] inprocess flag
+    by auto
+  have counted: scan_bounds ?u
+      and prepared: propagation_ready ?u
+    using after
+    by (auto simp: model_ready.def)
+  have result: t = postpone (maintenance_at (schedule s)) ?u
+    using maintain_cases[of s] action
+    by auto
+  have last: retained ?u t
+    by (rule retained_keeps[OF counted prepared]) (simp add: result postpone.def keeps_engine.def)
+  show ?thesis
+    by (rule model_ready_retained[OF after last])
+qed
+
+/// Recovery for every result of inprocessing suffices regardless of
+/// which action the scheduler selects.
+lemma model_ready_maintain:
+  assumes ready: search_invariant s
+      and roots: roots_fixed s
+      and previous: model_ready p s
+      and inprocess: model_ready p (inprocess_round s)
+      and action: maintain s = (t, True)
+    shows model_ready p t
+by (rule model_ready_maintain_at[OF ready roots previous]) (simp add: inprocess action)
+
+/// Inprocessing may replace the residual problem and extend the
+/// reconstruction stack. It starts after propagation has finished
+/// and the solver has recorded all root units.
+def inprocess_recovers : problem → prop where
+  inprocess_recovers p =
+    ∀s : solver unit unit. search_invariant s ⇒ boolean_reasons s ⇒ marks_clear s ⇒
+      roots_fixed s ⇒ propagated s = assigned s ⇒ model_ready p s ⇒
+      model_ready p (inprocess_round s)
+
+/// Restrict recovery to a particular configuration and output flag.
+/// For model acceptance it suffices to cover the default configuration
+/// and consistent outputs. An inconsistent state can still occur when
+/// fuel runs out, but its next step must be a refutation.
+def inprocess_recovers_at : problem → options → bool → prop where
+  inprocess_recovers_at p opts flag =
+    ∀s : solver unit unit. parameters s = opts ⇒ search_invariant s ⇒ boolean_reasons s ⇒
+      marks_clear s ⇒ roots_fixed s ⇒ propagated s = assigned s ⇒ model_ready p s ⇒
+      inconsistent (inprocess_round s) = flag ⇒ model_ready p (inprocess_round s)
+
+/// The uniform condition applies at each configuration and flag.
+lemma inprocess_recovers_all:
+  assumes stable: inprocess_recovers p
+    shows inprocess_recovers_at p opts flag
+using stable
+by (auto simp: inprocess_recovers_at.def inprocess_recovers.def)
+
+/// Propagation and the recording of root units both retain the options.
+lemma derive_parameters:
+    fixes s : solver unit unit
+  assumes clear: propagate s 0 = (u, 0)
+    shows parameters (derive_units (λt v. t) u) = parameters s
+proof -
+  let ?R = λx : unit. λy : unit. ⊤
+  have refl: Relation.reflexive ?R
+      and trans: Relation.transitive ?R
+      and explains: explanation_follows ?R (λ(t : solver unit unit) (v : ℕ). t)
+    by (simp add: Relation.reflexive.def Relation.transitive.def explanation_follows.def follows.def)
+  have moved: ambient u = ambient s
+    using propagate_ambient[of s 0] clear
+    by simp
+  show ?thesis
+    using moved derive_units_follows[OF refl trans explains, of u]
+    by (simp add: ambient.def follows.def)
+qed
+
+/// The scheduler receives a propagated engine with every root
+/// assignment fixed. This establishes the preconditions for all
+/// maintenance operations, including inprocessing.
+lemma model_ready_busy_at:
+    fixes s : solver unit unit
+  assumes ready: search_invariant s
+      and explained: boolean_reasons s
+      and marked: marks_clear s
+      and roots: 0 < level s ⇒ roots_fixed s
+      and previous: model_ready p s
+      and stable: inprocess_recovers_at p (parameters s) (inconsistent t)
+      and clear: propagate s 0 = (u, 0)
+      and action: maintain (derive_units (λx v. x) u) = (t, True)
+    shows model_ready p t
+proof -
+  let ?v = derive_units (λx v. x) u
+  have valid: search_invariant u
+    by (rule propagate_search[OF ready clear])
+  have roots_u: roots_fixed u if raised: 0 < level u
+  proof -
+    have above: 0 < level s
+      using raised propagate_frame[OF clear]
+      by simp
+    show ?thesis
+      by (rule roots_fixed_propagate[OF ready roots[OF above] above clear])
+  qed
+  have valid_v: search_invariant ?v
+    by (rule derive_units_search[OF valid explainer_identity])
+  have fixed: roots_fixed ?v
+    by (rule roots_fixed_derive[OF valid roots_u explainer_identity])
+  have explained_v: boolean_reasons ?v
+    by (rule boolean_reasons_derive[OF valid boolean_reasons_propagate[OF ready explained clear]])
+  have marked_u: marks_clear u
+    using marked propagate_frame[OF clear]
+    by (simp add: marks_clear.def)
+  have marked_v: marks_clear ?v
+    using derive_units_idle_marks[OF search_idle_marks[OF valid marked_u]]
+    by (simp add: idle_marks.def)
+  have bounds: scan_bounds s
+      and before: propagation_ready s
+    using previous
+    by (auto simp: model_ready.def)
+  have derived: ?v = derive_units (λx v. x) u
+    by simp
+  have kept: retained s ?v
+      and done: propagated ?v = assigned ?v
+    using retained_derive[OF ready bounds before clear derived]
+    by auto
+  have prepared: model_ready p ?v
+    by (rule model_ready_retained[OF previous kept])
+  have options: parameters ?v = parameters s
+    by (rule derive_parameters[OF clear])
+  note propagated = valid_v explained_v marked_v fixed done prepared
+  have inprocess: model_ready p (inprocess_round ?v)
+      if same: inconsistent (inprocess_round ?v) = inconsistent t
+    using stable propagated options same
+    by (simp add: inprocess_recovers_at.def)
+  show ?thesis
+    by (rule model_ready_maintain_at[OF valid_v fixed prepared inprocess action])
+qed
+
+/// The unrestricted recovery condition covers every maintenance step.
+lemma model_ready_busy:
+    fixes s : solver unit unit
+  assumes ready: search_invariant s
+      and explained: boolean_reasons s
+      and marked: marks_clear s
+      and roots: 0 < level s ⇒ roots_fixed s
+      and previous: model_ready p s
+      and stable: inprocess_recovers p
+      and clear: propagate s 0 = (u, 0)
+      and action: maintain (derive_units (λx v. x) u) = (t, True)
+    shows model_ready p t
+by (rule model_ready_busy_at[OF ready explained marked roots previous
+  inprocess_recovers_all[OF stable] clear action])
+
+section Search outcomes
+
+/// Every continuing search prefix preserves model recovery if
+/// inprocessing does. The induction uses one unit of search fuel,
+/// including when maintenance runs instead of a decision.
+/// Each predecessor is consistent because an inconsistent predecessor
+/// would immediately refute. The last round can consume the remaining
+/// fuel just as it detects a conflict, so its own flag matters.
+theorem model_ready_exhausted_at:
+  assumes formed: well_formed p
+      and stable: inprocess_recovers_at p defaults False
+      and start: search_outcome 0 p = Exhausted s
+      and initial: model_ready p s
+      and spent: search_outcome k p = Exhausted t
+      and final: inprocess_recovers_at p defaults (inconsistent t)
+    shows model_ready p t
+using spent final
+proof (induct k arbitrary: t)
+  case (Zero u)
+  have u = s
+    using Zero.prems start
+    by simp
+  then show ?case
+    using initial
+    by simp
+next
+  case (Suc j u)
+  obtain v where prefix: search_outcome j p = Exhausted v
+             and last: run (Suc Zero) (λx y. x) v = Exhausted u
+    by (rule search_predecessor[OF Suc.prems(1)])
+  have ready: search_invariant v
+    by (rule search_exhausted_invariant[OF formed prefix])
+  have explained: boolean_reasons v
+    using search_exhausted_reasons[OF formed prefix]
+    by simp
+  have marked: marks_clear v
+    by (rule search_exhausted_marks[OF formed prefix])
+  have roots: roots_fixed v if raised: 0 < level v
+    by (rule search_roots_fixed[OF formed prefix raised])
+  have consistent: inconsistent v = False
+    using last
+    by (cases (inconsistent v)) auto
+  have prior: inprocess_recovers_at p defaults (inconsistent v)
+    using consistent stable
+    by simp
+  have previous: model_ready p v
+    by (rule Suc.IH[OF prefix prior])
+  have options: inprocess_recovers_at p (parameters v) (inconsistent u)
+    using search_exhausted_parameters[OF prefix] Suc.prems(2)
+    by simp
+  have bounds: scan_bounds v
+      and before: propagation_ready v
+    using previous
+    by (auto simp: model_ready.def)
+  have ordinary: model_ready p u if quiet: uninterrupted v
+    by (rule model_ready_retained[OF previous
+      retained_round[OF ready explained marked bounds before quiet last]])
+  have busy: model_ready p u
+      if clear: propagate v 0 = (w, 0)
+     and action: maintain (derive_units (λx y. x) w) = (u, True) for w
+    by (rule model_ready_busy_at[OF ready explained marked roots previous options clear action])
+  show ?case
+    using ordinary busy exhausted_cases[OF last]
+    by blast
+qed
+
+/// If inprocessing preserves recovery even when it detects a conflict,
+/// all exhausted prefixes preserve recovery without qualification.
+theorem model_ready_exhausted:
+  assumes formed: well_formed p
+      and stable: inprocess_recovers p
+      and start: search_outcome 0 p = Exhausted s
+      and initial: model_ready p s
+      and spent: search_outcome k p = Exhausted t
+    shows model_ready p t
+by (rule model_ready_exhausted_at[OF formed inprocess_recovers_all[OF stable] start initial spent
+  inprocess_recovers_all[OF stable]])
+
+/// A successful final round cannot have paused for maintenance. Its
+/// decision test therefore follows the last completed propagation.
+lemma satisfied_uninterrupted:
+  assumes result: run (Suc Zero) (λt v. t) s = Satisfied u
+    shows uninterrupted s
+proof -
+  have impossible: ¬(propagate s 0 = (v, 0) ∧
+      maintain (derive_units (λx i. x) v) = (w, True)) for v w
+  proof
+    assume step: propagate s 0 = (v, 0) ∧ maintain (derive_units (λx i. x) v) = (w, True)
+    show ⊥
+      using step result
+      by (cases (inconsistent s)) (auto simp: let_in.def)
+  qed
+  show ?thesis
+    using impossible round_cases[of s]
+    by blast
+qed
+
+/// When the last round succeeds, the active variables have all been
+/// assigned. The reconstruction stack then supplies an assignment
+/// accepted by the checker for the original problem.
+lemma model_ready_success:
+  assumes formed: well_formed p
+      and previous: model_ready p u
+      and prefix: search_outcome k p = Exhausted u
+      and found: run (Suc Zero) (λt v. t) u = Satisfied t
+    shows accepts_model p (model t) = True
+proof -
+  have ready: search_invariant u
+    by (rule search_exhausted_invariant[OF formed prefix])
+  have explained: boolean_reasons u
+    using search_exhausted_reasons[OF formed prefix]
+    by simp
+  have marked: marks_clear u
+    by (rule search_exhausted_marks[OF formed prefix])
+  have size: variables u = variable_count p
+      and recover: recovers (extension u) (codes (clause_list p)) (residual u)
+      and enabled: active_clauses u
+      and bounds: scan_bounds u
+      and before: propagation_ready u
+    using previous
+    by (auto simp: model_ready.def)
+  have quiet: uninterrupted u
+    by (rule satisfied_uninterrupted[OF found])
+  have zero: j = Zero if j < Suc Zero for j
+    using that
+    by omega
+  have interval: uninterrupted_for (Suc Zero) u
+    using quiet zero
+    by (auto simp: uninterrupted_for.def)
+  have flags: active t = active u
+    using model_data_terminal[OF quiet found]
+    by (simp add: model_data.def)
+  have final: active_clauses t
+    by (rule active_clauses_transfer[OF enabled flags terminal_input[OF ready quiet found]])
+  show ?thesis
+    by (rule accepts_interval[OF formed size recover ready marked explained bounds before
+      interval found final])
+qed
+
+/// Model acceptance for the full search reduces to the reconstruction
+/// property of inprocessing. No restriction on the number of restarts,
+/// reductions, rephasings or mode changes is needed.
+theorem consistent_model_accepted:
+  assumes formed: well_formed p
+      and stable: inprocess_recovers_at p defaults False
+      and result: search_outcome fuel p = Satisfied t
+    shows solve fuel p = Sat (model t)
+proof -
+  obtain s where ready: search_invariant s
+             and size: variables s = variable_count p
+             and active: all_active s
+             and plain: extension s = empty
+             and cover: ∀c ← clause_list p. covered s [literal_code l | l ← c]
+             and bounds: scan_bounds s
+             and before: propagation_ready s
+             and clear: ∀r. ¬conflicting (values s) (arena s) r
+             and finish: t = s ∨ search_outcome 0 p = Exhausted s ∧ run fuel (λt v. t) s = Satisfied t
+    by (rule search_model_source[OF formed result])
+  have early: solve fuel p = Sat (model t) if same: t = s
+    using same size active plain cover clear search_model_accepted[OF formed result]
+    by (simp add: Reconstruct.empty.def blocks.def Vector.empty.def)
+  have later: solve fuel p = Sat (model t)
+      if start: search_outcome 0 p = Exhausted s
+     and found: run fuel (λt v. t) s = Satisfied t
+  proof -
+    have initial: model_ready p s
+      using size recovers_initial[OF formed size plain cover] all_active_clauses[OF ready active]
+        bounds before
+      by (simp add: model_ready.def)
+    obtain k u where spent: run k (λt v. t) s = Exhausted u
+                 and last: run (Suc Zero) (λt v. t) u = Satisfied t
+      using satisfied_round[OF found]
+      by blast
+    have prefix: search_outcome k p = Exhausted u
+      using search_resume[where k = k and j = 0 and p = p] start spent
+      by simp
+    have consistent: inconsistent u = False
+      using last
+      by (cases (inconsistent u)) auto
+    have final: inprocess_recovers_at p defaults (inconsistent u)
+      using consistent stable
+      by simp
+    have previous: model_ready p u
+      by (rule model_ready_exhausted_at[OF formed stable start initial prefix final])
+    have accepted: accepts_model p (model t) = True
+      by (rule model_ready_success[OF formed previous prefix last])
+    show ?thesis
+      using accepted result
+      by (simp add: solve.def search_proposal)
+  qed
+  show ?thesis
+    using finish early later
+    by blast
+qed
+
+/// Unrestricted recovery also implies acceptance of the returned model.
+theorem recovered_model_accepted:
+  assumes formed: well_formed p
+      and stable: inprocess_recovers p
+      and result: search_outcome fuel p = Satisfied t
+    shows solve fuel p = Sat (model t)
+by (rule consistent_model_accepted[OF formed inprocess_recovers_all[OF stable] result])

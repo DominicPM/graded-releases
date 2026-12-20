@@ -1,0 +1,355 @@
+/// The engine's symmetry breaking: the exchangeable constants of a problem
+/// and the breaking steps that a symmetric certificate records.
+///
+/// A [restriction][`type@restriction`] is an asserted conjunct
+/// ([`Logic.SMT.Symmetry.Check.asserted_conjuncts`]) that is a disjunction
+/// of equations between one term and uninterpreted constants
+/// ([`restrictions`]). The constants of the restrictions fall into classes
+/// ([`symmetry_classes`]): by their sorts and their occurrences in the table
+/// ([`occurrence_signature`]), and then greedily, a constant joining the
+/// class of the first when their exchange maps every assertion to an
+/// assertion ([`swap_invariant`]), within a budget of exchanges tested
+/// ([`swap_budget`]). A problem without restrictions costs one pass over its
+/// assertions.
+///
+/// Each class is broken as in the symmetry reduction of Déharbe, Fontaine,
+/// Merz and Woltzenlogel Paleo (*Exploiting symmetry in SMT problems*,
+/// CADE 2011) ([`break_class`]). Starting from no chosen constants, a step
+/// picks the restricted term with the fewest class constants not yet
+/// chosen, then the fewest arguments, then the most uses, then the first;
+/// it chooses the term's class constants and the first class constant `c`
+/// not yet chosen, and asserts that the term equals a chosen constant. A
+/// clause over the whole class says nothing new and ends the class, and a
+/// clause already asserted or already added is not added again.
+/// [`broken`] gives the nodes and steps of every class when the checker of
+/// [`theory@Logic.SMT.Symmetry.Check`] accepts them, and none otherwise, so
+/// a refutation with the clauses asserted becomes a symmetric certificate
+/// that the certificate checker accepts. Everything here is executable;
+/// soundness rests on the checker alone
+/// (`Logic.SMT.Symmetry.Soundness.breaking_sound`).
+theory Logic.SMT.Symmetry.Breaking where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.List.Extremum
+open import Data.List.Sort.By
+open import Data.Maybe.Basic
+open import Data.Maybe.Combination
+import Data.Nat.Equality
+import Data.Product.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Symmetry.Certificate
+open import Logic.SMT.Symmetry.Check
+open import Logic.SMT.Symmetry.Exchange
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Restrictions.
+section Restrictions
+
+/// Whether a sort is uninterpreted.
+fun uninterpreted_sort : sort → bool where
+  uninterpreted_sort (Uninterpreted _) = True |
+  uninterpreted_sort _ = False
+
+/// Whether the position `k` of the table `t` holds an uninterpreted
+/// constant without arguments of an uninterpreted sort, a constant that a
+/// class may hold.
+def class_candidate : table → ℕ → bool where
+  class_candidate t k =
+    (k <? size t) && uninterpreted_sort (sort_of t k) &&
+      (case constant_number (node_at t k) of Just _ ⇒ True | Nothing ⇒ False)
+
+/// An asserted restriction of a term to constants.
+structure restriction = Restriction
+  /// The restricted term.
+  restricted : ℕ,
+  /// The asserted conjunct, a disjunction of equations of the term.
+  conjunct : ℕ,
+  /// The constants that the conjunct equates with the term, in order.
+  sides : list ℕ
+
+/// The sides of the node `n` when it is an equation.
+fun equation_sides : node → maybe (ℕ × ℕ) where
+  equation_sides (Node Equal [a; b] _) = Just (a, b) |
+  equation_sides _ = Nothing
+
+/// The sides of the first disjunct of the node `n` of the table `t`, when
+/// `n` is a disjunction whose first disjunct is an equation.
+fun first_equation : table → node → maybe (ℕ × ℕ) where
+  first_equation t (Node Or (e # _) _) = equation_sides (node_at t e) |
+  first_equation _ _ = Nothing
+
+/// The restriction of the term `x` by the conjunct `r`, when `r` is a
+/// disjunction of equations of `x` with class candidates.
+def restriction_at : table → ℕ → ℕ → maybe restriction where
+  restriction_at t x r =
+    (case disjunction_sides t x (node_at t r) of
+       Nothing ⇒ Nothing
+     | Just ds ⇒ (if allb (class_candidate t) ds then Just (Restriction x r ds) else Nothing))
+
+/// The restriction by the conjunct `r`, of a side of its first equation.
+def restriction_of : table → ℕ → maybe restriction where
+  restriction_of t r =
+    (case first_equation t (node_at t r) of
+       Nothing ⇒ Nothing
+     | Just (a, b) ⇒
+         or_else (restriction_at t a r) (restriction_at t b r))
+
+/// The restrictions among the asserted conjuncts of the assertions `as`,
+/// in order.
+def restrictions : table → list ℕ → list restriction where
+  restrictions t as =
+    List.bind (asserted_conjuncts t as)
+      (λr. case restriction_of t r of Just s ⇒ [s] | Nothing ⇒ [])
+
+/// Classes.
+section Classes
+
+/// The key of the argument at position `i` of a node with the operator `o`
+/// and `n` arguments: the hash of the operator, the arity and the position,
+/// or no position when `u` records that the operator reads the node's
+/// arguments as a multiset ([`Logic.SMT.Symmetry.Exchange.unordered`]).
+def parent_key : operator → ℕ → bool → ℕ → ℕ where
+  parent_key o n u i = node_hash (Node o [n; if u then 0 else Suc i] Boolean)
+
+/// The keys `m` with the key of each argument `x` of the remaining
+/// arguments of a node with the operator `o`, `n` arguments and the
+/// unorderedness `u`, from position `i`, recorded at `x`.
+fun record_arguments :
+    Array.array (list ℕ) → operator → ℕ → bool → ℕ → list ℕ → Array.array (list ℕ) where
+  record_arguments m _ _ _ _ [] = m |
+  record_arguments m o n u i (x # rest) =
+    record_arguments (Array.set m x (parent_key o n u i # default [] (Array.get m x))) o n u
+      (Suc i) rest
+
+/// The keys of the occurrences of every position of the table `t` as an
+/// argument. The arity and the unorderedness of each node are found once,
+/// so recording the keys of a node takes time linear in its arguments.
+def parent_keys : table → Array.array (list ℕ) where
+  parent_keys t =
+    foldl
+      (λm k.
+         (let o = operator_of t k in
+          let xs = arguments_of t k in
+          record_arguments m o (length xs) (unordered o xs) 0 xs))
+      (Array.make (size t) []) [0 ..< size t]
+
+/// The occurrence signature of the position `k`: the keys of its
+/// occurrences, in increasing order. An exchange that maps every node to a
+/// node maps the occurrences of one constant to those of the other, so
+/// constants with different signatures are not tested.
+def occurrence_signature : Array.array (list ℕ) → ℕ → list ℕ where
+  occurrence_signature keys k = sort_by (λx y. x ≤? y) (default [] (Array.get keys k))
+
+/// Whether the exchange of the constants at the positions `a` and `c` of
+/// the table `t`, with the bag `bg`, maps every assertion `as` to an
+/// assertion marked in `m`.
+def swap_invariant : table → HashMap.hash_map node ℕ → list ℕ → Array.array bool → ℕ → ℕ →
+    bool where
+  swap_invariant t bg as m a c =
+    (case constant_number (node_at t a) of
+       Nothing ⇒ False
+     | Just i ⇒
+         (case constant_number (node_at t c) of
+            Nothing ⇒ False
+          | Just j ⇒
+              (case exchange t bg i j of
+                 Nothing ⇒ False
+               | Just v ⇒ allb (λy. marked m (Vector.get v y)) as)))
+
+/// The members joining the class of `first` among the constants `cs`, the
+/// others, and the budget left: a constant `compatible` with `first` is
+/// tested with `swaps` while the budget `b` lasts, and joins when the test
+/// holds. `members` and `others` accumulate in reverse.
+fun gather : (ℕ → ℕ → bool) → (ℕ → ℕ → bool) → ℕ → ℕ → list ℕ → list ℕ → list ℕ →
+    list ℕ × list ℕ × ℕ where
+  gather _ _ _ b members others [] = (reverse members, reverse others, b) |
+  gather compatible swaps first b members others (c # cs) =
+    (if compatible first c then
+       (case b of
+          Zero ⇒ gather compatible swaps first Zero members (c # others) cs
+        | Suc b' ⇒
+            (if swaps first c then gather compatible swaps first b' (c # members) others cs
+             else gather compatible swaps first b' members (c # others) cs))
+     else gather compatible swaps first b members (c # others) cs)
+
+/// The classes of at least two members among the constants of the list,
+/// each gathered around its first remaining constant, with the budget `b`
+/// of tests and at most `fuel` classes tried.
+fun classes_from : (ℕ → ℕ → bool) → (ℕ → ℕ → bool) → ℕ → ℕ → list ℕ → list (list ℕ) where
+  classes_from _ _ _ Zero _ = [] |
+  classes_from _ _ _ (Suc _) [] = [] |
+  classes_from compatible swaps b (Suc fuel) (first # rest) =
+    (let (members, others, b') = gather compatible swaps first b [first] [] rest in
+     let later = classes_from compatible swaps b' fuel others in
+     if 2 ≤? length members then members # later else later)
+
+/// The number of exchanges tested for one problem.
+def swap_budget : ℕ where
+  swap_budget = 64
+
+/// The symmetry classes of the constants of the restrictions `rs` of the
+/// assertions `as` over the table `t`, each in increasing order of
+/// position.
+def symmetry_classes : table → list ℕ → list restriction → list (list ℕ) where
+  symmetry_classes t as rs =
+    (let keys = parent_keys t in
+     let bg = bag t in
+     let m = assertion_marks t as in
+     let cs = sort_by (λx y. x ≤? y) (deduplicate (List.bind rs sides)) in
+     let compatible =
+       (λa c. sort_of t a == sort_of t c &&
+          occurrence_signature keys a == occurrence_signature keys c) in
+     classes_from compatible (swap_invariant t bg as m) swap_budget (length cs) cs)
+
+/// Breaking.
+section Breaking
+
+/// The positions `seen` with those reachable from the positions `ks`
+/// through the arguments of the table `t` marked, within `fuel` steps.
+fun reached : table → Array.array bool → ℕ → list ℕ → Array.array bool where
+  reached _ seen Zero _ = seen |
+  reached _ seen (Suc _) [] = seen |
+  reached t seen (Suc fuel) (k # ks) =
+    (if default False (Array.get seen k) then reached t seen fuel ks
+     else reached t (Array.set seen k True) fuel (arguments_of t k ++ ks))
+
+/// The number of arguments of the nodes of the table `t`. With the size of
+/// the table, it bounds the steps of [`reached`].
+def argument_count : table → ℕ where
+  argument_count t = foldl (λn k. n + length (arguments_of t k)) 0 [0 ..< size t]
+
+/// The members of the class `cls` that occur in the term `x`.
+def class_constants : table → ℕ → list ℕ → ℕ → list ℕ where
+  class_constants t fuel cls x =
+    (let seen = reached t (Array.make (size t) False) fuel [x] in
+     filter (λc. default False (Array.get seen c)) cls)
+
+/// Whether a restricted term's score precedes another's: fewer class
+/// constants not yet chosen, then fewer arguments, then more uses.
+def preferred : (ℕ × ℕ × ℕ) → (ℕ × ℕ × ℕ) → bool where
+  preferred p q =
+    (let (n, a, o) = p in
+     let (n', a', o') = q in
+     n <? n' || (n == n' && (a <? a' || (a == a' && o' <? o))))
+
+/// The table with the nodes `ns` interned in order, and their positions.
+def interned : table → list node → table × list ℕ where
+  interned t ns =
+    (let (t', ks) = foldl (λ(t', ks) n. let (t'', k) = intern t' n in (t'', k # ks)) (t, []) ns in
+     (t', reverse ks))
+
+/// The breaking steps of the class `cls`, latest first, after the steps
+/// `ss`, also latest first, over the table `t`, with the constants `cs`
+/// chosen and the restrictions `pending` over the class left, each with its
+/// term's class constants, for at most `steps` steps. `keys` are the
+/// occurrences of the table's positions, `fuel` bounds [`reached`], and
+/// `asserted` are the assertions. The next restriction is the first whose
+/// score no other one's precedes ([`preferred`]), extracted by
+/// [`Data.List.Extremum.extract_minimum`] with a comparison that keeps the
+/// earlier of two equally good entries. The table grows by the clauses'
+/// nodes.
+fun break_class : ℕ → Array.array (list ℕ) → ℕ → list ℕ → list ℕ → list ℕ →
+    list (restriction × list ℕ) → table × list breaking → table × list breaking where
+  break_class _ _ _ _ _ _ [] state = state |
+  break_class Zero _ _ _ _ _ _ state = state |
+  break_class (Suc steps) keys fuel cls asserted cs pending (t, ss) =
+    (let score =
+       (λ(s, u).
+          (length (filter (λc. notb (contains c cs)) u), length (arguments_of t (restricted s)),
+           length (default [] (Array.get keys (restricted s))))) in
+     case extract_minimum (λp q. notb (preferred (score q) (score p))) pending of
+       Nothing ⇒ (t, ss)
+     | Just ((s, u), rest) ⇒
+         (let cs' = filter (λc. notb (contains c cs)) u ++ cs in
+          case filter (λc. notb (contains c cs')) cls of
+            [] ⇒ (t, ss)
+          | c # _ ⇒
+              (let cs'' = c # cs' in
+               let es = filter (λe. contains e cs'') cls in
+               if length es == length cls then (t, ss)
+               else
+                 (let x = restricted s in
+                  let (t1, eqs) = interned t (List.map (λe. Node Equal [x; e] Boolean) es) in
+                  let (t2, b) = intern t1 (Node Or eqs Boolean) in
+                  let repeated = contains b asserted || anyb (λs'. clause s' == b) ss in
+                  let ss' = (if repeated then ss else Breaking x (conjunct s) b c # ss) in
+                  break_class steps keys fuel cls asserted cs'' rest (t2, ss')))))
+
+/// The table extended by the clauses of the breaking steps of every
+/// symmetry class of the assertions `as` over the table `t`, and the steps,
+/// in order.
+def breaking_steps : table → list ℕ → table × list breaking where
+  breaking_steps t as =
+    (let rs = restrictions t as in
+     case rs of
+       [] ⇒ (t, [])
+     | _ ⇒
+         (let keys = parent_keys t in
+          let fuel = Suc (size t + argument_count t) in
+          let (t', ss) =
+            foldl
+              (λstate cls.
+                 (let pending =
+                    List.map (λs. (s, class_constants t fuel cls (restricted s)))
+                      (filter (λs. allb (λd. contains d cls) (sides s)) rs) in
+                  break_class (length pending) keys fuel cls as [] pending state))
+              (t, []) (symmetry_classes t as rs) in
+          (t', reverse ss)))
+
+/// The nodes that the breaking steps of the assertions `as` over the table
+/// `t` add to it, in order, and the steps, when the checker accepts the
+/// steps ([`Logic.SMT.Symmetry.Check.breaking_valid`]); otherwise none.
+def broken : table → list ℕ → list node × list breaking where
+  broken t as =
+    (let (t', ss) = breaking_steps t as in
+     case ss of
+       [] ⇒ ([], [])
+     | _ ⇒
+         (if breaking_valid t t' as ss then (List.map (node_at t') [size t ..< size t'], ss)
+          else ([], [])))
+
+/// Examples.
+section Examples
+
+/// Constants $a$, $b$ and $x$ of an uninterpreted sort at positions 2 to 4,
+/// the equations $x = a$ and $x = b$ at 5 and 6, their negations at 7 and
+/// 8, and the disjunction $x = a \lor x = b$ at 9.
+def exchange_table : table where
+  exchange_table =
+    foldl (λt n. fst (intern t n)) empty
+      [Node (Constant 0) [] (Uninterpreted 0); Node (Constant 1) [] (Uninterpreted 0);
+       Node (Constant 2) [] (Uninterpreted 0); Node Equal [4; 2] Boolean;
+       Node Equal [4; 3] Boolean; Node Not [5] Boolean; Node Not [6] Boolean;
+       Node Or [5; 6] Boolean]
+
+/// The breaking steps as tuples of their fields.
+def step_fields : list breaking → list (ℕ × ℕ × ℕ × ℕ) where
+  step_fields ss = List.map (λs. (term s, restriction s, clause s, fresh s)) ss
+
+/// The assertions $x = a \lor x = b$, $\neg(x = a)$ and $\neg(x = b)$
+/// restrict $x$ to the class $\{a, b\}$, which the exchange of $a$ and $b$
+/// keeps; one step breaks it by the clause $x = a$, added at position 10.
+example exchange_broken:
+  shows lift (fst (broken exchange_table [9; 7; 8]) == [Node Or [5] Boolean] &&
+      step_fields (snd (broken exchange_table [9; 7; 8])) == [(4, 9, 10, 2)])
+by compute
+
+/// With $x = b$ asserted in place of $\neg(x = b)$, the exchange moves an
+/// assertion out of the assertions, so there is no class to break.
+example unkept_unbroken:
+  shows lift (fst (broken exchange_table [9; 7; 6]) == [] &&
+      step_fields (snd (broken exchange_table [9; 7; 6])) == [])
+by compute

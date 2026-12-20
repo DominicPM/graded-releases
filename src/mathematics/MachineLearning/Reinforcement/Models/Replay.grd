@@ -1,0 +1,488 @@
+/// Learning again from remembered experience.
+///
+/// Trying an action is often expensive, and learning from it is cheap. A learner can
+/// therefore remember its experiences and learn from them again. With one remembered
+/// experience for each state and action this is the algorithm Dyna-Q (Sutton, 1990;
+/// Sutton and Barto, *Reinforcement Learning*, section 8.2), in which the memory
+/// serves as a model of an environment with certain outcomes. With the last $n$
+/// experiences it is learning with a *replay buffer* (Lin, 1992).
+///
+/// [`replay_update`] adds this to any learner: it learns from the new experience,
+/// remembers it, and learns again from the experiences at some positions of its
+/// memory. Which positions is data supplied by the caller, one list for each step (a
+/// *plan*), so that a run can be repeated exactly. [`dyna_run`] is Q-learning with
+/// replay in a simulated environment.
+///
+/// What was learnt is what some list of recorded experiences teaches
+/// ([`train_replay_schedule`], [`dyna_run_schedule`]). So the bound on the values
+/// holds as it does without replay ([`dyna_run_bounded`]), and in a deterministic
+/// environment the largest error from the optimal action values never increases,
+/// whatever is recalled ([`DecidableTabularDecisionProcess.dyna_run_error`]). Without
+/// plans the run is that of plain Q-learning ([`dyna_run_unplanned`]).
+///
+/// It is not claimed that replay learns faster, and for a given list of plans it may
+/// not. If the recalled experiences include every state and action,
+/// [`DecidableTabularDecisionProcess.q_learning_contraction`] says how much the
+/// largest error falls. Remembering the latest experience for each key compares keys
+/// with the whole memory at every step, and recalling counts along a list, so the
+/// time of a step grows with the size of the memory. To compute with rational
+/// numbers import [`theory@Arithmetic.Rational.Order`] as well.
+theory MachineLearning.Reinforcement.Models.Replay where
+
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Absolute
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+open import Data.Hash.Map
+open import Data.Hash.Probing.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+import Data.List.Index as Index
+open import Data.Maybe.Basic
+open import Data.Product.Basic as Product
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import MachineLearning.Reinforcement.Basic
+open import MachineLearning.Reinforcement.Exploration.Greedy
+open import MachineLearning.Reinforcement.Exploration.Interaction
+open import MachineLearning.Reinforcement.TemporalDifference.Basic
+open import MachineLearning.Reinforcement.TemporalDifference.Convergence
+open import MachineLearning.Reinforcement.TemporalDifference.QLearning
+open import Order.Linear
+import Sets.Finite.IndexInstances
+open import Topology.Metric.Coordinate
+
+/// What to remember.
+section Memory
+
+/// Remember the latest experience with each key, and the newest first. For keys
+/// that are pairs of a state and an action, this is the model that the algorithm
+/// Dyna-Q keeps.
+def remember_latest : eq κ ⇒ list (experience κ ν β) → experience κ ν β → list (experience κ ν β) where
+  remember_latest memory step = step # [other | other ← memory, key other ≠? key step]
+
+/// Remember the last `size` experiences, and the newest first: a replay buffer.
+def remember_recent : ℕ → list (experience κ ν β) → experience κ ν β → list (experience κ ν β) where
+  remember_recent size memory step = take size (step # memory)
+
+/// A way to remember is faithful when it invents nothing: whatever is remembered
+/// after a step is that step, or was remembered before.
+def faithful : (list (experience κ ν β) → experience κ ν β → list (experience κ ν β)) → prop where
+  faithful remember = ∀memory step other. other ∈ remember memory step ⇒ other = step ∨ other ∈ memory
+
+/// Remembering the latest experience with each key is faithful.
+lemma remember_latest_faithful:
+  fixes κ : {eq}
+  shows faithful (remember_latest : list (experience κ ν β) → experience κ ν β → list (experience κ ν β))
+by (auto simp: faithful.def remember_latest.def)
+
+/// The memory of the latest experiences holds at most one for each key.
+lemma remember_latest_distinct:
+    fixes κ : {eq}
+      and memory : list (experience κ ν β)
+  assumes single: distinct [key other | other ← memory]
+    shows distinct [key other | other ← remember_latest memory step]
+proof -
+  have kept: distinct [key other | other ← [other | other ← rest, key other ≠? key step]]
+      if distinct [key other | other ← rest]
+      for rest : list (experience κ ν β)
+    using that
+    by (induct rest) auto
+  show ?thesis
+    using kept[OF single]
+    by (auto simp: remember_latest.def)
+qed
+
+/// Remembering the last experiences is faithful.
+lemma remember_recent_faithful:
+  shows faithful (remember_recent size : list (experience κ ν β) → experience κ ν β → list (experience κ ν β))
+proof -
+  have shorter: other ∈ take bound steps ⇒ other ∈ steps
+      for bound other
+      and steps : list (experience κ ν β)
+    by (induct steps arbitrary: bound) (auto simp: take.simps)
+  show ?thesis
+    using shorter
+    by (simp only: faithful.def remember_recent.def; auto)
+qed
+
+/// The remembered experiences at the positions of a plan, in its order. A position
+/// beyond the end of the memory is passed over.
+fun recalled : list (experience κ ν β) → list ℕ → list (experience κ ν β) where
+  recalled memory [] = [] |
+  recalled memory (position # later) =
+    case nth memory position of
+      Nothing ⇒ recalled memory later |
+      Just step ⇒ step # recalled memory later
+
+/// Only what is in memory is recalled.
+lemma recalled_member:
+  assumes step ∈ recalled memory plan
+    shows step ∈ memory
+using assms
+proof (induct plan)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons position later)
+  then show ?case
+    by (cases (nth memory position)) (auto dest: Index.nth_member_bound)
+qed
+
+/// Replay with any learner.
+section Replay
+
+/// A learner with a memory, and with a plan for each step to come.
+structure replayer γ κ ν β = Replayer
+  /// What was learnt.
+  learner : γ,
+  /// The experiences remembered.
+  memory : list (experience κ ν β),
+  /// For each step to come, the positions in memory of what to learn from again.
+  agenda : list (list ℕ)
+
+/// Learn from an experience, remember it, and learn again from the remembered
+/// experiences at the positions of the next plan. Without a plan nothing is
+/// recalled.
+fun replay_update :
+    (list (experience κ ν β) → experience κ ν β → list (experience κ ν β)) → (γ → experience κ ν β → γ) →
+      replayer γ κ ν β → experience κ ν β → replayer γ κ ν β where
+  replay_update remember update (Replayer known past []) step =
+    Replayer (update known step) (remember past step) [] |
+  replay_update remember update (Replayer known past (plan # later)) step =
+    let kept = remember past step in
+      Replayer (foldl update (update known step) (recalled kept plan)) kept later
+
+/// One update learns from the new experience and then from experiences that are
+/// remembered after it.
+lemma replay_update_learns:
+  fixes remember : list (experience κ ν β) → experience κ ν β → list (experience κ ν β)
+    and update : γ → experience κ ν β → γ
+  shows ∃again. learner (replay_update remember update state step) = foldl update (learner state) (step # again) ∧
+    (∀other. other ∈ again ⇒ other ∈ remember (memory state) step) ∧
+    memory (replay_update remember update state step) = remember (memory state) step
+proof (cases state)
+  case (Replayer known past schedule)
+  show ?thesis
+  proof (cases schedule)
+    case Nil
+    have nothing: other ∈ [] ⇒ other ∈ remember past step for other
+      by simp
+    have learner (replay_update remember update (Replayer known past []) step) = foldl update known [step]
+      by simp
+    then show ?thesis
+      using nothing
+      by (simp only: Replayer Nil replay_update.simps replayer.simps; blast)
+  next
+    case (Cons plan later)
+    let ?again = recalled (remember past step) plan
+    have known_again: other ∈ ?again ⇒ other ∈ remember past step for other
+      by (blast dest: recalled_member)
+    have learner (replay_update remember update (Replayer known past (plan # later)) step) =
+        foldl update known (step # ?again)
+      by (simp add: let_in.def)
+    moreover have memory (replay_update remember update (Replayer known past (plan # later)) step) =
+        remember past step
+      by (simp add: let_in.def)
+    ultimately show ?thesis
+      using known_again
+      by (simp only: Replayer Cons replayer.simps; blast)
+  qed
+qed
+
+/// After a list of experiences the learner has learnt from some list of
+/// experiences, each of which was in the first list or in memory at the start.
+lemma replay_schedule:
+    fixes remember : list (experience κ ν β) → experience κ ν β → list (experience κ ν β)
+      and update : γ → experience κ ν β → γ
+  assumes honest: faithful remember
+    shows ∃schedule. learner (foldl (replay_update remember update) start steps) =
+        foldl update (learner start) schedule ∧
+      ∀step. step ∈ schedule ⇒ step ∈ steps ∨ step ∈ memory start
+proof (induct steps arbitrary: start)
+  case (Nil state)
+  have none: step ∈ [] ⇒ step ∈ [] ∨ step ∈ memory state for step
+    by simp
+  have learner (foldl (replay_update remember update) state []) = foldl update (learner state) []
+    by simp
+  then show ?case
+    using none
+    by blast
+next
+  case (Cons first rest state)
+  let ?here = replay_update remember update state first
+  obtain again where learnt_here: learner ?here = foldl update (learner state) (first # again)
+                 and known_here: ∀other. other ∈ again ⇒ other ∈ remember (memory state) first
+                 and kept: memory ?here = remember (memory state) first
+    using replay_update_learns[where remember = remember and update = update and state = state and step = first]
+    by blast
+  obtain schedule where learnt_rest: learner (foldl (replay_update remember update) ?here rest) =
+                            foldl update (learner ?here) schedule
+                    and known_rest: ∀step. step ∈ schedule ⇒ step ∈ rest ∨ step ∈ memory ?here
+    using Cons.IH[of ?here]
+    by blast
+  have stepped: foldl (replay_update remember update) state (first # rest) =
+      foldl (replay_update remember update) ?here rest
+    by simp
+  have learnt_all: learner (foldl (replay_update remember update) state (first # rest)) =
+      foldl update (learner state) (first # again ++ schedule)
+    by (simp only: stepped learnt_rest learnt_here; simp)
+  have remembered: step = first ∨ step ∈ memory state if step ∈ remember (memory state) first for step
+    using honest that
+    by (simp only: faithful.def; blast)
+  have known_all: step ∈ first # rest ∨ step ∈ memory state if step ∈ first # again ++ schedule for step
+  proof -
+    have step = first ∨ step ∈ rest ∨ step ∈ remember (memory state) first
+      using that known_here[of step] known_rest[of step]
+      by (auto simp: kept)
+    then show ?thesis
+      using remembered[of step]
+      by auto
+  qed
+  show ?case
+    using learnt_all known_all
+    by blast
+qed
+
+/// **Learning with replay is learning from a longer list.** What a learner with an
+/// empty memory has learnt after a training run is what some list of experiences
+/// teaches it, each of which was recorded in the run. The list may contain an
+/// experience several times, and in another order than it was recorded.
+theorem train_replay_schedule:
+    fixes world : environment σ τ β δ
+      and remember : list (experience (σ × τ) σ β) → experience (σ × τ) σ β → list (experience (σ × τ) σ β)
+      and update : γ → experience (σ × τ) σ β → γ
+      and known : γ
+  assumes honest: faithful remember
+    shows ∃schedule.
+      learner (snd (train world choose (replay_update remember update) (Replayer known [] plans) starts)) =
+        foldl update known schedule ∧
+      ∀step. step ∈ schedule ⇒
+        step ∈ concat (fst (train world choose (replay_update remember update) (Replayer known [] plans) starts))
+proof -
+  let ?start = (Replayer known [] plans : replayer γ (σ × τ) σ β)
+  let ?run = train world choose (replay_update remember update) ?start starts
+  have replays: snd ?run = foldl (replay_update remember update) ?start (concat (fst ?run))
+    by (rule train_replays)
+  have ∃schedule. learner (foldl (replay_update remember update) ?start (concat (fst ?run))) =
+        foldl update (learner ?start) schedule ∧
+      ∀step. step ∈ schedule ⇒ step ∈ concat (fst ?run) ∨ step ∈ memory ?start
+    by (rule replay_schedule[OF honest])
+  then show ?thesis
+    by (simp only: replays[symmetric] replayer.simps; simp)
+qed
+
+/// **Without anything to recall, a memory changes nothing.** If every plan is empty,
+/// a learner that chooses by what it has learnt alone records the same experiences
+/// and learns the same as without a memory.
+theorem train_replay_unplanned:
+    fixes world : environment σ τ β δ
+      and remember : list (experience (σ × τ) σ β) → experience (σ × τ) σ β → list (experience (σ × τ) σ β)
+      and choose : γ → σ → δ → maybe τ
+      and update : γ → experience (σ × τ) σ β → γ
+      and known : γ
+  assumes idle: ∀plan. plan ∈ plans ⇒ plan = []
+    shows fst (train world (λstate. choose (learner state)) (replay_update remember update)
+            (Replayer known [] plans) starts) =
+        fst (train world choose update known starts) ∧
+      learner (snd (train world (λstate. choose (learner state)) (replay_update remember update)
+            (Replayer known [] plans) starts)) =
+        snd (train world choose update known starts)
+proof -
+  let ?valid = λstate : replayer γ (σ × τ) σ β. ∀plan. plan ∈ agenda state ⇒ plan = []
+  have learns: ∀state step. ?valid state ⇒ ?valid (replay_update remember update state step) ∧
+      learner (replay_update remember update state step) = update (learner state) step
+  proof intro
+       fix state : replayer γ (σ × τ) σ β
+       and step : experience (σ × τ) σ β
+    assume settled: ?valid state
+    show ?valid (replay_update remember update state step) ∧
+        learner (replay_update remember update state step) = update (learner state) step
+    proof (cases state)
+      case (Replayer learnt past schedule)
+      show ?thesis
+        using settled
+        by (cases schedule) (auto simp: Replayer let_in.def)
+    qed
+  qed
+  have chooses: ∀(state : replayer γ (σ × τ) σ β) place draw. ?valid state ⇒
+      choose (learner state) place draw = choose (learner state) place draw
+    by simp
+  have start: ?valid (Replayer known [] plans)
+    using idle
+    by simp
+  show ?thesis
+    using train_projection[where world = world and starts = starts and choose = choose and update = update
+      and wide_choose = (λstate : replayer γ (σ × τ) σ β. choose (learner state))
+      and wide_update = replay_update remember update and read = learner and valid = ?valid,
+      OF chooses learns start]
+    by simp
+qed
+
+/// Q-learning with replay.
+section Dyna
+
+/// Q-learning while acting ε-greedily, as [`q_learning_run`], with replay: after
+/// each step the learner remembers the experience by `remember`, and learns again
+/// from what it remembers at the positions of the next plan. The memory starts
+/// empty. With [`remember_latest`] this is Dyna-Q for certain outcomes, and with
+/// [`remember_recent`] it is Q-learning with a replay buffer.
+def dyna_run :
+    (eq σ, eq τ, hashable σ, hashable τ, ring β, decidable_order β) ⇒
+      (list (experience (σ × τ) σ β) → experience (σ × τ) σ β → list (experience (σ × τ) σ β)) →
+        environment σ τ β δ → (δ → ℕ × ℕ) → ℕ → β → β → list τ → hash_map (σ × τ) β → list (list ℕ) →
+          list (σ × list δ) →
+            list (list (experience (σ × τ) σ β)) × replayer (hash_map (σ × τ) β) (σ × τ) σ β where
+  dyna_run remember world exploring share rate discount actions table plans starts =
+    train world (λstate place draw. epsilon_greedy share actions (entry (learner state)) place (exploring draw))
+      (replay_update remember (learn rate discount (best_value actions))) (Replayer table [] plans) starts
+
+/// **Learning with replay is Q-learning from a longer list.** The table at the end
+/// of a run is what [`q_learning`] makes of some list of experiences, each of which
+/// was recorded in the run ([`train_replay_schedule`]). So every fact about
+/// [`q_learning`] that holds for all lists of such experiences holds of the run.
+theorem dyna_run_schedule:
+    fixes σ τ : {eq, hashable}
+      and β : {ring, decidable_order}
+      and world : environment σ τ β δ
+      and remember : list (experience (σ × τ) σ β) → experience (σ × τ) σ β → list (experience (σ × τ) σ β)
+  assumes honest: faithful remember
+    shows ∃schedule. learner (snd (dyna_run remember world exploring share rate discount actions table plans starts)) =
+        q_learning rate discount actions table schedule ∧
+      ∀step. step ∈ schedule ⇒
+        step ∈ concat (fst (dyna_run remember world exploring share rate discount actions table plans starts))
+by (simp only: dyna_run.def q_learning.def learn_all.def; rule train_replay_schedule[OF honest])
+
+/// Without anything to recall the run is that of [`q_learning_run`]: the same
+/// experiences are recorded and the same table is learnt.
+theorem dyna_run_unplanned:
+    fixes σ τ : {eq, hashable}
+      and β : {ring, decidable_order}
+      and world : environment σ τ β δ
+      and remember : list (experience (σ × τ) σ β) → experience (σ × τ) σ β → list (experience (σ × τ) σ β)
+  assumes idle: ∀plan. plan ∈ plans ⇒ plan = []
+    shows fst (dyna_run remember world exploring share rate discount actions table plans starts) =
+        fst (q_learning_run world exploring share rate discount actions table starts) ∧
+      learner (snd (dyna_run remember world exploring share rate discount actions table plans starts)) =
+        snd (q_learning_run world exploring share rate discount actions table starts)
+by (simp only: dyna_run.def q_learning_run.def; rule train_replay_unplanned[OF idle])
+
+/// Every experience of a run with replay is the response of the environment to some
+/// action and some draw.
+lemma dyna_run_responses:
+    fixes σ τ : {eq, hashable}
+      and β : {ring, decidable_order}
+      and world : environment σ τ β δ
+      and remember : list (experience (σ × τ) σ β) → experience (σ × τ) σ β → list (experience (σ × τ) σ β)
+  assumes recorded: step ∈ concat (fst (dyna_run remember world exploring share rate discount actions table plans
+            starts))
+    shows ∃state action draw. key step = (state, action) ∧
+      respond world state action draw = (gain step, arrival step)
+using recorded train_responses[where step = step and world = world and starts = starts
+  and choose = (λ(state : replayer (hash_map (σ × τ) β) (σ × τ) σ β) place draw.
+    epsilon_greedy share actions (entry (learner state)) place (exploring draw))
+  and update = replay_update remember (learn rate discount (best_value actions))
+  and learnt = Replayer table [] plans]
+by (simp only: dyna_run.def; blast)
+
+/// With faithful memory, an empty starting table, a learning rate in $[0,1]$
+/// and $0\le\gamma<1$, bounding the absolute rewards by `largest` bounds
+/// each learned value in absolute value by $\mathsf{largest}/(1-\gamma)$.
+theorem dyna_run_bounded:
+    fixes σ τ : {eq, hashable}
+      and β : {linear_ordered_field, decidable_order}
+      and rate discount largest : β
+      and world : environment σ τ β δ
+      and remember : list (experience (σ × τ) σ β) → experience (σ × τ) σ β → list (experience (σ × τ) σ β)
+  assumes honest: faithful remember
+      and rate_nonnegative: 0 ≤ rate
+      and rate_at_most: rate ≤ 1
+      and discount_nonnegative: 0 ≤ discount
+      and discount_below: discount < 1
+      and largest_nonnegative: 0 ≤ largest
+      and rewards: ∀state action draw. |fst (respond world state action draw)| ≤ largest
+    shows |entry (learner (snd (dyna_run remember world exploring share rate discount actions empty plans starts)))
+        k| ≤ largest / (1 - discount)
+proof -
+  let ?run = dyna_run remember world exploring share rate discount actions empty plans starts
+  obtain schedule where learnt_all: learner (snd ?run) = q_learning rate discount actions empty schedule
+                    and known: ∀step. step ∈ schedule ⇒ step ∈ concat (fst ?run)
+    using dyna_run_schedule[where world = world and exploring = exploring and share = share and rate = rate
+      and discount = discount and actions = actions and table = empty and plans = plans and starts = starts,
+      OF honest]
+    by blast
+  have small: |gain step| ≤ largest if step ∈ schedule for step
+  proof -
+    have step ∈ concat (fst ?run)
+      using known that
+      by blast
+    then obtain state action draw where respond world state action draw = (gain step, arrival step)
+      using dyna_run_responses
+      by blast
+    then show ?thesis
+      using rewards[of state action draw]
+      by simp
+  qed
+  show ?thesis
+    by (simp only: learnt_all; blast intro: q_learning_bounded[OF rate_nonnegative rate_at_most
+      discount_nonnegative discount_below largest_nonnegative] small)
+qed
+
+context DecidableTabularDecisionProcess where
+  /// In a deterministic environment, faithful replay cannot increase the
+  /// maximum error from the optimal action values if the initial table is
+  /// well formed, all actions are listed and the rate lies in $[0,1]$.
+  /// A run without replay may still have a smaller error.
+  theorem dyna_run_error:
+      fixes rate : β
+        and actions : list τ
+        and table : hash_map (σ × τ) β
+        and optimal : σ → β
+        and world : environment σ τ β δ
+        and remember : list (experience (σ × τ) σ β) → experience (σ × τ) σ β → list (experience (σ × τ) σ β)
+    assumes honest: faithful remember
+        and certain: deterministic world
+        and formed: well_formed table
+        and rate_nonnegative: 0 ≤ rate
+        and rate_at_most: rate ≤ 1
+        and complete: ∀action. action ∈ actions
+        and fixed: bellman optimal = optimal
+      shows coordinate_distance
+          (entry (learner (snd (dyna_run remember world exploring share rate discount actions table plans starts))))
+          (uncurry (action_value optimal)) ≤
+        coordinate_distance (entry table) (uncurry (action_value optimal))
+  proof -
+    let ?run = dyna_run remember world exploring share rate discount actions table plans starts
+    obtain schedule where learnt_all: learner (snd ?run) = q_learning rate discount actions table schedule
+                      and known: ∀step. step ∈ schedule ⇒ step ∈ concat (fst ?run)
+      using dyna_run_schedule[where world = world and exploring = exploring and share = share and rate = rate
+        and discount = discount and actions = actions and table = table and plans = plans and starts = starts,
+        OF honest]
+      by blast
+    have agree: ∀step. step ∈ schedule ⇒ observed step
+    proof intro
+         fix step : experience (σ × τ) σ β
+      assume step ∈ schedule
+      then have step ∈ concat (fst ?run)
+        using known
+        by blast
+      then obtain state action draw where place: key step = (state, action)
+                                      and answered: respond world state action draw = (gain step, arrival step)
+        using dyna_run_responses
+        by blast
+      show observed step
+        by (rule deterministic_observed[OF certain place answered])
+    qed
+    show ?thesis
+      by (simp only: learnt_all; rule q_learning_error[OF formed rate_nonnegative rate_at_most complete fixed agree])
+  qed
+end

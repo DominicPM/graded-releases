@@ -1,0 +1,610 @@
+/// Solving the asserted definitions of an SMT problem: replacing each
+/// uninterpreted constant $x$ that an asserted equation $x = t$ defines by
+/// $t$ in the other assertions.
+///
+/// The conjuncts of the assertions
+/// (`Logic.SMT.Preprocess.Conjuncts.split_conjuncts`) are taken in order. A
+/// conjunct $e$ defines $x$ by $t$ ([`definition`]) when it is an equation
+/// between $x$ and $t$ in either order, or an equivalence between them when
+/// both are formulas, so that it justifies the replacement as the checker
+/// requires (`Logic.SMT.Preprocess.Rewrite.equates`), and $x$ is eligible
+/// ([`eligible`]):
+///
+/// - an uninterpreted constant without arguments ([`uninterpreted`]);
+/// - not a node that the caller protects, such as a constant below a node
+///   whose value a query observes;
+/// - a node that a replacement may replace, with every node rebuilt above it
+///   still admitted (`Logic.SMT.Preprocess.Substitutable.substitutable`);
+/// - not already replaced. A later definition of $x$ stays an assertion,
+///   which rewriting turns into an equation between the two right sides.
+///
+/// The definition is accepted when $t$ does not reach $x$ through its
+/// arguments and the definitions accepted before ([`walk`]), and every
+/// node that it reaches so is one whose value a model gives from its
+/// arguments ([`evaluable`]), so that completing a model of the rewritten
+/// assertions gives $x$ the value of $t$. A walk records what it finds of
+/// the closure of a node, the nodes that the node reaches so, as a verdict
+/// that stays true for the rest of solving ([`closure_verdict`]):
+/// unevaluable when the closure reaches a node that is not evaluable, and
+/// settled when it reaches only evaluable nodes and no constant that a
+/// later conjunct may still define ([`definable_after`]). Later walks pass
+/// over a settled node, which cannot reach the constant that they check,
+/// and stop at an unevaluable one, so a node is walked to its verdict once
+/// unless its closure reaches a constant still to be defined. When every
+/// definition cites only constants defined before it, as in an unrolled
+/// transition system, solving takes time linear in the size of the table,
+/// and no walk is cut short ([`walk_bound`]). The accepted definitions are
+/// acyclic replacements $(x, t, e)$ for rewriting under replacements
+/// (`Logic.SMT.Preprocess.Rewrite.rewrite_under`), which rewrites each $t$
+/// under the others before $x$ becomes it, so that the rewritten assertions
+/// mention no replaced constant. The definitions $e$ themselves leave the
+/// assertions ([`remaining`]): each is still asserted, and the lemma of a
+/// rewritten assertion is weakened by the negations of the definitions it
+/// uses. Nothing is solved in a problem that cites quantified facts, whose
+/// matrices the replacements would not reach.
+///
+/// A solved constant takes no part in the rewritten assertions, so a model
+/// of them gives it no value of its own. Solving therefore also gives the
+/// definitions it solved, as pairs $(x, t)$, and the caller completes a
+/// model of the rewritten assertions by them
+/// (`Logic.SMT.Core.Evaluation.complete`): each $x$ takes the value of $t$,
+/// evaluated through the other definitions, which makes every definition
+/// true and leaves the values of the rewritten assertions unchanged.
+///
+/// The solving is not trusted: the checker validates every lemma of the
+/// rewriting, so nothing here needs a proof.
+theory Logic.SMT.Preprocess.Solve where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Tree.Basic as Tree
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+import Logic.SMT.Certificate.Check as Check
+import Logic.SMT.Datatypes.Signature as Datatypes
+open import Logic.SMT.Preprocess.Certificate
+open import Logic.SMT.Preprocess.Check
+open import Logic.SMT.Preprocess.Conjuncts
+open import Logic.SMT.Preprocess.Rewrite
+open import Logic.SMT.Preprocess.Substitutable
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Definitions.
+section Definitions
+
+/// Whether the node `k` is an uninterpreted constant without arguments.
+def uninterpreted : table → ℕ → bool where
+  uninterpreted terms k =
+    (case node_at terms k of
+       Node (Constant _) [] _ ⇒ k <? size terms
+     | _ ⇒ False)
+
+/// Whether a model gives a node of the operator `o` its value from the
+/// values of its arguments, as completing a model evaluates it
+/// (`Logic.SMT.Core.Evaluation.complete`): a
+/// connective, a conditional, an equation or a distinctness, a constant or
+/// a numeral, a sum, a negation, a difference or a product, a comparison, an
+/// integer read as a real, a bit-vector application, or a read, a store or
+/// a constant array. Uninterpreted applications, divisions, integer parts,
+/// datatype and string operations and quantified nodes are not.
+fun evaluable : operator → bool where
+  evaluable Truth = True |
+  evaluable Falsity = True |
+  evaluable Not = True |
+  evaluable And = True |
+  evaluable Or = True |
+  evaluable Xor = True |
+  evaluable Implies = True |
+  evaluable Iff = True |
+  evaluable IfThenElse = True |
+  evaluable Equal = True |
+  evaluable Distinct = True |
+  evaluable (Constant _) = True |
+  evaluable (Numeral _) = True |
+  evaluable Add = True |
+  evaluable Negate = True |
+  evaluable Subtract = True |
+  evaluable Multiply = True |
+  evaluable LessEqual = True |
+  evaluable Less = True |
+  evaluable GreaterEqual = True |
+  evaluable Greater = True |
+  evaluable ToReal = True |
+  evaluable (Bits _) = True |
+  evaluable Select = True |
+  evaluable Store = True |
+  evaluable (ConstantArray _) = True |
+  evaluable _ = False
+
+/// The right side at an index of the definitions accepted, none beyond it.
+def side_at : Array.array (maybe ℕ) → ℕ → maybe ℕ where
+  side_at sides x = default Nothing (Array.get sides x)
+
+/// Whether the node `x` may be defined, given the nodes `protected` that the
+/// caller protects, the nodes `admitted` that a replacement may replace and
+/// the right sides `sides` of the definitions accepted so far.
+def eligible :
+    table → Array.array bool → Array.array bool → Array.array (maybe ℕ) → ℕ → bool where
+  eligible terms protected admitted sides x =
+    (uninterpreted terms x && notb (reached_at protected x) && reached_at admitted x &&
+       (case side_at sides x of Just _ ⇒ False | Nothing ⇒ True))
+
+/// The definition that the conjunct `e` states, when it states one: its two
+/// arguments, in the first order in which the first is eligible (`ok`) and
+/// `e` equates it with the second (`Logic.SMT.Preprocess.Rewrite.equates`).
+def definition : table → (ℕ → bool) → ℕ → maybe (ℕ × ℕ) where
+  definition terms ok e =
+    (case arguments_of terms e of
+       [a; b] ⇒ find (λ(x, t). ok x && equates terms e x t) [(a, b); (b, a)]
+     | _ ⇒ Nothing)
+
+/// Walks.
+section Walks
+
+/// What a walk has found of the closure of a node, the nodes that it
+/// reaches through its arguments and the definitions accepted. A settled or
+/// unevaluable verdict stays true for the rest of solving.
+data closure_verdict
+  /// No verdict yet: the closure has not been walked, or it reaches a
+  /// constant that a later conjunct may define.
+  = Unsettled
+  /// The closure reaches only evaluable nodes ([`evaluable`]) and no
+  /// constant that a later conjunct may define, so no definition accepted
+  /// later changes it.
+  | Settled
+  /// The closure reaches a node that is not evaluable, and so does every
+  /// closure that contains it.
+  | Unevaluable
+
+/// A step of a walk: entering a node, or leaving it once the nodes below it
+/// have been walked.
+data frame
+  /// Enter the node.
+  = Enter ℕ
+  /// Leave the node and record its verdict.
+  | Leave ℕ
+
+/// What the walks read and do not change.
+structure inputs = Inputs
+  /// The table.
+  walk_terms : table,
+  /// The nodes that the caller protects.
+  walk_protected : Array.array bool,
+  /// The nodes that a replacement may replace.
+  walk_admitted : Array.array bool,
+  /// The number of the last conjunct that may define each node
+  /// ([`last_definers`]).
+  walk_definers : Array.array ℕ,
+  /// The steps that a walk can take ([`walk_bound`]).
+  walk_steps : ℕ
+
+/// The number of the last of the numbered conjuncts `numbered` that may
+/// define each node of the table `terms`, by equating it with another node
+/// as a definition must (`Logic.SMT.Preprocess.Rewrite.equates`), or zero
+/// for a node that none equates.
+def last_definers : table → list (ℕ × ℕ) → Array.array ℕ where
+  last_definers terms numbered =
+    foldl
+      (λm (mark, e).
+         (case arguments_of terms e of
+            [a; b] ⇒ (if equates terms e a b then Array.set (Array.set m a mark) b mark else m)
+          | _ ⇒ m))
+      (Array.make (size terms) Zero) numbered
+
+/// Whether a conjunct after the one numbered `mark` may define the node
+/// `k`: an uninterpreted constant that the caller does not protect and that
+/// a replacement may replace, which a later conjunct equates with another
+/// node.
+def definable_after : inputs → ℕ → ℕ → bool where
+  definable_after c mark k =
+    (uninterpreted (walk_terms c) k && notb (reached_at (walk_protected c) k) &&
+       reached_at (walk_admitted c) k && mark <? default Zero (Array.get (walk_definers c) k))
+
+/// The steps that a walk over the table `terms` can take. A walk enters a
+/// node at most once and then pushes the frame that leaves it and at most
+/// one frame more than the node has arguments. Counting the frame that it
+/// starts from and the step that ends it, a walk takes at most two steps
+/// for each node and one for each argument, and two more, so this bound
+/// never cuts a walk short.
+def walk_bound : table → ℕ where
+  walk_bound terms = foldl (λb k. b + length (arguments_of terms k) + 2) 2 [0 ..< size terms]
+
+/// The verdict at an index of an array, none beyond it.
+def verdict_at : Array.array closure_verdict → ℕ → closure_verdict where
+  verdict_at verdicts k = default Unsettled (Array.get verdicts k)
+
+/// Whether the verdict at an index of an array is settled.
+def settled_at : Array.array closure_verdict → ℕ → bool where
+  settled_at verdicts k = (case verdict_at verdicts k of Settled ⇒ True | _ ⇒ False)
+
+/// Whether leaving the node `k` in the walk for the conjunct numbered
+/// `mark` settles it, given the right sides `sides` and the verdicts
+/// `verdicts` of the nodes below it: a constant with a right side settles
+/// with that side, a constant that a later conjunct may define
+/// ([`definable_after`]) does not settle, and any other node settles when
+/// all its arguments have.
+def settles :
+    inputs → Array.array (maybe ℕ) → ℕ → Array.array closure_verdict → ℕ → bool where
+  settles c sides mark verdicts k =
+    (case side_at sides k of
+       Just t ⇒ settled_at verdicts t
+     | Nothing ⇒
+         notb (definable_after c mark k) &&
+           allb (settled_at verdicts) (arguments_of (walk_terms c) k))
+
+/// Record the node that a frame leaves as unevaluable.
+fun record_unevaluable :
+    Array.array closure_verdict → frame → Array.array closure_verdict where
+  record_unevaluable verdicts (Enter _) = verdicts |
+  record_unevaluable verdicts (Leave a) = Array.set verdicts a Unevaluable
+
+/// Walk the frames on the stack for a definition of the node `x` by the
+/// conjunct numbered `mark`, through arguments and the right sides `sides`,
+/// with the visits marked `mark` in `walked` and the verdicts `verdicts`:
+/// whether the walk avoids `x` and every node that is not evaluable
+/// ([`evaluable`]), with the marks and the verdicts that it leaves. A walk
+/// passes over a node that is settled or that it has entered, and fails at
+/// `x` and at an unevaluable node. A node that is not evaluable is recorded
+/// unevaluable when the walk enters it, and so is every node being left on
+/// the stack, each of which reaches it. Leaving a node records it settled
+/// when it settles ([`settles`]). The fuel is the bound of [`walk_bound`],
+/// which a walk does not reach.
+fun walk :
+    inputs → Array.array (maybe ℕ) → ℕ → ℕ → list frame → Array.array ℕ →
+    Array.array closure_verdict → ℕ → bool × Array.array ℕ × Array.array closure_verdict where
+  walk _ _ _ _ _ walked verdicts Zero = (False, walked, verdicts) |
+  walk _ _ _ _ [] walked verdicts (Suc _) = (True, walked, verdicts) |
+  walk c sides x mark (Leave k # stack) walked verdicts (Suc fuel) =
+    walk c sides x mark stack walked
+      (if settles c sides mark verdicts k then Array.set verdicts k Settled else verdicts) fuel |
+  walk c sides x mark (Enter k # stack) walked verdicts (Suc fuel) =
+    (if k == x then (False, walked, verdicts)
+     else
+       (case verdict_at verdicts k of
+          Settled ⇒ walk c sides x mark stack walked verdicts fuel
+        | Unevaluable ⇒ (False, walked, foldl record_unevaluable verdicts stack)
+        | Unsettled ⇒
+            (if default Zero (Array.get walked k) == mark then
+               walk c sides x mark stack walked verdicts fuel
+             else
+               (let walked' = Array.set walked k mark in
+                case side_at sides k of
+                  Just t ⇒ walk c sides x mark (Enter t # Leave k # stack) walked' verdicts fuel
+                | Nothing ⇒
+                    (if evaluable (operator_of (walk_terms c) k) then
+                       walk c sides x mark
+                         (List.map Enter (arguments_of (walk_terms c) k) ++ (Leave k # stack))
+                         walked' verdicts fuel
+                     else
+                       (False, walked',
+                        foldl record_unevaluable (Array.set verdicts k Unevaluable) stack))))))
+
+/// Solving.
+section Solving
+
+/// The state of solving: the definitions accepted, as replacements
+/// $(x, t, e)$, newest first, their right sides over the nodes, the marks of
+/// the walks and the verdicts that they recorded.
+structure solving = Solving
+  /// The replacements accepted, newest first.
+  accepted : list (ℕ × ℕ × ℕ),
+  /// The right side of each constant defined.
+  right_sides : Array.array (maybe ℕ),
+  /// The marks of the walks of [`walk`].
+  walked : Array.array ℕ,
+  /// The verdicts that the walks recorded.
+  verdicts : Array.array closure_verdict
+
+/// Take the conjunct `e`, numbered `mark`: accept the definition that it
+/// states when its right side is clear of its constant ([`walk`]).
+fun solve_conjunct : inputs → solving → ℕ × ℕ → solving where
+  solve_conjunct c s (mark, e) =
+    (let terms = walk_terms c in
+     let ok = eligible terms (walk_protected c) (walk_admitted c) (right_sides s) in
+     case definition terms ok e of
+       Nothing ⇒ s
+     | Just (x, t) ⇒
+         (let sides = right_sides s in
+          let (clear, walked', verdicts') =
+            walk c sides x mark [Enter t] (walked s) (verdicts s) (walk_steps c) in
+          if clear then
+            Solving ((x, t, e) # accepted s) (Array.set sides x (Just t)) walked' verdicts'
+          else Solving (accepted s) sides walked' verdicts'))
+
+/// The definitions that the assertions of the problem `p`, its conjuncts,
+/// state and that solving accepts, as replacements $(x, t, e)$ in the order
+/// of the assertions, given the nodes `protected` that the caller protects.
+/// None is accepted in a problem that cites quantified facts.
+def solve_equations : Check.problem → Array.array bool → list (ℕ × ℕ × ℕ) where
+  solve_equations p protected =
+    (case Check.facts p of
+       _ # _ ⇒ []
+     | [] ⇒
+         (let terms = Check.terms p in
+          let n = size terms in
+          let numbered = zip [1 ..< length (Check.assertions p) + 1] (Check.assertions p) in
+          let c =
+            Inputs terms protected (substitutable p) (last_definers terms numbered)
+              (walk_bound terms) in
+          let start =
+            Solving [] (Array.make n Nothing) (Array.make n Zero) (Array.make n Unsettled) in
+          reverse (accepted (foldl (solve_conjunct c) start numbered))))
+
+/// The assertions `roots` that stay after solving, those other than the
+/// definitions of the replacements `solved`.
+def remaining : table → list (ℕ × ℕ × ℕ) → list ℕ → list ℕ where
+  remaining terms solved roots =
+    (let used = foldl (λm (_, _, e). Array.set m e True) (Array.make (size terms) False) solved in
+     filter (λr. notb (reached_at used r)) roots)
+
+/// Rounds.
+section Rounds
+
+/// The result of preprocessing assertions: the table that preprocessing
+/// extends with the nodes it builds, the rewritten assertions in order, the
+/// lemmas that derive them from the assertions, with their certificates,
+/// and the definitions solved, by which the caller completes a model of the
+/// rewritten assertions.
+structure preprocessed = Preprocessed
+  /// The table, extended with the nodes that preprocessing builds.
+  preprocessed_table : table,
+  /// The rewritten assertions, in order.
+  preprocessed_roots : list ℕ,
+  /// The lemmas that derive the rewritten assertions from the assertions.
+  preprocessed_lemmas : list (clause ℕ × rewrite_lemma),
+  /// The definitions solved, each a constant and its right side.
+  solved_definitions : list (ℕ × ℕ)
+
+/// Rewrite the assertions `roots` of the table `terms` without solving any
+/// definition (`Logic.SMT.Preprocess.Rewrite.rewrite_assertions`).
+def rewrite_only : table → list ℕ → preprocessed where
+  rewrite_only terms roots =
+    (let r = rewrite_assertions terms roots in
+     Preprocessed (rewritten_table r) (rewritten_roots r) (rewrite_lemmas r) [])
+
+/// The definitions that a round finds in the assertions `roots` of the
+/// table `terms`, given the nodes `protected` that the caller protects: the
+/// assertions are split into their conjuncts
+/// (`Logic.SMT.Preprocess.Conjuncts`) and their definitions are solved
+/// ([`solve_equations`]). The result is the table that the split extends,
+/// the conjuncts in order, the lemmas of the split and the replacements
+/// solved. The problem carries no datatype signature, so a datatype
+/// operation above a constant keeps it, and the caller must not solve a
+/// problem that cites quantified facts.
+def round_definitions :
+    table → Array.array bool → list ℕ →
+    table × list ℕ × list (clause ℕ × rewrite_lemma) × list (ℕ × ℕ × ℕ) where
+  round_definitions terms protected roots =
+    (let (split, conjuncts, parts) = split_conjuncts terms roots in
+     let problem = Check.Problem split conjuncts [] (Datatypes.build []) in
+     (split, conjuncts, parts, solve_equations problem protected))
+
+/// Rewrite the conjuncts that the definitions of a round
+/// ([`round_definitions`]) leave under those definitions
+/// (`Logic.SMT.Preprocess.Rewrite.rewrite_under`): the table that this
+/// extends, the rewritten conjuncts in order, the lemmas of the split and of
+/// the rewriting, and the definitions solved, as pairs of a constant and its
+/// right side. A definition solved is a conjunct, which the split's lemmas
+/// derive from the assertions, and the lemmas of the rewriting assume it,
+/// so the caller must keep the assertions asserted; the definition itself
+/// leaves the rewritten assertions.
+fun rewrite_round :
+    table × list ℕ × list (clause ℕ × rewrite_lemma) × list (ℕ × ℕ × ℕ) → preprocessed where
+  rewrite_round (split, conjuncts, parts, solved) =
+    (let kept = remaining split solved conjuncts in
+     let r = rewrite_under split solved kept in
+     Preprocessed (rewritten_table r) (rewritten_roots r) (parts ++ rewrite_lemmas r)
+       [(x, t) | (x, t, _) ← solved])
+
+/// One round of solving the assertions `roots` of the table `terms`, given
+/// the nodes `protected` that the caller protects: their definitions
+/// ([`round_definitions`]), with the remaining conjuncts rewritten under
+/// them ([`rewrite_round`]).
+def solve_round : table → Array.array bool → list ℕ → preprocessed where
+  solve_round terms protected roots = rewrite_round (round_definitions terms protected roots)
+
+/// Solve the assertions `roots` of the table `terms` in at most two rounds
+/// ([`solve_round`]), the second catching the definitions that rewriting
+/// exposes, such as a conjunct that folding turns into $y = 5$: the table
+/// that this extends, the rewritten assertions in order, and the lemmas and
+/// the definitions solved of the rounds. A round that solves nothing
+/// changes nothing. When the first finds no definition, the assertions are
+/// only rewritten ([`rewrite_only`]), as without solving, and when the
+/// second finds none, the result of the first stands. A right side solved
+/// in the first round may contain a constant solved in the second, but one
+/// solved in the second comes from the first round's rewritten assertions
+/// and contains no constant solved in the first, so the definitions of both
+/// rounds together are acyclic.
+def solve_assertions : table → Array.array bool → list ℕ → preprocessed where
+  solve_assertions terms protected roots =
+    (let (split, conjuncts, parts, solved) = round_definitions terms protected roots in
+     case solved of
+       [] ⇒ rewrite_only terms roots
+     | _ # _ ⇒
+         (let first = rewrite_round (split, conjuncts, parts, solved) in
+          let (split', conjuncts', parts', solved') =
+            round_definitions (preprocessed_table first) protected (preprocessed_roots first) in
+          case solved' of
+            [] ⇒ first
+          | _ # _ ⇒
+              (let second = rewrite_round (split', conjuncts', parts', solved') in
+               Preprocessed (preprocessed_table second) (preprocessed_roots second)
+                 (preprocessed_lemmas first ++ preprocessed_lemmas second)
+                 (solved_definitions first ++ solved_definitions second))))
+
+/// Preprocess the assertions `roots` of the table `terms`: solve them for
+/// their definitions and rewrite them under those ([`solve_assertions`]),
+/// with no node protected, when `solving` holds, and otherwise only rewrite
+/// them ([`rewrite_only`]), solving no definition. The caller completes a
+/// model of the rewritten assertions by the definitions solved, must keep
+/// the assertions asserted when solving, and must not solve the assertions
+/// of a problem that cites quantified facts or of a query whose model
+/// values further nodes.
+def preprocess_assertions : bool → table → list ℕ → preprocessed where
+  preprocess_assertions solving terms roots =
+    (if solving then solve_assertions terms (Array.make (size terms) False) roots
+     else rewrite_only terms roots)
+
+/// Examples.
+section Examples
+
+/// Integer constants $x$, $y$ and $z$ at positions 2 to 4, after truth and
+/// falsity; $y + z$ at 5, the equations $x = y + z$ at 6 and $y = z$ at 7,
+/// the comparison $x \le z$ at 8, and their conjunction at 9. The indices
+/// are left empty.
+def definitions_table : table where
+  definitions_table =
+    Table
+      (Vector.of_list
+         [Node Truth [] Boolean; Node Falsity [] Boolean; Node (Constant 0) [] Integer;
+          Node (Constant 1) [] Integer; Node (Constant 2) [] Integer; Node Add [3; 4] Integer;
+          Node Equal [2; 5] Boolean; Node Equal [3; 4] Boolean; Node LessEqual [2; 4] Boolean;
+          Node And [6; 7; 8] Boolean])
+      HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty 3
+
+/// The conjuncts of the assertion at 9, as a problem.
+def definitions_problem : Check.problem where
+  definitions_problem =
+    (case split_conjuncts definitions_table [9] of
+       (t, conjuncts, _) ⇒ Check.Problem t conjuncts [] (Datatypes.build []))
+
+/// Solving accepts $x = y + z$ and $y = z$: the replacement of $y$ lies
+/// inside that of $x$.
+example definitions_solved:
+  shows solve_equations definitions_problem (Array.make 10 False) = [(2, 5, 6); (3, 4, 7)]
+by compute
+
+/// A protected constant is not defined: with $x$ and $y$ protected, the
+/// equation $y = z$ defines $z$.
+example protected_kept:
+  shows solve_equations definitions_problem
+      (Array.set (Array.set (Array.make 10 False) 2 True) 3 True) = [(4, 3, 7)]
+by compute
+
+/// The assertions $x = y + z$ and $y = x + z$ over integer constants $x$,
+/// $y$ and $z$ at positions 2 to 4, with $y + z$ at 5 and $x + z$ at 7. The
+/// indices are left empty.
+def cyclic_problem : Check.problem where
+  cyclic_problem =
+    Check.Problem
+      (Table
+         (Vector.of_list
+            [Node Truth [] Boolean; Node Falsity [] Boolean; Node (Constant 0) [] Integer;
+             Node (Constant 1) [] Integer; Node (Constant 2) [] Integer;
+             Node Add [3; 4] Integer; Node Equal [2; 5] Boolean; Node Add [2; 4] Integer;
+             Node Equal [3; 7] Boolean])
+         HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty 3)
+      [6; 8] [] (Datatypes.build [])
+
+/// Once $x = y + z$ defines $x$, the equation $y = x + z$ does not define
+/// $y$: its right side reaches $y$ through the definition of $x$, so it
+/// stays an assertion.
+example cyclic_refused:
+  shows solve_equations cyclic_problem (Array.make 9 False) = [(2, 5, 6)]
+by compute
+
+/// Integer constants $x$, $y$ and $z$ at positions 2 to 4 and $w$ at 8,
+/// after truth and falsity; $y + z$ at 5, the equations $x = y + z$ at 6,
+/// $y = z$ at 7 and $x = w$ at 9, and their conjunction at 10. The indices
+/// are left empty.
+def forward_table : table where
+  forward_table =
+    Table
+      (Vector.of_list
+         [Node Truth [] Boolean; Node Falsity [] Boolean; Node (Constant 0) [] Integer;
+          Node (Constant 1) [] Integer; Node (Constant 2) [] Integer; Node Add [3; 4] Integer;
+          Node Equal [2; 5] Boolean; Node Equal [3; 4] Boolean; Node (Constant 3) [] Integer;
+          Node Equal [2; 8] Boolean; Node And [6; 7; 9] Boolean])
+      HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty 4
+
+/// The conjuncts of the assertion at 10, as a problem.
+def forward_problem : Check.problem where
+  forward_problem =
+    (case split_conjuncts forward_table [10] of
+       (t, conjuncts, _) ⇒ Check.Problem t conjuncts [] (Datatypes.build []))
+
+/// A forward reference: $x = y + z$ cites $y$, which the later conjunct
+/// $y = z$ defines, so its walk leaves $y + z$ open. Once $y = z$ is
+/// accepted, the walk for $w = x$, which defines $w$ since $x$ is defined
+/// already, enters $y + z$ again and settles it.
+example forward_solved:
+  shows solve_equations forward_problem (Array.make 11 False) = [(2, 5, 6); (3, 4, 7); (8, 2, 9)]
+by compute
+
+/// Rewriting the remaining assertion $x \le z$ under the solved definitions.
+def definitions_rewritten : rewriting where
+  definitions_rewritten =
+    (let p = definitions_problem in
+     let solved = solve_equations p (Array.make 10 False) in
+     rewrite_under (Check.terms p) solved (remaining (Check.terms p) solved (Check.assertions p)))
+
+/// The remaining assertion $x \le z$ becomes $z + z \le z$, interned at 11:
+/// the replacement of $x$ is rewritten under that of $y$.
+example definitions_rewritten_root:
+  shows rewritten_roots definitions_rewritten = [11]
+by compute
+
+/// The validator accepts the lemma of the rewriting,
+/// $\neg(x \le z) \lor z + z \le z \lor \neg(x = y + z) \lor \neg(y = z)$.
+example definitions_lemmas_accepted:
+  shows (case definitions_rewritten of
+           Rewritten t _ lemmas ⇒
+             length lemmas == 1 && allb (λ(c, r). validate_rewrite t c r) lemmas) = True
+by compute
+
+/// One round over the assertion at 9 of `definitions_table`.
+def definitions_round : preprocessed where
+  definitions_round = solve_round definitions_table (Array.make 10 False) [9]
+
+/// The round rewrites the conjunction to the single assertion
+/// $z + z \le z$: the definitions $x = y + z$ and $y = z$ leave it.
+example definitions_round_targets:
+  shows preprocessed_roots definitions_round = [11]
+by compute
+
+/// The round gives the definitions it solved, $x = y + z$ and $y = z$, by
+/// which a model of $z + z \le z$ is completed.
+example definitions_round_defined:
+  shows solved_definitions definitions_round = [(2, 5); (3, 4)]
+by compute
+
+/// The definitions stay asserted: the split's lemmas derive both of them,
+/// $\neg A \lor (x = y + z)$ and $\neg A \lor (y = z)$ from the assertion
+/// $A$ at 9, and the lemma of the rewriting assumes them.
+example definitions_round_derived:
+  shows allb
+      (λe. anyb (λ(c, _). contains (Negative 9) c && contains (Positive e) c)
+         (preprocessed_lemmas definitions_round)) [6; 7] = True
+by compute
+
+/// The validator accepts every lemma of the round.
+example definitions_round_accepted:
+  shows allb (λ(c, r). validate_rewrite (preprocessed_table definitions_round) c r)
+      (preprocessed_lemmas definitions_round) = True
+by compute
+
+/// The second round over the assertion at 9 finds no definition in
+/// $z + z \le z$, so the result of the first round stands.
+example definitions_second_round_unchanged:
+  shows solve_assertions definitions_table (Array.make 10 False) [9] = definitions_round
+by compute
+
+/// The comparison $x \le z$ at 8 states no definition, so solving it only
+/// rewrites it, as without solving.
+example nothing_solved:
+  shows solve_assertions definitions_table (Array.make 10 False) [8] =
+      rewrite_only definitions_table [8]
+by compute

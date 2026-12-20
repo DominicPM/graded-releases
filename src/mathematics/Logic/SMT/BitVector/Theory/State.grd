@@ -1,0 +1,392 @@
+/// The state of the `QF_BV` theory solver during search: its registered
+/// terms, the telescope of the terms it has blasted so far, and the clauses
+/// and observations it has queued for the SAT engine.
+///
+/// The SMT core registers every bit-vector term with its shape, its
+/// arguments and its width, and the SAT variable of every comparison or
+/// equality atom. Blasting is lazy or eager. Lazily, nothing is blasted at
+/// registration, and the cone of terms below an atom is scheduled when the
+/// atom is first assigned; eagerly, it is scheduled when the atom is
+/// registered, so that the SAT engine has the atom's circuit before it
+/// decides the atom. A scheduled cone is blasted, arguments first, from
+/// the next free SAT variable: each term becomes one entry of the
+/// telescope of [`theory@Logic.SMT.BitVector.Theory.Blast.Telescope`], blasted
+/// by [`blast_entry`] itself, so the gate clauses queued during search are
+/// exactly the reference blaster's and `Gate k` names the `k`-th of them.
+/// The output wire of an atom's term is linked to the atom by two clauses.
+/// A wide multiplication, division, remainder or modulo of non-constant
+/// arguments is first abstracted: its output block gets no gates, and its
+/// argument and output wires are observed, so that a final check can
+/// evaluate it and refine it only when the assignment violates it. The
+/// blocks of opaque terms are observed as well: every other term's value
+/// follows from theirs, so a model can be read from the reported values.
+///
+/// Per-node and per-variable data are vectors of naturals, with 0 for
+/// absent and `i + 1` for the index `i`; the telescope's entries and blocks
+/// are read only when a term is blasted. Requests are queued newest first.
+/// When the wire budget is exhausted the state records it and blasts
+/// nothing more, so that the search can answer that it does not know.
+/// A circuit that does not keep to its fresh wires is refused: the state
+/// stops blasting and counts the refusal, which the solver reports to the
+/// engine. The circuits that the compiler builds always keep to them.
+theory Logic.SMT.BitVector.Theory.State where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.Maybe.Basic as Maybe
+open import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Growth as Growth
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+open import Logic.Propositional.CNF.Encoding
+import Logic.SMT.BitVector.Basic as Wire
+open import Logic.SMT.BitVector.Compilation.Basic
+open import Logic.SMT.BitVector.Theory.Blast.Certificate
+open import Logic.SMT.BitVector.Theory.Blast.Telescope
+open import Logic.SMT.BitVector.Theory.Operator
+open import Order.Linear
+
+/// The state and its readers.
+section State
+
+/// What the theory knows of a registered term.
+data shape
+  /// A term the theory does not interpret, such as a variable, an
+  /// uninterpreted application or an array read: its bits are free.
+  = Opaque
+  /// An application of a bit-vector operator to the arguments.
+  | Application operator
+  /// An equation between its two arguments, of one width.
+  | Equality
+
+/// The state of the theory solver. Terms are numbered as nodes in
+/// registration order.
+structure state = State
+  /// The term of each node.
+  terms : Vector.vector ℕ,
+  /// The shape of each node.
+  shapes : Vector.vector shape,
+  /// The index in `operands` of each node's first argument.
+  first_operands : Vector.vector ℕ,
+  /// The number of arguments of each node.
+  operand_counts : Vector.vector ℕ,
+  /// The argument nodes of every node, node by node.
+  operands : Vector.vector ℕ,
+  /// The width of each node.
+  widths : Vector.vector ℕ,
+  /// The telescope entry of each node plus one, or 0 while it is not
+  /// blasted.
+  node_entries : Vector.vector ℕ,
+  /// The atom variable of each node plus one, or 0 when it has none.
+  atoms : Vector.vector ℕ,
+  /// The node of each registered term plus one, or 0, by term.
+  node_of_term : Vector.vector ℕ,
+  /// The node of each atom variable plus one, or 0, by SAT variable.
+  node_of_atom : Vector.vector ℕ,
+  /// The last reported value of each observed SAT variable: 0 when none
+  /// was reported, 1 for false and 2 for true.
+  values : Vector.vector ℕ,
+  /// The telescope's entries, in blast order.
+  earlier : Vector.vector entry,
+  /// The block of each telescope entry.
+  known : Vector.vector (list ℕ),
+  /// The lowest wire the next entry may allocate.
+  frontier_wire : ℕ,
+  /// The number of gate clauses queued so far.
+  gate_count : ℕ,
+  /// The links of the telescope, newest first.
+  atom_links : list (ℕ × ℕ),
+  /// The number of links.
+  link_count : ℕ,
+  /// The queued clauses, as literal codes with their leaves, newest first.
+  clauses : list (list ℕ × blast_lemma),
+  /// The queued variables to observe, newest first.
+  observations : list ℕ,
+  /// The nodes whose cones are waiting to be blasted.
+  roots : list ℕ,
+  /// The abstracted nodes, newest first.
+  abstracted : list ℕ,
+  /// The width above which multiplications and divisions are abstracted.
+  abstraction_width : ℕ,
+  /// The bound on SAT variables that wires may use.
+  wire_budget : ℕ,
+  /// Whether blasting is eager: the cone of an atom is scheduled when the
+  /// atom is registered, rather than when it is first assigned.
+  eager : bool,
+  /// Whether blasting stopped for want of wires or for an ill-formed term.
+  exhausted : bool,
+  /// The number of circuits refused since the solver last took the
+  /// refusals, for the engine to count.
+  refusals : ℕ
+
+/// The state with nothing registered, given the wire budget, the
+/// abstraction width and whether blasting is eager.
+def initial : ℕ → ℕ → bool → state where
+  initial budget width eagerly =
+    State Vector.empty Vector.empty Vector.empty Vector.empty Vector.empty Vector.empty
+      Vector.empty Vector.empty Vector.empty Vector.empty Vector.empty Vector.empty
+      Vector.empty 0 0 [] 0 [] [] [] [] width budget eagerly False 0
+
+/// The entry of a vector of codes at an index, 0 beyond its end.
+def read : Vector.vector ℕ → ℕ → ℕ where
+  read codes i = default 0 (Vector.get codes i)
+
+/// The argument nodes of a node.
+def argument_nodes : state → ℕ → list ℕ where
+  argument_nodes s n =
+    let first = read (first_operands s) n in
+    List.map (read (operands s)) [first ..< first + read (operand_counts s) n]
+
+/// Whether a node is blasted.
+def blasted_node : state → ℕ → bool where
+  blasted_node s n = notb (read (node_entries s) n == 0)
+
+/// The block of a blasted node; the empty block for any other node.
+def block_of : state → ℕ → list ℕ where
+  block_of s n =
+    let code = read (node_entries s) n in
+    if code == 0 then [] else default [] (Vector.get (known s) (code - 1))
+
+/// Registration.
+section Registration
+
+/// Add a node for a term with argument nodes that are already registered.
+def add_node : state → ℕ → shape → list ℕ → ℕ → state where
+  add_node s t form nodes width =
+    let n = Vector.size (terms s) in
+    let first = Vector.size (operands s) in
+    let s1 = with_terms (Vector.push (terms s) t) s in
+    let s2 = with_shapes (Vector.push (shapes s1) form) s1 in
+    let s3 = with_first_operands (Vector.push (first_operands s2) first) s2 in
+    let s4 = with_operand_counts (Vector.push (operand_counts s3) (length nodes)) s3 in
+    let s5 = with_operands (Vector.push_list (operands s4) nodes) s4 in
+    let s6 = with_widths (Vector.push (widths s5) width) s5 in
+    let s7 = with_node_entries (Vector.push (node_entries s6) 0) s6 in
+    let s8 = with_atoms (Vector.push (atoms s7) 0) s7 in
+    with_node_of_term (Vector.set (Growth.cover (node_of_term s8) t 0) t (Suc n)) s8
+
+/// Register a term with its shape, the terms of its arguments and its width.
+/// A term registered before keeps its first registration, and a term with
+/// an unregistered argument is registered as opaque, so its bits are free.
+def register : state → ℕ → shape → list ℕ → ℕ → state where
+  register s t form argument_terms width =
+    let codes = List.map (read (node_of_term s)) argument_terms in
+    if notb (read (node_of_term s) t == 0) then s
+    else if allb (λcode. notb (code == 0)) codes then
+      add_node s t form [code - 1 | code ← codes] width
+    else add_node s t Opaque [] width
+
+/// Register the SAT variable of the atom of a registered comparison or
+/// equality term, and schedule the cone of the term when blasting is eager;
+/// an unregistered term is ignored.
+def register_atom : state → ℕ → ℕ → state where
+  register_atom s t variable =
+    let code = read (node_of_term s) t in
+    if code == 0 then s
+    else
+      let s1 = with_atoms (Vector.set (atoms s) (code - 1) (Suc variable)) s in
+      let covered = Growth.cover (node_of_atom s1) variable 0 in
+      let s2 = with_node_of_atom (Vector.set covered variable code) s1 in
+      if eager s2 && notb (blasted_node s2 (code - 1)) then with_roots (code - 1 # roots s2) s2
+      else s2
+
+/// Blasting.
+section Blasting
+
+/// The operators whose wide applications are abstracted at first.
+fun expensive : operator → bool where
+  expensive Multiply = True |
+  expensive UnsignedDivide = True |
+  expensive UnsignedRemainder = True |
+  expensive SignedDivide = True |
+  expensive SignedRemainder = True |
+  expensive SignedModulo = True |
+  expensive f = False
+
+/// Whether a node is a bit-vector literal.
+def literal_node : state → ℕ → bool where
+  literal_node s n =
+    (case Vector.get (shapes s) n of
+       Just (Application (Constant width value)) ⇒ True
+     | other ⇒ False)
+
+/// Whether an application node is abstracted when blasted: an expensive
+/// operator above the abstraction width with no literal argument.
+def abstract_node : state → operator → ℕ → bool where
+  abstract_node s f n =
+    expensive f && abstraction_width s <? read (widths s) n &&
+      allb (λm. notb (literal_node s m)) (argument_nodes s n)
+
+/// The telescope entry of a node whose arguments are blasted, allocating
+/// from a first wire.
+def node_entry : state → ℕ → ℕ → maybe entry where
+  node_entry s n start =
+    (let t = read (terms s) n in
+     let children = [read (node_entries s) m - 1 | m ← argument_nodes s n] in
+     case Vector.get (shapes s) n of
+       Just Opaque ⇒ Just (Input t (read (widths s) n) start)
+     | Just (Application f) ⇒
+         Just (if abstract_node s f n then Abstract t f children start
+               else Apply t f children start)
+     | Just Equality ⇒
+         (case children of
+            [i; j] ⇒ Just (Equal t i j start)
+          | other ⇒ Nothing)
+     | Nothing ⇒ Nothing)
+
+/// Queue gate clauses as literal codes, numbering their leaves from `k`.
+fun queue_gates : ℕ → CNF.cnf ℕ → list (list ℕ × blast_lemma) →
+    ℕ × list (list ℕ × blast_lemma) where
+  queue_gates k [] queued = (k, queued) |
+  queue_gates k (c # rest) queued =
+    queue_gates (Suc k) rest ((List.map literal_code c, Gate k) # queued)
+
+/// Queue a link clause, if there is one, with its leaf.
+fun queue_link : maybe (CNF.clause ℕ) → blast_lemma → list (list ℕ × blast_lemma) →
+    list (list ℕ × blast_lemma) where
+  queue_link Nothing leaf queued = queued |
+  queue_link (Just c) leaf queued = (List.map literal_code c, leaf) # queued
+
+/// Link the output wire of a node that has an atom to the atom, in both
+/// directions.
+def link_node : state → ℕ → ℕ → list ℕ → state where
+  link_node s n index block =
+    let code = read (atoms s) n in
+    if code == 0 then s
+    else
+      let atom = code - 1 in
+      let k = link_count s in
+      let queued = queue_link (link_clause block atom False) (Link k False)
+            (queue_link (link_clause block atom True) (Link k True) (clauses s)) in
+      with_clauses queued
+        (with_link_count (Suc k) (with_atom_links ((index, atom) # atom_links s) s))
+
+/// Observe the wires that values are read from: the block of an opaque
+/// node, and the argument and output wires of an abstracted node, which
+/// is recorded as abstracted.
+def observe_entry : state → ℕ → entry → list ℕ → state where
+  observe_entry s n e block =
+    (case e of
+       Input t w start ⇒ with_observations (reverse block ++ observations s) s
+     | Abstract t f a start ⇒
+         (let inputs = concat (List.map (block_of s) (argument_nodes s n)) in
+          with_abstracted (n # abstracted s)
+            (with_observations (reverse (block ++ inputs) ++ observations s) s))
+     | other ⇒ s)
+
+/// Push a blasted entry onto the telescope with its block, queue its gate
+/// clauses and move the frontier past its wires.
+def push_entry : state → entry → translation → state where
+  push_entry s e result =
+    let (count, queued) =
+      queue_gates (gate_count s) (Wire.encode (reverse (pending result))) (clauses s) in
+    let s1 = with_earlier (Vector.push (earlier s) e) s in
+    let s2 = with_known (Vector.push (known s1) (wires result)) s1 in
+    with_frontier_wire (next_wire result) (with_gate_count count (with_clauses queued s2))
+
+/// Record the blasted entry of a node: its block, its gate clauses, its
+/// link and its observations.
+def commit : state → ℕ → entry → translation → state where
+  commit s n e result =
+    let index = Vector.size (earlier s) in
+    let block = wires result in
+    let s1 = push_entry s e result in
+    let s2 = with_node_entries (Vector.set (node_entries s1) n (Suc index)) s1 in
+    link_node (observe_entry s2 n e block) n index block
+
+/// Whether the circuit blasted for the node `n` from the first wire
+/// `start` keeps to its fresh wires: its next free wire is not below
+/// `start`, and when the node has an atom, its block is one fresh wire, to
+/// which the atom is linked. The circuits that the compiler builds always
+/// keep to their fresh wires; the test exists so that the correctness of
+/// the solver's certificate needs no induction over the circuits.
+def wired : state → ℕ → ℕ → translation → bool where
+  wired s n start result =
+    start ≤? next_wire result &&
+      (read (atoms s) n == 0 ||
+         case wires result of
+           [w] ⇒ start ≤? w && w <? next_wire result
+         | other ⇒ False)
+
+/// Refuse a circuit: stop blasting and count the refusal.
+def refuse : state → state where
+  refuse s = with_refusals (Suc (refusals s)) (with_exhausted True s)
+
+/// Blast one node whose arguments are blasted, from a first wire, giving
+/// the next free wire. A circuit that does not keep to its fresh wires
+/// ([`wired`]) is refused.
+def blast_node : state → ℕ → ℕ → state × ℕ where
+  blast_node s n start =
+    (case node_entry s n start of
+       Nothing ⇒ (with_exhausted True s, start)
+     | Just e ⇒
+         (case blast_entry (Limits (wire_budget s) 0) (earlier s) (known s) (frontier_wire s) e of
+            Nothing ⇒ (with_exhausted True s, start)
+          | Just result ⇒
+              if wired s n start result then (commit s n e result, next_wire result)
+              else (refuse s, start)))
+
+/// The first node of a list that is not blasted.
+fun first_unblasted : state → list ℕ → maybe ℕ where
+  first_unblasted s [] = Nothing |
+  first_unblasted s (n # rest) = if blasted_node s n then first_unblasted s rest else Just n
+
+/// Blast the cones of the nodes on a stack, arguments first, from a first
+/// wire, giving the next free wire. Every step spends one unit of fuel, and
+/// blasting stops once the state is exhausted.
+fun blast_cone : ℕ → list ℕ → state → ℕ → state × ℕ where
+  blast_cone Zero stack s next = (with_exhausted True s, next) |
+  blast_cone (Suc fuel) [] s next = (s, next) |
+  blast_cone (Suc fuel) (n # rest) s next =
+    if exhausted s then (s, next)
+    else if blasted_node s n then blast_cone fuel rest s next
+    else
+      (case first_unblasted s (argument_nodes s n) of
+         Just m ⇒ blast_cone fuel (m # n # rest) s next
+       | Nothing ⇒
+           let (later, after) = blast_node s n next in
+           blast_cone fuel rest later after)
+
+/// Blast the cones of the scheduled roots from a first wire, giving the
+/// next free wire. The fuel covers a visit of every node and argument.
+def blast_roots : state → ℕ → state × ℕ where
+  blast_roots s start =
+    let fuel = Suc (length (roots s) + 2 ⋅ (Vector.size (terms s) + Vector.size (operands s))) in
+    let stack = roots s in
+    blast_cone fuel stack (with_roots [] s) start
+
+/// Reports and requests.
+section Reports
+
+/// Record the value of a reported literal over an observed variable, and
+/// schedule the cone of an atom assigned before its term is blasted.
+def assign : state → ℕ → state where
+  assign s literal =
+    let variable = CNF.literal_index (read_literal literal) in
+    let truth = (case read_literal literal of CNF.Positive v ⇒ 2 | CNF.Negative v ⇒ 1) in
+    let code = read (node_of_atom s) variable in
+    let s1 = with_values (Vector.set (Growth.cover (values s) variable 0) variable truth) s in
+    if code == 0 || blasted_node s1 (code - 1) then s1
+    else with_roots (code - 1 # roots s1) s1
+
+/// The queued clauses, oldest first, leaving none queued.
+def take_clauses : state → state × list (list ℕ × blast_lemma) where
+  take_clauses s = let queued = clauses s in (with_clauses [] s, reverse queued)
+
+/// The queued observations, oldest first, leaving none queued.
+def take_observations : state → state × list ℕ where
+  take_observations s = let queued = observations s in (with_observations [] s, reverse queued)
+
+/// The number of refused circuits, leaving none counted.
+def take_refusals : state → state × ℕ where
+  take_refusals s = let count = refusals s in (with_refusals 0 s, count)
+
+/// The certificate of the telescope blasted so far, within the wire budget.
+def certificate : state → blast_certificate where
+  certificate s = BlastCertificate (Vector.to_list (earlier s)) (reverse (atom_links s)) (wire_budget s)

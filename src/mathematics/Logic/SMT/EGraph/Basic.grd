@@ -1,0 +1,294 @@
+/// The E-graph of the SMT engine: the classes of terms known equal, with
+/// what each class means to the theory solvers.
+///
+/// The E-graph partitions the nodes of a term table (`Logic.SMT.Terms.Table`)
+/// into classes of terms known equal under the current assignment, closed
+/// under congruence: two applications of one operator to arguments in the
+/// same classes lie in one class. Each class has a representative, its
+/// [`root`]; the members of a class form one ring of index-linked lists
+/// (`Data.Linked.Basic`), and the root records the class's size
+/// ([`sizes`]) and how many sides of false equations its members are
+/// ([`falsehoods`]). Equal terms are merged by union by size, keeping
+/// $\top$ (node 0) and $\bot$ (node 1) as roots, so a formula whose class
+/// contains $\top$ or $\bot$ has that truth value.
+///
+/// Every merge has a reason, recorded in a proof forest of the
+/// Nieuwenhuis–Oliveras kind: an edge from a node to its forest
+/// [`parent`] carries a [`justification`], either an assigned literal or
+/// the congruence of the two nodes. Explanations follow these edges
+/// (`Logic.SMT.EGraph.Explain`).
+///
+/// Each node keeps the list of its uses, the applications having it as an
+/// argument, so that a merge re-examines exactly the uses of the absorbed
+/// class's members; terms are never removed, so these lists only grow. The
+/// congruence table maps the [`signature`] of every application, its
+/// operator and the roots of its arguments, to one application having it,
+/// and each application records the one it was found congruent with
+/// ([`congruent`]). A class records, for each family of reasoning, one of
+/// its members registered with that family, its slot term, so that merging
+/// two classes with slot terms of one family tells that family that the
+/// two terms are equal, and why: the registration of a term in a class
+/// with a slot term, or the proof-forest edge of the merge with its
+/// justification ([`merge_cause`], [`event`]).
+///
+/// All per-node data are arrays of naturals or Booleans, as the
+/// performance conventions of the solvers require: "none" is the code
+/// zero and a node `k` is the code `k + 1`. Changes made above decision
+/// level zero are recorded on one flat undo trail
+/// (`Logic.SMT.EGraph.Backtrack`); the rings record nothing themselves.
+/// The queries theory solvers use are in `Logic.SMT.EGraph.Query`.
+///
+/// Applications are also listed by the kind of their head
+/// ([`head_kind_of`]): an uninterpreted function, or an array, datatype or
+/// bit-vector term operator. E-matching starts from these lists.
+theory Logic.SMT.EGraph.Basic where
+
+open import Arithmetic.Natural.Basic
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+import Data.Hash.Map as HashMap
+import Data.Linked.Basic as Linked
+open import Data.List.Basic
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+import Logic.SMT.BitVector.Theory.Operator as Bv
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+
+/// Families and signatures.
+section Signatures
+
+/// The number of families, the stride of the class slots.
+def family_count : ℕ where
+  family_count = 7
+
+/// The family with the given index, `family.index`; indices from six on
+/// name quantifiers.
+fun family_at : ℕ → family where
+  family_at 0 = Core |
+  family_at 1 = Arithmetic |
+  family_at 2 = Arrays |
+  family_at 3 = Datatypes |
+  family_at 4 = BitVectors |
+  family_at 5 = Strings |
+  family_at _ = Quantifiers
+
+/// The signature of an application under the current classes: its
+/// operator and the roots of its arguments. Two nodes with one signature
+/// are congruent.
+structure signature = Signature
+  /// The operator of the application.
+  head : operator,
+  /// The roots of the arguments, in order.
+  roots : list ℕ
+  deriving eq
+
+/// The hash of a signature, mixing its operator's hash with its roots'.
+fun signature_hash : signature → ℕ where
+  signature_hash (Signature o rs) = mix (hash o) (hash rs)
+
+/// Signatures hash by [`signature_hash`].
+instance hashable signature where
+  def hash : signature → ℕ where
+    hash = signature_hash
+by truth
+
+/// Application heads.
+section Heads
+
+/// The kind of head under which the application index lists an
+/// application: an uninterpreted function, by its number, or one of the
+/// interpreted operators that patterns may contain. Each kind has a list
+/// of its own; a match filters a list by the exact operator.
+data head_kind
+  /// The applications of the uninterpreted function with the given number.
+  = UninterpretedHead ℕ
+  /// Array reads, `select`.
+  | ReadHead
+  /// Array writes, `store`.
+  | WriteHead
+  /// The bit-vector term operators, which build words from words.
+  | WordHead
+  /// Datatype constructors.
+  | ConstructorHead
+  /// Datatype selectors.
+  | SelectorHead
+  /// Datatype testers.
+  | TesterHead
+  deriving eq
+
+/// The kind of head of an application of the operator, when the index
+/// lists it. The connectives, equations, conditionals and proxies, the
+/// arithmetic of the integers and reals, the string operators and the
+/// bit-vector comparisons are decided by their theories rather than
+/// matched, so they are not listed, and neither are the bit-vector
+/// constants, which apply to nothing.
+fun head_kind_of : operator → maybe head_kind where
+  head_kind_of (Function k) = Just (UninterpretedHead k) |
+  head_kind_of Select = Just ReadHead |
+  head_kind_of Store = Just WriteHead |
+  head_kind_of (Bits (Bv.Constant _ _)) = Nothing |
+  head_kind_of (Bits b) = (if Bv.comparison b then Nothing else Just WordHead) |
+  head_kind_of (Constructor _) = Just ConstructorHead |
+  head_kind_of (Selector _) = Just SelectorHead |
+  head_kind_of (Tester _) = Just TesterHead |
+  head_kind_of _ = Nothing
+
+/// The key of a head kind in the application index.
+fun head_key : head_kind → ℕ where
+  head_key ReadHead = 0 |
+  head_key WriteHead = 1 |
+  head_key WordHead = 2 |
+  head_key ConstructorHead = 3 |
+  head_key SelectorHead = 4 |
+  head_key TesterHead = 5 |
+  head_key (UninterpretedHead k) = k + 6
+
+/// Distinct head kinds have distinct keys, so the index keeps their
+/// applications apart.
+lemma head_key_injective:
+  assumes head_key a = head_key b
+    shows a = b
+using assms
+by (cases a; cases b; auto)
+
+/// Events.
+section Events
+
+/// Why the slot terms of one family in one class are equal, as a `Merged`
+/// event reports it. A family that keeps every term registered with it
+/// joined to its class's slot term, by a chain of true equations and of
+/// steps its own reasoning makes, such as the congruence of applications it
+/// interprets, can tell from the cause whether the chain already joins the
+/// two terms, and request their equation only where it does not.
+data merge_cause
+  /// The second term was registered with the family in a class whose slot
+  /// term for the family is the first.
+  = Registered
+  /// The classes were merged by the proof-forest edge between the two
+  /// nodes, with its justification: zero for congruence, `l + 1` for the
+  /// assigned literal `l`, the truth of an equation between the two nodes,
+  /// or of an atom, one node, that joins the class of $\top$ or $\bot$,
+  /// the other.
+  | United ℕ ℕ ℕ
+
+/// What a merge or an assignment tells the core, which passes it on to the
+/// search or to the theory solvers.
+data event
+  /// The observed Boolean atom is now in the class of $\top$ (`True`) or
+  /// of $\bot$ (`False`). It is never an equation atom while no equation
+  /// is a side of an equation (`Logic.SMT.Terms.Operator`): asserting an
+  /// equation merges its sides rather than the atom, and congruence leaves
+  /// equations alone, so an equation atom stays alone in its class and is
+  /// decided by `EqualArguments` and `Disequal`.
+  = Implied ℕ bool
+  /// The arguments of the unassigned equation atom are now in one class.
+  | EqualArguments ℕ
+  /// The arguments of the equation atom assigned false are now in one
+  /// class.
+  | Clash ℕ
+  /// The family's slot terms of two classes, kept first and absorbed
+  /// second, are now equal, for the cause given last.
+  | Merged family ℕ ℕ merge_cause
+  /// The family's slot terms of the classes of the arguments of the
+  /// equation atom, assigned false, are distinct.
+  | Separated family ℕ ℕ ℕ
+  /// The unassigned equation atom, first, is false: its arguments lie in
+  /// the classes of the arguments of the equation atom assigned false,
+  /// second.
+  | Disequal ℕ ℕ
+
+/// The E-graph.
+section Representation
+
+/// The classes of the E-graph.
+structure partition = Classes
+  /// The representative of each node's class.
+  root : Array.array ℕ,
+  /// The members of each class, as one ring; the rings have no keys.
+  members : Linked.linked,
+  /// The number of members of each class, read at its root.
+  sizes : Array.array ℕ,
+  /// The number of sides of false equations among the members of each
+  /// class, read at its root. A false equation between two classes counts
+  /// once in each, so a class counting none is a side of no false equation.
+  falsehoods : Array.array ℕ
+
+/// The proof forest: each merge adds an edge between the two nodes merged.
+structure proof_forest = Forest
+  /// Each node's parent in the forest, as a code.
+  parent : Array.array ℕ,
+  /// The justification of each node's edge to its parent: zero for
+  /// congruence, `l + 1` for the assigned SAT literal `l`.
+  justification : Array.array ℕ
+
+/// The uses of each node: the applications having it as an argument.
+structure use_lists = Uses
+  /// The list of each node's use cells, keyed by the node.
+  cells : Linked.linked,
+  /// The application of each use cell.
+  users : Vector.vector ℕ
+
+/// The congruence table, each application's place in it, and the merges
+/// still to perform.
+structure congruence_table = Congruence
+  /// The table: one application for each signature present, its entry.
+  signatures : HashMap.hash_map signature ℕ,
+  /// The application that each application was found congruent with, as
+  /// a code: the application itself when it is the entry for its
+  /// signature, and zero when it is not in the table.
+  congruent : Array.array ℕ,
+  /// Merges still to perform, three naturals each: the two nodes and the
+  /// justification code.
+  pending : Vector.vector ℕ
+
+/// An E-graph over the nodes of a term table.
+structure egraph = EGraph
+  /// The classes.
+  classes : partition,
+  /// The proof forest.
+  forest : proof_forest,
+  /// The uses of each node.
+  uses : use_lists,
+  /// The congruence table.
+  congruence : congruence_table,
+  /// The slot term of each family in each class, at index
+  /// `7 · root + family.index f`, as a code.
+  slots : Array.array ℕ,
+  /// The truth of each equation atom: zero unassigned, one true, two
+  /// false.
+  assignment : Array.array ℕ,
+  /// Whether the core is to hear when each Boolean node's class reaches
+  /// $\top$ or $\bot$.
+  observed : Array.array bool,
+  /// Whether each node takes part in the E-graph.
+  active : Array.array bool,
+  /// The instantiation generation of each node.
+  generations : Array.array ℕ,
+  /// The applications of each head kind, as lists keyed by
+  /// [`head_key`].
+  applications : Linked.linked,
+  /// The undo trail, four naturals per entry (`Logic.SMT.EGraph.Backtrack`).
+  trail : Vector.vector ℕ,
+  /// The trail size at the start of each open decision level.
+  levels : Vector.vector ℕ,
+  /// Work to repeat after backtracking, two naturals each: a node, and
+  /// zero to enter it in the congruence table again or `i + 1` to attach
+  /// it again to the family with index `i`.
+  redo : Vector.vector ℕ,
+  /// Events for the core, most recent first.
+  events : list event,
+  /// Whether $\top$ and $\bot$ have been merged.
+  inconsistent : bool
+
+/// The empty E-graph, over no nodes.
+def empty_graph : egraph where
+  empty_graph =
+    EGraph (Classes Array.empty Linked.empty Array.empty Array.empty)
+      (Forest Array.empty Array.empty) (Uses Linked.empty Vector.empty)
+      (Congruence HashMap.empty Array.empty Vector.empty) Array.empty Array.empty Array.empty
+      Array.empty Array.empty Linked.empty Vector.empty Vector.empty Vector.empty [] False

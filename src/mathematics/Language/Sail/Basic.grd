@@ -1,0 +1,647 @@
+/// Sail computations as programs of the common imperative language.
+///
+/// Sail is the language in which the Arm and RISC-V architecture
+/// specifications are machine-readable. A Sail function body is an
+/// expression of [`theory@Computability.Imperative.Basic`] ([`sail`]): it
+/// runs over a state, its exceptions are abrupt transfers ([`throw`], caught
+/// with `handle`), and a failed assertion is a fault ([`assert`]). Both are
+/// explicit outcomes, never a missing result, so the laws and Hoare rules of
+/// the imperative language apply to them unchanged.
+///
+/// The environment answers five kinds of request: a choice of Boolean
+/// digits, a choice of a real number, memory reads and writes, and other
+/// architectural events ([`signal`]: barriers, cache and TLB maintenance,
+/// exception entry and return). A value the architecture leaves UNKNOWN is
+/// read from a choice at the type the context demands ([`unknown`]), so
+/// `UNKNOWN : bits(64)` is simply `unknown : word 64`. A program is correct
+/// only if it is correct for every answer the environment may give: under an
+/// environment that may answer a choice with any digits, an unknown value
+/// satisfies a postcondition exactly when every value does ([`wp_unknown`]).
+/// Sail's other unspecified values come from the same choice: an integer in
+/// a range, which Sail clamps into the range ([`unknown_between`]), and an
+/// entry of a list, Sail's `internal_pick` ([`pick`]). Each satisfies
+/// a postcondition when every integer in the range or every entry of the list
+/// does ([`wp_unknown_between`], [`wp_pick`]).
+///
+/// Sail's reals are the rationals `ℚ`. They are exact: every operation on
+/// reals an architecture model performs is closed in `ℚ` except the square
+/// root, and Sail's executable backends represent reals as rationals too.
+/// They are not named by lists of digits, so an UNKNOWN real is a choice of
+/// its own ([`unknown_real`]), answered by any rational
+/// ([`wp_unknown_real`]). Only a program that leaves a real unspecified
+/// makes that request, so only its proofs assume how it is answered.
+///
+/// Exceptions are part of a specification's control flow, not of its
+/// meaning: an architecture model catches every exception it throws, such as
+/// the one that takes an exception to a higher level, inside its instruction
+/// step. The step itself completes normally or faults, and a faulting
+/// program is verified with its exception behaviour rather than left
+/// unverifiable. Loops over a range run their body once per index, carrying
+/// the loop's variables from one iteration to the next ([`for_each`]).
+theory Language.Sail.Basic where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Division
+open import Arithmetic.Rational.Basic
+open import Computability.Imperative.Basic
+open import Computability.Imperative.Hoare
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Index
+open import Data.List.Padding
+import Data.Maybe.Basic as Maybe
+open import Data.Word.Binary
+open import Data.Word.Bytes
+open import Data.Word.Resize
+open import Data.Word.Type
+open import Function.Basic
+open import Order.Bounds
+open import Order.Interval
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+section Computations
+
+/// The requests a Sail computation makes of its environment, over memory
+/// requests `μ` and other architectural events `ε`: a choice of digits, a
+/// choice of a real, a memory read or write, a query, or an event.
+data request μ ε =
+  /// Ask the environment for Boolean choice digits.
+  Choose |
+  /// Ask the environment for a real choice.
+  ChooseReal |
+  /// Read memory using the supplied architectural request.
+  ReadMemory μ |
+  /// Write the supplied bytes using the architectural request.
+  WriteMemory μ (list byte) |
+  /// Query the platform for one Boolean using the supplied operation and arguments.
+  QueryBoolean ε |
+  /// Ask the environment for the choice digits of a named operation.
+  QueryChoice ε |
+  /// Emit an architectural event.
+  Signal ε
+
+/// The environment's answers: chosen Boolean digits, a chosen real,
+/// bytes read from memory, an abort of a memory access with fault `φ`, or
+/// the acknowledgement of a write or event.
+data response φ =
+  /// Boolean digits supplied for a choice.
+  Chosen (list bool) |
+  /// A rational supplied for a real choice.
+  ChosenReal ℚ |
+  /// Bytes returned by a memory read.
+  Bytes (list byte) |
+  /// A memory access aborted with the supplied fault.
+  Aborted φ |
+  /// Successful acknowledgement of a write or event.
+  Acknowledged
+
+/// A Sail computation over state `σ`, returning `α` or throwing an exception
+/// `ξ`.
+alias sail σ μ ε φ ξ α = program σ (request μ ε) (response φ) α ξ unit
+
+/// Throw an exception, to be caught by an enclosing handler.
+def throw : ξ → sail σ μ ε φ ξ α where
+  throw e = transfer e
+
+/// Continue when the condition holds, and fault otherwise.
+def assert : bool → sail σ μ ε φ ξ unit where
+  assert condition = (if condition then pure () else fail ())
+
+/// Report an architectural event to the environment.
+def signal : ε → sail σ μ ε φ ξ unit where
+  signal event = perform (Signal event) ≫ pure ()
+
+/// Interpret a singleton choice list as the answer to a Boolean query.
+fun boolean_answer : response φ → sail σ μ ε φ ξ bool where
+  boolean_answer (Chosen [answer]) = pure answer |
+  boolean_answer _ = fail ()
+
+/// Ask the platform for one Boolean. A malformed answer faults.
+def query_boolean : ε → sail σ μ ε φ ξ bool where
+  query_boolean operation = let answer ← perform (QueryBoolean operation) in boolean_answer answer
+
+/// Run a loop body once for each index, in order, carrying the loop's
+/// variables from one iteration to the next.
+fun for_each : list α → β → (α → β → sail σ μ ε φ ξ β) → sail σ μ ε φ ξ β where
+  for_each [] carried body = pure carried |
+  for_each (x # xs) carried body = (let next ← body x carried in for_each xs next body)
+
+/// A thrown exception skips the rest of the computation.
+lemma throw_bind [simp]:
+  shows (let x ← throw e in f x) = throw e
+by (simp add: throw.def)
+
+/// A true assertion does nothing.
+lemma assert_true [simp]:
+  shows assert True = pure ()
+by (simp add: assert.def)
+
+/// A false assertion faults.
+lemma assert_false [simp]:
+  shows assert False = fail ()
+by (simp add: assert.def)
+
+/// A loop over two index lists in turn runs the first and then the second.
+lemma for_each_append:
+  fixes body : α → β → sail σ μ ε φ ξ β
+  shows for_each (xs ++ ys) carried body = (let middle ← for_each xs carried body in for_each ys middle body)
+proof -
+  have ∀carried. for_each (xs ++ ys) carried body =
+      (let middle ← for_each xs carried body in for_each ys middle body)
+    by (induct xs) (auto simp: bind_associative)
+  then show ?thesis
+    by auto
+qed
+
+/// A thrown exception must satisfy the exception postcondition.
+lemma wp_throw:
+  shows wp H (throw e : sail σ μ ε φ ξ α) Q R E = R e
+by (simp add: throw.def wp_transfer)
+
+/// An event must be answered, and then the computation continues
+/// unchanged.
+lemma wp_signal:
+  shows wp H (signal event : sail σ μ ε φ ξ unit) Q R E =
+    {s | (∃answer. H (Signal event) answer) ∧ s ∈ Q ()}
+by (auto simp: set_eq signal.def followed_by.def wp_bind wp_perform wp_pure)
+
+/// A loop establishes its invariant over no remaining indices when each
+/// iteration takes the invariant over its index and the rest to the
+/// invariant over the rest.
+lemma wp_for_each:
+    fixes H : relation (request μ ε) (response φ)
+      and body : α → β → sail σ μ ε φ ξ β
+      and invariant : list α → β → set σ
+  assumes step: ∀x rest carried. invariant (x # rest) carried ⊆ wp H (body x carried) (invariant rest) R E
+    shows invariant xs carried ⊆ wp H (for_each xs carried body) (invariant []) R E
+proof -
+  have ∀initial. invariant xs initial ⊆ wp H (for_each xs initial body) (invariant []) R E
+  proof (induct xs)
+    case Nil
+    show ?case
+      by (simp add: wp_pure)
+  next
+    case (Cons x rest)
+    have later: ∀next. invariant rest next ⊆ wp H (for_each rest next body) (invariant []) R E
+      using Cons.hyps
+      by blast
+    show ?case
+    proof
+      fix initial
+      have invariant (x # rest) initial ⊆ wp H (body x initial) (invariant rest) R E
+        using step
+        by blast
+      moreover have wp H (body x initial) (invariant rest) R E ⊆
+          wp H (body x initial) (λnext. wp H (for_each rest next body) (invariant []) R E) R E
+        by (rule wp_mono) (auto simp: later)
+      ultimately show invariant (x # rest) initial ⊆ wp H (for_each (x # rest) initial body) (invariant []) R E
+        by (auto simp: wp_bind)
+    qed
+  qed
+  then show ?thesis
+    by blast
+qed
+
+section Unknown values
+
+/// The types whose values a choice of Boolean digits can name: every value
+/// is named by some list of digits.
+///
+/// Only countable types have such a naming. The type of a Sail UNKNOWN
+/// value determines how to interpret its digits.
+class unspecified α where
+  /// The value named by a list of digits.
+  choice : list bool → α
+  satisfying
+    /// Every value is named.
+    every_value_chosen: ∃digits. choice digits = x
+
+/// The digits of an answer to a choice; any other answer is a fault.
+fun chosen_digits : response φ → sail σ μ ε φ ξ (list bool) where
+  chosen_digits (Chosen digits) = pure digits |
+  chosen_digits (ChosenReal x) = fail () |
+  chosen_digits (Bytes values) = fail () |
+  chosen_digits (Aborted fault) = fail () |
+  chosen_digits Acknowledged = fail ()
+
+/// Ask the environment for a list of digits.
+def choose : sail σ μ ε φ ξ (list bool) where
+  choose = let answer ← perform Choose in chosen_digits answer
+
+/// A value the architecture leaves unspecified: UNKNOWN, at the type the
+/// context demands.
+def unknown : unspecified α ⇒ sail σ μ ε φ ξ α where
+  unknown = let digits ← choose in pure (choice digits)
+
+/// Ask for an unspecified value at a named operation. The environment
+/// can give this operation a fixed implementation choice.
+def query_choice : unspecified α ⇒ ε → sail σ μ ε φ ξ α where
+  query_choice operation =
+    let answer ← perform (QueryChoice operation) in
+    let digits ← chosen_digits answer in
+    pure (choice digits)
+
+/// An environment that answers a choice with any list of digits, and with
+/// nothing else.
+def answers_choices : relation (request μ ε) (response φ) → prop where
+  answers_choices H = (∀answer. H Choose answer ⇔ (∃digits. answer = Chosen digits))
+
+/// A choice satisfies a postcondition when every list of digits does.
+lemma wp_choose:
+    fixes H : relation (request μ ε) (response φ)
+  assumes every_answer: answers_choices H
+    shows wp H (choose : sail σ μ ε φ ξ (list bool)) Q R E = {s | ∀digits. s ∈ Q digits}
+using every_answer
+by (auto simp: set_eq choose.def wp_bind wp_perform wp_pure wp_fail answers_choices.def)
+
+/// A named choice with a fixed implementation value establishes the
+/// postcondition for that value.
+lemma wp_query_choice:
+    fixes α : {unspecified}
+      and value : α
+  assumes answers: ∀answer. H (QueryChoice operation) answer ⇔
+      (∃digits. answer = Chosen digits ∧ choice digits = value)
+    shows wp H (query_choice operation) Q R E = Q value
+proof -
+  obtain digits where named: choice digits = value
+    using unspecified.every_value_chosen[of value]
+    by blast
+  show ?thesis
+    using answers named
+    by (auto simp: set_eq query_choice.def wp_bind wp_perform wp_pure wp_fail)
+qed
+
+/// An enabled choice handler supplying only choice answers supports the
+/// unknown values named by the answers it supplies.
+lemma wp_unknown_available:
+    fixes H : relation (request μ ε) (response φ)
+      and Q : α → set σ
+      and α : {unspecified}
+  assumes enabled: ∃digits. H Choose (Chosen digits)
+      and valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+    shows wp H (unknown : sail σ μ ε φ ξ α) Q R (λe. ∅) =
+      {s | ∀digits. H Choose (Chosen digits) ⇒ s ∈ Q (choice digits)}
+using enabled valid
+by (auto simp: set_eq unknown.def choose.def wp_bind wp_perform wp_pure wp_fail)
+
+/// An unknown value satisfies a postcondition when every value does.
+lemma wp_unknown:
+    fixes H : relation (request μ ε) (response φ)
+      and Q : α → set σ
+      and α : {unspecified}
+  assumes every_answer: answers_choices H
+    shows wp H (unknown : sail σ μ ε φ ξ α) Q R E = {s | ∀x. s ∈ Q x}
+proof -
+  have unfolded: wp H (unknown : sail σ μ ε φ ξ α) Q R E = {s | ∀digits. s ∈ Q (choice digits)}
+    using every_answer
+    by (simp add: unknown.def wp_bind wp_choose wp_pure)
+  have named: ∀s. (∀digits. s ∈ Q (choice digits)) ⇒ (∀x. s ∈ Q x)
+  proof -
+    {
+         fix s : σ
+         and x : α
+      assume every: ∀digits. s ∈ Q (choice digits)
+      have ∃digits. choice digits = x
+        by (rule unspecified.every_value_chosen)
+      then obtain digits where chosen: choice digits = x
+        by blast
+      have s ∈ Q (choice digits)
+        using every
+        by blast
+      then have s ∈ Q x
+        by (simp only: chosen)
+    }
+    then show ?thesis
+      by blast
+  qed
+  show ?thesis
+    using named
+    by (auto simp: set_eq unfolded)
+qed
+
+/// A word is named by its digits, least significant first.
+instance dimension α ⇒ unspecified (word α) where
+  /// Interpret the selected digits as a word, least significant first.
+  def choice : list bool → word α where
+    choice digits = word_from_bits digits
+proof -
+  have word_from_bits (word_bits x) = x for x : word α
+    by (rule word_from_bits_word_bits)
+  then show ?thesis
+    by (auto simp: choice.def)
+qed
+
+/// An UNKNOWN word of a width known only at run time, held in a word of at
+/// least that width: the low `n` digits of a choice, least significant first,
+/// and the digits from `n` up clear. It asks the environment exactly what
+/// `unknown` asks, one list of digits, and reads from the answer the digits
+/// that `unknown` reads for a word of width `n` ([`unknown_prefix_resize`]).
+def unknown_prefix : dimension α ⇒ ℕ → sail σ μ ε φ ξ (word α) where
+  unknown_prefix n = let digits ← choose in pure (word_from_bits (take n digits))
+
+/// The low `n` digits of a word's choice are those of the choice at the
+/// word's own width.
+lemma unknown_prefix_dimension:
+  fixes α : {dimension}
+  shows (unknown_prefix (dimension_of (univ : set α)) : sail σ μ ε φ ξ (word α)) = unknown
+by (simp add: unknown_prefix.def unknown.def unspecified_word.unfoldings word_from_bits.def
+  from_bits_take from_natural_modulus)
+
+/// An UNKNOWN word held in a wider word is the choice at the narrower width,
+/// resized: the same request, and the same value for every answer.
+lemma unknown_prefix_resize:
+  fixes α β : {dimension}
+  shows (unknown_prefix (dimension_of (univ : set β)) : sail σ μ ε φ ξ (word α)) =
+    (let x ← (unknown : sail σ μ ε φ ξ (word β)) in pure (resize x))
+by (simp add: unknown_prefix.def unknown.def unspecified_word.unfoldings word_from_bits.def
+  resize.def from_bits_take unsigned_from_natural bind_associative)
+
+/// The first of a list of digits, or false for none.
+fun head_digit : list bool → bool where
+  head_digit [] = False |
+  head_digit (digit # digits) = digit
+
+/// A Boolean is named by its first digit.
+instance unspecified bool where
+  /// Use the first selected digit, defaulting to false for an empty list.
+  def choice : list bool → bool where
+    choice digits = head_digit digits
+proof -
+  have head_digit [x] = x for x
+    by simp
+  then show ?thesis
+    by (simp add: choice.def; blast)
+qed
+
+/// Every digit list names the sole unit value.
+instance unspecified unit where
+  /// The unique unit value, independent of the selected digits.
+  def choice : list bool → unit where
+    choice digits = ()
+by (auto simp: choice.def intro: unit.cases)
+
+/// The integer named by a sign digit and the digits of its magnitude.
+fun signed_from_bits : list bool → ℤ where
+  signed_from_bits [] = 0 |
+  signed_from_bits (negative # digits) =
+    (if negative then -of_nat (from_bits digits) else of_nat (from_bits digits))
+
+/// Every integer has a sign and magnitude.
+lemma signed_from_bits_onto:
+  shows ∃digits. signed_from_bits digits = x
+proof -
+  have natural: from_bits (bits n n) = n for n
+    by (simp only: from_bits_bits mod_less[OF less_two_power])
+  obtain n where sign: x = of_nat n ∨ x = -of_nat n
+    using natural_or_negation[of x]
+    by blast
+  have signed_from_bits (False # bits n n) = of_nat n
+    by (simp add: natural)
+  moreover have signed_from_bits (True # bits n n) = -of_nat n
+    by (simp add: natural)
+  ultimately show ?thesis
+    using sign
+    by blast
+qed
+
+/// An integer is named by a sign digit and the digits of its magnitude.
+instance unspecified ℤ where
+  /// Interpret the first digit as a sign and the rest as its magnitude.
+  def choice : list bool → ℤ where
+    choice digits = signed_from_bits digits
+by (simp add: choice.def signed_from_bits_onto)
+
+/// A natural number is named by its binary digits, least significant first.
+instance unspecified ℕ where
+  /// Interpret the selected digits as a natural number, least significant first.
+  def choice : list bool → ℕ where
+    choice digits = from_bits digits
+proof -
+  have from_bits (bits n n) = n for n
+    by (simp only: from_bits_bits mod_less[OF less_two_power])
+  then show ?thesis
+    by (auto simp: choice.def)
+qed
+
+/// The entry of a list at the index that a list of digits names, least
+/// significant first, or a fallback when the index is past the end: an
+/// UNKNOWN value of a type whose values the list enumerates, such as an
+/// enumeration's constructors.
+def choose_from : α → list α → list bool → α where
+  choose_from fallback values digits = Maybe.default fallback (nth values (from_bits digits))
+
+/// Every value a list enumerates is chosen by some list of digits: the
+/// digits of its index.
+lemma choose_from_listed:
+    fixes fallback : α
+      and values : list α
+  assumes listed: x ∈ values
+    shows ∃digits. choose_from fallback values digits = x
+proof -
+  obtain i where entry: nth values i = Maybe.Just x
+    using member_nth[OF listed]
+    by blast
+  have named: from_bits (bits i i) = i
+    by (simp only: from_bits_bits mod_less[OF less_two_power])
+  have choose_from fallback values (bits i i) = x
+    by (simp add: choose_from.def named entry Maybe.default.def)
+  then show ?thesis
+    by blast
+qed
+
+/// A list of digits read as two lists: the first written self-delimited,
+/// each of its digits preceded by a true digit and the whole ended by a
+/// false one, and the second the digits after it.
+fun split_digits : list bool → list bool × list bool where
+  split_digits [] = ([], []) |
+  split_digits (False # digits) = ([], digits) |
+  split_digits (True # []) = ([], []) |
+  split_digits (True # digit # digits) =
+    (let (first, second) = split_digits digits in (digit # first, second))
+
+/// Every pair of digit lists is read from some list of digits: the first
+/// written self-delimited, then the second.
+lemma split_digits_onto:
+  shows ∃digits. split_digits digits = (first, second)
+proof (induct first)
+  case Nil
+  have split_digits (False # second) = ([], second)
+    by simp
+  then show ?case
+    by blast
+next
+  case (Cons digit first)
+  obtain digits where parts: split_digits digits = (first, second)
+    using Cons
+    by blast
+  have split_digits (True # digit # digits) = (digit # first, second)
+    by (simp add: parts)
+  then show ?case
+    by blast
+qed
+
+/// A pair is named by the digits of its components, the first written
+/// self-delimited before the second ([`split_digits`]).
+instance (unspecified α, unspecified β) ⇒ unspecified (α × β) where
+  /// Name each component from its part of the digits.
+  def choice : list bool → α × β where
+    choice digits =
+      (let (first, second) = split_digits digits in
+        (Language.Sail.Basic.choice first, Language.Sail.Basic.choice second))
+proof -
+  have ∃digits. choice digits = x for x : α × β
+  proof -
+    have ∃first. Language.Sail.Basic.choice first = fst x
+      by (rule unspecified.every_value_chosen)
+    then obtain first where named_first: Language.Sail.Basic.choice first = fst x
+      by blast
+    have ∃second. Language.Sail.Basic.choice second = snd x
+      by (rule unspecified.every_value_chosen)
+    then obtain second where named_second: Language.Sail.Basic.choice second = snd x
+      by blast
+    obtain digits where parts: split_digits digits = (first, second)
+      using split_digits_onto
+      by blast
+    have choice digits = x
+      by (simp add: choice.def parts named_first named_second)
+    then show ?thesis
+      by blast
+  qed
+  then show ?thesis
+    by blast
+qed
+
+/// An UNKNOWN value of a datatype is chosen structurally. An enumeration's
+/// is the constructor at the index its digits name, `choose_from c₀ [c₀; …;
+/// cₙ] digits` ([`choose_from`]); a datatype of one constructor, such as a
+/// structure, takes its fields from the choice at their product, so every
+/// field type needs an instance. Each constructor's value is shown to be
+/// chosen by an explicit witness: its membership of the list of
+/// constructors ([`choose_from_listed`]), or the digits naming the tuple of
+/// its fields. A recursive or nested datatype, or one of several
+/// constructors not all without fields, is refused.
+derivation unspecified by structural_choice where
+  select = choose_from
+using choose_from_listed member_cons
+
+/// An integer from `low` to `high` that the architecture leaves
+/// unspecified, as Sail's `undefined_range`: an unknown integer clamped into
+/// the range.
+def unknown_between : ℤ → ℤ → sail σ μ ε φ ξ ℤ where
+  unknown_between low high = (let x ← unknown in pure (clamp low high x))
+
+/// An unknown integer in a nonempty range satisfies a postcondition when
+/// every integer in the range does.
+lemma wp_unknown_between:
+    fixes H : relation (request μ ε) (response φ)
+  assumes every_answer: answers_choices H
+      and ordered: low ≤ high
+    shows wp H (unknown_between low high : sail σ μ ε φ ξ ℤ) Q R E = {s | ∀x ∈ [low, high]. s ∈ Q x}
+proof -
+  have unfolded: wp H (unknown_between low high : sail σ μ ε φ ξ ℤ) Q R E = {s | ∀x. s ∈ Q (clamp low high x)}
+    using every_answer
+    by (simp add: unknown_between.def wp_bind wp_unknown wp_pure)
+  have clamping: (∀x. s ∈ Q (clamp low high x)) ⇔ (∀x ∈ [low, high]. s ∈ Q x) for s
+  proof
+    assume every: ∀x. s ∈ Q (clamp low high x)
+    have s ∈ Q (clamp low high x) ⇒ s ∈ Q x if x ∈ [low, high] for x
+      using that
+      by (simp add: clamp_inside)
+    then show ∀x ∈ [low, high]. s ∈ Q x
+      using every
+      by blast
+  next
+    assume ∀x ∈ [low, high]. s ∈ Q x
+    then show ∀x. s ∈ Q (clamp low high x)
+      using clamp_bounds[OF ordered]
+      by simp
+  qed
+  show ?thesis
+    by (simp add: set_eq unfolded clamping)
+qed
+
+/// One of the entries of a list, chosen by the environment, as Sail's
+/// `internal_pick`: an unknown index, taken modulo the length of the list.
+/// Picking from no entries faults.
+fun pick : list α → sail σ μ ε φ ξ α where
+  pick [] = fail () |
+  pick (x # rest) =
+    (let entries = x # rest in let index ← unknown in pure (padded_nth x entries (index mod length entries)))
+
+/// A pick from a nonempty list satisfies a postcondition when every entry
+/// does.
+lemma wp_pick:
+    fixes H : relation (request μ ε) (response φ)
+  assumes every_answer: answers_choices H
+      and nonempty: xs ≠ []
+    shows wp H (pick xs : sail σ μ ε φ ξ α) Q R E = {s | ∀x ← xs. s ∈ Q x}
+proof -
+  obtain first rest where shape: xs = first # rest
+    using nonempty
+    by (cases xs) auto
+  have unfolded: wp H (pick xs : sail σ μ ε φ ξ α) Q R E =
+      {s | ∀index. s ∈ Q (padded_nth first xs (index mod length xs))}
+    using every_answer
+    by (simp add: shape wp_bind wp_unknown wp_pure)
+  have picking: (∀index. s ∈ Q (padded_nth first xs (index mod length xs))) ⇔ (∀x ← xs. s ∈ Q x) for s
+  proof
+    assume every: ∀index. s ∈ Q (padded_nth first xs (index mod length xs))
+    have s ∈ Q x if member: x ∈ xs for x
+    proof -
+      obtain index where chosen: padded_nth first xs (index mod length xs) = x
+        using member padded_nth_mod_onto[OF nonempty]
+        by blast
+      have s ∈ Q (padded_nth first xs (index mod length xs))
+        using every
+        by blast
+      then show ?thesis
+        by (simp only: chosen)
+    qed
+    then show ∀x ← xs. s ∈ Q x
+      by (simp add: list.every_member)
+  next
+    assume ∀x ← xs. s ∈ Q x
+    then show ∀index. s ∈ Q (padded_nth first xs (index mod length xs))
+      using padded_nth_mod_onto[OF nonempty]
+      by (auto simp: list.every_member)
+  qed
+  show ?thesis
+    by (simp only: unfolded picking)
+qed
+
+/// The real of an answer to a real choice; any other answer is a fault.
+fun chosen_real : response φ → sail σ μ ε φ ξ ℚ where
+  chosen_real (Chosen digits) = fail () |
+  chosen_real (ChosenReal x) = pure x |
+  chosen_real (Bytes values) = fail () |
+  chosen_real (Aborted fault) = fail () |
+  chosen_real Acknowledged = fail ()
+
+/// A real the architecture leaves unspecified: UNKNOWN at Sail's type
+/// `real`, which is `ℚ`, chosen by the environment.
+def unknown_real : sail σ μ ε φ ξ ℚ where
+  unknown_real = let answer ← perform ChooseReal in chosen_real answer
+
+/// An environment that answers a real choice with any rational, and with
+/// nothing else.
+def answers_real_choices : relation (request μ ε) (response φ) → prop where
+  answers_real_choices H = (∀answer. H ChooseReal answer ⇔ (∃x. answer = ChosenReal x))
+
+/// An unknown real satisfies a postcondition when every rational does.
+lemma wp_unknown_real:
+    fixes H : relation (request μ ε) (response φ)
+  assumes every_answer: answers_real_choices H
+    shows wp H (unknown_real : sail σ μ ε φ ξ ℚ) Q R E = {s | ∀x. s ∈ Q x}
+proof -
+  have inhabited: ∃x : ℚ. ⊤
+    by (witness (0 : ℚ)) auto
+  show ?thesis
+    using every_answer inhabited
+    by (auto simp: set_eq unknown_real.def wp_bind wp_perform wp_pure wp_fail
+      answers_real_choices.def)
+qed

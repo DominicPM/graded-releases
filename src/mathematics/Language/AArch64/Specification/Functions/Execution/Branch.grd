@@ -1,0 +1,333 @@
+// Translated from the Arm architecture specification in Sail (sail-arm 7d058164),
+// which is derived from the Arm Exploration Tools and released under the
+// BSD-3-Clause-Clear licence: Copyright (c) 2024 Arm Limited and Contributors.
+// Tracked source matches repaired FloorPow2 measure digest: fd9cf31abf42fffbb175bf2f885a4adb.
+// Source tracking does not establish which measure declarations were active.
+// Named implementation integers: getNumBreakpoints, getNumCtxBreakpoints, getNumWatchpoints.
+// Finite width specialization selects execute_aarch32_instrs_VMOVL_Op_A_txt.
+// Diagnostic contract: sequential Lem no-op externals; OCaml output is not represented.
+// Square-root contract: Sail OCaml rational iteration on nonnegative arguments.
+// Signed integer slice contract: Sail Lem machine-word slices.
+
+/// The functions of the Arm architecture specification: Execution.Branch.
+theory Language.AArch64.Specification.Functions.Execution.Branch where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Addition
+open import Computability.Imperative.Basic
+open import Data.Boolean.Basic
+open import Data.Boolean.Equality
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Word.Bit
+open import Data.Word.Field
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.Specification.Functions.Branch
+open import Language.AArch64.Specification.Functions.Exceptions
+open import Language.AArch64.Specification.Functions.Execution.AArch32.Core.System
+open import Language.AArch64.Specification.Functions.Execution.AArch32.Shared.Effects
+open import Language.AArch64.Specification.Functions.Execution.AArch32.Shared.Operations
+open import Language.AArch64.Specification.Functions.Execution.System
+open import Language.AArch64.Specification.Functions.Features
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.Functions.Translation
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Direct
+open import Language.AArch64.Specification.State.Lenses.Groups.BranchRecords
+open import Language.AArch64.Specification.State.Lenses.Groups.Control
+open import Language.AArch64.Specification.State.Lenses.Groups.Debug
+open import Language.AArch64.Specification.State.Lenses.Groups.Process
+open import Language.AArch64.Specification.Types
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Language.Sail.Return
+open import Order.Linear
+open import Sets.Finite.Dimension
+
+#[allow(missing_documentation)]
+def branch_to_addr : dimension α ⇒ word α → branch_type → machine unit where
+  branch_to_addr target branch_type =
+    (hint_branch branch_type ≫
+     (if width target == 32 then
+        let aarch32 ← using_aarch32 in
+        assert aarch32 ≫
+        let _ = sail_branch_announce (zero_extend1 target : word 64) in
+        write_register pc (resize target)
+      else
+        assert (width target == 64) ≫
+        let aarch32 ← using_aarch32 in
+        assert (notb aarch32) ≫
+        let _ = sail_branch_announce (target[63 : 0] : word 64) in
+        write_register pc target[63 : 0]) ≫
+     write_register branch_taken True)
+
+#[allow(missing_documentation)]
+def check_for_e_ret_trap : bool → bool → machine unit where
+  check_for_e_ret_trap eret_with_pac pac_uses_key_a =
+    (let vect_offset ← (unknown : machine ℤ) in
+     let route_to_el2 ←
+       (let process_state ← read_register pstate in
+        if exception_level process_state == el1 then
+          let enabled ← el2_enabled in
+          if enabled then
+            let ext ← have_nv_ext in
+            let condition ←
+              (if ext then
+                 let hcr ← read_register hcr_el2 in pure (hcr_el2_nv hcr)
+               else
+                 pure False) in
+            if condition then
+              pure True
+            else
+              let ext ← have_fgt_ext in
+              if ext then
+                let condition ←
+                  (if notb (have_el el3) then
+                     pure True
+                   else
+                     let scr ← read_register scr_el3 in pure (scr_el3_fgt_en scr)) in
+                if condition then
+                  let hfgitr ← read_register hfgitr_el2 in pure (hfgitr_el2_eret hfgitr)
+                else
+                  pure False
+              else
+                pure False
+          else
+            pure False
+        else
+          pure False) in
+     when route_to_el2
+       (let preferred_exception_return ← (this_instruction_address : machine (word 64)) in
+        let vect_offset = of_nat (unsigned (0x0 : word 4)) in
+        let except ← exception_syndrome ExceptionCauseERetTrap in
+        let except =
+          (if notb eret_with_pac then
+             let except = with_syndrome (syndrome except)[1 := word_boolean (single_word_bit 0)]
+                            except in
+             with_syndrome (syndrome except)[0 := word_boolean (single_word_bit 0)] except
+           else
+             let except = with_syndrome (syndrome except)[1 := word_boolean (single_word_bit 1)]
+                            except in
+             if pac_uses_key_a then
+               with_syndrome (syndrome except)[0 := word_boolean (single_word_bit 0)] except
+             else
+               with_syndrome (syndrome except)[0 := word_boolean (single_word_bit 1)] except) in
+        aarch64_take_exception el2 except preferred_exception_return vect_offset))
+
+#[allow(missing_documentation)]
+def brbe_exception_return : word 64 → word 2 → machine unit where
+  brbe_exception_return target_address_in source_el =
+    function_body
+      ((if source_el == el3 then
+          let condition ← lift_exceptions
+                            (let v1p1 ← have_brbe_v1p1 in
+                             if notb v1p1 then
+                               pure True
+                             else
+                               let mdcr ← read_register mdcr_el3 in
+                               pure (mdcr_el3_e3brec mdcr == mdcr_el3_e3brew mdcr)) in
+          when condition (return_early ())
+        else if source_el == el2 then
+          let brbcr ← lift_exceptions (read_register brbcr_el2) in
+          when (notb (brbcr_el2_ertn brbcr)) (return_early ())
+        else
+          when (source_el == el1)
+            (let brbcr ← lift_exceptions (read_register brbcr_el1) in
+             when (notb (brbcr_el1_ertn brbcr)) (return_early ()))) ≫
+       lift_exceptions
+         (let source_valid ← branch_record_allowed source_el in
+          let process_state ← read_register pstate in
+          let target_valid ← branch_record_allowed (exception_level process_state) in
+          let branch_valid = source_valid || target_valid in
+          when branch_valid
+            (let ccu ← (unknown : machine (word 1)) in
+             let cc ← (unknown : machine (word 14)) in
+             let branch_enc_cycle_count ← branch_enc_cycle_count in
+             let (ccu, cc) = branch_enc_cycle_count in
+             let tme ← have_tme in
+             let lastfailed ←
+               (if tme then
+                  let brbfcr ← read_register brbfcr_el1 in
+                  pure (boolean_word (brbfcr_el1_lastfailed brbfcr))
+                else
+                  pure 0) in
+             let condition ←
+               (if source_valid then
+                  let tme ← have_tme in
+                  if tme then
+                    let transaction_state ← read_register transaction in
+                    pure (0 <? depth transaction_state)
+                  else
+                    pure False
+                else
+                  pure False) in
+             let transactional = (if condition then 1 else 0 : word 1) in
+             let el ←
+               (if target_valid then
+                  let process_state ← read_register pstate in pure (exception_level process_state)
+                else
+                  pure 0b00) in
+             let condition ←
+               (if source_valid then
+                  let allowed ← brbe_mispredict_allowed in
+                  if allowed then pure branch_mispredict else pure False
+                else
+                  pure False) in
+             let mispredict = (if condition then 1 else 0 : word 1) in
+             let sv = (if source_valid then 1 else 0 : word 1) in
+             let tv = (if target_valid then 1 else 0 : word 1) in
+             let source_address ← (if source_valid then pc_read else pure (zeros : word 64)) in
+             let target_address =
+               (if notb target_valid then (zeros : word 64) else target_address_in) in
+             update_branch_record_buffer ccu cc lastfailed transactional (0b000111 : word 6) el
+               mispredict (resize (sv ∥ tv)) source_address target_address ≫
+             modify_register brbfcr_el1 (λbrbfcr. brbfcr[6 := False]) ≫
+             pmu_event pmu_event_brb_filtrate) ≫
+          write_register last_branch_valid branch_valid))
+
+#[allow(missing_documentation)]
+def exception_return : word 64 → word 64 → machine unit where
+  exception_return new_pc_in spsr =
+    (let iesb_req ← (unknown : machine bool) in
+     let sync_errors ← (unknown : machine bool) in
+     let tme ← have_tme in
+     when tme
+       (let transaction_state ← read_register transaction in
+        when (0 <? depth transaction_state) (fail_transaction TransactionFailureError False)) ≫
+     let iesb ← have_iesb in
+     let sync_errors ←
+       (if iesb then
+          let current_sctlr ← read_current_sctlr in
+          let sync_errors = sctlr_iesb current_sctlr in
+          let ext ← have_double_fault_ext in
+          let sync_errors ←
+            (if ext then
+               if sync_errors then
+                 pure True
+               else
+                 let scr ← read_register scr_el3 in
+                 if scr_el3_ea scr && scr_el3_nmea scr then
+                   let process_state ← read_register pstate in
+                   pure (exception_level process_state == el3)
+                 else
+                   pure False
+             else
+               pure sync_errors) in
+          when sync_errors
+            (let _ = synchronize_errors in take_unmasked_physical_serror_interrupts True) ≫
+          pure sync_errors
+        else
+          pure sync_errors) in
+     let _ = synchronize_context in
+     write_register instruction_step False ≫
+     let process_state ← read_register pstate in
+     let source_el = exception_level process_state in
+     let illegal_psr_state ← illegal_exception_return spsr in
+     set_pstate_from_psr_with_illegal_psr_state spsr illegal_psr_state ≫
+     let _ = clear_exclusive_local processor_id in
+     send_event_local ≫
+     let new_pc ← (if illegal_psr_state && spsr[4] then
+                     let unknown_bits_value ← (unknown_bits : machine (word 32)) in
+                     let new_pc = new_pc_in[63 : 32 := unknown_bits_value] in
+                     let unknown_bits ← (unknown_bits : machine (word 2)) in
+                     pure new_pc[1 : 0 := unknown_bits]
+                   else
+                     let aarch32 ← using_aarch32 in
+                     if aarch32 then
+                       let process_state ← read_register pstate in
+                       pure
+                         (if thumb process_state then
+                            new_pc_in[0 := word_boolean (single_word_bit 0)]
+                          else
+                            new_pc_in[1 : 0 := (0b00 : word 2)])
+                     else
+                       let process_state ← read_register pstate in
+                       branch_addr new_pc_in (exception_level process_state) : machine (word 64)) in
+     let ext ← have_brb_ext in
+     when ext (brbe_exception_return new_pc source_el) ≫
+     let aarch32 ← using_aarch32 in
+     (if aarch32 then
+        let sme ← have_sme in
+        when sme
+          (let process_state ← read_register pstate in
+           when (streaming_mode process_state) reset_sve_state) ≫
+        branch_to (new_pc[31 : 0] : word 32) BranchExceptionReturn False
+      else
+        branch_to_addr new_pc BranchExceptionReturn) ≫
+     check_exception_catch False)
+
+#[allow(missing_documentation)]
+def drps_instruction : machine unit where
+  drps_instruction =
+    (let _ = synchronize_context in
+     let sync_errors ←
+       (let iesb ← have_iesb in
+        if iesb then
+          let current_sctlr ← read_current_sctlr in pure (sctlr_iesb current_sctlr)
+        else
+          pure False) in
+     let condition ←
+       (let ext ← have_double_fault_ext in
+        if ext then let aarch32 ← using_aarch32 in pure (notb aarch32) else pure False) in
+     let sync_errors ←
+       (if condition then
+          if sync_errors then
+            pure True
+          else
+            let effective_ea ← effective_ea in
+            if effective_ea == 1 then
+              let scr ← read_register scr_el3 in
+              if scr_el3_nmea scr then
+                let process_state ← read_register pstate in
+                pure (exception_level process_state == el3)
+              else
+                pure False
+            else
+              pure False
+        else
+          pure sync_errors) in
+     let bool ← constrain_unpredictable_bool UnpredictableIesbInDebug in
+     let sync_errors = (if notb bool then False else sync_errors) in
+     let _ = (if sync_errors then synchronize_errors else ()) in debug_restore_psr)
+
+#[allow(missing_documentation)]
+def return_exception : word 56 → machine unit where
+  return_exception x = signal (SailReturnException x)
+
+#[allow(missing_documentation)]
+def execute_hinted : word 4 → word 64 → machine unit where
+  execute_hinted condition offset =
+    (let branch_conditional = True in
+     let holds ← condition_holds condition in
+     if holds then
+       let pc ← pc_read in branch_to (pc + offset) BranchDirect branch_conditional
+     else
+       branch_not_taken BranchDirect branch_conditional)
+
+#[allow(missing_documentation)]
+def execute_dret : machine unit where
+  execute_dret = drps_instruction
+
+#[allow(missing_documentation)]
+def execute_eret : bool → bool → machine unit where
+  execute_eret pac use_key_a =
+    (check_for_e_ret_trap pac use_key_a ≫
+     let target ← elr_read_without_el in
+     let modifier ← read_sp in
+     let auth_then_branch = True in
+     let target ← (if pac then
+                     if use_key_a then
+                       auth_ia target modifier auth_then_branch
+                     else
+                       auth_ib target modifier auth_then_branch
+                   else
+                     pure target : machine (word 64)) in
+     return_exception target[55 : 0] ≫
+     let spsr ← (spsr_read : machine (word 64)) in exception_return target spsr)

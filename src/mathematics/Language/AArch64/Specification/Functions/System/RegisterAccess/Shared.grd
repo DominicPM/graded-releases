@@ -1,0 +1,596 @@
+// Translated from the Arm architecture specification in Sail (sail-arm 7d058164),
+// which is derived from the Arm Exploration Tools and released under the
+// BSD-3-Clause-Clear licence: Copyright (c) 2024 Arm Limited and Contributors.
+// Tracked source matches repaired FloorPow2 measure digest: fd9cf31abf42fffbb175bf2f885a4adb.
+// Source tracking does not establish which measure declarations were active.
+// Named implementation integers: getNumBreakpoints, getNumCtxBreakpoints, getNumWatchpoints.
+// Finite width specialization selects execute_aarch32_instrs_VMOVL_Op_A_txt.
+// Diagnostic contract: sequential Lem no-op externals; OCaml output is not represented.
+// Square-root contract: Sail OCaml rational iteration on nonnegative arguments.
+// Signed integer slice contract: Sail Lem machine-word slices.
+
+/// The functions of the Arm architecture specification:
+/// System.RegisterAccess.Shared.
+theory Language.AArch64.Specification.Functions.System.RegisterAccess.Shared where
+
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Equality
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Addition
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Computability.Imperative.Basic
+open import Data.Boolean.Basic
+open import Data.Product.Basic
+open import Data.String.Basic
+open import Data.Sum.Basic
+open import Data.Word.Bit
+open import Data.Word.Bitwise
+open import Data.Word.Field
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.Specification.Functions.AdvSIMD
+open import Language.AArch64.Specification.Functions.Debug
+open import Language.AArch64.Specification.Functions.Exceptions
+open import Language.AArch64.Specification.Functions.Features
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.Functions.Translation
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Direct
+open import Language.AArch64.Specification.State.Lenses.Groups.ActivityMonitors
+open import Language.AArch64.Specification.State.Lenses.Groups.Control
+open import Language.AArch64.Specification.State.Lenses.Groups.Debug
+open import Language.AArch64.Specification.State.Lenses.Groups.Gic.Cpu.Control
+open import Language.AArch64.Specification.State.Lenses.Groups.HypervisorTimers
+open import Language.AArch64.Specification.State.Lenses.Groups.PerformanceMonitors
+open import Language.AArch64.Specification.State.Lenses.Groups.Process
+open import Language.AArch64.Specification.State.Lenses.Groups.Translation
+open import Language.AArch64.Specification.State.Lenses.Groups.VirtualTimers
+open import Language.AArch64.Specification.Types
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Language.Sail.Return
+open import Order.Linear
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+#[allow(missing_documentation)]
+def get_num_event_counters_accessible : machine ℤ where
+  get_num_event_counters_accessible =
+    (let n ← (unknown : machine ℤ) in
+     let total_counters ← get_num_event_counters in
+     let condition ←
+       (let condition ←
+          (let process_state ← read_register pstate in
+           if exception_level process_state == el1 then
+             pure True
+           else
+             let process_state ← read_register pstate in
+             pure (exception_level process_state == el0)) in
+        if condition then el2_enabled else pure False) in
+     if condition then
+       let mdcr ← read_register mdcr_el2 in
+       let n = of_nat (unsigned (mdcr_el2_hpmn mdcr)) in
+       let condition ←
+         (if total_counters <? n then
+            pure True
+          else
+            let hpmn0 ← have_feat_hpmn0 in pure (notb hpmn0 && n == 0)) in
+       if condition then
+         let (_, total_counters) ←
+           constrain_unpredictable_integer 0 total_counters UnpredictablePmuEventCounter in
+         pure total_counters
+       else
+         pure n
+     else
+       pure total_counters)
+
+#[allow(missing_documentation)]
+def split : (dimension α, dimension β) ⇒ word (α + β) → machine (word α × word β) where
+  split value =
+    (assert
+       (dimension_of (univ : set β) <? dimension_of (univ : set α) + dimension_of (univ : set β)) ≫
+     pure
+       (value[(dimension_of (univ : set α) + dimension_of (univ : set β)) - 1 : dimension_of (univ : set β)],
+        resize value))
+
+#[allow(missing_documentation)]
+def is_highest_el : word 2 → bool where
+  is_highest_el el = highest_el == el
+
+#[allow(missing_documentation)]
+def is_current_security_state : security_state → machine bool where
+  is_current_security_state ss =
+    (let current_security_state ← current_security_state in pure (current_security_state == ss))
+
+#[allow(missing_documentation)]
+def create_acc_desc_nv2 : mem_op → machine access_descriptor where
+  create_acc_desc_nv2 memop =
+    (let accdesc ← new_acc_desc AccessNv2 in
+     let accdesc = with_access_descriptor_privilege_level el2 accdesc in
+     let security_state_at_el ← security_state_at_el el2 in
+     let accdesc = with_access_descriptor_security_state security_state_at_el accdesc in
+     let accdesc = with_access_descriptor_read (memop == MemLoad) accdesc in
+     let accdesc = with_access_descriptor_write (memop == MemStore) accdesc in
+     let condition ←
+       (let tme ← have_tme in
+        if tme then
+          let transaction_state ← read_register transaction in pure (0 <? depth transaction_state)
+        else
+          pure False) in
+     pure (with_transactional condition accdesc))
+
+#[allow(missing_documentation)]
+def par_read : machine (word 64) where
+  par_read =
+    (let r ← (unknown : machine (word 64)) in
+     let aarch32 ← el_using_aarch32 el3 in
+     let condition ←
+       (if aarch32 then
+          let current_security_state ← current_security_state in
+          pure (current_security_state == SecurityStateSecure)
+        else
+          pure False) in
+     if condition then read_register par_s else read_register par_nonsecure)
+
+#[allow(missing_documentation)]
+def par_write : word 64 → machine unit where
+  par_write value =
+    (let aarch32 ← el_using_aarch32 el3 in
+     let condition ←
+       (if aarch32 then
+          let current_security_state ← current_security_state in
+          pure (current_security_state == SecurityStateSecure)
+        else
+          pure False) in
+     if condition then write_register par_s value else write_register par_nonsecure value)
+
+#[allow(missing_documentation)]
+def sder32_el3_write : word 64 → machine unit where
+  sder32_el3_write value =
+    (modify_register sder32_el2 (λsder32. sder32[63 : 0 := (slice 0 value : word 64)]) ≫
+     write_register sder32_el3 value)
+
+#[allow(missing_documentation)]
+def ttbr0_write : word 64 → machine unit where
+  ttbr0_write value =
+    (let aarch32 ← el_using_aarch32 el3 in
+     let condition ←
+       (if aarch32 then
+          let current_security_state ← current_security_state in
+          pure (current_security_state == SecurityStateSecure)
+        else
+          pure False) in
+     if condition then write_register ttbr0_secure value else write_register ttbr0_ns value)
+
+#[allow(missing_documentation)]
+def ttbr1_write : word 64 → machine unit where
+  ttbr1_write value =
+    (let aarch32 ← el_using_aarch32 el3 in
+     let condition ←
+       (if aarch32 then
+          let current_security_state ← current_security_state in
+          pure (current_security_state == SecurityStateSecure)
+        else
+          pure False) in
+     if condition then write_register ttbr1_secure value else write_register ttbr1_ns value)
+
+#[allow(missing_documentation)]
+def icc_sre_el1_read : machine (word 64) where
+  icc_sre_el1_read =
+    (let r ← (unknown : machine (word 64)) in
+     let aarch32 ← el_using_aarch32 el3 in
+     let condition ←
+       (if aarch32 then
+          let current_security_state ← current_security_state in
+          pure (current_security_state == SecurityStateSecure)
+        else
+          pure False) in
+     if condition then read_register icc_sre_el1_s else read_register icc_sre_el1_ns)
+
+#[allow(missing_documentation)]
+def par_el1_read : machine (word 128) where
+  par_el1_read =
+    (let r ← read_register par_el1 in
+     let par ← par_read in pure r[63 : 0 := (slice 0 par : word 64)])
+
+#[allow(missing_documentation)]
+def is_g1_activity_monitor_implemented : ℤ → machine bool where
+  is_g1_activity_monitor_implemented i =
+    (assert (0 ≤? i && i <? 16) ≫
+     let g1_activity_monitor_implemented ← read_register g1_activity_monitor_implemented in
+     pure g1_activity_monitor_implemented[magnitude i])
+
+#[allow(missing_documentation)]
+def is_g1_activity_monitor_offset_implemented : ℤ → machine bool where
+  is_g1_activity_monitor_offset_implemented i =
+    (assert (0 ≤? i && i <? 16) ≫
+     let g1_activity_monitor_offset_implemented ←
+       read_register g1_activity_monitor_offset_implemented in
+     pure g1_activity_monitor_offset_implemented[magnitude i])
+
+#[allow(missing_documentation)]
+def system_access_trap_syndrome : word 32 → ℤ → machine exception_record where
+  system_access_trap_syndrome instr_in ec =
+    (let except ← undefined_exception_record in
+     case ec of
+       0 ⇒ exception_syndrome ExceptionCauseUncategorized |
+       7 ⇒ (let exception_syndrome ← exception_syndrome ExceptionCauseSimdFpAccessTrap in
+            let condition_syndrome ← condition_syndrome in
+            pure
+              (with_syndrome (syndrome exception_syndrome)[24 : 20 := condition_syndrome]
+                 exception_syndrome)) |
+       20 ⇒ (let exception_syndrome ← exception_syndrome ExceptionCauseSystemRegister128Trap in
+             let instr ← this_instruction in
+             pure
+               (let except = with_syndrome
+                               (syndrome exception_syndrome)[21 : 20 := (instr[20 : 19] : word 2)]
+                               exception_syndrome in
+                let except = with_syndrome (syndrome except)[19 : 17 := (instr[7 : 5] : word 3)]
+                               except in
+                let except = with_syndrome (syndrome except)[16 : 14 := (instr[18 : 16] : word 3)]
+                               except in
+                let except = with_syndrome (syndrome except)[13 : 10 := (instr[15 : 12] : word 4)]
+                               except in
+                let except = with_syndrome (syndrome except)[9 : 6 := (instr[4 : 1] : word 4)]
+                               except in
+                let except = with_syndrome (syndrome except)[4 : 1 := (instr[11 : 8] : word 4)]
+                               except in
+                with_syndrome
+                  (syndrome except)[0 := word_boolean (single_word_bit (instr[21 : 21] : word 1))]
+                  except)) |
+       24 ⇒ (let exception_syndrome ← exception_syndrome ExceptionCauseSystemRegisterTrap in
+             let instr ← this_instruction in
+             pure
+               (let except = with_syndrome
+                               (syndrome exception_syndrome)[21 : 20 := (instr[20 : 19] : word 2)]
+                               exception_syndrome in
+                let except = with_syndrome (syndrome except)[19 : 17 := (instr[7 : 5] : word 3)]
+                               except in
+                let except = with_syndrome (syndrome except)[16 : 14 := (instr[18 : 16] : word 3)]
+                               except in
+                let except = with_syndrome (syndrome except)[13 : 10 := (instr[15 : 12] : word 4)]
+                               except in
+                let except = with_syndrome (syndrome except)[9 : 5 := (instr[4 : 0] : word 5)]
+                               except in
+                let except = with_syndrome (syndrome except)[4 : 1 := (instr[11 : 8] : word 4)]
+                               except in
+                with_syndrome
+                  (syndrome except)[0 := word_boolean (single_word_bit (instr[21 : 21] : word 1))]
+                  except)) |
+       25 ⇒ exception_syndrome ExceptionCauseSveAccessTrap |
+       29 ⇒ exception_syndrome ExceptionCauseSmeAccessTrap |
+       _ ⇒ unreachable ≫ pure except)
+
+#[allow(missing_documentation)]
+def system_access_trap : word 2 → ℤ → machine unit where
+  system_access_trap target_el ec =
+    (assert (have_el target_el && target_el ≠? el0) ≫
+     let process_state ← read_register pstate in
+     assert (unsigned (exception_level process_state) ≤? unsigned target_el) ≫
+     let preferred_exception_return ← (this_instruction_address : machine (word 64)) in
+     let vect_offset = unsigned (0x0 : word 4) in
+     let this_instruction ← this_instruction in
+     let except ← system_access_trap_syndrome this_instruction ec in
+     aarch64_take_exception target_el except preferred_exception_return (of_nat vect_offset))
+
+#[allow(missing_documentation)]
+def effective_mdselr_el1_bank : machine (word 2) where
+  effective_mdselr_el1_bank =
+    (let num_bp ← num_breakpoints_implemented in
+     let num_wp ← num_watchpoints_implemented in
+     if num_bp ≤? 16 && num_wp ≤? 16 then
+       pure 0b00
+     else
+       let condition ←
+         (if have_el el3 then
+            let mdcr ← read_register mdcr_el3 in pure (notb (mdcr_el3_ebwe mdcr))
+          else
+            pure False) in
+       if condition then
+         pure 0b00
+       else
+         let process_state ← read_register pstate in
+         let condition ←
+           (if exception_level process_state ≠? el3 then
+              let enabled ← el2_enabled in
+              if enabled then
+                let mdcr ← read_register mdcr_el2 in pure (notb (mdcr_el2_ebwe mdcr))
+              else
+                pure False
+            else
+              pure False) in
+         if condition then
+           pure 0b00
+         else
+           let process_state ← read_register pstate in
+           let condition ←
+             (if exception_level process_state == el1 then
+                let mdscr ← read_register mdscr_el1 in pure (notb (mdscr_el1_embwe mdscr))
+              else
+                pure False) in
+           if condition then
+             pure 0b00
+           else
+             let mdselr ← read_register mdselr_el1 in
+             let bank = mdselr_el1_bank mdselr in
+             if bank == 0b11 && num_bp ≤? 48 && num_wp ≤? 48 ||
+                  bank == 0b10 && num_bp ≤? 32 && num_wp ≤? 32 then
+               let (_, bank) ← (constrain_unpredictable_bits
+                                  UnpredictableReservedMdselr : machine (constraint × word 2)) in
+               pure bank
+             else
+               pure bank)
+
+#[allow(missing_documentation)]
+def set_cnthps_ctl_el2 : word 64 → machine unit where
+  set_cnthps_ctl_el2 value =
+    modify_register cnthps_ctl_el2
+      (λcnthps_ctl.
+         cnthps_ctl[1 : 0 := (slice 0 value : word 2)][63 : 3 := (slice 3 value : word 61)])
+
+#[allow(missing_documentation)]
+def set_cnthvs_ctl_el2 : word 64 → machine unit where
+  set_cnthvs_ctl_el2 value =
+    modify_register cnthvs_ctl_el2
+      (λcnthvs_ctl.
+         cnthvs_ctl[1 : 0 := (slice 0 value : word 2)][63 : 3 := (slice 3 value : word 61)])
+
+#[allow(missing_documentation)]
+def get_selected_spmaccessr_el1_field : machine (word 2) where
+  get_selected_spmaccessr_el1_field =
+    (let spmselr ← read_register spmselr_el0 in
+     let idx = unsigned (spmselr_el0_syspmusel spmselr) ⋅ 2 in
+     let spmaccessr ← read_register spmaccessr_el1 in pure (slice idx spmaccessr))
+
+#[allow(missing_documentation)]
+def set_cnthp_ctl_el2 : word 64 → machine unit where
+  set_cnthp_ctl_el2 value =
+    modify_register cnthp_ctl_el2
+      (λcnthp_ctl.
+         cnthp_ctl[1 : 0 := (slice 0 value : word 2)][63 : 3 := (slice 3 value : word 61)])
+
+#[allow(missing_documentation)]
+def get_selected_spmaccessr_el2_field : machine (word 2) where
+  get_selected_spmaccessr_el2_field =
+    (let spmselr ← read_register spmselr_el0 in
+     let idx = unsigned (spmselr_el0_syspmusel spmselr) ⋅ 2 in
+     let spmaccessr ← read_register spmaccessr_el2 in pure (slice idx spmaccessr))
+
+#[allow(missing_documentation)]
+def get_selected_spmaccessr_el3_field : machine (word 2) where
+  get_selected_spmaccessr_el3_field =
+    (let spmselr ← read_register spmselr_el0 in
+     let idx = unsigned (spmselr_el0_syspmusel spmselr) ⋅ 2 in
+     let spmaccessr ← read_register spmaccessr_el3 in pure (slice idx spmaccessr))
+
+#[allow(missing_documentation)]
+def set_cnthv_ctl_el2 : word 64 → machine unit where
+  set_cnthv_ctl_el2 value =
+    modify_register cnthv_ctl_el2
+      (λcnthv_ctl.
+         cnthv_ctl[1 : 0 := (slice 0 value : word 2)][63 : 3 := (slice 3 value : word 61)])
+
+#[allow(missing_documentation)]
+def cntvoff_read : machine (word 64) where
+  cntvoff_read =
+    (let r ← read_register cntvoff in
+     let cntvoff ← read_register cntvoff_el2 in pure r[63 : 0 := (slice 0 cntvoff : word 64)])
+
+#[allow(missing_documentation)]
+def get_cnthps_ctl_el2 : word 64 → word 64 where
+  get_cnthps_ctl_el2 value = value AND NOT 0xFFFFFFFFFFFFFFF8
+
+#[allow(missing_documentation)]
+def get_cnthvs_ctl_el2 : word 64 → word 64 where
+  get_cnthvs_ctl_el2 value = value AND NOT 0xFFFFFFFFFFFFFFF8
+
+#[allow(missing_documentation)]
+def get_cnthp_ctl_el2 : word 64 → word 64 where
+  get_cnthp_ctl_el2 value = value AND NOT 0xFFFFFFFFFFFFFFF8
+
+#[allow(missing_documentation)]
+def get_vpidr_el2 : word 64 → word 64 where
+  get_vpidr_el2 value = value AND NOT 0xFFFFFFFF00000000
+
+#[allow(missing_documentation)]
+def get_vmpidr_el2 : word 64 → word 64 where
+  get_vmpidr_el2 value = (value AND NOT 0xFFFFFF003E000000) OR resize (0x80000000 : word 32)
+
+#[allow(missing_documentation)]
+def get_cnthv_ctl_el2 : word 64 → word 64 where
+  get_cnthv_ctl_el2 value = value AND NOT 0xFFFFFFFFFFFFFFF8
+
+#[allow(missing_documentation)]
+def get_vdisr_el2 : word 64 → word 64 where
+  get_vdisr_el2 value = value AND NOT 0xFFFFFFFF7E000000
+
+#[allow(missing_documentation)]
+def constrain_unpredictable_procedure : unpredictable → unit where
+  constrain_unpredictable_procedure which = ()
+
+#[allow(missing_documentation)]
+def unallocated_sys_reg_access :
+    word 2 → word 3 → word 4 → word 3 → word 4 → bool → ℤ → machine unit where
+  unallocated_sys_reg_access op0 op1 crn op2 crm read t =
+    function_body
+      (let rcs_el0_trap ← lift_exceptions (unknown : machine bool) in
+       let condition ← lift_exceptions
+                         (let process_state ← read_register pstate in
+                          if exception_level process_state == el1 && read then
+                            let enabled ← el2_enabled in
+                            if enabled then
+                              let hcr ← read_register hcr_el2 in pure (hcr_el2_tid3 hcr)
+                            else
+                              pure False
+                          else
+                            pure False) in
+       let tid3_trap ← lift_exceptions
+                         (if condition then
+                            let ext ← have_fgt_ext in
+                            if ext then
+                              pure True
+                            else
+                              impdef_boolean "Unallocated encodings trapped by HCR_EL2.TID3"
+                          else
+                            pure False) in
+       let condition ← lift_exceptions
+                         (let process_state ← read_register pstate in
+                          if exception_level process_state == el1 then
+                            pure True
+                          else
+                            let process_state ← read_register pstate in
+                            if exception_level process_state == el2 then
+                              pure True
+                            else
+                              let process_state ← read_register pstate in
+                              pure (exception_level process_state == el3)) in
+       when (condition && read && op0 == 0b11 && op1 == 0b000 && crn == 0b0000)
+         (if crm == 0b0010 && op2 == 0b111 then
+            if tid3_trap then
+              lift_exceptions (system_access_trap el2 (of_nat (unsigned (0x18 : word 8))))
+            else
+              lift_exceptions (write_x t (zeros : word 64)) ≫ return_early ()
+          else if crm == 0b0011 &&
+                    (op2 == 0b011 || op2 == 0b101 || op2 == 0b110 || op2 == 0b111) then
+            if tid3_trap then
+              lift_exceptions (system_access_trap el2 (of_nat (unsigned (0x18 : word 8))))
+            else
+              lift_exceptions (write_x t (zeros : word 64)) ≫ return_early ()
+          else if crm == 0b0100 &&
+                    (op2 == 0b010 ||
+                       op2 == 0b011 ||
+                       op2 == 0b101 ||
+                       op2 == 0b110 ||
+                       op2 == 0b111) then
+            if tid3_trap then
+              lift_exceptions (system_access_trap el2 (of_nat (unsigned (0x18 : word 8))))
+            else
+              lift_exceptions (write_x t (zeros : word 64)) ≫ return_early ()
+          else if crm == 0b0101 &&
+                    (op2 == 0b010 || op2 == 0b011 || op2 == 0b110 || op2 == 0b111) then
+            if tid3_trap then
+              lift_exceptions (system_access_trap el2 (of_nat (unsigned (0x18 : word 8))))
+            else
+              lift_exceptions (write_x t (zeros : word 64)) ≫ return_early ()
+          else if crm == 0b0110 &&
+                    (op2 == 0b010 ||
+                       op2 == 0b011 ||
+                       op2 == 0b100 ||
+                       op2 == 0b101 ||
+                       op2 == 0b110 ||
+                       op2 == 0b111) then
+            if tid3_trap then
+              lift_exceptions (system_access_trap el2 (of_nat (unsigned (0x18 : word 8))))
+            else
+              lift_exceptions (write_x t (zeros : word 64)) ≫ return_early ()
+          else
+            when
+              (crm == 0b0111 &&
+                 (op2 == 0b011 || op2 == 0b100 || op2 == 0b101 || op2 == 0b110 || op2 == 0b111))
+              (if tid3_trap then
+                 lift_exceptions (system_access_trap el2 (of_nat (unsigned (0x18 : word 8))))
+               else
+                 lift_exceptions (write_x t (zeros : word 64)) ≫ return_early ())) ≫
+       lift_exceptions
+         (let in_feature_space = op0 == 0b11 &&
+                                   (if (op1[2 : 1] : word 2) == 0b00 then True else op1 == 0b011) &&
+                                   crn == 0b0000 &&
+                                   notb crm[3] in
+          let ec_val = of_nat (unsigned (0x0 : word 4)) in
+          let ext ← have_ids_ext in
+          let ec_val = (if ext then of_nat (unsigned (0x18 : word 8)) else ec_val) in
+          when (in_feature_space && read)
+            (let process_state ← read_register pstate in
+             if exception_level process_state == el0 then
+               let enabled ← el2_enabled in
+               let condition ←
+                 (if enabled then
+                    let aarch32 ← el_using_aarch32 el2 in
+                    if notb aarch32 then
+                      let hcr ← read_register hcr_el2 in pure (hcr_el2_tge hcr)
+                    else
+                      pure False
+                  else
+                    pure False) in
+               if condition then system_access_trap el2 ec_val else system_access_trap el1 ec_val
+             else
+               let process_state ← read_register pstate in
+               if exception_level process_state == el1 then
+                 let enabled ← el2_enabled in
+                 let condition ←
+                   (if enabled then
+                      let aarch32 ← el_using_aarch32 el2 in
+                      if notb aarch32 then
+                        let hcr ← read_register hcr_el2 in pure (hcr_el2_tid3 hcr)
+                      else
+                        pure False
+                    else
+                      pure False) in
+                 if condition then system_access_trap el2 ec_val else system_access_trap el1 ec_val
+               else
+                 let process_state ← read_register pstate in
+                 if exception_level process_state == el2 then
+                   system_access_trap el2 ec_val
+                 else
+                   let process_state ← read_register pstate in
+                   when (exception_level process_state == el3) (system_access_trap el3 ec_val)) ≫
+          let tidcp1 ← have_feat_tidcp1 in
+          when tidcp1
+            (let process_state ← read_register pstate in
+             when (exception_level process_state == el0 && crn[3] && (crn[1 : 0] : word 2) == 0b11)
+               (let in_host ← is_in_host in
+                when (notb in_host)
+                  (let sctlr ← read_register sctlr_el1 in
+                   when (sctlr_el1_tidcp sctlr)
+                     (let enabled ← el2_enabled in
+                      let condition ←
+                        (if enabled then
+                           let hcr ← read_register hcr_el2 in pure (hcr_el2_tge hcr)
+                         else
+                           pure False) in
+                      if condition then
+                        system_access_trap el2 (of_nat (unsigned (0x18 : word 8)))
+                      else
+                        system_access_trap el1 (of_nat (unsigned (0x18 : word 8))))) ≫
+                let in_host ← is_in_host in
+                when in_host
+                  (let sctlr ← read_register sctlr_el2 in
+                   when (sctlr_el2_tidcp sctlr)
+                     (system_access_trap el2 (of_nat (unsigned (0x18 : word 8))))))) ≫
+          let condition ←
+            (let process_state ← read_register pstate in
+             if exception_level process_state == el0 then
+               pure True
+             else
+               let process_state ← read_register pstate in
+               pure (exception_level process_state == el1)) in
+          when condition
+            (let enabled ← el2_enabled in
+             when enabled
+               (let hcr ← read_register hcr_el2 in
+                when
+                  (hcr_el2_tidcp hcr &&
+                     (op0 == 0b01 || op0 == 0b11) &&
+                     (crn == 0b1011 || crn == 0b1111))
+                  (let rcs_el0_trap ← impdef_boolean "Reserved Control Space EL0 Trapped" in
+                   let condition ←
+                     (let process_state ← read_register pstate in
+                      if exception_level process_state == el1 then
+                        pure True
+                      else
+                        pure rcs_el0_trap) in
+                   when condition (system_access_trap el2 (of_nat (unsigned (0x18 : word 8))))))) ≫
+          when
+            (((slice 0 op0 : word 2) == 0b01 || (slice 0 op0 : word 2) == 0b11) &&
+               ((slice 0 crn : word 4) == 0b1011 || (slice 0 crn : word 4) == 0b1111))
+            (throw (ErrorImplementationDefined "")) ≫
+          throw ErrorUndefined))

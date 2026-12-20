@@ -1,0 +1,232 @@
+/// Internalising the nodes of an SMT problem: giving them to the E-graph,
+/// to the propositional search and to the theory solvers.
+///
+/// A node is internalised after its arguments ([`internalise`]). A formula
+/// that the search alone decides, a constant, a connective or a Boolean
+/// conditional, only receives its variable; its clauses come from the
+/// definitional encoding (`Logic.SMT.Preprocess.Tseitin`). Every other node
+/// takes part in the E-graph, with its generation, and is registered with
+/// the families that reason about it ([`register_node`]); a Boolean one,
+/// an atom, also receives its variable, which the search is asked to
+/// report, and the E-graph is asked to report its truth value. A formula
+/// standing as an argument of such a node is promoted to an atom too
+/// ([`promote`]), so that its truth value places it in the class of
+/// $\top$ or $\bot$ and congruence sees it.
+///
+/// Registration follows the families of sorts and operators. A node whose
+/// operator a theory owns is registered with that theory's family, and an
+/// equation with the family of its arguments' sort. Each argument of a
+/// sort that a theory owns is registered with that theory's family; when
+/// that family is not the node's, the argument is an interface term, as
+/// is every term registered with two families ([`share`]). Registering a
+/// term attaches it to its class's slot for the family, then tells the
+/// theory solver; an interface term is reported to every family it is
+/// registered with, once each. The core is not a theory solver: the
+/// E-graph decides it.
+theory Logic.SMT.Core.Internalise where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Division
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Propagator
+open import Logic.SMT.Core.State
+open import Logic.SMT.Core.Theory
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Insert
+open import Logic.SMT.EGraph.Query
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Classification.
+section Classification
+
+/// Whether the Boolean nodes of an operator are decided by the search
+/// alone: the constants, the connectives and conditionals. A proxy names a
+/// formula standing inside a term, so the E-graph takes part in it.
+fun structural : operator → bool where
+  structural Truth = True |
+  structural Falsity = True |
+  structural IfThenElse = True |
+  structural o = connective o
+
+/// Whether the node `t` is a formula that the search alone decides.
+def propositional : table → ℕ → bool where
+  propositional terms t = (sort_of terms t == Boolean && structural (operator_of terms t))
+
+/// The family that registers the node `t`: the family of its arguments'
+/// sort for an equation, and the owner of its operator otherwise.
+def node_family : table → ℕ → family where
+  node_family terms t =
+    (case operator_of terms t of
+       Equal ⇒ (case arguments_of terms t of a # _ ⇒ sort_family (sort_of terms a) | [] ⇒ Core)
+     | _ ⇒ owner (operator_of terms t))
+
+/// Notification.
+section Notification
+
+/// Attach the node `t` to its class's slot for the family `f`, then tell
+/// the solver that `t` is registered with `f`.
+fun notify_register : solver θ → engine θ → family → ℕ → engine θ where
+  notify_register s (Engine work graph theories records queues view) f t =
+    (let graph' = attach graph f t in
+     let (theories', work') = register s theories graph' f t work in
+     Engine work' graph' theories' records queues view)
+
+/// Tell the solver that the interface term `t` is registered with `f`.
+fun notify_shared : solver θ → engine θ → family → ℕ → engine θ where
+  notify_shared s (Engine work graph theories records queues view) f t =
+    (let (theories', work') = shared s theories graph f t work in
+     Engine work' graph theories' records queues view)
+
+/// Tell the solver of each family with which the interface term `t` is
+/// registered, from the family with index `i`, `remaining` of them.
+fun notify_shared_from : solver θ → engine θ → ℕ → ℕ → ℕ → engine θ where
+  notify_shared_from _ e _ _ Zero = e |
+  notify_shared_from s e t i (Suc remaining) =
+    (let f = family_at i in
+     let e' = (if registered_with e f t then notify_shared s e f t else e) in
+     notify_shared_from s e' t (Suc i) remaining)
+
+/// Make the node `t` an interface term, telling every family it is
+/// registered with; an interface term changes nothing.
+def share : solver θ → engine θ → ℕ → engine θ where
+  share s e t =
+    (if is_interface e t then e
+     else notify_shared_from s (mark_interface e t) t Zero family_count)
+
+/// Whether the node `t` is registered with a family other than `f`, among
+/// the families from the index `i`, `remaining` of them.
+fun registered_elsewhere : engine θ → family → ℕ → ℕ → ℕ → bool where
+  registered_elsewhere _ _ _ _ Zero = False |
+  registered_elsewhere e f t i (Suc remaining) =
+    (let g = family_at i in
+     (notb (g == f) && registered_with e g t) || registered_elsewhere e f t (Suc i) remaining)
+
+/// Registration.
+section Registration
+
+/// Register the node `t` with the family `f`, once: attach and announce
+/// it, and make it an interface term when it is registered with another
+/// family too. An interface term newly registered is reported to `f`.
+def register_term : solver θ → engine θ → family → ℕ → engine θ where
+  register_term s e f t =
+    (if registered_with e f t then e
+     else
+       (let was = is_interface e t in
+        let e1 = notify_register s (register_with e f t) f t in
+        if was then notify_shared s e1 f t
+        else if registered_elsewhere e1 f t Zero family_count then share s e1 t
+        else e1))
+
+/// Register the arguments, each with the family of its sort, of a node of
+/// the family `f`: an argument of a sort that a theory owns is registered
+/// with that theory's family, and is an interface term when that family
+/// is not `f`.
+fun register_arguments : solver θ → engine θ → family → list (ℕ × family) → engine θ where
+  register_arguments _ e _ [] = e |
+  register_arguments s e f ((a, g) # rest) =
+    (let e1 = (if g == Core then e else register_term s e g a) in
+     let e2 = (if g == Core || g == f then e1 else share s e1 a) in
+     register_arguments s e2 f rest)
+
+/// Register the node `t` and its arguments with the families that reason
+/// about them.
+def register_node : solver θ → engine θ → ℕ → engine θ where
+  register_node s e t =
+    (let current = terms (work e) in
+     let f = node_family current t in
+     let xs = [(a, sort_family (sort_of current a)) | a ← arguments_of current t] in
+     let e1 = (if f == Core then e else register_term s e f t) in
+     register_arguments s e1 f xs)
+
+/// Internalisation.
+section Internalisation
+
+/// Make the node `t`, whose arguments are internalised, take part in the
+/// E-graph, with the workspace's current generation.
+fun enter_graph : engine θ → ℕ → engine θ where
+  enter_graph (Engine work graph theories records queues view) t =
+    (let n = generation work in
+     let graph' = stamp (activate graph (terms work) t) t n in
+     Engine work graph' theories records queues view)
+
+/// Give the Boolean node `t` its variable. An atom's variable is reported
+/// to the core by the search, and the E-graph reports the atom's truth
+/// value when its class reaches $\top$ or $\bot$.
+fun enter_search : engine θ → ℕ → bool → engine θ where
+  enter_search (Engine work graph theories records queues view) t atomic =
+    (let (work', v) = atom work t in
+     if atomic then
+       send (Engine work' (observe graph t) theories records queues view) (Propagator.Observe v)
+     else
+       Engine work' graph theories records queues view)
+
+/// Make the formula `a`, an argument of a node that the E-graph takes
+/// part in, an atom of the E-graph as well: it enters the E-graph, its
+/// truth value is reported, and the search reports its variable. A formula
+/// already in the E-graph changes nothing.
+def promote : engine θ → ℕ → engine θ where
+  promote e a = (if flag (active (graph e)) a then e else enter_search (enter_graph e a) a True)
+
+/// Internalise the node `t`, whose arguments are internalised.
+def internalise_node : solver θ → engine θ → ℕ → engine θ where
+  internalise_node s e t =
+    (let current = terms (work e) in
+     let boolean = (sort_of current t == Boolean) in
+     let alone = propositional current t in
+     let formulas = filter (λa. propositional current a) (arguments_of current t) in
+     let e1 =
+       (if alone then e else register_node s (enter_graph (foldl promote e formulas) t) t) in
+     let e2 = (if boolean then enter_search e1 t (notb alone) else e1) in
+     mark_internalised e2 t)
+
+/// Push a visit entry for each of the nodes `ts` onto the stack, the last
+/// on top.
+def push_visits : list ℕ → list ℕ → list ℕ where
+  push_visits stack ts = foldl (λrest t. (2 ⋅ t) # rest) stack ts
+
+/// Internalise the nodes on the stack and their arguments, arguments first,
+/// listing each node internalised before `done`. The entry `2 t` asks to
+/// visit the node `t`, and `2 t + 1` to internalise it once its arguments
+/// are. An entry for a node already internalised is dropped without
+/// spending a step; every other entry spends one of the `remaining` steps.
+fun internalise_from : solver θ → engine θ → list ℕ → ℕ → list ℕ → engine θ × list ℕ where
+  internalise_from _ e [] _ done = (e, done) |
+  internalise_from _ e (_ # _) Zero done = (e, done) |
+  internalise_from s e (code # rest) (Suc remaining) done =
+    (let t = code div 2 in
+     if is_internalised e t then internalise_from s e rest (Suc remaining) done
+     else if code mod 2 == 1 then
+       internalise_from s (internalise_node s e t) rest remaining (t # done)
+     else
+       (let stack = push_visits ((2 ⋅ t + 1) # rest) (arguments_of (terms (work e)) t) in
+        internalise_from s e stack remaining done))
+
+/// Internalise the nodes `ts` of the table and every node they contain,
+/// with the list of the nodes internalised, the last first. Each node is
+/// internalised once, after its arguments.
+///
+/// Two steps for each node of the table suffice ([`internalise_from`]):
+/// one for a node's first visit and one for its internalisation. The first
+/// visit pushes the node's internalisation entry above every entry already
+/// on the stack, any other visit entry for the node among them, and every
+/// entry pushed above it before it is popped is for a node that the node
+/// contains, which precedes it in the table. So every other visit entry for
+/// the node is popped after the node is internalised, and is free. A listed
+/// node already internalised is free too, and every other one is a node of
+/// the table, so the list needs no steps of its own; the nodes that
+/// theories intern meanwhile are never visited.
+def internalise_listed : solver θ → engine θ → list ℕ → engine θ × list ℕ where
+  internalise_listed s e ts =
+    internalise_from s e (push_visits [] ts) (2 ⋅ size (terms (work e))) []
+
+/// Internalise the nodes `ts` and every node they contain.
+def internalise : solver θ → engine θ → list ℕ → engine θ where
+  internalise s e ts = (let (e', done) = internalise_listed s e ts in e')

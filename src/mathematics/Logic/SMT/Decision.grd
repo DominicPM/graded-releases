@@ -1,0 +1,336 @@
+/// Certified answers for formulas over a background theory.
+///
+/// [`solve_formula`] calls [`Logic.SMT.Search.search_modulo`] on the numbered
+/// Tseitin encoding of a formula (`Logic.SMT.Abstraction` and
+/// `Logic.SMT.Renumbering`). For each Boolean model, [`theory_literals`]
+/// discards the auxiliary variables and recovers the theory atoms.
+/// The solver numbers the atoms of each conflict clause before giving
+/// it to CDCL. The [validator][`validate_numbered`] translates the clause
+/// back before checking its certificate.
+///
+/// A checked LRAT refutation excludes every model of the formula
+/// ([`solve_formula_unsat`]). The solver accepts a model only if it passes
+/// admission and its literal tests [certify][`certifies`] the formula
+/// itself ([`solve_formula_sat`]).
+theory Logic.SMT.Decision where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Find
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+open import Data.Sum.Basic
+open import Data.Sum.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Verdict as Verdict
+open import Logic.Propositional.SAT.Certify as Certify
+open import Logic.Propositional.SAT.Problem
+open import Logic.SMT.Abstraction
+open import Logic.SMT.Combination
+open import Logic.SMT.Renumbering
+open import Logic.SMT.Search
+open import Logic.SMT.Semantics
+open import Logic.SMT.Syntax
+open import Logic.SMT.Theory as Theory
+
+section Translating literals
+
+/// The theory atom a recovered variable is, if it is one.
+fun theory_atom : maybe (α + β) → maybe α where
+  theory_atom (Just (Inl a)) = Just a |
+  theory_atom (Just (Inr b)) = Nothing |
+  theory_atom Nothing = Nothing
+
+/// The theory atom a number names among the variables of a normal form,
+/// if it names one.
+def atom_of : (eq α, eq β) ⇒ cnf (α + β) → ℕ → maybe α where
+  atom_of clauses n = theory_atom (recover clauses n)
+
+/// The number of a theory atom among the variables of a normal form.
+def atom_number : (eq α, eq β) ⇒ cnf (α + β) → α → ℕ where
+  atom_number clauses a = position (variables clauses) (Inl a)
+
+/// The literal with the polarity of `l` over a given atom.
+def retarget : literal ℕ → α → literal α where
+  retarget l a = rename_literal (constant a) l
+
+/// The literals of an assignment over theory atoms, translated to the
+/// atoms; literals of definitional variables are dropped.
+fun theory_literals : (ℕ → maybe α) → list (literal ℕ) → list (literal α) where
+  theory_literals atom [] = [] |
+  theory_literals atom (l # ls) =
+    let rest = theory_literals atom ls in
+     default rest (Maybe.map (λa. retarget l a # rest) (atom (literal_index l)))
+
+/// A literal translated to the theory atom that its variable names, if it
+/// names one; a clause translates literal by literal, by
+/// `traverse (theory_literal atom)`.
+def theory_literal : (ℕ → maybe α) → literal ℕ → maybe (literal α) where
+  theory_literal atom l = Maybe.map (retarget l) (atom (literal_index l))
+
+section The numbered theory solver
+
+/// A theory solver's verdict with the atoms of its conflict clause
+/// numbered.
+fun number_verdict : (α → ℕ) → verdict ν α γ → verdict ν ℕ γ where
+  number_verdict number_atom (Consistent m) = Consistent m |
+  number_verdict number_atom (Conflict c certificate) =
+    Conflict (List.map (rename_literal number_atom) c) certificate |
+  number_verdict number_atom Verdict.Unknown = Verdict.Unknown
+
+/// The theory solver consulted on an assignment to the numbered variables
+/// of a normal form, through the assignment's theory literals.
+def decide_numbered : (eq α, eq β) ⇒ cnf (α + β) → (list (literal α) → verdict ν α γ) → list (literal ℕ) → verdict ν ℕ γ where
+  decide_numbered clauses decide assignment =
+    number_verdict (atom_number clauses) (decide (theory_literals (atom_of clauses) assignment))
+
+/// Validate a translated clause; a clause that does not translate is
+/// rejected.
+fun validate_translated : (clause α → γ → bool) → maybe (clause α) → γ → bool where
+  validate_translated validate (Just c) certificate = validate c certificate |
+  validate_translated validate Nothing certificate = False
+
+/// The theory's validator on clauses over the numbered variables of a
+/// normal form: a clause is accepted when every literal names a theory
+/// atom and the translated clause is accepted.
+def validate_numbered : (eq α, eq β) ⇒ cnf (α + β) → (clause α → γ → bool) → clause ℕ → γ → bool where
+  validate_numbered clauses validate c certificate =
+    validate_translated validate (traverse (theory_literal (atom_of clauses)) c) certificate
+
+section Certified models
+
+/// Whether the model tests certify a formula true, for polarity `True`,
+/// or false, for polarity `False`. An atom is certified by testing its
+/// positive or negative literal, and the connectives combine certificates
+/// of their operands; a formula with an untested atom may be certified
+/// neither way.
+fun certifies : (ν → literal α → bool) → ν → bool → formula α → bool where
+  certifies test m True (Atom a) = test m (Positive a) |
+  certifies test m False (Atom a) = test m (Negative a) |
+  certifies test m polarity Truth = polarity |
+  certifies test m polarity Falsity = notb polarity |
+  certifies test m polarity (Not q) = certifies test m (notb polarity) q |
+  certifies test m True (And q r) = certifies test m True q && certifies test m True r |
+  certifies test m False (And q r) = certifies test m False q || certifies test m False r |
+  certifies test m True (Or q r) = certifies test m True q || certifies test m True r |
+  certifies test m False (Or q r) = certifies test m False q && certifies test m False r |
+  certifies test m True (Implies q r) = certifies test m False q || certifies test m True r |
+  certifies test m False (Implies q r) = certifies test m True q && certifies test m False r |
+  certifies test m True (Iff q r) =
+    certifies test m True q && certifies test m True r || certifies test m False q && certifies test m False r |
+  certifies test m False (Iff q r) =
+    certifies test m True q && certifies test m False r || certifies test m False q && certifies test m True r
+
+section Solving formulas
+
+/// The propositional problem of a formula: its numbered encoding.
+def formula_problem : eq α ⇒ formula α → problem where
+  formula_problem p =
+    let clauses = encode p in mk_problem (length (variables clauses)) (number clauses)
+
+/// Keep an answer only when it checks: a refutation when the LRAT checker
+/// accepts it with the validator on numbered clauses, a model when `admit`
+/// accepts it and the model tests certify the formula true.
+fun certify_formula : eq α ⇒ (clause α → γ → bool) → (ν → bool) → (ν → literal α → bool) → formula α → answer ν γ → answer ν γ where
+  certify_formula validate admit test p (Unsat steps)
+      when let problem = formula_problem p in
+           refutes_modulo (validate_numbered (encode p) validate) (variable_count problem) (clause_list problem) steps =
+    Unsat steps |
+  certify_formula validate admit test p (Sat m) when admit m && certifies test m True p = Sat m |
+  certify_formula validate admit test p result = Certify.Unknown
+
+/// Decide a formula modulo a theory with the theory solver `decide`, the
+/// lemma validator `validate` and the model tests `admit` and `test`,
+/// searching with the given fuel.
+def solve_formula : eq α ⇒ (list (literal α) → verdict ν α γ) → (clause α → γ → bool) → (ν → bool) → (ν → literal α → bool) → ℕ → formula α → answer ν γ where
+  solve_formula decide validate admit test fuel p =
+    certify_formula validate admit test p
+      (search_modulo (decide_numbered (encode p) decide) fuel (formula_problem p))
+
+section Soundness
+
+/// A recovered variable is a theory atom exactly when it is its left
+/// injection.
+lemma theory_atom_just:
+  shows theory_atom x = Just a ⇔ x = Just (Inl a)
+by (induct x rule: theory_atom.induct) auto
+
+/// A number naming a theory atom holds in the renumbered extended theory
+/// exactly when the atom holds in the theory.
+lemma holds_atom_of:
+    fixes α β : {eq}
+      and clauses : cnf (α + β)
+  assumes named: atom_of clauses n = Just a
+    shows holds (renumber clauses (extend theory_semantics)) (M, g) n ⇔ holds theory_semantics M a
+proof -
+  have recover clauses n = Just (Inl a)
+    using named
+    by (simp add: atom_of.def theory_atom_just)
+  then show ?thesis
+    by (simp add: renumber.def extend.def)
+qed
+
+/// The negations of a clause that translates to theory atoms hold in the
+/// renumbered extended theory exactly when the negations of the translated
+/// clause hold in the theory.
+lemma theory_clause_negations:
+    fixes α β : {eq}
+      and clauses : cnf (α + β)
+  assumes traverse (theory_literal (atom_of clauses)) c = Just translated
+    shows conjunction_holds (holds (renumber clauses (extend theory_semantics)) (M, g)) (List.map negate_literal c) ⇔
+      conjunction_holds (holds theory_semantics M) (List.map negate_literal translated)
+using assms
+proof (induct c arbitrary: translated)
+  case (Nil result)
+  then show ?case
+    by simp
+next
+  case (Cons l others result)
+  obtain a rest where named: atom_of clauses (literal_index l) = Just a
+                  and translated_rest: traverse (theory_literal (atom_of clauses)) others = Just rest
+                  and translated: result = retarget l a # rest
+    using Cons.prems
+    by (auto simp: theory_literal.def)
+  have holds (renumber clauses (extend theory_semantics)) (M, g) (literal_index l) ⇔ holds theory_semantics M a
+    using named
+    by (rule holds_atom_of)
+  moreover have conjunction_holds (holds (renumber clauses (extend theory_semantics)) (M, g)) (List.map negate_literal others) ⇔
+      conjunction_holds (holds theory_semantics M) (List.map negate_literal rest)
+    using Cons.IH translated_rest
+    by auto
+  ultimately show ?case
+    using translated
+    by (cases l) (simp add: retarget.def constant.def)
+qed
+
+/// The theory's validator, applied to translated clauses, is sound for
+/// the renumbered extended theory when it is sound for the theory.
+proposition validate_numbered_sound:
+    fixes α β : {eq}
+      and clauses : cnf (α + β)
+      and validate : clause α → γ → bool
+  assumes sound: sound_validator theory_semantics validate
+    shows sound_validator (renumber clauses (extend theory_semantics)) (validate_numbered clauses validate)
+proof -
+  {
+       fix c : clause ℕ
+       and certificate : γ
+    assume accepted: validate_numbered clauses validate c certificate = True
+    obtain translated where translation: traverse (theory_literal (atom_of clauses)) c = Just translated
+                        and valid: validate translated certificate = True
+      using accepted
+      by (cases (traverse (theory_literal (atom_of clauses)) c)) (auto simp: validate_numbered.def)
+    have lemma_translated: theory_lemma theory_semantics translated
+      using sound valid
+      by (auto simp: sound_validator.def)
+    have theory_lemma (renumber clauses (extend theory_semantics)) c
+    proof -
+      {
+        assume consistent (renumber clauses (extend theory_semantics)) (List.map negate_literal c)
+        then obtain M g where model: models theory_semantics M
+                          and negations: conjunction_holds (holds (renumber clauses (extend theory_semantics)) (M, g)) (List.map negate_literal c)
+          by (auto simp: consistent.def renumber.def extend.def)
+        have conjunction_holds (holds theory_semantics M) (List.map negate_literal translated)
+          using negations theory_clause_negations[OF translation]
+          by simp
+        then have consistent theory_semantics (List.map negate_literal translated)
+          using model
+          by (auto simp: consistent.def)
+        then have ⊥
+          using lemma_translated
+          by (simp add: theory_lemma.def)
+      }
+      then show ?thesis
+        by (auto simp: theory_lemma.def)
+    qed
+  }
+  then show ?thesis
+    by (auto simp: sound_validator.def)
+qed
+
+/// A refutation that survives certification is accepted by the LRAT
+/// checker with the numbered validator.
+lemma certify_formula_unsat:
+    fixes α : {eq}
+      and p : formula α
+  assumes certify_formula validate admit test p result = Unsat steps
+    shows refutes_modulo (validate_numbered (encode p) validate) (variable_count (formula_problem p))
+      (clause_list (formula_problem p)) steps = True
+using assms
+by (induct validate admit test p result rule: certify_formula.induct) auto
+
+/// A model that survives certification is admitted and certifies the
+/// formula true.
+lemma certify_formula_sat:
+    fixes α : {eq}
+      and p : formula α
+  assumes certify_formula validate admit test p result = Sat m
+    shows (admit m && certifies test m True p) = True
+using assms
+by (induct validate admit test p result rule: certify_formula.induct) auto
+
+/// A refutation returned by the formula solver shows the formula
+/// unsatisfiable modulo the theory, when the lemma validator is sound.
+theorem solve_formula_unsat:
+    fixes α : {eq}
+      and p : formula α
+  assumes sound: sound_validator theory_semantics validate
+      and solved: solve_formula decide validate admit test fuel p = Unsat steps
+    shows ¬satisfiable_modulo theory_semantics p
+proof -
+  let ?validate = validate_numbered (encode p) validate
+  have accepted: refutes_modulo ?validate (length (variables (encode p))) (number (encode p)) steps = True
+    using solved
+    by (auto simp: solve_formula.def formula_problem.def dest: certify_formula_unsat)
+  have sound_validator (renumber (encode p) (extend theory_semantics)) ?validate
+    using sound
+    by (rule validate_numbered_sound)
+  then show ?thesis
+    using accepted
+    by (rule refutes_formula_sound)
+qed
+
+/// Under sound model tests, a formula certified true holds in the
+/// embedded model, and one certified false fails there.
+lemma certifies_sound:
+  assumes sound: sound_model_test theory_semantics embed admit test
+    shows (certifies test m True q = True ⇒ embed m ⊨[theory_semantics] q) ∧
+      (certifies test m False q = True ⇒ ¬embed m ⊨[theory_semantics] q)
+proof -
+  have literals: ∀l. test m l = True ⇒ literal_holds (holds theory_semantics (embed m)) l
+    using sound
+    by (simp add: sound_model_test.def)
+  have positive: holds theory_semantics (embed m) a if test m (Positive a) = True for a
+    using literals that
+    by force
+  have negative: ¬holds theory_semantics (embed m) a if test m (Negative a) = True for a
+    using literals that
+    by force
+  show ?thesis
+    by (induct q) (auto simp: satisfies_formula.def positive negative)
+qed
+
+/// A model returned by the formula solver embeds, under sound model tests,
+/// as a model of the theory satisfying the formula.
+theorem solve_formula_sat:
+    fixes α : {eq}
+      and p : formula α
+  assumes sound: sound_model_test theory_semantics embed admit test
+      and solved: solve_formula decide validate admit test fuel p = Sat m
+    shows models theory_semantics (embed m) ∧ embed m ⊨[theory_semantics] p
+proof -
+  have checked: (admit m && certifies test m True p) = True
+    using solved
+    by (auto simp: solve_formula.def dest: certify_formula_sat)
+  have models theory_semantics (embed m)
+    using sound checked
+    by (auto simp: sound_model_test.def)
+  moreover have embed m ⊨[theory_semantics] p
+    using certifies_sound[OF sound] checked
+    by auto
+  ultimately show ?thesis
+    by simp
+qed

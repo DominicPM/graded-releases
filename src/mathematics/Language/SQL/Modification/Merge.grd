@@ -1,0 +1,161 @@
+/// The row-level semantics of `MERGE`: the target rows a source matches,
+/// the action on each, and the source rows that match none.
+///
+/// The statement `MERGE INTO t USING q ON c WHEN MATCHED THEN … WHEN NOT
+/// MATCHED THEN INSERT VALUES (e₁, …, eₙ)` is a constructor of the
+/// statements of [`theory@Language.SQL.Modification.Basic`]; this theory
+/// gives the new rows of its target table. Each row `r` of the target is
+/// compared with each row `s` of the source: the condition `c` is evaluated
+/// on the concatenation `r ++ s`, so the target's columns come first, and a
+/// source row matches `r` when the condition is true ([`matching_rows`]).
+/// Each target row is then treated by its number of matches
+/// ([`merged_target`]):
+///
+/// - with no match, the row is kept;
+/// - with exactly one, the [`matched_action`] applies: an `UPDATE SET`
+///   whose expressions read the concatenation, setting columns of the
+///   target row ([`act`]), a `DELETE`, or nothing when the statement has no
+///   `WHEN MATCHED` clause;
+/// - with two or more, the failure `Cardinality`, as ISO SQL requires when a
+///   target row would be changed by several source rows
+///   ([`merged_target_several`]).
+///
+/// The source rows equal to no matched source row are the unmatched ones,
+/// and when the statement has a `WHEN NOT MATCHED` clause each gives the
+/// row of its expressions, which read the source row alone
+/// ([`inserted_rows`]); a source row whose key is NULL matches nothing and
+/// is inserted. [`merged_rows`] collects the new rows of the target table.
+///
+/// Every target row is compared with the source in any order. Whether a
+/// source row is unmatched is decided by row equality with the matched
+/// ones, which agrees with matching row by row when the condition has a
+/// single value on each pair of rows ([`matching_rows_pure`]).
+/// Conditional `WHEN MATCHED AND …` clauses, several clauses of each kind,
+/// `WHEN NOT MATCHED BY SOURCE` and `INSERT` with a column list are not
+/// modelled. Agreement with any database engine or with the ISO standard
+/// is not claimed. Everything holds at grade `I`.
+theory Language.SQL.Modification.Merge where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.List.Prefix
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+import Data.Multiset.Bind as Bind
+open import Data.Multiset.Count
+open import Data.Multiset.Map as MultisetMap
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Modification.Assignment
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// The actions of `MERGE` on matched target rows.
+section Actions
+
+/// What a `MERGE` does with a target row matched by exactly one source row,
+/// its expressions having subqueries of type `σ`.
+data matched_action σ
+  /// `WHEN MATCHED THEN UPDATE SET …`: the assignments, evaluated on the
+  /// target row followed by its matching source row, set columns of the
+  /// target row.
+  = UpdateMatched (list (assignment σ))
+  /// `WHEN MATCHED THEN DELETE`: the target row is removed.
+  | DeleteMatched
+  /// No `WHEN MATCHED` clause: the target row is kept.
+  | KeepMatched
+  deriving map
+
+/// The possible new rows of the target table.
+section Execution
+
+/// The rows the matched action makes of the target row `r` matched by the
+/// concatenation `m` of `r` and its source row.
+fun act : dialect → matched_action meaning → row → row → possible failure (multiset row) where
+  act dialect (UpdateMatched assignments) r m = map_result (λvs. {#assign r vs#}) (assignment_values dialect m assignments) |
+  act dialect DeleteMatched r m = pure Multiset.empty |
+  act dialect KeepMatched r m = pure {#r#}
+
+/// The rows a target row `r` contributes and the source rows that matched
+/// it, given the concatenations `N` of `r` with its matching source rows:
+/// `r` itself when there are none, the matched action and the one matching
+/// source row when there is one, and the failure `Cardinality` when there
+/// are several.
+def merged_target : dialect → matched_action meaning → row → multiset row →
+    possible failure (multiset row × multiset row) where
+  merged_target dialect action r N =
+    {o | (N = Multiset.empty ∧ o = Done ({#r#}, Multiset.empty)) ∨
+         (∃m. N = {#m#} ∧ o ∈ map_result (λX. (X, {#List.drop (List.length r) m#})) (act dialect action r m)) ∨
+         (Suc (Suc Zero) ≤ size N ∧ o = Fail Cardinality)}
+
+/// The rows the `WHEN NOT MATCHED` clause inserts for the unmatched source
+/// rows: none without the clause, and otherwise the row of its expressions
+/// on each, in any order.
+fun inserted_rows : dialect → maybe (list (scalar meaning)) → multiset row → possible failure (multiset row) where
+  inserted_rows dialect Nothing S = pure Multiset.empty |
+  inserted_rows dialect (Just es) S = each (λs. any_order (List.map (evaluate dialect empty_environment s) es)) S
+
+/// The new rows of the target table `T` merged with the source rows `S`:
+/// each target row's contribution, and the rows inserted for the source rows
+/// equal to no matched one.
+def merged_rows : dialect → scalar meaning → matched_action meaning → maybe (list (scalar meaning)) →
+    multiset row → multiset row → possible failure (multiset row) where
+  merged_rows dialect c action insertion T S =
+    Outcome.bind (each (λr. Outcome.bind (matching_rows dialect empty_environment c r S) (merged_target dialect action r)) T)
+      (λP. let matched = Bind.bind P snd in
+         map_result (Bind.bind P fst + ·)
+           (inserted_rows dialect insertion (Multiset.filter (λs. count s matched == Zero) S)))
+
+/// The contributions of target rows with no, one and several matches, and
+/// the matches of a determinate condition.
+section Laws
+
+/// A target row without matches is kept.
+lemma merged_target_unmatched [simp]:
+  shows merged_target dialect action r Multiset.empty = pure ({#r#}, Multiset.empty)
+proof -
+  have ∀o : outcome failure (multiset row × multiset row).
+      o ∈ merged_target dialect action r Multiset.empty ⇔ o = Done ({#r#}, Multiset.empty)
+    by (auto simp add: merged_target.def)
+  then show ?thesis
+    by auto
+qed
+
+/// A target row with one match is treated by the matched action.
+lemma merged_target_matched [simp]:
+  shows merged_target dialect action r {#m#} =
+    map_result (λX. (X, {#List.drop (List.length r) m#})) (act dialect action r m)
+proof -
+  have ∀o. o ∈ merged_target dialect action r {#m#} ⇔
+      o ∈ map_result (λX. (X, {#List.drop (List.length r) m#})) (act dialect action r m)
+    by (auto simp add: merged_target.def)
+  then show ?thesis
+    by auto
+qed
+
+/// A target row with several matches fails with `Cardinality`.
+lemma merged_target_several:
+  assumes several: Suc (Suc Zero) ≤ size N
+    shows merged_target dialect action r N = fail Cardinality
+proof -
+  have ∀o : outcome failure (multiset row × multiset row).
+      o ∈ merged_target dialect action r N ⇔ o = Fail Cardinality
+    using several
+    by (auto simp add: merged_target.def)
+  then show ?thesis
+    by auto
+qed

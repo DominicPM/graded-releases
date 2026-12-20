@@ -1,0 +1,361 @@
+/// Packed thirty-two-bit AES columns and parallel polynomial arithmetic.
+///
+/// The first row occupies the least significant byte. Packing reuses
+/// [`Cryptography.AES.BitEncoding.column_word`] and the library's
+/// [`Data.Word.Bytes.word_from_bytes`] codec; both directions retain all
+/// thirty-two bits. Exclusive disjunction agrees with bytewise column addition.
+///
+/// `packed_xtime` uses byte masks and shifts for four simultaneous polynomial
+/// doublings. XOR-linearity and the thirty-two single-bit basis inputs connect
+/// this expression to the actual byte operation. The forward MixColumns
+/// expression uses this parallel doubling and thirty-two-bit byte rotations;
+/// [`packed_mix_column_pack_column`] identifies its result with the FIPS matrix.
+theory Cryptography.AES.PackedColumn where
+
+open import Algebra.Monoid
+open import Algebra.Numeral
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Semiring
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bitwise
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Modulus
+open import Arithmetic.Natural.Subtraction
+open import Cryptography.AES.BitEncoding
+open import Cryptography.AES.Byte
+open import Cryptography.AES.Linearity
+open import Cryptography.AES.MixColumns
+open import Cryptography.AES.Specification
+open import Cryptography.AES.State
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.Nat.Equality
+open import Data.Sum.Basic
+open import Data.Word.Basis
+open import Data.Word.Bitwise
+open import Data.Word.Bytes
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Rotate
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+section Canonical column representation
+
+/// Convert the four actual column bytes to the canonical thirty-two-bit word.
+def pack_column : column → word 32 where
+  pack_column value = resize (column_word value)
+
+/// Recover all four bytes from a canonical word without padding or rejection.
+def unpack_column : word 32 → column where
+  unpack_column value = word_column (resize value)
+
+/// Packing and unpacking recover every column, including all-zero columns.
+lemma unpack_column_pack_column:
+  shows unpack_column (pack_column value) = value
+proof -
+  have width_equal: dimension_of (univ : set column_bits) ≤
+      dimension_of (univ : set 32)
+    by simp
+  show ?thesis
+    by (simp only: unpack_column.def pack_column.def resize_resize[OF width_equal]
+      word_column_column_word)
+qed
+
+/// Unpacking and packing retain every bit of a canonical word.
+lemma pack_column_unpack_column:
+  shows pack_column (unpack_column value) = value
+proof -
+  have width_equal: dimension_of (univ : set 32) ≤
+      dimension_of (univ : set column_bits)
+    by simp
+  show ?thesis
+    by (simp only: pack_column.def unpack_column.def column_word_word_column
+      resize_resize[OF width_equal])
+qed
+
+/// The canonical packed representation reuses the library byte codec.
+lemma pack_column_from_bytes:
+  shows pack_column value = word_from_bytes (column_bytes value)
+by (simp only: pack_column.def resize.def unsigned_column_word word_from_bytes.def)
+
+/// Serialising a packed column recovers its four FIPS bytes in row order.
+lemma word_bytes_pack_column:
+  shows word_bytes (pack_column value) = column_bytes value
+proof -
+  have exact_width: dimension_of (univ : set 32) = 8 ⋅ length (column_bytes value)
+    by (cases value; simp)
+  show ?thesis
+    by (simp only: pack_column_from_bytes;
+      rule word_bytes_word_from_bytes[OF exact_width])
+qed
+
+/// Packing is compatible with the bytewise exclusive disjunction of columns.
+lemma pack_column_xor:
+  shows pack_column (xor_column left right) = pack_column left XOR pack_column right
+by (cases left; cases right; simp only: pack_column.def xor_column.simps
+  column_word.simps concatenate_xor resize_xor)
+
+/// The packed zero column is the zero machine word.
+lemma pack_column_zero:
+  shows pack_column (Column 0 0 0 0) = 0
+using pack_column_xor[where left = (Column 0 0 0 0) and right = (Column 0 0 0 0)]
+by (simp only: xor_column.simps xor_self)
+
+/// Decoding zero gives four actual zero bytes.
+lemma unpack_column_zero:
+  shows unpack_column 0 = Column 0 0 0 0
+using unpack_column_pack_column[where value = (Column 0 0 0 0)]
+by (simp only: pack_column_zero)
+
+/// Unpacking preserves XOR through the existing bytewise column operation.
+lemma unpack_column_xor:
+  fixes left right : word 32
+  shows unpack_column (left XOR right) =
+    xor_column (unpack_column left) (unpack_column right)
+proof -
+  have unpack_column (left XOR right) =
+      unpack_column (pack_column (xor_column (unpack_column left) (unpack_column right)))
+    by (simp only: pack_column_xor pack_column_unpack_column)
+  also have ... = xor_column (unpack_column left) (unpack_column right)
+    by (rule unpack_column_pack_column)
+  finally show ?thesis
+    by (exact this)
+qed
+
+section Parallel polynomial doubling
+
+/// Double all four polynomial bytes in parallel, retaining each byte boundary.
+/// The masks are 0x7f7f7f7f and 0x01010101 in the usual hexadecimal notation.
+def packed_xtime : word 32 → word 32 where
+  packed_xtime value =
+    let high = 16843009 AND (value >> 7) in
+    ((2139062143 AND value) << 1) XOR high XOR (high << 1)
+      XOR (high << 3) XOR (high << 4)
+
+/// Each mask and shift is XOR-linear, so parallel doubling is XOR-linear.
+lemma packed_xtime_xor:
+  shows packed_xtime (left XOR right) = packed_xtime left XOR packed_xtime right
+by (intro; simp only: packed_xtime.def let_apply shift_left_xor shift_right_xor and_xor;
+  bitwise)
+
+/// Parallel doubling retains the all-zero packed column.
+lemma packed_xtime_zero:
+  shows packed_xtime 0 = 0
+using packed_xtime_xor[where left = 0 and right = 0]
+by (simp only: xor_self)
+
+/// Transforming each byte of a column preserves its bytewise XOR operation.
+lemma map_column_xtime_xor:
+  shows map_column xtime (xor_column left right) =
+    xor_column (map_column xtime left) (map_column xtime right)
+by (cases left; cases right; simp only: map_column.simps xor_column.simps xtime_xor)
+
+/// The bytewise specification induces an XOR-linear operation on packed words.
+lemma packed_byte_xtime_xor:
+  shows pack_column (map_column xtime (unpack_column (left XOR right))) =
+    pack_column (map_column xtime (unpack_column left)) XOR
+      pack_column (map_column xtime (unpack_column right))
+by (simp only: unpack_column_xor map_column_xtime_xor pack_column_xor)
+
+/// The packed specification retains the all-zero machine word.
+lemma packed_byte_xtime_zero:
+  shows pack_column (map_column xtime (unpack_column 0)) = 0
+by (simp only: unpack_column_zero map_column.simps xtime_zero pack_column_zero)
+
+/// The parallel expression is exactly bytewise polynomial doubling.
+lemma packed_xtime_correct:
+  fixes value : word 32
+  shows packed_xtime value = pack_column (map_column xtime (unpack_column value))
+proof -
+  let ?test = λindex : ℕ.
+    unsigned (packed_xtime (from_natural (2 ^ index))) ==
+      unsigned (pack_column (map_column xtime (unpack_column (from_natural (2 ^ index)))))
+  let ?indices_0 = ([0; 1; 2; 3; 4; 5; 6; 7] : list ℕ)
+  let ?indices_1 = ([8; 9; 10; 11; 12; 13; 14; 15] : list ℕ)
+  let ?indices_2 = ([16; 17; 18; 19; 20; 21; 22; 23] : list ℕ)
+  let ?indices_3 = ([24; 25; 26; 27; 28; 29; 30; 31] : list ℕ)
+  have certificate_0: allb ?test ?indices_0 = True
+   and certificate_1: allb ?test ?indices_1 = True
+   and certificate_2: allb ?test ?indices_2 = True
+   and certificate_3: allb ?test ?indices_3 = True
+    by (repeat split; simp only: allb_cons allb_nil unsigned_from_natural
+        packed_xtime.def pack_column.def unpack_column.def word_column.def
+        map_column.simps column_word.simps let_apply unsigned_resize unsigned_slice
+        unsigned_concatenate xtime.def unsigned_xor unsigned_and unsigned_shift_left
+        unsigned_shift_right unsigned_mul unsigned_zero unsigned_one unsigned_numeral
+        dimension_sum dimension_double dimension_unit;
+      repeat evaluate; simp only: equal_refl true_conjunction)
+  let ?indices = ?indices_0 ++ ?indices_1 ++ ?indices_2 ++ ?indices_3
+  have certificate: allb ?test ?indices = True
+    by (simp only: allb_append certificate_0 certificate_1 certificate_2 certificate_3
+      true_conjunction)
+  have checked: Data.List.Basic.all (λindex : ℕ.
+      unsigned (packed_xtime (from_natural (2 ^ index))) =
+      unsigned (pack_column (map_column xtime (unpack_column (from_natural (2 ^ index))))))
+      ?indices
+    using certificate
+    by (simp only: true_iff allb_reflects list.every_member compose.def lift_equal)
+  have domain: interval_list 0 32 = ?indices
+    by (simp add: interval_list_cons)
+  have basis: ∀index. index < dimension_of (univ : set 32) ⇒
+      packed_xtime (from_natural (2 ^ index)) =
+        pack_column (map_column xtime (unpack_column (from_natural (2 ^ index))))
+  proof
+       fix index : ℕ
+    assume below: index < dimension_of (univ : set 32)
+    have listed: index ∈ ?indices
+      using below
+      by (simp only: domain[symmetric] member_interval_list dimension_double dimension_unit;
+        arith)
+    have numeric_equal: unsigned (packed_xtime (from_natural (2 ^ index))) =
+        unsigned (pack_column (map_column xtime (unpack_column (from_natural (2 ^ index)))))
+      using checked listed
+      by (auto simp only: list.every_member)
+    show packed_xtime (from_natural (2 ^ index)) =
+        pack_column (map_column xtime (unpack_column (from_natural (2 ^ index))))
+      by (rule unsigned_injective[OF numeric_equal])
+  qed
+  have first_xor: ∀left right. packed_xtime (left XOR right) =
+      packed_xtime left XOR packed_xtime right
+    by (intro; rule packed_xtime_xor)
+  have second_xor: ∀left right.
+      pack_column (map_column xtime (unpack_column (left XOR right))) =
+        pack_column (map_column xtime (unpack_column left)) XOR
+          pack_column (map_column xtime (unpack_column right))
+    by (intro; rule packed_byte_xtime_xor)
+  show ?thesis
+    by (rule xor_basis_extensionality[where first = packed_xtime and
+      second = (λentry. pack_column (map_column xtime (unpack_column entry))),
+      OF packed_xtime_zero packed_byte_xtime_zero first_xor second_xor basis])
+qed
+
+/// On an actual column, parallel doubling produces its four doubled bytes.
+lemma packed_xtime_pack_column:
+  shows packed_xtime (pack_column value) = pack_column (map_column xtime value)
+by (simp only: packed_xtime_correct unpack_column_pack_column)
+
+section Packed forward MixColumns
+
+/// The four cyclic byte rotations sum to the same byte parity in every lane.
+/// All rotations act on thirty-two bits, independently of the host register width.
+def packed_parity : word 32 → word 32 where
+  packed_parity value = value XOR rotate_right value 8 XOR rotate_right value 16
+    XOR rotate_right value 24
+
+/// The packed forward matrix uses one parallel doubling and byte rotations.
+def packed_mix_column : word 32 → word 32 where
+  packed_mix_column value = value XOR packed_parity value
+    XOR packed_xtime (value XOR rotate_right value 8)
+
+/// The cyclic rotation sum preserves exclusive disjunction.
+lemma packed_parity_xor:
+  shows packed_parity (left XOR right) = packed_parity left XOR packed_parity right
+by (intro; simp only: packed_parity.def rotate_right_xor; bitwise)
+
+/// The packed matrix expression is XOR-linear.
+lemma packed_mix_column_xor:
+  shows packed_mix_column (left XOR right) =
+    packed_mix_column left XOR packed_mix_column right
+by (intro; simp only: packed_mix_column.def packed_parity_xor rotate_right_xor
+  packed_xtime_xor; bitwise)
+
+/// The packed matrix retains the all-zero word.
+lemma packed_mix_column_zero:
+  shows packed_mix_column 0 = 0
+using packed_mix_column_xor[where left = 0 and right = 0]
+by (simp only: xor_self)
+
+/// The actual FIPS matrix induces an XOR-linear map on canonical words.
+lemma packed_spec_mix_column_xor:
+  shows pack_column (mix_column (unpack_column (left XOR right))) =
+    pack_column (mix_column (unpack_column left)) XOR
+      pack_column (mix_column (unpack_column right))
+by (simp only: unpack_column_xor mix_column_xor pack_column_xor)
+
+/// The canonical representation of the FIPS matrix retains zero.
+lemma packed_spec_mix_column_zero:
+  shows pack_column (mix_column (unpack_column 0)) = 0
+using packed_spec_mix_column_xor[where left = 0 and right = 0]
+by (simp only: xor_self)
+
+/// The packed shift-and-rotation expression implements the actual FIPS matrix.
+lemma packed_mix_column_correct:
+  fixes value : word 32
+  shows packed_mix_column value = pack_column (mix_column (unpack_column value))
+proof -
+  let ?test = λindex : ℕ.
+    unsigned (packed_mix_column (from_natural (2 ^ index))) ==
+      unsigned (pack_column (mix_column (unpack_column (from_natural (2 ^ index)))))
+  let ?indices_0 = ([0; 1; 2; 3; 4; 5; 6; 7] : list ℕ)
+  let ?indices_1 = ([8; 9; 10; 11; 12; 13; 14; 15] : list ℕ)
+  let ?indices_2 = ([16; 17; 18; 19; 20; 21; 22; 23] : list ℕ)
+  let ?indices_3 = ([24; 25; 26; 27; 28; 29; 30; 31] : list ℕ)
+  have certificate_0: allb ?test ?indices_0 = True
+   and certificate_1: allb ?test ?indices_1 = True
+   and certificate_2: allb ?test ?indices_2 = True
+   and certificate_3: allb ?test ?indices_3 = True
+    by (repeat split; simp only: allb_cons allb_nil unsigned_from_natural
+        packed_mix_column.def packed_parity.def packed_xtime.def
+        pack_column.def unpack_column.def word_column.def
+        mix_column.simps multiply_two multiply_three column_word.simps let_apply
+        rotate_right.def unsigned_rotate_left width.def unsigned_resize unsigned_slice
+        unsigned_concatenate xtime.def unsigned_xor unsigned_and unsigned_shift_left
+        unsigned_shift_right unsigned_mul unsigned_zero unsigned_one unsigned_numeral
+        dimension_sum dimension_double dimension_unit;
+      repeat evaluate; simp only: equal_refl true_conjunction)
+  let ?indices = ?indices_0 ++ ?indices_1 ++ ?indices_2 ++ ?indices_3
+  have certificate: allb ?test ?indices = True
+    by (simp only: allb_append certificate_0 certificate_1 certificate_2 certificate_3
+      true_conjunction)
+  have checked: Data.List.Basic.all (λindex : ℕ.
+      unsigned (packed_mix_column (from_natural (2 ^ index))) =
+      unsigned (pack_column (mix_column (unpack_column (from_natural (2 ^ index))))))
+      ?indices
+    using certificate
+    by (simp only: true_iff allb_reflects list.every_member compose.def lift_equal)
+  have domain: interval_list 0 32 = ?indices
+    by (simp add: interval_list_cons)
+  have basis: ∀index. index < dimension_of (univ : set 32) ⇒
+      packed_mix_column (from_natural (2 ^ index)) =
+        pack_column (mix_column (unpack_column (from_natural (2 ^ index))))
+  proof
+       fix index : ℕ
+    assume below: index < dimension_of (univ : set 32)
+    have listed: index ∈ ?indices
+      using below
+      by (simp only: domain[symmetric] member_interval_list dimension_double dimension_unit;
+        arith)
+    have numeric_equal: unsigned (packed_mix_column (from_natural (2 ^ index))) =
+        unsigned (pack_column (mix_column (unpack_column (from_natural (2 ^ index)))))
+      using checked listed
+      by (auto simp only: list.every_member)
+    show packed_mix_column (from_natural (2 ^ index)) =
+        pack_column (mix_column (unpack_column (from_natural (2 ^ index))))
+      by (rule unsigned_injective[OF numeric_equal])
+  qed
+  have first_xor: ∀left right. packed_mix_column (left XOR right) =
+      packed_mix_column left XOR packed_mix_column right
+    by (intro; rule packed_mix_column_xor)
+  have second_xor: ∀left right.
+      pack_column (mix_column (unpack_column (left XOR right))) =
+        pack_column (mix_column (unpack_column left)) XOR
+          pack_column (mix_column (unpack_column right))
+    by (intro; rule packed_spec_mix_column_xor)
+  show ?thesis
+    by (rule xor_basis_extensionality[where first = packed_mix_column and
+      second = (λentry. pack_column (mix_column (unpack_column entry))),
+      OF packed_mix_column_zero packed_spec_mix_column_zero first_xor second_xor basis])
+qed
+
+/// Packing commutes with the complete forward FIPS column matrix.
+lemma packed_mix_column_pack_column:
+  shows packed_mix_column (pack_column value) = pack_column (mix_column value)
+by (simp only: packed_mix_column_correct unpack_column_pack_column)

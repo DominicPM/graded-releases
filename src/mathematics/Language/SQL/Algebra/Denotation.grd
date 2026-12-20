@@ -1,0 +1,591 @@
+/// The bag semantics of SQL queries.
+///
+/// Given an instance `D`, assigning each table name a multiset of rows, every
+/// query denotes a multiset of rows, [`eval`] `D q`, written `⟦q⟧[D]` in the
+/// bundle [`QueryDenotation`]. The denotation is a total function defined by
+/// structural recursion, so every query has a meaning, including ill-typed
+/// ones; typing separates the meaningful queries from the junk.
+///
+/// Scalar expressions are evaluated on a row by [`eval_scalar`]. A column
+/// beyond the end of the row reads as NULL. Arithmetic and comparisons are
+/// strict: NULL or a value of the wrong kind yields NULL. Arithmetic and
+/// order comparisons are those of the integers; decimals and dates are
+/// compared only for equality, as exact decimals and as day numbers.
+/// Conditions are judged in Kleene's three-valued logic, with `AND`, `OR`
+/// and `NOT` the minimum, maximum and negation of truth values, and
+/// [`holds`] accepts a row only when its condition is `Truth`, so `WHERE`
+/// drops the rows on which the condition is false or unknown
+/// ([`where_drops_unknown`]).
+///
+/// The bag operations are those of [`theory@Data.Multiset.Multiset`]:
+/// `UNION ALL` is the sum, `INTERSECT ALL` the intersection `∩#`,
+/// `EXCEPT ALL` the truncated difference, `DISTINCT` duplicate removal, and a
+/// product the image of the multiset product `×#` under concatenation of
+/// rows. Grouping uses [`Data.Multiset.Group.group_by`] on the row of key
+/// values, so rows whose keys are NULL in the same places fall into the same
+/// group; with no keys there is exactly one group, even on empty input
+/// ([`count_rows_empty`]). `COUNT` and `COUNT DISTINCT` count non-NULL values,
+/// and `SUM`, `MIN` and `MAX` range over the integer values of their argument,
+/// giving NULL when there are none.
+///
+/// This is the semantics of the stated fragment. It is not claimed to agree
+/// with any database engine or with the ISO standard.
+theory Language.SQL.Algebra.Denotation where
+
+open import Algebra.BigOperators.Multiset
+open import Arithmetic.Integer.Basic
+import Arithmetic.Integer.Equality
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+import Data.Char.Equality
+import Data.Decimal.Basic
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.List.Index
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Bind as Bind
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Difference
+open import Data.Multiset.Extremum
+open import Data.Multiset.Group
+import Data.Multiset.Map as MultisetMap
+open import Data.Multiset.Product
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.SQL.Algebra.Syntax
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued as ThreeValued
+open import Order.Linear
+
+/// Evaluating an expression on one row.
+section Scalar expressions
+
+/// The datum in a column of a row, NULL beyond its end.
+def column_value : row → ℕ → datum where
+  column_value r i = Maybe.join (List.nth r i)
+
+/// Unary operators: negation of integers, three-valued `NOT`, and `IS NULL`,
+/// which is never NULL.
+fun apply_unary : unary_operator → datum → datum where
+  apply_unary Negate (Just (IntegerValue n)) = Just (IntegerValue (-n)) |
+  apply_unary Negate d = Nothing |
+  apply_unary Not d = of_truth (ThreeValued.negation (truth d)) |
+  apply_unary IsNull Nothing = Just (BooleanValue True) |
+  apply_unary IsNull (Just v) = Just (BooleanValue False)
+
+/// An integer operation, NULL unless both arguments are integers.
+fun integer_operation : (ℤ → ℤ → ℤ) → datum → datum → datum where
+  integer_operation f (Just (IntegerValue a)) (Just (IntegerValue b)) =
+    Just (IntegerValue (f a b)) |
+  integer_operation f d e = Nothing
+
+/// An integer comparison, NULL unless both arguments are integers.
+fun integer_comparison : (ℤ → ℤ → bool) → datum → datum → datum where
+  integer_comparison f (Just (IntegerValue a)) (Just (IntegerValue b)) =
+    Just (BooleanValue (f a b)) |
+  integer_comparison f d e = Nothing
+
+/// Equality of two values of the same base type; NULL when either is NULL or
+/// the kinds differ.
+fun datum_equal : datum → datum → datum where
+  datum_equal (Just (IntegerValue a)) (Just (IntegerValue b)) = Just (BooleanValue (a == b)) |
+  datum_equal (Just (BooleanValue a)) (Just (BooleanValue b)) = Just (BooleanValue (a == b)) |
+  datum_equal (Just (TextValue a)) (Just (TextValue b)) = Just (BooleanValue (a == b)) |
+  datum_equal (Just (DecimalValue a)) (Just (DecimalValue b)) = Just (BooleanValue (a == b)) |
+  datum_equal (Just (DateValue a)) (Just (DateValue b)) = Just (BooleanValue (a == b)) |
+  datum_equal d e = Nothing
+
+/// Binary operators: strict integer arithmetic and comparison, equality, and
+/// Kleene's conjunction and disjunction.
+fun apply_binary : binary_operator → datum → datum → datum where
+  apply_binary Add d e = integer_operation (+) d e |
+  apply_binary Subtract d e = integer_operation (-) d e |
+  apply_binary Multiply d e = integer_operation (⋅) d e |
+  apply_binary Equal d e = datum_equal d e |
+  apply_binary Less d e = integer_comparison (<?) d e |
+  apply_binary LessEqual d e = integer_comparison (≤?) d e |
+  apply_binary And d e = of_truth (min (truth d) (truth e)) |
+  apply_binary Or d e = of_truth (max (truth d) (truth e))
+
+/// The value of a scalar expression on a row.
+fun eval_scalar : scalar → row → datum where
+  eval_scalar (Constant d) r = d |
+  eval_scalar (Column i) r = column_value r i |
+  eval_scalar (Unary op e) r = apply_unary op (eval_scalar e r) |
+  eval_scalar (Binary op e f) r = apply_binary op (eval_scalar e r) (eval_scalar f r) |
+  eval_scalar (If c a b) r =
+    (if truth (eval_scalar c r) == Truth then eval_scalar a r else eval_scalar b r)
+
+/// A condition holds on a row when it evaluates to `Truth`; false and unknown
+/// conditions both fail.
+def holds : scalar → row → bool where
+  holds c r = (truth (eval_scalar c r) == Truth)
+
+/// The values of expressions on a row, as a row.
+def project_row : List.list scalar → row → row where
+  project_row es r = [eval_scalar e r | e ← es]
+
+/// An expression with its columns shifted past a prefix of the row reads the
+/// rest of the row as the original reads a row of its own.
+lemma eval_scalar_shift_columns [simp]:
+  shows eval_scalar (shift_columns (length l) e) (l ++ r) = eval_scalar e r
+by (induct e) (auto simp: column_value.def)
+
+/// A condition with its columns shifted past a prefix of the row holds where
+/// the original holds on the rest of the row.
+lemma holds_shift_columns [simp]:
+  shows holds (shift_columns (length l) c) (l ++ r) = holds c r
+by (simp add: holds.def)
+
+/// An expression reading only columns below the length of a row reads the
+/// same values when further columns follow.
+lemma eval_scalar_columns_below:
+  assumes below: columns_below (length l) e
+    shows eval_scalar e (l ++ r) = eval_scalar e l
+using below
+by (induct e) (auto simp: column_value.def nth_append_left)
+
+/// A condition reading only columns below the length of a row holds or fails
+/// alike when further columns follow.
+lemma holds_columns_below:
+  assumes below: columns_below (length l) c
+    shows holds c (l ++ r) = holds c l
+by (simp add: holds.def eval_scalar_columns_below[OF below])
+
+/// A column within a row reads the same when further columns follow.
+lemma column_value_append_left:
+  assumes below: i < length r
+    shows column_value (r ++ s) i = column_value r i
+using below
+by (simp add: column_value.def nth_append_left)
+
+/// A column holding a value reads the same when further columns follow.
+lemma column_value_append_present:
+  assumes present_value: column_value r i ≠ Nothing
+    shows column_value (r ++ s) i = column_value r i
+proof -
+  obtain d where List.nth r i = Just d
+    using present_value
+    by (cases List.nth r i) (auto simp add: column_value.def)
+  then have i < length r
+    using nth_member_bound
+    by blast
+  then show ?thesis
+    by (simp add: column_value.def nth_append_left)
+qed
+
+/// The columns past the end of a row read the row that follows it.
+lemma column_value_append_right [simp]:
+  shows column_value (r ++ s) (length r + j) = column_value s j
+by (simp add: column_value.def)
+
+/// A column at or beyond the end of a row reads as NULL.
+lemma column_value_beyond:
+  assumes beyond: length r ≤ i
+    shows column_value r i = Nothing
+proof -
+  have nth r i = Nothing
+    using beyond
+    by (simp add: nth_none_iff)
+  then show ?thesis
+    by (simp add: column_value.def)
+qed
+
+/// Padding a row with NULLs changes no column: the padding reads as NULL,
+/// as the columns beyond the end of the row did.
+lemma column_value_null_padding [simp]:
+  shows column_value (r ++ List.replicate n Nothing) i = column_value r i
+proof (cases i < length r)
+  case True
+  then show ?thesis
+    by (simp add: column_value.def nth_append_left)
+next
+  case False
+  have past: length r ≤ i
+    using False
+    by omega
+  obtain j where offset: i = length r + j
+    using le_split[OF past]
+    by blast
+  have padded: column_value (List.replicate n Nothing) j = Nothing
+  proof (cases j < n)
+    case True
+    then show ?thesis
+      by (simp add: column_value.def)
+  next
+    case False
+    have n ≤ j
+      using False
+      by omega
+    then show ?thesis
+      by (simp add: column_value_beyond)
+  qed
+  have beyond: column_value r i = Nothing
+    using past
+    by (rule column_value_beyond)
+  show ?thesis
+    using offset padded beyond
+    by simp
+qed
+
+/// An expression reads a row padded with NULLs as it reads the row.
+lemma eval_scalar_null_padding [simp]:
+  shows eval_scalar e (r ++ List.replicate n Nothing) = eval_scalar e r
+by (induct e) auto
+
+/// Projecting a row to the columns of one of its segments gives that
+/// segment.
+lemma project_row_column_range:
+  shows project_row (column_range (length l) (length r)) (l ++ r ++ m) = r
+proof (induct r arbitrary: l)
+  case Nil
+  then show ?case
+    by (simp add: project_row.def)
+next
+  case (Cons x r)
+  fix l : row
+  have shifted: project_row (column_range (Suc (length l)) (length r)) (l ++ x # r ++ m) = r
+    using Cons.IH[of (l ++ [x]) m]
+    by simp
+  then show ?case
+    by (simp add: project_row.def column_value.def)
+qed
+
+/// Projecting to the leading columns recovers the first part of a
+/// concatenation.
+lemma project_row_column_range_left [simp]:
+  shows project_row (column_range 0 (length l)) (l ++ r) = l
+using project_row_column_range[of ([] : row) l r]
+by simp
+
+/// Projecting to the trailing columns recovers the second part of a
+/// concatenation.
+lemma project_row_column_range_right [simp]:
+  shows project_row (column_range (length l) (length r)) (l ++ r) = r
+using project_row_column_range[of l r ([] : row)]
+by simp
+
+/// Equality with NULL is unknown.
+lemma datum_equal_null_right [simp]:
+  shows datum_equal d Nothing = Nothing
+proof (cases d)
+  case Nothing
+  then show ?thesis
+    by simp
+next
+  case (Just v)
+  then show ?thesis
+    by (cases v) simp
+qed
+
+/// A conjunction holds exactly when both conditions hold.
+lemma holds_and:
+  shows holds (Binary And c d) r = (holds c r && holds d r)
+by (cases truth (eval_scalar c r); cases truth (eval_scalar d r)) (auto simp: holds.def)
+
+/// A disjunction holds exactly when either condition holds.
+lemma holds_or:
+  shows holds (Binary Or c d) r = (holds c r || holds d r)
+by (cases truth (eval_scalar c r); cases truth (eval_scalar d r)) (auto simp: holds.def)
+
+/// An equality holds exactly when both sides have the same value and that
+/// value is not NULL.
+lemma holds_equal:
+  shows lift (holds (Binary Equal e f) r) ⇔ eval_scalar e r = eval_scalar f r ∧ eval_scalar e r ≠ Nothing
+proof -
+  have values: truth (datum_equal (Just v) (Just v')) = Truth ⇔ v = v' for v v'
+    by (cases v; cases v') (auto simp: of_bool_equal_truth)
+  have truth (datum_equal d d') = Truth ⇔ d = d' ∧ d ≠ Nothing for d d'
+    using values
+    by (cases d; cases d') auto
+  then show ?thesis
+    by (simp add: holds.def)
+qed
+
+/// Evaluating a substituted expression on a row is evaluating the original
+/// on the row's projection.
+lemma eval_scalar_substitute [simp]:
+  shows eval_scalar (substitute es e) r = eval_scalar e (project_row es r)
+proof (induct e)
+  case (Constant d)
+  show ?case
+    by simp
+next
+  case (Column i)
+  show ?case
+    by (cases List.nth es i) (auto simp: project_row.def column_value.def Maybe.default.def)
+next
+  case (Unary op e)
+  then show ?case
+    by simp
+next
+  case (Binary op e f)
+  then show ?case
+    by simp
+next
+  case (If c a b)
+  then show ?case
+    by simp
+qed
+
+/// A substituted condition holds on a row exactly when the original holds
+/// on the row's projection.
+lemma holds_substitute [simp]:
+  shows holds (substitute es c) r = holds c (project_row es r)
+by (simp add: holds.def)
+
+/// Projecting substituted expressions is projecting twice.
+lemma project_row_substitute:
+  shows project_row (List.map (substitute fs) es) r = project_row es (project_row fs r)
+by (induct es) (auto simp: project_row.def)
+
+/// Projecting onto `fs` and then onto `es` is projecting onto `es` read
+/// through `fs`.
+lemma project_row_compose:
+  shows project_row es ∘ project_row fs = project_row (List.map (substitute fs) es)
+by (auto intro: extensionality simp: project_row_substitute)
+
+/// Projecting a row onto concatenated expression lists concatenates the
+/// projections.
+lemma project_row_append:
+  shows project_row (es ++ fs) r = project_row es r ++ project_row fs r
+by (simp add: project_row.def)
+
+/// Projecting a row padded with NULLs is projecting the row.
+lemma project_row_null_padding [simp]:
+  shows project_row es (r ++ List.replicate n Nothing) = project_row es r
+by (simp add: project_row.def)
+
+/// A projection has one column per expression.
+lemma length_project_row [simp]:
+  shows length (project_row es r) = length es
+by (simp add: project_row.def)
+
+/// Projecting a row of `n` columns onto its first `n` columns keeps it.
+lemma project_row_leading:
+  assumes width: length r = n
+    shows project_row (column_range 0 n) r = r
+using width project_row_column_range_left[of r ([] : row)]
+by auto
+
+/// Aggregates over a group of rows.
+section Aggregates
+
+/// The integer value of a datum, if it has one, as a multiset of at most one
+/// element.
+fun integer_part : datum → multiset ℤ where
+  integer_part (Just (IntegerValue n)) = {#n#} |
+  integer_part d = empty
+
+/// The value of a datum unless it is NULL, as a multiset of at most one
+/// element.
+fun present_part : datum → multiset value where
+  present_part (Just v) = {#v#} |
+  present_part Nothing = empty
+
+/// The integer values of an expression over a group.
+def integers : scalar → multiset row → multiset ℤ where
+  integers e G = Bind.bind G (λr. integer_part (eval_scalar e r))
+
+/// The non-NULL values of an expression over a group.
+def present_values : scalar → multiset row → multiset value where
+  present_values e G = Bind.bind G (λr. present_part (eval_scalar e r))
+
+/// A count, as an integer datum.
+def count_datum : ℕ → datum where
+  count_datum n = Just (IntegerValue (of_nat n))
+
+/// The sum of integers, or NULL when there are none.
+def sum_datum : multiset ℤ → datum where
+  sum_datum N = (if size N == Zero then Nothing else Just (IntegerValue (Σn ∈# N. n)))
+
+/// The value of an aggregate over a group.
+fun eval_aggregate : aggregate → multiset row → datum where
+  eval_aggregate CountRows G = count_datum (size G) |
+  eval_aggregate (Count e) G = count_datum (size (present_values e G)) |
+  eval_aggregate (CountDistinct e) G = count_datum (size (deduplicate (present_values e G))) |
+  eval_aggregate (Sum e) G = sum_datum (integers e G) |
+  eval_aggregate (Min e) G = Maybe.map IntegerValue (minimum (integers e G)) |
+  eval_aggregate (Max e) G = Maybe.map IntegerValue (maximum (integers e G))
+
+/// The values of aggregates over a group, as a row.
+def aggregate_row : List.list aggregate → multiset row → row where
+  aggregate_row as G = [eval_aggregate a G | a ← as]
+
+/// Grouped aggregation: one row per group, its key values followed by its
+/// aggregate values; without keys, exactly one row for the whole input.
+fun group_rows : List.list scalar → List.list aggregate → multiset row → multiset row where
+  group_rows List.Nil as M = {#aggregate_row as M#} |
+  group_rows (k # ks) as M =
+    Multiset.map (λ(key, G). key ++ aggregate_row as G)
+      (group_by (project_row (k # ks)) M)
+
+/// An aggregate row has one column per aggregate.
+lemma length_aggregate_row [simp]:
+  shows length (aggregate_row as G) = length as
+by (simp add: aggregate_row.def)
+
+/// Every grouped row has its key columns followed by its aggregate columns,
+/// so projecting onto that many leading columns keeps every row.
+lemma project_group_rows [simp]:
+  shows Multiset.map (project_row (column_range 0 (length ks + length as))) (group_rows ks as M) =
+    group_rows ks as M
+proof (cases ks)
+  case Nil
+  then show ?thesis
+    by (simp add: project_row_leading)
+next
+  case (Cons k rest)
+  fix as : List.list aggregate
+  fix M : multiset row
+  have each: ∀g ∈# group_by (project_row ks) M.
+      (project_row (column_range 0 (length ks + length as)) ∘ (λ(key, G). key ++ aggregate_row as G)) g =
+        (λ(key, G). key ++ aggregate_row as G) g
+    by (auto simp: member_group_by MultisetMap.member_map project_row_leading compose.def)
+  have kept: Multiset.map (project_row (column_range 0 (length ks + length as))) (group_rows ks as M) =
+      Multiset.map (λ(key, G). key ++ aggregate_row as G) (group_by (project_row ks) M)
+    using Cons MultisetMap.map_congruence[OF each]
+    by (simp add: MultisetMap.map_compose)
+  then show ?thesis
+    using Cons
+    by simp
+qed
+
+/// Joins with a condition.
+section Joins
+
+/// The concatenations of a row with the rows of a multiset on which a
+/// condition holds.
+def matches : scalar → row → multiset row → multiset row where
+  matches c r B =
+    Multiset.map (List.append r) (Multiset.filter (λs. holds c (r ++ s)) B)
+
+/// The rows a left row contributes to a left outer join: its matches, or the
+/// row padded with NULLs when it has none.
+def left_join_rows : ℕ → scalar → row → multiset row → multiset row where
+  left_join_rows n c r B =
+    (if size (matches c r B) == Zero then {#r ++ List.replicate n Nothing#}
+     else matches c r B)
+
+/// Whether a left row has a partner making the condition true.
+def has_partner : scalar → row → multiset row → bool where
+  has_partner c r B = notb (every (λs. notb (holds c (r ++ s))) B)
+
+/// A left row has a partner exactly when some right row makes the condition
+/// true on their concatenation.
+lemma has_partner_iff:
+  fixes c : scalar
+    and r : row
+    and B : multiset row
+  shows lift (has_partner c r B) ⇔ (∃s ∈# B. lift (holds c (r ++ s)))
+proof -
+  let ?matching = Multiset.filter (λs. holds c (r ++ s)) B
+  have partner: has_partner c r B = (notb (size ?matching == Zero))
+    by (simp add: has_partner.def every.def)
+  show ?thesis
+  proof
+    assume lift (has_partner c r B)
+    then have ?matching ≠ Multiset.empty
+      by (auto simp: partner)
+    then obtain s where s ∈# ?matching
+      using Multiset.exists_member
+      by blast
+    then show ∃s ∈# B. lift (holds c (r ++ s))
+      by auto
+  next
+    assume ∃s ∈# B. lift (holds c (r ++ s))
+    then obtain s where s ∈# B and lift (holds c (r ++ s))
+      by blast
+    then have s ∈# ?matching
+      by simp
+    then have ?matching ≠ Multiset.empty
+      by auto
+    then show lift (has_partner c r B)
+      by (simp add: partner)
+  qed
+qed
+
+/// Whether an anti-join keeps a left row: for `NOT EXISTS`, when no partner
+/// makes the condition true; for `NOT IN`, when every partner makes it false.
+fun anti_keeps : anti_join_mode → scalar → row → multiset row → bool where
+  anti_keeps NotExists c r B = every (λs. notb (holds c (r ++ s))) B |
+  anti_keeps NotIn c r B = every (λs. truth (eval_scalar c (r ++ s)) == Falsehood) B
+
+/// The meaning of queries.
+section Queries
+
+/// The multiset of rows a query denotes on an instance of its tables.
+fun eval : (τ → multiset row) → query τ → multiset row where
+  eval D (Table t) = D t |
+  eval D (Literal rs) = of_list rs |
+  eval D (Project es q) = Multiset.map (project_row es) (eval D q) |
+  eval D (Where c q) = Multiset.filter (holds c) (eval D q) |
+  eval D (Cross a b) = Multiset.map (λ(r, s). r ++ s) (eval D a ×# eval D b) |
+  eval D (LeftJoin n c a b) = Bind.bind (eval D a) (λr. left_join_rows n c r (eval D b)) |
+  eval D (SemiJoin c a b) = Multiset.filter (λr. has_partner c r (eval D b)) (eval D a) |
+  eval D (AntiJoin m c a b) = Multiset.filter (λr. anti_keeps m c r (eval D b)) (eval D a) |
+  eval D (Distinct q) = deduplicate (eval D q) |
+  eval D (UnionAll a b) = eval D a + eval D b |
+  eval D (IntersectAll a b) = eval D a ∩# eval D b |
+  eval D (ExceptAll a b) = eval D a - eval D b |
+  eval D (Aggregate ks as q) = group_rows ks as (eval D q)
+
+/// `⟦q⟧[D]` is the denotation [`eval`] `D q` of a query on an instance.
+bundle QueryDenotation where
+  notation query_denotation : "⟦" q:0 "⟧" "[" D:0 "]" at 1001 = eval D q
+end
+
+/// A left outer join on a condition that is never true pads every left row
+/// with NULLs.
+lemma left_join_false:
+  shows eval D (LeftJoin n (Constant (Just (BooleanValue False))) a b) =
+    Multiset.map (· ++ List.replicate n Nothing) (eval D a)
+proof -
+  have never: (λs : row. False) = constant False
+    by (auto intro: extensionality simp: constant.def)
+  show ?thesis
+    by (simp add: left_join_rows.def matches.def holds.def never flip: Bind.bind_singleton_map)
+qed
+
+/// Closed evaluations illustrating NULL, three-valued conditions and
+/// aggregation.
+section Examples
+
+context includes SQLNotation QueryDenotation where
+  /// A comparison with NULL is unknown, whatever the row.
+  lemma null_comparison_unknown:
+    shows eval_scalar ($0 = NULL) r = Nothing
+  by simp
+
+  /// `WHERE` keeps only the rows on which its condition is true: a row whose
+  /// tested column is NULL is dropped, as is one where the comparison is
+  /// false.
+  lemma where_drops_unknown:
+    shows ⟦SELECT * FROM VALUES [[Nothing]; [Just (IntegerValue 0)]; [Just (IntegerValue 1)]]
+        WHERE $0 = 1⟧[D] = {#[Just (IntegerValue 1)]#}
+  proof -
+    have distinct: (0 : ℤ) ≠ 1
+      by (simp flip: of_nat_zero of_nat_one)
+    show ?thesis
+      by (simp add: holds.def column_value.def distinct Multiset.filter.spec Multiset.singleton.def)
+  qed
+
+  /// Without `GROUP BY` there is one group even on empty input: `COUNT(*)`
+  /// is zero and `SUM` is NULL.
+  lemma count_rows_empty:
+    shows ⟦SELECT COUNT(*), SUM($0) FROM VALUES []⟧[D] =
+      {#[Just (IntegerValue 0); Nothing]#}
+  proof -
+    have none: integers ($0) (of_list []) = of_list []
+      by (simp add: integers.def flip: Multiset.empty.def)
+    show ?thesis
+      by (simp add: aggregate_row.def count_datum.def sum_datum.def none Multiset.size.spec)
+  qed
+end

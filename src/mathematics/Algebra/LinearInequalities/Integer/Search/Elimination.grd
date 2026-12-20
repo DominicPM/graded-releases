@@ -1,0 +1,682 @@
+/// Elimination by real shadows for integer linear inequalities.
+///
+/// Each lower bound can be paired with every upper bound. When there
+/// are more pairs than bounds, discard redundant inequalities and look
+/// for an equation with a unit coefficient. Substitution then needs
+/// at most one pair per remaining row. The same budget still applies.
+/// Keep the tightened consequences and the rows that omit the variable.
+/// Each row retains its index in the proof trace.
+///
+/// A false constant refutes the original inequalities once the trace
+/// passes the [certificate checker][`Certificate.check`]. The search
+/// returns [`GaveUp`] if it exceeds its budget, cannot construct a proof
+/// or finds no contradiction. Some integer contradictions require case
+/// splits even after tightening.
+theory Algebra.LinearInequalities.Integer.Search.Elimination where
+
+open import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Integer.Certificate as Certificate
+open import Algebra.LinearInequalities.Integer.Normalization
+import Algebra.LinearInequalities.Integer.Search.Dominance as Dominance
+open import Algebra.LinearInequalities.Integer.Search.Result
+open import Algebra.LinearInequalities.Integer.Search.Shadow
+open import Algebra.LinearInequalities.Integer.Search.Substitution
+open import Algebra.LinearInequalities.Integer.Trace
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate
+open import Algebra.Pointwise.Basic
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Division
+import Arithmetic.Integer.Equality
+open import Arithmetic.Integer.Floored
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.List.Index
+import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Product.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Numbers.GCD
+open import Order.Comparison
+open import Order.Linear
+
+context includes FormNotation where
+
+  /// Search state together with the rows still active after prior projections.
+  structure elimination_state κ = EliminationState
+    /// The complete normalized-and-derived table and its certificate trace.
+    proof_state : search_state κ,
+    /// Rows participating in the next projection, with absolute table indices.
+    active_rows : list (indexed_row κ)
+
+  /// The accumulated state and newly derived shadows of one bounded pass.
+  structure shadow_progress κ = ShadowProgress
+    /// The table after all processed pairs were appended.
+    shadow_state : search_state κ,
+    /// Tightened shadows in pair traversal order.
+    produced_shadows : list (indexed_row κ)
+
+  /// Attach consecutive absolute identifiers beginning at `start`.
+  fun indexed_rows_from : ℕ → list (constraint κ ℤ) → list (indexed_row κ) where
+    indexed_rows_from start [] = [] |
+    indexed_rows_from start (row # rows) =
+      IndexedRow row start # indexed_rows_from (Suc start) rows
+
+  /// Initialize normalized proof and elimination state from source rows.
+  def initial_elimination_state :
+      list (constraint κ ℤ) → elimination_state κ where
+    initial_elimination_state rows =
+      EliminationState
+        (initial_normalised_state rows)
+        (indexed_rows_from 0 (normalise_constraints rows))
+
+  /// Active rows with a negative coefficient at the selected variable.
+  def lower_rows : eq κ ⇒
+      κ → list (indexed_row κ) → list (indexed_row κ) where
+    lower_rows variable rows =
+      filter
+        (λrow. coefficient (form (row_fact row)) variable <? 0)
+        rows
+
+  /// Active rows with a positive coefficient at the selected variable.
+  def upper_rows : eq κ ⇒
+      κ → list (indexed_row κ) → list (indexed_row κ) where
+    upper_rows variable rows =
+      filter
+        (λrow. 0 <? coefficient (form (row_fact row)) variable)
+        rows
+
+  /// Active rows with neither a negative nor a positive selected coefficient.
+  def zero_rows : eq κ ⇒
+      κ → list (indexed_row κ) → list (indexed_row κ) where
+    zero_rows variable rows =
+      filter
+        (λrow.
+          notb (coefficient (form (row_fact row)) variable <? 0) &&
+          notb (0 <? coefficient (form (row_fact row)) variable))
+        rows
+
+  /// Append the shadows of a pair list, consuming at most one unit of fuel per
+  /// pair. Empty work succeeds even with zero fuel; unfinished work does not.
+  fun derive_shadows : (eq κ, decidable_order κ) ⇒
+      ℕ → κ → search_state κ →
+      list (indexed_row κ × indexed_row κ) →
+      Maybe.maybe (shadow_progress κ) where
+    derive_shadows fuel variable state [] =
+      Maybe.Just (ShadowProgress state []) |
+    derive_shadows Zero variable state (_ # _) = Maybe.Nothing |
+    derive_shadows (Suc fuel) variable state ((lower, upper) # pairs) =
+      Maybe.bind (append_real_shadow state variable lower upper)
+        (λresult.
+          Maybe.map
+            (λprogress.
+              ShadowProgress
+                (shadow_state progress)
+                (snd result # produced_shadows progress))
+            (derive_shadows fuel variable (fst result) pairs))
+
+  /// Check the pair budget before constructing any pairs. If the product
+  /// of the list lengths exceeds `fuel`, the search cannot finish even if
+  /// every individual shadow succeeds.
+  def paired_shadows : (eq κ, decidable_order κ) ⇒
+      ℕ → κ → search_state κ → list (indexed_row κ) → list (indexed_row κ) →
+      Maybe.maybe (shadow_progress κ) where
+    paired_shadows fuel variable state lowers uppers =
+      if fuel <? length lowers ⋅ length uppers then Maybe.Nothing
+      else derive_shadows fuel variable state (cartesian_pairs lowers uppers)
+
+  /// If the pruned product still exceeds the budget, try substituting
+  /// an equation for the variable. Each row outside the equation costs
+  /// one pair, so check the sum of the lengths before looking for it.
+  def compact_shadows : (eq κ, decidable_order κ) ⇒
+      ℕ → κ → search_state κ → list (indexed_row κ) → list (indexed_row κ) →
+      Maybe.maybe (shadow_progress κ) where
+    compact_shadows fuel variable state lowers uppers =
+      let m = length lowers in
+      let n = length uppers in
+      if fuel <? m ⋅ n then
+        if fuel + 2 <? m + n then Maybe.Nothing
+        else Maybe.bind (find_unit variable lowers uppers)
+          (λ(lower, upper). derive_shadows fuel variable state
+            (substitution_pairs lower upper lowers uppers))
+      else paired_shadows fuel variable state lowers uppers
+
+  /// Count each family once. If the product exceeds the budget,
+  /// try the smaller projection on the strongest rows. Otherwise
+  /// `early` permits substitution as soon as the pairs outnumber
+  /// the bounds.
+  def plan_shadows : (eq κ, decidable_order κ) ⇒
+      bool → ℕ → κ → search_state κ → list (indexed_row κ) → list (indexed_row κ) →
+      Maybe.maybe (shadow_progress κ) where
+    plan_shadows early fuel variable state lowers uppers =
+      let m = length lowers in
+      let n = length uppers in
+      let pairs = m ⋅ n in
+      if fuel <? pairs then
+        if fuel == 0 then Maybe.Nothing
+        else compact_shadows fuel variable state
+          (Dominance.prune lowers) (Dominance.prune uppers)
+      else if early && m + n <? pairs then
+        let below = Dominance.prune lowers in
+        let above = Dominance.prune uppers in
+        let work =
+          (case find_unit variable below above of
+             Maybe.Nothing ⇒ cartesian_pairs below above
+           | Maybe.Just (lower, upper) ⇒ substitution_pairs lower upper below above)
+        in derive_shadows fuel variable state work
+      else derive_shadows fuel variable state (cartesian_pairs lowers uppers)
+
+  /// Preserve the original order and trace whenever the pairs fit.
+  def recover_shadows : (eq κ, decidable_order κ) ⇒
+      ℕ → κ → search_state κ → list (indexed_row κ) → list (indexed_row κ) →
+      Maybe.maybe (shadow_progress κ) where
+    recover_shadows fuel variable state lowers uppers =
+      plan_shadows False fuel variable state lowers uppers
+
+  /// Prefer a cheaper projection when there are more pairs than bounds.
+  def project_shadows : (eq κ, decidable_order κ) ⇒
+      ℕ → κ → search_state κ → list (indexed_row κ) → list (indexed_row κ) →
+      Maybe.maybe (shadow_progress κ) where
+    project_shadows fuel variable state lowers uppers =
+      plan_shadows True fuel variable state lowers uppers
+
+  /// Keep every row independent of the eliminated variable, then
+  /// append the derived rows with their absolute proof references.
+  def advance : eq κ ⇒
+      κ → list (indexed_row κ) → shadow_progress κ → elimination_state κ where
+    advance variable rows progress =
+      EliminationState (shadow_state progress)
+        (zero_rows variable rows ++ produced_shadows progress)
+
+  /// Eliminate one variable and keep the rows that omit it.
+  def eliminate_one : (eq κ, decidable_order κ) ⇒
+      ℕ → κ → elimination_state κ → Maybe.maybe (elimination_state κ) where
+    eliminate_one fuel variable state =
+      let rows = active_rows state in
+      Maybe.map (advance variable rows)
+        (project_shadows fuel variable (proof_state state)
+          (lower_rows variable rows) (upper_rows variable rows))
+
+  /// Eliminate the supplied variables in order, with the same per-stage pair
+  /// bound. Any exhausted or rejected stage aborts the proposal.
+  fun eliminate_variables : (eq κ, decidable_order κ) ⇒
+      ℕ → list κ → elimination_state κ →
+      Maybe.maybe (elimination_state κ) where
+    eliminate_variables fuel [] state = Maybe.Just state |
+    eliminate_variables fuel (variable # variables) state =
+      Maybe.bind (eliminate_one fuel variable state)
+        (λnext. eliminate_variables fuel variables next)
+
+  /// Substitute unit equations before projecting any other variable.
+  /// Retain the variables with no such equation in their original
+  /// order. Each substitution consumes at most `fuel` row pairs.
+  fun substitute_variables : (eq κ, decidable_order κ) ⇒
+      ℕ → list κ → elimination_state κ →
+      Maybe.maybe (elimination_state κ × list κ) where
+    substitute_variables fuel [] state = Maybe.Just (state, []) |
+    substitute_variables fuel (j # variables) state =
+      (let rows = active_rows state in
+       let lowers = lower_rows j rows in
+       let uppers = upper_rows j rows in
+       case find_unit j lowers uppers of
+         Maybe.Nothing ⇒
+           Maybe.map (λ(next, pending). (next, j # pending))
+             (substitute_variables fuel variables state)
+       | Maybe.Just (lower, upper) ⇒
+           Maybe.bind (derive_shadows fuel j (proof_state state)
+             (substitution_pairs lower upper lowers uppers))
+             (λprogress. substitute_variables fuel variables (advance j rows progress)))
+
+  /// Translate an index from a search on the active rows back to
+  /// the full table. The first `count` entries have stored references.
+  /// Derived rows begin at `start` and keep their relative order.
+  def absolute_index : list (indexed_row κ) → ℕ → ℕ → ℕ → ℕ where
+    absolute_index rows count start i =
+      (if i <? count then
+         case nth rows i of
+           Maybe.Just row ⇒ row_index row
+         | Maybe.Nothing ⇒ i
+       else start + (i - count))
+
+  /// Append a proof found on a smaller table. Restore the row numbers
+  /// in every combination and leave the weights, slack and divisors
+  /// unchanged. The caller must check the combined trace.
+  def append_residual : elimination_state κ → certificate → certificate where
+    append_residual state trace =
+      let prefix = proof_state state in
+      let rows = active_rows state in
+      let index = absolute_index rows (length rows) (length (available_rows prefix)) in
+      let restore = λpart. with_reference (index (reference part)) part in
+      certificate_trace prefix ++ [with_parts (map restore (parts step)) step | step ← trace]
+
+  /// Find the first active false constant row.
+  def active_contradiction : decidable_order κ ⇒
+      elimination_state κ → Maybe.maybe (indexed_row κ) where
+    active_contradiction state =
+      find (λrow. contradiction (row_fact row)) (active_rows state)
+
+  /// Copy a contradictory active row to the trace end and defensively certify
+  /// the resulting straight-line refutation.
+  def finish_refutation : decidable_order κ ⇒
+      list (constraint κ ℤ) → elimination_state κ →
+      search_result certificate κ where
+    finish_refutation source state =
+      (case active_contradiction state of
+         Maybe.Nothing ⇒ GaveUp
+       | Maybe.Just row ⇒
+           (case append_combination (proof_state state)
+              [weighted 1 row] 0 of
+              Maybe.Nothing ⇒ GaveUp
+            | Maybe.Just (updated, copied) ⇒
+                certify_refutation source (certificate_trace updated)))
+
+  /// Run bounded real-shadow elimination and certify any final contradiction.
+  def search : (eq κ, decidable_order κ) ⇒
+      ℕ → list κ → list (constraint κ ℤ) →
+      search_result certificate κ where
+    search fuel variables rows =
+      (case eliminate_variables fuel variables
+          (initial_elimination_state rows) of
+         Maybe.Nothing ⇒ GaveUp
+       | Maybe.Just state ⇒ finish_refutation rows state)
+
+  /// Number the candidate pairs before pruning their shadows.
+  /// The retained indices identify the pairs whose combinations
+  /// need to be recorded. A constant row matters only if it
+  /// is false.
+  def strongest_pairs : (eq κ, decidable_order κ) ⇒
+      κ → list (indexed_row κ × indexed_row κ) →
+      list (indexed_row κ × indexed_row κ) where
+    strongest_pairs j pairs =
+      let projected = [shadow j r s | (r, s) ← pairs] in
+      let best = Dominance.prune (indexed_rows_from 0 projected) in
+      bind best (λr.
+        let useful = case Dominance.direction r of
+              [] ⇒ Dominance.upper_limit r <? 0
+            | _ ⇒ True in
+        if useful then
+          case nth pairs (row_index r) of
+            Maybe.Just candidate ⇒ [candidate]
+          | Maybe.Nothing ⇒ []
+        else [])
+
+  /// Project a planar system onto one axis. Charge the full
+  /// product against the pair limit before constructing it.
+  /// Each retained pair still passes the usual derivation check.
+  def project_bounds : (eq κ, decidable_order κ) ⇒
+      ℕ → κ → elimination_state κ → Maybe.maybe (elimination_state κ) where
+    project_bounds fuel j state =
+      let rows = active_rows state in
+      let lowers = lower_rows j rows in
+      let uppers = upper_rows j rows in
+      if fuel <? length lowers ⋅ length uppers then Maybe.Nothing
+      else
+        let pairs = strongest_pairs j (cartesian_pairs lowers uppers) in
+        Maybe.map (advance j rows)
+          (derive_shadows fuel j (proof_state state) pairs)
+
+  /// Project each variable in turn, retaining its original
+  /// bounds alongside the strongest projected inequalities. A
+  /// later projection can use the rounded bounds from an earlier
+  /// one. Stop as soon as a contradiction appears.
+  fun refine_bounds : (eq κ, decidable_order κ) ⇒
+      ℕ → list κ → elimination_state κ → Maybe.maybe (elimination_state κ) where
+    refine_bounds fuel [] state = Maybe.Just state |
+    refine_bounds fuel (j # rest) state =
+      Maybe.bind (project_bounds fuel j state) (λnext.
+        case active_contradiction next of
+          Maybe.Just row ⇒ Maybe.Just next
+        | Maybe.Nothing ⇒
+            let rows = active_rows state in
+            let kept = lower_rows j rows ++ upper_rows j rows in
+            let bounds = Dominance.prune (active_rows next) in
+            refine_bounds fuel rest
+              (EliminationState (proof_state next) (bounds ++ kept)))
+
+  /// With two variables, projecting one leaves scalar bounds on
+  /// the other. Make two passes in reverse order, so the second
+  /// can exploit the bounds from the first on both axes.
+  def refine_pair : (eq κ, decidable_order κ) ⇒
+      ℕ → list κ → list (constraint κ ℤ) →
+      Maybe.maybe (elimination_state κ) where
+    refine_pair fuel variables rows =
+      (case variables of
+         i # j # [] ⇒ refine_bounds fuel [j; i; j; i] (initial_elimination_state rows)
+       | _ ⇒ Maybe.Nothing)
+
+  /// Check any contradiction obtained by propagating scalar
+  /// bounds against the original rows.
+  def refined_search : (eq κ, decidable_order κ) ⇒
+      ℕ → list κ → list (constraint κ ℤ) → search_result certificate κ where
+    refined_search fuel variables rows =
+      (case refine_pair fuel variables rows of
+         Maybe.Nothing ⇒ GaveUp
+       | Maybe.Just state ⇒ finish_refutation rows state)
+
+end
+
+/// With numbering starting at zero each reference recovers the
+/// original row, even if some constraints occur more than once.
+lemma indexed_lookup:
+  assumes indexed: r ∈ indexed_rows_from 0 rows
+    shows nth rows (row_index r) = Maybe.Just (row_fact r)
+proof -
+  have lookup: ∃i. row_index r = start + i ∧ nth xs i = Maybe.Just (row_fact r)
+      if member: r ∈ indexed_rows_from start xs for xs start
+    using member
+  proof (induct xs arbitrary: start)
+    case (Cons x rest n)
+    have alternatives: r = IndexedRow x n ∨ r ∈ indexed_rows_from (Suc n) rest
+      using Cons.prems
+      by simp
+    have ?case if first: r = IndexedRow x n
+      by (witness Zero; simp add: first)
+    moreover have ?case if tail: r ∈ indexed_rows_from (Suc n) rest
+    proof -
+      obtain i where pos: row_index r = Suc n + i
+                 and selected: nth rest i = Maybe.Just (row_fact r)
+        using Cons.IH[OF tail]
+        by auto
+      show ?thesis
+        by (witness (Suc i); simp add: pos selected)
+    qed
+    ultimately show ?case
+      using alternatives
+      by auto
+  qed simp
+  show ?thesis
+    using lookup[OF indexed]
+    by auto
+qed
+
+/// Substitution can only remove variables from the pending list.
+lemma substitute_variables_pending:
+    fixes κ : {eq, decidable_order}
+      and variables : list κ
+  assumes done: substitute_variables fuel variables state = Maybe.Just (next, pending)
+      and member: i ∈ pending
+    shows i ∈ variables
+using done member
+proof (induct variables arbitrary: state pending)
+  case (Cons j rest start left)
+  let ?rows = active_rows start
+  let ?lowers = lower_rows j ?rows
+  let ?uppers = upper_rows j ?rows
+  show ?case
+  proof (cases find_unit j ?lowers ?uppers)
+    case Nothing
+    obtain tail where result: substitute_variables fuel rest start = Maybe.Just (next, tail)
+                  and kept: left = j # tail
+      using Cons.prems Nothing
+      by (cases substitute_variables fuel rest start) auto
+    show ?thesis
+      using Cons.IH[OF result] Cons.prems kept
+      by auto
+  next
+    case (Just pair)
+    obtain lower upper where split: pair = (lower, upper)
+      by (cases pair) auto
+    let ?work = substitution_pairs lower upper ?lowers ?uppers
+    obtain progress where result:
+        substitute_variables fuel rest (advance j ?rows progress) = Maybe.Just (next, left)
+      using Cons.prems Just split
+      by (cases derive_shadows fuel j (proof_state start) ?work) auto
+    show ?thesis
+      using Cons.IH[OF result] Cons.prems
+      by auto
+  qed
+qed auto
+
+/// Each input of the residual search regains its absolute row number.
+lemma absolute_index_source:
+  assumes found: nth rows i = Maybe.Just r
+    shows absolute_index rows (length rows) start i = row_index r
+using nth_member_bound[OF found]
+by (auto simp: absolute_index.def found)
+
+/// A derivation in position `k` after the residual inputs becomes the
+/// derivation in position `k` after the complete table.
+lemma absolute_index_derived:
+  fixes rows : list (indexed_row κ)
+    and start k : ℕ
+  shows absolute_index rows (length rows) start (length rows + k) = start + k
+proof -
+  have (length rows + k <? length rows) = False
+    by (simp; omega)
+  then show ?thesis
+    by (simp add: absolute_index.def)
+qed
+
+/// Each successful shadow consumes one unit of fuel. Too many pairs
+/// therefore force failure, regardless of the initial trace.
+lemma derive_shadows_excess:
+    fixes κ : {eq, decidable_order}
+      and variable : κ
+  assumes excess: fuel < length pairs
+    shows derive_shadows fuel variable state pairs = Maybe.Nothing
+using excess
+proof (induct fuel arbitrary: state pairs)
+  case (Zero initial rows)
+  then show ?case
+    by (cases rows) auto
+next
+  case (Suc k initial work)
+  obtain first rest where rows: work = first # rest
+    using Suc.prems
+    by (cases work) auto
+  obtain lower upper where head: first = (lower, upper)
+    by (cases first) auto
+  have spent: k < length rest
+    using Suc.prems
+    by (simp add: rows less_iff_suc_le)
+  have stopped: derive_shadows k variable s rest = Maybe.Nothing for s
+    by (rule Suc.IH[OF spent])
+  show ?case
+    by (cases append_real_shadow initial variable lower upper) (simp add: rows head stopped)
+qed
+
+/// Checking the budget in advance preserves the complete result,
+/// including the order and indices of the derived rows.
+theorem paired_shadows_eq:
+  fixes κ : {eq, decidable_order}
+    and variable : κ
+  shows paired_shadows fuel variable state lowers uppers =
+    derive_shadows fuel variable state (cartesian_pairs lowers uppers)
+proof (cases fuel <? length lowers ⋅ length uppers)
+  case True
+  then have excess: fuel < length (cartesian_pairs lowers uppers)
+    by (simp add: length_cartesian_pairs)
+  show ?thesis
+    by (simp add: True paired_shadows.def derive_shadows_excess[OF excess])
+next
+  case False
+  then show ?thesis
+    by (simp add: paired_shadows.def)
+qed
+
+/// The fallback preserves the rows, trace and indices of a successful
+/// unpruned pass.
+theorem recover_shadows_keeps:
+    fixes κ : {eq, decidable_order}
+      and variable : κ
+  assumes run: derive_shadows fuel variable state (cartesian_pairs lowers uppers) =
+            Maybe.Just progress
+    shows recover_shadows fuel variable state lowers uppers = Maybe.Just progress
+proof (cases fuel <? length lowers ⋅ length uppers)
+  case True
+  then have excess: fuel < length (cartesian_pairs lowers uppers)
+    by (simp add: length_cartesian_pairs)
+  from run show ?thesis
+    by (simp add: derive_shadows_excess[OF excess])
+next
+  case False
+  then show ?thesis
+    by (simp add: recover_shadows.def plan_shadows.def run)
+qed
+
+/// When the pairs do not outnumber the bounds, early substitution
+/// leaves every successful pass unchanged.
+theorem project_shadows_keeps:
+    fixes κ : {eq, decidable_order}
+      and variable : κ
+  assumes small: length lowers ⋅ length uppers ≤ length lowers + length uppers
+      and run: derive_shadows fuel variable state (cartesian_pairs lowers uppers) =
+            Maybe.Just progress
+    shows project_shadows fuel variable state lowers uppers = Maybe.Just progress
+proof -
+  have direct: (length lowers + length uppers <? length lowers ⋅ length uppers) = False
+    using small
+    by auto
+  show ?thesis
+    using recover_shadows_keeps[OF run]
+    by (simp add: project_shadows.def recover_shadows.def plan_shadows.def direct)
+qed
+
+/// Finishing can return a refutation only after the normalized checker accepts
+/// its exact trace.
+lemma finish_refutation_checked:
+    fixes κ : {decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result:
+        finish_refutation rows state = Refuted trace
+    shows Certificate.check
+      (normalise_constraints rows) trace = True
+using result
+proof -
+  obtain row where
+      active: active_contradiction state = Maybe.Just row
+    using result
+    by (cases active_contradiction state)
+      (auto simp: finish_refutation.def)
+  obtain updated copied where
+      appended:
+        append_combination (proof_state state) [weighted 1 row] 0 =
+          Maybe.Just (updated, copied)
+    using result active
+    by (cases append_combination (proof_state state) [weighted 1 row] 0)
+      (auto simp: finish_refutation.def)
+  have certified:
+      certify_refutation rows (certificate_trace updated) = Refuted trace
+    using result active appended
+    by (simp add: finish_refutation.def)
+  show ?thesis
+    using certify_refutation_checked[OF certified]
+    by auto
+qed
+
+/// Propagating bounds changes the active rows, but the final
+/// certificate still has to justify each step from the original input.
+lemma refined_search_checked:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result: refined_search fuel variables rows = Refuted trace
+    shows Certificate.check (normalise_constraints rows) trace = True
+proof -
+  obtain state where finished: finish_refutation rows state = Refuted trace
+    using result
+    by (cases refine_pair fuel variables rows) (auto simp: refined_search.def)
+  show ?thesis
+    by (rule finish_refutation_checked[OF finished])
+qed
+
+/// A reported search refutation is always accepted for the normalized source.
+theorem search_refuted_checked:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result: search fuel variables rows = Refuted trace
+    shows Certificate.check
+      (normalise_constraints rows) trace = True
+proof -
+  obtain state where
+      eliminated:
+        eliminate_variables fuel variables
+          (initial_elimination_state rows) = Maybe.Just state
+      and finished: finish_refutation rows state = Refuted trace
+    using result
+    by (cases eliminate_variables fuel variables
+        (initial_elimination_state rows))
+      (auto simp: search.def)
+  show ?thesis
+    using finished
+    by (rule finish_refutation_checked)
+qed
+
+/// Every reported search refutation excludes a solution of the source rows.
+theorem search_refuted_sound:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result: search fuel variables rows = Refuted trace
+    shows ¬ ∃x. ∀c ← rows. holds c x
+proof -
+  have accepted:
+      Certificate.check
+        (normalise_constraints rows) trace = True
+    using result
+    by (rule search_refuted_checked)
+  show ?thesis
+    using check_normalised_sound[OF accepted]
+    by (simp add: list.every_member)
+qed
+
+/// All six pairs fit, but two suffice. The lower bound $0 ≤ x$
+/// is redundant and substituting $x = y$ leaves two inequalities
+/// with the original five rows still available for replay.
+example early_substitution:
+  shows
+    (case eliminate_one 6 (0 : ℕ) (initial_elimination_state
+        [Constraint [(0, -1)] False 0;
+         Constraint [(0, 1); (1, -1)] False 0;
+         Constraint [(0, -1)] False (-1);
+         Constraint [(0, -1); (1, 1)] False 0;
+         Constraint [(0, 1)] False 0]) of
+       Maybe.Nothing ⇒ []
+     | Maybe.Just state ⇒ map row_index (active_rows state)) = [6; 8]
+by compute
+
+/// The four pairs for $x$ exceed the budget. Substituting $x = y$
+/// instead gives the two incompatible bounds $1 ≤ y$ and $y ≤ 0$.
+example unit_gap_refuted:
+  shows
+    (case search 2 [0; 1]
+        [Constraint [((0 : ℕ), -1)] False (-1);
+         Constraint [(0, 1); (1, -1)] False 0;
+         Constraint [(0, -1); (1, 1)] False 0;
+         Constraint [(0, 1)] False 0] of
+       Refuted trace ⇒ True
+     | Satisfiable valuation ⇒ False
+     | GaveUp ⇒ False) = True
+by compute
+
+/// Of the two lower bounds $0 ≤ x$ and $1 ≤ x$, only the latter
+/// is needed to contradict $x ≤ 0$. One pair therefore suffices.
+example pruned_gap_refuted:
+  shows
+    (case search 1 [0]
+        [Constraint [((0 : ℕ), -1)] False 0;
+         Constraint [(0, -1)] False (-1);
+         Constraint [(0, 1)] False 0] of
+       Refuted trace ⇒ True
+     | Satisfiable valuation ⇒ False
+     | GaveUp ⇒ False) = True
+by compute
+
+/// A one-variable gap is refuted by one real-shadow pair and a final copied
+/// contradiction: `-x ≤ -1` and `x ≤ 0` cannot both hold over the integers.
+example real_shadow_gap_refuted:
+  shows
+    (case search 1 [0]
+        [Constraint [((0 : ℕ), -1)] False (-1);
+         Constraint [((0 : ℕ), 1)] False 0] of
+       Refuted trace ⇒ True
+     | Satisfiable valuation ⇒ False
+     | GaveUp ⇒ False) = True
+by compute

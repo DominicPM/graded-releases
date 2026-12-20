@@ -1,0 +1,845 @@
+/// The decision levels of the engine and the trail positions at which they
+/// begin.
+///
+/// Decision level `k` begins at trail position `level_start s k`, read from
+/// the control stack ([`level_start`]). The levels are
+/// [ordered][`levels_ordered`] when the control stack has an entry for the
+/// current level, the open levels begin in order along the trail and the
+/// current level begins within it; every level up to the current one then
+/// begins within the trail ([`level_start_assigned`]). Levels may be empty,
+/// as when an assumption that already holds opens one. Assigning at any
+/// level, opening a level with room on the control stack and backtracking
+/// keep the levels ordered. Deciding an unassigned literal keeps the trail
+/// consistent and the levels ordered and begins a new level at the decision
+/// ([`decide_consistent`]); backtracking below the current level keeps both
+/// and cuts the trail to the literals before the next level
+/// ([`backtrack_consistent`]). The engine [records][`levels_recorded`] the
+/// trail position of each trail literal and a level no higher than that of
+/// the level in which it lies. Assigning at a level no higher than the
+/// current one ([`levels_recorded_assign_at`]), opening a level, deciding and
+/// backtracking keep these records. Everything holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.State.Levels where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+open import Function.Basic
+open import Logic.Propositional.CNF.Encoding
+import Logic.Propositional.CNF.Proof.Propagation as Propagation
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+/// The order of the levels along the trail.
+section Control
+
+/// The decision levels are ordered: the control stack has an entry for the
+/// current level, the open levels begin in order along the trail, and the
+/// current level begins within it.
+def levels_ordered : solver τ γ → prop where
+  levels_ordered s =
+    (level s < Array.length (control s) ∧
+     (∀k. k < level s ⇒ level_start s k ≤ level_start s (Suc k)) ∧
+     level_start s (level s) ≤ assigned s)
+
+/// Whether the levels are ordered depends only on the control stack, the
+/// current level and the number of assigned literals.
+lemma levels_ordered_same:
+  assumes same: control t = control s ∧ level t = level s ∧ assigned t = assigned s
+    shows levels_ordered t ⇔ levels_ordered s
+using same
+by (simp add: levels_ordered.def level_start.def)
+
+/// Ordered levels begin in order up to the current one.
+lemma level_start_monotone:
+  assumes ordered: levels_ordered s
+      and lower: j ≤ k
+      and current: k ≤ level s
+    shows level_start s j ≤ level_start s k
+using lower current
+proof (induct k)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc m)
+  have below: m < level s
+    using Suc.prems
+    by omega
+  have step: level_start s m ≤ level_start s (Suc m)
+    using ordered below
+    by (simp add: levels_ordered.def)
+  show ?case
+  proof (cases (j = Suc m))
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    have j ≤ m ∧ m ≤ level s
+      using Suc.prems False
+      by omega
+    then have level_start s j ≤ level_start s m
+      using Suc.IH
+      by simp
+    then show ?thesis
+      using step
+      by omega
+  qed
+qed
+
+/// Every level up to the current one begins within the trail.
+lemma level_start_assigned:
+  assumes ordered: levels_ordered s
+      and current: k ≤ level s
+    shows level_start s k ≤ assigned s
+proof -
+  have level_start s k ≤ level_start s (level s)
+    using level_start_monotone[OF ordered current]
+    by simp
+  moreover have level_start s (level s) ≤ assigned s
+    using ordered
+    by (simp add: levels_ordered.def)
+  ultimately show ?thesis
+    by omega
+qed
+
+/// The engine without assignments has ordered levels.
+lemma levels_ordered_initial:
+  fixes o : options
+    and n i : ℕ
+    and t : τ
+  shows levels_ordered (initial o n i t : solver τ γ)
+by (simp add: levels_ordered.def level_start.def initial.def)
+
+/// Assigning at any level keeps the control stack and the current level and
+/// counts the literal.
+lemma assign_at_levels:
+  shows control (assign_at s l r d) = control s ∧ level (assign_at s l r d) = level s ∧
+    assigned (assign_at s l r d) = Suc (assigned s)
+by (simp add: assign_at.def)
+
+/// Assigning at the current level keeps the control stack and the level.
+lemma assign_levels:
+  shows control (assign s l r) = control s ∧ level (assign s l r) = level s
+by (simp add: assign.def assign_at.def)
+
+/// Assigning at any level keeps the levels ordered.
+lemma levels_ordered_assign_at:
+  assumes ordered: levels_ordered s
+    shows levels_ordered (assign_at s l r d)
+proof -
+  have current: level_start s (level s) ≤ Suc (assigned s)
+    using ordered
+    by (simp add: levels_ordered.def; omega)
+  show ?thesis
+    using ordered assign_at_levels[of s l r d] current
+    by (simp add: levels_ordered.def level_start.def)
+qed
+
+/// Assigning at the current level keeps the levels ordered.
+lemma levels_ordered_assign:
+  assumes ordered: levels_ordered s
+    shows levels_ordered (assign s l r)
+using levels_ordered_assign_at[OF ordered, of l r (level s)]
+by (simp add: assign.def)
+
+/// Opening a level.
+section Opening
+
+/// Opening a level records the end of the trail as its beginning, moves to
+/// it, and keeps the values, the trail and the number of variables.
+lemma open_level_fields:
+  shows values (open_level s) = values s ∧ trail (open_level s) = trail s ∧
+    assigned (open_level s) = assigned s ∧ variables (open_level s) = variables s ∧
+    control (open_level s) = Array.set (control s) (Suc (level s)) (assigned s) ∧
+    level (open_level s) = Suc (level s)
+by (simp add: open_level.def)
+
+/// Opening a level keeps the views and the consistency of the trail.
+lemma views_open_level:
+  fixes s : solver τ γ
+  shows assignment (open_level s) = assignment s ∧
+    trail_literals (open_level s) = trail_literals s ∧
+    (trail_consistent (open_level s) ⇔ trail_consistent s)
+by (rule views_same) (simp add: open_level_fields)
+
+/// Opening a level with room on the control stack keeps the levels ordered,
+/// begins the new level at the end of the trail and keeps the beginnings of
+/// the others.
+lemma levels_ordered_open_level:
+  assumes ordered: levels_ordered s
+      and room: Suc (level s) < Array.length (control s)
+    shows levels_ordered (open_level s) ∧
+      level_start (open_level s) (Suc (level s)) = assigned s ∧
+      (∀k. k ≤ level s ⇒ level_start (open_level s) k = level_start s k)
+proof -
+  have fields: control (open_level s) = Array.set (control s) (Suc (level s)) (assigned s) ∧
+      level (open_level s) = Suc (level s) ∧ assigned (open_level s) = assigned s
+    by (simp add: open_level_fields)
+  have new: level_start (open_level s) (Suc (level s)) = assigned s
+    using fields room
+    by (simp add: level_start.def)
+  have old: level_start (open_level s) k = level_start s k if below: k ≤ level s for k
+  proof -
+    have Suc (level s) ≠ k
+      using below
+      by omega
+    then show ?thesis
+      using fields
+      by (simp add: level_start.def)
+  qed
+  have steps: level_start (open_level s) k ≤ level_start (open_level s) (Suc k)
+      if below: k < Suc (level s) for k
+  proof (cases (k = level s))
+    case True
+    have level_start s (level s) ≤ assigned s
+      using ordered
+      by (simp add: levels_ordered.def)
+    then show ?thesis
+      using True old[of k] new
+      by simp
+  next
+    case False
+    have earlier: k ≤ level s ∧ Suc k ≤ level s ∧ k < level s
+      using below False
+      by omega
+    have level_start s k ≤ level_start s (Suc k)
+      using ordered earlier
+      by (simp add: levels_ordered.def)
+    then show ?thesis
+      using earlier old[of k] old[of (Suc k)]
+      by simp
+  qed
+  have ordered_after: levels_ordered (open_level s)
+    using fields room steps new
+    by (simp add: levels_ordered.def)
+  show ?thesis
+    using ordered_after new old
+    by auto
+qed
+
+/// Deciding a literal.
+section Deciding
+
+/// Deciding a literal changes nothing but the counts beyond assigning it with
+/// no reason at a newly opened level.
+lemma decide_fields:
+  shows values (decide_literal s l) = values (assign (open_level s) l 0) ∧
+    trail (decide_literal s l) = trail (assign (open_level s) l 0) ∧
+    assigned (decide_literal s l) = assigned (assign (open_level s) l 0) ∧
+    variables (decide_literal s l) = variables (assign (open_level s) l 0) ∧
+    control (decide_literal s l) = control (assign (open_level s) l 0) ∧
+    level (decide_literal s l) = level (assign (open_level s) l 0)
+by (simp add: decide_literal.def)
+
+/// Deciding an unassigned literal with room on the control stack keeps the
+/// trail consistent and the levels ordered, sets the literal in the
+/// assignment array and puts it at the front of the trail, at the beginning
+/// of a new level.
+theorem decide_consistent:
+  assumes consistent: trail_consistent s
+      and ordered: levels_ordered s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and room: Suc (level s) < Array.length (control s)
+    shows trail_consistent (decide_literal s l) ∧ levels_ordered (decide_literal s l) ∧
+      assignment (decide_literal s l) = Propagation.set_literal (assignment s) (read_literal l) ∧
+      trail_literals (decide_literal s l) = read_literal l # trail_literals s ∧
+      level (decide_literal s l) = Suc (level s) ∧
+      level_start (decide_literal s l) (Suc (level s)) = assigned s
+proof -
+  have opened: values (open_level s) = values s ∧ trail (open_level s) = trail s ∧
+      assigned (open_level s) = assigned s ∧ variables (open_level s) = variables s ∧
+      level (open_level s) = Suc (level s)
+    by (simp add: open_level_fields)
+  have opened_views: assignment (open_level s) = assignment s ∧
+      trail_literals (open_level s) = trail_literals s ∧ trail_consistent (open_level s)
+    using views_open_level[of s] consistent
+    by simp
+  have opened_code: l < variables (open_level s) + variables (open_level s)
+    using code opened
+    by simp
+  have opened_unset: value (open_level s) l = Unassigned
+    using unset opened
+    by (simp add: value.def)
+  have opened_consistent: trail_consistent (open_level s)
+    using opened_views
+    by simp
+  have assigned_views: trail_consistent (assign (open_level s) l 0) ∧
+      assignment (assign (open_level s) l 0) =
+        Propagation.set_literal (assignment (open_level s)) (read_literal l) ∧
+      trail_literals (assign (open_level s) l 0) = read_literal l # trail_literals (open_level s)
+    by (rule trail_consistent_assign[OF opened_consistent opened_code opened_unset])
+  have levels_opened: levels_ordered (open_level s) ∧
+      level_start (open_level s) (Suc (level s)) = assigned s ∧
+      (∀k. k ≤ level s ⇒ level_start (open_level s) k = level_start s k)
+    by (rule levels_ordered_open_level[OF ordered room])
+  have levels_assigned: levels_ordered (assign (open_level s) l 0)
+    using levels_opened levels_ordered_assign[of (open_level s) l 0]
+    by simp
+  have fields: values (decide_literal s l) = values (assign (open_level s) l 0) ∧
+      trail (decide_literal s l) = trail (assign (open_level s) l 0) ∧
+      assigned (decide_literal s l) = assigned (assign (open_level s) l 0) ∧
+      variables (decide_literal s l) = variables (assign (open_level s) l 0) ∧
+      control (decide_literal s l) = control (assign (open_level s) l 0) ∧
+      level (decide_literal s l) = level (assign (open_level s) l 0)
+    by (rule decide_fields)
+  have decided_views: assignment (decide_literal s l) = assignment (assign (open_level s) l 0) ∧
+      trail_literals (decide_literal s l) = trail_literals (assign (open_level s) l 0) ∧
+      (trail_consistent (decide_literal s l) ⇔ trail_consistent (assign (open_level s) l 0))
+    by (rule views_same) (simp add: fields)
+  have decided_levels: levels_ordered (decide_literal s l)
+    using levels_assigned levels_ordered_same[of (decide_literal s l) (assign (open_level s) l 0)]
+      fields
+    by simp
+  have decided_start: level_start (decide_literal s l) (Suc (level s)) = assigned s
+    using fields assign_levels[of (open_level s) l 0] levels_opened
+    by (simp add: level_start.def)
+  have decided_level: level (decide_literal s l) = Suc (level s)
+    using fields assign_levels[of (open_level s) l 0] opened
+    by simp
+  show ?thesis
+    using assigned_views opened_views decided_views decided_levels decided_start decided_level
+    by simp
+qed
+
+/// Backtracking.
+section Backtracking
+
+/// Backtracking below the current level returns to the target level and
+/// keeps the control stack.
+lemma backtrack_levels:
+  assumes above: k < level s
+    shows control (backtrack s k) = control s ∧ level (backtrack s k) = k
+proof -
+  have stays: ¬(level s ≤ k)
+    using above
+    by omega
+  show ?thesis
+    using stays
+    by (cases (Mode.stable (mode s))) (auto simp: backtrack.def)
+qed
+
+/// Backtracking at or above the current level changes nothing.
+lemma backtrack_above:
+  assumes below: level s ≤ k
+    shows backtrack s k = s
+using below
+by (simp add: backtrack.def)
+
+/// Backtracking keeps the levels ordered.
+lemma levels_ordered_backtrack:
+  assumes ordered: levels_ordered s
+    shows levels_ordered (backtrack s k)
+proof (cases (k < level s))
+  case False
+  have level s ≤ k
+    using False
+    by omega
+  then show ?thesis
+    using ordered backtrack_above
+    by simp
+next
+  case True
+  have levels: control (backtrack s k) = control s ∧ level (backtrack s k) = k
+    by (rule backtrack_levels[OF True])
+  have counted: assigned (backtrack s k) = level_start s (Suc k)
+    using backtrack_fields[OF True]
+    by simp
+  have start: level_start (backtrack s k) j = level_start s j for j
+    using levels
+    by (simp add: level_start.def)
+  have room: k < Array.length (control s)
+    using ordered True
+    by (simp add: levels_ordered.def; omega)
+  have steps: level_start s j ≤ level_start s (Suc j) if below: j < k for j
+  proof -
+    have j < level s
+      using below True
+      by omega
+    then show ?thesis
+      using ordered
+      by (simp add: levels_ordered.def)
+  qed
+  have last: level_start s k ≤ level_start s (Suc k)
+    using ordered True
+    by (simp add: levels_ordered.def)
+  show ?thesis
+    using levels counted start room steps last
+    by (simp add: levels_ordered.def)
+qed
+
+/// Backtracking below the current level, from a consistent trail with
+/// ordered levels, keeps both and cuts the trail to the literals before the
+/// beginning of the next level.
+theorem backtrack_consistent:
+  assumes consistent: trail_consistent s
+      and ordered: levels_ordered s
+      and above: k < level s
+    shows trail_consistent (backtrack s k) ∧ levels_ordered (backtrack s k) ∧
+      trail_literals (backtrack s k) = trail_prefix s (level_start s (Suc k))
+proof -
+  have next_level: Suc k ≤ level s
+    using above
+    by omega
+  have started: level_start s (Suc k) ≤ assigned s
+    by (rule level_start_assigned[OF ordered next_level])
+  have cut: trail_consistent (backtrack s k) ∧
+      trail_literals (backtrack s k) = trail_prefix s (level_start s (Suc k))
+    by (rule trail_consistent_backtrack[OF consistent above started])
+  have levels: levels_ordered (backtrack s k)
+    by (rule levels_ordered_backtrack[OF ordered])
+  show ?thesis
+    using cut levels
+    by simp
+qed
+
+/// The levels, reasons and positions recorded for the trail literals.
+section Recorded levels
+
+/// The trail records the levels and positions of its literals: the arrays of
+/// levels, reasons and positions have an entry for each variable, the
+/// variable of each trail literal records its position and a level no higher
+/// than the current one, and a literal before the beginning of level `k + 1`
+/// has level at most `k`.
+def levels_recorded : solver τ γ → prop where
+  levels_recorded s =
+    (Array.length (levels s) = variables s ∧ Array.length (reasons s) = variables s ∧
+     Array.length (positions s) = variables s ∧
+     (∀q. q < assigned s ⇒
+        position_of s (variable (trail_at s q)) = q ∧
+        level_of s (variable (trail_at s q)) ≤ level s) ∧
+     (∀k q. k < level s ⇒ q < level_start s (Suc k) ⇒ q < assigned s ⇒
+        level_of s (variable (trail_at s q)) ≤ k))
+
+/// Whether the levels are recorded depends only on the arrays of levels,
+/// reasons and positions, the trail, the control stack and the counts.
+lemma levels_recorded_same:
+  assumes same: levels t = levels s ∧ reasons t = reasons s ∧ positions t = positions s ∧
+      trail t = trail s ∧ assigned t = assigned s ∧ variables t = variables s ∧
+      control t = control s ∧ level t = level s
+    shows levels_recorded t ⇔ levels_recorded s
+using same
+by (simp add: levels_recorded.def level_of.def position_of.def trail_at.def level_start.def)
+
+/// The variable of a literal with a value records the trail position of a
+/// literal of that variable.
+lemma position_assigned:
+  assumes recorded: levels_recorded s
+      and consistent: trail_consistent s
+      and set: value s l ≠ Unassigned
+    shows position_of s (variable l) < assigned s ∧
+      variable (trail_at s (position_of s (variable l))) = variable l
+proof -
+  obtain q where position: q < assigned s and same: variable (trail_at s q) = variable l
+    using assigned_on_trail[OF consistent set]
+    by auto
+  have position_of s (variable (trail_at s q)) = q
+    using recorded position
+    by (simp add: levels_recorded.def)
+  then show ?thesis
+    using position same
+    by simp
+qed
+
+/// The variable of a literal with a value is a variable of the engine, and
+/// records a level no higher than the current one.
+lemma level_assigned:
+  assumes recorded: levels_recorded s
+      and consistent: trail_consistent s
+      and set: value s l ≠ Unassigned
+    shows level_of s (variable l) ≤ level s ∧ variable l < variables s
+proof -
+  obtain q where position: q < assigned s
+      and same: variable (trail_at s q) = variable l
+    using assigned_on_trail[OF consistent set]
+    by auto
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have bounded: level_of s (variable (trail_at s q)) ≤ level s
+    using recorded position
+    by (simp add: levels_recorded.def)
+  have small: variable l < variables s
+    using code_below[OF value_code[OF agree set]]
+    by simp
+  show ?thesis
+    using bounded small same
+    by simp
+qed
+
+/// A variable with a nonzero reason is a variable of an engine that records
+/// its levels, whose reason array has an entry for each variable.
+lemma reason_variable_below:
+  assumes recorded: levels_recorded s
+      and set: reason_of s v ≠ 0
+    shows v < variables s
+proof (cases (v < Array.length (reasons s)))
+  case True
+  then show ?thesis
+    using recorded
+    by (simp add: levels_recorded.def)
+next
+  case False
+  have Array.get (reasons s) v = Nothing
+    using Array.get_none_iff[of (reasons s) v] False
+    by (simp; omega)
+  then show ?thesis
+    using set
+    by (simp add: reason_of.def)
+qed
+
+/// The engine without assignments records its levels.
+lemma levels_recorded_initial:
+  fixes o : options
+    and n i : ℕ
+    and t : τ
+  shows levels_recorded (initial o n i t : solver τ γ)
+by (simp add: levels_recorded.def initial.def)
+
+/// Assigning at a level writes the literal's level, reason and position, and
+/// the literal at the end of the trail.
+lemma assign_at_records:
+  shows levels (assign_at s l r d) = Array.set (levels s) (variable l) d ∧
+    reasons (assign_at s l r d) = Array.set (reasons s) (variable l) r ∧
+    positions (assign_at s l r d) = Array.set (positions s) (variable l) (assigned s) ∧
+    trail (assign_at s l r d) = Array.set (trail s) (assigned s) l ∧
+    variables (assign_at s l r d) = variables s
+by (simp add: assign_at.def)
+
+/// Assigning an unassigned literal of a consistent trail with ordered and
+/// recorded levels, at a level no higher than the current one, keeps the
+/// levels recorded and records the literal's level, reason and position.
+lemma levels_recorded_assign_at:
+  assumes recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and consistent: trail_consistent s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and low: d ≤ level s
+    shows levels_recorded (assign_at s l r d) ∧ level_of (assign_at s l r d) (variable l) = d ∧
+      reason_of (assign_at s l r d) (variable l) = r ∧
+      position_of (assign_at s l r d) (variable l) = assigned s
+proof -
+  have room: assigned s < Array.length (trail s)
+    by (rule trail_room[OF consistent code unset])
+  have small: variable l < variables s
+    using code_below[OF code]
+    by simp
+  have sizes: Array.length (levels s) = variables s ∧ Array.length (reasons s) = variables s ∧
+      Array.length (positions s) = variables s
+    using recorded
+    by (simp add: levels_recorded.def)
+  have fields: levels (assign_at s l r d) = Array.set (levels s) (variable l) d ∧
+      reasons (assign_at s l r d) = Array.set (reasons s) (variable l) r ∧
+      positions (assign_at s l r d) = Array.set (positions s) (variable l) (assigned s) ∧
+      trail (assign_at s l r d) = Array.set (trail s) (assigned s) l ∧
+      variables (assign_at s l r d) = variables s
+    by (rule assign_at_records)
+  have counts: control (assign_at s l r d) = control s ∧ level (assign_at s l r d) = level s ∧
+      assigned (assign_at s l r d) = Suc (assigned s)
+    by (rule assign_at_levels)
+  have own: level_of (assign_at s l r d) (variable l) = d ∧
+      reason_of (assign_at s l r d) (variable l) = r ∧
+      position_of (assign_at s l r d) (variable l) = assigned s
+    using fields sizes small
+    by (simp add: level_of.def reason_of.def position_of.def)
+  have at_end: trail_at (assign_at s l r d) (assigned s) = l
+    using fields room
+    by (simp add: trail_at.def)
+  have earlier: trail_at (assign_at s l r d) q = trail_at s q if below: q < assigned s for q
+  proof -
+    have assigned s ≠ q
+      using below
+      by omega
+    then show ?thesis
+      using fields
+      by (simp add: trail_at.def)
+  qed
+  have others: level_of (assign_at s l r d) (variable (trail_at s q)) =
+      level_of s (variable (trail_at s q)) ∧
+      position_of (assign_at s l r d) (variable (trail_at s q)) =
+      position_of s (variable (trail_at s q)) if below: q < assigned s for q
+  proof -
+    have variable l ≠ variable (trail_at s q)
+      using trail_variable_unassigned[OF consistent below unset]
+      by auto
+    then show ?thesis
+      using fields
+      by (simp add: level_of.def position_of.def)
+  qed
+  have positions_after:
+      position_of (assign_at s l r d) (variable (trail_at (assign_at s l r d) q)) = q ∧
+      level_of (assign_at s l r d) (variable (trail_at (assign_at s l r d) q)) ≤ level s
+      if below: q < Suc (assigned s) for q
+  proof (cases (q = assigned s))
+    case True
+    then show ?thesis
+      using at_end own low
+      by simp
+  next
+    case False
+    have older: q < assigned s
+      using below False
+      by omega
+    have position_of s (variable (trail_at s q)) = q ∧
+        level_of s (variable (trail_at s q)) ≤ level s
+      using recorded older
+      by (simp add: levels_recorded.def)
+    then show ?thesis
+      using earlier[OF older] others[OF older]
+      by simp
+  qed
+  have starts_after: level_of (assign_at s l r d) (variable (trail_at (assign_at s l r d) q)) ≤ k
+      if lower: k < level s and before: q < level_start s (Suc k) for k q
+  proof -
+    have Suc k ≤ level s
+      using lower
+      by omega
+    then have level_start s (Suc k) ≤ assigned s
+      by (rule level_start_assigned[OF ordered])
+    then have older: q < assigned s
+      using before
+      by omega
+    have level_of s (variable (trail_at s q)) ≤ k
+      using recorded lower before older
+      by (simp add: levels_recorded.def)
+    then show ?thesis
+      using earlier[OF older] others[OF older]
+      by simp
+  qed
+  have starts_same: level_start (assign_at s l r d) j = level_start s j for j
+    using counts
+    by (simp add: level_start.def)
+  have recorded_after: levels_recorded (assign_at s l r d)
+    using sizes fields counts positions_after starts_after starts_same
+    by (simp add: levels_recorded.def)
+  show ?thesis
+    using recorded_after own
+    by simp
+qed
+
+/// Opening a level with room on the control stack keeps the levels recorded.
+lemma levels_recorded_open_level:
+  assumes recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and room: Suc (level s) < Array.length (control s)
+    shows levels_recorded (open_level s)
+proof -
+  have records: levels (open_level s) = levels s ∧ reasons (open_level s) = reasons s ∧
+      positions (open_level s) = positions s ∧ trail (open_level s) = trail s ∧
+      assigned (open_level s) = assigned s ∧ variables (open_level s) = variables s ∧
+      level (open_level s) = Suc (level s)
+    by (simp add: open_level.def)
+  have read: level_of (open_level s) v = level_of s v ∧
+      position_of (open_level s) v = position_of s v for v
+    using records
+    by (simp add: level_of.def position_of.def)
+  have read_trail: trail_at (open_level s) q = trail_at s q for q
+    using records
+    by (simp add: trail_at.def)
+  have starts: level_start (open_level s) (Suc (level s)) = assigned s ∧
+      (∀k. k ≤ level s ⇒ level_start (open_level s) k = level_start s k)
+    using levels_ordered_open_level[OF ordered room]
+    by simp
+  have positions_old: position_of s (variable (trail_at s q)) = q ∧
+      level_of s (variable (trail_at s q)) ≤ level s if older: q < assigned s for q
+    using recorded older
+    by (simp add: levels_recorded.def)
+  have starts_after: level_of s (variable (trail_at s q)) ≤ k
+      if lower: k < Suc (level s) and before: q < level_start (open_level s) (Suc k)
+      and older: q < assigned s for k q
+  proof (cases (k = level s))
+    case True
+    then show ?thesis
+      using positions_old[OF older]
+      by simp
+  next
+    case False
+    have earlier: k < level s ∧ Suc k ≤ level s
+      using lower False
+      by omega
+    have q < level_start s (Suc k)
+      using before starts earlier
+      by simp
+    then show ?thesis
+      using recorded earlier older
+      by (simp add: levels_recorded.def)
+  qed
+  have sizes: Array.length (levels s) = variables s ∧ Array.length (reasons s) = variables s ∧
+      Array.length (positions s) = variables s
+    using recorded
+    by (simp add: levels_recorded.def)
+  have positions_after: position_of s (variable (trail_at s q)) = q ∧
+      level_of s (variable (trail_at s q)) ≤ Suc (level s) if older: q < assigned s for q
+  proof -
+    have placed: position_of s (variable (trail_at s q)) = q
+      using positions_old[OF older]
+      by simp
+    have level_of s (variable (trail_at s q)) ≤ level s
+      using positions_old[OF older]
+      by simp
+    then have level_of s (variable (trail_at s q)) ≤ Suc (level s)
+      by omega
+    then show ?thesis
+      using placed
+      by simp
+  qed
+  show ?thesis
+    using records read read_trail sizes positions_after starts_after
+    by (simp add: levels_recorded.def)
+qed
+
+/// Deciding records the decision's level, reason and position as assigning
+/// it at a newly opened level does.
+lemma decide_records:
+  shows levels (decide_literal s l) = levels (assign (open_level s) l 0) ∧
+    reasons (decide_literal s l) = reasons (assign (open_level s) l 0) ∧
+    positions (decide_literal s l) = positions (assign (open_level s) l 0)
+by (simp add: decide_literal.def)
+
+/// Deciding an unassigned literal with room on the control stack keeps the
+/// levels recorded.
+lemma levels_recorded_decide:
+  assumes recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and consistent: trail_consistent s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and room: Suc (level s) < Array.length (control s)
+    shows levels_recorded (decide_literal s l)
+proof -
+  have opened: values (open_level s) = values s ∧ variables (open_level s) = variables s
+    by (simp add: open_level_fields)
+  have recorded_opened: levels_recorded (open_level s)
+    by (rule levels_recorded_open_level[OF recorded ordered room])
+  have ordered_opened: levels_ordered (open_level s)
+    using levels_ordered_open_level[OF ordered room]
+    by simp
+  have consistent_opened: trail_consistent (open_level s)
+    using views_open_level[of s] consistent
+    by simp
+  have code_opened: l < variables (open_level s) + variables (open_level s)
+    using code opened
+    by simp
+  have unset_opened: value (open_level s) l = Unassigned
+    using unset opened
+    by (simp add: value.def)
+  have assigned_recorded: levels_recorded (assign_at (open_level s) l 0 (level (open_level s)))
+    using levels_recorded_assign_at[OF recorded_opened ordered_opened consistent_opened code_opened
+        unset_opened, of (level (open_level s)) 0]
+    by simp
+  have same: levels (decide_literal s l) = levels (assign (open_level s) l 0) ∧
+      reasons (decide_literal s l) = reasons (assign (open_level s) l 0) ∧
+      positions (decide_literal s l) = positions (assign (open_level s) l 0) ∧
+      trail (decide_literal s l) = trail (assign (open_level s) l 0) ∧
+      assigned (decide_literal s l) = assigned (assign (open_level s) l 0) ∧
+      variables (decide_literal s l) = variables (assign (open_level s) l 0) ∧
+      control (decide_literal s l) = control (assign (open_level s) l 0) ∧
+      level (decide_literal s l) = level (assign (open_level s) l 0)
+    using decide_records[of s l] decide_fields[of s l]
+    by simp
+  show ?thesis
+    using levels_recorded_same[OF same] assigned_recorded
+    by (simp add: assign.def)
+qed
+
+/// Backtracking keeps the arrays of levels, reasons and positions.
+lemma backtrack_records:
+  assumes above: k < level s
+    shows levels (backtrack s k) = levels s ∧ reasons (backtrack s k) = reasons s ∧
+      positions (backtrack s k) = positions s
+proof -
+  have stays: ¬(level s ≤ k)
+    using above
+    by omega
+  show ?thesis
+    using stays
+    by (cases (Mode.stable (mode s))) (auto simp: backtrack.def)
+qed
+
+/// Backtracking keeps the levels recorded.
+lemma levels_recorded_backtrack:
+  assumes recorded: levels_recorded s
+      and ordered: levels_ordered s
+    shows levels_recorded (backtrack s k)
+proof (cases (k < level s))
+  case False
+  have level s ≤ k
+    using False
+    by omega
+  then show ?thesis
+    using recorded backtrack_above
+    by simp
+next
+  case True
+  have records: levels (backtrack s k) = levels s ∧ reasons (backtrack s k) = reasons s ∧
+      positions (backtrack s k) = positions s
+    by (rule backtrack_records[OF True])
+  have fields: trail (backtrack s k) = trail s ∧
+      assigned (backtrack s k) = level_start s (Suc k) ∧ variables (backtrack s k) = variables s
+    using backtrack_fields[OF True]
+    by simp
+  have levels: control (backtrack s k) = control s ∧ level (backtrack s k) = k
+    by (rule backtrack_levels[OF True])
+  have read: level_of (backtrack s k) v = level_of s v ∧
+      position_of (backtrack s k) v = position_of s v for v
+    using records
+    by (simp add: level_of.def position_of.def)
+  have read_trail: trail_at (backtrack s k) q = trail_at s q for q
+    using fields
+    by (simp add: trail_at.def)
+  have read_start: level_start (backtrack s k) j = level_start s j for j
+    using levels
+    by (simp add: level_start.def)
+  have started: level_start s (Suc k) ≤ assigned s
+  proof -
+    have Suc k ≤ level s
+      using True
+      by omega
+    then show ?thesis
+      by (rule level_start_assigned[OF ordered])
+  qed
+  have sizes: Array.length (levels s) = variables s ∧ Array.length (reasons s) = variables s ∧
+      Array.length (positions s) = variables s
+    using recorded
+    by (simp add: levels_recorded.def)
+  have positions_after: position_of s (variable (trail_at s q)) = q ∧
+      level_of s (variable (trail_at s q)) ≤ k if cut: q < level_start s (Suc k) for q
+  proof -
+    have older: q < assigned s
+      using cut started
+      by omega
+    have placed: position_of s (variable (trail_at s q)) = q
+      using recorded older
+      by (simp add: levels_recorded.def)
+    have level_of s (variable (trail_at s q)) ≤ k
+      using recorded True cut older
+      by (simp add: levels_recorded.def)
+    then show ?thesis
+      using placed
+      by simp
+  qed
+  have starts_after: level_of s (variable (trail_at s q)) ≤ j
+      if lower: j < k and before: q < level_start s (Suc j) and cut: q < level_start s (Suc k)
+      for j q
+  proof -
+    have j < level s ∧ q < assigned s
+      using lower True cut started
+      by omega
+    then show ?thesis
+      using recorded before
+      by (simp add: levels_recorded.def)
+  qed
+  show ?thesis
+    using records fields levels read read_trail read_start sizes positions_after starts_after
+    by (simp add: levels_recorded.def)
+qed

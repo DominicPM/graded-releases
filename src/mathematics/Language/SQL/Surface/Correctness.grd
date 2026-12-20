@@ -1,0 +1,1034 @@
+/// The agreement of the elaboration of surface queries with their meaning
+/// by name.
+///
+/// A surface query that [elaborates][`elaborate`] to a core query means
+/// what that core query means: the possible outcomes the surface semantics
+/// gives it by reading names ([`denote`]) are those the core semantics gives
+/// the positions elaboration resolves them to ([`outcomes`]), in every
+/// environment.
+///
+/// This is [`denote_elaborate`]; and the names elaboration gives the output
+/// columns are the query's own ([`elaborate_names`]).
+///
+/// The argument follows the elaboration. A column reference that resolves
+/// to a depth and a position reads the column of that row
+/// ([`read_resolve`]); an aggregate's columns and its value in the row of
+/// its group are found where elaboration placed them
+/// ([`aggregate_at_elaborate`], [`locate_summary_position`]); and an
+/// expression, whose subqueries agree in meaning with their elaborations
+/// ([`agrees`]), has the outcomes of its core expression
+/// ([`evaluate_elaborate_expression`]). Tables, joins and `FROM` clauses
+/// then have the headings and meanings of their elaborations
+/// ([`from_meaning_elaborate`]), and so do ungrouped and grouped blocks
+/// ([`select_meaning_elaborate`], [`group_meaning_elaborate`]); by
+/// induction on the query, every query agrees with its elaboration
+/// ([`elaborate_agrees`]).
+/// Everything holds at grade `I`.
+theory Language.SQL.Surface.Correctness where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+import Data.Char.Equality
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Difference
+open import Data.Product.Basic as Product
+open import Data.Sum.Basic as Sum
+open import Data.Sum.Lists
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Outcome.Basic as Outcome
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+import Language.SQL.Core.Scalar as Scalar
+import Language.SQL.Core.Syntax as Core
+open import Language.SQL.Surface.Denotation
+open import Language.SQL.Surface.Elaboration
+open import Language.SQL.Surface.Scope
+open import Language.SQL.Surface.Syntax
+open import Language.SQL.Value.Basic
+
+/// Names.
+section Names
+
+/// A reference that resolves, in headings innermost first, to a depth and
+/// a position reads the column at that position of the row at that depth;
+/// beyond the rows given, it reads NULL, as the core does.
+lemma read_resolve:
+  assumes resolved: resolve c hs = Inr (k, i)
+    shows read c hs rs = column_value (Maybe.default [] (List.nth rs k)) i
+using resolved
+proof (induct hs arbitrary: k rs)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons first rest depth rows)
+  note here = Cons.prems
+  note outer = Cons.IH
+  show ?case
+  proof (cases matching c first)
+    case Nil
+    then obtain k' where further: resolve c rest = Inr (k', i) and deeper: depth = Suc k'
+      using here
+      by (cases blocked c first) (auto simp add: map_eq_inr)
+    then show ?thesis
+      using Nil outer
+      by (cases rows) (auto simp add: column_value.def)
+  next
+    case (Cons j more)
+    then show ?thesis
+      using here
+      by (cases more; cases rows) (auto simp add: column_value.def)
+  qed
+qed
+
+/// A reference resolved in the headings around an expression reads the
+/// datum the core's `Column depth position` reads.
+lemma read_column_at:
+  assumes resolved: resolve c (h # hs) = Inr (k, i)
+    shows read c (h # hs) (r # outer env) = column_at env r k i
+using read_resolve[OF resolved]
+by (cases k) (auto simp add: column_at.def)
+
+/// A reference located in a heading names the column at that position.
+lemma locate_position:
+  assumes located: locate c h = Inr i
+    shows column_position c h = i
+proof (cases matching c h)
+  case Nil
+  then show ?thesis
+    using located
+    by (simp add: locate.def)
+next
+  case (Cons j more)
+  then show ?thesis
+    using located
+    by (cases more) (auto simp add: locate.def column_position.def)
+qed
+
+/// An aggregate located in the heading of a grouped row is read at that
+/// position.
+lemma locate_summary_position:
+  assumes located: locate_summary a h = Inr i
+    shows summary_position a h = i
+using located
+by (cases positions (Summary a) h) (auto simp add: locate_summary.def summary_position.def)
+
+/// The core aggregate that elaboration gives an aggregate computes it over
+/// the columns the aggregate names.
+lemma aggregate_at_elaborate:
+  assumes elaborated: elaborate_aggregate h a = Inr ca
+    shows aggregate_at h a = ca
+proof -
+  have agree: ∀c i. locate c h = Inr i ⇒ column_position c h = i
+    using locate_position
+    by blast
+  show ?thesis
+  proof (cases a)
+    case CountRows
+    then show ?thesis
+      using elaborated
+      by simp
+  next
+    case (Count c)
+    then show ?thesis
+      using elaborated agree
+      by (auto simp add: map_eq_inr)
+  next
+    case (CountDistinct c)
+    then show ?thesis
+      using elaborated agree
+      by (auto simp add: map_eq_inr)
+  next
+    case (Named name cs)
+    then obtain is where collected: all_right (List.map (λc. locate c h) cs) = Inr is
+        and named: ca = Core.Named name is
+      using elaborated
+      by (auto simp add: map_eq_inr)
+    have agree_on: ∀c i. c ∈ cs ⇒ locate c h = Inr i ⇒ column_position c h = i
+      using agree
+      by blast
+    have List.map (λc. column_position c h) cs = List.map (λi. i) is
+      by (rule map_all_right[OF collected agree_on])
+    then show ?thesis
+      using Named named
+      by simp
+  qed
+qed
+
+/// Expressions.
+section Expressions
+
+/// A meaning `M q` agrees with the elaboration `E q` of a query `q` when,
+/// in every scope in which the elaboration succeeds, the meaning is that of
+/// the core query elaborated.
+def agrees : dialect → (τ → multiset row) → (σ → scope → elaborated τ) → (σ → named_meaning) → σ → prop where
+  agrees dialect D E M q = (∀sc names cq. E q sc = Inr (names, cq) ⇒ M q sc = outcomes dialect D cq)
+
+/// An expression whose subqueries agree in meaning with their elaborations,
+/// and which elaborates, on rows with the heading `h`, to a core expression,
+/// has on each row the outcomes of that core expression: by induction on
+/// the expression, each construct being evaluated alike on both sides, a
+/// reference by [`read_column_at`] and an aggregate by
+/// [`locate_summary_position`].
+lemma evaluate_elaborate_expression:
+    fixes e : expression σ
+  assumes subqueries: expression.every (agrees dialect D E M) e
+      and elaborated: elaborate_expression sc h (expression.map E e) = Inr ce
+    shows evaluate dialect sc env h r (expression.map M e) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) ce)
+using subqueries elaborated
+proof (induct e arbitrary: ce)
+  case (Constant d target)
+  then show ?case
+    by auto
+next
+  case (Reference c target)
+  then obtain k i where resolved: resolve c (h # rows sc) = Inr (k, i) and target: target = Core.Column k i
+    by (auto simp add: map_eq_inr)
+  then show ?case
+    using read_column_at[OF resolved]
+    by simp
+next
+  case (Call name arguments target)
+  obtain ces where collected: all_right (List.map (λa. elaborate_expression sc h (expression.map E a)) arguments) = Inr ces
+      and target: target = Core.Call name ces
+    using Call.prems(2)
+    by (auto simp add: map_eq_inr list.map_compose compose_eq)
+  have agree_on: ∀a c. a ∈ arguments ⇒ elaborate_expression sc h (expression.map E a) = Inr c ⇒
+      evaluate dialect sc env h r (expression.map M a) = Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) c)
+    using Call.IH Call.prems(1)
+    by (auto simp add: list.every_member)
+  have List.map (λa. evaluate dialect sc env h r (expression.map M a)) arguments =
+      List.map (λc. Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) c)) ces
+    by (rule map_all_right[OF collected agree_on])
+  then show ?case
+    using target
+    by (simp add: list.map_compose compose_eq)
+next
+  case (Operator name operands target)
+  obtain ces where collected: all_right (List.map (λa. elaborate_expression sc h (expression.map E a)) operands) = Inr ces
+      and target: target = Core.Operator name ces
+    using Operator.prems(2)
+    by (auto simp add: map_eq_inr list.map_compose compose_eq)
+  have agree_on: ∀a c. a ∈ operands ⇒ elaborate_expression sc h (expression.map E a) = Inr c ⇒
+      evaluate dialect sc env h r (expression.map M a) = Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) c)
+    using Operator.IH Operator.prems(1)
+    by (auto simp add: list.every_member)
+  have List.map (λa. evaluate dialect sc env h r (expression.map M a)) operands =
+      List.map (λc. Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) c)) ces
+    by (rule map_all_right[OF collected agree_on])
+  then show ?case
+    using target
+    by (simp add: list.map_compose compose_eq)
+next
+  case (Not operand target)
+  obtain c where inner: elaborate_expression sc h (expression.map E operand) = Inr c
+      and target: target = Core.Not c
+    using Not.prems(2)
+    by (auto simp add: map_eq_inr)
+  have evaluate dialect sc env h r (expression.map M operand) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) c)
+    using Not.IH Not.prems(1) inner
+    by auto
+  then show ?case
+    using target
+    by simp
+next
+  case (And left right target)
+  obtain a b where left_elaborated: elaborate_expression sc h (expression.map E left) = Inr a
+      and right_elaborated: elaborate_expression sc h (expression.map E right) = Inr b
+      and target: target = Core.And a b
+    using And.prems(2)
+    by (auto simp add: bind_eq_inr map_eq_inr)
+  have left_value: evaluate dialect sc env h r (expression.map M left) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) a)
+    using And.IH And.prems(1) left_elaborated
+    by auto
+  have right_value: evaluate dialect sc env h r (expression.map M right) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) b)
+    using And.IH And.prems(1) right_elaborated
+    by auto
+  show ?case
+    using target left_value right_value
+    by simp
+next
+  case (Or left right target)
+  obtain a b where left_elaborated: elaborate_expression sc h (expression.map E left) = Inr a
+      and right_elaborated: elaborate_expression sc h (expression.map E right) = Inr b
+      and target: target = Core.Or a b
+    using Or.prems(2)
+    by (auto simp add: bind_eq_inr map_eq_inr)
+  have left_value: evaluate dialect sc env h r (expression.map M left) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) a)
+    using Or.IH Or.prems(1) left_elaborated
+    by auto
+  have right_value: evaluate dialect sc env h r (expression.map M right) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) b)
+    using Or.IH Or.prems(1) right_elaborated
+    by auto
+  show ?case
+    using target left_value right_value
+    by simp
+next
+  case (IsNull operand target)
+  obtain c where inner: elaborate_expression sc h (expression.map E operand) = Inr c
+      and target: target = Core.IsNull c
+    using IsNull.prems(2)
+    by (auto simp add: map_eq_inr)
+  have evaluate dialect sc env h r (expression.map M operand) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) c)
+    using IsNull.IH IsNull.prems(1) inner
+    by auto
+  then show ?case
+    using target
+    by simp
+next
+  case (If test yes no target)
+  obtain c a b where test_elaborated: elaborate_expression sc h (expression.map E test) = Inr c
+      and yes_elaborated: elaborate_expression sc h (expression.map E yes) = Inr a
+      and no_elaborated: elaborate_expression sc h (expression.map E no) = Inr b
+      and target: target = Core.If c a b
+    using If.prems(2)
+    by (auto simp add: bind_eq_inr map_eq_inr)
+  have test_value: evaluate dialect sc env h r (expression.map M test) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) c)
+    using If.IH If.prems(1) test_elaborated
+    by auto
+  have yes_value: evaluate dialect sc env h r (expression.map M yes) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) a)
+    using If.IH If.prems(1) yes_elaborated
+    by auto
+  have no_value: evaluate dialect sc env h r (expression.map M no) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) b)
+    using If.IH If.prems(1) no_elaborated
+    by auto
+  show ?case
+    using target test_value yes_value no_value
+    by simp
+next
+  case (Aggregate a target)
+  obtain i where located: locate_summary a h = Inr i and target: target = Core.Column Zero i
+    using Aggregate.prems(2)
+    by (auto simp add: map_eq_inr)
+  show ?case
+    using locate_summary_position[OF located] target
+    by (simp add: column_at.def)
+next
+  case (Subquery q target)
+  obtain names cq where inner: E q (enter_scope h sc) = Inr (names, cq) and target: target = Core.Subquery cq
+    using Subquery.prems(2)
+    by (auto simp add: map_eq_inr)
+  have M q (enter_scope h sc) = outcomes dialect D cq
+    using Subquery.prems(1) inner
+    by (auto simp add: agrees.def)
+  then show ?case
+    using target
+    by simp
+next
+  case (Exists q target)
+  obtain names cq where inner: E q (enter_scope h sc) = Inr (names, cq) and target: target = Core.Exists cq
+    using Exists.prems(2)
+    by (auto simp add: map_eq_inr)
+  have M q (enter_scope h sc) = outcomes dialect D cq
+    using Exists.prems(1) inner
+    by (auto simp add: agrees.def)
+  then show ?case
+    using target
+    by simp
+next
+  case (CompareAny name operand q target)
+  obtain c names cq where operand_elaborated: elaborate_expression sc h (expression.map E operand) = Inr c
+      and inner: E q (enter_scope h sc) = Inr (names, cq)
+      and target: target = Core.CompareAny name c cq
+    using CompareAny.prems(2)
+    by (auto simp add: bind_eq_inr map_eq_inr)
+  have operand_value: evaluate dialect sc env h r (expression.map M operand) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) c)
+    using CompareAny.IH CompareAny.prems(1) operand_elaborated
+    by auto
+  have query_value: M q (enter_scope h sc) = outcomes dialect D cq
+    using CompareAny.prems(1) inner
+    by (auto simp add: agrees.def)
+  show ?case
+    using target operand_value query_value
+    by simp
+next
+  case (CompareAll name operand q target)
+  obtain c names cq where operand_elaborated: elaborate_expression sc h (expression.map E operand) = Inr c
+      and inner: E q (enter_scope h sc) = Inr (names, cq)
+      and target: target = Core.CompareAll name c cq
+    using CompareAll.prems(2)
+    by (auto simp add: bind_eq_inr map_eq_inr)
+  have operand_value: evaluate dialect sc env h r (expression.map M operand) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) c)
+    using CompareAll.IH CompareAll.prems(1) operand_elaborated
+    by auto
+  have query_value: M q (enter_scope h sc) = outcomes dialect D cq
+    using CompareAll.prems(1) inner
+    by (auto simp add: agrees.def)
+  show ?case
+    using target operand_value query_value
+    by simp
+qed
+
+/// Clauses.
+section Clauses
+
+/// A table or derived table whose subqueries agree with their elaborations
+/// has, where it elaborates, the heading and the meaning of its
+/// elaboration: a table name finds the same common table expression or
+/// catalog table on both sides, and a derived table's stored names are its
+/// query's, as elaboration checks.
+lemma source_meaning_elaborate:
+  assumes subqueries: source.every (agrees dialect D E M) s
+      and elaborated: elaborate_source N sc (source.map E s) = Inr (h, cq)
+    shows source_meaning N D sc (source.map M s) = (h, outcomes dialect D cq)
+proof (cases s)
+  case (Table t x)
+  show ?thesis
+  proof (cases common_table t (tables sc))
+    case Nothing
+    then show ?thesis
+      using Table elaborated
+      by (cases table N t) (auto simp add: resolve_table.def map_eq_inr)
+  next
+    case (Just found)
+    then show ?thesis
+      using Table elaborated
+      by (auto simp add: resolve_table.def map_eq_inr)
+  qed
+next
+  case (Derived q x names)
+  obtain output inner where elaborated_query: E q sc = Inr (output, inner)
+      and result: (h, cq) = (qualify x names, inner)
+    using Derived elaborated
+    by (auto simp add: bind_eq_inr)
+  have M q sc = outcomes dialect D inner
+    using Derived subqueries elaborated_query
+    by (auto simp add: agrees.def)
+  then show ?thesis
+    using Derived result
+    by simp
+qed
+
+/// Keeping the rows on which a core condition is true is the core's
+/// `WHERE`.
+lemma filter_rows_evaluate:
+  shows filter_rows (λs. Scalar.evaluate dialect env s c) = where_rows dialect env c
+proof -
+  have ∀bag. filter_rows (λs. Scalar.evaluate dialect env s c) bag = where_rows dialect env c bag
+    by (simp add: filter_rows.def where_rows.def)
+  then show ?thesis
+    by auto
+qed
+
+/// Joining an item to the items before it, with a condition whose
+/// subqueries agree with their elaborations, means what the elaborated
+/// product, `WHERE` or `LEFT JOIN` means.
+lemma join_meaning_elaborate:
+  assumes conditions: join.every (expression.every (agrees dialect D E M)) j
+      and elaborated: elaborate_join sc (hl, l) (hr, r) (join.map (expression.map E) j) = Inr (h, cq)
+    shows join_meaning dialect sc (hl, outcomes dialect D l) (hr, outcomes dialect D r) (join.map (expression.map M) j) =
+      (h, outcomes dialect D cq)
+proof (cases j)
+  case Cross
+  then show ?thesis
+    using elaborated
+    by auto
+next
+  case (Inner c)
+  obtain cc where condition: elaborate_expression sc (hl ++ hr) (expression.map E c) = Inr cc
+      and result: (h, cq) = (hl ++ hr, Core.Where cc (Core.Cross l r))
+    using Inner elaborated
+    by (auto simp add: map_eq_inr)
+  have condition_agrees: expression.every (agrees dialect D E M) c
+    using Inner conditions
+    by simp
+  have values: ∀env s. evaluate dialect sc env (hl ++ hr) s (expression.map M c) =
+      Scalar.evaluate dialect env s (Core.scalar.map (outcomes dialect D) cc)
+    using evaluate_elaborate_expression[OF condition_agrees condition]
+    by auto
+  have ∀env. Outcome.bind (cross_query (outcomes dialect D l) (outcomes dialect D r) env)
+        (filter_rows (λs. evaluate dialect sc env (hl ++ hr) s (expression.map M c))) =
+      outcomes dialect D (Core.Where cc (Core.Cross l r)) env
+    by (simp add: values filter_rows_evaluate where_query.def)
+  then show ?thesis
+    using Inner result
+    by auto
+next
+  case (LeftOuter c)
+  obtain cc where condition: elaborate_expression sc (hl ++ hr) (expression.map E c) = Inr cc
+      and result: (h, cq) = (hl ++ hr, Core.LeftJoin (length hr) cc l r)
+    using LeftOuter elaborated
+    by (auto simp add: map_eq_inr)
+  have condition_agrees: expression.every (agrees dialect D E M) c
+    using LeftOuter conditions
+    by simp
+  have values: ∀env s. evaluate dialect sc env (hl ++ hr) s (expression.map M c) =
+      Scalar.evaluate dialect env s (Core.scalar.map (outcomes dialect D) cc)
+    using evaluate_elaborate_expression[OF condition_agrees condition]
+    by auto
+  have ∀env. Outcome.bind (both (outcomes dialect D l env) (outcomes dialect D r env))
+        (λ(A, B). flat_each (λt. map_result (pad_unmatched (length hr) t)
+          (filter_rows (λs. evaluate dialect sc env (hl ++ hr) s (expression.map M c)) (Multiset.map (List.append t) B))) A) =
+      outcomes dialect D (Core.LeftJoin (length hr) cc l r) env
+    by (simp add: values filter_rows_evaluate matching_rows.def left_join_query.def)
+  then show ?thesis
+    using LeftOuter result
+    by auto
+qed
+
+/// A `FROM` clause whose subqueries agree with their elaborations has,
+/// where it elaborates, the heading and the meaning of its elaboration: by
+/// induction on the clause, joining its items in turn.
+lemma from_meaning_elaborate:
+  assumes items: every_clause (agrees dialect D E M) from
+      and elaborated: elaborate_from N sc (map_clause E from) = Inr (h, cq)
+    shows from_meaning dialect N D sc (map_clause M from) = (h, outcomes dialect D cq)
+using items elaborated
+proof (induct from arbitrary: h cq)
+  case Nil
+  then show ?case
+    by (auto simp add: singleton.def)
+next
+  case (Cons item rest heading target)
+  obtain s j where item: item = (s, j)
+    by (cases item) auto
+  obtain hl l hr r where left: elaborate_from N sc (map_clause E rest) = Inr (hl, l)
+      and right: elaborate_source N sc (source.map E s) = Inr (hr, r)
+      and joined: elaborate_join sc (hl, l) (hr, r) (join.map (expression.map E) j) = Inr (heading, target)
+    using Cons.prems(2) item
+    by (auto simp add: bind_eq_inr)
+  have before: from_meaning dialect N D sc (map_clause M rest) = (hl, outcomes dialect D l)
+    using Cons.IH Cons.prems(1) left item
+    by auto
+  have source_agrees: source.every (agrees dialect D E M) s
+    using Cons.prems(1) item
+    by simp
+  have join_agrees: join.every (expression.every (agrees dialect D E M)) j
+    using Cons.prems(1) item
+    by simp
+  show ?case
+    using item before source_meaning_elaborate[OF source_agrees right] join_meaning_elaborate[OF join_agrees joined]
+    by simp
+qed
+
+/// Blocks.
+section Blocks
+
+/// The core query keeping all rows or one copy of each means what `ALL`
+/// and `DISTINCT` keep.
+lemma outcomes_keep_query:
+  shows outcomes dialect D (keep_query quantifier c) = (λenv. keep quantifier (outcomes dialect D c env))
+proof -
+  have ∀env. outcomes dialect D (keep_query quantifier c) env = keep quantifier (outcomes dialect D c env)
+    by (cases quantifier) simp
+  then show ?thesis
+    by auto
+qed
+
+/// The items of a `SELECT` list whose subqueries agree with their
+/// elaborations evaluate, on every row, as their elaborated core
+/// expressions do.
+lemma items_elaborate:
+  assumes items: every_item (agrees dialect D E M) items
+      and elaborated: elaborate_items sc h (map_items E items) = Inr es
+    shows List.map (λ(e, n). evaluate dialect sc env h r e) (map_items M items) =
+      List.map (Scalar.evaluate dialect env r) (List.map (Core.scalar.map (outcomes dialect D)) es)
+proof -
+  have collected: all_right (List.map (λitem. elaborate_expression sc h (expression.map E (fst item))) items) = Inr es
+    using elaborated
+    by (simp add: elaborate_items.def map_items.def Product.map_eq list.map_compose compose_eq)
+  have agree_on: ∀item c. item ∈ items ⇒ elaborate_expression sc h (expression.map E (fst item)) = Inr c ⇒
+      evaluate dialect sc env h r (expression.map M (fst item)) =
+        Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) c)
+    using items evaluate_elaborate_expression
+    by (auto simp add: every_item.def list.every_member)
+  have List.map (λitem. evaluate dialect sc env h r (expression.map M (fst item))) items =
+      List.map (λc. Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) c)) es
+    by (rule map_all_right[OF collected agree_on])
+  then show ?thesis
+    by (simp add: map_items.def Product.map_eq list.map_compose compose_eq)
+qed
+
+/// An ungrouped block whose subqueries agree with their elaborations means,
+/// over a `FROM` clause meaning what its elaboration means, what the
+/// elaborated projection of the `WHERE` means.
+lemma select_meaning_elaborate:
+  assumes items: every_item (agrees dialect D E M) items
+      and condition: expression.every (agrees dialect D E M) c
+      and elaborated: elaborate_select quantifier (map_items E items) (h, from)
+        (expression.map E c) sc = Inr (names, cq)
+    shows select_meaning dialect quantifier (map_items M items)
+        (h, outcomes dialect D from) (expression.map M c) sc =
+      outcomes dialect D cq
+proof -
+  obtain cc es where condition_elaborated: elaborate_expression sc h (expression.map E c) = Inr cc
+      and items_elaborated: elaborate_items sc h (map_items E items) = Inr es
+      and result: cq = keep_query quantifier (Core.Project es (Core.Where cc from))
+    using elaborated
+    by (auto simp add: bind_eq_inr map_eq_inr)
+  have condition_values: ∀env r. evaluate dialect sc env h r (expression.map M c) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) cc)
+    using evaluate_elaborate_expression[OF condition condition_elaborated]
+    by auto
+  have item_values: ∀env r.
+      List.map (λ(e, n). evaluate dialect sc env h r e) (map_items M items) =
+        List.map (Scalar.evaluate dialect env r) (List.map (Core.scalar.map (outcomes dialect D)) es)
+    using items_elaborate[OF items items_elaborated]
+    by auto
+  have ∀env. select_meaning dialect quantifier (map_items M items)
+        (h, outcomes dialect D from) (expression.map M c) sc env =
+      outcomes dialect D cq env
+    by (simp add: result outcomes_keep_query condition_values item_values filter_rows_evaluate project_query.def
+      where_query.def)
+  then show ?thesis
+    by auto
+qed
+
+/// The aggregates an expression computes do not depend on its subqueries,
+/// which keep their own.
+lemma aggregate_calls_map:
+  fixes f : σ → ρ
+  shows aggregate_calls (expression.map f e) = aggregate_calls e
+proof (induct e)
+  case (Call name arguments)
+  have List.map (λx. aggregate_calls (expression.map f x)) arguments = List.map aggregate_calls arguments
+    using Call.IH
+    by (simp add: map_eq_iff_pointwise list.every_member)
+  then show ?case
+    by (simp add: list.map_compose compose_eq)
+next
+  case (Operator name operands)
+  have List.map (λx. aggregate_calls (expression.map f x)) operands = List.map aggregate_calls operands
+    using Operator.IH
+    by (simp add: map_eq_iff_pointwise list.every_member)
+  then show ?case
+    by (simp add: list.map_compose compose_eq)
+qed auto
+
+/// The aggregates a grouped block computes do not depend on its
+/// subqueries.
+lemma block_aggregates_map:
+  shows block_aggregates (map_items f items) (expression.map f having) = block_aggregates items having
+proof -
+  have List.map (λ(e, n). aggregate_calls e) (map_items f items) = List.map (λ(e, n). aggregate_calls e) items
+    by (auto simp add: map_items.def Product.map_eq list.map_compose compose_eq aggregate_calls_map
+      map_eq_iff_pointwise)
+  then show ?thesis
+    by (simp add: block_aggregates.def aggregate_calls_map)
+qed
+
+/// Grouping keys that each name one column of the heading are read at the
+/// positions elaboration finds.
+lemma key_positions_elaborate:
+  assumes located: all_right (List.map (λk. locate k h) keys) = Inr places
+    shows List.map (λk. column_position k h) keys = places
+proof -
+  have agree_on: ∀k i. k ∈ keys ⇒ locate k h = Inr i ⇒ column_position k h = identity i
+    using locate_position
+    by auto
+  have List.map (λk. column_position k h) keys = List.map identity places
+    by (rule map_all_right[OF located agree_on])
+  then show ?thesis
+    by simp
+qed
+
+/// Aggregates whose columns each resolve are computed as elaboration
+/// computes them.
+lemma aggregates_elaborate:
+  assumes elaborated: all_right (List.map (elaborate_aggregate h) summaries) = Inr computed
+    shows List.map (aggregate_at h) summaries = computed
+proof -
+  have agree_on: ∀a ca. a ∈ summaries ⇒ elaborate_aggregate h a = Inr ca ⇒ aggregate_at h a = identity ca
+    using aggregate_at_elaborate
+    by auto
+  have List.map (aggregate_at h) summaries = List.map identity computed
+    by (rule map_all_right[OF elaborated agree_on])
+  then show ?thesis
+    by simp
+qed
+
+/// A grouped block whose subqueries agree with their elaborations means,
+/// over a `FROM` clause meaning what its elaboration means, what the
+/// elaborated projection of the `HAVING` filter of the core aggregation
+/// means: the keys and aggregates are those elaboration computes, and the
+/// items and `HAVING` read them by name where elaboration places them.
+lemma group_meaning_elaborate:
+  assumes items: every_item (agrees dialect D E M) items
+      and condition: expression.every (agrees dialect D E M) c
+      and having_agrees: expression.every (agrees dialect D E M) having
+      and elaborated: elaborate_group quantifier (map_items E items) (h, from)
+        (expression.map E c) keys (expression.map E having) sc = Inr (names, cq)
+    shows group_meaning dialect quantifier (map_items M items)
+        (h, outcomes dialect D from) (expression.map M c) keys (expression.map M having) sc =
+      outcomes dialect D cq
+proof -
+  obtain cc places computed hc es where condition_elaborated: elaborate_expression sc h (expression.map E c) = Inr cc
+      and located: all_right (List.map (λk. locate k h) keys) = Inr places
+      and summarised: all_right (List.map (elaborate_aggregate h) (block_aggregates items having)) = Inr computed
+      and having_elaborated: elaborate_expression sc (grouped_heading h places (block_aggregates items having))
+        (expression.map E having) = Inr hc
+      and items_elaborated: elaborate_items sc (grouped_heading h places (block_aggregates items having))
+        (map_items E items) = Inr es
+      and result: cq = keep_query quantifier (Core.Project es (Core.Where hc
+        (Core.Aggregate (List.map (Core.Column Zero) places) computed (Core.Where cc from))))
+    using elaborated
+    by (auto simp add: bind_eq_inr map_eq_inr block_aggregates_map)
+  have condition_values: ∀env r. evaluate dialect sc env h r (expression.map M c) =
+      Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) cc)
+    using evaluate_elaborate_expression[OF condition condition_elaborated]
+    by auto
+  have having_values: ∀env r.
+      evaluate dialect sc env (grouped_heading h places (block_aggregates items having)) r (expression.map M having) =
+        Scalar.evaluate dialect env r (Core.scalar.map (outcomes dialect D) hc)
+    using evaluate_elaborate_expression[OF having_agrees having_elaborated]
+    by auto
+  have item_values: ∀env r.
+      List.map (λ(e, n). evaluate dialect sc env (grouped_heading h places (block_aggregates items having)) r e)
+          (map_items M items) =
+        List.map (Scalar.evaluate dialect env r) (List.map (Core.scalar.map (outcomes dialect D)) es)
+    using items_elaborate[OF items items_elaborated]
+    by auto
+  have columns: List.map (Core.scalar.map (outcomes dialect D)) (List.map (Core.Column Zero) places) =
+      List.map (Core.Column Zero) places
+    by (simp add: list.map_compose compose_eq)
+  have ∀env. group_meaning dialect quantifier (map_items M items)
+        (h, outcomes dialect D from) (expression.map M c) keys (expression.map M having) sc env =
+      outcomes dialect D cq env
+    by (simp add: result outcomes_keep_query key_positions_elaborate[OF located] aggregates_elaborate[OF summarised]
+      block_aggregates_map columns condition_values having_values item_values filter_rows_evaluate
+      project_query.def where_query.def aggregate_query.def)
+  then show ?thesis
+    by auto
+qed
+
+/// Queries.
+section Queries
+
+/// A query that agrees with its elaboration means, in a scope where it
+/// elaborates, what its elaborated core query means.
+lemma agrees_elaborated:
+  assumes agreeing: agrees dialect D E M q
+      and elaborated: E q sc = Inr (names, cq)
+    shows M q sc = outcomes dialect D cq
+  using agreeing elaborated
+  by (auto simp add: agrees.def)
+
+/// An ungrouped block whose subqueries agree with their elaborations
+/// agrees with its own.
+lemma select_agrees:
+  assumes items: every_item (agrees dialect D (elaborate N) (denote dialect N D)) items
+      and from_agrees: every_clause (agrees dialect D (elaborate N) (denote dialect N D)) from
+      and condition: expression.every (agrees dialect D (elaborate N) (denote dialect N D)) c
+    shows agrees dialect D (elaborate N) (denote dialect N D) (Select quantifier items from c)
+proof (simp only: agrees.def)
+  fix sc names cq
+  assume elaborated: elaborate N (Select quantifier items from c) sc = Inr (names, cq)
+  obtain source where clause: elaborate_from N sc (map_clause (elaborate N) from) = Inr source
+      and selected: elaborate_select quantifier (map_items (elaborate N) items) source
+        (expression.map (elaborate N) c) sc = Inr (names, cq)
+    using elaborated
+    by (auto simp add: bind_eq_inr)
+  obtain h fq where pair: source = (h, fq)
+    by (cases source) auto
+  have from_value: from_meaning dialect N D sc (map_clause (denote dialect N D) from) = (h, outcomes dialect D fq)
+    using from_meaning_elaborate[OF from_agrees] clause pair
+    by auto
+  have selected_pair: elaborate_select quantifier (map_items (elaborate N) items) (h, fq)
+      (expression.map (elaborate N) c) sc = Inr (names, cq)
+    using selected pair
+    by auto
+  have denote dialect N D (Select quantifier items from c) sc =
+      select_meaning dialect quantifier (map_items (denote dialect N D) items)
+        (from_meaning dialect N D sc (map_clause (denote dialect N D) from))
+        (expression.map (denote dialect N D) c) sc
+    by simp
+  then show denote dialect N D (Select quantifier items from c) sc = outcomes dialect D cq
+    by (simp only: from_value select_meaning_elaborate[OF items condition selected_pair])
+qed
+
+/// A grouped block whose subqueries agree with their elaborations agrees
+/// with its own.
+lemma group_agrees:
+  assumes items: every_item (agrees dialect D (elaborate N) (denote dialect N D)) items
+      and from_agrees: every_clause (agrees dialect D (elaborate N) (denote dialect N D)) from
+      and condition: expression.every (agrees dialect D (elaborate N) (denote dialect N D)) c
+      and having_agrees: expression.every (agrees dialect D (elaborate N) (denote dialect N D)) having
+    shows agrees dialect D (elaborate N) (denote dialect N D) (Group quantifier items from c keys having)
+proof (simp only: agrees.def)
+  fix sc names cq
+  assume elaborated: elaborate N (Group quantifier items from c keys having) sc = Inr (names, cq)
+  obtain source where clause: elaborate_from N sc (map_clause (elaborate N) from) = Inr source
+      and grouped: elaborate_group quantifier (map_items (elaborate N) items) source
+        (expression.map (elaborate N) c) keys (expression.map (elaborate N) having) sc = Inr (names, cq)
+    using elaborated
+    by (auto simp add: bind_eq_inr)
+  obtain h fq where pair: source = (h, fq)
+    by (cases source) auto
+  have from_value: from_meaning dialect N D sc (map_clause (denote dialect N D) from) = (h, outcomes dialect D fq)
+    using from_meaning_elaborate[OF from_agrees] clause pair
+    by auto
+  have grouped_pair: elaborate_group quantifier (map_items (elaborate N) items) (h, fq)
+      (expression.map (elaborate N) c) keys (expression.map (elaborate N) having) sc = Inr (names, cq)
+    using grouped pair
+    by auto
+  have denote dialect N D (Group quantifier items from c keys having) sc =
+      group_meaning dialect quantifier (map_items (denote dialect N D) items)
+        (from_meaning dialect N D sc (map_clause (denote dialect N D) from))
+        (expression.map (denote dialect N D) c) keys (expression.map (denote dialect N D) having) sc
+    by simp
+  then show denote dialect N D (Group quantifier items from c keys having) sc = outcomes dialect D cq
+    by (simp only: from_value group_meaning_elaborate[OF items condition having_agrees grouped_pair])
+qed
+
+/// `UNION [ALL]` of queries that agree with their elaborations agrees with
+/// its own.
+lemma union_agrees:
+  assumes left: agrees dialect D (elaborate N) (denote dialect N D) a
+      and right: agrees dialect D (elaborate N) (denote dialect N D) b
+    shows agrees dialect D (elaborate N) (denote dialect N D) (Union quantifier a b)
+proof (simp only: agrees.def)
+  fix sc names cq
+  assume elaborated: elaborate N (Union quantifier a b) sc = Inr (names, cq)
+  obtain ca other cb where left_elaborated: elaborate N a sc = Inr (names, ca)
+      and right_elaborated: elaborate N b sc = Inr (other, cb)
+      and result: cq = keep_query quantifier (Core.UnionAll ca cb)
+    using elaborated
+    by (auto simp add: bind_eq_inr map_eq_inr)
+  have left_value: denote dialect N D a sc = outcomes dialect D ca
+    by (rule agrees_elaborated[OF left left_elaborated])
+  have right_value: denote dialect N D b sc = outcomes dialect D cb
+    by (rule agrees_elaborated[OF right right_elaborated])
+  have ∀env. denote dialect N D (Union quantifier a b) sc env = outcomes dialect D cq env
+    by (simp add: result outcomes_keep_query left_value right_value)
+  then show denote dialect N D (Union quantifier a b) sc = outcomes dialect D cq
+    by auto
+qed
+
+/// `INTERSECT [ALL]` of queries that agree with their elaborations agrees
+/// with its own.
+lemma intersect_agrees:
+  assumes left: agrees dialect D (elaborate N) (denote dialect N D) a
+      and right: agrees dialect D (elaborate N) (denote dialect N D) b
+    shows agrees dialect D (elaborate N) (denote dialect N D) (Intersect quantifier a b)
+proof (simp only: agrees.def)
+  fix sc names cq
+  assume elaborated: elaborate N (Intersect quantifier a b) sc = Inr (names, cq)
+  obtain ca other cb where left_elaborated: elaborate N a sc = Inr (names, ca)
+      and right_elaborated: elaborate N b sc = Inr (other, cb)
+      and result: cq = keep_query quantifier (Core.IntersectAll ca cb)
+    using elaborated
+    by (auto simp add: bind_eq_inr map_eq_inr)
+  have left_value: denote dialect N D a sc = outcomes dialect D ca
+    by (rule agrees_elaborated[OF left left_elaborated])
+  have right_value: denote dialect N D b sc = outcomes dialect D cb
+    by (rule agrees_elaborated[OF right right_elaborated])
+  have ∀env. denote dialect N D (Intersect quantifier a b) sc env = outcomes dialect D cq env
+    by (simp add: result outcomes_keep_query left_value right_value)
+  then show denote dialect N D (Intersect quantifier a b) sc = outcomes dialect D cq
+    by auto
+qed
+
+/// `EXCEPT [ALL]` of queries that agree with their elaborations agrees with
+/// its own.
+lemma except_agrees:
+  assumes left: agrees dialect D (elaborate N) (denote dialect N D) a
+      and right: agrees dialect D (elaborate N) (denote dialect N D) b
+    shows agrees dialect D (elaborate N) (denote dialect N D) (Except quantifier a b)
+proof (simp only: agrees.def)
+  fix sc names cq
+  assume elaborated: elaborate N (Except quantifier a b) sc = Inr (names, cq)
+  obtain ca other cb where left_elaborated: elaborate N a sc = Inr (names, ca)
+      and right_elaborated: elaborate N b sc = Inr (other, cb)
+      and result: cq = Core.ExceptAll (keep_query quantifier ca) cb
+    using elaborated
+    by (auto simp add: bind_eq_inr map_eq_inr)
+  have left_value: denote dialect N D a sc = outcomes dialect D ca
+    by (rule agrees_elaborated[OF left left_elaborated])
+  have right_value: denote dialect N D b sc = outcomes dialect D cb
+    by (rule agrees_elaborated[OF right right_elaborated])
+  show denote dialect N D (Except quantifier a b) sc = outcomes dialect D cq
+    by (simp add: result outcomes_keep_query left_value right_value)
+qed
+
+/// `WITH x AS (a) b`, with `a` and `b` agreeing with their elaborations,
+/// agrees with its own: both sides bind `x` to the names of `a`'s columns.
+lemma with_agrees:
+  assumes bound: agrees dialect D (elaborate N) (denote dialect N D) a
+      and body: agrees dialect D (elaborate N) (denote dialect N D) b
+    shows agrees dialect D (elaborate N) (denote dialect N D) (With x a b)
+proof (simp only: agrees.def)
+  fix sc names cq
+  assume elaborated: elaborate N (With x a b) sc = Inr (names, cq)
+  obtain bound_names ca cb where bound_elaborated: elaborate N a sc = Inr (bound_names, ca)
+      and body_elaborated: elaborate N b (bind_scope x (output_names a) sc) = Inr (names, cb)
+      and result: cq = Core.With ca cb
+    using elaborated
+    by (auto simp add: bind_eq_inr map_eq_inr)
+  have bound_value: denote dialect N D a sc = outcomes dialect D ca
+    by (rule agrees_elaborated[OF bound bound_elaborated])
+  have body_value: denote dialect N D b (bind_scope x (output_names a) sc) = outcomes dialect D cb
+    by (rule agrees_elaborated[OF body body_elaborated])
+  show denote dialect N D (With x a b) sc = outcomes dialect D cq
+    by (simp add: result bound_value body_value)
+qed
+
+/// The core `WITH RECURSIVE` chosen for `UNION ALL` or `UNION` adds, in
+/// each round, the rows that the surface quantifier keeps.
+lemma outcomes_recursive_core:
+  shows outcomes dialect D (recursive_core quantifier a s b) =
+    recursive_query (fresh_rows quantifier) (outcomes dialect D a) (outcomes dialect D s) (outcomes dialect D b)
+proof (cases quantifier)
+  case All
+  have ∀seen bag. fresh_rows All seen bag = bag
+    by simp
+  then have fresh_rows All = (λseen bag. bag)
+    by auto
+  then show ?thesis
+    using All
+    by simp
+next
+  case Distinct
+  have ∀seen bag. fresh_rows Distinct seen bag = deduplicate bag - seen
+    by simp
+  then have fresh_rows Distinct = (λseen bag. deduplicate bag - seen)
+    by auto
+  then show ?thesis
+    using Distinct
+    by simp
+qed
+
+/// `WITH RECURSIVE x AS (a UNION [ALL] s) b`, with `a`, `s` and `b`
+/// agreeing with their elaborations, agrees with its own.
+lemma with_recursive_agrees:
+  assumes start: agrees dialect D (elaborate N) (denote dialect N D) a
+      and step: agrees dialect D (elaborate N) (denote dialect N D) s
+      and body: agrees dialect D (elaborate N) (denote dialect N D) b
+    shows agrees dialect D (elaborate N) (denote dialect N D) (WithRecursive quantifier x a s b)
+proof (simp only: agrees.def)
+  fix sc names cq
+  assume elaborated: elaborate N (WithRecursive quantifier x a s b) sc = Inr (names, cq)
+  obtain start_names ca step_names cs cb where start_elaborated: elaborate N a sc = Inr (start_names, ca)
+      and step_elaborated: elaborate N s (bind_scope x (output_names a) sc) = Inr (step_names, cs)
+      and body_elaborated: elaborate N b (bind_scope x (output_names a) sc) = Inr (names, cb)
+      and result: cq = recursive_core quantifier ca cs cb
+    using elaborated
+    by (auto simp add: bind_eq_inr map_eq_inr)
+  have start_value: denote dialect N D a sc = outcomes dialect D ca
+    by (rule agrees_elaborated[OF start start_elaborated])
+  have step_value: denote dialect N D s (bind_scope x (output_names a) sc) = outcomes dialect D cs
+    by (rule agrees_elaborated[OF step step_elaborated])
+  have body_value: denote dialect N D b (bind_scope x (output_names a) sc) = outcomes dialect D cb
+    by (rule agrees_elaborated[OF body body_elaborated])
+  show denote dialect N D (WithRecursive quantifier x a s b) sc = outcomes dialect D cq
+    by (simp add: result outcomes_recursive_core start_value step_value body_value)
+qed
+
+/// Every surface query agrees with its elaboration: by induction on the
+/// query, its subqueries agreeing with theirs.
+lemma elaborate_agrees:
+  fixes dialect : dialect
+    and D : τ → multiset row
+    and N : named_catalog τ
+  shows agrees dialect D (elaborate N) (denote dialect N D) q
+proof (induct q)
+  case (Select quantifier items clause c)
+  then show ?case
+    by (simp add: select_agrees every_item.def every_clause.def)
+next
+  case (Group quantifier items clause c keys having)
+  then show ?case
+    by (simp add: group_agrees every_item.def every_clause.def)
+next
+  case (Union quantifier a b)
+  then show ?case
+    by (simp add: union_agrees)
+next
+  case (Intersect quantifier a b)
+  then show ?case
+    by (simp add: intersect_agrees)
+next
+  case (Except quantifier a b)
+  then show ?case
+    by (simp add: except_agrees)
+next
+  case (With x a b)
+  then show ?case
+    by (simp add: with_agrees)
+next
+  case (WithRecursive quantifier x a s b)
+  then show ?case
+    by (simp add: with_recursive_agrees)
+qed
+
+/// A surface query that elaborates, in a scope, to a core query means
+/// there what that core query means: in every environment, the possible
+/// outcomes the surface semantics gives it by reading names are those the
+/// core semantics gives its elaboration on the instance `D` of the catalog.
+theorem denote_elaborate:
+  assumes elaborated: elaborate N q sc = Inr (names, cq)
+    shows denote dialect N D q sc = outcomes dialect D cq
+  by (rule agrees_elaborated[OF elaborate_agrees elaborated])
+
+/// An ungrouped block elaborates with the names of its items.
+lemma elaborate_select_names:
+  assumes selected: elaborate_select quantifier items source c sc = Inr (names, cq)
+    shows names = List.map snd items
+  using selected
+  by (cases source) (auto simp add: bind_eq_inr map_eq_inr)
+
+/// A grouped block elaborates with the names of its items.
+lemma elaborate_group_names:
+  assumes grouped: elaborate_group quantifier items source c keys having sc = Inr (names, cq)
+    shows names = List.map snd items
+  using grouped
+  by (cases source) (auto simp add: bind_eq_inr map_eq_inr)
+
+/// The names elaboration gives a query's output columns are its own output
+/// names, those a derived table or common table expression of it reads.
+lemma elaborate_names:
+    fixes N : named_catalog τ
+  assumes elaborated: elaborate N q sc = Inr (names, cq)
+    shows names = output_names q
+using elaborated
+proof (induct q arbitrary: sc names cq)
+  case (Select quantifier items clause c)
+  show ?case
+  proof -
+    fix around output target
+    assume block: elaborate N (Select quantifier items clause c) around = Inr (output, target)
+    obtain source where selected: elaborate_select quantifier
+          (map_items (elaborate N) items) source
+          (expression.map (elaborate N) c) around = Inr (output, target)
+      using block
+      by (auto simp add: bind_eq_inr)
+    show output = output_names (Select quantifier items clause c)
+      using elaborate_select_names[OF selected]
+      by simp
+  qed
+next
+  case (Group quantifier items clause c keys having)
+  show ?case
+  proof -
+    fix around output target
+    assume block: elaborate N (Group quantifier items clause c keys having) around = Inr (output, target)
+    obtain source where grouped: elaborate_group quantifier
+          (map_items (elaborate N) items) source
+          (expression.map (elaborate N) c) keys (expression.map (elaborate N) having) around = Inr (output, target)
+      using block
+      by (auto simp add: bind_eq_inr)
+    show output = output_names (Group quantifier items clause c keys having)
+      using elaborate_group_names[OF grouped]
+      by simp
+  qed
+qed (auto simp add: bind_eq_inr map_eq_inr)

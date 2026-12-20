@@ -1,0 +1,1037 @@
+/// The complete rank materialiser.
+///
+/// The closed decoder runs on the transported counter in a mirrored scratch
+/// window and recovers the state and head indices and both side words of the
+/// rank's configuration. Preparing its radix slots, sealing its counter and
+/// running both compaction passes give the full native rank compactor.
+theory Computability.Turing.Nondeterministic.Workspace.Rank.Compactor where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Subtraction
+import Computability.Turing.Alphabet.Blank as Blank
+import Computability.Turing.Alphabet.Interior as Interior
+import Computability.Turing.Alphabet.Machine as Mapping
+import Computability.Turing.Alphabet.Space as AlphabetSpace
+import Computability.Turing.Alphabet.Tape as TapeSymbols
+import Computability.Turing.Control.Calls as Calls
+import Computability.Turing.Control.Tagged as Tagged
+import Computability.Turing.Footprint as Footprint
+import Computability.Turing.Machine as Machine
+open import Computability.Turing.Nondeterministic.Basic
+open import Computability.Turing.Nondeterministic.Time
+open import Computability.Turing.Nondeterministic.Workspace.Basic
+open import Computability.Turing.Nondeterministic.Workspace.Candidate
+open import Computability.Turing.Nondeterministic.Workspace.Compaction
+open import Computability.Turing.Nondeterministic.Workspace.Rank.Decoder
+open import Computability.Turing.Nondeterministic.Workspace.Rank.Pivot
+open import Computability.Turing.Nondeterministic.Workspace.Rank.Transport
+import Computability.Turing.Reflection as Reflection
+import Computability.Turing.Routines.Scan.Copy as Copy
+import Computability.Turing.Routines.Scan.Parallel as Parallel
+import Computability.Turing.Routines.Scan.Radix as Radix
+import Computability.Turing.Routines.Scan.Right as ScanRight
+import Computability.Turing.Routines.Scan.Transfer.Fields as TransferFields
+import Computability.Turing.Space as Space
+import Computability.Turing.Tape.Basic as Tape
+import Computability.Turing.Time as Time
+import Computability.Turing.Track.Scratch as Scratch
+import Computability.Turing.Track.Transfer as Transfer
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+open import Data.List.Basic as List
+import Data.List.Enumeration as Enumeration
+import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+import Data.Maybe.Lists as Options
+import Data.Nat.Equality
+open import Data.Product.Basic as Product
+import Data.Product.Equality
+import Data.Word.Binary as Binary
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Function.PartialIteration as PartialIteration
+open import Sets.Set.Basic
+
+/// The closed decoder needs only the three existing tag/role pairs.
+/// Counter saved bits and radix side tags use the two idle Boolean rows.
+def rank_decoder_spectators : list (bool × compaction_role σ α) where
+  rank_decoder_spectators =
+    [(False, TransferFields.Boundary); (False, TransferFields.Span Maybe.Nothing); (True, TransferFields.Span Maybe.Nothing)]
+
+/// The closed decoder's two guards have the same fixed workspace payload.
+def rank_decoder_marker : compaction_cell σ α where
+  rank_decoder_marker = ((False, FrameStart), TransferFields.Boundary)
+
+/// A complete closed middle-track decoder window has no supplied exterior
+/// cells. Its saved register starts at zero; the active rank is actual data.
+def rank_decoder_buffer : ℕ → ℕ → list (side_cell σ α) →
+    Tape.tape (compaction_cell σ α) where
+  rank_decoder_buffer width rank digits =
+    rank_track_tape digits (TransferFields.Span Maybe.Nothing)
+      (replicate (Suc width) (False, TransferFields.Span Maybe.Nothing)) width rank []
+      rank_decoder_marker rank_decoder_marker []
+
+/// The closed decoder's finite tag/role catalogue covers every buffer
+/// column; active payloads and counter width do not enlarge that catalogue.
+lemma rank_decoder_buffer_supported:
+  fixes width rank : ℕ
+    and digits : list (side_cell σ α)
+  shows Tape.uses_symbols rank_decoder_spectators
+    (TapeSymbols.map_symbols (fst ∘ Product.swap_last) (rank_decoder_buffer width rank digits))
+proof -
+  let ?idle = (TransferFields.Span Maybe.Nothing : compaction_role σ α)
+  let ?register = replicate (Suc width) (False, ?idle)
+  let ?outer = (fst ∘ Product.swap_last : compaction_cell σ α → bool × compaction_role σ α)
+  have size: length ?register = length (encode_counter width rank : list (workspace_symbol σ α))
+    by (simp only: length_replicate length_encode_counter)
+  have columns: List.map ?outer (Scratch.middle_track_columns ?register (encode_counter width rank)) = ?register
+    using Scratch.middle_track_columns_projections[OF size]
+    by iprover
+  have idle: (bit, ?idle) ∈ (rank_decoder_spectators : list (bool × compaction_role σ α))
+      for bit : bool
+    by (cases bit) (simp add: rank_decoder_spectators.def)
+  have outer: fst (Product.swap_last (digit, ?idle)) = (fst digit, ?idle) for digit : side_cell σ α
+    by (cases digit) (simp only: compose_apply Product.swap_last.simps fst_pair)
+  have raw: List.map ?outer [(digit, ?idle) | digit ← digits] = [(fst digit, ?idle) | digit ← digits]
+    by (simp only: list.map_compose compose_eq outer)
+  have projected: TapeSymbols.map_symbols ?outer (rank_decoder_buffer width rank digits) =
+      Tape.mk_tape ([(fst digit, ?idle) | digit ← digits] ++ [(False, TransferFields.Boundary)])
+        (False, TransferFields.Boundary) ?register
+    by (simp only: rank_decoder_buffer.def rank_track_tape.def TapeSymbols.map_symbols_mk
+      List.map_append List.map.simps raw columns rank_decoder_marker.def
+      compose_apply Product.swap_last.simps fst_pair append_nil)
+  have boundary: (False, TransferFields.Boundary) ∈
+      (rank_decoder_spectators : list (bool × compaction_role σ α))
+    by (simp add: rank_decoder_spectators.def)
+  show ?thesis
+    by (simp only: projected Tape.uses_symbols.def Tape.stored_word.def Tape.left.simps Tape.read.simps Tape.right.simps
+      member_append member_reverse member_cons member_nil list.member_map member_replicate;
+      iprover only: idle boundary)
+qed
+
+/// Both sides of the closed decoder keep their allocated lengths. The
+/// counter includes its delimiter and the radix side includes its guard.
+lemma rank_decoder_buffer_lengths:
+  fixes width rank : ℕ
+    and digits : list (side_cell σ α)
+  shows length (Tape.left (rank_decoder_buffer width rank digits)) = Suc (length digits)
+    ∧ length (Tape.right (rank_decoder_buffer width rank digits)) = Suc width
+proof -
+  let ?idle = (TransferFields.Span Maybe.Nothing : compaction_role σ α)
+  let ?register = replicate (Suc width) (False, ?idle)
+  have size: length ?register = length (encode_counter width rank : list (workspace_symbol σ α))
+    by (simp only: length_replicate length_encode_counter)
+  have columns: length (Scratch.middle_track_columns ?register (encode_counter width rank : list (workspace_symbol σ α))) = Suc width
+    using List.length_zip[OF size]
+    by (simp only: Scratch.middle_track_columns.def length_map length_replicate)
+  show ?thesis
+    by (simp only: rank_decoder_buffer.def rank_track_tape.def Tape.left.simps Tape.right.simps
+      length_append length_map length.simps columns append_nil; omega)
+qed
+
+/// Embed a decoder cell in a sealed nested span. The surrounding primary
+/// raw track is independent of this injective alphabet transformation.
+def rank_decoder_symbol : compaction_cell σ α → rank_transport_role σ α where
+  rank_decoder_symbol cell = TransferFields.Span (Maybe.Just cell)
+
+/// Sealed decoder cells retain their exact inner payload and role.
+lemma rank_decoder_symbol_injective:
+  shows injective (rank_decoder_symbol : compaction_cell σ α → rank_transport_role σ α)
+by (rule injective_intro) (simp add: rank_decoder_symbol.def)
+
+/// The physical decoder window is mirrored explicitly. Its counter lies
+/// left of the head in nearest-first digit order.
+def rank_decoder_roles : ℕ → ℕ → list (side_cell σ α) →
+    Tape.tape (rank_transport_role σ α) where
+  rank_decoder_roles width rank digits =
+    TapeSymbols.map_symbols rank_decoder_symbol
+      (Reflection.reflect_tape (rank_decoder_buffer width rank digits))
+
+/// Both padded radix side fields occupy the closed decoder's fixed slots.
+def rank_decoder_reserve : ℕ → list (side_cell σ α) where
+  rank_decoder_reserve bound =
+    replicate bound (False, PivotPresent) ++ replicate bound (True, PivotPresent)
+
+/// Initial reflected radix slots and the transported counter form one
+/// closed working window; arbitrary primary/source exterior frames are separate.
+def rank_decoder_input : ℕ → ℕ → ℕ → Tape.tape (rank_transport_role σ α) where
+  rank_decoder_input width rank bound =
+    rank_decoder_roles width rank (rank_decoder_reserve bound)
+
+/// The actual closed core specialises the generic middle-track decoder to
+/// its finite default tag catalogue. Its table contains no width or rank.
+def closed_rank_decoder : (eq σ, eq α) ⇒ (workspace_symbol σ α → ℕ) → list σ → list α →
+    Machine.machine ℕ (compaction_cell σ α) where
+  closed_rank_decoder code states alphabet =
+    rank_decoder_middle code FieldEnd (False, TransferFields.Boundary)
+      rank_decoder_spectators states alphabet
+
+/// The actual native core decodes an in-range rank and clears its active
+/// counter. Raw and canonical reader meanings are both explicit: only the
+/// canonical candidate reader reverses the logical decoded left word.
+theorem evaluates_closed_rank_decoder:
+    fixes σ α : {eq}
+      and code : workspace_symbol σ α → ℕ
+      and states : list σ
+      and alphabet : list α
+  assumes code: injective code
+      and width: rank < (2 : ℕ) ^ width
+      and within: rank < Space.configuration_rank_count states alphabet bound
+  obtains q a h k right left where
+      List.nth states k = Maybe.Just q
+      and List.nth alphabet h = Maybe.Just a
+      and length right = bound
+      and length left = bound
+      and Space.configuration_at_rank states alphabet bound rank =
+        Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+          (Options.present_values left) a (Options.present_values right))
+      and workspace_configuration_at_rank states alphabet bound rank =
+        Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+          (reverse (Options.present_values left)) a (Options.present_values right))
+      and Time.evaluates_in (closed_rank_decoder code states alphabet)
+        (Suc (Radix.repetition_count width Zero (bound + bound)) + (4 ⋅ width + 9))
+        (Machine.start (closed_rank_decoder code states alphabet)
+          (rank_decoder_buffer width rank (rank_decoder_reserve bound)))
+        (Tagged.state (Suc Zero) (Tagged.state (Suc h) (Tagged.state (Suc Zero) k)),
+          rank_decoder_buffer width Zero (tagged_radix False right ++ tagged_radix True left))
+      and Space.space_within (closed_rank_decoder code states alphabet)
+        (Space.window_size (rank_decoder_buffer width rank (rank_decoder_reserve bound) :
+          Tape.tape (compaction_cell σ α)))
+        (Machine.start (closed_rank_decoder code states alphabet)
+          (rank_decoder_buffer width rank (rank_decoder_reserve bound)))
+proof -
+  let ?idle = (TransferFields.Span Maybe.Nothing : compaction_role σ α)
+  let ?register = replicate (Suc width) (False, ?idle)
+  let ?marker = (rank_decoder_marker : compaction_cell σ α)
+  let ?spectators = (rank_decoder_spectators : list (bool × compaction_role σ α))
+  let ?raw = (replicate bound (False, PivotPresent) ++ replicate bound (True, PivotPresent) :
+    list (side_cell σ α))
+  let ?core = closed_rank_decoder code states alphabet
+  let ?input = (rank_decoder_buffer width rank (rank_decoder_reserve bound) :
+    Tape.tape (compaction_cell σ α))
+  let ?ticks = Suc (Radix.repetition_count width Zero (bound + bound)) + (4 ⋅ width + 9)
+  have blank: (False, TransferFields.Boundary) ∈ ?spectators
+    by (simp add: rank_decoder_spectators.def)
+  have size: length ?register = Suc width
+    by (simp only: length_replicate)
+  have marker: snd (fst ?marker) = FrameStart
+    by (simp only: rank_decoder_marker.def fst_pair snd_pair)
+  have supported: Tape.uses_symbols ?spectators
+      (TapeSymbols.map_symbols (fst ∘ Product.swap_last)
+        (rank_track_tape ?raw ?idle ?register width rank [] ?marker ?marker []))
+    using rank_decoder_buffer_supported[where width = width and rank = rank and digits = ?raw]
+    by (simp only: rank_decoder_buffer.def)
+  obtain q a h k right left where q: List.nth states k = Maybe.Just q
+                              and a: List.nth alphabet h = Maybe.Just a
+                              and right: length right = bound
+                              and left: length left = bound
+                              and decoded: Space.configuration_at_rank states alphabet bound rank =
+                                Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+                                  (Options.present_values left) a (Options.present_values right))
+                              and actual: Time.evaluates_in ?core ?ticks (Machine.start ?core ?input)
+                                (Tagged.state (Suc Zero) (Tagged.state (Suc h) (Tagged.state (Suc Zero) k)),
+                                  rank_decoder_buffer width Zero (tagged_radix False right ++ tagged_radix True left))
+                              and bounded: Space.space_within ?core (Space.window_size ?input) (Machine.start ?core ?input)
+    using evaluates_rank_decoder_middle[where code = code and exterior = FieldEnd
+      and blank = (False, TransferFields.Boundary) and spectators = ?spectators and register = ?register
+      and ls = [] and rs = [] and marker = ?marker and anchor = ?marker and idle = ?idle,
+      OF code width within blank size marker marker supported]
+    by (simp only: closed_rank_decoder.def rank_decoder_buffer.def rank_decoder_reserve.def; iprover)
+  have canonical: workspace_configuration_at_rank states alphabet bound rank =
+      Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+        (reverse (Options.present_values left)) a (Options.present_values right))
+    by (rule workspace_configuration_at_rank_sides[OF decoded])
+  show thesis
+    by (rule that[OF q a right left decoded canonical actual bounded])
+qed
+
+/// Decode the sealed mirrored scratch window while retaining the primary
+/// raw track. Blank normalisation changes no instruction or initial control;
+/// exact initial-window bounds justify it in the execution theorem.
+def decode_transported_rank : (eq σ, eq α) ⇒ (workspace_symbol σ α → ℕ) →
+    side_cell σ α → list (side_cell σ α) → list σ → list α →
+    Machine.machine ℕ (rank_transport_cell σ α) where
+  decode_transported_rank code exterior spectators states alphabet =
+    Machine.with_blank (exterior, TransferFields.Boundary)
+      (Scratch.with_scratch_track exterior spectators
+        (Mapping.map_machine_symbols rank_decoder_symbol
+          (Reflection.reflect_machine
+            (closed_rank_decoder code states alphabet))))
+
+/// The decoder uses the same physical exterior as the marker/transfer phases.
+lemma blank_decode_transported_rank:
+  fixes σ α : {eq}
+  shows Machine.blank (decode_transported_rank code exterior spectators states alphabet :
+    Machine.machine ℕ (rank_transport_cell σ α)) = (exterior, TransferFields.Boundary)
+by (simp add: decode_transported_rank.def)
+
+/// The actual mirrored decoder produces finite q/a indices and both rank
+/// interpretations from a sealed working window. Arbitrary exterior cells
+/// are retained exactly; blank normalisation and framing are justified by
+/// the closed native run's exact initial-window allowance.
+theorem evaluates_decode_transported_rank:
+    fixes σ α : {eq}
+      and code : workspace_symbol σ α → ℕ
+      and exterior : side_cell σ α
+      and spectators : list (side_cell σ α)
+      and states : list σ
+      and alphabet : list α
+      and ls rs : list (rank_transport_cell σ α)
+      and tape : Tape.tape (rank_transport_cell σ α)
+  assumes code: injective code
+      and width: rank < (2 : ℕ) ^ width
+      and within: rank < Space.configuration_rank_count states alphabet bound
+      and blank: exterior ∈ spectators
+      and supported: Tape.uses_symbols spectators (TapeSymbols.map_symbols fst tape)
+      and source: TapeSymbols.map_symbols snd tape = rank_decoder_input width rank bound
+  obtains q a h k right left output where
+      List.nth states k = Maybe.Just q
+      and List.nth alphabet h = Maybe.Just a
+      and length right = bound
+      and length left = bound
+      and Space.configuration_at_rank states alphabet bound rank =
+        Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+          (Options.present_values left) a (Options.present_values right))
+      and workspace_configuration_at_rank states alphabet bound rank =
+        Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+          (reverse (Options.present_values left)) a (Options.present_values right))
+      and Time.evaluates_in (decode_transported_rank code exterior spectators states alphabet)
+        (Suc (Radix.repetition_count width Zero (bound + bound)) + (4 ⋅ width + 9))
+        (Machine.start (decode_transported_rank code exterior spectators states alphabet)
+          (Tape.extend_window ls rs tape))
+        (Tagged.state (Suc Zero) (Tagged.state (Suc h) (Tagged.state (Suc Zero) k)), Tape.extend_window ls rs output)
+      and TapeSymbols.map_symbols snd output =
+        rank_decoder_roles width Zero (tagged_radix False right ++ tagged_radix True left)
+      and TapeSymbols.map_symbols fst (Tape.extend_window ls rs output) =
+        TapeSymbols.map_symbols fst (Tape.extend_window ls rs tape)
+      and Space.space_within (decode_transported_rank code exterior spectators states alphabet)
+        (Space.window_size (Tape.extend_window ls rs tape))
+        (Machine.start (decode_transported_rank code exterior spectators states alphabet)
+          (Tape.extend_window ls rs tape))
+proof -
+  let ?raw = (rank_decoder_reserve bound : list (side_cell σ α))
+  let ?inner_input = (rank_decoder_buffer width rank ?raw : Tape.tape (compaction_cell σ α))
+  let ?role_input = (rank_decoder_input width rank bound : Tape.tape (rank_transport_role σ α))
+  let ?embed = (rank_decoder_symbol : compaction_cell σ α → rank_transport_role σ α)
+  let ?core = closed_rank_decoder code states alphabet
+  let ?mirror = Reflection.reflect_machine ?core
+  let ?mapped = Mapping.map_machine_symbols ?embed ?mirror
+  let ?lifted = Scratch.with_scratch_track exterior spectators ?mapped
+  let ?program = decode_transported_rank code exterior spectators states alphabet
+  let ?ticks = Suc (Radix.repetition_count width Zero (bound + bound)) + (4 ⋅ width + 9)
+  have program: ?program = Machine.with_blank (exterior, TransferFields.Boundary) ?lifted
+    by (simp only: decode_transported_rank.def closed_rank_decoder.def)
+  obtain q a h k right left where q: List.nth states k = Maybe.Just q
+                              and a: List.nth alphabet h = Maybe.Just a
+                              and right: length right = bound
+                              and left: length left = bound
+                              and decoded: Space.configuration_at_rank states alphabet bound rank =
+                                Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+                                  (Options.present_values left) a (Options.present_values right))
+                              and canonical: workspace_configuration_at_rank states alphabet bound rank =
+                                Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+                                  (reverse (Options.present_values left)) a (Options.present_values right))
+                              and inner_run: Time.evaluates_in ?core ?ticks (Machine.start ?core ?inner_input)
+                                (Tagged.state (Suc Zero) (Tagged.state (Suc h) (Tagged.state (Suc Zero) k)),
+                                  rank_decoder_buffer width Zero (tagged_radix False right ++ tagged_radix True left))
+                              and Space.space_within ?core (Space.window_size ?inner_input) (Machine.start ?core ?inner_input)
+    by (rule evaluates_closed_rank_decoder[OF code width within])
+  let ?exit = Tagged.state (Suc Zero) (Tagged.state (Suc h) (Tagged.state (Suc Zero) k))
+  let ?digits = (tagged_radix False right ++ tagged_radix True left : list (side_cell σ α))
+  let ?inner_output = (rank_decoder_buffer width Zero ?digits : Tape.tape (compaction_cell σ α))
+  let ?role_output = (rank_decoder_roles width Zero ?digits : Tape.tape (rank_transport_role σ α))
+  have mirrored: Time.evaluates_in ?mirror ?ticks
+      (Machine.start ?mirror (Reflection.reflect_tape ?inner_input)) (?exit, Reflection.reflect_tape ?inner_output)
+    using Reflection.evaluates_reflect[OF inner_run]
+    by (simp only: Reflection.start_reflect_machine Reflection.reflect_configuration.def fst_pair snd_pair)
+  have injective: injective ?embed
+    by (rule rank_decoder_symbol_injective)
+  have mapped: Time.evaluates_in ?mapped ?ticks (Machine.start ?mapped ?role_input) (?exit, ?role_output)
+    using Mapping.evaluates_in_map_symbols[OF injective, where M = ?mirror and n = ?ticks
+      and c = Machine.start ?mirror (Reflection.reflect_tape ?inner_input) and d = (?exit, Reflection.reflect_tape ?inner_output)] mirrored
+    by (simp only: rank_decoder_input.def rank_decoder_roles.def rank_decoder_reserve.def
+      Mapping.start_map_symbols Mapping.map_configuration_symbols.simps; iprover)
+  have active: Time.evaluates_in ?mapped ?ticks (Machine.initial ?mapped, TapeSymbols.map_symbols snd tape) (?exit, ?role_output)
+    using mapped
+    by (simp only: source Machine.start.def)
+  have initial_sizes: length (Tape.left ?role_input) = Suc width
+      ∧ length (Tape.right ?role_input) = Suc (bound + bound)
+    using rank_decoder_buffer_lengths[where width = width and rank = rank and digits = ?raw]
+    by (simp only: rank_decoder_input.def rank_decoder_roles.def rank_decoder_reserve.def
+      TapeSymbols.left_map_symbols TapeSymbols.right_map_symbols length_map Reflection.reflect_tape.def
+      Tape.left.simps Tape.right.simps length_append length_replicate; iprover)
+  have final_sizes: length (Tape.left ?role_output) = Suc width
+      ∧ length (Tape.right ?role_output) = Suc (bound + bound)
+    using rank_decoder_buffer_lengths[where width = width and rank = Zero and digits = ?digits]
+    by (simp only: rank_decoder_roles.def TapeSymbols.left_map_symbols TapeSymbols.right_map_symbols
+      length_map Reflection.reflect_tape.def Tape.left.simps Tape.right.simps length_append tagged_radix.def
+      right left; iprover)
+  have left_size: length (Tape.left ?role_output) = length (Tape.left (TapeSymbols.map_symbols snd tape))
+    using initial_sizes final_sizes
+    by (simp only: source; iprover)
+  have right_size: length (Tape.right ?role_output) = length (Tape.right (TapeSymbols.map_symbols snd tape))
+    using initial_sizes final_sizes
+    by (simp only: source; iprover)
+  have initial: Machine.initial ?lifted = Machine.initial ?mapped
+    by (simp only: Scratch.with_scratch_track.def Machine.initial.simps)
+  obtain output where native: Time.evaluates_in ?lifted ?ticks (Machine.start ?lifted tape) (?exit, output)
+                  and roles: TapeSymbols.map_symbols snd output = ?role_output
+                  and raw: TapeSymbols.map_symbols fst output = TapeSymbols.map_symbols fst tape
+    using Scratch.evaluates_scratch_track_tape[OF blank supported active left_size right_size]
+    by (simp only: Machine.start.def initial; iprover)
+  have same_window: Space.window_size output = Space.window_size tape
+    using AlphabetSpace.map_symbols_window_size[where f = fst and t = output]
+      AlphabetSpace.map_symbols_window_size[where f = fst and t = tape]
+    by (simp only: raw; iprover)
+  have core_bound: Space.space_within ?lifted (Space.window_size (snd (Machine.start ?lifted tape)))
+      (Machine.start ?lifted tape)
+    using Space.space_within_evaluates_in_final[OF native]
+    by (simp only: snd_pair Machine.start.def same_window)
+  have safe: PartialIteration.all_prefixes (Machine.step ?lifted) (Interior.interior_configuration ?lifted)
+      (Machine.start ?lifted tape)
+    by (rule Interior.interior_prefixes_of_initial_space[OF core_bound])
+  have normalized: Time.evaluates_in ?program ?ticks (Machine.start ?program tape) (?exit, output)
+    using Blank.evaluates_in_with_blank[OF safe, where b = (exterior, TransferFields.Boundary)
+      and n = ?ticks and d = (?exit, output)] native
+    by (simp add: program Machine.start.def; iprover)
+  have normalized_bound: Space.space_within ?program (Space.window_size (snd (Machine.start ?program tape)))
+      (Machine.start ?program tape)
+    using Space.space_within_evaluates_in_final[OF normalized]
+    by (simp only: snd_pair Machine.start.def same_window)
+  have framed: Time.evaluates_in ?program ?ticks (Machine.start ?program (Tape.extend_window ls rs tape))
+        (?exit, Tape.extend_window ls rs output)
+      ∧ Space.space_within ?program (Space.window_size (Tape.extend_window ls rs tape))
+        (Machine.start ?program (Tape.extend_window ls rs tape))
+    using Interior.evaluates_within_extend_window[OF normalized normalized_bound, where ls = ls and rs = rs]
+    by (simp only: Machine.start.def Product.map_pair identity_apply snd_pair)
+  have actual: Time.evaluates_in ?program ?ticks (Machine.start ?program (Tape.extend_window ls rs tape))
+      (?exit, Tape.extend_window ls rs output)
+    using framed
+    by iprover
+  have bounded: Space.space_within ?program (Space.window_size (Tape.extend_window ls rs tape))
+      (Machine.start ?program (Tape.extend_window ls rs tape))
+    using framed
+    by iprover
+  have preserved: TapeSymbols.map_symbols fst (Tape.extend_window ls rs output) =
+      TapeSymbols.map_symbols fst (Tape.extend_window ls rs tape)
+    by (simp only: TapeSymbols.map_symbols_extend_window raw)
+  show thesis
+    by (rule that[OF q a right left decoded canonical actual roles preserved bounded])
+qed
+
+/// Read the physical side tag while initialising a reflected radix slot.
+/// The independent raw workspace payload does not supply a candidate value.
+def rank_radix_role : side_cell σ α → rank_transport_role σ α where
+  rank_radix_role raw =
+    rank_decoder_symbol ((fst raw, PivotPresent), TransferFields.Span Maybe.Nothing)
+
+/// Prepare the reflected radix interval by reading its physical side tags.
+/// One native round trip writes its slots and terminal guard, retaining the
+/// original head. The finite instruction table does not depend on its length.
+def prepare_rank_radix : (eq σ, eq α) ⇒ rank_transport_cell σ α →
+    list (side_cell σ α) → rank_transport_cell σ α →
+    rank_transport_cell σ α → Machine.machine ℕ (rank_transport_cell σ α) where
+  prepare_rank_radix exterior spectators anchor marker =
+    ScanRight.rewrite_return exterior
+      (Enumeration.cartesian_pairs spectators [TransferFields.Span Maybe.Nothing])
+      (Copy.copy_cell rank_radix_role) anchor marker
+      (fst marker, rank_decoder_symbol rank_decoder_marker)
+
+/// Initialized radix slots and the terminal guard preserve every raw cell.
+def rank_radix_ready : list (rank_transport_cell σ α) → rank_transport_cell σ α →
+    list (side_cell σ α) → rank_transport_cell σ α →
+    list (rank_transport_cell σ α) → Tape.tape (rank_transport_cell σ α) where
+  rank_radix_ready ls anchor raws marker rs =
+    Tape.mk_tape ls anchor ([(raw, rank_radix_role raw) | raw ← raws] ++
+      (fst marker, rank_decoder_symbol rank_decoder_marker) # rs)
+
+/// Actual native writes produce the sealed radix slots from idle roles.
+/// Both arbitrary exterior frames, the raw primary tape and the original
+/// charged window survive, including when there are no radix slots.
+theorem evaluates_prepare_rank_radix:
+    fixes σ α : {eq}
+      and exterior anchor marker : rank_transport_cell σ α
+      and spectators raws : list (side_cell σ α)
+      and ls rs : list (rank_transport_cell σ α)
+  assumes supported: ∀raw. raw ∈ raws ⇒ raw ∈ spectators
+      and anchor: snd anchor = TransferFields.Boundary
+      and marker: snd marker = TransferFields.Boundary
+    shows Time.evaluates_in (prepare_rank_radix exterior spectators anchor marker) (2 ⋅ length raws + 3)
+        (Machine.start (prepare_rank_radix exterior spectators anchor marker)
+          (Tape.mk_tape ls anchor ([(raw, TransferFields.Span Maybe.Nothing) | raw ← raws] ++ marker # rs)))
+        (Tagged.state (Suc Zero) (Tagged.state (Suc Zero) Zero), rank_radix_ready ls anchor raws marker rs)
+      ∧ TapeSymbols.map_symbols fst (rank_radix_ready ls anchor raws marker rs) =
+        TapeSymbols.map_symbols fst
+          (Tape.mk_tape ls anchor ([(raw, TransferFields.Span Maybe.Nothing) | raw ← raws] ++ marker # rs))
+      ∧ Space.space_within (prepare_rank_radix exterior spectators anchor marker)
+        (Space.window_size (Tape.mk_tape ls anchor ([(raw, TransferFields.Span Maybe.Nothing) | raw ← raws] ++ marker # rs)))
+        (Machine.start (prepare_rank_radix exterior spectators anchor marker)
+          (Tape.mk_tape ls anchor ([(raw, TransferFields.Span Maybe.Nothing) | raw ← raws] ++ marker # rs)))
+proof -
+  let ?cells = ([(raw, TransferFields.Span Maybe.Nothing) | raw ← raws] : list (rank_transport_cell σ α))
+  let ?written = ([(raw, rank_radix_role raw) | raw ← raws] : list (rank_transport_cell σ α))
+  let ?alphabet = (Enumeration.cartesian_pairs spectators [TransferFields.Span Maybe.Nothing] :
+    list (rank_transport_cell σ α))
+  let ?replacement = (fst marker, rank_decoder_symbol rank_decoder_marker)
+  let ?program = prepare_rank_radix exterior spectators anchor marker
+  let ?input = Tape.mk_tape ls anchor (?cells ++ marker # rs)
+  let ?output = rank_radix_ready ls anchor raws marker rs
+  have word: ∀cell. cell ∈ ?cells ⇒ cell ∈ ?alphabet
+    using supported
+    by (simp only: list.member_map Enumeration.member_cartesian_pairs fst_pair snd_pair; auto)
+  have delimiter: marker ∉ ?alphabet
+    using marker
+    by (cases marker) (simp add: Enumeration.member_cartesian_pairs)
+  have return_boundary: anchor ∉ List.map (Copy.copy_cell rank_radix_role) ?alphabet
+    using anchor
+    by (auto simp: list.member_map Copy.copy_cell.def rank_radix_role.def rank_decoder_symbol.def)
+  have written: List.map (Copy.copy_cell rank_radix_role) ?cells = ?written
+    by (simp only: list.map_compose compose_eq Copy.copy_cell.def fst_pair)
+  have run: Time.evaluates_in ?program (2 ⋅ length raws + 3) (Machine.start ?program ?input)
+      (Tagged.state (Suc Zero) (Tagged.state (Suc Zero) Zero), ?output)
+    using ScanRight.evaluates_rewrite_return[OF word delimiter return_boundary, where exterior = exterior
+      and replacement = ?replacement and ls = ls and rs = rs]
+    by (simp only: prepare_rank_radix.def rank_radix_ready.def written length_map)
+  have raw: TapeSymbols.map_symbols fst ?output = TapeSymbols.map_symbols fst ?input
+    by (simp only: rank_radix_ready.def TapeSymbols.map_symbols_mk List.map_append List.map.simps
+      list.map_compose compose_eq fst_pair)
+  have same_window: Space.window_size ?output = Space.window_size ?input
+    by (simp only: rank_radix_ready.def Space.window_size_mk length_append length_map length.simps)
+  have safe: Space.space_within ?program (Space.window_size ?input) (Machine.start ?program ?input)
+    using Space.space_within_evaluates_in_final[OF run]
+    by (simp only: snd_pair same_window)
+  show ?thesis
+    using run raw safe
+    by iprover
+qed
+
+/// The reflected radix interval is stored in physical left-then-right order,
+/// followed by the same fixed terminal guard used by the decoder window.
+def rank_radix_roles : ℕ → list (rank_transport_role σ α) where
+  rank_radix_roles bound =
+    List.map rank_decoder_symbol
+      ([(digit, TransferFields.Span Maybe.Nothing) |
+        digit ← rank_decoder_reserve bound] ++
+        [rank_decoder_marker])
+
+/// The reflected decoder reads precisely these slots to its right. The
+/// counter to its left does not alter their physical order.
+lemma rank_decoder_input_right:
+  fixes width rank bound : ℕ
+  shows Tape.right (rank_decoder_input width rank bound : Tape.tape (rank_transport_role σ α)) =
+    rank_radix_roles bound
+by (simp only: rank_decoder_input.def rank_decoder_roles.def rank_decoder_buffer.def
+  rank_track_tape.def rank_decoder_reserve.def Reflection.reflect_tape.def TapeSymbols.map_symbols_mk Tape.left.simps Tape.right.simps
+  rank_radix_roles.def List.map_append List.map.simps append_nil)
+
+/// The initialiser obtains both side tags from their actual raw cells.
+/// Candidate slots begin at PivotPresent; no rank-dependent payload is given.
+lemma rank_radix_ready_roles:
+    fixes raws : list (side_cell σ α)
+      and ls rs : list (rank_transport_cell σ α)
+      and anchor marker : rank_transport_cell σ α
+  assumes tags: List.map fst raws = replicate bound False ++ replicate bound True
+    shows List.map snd (Tape.right (rank_radix_ready ls anchor raws marker rs)) =
+      rank_radix_roles bound ++ List.map snd rs
+proof -
+  let ?emit = (λbit. rank_decoder_symbol ((bit, PivotPresent), TransferFields.Span Maybe.Nothing) :
+    bool → rank_transport_role σ α)
+  have factor: List.map rank_radix_role raws = [?emit bit | bit ← List.map fst raws]
+    by (induct raws) (simp add: rank_radix_role.def)
+  have slots: List.map rank_radix_role raws =
+      [?emit bit | bit ← replicate bound False ++ replicate bound True]
+    by (simp only: factor tags)
+  show ?thesis
+    by (simp only: rank_radix_ready.def Tape.right.simps List.map_append List.map.simps
+      list.map_compose compose_eq snd_pair slots rank_radix_roles.def rank_decoder_reserve.def List.map_replicate
+      fst_pair append_assoc append.simps append_nil)
+qed
+
+/// The transported binary counter uses the same two filled payloads at
+/// every width; raw spectator values remain independent of its bits.
+def rank_filled_alphabet : list (side_cell σ α) → list (rank_transport_cell σ α) where
+  rank_filled_alphabet spectators =
+    Enumeration.cartesian_pairs spectators
+      [TransferFields.Filled (transported_rank_digit False);
+        TransferFields.Filled (transported_rank_digit True)]
+
+/// Seal the transported counter while moving forward to its right guard.
+/// The following radix initialiser starts at this guard, so no return scan
+/// is needed. The counter width changes data rather than the native table.
+def seal_rank_counter : (eq σ, eq α) ⇒ rank_transport_cell σ α →
+    list (side_cell σ α) → rank_transport_cell σ α →
+    Machine.machine ℕ (rank_transport_cell σ α) where
+  seal_rank_counter exterior spectators anchor =
+    Calls.enter_by_move Machine.Right [anchor]
+      (ScanRight.compiled_rewrite_scan exterior [Zero] (rank_filled_alphabet spectators)
+        identity (λq cell. (q, Transfer.seal_cell cell)) Zero)
+
+/// A forward seal ends at the original right guard, with every counter
+/// cell retained in nearest-first order behind the head.
+def sealed_rank_counter_tape : list (rank_transport_cell σ α) →
+    rank_transport_cell σ α → list (rank_transport_cell σ α) →
+    rank_transport_cell σ α → list (rank_transport_cell σ α) →
+    Tape.tape (rank_transport_cell σ α) where
+  sealed_rank_counter_tape ls anchor cells marker rs =
+    Tape.mk_tape (reverse (List.map Transfer.seal_cell cells) ++ anchor # ls) marker rs
+
+/// A real forward native traversal seals the actual filled counter word.
+/// The primary stored word, both exterior frames and the complete initial
+/// charged window are retained, including for an empty counter.
+theorem evaluates_seal_rank_counter:
+    fixes σ α : {eq}
+      and exterior anchor marker : rank_transport_cell σ α
+      and spectators : list (side_cell σ α)
+      and cells ls rs : list (rank_transport_cell σ α)
+  assumes word: ∀cell. cell ∈ cells ⇒ cell ∈ rank_filled_alphabet spectators
+      and marker: snd marker = TransferFields.Boundary
+    shows Time.evaluates_in (seal_rank_counter exterior spectators anchor) (Suc (length cells))
+        (Machine.start (seal_rank_counter exterior spectators anchor)
+          (Tape.mk_tape ls anchor (cells ++ marker # rs)))
+        (Tagged.state (Suc Zero) Zero, sealed_rank_counter_tape ls anchor cells marker rs)
+      ∧ Tape.stored_word (TapeSymbols.map_symbols fst (sealed_rank_counter_tape ls anchor cells marker rs)) =
+        Tape.stored_word (TapeSymbols.map_symbols fst (Tape.mk_tape ls anchor (cells ++ marker # rs)))
+      ∧ Space.space_within (seal_rank_counter exterior spectators anchor)
+        (Space.window_size (Tape.mk_tape ls anchor (cells ++ marker # rs)))
+        (Machine.start (seal_rank_counter exterior spectators anchor)
+          (Tape.mk_tape ls anchor (cells ++ marker # rs)))
+proof -
+  let ?alphabet = rank_filled_alphabet spectators
+  let ?scan = ScanRight.compiled_rewrite_scan exterior [Zero] ?alphabet identity (λq cell. (q, Transfer.seal_cell cell)) Zero
+  let ?input = Tape.mk_tape ls anchor (cells ++ marker # rs)
+  let ?output = sealed_rank_counter_tape ls anchor cells marker rs
+  let ?program = seal_rank_counter exterior spectators anchor
+  have initial: Zero ∈ [Zero]
+    by simp
+  have closed: ∀q cell. q ∈ [Zero] ⇒ cell ∈ ?alphabet ⇒ fst (q, Transfer.seal_cell cell) ∈ [Zero]
+    by (simp only: fst_pair)
+  have unique: ∀a b. a ∈ ?alphabet ⇒ b ∈ ?alphabet ⇒ identity b = identity a ⇒ b = a
+    by (simp only: identity_apply)
+  have outside: ∀cell. cell ∈ ?alphabet ⇒ marker ≠ identity cell
+    using marker
+    by (auto simp: rank_filled_alphabet.def Enumeration.member_cartesian_pairs)
+  have scanned: Time.evaluates_in ?scan (length cells)
+      (Machine.start ?scan (Tape.move_right exterior ?input)) (Zero, ?output)
+    using ScanRight.evaluates_in_compiled_rewrite_scan[OF initial closed word unique outside,
+      where exterior = exterior and ls = (anchor # ls) and rs = rs]
+    by (simp only: Machine.start.def ScanRight.compiled_rewrite_scan.def Reflection.reflect_machine.def
+      Machine.initial.simps Tape.move_right_mk_tape Tape.left.simps Tape.right.simps
+      Tape.load_at.simps list.map_identity Parallel.scan_result_map_same_state fst_pair snd_pair
+      sealed_rank_counter_tape.def)
+  have reached: Tape.read ?input ∈ [anchor]
+    by simp
+  have run: Time.evaluates_in ?program (Suc (length cells)) (Machine.start ?program ?input)
+      (Tagged.state (Suc Zero) Zero, ?output)
+    using Calls.evaluates_enter_by_move[OF reached, where M = ?scan and motion = Machine.Right
+      and n = length cells and d = (Zero, ?output)] scanned
+    by (simp only: seal_rank_counter.def ScanRight.blank_compiled_rewrite_scan
+      Machine.move.simps Tagged.tag_configuration_pair; iprover)
+  have raw: Tape.stored_word (TapeSymbols.map_symbols fst ?output) = Tape.stored_word (TapeSymbols.map_symbols fst ?input)
+    by (simp only: sealed_rank_counter_tape.def TapeSymbols.map_symbols_mk Tape.stored_word.def
+      Tape.left.simps Tape.read.simps Tape.right.simps List.map_append List.map.simps List.reverse_map
+      reverse_append reverse_reverse List.reverse.simps append_assoc append.simps list.map_compose compose_eq Transfer.fst_seal_cell)
+  have same_window: Space.window_size ?output = Space.window_size ?input
+    by (simp only: sealed_rank_counter_tape.def Space.window_size_mk
+      length_append length_map length_reverse length.simps; omega)
+  have safe: Space.space_within ?program (Space.window_size ?input) (Machine.start ?program ?input)
+    using Space.space_within_evaluates_in_final[OF run]
+    by (simp only: snd_pair same_window)
+  show ?thesis
+    using run raw safe
+    by iprover
+qed
+
+/// The transported counter's nearest-first sealed columns include the
+/// original least-significant-first bits and their explicit FieldEnd.
+def rank_counter_roles : ℕ → ℕ → list (rank_transport_role σ α) where
+  rank_counter_roles width rank =
+    List.map rank_decoder_symbol
+      (List.map transported_rank_digit (Binary.bits width rank) ++ [transported_rank_end])
+
+/// Saved counter flags start at zero while the active bits carry the
+/// actual rank. Transported digit columns have exactly this representation.
+lemma rank_decoder_counter_columns:
+  fixes width rank : ℕ
+  shows Scratch.middle_track_columns
+      (replicate (Suc width) (False, TransferFields.Span Maybe.Nothing))
+      (encode_counter width rank : list (workspace_symbol σ α)) =
+    List.map transported_rank_digit (Binary.bits width rank) ++ [transported_rank_end]
+proof -
+  have columns: Scratch.middle_track_columns
+        (replicate (Suc (length bits)) (False, TransferFields.Span Maybe.Nothing))
+        (List.map CounterBit bits ++ [FieldEnd] : list (workspace_symbol σ α)) =
+      List.map transported_rank_digit bits ++ [transported_rank_end]
+      for bits : list bool
+    by (induct bits) (simp add: Scratch.middle_track_columns.def transported_rank_digit.def
+      transported_rank_end.def Product.swap_last.simps)
+  show ?thesis
+    using columns[where bits = Binary.bits width rank]
+    by (simp only: Binary.length_bits encode_counter.def)
+qed
+
+/// Reflecting the decoder puts its counter on the left in nearest-first
+/// least-significant-first order, independently of the radix side length.
+lemma rank_decoder_input_left:
+  fixes width rank bound : ℕ
+  shows Tape.left (rank_decoder_input width rank bound : Tape.tape (rank_transport_role σ α)) =
+    rank_counter_roles width rank
+by (simp only: rank_decoder_input.def rank_decoder_roles.def rank_decoder_buffer.def
+  rank_track_tape.def Reflection.reflect_tape.def TapeSymbols.map_symbols_mk Tape.left.simps Tape.right.simps
+  rank_decoder_counter_columns rank_counter_roles.def append_nil)
+
+/// The forward seal's nearest-first counter is exactly the reflected
+/// decoder input. The physical transported word was reversed once, and
+/// moving to its right guard reverses it back; no Turing tape convention changes.
+lemma sealed_rank_counter_left:
+    fixes width rank : ℕ
+      and ls cells rs : list (rank_transport_cell σ α)
+      and anchor marker : rank_transport_cell σ α
+  assumes anchor: snd anchor = rank_decoder_symbol transported_rank_end
+      and cells: List.map snd cells =
+        List.map TransferFields.Filled (List.map transported_rank_digit (reverse (Binary.bits width rank)))
+    shows List.map snd (Tape.left (sealed_rank_counter_tape ls anchor cells marker rs)) =
+      rank_counter_roles width rank ++ List.map snd ls
+proof -
+  have sealed: List.map snd (List.map Transfer.seal_cell cells) =
+      List.map rank_decoder_symbol (List.map transported_rank_digit (reverse (Binary.bits width rank)))
+  proof -
+    have projected: List.map snd (List.map Transfer.seal_cell cells) = List.map Transfer.sealed_role (List.map snd cells)
+      by (simp only: list.map_compose compose_eq Transfer.snd_seal_cell)
+    have mapped: List.map Transfer.sealed_role (List.map TransferFields.Filled values) =
+        List.map rank_decoder_symbol values for values : list (compaction_cell σ α)
+      by (induct values) (simp add: Transfer.sealed_role.simps rank_decoder_symbol.def)
+    show ?thesis
+      by (simp only: projected cells mapped)
+  qed
+  have reflected: List.map snd (reverse (List.map Transfer.seal_cell cells)) =
+      List.map rank_decoder_symbol (List.map transported_rank_digit (Binary.bits width rank))
+  proof -
+    have List.map snd (reverse (List.map Transfer.seal_cell cells)) =
+        reverse (List.map snd (List.map Transfer.seal_cell cells))
+      by (simp only: List.reverse_map)
+    also have ... = reverse (List.map rank_decoder_symbol
+        (List.map transported_rank_digit (reverse (Binary.bits width rank))))
+      by (simp only: sealed)
+    also have ... = List.map rank_decoder_symbol
+        (List.map transported_rank_digit (Binary.bits width rank))
+      by (simp only: List.reverse_map reverse_reverse)
+    finally show ?thesis
+      by assumption
+  qed
+  show ?thesis
+    by (simp only: sealed_rank_counter_tape.def Tape.left.simps List.map_append List.map.simps
+      reflected anchor rank_counter_roles.def
+      List.map_append List.map.simps append_assoc append.simps)
+qed
+
+/// Decode the rank and enter the actual two-sided compactor, retaining the
+/// head/state exit label in the continuation address. The compactor's raw
+/// alphabet is generated from the first native table and a fixed input seed.
+def rank_compactor : (eq σ, eq α) ⇒
+    (workspace_symbol σ α → ℕ) → (side_cell σ α → ℕ) →
+    list (bool × compaction_role σ α) → list (compaction_cell σ α) →
+    list σ → list α → compaction_cell σ α → compaction_cell σ α →
+    compaction_cell σ α → Machine.machine ℕ (compaction_cell σ α) where
+  rank_compactor code side_code spectators seed states alphabet marker anchor separator =
+    let rank = rank_decoder_middle code FieldEnd (False, TransferFields.Boundary) spectators states alphabet in
+     let raw = List.map fst (Footprint.symbols rank seed) in
+     let compact = compact_sides side_code (False, FieldEnd) raw anchor marker separator in
+       Calls.continue_by_control rank (rank_exits states alphabet anchor) (constant compact)
+
+/// The physical first phase writes both tagged option words and clears
+/// the counter, then takes an actual stationary instruction into side
+/// compaction. Its continuation control still carries the head and state.
+/// This prefix theorem makes no claim that the compactor has finished.
+theorem iterates_rank_compactor:
+    fixes σ α : {eq}
+      and code : workspace_symbol σ α → ℕ
+      and side_code : side_cell σ α → ℕ
+      and states : list σ
+      and alphabet : list α
+      and spectators register : list (bool × compaction_role σ α)
+      and seed ls rs : list (compaction_cell σ α)
+      and marker anchor separator : compaction_cell σ α
+  assumes coding: injective code
+      and width: rank < (2 : ℕ) ^ width
+      and within: rank < Space.configuration_rank_count states alphabet bound
+      and blank: (False, TransferFields.Boundary) ∈ spectators
+      and register: length register = Suc width
+      and marker: snd (fst marker) = FrameStart
+      and anchor: snd (fst anchor) = FrameStart
+      and supported: Tape.uses_symbols spectators
+        (TapeSymbols.map_symbols (fst ∘ Product.swap_last)
+          (rank_track_tape (replicate bound (False, PivotPresent) ++ replicate bound (True, PivotPresent))
+            (TransferFields.Span Maybe.Nothing) register width rank ls marker anchor rs))
+  obtains q a h k right left where
+      List.nth states k = Maybe.Just q
+      and List.nth alphabet h = Maybe.Just a
+      and length right = bound
+      and length left = bound
+      and Space.configuration_at_rank states alphabet bound rank =
+        Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+          (Options.present_values left) a (Options.present_values right))
+      and PartialIteration.iterate
+        (Suc (Suc (Radix.repetition_count width Zero (bound + bound)) + (4 ⋅ width + 9)))
+        (Machine.step (rank_compactor code side_code spectators seed states alphabet marker anchor separator))
+        (Machine.start (rank_compactor code side_code spectators seed states alphabet marker anchor separator)
+          (rank_track_tape (replicate bound (False, PivotPresent) ++ replicate bound (True, PivotPresent))
+            (TransferFields.Span Maybe.Nothing) register width rank ls marker anchor rs)) =
+        Maybe.Just
+          (Tagged.state (Suc (Tagged.state (Suc Zero) (Tagged.state (Suc h) (Tagged.state (Suc Zero) k))))
+            (Machine.initial (compact_sides side_code (False, FieldEnd)
+              (List.map fst (Footprint.symbols
+                (rank_decoder_middle code FieldEnd (False, TransferFields.Boundary) spectators states alphabet) seed))
+              anchor marker separator)),
+            rank_track_tape (tagged_radix False right ++ tagged_radix True left)
+              (TransferFields.Span Maybe.Nothing) register width Zero ls marker anchor rs)
+proof -
+  let ?decoder = rank_decoder_middle code FieldEnd (False, TransferFields.Boundary) spectators states alphabet
+  let ?raw = List.map fst (Footprint.symbols ?decoder seed)
+  let ?compact = compact_sides side_code (False, FieldEnd) ?raw anchor marker separator
+  let ?input = rank_track_tape
+    (replicate bound (False, PivotPresent) ++ replicate bound (True, PivotPresent))
+    (TransferFields.Span Maybe.Nothing) register width rank ls marker anchor rs
+  let ?count = Suc (Radix.repetition_count width Zero (bound + bound)) + (4 ⋅ width + 9)
+  obtain q a h k right left where
+       q: List.nth states k = Maybe.Just q
+                              and a: List.nth alphabet h = Maybe.Just a
+                              and right: length right = bound
+                              and left: length left = bound
+                              and decoded: Space.configuration_at_rank states alphabet bound rank =
+                                 Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+                                   (Options.present_values left) a (Options.present_values right))
+                              and actual: Time.evaluates_in ?decoder ?count (Machine.start ?decoder ?input)
+                                 (Tagged.state (Suc Zero) (Tagged.state (Suc h) (Tagged.state (Suc Zero) k)),
+                                   rank_track_tape (tagged_radix False right ++ tagged_radix True left)
+                                     (TransferFields.Span Maybe.Nothing) register width Zero ls marker anchor rs)
+    using evaluates_rank_decoder_middle[OF coding width within blank register marker anchor supported,
+      where exterior = FieldEnd]
+    by iprover
+  let ?stop = Tagged.state (Suc Zero) (Tagged.state (Suc h) (Tagged.state (Suc Zero) k))
+  let ?output = rank_track_tape (tagged_radix False right ++ tagged_radix True left)
+    (TransferFields.Span Maybe.Nothing) register width Zero ls marker anchor rs
+  have listed: (?stop, Tape.read ?output) ∈ rank_exits states alphabet anchor
+    using rank_exit_listed[OF q a, where marker = anchor]
+    by (simp only: rank_track_tape.def Tape.tape.simps)
+  have prefix: PartialIteration.iterate (Suc ?count)
+      (Machine.step (rank_compactor code side_code spectators seed states alphabet marker anchor separator))
+      (Machine.start (rank_compactor code side_code spectators seed states alphabet marker anchor separator) ?input) =
+      Maybe.Just (Tagged.state (Suc ?stop) (Machine.initial ?compact), ?output)
+    using Calls.iterate_continue_by_control[OF actual listed, where N = constant ?compact]
+    by (simp only: rank_compactor.def let_apply constant_eq)
+  show thesis
+    by (rule that[OF q a right left decoded prefix])
+qed
+
+/// Complete raw rank materialisation and both native side-field compaction passes.
+/// The fixed seed supports the initial physical input; all later raw
+/// support is derived from the actual first instruction table. No run of
+/// either phase is supplied as a hypothesis.
+theorem evaluates_rank_compactor:
+    fixes σ α : {eq}
+      and code : workspace_symbol σ α → ℕ
+      and side_code : side_cell σ α → ℕ
+      and states : list σ
+      and alphabet : list α
+      and spectators register : list (bool × compaction_role σ α)
+      and seed ls rs right_slots left_slots : list (compaction_cell σ α)
+      and marker anchor separator final_marker : compaction_cell σ α
+  assumes coding: injective code
+      and side_coding: injective side_code
+      and width: rank < (2 : ℕ) ^ width
+      and within: rank < Space.configuration_rank_count states alphabet bound
+      and blank: (False, TransferFields.Boundary) ∈ spectators
+      and register: length register = Suc width
+      and register_roles: List.map snd register = replicate (Suc width) (TransferFields.Span Maybe.Nothing)
+      and marker: snd (fst marker) = FrameStart
+      and anchor: snd (fst anchor) = FrameStart
+      and marker_role: snd marker = TransferFields.Boundary
+      and anchor_role: snd anchor = TransferFields.Boundary
+      and separator_role: snd separator = TransferFields.Boundary
+      and final_role: snd final_marker = TransferFields.Boundary
+      and right_slots: List.map snd right_slots = replicate bound (TransferFields.Vacant FieldEnd)
+      and left_slots: List.map snd left_slots = replicate bound (TransferFields.Vacant FieldEnd)
+      and supported: Tape.uses_symbols spectators
+        (TapeSymbols.map_symbols (fst ∘ Product.swap_last)
+          (rank_track_tape (replicate bound (False, PivotPresent) ++ replicate bound (True, PivotPresent))
+            (TransferFields.Span Maybe.Nothing) register width rank ls marker anchor
+            (right_slots ++ separator # left_slots ++ final_marker # rs)))
+      and seed: Tape.uses_symbols
+        (Footprint.symbols
+          (rank_decoder_middle code FieldEnd (False, TransferFields.Boundary) spectators states alphabet) seed)
+        (rank_track_tape (replicate bound (False, PivotPresent) ++ replicate bound (True, PivotPresent))
+          (TransferFields.Span Maybe.Nothing) register width rank ls marker anchor
+          (right_slots ++ separator # left_slots ++ final_marker # rs))
+  obtains q a h k right left ticks output where
+      List.nth states k = Maybe.Just q
+      and List.nth alphabet h = Maybe.Just a
+      and length right = bound
+      and length left = bound
+      and Space.configuration_at_rank states alphabet bound rank =
+        Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+          (Options.present_values left) a (Options.present_values right))
+      and Time.evaluates_in
+        (rank_compactor code side_code spectators seed states alphabet marker anchor separator)
+        ticks
+        (Machine.start (rank_compactor code side_code spectators seed states alphabet marker anchor separator)
+          (rank_track_tape (replicate bound (False, PivotPresent) ++ replicate bound (True, PivotPresent))
+            (TransferFields.Span Maybe.Nothing) register width rank ls marker anchor
+            (right_slots ++ separator # left_slots ++ final_marker # rs)))
+        (Tagged.state (Suc (Tagged.state (Suc Zero) (Tagged.state (Suc h) (Tagged.state (Suc Zero) k))))
+          (Tagged.state (Suc Zero) (Tagged.state (Suc Zero) (Transfer.field_control_code side_code TransferFields.Done))),
+          output)
+      and TapeSymbols.map_symbols snd output =
+        Tape.mk_tape
+          (List.map TransferFields.Source (tagged_radix False right ++ tagged_radix True left) ++
+            TransferFields.Boundary # List.map snd ls) TransferFields.Boundary
+          (List.map TransferFields.Span
+            (replicate (Suc width) Maybe.Nothing ++
+              [Maybe.Just (StoredCell (x, False)) | x ← Options.present_values right] ++
+              replicate (bound - length (Options.present_values right)) Maybe.Nothing ++ [Maybe.Nothing]) ++
+            [TransferFields.Filled (StoredCell (x, False)) | x ← Options.present_values left] ++
+            replicate (bound - length (Options.present_values left)) (TransferFields.Vacant FieldEnd) ++
+            TransferFields.Boundary # List.map snd rs)
+      and TapeSymbols.map_symbols fst output = TapeSymbols.map_symbols fst
+        (rank_track_tape (tagged_radix False right ++ tagged_radix True left)
+          (TransferFields.Span Maybe.Nothing) register width Zero ls marker anchor
+          (right_slots ++ separator # left_slots ++ final_marker # rs))
+      and Space.space_within
+        (rank_compactor code side_code spectators seed states alphabet marker anchor separator)
+        (Space.window_size
+          (rank_track_tape (replicate bound (False, PivotPresent) ++ replicate bound (True, PivotPresent))
+            (TransferFields.Span Maybe.Nothing) register width rank ls marker anchor
+            (right_slots ++ separator # left_slots ++ final_marker # rs)))
+        (Machine.start (rank_compactor code side_code spectators seed states alphabet marker anchor separator)
+          (rank_track_tape (replicate bound (False, PivotPresent) ++ replicate bound (True, PivotPresent))
+            (TransferFields.Span Maybe.Nothing) register width rank ls marker anchor
+            (right_slots ++ separator # left_slots ++ final_marker # rs)))
+proof -
+  let ?decoder = rank_decoder_middle code FieldEnd (False, TransferFields.Boundary) spectators states alphabet
+  let ?raw = List.map fst (Footprint.symbols ?decoder seed)
+  let ?compact = compact_sides side_code (False, FieldEnd) ?raw anchor marker separator
+  let ?program = rank_compactor code side_code spectators seed states alphabet marker anchor separator
+  let ?tail = right_slots ++ separator # left_slots ++ final_marker # rs
+  let ?input = rank_track_tape
+    (replicate bound (False, PivotPresent) ++ replicate bound (True, PivotPresent))
+    (TransferFields.Span Maybe.Nothing) register width rank ls marker anchor ?tail
+  let ?count = Suc (Radix.repetition_count width Zero (bound + bound)) + (4 ⋅ width + 9)
+  obtain q a h k right left where
+       q: List.nth states k = Maybe.Just q
+                              and a: List.nth alphabet h = Maybe.Just a
+                              and right: length right = bound
+                              and left: length left = bound
+                              and decoded: Space.configuration_at_rank states alphabet bound rank =
+                                 Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound
+                                   (Options.present_values left) a (Options.present_values right))
+                              and actual: Time.evaluates_in ?decoder ?count (Machine.start ?decoder ?input)
+                                 (Tagged.state (Suc Zero) (Tagged.state (Suc h) (Tagged.state (Suc Zero) k)),
+                                   rank_track_tape (tagged_radix False right ++ tagged_radix True left)
+                                     (TransferFields.Span Maybe.Nothing) register width Zero ls marker anchor ?tail)
+    using evaluates_rank_decoder_middle[OF coding width within blank register marker anchor supported,
+      where exterior = FieldEnd]
+    by iprover
+  let ?stop = Tagged.state (Suc Zero) (Tagged.state (Suc h) (Tagged.state (Suc Zero) k))
+  let ?digits = (tagged_radix False right ++ tagged_radix True left : list (side_cell σ α))
+  let ?cells = ([(digit, TransferFields.Span Maybe.Nothing) | digit ← ?digits] : list (compaction_cell σ α))
+  let ?bridge = (Scratch.middle_track_columns register (encode_counter width Zero) : list (compaction_cell σ α))
+  let ?middle = rank_track_tape ?digits (TransferFields.Span Maybe.Nothing)
+    register width Zero ls marker anchor ?tail
+  have middle_shape: ?middle = Tape.mk_tape (?cells ++ marker # ls) anchor
+      (?bridge ++ right_slots ++ separator # left_slots ++ final_marker # rs)
+    by (simp only: rank_track_tape.def append_assoc)
+  have decoder_blank: Machine.blank ?decoder = ((False, FieldEnd), TransferFields.Boundary)
+    by (simp only: rank_decoder_middle.def Scratch.blank_with_middle_track rank_decoder.def
+      Calls.blank_sequence_at_symbol Radix.blank_repeat_extract Product.swap_last.simps)
+  have blank_raw: (False, FieldEnd) ∈ ?raw
+    using Footprint.blank_in_symbols[where M = ?decoder and input = seed]
+    by (auto simp: decoder_blank list.member_map)
+  have start_support: Tape.uses_symbols (Footprint.symbols ?decoder seed) (snd (Machine.start ?decoder ?input))
+    by (simp only: Machine.start.def snd_pair seed)
+  have final_support: Tape.uses_symbols (Footprint.symbols ?decoder seed) ?middle
+    using Footprint.runs_in_symbols[OF start_support
+      deterministic_iterate_runs_in[OF Time.evaluates_in_steps[OF actual]]]
+    by (simp only: snd_pair)
+  have raw_support: Tape.uses_symbols ?raw (TapeSymbols.map_symbols fst ?middle)
+    using final_support
+    by (auto simp: Tape.uses_symbols.def TapeSymbols.map_symbols_stored_word list.member_map)
+  have region_support: Tape.uses_symbols ?raw
+      (TapeSymbols.map_symbols fst (Tape.mk_tape (?cells ++ marker # ls) anchor
+        (?bridge ++ right_slots ++ separator # left_slots ++ final_marker # rs)))
+    using raw_support
+    by (simp only: middle_shape)
+  have fresh: ∀cell. cell ∈ ?cells ⇒ snd cell = TransferFields.Span Maybe.Nothing
+    by (auto simp: list.member_map)
+  have raw_cells: List.map fst ?cells = ?digits
+    by (simp add: list.map_compose compose_eq fst_pair)
+  have register_size: length register = length (encode_counter width Zero : list (workspace_symbol σ α))
+    by (simp only: register length_encode_counter)
+  have outer_bridge: List.map (fst ∘ Product.swap_last) ?bridge = register
+    using Scratch.middle_track_columns_projections[OF register_size]
+    by iprover
+  have role_projection: snd ∘ fst ∘ (Product.swap_last :
+      compaction_cell σ α → (bool × compaction_role σ α) × workspace_symbol σ α) = snd
+    by (ext; simp only: compose_apply Product.swap_last_swap_last flip: Product.snd_swap_last)
+  have bridge_observed: List.map snd (List.map (fst ∘ Product.swap_last) ?bridge) = List.map snd register
+    by (simp only: outer_bridge)
+  have bridge_roles: List.map snd ?bridge = List.map TransferFields.Span (replicate (Suc width) Maybe.Nothing)
+    using bridge_observed
+    by (simp only: list.map_compose role_projection register_roles map_replicate)
+  have bridge_supported: ∀z. z ∈ replicate (Suc width) Maybe.Nothing ⇒
+      z ∈ Transfer.selection_span_alphabet (compaction_targets ?raw)
+    by (simp add: Transfer.selection_span_alphabet.def)
+  have right_fits: length right ≤ bound
+    by (simp only: right le_refl)
+  have left_fits: length left ≤ bound
+    by (simp only: left le_refl)
+  obtain ticks output where
+       compact_run: Time.evaluates_in ?compact ticks (Machine.start ?compact ?middle)
+        (Tagged.state (Suc Zero) (Tagged.state (Suc Zero) (Transfer.field_control_code side_code TransferFields.Done)), output)
+                        and roles: TapeSymbols.map_symbols snd output =
+                           Tape.mk_tape (List.map TransferFields.Source ?digits ++ TransferFields.Boundary # List.map snd ls)
+                             TransferFields.Boundary
+                             (List.map TransferFields.Span
+                               (replicate (Suc width) Maybe.Nothing ++
+                                 [Maybe.Just (StoredCell (x, False)) | x ← Options.present_values right] ++
+                                 replicate (bound - length (Options.present_values right)) Maybe.Nothing ++ [Maybe.Nothing]) ++
+                               [TransferFields.Filled (StoredCell (x, False)) | x ← Options.present_values left] ++
+                               replicate (bound - length (Options.present_values left)) (TransferFields.Vacant FieldEnd) ++
+                               TransferFields.Boundary # List.map snd rs)
+                        and retained: TapeSymbols.map_symbols fst output = TapeSymbols.map_symbols fst ?middle
+    using evaluates_compact_sides[where spectators = ?raw and bridge = replicate (Suc width) Maybe.Nothing
+      and cells = ?cells and bridge_cells = ?bridge and right = right and left = left,
+      OF side_coding blank_raw region_support fresh marker_role anchor_role separator_role final_role
+        raw_cells bridge_roles right_slots left_slots bridge_supported right_fits left_fits]
+    by (simp only: middle_shape raw_cells; iprover)
+  have compact_blank: Machine.blank ?compact = ((False, FieldEnd), TransferFields.Boundary)
+    by (simp only: compact_sides.def Transfer.blank_enumerated_compact_two_regions)
+  have same_blank: Machine.blank ?decoder = Machine.blank (constant ?compact ?stop)
+    by (simp only: decoder_blank compact_blank constant_eq)
+  have listed: (?stop, Tape.read ?middle) ∈ rank_exits states alphabet anchor
+    using rank_exit_listed[OF q a, where marker = anchor]
+    by (simp only: rank_track_tape.def Tape.tape.simps)
+  have second: Time.evaluates_in (constant ?compact ?stop) ticks
+      (Machine.start (constant ?compact ?stop) ?middle)
+      (Tagged.state (Suc Zero) (Tagged.state (Suc Zero) (Transfer.field_control_code side_code TransferFields.Done)), output)
+    by (simp only: constant_eq compact_run)
+  have complete: Time.evaluates_in ?program (Suc ?count + ticks) (Machine.start ?program ?input)
+      (Tagged.state (Suc ?stop)
+        (Tagged.state (Suc Zero) (Tagged.state (Suc Zero) (Transfer.field_control_code side_code TransferFields.Done))), output)
+    using Calls.evaluates_continue_by_control[OF same_blank actual listed second]
+    by (simp only: rank_compactor.def let_apply Tagged.tag_configuration_pair)
+  have output_projected_size: Space.window_size (TapeSymbols.map_symbols fst output) =
+      Space.window_size (TapeSymbols.map_symbols fst ?middle)
+    by (simp only: retained)
+  have output_size: Space.window_size output = Space.window_size ?middle
+    using output_projected_size
+    by (simp only: AlphabetSpace.map_symbols_window_size)
+  have middle_size: Space.window_size ?middle = Space.window_size ?input
+    by (simp only: rank_track_tape.def Space.window_size_mk length_append length.simps length_map
+      tagged_radix.def length_replicate Scratch.middle_track_columns.def length_zip
+      length_encode_counter register right left)
+  have budget: Space.space_within ?program (Space.window_size ?input) (Machine.start ?program ?input)
+    using Space.space_within_evaluates_in_final[OF complete]
+    by (simp only: snd_pair output_size middle_size)
+  show thesis
+    by (rule that[OF q a right left decoded complete roles retained budget])
+qed

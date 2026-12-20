@@ -1,0 +1,662 @@
+/// The internalisation of nodes extends the atoms of the engine's
+/// workspace and keeps the engine valid.
+///
+/// Through a theory solver that keeps workspaces by extending their atoms
+/// (`Logic.SMT.Core.Invariants.keeps_workspace` with
+/// `Logic.SMT.Core.Invariants.extends_atoms`), registering a node with a
+/// family ([`notify_register_extends`]) and sharing it
+/// ([`notify_shared_extends`]) extend the atoms of the engine
+/// (`Logic.SMT.Core.Steps.State.extends_engine`). So do registering a node
+/// and its arguments ([`register_node_extends`]), entering a node into the
+/// search, which takes its atom ([`enter_search_extends`]), and so
+/// internalising nodes and their arguments ([`internalise_listed_extends`],
+/// [`internalise_extends`]).
+///
+/// For a monotone property `Q` of requests, through a solver that keeps
+/// workspaces by valid steps for `Q` (`Logic.SMT.Core.Validity.valid_step`),
+/// these steps are also valid steps of the engine
+/// (`Logic.SMT.Core.Steps.State.valid_engine_step`), which keep the engine
+/// valid for `Q` and grow its workspace: registering a node and its
+/// arguments ([`register_node_valid`]), entering a node into the search
+/// ([`enter_search_valid`]) and internalising nodes and their arguments
+/// ([`internalise_valid`]).
+theory Logic.SMT.Core.Steps.Internalise where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Division
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Propagator
+open import Logic.SMT.Core.Internalise
+open import Logic.SMT.Core.Invariants
+open import Logic.SMT.Core.State
+open import Logic.SMT.Core.Steps.State
+open import Logic.SMT.Core.Theory
+open import Logic.SMT.Core.Validity
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Insert
+open import Logic.SMT.EGraph.Query
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Notifying the theory solvers.
+section Notification
+
+/// Registering a node with a family, through a solver that keeps
+/// workspaces by extending their atoms, extends the atoms of the engine.
+lemma notify_register_extends:
+  assumes keeps: keeps_workspace extends_atoms s
+    shows extends_engine e (notify_register s e f t)
+proof (cases e)
+  case (Engine w g th r q v)
+  have extends_atoms w (snd (register s th (attach g f t) f t w))
+    by (rule keeps_register[OF keeps])
+  then show ?thesis
+    using Engine
+    by (cases (register s th (attach g f t) f t w)) (simp add: extends_engine.def)
+qed
+
+/// Sharing a node with a family, through a solver that keeps workspaces by
+/// extending their atoms, extends the atoms of the engine.
+lemma notify_shared_extends:
+  assumes keeps: keeps_workspace extends_atoms s
+    shows extends_engine e (notify_shared s e f t)
+proof (cases e)
+  case (Engine w g th r q v)
+  have extends_atoms w (snd (shared s th g f t w))
+    by (rule keeps_shared[OF keeps])
+  then show ?thesis
+    using Engine
+    by (cases (shared s th g f t w)) (simp add: extends_engine.def)
+qed
+
+/// Sharing a node with the families from the `i`-th it is registered with
+/// extends the atoms of the engine.
+lemma notify_shared_from_extends:
+  assumes keeps: keeps_workspace extends_atoms s
+    shows extends_engine e (notify_shared_from s e t i remaining)
+proof (induct remaining arbitrary: e i)
+  case Zero
+  then show ?case
+    by (simp add: extends_engine_refl)
+next
+  case (Suc r u j)
+  let ?u = (if registered_with u (family_at j) t then notify_shared s u (family_at j) t else u)
+  have first: extends_engine u ?u
+    using notify_shared_extends[OF keeps] extends_engine_refl[of u]
+    by (cases (registered_with u (family_at j) t)) auto
+  have later: extends_engine ?u (notify_shared_from s ?u t (Suc j) r)
+    using Suc.IH
+    by blast
+  show ?case
+    using extends_engine_trans[OF first later]
+    by simp
+qed
+
+/// Making a node an interface term extends the atoms of the engine.
+lemma share_extends:
+  assumes keeps: keeps_workspace extends_atoms s
+    shows extends_engine e (share s e t)
+proof (cases (is_interface e t))
+  case True
+  then show ?thesis
+    by (simp add: share.def extends_engine_refl)
+next
+  case False
+  have marked: extends_engine e (mark_interface e t)
+    by (rule extends_engine_same[OF mark_interface_work])
+  have extends_engine (mark_interface e t)
+      (notify_shared_from s (mark_interface e t) t Zero family_count)
+    by (rule notify_shared_from_extends[OF keeps])
+  then show ?thesis
+    using extends_engine_trans[OF marked] False
+    by (simp add: share.def)
+qed
+
+/// Registration.
+section Registration
+
+/// Registering a node with a family extends the atoms of the engine.
+lemma register_term_extends:
+  assumes keeps: keeps_workspace extends_atoms s
+    shows extends_engine e (register_term s e f t)
+proof (cases (registered_with e f t))
+  case True
+  then show ?thesis
+    by (simp add: register_term.def extends_engine_refl)
+next
+  case False
+  let ?e1 = notify_register s (register_with e f t) f t
+  have first: extends_engine e ?e1
+    by (rule extends_engine_trans[OF extends_engine_same[OF register_with_work]
+      notify_register_extends[OF keeps]])
+  have shared: extends_engine e (notify_shared s ?e1 f t)
+    by (rule extends_engine_trans[OF first notify_shared_extends[OF keeps]])
+  have spread: extends_engine e (share s ?e1 t)
+    by (rule extends_engine_trans[OF first share_extends[OF keeps]])
+  show ?thesis
+    using False first shared spread
+    by (auto simp: register_term.def)
+qed
+
+/// Registering the arguments of a node with their families extends the
+/// atoms of the engine.
+lemma register_arguments_extends:
+  assumes keeps: keeps_workspace extends_atoms s
+    shows extends_engine e (register_arguments s e f xs)
+proof (induct xs arbitrary: e)
+  case Nil
+  then show ?case
+    by (simp add: extends_engine_refl)
+next
+  case (Cons x rest u)
+  obtain a g where pair: x = (a, g)
+    by (cases x) auto
+  let ?u1 = (if g == Core then u else register_term s u g a)
+  let ?u2 = (if g == Core || g == f then ?u1 else share s ?u1 a)
+  have first: extends_engine u ?u1
+    using register_term_extends[OF keeps] extends_engine_refl[of u]
+    by (cases (g == Core)) auto
+  have second: extends_engine ?u1 ?u2
+    using share_extends[OF keeps] extends_engine_refl[of ?u1]
+    by (cases (g == Core || g == f)) auto
+  have later: extends_engine ?u2 (register_arguments s ?u2 f rest)
+    using Cons.IH
+    by blast
+  show ?case
+    using extends_engine_trans[OF extends_engine_trans[OF first second] later] pair
+    by simp
+qed
+
+/// **Registering a node and its arguments extends the atoms of the
+/// engine.**
+lemma register_node_extends:
+  assumes keeps: keeps_workspace extends_atoms s
+    shows extends_engine e (register_node s e t)
+proof -
+  let ?f = node_family (terms (work e)) t
+  let ?e1 = (if ?f == Core then e else register_term s e ?f t)
+  have first: extends_engine e ?e1
+    using register_term_extends[OF keeps] extends_engine_refl[of e]
+    by (cases (?f == Core)) auto
+  show ?thesis
+    using extends_engine_trans[OF first register_arguments_extends[OF keeps]]
+    by (simp add: register_node.def)
+qed
+
+/// Internalisation.
+section Internalisation
+
+/// Entering a node into the E-graph keeps the workspace.
+lemma enter_graph_work [simp]:
+  shows work (enter_graph e t) = work e
+by (cases e) simp
+
+/// Entering a node into the search, which takes its atom, extends the
+/// atoms of the engine.
+lemma enter_search_extends:
+  shows extends_engine e (enter_search e t atomic)
+proof (cases e)
+  case (Engine w g th r q v)
+  obtain w' x where taken: atom w t = (w', x)
+    by (cases (atom w t)) auto
+  have extends_atoms w w'
+    by (rule atom_extends_atoms[OF taken])
+  then show ?thesis
+    using Engine taken
+    by (cases atomic) (auto simp: extends_engine.def)
+qed
+
+/// Promoting a formula to an atom of the search extends the atoms of the
+/// engine.
+lemma promote_extends:
+  fixes e : engine θ
+    and a : ℕ
+  shows extends_engine e (promote e a)
+using extends_engine_trans[OF extends_engine_same[OF enter_graph_work] enter_search_extends]
+  extends_engine_refl[of e]
+by (cases (flag (active (graph e)) a)) (auto simp: promote.def)
+
+/// Promoting each of a list of formulas extends the atoms of the engine.
+lemma promote_each_extends:
+  shows extends_engine e (foldl promote e xs)
+proof (induct xs arbitrary: e)
+  case Nil
+  then show ?case
+    by (simp add: extends_engine_refl)
+next
+  case (Cons x rest u)
+  show ?case
+    using extends_engine_trans[OF promote_extends Cons.IH]
+    by simp
+qed
+
+/// Internalising a node extends the atoms of the engine.
+lemma internalise_node_extends:
+  assumes keeps: keeps_workspace extends_atoms s
+    shows extends_engine e (internalise_node s e t)
+proof -
+  let ?current = terms (work e)
+  let ?formulas = filter (λa. propositional ?current a) (arguments_of ?current t)
+  let ?e1 = (if propositional ?current t then e
+    else register_node s (enter_graph (foldl promote e ?formulas) t) t)
+  let ?e2 = (if sort_of ?current t == Boolean
+    then enter_search ?e1 t (notb (propositional ?current t)) else ?e1)
+  have entered: extends_engine e (enter_graph (foldl promote e ?formulas) t)
+    by (rule extends_engine_trans[OF promote_each_extends extends_engine_same[OF enter_graph_work]])
+  have first: extends_engine e ?e1
+    using extends_engine_trans[OF entered register_node_extends[OF keeps]] extends_engine_refl[of e]
+    by (cases (propositional ?current t)) auto
+  have second: extends_engine e ?e2
+    using extends_engine_trans[OF first enter_search_extends] first
+    by (cases (sort_of ?current t == Boolean)) auto
+  show ?thesis
+    using extends_engine_trans[OF second extends_engine_same[OF mark_internalised_work]]
+    by (simp add: internalise_node.def)
+qed
+
+/// Internalising the nodes of a stack of visits, with `remaining` steps
+/// of fuel, extends the atoms of the engine. The induction is on the fuel,
+/// and within it on the stack, which a visit of an internalised node
+/// shortens without using fuel.
+lemma internalise_from_extends:
+  assumes keeps: keeps_workspace extends_atoms s
+    shows extends_engine e (fst (internalise_from s e stack remaining done))
+proof (induct remaining arbitrary: e stack done)
+  case Zero
+  then show ?case
+    by (cases stack) (auto simp: extends_engine_refl)
+next
+  case (Suc r u xs d)
+  have visited: extends_engine w (fst (internalise_from s w ys (Suc r) d')) for ys w d'
+  proof (induct ys arbitrary: w d')
+    case Nil
+    then show ?case
+      by (simp add: extends_engine_refl)
+  next
+    case (Cons c rest w0 d0)
+    note skipped = Cons.IH
+    show ?case
+    proof (cases (is_internalised w0 (c div 2)))
+      case True
+      then show ?thesis
+        using skipped
+        by (simp add: Function.Basic.let_in.def)
+    next
+      case False
+      note fresh = False
+      show ?thesis
+      proof (cases (c mod 2 == 1))
+        case True
+        let ?w = internalise_node s w0 (c div 2)
+        have first: extends_engine w0 ?w
+          by (rule internalise_node_extends[OF keeps])
+        have later: extends_engine ?w (fst (internalise_from s ?w rest r ((c div 2) # d0)))
+          using Suc.IH
+          by blast
+        show ?thesis
+          using extends_engine_trans[OF first later] fresh True
+          by (simp add: Function.Basic.let_in.def)
+      next
+        case False
+        let ?stack =
+          push_visits ((2 ⋅ (c div 2) + 1) # rest) (arguments_of (terms (work w0)) (c div 2))
+        have extends_engine w0 (fst (internalise_from s w0 ?stack r d0))
+          using Suc.IH
+          by blast
+        then show ?thesis
+          using fresh False
+          by (simp add: Function.Basic.let_in.def)
+      qed
+    qed
+  qed
+  then show ?case
+    by blast
+qed
+
+/// Internalising listed nodes and their arguments extends the atoms of the
+/// engine.
+lemma internalise_listed_extends:
+  assumes keeps: keeps_workspace extends_atoms s
+    shows extends_engine e (fst (internalise_listed s e ts))
+by (simp add: internalise_listed.def internalise_from_extends[OF keeps])
+
+/// **Internalising nodes and their arguments extends the atoms of the
+/// engine.**
+theorem internalise_extends:
+  assumes keeps: keeps_workspace extends_atoms s
+    shows extends_engine e (internalise s e ts)
+proof -
+  have extends_engine e (fst (internalise_listed s e ts))
+    by (rule internalise_listed_extends[OF keeps])
+  then show ?thesis
+    by (cases (internalise_listed s e ts)) (simp add: internalise.def)
+qed
+
+/// The validity of the internalisation.
+section Validity
+
+/// Registering a node with a family, through a solver that keeps
+/// workspaces by valid steps for a monotone property, is a valid step of
+/// the engine.
+lemma notify_register_valid:
+  assumes keeps: keeps_workspace (valid_step Q) s
+      and monotone: monotone_requests Q
+    shows valid_engine_step Q e (notify_register s e f t)
+proof (cases e)
+  case (Engine w g th r q v)
+  have valid_step Q w (snd (register s th (attach g f t) f t w))
+    by (rule keeps_register[OF keeps])
+  then show ?thesis
+    using Engine valid_engine_work[OF monotone]
+    by (cases (register s th (attach g f t) f t w)) (auto simp: queued.def)
+qed
+
+/// Sharing a node with a family, through a solver that keeps workspaces by
+/// valid steps for a monotone property, is a valid step of the engine.
+lemma notify_shared_valid:
+  assumes keeps: keeps_workspace (valid_step Q) s
+      and monotone: monotone_requests Q
+    shows valid_engine_step Q e (notify_shared s e f t)
+proof (cases e)
+  case (Engine w g th r q v)
+  have valid_step Q w (snd (shared s th g f t w))
+    by (rule keeps_shared[OF keeps])
+  then show ?thesis
+    using Engine valid_engine_work[OF monotone]
+    by (cases (shared s th g f t w)) (auto simp: queued.def)
+qed
+
+/// Sharing a node with the families from the `i`-th it is registered with
+/// is a valid step of the engine.
+lemma notify_shared_from_valid:
+  assumes keeps: keeps_workspace (valid_step Q) s
+      and monotone: monotone_requests Q
+    shows valid_engine_step Q e (notify_shared_from s e t i remaining)
+proof (induct remaining arbitrary: e i)
+  case Zero
+  then show ?case
+    by (simp add: valid_engine_step_refl)
+next
+  case (Suc r u j)
+  let ?u = (if registered_with u (family_at j) t then notify_shared s u (family_at j) t else u)
+  have first: valid_engine_step Q u ?u
+    using notify_shared_valid[OF keeps monotone] valid_engine_step_refl[of Q u]
+    by (cases (registered_with u (family_at j) t)) auto
+  have later: valid_engine_step Q ?u (notify_shared_from s ?u t (Suc j) r)
+    using Suc.IH
+    by blast
+  show ?case
+    using valid_engine_step_trans[OF first later]
+    by simp
+qed
+
+/// Making a node an interface term is a valid step of the engine.
+lemma share_valid:
+  assumes keeps: keeps_workspace (valid_step Q) s
+      and monotone: monotone_requests Q
+    shows valid_engine_step Q e (share s e t)
+proof (cases (is_interface e t))
+  case True
+  then show ?thesis
+    by (simp add: share.def valid_engine_step_refl)
+next
+  case False
+  have marked: valid_engine_step Q e (mark_interface e t)
+    by (rule valid_engine_same) simp
+  have valid_engine_step Q (mark_interface e t)
+      (notify_shared_from s (mark_interface e t) t Zero family_count)
+    by (rule notify_shared_from_valid[OF keeps monotone])
+  then show ?thesis
+    using valid_engine_step_trans[OF marked] False
+    by (simp add: share.def)
+qed
+
+/// Registering a node with a family is a valid step of the engine.
+lemma register_term_valid:
+  assumes keeps: keeps_workspace (valid_step Q) s
+      and monotone: monotone_requests Q
+    shows valid_engine_step Q e (register_term s e f t)
+proof (cases (registered_with e f t))
+  case True
+  then show ?thesis
+    by (simp add: register_term.def valid_engine_step_refl)
+next
+  case False
+  let ?e1 = notify_register s (register_with e f t) f t
+  have registered: valid_engine_step Q e (register_with e f t)
+    by (rule valid_engine_same) simp
+  have first: valid_engine_step Q e ?e1
+    by (rule valid_engine_step_trans[OF registered notify_register_valid[OF keeps monotone]])
+  have shared: valid_engine_step Q e (notify_shared s ?e1 f t)
+    by (rule valid_engine_step_trans[OF first notify_shared_valid[OF keeps monotone]])
+  have spread: valid_engine_step Q e (share s ?e1 t)
+    by (rule valid_engine_step_trans[OF first share_valid[OF keeps monotone]])
+  show ?thesis
+    using False first shared spread
+    by (auto simp: register_term.def)
+qed
+
+/// Registering the arguments of a node with their families is a valid step
+/// of the engine.
+lemma register_arguments_valid:
+  assumes keeps: keeps_workspace (valid_step Q) s
+      and monotone: monotone_requests Q
+    shows valid_engine_step Q e (register_arguments s e f xs)
+proof (induct xs arbitrary: e)
+  case Nil
+  then show ?case
+    by (simp add: valid_engine_step_refl)
+next
+  case (Cons x rest u)
+  obtain a g where pair: x = (a, g)
+    by (cases x) auto
+  let ?u1 = (if g == Core then u else register_term s u g a)
+  let ?u2 = (if g == Core || g == f then ?u1 else share s ?u1 a)
+  have first: valid_engine_step Q u ?u1
+    using register_term_valid[OF keeps monotone] valid_engine_step_refl[of Q u]
+    by (cases (g == Core)) auto
+  have second: valid_engine_step Q ?u1 ?u2
+    using share_valid[OF keeps monotone] valid_engine_step_refl[of Q ?u1]
+    by (cases (g == Core || g == f)) auto
+  have later: valid_engine_step Q ?u2 (register_arguments s ?u2 f rest)
+    using Cons.IH
+    by blast
+  show ?case
+    using valid_engine_step_trans[OF valid_engine_step_trans[OF first second] later] pair
+    by simp
+qed
+
+/// **Registering a node and its arguments is a valid step of the engine.**
+lemma register_node_valid:
+  assumes keeps: keeps_workspace (valid_step Q) s
+      and monotone: monotone_requests Q
+    shows valid_engine_step Q e (register_node s e t)
+proof -
+  let ?f = node_family (terms (work e)) t
+  let ?e1 = (if ?f == Core then e else register_term s e ?f t)
+  have first: valid_engine_step Q e ?e1
+    using register_term_valid[OF keeps monotone] valid_engine_step_refl[of Q e]
+    by (cases (?f == Core)) auto
+  show ?thesis
+    using valid_engine_step_trans[OF first register_arguments_valid[OF keeps monotone]]
+    by (simp add: register_node.def)
+qed
+
+/// Entering a node into the E-graph keeps the waiting requests.
+lemma enter_graph_queued [simp]:
+  shows queued (enter_graph e t) = queued e
+by (cases e) (simp add: queued.def)
+
+/// Entering a node into the search, which takes its atom and may ask the
+/// search to observe it, is a valid step of the engine for a monotone
+/// property.
+lemma enter_search_valid:
+  assumes monotone: monotone_requests Q
+    shows valid_engine_step Q e (enter_search e t atomic)
+proof (cases e)
+  case (Engine w g th r q v)
+  obtain w' x where taken: atom w t = (w', x)
+    by (cases (atom w t)) auto
+  have step: valid_step Q w w'
+    by (rule atom_valid_step[OF monotone taken])
+  let ?e1 = Engine w' (observe g t) th r q v
+  have entered: valid_engine_step Q e ?e1
+    using valid_engine_work[OF monotone] step Engine
+    by (simp add: queued.def)
+  have plain: valid_engine_step Q e (Engine w' g th r q v)
+    using valid_engine_work[OF monotone] step Engine
+    by (simp add: queued.def)
+  have observing: valid_engine_step Q ?e1 (send ?e1 (Propagator.Observe x))
+    by (rule send_valid) simp
+  have observed: valid_engine_step Q e (send ?e1 (Propagator.Observe x))
+    by (rule valid_engine_step_trans[OF entered observing])
+  show ?thesis
+    using Engine taken plain observed
+    by (cases atomic) (auto simp: Function.Basic.let_in.def)
+qed
+
+/// Promoting a formula to an atom of the search is a valid step of the
+/// engine for a monotone property.
+lemma promote_valid:
+  assumes monotone: monotone_requests Q
+    shows valid_engine_step Q e (promote e a)
+proof -
+  have entered: valid_engine_step Q e (enter_graph e a)
+    by (rule valid_engine_same) simp
+  show ?thesis
+    using valid_engine_step_trans[OF entered enter_search_valid[OF monotone]]
+      valid_engine_step_refl[of Q e]
+    by (cases (flag (active (graph e)) a)) (auto simp: promote.def)
+qed
+
+/// Promoting each of a list of formulas is a valid step of the engine.
+lemma promote_each_valid:
+  assumes monotone: monotone_requests Q
+    shows valid_engine_step Q e (foldl promote e xs)
+proof (induct xs arbitrary: e)
+  case Nil
+  then show ?case
+    by (simp add: valid_engine_step_refl)
+next
+  case (Cons x rest u)
+  show ?case
+    using valid_engine_step_trans[OF promote_valid[OF monotone] Cons.IH]
+    by simp
+qed
+
+/// Internalising a node is a valid step of the engine.
+lemma internalise_node_valid:
+  assumes keeps: keeps_workspace (valid_step Q) s
+      and monotone: monotone_requests Q
+    shows valid_engine_step Q e (internalise_node s e t)
+proof -
+  let ?current = terms (work e)
+  let ?formulas = filter (λa. propositional ?current a) (arguments_of ?current t)
+  let ?e1 = (if propositional ?current t then e
+    else register_node s (enter_graph (foldl promote e ?formulas) t) t)
+  let ?e2 = (if sort_of ?current t == Boolean
+    then enter_search ?e1 t (notb (propositional ?current t)) else ?e1)
+  have graphed: valid_engine_step Q (foldl promote e ?formulas)
+      (enter_graph (foldl promote e ?formulas) t)
+    by (rule valid_engine_same) simp
+  have entered: valid_engine_step Q e (enter_graph (foldl promote e ?formulas) t)
+    by (rule valid_engine_step_trans[OF promote_each_valid[OF monotone] graphed])
+  have first: valid_engine_step Q e ?e1
+    using valid_engine_step_trans[OF entered register_node_valid[OF keeps monotone]]
+      valid_engine_step_refl[of Q e]
+    by (cases (propositional ?current t)) auto
+  have second: valid_engine_step Q e ?e2
+    using valid_engine_step_trans[OF first enter_search_valid[OF monotone]] first
+    by (cases (sort_of ?current t == Boolean)) auto
+  have marked: valid_engine_step Q ?e2 (mark_internalised ?e2 t)
+    by (rule valid_engine_same) simp
+  show ?thesis
+    using valid_engine_step_trans[OF second marked]
+    by (simp add: internalise_node.def)
+qed
+
+/// Internalising the nodes of a stack of visits, with `remaining` steps
+/// of fuel, is a valid step of the engine. The induction is as for the
+/// extension of the atoms ([`internalise_from_extends`]).
+lemma internalise_from_valid:
+  assumes keeps: keeps_workspace (valid_step Q) s
+      and monotone: monotone_requests Q
+    shows valid_engine_step Q e (fst (internalise_from s e stack remaining done))
+proof (induct remaining arbitrary: e stack done)
+  case Zero
+  then show ?case
+    by (cases stack) (auto simp: valid_engine_step_refl)
+next
+  case (Suc r u xs d)
+  have visited: valid_engine_step Q w (fst (internalise_from s w ys (Suc r) d')) for ys w d'
+  proof (induct ys arbitrary: w d')
+    case Nil
+    then show ?case
+      by (simp add: valid_engine_step_refl)
+  next
+    case (Cons c rest w0 d0)
+    note skipped = Cons.IH
+    show ?case
+    proof (cases (is_internalised w0 (c div 2)))
+      case True
+      then show ?thesis
+        using skipped
+        by (simp add: Function.Basic.let_in.def)
+    next
+      case False
+      note fresh = False
+      show ?thesis
+      proof (cases (c mod 2 == 1))
+        case True
+        let ?w = internalise_node s w0 (c div 2)
+        have first: valid_engine_step Q w0 ?w
+          by (rule internalise_node_valid[OF keeps monotone])
+        have later: valid_engine_step Q ?w (fst (internalise_from s ?w rest r ((c div 2) # d0)))
+          using Suc.IH
+          by blast
+        show ?thesis
+          using valid_engine_step_trans[OF first later] fresh True
+          by (simp add: Function.Basic.let_in.def)
+      next
+        case False
+        let ?stack =
+          push_visits ((2 ⋅ (c div 2) + 1) # rest) (arguments_of (terms (work w0)) (c div 2))
+        have valid_engine_step Q w0 (fst (internalise_from s w0 ?stack r d0))
+          using Suc.IH
+          by blast
+        then show ?thesis
+          using fresh False
+          by (simp add: Function.Basic.let_in.def)
+      qed
+    qed
+  qed
+  then show ?case
+    by blast
+qed
+
+/// Internalising listed nodes and their arguments is a valid step of the
+/// engine.
+lemma internalise_listed_valid:
+  assumes keeps: keeps_workspace (valid_step Q) s
+      and monotone: monotone_requests Q
+    shows valid_engine_step Q e (fst (internalise_listed s e ts))
+by (simp add: internalise_listed.def internalise_from_valid[OF keeps monotone])
+
+/// **Internalising nodes and their arguments is a valid step of the
+/// engine**, through a solver that keeps workspaces by valid steps for a
+/// monotone property.
+theorem internalise_valid:
+  assumes keeps: keeps_workspace (valid_step Q) s
+      and monotone: monotone_requests Q
+    shows valid_engine_step Q e (internalise s e ts)
+proof -
+  have valid_engine_step Q e (fst (internalise_listed s e ts))
+    by (rule internalise_listed_valid[OF keeps monotone])
+  then show ?thesis
+    by (cases (internalise_listed s e ts)) (simp add: internalise.def)
+qed

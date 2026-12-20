@@ -1,0 +1,529 @@
+/// Typing of core expressions.
+///
+/// An expression is typed in a [`scope`]: the column types of the rows that
+/// enclose it and of the tables bound by the common table expressions around
+/// it. [`expression_type`] gives the type of an expression on rows of given
+/// column types, with the dialect assigning types to its named functions and
+/// operators. A subquery is given by its [`shape`], its column types in each
+/// scope, and is typed with the current row's types entered into the scope,
+/// so a column reference at depth `k` has the type of the enclosing row `k`
+/// levels out.
+///
+/// Type safety is stated in the outcome sense. A meaning respects a shape
+/// ([`respects`]) when each bag of rows it can give, in an environment that
+/// fits a scope where the shape gives column types, has rows of those
+/// types. [`expression_type_sound`] shows that each value a typed expression
+/// can give on a typed row has its type, under a well-typed dialect, when
+/// the meanings of its subqueries respect their shapes. Failures and
+/// divergence remain possible outcomes. Everything holds at grade `I`.
+theory Language.SQL.Core.Typing.Expressions where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.List.Relation
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+open import Data.Multiset.Basic as Multiset
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Syntax as Algebra
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Scalar as Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// Scopes and the environments that fit them.
+section Scopes
+
+/// The column types of the enclosing rows and of the bound tables, in
+/// which an expression or a query is typed.
+structure scope = Scope
+  /// The column types of the enclosing rows, innermost first.
+  outer_types : list (list column_type),
+  /// The column types of the rows of the enclosing common table
+  /// expressions, innermost first.
+  bound_types : list (list column_type)
+
+/// The scope of a closed query: no enclosing rows or tables.
+def empty_scope : scope where
+  empty_scope = Scope [] []
+
+/// The scope of a subquery evaluated on rows of the column types `cs`.
+def enter_scope : list column_type → scope → scope where
+  enter_scope cs sc = Scope (cs # outer_types sc) (bound_types sc)
+
+/// The scope inside `WITH`, whose table has rows of the column types `cs`.
+def bind_scope : list column_type → scope → scope where
+  bind_scope cs sc = Scope (outer_types sc) (cs # bound_types sc)
+
+/// The column types of the row at depth `k`, for an expression on rows of
+/// the column types `cs`.
+fun row_types_at : scope → list column_type → ℕ → maybe (list column_type) where
+  row_types_at sc cs Zero = Just cs |
+  row_types_at sc cs (Suc k) = List.nth (outer_types sc) k
+
+/// The type of `Column k i` on rows of the column types `cs`.
+def column_type_at : scope → list column_type → ℕ → ℕ → maybe column_type where
+  column_type_at sc cs k i = Maybe.bind (row_types_at sc cs k) (λts. List.nth ts i)
+
+/// The rows of a bag all have the column types `cs`.
+def rows_have_type : list column_type → multiset row → prop where
+  rows_have_type cs M = (∀r ∈# M. related datum_has_type cs r)
+
+/// An environment fits a scope when its enclosing rows and its bound tables
+/// have the scope's column types.
+def fits : scope → environment → prop where
+  fits sc env =
+    (related (related datum_has_type) (outer_types sc) (outer env) ∧
+     related rows_have_type (bound_types sc) (bound env))
+
+/// The shape of a subquery: its column types in each scope, when it is well
+/// typed there.
+alias shape = scope → maybe (list column_type)
+
+/// Types of expressions.
+section Expressions
+
+/// The type of a scalar subquery of one column: that column made nullable,
+/// since a subquery without rows gives NULL.
+fun single_column_type : maybe (list column_type) → maybe column_type where
+  single_column_type (Just [c]) = Just (nullable_column c) |
+  single_column_type types = Nothing
+
+/// The type of `e op ANY (q)` and `e op ALL (q)`: a nullable Boolean, when
+/// the dialect's operator compares the expression's type with the
+/// subquery's column type and gives a Boolean.
+def comparison_type : dialect → string → column_type → maybe column_type → maybe column_type where
+  comparison_type dialect name t column =
+    Maybe.bind column (λc. Maybe.bind (operators dialect name) (λf. Maybe.bind (call_type f [t; c])
+      (λresult. if base result == BooleanType then Just (ColumnType BooleanType True) else Nothing)))
+
+/// The type of an expression on rows of the column types `cs` in a scope,
+/// its subqueries given by their shapes.
+fun expression_type : dialect → scope → list column_type → scalar shape → maybe column_type where
+  expression_type dialect sc cs (Constant d) = datum_type d |
+  expression_type dialect sc cs (Column k i) = column_type_at sc cs k i |
+  expression_type dialect sc cs (Call name arguments) =
+    Maybe.bind (all_present (List.map (expression_type dialect sc cs) arguments))
+      (λts. Maybe.bind (functions dialect name) (λf. call_type f ts)) |
+  expression_type dialect sc cs (Operator name operands) =
+    Maybe.bind (all_present (List.map (expression_type dialect sc cs) operands))
+      (λts. Maybe.bind (operators dialect name) (λf. call_type f ts)) |
+  expression_type dialect sc cs (Not e) = Maybe.bind (expression_type dialect sc cs e) (unary_type Algebra.Not) |
+  expression_type dialect sc cs (And a b) =
+    Maybe.join (map2 (binary_type Algebra.And) (expression_type dialect sc cs a) (expression_type dialect sc cs b)) |
+  expression_type dialect sc cs (Or a b) =
+    Maybe.join (map2 (binary_type Algebra.Or) (expression_type dialect sc cs a) (expression_type dialect sc cs b)) |
+  expression_type dialect sc cs (IsNull e) = Maybe.bind (expression_type dialect sc cs e) (unary_type Algebra.IsNull) |
+  expression_type dialect sc cs (If c a b) =
+    Maybe.bind (expression_type dialect sc cs c)
+      (λt. Maybe.join (map2 (case_type t) (expression_type dialect sc cs a) (expression_type dialect sc cs b))) |
+  expression_type dialect sc cs (Subquery q) = single_column_type (q (enter_scope cs sc)) |
+  expression_type dialect sc cs (Exists q) = Maybe.map (λds. ColumnType BooleanType False) (q (enter_scope cs sc)) |
+  expression_type dialect sc cs (CompareAny name e q) =
+    Maybe.bind (expression_type dialect sc cs e)
+      (λt. comparison_type dialect name t (single_column_type (q (enter_scope cs sc)))) |
+  expression_type dialect sc cs (CompareAll name e q) =
+    Maybe.bind (expression_type dialect sc cs e)
+      (λt. comparison_type dialect name t (single_column_type (q (enter_scope cs sc))))
+
+/// A column of a row of the column types `cs` has its column's type.
+lemma column_value_typed:
+  assumes row: related datum_has_type cs r
+      and typed: List.nth cs i = Just c
+    shows datum_has_type c (column_value r i)
+proof -
+  obtain d where List.nth r i = Just d
+             and datum_has_type c d
+    using nth_left[OF row typed]
+    by blast
+  then show ?thesis
+    by (simp add: column_value.def)
+qed
+
+/// A column read in an environment fitting the scope has the type the scope
+/// gives it.
+lemma column_type_at_sound:
+  assumes scope: fits sc env
+      and row: related datum_has_type cs r
+      and typed: column_type_at sc cs k i = Just c
+    shows datum_has_type c (column_at env r k i)
+proof (cases k)
+  case Zero
+  then show ?thesis
+    using typed row
+    by (auto simp add: column_type_at.def column_at.def intro: column_value_typed)
+next
+  case (Suc depth)
+  obtain ts where outer_typed: List.nth (outer_types sc) depth = Just ts
+              and column: List.nth ts i = Just c
+    using typed Suc
+    by (cases List.nth (outer_types sc) depth) (auto simp add: column_type_at.def)
+  obtain s where List.nth (outer env) depth = Just s
+             and related datum_has_type ts s
+    using nth_left[of (related datum_has_type) (outer_types sc) (outer env) depth ts] scope outer_typed
+    by (auto simp add: fits.def)
+  then show ?thesis
+    using Suc column
+    by (auto simp add: column_at.def intro: column_value_typed)
+qed
+
+/// Expressions typed one by one whose values are typed give typed lists of
+/// values.
+lemma results_typed:
+    fixes f : α → maybe column_type
+      and g : α → possible failure datum
+  assumes pointwise: List.all (λx. ∀c d. f x = Just c ⇒ Done d ∈ g x ⇒ datum_has_type c d) xs
+      and types: all_present (List.map f xs) = Just ts
+      and values: Done ds ∈ any_order (List.map g xs)
+    shows related datum_has_type ts ds
+proof -
+  have related (λm d. Done d ∈ m) (List.map g xs) ds
+    using values
+    by simp
+  then show ?thesis
+    using pointwise types
+    by (induct xs arbitrary: ts ds) (auto simp add: cons_iff all_present_eq_just)
+qed
+
+/// A meaning respects a shape when, in every environment fitting a scope
+/// where the shape gives column types, each bag it can give has rows of
+/// those types.
+def respects : shape → meaning → prop where
+  respects s m = (∀sc env cs M. fits sc env ⇒ s sc = Just cs ⇒ Done M ∈ m env ⇒ rows_have_type cs M)
+
+/// Entering a typed row keeps an environment fitting the entered scope.
+lemma fits_enter:
+  assumes scope: fits sc env
+      and row: related datum_has_type cs r
+    shows fits (enter_scope cs sc) (enter r env)
+using scope row
+by (simp add: fits.def enter_scope.def enter.def)
+
+/// Binding a typed table keeps an environment fitting the bound scope.
+lemma fits_bind:
+  assumes scope: fits sc env
+      and table: rows_have_type cs M
+    shows fits (bind_scope cs sc) (bind_table M env)
+using scope table
+by (simp add: fits.def bind_scope.def bind_table.def)
+
+/// A bound table has the column types the scope gives it.
+lemma table_at_typed:
+  assumes scope: fits sc env
+      and typed: List.nth (bound_types sc) i = Just cs
+    shows rows_have_type cs (table_at env i)
+proof -
+  obtain M where List.nth (bound env) i = Just M
+             and rows_have_type cs M
+    using nth_left[of rows_have_type (bound_types sc) (bound env) i cs] scope typed
+    by (auto simp add: fits.def)
+  then show ?thesis
+    by (simp add: table_at.def)
+qed
+
+/// A conjunction of operands with Boolean types has their joint Boolean
+/// type, in either order of evaluation and when it stops early.
+lemma conjunction_typed:
+    fixes m n : possible failure datum
+  assumes typed: binary_type Algebra.And c d = Just t
+      and left: ∀x. Done x ∈ m ⇒ datum_has_type c x
+      and right: ∀y. Done y ∈ n ⇒ datum_has_type d y
+      and reached: Done z ∈ Scalar.conjunction m n
+    shows datum_has_type t z
+proof -
+  have boolean: base c = BooleanType ∧ base d = BooleanType ∧ t = ColumnType BooleanType (nullable c || nullable d)
+    using typed
+    by (auto simp add: strict_type.def)
+  have commuted: binary_type Algebra.And d c = Just (ColumnType BooleanType (nullable c || nullable d))
+    using boolean
+    by (cases nullable c; cases nullable d) (auto simp add: strict_type.def)
+  note outcome_results = Outcome.in_bind Outcome.in_map_result Outcome.outcome.distinct Outcome.outcome.injective
+    in_union in_collect
+  note boolean_values = datum_has_type.simps base.simps value_has_type_boolean
+  show ?thesis
+    using reached left right boolean commuted typed
+    by (auto simp only: Scalar.conjunction.def conjoin_first.def outcome_results truth_falsehood boolean_values
+      intro: binary_type_sound)
+qed
+
+/// A disjunction of operands with Boolean types has their joint Boolean
+/// type, in either order of evaluation and when it stops early.
+lemma disjunction_typed:
+    fixes m n : possible failure datum
+  assumes typed: binary_type Algebra.Or c d = Just t
+      and left: ∀x. Done x ∈ m ⇒ datum_has_type c x
+      and right: ∀y. Done y ∈ n ⇒ datum_has_type d y
+      and reached: Done z ∈ Scalar.disjunction m n
+    shows datum_has_type t z
+proof -
+  have boolean: base c = BooleanType ∧ base d = BooleanType ∧ t = ColumnType BooleanType (nullable c || nullable d)
+    using typed
+    by (auto simp add: strict_type.def)
+  have commuted: binary_type Algebra.Or d c = Just (ColumnType BooleanType (nullable c || nullable d))
+    using boolean
+    by (cases nullable c; cases nullable d) (auto simp add: strict_type.def)
+  note outcome_results = Outcome.in_bind Outcome.in_map_result Outcome.outcome.distinct Outcome.outcome.injective
+    in_union in_collect
+  note boolean_values = datum_has_type.simps base.simps value_has_type_boolean
+  show ?thesis
+    using reached left right boolean commuted typed
+    by (auto simp only: Scalar.disjunction.def disjoin_first.def outcome_results truth_truth boolean_values
+      intro: binary_type_sound)
+qed
+
+/// A scalar subquery of one typed column gives a datum of that column made
+/// nullable.
+lemma single_datum_typed:
+  assumes rows: rows_have_type [c] M
+      and reached: Done z ∈ single_datum M
+    shows datum_has_type (nullable_column c) z
+proof -
+  have z = Nothing ∨ (∃r. M = {#r#} ∧ z = column_value r Zero)
+    using reached
+    by (auto simp add: single_datum.def)
+  then show ?thesis
+  proof
+    assume z = Nothing
+    then show ?thesis
+      by (simp add: nullable_column.def)
+  next
+    assume ∃r. M = {#r#} ∧ z = column_value r Zero
+    then obtain r where single: M = {#r#}
+                    and value: z = column_value r Zero
+      by blast
+    have related datum_has_type [c] r
+      using rows single
+      by (simp add: rows_have_type.def)
+    then have datum_has_type c (column_value r Zero)
+      by (rule column_value_typed) simp
+    then show ?thesis
+      using value
+      by (simp add: datum_has_type_nullable)
+  qed
+qed
+
+/// A call of a well-typed function or operator on typed arguments has the
+/// type the function assigns to their types.
+lemma invoke_typed:
+    fixes f : α → maybe column_type
+      and g : α → possible failure datum
+  assumes typed_spec: ∀spec. lookup = Just spec ⇒ well_typed_function spec
+      and pointwise: List.all (λx. ∀c d. f x = Just c ⇒ Done d ∈ g x ⇒ datum_has_type c d) xs
+      and typed: Maybe.bind (all_present (List.map f xs)) (λts. Maybe.bind lookup (λspec. call_type spec ts)) = Just c
+      and reached: Done z ∈ Outcome.bind (any_order (List.map g xs)) (invoke name lookup)
+    shows datum_has_type c z
+proof -
+  obtain ts spec where types: all_present (List.map f xs) = Just ts
+                    and named: lookup = Just spec
+                    and result: call_type spec ts = Just c
+    using typed
+    by (auto simp add: Maybe.bind_eq_just)
+  obtain ds where values: Done ds ∈ any_order (List.map g xs)
+              and called: Done z ∈ call spec ds
+    using reached named
+    by auto
+  have related datum_has_type ts ds
+    using pointwise types values
+    by (rule results_typed)
+  then show ?thesis
+    using typed_spec named result called
+    by (auto simp add: well_typed_function.def)
+qed
+
+/// `e op ANY (q)` and `e op ALL (q)` have the nullable Boolean type.
+lemma comparison_type_result:
+  assumes typed: comparison_type dialect name t column = Just c
+    shows c = ColumnType BooleanType True
+using typed
+by (auto simp add: comparison_type.def Maybe.bind_eq_just)
+
+/// A datum stored from a truth value fits the type of a quantified
+/// comparison.
+lemma of_truth_typed:
+  assumes typed: comparison_type dialect name t column = Just c
+    shows datum_has_type c (of_truth v)
+using comparison_type_result[OF typed]
+by (simp add: of_truth_nullable)
+
+/// A scalar subquery is typed exactly when its subquery has one column.
+lemma single_column_type_eq_just:
+  shows single_column_type types = Just c ⇔ (∃column. types = Just [column] ∧ c = nullable_column column)
+by (induct types rule: single_column_type.induct) auto
+
+/// Type safety of expressions: on a row of its column types, in an
+/// environment fitting the scope, under a well-typed dialect, each value a
+/// well-typed expression can give has its type, provided its subqueries'
+/// meanings respect their shapes.
+///
+/// **Proof idea.** By induction on the expression. Stopping a conjunction
+/// or disjunction early gives the deciding operand itself, which is a
+/// Boolean; a call gives what its well-typed function gives on typed
+/// arguments; and a subquery is evaluated with the typed current row
+/// entered into the environment.
+theorem expression_type_sound:
+    fixes e : scalar σ
+      and shapes : σ → shape
+      and meanings : σ → meaning
+  assumes typed_dialect: well_typed_dialect dialect
+      and subqueries: scalar.every (λx. respects (shapes x) (meanings x)) e
+      and scope: fits sc env
+      and row: related datum_has_type cs r
+      and typed: expression_type dialect sc cs (scalar.map shapes e) = Just c
+      and reached: Done z ∈ evaluate dialect env r (scalar.map meanings e)
+    shows datum_has_type c z
+proof -
+  have functions_typed: ∀name spec. functions dialect name = Just spec ⇒ well_typed_function spec
+    using typed_dialect
+    by (simp add: well_typed_dialect.def)
+  have operators_typed: ∀name spec. operators dialect name = Just spec ⇒ well_typed_function spec
+    using typed_dialect
+    by (simp add: well_typed_dialect.def)
+  show ?thesis
+    using subqueries typed reached
+  proof (induct e arbitrary: c z)
+    case (Constant d)
+    then show ?case
+      by (auto intro: datum_type_sound)
+  next
+    case (Column k i)
+    then show ?case
+      using scope row
+      by (auto intro: column_type_at_sound)
+  next
+    case (Call name arguments result value)
+    have every_argument: List.all (scalar.every (λx. respects (shapes x) (meanings x))) arguments
+      using Call.prems
+      by simp
+    have pointwise: List.all (λe. ∀c z. expression_type dialect sc cs (scalar.map shapes e) = Just c ⇒
+        Done z ∈ evaluate dialect env r (scalar.map meanings e) ⇒ datum_has_type c z) arguments
+      using Call.IH every_argument
+      by (induct arguments) auto
+    have specs: ∀spec. functions dialect name = Just spec ⇒ well_typed_function spec
+      using functions_typed
+      by blast
+    show ?case
+      using invoke_typed[OF specs pointwise] Call.prems
+      by (simp add: list.map_compose compose_eq) blast
+  next
+    case (Operator name operands result value)
+    have every_operand: List.all (scalar.every (λx. respects (shapes x) (meanings x))) operands
+      using Operator.prems
+      by simp
+    have pointwise: List.all (λe. ∀c z. expression_type dialect sc cs (scalar.map shapes e) = Just c ⇒
+        Done z ∈ evaluate dialect env r (scalar.map meanings e) ⇒ datum_has_type c z) operands
+      using Operator.IH every_operand
+      by (induct operands) auto
+    have specs: ∀spec. operators dialect name = Just spec ⇒ well_typed_function spec
+      using operators_typed
+      by blast
+    show ?case
+      using invoke_typed[OF specs pointwise] Operator.prems
+      by (simp add: list.map_compose compose_eq) blast
+  next
+    case (Not operand result value)
+    then show ?case
+      by (auto simp add: Maybe.bind_eq_just intro: unary_type_sound)
+  next
+    case (And a b result value)
+    then show ?case
+      by (auto simp add: join_map2_eq_just intro: conjunction_typed)
+  next
+    case (Or a b result value)
+    then show ?case
+      by (auto simp add: join_map2_eq_just intro: disjunction_typed)
+  next
+    case (IsNull operand result value)
+    then show ?case
+      by (auto simp add: Maybe.bind_eq_just intro: unary_type_sound)
+  next
+    case (If condition a b result value)
+    obtain test_type left_type right_type
+      where typed_left: expression_type dialect sc cs (scalar.map shapes a) = Just left_type
+        and typed_right: expression_type dialect sc cs (scalar.map shapes b) = Just right_type
+        and merged: case_type test_type left_type right_type = Just result
+      using If.prems(2)
+      by (simp only: scalar.map.simps expression_type.simps Maybe.bind_eq_just join_map2_eq_just;
+        iprover only: this)
+    have same_base: base left_type = base right_type
+        and result_type: result = ColumnType (base left_type) (nullable left_type || nullable right_type)
+      using merged
+      by (cases (base test_type == BooleanType && base left_type == base right_type))
+        (auto simp only: case_type.def bool.case.simps conjunction_true_iff equal_true maybe.injective maybe.distinct)
+    have left_shaped: scalar.every (λx. respects (shapes x) (meanings x)) a
+        and right_shaped: scalar.every (λx. respects (shapes x) (meanings x)) b
+      using If.prems(1)
+      by (simp only: scalar.every.simps; iprover only: this)
+    obtain test where chosen: Done value ∈
+        (if truth test == Truth then evaluate dialect env r (scalar.map meanings a)
+         else evaluate dialect env r (scalar.map meanings b))
+      using If.prems(3)
+      by (simp only: scalar.map.simps Scalar.evaluate.simps Outcome.in_bind Outcome.outcome.distinct;
+        iprover only: this)
+    show ?case
+    proof (cases truth test == Truth)
+      case True
+      have reached_left: Done value ∈ evaluate dialect env r (scalar.map meanings a)
+        using chosen
+        by (simp only: True bool.case.simps)
+      have datum_has_type left_type value
+        by (rule If.IH(2)[OF left_shaped typed_left reached_left])
+      then show ?thesis
+        by (simp only: result_type; rule datum_has_type_join_left)
+    next
+      case False
+      have reached_right: Done value ∈ evaluate dialect env r (scalar.map meanings b)
+        using chosen
+        by (simp only: False bool.case.simps)
+      have right_value: datum_has_type right_type value
+        by (rule If.IH(3)[OF right_shaped typed_right reached_right])
+      show ?thesis
+        by (simp only: result_type; rule datum_has_type_join_right[OF right_value same_base[symmetric]])
+    qed
+  next
+    case (Subquery x result value)
+    have shaped: respects (shapes x) (meanings x)
+      using Subquery.prems
+      by simp
+    obtain column where single: shapes x (enter_scope cs sc) = Just [column]
+                    and nullable: result = nullable_column column
+      using Subquery.prems
+      by (auto simp add: single_column_type_eq_just)
+    obtain M where rows: Done M ∈ meanings x (enter r env)
+               and chosen: Done value ∈ single_datum M
+      using Subquery.prems
+      by auto
+    have rows_have_type [column] M
+      using shaped fits_enter[OF scope row] single rows
+      by (simp add: respects.def) blast
+    then have datum_has_type (nullable_column column) value
+      using chosen
+      by (rule single_datum_typed)
+    then show ?case
+      using nullable
+      by simp
+  next
+    case (Exists x result value)
+    then show ?case
+      by auto
+  next
+    case (CompareAny name operand x result value)
+    then show ?case
+      by (auto simp add: Maybe.bind_eq_just intro: of_truth_typed)
+  next
+    case (CompareAll name operand x result value)
+    then show ?case
+      by (auto simp add: Maybe.bind_eq_just intro: of_truth_typed)
+  qed
+qed

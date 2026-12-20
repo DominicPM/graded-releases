@@ -1,0 +1,696 @@
+/// The fraction-free simplex method with bounded variables, dual simplex
+/// warm starts and checked answers.
+///
+/// The solver numbers the [`variables`] from zero. A single-term constraint
+/// $e x_j\le b$ with $e\ne 0$ normally gives a [`limit`] at $b/e$, an upper
+/// bound for $e>0$ or a lower bound for $e<0$. If the new limit crosses the
+/// opposite one, [`extend`] adds a row instead. This is also how it handles
+/// other constraints $a_k\cdot x\le b_k$, introducing a slack variable
+/// $s=a_k\cdot x$ with upper limit $b_k$. A [`tableau`] expresses each basic
+/// variable in terms of nonbasic ones with a positive common denominator $D$.
+/// $$D\,x_{b_i}=\sum_j T_{ij}\,x_j.$$
+/// A nonbasic variable [rests][`resting_limit`] at one of its limits, at
+/// its upper limit only when it is [`raised`] or has no lower one, and at
+/// zero when it is free, so the basis and the raised variables determine
+/// the assignment, and a basic variable's value is its row's [`level`]
+/// divided by $D$. A [`pivot`] exchanges a basic and a nonbasic variable using
+/// Bareiss’s fraction-free update. For pivot $p=T_{rc}$, the new denominator
+/// is the magnitude of $p$. Outside the pivot row and exchanged columns,
+/// the new entries are $\operatorname{sgn}(p)(p T_{ij}-T_{ic}T_{rj})/D$.
+///
+/// Phase one ([`repair`]) brings the least basic variable outside its
+/// limits back by the least variable that can move it ([`relieving`]),
+/// and the leaving variable rests at the limit it crossed; a row that no
+/// variable can move is a conflict. Phase two ([`improve`]) minimises the
+/// signed cost, whose [reduced numerators][`reduced`] choose the least
+/// improving variable, and stops it at the first variable to reach a
+/// limit ([`blocking`]): a basic variable, which leaves the basis, or the
+/// entering variable's own opposite limit, to which it moves without a
+/// pivot ([`rest_at`]); the least variable on a tie, as in Bland's rule.
+///
+/// The certificates come from the final tableau, and a limit's weight is
+/// that of the constraint it comes from, divided by the magnitude of the
+/// variable's coefficient $e$ there ([`weigh`]). At an optimum a nonbasic
+/// variable with reduced numerator $z_j<0$ rests at its upper limit,
+/// which weighs $-z_j$, and one with $z_j>0$ at its lower limit, which
+/// weighs $z_j$, all over $D$ ([`dual_numerators`]). A conflicting row
+/// $D\,x_b-\sum_jT_{ij}x_j=0$ is a Farkas combination: the limit its basic
+/// variable crosses weighs $D$, and every other variable of the row rests
+/// at the limit that stops it, which weighs the magnitude of its entry
+/// ([`conflict_weights`]). An improving ray is the entering column.
+///
+/// The dual simplex method ([`dual_repair`]) can reuse a tableau after new
+/// constraints are added. [`extend`] updates a limit or adds a row as needed.
+/// For the least basic variable outside its limits, [`entering`] uses the dual
+/// ratio test and breaks ties by variable index. Once the tableau is feasible,
+/// [`improve`] minimises the signed cost. [`resolve`] can start from the
+/// [`optimal tableau`][`optimal_tableau`] of an initial segment of constraints
+/// and checks its answer against the entire programme.
+///
+/// [`solve`] first presolves the programme by
+/// [`presolved`][`Optimisation.Linear.Presolve.presolved`], which fixes
+/// pinned variables, prunes the constraints left without terms and
+/// postsolves the answer and its certificate for the original programme.
+///
+/// None of this is trusted. [`solve`] and [`resolve`] keep an answer only
+/// when [`check`][`Certificate.check`] accepts its certificate and
+/// otherwise report `Unknown`, so [`solve_sound`] and [`resolve_sound`]
+/// hold for every programme, every starting tableau and every amount of
+/// fuel, at grade $I$ over every linearly ordered field
+/// with decidable comparisons. Neither termination within the fuel nor
+/// completeness is claimed; a strict constraint is searched as a weak one,
+/// and an answer that its strictness refutes is refused by the checker.
+theory Optimisation.Linear.Simplex where
+
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate as Inequalities
+open import Algebra.Ring.Basic
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+open import Data.Maybe.Combination
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Optimisation.Basic as Optimisation
+open import Optimisation.Linear.Certificate as Certificate
+open import Optimisation.Linear.Duality
+open import Optimisation.Linear.Model
+import Optimisation.Linear.Presolve as Presolve
+open import Order.Linear
+
+/// The variables and the cost of a programme.
+section Programmes
+
+/// The least bound exceeding every variable of a form, at least `k`.
+fun width : sparse_form ℕ α → ℕ → ℕ where
+  width [] k = k
+| width ((i, a) # p) k = width p (if k ≤? i then Suc i else k)
+
+/// One more than the largest variable index in the programme, or zero if
+/// the programme mentions no variables.
+def variables : programme ℕ α → ℕ where
+  variables L = List.foldr (λc k. width (form c) k) (width (cost L) 0) (constraints L)
+
+/// The cost the method minimises: the cost of a minimisation, and the
+/// negated cost of a maximisation, with its terms sorted and merged.
+def signed_cost : field α ⇒ programme ℕ α → sparse_form ℕ α where
+  signed_cost L = collect (scale_form (signed (direction L) 1) (cost L))
+
+/// Tableaux over a common denominator.
+section Tableaux
+
+/// A limit on a variable from a constraint of the programme whose form is
+/// `rate` times the variable: the constraint $e\,x_j\le b$ limits $x_j$
+/// at $b/e$ with the rate $e$, and a slack variable is limited by its
+/// constraint's bound with the rate 1.
+structure limit α = Limit
+  /// The value at which the variable is limited.
+  value : α,
+  /// The position of the constraint in the programme.
+  source : ℕ,
+  /// The coefficient of the variable in the constraint's form.
+  rate : α
+
+/// A fraction-free simplex tableau with bounded variables. Row `i` states
+/// $D\,x_{b_i}=\sum_j T_{ij}\,x_j$ for its basic variable $b_i$, with zero
+/// in the column of every basic variable, over the positive common
+/// denominator $D$.
+structure tableau α = Tableau
+  /// The basic variable of each row.
+  basis : array ℕ,
+  /// The entries $T_{ij}$ of each row, one for each variable.
+  rows : array (array α),
+  /// The common denominator $D$.
+  scale : α,
+  /// The lower limit of each variable, if it has one.
+  lower : array (maybe (limit α)),
+  /// The upper limit of each variable, if it has one.
+  upper : array (maybe (limit α)),
+  /// Which nonbasic variables use their upper limit when both limits exist.
+  raised : array bool
+
+/// The entry of an array at an index, zero beyond its end.
+def entry : zero α ⇒ array α → ℕ → α where
+  entry a j = default 0 (get a j)
+
+/// The number of variables of a tableau, slack variables included.
+def columns : tableau α → ℕ where
+  columns t = Array.length (upper t)
+
+/// The lower limit of a variable, if it has one.
+def lower_of : tableau α → ℕ → maybe (limit α) where
+  lower_of t j = join (get (lower t) j)
+
+/// The upper limit of a variable, if it has one.
+def upper_of : tableau α → ℕ → maybe (limit α) where
+  upper_of t j = join (get (upper t) j)
+
+/// The limit at which a nonbasic variable rests: its upper limit when it
+/// is raised or has no lower one, and otherwise its lower limit; nothing
+/// for a free variable.
+def resting_limit : tableau α → ℕ → maybe (limit α) where
+  resting_limit t j =
+    (case upper_of t j of
+       Nothing ⇒ lower_of t j
+     | Just u ⇒
+         (if default False (get (raised t) j) then Just u
+          else or_else (lower_of t j) (Just u)))
+
+/// The value at which a nonbasic variable rests: its resting limit's, or
+/// zero for a free variable.
+def rest : zero α ⇒ tableau α → ℕ → α where
+  rest t j = (case resting_limit t j of Nothing ⇒ 0 | Just l ⇒ value l)
+
+/// The resting value of every variable.
+def resting : zero α ⇒ tableau α → list α where
+  resting t = List.map (rest t) [0 ..< columns t]
+
+/// Whether a nonbasic variable may rise: it rests below its upper limit,
+/// or has none.
+def rises : (zero α, decidable_order α) ⇒ tableau α → ℕ → bool where
+  rises t j = (case upper_of t j of Nothing ⇒ True | Just u ⇒ rest t j <? value u)
+
+/// Whether a nonbasic variable may fall: it rests above its lower limit,
+/// or has none.
+def falls : (zero α, decidable_order α) ⇒ tableau α → ℕ → bool where
+  falls t j = (case lower_of t j of Nothing ⇒ True | Just l ⇒ value l <? rest t j)
+
+/// The tableau with the nonbasic variable `j` resting at its upper limit
+/// when `up` holds, and otherwise at its lower one.
+def rest_at : tableau α → ℕ → bool → tableau α where
+  rest_at t j up =
+    Tableau (basis t) (rows t) (scale t) (lower t) (upper t) (Array.set (raised t) j up)
+
+/// The sum $\sum_j a_j b_j$ of the products of two lists of scalars, up
+/// to the shorter one's length.
+fun dot : (zero α, plus α, times α) ⇒ list α → list α → α where
+  dot (a # p) (b # q) = a ⋅ b + dot p q
+| dot p q = 0
+
+/// The numerator $\sum_j T_{ij}\,r_j$ of a row's basic variable, with the
+/// nonbasic variables at their resting values `r`.
+def level : (zero α, plus α, times α) ⇒ list α → array α → α where
+  level r row = dot (to_list row) r
+
+/// The rows with their indices and basic variables.
+def indexed : tableau α → list (ℕ × ℕ × array α) where
+  indexed t = zip [0 ..< Array.length (rows t)] (zip (to_list (basis t)) (to_list (rows t)))
+
+/// Whether a variable is basic.
+def basic : tableau α → ℕ → bool where
+  basic t j = anyb (λb. b == j) (to_list (basis t))
+
+/// The first index from `j` on whose entry passes a test.
+fun first_column : (ℕ → α → bool) → ℕ → list α → maybe ℕ where
+  first_column test j [] = Nothing
+| first_column test j (a # p) = (if test j a then Just j else first_column test (Suc j) p)
+
+/// Exchange the basic variable of row `r` for the nonbasic variable `c`
+/// by Bareiss's fraction-free update, the leaving variable resting at its
+/// upper limit when `up` holds. With $p=T_{rc}$ and the sign $\sigma$ of
+/// $p$, the new denominator is $\sigma p$, row `r` becomes
+/// $\sigma(D\,x_{b_r}-\sum_{j\ne c}T_{rj}x_j)$, and every other row `i`
+/// takes $\sigma T_{ic}$ in the column of $b_r$ and
+/// $\sigma(p\,T_{ij}-T_{ic}\,T_{rj})/D$ elsewhere, zero in column `c`.
+def pivot : (field α, decidable_order α) ⇒ tableau α → ℕ → ℕ → bool → tableau α where
+  pivot t r c up =
+    (let d = scale t in
+     let pivot_row = default (Array []) (get (rows t) r) in
+     let p = entry pivot_row c in
+     let sign = (if p <? 0 then -1 else 1) in
+     let leaving = default c (get (basis t) r) in
+     let indices = [0 ..< Array.length pivot_row] in
+     let exchanged =
+       Array (List.map (λ(j, a). sign ⋅ (if j == leaving then d else if j == c then 0 else -a))
+         (zip indices (to_list pivot_row))) in
+     let eliminated = λrow.
+       (let q = entry row c in
+        Array (List.map (λ(j, a, b).
+            sign ⋅ (if j == leaving then q else if j == c then 0 else (p ⋅ a - q ⋅ b) / d))
+          (zip indices (zip (to_list row) (to_list pivot_row))))) in
+     Tableau (Array.set (basis t) r c)
+       (Array (List.map (λ(i, b, row). if i == r then exchanged else eliminated row) (indexed t)))
+       (sign ⋅ p) (lower t) (upper t) (Array.set (raised t) leaving up))
+
+/// The tableau of `n` variables with no constraints yet: nothing is basic
+/// and every variable is free.
+def unconstrained : field α ⇒ ℕ → tableau α where
+  unconstrained n =
+    Tableau (Array []) (Array []) 1 (Array (replicate n Nothing)) (Array (replicate n Nothing))
+      (Array (replicate n False))
+
+/// The tableau with the constraint `c`, the `k`th of its programme, as a
+/// new row. Its slack variable takes the next index, is basic, and has
+/// the constraint's bound as its upper limit; its row writes the
+/// constraint's form $a$ in the nonbasic variables over the denominator
+/// $D$: $D\,a_j$ for a nonbasic variable $j$, plus $a_{b_i}T_{ij}$ for
+/// each row $i$. On integral data the row is integral.
+def add_row : (field α, decidable_order α) ⇒ tableau α → ℕ → constraint ℕ α → tableau α where
+  add_row t k c =
+    (let s = columns t in
+     let a = coefficient (form c) in
+     let start = List.map (λj. if basic t j then 0 else scale t ⋅ a j) [0 ..< s] in
+     let substitute = λv (i, b, row). zip_with (λx y. x + a b ⋅ y) v (to_list row) in
+     let written = List.foldl substitute start (indexed t) in
+     let widened = Array (List.map (λrow. Array.push row 0) (to_list (rows t))) in
+     let limit = Limit (Inequalities.bound c) k 1 in
+     Tableau (Array.push (basis t) s) (Array.push widened (Array (written ++ [0]))) (scale t)
+       (Array.push (lower t) Nothing) (Array.push (upper t) (Just limit))
+       (Array.push (raised t) False))
+
+/// Write the constraint `c`, the `k`th of its programme, into a tableau.
+/// A constraint $e\,x_j\le b$ on one variable limits it at $b/e$: above
+/// for $e>0$ and below for $e<0$. The limit replaces a looser one on that
+/// side, and the constraint is dropped when the limit there is already as
+/// tight, since that limit implies it. A limit crossing the one on the
+/// other side, and every other constraint, becomes a row ([`add_row`]).
+fun extend : (field α, decidable_order α) ⇒ tableau α → ℕ × constraint ℕ α → tableau α where
+  extend t (k, c) =
+    (case Presolve.sole_term (form c) of
+       Just (j, e) ⇒
+         (let v = Inequalities.bound c / e in
+          let limit = Just (Limit v k e) in
+          if 0 <? e then
+            (if (case lower_of t j of Nothing ⇒ False | Just l ⇒ v <? value l) then add_row t k c
+             else if (case upper_of t j of Nothing ⇒ False | Just u ⇒ value u ≤? v) then t
+             else
+               Tableau (basis t) (rows t) (scale t) (lower t) (Array.set (upper t) j limit)
+                 (raised t))
+          else if e <? 0 then
+            (if (case upper_of t j of Nothing ⇒ False | Just u ⇒ value u <? v) then add_row t k c
+             else if (case lower_of t j of Nothing ⇒ False | Just l ⇒ v ≤? value l) then t
+             else
+               Tableau (basis t) (rows t) (scale t) (Array.set (lower t) j limit) (upper t)
+                 (raised t))
+          else add_row t k c)
+     | Nothing ⇒ add_row t k c)
+
+/// The tableau `t` of the first `k` constraints of a programme with the
+/// others written in.
+def extend_rest : (field α, decidable_order α) ⇒ programme ℕ α → ℕ → tableau α → tableau α where
+  extend_rest L k t =
+    List.foldl extend t (zip [k ..< List.length (constraints L)] (List.drop k (constraints L)))
+
+/// The tableau of a programme: its constraints written into the tableau
+/// of its variables without constraints.
+def initial : (field α, decidable_order α) ⇒ programme ℕ α → tableau α where
+  initial L = extend_rest L 0 (unconstrained (variables L))
+
+/// The signed cost of a programme as a coefficient for each of its
+/// variables.
+def costs : field α ⇒ programme ℕ α → array α where
+  costs L = Array (List.map (coefficient (signed_cost L)) [0 ..< variables L])
+
+/// Phase one: reaching the limits.
+section Feasibility
+
+/// Whether the basic variable of a row lies above its upper limit, with
+/// the nonbasic variables at their resting values `r`.
+def over_limit : (field α, decidable_order α) ⇒ tableau α → list α → ℕ → array α → bool where
+  over_limit t r b row =
+    (case upper_of t b of
+       Nothing ⇒ False
+     | Just u ⇒ scale t ⋅ value u <? level r row)
+
+/// Whether the basic variable of a row lies below its lower limit, with
+/// the nonbasic variables at their resting values `r`.
+def under_limit : (field α, decidable_order α) ⇒ tableau α → list α → ℕ → array α → bool where
+  under_limit t r b row =
+    (case lower_of t b of
+       Nothing ⇒ False
+     | Just l ⇒ level r row <? scale t ⋅ value l)
+
+/// The row of the least basic variable outside its limits, if any, with
+/// whether it lies above its upper limit.
+def violated : (field α, decidable_order α) ⇒ tableau α → maybe (ℕ × bool) where
+  violated t =
+    (let r = resting t in
+     let least = λbest (i, b, row).
+       (let up = over_limit t r b row in
+        if up || under_limit t r b row then
+          (case best of
+             Nothing ⇒ Just (i, b, up)
+           | Just (k, e, w) ⇒ (if b <? e then Just (i, b, up) else best))
+        else best) in
+     case List.foldl least Nothing (indexed t) of
+       Nothing ⇒ Nothing
+     | Just (i, b, up) ⇒ Just (i, up))
+
+/// Whether a nonbasic variable with the entry `a` in a row can move the
+/// row's basic variable down, when `up` holds, or up: for a down move, a
+/// positive entry with a variable that may fall, or a negative one with
+/// a variable that may rise.
+def moves : (field α, decidable_order α) ⇒ tableau α → bool → ℕ → α → bool where
+  moves t up j a =
+    (let s = (if up then a else -a) in
+     (0 <? s && falls t j) || (s <? 0 && rises t j))
+
+/// The least variable that can move the basic variable of a row back
+/// within its limits, down when `up` holds and otherwise up.
+def relieving : (field α, decidable_order α) ⇒ tableau α → ℕ → bool → maybe ℕ where
+  relieving t r up = first_column (moves t up) 0 (to_list (default (Array []) (get (rows t) r)))
+
+/// Phase two: improving the cost.
+section Optimisation
+
+/// The reduced cost numerators $D\,c_j+\sum_i c_{b_i}T_{ij}$ of a cost
+/// `c`, one for each variable; at a nonbasic variable they give $D$ times
+/// the rate at which the cost changes with it. Rows whose basic variable
+/// costs nothing add nothing.
+def reduced : (field α, decidable_order α) ⇒ array α → tableau α → list α where
+  reduced c t =
+    List.foldl
+      (λz (i, b, row).
+         (let w = entry c b in
+          if w <? 0 || 0 <? w then zip_with (λx y. x + w ⋅ y) z (to_list row) else z))
+      (List.map (λj. scale t ⋅ entry c j) [0 ..< columns t]) (indexed t)
+
+/// The least nonbasic variable whose reduced cost can improve the cost:
+/// one with a negative numerator that may rise, or with a positive
+/// numerator that may fall. It comes with whether it rises.
+def improving : (field α, decidable_order α) ⇒ tableau α → list α → maybe (ℕ × bool) where
+  improving t z =
+    (let improves = λj a. ((a <? 0 && rises t j) || (0 <? a && falls t j)) && notb (basic t j) in
+     case first_column improves 0 z of
+       Nothing ⇒ Nothing
+     | Just j ⇒ Just (j, default 0 (nth z j) <? 0))
+
+/// What stops a variable entering the basis.
+data obstacle
+  = /// The basic variable of the row reaches a limit, its upper one when
+    /// the flag holds.
+    Row ℕ bool
+  | /// The entering variable reaches its own opposite limit.
+    Own
+
+/// What first stops the variable `j` as it rises, or falls: the basic
+/// variable whose room to its limit is least per unit of the rate at
+/// which it approaches it, or the variable's own opposite limit, compared
+/// by cross multiplication; the least variable on a tie.
+def blocking : (field α, decidable_order α) ⇒ tableau α → ℕ → bool → maybe obstacle where
+  blocking t j rising =
+    (let r = resting t in
+     let d = scale t in
+     let candidate = λ(i, b, row).
+       (let speed = (if rising then entry row j else -entry row j) in
+        if 0 <? speed then
+          (case upper_of t b of
+             Nothing ⇒ Nothing
+           | Just u ⇒ Just (d ⋅ value u - level r row, speed, b, Row i True))
+        else if speed <? 0 then
+          (case lower_of t b of
+             Nothing ⇒ Nothing
+           | Just l ⇒ Just (level r row - d ⋅ value l, -speed, b, Row i False))
+        else Nothing) in
+     let own =
+       (if rising then
+          (case upper_of t j of
+             Nothing ⇒ Nothing
+           | Just u ⇒ Just (d ⋅ (value u - rest t j), d, j, Own))
+        else
+          (case lower_of t j of
+             Nothing ⇒ Nothing
+           | Just l ⇒ Just (d ⋅ (rest t j - value l), d, j, Own))) in
+     let tighter = λbest c.
+       (case c of
+          Nothing ⇒ best
+        | Just (room, speed, b, o) ⇒
+            (case best of
+               Nothing ⇒ c
+             | Just (room', speed', b', o') ⇒
+                 (let left = room ⋅ speed' in
+                  let right = room' ⋅ speed in
+                  if left <? right || (left ≤? right && b <? b') then c else best))) in
+     case List.foldl tighter own (List.map candidate (indexed t)) of
+       Nothing ⇒ Nothing
+     | Just (room, speed, b, o) ⇒ Just o)
+
+/// Where the method stops.
+data outcome α
+  = /// No variable improves the cost, with the reduced cost numerators.
+    Optimised (tableau α) (list α)
+  | /// Nothing limits the entering variable, and whether it rises.
+    Unlimited (tableau α) ℕ bool
+  | /// No variable can move the basic variable of the row back within its
+    /// limits.
+    Refuted (tableau α) ℕ
+  | /// The fuel ran out.
+    Exhausted
+
+/// Minimise the cost `c` from a tableau within its limits, examining at
+/// most `fuel` tableaux.
+fun improve : (field α, decidable_order α) ⇒ ℕ → array α → tableau α → outcome α where
+  improve Zero c t = Exhausted
+| improve (Suc fuel) c t =
+    (let z = reduced c t in
+     case improving t z of
+       Nothing ⇒ Optimised t z
+     | Just (j, rising) ⇒
+         (case blocking t j rising of
+            Nothing ⇒ Unlimited t j rising
+          | Just (Row r up) ⇒ improve fuel c (pivot t r j up)
+          | Just Own ⇒ improve fuel c (rest_at t j rising)))
+
+/// Bring every basic variable within its limits, then minimise the cost
+/// `c`, examining at most `fuel` tableaux.
+fun repair : (field α, decidable_order α) ⇒ ℕ → array α → tableau α → outcome α where
+  repair Zero c t = Exhausted
+| repair (Suc fuel) c t =
+    (case violated t of
+       Nothing ⇒ improve (Suc fuel) c t
+     | Just (r, up) ⇒
+         (case relieving t r up of
+            Nothing ⇒ Refuted t r
+          | Just j ⇒ repair fuel c (pivot t r j up)))
+
+/// Answers with certificates.
+section Answers
+
+/// The value of every variable: a basic variable's level over the
+/// denominator, and a nonbasic one's resting value.
+def values : (field α, decidable_order α) ⇒ tableau α → array α where
+  values t =
+    (let r = resting t in
+     List.foldl (λv (i, b, row). Array.set v b (level r row / scale t)) (Array r) (indexed t))
+
+/// The direction in which the variables move, scaled by the denominator,
+/// as the variable `j` rises, or falls: $\pm D$ for `j` and $\pm T_{ij}$
+/// for each basic variable.
+def direction_of : (field α, decidable_order α) ⇒ tableau α → ℕ → bool → array α where
+  direction_of t j rising =
+    (let sign = (if rising then 1 else -1) in
+     List.foldl (λv (i, b, row). Array.set v b (sign ⋅ entry row j))
+       (Array.set (Array (replicate (columns t) 0)) j (sign ⋅ scale t)) (indexed t))
+
+/// The limit of a variable that the weight `a` falls on: its lower limit,
+/// weighing `a`, for a positive `a`, and its upper limit, weighing `-a`,
+/// for a negative one; nothing for zero or a missing limit.
+def weighted_limit : (field α, decidable_order α) ⇒
+    tableau α → ℕ → α → list (limit α × α) where
+  weighted_limit t j a =
+    (if 0 <? a then
+       (case lower_of t j of
+          Nothing ⇒ []
+        | Just l ⇒ [(l, a)])
+     else if a <? 0 then
+       (case upper_of t j of
+          Nothing ⇒ []
+        | Just u ⇒ [(u, -a)])
+     else [])
+
+/// The weights of the `m` constraints of a programme carried by weighted
+/// limits: a limit's weight goes to the constraint it comes from, divided
+/// by the magnitude of its rate.
+def weigh : (field α, decidable_order α) ⇒ ℕ → list (limit α × α) → list α where
+  weigh m terms =
+    to_list
+      (List.foldl
+         (λv (l, w).
+            (let k = source l in
+             let magnitude = (if rate l <? 0 then -rate l else rate l) in
+             Array.set v k (entry v k + w / magnitude)))
+         (Array (replicate m 0)) terms)
+
+/// The numerators of the dual weights of the `m` constraints of a
+/// programme from an optimal tableau with the reduced cost numerators
+/// `z`: the limit at which each nonbasic variable rests weighs the
+/// magnitude of its numerator.
+def dual_numerators : (field α, decidable_order α) ⇒ ℕ → tableau α → list α → list α where
+  dual_numerators m t z =
+    (let nonbasic = λ(j, a). (if basic t j then [] else weighted_limit t j a) in
+     weigh m (List.concat (List.map nonbasic (zip [0 ..< List.length z] z))))
+
+/// The Farkas weights of the `m` constraints of a programme from the
+/// conflicting row `r` of a tableau. Its basic variable lies above its
+/// upper limit, or below its lower one, and no variable of the row can
+/// move it back, so each rests at the limit that stops it. The limit the
+/// basic variable crosses weighs $D$ and each other limit the magnitude
+/// of its variable's entry, which add up to $0\le D\,u-\sum_jT_{rj}r_j<0$
+/// for the upper limit $u$ and the resting values $r$, or the like for the
+/// lower limit.
+def conflict_weights : (field α, decidable_order α) ⇒ ℕ → tableau α → ℕ → list α where
+  conflict_weights m t r =
+    (let b = default 0 (get (basis t) r) in
+     let row = default (Array []) (get (rows t) r) in
+     let sign = (if over_limit t (resting t) b row then 1 else -1) in
+     let identity = to_list (Array.set row b (-scale t)) in
+     let signed = λ(j, a). weighted_limit t j (sign ⋅ a) in
+     weigh m (List.concat (List.map signed (zip [0 ..< List.length identity] identity))))
+
+/// Convert the outcome to a status and a proposed certificate for a programme
+/// with `m` constraints. An optimum gives a point and scaled dual weights,
+/// unboundedness gives a point and direction, and a conflict gives Farkas
+/// weights. Exhausting the step limit gives `Unknown`.
+def conclude : (linear_ordered_field α, decidable_order α) ⇒
+    ℕ → outcome α → status (ℕ → α) α × certificate ℕ α where
+  conclude m o =
+    (case o of
+       Optimised t z ⇒ (Optimal (entry (values t)), Scaled (dual_numerators m t z) (scale t))
+     | Unlimited t j rising ⇒ (Unbounded, Ray (entry (values t)) (entry (direction_of t j rising)))
+     | Refuted t r ⇒ (Infeasible, Weights (conflict_weights m t r))
+     | Exhausted ⇒ (Unknown, Weights []))
+
+/// The answer of the two phases from the tableau of a programme.
+def search : (linear_ordered_field α, decidable_order α) ⇒
+    ℕ → programme ℕ α → status (ℕ → α) α × certificate ℕ α where
+  search fuel L = conclude (List.length (constraints L)) (repair fuel (costs L) (initial L))
+
+/// Keep an answer only when its certificate checks, and otherwise report
+/// `Unknown` with the rejected evidence.
+def accept : (linear_ordered_field α, decidable_order α) ⇒
+    programme ℕ α → status (ℕ → α) α × certificate ℕ α → status (ℕ → α) α × certificate ℕ α where
+  accept L a = (let (s, e) = a in if Certificate.check L s e then (s, e) else (Unknown, e))
+
+/// An accepted answer passes the checker: a rejected one is replaced by
+/// `Unknown`, which needs no evidence.
+lemma accept_checked:
+  fixes α : {linear_ordered_field, decidable_order}
+  shows Certificate.check L (fst (accept L a)) (snd (accept L a)) = True
+proof -
+  obtain s e where parts: a = (s, e)
+    by (cases a) auto
+  show ?thesis
+    using parts
+    by (cases Certificate.check L s e) (auto simp add: accept.def)
+qed
+
+/// Every status that survives [`accept`] is true of the programme, whatever
+/// produced the answer.
+lemma accept_sound:
+  fixes α : {linear_ordered_field, decidable_order}
+  shows reports (problem L) (fst (accept L a))
+proof -
+  have Certificate.check L (fst (accept L a)) (snd (accept L a)) = True
+    by (rule accept_checked)
+  then show ?thesis
+    by (rule Certificate.check_sound)
+qed
+
+/// Solve a programme by the fraction-free simplex method after presolving
+/// it, examining at most `fuel` tableaux, and keep the postsolved answer
+/// only when its certificate checks against the programme.
+def solve : (linear_ordered_field α, decidable_order α) ⇒
+    ℕ → programme ℕ α → status (ℕ → α) α × certificate ℕ α where
+  solve fuel L = accept L (Presolve.presolved (search fuel) L)
+
+/// Every status the fraction-free simplex solver reports is true of the
+/// programme.
+theorem solve_sound:
+  fixes α : {linear_ordered_field, decidable_order}
+  shows reports (problem L) (fst (solve fuel L))
+by (simp add: solve.def accept_sound)
+
+/// An optimum value the solver attains is the optimum of the programme, so
+/// computing [`attains`] on its answer proves the optimum of a concrete
+/// programme.
+corollary solve_optimum:
+    fixes α : {linear_ordered_field, decidable_order}
+  assumes attained: attains L (fst (solve fuel L)) v = True
+    shows optimum (problem L) v
+proof -
+  have reported: reports (problem L) (fst (solve fuel L))
+    by (rule solve_sound)
+  show ?thesis
+    using reported attained
+    by (rule optimum_of_attains)
+qed
+
+/// Warm starts by the dual simplex method.
+section Warm starts
+
+/// The variable to enter a row whose basic variable must come down, when
+/// `up` holds, or go up, by the dual ratio test: among the variables that
+/// can move it ([`moves`]), the one whose reduced cost numerator $z_j$ is
+/// used up least per unit of repair, the least such on a tie. With the
+/// entry $a$ signed for a move down, a variable with $a>0$ falls and one
+/// with $a<0$ rises, so the ratio is $-z_j/a$, compared by cross
+/// multiplication over positive denominators.
+def entering : (field α, decidable_order α) ⇒ tableau α → list α → ℕ → bool → maybe ℕ where
+  entering t z r up =
+    (let row = to_list (default (Array []) (get (rows t) r)) in
+     let numerators = Array z in
+     let ratio = λj a. (let q = entry numerators j in if 0 <? a then (-q, a) else (q, -a)) in
+     let better = λbest (j, e).
+       (if moves t up j e then
+          (let a = (if up then e else -e) in
+           case best of
+             Nothing ⇒ Just (j, ratio j a)
+           | Just (k, (p, d)) ⇒
+               (let (q, w) = ratio j a in
+                if q ⋅ d <? p ⋅ w then Just (j, (q, w)) else best))
+        else best) in
+     case List.foldl better Nothing (zip [0 ..< List.length row] row) of
+       Nothing ⇒ Nothing
+     | Just (j, ratio) ⇒ Just j)
+
+/// The dual simplex method: bring the least basic variable outside its
+/// limits back by the variable the dual ratio test chooses for the cost
+/// `c`, then minimise the cost, examining at most `fuel` tableaux.
+fun dual_repair : (field α, decidable_order α) ⇒ ℕ → array α → tableau α → outcome α where
+  dual_repair Zero c t = Exhausted
+| dual_repair (Suc fuel) c t =
+    (case violated t of
+       Nothing ⇒ improve (Suc fuel) c t
+     | Just (r, up) ⇒
+         (case entering t (reduced c t) r up of
+            Nothing ⇒ Refuted t r
+          | Just j ⇒ dual_repair fuel c (pivot t r j up)))
+
+/// The optimal tableau an outcome reached, if any: the warm start for the
+/// programme with further constraints.
+fun optimal_tableau : outcome α → maybe (tableau α) where
+  optimal_tableau (Optimised t z) = Just t
+| optimal_tableau (Unlimited t j rising) = Nothing
+| optimal_tableau (Refuted t r) = Nothing
+| optimal_tableau Exhausted = Nothing
+
+/// The optimal tableau the dual simplex method reaches for a programme
+/// from the tableau `t` of its first `k` constraints, if it reaches one.
+def reoptimised : (field α, decidable_order α) ⇒
+    ℕ → programme ℕ α → ℕ → tableau α → maybe (tableau α) where
+  reoptimised fuel L k t = optimal_tableau (dual_repair fuel (costs L) (extend_rest L k t))
+
+/// Re-solve a programme from the tableau `t` of its first `k` constraints,
+/// over the same variables, by the dual simplex method, keeping the answer
+/// only when its certificate checks.
+def resolve : (linear_ordered_field α, decidable_order α) ⇒
+    ℕ → programme ℕ α → ℕ → tableau α → status (ℕ → α) α × certificate ℕ α where
+  resolve fuel L k t =
+    (let reached = dual_repair fuel (costs L) (extend_rest L k t) in
+     accept L (conclude (List.length (constraints L)) reached))
+
+/// Every status the warm-started solver reports is true of the programme,
+/// from whatever tableau it starts.
+theorem resolve_sound:
+  fixes α : {linear_ordered_field, decidable_order}
+  shows reports (problem L) (fst (resolve fuel L k t))
+by (simp add: resolve.def accept_sound)

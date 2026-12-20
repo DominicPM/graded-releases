@@ -1,0 +1,704 @@
+/// Clause reduction preserves reasons and irredundant clauses.
+///
+/// A reduction removes only redundant clauses. The two watched
+/// literals suffice to identify a reason clause, which is locked
+/// against deletion. Pruning lowers use counts or marks unlocked
+/// candidates and useless hyper-binary resolvents as garbage. It
+/// preserves both the reasons and the live irredundant clauses
+/// ([`prune_first_spares`]).
+///
+/// Collection then moves each surviving clause to its new address
+/// and updates the trail's reason references. The reasons remain
+/// causal and watched, the trail consistent and the arena well formed
+/// ([`reduce_invariants`]). The decision still comes first at each
+/// positive level ([`decisions_first_reduce`]).
+theory Logic.Propositional.SAT.CDCL.Search.Reduce.Invariants where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Compaction as Compaction
+import Logic.Propositional.SAT.CDCL.Arena.Fitting as Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Search.Collect.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Collect.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Reduce.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.State.Watched
+open import Order.Linear
+
+/// Locked clauses.
+section Locking
+
+/// A clause holding, among its first two literals, a literal of which it is
+/// the reason is locked.
+lemma locked_first_two:
+  assumes member: l ∈ take 2 (Arena.literals a r)
+      and reason: reason_for vs rs r l = True
+    shows locked vs rs a r = True
+proof -
+  have nth (Arena.literals a r) 0 = Just l ∨ nth (Arena.literals a r) 1 = Just l
+    using member member_first_two[of l a r]
+    by simp
+  then have Arena.literal a r 0 = l ∨ Arena.literal a r 1 = l
+    by (auto simp: Layout.nth_literals)
+  then show ?thesis
+    using reason
+    by (auto simp: locked.def)
+qed
+
+/// The clause at `r` watches a literal of which it is the reason: one of its
+/// first two literals holds and has the clause as its reason.
+def watches_reason : Array.array truth → Array.array ℕ → Arena.arena → ℕ → prop where
+  watches_reason values reasons a r =
+    ∃l. l ∈ take 2 (Arena.literals a r) ∧ reason_for values reasons r l = True
+
+/// A candidate for deletion watches no literal of which it is the reason.
+lemma candidate_unwatched:
+  assumes chosen: candidate vs rs a core r = True
+    shows ¬watches_reason vs rs a r
+proof
+  assume watches_reason vs rs a r
+  then obtain l where member: l ∈ take 2 (Arena.literals a r)
+      and reason: reason_for vs rs r l = True
+    by (auto simp: watches_reason.def)
+  have locked vs rs a r = True
+    by (rule locked_first_two[OF member reason])
+  then show ⊥
+    using chosen
+    by (simp add: candidate.def)
+qed
+
+/// A useless hyper-binary resolvent watches no literal of which it is the
+/// reason.
+lemma useless_hyper_unwatched:
+  assumes chosen: useless_hyper vs rs a r = True
+    shows ¬watches_reason vs rs a r
+proof
+  assume watches_reason vs rs a r
+  then obtain l where member: l ∈ take 2 (Arena.literals a r)
+      and reason: reason_for vs rs r l = True
+    by (auto simp: watches_reason.def)
+  have locked vs rs a r = True
+    by (rule locked_first_two[OF member reason])
+  then show ⊥
+    using chosen
+    by (simp add: useless_hyper.def)
+qed
+
+/// With watched reasons and a consistent trail, the reason clause of a trail
+/// literal propagated by a clause watches it.
+lemma reason_watches:
+  assumes watched: reasons_watched s
+      and consistent: trail_consistent s
+      and below: q < assigned s
+      and caused: 2 ≤ reason_of s (variable (trail_at s q))
+    shows watches_reason (values s) (reasons s) (arena s) (reason_of s (variable (trail_at s q)))
+proof -
+  have member: trail_at s q ∈
+      take 2 (Arena.literals (arena s) (reason_of s (variable (trail_at s q))))
+    using watched below caused
+    by (simp add: reasons_watched.def)
+  have holds: value s (trail_at s q) = Holds
+    using trail_at_holds[OF consistent below]
+    by simp
+  have reason_for (values s) (reasons s) (reason_of s (variable (trail_at s q)))
+      (trail_at s q) = True
+    using holds
+    by (simp add: reason_for.def value.def reason_of.def)
+  then show ?thesis
+    using member
+    by (auto simp: watches_reason.def)
+qed
+
+/// Arenas sparing the clauses that watch their reason literals.
+section Sparing
+
+/// The arena `b` spares the clauses of the arena `a` that watch a literal of
+/// which they are the reason: it is well formed, ends where `a` ends, has
+/// the same references, keeps the literals, the capacity and the saved
+/// search position of every clause, revives no garbage clause, and keeps
+/// the garbage flag of every clause watching its reason literal.
+def spares : Array.array truth → Array.array ℕ → Arena.arena → Arena.arena → prop where
+  spares values reasons a b =
+    Layout.well_formed b ∧ Arena.limit b = Arena.limit a ∧
+    Layout.references b = Layout.references a ∧
+    ∀r. r ∈ Layout.references a ⇒
+        Arena.literals b r = Arena.literals a r ∧ Arena.capacity b r = Arena.capacity a r ∧
+        Arena.position b r = Arena.position a r ∧
+        (lift (Arena.garbage a r) ⇒ lift (Arena.garbage b r)) ∧
+        (watches_reason values reasons a r ⇒ Arena.garbage b r = Arena.garbage a r)
+
+/// A well-formed arena spares its own clauses.
+lemma spares_reflexive:
+  assumes formed: Layout.well_formed a
+    shows spares vs rs a a
+using formed
+by (simp add: spares.def)
+
+/// Sparing composes, since the clauses keep their literals.
+lemma spares_transitive:
+  assumes first: spares vs rs a b
+      and second: spares vs rs b c
+    shows spares vs rs a c
+using first second
+by (auto simp: spares.def watches_reason.def)
+
+/// Recording the use count of a clause of a well-formed arena spares every
+/// clause.
+lemma spares_set_used:
+  assumes formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+    shows spares vs rs a (Arena.set_used a r u)
+proof -
+  have same: Headers.same_clauses a (Arena.set_used a r u)
+    by (rule Headers.same_clauses_set_used[OF formed member])
+  have ends: Arena.limit (Arena.set_used a r u) = Arena.limit a
+    by (simp add: Arena.set_used.def)
+  have placed: Arena.capacity (Arena.set_used a r u) t = Arena.capacity a t ∧
+      Arena.position (Arena.set_used a r u) t = Arena.position a t
+      if listed: t ∈ Layout.references a for t
+    using Headers.placement_write_header[where i = 4, OF formed member listed]
+    by (simp add: Arena.set_used.def Arena.header_words.def)
+  show ?thesis
+    using same ends placed
+    by (simp add: spares.def Headers.same_clauses.def)
+qed
+
+/// Marking as garbage a clause of a well-formed arena that watches no
+/// literal of which it is the reason spares every clause.
+lemma spares_mark_garbage:
+  assumes formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+      and unwatched: ¬watches_reason vs rs a r
+    shows spares vs rs a (Arena.mark_garbage a r)
+proof -
+  have kept: Layout.well_formed (Arena.mark_garbage a r) ∧
+      Layout.references (Arena.mark_garbage a r) = Layout.references a
+    using Headers.mark_garbage_keeps[OF formed member member]
+    by simp
+  have ends: Arena.limit (Arena.mark_garbage a r) = Arena.limit a
+    by (cases (Arena.garbage a r); simp add: Arena.mark_garbage.def)
+  have clause: Arena.literals (Arena.mark_garbage a r) t = Arena.literals a t ∧
+      Arena.capacity (Arena.mark_garbage a r) t = Arena.capacity a t ∧
+      Arena.position (Arena.mark_garbage a r) t = Arena.position a t ∧
+      (lift (Arena.garbage a t) ⇒ lift (Arena.garbage (Arena.mark_garbage a r) t)) ∧
+      (watches_reason vs rs a t ⇒
+        Arena.garbage (Arena.mark_garbage a r) t = Arena.garbage a t)
+      if listed: t ∈ Layout.references a for t
+  proof -
+    have literals: Arena.literals (Arena.mark_garbage a r) t = Arena.literals a t
+      using Headers.mark_garbage_keeps[OF formed member listed]
+      by simp
+    have placed: Arena.capacity (Arena.mark_garbage a r) t = Arena.capacity a t ∧
+        Arena.position (Arena.mark_garbage a r) t = Arena.position a t
+      using Headers.placement_write_header[where i = 4, OF formed member listed]
+      by (cases (Arena.garbage a r); simp add: Arena.mark_garbage.def Arena.header_words.def)
+    have flag: Arena.garbage (Arena.mark_garbage a r) t =
+        (if t == r then True else Arena.garbage a t)
+      by (rule Headers.garbage_mark_garbage[OF formed member listed])
+    have unrevived: lift (Arena.garbage a t) ⇒ lift (Arena.garbage (Arena.mark_garbage a r) t)
+      using flag
+      by (cases (t == r); simp)
+    have flagged: Arena.garbage (Arena.mark_garbage a r) t = Arena.garbage a t
+        if watching: watches_reason vs rs a t
+    proof -
+      have t ≠ r
+        using watching unwatched
+        by auto
+      then show ?thesis
+        using Headers.garbage_mark_garbage[OF formed member listed]
+        by simp
+    qed
+    show ?thesis
+      using literals placed unrevived flagged
+      by simp
+  qed
+  show ?thesis
+    using kept ends clause
+    by (simp add: spares.def)
+qed
+
+/// A tiling of an arena by some of its clauses tiles every arena that spares
+/// it.
+lemma tiles_spares:
+  assumes spared: spares vs rs a b
+      and tiled: Layout.tiles a r cs e
+      and listed: ∀t. t ∈ cs ⇒ t ∈ Layout.references a
+    shows Layout.tiles b r cs e
+proof -
+  have formed: Layout.well_formed b
+      and same: Layout.references b = Layout.references a
+    using spared
+    by (simp add: spares.def)
+  have fits: Arena.capacity b t = Arena.capacity a t ∧ Arena.size b t ≤ Arena.capacity b t
+      if member: t ∈ cs for t
+  proof -
+    have listed_t: t ∈ Layout.references a
+      using listed member
+      by simp
+    have Arena.size b t ≤ Arena.capacity b t
+      using Layout.reference_inside[OF formed] listed_t same
+      by simp
+    then show ?thesis
+      using spared listed_t
+      by (simp add: spares.def)
+  qed
+  show ?thesis
+    using Layout.tiles_transfer[OF tiled] fits
+    by simp
+qed
+
+/// An arena sparing the clauses of an arena whose clauses fit has fitting
+/// clauses: each of its live clauses is live before, with the same literals
+/// and saved search position.
+lemma clauses_fit_spares:
+  assumes spared: spares vs rs a b
+      and fit: Fitting.clauses_fit a n
+    shows Fitting.clauses_fit b n
+proof -
+  have fits: 2 ≤ Arena.size b t ∧ distinct (Arena.literals b t) ∧
+      (∀m. m ∈ Arena.literals b t ⇒ m < n + n) ∧ 2 ≤ Arena.position b t
+      if listed: t ∈ Layout.references a and live: ¬lift (Arena.garbage b t) for t
+  proof -
+    have kept: Arena.literals b t = Arena.literals a t ∧ Arena.position b t = Arena.position a t
+        and unrevived: lift (Arena.garbage a t) ⇒ lift (Arena.garbage b t)
+      using spared listed
+      by (auto simp: spares.def)
+    have alive: ¬lift (Arena.garbage a t)
+      using unrevived live
+      by auto
+    have length (Arena.literals b t) = length (Arena.literals a t)
+      using kept
+      by simp
+    then have sized: Arena.size b t = Arena.size a t
+      by simp
+    show ?thesis
+      using Fitting.clauses_fit_clause[OF fit listed alive] kept sized
+      by simp
+  qed
+  show ?thesis
+    using spared fits
+    by (auto simp: Fitting.clauses_fit.def spares.def)
+qed
+
+/// Pruning.
+section Pruning
+
+/// Pruning preserves all redundancy flags. The garbage flag of every
+/// irredundant clause stays unchanged, so pruning can neither delete
+/// nor revive one of these clauses.
+def retains_irredundant : Arena.arena → Arena.arena → prop where
+  retains_irredundant a b =
+    Layout.references b = Layout.references a ∧
+    ∀r. r ∈ Layout.references a ⇒ Arena.redundant b r = Arena.redundant a r ∧
+      (Arena.redundant a r = False ⇒ Arena.garbage b r = Arena.garbage a r)
+
+/// Leaving the arena untouched keeps every irredundant clause.
+lemma retains_irredundant_reflexive:
+  shows retains_irredundant a a
+by (simp add: retains_irredundant.def)
+
+/// Two successive pruning steps preserve the same flags.
+lemma retains_irredundant_transitive:
+  assumes first: retains_irredundant a b
+      and second: retains_irredundant b c
+    shows retains_irredundant a c
+using first second
+by (auto simp: retains_irredundant.def)
+
+/// Marking a redundant clause as garbage does not change the status
+/// of any irredundant clause.
+lemma retains_irredundant_mark:
+  assumes formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+      and redundant: Arena.redundant a r = True
+    shows retains_irredundant a (Arena.mark_garbage a r)
+proof -
+  have retained: Arena.garbage (Arena.mark_garbage a r) t = Arena.garbage a t
+      if listed: t ∈ Layout.references a
+     and original: Arena.redundant a t = False for t
+  proof -
+    have t ≠ r
+      using original redundant
+      by auto
+    then show ?thesis
+      using Headers.garbage_mark_garbage[OF formed member listed]
+      by simp
+  qed
+  show ?thesis
+    using retained Headers.mark_garbage_keeps[OF formed member]
+      Headers.mark_garbage_keeps[OF formed member member]
+    by (auto simp: retains_irredundant.def)
+qed
+
+/// Each step of pruning lowers a use count, marks a redundant clause
+/// as garbage or leaves the clause unchanged. It spares both the
+/// watched reasons and the irredundant clauses.
+lemma prune_step:
+  assumes formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+      and inside: r < Arena.limit a
+    shows ∃b q i. spares vs rs a b ∧ retains_irredundant a b ∧
+      prune (Suc k) vs rs a core g quota r ids =
+        prune k vs rs b core g q (Arena.next a r) i
+proof -
+  have going: (Arena.limit a ≤? r) = False
+    using inside
+    by simp
+  have kept: spares vs rs a a ∧ retains_irredundant a a
+    by (simp add: spares_reflexive[OF formed] retains_irredundant_reflexive)
+  show ?thesis
+  proof (cases (Arena.redundant a r && notb (Arena.garbage a r) && 0 <? Arena.used a r))
+    case True
+    let ?b = Arena.set_used a r (Arena.used a r - 1)
+    have spared: spares vs rs a ?b
+      by (rule spares_set_used[OF formed member])
+    have retained: retains_irredundant a ?b
+      using Headers.same_clauses_set_used[OF formed member, of (Arena.used a r - 1)]
+      by (simp add: retains_irredundant.def Headers.same_clauses.def)
+    show ?thesis
+      using going True spared retained
+      by auto
+  next
+    case False
+    note unused = False
+    show ?thesis
+    proof (cases (useless_hyper vs rs a r))
+      case True
+      have marked: spares vs rs a (Arena.mark_garbage a r)
+        by (rule spares_mark_garbage[OF formed member useless_hyper_unwatched[OF True]])
+      have redundant: Arena.redundant a r = True
+        using True
+        by (cases (Arena.redundant a r)) (simp add: useless_hyper.def)
+      show ?thesis
+        using going unused True marked retains_irredundant_mark[OF formed member redundant]
+        by auto
+    next
+      case False
+      note kept_hyper = False
+      show ?thesis
+      proof (cases (candidate vs rs a core r))
+        case True
+        have marked: spares vs rs a (Arena.mark_garbage a r)
+          by (rule spares_mark_garbage[OF formed member candidate_unwatched[OF True]])
+        have redundant: Arena.redundant a r = True
+          using True
+          by (cases (Arena.redundant a r)) (simp add: candidate.def)
+        show ?thesis
+          using going unused kept_hyper True kept marked
+            retains_irredundant_mark[OF formed member redundant]
+          by (cases (g <? bucket (Arena.glue a r));
+            cases (bucket (Arena.glue a r) == g && 0 <? quota); auto)
+      next
+        case False
+        then show ?thesis
+          using going unused kept_hyper kept
+          by auto
+      qed
+    qed
+  qed
+qed
+
+/// Pruning a sequence of clauses spares watched reasons and retains
+/// every irredundant clause.
+lemma prune_spares:
+  assumes formed: Layout.well_formed a
+      and tiled: Layout.tiles a r cs (Arena.limit a)
+      and listed: ∀t. t ∈ cs ⇒ t ∈ Layout.references a
+    shows spares vs rs a (fst (prune k vs rs a core g quota r ids)) ∧
+      retains_irredundant a (fst (prune k vs rs a core g quota r ids))
+using formed tiled listed
+proof (induct k arbitrary: a r cs quota ids)
+  case (Zero current scan clauses remaining found)
+  then show ?case
+    by (simp add: spares_reflexive retains_irredundant_reflexive)
+next
+  case (Suc n current scan clauses remaining found)
+  note formed_now = Suc.prems(1)
+  note tiled_now = Suc.prems(2)
+  note listed_now = Suc.prems(3)
+  show ?case
+  proof (cases (Arena.limit current ≤ scan))
+    case True
+    have (Arena.limit current ≤? scan) = True
+      using True
+      by simp
+    then show ?thesis
+      using spares_reflexive[OF formed_now] retains_irredundant_reflexive
+      by simp
+  next
+    case False
+    obtain rest where shape: clauses = scan # rest
+                  and later: Layout.tiles current (Arena.next current scan) rest (Arena.limit current)
+      using tiled_now False
+      by (cases clauses; auto)
+    have member: scan ∈ Layout.references current
+      using listed_now shape
+      by simp
+    have inside: scan < Arena.limit current
+      using False
+      by omega
+    obtain b q i where spared: spares vs rs current b
+                   and retained: retains_irredundant current b
+                   and step: prune (Suc n) vs rs current core g remaining scan found =
+                     prune n vs rs b core g q (Arena.next current scan) i
+      using prune_step[OF formed_now member inside]
+      by blast
+    have formed_b: Layout.well_formed b
+        and ends: Arena.limit b = Arena.limit current
+        and same: Layout.references b = Layout.references current
+      using spared
+      by (simp add: spares.def)
+    have rest_listed: ∀t. t ∈ rest ⇒ t ∈ Layout.references current
+      using listed_now shape
+      by simp
+    have tiles_b: Layout.tiles b (Arena.next current scan) rest (Arena.limit b)
+      using tiles_spares[OF spared later rest_listed] ends
+      by simp
+    have listed_b: ∀t. t ∈ rest ⇒ t ∈ Layout.references b
+      using rest_listed same
+      by simp
+    let ?out = fst (prune n vs rs b core g q (Arena.next current scan) i)
+    have spares vs rs b ?out ∧ retains_irredundant b ?out
+      by (rule Suc.IH[OF formed_b tiles_b listed_b])
+    then show ?thesis
+      using spares_transitive[OF spared] retains_irredundant_transitive[OF retained] step
+      by simp
+  qed
+qed
+
+/// Pruning from the first clause retains all watched reasons and
+/// irredundant clauses in the arena.
+lemma prune_first_spares:
+  assumes formed: Layout.well_formed a
+    shows spares vs rs a (fst (prune k vs rs a core g quota Arena.first ids)) ∧
+      retains_irredundant a (fst (prune k vs rs a core g quota Arena.first ids))
+proof -
+  have tiled: Layout.tiles a Arena.first (Layout.references a) (Arena.limit a)
+    using formed
+    by (simp add: Layout.well_formed.def)
+  have listed: ∀t. t ∈ Layout.references a ⇒ t ∈ Layout.references a
+    by simp
+  show ?thesis
+    by (rule prune_spares[OF formed tiled listed])
+qed
+
+/// Reducing.
+section Reducing
+
+/// A reduction retains the irredundant clauses when pruning, logs
+/// the deletions, collects the arena and updates the schedule.
+lemma reduce_retains:
+  assumes formed: Layout.well_formed (arena s)
+  obtains b l c h where spares (values s) (reasons s) (arena s) b
+      and retains_irredundant (arena s) b
+      and reduce s = with_schedule h (with_counts c (collect (with_log l (with_arena b s))))
+proof -
+  let ?n = Arena.limit (arena s)
+  let ?core = core_glue (parameters s)
+  let ?histogram =
+    survey ?n (values s) (reasons s) (arena s) ?core Arena.first (Array.make glue_buckets 0)
+  let ?quota = Array.fold (λx y. x + y) 0 ?histogram ⋅ reduce_fraction (parameters s) div 100
+  obtain g p where cut: cutoff glue_buckets ?histogram (glue_buckets - 1) ?quota = (g, p)
+    by (cases (cutoff glue_buckets ?histogram (glue_buckets - 1) ?quota); auto)
+  obtain b ids where run: prune ?n (values s) (reasons s) (arena s) ?core g p Arena.first [] =
+      (b, ids)
+    by (cases (prune ?n (values s) (reasons s) (arena s) ?core g p Arena.first []); auto)
+  have spared: spares (values s) (reasons s) (arena s) b
+      and retained: retains_irredundant (arena s) b
+    using prune_first_spares[OF formed, of (values s) (reasons s) ?n ?core g p ([])] run
+    by simp
+  let ?t = collect (with_log (Proof.add_deletion (log s) ids) (with_arena b s))
+  let ?k = Suc (reductions (counts ?t))
+  let ?c = with_reductions ?k (counts ?t)
+  let ?h = with_reduce_at (conflicts (counts ?t) + reduce_interval (parameters s) ⋅ Suc ?k)
+    (schedule (with_counts ?c ?t))
+  have reduce s = with_schedule ?h (with_counts ?c ?t)
+    using cut run
+    by (simp add: reduce.def)
+  then show thesis
+    using that[OF spared retained]
+    by blast
+qed
+
+/// In particular, pruning and collection are separate steps and the
+/// former leaves every watched reason in place.
+lemma reduce_shape:
+  assumes formed: Layout.well_formed (arena s)
+  obtains b l c h where spares (values s) (reasons s) (arena s) b
+      and reduce s = with_schedule h (with_counts c (collect (with_log l (with_arena b s))))
+using reduce_retains[OF formed] that
+by blast
+
+/// A new arena sparing the clauses of a well-formed arena keeps, as the
+/// reason for its literal, the reason clause of every trail literal of an
+/// engine with causal watched reasons and a consistent trail.
+lemma reason_kept_spares:
+  assumes causal: reasons_causal s
+      and watched: reasons_watched s
+      and consistent: trail_consistent s
+      and spared: spares (values s) (reasons s) (arena s) b
+      and below: q < assigned s
+      and caused: 2 ≤ reason_of s (variable (trail_at s q))
+    shows reason_kept (arena s) b (reason_of s (variable (trail_at s q))) (trail_at s q) ∧
+      Arena.literals b (reason_of s (variable (trail_at s q))) =
+        Arena.literals (arena s) (reason_of s (variable (trail_at s q)))
+proof -
+  have live: reason_of s (variable (trail_at s q)) ∈ Layout.references (arena s) ∧
+      ¬lift (Arena.garbage (arena s) (reason_of s (variable (trail_at s q)))) ∧
+      trail_at s q ∈ Arena.literals (arena s) (reason_of s (variable (trail_at s q)))
+    by (rule reason_clause_live[OF causal below caused])
+  have watching: watches_reason (values s) (reasons s) (arena s)
+      (reason_of s (variable (trail_at s q)))
+    by (rule reason_watches[OF watched consistent below caused])
+  show ?thesis
+    using spared live watching
+    by (simp add: spares.def reason_kept.def)
+qed
+
+/// Installing an arena that spares the clauses of a well-formed arena keeps
+/// causal watched reasons of a consistent trail causal and watched.
+lemma reasons_spares:
+  assumes causal: reasons_causal s
+      and watched: reasons_watched s
+      and consistent: trail_consistent s
+      and spared: spares (values s) (reasons s) (arena s) b
+    shows reasons_causal (with_arena b s) ∧ reasons_watched (with_arena b s)
+proof -
+  note kept = reason_kept_spares[OF causal watched consistent spared]
+  have reasons_causal (with_arena b s)
+    using reasons_causal_with_arena[OF causal] kept
+    by simp
+  moreover have reasons_watched (with_arena b s)
+    using reasons_watched_with_arena[OF watched] kept
+    by simp
+  ultimately show ?thesis
+    by simp
+qed
+
+/// Installing an arena that spares the clauses of a well-formed arena keeps
+/// levelled causal watched reasons of a consistent trail levelled: every
+/// reason clause keeps its literals.
+lemma reasons_levelled_spares:
+  assumes levelled: reasons_levelled s
+      and causal: reasons_causal s
+      and watched: reasons_watched s
+      and consistent: trail_consistent s
+      and spared: spares (values s) (reasons s) (arena s) b
+    shows reasons_levelled (with_arena b s)
+using reasons_levelled_with_arena[OF levelled]
+  reason_kept_spares[OF causal watched consistent spared]
+by simp
+
+/// The engine a reduction collects: with an arena sparing the clauses, the
+/// reasons stay causal and watched, the trail consistent and the levels
+/// recorded, and the arena well formed.
+lemma pruned_invariants:
+  assumes causal: reasons_causal s
+      and watched: reasons_watched s
+      and consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and spared: spares (values s) (reasons s) (arena s) b
+    shows reasons_causal (with_log l (with_arena b s)) ∧
+      reasons_watched (with_log l (with_arena b s)) ∧
+      trail_consistent (with_log l (with_arena b s)) ∧
+      levels_recorded (with_log l (with_arena b s)) ∧
+      (decisions_first (with_log l (with_arena b s)) ⇔ decisions_first s) ∧
+      Layout.well_formed (arena (with_log l (with_arena b s)))
+proof -
+  have installed: reasons_causal (with_arena b s) ∧ reasons_watched (with_arena b s)
+    by (rule reasons_spares[OF causal watched consistent spared])
+  have formed: Layout.well_formed b
+    using spared
+    by (simp add: spares.def)
+  show ?thesis
+    using installed formed consistent recorded
+      reasons_causal_same[of (with_log l (with_arena b s)) (with_arena b s)]
+      reasons_watched_same[of (with_log l (with_arena b s)) (with_arena b s)]
+      views_same[of (with_log l (with_arena b s)) s]
+      levels_recorded_same[of (with_log l (with_arena b s)) s]
+      decisions_first_same[of (with_log l (with_arena b s)) s]
+    by simp
+qed
+
+/// A reduction of an engine with causal watched reasons, a consistent trail,
+/// recorded levels and a well-formed arena keeps the reasons causal and
+/// watched, the trail consistent, the levels recorded and the arena well
+/// formed.
+theorem reduce_invariants:
+  assumes causal: reasons_causal s
+      and watched: reasons_watched s
+      and consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and formed: Layout.well_formed (arena s)
+    shows reasons_causal (reduce s) ∧ reasons_watched (reduce s) ∧
+      trail_consistent (reduce s) ∧ levels_recorded (reduce s) ∧
+      Layout.well_formed (arena (reduce s))
+proof -
+  obtain b l c h where spared: spares (values s) (reasons s) (arena s) b
+      and shape: reduce s =
+        with_schedule h (with_counts c (collect (with_log l (with_arena b s))))
+    by (rule reduce_shape[OF formed])
+  let ?p = with_log l (with_arena b s)
+  note pruned = pruned_invariants[OF causal watched consistent recorded spared, of l]
+  obtain a e where run: Arena.compact (arena ?p) = (a, e)
+    by (cases (Arena.compact (arena ?p)); auto)
+  have compacted: Layout.well_formed (arena (collect ?p))
+    using Compaction.well_formed_compact[of (arena ?p) a e] collect_fields[OF run] pruned run
+    by simp
+  have collected: reasons_causal (collect ?p) ∧ reasons_watched (collect ?p) ∧
+      trail_consistent (collect ?p) ∧ levels_recorded (collect ?p)
+    using reasons_causal_collect[of ?p] reasons_watched_collect[of ?p] views_collect[of ?p]
+      levels_recorded_collect[of ?p] pruned
+    by simp
+  show ?thesis
+    using collected compacted shape
+      reasons_causal_same[of (reduce s) (collect ?p)]
+      reasons_watched_same[of (reduce s) (collect ?p)] views_same[of (reduce s) (collect ?p)]
+      levels_recorded_same[of (reduce s) (collect ?p)]
+    by simp
+qed
+
+/// A reduction of an engine with causal watched reasons, a consistent trail,
+/// recorded levels and a well-formed arena keeps decisions first.
+theorem decisions_first_reduce:
+  assumes decided: decisions_first s
+      and causal: reasons_causal s
+      and watched: reasons_watched s
+      and consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and formed: Layout.well_formed (arena s)
+    shows decisions_first (reduce s)
+proof -
+  obtain b l c h where spared: spares (values s) (reasons s) (arena s) b
+      and shape: reduce s =
+        with_schedule h (with_counts c (collect (with_log l (with_arena b s))))
+    by (rule reduce_shape[OF formed])
+  let ?p = with_log l (with_arena b s)
+  note pruned = pruned_invariants[OF causal watched consistent recorded spared, of l]
+  have decisions_first (collect ?p)
+    using decisions_first_collect[of ?p] pruned decided
+    by simp
+  then show ?thesis
+    using shape decisions_first_same[of (reduce s) (collect ?p)]
+    by simp
+qed

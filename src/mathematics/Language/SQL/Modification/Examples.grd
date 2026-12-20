@@ -1,0 +1,272 @@
+/// Closed examples of data modification, each with its exact set of
+/// outcomes.
+///
+/// The examples execute statements of
+/// [`theory@Language.SQL.Modification.Basic`] on small instances:
+///
+/// - `INSERT INTO t VALUES (3, 4)` adds its row ([`insert_values`]), NULL in
+///   a primary key fails on every instance ([`insert_null_key`]), and
+///   `INSERT INTO t TABLE t` reads the table before the statement, doubling
+///   it ([`insert_table_twice`]);
+/// - `DELETE FROM t WHERE $0 IS NULL` removes the NULL row
+///   ([`delete_nulls`]), and a condition with a failing scalar subquery fails
+///   the statement ([`delete_cardinality`]);
+/// - `UPDATE t SET $0 = $1, $1 = $0` swaps the columns, since both
+///   expressions read the row before the update ([`update_swap`]);
+/// - a sequence whose second insertion violates NOT NULL fails as a whole,
+///   so no instance with only the first insertion is an outcome
+///   ([`sequence_rollback`]);
+/// - a `MERGE` whose target row two source rows match fails with
+///   `Cardinality` ([`merge_two_matches`]), and an upsert updates the
+///   matched row and inserts the source row whose NULL key matches nothing
+///   ([`merge_upsert`]).
+///
+/// Everything holds at grade `I`.
+theory Language.SQL.Modification.Examples where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.List.Prefix
+open import Data.List.Relation as ListRelation
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+import Data.Multiset.Bind as Bind
+open import Data.Multiset.Count
+open import Data.Multiset.Map as MultisetMap
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Syntax as Algebra
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Constraint.Basic
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Modification.Assignment
+open import Language.SQL.Modification.Basic
+open import Language.SQL.Modification.Merge
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// Insertion, deletion, update and a sequence rolled back.
+section Statements
+
+context includes CoreNotation ModificationNotation where
+  /// `INSERT INTO t VALUES (3, 4)` adds the row to a legal instance of a
+  /// catalog of two integer columns without constraints.
+  example insert_values:
+      fixes τ : {eq}
+        and t : τ
+    assumes catalog: K = Catalog (λu. [ColumnType IntegerType True; ColumnType IntegerType True]) []
+        and legal_instance: legal K D
+      shows execute dialect K D (INSERT INTO t VALUES [[Just (IntegerValue 3); Just (IntegerValue 4)]]) =
+        pure (D(t := D t + {#[Just (IntegerValue 3); Just (IntegerValue 4)]#}))
+  proof -
+    have legal K (D(t := D t + {#[Just (IntegerValue 3); Just (IntegerValue 4)]#}))
+      using catalog legal_instance
+      by (auto simp add: legal.def instance_of.def update.def)
+    then show ?thesis
+      by (simp add: commit_legal flip: Multiset.singleton.def)
+  qed
+
+  /// Inserting NULL into a primary key fails, on every instance.
+  example insert_null_key:
+      fixes τ : {eq}
+        and t : τ
+    assumes catalog: K = Catalog (λu. [ColumnType IntegerType True]) [PrimaryKey t [0]]
+      shows execute dialect K D (INSERT INTO t VALUES [[Nothing]]) = fail ConstraintViolation
+  proof -
+    have ¬legal K (D(t := D t + {#[Nothing]#}))
+      using catalog
+      by (auto simp add: legal.def primary_key.def not_null.def column_value.def)
+    then show ?thesis
+      by (simp add: commit_illegal flip: Multiset.singleton.def)
+  qed
+
+  /// `INSERT INTO t TABLE t` reads the table before the statement, so it
+  /// doubles every row.
+  example insert_table_twice:
+      fixes τ : {eq}
+        and t : τ
+    assumes catalog: K = Catalog S []
+        and legal_instance: legal K D
+      shows execute dialect K D (INSERT INTO t TABLE t) = pure (D(t := D t + D t))
+  proof -
+    have legal K (D(t := D t + D t))
+      using catalog legal_instance
+      by (auto simp add: legal.def instance_of.def update.def)
+    then show ?thesis
+      by (simp add: commit_legal)
+  qed
+
+  /// `DELETE FROM t WHERE $0 IS NULL` removes the row holding NULL.
+  example delete_nulls:
+      fixes τ : {eq}
+        and t : τ
+    assumes catalog: K = Catalog (λu. [ColumnType IntegerType True]) []
+        and legal_instance: legal K D
+        and stored: D t = of_list [[Just (IntegerValue 1)]; [Nothing]]
+      shows execute dialect K D (DELETE FROM t WHERE $0 IS NULL) = pure (D(t := {#[Just (IntegerValue 1)]#}))
+  proof -
+    have kept: kept_rows dialect (scalar.map (outcomes dialect D) (IsNull (Column 0 0))) (D t) =
+        pure {#[Just (IntegerValue 1)]#}
+    proof -
+      have kept_rows dialect (scalar.map (outcomes dialect D) (IsNull (Column 0 0))) (D t) =
+          pure (Multiset.filter (λr. notb (truth (apply_unary Algebra.IsNull (column_value r 0)) == Truth)) (D t))
+        by (rule kept_rows_pure) simp
+      then show ?thesis
+        by (simp add: stored column_value.def Multiset.filter.spec flip: Multiset.singleton.def)
+    qed
+    have legal K (D(t := {#[Just (IntegerValue 1)]#}))
+      using catalog legal_instance
+      by (auto simp add: legal.def instance_of.def update.def)
+    then show ?thesis
+      using kept
+      by (simp add: commit_legal)
+  qed
+
+  /// A condition that fails fails the statement: the scalar subquery in
+  /// the condition has two rows.
+  example delete_cardinality:
+      fixes τ : {eq}
+        and t : τ
+    assumes stored: D t = {#r#}
+      shows execute dialect K D (DELETE FROM t WHERE (Subquery (VALUES [[Nothing]; [Nothing]])) IS NULL) =
+        fail Cardinality
+  using stored
+  by (simp add: store.def kept_rows.def flat_each.def single_datum_several size.spec)
+
+  /// `UPDATE t SET $0 = $1, $1 = $0` swaps the two columns, since both
+  /// expressions read the row before the update.
+  example update_swap:
+      fixes τ : {eq}
+        and t : τ
+    assumes catalog: K = Catalog (λu. [ColumnType IntegerType True; ColumnType IntegerType True]) []
+        and legal_instance: legal K D
+        and stored: D t = {#[Just (IntegerValue 1); Just (IntegerValue 2)]#}
+      shows execute dialect K D (UPDATE t SET $0 = $1, $1 = $0) =
+        pure (D(t := {#[Just (IntegerValue 2); Just (IntegerValue 1)]#}))
+  proof -
+    have legal K (D(t := {#[Just (IntegerValue 2); Just (IntegerValue 1)]#}))
+      using catalog legal_instance
+      by (auto simp add: legal.def instance_of.def update.def)
+    then show ?thesis
+      by (simp add: stored updated_row.def assignment_values.def commit_legal column_value.def)
+  qed
+
+  /// A sequence whose second statement violates a constraint fails as a
+  /// whole: no instance with only the first insertion is an outcome.
+  example sequence_rollback:
+      fixes τ : {eq}
+        and t : τ
+    assumes catalog: K = Catalog (λu. [ColumnType IntegerType True]) [NotNull t 0]
+        and legal_instance: legal K D
+      shows execute dialect K D
+          (Sequence (INSERT INTO t VALUES [[Just (IntegerValue 1)]]) (INSERT INTO t VALUES [[Nothing]])) =
+        fail ConstraintViolation
+  proof -
+    have first: legal K (D(t := D t + {#[Just (IntegerValue 1)]#}))
+      using catalog legal_instance
+      by (auto simp add: legal.def instance_of.def update.def not_null.def column_value.def)
+    have second: ¬legal K (D(t := D t + {#[Just (IntegerValue 1)]#} + {#[Nothing]#}))
+      using catalog
+      by (auto simp add: legal.def not_null.def column_value.def)
+    show ?thesis
+      using first second
+      by (simp add: commit_legal commit_illegal flip: Multiset.singleton.def)
+  qed
+end
+
+/// A `MERGE` failing on a doubly matched row, and an upsert.
+section Merging
+
+context includes CoreNotation ModificationNotation where
+  /// A target row matched by two source rows fails the statement, on every
+  /// catalog: every source row matches `ON TRUE`.
+  example merge_two_matches:
+      fixes τ : {eq}
+        and t : τ
+    assumes stored: D t = {#[Just (IntegerValue 1)]#}
+      shows execute dialect K D
+          (MERGE INTO t USING VALUES [[Just (IntegerValue 2)]; [Just (IntegerValue 3)]] ON TRUE
+             WHEN MATCHED THEN DELETE) =
+        fail Cardinality
+  proof -
+    have matched: matching_rows dialect empty_environment (Constant (Just (BooleanValue True))) [Just (IntegerValue 1)]
+        (of_list [[Just (IntegerValue 2)]; [Just (IntegerValue 3)]]) =
+        pure (of_list [[Just (IntegerValue 1); Just (IntegerValue 2)]; [Just (IntegerValue 1); Just (IntegerValue 3)]])
+    proof -
+      have matching_rows dialect empty_environment (Constant (Just (BooleanValue True))) [Just (IntegerValue 1)]
+          (of_list [[Just (IntegerValue 2)]; [Just (IntegerValue 3)]]) =
+          pure (Multiset.map (List.append [Just (IntegerValue 1)])
+            (Multiset.filter (λs. truth (Just (BooleanValue True)) == Truth)
+               (of_list [[Just (IntegerValue 2)]; [Just (IntegerValue 3)]])))
+        by (rule matching_rows_pure) simp
+      then show ?thesis
+        by (simp add: Multiset.filter.spec Multiset.map.spec)
+    qed
+    have several: merged_target dialect DeleteMatched [Just (IntegerValue 1)]
+        (of_list [[Just (IntegerValue 1); Just (IntegerValue 2)]; [Just (IntegerValue 1); Just (IntegerValue 3)]]) =
+        fail Cardinality
+      by (rule merged_target_several) (simp add: size.spec)
+    show ?thesis
+      using matched several
+      by (simp add: stored store.def merged_rows.def)
+  qed
+
+  /// An upsert in any dialect whose `=` finds 1 equal to 1 and compares it
+  /// with NULL as unknown: the target row `(1, 10)` matches the source row
+  /// `(1, 20)` and takes its second column, and the source row `(NULL, 30)`
+  /// matches nothing and is inserted.
+  example merge_upsert:
+      fixes τ : {eq}
+        and t : τ
+    assumes catalog: K = Catalog (λu. [ColumnType IntegerType True; ColumnType IntegerType True]) []
+        and legal_instance: legal K D
+        and stored: D t = {#[Just (IntegerValue 1); Just (IntegerValue 10)]#}
+        and equality: operators dialect "=" = Just compare
+        and same: call compare [Just (IntegerValue 1); Just (IntegerValue 1)] = pure (Just (BooleanValue True))
+        and unknown: call compare [Just (IntegerValue 1); Nothing] = pure Nothing
+      shows execute dialect K D
+          (MERGE INTO t USING VALUES [[Just (IntegerValue 1); Just (IntegerValue 20)]; [Nothing; Just (IntegerValue 30)]]
+             ON $0 = $2 WHEN MATCHED THEN UPDATE SET $1 = $3 WHEN NOT MATCHED THEN INSERT VALUES ($0, $1)) =
+        pure (D(t := {#[Just (IntegerValue 1); Just (IntegerValue 20)]#} + {#[Nothing; Just (IntegerValue 30)]#}))
+  proof -
+    have matched: matching_rows dialect empty_environment (Operator "=" [Column 0 0; Column 0 2])
+        [Just (IntegerValue 1); Just (IntegerValue 10)]
+        (of_list [[Just (IntegerValue 1); Just (IntegerValue 20)]; [Nothing; Just (IntegerValue 30)]]) =
+        pure {#[Just (IntegerValue 1); Just (IntegerValue 10); Just (IntegerValue 1); Just (IntegerValue 20)]#}
+    proof -
+      have matching_rows dialect empty_environment (Operator "=" [Column 0 0; Column 0 2])
+          [Just (IntegerValue 1); Just (IntegerValue 10)]
+          (of_list [[Just (IntegerValue 1); Just (IntegerValue 20)]; [Nothing; Just (IntegerValue 30)]]) =
+          pure (Multiset.map (List.append [Just (IntegerValue 1); Just (IntegerValue 10)])
+            (Multiset.filter (λs. truth (Maybe.map (λv. BooleanValue True) (column_value s 0)) == Truth)
+               (of_list [[Just (IntegerValue 1); Just (IntegerValue 20)]; [Nothing; Just (IntegerValue 30)]])))
+        by (rule matching_rows_pure) (simp add: equality same unknown column_value.def)
+      then show ?thesis
+        by (simp add: column_value.def Multiset.filter.spec Multiset.map.spec flip: Multiset.singleton.def)
+    qed
+    have legal K (D(t := {#[Just (IntegerValue 1); Just (IntegerValue 20)]#} + {#[Nothing; Just (IntegerValue 30)]#}))
+      using catalog legal_instance
+      by (auto simp add: legal.def instance_of.def update.def)
+    then show ?thesis
+      using matched
+      by (simp add: stored store.def merged_rows.def assignment_values.def column_value.def commit_legal
+                    Multiset.filter.spec each_pure Multiset.map.spec flip: Multiset.singleton.def)
+  qed
+end

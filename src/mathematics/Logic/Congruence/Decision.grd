@@ -1,0 +1,279 @@
+/// A certified decision procedure for conjunctions of ground equations and
+/// disequations with uninterpreted function symbols.
+///
+/// A conjunction $s_1 = t_1 \wedge \cdots \wedge s_m = t_m \wedge u_1 \neq
+/// w_1 \wedge \cdots \wedge u_k \neq w_k$ of ground terms is satisfiable
+/// exactly when no $u_j$ is congruent to its $w_j$ under the equations: the
+/// classes of the congruence closure then form a model (Downey, Sethi and
+/// Tarjan 1980; Nelson and Oppen 1980). [`decide`] runs
+/// [congruence closure][`Logic.Congruence.Closure.close`] and either
+/// explains the equation of a violated disequation as a
+/// [proof][`type@Logic.Congruence.Proof.step`], or reads a
+/// [model][`type@Logic.Congruence.Model.model`] off the classes.
+///
+/// [`Logic.Congruence.Proof.check`] checks each proposed refutation, and
+/// [`theory@Logic.Congruence.Model`] supplies the table and equation tests
+/// for candidate models. The model must also separate the disequations.
+/// [`decide_unsatisfiable`] and [`decide_satisfiable`] therefore hold for any
+/// fuel limit. Even when fuel runs out, [`decide`] still attempts to certify
+/// the current state. A missing explanation or failed check gives [`Unknown`].
+theory Logic.Congruence.Decision where
+
+open import Arithmetic.Natural.Basic
+open import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.Map as Map
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.UnionFind.Basic as UnionFind
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Congruence.Basic
+open import Logic.Congruence.Closure
+open import Logic.Congruence.Explanation
+open import Logic.Congruence.Model
+open import Logic.Congruence.Proof
+open import Order.Linear
+
+/// Disequations and the verdicts on a conjunction.
+section Verdicts
+
+/// A valuation separates a list of disequations between nodes when it gives
+/// the two sides of each different values.
+def separates : (ℕ → δ) → list (ℕ × ℕ) → prop where
+  separates v D = ∀a b. (a, b) ∈ D ⇒ v a ≠ v b
+
+/// Whether a valuation gives the two sides of every disequation different
+/// values.
+def separates_test : eq δ ⇒ (ℕ → δ) → list (ℕ × ℕ) → bool where
+  separates_test v D = allb (λe. notb (v (fst e) == v (snd e))) D
+
+/// A passed disequation test certifies that the valuation separates the
+/// disequations.
+lemma separates_test_sound:
+    fixes δ : {eq}
+  assumes separates_test v D = True
+    shows separates v D
+using assms
+by (auto simp: separates.def separates_test.def true_iff list.every_member compose.def)
+
+/// Every valuation separating the supplied disequations passes their
+/// executable test, including repeated and empty disequation lists.
+lemma separates_test_complete:
+    fixes δ : {eq}
+  assumes separation: separates v D
+    shows separates_test v D = True
+using separation
+by (auto simp: separates.def separates_test.def true_iff list.every_member compose.def)
+
+/// The disequation test decides semantic separation in every domain with
+/// decidable equality.
+lemma separates_test_iff:
+  fixes δ : {eq}
+  shows separates_test v D = True ⇔ separates v D
+by (auto intro: separates_test_sound separates_test_complete)
+
+/// The verdict on a conjunction of equations and disequations.
+data verdict σ =
+  /// A model satisfying every equation and separating every disequation.
+    Satisfiable (model σ)
+  /// A proof of the equation between the two sides of the disequation at
+  /// the given position.
+  | Unsatisfiable ℕ (list step)
+  /// No checked answer was found.
+  | Unknown
+
+/// The procedure.
+section Procedure
+
+/// The first disequation, counting positions from `i`, whose two sides lie
+/// in one class, with its position.
+fun violated : closure σ → ℕ → list (ℕ × ℕ) → maybe (ℕ × ℕ × ℕ) where
+  violated state i [] = Nothing |
+  violated state i ((a, b) # D) =
+    if same (classes state) a b then Just (i, a, b) else violated state (Suc i) D
+
+/// Refute the disequation `a ≠ b` at position `i` by an explanation of
+/// `a = b`, once the checker accepts it.
+def refute : eq σ ⇒ term_table σ → list (ℕ × ℕ) → ℕ → ℕ → ℕ → maybe (array step) → verdict σ where
+  refute table E i a b explanation =
+    (case explanation of
+       Nothing ⇒ Unknown
+     | Just proof ⇒ if check (get table) E (to_list proof) a b then Unsatisfiable i (to_list proof) else Unknown)
+
+/// Return a model once it passes the tests.
+def certify : decidable_order σ ⇒ term_table σ → list (ℕ × ℕ) → list (ℕ × ℕ) → model σ → verdict σ where
+  certify table E D m =
+    if evaluates_test (interpret m) table (value m) && satisfies_test (value m) E && separates_test (value m) D
+    then Satisfiable m
+    else Unknown
+
+/// Decide a conjunction of the equations `E` and the disequations `D`
+/// between nodes of a table, merging at most `fuel` pending equations.
+def decide : (eq σ, decidable_order σ) ⇒ ℕ → term_table σ → list (ℕ × ℕ) → list (ℕ × ℕ) → verdict σ where
+  decide fuel table E D =
+    (let state = close fuel table E in
+     case violated state Zero D of
+       Just (i, a, b) ⇒ refute table E i a b (explain (Suc (Array.length table)) table E (forest state) a b empty)
+     | Nothing ⇒ certify table E D (model_of state table))
+
+/// Soundness of the verdicts.
+section Soundness
+
+/// A violated disequation is one of the disequations.
+lemma violated_member:
+  assumes violated state i D = Just (j, a, b)
+    shows (a, b) ∈ D
+using assms
+by (induct state i D rule: violated.induct) auto
+
+/// A reported violation retains its exact list position, including the
+/// caller's starting offset; the witness is a local position in `D`.
+lemma violated_position:
+  assumes violated state i D = Just (j, a, b)
+    shows ∃k. j = i + k ∧ nth D k = Just (a, b)
+using assms
+proof (induct D arbitrary: i)
+  case (Nil offset)
+  then show ?case
+    by simp
+next
+  case (Cons e rest offset)
+  obtain x y where pair: e = (x, y)
+    by (cases e) auto
+  show ?case
+  proof (cases (same (classes state) x y))
+    case True
+    then have identified: j = offset ∧ a = x ∧ b = y
+      using Cons.prems pair
+      by simp
+    show ?thesis
+      using identified pair
+      by (witness Zero; simp)
+  next
+    case False
+    then have remaining: violated state (Suc offset) rest = Just (j, a, b)
+      using Cons.prems pair
+      by simp
+    obtain k where index: j = Suc offset + k
+               and entry: nth rest k = Just (a, b)
+      using Cons.IH[OF remaining]
+      by auto
+    show ?thesis
+      using index entry pair
+      by (witness (Suc k); simp)
+  qed
+qed
+
+/// A refutation preserves the requested disequation position and returns
+/// exactly the proof whose conclusion passed the checker.
+lemma refute_unsatisfiable_payload:
+    fixes σ : {eq}
+  assumes refute table E i a b explanation = Unsatisfiable j steps
+    shows j = i ∧ check (get table) E steps a b = True
+using assms
+by (cases explanation) (auto simp: refute.def)
+
+/// A refutation contains a checked proof that the two sides of the disputed
+/// disequation are equal.
+lemma refute_unsatisfiable:
+    fixes σ : {eq}
+  assumes refute table E i a b explanation = Unsatisfiable j steps
+    shows check (get table) E steps a b = True
+using refute_unsatisfiable_payload[OF assms]
+by simp
+
+/// A refutation never offers a model.
+lemma refute_not_satisfiable:
+  fixes σ : {eq}
+  shows refute table E i a b explanation ≠ Satisfiable m
+by (cases explanation) (auto simp: refute.def)
+
+/// A certified model passes each executable acceptance test, including the
+/// table evaluation test used by an enclosing SMT model admission check.
+lemma certify_satisfiable_checked:
+    fixes σ : {decidable_order}
+  assumes certify table E D m = Satisfiable n
+    shows evaluates_test (interpret n) table (value n) = True ∧
+          satisfies_test (value n) E = True ∧ separates_test (value n) D = True
+using assms
+by (auto simp: certify.def)
+
+/// A satisfiable verdict certifies all three tests for any fuel limit.
+lemma decide_satisfiable_checked:
+    fixes σ : {eq, decidable_order}
+  assumes decide fuel table E D = Satisfiable m
+    shows evaluates_test (interpret m) table (value m) = True ∧
+          satisfies_test (value m) E = True ∧ separates_test (value m) D = True
+using assms
+by (cases violated (close fuel table E) Zero D)
+   (auto simp: decide.def refute_not_satisfiable dest: certify_satisfiable_checked)
+
+/// A certified model passed the tests.
+lemma certify_satisfiable:
+    fixes σ : {decidable_order}
+  assumes certify table E D m = Satisfiable n
+    shows evaluates (interpret n) table (value n) ∧ satisfies (value n) E ∧ separates (value n) D
+using certify_satisfiable_checked[OF assms]
+by (auto intro: evaluates_test_sound satisfies_test_sound separates_test_sound)
+
+/// An unsatisfiable verdict identifies the disequation by its input position
+/// and supplies a checked proof that its sides are equal.
+lemma decide_unsatisfiable_checked:
+    fixes σ : {eq, decidable_order}
+  assumes decided: decide fuel table E D = Unsatisfiable i steps
+    shows ∃a b. nth D i = Just (a, b) ∧ check (get table) E steps a b = True
+proof -
+  obtain j a b explanation where violation: violated (close fuel table E) Zero D = Just (j, a, b)
+                             and refuted: refute table E j a b explanation = Unsatisfiable i steps
+    using decided
+    by (cases violated (close fuel table E) Zero D) (auto simp: decide.def certify.def)
+  have position: nth D j = Just (a, b)
+    using violated_position[OF violation]
+    by auto
+  have identified: i = j ∧ check (get table) E steps a b = True
+    using refuted
+    by (rule refute_unsatisfiable_payload)
+  show ?thesis
+    using position identified
+    by auto
+qed
+
+/// An unsatisfiable verdict is sound: no interpretation of the symbols in
+/// any domain evaluates the table, satisfies the equations and separates
+/// the disequations.
+///
+/// The verdict carries a proof, accepted by the checker, of the equation
+/// between the sides of one disequation, so by
+/// [`Logic.Congruence.Proof.check_sound`] that equation holds in every
+/// interpretation satisfying the equations.
+theorem decide_unsatisfiable:
+    fixes σ : {eq, decidable_order}
+  assumes decided: decide fuel table E D = Unsatisfiable i steps
+      and evaluation: evaluates M table v
+      and equations: satisfies v E
+    shows ¬separates v D
+proof -
+  obtain j a b explanation where violation: violated (close fuel table E) Zero D = Just (j, a, b)
+                             and refuted: refute table E j a b explanation = Unsatisfiable i steps
+    using decided
+    by (cases violated (close fuel table E) Zero D) (auto simp: decide.def certify.def)
+  have (a, b) ∈ D
+    using violation
+    by (rule violated_member)
+  moreover have v a = v b
+    using evaluation Map.submap_refl equations refute_unsatisfiable[OF refuted]
+    by (rule check_sound)
+  ultimately show ?thesis
+    by (auto simp: separates.def)
+qed
+
+/// A satisfiable verdict is sound: its model evaluates the table, satisfies
+/// the equations and separates the disequations.
+theorem decide_satisfiable:
+    fixes σ : {eq, decidable_order}
+  assumes decide fuel table E D = Satisfiable m
+    shows evaluates (interpret m) table (value m) ∧ satisfies (value m) E ∧ separates (value m) D
+using decide_satisfiable_checked[OF assms]
+by (auto intro: evaluates_test_sound satisfies_test_sound separates_test_sound)

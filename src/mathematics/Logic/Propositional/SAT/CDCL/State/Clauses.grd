@@ -1,0 +1,218 @@
+/// Adding clauses to the CDCL engine at the root level: input clauses,
+/// lemmas, original clauses added later, and deletion.
+///
+/// A clause enters the checker's store under its identifier before the
+/// engine sees it: an input clause by its position in the problem, a lemma
+/// or later original clause by the log record that introduces it
+/// ([`add_lemma`], [`add_original`]). The engine then simplifies it against
+/// the root-level assignment ([`normalise`]). A tautology or a clause with a
+/// true literal is satisfied by every extension of the root assignment and
+/// is deleted. Repeated literals and false literals are removed; the
+/// simplified clause is then derived by reverse unit propagation from the
+/// unit clauses of the removed false literals and the clause itself, and the
+/// clause is replaced by it. The checker treats a clause with a repeated
+/// literal as never unit, so the copy is needed even without false
+/// literals.
+///
+/// The simplified clause is placed by its size ([`place`]): the empty clause
+/// makes the engine inconsistent, a unit clause assigns its literal at the
+/// root with the clause as its unit, and a longer clause goes into the arena
+/// watched by its first two literals. Since every literal of a stored clause
+/// is unassigned at the root, no clause is watched by a literal that was
+/// already false when the clause was added. These operations assume
+/// decision level `0` and root units derived for every root-level literal
+/// ([`derive_units`][`Logic.Propositional.SAT.CDCL.State.Trail.derive_units`]),
+/// as holds while the problem is loaded. Once the engine is inconsistent its
+/// log ends with the derivation of the empty clause, and every clause added
+/// later is ignored, so the refutation remains the last record of the log.
+///
+/// A deleted clause is marked as garbage and its deletion is logged
+/// ([`delete_clause`]). Its watches remain until the watch lists are
+/// rebuilt, unless it is a long clause deleted while the lists are in use:
+/// its two watches are then removed at once ([`discard`]).
+theory Logic.Propositional.SAT.CDCL.State.Clauses where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Pool.Basic as Pool
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// Simplifying a clause against the root-level assignment.
+section Simplification
+
+/// The mark of a literal on its variable: `1` for a positive literal and `2`
+/// for a negative one.
+def sign_mark : ℕ → ℕ where
+  sign_mark l = (if is_negative l then 2 else 1)
+
+/// Simplify the remaining literals of a clause against the root-level
+/// values, marking each variable met with the sign it was met with. The
+/// result is the marks, the kept literals in order after `kept`, which is
+/// reversed, the unit-clause identifiers of the removed false literals, whether
+/// a literal was removed, and whether the clause is satisfied: a tautology or
+/// a clause with a true literal.
+fun normalise : list ℕ → Array.array truth → Array.array ℕ → Array.array ℕ → list ℕ → list ℕ →
+    bool → bool → Array.array ℕ × list ℕ × list ℕ × bool × bool where
+  normalise [] values units marks kept hints changed satisfied =
+    (marks, reverse kept, hints, changed, satisfied) |
+  normalise (l # ls) values units marks kept hints changed satisfied =
+    (let v = variable l in
+     let m = Maybe.default 0 (Array.get marks v) in
+     let own = sign_mark l in
+     if m == own then normalise ls values units marks kept hints True satisfied
+     else if notb (m == 0) then normalise ls values units marks kept hints changed True
+     else
+       (case Maybe.default Unassigned (Array.get values l) of
+          Holds ⇒ normalise ls values units (Array.set marks v own) kept hints changed True
+        | Fails ⇒
+            (let u = Maybe.default 0 (Array.get units v) in
+             normalise ls values units (Array.set marks v own) kept (u # hints) True satisfied)
+        | Unassigned ⇒
+            normalise ls values units (Array.set marks v own) (l # kept) hints changed satisfied))
+
+/// Mark the variables of the literals with their signs.
+fun mark_literals : list ℕ → Array.array ℕ → Array.array ℕ where
+  mark_literals [] marks = marks |
+  mark_literals (l # ls) marks = mark_literals ls (Array.set marks (variable l) (sign_mark l))
+
+/// Clear the marks of the variables of the given literals.
+fun clear_marks : list ℕ → Array.array ℕ → Array.array ℕ where
+  clear_marks [] marks = marks |
+  clear_marks (l # ls) marks = clear_marks ls (Array.set marks (variable l) 0)
+
+/// Placing a simplified clause by its size.
+section Placing clauses
+
+/// Store a clause of at least two literals with identifier `i`, redundancy
+/// and glue in the arena and watch its first two literals; the result is
+/// the engine and the clause's reference.
+def store : solver τ γ → ℕ → bool → ℕ → list ℕ → solver τ γ × ℕ where
+  store s i learned g literals =
+    (let (a, r) = Arena.allocate (arena s) i learned g literals in
+     let s1 = with_arena a s in
+     (with_watches (Watch.connect (watches s1) (arena s1) r) s1, r))
+
+/// Place a simplified clause with identifier `i` by its size: the empty
+/// clause makes the engine inconsistent, a unit clause assigns its literal
+/// with the clause as its unit, and a longer clause is stored.
+def place : solver τ γ → ℕ → list ℕ → solver τ γ where
+  place s i literals =
+    (case literals of
+       [] ⇒ with_inconsistent True s
+     | l # rest ⇒
+         (case rest of
+            [] ⇒
+              (let s1 = assign s l 0 in
+               with_units (Array.set (units s1) (variable l) i) s1)
+          | k # more ⇒ fst (store s i False 0 literals)))
+
+/// Adding input clauses, lemmas and later original clauses.
+section Adding clauses
+
+/// Add the clause with identifier `i` and the given literal codes, already in
+/// the checker's store, simplifying it against the root-level assignment.
+/// An inconsistent engine, whose log already ends with the empty clause,
+/// ignores the clause.
+def load_clause : solver τ γ → ℕ → list ℕ → solver τ γ where
+  load_clause s i literals =
+    (if inconsistent s then s
+     else
+       (let (marks', kept, hints, changed, satisfied) =
+          normalise literals (values s) (units s) (marks s) [] [] False False in
+        let s1 = with_marks (clear_marks literals marks') s in
+        if satisfied then with_log (Proof.add_deletion (log s1) [i]) s1
+        else
+          (case kept of
+             [] ⇒
+               (let j = next_id s1 in
+                let s2 = with_log (Proof.add_derived (log s1) j [] (hints ++ [i])) s1 in
+                with_inconsistent True (with_next_id (Suc j) s2))
+           | l # rest ⇒
+               (if changed then
+                  (let j = next_id s1 in
+                   let s2 = with_log (Proof.add_derived (log s1) j kept (hints ++ [i])) s1 in
+                   let s3 = with_log (Proof.add_deletion (log s2) [i]) s2 in
+                   place (with_next_id (Suc j) s3) j kept)
+                else place s1 i kept))))
+
+/// Add the input clauses from identifier `i` on, in order.
+fun add_inputs : solver τ γ → ℕ → list (list ℕ) → solver τ γ where
+  add_inputs s i [] = s |
+  add_inputs s i (c # cs) = add_inputs (load_clause s i c) (Suc i) cs
+
+/// Add a lemma justified by a certificate: it is logged under the next
+/// identifier, then added as a clause. An inconsistent engine ignores it.
+def add_lemma : solver τ γ → list ℕ → γ → solver τ γ where
+  add_lemma s literals certificate =
+    (if inconsistent s then s
+     else
+       (let j = next_id s in
+        let s1 = with_log (Proof.add_lemma (log s) j literals certificate) s in
+        load_clause (with_next_id (Suc j) s1) j literals))
+
+/// Add an original clause after the input: it is logged under the next
+/// identifier, then added as a clause. An inconsistent engine ignores it.
+def add_original : solver τ γ → list ℕ → solver τ γ where
+  add_original s literals =
+    (if inconsistent s then s
+     else
+       (let j = next_id s in
+        let s1 = with_log (Proof.add_original (log s) j literals) s in
+        load_clause (with_next_id (Suc j) s1) j literals))
+
+/// Deleting clauses.
+section Deleting clauses
+
+/// Delete the clause at `r`: mark it as garbage and log its deletion. Its
+/// watches remain until the watch lists are rebuilt.
+def delete_clause : solver τ γ → ℕ → solver τ γ where
+  delete_clause s r =
+    (let i = Arena.identifier (arena s) r in
+     let s1 = with_arena (Arena.mark_garbage (arena s) r) s in
+     with_log (Proof.add_deletion (log s1) [i]) s1)
+
+/// The index of the watch of the clause at `r` among the watches of vector
+/// `v`, searching `k` watches from index `j` on; the vector's size when
+/// there is none.
+fun find_watch : ℕ → Watch.watches → ℕ → ℕ → ℕ → ℕ where
+  find_watch Zero w v _ _ = Pool.size_of w v |
+  find_watch (Suc k) w v r j =
+    (if Maybe.default 0 (Pool.get_at w v (Suc j)) == r then j else find_watch k w v r (j + 2))
+
+/// Remove the watch of the clause at `r` from the long watches of literal
+/// `l`, moving the last watch into its place.
+def unwatch : Watch.watches → ℕ → ℕ → Watch.watches where
+  unwatch w l r =
+    (let v = Watch.longs l in
+     let n = Pool.size_of w v in
+     let j = find_watch (n div 2) w v r 0 in
+     if n ≤? j then w
+     else
+       (let blocker = Maybe.default 0 (Pool.get_at w v (n - 2)) in
+        let moved = Maybe.default 0 (Pool.get_at w v (n - 1)) in
+        Pool.truncate_to (Pool.set_at (Pool.set_at w v j blocker) v (Suc j) moved) v (n - 2)))
+
+/// Delete the long clause at `d`: remove its two watches, mark it as garbage
+/// and log its deletion.
+def discard : solver τ γ → ℕ → solver τ γ where
+  discard s d =
+    (let a = arena s in
+     let first = Arena.literal a d 0 in
+     let second = Arena.literal a d 1 in
+     let w = unwatch (unwatch (watches s) first d) second d in
+     delete_clause (with_watches w s) d)

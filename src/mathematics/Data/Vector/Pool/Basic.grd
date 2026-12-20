@@ -1,0 +1,207 @@
+/// Pools of growable vectors: many vectors stored in one flat vector.
+///
+/// A solver keeps a watch list for every literal: millions of short vectors
+/// that grow and shrink all the time. A [`pool`] stores all of them in the
+/// blocks of one flat [vector][`type@Data.Vector.Basic.vector`] of
+/// [`words`], as Kissat does, so that entries of type `ℕ` are immediates in
+/// a single array rather than separately allocated vectors. Vector `v` owns
+/// the block of [`capacity_of`] entries beginning at [`start_of`], and its
+/// first [`size_of`] entries are live.
+///
+/// [`push_to`] writes into the block's spare room, or extends the block
+/// when it ends the storage, or otherwise moves the vector to a new block of
+/// twice the size at the end; the old block becomes garbage. Pushing onto
+/// one vector therefore never moves another, so a client may scan vector
+/// `u` by its start while pushing onto vectors other than `u`.
+/// [`compact`] packs every vector into consecutive blocks without spare
+/// room; it moves blocks, so clients call it between scans, for instance
+/// when [`sparse`] says that garbage outweighs the live entries.
+///
+/// Spare room is filled with copies of a pushed entry, never with an
+/// invented one, since entry types may be empty. Indices outside the pool
+/// or beyond a vector's size read nothing and write nothing.
+theory Data.Vector.Pool.Basic where
+
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Linear
+
+/// The pool and its observations.
+section Pools
+
+/// Vectors numbered from zero, stored in blocks of one flat vector.
+structure pool α = Pool
+  /// The storage of every block, live, spare or abandoned.
+  words : vector α,
+  /// The offset in `words` of the block of each vector.
+  starts : Array.array ℕ,
+  /// The number of live entries of each vector.
+  sizes : Array.array ℕ,
+  /// The length of the block of each vector.
+  capacities : Array.array ℕ,
+  /// The total number of live entries of all vectors.
+  live : ℕ
+
+/// The entry of an array of naturals at an index, zero outside it.
+def at : Array.array ℕ → ℕ → ℕ where
+  at a i = default Zero (Array.get a i)
+
+/// The pool of `n` empty vectors, without storage.
+def make_pool : ℕ → pool α where
+  make_pool n = Pool Vector.empty (Array.make n Zero) (Array.make n Zero) (Array.make n Zero) Zero
+
+/// The number of vectors.
+def count : pool α → ℕ where
+  count p = Array.length (sizes p)
+
+/// The offset of the block of a vector in [`words`].
+def start_of : pool α → ℕ → ℕ where
+  start_of p v = at (starts p) v
+
+/// The number of live entries of a vector.
+def size_of : pool α → ℕ → ℕ where
+  size_of p v = at (sizes p) v
+
+/// The length of the block of a vector.
+def capacity_of : pool α → ℕ → ℕ where
+  capacity_of p v = at (capacities p) v
+
+/// The live entry at index `j` of vector `v`, or `Nothing` at or beyond its
+/// size.
+def get_at : pool α → ℕ → ℕ → maybe α where
+  get_at p v j = (if j <? size_of p v then Vector.get (words p) (start_of p v + j) else Nothing)
+
+/// The `remaining` entries of `w` from the index `first`, in order, in front
+/// of a list.
+fun block_onto : vector α → ℕ → ℕ → list α → list α where
+  block_onto w first Zero rest = rest |
+  block_onto w first (Suc remaining) rest =
+    (case Vector.get w (first + remaining) of
+       Nothing ⇒ block_onto w first remaining rest
+     | Just x ⇒ block_onto w first remaining (x # rest))
+
+/// The live entries of a vector, in order.
+def entries_of : pool α → ℕ → list α where
+  entries_of p v = block_onto (words p) (start_of p v) (size_of p v) []
+
+/// Whether the storage holds more garbage and spare room than live entries.
+def sparse : pool α → bool where
+  sparse p = (live p + live p <? Vector.size (words p))
+
+/// Changing, adding and removing entries.
+section Updates
+
+/// Add one empty vector, numbered by the previous count.
+def add_vector : pool α → pool α where
+  add_vector p =
+    (let filled = Vector.size (words p) in
+     Pool (words p) (Array.push (starts p) filled) (Array.push (sizes p) Zero)
+       (Array.push (capacities p) Zero) (live p))
+
+/// Replace the live entry at index `j` of vector `v`; at or beyond its size
+/// nothing changes.
+def set_at : pool α → ℕ → ℕ → α → pool α where
+  set_at p v j x =
+    (let s = start_of p v in
+     if j <? size_of p v then with_words (Vector.set (words p) (s + j) x) p else p)
+
+/// Keep the first `k` live entries of a vector; a `k` at or beyond its size
+/// changes nothing. The rest of the block becomes spare room.
+def truncate_to : pool α → ℕ → ℕ → pool α where
+  truncate_to p v k =
+    (let n = size_of p v in
+     let total = live p in
+     if k <? n then with_live (total - (n - k)) (with_sizes (Array.set (sizes p) v k) p) else p)
+
+/// Remove every live entry of a vector, keeping its block as spare room.
+def clear_at : pool α → ℕ → pool α where
+  clear_at p v = truncate_to p v Zero
+
+/// Append the `remaining` entries of a vector from the index `first`
+/// upwards at its end.
+fun append_block : vector α → ℕ → ℕ → vector α where
+  append_block w first Zero = w |
+  append_block w first (Suc remaining) =
+    (case Vector.get w first of
+       Nothing ⇒ w
+     | Just x ⇒ append_block (Vector.push w x) (Suc first) remaining)
+
+/// Append `remaining` copies of an entry.
+fun push_copies : vector α → α → ℕ → vector α where
+  push_copies w x Zero = w |
+  push_copies w x (Suc remaining) = push_copies (Vector.push w x) x remaining
+
+/// Move a full vector to a new block at the end of the storage, of twice
+/// its new size, holding its entries, then `x`, then copies of `x` as
+/// spare room. The old block becomes garbage.
+def relocate : pool α → ℕ → α → pool α where
+  relocate p v x =
+    (let s = start_of p v in
+     let n = size_of p v in
+     let fresh = Vector.size (words p) in
+     Pool (push_copies (Vector.push (append_block (words p) s n) x) x (Suc n))
+       (Array.set (starts p) v fresh) (Array.set (sizes p) v (Suc n))
+       (Array.set (capacities p) v (Suc n + Suc n)) (Suc (live p)))
+
+/// Append an entry to a vector: into spare room when its block has some,
+/// by extending its block when the block ends the storage, and otherwise by
+/// [relocating][`relocate`] it. A vector outside the pool is unchanged.
+def push_to : pool α → ℕ → α → pool α where
+  push_to p v x =
+    (let s = start_of p v in
+     let n = size_of p v in
+     let c = capacity_of p v in
+     let filled = Vector.size (words p) in
+     if notb (v <? count p) then p
+     else if n <? c then
+       Pool (Vector.set (words p) (s + n) x) (starts p) (Array.set (sizes p) v (Suc n))
+         (capacities p) (Suc (live p))
+     else if s + c == filled then
+       Pool (Vector.push (words p) x) (starts p) (Array.set (sizes p) v (Suc n))
+         (Array.set (capacities p) v (Suc c)) (Suc (live p))
+     else relocate p v x)
+
+/// Packing the vectors into consecutive blocks.
+section Compaction
+
+/// Append the `remaining` entries of `source` from the index `first`
+/// upwards to `target`.
+fun copy_block : vector α → ℕ → ℕ → vector α → vector α where
+  copy_block source first Zero target = target |
+  copy_block source first (Suc remaining) target =
+    (case Vector.get source first of
+       Nothing ⇒ target
+     | Just x ⇒ copy_block source (Suc first) remaining (Vector.push target x))
+
+/// Copy the live entries of the vectors `v`, `v + 1`, … (`remaining` of
+/// them) from the old storage to the end of the new one, replacing each
+/// vector's start and capacity by those of its new block, which is exactly
+/// as long as the vector. The sizes are only read, and returned.
+fun compact_from : vector α → vector α → Array.array ℕ → Array.array ℕ → Array.array ℕ → ℕ →
+    ℕ → vector α × Array.array ℕ × Array.array ℕ × Array.array ℕ where
+  compact_from old fresh sizes starts capacities v Zero = (fresh, sizes, starts, capacities) |
+  compact_from old fresh sizes starts capacities v (Suc remaining) =
+    (let n = at sizes v in
+     let s = at starts v in
+     let offset = Vector.size fresh in
+     compact_from old (copy_block old s n fresh) sizes (Array.set starts v offset)
+       (Array.set capacities v n) (Suc v) remaining)
+
+/// Pack every vector into consecutive blocks in order, without spare room
+/// or garbage. Every vector keeps its live entries; blocks move, so no
+/// scan may be in progress.
+def compact : pool α → pool α where
+  compact p =
+    (let n = count p in
+     let total = live p in
+     let (fresh, sizes, starts, capacities) =
+       compact_from (words p) Vector.empty (sizes p) (starts p) (capacities p) Zero n in
+     Pool fresh starts sizes capacities total)

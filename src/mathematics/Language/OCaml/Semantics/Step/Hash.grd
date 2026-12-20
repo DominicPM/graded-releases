@@ -1,0 +1,2138 @@
+/// Polymorphic hashing as steps of the OCaml abstract machine: the
+/// primitive `caml_hash` of OCaml 5.5.1, behind `Hashtbl.hash`,
+/// `Hashtbl.hash_param`, `Hashtbl.seeded_hash` and the hash tables of the
+/// standard library.
+///
+/// `Hashtbl.hash x` is `caml_hash` applied to `10`, `100`, `0` and `x`: it
+/// mixes at most ten meaningful values of `x` into a 32-bit hash, visiting
+/// at most a hundred values, breadth first. A call starts the control
+/// [`Hashing`], which holds the values queued, the number of meaningful
+/// values still to mix, the room left in the queue (whose size the runtime
+/// caps at 256) and the hash so far. The mixing is MurmurHash3's, exactly
+/// as the runtime computes it on 32-bit words ([`mix_word`],
+/// [`final_mix`]), so that the machine's hash of a value is the number
+/// OCaml computes. It reads values through their representations in the
+/// runtime ([`theory@Language.OCaml.Semantics.Representation`]), which
+/// polymorphic comparison reads too, as `caml_hash` (`runtime/hash.c`)
+/// does:
+/// - immediates are mixed as the runtime's words ([`mix_immediate`]),
+///   boxed integers by the hashes of their custom blocks, floats by their
+///   bits with all NaNs and both zeros alike ([`mix_float`]), and strings
+///   and byte sequences four bytes at a time and then by their lengths
+///   ([`mix_string`]); each counts as one meaningful value ([`mix_leaf`]);
+/// - a block of unboxed floats, a record or an array of floats, has its
+///   floats mixed in turn;
+/// - any other block of a tag, such as a structured value or a lazy
+///   value's state, has its header mixed without counting and its fields
+///   queued while the queue has room;
+/// - objects and extension constructors are mixed by the identities they
+///   were created with, and continuations not at all;
+/// - mutable values are read when visited, with one load per cell;
+/// - functions are blocks laid out by the compiler: the words of their code
+///   and their environment come from the policy's
+///   [`closure_layout`][`policy`], the one input the program does not fix.
+///
+/// The steps come in the layers of
+/// [`theory@Language.OCaml.Semantics.Step.Core`]: head steps
+/// [`hash_head_step`] mix strings and functions, inspecting steps
+/// [`hash_inspecting_step`] read representations, headers and recursive
+/// values, access steps [`hash_access_step`] load the cells of mutable
+/// values, and [`hash_step`] lifts them to threads, starting none
+/// ([`hash_step_forks`]) and never from a finished thread
+/// ([`hash_step_unfinished`]). [`HashStepNotation`] prints them in the forms
+/// of [`MachineNotation`]. A lazy value is hashed by its state, read with
+/// one load: a forced one as its value, as `caml_hash` follows the
+/// forwarding block, and the others as their blocks. The function in the
+/// block of one not yet forced, or whose forcing raised, is one the machine
+/// does not represent, and the machine is stuck when it reaches it, as on
+/// the blocks the runtime owns.
+///
+/// Hashing claims the configurations its steps start from
+/// ([`hash_claims`], [`hash_step_claimed`]): calls of `caml_hash` and the
+/// hashing control.
+///
+/// A run of hashing through memories that agree on headers and fixed cells
+/// and whose loads answer one snapshot of the cells is a run of
+/// [`snapshot_hash_step`] ([`hash_step_snapshot`]), which is deterministic
+/// ([`snapshot_hash_unique`]).
+///
+/// Values that a structural comparison other than `compare` finds equal
+/// are hashed alike ([`compared_equal_hashed_alike`]): comparison and
+/// hashing read the same representations, so that what comparison
+/// concludes equal mixes alike, what it descends into is queued alike, and
+/// strings found equal are read as the same bytes ([`bytes_alike`]).
+theory Language.OCaml.Semantics.Step.Hash where
+
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+open import Data.Char.Basic
+open import Data.Float.Binary.Basic
+open import Data.Float.Comparison
+open import Data.Float.Fields
+open import Data.Float.Format
+open import Data.Float.Type
+open import Data.List.Basic
+open import Data.List.Enumeration
+import Data.List.Relation as Relation
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.Word.Bitwise
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Rotate
+open import Data.Word.Shift
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Representation as Representation
+open import Language.OCaml.Semantics.Step.Compare
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.References
+open import Order.Comparison
+open import Order.Linear
+open import Relation.Basic
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+declare let_apply [algebra]
+
+section Mixing
+
+/// `caml_hash_mix_uint32`: one round of MurmurHash3 (the runtime's `MIX`),
+/// which scrambles the word `d` and folds it into the hash `h`.
+def mix_word : word 32 → word 32 → word 32 where
+  mix_word h d =
+    let k = rotate_left (d ⋅ 0xcc9e2d51) 15 ⋅ 0x1b873593 in
+    rotate_left (h XOR k) 13 ⋅ 5 + 0xe6546b64
+
+declare mix_word.def [algebra]
+
+/// `caml_hash_mix_intnat`: the hash `h` mixed with a native integer `d`,
+/// folded to 32 bits so that an integer in $[-2^{31}, 2^{31})$ mixes as it
+/// does on a 32-bit machine.
+def mix_native : word 32 → word 64 → word 32 where
+  mix_native h d = mix_word h (resize (d >>> 32 XOR d >>> 63 XOR d))
+
+declare mix_native.def [algebra]
+
+/// `caml_hash_mix_int64`: the hash `h` mixed with the low and then the
+/// high 32 bits of `d`.
+def mix_int64 : word 32 → word 64 → word 32 where
+  mix_int64 h d = mix_word (mix_word h (resize d)) (resize (d >> 32))
+
+declare mix_int64.def [algebra]
+
+/// The bits by which `caml_hash_mix_double` mixes a float: those of the one
+/// NaN `0x7FF0000000000001` for every NaN, those of `+0.0` for both zeros,
+/// and a float's own bits otherwise, so that floats that `=` finds equal
+/// hash alike.
+def hashed_bits : float 64 → word 64 where
+  hashed_bits x =
+    if nan_class (classification x) then 0x7FF0000000000001
+    else if exponent x == 0 && fraction x == 0 then 0
+    else encoding x
+
+declare hashed_bits.def [algebra]
+
+/// `caml_hash_mix_double`: the hash `h` mixed with the low and then the
+/// high 32 bits of the [`hashed_bits`] of `x`.
+def mix_float : word 32 → float 64 → word 32 where
+  mix_float h x = mix_int64 h (hashed_bits x)
+
+declare mix_float.def [algebra]
+
+/// The hash `h` mixed with the bytes `cs`, four at a time, each four read
+/// as a little-endian word, and then the up to three left, as
+/// `caml_hash_mix_string` reads a string.
+fun mix_bytes : word 32 → list ℕ → word 32 where
+  mix_bytes h [] = h |
+  mix_bytes h [a] = mix_word h (from_natural a) |
+  mix_bytes h [a; b] = mix_word h (from_natural (a + 256 ⋅ b)) |
+  mix_bytes h [a; b; c] = mix_word h (from_natural (a + 256 ⋅ b + 65536 ⋅ c)) |
+  mix_bytes h (a # b # c # d # cs) =
+    mix_bytes (mix_word h (from_natural (a + 256 ⋅ b + 65536 ⋅ c + 16777216 ⋅ d))) cs
+
+/// `caml_hash_mix_string`: the hash `h` mixed with the bytes `cs` of a
+/// string or byte sequence and then combined with its length.
+def mix_string : word 32 → list ℕ → word 32 where
+  mix_string h cs = mix_bytes h cs XOR from_natural (length cs)
+
+declare mix_string.def [algebra]
+
+/// The hash `h` mixed with the immediate of the integer `i`: the word
+/// `2 i + 1` by which the runtime represents an `int`, a `char`, a constant
+/// constructor or a polymorphic variant without argument.
+def mix_immediate : word 32 → ℤ → word 32 where
+  mix_immediate h i = mix_native h (of_int (2 ⋅ i + 1))
+
+declare mix_immediate.def [algebra]
+
+/// The hash of the custom block of an `int64`: its low 32 bits combined
+/// with its high 32 bits.
+def int64_hash : word 64 → word 32 where
+  int64_hash x = resize x XOR resize (x >> 32)
+
+declare int64_hash.def [algebra]
+
+/// The hash `h` mixed with each of the words `ws` by [`mix_word`].
+def mix_words : word 32 → list ℕ → word 32 where
+  mix_words h ws = foldl mix_word h [from_natural w | w ← ws]
+
+/// The hash `h` mixed with each of the words `ws` by [`mix_native`].
+def mix_natives : word 32 → list ℕ → word 32 where
+  mix_natives h ws = foldl mix_native h [from_natural w | w ← ws]
+
+/// `FINAL_MIX`: MurmurHash3's last scrambling of a hash, which spreads each
+/// of its bits over the others.
+def final_mix : word 32 → word 32 where
+  final_mix h =
+    let h₁ = (h XOR h >> 16) ⋅ 0x85ebca6b in
+    let h₂ = (h₁ XOR h₁ >> 13) ⋅ 0xc2b2ae35 in
+    h₂ XOR h₂ >> 16
+
+declare final_mix.def [algebra]
+
+/// The value `caml_hash` returns for the hash `h`: its [`final_mix`]
+/// reduced to 30 bits, a nonnegative `int` on every platform.
+def hash_result : word 32 → value α where
+  hash_result h = Integer (of_nat (unsigned (final_mix h AND 0x3FFFFFFF)))
+
+declare hash_result.def [algebra]
+
+/// The size of the queue for the limit `limit` on the values visited: the
+/// limit, or `256`, the runtime's queue size, when the limit is negative or
+/// greater.
+def queue_size : ℤ → ℕ where
+  queue_size limit =
+    case limit ⋚ 0 of
+      Less ⇒ 256 |
+      o ⇒ (case natural_part limit ⋚ 256 of Greater ⇒ 256 | o' ⇒ natural_part limit)
+
+section Values
+
+/// The hash `h` mixed with a representation that `caml_hash` mixes in one
+/// step and counts: an immediate, a boxed integer by the hash of its custom
+/// block, and a float. Other representations have none.
+fun mix_leaf : word 32 → representation α → maybe (word 32) where
+  mix_leaf h (Immediate i) = Just (mix_immediate h i) |
+  mix_leaf h (CustomTagged Int32Custom i) = Just (mix_word h (of_int i)) |
+  mix_leaf h (CustomTagged Int64Custom i) = Just (mix_word h (int64_hash (of_int i))) |
+  mix_leaf h (CustomTagged NativeIntegerCustom i) = Just (mix_native h (of_int i)) |
+  mix_leaf h (DoubleTagged x) = Just (mix_float h x) |
+  mix_leaf h r = Nothing
+
+/// The header of a block with the tag `tag` and `n` fields, without its
+/// colour bits, as `caml_hash` mixes it: the size above ten bits of colour
+/// and tag.
+def header_word : ℕ → ℕ → word 32 where
+  header_word tag n = from_natural (1024 ⋅ n + tag)
+
+declare header_word.def [algebra]
+
+/// What `caml_hash` does with the next value visited once it has read its
+/// representation `r`, with the values `rest` queued after it, `Suc n`
+/// meaningful values still to mix, room for `room` more values in the queue
+/// and the hash `h`:
+/// - a leaf is mixed and counted ([`mix_leaf`]);
+/// - a block of unboxed floats has its floats visited in turn, before the
+///   values queued;
+/// - any other block of a tag is mixed by its header, uncounted, and its
+///   fields are queued while the queue has room;
+/// - an object or an extension constructor's slot is mixed by its identity
+///   and counted;
+/// - a continuation is passed over.
+///
+/// A string and a function have no such step: hashing mixes them as values.
+fun hash_representation : hashing_queue α → ℕ → ℕ → word 32 → representation α → maybe (control α) where
+  hash_representation rest n room h (Tagged tag fields) =
+    Just (if tag == double_array_tag then Hashing (fields ++ rest) (Suc n) room h
+      else Hashing (rest ++ take room fields) (Suc n) (room - length fields)
+        (mix_word h (header_word tag (length fields)))) |
+  hash_representation rest n room h (ObjectTagged i) =
+    Just (Hashing rest n room (mix_native h (from_natural i))) |
+  hash_representation rest n room h ContinuationTagged = Just (Hashing rest (Suc n) room h) |
+  hash_representation rest n room h r =
+    case mix_leaf h r of
+      Just h' ⇒ Just (Hashing rest n room h') |
+      Nothing ⇒ Nothing
+
+section Agreement with comparison
+
+/// Floats that the IEEE comparison finds equal have the same hashed bits:
+/// neither is a NaN, which is unordered, so they are one float or both
+/// zeros.
+lemma hashed_bits_float_equal:
+  assumes equal: compare_float x y = FloatEqual
+    shows hashed_bits x = hashed_bits y
+proof -
+  have ordered: (nan_class (classification x) || nan_class (classification y)) = False
+  proof (cases (nan_class (classification x) || nan_class (classification y)))
+    case True
+    have compare_float x y = FloatUnordered
+      using True
+      by (rule compare_float_nan)
+    then show ?thesis
+      using equal
+      by simp
+  next
+    case False
+    show ?thesis
+      by (rule False)
+  qed
+  have numbers: nan_class (classification x) = False ∧ nan_class (classification y) = False
+    using ordered
+    by (cases nan_class (classification x); simp)
+  have matched:
+      (encoding x == encoding y || exponent x == 0 && fraction x == 0 && exponent y == 0 && fraction y == 0) = True
+  proof (cases (encoding x == encoding y || exponent x == 0 && fraction x == 0 && exponent y == 0 && fraction y == 0))
+    case True
+    show ?thesis
+      by (rule True)
+  next
+    case False
+    have compare_float x y ≠ FloatEqual
+      by (simp only: compare_float.def let_in.def ordered False bool.case.simps;
+        cases negative x; cases (notb negative y || encoding y <? encoding x);
+        cases (notb negative y && encoding x <? encoding y); simp)
+    then show ?thesis
+      using equal
+      by simp
+  qed
+  show ?thesis
+  proof (cases (encoding x == encoding y))
+    case True
+    have same: x = y
+      using True
+      by (simp add: encoding_iff)
+    show ?thesis
+      by (simp only: same)
+  next
+    case False
+    have zeros: (exponent x == 0 && fraction x == 0 && exponent y == 0 && fraction y == 0) = True
+      using matched
+      by (simp only: False false_disjunction)
+    have both: (exponent x == 0 && fraction x == 0) = True ∧ (exponent y == 0 && fraction y == 0) = True
+      using zeros
+      by (simp add: conjunction_true_iff)
+    show ?thesis
+      using both numbers
+      by (simp only: hashed_bits.def bool.case.simps)
+  qed
+qed
+
+/// Floats that `compare` finds equal have the same hashed bits: two NaNs,
+/// which `compare` takes as equal, or floats the IEEE comparison finds
+/// equal.
+lemma hashed_bits_total_equal:
+  assumes equal: total_float_verdict x y = Decided Equal
+    shows hashed_bits x = hashed_bits y
+proof -
+  have rank: nan_rank (compare_float z z) = (if nan_class (classification z) then 0 else 1) for z : float 64
+  proof (cases (nan_class (classification z)))
+    case True
+    have compare_float z z = FloatUnordered
+      using True
+      by (simp add: compare_float_nan)
+    then show ?thesis
+      by (simp add: True)
+  next
+    case False
+    have compare_float z z = FloatEqual
+      using False
+      by (rule compare_float_refl)
+    then show ?thesis
+      by (simp add: False)
+  qed
+  show ?thesis
+  proof (cases (compare_float x y))
+    case FloatUnordered
+    have ranks: nan_rank (compare_float x x) = nan_rank (compare_float y y)
+      using equal
+      by (simp add: total_float_verdict.def FloatUnordered)
+    have same_class: nan_class (classification x) = nan_class (classification y)
+      using ranks
+      by (cases nan_class (classification x); cases nan_class (classification y); simp add: rank)
+    have some: (nan_class (classification x) || nan_class (classification y)) = True
+    proof (cases (nan_class (classification x) || nan_class (classification y)))
+      case True
+      show ?thesis
+        by (rule True)
+    next
+      case False
+      have compare_float x y ≠ FloatUnordered
+        by (simp only: compare_float.def let_in.def False bool.case.simps;
+          cases (encoding x == encoding y || exponent x == 0 && fraction x == 0 && exponent y == 0 && fraction y == 0);
+          cases negative x; cases (notb negative y || encoding y <? encoding x);
+          cases (notb negative y && encoding x <? encoding y); simp)
+      then show ?thesis
+        using FloatUnordered
+        by simp
+    qed
+    have both: nan_class (classification x) = True ∧ nan_class (classification y) = True
+      using some same_class
+      by (cases nan_class (classification x); simp)
+    show ?thesis
+      using both
+      by (simp only: hashed_bits.def bool.case.simps)
+  next
+    case FloatEqual
+    show ?thesis
+      using FloatEqual
+      by (rule hashed_bits_float_equal)
+  next
+    case FloatLess
+    have total_float_verdict x y = Decided Less
+      by (simp add: total_float_verdict.def FloatLess)
+    then show ?thesis
+      using equal
+      by simp
+  next
+    case FloatGreater
+    have total_float_verdict x y = Decided Greater
+      by (simp add: total_float_verdict.def FloatGreater)
+    then show ?thesis
+      using equal
+      by simp
+  qed
+qed
+
+/// Representations that a comparison concludes are equal mix alike into
+/// every hash ([`representation_order_equal`]): immediates and boxed
+/// integers of one width equal by value, and floats by
+/// [`hashed_bits_float_equal`] and [`hashed_bits_total_equal`].
+lemma mix_leaf_order_equal:
+  assumes equal: representation_order k r r' = Just (Concluded (Decided Equal))
+    shows mix_leaf h r = mix_leaf h r'
+proof -
+  have float_equal: float_verdict o = Decided Equal ⇒ o = FloatEqual for o : floating_order
+    by (cases o; simp)
+  have floats: hashed_bits x = hashed_bits y if comparison_float_verdict k x y = Decided Equal for x y
+    using that
+    by (cases k; auto dest: float_equal hashed_bits_float_equal hashed_bits_total_equal)
+  show ?thesis
+    using representation_order_equal[OF equal]
+    by (auto simp: mix_float.def dest: floats)
+qed
+
+section Known answers
+
+/// `Hashtbl.hash 0` is `129913994`, as OCaml 5.5.1 computes it: hashing an
+/// immediate from the seed `0` mixes it once and returns. The hash of
+/// `false`, of `'\000'` and of `[]`, which the runtime represents by the
+/// same immediate, is the same.
+lemma hash_zero:
+  shows hash_result (mix_immediate 0 0) = Integer 129913994
+by evaluate
+
+/// `Hashtbl.hash 1` and `Hashtbl.hash true` are `883721435`.
+lemma hash_one:
+  shows hash_result (mix_immediate 0 1) = Integer 883721435
+by evaluate
+
+/// `Hashtbl.hash (-1)` is `911466517`.
+lemma hash_minus_one:
+  shows hash_result (mix_immediate 0 (-1)) = Integer 911466517
+by evaluate
+
+/// `Hashtbl.hash 'a'` is `791031830`: a character is the immediate of its
+/// code.
+lemma hash_character:
+  shows hash_result (mix_immediate 0 97) = Integer 791031830
+by evaluate
+
+/// `Hashtbl.hash ""` is `0`: the empty string mixes nothing and its
+/// length `0`.
+lemma hash_empty_string:
+  shows hash_result (mix_string 0 []) = Integer 0
+by evaluate
+
+/// `Hashtbl.hash "abcde"` is `335633756`: the bytes `abcd` as one
+/// little-endian word, then `e`, then the length.
+lemma hash_string:
+  shows hash_result (mix_string 0 [97; 98; 99; 100; 101]) = Integer 335633756
+by evaluate
+
+/// `Hashtbl.hash (Bytes.of_string "abc")` is `767105082`: a byte sequence
+/// is read a byte at a time and mixed as a string.
+lemma hash_bytes:
+  shows hash_result (mix_string 0 [97; 98; 99]) = Integer 767105082
+by evaluate
+
+/// `Hashtbl.hash 1l` is `129913994`, the hash of `0`: the custom block of
+/// an `int32` mixes the integer itself, and the immediate of `0` is the
+/// word `1`.
+lemma hash_int32:
+  shows hash_result (mix_word 0 (of_int 1)) = Integer 129913994
+by evaluate
+
+/// `Hashtbl.hash (-1L)` is `1058613066`: the custom block of an `int64`
+/// mixes its low and high halves combined.
+lemma hash_int64:
+  shows hash_result (mix_word 0 (int64_hash (of_int (-1)))) = Integer 1058613066
+by evaluate
+
+/// `Hashtbl.hash 5n` is `648017920`: the custom block of a `nativeint`
+/// mixes it as a native integer.
+lemma hash_native_integer:
+  shows hash_result (mix_native 0 (of_int 5)) = Integer 648017920
+by evaluate
+
+/// `Hashtbl.hash (Some 3)` is `771557183`: the header of a block of tag
+/// `0` with one field, uncounted, and then its field.
+lemma hash_option:
+  shows hash_result (mix_immediate (mix_word 0 (header_word 0 1)) 3) = Integer 771557183
+by evaluate
+
+/// `Hashtbl.hash (1, 2)` is `1014741498`: the header of the pair, then its
+/// fields in order.
+lemma hash_pair:
+  shows hash_result (mix_immediate (mix_immediate (mix_word 0 (header_word 0 2)) 1) 2) =
+    Integer 1014741498
+by evaluate
+
+/// `Hashtbl.hash [1; 2; 3]` is `794519639`: breadth first, each cell's
+/// header and then its head, before the cell of its tail, and last the
+/// immediate of the empty list.
+lemma hash_list:
+  shows let cell = header_word 0 2 in
+    hash_result (mix_immediate (mix_immediate (mix_word (mix_immediate (mix_word
+      (mix_immediate (mix_word 0 cell) 1) cell) 2) cell) 3) 0) = Integer 794519639
+by evaluate
+
+/// `Hashtbl.hash 1.5` is `819188451`: a float mixes the low and then the
+/// high half of its bits.
+lemma hash_float:
+  shows hash_result (mix_float 0 (mk_float 0x3FF8000000000000)) = Integer 819188451
+by compute
+
+/// `Hashtbl.hash (-0.0)` is `256347020`, the hash of `0.0`, since
+/// comparison finds the two zeros equal.
+lemma hash_negative_zero:
+  shows hash_result (mix_float 0 (mk_float 0x8000000000000000)) = Integer 256347020 ∧
+    hash_result (mix_float 0 (mk_float 0)) = Integer 256347020
+by compute
+
+/// `Hashtbl.hash nan` is `841516429`: every NaN mixes as the one NaN of
+/// [`hashed_bits`].
+lemma hash_nan:
+  shows hash_result (mix_float 0 (mk_float 0x7FF8000000000001)) = Integer 841516429
+by compute
+
+/// `Hashtbl.hash [|1.0; 2.0|]` is `332890686`: a block of unboxed floats
+/// mixes its floats in turn, without its header.
+lemma hash_float_array:
+  shows hash_result (mix_float (mix_float 0 (mk_float 0x3FF0000000000000)) (mk_float 0x4000000000000000)) =
+    Integer 332890686
+by compute
+
+declare variant_hash.def [algebra]
+declare encode_nil [algebra]
+declare encode_cons [algebra]
+declare utf8.def [algebra]
+declare code_char_of [algebra]
+declare is_scalar_value.def [algebra]
+
+/// `` Hashtbl.hash `A `` is `381663642`: a polymorphic variant without an
+/// argument is the immediate of the hash of its label.
+lemma hash_variant:
+  shows hash_result (mix_immediate 0 (variant_hash "A")) = Integer 381663642
+by evaluate
+
+context includes MachineNotation where
+
+  section Head steps
+
+  /// `⟨c; K⟩ ⟶[hash_head_step p] ⟨c'; K'⟩`: under the policy `p`, the
+  /// control `c` with the frames `K` may take a step of hashing to `c'`
+  /// with `K'`, whatever the memory, the state and the rest of the thread.
+  ///
+  /// The rules are:
+  /// - `caml_hash` applied to the number of meaningful values, the limit on
+  ///   the values visited, a seed and a value starts hashing the value, with
+  ///   the seed as the hash and room for all but the value in the queue;
+  /// - when no meaningful value is left to mix or no value is queued, the
+  ///   hash is returned;
+  /// - a string, and the bytes of a byte sequence once read, are mixed as a
+  ///   string and counted;
+  /// - a function is mixed by the words of its block, uncounted and then
+  ///   counted, and the values of its environment are queued, as the
+  ///   policy lays it out.
+  inductive hash_head_step (p : policy α) : configuration_step α where
+    ⟨Calling "caml_hash" [Integer count; Integer limit; Integer seed; v]; K⟩ ⟶[hash_head_step]
+      ⟨Hashing [Known v] (natural_part count) (queue_size limit - 1) (of_int seed); K⟩ |
+    ⟨Hashing queue 0 room h; K⟩ ⟶[hash_head_step] ⟨Return (hash_result h); K⟩ |
+    ⟨Hashing [] (Suc n) room h; K⟩ ⟶[hash_head_step] ⟨Return (hash_result h); K⟩ |
+    ⟨Hashing (Known (Text a) # rest) (Suc n) room h; K⟩ ⟶[hash_head_step]
+      ⟨Hashing rest n room (mix_string h (to_list a)); K⟩ |
+    ⟨Hashing (ReadingBytes cs [] # rest) (Suc n) room h; K⟩ ⟶[hash_head_step]
+      ⟨Hashing rest n room (mix_string h cs); K⟩ |
+    Representation.functional v ⇒ closure_layout p v = layout ⇒
+      ⟨Hashing (Known v # rest) (Suc n) room h; K⟩ ⟶[hash_head_step]
+        ⟨Hashing (rest ++ take room [Known w | w ← environment_values layout])
+          (Suc n - length (code_words layout)) (room - length (environment_values layout))
+          (mix_natives (mix_words h (uncounted_words layout)) (code_words layout)); K⟩
+
+  section Inspecting steps
+
+  /// `⟨c; K⟩ ⟶[hash_inspecting_step M m] ⟨c'; K'⟩`: the control `c` with
+  /// the frames `K` may take a step of hashing to `c'` with `K'` after
+  /// inspecting the memory `m` of the model `M`, changing neither.
+  ///
+  /// The rules read what is visited through its representation
+  /// ([`constant@represented`]), as `caml_hash` does:
+  /// - a value is replaced by the value the runtime represents it as
+  ///   ([`transparent`]);
+  /// - a representation is mixed, or its fields queued, as
+  ///   [`hash_representation`] says;
+  /// - a lazy value is replaced by the cell holding its state;
+  /// - a byte sequence is read, cell by cell.
+  inductive hash_inspecting_step (M : machine_memory σ ν α) (m : σ) : configuration_step α where
+    transparent M m v w ⇒
+      ⟨Hashing (Known v # rest) (Suc n) room h; K⟩ ⟶[hash_inspecting_step] ⟨Hashing (Known w # rest) (Suc n) room h; K⟩ |
+    represented M m x r ⇒ hash_representation rest n room h r = Just c ⇒
+      ⟨Hashing (x # rest) (Suc n) room h; K⟩ ⟶[hash_inspecting_step] ⟨c; K⟩ |
+    header M m b = Just (LazyBlock, k) ⇒
+      ⟨Hashing (Known (Reference b) # rest) (Suc n) room h; K⟩ ⟶[hash_inspecting_step]
+        ⟨Hashing (InCell (mk_location b 0) # rest) (Suc n) room h; K⟩ |
+    header M m b = Just (ByteBlock, k) ⇒
+      ⟨Hashing (Known (Reference b) # rest) (Suc n) room h; K⟩ ⟶[hash_inspecting_step]
+        ⟨Hashing (ReadingBytes [] [mk_location b i | i ← [0 ..< k]] # rest) (Suc n) room h; K⟩
+
+  section Access steps
+
+  /// `⟨c; K; m; V⟩ ⟶[hash_access_step M] ⟨c'; K'; m'; V'⟩`: the control `c`
+  /// with the frames `K` may take a step of hashing to `c'` with `K'` by
+  /// exactly one access of the memory model `M`, from the memory `m` and
+  /// the thread's view `V` to `m'` and `V'`.
+  ///
+  /// The rules are:
+  /// - the cell of the next value is loaded, nonatomically;
+  /// - the next cell of a byte sequence being read is loaded;
+  /// - the first cell of a nonempty array is loaded: the element read gives
+  ///   the array's tag, and the array is the block of that tag whose fields
+  ///   are its cells ([`read_array`]).
+  inductive hash_access_step (M : machine_memory σ ν α) : access_relation α σ ν where
+    memory_step M m V (Load Nonatomic l) m' V' (Loaded v) ⇒
+      ⟨Hashing (InCell l # rest) (Suc n) room h; K; m; V⟩ ⟶[hash_access_step]
+        ⟨Hashing (Known v # rest) (Suc n) room h; K; m'; V'⟩ |
+    memory_step M m V (Load Nonatomic l) m' V' (Loaded (Char c)) ⇒
+      ⟨Hashing (ReadingBytes cs (l # ls) # rest) (Suc n) room h; K; m; V⟩ ⟶[hash_access_step]
+        ⟨Hashing (ReadingBytes (cs ++ [c]) ls # rest) (Suc n) room h; K; m'; V'⟩ |
+    header M m b = Just (ArrayBlock, Suc k) ⇒ memory_step M m V (Load Nonatomic (mk_location b 0)) m' V' (Loaded v) ⇒
+      ⟨Hashing (Known (Reference b) # rest) (Suc n) room h; K; m; V⟩ ⟶[hash_access_step]
+        ⟨Hashing (read_array b k v # rest) (Suc n) room h; K; m'; V'⟩
+
+  section Hashing steps
+
+  /// `(t, s) ⟶[hash_step p M] (t', s') ⊳ forks`: under the policy `p` and
+  /// the memory model `M`, the thread `t` in the state `s` may take a step
+  /// of hashing to the thread `t'` in the state `s'`, starting the threads
+  /// `forks`.
+  ///
+  /// A head step and an inspecting step change only the control and the
+  /// frames of the thread, an access step also its view and the memory of
+  /// the state, and none starts a thread.
+  inductive hash_step (p : policy α) (M : machine_memory σ ν α) : thread_relation α σ ν where
+    ⟨c; K⟩ ⟶[hash_head_step p] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[hash_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K⟩ ⟶[hash_inspecting_step M (state_memory s)] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[hash_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K; state_memory s; V⟩ ⟶[hash_access_step M] ⟨c'; K'; m'; V'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[hash_step]
+        (mk_thread c' K' V' domain storage, with_state_memory m' s) ⊳ []
+
+  section Properties
+
+  /// A step of hashing starts no thread.
+  lemma hash_step_forks:
+    assumes (t, s) ⟶[hash_step p M] (t', s') ⊳ forks
+      shows forks = []
+  using assms
+  by (auto simp: hash_step.cases)
+
+  /// A head step of hashing starts from no finished control.
+  lemma hash_head_step_unfinished:
+    assumes ⟨c; K⟩ ⟶[hash_head_step p] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: hash_head_step.cases finished.simps)
+
+  /// An inspecting step of hashing starts from no finished control.
+  lemma hash_inspecting_step_unfinished:
+    assumes ⟨c; K⟩ ⟶[hash_inspecting_step M m] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: hash_inspecting_step.cases finished.simps)
+
+  /// An access step of hashing starts from no finished control.
+  lemma hash_access_step_unfinished:
+    assumes ⟨c; K; m; V⟩ ⟶[hash_access_step M] ⟨c'; K'; m'; V'⟩
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: hash_access_step.cases finished.simps)
+
+  /// A finished thread takes no step of hashing.
+  lemma hash_step_unfinished:
+    assumes (t, s) ⟶[hash_step p M] (t', s') ⊳ forks
+      shows finished (thread_control t) (thread_frames t) = Nothing
+  using assms
+  by (auto simp: hash_step.cases
+    dest: hash_head_step_unfinished hash_inspecting_step_unfinished hash_access_step_unfinished)
+
+  section Claims
+
+  /// `hash_claims x`: the configuration `x` calls `caml_hash` or is
+  /// hashing. These are the configurations that hashing claims: its steps
+  /// start from no other ([`hash_step_claimed`]).
+  def hash_claims : configuration α → prop where
+    hash_claims x =
+      (∃vs. configuration_control x = Calling "caml_hash" vs) ∨
+        ∃queue n room h. configuration_control x = Hashing queue n room h
+
+  /// Every head step of hashing starts from a configuration that it claims.
+  lemma hash_head_claimed:
+    assumes hash_head_step p x y
+      shows hash_claims x
+  using assms
+  by (induct rule: hash_head_step.induct; safe; simp add: hash_claims.def)
+
+  /// Every inspecting step of hashing starts from a configuration that it
+  /// claims.
+  lemma hash_inspecting_claimed:
+    assumes hash_inspecting_step M m x y
+      shows hash_claims x
+  using assms
+  by (induct rule: hash_inspecting_step.induct; safe; simp add: hash_claims.def)
+
+  /// Every access step of hashing starts from a configuration that it
+  /// claims.
+  lemma hash_access_claimed:
+    assumes hash_access_step M x m V y m' V'
+      shows hash_claims x
+  using assms
+  by (induct rule: hash_access_step.induct; safe; simp add: hash_claims.def)
+
+  /// Every step of hashing starts from a configuration that it claims.
+  lemma hash_step_claimed:
+    assumes (t, s) ⟶[hash_step p M] (t', s') ⊳ forks
+      shows hash_claims ⟨thread_control t; thread_frames t⟩
+  using assms
+  by (induct rule: hash_step.induct) (auto dest: hash_head_claimed hash_inspecting_claimed hash_access_claimed)
+
+  section Determinism
+
+  /// No head step of hashing is an inspecting step: a string, a function
+  /// and a finished hash are not read through representations.
+  lemma hash_head_inspecting_exclusive:
+    assumes head: x ⟶[hash_head_step p] y
+        and inspecting: x ⟶[hash_inspecting_step M m] y'
+      shows ⊥
+  using inspecting head
+  by (induct rule: hash_inspecting_step.induct)
+    (auto simp: hash_head_step.cases transparent.cases represented.cases Representation.functional.simps
+      hash_representation.simps mix_leaf.simps)
+
+  /// No access step of hashing is an inspecting step: a cell is loaded
+  /// before what it holds is read.
+  lemma hash_access_inspecting_exclusive:
+    assumes access: hash_access_step M x m V y m' V'
+        and inspecting: x ⟶[hash_inspecting_step M m] y'
+      shows ⊥
+  using inspecting access
+  by (induct rule: hash_inspecting_step.induct)
+    (auto simp: hash_access_step.cases transparent.cases represented.cases)
+
+  /// No access step of hashing is a head step.
+  lemma hash_access_head_exclusive:
+    assumes access: hash_access_step M x m V y m' V'
+        and head: x ⟶[hash_head_step p] y'
+      shows ⊥
+  using head access
+  by (induct rule: hash_head_step.induct) (auto simp: hash_access_step.cases Representation.functional.simps)
+
+  /// A configuration takes at most one head step of hashing.
+  lemma hash_head_unique:
+    assumes first: x ⟶[hash_head_step p] y
+        and second: x ⟶[hash_head_step p] y'
+      shows y = y'
+  using first second
+  by (induct rule: hash_head_step.induct) (auto simp: hash_head_step.cases Representation.functional.simps)
+
+  /// A configuration takes at most one inspecting step of hashing in a
+  /// memory: what is visited has at most one representation
+  /// ([`represented_unique`]) and is transparent to at most one value
+  /// ([`transparent_unique`]), and never both.
+  lemma hash_inspecting_unique:
+    assumes first: x ⟶[hash_inspecting_step M m] y
+        and second: x ⟶[hash_inspecting_step M m] y'
+      shows y = y'
+  proof -
+    have lazy: ⊥
+        if block: header M m b = Just (LazyBlock, k)
+       and representation: represented M m (Known (Reference b)) r
+        for b k r
+      using representation
+      by (simp add: represented.cases block)
+    have bytes: hash_representation rest n room h r = Nothing
+        if block: header M m b = Just (ByteBlock, k)
+       and representation: represented M m (Known (Reference b)) r
+        for b k r rest n room h
+    proof -
+      have string: represented M m (Known (Reference b)) (StringTagged (block_cells b k))
+        using block
+        by (backchain intro: represented.intros)
+      have r = StringTagged (block_cells b k)
+        by (rule represented_unique[OF representation string])
+      then show ?thesis
+        by (simp only: hash_representation.simps mix_leaf.simps maybe.case.simps)
+    qed
+    show ?thesis
+      using first second
+      by (induct rule: hash_inspecting_step.induct)
+        (auto simp: hash_inspecting_step.cases
+          dest: represented_unique transparent_unrepresented transparent_unique lazy bytes)
+  qed
+
+  /// A configuration takes at most one access step of hashing when every
+  /// load from the memory `m` answers the snapshot `contents`, whatever the
+  /// views and the memories the loads leave.
+  lemma hash_access_unique:
+    assumes first: hash_access_step M x m V y m₁ V₁
+        and second: hash_access_step M x m V' y' m₂ V₂
+        and loads: ∀V l m' V' v. memory_step M m V (Load Nonatomic l) m' V' (Loaded v) ⇒ contents l = Just v
+      shows y = y'
+  proof -
+    have same: v = w
+      if memory_step M m U (Load Nonatomic l) n U' (Loaded v)
+        and memory_step M m W (Load Nonatomic l) n' W' (Loaded w)
+      for U U' W W' l n n' v w
+      using loads[of U l n U' v] loads[of W l n' W' w] that by auto
+    show ?thesis
+      using first second
+      by (induct rule: hash_access_step.induct) (auto simp: hash_access_step.cases dest: same)
+  qed
+
+  section Snapshots
+
+  /// `x ⟶[snapshot_hash_step p M m contents] y`: under the policy `p`, the
+  /// configuration `x` may take a step of hashing to `y` in a run that
+  /// reads the memory `m` of the model `M` and the snapshot `contents` of
+  /// its cells: a head step, an inspecting step in `m`, or an access step
+  /// whose load `contents` answers.
+  ///
+  /// A step of hashing in a memory that agrees with `m` on headers and
+  /// fixed cells, among memories whose loads answer `contents` in full, is
+  /// a snapshot step ([`hash_step_snapshot`]), and a configuration takes at
+  /// most one ([`snapshot_hash_unique`]), so that such runs are
+  /// deterministic.
+  inductive snapshot_hash_step (p : policy α) (M : machine_memory σ ν α) (m : σ)
+      (contents : location → maybe (value α)) : configuration_step α where
+    x ⟶[hash_head_step p] y ⇒ x ⟶[snapshot_hash_step] y |
+    x ⟶[hash_inspecting_step M m] y ⇒ x ⟶[snapshot_hash_step] y |
+    contents l = Just v ⇒
+      ⟨Hashing (InCell l # rest) (Suc n) room h; K⟩ ⟶[snapshot_hash_step]
+        ⟨Hashing (Known v # rest) (Suc n) room h; K⟩ |
+    contents l = Just (Char c) ⇒
+      ⟨Hashing (ReadingBytes cs (l # ls) # rest) (Suc n) room h; K⟩ ⟶[snapshot_hash_step]
+        ⟨Hashing (ReadingBytes (cs ++ [c]) ls # rest) (Suc n) room h; K⟩ |
+    header M m b = Just (ArrayBlock, Suc k) ⇒ contents (mk_location b 0) = Just v ⇒
+      ⟨Hashing (Known (Reference b) # rest) (Suc n) room h; K⟩ ⟶[snapshot_hash_step]
+        ⟨Hashing (read_array b k v # rest) (Suc n) room h; K⟩
+
+  /// An inspecting step of hashing in one memory is one in every memory
+  /// with the same headers and fixed cells: representations and
+  /// transparency read nothing else ([`represented_agreeing`],
+  /// [`transparent_agreeing`]).
+  lemma hash_inspecting_agreeing:
+    assumes headers: header M s = header M m
+        and fixed: fixed_content M s = fixed_content M m
+        and step: x ⟶[hash_inspecting_step M s] y
+      shows x ⟶[hash_inspecting_step M m] y
+  using step
+  by (induct rule: hash_inspecting_step.induct)
+    (auto intro: hash_inspecting_step.intros simp: headers
+      dest: represented_agreeing[OF headers] transparent_agreeing[OF headers fixed])
+
+  /// A step of hashing in a memory of `states` that agrees with `m` on
+  /// headers and fixed cells, when every load from `states` answers the
+  /// snapshot `contents` and stays in `states`, is a snapshot step, and it
+  /// leaves a memory of `states`.
+  lemma hash_step_snapshot:
+      fixes states : set σ
+    assumes step: (t, s) ⟶[hash_step p M] (t', s') ⊳ forks
+        and agreeing: state_memory s ∈ immutably_agreeing M m
+        and current: state_memory s ∈ states
+        and loads: reads_fully_as M states contents
+      shows ⟨thread_control t; thread_frames t⟩ ⟶[snapshot_hash_step p M m contents]
+          ⟨thread_control t'; thread_frames t'⟩ ∧ state_memory s' ∈ states
+  proof -
+    have headers: header M (state_memory s) = header M m
+        and fixed: fixed_content M (state_memory s) = fixed_content M m
+      using agreeing
+      by (auto simp: immutably_agreeing.def)
+    have answered: contents l = Just v ∧ m' ∈ states
+      if memory_step M (state_memory s) V (Load k l) m' V' (Loaded v) for V k l m' V' v
+      using loads current that
+      by (auto simp: reads_fully_as.def)
+    have access: ⟨c; K⟩ ⟶[snapshot_hash_step p M m contents] ⟨c'; K'⟩ ∧ m' ∈ states
+      if ⟨c; K; state_memory s; V⟩ ⟶[hash_access_step M] ⟨c'; K'; m'; V'⟩ for c K V c' K' m' V'
+      using that
+      by (auto simp: hash_access_step.cases headers intro: snapshot_hash_step.intros dest: answered)
+    show ?thesis
+      using step current
+      by (auto simp: hash_step.cases intro: snapshot_hash_step.intros
+        dest: hash_inspecting_agreeing[OF headers fixed] access)
+  qed
+
+  /// A configuration takes at most one snapshot step of hashing: head and
+  /// inspecting steps are unique and exclusive, neither starts from a cell,
+  /// a byte sequence with bytes left to read or an array, which are loaded
+  /// instead, and the snapshot answers each load once.
+  lemma snapshot_hash_unique:
+    assumes first: x ⟶[snapshot_hash_step p M m contents] y
+        and second: x ⟶[snapshot_hash_step p M m contents] y'
+      shows y = y'
+  proof -
+    have cell: ¬⟨Hashing (InCell l # rest) (Suc n) room h; K⟩ ⟶[hash_head_step p] z ∧
+        ¬⟨Hashing (InCell l # rest) (Suc n) room h; K⟩ ⟶[hash_inspecting_step M m] z
+      for l rest n room h K z
+      by (auto simp: hash_head_step.cases hash_inspecting_step.cases)
+    have reading: ¬⟨Hashing (ReadingBytes cs (l # ls) # rest) (Suc n) room h; K⟩ ⟶[hash_head_step p] z ∧
+        ¬⟨Hashing (ReadingBytes cs (l # ls) # rest) (Suc n) room h; K⟩ ⟶[hash_inspecting_step M m] z
+      for cs l ls rest n room h K z
+      by (auto simp: hash_head_step.cases hash_inspecting_step.cases)
+    have unrepresented: ¬represented M m (Known (Reference b)) r
+      if header M m b = Just (ArrayBlock, Suc k) for b k r
+      using that
+      by (auto simp: represented.cases)
+    have array: ⊥
+      if header M m b = Just (ArrayBlock, Suc k)
+        and ⟨Hashing (Known (Reference b) # rest) (Suc n) room h; K⟩ ⟶[hash_head_step p] z ∨
+          ⟨Hashing (Known (Reference b) # rest) (Suc n) room h; K⟩ ⟶[hash_inspecting_step M m] z
+      for b k rest n room h K z
+      using that unrepresented[OF that(1)]
+      by (auto simp: hash_head_step.cases hash_inspecting_step.cases transparent.cases Representation.functional.simps)
+    show ?thesis
+      using first second
+      by (induct rule: snapshot_hash_step.induct)
+        (auto simp: snapshot_hash_step.cases cell reading dest: hash_head_unique hash_inspecting_unique
+          hash_head_inspecting_exclusive array)
+  qed
+
+  section Hashing alike
+
+  /// The bytes that hashing mixes as a string when `x` is the next value
+  /// visited: those of a string, or those of a byte sequence read in full.
+  /// Nothing else is mixed as a string.
+  fun hashed_string : visited α → maybe (list ℕ) where
+    hashed_string (Known (Text a)) = Just (to_list a) |
+    hashed_string (ReadingBytes cs []) = Just cs |
+    hashed_string x = Nothing
+
+  /// `settles p M m contents x x'`: hashing replaces the next value visited,
+  /// `x`, by `x'` in one snapshot step, mixing nothing and counting nothing,
+  /// whatever follows it: a value transparent to another, a lazy value by
+  /// the cell of its state, a byte sequence as it is read, a cell by what it
+  /// holds and an array by its block.
+  def settles : policy α → machine_memory σ ν α → σ → (location → maybe (value α)) → visited α → visited α → prop where
+    settles p M m contents x x' =
+      ∀rest n room h K. ⟨Hashing (x # rest) (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents]
+        ⟨Hashing (x' # rest) (Suc n) room h; K⟩
+
+  /// `mixed_alike M m R x y`: hashing mixes the next values visited, `x` and
+  /// `y`, alike in the memory `m`, given that the fields of their blocks are
+  /// equal or related by `R`: they are mixed as the same string, are the same
+  /// function, are leaves that mix alike into every hash, are objects of one
+  /// identity, are both continuations, or are blocks of one tag whose fields
+  /// correspond.
+  def mixed_alike : machine_memory σ ν α → σ → (visited α → visited α → prop) → visited α → visited α → prop where
+    mixed_alike M m R x y =
+      (∃cs. hashed_string x = Just cs ∧ hashed_string y = Just cs) ∨
+      (∃v. x = Known v ∧ y = Known v ∧ Representation.functional v) ∨
+      (∃r r'. represented M m x r ∧ represented M m y r' ∧ ∀h. mix_leaf h r = mix_leaf h r' ∧ mix_leaf h r ≠ Nothing) ∨
+      (∃i. represented M m x (ObjectTagged i) ∧ represented M m y (ObjectTagged i)) ∨
+      represented M m x ContinuationTagged ∧ represented M m y ContinuationTagged ∨
+      ∃t fs gs. represented M m x (Tagged t fs) ∧ represented M m y (Tagged t gs) ∧
+        Relation.related (λa b. a = b ∨ R a b) fs gs
+
+  /// `hash_stuck p M m contents x`: hashing takes no snapshot step when `x`
+  /// is the next value visited, whatever follows it, as on a byte sequence
+  /// whose next cell holds no character.
+  def hash_stuck : policy α → machine_memory σ ν α → σ → (location → maybe (value α)) → visited α → prop where
+    hash_stuck p M m contents x =
+      ∀rest n room h K z. ¬⟨Hashing (x # rest) (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents] z
+
+  /// `hash_simulation p M m contents R`: every two values that `R` relates
+  /// are hashed alike, up to settling, by runs that go on: one of them
+  /// settles to a value related to the other, they are mixed alike with
+  /// their fields related by `R` ([`mixed_alike`]), or hashing is stuck on
+  /// one of them ([`hash_stuck`]), so that no run that returns visits them.
+  def hash_simulation : policy α → machine_memory σ ν α → σ → (location → maybe (value α)) → (visited α → visited α → prop) → prop where
+    hash_simulation p M m contents R =
+      ∀x y. R x y ⇒ (∃x'. settles p M m contents x x' ∧ R x' y) ∨ (∃y'. settles p M m contents y y' ∧ R x y') ∨
+        mixed_alike M m R x y ∨ hash_stuck p M m contents x ∨ hash_stuck p M m contents y
+
+  /// `hashed_alike p M m contents x y`: the values visited `x` and `y` are
+  /// hashed alike by runs that read the memory `m` and the snapshot
+  /// `contents`: they are equal, or a [`hash_simulation`] relates them. This
+  /// is the greatest such simulation, so that values whose fields are hashed
+  /// alike to any depth are hashed alike.
+  def hashed_alike : policy α → machine_memory σ ν α → σ → (location → maybe (value α)) → visited α → visited α → prop where
+    hashed_alike p M m contents x y = x = y ∨ ∃R. hash_simulation p M m contents R ∧ R x y
+
+  /// `hashing_alike p M m contents x y`: the configurations `x` and `y` hash
+  /// alike: they are equal, or hash queues whose values correspond and are
+  /// [`hashed_alike`], with the same count, room, hash and frames. Runs from
+  /// such configurations that return give the same result
+  /// ([`alike_hashes_agree`]).
+  def hashing_alike : policy α → machine_memory σ ν α → σ → (location → maybe (value α)) → configuration α → configuration α → prop where
+    hashing_alike p M m contents x y =
+      x = y ∨ ∃q q' n room h K. x = ⟨Hashing q n room h; K⟩ ∧ y = ⟨Hashing q' n room h; K⟩ ∧
+        Relation.related (hashed_alike p M m contents) q q'
+
+  /// A value transparent to another settles to it.
+  lemma settles_transparent:
+    assumes transparent M m v w
+      shows settles p M m contents (Known v) (Known w)
+  using assms
+  by (auto simp: settles.def intro: snapshot_hash_step.intros(2) hash_inspecting_step.intros(1))
+
+  /// A lazy value settles to the cell holding its state.
+  lemma settles_lazy:
+    assumes header M m b = Just (LazyBlock, k)
+      shows settles p M m contents (Known (Reference b)) (InCell (mk_location b 0))
+  using assms
+  by (auto simp: settles.def intro: snapshot_hash_step.intros(2) hash_inspecting_step.intros(3))
+
+  /// A byte sequence settles to the reading of its cells.
+  lemma settles_bytes:
+    assumes header M m b = Just (ByteBlock, k)
+      shows settles p M m contents (Known (Reference b)) (ReadingBytes [] [mk_location b i | i ← [0 ..< k]])
+  using assms
+  by (auto simp: settles.def intro: snapshot_hash_step.intros(2) hash_inspecting_step.intros(4))
+
+  /// A cell settles to what the snapshot says it holds.
+  lemma settles_cell:
+    assumes contents l = Just v
+      shows settles p M m contents (InCell l) (Known v)
+  using assms
+  by (auto simp: settles.def intro: snapshot_hash_step.intros(3))
+
+  /// A byte sequence being read settles to the reading of its next byte.
+  lemma settles_byte:
+    assumes contents l = Just (Char c)
+      shows settles p M m contents (ReadingBytes cs (l # ls)) (ReadingBytes (cs ++ [c]) ls)
+  using assms
+  by (auto simp: settles.def intro: snapshot_hash_step.intros(4))
+
+  /// A nonempty array settles to its block, whose tag its first element
+  /// gives.
+  lemma settles_array:
+    assumes header M m b = Just (ArrayBlock, Suc k)
+        and contents (mk_location b 0) = Just v
+      shows settles p M m contents (Known (Reference b)) (read_array b k v)
+  using assms
+  by (auto simp: settles.def intro: snapshot_hash_step.intros(5))
+
+  /// Every list of values visited is hashed alike to itself, entry by entry.
+  lemma hashed_alike_reflexive:
+    shows Relation.related (hashed_alike p M m contents) xs xs
+  by (induct xs) (auto simp: hashed_alike.def)
+
+  /// A representation that hashing reads is a block, an object, a
+  /// continuation or a leaf, which mixes into every hash.
+  lemma hash_representation_kind:
+    assumes hash_representation rest n room h r = Just c
+      shows (∃t fs. r = Tagged t fs) ∨ (∃i. r = ObjectTagged i) ∨ r = ContinuationTagged ∨
+        ∀h'. mix_leaf h' r ≠ Nothing
+  proof -
+    have custom: mix_leaf h' (CustomTagged k i) ≠ Nothing for h' k i
+      by (cases k; simp add: mix_leaf.simps)
+    show ?thesis
+      using assms custom
+      by (cases r; simp add: hash_representation.simps mix_leaf.simps)
+  qed
+
+  /// Blocks of one tag whose fields are hashed alike, followed by queues
+  /// hashed alike, are read into configurations that hash alike: their
+  /// fields are queued, or visited first, in the same order.
+  lemma hash_tagged_alike:
+    assumes fields: Relation.related (hashed_alike p M m contents) fs gs
+        and others: Relation.related (hashed_alike p M m contents) rest rest'
+      shows ∃c c'. hash_representation rest n room h (Tagged t fs) = Just c ∧
+        hash_representation rest' n room h (Tagged t gs) = Just c' ∧ hashing_alike p M m contents ⟨c; K⟩ ⟨c'; K⟩
+  proof -
+    have take: Relation.related R (take k xs) (take k ys)
+      if Relation.related R xs ys for R : visited α → visited α → prop and k xs ys
+      using that
+    proof (induct k arbitrary: xs ys)
+      case Zero
+      then show ?case
+        by simp
+    next
+      case (Suc j)
+      then show ?case
+        by (cases xs; cases ys; auto)
+    qed
+    have lengths: length fs = length gs
+      using fields
+      by (rule Relation.length)
+    have first: Relation.related (hashed_alike p M m contents) (fs ++ rest) (gs ++ rest')
+      using fields others
+      by (rule Relation.related_append)
+    have last: Relation.related (hashed_alike p M m contents) (rest ++ take room fs) (rest' ++ take room gs)
+      using others take[OF fields]
+      by (rule Relation.related_append)
+    show ?thesis
+      using first last lengths
+      by (auto simp: hash_representation.simps hashing_alike.def)
+  qed
+
+  /// What is mixed as a string is mixed in one head step.
+  lemma hashed_string_step:
+    assumes hashed_string a = Just cs
+      shows ⟨Hashing (a # rest) (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents]
+        ⟨Hashing rest n room (mix_string h cs); K⟩
+  using assms
+  by (induct a rule: hashed_string.induct)
+    (auto simp: hashed_string.simps intro: snapshot_hash_step.intros(1) hash_head_step.intros(4)
+      hash_head_step.intros(5))
+
+  /// A leaf is mixed in one inspecting step.
+  lemma mix_leaf_step:
+    assumes representation: represented M m a r
+        and leaf: mix_leaf h r = Just h'
+      shows ⟨Hashing (a # rest) (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents] ⟨Hashing rest n room h'; K⟩
+  proof -
+    have hash_representation rest n room h r = Just (Hashing rest n room h')
+      using leaf
+      by (cases r; simp add: hash_representation.simps mix_leaf.simps)
+    then show ?thesis
+      using representation
+      by (auto intro: snapshot_hash_step.intros(2) hash_inspecting_step.intros(2))
+  qed
+
+  /// The next value visited by a snapshot step of hashing settles, or is
+  /// mixed alike to itself.
+  lemma snapshot_step_kind:
+    assumes step: ⟨Hashing (a # rest) (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents] x'
+      shows (∃a'. settles p M m contents a a') ∨ mixed_alike M m R a a
+  proof -
+    have head: mixed_alike M m R a a
+      if ⟨Hashing (a # rest) (Suc n) room h; K⟩ ⟶[hash_head_step p] x'
+      using that
+      by (auto simp: hash_head_step.cases mixed_alike.def hashed_string.simps)
+    have reflexive: Relation.related (λa b. a = b ∨ R a b) xs xs for xs
+      by (induct xs) auto
+    have tagged: mixed_alike M m R a a
+      if represented M m a (Tagged t fs) for t fs
+      using that reflexive[of fs]
+      by (simp add: mixed_alike.def; blast)
+    have represented_case: mixed_alike M m R a a
+      if representation: represented M m a r
+        and result: hash_representation rest n room h r = Just c
+      for r c
+      using hash_representation_kind[OF result] representation
+      by (auto simp: mixed_alike.def dest: tagged)
+    have shift_transparent: ∃a'. settles p M m contents (Known v) a'
+      if transparent M m v w for v w
+      using settles_transparent[OF that]
+      by blast
+    have shift_lazy: ∃a'. settles p M m contents (Known (Reference b)) a'
+      if header M m b = Just (LazyBlock, k) for b k
+      using settles_lazy[OF that]
+      by blast
+    have shift_bytes: ∃a'. settles p M m contents (Known (Reference b)) a'
+      if header M m b = Just (ByteBlock, k) for b k
+      using settles_bytes[OF that]
+      by blast
+    have inspecting: (∃a'. settles p M m contents a a') ∨ mixed_alike M m R a a
+      if ⟨Hashing (a # rest) (Suc n) room h; K⟩ ⟶[hash_inspecting_step M m] x'
+      using that
+      by (auto simp: hash_inspecting_step.cases dest: represented_case shift_transparent shift_lazy shift_bytes)
+    have shift_cell: ∃a'. settles p M m contents (InCell l) a'
+      if contents l = Just v for l v
+      using settles_cell[OF that]
+      by blast
+    have shift_byte: ∃a'. settles p M m contents (ReadingBytes cs (l # ls)) a'
+      if contents l = Just (Char c) for cs l ls c
+      using settles_byte[OF that]
+      by blast
+    have shift_array: ∃a'. settles p M m contents (Known (Reference b)) a'
+      if header M m b = Just (ArrayBlock, Suc k)
+        and contents (mk_location b 0) = Just v
+      for b k v
+      using settles_array[OF that]
+      by blast
+    show ?thesis
+      using step
+      by (auto simp: snapshot_hash_step.cases dest: head inspecting shift_cell shift_byte shift_array)
+  qed
+
+  /// Values mixed alike, followed by queues hashed alike, step to
+  /// configurations that hash alike, when the fields related by `R` are
+  /// hashed alike.
+  lemma mixed_step:
+    assumes mixed: mixed_alike M m R a b
+        and within: ∀u v. R u v ⇒ hashed_alike p M m contents u v
+        and others: Relation.related (hashed_alike p M m contents) rest rest'
+        and step: ⟨Hashing (a # rest) (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents] x'
+      shows ∃y'. ⟨Hashing (b # rest') (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents] y' ∧
+        hashing_alike p M m contents x' y'
+  proof -
+    have finish: ?thesis
+      if here: ⟨Hashing (a # rest) (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents] X'
+        and there: ⟨Hashing (b # rest') (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents] Y'
+        and alike: hashing_alike p M m contents X' Y'
+      for X' Y'
+      using snapshot_hash_unique[OF step here] there alike
+      by auto
+    have inspect: ⟨Hashing (x # queue) (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents] ⟨c; K⟩
+      if represented M m x r
+        and hash_representation queue n room h r = Just c
+      for x queue r c
+      using that
+      by (auto intro: snapshot_hash_step.intros(2) hash_inspecting_step.intros(2))
+    have dropped: hashing_alike p M m contents ⟨Hashing rest n' room' h'; K⟩ ⟨Hashing rest' n' room' h'; K⟩
+      for n' room' h'
+      using others
+      by (auto simp: hashing_alike.def)
+    have fields: Relation.related (hashed_alike p M m contents) fs gs
+      if Relation.related (λa b. a = b ∨ R a b) fs gs for fs gs
+      using that
+      by (rule Relation.related_induct[where P = λfs gs. Relation.related (hashed_alike p M m contents) fs gs])
+        (auto simp: hashed_alike.def dest: within)
+    consider (string) cs where hashed_string a = Just cs ∧ hashed_string b = Just cs
+      | (function) v where a = Known v ∧ b = Known v ∧ Representation.functional v
+      | (leaf) r r' where represented M m a r ∧ represented M m b r' ∧
+          (∀h. mix_leaf h r = mix_leaf h r' ∧ mix_leaf h r ≠ Nothing)
+      | (object) i where represented M m a (ObjectTagged i) ∧ represented M m b (ObjectTagged i)
+      | (continuation) represented M m a ContinuationTagged ∧ represented M m b ContinuationTagged
+      | (block) t fs gs where represented M m a (Tagged t fs) ∧ represented M m b (Tagged t gs) ∧
+          Relation.related (λa b. a = b ∨ R a b) fs gs
+      using mixed
+      by (auto simp: mixed_alike.def)
+    then show ?thesis
+    proof cases
+      case (string cs)
+      then show ?thesis
+        using finish[OF hashed_string_step[OF string(1)] hashed_string_step[OF string(2)] dropped]
+        by blast
+    next
+      case (function v)
+      let ?layout = closure_layout p v
+      let ?new = take room [Known w | w ← environment_values ?layout]
+      let ?count = Suc n - length (code_words ?layout)
+      let ?room = room - length (environment_values ?layout)
+      let ?hash = mix_natives (mix_words h (uncounted_words ?layout)) (code_words ?layout)
+      have here: ⟨Hashing (x # queue) (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents]
+          ⟨Hashing (queue ++ ?new) ?count ?room ?hash; K⟩
+        if x = Known v for x queue
+        using that
+        by (auto intro!: snapshot_hash_step.intros(1) hash_head_step.intros(6)[OF function(3)])
+      have alike: hashing_alike p M m contents ⟨Hashing (rest ++ ?new) ?count ?room ?hash; K⟩
+          ⟨Hashing (rest' ++ ?new) ?count ?room ?hash; K⟩
+        using Relation.related_append[OF others hashed_alike_reflexive[of p M m contents ?new]]
+        by (auto simp: hashing_alike.def)
+      show ?thesis
+        using finish[OF here[OF function(1)] here[OF function(2)] alike]
+        by blast
+    next
+      case (leaf r r')
+      obtain h' where left: mix_leaf h r = Just h'
+          and right: mix_leaf h r' = Just h'
+        using leaf(3)[of h]
+        by (cases mix_leaf h r) auto
+      show ?thesis
+        using finish[OF mix_leaf_step[OF leaf(1) left] mix_leaf_step[OF leaf(2) right] dropped]
+        by blast
+    next
+      case (object i)
+      have result: hash_representation queue n room h (ObjectTagged i) =
+          Just (Hashing queue n room (mix_native h (from_natural i))) for queue
+        by (simp add: hash_representation.simps)
+      show ?thesis
+        using finish[OF inspect[OF object(1) result] inspect[OF object(2) result] dropped]
+        by blast
+    next
+      case continuation
+      have result: hash_representation queue n room h ContinuationTagged = Just (Hashing queue (Suc n) room h)
+        for queue
+        by (simp add: hash_representation.simps)
+      show ?thesis
+        using finish[OF inspect[OF continuation(1) result] inspect[OF continuation(2) result] dropped]
+        by blast
+    next
+      case (block t fs gs)
+      obtain c c' where left: hash_representation rest n room h (Tagged t fs) = Just c
+          and right: hash_representation rest' n room h (Tagged t gs) = Just c'
+          and alike: hashing_alike p M m contents ⟨c; K⟩ ⟨c'; K⟩
+        using hash_tagged_alike[OF fields[OF block(3)] others]
+        by blast
+      show ?thesis
+        using finish[OF inspect[OF block(1) left] inspect[OF block(2) right] alike]
+        by blast
+    qed
+  qed
+
+  /// A snapshot step of hashing from one of two configurations that hash
+  /// alike, when the other steps too, is matched by the other: the two still
+  /// hash alike after it, after a step of the other too, or before it, after
+  /// a step of the other that settles a value.
+  lemma hashing_alike_step:
+    assumes alike: hashing_alike p M m contents x y
+        and step: x ⟶[snapshot_hash_step p M m contents] x'
+        and moving: y ⟶[snapshot_hash_step p M m contents] y₁
+      shows hashing_alike p M m contents x' y ∨
+        (∃y'. y ⟶[snapshot_hash_step p M m contents] y' ∧ hashing_alike p M m contents x' y') ∨
+        ∃y'. y ⟶[snapshot_hash_step p M m contents] y' ∧ hashing_alike p M m contents x y'
+  proof -
+    have same: ?thesis if x = y
+      using that step
+      by (auto simp: hashing_alike.def)
+    consider (equal) x = y
+      | (queues) q q' N room h K where x = ⟨Hashing q N room h; K⟩ ∧ y = ⟨Hashing q' N room h; K⟩ ∧
+          Relation.related (hashed_alike p M m contents) q q'
+      using alike
+      by (auto simp: hashing_alike.def)
+    then show ?thesis
+    proof cases
+      case equal
+      then show ?thesis
+        by (rule same)
+    next
+      case (queues q q' N room h K)
+      show ?thesis
+      proof (cases N)
+        case Zero
+        have finished: ⟨Hashing queue 0 room h; K⟩ ⟶[snapshot_hash_step p M m contents] ⟨Return (hash_result h); K⟩
+          for queue
+          by (auto intro: snapshot_hash_step.intros(1) hash_head_step.intros(2))
+        have x' = ⟨Return (hash_result h); K⟩
+          using snapshot_hash_unique[OF step] finished queues Zero
+          by auto
+        then show ?thesis
+          using finished queues Zero
+          by (auto simp: hashing_alike.def)
+      next
+        case (Suc n)
+        show ?thesis
+        proof (cases q)
+          case Nil
+          have x = y
+            using queues Nil
+            by auto
+          then show ?thesis
+            by (rule same)
+        next
+          case (Cons a rest)
+          obtain b rest' where shape: q' = b # rest'
+              and head: hashed_alike p M m contents a b
+              and others: Relation.related (hashed_alike p M m contents) rest rest'
+            using queues Cons
+            by (auto simp: Relation.cons_iff)
+          have here: ⟨Hashing (a # rest) (Suc n) room h; K⟩ ⟶[snapshot_hash_step p M m contents] x'
+            using step queues Cons Suc
+            by auto
+          have there: y = ⟨Hashing (b # rest') (Suc n) room h; K⟩
+            using queues shape Suc
+            by auto
+          have settled: ?thesis
+            if settles p M m contents a a'
+              and hashed_alike p M m contents a' b
+            for a'
+          proof -
+            have x' = ⟨Hashing (a' # rest) (Suc n) room h; K⟩
+              using snapshot_hash_unique[OF here] that(1)
+              by (auto simp: settles.def)
+            then show ?thesis
+              using that(2) others queues Cons Suc there
+              by (auto simp: hashing_alike.def)
+          qed
+          consider (identical) a = b
+            | (simulated) R where hash_simulation p M m contents R ∧ R a b
+            using head
+            by (auto simp: hashed_alike.def)
+          then show ?thesis
+          proof cases
+            case identical
+            have reflexive: hashed_alike p M m contents a' a' for a'
+              by (simp add: hashed_alike.def)
+            have within: ∀u v. hashed_alike p M m contents u v ⇒ hashed_alike p M m contents u v
+              by auto
+            consider (settling) a' where settles p M m contents a a'
+              | (mixing) mixed_alike M m (hashed_alike p M m contents) a a
+              using snapshot_step_kind[OF here]
+              by auto
+            then show ?thesis
+            proof cases
+              case (settling a')
+              have moved: x' = ⟨Hashing (a' # rest) (Suc n) room h; K⟩
+                using snapshot_hash_unique[OF here] settling
+                by (auto simp: settles.def)
+              have stepped: y ⟶[snapshot_hash_step p M m contents] ⟨Hashing (a' # rest') (Suc n) room h; K⟩
+                using settling there identical
+                by (auto simp: settles.def)
+              have hashing_alike p M m contents x' ⟨Hashing (a' # rest') (Suc n) room h; K⟩
+                using moved others reflexive[of a']
+                by (auto simp: hashing_alike.def)
+              then show ?thesis
+                using stepped
+                by blast
+            next
+              case mixing
+              then show ?thesis
+                using mixed_step[OF mixing within others here] there identical
+                by auto
+            qed
+          next
+            case (simulated R)
+            have within: ∀u v. R u v ⇒ hashed_alike p M m contents u v
+              using simulated
+              by (auto simp: hashed_alike.def)
+            consider (left) a' where settles p M m contents a a' ∧ R a' b
+              | (right) b' where settles p M m contents b b' ∧ R a b'
+              | (mixing) mixed_alike M m R a b
+              | (stuck_left) hash_stuck p M m contents a
+              | (stuck_right) hash_stuck p M m contents b
+              using simulated
+              by (auto simp: hash_simulation.def)
+            then show ?thesis
+            proof cases
+              case (left a')
+              then show ?thesis
+                using settled within
+                by auto
+            next
+              case (right b')
+              have stepped: y ⟶[snapshot_hash_step p M m contents] ⟨Hashing (b' # rest') (Suc n) room h; K⟩
+                using right there
+                by (auto simp: settles.def)
+              have hashing_alike p M m contents x ⟨Hashing (b' # rest') (Suc n) room h; K⟩
+                using right within others queues Cons Suc
+                by (auto simp: hashing_alike.def)
+              then show ?thesis
+                using stepped
+                by blast
+            next
+              case mixing
+              then show ?thesis
+                using mixed_step[OF mixing within others here] there
+                by auto
+            next
+              case stuck_left
+              then show ?thesis
+                using here
+                by (auto simp: hash_stuck.def)
+            next
+              case stuck_right
+              then show ?thesis
+                using moving there
+                by (auto simp: hash_stuck.def)
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+
+  /// No snapshot step of hashing starts from a returned value.
+  lemma snapshot_returned_unstepped:
+    assumes ⟨Return v; K⟩ ⟶[snapshot_hash_step p M m contents] z
+      shows ⊥
+  using assms
+  by (auto simp: snapshot_hash_step.cases hash_head_step.cases hash_inspecting_step.cases)
+
+  /// Runs of snapshot steps from configurations that hash alike, which both
+  /// return, return the same hash: each step of one is matched by the
+  /// other ([`hashing_alike_step`]), and the steps are deterministic
+  /// ([`snapshot_hash_unique`]), so that the runs meet. The proof is by
+  /// induction on the first run and, within each of its steps, on the
+  /// second.
+  theorem alike_hashes_agree:
+    assumes alike: hashing_alike p M m contents x y
+        and left: x ⟶[(snapshot_hash_step p M m contents)∗] ⟨Return u; K⟩
+        and right: y ⟶[(snapshot_hash_step p M m contents)∗] ⟨Return w; K'⟩
+      shows u = w
+  proof -
+    have finished: z = ⟨Return v; J⟩
+      if ⟨Return v; J⟩ ⟶[(snapshot_hash_step p M m contents)∗] z for v J z
+    proof -
+      have ∀x z. x ⟶[(snapshot_hash_step p M m contents)∗] z ⇒ x = ⟨Return v; J⟩ ⇒ z = x
+        by (induct rule: closure.induct[of (snapshot_hash_step p M m contents)])
+          (auto dest: snapshot_returned_unstepped)
+      then show ?thesis
+        using that
+        by auto
+    qed
+    have inner: u = w
+      if step: x₀ ⟶[snapshot_hash_step p M m contents] x₁
+        and outer: ∀y. hashing_alike p M m contents x₁ y ⇒
+          y ⟶[(snapshot_hash_step p M m contents)∗] ⟨Return w; K'⟩ ⇒ u = w
+        and run: y₀ ⟶[(snapshot_hash_step p M m contents)∗] z
+        and ending: z = ⟨Return w; K'⟩
+        and similar: hashing_alike p M m contents x₀ y₀
+      for x₀ x₁ y₀ z
+    proof -
+      have stuck: ⊥ if hashing_alike p M m contents x₀ ⟨Return w; K'⟩
+        using that step
+        by (auto simp: hashing_alike.def dest: snapshot_returned_unstepped)
+      have stepping: u = w
+        if first: t ⟶[snapshot_hash_step p M m contents] t'
+          and rest: t' ⟶[(snapshot_hash_step p M m contents)∗] ⟨Return w; K'⟩
+          and later: hashing_alike p M m contents x₀ t' ⇒ u = w
+          and similar': hashing_alike p M m contents x₀ t
+        for t t'
+      proof -
+        consider (behind) hashing_alike p M m contents x₁ t
+          | (both) t'' where t ⟶[snapshot_hash_step p M m contents] t'' ∧ hashing_alike p M m contents x₁ t''
+          | (ahead) t'' where t ⟶[snapshot_hash_step p M m contents] t'' ∧ hashing_alike p M m contents x₀ t''
+          using hashing_alike_step[OF similar' step first]
+          by auto
+        then show ?thesis
+        proof cases
+          case behind
+          then show ?thesis
+            using outer closure_step[OF first rest]
+            by auto
+        next
+          case (both t'')
+          then show ?thesis
+            using outer rest snapshot_hash_unique[OF first]
+            by auto
+        next
+          case (ahead t'')
+          then show ?thesis
+            using later snapshot_hash_unique[OF first]
+            by auto
+        qed
+      qed
+      have ∀t z. t ⟶[(snapshot_hash_step p M m contents)∗] z ⇒ t ⟶[(snapshot_hash_step p M m contents)∗] z ∧
+          (z = ⟨Return w; K'⟩ ⇒ hashing_alike p M m contents x₀ t ⇒ u = w)
+        by (induct rule: closure.induct[of (snapshot_hash_step p M m contents)])
+          (auto dest: stuck stepping intro: closure_step)
+      then show ?thesis
+        using run ending similar
+        by auto
+    qed
+    have base: u' = w
+      if hashing_alike p M m contents ⟨Return u'; J⟩ t
+        and t ⟶[(snapshot_hash_step p M m contents)∗] ⟨Return w; K'⟩
+      for u' J t
+      using that finished[of u' J]
+      by (auto simp: hashing_alike.def)
+    have ∀x z. x ⟶[(snapshot_hash_step p M m contents)∗] z ⇒ z = ⟨Return u; K⟩ ⇒
+        (∀y. hashing_alike p M m contents x y ⇒ y ⟶[(snapshot_hash_step p M m contents)∗] ⟨Return w; K'⟩ ⇒ u = w)
+    proof (induct rule: closure.induct[of (snapshot_hash_step p M m contents)])
+      show ∀x. x = ⟨Return u; K⟩ ⇒
+          (∀y. hashing_alike p M m contents x y ⇒ y ⟶[(snapshot_hash_step p M m contents)∗] ⟨Return w; K'⟩ ⇒ u = w)
+        using base
+        by auto
+    next
+      show ∀x x₁ z. x ⟶[snapshot_hash_step p M m contents] x₁ ∧ (z = ⟨Return u; K⟩ ⇒
+            ∀y. hashing_alike p M m contents x₁ y ⇒ y ⟶[(snapshot_hash_step p M m contents)∗] ⟨Return w; K'⟩ ⇒
+              u = w) ⇒
+          z = ⟨Return u; K⟩ ⇒
+            (∀y. hashing_alike p M m contents x y ⇒ y ⟶[(snapshot_hash_step p M m contents)∗] ⟨Return w; K'⟩ ⇒ u = w)
+        using inner
+        by blast
+    qed
+    then show ?thesis
+      using alike left right
+      by auto
+  qed
+
+  section Equal values
+
+  /// A step of comparison that replaces a value visited is one by which
+  /// hashing settles it: the two read values alike.
+  lemma compare_replaces_settles:
+    assumes compare_replaces M m contents x x'
+      shows settles p M m contents x x'
+  using assms
+  by (induct rule: compare_replaces.induct) (auto intro: settles_transparent settles_lazy settles_cell settles_array)
+
+  /// Representations that a comparison concludes are equal are leaves that
+  /// mix into every hash, or objects of one identity.
+  lemma mix_leaf_order_kind:
+    assumes equal: representation_order k r r' = Just (Concluded (Decided Equal))
+      shows (∀h. mix_leaf h r ≠ Nothing) ∨ ∃i. r = ObjectTagged i ∧ r' = ObjectTagged i
+  proof -
+    have custom: mix_leaf h (CustomTagged c i) ≠ Nothing for h c i
+      by (cases c; simp)
+    show ?thesis
+      using representation_order_equal[OF equal] custom
+      by auto
+  qed
+
+  /// The character that a stored value is, if it is one.
+  fun stored_byte : maybe (value α) → maybe ℕ where
+    stored_byte (Just (Char c)) = Just c |
+    stored_byte v = Nothing
+
+  /// A stored value is the character `c` exactly when it is read as `c`.
+  lemma stored_byte_iff:
+    shows stored_byte v = Just c ⇔ v = Just (Char c)
+  by (induct v rule: stored_byte.induct) auto
+
+  /// The byte that comparison reads from a field of a string or a byte
+  /// sequence, reading the snapshot `contents` of the cells: a character, or
+  /// the character a cell holds. Nothing else is read as a byte.
+  fun visited_byte : (location → maybe (value α)) → visited α → maybe ℕ where
+    visited_byte contents (Known (Char c)) = Just c |
+    visited_byte contents (InCell l) = stored_byte (contents l) |
+    visited_byte contents x = Nothing
+
+  /// A character is not replaced by comparison.
+  lemma character_unreplaced:
+    shows ¬compare_replaces M m contents (Known (Char c)) x'
+  by (auto simp: compare_replaces.cases transparent.cases)
+
+  /// An integer is not replaced by comparison.
+  lemma integer_unreplaced:
+    shows ¬compare_replaces M m contents (Known (Integer i)) x'
+  by (auto simp: compare_replaces.cases transparent.cases)
+
+  /// Comparison replaces a cell only by what the snapshot says it holds.
+  lemma cell_replaced:
+    assumes compare_replaces M m contents (InCell l) x'
+      shows ∃v. contents l = Just v ∧ x' = Known v
+  using assms
+  by (auto simp: compare_replaces.cases)
+
+  /// A cell, not yet read, has no representation.
+  lemma cell_unrepresented:
+    shows ¬represented M m (InCell l) r
+  by (auto simp: represented.cases)
+
+  /// A cell, not yet read, is not a value `compare` may find physically
+  /// equal to another.
+  lemma cell_unshared:
+    shows ¬identical_visited M m (InCell l) y ∧ ¬identical_visited M m x (InCell l)
+  by (simp add: identical_visited.def)
+
+  /// Characters that a comparison finds equal are equal.
+  lemma compared_equal_characters:
+    assumes equal: compared_equal k M m slots contents (Known (Char c)) (Known (Char c'))
+      shows c = c'
+  proof -
+    have of_nat c = (of_nat c' : ℤ)
+      using equal represented.intros(2) represented.intros(2) character_unreplaced character_unreplaced
+      by (rule compared_equal_immediate)
+    then show ?thesis
+      by simp
+  qed
+
+  /// Fields of strings or byte sequences that a comparison finds equal are
+  /// read as one byte where both are read as bytes: comparison reads the
+  /// cells first, and then compares the characters as immediates.
+  lemma compared_equal_bytes:
+    assumes equal: compared_equal k M m slots contents a b
+        and left: visited_byte contents a = Just c
+        and right: visited_byte contents b = Just c'
+      shows c = c'
+  proof -
+    have read: x = Known (Char d) ∨ (∃l. x = InCell l ∧ contents l = Just (Char d))
+      if visited_byte contents x = Just d for x d
+      using that
+      by (induct contents x rule: visited_byte.induct)
+        (simp only: visited_byte.simps stored_byte_iff maybe.injective maybe.distinct; iprover)
+    have loaded: x' = Known (Char d)
+        if replaced: compare_replaces M m contents (InCell l) x'
+       and stored: contents l = Just (Char d) for x' l d
+      using cell_replaced[OF replaced]
+      by (simp only: stored maybe.injective; iprover only: this)
+    have characters: d = d' if compared_equal k M m slots contents (Known (Char d)) (Known (Char d')) for d d'
+      using that
+      by (rule compared_equal_characters)
+    have known_cell: d = d'
+      if compared_equal k M m slots contents (Known (Char d)) (InCell l) and contents l = Just (Char d') for d d' l
+    proof -
+      obtain y' where replaced: compare_replaces M m contents (InCell l) y'
+          and found: compared_equal k M m slots contents (Known (Char d)) y'
+        using compared_equal_cases[OF that(1)] character_unreplaced cell_unrepresented cell_unshared
+        by blast
+      have compared: compared_equal k M m slots contents (Known (Char d)) (Known (Char d'))
+        using found
+        by (simp only: loaded[OF replaced that(2)])
+      show ?thesis
+        by (rule characters[OF compared])
+    qed
+    have cell_known: d = d'
+      if compared_equal k M m slots contents (InCell l) (Known (Char d')) and contents l = Just (Char d) for d d' l
+    proof -
+      obtain x' where replaced: compare_replaces M m contents (InCell l) x'
+          and found: compared_equal k M m slots contents x' (Known (Char d'))
+        using compared_equal_cases[OF that(1)] character_unreplaced cell_unrepresented cell_unshared
+        by blast
+      have compared: compared_equal k M m slots contents (Known (Char d)) (Known (Char d'))
+        using found
+        by (simp only: loaded[OF replaced that(2)])
+      show ?thesis
+        by (rule characters[OF compared])
+    qed
+    have cells: d = d'
+      if compared_equal k M m slots contents (InCell l) (InCell l') and contents l = Just (Char d)
+        and contents l' = Just (Char d')
+      for d d' l l'
+    proof -
+      consider (first) x' where compare_replaces M m contents (InCell l) x' ∧
+          compared_equal k M m slots contents x' (InCell l')
+        | (second) y' where compare_replaces M m contents (InCell l') y' ∧
+          compared_equal k M m slots contents (InCell l) y'
+        using compared_equal_cases[OF that(1)] cell_unrepresented cell_unshared
+        by blast
+      then show ?thesis
+      proof cases
+        case (first x')
+        have replaced: compare_replaces M m contents (InCell l) x'
+          by (iprover only: first)
+        have compared: compared_equal k M m slots contents (Known (Char d)) (InCell l')
+          using first
+          by (simp only: loaded[OF replaced that(2)]; iprover only: this)
+        show ?thesis
+          by (rule known_cell[OF compared that(3)])
+      next
+        case (second y')
+        have replaced: compare_replaces M m contents (InCell l') y'
+          by (iprover only: second)
+        have compared: compared_equal k M m slots contents (InCell l) (Known (Char d'))
+          using second
+          by (simp only: loaded[OF replaced that(3)]; iprover only: this)
+        show ?thesis
+          by (rule cell_known[OF compared that(2)])
+      qed
+    qed
+    show ?thesis
+      using read[OF left] read[OF right] equal known_cell cell_known cells characters
+      by blast
+  qed
+
+  /// `byte_reading M m contents x bytes`: hashing, reading the memory `m`
+  /// of the model `M` and the snapshot `contents` of the cells, reads the
+  /// next value visited, `x`, as the bytes `bytes`, each a character or
+  /// unknown ([`stored_byte`]): a string by its characters, a byte sequence
+  /// by what its cells hold, and a byte sequence being read by the
+  /// characters read so far and then what the cells left hold.
+  inductive byte_reading (M : machine_memory σ ν α) (m : σ) (contents : location → maybe (value α)) :
+      visited α → list (maybe ℕ) → prop where
+    byte_reading (Known (Text a)) [Just c | c ← to_list a] |
+    header M m b = Just (ByteBlock, n) ⇒
+      byte_reading (Known (Reference b)) [stored_byte (contents (mk_location b i)) | i ← [0 ..< n]] |
+    byte_reading (ReadingBytes cs ls) ([Just c | c ← cs] ++ [stored_byte (contents l) | l ← ls])
+
+  /// Bytes that may be read alike: equal wherever both are known.
+  def bytes_compatible : maybe ℕ → maybe ℕ → prop where
+    bytes_compatible u v = ∀c c'. u = Just c ⇒ v = Just c' ⇒ c = c'
+
+  /// `bytes_alike M m contents x y`: hashing reads `x` and `y` as bytes of
+  /// one length that are equal wherever both are known.
+  def bytes_alike : machine_memory σ ν α → σ → (location → maybe (value α)) → visited α → visited α → prop where
+    bytes_alike M m contents x y =
+      ∃bs bs'. byte_reading M m contents x bs ∧ byte_reading M m contents y bs' ∧
+        Relation.related bytes_compatible bs bs'
+
+  /// What comparison reads as a string, the bytes of its fields
+  /// ([`visited_byte`]), is what hashing reads.
+  lemma string_reading:
+    assumes represented M m x (StringTagged xs)
+      shows byte_reading M m contents x [visited_byte contents f | f ← xs]
+  proof -
+    have text: [visited_byte contents f | f ← characters a] = [Just c | c ← to_list a] for a
+      by (simp add: characters.def list.map_compose compose_eq)
+    have block: [visited_byte contents f | f ← block_cells b n] = [stored_byte (contents (mk_location b i)) | i ← [0 ..< n]]
+      for b n
+      by (simp add: block_cells.def list.map_compose compose_eq)
+    show ?thesis
+      using assms
+      by (auto simp: represented.cases text block intro: byte_reading.intros)
+  qed
+
+  /// Hashing is stuck on a byte sequence whose next cell holds no
+  /// character.
+  lemma unread_byte_stuck:
+    assumes stored_byte (contents l) = Nothing
+      shows hash_stuck p M m contents (ReadingBytes cs (l # ls))
+  proof -
+    have unrepresented: ¬represented M m (ReadingBytes cs (l # ls)) r for r
+      by (auto simp: represented.cases)
+    show ?thesis
+      using assms unrepresented
+      by (auto simp: hash_stuck.def snapshot_hash_step.cases hash_head_step.cases hash_inspecting_step.cases
+        stored_byte_iff)
+  qed
+
+  /// Lists of known bytes that are compatible are equal.
+  lemma bytes_compatible_known:
+    assumes Relation.related bytes_compatible [Just c | c ← cs] [Just c | c ← cs']
+      shows cs = cs'
+  using assms
+  proof (induct cs arbitrary: cs')
+    case (Nil ds)
+    then show ?case
+      by (cases ds) auto
+  next
+    case (Cons c rest ds)
+    then show ?case
+      by (cases ds) (auto simp: bytes_compatible.def)
+  qed
+
+  /// Hashing reads a byte sequence, once it starts reading it, as the
+  /// bytes its cells hold.
+  lemma byte_reading_bytes:
+    shows byte_reading M m contents (ReadingBytes [] [mk_location b i | i ← [0 ..< n]])
+      [stored_byte (contents (mk_location b i)) | i ← [0 ..< n]]
+  proof -
+    have byte_reading M m contents (ReadingBytes [] [mk_location b i | i ← [0 ..< n]])
+        ([Just c | c ← []] ++ [stored_byte (contents l) | l ← [mk_location b i | i ← [0 ..< n]]])
+      by (rule byte_reading.intros(3))
+    then show ?thesis
+      by (simp add: list.map_compose compose_eq)
+  qed
+
+  /// Reading a character from the next cell of a byte sequence leaves the
+  /// bytes read unchanged.
+  lemma byte_reading_next:
+    assumes contents l = Just (Char c)
+      shows byte_reading M m contents (ReadingBytes (cs ++ [c]) ls)
+        ([Just c | c ← cs] ++ [stored_byte (contents l) | l ← l # ls])
+  proof -
+    have byte_reading M m contents (ReadingBytes (cs ++ [c]) ls)
+        ([Just c | c ← cs ++ [c]] ++ [stored_byte (contents l) | l ← ls])
+      by (rule byte_reading.intros(3))
+    then show ?thesis
+      using assms
+      by (simp add: map_append)
+  qed
+
+  /// Hashing reads a byte sequence being read one cell at a time: it reads
+  /// the next character, mixes the characters read once no cell is left,
+  /// or is stuck on a cell that holds no character.
+  lemma reading_bytes_progress:
+    shows (∃x'. settles p M m contents (ReadingBytes cs ls) x' ∧
+          byte_reading M m contents x' ([Just c | c ← cs] ++ [stored_byte (contents l) | l ← ls])) ∨
+        (∃ds. hashed_string (ReadingBytes cs ls) = Just ds ∧
+          [Just c | c ← cs] ++ [stored_byte (contents l) | l ← ls] = [Just c | c ← ds]) ∨
+        hash_stuck p M m contents (ReadingBytes cs ls)
+  proof (cases ls)
+    case Nil
+    then show ?thesis
+      by simp
+  next
+    case (Cons l rest)
+    show ?thesis
+    proof (cases stored_byte (contents l))
+      case Nothing
+      then show ?thesis
+        using unread_byte_stuck[OF Nothing] Cons
+        by blast
+    next
+      case (Just c)
+      then have held: contents l = Just (Char c)
+        by (simp add: stored_byte_iff)
+      then show ?thesis
+        using byte_reading_next[OF held, of M m cs rest] settles_byte[OF held, of p M m cs rest] Cons
+        by blast
+    qed
+  qed
+
+  /// Hashing starts reading a byte sequence by its cells.
+  lemma block_progress:
+    assumes header M m b = Just (ByteBlock, n)
+      shows settles p M m contents (Known (Reference b)) (ReadingBytes [] [mk_location b i | i ← [0 ..< n]]) ∧
+        byte_reading M m contents (ReadingBytes [] [mk_location b i | i ← [0 ..< n]])
+          [stored_byte (contents (mk_location b i)) | i ← [0 ..< n]]
+  using settles_bytes[OF assms] byte_reading_bytes
+  by simp
+
+  /// Hashing reads what it reads as bytes one cell at a time: it settles the
+  /// value visited to one read as the same bytes, mixes it as a string of
+  /// those bytes, or is stuck on a cell that holds no character.
+  lemma byte_reading_progress:
+    assumes byte_reading M m contents x bs
+      shows (∃x'. settles p M m contents x x' ∧ byte_reading M m contents x' bs) ∨
+        (∃cs. hashed_string x = Just cs ∧ bs = [Just c | c ← cs]) ∨ hash_stuck p M m contents x
+  proof -
+    have text: hashed_string (Known (Text a)) = Just (to_list a) for a
+      by simp
+    have text_case: (∃cs. hashed_string (Known (Text a)) = Just cs ∧ [Just c | c ← to_list a] = [Just c | c ← cs])
+      for a
+      using text
+      by blast
+    have block_case: ∃x'. settles p M m contents (Known (Reference b)) x' ∧
+        byte_reading M m contents x' [stored_byte (contents (mk_location b i)) | i ← [0 ..< n]]
+      if header M m b = Just (ByteBlock, n) for b n
+      using block_progress[OF that]
+      by blast
+    show ?thesis
+      using assms
+      by (induct rule: byte_reading.induct) (simp only: text_case block_case reading_bytes_progress)
+  qed
+
+  /// Values read as compatible bytes hash alike, one cell at a time: one of
+  /// them is settled to a value read as the same bytes, or both are mixed
+  /// as the same string, or hashing is stuck on one of them.
+  lemma bytes_alike_step:
+    assumes alike: bytes_alike M m contents x y
+      shows (∃x'. settles p M m contents x x' ∧ bytes_alike M m contents x' y) ∨
+        (∃y'. settles p M m contents y y' ∧ bytes_alike M m contents x y') ∨
+        (∃cs. hashed_string x = Just cs ∧ hashed_string y = Just cs) ∨ hash_stuck p M m contents x ∨
+        hash_stuck p M m contents y
+  proof -
+    obtain bs bs' where left: byte_reading M m contents x bs
+        and right: byte_reading M m contents y bs'
+        and compatible: Relation.related bytes_compatible bs bs'
+      using alike
+      by (auto simp: bytes_alike.def)
+    have settled_left: bytes_alike M m contents x' y if byte_reading M m contents x' bs for x'
+      using that right compatible
+      by (auto simp: bytes_alike.def)
+    have settled_right: bytes_alike M m contents x y' if byte_reading M m contents y' bs' for y'
+      using left that compatible
+      by (auto simp: bytes_alike.def)
+    have strings: cs = cs' if bs = [Just c | c ← cs] and bs' = [Just c | c ← cs'] for cs cs'
+    proof -
+      have Relation.related bytes_compatible [Just c | c ← cs] [Just c | c ← cs']
+        using compatible that
+        by simp
+      then show ?thesis
+        by (rule bytes_compatible_known)
+    qed
+    show ?thesis
+      using byte_reading_progress[OF left, of p] byte_reading_progress[OF right, of p] settled_left settled_right strings
+      by blast
+  qed
+
+  /// Strings or byte sequences that a comparison finds equal are read alike
+  /// as bytes: their lengths are compared equal as integers, and their bytes
+  /// position by position.
+  lemma compared_equal_strings:
+    assumes left: represented M m x (StringTagged xs)
+        and right: represented M m y (StringTagged ys)
+        and run: ⟨Comparing k (byte_pairs xs ys (length xs) (length ys) ++ rest); K⟩
+          ⟶[(snapshot_compare_step M m slots contents)∗] ⟨Comparing k []; K⟩
+      shows bytes_alike M m contents x y
+  proof -
+    let ?R = snapshot_compare_step M m slots contents
+    have whole: ⟨Comparing k (zip xs ys ++
+        (Known (Integer (of_nat (length xs))), Known (Integer (of_nat (length ys)))) # rest); K⟩ ⟶[?R∗]
+        ⟨Comparing k []; K⟩
+      using run
+      by (simp add: byte_pairs.def)
+    have compared_equal k M m slots contents (Known (Integer (of_nat (length xs)))) (Known (Integer (of_nat (length ys))))
+      using compare_run_suffix[OF whole]
+      by (auto simp: compared_equal.def)
+    then have of_nat (length xs) = (of_nat (length ys) : ℤ)
+      using represented.intros(1) represented.intros(1) integer_unreplaced integer_unreplaced
+      by (rule compared_equal_immediate)
+    then have lengths: length xs = length ys
+      by simp
+    have fields: Relation.related (compared_equal k M m slots contents) xs ys
+      using whole lengths
+      by (rule compared_equal_zip)
+    have pointwise: bytes_compatible (visited_byte contents a) (visited_byte contents b)
+      if compared_equal k M m slots contents a b for a b
+      using compared_equal_bytes[OF that]
+      by (simp add: bytes_compatible.def)
+    have bytes: Relation.related bytes_compatible [visited_byte contents f | f ← us] [visited_byte contents f | f ← vs]
+      if Relation.related (compared_equal k M m slots contents) us vs for us vs
+      using that
+    proof (induct us arbitrary: vs)
+      case (Nil ws)
+      then show ?case
+        by simp
+    next
+      case (Cons u tail ws)
+      then show ?case
+        by (cases ws) (auto intro: pointwise)
+    qed
+    show ?thesis
+      using string_reading[OF left] string_reading[OF right] bytes[OF fields]
+      by (auto simp: bytes_alike.def)
+  qed
+
+  /// Values that a comparison other than `compare` finds equal hash alike
+  /// one step at a time: one of them is settled to a value found equal to
+  /// the other, or both are leaves that mix alike, objects of one identity,
+  /// blocks of one tag whose fields are found equal, or strings read alike
+  /// as bytes.
+  lemma compared_equal_step:
+    assumes equal: compared_equal k M m slots contents x y
+        and structural: k ≠ TotalCompare
+      shows (∃x'. settles p M m contents x x' ∧ compared_equal k M m slots contents x' y) ∨
+        (∃y'. settles p M m contents y y' ∧ compared_equal k M m slots contents x y') ∨
+        (∃r r'. represented M m x r ∧ represented M m y r' ∧ ∀h. mix_leaf h r = mix_leaf h r' ∧ mix_leaf h r ≠ Nothing) ∨
+        (∃i. represented M m x (ObjectTagged i) ∧ represented M m y (ObjectTagged i)) ∨
+        (∃t fs gs. represented M m x (Tagged t fs) ∧ represented M m y (Tagged t gs) ∧
+          Relation.related (compared_equal k M m slots contents) fs gs) ∨
+        bytes_alike M m contents x y
+  proof -
+    have concluded: (∃r r'. represented M m x r ∧ represented M m y r' ∧
+          ∀h. mix_leaf h r = mix_leaf h r' ∧ mix_leaf h r ≠ Nothing) ∨
+        ∃i. represented M m x (ObjectTagged i) ∧ represented M m y (ObjectTagged i)
+      if represented M m x r and represented M m y r'
+        and order: representation_order k r r' = Just (Concluded (Decided Equal))
+      for r r'
+      using that mix_leaf_order_kind[OF order] mix_leaf_order_equal[OF order]
+      by blast
+    have descended: (∃t fs gs. represented M m x (Tagged t fs) ∧ represented M m y (Tagged t gs) ∧
+          Relation.related (compared_equal k M m slots contents) fs gs) ∨
+        bytes_alike M m contents x y
+      if left: represented M m x r and right: represented M m y r'
+        and order: representation_order k r r' = Just (Descending parts)
+        and run: ⟨Comparing k (parts ++ rest); K⟩ ⟶[(snapshot_compare_step M m slots contents)∗] ⟨Comparing k []; K⟩
+      for r r' parts rest K
+    proof -
+      consider (tagged) t fs gs where r = Tagged t fs ∧ r' = Tagged t gs ∧ length fs = length gs ∧ parts = zip fs gs
+        | (strings) xs ys where r = StringTagged xs ∧ r' = StringTagged ys ∧
+          parts = byte_pairs xs ys (length xs) (length ys)
+        using representation_order_descending[OF order]
+        by blast
+      then show ?thesis
+      proof cases
+        case (tagged t fs gs)
+        have zipped: ⟨Comparing k (zip fs gs ++ rest); K⟩ ⟶[(snapshot_compare_step M m slots contents)∗]
+            ⟨Comparing k []; K⟩
+          using run tagged
+          by simp
+        have lengths: length fs = length gs
+          using tagged
+          by simp
+        show ?thesis
+          using compared_equal_zip[OF zipped lengths] tagged left right
+          by auto
+      next
+        case (strings xs ys)
+        have left_string: represented M m x (StringTagged xs)
+          using left strings
+          by simp
+        have right_string: represented M m y (StringTagged ys)
+          using right strings
+          by simp
+        have paired: ⟨Comparing k (byte_pairs xs ys (length xs) (length ys) ++ rest); K⟩
+            ⟶[(snapshot_compare_step M m slots contents)∗] ⟨Comparing k []; K⟩
+          using run strings
+          by simp
+        show ?thesis
+          using compared_equal_strings[OF left_string right_string paired]
+          by simp
+      qed
+    qed
+    show ?thesis
+      using compared_equal_cases[OF equal] structural compare_replaces_settles concluded descended
+      by blast
+  qed
+
+  /// Values found equal, or read as compatible bytes, by a comparison other
+  /// than `compare` form a simulation of hashing ([`hash_simulation`]).
+  lemma compared_equal_simulation:
+    assumes structural: k ≠ TotalCompare
+      shows hash_simulation p M m contents (λx y. compared_equal k M m slots contents x y ∨ bytes_alike M m contents x y)
+  proof -
+    let ?R = λx y. compared_equal k M m slots contents x y ∨ bytes_alike M m contents x y
+    have widen: Relation.related (λa b. a = b ∨ compared_equal k M m slots contents a b ∨ bytes_alike M m contents a b) fs gs
+      if Relation.related (compared_equal k M m slots contents) fs gs for fs gs
+      using that
+    proof (induct fs arbitrary: gs)
+      case (Nil hs)
+      then show ?case
+        by simp
+    next
+      case (Cons f tail hs)
+      then show ?case
+        by (cases hs) auto
+    qed
+    have leaves: mixed_alike M m ?R x y
+      if represented M m x r and represented M m y r' and ∀h. mix_leaf h r = mix_leaf h r' ∧ mix_leaf h r ≠ Nothing
+      for x y r r'
+      using that
+      by (simp only: mixed_alike.def; blast)
+    have objects: mixed_alike M m ?R x y
+      if represented M m x (ObjectTagged i) and represented M m y (ObjectTagged i) for x y i
+      using that
+      by (simp only: mixed_alike.def; blast)
+    have blocks: mixed_alike M m ?R x y
+      if represented M m x (Tagged t fs) and represented M m y (Tagged t gs)
+        and Relation.related (compared_equal k M m slots contents) fs gs
+      for x y t fs gs
+      using that(1) that(2) widen[OF that(3)]
+      by (simp only: mixed_alike.def; blast)
+    have strings: mixed_alike M m ?R x y if hashed_string x = Just cs and hashed_string y = Just cs for x y cs
+      using that
+      by (simp only: mixed_alike.def; blast)
+    have bytes: (∃x'. settles p M m contents x x' ∧ ?R x' y) ∨ (∃y'. settles p M m contents y y' ∧ ?R x y') ∨
+        mixed_alike M m ?R x y ∨ hash_stuck p M m contents x ∨ hash_stuck p M m contents y
+      if bytes_alike M m contents x y for x y
+      using bytes_alike_step[OF that, of p] strings[of x y]
+      by blast
+    have equal: (∃x'. settles p M m contents x x' ∧ ?R x' y) ∨ (∃y'. settles p M m contents y y' ∧ ?R x y') ∨
+        mixed_alike M m ?R x y ∨ hash_stuck p M m contents x ∨ hash_stuck p M m contents y
+      if compared_equal k M m slots contents x y for x y
+      using compared_equal_step[OF that structural, of p] bytes[of x y] leaves[of x y] objects[of x y] blocks[of x y]
+      by blast
+    have each: ∀x y. ?R x y ⇒ (∃x'. settles p M m contents x x' ∧ ?R x' y) ∨
+        (∃y'. settles p M m contents y y' ∧ ?R x y') ∨ mixed_alike M m ?R x y ∨ hash_stuck p M m contents x ∨
+        hash_stuck p M m contents y
+      using bytes equal
+      by blast
+    show ?thesis
+      using each
+      by (simp only: hash_simulation.def)
+  qed
+
+  /// Values related by a simulation of hashing are hashed alike.
+  lemma simulated_hashed_alike:
+    assumes simulation: hash_simulation p M m contents R
+        and related: R x y
+      shows hashed_alike p M m contents x y
+  using simulation related
+  by (auto simp: hashed_alike.def)
+
+  /// Values that a structural comparison other than `compare` finds equal,
+  /// in a snapshot of the cells, are hashed alike in that snapshot: a run of
+  /// `=`, `<>`, `<=` or the others that ends with nothing left to compare
+  /// and the pair found equal assures `Hashtbl.hash` the same answer for both
+  /// ([`alike_hashes_agree`]).
+  theorem compared_equal_hashed_alike:
+    assumes equal: compared_equal k M m slots contents x y
+        and structural: k ≠ TotalCompare
+      shows hashed_alike p M m contents x y
+  proof -
+    have either: compared_equal k M m slots contents x y ∨ bytes_alike M m contents x y
+      using equal
+      by simp
+    show ?thesis
+      using compared_equal_simulation[OF structural, of p M m contents slots] either
+      by (rule simulated_hashed_alike)
+  qed
+end
+
+/// The notation that prints the steps of this theory in the forms of
+/// [`MachineNotation`], with which it is read.
+bundle HashStepNotation where
+  notation (output) hash_head_transition :
+      x:7 "⟶[" "hash_head_step" p:1001 "]" y:7 at 6 = hash_head_step p x y
+  notation (output) hash_inspecting_transition :
+      x:7 "⟶[" "hash_inspecting_step" M:1001 m:1001 "]" y:7 at 6 = hash_inspecting_step M m x y
+  notation (output) hash_access_transition :
+      "⟨" c:0 ";" K:0 ";" m:0 ";" V:0 "⟩" "⟶[" "hash_access_step" M:1001 "]"
+        "⟨" c':0 ";" K':0 ";" m':0 ";" V':0 "⟩" at 6 =
+    hash_access_step M (mk_configuration c K) m V (mk_configuration c' K') m' V'
+  notation (output) hash_transition :
+      "(" t:0 "," s:0 ")" "⟶[" "hash_step" p:1001 M:1001 "]" "(" t':0 "," s':0 ")" "⊳" forks:7 at 6 =
+    hash_step p M t s t' s' forks
+  notation (output) snapshot_hash_transition :
+      x:7 "⟶[" "snapshot_hash_step" p:1001 M:1001 m:1001 contents:1001 "]" y:7 at 6 =
+    snapshot_hash_step p M m contents x y
+end

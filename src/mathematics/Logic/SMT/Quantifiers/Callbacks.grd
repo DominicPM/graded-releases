@@ -1,0 +1,518 @@
+/// The callbacks of the quantifier solver send their lemmas through the
+/// checker's test and make checked steps for its leaves, the instances and
+/// Skolem witnesses of facts.
+///
+/// The quantifier solver of the cited facts changes the workspace of the
+/// engine only at its final check, which sends the Skolem clauses that are
+/// due or the clauses of the instantiations it emits, certified by
+/// instances or Skolem witnesses of facts ([`quantifier_leaf`]), or admits
+/// that it cannot conclude. Every lemma is sent through the checker's test
+/// of the quantifier lemmas under the cited facts
+/// (`Logic.SMT.Quantifiers.Engine.quantifier_test`), which is stable
+/// ([`quantifier_test_stable`]): the matrix of the fact stays a node of
+/// every extension of the table, and each validator accepts in every
+/// acyclic extension the clauses it accepts in the table
+/// (`Logic.SMT.Quantifiers.Semantics.validate_instance_extends`,
+/// `Logic.SMT.Quantifiers.Semantics.validate_witnessed_extends`,
+/// `Logic.SMT.Quantifiers.Semantics.validate_skolem_extends`). Sending a
+/// lemma is a checked step (`Logic.SMT.Core.Validity.checked_step`)
+/// ([`send_lemma_step`]).
+///
+/// Emitting the clause of an instantiation takes fresh constants for the
+/// witness variables of its fact ([`fresh_constants_step`]), replaces the
+/// term table by one holding the instantiated matrix, which extends it and
+/// keeps it indexed (`Logic.SMT.Quantifiers.Fact.instantiate_extends`,
+/// `Logic.SMT.Quantifiers.Fact.instantiate_indexed`), then interns the
+/// atom of the fact and takes two literals, each a solver step that
+/// submits no clause, and sends the clause. So emitting is a checked step
+/// ([`emit_step`]), and so are offering the instantiations that matching
+/// finds ([`offer_all_step`]), sending a Skolem clause at fresh constants
+/// ([`emit_skolem_step`]), an instantiation round, which also moves the
+/// generation of the next nodes ([`instantiation_round_step`]), and the
+/// final check ([`check_round_step`]). **The callbacks of the quantifier
+/// solver therefore make checked steps for its leaves**
+/// ([`quantifier_solver_steps`]), in the sense of
+/// `Logic.SMT.Core.Invariants.keeps_workspace`. So they extend the atoms of
+/// every workspace ([`quantifier_solver_keeps_atoms`]), keep workspaces
+/// valid for every monotone property of requests that accepts the
+/// instances of facts ([`quantifier_solver_keeps_valid`]), and keep them
+/// valid for the requests that the checker's test checks
+/// ([`quantifier_solver_keeps_checked`]). Every result holds at grade $I$.
+theory Logic.SMT.Quantifiers.Callbacks where
+
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic as Maybe
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Invariants
+import Logic.SMT.Core.Theory as Theory
+open import Logic.SMT.Core.Validity
+import Logic.SMT.Core.Workspace as Core
+open import Logic.SMT.EGraph.Basic
+import Logic.SMT.EGraph.Query as Query
+open import Logic.SMT.Quantifiers.Certificate
+open import Logic.SMT.Quantifiers.Conflict
+open import Logic.SMT.Quantifiers.Engine
+open import Logic.SMT.Quantifiers.Fact
+open import Logic.SMT.Quantifiers.Instances
+open import Logic.SMT.Quantifiers.Matching
+open import Logic.SMT.Quantifiers.Semantics
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Interning
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Checking.
+section Checking
+
+/// **The leaves of the quantifier solver's clauses**: the instances and
+/// the Skolem witnesses of facts.
+def quantifier_leaf : Certificate.leaf → prop where
+  quantifier_leaf g =
+    (∃k ts ws. g = Certificate.Instance k ts ws) ∨ ∃k ws. g = Certificate.Skolem k ws
+
+/// **The checker's test of the quantifier lemmas is stable**: a clause it
+/// accepts in a table it accepts in every acyclic extension, since the
+/// matrix of the fact stays a node of the extension and each validator
+/// accepts there the clauses it accepts in the table.
+lemma quantifier_test_stable:
+  fixes facts : list fact
+  shows stable_test (quantifier_test facts)
+proof -
+  have kept: quantifier_test facts t' c g = True
+      if extended: extends t t'
+     and ordered: acyclic t'
+     and accepted: quantifier_test facts t c g = True
+      for t t' c g
+  proof -
+    have inside: ∃q. nth facts k = Just q ∧ matrix q < size t ∧ matrix_in_table facts t' k = True
+        if tested: matrix_in_table facts t k = True
+        for k
+    proof (cases (nth facts k))
+      case Nothing
+      then show ?thesis
+        using tested
+        by (simp add: matrix_in_table.def)
+    next
+      case (Just q)
+      have below: matrix q < size t
+        using tested Just
+        by (simp add: matrix_in_table.def true_iff)
+      show ?thesis
+        using Just below extends_bound_test[OF extended below]
+        by (simp add: matrix_in_table.def)
+    qed
+    have instances: quantifier_test facts t' c (Certificate.Instance k ts ws) = True
+        if tested: quantifier_test facts t c (Certificate.Instance k ts ws) = True
+        for k ts ws
+    proof -
+      have table: matrix_in_table facts t k = True ∧
+          (case ws of
+             [] ⇒ validate_instance facts t c k ts
+           | _ # _ ⇒ validate_witnessed facts t c k ts ws) = True
+        using tested
+        by (simp add: quantifier_test.def true_iff)
+      obtain q where found: nth facts k = Just q
+                 and below: matrix q < size t
+                 and matrix_kept: matrix_in_table facts t' k = True
+        using inside table
+        by blast
+      show ?thesis
+      proof (cases ws)
+        case Nil
+        then show ?thesis
+          using table matrix_kept validate_instance_extends[OF extended ordered found below]
+          by (simp add: quantifier_test.def true_iff)
+      next
+        case (Cons w rest)
+        then show ?thesis
+          using table matrix_kept validate_witnessed_extends[OF extended ordered found below]
+          by (simp add: quantifier_test.def true_iff)
+      qed
+    qed
+    have skolems: quantifier_test facts t' c (Certificate.Skolem k ws) = True
+        if tested: quantifier_test facts t c (Certificate.Skolem k ws) = True
+        for k ws
+    proof -
+      have table: matrix_in_table facts t k = True ∧
+          (case ws of
+             [] ⇒ False
+           | _ # _ ⇒ validate_skolem facts t c k ws) = True
+        using tested
+        by (simp add: quantifier_test.def true_iff)
+      obtain q where found: nth facts k = Just q
+                 and below: matrix q < size t
+                 and matrix_kept: matrix_in_table facts t' k = True
+        using inside table
+        by blast
+      show ?thesis
+        using table matrix_kept validate_skolem_extends[OF extended ordered found below]
+        by (cases ws) (auto simp: quantifier_test.def true_iff)
+    qed
+    show ?thesis
+      using accepted instances skolems
+      by (cases g) (auto simp: quantifier_test.def)
+  qed
+  show ?thesis
+    using kept
+    by (simp add: stable_test.def)
+qed
+
+/// Sending a lemma of the quantifier solver through the checker's test is
+/// a checked step.
+lemma send_lemma_step:
+  assumes leaf: quantifier_leaf g
+    shows checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws (send_lemma facts ws cs g)
+using submit_checked_step[OF leaf]
+by (simp add: send_lemma.def)
+
+/// Instances.
+section Instances
+
+/// Taking fresh constants is a solver step that submits no clause.
+lemma fresh_constants_step:
+  fixes ws : Core.workspace
+    and ss : list sort
+  shows solver_step K ws (fst (fresh_constants ws ss))
+proof (induct ss arbitrary: ws)
+  case Nil
+  show ?case
+    by (simp add: solver_step_refl)
+next
+  case (Cons s rest w)
+  obtain w1 c where fresh: Core.new_constant w s = (w1, c)
+    by (cases (Core.new_constant w s)) auto
+  obtain w2 cs where later: fresh_constants w1 rest = (w2, cs)
+    by (cases (fresh_constants w1 rest)) auto
+  have solver_step K w1 w2
+    using Cons.IH[of w1] later
+    by simp
+  then show ?case
+    using solver_step_trans[OF new_constant_solver_step[OF fresh]] fresh later
+    by (simp add: let_in.def)
+qed
+
+/// Sending the clause of an instantiation is a checked step: it takes
+/// fresh constants for the witness variables of the fact, replaces the
+/// table by the one holding the instantiated matrix, which extends it,
+/// interns the atom of the fact and takes their literals, and sends the
+/// clause through the checker's test.
+lemma emit_step:
+  fixes facts : list fact
+    and ws : Core.workspace
+    and i : instantiation
+  shows checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws (emit facts ws i)
+proof (cases i)
+  case (Instantiation k ts n)
+  show ?thesis
+  proof (cases (nth facts k))
+    case Nothing
+    then show ?thesis
+      using Instantiation checked_step_refl[of (λg. ⊥) quantifier_leaf (quantifier_test facts) ws]
+      by simp
+  next
+    case (Just q)
+    obtain w1 cs where fresh: fresh_constants ws (witness_sorts q) = (w1, cs)
+      by (cases (fresh_constants ws (witness_sorts q))) auto
+    have taken: solver_step (λg. ⊥) ws w1
+      using fresh_constants_step[of ws (witness_sorts q)] fresh
+      by simp
+    have submitted: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws
+        (send_lemma facts w4 [l; l'] (Certificate.Instance k ts cs))
+        if instantiated: instantiate (Core.terms w1) q (ts ++ cs) = Just (t, b)
+       and interned: Core.intern_node (Core.with_terms t w1) (Node (Quantifier k) [] Boolean) =
+         (w2, x)
+       and negated: Core.literal w2 x False = (w3, l)
+       and asserted: Core.literal w3 b True = (w4, l')
+        for t b w2 x w3 l w4 l'
+    proof -
+      have grown: indexed (Core.terms w1) ⇒ extends (Core.terms w1) t
+        using instantiate_extends instantiated
+        by blast
+      have sound: indexed (Core.terms w1) ⇒ indexed t
+        using instantiate_indexed instantiated
+        by blast
+      have atom: internable (Node (Quantifier k) [] Boolean)
+        by (simp add: internable.def)
+      have prepared: solver_step (λg. ⊥) ws w4
+        by (rule solver_step_trans[OF taken
+          solver_step_trans[OF with_terms_solver_step[OF grown sound]
+            solver_step_trans[OF intern_node_solver_step[OF atom interned]
+              solver_step_trans[OF literal_solver_step[OF negated] literal_solver_step[OF asserted]]]]])
+      have leaf: quantifier_leaf (Certificate.Instance k ts cs)
+        by (auto simp: quantifier_leaf.def)
+      show ?thesis
+        by (rule checked_step_trans[OF solver_checked_step[OF prepared] send_lemma_step[OF leaf]])
+    qed
+    show ?thesis
+    proof (cases (instantiate (Core.terms w1) q (ts ++ cs)))
+      case Nothing
+      then show ?thesis
+        using Instantiation ‹nth facts k = Just q› fresh
+          checked_step_refl[of (λg. ⊥) quantifier_leaf (quantifier_test facts) ws]
+        by (simp add: let_in.def)
+    next
+      case (Just p)
+      obtain t b where split: p = (t, b)
+        by (cases p) auto
+      show ?thesis
+        using Instantiation ‹nth facts k = Just q› fresh Just split submitted
+        by (auto simp: let_in.def)
+    qed
+  qed
+qed
+
+/// Offering an instantiation found by matching is a checked step: it
+/// sends the clause of the instantiation when the table emits it.
+lemma offer_found_step:
+    fixes facts : list fact
+      and budget bound highest highest' : ℕ
+      and g : egraph
+      and recorded recorded' : instance_table
+      and ws ws' : Core.workspace
+      and i : instantiation
+  assumes result: offer_found facts budget bound g (recorded, ws, highest) i =
+      (recorded', ws', highest')
+    shows checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws ws'
+proof (cases i)
+  case (Instantiation k ts n)
+  obtain r v where offered: offer recorded budget bound i (List.map (Query.find g) ts) = (r, v)
+    by (cases (offer recorded budget bound i (List.map (Query.find g) ts))) auto
+  show ?thesis
+    using Instantiation offered result emit_step[of facts ws i]
+      checked_step_refl[of (λg. ⊥) quantifier_leaf (quantifier_test facts) ws]
+    by (cases (v == Emitted)) (simp add: let_in.def del: emit.simps)
+qed
+
+/// Offering each instantiation of a list is a checked step.
+lemma offer_all_step:
+    fixes facts : list fact
+      and budget bound highest highest' : ℕ
+      and g : egraph
+      and recorded recorded' : instance_table
+      and ws ws' : Core.workspace
+      and found : list instantiation
+  assumes result: foldl (offer_found facts budget bound g) (recorded, ws, highest) found =
+      (recorded', ws', highest')
+    shows checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws ws'
+using result
+proof (induct found arbitrary: recorded ws highest)
+  case (Nil r w h)
+  then show ?case
+    by (simp add: checked_step_refl)
+next
+  case (Cons i rest r w h)
+  obtain r1 w1 h1 where first: offer_found facts budget bound g (r, w, h) i = (r1, w1, h1)
+    by (cases (offer_found facts budget bound g (r, w, h) i)) auto
+  have rested:
+      foldl (offer_found facts budget bound g) (r1, w1, h1) rest = (recorded', ws', highest')
+    using Cons.prems first
+    by simp
+  have later: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) w1 ws'
+    using Cons.IH rested
+    by blast
+  show ?case
+    by (rule checked_step_trans[OF offer_found_step[OF first] later])
+qed
+
+/// Skolem witnesses.
+section Skolem witnesses
+
+/// Sending the Skolem clause of a fact is a checked step: it takes fresh
+/// constants, replaces the table by the one holding the matrix at them,
+/// which extends it, interns the atom of the fact and takes their literals,
+/// and sends the clause through the checker's test.
+lemma emit_skolem_step:
+  fixes facts : list fact
+    and ws : Core.workspace
+    and k : ℕ
+  shows checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws (emit_skolem facts ws k)
+proof (cases (nth facts k))
+  case Nothing
+  then show ?thesis
+    by (simp add: checked_step_refl)
+next
+  case (Just q)
+  obtain w1 witnesses where fresh: fresh_constants ws (sorts q) = (w1, witnesses)
+    by (cases (fresh_constants ws (sorts q))) auto
+  have taken: solver_step (λg. ⊥) ws w1
+    using fresh_constants_step[of ws (sorts q)] fresh
+    by simp
+  have submitted: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws
+      (send_lemma facts w4 [l; l'] (Certificate.Skolem k witnesses))
+      if instantiated: instantiate (Core.terms w1) q witnesses = Just (t, b)
+     and interned: Core.intern_node (Core.with_terms t w1) (Node (Quantifier k) [] Boolean) =
+       (w2, x)
+     and held: Core.literal w2 x True = (w3, l)
+     and refuted: Core.literal w3 b False = (w4, l')
+      for t b w2 x w3 l w4 l'
+  proof -
+    have grown: indexed (Core.terms w1) ⇒ extends (Core.terms w1) t
+      using instantiate_extends instantiated
+      by blast
+    have sound: indexed (Core.terms w1) ⇒ indexed t
+      using instantiate_indexed instantiated
+      by blast
+    have atom: internable (Node (Quantifier k) [] Boolean)
+      by (simp add: internable.def)
+    have prepared: solver_step (λg. ⊥) ws w4
+      by (rule solver_step_trans[OF taken
+        solver_step_trans[OF with_terms_solver_step[OF grown sound]
+          solver_step_trans[OF intern_node_solver_step[OF atom interned]
+            solver_step_trans[OF literal_solver_step[OF held] literal_solver_step[OF refuted]]]]])
+    have leaf: quantifier_leaf (Certificate.Skolem k witnesses)
+      by (auto simp: quantifier_leaf.def)
+    show ?thesis
+      by (rule checked_step_trans[OF solver_checked_step[OF prepared] send_lemma_step[OF leaf]])
+  qed
+  show ?thesis
+  proof (cases (instantiate (Core.terms w1) q witnesses))
+    case Nothing
+    then show ?thesis
+      using Just fresh checked_step_refl[of (λg. ⊥) quantifier_leaf (quantifier_test facts) ws]
+      by (simp add: let_in.def)
+  next
+    case (Just p)
+    obtain t b where split: p = (t, b)
+      by (cases p) auto
+    show ?thesis
+      using ‹nth facts k = Just q› fresh Just split submitted
+      by (auto simp: let_in.def)
+  qed
+qed
+
+/// The final check.
+section Final check
+
+/// **An instantiation round is a checked step**: it sends the clauses of
+/// the instantiations it emits, or admits that it cannot conclude, and
+/// moves the generation of the next nodes.
+theorem instantiation_round_step:
+  fixes facts : list fact
+    and state : quantifier_state
+    and g : egraph
+    and ws : Core.workspace
+  shows checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws
+      (snd (instantiation_round facts state g ws))
+proof (cases state)
+  case (QuantifierState count forest table cap limit skolemised)
+  let ?found = match_all forest g (Core.terms ws) ++ match_rewritten forest g (Core.terms ws)
+  let ?candidates = (case conflicting facts g (Core.terms ws) ?found of
+      [] ⇒ ?found
+    | conflicts ⇒ conflicts)
+  obtain r w1 h where offering:
+      foldl (offer_found facts cap limit g) (table, ws, Zero) ?candidates = (r, w1, h)
+    by (cases (foldl (offer_found facts cap limit g) (table, ws, Zero) ?candidates)) auto
+  have first: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws w1
+    by (rule offer_all_step[OF offering])
+  obtain r' ready where releasing: release r cap (least_deferred r limit) = (r', ready)
+    by (cases (release r cap (least_deferred r limit))) auto
+  have step: ∀w i. checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) w (emit facts w i)
+    using emit_step
+    by blast
+  have moved: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) w (Core.with_generation n w) for w n
+    by (rule solver_checked_step[OF with_generation_solver_step])
+  have generated: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws (Core.with_generation n w1)
+      for n
+    by (rule checked_step_trans[OF first moved])
+  have sent: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) w1 (foldl (emit facts) w1 ready)
+    by (rule foldl_checked_step[OF step])
+  have emitted: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws
+      (Core.with_generation n (foldl (emit facts) w1 ready))
+      for n
+    by (rule checked_step_trans[OF checked_step_trans[OF first sent] moved])
+  have given_up: solver_step (λg. ⊥) w1 (Core.submit w1 Core.Inconclusive)
+    by (rule submit_solver_step) simp
+  have inconclusive: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws
+      (if b then w1 else Core.submit w1 Core.Inconclusive)
+      for b
+    using first checked_step_trans[OF first solver_checked_step[OF given_up]]
+    by (cases b) simp
+  have released:
+      checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws (snd (case ready of [] ⇒ A | _ ⇒ B))
+      if empty: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws (snd A)
+     and other: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws (snd B)
+      for A B
+    using empty other
+    by (cases ready) simp
+  show ?thesis
+    using QuantifierState offering releasing generated emitted inconclusive released
+    by (cases (Zero <? h)) (simp add: let_in.def)
+qed
+
+/// **The final check is a checked step**: it sends the Skolem clauses that
+/// are due, or makes an instantiation round.
+theorem check_round_step:
+  fixes facts : list fact
+    and state : quantifier_state
+    and g : egraph
+    and ws : Core.workspace
+  shows checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws (snd (check_round facts state g ws))
+proof (cases state)
+  case (QuantifierState count forest table cap limit skolemised)
+  show ?thesis
+  proof (cases (skolem_due facts skolemised g (Core.terms ws)))
+    case Nil
+    have round: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws
+        (snd (instantiation_round facts (QuantifierState count forest table cap limit skolemised) g ws))
+      by (rule instantiation_round_step)
+    show ?thesis
+      using QuantifierState Nil round
+      by (simp del: instantiation_round.simps)
+  next
+    case (Cons k rest)
+    have step: ∀w j. checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) w (emit_skolem facts w j)
+      using emit_skolem_step
+      by blast
+    have skolems: checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts) ws
+        (foldl (emit_skolem facts) ws (k # rest))
+      by (rule foldl_checked_step[OF step])
+    show ?thesis
+      using QuantifierState Cons skolems
+      by (simp del: emit_skolem.simps)
+  qed
+qed
+
+/// The solver.
+section Solver
+
+/// **The callbacks of the quantifier solver make checked steps for its
+/// leaves and the checker's test**: its final check is a checked step, and
+/// every other callback returns the workspace it was given.
+theorem quantifier_solver_steps:
+  shows keeps_workspace (checked_step (λg. ⊥) quantifier_leaf (quantifier_test facts)) (quantifier_solver facts)
+by (simp add: keeps_workspace.def quantifier_solver.def check_round_step checked_step_refl)
+
+/// **The callbacks of the quantifier solver extend the atoms of every
+/// workspace.**
+theorem quantifier_solver_keeps_atoms:
+  shows keeps_workspace extends_atoms (quantifier_solver facts)
+by (rule checked_steps_keep_atoms[OF quantifier_solver_steps])
+
+/// **The callbacks of the quantifier solver keep workspaces valid** for a
+/// monotone property of requests that accepts its leaves: they make checked
+/// steps for them, and the solver gives no explanations.
+theorem quantifier_solver_keeps_valid:
+  assumes monotone: monotone_requests Q
+      and others: accepts quantifier_leaf Q
+    shows keeps_valid Q (quantifier_solver facts)
+by (rule checked_steps_keep_valid[OF monotone others accepts_none[OF others] quantifier_solver_steps])
+  (simp add: quantifier_solver.def)
+
+/// **The callbacks of the quantifier solver keep workspaces valid for the
+/// requests that the checker's test of the quantifier lemmas checks** under
+/// its cited facts: they make checked steps for that test, which is stable
+/// ([`quantifier_test_stable`]), and the solver gives no explanations. So
+/// every quantifier lemma that the solver sends reads as a clause that the
+/// test accepts in every acyclic extension of the workspace's table.
+theorem quantifier_solver_keeps_checked:
+  shows keeps_valid (checked_request quantifier_leaf (quantifier_test facts)) (quantifier_solver facts)
+by (rule checked_steps_keep_checked[OF quantifier_test_stable accepts_none[OF checked_request_others]
+  quantifier_solver_steps])
+  (simp add: quantifier_solver.def)

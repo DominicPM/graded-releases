@@ -1,0 +1,404 @@
+/// Gate congruence: the equivalent outputs of gates of one kind over
+/// equivalent inputs.
+///
+/// Two and gates `x ↔ a₁ ∧ … ∧ aₙ` and `y ↔ b₁ ∧ … ∧ bₙ` whose inputs are
+/// pairwise equivalent have equivalent outputs: `x ↔ y` holds in every model
+/// of their clauses. An and gate of `¬x` is an or gate of `x`, so or gates
+/// are found too. The and gates of a pass are collected and closed together
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Closure`]):
+/// each equivalence found makes further gates congruent, and the closure
+/// finds them in the same pass, deriving each equivalence as two binary
+/// clauses by reverse unit propagation, with hints citing the clauses of the
+/// gates and of the equivalences found before ([`derive_links`]).
+///
+/// Two if-then-else gates `y ↔ (c ? h : k)` and `x ↔ (c ? h : k)` over the
+/// same inputs are congruent too, but their equivalence needs a case split
+/// on the condition ([`equate_ite`]): `¬y ∨ x ∨ ¬c` follows from the clauses
+/// `¬y ∨ ¬c ∨ h` and `x ∨ ¬c ∨ ¬h`, `¬y ∨ x ∨ c` from `¬y ∨ c ∨ k` and
+/// `x ∨ c ∨ ¬k`, and `¬y ∨ x` from these two, which are then deleted
+/// ([`derive_by_cases`]). A gate is normalised before comparison
+/// ([`normal_ite`]): its condition and then literal are made positive, by
+/// exchanging the branches or complementing the output and both branches,
+/// and an exclusive or `c ⊕ k`, the gate `(c ? ¬k : k)`, takes the input
+/// of the lesser variable as its condition. If-then-else gates are compared
+/// on their inputs as found, in the [table][`gate_table`] of the pass.
+///
+/// The binary clauses join the irredundant clauses, and equivalent-literal
+/// substitution ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic`]),
+/// which follows the pass in an inprocessing round, replaces each class of
+/// equivalent literals by one of them. This is the gate congruence closure
+/// of CaDiCaL (Biere, Fazekas, Fleury and Froleyks, *Clausal congruence
+/// closure*, 2024) for and gates, with if-then-else gates and exclusive ors
+/// of two inputs compared once.
+///
+/// A pass ([`congruent_gates`]) builds the occurrence lists of the
+/// irredundant clauses
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Occurrence`]) and looks
+/// for an and gate of each literal of every open active variable and for an
+/// if-then-else gate of the variable, as bounded variable elimination does
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Gates`]). An and gate
+/// of one input is an equivalence, which substitution finds without it, so
+/// only and gates of at least two inputs count, and only their clauses of
+/// at least three literals are tried as base clauses. The search for gates
+/// stops when the clauses read reach the pass's budget, which also bounds
+/// the equations the closure merges, and the search for if-then-else gates,
+/// which pairs the ternary clauses of a literal, stops once they reach a
+/// budget of its own. Every derived clause is in the LRAT
+/// proof, and since the clauses added follow from the others, no model
+/// reconstruction is needed for them.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+open import Data.List.Sort.By
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Pool.Basic as Pool
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Closure as Closure
+import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Basic as Eliminate
+import Logic.Propositional.SAT.CDCL.Inprocess.Gates as Gates
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic as Simplify
+import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic as Substitute
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// The table of the if-then-else gates found in a pass.
+section Tables
+
+/// The if-then-else gates found in a pass, numbered in the order found.
+structure gate_table = GateTable
+  /// The output literal of each gate.
+  outputs : Vector.vector ℕ,
+  /// The key of each gate, which congruent gates share.
+  keys : Pool.pool ℕ,
+  /// The identifiers of the clauses of each gate from which its
+  /// equivalences are derived.
+  justifications : Pool.pool ℕ,
+  /// For each literal, the gates whose key begins with it.
+  buckets : Pool.pool ℕ
+
+/// The table without gates, for the literals of `n` variables.
+def empty_gates : ℕ → gate_table where
+  empty_gates n =
+    GateTable Vector.empty (Pool.make_pool 0) (Pool.make_pool 0) (Pool.make_pool (n + n))
+
+/// Push the entries onto vector `v` of a pool, in order.
+fun push_entries : list ℕ → Pool.pool ℕ → ℕ → Pool.pool ℕ where
+  push_entries [] p _ = p |
+  push_entries (x # rest) p v = push_entries rest (Pool.push_to p v x) v
+
+/// Whether vector `g` of a pool holds exactly the entries, from position
+/// `k` on.
+fun same_from : list ℕ → Pool.pool ℕ → ℕ → ℕ → bool where
+  same_from [] p g k = (Pool.size_of p g == k) |
+  same_from (u # rest) p g k =
+    (case Pool.get_at p g k of
+       Nothing ⇒ False
+     | Just w ⇒ w == u && same_from rest p g (Suc k))
+
+/// The first of the gates whose key, kept in `p`, is `key`.
+fun find_congruent : list ℕ → Pool.pool ℕ → list ℕ → maybe ℕ where
+  find_congruent [] _ _ = Nothing |
+  find_congruent (g # rest) p key =
+    if same_from key p g 0 then Just g else find_congruent rest p key
+
+/// The gate of the table with the key `key`, if any.
+def lookup_gate : gate_table → list ℕ → maybe ℕ where
+  lookup_gate t key =
+    (case key of
+       [] ⇒ Nothing
+     | first # _ ⇒ find_congruent (Pool.entries_of (buckets t) first) (keys t) key)
+
+/// Enter the gate with output `y`, the key `key` and the justifying clauses
+/// with identifiers `justification` into the table.
+def enter_gate : gate_table → ℕ → list ℕ → list ℕ → gate_table where
+  enter_gate t y key justification =
+    let g = Pool.count (keys t) in
+    let first = default 0 (head key) in
+    GateTable (Vector.push (outputs t) y) (push_entries key (Pool.add_vector (keys t)) g)
+      (push_entries justification (Pool.add_vector (justifications t)) g)
+      (Pool.push_to (buckets t) first g)
+
+/// Deriving equivalences.
+section Derivations
+
+/// Log the clause with the literal codes `literals`, derived by reverse
+/// unit propagation with the hints `hints`, and add it to the arena as an
+/// irredundant clause.
+def derive_binary : solver τ γ → list ℕ → list ℕ → solver τ γ where
+  derive_binary s literals hints =
+    let i = next_id s in
+    let s1 = with_next_id (Suc i) (with_log (Proof.add_derived (log s) i literals hints) s) in
+    let (a, _) = Arena.allocate (arena s1) i False 0 literals in
+    with_arena a s1
+
+/// Derive the clause with the literal codes `literals` by cases on the
+/// literal `c`: `literals ∨ ¬c` from the clauses with identifiers `i` and
+/// `j`, `literals ∨ c` from those with `k` and `m`, and the clause from
+/// these two, which are then deleted. The clause is added to the arena as
+/// an irredundant clause.
+def derive_by_cases : solver τ γ → list ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → solver τ γ where
+  derive_by_cases s literals c i j k m =
+    let first = next_id s in
+    let second = Suc first in
+    let third = Suc second in
+    let lg1 = Proof.add_derived (log s) first (literals ++ [complement c]) [i; j] in
+    let lg2 = Proof.add_derived lg1 second (literals ++ [c]) [k; m] in
+    let lg3 = Proof.add_deletion (Proof.add_derived lg2 third literals [first; second])
+      [first; second] in
+    let s1 = with_next_id (Suc third) (with_log lg3 s) in
+    let (a, _) = Arena.allocate (arena s1) third False 0 literals in
+    with_arena a s1
+
+/// Derive each clause of the two literals `p` and `q`, given with its
+/// hints, when they are codes of distinct variables among the `n`, and
+/// leave out any other. The result is the engine and the number of clauses
+/// derived, added to `found`.
+fun derive_links : solver τ γ → ℕ → list ((ℕ × ℕ) × list ℕ) → ℕ → solver τ γ × ℕ where
+  derive_links s n [] found = (s, found) |
+  derive_links s n (((p, q), hints) # rest) found =
+    if notb (variable p == variable q) && p <? n + n && q <? n + n
+    then derive_links (derive_binary s [p; q] hints) n rest (Suc found)
+    else derive_links s n rest found
+
+/// Equate the output `y` of if-then-else gate `g` of the table with the
+/// output `x` of a congruent if-then-else gate with the condition `c`,
+/// whose justifying clauses have the identifiers `justification`: those of
+/// `¬x ∨ ¬c ∨ h`, `¬x ∨ c ∨ k`, `x ∨ ¬c ∨ ¬h` and `x ∨ c ∨ ¬k`, in this
+/// order, as are those of `g`. Each direction is derived by cases on `c`.
+/// Outputs over one variable are left alone.
+def equate_ite : solver τ γ → gate_table → ℕ → ℕ → ℕ → list ℕ → solver τ γ where
+  equate_ite s t g x c justification =
+    let y = default 0 (Vector.get (outputs t) g) in
+    let held = Pool.entries_of (justifications t) g in
+    if variable y == variable x then s
+    else
+      (case held of
+         [a1; b1; c1; d1] ⇒
+           (case justification of
+              [a2; b2; c2; d2] ⇒
+                (let s1 = derive_by_cases s [complement y; x] c a1 c2 b1 d2 in
+                 derive_by_cases s1 [y; complement x] c a2 c1 b2 d1)
+            | _ ⇒ s)
+       | _ ⇒ s)
+
+/// And gates.
+section And gates
+
+/// The references of the clauses of at least three literals.
+fun wide_clauses : list ℕ → Arena.arena → list ℕ where
+  wide_clauses [] _ = [] |
+  wide_clauses (r # rest) a =
+    if 3 ≤? Arena.size a r then r # wide_clauses rest a else wide_clauses rest a
+
+/// The inputs of the and gate of `l` whose base clause is at `r`: the
+/// complements of its other literals, in increasing order.
+def gate_inputs : Arena.arena → ℕ → ℕ → list ℕ where
+  gate_inputs a l r =
+    sort_by (λu w. u ≤? w) [complement k | k ← Arena.literals a r, notb (k == l)]
+
+/// Record, under the code of its other literal, the identifier of each of
+/// the binary clauses at the references, all of which contain `m`.
+fun note_binaries : list ℕ → Arena.arena → ℕ → Array.array ℕ → Array.array ℕ where
+  note_binaries [] _ _ noted = noted |
+  note_binaries (r # rest) a m noted =
+    note_binaries rest a m (Array.set noted (Gates.other_literal a m r) (Arena.identifier a r))
+
+/// The identifiers recorded under the inputs, in order.
+fun hints_of : list ℕ → Array.array ℕ → list ℕ where
+  hints_of [] _ = [] |
+  hints_of (u # rest) noted = default 0 (Array.get noted u) # hints_of rest noted
+
+/// Look for an and gate of `l` of at least two inputs among the clauses of
+/// the arena `a`, and add it to the and gates of the pass. The result is the
+/// marks, the identifiers recorded, the gates and the number of clauses
+/// read.
+def visit_and : Arena.arena → Occurrence.occurrences → Stamp.stamps → Array.array ℕ →
+    Closure.gates → ℕ → Stamp.stamps × Array.array ℕ × Closure.gates × ℕ where
+  visit_and a lists marks noted gs l =
+    (let positives = wide_clauses (Eliminate.clauses_of a lists l) a in
+     let negatives = Eliminate.clauses_of a lists (complement l) in
+     let read = length positives + length negatives in
+     let (marks1, found) = Gates.gate_of a marks l positives negatives in
+     case found of
+       Nothing ⇒ (marks1, noted, gs, read)
+     | Just (gate_positives, _, gate_negatives, _) ⇒
+         (case gate_positives of
+            [] ⇒ (marks1, noted, gs, read)
+          | base # _ ⇒
+              let ins = gate_inputs a l base in
+              let noted1 = note_binaries gate_negatives a (complement l) noted in
+              let justification = Arena.identifier a base # hints_of ins noted1 in
+              (marks1, noted1, Closure.add_gate gs l ins justification, read)))
+
+/// If-then-else gates.
+section If-then-else gates
+
+/// The condition, then and else literals `(c, h, k)` of the if-then-else
+/// gate of `l` whose clauses with `¬l` are at `n1` and `n2`, as
+/// [`Gates.ite_gate`][`Logic.Propositional.SAT.CDCL.Inprocess.Gates.ite_gate`]
+/// finds them: `n1` is `¬l ∨ c ∨ k` and `n2` is `¬l ∨ ¬c ∨ h`, so that
+/// `l ↔ (c ? h : k)`.
+def ite_parts : Arena.arena → ℕ → ℕ → ℕ → ℕ × ℕ × ℕ where
+  ite_parts a l n1 n2 =
+    let (p, q) = Gates.other_two a (complement l) n1 in
+    let (p2, q2) = Gates.other_two a (complement l) n2 in
+    if p2 == complement p then (p, q2, q)
+    else if q2 == complement p then (p, p2, q)
+    else if p2 == complement q then (q, q2, p)
+    else (q, p2, p)
+
+/// The normal form `(o, c, h, k)` of the gate `l ↔ (c ? h : k)`: an
+/// exclusive or `(c ? ¬k : k)` takes the input of the lesser variable as its
+/// condition, a negative condition exchanges the branches, and a negative
+/// then literal complements the output and both branches.
+def normal_ite : ℕ → ℕ → ℕ → ℕ → ℕ × ℕ × ℕ × ℕ where
+  normal_ite l c h k =
+    let (c1, h1, k1) =
+      (if h == complement k && variable k <? variable c then (k, complement c, c)
+       else (c, h, k)) in
+    let (c2, h2, k2) = (if is_negative c1 then (complement c1, k1, h1) else (c1, h1, k1)) in
+    if is_negative h2 then (complement l, c2, complement h2, complement k2)
+    else (l, c2, h2, k2)
+
+/// Whether the clause at `r` contains the literals `m` and `w`.
+def contains_both : Arena.arena → ℕ → ℕ → ℕ → bool where
+  contains_both a r m w =
+    let literals = Arena.literals a r in
+    anyb (· == m) literals && anyb (· == w) literals
+
+/// The identifier of the first of the clauses at the references that
+/// contains the literals `m` and `w`.
+fun clause_with : list ℕ → Arena.arena → ℕ → ℕ → ℕ where
+  clause_with [] _ _ _ = 0 |
+  clause_with (r # rest) a m w =
+    if contains_both a r m w then Arena.identifier a r else clause_with rest a m w
+
+/// The output and condition of a gate must use different variables,
+/// neither of which occurs in a branch. A tautological clause can
+/// otherwise make the output appear to be its own input. The branches
+/// may use opposite literals of one variable, as in exclusive or.
+def proper_ite : ℕ → ℕ → ℕ → ℕ → bool where
+  proper_ite o c h k =
+    notb (variable o == variable c) && notb (variable o == variable h) &&
+      notb (variable o == variable k) && notb (variable c == variable h) &&
+      notb (variable c == variable k) && notb (h == k)
+
+/// Look for an if-then-else gate of `l` with distinct branches and
+/// compare it with the table of if-then-else gates. A congruent gate gives
+/// an equivalence, and otherwise the gate enters the table. The result is
+/// the engine, the table, the number of clauses read and the number of
+/// equivalences found.
+def visit_ite : solver τ γ → Occurrence.occurrences → gate_table → ℕ →
+    solver τ γ × gate_table × ℕ × ℕ where
+  visit_ite s lists t l =
+    (let a = arena s in
+     let positives = Eliminate.clauses_of a lists l in
+     let negatives = Eliminate.clauses_of a lists (complement l) in
+     let read = length positives + length negatives in
+     case Gates.ite_gate a l positives negatives of
+       Nothing ⇒ (s, t, read, 0)
+     | Just (gate_positives, _, gate_negatives, _) ⇒
+         (case gate_negatives of
+            n1 # n2 # _ ⇒
+              (let (c0, h0, k0) = ite_parts a l n1 n2 in
+               let (o, c, h, k) = normal_ite l c0 h0 k0 in
+               if notb (proper_ite o c h k) then (s, t, read, 0)
+               else
+                 let clauses = gate_positives ++ gate_negatives in
+                 let justification =
+                   [clause_with clauses a (complement o) (complement c);
+                    clause_with clauses a (complement o) c;
+                    clause_with clauses a o (complement c); clause_with clauses a o c] in
+                 case lookup_gate t [c; h; k] of
+                   Just g ⇒
+                     (let s1 = equate_ite s t g o c justification in
+                      (s1, t, read, 1))
+                 | Nothing ⇒ (s, enter_gate t o [c; h; k] justification, read, 0))
+          | _ ⇒ (s, t, read, 0)))
+
+/// Rounds.
+section Rounds
+
+/// Look for the if-then-else gate of `l` as [`visit_ite`] does while the
+/// clauses read so far, `work`, are fewer than `limit`, and otherwise leave
+/// the engine and the table as they are, reading nothing.
+def visit_ite_within : ℕ → ℕ → solver τ γ → Occurrence.occurrences → gate_table → ℕ →
+    solver τ γ × gate_table × ℕ × ℕ where
+  visit_ite_within limit work s lists t l =
+    if limit ≤? work then (s, t, 0, 0) else visit_ite s lists t l
+
+/// Visit the and gates of both literals and the if-then-else gate of each
+/// open active variable among the `k` from `v` on, until the clauses read
+/// reach `limit`, looking for if-then-else gates only until they reach
+/// `ite_limit`: the and gates are collected, and the if-then-else gates
+/// compared. The result is the engine, the and gates and the number of
+/// equivalences of if-then-else gates found, added to `found`.
+fun congruence_from : ℕ → solver τ γ → Occurrence.occurrences → Stamp.stamps →
+    Array.array ℕ → Closure.gates → gate_table → ℕ → ℕ → ℕ → ℕ → ℕ →
+    solver τ γ × Closure.gates × ℕ where
+  congruence_from Zero s _ _ _ ands _ _ _ _ _ found = (s, ands, found) |
+  congruence_from (Suc k) s lists marks noted ands ites v work limit ite_limit found =
+    if limit ≤? work then (s, ands, found)
+    else if notb (is_active s v && value s (positive v) == Unassigned) then
+      congruence_from k s lists marks noted ands ites (Suc v) work limit ite_limit found
+    else
+      let (marks1, noted1, ands1, read1) =
+        visit_and (arena s) lists marks noted ands (positive v) in
+      let (marks2, noted2, ands2, read2) =
+        visit_and (arena s) lists marks1 noted1 ands1 (negative v) in
+      let (s1, ites1, read3, found3) =
+        visit_ite_within ite_limit work s lists ites (positive v) in
+      congruence_from k s1 lists marks2 noted2 ands2 ites1 (Suc v)
+        (work + read1 + read2 + read3) limit ite_limit (found + found3)
+
+/// A budget for a complete pass over the clauses of the engine `s`: a pass
+/// reads the clauses of each literal at most three times, and the arena
+/// holds every literal of every clause.
+def complete_effort : solver τ γ → ℕ where
+  complete_effort s = Suc (3 ⋅ Arena.limit (arena s))
+
+/// Add the equivalences of the outputs of congruent gates, reading about
+/// `effort` clauses and merging at most as many equations in the closure of
+/// the and gates, and looking for if-then-else gates until about
+/// `ite_effort` clauses are read. The result is the engine, with its watch
+/// lists rebuilt, and the number of equivalences of if-then-else gates
+/// found and clauses of the closure derived. Nothing changes without a
+/// budget, or unless the engine is consistent, at the root level, at the
+/// propagation fixpoint, and every root-level literal has its unit clause
+/// in the log, theory literals included.
+def congruent_gates : solver τ γ → ℕ → ℕ → solver τ γ × ℕ where
+  congruent_gates s effort ite_effort =
+    let ready =
+      notb (effort == 0) && notb (inconsistent s) && level s == 0 &&
+        propagated s == assigned s && fixed s == assigned s &&
+        Substitute.explained_from (assigned s) s 0 in
+    if notb ready then (s, 0)
+    else
+      let s0 = Simplify.simplify s in
+      let n = variables s0 in
+      let lists = Occurrence.build (arena s0) n in
+      let marks = Stamp.make_stamps (n + n) in
+      let noted = Array.make (n + n) 0 in
+      let (s1, ands, found) =
+        congruence_from n s0 lists marks noted (Closure.no_gates n) (empty_gates n) 0 0 effort
+          ite_effort 0 in
+      let derivations = Closure.gate_equivalences effort n (next_id s1) ands in
+      let (s2, derived) = derive_links s1 n derivations found in
+      if derived == 0 then (s2, 0)
+      else
+        let w = Watch.rebuild n (arena s2) in
+        (with_watches w s2, derived)

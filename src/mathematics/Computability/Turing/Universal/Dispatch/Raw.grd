@@ -1,0 +1,373 @@
+/// Stored raw row frames and the native path back to the retained query.
+theory Computability.Turing.Universal.Dispatch.Raw where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Subtraction
+import Computability.Turing.Control.Tagged as Tagged
+open import Computability.Turing.Machine as Machine
+open import Computability.Turing.Tape.Basic as Tape
+import Computability.Turing.Time as Time
+open import Computability.Turing.Universal.Dispatch.Basic
+open import Computability.Turing.Universal.Dispatch.Bridge
+open import Computability.Turing.Universal.Dispatch.Capacity
+open import Computability.Turing.Universal.Dispatch.Comparison
+open import Computability.Turing.Universal.Dispatch.Frame
+open import Computability.Turing.Universal.Dispatch.Preparation
+open import Computability.Turing.Universal.Dispatch.Resume
+open import Computability.Turing.Universal.Dispatch.Scan
+open import Computability.Turing.Universal.Dispatch.Workspace
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+import Data.Codec.Unary as Unary
+open import Data.List.Basic as Lists
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+import Data.Maybe.Equality
+import Data.Nat.Equality
+open import Data.Product.Basic
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+
+/// Raw payload cells retain their encoded bits on the dispatch track.
+def raw_payload : instruction ℕ ℕ → list workspace_cell where
+  raw_payload action = [((Nothing, cell), 0) | cell ← payload_cells action]
+
+/// An unprepared row reserves a fixed width for its candidate key before
+/// the private key separator and the original encoded payload.
+fun raw_row : ℕ → ((ℕ × ℕ) × instruction ℕ ℕ) → list workspace_cell where
+  raw_row width (candidate, action) =
+    vacant_columns candidate (width - length (key_word candidate)) ++ row_boundary # raw_payload action
+
+/// Stored rows use the width supplied for the actual candidate key.
+def raw_rows_at : ((ℕ × ℕ) → ℕ) → list ((ℕ × ℕ) × instruction ℕ ℕ) → list workspace_cell where
+  raw_rows_at widths entries = concat [raw_row (widths (fst entry)) entry | entry ← entries]
+
+/// A uniform reserve is a constant instance of the candidate-indexed layout.
+def raw_rows : ℕ → list ((ℕ × ℕ) × instruction ℕ ℕ) → list workspace_cell where
+  raw_rows width entries = raw_rows_at (constant width) entries
+
+/// The end of raw rows is distinct from an ordinary initial vacancy.
+def raw_end : workspace_cell where
+  raw_end = ((Nothing, TableEnd), 0)
+
+/// A retained query precedes the actual rows, their end and the outer suffix.
+def raw_workspace_at : (ℕ × ℕ) → ((ℕ × ℕ) → ℕ) → list ((ℕ × ℕ) × instruction ℕ ℕ) →
+    list workspace_cell → list workspace_cell → tape workspace_cell where
+  raw_workspace_at query widths entries ls rs =
+    mk_tape (left (row_workspace query [] ls [])) center (raw_rows_at widths entries ++ raw_end # rs)
+
+/// The constant-width table retains the same query and exterior frames.
+def raw_workspace : (ℕ × ℕ) → ℕ → list ((ℕ × ℕ) × instruction ℕ ℕ) →
+    list workspace_cell → list workspace_cell → tape workspace_cell where
+  raw_workspace query width entries ls rs = raw_workspace_at query (constant width) entries ls rs
+
+/// The next row exposes its candidate's actual reserved key and original payload.
+lemma raw_workspace_at_cons:
+  shows raw_workspace_at query widths ((candidate, action) # entries) ls rs =
+    row_workspace query (vacant_columns candidate (widths candidate - length (key_word candidate))) ls
+      (raw_payload action ++ raw_rows_at widths entries ++ raw_end # rs)
+by (simp only: raw_workspace_at.def raw_rows_at.def raw_row.simps row_workspace.def Tape.left.simps
+  Lists.map.simps concat.simps append_assoc append.simps fst_pair)
+
+/// For a uniform width the head still remains at the original query.
+lemma raw_workspace_cons:
+  shows raw_workspace query width ((candidate, action) # entries) ls rs =
+    row_workspace query (vacant_columns candidate (width - length (key_word candidate))) ls
+      (raw_payload action ++ raw_rows width entries ++ raw_end # rs)
+by (simp only: raw_workspace.def raw_workspace_at_cons raw_rows.def constant_eq)
+
+/// The empty table has only its stored end cell in the raw region.
+lemma raw_workspace_nil:
+  shows raw_workspace query width [] ls rs =
+    mk_tape (left (row_workspace query [] ls [])) center (raw_end # rs)
+by (simp only: raw_workspace.def raw_workspace_at.def raw_rows_at.def Lists.map.simps concat.simps append.simps)
+
+/// Every candidate word fits into its explicit capacity and the resulting
+/// key reservation has exactly that width.
+lemma length_vacant_columns:
+  assumes enough: length (key_word candidate) ≤ width
+    shows length (vacant_columns candidate (width - length (key_word candidate))) = width
+proof -
+  have count: (width - length (key_word candidate)) + length (key_word candidate) = width
+    by (rule sub_add[OF enough])
+  show ?thesis
+    using count
+    by (simp only: vacant_columns.def candidate_slots.def length_map length_append length_replicate add_comm)
+qed
+
+/// These are exactly the possible first cells of a nonempty raw row.
+def raw_entry_symbols : list packing_cell where
+  raw_entry_symbols = [((candidate, 4), TableEnd) | candidate ← optional_bits]
+
+/// A search sees either a raw row's first vacancy or the table-end marker.
+def raw_exit_symbols : list packing_cell where
+  raw_exit_symbols = swap_last raw_end # raw_entry_symbols
+
+/// The stored end cannot be mistaken for the start of another raw row.
+lemma raw_end_outside_entry:
+  shows swap_last raw_end ∉ raw_entry_symbols
+by (simp only: raw_end.def swap_last.simps raw_entry_symbols.def list.member_map; auto)
+
+/// The beginning of a supported raw row is a physically readable vacancy.
+lemma map_vacant_columns_cons:
+    fixes candidate : ℕ × ℕ
+  assumes enough: length (key_word candidate) ≤ width
+  obtains a cs where
+      Lists.map swap_last (vacant_columns candidate (width - length (key_word candidate))) = a # cs
+      and a ∈ raw_entry_symbols
+proof -
+  let ?vacant = vacant_columns candidate (width - length (key_word candidate))
+  let ?columns = Lists.map swap_last ?vacant
+  obtain q a where key: candidate = (q, a)
+    by (cases candidate) auto
+  have key_positive: Zero < length (key_word candidate)
+    by (simp only: key length_key_word; omega)
+  have positive: Zero < length ?columns
+    using key_positive enough
+    by (simp only: length_map length_vacant_columns[OF enough]; omega)
+  obtain first rest where shape: ?columns = first # rest
+    using positive
+    by (cases ?columns) auto
+  have first: first ∈ ?columns
+    by (simp only: shape member_cons; iprover)
+  obtain observed where raw: first = ((observed, 4), TableEnd)
+    using first
+    by (simp only: vacant_columns.def list.map_compose compose_eq swap_last.simps list.member_map; iprover)
+  have listed: first ∈ raw_entry_symbols
+    by (simp only: raw_entry_symbols.def list.member_map; witness observed;
+      simp only: member_optional_bits raw)
+  show thesis
+    by (rule that[OF shape listed])
+qed
+
+/// A raw input control is neither the reserved span nor a processed row cell.
+lemma raw_exit_scratch:
+  assumes listed: a ∈ raw_exit_symbols
+    shows snd (fst a) = 0 ∨ snd (fst a) = 4
+proof -
+  have end_case: snd (fst a) = 0 if same: a = swap_last raw_end
+    by (simp only: same raw_end.def swap_last.simps fst_pair snd_pair)
+  have entry_case: snd (fst a) = 4 if entry: a ∈ raw_entry_symbols
+  proof -
+    obtain observed where shape: a = ((observed, 4), TableEnd)
+      using entry
+      by (simp only: raw_entry_symbols.def list.member_map; iprover)
+    show ?thesis
+      by (simp only: shape fst_pair snd_pair)
+  qed
+  show ?thesis
+    using listed
+    by (simp only: raw_exit_symbols.def member_cons; iprover only: end_case entry_case)
+qed
+
+/// All raw exits leave the previous processed span.
+lemma raw_exit_outside_span:
+  assumes listed: a ∈ raw_exit_symbols
+    shows snd (fst a) ≠ 7
+using raw_exit_scratch[OF listed]
+by auto
+
+/// The finite payload alphabet is independent of the actual encoded labels.
+def raw_payload_alphabet : list packing_cell where
+  raw_payload_alphabet = [((Nothing, 0), PayloadBit False); ((Nothing, 0), PayloadBit True)]
+
+/// A tagged instruction payload uses only the two ordinary payload bits.
+lemma raw_payload_supported:
+  assumes seen: cell ∈ Lists.map swap_last (raw_payload action)
+    shows cell ∈ raw_payload_alphabet
+proof -
+  obtain q b d where shape: encode_instruction action = (q, b, d)
+    by (cases (encode_instruction action); cases (snd (encode_instruction action))) auto
+  obtain bit where stored: cell = ((Nothing, 0), PayloadBit bit)
+    using seen
+    by (simp only: raw_payload.def payload_cells.def shape let_apply uncurry_pair list.map_compose
+      compose_eq swap_last.simps list.member_map; iprover)
+  show ?thesis
+    by (cases bit) (simp add: stored raw_payload_alphabet.def)
+qed
+
+/// The complete processed row is packed key, key separator and raw payload.
+def processed_row : list packing_cell → instruction ℕ ℕ → list packing_cell where
+  processed_row ready action =
+    ready ++ ((Nothing, 3), KeyEnd) # Lists.map swap_last (raw_payload action)
+
+/// The rewrite marks exactly the already processed row symbols.
+def processed_alphabet : list packing_cell where
+  processed_alphabet = ready_alphabet ++ ((Nothing, 3), KeyEnd) # raw_payload_alphabet
+
+/// The first cell of the next raw row or the raw end marker is outside
+/// the processed-row alphabet.
+lemma raw_exit_outside_processed:
+  assumes listed: a ∈ raw_exit_symbols
+    shows a ∉ processed_alphabet
+proof -
+  have table_end_case: snd a = TableEnd if same: a = swap_last raw_end
+    by (simp only: same raw_end.def swap_last.simps snd_pair)
+  have entry_case: snd a = TableEnd if entry: a ∈ raw_entry_symbols
+  proof -
+    obtain observed where shape: a = ((observed, 4), TableEnd)
+      using entry
+      by (simp only: raw_entry_symbols.def list.member_map; iprover)
+    show ?thesis
+      by (simp only: shape snd_pair)
+  qed
+  have raw: snd a = TableEnd
+    using listed
+    by (simp only: raw_exit_symbols.def member_cons; iprover only: table_end_case entry_case)
+  have no_key: TableEnd ∉ key_alphabet
+  proof
+    assume seen: TableEnd ∈ key_alphabet
+    obtain pair_bits where shape: TableEnd = uncurry KeyDigit pair_bits
+      using seen
+      by (simp only: key_alphabet.def member_cons list.member_map; auto)
+    show ⊥
+      using shape
+      by (cases pair_bits) simp
+  qed
+  show ?thesis
+    using raw no_key
+    by (cases a) (auto simp: processed_alphabet.def ready_alphabet.def member_cartesian_pairs raw_payload_alphabet.def)
+qed
+
+/// Eventual matching and rejection can resume from either the stored query
+/// separator or the last already marked bridge cell.
+def row_before_symbols : list packing_cell where
+  row_before_symbols = swap_last center # span_alphabet
+
+/// The head preceding the freshly compared row has a supported guard.
+lemma row_before_supported:
+  assumes shape: reverse (span_cells bridge) ++ swap_last center # ls = marker # outer
+    shows marker ∈ row_before_symbols
+proof -
+  show ?thesis
+  proof (cases (reverse (span_cells bridge)))
+    case Nil
+    have marker: marker = swap_last center
+      using shape
+      by (simp add: Nil)
+    show ?thesis
+      by (simp add: marker row_before_symbols.def)
+  next
+    case (Cons cell rest)
+    have marker: marker = cell
+      using shape
+      by (simp add: Cons)
+    have present: cell ∈ reverse (span_cells bridge)
+      by (simp only: Cons member_cons; iprover)
+    have stored: cell ∈ span_cells bridge
+      using present
+      by (simp only: member_reverse)
+    have listed: cell ∈ span_alphabet
+      by (rule span_cells_supported[OF stored])
+    show ?thesis
+      using listed
+      by (simp only: marker row_before_symbols.def member_cons; iprover)
+  qed
+qed
+
+/// The fixed native continuation reserves the just-compared row and
+/// returns to the original query separator.
+def resume_table : machine ℕ packing_cell where
+  resume_table = reserve_and_rewind processed_alphabet row_before_symbols raw_exit_symbols
+
+/// An unmatched row can rejoin the search without any new physical cells.
+theorem evaluates_in_resume_table:
+    fixes ready : list packing_cell
+      and bridge : list (maybe bool × dispatch_cell)
+  assumes prior: reverse (span_cells bridge) ++ swap_last center # ls = marker # outer
+      and supported: ∀cell. cell ∈ ready ⇒ cell ∈ ready_alphabet
+      and exit: anchor ∈ raw_exit_symbols
+    shows Time.evaluates_in resume_table
+      (Suc (Suc (length (processed_row ready action)) +
+        Suc (length (bridge ++ Lists.map preserved_registers (processed_row ready action)))))
+      (start resume_table (mk_tape outer marker (processed_row ready action ++ anchor # rs)))
+      (Tagged.state (Suc Zero) (Tagged.state (Suc Zero) (Tagged.state (Suc Zero) Zero)),
+        mk_tape ls (swap_last center)
+          (span_cells (bridge ++ Lists.map preserved_registers (processed_row ready action)) ++ anchor # rs))
+proof -
+  have origin: snd (fst (swap_last center)) ≠ 7
+    by (simp add: center.def swap_last.simps)
+  have enters: marker ∈ row_before_symbols
+    by (rule row_before_supported[OF prior])
+  have row: ∀cell. cell ∈ processed_row ready action ⇒ cell ∈ processed_alphabet
+    by (simp only: processed_row.def processed_alphabet.def member_append member_cons;
+      iprover only: supported raw_payload_supported)
+  show ?thesis
+    using evaluates_in_reserve_and_rewind[OF prior origin enters exit row raw_exit_outside_processed[OF exit],
+      where rs = rs]
+    by (simp only: resume_table.def)
+qed
+
+/// Read the first cell after the processed prefix. A vacancy indicates
+/// a further row, while the physically different end marker means none.
+lemma raw_rows_at_entry:
+    fixes entries : list ((ℕ × ℕ) × instruction ℕ ℕ)
+  assumes capacity: ∀entry. entry ∈ entries ⇒ length (key_word (fst entry)) ≤ widths (fst entry)
+  obtains marker trailing where
+      Lists.map swap_last (raw_rows_at widths entries ++ raw_end # rs) = marker # trailing
+      and marker ∈ raw_exit_symbols
+      and (marker ∈ raw_entry_symbols ⇔ entries ≠ [])
+proof -
+  show thesis
+  proof (cases entries)
+    case Nil
+    have end_symbol: swap_last raw_end ∈ raw_exit_symbols
+      by (simp add: raw_exit_symbols.def)
+    show thesis
+      by (rule that[where marker = (swap_last raw_end) and trailing = (Lists.map swap_last rs)];
+        simp only: Nil raw_rows_at.def Lists.map.simps concat.simps append.simps end_symbol raw_end_outside_entry;
+        auto)
+  next
+    case (Cons entry rest)
+    obtain candidate action where row: entry = (candidate, action)
+      by (cases entry) auto
+    have present: entry ∈ entries
+      by (simp only: Cons member_cons; iprover)
+    have enough: length (key_word candidate) ≤ widths candidate
+      using capacity[OF present]
+      by (simp only: row fst_pair)
+    obtain marker following where columns:
+        Lists.map swap_last (vacant_columns candidate (widths candidate - length (key_word candidate))) =
+          marker # following
+      and listed: marker ∈ raw_entry_symbols
+      by (rule map_vacant_columns_cons[OF enough])
+    let ?trailing = following ++ Lists.map swap_last
+      (row_boundary # raw_payload action ++ raw_rows_at widths rest ++ raw_end # rs)
+    have shape: Lists.map swap_last (raw_rows_at widths entries ++ raw_end # rs) = marker # ?trailing
+      by (simp only: Cons row raw_rows_at.def raw_row.simps fst_pair Lists.map.simps concat.simps append_assoc append.simps
+        map_append columns)
+    have exit: marker ∈ raw_exit_symbols
+      using listed
+      by (simp only: raw_exit_symbols.def member_cons; iprover)
+    have more: marker ∈ raw_entry_symbols ⇔ entries ≠ []
+      using listed
+      by (simp add: Cons)
+    show thesis
+      by (rule that[OF shape exit more])
+  qed
+qed
+
+/// A uniform raw table has the same physical row and end classification.
+lemma raw_rows_entry:
+    fixes entries : list ((ℕ × ℕ) × instruction ℕ ℕ)
+  assumes capacity: ∀entry. entry ∈ entries ⇒ length (key_word (fst entry)) ≤ width
+  obtains marker trailing where
+      Lists.map swap_last (raw_rows width entries ++ raw_end # rs) = marker # trailing
+      and marker ∈ raw_exit_symbols
+      and (marker ∈ raw_entry_symbols ⇔ entries ≠ [])
+proof -
+  have fits: ∀entry. entry ∈ entries ⇒ length (key_word (fst entry)) ≤ constant width (fst entry)
+    by (simp only: constant_eq; rule capacity)
+  obtain marker trailing where shape: Lists.map swap_last
+      (raw_rows_at (constant width) entries ++ raw_end # rs) = marker # trailing
+      and exit: marker ∈ raw_exit_symbols
+      and more: (marker ∈ raw_entry_symbols ⇔ entries ≠ [])
+    using raw_rows_at_entry[OF fits, where rs = rs]
+    by (iprover only: this)
+  have stored: Lists.map swap_last (raw_rows width entries ++ raw_end # rs) = marker # trailing
+    by (simp only: raw_rows.def shape)
+  show thesis
+    by (rule that[OF stored exit more])
+qed

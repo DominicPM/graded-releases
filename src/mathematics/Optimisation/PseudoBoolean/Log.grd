@@ -1,0 +1,1275 @@
+/// Proof logs for pseudo-Boolean refutations, checked in one pass over
+/// indexed stores and proved sound.
+///
+/// A log is a list of [`step`]s over variables numbered from zero. The
+/// checker [`refutes`] keeps the constraints derived so far in a store
+/// addressed by identifier, starting with the hypotheses, and a partial
+/// assignment indexed by variable. Each step adds constraints, removes them
+/// or introduces variables:
+///
+/// - `Rup C hints` checks for a conflict by unit propagation in the order
+///   specified by the hints ([`check_rup`]). A hint equal to the store length
+///   selects the negation of $C$. A missing constraint fails the check.
+/// - `Combine weights divisor saturate` forms $\sum_i c_i C_{j_i}$ from
+///   stored constraints, divides by a positive divisor and optionally
+///   saturates the result ([`combine`]). Each pairwise addition uses
+///   [`add_terms`] to merge two lists of terms.
+/// - `Define literals` introduces one fresh variable per literal. The
+///   [`counting`] constraints make these variables encode the number of
+///   true literals in order.
+/// - `Delete identifiers` removes the listed constraints.
+///
+/// A checked `Rup` or `Combine` step that derives a contradiction such as
+/// $0 \ge 1$ ends the refutation immediately. Every stored constraint uses
+/// only variables below the current allocation limit. A valuation satisfying
+/// the store therefore extends to the fresh variables by counting
+/// ([`counted`]) without changing any earlier value. This proves that an
+/// accepted log refutes the hypotheses ([`refutes_sound`]). Everything holds
+/// at grade $I$.
+theory Optimisation.PseudoBoolean.Log where
+
+open import Algebra.BigOperators.List
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.Map as Map
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.Propagation
+open import Optimisation.PseudoBoolean.Constraint
+open import Optimisation.PseudoBoolean.Counting
+import Optimisation.PseudoBoolean.CuttingPlanes as Rules
+open import Order.Linear
+
+/// Propagation of pseudo-Boolean constraints under an indexed partial
+/// assignment.
+section Propagation
+
+/// The literal is false under the assignment.
+fun false_in : assignment_array → literal ℕ → bool where
+  false_in assignment (Positive x) = (case value assignment x of Nothing ⇒ False | Just b ⇒ notb b)
+| false_in assignment (Negative x) = (case value assignment x of Nothing ⇒ False | Just b ⇒ b)
+
+/// The variable of the literal is unassigned.
+def open_in : assignment_array → literal ℕ → bool where
+  open_in assignment l = (case value assignment (literal_index l) of Nothing ⇒ True | Just b ⇒ False)
+
+/// The most a term can still contribute: nothing when its literal is
+/// false, its coefficient otherwise.
+fun available_in : assignment_array → ℕ × literal ℕ → ℕ where
+  available_in assignment (a, l) = (if false_in assignment l then 0 else a)
+
+/// An upper bound on the total, counting each unassigned term at full
+/// weight even when its complement also occurs.
+def reach : assignment_array → list (ℕ × literal ℕ) → ℕ where
+  reach assignment terms = (Σt ← terms. available_in assignment t)
+
+/// The upper bound falls short of the degree, ruling out any satisfying extension.
+def conflicts : assignment_array → constraint ℕ → bool where
+  conflicts assignment C = (reach assignment (summands C) <? degree C)
+
+/// Return the literal of an unassigned term when its coefficient $a$
+/// satisfies $r < d+a$, where $r$ is the upper bound and $d$ the degree.
+fun forced_in : assignment_array → ℕ → ℕ → ℕ × literal ℕ → list (literal ℕ) where
+  forced_in assignment r d (a, l) = (if open_in assignment l && (r <? d + a) then [l] else [])
+
+/// The literals the constraint forces under the assignment.
+def consequences : assignment_array → constraint ℕ → list (literal ℕ) where
+  consequences assignment C =
+    List.bind (summands C) (forced_in assignment (reach assignment (summands C)) (degree C))
+
+/// The empty list has upper bound zero.
+lemma reach_nil [simp]:
+  shows reach assignment [] = 0
+by (simp add: reach.def)
+
+/// The reach of a term list adds the head's available weight.
+lemma reach_cons [simp]:
+  shows reach assignment (t # terms) = available_in assignment t + reach assignment terms
+by (simp add: reach.def)
+
+/// A valuation extending the assignment agrees with each assigned value.
+lemma extends_value:
+  assumes extends: extends v (value assignment)
+      and assigned: value assignment x = Just b
+    shows v x = b
+proof -
+  have all: ∀y c. value assignment y = Just c ⇒ v y = c
+    using extends
+    by (simp add: extends.def)
+  show ?thesis
+    using all assigned
+    by blast
+qed
+
+/// A literal false under the assignment is false under every extension.
+lemma false_in_false:
+  assumes extends: extends v (value assignment)
+      and falsified: false_in assignment l = True
+    shows evaluate_literal v l = False
+proof (cases value assignment (literal_index l))
+  case Nothing
+  then show ?thesis
+    using falsified
+    by (cases l; auto)
+next
+  case (Just b)
+  then show ?thesis
+    using falsified extends_value[OF extends Just]
+    by (cases l; cases b; auto)
+qed
+
+/// A forced literal is the term's own, unassigned and needed.
+lemma member_forced_in:
+  assumes forced: l ∈ forced_in assignment r d (a, k)
+    shows k = l ∧ open_in assignment l = True ∧ r < d + a
+proof (cases open_in assignment k && (r <? d + a))
+  case True
+  then show ?thesis
+    using forced
+    by (auto simp: lift_compare_less)
+next
+  case False
+  then show ?thesis
+    using forced
+    by simp
+qed
+
+/// A term contributes at most its available weight under each extension.
+lemma contribution_le_available_in:
+  assumes extends: extends v (value assignment)
+    shows contribution v t ≤ available_in assignment t
+proof -
+  obtain a l where term: t = (a, l)
+    by (cases t) auto
+  show ?thesis
+  proof (cases false_in assignment l)
+    case False
+    then show ?thesis
+      using term
+      by (cases evaluate_literal v l; simp)
+  next
+    case True
+    then have evaluate_literal v l = False
+      using extends false_in_false
+      by blast
+    then show ?thesis
+      using term True
+      by simp
+  qed
+qed
+
+/// The value of the terms under an extension is at most their reach.
+lemma total_le_reach:
+  assumes extends: extends v (value assignment)
+    shows total v terms ≤ reach assignment terms
+proof (induct terms)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons t rest)
+  show ?case
+    using Cons.IH contribution_le_available_in[OF extends, of t]
+    by (simp; omega)
+qed
+
+/// An unassigned term whose literal the extension makes false leaves its
+/// whole coefficient unused.
+lemma total_add_le_reach:
+  assumes extends: extends v (value assignment)
+      and member: (a, l) ∈ terms
+      and unassigned: open_in assignment l = True
+      and false: evaluate_literal v l = False
+    shows total v terms + a ≤ reach assignment terms
+using member
+proof (induct terms)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons t rest)
+  have choice: (a, l) = t ∨ (a, l) ∈ rest
+    using Cons.prems
+    by simp
+  then show ?case
+  proof
+    assume head: (a, l) = t
+    have not_false: false_in assignment l = False
+      using unassigned
+      by (cases l; simp add: open_in.def; auto)
+    show ?thesis
+      using head[symmetric] false not_false total_le_reach[OF extends, of rest]
+      by (simp; omega)
+  next
+    assume tail: (a, l) ∈ rest
+    show ?thesis
+      using Cons.IH[OF tail] contribution_le_available_in[OF extends, of t]
+      by (simp; omega)
+  qed
+qed
+
+/// A constraint satisfied by an extension does not conflict.
+lemma not_conflicts:
+    fixes C : constraint ℕ
+  assumes extends: extends v (value assignment)
+      and satisfied: v ⊨ C
+    shows conflicts assignment C = False
+using satisfied total_le_reach[OF extends, of (summands C)]
+by (simp add: conflicts.def satisfies.def compare_less_false; omega)
+
+/// The literals a satisfied constraint forces are true under the
+/// extension.
+lemma consequences_true:
+    fixes C : constraint ℕ
+  assumes extends: extends v (value assignment)
+      and satisfied: v ⊨ C
+      and consequence: l ∈ consequences assignment C
+    shows evaluate_literal v l = True
+proof -
+  obtain t where member: t ∈ summands C
+             and forced: l ∈ forced_in assignment (reach assignment (summands C)) (degree C) t
+    using consequence
+    by (auto simp: consequences.def List.member_bind)
+  obtain a k where term: t = (a, k)
+    by (cases t) auto
+  have same: k = l
+   and unassigned: open_in assignment l = True
+   and tight: reach assignment (summands C) < degree C + a
+    using member_forced_in forced term
+    by auto
+  show ?thesis
+  proof (cases evaluate_literal v l)
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    have member_term: (a, l) ∈ summands C
+      using member term same
+      by simp
+    have total v (summands C) + a ≤ reach assignment (summands C)
+      using total_add_le_reach[OF extends member_term unassigned False]
+      by simp
+    then show ?thesis
+      using satisfied tight
+      by (simp add: satisfies.def; omega)
+  qed
+qed
+
+/// Assign every listed literal, recording each on the trail.
+fun assign_all : assignment_array → list (literal ℕ) → list (literal ℕ) → assignment_array × list (literal ℕ) where
+  assign_all assignment trail [] = (assignment, trail)
+| assign_all assignment trail (l # literals) = assign_all (set_literal assignment l) (l # trail) literals
+
+/// Assigning literals true under an extension keeps it an extension.
+lemma assign_all_extends:
+  assumes extends: extends v (value assignment)
+      and true: ∀l. l ∈ literals ⇒ evaluate_literal v l = True
+    shows extends v (value (fst (assign_all assignment trail literals)))
+using extends true
+proof (induct literals arbitrary: assignment trail)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest current recorded)
+  have current_extends: extends v (value current)
+    using Cons.prems
+    by simp
+  have head_true: evaluate_literal v l = True
+    using Cons.prems
+    by simp
+  have rest_true: ∀k. k ∈ rest ⇒ evaluate_literal v k = True
+    using Cons.prems
+    by simp
+  have extended: extends v (value (set_literal current l))
+    using current_extends head_true
+    by (rule extends_set_literal)
+  have extends v (value (fst (assign_all (set_literal current l) (l # recorded) rest)))
+    using Cons.IH extended rest_true
+    by blast
+  then show ?case
+    by simp
+qed
+
+/// The trail records every assignment made.
+lemma assign_all_covers:
+  assumes covering: covers trail assignment
+    shows covers (snd (assign_all assignment trail literals)) (fst (assign_all assignment trail literals))
+using covering
+proof (induct literals arbitrary: assignment trail)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest current recorded)
+  have covers (l # recorded) (set_literal current l)
+    using Cons.prems
+    by (rule covers_set_literal)
+  then show ?case
+    using Cons.IH
+    by simp
+qed
+
+/// Stores of constraints addressed by identifier.
+section Stores
+
+/// Constraints addressed by identifier; deleted entries are `Nothing`.
+alias constraint_store = Array.array (maybe (constraint ℕ))
+
+/// The constraint stored under an identifier, if any.
+def lookup : constraint_store → ℕ → maybe (constraint ℕ) where
+  lookup store i = Maybe.join (Array.get store i)
+
+/// Store a constraint under the next identifier, the store's length.
+def adjoin : constraint_store → constraint ℕ → constraint_store where
+  adjoin store C = Array.push store (Just C)
+
+/// Store each listed constraint in turn.
+fun push_all : constraint_store → list (constraint ℕ) → constraint_store where
+  push_all store [] = store
+| push_all store (C # rest) = push_all (adjoin store C) rest
+
+/// Remove the constraints under the listed identifiers.
+fun delete_constraints : constraint_store → list ℕ → constraint_store where
+  delete_constraints store [] = store
+| delete_constraints store (i # identifiers) = delete_constraints (Array.set store i Nothing) identifiers
+
+/// Extend the assignment by $n$ unassigned variables.
+fun grow : assignment_array → ℕ → assignment_array where
+  grow assignment Zero = assignment
+| grow assignment (Suc n) = grow (Array.push assignment Nothing) n
+
+/// The valuation satisfies every stored constraint.
+def store_satisfied : (ℕ → bool) → constraint_store → prop where
+  store_satisfied v store = (∀i C. lookup store i = Just C ⇒ v ⊨ C)
+
+/// Every variable of the constraint is below $n$.
+def bounded : ℕ → constraint ℕ → bool where
+  bounded n C = allb (λt. literal_index (snd t) <? n) (summands C)
+
+/// Every variable of every stored constraint is below $n$.
+def bounded_store : ℕ → constraint_store → prop where
+  bounded_store n store = (∀i C. lookup store i = Just C ⇒ bounded n C = True)
+
+/// A stored constraint holds under a valuation satisfying the store.
+lemma store_satisfied_lookup:
+  assumes stored: store_satisfied v store
+      and found: lookup store i = Just C
+    shows v ⊨ C
+using stored found
+by (simp only: store_satisfied.def; blast)
+
+/// After adjoining, an identifier names an old constraint or the new one.
+lemma lookup_adjoin_cases:
+  assumes found: lookup (adjoin store C) i = Just D
+    shows lookup store i = Just D ∨ D = C
+using found
+by (cases i == Array.length store; auto simp: lookup.def adjoin.def Array.get_push)
+
+/// Deleting never invents a constraint.
+lemma lookup_set_nothing:
+  assumes found: lookup (Array.set store j Nothing) i = Just D
+    shows lookup store i = Just D
+using found
+by (cases j == i; cases Array.get store i; auto simp: lookup.def Array.get_set)
+
+/// After storing a list, an identifier names an old constraint or a listed
+/// one.
+lemma lookup_push_all_cases:
+  assumes found: lookup (push_all store constraints) i = Just D
+    shows lookup store i = Just D ∨ D ∈ constraints
+using found
+proof (induct constraints arbitrary: store)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons C rest current)
+  have lookup (adjoin current C) i = Just D ∨ D ∈ rest
+    using Cons.prems Cons.IH
+    by simp
+  then show ?case
+    using lookup_adjoin_cases
+    by auto
+qed
+
+/// After deletions, an identifier names an old constraint.
+lemma lookup_delete_constraints:
+  assumes found: lookup (delete_constraints store identifiers) i = Just D
+    shows lookup store i = Just D
+using found
+proof (induct identifiers arbitrary: store)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons j rest current)
+  have lookup (Array.set current j Nothing) i = Just D
+    using Cons.prems Cons.IH
+    by simp
+  then show ?case
+    by (rule lookup_set_nothing)
+qed
+
+/// An unassigned entry at the end leaves the partial assignment unchanged.
+lemma value_push_nothing:
+  shows value (Array.push assignment Nothing) = value assignment
+proof -
+  have value (Array.push assignment Nothing) x = value assignment x for x
+  proof (cases x == Array.length assignment)
+    case True
+    have outside: Array.get assignment x = Nothing
+    proof (cases Array.get assignment x)
+      case Nothing
+      then show ?thesis
+        by simp
+    next
+      case (Just entry)
+      then have x < Array.length assignment
+        by (rule Array.get_some_below)
+      then show ?thesis
+        using True
+        by simp
+    qed
+    then show ?thesis
+      using True
+      by (simp add: value.def Array.get_push)
+  next
+    case False
+    then show ?thesis
+      by (simp add: value.def Array.get_push)
+  qed
+  then show ?thesis
+    by auto
+qed
+
+/// Growing leaves the partial assignment unchanged.
+lemma value_grow:
+  shows value (grow assignment n) = value assignment
+by (induct n arbitrary: assignment) (simp add: value_push_nothing)
+
+/// Storing satisfied constraints keeps the store satisfied.
+lemma store_satisfied_push_all:
+    fixes constraints : list (constraint ℕ)
+  assumes stored: store_satisfied v store
+      and added: v ⊨ constraints
+    shows store_satisfied v (push_all store constraints)
+proof -
+  have v ⊨ D if found: lookup (push_all store constraints) i = Just D for i D
+  proof -
+    have lookup store i = Just D ∨ D ∈ constraints
+      using found
+      by (rule lookup_push_all_cases)
+    then show ?thesis
+      using stored added store_satisfied_lookup satisfies_all_member
+      by blast
+  qed
+  then show ?thesis
+    by (simp only: store_satisfied.def; blast)
+qed
+
+/// Storing bounded constraints keeps the store bounded.
+lemma bounded_store_push_all:
+  assumes stored: bounded_store n store
+      and added: ∀C. C ∈ constraints ⇒ bounded n C = True
+    shows bounded_store n (push_all store constraints)
+proof -
+  have bounded n D = True if found: lookup (push_all store constraints) i = Just D for i D
+  proof -
+    have lookup store i = Just D ∨ D ∈ constraints
+      using found
+      by (rule lookup_push_all_cases)
+    then show ?thesis
+      using stored added
+      by (auto simp: bounded_store.def)
+  qed
+  then show ?thesis
+    by (simp only: bounded_store.def; blast)
+qed
+
+/// Adjoining a satisfied constraint keeps the store satisfied.
+lemma store_satisfied_adjoin:
+    fixes C : constraint ℕ
+  assumes stored: store_satisfied v store
+      and holds: v ⊨ C
+    shows store_satisfied v (adjoin store C)
+proof -
+  have v ⊨ [C]
+    using holds
+    by simp
+  then have store_satisfied v (push_all store [C])
+    by (rule store_satisfied_push_all[OF stored])
+  then show ?thesis
+    by simp
+qed
+
+/// Adjoining a bounded constraint keeps the store bounded.
+lemma bounded_store_adjoin:
+    fixes C : constraint ℕ
+  assumes limited: bounded_store n store
+      and within: bounded n C = True
+    shows bounded_store n (adjoin store C)
+proof -
+  have ∀D. D ∈ [C] ⇒ bounded n D = True
+    using within
+    by simp
+  then have bounded_store n (push_all store [C])
+    by (rule bounded_store_push_all[OF limited])
+  then show ?thesis
+    by simp
+qed
+
+/// Deleting keeps the store satisfied.
+lemma store_satisfied_delete:
+  assumes stored: store_satisfied v store
+    shows store_satisfied v (delete_constraints store identifiers)
+using stored lookup_delete_constraints store_satisfied_lookup
+by (simp only: store_satisfied.def; blast)
+
+/// Deleting keeps the store bounded.
+lemma bounded_store_delete:
+  assumes limited: bounded_store n store
+    shows bounded_store n (delete_constraints store identifiers)
+using limited lookup_delete_constraints
+by (simp only: bounded_store.def; blast)
+
+/// A bound on the variables can be raised.
+lemma bounded_mono:
+    fixes C : constraint ℕ
+  assumes larger: n ≤ m
+      and limited: bounded n C = True
+    shows bounded m C = True
+proof -
+  have all: allb (λt. literal_index (snd t) <? n) (summands C) = True
+    using limited
+    by (simp add: bounded.def)
+  have lift (literal_index (snd t) <? m) if member: t ∈ summands C for t
+  proof -
+    have (literal_index (snd t) <? n) = True
+      using all member
+      by (simp only: true_iff allb_member; blast)
+    then have literal_index (snd t) < n
+      by (simp add: compare_less_true)
+    then have literal_index (snd t) < m
+      using larger
+      by omega
+    then show ?thesis
+      by (simp add: lift_compare_less)
+  qed
+  then have lift (allb (λt. literal_index (snd t) <? m) (summands C))
+    by (simp only: allb_member)
+  then show ?thesis
+    by (simp only: bounded.def true_iff)
+qed
+
+/// A bound on the variables of a store can be raised.
+lemma bounded_store_mono:
+  assumes larger: n ≤ m
+      and limited: bounded_store n store
+    shows bounded_store m store
+using limited bounded_mono[OF larger]
+by (simp only: bounded_store.def; blast)
+
+/// Valuations agreeing below $n$ agree on a constraint bounded by $n$.
+lemma satisfies_bounded_agree:
+    fixes C : constraint ℕ
+  assumes limited: bounded n C = True
+      and agree: ∀x. x < n ⇒ u x = w x
+    shows u ⊨ C ⇔ w ⊨ C
+proof -
+  have all: allb (λt. literal_index (snd t) <? n) (summands C) = True
+    using limited
+    by (simp add: bounded.def)
+  have u (literal_index (snd t)) = w (literal_index (snd t)) if member: t ∈ summands C for t
+  proof -
+    have (literal_index (snd t) <? n) = True
+      using all member
+      by (simp only: true_iff allb_member; blast)
+    then have literal_index (snd t) < n
+      by (simp add: compare_less_true)
+    then show ?thesis
+      using agree
+      by blast
+  qed
+  then have total u (summands C) = total w (summands C)
+    by (rule total_agree)
+  then show ?thesis
+    by (simp add: satisfies.def)
+qed
+
+/// Valuations agreeing below $n$ agree on a store bounded by $n$.
+lemma store_satisfied_agree:
+  assumes agree: ∀x. x < n ⇒ u x = w x
+      and stored: store_satisfied u store
+      and limited: bounded_store n store
+    shows store_satisfied w store
+proof -
+  have w ⊨ C if found: lookup store i = Just C for i C
+  proof -
+    have within: bounded n C = True
+      using limited found
+      by (simp only: bounded_store.def; blast)
+    show ?thesis
+      using satisfies_bounded_agree[OF within agree] store_satisfied_lookup[OF stored found]
+      by blast
+  qed
+  then show ?thesis
+    by (simp only: store_satisfied.def; blast)
+qed
+
+/// Reverse unit propagation guided by hints.
+section Reverse unit propagation
+
+/// A hint equal to the store length selects the negated claim. For any
+/// other hint look up the entry, returning `Nothing` if it is absent.
+def hinted : constraint_store → constraint ℕ → ℕ → maybe (constraint ℕ) where
+  hinted store negated h = (if h == Array.length store then Just negated else lookup store h)
+
+/// The outcome and state reached by guided propagation.
+structure propagation_result = PropagationResult
+  /// Whether propagation reached a conflicting constraint.
+  propagation_conflict : bool,
+  /// The assignment at which propagation stopped.
+  propagation_assignment : assignment_array,
+  /// The trail recording the assigned literals.
+  propagation_trail : list (literal ℕ)
+
+/// Propagate the hinted constraints in order until one conflicts, returning
+/// whether it did, the assignment reached and its trail.
+fun propagate_hints : constraint_store → constraint ℕ → assignment_array → list (literal ℕ) → list ℕ →
+    propagation_result where
+  propagate_hints store negated assignment trail [] = PropagationResult False assignment trail
+| propagate_hints store negated assignment trail (h # hints) =
+    (case hinted store negated h of
+       Nothing ⇒ PropagationResult False assignment trail
+     | Just C ⇒
+         (if conflicts assignment C then PropagationResult True assignment trail
+          else
+            (let (assigned, extended) = assign_all assignment trail (consequences assignment C) in
+             propagate_hints store negated assigned extended hints)))
+
+/// A hinted constraint holds under a valuation satisfying the store and the
+/// negated claim.
+lemma hinted_satisfied:
+    fixes negated : constraint ℕ
+  assumes stored: store_satisfied v store
+      and assumed: v ⊨ negated
+      and found: hinted store negated h = Just C
+    shows v ⊨ C
+proof (cases h == Array.length store)
+  case True
+  then show ?thesis
+    using assumed found
+    by (auto simp: hinted.def)
+next
+  case False
+  then have lookup store h = Just C
+    using found
+    by (simp add: hinted.def)
+  then show ?thesis
+    using stored store_satisfied_lookup
+    by blast
+qed
+
+/// Propagation finds no conflict while a valuation satisfying the store
+/// and the negated claim extends the assignment.
+lemma propagate_hints_sound:
+    fixes negated : constraint ℕ
+  assumes stored: store_satisfied v store
+      and assumed: v ⊨ negated
+      and extends: extends v (value assignment)
+    shows propagation_conflict (propagate_hints store negated assignment trail hints) = False
+using extends
+proof (induct hints arbitrary: assignment trail)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons h rest current recorded)
+  show ?case
+  proof (cases hinted store negated h)
+    case Nothing
+    then show ?thesis
+      by simp
+  next
+    case (Just C)
+    have satisfied: v ⊨ C
+      using stored assumed Just
+      by (rule hinted_satisfied)
+    have quiet: conflicts current C = False
+      using Cons.prems satisfied
+      by (rule not_conflicts)
+    have true: ∀l. l ∈ consequences current C ⇒ evaluate_literal v l = True
+      using Cons.prems satisfied consequences_true
+      by blast
+    have extends v (value (fst (assign_all current recorded (consequences current C))))
+      using Cons.prems true
+      by (rule assign_all_extends)
+    then show ?thesis
+      using Just quiet Cons.IH
+      by (cases assign_all current recorded (consequences current C); simp)
+  qed
+qed
+
+/// The trail of propagation records every assignment it made.
+lemma propagate_hints_covers:
+  assumes covering: covers trail assignment
+    shows covers (propagation_trail (propagate_hints store negated assignment trail hints))
+      (propagation_assignment (propagate_hints store negated assignment trail hints))
+using covering
+proof (induct hints arbitrary: assignment trail)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons h rest current recorded)
+  show ?case
+  proof (cases hinted store negated h)
+    case Nothing
+    then show ?thesis
+      using Cons.prems
+      by simp
+  next
+    case (Just C)
+    have covers (snd (assign_all current recorded (consequences current C)))
+        (fst (assign_all current recorded (consequences current C)))
+      using Cons.prems
+      by (rule assign_all_covers)
+    then show ?thesis
+      using Just Cons.IH Cons.prems
+      by (cases conflicts current C; cases assign_all current recorded (consequences current C); simp)
+  qed
+qed
+
+/// Check a claim by propagation from its negation through the hints, and
+/// return the assignment cleared again along the trail.
+def check_rup : constraint_store → assignment_array → constraint ℕ → list ℕ → bool × assignment_array where
+  check_rup store assignment C hints =
+    let result = propagate_hints store (negation C) assignment [] hints in
+    (propagation_conflict result,
+     unassign (propagation_assignment result) (propagation_trail result))
+
+/// Starting with an empty assignment, an accepted claim follows from the store.
+lemma check_rup_sound:
+    fixes C : constraint ℕ
+  assumes unassigned: value assignment = ∅
+      and stored: store_satisfied v store
+      and accepted: fst (check_rup store assignment C hints) = True
+    shows v ⊨ C
+proof (cases degree C ≤? total v (summands C))
+  case True
+  then show ?thesis
+    by (simp add: satisfies.def lift_compare)
+next
+  case False
+  then have ¬v ⊨ C
+    by (simp add: satisfies.def compare_false; omega)
+  then have negated: v ⊨ negation C
+    by (simp add: satisfies_negation)
+  have extended: extends v (value assignment)
+    using unassigned
+    by simp
+  have propagation_conflict (propagate_hints store (negation C) assignment [] hints) = False
+    by (rule propagate_hints_sound[OF stored negated extended])
+  then show ?thesis
+    using accepted
+    by (simp add: check_rup.def)
+qed
+
+/// A propagation check starting with an empty assignment leaves it empty.
+lemma check_rup_open:
+    fixes C : constraint ℕ
+  assumes unassigned: value assignment = ∅
+    shows value (snd (check_rup store assignment C hints)) = ∅
+proof -
+  have covers [] assignment
+    using unassigned
+    by (rule covers_unassigned)
+  then have covers (propagation_trail (propagate_hints store (negation C) assignment [] hints))
+      (propagation_assignment (propagate_hints store (negation C) assignment [] hints))
+    by (rule propagate_hints_covers)
+  then show ?thesis
+    by (simp add: check_rup.def unassign_covers)
+qed
+
+/// Cutting-planes combinations of stored constraints.
+section Combinations
+
+/// The sum of two constraints, merged in one pass with the cancelled
+/// weight taken from the degree.
+def add_constraints : constraint ℕ → constraint ℕ → constraint ℕ where
+  add_constraints C D =
+    (let (merged, cancelled) = add_terms (summands C) (summands D) in
+     Constraint merged (degree C + degree D - cancelled))
+
+/// The sum of two satisfied constraints is satisfied.
+lemma satisfies_add_constraints:
+    fixes C D : constraint ℕ
+  assumes first: v ⊨ C
+      and second: v ⊨ D
+    shows v ⊨ add_constraints C D
+proof -
+  have total v (fst (add_terms (summands C) (summands D))) + snd (add_terms (summands C) (summands D)) =
+      total v (summands C) + total v (summands D)
+    by (rule add_terms_total)
+  then show ?thesis
+    using first second
+    by (cases add_terms (summands C) (summands D); simp add: add_constraints.def satisfies.def; omega)
+qed
+
+/// The sum $\sum_i c_i C_{j_i}$ of stored constraints with factors, or
+/// nothing when an identifier names no constraint.
+fun gather_scaled : constraint_store → list (ℕ × ℕ) → maybe (constraint ℕ) where
+  gather_scaled store [] = Just (Constraint [] 0)
+| gather_scaled store ((factor, i) # rest) =
+    (case lookup store i of
+       Nothing ⇒ Nothing
+     | Just C ⇒ Maybe.map (add_constraints (Rules.scaling factor C)) (gather_scaled store rest))
+
+/// Divide by the divisor, rounding up, and saturate if asked. Dividing by
+/// one changes nothing and is skipped.
+def round_constraint : ℕ → bool → constraint ℕ → constraint ℕ where
+  round_constraint divisor saturate C =
+    (let divided = (if divisor == 1 then C else Rules.division divisor C) in
+     if saturate then Rules.saturation divided else divided)
+
+/// The combination of a `Combine` step, or nothing when an identifier is
+/// missing or the divisor is zero.
+def combine : constraint_store → list (ℕ × ℕ) → ℕ → bool → maybe (constraint ℕ) where
+  combine store weights divisor saturate =
+    (if divisor == 0 then Nothing else Maybe.map (round_constraint divisor saturate) (gather_scaled store weights))
+
+/// A sum of stored constraints holds under a valuation satisfying the
+/// store.
+lemma gather_scaled_sound:
+  assumes stored: store_satisfied v store
+      and gathered: gather_scaled store weights = Just C
+    shows v ⊨ C
+using gathered
+proof (induct weights arbitrary: C)
+  case Nil
+  then show ?case
+    by (auto simp: satisfies.def)
+next
+  case (Cons w rest sum)
+  obtain factor i where weight: w = (factor, i)
+    by (cases w) auto
+  show ?case
+  proof (cases lookup store i)
+    case Nothing
+    then show ?thesis
+      using Cons.prems weight
+      by simp
+  next
+    case (Just found)
+    have scaled: v ⊨ Rules.scaling factor found
+      using store_satisfied_lookup[OF stored Just]
+      by (rule Rules.satisfies_scaling)
+    obtain others where rest_gathered: gather_scaled store rest = Just others
+                    and result: sum = add_constraints (Rules.scaling factor found) others
+      using Cons.prems weight Just
+      by (cases gather_scaled store rest; auto)
+    have v ⊨ others
+      using rest_gathered
+      by (rule Cons.IH)
+    then show ?thesis
+      using scaled result
+      by (simp add: satisfies_add_constraints)
+  qed
+qed
+
+/// A combination holds under a valuation satisfying the store.
+lemma combine_sound:
+  assumes stored: store_satisfied v store
+      and combined: combine store weights divisor saturate = Just C
+    shows v ⊨ C
+proof -
+  have positive: divisor ≠ 0
+    using combined
+    by (cases divisor == 0; auto simp: combine.def)
+  obtain summed where gathered: gather_scaled store weights = Just summed
+                  and result: C = round_constraint divisor saturate summed
+    using combined positive
+    by (cases gather_scaled store weights; auto simp: combine.def)
+  have satisfied: v ⊨ summed
+    using stored gathered
+    by (rule gather_scaled_sound)
+  have divided: v ⊨ (if divisor == 1 then summed else Rules.division divisor summed)
+    using satisfied Rules.satisfies_division[OF positive satisfied]
+    by (cases divisor == 1; simp)
+  show ?thesis
+    using result divided Rules.satisfies_saturation
+    by (cases saturate; simp add: round_constraint.def)
+qed
+
+/// Fresh variables defined by counting.
+section Definitions
+
+/// The valuation extended by counting: the $m$ variables from `fresh` on
+/// become the order encoding of the number of true literals, and every
+/// other variable keeps its value.
+def counted : ℕ → list (literal ℕ) → (ℕ → bool) → ℕ → bool where
+  counted fresh literals v x =
+    (if fresh ≤? x && (x <? fresh + length literals) then (x - fresh <? count_true v literals) else v x)
+
+/// Counting changes no variable below `fresh`.
+lemma counted_below:
+  assumes below: x < fresh
+    shows counted fresh literals v x = v x
+proof -
+  have (fresh ≤? x) = False
+    using below
+    by (simp add: compare_false; omega)
+  then show ?thesis
+    by (simp add: counted.def)
+qed
+
+/// Literals below `fresh` count the same after the extension.
+lemma count_true_counted:
+  assumes below: allb (λl. literal_index l <? fresh) literals = True
+    shows count_true (counted fresh literals v) literals = count_true v literals
+proof -
+  have counted fresh literals v (literal_index (snd t)) = v (literal_index (snd t))
+      if member: t ∈ [((1 : ℕ), l) | l ← literals] for t
+  proof -
+    obtain l where term: t = ((1 : ℕ), l)
+               and listed: l ∈ literals
+      using member
+      by auto
+    have (literal_index l <? fresh) = True
+      using below listed
+      by (simp only: true_iff allb_member; blast)
+    then have literal_index l < fresh
+      by (simp add: compare_less_true)
+    then show ?thesis
+      using term
+      by (simp add: counted_below)
+  qed
+  then have total (counted fresh literals v) [((1 : ℕ), l) | l ← literals] = total v [((1 : ℕ), l) | l ← literals]
+    by (rule total_agree)
+  then show ?thesis
+    by (simp only: count_true.def)
+qed
+
+/// The fresh variables of the extension order-encode the count.
+lemma counted_encodes:
+  assumes below: allb (λl. literal_index l <? fresh) literals = True
+    shows order_encodes (counted fresh literals v) (fresh + ·) (length literals)
+      (count_true (counted fresh literals v) literals)
+proof -
+  have counted fresh literals v (fresh + j) = (j <? count_true v literals) if inside: j < length literals for j
+  proof -
+    have lower: fresh ≤ fresh + j
+      by omega
+    have upper: fresh + j < fresh + length literals
+      using inside
+      by omega
+    have (fresh ≤? fresh + j) = True
+      using lower
+      by (simp add: compare_true)
+    moreover have (fresh + j <? fresh + length literals) = True
+      using upper
+      by (simp add: compare_less_true)
+    ultimately show ?thesis
+      by (simp add: counted.def)
+  qed
+  then show ?thesis
+    using count_true_counted[OF below]
+    by (simp add: order_encodes.def)
+qed
+
+/// Logs and their checker.
+section Checking
+
+/// One step of a proof log. Constraints are named by identifiers, numbered
+/// in the order they were stored, starting with the hypotheses.
+data step
+  = /// A constraint implied by unit propagation through the hinted
+    /// constraints, starting from its negation.
+    Rup (constraint ℕ) (list ℕ)
+  | /// The sum of stored constraints times factors, divided by a positive
+    /// divisor and saturated when the flag is set.
+    Combine (list (ℕ × ℕ)) ℕ bool
+  | /// Fresh variables for the order encoding of the number of true
+    /// literals, with their counting constraints.
+    Define (list (literal ℕ))
+  | /// Remove the constraints under the identifiers.
+    Delete (list ℕ)
+
+/// Check the steps in order. Accept as soon as a valid `Rup` or `Combine`
+/// step derives a contradictory constraint. Reject a failed check or a log
+/// that ends without such a step. Check new constraints against the current
+/// variable limit and raise the limit for fresh counting outputs.
+fun check : ℕ → constraint_store → assignment_array → list step → bool where
+  check fresh store assignment [] = False
+| check fresh store assignment (Rup C hints # steps) =
+    (let (accepted, restored) = check_rup store assignment C hints in
+     if accepted && bounded fresh C then
+       (if Rules.contradictory C then True else check fresh (adjoin store C) restored steps)
+     else False)
+| check fresh store assignment (Combine weights divisor saturate # steps) =
+    (case combine store weights divisor saturate of
+       Nothing ⇒ False
+     | Just C ⇒
+         (if bounded fresh C then
+            (if Rules.contradictory C then True else check fresh (adjoin store C) assignment steps)
+          else False))
+| check fresh store assignment (Define literals # steps) =
+    (let width = fresh + length literals in
+     let defined = counting literals (λj. fresh + j) in
+     if allb (λl. literal_index l <? fresh) literals && allb (bounded width) defined then
+       check width (push_all store defined) (grow assignment (length literals)) steps
+     else False)
+| check fresh store assignment (Delete identifiers # steps) =
+    check fresh (delete_constraints store identifiers) assignment steps
+
+/// A satisfied constraint cannot be contradictory. If checking cannot
+/// succeed after adjoining it, this step cannot succeed either.
+lemma check_adopt:
+    fixes C : constraint ℕ
+  assumes holds: u ⊨ C
+      and continued: (if Rules.contradictory C then True else check fresh (adjoin store C) assignment steps) = True
+      and later: check fresh (adjoin store C) assignment steps = True ⇒ ⊥
+    shows ⊥
+proof (cases Rules.contradictory C)
+  case True
+  then show ?thesis
+    using Rules.contradictory_unsatisfied[of u C] holds
+    by simp
+next
+  case False
+  then show ?thesis
+    using continued later
+    by simp
+qed
+
+/// No valuation satisfies a bounded store from which a log checks, with
+/// an empty assignment. A definition extends the valuation by counting.
+lemma check_sound:
+  assumes cleared: value assignment = ∅
+      and limited: bounded_store fresh store
+      and stored: store_satisfied u store
+      and checked: check fresh store assignment steps = True
+    shows ⊥
+using cleared limited stored checked
+proof (induct steps arbitrary: fresh store assignment u)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest width current array valuation)
+  have cleared: value array = ∅
+    using Cons.prems
+    by blast
+  have limited: bounded_store width current
+    using Cons.prems
+    by blast
+  have stored: store_satisfied valuation current
+    using Cons.prems
+    by blast
+  have checked: check width current array (s # rest) = True
+    using Cons.prems
+    by blast
+  show ?case
+  proof (cases s)
+    case (Rup C hints)
+    obtain accepted restored where result: check_rup current array C hints = (accepted, restored)
+      by (cases check_rup current array C hints) auto
+    have passed: accepted = True
+     and within: bounded width C = True
+     and continued: (if Rules.contradictory C then True else check width (adjoin current C) restored rest) = True
+      using checked Rup result
+      by (cases accepted; cases bounded width C; auto)
+    have fst (check_rup current array C hints) = True
+      using result passed
+      by simp
+    then have holds: valuation ⊨ C
+      by (rule check_rup_sound[OF cleared stored])
+    have value (snd (check_rup current array C hints)) = ∅
+      by (rule check_rup_open[OF cleared])
+    then have restored_cleared: value restored = ∅
+      using result
+      by simp
+    show ?thesis
+      using holds continued Cons.IH[OF restored_cleared bounded_store_adjoin[OF limited within] store_satisfied_adjoin[OF stored holds]]
+      by (rule check_adopt)
+  next
+    case (Combine weights divisor saturate)
+    obtain C where combined: combine current weights divisor saturate = Just C
+      using checked Combine
+      by (cases combine current weights divisor saturate; auto)
+    have within: bounded width C = True
+     and continued: (if Rules.contradictory C then True else check width (adjoin current C) array rest) = True
+      using checked Combine combined
+      by (cases bounded width C; auto)
+    have holds: valuation ⊨ C
+      using stored combined
+      by (rule combine_sound)
+    show ?thesis
+      using holds continued Cons.IH[OF cleared bounded_store_adjoin[OF limited within] store_satisfied_adjoin[OF stored holds]]
+      by (rule check_adopt)
+  next
+    case (Define literals)
+    have below: allb (λl. literal_index l <? width) literals = True
+     and defined_within: allb (bounded (width + length literals)) (counting literals (width + ·)) = True
+     and continued: check (width + length literals) (push_all current (counting literals (width + ·)))
+        (grow array (length literals)) rest = True
+      using checked Define
+      by (cases allb (λl. literal_index l <? width) literals;
+          cases allb (bounded (width + length literals)) (counting literals (width + ·)); auto)
+    have agree: ∀x. x < width ⇒ valuation x = counted width literals valuation x
+      using counted_below
+      by auto
+    have old: store_satisfied (counted width literals valuation) current
+      by (rule store_satisfied_agree[OF agree stored limited])
+    have new: counted width literals valuation ⊨ counting literals (width + ·)
+      using counted_encodes[OF below]
+      by (rule satisfies_counting)
+    have extended_stored: store_satisfied (counted width literals valuation)
+        (push_all current (counting literals (width + ·)))
+      by (rule store_satisfied_push_all[OF old new])
+    have each: ∀D. D ∈ counting literals (width + ·) ⇒ bounded (width + length literals) D = True
+      using defined_within
+      by (simp only: true_iff allb_member; blast)
+    have larger: width ≤ width + length literals
+      by omega
+    have widened: bounded_store (width + length literals) current
+      by (rule bounded_store_mono[OF larger limited])
+    have extended_limited: bounded_store (width + length literals)
+        (push_all current (counting literals (width + ·)))
+      by (rule bounded_store_push_all[OF widened each])
+    have grown: value (grow array (length literals)) = ∅
+      using cleared
+      by (simp add: value_grow)
+    show ?thesis
+      using Cons.IH[OF grown extended_limited extended_stored continued]
+      by simp
+  next
+    case (Delete identifiers)
+    have continued: check width (delete_constraints current identifiers) array rest = True
+      using checked Delete
+      by simp
+    show ?thesis
+      using Cons.IH[OF cleared bounded_store_delete[OF limited] store_satisfied_delete[OF stored] continued]
+      by simp
+  qed
+qed
+
+/// A log refutes hypotheses over the variables below `variables` when it
+/// checks from the store of the hypotheses and the empty assignment.
+def refutes : ℕ → list (constraint ℕ) → list step → bool where
+  refutes variables hypotheses steps =
+    (if allb (bounded variables) hypotheses then
+       check variables (push_all Array.empty hypotheses) (Array.make variables Nothing) steps
+     else False)
+
+/// The checker is sound: hypotheses with an accepted log are
+/// unsatisfiable.
+theorem refutes_sound:
+    fixes hypotheses : list (constraint ℕ)
+  assumes refuted: refutes variables hypotheses steps = True
+    shows ¬satisfiable hypotheses
+proof
+  assume satisfiable hypotheses
+  then obtain v where satisfied: v ⊨ hypotheses
+    by (auto simp: satisfiable.def)
+  have within: allb (bounded variables) hypotheses = True
+   and checked: check variables (push_all Array.empty hypotheses) (Array.make variables Nothing) steps = True
+    using refuted
+    by (cases allb (bounded variables) hypotheses; auto simp: refutes.def)
+  have empty_stored: store_satisfied v Array.empty
+    by (simp add: store_satisfied.def lookup.def)
+  have empty_limited: bounded_store variables Array.empty
+    by (simp add: bounded_store.def lookup.def)
+  have each: ∀C. C ∈ hypotheses ⇒ bounded variables C = True
+    using within
+    by (simp only: true_iff allb_member; blast)
+  have stored: store_satisfied v (push_all Array.empty hypotheses)
+    by (rule store_satisfied_push_all[OF empty_stored satisfied])
+  have limited: bounded_store variables (push_all Array.empty hypotheses)
+    by (rule bounded_store_push_all[OF empty_limited each])
+  have cleared: value (Array.make variables Nothing) = ∅
+    by simp
+  show ⊥
+    by (rule check_sound[OF cleared limited stored checked])
+qed
+
+/// Small logs, computed by the kernel.
+section Examples
+
+/// Add all $2n+1$ pigeonhole constraints in a single step. The pigeons
+/// give $\sum x_{p,h} \ge n+1$ and the holes give $\sum \bar x_{p,h} \ge n^2$.
+/// Cancelling the $n(n+1)$ pairs $x_{p,h}+\bar x_{p,h}$ leaves $0 \ge 1$.
+def pigeonhole_log : ℕ → list step where
+  pigeonhole_log n = [Combine [(1, i) | i ← [0 ..< 2 ⋅ n + 1]] 1 False]
+
+/// Four pigeons do not fit in three holes: the checker accepts the single
+/// combination.
+example pigeonhole_refuted:
+  shows refutes 12 (Rules.pigeonhole 3) (pigeonhole_log 3) = True
+by compute
+
+/// The four-pigeon instance is unsatisfiable.
+corollary pigeonhole_unsatisfiable:
+  shows ¬satisfiable (Rules.pigeonhole 3)
+using pigeonhole_refuted
+by (rule refutes_sound)
+
+/// The four clauses over two variables are refuted by two propagation
+/// steps: the first derives $x_1$, the second $0 \ge 1$.
+example clauses_propagated:
+  shows refutes 2
+      [of_clause [Positive 0; Positive 1]; of_clause [Negative 0; Positive 1]; of_clause [Positive 0; Negative 1];
+       of_clause [Negative 0; Negative 1]]
+      [Rup (Constraint [(1, Positive 1)] 1) [4; 0; 1]; Rup (Constraint [] 1) [4; 2; 3]] =
+    True
+by compute
+
+/// At least two and at most one of three literals: a definition counts
+/// them in $x_3, x_4, x_5$, the bounds become $x_3 + x_4 + x_5 \ge 2$ and
+/// $\bar x_3 + \bar x_4 + \bar x_5 \ge 2$, propagation derives $x_4$ and
+/// then the contradiction.
+example counted_contradiction:
+  shows refutes 3
+      [Constraint [(1, Positive 0); (1, Positive 1); (1, Positive 2)] 2;
+       Constraint [(1, Negative 0); (1, Negative 1); (1, Negative 2)] 2]
+      [Define [Positive 0; Positive 1; Positive 2]; Combine [(1, 0); (1, 2)] 1 False;
+       Rup (Constraint [(1, Positive 4)] 1) [7; 5; 6]; Combine [(1, 1); (1, 3)] 1 False;
+       Rup (Constraint [] 1) [7; 4; 8]] =
+    True
+by compute
+
+/// The first three hints alone do not establish a conflict for four
+/// pigeons and three holes. The checker rejects this step.
+example forged_refused:
+  shows refutes 12 (Rules.pigeonhole 3) [Rup (Constraint [] 1) [0; 1; 2]] = False
+by compute
+
+/// The chain $x_0$, $x_i \Rightarrow x_{i+1}$ for $i < n$, and $\bar x_n$.
+def chain : ℕ → list (constraint ℕ) where
+  chain n =
+    Constraint [(1, Positive 0)] 1 # [of_clause [Negative i; Positive (Suc i)] | i ← [0 ..< n]] ++
+      [Constraint [(1, Negative n)] 1]
+
+/// For $n>0$, derive $x_1,\dots,x_n$ in turn by propagation, then derive
+/// $0 \ge 1$. At $n=0$ the final hints both name the negative unit clause.
+def chain_log : ℕ → list step where
+  chain_log n =
+    [Rup (Constraint [(1, Positive (Suc k))] 1) [n + 2 + k; (if k == 0 then 0 else n + 1 + k); Suc k] | k ← [0 ..< n]] ++
+      [Rup (Constraint [] 1) [2 ⋅ n + 1; n + 1]]
+
+/// The chain of length $50$: $51$ propagation steps.
+example chain_refuted:
+  shows refutes 51 (chain 50) (chain_log 50) = True
+by compute

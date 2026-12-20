@@ -1,0 +1,884 @@
+/// Word-level rewriting of the bit-vector nodes of a term table: the view of
+/// a table that the rewriter of `Logic.SMT.BitVector.Theory.Rewrite.Basic`
+/// reads, and the value of a rewritten application in the models of the
+/// table.
+///
+/// The [view][`table_view`] gives the width of every bit-vector node, and the
+/// operator and arguments of every node that applies a bit-vector operator,
+/// other than a comparison, to bit-vector nodes at the sort that the width
+/// rule gives ([`node_application`]). In every model of the table whose
+/// bit-vector operators have their meanings, the bitvectors that the nodes
+/// denote agree with the view ([`table_view_agrees`]).
+///
+/// [`rewrite_application`] is the preprocessor's hook. It rewrites the
+/// application of an operator to nodes of the table at a sort, when the
+/// width rule gives the application that sort and the rewrite
+/// [fits][`rewrite_fits`] it: a node of that bit-vector sort, an application
+/// to which the width rule gives that sort, or the truth value of a
+/// comparison. The rewrite then denotes what the application denotes
+/// ([`rewrite_application_value`]), as an element of the sort
+/// ([`rewrite_element`]). The hook reads the nodes it inspects only within
+/// the table and never looks a node up, so a certificate checker that
+/// rebuilds the table gets the same rewrites.
+///
+/// The equation of two bit-vector nodes is decided through the view by the
+/// linear forms of `Logic.SMT.BitVector.Theory.Rewrite.Linear`
+/// ([`decide_equation`]); a decided equation holds in every such model
+/// exactly when it is decided true ([`decide_equation_value`]).
+///
+/// A certificate may add to a table the bit-vector applications that
+/// rewriting builds. [`defined_bitvector`] admits a node that applies a
+/// bit-vector operator to bit-vector nodes at the sort that the width rule
+/// gives, a comparison at the Boolean sort. Under meanings that give the
+/// bit-vector operators their meanings, such a node gives an element of its
+/// sort from elements of its arguments' sorts ([`defined_bitvector_defined`]).
+///
+/// During search, the theory solver decides the equation of two bit-vector
+/// nodes by their linear forms when it can ([`equation_truth`]), and adds the
+/// unit clause of its truth. A certificate's equation leaf is validated by
+/// recomputing the decision ([`validate_equation`]); a valid clause is a
+/// theory lemma of every table whose bit-vector operators have their
+/// meanings ([`validate_equation_sound`]).
+///
+/// An acyclic extension of a table views the nodes of the table as the
+/// table does ([`table_view_extends`]), and the arguments of the
+/// applications that the table's view gives are nodes of the table
+/// ([`table_view_closed`]). So the extension rewrites the applications of
+/// nodes of the table as the table does, to nodes of the table
+/// ([`rewrite_application_extends`], [`rewrite_application_within`]),
+/// since two such views rewrite alike
+/// (`Logic.SMT.BitVector.Theory.Rewrite.Basic.rewrite_node_agree`); it
+/// decides the equation nodes of the table as the table does
+/// ([`equation_truth_extends`]), and the
+/// validation of an equation leaf accepts in every acyclic extension what
+/// it accepts in the table ([`validate_equation_extends`]): the engine can
+/// check a unit clause against the table it sends it in.
+theory Logic.SMT.BitVector.Theory.Rewrite.Table where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+open import Data.List.Basic as List
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+import Data.Word.Bitvector.Basic as Bitvector
+open import Data.Word.Bitvector.Blocks
+open import Foundations.DecidableEquality
+open import Logic.Propositional.CNF.Basic
+open import Logic.SMT.BitVector.Theory.Meaning
+import Logic.SMT.BitVector.Theory.Operator as Bv
+open import Logic.SMT.BitVector.Theory.Rewrite.Basic
+open import Logic.SMT.BitVector.Theory.Rewrite.Linear
+import Logic.SMT.BitVector.Theory.Semantics as Reference
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Semantics
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Validity
+open import Logic.SMT.Theory
+open import Order.Linear
+
+/// The view of a term table.
+section Views
+
+/// The width of a node of a table, when it is a bit-vector node of the
+/// table.
+def table_width : table → ℕ → maybe ℕ where
+  table_width t k = if k <? size t then node_width t k else Nothing
+
+/// The sort that the width rule gives the application of `f` to bit-vector
+/// nodes of a table: the Boolean sort for a comparison, and the bit-vector
+/// sort of the width it assigns otherwise.
+def application_sort : table → Bv.operator → list ℕ → maybe sort where
+  application_sort t f xs =
+    Maybe.map (λw. if Bv.comparison f then Boolean else BitVector w)
+      (Maybe.bind (traverse (table_width t) xs) (Bv.result_width f))
+
+/// The bit-vector operator and arguments of a node of a table that applies
+/// one, other than a comparison, to bit-vector nodes at the sort that the
+/// width rule gives.
+def node_application : table → ℕ → maybe (Bv.operator × list ℕ) where
+  node_application t k =
+    (case operator_of t k of
+       Bits f ⇒
+         (if k <? size t && notb (Bv.comparison f) &&
+             application_sort t f (arguments_of t k) == Just (sort_of t k)
+          then Just (f, arguments_of t k) else Nothing)
+     | _ ⇒ Nothing)
+
+/// Whether the node `k` of a table applies a bit-vector operator to
+/// bit-vector nodes at the sort that the width rule gives
+/// ([`application_sort`]), as the applications that word rewriting builds
+/// do. Comparisons are included, at the Boolean sort.
+def defined_bitvector : table → ℕ → bool where
+  defined_bitvector t k =
+    (case operator_of t k of
+       Bits f ⇒ application_sort t f (arguments_of t k) == Just (sort_of t k)
+     | _ ⇒ False)
+
+/// The view of a table that word rewriting reads: the applications that
+/// [`node_application`] admits, and the width of every bit-vector node.
+def table_view : table → node_view where
+  table_view t =
+    NodeView (node_application t) (table_width t)
+
+/// Rewriting the applications of a table.
+section Rewriting
+
+/// Whether a word rewrite fits a table at the sort of the application it
+/// rewrites: a node of that sort, when it is a bit-vector sort, an
+/// application to which the width rule gives that sort, or a truth value at
+/// the Boolean sort.
+fun rewrite_fits : table → sort → word_rewrite → bool where
+  rewrite_fits t s (Subterm z) =
+    (case s of BitVector _ ⇒ z <? size t && sort_of t z == s | _ ⇒ False) |
+  rewrite_fits t s (Composed g ys) = (application_sort t g ys == Just s) |
+  rewrite_fits _ s (Decided _) = (s == Boolean)
+
+/// The word-level rewrite of the application of `f` to the nodes `xs` of a
+/// table at the sort `s`, when the width rule gives the application that
+/// sort and the rewrite fits it, or `Nothing`.
+def rewrite_application : table → Bv.operator → list ℕ → sort → maybe word_rewrite where
+  rewrite_application t f xs s =
+    if application_sort t f xs == Just s then
+       (case rewrite_node (table_view t) f xs of
+          Just (_, term) ⇒ (if rewrite_fits t s term then Just term else Nothing)
+        | Nothing ⇒ Nothing)
+     else Nothing
+
+/// The element a word rewrite denotes at a sort: the element of a node, the
+/// meaning of an operator on the elements of nodes, or a truth value.
+fun rewrite_element : denotation α δ → sort → word_rewrite → element α δ where
+  rewrite_element N _ (Subterm z) = value N z |
+  rewrite_element N s (Composed g ys) = apply N (Bits g) s (List.map (value N) ys) |
+  rewrite_element _ _ (Decided p) = Proposition (p = True)
+
+/// The values of applications in the models of a table.
+section Values
+
+/// Nodes of a table that have widths denote, in every model, the
+/// bitvectors of those widths that they are.
+lemma node_widths_values:
+  assumes model: models (table_theory sorting meaning t) N
+      and read: traverse (table_width t) xs = Just ws
+    shows List.map (value N) xs = List.map Word [word_of (value N k) | k ← xs] ∧
+      List.map Bitvector.size [word_of (value N k) | k ← xs] = ws
+using read
+proof (induct xs arbitrary: ws)
+  case (Nil widths)
+  then show ?case
+    by simp
+next
+  case (Cons x others widths)
+  obtain w rest where below: x < size t
+                  and width: node_width t x = Just w
+                  and later: traverse (table_width t) others = Just rest
+                  and parts: widths = w # rest
+    using Cons.prems
+    by (cases (x <? size t)) (auto simp: table_width.def Maybe.bind_eq_just Maybe.map_eq_just)
+  have sorted: has_sort sorting (value N x) (BitVector w)
+    using model_sort[OF model below] width
+    by (cases (sort_of t x)) (auto simp: node_width.def)
+  have element: value N x = Word (word_of (value N x)) ∧ Bitvector.size (word_of (value N x)) = w
+    by (rule bit_vector_element[OF sorted])
+  show ?case
+    using Cons.IH[OF later] element parts
+    by simp
+qed
+
+/// Elements of the sorts of nodes that have widths are the bitvectors of
+/// those widths that they are.
+lemma node_widths_elements:
+  assumes read: traverse (table_width t) xs = Just ws
+      and sorted: ∀a. a ∈ xs ⇒ has_sort sorting (v a) (sort_of t a)
+    shows List.map v xs = List.map Word [word_of (v k) | k ← xs] ∧
+      List.map Bitvector.size [word_of (v k) | k ← xs] = ws
+using read sorted
+proof (induct xs arbitrary: ws)
+  case (Nil widths)
+  then show ?case
+    by simp
+next
+  case (Cons x others widths)
+  obtain w rest where width: node_width t x = Just w
+                  and later: traverse (table_width t) others = Just rest
+                  and parts: widths = w # rest
+    using Cons.prems(1)
+    by (cases (x <? size t)) (auto simp: table_width.def Maybe.bind_eq_just Maybe.map_eq_just)
+  have element_sort: has_sort sorting (v x) (BitVector w)
+    using Cons.prems(2) width
+    by (cases (sort_of t x)) (auto simp: node_width.def)
+  have element: v x = Word (word_of (v x)) ∧ Bitvector.size (word_of (v x)) = w
+    by (rule bit_vector_element[OF element_sort])
+  have others_sorted: ∀a. a ∈ others ⇒ has_sort sorting (v a) (sort_of t a)
+    using Cons.prems(2)
+    by simp
+  show ?case
+    using Cons.IH[OF later others_sorted] element parts
+    by simp
+qed
+
+/// Nodes that have widths lie in the table.
+lemma node_widths_below:
+  assumes read: traverse (table_width t) xs = Just ws
+    shows within t xs
+using read
+proof (induct xs arbitrary: ws)
+  case (Nil widths)
+  then show ?case
+    by (simp add: within.def)
+next
+  case (Cons x others widths)
+  have below: x < size t
+    using Cons.prems
+    by (cases (x <? size t)) (auto simp: table_width.def true_iff)
+  obtain rest where later: traverse (table_width t) others = Just rest
+    using Cons.prems below
+    by (auto simp: table_width.def true_iff)
+  show ?case
+    using Cons.IH[OF later] below Cons.prems
+    by (auto simp: within.def)
+qed
+
+/// The sort that the width rule gives an application comes from the widths
+/// of its arguments.
+lemma application_sort_just:
+  assumes sorted: application_sort t f xs = Just s
+    shows ∃ws w. traverse (table_width t) xs = Just ws ∧ Bv.result_width f ws = Just w ∧
+      s = (if Bv.comparison f then Boolean else BitVector w)
+using sorted
+by (auto simp: application_sort.def Maybe.bind_eq_just Maybe.map_eq_just)
+
+/// In a model whose bit-vector operators have their meanings, an application
+/// to bit-vector nodes at the sort that the width rule gives denotes the
+/// element at that sort of the bitvector that the reference semantics gives
+/// the bitvectors of its arguments.
+lemma application_element:
+  assumes model: models (table_theory sorting meaning t) N
+      and meant: bitvector_meaning (apply N)
+      and sorted: application_sort t f xs = Just s
+    shows ∃c. Reference.apply f [word_of (value N k) | k ← xs] = Just c ∧
+      apply N (Bits f) s (List.map (value N) xs) = element_at s c
+proof -
+  obtain ws w where widths: traverse (table_width t) xs = Just ws
+                and admitted: Bv.result_width f ws = Just w
+    using application_sort_just[OF sorted]
+    by blast
+  have denoted: List.map (value N) xs = List.map Word [word_of (value N k) | k ← xs] ∧
+      List.map Bitvector.size [word_of (value N k) | k ← xs] = ws
+    by (rule node_widths_values[OF model widths])
+  obtain c where applied: Reference.apply f [word_of (value N k) | k ← xs] = Just c
+    using Reference.apply_admitted[of f ([word_of (value N k) | k ← xs]) w] admitted denoted
+    by auto
+  show ?thesis
+    using applied denoted meant
+    by (auto simp: bitvector_meaning.def)
+qed
+
+/// In every model whose bit-vector operators have their meanings, the
+/// bitvectors that the nodes of a table denote agree with the table's view.
+lemma table_view_agrees:
+  assumes model: models (table_theory sorting meaning t) N
+      and meant: bitvector_meaning (apply N)
+    shows agrees (table_view t) (λk. word_of (value N k))
+proof -
+  have applied: Reference.apply f [word_of (value N x) | x ← xs] = Just (word_of (value N k))
+    if read: node_application t k = Just (f, xs)
+    for k f xs
+  proof -
+    have checks: operator_of t k = Bits f ∧ k < size t ∧ Bv.comparison f = False ∧
+        application_sort t f xs = Just (sort_of t k) ∧ arguments_of t k = xs
+      using read
+      by (cases (operator_of t k)) (auto simp: node_application.def true_iff)
+    obtain ws w where widths: traverse (table_width t) xs = Just ws
+                  and admitted: Bv.result_width f ws = Just w
+                  and sorted: sort_of t k = BitVector w
+      using application_sort_just[of t f xs (sort_of t k)] checks
+      by auto
+    obtain c where evaluated: Reference.apply f [word_of (value N x) | x ← xs] = Just c
+               and element: apply N (Bits f) (sort_of t k) (List.map (value N) xs) =
+                 element_at (sort_of t k) c
+      using application_element[OF model meant, of f xs (sort_of t k)] checks
+      by blast
+    have node: value N k = apply N (Bits f) (sort_of t k) (List.map (value N) xs)
+      using model_value[OF model, of k] checks
+      by simp
+    show ?thesis
+      using evaluated element node sorted
+      by simp
+  qed
+  have sized: Bitvector.size (word_of (value N k)) = w
+    if width: width_of (table_view t) k = Just w
+    for k w
+  proof -
+    have checks: k < size t ∧ sort_of t k = BitVector w
+      using width
+      by (cases (k <? size t); cases (sort_of t k)) (auto simp: table_view.def table_width.def node_width.def)
+    have sorted: has_sort sorting (value N k) (BitVector w)
+      using model_sort[OF model, of k] checks
+      by simp
+    show ?thesis
+      using bit_vector_element[OF sorted]
+      by blast
+  qed
+  show ?thesis
+    using applied sized
+    by (auto simp: agrees.def table_view.def)
+qed
+
+/// The rewrite of an application fits the table at the application's sort.
+lemma rewrite_application_fits:
+  assumes rewritten: rewrite_application t f xs s = Just term
+    shows rewrite_fits t s term = True
+proof -
+  have sorted: application_sort t f xs = Just s
+    using rewritten
+    by (cases (application_sort t f xs == Just s)) (auto simp: rewrite_application.def true_iff)
+  show ?thesis
+    using rewritten sorted
+    by (cases (rewrite_node (table_view t) f xs)) (auto simp: rewrite_application.def true_iff)
+qed
+
+/// Rewriting an application keeps its value: in every model whose
+/// bit-vector operators have their meanings, the rewrite of the application
+/// of `f` to the nodes `xs` at the sort `s` denotes what `f` denotes at `s`
+/// on the elements of `xs`.
+theorem rewrite_application_value:
+  assumes model: models (table_theory sorting meaning t) N
+      and meant: bitvector_meaning (apply N)
+      and rewritten: rewrite_application t f xs s = Just term
+    shows rewrite_element N s term = apply N (Bits f) s (List.map (value N) xs)
+proof -
+  have sorted: application_sort t f xs = Just s
+    using rewritten
+    by (cases (application_sort t f xs == Just s)) (auto simp: rewrite_application.def true_iff)
+  obtain rule where found: rewrite_node (table_view t) f xs = Just (rule, term)
+                and fits: rewrite_fits t s term = True
+    using rewritten sorted
+    by (cases (rewrite_node (table_view t) f xs)) (auto simp: rewrite_application.def true_iff)
+  obtain c where applied: Reference.apply f [word_of (value N k) | k ← xs] = Just c
+             and target: apply N (Bits f) s (List.map (value N) xs) = element_at s c
+    using application_element[OF model meant sorted]
+    by blast
+  have evaluated: evaluate_rewrite (λk. word_of (value N k)) term = Just c
+    using rewrite_node_sound[OF found table_view_agrees[OF model meant]] applied
+    by simp
+  show ?thesis
+  proof (cases term)
+    case (Subterm z)
+    obtain w where sort: s = BitVector w
+               and below: z < size t
+               and same: sort_of t z = s
+      using fits Subterm
+      by (cases s) (auto simp: true_iff)
+    have sorted_node: has_sort sorting (value N z) (BitVector w)
+      using model_sort[OF model below] same sort
+      by simp
+    have element: value N z = Word (word_of (value N z))
+      using bit_vector_element[OF sorted_node]
+      by blast
+    show ?thesis
+      using Subterm evaluated element target sort
+      by simp
+  next
+    case (Composed g ys)
+    have composed: application_sort t g ys = Just s
+      using fits Composed
+      by (simp add: true_iff)
+    obtain d where inner: Reference.apply g [word_of (value N k) | k ← ys] = Just d
+               and meant_inner: apply N (Bits g) s (List.map (value N) ys) = element_at s d
+      using application_element[OF model meant composed]
+      by blast
+    show ?thesis
+      using Composed evaluated inner meant_inner target
+      by simp
+  next
+    case (Decided p)
+    have boolean: s = Boolean
+      using fits Decided
+      by (simp add: true_iff)
+    show ?thesis
+      using Decided evaluated target boolean
+      by (cases p) simp
+  qed
+qed
+
+/// Equations decided by linear forms.
+section Equations
+
+/// A node of known width in the view of a table denotes, in every model of
+/// the table, the bitvector it is.
+lemma view_width_element:
+  assumes model: models (table_theory sorting meaning t) N
+      and width: width_of (table_view t) k = Just w
+    shows value N k = Word (word_of (value N k))
+proof -
+  have checks: k < size t ∧ sort_of t k = BitVector w
+    using width
+    by (cases (k <? size t); cases (sort_of t k)) (auto simp: table_view.def table_width.def node_width.def)
+  have sorted: has_sort sorting (value N k) (BitVector w)
+    using model_sort[OF model, of k] checks
+    by simp
+  show ?thesis
+    using bit_vector_element[OF sorted]
+    by blast
+qed
+
+/// A decided equation of two nodes of a table holds, in every model whose
+/// bit-vector operators have their meanings, exactly when it is decided
+/// true.
+theorem decide_equation_value:
+  assumes model: models (table_theory sorting meaning t) N
+      and meant: bitvector_meaning (apply N)
+      and decided: decide_equation (table_view t) x y = Just p
+    shows value N x = value N y ⇔ p = True
+proof -
+  obtain w where common: common_width (table_view t) x y = Just w
+    using decided
+    by (cases (common_width (table_view t) x y)) (auto simp: decide_equation.def)
+  have widths: width_of (table_view t) x = Just w ∧ width_of (table_view t) y = Just w
+    using common
+    by (cases (width_of (table_view t) x); cases (width_of (table_view t) y))
+      (auto simp: common_width.def width_is.def true_iff)
+  obtain c where left: value N x = Word c
+    using view_width_element[OF model, of x w] widths
+    by blast
+  obtain d where right: value N y = Word d
+    using view_width_element[OF model, of y w] widths
+    by blast
+  have words: word_of (value N x) = word_of (value N y) ⇔ p = True
+    using decide_equation_sound[OF decided table_view_agrees[OF model meant]]
+    by simp
+  show ?thesis
+    using words left right
+    by simp
+qed
+
+/// The bit-vector applications that a certificate may add.
+section Defined applications
+
+/// A bit-vector application that [`defined_bitvector`] admits is defined
+/// under meanings that give the bit-vector operators their meanings: on
+/// elements of its arguments' sorts it denotes the element at its sort of
+/// the bitvector that the reference semantics gives their bitvectors, which
+/// has that sort, as a proposition for a comparison and as a bitvector of the
+/// width that the width rule gives otherwise.
+theorem defined_bitvector_defined:
+  assumes bitvectors: ∀f. meaning f ⇒ bitvector_meaning f
+      and admitted: defined_bitvector t k = True
+    shows defined_by sorting meaning t k
+proof -
+  obtain g where operation: operator_of t k = Bits g
+             and sorted: application_sort t g (arguments_of t k) = Just (sort_of t k)
+    using admitted
+    by (cases (operator_of t k)) (auto simp: defined_bitvector.def)
+  obtain ws w where widths: traverse (table_width t) (arguments_of t k) = Just ws
+                and admitted_width: Bv.result_width g ws = Just w
+                and result_sort: sort_of t k = (if Bv.comparison g then Boolean else BitVector w)
+    using application_sort_just[OF sorted]
+    by blast
+  have sorted_result: has_sort sorting
+      (f (operator_of t k) (sort_of t k) (List.map v (arguments_of t k))) (sort_of t k)
+    if meant: meaning f
+   and arguments_sorted: ∀a. a ∈ arguments_of t k ⇒ has_sort sorting (v a) (sort_of t a)
+    for f v
+  proof -
+    let ?bs = [word_of (v a) | a ← arguments_of t k]
+    have elements: List.map v (arguments_of t k) = List.map Word ?bs ∧
+        List.map Bitvector.size ?bs = ws
+      by (rule node_widths_elements[OF widths arguments_sorted])
+    obtain c where applied: Reference.apply g ?bs = Just c
+      using Reference.apply_admitted[of g ?bs w] admitted_width elements
+      by auto
+    have sized: Bitvector.size c = w
+      using Reference.size_apply[of g ?bs w c] admitted_width elements applied
+      by auto
+    have denoted: f (Bits g) (sort_of t k) (List.map Word ?bs) = element_at (sort_of t k) c
+      using bitvectors meant applied
+      by (auto simp: bitvector_meaning.def)
+    show ?thesis
+      using operation elements denoted result_sort sized
+      by (cases (Bv.comparison g)) auto
+  qed
+  show ?thesis
+    using sorted_result
+    by (auto simp: defined_by.def)
+qed
+
+/// Equations decided during search.
+section Decided equations
+
+/// The truth value that linear forms decide for the equation of a pair of
+/// nodes, or `Nothing` for an undecided equation or another number of nodes.
+fun pair_truth : table → list ℕ → maybe bool where
+  pair_truth t [x; y] = decide_equation (table_view t) x y |
+  pair_truth _ _ = Nothing
+
+/// The truth value that linear forms decide for the equation node `e` of a
+/// table, or `Nothing` when `e` is not an equation node of the table or its
+/// equation is undecided.
+def equation_truth : table → ℕ → maybe bool where
+  equation_truth t e =
+    if e <? size t && operator_of t e == Equal then pair_truth t (arguments_of t e) else Nothing
+
+/// Whether a clause is the unit clause of the truth of an equation node that
+/// linear forms decide: the node, positive when the equation is decided true
+/// and negated when it is decided false.
+fun validate_equation : table → clause ℕ → bool where
+  validate_equation t [Positive e] = (equation_truth t e == Just True) |
+  validate_equation t [Negative e] = (equation_truth t e == Just False) |
+  validate_equation _ _ = False
+
+/// A truth value decided for a list of nodes is that of the equation of a
+/// pair of nodes.
+lemma pair_truth_pair:
+  assumes decided: pair_truth t xs = Just p
+    shows ∃x y. xs = [x; y] ∧ decide_equation (table_view t) x y = Just p
+using decided
+by (induct t xs rule: pair_truth.induct) auto
+
+/// An equation decided by linear forms holds, in every model of the table
+/// whose bit-vector operators have their meanings, exactly when it is
+/// decided true.
+lemma equation_truth_holds:
+  assumes model: models (table_theory sorting meaning t) I
+      and meant: bitvector_meaning (apply I)
+      and decided: equation_truth t e = Just p
+    shows holds (table_theory sorting meaning t) I e ⇔ p = True
+proof -
+  have position: e < size t
+    using decided
+    by (cases (e <? size t)) (auto simp: equation_truth.def)
+  have operator: operator_of t e = Equal
+    using decided
+    by (cases (operator_of t e == Equal)) (auto simp: equation_truth.def true_iff)
+  have paired: pair_truth t (arguments_of t e) = Just p
+    using decided operator
+    by (cases (e <? size t)) (auto simp: equation_truth.def)
+  obtain x y where arguments: arguments_of t e = [x; y]
+               and linear: decide_equation (table_view t) x y = Just p
+    using pair_truth_pair[OF paired]
+    by blast
+  have equation: holds (table_theory sorting meaning t) I e ⇔ value I x = value I y
+    by (rule holds_equal[OF model position operator arguments])
+  show ?thesis
+    using equation decide_equation_value[OF model meant linear]
+    by blast
+qed
+
+/// A valid clause is the unit clause of a decided equation node, positive
+/// when the equation is decided true.
+lemma validate_equation_unit:
+  assumes valid: validate_equation t c = True
+    shows ∃e. c = [Positive e] ∧ equation_truth t e = Just True ∨
+      c = [Negative e] ∧ equation_truth t e = Just False
+using valid
+by (induct t c rule: validate_equation.induct) (auto simp: true_iff)
+
+/// The clause of a valid equation leaf is a theory lemma of the table under
+/// meanings that give the bit-vector operators their meanings: no model makes
+/// a decided equation differ from its decided truth value.
+theorem validate_equation_sound:
+  assumes bitvectors: ∀f. meaning f ⇒ bitvector_meaning f
+      and valid: validate_equation t c = True
+    shows theory_lemma (table_theory sorting meaning t) c
+proof -
+  obtain e where unit: (c = [Positive e] ∧ equation_truth t e = Just True) ∨
+                   (c = [Negative e] ∧ equation_truth t e = Just False)
+    using validate_equation_unit[OF valid]
+    by blast
+  have truth: holds (table_theory sorting meaning t) I e ⇔ p = True
+    if model: models (table_theory sorting meaning t) I
+   and decided: equation_truth t e = Just p for I p
+  proof -
+    have meant: bitvector_meaning (apply I)
+      using model bitvectors
+      by (simp add: table_theory.def)
+    show ?thesis
+      by (rule equation_truth_holds[OF model meant decided])
+  qed
+  show ?thesis
+    using unit truth
+    by (auto simp: theory_lemma.def consistent.def conjunction_holds_iff)
+qed
+
+/// Extensions.
+section Extensions
+
+/// An extension of a table gives the nodes of the table their widths.
+lemma table_width_extends:
+  assumes extended: extends t t'
+      and below: k < size t
+    shows table_width t' k = table_width t k
+proof -
+  have tested: (k <? size t) = True
+    using below
+    by (simp add: true_iff)
+  show ?thesis
+    using extends_reads[OF extended below] extends_bound_test[OF extended below] tested
+    by (simp add: table_width.def node_width.def)
+qed
+
+/// An extension of a table gives each application of nodes of the table the
+/// sort that the table's width rule gives it.
+lemma application_sort_extends:
+  assumes extended: extends t t'
+      and listed: within t xs
+    shows application_sort t' f xs = application_sort t f xs
+proof -
+  have widths: ∀a. a ∈ xs ⇒ table_width t' a = table_width t a
+    using table_width_extends[OF extended] listed
+    by (simp add: within.def)
+  show ?thesis
+    using traverse_cong[OF widths]
+    by (simp add: application_sort.def)
+qed
+
+/// **An acyclic extension of a table views the nodes of the table as the
+/// table does**: each such node keeps its operator, arguments and sort, and
+/// its arguments are nodes of the table, so they keep their widths.
+lemma table_view_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+    shows ∀j < size t. application_of (table_view t') j = application_of (table_view t) j ∧
+        width_of (table_view t') j = width_of (table_view t) j
+proof -
+  have applications: node_application t' j = node_application t j if inside: j < size t for j
+  proof -
+    have tested: (j <? size t) = True
+      using inside
+      by (simp add: true_iff)
+    have node: operator_of t' j = operator_of t j ∧ arguments_of t' j = arguments_of t j ∧
+        sort_of t' j = sort_of t j
+      by (rule extends_reads[OF extended inside])
+    have listed: within t (arguments_of t j)
+      using acyclic_prefix_bound[OF extended ordered inside]
+      by (simp add: within.def)
+    show ?thesis
+      using node application_sort_extends[OF extended listed] extends_bound_test[OF extended inside] tested
+      by (simp add: node_application.def)
+  qed
+  show ?thesis
+    using table_width_extends[OF extended] applications
+    by (simp add: table_view.def)
+qed
+
+/// The arguments of each application that the view of a table gives a node
+/// of the table are nodes of the table, when an acyclic table extends it.
+lemma table_view_closed:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+    shows ∀j f xs a. j < size t ⇒ application_of (table_view t) j = Just (f, xs) ⇒ a ∈ xs ⇒ a < size t
+proof -
+  have bounded: a < size t
+      if inside: j < size t
+     and applied: node_application t j = Just (f, xs)
+     and member: a ∈ xs
+      for j f xs a
+  proof -
+    have xs = arguments_of t j
+      using applied
+      by (cases (operator_of t j)) (auto simp: node_application.def)
+    then show ?thesis
+      using acyclic_prefix_bound[OF extended ordered inside] member
+      by simp
+  qed
+  show ?thesis
+    using bounded
+    by (simp add: table_view.def)
+qed
+
+/// A word rewrite that mentions only nodes of a table fits an extension of
+/// the table at a sort exactly when it fits the table.
+lemma rewrite_fits_extends:
+  assumes extended: extends t t'
+      and listed: within t (rewrite_nodes term)
+    shows rewrite_fits t' s term = rewrite_fits t s term
+proof (cases term)
+  case (Subterm z)
+  have below: z < size t
+    using listed Subterm
+    by (simp add: within.def)
+  have tested: (z <? size t) = True
+    using below
+    by (simp add: true_iff)
+  show ?thesis
+    using Subterm extends_reads[OF extended below] extends_bound_test[OF extended below] tested
+    by (cases s) auto
+next
+  case (Composed g ys)
+  show ?thesis
+    using Composed application_sort_extends[OF extended] listed
+    by simp
+next
+  case (Decided p)
+  then show ?thesis
+    by simp
+qed
+
+/// **An acyclic extension of a table rewrites the applications of nodes of
+/// the table as the table does**: the two views agree on the nodes of the
+/// table, which are closed under the arguments of applications
+/// ([`rewrite_node_agree`]).
+lemma rewrite_node_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and listed: within t xs
+    shows rewrite_node (table_view t') f xs = rewrite_node (table_view t) f xs
+proof -
+  have below: ∀a. a ∈ xs ⇒ a < size t
+    using listed
+    by (simp add: within.def)
+  show ?thesis
+    by (rule rewrite_node_agree[OF table_view_extends[OF extended ordered] table_view_closed[OF extended ordered]
+      below])
+qed
+
+/// Rewriting an application of nodes of a table yields nodes of the table,
+/// when an acyclic table extends it ([`rewrite_node_below`]).
+lemma rewrite_node_within:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and listed: within t xs
+      and rewritten: rewrite_node (table_view t) f xs = Just (rule, term)
+    shows within t (rewrite_nodes term)
+proof -
+  have below: ∀a. a ∈ xs ⇒ a < size t
+    using listed
+    by (simp add: within.def)
+  show ?thesis
+    using rewrite_node_below[OF table_view_closed[OF extended ordered] below rewritten]
+    by (simp add: within.def)
+qed
+
+/// **An acyclic extension of a table rewrites each application of nodes of
+/// the table as the table does**: the width rule gives the application the
+/// same sort, the two views rewrite it alike, and the rewrite, which
+/// mentions only nodes of the table, fits the extension exactly when it fits
+/// the table.
+lemma rewrite_application_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and listed: within t xs
+    shows rewrite_application t' f xs s = rewrite_application t f xs s
+proof -
+  have sorted: application_sort t' f xs = application_sort t f xs
+    by (rule application_sort_extends[OF extended listed])
+  have rewrites: rewrite_node (table_view t') f xs = rewrite_node (table_view t) f xs
+    by (rule rewrite_node_extends[OF extended ordered listed])
+  show ?thesis
+  proof (cases (rewrite_node (table_view t) f xs))
+    case Nothing
+    then show ?thesis
+      using sorted rewrites
+      by (simp add: rewrite_application.def)
+  next
+    case (Just found)
+    obtain rule term where pair: found = (rule, term)
+      by (cases found) auto
+    have rewritten: rewrite_node (table_view t) f xs = Just (rule, term)
+      using Just pair
+      by simp
+    have fits: rewrite_fits t' s term = rewrite_fits t s term
+      by (rule rewrite_fits_extends[OF extended rewrite_node_within[OF extended ordered listed rewritten]])
+    show ?thesis
+      using sorted rewrites rewritten fits
+      by (simp add: rewrite_application.def)
+  qed
+qed
+
+/// The rewrite of an application of nodes of a table mentions only nodes of
+/// the table, when an acyclic table extends it.
+lemma rewrite_application_within:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and listed: within t xs
+      and rewritten: rewrite_application t f xs s = Just term
+    shows within t (rewrite_nodes term)
+proof -
+  have sorted: application_sort t f xs = Just s
+    using rewritten
+    by (cases (application_sort t f xs == Just s)) (auto simp: rewrite_application.def true_iff)
+  obtain rule where found: rewrite_node (table_view t) f xs = Just (rule, term)
+    using rewritten sorted
+    by (cases (rewrite_node (table_view t) f xs)) (auto simp: rewrite_application.def true_iff)
+  show ?thesis
+    by (rule rewrite_node_within[OF extended ordered listed found])
+qed
+
+/// **An acyclic extension of a table decides each equation node of the
+/// table as the table does**: the node keeps its operator and arguments,
+/// and the extension's view decides the equation of its arguments as the
+/// table's does ([`decide_equation_agree`]).
+lemma equation_truth_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and below: e < size t
+    shows equation_truth t' e = equation_truth t e
+proof -
+  have tested: (e <? size t) = True
+    using below
+    by (simp add: true_iff)
+  have node: operator_of t' e = operator_of t e ∧ arguments_of t' e = arguments_of t e ∧
+      sort_of t' e = sort_of t e
+    by (rule extends_reads[OF extended below])
+  have pairs: pair_truth t' (arguments_of t e) = pair_truth t (arguments_of t e)
+  proof (cases (arguments_of t e))
+    case Nil
+    then show ?thesis
+      by simp
+  next
+    case (Cons x rest)
+    have left: x < size t
+      using acyclic_prefix_bound[OF extended ordered below] Cons
+      by simp
+    show ?thesis
+    proof (cases rest)
+      case Nil
+      then show ?thesis
+        using Cons
+        by simp
+    next
+      case (Cons y more)
+      have right: y < size t
+        using acyclic_prefix_bound[OF extended ordered below] ‹arguments_of t e = x # rest› Cons
+        by simp
+      have decided: decide_equation (table_view t') x y = decide_equation (table_view t) x y
+        by (rule decide_equation_agree[OF table_view_extends[OF extended ordered]
+          table_view_closed[OF extended ordered] left right])
+      show ?thesis
+        using ‹arguments_of t e = x # rest› Cons decided
+        by (cases more) auto
+    qed
+  qed
+  show ?thesis
+    using node pairs tested extends_bound_test[OF extended below]
+    by (simp add: equation_truth.def)
+qed
+
+/// **The validation of an equation leaf accepts in every acyclic extension
+/// of a table the clauses it accepts in the table**: a decided equation
+/// node is a node of the table, which the extension decides alike.
+lemma validate_equation_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and accepted: validate_equation t c = True
+    shows validate_equation t' c = True
+proof -
+  have kept: equation_truth t' e = equation_truth t e if decided: equation_truth t e = Just b for e b
+  proof -
+    have below: e < size t
+      using decided
+      by (cases (e <? size t)) (auto simp: equation_truth.def true_iff)
+    show ?thesis
+      by (rule equation_truth_extends[OF extended ordered below])
+  qed
+  show ?thesis
+    using accepted kept
+    by (induct t c rule: validate_equation.induct) auto
+qed

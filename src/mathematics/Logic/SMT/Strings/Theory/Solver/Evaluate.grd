@@ -1,0 +1,144 @@
+/// The evaluation of string operations on constant arguments, after the
+/// evaluation of extended functions in cvc5.
+///
+/// A *constant* of a class is a string literal, an integer numeral or a
+/// regular-language constant among its members ([`constant_member`]), read
+/// as `Logic.SMT.Strings.Theory.Schema.string_constant` reads it; a numeral
+/// of an integer term is an integer, which its floor gives. When
+/// the class of every argument of a recorded node `t` has a constant, the
+/// application `u` of the operator of `t` to those constants has the value
+/// that `Logic.SMT.Strings.Theory.Evaluation` computes ([`evaluation`]),
+/// and the lemma `Evaluate u v` states it ([`evaluate_node`]): $[u = v]$
+/// for the literal or numeral `v` of a word or an integer, and $[u]$ or
+/// $[\neg u]$, with `v` the node of $\top$ or $\bot$, for a truth value.
+/// Congruence then makes `t` equal to `u`. A class of strings whose
+/// expansion is letters alone flattens to the literal of their word
+/// (`Logic.SMT.Strings.Theory.Solver.Flatten`), and so has a constant at the
+/// next check.
+///
+/// An integer argument is constant only when its class holds a numeral,
+/// not when arithmetic merely bounds it to one value.
+theory Logic.SMT.Strings.Theory.Solver.Evaluate where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Core.Shape
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Query
+import Logic.SMT.Strings.Theory.Certificate as Leaf
+import Logic.SMT.Strings.Theory.Evaluation as Evaluation
+open import Logic.SMT.Strings.Theory.Nodes
+open import Logic.SMT.Strings.Theory.Schema
+open import Logic.SMT.Strings.Theory.Solver.Lemmas
+open import Logic.SMT.Strings.Theory.Solver.State
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+
+/// Constants.
+section Constants
+
+/// The first constant of a node's class, in ring order from its root, with
+/// the argument it stands for.
+def constant_member : egraph → table → ℕ → maybe (ℕ × Evaluation.argument) where
+  constant_member g terms x =
+    fold_members
+      (λfound m.
+         case found of
+           Just _ ⇒ found
+         | Nothing ⇒
+             (case string_constant terms m of
+                Just a ⇒ Just (m, a)
+              | Nothing ⇒ Nothing))
+      Nothing g x
+
+/// Put the constant of a node's class in front of those of the later
+/// nodes, or give `Nothing` when either is missing.
+def prepend_constant :
+    egraph → table → ℕ → maybe (list (ℕ × Evaluation.argument)) →
+    maybe (list (ℕ × Evaluation.argument)) where
+  prepend_constant g terms x later =
+    (case later of
+       Nothing ⇒ Nothing
+     | Just found ⇒
+         (case constant_member g terms x of
+            Just c ⇒ Just (c # found)
+          | Nothing ⇒ Nothing))
+
+/// The constants of the classes of the nodes, in order, when each has one.
+def constants : egraph → table → list ℕ → maybe (list (ℕ × Evaluation.argument)) where
+  constants g terms xs = foldr (prepend_constant g terms) (Just []) xs
+
+/// The values of applications.
+section Values
+
+/// The operator, the constant argument nodes and the value of the
+/// evaluation of the node `t`: its string operator applied to a constant of
+/// each argument's class, when every argument's class has one and the
+/// application has a value.
+def evaluation : egraph → table → ℕ → maybe (operator × list ℕ × value) where
+  evaluation g terms t =
+    (case (string_operator (operator_of terms t), constants g terms (arguments_of terms t)) of
+       (Just o, Just found) ⇒
+         (let (nodes, arguments) = unzip found in
+          case Evaluation.apply o arguments of
+            Just v ⇒ Just (Text o, nodes, v)
+          | Nothing ⇒ Nothing)
+     | _ ⇒ Nothing)
+
+/// Whether the node `t` is evaluable.
+def evaluable : egraph → table → ℕ → bool where
+  evaluable g terms t = (case evaluation g terms t of Just _ ⇒ True | Nothing ⇒ False)
+
+/// The node of a value: $\top$ or $\bot$ for a truth value, and the
+/// literal of a word or the integer numeral of an integer
+/// (`Logic.SMT.Strings.Theory.Schema.value_shape`), interned; `Nothing` for
+/// any other value.
+def value_node : workspace → value → maybe (workspace × ℕ) where
+  value_node ws value =
+    (case value of
+       Logical b ⇒ Just (ws, if b then truth else falsity)
+     | _ ⇒
+         (case value_shape value of
+            Just w ⇒ Just (intern_shape ws w)
+          | Nothing ⇒ Nothing))
+
+/// Sending evaluations.
+section Sending
+
+/// Send the evaluation of the recorded node `t`, when it is evaluable,
+/// unless it has been sent.
+def evaluate_node : string_state → egraph → workspace → ℕ → string_state × workspace where
+  evaluate_node state g ws t =
+    (case evaluation g (terms ws) t of
+       Nothing ⇒ (state, ws)
+     | Just (o, nodes, value) ⇒
+         (let (built, u) = intern_node ws (Node o nodes (sort_of (terms ws) t)) in
+          case value_node built value of
+            Nothing ⇒ (state, ws)
+          | Just (built, v) ⇒
+              (let reason = Leaf.Evaluate u v in
+               if was_sent state reason then (state, ws)
+               else (record_sent state reason, send_lemma built reason))))
+
+/// Evaluate `remaining` nodes of a recorded vector from the `j`-th.
+fun evaluate_from :
+    (string_state → Vector.vector ℕ) → string_state → egraph → workspace → ℕ → ℕ →
+    string_state × workspace where
+  evaluate_from recorded state g ws j Zero = (state, ws) |
+  evaluate_from recorded state g ws j (Suc remaining) =
+    (let (state, ws) = evaluate_node state g ws (default Zero (Vector.get (recorded state) j)) in
+     evaluate_from recorded state g ws (Suc j) remaining)
+
+/// Evaluate every recorded application of an extended function and every
+/// recorded membership.
+def evaluate_all : string_state → egraph → workspace → string_state × workspace where
+  evaluate_all state g ws =
+    (let (state, ws) = evaluate_from extended state g ws Zero (Vector.size (extended state)) in
+     evaluate_from memberships state g ws Zero (Vector.size (memberships state)))

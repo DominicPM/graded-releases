@@ -1,0 +1,492 @@
+/// Trimming an LRAT refutation to the clauses it needs, with compact
+/// identifiers and early deletions.
+///
+/// A search derives many clauses that its final refutation never uses, and
+/// replaying each of them costs kernel inferences. Trimming walks the log
+/// backwards from the empty clause, as in Heule, Hunt and Wetzler's
+/// backward checking and in `lrat-trim`: a derivation is kept when a kept
+/// derivation hints it, and the hints of a kept derivation become needed in
+/// turn. A clause hinted for the last time by a step is deleted right after
+/// that step, so the checker's store holds only clauses that are still to be
+/// used. Lemmas are kept on the same terms as derivations.
+///
+/// The kept clauses are then renumbered in order. The input clauses keep the
+/// identifiers `0`, …, `m - 1`; original clauses added after the input come
+/// next, in their order in the log, so a client checking against the input
+/// extended by those clauses sees them numbered as the checker numbers its
+/// initial store; the kept derivations and lemmas follow consecutively, as
+/// the checker requires. Trimming only removes steps and renames clauses
+/// consistently, so it keeps every justification of a kept step intact; it
+/// refuses, with `Nothing`, a log whose last record is not the derivation of
+/// the empty clause or that is malformed.
+///
+/// The same walk from any record gives the derivation of its clause
+/// ([`trim_to`]), with its new identifier, and may leave identifiers free
+/// after the original clauses. A client adding clauses of its own to the
+/// checker's initial store, such as the unit clauses of the failed
+/// assumptions of an incremental call, then appends the steps that use
+/// them, without touching the log.
+theory Logic.Propositional.SAT.CDCL.Proof.Trim where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.List.Index
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.SAT.CDCL.Proof.Basic
+open import Order.Linear
+
+/// Backward marking.
+section Backward marking
+
+/// Mark the hints of a kept derivation as needed. The result also lists the
+/// hints that were not needed before: their last use is this derivation.
+fun mark_hints : list ℕ → Array.array bool → list ℕ → Array.array bool × list ℕ where
+  mark_hints [] needed dying = (needed, dying) |
+  mark_hints (h # rest) needed dying =
+    if default True (Array.get needed h) then mark_hints rest needed dying
+    else mark_hints rest (Array.set needed h True) (h # dying)
+
+/// Put a deletion of the given clauses in front of later steps, unless there
+/// is nothing to delete.
+def deleting : list ℕ → list (step γ) → list (step γ) where
+  deleting dying later =
+    (case dying of
+       [] ⇒ later
+     | _ # _ ⇒ Delete dying # later)
+
+/// The needed steps of the records below `e`, in order and with the
+/// engine's identifiers, in front of the needed later steps `later`. The
+/// clause of a record is read only once the record is known to add a clause
+/// that is needed. A deletion has no literals: its words, read as a clause,
+/// would give a clause identifier as the number of literals, and reading
+/// that many words for every deletion takes time quadratic in the log.
+fun keep_below : ℕ → log γ → Array.array bool → list (step γ) → maybe (list (step γ)) where
+  keep_below Zero _ _ later = Just later |
+  keep_below (Suc e) lg needed later =
+    let i = identifier lg e in
+    if notb (default False (Array.get needed i)) then keep_below e lg needed later
+    else
+      (case kind lg e of
+         Just Derived ⇒
+           (let c = decode (literals lg e) in
+            let hs = hints lg e in
+            let (marked, dying) = mark_hints hs needed [] in
+            keep_below e lg marked (Add i c hs # deleting dying later))
+       | Just Certified ⇒
+           (case certificate lg e of
+              Nothing ⇒ Nothing
+            | Just g ⇒
+                let c = decode (literals lg e) in
+                keep_below e lg needed (Lemma i c g # later))
+       | Just Original ⇒ keep_below e lg needed later
+       | Just Deleted ⇒ keep_below e lg needed later
+       | Nothing ⇒ keep_below e lg needed later)
+
+/// **An identifier is marked** as needed when the array says so; an
+/// identifier beyond the array is marked, so that it is never deleted.
+def marked : Array.array bool → ℕ → prop where
+  marked needed j = (default True (Array.get needed j) = True)
+
+/// **Marking hints marks each of them and keeps every earlier mark**; the
+/// array keeps its length, and each hint it lists as dying was listed
+/// already or is one of the hints that was not marked before.
+lemma mark_hints_marks:
+  assumes marking: mark_hints hs needed dying = (marks, dead)
+    shows Array.length marks = Array.length needed ∧
+      (∀h. h ∈ hs ⇒ marked marks h) ∧
+      (∀j. marked needed j ⇒ marked marks j) ∧
+      ∀h. h ∈ dead ⇒ h ∈ dying ∨ h ∈ hs ∧ ¬marked needed h
+using marking
+proof (induct hs arbitrary: needed dying)
+  case Nil
+  then show ?case
+    by auto
+next
+  case (Cons h rest current dropped)
+  show ?case
+  proof (cases (default True (Array.get current h)))
+    case True
+    have mark_hints rest current dropped = (marks, dead)
+      using Cons.prems True
+      by simp
+    then show ?thesis
+      using Cons.IH True
+      by (auto simp: marked.def)
+  next
+    case False
+    let ?set = Array.set current h True
+    obtain b where present: Array.get current h = Just b
+      using False
+      by (cases (Array.get current h)) auto
+    have inside: h < Array.length current
+      using present
+      by (rule Array.get_some_below)
+    have now: marked ?set h
+      using inside
+      by (simp add: marked.def)
+    have kept: marked ?set j
+        if before: marked current j for j
+    proof (cases (h == j))
+      case True
+      then have h = j
+        by simp
+      then show ?thesis
+        using now
+        by blast
+    next
+      case False
+      then have h ≠ j
+        by simp
+      then show ?thesis
+        using before
+        by (simp add: marked.def)
+    qed
+    have mark_hints rest ?set (h # dropped) = (marks, dead)
+      using Cons.prems False
+      by simp
+    then have Array.length marks = Array.length ?set ∧
+        (∀k. k ∈ rest ⇒ marked marks k) ∧
+        (∀j. marked ?set j ⇒ marked marks j) ∧
+        ∀k. k ∈ dead ⇒ k ∈ h # dropped ∨ k ∈ rest ∧ ¬marked ?set k
+      by (rule Cons.IH)
+    then show ?thesis
+      using False now kept
+      by (auto simp: marked.def)
+  qed
+qed
+
+/// **The needed steps below a record come in front of the later ones.**
+lemma keep_below_suffix:
+  assumes kept: keep_below e lg needed later = Just ss
+    shows ∃before. ss = before ++ later
+using kept
+proof (induct e arbitrary: needed later)
+  case (Zero marks rest)
+  then have ss = [] ++ rest
+    by simp
+  then show ?case
+    by blast
+next
+  case (Suc d marks rest)
+  have skipped: keep_below d lg marks rest = Just ss ⇒ ∃before. ss = before ++ rest
+    using Suc.IH
+    by blast
+  show ?case
+  proof (cases (default False (Array.get marks (identifier lg d))))
+    case False
+    then show ?thesis
+      using Suc.prems skipped
+      by (simp add: Function.Basic.let_in.def)
+  next
+    case True
+    note marked = True
+    show ?thesis
+    proof (cases (kind lg d))
+      case Nothing
+      then show ?thesis
+        using Suc.prems skipped marked
+        by (simp add: Function.Basic.let_in.def)
+    next
+      case (Just k)
+      show ?thesis
+      proof (cases k)
+        case Derived
+        obtain marks' dying where marking: mark_hints (hints lg d) marks [] = (marks', dying)
+          by (cases (mark_hints (hints lg d) marks []); auto)
+        let ?front = Add (identifier lg d) (decode (literals lg d)) (hints lg d) # deleting dying rest
+        have continued: keep_below d lg marks' ?front = Just ss
+          using Suc.prems marked Just Derived marking
+          by (simp add: Function.Basic.let_in.def Prelude.Product.uncurry.def)
+        obtain before where split: ss = before ++ ?front
+          using Suc.IH continued
+          by blast
+        show ?thesis
+        proof (cases dying)
+          case Nil
+          then have ss = (before ++ [Add (identifier lg d) (decode (literals lg d)) (hints lg d)]) ++ rest
+            using split
+            by (simp add: deleting.def)
+          then show ?thesis
+            by blast
+        next
+          case (Cons h others)
+          let ?middle = Add (identifier lg d) (decode (literals lg d)) (hints lg d) # [Delete dying]
+          have ss = (before ++ ?middle) ++ rest
+            using split Cons
+            by (simp add: deleting.def)
+          then show ?thesis
+            by blast
+        qed
+      next
+        case Certified
+        obtain g where certified: certificate lg d = Just g
+          using Suc.prems marked Just Certified
+          by (cases (certificate lg d)) (auto simp: Function.Basic.let_in.def)
+        let ?front = Lemma (identifier lg d) (decode (literals lg d)) g # rest
+        have continued: keep_below d lg marks ?front = Just ss
+          using Suc.prems marked Just Certified certified
+          by (simp add: Function.Basic.let_in.def)
+        obtain before where ss = before ++ ?front
+          using Suc.IH continued
+          by blast
+        then have ss = (before ++ [Lemma (identifier lg d) (decode (literals lg d)) g]) ++ rest
+          by simp
+        then show ?thesis
+          by blast
+      next
+        case Original
+        then show ?thesis
+          using Suc.prems skipped marked Just
+          by (simp add: Function.Basic.let_in.def)
+      next
+        case Deleted
+        then show ?thesis
+          using Suc.prems skipped marked Just
+          by (simp add: Function.Basic.let_in.def)
+      qed
+    qed
+  qed
+qed
+
+/// Renumbering.
+section Renumbering
+
+/// The new identifier of a clause, which is its old one when it is not
+/// renamed.
+def rename : Array.array ℕ → ℕ → ℕ where
+  rename table i = default i (Array.get table i)
+
+/// Number the original clauses among the `remaining` records from `e` on
+/// consecutively from `next`.
+fun number_originals : ℕ → log γ → ℕ → Array.array ℕ → ℕ → Array.array ℕ × ℕ where
+  number_originals Zero _ _ table next = (table, next) |
+  number_originals (Suc remaining) lg e table next =
+    if kind lg e == Just Original then
+      (let i = identifier lg e in
+       number_originals remaining lg (Suc e) (Array.set table i next) (Suc next))
+    else number_originals remaining lg (Suc e) table next
+
+/// Give the added clauses of the steps consecutive identifiers from `next`,
+/// renaming every hint and deletion by the identifiers given so far; `done`
+/// holds the renamed earlier steps, most recent first. The result is the
+/// renamed steps and the final renaming.
+fun renumber : list (step γ) → Array.array ℕ → ℕ → list (step γ) →
+    list (step γ) × Array.array ℕ where
+  renumber [] table _ done = (reverse done, table) |
+  renumber (Add i c hs # rest) table next done =
+    (let renamed = [rename table h | h ← hs] in
+     renumber rest (Array.set table i next) (Suc next) (Add next c renamed # done)) |
+  renumber (Lemma i c g # rest) table next done =
+    renumber rest (Array.set table i next) (Suc next) (Lemma next c g # done) |
+  renumber (Delete ids # rest) table next done =
+    (let renamed = [rename table j | j ← ids] in
+     renumber rest table next (Delete renamed # done))
+
+/// The identity renaming of the identifiers below `bound` renames no
+/// identifier.
+lemma rename_initial:
+  shows rename (Array.Array [0 ..< bound]) j = j
+proof (cases (j <? bound))
+  case True
+  then show ?thesis
+    by (simp add: rename.def)
+next
+  case False
+  have Array.get (Array.Array [0 ..< bound]) j = Nothing
+    using False
+    by (simp add: nth_none_iff)
+  then show ?thesis
+    by (simp add: rename.def)
+qed
+
+/// Without original clauses among the records numbered, the table and the
+/// next identifier are left as they are.
+lemma number_originals_none:
+  assumes none: ∀k ≥ e. k < e + remaining ⇒ kind lg k ≠ Just Original
+    shows number_originals remaining lg e table next = (table, next)
+using none
+proof (induct remaining arbitrary: e)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc r first)
+  have first ≤ first ∧ first < first + Suc r
+    by omega
+  then have current: kind lg first ≠ Just Original
+    using Suc.prems
+    by blast
+  have kind lg k ≠ Just Original if low: Suc first ≤ k
+                                and high: k < Suc first + r for k
+  proof -
+    have first ≤ k ∧ k < first + Suc r
+      using low high
+      by omega
+    then show ?thesis
+      using Suc.prems
+      by blast
+  qed
+  then have number_originals r lg (Suc first) table next = (table, next)
+    using Suc.IH
+    by blast
+  then show ?case
+    using current
+    by simp
+qed
+
+/// **Renumbering after earlier steps puts them in front**: the renamed
+/// earlier steps, oldest first, precede the renamed later ones.
+lemma renumber_done:
+  shows fst (renumber ss table next done) = reverse done ++ fst (renumber ss table next [])
+proof (induct ss arbitrary: table next done)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest t m ds)
+  show ?case
+  proof (cases s)
+    case (Add i c hs)
+    let ?added = Add m c [rename t h | h ← hs]
+    have fst (renumber rest (Array.set t i m) (Suc m) (?added # ds)) =
+        reverse (?added # ds) ++ fst (renumber rest (Array.set t i m) (Suc m) [])
+      by (rule Cons.IH)
+    moreover have fst (renumber rest (Array.set t i m) (Suc m) [?added]) =
+        reverse [?added] ++ fst (renumber rest (Array.set t i m) (Suc m) [])
+      by (rule Cons.IH)
+    ultimately show ?thesis
+      using Add
+      by (simp add: Function.Basic.let_in.def)
+  next
+    case (Lemma i c g)
+    have fst (renumber rest (Array.set t i m) (Suc m) (Lemma m c g # ds)) =
+        reverse (Lemma m c g # ds) ++ fst (renumber rest (Array.set t i m) (Suc m) [])
+      by (rule Cons.IH)
+    moreover have fst (renumber rest (Array.set t i m) (Suc m) [Lemma m c g]) =
+        reverse [Lemma m c g] ++ fst (renumber rest (Array.set t i m) (Suc m) [])
+      by (rule Cons.IH)
+    ultimately show ?thesis
+      using Lemma
+      by simp
+  next
+    case (Delete ids)
+    let ?removed = Delete [rename t j | j ← ids]
+    have fst (renumber rest t m (?removed # ds)) = reverse (?removed # ds) ++ fst (renumber rest t m [])
+      by (rule Cons.IH)
+    moreover have fst (renumber rest t m [?removed]) = reverse [?removed] ++ fst (renumber rest t m [])
+      by (rule Cons.IH)
+    ultimately show ?thesis
+      using Delete
+      by (simp add: Function.Basic.let_in.def)
+  qed
+qed
+
+/// **Renumbering keeps every addition's clause**, under a new identifier
+/// and with renamed hints.
+lemma renumber_add_member:
+  assumes member: Add i c hs ∈ ss
+    shows ∃j renamed. Add j c renamed ∈ fst (renumber ss table next done)
+using member
+proof (induct ss arbitrary: table next done)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest t m ds)
+  show ?case
+  proof (cases s)
+    case (Add k d ks)
+    let ?added = Add m d [rename t h | h ← ks]
+    have unfolded: fst (renumber (s # rest) t m ds) =
+        reverse (?added # ds) ++ fst (renumber rest (Array.set t k m) (Suc m) [])
+      using Add renumber_done[of rest (Array.set t k m) (Suc m) (?added # ds)]
+      by (simp add: Function.Basic.let_in.def)
+    have d = c ∨ Add i c hs ∈ rest
+      using Cons.prems Add
+      by auto
+    then show ?thesis
+    proof
+      assume d = c
+      then show ?thesis
+        using unfolded
+        by auto
+    next
+      assume Add i c hs ∈ rest
+      then obtain j renamed where Add j c renamed ∈ fst (renumber rest (Array.set t k m) (Suc m) [])
+        using Cons.IH
+        by blast
+      then show ?thesis
+        using unfolded
+        by auto
+    qed
+  next
+    case (Lemma k d g)
+    have Add i c hs ∈ rest
+      using Cons.prems Lemma
+      by auto
+    then show ?thesis
+      using Cons.IH Lemma
+      by simp
+  next
+    case (Delete ids)
+    have Add i c hs ∈ rest
+      using Cons.prems Delete
+      by auto
+    then show ?thesis
+      using Cons.IH Delete
+      by (simp add: Function.Basic.let_in.def)
+  qed
+qed
+
+/// Trimming.
+section Trimming
+
+/// Whether the last record of a log derives the empty clause.
+def refuting : log γ → bool where
+  refuting lg =
+    let e = count lg - 1 in
+    0 <? count lg && kind lg e == Just Derived &&
+      (case literals lg e of
+         [] ⇒ True
+       | _ # _ ⇒ False)
+
+/// The trimmed derivation of the clause of record `target` of a log whose
+/// clause identifiers are below `bound`, of which the first `inputs` are
+/// the input clauses, with the first of `extra` identifiers left free after
+/// the original clauses and the new identifier of that clause. The kept
+/// derivations and lemmas are numbered after the free identifiers. A
+/// record beyond the log gives `Nothing`.
+def trim_to : log γ → ℕ → ℕ → ℕ → ℕ → maybe (list (step γ) × ℕ × ℕ) where
+  trim_to lg inputs bound target extra =
+    let n = count lg in
+    if n ≤? target then Nothing
+    else
+      (let i = identifier lg target in
+       let needed = Array.set (Array.make bound False) i True in
+       case keep_below (Suc target) lg needed [] of
+         Nothing ⇒ Nothing
+       | Just kept ⇒
+           let (table, next) = number_originals n lg 0 (Array.Array [0 ..< bound]) inputs in
+           let (steps, renamed) = renumber kept table (next + extra) [] in
+           Just (steps, next, rename renamed i))
+
+/// The trimmed refutation of a log whose clause identifiers are below
+/// `bound`, of which the first `inputs` are the input clauses.
+def trim : log γ → ℕ → ℕ → maybe (list (step γ)) where
+  trim lg inputs bound =
+    if notb (refuting lg) then Nothing
+    else
+      (case trim_to lg inputs bound (count lg - 1) 0 of
+         Nothing ⇒ Nothing
+       | Just (steps, _, _) ⇒ Just steps)

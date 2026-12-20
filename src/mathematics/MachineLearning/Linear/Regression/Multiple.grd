@@ -1,0 +1,810 @@
+/// Least squares and ridge regression with several features.
+///
+/// An observation has a weight, a list of features and a response
+/// ([`observation`]). Coefficients $b_0,\dots,b_{n-1}$ predict $\sum_jx_jb_j$, and
+/// [`fit`] computes coefficients of least weighted squared error by solving the
+/// normal equations $X^{\mathsf T}WX\,b=X^{\mathsf T}Wy$ with Gaussian elimination
+/// ([`theory@Algebra.Matrix.Elimination`]). Missing features are zero and
+/// features past the $n$-th are ignored. An intercept is a feature that is always
+/// one.
+///
+/// Over a linearly ordered field with non-negative weights, [`fit`] returns
+/// a minimiser ([`fit_least`]) exactly when the minimiser is unique
+/// ([`fit_unique`]). Equivalently, after removing the rows of zero weight,
+/// the feature columns are linearly independent ([`fit_succeeds`]). Otherwise
+/// [`fit`] returns `Nothing`.
+///
+/// Ridge regression is the same algorithm on more data. A penalty $p$ on the
+/// coefficient $b_j$ is an observation of weight $p$ whose only feature is the
+/// $j$-th, equal to one, with response zero ([`ridge_error`]). When every penalty
+/// is positive, observations of nonnegative weight always have one minimiser
+/// ([`ridge_fit_succeeds`]).
+///
+/// On the rows of a matrix the answer is a least-squares solution in the sense of
+/// [`theory@Algebra.Matrix.LeastSquares`] ([`fit_least_squares_solution`]), and
+/// with one feature it is the slope of
+/// [`theory@MachineLearning.Linear.Regression.Ridge`] ([`fit_ridge_slope`]).
+///
+/// Over $\mathbb Q$, exact elimination can produce large numerators and
+/// denominators.
+theory MachineLearning.Linear.Regression.Multiple where
+
+open import Algebra.BigOperators.Index
+open import Algebra.BigOperators.Interval
+open import Algebra.BigOperators.List as ListOperators
+open import Algebra.BigOperators.Ordered.Basic as Ordered
+open import Algebra.Coordinate.Vector as CoordinateVector
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Matrix.Elimination
+open import Algebra.Matrix.LeastSquares
+open import Algebra.Matrix.Rectangular as Rectangular
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Pointwise.Basic
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Find
+open import Data.List.Index
+open import Data.List.Padding
+open import Data.List.Snoc
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Foundations.Existential
+open import Function.Basic
+open import MachineLearning.Linear.Regression.Basic
+open import MachineLearning.Linear.Regression.Ridge
+open import Order.Linear
+open import Sets.Finite.Index
+
+hide notation Prelude.Operations.scaling
+
+/// Observations and their error.
+section Observations
+
+/// A weighted observation of features and a response.
+structure observation α = Observation
+  /// How much the squared error at this observation counts.
+  weight : α,
+  /// The features, in a fixed order.
+  features : list α,
+  /// The value to predict.
+  response : α
+
+/// The weighted sum of the squared errors of the predictions.
+def weighted_error : (zero α, plus α, times α, minus α) ⇒ list (observation α) → list α → α where
+  weighted_error observations b =
+    Σo ← observations. let r = response o - row_value (features o) b in weight o ⋅ (r ⋅ r)
+
+/// The normal equations $X^{\mathsf T}WX\,b=X^{\mathsf T}Wy$ in `n` coefficients.
+/// Each column of features is read off once.
+def normal_equations : (zero α, plus α, times α) ⇒ ℕ → list (observation α) → list (list α × α) where
+  normal_equations n observations =
+    let columns = [[padded_nth 0 (features o) j | o ← observations] | j ← [0 ..< n]] in
+      [(let weighted = zip_with multiply [weight o | o ← observations] column in
+          ([row_value weighted other | other ← columns], row_value weighted [response o | o ← observations]))
+        | column ← columns]
+
+/// The coefficients solving the normal equations, or `Nothing` when some
+/// coefficient has no pivot.
+def fit : (field α, eq α) ⇒ ℕ → list (observation α) → maybe (list α) where
+  fit n observations = solve_equations n (normal_equations n observations)
+
+/// Each equation lists the weighted sums of products of one feature with every
+/// feature and with the response.
+lemma normal_equations_tabulated:
+  fixes α : {semiring}
+    and observations : list (observation α)
+  shows normal_equations n observations =
+    [([Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ padded_nth 0 (features o) k | k ← [0 ..< n]],
+        Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ response o)
+      | j ← [0 ..< n]]
+by (simp add: normal_equations.def let_in.def list.map_compose compose_eq zip_with_maps row_value_tabulated)
+
+/// The normal equations are one equation for each coefficient.
+lemma normal_equations_member:
+  fixes α : {semiring}
+    and observations : list (observation α)
+    and row : list α
+    and target : α
+  shows (row, target) ∈ normal_equations n observations ⇔
+    ∃j < n.
+      row = [Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ padded_nth 0 (features o) k | k ← [0 ..< n]] ∧
+      target = (Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ response o)
+by (simp only: normal_equations_tabulated; auto simp: list.member_map)
+
+/// The normal equations form a square system.
+lemma normal_equations_square:
+  fixes α : {semiring}
+    and observations : list (observation α)
+  shows square n (normal_equations n observations)
+by (auto simp: square.def normal_equations_tabulated list.member_map)
+
+/// Weighing the predictions with coefficients $c$ by any quantity combines the
+/// sums weighing each feature by that quantity.
+lemma weighted_predictions:
+    fixes α : {comm_semiring}
+      and observations : list (observation α)
+      and c : list α
+      and g : observation α → α
+  assumes measured: length c = n
+    shows (Σo ← observations. weight o ⋅ row_value (features o) c ⋅ g o) =
+      (Σj < n. (Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ g o) ⋅ padded_nth 0 c j)
+proof -
+  have reorder: w ⋅ (a ⋅ d) ⋅ e = w ⋅ a ⋅ e ⋅ d for w a d e : α
+    by ring
+  have expand: weight o ⋅ row_value (features o) c ⋅ g o =
+      (Σj < n. weight o ⋅ padded_nth 0 (features o) j ⋅ g o ⋅ padded_nth 0 c j) for o : observation α
+    by (simp only: row_value_padded measured ListOperators.mul_sum ListOperators.sum_mul reorder)
+  show ?thesis
+    by (simp only: expand ListOperators.sum_mul; rule ListOperators.sum_swap)
+qed
+
+/// The left-hand side of a normal equation weighs the predictions by a feature.
+lemma normal_row_value:
+    fixes α : {comm_semiring}
+      and observations : list (observation α)
+      and b : list α
+  assumes measured: length b = n
+    shows row_value [Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ padded_nth 0 (features o) k
+        | k ← [0 ..< n]] b =
+      (Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ row_value (features o) b)
+proof -
+  let ?entry = λk. Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ padded_nth 0 (features o) k
+  have commute: w ⋅ a ⋅ d = w ⋅ d ⋅ a for w a d : α
+    by ring
+  have swapped: ?entry k = (Σo ← observations.
+      weight o ⋅ padded_nth 0 (features o) k ⋅ padded_nth 0 (features o) j) for k
+    by (rule ListOperators.sum_congruence; intro; rule commute)
+  have entry: padded_nth 0 [?entry k | k ← [0 ..< n]] k = (Σo ← observations.
+      weight o ⋅ padded_nth 0 (features o) k ⋅ padded_nth 0 (features o) j) if k < n for k
+    using that
+    by (simp only: swapped[symmetric]; simp add: padded_nth.def)
+  have row_value [?entry k | k ← [0 ..< n]] b =
+      (Σk < n. padded_nth 0 [?entry k | k ← [0 ..< n]] k ⋅ padded_nth 0 b k)
+    by (simp only: row_value_padded measured)
+  also have ... = (Σk < n. (Σo ← observations.
+      weight o ⋅ padded_nth 0 (features o) k ⋅ padded_nth 0 (features o) j) ⋅ padded_nth 0 b k)
+    by (rule ListOperators.sum_congruence; auto simp only: entry member_initial_segment)
+  also have ... = (Σo ← observations. weight o ⋅ row_value (features o) b ⋅ padded_nth 0 (features o) j)
+    by (rule weighted_predictions[OF measured, symmetric])
+  also have ... = (Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ row_value (features o) b)
+    by (rule ListOperators.sum_congruence; intro; rule commute)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// Coefficients solve the normal equations exactly when the weighted residuals
+/// are orthogonal to every feature.
+lemma normal_equations_orthogonal:
+    fixes α : {comm_ring}
+      and observations : list (observation α)
+      and b : list α
+  assumes measured: length b = n
+    shows solves (normal_equations n observations) b ⇔
+      ∀j < n. (Σo ← observations.
+        weight o ⋅ padded_nth 0 (features o) j ⋅ (response o - row_value (features o) b)) = 0
+proof -
+  have difference: (Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅
+        (response o - row_value (features o) b)) =
+      (Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ response o) -
+        (Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ row_value (features o) b) for j
+    by (simp only: mul_subtract ListOperators.sum_subtract)
+  show ?thesis
+    by (simp only: difference subtract_eq_zero solves.def normal_equations_member;
+      auto simp: normal_row_value[OF measured])
+qed
+
+/// The fitted coefficients.
+section Least squares
+
+/// Coefficients that are found have one entry for each feature and leave
+/// weighted residuals orthogonal to every feature.
+lemma fit_orthogonal:
+    fixes α : {field, eq}
+      and observations : list (observation α)
+      and b : list α
+  assumes found: fit n observations = Just b
+    shows length b = n ∧ ∀j < n. (Σo ← observations.
+      weight o ⋅ padded_nth 0 (features o) j ⋅ (response o - row_value (features o) b)) = 0
+proof -
+  have solved: solve_equations n (normal_equations n observations) = Just b
+    using found
+    by (simp only: fit.def)
+  have result: length b = n ∧ solves (normal_equations n observations) b
+    by (rule solve_equations_solves[OF normal_equations_square solved])
+  have measured: length b = n
+    using result
+    by auto
+  show ?thesis
+    using result
+    by (simp only: normal_equations_orthogonal[OF measured])
+qed
+
+/// The weighted residuals are orthogonal to the predictions with any
+/// coefficients.
+lemma fit_orthogonal_predictions:
+    fixes α : {field, eq}
+      and observations : list (observation α)
+      and b c : list α
+  assumes found: fit n observations = Just b
+      and measured: length c = n
+    shows (Σo ← observations. weight o ⋅ row_value (features o) c ⋅ (response o - row_value (features o) b)) = 0
+proof -
+  have orthogonal: (Σo ← observations.
+      weight o ⋅ padded_nth 0 (features o) j ⋅ (response o - row_value (features o) b)) = 0 if j < n for j
+    using fit_orthogonal[OF found] that
+    by auto
+  show ?thesis
+    by (simp only: weighted_predictions[OF measured]; rule ListOperators.sum_vanishes;
+      auto simp: orthogonal semiring.zero_mul)
+qed
+
+/// The error of any coefficients exceeds the error of the fitted ones by the
+/// weighted squared distance between their predictions.
+theorem weighted_error_decomposition:
+    fixes α : {field, eq}
+      and observations : list (observation α)
+      and b c : list α
+  assumes found: fit n observations = Just b
+      and measured: length c = n
+    shows weighted_error observations c = weighted_error observations b +
+      (Σo ← observations. weight o ⋅ (row_value (features o) b - row_value (features o) c) ^ 2)
+proof -
+  have own: length b = n
+    using fit_orthogonal[OF found]
+    by auto
+  have expand: weight o ⋅ ((response o - row_value (features o) c) ⋅ (response o - row_value (features o) c)) =
+      weight o ⋅ ((response o - row_value (features o) b) ⋅ (response o - row_value (features o) b)) +
+        weight o ⋅ (row_value (features o) b - row_value (features o) c) ^ 2 +
+        (weight o ⋅ row_value (features o) b ⋅ (response o - row_value (features o) b) -
+          weight o ⋅ row_value (features o) c ⋅ (response o - row_value (features o) b)) +
+        (weight o ⋅ row_value (features o) b ⋅ (response o - row_value (features o) b) -
+          weight o ⋅ row_value (features o) c ⋅ (response o - row_value (features o) b)) for o : observation α
+    by ring
+  show ?thesis
+    by (simp only: weighted_error.def let_in.def expand ListOperators.sum_add ListOperators.sum_subtract
+      fit_orthogonal_predictions[OF found own] fit_orthogonal_predictions[OF found measured]; ring)
+qed
+
+/// With nonnegative weights, no coefficients have a smaller weighted error than
+/// the fitted ones.
+theorem fit_least:
+    fixes α : {linear_ordered_field, eq}
+      and observations : list (observation α)
+      and b c : list α
+  assumes weights: ∀o. o ∈ observations ⇒ 0 ≤ weight o
+      and found: fit n observations = Just b
+      and measured: length c = n
+    shows weighted_error observations b ≤ weighted_error observations c
+proof -
+  have gap: 0 ≤ (Σo ← observations. weight o ⋅ (row_value (features o) b - row_value (features o) c) ^ 2)
+  proof (rule Ordered.sum_nonneg; intro)
+       fix o : observation α
+    assume member: o ∈ observations
+    have weighted: 0 ≤ weight o
+      using weights member
+      by auto
+    show 0 ≤ weight o ⋅ (row_value (features o) b - row_value (features o) c) ^ 2
+      by (simp only: power_two; rule mul_nonneg[OF weighted square_nonneg])
+  qed
+  show ?thesis
+    using gap
+    by (simp only: weighted_error_decomposition[OF found measured]; arith)
+qed
+
+/// When exactly one minimiser exists.
+section Uniqueness
+
+/// A weighted sum of squares with nonnegative weights vanishes only when every
+/// value of nonzero weight does.
+lemma weighted_squares_vanish:
+    fixes α : {linear_ordered_field}
+      and observations : list (observation α)
+      and g : observation α → α
+  assumes weights: ∀o. o ∈ observations ⇒ 0 ≤ weight o
+      and total: (Σo ← observations. weight o ⋅ (g o ⋅ g o)) = 0
+      and member: o ∈ observations
+      and counted: weight o ≠ 0
+    shows g o = 0
+proof -
+  have terms: ∀p. p ∈ observations ⇒ 0 ≤ weight p ⋅ (g p ⋅ g p)
+    using weights
+    by (auto intro: mul_nonneg square_nonneg)
+  have totals: (Σp ← observations. (0 : α)) = (Σp ← observations. weight p ⋅ (g p ⋅ g p))
+    by (simp only: total; rule ListOperators.sum_vanishes; auto)
+  have zero: 0 = weight o ⋅ (g o ⋅ g o)
+    by (rule Ordered.sum_mono_equality[OF terms totals member])
+  show ?thesis
+    using zero[symmetric] counted
+    by (simp only: mul_eq_zero; auto)
+qed
+
+/// With non-negative weights, fitting succeeds exactly when the feature
+/// columns restricted to positive-weight observations are linearly independent.
+/// Equivalently, only zero coefficients predict zero on all those observations.
+theorem fit_succeeds:
+    fixes α : {linear_ordered_field, eq}
+      and observations : list (observation α)
+  assumes weights: ∀o. o ∈ observations ⇒ 0 ≤ weight o
+    shows (∃b. fit n observations = Just b) ⇔
+      ∀v. length v = n ⇒ (∀o. o ∈ observations ⇒ weight o ≠ 0 ⇒ row_value (features o) v = 0) ⇒
+        v = replicate n 0
+proof -
+  have homogeneous_solution: solves (homogeneous (normal_equations n observations)) v ⇔
+      (∀o. o ∈ observations ⇒ weight o ≠ 0 ⇒ row_value (features o) v = 0) if measured: length v = n for v
+  proof -
+    have equations: solves (homogeneous (normal_equations n observations)) v ⇔
+        (∀j < n. (Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ row_value (features o) v) = 0)
+      by (simp only: solves.def homogeneous_member normal_equations_member;
+        auto simp: normal_row_value[OF measured])
+    show ?thesis
+    proof
+      assume solved: solves (homogeneous (normal_equations n observations)) v
+      have total: (Σo ← observations. weight o ⋅ (row_value (features o) v ⋅ row_value (features o) v)) = 0
+      proof -
+        have columns: (Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ row_value (features o) v) = 0
+            if j < n for j
+          using solved that
+          by (simp only: equations; auto)
+        show ?thesis
+          by (simp only: multiplicative_monoid.assoc[symmetric] weighted_predictions[OF measured];
+            rule ListOperators.sum_vanishes; auto simp: columns semiring.zero_mul)
+      qed
+      show ∀o. o ∈ observations ⇒ weight o ≠ 0 ⇒ row_value (features o) v = 0
+        using weighted_squares_vanish[OF weights total]
+        by blast
+    next
+      assume vanishing: ∀o. o ∈ observations ⇒ weight o ≠ 0 ⇒ row_value (features o) v = 0
+      have term: weight o ⋅ padded_nth 0 (features o) j ⋅ row_value (features o) v = 0
+          if member: o ∈ observations for o j
+      proof -
+        have options: weight o = 0 ∨ weight o ≠ 0
+          by (rule field.zero_decidable)
+        show ?thesis
+          using options
+        proof
+          assume zero: weight o = 0
+          show ?thesis
+            by (simp add: zero semiring.zero_mul)
+        next
+          assume counted: weight o ≠ 0
+          show ?thesis
+            using vanishing member counted
+            by (simp add: semiring.mul_zero)
+        qed
+      qed
+      have columns: (Σo ← observations. weight o ⋅ padded_nth 0 (features o) j ⋅ row_value (features o) v) = 0 for j
+        by (rule ListOperators.sum_vanishes; auto simp: term)
+      show solves (homogeneous (normal_equations n observations)) v
+        by (simp only: equations; auto simp: columns)
+    qed
+  qed
+  have (∃b. fit n observations = Just b) ⇔ kernel_free n (normal_equations n observations)
+    by (simp only: fit.def; rule solve_equations_succeeds[OF normal_equations_square])
+  also have ... ⇔ (∀v. length v = n ⇒
+      (∀o. o ∈ observations ⇒ weight o ≠ 0 ⇒ row_value (features o) v = 0) ⇒ v = replicate n 0)
+    using homogeneous_solution
+    by (simp only: kernel_free.def; blast)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// Two lists of coefficients whose differences all vanish are equal.
+lemma equal_of_difference:
+    fixes α : {comm_ring}
+      and b c : list α
+  assumes lengths: length b = length c
+      and zero: zip_with subtract b c = replicate n 0
+    shows b = c
+using lengths zero
+proof (induct b arbitrary: c n)
+  case (Nil others m)
+  show ?case
+    using Nil.prems(1)
+    by (cases others) auto
+next
+  case (Cons x rest others m)
+  obtain y remaining where shape: others = y # remaining
+    using Cons.prems(1)
+    by (cases others) auto
+  obtain k where count: m = Suc k
+    using Cons.prems(2)
+    by (cases m) (auto simp: shape)
+  have shorter: length rest = length remaining
+    using Cons.prems(1)
+    by (simp add: shape)
+  have later: zip_with subtract rest remaining = replicate k 0
+    using Cons.prems(2)
+    by (simp add: shape count)
+  have first: x = y
+    using Cons.prems(2)
+    by (simp add: shape count subtract_eq_zero)
+  show ?case
+    by (simp only: shape first Cons.IH[OF shorter later])
+qed
+
+/// With nonnegative weights, coefficients are found exactly when one list of
+/// coefficients has least error. When several do, the answer is `Nothing`.
+theorem fit_unique:
+    fixes α : {linear_ordered_field, eq}
+      and observations : list (observation α)
+  assumes weights: ∀o. o ∈ observations ⇒ 0 ≤ weight o
+    shows (∃b. fit n observations = Just b) ⇔
+      ∃!b. length b = n ∧ ∀c. length c = n ⇒ weighted_error observations b ≤ weighted_error observations c
+proof
+  assume succeeds: ∃b. fit n observations = Just b
+  obtain b where found: fit n observations = Just b
+    using succeeds
+    by auto
+  have own: length b = n
+    using fit_orthogonal[OF found]
+    by auto
+  have independent: ∀v. length v = n ⇒
+      (∀o. o ∈ observations ⇒ weight o ≠ 0 ⇒ row_value (features o) v = 0) ⇒ v = replicate n 0
+    using succeeds
+    by (simp only: fit_succeeds[OF weights])
+  have least: ∀c. length c = n ⇒ weighted_error observations b ≤ weighted_error observations c
+    using fit_least[OF weights found]
+    by blast
+  have sole: c = b
+       if measured: length c = n
+      and minimal: ∀d. length d = n ⇒ weighted_error observations c ≤ weighted_error observations d for c
+  proof -
+    have equal: weighted_error observations c = weighted_error observations b
+      using minimal least own measured
+      by (auto intro: le_antisym)
+    have total: (Σo ← observations. weight o ⋅ ((row_value (features o) b - row_value (features o) c) ⋅
+        (row_value (features o) b - row_value (features o) c))) = 0
+      using weighted_error_decomposition[OF found measured]
+      by (simp only: equal power_two; arith)
+    have lengths: length b = length c
+      by (simp only: own measured)
+    have vanishing: ∀o. o ∈ observations ⇒ weight o ≠ 0 ⇒ row_value (features o) (zip_with subtract b c) = 0
+      using weighted_squares_vanish[OF weights total]
+      by (simp only: row_value_difference[OF lengths]; blast)
+    have wide: length (zip_with subtract b c) = n
+      by (simp add: length_zip_with own measured)
+    have zero: zip_with subtract b c = replicate n 0
+      using independent wide vanishing
+      by blast
+    show ?thesis
+      by (rule equal_of_difference[OF lengths zero, symmetric])
+  qed
+  show ∃!b. length b = n ∧ ∀c. length c = n ⇒ weighted_error observations b ≤ weighted_error observations c
+  proof unique
+    show ∃b. length b = n ∧ ∀c. length c = n ⇒ weighted_error observations b ≤ weighted_error observations c
+      using own least
+      by blast
+  next
+    show ∀c d. (length c = n ∧ ∀e. length e = n ⇒ weighted_error observations c ≤ weighted_error observations e) ∧
+        (length d = n ∧ ∀e. length e = n ⇒ weighted_error observations d ≤ weighted_error observations e) ⇒ c = d
+      using sole
+      by (auto dest: sole)
+  qed
+next
+  assume unique: ∃!b. length b = n ∧
+      ∀c. length c = n ⇒ weighted_error observations b ≤ weighted_error observations c
+  obtain b where own: length b = n
+             and least: ∀c. length c = n ⇒ weighted_error observations b ≤ weighted_error observations c
+    using unique
+    by auto
+  have v = replicate n 0
+       if measured: length v = n
+      and vanishing: ∀o. o ∈ observations ⇒ weight o ≠ 0 ⇒ row_value (features o) v = 0 for v
+  proof -
+    have lengths: length b = length v
+      by (simp only: own measured)
+    have wide: length (zip_with subtract b v) = n
+      by (simp add: length_zip_with own measured)
+    have term: weight o ⋅ ((response o - row_value (features o) (zip_with subtract b v)) ⋅
+          (response o - row_value (features o) (zip_with subtract b v))) =
+        weight o ⋅ ((response o - row_value (features o) b) ⋅ (response o - row_value (features o) b))
+        if member: o ∈ observations for o
+    proof -
+      have options: weight o = 0 ∨ weight o ≠ 0
+        by (rule field.zero_decidable)
+      show ?thesis
+        using options
+      proof
+        assume zero: weight o = 0
+        show ?thesis
+          by (simp add: zero semiring.zero_mul)
+      next
+        assume counted: weight o ≠ 0
+        have prediction: row_value (features o) v = 0
+          using vanishing member counted
+          by auto
+        show ?thesis
+          by (simp only: row_value_difference[OF lengths] prediction; ring)
+      qed
+    qed
+    have same: weighted_error observations (zip_with subtract b v) = weighted_error observations b
+      by (simp only: weighted_error.def let_in.def; rule ListOperators.sum_congruence; blast intro: term)
+    have minimal: length b = n ∧ ∀c. length c = n ⇒ weighted_error observations b ≤ weighted_error observations c
+      using own least
+      by auto
+    have also_minimal: length (zip_with subtract b v) = n ∧
+        ∀c. length c = n ⇒ weighted_error observations (zip_with subtract b v) ≤ weighted_error observations c
+      using wide least
+      by (simp only: same; auto)
+    have shifted: zip_with subtract b v = b
+      by (rule unique_witnesses_equal[OF unique also_minimal minimal])
+    have itself: zip_with subtract b (zip_with subtract b v) = v
+      using lengths
+    proof (induct b arbitrary: v)
+      case (Nil others)
+      show ?case
+        using Nil.prems
+        by (cases others) auto
+    next
+      case (Cons x rest others)
+      obtain y remaining where shape: others = y # remaining
+        using Cons.prems
+        by (cases others) auto
+      have later: zip_with subtract rest (zip_with subtract rest remaining) = remaining
+        using Cons.prems
+        by (auto intro: Cons.IH simp: shape)
+      have first: x - (x - y) = y
+        by ring
+      show ?case
+        by (simp add: shape later first)
+    qed
+    have zero: zip_with subtract b b = replicate (length b) 0
+      by (induct b) auto
+    show ?thesis
+      using itself
+      by (simp only: shifted zero own)
+  qed
+  then show ∃b. fit n observations = Just b
+    by (simp only: fit_succeeds[OF weights]; blast)
+qed
+
+/// Ridge regression.
+section Ridge
+
+/// One observation for each penalty: its weight is the penalty, its only
+/// feature is the one penalised, and its response is zero.
+def penalty_observations : (zero α, one α) ⇒ list α → list (observation α) where
+  penalty_observations penalties =
+    [Observation (padded_nth 0 penalties j) [if j == k then 1 else 0 | k ← [0 ..< length penalties]] 0
+      | j ← [0 ..< length penalties]]
+
+/// The features of a penalty observation predict the coefficient penalised.
+lemma unit_prediction:
+    fixes α : {semiring}
+      and b : list α
+      and j : ℕ
+  assumes measured: length b = n
+      and inside: j < n
+    shows row_value [if j == k then 1 else 0 | k ← [0 ..< n]] b = padded_nth 0 b j
+proof -
+  let ?entry = λk. padded_nth 0 [if j == i then (1 : α) else 0 | i ← [0 ..< n]] k ⋅ padded_nth 0 b k
+  have elsewhere: ∀k. k ∈ [0 ..< n] ⇒ k ≠ j ⇒ ?entry k = 0
+    by (auto simp: padded_nth.def semiring.zero_mul)
+  have unique: distinct [0 ..< n]
+    by simp
+  have listed: j ∈ [0 ..< n]
+    using inside
+    by simp
+  have row_value [if j == k then (1 : α) else 0 | k ← [0 ..< n]] b = (Σk < n. ?entry k)
+    by (simp only: row_value_padded measured)
+  also have ... = ?entry j
+    by (rule ListOperators.sum_at_member[OF unique listed elsewhere])
+  also have ... = padded_nth 0 b j
+    using inside
+    by (simp add: padded_nth.def multiplicative_monoid.left_one)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// Penalty observations add the penalised squares of the coefficients to the
+/// error.
+theorem ridge_error:
+    fixes α : {comm_ring}
+      and observations : list (observation α)
+      and penalties b : list α
+  assumes measured: length b = length penalties
+    shows weighted_error (observations ++ penalty_observations penalties) b = weighted_error observations b +
+      (Σj < length penalties. padded_nth 0 penalties j ⋅ padded_nth 0 b j ^ 2)
+proof -
+  let ?penalised = λj. Observation (padded_nth 0 penalties j)
+    [if j == k then 1 else 0 | k ← [0 ..< length penalties]] 0
+  have term: weight (?penalised j) ⋅ ((response (?penalised j) - row_value (features (?penalised j)) b) ⋅
+        (response (?penalised j) - row_value (features (?penalised j)) b)) =
+      padded_nth 0 penalties j ⋅ padded_nth 0 b j ^ 2 if j < length penalties for j
+    by (simp add: unit_prediction[OF measured that] power_two; ring)
+  have weighted_error (penalty_observations penalties) b =
+      (Σj < length penalties. padded_nth 0 penalties j ⋅ padded_nth 0 b j ^ 2)
+    by (simp only: weighted_error.def penalty_observations.def let_in.def sum_map;
+      rule ListOperators.sum_congruence; auto simp only: compose_eq term member_initial_segment)
+  then show ?thesis
+    by (simp add: weighted_error.def)
+qed
+
+/// With positive penalties, coefficients are found for any observations of
+/// nonnegative weight.
+theorem ridge_fit_succeeds:
+    fixes α : {linear_ordered_field, eq}
+      and observations : list (observation α)
+      and penalties : list α
+  assumes weights: ∀o. o ∈ observations ⇒ 0 ≤ weight o
+      and positive: ∀p. p ∈ penalties ⇒ 0 < p
+    shows ∃b. fit (length penalties) (observations ++ penalty_observations penalties) = Just b
+proof -
+  let ?rows = penalty_observations penalties
+  have penalised: 0 < padded_nth 0 penalties j if inside: j < length penalties for j
+    using positive nth_member_bound[OF padded_nth_entry[OF inside, where b = 0]]
+    by auto
+  have every: ∀o. o ∈ observations ++ ?rows ⇒ 0 ≤ weight o
+    using weights penalised
+    by (auto simp: penalty_observations.def list.member_map less.def)
+  have v = replicate (length penalties) 0
+       if measured: length v = length penalties
+      and vanishing: ∀o. o ∈ observations ++ ?rows ⇒ weight o ≠ 0 ⇒ row_value (features o) v = 0 for v
+  proof (rule nth_extensionality_bounded)
+    show length v = length (replicate (length penalties) (0 : α))
+      by (simp add: measured)
+    show ∀j < length v. nth v j = nth (replicate (length penalties) 0) j
+    proof intro
+         fix j : ℕ
+      assume bound: j < length v
+      have inside: j < length penalties
+        using bound
+        by (simp only: measured)
+      let ?row = Observation (padded_nth 0 penalties j)
+        [if j == k then 1 else 0 | k ← [0 ..< length penalties]] 0
+      have listed: ?row ∈ observations ++ ?rows
+        using inside
+        by (auto simp: penalty_observations.def list.member_map)
+      have counted: weight ?row ≠ 0
+        using penalised[OF inside]
+        by (auto simp: less.def)
+      have prediction: row_value (features ?row) v = 0
+        using vanishing listed counted
+        by blast
+      have zero: padded_nth 0 v j = 0
+        using prediction
+        by (simp add: unit_prediction[OF measured inside])
+      show nth v j = nth (replicate (length penalties) 0) j
+        by (simp only: padded_nth_entry[OF bound, where b = 0] zero nth_replicate[OF inside])
+    qed
+  qed
+  then show ?thesis
+    by (simp only: fit_succeeds[OF every]; blast)
+qed
+
+/// Agreement with regression over an index type.
+section Index types
+
+context includes CoordinateVector.Notation Rectangular.Notation Rectangular.ActionNotation where
+  /// Fitting the rows of a matrix over listed index types, all with weight one,
+  /// gives a least-squares solution.
+  theorem fit_least_squares_solution:
+      fixes ι : {finite_index}
+        and κ : {finite_index, eq}
+        and α : {linear_ordered_field, eq}
+        and X : rectangular_matrix ι κ α
+        and y : ι → α
+        and rows : list ι
+        and columns : list κ
+        and b : list α
+    assumes listed_rows: index_enumerates rows
+        and listed_columns: index_enumerates columns
+        and found: fit (length columns) [Observation 1 [X[i, j] | j ← columns] (y i) | i ← rows] = Just b
+      shows least_squares_solution X y (assignment columns b)
+  proof -
+    let ?observations = [Observation 1 [X[i, j] | j ← columns] (y i) | i ← rows]
+    have distinct_columns: distinct columns
+      using listed_columns
+      by (simp only: index_enumerates.def)
+    have weights: ∀o. o ∈ ?observations ⇒ 0 ≤ weight o
+      by (auto simp: list.member_map)
+    have measured: length b = length columns
+      using fit_orthogonal[OF found]
+      by auto
+    have read: List.map (assignment columns b) columns = b
+      by (rule assignment_values[OF distinct_columns measured])
+    have predicted: row_value [X[i, j] | j ← columns] (List.map c columns) = (X ⋅ᵥ c) i for c i
+      by (simp only: row_value_tabulated rectangular_action_entry index_sum_enumeration[OF listed_columns])
+    have error: weighted_error ?observations (List.map c columns) = ⟪y - X ⋅ᵥ c, y - X ⋅ᵥ c⟫ for c
+      by (simp add: weighted_error.def let_in.def sum_map compose_eq predicted dot.def subtract_apply
+        multiplicative_monoid.left_one index_sum_enumeration[OF listed_rows])
+    have ⟪y - X ⋅ᵥ assignment columns b, y - X ⋅ᵥ assignment columns b⟫ ≤ ⟪y - X ⋅ᵥ c, y - X ⋅ᵥ c⟫ for c
+    proof -
+      have size: length (List.map c columns) = length columns
+        by simp
+      show ?thesis
+        using fit_least[OF weights found size]
+        by (simp only: error[symmetric] read)
+    qed
+    then show ?thesis
+      by (simp only: least_squares_solution.def; blast)
+  qed
+end
+
+/// With one feature of nonzero weighted norm, the coefficient found is the
+/// quotient of the weighted sums.
+lemma fit_single:
+    fixes α : {field, eq}
+      and observations : list (observation α)
+  assumes nonzero: (Σo ← observations. weight o ⋅ padded_nth 0 (features o) Zero ⋅ padded_nth 0 (features o) Zero) ≠ 0
+    shows fit (Suc Zero) observations =
+      Just [(Σo ← observations. weight o ⋅ padded_nth 0 (features o) Zero ⋅ response o) /
+        (Σo ← observations. weight o ⋅ padded_nth 0 (features o) Zero ⋅ padded_nth 0 (features o) Zero)]
+proof -
+  have single: solve_equations (Suc Zero) [([a], t)] = Just [t / a] if a ≠ 0 for a t : α
+    using that
+    by (cases (a ≠? 0)) auto
+  have indices: [0 .. Zero] = [Zero]
+    by simp
+  show ?thesis
+    by (simp only: fit.def normal_equations_tabulated indices List.map.simps single[OF nonzero])
+qed
+
+context includes CoordinateVector.Notation where
+  /// The sums of one unweighted feature over listed sample positions are inner
+  /// products.
+  lemma single_feature_sums:
+      fixes ι : {finite_index}
+        and α : {comm_semiring}
+        and x y : ι → α
+        and rows : list ι
+    assumes listed: index_enumerates rows
+      shows (Σo ← [Observation 1 [x i] (y i) | i ← rows].
+          weight o ⋅ padded_nth 0 (features o) Zero ⋅ padded_nth 0 (features o) Zero) = ⟪x, x⟫ ∧
+        (Σo ← [Observation 1 [x i] (y i) | i ← rows].
+          weight o ⋅ padded_nth 0 (features o) Zero ⋅ response o) = ⟪x, y⟫
+  by (simp add: sum_map compose_eq dot.def index_sum_enumeration[OF listed])
+
+  /// With unit observation weights, a single feature and non-zero regularised
+  /// denominator, fitting gives the ridge slope. The penalty can have either sign.
+  theorem fit_ridge_slope:
+      fixes ι : {finite_index}
+        and α : {field, eq}
+        and x y : ι → α
+        and rows : list ι
+        and penalty : α
+    assumes listed: index_enumerates rows
+        and nonzero: ⟪x, x⟫ + penalty ≠ 0
+      shows fit 1 ([Observation 1 [x i] (y i) | i ← rows] ++ penalty_observations [penalty]) =
+        Just [ridge_slope x y penalty]
+  proof -
+    let ?observations = [Observation 1 [x i] (y i) | i ← rows] ++ penalty_observations [penalty]
+    have norm: (Σo ← ?observations. weight o ⋅ padded_nth 0 (features o) Zero ⋅ padded_nth 0 (features o) Zero) =
+        ⟪x, x⟫ + penalty
+     and product: (Σo ← ?observations. weight o ⋅ padded_nth 0 (features o) Zero ⋅ response o) = ⟪x, y⟫
+      using single_feature_sums[OF listed, of x y]
+      by (auto simp: penalty_observations.def)
+    show ?thesis
+      using fit_single[of ?observations] nonzero
+      by (simp only: norm product ridge_slope.def; simp)
+  qed
+
+  /// With unit observation weights and non-zero squared feature norm, fitting
+  /// one feature without a penalty gives the least-squares slope.
+  corollary fit_slope:
+      fixes ι : {finite_index}
+        and α : {field, eq}
+        and x y : ι → α
+        and rows : list ι
+    assumes listed: index_enumerates rows
+        and nonzero: ⟪x, x⟫ ≠ 0
+      shows fit 1 [Observation 1 [x i] (y i) | i ← rows] = Just [least_squares_slope x y]
+  proof -
+    let ?observations = [Observation 1 [x i] (y i) | i ← rows]
+    show ?thesis
+      using fit_single[of ?observations] nonzero
+      by (simp only: single_feature_sums[OF listed] least_squares_slope.def; simp)
+  qed
+end

@@ -1,0 +1,643 @@
+/// In a Boolean search without assumptions, each decision level accounts
+/// for at least one assignment. A fresh decision therefore fits on a
+/// control stack with an entry for the root and one per variable.
+theory Logic.Propositional.SAT.CDCL.Search.Stack where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Analyse.Basic as Analyse
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+open import Logic.Propositional.SAT.CDCL.Analyse.Progress
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+import Logic.Propositional.SAT.CDCL.Incremental.Assumptions as Assumptions
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Bounds
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Eager
+open import Logic.Propositional.SAT.CDCL.Search.Explanations
+open import Logic.Propositional.SAT.CDCL.Search.Fuel
+open import Logic.Propositional.SAT.CDCL.Search.Initial
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Loop
+open import Logic.Propositional.SAT.CDCL.Search.Progress
+open import Logic.Propositional.SAT.CDCL.Search.Reasons
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Potential
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+section Level boundaries
+
+/// The trail up to each level contains at least as many assignments as
+/// there are non-root levels in that prefix.
+def depth_bounded : solver τ γ → prop where
+  depth_bounded s = level s ≤ assigned s ∧
+    ∀k < level s. k ≤ level_start s (Suc k)
+
+/// The root uses no decision slots.
+lemma depth_root:
+  assumes root: level s = 0
+    shows depth_bounded s
+using root
+by (simp add: depth_bounded.def)
+
+/// Moving back to a lower level and extending its trail preserves the
+/// bound even if the engine reassigns literals out of order.
+lemma depth_extend:
+  assumes before: depth_bounded s
+      and same: control t = control s
+      and lower: level t ≤ level s
+      and longer: trail_end s (level t) ≤ assigned t
+    shows depth_bounded t
+proof -
+  have current: level t ≤ trail_end s (level t)
+  proof (cases (level t < level s))
+    case True
+    have above: ¬(level s ≤ level t)
+      using True
+      by omega
+    have level t ≤ level_start s (Suc (level t))
+      using before True
+      by (simp add: depth_bounded.def)
+    then show ?thesis
+      using above
+      by (simp add: trail_end.def)
+  next
+    case False
+    have level t = level s
+      using False lower
+      by omega
+    then show ?thesis
+      using before
+      by (simp add: depth_bounded.def trail_end.def)
+  qed
+  have total: level t ≤ assigned t
+    using current longer
+    by omega
+  have earlier: k ≤ level_start t (Suc k) if below: k < level t for k
+  proof -
+    have k < level s
+      using below lower
+      by omega
+    then show ?thesis
+      using before same
+      by (simp add: depth_bounded.def level_start.def)
+  qed
+  show ?thesis
+    using total earlier
+    by (simp add: depth_bounded.def)
+qed
+
+/// Propagating extends the trail at the current level.
+lemma depth_propagate:
+  assumes ready: search_invariant s
+      and before: depth_bounded s
+      and result: propagate s ignore = (u, c)
+    shows depth_bounded u
+proof -
+  have kept: trail_invariant s
+      and formed: watches_formed (arena s) (watches s)
+      and laid: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and fits: saved_fits (arena s) (variables s) (saved s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have same: control u = control s
+      and current: level u = level s
+    using propagate_frame[OF result]
+    by simp
+  have longer: assigned s ≤ assigned u
+    using propagate_settles[OF kept formed laid fit fits result]
+    by (simp add: extends_trail.def)
+  show ?thesis
+    by (rule depth_extend[OF before same]; simp add: current longer trail_end.def)
+qed
+
+/// A successful resolution extends the retained level. Subsumption
+/// changes no decision boundary or trail length.
+lemma depth_resolve:
+  assumes before: depth_bounded s
+      and result: resolve (λt v. t) s c = Next u
+    shows depth_bounded u
+proof -
+  obtain w where learned: learn (λt v. t) s c = (w, True)
+             and named: u = subsume_learned w
+    using resolve_next[OF result]
+    by blast
+  have extended: extends_level s w
+    by (rule learn_extends_level[where explain = (λt v. t) and c = c]) (simp add: learned)
+  have same: control w = control s
+      and lower: level w ≤ level s
+      and longer: trail_end s (level w) < assigned w
+    using extended
+    by (auto simp: extends_level.def)
+  have growth: trail_end s (level w) ≤ assigned w
+    using longer
+    by omega
+  show ?thesis
+    using depth_extend[OF before same lower growth] named subsume_learned_levels[of w]
+    by (simp add: depth_bounded.def level_start.def)
+qed
+
+section Decisions
+
+/// The next decision opens a level at the current end of the trail,
+/// leaving the earlier boundaries unchanged.
+lemma depth_literal:
+  assumes ordered: levels_ordered s
+      and before: depth_bounded s
+      and room: Suc (level s) < Array.length (control s)
+    shows depth_bounded (decide_literal s l)
+proof -
+  let ?u = open_level s
+  have last: level_start ?u (Suc (level s)) = assigned s
+      and prefix: ∀k ≤ level s. level_start ?u k = level_start s k
+    using levels_ordered_open_level[OF ordered room]
+    by auto
+  have current: level s ≤ assigned s
+    using before
+    by (simp add: depth_bounded.def)
+  have each: k ≤ level_start ?u (Suc k) if below: k < Suc (level s) for k
+  proof (cases (k = level s))
+    case True
+    show ?thesis
+      using True last current
+      by simp
+  next
+    case False
+    have old: k < level s
+        and inside: Suc k ≤ level s
+      using below False
+      by omega
+    have same: level_start ?u (Suc k) = level_start s (Suc k)
+      using prefix inside
+      by simp
+    show ?thesis
+      using same before old
+      by (simp add: depth_bounded.def)
+  qed
+  have total: Suc (level s) ≤ Suc (assigned s)
+    using current
+    by omega
+  show ?thesis
+    using total each
+    by (simp add: depth_bounded.def decide_literal.def assign.def assign_at.def open_level_fields
+      level_start.def)
+qed
+
+/// A decision requires a free variable, so there is space for one more
+/// assignment and hence for one more level.
+theorem decision_room:
+  assumes ready: search_invariant s
+      and before: depth_bounded s
+      and stack: variables s < Array.length (control s)
+      and decided: decide s = (u, True)
+    shows Suc (level s) < Array.length (control s) ∧ depth_bounded u
+proof -
+  obtain t c where picked: pick s = (t, c)
+    by (cases (pick s)) auto
+  have same: keeps_engine t s
+    using pick_keeps[OF picked]
+    by simp
+  have consistent: trail_consistent s
+      and agree: values_agree s
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def
+      trail_consistent.def)
+  have kept: trail_consistent t
+    using consistent views_same[of t s] same
+    by (simp add: keeps_engine.def)
+  obtain l where chosen: u = decide_literal t l
+             and code: l < variables t + variables t
+             and unset: value t l = Unassigned
+    by (rule decide_picked[OF agree picked decided])
+  have extent: Array.length (trail t) = variables t
+    using kept
+    by (simp add: trail_consistent.def)
+  have count: assigned t = assigned s
+      and size: variables t = variables s
+    using same
+    by (auto simp: keeps_engine.def)
+  have free: assigned s < variables s
+    using trail_room[OF kept code unset]
+    by (simp add: extent count size)
+  have current: level s ≤ assigned s
+    using before
+    by (simp add: depth_bounded.def)
+  have room: Suc (level s) < Array.length (control s)
+    using free current stack
+    by omega
+  have space: Suc (level t) < Array.length (control t)
+      and depth: depth_bounded t
+      and ordered: levels_ordered t
+    using same before room search_levels_ordered[OF ready]
+    by (auto simp: keeps_engine.def depth_bounded.def level_start.def levels_ordered.def)
+  show ?thesis
+    using chosen room depth_literal[OF ordered depth space, of l]
+    by simp
+qed
+
+/// With no assumptions the search proceeds straight to the decision.
+lemma no_assumptions:
+  assumes size: dimensions s = (n, h, 0)
+    shows Assumptions.next_assumption explain s = Assumptions.AllHold s
+proof -
+  have none: Array.length (assumptions s) = 0
+    using size
+    by (simp add: dimensions.def)
+  show ?thesis
+    by (simp add: Assumptions.next_assumption.def none)
+qed
+
+/// Propagation and the derivation of units leave an engine ready to
+/// make a decision with the same stack and a possibly longer trail.
+lemma depth_ready:
+  assumes ready: search_invariant s
+      and before: depth_bounded s
+      and size: dimensions s = (n, h, 0)
+      and propagated: propagate s 0 = (u, 0)
+      and derived: v = derive_units (λt x. t) u
+    shows search_invariant v ∧ depth_bounded v ∧ dimensions v = (n, h, 0)
+proof -
+  have ready_u: search_invariant u
+    by (rule propagate_search[OF ready propagated])
+  have depth: depth_bounded u
+    by (rule depth_propagate[OF ready before propagated])
+  have same: depth_bounded v
+    using depth derived derive_units_levels[OF ready_u explainer_identity]
+    by (simp add: depth_bounded.def level_start.def)
+  show ?thesis
+    using same derived derive_units_search[OF ready_u explainer_identity]
+      dimensions_propagate[OF propagated] size
+    by (simp add: dimensions_derive_units)
+qed
+
+/// Whenever a round continues without maintenance, the trail still
+/// contains enough assignments to account for all decision levels.
+lemma depth_round:
+  assumes ready: search_invariant s
+      and before: depth_bounded s
+      and size: dimensions s = (n, h, 0)
+      and stack: n < h
+      and quiet: uninterrupted s
+      and spent: run (Suc Zero) (λu v. u) s = Exhausted t
+    shows depth_bounded t
+proof -
+  obtain u c where propagated: propagate s 0 = (u, c)
+    by (cases (propagate s 0)) auto
+  show ?thesis
+  proof (cases (c = 0))
+    case False
+    have found: 0 < c
+      using False
+      by omega
+    have depth: depth_bounded u
+      by (rule depth_propagate[OF ready before propagated])
+    show ?thesis
+      by (rule depth_resolve[OF depth exhausted_conflict[OF spent propagated found]])
+  next
+    case True
+    let ?v = derive_units (λt x. t) u
+    have clear: propagate s 0 = (u, 0)
+      using propagated True
+      by simp
+    have derived: ?v = derive_units (λt x. t) u
+      by simp
+    have ready_v: search_invariant ?v
+        and before_v: depth_bounded ?v
+        and size_v: dimensions ?v = (n, h, 0)
+      using depth_ready[OF ready before size clear derived]
+      by auto
+    have capacity: variables ?v < Array.length (control ?v)
+      using size_v stack
+      by (simp add: dimensions.def)
+    have idle: maintain ?v = (?v, False)
+      using quiet clear
+      by (auto simp: uninterrupted.def)
+    have choice: decide ?v = (t, True)
+      using exhausted_choice[OF spent clear derived idle] no_assumptions[OF size_v]
+      by simp
+    show ?thesis
+      using decision_room[OF ready_v before_v capacity choice]
+      by simp
+  qed
+qed
+
+/// All levels in the engine returned at an exhausted prefix fit on
+/// the assignment trail.
+theorem depth_interval:
+  assumes ready: search_invariant s
+      and before: depth_bounded s
+      and size: dimensions s = (n, h, 0)
+      and stack: n < h
+      and quiet: uninterrupted_for fuel s
+      and spent: run fuel (λu v. u) s = Exhausted t
+    shows depth_bounded t
+using quiet spent
+proof (induct fuel arbitrary: t)
+  case Zero
+  then show ?case
+    using before
+    by auto
+next
+  case (Suc k u)
+  have quiet_k: uninterrupted_for (Suc k) s
+      and spent_k: run (Suc k) (λx v. x) s = Exhausted u
+    using Suc.prems
+    by auto
+  obtain w where earlier: run k (λx v. x) s = Exhausted w
+             and last: run (Suc Zero) (λx v. x) w = Exhausted u
+    by (rule exhausted_last[OF spent_k])
+  have weaker: j < Suc k if j < k for j
+    using that
+    by omega
+  have prefix: uninterrupted_for k s
+    using quiet_k weaker
+    by (auto simp: uninterrupted_for.def)
+  have last_index: k < Suc k
+    by omega
+  have final_round: uninterrupted w
+    using quiet_k earlier last_index
+    by (auto simp: uninterrupted_for.def)
+  have ready_w: search_invariant w
+      and size_w: dimensions w = (n, h, 0)
+    using exhausted_rank[OF ready size prefix earlier]
+    by auto
+  show ?case
+    by (rule depth_round[OF ready_w Suc.IH[OF prefix earlier] size_w stack final_round last])
+qed
+
+section Failure
+
+/// With no conflict the search can either return a model or continue
+/// after deciding a literal. Neither outcome is a failure.
+lemma clear_round:
+  assumes ready: search_invariant s
+      and before: depth_bounded s
+      and size: dimensions s = (n, h, 0)
+      and stack: n < h
+      and quiet: uninterrupted s
+      and clear: propagate s 0 = (u, 0)
+    shows run (Suc Zero) (λt x. t) s ≠ Failed w
+proof -
+  let ?v = derive_units (λt x. t) u
+  have derived: ?v = derive_units (λt x. t) u
+    by simp
+  have ready_v: search_invariant ?v
+      and before_v: depth_bounded ?v
+      and size_v: dimensions ?v = (n, h, 0)
+    using depth_ready[OF ready before size clear derived]
+    by auto
+  have capacity: variables ?v < Array.length (control ?v)
+    using size_v stack
+    by (simp add: dimensions.def)
+  have idle: maintain ?v = (?v, False)
+    using quiet clear
+    by (auto simp: uninterrupted.def)
+  have held: Assumptions.next_assumption (λt x. t) ?v = Assumptions.AllHold ?v
+    by (rule no_assumptions[OF size_v])
+  obtain t decided where picked: decide ?v = (t, decided)
+    by (cases (decide ?v)) auto
+  show ?thesis
+  proof (cases decided)
+    case False
+    show ?thesis
+      using False clear idle held picked
+      by (cases (inconsistent s)) (simp add: let_in.def)
+  next
+    case True
+    have chosen: decide ?v = (t, True)
+      using picked True
+      by simp
+    have room: (Suc (level ?v) <? Array.length (control ?v)) = True
+      using decision_room[OF ready_v before_v capacity chosen]
+      by simp
+    show ?thesis
+      using clear idle held chosen room
+      by (cases (inconsistent s)) (simp add: let_in.def)
+  qed
+qed
+
+/// On a Boolean trail with space for every decision, a failure in a
+/// single round must come from learning at a positive conflict level.
+theorem failed_round:
+  assumes ready: search_invariant s
+      and before: depth_bounded s
+      and explained: boolean_reasons s
+      and size: dimensions s = (n, h, 0)
+      and stack: n < h
+      and quiet: uninterrupted s
+      and failed: run (Suc Zero) (λt x. t) s = Failed w
+  obtains u c where propagate s 0 = (u, c)
+      and 0 < c
+      and 0 < Analyse.conflict_level u c
+      and learn (λt x. t) u c = (w, False)
+proof -
+  obtain u c where propagated: propagate s 0 = (u, c)
+    by (cases (propagate s 0)) auto
+  have active: inconsistent s = False
+    using failed
+    by (cases (inconsistent s)) auto
+  have found: 0 < c
+  proof (cases (c = 0))
+    case False
+    then show ?thesis
+      by omega
+  next
+    case True
+    have clear: propagate s 0 = (u, 0)
+      using True propagated
+      by simp
+    show ?thesis
+      using clear_round[OF ready before size stack quiet clear, where w = w] failed
+      by blast
+  qed
+  have raised: 0 < Analyse.conflict_level u c
+  proof (cases (Analyse.conflict_level u c = 0))
+    case False
+    then show ?thesis
+      by omega
+  next
+    case True
+    obtain t where refuted: run (Suc Zero) (λt x. t) s = Refuted t
+      by (rule root_conflict_refuted[OF ready explained active propagated found True])
+    show ?thesis
+      using refuted failed
+      by simp
+  qed
+  have detected: (0 <? c) = True
+    using found
+    by simp
+  have nonzero: (Analyse.conflict_level u c == 0) = False
+    using raised
+    by simp
+  obtain v learned where step: learn (λt x. t) u c = (v, learned)
+    by (cases (learn (λt x. t) u c)) auto
+  have result: learn (λt x. t) u c = (w, False)
+    using active propagated detected nonzero step failed
+    by (cases learned) (auto simp: let_in.def resolve.def)
+  show thesis
+    by (rule that[OF propagated found raised result])
+qed
+
+/// Split a failed search just before its failing round. A completed
+/// outcome cannot change when more fuel becomes available.
+lemma failure_prefix:
+  assumes failed: run fuel explain s = Failed w
+    shows ∃k < fuel. ∃t. run k explain s = Exhausted t ∧ run (Suc Zero) explain t = Failed w
+using failed
+proof (induct fuel)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc n)
+  have resumed: resume (run (Suc Zero) explain) (run n explain s) = Failed w
+    using Suc.prems
+    by (simp add: run_add)
+  have split: run n explain s = Failed w ∨
+      (∃t. run n explain s = Exhausted t ∧ run (Suc Zero) explain t = Failed w)
+    using resumed
+    by (cases (run n explain s)) auto
+  have weaker: k < Suc n if k < n for k
+    using that
+    by omega
+  have below: n < Suc n
+    by omega
+  show ?case
+    using split Suc.IH weaker below
+    by blast
+qed
+
+/// If uninterrupted Boolean search fails, one of its positive-level
+/// conflicts failed to yield a learned clause. The prefix and propagated
+/// state identify the exact call to the learning routine.
+theorem failed_interval:
+  assumes ready: search_invariant s
+      and before: depth_bounded s
+      and explained: boolean_reasons s
+      and size: dimensions s = (n, h, 0)
+      and stack: n < h
+      and quiet: uninterrupted_for fuel s
+      and failed: run fuel (λt x. t) s = Failed w
+  obtains k t u c where k < fuel
+      and run k (λt x. t) s = Exhausted t
+      and propagate t 0 = (u, c)
+      and search_invariant u
+      and boolean_reasons u
+      and conflicting (values u) (arena u) c
+      and 0 < Analyse.conflict_level u c
+      and learn (λt x. t) u c = (w, False)
+proof -
+  obtain k t where inside: k < fuel
+               and prefix: run k (λx v. x) s = Exhausted t
+               and last: run (Suc Zero) (λx v. x) t = Failed w
+    using failure_prefix[OF failed]
+    by blast
+  have smaller: i < fuel if i < k for i
+    using that inside
+    by omega
+  have quiet_k: uninterrupted_for k s
+    using quiet smaller
+    by (auto simp: uninterrupted_for.def)
+  have quiet_t: uninterrupted t
+    using quiet inside prefix
+    by (auto simp: uninterrupted_for.def)
+  have ready_t: search_invariant t
+      and size_t: dimensions t = (n, h, 0)
+    using exhausted_rank[OF ready size quiet_k prefix]
+    by auto
+  have depth: depth_bounded t
+    by (rule depth_interval[OF ready before size stack quiet_k prefix])
+  have reasons: boolean_reasons t
+    by (rule boolean_reasons_interval[OF ready explained quiet_k prefix])
+  obtain u c where propagated: propagate t 0 = (u, c)
+               and found: 0 < c
+               and raised: 0 < Analyse.conflict_level u c
+               and learning: learn (λx v. x) u c = (w, False)
+    by (rule failed_round[OF ready_t depth reasons size_t stack quiet_t last])
+  have ready_u: search_invariant u
+    by (rule propagate_search[OF ready_t propagated])
+  have explained_u: boolean_reasons u
+    by (rule boolean_reasons_propagate[OF ready_t reasons propagated])
+  have conflict: conflicting (values u) (arena u) c
+    by (rule propagate_conflict[OF ready_t propagated found])
+  show thesis
+    by (rule that[OF inside prefix propagated ready_u explained_u conflict raised learning])
+qed
+
+/// For a well-formed problem the public solver starts with space for
+/// every decision and no assumptions. Before the first maintenance round,
+/// only a failure to learn can cause the search to fail.
+theorem search_failed_interval:
+  assumes formed: well_formed p
+      and entry: search_outcome 0 p = Exhausted s
+      and quiet: uninterrupted_for fuel s
+      and failed: search_outcome fuel p = Failed w
+  obtains k t u c where k < fuel
+      and search_outcome k p = Exhausted t
+      and propagate t 0 = (u, c)
+      and search_invariant u
+      and boolean_reasons u
+      and conflicting (values u) (arena u) c
+      and 0 < Analyse.conflict_level u c
+      and learn (λt x. t) u c = (w, False)
+proof -
+  let ?n = variable_count p
+  let ?explain = λt x. t
+  have ready: search_invariant s
+      and explained: boolean_reasons s
+      and root: level s = 0
+      and size: dimensions s = (?n, Suc ?n, 0)
+    using search_initialised[OF formed entry]
+    by auto
+  have room: ?n < Suc ?n
+    by omega
+  have resumed: search_outcome j p = run j ?explain s for j
+  proof -
+    have resume (run j ?explain) (search_outcome 0 p) = search_outcome j p
+      by (simp add: search_outcome.def let_in.def run_lucky_add)
+    then show ?thesis
+      using entry
+      by simp
+  qed
+  have failure: run fuel ?explain s = Failed w
+    using resumed[of fuel] failed
+    by simp
+  have depth: depth_bounded s
+    by (rule depth_root[OF root])
+  obtain k t u c where inside: k < fuel
+                   and prefix: run k ?explain s = Exhausted t
+                   and propagated: propagate t 0 = (u, c)
+                   and ready_u: search_invariant u
+                   and explained_u: boolean_reasons u
+                   and conflict: conflicting (values u) (arena u) c
+                   and raised: 0 < Analyse.conflict_level u c
+                   and learned: learn ?explain u c = (w, False)
+    by (rule failed_interval[OF ready depth explained size room quiet failure])
+  have earlier: search_outcome k p = Exhausted t
+    using prefix resumed[of k]
+    by simp
+  show thesis
+    by (rule that[OF inside earlier propagated ready_u explained_u conflict raised learned])
+qed

@@ -1,0 +1,344 @@
+/// The trail left by scheduled search maintenance.
+///
+/// Switching modes, restarting and choosing new phases preserve a
+/// prefix of the trail. Reduction compacts the clause arena and forwards
+/// clause references, so it must also preserve the distinction between
+/// clause reasons and requests for an external explanation.
+theory Logic.Propositional.SAT.CDCL.Search.Prefix where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Nat.Equality
+import Data.Random.Basic as Random
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Compaction as Compaction
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Decide.Rephase
+import Logic.Propositional.SAT.CDCL.Decide.Walk as Walk
+import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Invariants as Simplify
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Collect.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Collect.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Explanations
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Reduce.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Reduce.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Restart
+open import Logic.Propositional.SAT.CDCL.Search.Stack
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Fixed
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Potential
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.State.Watched
+open import Order.Linear
+
+/// The active trail is a prefix, with the same fixed entries and
+/// assignment levels. The decision stack still fits, and no Boolean
+/// reason has turned into a request for a theory explanation.
+def maintained : solver τ γ → solver τ γ → prop where
+  maintained t s =
+    assigned t ≤ assigned s ∧ fixed t = fixed s ∧ trail t = trail s ∧ levels t = levels s ∧
+    level t ≤ level s ∧ (boolean_reasons s ⇒ boolean_reasons t) ∧
+    (depth_bounded s ⇒ depth_bounded t)
+
+/// Two successive prefix restrictions preserve the same properties.
+lemma maintained_transitive:
+  assumes first: maintained t s
+      and second: maintained u t
+    shows maintained u s
+proof -
+  have size: assigned t ≤ assigned s ∧ assigned u ≤ assigned t
+      and depth: level t ≤ level s ∧ level u ≤ level t
+    using first second
+    by (auto simp: maintained.def)
+  have shorter: assigned u ≤ assigned s ∧ level u ≤ level s
+    using size depth
+    by omega
+  show ?thesis
+    using shorter first second
+    by (auto simp: maintained.def)
+qed
+
+/// Bookkeeping changes leave both the trail and the stack intact.
+lemma maintained_keeps:
+  assumes same: keeps_engine t s
+    shows maintained t s
+using same
+by (simp add: maintained.def keeps_engine.def boolean_reasons.def trail_at.def
+  reason_of.def depth_bounded.def level_start.def)
+
+/// Information about the retained assignments after backtracking.
+lemma maintained_backtrack:
+  assumes ordered: levels_ordered s
+    shows maintained (backtrack s k) s
+proof (cases (k < level s))
+  case False
+  have above: level s ≤ k
+    using False
+    by omega
+  show ?thesis
+    by (simp add: backtrack_above[OF above] maintained.def)
+next
+  case True
+  let ?t = backtrack s k
+  have dropping: ¬(level s ≤ k)
+      and lower: k ≤ level s
+    using True
+    by omega
+  have fields: trail ?t = trail s ∧ assigned ?t = level_start s (Suc k)
+    using dropping
+    by (cases (Mode.stable (mode s))) (auto simp: backtrack.def)
+  have current: Suc k ≤ level s
+    using True
+    by omega
+  have size: assigned ?t ≤ assigned s
+    using fields level_start_assigned[OF ordered current]
+    by simp
+  have explained: boolean_reasons ?t if prior: boolean_reasons s
+    by (rule boolean_reasons_retreat[OF ordered prior])
+  have same: control ?t = control s
+      and shallower: level ?t ≤ level s
+      and retained: trail_end s (level ?t) ≤ assigned ?t
+    using backtrack_levels[OF True] lower fields dropping
+    by (simp add: trail_end.def)
+  have bounded: depth_bounded ?t if before: depth_bounded s
+    by (rule depth_extend[OF before same shallower retained])
+  show ?thesis
+    using size fields shallower explained bounded backtrack_records[OF True]
+    by (simp add: maintained.def fixed_backtrack)
+qed
+
+section Clause collection
+
+/// Every live clause reason moves to a reference at least two.
+/// The reserved values zero and one keep their original meanings.
+lemma boolean_reasons_collect:
+  assumes before: boolean_reasons s
+      and causal: reasons_causal s
+      and recorded: levels_recorded s
+      and formed: Layout.well_formed (arena s)
+    shows boolean_reasons (collect s)
+proof -
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s))) auto
+  have compacted: Layout.well_formed b
+    using Compaction.well_formed_compact[OF formed run]
+    by simp
+  have ordinary: reason_of (collect s) (variable (trail_at s q)) ≠ 1
+      if below: q < assigned s for q
+  proof -
+    let ?r = reason_of s (variable (trail_at s q))
+    show ?thesis
+    proof (cases (?r ≤? 1))
+      case True
+      have prior: ?r ≠ 1
+        using before below
+        by (simp add: boolean_reasons.def)
+      show ?thesis
+        using prior True reason_collect[OF recorded run below]
+        by (simp add: forward_reason.def)
+    next
+      case False
+      have caused: 2 ≤ ?r
+        using False
+        by (simp; omega)
+      have stored: Arena.forwarded a ?r ∈ Layout.references b
+        using forwarded_live_clause[OF formed run] reason_clause_live[OF causal below caused]
+        by simp
+      have Arena.first ≤ Arena.forwarded a ?r
+        using Layout.reference_inside[OF compacted stored]
+        by simp
+      then show ?thesis
+        using reason_collect[OF recorded run below] False
+        by (simp add: forward_reason.def Arena.first.def; omega)
+    qed
+  qed
+  show ?thesis
+    using ordinary collect_fields[OF run]
+    by (simp add: boolean_reasons.def trail_at.def)
+qed
+
+/// Pruning spares the clause reasons, so forwarding preserves the
+/// Boolean explanations on the entire trail.
+lemma maintained_reduce:
+  assumes ready: search_invariant s
+    shows maintained (reduce s) s
+proof -
+  have causal: reasons_causal s
+      and watched: reasons_watched s
+      and consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and formed: Layout.well_formed (arena s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  obtain b l c h where spared: spares (values s) (reasons s) (arena s) b
+                   and shape: reduce s =
+                     with_schedule h (with_counts c (collect (with_log l (with_arena b s))))
+    by (rule reduce_shape[OF formed])
+  let ?p = with_log l (with_arena b s)
+  have causal_p: reasons_causal ?p
+      and recorded_p: levels_recorded ?p
+      and formed_p: Layout.well_formed (arena ?p)
+    using pruned_invariants[OF causal watched consistent recorded spared, of l]
+    by auto
+  have explained: boolean_reasons (reduce s) if before: boolean_reasons s
+  proof -
+    have prior: boolean_reasons ?p
+      using before
+      by (simp add: boolean_reasons.def trail_at.def reason_of.def)
+    show ?thesis
+      using boolean_reasons_collect[OF prior causal_p recorded_p formed_p] shape
+      by (simp add: boolean_reasons.def trail_at.def reason_of.def)
+  qed
+  obtain a e where run: Arena.compact (arena ?p) = (a, e)
+    by (cases (Arena.compact (arena ?p))) auto
+  show ?thesis
+    using shape explained collect_fields[OF run]
+    by (simp add: maintained.def collect_levels collect_frame depth_bounded.def level_start.def)
+qed
+
+section Restarting and rephasing
+
+/// A mode switch only updates the activity and mode heuristics.
+lemma maintained_switch:
+  fixes s : solver τ γ
+  shows maintained (switch_mode s) s
+proof -
+  let ?m = Mode.switch (mode s) (conflicts (counts s)) (ticks (counts s))
+  show ?thesis
+    by (rule maintained_keeps; cases (Mode.stable ?m); simp add: switch_mode.def keeps_engine.def)
+qed
+
+/// The choice of restart level affects the heuristics. Backtracking
+/// then retains exactly the assignments before the next level.
+lemma maintained_restart:
+  assumes ordered: levels_ordered s
+    shows maintained (restart s) s
+proof -
+  let ?v = record_phases s (assigned s)
+  obtain u k where reused: reuse_level ?v = (u, k)
+    by (cases (reuse_level ?v)) auto
+  have chosen: keeps_engine u ?v
+    using reuse_level_keeps[OF reused]
+    by simp
+  have same: keeps_engine u s
+    by (rule keeps_engine_transitive[OF record_phases_keeps chosen])
+  have ordered_u: levels_ordered u
+    using same ordered
+    by (simp add: keeps_engine.def levels_ordered.def level_start.def)
+  have first: maintained (backtrack u k) s
+    by (rule maintained_transitive[OF maintained_keeps[OF same] maintained_backtrack[OF ordered_u]])
+  have last: keeps_engine (restart s) (backtrack u k)
+    using reused
+    by (cases (Mode.stable (mode (backtrack u k)))) (simp add: restart.def keeps_engine.def)
+  show ?thesis
+    by (rule maintained_transitive[OF first maintained_keeps[OF last]])
+qed
+
+/// A walk may simplify the arena and change the saved phases.
+lemma walk_trail:
+  fixes s : solver τ γ
+    and g : Random.generator
+    and effort : ℕ
+  shows keeps_trail (fst (Walk.walk s g effort)) s
+using Walk.walk_cases[of s g effort] Simplify.simplify_cases[of s]
+by (auto simp: keeps_trail.def)
+
+/// Walking starts by backtracking to level zero.
+lemma maintained_walk:
+  assumes ordered: levels_ordered s
+    shows maintained (walk_phases s) s
+proof -
+  let ?c = counts s
+  let ?seed = Random.seed (walks ?c)
+  let ?budget = (ticks ?c - walk_ticks ?c) ⋅ walk_effort (parameters s) div 1000
+  let ?t = backtrack s 0
+  obtain u g where walked: Walk.walk ?t ?seed ?budget = (u, g)
+    by (cases (Walk.walk ?t ?seed ?budget)) auto
+  have same: keeps_trail u ?t
+    using walk_trail[of ?t ?seed ?budget]
+    by (simp only: walked Prelude.Product.fst_pair)
+  have last: maintained (walk_phases s) ?t
+    using same
+    by (simp only: walk_phases.def let_in.def walked; simp add: keeps_trail.def maintained.def
+      boolean_reasons.def trail_at.def reason_of.def depth_bounded.def level_start.def)
+  show ?thesis
+    by (rule maintained_transitive[OF maintained_backtrack[OF ordered] last])
+qed
+
+/// Of the four rephasing strategies only walking can shorten the trail.
+lemma maintained_rephase:
+  assumes ordered: levels_ordered s
+    shows maintained (rephase s) s
+using maintained_walk[OF ordered]
+by (cases (next_rephasing s)) (simp add: rephase.def let_in.def maintained.def
+  boolean_reasons.def trail_at.def reason_of.def depth_bounded.def level_start.def)
+
+section Maintenance
+
+/// To check a property of the action selected by the scheduler,
+/// it suffices to check each possible action.
+lemma scheduled_property:
+  assumes switch: P (switch_mode s)
+      and restart: P (restart s)
+      and reduce: P (reduce s)
+      and inprocess: P (inprocess_round s)
+      and rephase: P (rephase s)
+      and idle: P s
+    shows P (fst (scheduled s))
+by (simp add: scheduled.def if_distrib[of fst] if_distrib[of P] switch restart reduce
+  inprocess rephase idle)
+
+/// All scheduled actions except inprocessing leave a prefix of the trail.
+lemma scheduled_prefix:
+  assumes ready: search_invariant s
+    shows maintained (fst (scheduled s)) s ∨ fst (scheduled s) = inprocess_round s
+proof -
+  let ?P = λu. maintained u s ∨ u = inprocess_round s
+  have ordered: levels_ordered s
+    using ready
+    by (simp add: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  have idle: maintained s s
+    by (simp add: maintained.def)
+  show ?thesis
+    by (rule scheduled_property[where P = ?P])
+      (simp add: maintained_switch maintained_restart[OF ordered] maintained_reduce[OF ready]
+        maintained_rephase[OF ordered] idle)
+qed
+
+/// Inprocessing is the only maintenance action that may add assignments.
+theorem maintain_prefix:
+  assumes ready: search_invariant s
+      and action: maintain s = (t, busy)
+    shows maintained t s ∨ t = postpone (maintenance_at (schedule s)) (inprocess_round s)
+proof -
+  let ?q = maintenance_at (schedule s)
+  let ?u = fst (scheduled s)
+  have choice: t = s ∨ t = postpone ?q ?u
+    using maintain_cases[of s] action
+    by auto
+  have same: keeps_engine (postpone ?q ?u) ?u
+    by (simp add: postpone.def keeps_engine.def)
+  have prefix: maintained (postpone ?q ?u) s if prior: maintained ?u s
+    by (rule maintained_transitive[OF prior maintained_keeps[OF same]])
+  have idle: maintained s s
+    by (simp add: maintained.def)
+  show ?thesis
+    using choice scheduled_prefix[OF ready] prefix idle
+    by auto
+qed

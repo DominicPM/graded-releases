@@ -1,0 +1,245 @@
+/// The hash-consed table of SMT terms: every distinct term is one node, named
+/// by its position.
+///
+/// A [`node`] applies an operator to argument nodes, which come earlier in the
+/// table, and records its sort. The table shares structure maximally:
+/// [`intern`] returns the existing position of a node equal to the one given,
+/// and appends it otherwise, so two terms are equal exactly when their
+/// positions are; it refuses, leaving the table unchanged, a node with an
+/// argument that is not yet a position. Positions are dense from zero;
+/// position 0 is $\top$ and position 1 is $\bot$ in every table ([`truth`],
+/// [`falsity`]).
+///
+/// Nodes other than numerals are found through an open-addressing hash map
+/// (`Data.Hash.Map`) keyed by the node; numerals, whose rational payloads
+/// have no executable hash, are found through ordered maps, one for each
+/// arithmetic sort. The table also remembers one node of every sort that
+/// occurs ([`witness`]), which theories use as an inhabitant, and the least
+/// uninterpreted-constant number that no node uses ([`fresh_constant`]).
+///
+/// The table is faithful: interning never rewrites a node, so a position
+/// denotes exactly the term built from its operator and arguments. Reading a
+/// position at or beyond the size gives the node $\top$ ([`node_beyond`]). A
+/// reader that must be sound for every table, such as a certificate
+/// validator, finds nodes by [`checked_lookup`], which checks the answer of
+/// the index against the nodes ([`checked_lookup_node`]).
+///
+/// An equation is always built with its smaller argument first
+/// ([`equation_node`]), so that both orders of its sides name one node.
+theory Logic.SMT.Terms.Table where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.Order
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+import Data.Hash.Map as HashMap
+open import Data.List.Basic
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Tree.Basic as Tree
+import Data.Tree.Search.AVL as AVL
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Order.Linear
+
+/// Nodes and their hashes.
+section Nodes
+
+/// A node of the table: an operator applied to the positions of its
+/// arguments, with the sort of the term.
+structure node = Node
+  /// The operator.
+  operator : operator,
+  /// The positions of the arguments, in order.
+  arguments : list ℕ,
+  /// The sort of the term.
+  sort : sort
+  deriving eq
+
+/// The hash of a node: its operator's hash mixed with its arguments'. The
+/// sort is left out: nodes with one operator and one argument list rarely
+/// differ in sort.
+fun node_hash : node → ℕ where
+  node_hash (Node o xs _) = mix (hash o) (hash xs)
+
+/// Nodes hash by [`node_hash`].
+instance hashable node where
+  def hash : node → ℕ where
+    hash = node_hash
+by truth
+
+/// The node of the equation between `x` and `y`, smaller argument first, so
+/// that both orders give one node.
+def equation_node : ℕ → ℕ → node where
+  equation_node x y = (if x ≤? y then Node Equal [x; y] Boolean else Node Equal [y; x] Boolean)
+
+/// The table.
+section Tables
+
+/// A hash-consed table of nodes.
+structure table = Table
+  /// The nodes, in order of position.
+  nodes : Vector.vector node,
+  /// The position of each node other than a numeral.
+  index : HashMap.hash_map node ℕ,
+  /// The position of each integer numeral.
+  integers : AVL.avl_tree ℚ ℕ,
+  /// The position of each real numeral.
+  reals : AVL.avl_tree ℚ ℕ,
+  /// The first node of each sort that occurs.
+  inhabitants : HashMap.hash_map sort ℕ,
+  /// A number above every uninterpreted constant's.
+  constants : ℕ
+
+/// The position of $\top$.
+def truth : ℕ where
+  truth = Zero
+
+/// The position of $\bot$.
+def falsity : ℕ where
+  falsity = Suc Zero
+
+/// The number of nodes.
+def size : table → ℕ where
+  size t = Vector.size (nodes t)
+
+/// The node at a position; $\top$ at or beyond the size.
+def node_at : table → ℕ → node where
+  node_at t k = default (Node Truth [] Boolean) (Vector.get (nodes t) k)
+
+/// The operator of the node at a position.
+def operator_of : table → ℕ → operator where
+  operator_of t k = operator (node_at t k)
+
+/// The argument positions of the node at a position.
+def arguments_of : table → ℕ → list ℕ where
+  arguments_of t k = arguments (node_at t k)
+
+/// The sort of the node at a position.
+def sort_of : table → ℕ → sort where
+  sort_of t k = sort (node_at t k)
+
+/// A position beyond a table holds the default node: truth, without
+/// arguments, at the Boolean sort.
+lemma node_beyond:
+  assumes beyond: size t ≤ k
+    shows node_at t k = Node Truth [] Boolean
+proof -
+  have Vector.get (nodes t) k = Nothing
+    using beyond
+    by (cases nodes t) (auto simp: size.def lift_compare_less dest: le_less_trans)
+  then show ?thesis
+    by (simp add: node_at.def)
+qed
+
+/// A node of the given sort, encoded as zero when the table has none and as
+/// `k + 1` for the node at position `k`.
+def witness : table → sort → ℕ where
+  witness t s = (case HashMap.lookup (inhabitants t) s of Nothing ⇒ Zero | Just k ⇒ Suc k)
+
+/// Interning.
+section Interning
+
+/// The position of an existing node equal to the given one, if any.
+def lookup : table → node → maybe ℕ where
+  lookup t n =
+    (case operator n of
+       Numeral q ⇒ (if sort n == Integer then AVL.lookup q (integers t) else AVL.lookup q (reals t))
+     | _ ⇒ HashMap.lookup (index t) n)
+
+/// The position of a node equal to the given one, checked against the
+/// nodes: the answer of [`lookup`] when the table holds the node there.
+def checked_lookup : table → node → maybe ℕ where
+  checked_lookup t n =
+    (case lookup t n of
+       Nothing ⇒ Nothing
+     | Just k ⇒ (if k <? size t && node_at t k == n then Just k else Nothing))
+
+/// A checked lookup answers a position of the table that holds the node.
+lemma checked_lookup_node:
+  assumes found: checked_lookup t n = Just k
+    shows k < size t ∧ node_at t k = n
+proof (cases (lookup t n))
+  case Nothing
+  then show ?thesis
+    using found
+    by (simp add: checked_lookup.def)
+next
+  case (Just j)
+  then show ?thesis
+    using found
+    by (cases (j <? size t && node_at t j == n)) (auto simp: checked_lookup.def true_iff)
+qed
+
+/// The inhabitants with the sort of node `n` at position `k` recorded, when
+/// its sort has none yet.
+def inhabit : HashMap.hash_map sort ℕ → node → ℕ → HashMap.hash_map sort ℕ where
+  inhabit inhabitants n k =
+    (let (_, recorded) = HashMap.find_or_insert inhabitants (sort n) k in recorded)
+
+/// The fresh-constant bound raised past the operator of node `n`.
+def raise : ℕ → node → ℕ where
+  raise c n = (case operator n of Constant j ⇒ (if j <? c then c else Suc j) | _ ⇒ c)
+
+/// The position of a numeral node in the ordered map of its sort, appending
+/// it at position `k`, the size of the table, when it is new.
+def intern_numeral : Vector.vector node → AVL.avl_tree ℚ ℕ → node → ℚ → ℕ →
+    Vector.vector node × AVL.avl_tree ℚ ℕ × bool × ℕ where
+  intern_numeral nodes numerals n q k =
+    (case AVL.lookup q numerals of
+       Just j ⇒ (nodes, numerals, False, j)
+     | Nothing ⇒ (Vector.push nodes n, AVL.update q k numerals, True, k))
+
+/// The position of a node, appending it when the table has no equal node.
+/// Equal nodes always receive equal positions. A new node becomes the
+/// inhabitant of its sort when the sort has none, and raises the
+/// fresh-constant bound when it is an uninterpreted constant. A node with an
+/// argument at or beyond the size is refused: the table is unchanged and the
+/// position is that of $\top$. A table whose arguments come before their
+/// nodes holds no such node, and appending one would break that order; an
+/// engine that interns only nodes over positions of its table is never
+/// refused.
+fun intern : table → node → table × ℕ where
+  intern (Table nodes index integers reals inhabitants constants) n =
+    (let k = Vector.size nodes in
+     if allb (λa. a <? k) (arguments n) then
+       (case operator n of
+          Numeral q ⇒
+            (if sort n == Integer then
+               (let (nodes', integers', added, j) = intern_numeral nodes integers n q k in
+                (Table nodes' index integers' reals
+                   (if added then inhabit inhabitants n k else inhabitants) constants, j))
+             else
+               (let (nodes', reals', added, j) = intern_numeral nodes reals n q k in
+                (Table nodes' index integers reals'
+                   (if added then inhabit inhabitants n k else inhabitants) constants, j)))
+        | _ ⇒
+            (let before = HashMap.count index in
+             let (e, index') = HashMap.find_or_insert index n k in
+             if e == before then
+               (Table (Vector.push nodes n) index' integers reals (inhabit inhabitants n k)
+                  (raise constants n), k)
+             else
+               (let j = default k (HashMap.value_at index' e) in
+                (Table nodes index' integers reals inhabitants constants, j))))
+     else (Table nodes index integers reals inhabitants constants, truth))
+
+/// A new uninterpreted constant of the given sort, numbered above every
+/// constant of the table.
+def fresh_constant : table → sort → table × ℕ where
+  fresh_constant t s = (let c = constants t in intern t (Node (Constant c) [] s))
+
+/// The table holding only $\top$ and $\bot$, at positions 0 and 1.
+def empty : table where
+  empty =
+    (let start = Table Vector.empty HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty Zero in
+     let (with_truth, _) = intern start (Node Truth [] Boolean) in
+     let (both, _) = intern with_truth (Node Falsity [] Boolean) in
+     both)

@@ -1,0 +1,773 @@
+/// The machine that elaborates SMT-LIB terms into nodes of the term table.
+///
+/// Terms nest as deeply as scripts write them, and benchmarks nest them by
+/// the hundred thousand, so a term is elaborated by a machine with an
+/// agenda of [tasks][`term_task`] and a stack of the nodes of the terms
+/// elaborated so far ([`run_term_machine`]), rather than by recursion on
+/// its structure. An application resolves its head first, then elaborates
+/// its arguments in order and applies the head to their nodes
+/// ([`application_step`]). A `let` elaborates its bound terms in the scope
+/// around it, binds its variables to their nodes together, elaborates its
+/// body and unbinds them ([`let_tasks`]); `(! t :named n)` names the node
+/// of `t` globally, and other attributes are ignored
+/// ([`annotation_tasks`]).
+///
+/// Each application of a definition opens a fresh frame, binds the
+/// parameters to the arguments' nodes there and elaborates the body in it,
+/// so that the body sees only its parameters and the global names, and
+/// then checks the sort of the result and returns to the caller's frame.
+/// A definition is elaborated anew at each application, and the table's
+/// hash-consing shares the nodes the applications have in common. The fuel
+/// of the machine bounds its tasks, since applications of definitions may
+/// elaborate far more terms than a script writes. A `match` elaborates the
+/// term it takes apart, resolves its cases
+/// (`Logic.SMT.SMTLIB.Elaboration.Terms.Match`), elaborates the body of
+/// each with its pattern's variables bound, and joins the bodies in a chain
+/// of conditionals.
+///
+/// Each task elaborates its term in a [`polarity`]. `not` reverses it;
+/// `and`, `or`, the branches of a conditional and the conclusion of an
+/// implication keep it, and the premisses of an implication reverse it.
+/// Every other argument, and the term of a `let` binding, occurs in mixed
+/// polarity, as does a term outside an asserted formula.
+///
+/// Within an asserted formula ([`binders`]), a quantifier that binds
+/// universally where it occurs, `forall` in positive position or `exists`
+/// in negative position, is elaborated in place ([`quantify`]):
+///
+/// - Within the matrix of a fact, it adds its variables to the fact's
+///   universal ones, unless the fact has witness variables already. The
+///   asserted formula entails the one with the quantifier moved to the
+///   front of the fact, since a universal formula entails its instances
+///   and an existential one follows from them.
+/// - Outside every fact, a `forall` cites a new fact, whose matrix is its
+///   body over its variables, the nodes `Bound i`, and whose atom
+///   `Quantifier k` stands for it ([`close_fact`]).
+///
+/// Within the matrix of a fact, an `exists` in positive position over
+/// bit-vector and Boolean variables whose body meets no binder adds them to
+/// the fact's witness variables, numbered after its universal ones
+/// ([`witnessing`]): the fact is
+/// $\forall \bar x.\, \exists \bar y.\, \varphi$, and each of its
+/// instances eliminates the existential at fresh constants
+/// (`Logic.SMT.Quantifiers.Certificate.validate_witnessed`). The
+/// asserted formula entails the one with the quantifier moved to the front
+/// of the matrix, after the universal quantifiers: its variables range over
+/// finite, inhabited sorts and the matrix, which has no other quantifier,
+/// is decidable, so the existential is a finite disjunction, which passes
+/// out of the positive connectives around it.
+///
+/// These readings hold at grade $I$. A `forall` in negative position
+/// outside every fact also cites a new fact when its variables are
+/// bit-vectors and elaborating its body meets no quantifier
+/// ([`refutable`]): the atom then stands for exactly the quantified
+/// formula, and when the search makes it false the quantifier solver
+/// answers with a Skolem witness, which over a finite sort needs no
+/// classical logic. Any other quantifier in positive or negative position
+/// within an asserted formula is weakened: it is read as $\top$ in positive
+/// position and $\bot$ in negative position, and its body is not
+/// elaborated. Such quantifiers are an `exists` in negative position
+/// outside every fact, which only classical logic reads as a negated
+/// universal formula, a quantifier that binds existentially where it
+/// occurs, which would need classical logic or a choice principle, except a
+/// witnessing `exists` within the matrix of a fact, a quantifier that binds
+/// universally within the matrix of a fact that has witness variables, and
+/// a `forall` outside every fact whose body applies a definition with a
+/// quantifier in its body ([`meets_binder`]): each application elaborates a
+/// definition's body in mixed polarity, and within the fact's matrix such a
+/// quantifier is outside the fragment. The asserted formula entails the
+/// weakened one, so a refutation of the weakened formulas refutes the
+/// script, but their models need not be models of it. The [`binders`] keep
+/// the offset of each weakened quantifier ([`weakened_quantifiers`]). An
+/// equation `(= a b)` in positive or negative position, a side of which has
+/// a quantifier among its connectives, is first read as the two
+/// implications `(=> a b)` and `(=> b a)` ([`application_tasks`]), so that
+/// each side occurs in a single polarity in each. A `forall` in mixed
+/// polarity outside every fact, such as one under `xor`, `distinct`, a
+/// function, the condition of a conditional or an equation in mixed
+/// polarity, also cites a new fact and leaves its atom in its place
+/// ([`quantify`]). Outside the fragment are an `exists` in mixed polarity,
+/// a quantifier in mixed polarity within the matrix of a fact, a quantifier
+/// outside an asserted formula, and `lambda`.
+///
+/// A name given with `:named` within a fact is not bound, since it may name
+/// a term over the fact's variables.
+/// `Logic.SMT.SMTLIB.Elaboration.Assertions` elaborates the quantifiers
+/// that begin an assertion.
+theory Logic.SMT.SMTLIB.Elaboration.Terms.Machine where
+
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.List.Find
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Product.Equality
+open import Data.String.Basic
+open import Data.Sum.Basic as Sum
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Scope
+open import Logic.SMT.SMTLIB.Elaboration.Sorts
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Arrays
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Resolution
+open import Logic.SMT.SMTLIB.Elaboration.Terms.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Terms.Match
+open import Logic.SMT.SMTLIB.SExpression
+import Logic.SMT.SMTLIB.Token as Token
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// The machine.
+section Machine
+
+/// The polarity in which a formula occurs in an asserted formula.
+data polarity
+  /// It occurs only positively, where the assertion holds only if it does.
+  = Positive
+  /// It occurs only negatively, where the assertion holds only if it fails.
+  | Negative
+  /// It occurs in both polarities, or in a term that is not a formula.
+  | Mixed
+
+/// The opposite polarity.
+def opposite : polarity → polarity where
+  opposite p = (case p of Positive ⇒ Negative | Negative ⇒ Positive | Mixed ⇒ Mixed)
+
+/// Whether a quantifier, `forall` when `universal` holds and `exists`
+/// otherwise, binds its variables universally in the polarity `p`.
+def binds_universally : bool → polarity → bool where
+  binds_universally universal p =
+    (case p of Positive ⇒ universal | Negative ⇒ notb universal | Mixed ⇒ False)
+
+/// What a quantifier within the term being elaborated becomes. A fact is
+/// cited as the sorts of its universal variables, its matrix, a Boolean
+/// node, and the sorts of its witness variables.
+data binders
+  /// It is outside the fragment, as everywhere but in an asserted formula.
+  = Refused
+  /// It cites the next fact when it binds universally. The facts cited so
+  /// far, the latest first, are numbered from the given number on, and the
+  /// quantifiers weakened so far are at the given offsets, the latest
+  /// first.
+  | Citing ℕ (list (list sort × ℕ × list sort)) (list ℕ)
+  /// It adds its variables to those of the fact whose matrix is being
+  /// elaborated, to its universal variables when it binds universally and
+  /// to its witness variables when it witnesses ([`witnessing`]), given the
+  /// facts cited before that fact, as for `Citing`, the sorts of the fact's
+  /// universal variables so far, in order, those of its witness variables
+  /// so far, in order, and the offsets of the quantifiers weakened so far.
+  | Within ℕ (list (list sort × ℕ × list sort)) (list sort) (list sort) (list ℕ)
+
+/// The facts that the quantifiers of a term cited, the earliest first.
+def cited_facts : binders → list (list sort × ℕ × list sort) where
+  cited_facts q =
+    (case q of Refused ⇒ [] | Citing _ fs _ ⇒ reverse fs | Within _ fs _ _ _ ⇒ reverse fs)
+
+/// The offsets of the quantifiers of a term that were weakened, the
+/// earliest first.
+def weakened_quantifiers : binders → list ℕ where
+  weakened_quantifiers q =
+    (case q of Refused ⇒ [] | Citing _ _ ws ⇒ reverse ws | Within _ _ _ _ ws ⇒ reverse ws)
+
+/// The binders after weakening the quantifier at offset `o`, unless they
+/// refuse quantifiers.
+def weaken : binders → ℕ → maybe binders where
+  weaken q o =
+    (case q of
+       Refused ⇒ Nothing
+     | Citing j fs ws ⇒ Just (Citing j fs (o # ws))
+     | Within j fs ss rs ws ⇒ Just (Within j fs ss rs (o # ws)))
+
+/// A task of the machine.
+data term_task
+  /// Elaborate an s-expression as a term in a polarity, pushing its node.
+  = ElaborateTerm sexpr polarity
+  /// Apply a head, at the given offset, to the given number of nodes on top
+  /// of the stack, the last argument on top.
+  | ApplyHead ℕ head ℕ
+  /// Bind the variables of a `let` to the nodes on top of the stack, the
+  /// last variable to the top node, in the current frame.
+  | BindLet (list (list ℕ))
+  /// Remove the innermost binding of each name.
+  | UnbindNames (list (list ℕ))
+  /// Name the node on top of the stack globally, as `(! t :named n)` at the
+  /// given offset does.
+  | NameTerm ℕ (list ℕ)
+  /// End the body of a definition applied at the given offset: check that
+  /// the node on top of the stack has the given sort, and return to the
+  /// given frame.
+  | EndDefinition ℕ ℕ sort
+  /// Resolve the cases of a match at the given offset on the node on top
+  /// of the stack, and schedule their bodies in the given polarity.
+  | MatchCases ℕ polarity (list sexpr)
+  /// Bind each name to its node in the current frame.
+  | BindNodes (list (list ℕ × ℕ))
+  /// End a match at the given offset: join the nodes of its cases on top of
+  /// the stack, the last case on top, in the chain of conditionals over the
+  /// given tests.
+  | EndMatch ℕ (list (maybe ℕ))
+  /// Elaborate the quantifier at the given offset, `forall` when the flag
+  /// holds and `exists` otherwise, that binds the given sorted variables
+  /// over the given body, in the given polarity.
+  | Quantify ℕ bool (list sexpr) sexpr polarity
+  /// Close the fact that the `forall` at the given offset opened, whose
+  /// matrix is the node on top of the stack.
+  | CloseFact ℕ
+
+/// The state of the machine.
+structure term_machine = TermMachine
+  /// The table built so far.
+  machine_table : table,
+  /// The scope.
+  machine_scope : scope,
+  /// The frame in which names are resolved.
+  machine_frame : ℕ,
+  /// The number of frames opened so far, so that each new frame is fresh.
+  machine_frames : ℕ,
+  /// The nodes of the terms elaborated so far, the last on top.
+  machine_stack : list ℕ,
+  /// The tasks left, the next first.
+  machine_agenda : list term_task,
+  /// What a quantifier within the term becomes.
+  machine_binders : binders
+
+/// The top `c` nodes of a stack in front of `xs`, the deepest first, with
+/// the stack below them.
+fun pop_arguments : ℕ → list ℕ → list ℕ → list ℕ × list ℕ where
+  pop_arguments Zero vs xs = (xs, vs) |
+  pop_arguments (Suc c) [] xs = (xs, []) |
+  pop_arguments (Suc c) (v # vs) xs = pop_arguments c vs (v # xs)
+
+/// Bind each universal variable, in order from the `i`-th, to the node
+/// `Bound i` of its sort in the frame `k`, giving those nodes in order.
+fun bind_universals :
+    ℕ → ℕ → table → scope → list (list ℕ × sort) → table × scope × list ℕ where
+  bind_universals _ _ t s [] = (t, s, []) |
+  bind_universals i k t s ((x, a) # vs) =
+    (let (t', v) = make_node t (Bound i) [] a in
+     let (t'', s', ws) = bind_universals (Suc i) k t' (bind_symbol s x (Local k v)) vs in
+     (t'', s', v # ws))
+
+/// Compound terms.
+section Compound
+
+/// The variables and bound terms of the bindings `(x t)` of a `let`, if
+/// each binding has that shape.
+fun let_bindings : Bytes.bytes → list sexpr → maybe (list (list ℕ) × list sexpr) where
+  let_bindings b [] = Just ([], []) |
+  let_bindings b (e # es) =
+    (case (e, let_bindings b es) of
+       (Compound _ [Atom l; u], Just (xs, us)) ⇒
+         Maybe.map (λx. (x # xs, u # us)) (symbol_name_of b (Token.token l))
+     | _ ⇒ Nothing)
+
+/// The tasks of the term `(let (bindings…) body)` at offset `o` in
+/// polarity `p`, given the s-expressions after `let`.
+def let_tasks : Bytes.bytes → ℕ → polarity → list sexpr → elaboration_error + list term_task where
+  let_tasks b o p es =
+    (case es of
+       [Compound _ bindings; body] ⇒
+         (case let_bindings b bindings of
+            Just (xs, us) ⇒
+              Inr (List.map (λu. ElaborateTerm u Mixed) us
+                     ++ [BindLet xs; ElaborateTerm body p; UnbindNames xs])
+          | Nothing ⇒ Inl (Malformed o))
+     | _ ⇒ Inl (Malformed o))
+
+/// The name an attribute list gives with `:named`, if it gives one.
+fun named_attribute : Bytes.bytes → list sexpr → maybe (list ℕ) where
+  named_attribute b [] = Nothing |
+  named_attribute b (e # es) =
+    (case (e, es) of
+       (Atom l, Atom m # _) ⇒
+         (case Token.token l of
+            Token.Keyword i n ⇒
+              (if Token.span_is_from b i n (word "named") then symbol_name_of b (Token.token m)
+               else named_attribute b es)
+          | _ ⇒ named_attribute b es)
+     | _ ⇒ named_attribute b es)
+
+/// The tasks of the annotated term `(! t attributes…)` at offset `o` in
+/// polarity `p`, given the s-expressions after `!`.
+def annotation_tasks : Bytes.bytes → ℕ → polarity → list sexpr →
+    elaboration_error + list term_task where
+  annotation_tasks b o p es =
+    (case es of
+       u # attributes ⇒
+         (case named_attribute b attributes of
+            Just x ⇒ Inr [ElaborateTerm u p; NameTerm o x]
+          | Nothing ⇒ Inr [ElaborateTerm u p])
+     | [] ⇒ Inl (Malformed o))
+
+/// The tasks of the term `(match t (cases…))` at offset `o` in polarity
+/// `p`, given the s-expressions after `match`: there must be at least one
+/// case.
+def match_tasks : ℕ → polarity → list sexpr → elaboration_error + list term_task where
+  match_tasks o p es =
+    (case es of
+       [u; Compound _ (c # cs)] ⇒ Inr [ElaborateTerm u Mixed; MatchCases o p (c # cs)]
+     | _ ⇒ Inl (Malformed o))
+
+/// The tasks of the cases of a match in polarity `p`: for each, bind the
+/// variables of its pattern, elaborate its body and unbind them.
+def case_tasks : polarity → list match_case → list term_task where
+  case_tasks p ms =
+    concat
+      (List.map
+         (λm. (let bindings = case_bindings m in
+               [BindNodes bindings; ElaborateTerm (case_body m) p;
+                UnbindNames (List.map (λ(x, _). x) bindings)]))
+         ms)
+
+/// The tasks of the arguments `args` of an application of the head `h` in
+/// polarity `p`, each in the polarity it occurs in.
+def argument_tasks : head → polarity → list sexpr → list term_task where
+  argument_tasks h p args =
+    (let c = List.length args in
+     let ps =
+       (case h of
+          TheoryHead (Operation Not) ⇒ replicate c (opposite p)
+        | TheoryHead (Operation And) ⇒ replicate c p
+        | TheoryHead (Operation Or) ⇒ replicate c p
+        | TheoryHead (Operation Implies) ⇒ replicate (c - 1) (opposite p) ++ [p]
+        | TheoryHead (Operation IfThenElse) ⇒ Mixed # replicate (c - 1) p
+        | _ ⇒ replicate c Mixed) in
+     List.map (λ(u, r). ElaborateTerm u r) (zip args ps))
+
+/// Whether one of the formulas `es` has a quantifier among its connectives,
+/// `not`, `and`, `or`, `=>`, the branches of `ite` and annotations,
+/// unshadowed by the scope `s`, looking at no more than `fuel`
+/// s-expressions.
+fun quantifier_among : ℕ → setting → scope → list sexpr → bool where
+  quantifier_among Zero _ _ _ = False |
+  quantifier_among (Suc _) _ _ [] = False |
+  quantifier_among (Suc fuel) g s (e # es) =
+    (case e of
+       Compound _ (Atom l # args) ⇒
+         (case reserved_of g (Atom l) of
+            Just BinderWord ⇒ True
+          | Just AnnotationWord ⇒ quantifier_among fuel g s (take 1 args ++ es)
+          | _ ⇒
+              (let connectives = [word "not"; word "and"; word "or"; word "=>"] in
+               let within =
+                 (case symbol_name_of (script g) (Token.token l) of
+                    Just x ⇒
+                      (if is_bound s x then []
+                       else if x == word "ite" then drop 1 args
+                       else if anyb (λw. w == x) connectives then args
+                       else [])
+                  | Nothing ⇒ []) in
+               quantifier_among fuel g s (within ++ es)))
+     | _ ⇒ quantifier_among fuel g s es)
+
+/// The tasks of the application at offset `o` of the head `h` to the
+/// arguments `args` in polarity `p`, in the scope `s`. An equation
+/// `(= a b)` in positive or negative position, a side of which has a
+/// quantifier among its connectives, is the conjunction of the
+/// implications `(=> a b)` and `(=> b a)`, in which each side occurs once
+/// in each polarity; the equation is then between formulas, since a side
+/// is one.
+def application_tasks :
+    setting → scope → ℕ → head → polarity → list sexpr → list term_task where
+  application_tasks g s o h p args =
+    (let tasks = argument_tasks h p args ++ [ApplyHead o h (List.length args)] in
+     let implies = TheoryHead (Operation Implies) in
+     case (h, args, p) of
+       (_, _, Mixed) ⇒ tasks
+     | (TheoryHead (Operation Equal), [a; b], _) ⇒
+         (if notb (quantifier_among (Suc (Bytes.size (script g))) g s args) then tasks
+          else
+            (let r = opposite p in
+             [ElaborateTerm a r; ElaborateTerm b p; ApplyHead o implies 2;
+              ElaborateTerm b r; ElaborateTerm a p; ApplyHead o implies 2;
+              ApplyHead o (TheoryHead (Operation And)) 2]))
+     | _ ⇒ tasks)
+
+/// The task of the quantified formula `(f (bindings…) body)` at offset `o`
+/// in polarity `p`, given the binder word `f` and the s-expressions after
+/// it; `lambda` is outside the fragment.
+def quantifier_tasks : Bytes.bytes → ℕ → polarity → sexpr → list sexpr →
+    elaboration_error + list term_task where
+  quantifier_tasks b o p f es =
+    (case (f, es) of
+       (Atom l, [Compound _ bindings; body]) ⇒
+         (let w = Token.token l in
+          if Token.is_word b w (word "lambda") then Inl (Unsupported o)
+          else Inr [Quantify o (Token.is_word b w (word "forall")) bindings body p])
+     | _ ⇒ Inl (Malformed o))
+
+/// The tasks of the compound term `(f args…)` at offset `o` in polarity
+/// `p` in the frame `k` of a scope: an indexed or qualified identifier
+/// applied to nothing, a `let`, an annotation, a match, a quantifier or an
+/// application.
+def compound_tasks : setting → scope → ℕ → ℕ → polarity → sexpr → list sexpr →
+    elaboration_error + list term_task where
+  compound_tasks g s k o p f args =
+    (case reserved_of g f of
+       Just LetWord ⇒ let_tasks (script g) o p args
+     | Just AnnotationWord ⇒ annotation_tasks (script g) o p args
+     | Just MatchWord ⇒ match_tasks o p args
+     | Just BinderWord ⇒ quantifier_tasks (script g) o p f args
+     | Just _ ⇒
+         Sum.map identity (λh. [ApplyHead o h 0]) (resolve_head g s k (Compound o (f # args)))
+     | Nothing ⇒
+         Sum.map identity (λh. application_tasks g s o h p args) (resolve_head g s k f))
+
+/// Steps.
+section Steps
+
+/// The machine after elaborating the s-expression `e` in polarity `p`,
+/// given the table `t`, scope `s`, frame `k`, frame count `n`, stack `vs`,
+/// tasks `ts` left and binders `q`: a literal, a variable or global term,
+/// a theory constant applied to nothing, or the tasks of a compound term.
+def expression_step : setting → table → scope → ℕ → ℕ → list ℕ → list term_task → binders →
+    polarity → sexpr → elaboration_error + term_machine where
+  expression_step g t s k n vs ts q p e =
+    (case e of
+       Atom l ⇒
+         (let o = Token.offset l in
+          case constant_node g t (Token.token l) of
+            Just (t', v) ⇒ Inr (TermMachine t' s k n (v # vs) ts q)
+          | Nothing ⇒
+              (case symbol_name_of (script g) (Token.token l) of
+                 Just x ⇒
+                   (case resolve_in s k x of
+                      Just (Term v) ⇒ Inr (TermMachine t s k n (v # vs) ts q)
+                    | Just (Local _ v) ⇒ Inr (TermMachine t s k n (v # vs) ts q)
+                    | _ ⇒
+                        Sum.map identity (λh. TermMachine t s k n vs (ApplyHead o h 0 # ts) q)
+                          (named_head g s k o x))
+               | Nothing ⇒ Inl (Malformed o)))
+     | Compound o (f # args) ⇒
+         Sum.map identity (λus. TermMachine t s k n vs (us ++ ts) q)
+           (compound_tasks g s k o p f args)
+     | Compound o [] ⇒ Inl (Malformed o))
+
+/// The machine after applying the head `h`, at offset `o`, to the argument
+/// nodes `xs`, given the stack `vs` below them. A definition binds its
+/// parameters in a fresh frame and schedules its body there, and an
+/// overloaded symbol applies the one signature whose argument sorts are
+/// those of `xs`.
+def application_step : table → scope → ℕ → ℕ → list ℕ → list term_task → binders → ℕ → head →
+    list ℕ → elaboration_error + term_machine where
+  application_step t s k n vs ts q o h xs =
+    (let ss = List.map (sort_of t) xs in
+     let pushed = Sum.map identity (λ(t', v). TermMachine t' s k n (v # vs) ts q) in
+     case h of
+       TheoryHead y ⇒ pushed (apply_theory_symbol t o y xs)
+     | DeclaredHead f fs r ⇒
+         (if ss == fs then pushed (Inr (make_node t f xs r)) else Inl (IllSorted o))
+     | ConstantArrayHead a ⇒
+         (case xs of [v] ⇒ pushed (constant_array t o a v) | _ ⇒ Inl (IllSorted o))
+     | OverloadedHead es ⇒
+         (case filter (λ(_, fs, _). ss == fs) es of
+            [(f, _, r)] ⇒ pushed (Inr (make_node t f xs r))
+          | [] ⇒ Inl (IllSorted o)
+          | _ # _ # _ ⇒ Inl (Ambiguous o))
+     | DefinitionHead ps r body ⇒
+         (let (names, sorts) = List.unzip ps in
+          if ss == sorts then
+            (let j = Suc n in
+             Inr (TermMachine t (bind_symbols s (zip names (List.map (Local j) xs))) j j vs
+                    (ElaborateTerm body Mixed # UnbindNames names # EndDefinition o k r # ts) q))
+          else Inl (IllSorted o)))
+
+/// The s-expressions that elaborating the compound term `(f args…)`
+/// elaborates as terms of its own: the bound terms and the body of a
+/// `let`, the annotated term of `!`, the term that a `match` takes apart
+/// and the bodies of its cases, the body of a quantifier, and the
+/// arguments of an application. An identifier applied to nothing has none,
+/// and so has a malformed term, which elaboration refuses.
+def subterms : setting → sexpr → list sexpr → list sexpr where
+  subterms g f args =
+    (case reserved_of g f of
+       Just LetWord ⇒
+         (case args of
+            [Compound _ bindings; body] ⇒
+              (case let_bindings (script g) bindings of
+                 Just (_, us) ⇒ us ++ [body]
+               | Nothing ⇒ [])
+          | _ ⇒ [])
+     | Just AnnotationWord ⇒ take 1 args
+     | Just MatchWord ⇒
+         (case args of
+            [u; Compound _ cases] ⇒
+              u # concat (List.map (λc. (case c of Compound _ [_; v] ⇒ [v] | _ ⇒ [])) cases)
+          | _ ⇒ [])
+     | Just BinderWord ⇒ drop 1 args
+     | Just _ ⇒ []
+     | Nothing ⇒ args)
+
+/// The body of the definition with parameters that the head `f` of an
+/// application denotes in the frame `k`, if it denotes one.
+def definition_body : setting → scope → ℕ → sexpr → maybe sexpr where
+  definition_body g s k f =
+    (case resolve_head g s k f of
+       Inr (DefinitionHead _ _ body) ⇒ Just body
+     | _ ⇒ Nothing)
+
+/// Whether elaborating the terms `es` in the frame `k`, and then the bodies
+/// `ds` of definitions with parameters, may meet a binder, `forall`,
+/// `exists` or `lambda`: one written in `es` when `written` holds, and any
+/// one in the body of a definition that they apply, or that such a body
+/// applies in turn. Each application of a definition elaborates its body
+/// in a fresh frame, here `j`, and the body of each definition is looked
+/// into once: `seen` holds the offsets of those met so far. Out of `fuel`,
+/// counting s-expressions, it may.
+fun binder_within :
+    ℕ → setting → scope → ℕ → ℕ → bool → list ℕ → list sexpr → list sexpr → bool where
+  binder_within Zero _ _ _ _ _ _ _ _ = True |
+  binder_within (Suc _) _ _ _ _ _ _ [] [] = False |
+  binder_within (Suc fuel) g s _ j _ seen [] (d # ds) =
+    binder_within fuel g s j j True seen (d # ds) [] |
+  binder_within (Suc fuel) g s k j written seen (e # es) ds =
+    (case e of
+       Compound _ (f # args) ⇒
+         (let inner = subterms g f args ++ es in
+          case (reserved_of g f, definition_body g s k f) of
+            (Just BinderWord, _) ⇒
+              (if written then True else binder_within fuel g s k j written seen inner ds)
+          | (_, Just d) ⇒
+              (let i = offset_of d in
+               if anyb (λu. u == i) seen then binder_within fuel g s k j written seen inner ds
+               else binder_within fuel g s k j written (i # seen) inner (d # ds))
+          | _ ⇒ binder_within fuel g s k j written seen inner ds)
+     | _ ⇒ binder_within fuel g s k j written seen es ds)
+
+/// Whether elaborating the body `body` of a quantifier in the frame `k`,
+/// with `n` frames opened so far, may meet a binder in the body of a
+/// definition with parameters that it applies, or, when `written` holds,
+/// one written in `body` itself ([`binder_within`]). A definition's body is
+/// elaborated in mixed polarity, so within the matrix of a fact such a
+/// binder is outside the fragment.
+def meets_binder : setting → scope → ℕ → ℕ → bool → sexpr → bool where
+  meets_binder g s k n written body =
+    binder_within (Suc (Bytes.size (script g))) g s k (Suc n) written [] [body] []
+
+/// Whether a `forall` in negative position outside every fact, binding the
+/// sorted variables `bindings` over `body` in the frame `k` of the scope
+/// `s`, with `n` frames opened so far, cites a fact. Its variables are
+/// bit-vectors, so that the quantifier solver can answer a false atom with
+/// a Skolem witness at grade $I$
+/// (`Logic.SMT.Quantifiers.Certificate.skolem_ready`), and elaborating its
+/// body meets no binder, written in it or in a definition it applies
+/// ([`meets_binder`]), so that the fact's matrix is the body itself and its
+/// atom stands for exactly the quantified formula.
+def refutable : setting → scope → ℕ → ℕ → list sexpr → sexpr → bool where
+  refutable g s k n bindings body =
+    (case sorted_variables (script g) s bindings of
+       Inr (_, xs) ⇒
+         allb (λ(_, a). sort_family a == BitVectors) xs && notb (meets_binder g s k n True body)
+     | Inl _ ⇒ False)
+
+/// Whether an `exists` in positive position within the matrix of a fact,
+/// binding the sorted variables `bindings` over `body` in the frame `k` of
+/// the scope `s`, with `n` frames opened so far, adds them to the fact's
+/// witness variables. They are bit-vectors and Booleans, whose sorts are
+/// finite and inhabited, so that the existential passes out of the
+/// positive connectives around it at grade $I$. Elaborating its body meets
+/// no binder, written in it or in a definition it applies
+/// ([`meets_binder`]), so that no quantifier in the body is weakened or
+/// refused where the whole existential was weakened before.
+def witnessing : setting → scope → ℕ → ℕ → list sexpr → sexpr → bool where
+  witnessing g s k n bindings body =
+    (case sorted_variables (script g) s bindings of
+       Inr (_, xs) ⇒
+         allb (λ(_, a). a == Boolean || sort_family a == BitVectors) xs &&
+           notb (meets_binder g s k n True body)
+     | Inl _ ⇒ False)
+
+/// The machine after the quantifier at offset `o`, `forall` when
+/// `universal` holds and `exists` otherwise, that binds the sorted
+/// variables `bindings` over `body` in polarity `p`. When it binds
+/// universally within the matrix of a fact, or is a `forall` in positive
+/// position outside every fact in an asserted formula, its variables are
+/// the next ones of that fact or of a new one, and its body is elaborated
+/// in its place. Any other quantifier in positive or negative position in
+/// an asserted formula is weakened to $\top$ or $\bot$, and so is such a
+/// `forall` outside every fact whose body applies a definition with a
+/// binder in its body ([`meets_binder`]): the definition's body would be
+/// elaborated in mixed polarity within the fact's matrix, outside the
+/// fragment. A quantifier that binds universally within the matrix of a
+/// fact lies in a body scanned when the fact was opened, so it needs no
+/// scan of its own. A witnessing `exists` in positive position within the
+/// matrix of a fact ([`witnessing`]) adds its variables to the fact's
+/// witness variables, the nodes `Bound i` numbered after all of the fact's
+/// variables so far, and its body is elaborated in its place. Since the
+/// witness variables follow the universal ones, a quantifier that binds
+/// universally within a fact that has witness variables is weakened.
+///
+/// A `forall` in mixed polarity outside every fact in an asserted formula
+/// cites a new fact as well, and its atom stands in its place. Its body is
+/// elaborated in mixed polarity, so no quantifier within it is weakened or
+/// moved into the fact. So does a `forall` in negative position outside
+/// every fact whose citation is [`refutable`]: elaborating its body meets
+/// no binder, so the fact's matrix is the body itself in either polarity.
+/// The offset of either is recorded with the weakened ones, so that its
+/// queries claim no model: the search's value of the atom need not be the
+/// formula's. The citation is sound for refutation in either polarity. The
+/// meaning of a fact's atom
+/// (`Logic.SMT.Quantifiers.Semantics.quantifier_meaning`) is the truth of
+/// the quantified formula itself, so a model of the script gives a meaning
+/// under which the elaborated formula is the asserted one; when the search
+/// makes the atom false, the quantifier solver answers with the fact's
+/// Skolem clause (`Logic.SMT.Quantifiers.Engine.emit_skolem`).
+/// An `exists` in mixed polarity stays outside the fragment: reading it as
+/// a negated universal formula needs classical logic.
+def quantify : setting → table → scope → ℕ → ℕ → list ℕ → list term_task → binders → ℕ →
+    bool → list sexpr → sexpr → polarity → elaboration_error + term_machine where
+  quantify g t s k n vs ts q o universal bindings body p =
+    (let opened =
+       (case (q, binds_universally universal p) of
+          (Citing j fs ws, True) ⇒
+            (if universal && notb (meets_binder g s k n False body) then
+               Just (j, fs, [], [], ws, False, [CloseFact o])
+             else Nothing)
+        | (Citing j fs ws, False) ⇒
+            (case p of
+               Mixed ⇒
+                 (if universal then Just (j, fs, [], [], o # ws, False, [CloseFact o])
+                  else Nothing)
+             | Negative ⇒
+                 (if universal && refutable g s k n bindings body then
+                    Just (j, fs, [], [], o # ws, False, [CloseFact o])
+                  else Nothing)
+             | Positive ⇒ Nothing)
+        | (Within j fs ss rs ws, True) ⇒
+            (if rs == [] then Just (j, fs, ss, rs, ws, False, []) else Nothing)
+        | (Within j fs ss rs ws, False) ⇒
+            (case p of
+               Positive ⇒
+                 (if notb universal && witnessing g s k n bindings body then
+                    Just (j, fs, ss, rs, ws, True, [])
+                  else Nothing)
+             | _ ⇒ Nothing)
+        | _ ⇒ Nothing) in
+     case opened of
+       Just (j, fs, ss, rs, ws, witnessed, close) ⇒
+         Sum.map identity
+           (λ(s', xs).
+              (let (t', s'', _) = bind_universals (List.length ss + List.length rs) k t s' xs in
+               let names = List.map (λ(x, _). x) xs in
+               let sorts = List.map (λ(_, a). a) xs in
+               let q' =
+                 (if witnessed then Within j fs ss (rs ++ sorts) ws
+                  else Within j fs (ss ++ sorts) rs ws) in
+               TermMachine t' s'' k n vs (ElaborateTerm body p # UnbindNames names # (close ++ ts))
+                 q'))
+           (sorted_variables (script g) s bindings)
+     | Nothing ⇒
+         (case (weaken q o, p) of
+            (Just q', Positive) ⇒ Inr (TermMachine t s k n (truth # vs) ts q')
+          | (Just q', Negative) ⇒ Inr (TermMachine t s k n (falsity # vs) ts q')
+          | _ ⇒ Inl (Unsupported o)))
+
+/// The machine after closing the fact that the `forall` at offset `o`
+/// opened: the formula on top of the stack is the matrix of the fact, whose
+/// atom stands for the quantified formula. A fact that the formula has
+/// already cited, over the same sorts, matrix and witness sorts, is cited
+/// again under its number, as the two sides of a quantified Boolean
+/// equation are; otherwise the fact is the next one.
+def close_fact : table → scope → ℕ → ℕ → list ℕ → list term_task → binders → ℕ →
+    elaboration_error + term_machine where
+  close_fact t s k n vs ts q o =
+    (case (vs, q) of
+       (m # rest, Within j fs ss rs ws) ⇒
+         (if sort_of t m == Boolean then
+            (let i = position (reverse fs) (ss, m, rs) in
+             let cited = (if i == List.length fs then (ss, m, rs) # fs else fs) in
+             let (t', a) = make_node t (Quantifier (j + i)) [] Boolean in
+             Inr (TermMachine t' s k n (a # rest) ts (Citing j cited ws)))
+          else Inl (IllSorted o))
+     | _ ⇒ Inl (Malformed o))
+
+/// The machine after its next task, or why its term is not elaborated.
+def term_machine_step : setting → term_machine → elaboration_error + term_machine where
+  term_machine_step g m =
+    (case m of
+       TermMachine _ _ _ _ _ [] _ ⇒ Inr m
+     | TermMachine t s k n vs (a # ts) q ⇒
+         (case a of
+            ElaborateTerm e p ⇒ expression_step g t s k n vs ts q p e
+          | ApplyHead o h c ⇒
+              (let (xs, rest) = pop_arguments c vs [] in
+               application_step t s k n rest ts q o h xs)
+          | BindLet names ⇒
+              (let (xs, rest) = pop_arguments (List.length names) vs [] in
+               let s' = bind_symbols s (zip names (List.map (Local k) xs)) in
+               Inr (TermMachine t s' k n rest ts q))
+          | UnbindNames names ⇒ Inr (TermMachine t (unbind_symbols s names) k n vs ts q)
+          | NameTerm o x ⇒
+              (case (vs, q) of
+                 (_, Within _ _ _ _ _) ⇒ Inr (TermMachine t s k n vs ts q)
+               | (v # _, _) ⇒
+                   (if is_bound s x then Inl (Redeclared o)
+                    else Inr (TermMachine t (bind_symbol s x (Term v)) k n vs ts q))
+               | ([], _) ⇒ Inl (Malformed o))
+          | EndDefinition o j r ⇒
+              (case vs of
+                 v # _ ⇒
+                   (if sort_of t v == r then Inr (TermMachine t s j n vs ts q)
+                    else Inl (IllSorted o))
+               | [] ⇒ Inl (Malformed o))
+          | MatchCases o p cases ⇒
+              (case vs of
+                 v # rest ⇒
+                   Sum.map identity
+                     (λ(t', ms).
+                        TermMachine t' s k n rest
+                          (case_tasks p ms ++ (EndMatch o (List.map case_test ms) # ts)) q)
+                     (resolve_match (script g) s k t o v cases)
+               | [] ⇒ Inl (Malformed o))
+          | BindNodes bindings ⇒
+              (let local = List.map (λ(x, w). (x, Local k w)) bindings in
+               Inr (TermMachine t (bind_symbols s local) k n vs ts q))
+          | EndMatch o tests ⇒
+              (let (xs, rest) = pop_arguments (List.length tests) vs [] in
+               Sum.map identity (λ(t', v). TermMachine t' s k n (v # rest) ts q)
+                 (match_chain t o tests xs))
+          | Quantify o universal bindings body p ⇒
+              quantify g t s k n vs ts q o universal bindings body p
+          | CloseFact o ⇒ close_fact t s k n vs ts q o))
+
+/// Running.
+section Running
+
+/// The machine once its agenda is empty, after at most `fuel` tasks, or
+/// why the term at offset `o` is not elaborated; a term whose elaboration
+/// runs out of fuel is unsupported.
+fun run_term_machine : ℕ → setting → ℕ → term_machine → elaboration_error + term_machine where
+  run_term_machine Zero g o m = Inl (Unsupported o) |
+  run_term_machine (Suc fuel) g o m =
+    (case machine_agenda m of
+       [] ⇒ Inr m
+     | _ ⇒ Sum.bind (term_machine_step g m) (λm'. run_term_machine fuel g o m'))
+
+/// The node of a formula in polarity `p` in the global frame of a scope,
+/// with the table and the scope after it, in which the names it gives with
+/// `:named` are bound, using at most `fuel` tasks, its quantifiers
+/// elaborated as the binders `q` say at first, and the binders at the end.
+def elaborate_formula : setting → ℕ → table → scope → binders → polarity → sexpr →
+    elaboration_error + (table × scope × ℕ × binders) where
+  elaborate_formula g fuel t s q p e =
+    (let start = TermMachine t s 0 0 [] [ElaborateTerm e p] q in
+     Sum.bind (run_term_machine fuel g (offset_of e) start)
+       (λm.
+          (case m of
+             TermMachine t' s' _ _ [v] _ q' ⇒ Inr (t', s', v, q')
+           | _ ⇒ Inl (Malformed (offset_of e)))))
+
+/// The node of a term in the global frame of a scope, with the table and
+/// the scope after it, in which the names it gives with `:named` are
+/// bound, using at most `fuel` tasks; a quantifier within it is outside
+/// the fragment.
+def elaborate_term : setting → ℕ → table → scope → sexpr →
+    elaboration_error + (table × scope × ℕ) where
+  elaborate_term g fuel t s e =
+    Sum.map identity (λ(t', s', v, _). (t', s', v)) (elaborate_formula g fuel t s Refused Mixed e)

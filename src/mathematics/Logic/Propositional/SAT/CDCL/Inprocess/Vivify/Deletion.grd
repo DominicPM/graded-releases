@@ -1,0 +1,403 @@
+/// Deleting the clauses shortened by vivification.
+///
+/// The solver records deletions until both passes have finished.
+/// A replacement may itself be in the list. Following the successive
+/// replacements terminates because each has fewer literals.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Deletion where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Invariants
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Model
+open import Logic.Propositional.SAT.CDCL.Propagate.Moving
+open import Logic.Propositional.SAT.CDCL.Propagate.Prefixes
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Propagation
+open import Logic.Propositional.SAT.CDCL.Search.Retention
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.Watch.Accounting
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Coverage
+open import Order.Linear
+
+/// A shortened irredundant clause contains a shorter clause
+/// covered by the current state. This includes a true root unit.
+def has_replacement : solver τ γ → ℕ → prop where
+  has_replacement s r =
+    Arena.redundant (arena s) r = False ⇒
+      ∃ys. length ys < Arena.size (arena s) r ∧ covered s ys ∧
+        ∀l. l ∈ ys ⇒ l ∈ Arena.literals (arena s) r
+
+/// Every reference queued for deletion has a replacement when one
+/// is needed to account for the input.
+def pending_deletions : solver τ γ → Vector.vector ℕ → prop where
+  pending_deletions s v =
+    lists_clauses (arena s) v ∧ ∀i < Vector.size v. has_replacement s (default 0 (Vector.get v i))
+
+/// Before the first pass no deletions are pending.
+lemma pending_empty:
+  fixes s : solver τ γ
+  shows pending_deletions s Vector.empty
+using lists_clauses_empty[of (arena s)]
+by (simp add: pending_deletions.def Vector.empty.def)
+
+/// Appending one shortened clause leaves the earlier references intact.
+lemma pending_push:
+  assumes prior: pending_deletions s v
+      and listed: r ∈ Layout.references (arena s)
+      and replaced: has_replacement s r
+    shows pending_deletions s (Vector.push v r)
+proof -
+  have lists: lists_clauses (arena s) v
+      and formed: VectorLaws.well_formed v
+    using prior
+    by (auto simp: pending_deletions.def lists_clauses.def)
+  have entry: has_replacement s (default 0 (Vector.get (Vector.push v r) i))
+      if below: i < Vector.size (Vector.push v r) for i
+  proof (cases (i = Vector.size v))
+    case True
+    show ?thesis
+      using True replaced VectorLaws.get_push[OF formed, of r i]
+      by simp
+  next
+    case False
+    have old: i < Vector.size v
+      using below False
+      by (simp; omega)
+    show ?thesis
+      using old prior False VectorLaws.get_push[OF formed, of r i]
+      by (simp add: pending_deletions.def)
+  qed
+  show ?thesis
+    using lists_clauses_push[OF lists listed] entry
+    by (simp add: pending_deletions.def)
+qed
+
+/// A replacement survives any change that keeps the old clauses
+/// up to permutation and preserves coverage.
+lemma replacement_transfer:
+  assumes member: r ∈ Layout.references (arena s)
+      and prior: has_replacement s r
+      and moved: reorders (arena s) (arena t)
+      and kept: preserves_input s t
+    shows has_replacement t r
+proof -
+  have flag: Arena.redundant (arena t) r = Arena.redundant (arena s) r
+      and order: Permutation.permutation (Arena.literals (arena s) r) (Arena.literals (arena t) r)
+    using moved member
+    by (auto simp: reorders.def)
+  have same: Arena.size (arena s) r = Arena.size (arena t) r
+    using Permutation.length[OF order]
+    by simp
+  have after: length ys < Arena.size (arena t) r ∧ covered t ys ∧
+      ∀l. l ∈ ys ⇒ l ∈ Arena.literals (arena t) r
+      if smaller: length ys < Arena.size (arena s) r
+     and before: covered s ys
+     and subset: ∀l. l ∈ ys ⇒ l ∈ Arena.literals (arena s) r for ys
+    using same smaller Permutation.member[OF order] before kept subset
+    by (auto simp: preserves_input.def)
+  show ?thesis
+    using prior after flag
+    by (auto simp: has_replacement.def)
+qed
+
+/// References and their witnesses survive when later clauses are
+/// shortened, even if propagation permutes the earlier literals.
+lemma pending_transfer:
+  assumes prior: pending_deletions s v
+      and grown: ∀r. r ∈ Layout.references (arena s) ⇒ r ∈ Layout.references (arena t)
+      and moved: reorders (arena s) (arena t)
+      and kept: preserves_input s t
+    shows pending_deletions t v
+proof -
+  have listed: lists_clauses (arena s) v
+    using prior
+    by (simp add: pending_deletions.def)
+  have entry: has_replacement t (default 0 (Vector.get v i)) if inside: i < Vector.size v for i
+  proof -
+    have member: default 0 (Vector.get v i) ∈ Layout.references (arena s)
+        and replaced: has_replacement s (default 0 (Vector.get v i))
+      using inside prior
+      by (auto simp: pending_deletions.def lists_clauses.def)
+    show ?thesis
+      by (rule replacement_transfer[OF member replaced moved kept])
+  qed
+  show ?thesis
+    using lists_clauses_references[OF listed grown] entry
+    by (simp add: pending_deletions.def)
+qed
+
+/// The deletion pass changes only the arena and the log.
+lemma delete_from_frame:
+  assumes result: delete_from k v j s = t
+    shows active t = active s ∧ extension t = extension s ∧ propagated t = propagated s
+using result
+proof (induct k arbitrary: s j)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc m current start)
+  let ?d = default 0 (Vector.get v start)
+  have step: delete_from m v (Suc start) (delete_clause current ?d) = t
+    using Suc.prems
+    by simp
+  show ?case
+    using Suc.IH[OF step]
+    by (simp add: delete_clause.def)
+qed
+
+/// Deletion preserves all literal lists and redundancy flags. Every
+/// newly discarded clause occurs in the vector.
+lemma delete_from_clause:
+  assumes formed: Layout.well_formed (arena s)
+      and listed: lists_clauses (arena s) v
+      and inside: j + k ≤ Vector.size v
+      and member: r ∈ Layout.references (arena s)
+      and result: delete_from k v j s = t
+    shows Layout.references (arena t) = Layout.references (arena s) ∧
+      Arena.literals (arena t) r = Arena.literals (arena s) r ∧
+      Arena.redundant (arena t) r = Arena.redundant (arena s) r ∧
+      (lift (Arena.garbage (arena t) r) ⇒ lift (Arena.garbage (arena s) r) ∨
+        ∃i < Vector.size v. default 0 (Vector.get v i) = r)
+using formed listed inside member result
+proof (induct k arbitrary: s j)
+  case Zero
+  then show ?case
+    by auto
+next
+  case (Suc n current start)
+  let ?a = arena current
+  let ?d = default 0 (Vector.get v start)
+  let ?u = delete_clause current ?d
+  have below: start < Vector.size v
+      and bound: Suc start + n ≤ Vector.size v
+    using Suc.prems(3)
+    by omega
+  have entry: ?d ∈ Layout.references ?a
+    using Suc.prems(2) below
+    by (simp add: lists_clauses.def)
+  note stored = Suc.prems(1) entry Suc.prems(4)
+  have valid: Layout.well_formed (arena ?u)
+      and refs: Layout.references (arena ?u) = Layout.references ?a
+      and same: Arena.literals (arena ?u) r = Arena.literals ?a r ∧
+        Arena.redundant (arena ?u) r = Arena.redundant ?a r
+    using Headers.mark_garbage_keeps[OF stored]
+    by (auto simp: delete_clause.def)
+  have log: lists_clauses (arena ?u) v
+      and here: r ∈ Layout.references (arena ?u)
+    using Suc.prems(2) Suc.prems(4) refs
+    by (simp add: lists_clauses.def)
+  have step: delete_from n v (Suc start) ?u = t
+    using Suc.prems(5)
+    by simp
+  have marked: lift (Arena.garbage (arena ?u) r) ⇒ lift (Arena.garbage ?a r) ∨
+      (∃i < Vector.size v. default 0 (Vector.get v i) = r)
+    using Headers.garbage_mark_garbage[OF stored] below
+    by (cases (r == ?d); auto simp: delete_clause.def)
+  show ?case
+    using Suc.IH[OF valid log bound here step] refs same marked
+    by auto
+qed
+
+/// A clause covered before deletion still has a witness afterwards.
+/// Each time a witness has been deleted, pass to the shorter clause
+/// that justified its deletion.
+lemma deleted_witness:
+  assumes formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and pending: pending_deletions s v
+      and deleted: delete_from (Vector.size v) v 0 s = t
+      and equal: values t = values s
+      and depth: levels t = levels s
+      and prior: covered s ls
+      and bound: length ls < n
+    shows covered t ls
+using prior bound
+proof (induct n arbitrary: ls)
+  case Zero
+  then show ?case
+    by omega
+next
+  case (Suc k xs)
+  let ?a = arena s
+  let ?b = arena t
+  have lists: lists_clauses ?a v
+    using pending
+    by (simp add: pending_deletions.def)
+  have end_bound: 0 + Vector.size v ≤ Vector.size v
+    by simp
+  have old: covered t xs if before: represented ?a xs
+  proof -
+    obtain d where member: d ∈ Layout.references ?a
+               and live: ¬lift (Arena.garbage ?a d)
+               and original: Arena.redundant ?a d = False
+               and subset: ∀l. l ∈ Arena.literals ?a d ⇒ l ∈ xs
+      using before
+      by (auto simp: represented.def)
+    have refs: Layout.references ?b = Layout.references ?a
+        and same: Arena.literals ?b d = Arena.literals ?a d
+        and flag: Arena.redundant ?b d = Arena.redundant ?a d
+        and marked: lift (Arena.garbage ?b d) ⇒ lift (Arena.garbage ?a d) ∨
+          (∃i < Vector.size v. default 0 (Vector.get v i) = d)
+      using delete_from_clause[OF formed lists end_bound member deleted]
+      by auto
+    show ?thesis
+    proof (cases (Arena.garbage ?b d))
+      case False
+      have witnessed: represented ?b xs
+        using member original subset refs same flag False
+        by (auto simp: represented.def)
+      show ?thesis
+        using witnessed
+        by (simp add: covered.def)
+    next
+      case True
+      obtain i where inside: i < Vector.size v
+                 and at_i: default 0 (Vector.get v i) = d
+        using True marked live
+        by auto
+      have replaced: has_replacement s d
+        using pending inside at_i
+        by (auto simp: pending_deletions.def)
+      obtain ys where smaller: length ys < Arena.size ?a d
+                  and kept: covered s ys
+                  and part: ∀l. l ∈ ys ⇒ l ∈ Arena.literals ?a d
+        using replaced original
+        by (auto simp: has_replacement.def)
+      have unique: distinct (Arena.literals ?a d)
+        using clauses_fit_clause[OF fit member live]
+        by simp
+      have size: Arena.size ?a d ≤ length xs
+        using distinct_length_le[OF unique subset]
+        by simp
+      have below: length ys < k
+        using Suc.prems(2) smaller size
+        by omega
+      have included: ∀l ← ys. l ∈ xs
+        using part subset
+        by (auto simp: all_member)
+      show ?thesis
+        by (rule covered_superset[OF Suc.IH[OF kept below] included])
+    qed
+  qed
+  show ?case
+    using Suc.prems(1) old equal depth
+    by (auto simp: covered.def value.def level_of.def)
+qed
+
+/// Rebuilding the watch lists after the deletions restores their
+/// counts and covers every surviving clause. No literal has moved
+/// within those clauses, so the propagated prefixes remain valid.
+theorem retained_deletions:
+  assumes ready: search_invariant s
+      and settled: assigned s ≤ fixed s
+      and scan: propagation_ready s
+      and pending: pending_deletions s v
+      and deleted: delete_from (Vector.size v) v 0 s = t
+      and rebuilt: u = with_watches (Watch.rebuild (variables t) (arena t)) t
+    shows retained s u
+proof -
+  let ?a = arena s
+  let ?b = arena t
+  have formed: Layout.well_formed ?a
+      and fit: clauses_fit ?a (variables s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have lists: lists_clauses ?a v
+      and listed: ∀m < Vector.size v. default 0 (Vector.get v m) ∈ Layout.references ?a
+    using pending
+    by (auto simp: pending_deletions.def lists_clauses.def)
+  have inside: 0 + Vector.size v ≤ Vector.size v
+    by simp
+  have step: rewrites_root u s
+    using delete_from_rewrites[OF formed fit settled listed inside] deleted rebuilt
+    by simp
+  have trail: keeps_trail t s
+      and valid: Layout.well_formed ?b
+      and fits: clauses_fit ?b (variables s)
+      and refs: Layout.references ?b = Layout.references ?a
+      and marked: ∀r. r ∈ Layout.references ?a ⇒
+        lift (Arena.garbage ?a r) ⇒ lift (Arena.garbage ?b r)
+    using step rebuilt
+    by (auto simp: rewrites_root.def keeps_fitting.def keeps_trail.def)
+  have equal: values t = values s
+      and depth: levels t = levels s
+      and same: variables t = variables s
+    using trail
+    by (auto simp: keeps_trail.def)
+  have witnesses: covered t ls if prior: covered s ls for ls
+  proof -
+    note frame = formed fit pending deleted equal depth
+    show ?thesis
+      by (rule deleted_witness[OF frame prior, where n = Suc (length ls)]) simp
+  qed
+  have coverage: ∀ls. covered s ls ⇒ covered u ls
+    using witnesses rebuilt
+    by (auto simp: covered.def value.def level_of.def)
+  have old: Arena.literals ?b r = Arena.literals ?a r ∧ Arena.redundant ?b r = Arena.redundant ?a r
+      if member: r ∈ Layout.references ?a for r
+    using delete_from_clause[OF formed lists inside member deleted]
+    by simp
+  have copied: copies_live ?a ?b
+    using refs marked old
+    by (auto simp: copies_live.def)
+  have kept: preserves_input s u
+    using coverage rebuilt irredundant_copies[OF copied]
+    by (auto simp: preserves_input.def)
+  have cursor: propagated t = propagated s
+      and stack: extension t = extension s
+      and active: active t = active s
+    using delete_from_frame[OF deleted]
+    by auto
+  have before: prefixes_supported s (propagated s)
+    using scan
+    by (simp add: propagation_ready.def)
+  have copied_u: copies_live ?a (arena u)
+    using copied rebuilt
+    by simp
+  have entries: trail u = trail s
+      and count: assigned u = assigned s
+      and control: control u = control s
+      and level: level u = level s
+      and same_cursor: propagated u = propagated s
+    using trail rebuilt cursor
+    by (auto simp: keeps_trail.def)
+  have prefixes: prefixes_supported u (propagated u)
+    using prefixes_copies[OF copied_u entries count control level before] same_cursor
+    by simp
+  have checked: clauses_fit ?b (variables t)
+    using fits same
+    by simp
+  have complete: watches_complete ?b (watches u)
+    using rebuilt watches_complete_rebuild[OF valid checked]
+    by simp
+  have bounds: scan_bounds u
+    using rebuilt rebuild_accounting[where n = variables t and a = ?b] prefixes
+    by (simp add: scan_bounds.def watch_counts.def prefixes_supported.def)
+  show ?thesis
+    using kept rebuilt active same stack bounds prefixes complete
+    by (simp add: retained.def keeps_variables.def propagation_ready.def)
+qed

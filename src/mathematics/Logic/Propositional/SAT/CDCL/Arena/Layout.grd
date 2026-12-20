@@ -1,0 +1,714 @@
+/// The layout of the clause arena: how its clauses tile it, and the frame
+/// laws by which one clause changes while the others stay put.
+///
+/// Walking from [`first`] over each clause's [`footprint`] finds the arena's
+/// [`references`]. The arena is [well formed][`well_formed`] when these
+/// clauses [tile][`tiles`] it: each starts where the previous one ends, the
+/// last ends at the arena's [`limit`], and none has more live literals than
+/// slots. Distinct clauses of a well-formed arena then occupy disjoint words
+/// ([`references_disjoint`]), so writing one word of one clause changes no
+/// other word of any clause ([`word_set_apart`]), and an arena with the same
+/// end and capacities whose sizes still fit is well formed with the same
+/// references ([`well_formed_frame`]). The [`constant@literals`] of a clause are its
+/// first [`size`] slots, in order ([`nth_literals`]), so dropping the first
+/// `k` of them leaves literal `k` in front of the rest ([`drop_literals`]);
+/// in a well-formed arena each of them is a slot below the capacity
+/// ([`slot_below_size`]). Everything holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Arena.Layout where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.List.Index
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Order.Linear
+
+section Words
+
+/// Writing inside the arena changes exactly the word written.
+lemma word_set:
+  assumes i < limit a
+    shows word (Array.set a i x) j = (if i == j then x else word a j)
+proof (cases (i == j))
+  case True
+  obtain y where present: Array.get a i = Just y
+    using Array.get_exists assms
+    by (auto simp: limit.def)
+  show ?thesis
+    using True present
+    by (auto simp: word.def Array.get_set)
+next
+  case False
+  then show ?thesis
+    by (simp add: word.def Array.get_set)
+qed
+
+/// Writing one word leaves every other word unchanged.
+lemma word_set_other:
+  assumes i ≠ j
+    shows word (Array.set a i x) j = word a j
+using assms
+by (simp add: word.def Array.get_set)
+
+/// Pushing a word puts it at the old end and leaves every other word
+/// unchanged.
+lemma word_push:
+  shows word (Array.push a x) j = (if j == limit a then x else word a j)
+by (cases (j == limit a)) (auto simp: word.def limit.def Array.get_push)
+
+/// Writing a word keeps the end of the arena.
+lemma limit_set [simp]:
+  shows limit (Array.set a i x) = limit a
+by (simp add: limit.def)
+
+/// Pushing a word moves the end of the arena by one.
+lemma limit_push [simp]:
+  shows limit (Array.push a x) = Suc (limit a)
+by (simp add: limit.def)
+
+/// Appending words moves the end of the arena by their number.
+lemma limit_push_words [simp]:
+  shows limit (push_words a ws) = limit a + length ws
+proof (induct ws arbitrary: a)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons w rest b)
+  show ?case
+    using Cons.IH[of (Array.push b w)]
+    by simp
+qed
+
+/// Appending two lists of words appends the first, then the second.
+lemma push_words_append:
+  shows push_words a (xs ++ ys) = push_words (push_words a xs) ys
+proof (induct xs arbitrary: a)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons x rest b)
+  show ?case
+    using Cons.IH[of (Array.push b x)]
+    by simp
+qed
+
+/// Appending words keeps the words below the old end.
+lemma word_push_words_below:
+  assumes j < limit a
+    shows word (push_words a ws) j = word a j
+using assms
+proof (induct ws arbitrary: a)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons w rest b)
+  have longer: limit (Array.push b w) = Suc (limit b)
+    by simp
+  have inside: j < limit (Array.push b w)
+    using Cons.prems longer
+    by omega
+  have other: j ≠ limit b
+    using Cons.prems
+    by omega
+  show ?case
+    using Cons.IH[OF inside] other
+    by (simp add: word_push)
+qed
+
+/// The appended words follow the old end, in order.
+lemma word_push_words_after:
+  shows word (push_words a ws) (limit a + k) = Maybe.default 0 (nth ws k)
+proof (induct ws arbitrary: a k)
+  case Nil
+  have bound: Array.length a ≤ Array.length a + k
+    by omega
+  have outside: Array.get a (limit a + k) = Nothing
+    using bound
+    by (simp add: Array.get_none_iff limit.def)
+  show ?case
+    using outside
+    by (simp add: word.def)
+next
+  case (Cons w rest b index)
+  show ?case
+  proof (cases index)
+    case Zero
+    have inside: limit b < limit (Array.push b w)
+      by simp
+    show ?thesis
+      using Zero word_push_words_below[OF inside, of rest]
+      by (simp add: word_push)
+  next
+    case (Suc m)
+    have shift: limit b + Suc m = limit (Array.push b w) + m
+      by simp
+    show ?thesis
+      using Suc shift Cons.IH[of (Array.push b w) m]
+      by simp
+  qed
+qed
+
+section Literals
+
+/// Gathering the literals below `k` lists them, in order, in front of `rest`.
+lemma nth_gather:
+  shows nth (gather k a r rest) i = (if i <? k then Just (literal a r i) else nth rest (i - k))
+proof (induct k arbitrary: rest i)
+  case Zero
+  then show ?case
+    by auto
+next
+  case (Suc m remaining j)
+  have shifted: nth (gather m a r (literal a r m # remaining)) j =
+      (if j <? m then Just (literal a r j) else nth (literal a r m # remaining) (j - m))
+    using Suc.IH
+    by auto
+  show ?case
+  proof (cases (j <? m))
+    case True
+    have below: j < Suc m
+      using True
+      by auto
+    show ?thesis
+      using shifted True below
+      by auto
+  next
+    case False
+    have above: m ≤ j
+      using False
+      by auto
+    show ?thesis
+    proof (cases (j == m))
+      case True
+      then show ?thesis
+        using shifted above
+        by auto
+    next
+      case False
+      have different: j ≠ m
+        using False
+        by auto
+      have later: Suc m ≤ j
+        using above different
+        by omega
+      have offset: j - m = Suc (j - Suc m)
+        using later
+        by omega
+      show ?thesis
+        using shifted above later offset
+        by auto
+    qed
+  qed
+qed
+
+/// Gathering the literals below `k` adds `k` entries.
+lemma length_gather [simp]:
+  shows length (gather k a r rest) = k + length rest
+proof (induct k arbitrary: rest)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc m remaining)
+  show ?case
+    using Suc.IH[of (literal a r m # remaining)]
+    by simp
+qed
+
+/// The live literals of a clause, by position.
+lemma nth_literals:
+  shows nth (literals a r) k = (if k <? size a r then Just (literal a r k) else Nothing)
+by (simp add: literals.def nth_gather)
+
+/// A clause lists exactly its size of live literals.
+lemma length_literals [simp]:
+  shows length (literals a r) = size a r
+by (simp add: literals.def)
+
+/// Dropping the first `k` literals of a clause with more than `k` leaves its
+/// literal `k` in front of the rest.
+lemma drop_literals:
+  assumes inside: k < size a r
+    shows drop k (literals a r) = literal a r k # drop (Suc k) (literals a r)
+proof -
+  have decided: (k <? size a r) = True
+    using inside
+    by simp
+  have found: nth (literals a r) k = Just (literal a r k)
+    using decided
+    by (simp add: nth_literals)
+  show ?thesis
+    by (rule drop_nth[OF found])
+qed
+
+/// Two arenas that agree on a clause's size and live literal slots give it
+/// the same literals.
+lemma literals_agree:
+  assumes size b r = size a r
+      and ∀k. k < size a r ⇒ literal b r k = literal a r k
+    shows literals b r = literals a r
+proof (rule nth_extensionality)
+  show ∀k. nth (literals b r) k = nth (literals a r) k
+    using assms
+    by (auto simp: nth_literals)
+qed
+
+/// The live literals of a clause tabulate its literal slots below its size.
+lemma literals_tabulate:
+  fixes a : arena
+    and r : ℕ
+  shows literals a r = tabulate (literal a r) (size a r)
+proof (rule nth_extensionality)
+  show ∀k. nth (literals a r) k = nth (tabulate (literal a r) (size a r)) k
+  proof
+    fix k : ℕ
+    show nth (literals a r) k = nth (tabulate (literal a r) (size a r)) k
+    proof (cases (k <? size a r))
+      case True
+      have inside: k < size a r
+        using True
+        by auto
+      show ?thesis
+        using True nth_tabulate[OF inside]
+        by (simp add: nth_literals)
+    next
+      case False
+      have outside: length (tabulate (literal a r) (size a r)) ≤ k
+        using False
+        by auto
+      have absent: nth (tabulate (literal a r) (size a r)) k = Nothing
+        using outside
+        by (simp add: nth_none_iff)
+      show ?thesis
+        using False absent
+        by (simp add: nth_literals)
+    qed
+  qed
+qed
+
+section Clause references
+
+/// The references of at most `k` clauses stored one after another from `r`,
+/// in order; the walk stops at the end of the arena.
+fun references_from : ℕ → arena → ℕ → list ℕ where
+  references_from Zero a r = [] |
+  references_from (Suc k) a r =
+    (if limit a ≤? r then [] else r # references_from k a (next a r))
+
+/// The references of the arena's clauses, in order, found by walking from
+/// [`first`] over each clause's footprint, as [`compact`] does.
+def references : arena → list ℕ where
+  references a = references_from (limit a) a first
+
+/// The clauses at the references `rs` lie one after another from `r` to `e`,
+/// each with no more live literals than slots.
+fun tiles : arena → ℕ → list ℕ → ℕ → prop where
+  tiles a r [] e = (r = e) |
+  tiles a r (s # rest) e = (s = r ∧ size a r ≤ capacity a r ∧ tiles a (next a r) rest e)
+
+/// An arena is well formed when its clauses tile it from [`first`] to its
+/// end.
+def well_formed : arena → prop where
+  well_formed a = tiles a first (references a) (limit a)
+
+/// Every clause occupies at least its header.
+lemma next_above:
+  fixes a : arena
+    and r : ℕ
+  shows r + header_words ≤ next a r
+proof -
+  have next a r = r + (header_words + capacity a r)
+    by (simp add: next.def footprint.def)
+  then show ?thesis
+    by omega
+qed
+
+/// A tiling covers at least one word for each of its clauses.
+lemma tiles_bound:
+  assumes tiles a r rs e
+    shows r + length rs ≤ e
+using assms
+proof (induct rs arbitrary: r)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest q)
+  have later: tiles a (next a q) rest e
+    using Cons.prems
+    by simp
+  have step: q + header_words ≤ next a q
+    by (rule next_above)
+  show ?case
+    using Cons.IH[OF later] step
+    by (simp add: header_words.def; omega)
+qed
+
+/// Every clause of a tiling lies inside it and has no more live literals
+/// than slots.
+lemma tiles_member:
+  assumes tiles a r rs e
+      and s ∈ rs
+    shows r ≤ s ∧ next a s ≤ e ∧ size a s ≤ capacity a s
+using assms
+proof (induct rs arbitrary: r)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons t rest q)
+  have head: t = q
+    using Cons.prems
+    by simp
+  have fits: size a q ≤ capacity a q
+    using Cons.prems
+    by simp
+  have later: tiles a (next a q) rest e
+    using Cons.prems
+    by simp
+  have step: q + header_words ≤ next a q
+    by (rule next_above)
+  have rest_end: next a q + length rest ≤ e
+    by (rule tiles_bound[OF later])
+  show ?case
+  proof (cases (s == q))
+    case True
+    have same: s = q
+      using True
+      by auto
+    have ends: next a q ≤ e
+      using rest_end
+      by omega
+    show ?thesis
+      using same fits ends
+      by simp
+  next
+    case False
+    have member: s ∈ rest
+      using Cons.prems head False
+      by auto
+    show ?thesis
+      using Cons.IH[OF later member] step
+      by (simp add: header_words.def; omega)
+  qed
+qed
+
+/// A clause of a tiling ends before every later clause starts.
+lemma tiles_separated:
+  assumes tiles a r rs e
+      and s ∈ rs
+      and t ∈ rs
+      and s < t
+    shows next a s ≤ t
+using assms
+proof (induct rs arbitrary: r)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons u rest q)
+  have head: u = q
+    using Cons.prems
+    by simp
+  have later: tiles a (next a q) rest e
+    using Cons.prems
+    by simp
+  have step: q + header_words ≤ next a q
+    by (rule next_above)
+  show ?case
+  proof (cases (s == q))
+    case True
+    have after: t ∈ rest
+      using Cons.prems head True
+      by auto
+    then show ?thesis
+      using True tiles_member[OF later after]
+      by auto
+  next
+    case False
+    have member: s ∈ rest
+      using Cons.prems head False
+      by auto
+    have beyond: next a q ≤ s
+      using tiles_member[OF later member]
+      by auto
+    have other: t ≠ q
+      using beyond step Cons.prems
+      by (simp add: header_words.def; omega)
+    have after: t ∈ rest
+      using Cons.prems head other
+      by auto
+    show ?thesis
+      using Cons.IH[OF later member after] Cons.prems
+      by auto
+  qed
+qed
+
+/// The walk from the start of a tiling of the arena up to its end finds
+/// exactly the tiling's clauses, given fuel for each of them.
+lemma tiles_references:
+  assumes tiles a r rs (limit a)
+      and length rs ≤ k
+    shows references_from k a r = rs
+using assms
+proof (induct rs arbitrary: r k)
+  case Nil
+  then show ?case
+    by (cases k) auto
+next
+  case (Cons s rest q fuel)
+  obtain m where fuel_step: fuel = Suc m
+    using Cons.prems
+    by (cases fuel) auto
+  have later: tiles a (next a q) rest (limit a)
+    using Cons.prems
+    by simp
+  have step: q + header_words ≤ next a q
+    by (rule next_above)
+  have inside: q < limit a
+    using tiles_bound[OF later] step
+    by (simp add: header_words.def; omega)
+  have enough: length rest ≤ m
+    using Cons.prems fuel_step
+    by simp
+  show ?case
+    using Cons.IH[OF later enough] Cons.prems fuel_step inside
+    by auto
+qed
+
+/// A tiling of the whole arena from [`first`] is its list of references.
+lemma references_tiles:
+  assumes tiles a first rs (limit a)
+    shows references a = rs
+proof -
+  have length rs ≤ limit a
+    using tiles_bound[OF assms]
+    by omega
+  then show ?thesis
+    using tiles_references[OF assms]
+    by (simp add: references.def)
+qed
+
+/// An arena tiled from [`first`] to its end is well formed.
+lemma well_formed_tiles:
+  assumes tiles a first rs (limit a)
+    shows well_formed a
+using assms references_tiles[OF assms]
+by (simp add: well_formed.def)
+
+/// A tiling stays one in an arena with the same capacities, provided its
+/// sizes still fit.
+lemma tiles_transfer:
+  assumes tiles a r rs e
+      and ∀s. s ∈ rs ⇒ capacity b s = capacity a s ∧ size b s ≤ capacity b s
+    shows tiles b r rs e
+using assms
+proof (induct rs arbitrary: r)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest q)
+  have head: s = q
+    using Cons.prems
+    by simp
+  have later: tiles a (next a q) rest e
+    using Cons.prems
+    by simp
+  have same: capacity b q = capacity a q ∧ size b q ≤ capacity b q
+    using Cons.prems head
+    by auto
+  have moved: next b q = next a q
+    using same
+    by (simp add: next.def footprint.def)
+  have remaining: ∀t. t ∈ rest ⇒ capacity b t = capacity a t ∧ size b t ≤ capacity b t
+    using Cons.prems
+    by auto
+  show ?case
+    using Cons.IH[OF later remaining] head same moved
+    by simp
+qed
+
+/// Consecutive tilings join.
+lemma tiles_append:
+  assumes tiles a r rs e
+      and tiles a e ts f
+    shows tiles a r (rs ++ ts) f
+using assms
+proof (induct rs arbitrary: r)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest q)
+  have later: tiles a (next a q) rest e
+    using Cons.prems
+    by simp
+  show ?case
+    using Cons.IH[OF later] Cons.prems
+    by simp
+qed
+
+/// The arena without clauses is well formed.
+lemma well_formed_empty [simp]:
+  shows well_formed empty
+proof -
+  have ends: limit empty = first
+    by (simp add: limit.def empty.def first.def)
+  have tiles empty first [] (limit empty)
+    using ends
+    by simp
+  then show ?thesis
+    by (rule well_formed_tiles)
+qed
+
+section Frames
+
+/// Every clause of a well-formed arena lies after the reserved words and
+/// inside the arena, and has no more live literals than slots.
+lemma reference_inside:
+  assumes formed: well_formed a
+      and member: r ∈ references a
+    shows first ≤ r ∧ next a r ≤ limit a ∧ size a r ≤ capacity a r
+proof -
+  have tiled: tiles a first (references a) (limit a)
+    using formed
+    by (simp add: well_formed.def)
+  show ?thesis
+    by (rule tiles_member[OF tiled member])
+qed
+
+/// A position below the size of a clause of a well-formed arena is one of
+/// its slots, below its capacity.
+lemma slot_below_size:
+  assumes formed: well_formed a
+      and member: r ∈ references a
+      and below: j < size a r
+    shows j < capacity a r
+proof -
+  have size a r ≤ capacity a r
+    using reference_inside[OF formed member]
+    by simp
+  then show ?thesis
+    using below
+    by omega
+qed
+
+/// Every word of a clause of a well-formed arena lies inside the arena.
+lemma reference_word_inside:
+  assumes formed: well_formed a
+      and member: r ∈ references a
+      and offset: i < footprint a r
+    shows r + i < limit a
+proof -
+  have next a r ≤ limit a
+    using reference_inside[OF formed member]
+    by auto
+  then show ?thesis
+    using offset
+    by (simp add: next.def; omega)
+qed
+
+/// Distinct clauses of a well-formed arena occupy disjoint words.
+lemma references_disjoint:
+  assumes formed: well_formed a
+      and left: r ∈ references a
+      and right: s ∈ references a
+      and left_offset: i < footprint a r
+      and right_offset: j < footprint a s
+      and meet: r + i = s + j
+    shows r = s
+proof -
+  have tiled: tiles a first (references a) (limit a)
+    using formed
+    by (simp add: well_formed.def)
+  have not_before: ¬r < s
+  proof
+    assume before: r < s
+    have next a r ≤ s
+      by (rule tiles_separated[OF tiled left right before])
+    then show ⊥
+      using left_offset meet
+      by (simp add: next.def; omega)
+  qed
+  have not_after: ¬s < r
+  proof
+    assume after: s < r
+    have next a s ≤ r
+      by (rule tiles_separated[OF tiled right left after])
+    then show ⊥
+      using right_offset meet
+      by (simp add: next.def; omega)
+  qed
+  show ?thesis
+    using not_before not_after
+    by omega
+qed
+
+/// Writing a word of a clause of a well-formed arena stores it.
+lemma word_set_same:
+  assumes formed: well_formed a
+      and member: r ∈ references a
+      and offset: i < footprint a r
+    shows word (Array.set a (r + i) x) (r + i) = x
+using word_set[OF reference_word_inside[OF formed member offset]]
+by simp
+
+/// Writing a word of one clause of a well-formed arena leaves every other
+/// word of its clauses unchanged.
+lemma word_set_apart:
+  assumes formed: well_formed a
+      and left: r ∈ references a
+      and right: s ∈ references a
+      and left_offset: i < footprint a r
+      and right_offset: j < footprint a s
+      and apart: r ≠ s ∨ i ≠ j
+    shows word (Array.set a (r + i) x) (s + j) = word a (s + j)
+proof -
+  have r + i ≠ s + j
+  proof
+    assume meet: r + i = s + j
+    have same: r = s
+      by (rule references_disjoint[OF formed left right left_offset right_offset meet])
+    have i = j
+      using same meet
+      by omega
+    then show ⊥
+      using same apart
+      by simp
+  qed
+  then show ?thesis
+    by (rule word_set_other)
+qed
+
+/// An arena with the same end as a well-formed one, the same capacities at
+/// its clauses, and sizes that still fit them, is well formed with the same
+/// references.
+lemma well_formed_frame:
+  assumes formed: well_formed a
+      and ends: limit b = limit a
+      and same: ∀r. r ∈ references a ⇒ capacity b r = capacity a r ∧ size b r ≤ capacity b r
+    shows well_formed b ∧ references b = references a
+proof -
+  have tiled: tiles a first (references a) (limit a)
+    using formed
+    by (simp add: well_formed.def)
+  have moved: tiles b first (references a) (limit b)
+    using tiles_transfer[OF tiled same] ends
+    by simp
+  show ?thesis
+    using well_formed_tiles[OF moved] references_tiles[OF moved]
+    by simp
+qed

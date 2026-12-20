@@ -1,0 +1,902 @@
+/// The pure primitive operations of OCaml 5.5.1 on 64-bit platforms:
+/// integer arithmetic, characters and immutable strings.
+///
+/// An OCaml `int` is a word of 63 bits, `word 63`, read in two's complement
+/// by [`signed`]; `int32`, `int64` and `nativeint` are `word 32`, `word 64`
+/// and `word 64`. The manual takes every operation modulo `2` to the width
+/// and lets none fail on overflow, so most primitives are the word
+/// operations of `Data.Word` themselves, at every width:
+///
+/// - `+`, `-`, `*` and `~-` (`add`, `sub`, `mul` and `neg` of the boxed
+///   modules) are the ring operations of words;
+/// - `land`, `lor`, `lxor` and `lnot` (`logand`, `logor`, `logxor` and
+///   `lognot`) are `AND`, `OR`, `XOR` and `NOT`;
+/// - `=` and `<` on integers are equality and the signed order `<ₛ`, and
+///   `min_int` and `max_int` are [`min_int`] and [`max_int`];
+/// - `Int32.of_int`, `Int64.to_int` and `Int64.to_int32` keep the low bits,
+///   as `resize` does, and `Int32.to_int`, `Int64.of_int` and
+///   `Int64.of_int32` extend the sign, as `signed_resize` does, so that
+///   widening is exact; `Nativeint` converts as `Int64` does.
+///
+/// This theory adds what the word operations do not say. Division and
+/// remainder raise `Division_by_zero` for a zero divisor, an explicit
+/// [`outcome`] of [`checked_divide`] and [`checked_remainder`]; otherwise
+/// they round towards zero, and `min_int / -1` wraps to `min_int`. A shift
+/// by a count outside the range the manual specifies has an unspecified
+/// result, so the shifts give the set of results the manual allows: one
+/// result in range and any word outside it ([`shift_results`]). The count
+/// may be `Sys.int_size`, `63`, for `int`, but at most the width less one
+/// for the boxed integers. `compare` promises only the sign of its answer
+/// ([`compare_results`]).
+///
+/// A character is its byte code, a natural below `256`, and a string is
+/// its bytes, as in [`theory@Language.OCaml.Syntax.Literals`].
+/// `Char.chr` and `String.get` raise `Invalid_argument` outside their
+/// domains, with the messages of the standard library. A string's length
+/// is an `int`, exact for every string OCaml can allocate, whose length is
+/// below `2 ^ 57`.
+theory Language.OCaml.Semantics.Primitives where
+
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Ring.Absolute
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Integer.Discrete
+import Arithmetic.Integer.Division as Integer
+open import Arithmetic.Integer.Order
+open import Arithmetic.Integer.Truncated
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+open import Data.List.Basic
+open import Data.String.Basic
+open import Data.Word.Bitwise
+open import Data.Word.Division
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Shift
+open import Data.Word.Signed
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Language.OCaml.Semantics.Constants
+open import Language.OCaml.Semantics.Values
+import Language.OCaml.Syntax.Literals as Literals
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.References
+open import Language.Outcome.Basic
+open import Order.Linear
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The exceptions that the pure primitives raise.
+section Exceptions
+
+/// An exception raised by a primitive: a predefined exception constructor
+/// of [`theory@Language.OCaml.Syntax.Predefined`] with its arguments. The
+/// machine raises it as the value of that constructor, built with the slot
+/// that the runtime allocates for the predefined exception.
+alias raised ι = constructor_reference × list (value ι)
+
+/// `Division_by_zero`, raised by division and remainder by zero.
+def division_by_zero : raised ι where
+  division_by_zero = (division_by_zero_exception, [])
+
+/// `Invalid_argument message`, raised by an argument outside the domain of
+/// a primitive.
+def invalid_argument : bytes → raised ι where
+  invalid_argument message = (invalid_argument_exception, [Text message])
+
+/// The smallest and largest integers of each width.
+section Limits
+
+/// Half the modulus is positive: every width has a sign digit.
+lemma half_modulus_positive:
+  fixes α : {dimension}
+  shows (0 : ℤ) < of_nat (2 ^ (dimension_of (univ : set α) - 1))
+proof -
+  have zero_bounds: -of_nat (2 ^ (width (0 : word α) - 1)) ≤ signed (0 : word α) ∧ signed (0 : word α) < of_nat (2 ^ (width (0 : word α) - 1))
+    by (rule signed_bounds)
+  show ?thesis
+    using zero_bounds
+    by (simp only: width.def signed_zero; auto)
+qed
+
+/// The smallest integer, `min_int`, whose signed value is $-2^{n-1}$ for
+/// the width $n$: `-4611686018427387904` for `int`.
+def min_int : dimension α ⇒ word α where
+  min_int = of_int (-of_nat (2 ^ (dimension_of (univ : set α) - 1)))
+
+/// The largest integer, `max_int`, whose signed value is $2^{n-1} - 1$ for
+/// the width $n$: `4611686018427387903` for `int`.
+def max_int : dimension α ⇒ word α where
+  max_int = of_int (of_nat (2 ^ (dimension_of (univ : set α) - 1)) - 1)
+
+/// The signed value of `min_int` is $-2^{n-1}$.
+lemma signed_min_int:
+  fixes α : {dimension}
+  shows signed (min_int : word α) = -of_nat (2 ^ (dimension_of (univ : set α) - 1))
+proof -
+  have positive: (0 : ℤ) < of_nat (2 ^ (dimension_of (univ : set α) - 1))
+    by (rule half_modulus_positive)
+  have low: -of_nat (2 ^ (dimension_of (univ : set α) - 1)) ≤ (-of_nat (2 ^ (dimension_of (univ : set α) - 1)) : ℤ)
+    by simp
+  have high: -of_nat (2 ^ (dimension_of (univ : set α) - 1)) < (of_nat (2 ^ (dimension_of (univ : set α) - 1)) : ℤ)
+    using positive
+    by arith
+  show ?thesis
+    by (simp only: min_int.def; rule signed_of_int[OF low high])
+qed
+
+/// The signed value of `max_int` is $2^{n-1} - 1$.
+lemma signed_max_int:
+  fixes α : {dimension}
+  shows signed (max_int : word α) = of_nat (2 ^ (dimension_of (univ : set α) - 1)) - 1
+proof -
+  have positive: (0 : ℤ) < of_nat (2 ^ (dimension_of (univ : set α) - 1))
+    by (rule half_modulus_positive)
+  have low: -of_nat (2 ^ (dimension_of (univ : set α) - 1)) ≤ (of_nat (2 ^ (dimension_of (univ : set α) - 1)) - 1 : ℤ)
+    using positive
+    by arith
+  have high: (of_nat (2 ^ (dimension_of (univ : set α) - 1)) - 1 : ℤ) < of_nat (2 ^ (dimension_of (univ : set α) - 1))
+    by arith
+  show ?thesis
+    by (simp only: max_int.def; rule signed_of_int[OF low high])
+qed
+
+/// Every integer lies between `min_int` and `max_int` in the signed order.
+lemma signed_range:
+  fixes x : word α
+    and α : {dimension}
+  shows min_int ≤ₛ x ∧ x ≤ₛ max_int
+proof -
+  have bounds: -of_nat (2 ^ (width x - 1)) ≤ signed x ∧ signed x < of_nat (2 ^ (width x - 1))
+    by (rule signed_bounds)
+  have values: -of_nat (2 ^ (dimension_of (univ : set α) - 1)) ≤ signed x ∧ signed x ≤ of_nat (2 ^ (dimension_of (univ : set α) - 1)) - 1
+    using bounds
+    by (simp only: width.def; arith)
+  show ?thesis
+    using values
+    by (simp only: signed_at_most_iff signed_min_int signed_max_int)
+qed
+
+/// The signed value of the word `-1` is `-1` at every width.
+lemma signed_minus_one:
+  fixes α : {dimension}
+  shows signed (-1 : word α) = -1
+proof -
+  have positive: (0 : ℤ) < of_nat (2 ^ (dimension_of (univ : set α) - 1))
+    by (rule half_modulus_positive)
+  have low: -of_nat (2 ^ (dimension_of (univ : set α) - 1)) ≤ (-1 : ℤ)
+    using positive
+    by arith
+  have high: (-1 : ℤ) < of_nat (2 ^ (dimension_of (univ : set α) - 1))
+    using positive
+    by arith
+  show ?thesis
+    using signed_of_int[OF low high]
+    by simp
+qed
+
+/// The signed value of the `int` `1` is `1`.
+lemma signed_int_one:
+  shows signed (1 : word 63) = 1
+proof -
+  have width: dimension_of (univ : set 63) = 63
+    by simp
+  have pred: dimension_of (univ : set 63) - 1 = 62
+    by (simp only: width; evaluate)
+  have high: (1 : ℤ) < of_nat (2 ^ (dimension_of (univ : set 63) - 1))
+    by (simp only: pred; evaluate)
+  have low: -of_nat (2 ^ (dimension_of (univ : set 63) - 1)) ≤ (1 : ℤ)
+    using high
+    by arith
+  show ?thesis
+    using signed_of_int[OF low high]
+    by simp
+qed
+
+/// A natural below $2^{62}$ is the `int` with that value.
+lemma signed_int_from_natural:
+    fixes k : ℕ
+  assumes small: k < 2 ^ 62
+    shows signed (from_natural k : word 63) = of_nat k
+proof -
+  have width: dimension_of (univ : set 63) = 63
+    by simp
+  have pred: dimension_of (univ : set 63) - 1 = 62
+    by (simp only: width; evaluate)
+  have half: k < 2 ^ (dimension_of (univ : set 63) - 1)
+    using small
+    by (simp only: pred)
+  have signed (of_int (of_nat k) : word 63) = of_nat k
+    using half
+    by (rule signed_of_int_natural)
+  then show ?thesis
+    by (simp only: of_int_of_nat_word)
+qed
+
+/// Division and remainder, which raise `Division_by_zero`.
+section Division
+
+/// Integer division `x / y`, also `Int32.div` and its kin: the quotient of
+/// the signed values rounded towards zero, taken modulo `2` to the width,
+/// so that `min_int / -1` is `min_int`. A zero divisor raises
+/// `Division_by_zero`.
+def checked_divide : dimension α ⇒ word α → word α → outcome (raised ι) (word α) where
+  checked_divide x y = if y == 0 then Fail division_by_zero else Done (signed_divide x y)
+
+/// Integer remainder `x mod y`, also `Int32.rem` and its kin: the remainder
+/// of the signed values after rounding the quotient towards zero, which has
+/// the sign of `x`. A zero divisor raises `Division_by_zero`.
+def checked_remainder : dimension α ⇒ word α → word α → outcome (raised ι) (word α) where
+  checked_remainder x y = if y == 0 then Fail division_by_zero else Done (signed_remainder x y)
+
+/// Division by zero raises `Division_by_zero`.
+lemma checked_divide_zero [simp]:
+  fixes x : word α
+    and α : {dimension}
+  shows checked_divide x 0 = Fail division_by_zero
+by (simp add: checked_divide.def)
+
+/// Remainder by zero raises `Division_by_zero`.
+lemma checked_remainder_zero [simp]:
+  fixes x : word α
+    and α : {dimension}
+  shows checked_remainder x 0 = Fail division_by_zero
+by (simp add: checked_remainder.def)
+
+/// Division raises only `Division_by_zero`.
+lemma checked_divide_raises:
+    fixes x : word α
+      and α : {dimension}
+  assumes Fail (e, arguments) = checked_divide x y
+    shows e = division_by_zero_exception
+using assms
+by (cases y == 0; simp add: checked_divide.def division_by_zero.def)
+
+/// Remainder raises only `Division_by_zero`.
+lemma checked_remainder_raises:
+    fixes x : word α
+      and α : {dimension}
+  assumes Fail (e, arguments) = checked_remainder x y
+    shows e = division_by_zero_exception
+using assms
+by (cases y == 0; simp add: checked_remainder.def division_by_zero.def)
+
+/// Division by a nonzero divisor is the signed quotient of words.
+lemma checked_divide_nonzero:
+    fixes x y : word α
+      and α : {dimension}
+  assumes nonzero: y ≠ 0
+    shows checked_divide x y = Done (signed_divide x y)
+by (simp add: checked_divide.def nonzero)
+
+/// Remainder by a nonzero divisor is the signed remainder of words.
+lemma checked_remainder_nonzero:
+    fixes x y : word α
+      and α : {dimension}
+  assumes nonzero: y ≠ 0
+    shows checked_remainder x y = Done (signed_remainder x y)
+by (simp add: checked_remainder.def nonzero)
+
+/// The quotient and remainder reconstruct the dividend: `x = (x / y) * y +
+/// x mod y`, as the manual states.
+lemma checked_reconstruction:
+    fixes x y q r : word α
+      and α : {dimension}
+  assumes divided: checked_divide x y = Done q
+      and reduced: checked_remainder x y = Done r
+    shows y ⋅ q + r = x
+proof -
+  have nonzero: y ≠ 0
+  proof
+    assume zero: y = 0
+    show ⊥
+      using divided
+      by (simp add: zero)
+  qed
+  have values: q = signed_divide x y ∧ r = signed_remainder x y
+    using divided reduced
+    by (simp add: checked_divide_nonzero[OF nonzero] checked_remainder_nonzero[OF nonzero])
+  show ?thesis
+    by (simp only: values; rule signed_reconstruction)
+qed
+
+/// The remainder is exact: its signed value is the truncated remainder of
+/// the signed values, which is smaller than the divisor in magnitude and
+/// so never wraps.
+lemma signed_checked_remainder:
+    fixes x y r : word α
+      and α : {dimension}
+  assumes reduced: checked_remainder x y = Done r
+    shows signed r = truncated_remainder (signed x) (signed y)
+proof -
+  have nonzero: y ≠ 0
+  proof
+    assume zero: y = 0
+    show ⊥
+      using reduced
+      by (simp add: zero)
+  qed
+  have value: r = signed_remainder x y
+    using reduced
+    by (simp add: checked_remainder_nonzero[OF nonzero])
+  have nonzero_value: signed y ≠ 0
+  proof
+    assume zero: signed y = 0
+    have signed y = signed (0 : word α)
+      by (simp only: zero signed_zero)
+    then have y = 0
+      by (rule signed_injective)
+    then show ⊥
+      using nonzero
+      by auto
+  qed
+  have bounds: -of_nat (2 ^ (width y - 1)) ≤ signed y ∧ signed y < of_nat (2 ^ (width y - 1))
+    by (rule signed_bounds)
+  have small: |truncated_remainder (signed x) (signed y)| < |signed y|
+    using nonzero_value
+    by (rule abs_truncated_remainder)
+  have low: -of_nat (2 ^ (dimension_of (univ : set α) - 1)) ≤ truncated_remainder (signed x) (signed y)
+    using abs_cases[of (signed y)] abs_cases[of (truncated_remainder (signed x) (signed y))] bounds small
+    by (simp only: width.def; arith)
+  have high: truncated_remainder (signed x) (signed y) < of_nat (2 ^ (dimension_of (univ : set α) - 1))
+    using abs_cases[of (signed y)] abs_cases[of (truncated_remainder (signed x) (signed y))] bounds small
+    by (simp only: width.def; arith)
+  show ?thesis
+    by (simp only: value signed_remainder.def; rule signed_of_int[OF low high])
+qed
+
+/// `min_int / -1` wraps to `min_int`: the exact quotient $2^{n-1}$ is
+/// one more than `max_int`.
+lemma checked_divide_min_int:
+  fixes α : {dimension}
+  shows checked_divide (min_int : word α) (-1) = Done min_int
+proof -
+  obtain e where shape: dimension_of (univ : set α) = Suc e
+    using width_suc[of (0 : word α)]
+    by (simp only: width.def; auto)
+  have pred: dimension_of (univ : set α) - 1 = e
+    by (simp only: shape; simp)
+  have nonzero: (-1 : word α) ≠ 0
+  proof
+    assume zero: (-1 : word α) = 0
+    show ⊥
+      using signed_minus_one[where α = α]
+      by (simp only: zero signed_zero; arith)
+  qed
+  have nonneg: (0 : ℤ) ≤ of_nat (2 ^ e)
+    by (rule of_nat_nonneg)
+  have quotient: truncated_quotient (-of_nat (2 ^ e)) (-1) = of_nat (2 ^ e)
+    by (simp only: truncated_quotient_negate_dividend truncated_quotient_negate_divisor negation_negation truncated_quotient_nonneg[OF nonneg] Integer.div_one)
+  have half: (2 : ℕ) ^ Suc e = 2 ^ e + 2 ^ e
+    by (simp only: pow.simps; ring)
+  have modulus_zero: (of_int (of_nat (2 ^ Suc e)) : word α) = 0
+    by (rule unsigned_injective; simp only: of_int_of_nat_word unsigned_from_natural unsigned_zero shape; simp)
+  have sum: (of_int (of_nat (2 ^ e)) : word α) + of_int (of_nat (2 ^ e)) = 0
+    using modulus_zero
+    by (simp only: half of_nat_add of_int_add)
+  have wrap: (of_int (of_nat (2 ^ e)) : word α) = of_int (-of_nat (2 ^ e))
+    using negation_unique[OF sum]
+    by (simp only: of_int_negate)
+  have divided: signed_divide (min_int : word α) (-1) = min_int
+    by (simp only: signed_divide.def signed_min_int signed_minus_one pred quotient wrap;
+      simp only: min_int.def pred)
+  show ?thesis
+    by (simp only: checked_divide_nonzero[OF nonzero] divided)
+qed
+
+/// Shifts, whose result the manual leaves unspecified for some counts.
+section Shifts
+
+/// The results OCaml allows for shifting `x` by the count `m`, an `int`,
+/// with the shift `shift` and the largest specified count `limit`: the
+/// shift by `m` places when `0 ≤ m ≤ limit`, and any word otherwise.
+def shift_results : (word α → ℕ → word α) → ℕ → word α → word 63 → set (word α) where
+  shift_results shift limit x m = {r | 0 ≤ signed m ∧ signed m ≤ of_nat limit ⇒ r = shift x (natural_part (signed m))}
+
+/// `x lsl m`, the shift left of an `int`, specified for counts up to `63`.
+def int_shift_left : word 63 → word 63 → set (word 63) where
+  int_shift_left x m = shift_results shift_left 63 x m
+
+/// `x lsr m`, the logical shift right of an `int`, which inserts zeros,
+/// specified for counts up to `63`.
+def int_shift_right : word 63 → word 63 → set (word 63) where
+  int_shift_right x m = shift_results shift_right 63 x m
+
+/// `x asr m`, the arithmetic shift right of an `int`, which copies the
+/// sign, specified for counts up to `63`.
+def int_arithmetic_shift_right : word 63 → word 63 → set (word 63) where
+  int_arithmetic_shift_right x m = shift_results arithmetic_shift_right 63 x m
+
+/// `Int32.shift_left` and its kin, specified for counts below the width.
+def boxed_shift_left : dimension α ⇒ word α → word 63 → set (word α) where
+  boxed_shift_left x m = shift_results shift_left (dimension_of (univ : set α) - 1) x m
+
+/// `Int32.shift_right_logical` and its kin, specified for counts below the
+/// width.
+def boxed_shift_right : dimension α ⇒ word α → word 63 → set (word α) where
+  boxed_shift_right x m = shift_results shift_right (dimension_of (univ : set α) - 1) x m
+
+/// `Int32.shift_right` and its kin, which copy the sign, specified for
+/// counts below the width.
+def boxed_arithmetic_shift_right : dimension α ⇒ word α → word 63 → set (word α) where
+  boxed_arithmetic_shift_right x m = shift_results arithmetic_shift_right (dimension_of (univ : set α) - 1) x m
+
+/// A count in the specified range has exactly the shift as its result.
+lemma shift_results_specified:
+    fixes m : word 63
+      and k : ℕ
+  assumes count: signed m = of_nat k
+      and bounded: k ≤ limit
+    shows shift_results shift limit x m = {shift x k}
+by (auto simp: shift_results.def count bounded of_nat_le)
+
+/// A count outside the specified range allows every result.
+lemma shift_results_unspecified:
+    fixes m : word 63
+  assumes outside: signed m < 0 ∨ of_nat limit < signed m
+    shows shift_results shift limit x m = univ
+proof -
+  have unspecified: ¬(0 ≤ signed m ∧ signed m ≤ of_nat limit)
+    using outside
+    by arith
+  show ?thesis
+    using unspecified
+    by (auto simp: shift_results.def)
+qed
+
+/// Comparison, which promises only the sign of its answer.
+section Comparison
+
+/// The answers allowed for `compare x y`, also `Int32.compare` and its
+/// kin: an `int` that is negative when `x < y`, zero when `x = y` and
+/// positive when `x > y`. OCaml answers `-1`, `0` or `1`, but the manual
+/// promises only the sign.
+def compare_results : dimension α ⇒ word α → word α → set (word 63) where
+  compare_results x y = {r | (signed r < 0 ⇔ x <ₛ y) ∧ (r = 0 ⇔ x = y)}
+
+/// OCaml's answer `-1` is allowed when `x < y`.
+lemma compare_results_less:
+    fixes x y : word α
+      and α : {dimension}
+  assumes less: x <ₛ y
+    shows -1 ∈ compare_results x y
+proof -
+  have minus_one: signed (-1 : word 63) = -1
+    by (rule signed_minus_one)
+  have negative: (-1 : ℤ) < 0
+    by arith
+  have values: signed x < signed y
+    using less
+    by (simp only: signed_below_iff)
+  have nonzero: (-1 : word 63) ≠ 0
+  proof
+    assume zero: (-1 : word 63) = 0
+    show ⊥
+      using minus_one
+      by (simp only: zero signed_zero; arith)
+  qed
+  have distinct: x ≠ y
+  proof
+    assume same: x = y
+    show ⊥
+      using values
+      by (simp add: same)
+  qed
+  show ?thesis
+    using minus_one negative nonzero distinct less
+    by (simp add: compare_results.def)
+qed
+
+/// OCaml's answer `0` is allowed for equal integers.
+lemma compare_results_equal:
+  fixes x : word α
+    and α : {dimension}
+  shows 0 ∈ compare_results x x
+by (simp add: compare_results.def signed_below_iff)
+
+/// OCaml's answer `1` is allowed when `x > y`.
+lemma compare_results_greater:
+    fixes x y : word α
+      and α : {dimension}
+  assumes greater: y <ₛ x
+    shows 1 ∈ compare_results x y
+proof -
+  have one: signed (1 : word 63) = 1
+    by (rule signed_int_one)
+  have nonnegative: ¬(1 : ℤ) < 0
+    by arith
+  have values: signed y < signed x
+    using greater
+    by (simp only: signed_below_iff)
+  have not_less: ¬x <ₛ y
+    using values
+    by (simp only: signed_below_iff; arith)
+  have nonzero: (1 : word 63) ≠ 0
+  proof
+    assume zero: (1 : word 63) = 0
+    show ⊥
+      using one
+      by (simp only: zero signed_zero; arith)
+  qed
+  have distinct: x ≠ y
+  proof
+    assume same: x = y
+    show ⊥
+      using values
+      by (simp add: same)
+  qed
+  show ?thesis
+    using one nonnegative not_less nonzero distinct
+    by (simp add: compare_results.def)
+qed
+
+/// Characters, as byte codes.
+section Characters
+
+/// `Char.code c`: the code of a character as an `int`.
+def character_code : ℕ → word 63 where
+  character_code c = from_natural c
+
+/// `Char.chr n`: the character with code `n`, raising
+/// `Invalid_argument "Char.chr"` unless `0 ≤ n ≤ 255`.
+def character_of_code : word 63 → outcome (raised ι) ℕ where
+  character_of_code n = if 0 ≤? signed n && signed n <? 256 then Done (natural_part (signed n)) else Fail (invalid_argument (of_string "Char.chr"))
+
+/// The code of a character is the `int` with its value.
+lemma signed_character_code:
+  assumes byte: c < 256
+    shows signed (character_code c) = of_nat c
+proof -
+  have room: (256 : ℕ) ≤ 2 ^ 62
+    by evaluate
+  have small: c < 2 ^ 62
+    using byte room
+    by arith
+  show ?thesis
+    by (simp only: character_code.def; rule signed_int_from_natural[OF small])
+qed
+
+/// `Char.chr` of an `int` from `0` to `255` is the character with that
+/// code.
+lemma character_of_code_within:
+    fixes n : word 63
+  assumes code: signed n = of_nat c
+      and byte: c < 256
+    shows character_of_code n = Done c
+proof -
+  have (of_nat c : ℤ) < of_nat 256
+    using byte
+    by (simp only: of_nat_less)
+  then have below: (of_nat c : ℤ) < 256
+    by (simp only: of_nat_numeral)
+  have low_test: (0 ≤? signed n) = True
+    by (simp only: code compare_true; rule of_nat_nonneg)
+  have high_test: (signed n <? 256) = True
+    using below
+    by (simp only: code compare_less_true)
+  have value: natural_part (signed n) = c
+    by (simp only: code natural_part_of_nat)
+  show ?thesis
+    by (simp only: character_of_code.def low_test high_test value true_conjunction bool.case.simps)
+qed
+
+/// `Char.chr (Char.code c)` is `c`.
+lemma character_of_code_code:
+  assumes byte: c < 256
+    shows character_of_code (character_code c) = Done c
+by (rule character_of_code_within[OF signed_character_code[OF byte] byte])
+
+/// `Char.chr` of an `int` outside `0` to `255` raises
+/// `Invalid_argument "Char.chr"`.
+lemma character_of_code_outside:
+    fixes n : word 63
+  assumes outside: signed n < 0 ∨ 256 ≤ signed n
+    shows character_of_code n = Fail (invalid_argument (of_string "Char.chr"))
+proof -
+  have test: (0 ≤? signed n && signed n <? 256) = False
+    using outside
+  proof
+    assume negative: signed n < 0
+    have (0 ≤? signed n) = False
+      using negative
+      by (simp only: compare_false)
+    then show ?thesis
+      by (simp only: false_conjunction)
+  next
+    assume large: 256 ≤ signed n
+    have (signed n <? 256) = False
+      using large
+      by (simp only: compare_less_false)
+    then show ?thesis
+      by (simp only: conjunction_false)
+  qed
+  show ?thesis
+    by (simp only: character_of_code.def test bool.case.simps)
+qed
+
+/// Immutable strings, as byte strings.
+section Strings
+
+/// `String.length s`: the number of bytes of a string as an `int`.
+def string_length : bytes → word 63 where
+  string_length s = from_natural (size s)
+
+/// `String.get s i`, also `s.[i]`: the code of the byte at offset `i`,
+/// raising `Invalid_argument "index out of bounds"` unless
+/// `0 ≤ i < String.length s`.
+def string_get : bytes → word 63 → outcome (raised ι) ℕ where
+  string_get s i = if 0 ≤? signed i && signed i <? of_nat (size s) then Done (code_at s (natural_part (signed i))) else Fail (invalid_argument (of_string "index out of bounds"))
+
+/// The length of every string OCaml can allocate is the `int` with its
+/// value.
+lemma signed_string_length:
+  assumes small: size s < 2 ^ 62
+    shows signed (string_length s) = of_nat (size s)
+by (simp only: string_length.def; rule signed_int_from_natural[OF small])
+
+/// `String.get` at an offset within the string is the byte there.
+lemma string_get_within:
+    fixes i : word 63
+  assumes offset: signed i = of_nat k
+      and within: k < size s
+    shows string_get s i = Done (code_at s k)
+proof -
+  have below: (of_nat k : ℤ) < of_nat (size s)
+    using within
+    by (simp only: of_nat_less)
+  have low_test: (0 ≤? signed i) = True
+    by (simp only: offset compare_true; rule of_nat_nonneg)
+  have high_test: (signed i <? of_nat (size s)) = True
+    using below
+    by (simp only: offset compare_less_true)
+  have value: natural_part (signed i) = k
+    by (simp only: offset natural_part_of_nat)
+  show ?thesis
+    by (simp only: string_get.def low_test high_test value true_conjunction bool.case.simps)
+qed
+
+/// `String.get` at a negative offset or one at or beyond the length raises
+/// `Invalid_argument "index out of bounds"`.
+lemma string_get_outside:
+    fixes i : word 63
+  assumes outside: signed i < 0 ∨ of_nat (size s) ≤ signed i
+    shows string_get s i = Fail (invalid_argument (of_string "index out of bounds"))
+proof -
+  have test: (0 ≤? signed i && signed i <? of_nat (size s)) = False
+    using outside
+  proof
+    assume negative: signed i < 0
+    have (0 ≤? signed i) = False
+      using negative
+      by (simp only: compare_false)
+    then show ?thesis
+      by (simp only: false_conjunction)
+  next
+    assume beyond: of_nat (size s) ≤ signed i
+    have (signed i <? of_nat (size s)) = False
+      using beyond
+      by (simp only: compare_less_false)
+    then show ?thesis
+      by (simp only: conjunction_false)
+  qed
+  show ?thesis
+    by (simp only: string_get.def test bool.case.simps)
+qed
+
+/// `String.get` raises only `Invalid_argument`.
+lemma string_get_raises:
+  assumes Fail (e, arguments) = string_get s i
+    shows e = invalid_argument_exception
+using assms
+by (auto simp: string_get.def invalid_argument.def)
+
+/// Integers as the values of programs.
+section Values
+
+/// The value of an `int`: its signed value, which lies in
+/// $[-2^{62}, 2^{62})$.
+def int_value : word 63 → value ι where
+  int_value x = Integer (signed x)
+
+/// The value of an `int32`.
+def int32_value : word 32 → value ι where
+  int32_value x = Integer32 (signed x)
+
+/// The value of an `int64`.
+def int64_value : word 64 → value ι where
+  int64_value x = Integer64 (signed x)
+
+/// The value of a `nativeint`, which has 64 bits.
+def native_integer_value : word 64 → value ι where
+  native_integer_value x = NativeInteger (signed x)
+
+/// An `int` literal in range denotes the value of the `int` with its
+/// value, so that the primitives compute on what literals denote.
+lemma constant_int_value:
+    fixes n : ℤ
+  assumes low: -of_nat (2 ^ 62) ≤ n
+      and high: n < of_nat (2 ^ 62)
+    shows (constant_value (Literals.Int n) : value ι) = int_value (of_int n)
+proof -
+  have width: dimension_of (univ : set 63) = 63
+    by simp
+  have pred: dimension_of (univ : set 63) - 1 = 62
+    by (simp only: width; evaluate)
+  have low_width: -of_nat (2 ^ (dimension_of (univ : set 63) - 1)) ≤ n
+    using low
+    by (simp only: pred)
+  have high_width: n < of_nat (2 ^ (dimension_of (univ : set 63) - 1))
+    using high
+    by (simp only: pred)
+  have signed (of_int n : word 63) = n
+    by (rule signed_of_int[OF low_width high_width])
+  then show ?thesis
+    by (simp only: int_value.def constant_value.simps)
+qed
+
+section Calls
+
+/// The answer of a primitive from the outcome of an operation: its result
+/// as a value, or the exception it raised.
+fun primitive_answer : (α → value ι) → outcome (raised ι) α → outcome (raised ι) (value ι) where
+  primitive_answer result (Done x) = Done (result x) |
+  primitive_answer result (Fail e) = Fail e
+
+/// A primitive raises exactly what its operation raised.
+lemma primitive_answer_raises:
+  assumes Fail r = primitive_answer f o
+    shows Fail r = o
+using assms
+by (cases o; simp)
+
+/// `pure_call name arguments result`: the pure primitive `name` of the
+/// standard library of OCaml 5.5.1, applied to `arguments`, may answer
+/// `result`, a value returned or a predefined exception raised.
+///
+/// The primitives are the arithmetic and bitwise operations of `int`,
+/// `int32`, `int64` and `nativeint`, by the names of their `external`
+/// declarations in `Stdlib`, `Int32`, `Int64` and `Nativeint`, the
+/// conversions between them, `String.length`, `String.get` and
+/// `String.unsafe_get`, `not`, `&&` and `||` used as functions, which
+/// evaluate both arguments, `ignore`, and `%identity`, which `Char.code`,
+/// `Char.unsafe_chr` and `Obj.magic` are. A shift by a count outside the
+/// specified range may
+/// answer any word, as [`shift_results`] allows, and `String.unsafe_get`
+/// answers what `String.get` returns, and nothing outside the string.
+inductive pure_call : string → list (value ι) → outcome (raised ι) (value ι) → prop where
+  pure_call "%addint" [int_value x; int_value y] (Done (int_value (x + y))) |
+  pure_call "%subint" [int_value x; int_value y] (Done (int_value (x - y))) |
+  pure_call "%mulint" [int_value x; int_value y] (Done (int_value (x * y))) |
+  pure_call "%andint" [int_value x; int_value y] (Done (int_value (x AND y))) |
+  pure_call "%orint" [int_value x; int_value y] (Done (int_value (x OR y))) |
+  pure_call "%xorint" [int_value x; int_value y] (Done (int_value (x XOR y))) |
+  pure_call "%negint" [int_value x] (Done (int_value (-x))) |
+  pure_call "%succint" [int_value x] (Done (int_value (x + 1))) |
+  pure_call "%predint" [int_value x] (Done (int_value (x - 1))) |
+  pure_call "%divint" [int_value x; int_value y] (primitive_answer int_value (checked_divide x y)) |
+  pure_call "%modint" [int_value x; int_value y] (primitive_answer int_value (checked_remainder x y)) |
+  z ∈ int_shift_left x m ⇒ pure_call "%lslint" [int_value x; int_value m] (Done (int_value z)) |
+  z ∈ int_shift_right x m ⇒ pure_call "%lsrint" [int_value x; int_value m] (Done (int_value z)) |
+  z ∈ int_arithmetic_shift_right x m ⇒ pure_call "%asrint" [int_value x; int_value m] (Done (int_value z)) |
+  pure_call "%int32_add" [int32_value x; int32_value y] (Done (int32_value (x + y))) |
+  pure_call "%int32_sub" [int32_value x; int32_value y] (Done (int32_value (x - y))) |
+  pure_call "%int32_mul" [int32_value x; int32_value y] (Done (int32_value (x * y))) |
+  pure_call "%int32_and" [int32_value x; int32_value y] (Done (int32_value (x AND y))) |
+  pure_call "%int32_or" [int32_value x; int32_value y] (Done (int32_value (x OR y))) |
+  pure_call "%int32_xor" [int32_value x; int32_value y] (Done (int32_value (x XOR y))) |
+  pure_call "%int32_neg" [int32_value x] (Done (int32_value (-x))) |
+  pure_call "%int32_div" [int32_value x; int32_value y] (primitive_answer int32_value (checked_divide x y)) |
+  pure_call "%int32_mod" [int32_value x; int32_value y] (primitive_answer int32_value (checked_remainder x y)) |
+  z ∈ boxed_shift_left x m ⇒ pure_call "%int32_lsl" [int32_value x; int_value m] (Done (int32_value z)) |
+  z ∈ boxed_shift_right x m ⇒ pure_call "%int32_lsr" [int32_value x; int_value m] (Done (int32_value z)) |
+  z ∈ boxed_arithmetic_shift_right x m ⇒
+    pure_call "%int32_asr" [int32_value x; int_value m] (Done (int32_value z)) |
+  pure_call "%int64_add" [int64_value x; int64_value y] (Done (int64_value (x + y))) |
+  pure_call "%int64_sub" [int64_value x; int64_value y] (Done (int64_value (x - y))) |
+  pure_call "%int64_mul" [int64_value x; int64_value y] (Done (int64_value (x * y))) |
+  pure_call "%int64_and" [int64_value x; int64_value y] (Done (int64_value (x AND y))) |
+  pure_call "%int64_or" [int64_value x; int64_value y] (Done (int64_value (x OR y))) |
+  pure_call "%int64_xor" [int64_value x; int64_value y] (Done (int64_value (x XOR y))) |
+  pure_call "%int64_neg" [int64_value x] (Done (int64_value (-x))) |
+  pure_call "%int64_div" [int64_value x; int64_value y] (primitive_answer int64_value (checked_divide x y)) |
+  pure_call "%int64_mod" [int64_value x; int64_value y] (primitive_answer int64_value (checked_remainder x y)) |
+  z ∈ boxed_shift_left x m ⇒ pure_call "%int64_lsl" [int64_value x; int_value m] (Done (int64_value z)) |
+  z ∈ boxed_shift_right x m ⇒ pure_call "%int64_lsr" [int64_value x; int_value m] (Done (int64_value z)) |
+  z ∈ boxed_arithmetic_shift_right x m ⇒
+    pure_call "%int64_asr" [int64_value x; int_value m] (Done (int64_value z)) |
+  pure_call "%nativeint_add" [native_integer_value x; native_integer_value y]
+    (Done (native_integer_value (x + y))) |
+  pure_call "%nativeint_sub" [native_integer_value x; native_integer_value y]
+    (Done (native_integer_value (x - y))) |
+  pure_call "%nativeint_mul" [native_integer_value x; native_integer_value y]
+    (Done (native_integer_value (x * y))) |
+  pure_call "%nativeint_and" [native_integer_value x; native_integer_value y]
+    (Done (native_integer_value (x AND y))) |
+  pure_call "%nativeint_or" [native_integer_value x; native_integer_value y]
+    (Done (native_integer_value (x OR y))) |
+  pure_call "%nativeint_xor" [native_integer_value x; native_integer_value y]
+    (Done (native_integer_value (x XOR y))) |
+  pure_call "%nativeint_neg" [native_integer_value x] (Done (native_integer_value (-x))) |
+  pure_call "%nativeint_div" [native_integer_value x; native_integer_value y]
+    (primitive_answer native_integer_value (checked_divide x y)) |
+  pure_call "%nativeint_mod" [native_integer_value x; native_integer_value y]
+    (primitive_answer native_integer_value (checked_remainder x y)) |
+  z ∈ boxed_shift_left x m ⇒
+    pure_call "%nativeint_lsl" [native_integer_value x; int_value m] (Done (native_integer_value z)) |
+  z ∈ boxed_shift_right x m ⇒
+    pure_call "%nativeint_lsr" [native_integer_value x; int_value m] (Done (native_integer_value z)) |
+  z ∈ boxed_arithmetic_shift_right x m ⇒
+    pure_call "%nativeint_asr" [native_integer_value x; int_value m] (Done (native_integer_value z)) |
+  pure_call "%int32_of_int" [int_value x] (Done (int32_value (resize x))) |
+  pure_call "%int32_to_int" [int32_value x] (Done (int_value (signed_resize x))) |
+  pure_call "%int64_of_int" [int_value x] (Done (int64_value (signed_resize x))) |
+  pure_call "%int64_to_int" [int64_value x] (Done (int_value (resize x))) |
+  pure_call "%int64_of_int32" [int32_value x] (Done (int64_value (signed_resize x))) |
+  pure_call "%int64_to_int32" [int64_value x] (Done (int32_value (resize x))) |
+  pure_call "%int64_of_nativeint" [native_integer_value x] (Done (int64_value (resize x))) |
+  pure_call "%int64_to_nativeint" [int64_value x] (Done (native_integer_value (resize x))) |
+  pure_call "%nativeint_of_int" [int_value x] (Done (native_integer_value (signed_resize x))) |
+  pure_call "%nativeint_to_int" [native_integer_value x] (Done (int_value (resize x))) |
+  pure_call "%nativeint_of_int32" [int32_value x] (Done (native_integer_value (signed_resize x))) |
+  pure_call "%nativeint_to_int32" [native_integer_value x] (Done (int32_value (resize x))) |
+  pure_call "%string_length" [Text s] (Done (int_value (string_length s))) |
+  pure_call "%string_safe_get" [Text s; int_value i] (primitive_answer Char (string_get s i)) |
+  pure_call "%string_safe_get" [Text s; int_value i] (Done v) ⇒
+    pure_call "%string_unsafe_get" [Text s; int_value i] (Done v) |
+  pure_call "%boolnot" [boolean_value False] (Done (boolean_value True)) |
+  pure_call "%boolnot" [boolean_value True] (Done (boolean_value False)) |
+  pure_call "%sequand" [boolean_value a; boolean_value b] (Done (boolean_value (a && b))) |
+  pure_call "%sequor" [boolean_value a; boolean_value b] (Done (boolean_value (a || b))) |
+  pure_call "%ignore" [v] (Done unit_value) |
+  pure_call "%identity" [v] (Done v)
+
+/// The names of the pure primitives, those that [`pure_call`] answers.
+def pure_primitives : list string where
+  pure_primitives = ["%addint"; "%subint"; "%mulint"; "%andint"; "%orint"; "%xorint"; "%negint"; "%succint";
+    "%predint"; "%divint"; "%modint"; "%lslint"; "%lsrint"; "%asrint"; "%int32_add"; "%int32_sub"; "%int32_mul";
+    "%int32_and"; "%int32_or"; "%int32_xor"; "%int32_neg"; "%int32_div"; "%int32_mod"; "%int32_lsl"; "%int32_lsr";
+    "%int32_asr"; "%int64_add"; "%int64_sub"; "%int64_mul"; "%int64_and"; "%int64_or"; "%int64_xor"; "%int64_neg";
+    "%int64_div"; "%int64_mod"; "%int64_lsl"; "%int64_lsr"; "%int64_asr"; "%nativeint_add"; "%nativeint_sub";
+    "%nativeint_mul"; "%nativeint_and"; "%nativeint_or"; "%nativeint_xor"; "%nativeint_neg"; "%nativeint_div";
+    "%nativeint_mod"; "%nativeint_lsl"; "%nativeint_lsr"; "%nativeint_asr"; "%int32_of_int"; "%int32_to_int";
+    "%int64_of_int"; "%int64_to_int"; "%int64_of_int32"; "%int64_to_int32"; "%int64_of_nativeint";
+    "%int64_to_nativeint"; "%nativeint_of_int"; "%nativeint_to_int"; "%nativeint_of_int32"; "%nativeint_to_int32";
+    "%string_length"; "%string_safe_get"; "%string_unsafe_get"; "%boolnot"; "%sequand"; "%sequor"; "%ignore";
+    "%identity"]
+
+/// Every primitive that [`pure_call`] answers is named in
+/// [`pure_primitives`]. The proof unfolds the rules of [`pure_call`] and
+/// evaluates each name's membership.
+lemma pure_primitive_named:
+  assumes pure_call text vs r
+    shows text ∈ pure_primitives
+using assms
+by (simp only: pure_call.cases[of text vs r]; safe; compute add: pure_primitives.def)
+
+/// Every exception a pure primitive raises is predefined: division and
+/// remainder raise `Division_by_zero` and `String.get` raises
+/// `Invalid_argument`.
+lemma pure_call_predefined:
+  assumes pure_call text vs (Fail (e, arguments))
+    shows e ∈ predefined_exceptions
+proof -
+  have e = division_by_zero_exception ∨ e = invalid_argument_exception
+    using assms
+    by (simp only: pure_call.cases[of text vs (Fail (e, arguments))]; safe;
+      auto dest!: primitive_answer_raises checked_divide_raises checked_remainder_raises string_get_raises)
+  then show ?thesis
+    by (auto simp: predefined_exceptions.def)
+qed

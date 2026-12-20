@@ -1,0 +1,1132 @@
+/// Rewriting the asserted formulas of an SMT problem into simpler
+/// equivalent ones, with a certificate for every rewrite.
+///
+/// [`simplify_node`] simplifies one node, given its operator, its arguments
+/// and its sort, into the shape of a node (`Logic.SMT.Terms.Shape.term_shape`):
+/// a node of the table, or an operator applied at a sort to the shapes of
+/// its arguments, such as the negated equations that expand a distinctness.
+/// Its rules simplify Boolean structure, equality and ground arithmetic:
+///
+/// - $\top$ and $\bot$ are folded, and double negations removed;
+/// - conjunctions and disjunctions are flattened, lose their unit, sort
+///   their arguments without repetition, and become the absorbing constant
+///   when it or two complementary arguments occur;
+/// - exclusive disjunctions, implications and equivalences with a constant,
+///   a repeated or a complementary argument are simplified, and the
+///   arguments of the symmetric ones are ordered;
+/// - a conditional with a constant or negated condition, equal branches, or
+///   the branches $\top$ and $\bot$ is simplified, and a branch that is a
+///   conditional on the same condition is replaced by its own branch on the
+///   same side;
+/// - an equation between a term and itself is $\top$, one between formulas
+///   is an equivalence, one between bit-vector terms whose linear forms
+///   modulo two to the width differ by a constant is decided, and the
+///   arguments of the others are ordered;
+/// - an equation between numerals is decided, and one between a numeral and
+///   a conditional is rewritten through the conditional, as z3's
+///   `try_ite_value` rewrites it: the conditional of two numerals becomes its
+///   condition, its negation or a constant, and one with a numeral branch a
+///   junction of its condition with the equation of the other branch; one
+///   between a numeral and a conditional all of whose leaves are numerals
+///   other than it is $\bot$;
+/// - an addition, negation, subtraction or multiplication of numerals at a
+///   numeric sort is the numeral of its value, an addition loses its zero
+///   summands, a comparison of numerals is its truth value, and a
+///   comparison of a numeric term with itself is decided;
+/// - a distinctness with a repeated argument is $\bot$, one of at most one
+///   argument is $\top$, and the others between terms that are not formulas
+///   become the negated equations of their pairs of arguments;
+/// - a bit-vector application that a word-level rule
+///   (`Logic.SMT.BitVector.Theory.Rewrite.Table.rewrite_application`)
+///   rewrites to a node below it is that node, as for neutral and
+///   absorbing constants, an operation of a node with itself, double
+///   complements and negations, and extensions, repetitions and rotations
+///   that change nothing; one that it rewrites to another application, such
+///   as an extraction from an extraction or the complement for an exclusive
+///   disjunction with ones, is that application; a decided unsigned or self
+///   comparison is its truth value;
+/// - a read of an array through a store at its own index is the stored
+///   value, a read through a store at an index that the word-level rules
+///   decide unequal to its own is the read of the array below it, and a read
+///   of a constant array is its value.
+///
+/// Rules read the nodes they inspect only within the table and never look a
+/// node up, so [`simplify_node`] gives the same result on the solver's table
+/// and on the table that a certificate checker rebuilds from the
+/// certificate's nodes.
+///
+/// [`rewrite_assertions`] rewrites the formulas reached from the
+/// assertions through the formulas, equations, distinctness tests,
+/// conditionals, bit-vector applications, reads of arrays, arithmetic
+/// operations and comparisons ([`rewritable`]), bottom up.
+/// Each such node is simplified over its rewritten arguments, and the node of
+/// the resulting shape is interned (`Logic.SMT.Terms.Shape.shape_node`).
+/// Other nodes, such as other theory atoms and terms, are kept, with their
+/// arguments, so every node that rewriting adds is a core
+/// definition, a bit-vector application to nodes of the table, a read of an
+/// array at its sorts, or a numeral, arithmetic operation or comparison at
+/// its sorts, which a certificate checker admits
+/// (`Logic.SMT.BitVector.Theory.Rewrite.Table.defined_bitvector`,
+/// `Logic.SMT.Arrays.Theory.Check.defined_array`,
+/// `Logic.SMT.Linear.Terms.defined_arithmetic`). An
+/// assertion `r`
+/// rewritten to `r'` gets the clause $\neg r \lor r'$, certified by
+/// `Equivalent r r' steps` (`Logic.SMT.Preprocess.Certificate`). Its steps
+/// are those of the rewritten nodes below it, each after the steps of its
+/// arguments.
+///
+/// [`rewrite_under`] rewrites the assertions in the same way under
+/// replacements `(a, c, h)`: the node `a` becomes the node that `c` is
+/// rewritten to, by the hypothesis `h`, which must justify the replacement
+/// as the checker requires ([`justifies`]). A node has at most one
+/// replacement, the first given. A replacement may contain replaced nodes:
+/// rewriting visits the nodes depth first from the assertions
+/// ([`visit`]), and rewrites each node once, after its replacement or its
+/// arguments, so `c` is rewritten under the other replacements before `a`
+/// becomes it. The producer of the replacements makes them acyclic, so that
+/// no replacement reaches its own node through the replacements. On a
+/// cyclic set rewriting is still defined: when the visit meets again a node
+/// that it is expanding, the innermost replacement being expanded, which
+/// lies on the cycle, is broken and its node kept. Under the 2-cycle of $x$
+/// replaced by $y$ and $y$ by $x$, for example, the visit from $x$ breaks the
+/// replacement of $y$, and $x$ becomes $y$. Whatever replacements the
+/// producer passes, the checker validates every lemma, so they cannot make
+/// an unsound certificate.
+/// Rewriting does not descend below a replaced node, and it rebuilds every
+/// node above one over its rewritten arguments, simplified as above, so a
+/// substituted term is simplified in the same pass. An assertion that is the
+/// hypothesis of a replacement is kept as it stands, so its constraint stays
+/// asserted. The lemma of an assertion has a substitution step for each
+/// replaced node below it, after the steps of its replacement, and its
+/// clause is weakened by the negations of their hypotheses. A rebuilt node
+/// applies its operator to new arguments, so the producer of the
+/// replacements must choose them where a certificate checker admits the
+/// nodes rebuilt above them. Without replacements, [`rewrite_under`] is
+/// [`rewrite_assertions`].
+///
+/// [`valid_equivalence`] checks such a certificate. It takes the steps in
+/// order and accepts a simplification step from `t` to `t'`
+/// when `t` lies in the table and [`simplify_node`], over the arguments of
+/// `t` as the earlier steps rewrite them, gives a shape that the node `t'`
+/// has (`Logic.SMT.Terms.Shape.has_shape`). It accepts a substitution step
+/// `Step t t' (Substitute h c)` when `t` lies in the table, `t'` is the node
+/// that the earlier steps rewrite `c` to, and the hypothesis `h` makes `t`
+/// equal to `c` ([`justifies`]):
+///
+/// - `h` is an equation between `t` and `c` in either order, or an
+///   equivalence between them when both are formulas ([`equates`]);
+/// - `h` is the formula `t` and `c` is $\top$, or `h` is its negation and
+///   `c` is $\bot$ ([`asserts_truth`]).
+///
+/// The certificate's clause is then weakened by the negations of the
+/// hypotheses (`Logic.SMT.Preprocess.Certificate.equivalence_clause`). Each
+/// rule is valid classically. A lemma claims only that no model falsifies
+/// its clause, and that negative claim follows from the double negation of
+/// the rules' equations, so no rule needs a classical principle.
+theory Logic.SMT.Preprocess.Rewrite where
+
+open import Algebra.BigOperators.List
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.Equality
+import Arithmetic.Rational.Order
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+import Data.Codec.OptionalNatural as Code
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.List.Lookup
+open import Data.List.OrderedPairs
+import Data.List.Sort.By as By
+import Data.List.Sort.Strict as Strict
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.SMT.Arrays.Theory.Check
+import Logic.SMT.BitVector.Theory.Operator as Bv
+import Logic.SMT.BitVector.Theory.Rewrite.Basic as Rewriting
+import Logic.SMT.BitVector.Theory.Rewrite.Linear as Linear
+import Logic.SMT.BitVector.Theory.Rewrite.Table as Words
+import Logic.SMT.Linear.Terms as Admission
+open import Logic.SMT.Preprocess.Certificate
+import Logic.SMT.Terms.Congruence as Congruence
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Shape
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Reading nodes.
+section Reading
+
+/// Whether the node `a` lies in the table and is a formula.
+def boolean : table → ℕ → bool where
+  boolean terms a = (a <? size terms && sort_of terms a == Boolean)
+
+/// The truth value of a node applying the operator `o` to the arguments
+/// `xs`, when it is $\top$ or $\bot$.
+fun truth_constant : operator → list ℕ → maybe bool where
+  truth_constant Truth [] = Just True |
+  truth_constant Falsity [] = Just False |
+  truth_constant _ _ = Nothing
+
+/// The truth value of the node `a`, when it lies in the table and is
+/// $\top$ or $\bot$.
+def truth_constant_of : table → ℕ → maybe bool where
+  truth_constant_of terms a =
+    (if a <? size terms then truth_constant (operator_of terms a) (arguments_of terms a)
+     else Nothing)
+
+/// The argument of a node applying the operator `o` to the arguments `xs`,
+/// when it is a negation.
+fun negated : operator → list ℕ → maybe ℕ where
+  negated Not [b] = Just b |
+  negated _ _ = Nothing
+
+/// The formula that the node `a` negates, when it lies in the table and is
+/// a negation.
+def negand : table → ℕ → maybe ℕ where
+  negand terms a =
+    (if a <? size terms then negated (operator_of terms a) (arguments_of terms a) else Nothing)
+
+/// Whether one of the nodes `a` and `b` is the negation of the other.
+def complementary : table → ℕ → ℕ → bool where
+  complementary terms a b = (negand terms a == Just b || negand terms b == Just a)
+
+/// Whether the node `a` lies in the table and applies the operator `o`.
+def applies_operator : table → operator → ℕ → bool where
+  applies_operator terms o a = (a <? size terms && operator_of terms a == o)
+
+/// The rational of a node applying the operator `o` to the arguments `xs`,
+/// when it is a numeral.
+fun numeral_constant : operator → list ℕ → maybe ℚ where
+  numeral_constant (Numeral q) [] = Just q |
+  numeral_constant _ _ = Nothing
+
+/// The rational of the node `a`, when it lies in the table and is a numeral.
+def numeral_of : table → ℕ → maybe ℚ where
+  numeral_of terms a =
+    (if a <? size terms then numeral_constant (operator_of terms a) (arguments_of terms a)
+     else Nothing)
+
+/// The condition and the branches of a node applying the operator `o` to
+/// the arguments `xs`, when it is a conditional.
+fun conditional_parts : operator → list ℕ → maybe (ℕ × ℕ × ℕ) where
+  conditional_parts IfThenElse [c; x; y] = Just (c, x, y) |
+  conditional_parts _ _ = Nothing
+
+/// The condition and the branches of the node `a`, when it lies in the
+/// table and is a conditional.
+def conditional_of : table → ℕ → maybe (ℕ × ℕ × ℕ) where
+  conditional_of terms a =
+    (if a <? size terms then conditional_parts (operator_of terms a) (arguments_of terms a)
+     else Nothing)
+
+/// Results.
+section Results
+
+/// The negated equation between the nodes of a pair, as a shape.
+fun separation : ℕ × ℕ → term_shape where
+  separation (x, y) = Applied Not [Applied Equal [Named x; Named y] Boolean] Boolean
+
+/// The negated equations between the nodes of the pairs, as a shape: the
+/// negated equation itself for one pair, and their conjunction for several.
+fun separations : list (ℕ × ℕ) → term_shape where
+  separations [p] = separation p |
+  separations ps = Applied And (List.map separation ps) Boolean
+
+/// The constant $\top$ or $\bot$ of a truth value.
+fun truth_node : bool → term_shape where
+  truth_node True = Applied Truth [] Boolean |
+  truth_node False = Applied Falsity [] Boolean
+
+/// The node `b` when it is a formula, and the result `r` otherwise.
+def formula_or : table → ℕ → term_shape → term_shape where
+  formula_or terms b r = (if boolean terms b then Named b else r)
+
+/// The nodes `a` and `b`, smaller first.
+def ordered_pair : ℕ → ℕ → list ℕ where
+  ordered_pair a b = (if a ≤? b then [a; b] else [b; a])
+
+/// The truth value of a shape that is $\top$ or $\bot$.
+fun constant_shape : term_shape → maybe bool where
+  constant_shape (Applied Truth [] _) = Just True |
+  constant_shape (Applied Falsity [] _) = Just False |
+  constant_shape _ = Nothing
+
+/// The disjunction of two formula shapes, absorbing $\top$ and dropping $\bot$.
+def or_shape : term_shape → term_shape → term_shape where
+  or_shape a b =
+    (case constant_shape a of
+       Just True ⇒ a
+     | Just False ⇒ b
+     | Nothing ⇒
+         (case constant_shape b of
+            Just True ⇒ b
+          | Just False ⇒ a
+          | Nothing ⇒ Applied Or [a; b] Boolean))
+
+/// The conjunction of two formula shapes, absorbing $\bot$ and dropping $\top$.
+def and_shape : term_shape → term_shape → term_shape where
+  and_shape a b =
+    (case constant_shape a of
+       Just False ⇒ a
+     | Just True ⇒ b
+     | Nothing ⇒
+         (case constant_shape b of
+            Just False ⇒ b
+          | Just True ⇒ a
+          | Nothing ⇒ Applied And [a; b] Boolean))
+
+/// The negation of the formula node `c`.
+def not_shape : ℕ → term_shape where
+  not_shape c = Applied Not [Named c] Boolean
+
+/// The equation between the nodes `x` and `y`, smaller first.
+def equation_shape : ℕ → ℕ → term_shape where
+  equation_shape x y = Applied Equal (List.map Named (ordered_pair x y)) Boolean
+
+/// Simplification.
+section Simplification
+
+/// The simplified negation of the node `a`: the other constant of a
+/// constant, and the formula that `a` negates when it is a negation.
+def simplify_not : table → ℕ → term_shape where
+  simplify_not terms a =
+    (case truth_constant_of terms a of
+       Just value ⇒ truth_node (notb value)
+     | Nothing ⇒
+         (case negand terms a of
+            Just b ⇒ formula_or terms b (Applied Not [Named a] Boolean)
+          | Nothing ⇒ Applied Not [Named a] Boolean))
+
+/// Whether two lists of nodes, each in increasing order, share a node: one
+/// merge pass, which stops at the first shared node.
+fun shares : list ℕ → list ℕ → bool where
+  shares [] _ = False |
+  shares (_ # _) [] = False |
+  shares (a # xs) (b # ys) =
+    (if a == b then True else if a <? b then shares xs (b # ys) else shares (a # xs) ys)
+
+/// The formulas that the nodes `xs` negate, in order.
+fun negands : table → list ℕ → list ℕ where
+  negands _ [] = [] |
+  negands terms (a # xs) =
+    (case negand terms a of Just b ⇒ b # negands terms xs | Nothing ⇒ negands terms xs)
+
+/// Whether the nodes `ys`, in increasing order, hold a formula and its
+/// negation: the formulas that they negate, sorted, share a node with them
+/// ([`shares`]). Sorting and one merge pass take $O(n \log n)$ steps for
+/// $n$ nodes, where a search for each negand would take $O(n^2)$.
+def opposed : table → list ℕ → bool where
+  opposed terms ys = shares (By.sort_by (λa b. a ≤? b) (negands terms ys)) ys
+
+/// The members of the increasing list `ys` that the increasing list `d`
+/// holds, and the others, each in order: one merge pass.
+fun split_beside : list ℕ → list ℕ → list ℕ × list ℕ where
+  split_beside [] _ = ([], []) |
+  split_beside (a # ys) [] = ([], a # ys) |
+  split_beside (a # ys) (b # d) =
+    (if a == b then (let (c, r) = split_beside ys d in (a # c, r))
+     else if a <? b then (let (c, r) = split_beside ys (b # d) in (c, a # r))
+     else split_beside (a # ys) d)
+
+/// The arguments of the argument of `xs` with the most arguments among
+/// those that apply the operator `o`, and none when no argument applies it.
+def largest_junction : table → operator → list ℕ → list ℕ where
+  largest_junction terms o xs =
+    fst (foldl (λ(d, n) a.
+                  (let k = length (arguments_of terms a) in
+                   if applies_operator terms o a && n <? k then (arguments_of terms a, k)
+                   else (d, n)))
+           ([], 0) xs)
+
+/// The most members outside the largest flattened argument of a junction
+/// for which [`opposed_beside`] tests only the pairs that involve them.
+def beside_limit : ℕ where
+  beside_limit = 8
+
+/// Whether the nodes `ys`, in increasing order, hold a formula and its
+/// negation, given the arguments `d`, in increasing order, of their largest
+/// flattened argument. When at most [`beside_limit`] members lie outside
+/// `d`, only the pairs with such a member are tested: the sorted formulas
+/// that those members negate against `ys`, and the formulas that the members
+/// in `d` negate against them. Once rewriting has simplified that argument,
+/// `d` holds no such pair, so the test agrees with [`opposed`] in time
+/// linear in the junction. With more members outside `d` it is [`opposed`].
+def opposed_beside : table → list ℕ → list ℕ → bool where
+  opposed_beside terms d ys =
+    (let (common, rest) = split_beside ys d in
+     if length rest ≤? beside_limit then
+       shares (By.sort_by (λa b. a ≤? b) (negands terms rest)) ys ||
+       anyb (λv. case negand terms v of
+                   Just b ⇒ anyb (λc. c == b) rest
+                 | Nothing ⇒ False) common
+     else opposed terms ys)
+
+/// The arguments `xs` of a node of the operator `o`, with each argument
+/// that applies `o` replaced by its own arguments.
+def flatten_junction : table → operator → list ℕ → list ℕ where
+  flatten_junction terms o xs =
+    concat [if applies_operator terms o a then arguments_of terms a else [a] | a ← xs]
+
+/// The simplified conjunction, for the operator `o` = `And` and the unit
+/// $\top$, or disjunction, for `Or` and $\bot$, of the nodes `xs`:
+/// flattened, without the unit, and with its arguments sorted without
+/// repetition. It is the absorbing constant when that constant or two
+/// complementary arguments occur ([`opposed_beside`], given the arguments of
+/// the largest argument that it flattens, and tested only when the constant
+/// does not), the unit when no argument is left, and its argument when one
+/// formula is left.
+def simplify_junction : table → operator → bool → list ℕ → term_shape where
+  simplify_junction terms o unit xs =
+    (let flat = flatten_junction terms o xs in
+     let ys = Strict.sort (filter (λa. notb (truth_constant_of terms a == Just unit)) flat) in
+     let absorbing = anyb (λa. truth_constant_of terms a == Just (notb unit)) ys in
+     if absorbing || opposed_beside terms (largest_junction terms o xs) ys
+     then truth_node (notb unit)
+     else
+       (case ys of
+          [] ⇒ truth_node unit
+        | [a] ⇒ formula_or terms a (Applied o (List.map Named ys) Boolean)
+        | _ ⇒ Applied o (List.map Named ys) Boolean))
+
+/// The simplified equivalence of the nodes `a` and `b`.
+def simplify_iff : table → ℕ → ℕ → term_shape where
+  simplify_iff terms a b =
+    (let kept = Applied Iff (List.map Named (ordered_pair a b)) Boolean in
+     if a == b then truth_node True
+     else if complementary terms a b then truth_node False
+     else
+       (case truth_constant_of terms a of
+          Just True ⇒ formula_or terms b kept
+        | Just False ⇒ simplify_not terms b
+        | Nothing ⇒
+            (case truth_constant_of terms b of
+               Just True ⇒ formula_or terms a kept
+             | Just False ⇒ simplify_not terms a
+             | Nothing ⇒ kept)))
+
+/// The simplified exclusive disjunction of the nodes `a` and `b`.
+def simplify_xor : table → ℕ → ℕ → term_shape where
+  simplify_xor terms a b =
+    (let kept = Applied Xor (List.map Named (ordered_pair a b)) Boolean in
+     if a == b then truth_node False
+     else if complementary terms a b then truth_node True
+     else
+       (case truth_constant_of terms a of
+          Just True ⇒ simplify_not terms b
+        | Just False ⇒ formula_or terms b kept
+        | Nothing ⇒
+            (case truth_constant_of terms b of
+               Just True ⇒ simplify_not terms a
+             | Just False ⇒ formula_or terms a kept
+             | Nothing ⇒ kept)))
+
+/// The simplified implication from the node `a` to the node `b`.
+def simplify_implies : table → ℕ → ℕ → term_shape where
+  simplify_implies terms a b =
+    (let kept = Applied Implies [Named a; Named b] Boolean in
+     let premise = truth_constant_of terms a in
+     let conclusion = truth_constant_of terms b in
+     if a == b || premise == Just False || conclusion == Just True then truth_node True
+     else if premise == Just True then formula_or terms b kept
+     else if conclusion == Just False then simplify_not terms a
+     else kept)
+
+/// The conditional of the condition `c` between the branches `x` and `y`,
+/// at the sort `s`, with equal branches and the branches $\top$ and $\bot$
+/// folded.
+def fold_branches : table → ℕ → ℕ → ℕ → sort → term_shape where
+  fold_branches terms c x y s =
+    (let kept = Applied IfThenElse [Named c; Named x; Named y] s in
+     if x == y then Named x
+     else if truth_constant_of terms x == Just True && truth_constant_of terms y == Just False then
+       formula_or terms c kept
+     else if truth_constant_of terms x == Just False && truth_constant_of terms y == Just True then
+       simplify_not terms c
+     else kept)
+
+/// The first branch `x` of a conditional on the condition `c`: the first
+/// branch of `x` when `x` is itself a conditional on `c`, and otherwise `x`.
+def first_branch : table → ℕ → ℕ → ℕ where
+  first_branch terms c x =
+    (case conditional_of terms x of
+       Just (d, y, _) ⇒ (if d == c then y else x)
+     | Nothing ⇒ x)
+
+/// The second branch `y` of a conditional on the condition `c`: the second
+/// branch of `y` when `y` is itself a conditional on `c`, and otherwise `y`.
+def second_branch : table → ℕ → ℕ → ℕ where
+  second_branch terms c y =
+    (case conditional_of terms y of
+       Just (d, _, z) ⇒ (if d == c then z else y)
+     | Nothing ⇒ y)
+
+/// The simplified conditional of the condition `c`, which is neither a
+/// constant nor a negation, between the branches `x` and `y`, at the sort
+/// `s`: a branch that is a conditional on `c` is replaced by its own branch
+/// on the same side ([`first_branch`], [`second_branch`]), and the branches
+/// are folded ([`fold_branches`]).
+def simplify_branches : table → ℕ → ℕ → ℕ → sort → term_shape where
+  simplify_branches terms c x y s =
+    fold_branches terms c (first_branch terms c x) (second_branch terms c y) s
+
+/// The simplified conditional of the condition `c` between the branches
+/// `x` and `y`, at the sort `s`: a constant condition chooses its branch,
+/// and a negated one exchanges the branches.
+def simplify_conditional : table → ℕ → ℕ → ℕ → sort → term_shape where
+  simplify_conditional terms c x y s =
+    (case truth_constant_of terms c of
+       Just True ⇒ Named x
+     | Just False ⇒ Named y
+     | Nothing ⇒
+         (case negand terms c of
+            Just d ⇒ simplify_branches terms d y x s
+          | Nothing ⇒ simplify_branches terms c x y s))
+
+/// The rational that an arithmetic operator gives on numerals, as the
+/// arithmetic meanings fix it: a sum, a negation, a difference of the first
+/// and the sum of the rest, or a product.
+fun numeral_result : operator → list ℚ → maybe ℚ where
+  numeral_result Add qs = Just (Σq ← qs. q) |
+  numeral_result Negate [q] = Just (-q) |
+  numeral_result Subtract (q # r # rs) = Just (q - (Σp ← r # rs. p)) |
+  numeral_result Multiply qs = Just (∏q ← qs. q) |
+  numeral_result _ _ = Nothing
+
+/// The truth value that a comparison gives on two numerals.
+fun comparison_result : operator → list ℚ → maybe bool where
+  comparison_result LessEqual [p; q] = Just (p ≤? q) |
+  comparison_result Less [p; q] = Just (p <? q) |
+  comparison_result GreaterEqual [p; q] = Just (q ≤? p) |
+  comparison_result Greater [p; q] = Just (q <? p) |
+  comparison_result _ _ = Nothing
+
+/// The sum of the arguments `xs` at the sort `s` without its zero summands,
+/// when it has one and every argument has the numeric sort `s`: the remaining
+/// argument when one is left, and the sum of the remaining ones when several
+/// are; otherwise the sum `kept`.
+def nonzero_sum : table → list ℕ → sort → term_shape → term_shape where
+  nonzero_sum terms xs s kept =
+    (let ys = filter (λa. notb (numeral_of terms a == Just 0)) xs in
+     if length ys == length xs || notb (numeric s) || notb (allb (λa. sort_of terms a == s) xs) then
+       kept
+     else
+       (case ys of
+          [] ⇒ kept
+        | [a] ⇒ Named a
+        | _ ⇒ Applied Add (List.map Named ys) s))
+
+/// The simplified arithmetic node of the operator `o` on the arguments `xs`
+/// at the sort `s`: the numeral of its value when every argument is a
+/// numeral and the value may stand at the sort, a sum without its zero
+/// summands ([`nonzero_sum`]), and otherwise the node.
+def simplify_arithmetic : table → operator → list ℕ → sort → term_shape where
+  simplify_arithmetic terms o xs s =
+    (let kept = Applied o (List.map Named xs) s in
+     case traverse (numeral_of terms) xs of
+       Nothing ⇒ (if o == Add then nonzero_sum terms xs s kept else kept)
+     | Just qs ⇒
+         (case numeral_result o qs of
+            Nothing ⇒ kept
+          | Just r ⇒ (if Admission.admitted_numeral s r then Applied (Numeral r) [] s else kept)))
+
+/// The truth value of a comparison of a number with itself.
+fun reflexive_result : operator → maybe bool where
+  reflexive_result LessEqual = Just True |
+  reflexive_result Less = Just False |
+  reflexive_result GreaterEqual = Just True |
+  reflexive_result Greater = Just False |
+  reflexive_result _ = Nothing
+
+/// The comparison of the operator `o` on the arguments `xs`: its truth value
+/// when they are one term of numeric sort twice, and otherwise `kept`.
+def reflexive_comparison : table → operator → list ℕ → term_shape → term_shape where
+  reflexive_comparison terms o xs kept =
+    (case xs of
+       [a; b] ⇒
+         (if a == b && numeric (sort_of terms a) then
+            Maybe.default kept (Maybe.map truth_node (reflexive_result o))
+          else kept)
+     | _ ⇒ kept)
+
+/// The simplified comparison of the operator `o` on the arguments `xs`: its
+/// truth value when both arguments are numerals or one term of numeric sort
+/// twice ([`reflexive_comparison`]), and otherwise the node.
+def simplify_comparison : table → operator → list ℕ → sort → term_shape where
+  simplify_comparison terms o xs s =
+    (let kept = Applied o (List.map Named xs) s in
+     case traverse (numeral_of terms) xs of
+       Nothing ⇒ reflexive_comparison terms o xs kept
+     | Just qs ⇒
+         (case comparison_result o qs of
+            Nothing ⇒ kept
+          | Just v ⇒ truth_node v))
+
+/// Whether the node `a` is a conditional between two numerals.
+def numeral_conditional : table → ℕ → bool where
+  numeral_conditional terms a =
+    (case conditional_of terms a of
+       Just (_, x, y) ⇒
+         (case (numeral_of terms x, numeral_of terms y) of
+            (Just _, Just _) ⇒ True
+          | _ ⇒ False)
+     | Nothing ⇒ False)
+
+/// The node `a` placed in the list `xs` of nodes in decreasing order, unless
+/// it is already there.
+fun insert_descending : ℕ → list ℕ → list ℕ where
+  insert_descending a [] = [a] |
+  insert_descending a (b # xs) =
+    (if b <? a then a # b # xs else if a == b then b # xs else b # insert_descending a xs)
+
+/// The rationals of the numerals reached from the nodes `pending` through
+/// the branches of conditionals, added to `qs`, when every node reached is a
+/// numeral or a conditional and at most `n` are visited. The pending nodes
+/// are kept in decreasing order without repetition and the largest is
+/// visited first, so a node shared by several branches is visited once
+/// when its arguments lie below it.
+fun leaf_numerals : ℕ → table → list ℕ → list ℚ → maybe (list ℚ) where
+  leaf_numerals Zero _ _ _ = Nothing |
+  leaf_numerals (Suc _) _ [] qs = Just qs |
+  leaf_numerals (Suc n) terms (a # pending) qs =
+    (case numeral_of terms a of
+       Just q ⇒ leaf_numerals n terms pending (q # qs)
+     | Nothing ⇒
+         (case conditional_of terms a of
+            Just (_, y, z) ⇒
+              leaf_numerals n terms (insert_descending y (insert_descending z pending)) qs
+          | Nothing ⇒ Nothing))
+
+/// The number of nodes that [`numeral_absent`] visits at most: above the
+/// largest program-counter chain of the nec-smt benchmarks (4756 nodes).
+def leaf_limit : ℕ where
+  leaf_limit = 8192
+
+/// Whether every leaf of the conditional `x` is a numeral other than `q`,
+/// found within [`leaf_limit`] nodes ([`leaf_numerals`]).
+def numeral_absent : table → ℕ → ℚ → bool where
+  numeral_absent terms x q =
+    (case leaf_numerals leaf_limit terms [x] [] of
+       Just qs ⇒ notb (anyb (λp. p == q) qs)
+     | Nothing ⇒ False)
+
+/// The equation between the node `x` and the numeral node `k` of value `q`,
+/// rewritten as z3's `try_ite_value` rewrites it, through at most `n`
+/// nested conditionals. A conditional between numerals becomes its
+/// condition, its negation or a constant; a conditional with one numeral
+/// branch becomes a junction of its condition with the rewritten equation of
+/// the other branch; and a conditional with a branch that is a conditional
+/// between numerals becomes the conditional of the rewritten equations of
+/// its branches. An equation with a conditional all of whose leaves are
+/// numerals other than `q` is $\bot$ ([`numeral_absent`]). Any other
+/// equation, or one whose condition is not a formula of the table, is kept.
+fun numeral_equation : ℕ → table → ℕ → ℕ → ℚ → term_shape where
+  numeral_equation Zero terms x k q = equation_shape x k |
+  numeral_equation (Suc n) terms x k q =
+    (case conditional_of terms x of
+       Nothing ⇒ equation_shape x k
+     | Just (c, y, z) ⇒
+         (if notb (boolean terms c) then equation_shape x k
+          else
+            (case (numeral_of terms y, numeral_of terms z) of
+               (Just p, Just r) ⇒
+                 (if p == q then (if r == q then truth_node True else Named c)
+                  else if r == q then not_shape c
+                  else truth_node False)
+             | (Just p, Nothing) ⇒
+                 (if p == q then or_shape (Named c) (numeral_equation n terms z k q)
+                  else and_shape (not_shape c) (numeral_equation n terms z k q))
+             | (Nothing, Just r) ⇒
+                 (if r == q then or_shape (not_shape c) (numeral_equation n terms y k q)
+                  else and_shape (Named c) (numeral_equation n terms y k q))
+             | (Nothing, Nothing) ⇒
+                 (if numeral_conditional terms y || numeral_conditional terms z then
+                    Applied IfThenElse
+                      [Named c; numeral_equation n terms y k q; numeral_equation n terms z k q]
+                      Boolean
+                  else if numeral_absent terms x q then truth_node False
+                  else equation_shape x k))))
+
+/// The equation between the node `x` and the numeral node `k` of value `q`:
+/// rewritten through the conditionals that `x` heads ([`numeral_equation`]),
+/// at most as many as the table has nodes, when `x` is a conditional, and
+/// otherwise the equation `kept`.
+def numeral_side : table → ℕ → ℕ → ℚ → term_shape → term_shape where
+  numeral_side terms x k q kept =
+    (case conditional_of terms x of
+       Just _ ⇒ numeral_equation (size terms) terms x k q
+     | Nothing ⇒ kept)
+
+/// The equation between the nodes `x` and `y`, or its truth value when the
+/// word-level rules decide it
+/// (`Logic.SMT.BitVector.Theory.Rewrite.Linear.decide_equation`).
+def decided_equation : table → ℕ → ℕ → term_shape where
+  decided_equation terms x y =
+    Maybe.default (equation_shape x y)
+      (Maybe.map truth_node (Linear.decide_equation (Words.table_view terms) x y))
+
+/// The simplified equation between the nodes `x` and `y`. An equation
+/// between numerals is decided by their rationals, and an equation between a
+/// numeral and a conditional is rewritten through the conditional
+/// ([`numeral_side`]). An equation between bit-vector nodes of one width is
+/// decided when their linear forms differ by a constant
+/// (`Logic.SMT.BitVector.Theory.Rewrite.Linear.decide_equation`).
+def simplify_equal : table → ℕ → ℕ → term_shape where
+  simplify_equal terms x y =
+    (if x == y then truth_node True
+     else if boolean terms x && boolean terms y then simplify_iff terms x y
+     else
+       (case (numeral_of terms x, numeral_of terms y) of
+          (Just p, Just q) ⇒ truth_node (p == q)
+        | (Nothing, Just q) ⇒ numeral_side terms x y q (decided_equation terms x y)
+        | (Just p, Nothing) ⇒ numeral_side terms y x p (decided_equation terms x y)
+        | (Nothing, Nothing) ⇒ decided_equation terms x y))
+
+/// The simplified distinctness of the nodes `xs`. A distinctness between
+/// formulas is kept.
+def simplify_distinct : table → list ℕ → term_shape where
+  simplify_distinct terms xs =
+    (let ys = Strict.sort xs in
+     if notb (length ys == length xs) then truth_node False
+     else if anyb (boolean terms) ys then Applied Distinct (List.map Named xs) Boolean
+     else
+       (case ys of
+          [] ⇒ truth_node True
+        | [_] ⇒ truth_node True
+        | _ ⇒ separations (ordered_pairs ys)))
+
+/// The word-level simplification of the application of the bit-vector
+/// operator `f` to the nodes `xs` at the sort `s`
+/// (`Logic.SMT.BitVector.Theory.Rewrite.Table.rewrite_application`): a node
+/// below it, the application to nodes of the table that the rule gives, or a
+/// decided truth value. An application that no rule rewrites is kept.
+def simplify_bits : table → Bv.operator → list ℕ → sort → term_shape where
+  simplify_bits terms f xs s =
+    (case Words.rewrite_application terms f xs s of
+       Just (Rewriting.Subterm z) ⇒ Named z
+     | Just (Rewriting.Composed g ys) ⇒ Applied (Bits g) (List.map Named ys) s
+     | Just (Rewriting.Decided p) ⇒ truth_node p
+     | Nothing ⇒ Applied (Bits f) (List.map Named xs) s)
+
+/// The read of the array node `a` at the index node `j` at the sort `s`,
+/// walking down at most `k` stores of the table: the value of a store at
+/// `j` itself, the value of a constant array, or the read of the array where
+/// the walk stops. A store is passed over when the word-level rules decide
+/// its index unequal to `j`
+/// (`Logic.SMT.BitVector.Theory.Rewrite.Linear.decide_equation`), as for an
+/// index literal of another value. Stores and constant arrays are read only
+/// at their sorts (`Logic.SMT.Arrays.Theory.Check.store_of`,
+/// `Logic.SMT.Arrays.Theory.Check.constant_of`).
+fun read_from : ℕ → table → ℕ → ℕ → sort → term_shape where
+  read_from Zero _ a j s = Applied Select [Named a; Named j] s |
+  read_from (Suc k) terms a j s =
+    (case store_of terms a of
+       Just (b, i, v) ⇒
+         (if i == j then Named v
+          else
+            (case Linear.decide_equation (Words.table_view terms) i j of
+               Just False ⇒ read_from k terms b j s
+             | _ ⇒ Applied Select [Named a; Named j] s))
+     | Nothing ⇒
+         (case constant_of terms a of
+            Just v ⇒ Named v
+          | Nothing ⇒ Applied Select [Named a; Named j] s))
+
+/// The simplified read of the array node `a` at the index node `j` at the
+/// sort `s`: the read through the stores below `a` ([`read_from`]), at most
+/// as many as the table has nodes, when `j` is a node of the table and `a`
+/// has the array sort of `j`'s sort and `s`. Any other read is kept.
+def simplify_select : table → ℕ → ℕ → sort → term_shape where
+  simplify_select terms a j s =
+    (if j <? size terms && sort_of terms a == ArraySort (sort_of terms j) s then
+       read_from (size terms) terms a j s
+     else Applied Select [Named a; Named j] s)
+
+/// The simplification of a node applying the operator `o` to the arguments
+/// `xs` at the sort `s`: an arithmetic operation or a comparison over
+/// numerals is folded ([`simplify_arithmetic`], [`simplify_comparison`]). A
+/// node of another operator, or of a core operator at another number of
+/// arguments, is kept.
+fun simplify_node : table → operator → list ℕ → sort → term_shape where
+  simplify_node terms Not [a] _ = simplify_not terms a |
+  simplify_node terms And xs _ = simplify_junction terms And True xs |
+  simplify_node terms Or xs _ = simplify_junction terms Or False xs |
+  simplify_node terms Xor [a; b] _ = simplify_xor terms a b |
+  simplify_node terms Implies [a; b] _ = simplify_implies terms a b |
+  simplify_node terms Iff [a; b] _ = simplify_iff terms a b |
+  simplify_node terms IfThenElse [c; x; y] s = simplify_conditional terms c x y s |
+  simplify_node terms Equal [x; y] _ = simplify_equal terms x y |
+  simplify_node terms Distinct xs _ = simplify_distinct terms xs |
+  simplify_node terms (Bits f) xs s = simplify_bits terms f xs s |
+  simplify_node terms Select [a; j] s = simplify_select terms a j s |
+  simplify_node terms Add xs s = simplify_arithmetic terms Add xs s |
+  simplify_node terms Negate xs s = simplify_arithmetic terms Negate xs s |
+  simplify_node terms Subtract xs s = simplify_arithmetic terms Subtract xs s |
+  simplify_node terms Multiply xs s = simplify_arithmetic terms Multiply xs s |
+  simplify_node terms LessEqual xs s = simplify_comparison terms LessEqual xs s |
+  simplify_node terms Less xs s = simplify_comparison terms Less xs s |
+  simplify_node terms GreaterEqual xs s = simplify_comparison terms GreaterEqual xs s |
+  simplify_node terms Greater xs s = simplify_comparison terms Greater xs s |
+  simplify_node _ o xs s = Applied o (List.map Named xs) s
+
+/// Rewriting.
+section Rewriting
+
+/// Whether rewriting simplifies a node applying the operator `o` to the
+/// arguments `xs` at the sort `s`, and rewrites its arguments: a formula of
+/// a connective, an equation or a distinctness, at the numbers of
+/// arguments whose meaning the core fixes, a conditional of any sort, a
+/// bit-vector application, a read of an array, an arithmetic operation at a
+/// numeric sort, or a comparison.
+fun rewritable : operator → list ℕ → sort → bool where
+  rewritable Not [_] Boolean = True |
+  rewritable And _ Boolean = True |
+  rewritable Or _ Boolean = True |
+  rewritable Xor [_; _] Boolean = True |
+  rewritable Implies [_; _] Boolean = True |
+  rewritable Iff [_; _] Boolean = True |
+  rewritable Equal [_; _] Boolean = True |
+  rewritable Distinct _ Boolean = True |
+  rewritable IfThenElse [_; _; _] _ = True |
+  rewritable (Bits _) _ _ = True |
+  rewritable Select [_; _] _ = True |
+  rewritable Add _ s = numeric s |
+  rewritable Negate [_] s = numeric s |
+  rewritable Subtract (_ # _ # _) s = numeric s |
+  rewritable Multiply _ s = numeric s |
+  rewritable LessEqual [_; _] Boolean = True |
+  rewritable Less [_; _] Boolean = True |
+  rewritable GreaterEqual [_; _] Boolean = True |
+  rewritable Greater [_; _] Boolean = True |
+  rewritable _ _ _ = False
+
+/// Whether rewriting simplifies the node `k`.
+def rewritable_at : table → ℕ → bool where
+  rewritable_at terms k = rewritable (operator_of terms k) (arguments_of terms k) (sort_of terms k)
+
+/// The flag at an index of an array, false beyond it.
+def reached_at : Array.array bool → ℕ → bool where
+  reached_at a k = default False (Array.get a k)
+
+/// The natural at an index of an array, zero beyond it.
+def result_code : Array.array ℕ → ℕ → ℕ where
+  result_code a k = default Zero (Array.get a k)
+
+/// Whether a node of the operator `o` may be rebuilt over rewritten
+/// arguments: every operator but a numeral.
+fun rebuildable : operator → bool where
+  rebuildable (Numeral _) = False |
+  rebuildable _ = True
+
+/// The replacement at an index of an array, none beyond it.
+def replacement_at : Array.array (maybe (ℕ × ℕ)) → ℕ → maybe (ℕ × ℕ) where
+  replacement_at replacing k = default Nothing (Array.get replacing k)
+
+/// Whether the node `k` has no replacement.
+def unreplaced : Array.array (maybe (ℕ × ℕ)) → ℕ → bool where
+  unreplaced replacing k = (case replacement_at replacing k of Just _ ⇒ False | Nothing ⇒ True)
+
+/// The replacements `proposed` as an array over the nodes of the table: at
+/// the node `a` the replacement `(c, h)` of the first triple `(a, c, h)` of
+/// `proposed` with nodes `a` and `c` of the table, and none at the other
+/// nodes.
+def replacements : table → list (ℕ × ℕ × ℕ) → Array.array (maybe (ℕ × ℕ)) where
+  replacements terms proposed =
+    (let n = size terms in
+     foldl (λm (a, c, h). if a <? n && c <? n then Array.set m a (Just (c, h)) else m)
+       (Array.make n Nothing) (reverse proposed))
+
+/// The nodes that reach a replaced node: a replaced node, and a node with an
+/// argument that reaches one. Arguments precede their nodes, so one pass in
+/// table order marks them all.
+def substituted : table → Array.array (maybe (ℕ × ℕ)) → Array.array bool where
+  substituted terms replacing =
+    foldl
+      (λd k.
+         if notb (unreplaced replacing k) || anyb (reached_at d) (arguments_of terms k) then
+           Array.set d k True
+         else d)
+      (Array.make (size terms) False) [0 ..< size terms]
+
+/// The hypotheses of the replacements, marked over the nodes of the table.
+def replacing_hypotheses : table → Array.array (maybe (ℕ × ℕ)) → Array.array bool where
+  replacing_hypotheses terms replacing =
+    foldl
+      (λm k. case replacement_at replacing k of Just (_, h) ⇒ Array.set m h True | Nothing ⇒ m)
+      (Array.make (size terms) False) [0 ..< size terms]
+
+/// The nodes whose rewriting the rewriting of the node `k` needs, under the
+/// replacements `replacing`, with `dirty` marking the nodes that reach a
+/// replaced node: the replacement of a replaced node, the arguments of a
+/// node that rewriting simplifies or that reaches a replaced node, and none
+/// for another node, which rewriting keeps.
+def visit_sources : table → Array.array (maybe (ℕ × ℕ)) → Array.array bool → ℕ → list ℕ where
+  visit_sources terms replacing dirty k =
+    (case replacement_at replacing k of
+       Just (c, _) ⇒ [c]
+     | Nothing ⇒
+         (if rewritable_at terms k || reached_at dirty k then arguments_of terms k else []))
+
+/// The replaced nodes being expanded, `expanding`, innermost first, after
+/// leaving the node `k`: without `k` when it is the innermost.
+fun close_replacement : ℕ → list ℕ → list ℕ where
+  close_replacement k (j # rest) = (if j == k then rest else j # rest) |
+  close_replacement _ [] = []
+
+/// The broken replacements `broken`, with the innermost of the replaced
+/// nodes being expanded, `expanding`, added.
+fun break_innermost : list ℕ → Array.array bool → Array.array bool where
+  break_innermost (j # _) broken = Array.set broken j True |
+  break_innermost [] broken = broken
+
+/// The nodes that rewriting visits, taken from the stack, each after the
+/// nodes that its rewriting needs (`sources`), before `acc`, newest first,
+/// and the replacements `replacing` broken, added to `broken`. An item
+/// `(k, False)` enters the node `k` and `(k, True)` leaves it; `seen` and
+/// `left` mark the nodes entered and left, and `expanding` holds the
+/// replaced nodes entered and not yet left, innermost first. Meeting a node
+/// again that is entered and not yet left closes a cycle through the
+/// replacements, and the innermost replacement being expanded, which lies
+/// on it, is broken. At most `fuel` items are taken.
+fun visit_order :
+    Array.array (maybe (ℕ × ℕ)) → (ℕ → list ℕ) → list (ℕ × bool) →
+    Array.array bool × Array.array bool → list ℕ → Array.array bool → list ℕ → ℕ →
+    Array.array bool × list ℕ where
+  visit_order _ _ _ _ _ broken acc Zero = (broken, acc) |
+  visit_order _ _ [] _ _ broken acc (Suc _) = (broken, acc) |
+  visit_order replacing sources ((k, True) # stack) (seen, left) expanding broken acc (Suc fuel) =
+    visit_order replacing sources stack (seen, Array.set left k True)
+      (close_replacement k expanding) broken (k # acc) fuel |
+  visit_order replacing sources ((k, False) # stack) (seen, left) expanding broken acc (Suc fuel) =
+    (if reached_at seen k then
+       (let broken' = (if reached_at left k then broken else break_innermost expanding broken) in
+        visit_order replacing sources stack (seen, left) expanding broken' acc fuel)
+     else
+       (let entered = [(a, False) | a ← sources k] in
+        let expanding' = (if unreplaced replacing k then expanding else k # expanding) in
+        visit_order replacing sources (entered ++ (k, True) # stack) (Array.set seen k True, left)
+          expanding' broken acc fuel))
+
+/// The visit of rewriting the assertions `roots` under the replacements
+/// `replacing`: the nodes that it rewrites, each after the nodes that its
+/// rewriting needs, and the replacements that it applies, those of
+/// `replacing` that it does not break ([`visit_order`]). A broken
+/// replacement's node is kept: it is not rewritten, and nor is any
+/// occurrence of it.
+def visit :
+    table → Array.array (maybe (ℕ × ℕ)) → list ℕ → list ℕ × Array.array (maybe (ℕ × ℕ)) where
+  visit terms replacing roots =
+    (let n = size terms in
+     let dirty = substituted terms replacing in
+     let fuel = foldl (λc k. c + length (arguments_of terms k) + 2) (length roots + 1) [0 ..< n] in
+     let unvisited = (Array.make n False, Array.make n False) in
+     let entered = [(r, False) | r ← roots] in
+     let sources = visit_sources terms replacing dirty in
+     let (broken, order) =
+       visit_order replacing sources entered unvisited [] (Array.make n False) [] fuel in
+     let applied =
+       foldl (λm k. if reached_at broken k then Array.set m k Nothing else m) replacing [0 ..< n] in
+     (filter (λk. notb (reached_at broken k)) (reverse order), applied))
+
+/// The node that the node `k` is rewritten to, given the codes of the
+/// rewritten nodes: `k` itself when it has none.
+def result_at : Array.array ℕ → ℕ → ℕ where
+  result_at results k = default k (Code.decode (result_code results k))
+
+/// The rewrites `results` with the node `k` rewritten to the node `k'`,
+/// recorded when it is another node.
+def record : Array.array ℕ → ℕ → ℕ → Array.array ℕ where
+  record results k k' = (if k' == k then results else Array.set results k (Code.encode (Just k')))
+
+/// Rewrite the node `k` under the replacements `replacing`, with `dirty`
+/// marking the nodes that reach a replaced node: a replaced node becomes the
+/// node that its replacement is rewritten to, and a node that rewriting
+/// simplifies, or one other than a numeral that reaches a replaced node, is
+/// simplified over its rewritten arguments and the node of the result
+/// interned.
+fun rewrite_node :
+    Array.array (maybe (ℕ × ℕ)) → Array.array bool → table × Array.array ℕ → ℕ →
+    table × Array.array ℕ where
+  rewrite_node replacing dirty (terms, results) k =
+    (case replacement_at replacing k of
+       Just (c, _) ⇒ (terms, record results k (result_at results c))
+     | Nothing ⇒
+         (if rewritable_at terms k || (reached_at dirty k && rebuildable (operator_of terms k)) then
+            (let xs = List.map (result_at results) (arguments_of terms k) in
+             let simplified = simplify_node terms (operator_of terms k) xs (sort_of terms k) in
+             let (terms', k') = shape_node terms simplified in
+             (terms', record results k k'))
+          else (terms, results)))
+
+/// The table and the rewrites that rewriting the nodes `order` in turn
+/// under the replacements `replacing` gives.
+def rewrite_pass : table → Array.array (maybe (ℕ × ℕ)) → list ℕ → table × Array.array ℕ where
+  rewrite_pass terms replacing order =
+    foldl (rewrite_node replacing (substituted terms replacing))
+      (terms, Array.make (size terms) Zero) order
+
+/// Certificates.
+section Certificates
+
+/// The rule of the step of the node `k`: the substitution of its
+/// replacement by its hypothesis, or simplification.
+def step_rule : Array.array (maybe (ℕ × ℕ)) → ℕ → rule where
+  step_rule replacing k =
+    (case replacement_at replacing k of Just (c, h) ⇒ Substitute h c | Nothing ⇒ Simplify)
+
+/// The nodes whose steps precede the step of the node `k`: its replacement,
+/// or its arguments.
+def step_sources : table → Array.array (maybe (ℕ × ℕ)) → ℕ → list ℕ where
+  step_sources terms replacing k =
+    (case replacement_at replacing k of Just (c, _) ⇒ [c] | Nothing ⇒ arguments_of terms k)
+
+/// The steps of the rewritten nodes taken from the stack, each after the
+/// steps of its replacement or its arguments, before the steps `acc`,
+/// newest first. An item `(k, False)` enters the node `k` and `(k, True)`
+/// leaves it, and `seen` marks with `mark` the nodes entered; at most `fuel`
+/// items are taken.
+fun gather_steps :
+    table → Array.array (maybe (ℕ × ℕ)) → Array.array ℕ → ℕ → list (ℕ × bool) → Array.array ℕ →
+    list rewrite_step → ℕ → Array.array ℕ × list rewrite_step where
+  gather_steps _ _ _ _ _ seen acc Zero = (seen, acc) |
+  gather_steps _ _ _ _ [] seen acc (Suc _) = (seen, acc) |
+  gather_steps terms replacing results mark ((k, True) # stack) seen acc (Suc fuel) =
+    gather_steps terms replacing results mark stack seen
+      (Step k (result_at results k) (step_rule replacing k) # acc) fuel |
+  gather_steps terms replacing results mark ((k, False) # stack) seen acc (Suc fuel) =
+    (if result_at results k == k || default Zero (Array.get seen k) == mark then
+       gather_steps terms replacing results mark stack seen acc fuel
+     else
+       (let entered = [(a, False) | a ← step_sources terms replacing k] in
+        let seen' = Array.set seen k mark in
+        gather_steps terms replacing results mark (entered ++ (k, True) # stack) seen' acc fuel))
+
+/// The node that the assertion `r` is rewritten to: `r` itself when it is
+/// the hypothesis of a replacement (`protecting`), so it stays asserted.
+def root_result : Array.array bool → Array.array ℕ → ℕ → ℕ where
+  root_result protecting results r = (if reached_at protecting r then r else result_at results r)
+
+/// Add the lemma of the assertion `r`, numbered `mark`, when rewriting
+/// changed it: its equivalence clause with the steps below `r`.
+fun add_rewrite_lemma :
+    table → Array.array (maybe (ℕ × ℕ)) → Array.array bool → Array.array ℕ → ℕ →
+    Array.array ℕ × list (clause ℕ × rewrite_lemma) → ℕ × ℕ →
+    Array.array ℕ × list (clause ℕ × rewrite_lemma) where
+  add_rewrite_lemma terms replacing protecting results fuel (seen, lemmas) (mark, r) =
+    (let r' = root_result protecting results r in
+     if r' == r then (seen, lemmas)
+     else
+       (let (seen', steps) = gather_steps terms replacing results mark [(r, False)] seen [] fuel in
+        let ordered = reverse steps in
+        (seen', (equivalence_clause r r' ordered, Equivalent r r' ordered) # lemmas)))
+
+/// The result of rewriting assertions: the table extended with the nodes
+/// that rewriting builds, the rewritten assertions in order, and the lemmas
+/// of the assertions that changed, over nodes, with their certificates.
+structure rewriting = Rewritten
+  /// The table, extended with the nodes that rewriting builds.
+  rewritten_table : table,
+  /// The rewritten assertions, in order.
+  rewritten_roots : list ℕ,
+  /// The lemmas $\neg r \lor r'$ of the assertions `r` that changed, with
+  /// their certificates.
+  rewrite_lemmas : list (clause ℕ × rewrite_lemma)
+
+/// Rewrite the assertions `roots` of the table `terms` under the
+/// replacements `proposed`, each a triple `(a, c, h)` of nodes.
+def rewrite_under : table → list (ℕ × ℕ × ℕ) → list ℕ → rewriting where
+  rewrite_under terms proposed roots =
+    (let n = size terms in
+     let (order, replacing) = visit terms (replacements terms proposed) roots in
+     let (extended, results) = rewrite_pass terms replacing order in
+     let protecting = replacing_hypotheses terms replacing in
+     let fuel = foldl (λc k. c + length (arguments_of terms k) + 2) 1 [0 ..< n] in
+     let numbered = zip [1 ..< length roots + 1] roots in
+     let lemma = add_rewrite_lemma terms replacing protecting results fuel in
+     let (_, lemmas) = foldl lemma (Array.make n Zero, []) numbered in
+     Rewritten extended (List.map (root_result protecting results) roots) (reverse lemmas))
+
+/// Rewrite the assertions `roots` of the table `terms` without
+/// replacements.
+def rewrite_assertions : table → list ℕ → rewriting where
+  rewrite_assertions terms roots = rewrite_under terms [] roots
+
+/// Checking.
+section Checking
+
+/// The node that the steps taken, `done`, newest first, rewrite the node
+/// `a` to: `a` itself when no step rewrites it.
+def rewritten : list (ℕ × ℕ) → ℕ → ℕ where
+  rewritten done a = default a (lookup_by (λx y. x == y) a done)
+
+/// Whether a pair holds the nodes `a` and `c`, in either order.
+fun joins : ℕ → ℕ → ℕ × ℕ → bool where
+  joins a c (x, y) = ((x == a && y == c) || (x == c && y == a))
+
+/// Whether the hypothesis `h` equates the nodes `a` and `c`: it is an
+/// equation between them, in either order, or an equivalence between them
+/// when both are formulas.
+def equates : table → ℕ → ℕ → ℕ → bool where
+  equates terms h a c =
+    (case Congruence.equality_arguments terms h of
+       Just e ⇒ joins a c e
+     | Nothing ⇒
+         (applies_operator terms Iff h && boolean terms a && boolean terms c &&
+            (case Congruence.argument_pair (arguments_of terms h) of
+               Just e ⇒ joins a c e
+             | Nothing ⇒ False)))
+
+/// Whether the hypothesis `h` gives the formula `a` the truth value of the
+/// constant `c`: `h` is `a` and `c` is $\top$, or `h` negates `a` and `c`
+/// is $\bot$.
+def asserts_truth : table → ℕ → ℕ → ℕ → bool where
+  asserts_truth terms h a c =
+    (boolean terms a &&
+       ((h == a && truth_constant_of terms c == Just True) ||
+        (negand terms h == Just a && truth_constant_of terms c == Just False)))
+
+/// Whether the hypothesis `h` makes the node `a` equal to the node `c`: it
+/// equates them ([`equates`]), or gives `a` the truth value of the constant
+/// `c` ([`asserts_truth`]).
+def justifies : table → ℕ → ℕ → ℕ → bool where
+  justifies terms h a c = (equates terms h a c || asserts_truth terms h a c)
+
+/// The nodes that the steps rewrite, newest first, after `done`, when each
+/// step is valid. A simplification step is valid when its node lies in the table and
+/// simplifying it over its arguments as the earlier steps rewrite them
+/// gives a shape that its rewritten node has. A substitution step
+/// `Step a b (Substitute h c)` is valid when `a` lies in the table, `b` is
+/// the node that the earlier steps rewrite `c` to, and the hypothesis `h`
+/// makes `a` equal to `c` ([`justifies`]).
+fun valid_steps : table → list (ℕ × ℕ) → list rewrite_step → maybe (list (ℕ × ℕ)) where
+  valid_steps _ done [] = Just done |
+  valid_steps terms done (Step t t' Simplify # rest) =
+    (let xs = List.map (rewritten done) (arguments_of terms t) in
+     let simplified = simplify_node terms (operator_of terms t) xs (sort_of terms t) in
+     if t <? size terms && has_shape terms simplified t' then
+       valid_steps terms ((t, t') # done) rest
+     else Nothing) |
+  valid_steps terms done (Step a b (Substitute h c) # rest) =
+    (if a <? size terms && b == rewritten done c && justifies terms h a c then
+       valid_steps terms ((a, b) # done) rest
+     else Nothing) |
+  valid_steps _ _ (Step _ _ (Rewriter _ _) # _) = Nothing
+
+/// Whether the steps `steps` rewrite the node `r` of the table to the node
+/// `r'`: each step is valid, and the last step rewriting `r` gives `r'`, or no step rewrites
+/// `r` and `r'` is `r`. The equivalence `Equivalent r r' steps` then
+/// certifies the clause $\neg r \lor r'$, weakened by the negations of the
+/// hypotheses of the steps.
+def valid_equivalence : table → ℕ → ℕ → list rewrite_step → bool where
+  valid_equivalence terms r r' steps =
+    (case valid_steps terms [] steps of
+       Nothing ⇒ False
+     | Just done ⇒ rewritten done r == r')

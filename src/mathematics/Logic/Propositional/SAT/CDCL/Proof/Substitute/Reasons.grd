@@ -1,0 +1,407 @@
+/// Checking a clause rewritten by equivalent-literal substitution.
+///
+/// Once the rewritten clause has been falsified, a binary implication
+/// falsifies each replaced literal. Root units account for literals
+/// dropped because they already failed. The final hint then points to
+/// the original clause, every literal of which is false.
+theory Logic.Propositional.SAT.CDCL.Proof.Substitute.Reasons where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.List.Count as Count
+open import Data.List.Distinct
+open import Data.Map
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.Implication
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Proof.Propagation as Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Models
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Resolution
+open import Logic.Propositional.SAT.CDCL.Proof.Simplify
+open import Logic.Propositional.SAT.CDCL.Proof.Substitute.Implications
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+section Hints for one clause
+
+/// A literal needs a hint when it changes or already fails. Repeated
+/// targets need no further hint, since the checker falsifies them when
+/// it falsifies the rewritten clause.
+def needs_hint : (ℕ → ℕ) → Array.array truth → ℕ → bool where
+  needs_hint f vs l = notb (f l == l) || truth_at vs l == Fails
+
+/// Changing a literal uses its implication. An unchanged false literal
+/// uses the unit for its variable.
+def rewrite_hint : (ℕ → ℕ) → Array.array ℕ → Array.array ℕ → ℕ → ℕ where
+  rewrite_hint f us ids l =
+    if f l == l then default 0 (Array.get us (variable l)) else implication ids l - 1
+
+/// Each hinted literal has an explanation that works as soon as the
+/// rewritten clause is false. The other literals of the explanation,
+/// if any, occur in that clause.
+def explains_literal : clause_store → list ℕ → ℕ → ℕ → prop where
+  explains_literal store kept l i =
+    let x = negate_literal (read_literal l) in
+    ∃cs. lookup_clause store i = Just cs ∧ Count.count x cs = 1 ∧
+      ∀y. y ∈ cs ⇒ y ≠ x ⇒ y ∈ Proof.decode kept
+
+/// Independent explanations can be replayed in the order chosen by
+/// the rewriting pass.
+lemma explanations_chain:
+  assumes reasons: ∀l. l ∈ xs ⇒ explains_literal store kept l (h l)
+    shows justified_chain store (Proof.decode kept)
+      [(negate_literal (read_literal l), h l) | l ← xs]
+using reasons
+proof (induct xs)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons x ls)
+  have first: explains_literal store kept x (h x)
+      and rest: ∀l. l ∈ ls ⇒ explains_literal store kept l (h l)
+    using Cons.prems
+    by auto
+  show ?case
+    using first Cons.IH[OF rest]
+    by (auto simp: explains_literal.def justified_chain.simps)
+qed
+
+/// A stored implication explains the original literal once its
+/// representative appears in the rewritten clause.
+lemma explains_replacement:
+  assumes stored: stored_implications component ids a store
+      and replaced: target component ids l ≠ l
+      and kept: target component ids l ∈ ks
+    shows explains_literal store ks l (implication ids l - 1)
+proof -
+  let ?t = target component ids l
+  let ?x = negate_literal (read_literal l)
+  let ?cs = Proof.decode [complement l; ?t]
+  have apart: variable l ≠ variable ?t
+      and found: lookup_clause store (implication ids l - 1) = Just ?cs
+    using stored_target[OF stored replaced]
+    by auto
+  have different: ?x ≠ read_literal ?t
+  proof
+    assume same: ?x = read_literal ?t
+    have literal_index ?x = literal_index (read_literal ?t)
+      using same
+      by simp
+    then show ⊥
+      using apart
+      by (simp add: literal_index_read)
+  qed
+  have once: Count.count ?x ?cs = 1
+    using different
+    by (simp add: Proof.decode.def read_literal_complement)
+  have others: ∀y. y ∈ ?cs ⇒ y ≠ ?x ⇒ y ∈ Proof.decode ks
+    using kept
+    by (auto simp: Proof.decode.def read_literal_complement)
+  show ?thesis
+    using found once others
+    by (auto simp: explains_literal.def)
+qed
+
+/// Each old literal maps to a false literal or to a literal in the
+/// rewritten clause. Its surviving literals are open fixed points,
+/// and the clause contains no complementary pair.
+def rewritten_clause : solver τ γ → (ℕ → ℕ) → list ℕ → list ℕ → prop where
+  rewritten_clause s f ls ks =
+    (∀l. l ∈ ls ⇒ Trail.value s (f l) = Fails ∨ f l ∈ ks) ∧
+    ∀k. k ∈ ks ⇒ f k = k ∧ Trail.value s k = Unassigned ∧ complement k ∉ ks
+
+/// The explanation for an unchanged false literal is its root unit.
+lemma explains_false:
+  assumes logged: lookup_clause store i = Just [negate_literal (read_literal l)]
+    shows explains_literal store ks l i
+using logged
+by (auto simp: explains_literal.def)
+
+/// Every hint that precedes the old clause supplies one missing
+/// literal, either through a binary implication or a unit.
+lemma hinted_explanation:
+  assumes stored: stored_implications component ids a store
+      and units: ∀l. Trail.value s l = Fails ⇒
+        lookup_clause store (unit_of s (variable l)) = Just [negate_literal (read_literal l)]
+      and open_target: ∀l. l ∈ ls ⇒ target component ids l ≠ l ⇒
+        Trail.value s (target component ids l) = Unassigned
+      and result: rewritten_clause s (target component ids) ls ks
+      and hinted: l ∈ filter (needs_hint (target component ids) (values s)) ls
+    shows explains_literal store ks l (rewrite_hint (target component ids) (units s) ids l)
+proof (cases target component ids l = l)
+  case True
+  have failed: Trail.value s l = Fails
+    using hinted True
+    by (simp add: needs_hint.def Trail.value.def truth_at.def)
+  have logged: lookup_clause store (unit_of s (variable l)) = Just [negate_literal (read_literal l)]
+    using units failed
+    by simp
+  show ?thesis
+    using explains_false[OF logged, where ks = ks] True
+    by (simp add: rewrite_hint.def unit_of.def)
+next
+  case False
+  have listed: l ∈ ls
+    using hinted
+    by simp
+  have unset: Trail.value s (target component ids l) = Unassigned
+    using open_target listed False
+    by blast
+  have kept: target component ids l ∈ ks
+    using result listed unset
+    by (auto simp: rewritten_clause.def)
+  show ?thesis
+    using explains_replacement[OF stored False kept] False
+    by (simp add: rewrite_hint.def)
+qed
+
+/// If the two signs of a variable occurred in the original clause,
+/// their targets would either form a complementary pair in the new
+/// clause or include a true literal. Neither can happen here.
+lemma rewritten_apart:
+  assumes agree: values_agree s
+      and signed: signed_projection (variables s) f
+      and codes: ∀l < variables s + variables s. f l < variables s + variables s
+      and result: rewritten_clause s f ls ks
+      and code: l < variables s + variables s
+      and present: l ∈ ls
+    shows complement l ∉ ls
+proof
+  assume other: complement l ∈ ls
+  have first: Trail.value s (f l) = Fails ∨ f l ∈ ks
+      and second: Trail.value s (f (complement l)) = Fails ∨ f (complement l) ∈ ks
+      and clear: ∀k. k ∈ ks ⇒ Trail.value s k = Unassigned ∧ complement k ∉ ks
+    using result present other
+    by (auto simp: rewritten_clause.def)
+  have inside: f l < variables s + variables s
+    using code codes
+    by simp
+  have dual: f (complement l) = complement (f l)
+    by (rule projection_complement[OF signed code])
+  have opposite: Trail.value s (f (complement l)) = opposite (Trail.value s (f l))
+    using dual value_complement[OF agree inside]
+    by simp
+  show ⊥
+    using first second clear[of (f l)] clear[of (f (complement l))] dual opposite
+    by (cases (Trail.value s (f l)); auto)
+qed
+
+/// A hinted literal is on a different variable from each surviving
+/// target. Both signs of a target are fixed and unassigned.
+lemma hinted_apart:
+  assumes agree: values_agree s
+      and signed: signed_projection (variables s) f
+      and result: rewritten_clause s f ls ks
+      and hinted: l ∈ filter (needs_hint f (values s)) ls
+      and kept: k ∈ ks
+      and code: k < variables s + variables s
+    shows variable k ≠ variable l
+proof
+  assume same: variable k = variable l
+  have fixed: f k = k
+      and unset: Trail.value s k = Unassigned
+    using result kept
+    by (auto simp: rewritten_clause.def)
+  have fixed_other: f (complement k) = complement k
+    using projection_complement[OF signed code] fixed
+    by simp
+  have unset_other: Trail.value s (complement k) = Unassigned
+    using value_complement[OF agree code] unset
+    by simp
+  have sign: l = k ∨ l = complement k
+    using same_variable_code[of l k] same
+    by simp
+  have unneeded: needs_hint f (values s) k = False
+      and unneeded_other: needs_hint f (values s) (complement k) = False
+    using fixed unset fixed_other unset_other
+    by (simp add: needs_hint.def Trail.value.def truth_at.def)
+  show ⊥
+    using hinted sign unneeded unneeded_other
+    by auto
+qed
+
+/// Falsifying the new clause and following the hints falsifies each
+/// literal of the original clause.
+lemma rewritten_closed:
+  assumes result: rewritten_clause s f ls ks
+      and members: ∀x. x ∈ cs ⇔ x ∈ Proof.decode ls
+    shows ∀x. x ∈ cs ⇒ x ∈ Proof.decode ks ∨ negate_literal x ∈
+      [fst p | p ← [(negate_literal (read_literal l), h l) |
+        l ← filter (needs_hint f (values s)) ls]]
+proof -
+  let ?xs = filter (needs_hint f (values s)) ls
+  have covered: m ∈ ks ∨ m ∈ ?xs if present: m ∈ ls for m
+  proof (cases needs_hint f (values s) m)
+    case True
+    show ?thesis
+      using present True
+      by simp
+  next
+    case False
+    have unchanged: f m = m
+        and possible: Trail.value s m ≠ Fails
+      using False
+      by (cases (f m == m); cases (truth_at (values s) m == Fails);
+        auto simp: needs_hint.def Trail.value.def truth_at.def)
+    show ?thesis
+      using result present unchanged possible
+      by (auto simp: rewritten_clause.def)
+  qed
+  let ?chain = [(negate_literal (read_literal l), h l) | l ← ?xs]
+  have closed: x ∈ Proof.decode ks ∨ negate_literal x ∈ [fst p | p ← ?chain]
+      if listed: x ∈ cs for x
+  proof -
+    obtain l where present: l ∈ ls
+               and read: x = read_literal l
+      using members listed
+      by (auto simp: Proof.decode.def)
+    show ?thesis
+      using covered[OF present] read
+      by (auto simp: Proof.decode.def)
+  qed
+  show ?thesis
+    using closed
+    by blast
+qed
+
+/// The distinct original literals also have distinct variables.
+/// A complementary pair would have caused deletion instead of
+/// the derivation of a new clause.
+lemma hint_variables:
+  assumes agree: values_agree s
+      and signed: signed_projection (variables s) f
+      and codes: ∀l < variables s + variables s. f l < variables s + variables s
+      and result: rewritten_clause s f ls ks
+      and unique: distinct ls
+      and bounded: ∀l. l ∈ ls ⇒ l < variables s + variables s
+    shows distinct [variable l | l ← filter (needs_hint f (values s)) ls]
+proof -
+  let ?xs = filter (needs_hint f (values s)) ls
+  have injective: l = m if left: l ∈ ?xs
+                       and right: m ∈ ?xs
+                       and same: variable l = variable m for l m
+  proof -
+    have code: m < variables s + variables s
+        and listed: m ∈ ls
+      using bounded right
+      by auto
+    show ?thesis
+      using same_variable_code[OF same] left rewritten_apart[OF agree signed codes result code listed]
+      by auto
+  qed
+  show ?thesis
+    using distinct_map[of ?xs variable] unique injective
+    by auto
+qed
+
+/// The checker can assign all the retained literals false.
+lemma rewritten_falsified:
+  assumes result: rewritten_clause s f ls ks
+      and bounded: ∀k. k ∈ ks ⇒ variable k < n
+    shows status (Propagation.value (falsify (Array.make n Nothing) (Proof.decode ks)))
+      (Proof.decode ks) = Falsified
+proof -
+  have consistent: ∀l. l ∈ ks ⇒ complement l ∉ ks
+    using result
+    by (auto simp: rewritten_clause.def)
+  have small: ∀l. l ∈ Proof.decode ks ⇒ literal_index l < n
+    using bounded
+    by (auto simp: Proof.decode.def literal_index_read)
+  have unset: literal_value ∅ x ≠ Just True for x
+    by (cases x) auto
+  show ?thesis
+    by (rule falsify_consistent; simp add: decode_consistent[OF consistent] small unset)
+qed
+
+/// The recorded implications and root units justify the new clause
+/// by reverse unit propagation. The final identifier cites the old
+/// clause, whose literal order need not agree with the arena's.
+theorem rewritten_rup:
+  assumes agree: values_agree s
+      and signed: signed_projection (variables s) (target component ids)
+      and codes: ∀l < variables s + variables s. target component ids l < variables s + variables s
+      and open_target: ∀l. l ∈ ls ⇒ target component ids l ≠ l ⇒
+        Trail.value s (target component ids l) = Unassigned
+      and stored: stored_implications component ids a store
+      and explained_units: ∀l. Trail.value s l = Fails ⇒
+        lookup_clause store (unit_of s (variable l)) = Just [negate_literal (read_literal l)]
+      and found: lookup_clause store i = Just cs
+      and members: ∀x. x ∈ cs ⇔ x ∈ Proof.decode ls
+      and unique: distinct ls
+      and original: ∀l. l ∈ ls ⇒ l < variables s + variables s
+      and remaining: ∀k. k ∈ ks ⇒ k < variables s + variables s
+      and bound: variables s ≤ n
+      and result: rewritten_clause s (target component ids) ls ks
+    shows rup store (Array.make n Nothing) (Proof.decode ks)
+      (reverse [rewrite_hint (target component ids) (units s) ids l |
+        l ← filter (needs_hint (target component ids) (values s)) ls] ++ [i]) =
+      (True, Array.make n Nothing)
+proof -
+  let ?f = target component ids
+  let ?h = rewrite_hint ?f (units s) ids
+  let ?xs = filter (needs_hint ?f (values s)) ls
+  let ?chain = [(negate_literal (read_literal l), ?h l) | l ← ?xs]
+  let ?assignment = falsify (Array.make n Nothing) (Proof.decode ks)
+  have below: variable l < n if code: l < variables s + variables s for l
+    using code_below[OF code] bound
+    by omega
+  have small: ∀k. k ∈ ks ⇒ variable k < n
+    using below remaining
+    by blast
+  have falsified: status (Propagation.value ?assignment) (Proof.decode ks) = Falsified
+    by (rule rewritten_falsified[OF result small])
+  have explained: ∀l. l ∈ ?xs ⇒ explains_literal store ks l (?h l)
+    by (auto intro: hinted_explanation[OF stored explained_units open_target result])
+  have justified: justified_chain store (Proof.decode ks) ?chain
+    by (rule explanations_chain[OF explained])
+  have distinct_chain: distinct [literal_index (fst p) | p ← ?chain]
+    using hint_variables[OF agree signed codes result unique original]
+    by (simp add: unit_chain_indices)
+  have bounded: ∀p. p ∈ ?chain ⇒ literal_index (fst p) < Array.length ?assignment
+    using below original literal_index_read
+    by auto
+  have separate: variable k ≠ variable l if hinted: l ∈ ?xs
+                                        and kept: k ∈ ks for k l
+  proof -
+    have code: k < variables s + variables s
+      using remaining kept
+      by simp
+    show ?thesis
+      by (rule hinted_apart[OF agree signed result hinted kept code])
+  qed
+  have apart: ∀p. p ∈ ?chain ⇒ literal_index (fst p) ∉ [literal_index x | x ← Proof.decode ks]
+    using separate
+    by (auto simp: Proof.decode.def literal_index_read)
+  have closed: ∀x. x ∈ cs ⇒ x ∈ Proof.decode ks ∨ negate_literal x ∈ [fst p | p ← ?chain]
+    by (rule rewritten_closed[OF result members])
+  have rup store (Array.make (Array.length ?assignment) Nothing) (Proof.decode ks)
+      (reverse [snd p | p ← ?chain] ++ [i]) =
+      (True, Array.make (Array.length ?assignment) Nothing)
+    by (rule justified_chain_rup[OF falsified justified distinct_chain bounded apart found closed])
+  then show ?thesis
+    by (simp add: unit_chain_hints)
+qed

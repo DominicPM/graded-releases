@@ -1,0 +1,861 @@
+/// The checker of SMT refutation certificates over term tables: the certify
+/// half of an engine that solves by searching and then certifying.
+///
+/// A [problem][`problem`] is a term table, its assertions, which are
+/// distinct Boolean nodes of the table, the quantified facts it cites and the
+/// signature of its datatype sorts. An assertion beyond the table is refused,
+/// since the certificate's nodes would otherwise be free to define it, and so
+/// is a table whose node vector is not well formed. The input clauses of a
+/// [flat refutation][`type@Logic.SMT.Certificate.Basic.certificate`] are the
+/// units of the assertions. The variable `i` below their number is the atom
+/// of the `i`-th assertion. Each further variable is the atom of the node
+/// that the certificate lists for it, or a wire.
+///
+/// The certificate's nodes [extend][`extend`] the table in order. The
+/// extension is [admissible][`admissible`] when the table stays acyclic and
+/// every new node is a core definition ([`core_defined`]), that is a
+/// Boolean connective at its arity, a conditional or a proxy, a node that a
+/// theory admits, or a chosen node ([`chosen_node`]). A chosen node is a
+/// [fresh constant][`fresh_node`] that takes a value of its sort: a
+/// witness that one lemma's leaf introduces ([`leaf_witnesses`]), or a
+/// constant that no leaf introduces, whose sort an earlier node has
+/// ([`inhabited_below`]). Each witness is introduced once. Each `Lemma` step
+/// of the LRAT proof is [renamed][`node_literal`] to a clause over nodes and
+/// validated by the theory that owns its leaf: a leaf with witnesses by the
+/// theory's witness validator, whose lemma holds for a suitable value of its
+/// witnesses, and any other leaf by its ordinary validator, whose lemma
+/// holds in every model. A clause naming a wire is refused, except that a
+/// bit-blasting leaf is validated on its clause over variables, wires
+/// included, against the certificate's telescope, which is checked once
+/// ([`theory@Logic.SMT.BitVector.Theory.Blast.Check`]). The proof must then
+/// refute the input clauses ([`theory@Logic.Propositional.CNF.Proof.LRAT`]).
+///
+/// A symmetric certificate breaks a symmetry of a problem that cites no
+/// facts. Its nodes must extend the table by core definitions alone, its
+/// breaking steps must be valid for the problem's assertions
+/// ([`Logic.SMT.Symmetry.Check.breaking_valid`]), and its inner certificate
+/// must refute the problem with the breaking clauses asserted over the
+/// extended table ([`symmetric_checks`], [`symmetric_problem`]).
+///
+/// A split certificate splits on the constructor of a node `k` of a
+/// datatype sort, with one branch for each constructor `c` of the datatype,
+/// in order. A branch names fresh constants for the fields of `c` and
+/// extends the table by them, their construction by `c` and the equation of
+/// `k` with the construction ([`branch_nodes`]). The extension must stay
+/// acyclic, the construction must apply `c` to nodes of its field sorts and
+/// each field must be a fresh constant ([`branch_checks`]). The branch's
+/// certificate must then refute the problem with the equation asserted over
+/// the extended table ([`branch_problem`]).
+///
+/// [`check_with`] takes the ordinary and witness validators of leaves and
+/// the theories' test of new nodes as parameters, so its soundness is one
+/// theorem for every triple. [`check`] uses the theory dispatchers
+/// [`validate`], [`validate_witness`] and [`defined`]. Today these accept
+/// congruence, Farkas, integer branch-tree, degree-two product, array,
+/// datatype, bit-vector equation, string, quantifier-instance and
+/// preprocessing leaves, the extensionality, expansion, instance and Skolem
+/// leaves with their witnesses, the arithmetic, array, bit-vector, datatype
+/// and string nodes, and the uninterpreted applications that a node of the
+/// problem's table backs ([`function_defined`]); [`validate_lemma`] validates the
+/// bit-blasting leaves itself, against the certificate's telescope. Owners
+/// add their validators as they land.
+/// Everything here is executable and holds at grade $I$.
+theory Logic.SMT.Certificate.Check where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division
+import Arithmetic.Natural.Modulus
+import Arithmetic.Natural.Subtraction
+import Arithmetic.Rational.Basic as Rational
+import Arithmetic.Rational.Order
+import Data.Array.Basic
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural
+import Data.Hash.Basic
+import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+import Data.Product.Equality
+import Data.Tree.Basic as Tree
+import Data.Tree.Search.AVL as AVL
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Congruence.Basic
+import Logic.Congruence.Proof as Proof
+open import Logic.Propositional.CNF.Basic
+import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.LRAT as LRAT
+import Logic.Propositional.CNF.Proof.Propagation
+import Logic.Propositional.CNF.Proof.RUP
+open import Logic.SMT.Arrays.Theory.Certificate
+open import Logic.SMT.Arrays.Theory.Check
+import Logic.SMT.BitVector.Theory.Blast.Certificate as Blast
+import Logic.SMT.BitVector.Theory.Blast.Check as Blasting
+import Logic.SMT.BitVector.Theory.Rewrite.Table as Words
+import Logic.SMT.Certificate.Basic
+open import Logic.SMT.Datatypes.Certificate
+open import Logic.SMT.Datatypes.Check
+import Logic.SMT.Datatypes.Signature as Datatypes
+import Logic.SMT.Integer.Validation as Integers
+import Logic.SMT.Linear.Check as Farkas
+import Logic.SMT.Linear.Terms as Linear
+import Logic.SMT.Nonlinear.Check as Products
+import Logic.SMT.Preprocess.Certificate as Rewrites
+import Logic.SMT.Preprocess.Check as Preprocess
+import Logic.SMT.Preprocess.Tseitin
+import Logic.SMT.Quantifiers.Certificate as Instances
+import Logic.SMT.Quantifiers.Fact as Facts
+import Logic.SMT.Strings.Theory.Check as Strings
+import Logic.SMT.Strings.Theory.Nodes
+import Logic.SMT.Strings.Theory.Operator
+import Logic.SMT.Strings.Theory.Schema
+import Logic.SMT.Symmetry.Certificate as Symmetry
+open import Logic.SMT.Symmetry.Check
+import Logic.SMT.Terms.Clauses
+open import Logic.SMT.Terms.Congruence
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Problems.
+section Problems
+
+/// A problem as the engine receives it.
+structure problem = Problem
+  /// The term table.
+  terms : table,
+  /// The asserted Boolean nodes, distinct.
+  assertions : list ℕ,
+  /// The cited quantified facts, the fact numbered `k` at position `k`.
+  facts : list Facts.fact,
+  /// The signature of the datatype sorts.
+  datatypes : Datatypes.signature
+
+/// Whether the matrix of every cited fact is a node of the problem's table,
+/// so that the meaning of a fact reads only nodes that the problem asserts
+/// over.
+def facts_inside : problem → bool where
+  facts_inside p = allb (λq. Facts.matrix q <? size (terms p)) (facts p)
+
+/// Extending the table by the nodes of a refutation.
+section Extensions
+
+/// The hash index with each of the nodes `ns` recorded at its position, the
+/// first at `k`, unless it is a numeral or the index records an equal node.
+fun record_nodes : HashMap.hash_map node ℕ → ℕ → list node → HashMap.hash_map node ℕ where
+  record_nodes index k [] = index |
+  record_nodes index k (n # ns) =
+    record_nodes
+      (case operator n of
+         Numeral _ ⇒ index
+       | _ ⇒ let (_, recorded) = HashMap.find_or_insert index n k in recorded)
+      (Suc k) ns
+
+/// The ordered map of numerals with each numeral among the nodes `ns`
+/// recorded at its position, the first at `k`, when its sort is a wanted
+/// one and the map has no entry for its value.
+fun record_numerals :
+    (sort → bool) → AVL.avl_tree Rational.rat ℕ → ℕ → list node → AVL.avl_tree Rational.rat ℕ where
+  record_numerals wanted numerals k [] = numerals |
+  record_numerals wanted numerals k (n # ns) =
+    record_numerals wanted
+      (case operator n of
+         Numeral q ⇒
+           (if wanted (sort n) then
+              case AVL.lookup q numerals of Nothing ⇒ AVL.update q k numerals | Just _ ⇒ numerals
+            else numerals)
+       | _ ⇒ numerals)
+      (Suc k) ns
+
+/// The table with the given nodes added after its own, in order. The nodes
+/// are pushed rather than interned, so that each lands at the position the
+/// certificate gives it, and a node equal to an earlier one is harmless.
+/// Each is recorded in the indices, as [`intern`] would record it, unless
+/// they record an equal node already, so that a lookup checked against the
+/// nodes (`Logic.SMT.Terms.Table.checked_lookup`) finds the nodes the
+/// engine interned during its search, such as the equations that the axioms
+/// of conditional terms cite.
+fun extend : table → list node → table where
+  extend (Table nodes index integers reals inhabitants constants) ns =
+    let k = Vector.size nodes in
+    Table (Vector.push_list nodes ns) (record_nodes index k ns)
+      (record_numerals (· == Integer) integers k ns)
+      (record_numerals (λs. notb (s == Integer)) reals k ns) inhabitants constants
+
+/// Whether the arguments of every node of a table precede it.
+def acyclic_nodes : table → bool where
+  acyclic_nodes t = allb (λk. allb (· <? k) (arguments_of t k)) [0 ..< size t]
+
+/// Whether an operator is a Boolean core operator at its arity:
+/// - truth and falsity, with no arguments;
+/// - negation, with one argument;
+/// - conjunction and disjunction, with any number;
+/// - exclusive or, implication, equivalence and equality, with two;
+/// - distinctness, with any number.
+def boolean_core : operator → list ℕ → bool where
+  boolean_core o xs =
+    let n = length xs in
+    (o == Truth || o == Falsity) && n == 0 || o == Not && n == 1 || o == And || o == Or ||
+      (o == Xor || o == Implies || o == Iff || o == Equal) && n == 2 || o == Distinct
+
+/// The sorts of the second and third arguments of a node with exactly
+/// three arguments.
+fun branch_sorts : table → list ℕ → maybe (sort × sort) where
+  branch_sorts t [_; a; b] = Just (sort_of t a, sort_of t b) |
+  branch_sorts t _ = Nothing
+
+/// The sort of the argument of a node with exactly one argument.
+fun single_sort : table → list ℕ → maybe sort where
+  single_sort t [a] = Just (sort_of t a) |
+  single_sort t _ = Nothing
+
+/// Whether a node is a core definition: a Boolean core operator at its
+/// arity with the Boolean sort, a conditional between two terms of its
+/// sort, or a proxy for a term of its sort. Clausification and purification
+/// add exactly these names.
+def core_defined : table → ℕ → bool where
+  core_defined t k =
+    let o = operator_of t k in
+    let xs = arguments_of t k in
+    let s = sort_of t k in
+    s == Boolean && boolean_core o xs || o == IfThenElse && branch_sorts t xs == Just (s, s) ||
+      o == Proxy && single_sort t xs == Just s
+
+/// Whether a table extends another admissibly: it stays acyclic, and every
+/// node beyond the other's is a core definition, a node that the given
+/// theory test admits, or a position that the given test of chosen nodes
+/// admits.
+def admissible : (table → ℕ → bool) → (ℕ → bool) → table → table → bool where
+  admissible defined chosen t t' =
+    acyclic_nodes t' &&
+      allb (λk. core_defined t' k || defined t' k || chosen k) [size t ..< size t']
+
+/// Witnesses and other chosen nodes.
+section Witnesses
+
+/// Whether the node `k` of the table is a fresh constant: a constant without
+/// arguments whose constant no other node of the table uses. It may then
+/// take any value of its sort without changing the value of a node that
+/// does not depend on it.
+def fresh_node : table → ℕ → bool where
+  fresh_node t k =
+    k <? size t &&
+      (case operator_of t k of
+         Constant c ⇒
+           arguments_of t k == [] &&
+             allb (λj. j == k || notb (operator_of t j == Constant c)) [0 ..< size t]
+       | _ ⇒ False)
+
+/// Whether a node below the node `k` of the table has its sort, so that the
+/// sort of `k` has a value.
+def inhabited_below : table → ℕ → bool where
+  inhabited_below t k = anyb (λj. sort_of t j == sort_of t k) [0 ..< k]
+
+/// The witnesses that a leaf introduces: the index of an extensionality
+/// leaf, the fields of an expansion, the witnesses of an instance and those
+/// of a Skolem leaf. No other leaf introduces any.
+def leaf_witnesses : Basic.leaf → list ℕ where
+  leaf_witnesses l =
+    (case l of
+       Basic.Array a ⇒ Arrays.Theory.Certificate.witnesses a
+     | Basic.Datatype d ⇒ SMT.Datatypes.Certificate.witnesses d
+     | Basic.Instance k ts ws ⇒ ws
+     | Basic.Skolem k ws ⇒ ws
+     | _ ⇒ [])
+
+/// The witnesses that the lemma steps of a proof introduce, in step order.
+fun proof_witnesses : list (step Basic.leaf) → list ℕ where
+  proof_witnesses [] = [] |
+  proof_witnesses (s # steps) =
+    (case s of Lemma _ _ l ⇒ leaf_witnesses l | _ ⇒ []) ++ proof_witnesses steps
+
+/// Whether the validator accepts every lemma step of a proof whose leaf
+/// introduces witnesses. The refutation check stops at the first empty
+/// clause, so a later lemma step is otherwise never validated, and its
+/// witnesses would be chosen without a leaf that gives them values.
+def witness_steps_validated : (clause ℕ → Basic.leaf → bool) →
+    list (step Basic.leaf) → bool where
+  witness_steps_validated validate proof =
+    allb (λs. case s of Lemma _ c l ⇒ leaf_witnesses l == [] || validate c l | _ ⇒ True) proof
+
+/// Whether the node `k` of the table is chosen, given the witnesses `ws` of
+/// a proof: a fresh constant that is one of the witnesses, or that is none
+/// of them and has the sort of an earlier node. A witness takes the value
+/// its leaf chooses, and any other chosen node the value of that earlier
+/// node.
+def chosen_node : table → list ℕ → ℕ → bool where
+  chosen_node t ws k = fresh_node t k && (contains k ws || inhabited_below t k)
+
+/// Clauses over variables and over nodes.
+section Variables
+
+/// The node of each variable of a flat refutation: first the atoms of the
+/// assertions, then the atoms or wires that the certificate lists.
+def variables : list ℕ → list (maybe ℕ) → Vector.vector (maybe ℕ) where
+  variables assertions atoms = Vector.of_list ([Just a | a ← assertions] ++ atoms)
+
+/// The literal over nodes of a literal over variables, unless its variable
+/// is a wire or has no number.
+fun node_literal : Vector.vector (maybe ℕ) → literal ℕ → maybe (literal ℕ) where
+  node_literal vs (Positive i) = Maybe.map Positive (join (Vector.get vs i)) |
+  node_literal vs (Negative i) = Maybe.map Negative (join (Vector.get vs i))
+
+/// Validate the leaf of a lemma over variables. A bit-blasting leaf is
+/// validated on the clause over variables against the checked telescope of
+/// the certificate ([`Logic.SMT.BitVector.Theory.Blast.Check.blast_valid`]),
+/// and refused when the telescope does not check. Any other leaf is
+/// validated on its clause over nodes, and a clause naming a wire is
+/// refused.
+def validate_lemma : (clause ℕ → Basic.leaf → bool) → Vector.vector (maybe ℕ) →
+    maybe Blasting.checked → clause ℕ → Basic.leaf → bool where
+  validate_lemma validate vs blasted c l =
+    (case l of
+       Basic.Blast b ⇒
+         (case blasted of Just k ⇒ Blasting.blast_valid k c b | Nothing ⇒ False)
+     | _ ⇒ (case traverse (node_literal vs) c of Nothing ⇒ False | Just c' ⇒ validate c' l))
+
+/// Symmetry breaking.
+section Symmetry breaking
+
+/// Whether the symmetry-breaking part of a symmetric certificate checks for
+/// the problem `p`, with the nodes `added` and the breaking steps `ss`: the
+/// table's node vector is well formed, the problem cites no facts, its
+/// assertions are nodes of the table, the nodes `added` extend the table
+/// admissibly by core definitions alone, the clause of every step is a node
+/// of the extension, and the steps are valid for the assertions
+/// ([`Logic.SMT.Symmetry.Check.breaking_valid`]). Cited facts are refused,
+/// since their matrices may mention the exchanged constants.
+def symmetric_checks : problem → list node → list Symmetry.breaking → bool where
+  symmetric_checks p added ss =
+    let t = terms p in
+    let t' = extend t added in
+    Vector.size (nodes t) ≤? Vector.capacity (nodes t) && length (facts p) == Zero &&
+      allb (· <? size t) (assertions p) && allb (λs. Symmetry.clause s <? size t') ss &&
+      admissible (λ_ _. False) (λ_. False) t t' && breaking_valid t t' (assertions p) ss
+
+/// The problem that the inner certificate of a symmetric certificate
+/// refutes: the table extended by the nodes `added`, with the clause of
+/// every breaking step of `ss` asserted after the problem's assertions.
+def symmetric_problem : problem → list node → list Symmetry.breaking → problem where
+  symmetric_problem p added ss =
+    Problem (extend (terms p) added) (assertions p ++ List.map Symmetry.clause ss) (facts p)
+      (datatypes p)
+
+/// The branches of constructor splits: their nodes, their problems and
+/// their checks.
+section Constructor splits
+
+/// The number of a datatype sort in the problem's datatype signature, and
+/// zero for any other sort, so that a sort `r` is a datatype sort exactly
+/// when `r == Datatype (datatype_number r)`.
+fun datatype_number : sort → ℕ where
+  datatype_number (Datatype d) = d |
+  datatype_number _ = Zero
+
+/// The number of branches of a constructor split.
+fun branch_count : Basic.branches ν → ℕ where
+  branch_count Basic.Covered = Zero |
+  branch_count (Basic.Branch _ _ rest) = Suc (branch_count rest)
+
+/// The nodes of fresh constants numbered `ms` for the fields of the
+/// constructor `c` from position `i`, each at the sort that the signature
+/// gives its field. A constant beyond the constructor's fields has the
+/// Boolean sort, and the construction of the branch then fails the
+/// checker's typing of its fields.
+fun field_constants : Datatypes.signature → ℕ → ℕ → list ℕ → list node where
+  field_constants s c i [] = [] |
+  field_constants s c i (m # ms) =
+    Node (Constant m) [] (default Boolean (Datatypes.field_sort_at s c i)) #
+      field_constants s c (Suc i) ms
+
+/// The nodes that the branch of a split of the node `k` of the table `t`, of
+/// the datatype `d`, adds for the constructor `c`, with the constants
+/// numbered `ms` for its fields: the field constants, after the table's
+/// nodes, then their construction by `c`, and then the equation of `k` with
+/// the construction.
+def branch_nodes : Datatypes.signature → table → ℕ → ℕ → ℕ → list ℕ → list node where
+  branch_nodes s t k d c ms =
+    let e = size t + length ms in
+    field_constants s c Zero ms ++
+      [Node (Constructor c) [size t ..< e] (Datatype d); Node Equal [k; e] Boolean]
+
+/// The problem that the certificate of a branch refutes: the table extended
+/// by the branch's nodes ([`branch_nodes`]), with their equation asserted
+/// after the problem's assertions.
+def branch_problem : problem → ℕ → ℕ → ℕ → list ℕ → problem where
+  branch_problem p k d c ms =
+    let t = terms p in
+    Problem (extend t (branch_nodes (datatypes p) t k d c ms))
+      (assertions p ++ [Suc (size t + length ms)]) (facts p) (datatypes p)
+
+/// Whether the nodes of a branch extend the problem's table soundly: the
+/// extension is acyclic, its construction applies the constructor `c` of
+/// the datatype of its sort to nodes of the field sorts
+/// ([`constructor_of`]), and each field is a fresh constant of the
+/// extension.
+def branch_checks : problem → ℕ → ℕ → ℕ → list ℕ → bool where
+  branch_checks p k d c ms =
+    let t = terms p in
+    let t' = extend t (branch_nodes (datatypes p) t k d c ms) in
+    let e = size t + length ms in
+    acyclic_nodes t' && constructor_of (datatypes p) t' e == Just c &&
+      allb (fresh_node t') [size t ..< e]
+
+/// Checking certificates.
+section Checking
+
+/// Check a refutation certificate of a problem. The parameters are the
+/// ordinary and witness validators of theory leaves over a problem and an
+/// extension of its table, and a theory test of new nodes. The table's node
+/// vector must be well formed, its size at most its capacity, so that
+/// extending it keeps every old node in place. A flat refutation must assert
+/// only nodes of the table, cite only facts whose matrices are nodes of the
+/// table ([`facts_inside`]), introduce each witness once, as a fresh
+/// constant among its nodes, validate every lemma that introduces
+/// witnesses, extend the table admissibly by its nodes and refute the units
+/// of the assertions. Each lemma is validated over the extended table, by
+/// the witness validator when its leaf introduces witnesses and by the
+/// ordinary one otherwise, except that a bit-blasting leaf is validated
+/// against the certificate's telescope, checked once over the extended
+/// table. A split must have a well-formed table, assert only its nodes and
+/// cite only facts whose matrices are its nodes, split a node of a datatype
+/// sort ([`datatype_number`]) and have one branch for each constructor of
+/// the datatype ([`branch_count`]). [`check_branches`] checks the branches
+/// against the constructors in order. A symmetric certificate must pass
+/// [`symmetric_checks`], and its inner certificate must be accepted for
+/// [`symmetric_problem`].
+///
+/// `check_branches validate witness defined p k d c branches` checks the
+/// branches of a split of the node `k`, of the datatype `d`, against the
+/// constructors from `c`, the first branch against `c` and each later one
+/// against the next constructor. Each branch must pass [`branch_checks`],
+/// and its certificate must be accepted for [`branch_problem`]. The split
+/// itself checks that the branches cover the constructors. Every recursive
+/// call of the two functions sits directly under their match on the
+/// certificate or the branches, so that the group is extracted as one
+/// structural recursion.
+fun check_with : (problem → table → clause ℕ → Basic.leaf → bool) →
+    (problem → table → clause ℕ → Basic.leaf → bool) → (problem → table → ℕ → bool) →
+    problem → Basic.certificate node → bool
+  and check_branches : (problem → table → clause ℕ → Basic.leaf → bool) →
+    (problem → table → clause ℕ → Basic.leaf → bool) → (problem → table → ℕ → bool) →
+    problem → ℕ → ℕ → ℕ → Basic.branches node → bool where
+  check_with validate witness defined p (Basic.Refutation added atoms blast proof) =
+    (let t = terms p in
+     let t' = extend t added in
+     let vs = variables (assertions p) atoms in
+     let ws = proof_witnesses proof in
+     let ordinary = validate p t' in
+     let witnessed = witness p t' in
+     let lemma = (λc l. if leaf_witnesses l == [] then ordinary c l else witnessed c l) in
+     let blasted = Blasting.blast_check t' vs blast in
+     Vector.size (nodes t) ≤? Vector.capacity (nodes t) && allb (· <? size t) (assertions p) &&
+       facts_inside p && distinct_test ws && allb (λw. size t ≤? w && fresh_node t' w) ws &&
+       witness_steps_validated (validate_lemma lemma vs blasted) proof &&
+       admissible (defined p) (chosen_node t' ws) t t' &&
+       refutes_modulo (validate_lemma lemma vs blasted) (Vector.size vs)
+         [[Positive i] | i ← [0 ..< length (assertions p)]] proof) |
+  check_with validate witness defined p (Basic.Cases k branches) =
+    let t = terms p in
+    let s = datatypes p in
+    let d = datatype_number (sort_of t k) in
+    Vector.size (nodes t) ≤? Vector.capacity (nodes t) && allb (· <? size t) (assertions p) &&
+      facts_inside p && k <? size t && sort_of t k == Datatype d &&
+      branch_count branches == Datatypes.constructor_count s d &&
+      check_branches validate witness defined p k d (Datatypes.first_constructor s d) branches |
+  check_with validate witness defined p (Basic.Symmetric added ss inner) =
+    symmetric_checks p added ss &&
+      check_with validate witness defined (symmetric_problem p added ss) inner |
+  check_branches validate witness defined p k d c Basic.Covered = True |
+  check_branches validate witness defined p k d c (Basic.Branch ms inner rest) =
+    branch_checks p k d c ms &&
+      check_with validate witness defined (branch_problem p k d c ms) inner &&
+      check_branches validate witness defined p k d (Suc c) rest
+
+/// The validator of theory leaves over a problem and an extension of its
+/// table:
+/// - a congruence leaf by [`validate_congruence`], which reads the nodes of
+///   the congruence table from the table;
+/// - Farkas weights by [`Logic.SMT.Linear.Check.validate_farkas`], an integer
+///   branch tree by [`Logic.SMT.Integer.Validation.validate_branch_tree`] and
+///   degree-two products by [`Logic.SMT.Nonlinear.Check.validate_product`],
+///   each over the affine forms of the table's nodes, built once for all its
+///   clauses ([`Logic.SMT.Linear.Terms.table_forms`]);
+/// - an array leaf by [`validate_array`];
+/// - a datatype leaf by [`validate_datatype`] under the problem's datatype
+///   signature;
+/// - a decided bit-vector equation by
+///   [`Logic.SMT.BitVector.Theory.Rewrite.Table.validate_equation`];
+/// - a string leaf by [`Logic.SMT.Strings.Theory.Check.validate_string`];
+/// - a quantifier-instance leaf by
+///   [`Logic.SMT.Quantifiers.Certificate.validate_instance`] against the
+///   problem's facts, which the checker asks only of an instance without
+///   witnesses;
+/// - a preprocessing lemma by
+///   [`Logic.SMT.Preprocess.Check.validate_rewrite`].
+///
+/// The extensionality and expansion leaves and the instances with
+/// witnesses, whose lemmas hold only for suitable values of their
+/// witnesses, are refused here or never asked of it: [`validate_witness`]
+/// validates them. Every other leaf is refused until its theory's validator
+/// is added here.
+def validate : problem → table → clause ℕ → Basic.leaf → bool where
+  validate p t =
+    let forms = Data.Array.Basic.get (Linear.table_forms t) in
+    λc l.
+      (case l of
+         Basic.Congruence steps ⇒ validate_congruence t c steps
+       | Basic.Farkas ws ⇒ Farkas.validate_farkas t forms c ws
+       | Basic.Integer b ⇒ Integers.validate_branch_tree t forms c b
+       | Basic.Product q ⇒ Products.validate_product t forms c q
+       | Basic.Array a ⇒ validate_array t c a
+       | Basic.Datatype d ⇒ validate_datatype (datatypes p) t c d
+       | Basic.WordEquation ⇒ Words.validate_equation t c
+       | Basic.String s ⇒ Strings.validate_string t c s
+       | Basic.Instance k terms _ ⇒ Instances.validate_instance (facts p) t c k terms
+       | Basic.Rewrite r ⇒ Preprocess.validate_rewrite t c r
+       | _ ⇒ False)
+
+/// Whether the node `k` of an extension `t'` of the problem's table `t` is
+/// an uninterpreted application that a node of `t` backs: a node of `t`
+/// applies its function symbol at its sort to arguments of the sorts of its
+/// arguments. Each application that a quantifier instance interns is backed
+/// by the node of the fact's matrix that it instantiates.
+def function_defined : table → table → ℕ → bool where
+  function_defined t t' k =
+    (case operator_of t' k of
+       Function g ⇒
+         (let sorts = List.map (sort_of t') (arguments_of t' k) in
+          anyb (λj. operator_of t j == Function g && sort_of t j == sort_of t' k &&
+                  List.map (sort_of t) (arguments_of t j) == sorts) [0 ..< size t])
+     | _ ⇒ False)
+
+/// The theories' test of the nodes a refutation adds: the reads, stores and
+/// constant arrays of [`defined_array`], the constructor applications,
+/// tests and total selections of [`defined_datatype`] under the problem's
+/// datatype signature, the arithmetic operations of
+/// [`Logic.SMT.Linear.Terms.defined_arithmetic`], the bit-vector
+/// applications of
+/// [`Logic.SMT.BitVector.Theory.Rewrite.Table.defined_bitvector`], the
+/// string operations of [`Logic.SMT.Strings.Theory.Check.defined_string`]
+/// and the uninterpreted applications of [`function_defined`] that a node
+/// of the problem's table backs.
+def defined : problem → table → ℕ → bool where
+  defined p t k =
+    defined_array t k || defined_datatype (datatypes p) t k || Linear.defined_arithmetic t k ||
+      Words.defined_bitvector t k || Strings.defined_string t k || function_defined (terms p) t k
+
+/// The witness validator of theory leaves over a problem and an extension of
+/// its table: an extensionality leaf by [`validate_array_witness`], an
+/// expansion with fields by [`validate_datatype_witness`] under the
+/// problem's datatype signature, an instance with witnesses by
+/// [`Logic.SMT.Quantifiers.Certificate.validate_witnessed`] and a Skolem
+/// leaf by [`Logic.SMT.Quantifiers.Certificate.validate_skolem`] against
+/// the problem's facts. Every other leaf is refused.
+def validate_witness : problem → table → clause ℕ → Basic.leaf → bool where
+  validate_witness p t c l =
+    (case l of
+       Basic.Array a ⇒ validate_array_witness t c a
+     | Basic.Datatype d ⇒ validate_datatype_witness (datatypes p) t c d
+     | Basic.Instance k ts ws ⇒ Instances.validate_witnessed (facts p) t c k ts ws
+     | Basic.Skolem k ws ⇒ Instances.validate_skolem (facts p) t c k ws
+     | _ ⇒ False)
+
+/// Check a refutation certificate of a problem with the theory dispatchers.
+def check : problem → Basic.certificate node → bool where
+  check = check_with validate validate_witness defined
+
+/// Examples.
+section Examples
+
+/// An asserted Boolean constant `p` and the asserted equation `p = ⊥` are
+/// refuted by one congruence lemma: `p` equals truth, by its assertion, and
+/// falsity, by the equation.
+example congruence_accepted:
+  shows lift (check
+      (Problem (foldl (λt n. fst (intern t n)) empty
+           [Node (Constant 0) [] Boolean; Node Equal [2; 1] Boolean])
+         [2; 3] [] (Datatypes.build []))
+      (Basic.Refutation [] [] Blast.empty_certificate
+         [Lemma 2 [Negative 0; Negative 1]
+            (Basic.Congruence
+               [Proof.Given 0; Proof.Given 1; Proof.Symmetric 0; Proof.Transitive 2 1]);
+          LRAT.Add 3 [] [0; 1; 2]]))
+by compute
+
+/// An assertion beyond the table is refused. Here the certificate defines
+/// the asserted position 2, beyond truth and falsity, as falsity, and
+/// refutes it by congruence with position 1.
+example assertion_beyond_table_refused:
+  shows ¬lift (check (Problem empty [2] [] (Datatypes.build []))
+      (Basic.Refutation [Node Falsity [] Boolean] [] Blast.empty_certificate
+         [Lemma 1 [Negative 0]
+            (Basic.Congruence
+               [Proof.Given 0; Proof.Congruent 2 1 []; Proof.Symmetric 0; Proof.Transitive 2 1]);
+          LRAT.Add 2 [] [0; 1]]))
+by compute
+
+/// A conditional term $t = \mathrm{ite}(c, x, y)$ at position 5 of an
+/// uninterpreted sort, over a Boolean constant $c$ and constants $x$ and
+/// $y$, with the atoms $f\,t$ and $f\,x$ and the negation $\neg f\,x$.
+/// The indices are left empty: the checker records the nodes a
+/// certificate adds.
+def conditional_table : table where
+  conditional_table =
+    Table
+      (Vector.of_list
+         [Node Truth [] Boolean; Node Falsity [] Boolean; Node (Constant 0) [] Boolean;
+          Node (Constant 1) [] (Uninterpreted 0); Node (Constant 2) [] (Uninterpreted 0);
+          Node IfThenElse [2; 3; 4] (Uninterpreted 0); Node (Function 0) [5] Boolean;
+          Node (Function 0) [3] Boolean; Node Not [7] Boolean])
+      HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty 3
+
+/// The assertions $c$, $f\,t$ and $\neg f\,x$ are refuted with the axiom
+/// $\neg c \lor t = x$ of the conditional, whose equation the certificate
+/// adds at position 9, the definitional clause $\neg(\neg f\,x) \lor
+/// \neg f\,x$ of the negation, and a congruence lemma: $t = x$ and $f\,t$
+/// give $f\,x$.
+example conditional_axiom_accepted:
+  shows lift (check (Problem conditional_table [2; 6; 8] [] (Datatypes.build []))
+      (Basic.Refutation [Node Equal [3; 5] Boolean] [Just 9; Just 7] Blast.empty_certificate
+         [Lemma 3 [Negative 0; Positive 3] (Basic.Rewrite (Rewrites.Definition 5 0));
+          Lemma 4 [Negative 2; Negative 4] (Basic.Rewrite (Rewrites.Definition 8 0));
+          Lemma 5 [Negative 3; Negative 1; Positive 4]
+            (Basic.Congruence
+               [Proof.Given 0; Proof.Given 1; Proof.Given 2; Proof.Congruent 7 6 [0];
+                Proof.Transitive 3 1; Proof.Symmetric 4; Proof.Transitive 5 2]);
+          LRAT.Add 6 [] [0; 3; 1; 5; 2; 4]]))
+by compute
+
+/// The axiom $c \lor t = y$ is not a definitional clause of the
+/// conditional here, since the table has no node for its equation.
+example conditional_axiom_without_equation_refused:
+  shows ¬lift (check (Problem conditional_table [2; 6; 8] [] (Datatypes.build []))
+      (Basic.Refutation [Node Equal [3; 5] Boolean] [Just 9; Just 7] Blast.empty_certificate
+         [Lemma 3 [Negative 0; Positive 3] (Basic.Rewrite (Rewrites.Definition 5 1));
+          Lemma 4 [Negative 2; Negative 4] (Basic.Rewrite (Rewrites.Definition 8 0));
+          Lemma 5 [Negative 3; Negative 1; Positive 4]
+            (Basic.Congruence
+               [Proof.Given 0; Proof.Given 1; Proof.Given 2; Proof.Congruent 7 6 [0];
+                Proof.Transitive 3 1; Proof.Symmetric 4; Proof.Transitive 5 2]);
+          LRAT.Add 6 [] [0; 3; 1; 5; 2; 4]]))
+by compute
+
+/// A store $s = \mathrm{store}(a, i, v)$ at position 5 of an array $a$
+/// whose index and element sorts are two uninterpreted sorts, the read
+/// $\mathrm{select}(s, i)$, the equation $q$ of that read with $v$, and
+/// the negation $\neg q$.
+def array_table : table where
+  array_table =
+    Table
+      (Vector.of_list
+         [Node Truth [] Boolean; Node Falsity [] Boolean;
+          Node (Constant 0) [] (ArraySort (Uninterpreted 0) (Uninterpreted 1));
+          Node (Constant 1) [] (Uninterpreted 0); Node (Constant 2) [] (Uninterpreted 1);
+          Node Store [2; 3; 4] (ArraySort (Uninterpreted 0) (Uninterpreted 1));
+          Node Select [5; 3] (Uninterpreted 1); Node Equal [6; 4] Boolean; Node Not [7] Boolean])
+      HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty 3
+
+/// The assertion $\neg q$ is refuted with the read lemma
+/// $\mathrm{select}(\mathrm{store}(a, i, v), i) = v$, which is $q$, and
+/// the definitional clause $\neg(\neg q) \lor \neg q$ of the negation.
+example array_read_accepted:
+  shows lift (check (Problem array_table [8] [] (Datatypes.build []))
+      (Basic.Refutation [] [Just 7] Blast.empty_certificate
+         [Lemma 1 [Positive 1] (Basic.Array (ReadSame 5));
+          Lemma 2 [Negative 0; Negative 1] (Basic.Rewrite (Rewrites.Definition 8 0));
+          LRAT.Add 3 [] [0; 2; 1]]))
+by compute
+
+/// A read $\mathrm{select}(a, i)$ that a certificate adds to the array
+/// table is admitted at the element sort, with no chosen nodes.
+example array_read_admitted:
+  shows lift (admissible (defined (Problem array_table [8] [] (Datatypes.build []))) (λk. False)
+      array_table (extend array_table [Node Select [2; 3] (Uninterpreted 1)]))
+by compute
+
+/// The same read at the Boolean sort is neither an array operation nor a
+/// core definition, so it is refused.
+example array_read_at_other_sort_refused:
+  shows ¬lift (admissible (defined (Problem array_table [8] [] (Datatypes.build []))) (λk. False)
+      array_table (extend array_table [Node Select [2; 3] Boolean]))
+by compute
+
+/// A constant that no leaf introduces may be added at a sort that an
+/// earlier node has. Here the refutation of `array_read_accepted` also adds
+/// a fresh constant of the index sort.
+example unnamed_constant_accepted:
+  shows lift (check (Problem array_table [8] [] (Datatypes.build []))
+      (Basic.Refutation [Node (Constant 3) [] (Uninterpreted 0)] [Just 7]
+         Blast.empty_certificate
+         [Lemma 1 [Positive 1] (Basic.Array (ReadSame 5));
+          Lemma 2 [Negative 0; Negative 1] (Basic.Rewrite (Rewrites.Definition 8 0));
+          LRAT.Add 3 [] [0; 2; 1]]))
+by compute
+
+/// The store $a = \mathrm{store}(b, i, b[i])$ at position 5 of an array
+/// $b$ whose index and element sorts are two uninterpreted sorts, the read
+/// $b[i]$ at position 4, the equation $e$ of $a$ and $b$, and its negation.
+def store_table : table where
+  store_table =
+    Table
+      (Vector.of_list
+         [Node Truth [] Boolean; Node Falsity [] Boolean;
+          Node (Constant 0) [] (ArraySort (Uninterpreted 0) (Uninterpreted 1));
+          Node (Constant 1) [] (Uninterpreted 0); Node Select [2; 3] (Uninterpreted 1);
+          Node Store [2; 3; 4] (ArraySort (Uninterpreted 0) (Uninterpreted 1));
+          Node Equal [5; 2] Boolean; Node Not [6] Boolean])
+      HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty 2
+
+/// The nodes that refuting $\neg(a = b)$ adds to the store table: the
+/// witness $k$ of extensionality at position 8, the reads $a[k]$, $b[k]$
+/// and $a[i]$, and the equations $a[k] = b[k]$, $i = k$ and $a[i] = b[i]$.
+/// The witness is the constant `c`, fresh only when `c` is not 0 or 1.
+def store_additions : ℕ → list node where
+  store_additions c =
+    [Node (Constant c) [] (Uninterpreted 0); Node Select [5; 8] (Uninterpreted 1);
+     Node Select [2; 8] (Uninterpreted 1); Node Equal [9; 10] Boolean; Node Equal [3; 8] Boolean;
+     Node Select [5; 3] (Uninterpreted 1); Node Equal [13; 4] Boolean]
+
+/// The refutation of $\neg(a = b)$ by extensionality at the witness $k$:
+/// $a = b$ or $a[k] \ne b[k]$. Reading over the write, $i = k$ or
+/// $a[k] = b[k]$, and $a[i] = b[i]$; with $i = k$, congruence gives
+/// $a[k] = a[i] = b[i] = b[k]$.
+def store_refutation : ℕ → Basic.certificate node where
+  store_refutation c =
+    Basic.Refutation (store_additions c) [Just 6; Just 11; Just 12; Just 14]
+      Blast.empty_certificate
+      [Lemma 1 [Positive 1; Negative 2] (Basic.Array (Extensional 5 2 8 3));
+       Lemma 2 [Positive 3; Positive 2] (Basic.Array (ReadOther 5 8));
+       Lemma 3 [Positive 4] (Basic.Array (ReadSame 5));
+       Lemma 4 [Negative 0; Negative 1] (Basic.Rewrite (Rewrites.Definition 7 0));
+       Lemma 5 [Negative 3; Negative 4; Positive 2]
+         (Basic.Congruence
+            [Proof.Given 0; Proof.Given 1; Proof.Symmetric 0; Proof.Reflexive 5;
+             Proof.Congruent 9 13 [3; 2]; Proof.Transitive 4 1; Proof.Reflexive 2;
+             Proof.Congruent 4 10 [6; 0]; Proof.Transitive 5 7]);
+       LRAT.Add 6 [] [0; 4; 1; 2; 3; 5]]
+
+/// Writing an array's own entry back gives the array: the refutation with
+/// a fresh witness is accepted.
+example extensionality_accepted:
+  shows lift (check (Problem store_table [7] [] (Datatypes.build [])) (store_refutation 2))
+by compute
+
+/// A witness that shares its constant with the index $i$ is not fresh, so
+/// the same refutation is refused.
+example extensionality_without_fresh_witness_refused:
+  shows ¬lift (check (Problem store_table [7] [] (Datatypes.build [])) (store_refutation 1))
+by compute
+
+/// The asserted equation of the two constants of a datatype with two
+/// nullary constructors is refuted by a clash lemma under the problem's
+/// signature.
+example datatype_clash_accepted:
+  shows lift (check
+      (Problem
+         (Table
+            (Vector.of_list
+               [Node Truth [] Boolean; Node Falsity [] Boolean;
+                Node (Constructor 0) [] (Datatype 0); Node (Constructor 1) [] (Datatype 0);
+                Node Equal [2; 3] Boolean])
+            HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty 0)
+         [4] [] (Datatypes.build [[[]; []]]))
+      (Basic.Refutation [] [] Blast.empty_certificate
+         [Lemma 1 [Negative 0] (Basic.Datatype (Clash 2 3)); LRAT.Add 2 [] [0; 1]]))
+by compute
+
+/// Constants $a$, $b$ and $x$ of an uninterpreted sort at positions 2 to 4,
+/// the equations $x = a$ and $x = b$ at 5 and 6, their negations at 7 and
+/// 8, and the disjunction $x = a \lor x = b$ at 9.
+def exchange_table : table where
+  exchange_table =
+    foldl (λt n. fst (intern t n)) empty
+      [Node (Constant 0) [] (Uninterpreted 0); Node (Constant 1) [] (Uninterpreted 0);
+       Node (Constant 2) [] (Uninterpreted 0); Node Equal [4; 2] Boolean;
+       Node Equal [4; 3] Boolean; Node Not [5] Boolean; Node Not [6] Boolean;
+       Node Or [5; 6] Boolean]
+
+/// The breaking of the symmetry between $a$ and $b$ in the asserted range
+/// $x = a \lor x = b$ by the clause $x = a$, added at position 10, and a
+/// refutation with that clause asserted after three assertions, the second
+/// of them $\neg(x = a)$: the definitional clauses of the clause and of
+/// the negation conflict.
+def exchange_refutation : Basic.certificate node where
+  exchange_refutation =
+    Basic.Symmetric [Node Or [5] Boolean] [Symmetry.Breaking 4 9 10 2]
+      (Basic.Refutation [] [Just 5] Blast.empty_certificate
+         [Lemma 4 [Negative 3; Positive 4] (Basic.Rewrite (Rewrites.Definition 10 0));
+          Lemma 5 [Negative 1; Negative 4] (Basic.Rewrite (Rewrites.Definition 7 0));
+          LRAT.Add 6 [] [3; 4; 1; 5]])
+
+/// The assertions $x = a \lor x = b$, $\neg(x = a)$ and $\neg(x = b)$ are
+/// invariant under exchanging $a$ and $b$, so the symmetry may be broken by
+/// $x = a$: the symmetric refutation is accepted.
+example symmetric_accepted:
+  shows lift (check (Problem exchange_table [9; 7; 8] [] (Datatypes.build []))
+      exchange_refutation)
+by compute
+
+/// With $x = b$ asserted in place of $\neg(x = b)$, the problem has a model
+/// with $x = b$. Exchanging $a$ and $b$ maps that assertion to the
+/// unasserted $x = a$, so the same refutation is refused, although its
+/// inner refutation refutes the problem with the clause $x = a$ asserted.
+example symmetric_unkept_refused:
+  shows ¬lift (check (Problem exchange_table [9; 7; 6] [] (Datatypes.build []))
+      exchange_refutation)
+by compute
+
+/// A constant $x$ at position 2 of a datatype with the two nullary
+/// constructors $a$ and $b$, at positions 3 and 4, the equations $x = a$
+/// and $x = b$ at 5 and 6, and their negations at 7 and 8.
+def choice_table : table where
+  choice_table =
+    foldl (λt n. fst (intern t n)) empty
+      [Node (Constant 0) [] (Datatype 0); Node (Constructor 0) [] (Datatype 0);
+       Node (Constructor 1) [] (Datatype 0); Node Equal [2; 3] Boolean; Node Equal [2; 4] Boolean;
+       Node Not [5] Boolean; Node Not [6] Boolean]
+
+/// The split of $x$ that refutes $x \ne a$ and $x \ne b$. Each branch adds
+/// the construction at position 9 and the equation of $x$ with it at 10.
+/// Congruence gives $x = a$ from $x = a'$ for the new construction $a'$,
+/// against the definitional clause of $\lnot(x = a)$, and likewise for $b$.
+def choice_split : Basic.certificate node where
+  choice_split =
+    Basic.Cases 2
+      (Basic.Branch []
+         (Basic.Refutation [] [Just 5] Blast.empty_certificate
+            [Lemma 3 [Negative 2; Positive 3]
+               (Basic.Congruence [Proof.Given 0; Proof.Congruent 9 3 []; Proof.Transitive 0 1]);
+             Lemma 4 [Negative 0; Negative 3] (Basic.Rewrite (Rewrites.Definition 7 0));
+             LRAT.Add 5 [] [2; 3; 0; 4]])
+         (Basic.Branch []
+            (Basic.Refutation [] [Just 6] Blast.empty_certificate
+               [Lemma 3 [Negative 2; Positive 3]
+                  (Basic.Congruence [Proof.Given 0; Proof.Congruent 9 4 []; Proof.Transitive 0 1]);
+                Lemma 4 [Negative 1; Negative 3] (Basic.Rewrite (Rewrites.Definition 8 0));
+                LRAT.Add 5 [] [2; 3; 1; 4]])
+            Basic.Covered))
+
+/// A value of a datatype with the constructors $a$ and $b$ is one of them,
+/// so $x \ne a$ and $x \ne b$ are refuted by splitting $x$.
+example split_accepted:
+  shows lift (check (Problem choice_table [7; 8] [] (Datatypes.build [[[]; []]])) choice_split)
+by compute
+
+/// With a third constructor, the same split leaves it without a branch, so
+/// it is refused.
+example split_uncovered_refused:
+  shows ¬lift (check (Problem choice_table [7; 8] [] (Datatypes.build [[[]; []; []]]))
+      choice_split)
+by compute

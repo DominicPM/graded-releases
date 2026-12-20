@@ -1,0 +1,367 @@
+/// Weighted maximum satisfiability by linear search over the certifying
+/// CDCL solver.
+///
+/// The bound "cost at most $k$" becomes a conjunctive normal form
+/// ([`bounded`]): the relaxed clauses of
+/// [`theory@Optimisation.MaxSAT.Basic`] together with the sequential counter
+/// of [`theory@Optimisation.PseudoBoolean.Encoding`] for the relaxed objective
+/// $\sum_i w_i b_i \le k$. Every solution costing at most $k$ gives a model
+/// of it ([`bounded_satisfiable`]). [`encoded`] numbers the variables using
+/// [`theory@Logic.Propositional.CNF.Numbering`]. A refutation of this numbered
+/// formula proves that every solution costs more than $k$ ([`encoded_bound`]).
+///
+/// [`linear_search`] first asks for a model within the total soft weight.
+/// A certified refutation proves infeasibility. Without a verified model or
+/// refutation the search returns `Unknown`. Once it has a model, [`descend`]
+/// checks for zero cost and looks for a cheaper model in each round. If
+/// the search runs out of rounds, it reports the best model found with
+/// lower bound zero. [`linear_search_reports`] proves every report sound.
+/// Everything holds at grade $I$.
+theory Optimisation.MaxSAT.LinearSearch where
+
+open import Algebra.BigOperators.List
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Numbering
+open import Logic.Propositional.CNF.Semantics as CNF
+import Logic.Propositional.CNF.Verification as Verification
+import Logic.Propositional.SAT.CDCL.Solver as CDCL
+import Logic.Propositional.SAT.Certify as Certify
+open import Logic.Propositional.SAT.Problem as Clausal
+open import Optimisation.Basic
+open import Optimisation.MaxSAT.Basic
+open import Optimisation.PseudoBoolean.Constraint as Constraint
+open import Optimisation.PseudoBoolean.Encoding
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// The relaxation and the bounded objective as conjunctive normal forms.
+section Clausal bounds
+
+/// The relaxed soft clauses $b_j \lor c_j$, numbered from position $i$.
+fun soft_clauses : ℕ → list (ℕ × clause α) → cnf (relaxed α) where
+  soft_clauses i [] = []
+| soft_clauses i ((w, c) # rest) =
+    (Positive (Blocking i) # List.map (rename_literal Variable) c) # soft_clauses (Suc i) rest
+
+/// The relaxation as a normal form over the relaxed variables.
+def relaxed_clauses : wcnf α → cnf (relaxed α) where
+  relaxed_clauses W = rename Variable (hard W) ++ soft_clauses 0 (soft W)
+
+/// The relaxation is the relaxed normal form read clause by clause as
+/// constraints.
+lemma relaxation_clauses:
+  shows relaxation W = List.map of_clause (relaxed_clauses W)
+proof -
+  have soft_part: soft_constraints i S = List.map of_clause (soft_clauses i S) for i S
+  proof (induct S arbitrary: i)
+    case Nil
+    then show ?case
+      by simp
+  next
+    case (Cons s rest current)
+    obtain w c where s: s = (w, c)
+      by (cases s) auto
+    then show ?case
+      using Cons.IH
+      by simp
+  qed
+  have hard_part: List.map hard_constraint H = List.map of_clause (rename Variable H) for H
+    by (induct H) (auto simp: hard_constraint.def rename.def)
+  show ?thesis
+    by (simp add: relaxation.def relaxed_clauses.def soft_part hard_part)
+qed
+
+/// The normal form stating that the cost is at most $k$: the relaxed clauses
+/// and the sequential counter for $\sum_i w_i b_i \le k$.
+def bounded : wcnf α → ℕ → cnf (counter_variable (relaxed α)) where
+  bounded W k = rename Original (relaxed_clauses W) ++ sequential_counter (blocking_terms W) k
+
+/// A solution costing at most $k$ makes the bounded normal form
+/// satisfiable.
+lemma bounded_satisfiable:
+    fixes v : α → bool
+  assumes model: v ⊨ hard W
+      and cheap: cost W v ≤ k
+    shows CNF.satisfiable (bounded W k)
+proof -
+  have relaxed: relax v (soft W) ⊨ relaxed_clauses W
+    using relax_satisfies[OF model]
+    by (simp add: relaxation_clauses satisfies_of_clauses)
+  have fits: total (relax v (soft W)) (blocking_terms W) ≤ k
+    using cheap
+    by (simp add: total_blocking)
+  show ?thesis
+    using relaxed fits sequential_counter_equisatisfiable[of (relaxed_clauses W) (blocking_terms W) k]
+    by (auto simp: bounded.def)
+qed
+
+/// The bounds as problems for the solver.
+section Problems
+
+/// The problem for the solver stating that the cost is at most $k$: the
+/// bounded normal form with its variables numbered.
+def encoded : eq α ⇒ wcnf α → ℕ → Clausal.problem where
+  encoded W k = (let clauses = bounded W k in mk_problem (length (variables clauses)) (numbered clauses))
+
+/// A refutation of [`encoded`] for $k$ proves that every solution costs more
+/// than $k$.
+theorem encoded_bound:
+    fixes α : {eq}
+      and W : wcnf α
+  assumes refuted: unsatisfiable (clause_list (encoded W k))
+    shows bound (maxsat W) (Suc k)
+proof -
+  have unsatisfied: ¬CNF.satisfiable (bounded W k)
+    using refuted
+    by (simp add: encoded.def unsatisfiable_iff satisfiable_numbered)
+  have Suc k ≤ cost W v if model: v ⊨ hard W for v
+  proof -
+    have ¬cost W v ≤ k
+      using bounded_satisfiable[OF model] unsatisfied
+      by auto
+    then show ?thesis
+      by omega
+  qed
+  then show ?thesis
+    by (simp add: bound.def maxsat.def)
+qed
+
+/// The valuation of the original variables in a model of [`encoded`] for
+/// $k$, read through the numbering.
+def reading : eq α ⇒ wcnf α → ℕ → list bool → α → bool where
+  reading W k assignment x = Verification.valuation assignment (number (bounded W k) (Original (Variable x)))
+
+/// The search.
+section Search
+
+/// The weight of a soft clause.
+fun weight : ℕ × clause α → ℕ where
+  weight (w, c) = w
+
+/// The total weight of the soft clauses, which no solution exceeds.
+def total_weight : wcnf α → ℕ where
+  total_weight W = (Σs ← soft W. weight s)
+
+/// No valuation costs more than the total weight.
+lemma cost_le_total_weight:
+  fixes v : α → bool
+  shows cost W v ≤ total_weight W
+proof -
+  have (Σs ← S. penalty v s) ≤ (Σs ← S. weight s) for S
+  proof (induct S)
+    case Nil
+    then show ?case
+      by simp
+  next
+    case (Cons s rest)
+    obtain w c where s: s = (w, c)
+      by (cases s) auto
+    have penalty v (w, c) ≤ w
+      by (cases evaluate_clause v c) auto
+    then show ?case
+      using Cons.IH s
+      by (simp; omega)
+  qed
+  then show ?thesis
+    by (simp add: cost.def total_weight.def)
+qed
+
+/// A bound beyond the total weight leaves no solution, since no solution
+/// costs more than the total weight.
+lemma exceeding_infeasible:
+  assumes exceeds: bound (maxsat W) (Suc (total_weight W))
+    shows infeasible (maxsat W)
+proof -
+  have v ∉ feasible (maxsat W) for v
+  proof
+    assume v ∈ feasible (maxsat W)
+    then have exceeded: Suc (total_weight W) ≤ cost W v
+      using exceeds
+      by (simp add: bound.def maxsat.def)
+    have cost W v ≤ total_weight W
+      by (rule cost_le_total_weight)
+    then show ⊥
+      using exceeded
+      by omega
+  qed
+  then show ?thesis
+    by (simp add: infeasible.def)
+qed
+
+/// Improve a solution $v$ of the hard clauses for at most the given number
+/// of rounds, giving the solver `fuel` steps per call: stop with $v$ optimal
+/// when it costs nothing or the solver refutes a cheaper solution, continue
+/// from a cheaper model the solver finds, and otherwise report $v$ with the
+/// trivial bound.
+fun descend : eq α ⇒ ℕ → ℕ → wcnf α → (α → bool) → status (α → bool) ℕ where
+  descend fuel Zero W v = Feasible v 0
+| descend fuel (Suc rounds) W v =
+    (if cost W v == 0 then Optimal v else
+     case CDCL.solve fuel (encoded W (cost W v - 1)) of
+       Certify.Sat assignment ⇒
+         (let better = reading W (cost W v - 1) assignment in
+          if evaluate better (hard W) && (cost W better <? cost W v)
+          then descend fuel rounds W better else Feasible v 0)
+     | Certify.Unsat steps ⇒ Optimal v
+     | Certify.Unknown ⇒ Feasible v 0)
+
+/// Linear search: find a solution within the total weight, or a refutation
+/// showing there is none, and improve it with [`descend`].
+def linear_search : eq α ⇒ ℕ → ℕ → wcnf α → status (α → bool) ℕ where
+  linear_search fuel rounds W =
+    (case CDCL.solve fuel (encoded W (total_weight W)) of
+       Certify.Sat assignment ⇒
+         (let v = reading W (total_weight W) assignment in
+          if evaluate v (hard W) then descend fuel rounds W v else Unknown)
+     | Certify.Unsat steps ⇒ Infeasible
+     | Certify.Unknown ⇒ Unknown)
+
+/// Every status the improvement reports holds, starting from a solution.
+lemma descend_reports:
+    fixes α : {eq}
+      and W : wcnf α
+      and v : α → bool
+  assumes model: v ⊨ hard W
+    shows reports (maxsat W) (descend fuel rounds W v)
+using model
+proof (induct rounds arbitrary: v)
+  case Zero
+  then show ?case
+    by (simp add: bound.def maxsat.def)
+next
+  case (Suc remaining current)
+  have feasible: current ∈ feasible (maxsat W)
+    using Suc.prems
+    by (simp add: maxsat.def)
+  have trivial: reports (maxsat W) (Feasible current 0)
+    using feasible
+    by (simp add: bound.def maxsat.def)
+  show ?case
+  proof (cases cost W current == 0)
+    case True
+    have bound (maxsat W) (cost W current)
+      using True
+      by (simp add: bound.def maxsat.def)
+    then show ?thesis
+      using True feasible
+      by (simp add: optimal_bound maxsat.def)
+  next
+    case False
+    have positive: Suc (cost W current - 1) = cost W current
+      using False
+      by (simp; omega)
+    show ?thesis
+    proof (cases CDCL.solve fuel (encoded W (cost W current - 1)))
+      case (Sat assignment)
+      show ?thesis
+      proof (cases evaluate (reading W (cost W current - 1) assignment) (hard W) && (cost W (reading W (cost W current - 1) assignment) <? cost W current))
+        case True
+        have evaluate (reading W (cost W current - 1) assignment) (hard W) = True
+          using True
+          by (cases evaluate (reading W (cost W current - 1) assignment) (hard W)) auto
+        then have reading W (cost W current - 1) assignment ⊨ hard W
+          by (simp add: satisfies_evaluate)
+        then have reports (maxsat W) (descend fuel remaining W (reading W (cost W current - 1) assignment))
+          by (rule Suc.IH)
+        then show ?thesis
+          using False Sat True
+          by simp
+      next
+        case False
+        then show ?thesis
+          using ‹(cost W current == 0) = False› Sat trivial
+          by simp
+      qed
+    next
+      case (Unsat steps)
+      have unsatisfiable (clause_list (encoded W (cost W current - 1)))
+        using Unsat
+        by (rule CDCL.solve_unsat)
+      then have bound (maxsat W) (Suc (cost W current - 1))
+        by (rule encoded_bound)
+      then have optimal (maxsat W) current
+        using positive feasible
+        by (simp add: optimal_bound maxsat.def)
+      then show ?thesis
+        using False Unsat
+        by simp
+    next
+      case Unknown
+      then show ?thesis
+        using False trivial
+        by simp
+    qed
+  qed
+qed
+
+/// Every status linear search reports holds of the problem.
+theorem linear_search_reports:
+  fixes α : {eq}
+    and W : wcnf α
+  shows reports (maxsat W) (linear_search fuel rounds W)
+proof (cases CDCL.solve fuel (encoded W (total_weight W)))
+  case (Sat assignment)
+  show ?thesis
+  proof (cases evaluate (reading W (total_weight W) assignment) (hard W))
+    case True
+    have reading W (total_weight W) assignment ⊨ hard W
+      using True
+      by (simp add: satisfies_evaluate)
+    then have reports (maxsat W) (descend fuel rounds W (reading W (total_weight W) assignment))
+      by (rule descend_reports)
+    then show ?thesis
+      using Sat True
+      by (simp add: linear_search.def)
+  next
+    case False
+    then show ?thesis
+      using Sat
+      by (simp add: linear_search.def)
+  qed
+next
+  case (Unsat steps)
+  have unsatisfiable (clause_list (encoded W (total_weight W)))
+    using Unsat
+    by (rule CDCL.solve_unsat)
+  then have bound (maxsat W) (Suc (total_weight W))
+    by (rule encoded_bound)
+  then have infeasible (maxsat W)
+    by (rule exceeding_infeasible)
+  then show ?thesis
+    using Unsat
+    by (simp add: linear_search.def)
+next
+  case Unknown
+  then show ?thesis
+    by (simp add: linear_search.def)
+qed
+
+/// Examples.
+section Examples
+
+/// Linear search finds a solution of
+/// [`either`][`Optimisation.MaxSAT.Basic.either`] costing one, the optimum.
+example either_linear_search:
+  shows (case linear_search 1000 4 either of Optimal v ⇒ cost either v == 1 | _ ⇒ False) = True
+by compute
+
+/// The solver refutes the hard clauses $x_0$ and $\lnot x_0$ within the
+/// total weight, so there is no solution.
+example contradiction_linear_search:
+  shows linear_search 1000 2 (WCNF [[Positive (0 : ℕ)]; [Negative 0]] []) = Infeasible
+by compute
+
+/// With no rounds of improvement the first solution found is reported with
+/// the trivial bound.
+example either_stopped:
+  shows (case linear_search 1000 0 either of Feasible v k ⇒ k == 0 | _ ⇒ False) = True
+by compute

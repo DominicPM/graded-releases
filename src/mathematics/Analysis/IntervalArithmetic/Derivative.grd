@@ -1,0 +1,675 @@
+/// Forward-mode differentiation of expressions in interval arithmetic:
+/// enclosures of a value and one partial derivative on a box.
+///
+/// To bound how an [`expression`] varies on a box, it is evaluated on pairs:
+/// beside the enclosure of each subexpression's value, an enclosure of its
+/// derivative along one coordinate $x_i$ is carried and combined by the
+/// differentiation rules, as in forward-mode automatic differentiation
+/// ([`derive`]). A variable has derivative $1$ or $0$, a sum the sum of the
+/// derivatives, a product $u'v + uv'$, a reciprocal $-u'u^{-2}$, a square
+/// root $u'/(2\sqrt u)$, and a primitive $f$ the product $f'(u)\,u'$, where
+/// the derivative of $f$ is enclosed by a supplied function $b'\,f$
+/// ([`derivative_extension`], [`encloses_derivatives`]). The reciprocal and
+/// the root fail on an interval meeting zero; this is what makes the root
+/// differentiable at every point where evaluation succeeds.
+///
+/// Whenever evaluation succeeds, its value enclosure is that of [`enclose`]
+/// ([`derive_value`]), and its derivative enclosure contains a derivative of
+/// $t \mapsto ⟦e⟧[m]\,x(i := t)$ at $x_i$ for every point $x$ of the box
+/// ([`derive_derivative`]). All of this holds at grade `I`; a primitive
+/// brings its own grade through the proofs that its enclosures are sound.
+///
+/// A derivative enclosure of one sign on a box shows, by the mean value
+/// theorem at grade `C`, that the expression is monotone in $x_i$ there, and
+/// so least on the lower face of the box when the enclosure is nonnegative
+/// ([`derive_increasing`]) and on the upper face when it is nonpositive
+/// ([`derive_decreasing`]). A bound on the whole box then follows from a
+/// bound on one face, of one dimension fewer.
+///
+/// Where no derivative has one sign, the **mean value form** encloses $e$
+/// more tightly than plain interval evaluation on a small box: the value at
+/// the centre $c$ of the box, plus, for each coordinate, the deviation
+/// $X_j - c_j$ times the derivative enclosure along $x_j$
+/// ([`mean_value_form`]). It overestimates by an amount quadratic in the
+/// width of the box rather than linear, and it is sound by the mean value theorem along
+/// one coordinate at a time ([`mean_value_form_points`], grade `C`).
+theory Analysis.IntervalArithmetic.Derivative where
+
+open import Algebra.Field.Basic
+open import Algebra.Field.Complete
+open import Algebra.Field.Ordered
+open import Algebra.Field.Root
+open import Algebra.Field.SquareRoot
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Pointwise.Basic
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Analysis.Continuity
+open import Analysis.Derivative
+open import Analysis.Differentiation.Rules
+open import Analysis.IntervalArithmetic.Basic
+open import Analysis.IntervalArithmetic.Expression
+open import Analysis.IntervalArithmetic.Root
+open import Analysis.MeanValue
+open import Analysis.SquareRoot
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Integer.Discrete
+open import Arithmetic.Integer.Division
+open import Arithmetic.Integer.Order
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Update
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Order.Bounds
+open import Order.Interval
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// Sound enclosures of derivatives.
+section Derivative enclosures
+
+/// A derivative extension of a function $f$: at every positive scale,
+/// whenever $b$ maps an interval enclosing $y$ to an interval, $f$ is
+/// differentiable at $y$ with a derivative in that interval. The function $b$
+/// may fail, and may enclose the derivative loosely.
+def derivative_extension : linear_ordered_field α ⇒ (α → α) → (ℤ → interval ℤ → maybe (interval ℤ)) →
+    prop where
+  derivative_extension f b =
+    (∀s I J y. 0 < s ⇒ y ∈ points s I ⇒ b s I = Just J ⇒ (∃d ∈ points s J. f′(y) = d))
+
+/// The enclosures $b'$ are sound for the derivatives of the primitives $m$:
+/// each $b'\,f$ is a [`derivative_extension`] of $m\,f$.
+def encloses_derivatives :
+    linear_ordered_field α ⇒ (φ → α → α) → (φ → ℤ → interval ℤ → maybe (interval ℤ)) → prop where
+  encloses_derivatives m b = (∀g. derivative_extension (m g) (b g))
+
+/// The enclosure that always fails is sound for the derivatives of every
+/// meaning of the primitives.
+lemma encloses_derivatives_no_primitives:
+  fixes α : {linear_ordered_field}
+    and m : φ → α → α
+  shows encloses_derivatives m no_primitives
+by (simp add: encloses_derivatives.def derivative_extension.def no_primitives.def)
+
+/// Evaluating values and derivatives together.
+section Forward-mode evaluation
+
+/// Interval evaluation of an expression $e$ and its derivative along the
+/// coordinate $x_i$ on a box at scale $s$, each primitive $f$ enclosed by
+/// $b\,f$ and its derivative by $b'\,f$: the pair of a value enclosure and a
+/// derivative enclosure, or `Nothing` when interval evaluation fails, a
+/// root's enclosure meets zero, or a primitive's derivative enclosure fails.
+fun derive : (φ → ℤ → interval ℤ → maybe (interval ℤ)) → (φ → ℤ → interval ℤ → maybe (interval ℤ)) → ℤ →
+    list (interval ℤ) → ℕ → expression φ → maybe (interval ℤ × interval ℤ) where
+  derive b b' s box i (Variable j) =
+    Maybe.map (λV. (V, if j == i then Interval s s else Interval 0 0)) (nth box j) |
+  derive b b' s box i (Constant p q) = (if 0 <? q then Just (ratio s p q, Interval 0 0) else Nothing) |
+  derive b b' s box i (Add e f) =
+    map2 (λ(V, D) (W, E). (V + W, D + E)) (derive b b' s box i e) (derive b b' s box i f) |
+  derive b b' s box i (Negate e) = Maybe.map (λ(V, D). (-V, -D)) (derive b b' s box i e) |
+  derive b b' s box i (Subtract e f) =
+    map2 (λ(V, D) (W, E). (V - W, D - E)) (derive b b' s box i e) (derive b b' s box i f) |
+  derive b b' s box i (Multiply e f) =
+    map2 (λ(V, D) (W, E). (product s V W, product s D W + product s V E))
+      (derive b b' s box i e) (derive b b' s box i f) |
+  derive b b' s box i (Inverse e) =
+    Maybe.bind (derive b b' s box i e)
+      (λ(V, D). Maybe.map (λW. (W, -product s (product s D W) W)) (invert s V)) |
+  derive b b' s box i (SquareRoot e) =
+    Maybe.bind (derive b b' s box i e)
+      (λ(V, D).
+        (let R = square_root s V in
+         Maybe.map (λW. (R, product s D W)) (invert s (R + R)))) |
+  derive b b' s box i (Apply g e) =
+    Maybe.bind (derive b b' s box i e) (λ(V, D). map2 (λW E. (W, product s E D)) (b g s V) (b' g s V))
+
+/// A successful forward-mode evaluation has the value enclosure of
+/// [`enclose`].
+lemma derive_value:
+  shows ∀V D. derive b b' s box i e = Just (V, D) ⇒ enclose b s box e = Just V
+proof (induct e)
+  case (Constant p q)
+  then show ?case
+    by (cases (0 <? q)) auto
+qed (auto simp: map2_eq_just)
+
+context includes Arithmetic.Integer.Cast.Notation ExpressionNotation where
+  /// **Soundness of forward-mode differentiation.** At a positive scale,
+  /// with sound enclosures of the primitives and of their derivatives, a
+  /// successful evaluation $(V, D)$ of $e$ along the coordinate $x_i$
+  /// encloses, at every point $x$ of the box, a derivative of
+  /// $t \mapsto ⟦e⟧[m]\,x(i := t)$ at $t = x_i$.
+  ///
+  /// **Proof idea.** Induction on the expression. Each case is a
+  /// differentiation rule — sums, products, the reciprocal, the chain rule
+  /// with the derivative $1/(2\sqrt y)$ of the root at $y > 0$, or the chain
+  /// rule with a primitive's derivative — followed by the soundness theorem of
+  /// the interval operation that encloses its right-hand side. The values of
+  /// subexpressions lie in their value enclosures by [`derive_value`] and
+  /// [`enclose_points`]; a successful inversion shows that the reciprocal's
+  /// argument, and the doubled root, is nonzero ([`invert_nonzero`]).
+  theorem derive_derivative:
+      fixes α : {complete_ordered_field}
+        and x : ℕ → α
+    assumes primitives: encloses m b
+        and derivatives: encloses_derivatives m b'
+        and positive: 0 < s
+        and inside: x ∈ box_points s box
+        and derived: derive b b' s box i e = Just (V, D)
+      shows ∃d ∈ points s D. (λt. ⟦e⟧[m] (x(i := t)))′(x i) = d
+  proof -
+    have value: ⟦u⟧[m] x ∈ points s W if derive b b' s box i u = Just (W, E) for u W E
+      using enclose_points[OF primitives positive inside] derive_value that
+      by blast
+    show ?thesis
+      using derived
+    proof (induct e arbitrary: V D)
+      case (Variable j W E)
+      then have E_def: E = (if j == i then Interval s s else Interval 0 0)
+        by auto
+      show ?case
+      proof (cases (j == i))
+        case True
+        then have same: j = i
+          by simp
+        have (λt. ⟦Variable j⟧[m] (x(i := t))) = identity
+          using same
+          by auto
+        then show ?thesis
+          using derivative_identity[of (x i)] one_points[OF positive] E_def True
+          by auto
+      next
+        case False
+        then have other: j ≠ i
+          by simp
+        have (λt. ⟦Variable j⟧[m] (x(i := t))) = constant (x j)
+          using other
+          by auto
+        then show ?thesis
+          using derivative_constant[of (x j) (x i)] zero_points[OF positive] E_def False
+          by auto
+      qed
+    next
+      case (Constant p q W E)
+      then have E_def: E = Interval 0 0
+        by (cases (0 <? q)) auto
+      have (λt. ⟦Constant p q⟧[m] (x(i := t))) = constant (↑p / ↑q)
+        by auto
+      then show ?case
+        using derivative_constant[of (↑p / ↑q) (x i)] zero_points[OF positive] E_def
+        by auto
+    next
+      case (Add u v W E)
+      obtain W1 E1 W2 E2 where first: derive b b' s box i u = Just (W1, E1)
+                           and second: derive b b' s box i v = Just (W2, E2)
+                           and E_def: E = E1 + E2
+        using Add.prems
+        by (auto simp: map2_eq_just)
+      obtain d1 where d1_member: d1 ∈ points s E1
+                  and d1_slope: (λt. ⟦u⟧[m] (x(i := t)))′(x i) = d1
+        using Add first
+        by blast
+      obtain d2 where d2_member: d2 ∈ points s E2
+                  and d2_slope: (λt. ⟦v⟧[m] (x(i := t)))′(x i) = d2
+        using Add second
+        by blast
+      have (λt. ⟦Add u v⟧[m] (x(i := t)))′(x i) = d1 + d2
+        using derivative_add[OF d1_slope d2_slope]
+        by (simp add: pointwise_abstractions)
+      then show ?case
+        using add_points[OF d1_member d2_member] E_def
+        by auto
+    next
+      case (Negate u W E)
+      obtain W1 E1 where first: derive b b' s box i u = Just (W1, E1)
+                     and E_def: E = -E1
+        using Negate.prems
+        by auto
+      obtain d1 where d1_member: d1 ∈ points s E1
+                  and d1_slope: (λt. ⟦u⟧[m] (x(i := t)))′(x i) = d1
+        using Negate first
+        by blast
+      have (λt. ⟦Negate u⟧[m] (x(i := t)))′(x i) = -d1
+        using derivative_negate[OF d1_slope]
+        by (simp add: pointwise_abstractions)
+      then show ?case
+        using negate_points[OF d1_member] E_def
+        by auto
+    next
+      case (Subtract u v W E)
+      obtain W1 E1 W2 E2 where first: derive b b' s box i u = Just (W1, E1)
+                           and second: derive b b' s box i v = Just (W2, E2)
+                           and E_def: E = E1 - E2
+        using Subtract.prems
+        by (auto simp: map2_eq_just)
+      obtain d1 where d1_member: d1 ∈ points s E1
+                  and d1_slope: (λt. ⟦u⟧[m] (x(i := t)))′(x i) = d1
+        using Subtract first
+        by blast
+      obtain d2 where d2_member: d2 ∈ points s E2
+                  and d2_slope: (λt. ⟦v⟧[m] (x(i := t)))′(x i) = d2
+        using Subtract second
+        by blast
+      have (λt. ⟦Subtract u v⟧[m] (x(i := t)))′(x i) = d1 - d2
+        using derivative_subtract[OF d1_slope d2_slope]
+        by (simp add: pointwise_abstractions)
+      then show ?case
+        using subtract_points[OF d1_member d2_member] E_def
+        by auto
+    next
+      case (Multiply u v W E)
+      obtain W1 E1 W2 E2 where first: derive b b' s box i u = Just (W1, E1)
+                           and second: derive b b' s box i v = Just (W2, E2)
+                           and E_def: E = product s E1 W2 + product s W1 E2
+        using Multiply.prems
+        by (auto simp: map2_eq_just)
+      obtain d1 where d1_member: d1 ∈ points s E1
+                  and d1_slope: (λt. ⟦u⟧[m] (x(i := t)))′(x i) = d1
+        using Multiply first
+        by blast
+      obtain d2 where d2_member: d2 ∈ points s E2
+                  and d2_slope: (λt. ⟦v⟧[m] (x(i := t)))′(x i) = d2
+        using Multiply second
+        by blast
+      have (λt. ⟦Multiply u v⟧[m] (x(i := t)))′(x i) = d1 ⋅ ⟦v⟧[m] x + ⟦u⟧[m] x ⋅ d2
+        using derivative_product[OF d1_slope d2_slope]
+        by (simp add: pointwise_abstractions)
+      then show ?case
+        using add_points[OF product_points[OF positive d1_member value[OF second]]
+            product_points[OF positive value[OF first] d2_member]] E_def
+        by auto
+    next
+      case (Inverse u W E)
+      obtain W1 E1 where first: derive b b' s box i u = Just (W1, E1)
+                     and inverted: invert s W1 = Just W
+                     and E_def: E = -product s (product s E1 W) W
+        using Inverse.prems
+        by auto
+      obtain d1 where d1_member: d1 ∈ points s E1
+                  and d1_slope: (λt. ⟦u⟧[m] (x(i := t)))′(x i) = d1
+        using Inverse first
+        by blast
+      let ?y = ⟦u⟧[m] x
+      have nonzero: ?y ≠ 0
+        using positive value[OF first] inverted
+        by (rule invert_nonzero)
+      have reciprocal: ?y⁻¹ ∈ points s W
+        using positive value[OF first] inverted
+        by (rule invert_points)
+      have (1 / (λt. ⟦u⟧[m] (x(i := t))))′(x i) = -d1 / (?y ⋅ ?y)
+        using derivative_inverse[OF d1_slope] nonzero
+        by simp
+      moreover have 1 / (λt. ⟦u⟧[m] (x(i := t))) = (λt. ⟦Inverse u⟧[m] (x(i := t)))
+        by (auto simp: pointwise_abstractions fraction.def)
+      moreover have -d1 / (?y ⋅ ?y) = -(d1 ⋅ ?y⁻¹ ⋅ ?y⁻¹)
+        by (simp add: fraction.def inverse_mul_distrib; ring)
+      ultimately have (λt. ⟦Inverse u⟧[m] (x(i := t)))′(x i) = -(d1 ⋅ ?y⁻¹ ⋅ ?y⁻¹)
+        by simp
+      then show ?case
+        using negate_points[OF product_points[OF positive product_points[OF positive d1_member reciprocal]
+            reciprocal]] E_def
+        by auto
+    next
+      case (SquareRoot u W E)
+      obtain W1 E1 W2 where first: derive b b' s box i u = Just (W1, E1)
+                        and W_def: W = square_root s W1
+                        and inverted: invert s (square_root s W1 + square_root s W1) = Just W2
+                        and E_def: E = product s E1 W2
+        using SquareRoot.prems
+        by auto
+      obtain d1 where d1_member: d1 ∈ points s E1
+                  and d1_slope: (λt. ⟦u⟧[m] (x(i := t)))′(x i) = d1
+        using SquareRoot first
+        by blast
+      let ?y = ⟦u⟧[m] x
+      have doubled: √?y + √?y ∈ points s (square_root s W1 + square_root s W1)
+        using square_root_points[OF positive value[OF first]]
+        by (auto intro: add_points)
+      have sum_nonzero: √?y + √?y ≠ 0
+        using positive doubled inverted
+        by (rule invert_nonzero)
+      have root_nonzero: 0 ≠ √?y
+      proof
+        assume zero: 0 = √?y
+        show ⊥
+          using sum_nonzero
+          by (simp flip: zero)
+      qed
+      have root_nonneg: 0 ≤ √?y
+        by simp
+      have 0 < √?y
+        using root_nonneg root_nonzero
+        by (rule le_neq_less)
+      then have radicand: 0 < ?y
+        by (simp add: sqrt_positive_iff)
+      have reciprocal: (√?y + √?y)⁻¹ ∈ points s W2
+        using positive doubled inverted
+        by (rule invert_points)
+      have outer: (λy. √y)′(⟦u⟧[m] (x(i := x i))) = 1 / (2 ⋅ √?y)
+        using SquareRoot.derivative_positive[OF canonical_square_root radicand]
+        by simp
+      have composite: (λy. √y) ∘ (λt. ⟦u⟧[m] (x(i := t))) = (λt. ⟦SquareRoot u⟧[m] (x(i := t)))
+        by (auto simp: compose.def)
+      have rearranged: 1 / (2 ⋅ √?y) ⋅ d1 = d1 ⋅ (√?y + √?y)⁻¹
+      proof -
+        have 2 ⋅ √?y = √?y + √?y
+          by ring
+        then show ?thesis
+          by (simp add: fraction.def; ring)
+      qed
+      have ((λy. √y) ∘ (λt. ⟦u⟧[m] (x(i := t))))′(x i) = 1 / (2 ⋅ √?y) ⋅ d1
+        using outer d1_slope
+        by (rule derivative_chain)
+      then have (λt. ⟦SquareRoot u⟧[m] (x(i := t)))′(x i) = d1 ⋅ (√?y + √?y)⁻¹
+        by (simp only: composite rearranged)
+      then show ?case
+        using product_points[OF positive d1_member reciprocal] E_def
+        by auto
+    next
+      case (Apply g u W E)
+      obtain W1 E1 E2 where first: derive b b' s box i u = Just (W1, E1)
+                        and evaluated: b g s W1 = Just W
+                        and slopes: b' g s W1 = Just E2
+                        and E_def: E = product s E2 E1
+        using Apply.prems
+        by (auto simp: map2_eq_just)
+      obtain d1 where d1_member: d1 ∈ points s E1
+                  and d1_slope: (λt. ⟦u⟧[m] (x(i := t)))′(x i) = d1
+        using Apply first
+        by blast
+      obtain d2 where d2_member: d2 ∈ points s E2
+                  and d2_slope: (m g)′(⟦u⟧[m] x) = d2
+        using derivatives positive value[OF first] slopes
+        by (auto simp: encloses_derivatives.def derivative_extension.def)
+      have outer: (m g)′(⟦u⟧[m] (x(i := x i))) = d2
+        using d2_slope
+        by simp
+      have composite: m g ∘ (λt. ⟦u⟧[m] (x(i := t))) = (λt. ⟦Apply g u⟧[m] (x(i := t)))
+        by (auto simp: compose.def)
+      have (m g ∘ (λt. ⟦u⟧[m] (x(i := t))))′(x i) = d2 ⋅ d1
+        using outer d1_slope
+        by (rule derivative_chain)
+      then have (λt. ⟦Apply g u⟧[m] (x(i := t)))′(x i) = d2 ⋅ d1
+        by (simp only: composite)
+      then show ?case
+        using product_points[OF positive d2_member d1_member] E_def
+        by auto
+    qed
+  qed
+end
+
+/// Monotonicity along a coordinate from a derivative enclosure of one sign.
+section Monotonicity
+
+context includes Arithmetic.Integer.Cast.Notation ExpressionNotation where
+  /// The derivative enclosure of $e$ along $x_i$ on a box encloses a
+  /// derivative of $t \mapsto ⟦e⟧[m]\,x(i := t)$ at every $t$ of the
+  /// $i$-th interval: moving $x_i$ within its interval keeps $x$ in the box
+  /// ([`derive_derivative`]).
+  lemma derive_slopes:
+      fixes α : {complete_ordered_field}
+        and x : ℕ → α
+    assumes primitives: encloses m b
+        and derivatives: encloses_derivatives m b'
+        and positive: 0 < s
+        and inside: x ∈ box_points s box
+        and interval: nth box i = Just J
+        and derived: derive b b' s box i e = Just (V, D)
+        and member: t ∈ points s J
+      shows ∃d ∈ points s D. (λu. ⟦e⟧[m] (x(i := u)))′(t) = d
+  proof -
+    have moved: x(i := t) ∈ box_points s box
+      using inside interval member
+      by (auto simp: box_points.def update.def)
+    have ∃d ∈ points s D. (λu. ⟦e⟧[m] (x(i := t)(i := u)))′(x(i := t) i) = d
+      using primitives derivatives positive moved derived
+      by (rule derive_derivative)
+    then show ?thesis
+      by simp
+  qed
+
+  /// **Monotone reduction to the lower face.** If the derivative enclosure
+  /// of $e$ along $x_i$ on a box is nonnegative, then $e$ is least, along
+  /// $x_i$, at the lower end $a$ of the $i$-th interval:
+  /// $⟦e⟧[m]\,x(i := a) \le ⟦e⟧[m]\,x$ for every point $x$ of the box.
+  ///
+  /// The function $t \mapsto ⟦e⟧[m]\,x(i := t)$ has a nonnegative derivative
+  /// at every point of $[a, x_i]$ ([`derive_slopes`]), so it is continuous
+  /// there and increases ([`slopes_nonnegative_increase`]). The grade `C`
+  /// comes from the mean value theorem.
+  theorem (at grade C) derive_increasing:
+      fixes α : {complete_ordered_field}
+        and x : ℕ → α
+    assumes primitives: encloses m b
+        and derivatives: encloses_derivatives m b'
+        and positive: 0 < s
+        and inside: x ∈ box_points s box
+        and interval: nth box i = Just J
+        and derived: derive b b' s box i e = Just (V, D)
+        and nonnegative: 0 ≤ left D
+      shows ⟦e⟧[m] (x(i := ↑(left J) / ↑s)) ≤ ⟦e⟧[m] x
+  proof -
+    let ?f = λu. ⟦e⟧[m] (x(i := u))
+    let ?a = ↑(left J) / ↑s
+    have x i ∈ points s J
+      using inside interval
+      by (auto simp: box_points.def)
+    then have lower: ?a ≤ x i and upper: x i ≤ ↑(right J) / ↑s
+      by (simp add: points.def)
+    have slopes: ∃d ∈ points s D. ?f′(t) = d if between: t ∈ [?a, x i] for t
+    proof -
+      have t ∈ points s J
+        using between upper
+        by (simp add: points.def; arith)
+      then show ?thesis
+        using primitives derivatives positive inside interval derived
+        by (auto intro: derive_slopes)
+    qed
+    have continuous: continuous_on [?a, x i] ?f
+      using slopes
+      by (auto intro: continuous_at_on derivative_continuous)
+    have increasing: ∀t ∈ ]?a, x i[. ∃d. ?f′(t) = d ∧ 0 ≤ d
+      using slopes positive nonnegative
+      by (auto simp: less.def intro: points_nonnegative)
+    have ?f ?a ≤ ?f (x i)
+      using continuous increasing lower
+      by (rule slopes_nonnegative_increase)
+    then show ?thesis
+      by simp
+  qed
+
+  /// **Monotone reduction to the upper face.** If the derivative enclosure
+  /// of $e$ along $x_i$ on a box is nonpositive, then $e$ is least, along
+  /// $x_i$, at the upper end $c$ of the $i$-th interval:
+  /// $⟦e⟧[m]\,x(i := c) \le ⟦e⟧[m]\,x$ for every point $x$ of the box, by
+  /// [`slopes_nonpositive_decrease`] on $[x_i, c]$.
+  theorem (at grade C) derive_decreasing:
+      fixes α : {complete_ordered_field}
+        and x : ℕ → α
+    assumes primitives: encloses m b
+        and derivatives: encloses_derivatives m b'
+        and positive: 0 < s
+        and inside: x ∈ box_points s box
+        and interval: nth box i = Just J
+        and derived: derive b b' s box i e = Just (V, D)
+        and nonpositive: right D ≤ 0
+      shows ⟦e⟧[m] (x(i := ↑(right J) / ↑s)) ≤ ⟦e⟧[m] x
+  proof -
+    let ?f = λu. ⟦e⟧[m] (x(i := u))
+    let ?c = ↑(right J) / ↑s
+    have x i ∈ points s J
+      using inside interval
+      by (auto simp: box_points.def)
+    then have lower: ↑(left J) / ↑s ≤ x i and upper: x i ≤ ?c
+      by (simp add: points.def)
+    have slopes: ∃d ∈ points s D. ?f′(t) = d if between: t ∈ [x i, ?c] for t
+    proof -
+      have t ∈ points s J
+        using between lower
+        by (simp add: points.def; arith)
+      then show ?thesis
+        using primitives derivatives positive inside interval derived
+        by (auto intro: derive_slopes)
+    qed
+    have continuous: continuous_on [x i, ?c] ?f
+      using slopes
+      by (auto intro: continuous_at_on derivative_continuous)
+    have decreasing: ∀t ∈ ]x i, ?c[. ∃d. ?f′(t) = d ∧ d ≤ 0
+      using slopes positive nonpositive
+      by (auto simp: less.def intro: points_nonpositive)
+    have ?f ?c ≤ ?f (x i)
+      using continuous decreasing upper
+      by (rule slopes_nonpositive_decrease)
+    then show ?thesis
+      by simp
+  qed
+end
+
+/// The mean value form: enclosing an expression by its value at the centre
+/// of a box and its derivatives across it.
+section Mean value form
+
+/// The mean value form of $e$ on a box at scale $s$, expanded about the
+/// midpoints $c_j$ of the coordinates $x_i, \ldots, x_{i+n-1}$ in turn: the
+/// enclosure of $e$ on the box with those coordinates fixed at their
+/// midpoints, plus, for each such coordinate of positive width, the
+/// deviation $X_j - c_j$ times the derivative enclosure $D_j$ along $x_j$.
+/// Each $D_j$ is evaluated on the box whose earlier coordinates are already
+/// fixed at their midpoints, which is tighter than on the whole box and is
+/// all that moving one coordinate at a time needs. `Nothing` when an
+/// enclosure fails or a coordinate has no interval.
+fun mean_value_form : (φ → ℤ → interval ℤ → maybe (interval ℤ)) → (φ → ℤ → interval ℤ → maybe (interval ℤ)) →
+    ℤ → expression φ → list (interval ℤ) → ℕ → ℕ → maybe (interval ℤ) where
+  mean_value_form b b' s e box i Zero = enclose b s box e |
+  mean_value_form b b' s e box i (Suc n) =
+    maybe.case Nothing
+      (λJ.
+        if left J <? right J then
+          (let C = (let c = (left J + right J) div 2 in Interval c c) in
+           map2 add (Maybe.map (λ(V, D). product s (J - C) D) (derive b b' s box i e))
+             (mean_value_form b b' s e (replace box i C) (Suc i) n))
+        else mean_value_form b b' s e box (Suc i) n)
+      (nth box i)
+
+context includes Arithmetic.Integer.Cast.Notation ExpressionNotation where
+  /// **Soundness of the mean value form.** At a positive scale, with sound
+  /// value and derivative enclosures of the primitives, a successful mean
+  /// value form of $e$ on a box encloses $⟦e⟧[m]\,x$ at every point $x$ of
+  /// the box.
+  ///
+  /// **Proof idea.** Induction on the number of coordinates expanded. Moving
+  /// $x_i$ to the midpoint $c$ of its interval $J$ keeps the point in the
+  /// box, so the derivative enclosure $D$ along $x_i$ holds on the whole
+  /// segment ([`derive_slopes`]), and the mean value theorem gives
+  /// $⟦e⟧[m]\,x - ⟦e⟧[m]\,x(i := c) = (x_i - c)\,d$ with $d$ in $D$
+  /// ([`slopes_mean_value`]). The moved point lies in the box with $x_i$
+  /// fixed at $c$ ([`box_points_replace`]), where the rest of the form
+  /// encloses its value; the interval sum and product enclose the total.
+  theorem (at grade C) mean_value_form_points:
+      fixes α : {complete_ordered_field}
+        and x : ℕ → α
+    assumes primitives: encloses m b
+        and derivatives: encloses_derivatives m b'
+        and positive: 0 < s
+        and inside: x ∈ box_points s box
+        and formed: mean_value_form b b' s e box i n = Just K
+      shows ⟦e⟧[m] x ∈ points s K
+  using inside formed
+  proof (induct n arbitrary: box i x K)
+    case (Zero B j y L)
+    then show ?case
+      using enclose_points[OF primitives positive]
+      by auto
+  next
+    case (Suc k B j y L)
+    obtain J where interval: nth B j = Just J
+      using Suc.prems
+      by (cases (nth B j)) auto
+    have member: y j ∈ points s J
+      using Suc.prems(1) interval
+      by (auto simp: box_points.def)
+    show ?case
+    proof (cases (left J <? right J))
+      case False
+      then have mean_value_form b b' s e B (Suc j) k = Just L
+        using Suc.prems interval
+        by simp
+      then show ?thesis
+        using Suc.IH Suc.prems(1)
+        by blast
+    next
+      case True
+      let ?c = (left J + right J) div 2
+      let ?C = Interval ?c ?c
+      obtain V D L2 where derived: derive b b' s B j e = Just (V, D)
+                      and rest: mean_value_form b b' s e (replace B j ?C) (Suc j) k = Just L2
+                      and L_def: L = product s (J - ?C) D + L2
+        using Suc.prems interval True
+        by (auto simp: map2_eq_just)
+      have ordered: left J < right J
+        using True
+        by simp
+      have between: left J ≤ ?c ∧ ?c ≤ right J
+      proof -
+        have 2 ⋅ ?c + (left J + right J) mod 2 = left J + right J
+          by (rule reconstruction)
+        moreover have 0 ≤ (left J + right J) mod 2 ∧ (left J + right J) mod 2 < 2
+          using remainder_nonneg[of (left J + right J) 2] remainder_less[of (left J + right J) 2]
+          by (simp add: numeral.simps)
+        ultimately show ?thesis
+          using ordered
+          by omega
+      qed
+      let ?t = (↑?c / ↑s : α)
+      have centre: ?t ∈ points s ?C
+        by (simp add: points.def)
+      have scaled: ↑?c ≤ ↑s ⋅ ?t ∧ ↑s ⋅ ?t ≤ (↑?c : α)
+        using centre member_points[OF positive, of ?t ?C]
+        by simp
+      have ↑(left J) ≤ (↑?c : α) ∧ (↑?c : α) ≤ ↑(right J)
+        using between
+        by (auto intro: of_int_mono)
+      then have centre_member: ?t ∈ points s J
+        using scaled member_points[OF positive, of ?t J]
+        by (auto intro: le_trans)
+      let ?f = λu. ⟦e⟧[m] (y(j := u))
+      have slopes: ∀u ∈ [↑(left J) / ↑s, ↑(right J) / ↑s]. ∃d. ?f′(u) = d ∧ d ∈ points s D
+        using derive_slopes[OF primitives derivatives positive Suc.prems(1) interval derived]
+        by (auto simp: points.def)
+      obtain d where slope: d ∈ points s D
+                 and secant: ?f (y j) - ?f ?t = (y j - ?t) ⋅ d
+        using slopes_mean_value[OF slopes, of ?t (y j)] centre_member member
+        by (auto simp: points.def)
+      have moved: y(j := ?t) ∈ box_points s (replace B j ?C)
+        using Suc.prems(1) centre
+        by (rule box_points_replace)
+      have expanded: ⟦e⟧[m] (y(j := ?t)) ∈ points s L2
+        using Suc.IH moved rest
+        by blast
+      have deviation: y j - ?t ∈ points s (J - ?C)
+        using member centre
+        by (rule subtract_points)
+      have (y j - ?t) ⋅ d ∈ points s (product s (J - ?C) D)
+        using positive deviation slope
+        by (rule product_points)
+      then have enclosed: (y j - ?t) ⋅ d + ⟦e⟧[m] (y(j := ?t)) ∈ points s L
+        using expanded
+        by (auto simp: L_def intro: add_points)
+      have identity: (y j - ?t) ⋅ d + ⟦e⟧[m] (y(j := ?t)) = ⟦e⟧[m] y
+        using secant
+        by (simp; arith)
+      show ?thesis
+        using enclosed
+        by (simp only: identity)
+    qed
+  qed
+end

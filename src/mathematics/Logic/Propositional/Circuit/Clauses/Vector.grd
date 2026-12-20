@@ -1,0 +1,2029 @@
+/// Bitvectors spelled by propositional variables, and the clauses that make
+/// them the results of bitwise operations.
+///
+/// A list of variables, least significant first, spells a bitvector under an
+/// assignment ([`decode`]); this is how bit-blasting reads an SMT-LIB
+/// bitvector term. Concatenation and extraction need no clauses: they append
+/// and slice the lists ([`decode_append`], [`decode_slice`]), and copies of
+/// one variable spell a uniform bitvector ([`decode_replicate`]). The bitwise
+/// operations are imposed position by position with the local gate clauses
+/// ([`and_vector_clauses_correct`] and its companions), and a control
+/// variable selects between two lists with multiplexer clauses
+/// ([`mux_vector_clauses_correct`]). Shifts by a constant
+/// amount also need no clauses: they rewire the variables, filling with a
+/// variable fixed to false ([`decode_shift_left_wiring`],
+/// [`decode_shift_right_wiring`]); the arithmetic right shift fills with a
+/// variable carrying the top bit ([`decode_sign_shift_right_wiring`]), such
+/// as the top variable itself ([`decode_arithmetic_shift_right_wiring`]). A
+/// barrel shifter shifts by a bitvector amount in stages, one for each bit of
+/// the amount, selecting between the previous stage and its rewiring
+/// ([`shift_left_barrel_clauses_sound`], [`shift_right_barrel_clauses_sound`]).
+/// A shift-and-add multiplier has a stage for each digit of the multiplier,
+/// adding the shifted multiplicand to a running sum when the digit is set
+/// ([`multiplier_clauses_correct`]).
+theory Logic.Propositional.Circuit.Clauses.Vector where
+
+open import Algebra.BigOperators.List
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Modulus
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Boolean.Bitwise
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.List.Padding
+open import Data.List.Prefix
+import Data.Maybe.Basic as Maybe
+open import Data.Word.Binary
+open import Data.Word.Bitvector.Arithmetic
+open import Data.Word.Bitvector.Basic
+open import Data.Word.Bitvector.Bitwise
+open import Data.Word.Bitvector.Blocks
+open import Data.Word.Bitvector.Extraction
+open import Data.Word.Bitvector.Order
+open import Data.Word.Bitvector.Resize
+open import Data.Word.Bitvector.Shift
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic as CNF
+import Logic.Propositional.CNF.Partial as Partial
+open import Logic.Propositional.Circuit.Clauses.Local
+open import Order.Linear
+
+/// Reading a list of variables as a bitvector.
+section Decoding
+
+/// The bitvector a list of variables spells under an assignment, least
+/// significant first.
+def decode : (α → bool) → list α → bitvector where
+  decode v xs = bitvector (length xs) (from_bits (map v xs))
+
+/// A list of variables spells a bitvector of its length.
+lemma size_decode [simp]:
+  fixes v : α → bool
+  shows size (decode v xs) = length xs
+by (simp add: decode.def)
+
+/// The value of a decoded bitvector is the number its digits assemble to.
+lemma value_decode [simp]:
+  fixes v : α → bool
+  shows value (decode v xs) = from_bits (map v xs)
+using from_bits_less[of (map v xs)]
+by (simp add: decode.def mod_less)
+
+/// A positive output clause asserts a nonzero decoded word. An empty wire
+/// block gives the empty clause, so the same statement covers width zero.
+lemma positive_clause_nonzero:
+  fixes v : α → bool
+  shows CNF.evaluate_clause v (map CNF.Positive xs) = True ⇔
+    value (decode v xs) ≠ Zero
+proof (induct xs)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons x remaining)
+  have readings: value (decode v (x # remaining)) =
+      (if v x then 1 else 0) + 2 ⋅ value (decode v remaining)
+    by (simp only: value_decode map.simps from_bits.simps)
+  show ?case
+    using Cons.IH readings
+    by (cases (v x)) (auto; omega)
+qed
+
+/// Equal values at the listed wires spell the same word.
+lemma decode_congruence:
+  assumes ∀x. x ∈ xs ⇒ v x = w x
+    shows decode v xs = decode w xs
+proof -
+  have map v xs = map w xs
+    using assms
+    by (simp add: map_eq_iff_pointwise)
+  then show ?thesis
+    by (simp only: decode.def)
+qed
+
+/// Appending explicit digits constructs exactly their word on the fresh
+/// consecutive coordinates after the earlier assignment.
+lemma decode_appended_digits:
+  fixes prefix digits : list bool
+  shows decode (padded_nth False (prefix ++ digits))
+    [length prefix ..< length prefix + length digits] =
+    bitvector (length digits) (from_bits digits)
+proof -
+  have offset: [length prefix + i | i ← [0 ..< length digits]] =
+      [length prefix ..< length prefix + length digits]
+    using interval_list_offset[of (length prefix) 0 (length digits)]
+    by simp
+  have readings: map (padded_nth False (prefix ++ digits))
+      [length prefix + i | i ← [0 ..< length digits]] = digits
+    by (simp add: list.map_compose compose_eq padded_nth_append_right padded_nth_initial_segment)
+  show ?thesis
+    using readings
+    by (simp only: offset decode.def length_interval_list; simp add: Arithmetic.Natural.Subtraction.add_sub_cancel)
+qed
+
+/// Every bitvector has an explicit finite fresh-block assignment, including
+/// the internal zero-width word. No word representation is chosen.
+lemma decode_appended_word:
+  fixes prefix : list bool
+    and word : bitvector
+  shows decode (padded_nth False (prefix ++ bits (size word) (value word)))
+    [length prefix ..< length prefix + size word] = word
+using decode_appended_digits[of prefix (bits (size word) (value word))]
+by (simp add: length_bits from_bits_bits)
+
+/// Concatenating supplied digit lists gives an explicit finite valuation
+/// for every consecutive block. All earlier assignment entries are retained.
+lemma decode_appended_digit_blocks:
+  fixes prefix : list bool
+    and payloads : list (list bool)
+  shows map (decode (padded_nth False (prefix ++ concat payloads)))
+    (interval_blocks (length prefix) (map length payloads)) =
+    [bitvector (length digits) (from_bits digits) | digits ← payloads]
+proof (induct payloads arbitrary: prefix)
+  case (Nil stored)
+  show ?case
+    by simp
+next
+  case (Cons digits remaining stored)
+  let ?extended = padded_nth False ((stored ++ digits) ++ concat remaining)
+  let ?earlier = padded_nth False (stored ++ digits)
+  have agree: ∀i. i ∈ [length stored ..< length stored + length digits] ⇒
+      ?extended i = ?earlier i
+  proof
+    fix i : ℕ
+    assume listed: i ∈ [length stored ..< length stored + length digits]
+    have inside: i < length (stored ++ digits)
+      using listed
+      by (simp add: member_interval_list)
+    show ?extended i = ?earlier i
+      by (rule padded_nth_append_left[OF inside])
+  qed
+  have head: decode ?extended [length stored ..< length stored + length digits] =
+      bitvector (length digits) (from_bits digits)
+    using decode_congruence[OF agree] decode_appended_digits[of stored digits]
+    by auto
+  show ?case
+    using head Cons.IH[of (stored ++ digits)]
+    by (simp add: append_assoc)
+qed
+
+/// Every supplied finite environment of words has a concrete finite input
+/// assignment on its compact variable blocks. Repeated occurrences of a
+/// variable share that block, rather than introducing independent words.
+lemma decode_input_words:
+  fixes prefix : list bool
+    and words : list bitvector
+  shows map (decode (padded_nth False
+      (prefix ++ concat [bits (size word) (value word) | word ← words])))
+    (interval_blocks (length prefix) (map size words)) = words
+using decode_appended_digit_blocks[of prefix ([bits (size word) (value word) | word ← words])]
+by (simp add: list.map_compose compose_eq length_bits from_bits_bits)
+
+/// The standard binary digits decode to their word at every width.
+lemma decode_bits [simp]:
+  shows decode identity (bits n number) = bitvector n number
+by (intro; rule extensionality)
+  (simp add: length_bits from_bits_bits)
+
+/// Extending a finite assignment preserves every observed earlier digit.
+lemma map_extends:
+  assumes assigned: Partial.extends v (nth prefix)
+      and inside: ∀i. i ∈ xs ⇒ i < length prefix
+    shows map v xs = map (padded_nth False prefix) xs
+proof -
+  have agree: v i = padded_nth False prefix i if listed: i ∈ xs for i
+  proof -
+    have bound: i < length prefix
+      using inside listed
+      by blast
+    have entry: nth prefix i = Maybe.Just (padded_nth False prefix i)
+      by (rule padded_nth_entry[OF bound])
+    then show ?thesis
+      using assigned
+      by (auto simp only: Partial.extends.def)
+  qed
+  show ?thesis
+    using agree
+    by (simp only: map_eq_iff_pointwise)
+qed
+
+/// Extensions of a finite Boolean assignment decode earlier wires exactly
+/// as its explicit completion does.
+lemma decode_extends:
+  assumes assigned: Partial.extends v (nth prefix)
+      and inside: ∀i. i ∈ xs ⇒ i < length prefix
+    shows decode v xs = decode (padded_nth False prefix) xs
+using map_extends[OF assigned inside]
+by (simp only: decode.def)
+
+/// Every total extension of the standard finite input assignment decodes
+/// the original word environment on its shared consecutive input blocks.
+/// Width zero contributes an empty block and requires no selected digit.
+lemma decode_input_words_extends:
+    fixes words : list bitvector
+  assumes assigned: Partial.extends v
+    (nth (concat [bits (size word) (value word) | word ← words]))
+    shows map (decode v) (interval_blocks 0 (map size words)) = words
+proof -
+  let ?prefix = concat [bits (size word) (value word) | word ← words]
+  let ?ports = interval_blocks 0 (map size words)
+  have prefix_length: length ?prefix = (Σword ← words. size word)
+    by (induct words) (simp add: length_bits)
+  have ports_end: concat ?ports = [0 ..< (Σword ← words. size word)]
+    by (simp add: concat_interval_blocks sum_map compose_eq)
+  have inputs: ∀i. i ∈ concat ?ports ⇒ i < length ?prefix
+    by (simp add: ports_end prefix_length member_interval_list)
+  have original: map (decode (padded_nth False ?prefix)) ?ports = words
+    using decode_input_words[of Nil words]
+    by simp
+  have same: decode v block = decode (padded_nth False ?prefix) block
+      if listed: block ∈ ?ports for block
+  proof -
+    have inside: ∀i. i ∈ block ⇒ i < length ?prefix
+      using listed inputs
+      by (auto simp: member_concat)
+    show ?thesis
+      by (rule decode_extends[OF assigned inside])
+  qed
+  have agreement: map (decode v) ?ports = map (decode (padded_nth False ?prefix)) ?ports
+    using same
+    by (simp only: map_eq_iff_pointwise)
+  show ?thesis
+    by (simp only: agreement original)
+qed
+
+/// Appending supplied digits fixes their fresh block in every extension.
+lemma decode_extends_appended_digits:
+  assumes Partial.extends v (nth (prefix ++ digits))
+    shows decode v [length prefix ..< length prefix + length digits] =
+      bitvector (length digits) (from_bits digits)
+proof -
+  have inside: ∀i. i ∈ [length prefix ..< length prefix + length digits] ⇒
+      i < length (prefix ++ digits)
+    by (simp add: member_interval_list)
+  show ?thesis
+    using decode_extends[OF assms inside] decode_appended_digits[of prefix digits]
+    by auto
+qed
+
+/// Every total extension reads the appended Boolean digits exactly on their
+/// fresh consecutive block, with no positivity assumption on its length.
+lemma map_extends_appended_digits:
+  assumes assigned: Partial.extends v (nth (prefix ++ digits))
+    shows map v [length prefix ..< length prefix + length digits] = digits
+proof -
+  have decoded: decode v [length prefix ..< length prefix + length digits] =
+      bitvector (length digits) (from_bits digits)
+    by (rule decode_extends_appended_digits[OF assigned])
+  have lengths: length (map v [length prefix ..< length prefix + length digits]) = length digits
+    by (simp add: length_interval_list Arithmetic.Natural.Subtraction.add_sub_cancel)
+  have value (decode v [length prefix ..< length prefix + length digits]) =
+      value (bitvector (length digits) (from_bits digits))
+    by (simp only: decoded)
+  then have values:
+      from_bits (map v [length prefix ..< length prefix + length digits]) = from_bits digits
+    by (simp add: mod_less[OF from_bits_less])
+  show ?thesis
+    by (rule from_bits_injective[OF lengths values])
+qed
+
+/// Every extension of a supplied word's digits spells that same word.
+lemma decode_extends_appended_word:
+  assumes Partial.extends v (nth (prefix ++ bits (size word) (value word)))
+    shows decode v [length prefix ..< length prefix + size word] = word
+using decode_extends_appended_digits[OF assms]
+by (simp add: length_bits from_bits_bits)
+
+/// A single variable spells the bitvector of its value.
+lemma decode_single [simp]:
+  fixes v : α → bool
+  shows decode v [x] = of_bool (v x)
+proof (rule extensionality)
+  show size (decode v [x]) = size (of_bool (v x))
+    by simp
+next
+  show value (decode v [x]) = value (of_bool (v x))
+    by (cases (v x)) (simp add: from_bits.simps)
+qed
+
+/// Appending variables above others concatenates their bitvectors, the
+/// appended variables on top.
+lemma decode_append:
+  fixes v : α → bool
+  shows decode v (xs ++ ys) = decode v ys ∥ decode v xs
+proof (rule extensionality)
+  show size (decode v (xs ++ ys)) = size (decode v ys ∥ decode v xs)
+    by (simp only: size_decode size_concatenate length_append; ring)
+next
+  show value (decode v (xs ++ ys)) = value (decode v ys ∥ decode v xs)
+    by (simp only: value_decode value_concatenate size_decode map_append from_bits_append
+      length_map; ring)
+qed
+
+/// A variable placed below others is the lowest bit of their bitvector.
+lemma decode_cons:
+  fixes v : α → bool
+  shows decode v (x # xs) = decode v xs ∥ of_bool (v x)
+using decode_append[of v (x # Nil) xs]
+by simp
+
+/// The variables from position `lo` to position `hi` spell the bits of the
+/// whole list's bitvector from `hi` down to `lo`.
+lemma decode_slice:
+    fixes v : α → bool
+  assumes inside: hi < length xs
+    shows decode v (take (hi + 1 - lo) (drop lo xs)) = (decode v xs)[hi : lo]
+proof (rule extensionality)
+  have fits: hi + 1 - lo ≤ length (drop lo xs)
+    using inside
+    by (simp; omega)
+  have length (take (hi + 1 - lo) (drop lo xs)) = hi + 1 - lo
+    using length_take[of (drop lo xs)] fits
+    by blast
+  then show size (decode v (take (hi + 1 - lo) (drop lo xs))) = size (decode v xs)[hi : lo]
+    by simp
+next
+  have digits: from_bits (map v (take (hi + 1 - lo) (drop lo xs))) =
+      from_bits (map v xs) div 2 ^ lo mod 2 ^ (hi + 1 - lo)
+  proof -
+    have from_bits (map v (take (hi + 1 - lo) (drop lo xs))) =
+        from_bits (take (hi + 1 - lo) (map v (drop lo xs)))
+      using take_map[of (drop lo xs) v]
+      by simp
+    also have ... = from_bits (map v (drop lo xs)) mod 2 ^ (hi + 1 - lo)
+      using from_bits_take[of (map v (drop lo xs))]
+      by blast
+    also have ... = from_bits (drop lo (map v xs)) mod 2 ^ (hi + 1 - lo)
+      by (simp only: drop_map)
+    also have ... = from_bits (map v xs) div 2 ^ lo mod 2 ^ (hi + 1 - lo)
+      by (simp only: from_bits_drop)
+    finally show ?thesis
+      by (exact this)
+  qed
+  show value (decode v (take (hi + 1 - lo) (drop lo xs))) = value (decode v xs)[hi : lo]
+    by (simp only: value_decode subrange.def value_bitvector digits)
+qed
+
+/// Clauses that make one list of variables spell a bitwise operation of two
+/// others.
+section Bitwise clauses
+
+/// The clauses of a two-input gate, position by position, up to the end of
+/// the shortest list.
+fun pointwise_clauses : (α → α → α → cnf α) → list α → list α → list α →
+    cnf α where
+  pointwise_clauses gate [] firsts seconds = [] |
+  pointwise_clauses gate (output # outputs) [] seconds = [] |
+  pointwise_clauses gate (output # outputs) (first # firsts) [] = [] |
+  pointwise_clauses gate (output # outputs) (first # firsts) (second # seconds) =
+    gate output first second ++ pointwise_clauses gate outputs firsts seconds
+
+/// The clauses of negation, position by position, up to the end of the
+/// shorter list.
+fun not_vector_clauses : list α → list α → cnf α where
+  not_vector_clauses [] inputs = [] |
+  not_vector_clauses (output # outputs) [] = [] |
+  not_vector_clauses (output # outputs) (input # inputs) =
+    not_clauses output input ++ not_vector_clauses outputs inputs
+
+/// A bitvector of size zero is the decoding of the empty list.
+lemma decode_nil_unique:
+    fixes b : bitvector
+      and v : α → bool
+  assumes empty: size b = Zero
+    shows decode v [] = b
+proof (rule extensionality)
+  show size (decode v []) = size b
+    using empty
+    by simp
+next
+  have value b < 1
+    using value_less[of b] empty
+    by simp
+  then show value (decode v []) = value b
+    by (simp add: from_bits.simps; omega)
+qed
+
+/// Concatenations with a single bit on the bottom are equal exactly when the
+/// tops and the bits are.
+lemma concatenate_of_bool_iff:
+  fixes a c : bitvector
+    and p q : bool
+  shows a ∥ of_bool p = c ∥ of_bool q ⇔ a = c ∧ p = q
+proof
+  assume joined: a ∥ of_bool p = c ∥ of_bool q
+  have parts: a = c ∧ of_bool p = of_bool q
+    using joined
+    by (rule concatenate_injective) simp
+  then show a = c ∧ p = q
+    using of_bool_injective
+    by blast
+next
+  assume same: a = c ∧ p = q
+  then show a ∥ of_bool p = c ∥ of_bool q
+    by simp
+qed
+
+/// Unit clauses fixing output wires to supplied digits, least significant
+/// first. An incompatible length is rejected by the caller.
+fun constant_vector_clauses : list α → list bool → cnf α where
+  constant_vector_clauses [] digits = [] |
+  constant_vector_clauses (output # outputs) [] = [] |
+  constant_vector_clauses (output # outputs) (digit # digits) =
+    [if digit then Positive output else Negative output] # constant_vector_clauses outputs digits
+
+/// Constant clauses impose exactly the supplied bitvector, including the
+/// empty vector, when the output width agrees with the digit count.
+lemma constant_vector_clauses_correct:
+    fixes v : α → bool
+  assumes lengths: length digits = length outputs
+    shows CNF.evaluate v (constant_vector_clauses outputs digits) = True ⇔
+          decode v outputs = decode identity digits
+using lengths
+proof (induct outputs arbitrary: digits)
+  case (Nil supplied)
+  have empty: supplied = []
+    using Nil.prems
+    by (cases supplied) auto
+  show ?case
+    by (simp add: empty decode.def)
+next
+  case (Cons output remaining supplied)
+  obtain digit rest where digits_split: supplied = digit # rest
+    using Cons.prems
+    by (cases supplied) auto
+  have sizes: length rest = length remaining
+    using Cons.prems digits_split
+    by simp
+  have tail: CNF.evaluate v (constant_vector_clauses remaining rest) = True ⇔
+      decode v remaining = decode identity rest
+    using Cons.IH[OF sizes]
+    by assumption
+  show ?case
+    using tail
+    by (cases digit; auto simp: digits_split decode_cons concatenate_of_bool_iff identity.def true_iff false_iff)
+qed
+
+/// Gate clauses applied position by position make the output variables spell
+/// the bitwise operation of the input bitvectors, whenever the gate clauses
+/// impose the operation's truth table and the operation acts bit by bit.
+lemma pointwise_clauses_correct:
+    fixes v : α → bool
+      and combine : bitvector → bitvector → bitvector
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+      and gate: ∀o f s. CNF.evaluate v (gate o f s) = True ⇔ v o = operation (v f) (v s)
+      and sized: ∀a c. size (combine a c) = size a
+      and blocks: ∀a b c d. size a = size c ⇒ size b = size d ⇒
+        combine (a ∥ b) (c ∥ d) = combine a c ∥ combine b d
+      and single: ∀p q. combine (of_bool p) (of_bool q) = of_bool (operation p q)
+    shows CNF.evaluate v (pointwise_clauses gate outputs firsts seconds) = True ⇔
+      decode v outputs = combine (decode v firsts) (decode v seconds)
+using first_length second_length
+proof (induct outputs arbitrary: firsts seconds)
+  case (Nil left right)
+  have left_empty: left = []
+    using Nil.prems
+    by (cases left) auto
+  have empty: size (combine (decode v left) (decode v right)) = Zero
+    using sized left_empty
+    by simp
+  have decode v [] = combine (decode v left) (decode v right)
+    using empty
+    by (rule decode_nil_unique)
+  then show ?case
+    by (simp add: pointwise_clauses.simps)
+next
+  case (Cons output later left right)
+  obtain first first_rest where first_split: left = first # first_rest
+    using Cons.prems
+    by (cases left) auto
+  obtain second second_rest where second_split: right = second # second_rest
+    using Cons.prems
+    by (cases right) auto
+  have first_rest_length: length first_rest = length later
+    using Cons.prems first_split
+    by simp
+  have second_rest_length: length second_rest = length later
+    using Cons.prems second_split
+    by simp
+  have rest: CNF.evaluate v (pointwise_clauses gate later first_rest second_rest) = True ⇔
+      decode v later = combine (decode v first_rest) (decode v second_rest)
+    using Cons.IH first_rest_length second_rest_length
+    by blast
+  have joined: combine (decode v left) (decode v right) =
+      combine (decode v first_rest) (decode v second_rest) ∥
+        of_bool (operation (v first) (v second))
+    using first_rest_length second_rest_length
+    by (simp add: first_split second_split decode_cons blocks single)
+  have divided: CNF.evaluate v (pointwise_clauses gate (output # later) left right) = True ⇔
+      CNF.evaluate v (gate output first second) = True ∧
+        CNF.evaluate v (pointwise_clauses gate later first_rest second_rest) = True
+    by (simp add: first_split second_split pointwise_clauses.simps true_iff)
+  show ?case
+    by (simp only: divided gate rest joined decode_cons concatenate_of_bool_iff; blast)
+qed
+
+/// Negation clauses applied position by position make the output variables
+/// spell the complement of the input bitvector.
+lemma not_vector_clauses_correct:
+    fixes v : α → bool
+  assumes lengths: length inputs = length outputs
+    shows CNF.evaluate v (not_vector_clauses outputs inputs) = True ⇔
+      decode v outputs = NOT (decode v inputs)
+using lengths
+proof (induct outputs arbitrary: inputs)
+  case (Nil operand)
+  have operand_empty: operand = []
+    using Nil.prems
+    by (cases operand) auto
+  have decode v [] = NOT (decode v operand)
+    by (rule decode_nil_unique) (simp add: operand_empty)
+  then show ?case
+    by (simp add: not_vector_clauses.simps)
+next
+  case (Cons output later operand)
+  obtain input input_rest where split_inputs: operand = input # input_rest
+    using Cons.prems
+    by (cases operand) auto
+  have rest_length: length input_rest = length later
+    using Cons.prems split_inputs
+    by simp
+  have rest: CNF.evaluate v (not_vector_clauses later input_rest) = True ⇔
+      decode v later = NOT (decode v input_rest)
+    using Cons.IH rest_length
+    by blast
+  have joined: NOT (decode v operand) = NOT (decode v input_rest) ∥ of_bool (notb (v input))
+    by (simp add: split_inputs decode_cons bitwise_not_concatenate)
+  have divided: CNF.evaluate v (not_vector_clauses (output # later) operand) = True ⇔
+      CNF.evaluate v (not_clauses output input) = True ∧
+        CNF.evaluate v (not_vector_clauses later input_rest) = True
+    by (simp add: split_inputs not_vector_clauses.simps true_iff)
+  show ?case
+    by (simp only: divided not_clauses_correct rest joined decode_cons concatenate_of_bool_iff;
+      blast)
+qed
+
+/// Conjunction clauses position by position make the output variables spell
+/// the conjunction of the input bitvectors of their length.
+lemma and_vector_clauses_correct:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+    shows CNF.evaluate v (pointwise_clauses and_clauses outputs firsts seconds) = True ⇔
+      decode v outputs = decode v firsts AND decode v seconds
+by (rule pointwise_clauses_correct[OF first_length second_length])
+  (auto simp: and_clauses_correct bitwise_and_concatenate)
+
+/// Disjunction clauses position by position make the output variables spell
+/// the disjunction of the input bitvectors of their length.
+lemma or_vector_clauses_correct:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+    shows CNF.evaluate v (pointwise_clauses or_clauses outputs firsts seconds) = True ⇔
+      decode v outputs = decode v firsts OR decode v seconds
+by (rule pointwise_clauses_correct[OF first_length second_length])
+  (auto simp: or_clauses_correct bitwise_or_concatenate)
+
+/// Exclusive-disjunction clauses position by position make the output
+/// variables spell the exclusive disjunction of the input bitvectors of their
+/// length.
+lemma xor_vector_clauses_correct:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+    shows CNF.evaluate v (pointwise_clauses xor_clauses outputs firsts seconds) = True ⇔
+      decode v outputs = decode v firsts XOR decode v seconds
+by (rule pointwise_clauses_correct[OF first_length second_length])
+  (auto simp: xor_clauses_correct bitwise_xor_concatenate)
+
+/// Clauses that make one list of variables spell one of two others, as a
+/// control variable selects.
+section Selection clauses
+
+/// Multiplexer clauses position by position: each output takes the high
+/// input when the control variable holds, and the low input otherwise. The
+/// lists are read up to the end of the shortest.
+fun mux_vector_clauses : α → list α → list α → list α → cnf α where
+  mux_vector_clauses control [] highs lows = [] |
+  mux_vector_clauses control (output # outputs) [] lows = [] |
+  mux_vector_clauses control (output # outputs) (high # highs) [] = [] |
+  mux_vector_clauses control (output # outputs) (high # highs) (low # lows) =
+    mux_clauses output control high low ++ mux_vector_clauses control outputs highs lows
+
+/// Multiplexer clauses position by position make the output variables spell
+/// the high bitvector when the control variable holds, and the low one
+/// otherwise.
+lemma mux_vector_clauses_correct:
+    fixes v : α → bool
+  assumes high_length: length highs = length outputs
+      and low_length: length lows = length outputs
+    shows CNF.evaluate v (mux_vector_clauses control outputs highs lows) = True ⇔
+      decode v outputs = (if v control then decode v highs else decode v lows)
+using high_length low_length
+proof (induct outputs arbitrary: highs lows)
+  case (Nil left right)
+  have left_empty: left = []
+    using Nil.prems
+    by (cases left) auto
+  have right_empty: right = []
+    using Nil.prems
+    by (cases right) auto
+  show ?case
+    by (simp add: left_empty right_empty mux_vector_clauses.simps)
+next
+  case (Cons output later left right)
+  obtain high high_rest where high_split: left = high # high_rest
+    using Cons.prems
+    by (cases left) auto
+  obtain low low_rest where low_split: right = low # low_rest
+    using Cons.prems
+    by (cases right) auto
+  have high_rest_length: length high_rest = length later
+    using Cons.prems high_split
+    by simp
+  have low_rest_length: length low_rest = length later
+    using Cons.prems low_split
+    by simp
+  have rest: CNF.evaluate v (mux_vector_clauses control later high_rest low_rest) = True ⇔
+      decode v later = (if v control then decode v high_rest else decode v low_rest)
+    using Cons.IH high_rest_length low_rest_length
+    by blast
+  have divided: CNF.evaluate v (mux_vector_clauses control (output # later) left right) = True ⇔
+      CNF.evaluate v (mux_clauses output control high low) = True ∧
+        CNF.evaluate v (mux_vector_clauses control later high_rest low_rest) = True
+    by (simp add: high_split low_split mux_vector_clauses.simps true_iff)
+  show ?case
+  proof (cases (v control))
+    case True
+    have set: v control = True
+      using True
+      by simp
+    show ?thesis
+      by (simp only: divided mux_clauses_correct rest set bool.case.simps;
+        simp only: high_split decode_cons concatenate_of_bool_iff; blast)
+  next
+    case False
+    have clear: v control = False
+      using False
+      by simp
+    show ?thesis
+      by (simp only: divided mux_clauses_correct rest clear bool.case.simps;
+        simp only: low_split decode_cons concatenate_of_bool_iff; blast)
+  qed
+qed
+
+/// Clauses that make one list of variables spell the sum of two others.
+section Addition clauses
+
+/// The clauses of a ripple-carry adder. At each position the output is the
+/// parity, and the next carry variable the majority, of the two inputs and
+/// the incoming carry: `carry` at the lowest position, and the previous carry
+/// variable above it. The lists are read up to the end of the shortest.
+fun adder_clauses : α → list α → list α → list α → list α → cnf α where
+  adder_clauses carry [] firsts seconds carries = [] |
+  adder_clauses carry (output # outputs) [] seconds carries = [] |
+  adder_clauses carry (output # outputs) (first # firsts) [] carries = [] |
+  adder_clauses carry (output # outputs) (first # firsts) (second # seconds) [] = [] |
+  adder_clauses carry (output # outputs) (first # firsts) (second # seconds) (upper # carries) =
+    parity_clauses output first second carry ++ majority_clauses upper first second carry ++
+      adder_clauses upper outputs firsts seconds carries
+
+/// The value of the last carry of a chain of variables is the last carry of
+/// their values.
+lemma carry_out_map:
+  fixes v : α → β
+  shows v (carry_out carry carries) = carry_out (v carry) (map v carries)
+by (induct carries arbitrary: carry) (simp add: carry_out.simps)
+
+/// The adder clauses hold exactly when every carry variable holds the carry
+/// of ripple-carry addition and every output variable its sum digit.
+lemma adder_clauses_correct:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+      and carries_length: length carries = length outputs
+    shows CNF.evaluate v (adder_clauses carry outputs firsts seconds carries) = True ⇔
+      map v carries = ripple_carries (v carry) (map v firsts) (map v seconds) ∧
+        map v outputs = ripple_sums (v carry) (map v firsts) (map v seconds)
+using first_length second_length carries_length
+proof (induct outputs arbitrary: carry firsts seconds carries)
+  case (Nil carry_in left right chain)
+  have left_empty: left = []
+    using Nil.prems
+    by (cases left) auto
+  have chain_empty: chain = []
+    using Nil.prems
+    by (cases chain) auto
+  show ?case
+    by (simp add: left_empty chain_empty adder_clauses.simps ripple_carries.simps
+      ripple_sums.simps)
+next
+  case (Cons output later carry_in left right chain)
+  obtain first first_rest where first_split: left = first # first_rest
+    using Cons.prems
+    by (cases left) auto
+  obtain second second_rest where second_split: right = second # second_rest
+    using Cons.prems
+    by (cases right) auto
+  obtain upper chain_rest where chain_split: chain = upper # chain_rest
+    using Cons.prems
+    by (cases chain) auto
+  have rest: CNF.evaluate v (adder_clauses upper later first_rest second_rest chain_rest) = True ⇔
+      map v chain_rest = ripple_carries (v upper) (map v first_rest) (map v second_rest) ∧
+        map v later = ripple_sums (v upper) (map v first_rest) (map v second_rest)
+    using Cons.IH Cons.prems first_split second_split chain_split
+    by simp
+  have divided: CNF.evaluate v (adder_clauses carry_in (output # later) left right chain) = True ⇔
+      CNF.evaluate v (parity_clauses output first second carry_in) = True ∧
+        CNF.evaluate v (majority_clauses upper first second carry_in) = True ∧
+          CNF.evaluate v (adder_clauses upper later first_rest second_rest chain_rest) = True
+    by (simp add: first_split second_split chain_split adder_clauses.simps true_iff)
+  have parity: CNF.evaluate v (parity_clauses output first second carry_in) = True ⇔
+      v output = exclusive_or (exclusive_or (v first) (v second)) (v carry_in)
+    by (rule parity_clauses_correct)
+  have carried: CNF.evaluate v (majority_clauses upper first second carry_in) = True ⇔
+      v upper = majority (v first) (v second) (v carry_in)
+    by (simp only: majority_clauses_correct majority.def)
+  have carries_step: map v chain = ripple_carries (v carry_in) (map v left) (map v right) ⇔
+      v upper = majority (v first) (v second) (v carry_in) ∧
+        map v chain_rest =
+          ripple_carries (majority (v first) (v second) (v carry_in)) (map v first_rest)
+            (map v second_rest)
+    by (simp add: first_split second_split chain_split ripple_carries.simps)
+  have sums_step: map v (output # later) = ripple_sums (v carry_in) (map v left) (map v right) ⇔
+      v output = exclusive_or (exclusive_or (v first) (v second)) (v carry_in) ∧
+        map v later =
+          ripple_sums (majority (v first) (v second) (v carry_in)) (map v first_rest)
+            (map v second_rest)
+    by (simp add: first_split second_split ripple_sums.simps)
+  show ?case
+    by (simp only: divided parity carried rest carries_step sums_step; auto)
+qed
+
+/// When the adder clauses hold, the outputs with the last carry above them
+/// spell the sum of the inputs and the incoming carry.
+lemma adder_clauses_sound:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+      and carries_length: length carries = length outputs
+      and holds: CNF.evaluate v (adder_clauses carry outputs firsts seconds carries) = True
+    shows from_bits (map v outputs) +
+        2 ^ length outputs ⋅ (if v (carry_out carry carries) then 1 else 0) =
+      from_bits (map v firsts) + from_bits (map v seconds) + (if v carry then 1 else 0)
+proof -
+  have exact: map v carries = ripple_carries (v carry) (map v firsts) (map v seconds) ∧
+      map v outputs = ripple_sums (v carry) (map v firsts) (map v seconds)
+    using holds adder_clauses_correct[OF first_length second_length carries_length]
+    by blast
+  have lengths: length (map v seconds) = length (map v firsts)
+    using first_length second_length
+    by simp
+  have widths: length outputs = length (map v firsts)
+    using first_length
+    by simp
+  show ?thesis
+    using from_bits_ripple_sums[OF lengths, of (v carry)] exact
+    by (simp only: carry_out_map widths)
+qed
+
+/// When the adder clauses hold with a false incoming carry, the outputs spell
+/// the sum of the input bitvectors.
+lemma adder_clauses_add:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+      and carries_length: length carries = length outputs
+      and holds: CNF.evaluate v (adder_clauses carry outputs firsts seconds carries) = True
+      and clear: v carry = False
+    shows decode v outputs = decode v firsts + decode v seconds
+proof (rule extensionality)
+  show size (decode v outputs) = size (decode v firsts + decode v seconds)
+    using first_length
+    by simp
+next
+  let ?top = ((if v (carry_out carry carries) then 1 else 0) : ℕ)
+  have counted: from_bits (map v outputs) + 2 ^ length outputs ⋅ ?top =
+      from_bits (map v firsts) + from_bits (map v seconds)
+    using adder_clauses_sound[OF first_length second_length carries_length holds] clear
+    by simp
+  have below: from_bits (map v outputs) < 2 ^ length outputs
+    using from_bits_less[of (map v outputs)]
+    by simp
+  have swapped: from_bits (map v outputs) + 2 ^ length outputs ⋅ ?top =
+      2 ^ length outputs ⋅ ?top + from_bits (map v outputs)
+    by ring
+  have (from_bits (map v firsts) + from_bits (map v seconds)) mod 2 ^ length outputs =
+      (from_bits (map v outputs) + 2 ^ length outputs ⋅ ?top) mod 2 ^ length outputs
+    by (simp only: counted)
+  also have ... = (2 ^ length outputs ⋅ ?top + from_bits (map v outputs)) mod 2 ^ length outputs
+    by (simp only: swapped)
+  also have ... = from_bits (map v outputs) mod 2 ^ length outputs
+    by (rule add_multiple_mod)
+  also have ... = from_bits (map v outputs)
+    using below
+    by (rule mod_less)
+  finally have reduced:
+      (from_bits (map v firsts) + from_bits (map v seconds)) mod 2 ^ length outputs =
+        from_bits (map v outputs)
+    by (exact this)
+  show value (decode v outputs) = value (decode v firsts + decode v seconds)
+    using first_length reduced
+    by simp
+qed
+
+/// When negation clauses complement the second operand into fresh variables
+/// and the adder clauses add those to the first with a true incoming carry,
+/// the outputs spell the difference of the input bitvectors.
+lemma adder_clauses_subtract:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+      and complement_length: length complements = length outputs
+      and carries_length: length carries = length outputs
+      and complemented: CNF.evaluate v (not_vector_clauses complements seconds) = True
+      and holds: CNF.evaluate v (adder_clauses carry outputs firsts complements carries) = True
+      and set: v carry = True
+    shows decode v outputs = decode v firsts - decode v seconds
+proof (rule extensionality)
+  show size (decode v outputs) = size (decode v firsts - decode v seconds)
+    using first_length
+    by simp
+next
+  let ?top = ((if v (carry_out carry carries) then 1 else 0) : ℕ)
+  have matched: length seconds = length complements
+    using second_length complement_length
+    by simp
+  have negated: decode v complements = NOT (decode v seconds)
+    using complemented not_vector_clauses_correct[OF matched]
+    by blast
+  have counted: from_bits (map v outputs) + 2 ^ length outputs ⋅ ?top =
+      from_bits (map v firsts) + from_bits (map v complements) + 1
+    using adder_clauses_sound[OF first_length complement_length carries_length holds] set
+    by simp
+  have 2 ^ length outputs ⋅ ?top + from_bits (map v outputs) =
+      from_bits (map v outputs) + 2 ^ length outputs ⋅ ?top
+    by ring
+  also have ... = from_bits (map v firsts) + from_bits (map v complements) + 1
+    by (rule counted)
+  finally have ordered: 2 ^ length outputs ⋅ ?top + from_bits (map v outputs) =
+      from_bits (map v firsts) + from_bits (map v complements) + 1
+    by (exact this)
+  have below: from_bits (map v outputs) < 2 ^ length outputs
+    using from_bits_less[of (map v outputs)]
+    by simp
+  have reduced:
+      (from_bits (map v firsts) + from_bits (map v complements) + 1) mod 2 ^ length outputs =
+        from_bits (map v outputs)
+    using divide_characterisation[OF ordered below]
+    by blast
+  have sizes: size (decode v firsts) = size (decode v seconds)
+    using first_length second_length
+    by simp
+  have value (decode v outputs) = from_bits (map v outputs)
+    by (rule value_decode)
+  also have ... = (from_bits (map v firsts) + value (decode v complements) + 1) mod
+      2 ^ length outputs
+    by (simp only: value_decode reduced)
+  also have ... = (from_bits (map v firsts) + value (NOT (decode v seconds)) + 1) mod
+      2 ^ length firsts
+    by (simp only: negated first_length)
+  also have ... = value (decode v firsts - decode v seconds)
+    by (simp only: value_subtract_complement[OF sizes] value_decode size_decode)
+  finally show value (decode v outputs) = value (decode v firsts - decode v seconds)
+    by (exact this)
+qed
+
+/// When the first operand of the subtraction clauses spells zero, the
+/// outputs spell the negation of the second operand: the clauses negate by
+/// complementing and adding one.
+lemma adder_clauses_negate:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+      and complement_length: length complements = length outputs
+      and carries_length: length carries = length outputs
+      and cleared: decode v firsts = bitvector (length outputs) 0
+      and complemented: CNF.evaluate v (not_vector_clauses complements seconds) = True
+      and holds: CNF.evaluate v (adder_clauses carry outputs firsts complements carries) = True
+      and set: v carry = True
+    shows decode v outputs = -decode v seconds
+proof -
+  have sizes: size (decode v seconds) = length outputs
+    using second_length
+    by simp
+  have decode v outputs = decode v firsts - decode v seconds
+    by (rule adder_clauses_subtract[OF first_length second_length complement_length
+      carries_length complemented holds set])
+  also have ... = bitvector (size (decode v seconds)) 0 - decode v seconds
+    by (simp only: cleared sizes)
+  also have ... = -decode v seconds
+    by (rule zero_subtract)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// Clauses that make one variable say how the bitvectors spelled by two
+/// lists of variables compare.
+section Comparison clauses
+
+/// When the subtraction clauses hold, the last carry is set exactly when
+/// the second operand is at most the first: subtracting a larger operand
+/// borrows.
+lemma adder_clauses_borrow:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+      and complement_length: length complements = length outputs
+      and carries_length: length carries = length outputs
+      and complemented: CNF.evaluate v (not_vector_clauses complements seconds) = True
+      and holds: CNF.evaluate v (adder_clauses carry outputs firsts complements carries) = True
+      and set: v carry = True
+    shows v (carry_out carry carries) = True ⇔ decode v seconds ≤ decode v firsts
+proof -
+  let ?top = ((if v (carry_out carry carries) then 1 else 0) : ℕ)
+  let ?first = from_bits (map v firsts)
+  let ?second = from_bits (map v seconds)
+  have matched: length seconds = length complements
+    using second_length complement_length
+    by simp
+  have negated: decode v complements = NOT (decode v seconds)
+    using complemented not_vector_clauses_correct[OF matched]
+    by blast
+  have second_below: ?second < 2 ^ length outputs
+    using from_bits_less[of (map v seconds)] second_length
+    by simp
+  have small: 2 ^ length outputs - 1 - ?second < 2 ^ length outputs
+    using second_below
+    by omega
+  have from_bits (map v complements) = value (decode v complements)
+    by simp
+  also have ... = value (NOT (decode v seconds))
+    by (simp only: negated)
+  also have ... = 2 ^ length outputs - 1 - ?second
+    using small second_length
+    by (simp add: bit_not_bitvector.unfoldings mod_less)
+  finally have complement_value:
+      from_bits (map v complements) = 2 ^ length outputs - 1 - ?second
+    by (exact this)
+  have counted: from_bits (map v outputs) + 2 ^ length outputs ⋅ ?top =
+      ?first + from_bits (map v complements) + 1
+    using adder_clauses_sound[OF first_length complement_length carries_length holds] set
+    by simp
+  have below: from_bits (map v outputs) < 2 ^ length outputs
+    using from_bits_less[of (map v outputs)]
+    by simp
+  have compared: decode v seconds ≤ decode v firsts ⇔ ?second ≤ ?first
+    by simp
+  show ?thesis
+  proof (cases (v (carry_out carry carries)))
+    case True
+    have from_bits (map v outputs) + 2 ^ length outputs =
+        ?first + (2 ^ length outputs - 1 - ?second) + 1
+      using counted complement_value True
+      by simp
+    then have ?second ≤ ?first
+      using second_below below
+      by omega
+    then show ?thesis
+      using True compared
+      by simp
+  next
+    case False
+    have from_bits (map v outputs) = ?first + (2 ^ length outputs - 1 - ?second) + 1
+      using counted complement_value False
+      by simp
+    then have ¬?second ≤ ?first
+      using second_below below
+      by omega
+    then show ?thesis
+      using False compared
+      by simp
+  qed
+qed
+
+/// The clauses of an unsigned comparator: `below` holds exactly when the
+/// first operand is below the second. The second operand is complemented
+/// into `complements` and added to the first with the incoming carry `carry`
+/// set, through the carries `carries` into the outputs `outputs`, and `below`
+/// is the negation of the last carry. The complements, outputs and carries
+/// are meant to be fresh.
+def less_clauses : α → α → list α → list α → list α → list α → list α → cnf α where
+  less_clauses below carry outputs firsts seconds complements carries =
+    [[Positive carry]] ++ not_vector_clauses complements seconds ++
+      adder_clauses carry outputs firsts complements carries ++
+        not_clauses below (carry_out carry carries)
+
+/// When the comparator clauses hold, `below` holds exactly when the first
+/// operand is below the second, as SMT-LIB's `bvult`.
+lemma less_clauses_sound:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+      and complement_length: length complements = length outputs
+      and carries_length: length carries = length outputs
+      and holds:
+        CNF.evaluate v (less_clauses below carry outputs firsts seconds complements carries) =
+          True
+    shows v below = True ⇔ decode v firsts < decode v seconds
+proof -
+  have set: v carry = True
+    using holds
+    by (simp add: less_clauses.def true_iff)
+  have complemented: CNF.evaluate v (not_vector_clauses complements seconds) = True
+    using holds
+    by (simp add: less_clauses.def true_iff)
+  have added: CNF.evaluate v (adder_clauses carry outputs firsts complements carries) = True
+    using holds
+    by (simp add: less_clauses.def true_iff)
+  have inverted: CNF.evaluate v (not_clauses below (carry_out carry carries)) = True
+    using holds
+    by (simp add: less_clauses.def true_iff)
+  have negated: v below = (notb v (carry_out carry carries))
+    using inverted not_clauses_correct
+    by blast
+  have borrow: v (carry_out carry carries) = True ⇔ decode v seconds ≤ decode v firsts
+    by (rule adder_clauses_borrow[OF first_length second_length complement_length
+      carries_length complemented added set])
+  have ordered: decode v firsts < decode v seconds ⇔ ¬decode v seconds ≤ decode v firsts
+    by (simp add: not_le_iff)
+  show ?thesis
+    using negated borrow ordered
+    by (cases (v (carry_out carry carries))) auto
+qed
+
+/// The clauses of a chain comparing two lists of variables for equality:
+/// each output holds exactly when the previous variable, `previous` at the
+/// lowest position and the output below above it, holds and the inputs at
+/// its position agree. The lists are read up to the end of the shortest.
+fun equal_chain_clauses : α → list α → list α → list α → cnf α where
+  equal_chain_clauses previous [] firsts seconds = [] |
+  equal_chain_clauses previous (output # outputs) [] seconds = [] |
+  equal_chain_clauses previous (output # outputs) (first # firsts) [] = [] |
+  equal_chain_clauses previous (output # outputs) (first # firsts) (second # seconds) =
+    agree_clauses output previous first second ++
+      equal_chain_clauses output outputs firsts seconds
+
+/// When the equality chain holds, its last variable holds exactly when the
+/// first variable does and the two lists take the same values.
+lemma equal_chain_clauses_sound:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+      and holds: CNF.evaluate v (equal_chain_clauses previous outputs firsts seconds) = True
+    shows v (carry_out previous outputs) = True ⇔
+      v previous = True ∧ map v firsts = map v seconds
+using first_length second_length holds
+proof (induct outputs arbitrary: previous firsts seconds)
+  case (Nil start left right)
+  have left_empty: left = []
+    using Nil.prems
+    by (cases left) auto
+  have right_empty: right = []
+    using Nil.prems
+    by (cases right) auto
+  show ?case
+    by (simp add: left_empty right_empty carry_out.simps)
+next
+  case (Cons output later start left right)
+  obtain first first_rest where first_split: left = first # first_rest
+    using Cons.prems
+    by (cases left) auto
+  obtain second second_rest where second_split: right = second # second_rest
+    using Cons.prems
+    by (cases right) auto
+  have link: CNF.evaluate v (agree_clauses output start first second) = True
+    using Cons.prems first_split second_split
+    by (simp add: equal_chain_clauses.simps true_iff)
+  have chained: CNF.evaluate v (equal_chain_clauses output later first_rest second_rest) = True
+    using Cons.prems first_split second_split
+    by (simp add: equal_chain_clauses.simps true_iff)
+  have gate: v output = (v start && notb exclusive_or (v first) (v second))
+    using link agree_clauses_correct
+    by blast
+  have first_rest_length: length first_rest = length later
+    using Cons.prems first_split
+    by simp
+  have second_rest_length: length second_rest = length later
+    using Cons.prems second_split
+    by simp
+  have rest: v (carry_out output later) = True ⇔
+      v output = True ∧ map v first_rest = map v second_rest
+    using Cons.IH first_rest_length second_rest_length chained
+    by blast
+  show ?case
+    using gate rest
+    by (cases (v first); cases (v second); cases (v start))
+      (auto simp: first_split second_split carry_out.simps exclusive_or.def)
+qed
+
+/// Lists of variables of one length spell the same bitvector exactly when
+/// they take the same values.
+lemma decode_equal_iff:
+    fixes v : α → bool
+  assumes lengths: length seconds = length firsts
+    shows decode v firsts = decode v seconds ⇔ map v firsts = map v seconds
+proof
+  assume same: decode v firsts = decode v seconds
+  have values: from_bits (map v firsts) = from_bits (map v seconds)
+    using same value_decode[of v firsts] value_decode[of v seconds]
+    by simp
+  have map v firsts = bits (length (map v firsts)) (from_bits (map v firsts))
+    by (simp only: bits_from_bits)
+  also have ... = bits (length (map v seconds)) (from_bits (map v seconds))
+    using lengths values
+    by simp
+  also have ... = map v seconds
+    by (simp only: bits_from_bits)
+  finally show map v firsts = map v seconds
+    by (exact this)
+next
+  assume same: map v firsts = map v seconds
+  show decode v firsts = decode v seconds
+    using same lengths
+    by (simp add: decode.def)
+qed
+
+/// When the equality chain holds from a set first variable, its last
+/// variable holds exactly when the two lists spell the same bitvector, as
+/// SMT-LIB's `=` on bitvectors.
+lemma equal_chain_clauses_equal:
+    fixes v : α → bool
+  assumes first_length: length firsts = length outputs
+      and second_length: length seconds = length outputs
+      and holds: CNF.evaluate v (equal_chain_clauses previous outputs firsts seconds) = True
+      and set: v previous = True
+    shows v (carry_out previous outputs) = True ⇔ decode v firsts = decode v seconds
+proof -
+  have lengths: length seconds = length firsts
+    using first_length second_length
+    by simp
+  show ?thesis
+    using equal_chain_clauses_sound[OF first_length second_length holds] set
+      decode_equal_iff[OF lengths]
+    by simp
+qed
+
+/// Shifts by a constant amount, which need no clauses: they only rewire the
+/// variables.
+section Constant shifts
+
+/// The variables spelling a left shift by `k`, least significant first.
+/// At or above the input width only filler remains; testing that bound first
+/// keeps padding bounded by the width, independently of the shift amount.
+def shift_left_wiring : α → ℕ → list α → list α where
+  shift_left_wiring filler k xs =
+    (let width = length xs in
+      if width ≤? k then replicate width filler
+      else take width (replicate k filler ++ xs))
+
+/// The variables spelling a logical right shift by `k`.
+/// Padding is bounded by the input width, including when `k` exceeds it.
+def shift_right_wiring : α → ℕ → list α → list α where
+  shift_right_wiring filler k xs =
+    (let width = length xs in
+      if width ≤? k then replicate width filler
+      else take width (drop k xs ++ replicate k filler))
+
+/// Bounding the padding preserves the complete left-shift list semantics.
+lemma shift_left_wiring_eq_take:
+  fixes filler : α
+    and k : ℕ
+    and xs : list α
+  shows shift_left_wiring filler k xs = take (length xs) (replicate k filler ++ xs)
+proof (cases (length xs ≤ k))
+  case True
+  have original: take (length xs) (replicate k filler ++ xs) = replicate (length xs) filler
+    using True
+    by (simp add: take_append_bounded take_replicate_bounded)
+  show ?thesis
+    using True original
+    by (simp add: shift_left_wiring.def)
+next
+  case False
+  then show ?thesis
+    by (simp add: shift_left_wiring.def)
+qed
+
+/// Bounding the padding preserves the complete right-shift list semantics.
+lemma shift_right_wiring_eq_take:
+  fixes filler : α
+    and k : ℕ
+    and xs : list α
+  shows shift_right_wiring filler k xs = take (length xs) (drop k xs ++ replicate k filler)
+proof (cases (length xs ≤ k))
+  case True
+  have exhausted: drop k xs = []
+    using True
+    by (rule drop_length_bounded)
+  have original: take (length xs) (drop k xs ++ replicate k filler) = replicate (length xs) filler
+    using True
+    by (simp add: exhausted take_replicate_bounded)
+  show ?thesis
+    using True original
+    by (simp add: shift_right_wiring.def)
+next
+  case False
+  then show ?thesis
+    by (simp add: shift_right_wiring.def)
+qed
+
+/// Every shift reaching the width yields only the explicit filler.
+lemma shift_left_wiring_large:
+    fixes filler : α
+      and k : ℕ
+      and xs : list α
+  assumes length xs ≤ k
+    shows shift_left_wiring filler k xs = replicate (length xs) filler
+using assms
+by (simp add: shift_left_wiring.def)
+
+/// Every right shift reaching the width yields only the explicit filler.
+lemma shift_right_wiring_large:
+    fixes filler : α
+      and k : ℕ
+      and xs : list α
+  assumes length xs ≤ k
+    shows shift_right_wiring filler k xs = replicate (length xs) filler
+using assms
+by (simp add: shift_right_wiring.def)
+
+/// Rewiring for a left shift spells the left shift of the bitvector, whenever
+/// the filling variable is false.
+lemma decode_shift_left_wiring:
+    fixes v : α → bool
+  assumes false: v filler = False
+    shows decode v (shift_left_wiring filler k xs) = decode v xs << k
+proof (rule extensionality)
+  have fits: length xs ≤ length (replicate k filler ++ xs)
+    by simp
+  have length (take (length xs) (replicate k filler ++ xs)) = length xs
+    using length_take[of (replicate k filler ++ xs)] fits
+    by blast
+  then show size (decode v (shift_left_wiring filler k xs)) = size (decode v xs << k)
+    by (simp add: shift_left_wiring_eq_take)
+next
+  have digits: from_bits (map v (replicate k filler ++ xs)) = from_bits (map v xs) ⋅ 2 ^ k
+    by (simp only: map_append map_replicate false from_bits_append length_replicate
+      from_bits_replicate_false; ring)
+  have from_bits (map v (take (length xs) (replicate k filler ++ xs))) =
+      from_bits (take (length xs) (map v (replicate k filler ++ xs)))
+    using take_map[of (replicate k filler ++ xs) v]
+    by simp
+  also have ... = from_bits (map v (replicate k filler ++ xs)) mod 2 ^ length xs
+    using from_bits_take[of (map v (replicate k filler ++ xs))]
+    by blast
+  also have ... = (from_bits (map v xs) ⋅ 2 ^ k) mod 2 ^ length xs
+    by (simp only: digits)
+  finally have shifted: from_bits (map v (take (length xs) (replicate k filler ++ xs))) =
+      (from_bits (map v xs) ⋅ 2 ^ k) mod 2 ^ length xs
+    by (exact this)
+  show value (decode v (shift_left_wiring filler k xs)) = value (decode v xs << k)
+    by (simp only: shift_left_wiring_eq_take value_decode value_shift_left size_decode shifted)
+qed
+
+/// Rewiring for a logical right shift spells the right shift of the
+/// bitvector, whenever the filling variable is false.
+lemma decode_shift_right_wiring:
+    fixes v : α → bool
+  assumes false: v filler = False
+    shows decode v (shift_right_wiring filler k xs) = decode v xs >> k
+proof (rule extensionality)
+  have fits: length xs ≤ length (drop k xs ++ replicate k filler)
+    by (simp; omega)
+  have length (take (length xs) (drop k xs ++ replicate k filler)) = length xs
+    using length_take[of (drop k xs ++ replicate k filler)] fits
+    by blast
+  then show size (decode v (shift_right_wiring filler k xs)) = size (decode v xs >> k)
+    by (simp add: shift_right_wiring_eq_take)
+next
+  have digits: from_bits (map v (drop k xs ++ replicate k filler)) = from_bits (map v xs) div 2 ^ k
+  proof -
+    have from_bits (map v (drop k xs ++ replicate k filler)) =
+        from_bits (map v (drop k xs)) +
+          2 ^ length (map v (drop k xs)) ⋅ from_bits (replicate k False)
+      by (simp only: map_append map_replicate false from_bits_append)
+    also have ... = from_bits (drop k (map v xs))
+      by (simp add: drop_map)
+    also have ... = from_bits (map v xs) div 2 ^ k
+      by (simp only: from_bits_drop)
+    finally show ?thesis
+      by (exact this)
+  qed
+  have whole: from_bits (map v xs) < 2 ^ length xs
+    using from_bits_less[of (map v xs)]
+    by simp
+  have quotient: from_bits (map v xs) div 2 ^ k ≤ from_bits (map v xs)
+    by (rule div_le_self)
+  have below: from_bits (map v xs) div 2 ^ k < 2 ^ length xs
+    using whole quotient
+    by omega
+  have from_bits (map v (take (length xs) (drop k xs ++ replicate k filler))) =
+      from_bits (take (length xs) (map v (drop k xs ++ replicate k filler)))
+    using take_map[of (drop k xs ++ replicate k filler) v]
+    by simp
+  also have ... = from_bits (map v (drop k xs ++ replicate k filler)) mod 2 ^ length xs
+    using from_bits_take[of (map v (drop k xs ++ replicate k filler))]
+    by blast
+  also have ... = from_bits (map v xs) div 2 ^ k
+    using below
+    by (simp only: digits mod_less)
+  finally have shifted: from_bits (map v (take (length xs) (drop k xs ++ replicate k filler))) =
+      from_bits (map v xs) div 2 ^ k
+    by (exact this)
+  show value (decode v (shift_right_wiring filler k xs)) = value (decode v xs >> k)
+    by (simp only: shift_right_wiring_eq_take value_decode value_shift_right shifted)
+qed
+
+/// Complementing the value of every variable complements the bitvector the
+/// variables spell.
+lemma decode_complement:
+  fixes v : α → bool
+  shows decode (negate ∘ v) xs = NOT (decode v xs)
+proof (induct xs)
+  case Nil
+  show ?case
+    by (rule decode_nil_unique) simp
+next
+  case (Cons x rest)
+  show ?case
+    by (simp only: decode_cons Cons.IH bitwise_not_concatenate bitwise_not_of_bool compose_apply)
+qed
+
+/// Copies of one variable spell the uniform bitvector of its value: zero
+/// when it is false, and when it is true the complement of zero, since
+/// complementing the variable gives zero.
+lemma decode_replicate:
+  fixes v : α → bool
+  shows decode v (replicate k x) = uniform k (v x)
+proof (cases (v x))
+  case False
+  then show ?thesis
+    by (simp add: decode.def uniform.def)
+next
+  case True
+  have flipped: (negate ∘ v) x = False
+    using True
+    by simp
+  have decode v (replicate k x) = NOT (decode (negate ∘ v) (replicate k x))
+    by (simp only: decode_complement not_not_bitvector)
+  also have ... = NOT (bitvector k 0)
+    using flipped
+    by (simp add: decode.def)
+  also have ... = uniform k (v x)
+    using True
+    by (simp add: uniform.def)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// Rewiring for a logical right shift spells the arithmetic right shift of
+/// the bitvector whenever the filling variable carries its top bit.
+lemma decode_sign_shift_right_wiring:
+    fixes v : α → bool
+  assumes sign: v filler = (decode v xs)[length xs - 1]
+    shows decode v (shift_right_wiring filler k xs) = decode v xs >>> k
+proof (cases (v filler))
+  case False
+  have clear: v filler = False
+    using False
+    by simp
+  have shifted: decode v xs >>> k = decode v xs >> k
+    using sign clear
+    by (simp add: arithmetic_right_shift_bitvector.unfoldings)
+  show ?thesis
+    by (simp only: decode_shift_right_wiring[OF clear] shifted)
+next
+  case True
+  let ?wired = shift_right_wiring filler k xs
+  have set: v filler = True
+    using True
+    by simp
+  have flipped: (negate ∘ v) filler = False
+    using set
+    by simp
+  have shifted: decode v xs >>> k = NOT (NOT (decode v xs) >> k)
+    using sign set
+    by (simp add: arithmetic_right_shift_bitvector.unfoldings)
+  have decode v ?wired = NOT (NOT (decode v ?wired))
+    by (simp only: not_not_bitvector)
+  also have ... = NOT (decode (negate ∘ v) ?wired)
+    by (simp only: decode_complement)
+  also have ... = NOT (decode (negate ∘ v) xs >> k)
+    by (simp only: decode_shift_right_wiring[OF flipped])
+  also have ... = NOT (NOT (decode v xs) >> k)
+    by (simp only: decode_complement)
+  also have ... = decode v xs >>> k
+    by (simp only: shifted)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// Rewiring for a logical right shift filled with the top variable itself
+/// spells the arithmetic right shift.
+lemma decode_arithmetic_shift_right_wiring:
+  fixes v : α → bool
+  shows decode v (shift_right_wiring top k (xs ++ [top])) = decode v (xs ++ [top]) >>> k
+proof -
+  have index: length (xs ++ [top]) - 1 = length xs
+    by simp
+  have not_below: (length xs <? length xs) = False
+    by simp
+  have none: length xs - length xs = Zero
+    by simp
+  have lowest: (Zero <? 1) = True
+    by simp
+  have high: (of_bool (v top) ∥ decode v xs)[length xs] = v top
+    by (simp only: bit_concatenate_bitvector size_decode not_below none bool.case.simps
+      bit_of_bool lowest; simp)
+  have sign: v top = (decode v (xs ++ [top]))[length (xs ++ [top]) - 1]
+    by (simp only: index decode_append decode_single high)
+  show ?thesis
+    by (rule decode_sign_shift_right_wiring[OF sign])
+qed
+
+/// Rewiring for a left shift keeps the length of the list.
+lemma length_shift_left_wiring [simp]:
+  fixes xs : list α
+  shows length (shift_left_wiring filler k xs) = length xs
+proof -
+  have fits: length xs ≤ length (replicate k filler ++ xs)
+    by simp
+  have taken: length (take (length xs) (replicate k filler ++ xs)) = length xs
+    using length_take[of (replicate k filler ++ xs)] fits
+    by blast
+  show ?thesis
+    by (simp only: shift_left_wiring_eq_take taken)
+qed
+
+/// Rewiring for a logical right shift keeps the length of the list.
+lemma length_shift_right_wiring [simp]:
+  fixes xs : list α
+  shows length (shift_right_wiring filler k xs) = length xs
+proof -
+  have fits: length xs ≤ length (drop k xs ++ replicate k filler)
+    by (simp; omega)
+  have taken: length (take (length xs) (drop k xs ++ replicate k filler)) = length xs
+    using length_take[of (drop k xs ++ replicate k filler)] fits
+    by blast
+  show ?thesis
+    by (simp only: shift_right_wiring_eq_take taken)
+qed
+
+/// Logical left-shift rewiring only selects existing variables or the supplied filler.
+lemma member_shift_left_wiring:
+    fixes filler : α
+  assumes listed: i ∈ shift_left_wiring filler amount inputs
+    shows i = filler ∨ i ∈ inputs
+using listed
+by (auto simp: shift_left_wiring.def dest: member_take)
+
+/// Logical right-shift rewiring only selects existing variables or the supplied filler.
+lemma member_shift_right_wiring:
+    fixes filler : α
+  assumes listed: i ∈ shift_right_wiring filler amount inputs
+    shows i = filler ∨ i ∈ inputs
+using listed
+by (auto simp: shift_right_wiring.def dest: member_take member_drop)
+
+/// Shifts by a bitvector amount, which select at each bit of the amount
+/// between the previous stage and its rewiring.
+section Barrel shifters
+
+/// The clauses of a barrel shifter. Stage `j` holds the previous stage
+/// rewired by `2 ^ (place + j)` when amount variable `j` holds, and the
+/// previous stage itself otherwise; the first stage starts from the inputs.
+/// The lists are read up to the end of the shorter.
+fun barrel_clauses : (ℕ → list α → list α) → ℕ → list α → list (list α) → list α → cnf α where
+  barrel_clauses wiring place inputs [] amounts = [] |
+  barrel_clauses wiring place inputs (stage # stages) [] = [] |
+  barrel_clauses wiring place inputs (stage # stages) (amount # amounts) =
+    mux_vector_clauses amount stage (wiring (2 ^ place) inputs) inputs ++
+      barrel_clauses wiring (Suc place) stage stages amounts
+
+/// The variables of the last stage of a barrel shifter, or the inputs when
+/// there are no stages.
+fun barrel_output : list α → list (list α) → list α where
+  barrel_output inputs [] = inputs |
+  barrel_output inputs (stage # stages) = barrel_output stage stages
+
+/// One stage of a barrel shifter: when its multiplexer clauses hold, the
+/// stage spells the operands shifted by `k` if the amount variable holds,
+/// and the operands themselves otherwise, for any shift that the rewiring
+/// spells and that does nothing by no places.
+lemma barrel_stage_sound:
+    fixes v : α → bool
+      and shift : bitvector → ℕ → bitvector
+      and operands stage : list α
+  assumes wiring_length: length (wiring k operands) = length operands
+      and wiring_shift: decode v (wiring k operands) = shift (decode v operands) k
+      and unshifted: shift (decode v operands) Zero = decode v operands
+      and stage_length: length stage = length operands
+      and holds: CNF.evaluate v (mux_vector_clauses amount stage (wiring k operands) operands) =
+        True
+    shows decode v stage = shift (decode v operands) (if v amount then k else Zero)
+proof -
+  have high_length: length (wiring k operands) = length stage
+    by (simp only: wiring_length stage_length)
+  have low_length: length operands = length stage
+    by (simp only: stage_length)
+  have selected: decode v stage =
+      (if v amount then decode v (wiring k operands) else decode v operands)
+    using holds
+    by (simp only: mux_vector_clauses_correct[OF high_length low_length])
+  show ?thesis
+  proof (cases (v amount))
+    case True
+    have set: v amount = True
+      using True
+      by simp
+    show ?thesis
+      by (simp only: selected set bool.case.simps wiring_shift)
+  next
+    case False
+    have clear: v amount = False
+      using False
+      by simp
+    show ?thesis
+      by (simp only: selected clear bool.case.simps unshifted)
+  qed
+qed
+
+/// When the clauses of a barrel shifter hold, its output spells the inputs
+/// shifted by `2 ^ place` times the value of the amount, for any shift that
+/// the rewiring spells, that does nothing by no places, and that composes by
+/// adding places.
+lemma barrel_clauses_sound:
+    fixes v : α → bool
+      and shift : bitvector → ℕ → bitvector
+      and wiring : ℕ → list α → list α
+      and inputs amounts : list α
+      and stages : list (list α)
+  assumes wiring_length: ∀k xs. length (wiring k xs) = length xs
+      and wiring_shift: ∀k xs. decode v (wiring k xs) = shift (decode v xs) k
+      and unshifted: ∀b. shift b Zero = b
+      and composed: ∀b i j. shift (shift b i) j = shift b (i + j)
+      and stage_count: length stages = length amounts
+      and stage_lengths: ∀stage ← stages. length stage = length inputs
+      and holds: CNF.evaluate v (barrel_clauses wiring place inputs stages amounts) = True
+    shows decode v (barrel_output inputs stages) =
+      shift (decode v inputs) (2 ^ place ⋅ value (decode v amounts))
+using stage_count stage_lengths holds
+proof (induct stages arbitrary: place inputs amounts)
+  case (Nil level operands bits)
+  have no_bits: bits = []
+    using Nil.prems(1)
+    by (cases bits) auto
+  show ?case
+    by (simp add: no_bits barrel_output.simps from_bits.simps unshifted)
+next
+  case (Cons stage later level operands bits)
+  obtain amount amount_rest where bits_split: bits = amount # amount_rest
+    using Cons.prems(1)
+    by (cases bits) auto
+  have rest_count: length later = length amount_rest
+    using Cons.prems(1)
+    by (simp only: bits_split length.simps; omega)
+  have both_lengths:
+      length stage = length operands ∧ (∀next ← later. length next = length operands)
+    using Cons.prems(2)
+    by (simp only: all.simps)
+  have stage_length: length stage = length operands
+    using both_lengths
+    by blast
+  have rest_lengths: ∀next ← later. length next = length stage
+    using both_lengths
+    by (simp only: stage_length; blast)
+  have holds_here: CNF.evaluate v (barrel_clauses wiring level operands (stage # later)
+      (amount # amount_rest)) = True
+    using Cons.prems(3)
+    by (simp only: bits_split)
+  have divided: CNF.evaluate v (mux_vector_clauses amount stage (wiring (2 ^ level) operands)
+        operands) = True ∧
+      CNF.evaluate v (barrel_clauses wiring (Suc level) stage later amount_rest) = True
+    using holds_here
+    by (simp add: barrel_clauses.simps true_iff)
+  have mux_holds: CNF.evaluate v (mux_vector_clauses amount stage (wiring (2 ^ level) operands)
+      operands) = True
+    using divided
+    by blast
+  have rest_holds: CNF.evaluate v (barrel_clauses wiring (Suc level) stage later amount_rest) =
+      True
+    using divided
+    by blast
+  have stage_wiring_length: length (wiring (2 ^ level) operands) = length operands
+    using wiring_length
+    by blast
+  have stage_wiring_shift:
+      decode v (wiring (2 ^ level) operands) = shift (decode v operands) (2 ^ level)
+    using wiring_shift
+    by blast
+  have stage_unshifted: shift (decode v operands) Zero = decode v operands
+    using unshifted
+    by blast
+  have step: decode v stage = shift (decode v operands) (if v amount then 2 ^ level else Zero)
+    by (rule barrel_stage_sound[OF stage_wiring_length stage_wiring_shift stage_unshifted
+      stage_length mux_holds])
+  have later_output: decode v (barrel_output stage later) =
+      shift (decode v stage) (2 ^ Suc level ⋅ value (decode v amount_rest))
+    by (rule Cons.IH[OF rest_count rest_lengths rest_holds])
+  have places: (if v amount then 2 ^ level else Zero) +
+        2 ^ Suc level ⋅ value (decode v amount_rest) =
+      2 ^ level ⋅ value (decode v bits)
+    by (cases (v amount)) (simp add: bits_split from_bits.simps pow.simps; ring)
+  show ?case
+    by (simp only: barrel_output.simps later_output step composed places)
+qed
+
+/// When the clauses of a barrel shifter rewired for left shifts hold, with a
+/// filling variable that is false, its output spells the left shift of the
+/// inputs by the value of the amount.
+lemma shift_left_barrel_clauses_sound:
+    fixes v : α → bool
+      and inputs amounts : list α
+      and stages : list (list α)
+  assumes false: v filler = False
+      and stage_count: length stages = length amounts
+      and stage_lengths: ∀stage ← stages. length stage = length inputs
+      and holds: CNF.evaluate v (barrel_clauses (shift_left_wiring filler) Zero inputs stages
+        amounts) = True
+    shows decode v (barrel_output inputs stages) = decode v inputs << value (decode v amounts)
+proof -
+  have wiring_length: ∀k xs. length (shift_left_wiring filler k xs) = length xs
+    by simp
+  have wiring_shift: ∀k xs. decode v (shift_left_wiring filler k xs) = decode v xs << k
+    using decode_shift_left_wiring[OF false]
+    by blast
+  have unshifted: ∀(b : bitvector). b << Zero = b
+    by simp
+  have composed: ∀(b : bitvector) i j. (b << i) << j = b << (i + j)
+    by (simp only: shift_left_add_bitvector)
+  have shifted: decode v (barrel_output inputs stages) =
+      decode v inputs << (2 ^ Zero ⋅ value (decode v amounts))
+    by (rule barrel_clauses_sound[OF wiring_length wiring_shift unshifted composed stage_count
+      stage_lengths holds])
+  show ?thesis
+    using shifted
+    by simp
+qed
+
+/// When the clauses of a barrel shifter rewired for logical right shifts
+/// hold, with a filling variable that is false, its output spells the right
+/// shift of the inputs by the value of the amount.
+lemma shift_right_barrel_clauses_sound:
+    fixes v : α → bool
+      and inputs amounts : list α
+      and stages : list (list α)
+  assumes false: v filler = False
+      and stage_count: length stages = length amounts
+      and stage_lengths: ∀stage ← stages. length stage = length inputs
+      and holds: CNF.evaluate v (barrel_clauses (shift_right_wiring filler) Zero inputs stages
+        amounts) = True
+    shows decode v (barrel_output inputs stages) = decode v inputs >> value (decode v amounts)
+proof -
+  have wiring_length: ∀k xs. length (shift_right_wiring filler k xs) = length xs
+    by simp
+  have wiring_shift: ∀k xs. decode v (shift_right_wiring filler k xs) = decode v xs >> k
+    using decode_shift_right_wiring[OF false]
+    by blast
+  have unshifted: ∀(b : bitvector). b >> Zero = b
+    by simp
+  have composed: ∀(b : bitvector) i j. (b >> i) >> j = b >> (i + j)
+    by (simp only: shift_right_add_bitvector)
+  have shifted: decode v (barrel_output inputs stages) =
+      decode v inputs >> (2 ^ Zero ⋅ value (decode v amounts))
+    by (rule barrel_clauses_sound[OF wiring_length wiring_shift unshifted composed stage_count
+      stage_lengths holds])
+  show ?thesis
+    using shifted
+    by simp
+qed
+
+/// Shift-and-add multiplication: one stage for each digit of the multiplier
+/// adds the shifted multiplicand to a running sum when the digit is set.
+section Multipliers
+
+/// The clauses of a shift-and-add multiplier. The stage at a given place
+/// selects, under the next digit of the multiplier, between the
+/// multiplicand rewired for a left shift by the place and a row of the
+/// filling variable, as the variables `partial`; and it adds them to the
+/// running sum `accumulated`, giving the variables `sum` through the carry
+/// chain `chain`. The next stage works at the following place and starts
+/// from `sum`. Stages or digits left over contribute no clauses.
+fun multiplier_clauses :
+    α → ℕ → list α → list α → list (list α × list α × list α) → list α → cnf α where
+  multiplier_clauses filler place multiplicand accumulated [] digits = [] |
+  multiplier_clauses filler place multiplicand accumulated (stage # stages) [] = [] |
+  multiplier_clauses filler place multiplicand accumulated ((partial, sum, chain) # stages)
+      (digit # digits) =
+    mux_vector_clauses digit partial (shift_left_wiring filler place multiplicand)
+        (replicate (length multiplicand) filler) ++
+      adder_clauses filler sum accumulated partial chain ++
+        multiplier_clauses filler (Suc place) multiplicand sum stages digits
+
+/// The variables holding the product: the running sum after the last stage.
+fun multiplier_output : list α → list (list α × list α × list α) → list α where
+  multiplier_output accumulated [] = accumulated |
+  multiplier_output accumulated ((partial, sum, chain) # stages) = multiplier_output sum stages
+
+/// A multiplier stage fits a width when its selected, sum and carry
+/// variables all have that length.
+fun multiplier_stage_fits : ℕ → list α × list α × list α → prop where
+  multiplier_stage_fits n (partial, sum, chain) =
+    (length partial = n ∧ length sum = n ∧ length chain = n)
+
+/// When the clauses of one multiplier stage hold, with a filling variable
+/// that is false, its sum is the running sum plus the multiplicand shifted
+/// by the place when the digit is set, modulo two to the width.
+lemma multiplier_stage_sound:
+    fixes v : α → bool
+      and multiplicand accumulated partial sum chain : list α
+  assumes false: v filler = False
+      and partial_length: length partial = length multiplicand
+      and accumulated_length: length accumulated = length multiplicand
+      and sum_length: length sum = length multiplicand
+      and chain_length: length chain = length multiplicand
+      and selected: CNF.evaluate v (mux_vector_clauses digit partial
+        (shift_left_wiring filler place multiplicand) (replicate (length multiplicand) filler)) =
+        True
+      and added: CNF.evaluate v (adder_clauses filler sum accumulated partial chain) = True
+    shows value (decode v sum) =
+      (value (decode v accumulated) +
+        (if v digit then value (decode v multiplicand) ⋅ 2 ^ place else Zero)) mod
+          2 ^ length multiplicand
+proof -
+  have high_length: length (shift_left_wiring filler place multiplicand) = length partial
+    by (simp only: length_shift_left_wiring partial_length)
+  have low_length: length (replicate (length multiplicand) filler) = length partial
+    by (simp only: length_replicate partial_length)
+  have chosen: decode v partial =
+      (if v digit then decode v (shift_left_wiring filler place multiplicand)
+        else decode v (replicate (length multiplicand) filler))
+    using selected
+    by (simp only: mux_vector_clauses_correct[OF high_length low_length])
+  have zero: value (decode v (replicate (length multiplicand) filler)) = Zero
+    by (simp only: value_decode map_replicate false from_bits_replicate_false)
+  have shifted: value (decode v (shift_left_wiring filler place multiplicand)) =
+      (value (decode v multiplicand) ⋅ 2 ^ place) mod 2 ^ length multiplicand
+    by (simp only: decode_shift_left_wiring[OF false] value_shift_left size_decode)
+  have partial_value: value (decode v partial) =
+      (if v digit then (value (decode v multiplicand) ⋅ 2 ^ place) mod 2 ^ length multiplicand
+        else Zero)
+    by (cases (v digit)) (simp only: chosen shifted zero bool.case.simps)
+  have accumulated_sum_length: length accumulated = length sum
+    by (simp only: accumulated_length sum_length)
+  have partial_sum_length: length partial = length sum
+    by (simp only: partial_length sum_length)
+  have chain_sum_length: length chain = length sum
+    by (simp only: chain_length sum_length)
+  have summed: decode v sum = decode v accumulated + decode v partial
+    by (rule adder_clauses_add[OF accumulated_sum_length partial_sum_length chain_sum_length
+      added false])
+  show ?thesis
+  proof (cases (v digit))
+    case True
+    have set: v digit = True
+      using True
+      by simp
+    show ?thesis
+      by (simp only: summed value_add size_decode accumulated_length partial_value set
+        bool.case.simps add_mod_right)
+  next
+    case False
+    have clear: v digit = False
+      using False
+      by simp
+    show ?thesis
+      by (simp only: summed value_add size_decode accumulated_length partial_value clear
+        bool.case.simps)
+  qed
+qed
+
+/// When a running sum and every stage fit a width, so does the output.
+lemma length_multiplier_output:
+    fixes accumulated : list α
+      and stages : list (list α × list α × list α)
+  assumes accumulated_length: length accumulated = n
+      and stage_lengths: ∀stage ← stages. multiplier_stage_fits n stage
+    shows length (multiplier_output accumulated stages) = n
+using accumulated_length stage_lengths
+proof (induct stages arbitrary: accumulated)
+  case (Nil total)
+  show ?case
+    by (simp only: multiplier_output.simps Nil.prems(1))
+next
+  case (Cons stage later total)
+  obtain partial sum chain where stage_split: stage = (partial, sum, chain)
+    by (cases stage) auto
+  have both_fit: multiplier_stage_fits n stage ∧ (∀next ← later. multiplier_stage_fits n next)
+    using Cons.prems(2)
+    by (simp only: all.simps)
+  have sum_length: length sum = n
+    using both_fit
+    by (simp only: stage_split multiplier_stage_fits.simps; blast)
+  have rest_fit: ∀next ← later. multiplier_stage_fits n next
+    using both_fit
+    by blast
+  show ?case
+    by (simp only: stage_split multiplier_output.simps Cons.IH[OF sum_length rest_fit])
+qed
+
+/// When the clauses of a multiplier hold, with a filling variable that is
+/// false and a stage for each digit, the output is the running sum plus the
+/// multiplicand times the digits' value shifted by the starting place,
+/// modulo two to the width. The induction runs over the stages.
+lemma multiplier_clauses_sound:
+    fixes v : α → bool
+      and multiplicand accumulated digits : list α
+      and stages : list (list α × list α × list α)
+  assumes false: v filler = False
+      and accumulated_length: length accumulated = length multiplicand
+      and stage_count: length stages = length digits
+      and stage_lengths: ∀stage ← stages. multiplier_stage_fits (length multiplicand) stage
+      and holds: CNF.evaluate v (multiplier_clauses filler place multiplicand accumulated stages
+        digits) = True
+    shows value (decode v (multiplier_output accumulated stages)) =
+      (value (decode v accumulated) +
+        value (decode v multiplicand) ⋅ 2 ^ place ⋅ value (decode v digits)) mod
+          2 ^ length multiplicand
+using accumulated_length stage_count stage_lengths holds
+proof (induct stages arbitrary: place accumulated digits)
+  case (Nil level total bits)
+  have no_bits: bits = []
+    using Nil.prems(2)
+    by (cases bits) auto
+  have bounded: value (decode v total) < 2 ^ length multiplicand
+    using value_less[of (decode v total)]
+    by (simp only: size_decode Nil.prems(1))
+  show ?case
+    using bounded
+    by (simp add: no_bits multiplier_output.simps from_bits.simps)
+next
+  case (Cons stage later level total bits)
+  obtain partial sum chain where stage_split: stage = (partial, sum, chain)
+    by (cases stage) auto
+  obtain digit digit_rest where bits_split: bits = digit # digit_rest
+    using Cons.prems(2)
+    by (cases bits) auto
+  have rest_count: length later = length digit_rest
+    using Cons.prems(2)
+    by (simp only: bits_split length.simps; omega)
+  have both_fit: multiplier_stage_fits (length multiplicand) stage ∧
+      (∀next ← later. multiplier_stage_fits (length multiplicand) next)
+    using Cons.prems(3)
+    by (simp only: all.simps)
+  have fits: length partial = length multiplicand ∧ length sum = length multiplicand ∧
+      length chain = length multiplicand
+    using both_fit
+    by (simp only: stage_split multiplier_stage_fits.simps; blast)
+  have partial_length: length partial = length multiplicand
+    using fits
+    by blast
+  have sum_length: length sum = length multiplicand
+    using fits
+    by blast
+  have chain_length: length chain = length multiplicand
+    using fits
+    by blast
+  have rest_fit: ∀next ← later. multiplier_stage_fits (length multiplicand) next
+    using both_fit
+    by blast
+  have divided: CNF.evaluate v (mux_vector_clauses digit partial
+        (shift_left_wiring filler level multiplicand)
+        (replicate (length multiplicand) filler)) = True ∧
+      CNF.evaluate v (adder_clauses filler sum total partial chain) = True ∧
+      CNF.evaluate v (multiplier_clauses filler (Suc level) multiplicand sum later digit_rest) =
+        True
+    using Cons.prems(4)
+    by (simp add: stage_split bits_split multiplier_clauses.simps true_iff)
+  have selected: CNF.evaluate v (mux_vector_clauses digit partial
+      (shift_left_wiring filler level multiplicand) (replicate (length multiplicand) filler)) =
+      True
+    using divided
+    by blast
+  have added: CNF.evaluate v (adder_clauses filler sum total partial chain) = True
+    using divided
+    by blast
+  have rest_holds:
+      CNF.evaluate v (multiplier_clauses filler (Suc level) multiplicand sum later digit_rest) =
+        True
+    using divided
+    by blast
+  have step: value (decode v sum) =
+      (value (decode v total) +
+        (if v digit then value (decode v multiplicand) ⋅ 2 ^ level else Zero)) mod
+          2 ^ length multiplicand
+    by (rule multiplier_stage_sound[OF false partial_length Cons.prems(1) sum_length chain_length
+      selected added])
+  have later_output: value (decode v (multiplier_output sum later)) =
+      (value (decode v sum) +
+        value (decode v multiplicand) ⋅ 2 ^ Suc level ⋅ value (decode v digit_rest)) mod
+          2 ^ length multiplicand
+    by (rule Cons.IH[OF sum_length rest_count rest_fit rest_holds])
+  have places: (if v digit then value (decode v multiplicand) ⋅ 2 ^ level else Zero) +
+        value (decode v multiplicand) ⋅ 2 ^ Suc level ⋅ value (decode v digit_rest) =
+      value (decode v multiplicand) ⋅ 2 ^ level ⋅ value (decode v bits)
+    by (cases (v digit)) (simp add: bits_split from_bits.simps pow.simps; ring)
+  have output: multiplier_output total (stage # later) = multiplier_output sum later
+    by (simp only: stage_split multiplier_output.simps)
+  show ?case
+    by (simp only: output later_output step add_mod_left add_assoc places)
+qed
+
+/// When the clauses of a multiplier hold, starting at place zero from a row
+/// of the filling variable, which is false, with a stage for each digit, the
+/// output spells the product of the multiplicand and the multiplier.
+lemma multiplier_clauses_correct:
+    fixes v : α → bool
+      and multiplicand digits : list α
+      and stages : list (list α × list α × list α)
+  assumes false: v filler = False
+      and stage_count: length stages = length digits
+      and stage_lengths: ∀stage ← stages. multiplier_stage_fits (length multiplicand) stage
+      and holds: CNF.evaluate v (multiplier_clauses filler Zero multiplicand
+        (replicate (length multiplicand) filler) stages digits) = True
+    shows decode v (multiplier_output (replicate (length multiplicand) filler) stages) =
+      decode v multiplicand ⋅ decode v digits
+proof (rule extensionality)
+  have zeros_length: length (replicate (length multiplicand) filler) = length multiplicand
+    by (simp only: length_replicate)
+  have output_length:
+      length (multiplier_output (replicate (length multiplicand) filler) stages) =
+        length multiplicand
+    by (rule length_multiplier_output[OF zeros_length stage_lengths])
+  show size (decode v (multiplier_output (replicate (length multiplicand) filler) stages)) =
+      size (decode v multiplicand ⋅ decode v digits)
+    by (simp only: size_decode size_multiply output_length)
+next
+  have zeros_length: length (replicate (length multiplicand) filler) = length multiplicand
+    by (simp only: length_replicate)
+  have zero: value (decode v (replicate (length multiplicand) filler)) = Zero
+    by (simp only: value_decode map_replicate false from_bits_replicate_false)
+  have summed:
+      value (decode v (multiplier_output (replicate (length multiplicand) filler) stages)) =
+        (value (decode v (replicate (length multiplicand) filler)) +
+          value (decode v multiplicand) ⋅ 2 ^ Zero ⋅ value (decode v digits)) mod
+            2 ^ length multiplicand
+    by (rule multiplier_clauses_sound[OF false zeros_length stage_count stage_lengths holds])
+  show value (decode v (multiplier_output (replicate (length multiplicand) filler) stages)) =
+      value (decode v multiplicand ⋅ decode v digits)
+    by (simp only: summed zero value_multiply size_decode add_zero pow.simps; simp)
+qed
+
+section Boolean observations
+
+/// A linear-size OR reduction: the output implies at least one input,
+/// and every true input forces the output. Coincident names remain sound;
+/// freshness is a separate obligation of each compiler using this gate.
+def nonzero_clauses : α → list α → CNF.cnf α where
+  nonzero_clauses output inputs =
+    (CNF.Negative output # map CNF.Positive inputs) #
+      map (λinput. [CNF.Positive output; CNF.Negative input]) inputs
+
+/// A positive clause is the Boolean OR of its supplied input observations.
+lemma positive_clause_any:
+  fixes v : α → bool
+  shows CNF.evaluate_clause v (map CNF.Positive inputs) = anyb v inputs
+by (induct inputs) simp
+
+/// Each true input forces the output; a false output therefore requires
+/// every input to be false. The finite conjunction retains its Boolean
+/// meaning for arbitrary valuations and repeated input names.
+lemma nonzero_implications:
+  fixes v : α → bool
+  shows CNF.evaluate v [[CNF.Positive output; CNF.Negative input] | input ← inputs] =
+    (if v output then True else notb (anyb v inputs))
+proof (induct inputs)
+  case Nil
+  show ?case
+    by (cases (v output)) (simp only: map.simps CNF.evaluate.simps anyb_nil
+      negate_true negate_false bool.case.simps)
+next
+  case (Cons first rest)
+  show ?case
+    using Cons.IH
+    by (cases (v output); cases (v first); cases (anyb v rest))
+      (simp only: map.simps CNF.evaluate.simps CNF.evaluate_clause.simps
+        CNF.evaluate_literal.simps anyb_cons negate_true negate_false
+        true_conjunction false_conjunction true_disjunction false_disjunction
+        bool.case.simps)
+qed
+
+/// The reduction output is true exactly when at least one input is true.
+/// In particular an empty input list forces a false output.
+lemma nonzero_clauses_correct:
+  fixes v : α → bool
+  shows CNF.evaluate v (nonzero_clauses output inputs) = True ⇔
+    v output = anyb v inputs
+by (cases (v output); cases (anyb v inputs))
+  (simp only: nonzero_clauses.def CNF.evaluate.simps CNF.evaluate_clause.simps
+    CNF.evaluate_literal.simps positive_clause_any nonzero_implications bool.distinct
+    negate_true negate_false true_conjunction false_conjunction
+    true_disjunction false_disjunction bool.case.simps)

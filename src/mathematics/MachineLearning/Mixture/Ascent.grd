@@ -1,0 +1,651 @@
+/// A step of the EM algorithm never lowers the likelihood.
+///
+/// For a rational mixture whose component weights and table entries are
+/// non-negative and sum to at most one in each distribution, [`em_step`]
+/// cannot reduce the sample likelihood ([`em_step_monotone`]). This holds
+/// for any number of exact updates ([`em_steps_monotone`]). It does not
+/// guarantee a global maximum. For example, components that start equal
+/// remain equal.
+///
+/// The proof is constructive and uses no logarithms. Over ℚ the responsibilities have a common
+/// denominator, so after multiplying by it the samples can be shared out among the components in
+/// whole numbers. The new weights and tables are relative frequencies of these shares, and relative
+/// frequencies maximise the probability of the samples together with their components
+/// ([`Statistics.Likelihood.Frequencies.reestimated_likelihood`]). The inequality
+/// [`Statistics.Likelihood.Latent.latent_ascent`] turns this into the probability of the samples
+/// alone. The weights need not add up to one, and some samples may be impossible under the mixture: then
+/// the likelihood is zero at the start, and nothing is claimed but that it stays nonnegative.
+theory MachineLearning.Mixture.Ascent where
+
+open import Algebra.BigOperators.Interval
+open import Algebra.BigOperators.List
+open import Algebra.BigOperators.Ordered.Basic
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Inequality.Count.Weighted
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Ring.Power
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.CommonDenominator
+open import Arithmetic.Rational.Order
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.List.Index as Index
+open import Data.List.Padding
+open import Data.Maybe.Basic as Maybe
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Iteration
+open import MachineLearning.Mixture.Basic
+open import Order.Linear
+open import Statistics.Likelihood.Frequencies
+open import Statistics.Likelihood.Latent
+
+/// Counting in whole numbers.
+section Counting
+
+/// A double product can be taken in either order.
+lemma product_swap:
+  fixes α : {multiplicative_comm_monoid}
+    and g : ι → κ → α
+  shows (∏i ← xs. ∏j ← ys. g i j) = (∏j ← ys. ∏i ← xs. g i j)
+proof (induct xs)
+  case Nil
+  show ?case
+    by (simp add: product_ones)
+next
+  case (Cons first rest)
+  show ?case
+    using product_mul[where xs = ys and f = g first and g = (λj. ∏i ← rest. g i j)] Cons.IH
+    by simp
+qed
+
+/// A product over the values of a function is a product over its arguments.
+lemma product_values:
+  fixes α : {one, times}
+    and g : κ → α
+    and f : ι → κ
+  shows (∏y ← [f x | x ← xs]. g y) = (∏x ← xs. g (f x))
+by (induct xs) auto
+
+/// The first entry counts if it passes the test.
+lemma weighted_count_cons:
+  fixes γ : {zero, plus}
+    and entry : γ × ξ
+  shows weighted_count holds (entry # entries) =
+    (if holds (snd entry) then fst entry + weighted_count holds entries else weighted_count holds entries)
+by (cases (holds (snd entry))) (auto simp: weighted_count.def)
+
+/// Counting whole numbers and then multiplying by a unit is the same as counting multiples of it.
+lemma weighted_count_scale:
+  fixes γ : {additive_monoid}
+    and unit : γ
+    and entries : list (ℕ × ξ)
+  shows weighted_count holds [(fst entry • unit, snd entry) | entry ← entries] =
+    weighted_count holds entries • unit
+proof (induct entries)
+  case Nil
+  show ?case
+    by (simp add: weighted_count.def)
+next
+  case (Cons entry rest)
+  show ?case
+    using Cons.IH
+    by (cases (holds (snd entry))) (auto simp: weighted_count_cons scale_add)
+qed
+
+/// The likelihood as a function of the tables.
+section Tables
+
+/// Raised to a power, the probability of one observed symbol is a product over the whole table. The
+/// other factor is zero or one, and is the same for all tables of one length: it is zero if the symbol is
+/// past the end of the table and the power is positive.
+lemma symbol_weight_product:
+  fixes γ : {linear_ordered_field}
+    and observation : list ℕ
+  shows ∃z : γ ≥ 0. ∀table. length table = size ⇒
+    symbol_weight table (head observation) ^ m =
+      z ⋅ (∏symbol < size. padded_nth 0 table symbol ^ (if shows_symbol symbol observation then m else 0))
+proof (cases (head observation))
+  case Nothing
+  show ?thesis
+    by (witness (1 : γ)) (simp add: Nothing shows_symbol.def product_interval_ones multiplicative_monoid.left_one)
+next
+  case (Just found)
+  have shown: shows_symbol symbol observation = (found == symbol) for symbol
+    by (simp add: Just shows_symbol.def)
+  show ?thesis
+  proof (cases (found <? size))
+    case True
+    have inside: found < size
+      using True
+      by simp
+    have (∏symbol < size. padded_nth 0 table symbol ^ (if shows_symbol symbol observation then m else 0)) =
+        padded_nth 0 table found ^ m for table : list γ
+    proof -
+      have (∏symbol < size. padded_nth 0 table symbol ^ (if shows_symbol symbol observation then m else 0)) =
+          padded_nth 0 table found ^ (if shows_symbol found observation then m else 0)
+        by (rule product_single_term[OF inside]) (auto simp: shown)
+      then show ?thesis
+        by (simp add: shown)
+    qed
+    then show ?thesis
+      by (witness (1 : γ)) (simp add: Just multiplicative_monoid.left_one)
+  next
+    case False
+    have outside: size ≤ found
+      using False
+      by auto
+    have ones: (∏symbol < size. padded_nth 0 table symbol ^
+        (if shows_symbol symbol observation then m else 0)) = 1 for table : list γ
+    proof (rule product_interval_ones; intro)
+         fix symbol
+      assume below: symbol < size
+      have found ≠ symbol
+        using below outside
+        by omega
+      then show padded_nth 0 table symbol ^ (if shows_symbol symbol observation then m else 0) = 1
+        by (simp add: shown)
+    qed
+    have nothing: padded_nth 0 table found = 0 if length table = size for table : list γ
+      using that outside
+      by (simp add: padded_nth_outside)
+    show ?thesis
+      by (witness ((0 : γ) ^ m)) (simp add: Just ones nothing multiplicative_monoid.right_one)
+  qed
+qed
+
+/// Over all samples, the powers of the entries of the table are the weighted counts of the symbols.
+lemma symbol_weights_product:
+  fixes γ : {linear_ordered_field}
+    and entries : list (ℕ × list ℕ)
+  shows ∃z : γ ≥ 0. ∀table. length table = size ⇒
+    (∏entry ← entries. symbol_weight table (head (snd entry)) ^ fst entry) =
+      z ⋅ (∏symbol < size. padded_nth 0 table symbol ^ weighted_count (shows_symbol symbol) entries)
+proof (induct entries)
+  case Nil
+  show ?case
+    by (witness (1 : γ)) (simp add: weighted_count.def product_interval_ones multiplicative_monoid.left_one)
+next
+  case (Cons entry rest)
+  obtain y : γ where y_nonnegative: 0 ≤ y
+                 and first: ∀table. length table = size ⇒ symbol_weight table (head (snd entry)) ^ fst entry =
+                   y ⋅ (∏symbol < size. padded_nth 0 table symbol ^
+                     (if shows_symbol symbol (snd entry) then fst entry else 0))
+    using symbol_weight_product[where observation = snd entry and m = fst entry]
+    by blast
+  obtain z : γ where z_nonnegative: 0 ≤ z
+                 and later: ∀table. length table = size ⇒
+                   (∏entry ← rest. symbol_weight table (head (snd entry)) ^ fst entry) =
+                   z ⋅ (∏symbol < size. padded_nth 0 table symbol ^ weighted_count (shows_symbol symbol) rest)
+    using Cons.IH
+    by blast
+  have power: a ^ weighted_count holds (entry # rest) =
+      a ^ (if holds (snd entry) then fst entry else 0) ⋅ a ^ weighted_count holds rest
+      for a : γ
+      and holds
+    by (cases (holds (snd entry))) (auto simp: weighted_count_cons power_add multiplicative_monoid.left_one)
+  have powers: (∏symbol < size. padded_nth 0 table symbol ^
+        weighted_count (shows_symbol symbol) (entry # rest)) =
+      (∏symbol < size. padded_nth 0 table symbol ^
+        (if shows_symbol symbol (snd entry) then fst entry else 0)) ⋅
+      (∏symbol < size. padded_nth 0 table symbol ^ weighted_count (shows_symbol symbol) rest)
+      for table : list γ
+    by (simp only: power product_mul)
+  have products: (∏entry ← entry # rest. symbol_weight table (head (snd entry)) ^ fst entry) =
+      y ⋅ z ⋅ (∏symbol < size. padded_nth 0 table symbol ^ weighted_count (shows_symbol symbol) (entry # rest))
+      if length table = size for table
+    by (simp only: product_cons powers first[OF that] later[OF that]) ring
+  have 0 ≤ y ⋅ z
+    using y_nonnegative z_nonnegative
+    by (rule mul_nonneg)
+  then show ?case
+    using products
+    by (witness (y ⋅ z)) iprover
+qed
+
+/// One table. Relative frequencies give the symbols of one feature the greatest probability.
+lemma table_ascent:
+    fixes γ : {linear_ordered_field, decidable_order}
+      and unit : γ
+      and table : list γ
+      and entries : list (ℕ × list ℕ)
+  assumes positive: 0 < unit
+      and table_valid: subdistribution table
+    shows (∏entry ← entries. symbol_weight table (head (snd entry)) ^ fst entry) ≤
+      (∏entry ← entries. symbol_weight
+        (reestimate table [weighted_count (shows_symbol symbol) entries • unit | symbol ← [0 ..< length table]])
+        (head (snd entry)) ^ fst entry)
+proof -
+  let ?size = length table
+  let ?count = λsymbol. weighted_count (shows_symbol symbol) entries • unit
+  let ?new = reestimated [0 ..< ?size] (padded_nth 0 table) ?count
+  obtain z : γ where nonnegative: 0 ≤ z
+                 and products: ∀table. length table = ?size ⇒
+                   (∏entry ← entries. symbol_weight table (head (snd entry)) ^ fst entry) =
+                   z ⋅ (∏symbol < ?size. padded_nth 0 table symbol ^ weighted_count (shows_symbol symbol) entries)
+    using symbol_weights_product[where size = ?size and entries = entries]
+    by blast
+  have revised: reestimate table [?count symbol | symbol ← [0 ..< ?size]] = [?new symbol | symbol ← [0 ..< ?size]]
+    by (rule reestimate_table)
+  have same_size: length [?new symbol | symbol ← [0 ..< ?size]] = ?size
+    by simp
+  have entry: padded_nth 0 [?new symbol | symbol ← [0 ..< ?size]] symbol = ?new symbol if symbol < ?size for symbol
+    using that
+    by (simp add: padded_nth.def Index.nth_initial_segment)
+  have entries_equal: (∏symbol < ?size. padded_nth 0 [?new symbol | symbol ← [0 ..< ?size]] symbol ^
+      weighted_count (shows_symbol symbol) entries) =
+      (∏symbol < ?size. ?new symbol ^ weighted_count (shows_symbol symbol) entries)
+    by (rule product_congruence) (auto simp: entry)
+  have listed: subdistribution [padded_nth 0 table symbol | symbol ← [0 ..< ?size]]
+    using table_valid
+    by (simp only: table_entries)
+  have old_nonnegative: ∀symbol. symbol ∈ [0 ..< ?size] ⇒ 0 ≤ padded_nth 0 table symbol
+    using listed
+    by (auto simp: subdistribution.def list.member_map)
+  have old_total: (Σsymbol < ?size. padded_nth 0 table symbol) ≤ 1
+    using listed
+    by (simp only: subdistribution.def sum_values)
+  have counts: ∀symbol. symbol ∈ [0 ..< ?size] ⇒
+      ?count symbol = weighted_count (shows_symbol symbol) entries • unit
+    by iprover
+  have (∏symbol < ?size. padded_nth 0 table symbol ^ weighted_count (shows_symbol symbol) entries) ≤
+      (∏symbol < ?size. ?new symbol ^ weighted_count (shows_symbol symbol) entries)
+    using reestimated_likelihood[OF positive counts old_nonnegative old_total]
+    by simp
+  moreover have own_size: ?size = ?size
+    by iprover
+  ultimately show ?thesis
+    using nonnegative
+    by (simp only: revised products[OF own_size] products[OF same_size] entries_equal; rule mul_left_mono)
+qed
+
+/// All tables of one component.
+lemma tables_ascent:
+    fixes γ : {linear_ordered_field, decidable_order}
+      and unit : γ
+      and tables : list (list γ)
+      and entries : list (ℕ × list ℕ)
+  assumes positive: 0 < unit
+      and tables_valid: ∀table. table ∈ tables ⇒ subdistribution table
+    shows (∏entry ← entries. tables_weight tables (snd entry) ^ fst entry) ≤
+      (∏entry ← entries. tables_weight
+        (reestimate_tables identity tables [(fst entry • unit, snd entry) | entry ← entries])
+        (snd entry) ^ fst entry)
+using tables_valid
+proof (induct tables arbitrary: entries)
+  case (Nil weighed)
+  show ?case
+    by simp
+next
+  case (Cons table rest weighed)
+  let ?shared = [(fst entry • unit, snd entry) | entry ← weighed]
+  let ?later = [(fst entry, tail (snd entry)) | entry ← weighed]
+  let ?table = reestimate table [weighted_count (shows_symbol symbol) weighed • unit | symbol ← [0 ..< length table]]
+  let ?tables = reestimate_tables identity rest [(fst entry • unit, snd entry) | entry ← ?later]
+  have shifted: [(share, tail observation) | (share, observation) ← [(fst entry • unit, snd entry) | entry ← items]] =
+      [(fst entry • unit, snd entry) | entry ← [(fst entry, tail (snd entry)) | entry ← items]]
+      for items : list (ℕ × list ℕ)
+    by (induct items) auto
+  have revised: reestimate_tables identity (table # rest) ?shared = ?table # ?tables
+    by (simp only: reestimate_tables.simps shifted identity_apply weighted_count_scale)
+  have tails: (∏entry ← [(fst entry, tail (snd entry)) | entry ← items]. tables_weight others (snd entry) ^ fst entry) =
+      (∏entry ← items. tables_weight others (tail (snd entry)) ^ fst entry)
+      for others : list (list γ)
+      and items : list (ℕ × list ℕ)
+    by (simp only: product_values fst_pair snd_pair)
+  have factored: (∏entry ← items. tables_weight (first # others) (snd entry) ^ fst entry) =
+      (∏entry ← items. symbol_weight first (head (snd entry)) ^ fst entry) ⋅
+        (∏entry ← [(fst entry, tail (snd entry)) | entry ← items]. tables_weight others (snd entry) ^ fst entry)
+      for first : list γ
+      and others
+      and items : list (ℕ × list ℕ)
+    by (simp only: tails tables_weight.simps mul_power product_mul)
+  have first_valid: subdistribution table
+    using Cons.prems
+    by simp
+  have rest_valid: ∀other. other ∈ rest ⇒ subdistribution other
+    using Cons.prems
+    by simp
+  have first: (∏entry ← weighed. symbol_weight table (head (snd entry)) ^ fst entry) ≤
+      (∏entry ← weighed. symbol_weight ?table (head (snd entry)) ^ fst entry)
+    by (rule table_ascent[OF positive first_valid])
+  have later: (∏entry ← ?later. tables_weight rest (snd entry) ^ fst entry) ≤
+      (∏entry ← ?later. tables_weight ?tables (snd entry) ^ fst entry)
+    using Cons.IH[OF rest_valid]
+    by blast
+  have first_nonnegative: 0 ≤ (∏entry ← weighed. symbol_weight table (head (snd entry)) ^ fst entry)
+    using symbol_weight_nonnegative[OF first_valid]
+    by (auto intro: product_nonneg power_nonneg)
+  have later_nonnegative: 0 ≤ (∏entry ← ?later. tables_weight rest (snd entry) ^ fst entry)
+    using tables_weight_nonnegative[OF rest_valid]
+    by (auto intro: product_nonneg power_nonneg)
+  show ?case
+    by (simp only: revised factored; rule mul_mono[OF first_nonnegative first later_nonnegative later])
+qed
+
+/// The likelihood as a function of the whole mixture.
+section Ascent
+
+/// The responsibilities over ℚ are whole multiples of one positive unit.
+lemma responsibility_shares:
+    fixes mixture : list (ℚ × list (list ℚ))
+  assumes valid: valid_mixture mixture
+  obtains n share where 0 < n
+      and ∀component observation. component ∈ mixture ⇒ observation ∈ samples ⇒
+        n • responsibility mixture component observation = share component observation • 1
+proof -
+  let ?all = concat [[responsibility mixture component observation | observation ← samples] | component ← mixture]
+  have ∀r. r ∈ ?all ⇒ 0 ≤ r
+    using responsibility_nonnegative[OF valid]
+    by (auto simp: member_concat list.member_map)
+  then obtain n multiplicity where positive: 0 < n
+                               and whole: ∀r. r ∈ ?all ⇒ n • r = multiplicity r • 1
+    using nonnegative_common_denominator
+    by blast
+  have responsibility mixture component observation ∈ ?all
+      if component ∈ mixture
+     and observation ∈ samples for component observation
+    using that
+    by (auto simp: member_concat list.member_map)
+  then have ∀component observation. component ∈ mixture ⇒ observation ∈ samples ⇒
+      n • responsibility mixture component observation =
+        multiplicity (responsibility mixture component observation) • 1
+    using whole
+    by blast
+  then show ?thesis
+    using that[of n (λcomponent observation. multiplicity (responsibility mixture component observation))] positive
+    by blast
+qed
+
+/// The samples together with their components. If each component gets a whole number of shares of
+/// each sample, and these are the responsibilities in units of `unit`, then a step does not lower the
+/// probability of all shares.
+lemma shared_samples_ascent:
+    fixes γ : {linear_ordered_field, decidable_order}
+      and unit : γ
+      and mixture : list (γ × list (list γ))
+      and share : γ × list (list γ) → list ℕ → ℕ
+  assumes positive: 0 < unit
+      and valid: valid_mixture mixture
+      and shares: ∀component observation. component ∈ mixture ⇒ observation ∈ samples ⇒
+        responsibility mixture component observation = share component observation • unit
+    shows (∏observation ← samples. ∏component ← mixture.
+        joint_weight component observation ^ share component observation) ≤
+      (∏observation ← samples. ∏component ← mixture.
+        joint_weight (revised_component identity mixture samples component) observation ^ share component observation)
+proof -
+  let ?count = λcomponent. Σobservation ← samples. share component observation
+  let ?weight = reestimated mixture fst (λpart. Σobservation ← samples. responsibility mixture part observation)
+  let ?entries = λcomponent. [(share component observation, observation) | observation ← samples]
+  let ?tables = λcomponent. reestimate_tables identity (snd component)
+    [(fst entry • unit, snd entry) | entry ← ?entries component]
+  have factored: (∏observation ← samples. ∏component ← mixture.
+      (weight component ⋅ tables_weight (tables component) observation) ^ share component observation) =
+      (∏component ← mixture. weight component ^ ?count component) ⋅
+        (∏component ← mixture. ∏entry ← ?entries component. tables_weight (tables component) (snd entry) ^ fst entry)
+      for weight : γ × list (list γ) → γ
+      and tables : γ × list (list γ) → list (list γ)
+    by (simp only: product_swap[where xs = samples] mul_power product_mul power_total product_values fst_pair
+      snd_pair)
+  have revised: joint_weight (revised_component identity mixture samples component) observation =
+      ?weight component ⋅ tables_weight (?tables component) observation
+      if component ∈ mixture for component observation
+  proof -
+    have same: [(responsibility mixture component observation, observation) | observation ← samples] =
+        [(fst entry • unit, snd entry) | entry ← ?entries component]
+    proof -
+      have flattened: [(fst entry • unit, snd entry) | entry ← [(share component x, x) | x ← xs]] =
+          [(share component x • unit, x) | x ← xs] for xs
+        by (induct xs) auto
+      show ?thesis
+        using shares that
+        by (simp only: flattened map_eq_iff_pointwise) auto
+    qed
+    show ?thesis
+      by (simp add: joint_weight.def revised_component.def same)
+  qed
+  have weights: (∏component ← mixture. fst component ^ ?count component) ≤
+      (∏component ← mixture. ?weight component ^ ?count component)
+  proof (rule reestimated_likelihood[OF positive])
+    show ∀component. component ∈ mixture ⇒
+        (Σobservation ← samples. responsibility mixture component observation) = ?count component • unit
+      using shares
+      by (simp only: scale_total; blast intro: sum_congruence)
+  next
+    show ∀component. component ∈ mixture ⇒ 0 ≤ fst component
+      using component_weight_nonnegative[OF valid]
+      by blast
+  next
+    show (Σcomponent ← mixture. fst component) ≤ 1
+      using valid
+      by (simp only: valid_mixture.def subdistribution.def sum_values)
+  qed
+  have tables: (∏component ← mixture. ∏entry ← ?entries component.
+        tables_weight (snd component) (snd entry) ^ fst entry) ≤
+      (∏component ← mixture. ∏entry ← ?entries component.
+        tables_weight (?tables component) (snd entry) ^ fst entry)
+  proof (rule product_monotone[OF zero_le_one]; intro)
+       fix component
+    assume listed: component ∈ mixture
+    have tables_valid: ∀table. table ∈ snd component ⇒ subdistribution table
+      using valid listed
+      by (auto simp: valid_mixture.def)
+    have 0 ≤ (∏entry ← ?entries component. tables_weight (snd component) (snd entry) ^ fst entry)
+      using tables_weight_nonnegative[OF tables_valid]
+      by (auto intro: product_nonneg power_nonneg)
+    with tables_ascent[OF positive tables_valid]
+    show 0 ≤ (∏entry ← ?entries component. tables_weight (snd component) (snd entry) ^ fst entry) ∧
+        (∏entry ← ?entries component. tables_weight (snd component) (snd entry) ^ fst entry) ≤
+          (∏entry ← ?entries component. tables_weight (?tables component) (snd entry) ^ fst entry)
+      by blast
+  qed
+  have weights_nonnegative: 0 ≤ (∏component ← mixture. fst component ^ ?count component)
+    using component_weight_nonnegative[OF valid]
+    by (auto intro: product_nonneg power_nonneg)
+  have tables_nonnegative: 0 ≤ (∏component ← mixture. ∏entry ← ?entries component.
+      tables_weight (snd component) (snd entry) ^ fst entry)
+  proof (rule product_nonneg; intro)
+       fix component
+    assume listed: component ∈ mixture
+    have ∀table. table ∈ snd component ⇒ subdistribution table
+      using valid listed
+      by (auto simp: valid_mixture.def)
+    then show 0 ≤ (∏entry ← ?entries component. tables_weight (snd component) (snd entry) ^ fst entry)
+      using tables_weight_nonnegative
+      by (auto intro: product_nonneg power_nonneg)
+  qed
+  have new: (∏observation ← samples. ∏component ← mixture.
+      joint_weight (revised_component identity mixture samples component) observation ^ share component observation) =
+      (∏observation ← samples. ∏component ← mixture.
+        (?weight component ⋅ tables_weight (?tables component) observation) ^ share component observation)
+  proof (rule product_congruence; intro)
+    fix observation
+    have ∀component. component ∈ mixture ⇒
+        joint_weight (revised_component identity mixture samples component) observation ^ share component observation =
+          (?weight component ⋅ tables_weight (?tables component) observation) ^ share component observation
+      by (simp add: revised)
+    then show (∏component ← mixture.
+        joint_weight (revised_component identity mixture samples component) observation ^ share component observation) =
+        (∏component ← mixture.
+          (?weight component ⋅ tables_weight (?tables component) observation) ^ share component observation)
+      by (rule product_congruence)
+  qed
+  have old: (∏observation ← samples. ∏component ← mixture.
+      joint_weight component observation ^ share component observation) =
+      (∏observation ← samples. ∏component ← mixture.
+        (fst component ⋅ tables_weight (snd component) observation) ^ share component observation)
+    by (simp only: joint_weight.def)
+  show ?thesis
+    by (simp only: old new factored;
+      rule mul_mono[OF weights_nonnegative weights tables_nonnegative tables])
+qed
+
+/// **A step of the EM algorithm never lowers the likelihood.** The weights and tables need only be
+/// nonnegative with sums at most one, and the samples are arbitrary.
+theorem em_step_monotone:
+    fixes mixture : list (ℚ × list (list ℚ))
+      and samples : list (list ℕ)
+  assumes valid: valid_mixture mixture
+    shows likelihood mixture samples ≤ likelihood (em_step mixture samples) samples
+proof -
+  let ?revised = revised_component identity mixture samples
+  have unchanged: ∀a : ℚ ≥ 0. 0 ≤ identity a
+    by simp
+  have revised_valid: valid_mixture (em_step mixture samples)
+    using adjusted_em_step_valid[OF unchanged valid]
+    by (simp add: em_step.def)
+  have old_nonnegative: 0 ≤ joint_weight component observation
+      if component ∈ mixture for component observation
+    using joint_weight_nonnegative[OF valid] that
+    by blast
+  have new_nonnegative: 0 ≤ joint_weight (?revised component) observation
+      if component ∈ mixture for component observation
+    using joint_weight_nonnegative[OF revised_valid] that
+    by (auto simp: em_step.def adjusted_em_step_components list.member_map)
+  show ?thesis
+  proof (cases (likelihood mixture samples ≤? 0))
+    case True
+    have 0 ≤ likelihood (em_step mixture samples) samples
+      using observation_probability_nonnegative[OF revised_valid]
+      by (simp only: likelihood.def; blast intro: product_nonneg)
+    then show ?thesis
+      using True
+      by (simp; blast intro: le_trans)
+  next
+    case False
+    then have likelihood mixture samples ≠ 0
+      by auto
+    then have probabilities_nonzero:
+        ∀observation. observation ∈ samples ⇒ observation_probability mixture observation ≠ 0
+      by (simp only: likelihood.def; rule product_nonzero_entries)
+    then have possible: 0 < observation_probability mixture observation
+        if observation ∈ samples for observation
+      using observation_probability_nonnegative[OF valid] that
+      by (blast intro: le_neq_less)
+    obtain n share where size: 0 < n
+                     and shares: ∀component observation. component ∈ mixture ⇒ observation ∈ samples ⇒
+                       n • responsibility mixture component observation = share component observation • 1
+      using responsibility_shares[OF valid]
+      by blast
+    have size_positive: 0 < n • (1 : ℚ)
+      using size scale_one_pos
+      by (cases n) auto
+    have size_nonzero: n • (1 : ℚ) ≠ 0
+      using size_positive
+      by auto
+    have in_units: responsibility mixture component observation = share component observation • (n • 1)⁻¹
+        if component ∈ mixture
+       and observation ∈ samples for component observation
+    proof -
+      let ?r = responsibility mixture component observation
+      have ?r = (n • 1) ⋅ ?r ⋅ (n • 1)⁻¹
+        using size_nonzero
+        by field
+      also have ... = (n • ?r) ⋅ (n • 1)⁻¹
+        by (simp only: scale_mul_right multiplicative_monoid.left_one)
+      also have ... = (share component observation • 1) ⋅ (n • 1)⁻¹
+        using shares that
+        by simp
+      also have ... = share component observation • (n • 1)⁻¹
+        by (simp only: scale_mul_right multiplicative_monoid.left_one)
+      finally show ?thesis
+        by (exact this)
+    qed
+    have whole: share component observation • observation_probability mixture observation =
+        n • joint_weight component observation
+        if observation ∈ samples
+       and component ∈ mixture for component observation
+    proof -
+      let ?probability = observation_probability mixture observation
+      have nonzero: ?probability ≠ 0
+        using probabilities_nonzero that
+        by blast
+      have share component observation • ?probability = (share component observation • 1) ⋅ ?probability
+        by (simp only: scale_mul_right multiplicative_monoid.left_one)
+      also have ... = (n • responsibility mixture component observation) ⋅ ?probability
+        using shares that
+        by simp
+      also have ... = n • (responsibility mixture component observation ⋅ ?probability)
+        by (rule scale_mul_right)
+      also have ... = n • joint_weight component observation
+        by (simp only: responsibility.def fraction.def divide_mul_cancel[OF nonzero])
+      finally show ?thesis
+        by (exact this)
+    qed
+    have (∏observation ← samples. Σcomponent ← mixture. joint_weight component observation) ≤
+        (∏observation ← samples. Σcomponent ← mixture. joint_weight (?revised component) observation)
+    proof (rule latent_ascent[OF size][where share = share])
+      show ∀observation component. observation ∈ samples ⇒ component ∈ mixture ⇒
+          0 ≤ joint_weight component observation
+        using old_nonnegative
+        by blast
+    next
+      show ∀observation component. observation ∈ samples ⇒ component ∈ mixture ⇒
+          0 ≤ joint_weight (?revised component) observation
+        using new_nonnegative
+        by blast
+    next
+      show ∀observation. observation ∈ samples ⇒ 0 < (Σcomponent ← mixture. joint_weight component observation)
+        using possible
+        by (simp only: observation_probability.def; blast)
+    next
+      show ∀observation component. observation ∈ samples ⇒ component ∈ mixture ⇒
+          share component observation • (Σcomponent ← mixture. joint_weight component observation) =
+            n • joint_weight component observation
+        using whole
+        by (simp only: observation_probability.def; blast)
+    next
+      show (∏observation ← samples. ∏component ← mixture.
+            joint_weight component observation ^ share component observation) ≤
+          (∏observation ← samples. ∏component ← mixture.
+            joint_weight (?revised component) observation ^ share component observation)
+        using in_units
+        by (blast intro: shared_samples_ascent[OF inverse_pos[OF size_positive] valid])
+    qed
+    then show ?thesis
+      by (simp only: likelihood.def observation_probability.def em_step.def adjusted_em_step_components sum_values)
+  qed
+qed
+
+/// **The likelihood never falls, however many steps are made.**
+corollary em_steps_monotone:
+    fixes mixture : list (ℚ × list (list ℚ))
+      and samples : list (list ℕ)
+  assumes valid: valid_mixture mixture
+    shows likelihood mixture samples ≤ likelihood (iterate n (λcurrent. em_step current samples) mixture) samples
+proof -
+  let ?step = λcurrent : list (ℚ × list (list ℚ)). em_step current samples
+  have unchanged: ∀a : ℚ ≥ 0. 0 ≤ identity a
+    by simp
+  have step_valid: valid_mixture (?step current) if valid_mixture current for current
+    using adjusted_em_step_valid[OF unchanged that]
+    by (simp only: em_step.def)
+  have steps_valid: valid_mixture (iterate m ?step mixture) for m
+    by (induct m) (auto simp: valid step_valid)
+  show ?thesis
+  proof (induct n)
+    case Zero
+    show ?case
+      by simp
+  next
+    case (Suc m)
+    have likelihood (iterate m ?step mixture) samples ≤ likelihood (iterate (Suc m) ?step mixture) samples
+      using em_step_monotone[OF steps_valid]
+      by simp
+    with Suc.IH show ?case
+      by (rule le_trans)
+  qed
+qed

@@ -1,0 +1,224 @@
+/// Conflict-based instantiation: the instances of quantified facts that the
+/// current E-graph already makes false.
+///
+/// An instance whose matrix is false under the E-graph's equalities and the
+/// truth values it records is conflicting (Reynolds, Tinelli and de Moura
+/// 2014): its clause is false as soon as it is added, so the search must
+/// backtrack, and a few such instances often do the work of many found by
+/// E-matching alone. [`class_of`] finds the class of a term of a matrix
+/// under an instantiation when the E-graph already has that term up to
+/// congruence, through its congruence table; [`truth_of`] evaluates the
+/// matrix in three values from these classes, with an equation false when
+/// a false equation atom separates the classes of its sides
+/// ([`separated`]); and [`conflicting`] keeps the instantiations whose
+/// matrix evaluates to false. A term that the E-graph lacks has no class,
+/// and a formula over it no value.
+///
+/// Which instances are emitted first only orders the search: every instance
+/// clause is valid on its own.
+theory Logic.SMT.Quantifiers.Conflict where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division
+import Arithmetic.Natural.Extremum
+import Arithmetic.Natural.Modulus
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic
+import Data.Array.Growth
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural
+import Data.Hash.Basic
+import Data.Hash.Map as HashMap
+import Data.Linked.Basic
+open import Data.List.Basic as List
+open import Data.List.Container
+import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+open import Data.Nat.Equality
+import Data.Vector.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Insert
+open import Logic.SMT.EGraph.Merge as Merge
+open import Logic.SMT.EGraph.Query as Query
+open import Logic.SMT.Quantifiers.Fact
+open import Logic.SMT.Quantifiers.Instances
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+import Order.Linear
+
+/// Classes of instance terms.
+section Classes
+
+/// The root of the class of the node `m` with its bound variables replaced
+/// by the terms, within the given fuel, when the E-graph has that term: a
+/// bound variable gives its term's class and a leaf of the E-graph its own;
+/// an application taking part in congruence gives the class of the
+/// application of its operator to the classes of its replaced arguments
+/// that the congruence table holds. Only these classes are read, so a
+/// matrix node that the E-graph happens to contain is never taken for its
+/// instance. An equation or a proxy has no class here.
+fun class_of : ℕ → egraph → table → list ℕ → ℕ → maybe ℕ where
+  class_of Zero g t terms m = Nothing |
+  class_of (Suc fuel) g t terms m =
+    (case operator_of t m of
+       Bound i ⇒ Maybe.map (Query.find g) (nth terms i)
+     | _ ⇒
+         (if congruence_node t m then
+            Maybe.bind
+              (foldr (map2 Cons) (Just Nil)
+                 (List.map (λa. class_of fuel g t terms a) (arguments_of t m)))
+              (λroots.
+                 (let key = Signature (operator_of t m) roots in
+                  Maybe.map (Query.find g) (HashMap.lookup (signatures (congruence g)) key)))
+          else
+            (case arguments_of t m of
+               [] ⇒ (if flag (active g) m then Just (Query.find g m) else Nothing)
+             | _ ⇒ Nothing)))
+
+/// Whether the node `p` is an equation between the classes `x` and `y`, in
+/// either order.
+def joins : egraph → table → ℕ → ℕ → ℕ → bool where
+  joins g t x y p =
+    (case arguments_of t p of
+       [a; b] ⇒
+         (Query.find g a == x && Query.find g b == y) ||
+           (Query.find g a == y && Query.find g b == x)
+     | _ ⇒ False)
+
+/// Whether a false equation atom separates the classes `x` and `y`.
+def separated : egraph → table → ℕ → ℕ → bool where
+  separated g t x y =
+    fold_parents
+      (λfound p.
+        found || (operator_of t p == Equal && entry (assignment g) p == 2 && joins g t x y p))
+      False g x
+
+/// Truth values.
+section Truth
+
+/// Whether an optional truth value is known false.
+fun known_false_value : maybe bool → bool where
+  known_false_value (Just False) = True |
+  known_false_value _ = False
+
+/// Whether an optional truth value is known true.
+fun known_true_value : maybe bool → bool where
+  known_true_value (Just True) = True |
+  known_true_value _ = False
+
+/// The value of a conjunction of optional truth values: false when one is
+/// false, true when all are true, and unknown otherwise.
+def conjunction : list (maybe bool) → maybe bool where
+  conjunction values =
+    (if anyb known_false_value values then Just False
+     else if allb known_true_value values then Just True
+     else Nothing)
+
+/// The value of a disjunction of optional truth values: true when one is
+/// true, false when all are false, and unknown otherwise.
+def disjunction : list (maybe bool) → maybe bool where
+  disjunction values =
+    (if anyb known_true_value values then Just True
+     else if allb known_false_value values then Just False
+     else Nothing)
+
+/// The truth value of the Boolean node `m` with its bound variables
+/// replaced by the terms, within the given fuel, when the E-graph
+/// determines it: connectives by their arguments, an equation by the
+/// classes of its sides, and any other formula by its class, that of $\top$
+/// or of $\bot$.
+fun truth_of : ℕ → egraph → table → list ℕ → ℕ → maybe bool where
+  truth_of Zero g t terms m = Nothing |
+  truth_of (Suc fuel) g t terms m =
+    (let values = List.map (λa. truth_of fuel g t terms a) (arguments_of t m) in
+     case operator_of t m of
+       Truth ⇒ Just True
+     | Falsity ⇒ Just False
+     | Not ⇒ (case values of [v] ⇒ Maybe.map (λb. notb b) v | _ ⇒ Nothing)
+     | And ⇒ conjunction values
+     | Or ⇒ disjunction values
+     | Implies ⇒ (case values of [v; w] ⇒ disjunction [Maybe.map (λb. notb b) v; w] | _ ⇒ Nothing)
+     | Equal ⇒
+         (case List.map (λa. class_of fuel g t terms a) (arguments_of t m) of
+            [Just x; Just y] ⇒
+              (if x == y then Just True else if separated g t x y then Just False else Nothing)
+          | _ ⇒ Nothing)
+     | _ ⇒
+         (case class_of (Suc fuel) g t terms m of
+            Just r ⇒
+              (if r == truth then Just True else if r == falsity then Just False else Nothing)
+          | Nothing ⇒ Nothing))
+
+/// Conflicting instances.
+section Conflicts
+
+/// Whether the E-graph makes the matrix of the instantiated fact false.
+fun refuted : list fact → egraph → table → instantiation → bool where
+  refuted facts g t (Instantiation k terms n) =
+    (case nth facts k of
+       Nothing ⇒ False
+     | Just q ⇒ known_false_value (truth_of (Suc (matrix q)) g t terms (matrix q)))
+
+/// The conflicting instantiations among the given ones.
+def conflicting : list fact → egraph → table → list instantiation → list instantiation where
+  conflicting facts g t found = filter (refuted facts g t) found
+
+/// Examples.
+section Examples
+
+/// The table of the fact $\forall x.\, f(g(x)) = x$, with its matrix at
+/// position 5 and its atom at 6, and of the terms $g(a)$ at 8, $f(g(a))$ at
+/// 9 and the equation $f(g(a)) = a$ at 10, for a constant $a$ at 7 of one
+/// uninterpreted sort.
+def conflict_table : table where
+  conflict_table =
+    foldl (λt n. fst (intern t n)) empty
+      [Node (Bound 0) [] (Uninterpreted 0); Node (Function 1) [2] (Uninterpreted 0);
+       Node (Function 0) [3] (Uninterpreted 0); Node Equal [4; 2] Boolean;
+       Node (Quantifier 0) [] Boolean; Node (Constant 0) [] (Uninterpreted 0);
+       Node (Function 1) [7] (Uninterpreted 0); Node (Function 0) [8] (Uninterpreted 0);
+       Node Equal [9; 7] Boolean]
+
+/// The E-graph in which the atom of the fact and the terms are active.
+def conflict_graph : egraph where
+  conflict_graph =
+    foldl (λg k. activate g conflict_table k) empty_graph [0; 1; 6; 7; 8; 9; 10]
+
+/// While the equation $f(g(a)) = a$ is unassigned, the instance at $a$ has
+/// no value and is not conflicting; once the equation is false, it is.
+example conflict_after_assignment:
+  shows conflicting [Fact 0 [Uninterpreted 0] 5 []] conflict_graph conflict_table
+      [Instantiation 0 [7] 1] = [] ∧
+    conflicting [Fact 0 [Uninterpreted 0] 5 []] (assign conflict_graph conflict_table 10 False 0)
+      conflict_table [Instantiation 0 [7] 1] = [Instantiation 0 [7] 1]
+by compute
+
+/// The E-graph once the equation $f(g(a)) = a$ is true and its sides are
+/// merged.
+def merged_graph : egraph where
+  merged_graph = Merge.propagate (assign conflict_graph conflict_table 10 True 0) conflict_table 10
+
+/// In that E-graph the instance at $a$ is true.
+example instance_true_after_merge:
+  shows truth_of 6 merged_graph conflict_table [7] 5 = Just True
+by compute
+
+/// The E-graph in which the nodes $x$, $g(x)$ and $f(g(x))$ of the matrix
+/// are active too, as if the core had internalised them, while $f(g(a))$
+/// is not.
+def matrix_graph : egraph where
+  matrix_graph = foldl (λg k. activate g conflict_table k) empty_graph [0; 1; 2; 3; 4; 6; 7; 8]
+
+/// There the instance term $g(a)$ has the class of the node $g(a)$, and
+/// $f(g(a))$, which the E-graph lacks, has none, although the matrix node
+/// $f(g(x))$ is active.
+example instance_classes_not_matrix_classes:
+  shows class_of 5 matrix_graph conflict_table [7] 3 = Just 8 ∧
+    class_of 5 matrix_graph conflict_table [7] 4 = Nothing
+by compute

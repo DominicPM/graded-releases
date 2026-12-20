@@ -1,0 +1,846 @@
+/// Semantic typing of patterns.
+///
+/// A [pattern type][`pattern_type`] relates a pattern to a semantic type of
+/// the values it is matched against, given the types of the atoms it binds
+/// as a [type assignment][`type_assignment`]. Variables and aliases bind
+/// atoms of their assigned types; tuple, constructor, polymorphic variant
+/// and record patterns type their subpatterns by the component types of the
+/// [tuple][`StepIndexedLogic.tuple_type`],
+/// [variant][`StepIndexedLogic.variant_type`],
+/// [extension][`StepIndexedLogic.extension_type`],
+/// [polymorphic variant][`StepIndexedLogic.polymorphic_variant_type`] and
+/// [record][`StepIndexedLogic.record_type`] types; both alternatives of an
+/// or-pattern have the type; and the pattern of an `exception p` case has
+/// the type of the raised exceptions.
+///
+/// The [main theorem][`PersistentStepIndexedLogic.matches_environment_type`] says that
+/// a typed pattern which [matches][`matches`] a subject of its type binds
+/// each atom to a value of its assigned type, owning the corresponding parts
+/// of the subject. The logic is linear, so the subject is not consumed: it
+/// keeps its type while giving the
+/// [type of the environment][`StepIndexedLogic.environment_type`], whose
+/// duplicable types make the copies.
+theory Language.OCaml.Typing.Patterns where
+
+open import Algebra.Separation.Basic
+open import Algebra.Separation.Product
+open import Algebra.Separation.Steps
+open import Data.List.Basic as List
+open import Data.List.Prefix
+open import Data.List.Relation
+open import Data.Maybe.Basic
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.References
+open import Language.OCaml.Syntax.Terms
+open import Language.OCaml.Typing.Basic
+open import Language.OCaml.Typing.Data
+import Logic.Binding.Term as Named
+open import Logic.Separation.Basic
+open import Logic.Separation.Later
+open import Sets.Set.Basic
+
+/// `pattern_type join units typing identities raised p t`: matching the
+/// pattern `p` against a value of type `t` binds each atom `x` to a value of
+/// type `typing x`, where `identities` gives the block of each extension
+/// constructor's path and `raised` is the type of the exceptions that cases
+/// `exception p` match. `pattern_types` types the patterns `ps` against
+/// values of the types `types` in pairs.
+inductive pattern_type (join : resource_join α) (units : set α) (typing : type_assignment α β)
+    (identities : term β → maybe block) (raised : semantic_type α β) :
+    term β → semantic_type α β → prop
+    and pattern_types : list (term β) → list (semantic_type α β) → prop where
+  pattern_type wildcard t |
+  typing x = t ⇒ pattern_type (node (Pattern (VariablePattern n)) [Named.var x]) t |
+  pattern_type p t ⇒ typing x = t ⇒ pattern_type (node (Pattern (AliasPattern n)) [p; Named.var x]) t |
+  pattern_type (node (Pattern (ConstantPattern c)) []) t |
+  pattern_types ps types ⇒
+    pattern_type (node (Pattern (TuplePattern labels)) ps) (StepIndexedLogic.tuple_type join units types) |
+  ¬extension_tag (constructor_tag c) ⇒ length prefix = annotation_width a ⇒
+    (∀others. (c, others) ∈ cases ⇒ others = types) ⇒ pattern_types ps types ⇒
+    pattern_type (node (Pattern (ConstructorPattern c a)) (prefix ++ ps))
+      (StepIndexedLogic.variant_type join units cases) |
+  extension_tag (constructor_tag c) ⇒ length prefix = annotation_width a ⇒
+    identities path = Just e ⇒ (∀others. (e, others) ∈ blocks ⇒ others = types) ⇒
+    pattern_types ps types ⇒
+    pattern_type (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps))
+      (StepIndexedLogic.extension_type join units blocks) |
+  (∀others. (l, others) ∈ tags ⇒ others = types) ⇒ pattern_types ps types ⇒
+    pattern_type (node (Pattern (VariantPattern l argument)) ps)
+      (StepIndexedLogic.polymorphic_variant_type join units tags) |
+  related (λlabel u. ∃field. nth fields (label_position label) = Just (field, u)) labels types ⇒
+    pattern_types ps types ⇒
+    pattern_type (node (Pattern (RecordPattern labels openness)) ps)
+      (StepIndexedLogic.record_type join units (labels_representation labels) fields) |
+  pattern_type p t ⇒ pattern_type q t ⇒ pattern_type (node (Pattern OrPattern) [p; q]) t |
+  pattern_type p raised ⇒ pattern_type (node (Pattern ExceptionPattern) [p]) t |
+  pattern_type p t ⇒ pattern_type (node (Pattern ConstrainedPattern) [p; annotation]) t |
+  pattern_type p t ⇒ pattern_type (node (Attributed attributes) [p]) t |
+  pattern_types [] [] |
+  pattern_type p t ⇒ pattern_types ps types ⇒ pattern_types (p # ps) (t # types)
+
+context StepIndexedLogic where
+  include Notation
+
+  /// A subject has the type `t` of the values the scrutinee returns or the
+  /// type `raised` of the exceptions it raises; performed effects and
+  /// mutable cells not yet read have no type yet.
+  fun subject_type : semantic_type α β → semantic_type α β → subject β → set (α × ℕ) where
+    subject_type t raised (Normal v) = t v |
+    subject_type t raised (Exception e) = raised e |
+    subject_type t raised (Performed v k) = ⌜⊥⌝ |
+    subject_type t raised (Unread l) = ⌜⊥⌝
+
+  section Inversion
+
+  /// A tuple pattern has a tuple type, whose components type its subpatterns.
+  lemma pattern_type_tuple_inversion:
+    assumes pattern_type join units typing identities raised (node (Pattern (TuplePattern labels)) ps) t
+      shows ∃types. t = tuple_type types ∧ pattern_types join units typing identities raised ps types
+    using assms
+    by (simp add: wildcard.def pattern_type.cases[of join units typing identities raised (node (Pattern (TuplePattern labels)) ps)])
+
+  /// A constructor pattern of an ordinary variant has a variant type, in
+  /// which the constructor's argument types type the subpatterns after its
+  /// annotation.
+  lemma pattern_type_constructor_inversion:
+    assumes typed: pattern_type join units typing identities raised (node (Pattern (ConstructorPattern c a)) (prefix ++ ps)) t
+        and variant: ¬extension_tag (constructor_tag c)
+        and width: length prefix = annotation_width a
+      shows ∃cases types. t = variant_type cases ∧ (∀others. (c, others) ∈ cases ⇒ others = types) ∧
+        pattern_types join units typing identities raised ps types
+  proof -
+    have append: ps' = ps
+        if prefix ++ ps = prefix' ++ ps' and length prefix' = annotation_width a for prefix' ps'
+      using that width append_fixed_length_injective[of prefix prefix' ps ps']
+      by auto
+    show ?thesis
+      using typed variant
+      by (simp add: wildcard.def pattern_type.cases[of join units typing identities raised
+        (node (Pattern (ConstructorPattern c a)) (prefix ++ ps))]; blast dest: append)
+  qed
+
+  /// A constructor pattern of an extensible variant has an extension type, in
+  /// which the block its path identifies has argument types that type the
+  /// subpatterns.
+  lemma pattern_type_extension_inversion:
+    assumes typed: pattern_type join units typing identities raised
+          (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) t
+        and extension: extension_tag (constructor_tag c)
+        and width: length prefix = annotation_width a
+      shows ∃blocks e types. t = extension_type blocks ∧ identities path = Just e ∧
+        (∀others. (e, others) ∈ blocks ⇒ others = types) ∧ pattern_types join units typing identities raised ps types
+  proof -
+    have append: path' = path ∧ ps' = ps
+        if prefix ++ path # ps = prefix' ++ path' # ps' and length prefix' = annotation_width a
+        for prefix' path' ps'
+      using that width append_fixed_length_injective[of prefix prefix' (path # ps) (path' # ps')]
+      by simp
+    show ?thesis
+      using typed extension
+      by (simp add: wildcard.def pattern_type.cases[of join units typing identities raised
+        (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps))]; blast dest: append)
+  qed
+
+  /// A record pattern has a record type.
+  lemma pattern_type_record_inversion:
+    assumes pattern_type join units typing identities raised (node (Pattern (RecordPattern labels openness)) ps) t
+      shows ∃representation fields. t = record_type representation fields
+  using assms
+  by (simp add: wildcard.def pattern_type.cases[of join units typing identities raised
+    (node (Pattern (RecordPattern labels openness)) ps)]; blast)
+
+  /// Both alternatives of a typed or-pattern have its type.
+  lemma pattern_type_or_inversion:
+    assumes pattern_type join units typing identities raised (node (Pattern OrPattern) [p; q]) t
+      shows pattern_type join units typing identities raised p t ∧
+        pattern_type join units typing identities raised q t
+  using assms
+  by (simp add: wildcard.def pattern_type.cases[of join units typing identities raised
+    (node (Pattern OrPattern) [p; q])])
+
+  /// The pattern of a typed `exception p` case has the type of the raised
+  /// exceptions.
+  lemma pattern_type_exception_inversion:
+    assumes pattern_type join units typing identities raised (node (Pattern ExceptionPattern) [p]) t
+      shows pattern_type join units typing identities raised p raised
+  using assms
+  by (simp add: wildcard.def pattern_type.cases[of join units typing identities raised
+    (node (Pattern ExceptionPattern) [p])])
+
+  /// A typed pattern with a type constraint has its type without it.
+  lemma pattern_type_constrained_inversion:
+    assumes pattern_type join units typing identities raised
+          (node (Pattern ConstrainedPattern) [p; annotation]) t
+      shows pattern_type join units typing identities raised p t
+  using assms
+  by (simp add: wildcard.def pattern_type.cases[of join units typing identities raised
+    (node (Pattern ConstrainedPattern) [p; annotation])])
+
+  /// A typed pattern with attributes has its type without them.
+  lemma pattern_type_attributed_inversion:
+    assumes pattern_type join units typing identities raised (node (Attributed attributes) [p]) t
+      shows pattern_type join units typing identities raised p t
+  using assms
+  by (simp add: wildcard.def pattern_type.cases[of join units typing identities raised
+    (node (Attributed attributes) [p])])
+
+  /// Typed patterns are as many as their types.
+  lemma pattern_types_length:
+    assumes pattern_types join units typing identities raised ps types
+      shows length ps = length types
+  proof -
+    have (∀p t. pattern_type join units typing identities raised p t ⇒ ⊤) ∧
+        ∀ps types. pattern_types join units typing identities raised ps types ⇒ length ps = length types
+      by (induct rule: pattern_type.mutual_induct taking (join) (units) (typing) (identities) (raised)
+          (λp t. ⊤) (λps types. length ps = length types)) auto
+    then show ?thesis
+      using assms
+      by blast
+  qed
+
+  section Typed components
+
+  /// Each value of a typed list, as a subject, has its type as a part of the
+  /// list's assertion.
+  lemma arguments_subjects:
+    assumes length types = length values
+      shows related (λt S. ∃rest. arguments types values = subject_type t raised S ⋆ rest) types
+        (subjects values)
+  proof -
+    have ∃rest. arguments types values = subject_type t raised S ⋆ rest
+        if typed: nth types i = Just t and subject: nth (subjects values) i = Just S for i t S
+    proof -
+      obtain v where value: nth values i = Just v and S = Normal v
+        using subject by (cases nth values i; simp add: subjects.def nth_map)
+      then show ?thesis
+        using arguments_nth[OF typed value] by (simp add: subject_type.simps)
+    qed
+    then show ?thesis
+      using assms by (simp add: related_iff_nth subjects.def)
+  qed
+
+  /// The fields a record pattern selects by label, as subjects, have their
+  /// field types as parts of the record's assertion.
+  lemma arguments_selected:
+    assumes related (λlabel u. ∃field. nth fields (label_position label) = Just (field, u)) labels types
+        and related (λlabel w. nth values (label_position label) = Just w) labels selected
+      shows related (λt S. ∃rest. arguments (List.map snd fields) values = subject_type t raised S ⋆ rest)
+        types (subjects selected)
+  using assms
+  proof (induct labels arbitrary: types selected)
+    case (Nil others chosen)
+    then show ?case
+      by (simp add: subjects.def)
+  next
+    case (Cons label rest others chosen)
+    obtain u types' where others = u # types'
+        and field: ∃field. nth fields (label_position label) = Just (field, u)
+        and fields: related (λlabel u. ∃field. nth fields (label_position label) = Just (field, u)) rest types'
+      using Cons.prems by (auto simp: cons_iff)
+    obtain w selected' where chosen = w # selected'
+        and value: nth values (label_position label) = Just w
+        and chosen_values: related (λlabel w. nth values (label_position label) = Just w) rest selected'
+      using Cons.prems by (auto simp: cons_iff)
+    have nth (List.map snd fields) (label_position label) = Just u
+      using field by (auto simp: nth_map)
+    then have ∃remaining. arguments (List.map snd fields) values = u w ⋆ remaining
+      using value by (rule arguments_nth)
+    then show ?case
+      using Cons.hyps fields chosen_values ‹others = u # types'› ‹chosen = w # selected'›
+      by (simp add: subjects.def subject_type.simps)
+  qed
+
+  /// A typed list keeps itself while giving `Q` when every assertion holding
+  /// its values as typed subjects does.
+  lemma components_keep:
+    assumes components: ∀types P. pattern_types join units typing identities raised ps types ⇒
+          related (λt S. ∃rest. P = subject_type t raised S ⋆ rest) types (subjects vs) ⇒ P ⊢ P ⋆ Q
+        and lengths: length ps = length (subjects vs)
+        and typed: pattern_types join units typing identities raised ps types
+      shows arguments types vs ⊢ arguments types vs ⋆ Q
+  proof -
+    have length types = length vs
+      using lengths pattern_types_length[OF typed] by (simp add: subjects.def)
+    then show ?thesis
+      using components typed arguments_subjects by blast
+  qed
+
+  section Exposed values
+
+  /// A tuple keeps its type while giving what its typed components give.
+  lemma tuple_type_keeps:
+    assumes exposed: exposes I v (Structured TupleShape vs)
+        and components: arguments types vs ⊢ arguments types vs ⋆ Q
+      shows tuple_type types v ⊢ tuple_type types v ⋆ Q
+  using exposed components
+  by (auto simp: tuple_type.def exposes.def intro: composite_type_keeps)
+
+  /// A value of a variant type exposing a constructor keeps its type while
+  /// giving what the constructor's typed arguments give.
+  lemma variant_type_keeps:
+      fixes cases : constructor_signature constructor_reference α β
+    assumes exposed: exposes I v (Structured (ConstructorShape c) vs)
+        and unique: ∀others. (c, others) ∈ cases ⇒ others = types
+        and components: arguments types vs ⊢ arguments types vs ⋆ Q
+      shows variant_type cases v ⊢ variant_type cases v ⋆ Q
+  using exposed unique components
+  by (auto simp: variant_type.def exposes.def intro: composite_type_keeps)
+
+  /// A value of an extension type exposing a block keeps its type while
+  /// giving what the block's typed arguments give.
+  lemma extension_type_keeps:
+      fixes blocks : constructor_signature block α β
+    assumes exposed: exposes I v (Structured (ExtensionShape e) vs)
+        and unique: ∀others. (e, others) ∈ blocks ⇒ others = types
+        and components: arguments types vs ⊢ arguments types vs ⋆ Q
+      shows extension_type blocks v ⊢ extension_type blocks v ⋆ Q
+  using exposed unique components
+  by (auto simp: extension_type.def exposes.def intro: composite_type_keeps)
+
+  /// A value of a polymorphic variant type exposing a tag keeps its type
+  /// while giving what the tag's typed arguments give.
+  lemma polymorphic_variant_type_keeps:
+      fixes tags : constructor_signature name α β
+    assumes exposed: exposes I v (Structured (VariantShape l) vs)
+        and unique: ∀others. (l, others) ∈ tags ⇒ others = types
+        and components: arguments types vs ⊢ arguments types vs ⋆ Q
+      shows polymorphic_variant_type tags v ⊢ polymorphic_variant_type tags v ⋆ Q
+  using exposed unique components
+  by (auto simp: polymorphic_variant_type.def exposes.def intro: composite_type_keeps)
+
+  /// A record keeps its type while giving what its typed fields give.
+  lemma record_type_keeps:
+    assumes exposed: exposes I v (Structured (RecordShape kind names) vs)
+        and components: arguments (List.map snd fields) vs ⊢ arguments (List.map snd fields) vs ⋆ Q
+      shows record_type representation fields v ⊢ record_type representation fields v ⋆ Q
+  using exposed components
+  by (auto simp: record_type.def exposes.def intro: composite_type_keeps)
+
+  /// A reference has no variant type, so it gives anything.
+  lemma variant_type_reference_keeps:
+    shows variant_type cases (Reference b) ⊢ variant_type cases (Reference b) ⋆ Q
+  by (auto simp: variant_type.def intro: composite_type_keeps)
+
+  /// A reference has no extension type, so it gives anything.
+  lemma extension_type_reference_keeps:
+    shows extension_type blocks (Reference b) ⊢ extension_type blocks (Reference b) ⋆ Q
+  by (auto simp: extension_type.def intro: composite_type_keeps)
+
+  /// A reference has no immutable record type, so it gives anything.
+  lemma record_type_reference_keeps:
+    shows record_type representation fields (Reference b) ⊢ record_type representation fields (Reference b) ⋆ Q
+  by (auto simp: record_type.def intro: composite_type_keeps)
+
+  section Matching
+
+  /// Matching a tuple keeps the tuple's type while giving the environment
+  /// its components bind.
+  lemma tuple_match_keeps:
+    assumes exposed: exposes I v (Structured TupleShape vs)
+        and components: ∀binding. o = Matched binding ⇒ length ps = length (subjects vs) ∧
+          ∀types P. pattern_types join units typing identities raised ps types ⇒
+            related (λt S. ∃rest. P = subject_type t raised S ⋆ rest) types (subjects vs) ⇒
+            P ⊢ P ⋆ environment_type typing binding
+        and matched: o = Matched binding
+        and typed: pattern_type join units typing identities raised (node (Pattern (TuplePattern labels)) ps) t
+      shows subject_type t raised (Normal v) ⊢ subject_type t raised (Normal v) ⋆ environment_type typing binding
+  proof -
+    obtain types where t = tuple_type types
+        and typed_components: pattern_types join units typing identities raised ps types
+      using pattern_type_tuple_inversion[OF typed] by blast
+    have arguments types vs ⊢ arguments types vs ⋆ environment_type typing binding
+      using components matched typed_components components_keep by blast
+    then have tuple_type types v ⊢ tuple_type types v ⋆ environment_type typing binding
+      by (rule tuple_type_keeps[OF exposed])
+    then show ?thesis
+      using ‹t = tuple_type types› by simp
+  qed
+
+  /// Matching a variant constructor keeps the value's type while giving the
+  /// environment its arguments bind.
+  lemma constructor_match_keeps:
+    assumes variant: ¬extension_tag (constructor_tag c)
+        and width: length prefix = annotation_width a
+        and exposed: exposes I v (Structured (ConstructorShape c) vs)
+        and components: ∀binding. o = Matched binding ⇒ length ps = length (subjects vs) ∧
+          ∀types P. pattern_types join units typing identities raised ps types ⇒
+            related (λt S. ∃rest. P = subject_type t raised S ⋆ rest) types (subjects vs) ⇒
+            P ⊢ P ⋆ environment_type typing binding
+        and matched: o = Matched binding
+        and typed: pattern_type join units typing identities raised
+          (node (Pattern (ConstructorPattern c a)) (prefix ++ ps)) t
+      shows subject_type t raised (Normal v) ⊢ subject_type t raised (Normal v) ⋆ environment_type typing binding
+  proof -
+    obtain cases types where t = variant_type cases
+        and unique: ∀others. (c, others) ∈ cases ⇒ others = types
+        and typed_components: pattern_types join units typing identities raised ps types
+      using pattern_type_constructor_inversion[OF typed variant width] by blast
+    have arguments types vs ⊢ arguments types vs ⋆ environment_type typing binding
+      using components matched typed_components components_keep by blast
+    then have variant_type cases v ⊢ variant_type cases v ⋆ environment_type typing binding
+      by (rule variant_type_keeps[OF exposed unique])
+    then show ?thesis
+      using ‹t = variant_type cases› by simp
+  qed
+
+  /// Matching an extension constructor keeps the value's type while giving
+  /// the environment its arguments bind.
+  lemma extension_match_keeps:
+    assumes extension: extension_tag (constructor_tag c)
+        and width: length prefix = annotation_width a
+        and identity: identities path = Just e
+        and exposed: exposes I v (Structured (ExtensionShape e) vs)
+        and components: ∀binding. o = Matched binding ⇒ length ps = length (subjects vs) ∧
+          ∀types P. pattern_types join units typing identities raised ps types ⇒
+            related (λt S. ∃rest. P = subject_type t raised S ⋆ rest) types (subjects vs) ⇒
+            P ⊢ P ⋆ environment_type typing binding
+        and matched: o = Matched binding
+        and typed: pattern_type join units typing identities raised
+          (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) t
+      shows subject_type t raised (Normal v) ⊢ subject_type t raised (Normal v) ⋆ environment_type typing binding
+  proof -
+    obtain blocks e' types where t = extension_type blocks
+        and known: identities path = Just e'
+        and unique: ∀others. (e', others) ∈ blocks ⇒ others = types
+        and typed_components: pattern_types join units typing identities raised ps types
+      using pattern_type_extension_inversion[OF typed extension width] by blast
+    have same: e' = e
+      using known identity by simp
+    have arguments types vs ⊢ arguments types vs ⋆ environment_type typing binding
+      using components matched typed_components components_keep by blast
+    moreover have ∀others. (e, others) ∈ blocks ⇒ others = types
+      using unique same by simp
+    ultimately have extension_type blocks v ⊢ extension_type blocks v ⋆ environment_type typing binding
+      using extension_type_keeps[OF exposed] by blast
+    then show ?thesis
+      using ‹t = extension_type blocks› by simp
+  qed
+
+  /// Matching a polymorphic variant tag keeps the value's type while giving
+  /// the environment its arguments bind.
+  lemma variant_match_keeps:
+    assumes exposed: exposes I v (Structured (VariantShape l) vs)
+        and components: ∀binding. o = Matched binding ⇒ length ps = length (subjects vs) ∧
+          ∀types P. pattern_types join units typing identities raised ps types ⇒
+            related (λt S. ∃rest. P = subject_type t raised S ⋆ rest) types (subjects vs) ⇒
+            P ⊢ P ⋆ environment_type typing binding
+        and matched: o = Matched binding
+        and typed: pattern_type join units typing identities raised (node (Pattern (VariantPattern l argument)) ps) t
+      shows subject_type t raised (Normal v) ⊢ subject_type t raised (Normal v) ⋆ environment_type typing binding
+  proof -
+    obtain tags types where t = polymorphic_variant_type tags
+        and unique: ∀others. (l, others) ∈ tags ⇒ others = types
+        and typed_components: pattern_types join units typing identities raised ps types
+      using typed
+      by (simp add: wildcard.def pattern_type.cases[of join units typing identities raised
+        (node (Pattern (VariantPattern l argument)) ps)]; blast)
+    have arguments types vs ⊢ arguments types vs ⋆ environment_type typing binding
+      using components matched typed_components components_keep by blast
+    then have polymorphic_variant_type tags v ⊢ polymorphic_variant_type tags v ⋆ environment_type typing binding
+      by (rule polymorphic_variant_type_keeps[OF exposed unique])
+    then show ?thesis
+      using ‹t = polymorphic_variant_type tags› by simp
+  qed
+
+  /// Matching a record keeps its type while giving the environment its
+  /// selected fields bind.
+  lemma record_match_keeps:
+    assumes exposed: exposes I v (Structured (RecordShape representation names) vs)
+        and chosen: related (λlabel w. nth vs (label_position label) = Just w) labels ws
+        and components: ∀binding. o = Matched binding ⇒ length ps = length (subjects ws) ∧
+          ∀types P. pattern_types join units typing identities raised ps types ⇒
+            related (λt S. ∃rest. P = subject_type t raised S ⋆ rest) types (subjects ws) ⇒
+            P ⊢ P ⋆ environment_type typing binding
+        and matched: o = Matched binding
+        and typed: pattern_type join units typing identities raised
+          (node (Pattern (RecordPattern labels openness)) ps) t
+      shows subject_type t raised (Normal v) ⊢ subject_type t raised (Normal v) ⋆ environment_type typing binding
+  proof -
+    obtain fields types where t = record_type (labels_representation labels) fields
+        and selected: related (λlabel u. ∃field. nth fields (label_position label) = Just (field, u))
+          labels types
+        and typed_components: pattern_types join units typing identities raised ps types
+      using typed
+      by (simp add: wildcard.def pattern_type.cases[of join units typing identities raised
+        (node (Pattern (RecordPattern labels openness)) ps)]; blast)
+    have related (λt S. ∃rest. arguments (List.map snd fields) vs = subject_type t raised S ⋆ rest) types
+        (subjects ws)
+      using selected chosen by (rule arguments_selected)
+    then have arguments (List.map snd fields) vs ⊢
+        arguments (List.map snd fields) vs ⋆ environment_type typing binding
+      using components matched typed_components by blast
+    then have record_type (labels_representation labels) fields v ⊢
+        record_type (labels_representation labels) fields v ⋆ environment_type typing binding
+      by (rule record_type_keeps[OF exposed])
+    then show ?thesis
+      using ‹t = record_type (labels_representation labels) fields› by simp
+  qed
+
+  /// A constructor pattern reaching a mutable block finds a reference, which
+  /// has no variant type, so it gives anything.
+  lemma constructor_reference_keeps:
+    assumes variant: ¬extension_tag (constructor_tag c)
+        and width: length prefix = annotation_width a
+        and typed: pattern_type join units typing identities raised
+          (node (Pattern (ConstructorPattern c a)) (prefix ++ ps)) t
+      shows subject_type t raised (Normal (Reference b)) ⊢ subject_type t raised (Normal (Reference b)) ⋆ Q
+  proof -
+    obtain cases where t = variant_type cases
+      using pattern_type_constructor_inversion[OF typed variant width] by blast
+    then show ?thesis
+      using variant_type_reference_keeps by simp
+  qed
+
+  /// An extension constructor pattern reaching a mutable block finds a
+  /// reference, which has no extension type, so it gives anything.
+  lemma extension_reference_keeps:
+    assumes extension: extension_tag (constructor_tag c)
+        and width: length prefix = annotation_width a
+        and typed: pattern_type join units typing identities raised
+          (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) t
+      shows subject_type t raised (Normal (Reference b)) ⊢ subject_type t raised (Normal (Reference b)) ⋆ Q
+  proof -
+    obtain blocks where t = extension_type blocks
+      using pattern_type_extension_inversion[OF typed extension width] by blast
+    then show ?thesis
+      using extension_type_reference_keeps by simp
+  qed
+
+  /// A record pattern reaching a mutable record finds a reference, which has
+  /// no immutable record type, so it gives anything.
+  lemma record_reference_keeps:
+    assumes typed: pattern_type join units typing identities raised
+          (node (Pattern (RecordPattern labels openness)) ps) t
+      shows subject_type t raised (Normal (Reference b)) ⊢ subject_type t raised (Normal (Reference b)) ⋆ Q
+  proof -
+    obtain representation fields where t = record_type representation fields
+      using pattern_type_record_inversion[OF typed] by blast
+    then show ?thesis
+      using record_type_reference_keeps by simp
+  qed
+end
+
+context PersistentStepIndexedLogic where
+  include Notation
+  include MatchingNotation
+
+  section Typed matching
+
+  /// Matching an alias `p as x` keeps the value's type while giving the
+  /// environment `p` binds and the binding of `x`, since the type is
+  /// duplicable.
+  lemma alias_match_keeps:
+    assumes laws: ∀x. semantic_type_laws (typing x)
+        and inner: ∀binding t. o = Matched binding ⇒ pattern_type join units typing identities raised p t ⇒
+          subject_type t raised (Normal v) ⊢ subject_type t raised (Normal v) ⋆ environment_type typing binding
+        and extended: extend_binding o [(x, v)] = Matched binding
+        and typed: pattern_type join units typing identities raised
+          (node (Pattern (AliasPattern n)) [p; Named.var x]) t
+      shows subject_type t raised (Normal v) ⊢ subject_type t raised (Normal v) ⋆ environment_type typing binding
+  proof -
+    obtain earlier where earlier: o = Matched earlier and appended: binding = earlier ++ [(x, v)]
+      using extended by (cases o; simp)
+    have pattern_type join units typing identities raised p t ∧ typing x = t
+      using typed
+      by (simp add: wildcard.def pattern_type.cases[of join units typing identities raised
+        (node (Pattern (AliasPattern n)) [p; Named.var x])])
+    then have t v ⊢ t v ⋆ environment_type typing earlier
+        and t v ⊢ t v ⋆ environment_type typing [(x, v)]
+      using inner earlier laws environment_type_copy by auto
+    then show ?thesis
+      using laws appended by (simp add: environment_type_append keeps_both)
+  qed
+
+  /// Matching a list of patterns keeps an assertion holding the typed
+  /// subjects while giving the environments of the first pattern and of the
+  /// rest.
+  lemma components_match_keeps:
+    assumes laws: ∀x. semantic_type_laws (typing x)
+        and head: ∀binding' t. Matched first = Matched binding' ⇒
+          pattern_type join units typing identities raised p t ⇒
+          subject_type t raised S ⊢ subject_type t raised S ⋆ environment_type typing binding'
+        and tail: ∀binding'. Matched more = Matched binding' ⇒ length ps = length Ss ∧
+          ∀types P. pattern_types join units typing identities raised ps types ⇒
+            related (λt S. ∃rest. P = subject_type t raised S ⋆ rest) types Ss ⇒
+            P ⊢ P ⋆ environment_type typing binding'
+        and typed: pattern_types join units typing identities raised (p # ps) types
+        and parts: related (λt S. ∃rest. P = subject_type t raised S ⋆ rest) types (S # Ss)
+      shows P ⊢ P ⋆ environment_type typing (first ++ more)
+  proof -
+    obtain t types' where types = t # types'
+        and head_typed: pattern_type join units typing identities raised p t
+        and tail_typed: pattern_types join units typing identities raised ps types'
+      using typed
+      by (simp add: pattern_types.cases[of join units typing identities raised (p # ps)]; blast)
+    obtain rest where whole: P = subject_type t raised S ⋆ rest
+        and others: related (λt S. ∃rest. P = subject_type t raised S ⋆ rest) types' Ss
+      using parts ‹types = t # types'› by (auto simp: cons_iff)
+    have subject_type t raised S ⊢ subject_type t raised S ⋆ environment_type typing first
+      using head head_typed by blast
+    then have P ⊢ P ⋆ environment_type typing first
+      by (rule keeps_part[OF whole])
+    moreover have P ⊢ P ⋆ environment_type typing more
+      using tail tail_typed others by blast
+    ultimately show ?thesis
+      using laws by (simp add: environment_type_append keeps_both)
+  qed
+
+  /// Matching keeps the subject's type while giving the environment the match
+  /// binds, by induction on matching. For a list of patterns, any assertion
+  /// holding the typed subjects as parts keeps itself while giving the
+  /// bindings.
+  lemma matching_keeps_types:
+      fixes I : inspection β
+    assumes laws: ∀x. semantic_type_laws (typing x)
+      shows (∀p S o. I ⊢ p ≈ S ⇝ o ⇒ ∀binding t. o = Matched binding ⇒
+          pattern_type join units typing (extension_identity I) raised p t ⇒
+          subject_type t raised S ⊢ subject_type t raised S ⋆ environment_type typing binding) ∧
+        ∀ps Ss o. I ⊢ ps ≈⋆ Ss ⇝ o ⇒ ∀binding. o = Matched binding ⇒ length ps = length Ss ∧
+          ∀types P. pattern_types join units typing (extension_identity I) raised ps types ⇒
+            related (λt S. ∃rest. P = subject_type t raised S ⋆ rest) types Ss ⇒
+            P ⊢ P ⋆ environment_type typing binding
+  proof (induct rule: matches.mutual_induct taking (I)
+      (λp S o. ∀binding t. o = Matched binding ⇒
+        pattern_type join units typing (extension_identity I) raised p t ⇒
+        subject_type t raised S ⊢ subject_type t raised S ⋆ environment_type typing binding)
+      (λps Ss o. ∀binding. o = Matched binding ⇒ length ps = length Ss ∧
+        ∀types P. pattern_types join units typing (extension_identity I) raised ps types ⇒
+          related (λt S. ∃rest. P = subject_type t raised S ⋆ rest) types Ss ⇒
+          P ⊢ P ⋆ environment_type typing binding))
+    case (case1 p l)
+    then show ?case
+      by simp
+  next
+    case (case2 v)
+    then show ?case
+      by (simp add: environment_type.simps keeps_unit)
+  next
+    case (case3 l)
+    then show ?case
+      by (simp add: environment_type.simps keeps_unit)
+  next
+    case (case4 n x v)
+    then show ?case
+      using laws environment_type_copy
+      by (simp add: wildcard.def subject_type.simps pattern_type.cases[of join units typing
+        (extension_identity I) raised (node (Pattern (VariablePattern n)) [Named.var x])]; blast)
+  next
+    case (case5 p v o n x)
+    show ?case
+      using laws case5 alias_match_keeps by blast
+  next
+    case (case6 c v)
+    then show ?case
+      by (simp add: environment_type.simps keeps_unit)
+  next
+    case (case7 c v)
+    then show ?case
+      by simp
+  next
+    case (case8 v vs ps o labels)
+    show ?case
+      using case8 tuple_match_keeps by blast
+  next
+    case (case9 c prefix a v vs ps o)
+    show ?case
+      using case9 constructor_match_keeps by blast
+  next
+    case (case10 c prefix a ps v c' vs)
+    then show ?case
+      by simp
+  next
+    case (case11 c prefix a path e v vs ps o)
+    show ?case
+      using case11 extension_match_keeps by blast
+  next
+    case (case12 c prefix a ps path e v e' vs)
+    then show ?case
+      by simp
+  next
+    case (case13 c prefix a b ps o)
+    show ?case
+      using case13 constructor_reference_keeps by blast
+  next
+    case (case14 c prefix a ps b c')
+    then show ?case
+      by simp
+  next
+    case (case15 c prefix a path e b ps o)
+    show ?case
+      using case15 extension_reference_keeps by blast
+  next
+    case (case16 c prefix a ps path e b e')
+    then show ?case
+      by simp
+  next
+    case (case17 v l vs ps o argument)
+    show ?case
+      using case17 variant_match_keeps by blast
+  next
+    case (case18 v l' vs l argument ps)
+    then show ?case
+      by simp
+  next
+    case (case19 v names vs labels ws ps o openness)
+    show ?case
+      using case19 record_match_keeps by blast
+  next
+    case (case20 ps b labels o openness)
+    show ?case
+      using record_reference_keeps by blast
+  next
+    case (case21 b ps o kind)
+    show ?case
+      by (simp add: wildcard.def pattern_type.cases[of join units typing (extension_identity I) raised
+        (node (Pattern (ArrayPattern kind)) ps)])
+  next
+    case (case22 b n ps kind)
+    then show ?case
+      by simp
+  next
+    case (case23 b w p o)
+    show ?case
+      by (simp add: wildcard.def pattern_type.cases[of join units typing (extension_identity I) raised
+        (node (Pattern LazyPattern) [p])])
+  next
+    case (case24 b p)
+    then show ?case
+      by simp
+  next
+    case (case25 p S binding q)
+    show ?case
+      using case25 pattern_type_or_inversion by blast
+  next
+    case (case26 p S q o)
+    show ?case
+      using case26 pattern_type_or_inversion by blast
+  next
+    case (case27 p S r q)
+    then show ?case
+      by simp
+  next
+    case (case28 q S r p)
+    then show ?case
+      by simp
+  next
+    case (case29 p e o)
+    show ?case
+      using case29 pattern_type_exception_inversion by (simp add: subject_type.simps; blast)
+  next
+    case (case30 p v)
+    then show ?case
+      by simp
+  next
+    case (case31 s ts e)
+    then show ?case
+      by simp
+  next
+    case (case32 s ts v k)
+    then show ?case
+      by simp
+  next
+    case (case33 p S o annotation)
+    show ?case
+      using case33 pattern_type_constrained_inversion by blast
+  next
+    case (case34 p S o attributes)
+    show ?case
+      using case34 pattern_type_attributed_inversion by blast
+  next
+    case (case35 n m v)
+    then show ?case
+      by (simp add: wildcard.def pattern_type.cases[of join units typing (extension_identity I) raised
+        (node (Pattern (UnpackPattern (Just n))) [Named.var m])])
+  next
+    case (case36 v)
+    then show ?case
+      by (simp add: wildcard.def pattern_type.cases[of join units typing (extension_identity I) raised
+        (node (Pattern (UnpackPattern Nothing)) [])])
+  next
+    case case37
+    then show ?case
+      by (simp add: environment_type.simps keeps_unit)
+  next
+    case (case38 p S first ps Ss more)
+    show ?case
+      using case38 laws components_match_keeps by (simp add: matches_all_length; blast)
+  next
+    case (case39 p S o ps Ss)
+    then show ?case
+      by auto
+  next
+    case (case40 ps Ss o p S)
+    then show ?case
+      by auto
+  qed
+
+  /// A typed pattern that matches a subject of its type binds each atom to a
+  /// value of its assigned type, owning the parts of the subject it names:
+  /// the subject keeps its type while giving the environment of the match.
+  /// The types are duplicable, so the bindings own copies and the subject
+  /// may be used again.
+  theorem matches_environment_type:
+      fixes I : inspection β
+    assumes laws: ∀x. semantic_type_laws (typing x)
+        and matched: I ⊢ p ≈ S ⇝ Matched binding
+        and typed: pattern_type join units typing (extension_identity I) raised p t
+      shows subject_type t raised S ⊢ subject_type t raised S ⋆ environment_type typing binding
+  using matching_keeps_types[OF laws] matched typed
+  by blast
+
+  /// A typed pattern that matches a value of its type binds each atom to a
+  /// value of its assigned type.
+  corollary matches_value_environment_type:
+      fixes I : inspection β
+    assumes laws: ∀x. semantic_type_laws (typing x)
+        and matched: I ⊢ p ≈ Normal v ⇝ Matched binding
+        and typed: pattern_type join units typing (extension_identity I) raised p t
+      shows t v ⊢ t v ⋆ environment_type typing binding
+  using matches_environment_type[OF laws matched typed]
+  by simp
+
+  /// Selecting an ordinary branch keeps the subject while providing the
+  /// environment of that branch. The hypothesis checks the pattern of
+  /// each writing of the selected clause with its own bound atoms.
+  lemma selected_environment_type:
+      fixes I : inspection β
+    assumes laws: ∀x. semantic_type_laws (typing x)
+        and selected: I ⊢ S ▸ cs ⇝ Selected i xs binding g e
+        and ordinary: ¬performed S
+        and typed: ∀p. nth cs i = Just (clause xs p g e) ⇒
+          pattern_type join units typing (extension_identity I) raised p t
+      shows subject_type t raised S ⊢ subject_type t raised S ⋆ environment_type typing binding
+  proof -
+    obtain p where clause: nth cs i = Just (clause xs p g e)
+        and matched: I ⊢ p ≈ S ⇝ Matched binding
+      using selected_clause_match[OF selected ordinary]
+      by blast
+    have pattern_typed: pattern_type join units typing (extension_identity I) raised p t
+      using typed clause by auto
+    show ?thesis
+      by (rule matches_environment_type[OF laws matched pattern_typed])
+  qed
+
+  /// Beside the environment captured by a case, a successful typed match
+  /// supplies the environment extended by its new bindings, retaining the
+  /// scrutinee's type for any other uses.
+  lemma matching_extends_environment:
+      fixes I : inspection β
+    assumes laws: ∀x. semantic_type_laws (typing x)
+        and matched: I ⊢ p ≈ S ⇝ Matched binding
+        and typed: pattern_type join units typing (extension_identity I) raised p t
+      shows subject_type t raised S ⋆ environment_type typing env ⊢
+        subject_type t raised S ⋆ environment_type typing (env ++ binding)
+  proof -
+    have subject_type t raised S ⋆ environment_type typing env ⊢
+        (subject_type t raised S ⋆ environment_type typing binding) ⋆ environment_type typing env
+      by (rule Indexed.separating_monotone[OF matches_environment_type[OF laws matched typed] subset_refl])
+    then show ?thesis
+      by (simp add: environment_type_append[OF laws] Indexed.separating_associative
+        Indexed.separating_commutative[of (environment_type typing binding) (environment_type typing env)])
+  qed
+end

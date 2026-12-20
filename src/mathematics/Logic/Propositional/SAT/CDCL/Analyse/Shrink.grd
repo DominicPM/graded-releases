@@ -1,0 +1,907 @@
+/// Shrinking of learned clauses: replacing the literals of one level by a
+/// single literal that implies them.
+///
+/// The literals of a first-UIP clause at a decision level `L` below the
+/// conflict level form a block. Resolving them backwards along the trail of
+/// level `L`, with reasons whose other literals are of lower levels and
+/// implied by the clause, ends at a *block-level unique implication point*:
+/// a literal of level `L` from which, with the rest of the clause, every
+/// literal of the block follows. The block is then replaced by the
+/// complement of that literal (Fleury and Biere, *Efficient all-UIP learned
+/// clause minimization*, 2021). A literal of a lower level counts as implied
+/// when it is in the clause or minimisation shows it implied
+/// ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Minimise`]); any other
+/// literal makes the block keep its literals. Every level of the clause
+/// keeps a literal, so the glue is unchanged.
+///
+/// The walk over the trail of a level ([`climb`]) keeps the reason it is
+/// resolving as arguments. The variables of the block are the seen ones of
+/// level `L`; the other variables of level `L` that it meets are flagged
+/// [`kept`][`Logic.Propositional.SAT.CDCL.Analyse.Basic.kept`] while it runs,
+/// and the flags are removed afterwards. When a block shrinks, every
+/// variable it resolved, its old literals among them, is marked
+/// [`removable`][`Logic.Propositional.SAT.CDCL.Analyse.Basic.removable`]: it
+/// follows from the new literal and the rest of the clause, so minimisation
+/// may rely on it and the hint chain
+/// ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Chain`]) walks through its
+/// reason. The new literal's variable is marked seen, as a literal of the
+/// clause. A block that does not shrink is left as it was. Chronological
+/// backtracking may place a literal on the trail above the level after its
+/// own, where the walk would not meet it; a clause with such a literal is
+/// not shrunk ([`in_order`]).
+theory Logic.Propositional.SAT.CDCL.Analyse.Shrink where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Product.Basic as Product
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Minimise
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+/// Changing the flags of a list of variables.
+section Flags
+
+/// Remove the flag `f` from the marks of the variables.
+fun clear_flag : list ℕ → ℕ → Array.array ℕ → Array.array ℕ where
+  clear_flag [] f marks = marks |
+  clear_flag (v # vs) f marks =
+    (let m = mark_of marks v in
+     clear_flag vs f (if has m f then Array.set marks v (m - f) else marks))
+
+/// Add the flag `f` to the marks of the variables, which are touched.
+fun set_flag : list ℕ → ℕ → Array.array ℕ → Array.array ℕ where
+  set_flag [] f marks = marks |
+  set_flag (v # vs) f marks =
+    (let m = mark_of marks v in
+     set_flag vs f (Array.set marks v (flag m f)))
+
+/// Removing a flag of the analysis other than `seen` from the marks of
+/// variables keeps the seen variables.
+lemma clear_flag_keeps_seen:
+  assumes named: f = kept ∨ f = removable ∨ f = poison
+    shows keeps_seen ms (clear_flag vs f ms)
+proof (induct vs arbitrary: ms)
+  case (Nil ms1)
+  show ?case
+    by (simp add: keeps_seen_reflexive)
+next
+  case (Cons v rest ms1)
+  let ?m = mark_of ms1 v
+  show ?case
+  proof (cases (has ?m f))
+    case True
+    have flagged: has ?m f = True
+      using True
+      by simp
+    let ?ms = Array.set ms1 v (?m - f)
+    have first: keeps_seen ms1 ?ms
+      by (rule keeps_seen_unflag[OF flagged named])
+    have rest_kept: keeps_seen ?ms (clear_flag rest f ?ms)
+      using Cons.IH
+      by blast
+    show ?thesis
+      using keeps_seen_transitive[OF first rest_kept] flagged
+      by simp
+  next
+    case False
+    have unflagged: has ?m f = False
+      using False
+      by simp
+    show ?thesis
+      using Cons.IH unflagged
+      by simp
+  qed
+qed
+
+/// Adding a flag of the analysis to the marks of variables keeps the seen
+/// variables.
+lemma set_flag_keeps_seen:
+  assumes named: f = seen ∨ f = kept ∨ f = removable ∨ f = poison
+    shows keeps_seen ms (set_flag vs f ms)
+proof (induct vs arbitrary: ms)
+  case (Nil ms1)
+  show ?case
+    by (simp add: keeps_seen_reflexive)
+next
+  case (Cons v rest ms1)
+  let ?ms = Array.set ms1 v (flag (mark_of ms1 v) f)
+  have first: keeps_seen ms1 ?ms
+    by (rule keeps_seen_flag[OF named])
+  have rest_kept: keeps_seen ?ms (set_flag rest f ?ms)
+    using Cons.IH
+    by blast
+  show ?case
+    using keeps_seen_transitive[OF first rest_kept]
+    by simp
+qed
+
+/// Adding the flag `seen` to the marks of a variable within them makes it
+/// seen.
+lemma set_flag_seen:
+  assumes room: v < Array.length ms
+    shows has (mark_of (set_flag [v] seen ms) v) seen = True
+using room flag_seen[of (mark_of ms v)]
+by (simp add: mark_of.def)
+
+/// Finding the unique implication point of a block.
+section Blocks
+
+/// The walk over the trail of level `lv`, with fuel, for a clause learned at
+/// level `d` by the analysis stamped `stamp`. While `r` is a reason, it reads
+/// literal `k` of the reason `r` of variable `v`; a literal of level `lv`
+/// joins the variables to resolve, one of a lower level must be implied by
+/// the clause, with minimisation bounded by `limit`, and one of a higher
+/// level stops the walk. Otherwise it reads trail position `i - 1`, above
+/// position `low`, where level `lv` begins: the last of the `pending`
+/// variables to resolve is the unique implication point, and another one is
+/// resolved. The result is the marks, the touched variables, the resolved
+/// variables, the variables flagged kept, and `0` when the block does not
+/// shrink, or the trail literal at the implication point plus `1`.
+fun climb : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Arena.arena → Array.array ℕ → Array.array ℕ →
+    Array.array ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ → ℕ → ℕ → ℕ → ℕ → ℕ →
+    list ℕ → list ℕ → Array.array ℕ → Vector.vector ℕ →
+    Array.array ℕ × Vector.vector ℕ × list ℕ × list ℕ × ℕ where
+  climb Zero d stamp limit lv low a levels reasons positions trail stamps firsts i pending v r k
+      resolved flagged marks touched =
+    (marks, touched, resolved, flagged, 0) |
+  climb (Suc fuel) d stamp limit lv low a levels reasons positions trail stamps firsts i pending v
+      r k resolved flagged marks touched =
+    (if 2 ≤? r then
+       (if k <? Arena.size a r then
+          (let w = variable (Arena.literal a r k) in
+           let lw = Maybe.default 0 (Array.get levels w) in
+           let m = mark_of marks w in
+           if (w == v) || (lw == 0) then
+             climb fuel d stamp limit lv low a levels reasons positions trail stamps firsts i
+               pending v r (Suc k) resolved flagged marks touched
+           else if lw == lv then
+             (if has m seen || has m kept then
+                climb fuel d stamp limit lv low a levels reasons positions trail stamps firsts i
+                  pending v r (Suc k) resolved flagged marks touched
+              else
+                (let (marked, noted) = note marks touched w kept in
+                 climb fuel d stamp limit lv low a levels reasons positions trail stamps firsts i
+                   (Suc pending) v r (Suc k) resolved (w # flagged) marked noted))
+           else if lv <? lw then (marks, touched, resolved, flagged, 0)
+           else if has m seen then
+             climb fuel d stamp limit lv low a levels reasons positions trail stamps firsts i
+               pending v r (Suc k) resolved flagged marks touched
+           else
+             (let j = standing d stamp limit levels reasons positions stamps firsts marks w 1 in
+              if j == 1 then
+                climb fuel d stamp limit lv low a levels reasons positions trail stamps firsts i
+                  pending v r (Suc k) resolved flagged marks touched
+              else if j == 2 then (marks, touched, resolved, flagged, 0)
+              else
+                (let q = Maybe.default 0 (Array.get reasons w) in
+                 let (explored, noted, implied) =
+                   explore fuel d stamp limit a levels reasons positions stamps firsts w q 0 1 []
+                     marks touched in
+                 if implied then
+                   climb fuel d stamp limit lv low a levels reasons positions trail stamps firsts i
+                     pending v r (Suc k) resolved flagged explored noted
+                 else (explored, noted, resolved, flagged, 0))))
+        else
+          climb fuel d stamp limit lv low a levels reasons positions trail stamps firsts i
+            (pending - 1) 0 0 0 resolved flagged marks touched)
+     else if i ≤? low then (marks, touched, resolved, flagged, 0)
+     else
+       (let l = Maybe.default 0 (Array.get trail (i - 1)) in
+        let u = variable l in
+        let m = mark_of marks u in
+        let lu = Maybe.default 0 (Array.get levels u) in
+        if (lu == lv) && (has m seen || has m kept) then
+          (if pending == 1 then (marks, touched, resolved, flagged, Suc l)
+           else
+             (let q = Maybe.default 0 (Array.get reasons u) in
+              if q ≤? 1 then (marks, touched, resolved, flagged, 0)
+              else
+                climb fuel d stamp limit lv low a levels reasons positions trail stamps firsts
+                  (i - 1) pending u q 0 (u # resolved) flagged marks touched))
+        else
+          climb fuel d stamp limit lv low a levels reasons positions trail stamps firsts (i - 1)
+            pending v r k resolved flagged marks touched))
+
+/// The shrinking walk returns its marks, touched variables, resolved
+/// variables, flagged variables and status.
+lemma climb_outcome:
+  obtains ms' t' res' fl' found' where
+      climb fuel d stamp limit lv low a lvs rs ps tr sts fs i pending v r k res fl ms t =
+        (ms', t', res', fl', found')
+by (rule that; simp add: Product.equal_pair_iff)
+
+/// The status of a shrinking walk at level `lv` within the first `n`
+/// positions of the trail `tr`: `0`, or one more than a literal of level
+/// `lv` at a position below `n`.
+def found_within : Array.array ℕ → Array.array ℕ → ℕ → ℕ → ℕ → prop where
+  found_within lvs tr lv n found =
+    (found = 0 ∨
+     (∃p. p < n ∧ found = Suc (Maybe.default 0 (Array.get tr p)) ∧
+        Maybe.default 0 (Array.get lvs (variable (Maybe.default 0 (Array.get tr p)))) = lv))
+
+/// Exploring the reason of the variable `w`, and resuming the shrinking
+/// walk when its literal is implied, keeps the seen variables and gives a
+/// status within the trail.
+lemma climb_explore_seen:
+  assumes climbing: i ≤ n
+      and later: ∀i1 p1 v1 r1 k1 rs1 fl1 ms1 t1. i1 ≤ n ⇒
+        climb fuel d stamp limit lv low a lvs rs ps tr sts fs i1 p1 v1 r1 k1 rs1 fl1 ms1 t1 =
+          (ms', t', res', fl', found) ⇒
+        keeps_seen ms1 ms' ∧ found_within lvs tr lv n found
+      and result: (let (ex, nt, implied) =
+          explore fuel d stamp limit a lvs rs ps sts fs w (Maybe.default 0 (Array.get rs w)) 0 1
+            [] ms t in
+        if implied then
+          climb fuel d stamp limit lv low a lvs rs ps tr sts fs i pending v r (Suc k) res fl ex nt
+        else (ex, nt, res, fl, 0)) = (ms', t', res', fl', found)
+    shows keeps_seen ms ms' ∧ found_within lvs tr lv n found
+proof -
+  obtain ex nt implied where
+      walked: explore fuel d stamp limit a lvs rs ps sts fs w (Maybe.default 0 (Array.get rs w)) 0
+        1 [] ms t = (ex, nt, implied)
+    by (cases (explore fuel d stamp limit a lvs rs ps sts fs w (Maybe.default 0 (Array.get rs w))
+        0 1 [] ms t); auto)
+  have first: keeps_seen ms ex
+    by (rule explore_keeps_seen[OF walked])
+  show ?thesis
+  proof (cases implied)
+    case True
+    have onward: climb fuel d stamp limit lv low a lvs rs ps tr sts fs i pending v r (Suc k) res
+        fl ex nt = (ms', t', res', fl', found)
+      using walked True result
+      by simp
+    show ?thesis
+      using keeps_seen_transitive[OF first] later climbing onward
+      by blast
+  next
+    case False
+    have ended: (ex, nt, res, fl, 0) = (ms', t', res', fl', found)
+      using walked False result
+      by simp
+    show ?thesis
+      using ended first
+      by (simp add: found_within.def)
+  qed
+qed
+
+/// A step of the shrinking walk at an unseen literal of the reason `r`, of
+/// a level below that of the block and not of the root level, keeps the
+/// seen variables and gives a status within the trail: it takes the
+/// literal as implied, gives up, or explores the reason of its variable.
+lemma climb_lower_seen:
+  assumes climbing: i ≤ n
+      and caused: 2 ≤ r
+      and unfinished: ¬Arena.size a r ≤ k
+      and other: variable l ≠ v
+      and raised: Maybe.default 0 (Array.get lvs (variable l)) ≠ 0
+      and apart: Maybe.default 0 (Array.get lvs (variable l)) ≠ lv
+      and below: Maybe.default 0 (Array.get lvs (variable l)) ≤ lv
+      and unseen: has (mark_of ms (variable l)) seen = False
+      and later: ∀i1 p1 v1 r1 k1 rs1 fl1 ms1 t1. i1 ≤ n ⇒
+        climb fuel d stamp limit lv low a lvs rs ps tr sts fs i1 p1 v1 r1 k1 rs1 fl1 ms1 t1 =
+          (ms', t', res', fl', found) ⇒
+        keeps_seen ms1 ms' ∧ found_within lvs tr lv n found
+      and result: climb (Suc fuel) d stamp limit lv low a lvs rs ps tr sts fs i pending v r k res
+        fl ms t = (ms', t', res', fl', found)
+      and named: l = Arena.literal a r k
+    shows keeps_seen ms ms' ∧ found_within lvs tr lv n found
+proof -
+  let ?j = standing d stamp limit lvs rs ps sts fs ms (variable l) 1
+  show ?thesis
+  proof (cases (?j == 1))
+    case True
+    have onward: climb fuel d stamp limit lv low a lvs rs ps tr sts fs i pending v r (Suc k) res
+        fl ms t = (ms', t', res', fl', found)
+      using named caused unfinished other raised apart below unseen True result
+      by (simp add: compare_less.def)
+    show ?thesis
+      using later climbing onward
+      by blast
+  next
+    case False
+    have unimplied: (?j == 1) = False
+      using False
+      by simp
+    show ?thesis
+    proof (cases (?j == 2))
+      case True
+      have ended: (ms, t, res, fl, 0) = (ms', t', res', fl', found)
+        using named caused unfinished other raised apart below unseen unimplied True result
+        by (simp add: compare_less.def)
+      show ?thesis
+        using ended keeps_seen_reflexive[of ms]
+        by (simp add: found_within.def)
+    next
+      case False
+      have deeper: (?j == 2) = False
+        using False
+        by simp
+      have tail: (let (ex, nt, implied) =
+          explore fuel d stamp limit a lvs rs ps sts fs (variable l)
+            (Maybe.default 0 (Array.get rs (variable l))) 0 1 [] ms t in
+        if implied then
+          climb fuel d stamp limit lv low a lvs rs ps tr sts fs i pending v r (Suc k) res fl ex nt
+        else (ex, nt, res, fl, 0)) = (ms', t', res', fl', found)
+        using named caused unfinished other raised apart below unseen unimplied deeper result
+        by (simp add: compare_less.def)
+      show ?thesis
+        by (rule climb_explore_seen[OF climbing later tail])
+    qed
+  qed
+qed
+
+/// A step of the shrinking walk at a literal of the reason `r` of the level
+/// `lv` of the block, other than of `v`, keeps the seen variables and gives
+/// a status within the trail: it skips the literal when its variable is
+/// met, and otherwise notes its variable to resolve.
+lemma climb_level_seen:
+  assumes climbing: i ≤ n
+      and caused: 2 ≤ r
+      and unfinished: ¬Arena.size a r ≤ k
+      and other: variable l ≠ v
+      and raised: Maybe.default 0 (Array.get lvs (variable l)) ≠ 0
+      and level: Maybe.default 0 (Array.get lvs (variable l)) = lv
+      and later: ∀i1 p1 v1 r1 k1 rs1 fl1 ms1 t1. i1 ≤ n ⇒
+        climb fuel d stamp limit lv low a lvs rs ps tr sts fs i1 p1 v1 r1 k1 rs1 fl1 ms1 t1 =
+          (ms', t', res', fl', found) ⇒
+        keeps_seen ms1 ms' ∧ found_within lvs tr lv n found
+      and result: climb (Suc fuel) d stamp limit lv low a lvs rs ps tr sts fs i pending v r k res
+        fl ms t = (ms', t', res', fl', found)
+      and named: l = Arena.literal a r k
+    shows keeps_seen ms ms' ∧ found_within lvs tr lv n found
+proof -
+  let ?m = mark_of ms (variable l)
+  show ?thesis
+  proof (cases (has ?m seen || has ?m kept))
+    case True
+    have met: (has ?m seen || has ?m kept) = True
+      using True
+      by simp
+    have onward: climb fuel d stamp limit lv low a lvs rs ps tr sts fs i pending v r (Suc k) res
+        fl ms t = (ms', t', res', fl', found)
+      using named caused unfinished other raised level met result
+      by (simp add: compare_less.def)
+    show ?thesis
+      using later climbing onward
+      by blast
+  next
+    case False
+    have unmet: (has ?m seen || has ?m kept) = False
+      using False
+      by simp
+    obtain m2 t2 where noted: note ms t (variable l) kept = (m2, t2)
+      by (cases (note ms t (variable l) kept); auto)
+    have flagged: kept = seen ∨ kept = kept ∨ kept = removable ∨ kept = poison
+      by simp
+    have first: keeps_seen ms m2
+      by (rule note_keeps_seen[OF flagged noted])
+    have nonzero: (lv == 0) = False
+      using raised level
+      by simp
+    have onward: climb fuel d stamp limit lv low a lvs rs ps tr sts fs i (Suc pending) v r (Suc k)
+        res (variable l # fl) m2 t2 = (ms', t', res', fl', found)
+      using named caused unfinished other raised level nonzero unmet noted result
+      by (simp add: compare_less.def)
+    show ?thesis
+      using keeps_seen_transitive[OF first] later climbing onward
+      by blast
+  qed
+qed
+
+/// A step of the shrinking walk at a literal of the reason `r` of a level
+/// other than that of the block, and not of the root level, keeps the seen
+/// variables and gives a status within the trail: it gives up above the
+/// level of the block, skips a seen variable, and otherwise takes the
+/// literal as implied or explores.
+lemma climb_other_seen:
+  assumes climbing: i ≤ n
+      and caused: 2 ≤ r
+      and unfinished: ¬Arena.size a r ≤ k
+      and other: variable l ≠ v
+      and raised: Maybe.default 0 (Array.get lvs (variable l)) ≠ 0
+      and apart: Maybe.default 0 (Array.get lvs (variable l)) ≠ lv
+      and later: ∀i1 p1 v1 r1 k1 rs1 fl1 ms1 t1. i1 ≤ n ⇒
+        climb fuel d stamp limit lv low a lvs rs ps tr sts fs i1 p1 v1 r1 k1 rs1 fl1 ms1 t1 =
+          (ms', t', res', fl', found) ⇒
+        keeps_seen ms1 ms' ∧ found_within lvs tr lv n found
+      and result: climb (Suc fuel) d stamp limit lv low a lvs rs ps tr sts fs i pending v r k res
+        fl ms t = (ms', t', res', fl', found)
+      and named: l = Arena.literal a r k
+    shows keeps_seen ms ms' ∧ found_within lvs tr lv n found
+proof -
+  let ?lw = Maybe.default 0 (Array.get lvs (variable l))
+  let ?m = mark_of ms (variable l)
+  show ?thesis
+  proof (cases (?lw ≤ lv))
+    case False
+    have higher: ¬?lw ≤ lv
+      using False
+      by simp
+    have ended: (ms, t, res, fl, 0) = (ms', t', res', fl', found)
+      using named caused unfinished other raised apart higher result
+      by (simp add: compare_less.def)
+    show ?thesis
+      using ended keeps_seen_reflexive[of ms]
+      by (simp add: found_within.def)
+  next
+    case True
+    have below: ?lw ≤ lv
+      using True
+      by simp
+    show ?thesis
+    proof (cases (has ?m seen))
+      case True
+      have marked: has ?m seen = True
+        using True
+        by simp
+      have onward: climb fuel d stamp limit lv low a lvs rs ps tr sts fs i pending v r (Suc k)
+          res fl ms t = (ms', t', res', fl', found)
+        using named caused unfinished other raised apart below marked result
+        by (simp add: compare_less.def)
+      show ?thesis
+        using later climbing onward
+        by blast
+    next
+      case False
+      have unseen: has ?m seen = False
+        using False
+        by simp
+      show ?thesis
+        by (rule climb_lower_seen[OF climbing caused unfinished other raised apart below unseen
+            later result named])
+    qed
+  qed
+qed
+
+/// A step of the shrinking walk at literal `k` of the reason `r`, before its
+/// end, keeps the seen variables and gives a status within the trail.
+lemma climb_read_seen:
+  assumes climbing: i ≤ n
+      and caused: 2 ≤ r
+      and inside: k < Arena.size a r
+      and later: ∀i1 p1 v1 r1 k1 rs1 fl1 ms1 t1. i1 ≤ n ⇒
+        climb fuel d stamp limit lv low a lvs rs ps tr sts fs i1 p1 v1 r1 k1 rs1 fl1 ms1 t1 =
+          (ms', t', res', fl', found) ⇒
+        keeps_seen ms1 ms' ∧ found_within lvs tr lv n found
+      and result: climb (Suc fuel) d stamp limit lv low a lvs rs ps tr sts fs i pending v r k res
+        fl ms t = (ms', t', res', fl', found)
+    shows keeps_seen ms ms' ∧ found_within lvs tr lv n found
+proof -
+  let ?w = variable (Arena.literal a r k)
+  let ?lw = Maybe.default 0 (Array.get lvs ?w)
+  have unfinished: ¬Arena.size a r ≤ k
+    using inside
+    by omega
+  show ?thesis
+  proof (cases ((?w == v) || (?lw == 0)))
+    case True
+    have skipped: ((?w == v) || (?lw == 0)) = True
+      using True
+      by simp
+    have onward: climb fuel d stamp limit lv low a lvs rs ps tr sts fs i pending v r (Suc k) res
+        fl ms t = (ms', t', res', fl', found)
+      using caused unfinished skipped result
+      by (simp add: compare_less.def)
+    show ?thesis
+      using later climbing onward
+      by blast
+  next
+    case False
+    have other: ?w ≠ v
+        and raised: ?lw ≠ 0
+      using False
+      by auto
+    show ?thesis
+    proof (cases (?lw = lv))
+      case True
+      have level: ?lw = lv
+        using True
+        by simp
+      show ?thesis
+        by (rule climb_level_seen[OF climbing caused unfinished other raised level later result];
+            simp)
+    next
+      case False
+      have apart: ?lw ≠ lv
+        using False
+        by simp
+      show ?thesis
+        by (rule climb_other_seen[OF climbing caused unfinished other raised apart later result];
+            simp)
+    qed
+  qed
+qed
+
+/// A step of the shrinking walk along the trail at the literal `l` below
+/// position `i`, of the level `lv` of the block and of a met variable, keeps
+/// the seen variables and gives a status within the trail: it stops at the
+/// last variable to resolve, that of `l`, and otherwise moves on to the
+/// reason of the variable of `l`.
+lemma climb_met_seen:
+  assumes climbing: i ≤ n
+      and between: ¬2 ≤ r
+      and above: ¬i ≤ low
+      and met: ((Maybe.default 0 (Array.get lvs (variable l)) == lv) &&
+          (has (mark_of ms (variable l)) seen || has (mark_of ms (variable l)) kept)) = True
+      and later: ∀i1 p1 v1 r1 k1 rs1 fl1 ms1 t1. i1 ≤ n ⇒
+        climb fuel d stamp limit lv low a lvs rs ps tr sts fs i1 p1 v1 r1 k1 rs1 fl1 ms1 t1 =
+          (ms', t', res', fl', found) ⇒
+        keeps_seen ms1 ms' ∧ found_within lvs tr lv n found
+      and result: climb (Suc fuel) d stamp limit lv low a lvs rs ps tr sts fs i pending v r k res
+        fl ms t = (ms', t', res', fl', found)
+      and named: l = Maybe.default 0 (Array.get tr (i - 1))
+    shows keeps_seen ms ms' ∧ found_within lvs tr lv n found
+proof -
+  have position: i - 1 < n
+      and lowered: i - 1 ≤ n
+    using climbing above
+    by auto
+  show ?thesis
+  proof (cases (pending = 1))
+    case True
+    have ended: (ms, t, res, fl, Suc l) = (ms', t', res', fl', found)
+      using named between above met True result
+      by simp
+    have level: Maybe.default 0 (Array.get lvs (variable l)) = lv
+      using met
+      by (cases (Maybe.default 0 (Array.get lvs (variable l)) == lv); simp)
+    have found_within lvs tr lv n (Suc l)
+      using position level named
+      by (auto simp: found_within.def)
+    then show ?thesis
+      using ended keeps_seen_reflexive[of ms]
+      by simp
+  next
+    case False
+    let ?q = Maybe.default 0 (Array.get rs (variable l))
+    have more: (pending == 1) = False
+      using False
+      by simp
+    show ?thesis
+    proof (cases (?q ≤ 1))
+      case True
+      have ended: (ms, t, res, fl, 0) = (ms', t', res', fl', found)
+        using named between above met more True result
+        by simp
+      show ?thesis
+        using ended keeps_seen_reflexive[of ms]
+        by (simp add: found_within.def)
+    next
+      case False
+      have onward: climb fuel d stamp limit lv low a lvs rs ps tr sts fs (i - 1) pending
+          (variable l) ?q 0 (variable l # res) fl ms t = (ms', t', res', fl', found)
+        using named between above met more False result
+        by simp
+      show ?thesis
+        using later lowered onward
+        by blast
+    qed
+  qed
+qed
+
+/// A step of the shrinking walk along the trail, between reasons, keeps the
+/// seen variables and gives a status within the trail: it reads the trail
+/// literal below position `i` and goes on from it when it is of the level
+/// of the block and of a met variable, and otherwise moves down the trail.
+lemma climb_trail_seen:
+  assumes climbing: i ≤ n
+      and between: ¬2 ≤ r
+      and later: ∀i1 p1 v1 r1 k1 rs1 fl1 ms1 t1. i1 ≤ n ⇒
+        climb fuel d stamp limit lv low a lvs rs ps tr sts fs i1 p1 v1 r1 k1 rs1 fl1 ms1 t1 =
+          (ms', t', res', fl', found) ⇒
+        keeps_seen ms1 ms' ∧ found_within lvs tr lv n found
+      and result: climb (Suc fuel) d stamp limit lv low a lvs rs ps tr sts fs i pending v r k res
+        fl ms t = (ms', t', res', fl', found)
+    shows keeps_seen ms ms' ∧ found_within lvs tr lv n found
+proof (cases (i ≤ low))
+  case True
+  have ended: (ms, t, res, fl, 0) = (ms', t', res', fl', found)
+    using between True result
+    by simp
+  show ?thesis
+    using ended keeps_seen_reflexive[of ms]
+    by (simp add: found_within.def)
+next
+  case False
+  let ?l = Maybe.default 0 (Array.get tr (i - 1))
+  let ?m = mark_of ms (variable ?l)
+  let ?lu = Maybe.default 0 (Array.get lvs (variable ?l))
+  have above: ¬i ≤ low
+      and lowered: i - 1 ≤ n
+    using climbing False
+    by auto
+  show ?thesis
+  proof (cases ((?lu == lv) && (has ?m seen || has ?m kept)))
+    case True
+    have met: ((?lu == lv) && (has ?m seen || has ?m kept)) = True
+      using True
+      by simp
+    show ?thesis
+      by (rule climb_met_seen[OF climbing between above met later result]; simp)
+  next
+    case False
+    have unmet: ((?lu == lv) && (has ?m seen || has ?m kept)) = False
+      using False
+      by simp
+    have onward: climb fuel d stamp limit lv low a lvs rs ps tr sts fs (i - 1) pending v r k res
+        fl ms t = (ms', t', res', fl', found)
+      using between above unmet result
+      by simp
+    show ?thesis
+      using later lowered onward
+      by blast
+  qed
+qed
+
+/// The shrinking walk from a position within the first `n` of the trail
+/// keeps the seen variables, and its status is `0` or one more than a
+/// literal of the level of the block at a position below `n`.
+lemma climb_seen:
+  assumes climbing: i ≤ n
+      and climbed: climb fuel d stamp limit lv low a lvs rs ps tr sts fs i pending v r k res fl ms
+        t = (ms', t', res', fl', found)
+    shows keeps_seen ms ms' ∧ found_within lvs tr lv n found
+using climbing climbed
+proof (induct fuel arbitrary: i pending v r k res fl ms t)
+  case (Zero i1 p1 v1 r1 k1 rs1 fl1 ms1 t1)
+  then show ?case
+    by (auto simp: keeps_seen_reflexive found_within.def)
+next
+  case (Suc fuel1 i1 p1 v1 r1 k1 rs1 fl1 ms1 t1)
+  have climbing_1: i1 ≤ n
+      and climbed_1: climb (Suc fuel1) d stamp limit lv low a lvs rs ps tr sts fs i1 p1 v1 r1 k1
+        rs1 fl1 ms1 t1 = (ms', t', res', fl', found)
+    using Suc.prems
+    by auto
+  have later: ∀i2 p2 v2 r2 k2 rs2 fl2 ms2 t2. i2 ≤ n ⇒
+      climb fuel1 d stamp limit lv low a lvs rs ps tr sts fs i2 p2 v2 r2 k2 rs2 fl2 ms2 t2 =
+        (ms', t', res', fl', found) ⇒
+      keeps_seen ms2 ms' ∧ found_within lvs tr lv n found
+    using Suc.IH
+    by blast
+  show ?case
+  proof (cases (2 ≤ r1))
+    case True
+    have caused: 2 ≤ r1
+      using True
+      by simp
+    show ?thesis
+    proof (cases (k1 < Arena.size a r1))
+      case True
+      have inside: k1 < Arena.size a r1
+        using True
+        by simp
+      show ?thesis
+        by (rule climb_read_seen[OF climbing_1 caused inside later climbed_1])
+    next
+      case False
+      have ended: Arena.size a r1 ≤ k1
+        using False
+        by omega
+      have onward: climb fuel1 d stamp limit lv low a lvs rs ps tr sts fs i1 (p1 - 1) 0 0 0 rs1
+          fl1 ms1 t1 = (ms', t', res', fl', found)
+        using caused ended climbed_1
+        by (simp add: compare_less.def)
+      show ?thesis
+        using later climbing_1 onward
+        by blast
+    qed
+  next
+    case False
+    have between: ¬2 ≤ r1
+      using False
+      by simp
+    show ?thesis
+      by (rule climb_trail_seen[OF climbing_1 between later climbed_1])
+  qed
+qed
+
+/// Shrink the block of level `lv` of the clause just learned, whose
+/// literals at that level number `count`. The result is the engine and `0`
+/// when the block does not shrink, `1` when it shrinks to one of its own
+/// literals, and the new literal plus `2` otherwise.
+def shrink_block : solver τ γ → ℕ → ℕ → solver τ γ × ℕ where
+  shrink_block s lv count =
+    (let a = arena s in
+     let fuel = Arena.limit a + assigned s + 2 in
+     let d = level s in
+     let stamp = Suc (conflicts (counts s)) in
+     let limit = minimise_depth (parameters s) in
+     let low = level_start s lv in
+     let top = level_start s (Suc lv) in
+     let (m, t, resolved, flagged, found) =
+       climb fuel d stamp limit lv low a (levels s) (reasons s) (positions s) (trail s)
+         (level_stamps s) (level_firsts s) top count 0 0 0 [] [] (marks s) (touched s) in
+     let cleared = clear_flag flagged kept m in
+     if found == 0 then
+       (with_analysis cleared t (level_stamps s) (level_counts s) (level_firsts s) s, 0)
+     else
+       (let l = complement (found - 1) in
+        let u = variable l in
+        let old = has (mark_of cleared u) seen in
+        let marked = set_flag [u] seen (set_flag resolved removable cleared) in
+        let s1 = with_analysis marked t (level_stamps s) (level_counts s) (level_firsts s) s in
+        (s1, if old then 1 else l + 2)))
+
+/// Shrinking the block of a level whose next level begins within the trail
+/// keeps the seen variables.
+lemma shrink_block_seen:
+  assumes opened: level_start s (Suc lv) ≤ assigned s
+      and shrunk: shrink_block s lv count = (u, found)
+    shows keeps_seen (marks s) (marks u)
+proof -
+  obtain m t res fl found' where
+      climbed: climb (Arena.limit (arena s) + assigned s + 2) (level s)
+        (Suc (conflicts (counts s))) (minimise_depth (parameters s)) lv (level_start s lv)
+        (arena s) (levels s) (reasons s) (positions s) (trail s) (level_stamps s)
+        (level_firsts s) (level_start s (Suc lv)) count 0 0 0 [] [] (marks s) (touched s) =
+        (m, t, res, fl, found')
+    by (rule climb_outcome)
+  let ?cleared = clear_flag fl kept m
+  let ?raised = set_flag res removable ?cleared
+  let ?v = variable (complement (found' - 1))
+  have flag_k: kept = kept ∨ kept = removable ∨ kept = poison
+      and flag_r: removable = seen ∨ removable = kept ∨ removable = removable ∨
+        removable = poison
+      and flag_s: seen = seen ∨ seen = kept ∨ seen = removable ∨ seen = poison
+    by auto
+  have first: keeps_seen (marks s) m
+    using climb_seen[OF opened climbed]
+    by blast
+  have cleared: keeps_seen (marks s) ?cleared
+    by (rule keeps_seen_transitive[OF first clear_flag_keeps_seen[OF flag_k]])
+  have raised: keeps_seen (marks s) ?raised
+    by (rule keeps_seen_transitive[OF cleared set_flag_keeps_seen[OF flag_r]])
+  have marking: keeps_seen ?raised (set_flag [?v] seen ?raised)
+    by (rule set_flag_keeps_seen[OF flag_s])
+  have marked: keeps_seen (marks s) (set_flag [?v] seen ?raised)
+    by (rule keeps_seen_transitive[OF raised marking])
+  show ?thesis
+  proof (cases (found' = 0))
+    case True
+    have ended: u = with_analysis ?cleared t (level_stamps s) (level_counts s) (level_firsts s) s
+      using shrunk True
+      by (simp only: shrink_block.def let_in.def climbed; simp)
+    show ?thesis
+      using ended cleared
+      by (simp add: with_analysis.def)
+  next
+    case False
+    have ended: u = with_analysis (set_flag [?v] seen ?raised) t (level_stamps s)
+        (level_counts s) (level_firsts s) s
+      using shrunk False
+      by (simp only: shrink_block.def let_in.def climbed; simp)
+    show ?thesis
+      using ended marked
+      by (simp add: with_analysis.def)
+  qed
+qed
+
+/// A new literal that shrinking the block of a level, whose next level
+/// begins within the trail, gives is the complement of a trail literal of
+/// that level whose variable was not seen, and is seen afterwards when the
+/// marks have room for it.
+lemma shrink_block_fresh:
+  assumes opened: level_start s (Suc lv) ≤ assigned s
+      and shrunk: shrink_block s lv count = (u, found)
+      and big: 2 ≤ found
+    shows ∃p. p < assigned s ∧ found = complement (trail_at s p) + 2 ∧
+      level_of s (variable (trail_at s p)) = lv ∧
+      has (mark_of (marks s) (variable (complement (trail_at s p)))) seen = False ∧
+      (variable (complement (trail_at s p)) < Array.length (marks s) ⇒
+         has (mark_of (marks u) (variable (complement (trail_at s p)))) seen = True)
+proof -
+  obtain m t res fl found' where
+      climbed: climb (Arena.limit (arena s) + assigned s + 2) (level s)
+        (Suc (conflicts (counts s))) (minimise_depth (parameters s)) lv (level_start s lv)
+        (arena s) (levels s) (reasons s) (positions s) (trail s) (level_stamps s)
+        (level_firsts s) (level_start s (Suc lv)) count 0 0 0 [] [] (marks s) (touched s) =
+        (m, t, res, fl, found')
+    by (rule climb_outcome)
+  let ?cleared = clear_flag fl kept m
+  let ?raised = set_flag res removable ?cleared
+  have flag_k: kept = kept ∨ kept = removable ∨ kept = poison
+      and flag_r: removable = seen ∨ removable = kept ∨ removable = removable ∨
+        removable = poison
+    by auto
+  have first: keeps_seen (marks s) m
+      and status: found_within (levels s) (trail s) lv (assigned s) found'
+    using climb_seen[OF opened climbed]
+    by auto
+  have cleared: keeps_seen (marks s) ?cleared
+    by (rule keeps_seen_transitive[OF first clear_flag_keeps_seen[OF flag_k]])
+  have raised: keeps_seen (marks s) ?raised
+    by (rule keeps_seen_transitive[OF cleared set_flag_keeps_seen[OF flag_r]])
+  have shrinks: found' ≠ 0
+    using shrunk big
+    by (cases (found' = 0); simp only: shrink_block.def let_in.def climbed; simp)
+  obtain p where position: p < assigned s
+      and named: found' = Suc (trail_at s p)
+      and level: level_of s (variable (trail_at s p)) = lv
+    using status shrinks
+    by (auto simp: found_within.def trail_at.def level_of.def)
+  let ?l = complement (trail_at s p)
+  have ended: u = with_analysis (set_flag [variable ?l] seen ?raised) t (level_stamps s)
+        (level_counts s) (level_firsts s) s ∧
+      found = (if has (mark_of ?cleared (variable ?l)) seen then 1 else ?l + 2)
+    using shrunk named
+    by (simp only: shrink_block.def let_in.def climbed; simp)
+  have unseen: has (mark_of ?cleared (variable ?l)) seen = False
+    using big ended
+    by (cases (has (mark_of ?cleared (variable ?l)) seen); simp)
+  have after: has (mark_of (marks u) (variable ?l)) seen = True
+      if room: variable ?l < Array.length (marks s)
+    using room raised ended set_flag_seen[of (variable ?l) ?raised]
+    by (simp add: keeps_seen.def with_analysis.def)
+  show ?thesis
+    using position named level keeps_seen_unseen[OF cleared unseen] unseen ended after
+    by auto
+qed
+
+/// Shrinking the learned clause.
+section Shrinking
+
+/// Whether every literal lies on the trail below the start, in `control`,
+/// of the level after its own, as each does unless chronological
+/// backtracking assigned it out of order.
+fun in_order : list ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ → bool where
+  in_order [] _ _ _ = True |
+  in_order (l # ls) levels positions control =
+    (let v = variable l in
+     let lv = Maybe.default 0 (Array.get levels v) in
+     let top = Maybe.default 0 (Array.get control (Suc lv)) in
+     if top ≤? Maybe.default 0 (Array.get positions v) then False
+     else in_order ls levels positions control)
+
+/// Shrink the blocks of the clause literals, each at its literal of least
+/// trail position, collecting the new literals before `fresh`.
+fun shrink_blocks : list ℕ → solver τ γ → list ℕ → solver τ γ × list ℕ where
+  shrink_blocks [] s fresh = (s, fresh) |
+  shrink_blocks (l # ls) s fresh =
+    (let v = variable l in
+     let lv = level_of s v in
+     let c = Maybe.default 0 (Array.get (level_counts s) lv) in
+     let first = Maybe.default 0 (Array.get (level_firsts s) lv) in
+     let p = position_of s v in
+     if (2 ≤? c) && (p == first) then
+       (let (s1, found) = shrink_block s lv c in
+        shrink_blocks ls s1 (if 2 ≤? found then (found - 2) # fresh else fresh))
+     else shrink_blocks ls s fresh)
+
+/// The literals whose variables are not marked removable, in order.
+fun unremoved : list ℕ → Array.array ℕ → list ℕ where
+  unremoved [] marks = [] |
+  unremoved (l # ls) marks =
+    (if has (mark_of marks (variable l)) removable then unremoved ls marks
+     else l # unremoved ls marks)
+
+/// Shrink a clause just learned by
+/// [`analyse`][`Logic.Propositional.SAT.CDCL.Analyse.Basic.analyse`], whose
+/// first literal is the complement of the unique implication point,
+/// replacing each block that shrinks by its new literal, unless a literal
+/// is out of order. The result is the engine with the shrinking marks and
+/// the shrunk clause.
+def shrink_clause : solver τ γ → list ℕ → solver τ γ × list ℕ where
+  shrink_clause s clause =
+    (case clause of
+       [] ⇒ (s, [])
+     | uip # rest ⇒
+         (if in_order rest (levels s) (positions s) (control s) then
+            (let (s1, fresh) = shrink_blocks rest s [] in
+             let kept_literals = unremoved rest (marks s1) in
+             (s1, uip # (kept_literals ++ fresh)))
+          else (s, clause)))

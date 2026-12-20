@@ -1,0 +1,185 @@
+/// The denotation of SMT-LIB terms: the value of a term in a model, under
+/// the declarations and definitions in scope.
+///
+/// A term is read in an [`environment`]: the sort of the logic's numerals, the
+/// declared sorts, numbered in order, the function symbols declared or
+/// defined so far, and the variables bound by `let` or by the parameters
+/// of a definition. A name is resolved in that order: a bound variable
+/// first, which shadows any symbol, then a declared or defined symbol, and
+/// finally a symbol of the theories ([`apply_identifier`]). A declared
+/// symbol takes its value from the model, and only at arguments of its
+/// declared sorts ([`use_symbol`]); a defined symbol is the value of its
+/// body at its arguments ([`definition`]); `(as f S)` is `f`, provided its
+/// value has the sort `S` ([`apply`]).
+///
+/// The function symbols and the bound variables are kept in prefix trees
+/// (`Data.Tree.Prefix`) keyed by their names, and the symbols of the
+/// theories in another ([`theory_symbols`]), so that resolving a name costs
+/// its length rather than the number of names in scope.
+///
+/// [`evaluate`] gives the value of a term, or nothing when the term is
+/// ill-sorted or names no symbol in scope, as SMT-LIB declares no meaning
+/// for such terms. The sorts of values decide which reading of an
+/// overloaded symbol applies, such as `+` at the integers or the reals, so
+/// a term's sort is checked as it is evaluated.
+theory Logic.SMT.SMTLIB.Semantics.Denotation where
+
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.Char.Basic
+import Data.Char.Equality
+open import Data.List.Basic as List
+open import Data.List.Container
+open import Data.List.Equality
+open import Data.List.Find
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+open import Data.String.Basic
+import Data.Tree.Prefix as Prefix
+open import Data.Word.Bitvector.Basic
+open import Foundations.DecidableEquality
+open import Logic.SMT.SMTLIB.Semantics.Arithmetic
+open import Logic.SMT.SMTLIB.Semantics.BitVectors
+open import Logic.SMT.SMTLIB.Semantics.Core
+open import Logic.SMT.SMTLIB.Semantics.Values
+open import Logic.SMT.SMTLIB.Syntax
+import Logic.SMT.Terms.Sort as Sort
+open import Order.Linear
+
+/// Environments.
+section Environments
+
+/// What a function symbol of a script stands for.
+data symbol_meaning δ
+  /// A declared symbol, with the sorts of its arguments and its result.
+  = DeclaredSymbol (list Sort.sort) Sort.sort
+  /// A defined symbol, with its value at each list of arguments.
+  | DefinedSymbol (list (value δ) → maybe (value δ))
+
+/// An environment: the names in scope where a term is read.
+structure environment δ = Environment
+  /// The sort of the numerals of the script's logic.
+  numerals : Sort.sort,
+  /// The declared sorts, in order: the sort at position `k` is numbered `k`.
+  declared_sorts : list string,
+  /// The declared and defined function symbols, the latest first.
+  functions : Prefix.prefix_tree char (symbol_meaning δ),
+  /// The bound variables and their values.
+  bound : Prefix.prefix_tree char (value δ)
+
+/// The environment at the start of a script: integer numerals and no names.
+def empty_environment : environment δ where
+  empty_environment = Environment Sort.Integer [] Prefix.empty Prefix.empty
+
+/// A table of names with bindings added, the first binding of a name taking
+/// precedence over later ones and over the table's own.
+def bind_all : list (string × β) → Prefix.prefix_tree char β → Prefix.prefix_tree char β where
+  bind_all bindings table = foldr (λ(name, entry) t. Prefix.insert name entry t) table bindings
+
+/// The theories whose symbols a script may use.
+data symbol_theory
+  /// The Core theory.
+  = CoreSymbol
+  /// The theories Ints, Reals and Reals_Ints.
+  | ArithmeticSymbol
+  /// The theory FixedSizeBitVectors.
+  | BitVectorSymbol
+
+/// The plain symbols of the theories, by name, with the theory of each.
+def theory_symbols : Prefix.prefix_tree char symbol_theory where
+  theory_symbols =
+    bind_all
+      ([(f, CoreSymbol) | f ← core_symbols] ++ [(f, ArithmeticSymbol) | f ← arithmetic_symbols]
+         ++ [(f, BitVectorSymbol) | f ← bit_vector_symbols])
+      Prefix.empty
+
+/// The sort that a sort expression names: `Bool`, `Int`, `Real` or a
+/// declared sort, by its number; nothing for any other sort.
+fun resolve_sort : list string → sort_expression → maybe Sort.sort where
+  resolve_sort sorts (SortExpression (Identifier name []) []) =
+    if name == "Bool" then Just Sort.Boolean
+    else if name == "Int" then Just Sort.Integer
+    else if name == "Real" then Just Sort.Real
+    else if position sorts name <? length sorts then Just (Sort.Uninterpreted (position sorts name))
+    else Nothing |
+  resolve_sort sorts (SortExpression (Identifier name [n]) []) =
+    if name == "BitVec" && 0 <? n then Just (Sort.BitVector n) else Nothing |
+  resolve_sort sorts _ = Nothing
+
+/// Denotation.
+section Denotation
+
+/// The value of a literal, given the sort of numerals: a numeral is an
+/// integer or a real, and a decimal a real.
+fun constant_value : Sort.sort → constant → maybe (value δ) where
+  constant_value Sort.Real (Numeral n) = Just (Real (decimal n 0)) |
+  constant_value _ (Numeral n) = Just (Integer (of_nat n)) |
+  constant_value _ (Decimal m k) = Just (Real (decimal m k)) |
+  constant_value _ (BitLiteral w v) = Just (BitVector (bitvector w v))
+
+/// The value of a symbol of the theories at a list of arguments: a symbol
+/// of Core, of Ints, Reals and Reals_Ints, or of FixedSizeBitVectors, with
+/// or without indices. A plain symbol is given its meaning by its own theory
+/// ([`theory_symbols`]).
+fun theory_value : oracle δ → model δ → identifier → list (value δ) → maybe (value δ) where
+  theory_value o M (Identifier f []) vs =
+    (case Prefix.lookup f theory_symbols of
+       Just CoreSymbol ⇒ core o f vs
+     | Just ArithmeticSymbol ⇒ arithmetic o M f vs
+     | Just BitVectorSymbol ⇒ bit_vector_meaning f [] vs
+     | Nothing ⇒ Nothing) |
+  theory_value o M (Identifier f indices) vs =
+    case indexed_arithmetic f indices vs of Just v ⇒ Just v | Nothing ⇒ bit_vector_meaning f indices vs
+
+/// The value of a script's function symbol at a list of arguments: a
+/// declared symbol takes its value from the model at arguments of its
+/// declared sorts, and a defined symbol is the value of its body.
+fun use_symbol : model δ → string → symbol_meaning δ → list (value δ) → maybe (value δ) where
+  use_symbol M f (DeclaredSymbol arguments result) vs =
+    if List.map value_sort vs == arguments then interpret M f result vs else Nothing |
+  use_symbol M f (DefinedSymbol g) vs = g vs
+
+/// The value of an identifier at a list of arguments: a bound variable,
+/// which takes none; a declared or defined symbol, which has no indices;
+/// or a symbol of the theories.
+fun apply_identifier : oracle δ → model δ → environment δ → identifier → list (value δ) →
+                       maybe (value δ) where
+  apply_identifier o M S (Identifier f indices) vs =
+    case Prefix.lookup f (bound S) of
+      Just v ⇒ (case (indices, vs) of ([], []) ⇒ Just v | _ ⇒ Nothing)
+    | Nothing ⇒
+        (case Prefix.lookup f (functions S) of
+           Just e ⇒ (case indices of [] ⇒ use_symbol M f e vs | _ ⇒ Nothing)
+         | Nothing ⇒ theory_value o M (Identifier f indices) vs)
+
+/// The value of an application's head at a list of arguments; `(as f S)`
+/// is the value of `f`, when it has the sort `S`.
+fun apply : oracle δ → model δ → environment δ → qualified → list (value δ) → maybe (value δ) where
+  apply o M S (Plain f) vs = apply_identifier o M S f vs |
+  apply o M S (Ascribed f written) vs =
+    Maybe.bind (resolve_sort (declared_sorts S) written)
+      (λs. Maybe.bind (apply_identifier o M S f vs) (λv. if value_sort v == s then Just v else Nothing))
+
+/// The value of a term in a model, or nothing when it has none. An
+/// application is the value of its head at the values of its arguments,
+/// and `(let ((x₁ t₁) … (xₙ tₙ)) t)` is the value of `t` with each `xᵢ`
+/// bound to the value of `tᵢ`, read outside the binding.
+fun evaluate : oracle δ → model δ → environment δ → term → maybe (value δ) where
+  evaluate o M S (Constant c) = constant_value (numerals S) c |
+  evaluate o M S (Apply q ts) = Maybe.bind (all_present (List.map (evaluate o M S) ts)) (apply o M S q) |
+  evaluate o M S (Let bindings t) =
+    Maybe.bind (all_present [evaluate o M S (snd b) | b ← bindings])
+      (λvs. evaluate o M (with_bound (bind_all (zip (List.map fst bindings) vs) (bound S)) S) t)
+
+/// The value of a defined symbol at a list of arguments: the value of its
+/// body with its parameters bound to arguments of their sorts, when it has
+/// the declared result sort. The body sees the environment of the definition with
+/// no variables bound but the parameters.
+def definition : oracle δ → model δ → environment δ → list (string × Sort.sort) → Sort.sort → term →
+                 list (value δ) → maybe (value δ) where
+  definition o M S parameters result body vs =
+    if List.map value_sort vs == List.map snd parameters then
+      Maybe.bind (evaluate o M (with_bound (bind_all (zip (List.map fst parameters) vs) Prefix.empty) S) body)
+        (λv. if value_sort v == result then Just v else Nothing)
+    else Nothing

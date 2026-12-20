@@ -1,0 +1,284 @@
+/// Scalar subqueries in a `SELECT` list as left joins.
+///
+/// A scalar subquery `(SELECT $j FROM b WHERE c)` in the `SELECT` list of
+/// a query over `a` gives, on each row `r` of `a`, the column `j` of the
+/// only row of `b` on which `c` is true with `r` entered: NULL when there
+/// is no such row, and the failure `Cardinality` when there are several.
+/// Unnesting reads it as the left join of `a` and `b` on the decorrelated
+/// condition [`decorrelate`] `width c`, projected onto the column `width +
+/// j` of the joined rows; a row of `a` without a partner is padded with
+/// NULLs, so that column reads NULL, as the subquery does.
+///
+/// The reading is right when no row of `a` has two partners: projecting
+/// columns `keep` of a row of `a` and the scalar subquery is projecting the
+/// same columns and the column `width + j` of the left join
+/// ([`scalar_subquery_left_join`]). The hypotheses are those of the
+/// unnesting of `EXISTS` (`exists_semi_join` in
+/// [`theory@Language.SQL.Subquery.Predicates`]), the kept columns lying
+/// within the rows of `a`, and the hypothesis that the subquery has at most
+/// one row on each row of `a`. The width of the NULL padding is arbitrary:
+/// the column `width + j` of a padded row is NULL whether or not the
+/// padding reaches it. Without the hypothesis on the subquery the reading
+/// is wrong: with two partners the subquery fails while the left join keeps
+/// both (`scalar_subquery_counterexample` in
+/// [`theory@Language.SQL.Subquery.Examples`]).
+///
+/// Not proved here: deriving the hypothesis from a declared key of `b`.
+/// A key on the correlated column bounds the partners only when a true
+/// condition fixes the key's data, which the dialect's `=` does not give by
+/// itself: the standard dialect's `1 = 1.0` is true between distinct data.
+/// Everything holds at grade `I`.
+theory Language.SQL.Subquery.Scalar where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+import Data.Multiset.Bind as Bind
+import Data.Multiset.Map as MultisetMap
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Subquery.Basic
+open import Language.SQL.Subquery.Predicates
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// A scalar subquery with at most one partner for each row as the
+/// projection of a left join.
+section Left joins
+
+/// A row of `width` columns with at most one partner among the rows `F`
+/// gives the scalar subquery a single datum `d`, and the left join a single
+/// row, whose columns `keep` within the row and column `width + j` are
+/// those of the row followed by `d`: NULL without a partner, and the
+/// partner's column `j` otherwise.
+lemma single_match_row:
+    fixes F : multiset row
+  assumes width: length r = width
+      and bounded: ∀i ← keep. i < width
+      and partners: size F ≤ Suc Zero
+  obtains d where single_datum (Multiset.map (λs. [column_value s j]) F) = pure d
+      and Multiset.map (λt. List.map (column_value t) keep ++ [column_value t (width + j)])
+            (pad_unmatched n r (Multiset.map (List.append r) F)) =
+          {#List.map (column_value r) keep ++ [d]#}
+proof -
+  have kept: List.map (column_value (r ++ u)) keep = List.map (column_value r) keep for u
+    using bounded width
+    by (induct keep) (auto simp add: column_value_append_left)
+  have last: column_value (r ++ u) (width + j) = column_value u j for u
+    using width column_value_append_right[of r u j]
+    by simp
+  show ?thesis
+  proof (cases size F)
+    case Zero
+    have padding: column_value (List.replicate n Nothing) j = Nothing
+      using column_value_null_padding[of ([] : row) n j]
+      by (simp add: column_value.def)
+    show ?thesis
+      using that[of Nothing] Zero kept last padding
+      by (simp add: pad_unmatched.def)
+  next
+    case (Suc m)
+    then obtain s where F = {#s#}
+      using partners size_eq_one
+      by auto
+    then show ?thesis
+      using that[of (column_value s j)] kept last
+      by (simp add: pad_unmatched.def column_value.def)
+  qed
+qed
+
+context includes CoreNotation Multiset.SizeNotation where
+  /// The subquery `SELECT $j FROM b WHERE c` entered at a row has the
+  /// column `j` of the rows of `B` on which the condition is true as its
+  /// single outcome, when `b` has the single outcome `B` and the condition
+  /// a single value `value s` on each row `s` of `B`.
+  lemma select_column_rows:
+      fixes b : query τ
+        and c : scalar (query τ)
+        and value : row → datum
+    assumes fixed: ∀env'. outcomes dialect D b env' = pure B
+        and determined: ∀s ∈# B. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value s)
+      shows outcomes dialect D (SELECT $j FROM b WHERE c) (enter r env) =
+        pure (Multiset.map (λs. [column_value s j]) (Multiset.filter (λs. truth (value s) == Truth) B))
+  using where_rows_pure[OF determined] fixed
+  by (simp add: project_query.def where_query.def each_pure)
+
+  /// On a bag `A` of rows of `width` columns, each with at most one
+  /// partner, projecting the columns `keep` of each row and the scalar
+  /// subquery `(SELECT $j FROM b WHERE c)` is projecting the same columns
+  /// and the column `width + j` of the left join on the decorrelated
+  /// condition. The datum of the subquery on each row is selected by finite
+  /// choice over the rows ([`Data.Multiset.Basic.finite_choice_function`]).
+  lemma single_match_rows:
+      fixes b : query τ
+        and c : scalar (query τ)
+        and value : row → row → datum
+    assumes flat: scalar.every (λq. ⊥) c
+        and widths: ∀r ∈# A. length r = width
+        and bounded: ∀i ← keep. i < width
+        and fixed: ∀env'. outcomes dialect D b env' = pure B
+        and determined: ∀r ∈# A. ∀s ∈# B.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value r s)
+        and at_most_one_row: ∀r ∈# A. ∀M. Done M ∈ outcomes dialect D (SELECT $j FROM b WHERE c) (enter r env) ⇒
+          |M| ≤ Suc Zero
+      shows each (λr. any_order (List.map (evaluate dialect env r)
+          (List.map (scalar.map (outcomes dialect D)) (List.map (Column Zero) keep ++ [Subquery (SELECT $j FROM b WHERE c)])))) A =
+        Outcome.bind (flat_each (λr. map_result (pad_unmatched n r)
+            (matching_rows dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B)) A)
+          (each (λt. any_order (List.map (evaluate dialect env t)
+            (List.map (scalar.map (outcomes dialect D)) (List.map (Column Zero) keep ++ [$(width + j)])))))
+  proof -
+    have rows: ∃d.
+        single_datum (Multiset.map (λs. [column_value s j]) (Multiset.filter (λs. truth (value r s) == Truth) B)) = pure d ∧
+        Multiset.map (λt. List.map (column_value t) keep ++ [column_value t (width + j)])
+          (pad_unmatched n r (Multiset.map (List.append r) (Multiset.filter (λs. truth (value r s) == Truth) B))) =
+        {#List.map (column_value r) keep ++ [d]#}
+      if member: r ∈# A for r
+    proof -
+      have own_values: ∀s ∈# B. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value r s)
+        using determined member
+        by blast
+      have Done (Multiset.map (λs. [column_value s j]) (Multiset.filter (λs. truth (value r s) == Truth) B)) ∈
+          outcomes dialect D (SELECT $j FROM b WHERE c) (enter r env)
+        using select_column_rows[OF fixed own_values]
+        by simp
+      then have |Multiset.map (λs. [column_value s j]) (Multiset.filter (λs. truth (value r s) == Truth) B)| ≤
+          Suc Zero
+        using at_most_one_row member
+        by blast
+      then have sized: |Multiset.filter (λs. truth (value r s) == Truth) B| ≤ Suc Zero
+        by simp
+      have width: length r = width
+        using widths member
+        by blast
+      show ?thesis
+        using single_match_row[OF width bounded sized]
+        by blast
+    qed
+    obtain g where chosen: ∀r ∈# A.
+        single_datum (Multiset.map (λs. [column_value s j]) (Multiset.filter (λs. truth (value r s) == Truth) B)) =
+          pure (g r) ∧
+        Multiset.map (λt. List.map (column_value t) keep ++ [column_value t (width + j)])
+          (pad_unmatched n r (Multiset.map (List.append r) (Multiset.filter (λs. truth (value r s) == Truth) B))) =
+        {#List.map (column_value r) keep ++ [g r]#}
+      using Multiset.finite_choice_function[where default = Nothing, OF rows]
+      by blast
+    have left: any_order (List.map (evaluate dialect env r)
+        (List.map (scalar.map (outcomes dialect D)) (List.map (Column Zero) keep ++ [Subquery (SELECT $j FROM b WHERE c)]))) =
+      pure (List.map (column_value r) keep ++ [g r])
+      if member: r ∈# A for r
+    proof -
+      have own_values: ∀s ∈# B. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value r s)
+        using determined member
+        by blast
+      show ?thesis
+        using select_column_rows[OF fixed own_values] chosen member any_order_pure_snoc[where f = column_value r]
+        by (simp add: list.map_compose compose_eq)
+    qed
+    have matched: map_result (pad_unmatched n r)
+        (matching_rows dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B) =
+      pure (pad_unmatched n r (Multiset.map (List.append r) (Multiset.filter (λs. truth (value r s) == Truth) B)))
+      if member: r ∈# A for r
+    proof -
+      have width: length r = width
+        using widths member
+        by blast
+      have own_values: ∀s ∈# B. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value r s)
+        using determined member
+        by blast
+      show ?thesis
+        using matching_rows_decorrelate[OF flat width own_values]
+        by simp
+    qed
+    have projected: (λt. any_order (List.map (evaluate dialect env t)
+        (List.map (scalar.map (outcomes dialect D)) (List.map (Column Zero) keep ++ [$(width + j)])))) =
+      (λt. pure (List.map (column_value t) keep ++ [column_value t (width + j)]))
+      using any_order_pure_snoc
+      by (auto intro: extensionality simp add: list.map_compose compose_eq)
+    have padded: ∀r ∈# A. Multiset.map (λt. List.map (column_value t) keep ++ [column_value t (width + j)])
+        (pad_unmatched n r (Multiset.map (List.append r) (Multiset.filter (λs. truth (value r s) == Truth) B))) =
+      {#List.map (column_value r) keep ++ [g r]#}
+      using chosen
+      by blast
+    have joined: Multiset.map (λt. List.map (column_value t) keep ++ [column_value t (width + j)])
+        (Bind.bind A (λr. pad_unmatched n r (Multiset.map (List.append r) (Multiset.filter (λs. truth (value r s) == Truth) B)))) =
+      Multiset.map (λr. List.map (column_value r) keep ++ [g r]) A
+      using Bind.bind_congruence[OF padded]
+      by (simp add: Bind.map_bind Bind.bind_singleton_map)
+    show ?thesis
+      using each_pure_on[OF left] flat_each_pure[OF matched] projected joined
+      by (simp add: each_pure)
+  qed
+
+  /// A scalar subquery in a `SELECT` list is the projection of a left
+  /// join when it has at most one row on each row: projecting columns
+  /// `keep` of the rows of `a` and `(SELECT $j FROM b WHERE c)` is
+  /// projecting the same columns and the column `width + j` of `a LEFT JOIN
+  /// b` on the decorrelated condition, padded with any number `n` of NULLs.
+  /// The rows of `a` have `width` columns, among them the kept ones, `b`
+  /// has the single outcome `B` in every environment, and the condition
+  /// without subqueries has a single value on each pair of a row of `a` and
+  /// a row of `B`, as for [`exists_semi_join`].
+  theorem scalar_subquery_left_join:
+      fixes a b : query τ
+        and c : scalar (query τ)
+    assumes flat: scalar.every (λq. ⊥) c
+        and widths: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = width
+        and bounded: ∀i ← keep. i < width
+        and fixed: ∀env'. outcomes dialect D b env' = pure B
+        and determined: ∀A r s. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ s ∈# B ⇒
+          ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+        and at_most_one_row: ∀A r M. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒
+          Done M ∈ outcomes dialect D (SELECT $j FROM b WHERE c) (enter r env) ⇒ |M| ≤ Suc Zero
+      shows outcomes dialect D (Project (List.map (Column Zero) keep ++ [Subquery (SELECT $j FROM b WHERE c)]) a) env =
+        outcomes dialect D
+          (Project (List.map (Column Zero) keep ++ [$(width + j)]) (a LEFT JOIN b ON decorrelate width c WITH n NULLS)) env
+  proof -
+    have same: each (λr. any_order (List.map (evaluate dialect env r)
+          (List.map (scalar.map (outcomes dialect D)) (List.map (Column Zero) keep ++ [Subquery (SELECT $j FROM b WHERE c)])))) A =
+        Outcome.bind (flat_each (λr. map_result (pad_unmatched n r)
+            (matching_rows dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B)) A)
+          (each (λt. any_order (List.map (evaluate dialect env t)
+            (List.map (scalar.map (outcomes dialect D)) (List.map (Column Zero) keep ++ [$(width + j)])))))
+      if result: Done A ∈ outcomes dialect D a env for A
+    proof -
+      have row_widths: ∀r ∈# A. length r = width
+        using widths result
+        by blast
+      have single: ∀r ∈# A. ∀s ∈# B. ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+        using determined result
+        by blast
+      obtain value where row_values: ∀r ∈# A. ∀s ∈# B.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value r s)
+        using pair_values[OF single]
+        by blast
+      have row_sizes: ∀r ∈# A. ∀M. Done M ∈ outcomes dialect D (SELECT $j FROM b WHERE c) (enter r env) ⇒
+          |M| ≤ Suc Zero
+        using at_most_one_row result
+        by blast
+      show ?thesis
+        by (rule single_match_rows[OF flat row_widths bounded fixed row_values row_sizes])
+    qed
+    have paired: both (outcomes dialect D a env) (pure B) = map_result (λA. (A, B)) (outcomes dialect D a env)
+      by (auto simp add: both.def map_result.def)
+    show ?thesis
+      using same fixed paired
+      by (auto simp add: project_query.def left_join_query.def map_result.def Outcome.bind_assoc)
+  qed
+end

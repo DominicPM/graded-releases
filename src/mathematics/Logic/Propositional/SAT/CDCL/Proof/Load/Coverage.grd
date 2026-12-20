@@ -1,0 +1,304 @@
+/// Accounting for the original clauses when the engine loads a problem.
+///
+/// The loader discards satisfied clauses, places units at the root and
+/// stores longer clauses as irredundant clauses in the arena. Each step
+/// preserves coverage of the earlier clauses.
+theory Logic.Propositional.SAT.CDCL.Proof.Load.Coverage where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Load.Normalise
+open import Logic.Propositional.SAT.CDCL.Proof.Load.Problem
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses as Clauses
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.Problem
+
+/// Loading a unit at level zero covers its entire input clause.
+lemma covered_unit:
+  assumes agree: values_agree s
+      and room: Array.length (levels s) = variables s
+      and root: level s = 0
+      and code: l < variables s + variables s
+      and member: l ∈ ls
+    shows covered (assign s l 0) ls
+proof -
+  have below: variable l < variables s
+    using code_below[OF code]
+    by simp
+  have inside: l < Array.length (values s)
+      and other: complement l < Array.length (values s)
+    using code agree code_below[OF code]
+    by (simp add: values_agree.def)
+  have holding: value (assign s l 0) l = Holds
+    using value_assign[OF inside other, of 0]
+    by simp
+  have at_root: level_of (assign s l 0) (variable l) = 0
+    using below room root assign_at_records[of s l 0 (level s)]
+    by (simp add: assign.def level_of.def)
+  show ?thesis
+    using member holding at_root
+    by (auto simp: covered.def)
+qed
+
+/// Placing a nonempty simplified clause preserves coverage and covers
+/// every clause that includes its remaining literals.
+lemma covered_place:
+  assumes agree: values_agree s
+      and room: Array.length (levels s) = variables s
+      and root: level s = 0
+      and laid: Layout.well_formed (arena s)
+      and nonempty: xs ≠ []
+      and ready: ∀l. l ∈ xs ⇒ l < variables s + variables s ∧ value s l = Unassigned
+      and source: covered s ls ∨ ∀l. l ∈ xs ⇒ l ∈ ls
+    shows covered (place s i xs) ls
+proof (cases xs)
+  case Nil
+  then show ?thesis
+    using nonempty
+    by simp
+next
+  case (Cons l rest)
+  note shape = Cons
+  show ?thesis
+  proof (cases rest)
+    case Nil
+    have code: l < variables s + variables s
+        and unset: value s l = Unassigned
+      using shape ready
+      by auto
+    have covered (assign s l 0) ls
+      using source shape covered_unit[OF agree room root code, of ls]
+        covered_assign_at[OF agree code unset, of ls 0 (level s)]
+      by (auto simp: assign.def)
+    then show ?thesis
+      using shape Nil
+      by (simp add: covered.def place.def let_in.def value.def level_of.def)
+  next
+    case (Cons m more)
+    obtain b r where allocated: Arena.allocate (arena s) i False 0 xs = (b, r)
+      by (cases (Arena.allocate (arena s) i False 0 xs)) auto
+    let ?u = place s i xs
+    have frame: arena ?u = b ∧ values ?u = values s ∧ levels ?u = levels s
+      using shape Cons allocated
+      by (simp add: place.def Clauses.store.def let_in.def)
+    have witness: represented b ls
+        if represented (arena s) ls ∨ ∀l. l ∈ xs ⇒ l ∈ ls
+      using that represented_allocate[OF laid allocated, of ls]
+      by simp
+    show ?thesis
+      using frame source witness
+      by (auto simp: covered.def value.def level_of.def)
+  qed
+qed
+
+/// Every literal that holds while loading a problem holds at level zero.
+lemma loading_root:
+  assumes invariant: load_invariant n s
+      and holding: value s l = Holds
+    shows level_of s (variable l) = 0
+proof -
+  have recorded: levels_recorded s
+      and consistent: trail_consistent s
+      and root: level s = 0
+    using invariant
+    by (auto simp: load_invariant.def search_invariant.def idle_invariant.def
+      engine_invariant.def trail_invariant.def)
+  have set: value s l ≠ Unassigned
+    using holding
+    by simp
+  show ?thesis
+    using level_assigned[OF recorded consistent set] root
+    by simp
+qed
+
+/// Loading a clause covers it and preserves coverage of the preceding
+/// clauses, unless the loader has already found a contradiction.
+lemma covered_load_clause:
+  assumes invariant: load_invariant n s
+      and fits: ∀x. x ∈ xs ⇒ x < variables s + variables s
+      and open_problem: inconsistent (load_clause s i xs) = False
+      and source: covered s ls ∨ ls = xs
+    shows covered (load_clause s i xs) ls
+proof -
+  let ?u = load_clause s i xs
+  have consistent: inconsistent s = False
+    using open_problem
+    by (cases (inconsistent s)) (simp add: load_clause.def)
+  have idle: idle_invariant s
+      and root: level s = 0
+      and clear: ∀v. mark_of (marks s) v = 0
+    using invariant
+    by (auto simp: load_invariant.def search_invariant.def marks_clear.def mark_of.def)
+  have space: variables s ≤ Array.length (marks s)
+      and laid: Layout.well_formed (arena s)
+      and trail: trail_invariant s
+    using idle
+    by (auto simp: idle_invariant.def engine_invariant.def)
+  have agree: values_agree s
+      and room: Array.length (levels s) = variables s
+    using trail
+    by (auto simp: trail_invariant.def trail_consistent.def levels_recorded.def)
+  have sized: ∀x. x ∈ xs ⇒ variable x < Array.length (marks s)
+    using fits space code_below_iff[where n = variables s]
+    by (auto intro: less_le_trans)
+  obtain ms retained hints changed satisfied
+    where run: normalise xs (values s) (units s) (marks s) [] [] False False =
+        (ms, retained, hints, changed, satisfied)
+    by (cases (normalise xs (values s) (units s) (marks s) [] [] False False)) auto
+  show ?thesis
+  proof (cases satisfied)
+    case True
+    have reported: normalise xs (values s) (units s) (marks s) [] [] False False =
+        (ms, retained, hints, changed, True)
+      using True run
+      by simp
+    have cover: covered s xs
+      using normalise_true[OF reported sized clear] loading_root[OF invariant]
+      by (auto simp: covered.def value.def)
+    have previous: covered s ls
+      using source cover
+      by auto
+    show ?thesis
+      using previous True run consistent
+      by (simp add: covered.def value.def level_of.def load_clause.def let_in.def)
+  next
+    case False
+    have reported: normalise xs (values s) (units s) (marks s) [] [] False False =
+        (ms, retained, hints, changed, False)
+      using False run
+      by simp
+    have subset: ∀l. l ∈ retained ⇒ l ∈ xs ∧ value s l = Unassigned
+      using normalise_kept[OF reported sized clear]
+      by (simp add: value.def)
+    obtain t j where placed: ?u = place t j retained
+                 and nonempty: retained ≠ []
+                 and frame: values t = values s ∧ levels t = levels s ∧ variables t = variables s ∧
+                     level t = level s ∧ arena t = arena s
+      using consistent reported open_problem
+      by (cases retained; cases changed; auto simp: load_clause.def let_in.def)
+    have same: values_agree t
+        and size: Array.length (levels t) = variables t
+        and zero: level t = 0
+        and formed: Layout.well_formed (arena t)
+      using agree room root laid frame
+      by (auto simp: values_agree.def value.def)
+    have ready: ∀l. l ∈ retained ⇒ l < variables t + variables t ∧ value t l = Unassigned
+      using subset fits frame
+      by (auto simp: value.def)
+    have target: covered t ls ∨ ∀l. l ∈ retained ⇒ l ∈ ls
+      using source subset frame
+      by (auto simp: covered.def value.def level_of.def)
+    show ?thesis
+      using covered_place[OF same size zero formed nonempty ready target, of j] placed
+      by simp
+  qed
+qed
+
+/// Once the loader finds a contradiction, it ignores all further inputs.
+lemma add_inputs_inconsistent:
+  assumes found: inconsistent s = True
+    shows add_inputs s i cs = s
+using found
+by (induct cs arbitrary: i) (simp add: load_clause.def)
+
+/// Loading a list of clauses preserves earlier coverage and covers every
+/// member of the list, provided no contradiction was detected.
+lemma covered_add_inputs:
+  assumes invariant: load_invariant n s
+      and fits: ∀c x. c ∈ cs ⇒ x ∈ c ⇒ x < variables s + variables s
+      and open_problem: inconsistent (add_inputs s i cs) = False
+      and source: covered s ls ∨ ls ∈ cs
+    shows covered (add_inputs s i cs) ls
+using invariant fits open_problem source
+proof (induct cs arbitrary: s i)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons c rest t j)
+  let ?u = load_clause t j c
+  have initial: load_invariant n t
+      and first: ∀x. x ∈ c ⇒ x < variables t + variables t
+      and rest: ∀d x. d ∈ rest ⇒ x ∈ d ⇒ x < variables ?u + variables ?u
+      and final: inconsistent (add_inputs ?u (Suc j) rest) = False
+      and source: covered t ls ∨ ls = c ∨ ls ∈ rest
+    using Cons.prems
+    by auto
+  have open_step: inconsistent ?u = False
+    using final add_inputs_inconsistent[of ?u (Suc j) rest]
+    by (cases (inconsistent ?u)) simp
+  have ready: load_invariant n ?u
+    using load_clause_invariant[OF initial first, of j]
+    by simp
+  have target: covered ?u ls ∨ ls ∈ rest
+    using source covered_load_clause[OF initial first open_step, of ls]
+    by auto
+  show ?case
+    using Cons.IH[OF ready rest final target]
+    by simp
+qed
+
+/// Every clause of a well-formed problem is covered immediately after
+/// loading the problem without extra lemmas, unless loading refutes it.
+theorem covered_load:
+    fixes t : τ
+      and u : solver τ γ
+  assumes formed: well_formed p
+      and loaded: u = load o t p []
+      and open_problem: inconsistent u = False
+      and member: c ∈ clause_list p
+    shows covered u [literal_code l | l ← c]
+proof -
+  let ?n = variable_count p
+  let ?cs = clause_list p
+  let ?s = (initial o ?n (length ?cs) t : solver τ γ)
+  have frame: level ?s = 0 ∧ marks_clear ?s ∧ all_active ?s ∧ variables ?s = ?n ∧
+      (∀k. value ?s k = Unassigned) ∧ Layout.references (arena ?s) = []
+    by (rule initial_frame)
+  have invariant: load_invariant ?n ?s
+    using initial_search[of o ?n (length ?cs) t] frame
+    by (simp add: load_invariant.def)
+  have bounds: ∀d. d ∈ ?cs ⇒ ∀l. l ∈ d ⇒ literal_index l < ?n
+    using formed
+    by (simp add: well_formed.def bounded_variables.def all_member)
+  have fits: ∀d x. d ∈ codes ?cs ⇒ x ∈ d ⇒ x < variables ?s + variables ?s
+    using bounds frame literal_code_below[where n = ?n]
+    by (auto simp: codes.def)
+  have state: u = add_inputs ?s 0 (codes ?cs)
+    using loaded
+    by (simp add: load.def let_in.def)
+  have consistent: inconsistent (add_inputs ?s 0 (codes ?cs)) = False
+    using open_problem state
+    by simp
+  let ?xs = [literal_code l | l ← c]
+  have listed: ?xs ∈ codes ?cs
+    using member
+    by (auto simp: codes.def)
+  show ?thesis
+    using covered_add_inputs[OF invariant fits consistent, of ?xs] listed state
+    by simp
+qed

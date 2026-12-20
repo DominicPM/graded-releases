@@ -1,0 +1,153 @@
+/// The final check of the array theory solver.
+///
+/// The instances of the read axioms are sent as reads meet stores or
+/// constant arrays in one class. What remains at a complete assignment,
+/// once the pending registrations are placed, is owed to the equations,
+/// to the classes joined by stores and to the defaults:
+///
+/// - an equation between arrays assigned false gets its extensionality
+///   lemma if it has none yet, which happens when its index sort gained a
+///   remembered inhabitant after the separation was reported;
+/// - when the index sort of a false equation has no remembered inhabitant,
+///   the arrays may be equal because no index exists, and the check
+///   admits that it cannot conclude;
+/// - two classes weakly equivalent at an index class read
+///   (`Logic.SMT.Arrays.Theory.Weak`) that hold different element classes
+///   there get the read-over-write instances of the stores joining them,
+///   which make them agree unless the index of such a store lies in that
+///   index class; were every one sent already, the check would admit that
+///   it cannot conclude;
+/// - two constant arrays of one default component
+///   (`Logic.SMT.Arrays.Theory.Model`) whose values lie in different
+///   classes are resolved: in one class, by their reads at an inhabitant
+///   of the index sort, whose values congruence then makes equal; in
+///   different classes, by a decision that their values are equal. When
+///   neither is possible, the check admits that it cannot conclude, since
+///   a finite index sort may still separate the two defaults.
+///
+/// A check that sends a lemma or a decision leaves the assignment to the
+/// search, which checks again once it is complete; a check that submits
+/// nothing accepts the assignment, and the model
+/// (`Logic.SMT.Arrays.Theory.Model`) it builds gives each class the
+/// element classes that the weak-equivalence check found it holding.
+theory Logic.SMT.Arrays.Theory.Final where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Arrays.Theory.Lemmas
+open import Logic.SMT.Arrays.Theory.Merge
+open import Logic.SMT.Arrays.Theory.Model
+open import Logic.SMT.Arrays.Theory.Propagate
+open import Logic.SMT.Arrays.Theory.State
+import Logic.SMT.Arrays.Theory.Weak as Weak
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Query
+open import Logic.SMT.Terms.Table
+
+/// Extensionality.
+section Extensionality
+
+/// Whether the index sort of the arrays of the equation `e` has a
+/// remembered inhabitant.
+def witnessed : table → ℕ → bool where
+  witnessed terms e =
+    (let (a, b) = equation_sides (arguments_of terms e) in
+     notb (witness terms (index_sort (sort_of terms a)) == Zero))
+
+/// Send the extensionality lemmas still owed by the false ones among
+/// `remaining` recorded equations from the `j`-th, counting the lemmas
+/// sent and the equations whose index sort has no remembered inhabitant.
+/// A lemma is recorded under the equation that `equality` gives for the
+/// two arrays.
+fun catch_up :
+    array_state → egraph → workspace → ℕ → ℕ → ℕ → ℕ → array_state × workspace × ℕ × ℕ where
+  catch_up state _ ws sent missing _ Zero = (state, ws, sent, missing) |
+  catch_up state g ws sent missing j (Suc remaining) =
+    (let e = default Zero (Vector.get (equations state) j) in
+     let (a, b) = equation_sides (arguments_of (terms ws) e) in
+     let (ws, canonical) = equality ws a b in
+     let owed = (assignment_code g e == 2 && notb (was_sent state canonical canonical)) in
+     if notb owed then catch_up state g ws sent missing (Suc j) remaining
+     else if notb (witnessed (terms ws) e) then
+       catch_up state g ws sent (Suc missing) (Suc j) remaining
+     else
+       (let (state, ws) = extend state ws e in
+        catch_up state g ws (Suc sent) missing (Suc j) remaining))
+
+/// Weak equivalence.
+section Weak equivalence
+
+/// Send the read-over-write instances of the stores and indices
+/// `conflicts` not sent before, or submit that the check cannot conclude
+/// when every one has been sent.
+def settle_weak : array_state → workspace → list (ℕ × ℕ) → array_state × workspace where
+  settle_weak state ws conflicts =
+    (let owe = λowing (s, j). if was_sent state s j then owing else OverStore s j # owing in
+     case foldl owe [] conflicts of
+       [] ⇒ (state, submit ws Inconclusive)
+     | owing ⇒ discharge_all state ws owing)
+
+/// Defaults.
+section Defaults
+
+/// Resolve the conflict between the constant arrays `x` and `y` of one
+/// default component whose values lie in different classes, or submit
+/// that the check cannot conclude.
+def resolve : array_state → egraph → workspace → ℕ → ℕ → array_state × workspace where
+  resolve state g ws x y =
+    (let current = terms ws in
+     let u = element current x in
+     let v = element current y in
+     let w = witness current (index_sort (sort_of current x)) in
+     if same g x y then
+       (case w of
+          Zero ⇒ (state, submit ws Inconclusive)
+        | Suc j ⇒
+            (if was_sent state x j && was_sent state y j then (state, submit ws Inconclusive)
+             else discharge_all state ws [OfConstant x j; OfConstant y j]))
+     else
+       (let (ws, e) = equality ws u v in
+        if assignment_code g e == Zero then
+          (let (ws, l) = literal ws e True in (state, submit ws (Hint l)))
+        else (state, submit ws Inconclusive)))
+
+/// The check.
+section Check
+
+/// Send what a complete assignment owes, given the disagreements
+/// `conflicts` of weakly equivalent classes and the first `conflict`
+/// between the defaults of constant arrays: the extensionality lemmas
+/// still owed, then the instances that settle the disagreements, and then
+/// the resolution of the conflict.
+def conclude :
+    array_state → egraph → workspace → list (ℕ × ℕ) → maybe (ℕ × ℕ) → array_state × workspace where
+  conclude state g ws conflicts conflict =
+    (let n = Vector.size (equations state) in
+     let (state, ws, sent, missing) = catch_up state g ws Zero Zero Zero n in
+     if notb (sent == Zero) then (state, ws)
+     else if notb (missing == Zero) then (state, submit ws Inconclusive)
+     else
+       (case conflicts of
+          [] ⇒
+            (case conflict of
+               Nothing ⇒ (state, ws)
+             | Just clash ⇒ (let (x, y) = clash in resolve state g ws x y))
+        | _ ⇒ settle_weak state ws conflicts))
+
+/// The final check of a complete assignment: place the pending
+/// registrations, check the weak equivalence of the classes of arrays and
+/// their default components, send what the assignment owes, and give the
+/// model of the classes as placed.
+def check_arrays : array_state → egraph → workspace → array_state × workspace × array_model where
+  check_arrays state g ws =
+    (let (state, ws) = settle state g ws in
+     let w = Weak.weak_check state g (terms ws) in
+     let (c, conflict) = settle_components state g (terms ws) in
+     let (state, ws) = conclude state g ws (Weak.conflicts w) conflict in
+     (state, ws, ArrayModel c (Weak.points w)))

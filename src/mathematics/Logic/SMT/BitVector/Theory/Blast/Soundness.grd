@@ -1,0 +1,1335 @@
+/// The soundness of bit-blasting a telescope: some assignment of the wires
+/// satisfies every gate the [reference blaster][`blast`] builds and decodes
+/// the block of each entry to the entry's [value][`evaluate`]
+/// ([`blast_realizes`]). Every gate is compatible ([`blast_compatible`]), so
+/// the assignment satisfies the clause of every gate leaf of a certificate
+/// ([`blast_clauses_realize`]).
+///
+/// The telescope is a conservative extension of the values of its opaque
+/// terms, and the assignment is built from them entry by entry, as in
+/// `Logic.SMT.BitVector.Compilation.Models`. A finite assignment
+/// [realizes][`realizes_blasted`] the entries blasted so far when it forces
+/// their gates and every extension of it decodes their blocks to their
+/// values. Each entry extends it: an opaque term or an abstracted application
+/// by padding up to its first wire and appending the bits of its value, an
+/// application or an equality by the assignment of its checked circuit
+/// ([`blast_known_realizes`], [`equal_wire_realizes`]), a remainder by a
+/// literal sharing an earlier quotient by the dividend less the product of
+/// that quotient and the literal ([`blast_shared_realises`]), and a refinement by
+/// that of the abstracted application's circuit, whose output then spells the
+/// abstracted value ([`blast_entry_realizes`]). The block of a literal entry
+/// spells its literal, since its value is the literal, so the circuit of an
+/// application may rewire its operands by its literal arguments
+/// ([`arguments_literals`]), and the block of an application entry spells
+/// the value of its application, so a later remainder may reuse the block of
+/// a quotient. The proof composes the laws of
+/// the circuits; no induction over terms is needed, and no choice: the wires
+/// beyond the assignment are completed with false.
+theory Logic.SMT.BitVector.Theory.Blast.Soundness where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.List.Index
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+open import Data.Word.Binary
+open import Data.Word.Bitvector.Arithmetic
+open import Data.Word.Bitvector.Basic
+open import Data.Word.Bitvector.Bitwise
+open import Data.Word.Bitvector.Division
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+import Logic.Propositional.CNF.Partial as Partial
+open import Logic.Propositional.Circuit.Clauses.Vector
+import Logic.SMT.BitVector.Basic as Wire
+open import Logic.SMT.BitVector.Compilation.Basic
+open import Logic.SMT.BitVector.Compilation.Models
+open import Logic.SMT.BitVector.Theory.Blast.Certificate
+open import Logic.SMT.BitVector.Theory.Blast.Comparison
+open import Logic.SMT.BitVector.Theory.Blast.Literal
+open import Logic.SMT.BitVector.Theory.Blast.Operation
+open import Logic.SMT.BitVector.Theory.Blast.Telescope
+open import Logic.SMT.BitVector.Theory.Operator
+open import Logic.SMT.BitVector.Theory.Semantics
+open import Order.Linear
+
+/// Reading the blocks and values of earlier entries.
+section Reading
+
+/// The entries read at given indices are entries of the vector.
+lemma arguments_member:
+  assumes read: traverse (Vector.get elements) indices = Just xs
+      and listed: x ∈ xs
+    shows x ∈ Vector.to_list elements
+using read listed
+proof (induct indices arbitrary: xs)
+  case (Nil found)
+  then show ?case
+    by simp
+next
+  case (Cons i rest found)
+  obtain first later where got: Vector.get elements i = Just first
+                       and remaining: traverse (Vector.get elements) rest = Just later
+                       and split: found = first # later
+    using Cons.prems(1)
+    by (auto simp: Maybe.bind_eq_just Maybe.map_eq_just)
+  have present: nth (Vector.to_list elements) i = Just first
+    using got
+    by simp
+  show ?case
+    using Cons.prems(2) split Cons.IH[OF remaining] nth_member_bound[OF present]
+    by auto
+qed
+
+/// Reading the same indices of two vectors related entrywise by a function
+/// gives the related lists.
+lemma arguments_map:
+  assumes related: ∀i. Vector.get values i = Maybe.map g (Vector.get elements i)
+    shows traverse (Vector.get values) indices = Maybe.map (List.map g) (traverse (Vector.get elements) indices)
+proof (induct indices)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons i rest)
+  show ?case
+    using Cons.IH related
+    by (cases (Vector.get elements i); cases (traverse (Vector.get elements) rest)) auto
+qed
+
+/// When the blocks of a vector decode to the values of another, each block
+/// read decodes to the value read at its index.
+lemma get_decode:
+  assumes decoded: List.map (decode v) (Vector.to_list known) = Vector.to_list values
+    shows Vector.get values i = Maybe.map (decode v) (Vector.get known i)
+proof -
+  have nth (Vector.to_list values) i = nth (List.map (decode v) (Vector.to_list known)) i
+    by (simp only: decoded)
+  then show ?thesis
+    by simp
+qed
+
+/// When the blocks of a vector decode to the values of another, and each
+/// literal entry has its literal as its value, each block read at a literal
+/// entry decodes to the literal.
+lemma arguments_literals:
+  assumes read: traverse (Vector.get known) indices = Just operands
+      and related: ∀i. Vector.get values i = Maybe.map (decode v) (Vector.get known i)
+      and literals: ∀k c x. entry_literal earlier k = Just c ⇒ Vector.get values k = Just x ⇒
+        x = c
+    shows ∀b c. (b, Just c) ∈ zip operands (List.map (entry_literal earlier) indices) ⇒
+      decode v b = c
+using read
+proof (induct indices arbitrary: operands)
+  case (Nil found)
+  then show ?case
+    by simp
+next
+  case (Cons i rest found)
+  obtain first later where got: Vector.get known i = Just first
+                       and remaining: traverse (Vector.get known) rest = Just later
+                       and parts: found = first # later
+    using Cons.prems
+    by (auto simp: Maybe.bind_eq_just Maybe.map_eq_just)
+  have head: decode v first = d if literal: entry_literal earlier i = Just d for d
+  proof -
+    have Vector.get values i = Just (decode v first)
+      using related got
+      by simp
+    then show ?thesis
+      using literals literal
+      by blast
+  qed
+  have listed: (b = first ∧ entry_literal earlier i = Just c) ∨
+      (b, Just c) ∈ zip later (List.map (entry_literal earlier) rest)
+    using Cons.prems(2) parts
+    by auto
+  show ?case
+    using listed head Cons.IH[OF remaining]
+    by auto
+qed
+
+/// The value of a literal entry is its literal.
+lemma evaluate_literal:
+  assumes literal: literal_of next = Just c
+      and evaluated: evaluate_entry input values next = Just x
+    shows x = c
+using literal evaluated
+by (induct next rule: literal_of.induct) auto
+
+/// An entry applying an operator, abstracted or not, has the value of the
+/// operator applied to its arguments' values.
+lemma evaluate_application:
+  assumes applied: application_of next = Just (f, a)
+    shows evaluate_entry input values next = Maybe.bind (traverse (Vector.get values) a) (apply f)
+using applied
+by (cases next) auto
+
+/// An application found to be the unsigned quotient of two entries applies
+/// unsigned division to them.
+lemma quotient_application_true:
+  assumes quotient: quotient_application i j m = True
+    shows m = Just (UnsignedDivide, [i; j])
+using quotient
+by (induct i j m rule: quotient_application.induct) auto
+
+/// The index found for an unsigned quotient names an earlier entry applying
+/// unsigned division to the two entries.
+lemma quotient_index_entry:
+  assumes found: quotient_index earlier i j n = Just k
+    shows ∃e. Vector.get earlier k = Just e ∧ application_of e = Just (UnsignedDivide, [i; j])
+using found
+proof (induct n)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc m)
+  show ?case
+  proof (cases quotient_application i j (Maybe.bind (Vector.get earlier m) application_of))
+    case True
+    have newest: k = m
+      using Suc.prems True
+      by simp
+    show ?thesis
+      using quotient_application_true[OF True] newest
+      by (auto simp: Maybe.bind_eq_just)
+  next
+    case False
+    show ?thesis
+      using Suc.hyps Suc.prems False
+      by simp
+  qed
+qed
+
+/// A shared remainder divides the entry `i` by a nonzero literal entry `j`
+/// whose unsigned quotient the entry `k` gives, reading the blocks of `i`
+/// and `k`.
+lemma shared_remainder_parts:
+  assumes shared: shared_remainder earlier known f a = Just (dividend, ratio, c)
+    shows ∃i j k. f = UnsignedRemainder ∧ a = [i; j] ∧ entry_literal earlier j = Just c ∧
+      (value c == 0) = False ∧ quotient_index earlier i j (Vector.size earlier) = Just k ∧
+      Vector.get known i = Just dividend ∧ Vector.get known k = Just ratio
+using shared
+by (induct earlier known f a rule: shared_remainder.induct)
+  (auto simp: Maybe.bind_eq_just Maybe.map_eq_just)
+
+/// A push leaves every entry already present.
+lemma get_push_present:
+  assumes formed: VectorLaws.well_formed elements
+      and got: Vector.get elements i = Just y
+    shows Vector.get (Vector.push elements x) i = Just y
+proof -
+  have below: i < Vector.size elements
+    using VectorLaws.get_none_iff[OF formed, of i] got
+    by auto
+  have distinct: i ≠ Vector.size elements
+    using below
+    by omega
+  show ?thesis
+    using VectorLaws.get_push[OF formed, of x i] got equal_other[OF distinct]
+    by simp
+qed
+
+/// Reading present indices is unchanged by a push.
+lemma arguments_push:
+  assumes formed: VectorLaws.well_formed elements
+      and read: traverse (Vector.get elements) indices = Just xs
+    shows traverse (Vector.get (Vector.push elements x)) indices = Just xs
+using read
+proof (induct indices arbitrary: xs)
+  case (Nil found)
+  then show ?case
+    by simp
+next
+  case (Cons i rest found)
+  obtain first later where got: Vector.get elements i = Just first
+                       and remaining: traverse (Vector.get elements) rest = Just later
+                       and split: found = first # later
+    using Cons.prems
+    by (auto simp: Maybe.bind_eq_just Maybe.map_eq_just)
+  show ?case
+    using get_push_present[OF formed got, of x] Cons.IH[OF remaining] split
+    by simp
+qed
+
+/// The value of an application read from present indices is unchanged by
+/// a push.
+lemma apply_arguments_push:
+  assumes formed: VectorLaws.well_formed values
+      and applied: Maybe.bind (traverse (Vector.get values) a) (apply f) = Just x
+    shows Maybe.bind (traverse (Vector.get (Vector.push values y)) a) (apply f) = Just x
+proof -
+  obtain operands where read: traverse (Vector.get values) a = Just operands
+                    and value: apply f operands = Just x
+    using applied
+    by (auto simp: Maybe.bind_eq_just)
+  show ?thesis
+    using arguments_push[OF formed read, of y] value
+    by simp
+qed
+
+/// A block read from the earlier entries lies inside every extension of an
+/// assignment holding all of them.
+lemma get_inside:
+  assumes got: Vector.get known i = Just block
+      and inside: ∀block w. block ∈ Vector.to_list known ⇒ w ∈ block ⇒ w < length prefix
+    shows ∀w. w ∈ block ⇒ w < length (prefix ++ more)
+proof -
+  have present: nth (Vector.to_list known) i = Just block
+    using got
+    by simp
+  have listed: block ∈ Vector.to_list known
+    using nth_member_bound[OF present]
+    by blast
+  have held: ∀w. w ∈ block ⇒ w < length prefix
+    using inside listed
+    by blast
+  show ?thesis
+    by (rule wires_inside_append[OF held])
+qed
+
+/// The blocks read at given indices from the earlier entries lie inside
+/// every extension of an assignment holding all of them.
+lemma arguments_inside:
+  assumes read: traverse (Vector.get known) a = Just operands
+      and inside: ∀block w. block ∈ Vector.to_list known ⇒ w ∈ block ⇒ w < length prefix
+    shows ∀w. w ∈ concat operands ⇒ w < length (prefix ++ more)
+proof -
+  have held: w < length prefix if listed: w ∈ concat operands for w
+  proof -
+    obtain block where operand: block ∈ operands
+                   and member: w ∈ block
+      using listed
+      by (auto simp: member_concat)
+    have earlier: block ∈ Vector.to_list known
+      by (rule arguments_member[OF read operand])
+    show ?thesis
+      using inside earlier member
+      by blast
+  qed
+  show ?thesis
+    using held
+    by (rule wires_inside_append) blast
+qed
+
+/// Decoding blocks gives bitvectors of their lengths.
+lemma size_map_decode:
+  shows List.map size (List.map (decode v) operands) = List.map length operands
+by (induct operands) simp
+
+/// Realizing one entry.
+section Entries
+
+/// Padding an assignment with false wires up to a first wire realizes the
+/// empty translation from that wire.
+lemma padded_realizes:
+  assumes low: length prefix ≤ s
+    shows realizes (prefix ++ replicate (s - length prefix) False) (Translation [] [] s 0)
+using low
+by (simp add: realizes.def; omega)
+
+/// A fresh block from a wire at or above the frontier is realized by
+/// padding the assignment to its first wire and appending the bits of any
+/// bitvector of its width, which every extension then decodes from it.
+lemma fresh_block_realizes:
+  assumes run: fresh_block bounds s (size word) = Just result
+      and low: length prefix ≤ s
+    shows ∃suffix. realizes (prefix ++ suffix) result ∧
+      ∀v. Partial.extends v (nth (prefix ++ suffix)) ⇒ decode v (wires result) = word
+proof -
+  let ?padded = prefix ++ replicate (s - length prefix) False
+  have exact: result = Translation [s ..< s + size word] [] (s + size word) 0
+    using run
+    by (cases s + size word ≤? wire_limit bounds) (auto simp: fresh_block.def)
+  have frontier: length ?padded = s
+    using low
+    by (simp; omega)
+  have decoded: decode v [s ..< s + size word] = word
+      if assigned: Partial.extends v (nth (?padded ++ bits (size word) (value word))) for v
+    using decode_extends_appended_word[OF assigned] frontier
+    by simp
+  show ?thesis
+    using decoded frontier
+    by (witness (replicate (s - length prefix) False ++ bits (size word) (value word)))
+      (auto simp: realizes.def exact length_bits member_interval_list append_assoc)
+qed
+
+/// An opaque term is realized by a fresh block spelling its value, when the
+/// value has the width of the entry.
+lemma blast_input_realizes:
+  assumes run: blast_entry bounds earlier known (length prefix) (Input t w s) = Just result
+      and width: size word = w
+    shows ∃suffix. realizes (prefix ++ suffix) result ∧
+      ∀v. Partial.extends v (nth (prefix ++ suffix)) ⇒ decode v (wires result) = word
+proof -
+  have low: length prefix ≤ s
+    using run
+    by (cases length prefix ≤? s) auto
+  have fresh: fresh_block bounds s (size word) = Just result
+    using run width low
+    by simp
+  show ?thesis
+    by (rule fresh_block_realizes[OF fresh low])
+qed
+
+/// An abstracted application is realized by a fresh block spelling the
+/// value of the application.
+lemma blast_abstract_realizes:
+  assumes run: blast_entry bounds earlier known (length prefix) (Abstract t f a s) = Just result
+      and evaluated: evaluate_entry input values (Abstract t f a s) = Just x
+      and decoded: ∀v. Partial.extends v (nth prefix) ⇒
+        List.map (decode v) (Vector.to_list known) = Vector.to_list values
+    shows ∃suffix. realizes (prefix ++ suffix) result ∧
+      ∀v. Partial.extends v (nth (prefix ++ suffix)) ⇒ decode v (wires result) = x
+proof -
+  let ?v = Partial.complete False (nth prefix)
+  have low: length prefix ≤ s
+    using run
+    by (cases length prefix ≤? s) auto
+  obtain operands w where read: traverse (Vector.get known) a = Just operands
+                      and admitted: result_width f (List.map length operands) = Just w
+                      and fresh: fresh_block bounds s w = Just result
+    using run low
+    by (auto simp: Maybe.bind_eq_just)
+  have related: ∀i. Vector.get values i = Maybe.map (decode ?v) (Vector.get known i)
+    using decoded Partial.extends_complete[of False (nth prefix)] get_decode
+    by blast
+  have applied: apply f (List.map (decode ?v) operands) = Just x
+    using evaluated arguments_map[OF related, of a] read
+    by simp
+  have value_admitted: result_width f (List.map size (List.map (decode ?v) operands)) = Just w
+    using admitted
+    by (simp only: size_map_decode)
+  have sized: size x = w
+    by (rule size_apply[OF value_admitted applied])
+  show ?thesis
+    using fresh_block_realizes[of bounds s x result prefix] fresh sized low
+    by simp
+qed
+
+/// An application is realized by its circuit over its arguments' blocks,
+/// which spells the value of the application when the blocks of the literal
+/// entries spell their literals.
+lemma blast_apply_realizes:
+  assumes run: blast_entry bounds earlier known (length prefix) (Apply t f a s) = Just result
+      and unshared: shared_remainder earlier known f a = Nothing
+      and evaluated: evaluate_entry input values (Apply t f a s) = Just x
+      and inside: ∀block w. block ∈ Vector.to_list known ⇒ w ∈ block ⇒ w < length prefix
+      and decoded: ∀v. Partial.extends v (nth prefix) ⇒
+        List.map (decode v) (Vector.to_list known) = Vector.to_list values
+      and literals: ∀k c x. entry_literal earlier k = Just c ⇒ Vector.get values k = Just x ⇒
+        x = c
+    shows ∃suffix. realizes (prefix ++ suffix) result ∧
+      ∀v. Partial.extends v (nth (prefix ++ suffix)) ⇒ decode v (wires result) = x
+proof -
+  let ?padding = replicate (s - length prefix) False
+  have low: length prefix ≤ s
+    using run
+    by (cases length prefix ≤? s) auto
+  obtain operands where read: traverse (Vector.get known) a = Just operands
+                    and blasted: blast_known bounds f operands
+                      (List.map (entry_literal earlier) a) (Translation [] [] s 0) = Just result
+    using run low unshared
+    by (auto simp: Maybe.bind_eq_just)
+  have operands_inside: ∀w. w ∈ concat operands ⇒ w < length (prefix ++ ?padding)
+    by (rule arguments_inside[OF read inside])
+  have literals_spelled: ∀v. Partial.extends v (nth (prefix ++ ?padding)) ⇒
+      (∀b c. (b, Just c) ∈ zip operands (List.map (entry_literal earlier) a) ⇒ decode v b = c)
+  proof
+       fix v : ℕ → bool
+    assume assigned: Partial.extends v (nth (prefix ++ ?padding))
+    have earlier_assigned: Partial.extends v (nth prefix)
+      by (rule Partial.extends_nth_append[OF assigned])
+    have related: ∀i. Vector.get values i = Maybe.map (decode v) (Vector.get known i)
+      using decoded earlier_assigned get_decode
+      by blast
+    show ∀b c. (b, Just c) ∈ zip operands (List.map (entry_literal earlier) a) ⇒ decode v b = c
+      by (rule arguments_literals[OF read related literals])
+  qed
+  obtain more where model: realizes ((prefix ++ ?padding) ++ more) result
+    using blast_known_realizes[OF blasted padded_realizes[OF low] operands_inside literals_spelled]
+    by blast
+  have spelled: decode v (wires result) = x
+      if assigned: Partial.extends v (nth ((prefix ++ ?padding) ++ more)) for v
+  proof -
+    have holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+      using model assigned
+      by (auto simp: realizes.def forces.def)
+    have padded_assigned: Partial.extends v (nth (prefix ++ ?padding))
+      by (rule Partial.extends_nth_append[OF assigned])
+    have earlier_assigned: Partial.extends v (nth prefix)
+      by (rule Partial.extends_nth_append[OF padded_assigned])
+    have related: ∀i. Vector.get values i = Maybe.map (decode v) (Vector.get known i)
+      using decoded earlier_assigned get_decode
+      by blast
+    have applied: apply f (List.map (decode v) operands) = Just x
+      using evaluated arguments_map[OF related, of a] read
+      by simp
+    have spelling: ∀b c. (b, Just c) ∈ zip operands (List.map (entry_literal earlier) a) ⇒
+        decode v b = c
+      using literals_spelled padded_assigned
+      by blast
+    show ?thesis
+      using blast_known_sound[OF blasted holds spelling] applied
+      by simp
+  qed
+  show ?thesis
+    using model spelled
+    by (witness (?padding ++ more)) (simp only: append_assoc)
+qed
+
+/// A remainder by a nonzero literal whose unsigned quotient an earlier entry
+/// gives is realised by the dividend less the product of the quotient's
+/// block and the literal, which spells the remainder: the earlier entry's
+/// block spells the unsigned quotient, and the dividend less the product of
+/// that quotient and the divisor is the unsigned remainder
+/// ([`unsigned_remainder_subtract`]).
+lemma blast_shared_realises:
+  assumes run: blast_entry bounds earlier known (length prefix) (Apply t f a s) = Just result
+      and shared: shared_remainder earlier known f a = Just (dividend, ratio, c)
+      and evaluated: evaluate_entry input values (Apply t f a s) = Just x
+      and inside: ∀block w. block ∈ Vector.to_list known ⇒ w ∈ block ⇒ w < length prefix
+      and decoded: ∀v. Partial.extends v (nth prefix) ⇒
+        List.map (decode v) (Vector.to_list known) = Vector.to_list values
+      and applications: ∀k e g b y. Vector.get earlier k = Just e ⇒ application_of e = Just (g, b) ⇒
+        Vector.get values k = Just y ⇒ Maybe.bind (traverse (Vector.get values) b) (apply g) = Just y
+      and literals: ∀k c x. entry_literal earlier k = Just c ⇒ Vector.get values k = Just x ⇒
+        x = c
+    shows ∃suffix. realizes (prefix ++ suffix) result ∧
+      ∀v. Partial.extends v (nth (prefix ++ suffix)) ⇒ decode v (wires result) = x
+proof -
+  let ?padding = replicate (s - length prefix) False
+  have low: length prefix ≤ s
+    using run
+    by (cases length prefix ≤? s) auto
+  have remaindered: literal_remainder bounds dividend ratio (bits (size c) (value c))
+      (Translation [] [] s 0) = Just result
+    using run low shared
+    by simp
+  obtain i j k where remainder: f = UnsignedRemainder
+                 and arguments: a = [i; j]
+                 and literal: entry_literal earlier j = Just c
+                 and nonzero: (value c == 0) = False
+                 and found: quotient_index earlier i j (Vector.size earlier) = Just k
+                 and dividend_block: Vector.get known i = Just dividend
+                 and ratio_block: Vector.get known k = Just ratio
+    using shared_remainder_parts[OF shared]
+    by blast
+  obtain e where earlier_entry: Vector.get earlier k = Just e
+             and divided: application_of e = Just (UnsignedDivide, [i; j])
+    using quotient_index_entry[OF found]
+    by blast
+  obtain more where model: realizes ((prefix ++ ?padding) ++ more) result
+    using literal_remainder_realises[OF remaindered padded_realizes[OF low]
+      get_inside[OF dividend_block inside] get_inside[OF ratio_block inside]]
+    by blast
+  have spelled: decode v (wires result) = x
+      if assigned: Partial.extends v (nth ((prefix ++ ?padding) ++ more)) for v
+  proof -
+    have holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+      using model assigned
+      by (auto simp: realizes.def forces.def)
+    have earlier_assigned: Partial.extends v (nth prefix)
+      by (rule Partial.extends_nth_append[OF Partial.extends_nth_append[OF assigned]])
+    have related: ∀n. Vector.get values n = Maybe.map (decode v) (Vector.get known n)
+      using decoded earlier_assigned get_decode
+      by blast
+    have dividend_value: Vector.get values i = Just (decode v dividend)
+      using related dividend_block
+      by simp
+    have ratio_value: Vector.get values k = Just (decode v ratio)
+      using related ratio_block
+      by simp
+    obtain divisor where divisor_value: Vector.get values j = Just divisor
+                     and divided_value: unsigned_remainder (decode v dividend) divisor = x
+      using evaluated remainder arguments dividend_value
+      by (auto simp: Maybe.bind_eq_just)
+    have literal_divisor: divisor = c
+      using literals literal divisor_value
+      by blast
+    have quotient_value: Maybe.bind (traverse (Vector.get values) [i; j]) (apply UnsignedDivide) =
+        Just (decode v ratio)
+      using applications earlier_entry divided ratio_value
+      by blast
+    have quotient: unsigned_divide (decode v dividend) c = decode v ratio
+      using quotient_value dividend_value divisor_value literal_divisor nonzero
+      by (simp add: unsigned_quotient.def)
+    show ?thesis
+      using literal_remainder_sound[OF remaindered holds] quotient divided_value literal_divisor
+        unsigned_remainder_subtract[of (decode v dividend) c]
+      by simp
+  qed
+  show ?thesis
+    using model spelled
+    by (witness (?padding ++ more)) (simp only: append_assoc)
+qed
+
+/// An equality is realized by the equality wire of its sides' blocks, which
+/// spells the truth of the equation of their values.
+lemma blast_equal_realizes:
+  assumes run: blast_entry bounds earlier known (length prefix) (Equal t i j s) = Just result
+      and evaluated: evaluate_entry input values (Equal t i j s) = Just x
+      and inside: ∀block w. block ∈ Vector.to_list known ⇒ w ∈ block ⇒ w < length prefix
+      and decoded: ∀v. Partial.extends v (nth prefix) ⇒
+        List.map (decode v) (Vector.to_list known) = Vector.to_list values
+    shows ∃suffix. realizes (prefix ++ suffix) result ∧
+      ∀v. Partial.extends v (nth (prefix ++ suffix)) ⇒ decode v (wires result) = x
+proof -
+  let ?padding = replicate (s - length prefix) False
+  have low: length prefix ≤ s
+    using run
+    by (cases length prefix ≤? s) auto
+  obtain left right where got_left: Vector.get known i = Just left
+                      and got_right: Vector.get known j = Just right
+                      and compared: equal_wire bounds left right (Translation [] [] s 0) =
+                        Just result
+    using run low
+    by (auto simp: Maybe.bind_eq_just)
+  have left_inside: ∀w. w ∈ left ⇒ w < length (prefix ++ ?padding)
+    by (rule get_inside[OF got_left inside])
+  have right_inside: ∀w. w ∈ right ⇒ w < length (prefix ++ ?padding)
+    by (rule get_inside[OF got_right inside])
+  obtain more where model: realizes ((prefix ++ ?padding) ++ more) result
+    using equal_wire_realizes[OF compared padded_realizes[OF low] left_inside right_inside]
+    by blast
+  have spelled: decode v (wires result) = x
+      if assigned: Partial.extends v (nth ((prefix ++ ?padding) ++ more)) for v
+  proof -
+    have holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+      using model assigned
+      by (auto simp: realizes.def forces.def)
+    have earlier_assigned: Partial.extends v (nth prefix)
+      by (rule Partial.extends_nth_append[OF Partial.extends_nth_append[OF assigned]])
+    have related: ∀k. Vector.get values k = Maybe.map (decode v) (Vector.get known k)
+      using decoded earlier_assigned get_decode
+      by blast
+    show ?thesis
+      using equal_wire_sound[OF compared holds] evaluated related got_left got_right
+      by (auto simp: Maybe.bind_eq_just Maybe.map_eq_just)
+  qed
+  show ?thesis
+    using model spelled
+    by (witness (?padding ++ more)) (simp only: append_assoc)
+qed
+
+/// A refinement is realized by the circuit of the abstracted application
+/// over its arguments' blocks, which spells the abstracted value, and by the
+/// equation of the circuit's output with the abstracted block.
+lemma blast_refine_realizes:
+  assumes run: blast_entry bounds earlier known (length prefix) (Refine k s) = Just result
+      and evaluated: evaluate_entry input values (Refine k s) = Just x
+      and inside: ∀block w. block ∈ Vector.to_list known ⇒ w ∈ block ⇒ w < length prefix
+      and decoded: ∀v. Partial.extends v (nth prefix) ⇒
+        List.map (decode v) (Vector.to_list known) = Vector.to_list values
+      and applications: ∀k e f a x. Vector.get earlier k = Just e ⇒ application_of e = Just (f, a) ⇒
+        Vector.get values k = Just x ⇒ Maybe.bind (traverse (Vector.get values) a) (apply f) = Just x
+    shows ∃suffix. realizes (prefix ++ suffix) result ∧
+      ∀v. Partial.extends v (nth (prefix ++ suffix)) ⇒ decode v (wires result) = x
+proof -
+  let ?padding = replicate (s - length prefix) False
+  have low: length prefix ≤ s
+    using run
+    by (cases length prefix ≤? s) auto
+  have found: ∃t f a start. Vector.get earlier k = Just (Abstract t f a start)
+  proof (cases Vector.get earlier k)
+    case Nothing
+    then show ?thesis
+      using run low
+      by simp
+  next
+    case (Just e)
+    then show ?thesis
+      using run low
+      by (cases e) auto
+  qed
+  obtain t f a start where entry: Vector.get earlier k = Just (Abstract t f a start)
+    using found
+    by blast
+  obtain block operands refined where got: Vector.get known k = Just block
+                                  and read: traverse (Vector.get known) a = Just operands
+                                  and blasted: blast_operation bounds f operands
+                                    (Translation [] [] s 0) = Just refined
+                                  and exact: result = Translation (wires refined)
+                                    (Wire.Conjunction block (wires refined) (wires refined) #
+                                     pending refined) (next_wire refined) 0
+    using run low entry
+    by (auto simp: Maybe.bind_eq_just)
+  have value: Vector.get values k = Just x
+    using evaluated
+    by simp
+  have application: Maybe.bind (traverse (Vector.get values) a) (apply f) = Just x
+    using applications entry value
+    by auto
+  have operands_inside: ∀w. w ∈ concat operands ⇒ w < length (prefix ++ ?padding)
+    by (rule arguments_inside[OF read inside])
+  obtain more where model: realizes ((prefix ++ ?padding) ++ more) refined
+    using blast_operation_realizes[OF blasted padded_realizes[OF low] operands_inside]
+    by blast
+  have agreed: decode v block = x ∧ decode v (wires refined) = x
+      if assigned: Partial.extends v (nth ((prefix ++ ?padding) ++ more)) for v
+  proof -
+    have holds: ∀c. c ∈ pending refined ⇒ Wire.holds v c
+      using model assigned
+      by (auto simp: realizes.def forces.def)
+    have earlier_assigned: Partial.extends v (nth prefix)
+      by (rule Partial.extends_nth_append[OF Partial.extends_nth_append[OF assigned]])
+    have related: ∀i. Vector.get values i = Maybe.map (decode v) (Vector.get known i)
+      using decoded earlier_assigned get_decode
+      by blast
+    have applied: apply f (List.map (decode v) operands) = Just x
+      using application arguments_map[OF related, of a] read
+      by simp
+    have abstract_value: decode v block = x
+      using related got value
+      by auto
+    show ?thesis
+      using blast_operation_sound[OF blasted holds] applied abstract_value
+      by simp
+  qed
+  have idempotent: x AND x = x
+    by (rule bit_extensionality_bitvector) simp
+  have equation: Wire.holds v (Wire.Conjunction block (wires refined) (wires refined))
+      if assigned: Partial.extends v (nth ((prefix ++ ?padding) ++ more)) for v
+    using agreed[OF assigned] idempotent
+    by (simp add: Wire.holds.simps)
+  have realized: realizes ((prefix ++ ?padding) ++ more) result
+    using model equation
+    by (auto simp: realizes.def forces.def exact)
+  have spelled: decode v (wires result) = x
+      if assigned: Partial.extends v (nth ((prefix ++ ?padding) ++ more)) for v
+    using agreed[OF assigned] exact
+    by simp
+  show ?thesis
+    using realized spelled
+    by (witness (?padding ++ more)) (simp only: append_assoc)
+qed
+
+/// Every entry blasted from the earlier ones extends an assignment holding
+/// their blocks to one realizing the entry's translation, whose wires spell
+/// the entry's value, when the earlier blocks spell the earlier values, the
+/// earlier application entries have the values of their applications, the
+/// earlier literal entries have their literals, and an opaque entry's value
+/// has the entry's width.
+lemma blast_entry_realizes:
+  assumes run: blast_entry bounds earlier known (length prefix) next = Just result
+      and evaluated: evaluate_entry input values next = Just x
+      and width: ∀t w s. next = Input t w s ⇒ size (input t) = w
+      and inside: ∀block w. block ∈ Vector.to_list known ⇒ w ∈ block ⇒ w < length prefix
+      and decoded: ∀v. Partial.extends v (nth prefix) ⇒
+        List.map (decode v) (Vector.to_list known) = Vector.to_list values
+      and applications: ∀k e f a x. Vector.get earlier k = Just e ⇒ application_of e = Just (f, a) ⇒
+        Vector.get values k = Just x ⇒ Maybe.bind (traverse (Vector.get values) a) (apply f) = Just x
+      and literals: ∀k c x. entry_literal earlier k = Just c ⇒ Vector.get values k = Just x ⇒
+        x = c
+    shows ∃suffix. realizes (prefix ++ suffix) result ∧
+      ∀v. Partial.extends v (nth (prefix ++ suffix)) ⇒ decode v (wires result) = x
+proof (cases next)
+  case (Input t w s)
+  have blasted: blast_entry bounds earlier known (length prefix) (Input t w s) = Just result
+    using run Input
+    by simp
+  have sized: size x = w
+    using evaluated width Input
+    by simp
+  show ?thesis
+    by (rule blast_input_realizes[OF blasted sized])
+next
+  case (Apply t f a s)
+  have blasted: blast_entry bounds earlier known (length prefix) (Apply t f a s) = Just result
+    using run Apply
+    by simp
+  have value: evaluate_entry input values (Apply t f a s) = Just x
+    using evaluated Apply
+    by simp
+  show ?thesis
+  proof (cases shared_remainder earlier known f a)
+    case Nothing
+    show ?thesis
+      by (rule blast_apply_realizes[OF blasted Nothing value inside decoded literals])
+  next
+    case (Just shared)
+    obtain dividend ratio c where found: shared_remainder earlier known f a = Just (dividend, ratio, c)
+      using Just
+      by (cases shared) auto
+    show ?thesis
+      by (rule blast_shared_realises[OF blasted found value inside decoded applications literals])
+  qed
+next
+  case (Equal t i j s)
+  have blasted: blast_entry bounds earlier known (length prefix) (Equal t i j s) = Just result
+    using run Equal
+    by simp
+  have value: evaluate_entry input values (Equal t i j s) = Just x
+    using evaluated Equal
+    by simp
+  show ?thesis
+    by (rule blast_equal_realizes[OF blasted value inside decoded])
+next
+  case (Abstract t f a s)
+  have blasted: blast_entry bounds earlier known (length prefix) (Abstract t f a s) =
+      Just result
+    using run Abstract
+    by simp
+  have value: evaluate_entry input values (Abstract t f a s) = Just x
+    using evaluated Abstract
+    by simp
+  show ?thesis
+    by (rule blast_abstract_realizes[OF blasted value decoded])
+next
+  case (Refine k s)
+  have blasted: blast_entry bounds earlier known (length prefix) (Refine k s) = Just result
+    using run Refine
+    by simp
+  have value: evaluate_entry input values (Refine k s) = Just x
+    using evaluated Refine
+    by simp
+  show ?thesis
+    by (rule blast_refine_realizes[OF blasted value inside decoded applications])
+qed
+
+/// Realizing a telescope.
+section Telescopes
+
+/// A finite assignment realizes a partly blasted telescope, given the
+/// earlier entries and their values, when entries and values correspond one
+/// to one, the assignment reaches the frontier and forces every gate, it
+/// holds every block and every extension of it decodes each block to its
+/// entry's value, each application entry, abstracted or not, has the value
+/// of its application, and each literal entry has its literal.
+def realizes_blasted : list bool → Vector.vector entry → blasted → Vector.vector bitvector →
+    prop where
+  realizes_blasted prefix earlier state values =
+    VectorLaws.well_formed earlier ∧ VectorLaws.well_formed (blocks state) ∧
+    VectorLaws.well_formed values ∧ Vector.size earlier = Vector.size values ∧
+    length prefix = frontier state ∧ forces prefix (concat (gates state)) ∧
+    (∀block w. block ∈ Vector.to_list (blocks state) ⇒ w ∈ block ⇒ w < length prefix) ∧
+    (∀v. Partial.extends v (nth prefix) ⇒
+      List.map (decode v) (Vector.to_list (blocks state)) = Vector.to_list values) ∧
+    (∀k e f a x. Vector.get earlier k = Just e ⇒ application_of e = Just (f, a) ⇒
+      Vector.get values k = Just x ⇒ Maybe.bind (traverse (Vector.get values) a) (apply f) = Just x) ∧
+    ∀k c x. entry_literal earlier k = Just c ⇒ Vector.get values k = Just x ⇒ x = c
+
+/// Pushing an entry and its value keeps every application entry, abstracted
+/// or not, at the value of its application.
+lemma applications_push:
+  assumes formed_earlier: VectorLaws.well_formed earlier
+      and formed: VectorLaws.well_formed values
+      and sizes: Vector.size earlier = Vector.size values
+      and applications: ∀k e f a x. Vector.get earlier k = Just e ⇒ application_of e = Just (f, a) ⇒
+        Vector.get values k = Just x ⇒ Maybe.bind (traverse (Vector.get values) a) (apply f) = Just x
+      and evaluated: evaluate_entry input values next = Just y
+    shows ∀k e f a x. Vector.get (Vector.push earlier next) k = Just e ⇒
+      application_of e = Just (f, a) ⇒ Vector.get (Vector.push values y) k = Just x ⇒
+      Maybe.bind (traverse (Vector.get (Vector.push values y)) a) (apply f) = Just x
+proof -
+  have pushed: Maybe.bind (traverse (Vector.get (Vector.push values y)) a) (apply f) = Just x
+      if entry: Vector.get (Vector.push earlier next) k = Just e
+     and applied: application_of e = Just (f, a)
+     and value: Vector.get (Vector.push values y) k = Just x for k e f a x
+  proof -
+    have prior: Maybe.bind (traverse (Vector.get values) a) (apply f) = Just x
+    proof (cases k == Vector.size earlier)
+      case True
+      have at_values: (k == Vector.size values) = True
+        using True sizes
+        by simp
+      have newest: next = e
+        using entry VectorLaws.get_push[OF formed_earlier, of next k] True
+        by simp
+      have same: x = y
+        using value VectorLaws.get_push[OF formed, of y k] at_values
+        by simp
+      show ?thesis
+        using evaluated evaluate_application[OF applied, of input values] newest same
+        by simp
+    next
+      case False
+      have off_values: (k == Vector.size values) = False
+        using False sizes
+        by simp
+      have older: Vector.get earlier k = Just e
+        using entry VectorLaws.get_push[OF formed_earlier, of next k] False
+        by simp
+      have older_value: Vector.get values k = Just x
+        using value VectorLaws.get_push[OF formed, of y k] off_values
+        by simp
+      show ?thesis
+        using applications older applied older_value
+        by blast
+    qed
+    show ?thesis
+      by (rule apply_arguments_push[OF formed prior])
+  qed
+  then show ?thesis
+    by blast
+qed
+
+/// Pushing an entry and its value keeps every literal entry at its literal.
+lemma literals_push:
+  assumes formed_earlier: VectorLaws.well_formed earlier
+      and formed: VectorLaws.well_formed values
+      and sizes: Vector.size earlier = Vector.size values
+      and literals: ∀k c x. entry_literal earlier k = Just c ⇒ Vector.get values k = Just x ⇒
+        x = c
+      and evaluated: evaluate_entry input values next = Just y
+    shows ∀k c x. entry_literal (Vector.push earlier next) k = Just c ⇒
+      Vector.get (Vector.push values y) k = Just x ⇒ x = c
+proof -
+  have pushed: x = c
+      if literal: entry_literal (Vector.push earlier next) k = Just c
+     and value: Vector.get (Vector.push values y) k = Just x for k c x
+  proof (cases k == Vector.size earlier)
+    case True
+    have at_values: (k == Vector.size values) = True
+      using True sizes
+      by simp
+    have newest: literal_of next = Just c
+      using literal VectorLaws.get_push[OF formed_earlier, of next k] True
+      by (simp add: entry_literal.def)
+    have same: x = y
+      using value VectorLaws.get_push[OF formed, of y k] at_values
+      by simp
+    show ?thesis
+      using evaluate_literal[OF newest evaluated] same
+      by simp
+  next
+    case False
+    have off_values: (k == Vector.size values) = False
+      using False sizes
+      by simp
+    have older: entry_literal earlier k = Just c
+      using literal VectorLaws.get_push[OF formed_earlier, of next k] False
+      by (simp add: entry_literal.def)
+    have older_value: Vector.get values k = Just x
+      using value VectorLaws.get_push[OF formed, of y k] off_values
+      by simp
+    show ?thesis
+      using literals older older_value
+      by blast
+  qed
+  then show ?thesis
+    by blast
+qed
+
+/// Blasting one more entry extends an assignment realizing the telescope
+/// so far to one realizing it with the entry and its value.
+lemma realizes_blasted_push:
+  assumes model: realizes_blasted prefix earlier state values
+      and run: blast_entry bounds earlier (blocks state) (frontier state) next = Just result
+      and evaluated: evaluate_entry input values next = Just x
+      and width: ∀t w s. next = Input t w s ⇒ size (input t) = w
+    shows ∃suffix. realizes_blasted (prefix ++ suffix) (Vector.push earlier next)
+      (Blasted (Vector.push (blocks state) (wires result)) (reverse (pending result) # gates state)
+        ((entry_start next, next_wire result) # allocations state) (next_wire result))
+      (Vector.push values x)
+proof -
+  have formed_earlier: VectorLaws.well_formed earlier
+    using model
+    by (simp add: realizes_blasted.def)
+  have formed_blocks: VectorLaws.well_formed (blocks state)
+    using model
+    by (simp add: realizes_blasted.def)
+  have formed: VectorLaws.well_formed values
+    using model
+    by (simp add: realizes_blasted.def)
+  have sizes: Vector.size earlier = Vector.size values
+    using model
+    by (simp add: realizes_blasted.def)
+  have frontier: length prefix = frontier state
+    using model
+    by (simp add: realizes_blasted.def)
+  have forced: forces prefix (concat (gates state))
+    using model
+    by (simp add: realizes_blasted.def)
+  have inside: ∀block w. block ∈ Vector.to_list (blocks state) ⇒ w ∈ block ⇒ w < length prefix
+    using model
+    by (simp add: realizes_blasted.def)
+  have decoded: ∀v. Partial.extends v (nth prefix) ⇒
+      List.map (decode v) (Vector.to_list (blocks state)) = Vector.to_list values
+    using model
+    by (simp add: realizes_blasted.def)
+  have applications: ∀k e f a x. Vector.get earlier k = Just e ⇒ application_of e = Just (f, a) ⇒
+      Vector.get values k = Just x ⇒ Maybe.bind (traverse (Vector.get values) a) (apply f) = Just x
+    using model
+    by (simp add: realizes_blasted.def)
+  have literals: ∀k c x. entry_literal earlier k = Just c ⇒ Vector.get values k = Just x ⇒
+      x = c
+    using model
+    by (simp add: realizes_blasted.def)
+  have blasted: blast_entry bounds earlier (blocks state) (length prefix) next = Just result
+    using run frontier
+    by simp
+  obtain suffix where realized: realizes (prefix ++ suffix) result
+                  and spelled: ∀v. Partial.extends v (nth (prefix ++ suffix)) ⇒
+                    decode v (wires result) = x
+    using blast_entry_realizes[OF blasted evaluated width inside decoded applications literals]
+    by blast
+  have gates_forced: forces (prefix ++ suffix) (concat (reverse (pending result) # gates state))
+  proof -
+    have fresh: forces (prefix ++ suffix) (pending result)
+      using realized
+      by (simp only: realizes.def)
+    have prior: forces (prefix ++ suffix) (concat (gates state))
+      by (rule forces_append[OF forced])
+    have members: ∀c. c ∈ concat (reverse (pending result) # gates state) ⇒
+        c ∈ pending result ∨ c ∈ concat (gates state)
+      by (simp add: member_reverse)
+    show ?thesis
+      using fresh prior members
+      by (simp only: forces.def) blast
+  qed
+  have older_inside: w < length (prefix ++ suffix)
+      if listed: block ∈ Vector.to_list (blocks state)
+     and member: w ∈ block for block w
+  proof -
+    have below: w < length prefix
+      using inside listed member
+      by blast
+    show ?thesis
+      using below
+      by (simp add: length_append; omega)
+  qed
+  have newest_inside: ∀w. w ∈ wires result ⇒ w < length (prefix ++ suffix)
+    using realized
+    by (simp only: realizes.def)
+  have blocks_inside: ∀block w.
+      block ∈ Vector.to_list (Vector.push (blocks state) (wires result)) ⇒ w ∈ block ⇒
+      w < length (prefix ++ suffix)
+    using older_inside newest_inside VectorLaws.to_list_push[OF formed_blocks, of (wires result)]
+    by auto
+  have blocks_decoded: ∀v. Partial.extends v (nth (prefix ++ suffix)) ⇒
+      List.map (decode v) (Vector.to_list (Vector.push (blocks state) (wires result))) =
+      Vector.to_list (Vector.push values x)
+    using decoded spelled Partial.extends_nth_append VectorLaws.to_list_push[OF formed_blocks]
+      VectorLaws.to_list_push[OF formed]
+    by auto
+  have pushed: ∀k e f a y. Vector.get (Vector.push earlier next) k = Just e ⇒
+      application_of e = Just (f, a) ⇒ Vector.get (Vector.push values x) k = Just y ⇒
+      Maybe.bind (traverse (Vector.get (Vector.push values x)) a) (apply f) = Just y
+    by (rule applications_push[OF formed_earlier formed sizes applications evaluated])
+  have literals_pushed: ∀k c y. entry_literal (Vector.push earlier next) k = Just c ⇒
+      Vector.get (Vector.push values x) k = Just y ⇒ y = c
+    by (rule literals_push[OF formed_earlier formed sizes literals evaluated])
+  show ?thesis
+    using realized gates_forced blocks_inside blocks_decoded pushed literals_pushed sizes
+      VectorLaws.well_formed_push[OF formed_earlier] VectorLaws.well_formed_push[OF formed_blocks]
+      VectorLaws.well_formed_push[OF formed]
+    by (witness suffix) (auto simp: realizes_blasted.def realizes.def)
+qed
+
+/// The empty assignment realizes the telescope before its first entry.
+lemma realizes_blasted_empty:
+  shows realizes_blasted [] Vector.empty (Blasted Vector.empty [] [] 0) Vector.empty
+proof -
+  have sized: Vector.size (Vector.empty : Vector.vector entry) = Zero
+    by (simp add: Vector.empty.def)
+  have sizes: Vector.size (Vector.empty : Vector.vector entry) =
+      Vector.size (Vector.empty : Vector.vector bitvector)
+    by (simp add: Vector.empty.def)
+  have unread: ∀k. Vector.get (Vector.empty : Vector.vector entry) k = Nothing
+    using VectorLaws.get_none_iff[OF VectorLaws.well_formed_empty] sized
+    by simp
+  show ?thesis
+    using unread sizes
+    by (simp add: realizes_blasted.def entry_literal.def)
+qed
+
+/// Blasting the remaining entries of a telescope extends an assignment
+/// realizing the telescope so far to one realizing all of it.
+lemma blast_entries_realizes:
+  assumes run: blast_entries bounds earlier state rest = Just final
+      and evaluated: evaluate_entries input values rest = Just final_values
+      and widths: ∀t w s. Input t w s ∈ rest ⇒ size (input t) = w
+      and model: realizes_blasted prefix earlier state values
+    shows ∃suffix later. realizes_blasted (prefix ++ suffix) later final final_values
+using run evaluated widths model
+proof (induct rest arbitrary: earlier state values prefix)
+  case (Nil older current known assigned)
+  have unchanged: realizes_blasted (assigned ++ []) older final final_values
+    using Nil.prems(1) Nil.prems(2) Nil.prems(4)
+    by simp
+  show ?case
+    using unchanged
+    by blast
+next
+  case (Cons newest others older current known assigned)
+  obtain result where step: blast_entry bounds older (blocks current) (frontier current) newest =
+                        Just result
+                  and remaining: blast_entries bounds (Vector.push older newest)
+                    (Blasted (Vector.push (blocks current) (wires result))
+                      (reverse (pending result) # gates current)
+                      ((entry_start newest, next_wire result) # allocations current)
+                      (next_wire result)) others = Just final
+    using Cons.prems(1)
+    by (auto simp: Maybe.bind_eq_just)
+  obtain x where value: evaluate_entry input known newest = Just x
+             and later_values: evaluate_entries input (Vector.push known x) others =
+               Just final_values
+    using Cons.prems(2)
+    by (auto simp: Maybe.bind_eq_just)
+  have width: ∀t w s. newest = Input t w s ⇒ size (input t) = w
+    using Cons.prems(3)
+    by auto
+  have later_widths: ∀t w s. Input t w s ∈ others ⇒ size (input t) = w
+    using Cons.prems(3)
+    by auto
+  obtain more where pushed: realizes_blasted (assigned ++ more) (Vector.push older newest)
+                              (Blasted (Vector.push (blocks current) (wires result))
+                                (reverse (pending result) # gates current)
+                                ((entry_start newest, next_wire result) # allocations current)
+                                (next_wire result)) (Vector.push known x)
+    using realizes_blasted_push[OF Cons.prems(4) step value width]
+    by blast
+  obtain suffix later where completed: realizes_blasted ((assigned ++ more) ++ suffix) later final
+                                         final_values
+    using Cons.IH[OF remaining later_values later_widths pushed]
+    by blast
+  have reassociated: realizes_blasted (assigned ++ more ++ suffix) later final final_values
+    using completed
+    by (simp only: append_assoc)
+  show ?case
+    using reassociated
+    by blast
+qed
+
+/// Bit-blasting is sound: when the value of every opaque term has the width
+/// of its entry, some assignment of the wires satisfies every gate of the
+/// blasted telescope and decodes the block of each entry to the entry's
+/// value. The assignment is the canonical one, built entry by entry from the
+/// values; as a conservative extension it needs no choice.
+theorem blast_realizes:
+  assumes blasted: blast bounds telescope = Just result
+      and evaluated: evaluate input telescope = Just values
+      and widths: ∀t w s. Input t w s ∈ telescope ⇒ size (input t) = w
+    shows ∃v. (∀c. c ∈ concat (gates result) ⇒ Wire.holds v c) ∧
+      List.map (decode v) (Vector.to_list (blocks result)) = values
+proof -
+  obtain final where run: blast_entries bounds Vector.empty (Blasted Vector.empty [] [] 0)
+                           telescope = Just final
+                 and exact: result = Blasted (blocks final) (reverse (gates final))
+                   (reverse (allocations final)) (frontier final)
+    using blasted
+    by (auto simp: blast.def Maybe.map_eq_just)
+  obtain final_values where run_values: evaluate_entries input Vector.empty telescope =
+                              Just final_values
+                        and listed: values = Vector.to_list final_values
+    using evaluated
+    by (auto simp: evaluate.def Maybe.map_eq_just)
+  obtain prefix later where model: realizes_blasted ([] ++ prefix) later final final_values
+    using blast_entries_realizes[OF run run_values widths realizes_blasted_empty]
+    by blast
+  let ?v = Partial.complete False (nth prefix)
+  have forced: forces prefix (concat (gates final))
+    using model
+    by (simp add: realizes_blasted.def)
+  have decoded: List.map (decode ?v) (Vector.to_list (blocks final)) =
+      Vector.to_list final_values
+    using model Partial.extends_complete[of False (nth prefix)]
+    by (simp add: realizes_blasted.def)
+  have holds: ∀c. c ∈ concat (gates result) ⇒ Wire.holds ?v c
+    using forces_complete[OF forced] exact
+    by (simp add: member_concat member_reverse)
+  show ?thesis
+    using holds decoded exact listed
+    by (witness (Partial.complete False (nth prefix))) simp
+qed
+
+/// The compatibility of the gates, and the clauses of the leaves.
+section Clauses
+
+/// A fresh block has no gates.
+lemma fresh_block_pending:
+  assumes run: fresh_block bounds s w = Just result
+    shows pending result = []
+using run
+by (cases s + w ≤? wire_limit bounds) (auto simp: fresh_block.def)
+
+/// The gates of every blasted entry are compatible: the refinement's
+/// equation joins blocks of one width, which the blaster checks.
+lemma blast_entry_compatible:
+  assumes run: blast_entry bounds earlier known low next = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof (cases next)
+  case (Input t w s)
+  have fresh: fresh_block bounds s w = Just result
+    using run Input
+    by (cases low ≤? s) auto
+  show ?thesis
+    using fresh_block_pending[OF fresh]
+    by simp
+next
+  case (Apply t f a s)
+  have empty: ∀c. c ∈ pending (Translation [] [] s 0) ⇒ Wire.compatible c = True
+    by simp
+  show ?thesis
+  proof (cases shared_remainder earlier known f a)
+    case Nothing
+    obtain operands where blasted: blast_known bounds f operands
+                            (List.map (entry_literal earlier) a) (Translation [] [] s 0) =
+                            Just result
+      using run Apply Nothing
+      by (cases low ≤? s) (auto simp: Maybe.bind_eq_just)
+    show ?thesis
+      by (rule blast_known_compatible[OF empty blasted])
+  next
+    case (Just shared)
+    obtain dividend ratio c where remaindered: literal_remainder bounds dividend ratio
+                                    (bits (size c) (value c)) (Translation [] [] s 0) = Just result
+      using run Apply Just
+      by (cases shared; cases low ≤? s) auto
+    show ?thesis
+      by (rule literal_remainder_compatible[OF empty remaindered])
+  qed
+next
+  case (Equal t i j s)
+  obtain left right where compared: equal_wire bounds left right (Translation [] [] s 0) =
+                            Just result
+    using run Equal
+    by (cases low ≤? s) (auto simp: Maybe.bind_eq_just)
+  have empty: ∀c. c ∈ pending (Translation [] [] s 0) ⇒ Wire.compatible c = True
+    by simp
+  show ?thesis
+    by (rule equal_wire_compatible[OF empty compared])
+next
+  case (Abstract t f a s)
+  obtain w where fresh: fresh_block bounds s w = Just result
+    using run Abstract
+    by (cases low ≤? s) (auto simp: Maybe.bind_eq_just)
+  show ?thesis
+    using fresh_block_pending[OF fresh]
+    by simp
+next
+  case (Refine k s)
+  have found: ∃t f a start. Vector.get earlier k = Just (Abstract t f a start)
+  proof (cases Vector.get earlier k)
+    case Nothing
+    then show ?thesis
+      using run Refine
+      by (cases low ≤? s) auto
+  next
+    case (Just e)
+    then show ?thesis
+      using run Refine
+      by (cases low ≤? s; cases e) auto
+  qed
+  obtain t f a start where entry: Vector.get earlier k = Just (Abstract t f a start)
+    using found
+    by blast
+  obtain block operands refined where blasted: blast_operation bounds f operands
+                                        (Translation [] [] s 0) = Just refined
+                                  and widths: length block = length (wires refined)
+                                  and exact: result = Translation (wires refined)
+                                    (Wire.Conjunction block (wires refined) (wires refined) #
+                                     pending refined) (next_wire refined) 0
+    using run Refine entry
+    by (cases low ≤? s) (auto simp: Maybe.bind_eq_just)
+  have empty: ∀c. c ∈ pending (Translation [] [] s 0) ⇒ Wire.compatible c = True
+    by simp
+  have refined_compatible: ∀c. c ∈ pending refined ⇒ Wire.compatible c = True
+    by (rule blast_operation_compatible[OF empty blasted])
+  show ?thesis
+    using refined_compatible widths exact
+    by (auto simp: Wire.compatible.simps)
+qed
+
+/// Blasting the remaining entries of a telescope keeps its gates compatible.
+lemma blast_entries_compatible:
+  assumes prior: ∀c. c ∈ concat (gates state) ⇒ Wire.compatible c = True
+      and run: blast_entries bounds earlier state rest = Just final
+    shows ∀c. c ∈ concat (gates final) ⇒ Wire.compatible c = True
+using prior run
+proof (induct rest arbitrary: earlier state)
+  case (Nil older current)
+  then show ?case
+    by auto
+next
+  case (Cons newest others older current)
+  obtain result where step: blast_entry bounds older (blocks current) (frontier current) newest =
+                        Just result
+                  and remaining: blast_entries bounds (Vector.push older newest)
+                    (Blasted (Vector.push (blocks current) (wires result))
+                      (reverse (pending result) # gates current)
+                      ((entry_start newest, next_wire result) # allocations current)
+                      (next_wire result)) others = Just final
+    using Cons.prems(2)
+    by (auto simp: Maybe.bind_eq_just)
+  have fresh: ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+    by (rule blast_entry_compatible[OF step])
+  have pushed: ∀c. c ∈ concat (gates (Blasted (Vector.push (blocks current) (wires result))
+      (reverse (pending result) # gates current)
+      ((entry_start newest, next_wire result) # allocations current) (next_wire result))) ⇒
+      Wire.compatible c = True
+    using fresh Cons.prems(1)
+    by (auto simp: member_reverse)
+  show ?case
+    by (rule Cons.IH[OF pushed remaining Cons.prems(3)])
+qed
+
+/// Every gate of a blasted telescope is compatible, so its clauses state
+/// exactly its equations.
+theorem blast_compatible:
+  assumes run: blast bounds telescope = Just result
+    shows ∀c. c ∈ concat (gates result) ⇒ Wire.compatible c = True
+proof -
+  obtain final where blasted: blast_entries bounds Vector.empty (Blasted Vector.empty [] [] 0)
+                                telescope = Just final
+                 and exact: result = Blasted (blocks final) (reverse (gates final))
+                   (reverse (allocations final)) (frontier final)
+    using run
+    by (auto simp: blast.def Maybe.map_eq_just)
+  have empty: ∀c. c ∈ concat (gates (Blasted Vector.empty [] [] 0)) ⇒ Wire.compatible c = True
+    by simp
+  show ?thesis
+    using blast_entries_compatible[OF empty blasted] exact
+    by (simp add: member_concat member_reverse)
+qed
+
+/// Bit-blasting is sound clause by clause: the assignment of
+/// [`blast_realizes`] satisfies the clause of every
+/// [gate leaf][`gate_clauses`], each gate being compatible
+/// ([`blast_compatible`]).
+corollary blast_clauses_realize:
+  assumes blasted: blast bounds telescope = Just result
+      and evaluated: evaluate input telescope = Just values
+      and widths: ∀t w s. Input t w s ∈ telescope ⇒ size (input t) = w
+    shows ∃v. (∀k clause. Vector.get (gate_clauses result) k = Just clause ⇒
+        CNF.evaluate_clause v clause = True) ∧
+      List.map (decode v) (Vector.to_list (blocks result)) = values
+proof -
+  obtain v where holds: ∀c. c ∈ concat (gates result) ⇒ Wire.holds v c
+             and decoded: List.map (decode v) (Vector.to_list (blocks result)) = values
+    using blast_realizes[OF blasted evaluated widths]
+    by blast
+  have compatible: allb Wire.compatible (concat (gates result)) = True
+    using blast_compatible[OF blasted]
+    by (simp add: true_iff List.list.every_member)
+  have encoded: CNF.evaluate v (Wire.encode (concat (gates result))) = True
+    using Wire.encode_correct[OF compatible, where v = v] holds
+    by (simp add: List.list.every_member)
+  have satisfied: CNF.evaluate_clause v clause = True
+      if read: Vector.get (gate_clauses result) k = Just clause for k clause
+  proof -
+    have present: nth (Wire.encode (concat (gates result))) k = Just clause
+      using read
+      by (simp add: gate_clauses.def)
+    have listed: clause ∈ Wire.encode (concat (gates result))
+      using nth_member_bound[OF present]
+      by blast
+    show ?thesis
+      using CNF.lift_evaluate[of v (Wire.encode (concat (gates result)))] encoded listed
+      by (auto simp: List.list.every_member true_iff)
+  qed
+  show ?thesis
+    using satisfied decoded
+    by blast
+qed

@@ -1,0 +1,730 @@
+/// AES polynomial-byte multiplication as a fetched leaf routine on the Sail-generated
+/// specification.
+///
+/// X0 and X1 carry zero-extended bytes, and the routine, 99 instructions in Arm assembly syntax
+/// followed by `RET X30`, leaves in X0 their product ([`theory@Cryptography.AES.Byte`]).
+/// Two setup instructions copy the multiplier to X10 and clear the accumulator X9. Eight unrolled
+/// rounds ([`multiply_round`]) each select the multiplicand when the lowest digit of X10 is set
+/// (MOVZ, AND, MUL and EOR), double the multiplicand in X0 by the instructions of
+/// [`theory@Cryptography.AES.Implementation.Fetched.Xtime`] and halve X10. A final MOV moves the
+/// accumulator to X0.
+///
+/// [`multiply_state`] names the registers the routine uses beside the link register X30.
+/// A round is one chain of contracts of the generated executions ([`multiply_round_chain`]), the
+/// rounds follow by induction on their number with the values after `count` rounds given by
+/// [`multiply_left`], [`multiply_right`] and [`multiply_total`] ([`multiply_rounds_chain`]), and
+/// [`multiply_total_steps`] relates the accumulated value to the specified
+/// `multiply_steps`. [`multiply_chain_result`] is the chain of the whole listing: from the two
+/// bytes in X0 and X1 and any other values it leaves the zero-extended product in X0 and X9, the
+/// registers X1 to X3 and X10 holding unspecified values ([`multiply_result`]), and the link
+/// register untouched. For a dispatcher that dispatches the instructions and returns through the
+/// link register ([`ResourceHeap.returns_through`]), [`multiply_fetched_leaf`] is the run of the
+/// placed leaf routine, 99 steps and its return, and [`multiply_fetched_call`] the run of a call
+/// of it.
+theory Cryptography.AES.Implementation.Fetched.Multiply where
+
+open import Algebra.Numeral
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Computability.Imperative.Basic as Expression
+import Cryptography.AES.Byte as AESByte
+open import Cryptography.AES.Implementation.Decoded.Xtime
+open import Cryptography.AES.Implementation.Fetched.Fields
+open import Cryptography.AES.Implementation.Fetched.Xtime
+open import Cryptography.AES.Implementation.Registers.Extension
+open import Cryptography.AES.Implementation.Registers.Xtime
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Nat.Equality
+open import Data.Word.Automation
+open import Data.Word.Bitwise
+open import Data.Word.Bytes
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Shift
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.Assembly.Instruction
+open import Language.AArch64.Assembly.Logical.Sail
+open import Language.AArch64.Assembly.MoveWide.Sail
+open import Language.AArch64.Assembly.Multiply.Sail
+open import Language.AArch64.Assembly.Register.Encoding
+open import Language.AArch64.Assembly.Register.Operands
+open import Language.AArch64.Assembly.Shift.Operand
+open import Language.AArch64.Assembly.Syntax.Instruction
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Fetch.Call
+open import Language.AArch64.ProgramLogic.Fetch.Execute
+open import Language.AArch64.ProgramLogic.Fetch.Leaf
+open import Language.AArch64.ProgramLogic.Fetch.Program
+open import Language.AArch64.ProgramLogic.Fetch.Return
+open import Language.AArch64.ProgramLogic.Instructions.Logical.ShiftedRegister
+open import Language.AArch64.ProgramLogic.Instructions.MoveWide.Basic
+open import Language.AArch64.ProgramLogic.Instructions.Multiply.Basic
+open import Language.AArch64.ProgramLogic.Instructions.Routine
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.ProgramLogic.Symbolic
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Core
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The registers X9 and X10 encode as the numbers 9 and 10.
+lemma multiply_operand_fields:
+  shows encode_zr (GPR (register_of 9)) = (9 : word 5) ∧
+    encode_zr (GPR (register_of 10)) = (10 : word 5)
+by (repeat split; rule unsigned_injective;
+  simp only: unsigned_encode_zr zr_number.simps register_of.spec unsigned_zero unsigned_one
+    unsigned_numeral dimension_double dimension_double_successor dimension_unit;
+  repeat evaluate; omega)
+
+context includes InstructionSyntax where
+
+  /// The digit selection of a round: X2 receives the multiplicand in X0 when the lowest digit of
+  /// the multiplier in X10 is set and zero otherwise, by a multiplication with a digit that is
+  /// zero or one, and X9 accumulates it.
+  def multiply_digit : list instruction where
+    multiply_digit =
+      [MOVZ X3, #1;
+       AND X2, X10, X3;
+       MUL X2, X0, X2;
+       EOR X9, X9, X2]
+
+  /// The multiplier is halved, so that its next digit is the lowest.
+  def multiply_halving : list instruction where
+    multiply_halving = [ORR X10, XZR, X10, LSR #1]
+
+  /// A round: the digit selection, the doubling of the multiplicand, and the halving.
+  def multiply_round : list instruction where
+    multiply_round = multiply_digit ++ xtime_listing ++ multiply_halving
+
+  /// The setup: the multiplier is copied to X10 and the accumulator cleared.
+  def multiply_initial : list instruction where
+    multiply_initial = [MOV X10, X1; MOVZ X9, #0]
+
+  /// The accumulator is moved to X0, the result register.
+  def multiply_finishing : list instruction where
+    multiply_finishing = [MOV X0, X9]
+
+  /// The load of the digit one executes as the generated MOVZ decoder on its own fields.
+  lemma multiply_one_execution:
+    shows sail_execute (MOVZ X3, #1) = decode_movz 3 1 0 0b10 1
+  by (simp only: sail_execute_move_wide_x wide_sail_run.simps wide_sail_of_x.def
+    wide_sail_decoder.simps operand_fields multiply_operand_fields other_fields)
+
+  /// The digit selection executes as the generated AND decoder on its own fields.
+  lemma multiply_digit_execution:
+    shows sail_execute (AND X2, X10, X3) = decode_and_shifted_register 2 10 0 3 0 0 0b00 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields multiply_operand_fields logical_fields)
+
+  /// The multiplication by the digit executes as the generated multiply-add decoder, its addend
+  /// the zero register.
+  lemma multiply_product_execution:
+    shows sail_execute (MUL X2, X0, X2) = decode_madd 2 0 31 0 2 1
+  by (simp only: sail_execute_multiply_x multiply_sail_run.simps multiply_sail_of_x.def
+    multiply_sail_decoder.simps operand_fields multiply_operand_fields other_fields)
+
+  /// The accumulation executes as the generated EOR decoder on its own fields.
+  lemma multiply_accumulate_execution:
+    shows sail_execute (EOR X9, X9, X2) = decode_eor_shifted_register 9 9 0 2 0 0 0b10 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields multiply_operand_fields logical_fields)
+
+  /// The halving executes as the generated ORR decoder with the zero register first.
+  lemma multiply_halve_execution:
+    shows sail_execute (ORR X10, XZR, X10, LSR #1) =
+      decode_orr_shifted_register 10 31 1 10 0 0b01 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields multiply_operand_fields logical_fields)
+
+  /// The copy of the multiplier executes as the generated ORR decoder with the zero register
+  /// first.
+  lemma multiply_copy_execution:
+    shows sail_execute (MOV X10, X1) = decode_orr_shifted_register 10 31 0 1 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields multiply_operand_fields logical_fields)
+
+  /// The clearing of the accumulator executes as the generated MOVZ decoder on its own fields.
+  lemma multiply_clear_execution:
+    shows sail_execute (MOVZ X9, #0) = decode_movz 9 0 0 0b10 1
+  by (simp only: sail_execute_move_wide_x wide_sail_run.simps wide_sail_of_x.def
+    wide_sail_decoder.simps operand_fields multiply_operand_fields other_fields)
+
+  /// The move of the accumulator to X0 executes as the generated ORR decoder with the zero
+  /// register first.
+  lemma multiply_move_result_execution:
+    shows sail_execute (MOV X0, X9) = decode_orr_shifted_register 0 31 0 9 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields multiply_operand_fields logical_fields)
+end
+
+/// The rounds, unrolled: no conditional control flow depends on a digit.
+fun multiply_rounds : ℕ → list instruction where
+  multiply_rounds Zero = [] |
+  multiply_rounds (Suc count) = multiply_round ++ multiply_rounds count
+
+/// The routine before its return: the setup, eight rounds and the move of the result.
+def multiply_listing : list instruction where
+  multiply_listing = multiply_initial ++ multiply_rounds 8 ++ multiply_finishing
+
+/// The listing has ninety-nine instructions: two of setup, twelve in each of eight rounds, and
+/// one of result.
+lemma multiply_listing_length:
+  shows length multiply_listing = 99
+by (simp add: multiply_listing.def multiply_initial.def multiply_round.def multiply_digit.def
+  xtime_listing.def multiply_halving.def multiply_finishing.def multiply_rounds.simps)
+
+/// A logical shift right by one is the shifted-register operand of shift kind one and amount one.
+lemma shift_right_one_operand:
+  fixes value : word 64
+  shows shifted_register 1 1 value = value >> 1
+by (simp add: shifted_register.def shift_operand.simps decode_shift.def
+  Types.shift_type.case.simps)
+
+/// The registers X9 and X10 are general registers, not the zero register.
+lemma multiply_registers_general:
+  shows (9 : word 5) ≠ 31 ∧ (10 : word 5) ≠ 31
+proof -
+  have separated: x ≠ y if below: x < y for x y : word 5
+    using below
+    by auto
+  show ?thesis
+    by (repeat split; rule separated; word)
+qed
+
+/// The multiplicand after `count` rounds: doubled that many times.
+fun multiply_left : ℕ → word 64 → word 64 where
+  multiply_left Zero a = a |
+  multiply_left (Suc count) a = multiply_left count (xtime_register a)
+
+/// The multiplier after `count` rounds: halved that many times.
+fun multiply_right : ℕ → word 64 → word 64 where
+  multiply_right Zero digits = digits |
+  multiply_right (Suc count) digits = multiply_right count (digits >> 1)
+
+/// The accumulator after `count` rounds, from the multiplicand, the multiplier and the incoming
+/// accumulator: each round adds the multiplicand when the lowest digit of the multiplier is set.
+fun multiply_total : ℕ → word 64 → word 64 → word 64 → word 64 where
+  multiply_total Zero a digits acc = acc |
+  multiply_total (Suc count) a digits acc =
+    multiply_total count (xtime_register a) (digits >> 1) (acc XOR (a ⋅ (digits AND 1)))
+
+/// After any number of rounds the accumulator is the incoming one with the specified
+/// `multiply_steps` of the zero-extended bytes added.
+lemma multiply_total_steps:
+  fixes left right : byte
+    and acc : word 64
+  shows multiply_total count (resize left) (resize right) acc =
+    acc XOR resize (AESByte.multiply_steps count left right)
+proof (induct count arbitrary: left right acc)
+  case Zero
+  have zero: (resize (0 : byte) : word 64) = 0
+    by (rule unsigned_injective; simp only: unsigned_resize unsigned_zero;
+      simp only: zero_mod)
+  show ?case
+    by (simp only: multiply_total.simps AESByte.multiply_steps.simps zero xor_zero)
+next
+  case (Suc remaining)
+  show ?case
+    by (simp only: multiply_total.simps AESByte.multiply_steps.simps xtime_register_byte
+      byte_shift_right_extend byte_contribution_extend Suc.IH resize_xor xor_assoc)
+qed
+
+/// The shifted copy of the multiplicand that the last round leaves in X1: the multiplicand
+/// doubled seven times, shifted left by one.
+def multiply_first : byte → word 64 where
+  multiply_first left = multiply_left 7 (resize left) << 1
+
+/// The reduction term that the last round leaves in X2.
+def multiply_second : byte → word 64 where
+  multiply_second left = (multiply_left 7 (resize left) >> 7) ⋅ 27
+
+/// The multiplier after eight halvings, which the routine leaves in X10.
+def multiply_later : byte → word 64 where
+  multiply_later right = multiply_right 8 (resize right)
+
+/// Eight is the successor of seven, the number of rounds before the last.
+lemma multiply_rounds_eight:
+  shows (8 : ℕ) = Suc 7
+by simp
+
+context ResourceHeap where
+  include Notation
+
+  /// The link register holds a return target, X0 the multiplicand, X1 to X3 scratch values, X9
+  /// the accumulator and X10 the multiplier.
+  def multiply_state : π → π → word 64 → word 64 → word 64 → word 64 → word 64 → word 64 →
+      word 64 → set (machine_resource π) where
+    multiply_state full q target a b c d acc digits =
+      xtime_state full q target a b c d ⋆ X 9 ↦[full] acc ⋆ X 10 ↦[full] digits
+
+  /// The digit selection leaves the multiplicand in X0 times the lowest digit of X10 in X2, adds
+  /// it to the accumulator, and leaves the digit one in X3.
+  lemma multiply_digit_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target a b c d acc digits : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full multiply_digit
+        (multiply_state full q target a b c d acc digits)
+        (multiply_state full q target a b (a ⋅ (digits AND 1)) 1
+          (acc XOR (a ⋅ (digits AND 1))) digits)
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      by (rule answers_enabled[OF answers])
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      by (rule answers_valid[OF answers])
+    have zero: (0 : word 5) ≠ 31 and one: (1 : word 5) ≠ 31
+      and two: (2 : word 5) ≠ 31 and three: (3 : word 5) ≠ 31
+      using low_registers_general
+      by blast
+    have nine: (9 : word 5) ≠ 31 and ten: (10 : word 5) ≠ 31
+      using multiply_registers_general
+      by blast
+    have one_literal: (resize (1 : word 16) : word 64) = 1
+      by (rule unsigned_injective; simp only: unsigned_resize unsigned_numeral unsigned_one
+        dimension_double dimension_unit; omega)
+    have loaded: multiply_state full q target a b c d acc digits ⊢
+        𝒲𝒫[H, machine_interp full] sequential (decode_movz 3 1 0 2 1)
+        {λ_. multiply_state full q target a b c 1 acc digits}
+      using enabled valid answers exclusive zero one two three nine ten
+      by (simp only: multiply_state.def xtime_state.def;
+        backchain intro: symbolic wp_decode_movz_x;
+        simp only: movz_low_value one_literal Logic.separating_left_unit;
+        rule subset_refl)
+    have selected: multiply_state full q target a b c 1 acc digits ⊢
+        𝒲𝒫[H, machine_interp full]
+          sequential (decode_and_shifted_register 2 10 0 3 0 0 0 1)
+        {λ_. multiply_state full q target a b (digits AND 1) 1 acc digits}
+      using enabled valid answers exclusive zero one two three nine ten
+      by (simp only: multiply_state.def xtime_state.def;
+        backchain intro: symbolic wp_decode_and_shifted_register_x;
+        simp only: shifted_register_zero)
+    have multiplied: multiply_state full q target a b (digits AND 1) 1 acc digits ⊢
+        𝒲𝒫[H, machine_interp full] sequential (decode_madd 2 0 31 0 2 1)
+        {λ_. multiply_state full q target a b (a ⋅ (digits AND 1)) 1 acc digits}
+      using enabled valid answers exclusive zero one two three nine ten
+      by (simp only: multiply_state.def xtime_state.def;
+        backchain intro: symbolic wp_decode_mul_x)
+    have accumulated: multiply_state full q target a b (a ⋅ (digits AND 1)) 1 acc digits ⊢
+        𝒲𝒫[H, machine_interp full]
+          sequential (decode_eor_shifted_register 9 9 0 2 0 0 2 1)
+        {λ_. multiply_state full q target a b (a ⋅ (digits AND 1)) 1
+              (acc XOR (a ⋅ (digits AND 1))) digits}
+      using enabled valid answers exclusive zero one two three nine ten
+      by (simp only: multiply_state.def xtime_state.def;
+        backchain intro: symbolic wp_decode_eor_shifted_register_x;
+        simp only: shifted_register_zero)
+    show ?thesis
+      by (simp only: multiply_digit.def instruction_chain.simps multiply_one_execution
+        multiply_digit_execution multiply_product_execution multiply_accumulate_execution;
+        backchain intro: loaded selected multiplied accumulated subset_refl)
+  qed
+
+  /// One round doubles the multiplicand, halves the multiplier and adds the multiplicand to the
+  /// accumulator when the lowest digit of the multiplier is set; the doubling is the chain of
+  /// [`xtime_chain`] beside X9 and X10.
+  lemma multiply_round_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target a b c d acc digits : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full multiply_round
+        (multiply_state full q target a b c d acc digits)
+        (multiply_state full q target (xtime_register a) (a << 1) ((a >> 7) ⋅ 27) 255
+          (acc XOR (a ⋅ (digits AND 1))) (digits >> 1))
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      by (rule answers_enabled[OF answers])
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      by (rule answers_valid[OF answers])
+    have zero: (0 : word 5) ≠ 31 and one: (1 : word 5) ≠ 31
+      and two: (2 : word 5) ≠ 31 and three: (3 : word 5) ≠ 31
+      using low_registers_general
+      by blast
+    have nine: (9 : word 5) ≠ 31 and ten: (10 : word 5) ≠ 31
+      using multiply_registers_general
+      by blast
+    have digit: instruction_chain H full multiply_digit
+        (multiply_state full q target a b c d acc digits)
+        (multiply_state full q target a b (a ⋅ (digits AND 1)) 1
+          (acc XOR (a ⋅ (digits AND 1))) digits)
+      by (rule multiply_digit_chain[OF answers exclusive])
+    have doubled: instruction_chain H full xtime_listing
+        (multiply_state full q target a b (a ⋅ (digits AND 1)) 1
+          (acc XOR (a ⋅ (digits AND 1))) digits)
+        (multiply_state full q target (xtime_register a) (a << 1) ((a >> 7) ⋅ 27) 255
+          (acc XOR (a ⋅ (digits AND 1))) digits)
+      using instruction_chain_frame[OF xtime_chain[OF answers exclusive]]
+      by (simp only: multiply_state.def)
+    have halved: multiply_state full q target (xtime_register a) (a << 1) ((a >> 7) ⋅ 27) 255
+          (acc XOR (a ⋅ (digits AND 1))) digits ⊢
+        𝒲𝒫[H, machine_interp full]
+          sequential (decode_orr_shifted_register 10 31 1 10 0 1 1 1)
+        {λ_. multiply_state full q target (xtime_register a) (a << 1) ((a >> 7) ⋅ 27) 255
+              (acc XOR (a ⋅ (digits AND 1))) (digits >> 1)}
+      using enabled valid answers exclusive zero one two three nine ten
+      by (simp only: multiply_state.def xtime_state.def;
+        backchain intro: symbolic wp_decode_orr_shifted_move_x;
+        simp only: shifted_register_zero shift_right_one_operand)
+    have halving: instruction_chain H full multiply_halving
+        (multiply_state full q target (xtime_register a) (a << 1) ((a >> 7) ⋅ 27) 255
+          (acc XOR (a ⋅ (digits AND 1))) digits)
+        (multiply_state full q target (xtime_register a) (a << 1) ((a >> 7) ⋅ 27) 255
+          (acc XOR (a ⋅ (digits AND 1))) (digits >> 1))
+      by (simp only: multiply_halving.def instruction_chain.simps multiply_halve_execution;
+        backchain intro: halved subset_refl)
+    show ?thesis
+      by (simp only: multiply_round.def;
+        rule instruction_chain_append[OF digit instruction_chain_append[OF doubled halving]])
+  qed
+
+  /// After a positive number of rounds, one more than `count`, the multiplicand, the multiplier
+  /// and the accumulator hold the values of [`multiply_left`], [`multiply_right`] and
+  /// [`multiply_total`]; the scratch registers X1 to X3 hold the shifted copy, the reduction term
+  /// and the mask of the last round, which doubled the multiplicand after `count` rounds.
+  lemma multiply_rounds_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target a b c d acc digits : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full (multiply_rounds (Suc count))
+        (multiply_state full q target a b c d acc digits)
+        (multiply_state full q target (multiply_left (Suc count) a)
+          (multiply_left count a << 1) ((multiply_left count a >> 7) ⋅ 27) 255
+          (multiply_total (Suc count) a digits acc) (multiply_right (Suc count) digits))
+  proof (induct count arbitrary: a b c d acc digits)
+    case Zero
+    show ?case
+      using multiply_round_chain[OF answers exclusive]
+      by (simp only: multiply_rounds.simps multiply_left.simps multiply_right.simps
+        multiply_total.simps append_nil)
+  next
+    case (Suc remaining)
+    have rounds_step: multiply_rounds (Suc (Suc remaining)) =
+        multiply_round ++ multiply_rounds (Suc remaining)
+      by (simp only: multiply_rounds.simps)
+    have left_step: multiply_left (Suc (Suc remaining)) a =
+        multiply_left (Suc remaining) (xtime_register a)
+      by (simp only: multiply_left.simps)
+    have previous_step: multiply_left (Suc remaining) a =
+        multiply_left remaining (xtime_register a)
+      by (simp only: multiply_left.simps)
+    have total_step: multiply_total (Suc (Suc remaining)) a digits acc =
+        multiply_total (Suc remaining) (xtime_register a) (digits >> 1)
+          (acc XOR (a ⋅ (digits AND 1)))
+      by (simp only: multiply_total.simps)
+    have right_step: multiply_right (Suc (Suc remaining)) digits =
+        multiply_right (Suc remaining) (digits >> 1)
+      by (simp only: multiply_right.simps)
+    have step: instruction_chain H full (multiply_round ++ multiply_rounds (Suc remaining))
+        (multiply_state full q target a b c d acc digits)
+        (multiply_state full q target (multiply_left (Suc remaining) (xtime_register a))
+          (multiply_left remaining (xtime_register a) << 1)
+          ((multiply_left remaining (xtime_register a) >> 7) ⋅ 27) 255
+          (multiply_total (Suc remaining) (xtime_register a) (digits >> 1)
+            (acc XOR (a ⋅ (digits AND 1))))
+          (multiply_right (Suc remaining) (digits >> 1)))
+      by (rule instruction_chain_append[OF multiply_round_chain[OF answers exclusive] Suc.IH])
+    show ?case
+      using step
+      by (simp only: rounds_step left_step previous_step total_step right_step)
+  qed
+
+  /// The setup copies the multiplier from X1 to X10 and clears the accumulator.
+  lemma multiply_initial_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target a b c d acc digits : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full multiply_initial
+        (multiply_state full q target a b c d acc digits)
+        (multiply_state full q target a b c d 0 b)
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      by (rule answers_enabled[OF answers])
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      by (rule answers_valid[OF answers])
+    have zero: (0 : word 5) ≠ 31 and one: (1 : word 5) ≠ 31
+      and two: (2 : word 5) ≠ 31 and three: (3 : word 5) ≠ 31
+      using low_registers_general
+      by blast
+    have nine: (9 : word 5) ≠ 31 and ten: (10 : word 5) ≠ 31
+      using multiply_registers_general
+      by blast
+    have zero_literal: (resize (0 : word 16) : word 64) = 0
+      by (rule unsigned_injective; simp only: unsigned_resize unsigned_zero zero_mod)
+    have copied: multiply_state full q target a b c d acc digits ⊢
+        𝒲𝒫[H, machine_interp full]
+          sequential (decode_orr_shifted_register 10 31 0 1 0 0 1 1)
+        {λ_. multiply_state full q target a b c d acc b}
+      using enabled valid answers exclusive zero one two three nine ten
+      by (simp only: multiply_state.def xtime_state.def;
+        backchain intro: symbolic wp_decode_orr_shifted_move_x;
+        simp only: shifted_register_zero)
+    have cleared: multiply_state full q target a b c d acc b ⊢
+        𝒲𝒫[H, machine_interp full] sequential (decode_movz 9 0 0 2 1)
+        {λ_. multiply_state full q target a b c d 0 b}
+      using enabled valid answers exclusive zero one two three nine ten
+      by (simp only: multiply_state.def xtime_state.def;
+        backchain intro: symbolic wp_decode_movz_x;
+        simp only: movz_low_value zero_literal Logic.separating_left_unit;
+        rule subset_refl)
+    show ?thesis
+      by (simp only: multiply_initial.def instruction_chain.simps multiply_copy_execution
+        multiply_clear_execution;
+        backchain intro: copied cleared subset_refl)
+  qed
+
+  /// The final move puts the accumulator in X0 and leaves every other register as it was.
+  lemma multiply_move_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d acc digits : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full multiply_finishing
+        (multiply_state full q target x b c d acc digits)
+        (multiply_state full q target acc b c d acc digits)
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      by (rule answers_enabled[OF answers])
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      by (rule answers_valid[OF answers])
+    have zero: (0 : word 5) ≠ 31 and one: (1 : word 5) ≠ 31
+      and two: (2 : word 5) ≠ 31 and three: (3 : word 5) ≠ 31
+      using low_registers_general
+      by blast
+    have nine: (9 : word 5) ≠ 31 and ten: (10 : word 5) ≠ 31
+      using multiply_registers_general
+      by blast
+    have moved: multiply_state full q target x b c d acc digits ⊢
+        𝒲𝒫[H, machine_interp full]
+          sequential (decode_orr_shifted_register 0 31 0 9 0 0 1 1)
+        {λ_. multiply_state full q target acc b c d acc digits}
+      using enabled valid answers exclusive zero one two three nine ten
+      by (simp only: multiply_state.def xtime_state.def;
+        backchain intro: symbolic wp_decode_orr_shifted_move_x;
+        simp only: shifted_register_zero)
+    show ?thesis
+      by (simp only: multiply_finishing.def instruction_chain.simps multiply_move_result_execution;
+        backchain intro: moved subset_refl)
+  qed
+
+  /// The chain of the whole listing: from the two bytes in X0 and X1 and any other values it
+  /// leaves their zero-extended product in X0 and X9. The scratch registers hold the values of
+  /// the last round, [`multiply_first`], [`multiply_second`], 255 and [`multiply_later`], which
+  /// do not depend on their earlier contents.
+  lemma multiply_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and left right : byte
+        and target c d e f : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full multiply_listing
+        (multiply_state full q target (resize left) (resize right) c d e f)
+        (multiply_state full q target (resize (AESByte.multiply left right))
+          (multiply_first left) (multiply_second left) 255
+          (resize (AESByte.multiply left right)) (multiply_later right))
+  proof -
+    have zero_xor: 0 XOR value = value for value : word 64
+      by bitwise
+    have total: multiply_total (Suc 7) (resize left) (resize right) 0 =
+        resize (AESByte.multiply left right)
+      by (simp only: multiply_total_steps zero_xor AESByte.multiply.def multiply_rounds_eight)
+    have initial: instruction_chain H full multiply_initial
+        (multiply_state full q target (resize left) (resize right) c d e f)
+        (multiply_state full q target (resize left) (resize right) c d 0 (resize right))
+      by (rule multiply_initial_chain[OF answers exclusive])
+    have rounds: instruction_chain H full (multiply_rounds (Suc 7))
+        (multiply_state full q target (resize left) (resize right) c d 0 (resize right))
+        (multiply_state full q target (multiply_left (Suc 7) (resize left))
+          (multiply_left 7 (resize left) << 1) ((multiply_left 7 (resize left) >> 7) ⋅ 27) 255
+          (multiply_total (Suc 7) (resize left) (resize right) 0)
+          (multiply_right (Suc 7) (resize right)))
+      by (rule multiply_rounds_chain[OF answers exclusive])
+    have finishing: instruction_chain H full multiply_finishing
+        (multiply_state full q target (multiply_left (Suc 7) (resize left))
+          (multiply_left 7 (resize left) << 1) ((multiply_left 7 (resize left) >> 7) ⋅ 27) 255
+          (multiply_total (Suc 7) (resize left) (resize right) 0)
+          (multiply_right (Suc 7) (resize right)))
+        (multiply_state full q target (multiply_total (Suc 7) (resize left) (resize right) 0)
+          (multiply_left 7 (resize left) << 1) ((multiply_left 7 (resize left) >> 7) ⋅ 27) 255
+          (multiply_total (Suc 7) (resize left) (resize right) 0)
+          (multiply_right (Suc 7) (resize right)))
+      by (rule multiply_move_chain[OF answers exclusive])
+    have listing: multiply_listing = multiply_initial ++ (multiply_rounds (Suc 7) ++
+        multiply_finishing)
+      by (simp only: multiply_listing.def multiply_rounds_eight)
+    have whole: instruction_chain H full multiply_listing
+        (multiply_state full q target (resize left) (resize right) c d e f)
+        (multiply_state full q target (multiply_total (Suc 7) (resize left) (resize right) 0)
+          (multiply_left 7 (resize left) << 1) ((multiply_left 7 (resize left) >> 7) ⋅ 27) 255
+          (multiply_total (Suc 7) (resize left) (resize right) 0)
+          (multiply_right (Suc 7) (resize right)))
+      by (simp only: listing;
+        rule instruction_chain_append[OF initial instruction_chain_append[OF rounds finishing]])
+    show ?thesis
+      using whole
+      by (simp only: total multiply_first.def multiply_second.def multiply_later.def
+        multiply_rounds_eight)
+  qed
+
+  /// After the routine the link register holds its target, X0 and X9 the product, and X1 to X3
+  /// and X10 unspecified values.
+  def multiply_result : π → π → word 64 → word 64 → set (machine_resource π) where
+    multiply_result full q target product =
+      X 30 ↦[q] target ⋆ (∃ₐ first second third later.
+        (X 0 ↦[full] product ⋆ X 1 ↦[full] first ⋆ X 2 ↦[full] second ⋆
+          X 3 ↦[full] third) ⋆ X 9 ↦[full] product ⋆ X 10 ↦[full] later)
+
+  /// The chain of the whole listing in the form of [`multiply_result`]: the link register beside
+  /// the existential assertion of the other registers.
+  lemma multiply_chain_result:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and left right : byte
+        and target c d e f : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full multiply_listing
+        (multiply_state full q target (resize left) (resize right) c d e f)
+        (multiply_result full q target (resize (AESByte.multiply left right)))
+  proof -
+    have witnessed: X 0 ↦[full] resize (AESByte.multiply left right) ⋆
+          X 1 ↦[full] multiply_first left ⋆ X 2 ↦[full] multiply_second left ⋆
+          X 3 ↦[full] 255 ⋆ X 9 ↦[full] resize (AESByte.multiply left right) ⋆
+          X 10 ↦[full] multiply_later right ⊢
+        (∃ₐ first second third later.
+          (X 0 ↦[full] resize (AESByte.multiply left right)) ⋆ X 1 ↦[full] first ⋆
+            X 2 ↦[full] second ⋆ X 3 ↦[full] third ⋆
+            X 9 ↦[full] resize (AESByte.multiply left right) ⋆ X 10 ↦[full] later)
+      by (auto simp: subset.def)
+    have entails: multiply_state full q target (resize (AESByte.multiply left right))
+          (multiply_first left) (multiply_second left) 255
+          (resize (AESByte.multiply left right)) (multiply_later right) ⊢
+        multiply_result full q target (resize (AESByte.multiply left right))
+      by (simp only: multiply_result.def multiply_state.def xtime_state.def
+        Logic.separating_associative;
+        rule Logic.separating_monotone[OF subset_refl witnessed])
+    show ?thesis
+      by (rule instruction_chain_weaken[OF multiply_chain[OF answers exclusive] entails])
+  qed
+
+  /// The multiplication routine placed at an aligned address, with the flag and its code owned,
+  /// for a dispatcher that dispatches its instructions and returns through the link register:
+  /// the run of its ninety-nine instructions and its return ends at the target in X30 with the
+  /// code still owned and the zero-extended product of the bytes in X0 and X1 in X0, beside the
+  /// same frame.
+  theorem multiply_fetched_leaf:
+      fixes H : relation machine_request machine_response
+        and full p q : π
+        and dispatch : word 32 → machine unit
+        and left right : byte
+        and address target c d e f : word 64
+        and old : bool
+        and rest : set (machine_resource π)
+    assumes answers: answers_choices H
+        and aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and dispatched: all (dispatches dispatch) multiply_listing
+        and returning: returns_through H full dispatch
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] leaf_code multiply_listing ⋆
+          multiply_state full q target (resize left) (resize right) c d e f ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 99)
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] leaf_code multiply_listing ⋆
+            multiply_result full q target (resize (AESByte.multiply left right)) ⋆ rest}
+  proof -
+    have chain: instruction_chain H full multiply_listing
+        (multiply_state full q target (resize left) (resize right) c d e f)
+        (X 30 ↦[q] target ⋆ (∃ₐ first second third later.
+          (X 0 ↦[full] resize (AESByte.multiply left right) ⋆ X 1 ↦[full] first ⋆
+            X 2 ↦[full] second ⋆ X 3 ↦[full] third) ⋆
+            X 9 ↦[full] resize (AESByte.multiply left right) ⋆ X 10 ↦[full] later))
+      using multiply_chain_result[OF answers exclusive]
+      by (simp only: multiply_result.def)
+    show ?thesis
+      using wp_a64_leaf_program[OF aligned exclusive dispatched chain returning]
+      by (simp only: multiply_listing_length multiply_result.def)
+  qed
+
+  /// A call of the multiplication routine: the linking branch to the aligned start of the
+  /// routine writes the return address in X30 and enters with the bytes in X0 and X1, the
+  /// routine runs, and the return goes back with their product in X0. Both code regions stay
+  /// owned, beside the same frame.
+  theorem multiply_fetched_call:
+      fixes H : relation machine_request machine_response
+        and full p q : π
+        and dispatch : word 32 → machine unit
+        and left right : byte
+        and address start back c d e f : word 64
+        and call : word 32
+        and later : list (word 32)
+        and old : bool
+        and pre rest : set (machine_resource π)
+    assumes answers: answers_choices H
+        and aligned: address[1 : 0] = (0 : word 2)
+        and start_aligned: start[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and linking: BranchTaken ↦[full] False ⋆ PC ↦[full] address ⋆ pre ⊢
+          𝒲𝒫[H, machine_interp full] sequential (dispatch call)
+            {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] start ⋆
+              multiply_state full q back (resize left) (resize right) c d e f}
+        and dispatched: all (dispatches dispatch) multiply_listing
+        and returning: returns_through H full dispatch
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] (call # later) ⋆
+          Code[resize start] ↦[p] leaf_code multiply_listing ⋆ pre ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_call dispatch 99)
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] back ⋆
+            Code[resize address] ↦[p] (call # later) ⋆
+            Code[resize start] ↦[p] leaf_code multiply_listing ⋆
+            multiply_result full q back (resize (AESByte.multiply left right)) ⋆ rest}
+  proof -
+    have chain: instruction_chain H full multiply_listing
+        (multiply_state full q back (resize left) (resize right) c d e f)
+        (X 30 ↦[q] back ⋆ (∃ₐ first second third later.
+          (X 0 ↦[full] resize (AESByte.multiply left right) ⋆ X 1 ↦[full] first ⋆
+            X 2 ↦[full] second ⋆ X 3 ↦[full] third) ⋆
+            X 9 ↦[full] resize (AESByte.multiply left right) ⋆ X 10 ↦[full] later))
+      using multiply_chain_result[OF answers exclusive]
+      by (simp only: multiply_result.def)
+    show ?thesis
+      using wp_a64_call_program[OF aligned start_aligned exclusive linking dispatched chain
+        returning]
+      by (simp only: multiply_listing_length multiply_result.def)
+  qed
+end

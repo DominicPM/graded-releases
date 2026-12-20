@@ -1,0 +1,1793 @@
+/// The core steps of the OCaml abstract machine: evaluation of the
+/// expressions of the core language.
+///
+/// The steps come in three layers, so that each rule mentions only what it
+/// changes. A head step [`head_step`] `⟨c; K⟩ ⟶[head_step p] ⟨c'; K'⟩`
+/// changes only the control and the frames of a thread, under the
+/// evaluation policy `p`. An inspecting step [`inspecting_step`] does too,
+/// but may look at the memory and at the slots of the predefined
+/// exceptions, as a match inspects its scrutinee. An access step
+/// [`access_step`] `⟨c; K; m; V⟩ ⟶[access_step p M slots units] ⟨c'; K'; m'; V'⟩`
+/// is exactly one access of the memory model `M`, changing the memory and
+/// the thread's view of it. The core step [`core_step`]
+/// `(t, s) ⟶[core_step p M] (t', s') ⊳ forks` lifts the three layers to a
+/// thread `t` in the shared state `s`, once each, leaving every other part
+/// of the thread and the state unchanged and starting no thread. The steps
+/// of the module language and of effects are
+/// [`theory@Language.OCaml.Semantics.Step.Modules`] and
+/// [`theory@Language.OCaml.Semantics.Step.Effects`], and
+/// [`theory@Language.OCaml.Semantics.Step.Machine`] joins them into the
+/// machine's step. The rules are written in the notation of
+/// [`MachineNotation`] over the expression forms of
+/// [`theory@Language.OCaml.Syntax.Terms`], and [`CoreStepNotation`] prints
+/// the relations of this theory in the same forms.
+///
+/// An atom is looked up in the environment, the latest binding first, and a
+/// closure captures the bindings of the free atoms of its function.
+/// A node with strict subterms, such as a tuple, an application or the
+/// condition of `if`, first evaluates them in the order the policy chooses,
+/// pushing a [`Gather`] frame that collects their values by position, and
+/// then combines the values by its own rule in the control [`Combining`].
+/// An exception raised unwinds every frame until a handler.
+///
+/// Mutable data lives in blocks of the memory: a record with a mutable
+/// field and a mutable array are allocated with their fields or elements as
+/// cells, a field is read with one load, and a nonatomic assignment is two
+/// accesses, a claim of the cell and then the store in the control
+/// [`Storing`], while an atomic one is a single store. The primitives of
+/// the standard library on references, arrays, byte sequences and atomic
+/// locations access the memory in the same way.
+///
+/// A `let` without `rec` evaluates the expressions of its bindings in the
+/// order the policy chooses, matching each value against its binding's
+/// pattern as soon as it is returned, so that a failed match raises
+/// `Match_failure` before the later expressions are evaluated. OCaml
+/// 5.5.1 compiles a `let` so, left to right (`Translcore.transl_let`
+/// nests `Matching.for_let` binding by binding), and the policy may choose
+/// that order or any other.
+///
+/// A `let rec` follows `Value_rec_compiler.compile_letrec` of OCaml 5.5.1.
+/// It allocates an immutable block, with its cells empty, for each
+/// definition that builds a structured value; then evaluates in order the
+/// definitions that do not use the group, which the type checker requires
+/// of the others (`Value_rec_check`); binds the functions to closures that
+/// bind the group again when applied; and evaluates the structured values'
+/// definitions in order, filling each block with the components of the
+/// value returned, before the body.
+///
+/// A construct without a rule is stuck: the machine invents no fault for
+/// it. The type checker puts the arguments of an application in the order
+/// of the function's parameters, wraps an argument `~l:e` given for an
+/// optional parameter `?l` in `Some` and supplies `None` for an optional
+/// parameter omitted from a total application, so a supplied argument and a
+/// parameter step alike whatever their labels. An optional parameter with a
+/// default takes the value of `Some v` as its argument and evaluates its
+/// default, at each call, for `None`, as `Translcore` compiles it. A partial
+/// application, which omits arguments, evaluates its function and the
+/// arguments it supplies, and applies the function at once to those before
+/// the first omitted one unless all are for optional parameters; the value
+/// [`Partial`] awaits the rest, and applying it gives the first omitted
+/// argument and continues alike, as the closures `Translcore` builds do.
+///
+/// A lazy value is a block whose cell holds its state, accessed atomically:
+/// suspended, being forced, forced to a value, or failed with an
+/// exception. Forcing it marks it as being forced, as `CamlinternalLazy`
+/// does, evaluates the suspended expression under a [`Forcing`] frame and
+/// then records the value or the exception in the cell; a lazy value
+/// already being forced raises `CamlinternalLazy.Undefined`.
+///
+/// A copy of the cells of a block, which the copy of a record with a
+/// mutable field and the blits of byte sequences make, loads the cells one
+/// at a time in the control [`Copying`], and a copy into a block stores
+/// into its cells one at a time under the frame [`Writing`].
+///
+/// The core language claims the configurations its steps start from
+/// ([`core_claims`], [`core_step_claimed`]), as each part of the machine
+/// does: a configuration that no other part claims takes only the core
+/// steps.
+theory Language.OCaml.Semantics.Step.Core where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Division
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+open import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Container
+open import Data.List.Deduplicate
+open import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.List.Permutation
+import Data.List.Relation as Relation
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.Product.Equality
+open import Data.String.Basic
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Constants
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Primitives
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Flags
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.References
+open import Language.OCaml.Syntax.Terms
+import Language.Outcome.Basic as Outcome
+import Logic.Binding.Nameless as Nameless
+import Logic.Binding.Term as Named
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+section Environments and values
+
+/// The value of an atom in an environment: its latest binding, if any.
+def atom_value : eq α ⇒ environment α → α → maybe (value α) where
+  atom_value env x = lookup x (reverse env)
+
+/// The bindings of an environment that a closure of the term captures:
+/// those of its free atoms, in order.
+def captured : eq α ⇒ environment α → term α → environment α where
+  captured env t = filter (λ(x, v). contains x (Nameless.free_names (Nameless.nameless_form t))) env
+
+/// The closure of the function with the chain of parameters `c` in an
+/// environment: the function with the bindings it captures.
+def function_closure : eq α ⇒ environment α → term α → value α where
+  function_closure env chain = Closure (captured env (function_expression chain)) (function_expression chain)
+
+/// A closure of a term captures only bindings of the term's free atoms.
+lemma captured_free:
+    fixes α : {eq}
+  assumes captured: (z, u) ∈ captured env t
+    shows z ∈ Named.free t
+using captured Nameless.nameless_form_free_names
+by (auto simp: captured.def)
+
+/// A closure looks up each of its free atoms at exactly the value the
+/// surrounding environment supplies, including when an atom has several bindings.
+lemma captured_value:
+    fixes α : {eq}
+  assumes free: x ∈ Named.free t
+    shows atom_value (captured env t) x = atom_value env x
+proof -
+  let ?keep = λ(x, v). contains x (Nameless.free_names (Nameless.nameless_form t))
+  have needed: contains x (Nameless.free_names (Nameless.nameless_form t)) = True
+    using free Nameless.free_names_nameless_at
+    by (auto simp: Nameless.nameless_form.def)
+  have reversed: reverse (filter ?keep ys) = filter ?keep (reverse ys) for ys
+    by (induct ys) (auto simp: filter_append)
+  have lookup: lookup x (filter ?keep ys) = lookup x ys for ys
+  proof (induct ys)
+    case Nil
+    then show ?case
+      by simp
+  next
+    case (Cons p ps)
+    then show ?case
+      using needed by (cases p; auto)
+  qed
+  show ?thesis
+    using reversed[of env] lookup[of (reverse env)]
+    by (simp add: atom_value.def captured.def)
+qed
+
+/// A closure of a term binds every free atom of the term that the
+/// environment binds, as it captures each of the atom's bindings.
+lemma captured_bound:
+    fixes α : {eq}
+  assumes free: z ∈ Named.free t
+      and value: atom_value env z = Just u
+    shows ∃u'. atom_value (captured env t) z = Just u'
+proof -
+  have (z, u) ∈ env
+    using value lookup_member member_reverse
+    by (auto simp: atom_value.def)
+  then have kept: (z, u) ∈ captured env t
+    using free Nameless.free_names_nameless_at
+    by (auto simp: captured.def Nameless.nameless_form.def)
+  have lookup z (reverse (captured env t)) ≠ Nothing
+    using kept lookup_absent member_reverse
+    by auto
+  then show ?thesis
+    by (cases lookup z (reverse (captured env t))) (auto simp: atom_value.def)
+qed
+
+/// The bindings that applying a function of a `let rec` group adds: each
+/// name of the group, from the position given, bound to the closure of its
+/// function with the group's environment.
+fun recursive_bindings : environment α → term α → ℕ → list α → environment α where
+  recursive_bindings env group i [] = [] |
+  recursive_bindings env group i (f # fs) =
+    (f, RecursiveClosure env group i) # recursive_bindings env group (Suc i) fs
+
+/// `pattern_variable p x text`: the pattern `p` is the variable `x`, whose
+/// source name is `text`.
+inductive pattern_variable : term α → α → name → prop where
+  pattern_variable (node (Pattern (VariablePattern text)) [Named.var x]) x text
+
+/// `constructive e form n`: the definition `e` of a value of a `let rec`
+/// builds a structured value of the shape `form` with `n > 0` components,
+/// as a tuple, a constructor other than an extension constructor, a
+/// polymorphic variant and an immutable record with components do. OCaml
+/// allocates the block of such a definition, of static size, before any
+/// definition of the group is evaluated, and fills it afterwards. A
+/// constant constructor or a polymorphic variant without argument is an
+/// immediate value, which OCaml evaluates as a definition of constant size,
+/// with those that do not use the group.
+inductive constructive : term α → shape → ℕ → prop where
+  constructive (tuple_expression labels ts) TupleShape (length ts) |
+  ts ≠ [] ⇒ ¬extension_tag (constructor_tag c) ⇒
+    constructive (construct_expression c ts) (ConstructorShape c) (length ts) |
+  constructive (variant_expression tag (Just e)) (VariantShape tag) 1 |
+  (∀label ← labels. label_mutability label = Immutable) ⇒
+    constructive (record_expression labels ts)
+      (RecordShape (labels_representation labels) [label_name label | label ← labels]) (length ts)
+
+/// The definitions of a `let rec` group of one kind, each with the atom it
+/// defines, in order.
+alias recursive_definitions α = list (α × term α)
+
+/// A definition that does not use any of the atoms `xs`: none is free in
+/// it.
+def independent_of : eq α ⇒ list α → term α → prop where
+  independent_of xs e = ∀x ← xs. contains x (Nameless.free_names (Nameless.nameless_form e)) = False
+
+/// `recursive_group xs ps es functions values others`: the patterns `ps`
+/// of a `let rec` binding the atoms `xs` are variables, as OCaml requires,
+/// and the definitions `es` bound to them are the functions `functions`,
+/// the constructive values `values` and the definitions `others` that use
+/// none of the atoms, each with its atom, in order. A definition of another
+/// form that uses the group, such as `lazy`, an extension constructor, a
+/// mutable record or an array, which OCaml also allocates in advance, has
+/// no rule yet.
+inductive recursive_group (xs : list α) :
+    eq α ⇒ list (term α) → list (term α) → recursive_definitions α → recursive_definitions α →
+      recursive_definitions α → prop where
+  recursive_group [] [] [] [] [] |
+  pattern_variable p x text ⇒ recursive_group ps es functions values others ⇒
+    recursive_group (p # ps) (function_expression chain # es) ((x, function_expression chain) # functions) values
+      others |
+  pattern_variable p x text ⇒ constructive e form n ⇒ recursive_group ps es functions values others ⇒
+    recursive_group (p # ps) (e # es) functions ((x, e) # values) others |
+  pattern_variable p x text ⇒ (∀chain. e ≠ function_expression chain) ⇒ (∀form n. ¬constructive e form n) ⇒
+    independent_of xs e ⇒ recursive_group ps es functions values others ⇒
+    recursive_group (p # ps) (e # es) functions values ((x, e) # others)
+
+/// The bindings that a `let rec` group with the functions `functions`, the
+/// constructive values `values` and the other definitions `others` adds to
+/// the environment `env`, once the blocks `blocks` of the values are
+/// allocated and the others have returned `computed`: each value's atom
+/// bound to its block, each other definition's atom to its value, and each
+/// function's atom to its recursive closure, which captures those
+/// bindings.
+def recursive_environment :
+    eq α ⇒ environment α → recursive_definitions α → recursive_definitions α → list block →
+      recursive_definitions α → list (value α) → environment α where
+  recursive_environment env functions values blocks others computed =
+    let defined =
+      [(x, Stored b) | ((x, e), b) ← zip values blocks] ++ [(x, v) | ((x, e), v) ← zip others computed] in
+    let group = scope [f | (f, e) ← functions] [e | (f, e) ← functions] in
+    defined ++ recursive_bindings (captured (env ++ defined) group) group 0 [f | (f, e) ← functions]
+
+/// The frames after a function is applied to its first argument: a frame
+/// applying the result to the remaining arguments, if there are any.
+fun remaining : list (value α) → stack α → stack α where
+  remaining [] K = K |
+  remaining (v # vs) K = ApplyRest (v # vs) # K
+
+/// `argument_slots arguments vs slots`: the arguments `arguments` of an
+/// application, of which those supplied have the values `vs`, in order, are
+/// the arguments `slots` of a partial application: each with its label,
+/// `Just` its value if supplied and `Nothing` if omitted.
+inductive argument_slots :
+    list (term α) → list (value α) → list (argument_label × maybe (value α)) → prop where
+  argument_slots [] [] [] |
+  argument_slots arguments vs slots ⇒
+    argument_slots (omitted_argument label # arguments) vs ((label, Nothing) # slots) |
+  argument_slots arguments vs slots ⇒
+    argument_slots (supplied_argument label e # arguments) (v # vs) ((label, Just v) # slots)
+
+/// The values of the arguments of a partial application before its first
+/// omitted one, to which the function is applied next.
+fun gathered_arguments : list (argument_label × maybe (value α)) → list (value α) where
+  gathered_arguments [] = [] |
+  gathered_arguments ((label, Nothing) # slots) = [] |
+  gathered_arguments ((label, Just v) # slots) = v # gathered_arguments slots
+
+/// The arguments of a partial application from its first omitted one on,
+/// which are still awaited, or none if none is omitted.
+fun awaited_arguments :
+    list (argument_label × maybe (value α)) → list (argument_label × maybe (value α)) where
+  awaited_arguments [] = [] |
+  awaited_arguments ((label, Nothing) # slots) = (label, Nothing) # slots |
+  awaited_arguments ((label, Just v) # slots) = awaited_arguments slots
+
+/// The arguments of a partial application before its first omitted one are
+/// all for optional parameters, so that `Translcore` does not yet apply the
+/// function to them.
+fun optional_gathered : list (argument_label × maybe (value α)) → prop where
+  optional_gathered [] = ⊤ |
+  optional_gathered ((label, Nothing) # slots) = ⊤ |
+  optional_gathered ((Optional text, Just v) # slots) = optional_gathered slots |
+  optional_gathered ((label, Just v) # slots) = ⊥
+
+/// Give the value `v` for the first omitted argument of a partial
+/// application.
+fun supply_argument :
+    value α → list (argument_label × maybe (value α)) → list (argument_label × maybe (value α)) where
+  supply_argument v [] = [] |
+  supply_argument v ((label, Nothing) # slots) = (label, Just v) # slots |
+  supply_argument v ((label, Just w) # slots) = (label, Just w) # supply_argument v slots
+
+section Mutable data
+
+/// The discipline of a cell that a program may race on deliberately.
+fun racy_discipline : bool → discipline where
+  racy_discipline True = Racy |
+  racy_discipline False = Ordinary
+
+/// The initial cells of a record with a mutable field: each field's value,
+/// in a racy cell when the policy allocates the field so.
+fun field_cells : policy α → list label_reference → list (value α) → list (discipline × maybe (value α)) where
+  field_cells p (label # labels) (v # vs) =
+    (racy_discipline (racy_field p label), Just v) # field_cells p labels vs |
+  field_cells p labels vs = []
+
+/// The cell of a field of the record in the block.
+def field_location : block → label_reference → location where
+  field_location b label = mk_location b (label_position label)
+
+/// The fields of a record with those of the labels replaced by the values,
+/// in order: the copy `{r with l₁ = e₁; …}`.
+fun replace_fields : list β → list label_reference → list β → list β where
+  replace_fields vs (label # labels) (w # ws) = replace_fields (replace vs (label_position label) w) labels ws |
+  replace_fields vs labels ws = vs
+
+/// The cells of the copy of a record with a mutable field, whose type has
+/// the fields of `all_labels` and whose fields hold `vs`, the fields of
+/// `labels` replaced by `ws`: each field, kept or replaced, in a racy cell
+/// when the policy allocates the field so, as [`field_cells`] allocates the
+/// record.
+def copied_cells :
+    policy α → list label_reference → list label_reference → list (value α) → list (value α) →
+      list (discipline × maybe (value α)) where
+  copied_cells p all_labels labels vs ws =
+    zip [racy_discipline (racy_field p label) | label ← all_labels] [Just v | v ← replace_fields vs labels ws]
+
+/// `stored_byte v c`: storing `v` into a byte sequence stores the byte
+/// `c`: a character's code, or the low eight bits of an `int`, as
+/// `Bytes.set_int8` and `Bytes.set_uint8` store it.
+inductive stored_byte : value α → ℕ → prop where
+  stored_byte (Char c) c |
+  of_nat c = n mod 256 ⇒ stored_byte (Integer n) c
+
+/// The `n` cells of the block from the position `i` on, in order.
+def block_cells : block → ℕ → ℕ → list location where
+  block_cells b i n = [mk_location b (i + k) | k ← [0 ..< n]]
+
+/// The exception `Invalid_argument message` that a primitive raises, given
+/// the slot of `Invalid_argument`.
+def invalid_argument_value : block → string → value α where
+  invalid_argument_value slot message = Structured (ExtensionShape slot) [Text (of_string message)]
+
+/// The exception `Assert_failure (file, line, column)` of a failed
+/// `assert` at the source location, built with the slot of the predefined
+/// exception.
+def assert_failure_value : block → source_location → value α where
+  assert_failure_value slot location =
+    Structured (ExtensionShape slot)
+      [Structured TupleShape
+        [Text (source_file location); Integer (source_line location);
+          Integer (of_nat (source_column location))]]
+
+/// An index outside the block: negative, or at or beyond its number of
+/// cells.
+def out_of_bounds : machine_memory σ ν α → σ → block → ℤ → prop where
+  out_of_bounds M m b i = ∃h n. header M m b = Just (h, n) ∧ (i < 0 ∨ of_nat n ≤ i)
+
+/// An index inside the block: below its number of cells.
+def within_bounds : machine_memory σ ν α → σ → block → ℕ → prop where
+  within_bounds M m b k = ∃h n. header M m b = Just (h, n) ∧ k < n
+
+/// The change of `Atomic.fetch_and_add` adding `increment`: it replaces the
+/// integer read by the sum, wrapping around as `int` does.
+def fetch_and_add_change : word 63 → value α → maybe (value α) → prop where
+  fetch_and_add_change increment v outcome = ∃x. v = int_value x ∧ outcome = Just (int_value (x + increment))
+
+section Lazy values
+
+/// The change with which forcing a lazy value begins, in one atomic
+/// update, as `caml_lazy_update_to_forcing` makes it: a lazy value
+/// [`Suspended`] becomes [`BeingForced`], and any other is kept.
+def begin_forcing : value α → maybe (value α) → prop where
+  begin_forcing v outcome =
+    (∃env e. v = Suspended env e) ∧ outcome = Just BeingForced ∨
+      (∀env e. v ≠ Suspended env e) ∧ outcome = Nothing
+
+/// The value of a lazy value whose cell holds the contents given, once it
+/// is forced.
+fun forced_value : maybe (value α) → maybe (value α) where
+  forced_value (Just (Forced v)) = Just v |
+  forced_value contents = Nothing
+
+section Matching
+
+/// The block of a value that is an extension slot.
+fun slot_block : maybe (value α) → maybe block where
+  slot_block (Just (ExtensionSlot b)) = Just b |
+  slot_block v = Nothing
+
+/// The extension slot of a block, if any.
+fun slot_value : maybe block → maybe (value α) where
+  slot_value (Just b) = Just (ExtensionSlot b) |
+  slot_value Nothing = Nothing
+
+/// The content of the cell of a block, given with its header and size,
+/// when the block is that of a module of a `module rec`.
+fun module_cell : maybe (block_header α × ℕ) → maybe (value α) → maybe (value α) where
+  module_cell (Just (ModuleBlock, n)) content = content |
+  module_cell h content = Nothing
+
+/// The module that a value denotes in the memory `m`: a structure or a
+/// functor is itself, and the block of a module of a `module rec` denotes
+/// the module its cell holds once initialised.
+fun module_value : machine_memory σ ν α → σ → value α → maybe (value α) where
+  module_value M m (ModuleComponents cs) = Just (ModuleComponents cs) |
+  module_value M m (FunctorClosure env t) = Just (FunctorClosure env t) |
+  module_value M m (Stored b) = module_cell (header M m b) (fixed_content M m (mk_location b 0)) |
+  module_value M m v = Nothing
+
+/// The component of a module with the given name and name space.
+fun module_component : component_name → maybe (value α) → maybe (value α) where
+  module_component key (Just (ModuleComponents cs)) = lookup key cs |
+  module_component key v = Nothing
+
+/// The component with the given name and name space of the module that a
+/// value, if any, denotes in the memory `m`.
+fun projection : machine_memory σ ν α → σ → component_name → maybe (value α) → maybe (value α) where
+  projection M m key (Just w) = module_component key (module_value M m w) |
+  projection M m key Nothing = Nothing
+
+/// The value of a path, in nameless form, in the environment `env`: an
+/// atom its binding, a predefined exception its slot among `slots`, a
+/// compilation unit its module among the units linked, and a component of
+/// a module the component of that name and name space.
+fun path_value : eq α ⇒ machine_memory σ ν α → σ → exception_slots → linked_modules α → environment α →
+    Nameless.nameless symbol α → maybe (value α) where
+  path_value M m slots units env (Nameless.Free x) = atom_value env x |
+  path_value M m slots units env (Nameless.Constant (Path (Predefined ExtensionNamespace text))) =
+    slot_value (lookup text slots) |
+  path_value M m slots units env (Nameless.Constant (Path (Unit text))) = lookup text units |
+  path_value M m slots units env (Nameless.Apply (Nameless.Constant (Path (Dot space text))) path) =
+    projection M m (text, space) (path_value M m slots units env path) |
+  path_value M m slots units env path = Nothing
+
+/// The value of a path in the environment `env`, as [`path_value`] gives
+/// it.
+def resolve : eq α ⇒ machine_memory σ ν α → σ → exception_slots → linked_modules α → environment α → term α →
+    maybe (value α) where
+  resolve M m slots units env path = path_value M m slots units env (Nameless.nameless_form path)
+
+/// The shape of a block of mutable structured data, from its header and
+/// size.
+fun allocated_shape : maybe (block_header α × ℕ) → maybe shape where
+  allocated_shape Nothing = Nothing |
+  allocated_shape (Just (h, n)) = header_mutable_shape h
+
+/// The number of cells of a block, from its header and size.
+fun allocated_size : maybe (η × ℕ) → maybe ℕ where
+  allocated_size Nothing = Nothing |
+  allocated_size (Just (h, n)) = Just n
+
+/// What a match sees of the running program in the memory `m`: the
+/// unfolding of recursive immutable blocks, the shapes and sizes of blocks
+/// from their headers, the cells loaded so far in this selection, and the
+/// slots that paths name in the environment of the cases, as [`resolve`]
+/// finds them, the predefined exceptions having theirs among `slots` and
+/// the compilation units linked their modules among `units`. No lazy value
+/// has been forced, so a lazy pattern asks for its value to be forced.
+def inspection_of : eq α ⇒ machine_memory σ ν α → σ → exception_slots → linked_modules α → environment α →
+    loaded_cells α → inspection α where
+  inspection_of M m slots units env loads =
+    mk_inspection (unfolds header_shape M m)
+      (λb. allocated_shape (header M m b))
+      (λb. allocated_size (header M m b))
+      (λl. lookup l loads) (λb. forced_value (lookup (mk_location b 0) loads))
+      (λpath. slot_block (resolve M m slots units env path))
+
+/// The source location that a failed search reports in `Match_failure`:
+/// that of a `match`, the binding of a `let` or of a `let` item, a
+/// parameter or `function`.
+fun search_location : symbol → maybe source_location where
+  search_location (Expression (Match location)) = Just location |
+  search_location (Expression (Let r [location])) = Just location |
+  search_location (Item (Definition r [location])) = Just location |
+  search_location (Component (Parameter label location optional)) = Just location |
+  search_location (Component (FunctionCases location)) = Just location |
+  search_location sym = Nothing
+
+/// The symbol of the search of a binding of a `let` without `rec` or of a
+/// `let` item, which the rules of the [`Binding`] frame complete, binding
+/// the pattern's names, rather than by evaluating the case selected.
+fun binding_symbol : symbol → prop where
+  binding_symbol (Expression (Let r locations)) = ⊤ |
+  binding_symbol (Item (Definition r locations)) = ⊤ |
+  binding_symbol sym = ⊥
+
+section Strict subterms
+
+/// The positions of the strict subterms of a node with `n` subterms, which
+/// the machine evaluates before applying the node's rule, for the nodes
+/// that have them: every subterm of a tuple, a constructor, a polymorphic
+/// variant, a record and the copy of a record, where the path of an
+/// extension constructor's slot evaluates to the slot, the function and
+/// supplied arguments of an application, the record of a field access or an
+/// atomic location, the record
+/// and the value of an assignment, the elements of a mutable array, the
+/// condition of `assert`, the path of `[%extension_constructor C]`, the
+/// condition of `if`, the first expression of a sequence, the condition of
+/// `while`, the bounds of `for`, the class of `new`, the object of a method
+/// call and, for `super#m`, the inherited method, the object of an instance
+/// variable and the object and value of its assignment; and, for the module
+/// language, a functor and its argument, the module of a binding, `open` or
+/// `include` and the expression of `;;`. The expressions of a `let` without
+/// `rec` and of a `let` item are evaluated by the rules of the [`Binding`]
+/// frame, each matched as soon as it is returned.
+fun strict_positions : symbol → ℕ → maybe (list ℕ) where
+  strict_positions (Expression (Tuple labels)) n = Just [0 ..< n] |
+  strict_positions (Expression (Construct c)) n = Just [0 ..< n] |
+  strict_positions (Expression (Variant l argument)) n = Just [0 ..< n] |
+  strict_positions (Expression (Record labels)) n = Just [0 ..< n] |
+  strict_positions (Expression (RecordUpdate all_labels labels)) n = Just [0 ..< n] |
+  strict_positions (Expression Apply) n = Just [0 ..< n] |
+  strict_positions (Expression (Field label)) n = Just [0] |
+  strict_positions (Expression (SetField label)) n = Just [0; 1] |
+  strict_positions (Expression (AtomicLocation label)) n = Just [0] |
+  strict_positions (Expression (Assert location)) n = Just [0] |
+  strict_positions (Expression ExtensionConstructor) n = Just [0] |
+  strict_positions (Expression (Array Mutable)) n = Just [0 ..< n] |
+  strict_positions (Expression IfThenElse) n = Just [0] |
+  strict_positions (Expression Sequence) n = Just [0] |
+  strict_positions (Expression While) n = Just [0] |
+  strict_positions (Expression (For index d)) n = Just [0; 1] |
+  strict_positions (Expression New) n = Just [0] |
+  strict_positions (Expression (Send text AncestorMethod)) n = Just [0; 1] |
+  strict_positions (Expression (Send text kind)) n = Just [0] |
+  strict_positions (Expression (InstanceVariable text)) n = Just [0] |
+  strict_positions (Expression (SetInstanceVariable text)) n = Just [0; 2] |
+  strict_positions (Expression (ObjectCopy texts)) n = Just [0] |
+  strict_positions (Module ModuleApply) n = Just [0; 1] |
+  strict_positions (Module ModuleApplyUnit) n = Just [0] |
+  strict_positions (Item Evaluate) n = Just [0] |
+  strict_positions (Item (ModuleBinding name)) n = Just [0] |
+  strict_positions (Item (OpenModule override components)) n = Just [0] |
+  strict_positions (Item (Include components)) n = Just [0] |
+  strict_positions sym n = Nothing
+
+/// A direct application of `&&` or `||` (`%sequand` or `%sequor`) to two
+/// arguments, which OCaml evaluates from left to right, evaluating the
+/// second argument only when the first does not decide the result, as
+/// `Translcore` compiles it; an indirect or partial use of the primitive
+/// is an ordinary strict call.
+def short_circuit : symbol → list (term α) → prop where
+  short_circuit sym ts =
+    ∃primitive path value_type first second.
+      sym = Expression Apply ∧ ts = [primitive_expression primitive path value_type; first; second] ∧
+      (primitive_name primitive = "%sequand" ∨ primitive_name primitive = "%sequor")
+
+/// An application `f a₁ … aₙ` omitting an argument ([`omitted_argument`]),
+/// which is partial.
+def partial_application : symbol → list (term α) → prop where
+  partial_application sym ts =
+    ∃f arguments label. sym = Expression Apply ∧ ts = f # arguments ∧ omitted_argument label ∈ arguments
+
+/// `supplied_positions i arguments supplied`: the positions `supplied`,
+/// counted from `i`, of the arguments among `arguments` that an
+/// application supplies.
+inductive supplied_positions : ℕ → list (term α) → list ℕ → prop where
+  supplied_positions i [] [] |
+  supplied_positions (i + 1) arguments supplied ⇒
+    supplied_positions i (omitted_argument label # arguments) supplied |
+  supplied_positions (i + 1) arguments supplied ⇒
+    supplied_positions i (supplied_argument label e # arguments) (i # supplied)
+
+/// `strict_order sym ts strict`: the positions `strict` of the strict
+/// subterms of the node with the symbol `sym` and subterms `ts`, those of
+/// [`strict_positions`] except for a [`short_circuit`] application, whose
+/// only strict subterm is its first argument, and a
+/// [`partial_application`], whose strict subterms are its function and the
+/// arguments it supplies.
+inductive strict_order : symbol → list (term α) → list ℕ → prop where
+  strict_positions sym (length ts) = Just strict ⇒ ¬short_circuit sym ts ⇒ ¬partial_application sym ts ⇒
+    strict_order sym ts strict |
+  short_circuit sym ts ⇒ strict_order sym ts [1] |
+  partial_application sym (f # arguments) ⇒ ¬short_circuit sym (f # arguments) ⇒
+    supplied_positions 1 arguments supplied ⇒ strict_order sym (f # arguments) (0 # supplied)
+
+/// A node with strict subterms has a symbol with strict positions.
+lemma strict_order_positions:
+  assumes strict_order sym ts strict
+    shows ∃positions. strict_positions sym (length ts) = Just positions
+using assms
+by (induct rule: strict_order.induct) (auto simp: short_circuit.def partial_application.def)
+
+/// The frames an exception unwinds: all but a handler or the bottom of a
+/// deep handler's stack, which may catch it, a lazy value being forced,
+/// which records it, and the frames recording a spawned domain's outcome.
+fun unwinds : frame α → prop where
+  unwinds (Handler sym cases env) = ⊥ |
+  unwinds (Forcing b) = ⊥ |
+  unwinds (JoinWrite b) = ⊥ |
+  unwinds (DeepHandler value exception effect) = ⊥ |
+  unwinds (JoinStore b) = ⊥ |
+  unwinds f = ⊤
+
+context includes MachineNotation where
+
+  section Head steps
+
+  /// `⟨c; K⟩ ⟶[head_step p] ⟨c'; K'⟩`: under the policy `p`, the control
+  /// `c` with the frames `K` may step to `c'` with `K'`, whatever the
+  /// memory, the state and the rest of the thread.
+  ///
+  /// The rules are:
+  /// - an atom returns its value in the environment;
+  /// - a variable evaluates its path, a constant returns its value, a
+  ///   function returns its closure, and a primitive declared by `external`
+  ///   returns itself as a function, with the kind of result its
+  ///   declared type gives it ([`result_kind`]), unless it takes no
+  ///   arguments: then it is called where it is referenced, as
+  ///   `Translprim` compiles it, under a [`Declaring`] frame;
+  /// - an argument, attributes, type constraints, coercions,
+  ///   locally abstract types and polymorphic annotations evaluate what they
+  ///   annotate;
+  /// - a node with strict subterms evaluates them in the order of the
+  ///   policy, which must be a permutation of their positions, in a
+  ///   [`Gather`] frame, and then combines their values;
+  /// - a tuple, a constructor, a polymorphic variant and an immutable record
+  ///   return the structured value of their components;
+  /// - an `assert` whose condition is true returns `()`, and
+  ///   `[%extension_constructor C]` returns the slot of `C`;
+  /// - `e₁ && e₂` and `e₁ || e₂` applied directly ([`short_circuit`])
+  ///   evaluate `e₁` alone first, and then `e₂` only when `e₁` is `true`
+  ///   or `false` respectively, otherwise returning `e₁`'s value;
+  /// - `if` evaluates the branch its condition selects, a sequence its
+  ///   second expression, and `while` its body followed by the loop again
+  ///   until its condition is `false`, when it returns `()`;
+  /// - `for` evaluates its body with the index bound to each integer from
+  ///   the first bound to the second, upwards or downwards, under a
+  ///   [`ForLoop`] frame holding the next index, and then returns `()`;
+  /// - the copy of an immutable record replaces the fields given;
+  /// - a copy of cells returns the characters it loaded as a string, or
+  ///   stores the values it loaded into a block under a [`Writing`] frame,
+  ///   which returns its value once no value is left to store;
+  /// - `caml_blit_bytes` copies the cells of a byte sequence into a block,
+  ///   and `caml_blit_string` and `caml_fill_bytes` store the characters of
+  ///   a part of a string and copies of a character into a block, all
+  ///   unchecked, as the standard library checks the bounds before calling
+  ///   them;
+  /// - a field of an immutable record is its component, and so is the first
+  ///   field that `%field0` reads, and the atomic location of a field is
+  ///   the field's cell;
+  /// - an application whose arguments are all supplied applies the
+  ///   function to them, and so does a frame of remaining arguments to the
+  ///   function returned; a partial application applies its function to
+  ///   the arguments before the first omitted one unless all are for
+  ///   optional parameters, under an [`Omitting`] frame, which returns the
+  ///   [`Partial`] application of the value returned to the rest, or
+  ///   returns the partial application of the function itself, and a
+  ///   partial application applied to an argument gives it for the first
+  ///   omitted one and continues alike; a primitive applied to as many arguments as it
+  ///   takes is called by its name, the rules for each primitive being given
+  ///   with its subject, under a [`Declaring`] frame that returns a
+  ///   character declared as `int` as its code, and an `int` declared as
+  ///   `char` from `0` to `255` as the character with that code;
+  /// - a closure applied to an argument matches it against its first
+  ///   parameter or its cases, with a frame applying the result to the
+  ///   remaining arguments; an optional parameter with a default binds `v`
+  ///   for an argument `Some v`, and for `None` evaluates its default in the
+  ///   closure's environment under a [`Defaulting`] frame, which binds the
+  ///   value returned; the rest of a chain of parameters is a closure,
+  ///   and the end of the chain its body; a function of a `let rec` group is
+  ///   applied with the group's names bound to their closures;
+  /// - a `let` without `rec`, or a `let` item, evaluates the expression of
+  ///   its first binding in the order of the policy under a [`Binding`]
+  ///   frame, which matches the value returned against the binding's
+  ///   pattern;
+  /// - a `let rec` of functions binds them to their closures; one with
+  ///   other definitions defines them in the control [`DefiningValues`],
+  ///   evaluating a definition that does not use the group under a
+  ///   [`Computing`] frame, and once all are defined evaluates each
+  ///   constructive value's definition under a [`Filling`] frame, which
+  ///   initialises the block's cells with the components of the value
+  ///   returned, and under a [`RecursiveValues`] frame, which evaluates the
+  ///   next definition or the body;
+  /// - `match` and `try` evaluate their scrutinee under a handler frame,
+  ///   which matches the value returned against the value cases of `match`,
+  ///   or an exception raised against the exception cases of `match` or the
+  ///   cases of `try`, while a value returned through `try` passes on;
+  /// - the guard of a selected case evaluates its body when `true` and
+  ///   resumes the search among the later cases when `false`;
+  /// - a search that forced a lazy value resumes with the cell of the lazy
+  ///   value holding the value returned;
+  /// - the primitives `%raise`, `%reraise` and `%raise_notrace` raise their
+  ///   argument;
+  /// - a pure primitive returns the value that [`pure_call`] answers;
+  /// - an exception unwinds every frame but a handler, the bottom of a deep
+  ///   handler's stack, a lazy value being forced and the frames recording a
+  ///   spawned domain's outcome.
+  inductive head_step (p : policy α) : eq α ⇒ configuration_step α where
+    atom_value env x = Just v ⇒
+      ⟨Evaluating (Named.var x) env; K⟩ ⟶[head_step] ⟨Return v; K⟩ |
+    ⟨Evaluating (variable_expression path) env; K⟩ ⟶[head_step] ⟨Evaluating path env; K⟩ |
+    ⟨Evaluating (constant_expression c) env; K⟩ ⟶[head_step] ⟨Return (constant_value c); K⟩ |
+    primitive_arity primitive ≠ 0 ⇒ result_kind value_type kind ⇒
+      ⟨Evaluating (primitive_expression primitive path value_type) env; K⟩ ⟶[head_step]
+        ⟨Return (External primitive kind); K⟩ |
+    primitive_arity primitive = 0 ⇒ result_kind value_type kind ⇒
+      ⟨Evaluating (primitive_expression primitive path value_type) env; K⟩ ⟶[head_step]
+        ⟨Calling (primitive_name primitive) []; Declaring kind # K⟩ |
+    ⟨Evaluating (function_expression chain) env; K⟩ ⟶[head_step] ⟨Return (function_closure env chain); K⟩ |
+    ⟨Evaluating (supplied_argument label e) env; K⟩ ⟶[head_step] ⟨Evaluating e env; K⟩ |
+    ⟨Evaluating (attributed attributes e) env; K⟩ ⟶[head_step] ⟨Evaluating e env; K⟩ |
+    ⟨Evaluating (type_constraint e annotation) env; K⟩ ⟶[head_step] ⟨Evaluating e env; K⟩ |
+    ⟨Evaluating (coercion_expression e source target) env; K⟩ ⟶[head_step] ⟨Evaluating e env; K⟩ |
+    ⟨Evaluating (new_type text a e) env; K⟩ ⟶[head_step] ⟨Evaluating e env; K⟩ |
+    ⟨Evaluating (polymorphic_annotation e annotation) env; K⟩ ⟶[head_step] ⟨Evaluating e env; K⟩ |
+    strict_order sym ts strict ⇒
+      evaluation_order p (node sym ts) strict = i # order ⇒ permutation (i # order) strict ⇒
+      nth ts i = Just u ⇒
+      ⟨Evaluating (node sym ts) env; K⟩ ⟶[head_step]
+        ⟨Evaluating u env; Gather (node sym ts) env [] (i # order) # K⟩ |
+    strict_order sym ts [] ⇒
+      ⟨Evaluating (node sym ts) env; K⟩ ⟶[head_step] ⟨Combining (node sym ts) env []; K⟩ |
+    nth ts j = Just u ⇒
+      ⟨Return v; Gather (node sym ts) env done (i # j # order) # K⟩ ⟶[head_step]
+        ⟨Evaluating u env; Gather (node sym ts) env ((i, v) # done) (j # order) # K⟩ |
+    strict_order sym ts strict ⇒
+      Relation.related (λj w. lookup j ((i, v) # done) = Just w) strict vs ⇒
+      ⟨Return v; Gather (node sym ts) env done [i] # K⟩ ⟶[head_step] ⟨Combining (node sym ts) env vs; K⟩ |
+    ⟨Combining (tuple_expression labels ts) env vs; K⟩ ⟶[head_step] ⟨Return (Structured TupleShape vs); K⟩ |
+    ⟨Combining (assertion location e) env [boolean_value True]; K⟩ ⟶[head_step] ⟨Return unit_value; K⟩ |
+    ⟨Combining (extension_constructor_expression path) env [ExtensionSlot b]; K⟩ ⟶[head_step]
+      ⟨Return (ExtensionSlot b); K⟩ |
+    ¬extension_tag (constructor_tag c) ⇒
+      ⟨Combining (construct_expression c ts) env vs; K⟩ ⟶[head_step]
+        ⟨Return (Structured (ConstructorShape c) vs); K⟩ |
+    extension_tag (constructor_tag c) ⇒
+      ⟨Combining (construct_expression c ts) env (ExtensionSlot b # vs); K⟩ ⟶[head_step]
+        ⟨Return (Structured (ExtensionShape b) vs); K⟩ |
+    ⟨Combining (variant_expression tag argument) env vs; K⟩ ⟶[head_step]
+      ⟨Return (Structured (VariantShape tag) vs); K⟩ |
+    (∀label ← labels. label_mutability label = Immutable) ⇒
+      ⟨Combining (record_expression labels ts) env vs; K⟩ ⟶[head_step]
+        ⟨Return (Structured (RecordShape (labels_representation labels) [label_name label | label ← labels]) vs); K⟩ |
+    ⟨Combining (if_then_else c e₁ e₂) env [boolean_value True]; K⟩ ⟶[head_step] ⟨Evaluating e₁ env; K⟩ |
+    ⟨Combining (if_then_else c e₁ e₂) env [boolean_value False]; K⟩ ⟶[head_step] ⟨Evaluating e₂ env; K⟩ |
+    primitive_name primitive = "%sequand" ⇒
+      ⟨Combining (application (primitive_expression primitive path value_type) [first; second]) env
+          [boolean_value True]; K⟩ ⟶[head_step]
+        ⟨Evaluating second env; K⟩ |
+    primitive_name primitive = "%sequand" ⇒
+      ⟨Combining (application (primitive_expression primitive path value_type) [first; second]) env
+          [boolean_value False]; K⟩ ⟶[head_step]
+        ⟨Return (boolean_value False); K⟩ |
+    primitive_name primitive = "%sequor" ⇒
+      ⟨Combining (application (primitive_expression primitive path value_type) [first; second]) env
+          [boolean_value True]; K⟩ ⟶[head_step]
+        ⟨Return (boolean_value True); K⟩ |
+    primitive_name primitive = "%sequor" ⇒
+      ⟨Combining (application (primitive_expression primitive path value_type) [first; second]) env
+          [boolean_value False]; K⟩ ⟶[head_step]
+        ⟨Evaluating second env; K⟩ |
+    ⟨Combining (if_then c e) env [boolean_value True]; K⟩ ⟶[head_step] ⟨Evaluating e env; K⟩ |
+    ⟨Combining (if_then c e) env [boolean_value False]; K⟩ ⟶[head_step] ⟨Return unit_value; K⟩ |
+    ⟨Combining (sequence e₁ e₂) env [v]; K⟩ ⟶[head_step] ⟨Evaluating e₂ env; K⟩ |
+    ⟨Combining (while_loop c e) env [boolean_value True]; K⟩ ⟶[head_step]
+      ⟨Evaluating (sequence e (while_loop c e)) env; K⟩ |
+    ⟨Combining (while_loop c e) env [boolean_value False]; K⟩ ⟶[head_step] ⟨Return unit_value; K⟩ |
+    ⟨Combining (for_loop index d e₁ e₂ body) env [Integer first; Integer bound]; K⟩ ⟶[head_step]
+      ⟨Return unit_value; ForLoop d first bound body env # K⟩ |
+    i ≤ bound ⇒
+      ⟨Return v; ForLoop Upto i bound (Named.bind x e) env # K⟩ ⟶[head_step]
+        ⟨Evaluating e (env ++ [(x, Integer i)]); ForLoop Upto (i + 1) bound (Named.bind x e) env # K⟩ |
+    bound < i ⇒ ⟨Return v; ForLoop Upto i bound body env # K⟩ ⟶[head_step] ⟨Return unit_value; K⟩ |
+    bound ≤ i ⇒
+      ⟨Return v; ForLoop Downto i bound (Named.bind x e) env # K⟩ ⟶[head_step]
+        ⟨Evaluating e (env ++ [(x, Integer i)]); ForLoop Downto (i - 1) bound (Named.bind x e) env # K⟩ |
+    i < bound ⇒ ⟨Return v; ForLoop Downto i bound body env # K⟩ ⟶[head_step] ⟨Return unit_value; K⟩ |
+    ⟨Combining (record_update all_labels labels r fields) env (Structured (RecordShape representation names) vs # ws);
+        K⟩
+        ⟶[head_step]
+      ⟨Return (Structured (RecordShape representation names) (replace_fields vs labels ws)); K⟩ |
+    ⟨Copying [] [Char c | c ← characters] ToText; K⟩ ⟶[head_step] ⟨Return (Text (of_list characters)); K⟩ |
+    ⟨Copying [] vs (StoreInto b i); K⟩ ⟶[head_step] ⟨Return unit_value; Writing b i vs unit_value # K⟩ |
+    ⟨Return v; Writing b i [] w # K⟩ ⟶[head_step] ⟨Return w; K⟩ |
+    ⟨Calling "caml_blit_bytes" [Reference source; Integer (of_nat i); Reference b; Integer (of_nat j); Integer (of_nat n)];
+        K⟩ ⟶[head_step]
+      ⟨Copying (block_cells source i n) [] (StoreInto b j); K⟩ |
+    i + n ≤ size s ⇒
+      ⟨Calling "caml_blit_string" [Text s; Integer (of_nat i); Reference b; Integer (of_nat j); Integer (of_nat n)];
+          K⟩ ⟶[head_step]
+        ⟨Return unit_value; Writing b j [Char c | c ← slice s i n] unit_value # K⟩ |
+    ⟨Calling "caml_fill_bytes" [Reference b; Integer (of_nat i); Integer (of_nat n); Char c]; K⟩ ⟶[head_step]
+      ⟨Return unit_value; Writing b i (replicate n (Char c)) unit_value # K⟩ |
+    nth vs (label_position label) = Just v ⇒
+      ⟨Combining (field_access label e) env [Structured form vs]; K⟩ ⟶[head_step] ⟨Return v; K⟩ |
+    ⟨Calling "%field0" [Structured form (v # vs)]; K⟩ ⟶[head_step] ⟨Return v; K⟩ |
+    pure_call text vs (Outcome.Done v) ⇒ ⟨Calling text vs; K⟩ ⟶[head_step] ⟨Return v; K⟩ |
+    ⟨Combining (atomic_location label e) env [Reference b]; K⟩ ⟶[head_step]
+      ⟨Return (AtomicCell (field_location b label)); K⟩ |
+    length vs = length arguments ⇒
+      ⟨Combining (application function arguments) env (f # vs); K⟩ ⟶[head_step] ⟨Applying f vs; K⟩ |
+    ⟨Return f; ApplyRest vs # K⟩ ⟶[head_step] ⟨Applying f vs; K⟩ |
+    argument_slots arguments vs slots ⇒ awaited_arguments slots ≠ [] ⇒ optional_gathered slots ⇒
+      ⟨Combining (application function arguments) env (f # vs); K⟩ ⟶[head_step] ⟨Return (Partial f slots); K⟩ |
+    argument_slots arguments vs slots ⇒ awaited_arguments slots ≠ [] ⇒ ¬optional_gathered slots ⇒
+      ⟨Combining (application function arguments) env (f # vs); K⟩ ⟶[head_step]
+        ⟨Applying f (gathered_arguments slots); Omitting (awaited_arguments slots) # K⟩ |
+    awaited_arguments slots ≠ [] ⇒ awaited_arguments (supply_argument v slots) = [] ⇒
+      ⟨Applying (Partial f slots) (v # vs); K⟩ ⟶[head_step]
+        ⟨Applying f (gathered_arguments (supply_argument v slots)); remaining vs K⟩ |
+    awaited_arguments slots ≠ [] ⇒ awaited_arguments (supply_argument v slots) ≠ [] ⇒
+      optional_gathered (supply_argument v slots) ⇒
+      ⟨Applying (Partial f slots) (v # vs); K⟩ ⟶[head_step] ⟨Return (Partial f (supply_argument v slots)); remaining vs K⟩ |
+    awaited_arguments slots ≠ [] ⇒ awaited_arguments (supply_argument v slots) ≠ [] ⇒
+      ¬optional_gathered (supply_argument v slots) ⇒
+      ⟨Applying (Partial f slots) (v # vs); K⟩ ⟶[head_step]
+        ⟨Applying f (gathered_arguments (supply_argument v slots));
+          Omitting (awaited_arguments (supply_argument v slots)) # remaining vs K⟩ |
+    ⟨Return f; Omitting slots # K⟩ ⟶[head_step] ⟨Return (Partial f slots); K⟩ |
+    length vs = primitive_arity primitive ⇒
+      ⟨Applying (External primitive kind) vs; K⟩ ⟶[head_step]
+        ⟨Calling (primitive_name primitive) vs; Declaring kind # K⟩ |
+    ⟨Return (Char c); Declaring IntegerKind # K⟩ ⟶[head_step] ⟨Return (Integer (of_nat c)); K⟩ |
+    (∀c. v ≠ Char c) ⇒ ⟨Return v; Declaring IntegerKind # K⟩ ⟶[head_step] ⟨Return v; K⟩ |
+    c < 256 ⇒ ⟨Return (Integer (of_nat c)); Declaring CharacterKind # K⟩ ⟶[head_step] ⟨Return (Char c); K⟩ |
+    (∀n. v ≠ Integer n) ⇒ ⟨Return v; Declaring CharacterKind # K⟩ ⟶[head_step] ⟨Return v; K⟩ |
+    ⟨Return v; Declaring OtherKind # K⟩ ⟶[head_step] ⟨Return v; K⟩ |
+    ⟨Evaluating (function_body e) env; K⟩ ⟶[head_step] ⟨Evaluating e env; K⟩ |
+    ⟨Evaluating (parameter label location body) env; K⟩ ⟶[head_step]
+      ⟨Return (function_closure env (parameter label location body)); K⟩ |
+    ⟨Evaluating (optional_parameter label location default_value body) env; K⟩ ⟶[head_step]
+      ⟨Return (function_closure env (optional_parameter label location default_value body)); K⟩ |
+    ⟨Evaluating (function_cases location cases) env; K⟩ ⟶[head_step]
+      ⟨Return (function_closure env (function_cases location cases)); K⟩ |
+    ⟨Applying (Closure env (function_expression (parameter label location (scope xs [pattern; c])))) (v # vs); K⟩
+        ⟶[head_step]
+      ⟨Matching
+          (mk_case_search (Component (Parameter label location False)) ValueCases (Normal v)
+            [clause xs pattern Nothing c] env) [];
+        remaining vs K⟩ |
+    ⟨Applying (Closure env (function_expression (optional_parameter label location default_value body)))
+        (some_value v # vs); K⟩ ⟶[head_step]
+      ⟨Applying (Closure env (function_expression (parameter label location body))) (v # vs); K⟩ |
+    ⟨Applying (Closure env (function_expression (optional_parameter label location default_value body)))
+        (none_value # vs); K⟩ ⟶[head_step]
+      ⟨Evaluating default_value env;
+        Defaulting (Closure env (function_expression (parameter label location body))) vs # K⟩ |
+    ⟨Return v; Defaulting f vs # K⟩ ⟶[head_step] ⟨Applying f (v # vs); K⟩ |
+    ⟨Applying (Closure env (function_expression (function_cases location cases))) (v # vs); K⟩ ⟶[head_step]
+      ⟨Matching (mk_case_search (Component (FunctionCases location)) ValueCases (Normal v) cases env) [];
+        remaining vs K⟩ |
+    nth definitions i = Just d ⇒
+      ⟨Applying (RecursiveClosure env (scope names definitions) i) vs; K⟩ ⟶[head_step]
+        ⟨Applying (Closure (env ++ recursive_bindings env (scope names definitions) 0 names) d) vs; K⟩ |
+    t = nonrecursive_let locations bound (scope xs (ps ++ [body])) ∧ form = Expression (Let Nonrecursive locations) ∨
+        t = nonrecursive_definition locations bound (scope xs (ps ++ [body])) ∧ form = Item (Definition Nonrecursive locations) ⇒
+      evaluation_order p t [0 ..< length bound] = i # order ⇒ permutation (i # order) [0 ..< length bound] ⇒
+      nth bound i = Just e ⇒
+      ⟨Evaluating t env; K⟩ ⟶[head_step]
+        ⟨Evaluating e env; Binding (mk_binding_group form bound ps body) env [] (i # order) # K⟩ |
+    group_symbol group = Expression (Let Nonrecursive locations) ∧ sym = Expression (Let Nonrecursive [location]) ∨
+        group_symbol group = Item (Definition Nonrecursive locations) ∧ sym = Item (Definition Nonrecursive [location]) ⇒
+      nth (group_patterns group) i = Just bound_pattern ⇒ nth locations i = Just location ⇒
+      ⟨Return v; Binding group env binds (i # order) # K⟩ ⟶[head_step]
+        ⟨Matching (mk_case_search sym ValueCases (Normal v) [clause [] bound_pattern Nothing (group_body group)] env) [];
+          Binding group env binds (i # order) # K⟩ |
+    recursive_group xs ps es functions [] [] ⇒
+      ⟨Evaluating (recursive_let locations (scope xs (ps ++ es ++ [body]))) env; K⟩ ⟶[head_step]
+        ⟨Evaluating body (env ++ recursive_environment env functions [] [] [] []); K⟩ |
+    recursive_group xs ps es functions values others ⇒ values ++ others ≠ [] ⇒
+      ⟨Evaluating (recursive_let locations (scope xs (ps ++ es ++ [body]))) env; K⟩ ⟶[head_step]
+        ⟨DefiningValues (recursive_let locations (scope xs (ps ++ es ++ [body]))) env [] []; K⟩ |
+    recursive_group xs ps es functions values others ⇒ length allocated = length values ⇒
+      nth others (length computed) = Just (y, e) ⇒
+      ⟨DefiningValues (node sym [scope xs (ps ++ es ++ [body])]) env allocated computed; K⟩ ⟶[head_step]
+        ⟨Evaluating e env; Computing (node sym [scope xs (ps ++ es ++ [body])]) env allocated computed # K⟩ |
+    ⟨Return v; Computing t env allocated computed # K⟩ ⟶[head_step]
+      ⟨DefiningValues t env allocated (computed ++ [v]); K⟩ |
+    recursive_group xs ps es functions values others ⇒ length allocated = length values ⇒
+      length computed = length others ⇒ zip allocated [definition | (y, definition) ← values] = (b, e) # left ⇒
+      binding = recursive_environment env functions values allocated others computed ⇒
+      ⟨DefiningValues (recursive_let locations (scope xs (ps ++ es ++ [body]))) env allocated computed; K⟩
+        ⟶[head_step] ⟨Evaluating e (env ++ binding); Filling b # RecursiveValues left body (env ++ binding) # K⟩ |
+    recursive_group xs ps es functions [] others ⇒ length computed = length others ⇒
+      binding = recursive_environment env functions [] [] others computed ⇒
+      ⟨DefiningValues (recursive_let locations (scope xs (ps ++ es ++ [body]))) env [] computed; K⟩ ⟶[head_step]
+        ⟨Evaluating body (env ++ binding); K⟩ |
+    ⟨Return (Structured form ws); Filling b # K⟩ ⟶[head_step] ⟨Initialising b 0 ws (Stored b); K⟩ |
+    ⟨Initialising b i [] v; K⟩ ⟶[head_step] ⟨Return v; K⟩ |
+    ⟨Return v; RecursiveValues ((b, e) # left) body env # K⟩ ⟶[head_step]
+      ⟨Evaluating e env; Filling b # RecursiveValues left body env # K⟩ |
+    ⟨Return v; RecursiveValues [] body env # K⟩ ⟶[head_step] ⟨Evaluating body env; K⟩ |
+    ⟨Evaluating (match_expression location e cases) env; K⟩ ⟶[head_step]
+      ⟨Evaluating e env; Handler (Expression (Match location)) cases env # K⟩ |
+    ⟨Evaluating (try_expression e cases) env; K⟩ ⟶[head_step]
+      ⟨Evaluating e env; Handler (Expression Try) cases env # K⟩ |
+    ⟨Return v; Handler (Expression (Match location)) cases env # K⟩ ⟶[head_step]
+      ⟨Matching (mk_case_search (Expression (Match location)) ValueCases (Normal v) cases env) []; K⟩ |
+    ⟨Raise v; Handler (Expression (Match location)) cases env # K⟩ ⟶[head_step]
+      ⟨Matching (mk_case_search (Expression (Match location)) ValueCases (Exception v) cases env) []; K⟩ |
+    ⟨Return v; Handler (Expression Try) cases env # K⟩ ⟶[head_step] ⟨Return v; K⟩ |
+    ⟨Raise v; Handler (Expression Try) cases env # K⟩ ⟶[head_step]
+      ⟨Matching (mk_case_search (Expression Try) ExceptionCases (Normal v) cases env) []; K⟩ |
+    ⟨Return (boolean_value True); Guard e env search # K⟩ ⟶[head_step] ⟨Evaluating e env; K⟩ |
+    ⟨Return (boolean_value False); Guard e env search # K⟩ ⟶[head_step] ⟨Matching search []; K⟩ |
+    ⟨Return v; ResumeMatching b search loads # K⟩ ⟶[head_step]
+      ⟨Matching search ((mk_location b 0, Forced v) # loads); K⟩ |
+    text = "%raise" ∨ text = "%reraise" ∨ text = "%raise_notrace" ⇒
+      ⟨Calling text [v]; K⟩ ⟶[head_step] ⟨Raise v; K⟩ |
+    unwinds f ⇒ ⟨Raise v; f # K⟩ ⟶[head_step] ⟨Raise v; K⟩
+
+  section Inspecting steps
+
+  /// `⟨c; K⟩ ⟶[inspecting_step M m slots units] ⟨c'; K'⟩`: the control `c`
+  /// with the frames `K` may step to `c'` with `K'` after inspecting the
+  /// memory `m` of the model `M`, the slots `slots` of the predefined
+  /// exceptions and the modules `units` of the compilation units linked so
+  /// far, changing none of them.
+  ///
+  /// The rules are:
+  /// - `==` and `!=` (`%eq` and `%noteq`) answer as [`physically_equal`]
+  ///   allows;
+  /// - an `assert` whose condition is false raises `Assert_failure` with
+  ///   its location ([`assert_failure_value`]), as compiled without
+  ///   `-noassert`;
+  /// - the path of a predefined exception returns its slot, and a pure
+  ///   primitive whose [`pure_call`] answer is a predefined exception raises
+  ///   it with its slot;
+  /// - a field of an immutable value built by a recursive definition is
+  ///   read from its fixed cell, by a field access or by `%field0`;
+  /// - `%array_length`, `%floatarray_length` and `%bytes_length` read the
+  ///   number of cells from the block's header;
+  /// - the copy of a record with a mutable field and `%bytes_to_string`
+  ///   copy all the cells of the block, whose number the header gives;
+  /// - the checked accesses `%array_safe_get`, `%array_safe_set`, their
+  ///   `%floatarray_` forms, `%bytes_safe_get` and `%bytes_safe_set` raise
+  ///   `Invalid_argument "index out of bounds"` for an index outside the
+  ///   block, and `caml_array_make`, `caml_create_bytes` and
+  ///   `caml_floatarray_create` raise `Invalid_argument "Array.make"`,
+  ///   `Invalid_argument "Bytes.create"` and
+  ///   `Invalid_argument "Float.Array.create"` for a negative length;
+  /// - a search selects a case as [`selects`] does: it evaluates the body of
+  ///   the case with the pattern's bindings, or first its guard, under a
+  ///   frame that resumes the search among the later cases; when every case
+  ///   fails, a value raises `Match_failure` and an exception is raised
+  ///   again;
+  /// - the search of a binding of a `let`, or of a `let` item, adds the
+  ///   pattern's bindings under its [`Binding`] frame and evaluates the
+  ///   next binding's expression, or, after the last, the body of the
+  ///   `let` with the bindings of all its patterns;
+  /// - a search whose pattern needs the value of a lazy value forces it
+  ///   under a [`ResumeMatching`] frame.
+  inductive inspecting_step (M : machine_memory σ ν α) (m : σ) (slots : exception_slots) (units : linked_modules α) :
+      eq α ⇒ configuration_step α where
+    lookup text slots = Just b ⇒
+      ⟨Evaluating (exception_slot text) env; K⟩ ⟶[inspecting_step] ⟨Return (ExtensionSlot b); K⟩ |
+    fixed_content M m (field_location b label) = Just v ⇒
+      ⟨Combining (field_access label e) env [Stored b]; K⟩ ⟶[inspecting_step] ⟨Return v; K⟩ |
+    fixed_content M m (mk_location b 0) = Just v ⇒
+      ⟨Calling "%field0" [Stored b]; K⟩ ⟶[inspecting_step] ⟨Return v; K⟩ |
+    text ∈ ["%array_length"; "%floatarray_length"] ⇒ header M m b = Just (ArrayBlock, n) ⇒
+      ⟨Calling text [Reference b]; K⟩ ⟶[inspecting_step] ⟨Return (Integer (of_nat n)); K⟩ |
+    header M m b = Just (ByteBlock, n) ⇒
+      ⟨Calling "%bytes_length" [Reference b]; K⟩ ⟶[inspecting_step] ⟨Return (Integer (of_nat n)); K⟩ |
+    header M m b = Just (MutableBlock (RecordShape representation names), n) ⇒
+      ⟨Combining (record_update all_labels labels r fields) env (Reference b # ws); K⟩ ⟶[inspecting_step]
+        ⟨Copying (block_cells b 0 n) [] (CopyRecord (RecordShape representation names) all_labels labels ws); K⟩ |
+    header M m b = Just (ByteBlock, n) ⇒
+      ⟨Calling "%bytes_to_string" [Reference b]; K⟩ ⟶[inspecting_step]
+        ⟨Copying (block_cells b 0 n) [] ToText; K⟩ |
+    text ∈ ["%array_safe_get"; "%array_safe_set"; "%floatarray_safe_get"; "%floatarray_safe_set"; "%bytes_safe_get";
+        "%bytes_safe_set"] ⇒
+      out_of_bounds M m b i ⇒ lookup "Invalid_argument" slots = Just slot ⇒
+      ⟨Calling text (Reference b # Integer i # arguments); K⟩ ⟶[inspecting_step]
+        ⟨Raise (invalid_argument_value slot "index out of bounds"); K⟩ |
+    pure_call text vs (Outcome.Fail (c, arguments)) ⇒ lookup (constructor_name c) slots = Just slot ⇒
+      ⟨Calling text vs; K⟩ ⟶[inspecting_step] ⟨Raise (Structured (ExtensionShape slot) arguments); K⟩ |
+    n < 0 ⇒ lookup "Invalid_argument" slots = Just slot ⇒
+      ⟨Calling "caml_array_make" [Integer n; v]; K⟩ ⟶[inspecting_step]
+        ⟨Raise (invalid_argument_value slot "Array.make"); K⟩ |
+    n < 0 ⇒ lookup "Invalid_argument" slots = Just slot ⇒
+      ⟨Calling "caml_create_bytes" [Integer n]; K⟩ ⟶[inspecting_step]
+        ⟨Raise (invalid_argument_value slot "Bytes.create"); K⟩ |
+    n < 0 ⇒ lookup "Invalid_argument" slots = Just slot ⇒
+      ⟨Calling "caml_floatarray_create" [Integer n]; K⟩ ⟶[inspecting_step]
+        ⟨Raise (invalid_argument_value slot "Float.Array.create"); K⟩ |
+    lookup "Assert_failure" slots = Just slot ⇒
+      ⟨Combining (assertion location e) env [boolean_value False]; K⟩ ⟶[inspecting_step]
+        ⟨Raise (assert_failure_value slot location); K⟩ |
+    physically_equal header_shape M m v w b ⇒
+      ⟨Calling "%eq" [v; w]; K⟩ ⟶[inspecting_step] ⟨Return (boolean_value b); K⟩ |
+    physically_equal header_shape M m v w b ⇒
+      ⟨Calling "%noteq" [v; w]; K⟩ ⟶[inspecting_step] ⟨Return (boolean_value (notb b)); K⟩ |
+    selects (inspection_of M m slots units (search_environment search) loads) (search_cases search)
+        (search_scrutinee search) (Selected i xs binding Nothing e) ⇒
+      ¬binding_symbol (search_symbol search) ⇒
+      ⟨Matching search loads; K⟩ ⟶[inspecting_step] ⟨Evaluating e (search_environment search ++ binding); K⟩ |
+    selects (inspection_of M m slots units (search_environment search) loads) (search_cases search)
+        (search_scrutinee search) (Selected i xs binding (Just g) e) ⇒
+      ¬binding_symbol (search_symbol search) ⇒
+      ⟨Matching search loads; K⟩ ⟶[inspecting_step]
+        ⟨Evaluating g (search_environment search ++ binding);
+          Guard e (search_environment search ++ binding)
+            (with_search_cases (drop (Suc i) (search_cases search)) search) # K⟩ |
+    selects (inspection_of M m slots units (search_environment search) loads) (search_cases search)
+        (search_scrutinee search) Exhausted ⇒
+      search_kind search = ValueCases ⇒ search_location (search_symbol search) = Just location ⇒
+      unhandled (inspection_of M m slots units (search_environment search) loads) location (search_scrutinee search)
+        (Exception x) ⇒
+      ⟨Matching search loads; K⟩ ⟶[inspecting_step] ⟨Raise x; K⟩ |
+    selects (inspection_of M m slots units (search_environment search) loads) (search_cases search)
+        (search_scrutinee search) (Selected i ys binding Nothing e) ⇒
+      binding_symbol (search_symbol search) ⇒
+      nth (group_expressions group) j = Just u ⇒
+      ⟨Matching search loads; Binding group env binds (current # j # order) # K⟩ ⟶[inspecting_step]
+        ⟨Evaluating u env; Binding group env (binds ++ binding) (j # order) # K⟩ |
+    selects (inspection_of M m slots units (search_environment search) loads) (search_cases search)
+        (search_scrutinee search) (Selected i ys binding Nothing e) ⇒
+      binding_symbol (search_symbol search) ⇒ group_symbol group = Expression (Let Nonrecursive locations) ⇒
+      ⟨Matching search loads; Binding group env binds [j] # K⟩ ⟶[inspecting_step]
+        ⟨Evaluating e (env ++ binds ++ binding); K⟩ |
+    selects (inspection_of M m slots units (search_environment search) loads) (search_cases search)
+        (search_scrutinee search) Exhausted ⇒
+      search_kind search = ExceptionCases ⇒ search_scrutinee search = Normal x ⇒
+      ⟨Matching search loads; K⟩ ⟶[inspecting_step] ⟨Raise x; K⟩ |
+    selects (inspection_of M m slots units (search_environment search) loads) (search_cases search)
+        (search_scrutinee search) (Wanted (Force b)) ⇒
+      ⟨Matching search loads; K⟩ ⟶[inspecting_step]
+        ⟨Calling "%lazy_force" [Reference b]; ResumeMatching b search loads # K⟩
+
+  section Access steps
+
+  /// `⟨c; K; m; V⟩ ⟶[access_step p M slots units] ⟨c'; K'; m'; V'⟩`: under
+  /// the policy `p`, the control `c` with the frames `K` may step to `c'`
+  /// with `K'` by exactly one access of the memory model `M`, from the
+  /// memory `m` and the thread's view `V` to `m'` and `V'`, the predefined
+  /// exceptions having their slots among `slots` and the compilation units
+  /// linked their modules among `units`.
+  ///
+  /// The rules are:
+  /// - a cell that a search needs is loaded, nonatomically, and recorded
+  ///   with the search;
+  /// - the blocks of the constructive values of a `let rec` are allocated
+  ///   one at a time, each immutable with its cells empty, and the cells of
+  ///   a block being filled are initialised one at a time;
+  /// - a record with a mutable field is allocated as a mutable block of its
+  ///   fields, and a mutable array as an array block of its elements;
+  /// - a field of mutable data is loaded, atomically when the field is
+  ///   atomic;
+  /// - a nonatomic assignment claims the field's cell and then stores the
+  ///   value in it, and an atomic one stores it at once, both returning
+  ///   `()`;
+  /// - `%makemutable`, which `ref` and the records of one mutable field
+  ///   are, and `caml_atomic_make_contended` allocate a block of one
+  ///   mutable cell with the header of a `ref`, `%field0` loads that cell
+  ///   and `%setfield0` claims it and then stores into it, while `%incr`
+  ///   and `%decr`, which `incr` and `decr` are, load the integer in it and
+  ///   then assign it the next or the previous integer as `%setfield0` does;
+  /// - `caml_array_make` allocates an array of its length holding the
+  ///   value, and `caml_create_bytes` a byte sequence of its length holding
+  ///   any characters, the runtime leaving them uninitialised, and
+  ///   `caml_floatarray_create` an array of its length holding any floats;
+  /// - `%array_safe_get`, `%array_unsafe_get`, their `%floatarray_` forms,
+  ///   `%bytes_safe_get` and `%bytes_unsafe_get` load the cell at the index,
+  ///   the safe ones within
+  ///   the block, and the setters claim the cell and then store into it,
+  ///   the unsafe ones being stuck where the block has no cell, a byte
+  ///   sequence storing the [`stored_byte`] of the value;
+  /// - the primitives of `Atomic.Loc` access the atomic location
+  ///   atomically: `%atomic_load_loc` loads it, `%atomic_exchange_loc`
+  ///   updates it by [`exchange_change`], answering the old value,
+  ///   `%atomic_cas_loc` by [`compare_and_set_change`] under physical
+  ///   equality, answering whether it replaced the value, and
+  ///   `%atomic_fetch_add_loc` by [`fetch_and_add_change`], answering the
+  ///   old integer;
+  /// - a copy of cells loads the next cell, nonatomically, and the copy of a
+  ///   record with a mutable field then allocates the copy with
+  ///   [`copied_cells`];
+  /// - a [`Writing`] frame claims the next cell and then stores the next
+  ///   value in it;
+  /// - `%bytes_of_string` allocates a byte sequence holding the characters
+  ///   of the string. The compiler's cast shares the string's memory, but
+  ///   a program may not change the bytes it returns, so a fresh copy
+  ///   behaves the same;
+  /// - `lazy e` allocates a lazy value [`Suspended`] on `e` with the
+  ///   bindings of its free atoms, and `%lazy_force`, which `Lazy.force` is,
+  ///   begins forcing it by [`begin_forcing`]: a suspended expression is
+  ///   then evaluated under a [`Forcing`] frame, a value forced is returned,
+  ///   an exception recorded is raised again, and a lazy value being forced
+  ///   raises `CamlinternalLazy.Undefined`, the exception `Lazy.Undefined`,
+  ///   when that unit is linked;
+  /// - a [`Forcing`] frame records the value returned as [`Forced`], or the
+  ///   exception raised as [`Failed`], atomically.
+  inductive access_step (p : policy α) (M : machine_memory σ ν α) (slots : exception_slots)
+      (units : linked_modules α) : eq α ⇒ access_relation α σ ν where
+    selects (inspection_of M m slots units (search_environment search) loads) (search_cases search)
+        (search_scrutinee search) (Wanted (Read l)) ⇒
+      memory_step M m V (Load Nonatomic l) m' V' (Loaded v) ⇒
+      ⟨Matching search loads; K; m; V⟩ ⟶[access_step] ⟨Matching search ((l, v) # loads); K; m'; V'⟩ |
+    recursive_group xs ps es functions values others ⇒ nth values (length allocated) = Just (y, e) ⇒
+      constructive e form n ⇒
+      memory_step M m V (Allocate (ImmutableBlock form) (replicate n (Fixed, Nothing))) m' V' (Allocated b) ⇒
+      ⟨DefiningValues (node sym [scope xs (ps ++ es ++ [body])]) env allocated []; K; m; V⟩ ⟶[access_step]
+        ⟨DefiningValues (node sym [scope xs (ps ++ es ++ [body])]) env (allocated ++ [b]) []; K; m'; V'⟩ |
+    memory_step M m V (Initialise (mk_location b i) w) m' V' Done ⇒
+      ⟨Initialising b i (w # ws) v; K; m; V⟩ ⟶[access_step] ⟨Initialising b (Suc i) ws v; K; m'; V'⟩ |
+    ¬(∀label ← labels. label_mutability label = Immutable) ⇒
+      memory_step M m V
+          (Allocate (MutableBlock (RecordShape (labels_representation labels) [label_name label | label ← labels]))
+            (field_cells p labels vs))
+          m' V' (Allocated b) ⇒
+      ⟨Combining (record_expression labels ts) env vs; K; m; V⟩ ⟶[access_step] ⟨Return (Reference b); K; m'; V'⟩ |
+    memory_step M m V (Allocate ArrayBlock [(Ordinary, Just v) | v ← vs]) m' V' (Allocated b) ⇒
+      ⟨Combining (array_expression Mutable ts) env vs; K; m; V⟩ ⟶[access_step]
+        ⟨Return (Reference b); K; m'; V'⟩ |
+    memory_step M m V (Load (label_atomicity label) (field_location b label)) m' V' (Loaded v) ⇒
+      ⟨Combining (field_access label e) env [Reference b]; K; m; V⟩ ⟶[access_step] ⟨Return v; K; m'; V'⟩ |
+    label_atomicity label = Nonatomic ⇒
+      memory_step M m V (Claim (field_location b label)) m' V' Done ⇒
+      ⟨Combining (field_assignment label e e') env [Reference b; v]; K; m; V⟩ ⟶[access_step]
+        ⟨Storing (field_location b label) v; K; m'; V'⟩ |
+    memory_step M m V (Store Nonatomic l v) m' V' Done ⇒
+      ⟨Storing l v; K; m; V⟩ ⟶[access_step] ⟨Return unit_value; K; m'; V'⟩ |
+    label_atomicity label = Atomic ⇒
+      memory_step M m V (Store Atomic (field_location b label) v) m' V' Done ⇒
+      ⟨Combining (field_assignment label e e') env [Reference b; v]; K; m; V⟩ ⟶[access_step]
+        ⟨Return unit_value; K; m'; V'⟩ |
+    text = "%makemutable" ∨ text = "caml_atomic_make_contended" ⇒
+      memory_step M m V (Allocate reference_header [(Ordinary, Just v)]) m' V' (Allocated b) ⇒
+      ⟨Calling text [v]; K; m; V⟩ ⟶[access_step] ⟨Return (Reference b); K; m'; V'⟩ |
+    memory_step M m V (Load Nonatomic (mk_location b 0)) m' V' (Loaded v) ⇒
+      ⟨Calling "%field0" [Reference b]; K; m; V⟩ ⟶[access_step] ⟨Return v; K; m'; V'⟩ |
+    memory_step M m V (Claim (mk_location b 0)) m' V' Done ⇒
+      ⟨Calling "%setfield0" [Reference b; v]; K; m; V⟩ ⟶[access_step] ⟨Storing (mk_location b 0) v; K; m'; V'⟩ |
+    memory_step M m V (Load Nonatomic (mk_location b 0)) m' V' (Loaded (int_value x)) ⇒
+      ⟨Calling "%incr" [Reference b]; K; m; V⟩ ⟶[access_step]
+        ⟨Calling "%setfield0" [Reference b; int_value (x + 1)]; K; m'; V'⟩ |
+    memory_step M m V (Load Nonatomic (mk_location b 0)) m' V' (Loaded (int_value x)) ⇒
+      ⟨Calling "%decr" [Reference b]; K; m; V⟩ ⟶[access_step]
+        ⟨Calling "%setfield0" [Reference b; int_value (x - 1)]; K; m'; V'⟩ |
+    memory_step M m V (Allocate ArrayBlock (replicate n (Ordinary, Just v))) m' V' (Allocated b) ⇒
+      ⟨Calling "caml_array_make" [Integer (of_nat n); v]; K; m; V⟩ ⟶[access_step]
+        ⟨Return (Reference b); K; m'; V'⟩ |
+    length characters = n ⇒ (∀c ← characters. c < 256) ⇒
+      memory_step M m V (Allocate ByteBlock [(Ordinary, Just (Char c)) | c ← characters]) m' V' (Allocated b) ⇒
+      ⟨Calling "caml_create_bytes" [Integer (of_nat n)]; K; m; V⟩ ⟶[access_step]
+        ⟨Return (Reference b); K; m'; V'⟩ |
+    length floats = n ⇒
+      memory_step M m V (Allocate ArrayBlock [(Ordinary, Just (Floating x)) | x ← floats]) m' V' (Allocated b) ⇒
+      ⟨Calling "caml_floatarray_create" [Integer (of_nat n)]; K; m; V⟩ ⟶[access_step]
+        ⟨Return (Reference b); K; m'; V'⟩ |
+    text ∈ ["%array_safe_get"; "%floatarray_safe_get"; "%bytes_safe_get"] ⇒ within_bounds M m b k ⇒
+      memory_step M m V (Load Nonatomic (mk_location b k)) m' V' (Loaded v) ⇒
+      ⟨Calling text [Reference b; Integer (of_nat k)]; K; m; V⟩ ⟶[access_step] ⟨Return v; K; m'; V'⟩ |
+    text ∈ ["%array_unsafe_get"; "%floatarray_unsafe_get"; "%bytes_unsafe_get"] ⇒
+      memory_step M m V (Load Nonatomic (mk_location b k)) m' V' (Loaded v) ⇒
+      ⟨Calling text [Reference b; Integer (of_nat k)]; K; m; V⟩ ⟶[access_step] ⟨Return v; K; m'; V'⟩ |
+    within_bounds M m b k ⇒ stored_byte v c ⇒
+      memory_step M m V (Claim (mk_location b k)) m' V' Done ⇒
+      ⟨Calling "%bytes_safe_set" [Reference b; Integer (of_nat k); v]; K; m; V⟩ ⟶[access_step]
+        ⟨Storing (mk_location b k) (Char c); K; m'; V'⟩ |
+    stored_byte v c ⇒ memory_step M m V (Claim (mk_location b k)) m' V' Done ⇒
+      ⟨Calling "%bytes_unsafe_set" [Reference b; Integer (of_nat k); v]; K; m; V⟩ ⟶[access_step]
+        ⟨Storing (mk_location b k) (Char c); K; m'; V'⟩ |
+    text ∈ ["%array_safe_set"; "%floatarray_safe_set"] ⇒ within_bounds M m b k ⇒
+      memory_step M m V (Claim (mk_location b k)) m' V' Done ⇒
+      ⟨Calling text [Reference b; Integer (of_nat k); v]; K; m; V⟩ ⟶[access_step]
+        ⟨Storing (mk_location b k) v; K; m'; V'⟩ |
+    text ∈ ["%array_unsafe_set"; "%floatarray_unsafe_set"] ⇒
+      memory_step M m V (Claim (mk_location b k)) m' V' Done ⇒
+      ⟨Calling text [Reference b; Integer (of_nat k); v]; K; m; V⟩ ⟶[access_step]
+        ⟨Storing (mk_location b k) v; K; m'; V'⟩ |
+    memory_step M m V (Load Atomic l) m' V' (Loaded v) ⇒
+      ⟨Calling "%atomic_load_loc" [AtomicCell l]; K; m; V⟩ ⟶[access_step] ⟨Return v; K; m'; V'⟩ |
+    memory_step M m V (Update l (exchange_change w)) m' V' (Updated v x) ⇒
+      ⟨Calling "%atomic_exchange_loc" [AtomicCell l; w]; K; m; V⟩ ⟶[access_step] ⟨Return v; K; m'; V'⟩ |
+    memory_step M m V (Update l (compare_and_set_change (physically_equal header_shape M m) expected desired))
+        m' V' (Updated v (Just w)) ⇒
+      ⟨Calling "%atomic_cas_loc" [AtomicCell l; expected; desired]; K; m; V⟩ ⟶[access_step]
+        ⟨Return (boolean_value True); K; m'; V'⟩ |
+    memory_step M m V (Update l (compare_and_set_change (physically_equal header_shape M m) expected desired))
+        m' V' (Updated v Nothing) ⇒
+      ⟨Calling "%atomic_cas_loc" [AtomicCell l; expected; desired]; K; m; V⟩ ⟶[access_step]
+        ⟨Return (boolean_value False); K; m'; V'⟩ |
+    memory_step M m V (Update l (fetch_and_add_change increment)) m' V' (Updated v x) ⇒
+      ⟨Calling "%atomic_fetch_add_loc" [AtomicCell l; int_value increment]; K; m; V⟩ ⟶[access_step]
+        ⟨Return v; K; m'; V'⟩ |
+    memory_step M m V (Load Nonatomic l) m' V' (Loaded v) ⇒
+      ⟨Copying (l # ls) vs purpose; K; m; V⟩ ⟶[access_step] ⟨Copying ls (vs ++ [v]) purpose; K; m'; V'⟩ |
+    memory_step M m V (Allocate (MutableBlock form) (copied_cells p all_labels labels vs ws)) m' V' (Allocated b) ⇒
+      ⟨Copying [] vs (CopyRecord form all_labels labels ws); K; m; V⟩ ⟶[access_step]
+        ⟨Return (Reference b); K; m'; V'⟩ |
+    memory_step M m V (Claim (mk_location b i)) m' V' Done ⇒
+      ⟨Return u; Writing b i (v # vs) w # K; m; V⟩ ⟶[access_step]
+        ⟨Storing (mk_location b i) v; Writing b (Suc i) vs w # K; m'; V'⟩ |
+    memory_step M m V (Allocate ByteBlock [(Ordinary, Just (Char c)) | c ← to_list s]) m' V' (Allocated b) ⇒
+      ⟨Calling "%bytes_of_string" [Text s]; K; m; V⟩ ⟶[access_step] ⟨Return (Reference b); K; m'; V'⟩ |
+    memory_step M m V (Allocate LazyBlock [(Ordinary, Just (Suspended (captured env (lazy_expression e)) e))]) m' V'
+        (Allocated b) ⇒
+      ⟨Evaluating (lazy_expression e) env; K; m; V⟩ ⟶[access_step] ⟨Return (Reference b); K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) begin_forcing) m' V' (Updated (Suspended env e) (Just w)) ⇒
+      ⟨Calling "%lazy_force" [Reference b]; K; m; V⟩ ⟶[access_step] ⟨Evaluating e env; Forcing b # K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) begin_forcing) m' V' (Updated (Forced v) Nothing) ⇒
+      ⟨Calling "%lazy_force" [Reference b]; K; m; V⟩ ⟶[access_step] ⟨Return v; K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) begin_forcing) m' V' (Updated (Failed x) Nothing) ⇒
+      ⟨Calling "%lazy_force" [Reference b]; K; m; V⟩ ⟶[access_step] ⟨Raise x; K; m'; V'⟩ |
+    lookup "CamlinternalLazy" units = Just (ModuleComponents components) ⇒
+      lookup ("Undefined", ExtensionNamespace) components = Just (ExtensionSlot slot) ⇒
+      memory_step M m V (Update (mk_location b 0) begin_forcing) m' V' (Updated BeingForced Nothing) ⇒
+      ⟨Calling "%lazy_force" [Reference b]; K; m; V⟩ ⟶[access_step]
+        ⟨Raise (Structured (ExtensionShape slot) []); K; m'; V'⟩ |
+    memory_step M m V (Store Atomic (mk_location b 0) (Forced v)) m' V' Done ⇒
+      ⟨Return v; Forcing b # K; m; V⟩ ⟶[access_step] ⟨Return v; K; m'; V'⟩ |
+    memory_step M m V (Store Atomic (mk_location b 0) (Failed x)) m' V' Done ⇒
+      ⟨Raise x; Forcing b # K; m; V⟩ ⟶[access_step] ⟨Raise x; K; m'; V'⟩
+
+  section Core steps
+
+  /// `(t, s) ⟶[core_step p M] (t', s') ⊳ forks`: under the policy `p` and
+  /// the memory model `M`, the thread `t` in the state `s` may step to the
+  /// thread `t'` in the state `s'`, starting the threads `forks`.
+  ///
+  /// A head step and an inspecting step change only the control and the
+  /// frames of the thread, an access step also its view and the memory of
+  /// the state, and none starts a thread.
+  inductive core_step (p : policy α) (M : machine_memory σ ν α) : eq α ⇒ thread_relation α σ ν where
+    ⟨c; K⟩ ⟶[head_step p] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[core_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K⟩ ⟶[inspecting_step M (state_memory s) (predefined_slots s) (linked_units s)] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[core_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K; state_memory s; V⟩ ⟶[access_step p M (predefined_slots s) (linked_units s)] ⟨c'; K'; m'; V'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[core_step]
+        (mk_thread c' K' V' domain storage, with_state_memory m' s) ⊳ []
+
+  section Immediate steps
+
+  /// The symbols of the expressions that take one immediate step: a
+  /// constant, a primitive, a function, a variable path, an argument, a
+  /// function body, and the annotations that evaluation ignores.
+  fun immediate_symbol : symbol → prop where
+    immediate_symbol (Expression (Constant c)) = ⊤ |
+    immediate_symbol (Expression (Primitive primitive)) = ⊤ |
+    immediate_symbol (Expression Function) = ⊤ |
+    immediate_symbol (Expression Variable) = ⊤ |
+    immediate_symbol (Expression TypeConstraint) = ⊤ |
+    immediate_symbol (Expression (Coercion b)) = ⊤ |
+    immediate_symbol (Expression (PolymorphicAnnotation b)) = ⊤ |
+    immediate_symbol (Attributed attributes) = ⊤ |
+    immediate_symbol (Component (Argument label)) = ⊤ |
+    immediate_symbol (Component FunctionBody) = ⊤ |
+    immediate_symbol s = ⊥
+
+  /// `immediate_step env e c`: in the environment `env` the expression `e`
+  /// takes one head step to the control `c`, keeping its frames, and this is
+  /// its only step ([`theory@Language.OCaml.Semantics.Language`]). A bound
+  /// atom, a constant, a
+  /// primitive that takes arguments and a function return their values; a
+  /// variable path, an
+  /// argument, a function body, a type constraint, a coercion and
+  /// a polymorphic annotation evaluate the expression they hold. A locally
+  /// abstract type `(type a)` is not included: its binder may be renamed,
+  /// so its step is determined only up to the renaming.
+  inductive immediate_step : eq α ⇒ environment α → term α → control α → prop where
+    atom_value env x = Just v ⇒ immediate_step env (Named.var x) (Return v) |
+    immediate_step env (constant_expression c) (Return (constant_value c)) |
+    primitive_arity primitive ≠ 0 ⇒ result_kind value_type kind ⇒
+      immediate_step env (primitive_expression primitive path value_type) (Return (External primitive kind)) |
+    immediate_step env (function_expression chain) (Return (function_closure env chain)) |
+    immediate_step env (variable_expression path) (Evaluating path env) |
+    immediate_step env (supplied_argument label e) (Evaluating e env) |
+    immediate_step env (attributed attributes e) (Evaluating e env) |
+    immediate_step env (type_constraint e annotation) (Evaluating e env) |
+    immediate_step env (coercion_expression e source target) (Evaluating e env) |
+    immediate_step env (polymorphic_annotation e annotation) (Evaluating e env) |
+    immediate_step env (function_body e) (Evaluating e env)
+
+  /// An expression with an immediate step is a variable or a node of an
+  /// immediate symbol.
+  lemma immediate_node:
+      fixes α : {eq}
+    assumes immediate_step env e c
+      shows (∃x. e = Named.var x) ∨ ∃s ts. e = node s ts ∧ immediate_symbol s
+  using assms
+  by (induct rule: immediate_step.induct) (auto simp: constant_expression.def variable_expression.def
+    primitive_expression.def function_expression.def supplied_argument.def attributed.def
+    type_constraint.def function_body.def dest: coercion_expression_node polymorphic_annotation_node)
+
+  /// An immediate step is a head step under any frames.
+  lemma immediate_head:
+      fixes α : {eq}
+    assumes immediate_step env e c
+      shows ⟨Evaluating e env; K⟩ ⟶[head_step p] ⟨c; K⟩
+  using assms
+  by (induct rule: immediate_step.induct) (auto intro: head_step.intros)
+
+  /// A head step from an expression with an immediate step is that step.
+  lemma immediate_head_source:
+      fixes α : {eq}
+    assumes step: head_step p x y
+        and control: configuration_control x = Evaluating e env
+        and immediate: immediate_step env e c
+      shows y = ⟨c; configuration_frames x⟩
+  using step control immediate
+  by (induct rule: head_step.induct; safe; auto simp: immediate_step.cases constant_expression.def
+    variable_expression.def primitive_expression.def function_expression.def supplied_argument.def
+    attributed.def type_constraint.def new_type.def function_body.def parameter.def optional_parameter.def
+    function_cases.def recursive_let.def match_expression.def try_expression.def nonrecursive_let.def
+    nonrecursive_definition.def intro: result_kind_unique
+    dest: coercion_expression_node polymorphic_annotation_node strict_order_positions)
+
+  /// An immediate step is the only head step of its expression.
+  lemma immediate_head_only:
+      fixes α : {eq}
+    assumes immediate: immediate_step env e c
+        and step: ⟨Evaluating e env; K⟩ ⟶[head_step p] y
+      shows y = ⟨c; K⟩
+  proof -
+    have control: configuration_control ⟨Evaluating e env; K⟩ = Evaluating e env
+      by simp
+    show ?thesis
+      using immediate_head_source[OF step control immediate]
+      by simp
+  qed
+
+  /// No inspecting step starts from an expression with an immediate step.
+  lemma immediate_inspecting:
+      fixes α : {eq}
+    assumes immediate: immediate_step env e c
+        and step: inspecting_step M m slots units x y
+        and control: configuration_control x = Evaluating e env
+      shows ⊥
+  using step control immediate_node[OF immediate]
+  by (induct rule: inspecting_step.induct; safe; auto simp: exception_slot.def predefined.def)
+
+  /// No access step starts from an expression with an immediate step.
+  lemma immediate_access:
+      fixes α : {eq}
+    assumes immediate: immediate_step env e c
+        and step: access_step p M slots units x m V y m' V'
+        and control: configuration_control x = Evaluating e env
+      shows ⊥
+  using step control immediate_node[OF immediate]
+  by (induct rule: access_step.induct; safe; auto simp: lazy_expression.def)
+
+  /// The core steps of an expression with an immediate step are exactly
+  /// that step.
+  lemma immediate_core_only:
+      fixes α : {eq}
+    assumes immediate: immediate_step env e c
+        and step: (mk_thread (Evaluating e env) K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks
+      shows t' = mk_thread c K V domain storage ∧ s' = s ∧ forks = []
+  using step
+  by (auto simp only: core_step.cases thread.injective configuration.injective configuration_control.simps
+    dest: immediate_head_only[OF immediate] immediate_inspecting[OF immediate] immediate_access[OF immediate])
+
+  section Nonrecursive binding groups
+
+  /// The chosen opening of a nonrecursive binding group is kept even when
+  /// the source is written using different bound atoms. Its first operand
+  /// runs in the original environment, with the opened group in its frame.
+  lemma let_open_group:
+      fixes α : {eq}
+    assumes writing: scope xs (ps ++ [body]) = scope ys (qs ++ [rest])
+        and order: evaluation_order p (nonrecursive_let locations bound (scope xs (ps ++ [body])))
+            [0 ..< length bound] = i # later
+        and permitted: permutation (i # later) [0 ..< length bound]
+        and operand: nth bound i = Just e
+      shows ⟨Evaluating (nonrecursive_let locations bound (scope xs (ps ++ [body]))) env; K⟩ ⟶[head_step p]
+        ⟨Evaluating e env; Binding (mk_binding_group (Expression (Let Nonrecursive locations)) bound qs rest)
+          env [] (i # later) # K⟩
+  using writing order permitted operand
+  by (auto intro: head_step.intros)
+
+  /// In an opened variable case there are no binders left to rename. Its
+  /// unique selection binds the very atom occurring in its pattern.
+  lemma opened_variable_selects:
+    assumes selected: selects I [clause [] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing body]
+          (Normal v) selection
+      shows selection = Selected 0 [] [(x, v)] Nothing body
+  proof -
+    obtain ys y e where result: selection = Selected 0 ys [(y, v)] Nothing e
+        and writing: clause ys (node (Pattern (VariablePattern n)) [Named.var y]) Nothing e =
+          clause [] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing body
+      using variable_selects[OF selected] by blast
+    show ?thesis
+      using result writing by (cases ys; auto simp: scope.def)
+  qed
+
+  /// At the last binding of `let x = v in x`, the selected continuation
+  /// evaluates exactly the atom bound to `v`, whichever name was chosen
+  /// when opening the source scope.
+  lemma let_variable_body:
+      fixes α : {eq}
+    assumes stepped: inspecting_step M m slots units initial final
+        and initial: initial = ⟨Matching (mk_case_search (Expression (Let Nonrecursive [location]))
+            ValueCases (Normal v) [clause [] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing
+              (variable_expression (Named.var x))] env) loads; Binding group env [] [j] # K⟩
+      shows final = ⟨Evaluating (variable_expression (Named.var x)) (env ++ [(x, v)]); K⟩
+  using stepped initial
+  by (induct rule: inspecting_step.induct; safe; auto dest: opened_variable_selects simp del: clause.simps)
+
+  section Stores in progress
+
+  /// No head step starts from a store in progress.
+  lemma storing_head:
+      fixes α : {eq}
+    assumes step: head_step p x y
+        and control: configuration_control x = Storing l w
+      shows ⊥
+  using step control
+  by (induct rule: head_step.induct) auto
+
+  /// No inspecting step starts from a store in progress.
+  lemma storing_inspecting:
+      fixes α : {eq}
+    assumes step: inspecting_step M m slots units x y
+        and control: configuration_control x = Storing l w
+      shows ⊥
+  using step control
+  by (induct rule: inspecting_step.induct) auto
+
+  /// The access steps of a store in progress are the nonatomic stores of its
+  /// value to its location, which return the unit value.
+  lemma storing_access:
+      fixes α : {eq}
+    assumes step: access_step p M slots units x m V y m' V'
+        and control: configuration_control x = Storing l w
+      shows y = ⟨Return unit_value; configuration_frames x⟩ ∧ memory_step M m V (Store Nonatomic l w) m' V' Done
+  using step control
+  by (induct rule: access_step.induct;
+    simp (work 20000) only: configuration_control.simps configuration_frames.simps
+      control.distinct control.injective)
+
+  /// The core steps of a store in progress are exactly the nonatomic stores
+  /// of its value to its location, which return the unit value.
+  lemma storing_core_step:
+    fixes α : {eq}
+    shows (mk_thread (Storing l w) K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks ⇔
+      ∃m' V'. memory_step M (state_memory s) V (Store Nonatomic l w) m' V' Done ∧
+        t' = mk_thread (Return unit_value) K V' domain storage ∧ s' = with_state_memory m' s ∧ forks = []
+  proof
+    assume stepped: (mk_thread (Storing l w) K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks
+    have no_head: ¬head_step p ⟨Storing l w; K⟩ y for y
+      using storing_head[where x = ⟨Storing l w; K⟩]
+      by auto
+    have no_inspecting: ¬inspecting_step M m slots units ⟨Storing l w; K⟩ y for m slots units y
+      using storing_inspecting[where x = ⟨Storing l w; K⟩]
+      by auto
+    have stores: y = ⟨Return unit_value; K⟩ ∧ memory_step M m V (Store Nonatomic l w) m' V' Done
+        if access_step p M slots units ⟨Storing l w; K⟩ m V y m' V' for slots units m y m' V'
+      using storing_access[where x = ⟨Storing l w; K⟩] that
+      by auto
+    show ∃m' V'. memory_step M (state_memory s) V (Store Nonatomic l w) m' V' Done ∧
+        t' = mk_thread (Return unit_value) K V' domain storage ∧ s' = with_state_memory m' s ∧ forks = []
+      using stepped no_head no_inspecting stores
+      by (auto simp: core_step.cases)
+  next
+    assume ∃m' V'. memory_step M (state_memory s) V (Store Nonatomic l w) m' V' Done ∧
+        t' = mk_thread (Return unit_value) K V' domain storage ∧ s' = with_state_memory m' s ∧ forks = []
+    then obtain m' V' where stored: memory_step M (state_memory s) V (Store Nonatomic l w) m' V' Done
+        and moved: t' = mk_thread (Return unit_value) K V' domain storage ∧ s' = with_state_memory m' s ∧
+          forks = []
+      by blast
+    have access_step p M (predefined_slots s) (linked_units s) ⟨Storing l w; K⟩ (state_memory s) V
+        ⟨Return unit_value; K⟩ m' V'
+      using stored
+      by (auto intro: access_step.intros)
+    then show (mk_thread (Storing l w) K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks
+      using moved
+      by (auto intro: core_step.intros)
+  qed
+
+  section Function parameters
+
+  /// A head step from the application of the closure of a function with a
+  /// parameter to arguments matches the first argument against the
+  /// parameter's pattern, under the frame that applies the result to the
+  /// remaining arguments ([`remaining`]).
+  lemma parameter_head_source:
+      fixes α : {eq}
+    assumes step: head_step p x y
+        and control: configuration_control x =
+          Applying (Closure env (function_expression (parameter label location (scope xs [pattern; c])))) (v # vs)
+      shows y = ⟨Matching (mk_case_search (Component (Parameter label location False)) ValueCases (Normal v)
+          [clause xs pattern Nothing c] env) []; remaining vs (configuration_frames x)⟩
+  using step control
+  by (induct rule: head_step.induct; safe; auto simp: function_expression.def parameter.def optional_parameter.def
+    function_cases.def)
+
+  /// No inspecting step applies a function.
+  lemma applying_inspecting:
+      fixes α : {eq}
+    assumes step: inspecting_step M m slots units x y
+        and control: configuration_control x = Applying f vs
+      shows ⊥
+  using step control
+  by (induct rule: inspecting_step.induct; safe; simp)
+
+  /// No access step applies a function.
+  lemma applying_access:
+      fixes α : {eq}
+    assumes step: access_step p M slots units x m V y m' V'
+        and control: configuration_control x = Applying f vs
+      shows ⊥
+  using step control
+  by (induct rule: access_step.induct; safe; simp)
+
+  /// The core steps of the application of the closure of a function with a
+  /// parameter to arguments are exactly the head step that matches the
+  /// first argument against the parameter's pattern: it keeps the state and
+  /// starts no thread.
+  lemma parameter_core_only:
+      fixes α : {eq}
+    assumes (mk_thread (Applying (Closure env (function_expression (parameter label location (scope xs [pattern; c]))))
+          (v # vs)) K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks
+      shows t' = mk_thread (Matching (mk_case_search (Component (Parameter label location False)) ValueCases (Normal v)
+          [clause xs pattern Nothing c] env) []) (remaining vs K) V domain storage ∧ s' = s ∧ forks = []
+  using assms
+  by (auto simp only: core_step.cases thread.injective configuration.injective configuration_control.simps
+    configuration_frames.simps dest: parameter_head_source applying_inspecting applying_access)
+
+  /// No head step searches the cases.
+  lemma matching_head:
+      fixes α : {eq}
+    assumes step: head_step p x y
+        and control: configuration_control x = Matching search loads
+      shows ⊥
+  using step control
+  by (induct rule: head_step.induct; safe; simp only: configuration_control.simps control.distinct)
+
+  /// An inspecting step of a search of a single variable case `z -> c` for
+  /// a value, outside a `let`, evaluates the body of some writing of the case
+  /// with its variable bound to the value, keeping the frames: the step is
+  /// determined only up to renaming the atoms the case binds
+  /// ([`variable_selects`]).
+  lemma variable_inspecting_source:
+      fixes α : {eq}
+    assumes step: inspecting_step M m slots units x y
+        and control: configuration_control x =
+          Matching (mk_case_search sym kind (Normal v)
+            [clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c] env) loads
+        and unbound: ¬binding_symbol sym
+      shows ∃ys w e. clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+          clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c ∧
+        y = ⟨Evaluating e (env ++ [(w, v)]); configuration_frames x⟩
+  using step control unbound
+  by (induct rule: inspecting_step.induct; safe; auto dest: variable_selects simp del: clause.simps)
+
+  /// Every writing `w -> e` of a single variable case searched for a value
+  /// outside a `let` gives an inspecting step that evaluates `e` with `w`
+  /// bound to the value.
+  lemma variable_inspecting:
+      fixes α : {eq}
+    assumes writing: clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+          clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c
+        and cases: search_cases search = [clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c]
+        and scrutinee: search_scrutinee search = Normal v
+        and unbound: ¬binding_symbol (search_symbol search)
+      shows ⟨Matching search loads; K⟩ ⟶[inspecting_step M m slots units]
+        ⟨Evaluating e (search_environment search ++ [(w, v)]); K⟩
+  proof -
+    have written: selects (inspection_of M m slots units (search_environment search) loads)
+        [clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e] (Normal v)
+        (Selected 0 ys [(w, v)] Nothing e)
+      by (rule selects.intros(1)) (rule matches.intros(4))
+    have selected: selects (inspection_of M m slots units (search_environment search) loads) (search_cases search)
+        (search_scrutinee search) (Selected 0 ys [(w, v)] Nothing e)
+      using written
+      by (simp only: cases scrutinee writing)
+    show ?thesis
+      by (rule inspecting_step.intros(16)[OF selected unbound])
+  qed
+
+  /// No access step searches a single variable case for a value: matching
+  /// a variable reads no cell.
+  lemma variable_access:
+      fixes α : {eq}
+    assumes step: access_step p M slots units x m V y m' V'
+        and control: configuration_control x =
+          Matching (mk_case_search sym kind (Normal v)
+            [clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c] env) loads
+      shows ⊥
+  using step control
+  by (induct rule: access_step.induct; safe; auto dest: variable_selects simp del: clause.simps)
+
+  /// The core steps of a search of a single variable case for a value,
+  /// outside a `let`, evaluate the body of some writing of the case with its
+  /// variable bound to the value: they keep the state and start no thread.
+  lemma variable_core_only:
+      fixes α : {eq}
+    assumes unbound: ¬binding_symbol sym
+        and step: (mk_thread (Matching (mk_case_search sym kind (Normal v)
+            [clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c] env) loads) K V domain storage, s)
+          ⟶[core_step p M] (t', s') ⊳ forks
+      shows ∃ys w e. clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+          clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c ∧
+        t' = mk_thread (Evaluating e (env ++ [(w, v)])) K V domain storage ∧ s' = s ∧ forks = []
+  using step unbound
+  by (auto simp: core_step.cases dest: matching_head variable_inspecting_source variable_access simp del: clause.simps)
+
+  section Object symbols
+
+  /// The symbols of the expressions of objects whose strict positions are
+  /// listed here but whose combination is a step of classes and objects:
+  /// a method call, `new`, an instance variable, an assignment to one, and
+  /// the copy of an object.
+  fun object_symbol : symbol → prop where
+    object_symbol (Expression (Send text kind)) = ⊤ |
+    object_symbol (Expression New) = ⊤ |
+    object_symbol (Expression (InstanceVariable text)) = ⊤ |
+    object_symbol (Expression (SetInstanceVariable text)) = ⊤ |
+    object_symbol (Expression (ObjectCopy texts)) = ⊤ |
+    object_symbol s = ⊥
+
+  /// A polymorphic variant is no node of an object symbol.
+  lemma variant_not_object:
+    assumes node s ts = variant_expression tag argument
+      shows ¬object_symbol s
+  using assms
+  by (cases argument) auto
+
+  section Claims
+
+  /// The symbols of the nodes that the core language evaluates or combines
+  /// whatever their strict subterms: those of expressions other than
+  /// objects, first-class modules and local items, of components, of
+  /// attributes and of predefined paths.
+  fun core_symbol : symbol → prop where
+    core_symbol (Expression Object) = ⊥ |
+    core_symbol (Expression Pack) = ⊥ |
+    core_symbol (Expression LocalItem) = ⊥ |
+    core_symbol (Expression form) = ⊤ |
+    core_symbol (Component form) = ⊤ |
+    core_symbol (Attributed attributes) = ⊤ |
+    core_symbol (Path (Predefined space text)) = ⊤ |
+    core_symbol s = ⊥
+
+  /// The frames into which the core language returns a value: those of
+  /// strict evaluation, further arguments, defaults, declared kinds, `let`
+  /// bindings, recursive definitions, handlers, guards, resumed matching,
+  /// `for` loops, writes and forcing.
+  fun core_frame : frame α → prop where
+    core_frame (Gather t env done order) = ⊤ |
+    core_frame (ApplyRest vs) = ⊤ |
+    core_frame (Defaulting f vs) = ⊤ |
+    core_frame (Omitting slots) = ⊤ |
+    core_frame (Handler sym cases env) = ⊤ |
+    core_frame (Guard e env search) = ⊤ |
+    core_frame (ResumeMatching b search loads) = ⊤ |
+    core_frame (ForLoop d i bound body env) = ⊤ |
+    core_frame (Writing b i vs w) = ⊤ |
+    core_frame (Binding t env binds order) = ⊤ |
+    core_frame (Forcing b) = ⊤ |
+    core_frame (Declaring kind) = ⊤ |
+    core_frame (Filling b) = ⊤ |
+    core_frame (RecursiveValues values body env) = ⊤ |
+    core_frame (Computing t env allocated computed) = ⊤ |
+    core_frame f = ⊥
+
+  /// The copy of an object, whose last step the classes and objects take
+  /// ([`theory@Language.OCaml.Semantics.Step.Objects`]).
+  fun copies_object : copy_purpose α → prop where
+    copies_object (CopyObject variables methods overrides env) = ⊤ |
+    copies_object purpose = ⊥
+
+  /// `core_claims x`: the configuration `x` is one that the core language
+  /// claims, those its steps start from ([`core_step_claimed`]):
+  /// - it evaluates an atom, a node of a [`core_symbol`], a node with
+  ///   strict subterms, or a `let` binding or `let` item;
+  /// - it combines the values of a node of a core symbol other than an
+  ///   [`object_symbol`];
+  /// - it returns a value into a [`core_frame`];
+  /// - it raises an exception into a frame that [`unwinds`] it, a handler or
+  ///   a lazy value being forced;
+  /// - it matches, applies a closure, a recursive closure, a partial
+  ///   application or a primitive, calls a primitive, defines recursive
+  ///   values, initialises or stores into a cell, or copies cells other
+  ///   than in the last step of the copy of an object ([`copies_object`]).
+  ///
+  /// Every call of a primitive is claimed, since the core language gives
+  /// the pure primitives their results by a relation ([`pure_call`]).
+  def core_claims : configuration α → prop where
+    core_claims x =
+      (∃y env. configuration_control x = Evaluating (Named.var y) env) ∨
+        (∃sym ts env. configuration_control x = Evaluating (node sym ts) env ∧
+          (core_symbol sym ∨ (∃strict. strict_order sym ts strict) ∨ binding_symbol sym)) ∨
+        (∃sym ts env vs. configuration_control x = Combining (node sym ts) env vs ∧ core_symbol sym ∧
+          ¬object_symbol sym) ∨
+        (∃v f K. x = ⟨Return v; f # K⟩ ∧ core_frame f) ∨
+        (∃v f K. x = ⟨Raise v; f # K⟩ ∧ (unwinds f ∨ core_frame f)) ∨
+        (∃search loads. configuration_control x = Matching search loads) ∨
+        (∃env t vs. configuration_control x = Applying (Closure env t) vs) ∨
+        (∃env t i vs. configuration_control x = Applying (RecursiveClosure env t i) vs) ∨
+        (∃f slots vs. configuration_control x = Applying (Partial f slots) vs) ∨
+        (∃primitive kind vs. configuration_control x = Applying (External primitive kind) vs) ∨
+        (∃text vs. configuration_control x = Calling text vs) ∨
+        (∃t env allocated computed. configuration_control x = DefiningValues t env allocated computed) ∨
+        (∃b i ws v. configuration_control x = Initialising b i ws v) ∨
+        (∃l v. configuration_control x = Storing l v) ∨
+        ∃ls vs purpose. configuration_control x = Copying ls vs purpose ∧ (ls ≠ [] ∨ ¬copies_object purpose)
+
+  /// Every head step of the core language starts from a configuration that
+  /// it claims.
+  lemma core_head_claimed:
+      fixes α : {eq}
+    assumes head_step p x y
+      shows core_claims x
+  using assms
+  by (induct rule: head_step.induct; safe; auto simp: core_claims.def constant_expression.def
+    variable_expression.def primitive_expression.def function_expression.def supplied_argument.def attributed.def
+    type_constraint.def new_type.def function_body.def parameter.def optional_parameter.def function_cases.def
+    recursive_let.def match_expression.def try_expression.def nonrecursive_let.def nonrecursive_definition.def
+    tuple_expression.def construct_expression.def record_expression.def if_then_else.def if_then.def sequence.def
+    while_loop.def for_loop.def record_update.def field_access.def atomic_location.def application.def
+    assertion.def extension_constructor_expression.def dest: coercion_expression_node
+    polymorphic_annotation_node variant_not_object)
+
+  /// Every inspecting step of the core language starts from a configuration
+  /// that it claims.
+  lemma core_inspecting_claimed:
+      fixes α : {eq}
+    assumes inspecting_step M m slots units x y
+      shows core_claims x
+  using assms
+  by (induct rule: inspecting_step.induct; safe; auto simp: core_claims.def exception_slot.def predefined.def
+    field_access.def record_update.def assertion.def)
+
+  /// Every access step of the core language starts from a configuration
+  /// that it claims.
+  lemma core_access_claimed:
+      fixes α : {eq}
+    assumes access_step p M slots units x m V y m' V'
+      shows core_claims x
+  using assms
+  by (induct rule: access_step.induct; safe; auto simp: core_claims.def record_expression.def array_expression.def
+    field_access.def field_assignment.def lazy_expression.def)
+
+  /// Every core step starts from a configuration that the core language
+  /// claims.
+  lemma core_step_claimed:
+      fixes α : {eq}
+    assumes (t, s) ⟶[core_step p M] (t', s') ⊳ forks
+      shows core_claims ⟨thread_control t; thread_frames t⟩
+  using assms
+  by (induct rule: core_step.induct) (auto dest: core_head_claimed core_inspecting_claimed core_access_claimed)
+end
+
+/// The notation that prints the steps of this theory in the forms of
+/// [`MachineNotation`], with which it is read.
+bundle CoreStepNotation where
+  notation (output) head_transition :
+      x:7 "⟶[" "head_step" p:1001 "]" y:7 at 6 = head_step p x y
+  notation (output) inspecting_transition :
+      x:7 "⟶[" "inspecting_step" M:1001 m:1001 slots:1001 units:1001 "]" y:7 at 6 =
+    inspecting_step M m slots units x y
+  notation (output) access_transition :
+      "⟨" c:0 ";" K:0 ";" m:0 ";" V:0 "⟩" "⟶[" "access_step" p:1001 M:1001 slots:1001 units:1001 "]"
+        "⟨" c':0 ";" K':0 ";" m':0 ";" V':0 "⟩" at 6 =
+    access_step p M slots units (mk_configuration c K) m V (mk_configuration c' K') m' V'
+  notation (output) core_transition :
+      "(" t:0 "," s:0 ")" "⟶[" "core_step" p:1001 M:1001 "]" "(" t':0 "," s':0 ")" "⊳" forks:7 at 6 =
+    core_step p M t s t' s' forks
+end

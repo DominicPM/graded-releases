@@ -1,0 +1,405 @@
+/// Adding nodes to the E-graph: growth, activation, observation and the
+/// attachment of terms to the families of reasoning.
+///
+/// The E-graph admits the nodes of its term table lazily: [`grow`] extends
+/// every per-node array, and [`activate`] makes a node take part. An active
+/// node is a use of each of its arguments; an application other than an
+/// equation or a proxy is entered in the congruence table under its
+/// [`signature_in`], so that a congruent application already present queues
+/// the merge of the two ([`enter`]); an equation is checked at once
+/// ([`check_equation`]), and denied when a false equation already joins
+/// the classes of its sides ([`deny_equation`]); and an application whose
+/// head has a kind (`Logic.SMT.EGraph.Basic.head_kind_of`) joins the list
+/// of that kind.
+/// The core activates the arguments of a node before the node, and records
+/// the instantiation generation of a new node ([`stamp`]).
+///
+/// [`observe`] asks for the truth value of a Boolean node to be reported
+/// when its class reaches $\top$ or $\bot$, and [`attach`] makes a term the
+/// slot term of its class for a family, or reports it equal to the slot
+/// term already there.
+///
+/// Activation and attachment persist across backtracking, but what they
+/// derive does not: above decision level zero each is recorded on the trail,
+/// so that backtracking can enter the node again or attach it again
+/// (`Logic.SMT.EGraph.Backtrack`).
+theory Logic.SMT.EGraph.Insert where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+import Data.Array.Growth as Growth
+open import Data.Boolean.Basic
+import Data.Hash.Map as HashMap
+import Data.Linked.Basic as Linked
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Query
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Growth.
+section Growth
+
+/// An array extended by the naturals from `x` upwards, `remaining` of them.
+fun pad_identity : Array.array ℕ → ℕ → ℕ → Array.array ℕ where
+  pad_identity a x Zero = a |
+  pad_identity a x (Suc remaining) = pad_identity (Array.push a x) (Suc x) remaining
+
+/// Admit the nodes below `n`. Each new node is inactive and a class of its
+/// own, with no forest edge, no uses, no slot terms and no truth value; it
+/// is unobserved and of generation zero. Smaller bounds change nothing.
+fun grow : egraph → ℕ → egraph where
+  grow (EGraph (Classes root members sizes falsehoods) (Forest parent justification)
+          (Uses cells users) (Congruence signatures congruent pending) slots assignment observed
+          active generations applications trail levels redo events inconsistent) n =
+    (let m = Array.length root in
+     let d = n - m in
+     let s = Array.length slots in
+     let c = Linked.size cells in
+     EGraph
+       (Classes (pad_identity root m d) (Linked.extend members n Zero) (Growth.pad sizes d 1)
+          (Growth.pad falsehoods d Zero))
+       (Forest (Growth.pad parent d Zero) (Growth.pad justification d Zero))
+       (Uses (Linked.extend cells c n) users)
+       (Congruence signatures (Growth.pad congruent d Zero) pending)
+       (Growth.pad slots (family_count ⋅ n - s) Zero) (Growth.pad assignment d Zero)
+       (Growth.pad observed d False) (Growth.pad active d False) (Growth.pad generations d Zero)
+       applications trail levels redo events inconsistent)
+
+/// The number of open decision levels.
+def level : egraph → ℕ where
+  level g = Vector.size (levels g)
+
+/// The kinds of change that the trail records above decision level zero,
+/// each with three operands (`Logic.SMT.EGraph.Backtrack`).
+data trail_change
+  /// A union: the kept root, the absorbed root and the node whose forest
+  /// edge it added.
+  = Joined
+  /// A slot term moved by a union: the slot's index and its old code.
+  | SlotMoved
+  /// The truth value of an equation.
+  | Assigned
+  /// An activation or a later entry of a node in the congruence table.
+  | Entered
+  /// An attachment of a node to a family: the slot's index, the node and
+  /// the family's index.
+  | Attached
+  /// The forest edge that merged $\top$ with $\bot$.
+  | Collapsed
+
+/// The code of a change on the trail.
+fun change_code : trail_change → ℕ where
+  change_code Joined = 0 |
+  change_code SlotMoved = 1 |
+  change_code Assigned = 2 |
+  change_code Entered = 3 |
+  change_code Attached = 4 |
+  change_code Collapsed = 5
+
+/// The change that a code on the trail stands for.
+fun decode_change : ℕ → maybe trail_change where
+  decode_change 0 = Just Joined |
+  decode_change 1 = Just SlotMoved |
+  decode_change 2 = Just Assigned |
+  decode_change 3 = Just Entered |
+  decode_change 4 = Just Attached |
+  decode_change 5 = Just Collapsed |
+  decode_change _ = Nothing
+
+/// Push a trail entry: the code of the change, then its three operands.
+def record : Vector.vector ℕ → trail_change → ℕ → ℕ → ℕ → Vector.vector ℕ where
+  record trail change x y z =
+    Vector.push (Vector.push (Vector.push (Vector.push trail (change_code change)) x) y) z
+
+/// Congruence.
+section Congruence
+
+/// Whether applications of an operator take part in congruence. An
+/// equation is decided by its truth value and a proxy names its argument
+/// formula, so neither is congruent to anything.
+fun congruence_operator : operator → bool where
+  congruence_operator Equal = False |
+  congruence_operator Proxy = False |
+  congruence_operator _ = True
+
+/// Whether node `t` of the table is an application taking part in
+/// congruence.
+def congruence_node : table → ℕ → bool where
+  congruence_node terms t =
+    (case arguments_of terms t of
+       [] ⇒ False
+     | _ ⇒ congruence_operator (operator_of terms t))
+
+/// The root of node `t` under the roots `root`: a node beyond them is its
+/// own root.
+def find_in : Array.array ℕ → ℕ → ℕ where
+  find_in root t = default t (Array.get root t)
+
+/// The signature of node `t` of the table, where `root` gives the root of
+/// each node's class.
+def signature_in : (ℕ → ℕ) → table → ℕ → signature where
+  signature_in root terms t = Signature (operator_of terms t) (List.map root (arguments_of terms t))
+
+/// Enter the application `p`, of signature `s`, in the congruence table.
+/// When the entry for `s` is an application `q`, `p` is congruent with
+/// `q`, and their merge is queued, justified by congruence, when they lie
+/// in different classes, whose roots `root` gives; otherwise `p` becomes
+/// the entry for `s`.
+fun enter : congruence_table → (ℕ → ℕ) → signature → ℕ → congruence_table where
+  enter (Congruence signatures congruent pending) root s p =
+    (let before = HashMap.count signatures in
+     let (e, signatures') = HashMap.find_or_insert signatures s p in
+     if e == before then Congruence signatures' (Array.set congruent p (Suc p)) pending
+     else
+       (let q = default p (HashMap.value_at signatures' e) in
+        let congruent' = Array.set congruent p (Suc q) in
+        if root p == root q then Congruence signatures' congruent' pending
+        else
+          Congruence signatures' congruent'
+            (Vector.push (Vector.push (Vector.push pending p) q) Zero)))
+
+/// Uses.
+section Uses
+
+/// Combine the uses of the members of the class of the root `r`, following
+/// the ring of the class and each member's list of use cells.
+def fold_class_uses :
+    (β → ℕ → β) → β → Linked.linked → Linked.linked → Vector.vector ℕ → ℕ → β where
+  fold_class_uses f e members cells users r =
+    (let n = Linked.size cells in
+     let user = (λc. default Zero (Vector.get users c)) in
+     let visit = (λacc m. Linked.fold_list (λa c. f a (user c)) acc cells m n) in
+     Linked.fold visit e members r (Linked.size members))
+
+/// Combine the uses of the members `ms`, in order, following each member's
+/// list of use cells, as [`fold_class_uses`] does for the members of a
+/// class.
+def fold_member_uses : (β → ℕ → β) → β → list ℕ → Linked.linked → Vector.vector ℕ → β where
+  fold_member_uses f e ms cells users =
+    (let n = Linked.size cells in
+     let user = (λc. default Zero (Vector.get users c)) in
+     foldl (λacc m. Linked.fold_list (λa c. f a (user c)) acc cells m n) e ms)
+
+/// The first answer of `f` on the uses of the members of the class of the
+/// root `r`, in the order of [`fold_class_uses`]; the search stops at the
+/// first use that `f` answers.
+def find_class_use :
+    (ℕ → maybe β) → Linked.linked → Linked.linked → Vector.vector ℕ → ℕ → maybe β where
+  find_class_use f members cells users r =
+    (let n = Linked.size cells in
+     let user = (λc. default Zero (Vector.get users c)) in
+     Linked.find (λm. Linked.find_list (λc. f (user c)) cells m n) members r (Linked.size members))
+
+/// Equations.
+section Equations
+
+/// The arguments of an equation of two arguments.
+fun equation_pair : list ℕ → maybe (ℕ × ℕ) where
+  equation_pair [u; v] = Just (u, v) |
+  equation_pair _ = Nothing
+
+/// The events of the equation `e`, where `root` gives the root of each
+/// node's class: when its two arguments lie in one class, `Clash e` if it
+/// is assigned false and `EqualArguments e` if it is unassigned. A true
+/// equation, one whose arguments lie in different classes, or one of
+/// another arity, adds nothing.
+def check_equation :
+    list event → (ℕ → ℕ) → Array.array ℕ → table → ℕ → list event where
+  check_equation events root assignment terms e =
+    (case equation_pair (arguments_of terms e) of
+       Nothing ⇒ events
+     | Just (a, b) ⇒
+         (if root a == root b then
+            (let v = entry assignment e in
+             if v == 2 then Clash e # events
+             else if v == Zero then EqualArguments e # events
+             else events)
+          else events))
+
+/// The roots of the arguments of the node `p`, under the roots `root`,
+/// when it is an equation of two arguments.
+def equation_roots : Array.array ℕ → table → ℕ → maybe (ℕ × ℕ) where
+  equation_roots root terms p =
+    (if operator_of terms p == Equal then
+       (case equation_pair (arguments_of terms p) of
+          Nothing ⇒ Nothing
+        | Just (u, v) ⇒ Just (default u (Array.get root u), default v (Array.get root v)))
+     else Nothing)
+
+/// Whether the node `p` is an equation between the classes of the roots
+/// `r` and `s`, in either order.
+def equation_between : Array.array ℕ → table → ℕ → ℕ → ℕ → bool where
+  equation_between root terms r s p =
+    (case equation_roots root terms p of
+       Nothing ⇒ False
+     | Just (ru, rv) ⇒ (ru == r && rv == s) || (ru == s && rv == r))
+
+/// The class of the roots `r` and `s` with fewer members, then the other.
+def smaller_class : Array.array ℕ → ℕ → ℕ → ℕ × ℕ where
+  smaller_class sizes r s = (if entry sizes r ≤? entry sizes s then (r, s) else (s, r))
+
+/// The counts of false-equation sides `falsehoods` under the roots `root`
+/// once the truth value code of the equation `e` changes from `old` to
+/// `new`: the roots of its sides gain one each when it becomes false and
+/// lose one each when it stops being false ([`falsehoods`]).
+def recount : Array.array ℕ → Array.array ℕ → table → ℕ → ℕ → ℕ → Array.array ℕ where
+  recount falsehoods root terms e old new =
+    (case equation_roots root terms e of
+       Nothing ⇒ falsehoods
+     | Just (ru, rv) ⇒
+         (if old == 2 && notb (new == 2) then
+            (let f = Array.set falsehoods ru (entry falsehoods ru - 1) in
+             Array.set f rv (entry f rv - 1))
+          else if new == 2 && notb (old == 2) then
+            (let f = Array.set falsehoods ru (entry falsehoods ru + 1) in
+             Array.set f rv (entry f rv + 1))
+          else falsehoods))
+
+/// A false equation between the classes of the roots `r` and `s`, the
+/// first among the uses of the members of the smaller class. A class that
+/// is a side of no false equation ([`falsehoods`]) has none at once.
+def denial_between :
+    Array.array ℕ → partition → use_lists → Array.array ℕ → table → ℕ → ℕ → maybe ℕ where
+  denial_between root classes uses assignment terms r s =
+    (if entry (falsehoods classes) r == Zero || entry (falsehoods classes) s == Zero then Nothing
+     else
+       (let (small, large) = smaller_class (sizes classes) r s in
+        let false_between =
+          (λp. if entry assignment p == 2 && equation_between root terms small large p then Just p
+               else Nothing) in
+        find_class_use false_between (members classes) (cells uses) (users uses) small))
+
+/// The events of the equation `e` under the classes `classes`: the event
+/// denying it, `Disequal e f`, when it is unassigned and the false
+/// equation `f` joins the classes of its arguments ([`denial_between`]).
+def deny_equation :
+    list event → partition → use_lists → Array.array ℕ → table → ℕ → list event where
+  deny_equation events classes uses assignment terms e =
+    (if entry assignment e == Zero then
+       (case equation_roots (root classes) terms e of
+          Nothing ⇒ events
+        | Just (ru, rv) ⇒
+            (if ru == rv then events
+             else
+               (case denial_between (root classes) classes uses assignment terms ru rv of
+                  Nothing ⇒ events
+                | Just f ⇒ Disequal e f # events)))
+     else events)
+
+/// Activation.
+section Activation
+
+/// Add the application `p` to the uses of the node `a`, in a new cell.
+fun add_use : use_lists → ℕ → ℕ → use_lists where
+  add_use (Uses cells users) p a =
+    (let c = Vector.size users in
+     let k = Linked.key_count cells in
+     Uses (Linked.insert_raw (Linked.extend cells (Suc c) k) a c) (Vector.push users p))
+
+/// Add the node `t` to the list of applications with key `k`.
+def add_application : Linked.linked → ℕ → ℕ → Linked.linked where
+  add_application applications k t =
+    Linked.insert_raw (Linked.extend applications (Suc t) (Suc k)) k t
+
+/// Enter node `t` in the congruence table when it is an application taking
+/// part in congruence, and check it when it is an equation, denying it
+/// when a false equation already joins the classes of its arguments; this
+/// is the work that activation derives and backtracking repeats.
+fun derive : egraph → table → ℕ → egraph where
+  derive (EGraph classes forest uses congruence slots assignment observed active generations
+            applications trail levels redo events inconsistent) terms t =
+    (let r = find_in (root classes) in
+     let congruence' =
+       (if congruence_node terms t then enter congruence r (signature_in r terms t) t
+        else congruence) in
+     let events' =
+       (case operator_of terms t of
+          Equal ⇒
+            deny_equation (check_equation events r assignment terms t) classes uses assignment
+              terms t
+        | _ ⇒ events) in
+     EGraph classes forest uses congruence' slots assignment observed active generations
+       applications trail levels redo events' inconsistent)
+
+/// Make the node `t`, applying `o` to `xs`, take part: it becomes a use of
+/// each argument unless it is a proxy, and an application whose head has a
+/// kind joins the list of that kind. Above level zero the activation is
+/// recorded on the trail.
+fun join_node : egraph → operator → list ℕ → ℕ → egraph where
+  join_node (EGraph classes forest uses congruence slots assignment observed active generations
+               applications trail levels redo events inconsistent) o xs t =
+    (let opened = notb (Vector.is_empty levels) in
+     let uses' = (case o of Proxy ⇒ uses | _ ⇒ foldl (λu a. add_use u t a) uses xs) in
+     let applications' =
+       (case head_kind_of o of
+          Just h ⇒ add_application applications (head_key h) t
+        | Nothing ⇒ applications) in
+     let trail' = (if opened then record trail Entered t Zero Zero else trail) in
+     EGraph classes forest uses' congruence slots assignment observed (Array.set active t True)
+       generations applications' trail' levels redo events inconsistent)
+
+/// Activate the node `t`, whose arguments are active: it joins the
+/// E-graph ([`join_node`]) and the work of [`derive`] is done. An active
+/// node changes nothing.
+def activate : egraph → table → ℕ → egraph where
+  activate g terms t =
+    (if flag (active g) t then g
+     else
+       derive (join_node (grow g (Suc t)) (operator_of terms t) (arguments_of terms t) t) terms t)
+
+/// Record the instantiation generation `n` of the admitted node `t`.
+/// Generations persist across backtracking, as nodes do.
+fun stamp : egraph → ℕ → ℕ → egraph where
+  stamp (EGraph classes forest uses congruence slots assignment observed active generations
+           applications trail levels redo events inconsistent) t n =
+    EGraph classes forest uses congruence slots assignment observed active
+      (Array.set generations t n) applications trail levels redo events inconsistent
+
+/// Observation and attachment.
+section Attachment
+
+/// Ask for the truth value of the Boolean node `t` to be reported when its
+/// class reaches $\top$ or $\bot$; if it already has, report it now.
+fun observe : egraph → ℕ → egraph where
+  observe (EGraph (Classes root members sizes falsehoods) forest uses congruence slots assignment
+             observed active generations applications trail levels redo events inconsistent) t =
+    (let r = default t (Array.get root t) in
+     let events' =
+       (if r == truth then Implied t True # events
+        else if r == falsity then Implied t False # events
+        else events) in
+     EGraph (Classes root members sizes falsehoods) forest uses congruence slots assignment
+       (Array.set observed t True) active generations applications trail levels redo events'
+       inconsistent)
+
+/// Make the node `t` the slot term of its class for the family `f`, when
+/// the class has none, or report it equal to the slot term `u` already
+/// there as `Merged f u t Registered`. Above level zero, a new slot term is
+/// recorded
+/// on the trail, so that backtracking removes it and attaches `t` again.
+fun attach : egraph → family → ℕ → egraph where
+  attach (EGraph (Classes root members sizes falsehoods) forest uses congruence slots assignment
+            observed active generations applications trail levels redo events inconsistent) f t =
+    (let i = family.index f in
+     let k = family_count ⋅ default t (Array.get root t) + i in
+     let s = entry slots k in
+     let opened = notb (Vector.is_empty levels) in
+     case s of
+       Zero ⇒
+         EGraph (Classes root members sizes falsehoods) forest uses congruence
+           (Array.set slots k (Suc t)) assignment observed active generations applications
+           (if opened then record trail Attached k t i else trail) levels redo events inconsistent
+     | Suc u ⇒
+         EGraph (Classes root members sizes falsehoods) forest uses congruence slots assignment
+           observed active generations applications trail levels redo
+           (if u == t then events else Merged f u t Registered # events) inconsistent)

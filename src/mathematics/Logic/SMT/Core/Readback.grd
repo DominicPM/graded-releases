@@ -1,0 +1,1124 @@
+/// The certificate that the core gives reads each clause a theory sent back
+/// as that theory's clause over nodes.
+///
+/// A theory sends a lemma as literal codes, which its workspace reads as a
+/// clause over nodes (`Logic.SMT.Core.Workspace.code_literal`), and the
+/// search logs it as the clause over variables that the codes decode to
+/// (`Logic.Propositional.SAT.CDCL.Proof.Basic.decode`). The checker reads a
+/// lemma step of a flat refutation over nodes through the certificate's
+/// vector of the nodes of its variables
+/// (`Logic.SMT.Certificate.Check.node_literal`), after the core has renamed
+/// the variables of an incremental session into those of the query.
+///
+/// A vector reads the variables of a workspace through a renaming
+/// ([`reads_variables`]) when the renamed variable of every atom of a node
+/// has that node as its entry. Then the checker reads the renamed clause of
+/// a lemma's codes as the clause over nodes that the workspace reads them as
+/// ([`node_clause_renamed`]), and reads the clause unrenamed through a
+/// vector that reads the variables as they stand ([`node_clause_decoded`]).
+///
+/// A workspace keeps the variables of another ([`keeps_variables`]) when
+/// each of the other's variables has the same entry in its atom table, so
+/// that an atom stays the atom of its node and a private variable stays
+/// private. Taking atoms, allocating private variables, interning nodes,
+/// taking constants, submitting requests and draining them keep the
+/// variables. The first variables of a workspace are placed at roots
+/// ([`roots_placed`]) when each of them that is an atom is the atom of the
+/// root at its position. Allocating the assertions' variables from the
+/// start of the engine places them at the assertions
+/// ([`allocated_placed`]), with one variable for each
+/// ([`allocated_counted`]), and a workspace that keeps the variables of the
+/// allocated engine has them placed still ([`roots_placed_keeps`]). Then the
+/// vector of the nodes of the variables that a refutation of the core
+/// lists, the assertions first ([`Logic.SMT.Core.Solver.answer`]), reads
+/// the variables of that workspace as they stand
+/// ([`allocated_reads_variables`]).
+///
+/// The refutation of a query of an incremental session renames the
+/// session's variables ([`Logic.SMT.Core.Incremental.certificate`]): the
+/// atom of the `k`-th formula to `k`, through the slots that the formulas'
+/// atoms fill ([`formula_slots`], [`slots_placed`],
+/// [`certificate_slots_placed`]), and every other variable to the next
+/// number after the formulas, its node listed in turn. Through that
+/// renaming, the vector of the formulas followed by the listed nodes reads
+/// the variables of a workspace whose atoms are aligned
+/// (`Logic.SMT.Core.Interning.atoms_aligned`) ([`certificate_reads_variables`]).
+///
+/// So the refutation that the core gives for a problem reads every decoded
+/// clause of literal codes over nodes as the search's final workspace reads
+/// the codes, provided the search kept the variables of the engine with the
+/// assertions' variables allocated ([`answer_reads_codes`]). Each lemma of a
+/// query's refutation is the renamed image of a lemma of the session, and
+/// reads over nodes as the session's workspace reads that lemma's codes,
+/// provided the session's atoms are aligned ([`certificate_reads_codes`]).
+/// Neither result shows that a refutation checks. Their hypotheses are that
+/// the engine keeps the variables and the alignment of its atoms at every
+/// step. `Logic.SMT.Core.Steps.Readback` discharges them by the frames of the
+/// engine's steps, for a theory solver that keeps workspaces by extending
+/// their atoms and a search with inprocessing disabled. That each lemma of
+/// the search's log is the decoded clause of a request that a theory
+/// submitted remains open.
+///
+/// The definitions here serve the proofs only, and no extracted code reads
+/// them. Every result holds at grade $I$.
+theory Logic.SMT.Core.Readback where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Induction
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+import Data.Array.Growth as Growth
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.List.Index
+open import Data.List.ZipIndex
+open import Data.Maybe.Basic
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Proof.LRAT
+import Logic.Propositional.CNF.Proof.Restriction as Restriction
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Log
+import Logic.Propositional.SAT.CDCL.Search.Basic as Search
+import Logic.Propositional.SAT.CDCL.Solver as CDCL
+import Logic.Propositional.SAT.CDCL.State.Basic as SAT
+import Logic.SMT.Certificate.Basic as Certificate
+import Logic.SMT.Certificate.Check as Check
+open import Logic.SMT.Core.Incremental
+open import Logic.SMT.Core.Interning
+open import Logic.SMT.Core.Solver
+open import Logic.SMT.Core.State
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.Terms.Shape
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Reading variables.
+section Variables
+
+/// **A vector reads the variables of a workspace through a renaming** when
+/// the renamed variable of every atom of a node `t` has the entry `t`.
+/// Private variables are unconstrained.
+def reads_variables : Vector.vector (maybe ℕ) → (ℕ → ℕ) → workspace → prop where
+  reads_variables vs renaming ws =
+    (∀v t. node_of_variable ws v = Suc t ⇒ Vector.get vs (renaming v) = Just (Just t))
+
+/// A variable that is an atom of a node is one of the workspace's
+/// variables.
+lemma variable_below:
+  assumes atom: node_of_variable ws v = Suc t
+    shows v < next_variable ws
+proof (cases (Array.get (node_of (atoms ws)) v))
+  case Nothing
+  then show ?thesis
+    using atom
+    by (simp add: node_of_variable.def)
+next
+  case (Just x)
+  then show ?thesis
+    using Array.get_some_below
+    by (auto simp: next_variable.def)
+qed
+
+/// **A workspace keeps the variables of another** when each of the other's
+/// variables has the same entry in its atom table: an atom stays the atom
+/// of its node, and a private variable stays private.
+def keeps_variables : workspace → workspace → prop where
+  keeps_variables ws ws' =
+    (∀v x. Array.get (node_of (atoms ws)) v = Just x ⇒ Array.get (node_of (atoms ws')) v = Just x)
+
+/// A workspace with the same atom table keeps the variables.
+lemma keeps_variables_same:
+  assumes same: atoms ws' = atoms ws
+    shows keeps_variables ws ws'
+using same
+by (simp add: keeps_variables.def)
+
+/// A workspace keeps its own variables.
+lemma keeps_variables_refl:
+  shows keeps_variables ws ws
+by (simp add: keeps_variables.def)
+
+/// Keeping the variables composes.
+lemma keeps_variables_trans:
+  assumes first: keeps_variables ws ws'
+      and second: keeps_variables ws' ws''
+    shows keeps_variables ws ws''
+using first second
+by (auto simp: keeps_variables.def)
+
+/// A workspace whose variables extend those of another by one keeps them.
+lemma push_keeps_variables:
+  assumes pushed: node_of (atoms ws') = Array.push (node_of (atoms ws)) x
+    shows keeps_variables ws ws'
+proof -
+  have Array.get (node_of (atoms ws')) v = Just y
+    if found: Array.get (node_of (atoms ws)) v = Just y for v y
+  proof -
+    have below: v < Array.length (node_of (atoms ws))
+      by (rule Array.get_some_below[OF found])
+    show ?thesis
+      using pushed found Array.get_push_below[OF below]
+      by simp
+  qed
+  then show ?thesis
+    by (simp add: keeps_variables.def)
+qed
+
+/// Taking the atom of a node keeps the variables.
+lemma atom_keeps_variables:
+  assumes result: atom ws t = (ws', v)
+    shows keeps_variables ws ws'
+using atom_cases[OF result] keeps_variables_refl[of ws] push_keeps_variables[of ws' ws (Suc t)]
+by auto
+
+/// Allocating private variables keeps the variables.
+lemma fresh_keeps_variables:
+  shows keeps_variables ws (fst (fresh ws f n))
+proof (cases ws)
+  case (Workspace u xs rs g)
+  show ?thesis
+  proof (cases xs)
+    case (Atoms nodes vars owners)
+    have Array.get (Growth.pad nodes n Zero) v = Just y
+      if found: Array.get nodes v = Just y for v y
+      using Growth.get_pad_below[OF Array.get_some_below[OF found]] found
+      by simp
+    then show ?thesis
+      using Workspace Atoms
+      by (auto simp: keeps_variables.def)
+  qed
+qed
+
+/// Interning a node keeps the variables.
+lemma intern_node_keeps_variables:
+  assumes result: intern_node ws n = (ws', k)
+    shows keeps_variables ws ws'
+by (rule keeps_variables_same[OF intern_node_atoms[OF result]])
+
+/// Taking a new constant keeps the variables.
+lemma new_constant_keeps_variables:
+  assumes result: new_constant ws s = (ws', t)
+    shows keeps_variables ws ws'
+proof (cases ws)
+  case (Workspace u xs rs g)
+  obtain u' k where fresh: fresh_constant u s = (u', k)
+    by (cases (fresh_constant u s)) auto
+  show ?thesis
+    using result Workspace fresh
+    by (auto simp: keeps_variables.def)
+qed
+
+/// Submitting a request keeps the variables.
+lemma submit_keeps_variables:
+  shows keeps_variables ws (submit ws r)
+by (rule keeps_variables_same[OF submit_atoms])
+
+/// Draining the requests keeps the variables.
+lemma drain_keeps_variables:
+  shows keeps_variables ws (fst (drain ws))
+by (cases ws) (simp add: keeps_variables.def)
+
+/// A workspace that keeps the variables of another gives each of the
+/// other's variables the same node.
+lemma variable_kept:
+  assumes kept: keeps_variables ws ws'
+      and below: v < next_variable ws
+    shows node_of_variable ws' v = node_of_variable ws v
+proof -
+  obtain x where found: Array.get (node_of (atoms ws)) v = Just x
+    using Array.get_exists below
+    by (auto simp: next_variable.def)
+  have Array.get (node_of (atoms ws')) v = Just x
+    using kept found
+    by (auto simp: keeps_variables.def)
+  then show ?thesis
+    using found
+    by (simp add: node_of_variable.def)
+qed
+
+/// Reading clauses.
+section Clauses
+
+/// Renaming every literal of a clause by the identity keeps the clause.
+lemma rename_identity:
+  shows List.map (rename_literal identity) c = c
+proof (induct c)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest)
+  then show ?case
+    by (cases l) (simp add: identity.def)
+qed
+
+/// Through a vector that reads the variables of the workspace, the renamed
+/// literal of a code reads as the literal over nodes that the workspace
+/// reads the code as.
+lemma node_literal_code:
+  assumes read: reads_variables vs renaming ws
+      and found: code_literal ws c = Just x
+    shows Check.node_literal vs (rename_literal renaming (read_literal c)) = Just x
+proof -
+  obtain t where atom: Array.get (node_of (atoms ws)) (Literal.variable c) = Just (Suc t)
+             and reading: x = truth_literal (notb (Literal.is_negative c)) t
+    using code_literal_found[OF found]
+    by blast
+  have node_of_variable ws (Literal.variable c) = Suc t
+    using atom
+    by (simp add: node_of_variable.def)
+  then have entry: Vector.get vs (renaming (Literal.variable c)) = Just (Just t)
+    using read
+    by (auto simp: reads_variables.def)
+  have coded: c = literal_code (read_literal c)
+    by simp
+  show ?thesis
+  proof (cases (read_literal c))
+    case (Positive v)
+    have c = Literal.positive v
+      using coded Positive
+      by simp
+    then show ?thesis
+      using entry reading Positive
+      by (simp add: truth_literal.def)
+  next
+    case (Negative v)
+    have c = Literal.negative v
+      using coded Negative
+      by simp
+    then show ?thesis
+      using entry reading Negative
+      by (simp add: truth_literal.def)
+  qed
+qed
+
+/// **Through a vector that reads the variables of the workspace, the renamed
+/// clause of literal codes reads as the clause over nodes that the
+/// workspace reads the codes as.**
+lemma node_clause_renamed:
+  assumes read: reads_variables vs renaming ws
+    shows traverse (code_literal ws) cs = Just d ⇒
+      traverse (Check.node_literal vs) (List.map (rename_literal renaming) (Log.decode cs)) = Just d
+proof (induct cs arbitrary: d)
+  case Nil
+  then show ?case
+    by (simp add: Log.decode.def)
+next
+  case (Cons c rest e)
+  obtain x where found: code_literal ws c = Just x
+    using Cons.prems
+    by (cases (code_literal ws c)) auto
+  obtain d0 where rested: traverse (code_literal ws) rest = Just d0
+    using Cons.prems found
+    by (cases (traverse (code_literal ws) rest)) auto
+  have whole: e = x # d0
+    using Cons.prems found rested
+    by simp
+  have traverse (Check.node_literal vs) (List.map (rename_literal renaming) (Log.decode rest)) = Just d0
+    using Cons.IH rested
+    by blast
+  then show ?case
+    using node_literal_code[OF read found] whole
+    by (simp add: Log.decode.def)
+qed
+
+/// **Through a vector that reads the variables of the workspace as they
+/// stand, the clause of literal codes reads as the clause over nodes that
+/// the workspace reads the codes as.**
+lemma node_clause_decoded:
+  assumes read: reads_variables vs identity ws
+      and found: traverse (code_literal ws) cs = Just d
+    shows traverse (Check.node_literal vs) (Log.decode cs) = Just d
+proof -
+  have traverse (Check.node_literal vs) (List.map (rename_literal identity) (Log.decode cs)) = Just d
+    using node_clause_renamed[OF read] found
+    by blast
+  then show ?thesis
+    by (simp only: rename_identity)
+qed
+
+/// Placing the assertions.
+section Assertions
+
+/// **The first variables of a workspace are placed at the roots** `rs`
+/// when each variable below their number that is an atom is the atom of the
+/// root at its position. A repeated root has a private variable at its
+/// later positions.
+def roots_placed : list ℕ → workspace → prop where
+  roots_placed rs ws =
+    (∀v t. v < length rs ⇒ node_of_variable ws v = Suc t ⇒ nth rs v = Just t)
+
+/// **A workspace that keeps the variables of one whose first variables are
+/// placed at the roots has them placed at the roots.**
+lemma roots_placed_keeps:
+  assumes placed: roots_placed rs ws
+      and kept: keeps_variables ws ws'
+      and allocated: length rs ≤ next_variable ws
+    shows roots_placed rs ws'
+proof -
+  have node_of_variable ws' v = Suc t ⇒ nth rs v = Just t
+    if early: v < length rs for v t
+  proof -
+    have node_of_variable ws' v = node_of_variable ws v
+      using variable_kept[OF kept] less_le_trans[OF early allocated]
+      by blast
+    then show ?thesis
+      using placed early
+      by (auto simp: roots_placed.def)
+  qed
+  then show ?thesis
+    by (auto simp: roots_placed.def)
+qed
+
+/// A workspace that keeps the variables of one whose variables are placed
+/// at the roots `rs`, and whose next variable is private or the atom of
+/// `a`, has its first variables placed at `rs` followed by `a`.
+lemma roots_placed_extend:
+  assumes placed: roots_placed rs ws
+      and kept: keeps_variables ws ws'
+      and counted: next_variable ws = length rs
+      and added: node_of_variable ws' (length rs) = Zero ∨
+        node_of_variable ws' (length rs) = Suc a
+    shows roots_placed (rs ++ [a]) ws'
+proof -
+  have nth (rs ++ [a]) v = Just t
+    if early: v < length (rs ++ [a])
+   and atom: node_of_variable ws' v = Suc t for v t
+  proof (cases (v < length rs))
+    case True
+    have node_of_variable ws' v = node_of_variable ws v
+      using variable_kept[OF kept] True counted
+      by simp
+    then show ?thesis
+      using placed True atom
+      by (auto simp: roots_placed.def nth_append_left)
+  next
+    case False
+    have last: v = length rs
+      using early False
+      by (auto simp: less_suc_iff le_iff_less_or_eq)
+    have node_of_variable ws' (length rs) = Suc t
+      using atom last
+      by simp
+    then have t = a
+      using added
+      by auto
+    then show ?thesis
+      using last nth_append_length[of rs a Nil]
+      by simp
+  qed
+  then show ?thesis
+    by (auto simp: roots_placed.def)
+qed
+
+/// Giving a root its variable, as [`Logic.SMT.Core.Solver.allocate_assertions`]
+/// does, keeps the variables and adds one, which is private or the atom of
+/// the root.
+lemma allocate_step_parts:
+  assumes step: (if atom_code w a == Zero then atom w a else fresh w Core 1) = (w', v)
+    shows keeps_variables w w' ∧ next_variable w' = Suc (next_variable w) ∧
+      (node_of_variable w' (next_variable w) = Zero ∨
+       node_of_variable w' (next_variable w) = Suc a)
+proof (cases (atom_code w a == Zero))
+  case True
+  have taken: atom w a = (w', v)
+    using step True
+    by simp
+  have none: atom_code w a = Zero
+    using True
+    by simp
+  have pushed: node_of (atoms w') = Array.push (node_of (atoms w)) (Suc a)
+    using atom_cases[OF taken] none
+    by (auto simp: atom_code.def)
+  show ?thesis
+    using pushed atom_keeps_variables[OF taken]
+    by (simp add: next_variable.def node_of_variable.def)
+next
+  case False
+  have taken: fresh w Core 1 = (w', v)
+    using step False
+    by simp
+  have kept: keeps_variables w w'
+    using fresh_keeps_variables[of w Core 1] taken
+    by simp
+  have counted: next_variable w' = Suc (next_variable w)
+    using next_variable_fresh[of w Core 1] taken
+    by simp
+  have padded: node_of (atoms w') = Growth.pad (node_of (atoms w)) 1 Zero
+    using taken
+    by (cases w) (auto simp: Function.Basic.let_in.def)
+  have Array.get (node_of (atoms w')) (Array.length (node_of (atoms w)) + 0) = Just Zero
+    using padded Growth.get_pad_added[of (node_of (atoms w)) 1 Zero 0]
+    by simp
+  then show ?thesis
+    using kept counted
+    by (simp add: next_variable.def node_of_variable.def)
+qed
+
+/// Allocating the variables of the roots `rest` after those placed at `ds`
+/// places the first variables at `ds` followed by `rest`, one for each.
+lemma allocate_assertions_parts:
+  shows next_variable (work e) = length ds ⇒ roots_placed ds (work e) ⇒
+    roots_placed (ds ++ rest) (work (allocate_assertions e rest)) ∧
+      next_variable (work (allocate_assertions e rest)) = length ds + length rest
+proof (induct rest arbitrary: e ds)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons a rest e d)
+  obtain w g th rc q vw where engine: e = Engine w g th rc q vw
+    by (cases e) auto
+  let ?step = (if atom_code w a == Zero then atom w a else fresh w Core 1)
+  obtain w' v where step: ?step = (w', v)
+    by (cases ?step) auto
+  let ?e = Engine w' g th rc q vw
+  have parts: keeps_variables w w' ∧ next_variable w' = Suc (next_variable w) ∧
+      (node_of_variable w' (next_variable w) = Zero ∨
+       node_of_variable w' (next_variable w) = Suc a)
+    by (rule allocate_step_parts[OF step])
+  have counted: next_variable w = length d
+    using Cons.prems engine
+    by simp
+  have placed: roots_placed d w
+    using Cons.prems engine
+    by simp
+  have kept: keeps_variables w w'
+    using parts
+    by blast
+  have added: node_of_variable w' (length d) = Zero ∨ node_of_variable w' (length d) = Suc a
+    using parts counted
+    by simp
+  have roots_placed (d ++ [a]) w'
+    by (rule roots_placed_extend[OF placed kept counted added])
+  then have extended: roots_placed (d ++ [a]) (work ?e)
+    by simp
+  have grown: next_variable (work ?e) = length (d ++ [a])
+    using parts counted
+    by simp
+  have later: roots_placed ((d ++ [a]) ++ rest) (work (allocate_assertions ?e rest)) ∧
+      next_variable (work (allocate_assertions ?e rest)) = length (d ++ [a]) + length rest
+    using Cons.IH grown extended
+    by blast
+  have unfolded: allocate_assertions e (a # rest) = allocate_assertions ?e rest
+    using engine step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using later unfolded
+    by simp
+qed
+
+/// The engine starts with no variables.
+lemma start_variables:
+  shows next_variable (work (start u s)) = Zero
+by (simp add: start.def initial.def next_variable.def no_atoms.def)
+
+/// Allocating the variables of the roots from the start places the first
+/// variables at the roots, one for each.
+lemma allocated_parts:
+  fixes u : table
+    and s : θ
+    and rs : list ℕ
+  shows roots_placed rs (work (allocate_assertions (start u s) rs)) ∧
+    next_variable (work (allocate_assertions (start u s) rs)) = length rs
+using allocate_assertions_parts[of (start u s) Nil rs] start_variables[of u s]
+by (simp add: roots_placed.def)
+
+/// **Allocating the variables of the assertions from the start places the
+/// first variables at the assertions.**
+theorem allocated_placed:
+  shows roots_placed rs (work (allocate_assertions (start u s) rs))
+using allocated_parts
+by blast
+
+/// Allocating the variables of the assertions from the start gives one
+/// variable to each.
+theorem allocated_counted:
+  shows next_variable (work (allocate_assertions (start u s) rs)) = length rs
+using allocated_parts
+by blast
+
+/// The variables of a refutation.
+section Answers
+
+/// The entry at position `k` of the interval from `m` of length `n` is
+/// `m + k`.
+lemma interval_entry:
+  assumes below: k < n
+    shows nth [m ..< m + n] k = Just (m + k)
+proof -
+  have [m + i | i ← [0 ..< n]] = [m + 0 ..< m + n]
+    by (rule interval_list_offset)
+  then have [m ..< m + n] = [m + x | x ← [0 ..< n]]
+    by simp
+  then show ?thesis
+    using below
+    by simp
+qed
+
+/// **The vector of the nodes of a refutation's variables reads the
+/// variables** of a workspace whose first variables are placed at the
+/// assertions: the assertions first, then the node of each further
+/// variable ([`Logic.SMT.Core.Solver.variable_nodes`]).
+lemma answer_variables_read:
+  assumes placed: roots_placed rs ws
+    shows reads_variables (Check.variables rs (variable_nodes ws (length rs))) identity ws
+proof -
+  let ?m = length rs
+  let ?atoms = variable_nodes ws ?m
+  have found: Vector.get (Check.variables rs ?atoms) v = Just (Just t)
+    if atom: node_of_variable ws v = Suc t for v t
+  proof (cases (?m ≤ v))
+    case False
+    have early: v < ?m
+      by (rule not_le_less[OF False])
+    have nth rs v = Just t
+      using placed early atom
+      by (auto simp: roots_placed.def)
+    then show ?thesis
+      using early
+      by (simp add: Check.variables.def nth_append_left)
+  next
+    case True
+    have v = ?m + (v - ?m)
+      using sub_add[OF True] add_comm[of (v - ?m) ?m]
+      by simp
+    then obtain k where shifted: v = ?m + k
+      by blast
+    obtain d where beyond: next_variable ws = v + Suc d
+      using less_add_suc[OF variable_below[OF atom]]
+      by blast
+    have whole: next_variable ws = ?m + (k + Suc d)
+      using beyond shifted add_assoc[of ?m k (Suc d)]
+      by simp
+    have inside: k < k + Suc d
+      using less_add_positive[of k (Suc d)]
+      by simp
+    have nth [?m ..< ?m + (k + Suc d)] k = Just (?m + k)
+      by (rule interval_entry[OF inside])
+    then have read: nth ?atoms k = Just (Code.decode (node_of_variable ws v))
+      using shifted whole
+      by (simp add: variable_nodes.def)
+    have nth ([Just a | a ← rs] ++ ?atoms) (length [Just a | a ← rs] + k) = nth ?atoms k
+      by (rule nth_append_right)
+    then show ?thesis
+      using read atom shifted
+      by (simp add: Check.variables.def)
+  qed
+  show ?thesis
+    using found
+    by (simp add: reads_variables.def identity.def)
+qed
+
+/// **The vector of the nodes of a refutation's variables reads the
+/// variables of every workspace that keeps the variables of the engine
+/// with the assertions' variables allocated**, as
+/// [`Logic.SMT.Core.Solver.prepare`] allocates them first.
+theorem allocated_reads_variables:
+  assumes kept: keeps_variables (work (allocate_assertions (start u s) rs)) ws
+    shows reads_variables (Check.variables rs (variable_nodes ws (length rs))) identity ws
+proof -
+  have allocated: length rs ≤ next_variable (work (allocate_assertions (start u s) rs))
+    using allocated_counted[of u s rs]
+    by simp
+  have roots_placed rs ws
+    by (rule roots_placed_keeps[OF allocated_placed kept allocated])
+  then show ?thesis
+    by (rule answer_variables_read)
+qed
+
+/// The variables of a query's refutation.
+section Renaming
+
+/// **The slots place each formula's atom at its formula**: a variable whose
+/// slot holds `k + 1` and that is an atom of a node is the atom of the
+/// `k`-th formula.
+def slots_placed : list ℕ → workspace → Array.array ℕ → prop where
+  slots_placed fs ws slots =
+    (∀u k t. Array.get slots u = Just (Suc k) ⇒ node_of_variable ws u = Suc t ⇒ nth fs k = Just t)
+
+/// A slot that no formula has filled holds no formula.
+lemma make_entry:
+  assumes found: Array.get (Array.make n Zero) u = Just x
+    shows x = Zero
+using found
+by (cases (u <? n)) (auto simp: Array.get_make_eq)
+
+/// Empty slots place every formula's atom.
+lemma make_slots:
+  shows slots_placed fs ws (Array.make n Zero)
+using make_entry
+by (auto simp: slots_placed.def)
+
+/// Filling the slot of the atom of the `k`-th formula, in a workspace whose
+/// atoms are aligned, keeps the formulas' atoms placed.
+lemma place_slot:
+  assumes placed: slots_placed fs ws a
+      and aligned: atoms_aligned ws
+      and found: nth fs k = Just r
+    shows slots_placed fs ws (case atom_code ws r of Zero ⇒ a | Suc v ⇒ Array.set a v (Suc k))
+proof (cases (atom_code ws r))
+  case Zero
+  then show ?thesis
+    using placed
+    by simp
+next
+  case (Suc v)
+  have recorded: Array.get (variable_of (atoms ws)) r = Just (Suc v)
+    using Suc
+    by (cases (Array.get (variable_of (atoms ws)) r)) (auto simp: atom_code.def)
+  have Array.get (node_of (atoms ws)) v = Just (Suc r)
+    using aligned recorded
+    by (auto simp: atoms_aligned.def)
+  then have atom: node_of_variable ws v = Suc r
+    by (simp add: node_of_variable.def)
+  have nth fs j = Just t
+    if entry: Array.get (Array.set a v (Suc k)) u = Just (Suc j)
+   and read: node_of_variable ws u = Suc t for u j t
+  proof (cases (v == u))
+    case True
+    have same: u = v
+      using True
+      by simp
+    have j = k
+      using entry True
+      by (cases (Array.get a u)) (auto simp: Array.get_set)
+    then show ?thesis
+      using same atom read found
+      by simp
+  next
+    case False
+    have Array.get a u = Just (Suc j)
+      using entry False
+      by (simp add: Array.get_set)
+    then show ?thesis
+      using placed read
+      by (auto simp: slots_placed.def)
+  qed
+  then show ?thesis
+    using Suc
+    by (auto simp: slots_placed.def)
+qed
+
+/// Filling the slots of numbered formulas keeps the formulas' atoms placed.
+lemma placed_slots:
+  assumes aligned: atoms_aligned ws
+    shows (∀p. p ∈ xs ⇒ nth fs (fst p) = Just (snd p)) ⇒ slots_placed fs ws a ⇒
+      slots_placed fs ws
+        (foldl (λa (k, r). case atom_code ws r of Zero ⇒ a | Suc v ⇒ Array.set a v (Suc k)) a xs)
+proof (induct xs arbitrary: a)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons p rest b)
+  obtain k r where pair: p = (k, r)
+    by (cases p) auto
+  have found: nth fs k = Just r
+    using Cons.prems pair
+    by auto
+  have placed: slots_placed fs ws b
+    using Cons.prems
+    by blast
+  have slots_placed fs ws (case atom_code ws r of Zero ⇒ b | Suc v ⇒ Array.set b v (Suc k))
+    by (rule place_slot[OF placed aligned found])
+  then show ?case
+    using Cons.IH Cons.prems pair
+    by auto
+qed
+
+/// A formula numbered by its position is the formula at that position.
+lemma numbered_entry:
+  assumes member: p ∈ zip [0 ..< length fs] fs
+    shows nth fs (fst p) = Just (snd p)
+proof -
+  obtain k r where pair: p = (k, r)
+    by (cases p) auto
+  obtain i where index: nth [0 ..< length fs] i = Just k
+      and entry: nth fs i = Just r
+    using member pair member_zip_index[of ([0 ..< length fs]) fs k r]
+    by auto
+  have i < length [0 ..< length fs]
+    using nth_member_bound[OF index]
+    by blast
+  then have nth [0 ..< length fs] i = Just i
+    by simp
+  then have i = k
+    using index
+    by simp
+  then show ?thesis
+    using pair entry
+    by simp
+qed
+
+/// The slots of the formulas `fs` among `n` variables, as
+/// [`Logic.SMT.Core.Incremental.certificate`] fills them (its `slots`): the
+/// slot of the atom of the `k`-th formula holds `k + 1`, the last such `k`
+/// for a repeated atom, and every other slot holds zero. The definition
+/// serves the proofs only.
+def formula_slots : workspace → ℕ → list ℕ → Array.array ℕ where
+  formula_slots ws n fs =
+    foldl (λa (k, r). case atom_code ws r of Zero ⇒ a | Suc v ⇒ Array.set a v (Suc k))
+      (Array.make n Zero) (zip [0 ..< length fs] fs)
+
+/// **The slots that a query's refutation fills place each formula's atom**
+/// at its formula, in a workspace whose atoms are aligned.
+theorem certificate_slots_placed:
+  assumes aligned: atoms_aligned ws
+    shows slots_placed fs ws (formula_slots ws n fs)
+using placed_slots[OF aligned] numbered_entry make_slots
+by (auto simp: formula_slots.def)
+
+/// The variables below `v` are renamed so that the vector of the formulas
+/// `fs` followed by the nodes `xs` reads each of them that is an atom.
+def renamed_read : list ℕ → workspace → ℕ → Array.array ℕ → list (maybe ℕ) → prop where
+  renamed_read fs ws v renamed xs =
+    (∀u t. u < v ⇒ node_of_variable ws u = Suc t ⇒
+       nth ([Just a | a ← fs] ++ xs) (default Zero (Array.get renamed u)) = Just (Just t))
+
+/// Renaming the variable `v` to the formula of its slot keeps the variables
+/// read.
+lemma renamed_read_slot:
+  assumes slotted: slots_placed fs ws slots
+      and slot: Array.get slots v = Just (Suc k)
+      and below: v < Array.length renamed
+      and read: renamed_read fs ws v renamed xs
+    shows renamed_read fs ws (Suc v) (Array.set renamed v k) xs
+proof -
+  have nth ([Just a | a ← fs] ++ xs) (default Zero (Array.get (Array.set renamed v k) u)) =
+      Just (Just t)
+    if early: u < Suc v
+   and atom: node_of_variable ws u = Suc t for u t
+  proof (cases (u < v))
+    case True
+    have other: v ≠ u
+      using True
+      by (auto simp: less.def)
+    have Array.get (Array.set renamed v k) u = Array.get renamed u
+      by (rule Array.get_set_other[OF other])
+    then show ?thesis
+      using read True atom
+      by (auto simp: renamed_read.def)
+  next
+    case False
+    have last: u = v
+      using early False
+      by (auto simp: less_suc_iff le_iff_less_or_eq)
+    have found: nth fs k = Just t
+      using slotted slot atom last
+      by (auto simp: slots_placed.def)
+    have inside: k < length [Just a | a ← fs]
+      using nth_member_bound[OF found]
+      by simp
+    show ?thesis
+      using last found below nth_append_left[OF inside]
+      by simp
+  qed
+  then show ?thesis
+    by (auto simp: renamed_read.def)
+qed
+
+/// Renaming the variable `v` to the next number after the formulas and the
+/// nodes listed, and listing its node, keeps the variables read.
+lemma renamed_read_other:
+  assumes below: v < Array.length renamed
+      and counted: n = length fs + length xs
+      and read: renamed_read fs ws v renamed xs
+    shows renamed_read fs ws (Suc v) (Array.set renamed v n)
+      (xs ++ [Code.decode (node_of_variable ws v)])
+proof -
+  let ?ys = [Just a | a ← fs] ++ xs
+  have nth (?ys ++ [Code.decode (node_of_variable ws v)])
+      (default Zero (Array.get (Array.set renamed v n) u)) = Just (Just t)
+    if early: u < Suc v
+   and atom: node_of_variable ws u = Suc t for u t
+  proof (cases (u < v))
+    case True
+    have other: v ≠ u
+      using True
+      by (auto simp: less.def)
+    have kept: Array.get (Array.set renamed v n) u = Array.get renamed u
+      by (rule Array.get_set_other[OF other])
+    have earlier: nth ?ys (default Zero (Array.get renamed u)) = Just (Just t)
+      using read True atom
+      by (auto simp: renamed_read.def)
+    have inside: default Zero (Array.get renamed u) < length ?ys
+      using nth_member_bound[OF earlier]
+      by blast
+    show ?thesis
+      using kept earlier nth_append_left[OF inside]
+      by simp
+  next
+    case False
+    have last: u = v
+      using early False
+      by (auto simp: less_suc_iff le_iff_less_or_eq)
+    have position: n = length ?ys
+      using counted
+      by simp
+    show ?thesis
+      using last atom below position
+        nth_append_length[of ?ys (Code.decode (node_of_variable ws v)) Nil]
+      by simp
+  qed
+  then show ?thesis
+    by (auto simp: renamed_read.def)
+qed
+
+/// Renaming the `remaining` variables from `v` on keeps the variables read,
+/// the listed nodes taking their final order.
+lemma rename_from_read:
+  assumes slotted: slots_placed fs ws slots
+    shows Array.length renamed = v + remaining ⇒ n = length fs + length others ⇒
+      renamed_read fs ws v renamed (reverse others) ⇒
+      rename_from slots ws v n remaining renamed others = (renamed', others') ⇒
+      renamed_read fs ws (v + remaining) renamed' others'
+proof (induct remaining arbitrary: v n renamed others)
+  case Zero
+  then show ?case
+    by auto
+next
+  case (Suc r u c a xs)
+  note prems = Suc.prems
+  note hypothesis = Suc.IH
+  have below: u < Array.length a
+    using prems less_add_positive[of u (Suc r)]
+    by simp
+  have counted: c = length fs + length (reverse xs)
+    using prems
+    by simp
+  have read: renamed_read fs ws u a (reverse xs)
+    using prems
+    by simp
+  let ?x = Code.decode (node_of_variable ws u)
+  have unslotted: renamed_read fs ws (u + Suc r) renamed' others'
+    if step: rename_from slots ws u c (Suc r) a xs =
+      rename_from slots ws (Suc u) (Suc c) r (Array.set a u c) (?x # xs)
+  proof -
+    have renamed_read fs ws (Suc u) (Array.set a u c) (reverse xs ++ [?x])
+      by (rule renamed_read_other[OF below counted read])
+    then have grown: renamed_read fs ws (Suc u) (Array.set a u c) (reverse (?x # xs))
+      by simp
+    have sized: Array.length (Array.set a u c) = Suc u + r
+      using prems
+      by simp
+    have recounted: Suc c = length fs + length (?x # xs)
+      using counted
+      by simp
+    have result: rename_from slots ws (Suc u) (Suc c) r (Array.set a u c) (?x # xs) =
+        (renamed', others')
+      using prems step
+      by simp
+    have renamed_read fs ws (Suc u + r) renamed' others'
+      using hypothesis sized recounted grown result
+      by blast
+    then show ?thesis
+      by simp
+  qed
+  show ?case
+  proof (cases (Array.get slots u))
+    case Nothing
+    then show ?thesis
+      using unslotted
+      by simp
+  next
+    case (Just e)
+    note found = Just
+    show ?thesis
+    proof (cases e)
+      case Zero
+      then show ?thesis
+        using unslotted found
+        by simp
+    next
+      case (Suc k)
+      have slot: Array.get slots u = Just (Suc k)
+        using found Suc
+        by simp
+      have moved: renamed_read fs ws (Suc u) (Array.set a u k) (reverse xs)
+        by (rule renamed_read_slot[OF slotted slot below read])
+      have sized: Array.length (Array.set a u k) = Suc u + r
+        using prems
+        by simp
+      have recounted: c = length fs + length xs
+        using counted
+        by simp
+      have result: rename_from slots ws (Suc u) c r (Array.set a u k) xs = (renamed', others')
+        using prems slot
+        by simp
+      have renamed_read fs ws (Suc u + r) renamed' others'
+        using hypothesis sized recounted moved result
+        by blast
+      then show ?thesis
+        by simp
+    qed
+  qed
+qed
+
+/// Renaming every variable of a workspace, with slots that place the
+/// formulas' atoms, gives a renaming through which the vector of the
+/// formulas followed by the listed nodes reads the variables.
+theorem renamed_reads_variables:
+  assumes slotted: slots_placed fs ws slots
+      and result: rename_from slots ws 0 (length fs) (next_variable ws)
+        (Array.make (next_variable ws) Zero) [] = (renamed, others)
+    shows reads_variables (Check.variables fs others) (λv. default Zero (Array.get renamed v)) ws
+proof -
+  have sized: Array.length (Array.make (next_variable ws) Zero) = 0 + next_variable ws
+    by simp
+  have counted: length fs = length fs + length (Nil : list (maybe ℕ))
+    by simp
+  have empty: renamed_read fs ws 0 (Array.make (next_variable ws) Zero) (reverse Nil)
+    by (simp add: renamed_read.def)
+  have read: renamed_read fs ws (0 + next_variable ws) renamed others
+    using rename_from_read[OF slotted] sized counted empty result
+    by blast
+  have found: Vector.get (Check.variables fs others) (default Zero (Array.get renamed v)) =
+      Just (Just t)
+    if atom: node_of_variable ws v = Suc t for v t
+    using read variable_below[OF atom] atom
+    by (auto simp: renamed_read.def Check.variables.def)
+  show ?thesis
+    using found
+    by (simp add: reads_variables.def)
+qed
+
+/// **The vector of a query's refutation reads the session's variables
+/// through the renaming** that [`Logic.SMT.Core.Incremental.certificate`]
+/// gives, in a workspace whose atoms are aligned.
+theorem certificate_reads_variables:
+  assumes aligned: atoms_aligned ws
+      and result: rename_from (formula_slots ws (next_variable ws) fs) ws 0 (length fs)
+        (next_variable ws) (Array.make (next_variable ws) Zero) [] = (renamed, others)
+    shows reads_variables (Check.variables fs others) (λv. default Zero (Array.get renamed v)) ws
+by (rule renamed_reads_variables[OF certificate_slots_placed[OF aligned] result])
+
+/// Reading back the lemmas of refutations.
+section Refutations
+
+/// The nodes that a refutation of the core lists for its variables after
+/// the assertions are the nodes of the final workspace's variables.
+lemma answer_listed:
+  assumes answered: answer s given m fuel (Search.Refuted sat) =
+        Certificate.Refuted (Certificate.Refutation added listed tel steps)
+    shows listed = variable_nodes (work (SAT.theory sat)) m
+using answered
+by (cases (CDCL.refutation sat m)) (auto simp: Function.Basic.let_in.def)
+
+/// **The refutation that the core gives for a problem reads decoded
+/// literal codes over nodes as the search's final workspace reads them**,
+/// when the search kept the variables of the engine whose assertions'
+/// variables are allocated, as [`Logic.SMT.Core.Solver.prepare`] allocates
+/// them first. This holds for all codes. That each lemma step of the
+/// refutation decodes the codes of a request is the separate log obligation
+/// of the search (`Logic.Propositional.SAT.CDCL.Proof.Basic`), and is not
+/// shown here.
+///
+/// The hypothesis `kept` is a run invariant of the core: the preparation
+/// after the allocation (`Logic.SMT.Core.Dispatch.serve`,
+/// `Logic.SMT.Core.Internalise.internalise` and the encoding of the
+/// definitional clauses) and the search
+/// (`Logic.Propositional.SAT.CDCL.Search.Theory.run` with the core as its
+/// theory) must keep the variables at every step, by the laws for the
+/// workspace's operations above ([`atom_keeps_variables`],
+/// [`fresh_keeps_variables`] and the rest).
+/// `Logic.SMT.Core.Steps.Readback.run_reads_codes` discharges it for a
+/// theory solver that keeps workspaces by extending their atoms and a search
+/// with inprocessing disabled.
+theorem answer_reads_codes:
+  assumes answered: answer s given (length rs) fuel (Search.Refuted sat) =
+        Certificate.Refuted (Certificate.Refutation added listed tel steps)
+      and kept: keeps_variables (work (allocate_assertions (start u th) rs)) (work (SAT.theory sat))
+      and found: traverse (code_literal (work (SAT.theory sat))) cs = Just d
+    shows traverse (Check.node_literal (Check.variables rs listed)) (Log.decode cs) = Just d
+proof -
+  have reads_variables (Check.variables rs listed) identity (work (SAT.theory sat))
+    using allocated_reads_variables[OF kept] answer_listed[OF answered]
+    by simp
+  then show ?thesis
+    using found
+    by (rule node_clause_decoded)
+qed
+
+/// A query's refutation renames the session's variables through the
+/// formulas' slots, and restricts the session's steps onto its own inputs.
+lemma certificate_parts:
+  assumes certified: certificate s i fs relative steps =
+        Just (Certificate.Refutation added listed tel target)
+      and workspace: work (engine_of i) = ws
+  obtains renamed fixed inputs
+    where rename_from (formula_slots ws (next_variable ws) fs) ws 0 (length fs) (next_variable ws)
+        (Array.make (next_variable ws) Zero) [] = (renamed, listed)
+      and Restriction.restrict fixed (λv. default Zero (Array.get renamed v)) inputs (length fs)
+        steps = Just target
+proof -
+  obtain renamed others
+    where renaming: rename_from (formula_slots ws (next_variable ws) fs) ws 0 (length fs)
+        (next_variable ws) (Array.make (next_variable ws) Zero) [] = (renamed, others)
+    by (cases (rename_from (formula_slots ws (next_variable ws) fs) ws 0 (length fs)
+        (next_variable ws) (Array.make (next_variable ws) Zero) [])) auto
+  show thesis
+    using certified workspace renaming that
+    by (auto simp: certificate.def formula_slots.def Function.Basic.let_in.def)
+qed
+
+/// **Each lemma of a query's refutation is the renamed image of a lemma of
+/// the session, with the same certificate, and reads over nodes as the
+/// session's workspace reads the codes of that lemma**, when the session's
+/// atoms are aligned. That each lemma step of the session decodes the codes
+/// of a request is the separate log obligation of the search
+/// (`Logic.Propositional.SAT.CDCL.Proof.Basic`), and is not shown here.
+///
+/// The hypothesis `aligned` is a run invariant of the session: it must keep
+/// its atoms aligned at every engine step. `Logic.SMT.Core.Interning` shows
+/// that the initial workspace is aligned and that taking atoms and literals
+/// and interning clauses keep it so.
+/// `Logic.SMT.Core.Steps.Readback.query_reads_codes` discharges it for the
+/// state after a query, searched from a state without inprocessing whose
+/// atoms are aligned, through a theory solver that keeps workspaces by
+/// extending their atoms.
+theorem certificate_reads_codes:
+  assumes certified: certificate s i fs relative steps =
+        Just (Certificate.Refutation added listed tel target)
+      and aligned: atoms_aligned (work (engine_of i))
+      and member: Lemma j c' g ∈ target
+  obtains k c where Lemma k c g ∈ steps
+      and ∀cs d. c = Log.decode cs ⇒ traverse (code_literal (work (engine_of i))) cs = Just d ⇒
+        traverse (Check.node_literal (Check.variables fs listed)) c' = Just d
+proof -
+  let ?ws = work (engine_of i)
+  obtain renamed fixed inputs
+    where renaming: rename_from (formula_slots ?ws (next_variable ?ws) fs) ?ws 0 (length fs)
+        (next_variable ?ws) (Array.make (next_variable ?ws) Zero) [] = (renamed, listed)
+      and restricted: Restriction.restrict fixed (λv. default Zero (Array.get renamed v)) inputs
+        (length fs) steps = Just target
+    using certificate_parts[OF certified]
+    by blast
+  obtain k c where source: Lemma k c g ∈ steps
+      and image: c' = List.map (rename_literal (λv. default Zero (Array.get renamed v))) c
+    using Restriction.restrict_lemma[OF restricted member]
+    by blast
+  have read: reads_variables (Check.variables fs listed)
+      (λv. default Zero (Array.get renamed v)) ?ws
+    by (rule certificate_reads_variables[OF aligned renaming])
+  have ∀cs d. c = Log.decode cs ⇒ traverse (code_literal ?ws) cs = Just d ⇒
+      traverse (Check.node_literal (Check.variables fs listed)) c' = Just d
+    using node_clause_renamed[OF read] image
+    by auto
+  then show thesis
+    using that source
+    by blast
+qed

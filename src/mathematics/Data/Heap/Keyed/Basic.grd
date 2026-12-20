@@ -1,0 +1,224 @@
+/// Keyed binary heaps: priority queues of the naturals below a bound,
+/// ordered by scores that change.
+///
+/// A [`keyed_heap`] holds a set of keys, the naturals below its [`bound`],
+/// in a binary heap ordered by their scores, together with the position of
+/// every key in the heap. The positions let a client test membership in
+/// constant time and move a key whose score has changed: a SAT solver's
+/// EVSIDS heap bumps the score of a variable after every conflict and
+/// [promotes][`promote`] it, and elimination and subsumption schedules
+/// [demote][`demote`] candidates whose costs grew.
+///
+/// The scores are not part of the heap: every operation reads them from an
+/// array of scores, indexed by key, that the client owns and updates, and
+/// takes the priority test `before`, where `before x y` holds when a key of
+/// score `x` must be served strictly before one of score `y`. A
+/// greatest-first heap of natural scores uses `λx y. y <? x`, a least-first
+/// one `λx y. x <? y`. The heap order is that no key is served strictly
+/// before its parent; [`top`] is then a key served no later than any
+/// other, provided `before` is a strict weak order. A change of scores by
+/// an order-preserving map, such as halving every score, keeps the heap
+/// order, so rescaling needs no heap operation.
+///
+/// The heap is a [vector][`type@Data.Vector.Basic.vector`] of [`keys`],
+/// the children of index $i$ being at $2i + 1$ and $2i + 2$, and the
+/// [`positions`] hold codes of `Data.Codec.OptionalNatural`: zero for a key
+/// outside the heap and $i + 1$ for a key at index $i$, so both are arrays
+/// of naturals. Keys move by the hole method, which writes each moved key
+/// once. Every loop is bounded by the size of the heap.
+theory Data.Heap.Keyed.Basic where
+
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Linear
+
+/// The heap and its observations.
+section Heaps
+
+/// A binary heap of keys below a bound, with the position of every key.
+structure keyed_heap = KeyedHeap
+  /// The keys in heap order: no key is served strictly before its parent.
+  keys : vector ℕ,
+  /// For each key below the bound, zero when it is outside the heap and
+  /// `i + 1` when it is at index `i` of `keys`.
+  positions : Array.array ℕ
+
+/// The empty heap of the keys below `n`.
+def make_heap : ℕ → keyed_heap where
+  make_heap n = KeyedHeap Vector.empty (Array.make n Zero)
+
+/// Admit one more key, the previous bound, outside the heap.
+def extend : keyed_heap → keyed_heap where
+  extend h = with_positions (Array.push (positions h) Zero) h
+
+/// The bound: the keys are the naturals below it.
+def bound : keyed_heap → ℕ where
+  bound h = Array.length (positions h)
+
+/// The number of keys in the heap.
+def size : keyed_heap → ℕ where
+  size h = Vector.size (keys h)
+
+/// The entry of a vector of naturals at an index, zero beyond its size.
+def entry : vector ℕ → ℕ → ℕ where
+  entry v i = default Zero (Vector.get v i)
+
+/// The index of a key in the heap, if it is there.
+def position : keyed_heap → ℕ → maybe ℕ where
+  position h k = Code.decode (default Zero (Array.get (positions h) k))
+
+/// Whether a key is in the heap.
+def contains : keyed_heap → ℕ → bool where
+  contains h k = notb (default Zero (Array.get (positions h) k) == Zero)
+
+/// A key served no later than any other, or `Nothing` for the empty heap.
+def top : keyed_heap → maybe ℕ where
+  top h = Vector.get (keys h) Zero
+
+/// Whether key `a` must be served strictly before key `b`; a key without a
+/// score precedes nothing and is preceded by nothing.
+def precedes : (β → β → bool) → Array.array β → ℕ → ℕ → bool where
+  precedes before scores a b =
+    (case Array.get scores a of
+       Nothing ⇒ False
+     | Just x ⇒ (case Array.get scores b of Nothing ⇒ False | Just y ⇒ before x y))
+
+/// Moving one key into place.
+section Sifting
+
+/// Put key `k` at index `i`.
+def place : vector ℕ → Array.array ℕ → ℕ → ℕ → vector ℕ × Array.array ℕ where
+  place keys positions k i = (Vector.set keys i k, Array.set positions k (Suc i))
+
+/// Move key `k`, to be placed at index `i`, towards the root: each parent
+/// that `k` must be served strictly before moves down into the hole. A
+/// parent has a smaller index, so `i` steps suffice.
+fun sift_up : (β → β → bool) → Array.array β → ℕ → vector ℕ → Array.array ℕ → ℕ → ℕ →
+    vector ℕ × Array.array ℕ where
+  sift_up before scores k keys positions i Zero = place keys positions k i |
+  sift_up before scores k keys positions Zero (Suc fuel) = place keys positions k Zero |
+  sift_up before scores k keys positions (Suc j) (Suc fuel) =
+    (let p = j div 2 in
+     let parent = entry keys p in
+     if precedes before scores k parent then
+       sift_up before scores k (Vector.set keys (Suc j) parent)
+         (Array.set positions parent (Suc (Suc j))) p fuel
+     else place keys positions k (Suc j))
+
+/// Move key `k`, to be placed at index `i` of a heap of size `n`, away
+/// from the root: the child to be served first moves up into the hole
+/// while it must be served strictly before `k`. A child has a larger index
+/// below `n`, so `n` steps suffice.
+fun sift_down : (β → β → bool) → Array.array β → ℕ → ℕ → vector ℕ → Array.array ℕ → ℕ → ℕ →
+    vector ℕ × Array.array ℕ where
+  sift_down before scores n k keys positions i Zero = place keys positions k i |
+  sift_down before scores n k keys positions i (Suc fuel) =
+    (let left = Suc (i + i) in
+     let right = Suc left in
+     let a = entry keys left in
+     let b = entry keys right in
+     let second = right <? n && precedes before scores b a in
+     let c = (if second then right else left) in
+     let child = (if second then b else a) in
+     if left <? n && precedes before scores child k then
+       sift_down before scores n k (Vector.set keys i child) (Array.set positions child (Suc i))
+         c fuel
+     else place keys positions k i)
+
+/// Restore the heap order after key `k` received a score served earlier
+/// than before: move it towards the root.
+def promote : (β → β → bool) → Array.array β → keyed_heap → ℕ → keyed_heap where
+  promote before scores h k =
+    (case position h k of
+       Nothing ⇒ h
+     | Just i ⇒
+         (let (sifted, moved) = sift_up before scores k (keys h) (positions h) i i in
+          KeyedHeap sifted moved))
+
+/// Restore the heap order after key `k` received a score served later
+/// than before: move it away from the root.
+def demote : (β → β → bool) → Array.array β → keyed_heap → ℕ → keyed_heap where
+  demote before scores h k =
+    (let n = size h in
+     case position h k of
+       Nothing ⇒ h
+     | Just i ⇒
+         (let (sifted, moved) = sift_down before scores n k (keys h) (positions h) i n in
+          KeyedHeap sifted moved))
+
+/// Restore the heap order after the score of key `k` changed in either
+/// direction.
+def reposition : (β → β → bool) → Array.array β → keyed_heap → ℕ → keyed_heap where
+  reposition before scores h k = demote before scores (promote before scores h k) k
+
+/// Adding and removing keys.
+section Updates
+
+/// Add a key below the bound to the heap; a key already present or not
+/// below the bound leaves the heap unchanged.
+def insert : (β → β → bool) → Array.array β → keyed_heap → ℕ → keyed_heap where
+  insert before scores h k =
+    (let n = size h in
+     if notb (k <? bound h) || contains h k then h
+     else
+       (let (sifted, moved) = sift_up before scores k (Vector.push (keys h) k) (positions h) n n in
+        KeyedHeap sifted moved))
+
+/// Remove the key at index `i`, filling its place with the last key and
+/// moving that key into order.
+def remove_at : (β → β → bool) → Array.array β → keyed_heap → ℕ → ℕ → keyed_heap where
+  remove_at before scores h k i =
+    (let n = size h - 1 in
+     let final = entry (keys h) n in
+     let shortened = Vector.truncate (keys h) n in
+     let cleared = Array.set (positions h) k Zero in
+     if i == n then KeyedHeap shortened cleared
+     else
+       reposition before scores
+         (KeyedHeap (Vector.set shortened i final) (Array.set cleared final (Suc i))) final)
+
+/// Remove a key served no later than any other, giving it with the rest of
+/// the heap, or `Nothing` for the empty heap.
+def pop : (β → β → bool) → Array.array β → keyed_heap → maybe (ℕ × keyed_heap) where
+  pop before scores h =
+    (case top h of
+       Nothing ⇒ Nothing
+     | Just k ⇒ Just (k, remove_at before scores h k Zero))
+
+/// Remove a key from the heap, if it is there.
+def remove : (β → β → bool) → Array.array β → keyed_heap → ℕ → keyed_heap where
+  remove before scores h k =
+    (case position h k of Nothing ⇒ h | Just i ⇒ remove_at before scores h k i)
+
+/// Building a heap of all keys at once.
+section Construction
+
+/// Sift down the keys at the indices below `i`, from `i - 1` down to the
+/// root, in a heap of size `n`.
+fun heapify_below : (β → β → bool) → Array.array β → ℕ → vector ℕ → Array.array ℕ → ℕ →
+    vector ℕ × Array.array ℕ where
+  heapify_below before scores n keys positions Zero = (keys, positions) |
+  heapify_below before scores n keys positions (Suc i) =
+    (let k = entry keys i in
+     let (sifted, moved) = sift_down before scores n k keys positions i n in
+     heapify_below before scores n sifted moved i)
+
+/// The heap of all the keys below `n`, built bottom-up in linear time
+/// (Floyd's method).
+def full : (β → β → bool) → Array.array β → ℕ → keyed_heap where
+  full before scores n =
+    (let (sifted, moved) =
+       heapify_below before scores n (Vector.of_list [Zero ..< n])
+         (Array.Array [Suc i | i ← [Zero ..< n]]) (n div 2) in
+     KeyedHeap sifted moved)

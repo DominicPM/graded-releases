@@ -1,0 +1,267 @@
+/// Subsumption and self-subsuming strengthening of the irredundant clauses
+/// and of the learned clauses likely to be kept.
+///
+/// A clause `C` subsumes a clause `D` when every literal of `C` is in `D`; then
+/// `D` follows from `C` and can go. When instead `C` is `C' ∨ q` and `D` is
+/// `D' ∨ ¬q` with `C' ⊆ D'`, resolving them on `q` gives `D'`, which subsumes
+/// `D`: the literal `¬q` can leave `D` (Eén and Biere, *Effective preprocessing
+/// in SAT through variable and clause elimination*, 2005). Both preserve the
+/// formula's models, so the elimination stack is not involved.
+///
+/// A round ([`subsume`]) first simplifies the arena at the root level
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic`]) and builds the
+/// occurrence lists ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Occurrence`])
+/// of its [candidates][`candidate`]: the irredundant clauses, and the learned
+/// clauses whose glue is at most the engine's
+/// [`tier_glue`][`Logic.Propositional.SAT.CDCL.State.Basic.tier_glue`], which
+/// reduction keeps while they are used
+/// ([`theory@Logic.Propositional.SAT.CDCL.Search.Reduce.Basic`]). It then takes
+/// each candidate `C` in arena order, marks its literals and
+/// picks the literal `p` of `C` whose variable occurs least. Every clause that
+/// `C` subsumes lists `p`, and every clause it strengthens lists `p` or `¬p`,
+/// so only those two lists are scanned, each candidate being compared with the
+/// marks in one pass over its literals. Before strengthening a clause, we
+/// check that it contains no complementary pair. Otherwise the two signs
+/// of one variable could supply both a match and a flipped literal, and
+/// proof checker could reject the proposed resolvent. We also skip a
+/// shortening if both new watches would already be false. The solver has
+/// finished scanning the root assignments and will not revisit them.
+/// A shortened clause keeps its reference in the list of the literal it
+/// lost. Each comparison reads the clause itself, so a stale reference
+/// only costs time. We leave unit clauses to failed literal probing.
+/// A round ends when it has read its allotted number of literals.
+///
+/// A learned clause follows from the irredundant ones, so strengthening with
+/// it preserves the formula's models, and a strengthened clause keeps its
+/// redundancy. A learned clause that subsumes an irredundant one takes its
+/// place among the irredundant clauses
+/// ([`make_irredundant`][`Logic.Propositional.SAT.CDCL.Arena.Basic.make_irredundant`]),
+/// since reduction may delete learned clauses.
+///
+/// In the LRAT log a subsumed clause is deleted. A strengthened clause gets a
+/// new identifier and is derived by reverse unit propagation with the hints
+/// `C`, which becomes unit on `q` once the derived clause is assumed false, and
+/// the old `D`, which is then falsified; the old clause is deleted. Clauses
+/// change in place and the watch lists are rebuilt at the end of the round.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Subsume.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Pool.Basic as Pool
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic as Simplify
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.State.Basic
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// The clauses that take part in a round.
+section Candidates
+
+/// Whether the clause at `r` takes part in a round: it is live, and
+/// irredundant or learned with glue at most `tier`.
+def candidate : Arena.arena → ℕ → ℕ → bool where
+  candidate a tier r =
+    notb (Arena.garbage a r) && (notb (Arena.redundant a r) || Arena.glue a r ≤? tier)
+
+/// Connect every candidate from the reference `r` on to the lists, visiting
+/// at most `remaining` clauses.
+fun connect_candidates : ℕ → Arena.arena → ℕ → ℕ → Occurrence.occurrences →
+    Occurrence.occurrences where
+  connect_candidates Zero _ _ _ lists = lists |
+  connect_candidates (Suc remaining) a tier r lists =
+    if Arena.limit a ≤? r then lists
+    else
+      let connected = (if candidate a tier r then Occurrence.connect lists a r else lists) in
+      connect_candidates remaining a tier (Arena.next a r) connected
+
+/// The occurrence lists of the candidates of an arena over `n` variables, in
+/// arena order.
+def candidate_lists : Arena.arena → ℕ → ℕ → Occurrence.occurrences where
+  candidate_lists a n tier =
+    Pool.compact (connect_candidates (Arena.limit a) a tier Arena.first (Occurrence.empty n))
+
+/// Comparing a candidate clause with the marked literals of another.
+section Comparison
+
+/// The number of clauses listed for the literal `l` or its complement.
+def cost : Occurrence.occurrences → ℕ → ℕ where
+  cost lists l = Occurrence.count lists l + Occurrence.count lists (complement l)
+
+/// Among the `count` literals of the clause at `r` from position `k` on and
+/// the literal `best` of cost `least`, the first of least cost.
+fun best_from : ℕ → Arena.arena → Occurrence.occurrences → ℕ → ℕ → ℕ → ℕ → ℕ where
+  best_from Zero a lists r k best least = best |
+  best_from (Suc count) a lists r k best least =
+    let x = Arena.literal a r k in
+    let c = cost lists x in
+    if c <? least then best_from count a lists r (Suc k) x c
+    else best_from count a lists r (Suc k) best least
+
+/// Mark the `count` literals of the clause at `r` from position `k` on.
+fun mark_from : ℕ → Arena.arena → Stamp.stamps → ℕ → ℕ → Stamp.stamps where
+  mark_from Zero a marks r k = marks |
+  mark_from (Suc count) a marks r k =
+    let x = Arena.literal a r k in
+    mark_from count a (Stamp.mark marks x) r (Suc k)
+
+/// Among the `count` literals of the clause at `r` from position `k` on,
+/// count those that are marked, added to `hits`, and those whose complement
+/// is marked, added to `flips`, the last of which replaces `flipped`.
+fun compare_from : ℕ → Arena.arena → Stamp.stamps → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ × ℕ where
+  compare_from Zero a marks r k hits flips flipped = (hits, flips, flipped) |
+  compare_from (Suc count) a marks r k hits flips flipped =
+    let x = Arena.literal a r k in
+    if Stamp.marked marks x then compare_from count a marks r (Suc k) (Suc hits) flips flipped
+    else if Stamp.marked marks (complement x) then
+      compare_from count a marks r (Suc k) hits (Suc flips) x
+    else compare_from count a marks r (Suc k) hits flips flipped
+
+/// Changing a clause.
+section Strengthening
+
+/// Drop the literal `l` from the `count` literals of the clause at `r` from
+/// position `k` on, moving each other literal to position `j` on, in order.
+fun drop_from : ℕ → Arena.arena → ℕ → ℕ → ℕ → ℕ → Arena.arena where
+  drop_from Zero a r l k j = a |
+  drop_from (Suc count) a r l k j =
+    let x = Arena.literal a r k in
+    if x == l then drop_from count a r l (Suc k) j
+    else
+      let moved = Arena.set_literal a r j x in
+      drop_from count moved r l (Suc k) (Suc j)
+
+/// Remove the literal `l` from the clause at `d` by resolution with the
+/// clause at `c`, which contains its complement, logging the result as
+/// clause `i` and deleting the old clause. The result is the arena, the log
+/// and the next identifier.
+def strengthen : Arena.arena → Proof.log γ → ℕ → ℕ → ℕ → ℕ → Arena.arena × Proof.log γ × ℕ where
+  strengthen a lg i c d l =
+    let n = Arena.size a d in
+    let old = Arena.identifier a d in
+    let antecedent = Arena.identifier a c in
+    let dropped = drop_from n a d l 0 0 in
+    let shrunk = Arena.set_identifier (Arena.shrink dropped d (n - 1)) d i in
+    let literals = Arena.literals shrunk d in
+    let derived = Proof.add_derived lg i literals [antecedent; old] in
+    (shrunk, Proof.add_deletion derived [old], Suc i)
+
+/// One round over the candidates.
+section Rounds
+
+/// Whether the first `k` surviving literals are all false after dropping
+/// `l`. With distinct literals, testing two watches reads at most three
+/// entries. The test is vacuously true on an empty suffix.
+fun false_watches : list ℕ → Array.array truth → ℕ → ℕ → bool where
+  false_watches [] _ _ _ = True |
+  false_watches (x # xs) vs l k =
+    (case k of
+       Zero ⇒ True
+     | Suc j ⇒
+         if x == l then false_watches xs vs l k
+         else if default Unassigned (Array.get vs x) == Fails then false_watches xs vs l j
+         else False)
+
+/// Compare the clause at `c`, of `n` literals all marked, with the `count`
+/// clauses listed for the literal `l` from index `j` on, deleting those it
+/// subsumes, after making `c` irredundant when one of them is, and
+/// strengthening those it can, while `effort` lasts. The result is the arena,
+/// the log, the next identifier and the effort left.
+fun against_from : ℕ → Array.array truth → Arena.arena → Occurrence.occurrences →
+    Stamp.stamps → Proof.log γ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Arena.arena × Proof.log γ × ℕ × ℕ where
+  against_from Zero _ a lists marks lg i effort c n l j = (a, lg, i, effort) |
+  against_from (Suc count) vs a lists marks lg i effort c n l j =
+    let d = Occurrence.occurrence lists l j in
+    let m = Arena.size a d in
+    if effort == 0 then (a, lg, i, effort)
+    else if d == c || Arena.garbage a d || m <? n then
+      against_from count vs a lists marks lg i effort c n l (Suc j)
+    else
+      let (hits, flips, flipped) = compare_from m a marks d 0 0 0 0 in
+      let left = effort - m in
+      if hits == n then
+        (let old = Arena.identifier a d in
+         let promoted = Arena.redundant a c && notb (Arena.redundant a d) in
+         let kept = (if promoted then Arena.make_irredundant a c else a) in
+         let deleted = Arena.mark_garbage kept d in
+         let logged = Proof.add_deletion lg [old] in
+         against_from count vs deleted lists marks logged i left c n l (Suc j))
+      else if Suc hits == n && flips == 1 && 2 <? m then
+        (let ls = Arena.literals a d in
+         if Simplify.tautological ls || false_watches ls vs flipped 2 then
+           against_from count vs a lists marks lg i left c n l (Suc j)
+         else
+           let (a1, lg1, i1) = strengthen a lg i c d flipped in
+           against_from count vs a1 lists marks lg1 i1 left c n l (Suc j))
+      else against_from count vs a lists marks lg i left c n l (Suc j)
+
+/// Use the clause at `c` to subsume and strengthen the clauses listed for
+/// its literal of least cost and for that literal's complement. The result
+/// is the arena, the marks, the log, the next identifier and the effort
+/// left.
+def subsume_clause : Array.array truth → Arena.arena → Occurrence.occurrences → Stamp.stamps →
+    Proof.log γ → ℕ → ℕ → ℕ → Arena.arena × Stamp.stamps × Proof.log γ × ℕ × ℕ where
+  subsume_clause vs a lists marks lg i effort c =
+    let n = Arena.size a c in
+    let start = Arena.literal a c 0 in
+    let p = best_from (n - 1) a lists c 1 start (cost lists start) in
+    let q = complement p in
+    let marked = mark_from n a (Stamp.reset marks) c 0 in
+    let spent = effort - n in
+    let listed = Occurrence.count lists p in
+    let opposed = Occurrence.count lists q in
+    let (a1, lg1, i1, e1) = against_from listed vs a lists marked lg i spent c n p 0 in
+    let (a2, lg2, i2, e2) = against_from opposed vs a1 lists marked lg1 i1 e1 c n q 0 in
+    (a2, marked, lg2, i2, e2)
+
+/// Use every candidate with glue limit `tier` from the reference `r` on,
+/// visiting at most `remaining` clauses, while `effort` lasts.
+fun subsume_from : ℕ → Array.array truth → Arena.arena → Occurrence.occurrences →
+    Stamp.stamps → Proof.log γ → ℕ → ℕ → ℕ → ℕ → Arena.arena × Proof.log γ × ℕ where
+  subsume_from Zero _ a _ _ lg i _ _ _ = (a, lg, i) |
+  subsume_from (Suc remaining) vs a lists marks lg i effort tier r =
+    if Arena.limit a ≤? r || effort == 0 then (a, lg, i)
+    else
+      let following = Arena.next a r in
+      if candidate a tier r then
+        (let (a1, marks1, lg1, i1, e1) = subsume_clause vs a lists marks lg i effort r in
+         subsume_from remaining vs a1 lists marks1 lg1 i1 e1 tier following)
+      else subsume_from remaining vs a lists marks lg i effort tier following
+
+/// Simplify at the root level, then delete the candidates that another
+/// candidate subsumes and strengthen those it can, reading at most about
+/// `effort` literals, and rebuild the watch lists. Nothing changes unless the
+/// engine is consistent, at the root level, at the propagation fixpoint, and
+/// every root-level literal has its unit clause in the log.
+def subsume : solver τ γ → ℕ → solver τ γ where
+  subsume s effort =
+    let ready =
+      notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+        fixed s == assigned s in
+    if notb ready then s
+    else
+      let s0 = Simplify.simplify s in
+      let n = variables s0 in
+      let tier = tier_glue (parameters s0) in
+      let lists = candidate_lists (arena s0) n tier in
+      let marks = Stamp.make_stamps (n + n) in
+      let m = Arena.limit (arena s0) in
+      let (a, lg, i) =
+        subsume_from m (values s0) (arena s0) lists marks (log s0) (next_id s0) effort tier
+          Arena.first in
+      let s1 = with_arena a s0 in
+      let s2 = with_log lg s1 in
+      let s3 = with_next_id i s2 in
+      let w = Watch.rebuild n (arena s3) in
+      with_watches w s3

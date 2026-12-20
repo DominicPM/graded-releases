@@ -1,0 +1,130 @@
+/// The callbacks through which the string theory solver follows the
+/// E-graph: registering terms with the lemmas of their lengths, merging
+/// classes, and placing the registrations that backtracking has made
+/// pending.
+///
+/// The solver names the lists of a class by the class's slot term for the
+/// strings ([`Logic.SMT.EGraph.Query.slot_term`]), and reads the lists of a node's class through
+/// that name ([`class_listed`], [`class_first`]). A registered
+/// concatenation or literal joins the list of its kind of its own class
+/// (`Logic.SMT.Strings.Theory.Solver.State`), and when two classes merge the
+/// absorbed class's lists are appended to the kept class's
+/// ([`merge_classes`]). The checks compute normal forms from these lists,
+/// so neither insertion nor merging owes a lemma.
+///
+/// Registering a string term sends the lemmas of the length abstraction
+/// ([`register_node`]): the length of a concatenation is the sum of the
+/// lengths of its arguments and that of a literal the number of its
+/// characters, and the length of any other string term is nonnegative and
+/// is zero only for the empty word. Equations between strings, memberships
+/// in regular languages and applications of the extended functions are
+/// recorded for the checks ([`record`]).
+///
+/// Registrations persist across backtracking but their insertions do not:
+/// backtracking makes them pending, and every callback that receives the
+/// E-graph first places the pending registrations under the current slot
+/// terms ([`settle`]). The E-graph reports merges after its fixpoint, so a
+/// slot term it gives may already name a class whose merges are still to
+/// be reported. Such a slot term is the kept one of each of those merges,
+/// and the lists agree with the classes once they are reported. A node
+/// attached to no slot yet names its class's lists itself: attaching it
+/// later either makes it the slot term or reports it merged with the slot
+/// term already there.
+theory Logic.SMT.Strings.Theory.Solver.Propagate where
+
+open import Data.Boolean.Basic
+import Data.Linked.Registry as Registry
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Query
+import Logic.SMT.Strings.Theory.Certificate as Leaf
+open import Logic.SMT.Strings.Theory.Nodes
+import Logic.SMT.Strings.Theory.Operator as Str
+open import Logic.SMT.Strings.Theory.Solver.Lemmas
+open import Logic.SMT.Strings.Theory.Solver.State
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Placing registrations.
+section Placing
+
+/// The nodes on the list of kind `k` of a node's class.
+def class_listed : string_state → egraph → kind → ℕ → list ℕ where
+  class_listed state g k x = listed state k (slot_term g Strings x)
+
+/// The first node on the list of kind `k` of a node's class, if it has one.
+def class_first : string_state → egraph → kind → ℕ → maybe ℕ where
+  class_first state g k x =
+    Registry.fold (λfound i. Just (Registry.value_of (lists state) i)) Nothing (lists state)
+      (slot_term g Strings x) (kind.index k) (Suc Zero)
+
+/// Insert the registration `i` into its list of its node's class.
+def place : string_state → egraph → ℕ → string_state where
+  place state g i = insert state i (slot_term g Strings (Registry.owner_of (lists state) i))
+
+/// Place `remaining` pending registrations from the `j`-th.
+fun place_pending : string_state → egraph → ℕ → ℕ → string_state where
+  place_pending state g j Zero = state |
+  place_pending state g j (Suc remaining) =
+    place_pending (place state g (Registry.pending_at (lists state) j)) g (Suc j) remaining
+
+/// Place every pending registration, then forget them.
+def settle : string_state → egraph → string_state where
+  settle state g =
+    (let n = Registry.pending_count (lists state) in
+     if n == Zero then state else clear_pending (place_pending state g Zero n))
+
+/// Callbacks.
+section Callbacks
+
+/// Whether the node `t` is an equation between strings, rather than
+/// between regular languages.
+def string_equation : table → ℕ → bool where
+  string_equation terms t =
+    (case arguments_of terms t of a # rest ⇒ sort_of terms a == String | [] ⇒ False)
+
+/// Record the node `t` for the checks when it is an equation between
+/// strings, a membership, or an application of an extended function: a
+/// string operator other than a literal, a regular-language constant,
+/// concatenation and length; and note an application of `str.to_code` or
+/// `str.from_code`.
+def record : string_state → table → ℕ → string_state where
+  record state terms t =
+    (case operator_of terms t of
+       Equal ⇒ (if string_equation terms t then note_equation state t else state)
+     | Text Str.Member ⇒ note_membership state t
+     | Text (Str.Literal w) ⇒ state
+     | Text (Str.Regex r) ⇒ state
+     | Text Str.Concatenate ⇒ state
+     | Text Str.Length ⇒ state
+     | Text Str.ToCode ⇒ note_coded (note_extended state t)
+     | Text Str.FromCode ⇒ note_coded (note_extended state t)
+     | Text o ⇒ note_extended state t
+     | o ⇒ state)
+
+/// Register the node `t` and record it for the checks. A concatenation or
+/// a literal joins the list of its kind of its class, with the lemma giving
+/// its length; any other string term gets the lemmas that its length is
+/// nonnegative and is zero only for the empty word.
+def register_node : string_state → egraph → ℕ → workspace → string_state × workspace where
+  register_node state g t ws =
+    (let state = record (settle state g) (terms ws) t in
+     let n = Registry.item_count (lists state) in
+     let o = operator_of (terms ws) t in
+     if notb (sort_of (terms ws) t == String) then (state, ws)
+     else if o == Text Str.Concatenate then
+       (place (register state Concatenations t) g n, send_lemma ws (Leaf.LengthConcatenation t))
+     else if is_literal o then
+       (place (register state Literals t) g n, send_lemma ws (Leaf.LengthLiteral t))
+     else (state, send_lemma (send_lemma ws (Leaf.LengthNonnegative t)) (Leaf.EmptyLength t)))
+
+/// Merge the class with the absorbed slot term `y` into the class with the
+/// kept slot term `x`, appending the lists of `y` to those of `x`.
+def merge_classes : string_state → egraph → ℕ → ℕ → string_state where
+  merge_classes state g x y = merge (settle state g) x y

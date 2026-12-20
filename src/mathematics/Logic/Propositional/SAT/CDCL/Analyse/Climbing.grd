@@ -1,0 +1,946 @@
+/// A shrinking walk preserves the reasons behind a learned clause.
+///
+/// If the walk stops early, all temporary marks are cleared. If it
+/// succeeds, the last pending assignment replaces all the resolved
+/// variables. Their reasons use earlier links, one another or this
+/// assignment.
+theory Logic.Propositional.SAT.CDCL.Analyse.Climbing where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Induction
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Block
+open import Logic.Propositional.SAT.CDCL.Analyse.Exploration
+open import Logic.Propositional.SAT.CDCL.Analyse.Flags
+open import Logic.Propositional.SAT.CDCL.Analyse.Frontier
+open import Logic.Propositional.SAT.CDCL.Analyse.Marks
+open import Logic.Propositional.SAT.CDCL.Analyse.Minimise
+open import Logic.Propositional.SAT.CDCL.Analyse.Pending
+open import Logic.Propositional.SAT.CDCL.Analyse.Shrink
+open import Logic.Propositional.SAT.CDCL.Analyse.Support
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Fixed
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+section The shrinking walk
+
+/// The counter bounds the unread part of the level. While a reason
+/// is open the counter also includes its pivot.
+def climbing : solver τ γ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → list ℕ → Array.array ℕ → prop where
+  climbing s lv i n v r k res ms =
+    if 2 ≤? r then reading s lv i n v r k res ms
+    else i ≤ assigned s ∧ frontier s lv i n res ms ∧ resolved_block s ms res
+
+/// On success every temporary mark belongs either to the last
+/// variable or to one with a complete reason.
+def climbed : solver τ γ → list ℕ → ℕ → list ℕ → list ℕ → Array.array ℕ → ℕ → prop where
+  climbed s ls lv res fl ms found =
+    block_marks s ls fl ms ∧
+    (found ≠ 0 ⇒ resolved_block s ms res ∧
+      ∀u. has (mark_of ms u) kept = True ⇒ level_of s u = lv ∧
+        (u ∈ res ∨ u = variable (found - 1)))
+
+/// An abandoned block only retains the changes made by exploration.
+lemma climb_abandoned:
+  assumes marks: block_marks s ls fl ms
+      and ended: (ms, t, res, fl, 0) = (ms', t', res', fl', found)
+    shows climbed s ls lv res' fl' ms' found
+using marks ended
+by (auto simp: climbed.def)
+
+/// An exploration outside the block can only use earlier permanent
+/// links. A failed exploration abandons this block.
+lemma climb_dependency:
+  assumes valid: trail_invariant s
+      and marks: block_marks s ls fl ms
+      and prior: reading s lv i n v r k res ms
+      and named: w = variable (Arena.literal (arena s) r k)
+      and apart: level_of s w ≠ level s
+      and clause: 2 ≤ reason_of s w
+      and later: ∀ns nt. block_marks s ls fl ns ⇒ reading s lv i n v r (Suc k) res ns ⇒
+        climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s) (positions s)
+          (trail s) sts fs i n v r (Suc k) res fl ns nt = (ms', t', res', fl', found) ⇒
+        climbed s ls lv res' fl' ms' found
+      and result: (let (ex, nt, implied) =
+          explore fuel (level s) st limit (arena s) (levels s) (reasons s) (positions s)
+            sts fs w (reason_of s w) 0 1 [] ms t in
+        if implied then
+          climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s) (positions s)
+            (trail s) sts fs i n v r (Suc k) res fl ex nt
+        else (ex, nt, res, fl, 0)) = (ms', t', res', fl', found)
+    shows climbed s ls lv res' fl' ms' found
+proof -
+  let ?walk = explore fuel (level s) st limit (arena s) (levels s) (reasons s) (positions s)
+      sts fs w (reason_of s w) 0 1 [] ms t
+  obtain ns nt implied where walked: ?walk = (ns, nt, implied)
+    by (cases ?walk) auto
+  have changed: block_marks s ls fl ns
+      and complete: implied = True ⇒ reading s lv i n v r (Suc k) res ns
+    using reading_explore[OF valid marks prior named apart clause walked]
+    by auto
+  show ?thesis
+  proof (cases implied)
+    case True
+    have onward: climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s) (positions s)
+        (trail s) sts fs i n v r (Suc k) res fl ns nt = (ms', t', res', fl', found)
+      using walked True result
+      by simp
+    show ?thesis
+      using later changed complete True onward
+      by blast
+  next
+    case False
+    have ended: (ns, nt, res, fl, 0) = (ms', t', res', fl', found)
+      using walked False result
+      by simp
+    show ?thesis
+      by (rule climb_abandoned[OF changed ended])
+  qed
+qed
+
+/// At a lower level a seen variable is available immediately.
+/// Otherwise its standing determines whether to stop or to explore.
+lemma climb_below:
+  assumes valid: trail_invariant s
+      and lower: lv < level s
+      and marks: block_marks s ls fl ms
+      and prior: reading s lv i n v r k res ms
+      and caused: 2 ≤ r
+      and inside: k < Arena.size (arena s) r
+      and later: ∀p gs ns nt. block_marks s ls gs ns ⇒ reading s lv i p v r (Suc k) res ns ⇒
+        climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s) (positions s)
+          (trail s) sts fs i p v r (Suc k) res gs ns nt = (ms', t', res', fl', found) ⇒
+        climbed s ls lv res' fl' ms' found
+      and result: climb (Suc fuel) (level s) st limit lv low (arena s) (levels s) (reasons s)
+        (positions s) (trail s) sts fs i n v r k res fl ms t = (ms', t', res', fl', found)
+      and named: w = variable (Arena.literal (arena s) r k)
+      and other: w ≠ v
+      and raised: level_of s w ≠ 0
+      and below: level_of s w < lv
+    shows climbed s ls lv res' fl' ms' found
+proof -
+  let ?m = mark_of ms w
+  let ?j = standing (level s) st limit (levels s) (reasons s) (positions s) sts fs ms w 1
+  let ?step = climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s)
+      (positions s) (trail s) sts fs i n v r (Suc k) res fl
+  let ?out = (ms', t', res', fl', found)
+  have unfinished: ¬Arena.size (arena s) r ≤ k
+      and apart: level_of s w ≠ lv
+      and earlier: level_of s w ≤ lv
+      and low_level: level_of s w ≠ level s
+    using inside lower below
+    by omega
+  note descent = named caused unfinished other raised apart earlier
+  have advance: climbed s ls lv res' fl' ms' found
+      if link: linked s ms w
+     and onward: ?step ms t = ?out
+  proof -
+    have known: variable (Arena.literal (arena s) r k) = v ∨
+        block_link s ms (variable (Arena.literal (arena s) r k))
+      using named link
+      by (simp add: block_link.def)
+    show ?thesis
+      using later marks reading_step[OF prior known] onward
+      by blast
+  qed
+  show ?thesis
+  proof (cases (has ?m seen))
+    case True
+    have linked_w: linked s ms w
+      using low_level True
+      by (simp add: linked.def)
+    have onward: ?step ms t = ?out
+      using descent True result
+      by (simp add: compare_less.def level_of.def)
+    show ?thesis
+      by (rule advance[OF linked_w onward])
+  next
+    case False
+    have unseen: has ?m seen = False
+      using False
+      by simp
+    show ?thesis
+    proof (cases (?j = 1))
+      case True
+      have onward: ?step ms t = ?out
+        using descent unseen True result
+        by (simp add: compare_less.def level_of.def)
+      show ?thesis
+        by (rule advance[OF standing_linked[OF True] onward])
+    next
+      case False
+      have first: ?j ≠ 1
+        using False
+        by simp
+      show ?thesis
+      proof (cases (?j = 2))
+        case True
+        have ended: (ms, t, res, fl, 0) = ?out
+          using descent unseen first True result
+          by (simp add: compare_less.def level_of.def)
+        show ?thesis
+          by (rule climb_abandoned[OF marks ended])
+      next
+        case False
+        have second: ?j ≠ 2
+          using False
+          by simp
+        have clause: 2 ≤ reason_of s w
+          using standing_clause[OF first second]
+          by simp
+        have walk: (let (ex, nt, implied) =
+            explore fuel (level s) st limit (arena s) (levels s) (reasons s) (positions s)
+              sts fs w (reason_of s w) 0 1 [] ms t in
+          if implied then ?step ex nt else (ex, nt, res, fl, 0)) = ?out
+          using descent unseen first False result
+          by (simp add: compare_less.def level_of.def reason_of.def)
+        have resume: ∀ns nt. block_marks s ls fl ns ⇒ reading s lv i n v r (Suc k) res ns ⇒
+            ?step ns nt = ?out ⇒ climbed s ls lv res' fl' ms' found
+          using later
+          by blast
+        show ?thesis
+          by (rule climb_dependency[OF valid marks prior named low_level clause resume walk])
+      qed
+    qed
+  qed
+qed
+
+/// Reading a non-root literal at the level of the block either
+/// follows an existing mark or adds the variable to the frontier.
+lemma climb_literal:
+  assumes valid: trail_invariant s
+      and lower: lv < level s
+      and marks: block_marks s ls fl ms
+      and prior: reading s lv i n v r k res ms
+      and caused: 2 ≤ r
+      and inside: k < Arena.size (arena s) r
+      and later: ∀p gs ns nt. block_marks s ls gs ns ⇒ reading s lv i p v r (Suc k) res ns ⇒
+        climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s) (positions s)
+          (trail s) sts fs i p v r (Suc k) res gs ns nt = (ms', t', res', fl', found) ⇒
+        climbed s ls lv res' fl' ms' found
+      and result: climb (Suc fuel) (level s) st limit lv low (arena s) (levels s) (reasons s)
+        (positions s) (trail s) sts fs i n v r k res fl ms t = (ms', t', res', fl', found)
+    shows climbed s ls lv res' fl' ms' found
+proof -
+  let ?w = variable (Arena.literal (arena s) r k)
+  let ?lw = level_of s ?w
+  let ?m = mark_of ms ?w
+  let ?step = climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s)
+      (positions s) (trail s) sts fs i
+  let ?out = (ms', t', res', fl', found)
+  have unfinished: ¬Arena.size (arena s) r ≤ k
+    using inside
+    by omega
+  have named: ?w = variable (Arena.literal (arena s) r k)
+    by simp
+  show ?thesis
+  proof (cases (?w == v || ?lw == 0))
+    case True
+    have known: ?w = v ∨ block_link s ms ?w
+      using True
+      by (auto simp: block_link.def linked.def)
+    have onward: ?step n v r (Suc k) res fl ms t = ?out
+      using caused unfinished True result
+      by (simp add: compare_less.def level_of.def)
+    show ?thesis
+      using later marks reading_step[OF prior known] onward
+      by blast
+  next
+    case False
+    have other: ?w ≠ v
+        and raised: ?lw ≠ 0
+      using False
+      by auto
+    show ?thesis
+    proof (cases (?lw = lv))
+      case True
+      have here: ?lw = lv
+          and apart: ?lw ≠ level s
+        using True lower
+        by omega
+      show ?thesis
+      proof (cases (has ?m seen || has ?m kept))
+        case True
+        have known: ?w = v ∨ block_link s ms ?w
+          using True apart
+          by (auto simp: block_link.def linked.def)
+        have onward: ?step n v r (Suc k) res fl ms t = ?out
+          using caused unfinished other raised here True result
+          by (simp add: compare_less.def level_of.def)
+        show ?thesis
+          using later marks reading_step[OF prior known] onward
+          by blast
+      next
+        case False
+        have fresh: (has ?m seen || has ?m kept) = False
+          using False
+          by simp
+        obtain ns nt where written: note ms t ?w kept = (ns, nt)
+          by (cases (note ms t ?w kept)) auto
+        have changed: block_marks s ls (?w # fl) ns
+            and advanced: reading s lv i (Suc n) v r (Suc k) res ns
+          using reading_insert[OF valid marks prior inside named other here fresh written]
+          by auto
+        have onward: ?step (Suc n) v r (Suc k) res (?w # fl) ns nt = ?out
+          using caused unfinished other raised here False written result
+          by (simp add: compare_less.def level_of.def)
+        show ?thesis
+          using later changed advanced onward
+          by blast
+      qed
+    next
+      case False
+      show ?thesis
+      proof (cases (?lw ≤ lv))
+        case True
+        have below: ?lw < lv
+          using True False
+          by omega
+        show ?thesis
+          by (rule climb_below[OF valid lower marks prior caused inside later result named other raised below])
+      next
+        case False
+        have apart: ?lw ≠ lv
+          using False
+          by omega
+        have ended: (ms, t, res, fl, 0) = ?out
+          using caused unfinished other raised apart False result
+          by (simp add: compare_less.def level_of.def)
+        show ?thesis
+          by (rule climb_abandoned[OF marks ended])
+      qed
+    qed
+  qed
+qed
+
+/// At a marked assignment the scan either stops at the last pending
+/// variable or reads the clause that propagated the assignment.
+lemma climb_marked:
+  assumes lower: lv < level s
+      and marks: block_marks s ls fl ms
+      and inside: i < assigned s
+      and count: frontier s lv (Suc i) n res ms
+      and resolved: resolved_block s ms res
+      and between: ¬2 ≤ r
+      and moving: ¬Suc i ≤ low
+      and named: w = variable (trail_at s i)
+      and test: (level_of s w == lv && (has (mark_of ms w) seen || has (mark_of ms w) kept)) = True
+      and later: ∀i1 p1 v1 r1 k1 rs1. climbing s lv i1 p1 v1 r1 k1 rs1 ms ⇒
+        climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s) (positions s)
+          (trail s) sts fs i1 p1 v1 r1 k1 rs1 fl ms t = (ms', t', res', fl', found) ⇒
+        climbed s ls lv res' fl' ms' found
+      and result: climb (Suc fuel) (level s) st limit lv low (arena s) (levels s) (reasons s)
+        (positions s) (trail s) sts fs (Suc i) n v r k res fl ms t = (ms', t', res', fl', found)
+    shows climbed s ls lv res' fl' ms' found
+proof -
+  have placed: variable (trail_at s i) = w
+    using named
+    by simp
+  have positive: 0 < n
+      and after: frontier s lv i (n - 1) (w # res) ms
+    using frontier_retreat[OF count placed test]
+    by auto
+  have here: level_of s w = lv
+    using test
+    by auto
+  show ?thesis
+  proof (cases (n = 1))
+    case True
+    have last: frontier s lv i 0 (w # res) ms
+      using True after
+      by simp
+    have few: ∀u. has (mark_of ms u) kept = True ⇒ level_of s u = lv ∧ (u ∈ res ∨ u = w)
+      using last frontier_last[OF last]
+      by (auto simp: frontier.def)
+    have ended: (ms, t, res, fl, Suc (trail_at s i)) = (ms', t', res', fl', found)
+      using between moving named test True result
+      by (simp add: trail_at.def level_of.def)
+    show ?thesis
+      using ended marks resolved few named
+      by (auto simp: climbed.def)
+  next
+    case False
+    have many: n ≠ 1
+      using False
+      by simp
+    let ?q = reason_of s w
+    show ?thesis
+    proof (cases (?q ≤ 1))
+      case True
+      have ended: (ms, t, res, fl, 0) = (ms', t', res', fl', found)
+        using between moving named test many True result
+        by (simp add: trail_at.def level_of.def reason_of.def)
+      show ?thesis
+        by (rule climb_abandoned[OF marks ended])
+    next
+      case False
+      have clause: 2 ≤ ?q
+          and apart: level_of s w ≠ level s
+        using False here lower
+        by omega
+      have read: read_reason s (block_link s ms) w ?q 0
+        by (rule read_reason_start[OF apart clause])
+      have open_reason: reading s lv i n w ?q 0 (w # res) ms
+        using inside named positive after resolved read
+        by (auto simp: reading.def resolved_block.def)
+      have resumed: climbing s lv i n w ?q 0 (w # res) ms
+        using clause open_reason
+        by (simp add: climbing.def)
+      have onward: climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s)
+          (positions s) (trail s) sts fs i n w ?q 0 (w # res) fl ms t = (ms', t', res', fl', found)
+        using between moving named test many False result
+        by (simp add: trail_at.def level_of.def reason_of.def)
+      show ?thesis
+        using later resumed onward
+        by blast
+    qed
+  qed
+qed
+
+/// Between reasons the scan moves to the preceding trail position.
+/// An unmarked variable leaves both the counter and the resolved list
+/// unchanged.
+lemma climb_position:
+  assumes lower: lv < level s
+      and marks: block_marks s ls fl ms
+      and prior: climbing s lv i n v r k res ms
+      and between: ¬2 ≤ r
+      and later: ∀i1 p1 v1 r1 k1 rs1. climbing s lv i1 p1 v1 r1 k1 rs1 ms ⇒
+        climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s) (positions s)
+          (trail s) sts fs i1 p1 v1 r1 k1 rs1 fl ms t = (ms', t', res', fl', found) ⇒
+        climbed s ls lv res' fl' ms' found
+      and result: climb (Suc fuel) (level s) st limit lv low (arena s) (levels s) (reasons s)
+        (positions s) (trail s) sts fs i n v r k res fl ms t = (ms', t', res', fl', found)
+    shows climbed s ls lv res' fl' ms' found
+proof (cases (i ≤ low))
+  case True
+  have ended: (ms, t, res, fl, 0) = (ms', t', res', fl', found)
+    using between True result
+    by simp
+  show ?thesis
+    by (rule climb_abandoned[OF marks ended])
+next
+  case False
+  let ?j = i - 1
+  let ?w = variable (trail_at s ?j)
+  let ?m = mark_of ms ?w
+  have split: i = Suc ?j
+      and moving: ¬Suc ?j ≤ low
+    using False
+    by omega
+  have inside: i ≤ assigned s
+      and counted: frontier s lv i n res ms
+      and resolved: resolved_block s ms res
+    using prior between
+    by (auto simp: climbing.def)
+  have place: ?j < assigned s
+    using inside False
+    by omega
+  have count: frontier s lv (Suc ?j) n res ms
+    using counted split
+    by simp
+  have named: ?w = variable (trail_at s ?j)
+    by simp
+  show ?thesis
+  proof (cases (level_of s ?w == lv && (has ?m seen || has ?m kept)))
+    case True
+    have step: climb (Suc fuel) (level s) st limit lv low (arena s) (levels s) (reasons s)
+        (positions s) (trail s) sts fs (Suc ?j) n v r k res fl ms t = (ms', t', res', fl', found)
+      using result split
+      by simp
+    show ?thesis
+      by (rule climb_marked[OF lower marks place count resolved between moving named True later step])
+  next
+    case False
+    have miss: (level_of s ?w == lv && (has ?m seen || has ?m kept)) = False
+      using False
+      by simp
+    have remaining: frontier s lv ?j n res ms
+      using frontier_retreat[OF count named miss]
+      by simp
+    have prefix: ?j ≤ assigned s
+      using place
+      by omega
+    have continued: climbing s lv ?j n v r k res ms
+      using between prefix remaining resolved
+      by (simp add: climbing.def)
+    have onward: climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s)
+        (positions s) (trail s) sts fs ?j n v r k res fl ms t = (ms', t', res', fl', found)
+      using between False result
+      by (simp add: trail_at.def level_of.def)
+    show ?thesis
+      using later continued onward
+      by blast
+  qed
+qed
+
+/// Each resolution in a successful shrinking walk has a reason
+/// supported by the resulting marks. A failed walk still justifies
+/// every new permanent link made while exploring earlier reasons.
+theorem climb_support:
+  assumes valid: trail_invariant s
+      and lower: lv < level s
+      and marks: block_marks s ls fl ms
+      and prior: climbing s lv i n v r k res ms
+      and result: climb fuel (level s) st limit lv low (arena s) (levels s) (reasons s)
+        (positions s) (trail s) sts fs i n v r k res fl ms t = (ms', t', res', fl', found)
+    shows climbed s ls lv res' fl' ms' found
+using marks prior result
+proof (induct fuel arbitrary: i n v r k res fl ms t)
+  case Zero
+  then show ?case
+    by (auto simp: climbed.def)
+next
+  case (Suc fuel1 j p w q h rs gs ns nt)
+  let ?walk = λm. climb m (level s) st limit lv low (arena s) (levels s) (reasons s)
+      (positions s) (trail s) sts fs
+  let ?out = (ms', t', res', fl', found)
+  have kept: block_marks s ls gs ns
+      and active: climbing s lv j p w q h rs ns
+      and step: ?walk (Suc fuel1) j p w q h rs gs ns nt = ?out
+    using Suc.prems
+    by auto
+  show ?case
+  proof (cases (2 ≤ q))
+    case False
+    have later: ∀i1 p1 v1 r1 k1 rs1. climbing s lv i1 p1 v1 r1 k1 rs1 ns ⇒
+        ?walk fuel1 i1 p1 v1 r1 k1 rs1 gs ns nt = ?out ⇒ climbed s ls lv res' fl' ms' found
+      using Suc.IH kept
+      by blast
+    show ?thesis
+      by (rule climb_position[OF lower kept active False later step])
+  next
+    case True
+    have caused: 2 ≤ q
+        and read: reading s lv j p w q h rs ns
+      using True active
+      by (simp add: climbing.def)
+    show ?thesis
+    proof (cases (h < Arena.size (arena s) q))
+      case True
+      have inside: h < Arena.size (arena s) q
+        using True
+        by simp
+      have advance: climbing s lv j n1 w q (Suc h) rs ms1
+          if ready: reading s lv j n1 w q (Suc h) rs ms1 for n1 ms1
+        using caused ready
+        by (simp add: climbing.def)
+      have later: ∀p1 gs1 ns1 nt1. block_marks s ls gs1 ns1 ⇒ reading s lv j p1 w q (Suc h) rs ns1 ⇒
+          ?walk fuel1 j p1 w q (Suc h) rs gs1 ns1 nt1 = ?out ⇒ climbed s ls lv res' fl' ms' found
+        using Suc.IH advance
+        by blast
+      show ?thesis
+        by (rule climb_literal[OF valid lower kept read caused inside later step])
+    next
+      case False
+      have done: Arena.size (arena s) q ≤ h
+        using False
+        by omega
+      have resumed: climbing s lv j (p - 1) 0 0 0 rs ns
+        using reading_done[OF read done]
+        by (simp add: climbing.def)
+      have onward: ?walk fuel1 j (p - 1) 0 0 0 rs gs ns nt = ?out
+        using caused done step
+        by (simp add: compare_less.def)
+      show ?thesis
+        using Suc.IH kept resumed onward
+        by blast
+    qed
+  qed
+qed
+
+section Replacing the resolved literals
+
+/// A temporary mark can only be present inside the array.
+lemma kept_within:
+  assumes marked: has (mark_of ms v) kept = True
+    shows v < Array.length ms
+proof (cases (v < Array.length ms))
+  case True
+  then show ?thesis
+    by simp
+next
+  case False
+  have outside: Array.length ms ≤ v
+    using False
+    by omega
+  have Array.get ms v = Nothing
+    using outside Array.get_none_iff[of ms v]
+    by simp
+  then show ?thesis
+    using marked
+    by (simp add: mark_of.def)
+qed
+
+/// A successful block sets the last variable's seen bit and the
+/// removable bit of every resolved variable.
+def replacement : Array.array ℕ → list ℕ → ℕ → Array.array ℕ → prop where
+  replacement ms res w ns =
+    (∀v. has (mark_of ns v) seen = True ⇔ has (mark_of ms v) seen = True ∨ v = w) ∧
+    ∀v. has (mark_of ns v) removable = True ⇔
+      has (mark_of ms v) removable = True ∨ v ∈ res ∧ v < Array.length ms
+
+/// Every temporary mark is replaced by a permanent link to the
+/// last variable or to a resolved variable.
+lemma block_links:
+  assumes lower: lv < level s
+      and complete: ∀u. has (mark_of ms u) kept = True ⇒ level_of s u = lv ∧ (u ∈ res ∨ u = w)
+      and changed: replacement ms res w ns
+    shows ∀u. block_link s ms u ⇒ linked s ns u
+proof -
+  have temporary: linked s ns u if marked: has (mark_of ms u) kept = True for u
+  proof -
+    have here: level_of s u = lv
+        and used: u ∈ res ∨ u = w
+      using complete marked
+      by auto
+    have apart: level_of s u ≠ level s
+      using lower here
+      by omega
+    show ?thesis
+      using used apart changed kept_within[OF marked]
+      by (auto simp: replacement.def linked.def)
+  qed
+  have old: linked s ns u if before: linked s ms u for u
+    using changed before
+    by (auto simp: replacement.def linked.def)
+  show ?thesis
+    using old temporary
+    by (auto simp: block_link.def)
+qed
+
+/// The reason of a resolved literal may rely on any earlier
+/// assignment with a temporary mark. These have all become permanent
+/// links by the time the literal is marked as removable.
+lemma replacement_justified:
+  assumes prior: justified s ms
+      and resolved: resolved_block s ms res
+      and larger: ∀u. block_link s ms u ⇒ linked s ns u
+      and changed: replacement ms res w ns
+    shows justified s ns
+proof -
+  have links: ∀u. linked s ms u ⇒ linked s ns u
+    using larger
+    by (auto simp: block_link.def)
+  have retained: backed s (linked s ns) v if marked: has (mark_of ms v) removable = True for v
+  proof -
+    have reason: backed s (linked s ms) v
+      using prior marked
+      by (simp add: justified.def)
+    show ?thesis
+      by (rule backed_larger[OF reason links])
+  qed
+  have new: backed s (linked s ns) v if listed: v ∈ res for v
+  proof -
+    have reason: backed s (block_link s ms) v
+      using resolved listed
+      by (simp add: resolved_block.def)
+    show ?thesis
+      by (rule backed_larger[OF reason larger])
+  qed
+  show ?thesis
+    using changed retained new
+    by (auto simp: replacement.def justified.def)
+qed
+
+/// The last variable is the only new link that may need a literal.
+/// It is added to the clause unless its seen bit was already set.
+lemma replacement_support:
+  assumes prior: supports s (linked s ms) ls
+      and larger: ∀u. block_link s ms u ⇒ linked s ns u
+      and changed: replacement ms res (variable l) ns
+      and reasons: justified s ns
+    shows supports s (linked s ns) (if has (mark_of ms (variable l)) seen then ls else l # ls)
+proof -
+  let ?rest = if has (mark_of ms (variable l)) seen then ls else l # ls
+  have kept: ∀x. x ∈ ls ⇒ x ∈ ?rest
+    by (cases (has (mark_of ms (variable l)) seen)) auto
+  have links: ∀u. linked s ms u ⇒ linked s ns u
+    using larger
+    by (auto simp: block_link.def)
+  have old: level_of s u = 0 ∨ (∃x. x ∈ ?rest ∧ variable x = u) ∨ backed s (linked s ns) u
+      if before: linked s ms u for u
+  proof -
+    have carry: backed s (linked s ns) u if earlier: backed s (linked s ms) u
+      by (rule backed_larger[OF earlier links])
+    show ?thesis
+      using supports_reorder[OF prior kept] before carry
+      by (auto simp: supports.def)
+  qed
+  have available_now: level_of s u = 0 ∨ (∃x. x ∈ ?rest ∧ variable x = u) ∨ backed s (linked s ns) u
+      if after: linked s ns u for u
+  proof (cases (has (mark_of ns u) removable))
+    case True
+    show ?thesis
+      using reasons True
+      by (auto simp: justified.def)
+  next
+    case False
+    have choice: linked s ms u ∨ u = variable l ∧ has (mark_of ms (variable l)) seen = False
+      using changed after False
+      by (cases (has (mark_of ms (variable l)) seen)) (auto simp: linked.def replacement.def)
+    show ?thesis
+      using old choice
+      by auto
+  qed
+  show ?thesis
+    using available_now
+    by (auto simp: supports.def)
+qed
+
+/// Clearing the temporary flags and setting the two permanent flags
+/// implements the replacement.
+lemma replacement_flags:
+  assumes tracked: marks_tracked fl ms
+      and room: w < Array.length ms
+    shows replacement ms res w (set_flag [w] seen (set_flag res removable (clear_flag fl kept ms)))
+proof -
+  let ?clear = clear_flag fl kept ms
+  let ?raised = set_flag res removable ?clear
+  let ?final = set_flag [w] seen ?raised
+  have matching: marks_tracked (fl ++ []) ms
+    using tracked
+    by simp
+  have empty: marks_tracked [] ?clear
+    by (rule clear_flag_tracked[OF matching])
+  have cleared: Array.length ?clear = Array.length ms
+    using clear_flag_keeps_seen[where f = kept and vs = fl and ms = ms]
+    by (simp add: keeps_seen.def)
+  have flag: removable = seen ∨ removable = removable ∨ removable = poison
+    by simp
+  have raised: marks_tracked [] ?raised
+    by (rule set_flag_tracked[OF empty flag])
+  have length: Array.length ?raised = Array.length ?clear
+    using set_flag_keeps_seen[where f = removable and vs = res and ms = ?clear]
+    by (simp add: keeps_seen.def)
+  have fits: w < Array.length ?raised
+    using room length cleared
+    by simp
+  have seen_after: has (mark_of ?final v) seen = True ⇔ has (mark_of ms v) seen = True ∨ v = w
+      and removed: has (mark_of ?final v) removable = True ⇔
+        has (mark_of ms v) removable = True ∨ v ∈ res ∧ v < Array.length ms for v
+    using clear_kept_bits[OF tracked, where v = v] cleared
+      set_removable_bits[OF empty, where res = res and v = v]
+      set_seen_bits[OF raised fits, where v = v]
+    by auto
+  show ?thesis
+    using seen_after removed
+    by (simp add: replacement.def)
+qed
+
+/// After a successful walk, only the pivot's seen bit can change.
+/// The block returns the literal only when that bit was clear.
+lemma replacement_result:
+  assumes prior: block_marks s ls fl ms
+      and here: level_of s (variable l) = lv
+      and larger: ∀u. block_link s ms u ⇒ linked s ns u
+      and changed: replacement ms res (variable l) ns
+      and resolved: resolved_block s ms res
+      and returned: found = (if has (mark_of ms (variable l)) seen then 1 else l + 2)
+    shows supports s (linked s ns) (if 2 ≤? found then (found - 2) # ls else ls) ∧
+      justified s ns ∧
+      (∀v. level_of s v ≠ lv ⇒ has (mark_of ns v) seen = has (mark_of (marks s) v) seen) ∧
+      (2 ≤ found ⇒ has (mark_of ns (variable (found - 2))) seen = True)
+proof -
+  have known: supports s (linked s ms) ls
+      and reasons: justified s ms
+      and stable: ∀v. has (mark_of ms v) seen = has (mark_of (marks s) v) seen
+    using prior
+    by (auto simp: block_marks.def)
+  have after: justified s ns
+    by (rule replacement_justified[OF reasons resolved larger changed])
+  have supported: supports s (linked s ns) (if has (mark_of ms (variable l)) seen then ls else l # ls)
+    by (rule replacement_support[OF known larger changed after])
+  have other: has (mark_of ns v) seen = has (mark_of (marks s) v) seen
+      if apart: level_of s v ≠ lv for v
+  proof -
+    have different: v ≠ variable l
+      using apart here
+      by auto
+    have equivalent: has (mark_of ns v) seen = True ⇔ has (mark_of ms v) seen = True
+      using changed different
+      by (auto simp: replacement.def)
+    have same: has (mark_of ns v) seen = has (mark_of ms v) seen
+      using equivalent
+      by (cases (has (mark_of ns v) seen); cases (has (mark_of ms v) seen); auto)
+    show ?thesis
+      using stable same
+      by simp
+  qed
+  have retained: ∀v. level_of s v ≠ lv ⇒ has (mark_of ns v) seen = has (mark_of (marks s) v) seen
+    using other
+    by blast
+  have seen_now: has (mark_of ns (variable l)) seen = True
+    using changed
+    by (auto simp: replacement.def)
+  show ?thesis
+    using returned after supported retained seen_now
+    by (cases (has (mark_of ms (variable l)) seen)) simp
+qed
+
+/// The final marks of a successful walk justify the reduced clause.
+/// The returned pivot is the complement of an assignment on the
+/// trail at the level of this block.
+lemma block_success:
+  assumes valid: trail_invariant s
+      and lower: lv < level s
+      and done: climbed s ls lv res fl ms result
+      and within: found_within (levels s) (trail s) lv (assigned s) result
+      and success: result ≠ 0
+      and named: l = complement (result - 1)
+      and marked: ns = set_flag [variable l] seen (set_flag res removable (clear_flag fl kept ms))
+      and returned: found = (if has (mark_of (clear_flag fl kept ms) (variable l)) seen then 1 else l + 2)
+    shows supports s (linked s ns) (if 2 ≤? found then (found - 2) # ls else ls) ∧
+      justified s ns ∧
+      (∀v. level_of s v ≠ lv ⇒ has (mark_of ns v) seen = has (mark_of (marks s) v) seen) ∧
+      (2 ≤ found ⇒ has (mark_of ns (variable (found - 2))) seen = True)
+proof -
+  let ?w = variable l
+  have same: ?w = variable (result - 1)
+    using named complement_code[of (result - 1)]
+    by simp
+  have prior: block_marks s ls fl ms
+      and resolved: resolved_block s ms res
+      and complete: ∀u. has (mark_of ms u) kept = True ⇒ level_of s u = lv ∧ (u ∈ res ∨ u = ?w)
+    using done success same
+    by (auto simp: climbed.def)
+  have tracked: marks_tracked fl ms
+      and room: variables s ≤ Array.length ms
+    using prior
+    by (auto simp: block_marks.def)
+  obtain p where inside: p < assigned s
+             and assigned_lit: result = Suc (trail_at s p)
+             and here: level_of s (variable (trail_at s p)) = lv
+    using within success
+    by (auto simp: found_within.def level_of.def trail_at.def)
+  have pivot: level_of s ?w = lv
+      and fits: ?w < Array.length ms
+    using same assigned_lit here trail_fits[OF valid room inside]
+    by simp
+  have changed: replacement ms res ?w ns
+    using marked replacement_flags[OF tracked fits, where res = res]
+    by simp
+  have larger: ∀u. block_link s ms u ⇒ linked s ns u
+    by (rule block_links[OF lower complete changed])
+  have value: found = (if has (mark_of ms ?w) seen then 1 else l + 2)
+    using returned clear_kept_bits[OF tracked, where v = ?w]
+    by simp
+  show ?thesis
+    by (rule replacement_result[OF prior pivot larger changed resolved value])
+qed
+
+/// A failed walk clears its temporary marks. The permanent links and
+/// their justifications remain valid.
+lemma block_failure:
+  assumes prior: block_marks s ls fl ms
+      and end_marks: ns = clear_flag fl kept ms
+    shows supports s (linked s ns) ls ∧ justified s ns ∧
+      ∀v. has (mark_of ns v) seen = has (mark_of (marks s) v) seen
+proof -
+  have tracked: marks_tracked fl ms
+    using prior
+    by (simp add: block_marks.def)
+  have bits: has (mark_of ns v) seen = has (mark_of ms v) seen ∧
+      has (mark_of ns v) removable = has (mark_of ms v) removable for v
+    using end_marks clear_kept_bits[OF tracked, where v = v]
+    by simp
+  have same: linked s ns = linked s ms
+    using bits
+    by (ext; auto simp: linked.def)
+  show ?thesis
+    using prior bits same
+    by (auto simp: block_marks.def justified.def)
+qed
+
+/// Shrinking one block preserves support and justifies every literal
+/// marked for removal. A new literal, when returned, is marked seen.
+/// The seen bits at other levels do not change, so the original counts
+/// are still valid for the remaining blocks.
+theorem shrink_block_support:
+  assumes valid: trail_invariant s
+      and room: variables s ≤ Array.length (marks s)
+      and tracked: marks_tracked [] (marks s)
+      and lower: lv < level s
+      and opened: level_start s (Suc lv) ≤ assigned s
+      and counted: pending_count s lv (marks s) (assigned s) ≤ count
+      and prior: supports s (linked s (marks s)) ls
+      and reasons: ∀v. has (mark_of (marks s) v) removable = True ⇒ backed s (linked s (marks s)) v
+      and shrunk: shrink_block s lv count = (u, found)
+    shows supports s (linked s (marks u)) (if 2 ≤? found then (found - 2) # ls else ls) ∧
+      (∀v. has (mark_of (marks u) v) removable = True ⇒ backed s (linked s (marks u)) v) ∧
+      (∀v. level_of s v ≠ lv ⇒ has (mark_of (marks u) v) seen = has (mark_of (marks s) v) seen) ∧
+      (2 ≤ found ⇒ has (mark_of (marks u) (variable (found - 2))) seen = True)
+proof -
+  let ?i = level_start s (Suc lv)
+  obtain m t res fl result where
+      run: climb (Arena.limit (arena s) + assigned s + 2) (level s)
+        (Suc (conflicts (counts s))) (minimise_depth (parameters s)) lv (level_start s lv)
+        (arena s) (levels s) (reasons s) (positions s) (trail s) (level_stamps s)
+        (level_firsts s) ?i count 0 0 0 [] [] (marks s) (touched s) =
+        (m, t, res, fl, result)
+    by (rule climb_outcome)
+  have initial: block_marks s ls [] (marks s)
+    using room tracked prior reasons
+    by (simp add: block_marks.def justified.def)
+  have start: climbing s lv ?i count 0 0 0 [] (marks s)
+    using frontier_start[OF tracked opened counted] opened
+    by (simp add: climbing.def resolved_block.def)
+  have done: climbed s ls lv res fl m result
+    by (rule climb_support[OF valid lower initial start run])
+  let ?cleared = clear_flag fl kept m
+  show ?thesis
+  proof (cases (result = 0))
+    case True
+    have named: u = with_analysis ?cleared t (level_stamps s) (level_counts s) (level_firsts s) s
+        and none: found = 0
+      using shrunk True
+      by (simp only: shrink_block.def let_in.def run; simp)
+    have ended: marks u = ?cleared
+      using named
+      by (simp add: with_analysis.def)
+    have kept: block_marks s ls fl m
+      using done
+      by (simp add: climbed.def)
+    show ?thesis
+      using none block_failure[OF kept ended]
+      by (auto simp: justified.def)
+  next
+    case False
+    let ?l = complement (result - 1)
+    let ?w = variable ?l
+    have within: found_within (levels s) (trail s) lv (assigned s) result
+      using climb_seen[OF opened run]
+      by blast
+    have named: ?l = complement (result - 1)
+      by simp
+    let ?marked = set_flag [?w] seen (set_flag res removable ?cleared)
+    have ended: u = with_analysis ?marked t (level_stamps s) (level_counts s) (level_firsts s) s
+        and returned: found = (if has (mark_of ?cleared ?w) seen then 1 else ?l + 2)
+      using shrunk False
+      by (simp only: shrink_block.def let_in.def run; simp)
+    have marked: marks u = ?marked
+      using ended
+      by (simp add: with_analysis.def)
+    show ?thesis
+      using block_success[OF valid lower done within False named marked returned]
+      by (simp add: justified.def)
+  qed
+qed

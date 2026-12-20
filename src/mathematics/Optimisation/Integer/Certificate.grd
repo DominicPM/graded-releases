@@ -1,0 +1,697 @@
+/// Certificates for the answers of a mixed integer programming solver:
+/// branch and bound trees, and their checker.
+///
+/// A [`tree`] records how branch and bound divided a programme. A branch
+/// on a form $p$ with integer coefficients in the integer variables, at an
+/// integer $k$, adds $p \le k$ to the relaxation in its first subtree and
+/// $p \ge k + 1$ in its second ([`theory@Optimisation.Integer.Model`]),
+/// and every integral feasible assignment survives in one of them; a
+/// branch on one variable $x_j$ is the case $p = x_j$. A cut adds a
+/// constraint that every integral feasible assignment satisfies, which a
+/// subtree shows by refuting every integral feasible assignment that
+/// violates it. Gomory mixed-integer, mixed-integer rounding and
+/// Chvátal–Gomory cuts are all justified in this way by one branch with
+/// two Farkas leaves. A leaf either refutes the relaxation of its node by
+/// Farkas weights or bounds it by a certificate of
+/// [`theory@Optimisation.Linear.Certificate`].
+/// [`covers`] decides whether a tree shows that a value bounds every
+/// integral feasible assignment, or with no value that there is none, and
+/// [`covers_sound`] proves it by induction on the tree. The leaves are
+/// checked against the value at the root, so a tree found while the best
+/// known value was still improving remains valid for the final one.
+///
+/// Suppose all cost coefficients are integers and only integer variables have
+/// nonzero coefficients. Then every feasible cost is an integer
+/// ([`integral_form_value`]). In a minimisation problem, a relaxation bound
+/// strictly above $v-1$ therefore certifies the integer lower bound $v$.
+/// For maximisation, a bound strictly below $v+1$ certifies the integer upper
+/// bound $v$ ([`integer_prefers`]). [`integral_cost_test`] checks these
+/// integrality conditions directly by comparing coefficients and the bound
+/// with the integers returned by the supplied rounding function.
+///
+/// [`check`] decides whether a [`certificate`] supports a status: an
+/// optimal or feasible assignment comes with the integers its integer
+/// variables take and a tree bounding the programme by its cost or by the
+/// reported bound, whose difference from the cost is the certified gap;
+/// infeasibility comes with a tree whose leaves all refute.
+/// [`check_sound`] says that an accepted certificate makes its status true
+/// of the programme, and [`optimum_of_attains`] reads off the optimum.
+/// An improving lattice ray gives a separate proof of unboundedness.
+/// It starts at a feasible point and moves in a direction that preserves
+/// feasibility of the relaxation and is integral on the integer variables
+/// ([`unbounded_of_lattice_ray`], [`lattice_ray_test`]). Natural multiples of
+/// this direction preserve integrality. Over an Archimedean field they suffice
+/// to defeat any proposed bound ([`lattice_ray_test_sound`]). The results have
+/// grade `I`. The tree checker is sound over linearly ordered fields with
+/// decidable comparisons for any rounding function.
+theory Optimisation.Integer.Certificate where
+
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate as Inequalities
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Ring.Power
+open import Algebra.Semiring
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Deduplicate
+open import Data.Maybe.Basic
+open import Foundations.DecidableEquality
+open import Optimisation.Basic
+open import Optimisation.Integer.Model
+import Optimisation.Linear.Certificate as LinearCertificate
+import Optimisation.Linear.Duality as Duality
+import Optimisation.Linear.Model as Linear
+open import Order.Linear
+open import Sets.Set.Basic
+
+context includes FormNotation where
+
+  /// Branch and bound trees.
+  section Trees
+
+  /// A branch and bound tree with variables `κ` and scalars `α`. Each edge adds
+  /// one constraint to the relaxation. At a cut the two children add the
+  /// complement of the cut and the cut itself, respectively. A leaf at depth
+  /// $d$ therefore has $d$ constraints in addition to the original ones.
+  data tree κ α
+    = /// A division on the form `p` with integer coefficients at the
+      /// integer $k$: $p \le k$ in the first subtree and $p \ge k + 1$ in
+      /// the second.
+      Branch (sparse_form κ ℤ) ℤ (tree κ α) (tree κ α)
+    | /// A cut `c`: a subtree refuting the integral feasible assignments
+      /// that violate `c`, and the subtree for the relaxation with `c`
+      /// added.
+      Cut (constraint κ α) (tree κ α) (tree κ α)
+    | /// Farkas weights on the constraints of the node, which refute its
+      /// relaxation.
+      Refuted (list α)
+    | /// A certificate bounding the relaxation of the node.
+      Bounded (LinearCertificate.certificate κ α)
+
+  /// With `Just v`, require `v` to be at least as good as `a` in sense `s`.
+  /// With `Nothing`, no value `a` can satisfy the claim.
+  fun dominates : preorder α ⇒ sense → maybe α → α → prop where
+    dominates s Nothing a = ⊥
+  | dominates s (Just v) a = prefers s v a
+
+  /// Whether every variable of a form is one of `I`.
+  def variables_test : eq κ ⇒ list κ → sparse_form κ ℤ → bool where
+    variables_test I p = allb (λ(j, c). contains j I) p
+
+  /// A form passing the variables test has only variables of `I`.
+  lemma variables_test_sound:
+      fixes κ : {eq}
+    assumes accepted: variables_test I p = True
+      shows ∀j c. (j, c) ∈ p ⇒ j ∈ I
+  using accepted
+  by (induct p) (auto simp add: variables_test.def)
+
+  /// Whether a value is the integer that `round` gives for it, compared
+  /// both ways. Every rounding function gives a sound test, and a floor
+  /// function a complete one.
+  def integer_test : (ring α, decidable_order α) ⇒ (α → ℤ) → α → bool where
+    integer_test round a = (a ≤? of_int (round a) && of_int (round a) ≤? a)
+
+  /// A value passing the integer test is an integer.
+  lemma integer_test_sound:
+      fixes α : {ring, decidable_order}
+    assumes accepted: integer_test round a = True
+      shows is_integer a
+  proof -
+    have a ≤ of_int (round a) ∧ of_int (round a) ≤ a
+      using accepted
+      by (auto simp add: integer_test.def)
+    then have a = of_int (round a)
+      by (auto intro: le_antisym)
+    then show ?thesis
+      by (auto simp add: is_integer.def)
+  qed
+
+  /// A form takes integer values at every assignment integral at the
+  /// variables `I` when its coefficients are integers and each nonzero
+  /// one is at a variable of `I`.
+  lemma integral_form_value:
+      fixes α : {ring}
+        and p : sparse_form κ α
+        and I : list κ
+    assumes coefficients: ∀j a. (j, a) ∈ p ⇒ is_integer a ∧ (j ∈ I ∨ a = 0)
+        and integral: ∀j. j ∈ I ⇒ is_integer (x j)
+      shows is_integer (⟦p⟧ x)
+  using coefficients
+  proof (induct p)
+    case Nil
+    show ?case
+      by simp
+  next
+    case (Cons t rest)
+    obtain j a where term: t = (j, a)
+      by (cases t) auto
+    have whole: is_integer a
+      and placed: j ∈ I ∨ a = 0
+      using Cons.prems term
+      by auto
+    have product: is_integer (a ⋅ x j)
+      using placed
+    proof
+      assume j ∈ I
+      then show ?thesis
+        using whole integral
+        by (auto intro: is_integer_multiply)
+    next
+      assume a = 0
+      then show ?thesis
+        by simp
+    qed
+    have is_integer (⟦rest⟧ x)
+      using Cons
+      by auto
+    then show ?case
+      using product term
+      by (auto intro: is_integer_add)
+  qed
+
+  /// Whether the coefficients of a form show that it takes integer values
+  /// at every assignment integral at the variables `I`: each passes the
+  /// integer test, and each nonzero one is at a variable of `I`.
+  def integral_form_test : (eq κ, ring α, decidable_order α) ⇒
+      (α → ℤ) → list κ → sparse_form κ α → bool where
+    integral_form_test round I p =
+      allb (λ(j, a). integer_test round a && (contains j I || (a ≤? 0 && 0 ≤? a))) p
+
+  /// The coefficients of a form passing the integral form test are
+  /// integers, and the nonzero ones are at variables of `I`.
+  lemma integral_form_test_sound:
+      fixes κ : {eq}
+        and α : {ring, decidable_order}
+        and p : sparse_form κ α
+    assumes accepted: integral_form_test round I p = True
+      shows ∀j a. (j, a) ∈ p ⇒ is_integer a ∧ (j ∈ I ∨ a = 0)
+  using accepted
+  by (induct p) (auto simp add: integral_form_test.def intro: integer_test_sound le_antisym)
+
+  /// `v` is preferred to an integer value `a` strictly worse than the
+  /// value one step beyond the integer `v`: no integer lies strictly
+  /// between them.
+  lemma integer_prefers:
+      fixes α : {linear_ordered_field}
+    assumes value: is_integer v
+        and cost: is_integer a
+        and worse: ¬prefers s a (v - Duality.signed s 1)
+      shows prefers s v a
+  proof (cases s)
+    case Minimise
+    have v < a + 1
+      using worse Minimise
+      by (simp; arith)
+    then show ?thesis
+      using value cost Minimise
+      by (auto intro: integer_below_successor)
+  next
+    case Maximise
+    have a < v + 1
+      using worse Maximise
+      by (simp; arith)
+    then show ?thesis
+      using value cost Maximise
+      by (auto intro: integer_below_successor)
+  qed
+
+  /// Whether a tree shows that `b` is preferred to the value of every
+  /// assignment feasible for the linear programme `L` whose variables `I`
+  /// are integral: every branch divides on a form in variables of `I`,
+  /// the justification of every cut refutes the assignments violating
+  /// it, every refuting leaf passes the Farkas checker, and every bounding
+  /// leaf bounds its node by `b`, which must then be a value. When
+  /// `integral` holds, the costs and `b` are integers, so a bounding leaf
+  /// need only leave the costs of its node strictly worse than the value
+  /// one step beyond `b`.
+  fun covers : (eq κ, decidable_order κ, linear_ordered_domain α, decidable_order α) ⇒
+      list κ → Linear.programme κ α → maybe α → bool → tree κ α → bool where
+    covers I L b integral (Branch p k left right) =
+      (variables_test I p && covers I (constrain L (below p k)) b integral left &&
+       covers I (constrain L (above p k)) b integral right)
+  | covers I L b integral (Cut c reason rest) =
+      (covers I (constrain L (complement c)) Nothing integral reason &&
+       covers I (constrain L c) b integral rest)
+  | covers I L b integral (Refuted y) = Inequalities.check (significant (zip y (Linear.constraints L)))
+  | covers I L Nothing integral (Bounded e) = False
+  | covers I L (Just v) integral (Bounded e) =
+      (if integral then LinearCertificate.strict_bound_test L (v - Duality.signed (Linear.direction L) 1) e
+       else LinearCertificate.bound_test L v e)
+
+  /// An accepted tree bounds an integral feasible assignment of the
+  /// programme, whose cost is an integer when `integral` holds: a branch
+  /// keeps the assignment in one of its subtrees, a cut holds of it since
+  /// its justification refutes the assignments violating it, a refuted
+  /// node has none, and a bounded node is bounded by
+  /// [`bound_test_sound`][`Optimisation.Linear.Certificate.bound_test_sound`],
+  /// or by
+  /// [`strict_bound_test_sound`][`Optimisation.Linear.Certificate.strict_bound_test_sound`]
+  /// and [`integer_prefers`].
+  theorem covers_sound:
+      fixes κ : {eq, decidable_order}
+        and α : {linear_ordered_field, decidable_order}
+        and L : Linear.programme κ α
+    assumes accepted: covers I L b integral t = True
+        and point: x ∈ lattice_points I L
+        and whole: integral = True ⇒ is_integer (⟦Linear.cost L⟧ x) ∧ (∀v. b = Just v ⇒ is_integer v)
+      shows dominates (Linear.direction L) b (⟦Linear.cost L⟧ x)
+  using accepted point whole
+  proof (induct t arbitrary: L b)
+    case (Branch p k left right M d)
+    have tested: variables_test I p = True
+      and first: covers I (constrain M (below p k)) d integral left = True
+      and second: covers I (constrain M (above p k)) d integral right = True
+      using Branch.prems
+      by auto
+    have whole: integral = True ⇒ is_integer (⟦Linear.cost M⟧ x) ∧ (∀v. d = Just v ⇒ is_integer v)
+      using Branch.prems
+      by auto
+    have kept: integral = True ⇒
+        is_integer (⟦Linear.cost (constrain M c)⟧ x) ∧ (∀v. d = Just v ⇒ is_integer v) for c
+      using whole
+      by (simp add: constrain.def)
+    have same: Linear.direction (constrain M c) = Linear.direction M ∧ Linear.cost (constrain M c) = Linear.cost M
+      for c
+      by (simp add: constrain.def)
+    have variables: ∀j c. (j, c) ∈ p ⇒ j ∈ I
+      using tested
+      by (rule variables_test_sound)
+    have x ∈ lattice_points I (constrain M (below p k)) ∨ x ∈ lattice_points I (constrain M (above p k))
+      using variables Branch.prems
+      by (auto intro: feasible_split)
+    then show ?case
+    proof
+      assume part: x ∈ lattice_points I (constrain M (below p k))
+      have dominates (Linear.direction (constrain M (below p k))) d (⟦Linear.cost (constrain M (below p k))⟧ x)
+        using first part kept Branch.IH
+        by blast
+      then show ?case
+        using same
+        by simp
+    next
+      assume part: x ∈ lattice_points I (constrain M (above p k))
+      have dominates (Linear.direction (constrain M (above p k))) d (⟦Linear.cost (constrain M (above p k))⟧ x)
+        using second part kept Branch.IH
+        by blast
+      then show ?case
+        using same
+        by simp
+    qed
+  next
+    case (Cut c reason rest M d)
+    have refuted: covers I (constrain M (complement c)) Nothing integral reason = True
+      and continued: covers I (constrain M c) d integral rest = True
+      using Cut.prems
+      by auto
+    have whole: integral = True ⇒ is_integer (⟦Linear.cost M⟧ x) ∧ (∀v. d = Just v ⇒ is_integer v)
+      using Cut.prems
+      by auto
+    have kept: integral = True ⇒
+        is_integer (⟦Linear.cost (constrain M a)⟧ x) ∧ (∀v. d = Just v ⇒ is_integer v) for a
+      using whole
+      by (simp add: constrain.def)
+    have unbounded: integral = True ⇒
+        is_integer (⟦Linear.cost (constrain M a)⟧ x) ∧ (∀v. (Nothing : maybe α) = Just v ⇒ is_integer v) for a
+      using whole
+      by (simp add: constrain.def)
+    have same: Linear.direction (constrain M a) = Linear.direction M ∧ Linear.cost (constrain M a) = Linear.cost M
+      for a
+      by (simp add: constrain.def)
+    have satisfied: holds c x
+    proof (cases holds_test c x)
+      case True
+      then show ?thesis
+        by (rule holds_test_sound)
+    next
+      case False
+      have ¬holds c x
+        using False
+        by (auto dest: holds_test_complete)
+      then have holds (complement c) x
+        by (simp add: holds_complement)
+      then have x ∈ lattice_points I (constrain M (complement c))
+        using Cut.prems
+        by (simp add: lattice_points_constrain)
+      then have dominates (Linear.direction (constrain M (complement c))) Nothing
+          (⟦Linear.cost (constrain M (complement c))⟧ x)
+        using refuted unbounded Cut.IH
+        by blast
+      then show ?thesis
+        by simp
+    qed
+    have part: x ∈ lattice_points I (constrain M c)
+      using satisfied Cut.prems
+      by (simp add: lattice_points_constrain)
+    have dominates (Linear.direction (constrain M c)) d (⟦Linear.cost (constrain M c)⟧ x)
+      using continued part kept Cut.IH
+      by blast
+    then show ?case
+      using same
+      by simp
+  next
+    case (Refuted y M d)
+    have infeasible (Linear.problem M)
+      using Refuted.prems
+      by (auto intro: LinearCertificate.infeasible_of_weights)
+    then show ?case
+      using Refuted.prems
+      by (auto simp add: infeasible.def lattice_points.def)
+  next
+    case (Bounded e M d)
+    show ?case
+    proof (cases d)
+      case Nothing
+      then show ?thesis
+        using Bounded.prems
+        by auto
+    next
+      case (Just v)
+      have feasible: x ∈ feasible (Linear.problem M)
+        using Bounded.prems
+        by (simp add: lattice_points.def)
+      show ?thesis
+      proof (cases integral)
+        case True
+        let ?u = v - Duality.signed (Linear.direction M) 1
+        have strict: LinearCertificate.strict_bound_test M ?u e = True
+          using Just True Bounded.prems
+          by auto
+        have worse: ¬prefers (Linear.direction M) (⟦Linear.cost M⟧ x) ?u
+          using strict feasible
+          by (rule LinearCertificate.strict_bound_test_sound)
+        have is_integer (⟦Linear.cost M⟧ x) ∧ is_integer v
+          using Just True Bounded.prems
+          by auto
+        then show ?thesis
+          using Just worse
+          by (auto intro: integer_prefers)
+      next
+        case False
+        then have Basic.bound (Linear.problem M) v
+          using Just Bounded.prems
+          by (auto intro: LinearCertificate.bound_test_sound)
+        then show ?thesis
+          using Just feasible
+          by (auto simp add: Basic.bound.def)
+      qed
+    qed
+  qed
+
+  /// Certificates and the checker.
+  section Checking
+
+  /// The evidence for a status of a mixed integer programme.
+  data certificate κ α
+    = /// The integers that the integer variables of an assignment take,
+      /// and a tree bounding the programme.
+      Incumbent (κ → ℤ) (tree κ α)
+    | /// A tree refuting every integral assignment.
+      Refutation (tree κ α)
+
+  /// Whether the variables `I` of an assignment take the given integer
+  /// values; comparing both ways decides each equality.
+  def integers_test : (ring α, decidable_order α) ⇒ list κ → (κ → α) → (κ → ℤ) → bool where
+    integers_test I x z = allb (λj. (x j ≤? of_int (z j)) && (of_int (z j) ≤? x j)) I
+
+  /// An assignment passing the integer test is integral at the variables
+  /// tested.
+  lemma integers_test_sound:
+      fixes α : {ring, decidable_order}
+    assumes accepted: integers_test I x z = True
+        and member: j ∈ I
+      shows is_integer (x j)
+  proof -
+    have x j ≤ of_int (z j) ∧ of_int (z j) ≤ x j
+      using accepted member
+      by (induct I) (auto simp add: integers_test.def)
+    then have x j = of_int (z j)
+      by (auto intro: le_antisym)
+    then show ?thesis
+      by (auto simp add: is_integer.def)
+  qed
+
+  /// A sufficient test that `v` and every feasible cost are integers. Check the
+  /// coefficients with [`integral_form_test`] and `v` with [`integer_test`].
+  def integral_cost_test : (eq κ, ring α, decidable_order α) ⇒ (α → ℤ) → programme κ α → α → bool where
+    integral_cost_test round P v =
+      (integral_form_test round (integers P) (Linear.cost (relaxation P)) && integer_test round v)
+
+  /// A programme and value passing the integral cost test have an integer
+  /// cost at every integral feasible assignment, and the value is an
+  /// integer.
+  lemma integral_cost_test_sound:
+      fixes κ : {eq}
+        and α : {ring, decidable_order}
+    assumes accepted: integral_cost_test round P v = True
+        and point: x ∈ lattice_points (integers P) (relaxation P)
+      shows is_integer (⟦Linear.cost (relaxation P)⟧ x) ∧ is_integer v
+  proof -
+    have form: integral_form_test round (integers P) (Linear.cost (relaxation P)) = True
+      and value: integer_test round v = True
+      using accepted
+      by (auto simp add: integral_cost_test.def)
+    have integral: ∀j. j ∈ integers P ⇒ is_integer (x j)
+      using point
+      by (simp add: lattice_points.def)
+    have is_integer (⟦Linear.cost (relaxation P)⟧ x)
+      using integral_form_test_sound[OF form] integral
+      by (rule integral_form_value)
+    then show ?thesis
+      using integer_test_sound[OF value]
+      by auto
+  qed
+
+  /// A tree accepted with the integral cost test of `v` bounds the
+  /// programme by `v`.
+  lemma covers_bound:
+      fixes κ : {eq, decidable_order}
+        and α : {linear_ordered_field, decidable_order}
+    assumes accepted: covers (integers P) (relaxation P) (Just v) (integral_cost_test round P v) t = True
+      shows Basic.bound (problem P) v
+  proof -
+    have dominates (Linear.direction (relaxation P)) (Just v) (⟦Linear.cost (relaxation P)⟧ x)
+      if point: x ∈ lattice_points (integers P) (relaxation P) for x
+    proof -
+      have whole: integral_cost_test round P v = True ⇒
+          is_integer (⟦Linear.cost (relaxation P)⟧ x) ∧ (∀u. Just v = Just u ⇒ is_integer u)
+        using point
+        by (auto dest: integral_cost_test_sound)
+      show ?thesis
+        using accepted point whole
+        by (rule covers_sound)
+    qed
+    then show ?thesis
+      by (auto simp add: Basic.bound.def)
+  qed
+
+  /// Whether a certificate supports a status of a mixed integer
+  /// programme: an assignment feasible for the relaxation, the integers
+  /// its integer variables take, and a tree bounding the programme by its
+  /// cost or by the reported bound, with the integer tests by `round`; or
+  /// a tree refuting every integral assignment. An unknown status needs
+  /// no evidence; anything else is refused.
+  fun check : (eq κ, decidable_order κ, linear_ordered_domain α, decidable_order α) ⇒
+      (α → ℤ) → programme κ α → status (κ → α) α → certificate κ α → bool where
+    check round P (Optimal x) (Incumbent z t) =
+      (Linear.feasible_test (relaxation P) x && integers_test (integers P) x z &&
+       covers (integers P) (relaxation P) (Just (⟦Linear.cost (relaxation P)⟧ x))
+         (integral_cost_test round P (⟦Linear.cost (relaxation P)⟧ x)) t)
+  | check round P (Feasible x v) (Incumbent z t) =
+      (Linear.feasible_test (relaxation P) x && integers_test (integers P) x z &&
+       covers (integers P) (relaxation P) (Just v) (integral_cost_test round P v) t)
+  | check round P Infeasible (Refutation t) = covers (integers P) (relaxation P) Nothing False t
+  | check round P Unknown e = True
+  | check round P s e = False
+
+  /// An accepted certificate makes its status true of the programme: the
+  /// assignment is feasible and integral, and the tree bounds every
+  /// integral feasible assignment by its cost, by the reported bound, or
+  /// shows that there is none.
+  theorem check_sound:
+      fixes κ : {eq, decidable_order}
+        and α : {linear_ordered_field, decidable_order}
+        and P : programme κ α
+    assumes accepted: check round P s e = True
+      shows reports (problem P) s
+  using accepted
+  proof (induct round P s e rule: check.induct)
+    case (eq1 r Q x z t)
+    let ?v = ⟦Linear.cost (relaxation Q)⟧ x
+    have feasible: x ∈ lattice_points (integers Q) (relaxation Q)
+      using eq1
+      by (auto simp add: lattice_points.def Linear.feasible_test_iff intro: integers_test_sound)
+    have covered: covers (integers Q) (relaxation Q) (Just ?v) (integral_cost_test r Q ?v) t = True
+      using eq1
+      by auto
+    have Basic.bound (problem Q) ?v
+      using covered
+      by (rule covers_bound)
+    then show ?case
+      using feasible
+      by (auto intro: optimal_of_bound)
+  next
+    case (eq2 r Q x v z t)
+    have feasible: x ∈ lattice_points (integers Q) (relaxation Q)
+      using eq2
+      by (auto simp add: lattice_points.def Linear.feasible_test_iff intro: integers_test_sound)
+    have covered: covers (integers Q) (relaxation Q) (Just v) (integral_cost_test r Q v) t = True
+      using eq2
+      by auto
+    have Basic.bound (problem Q) v
+      using covered
+      by (rule covers_bound)
+    then show ?case
+      using feasible
+      by auto
+  next
+    case (eq3 r Q t)
+    have covered: covers (integers Q) (relaxation Q) Nothing False t = True
+      using eq3
+      by auto
+    show ?case
+      using covers_sound[OF covered]
+      by (auto simp add: infeasible.def)
+  qed auto
+
+  /// A true status attaining `v` makes `v` the optimum of the programme,
+  /// so a solver's sound answer and a computation of
+  /// [`attains`][`Optimisation.Linear.Certificate.attains`] on the
+  /// relaxation prove the optimum of a concrete programme.
+  lemma optimum_of_attains:
+      fixes α : {ring, decidable_order}
+    assumes reported: reports (problem P) s
+        and attained: LinearCertificate.attains (relaxation P) s v = True
+      shows optimum (problem P) v
+  using reported attained
+  by (cases s) (auto simp add: LinearCertificate.attains.def optimum.def intro: le_antisym)
+
+  /// Improving lattice rays.
+  section Unbounded rays
+
+  /// A mixed integer programme over an Archimedean field is unbounded when
+  /// an integral feasible assignment $x$ and a direction $d$, integral at
+  /// the integer variables, leave every constraint form nonincreasing and
+  /// strictly improve the signed cost $g$.
+  ///
+  /// Every point $x + n d$ with $n$ a natural number is feasible
+  /// ([`ray_feasible`][`Optimisation.Linear.Certificate.ray_feasible`])
+  /// and integral at the integer variables, and its signed cost
+  /// $g(x) + n\,g(d)$ falls below any given value once $n$ is large, which
+  /// the Archimedean property guarantees ([`multiple_bound`]). Arbitrary
+  /// fractional steps can lose integrality. For a rational direction, multiplying
+  /// by a common denominator of the finitely many designated coordinates
+  /// makes all those coordinates integral.
+  proposition unbounded_of_lattice_ray:
+      fixes α : {archimedean_field}
+    assumes start: x ∈ lattice_points (integers P) (relaxation P)
+        and integral: ∀j. j ∈ integers P ⇒ is_integer (d j)
+        and recession: ∀c. c ∈ Linear.constraints (relaxation P) ⇒ ⟦form c⟧ d ≤ 0
+        and improving: Duality.signed (Linear.direction (relaxation P)) (⟦Linear.cost (relaxation P)⟧ d) < 0
+      shows unbounded (problem P)
+  proof -
+    let ?L = relaxation P
+    have feasible: x ∈ feasible (Linear.problem ?L)
+      using start
+      by (simp add: lattice_points.def)
+    have improves: ∃y ∈ feasible (problem P). ¬prefers (Linear.direction ?L) v (⟦Linear.cost ?L⟧ y) for v
+    proof -
+      let ?g = Duality.signed (Linear.direction ?L) (⟦Linear.cost ?L⟧ x)
+      let ?e = -Duality.signed (Linear.direction ?L) (⟦Linear.cost ?L⟧ d)
+      let ?m = ?g - Duality.signed (Linear.direction ?L) v
+      have positive: 0 < ?e
+        using improving
+        by arith
+      obtain n : ℕ where bound: ?m + ?e ≤ n • ?e
+        using multiple_bound[OF positive, where x = (?m + ?e)]
+        by auto
+      let ?t = n • (1 : α)
+      have (n • 1) ⋅ ?e = n • ?e
+        by (simp add: scale_mul_right multiplicative_monoid.left_one)
+      then have far: ?m < ?t ⋅ ?e
+        using bound positive
+        by arith
+      have forward: 0 ≤ ?t
+        by (rule scale_nonneg; simp)
+      have whole: is_integer ?t
+        by (rule is_integer_scale_one)
+      have point: (λi. x i + ?t ⋅ d i) ∈ feasible (Linear.problem ?L)
+        by (rule LinearCertificate.ray_feasible[OF feasible recession forward])
+      have lattice: is_integer (x j + ?t ⋅ d j) if member: j ∈ integers P for j
+      proof -
+        have step: is_integer (d j)
+          using integral member
+          by auto
+        have is_integer (x j)
+          using start member
+          by (simp add: lattice_points.def)
+        then show ?thesis
+          using is_integer_multiply[OF whole step]
+          by (rule is_integer_add)
+      qed
+      have value: Duality.signed (Linear.direction ?L) (⟦Linear.cost ?L⟧ (λi. x i + ?t ⋅ d i)) =
+          ?g + ?t ⋅ Duality.signed (Linear.direction ?L) (⟦Linear.cost ?L⟧ d)
+        by (simp add: evaluate_ray LinearCertificate.signed_add_scaled)
+      have Duality.signed (Linear.direction ?L) (⟦Linear.cost ?L⟧ (λi. x i + ?t ⋅ d i)) <
+          Duality.signed (Linear.direction ?L) v
+        using value far
+        by arith
+      then have better: ¬prefers (Linear.direction ?L) v (⟦Linear.cost ?L⟧ (λi. x i + ?t ⋅ d i))
+        by (rule LinearCertificate.signed_less_not_prefers)
+      show ?thesis
+        using point lattice better
+        by (witness (λi. x i + ?t ⋅ d i); auto simp add: lattice_points.def)
+    qed
+    show ?thesis
+      using improves
+      by (simp add: unbounded.def)
+  qed
+
+  /// Whether an assignment and a direction, with the integers their
+  /// integer variables take, form an improving lattice ray: the
+  /// assignment and the direction pass
+  /// [`ray_test`][`Optimisation.Linear.Certificate.ray_test`] for the
+  /// relaxation, and both take the given integers at the integer
+  /// variables.
+  def lattice_ray_test : (linear_ordered_field α, decidable_order α) ⇒
+      programme κ α → (κ → α) → (κ → ℤ) → (κ → α) → (κ → ℤ) → bool where
+    lattice_ray_test P x z d w =
+      (LinearCertificate.ray_test (relaxation P) x d && integers_test (integers P) x z &&
+       integers_test (integers P) d w)
+
+  /// An accepted lattice ray shows that the programme is unbounded, over
+  /// an Archimedean field.
+  lemma lattice_ray_test_sound:
+      fixes α : {archimedean_field, decidable_order}
+    assumes accepted: lattice_ray_test P x z d w = True
+      shows unbounded (problem P)
+  proof -
+    have ray: LinearCertificate.ray_test (relaxation P) x d = True
+      and points: integers_test (integers P) x z = True
+      and steps: integers_test (integers P) d w = True
+      using accepted
+      by (auto simp add: lattice_ray_test.def)
+    have parts: x ∈ feasible (Linear.problem (relaxation P)) ∧
+        (∀c. c ∈ Linear.constraints (relaxation P) ⇒ ⟦form c⟧ d ≤ 0) ∧
+        Duality.signed (Linear.direction (relaxation P)) (⟦Linear.cost (relaxation P)⟧ d) < 0
+      by (rule LinearCertificate.ray_test_accepted[OF ray])
+    have start: x ∈ lattice_points (integers P) (relaxation P)
+      using parts integers_test_sound[OF points]
+      by (auto simp add: lattice_points.def)
+    have integral: ∀j. j ∈ integers P ⇒ is_integer (d j)
+      using integers_test_sound[OF steps]
+      by auto
+    show ?thesis
+      using start integral parts
+      by (auto intro: unbounded_of_lattice_ray)
+  qed
+
+end

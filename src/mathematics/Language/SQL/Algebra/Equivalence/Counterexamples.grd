@@ -1,0 +1,354 @@
+/// Rewrites that fail in the SQL semantics.
+///
+/// Each statement here exhibits a closed query, or a closed pair of queries,
+/// on which a tempting rewrite changes the denotation [`eval`]. The failures
+/// come from the two features that separate SQL from relational algebra over
+/// sets: queries return bags, and a condition may be unknown at NULL.
+///
+/// Bags keep multiplicities. A query united with itself doubles every row, so
+/// `q UNION ALL q` agrees with `q` only where `q` is empty
+/// ([`union_all_self_iff`]). Removing duplicates does not commute with a
+/// projection that merges rows ([`select_distinct_not_commute`]), `INTERSECT
+/// ALL` does not distribute over `UNION ALL`
+/// ([`intersect_all_not_distribute`]), a disjunction is not the union of its
+/// two selections when a row passes both ([`where_or_not_union_all`]), and
+/// two queries can have the same rows without the same multiplicities
+/// ([`set_equal_not_bag_equal`]).
+///
+/// Conditions are judged in three-valued logic, and `WHERE` keeps a row only
+/// when its condition is true. NULL is not equal to itself
+/// ([`where_self_equal_not_identity`]) and `p OR NOT p` is unknown at NULL
+/// ([`excluded_middle_fails_at_null`]). Splitting a query by a condition and
+/// its negation therefore loses the rows where the condition is NULL
+/// ([`where_split_fails_at_null`]), and is exact when it never is
+/// ([`where_split_defined`]). `NOT IN` and `NOT EXISTS` differ when the
+/// subquery holds a NULL ([`not_in_differs_from_not_exists`]).
+///
+/// Aggregation adds two more. `COUNT(*)` counts rows and `COUNT(e)` counts
+/// the rows where `e` is not NULL ([`count_rows_differs_from_count`]). An
+/// aggregate without `GROUP BY` returns one row even on empty input, while a
+/// grouped aggregate returns none ([`aggregate_empty_input`]), so a condition
+/// on the aggregated row cannot be pushed below the aggregation
+/// ([`having_pushdown_fails_without_keys`]).
+///
+/// Every statement concerns this semantics of a stated fragment of SQL, not
+/// the behaviour of any engine.
+theory Language.SQL.Algebra.Equivalence.Counterexamples where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+open import Data.List.Basic
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Bind
+open import Data.Multiset.Count
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Difference
+open import Data.Multiset.Group
+open import Data.Multiset.Map as MultisetMap
+open import Foundations.DecidableEquality
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Algebra.Syntax
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Order.Linear
+
+section Bags
+
+context includes QueryDenotation SQLNotation Multiset.SizeNotation where
+  /// Uniting a query with itself gives the query back only when the query is
+  /// empty: `UNION ALL` adds multiplicities, so every row is doubled.
+  proposition union_all_self_iff:
+    fixes D : τ → multiset row
+      and q : query τ
+    shows ⟦q UNION ALL q⟧[D] = ⟦q⟧[D] ⇔ ⟦q⟧[D] = empty
+  proof
+    assume doubled: ⟦q UNION ALL q⟧[D] = ⟦q⟧[D]
+    have |⟦q UNION ALL q⟧[D]| = |⟦q⟧[D]|
+      using doubled
+      by simp
+    then have |⟦q⟧[D]| + |⟦q⟧[D]| = |⟦q⟧[D]|
+      by (simp add: add_eq_union)
+    then have |⟦q⟧[D]| = Zero
+      by omega
+    then show ⟦q⟧[D] = empty
+      by (simp add: size_zero)
+  next
+    assume none: ⟦q⟧[D] = empty
+    show ⟦q UNION ALL q⟧[D] = ⟦q⟧[D]
+      using none
+      by (simp add: add_eq_union)
+  qed
+
+  /// Removing duplicates after a projection differs from projecting after
+  /// removing them. Two distinct rows projected to `NULL` give one row in the
+  /// first order and two in the second.
+  proposition select_distinct_not_commute:
+    fixes D : τ → multiset row
+    shows ⟦SELECT DISTINCT NULL FROM VALUES [[Just (BooleanValue True)]; [Just (BooleanValue False)]]⟧[D] ≠
+      ⟦SELECT NULL FROM (SELECT DISTINCT * FROM VALUES [[Just (BooleanValue True)]; [Just (BooleanValue False)]])⟧[D]
+  proof -
+    let ?a = ([Just (BooleanValue True)] : row)
+    let ?b = ([Just (BooleanValue False)] : row)
+    have listed: (of_list [?a; ?b] : multiset row) = {#?a#} + {#?b#}
+      by (simp add: singleton.def add_eq_union)
+    have once: count x ({#?a#} + {#?b#}) ≤ Suc Zero for x
+    proof (cases (x == ?a))
+      case True
+      have x = ?a
+        using True
+        by simp
+      then show ?thesis
+        by (simp add: add_eq_union)
+    next
+      case False
+      then show ?thesis
+        by (cases (x == ?b); simp add: add_eq_union)
+    qed
+    have kept: deduplicate ({#?a#} + {#?b#}) = {#?a#} + {#?b#}
+    proof (rule extensionality)
+      fix x
+      have count x ({#?a#} + {#?b#}) ≤ Suc Zero
+        by (rule once)
+      then show count x (deduplicate ({#?a#} + {#?b#})) = count x ({#?a#} + {#?b#})
+        by (simp add: count_deduplicate; omega)
+    qed
+    have merged: count [Nothing] ⟦SELECT DISTINCT NULL FROM VALUES [?a; ?b]⟧[D] = 1
+      by (simp add: listed project_row.def count_deduplicate add_eq_union)
+    have separate: count [Nothing] ⟦SELECT NULL FROM (SELECT DISTINCT * FROM VALUES [?a; ?b])⟧[D] = 2
+      by (simp add: listed kept; simp add: project_row.def add_eq_union)
+    show ?thesis
+      using merged separate
+      by auto
+  qed
+
+  /// `INTERSECT ALL` does not distribute over `UNION ALL`: a row once on the
+  /// left and once in each summand is kept once by the left side and twice by
+  /// the right.
+  proposition intersect_all_not_distribute:
+    fixes D : τ → multiset row
+    shows ⟦VALUES [[]] INTERSECT ALL (VALUES [[]] UNION ALL VALUES [[]])⟧[D] ≠
+      ⟦VALUES [[]] INTERSECT ALL VALUES [[]] UNION ALL VALUES [[]] INTERSECT ALL VALUES [[]]⟧[D]
+  proof -
+    have listed: (of_list [[]] : multiset row) = {#[]#}
+      by (simp add: singleton.def)
+    have once: count [] ⟦VALUES [[]] INTERSECT ALL (VALUES [[]] UNION ALL VALUES [[]])⟧[D] = 1
+      by (simp add: listed count_intersection add_eq_union)
+    have twice: count [] ⟦VALUES [[]] INTERSECT ALL VALUES [[]] UNION ALL VALUES [[]] INTERSECT ALL VALUES [[]]⟧[D] = 2
+      by (simp add: listed count_intersection add_eq_union)
+    show ?thesis
+      using once twice
+      by auto
+  qed
+
+  /// A disjunctive selection is not the union of the two selections: a row
+  /// passing both conditions appears once on the left and twice on the right.
+  proposition where_or_not_union_all:
+    fixes D : τ → multiset row
+    shows ⟦SELECT * FROM VALUES [[Just (BooleanValue True)]] WHERE $0 OR TRUE⟧[D] ≠
+      ⟦(SELECT * FROM VALUES [[Just (BooleanValue True)]] WHERE $0) UNION ALL
+        (SELECT * FROM VALUES [[Just (BooleanValue True)]] WHERE TRUE)⟧[D]
+  proof -
+    let ?a = ([Just (BooleanValue True)] : row)
+    have listed: (of_list [?a] : multiset row) = {#?a#}
+      by (simp add: singleton.def)
+    have once: count ?a ⟦SELECT * FROM VALUES [?a] WHERE $0 OR TRUE⟧[D] = 1
+      by (simp add: listed holds.def column_value.def filter_singleton)
+    have twice: count ?a ⟦(SELECT * FROM VALUES [?a] WHERE $0) UNION ALL (SELECT * FROM VALUES [?a] WHERE TRUE)⟧[D] = 2
+      by (simp add: listed holds.def column_value.def filter_singleton add_eq_union)
+    show ?thesis
+      using once twice
+      by auto
+  qed
+
+  /// Removing duplicates cannot tell multiplicities apart: two `NULL` rows and
+  /// one have the same distinct rows, but are different bags.
+  proposition set_equal_not_bag_equal:
+    fixes D : τ → multiset row
+    shows ⟦SELECT DISTINCT * FROM VALUES [[Nothing]; [Nothing]]⟧[D] = ⟦SELECT DISTINCT * FROM VALUES [[Nothing]]⟧[D] ∧
+      ⟦VALUES [[Nothing]; [Nothing]]⟧[D] ≠ ⟦VALUES [[Nothing]]⟧[D]
+  proof -
+    have doubled: (of_list [[Nothing]; [Nothing]] : multiset row) = {#[Nothing]#} + {#[Nothing]#}
+      by (simp add: singleton.def add_eq_union)
+    have single: (of_list [[Nothing]] : multiset row) = {#[Nothing]#}
+      by (simp add: singleton.def)
+    have collapsed: deduplicate ({#[Nothing]#} + {#[Nothing]#} : multiset row) = {#[Nothing]#}
+    proof (rule extensionality)
+      fix x
+      show count x (deduplicate ({#[Nothing]#} + {#[Nothing]#} : multiset row)) = count x {#[Nothing]#}
+        by (cases (x == [Nothing]); simp add: count_deduplicate add_eq_union)
+    qed
+    have first: ⟦SELECT DISTINCT * FROM VALUES [[Nothing]; [Nothing]]⟧[D] = ⟦SELECT DISTINCT * FROM VALUES [[Nothing]]⟧[D]
+      by (simp add: doubled single collapsed)
+    have twice: count [Nothing] ⟦VALUES [[Nothing]; [Nothing]]⟧[D] = 2
+      by (simp add: doubled add_eq_union)
+    have once: count [Nothing] ⟦VALUES [[Nothing]]⟧[D] = 1
+      by (simp add: single)
+    have second: ⟦VALUES [[Nothing]; [Nothing]]⟧[D] ≠ ⟦VALUES [[Nothing]]⟧[D]
+      using twice once
+      by auto
+    show ?thesis
+      using first second
+      by auto
+  qed
+end
+
+section NULL
+
+context includes QueryDenotation SQLNotation where
+  /// NULL is not equal to itself: `$0 = $0` is unknown on a `NULL` column, so
+  /// the selection drops the row.
+  proposition where_self_equal_not_identity:
+    fixes D : τ → multiset row
+    shows ⟦SELECT * FROM VALUES [[Nothing]] WHERE $0 = $0⟧[D] ≠ ⟦VALUES [[Nothing]]⟧[D]
+  proof -
+    have listed: (of_list [[Nothing]] : multiset row) = {#[Nothing]#}
+      by (simp add: singleton.def)
+    have dropped: count [Nothing] ⟦SELECT * FROM VALUES [[Nothing]] WHERE $0 = $0⟧[D] = 0
+      by (simp add: listed holds.def column_value.def filter_singleton)
+    have kept: count [Nothing] ⟦VALUES [[Nothing]]⟧[D] = 1
+      by (simp add: listed)
+    show ?thesis
+      using dropped kept
+      by auto
+  qed
+
+  /// The law of excluded middle fails at NULL: `$0 OR NOT $0` is NULL on a
+  /// `NULL` column.
+  proposition excluded_middle_fails_at_null:
+    shows eval_scalar ($0 OR NOT $0) [Nothing] = Nothing
+  by (simp add: column_value.def)
+
+  /// A query is the union of its rows satisfying a condition and its rows
+  /// satisfying the negation, provided the condition is never NULL on its
+  /// rows.
+  proposition where_split_defined:
+      fixes D : τ → multiset row
+    assumes defined: ∀r ∈# ⟦q⟧[D]. truth (eval_scalar p r) ≠ Undefined
+      shows ⟦(SELECT * FROM q WHERE p) UNION ALL (SELECT * FROM q WHERE NOT p)⟧[D] = ⟦q⟧[D]
+  proof -
+    have opposite: holds (NOT p) r = (notb (holds p r)) if member: r ∈# ⟦q⟧[D] for r
+    proof -
+      have truth (eval_scalar p r) ≠ Undefined
+        using defined member
+        by auto
+      then show ?thesis
+        by (cases (truth (eval_scalar p r))) (auto simp: holds.def)
+    qed
+    have negated: Multiset.filter (holds (NOT p)) ⟦q⟧[D] = Multiset.filter (λr. notb (holds p r)) ⟦q⟧[D]
+      by (rule MultisetMap.filter_congruence) (auto simp: opposite)
+    show ?thesis
+      using MultisetMap.filter_complement[of (holds p) (⟦q⟧[D])]
+      by (simp add: negated)
+  qed
+
+  /// Without the hypothesis of [`where_split_defined`] the split loses rows:
+  /// on a `NULL` column neither `$0` nor `NOT $0` is true.
+  proposition where_split_fails_at_null:
+    fixes D : τ → multiset row
+    shows ⟦(SELECT * FROM VALUES [[Nothing]] WHERE $0) UNION ALL (SELECT * FROM VALUES [[Nothing]] WHERE NOT $0)⟧[D] ≠
+      ⟦VALUES [[Nothing]]⟧[D]
+  proof -
+    have listed: (of_list [[Nothing]] : multiset row) = {#[Nothing]#}
+      by (simp add: singleton.def)
+    have dropped: count [Nothing] ⟦(SELECT * FROM VALUES [[Nothing]] WHERE $0) UNION ALL
+        (SELECT * FROM VALUES [[Nothing]] WHERE NOT $0)⟧[D] = 0
+      by (simp add: listed holds.def column_value.def filter_singleton add_eq_union)
+    have kept: count [Nothing] ⟦VALUES [[Nothing]]⟧[D] = 1
+      by (simp add: listed)
+    show ?thesis
+      using dropped kept
+      by auto
+  qed
+
+  /// `NOT IN` and `NOT EXISTS` differ when the subquery holds a NULL. No row of
+  /// `[NULL]` makes `TRUE = NULL` true, so `NOT EXISTS` keeps the row `[TRUE]`;
+  /// neither does any make it false, so `NOT IN` drops it.
+  proposition not_in_differs_from_not_exists:
+    fixes D : τ → multiset row
+    shows ⟦VALUES [[Just (BooleanValue True)]] LEFT ANTI JOIN VALUES [[Nothing]] ON $0 = $1⟧[D] =
+        {#[Just (BooleanValue True)]#} ∧
+      ⟦VALUES [[Just (BooleanValue True)]] NULL AWARE ANTI JOIN VALUES [[Nothing]] ON $0 = $1⟧[D] = empty
+  proof -
+    have single: (of_list [[Just (BooleanValue True)]] : multiset row) = {#[Just (BooleanValue True)]#}
+      by (simp add: singleton.def)
+    have null: (of_list [[Nothing]] : multiset row) = {#[Nothing]#}
+      by (simp add: singleton.def)
+    have first: ⟦VALUES [[Just (BooleanValue True)]] LEFT ANTI JOIN VALUES [[Nothing]] ON $0 = $1⟧[D] =
+        {#[Just (BooleanValue True)]#}
+      by (simp add: single null every.def holds.def column_value.def filter_singleton)
+    have second: ⟦VALUES [[Just (BooleanValue True)]] NULL AWARE ANTI JOIN VALUES [[Nothing]] ON $0 = $1⟧[D] = empty
+      by (simp add: single null every.def holds.def column_value.def filter_singleton)
+    show ?thesis
+      using first second
+      by auto
+  qed
+end
+
+section Aggregation
+
+context includes QueryDenotation SQLNotation where
+  /// `COUNT(*)` counts rows and `COUNT($0)` the rows whose first column is not
+  /// NULL, so they differ on a `NULL` row.
+  proposition count_rows_differs_from_count:
+    fixes D : τ → multiset row
+    shows ⟦SELECT COUNT(*) FROM VALUES [[Nothing]]⟧[D] = {#[Just (IntegerValue (1 : ℤ))]#} ∧
+      ⟦SELECT COUNT($0) FROM VALUES [[Nothing]]⟧[D] = {#[Just (IntegerValue (0 : ℤ))]#}
+  proof -
+    have null: (of_list [[Nothing]] : multiset row) = {#[Nothing]#}
+      by (simp add: singleton.def)
+    have absent: present_values ($0) {#[Nothing]#} = empty
+      by (simp add: present_values.def column_value.def)
+    have first: ⟦SELECT COUNT(*) FROM VALUES [[Nothing]]⟧[D] = {#[Just (IntegerValue (1 : ℤ))]#}
+      by (simp add: null aggregate_row.def count_datum.def)
+    have second: ⟦SELECT COUNT($0) FROM VALUES [[Nothing]]⟧[D] = {#[Just (IntegerValue (0 : ℤ))]#}
+      by (simp add: null aggregate_row.def count_datum.def absent)
+    show ?thesis
+      using first second
+      by auto
+  qed
+
+  /// An aggregate without `GROUP BY` forms one group, and so one row, even on
+  /// empty input; a grouped aggregate has no groups there.
+  proposition aggregate_empty_input:
+    fixes D : τ → multiset row
+    shows ⟦SELECT COUNT(*) FROM VALUES []⟧[D] = {#[Just (IntegerValue (0 : ℤ))]#} ∧
+      ⟦SELECT COUNT(*) FROM VALUES [] GROUP BY $0⟧[D] = empty
+  proof -
+    have nothing: (of_list [] : multiset row) = empty
+      by (simp add: empty.def)
+    have first: ⟦SELECT COUNT(*) FROM VALUES []⟧[D] = {#[Just (IntegerValue (0 : ℤ))]#}
+      by (simp add: nothing aggregate_row.def count_datum.def)
+    have second: ⟦SELECT COUNT(*) FROM VALUES [] GROUP BY $0⟧[D] = empty
+      by (simp add: nothing group_by.def)
+    show ?thesis
+      using first second
+      by auto
+  qed
+
+  /// Without grouping keys a condition on the aggregated row cannot be pushed
+  /// below the aggregation: filtering by `FALSE` above `COUNT(*)` leaves no row,
+  /// while filtering below it leaves the row of a zero count.
+  proposition having_pushdown_fails_without_keys:
+    fixes D : τ → multiset row
+    shows ⟦SELECT * FROM (SELECT COUNT(*) FROM VALUES [[]]) WHERE FALSE⟧[D] ≠
+      ⟦SELECT COUNT(*) FROM VALUES [[]] WHERE FALSE⟧[D]
+  proof -
+    have single: (of_list [[]] : multiset row) = {#[]#}
+      by (simp add: singleton.def)
+    have above: count [Just (IntegerValue (0 : ℤ))] ⟦SELECT * FROM (SELECT COUNT(*) FROM VALUES [[]]) WHERE FALSE⟧[D] = 0
+      by (simp add: single holds.def filter_singleton)
+    have below: count [Just (IntegerValue (0 : ℤ))] ⟦SELECT COUNT(*) FROM VALUES [[]] WHERE FALSE⟧[D] = 1
+      by (simp add: single holds.def filter_singleton aggregate_row.def count_datum.def)
+    show ?thesis
+      using above below
+      by auto
+  qed
+end

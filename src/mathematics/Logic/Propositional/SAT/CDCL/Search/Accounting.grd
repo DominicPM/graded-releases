@@ -1,0 +1,608 @@
+/// The propagation budget uses the number of live watch entries.
+/// Search must keep that count exact and the next position to scan
+/// within the trail, including when a conflict interrupts propagation.
+theory Logic.Propositional.SAT.CDCL.Search.Accounting where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Vector.Pool.Accounting
+open import Data.Vector.Pool.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Counters
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+open import Logic.Propositional.SAT.CDCL.Decide.Lucky
+import Logic.Propositional.SAT.CDCL.Decide.Queue as Queue
+import Logic.Propositional.SAT.CDCL.Incremental.Assumptions as Assumptions
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+import Logic.Propositional.SAT.CDCL.Search.Basic as Run
+open import Logic.Propositional.SAT.CDCL.Search.Bounds
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Eager
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Loop
+open import Logic.Propositional.SAT.CDCL.Search.Lucky
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+section Loading
+
+/// Placing a unit may extend the trail. It never scans any assignment.
+lemma place_propagated:
+  shows propagated (place s i ls) = propagated s
+proof (cases ls)
+  case Nil
+  then show ?thesis
+    by (simp add: place.def)
+next
+  case (Cons l rest)
+  then show ?thesis
+    by (cases rest)
+      (simp add: place.def assign.def assign_at.def store.def Prelude.Product.uncurry.def)
+qed
+
+/// Simplifying a clause against root assignments leaves the cursor in place.
+lemma load_clause_propagated:
+  shows propagated (load_clause s i ls) = propagated s
+proof -
+  obtain ms kept hints changed satisfied
+    where normalised: normalise ls (values s) (units s) (marks s) [] [] False False =
+        (ms, kept, hints, changed, satisfied)
+    by (cases (normalise ls (values s) (units s) (marks s) [] [] False False)) auto
+  show ?thesis
+    using normalised
+    by (cases kept)
+      (simp add: load_clause.def let_in.def if_distrib[of propagated] place_propagated)
+qed
+
+/// Loading the input and the certified lemmas starts the scan at zero.
+theorem scan_bounds_load:
+  shows scan_bounds (load o t p extra) ∧ propagated (load o t p extra) = 0
+proof -
+  have inputs: propagated (add_inputs s i cs) = propagated s for s i cs
+    by (induct cs arbitrary: s i) (simp add: load_clause_propagated)
+  have extra_cursor: propagated (add_lemmas s more) = propagated s for s more
+    by (induct more arbitrary: s)
+      (simp add: let_in.def Prelude.Product.uncurry.def add_lemma.def if_distrib[of propagated]
+        load_clause_propagated)
+  have extra_pool: watch_counts (add_lemmas s more) if watch_counts s for s more
+    using that
+    by (induct more arbitrary: s)
+      (simp add: let_in.def Prelude.Product.uncurry.def add_lemma_watch_counts)
+  have counts: watch_counts (load o t p extra)
+    by (simp add: load.def extra_pool add_inputs_watch_counts initial_watch_counts)
+  show ?thesis
+    using counts
+    by (simp add: scan_bounds.def load.def inputs extra_cursor initial.def)
+qed
+
+section Propagation
+
+/// A conflict may leave unprocessed assignments. Without one the cursor
+/// reaches the end of the trail.
+theorem scan_bounds_propagate:
+  assumes ready: search_invariant s
+      and before: scan_bounds s
+      and result: propagate s ignore = (u, c)
+    shows scan_bounds u ∧ (c = 0 ⇒ propagated u = assigned u)
+proof -
+  have kept: trail_invariant s
+      and formed: watches_formed (arena s) (watches s)
+      and laid: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and fits: saved_fits (arena s) (variables s) (saved s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have exact: live_exact (watches s)
+      and inside: propagated s ≤ assigned s
+      and vectors: count (watches s) = 4 ⋅ variables s
+    using before
+    by (simp add: scan_bounds.def watch_counts.def)
+  show ?thesis
+    using propagate_finished[OF kept formed laid fit fits exact inside result]
+      propagate_frame[OF result] vectors
+    by (simp add: scan_bounds.def watch_counts.def)
+qed
+
+/// Appending a literal leaves the cursor at its previous position.
+lemma scan_bounds_assign:
+  assumes before: scan_bounds s
+    shows scan_bounds (assign_at s l r d)
+using before
+by (simp add: scan_bounds.def watch_counts.def assign_at.def; omega)
+
+/// Opening a level changes only the level and its boundary.
+lemma scan_bounds_open [simp]:
+  shows scan_bounds (open_level s) = scan_bounds s
+by (simp add: scan_bounds.def watch_counts.def open_level.def)
+
+/// Deciding a literal opens a level and appends the literal to the trail.
+lemma scan_bounds_literal:
+  assumes before: scan_bounds s
+    shows scan_bounds (decide_literal s l)
+using before
+by (simp add: scan_bounds.def watch_counts.def decide_literal.def open_level.def assign.def
+  assign_at.def; omega)
+
+/// A decision leaves its new assignment for the next propagation.
+lemma propagated_decide_literal [simp]:
+  shows propagated (decide_literal s l) = propagated s
+by (simp add: decide_literal.def open_level.def assign.def assign_at.def)
+
+/// Neither decision heuristic advances the propagation cursor.
+lemma propagated_pick:
+  assumes result: pick s = (u, c)
+    shows propagated u = propagated s
+proof -
+  obtain a v where popped: pop_free (variables s) (activity s) (values s) (active s) = (a, v)
+    by (cases (pop_free (variables s) (activity s) (values s) (active s))) auto
+  obtain q w where offered: Queue.candidate (queue s) (values s) (active s) = (q, w)
+    by (cases (Queue.candidate (queue s) (values s) (active s))) auto
+  show ?thesis
+    using result popped offered
+    by (cases (Mode.stable (mode s))) (auto simp: pick.def)
+qed
+
+/// A search for the next decision leaves the cursor in place, even if
+/// every active variable is already assigned.
+lemma propagated_decide:
+  assumes result: decide s = (u, found)
+    shows propagated u = propagated s
+proof -
+  obtain t c where picked: pick s = (t, c)
+    by (cases (pick s)) auto
+  show ?thesis
+    using result picked propagated_pick[OF picked]
+    by (cases (c = 0)) (auto simp: decide.def)
+qed
+
+/// Choosing a variable changes neither the cursor nor the watch pool.
+lemma scan_bounds_pick:
+  assumes result: pick s = (u, c)
+    shows scan_bounds u = scan_bounds s
+using propagated_pick[OF result] pick_keeps[OF result]
+by (simp add: scan_bounds.def watch_counts.def keeps_engine.def)
+
+/// The choice of a decision literal may also report that none remains.
+lemma scan_bounds_decide:
+  assumes before: scan_bounds s
+      and result: decide s = (u, found)
+    shows scan_bounds u
+proof -
+  obtain t c where picked: pick s = (t, c)
+    by (cases (pick s)) auto
+  have chosen: scan_bounds t
+    using before scan_bounds_pick[OF picked]
+    by simp
+  show ?thesis
+    using result picked chosen scan_bounds_literal[OF chosen]
+    by (cases (c = 0)) (auto simp: decide.def)
+qed
+
+/// Taking an assumption either opens a level or decides its literal.
+lemma scan_bounds_assume:
+  assumes ready: search_invariant s
+      and before: scan_bounds s
+      and result: Assumptions.next_assumption explain s = Assumptions.Assumed u
+    shows scan_bounds u
+proof -
+  have fit: assumptions_fit s
+    using ready
+    by (simp add: search_invariant.def)
+  show ?thesis
+    using next_assumption_assumed[OF fit result] before scan_bounds_literal[OF before]
+    by auto
+qed
+
+section Backtracking
+
+/// Backtracking cuts the processed prefix to the new end of the trail.
+lemma scan_bounds_backtrack:
+  assumes before: scan_bounds s
+    shows scan_bounds (backtrack s k)
+using before
+by (cases (level s ≤ k); cases (Mode.stable (mode s)))
+  (simp add: scan_bounds.def watch_counts.def backtrack.def)
+
+/// Restoring out-of-order assignments appends each of them to the trail.
+lemma scan_bounds_reassign:
+  assumes before: scan_bounds s
+    shows scan_bounds (reassign ls s)
+using before
+by (induct ls arbitrary: s) (simp add: scan_bounds_assign)
+
+/// Chronological backtracking first cuts the trail and then restores
+/// the assignments that still belong to a retained level.
+lemma scan_bounds_keeping:
+  assumes before: scan_bounds s
+    shows scan_bounds (backtrack_keeping s k)
+by (simp add: backtrack_keeping.def if_distrib[of scan_bounds]
+  scan_bounds_reassign scan_bounds_backtrack[OF before])
+
+section Root units and clause deletion
+
+/// Justifying a unit changes only its reason, unit identifier and log.
+lemma scan_bounds_justify:
+  shows scan_bounds (justify_unit s l r) = scan_bounds s
+by (simp add: justify_unit.def derive_unit_updates if_distrib[of scan_bounds]
+  scan_bounds.def watch_counts.def if_distrib[of propagated] if_distrib[of assigned]
+  if_distrib[of variables] if_distrib[of watches])
+
+/// A Boolean search needs no theory explanations when deriving units.
+lemma scan_bounds_derive_from:
+  shows scan_bounds (derive_from k (λt v. t) s p) = scan_bounds s
+by (induct k arbitrary: s p)
+  (simp add: let_in.def if_distrib[of scan_bounds] scan_bounds_justify)
+
+/// Recording the length of the fixed prefix changes no scan bound.
+lemma scan_bounds_fixed [simp]:
+  shows scan_bounds (with_fixed n s) = scan_bounds s
+by (simp add: scan_bounds.def watch_counts.def)
+
+/// Deriving units at the root preserves the watch counts and cursor bound.
+theorem scan_bounds_derive:
+  shows scan_bounds (derive_units (λt v. t) s) = scan_bounds s
+by (simp add: derive_units.def let_in.def if_distrib[of scan_bounds] scan_bounds_derive_from)
+
+/// Deleting a clause removes its watches without touching the trail.
+lemma scan_bounds_discard:
+  assumes before: scan_bounds s
+    shows scan_bounds (discard s d)
+proof -
+  have counted: watch_counts s
+    using before
+    by (simp add: scan_bounds.def)
+  have inside: propagated (discard s d) ≤ assigned (discard s d)
+    using before
+    by (simp add: scan_bounds.def discard.def delete_clause.def)
+  show ?thesis
+    using inside discard_watch_counts[OF counted, of d]
+    by (simp add: scan_bounds.def)
+qed
+
+/// Each candidate is either retained or discarded.
+lemma scan_bounds_candidates:
+  assumes before: scan_bounds s
+    shows scan_bounds (subsume_candidates ds r n s)
+using before
+by (induct ds arbitrary: s)
+  (simp add: let_in.def if_distrib[of scan_bounds] scan_bounds_discard)
+
+/// Temporary marks used to test subsumption do not affect propagation.
+lemma scan_bounds_marks [simp]:
+  shows scan_bounds (with_marks ms s) = scan_bounds s
+by (simp add: scan_bounds.def)
+
+/// The ring of recent clauses records only references.
+lemma scan_bounds_recent [simp]:
+  shows scan_bounds (with_recent rs s) = scan_bounds s
+by (simp add: scan_bounds.def watch_counts.def)
+
+/// Eager subsumption may delete any number of recent clauses.
+theorem scan_bounds_subsume:
+  assumes before: scan_bounds s
+    shows scan_bounds (subsume_learned s)
+using before
+by (simp add: subsume_learned.def subsume_recent.def let_in.def
+  if_distrib[of scan_bounds] scan_bounds_candidates)
+
+section Learning
+
+/// The new watches are connected before the solver assigns the
+/// asserting literal. Storing the clause itself leaves the trail alone.
+lemma scan_bounds_store:
+  assumes before: scan_bounds s
+    shows scan_bounds (fst (store s i b g ls))
+proof -
+  have counted: watch_counts s
+    using before
+    by (simp add: scan_bounds.def)
+  have inside: propagated (fst (store s i b g ls)) ≤ assigned (fst (store s i b g ls))
+    using before
+    by (simp add: store.def Prelude.Product.uncurry.def scan_bounds.def)
+  show ?thesis
+    using inside store_watch_counts[OF counted, of i b g ls]
+    by (simp add: scan_bounds.def)
+qed
+
+/// Updating clause usage changes only the arena.
+lemma scan_bounds_arena [simp]:
+  shows scan_bounds (with_arena a s) = scan_bounds s
+by (simp add: scan_bounds.def watch_counts.def)
+
+/// Recording a clause in the log does not touch the trail or watches.
+lemma scan_bounds_log [simp]:
+  shows scan_bounds (with_log lg s) = scan_bounds s
+by (simp add: scan_bounds.def)
+
+/// Allocating the next clause identifier leaves the scan bounds unchanged.
+lemma scan_bounds_identifier [simp]:
+  shows scan_bounds (with_next_id i s) = scan_bounds s
+by (simp add: scan_bounds.def)
+
+/// After storing a stronger reason, the solver discards the old one.
+lemma scan_bounds_replacement:
+  assumes before: scan_bounds s
+    shows scan_bounds (case store s i b g ls of (u, q) ⇒
+      discard (with_arena (Arena.set_used (arena u) q x) u) r)
+using scan_bounds_store[OF before, of i b g ls]
+by (cases (store s i b g ls)) (simp add: scan_bounds_discard)
+
+/// A redundant reason can sometimes be deleted without replacement.
+lemma scan_bounds_replace:
+  assumes before: scan_bounds s
+    shows scan_bounds (replace_reason s r lits ls hints)
+using before
+by (cases ls) (simp add: replace_reason.def let_in.def if_distrib[of scan_bounds]
+  scan_bounds_discard scan_bounds_replacement)
+
+/// Asserting a stored clause appends one assignment to the trail.
+lemma scan_bounds_stored:
+  assumes before: scan_bounds s
+    shows scan_bounds (case store s i b g ls of (u, r) ⇒ assign_at u x r d)
+using scan_bounds_store[OF before, of i b g ls]
+by (cases (store s i b g ls)) (simp add: scan_bounds_assign)
+
+/// Updating the conflict statistics leaves the bounds unchanged.
+lemma scan_bounds_conflict [simp]:
+  shows scan_bounds (count_conflict s) = scan_bounds s
+by (simp add: scan_bounds.def watch_counts.def count_conflict.def)
+
+/// Recording the identifier of a unit clause does not move the cursor.
+lemma scan_bounds_units [simp]:
+  shows scan_bounds (with_units us s) = scan_bounds s
+by (simp add: scan_bounds.def watch_counts.def)
+
+/// Recording a contradiction leaves the watch counts and trail unchanged.
+lemma scan_bounds_inconsistent [simp]:
+  shows scan_bounds (with_inconsistent b s) = scan_bounds s
+by (simp add: scan_bounds.def)
+
+/// Jumping back and asserting a clause preserves the bounds whether
+/// the clause is empty, a unit or long enough to need watches.
+lemma scan_bounds_assert:
+  assumes before: scan_bounds s
+    shows scan_bounds (assert_learned s ls jump g hints)
+proof (cases ls)
+  case Nil
+  then show ?thesis
+    using before
+    by (simp add: assert_learned.def let_in.def scan_bounds_keeping)
+next
+  case (Cons u rest)
+  then show ?thesis
+    using before
+    by (cases rest) (simp add: assert_learned.def let_in.def assign.def
+      scan_bounds_stored scan_bounds_assign scan_bounds_keeping)
+qed
+
+/// A successful conflict analysis asserts the learnt clause and may
+/// then replace one of its reasons.
+lemma scan_bounds_conclude:
+  assumes before: scan_bounds s
+      and finished: conclude s c ls g candidate = (w, True)
+    shows scan_bounds w
+proof -
+  obtain u clause jump hints learned stronger support
+    where named: w = replace_reason (assert_learned u clause jump g hints)
+        candidate learned stronger support
+      and kept: scan_bounds u = scan_bounds s
+    using conclude_update[OF finished]
+    by blast
+  show ?thesis
+    using before kept
+    by (simp add: named scan_bounds_replace scan_bounds_assert)
+qed
+
+/// If analysis requests another explanation, the Boolean solver leaves
+/// the state unchanged after clearing the analysis marks.
+lemma scan_bounds_learn_within:
+  assumes before: scan_bounds s
+      and learned: learn_within k (λt v. t) s c = (w, True)
+    shows scan_bounds w
+using before learned
+proof (induct k arbitrary: s)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc j t)
+  obtain u clause g x status where analysed: analyse t c = (u, clause, g, x, status)
+    by (rule analyse_outcome)
+  have named: u = fst (analyse t c)
+    by (simp add: analysed)
+  have ready: scan_bounds u
+    using Suc.prems
+    by (simp add: named)
+  show ?case
+  proof (cases status)
+    case Learned
+    have concluded: conclude u c clause g x = (w, True)
+      using Suc.prems analysed Learned
+      by simp
+    show ?thesis
+      by (rule scan_bounds_conclude[OF ready concluded])
+  next
+    case Unanalysable
+    then show ?thesis
+      using Suc.prems analysed
+      by simp
+  next
+    case (Explain v)
+    have next_step: learn_within j (λt v. t) (clear_analysis u) c = (w, True)
+      using Suc.prems analysed Explain
+      by (cases (reason_of (clear_analysis u) v ≤? 1)) auto
+    have cleared: scan_bounds (clear_analysis u)
+      using ready
+      by simp
+    show ?thesis
+      by (rule Suc.IH[OF cleared next_step])
+  qed
+qed
+
+/// Resolving a conflict above the root first jumps to the conflict
+/// level, then learns a clause and deletes any recent clauses it subsumes.
+theorem scan_bounds_resolve:
+  assumes before: scan_bounds s
+      and resolved: Run.resolve (λt v. t) s c = Run.Next u
+    shows scan_bounds u
+proof -
+  obtain w where learned: learn (λt v. t) s c = (w, True)
+             and named: u = subsume_learned w
+    using resolve_next[OF resolved]
+    by blast
+  have analysed: learn_within (Suc (variables s)) (λt v. t)
+      (backtrack_keeping s (conflict_level s c)) c = (w, True)
+    using learned
+    by (simp add: learn.def)
+  show ?thesis
+    using named scan_bounds_learn_within[OF scan_bounds_keeping[OF before] analysed]
+    by (simp add: scan_bounds_subsume)
+qed
+
+section Search intervals
+
+/// On a trial phase, each new decision is followed by propagation,
+/// which can stop early if the trial conflicts.
+lemma scan_bounds_trial:
+  assumes ready: search_invariant s ∧ scan_bounds s
+      and small: v < variables s
+      and free: undecided s v = True
+      and room: Suc (level s) < Array.length (control s)
+      and result: propagate (decide_literal s (if up then positive v else negative v)) 0 = (u, c)
+    shows (search_invariant u ∧ scan_bounds u) ∧
+      dimensions u = dimensions s ∧ level u = Suc (level s)
+proof -
+  let ?l = if up then positive v else negative v
+  have initial: search_invariant s
+      and bounds: scan_bounds s
+    using ready
+    by simp
+  have decided: search_invariant (decide_literal s ?l)
+    by (rule lucky_decision[OF initial small free room])
+  show ?thesis
+    using lucky_step[OF initial small free room result]
+      scan_bounds_propagate[OF decided scan_bounds_literal[OF bounds] result]
+    by simp
+qed
+
+/// The initial trial assignments preserve the bounds on success and
+/// also when the solver returns to the root for another attempt.
+theorem scan_bounds_lucky:
+  assumes ready: search_invariant s
+      and stack: variables s < Array.length (control s)
+      and before: scan_bounds s
+      and result: lucky s = (u, found)
+    shows scan_bounds u
+proof -
+  let ?P = λt. search_invariant t ∧ scan_bounds t
+  have initial: ?P s
+    using ready before
+    by simp
+  have step: ∀t i b w c. ?P t ⇒ i < variables t ⇒ undecided t i = True ⇒
+      Suc (level t) < Array.length (control t) ⇒
+      propagate (decide_literal t (if b then positive i else negative i)) 0 = (w, c) ⇒
+      ?P w ∧ dimensions w = dimensions t ∧ level w = Suc (level t)
+    using scan_bounds_trial
+    by iprover
+  have reset: ∀t. ?P t ⇒ ?P (backtrack t 0)
+    using backtrack_search scan_bounds_backtrack
+    by blast
+  have closed: lucky_stable ?P
+    using step reset
+    by (simp add: lucky_stable.def)
+  show ?thesis
+    using lucky_preserves[where P = ?P, OF closed ready stack initial result]
+    by simp
+qed
+
+/// A round without maintenance either learns from a conflict or
+/// advances to a decision or an assumption.
+theorem scan_bounds_round:
+  assumes ready: search_invariant s
+      and before: scan_bounds s
+      and quiet: uninterrupted s
+      and spent: Run.run (Suc Zero) (λt v. t) s = Run.Exhausted t
+    shows scan_bounds t
+proof -
+  let ?explain = λu v. u
+  obtain u c where propagated: propagate s 0 = (u, c)
+    by (cases (propagate s 0)) auto
+  have bounds: scan_bounds u
+    using scan_bounds_propagate[OF ready before propagated]
+    by simp
+  show ?thesis
+  proof (cases (c = 0))
+    case False
+    have found: 0 < c
+      using False
+      by omega
+    have resolved: Run.resolve ?explain u c = Run.Next t
+      by (rule exhausted_conflict[OF spent propagated found])
+    show ?thesis
+      by (rule scan_bounds_resolve[OF bounds resolved])
+  next
+    case True
+    let ?v = derive_units ?explain u
+    have ready_v: search_invariant ?v
+      by (rule derive_units_search[OF propagate_search[OF ready propagated] explainer_identity])
+    have derived: scan_bounds ?v
+      using bounds
+      by (simp add: scan_bounds_derive)
+    have clear: propagate s 0 = (u, 0)
+      using propagated True
+      by simp
+    have named: ?v = derive_units ?explain u
+      by simp
+    have idle: Run.maintain ?v = (?v, False)
+      using quiet clear
+      by (auto simp: uninterrupted.def)
+    show ?thesis
+      using exhausted_choice[OF spent clear named idle]
+        scan_bounds_assume[OF ready_v derived, where explain = ?explain]
+        scan_bounds_decide[OF derived]
+      by blast
+  qed
+qed
+
+/// Each uninterrupted prefix that exhausts its fuel leaves the watch
+/// pool and cursor ready for the next round of propagation.
+theorem scan_bounds_interval:
+    fixes s : solver τ γ
+  assumes ready: search_invariant s
+      and before: scan_bounds s
+      and quiet: uninterrupted_for fuel s
+      and spent: Run.run fuel (λu v. u) s = Run.Exhausted t
+    shows scan_bounds t
+proof -
+  have step: ∀(u : solver τ γ) v. search_invariant u ⇒ scan_bounds u ⇒ uninterrupted u ⇒
+      Run.run (Suc Zero) (λt i. t) u = Run.Exhausted v ⇒ scan_bounds v
+    using scan_bounds_round
+    by iprover
+  show ?thesis
+    by (rule uninterrupted_prefix[where P = scan_bounds, OF ready before step quiet spent])
+qed

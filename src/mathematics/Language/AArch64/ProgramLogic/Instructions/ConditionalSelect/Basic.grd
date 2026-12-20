@@ -1,0 +1,245 @@
+/// CSEL, CSINC, CSINV and CSNEG on the Sail-generated Arm specification.
+///
+/// The four conditional-select instructions decode alike
+/// ([`decode_csinc_csel`], [`decode_csinv_csel`], [`decode_csneg_csel`]) and
+/// share one execute function, `execute_conditional_select`. It tests the
+/// condition ([`theory@Language.AArch64.ProgramLogic.Condition`]), reads the
+/// first source register when the condition holds and the second otherwise,
+/// complementing and incrementing the second as the encoding asks, writes the
+/// destination, and records the instruction in the statistical-profiling
+/// sample when one is in flight ([`ResourceHeap.wp_sample_other_operation`]).
+/// The value written is [`conditional_select`].
+///
+/// Each rule is a weakest-precondition entailment of
+/// [`theory@Logic.Separation.Language.Program`], composed from the accessor
+/// rules of [`theory@Language.AArch64.ProgramLogic.Accessors`] and
+/// [`ResourceHeap.wp_condition_holds`]: from a precondition that forces
+/// the condition and both source registers, an instruction with destination
+/// `rd ≠ 31` needs the exclusively owned destination and the postcondition
+/// once it holds the selected value, on 64-bit registers
+/// ([`ResourceHeap.wp_execute_conditional_select_x`],
+/// [`ResourceHeap.wp_decode_csel_x`]) and on 32-bit registers, whose result
+/// is zero-extended ([`ResourceHeap.wp_execute_conditional_select_w`],
+/// [`ResourceHeap.wp_decode_csel_w`]).
+/// The handler must answer both the initial unspecified result choice and the
+/// unspecified choice made by the condition test.
+theory Language.AArch64.ProgramLogic.Instructions.ConditionalSelect.Basic where
+
+open import Algebra.Ring.Basic
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.Lens.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Word.Bitwise
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Condition
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Lenses.Groups.StatisticalProfiling
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Language.Sail.Weakest
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The value CSEL, CSINC, CSINV or CSNEG writes: the first operand when the
+/// condition holds, and otherwise the second, complemented when
+/// `else_invert` is set and then incremented when `else_increment` is. So
+/// CSEL selects the second operand itself, CSINC its successor, CSINV its
+/// complement and CSNEG its negation.
+def conditional_select : dimension α ⇒ bool → bool → bool → word α → word α → word α where
+  conditional_select holds else_increment else_invert first second =
+    if holds then first
+     else
+       let inverted = (if else_invert then NOT second else second) in
+       if else_increment then inverted + 1 else inverted
+
+/// CSINC decodes as CSEL does: the encodings differ only in the fields that
+/// both pass on to the execute function.
+lemma decode_csinc_csel:
+  shows decode_csinc rd rn o2 cond rm op sf = decode_csel rd rn o2 cond rm op sf
+by (simp only: decode_csinc.def decode_csel.def)
+
+/// CSINV decodes as CSEL does.
+lemma decode_csinv_csel:
+  shows decode_csinv rd rn o2 cond rm op sf = decode_csel rd rn o2 cond rm op sf
+by (simp only: decode_csinv.def decode_csel.def)
+
+/// CSNEG decodes as CSEL does.
+lemma decode_csneg_csel:
+  shows decode_csneg rd rn o2 cond rm op sf = decode_csel rd rn o2 cond rm op sf
+by (simp only: decode_csneg.def decode_csel.def)
+
+context ResourceHeap where
+  include Notation
+
+  /// CSEL, CSINC, CSINV and CSNEG on 64-bit registers: from a precondition
+  /// that forces the condition to the test of `n`, `z`, `c` and `v` and the
+  /// two source registers to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds
+  /// [`conditional_select`] of them.
+  lemma wp_execute_conditional_select_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and answers: answers_choices H
+        and destination: rd ≠ 31
+        and condition: P ⊩[machine_interp full] (condition_at cond ∘ fst) = condition_passed cond n z c v
+        and chosen: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and otherwise: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] conditional_select (condition_passed cond n z c v) else_increment else_invert first second −∗
+            Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_conditional_select cond (unsigned rd) 64 else_increment else_invert (unsigned rm)
+          (unsigned rn)) {Q}
+  proof -
+    let ?holds = condition_passed cond n z c v
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential (write_x (of_nat (unsigned rd)) result ≫
+            (let in_flight ← read_register spe_sample_in_flight in
+               when in_flight (spe_sample_add_op_other True taken))) {Q}
+        if selected: result = conditional_select ?holds else_increment else_invert first second
+        for result taken
+    proof -
+      have replaced: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize result −∗ Q ())
+        by (simp only: resize_self selected; rule consumed)
+      show ?thesis
+        by (simp only: followed_by.def sequential_bind; rule Logic.program_weakest_bind;
+          rule Logic.program_weakest_consequence[OF wp_write_x[OF exclusive destination register_write_width_sixty_four
+            replaced]];
+          rule unit.induct; rule wp_sample_other_operation; rule subset_refl)
+    qed
+    show ?thesis
+      by (simp only: execute_conditional_select.def data_size_sixty_four bool.case.simps sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule wp_condition_holds[OF answers condition];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_if; intro;
+        rule Logic.program_weakest_bind;
+        try (rule wp_read_x[OF register_field_bound register_read_width_sixty_four chosen]);
+        try (rule wp_read_x[OF register_field_bound register_read_width_sixty_four otherwise]);
+        simp only: sequential_pure; rule Logic.program_weakest_pure; simp only: let_in.def uncurry_pair;
+        rule writing; simp add: conditional_select.def let_in.def)
+  qed
+
+  /// CSEL, CSINC, CSINV and CSNEG on 32-bit registers: as on 64-bit
+  /// registers, with the low words of the sources, and the destination
+  /// receiving [`conditional_select`] of them zero-extended.
+  lemma wp_execute_conditional_select_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and answers: answers_choices H
+        and destination: rd ≠ 31
+        and condition: P ⊩[machine_interp full] (condition_at cond ∘ fst) = condition_passed cond n z c v
+        and chosen: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and otherwise: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (conditional_select (condition_passed cond n z c v) else_increment else_invert first
+            second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_conditional_select cond (unsigned rd) 32 else_increment else_invert (unsigned rm)
+          (unsigned rn)) {Q}
+  proof -
+    let ?holds = condition_passed cond n z c v
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential (write_x (of_nat (unsigned rd)) result ≫
+            (let in_flight ← read_register spe_sample_in_flight in
+               when in_flight (spe_sample_add_op_other True taken))) {Q}
+        if selected: result = conditional_select ?holds else_increment else_invert first second
+        for result taken
+    proof -
+      have replaced: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize result −∗ Q ())
+        by (simp only: selected; rule consumed)
+      show ?thesis
+        by (simp only: followed_by.def sequential_bind; rule Logic.program_weakest_bind;
+          rule Logic.program_weakest_consequence[OF wp_write_x[OF exclusive destination register_write_width_thirty_two
+            replaced]];
+          rule unit.induct; rule wp_sample_other_operation; rule subset_refl)
+    qed
+    show ?thesis
+      by (simp only: execute_conditional_select.def equal_refl bool.case.simps sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule wp_condition_holds[OF answers condition];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_if; intro;
+        rule Logic.program_weakest_bind;
+        try (rule wp_read_x[OF register_field_bound register_read_width_thirty_two chosen]);
+        try (rule wp_read_x[OF register_field_bound register_read_width_thirty_two otherwise]);
+        simp only: sequential_pure; rule Logic.program_weakest_pure; simp only: let_in.def uncurry_pair;
+        rule writing; simp add: conditional_select.def let_in.def)
+  qed
+
+  /// Decoded CSEL, CSINC, CSINV or CSNEG on 64-bit registers, `sf` set, is
+  /// [`ResourceHeap.wp_execute_conditional_select_x`] at its register fields,
+  /// incrementing when `o2` is set and complementing when `op` is.
+  lemma wp_decode_csel_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and answers: answers_choices H
+        and destination: rd ≠ 31
+        and wide: sf = 1
+        and condition: P ⊩[machine_interp full] (condition_at cond ∘ fst) = condition_passed cond n z c v
+        and chosen: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and otherwise: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] conditional_select (condition_passed cond n z c v) (o2 == 1) (op == 1) first second −∗
+            Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_csel rd rn o2 cond rm op sf) {Q}
+  by (simp only: decode_csel.def let_in.def wide equal_refl bool.case.simps;
+    rule wp_execute_conditional_select_x[OF exclusive answers destination condition chosen otherwise consumed])
+
+  /// Decoded CSEL, CSINC, CSINV or CSNEG on 32-bit registers, `sf` clear, is
+  /// [`ResourceHeap.wp_execute_conditional_select_w`] at its register fields.
+  lemma wp_decode_csel_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and answers: answers_choices H
+        and destination: rd ≠ 31
+        and narrow: sf = 0
+        and condition: P ⊩[machine_interp full] (condition_at cond ∘ fst) = condition_passed cond n z c v
+        and chosen: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and otherwise: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (conditional_select (condition_passed cond n z c v) (o2 == 1) (op == 1) first
+            second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_csel rd rn o2 cond rm op sf) {Q}
+  by (simp only: decode_csel.def let_in.def narrow equal_other[OF zero_ne_one] bool.case.simps;
+    rule wp_execute_conditional_select_w[OF exclusive answers destination condition chosen otherwise consumed])
+end

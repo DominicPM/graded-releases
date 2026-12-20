@@ -1,0 +1,1845 @@
+/// The search of the general simplex procedure: repairing the bounds of the
+/// basic variables by pivoting.
+///
+/// Following Dutertre and de Moura (2006), the nonbasic variables stay
+/// within their bounds and the basic variables follow from them through the
+/// rows. While some basic variable $x_b$ lies outside a bound, the search
+/// looks in its row $x_b = \sum_j a_j x_j$ for a nonbasic $x_j$ that can
+/// move $x_b$ towards the bound: one with $a_j > 0$ that can rise and
+/// $a_j < 0$ that can fall when $x_b$ must rise, and the reverse when it
+/// must fall. It [pivots][`Algebra.LinearInequalities.Tableau.Pivot.pivot`]
+/// $x_j$ into the basis in place of $x_b$ and sets $x_b$ to the violated
+/// bound. When no such $x_j$ exists the row is a *conflict*: it bounds
+/// $x_b$ by bounds of the nonbasic variables, beyond the violated bound.
+///
+/// Bland's rule, choosing the least violated basic variable and the least
+/// suitable nonbasic one, makes the search terminate (Bland 1977); here the
+/// search instead runs on a pivot budget. Nothing about the search is
+/// trusted: a decision procedure checks an assignment it finds against the
+/// original constraints and turns a conflict into a checked certificate.
+theory Algebra.LinearInequalities.Tableau.Check where
+
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Infinitesimal
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Tableau.Basic
+open import Algebra.LinearInequalities.Tableau.Pivot
+open import Algebra.Monoid
+open import Algebra.Pointwise.Basic
+open import Algebra.Ring.Basic
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Distinct
+open import Data.List.Sort.Basic
+open import Data.List.Sort.Strict
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Order.Linear
+
+/// Moving the assignment.
+section Assignment
+
+/// Recompute the value of every basic variable from its row.
+///
+/// The rows are evaluated in order, each at the values as the earlier rows
+/// have left them, and a variable beyond the values counts as zero. The
+/// rows of a tableau mention only nonbasic variables, which recomputing
+/// never changes, so every row is evaluated at the current values of the
+/// nonbasic variables.
+def recompute : (zero α, plus α, times α) ⇒ tableau α → tableau α where
+  recompute t =
+    Tableau (rows t) (lower t) (upper t)
+      (Array.fold (λvalues r. Array.set values (basic r)
+          (evaluate_parts (definition r) (λi. case get values i of Nothing ⇒ 0 | Just v ⇒ v)))
+        (values t) (rows t))
+
+/// Give a variable a new value, leaving the others unchanged.
+def assign : tableau α → ℕ → delta α → tableau α where
+  assign t i v = Tableau (rows t) (lower t) (upper t) (Array.set (values t) i v)
+
+/// The lower bound of a variable, if it has one.
+def lower_bound : tableau α → ℕ → maybe (delta α) where
+  lower_bound t i = join (get (lower t) i)
+
+/// The upper bound of a variable, if it has one.
+def upper_bound : tableau α → ℕ → maybe (delta α) where
+  upper_bound t i = join (get (upper t) i)
+
+/// Whether a variable lies below its lower bound.
+def below_lower : (zero α, decidable_order α) ⇒ tableau α → ℕ → bool where
+  below_lower t i = (case lower_bound t i of Nothing ⇒ False | Just l ⇒ assignment t i <? l)
+
+/// Whether a variable lies above its upper bound.
+def above_upper : (zero α, decidable_order α) ⇒ tableau α → ℕ → bool where
+  above_upper t i = (case upper_bound t i of Nothing ⇒ False | Just u ⇒ u <? assignment t i)
+
+/// Whether a variable can rise without leaving its upper bound.
+def can_rise : (zero α, decidable_order α) ⇒ tableau α → ℕ → bool where
+  can_rise t i = (case upper_bound t i of Nothing ⇒ True | Just u ⇒ assignment t i <? u)
+
+/// Whether a variable can fall without leaving its lower bound.
+def can_fall : (zero α, decidable_order α) ⇒ tableau α → ℕ → bool where
+  can_fall t i = (case lower_bound t i of Nothing ⇒ True | Just l ⇒ l <? assignment t i)
+
+/// An in-range assignment installs the requested perturbed value.
+lemma assignment_assign_same [simp]:
+    fixes α : {zero}
+      and t : tableau α
+  assumes i < Array.length (values t)
+    shows assignment (assign t i v) i = v
+using assms
+by (simp add: assignment.def assign.def)
+
+/// Assigning one variable leaves the value of every other variable unchanged.
+lemma assignment_assign_other [simp]:
+    fixes α : {zero}
+      and t : tableau α
+  assumes i ≠ j
+    shows assignment (assign t i v) j = assignment t j
+using assms
+by (simp add: assignment.def assign.def)
+
+/// Assignment changes no bounds, whether or not the written index is in range.
+lemma assign_bounds [simp]:
+  shows lower_bound (assign t i v) j = lower_bound t j ∧
+        upper_bound (assign t i v) j = upper_bound t j
+by (simp add: lower_bound.def upper_bound.def assign.def)
+
+/// In-range assignment is exactly functional update of the interpreted
+/// valuation. The bounds and the row equations are separate state components.
+proposition assignment_assign:
+    fixes α : {zero}
+      and t : tableau α
+  assumes i < Array.length (values t)
+    shows assignment (assign t i v) = (assignment t)(i := v)
+proof ext
+  fix j
+  show assignment (assign t i v) j = (assignment t)(i := v) j
+    using assms
+    by (cases i = j) (auto simp: update.def)
+qed
+
+/// Recomputing basic variables preserves the value array's capacity.
+lemma length_values_recompute [simp]:
+  fixes α : {zero, plus, times}
+    and t : tableau α
+  shows Array.length (values (recompute t)) = Array.length (values t)
+by (simp add: recompute.def length_fold_set)
+
+/// Recomputing values leaves rows and both bound arrays unchanged.
+lemma recompute_components [simp]:
+  fixes α : {zero, plus, times}
+    and t : tableau α
+  shows rows (recompute t) = rows t ∧ lower (recompute t) = lower t ∧ upper (recompute t) = upper t
+by (simp add: recompute.def)
+
+/// A variable that is basic in no row keeps its actual value during recomputation.
+lemma assignment_recompute_nonbasic:
+    fixes α : {zero, plus, times}
+      and t : tableau α
+  assumes ∀r. r ∈ to_list (rows t) ⇒ basic r ≠ i
+    shows assignment (recompute t) i = assignment t i
+proof -
+  have get (values (recompute t)) i = get (values t) i
+    using assms
+    by (simp add: recompute.def get_fold_set_other)
+  then show ?thesis
+    by (simp add: assignment.def)
+qed
+
+/// Assigning a variable absent from a row leaves that row's value unchanged,
+/// even when the written index is outside the assignment array.
+lemma evaluate_parts_assign_absent:
+    fixes α : {zero, plus, times}
+      and t : tableau α
+  assumes absent: ∀j a. (j, a) ∈ p ⇒ i ≠ j
+    shows evaluate_parts p (assignment (assign t i v)) =
+          evaluate_parts p (assignment t)
+using absent
+by (auto intro: evaluate_parts_agree assignment_assign_other)
+
+/// Assignment preserves a row whose left and right sides do not use the
+/// written variable. No range assumption is needed for this frame property.
+lemma assign_row_holds:
+    fixes α : {zero, plus, times}
+      and t : tableau α
+  assumes row: assignment t (basic r) = evaluate_parts (definition r) (assignment t)
+      and other: i ≠ basic r
+      and absent: ∀j a. (j, a) ∈ definition r ⇒ i ≠ j
+    shows assignment (assign t i v) (basic r) =
+          evaluate_parts (definition r) (assignment (assign t i v))
+using row other absent
+by (simp add: assignment_assign_other evaluate_parts_assign_absent)
+
+/// Recomputing basic variables leaves a form over nonbasic variables
+/// unchanged. This is the right-hand-side invariant of actual recomputation.
+lemma evaluate_parts_recompute_nonbasic:
+    fixes α : {zero, plus, times}
+      and t : tableau α
+  assumes independent: ∀i a. (i, a) ∈ p ⇒
+    (∀r. r ∈ to_list (rows t) ⇒ basic r ≠ i)
+    shows evaluate_parts p (assignment (recompute t)) =
+          evaluate_parts p (assignment t)
+proof -
+  have ∀i a. (i, a) ∈ p ⇒ assignment (recompute t) i = assignment t i
+    using independent
+    by (auto intro: assignment_recompute_nonbasic)
+  then show ?thesis
+    by (rule evaluate_parts_agree)
+qed
+
+/// Recomputing independent rows satisfies all their equations. Basic indices
+/// must be distinct and in range; no right-hand side may mention a basic
+/// variable. Coefficients require only the operations used by evaluation.
+proposition recompute_rows_hold:
+    fixes α : {zero, plus, times}
+      and t : tableau α
+  assumes distinct: distinct (List.map basic (to_list (rows t)))
+      and bounds: ∀r. r ∈ to_list (rows t) ⇒ basic r < Array.length (values t)
+      and independent: ∀r s i a. r ∈ to_list (rows t) ⇒
+        s ∈ to_list (rows t) ⇒ (i, a) ∈ definition r ⇒ basic s ≠ i
+    shows rows_hold (recompute t)
+proof (cases t)
+  case (Tableau row_array lows highs initial_values)
+  obtain rs where listing: row_array = Array rs
+    by (cases row_array) auto
+  have complete: rows_hold (recompute (Tableau (Array entries) lows highs current))
+    if distinct (List.map basic entries)
+      and ∀r. r ∈ entries ⇒ basic r < Array.length current
+      and ∀r s i a. r ∈ entries ⇒ s ∈ entries ⇒ (i, a) ∈ definition r ⇒ basic s ≠ i
+    for entries current
+    using that
+  proof (induct entries arbitrary: current)
+    case Nil
+    then show ?case
+      by (simp add: rows_hold_members recompute.def)
+  next
+    case (Cons r rest original)
+    let ?before = Tableau (Array (r # rest)) lows highs original
+    let ?value = evaluate_parts (definition r) (assignment ?before)
+    let ?updated = assign ?before (basic r) ?value
+    let ?tail = Tableau (Array rest) lows highs (values ?updated)
+    have tail_rows: rows_hold (recompute ?tail)
+      using Cons
+      by (auto simp: assign.def)
+    have tail_assignment: assignment ?tail = assignment ?updated
+      by (rule assignment_values) simp
+    have bound: basic r < Array.length (values ?before)
+      using Cons.prems
+      by auto
+    have first: assignment ?tail (basic r) = ?value
+      using bound
+      by (simp add: tail_assignment)
+    have absent: ∀s. s ∈ to_list (rows ?tail) ⇒ basic s ≠ basic r
+      using Cons.prems
+      by auto
+    have final_value: assignment (recompute ?tail) (basic r) = ?value
+      using assignment_recompute_nonbasic[OF absent] first
+      by simp
+    have right_independent: ∀i a. (i, a) ∈ definition r ⇒
+        (∀s. s ∈ to_list (rows ?tail) ⇒ basic s ≠ i)
+      using Cons.prems
+      by auto
+    have right_recompute: evaluate_parts (definition r) (assignment (recompute ?tail)) =
+        evaluate_parts (definition r) (assignment ?tail)
+      using right_independent
+      by (rule evaluate_parts_recompute_nonbasic)
+    have right_absent: ∀i a. (i, a) ∈ definition r ⇒ basic r ≠ i
+      using Cons.prems
+      by auto
+    have right_update: evaluate_parts (definition r) (assignment ?updated) = ?value
+      using right_absent
+      by (rule evaluate_parts_assign_absent)
+    have head_row: assignment (recompute ?tail) (basic r) =
+        evaluate_parts (definition r) (assignment (recompute ?tail))
+      using final_value right_recompute right_update tail_assignment
+      by simp
+    have original_assignment: assignment ?before =
+        (λi. case get original i of Nothing ⇒ 0 | Just v ⇒ v)
+      by (ext; simp add: assignment.def)
+    have same_values: values (recompute ?before) = values (recompute ?tail)
+      by (simp add: recompute.def assign.def original_assignment)
+    have same_assignment: assignment (recompute ?before) = assignment (recompute ?tail)
+      using same_values
+      by (rule assignment_values)
+    show ?case
+      using head_row tail_rows same_assignment
+      by (auto simp: rows_hold_members)
+  qed
+  show ?thesis
+    using complete distinct bounds independent Tableau listing
+    by auto
+qed
+
+/// Changing a variable absent from every row preserves all row equations.
+/// This applies to inactive dimensions and does not require the write to be
+/// within the value array.
+proposition rows_hold_assign_absent:
+    fixes α : {zero, plus, times}
+      and t : tableau α
+  assumes invariant: rows_hold t
+      and independent: ∀k r. get (rows t) k = Just r ⇒
+        i ≠ basic r ∧ (∀j a. (j, a) ∈ definition r ⇒ i ≠ j)
+    shows rows_hold (assign t i v)
+proof -
+  have same_rows: rows (assign t i v) = rows t
+    by (simp add: assign.def)
+  show ?thesis
+    using invariant independent same_rows
+    by (auto simp: rows_hold.def intro: assign_row_holds)
+qed
+
+/// Choosing pivots by Bland's rule.
+section Choice
+
+/// A basic variable outside a bound: its row, whether it must rise, and
+/// the bound it violates.
+structure violation α = Violation
+  /// The row of the basic variable.
+  violated_row : row α,
+  /// Whether the variable lies below its lower bound and must rise.
+  rise : bool,
+  /// The violated bound.
+  target : delta α
+
+/// The violation of the lesser basic variable, if either is a violation.
+def least : maybe (violation α) → maybe (violation α) → maybe (violation α) where
+  least first second =
+    (case first of
+       Nothing ⇒ second
+     | Just v ⇒
+         (case second of
+            Nothing ⇒ first
+          | Just w ⇒ (if basic (violated_row w) <? basic (violated_row v) then second else first)))
+
+/// The violation of a row's basic variable, if it lies outside a bound.
+def row_violation : (zero α, decidable_order α) ⇒ tableau α → row α → maybe (violation α) where
+  row_violation t r =
+    (let b = basic r in
+     if below_lower t b then Just (Violation r True (default 0 (lower_bound t b)))
+     else if above_upper t b then Just (Violation r False (default 0 (upper_bound t b)))
+     else Nothing)
+
+/// The violation of the least basic variable outside a bound, if any.
+def first_violation : (zero α, decidable_order α) ⇒ tableau α → maybe (violation α) where
+  first_violation t = Array.fold (λbest r. least best (row_violation t r)) Nothing (rows t)
+
+/// Whether a nonbasic variable with coefficient `a` can move the basic
+/// variable of its row in the required direction.
+fun suitable : (field α, decidable_order α) ⇒ tableau α → bool → ℕ × α → bool where
+  suitable t rise (j, a) =
+    (0 <? a && (if rise then can_rise t j else can_fall t j))
+    || (a <? 0 && (if rise then can_fall t j else can_rise t j))
+
+/// The least suitable nonbasic variable of a form, which lists its
+/// variables in increasing order.
+fun entering : (field α, decidable_order α) ⇒ tableau α → bool → sparse_form ℕ α → maybe ℕ where
+  entering t rise [] = Nothing |
+  entering t rise ((j, a) # p) = (if suitable t rise (j, a) then Just j else entering t rise p)
+
+/// A reported violation is an actual row with an existing violated bound.
+/// Its repair target is that bound, never the default value of a missing one.
+lemma row_violation_correct:
+    fixes α : {zero, decidable_order}
+  assumes row_violation t r = Just v
+    shows violated_row v = r ∧
+      ((rise v = True ∧ (∃l. lower_bound t (basic r) = Just l ∧
+          target v = l ∧ (assignment t (basic r) <? l) = True)) ∨
+       (rise v = False ∧ (∃u. upper_bound t (basic r) = Just u ∧
+          target v = u ∧ (u <? assignment t (basic r)) = True)))
+using assms
+by (cases lower_bound t (basic r); cases upper_bound t (basic r))
+  (auto simp: row_violation.def below_lower.def above_upper.def)
+
+/// A selected repair target satisfies both bounds when those bounds are
+/// compatible. The target is an actual lower or upper bound, not its default.
+lemma row_violation_target_between:
+    fixes α : {zero, decidable_order}
+  assumes choice: row_violation t r = Just v
+      and compatible: ∀l u. lower_bound t (basic r) = Just l ⇒
+        upper_bound t (basic r) = Just u ⇒ l ≤ u
+    shows between (lower_bound t (basic r)) (target v) (upper_bound t (basic r))
+using row_violation_correct[OF choice] compatible
+by (auto simp: between.def)
+
+/// The least-choice operation is empty exactly when both inputs are empty.
+lemma least_none:
+  shows least first second = Nothing ⇔ first = Nothing ∧ second = Nothing
+by (cases first; cases second) (auto simp: least.def)
+
+/// Search finds no violated basic variable exactly when none of the actual
+/// stored rows reports a violation.
+lemma first_violation_none:
+  fixes α : {zero, decidable_order}
+    and t : tableau α
+  shows first_violation t = Nothing ⇔
+    (∀r. r ∈ to_list (rows t) ⇒ row_violation t r = Nothing)
+proof (cases rows t)
+  case (Array entries)
+  have fold: List.foldl (λbest r. least best (row_violation t r)) current entries = Nothing ⇔
+      current = Nothing ∧ (∀r. r ∈ entries ⇒ row_violation t r = Nothing) for current
+    by (induct entries arbitrary: current) (auto simp: least_none)
+  show ?thesis
+    using fold[of Nothing] Array
+    by (simp add: first_violation.def)
+qed
+
+/// An unviolated row's basic variable lies between both optional bounds.
+lemma row_violation_none_between:
+  fixes α : {zero, decidable_order}
+    and t : tableau α
+  shows row_violation t r = Nothing ⇔
+    between (lower_bound t (basic r)) (assignment t (basic r)) (upper_bound t (basic r))
+by (cases lower_bound t (basic r); cases upper_bound t (basic r))
+  (auto simp add: row_violation.def below_lower.def above_upper.def between.def del: decidable_order_delta.simps dest: less_not_le)
+
+/// Choosing the lesser violation returns one of its inputs.
+lemma least_source:
+  assumes least first second = Just v
+    shows first = Just v ∨ second = Just v
+using assms
+by (cases first; cases second) (auto simp: least.def)
+
+/// A chosen violation comes from a row actually stored in the tableau.
+lemma first_violation_source:
+    fixes α : {zero, decidable_order}
+      and t : tableau α
+  assumes first_violation t = Just v
+    shows ∃r. r ∈ to_list (rows t) ∧ row_violation t r = Just v
+proof (cases rows t)
+  case (Array entries)
+  have source: current = Just v ∨ (∃r. r ∈ entries ∧ row_violation t r = Just v)
+    if List.foldl (λbest r. least best (row_violation t r)) current entries = Just v
+    for current
+    using that
+    by (induct entries arbitrary: current) (auto dest: least_source)
+  show ?thesis
+    using source assms Array
+    by (auto simp: first_violation.def)
+qed
+
+/// The selected violation refers back to its own actual stored row.
+lemma first_violation_row:
+    fixes α : {zero, decidable_order}
+      and t : tableau α
+  assumes first_violation t = Just v
+    shows violated_row v ∈ to_list (rows t) ∧
+      row_violation t (violated_row v) = Just v
+proof -
+  obtain r where member: r ∈ to_list (rows t)
+             and choice: row_violation t r = Just v
+    using assms
+    by (auto dest: first_violation_source)
+  have violated_row v = r
+    using choice
+    by (auto dest: row_violation_correct)
+  then show ?thesis
+    using member choice
+    by simp
+qed
+
+/// Without lower bounds, an actual reported violation is above an existing
+/// upper bound; its repair target is exactly that bound.
+lemma first_violation_no_lower:
+    fixes α : {zero, decidable_order}
+  assumes lower: ∀i. lower_bound t i = Nothing
+      and reported: first_violation t = Just v
+    shows rise v = False ∧
+      upper_bound t (basic (violated_row v)) = Just (target v) ∧
+      target v < assignment t (basic (violated_row v))
+proof -
+  have row: row_violation t (violated_row v) = Just v
+    using reported
+    by (auto dest: first_violation_row)
+  show ?thesis
+    using row_violation_correct[OF row] lower
+    by auto
+qed
+
+/// A suitable row entry has a nonzero coefficient; either allowed sign is
+/// incompatible with zero, independently of the perturbed bounds.
+lemma suitable_nonzero:
+    fixes α : {field, decidable_order}
+  assumes suitable t increasing (j, a) = True
+    shows a ≠ 0
+proof
+  assume zero: a = 0
+  then show ⊥
+    using assms
+    by (simp add: suitable.simps)
+qed
+
+/// Every entering index is backed by a suitable entry actually listed in
+/// the row. This statement does not require sortedness.
+lemma entering_source:
+    fixes α : {field, decidable_order}
+  assumes entering t increasing p = Just j
+    shows ∃a. (j, a) ∈ p ∧ suitable t increasing (j, a) = True
+using assms
+by (induct t increasing p rule: entering.induct) (auto simp del: suitable.simps)
+
+/// On a row with distinct variable keys, the actual entering index has a
+/// nonzero total coefficient, as required by pivoting.
+proposition entering_nonzero:
+    fixes α : {field, decidable_order}
+  assumes distinct (List.map fst p)
+      and entering t increasing p = Just j
+    shows coefficient p j ≠ 0
+proof -
+  obtain a where member: (j, a) ∈ p
+             and suitable: suitable t increasing (j, a) = True
+    using assms
+    by (auto dest: entering_source)
+  have coefficient p j = a
+    using assms member
+    by (auto intro: coefficient_member_unique)
+  then show ?thesis
+    using suitable
+    by (auto dest: suitable_nonzero)
+qed
+
+/// The search.
+section Search
+
+/// The outcome of the search.
+data outcome α =
+  /// A tableau whose assignment satisfies every bound.
+    Feasible (tableau α)
+  /// A violation whose row admits no suitable nonbasic variable.
+  | Conflict (violation α)
+  /// The pivot budget ran out.
+  | Exhausted
+
+/// The form of a conflict: $x_b - p$ for the row $x_b = p$ of a basic
+/// variable above its upper bound, and $p - x_b$ for one below its lower
+/// bound. It denotes zero wherever the row holds. A positive coefficient
+/// weights the upper bound of its variable and a negative one the lower
+/// bound, and since no nonbasic variable of a conflict can move, the
+/// weighted bounds add up to the contradiction $0 > 0$, or $0 \ge 0$
+/// strictly: a Farkas certificate of infeasibility.
+def conflict_form : field α ⇒ violation α → sparse_form ℕ α where
+  conflict_form v =
+    (let r = violated_row v in
+     let difference = plus_form ((basic r, 1) # []) (scale_form (-1) (definition r)) in
+     if rise v then scale_form (-1) difference else difference)
+
+/// The form of a conflict denotes zero wherever its row holds.
+lemma evaluate_conflict_form:
+    fixes α : {field}
+  assumes x (basic (violated_row v)) = evaluate (definition (violated_row v)) x
+    shows evaluate (conflict_form v) x = 0
+using assms
+by (cases rise v; simp add: conflict_form.def; ring)
+
+/// The conflict form vanishes componentwise at every perturbed assignment
+/// satisfying the reported row, independently of its optional bounds.
+lemma evaluate_parts_conflict_form:
+    fixes α : {field}
+      and x : ℕ → delta α
+  assumes row: x (basic (violated_row v)) = evaluate_parts (definition (violated_row v)) x
+    shows evaluate_parts (conflict_form v) x = 0
+proof -
+  have standard: (standard ∘ x) (basic (violated_row v)) =
+      evaluate (definition (violated_row v)) (standard ∘ x)
+      and infinitesimal: (infinitesimal ∘ x) (basic (violated_row v)) =
+      evaluate (definition (violated_row v)) (infinitesimal ∘ x)
+    using row
+    by (auto simp: evaluate_parts_iff compose.def)
+  have standard_zero: evaluate (conflict_form v) (standard ∘ x) = 0
+    using standard
+    by (rule evaluate_conflict_form)
+  have infinitesimal_zero: evaluate (conflict_form v) (infinitesimal ∘ x) = 0
+    using infinitesimal
+    by (rule evaluate_conflict_form)
+  show ?thesis
+    by (simp add: evaluate_parts.def standard_zero infinitesimal_zero zero_delta.unfoldings)
+qed
+
+/// Evaluating the actual conflict form gives the signed difference between
+/// its basic variable and the defining row, componentwise.
+lemma evaluate_parts_conflict_difference:
+  fixes α : {field}
+    and x : ℕ → delta α
+  shows evaluate_parts (conflict_form v) x =
+    (if rise v then evaluate_parts (definition (violated_row v)) x - x (basic (violated_row v))
+     else x (basic (violated_row v)) - evaluate_parts (definition (violated_row v)) x)
+by (cases rise v; cases x (basic (violated_row v)))
+  (simp add: conflict_form.def evaluate_parts.def minus_delta.unfoldings; split; ring)
+
+/// Pivot the entering variable `j` into the basis in place of the violated
+/// basic variable, which moves to its violated bound.
+def pivot_and_update : field α ⇒ tableau α → violation α → ℕ → tableau α where
+  pivot_and_update t v j =
+    (let r = violated_row v in
+     recompute (assign (pivot t (basic r) j (definition r)) (basic r) (target v)))
+
+/// A full pivot-and-update step preserves the capacity established at initialization.
+lemma length_values_pivot_and_update [simp]:
+  fixes α : {field}
+    and t : tableau α
+  shows Array.length (values (pivot_and_update t v j)) = Array.length (values t)
+by (cases t) (simp add: pivot_and_update.def assign.def)
+
+/// A pivot followed by assignment and recomputation again satisfies every
+/// row. The old basis is distinct and independent, its basic indices and
+/// the entering index are in range, and the entering variable is nonbasic.
+/// The claim concerns the actual updated assignment, not a certificate test.
+proposition pivot_and_update_rows_hold:
+    fixes α : {field}
+      and t : tableau α
+  assumes leaving: violated_row v ∈ to_list (rows t)
+      and distinct: distinct (List.map basic (to_list (rows t)))
+      and bounds: ∀r. r ∈ to_list (rows t) ⇒ basic r < Array.length (values t)
+      and independent: ∀r s i a. r ∈ to_list (rows t) ⇒
+        s ∈ to_list (rows t) ⇒ (i, a) ∈ definition r ⇒ basic s ≠ i
+      and fresh: ∀r. r ∈ to_list (rows t) ⇒ basic r ≠ j
+      and entering: j < Array.length (values t)
+    shows rows_hold (pivot_and_update t v j)
+proof -
+  obtain b p where row: violated_row v = Row b p
+    by (cases violated_row v) auto
+  let ?rs = to_list (rows t)
+  let ?q = solve_for b j p
+  let ?updated = assign (pivot t b j p) b (target v)
+  have actual_rows: to_list (rows ?updated) = List.map (repivot b j ?q) ?rs
+    by (cases t) (simp add: assign.def)
+  have capacity: Array.length (values ?updated) = Array.length (values t)
+    by (cases t) (simp add: assign.def)
+  have new_distinct: distinct (List.map basic (to_list (rows ?updated)))
+    using distinct fresh
+    by (simp only: actual_rows; rule repivot_distinct)
+  have new_bounds: ∀r. r ∈ to_list (rows ?updated) ⇒
+      basic r < Array.length (values ?updated)
+    using bounds entering
+    by (simp only: actual_rows capacity; rule repivot_below)
+  have old_row: Row b p ∈ ?rs
+    using leaving row
+    by simp
+  have new_independent: ∀r s i a. r ∈ to_list (rows ?updated) ⇒
+      s ∈ to_list (rows ?updated) ⇒ (i, a) ∈ definition r ⇒ basic s ≠ i
+    using old_row fresh independent
+    by (simp only: actual_rows; rule repivot_independent)
+  have rows_hold (recompute ?updated)
+    using new_distinct new_bounds new_independent
+    by (rule recompute_rows_hold)
+  then show ?thesis
+    using row
+    by (simp add: pivot_and_update.def)
+qed
+
+/// The leaving variable is no longer basic after a genuine exchange, so
+/// recomputation preserves the bound just written to its in-range slot.
+lemma pivot_and_update_target:
+    fixes α : {field}
+      and t : tableau α
+  assumes different: basic (violated_row v) ≠ j
+      and bounds: basic (violated_row v) < Array.length (values t)
+    shows assignment (pivot_and_update t v j) (basic (violated_row v)) = target v
+proof -
+  obtain b p where row: violated_row v = Row b p
+    by (cases violated_row v) auto
+  let ?q = solve_for b j p
+  let ?pivoted = pivot t b j p
+  let ?updated = assign ?pivoted b (target v)
+  have actual_rows: to_list (rows ?updated) =
+      List.map (repivot b j ?q) (to_list (rows t))
+    by (cases t) (simp add: assign.def)
+  have renamed: basic (repivot b j ?q r) ≠ b for r
+    using different row
+    by (cases basic r == b) (auto simp: repivot.def)
+  have nonbasic: ∀r. r ∈ to_list (rows ?updated) ⇒ basic r ≠ b
+    using renamed
+    by (simp only: actual_rows; iprover only: renamed list.member_map)
+  have unchanged: assignment (recompute ?updated) b = assignment ?updated b
+    using nonbasic
+    by (rule assignment_recompute_nonbasic)
+  have in_range: b < Array.length (values ?pivoted)
+    using bounds row
+    by (cases t) simp
+  have assignment ?updated b = target v
+    using in_range
+    by (rule assignment_assign_same)
+  then show ?thesis
+    using unchanged row
+    by (simp add: pivot_and_update.def)
+qed
+
+/// One actual search transition uses a nonzero pivot, repairs the leaving
+/// variable to its bound, and restores all row equations. This is conditional
+/// on the distinct, independent, in-range basis and distinct keys of the
+/// selected row; it does not assert preservation of every basis invariant.
+proposition selected_pivot_rows:
+    fixes α : {field, decidable_order}
+      and t : tableau α
+  assumes violation: first_violation t = Just v
+      and choice: entering t (rise v) (definition (violated_row v)) = Just j
+      and distinct: distinct (List.map basic (to_list (rows t)))
+      and bounds: ∀r. r ∈ to_list (rows t) ⇒ basic r < Array.length (values t)
+      and terms: ∀r i a. r ∈ to_list (rows t) ⇒
+        (i, a) ∈ definition r ⇒ i < Array.length (values t)
+      and independent: ∀r s i a. r ∈ to_list (rows t) ⇒
+        s ∈ to_list (rows t) ⇒ (i, a) ∈ definition r ⇒ basic s ≠ i
+      and keys: distinct (List.map fst (definition (violated_row v)))
+    shows coefficient (definition (violated_row v)) j ≠ 0 ∧
+      rows_hold (pivot_and_update t v j) ∧
+      assignment (pivot_and_update t v j) (basic (violated_row v)) = target v
+proof -
+  have leaving: violated_row v ∈ to_list (rows t)
+    using violation
+    by (auto dest: first_violation_row)
+  obtain a where occurrence: (j, a) ∈ definition (violated_row v)
+    using choice
+    by (auto dest: entering_source)
+  have fresh: ∀r. r ∈ to_list (rows t) ⇒ basic r ≠ j
+    using independent[of (violated_row v)] leaving occurrence
+    by auto
+  have entering: j < Array.length (values t)
+    using terms[of (violated_row v) j a] leaving occurrence
+    by simp
+  have rows: rows_hold (pivot_and_update t v j)
+    using leaving distinct bounds independent fresh entering
+    by (rule pivot_and_update_rows_hold)
+  have different: basic (violated_row v) ≠ j
+    by (iprover only: fresh leaving)
+  have old_bound: basic (violated_row v) < Array.length (values t)
+    by (iprover only: bounds leaving)
+  have repaired: assignment (pivot_and_update t v j) (basic (violated_row v)) = target v
+    using different old_bound
+    by (rule pivot_and_update_target)
+  have nonzero: coefficient (definition (violated_row v)) j ≠ 0
+    using keys choice
+    by (rule entering_nonzero)
+  show ?thesis
+    using nonzero rows repaired
+    by simp
+qed
+
+/// Assignment and recomputation do not change row definitions, so a full
+/// pivot-and-update step preserves strict key order in every row.
+lemma pivot_and_update_sorted:
+    fixes α : {field}
+      and t : tableau α
+  assumes leaving: violated_row v ∈ to_list (rows t)
+      and ordered: ∀r. r ∈ to_list (rows t) ⇒
+        sorted (<) (List.map fst (definition r))
+    shows ∀r. r ∈ to_list (rows (pivot_and_update t v j)) ⇒
+      sorted (<) (List.map fst (definition r))
+proof -
+  obtain b p where row: violated_row v = Row b p
+    by (cases violated_row v) auto
+  have selected: sorted (<) (List.map fst p)
+    using ordered[of (violated_row v)] leaving row
+    by simp
+  have all_rows: ∀r. r ∈ List.map (repivot b j (solve_for b j p)) (to_list (rows t)) ⇒
+      sorted (<) (List.map fst (definition r))
+    using selected ordered
+    by (rule repivot_sorted)
+  show ?thesis
+    using all_rows row
+    by (cases t) (auto simp: pivot_and_update.def assign.def recompute.def)
+qed
+
+/// A selected entering variable has a nonzero total coefficient whenever
+/// every stored row has strictly ordered keys. The source violation and
+/// entering index are the actual choices made by the search.
+lemma selected_pivot_nonzero:
+    fixes α : {field, decidable_order}
+      and t : tableau α
+  assumes violation: first_violation t = Just v
+      and choice: entering t (rise v) (definition (violated_row v)) = Just j
+      and ordered: ∀r. r ∈ to_list (rows t) ⇒
+        sorted (<) (List.map fst (definition r))
+    shows coefficient (definition (violated_row v)) j ≠ 0
+proof -
+  have leaving: violated_row v ∈ to_list (rows t)
+    using violation
+    by (auto dest: first_violation_row)
+  have sorted (<) (List.map fst (definition (violated_row v)))
+    by (iprover only: leaving ordered)
+  then have unique: distinct (List.map fst (definition (violated_row v)))
+    by (rule sorted_distinct)
+  show ?thesis
+    using unique choice
+    by (rule entering_nonzero)
+qed
+
+/// A nonbasic variable other than the leaving variable keeps its old value
+/// through pivoting, assignment, and recomputation.
+lemma pivot_and_update_nonbasic:
+    fixes α : {field}
+      and t : tableau α
+  assumes other: i ≠ basic (violated_row v)
+      and nonbasic: ∀r. r ∈ to_list (rows (pivot_and_update t v j)) ⇒ basic r ≠ i
+    shows assignment (pivot_and_update t v j) i = assignment t i
+proof -
+  let ?r = violated_row v
+  let ?pivoted = pivot t (basic ?r) j (definition ?r)
+  let ?updated = assign ?pivoted (basic ?r) (target v)
+  have rows: rows ?updated = rows (pivot_and_update t v j)
+    by (simp add: pivot_and_update.def assign.def recompute.def)
+  have current: ∀r. r ∈ to_list (rows ?updated) ⇒ basic r ≠ i
+    using nonbasic
+    by (simp only: rows)
+  have unchanged: assignment (recompute ?updated) i = assignment ?updated i
+    using current
+    by (rule assignment_recompute_nonbasic)
+  have assigned: assignment ?updated i = assignment ?pivoted i
+    using other
+    by (auto intro: assignment_assign_other)
+  have pivoted: assignment ?pivoted i = assignment t i
+    by (cases t) (simp add: assignment.def)
+  show ?thesis
+    using unchanged assigned pivoted
+    by (simp add: pivot_and_update.def)
+qed
+
+/// A full exchange preserves the bounds of nonbasic variables if the
+/// leaving variable's new target satisfies both of its bounds. Other
+/// nonbasic variables retain their actual old values.
+proposition pivot_and_update_within_bounds:
+    fixes α : {field, decidable_order}
+      and t : tableau α
+  assumes before: within_bounds t (List.map basic (to_list (rows t)))
+      and different: basic (violated_row v) ≠ j
+      and bounds: basic (violated_row v) < Array.length (values t)
+      and target: between (lower_bound t (basic (violated_row v))) (target v)
+        (upper_bound t (basic (violated_row v)))
+    shows within_bounds (pivot_and_update t v j)
+      (List.map basic (to_list (rows (pivot_and_update t v j))))
+proof -
+  obtain b p where row: violated_row v = Row b p
+    by (cases violated_row v) auto
+  let ?new = pivot_and_update t v j
+  let ?rs = to_list (rows t)
+  let ?q = solve_for b j p
+  have actual_rows: to_list (rows ?new) = List.map (repivot b j ?q) ?rs
+    using row
+    by (cases t) (simp add: pivot_and_update.def assign.def recompute.def)
+  have arrays: lower ?new = lower t ∧ upper ?new = upper t
+    by (cases t) (simp add: pivot_and_update.def assign.def recompute.def)
+  have repaired: assignment ?new b = target v
+    using pivot_and_update_target[OF different bounds] row
+    by simp
+  have bounded: between (lower_bound ?new i) (assignment ?new i) (upper_bound ?new i)
+    if outside: i ∉ List.map basic (to_list (rows ?new)) for i
+  proof -
+    have current: ∀r. r ∈ to_list (rows ?new) ⇒ basic r ≠ i
+      using outside
+      by (auto simp: list.member_map)
+    show ?thesis
+    proof (cases i = b)
+      case True
+      show ?thesis
+        using target arrays repaired True row
+        by (simp add: lower_bound.def upper_bound.def)
+    next
+      case False
+      have after: ∀r. r ∈ List.map (repivot b j ?q) ?rs ⇒ basic r ≠ i
+        using current
+        by (simp only: actual_rows)
+      have old: ∀r. r ∈ ?rs ⇒ basic r ≠ i
+        using False after
+        by (rule nonbasic_repivot)
+      have old_outside: i ∉ List.map basic ?rs
+        using old
+        by (auto simp: list.member_map)
+      have other: i ≠ basic (violated_row v)
+        using False row
+        by simp
+      have same: assignment ?new i = assignment t i
+        using other current
+        by (rule pivot_and_update_nonbasic)
+      have between (lower_bound t i) (assignment t i) (upper_bound t i)
+        using before old_outside
+        by (auto simp: within_bounds.def lower_bound.def upper_bound.def)
+      then show ?thesis
+        using arrays same
+        by (simp add: lower_bound.def upper_bound.def)
+    qed
+  qed
+  show ?thesis
+    using bounded
+    by (auto simp: within_bounds.def lower_bound.def upper_bound.def)
+qed
+
+/// An actual selected transition preserves nonbasic bounds when rows are
+/// independent and in range and the selected variable's two bounds are compatible.
+proposition selected_pivot_within_bounds:
+    fixes α : {field, decidable_order}
+      and t : tableau α
+  assumes violation: first_violation t = Just v
+      and choice: entering t (rise v) (definition (violated_row v)) = Just j
+      and before: within_bounds t (List.map basic (to_list (rows t)))
+      and bounds: ∀r. r ∈ to_list (rows t) ⇒ basic r < Array.length (values t)
+      and independent: ∀r s i a. r ∈ to_list (rows t) ⇒
+        s ∈ to_list (rows t) ⇒ (i, a) ∈ definition r ⇒ basic s ≠ i
+      and compatible: ∀l u. lower_bound t (basic (violated_row v)) = Just l ⇒
+        upper_bound t (basic (violated_row v)) = Just u ⇒ l ≤ u
+    shows within_bounds (pivot_and_update t v j)
+      (List.map basic (to_list (rows (pivot_and_update t v j))))
+proof -
+  have leaving: violated_row v ∈ to_list (rows t)
+      and selected: row_violation t (violated_row v) = Just v
+    using violation
+    by (auto dest: first_violation_row)
+  obtain a where occurrence: (j, a) ∈ definition (violated_row v)
+    using choice
+    by (auto dest: entering_source)
+  have different: basic (violated_row v) ≠ j
+    using independent[of (violated_row v) (violated_row v) j a] leaving occurrence
+    by simp
+  have in_range: basic (violated_row v) < Array.length (values t)
+    by (iprover only: bounds leaving)
+  have target: between (lower_bound t (basic (violated_row v))) (target v)
+      (upper_bound t (basic (violated_row v)))
+    using selected compatible
+    by (rule row_violation_target_between)
+  show ?thesis
+    using before different in_range target
+    by (rule pivot_and_update_within_bounds)
+qed
+
+/// An empty basic-violation search and the nonbasic-bound invariant imply
+/// every optional bound holds, even when the bound arrays differ in length.
+proposition no_violation_bounds_all:
+    fixes α : {zero, decidable_order}
+      and t : tableau α
+  assumes none: first_violation t = Nothing
+      and nonbasic: within_bounds t (List.map basic (to_list (rows t)))
+    shows ∀i. between (lower_bound t i) (assignment t i) (upper_bound t i)
+proof -
+  have rows: ∀r. r ∈ to_list (rows t) ⇒ row_violation t r = Nothing
+    using none
+    by (simp only: first_violation_none)
+  have bounded: between (lower_bound t i) (assignment t i) (upper_bound t i) for i
+  proof (cases i ∈ List.map basic (to_list (rows t)))
+    case True
+    obtain r where member: r ∈ to_list (rows t)
+               and basic: i = basic r
+      using True
+      by (auto simp: list.member_map)
+    have row_violation t r = Nothing
+      by (iprover only: rows member)
+    then show ?thesis
+      using basic
+      by (simp only: row_violation_none_between)
+  next
+    case False
+    show ?thesis
+      using nonbasic False
+      by (auto simp: within_bounds.def lower_bound.def upper_bound.def)
+  qed
+  show ?thesis
+    by (iprover only: bounded)
+qed
+
+/// An actual selected exchange preserves the allocated independent basis
+/// and strict key ordering in every sparse row.
+proposition selected_pivot_valid_basis:
+    fixes α : {field, decidable_order}
+      and t : tableau α
+  assumes violation: first_violation t = Just v
+      and choice: entering t (rise v) (definition (violated_row v)) = Just j
+      and basis: valid_basis t
+    shows valid_basis (pivot_and_update t v j)
+proof -
+  have unique: distinct (List.map basic (to_list (rows t)))
+      and basics: ∀r. r ∈ to_list (rows t) ⇒ basic r < Array.length (values t)
+      and terms: ∀r i a. r ∈ to_list (rows t) ⇒
+        (i, a) ∈ definition r ⇒ i < Array.length (values t)
+      and independent: ∀r s i a. r ∈ to_list (rows t) ⇒
+        s ∈ to_list (rows t) ⇒ (i, a) ∈ definition r ⇒ basic s ≠ i
+      and ordered: ∀r. r ∈ to_list (rows t) ⇒ sorted (<) (List.map fst (definition r))
+    using basis
+    by (auto simp only: valid_basis.def)
+  have leaving: violated_row v ∈ to_list (rows t)
+    using violation
+    by (auto dest: first_violation_row)
+  obtain a where occurrence: (j, a) ∈ definition (violated_row v)
+    using choice
+    by (auto dest: entering_source)
+  obtain b p where row: violated_row v = Row b p
+    by (cases violated_row v) auto
+  let ?rs = to_list (rows t)
+  let ?new = pivot_and_update t v j
+  let ?q = solve_for b j p
+  have member: Row b p ∈ ?rs
+    using leaving row
+    by simp
+  have basic_bound: b < Array.length (values t)
+    using basics[of (violated_row v)] leaving row
+    by simp
+  have entering: j < Array.length (values t)
+    using terms[of (violated_row v) j a] leaving occurrence
+    by simp
+  have fresh: ∀r. r ∈ ?rs ⇒ basic r ≠ j
+    using independent[of (violated_row v)] leaving occurrence
+    by auto
+  have actual_rows: to_list (rows ?new) = List.map (repivot b j ?q) ?rs
+    using row
+    by (cases t) (simp add: pivot_and_update.def assign.def recompute.def)
+  have capacity: Array.length (values ?new) = Array.length (values t)
+    by (rule length_values_pivot_and_update)
+  have new_unique: distinct (List.map basic (to_list (rows ?new)))
+    using unique fresh
+    by (simp only: actual_rows; rule repivot_distinct)
+  have new_basics: ∀r. r ∈ to_list (rows ?new) ⇒ basic r < Array.length (values ?new)
+    using basics entering
+    by (simp only: actual_rows capacity; rule repivot_below)
+  have new_terms: ∀r i a. r ∈ to_list (rows ?new) ⇒
+      (i, a) ∈ definition r ⇒ i < Array.length (values ?new)
+    using member basic_bound terms
+    by (simp only: actual_rows capacity; rule repivot_terms_below)
+  have new_independent: ∀r s i a. r ∈ to_list (rows ?new) ⇒
+      s ∈ to_list (rows ?new) ⇒ (i, a) ∈ definition r ⇒ basic s ≠ i
+    using member fresh independent
+    by (simp only: actual_rows; rule repivot_independent)
+  have selected_order: sorted (<) (List.map fst p)
+    using ordered[of (violated_row v)] leaving row
+    by simp
+  have new_ordered: ∀r. r ∈ to_list (rows ?new) ⇒ sorted (<) (List.map fst (definition r))
+    using selected_order ordered
+    by (simp only: actual_rows; rule repivot_sorted)
+  show ?thesis
+    using new_unique new_basics new_terms new_independent new_ordered
+    by (simp only: valid_basis.def)
+qed
+
+/// After the actual exchange, assignment and recomputation, the new
+/// assignment satisfies every old row equation as well as the new ones.
+proposition pivot_and_update_old_rows:
+    fixes α : {field}
+      and t : tableau α
+  assumes leaving: violated_row v ∈ to_list (rows t)
+      and unique: distinct (List.map basic (to_list (rows t)))
+      and bounds: ∀r. r ∈ to_list (rows t) ⇒ basic r < Array.length (values t)
+      and independent: ∀r s i a. r ∈ to_list (rows t) ⇒
+        s ∈ to_list (rows t) ⇒ (i, a) ∈ definition r ⇒ basic s ≠ i
+      and fresh: ∀r. r ∈ to_list (rows t) ⇒ basic r ≠ j
+      and entering: j < Array.length (values t)
+      and nonzero: coefficient (definition (violated_row v)) j ≠ 0
+    shows ∀r. r ∈ to_list (rows t) ⇒
+      assignment (pivot_and_update t v j) (basic r) =
+        evaluate_parts (definition r) (assignment (pivot_and_update t v j))
+proof -
+  obtain b p where row: violated_row v = Row b p
+    by (cases violated_row v) auto
+  let ?new = pivot_and_update t v j
+  let ?x = assignment ?new
+  let ?rs = to_list (rows t)
+  let ?mapped = List.map (repivot b j (solve_for b j p)) ?rs
+  have member: Row b p ∈ ?rs
+    using leaving row
+    by simp
+  have pivot: coefficient p j ≠ 0
+    using nonzero row
+    by simp
+  have actual_rows: to_list (rows ?new) = ?mapped
+    using row
+    by (cases t) (simp add: pivot_and_update.def assign.def recompute.def)
+  have complete: rows_hold ?new
+    using leaving unique bounds independent fresh entering
+    by (rule pivot_and_update_rows_hold)
+  have current: ∀r. r ∈ ?mapped ⇒ ?x (basic r) = evaluate_parts (definition r) ?x
+    using complete
+    by (simp add: rows_hold_members actual_rows)
+  have equivalent:
+      (∀r. r ∈ ?rs ⇒ ?x (basic r) = evaluate_parts (definition r) ?x) ⇔
+      (∀r. r ∈ ?mapped ⇒ ?x (basic r) = evaluate_parts (definition r) ?x)
+    using unique member pivot
+    by (rule repivot_rows_equivalent)
+  show ?thesis
+    using current equivalent
+    by simp
+qed
+
+/// Repair the bounds of the basic variables, examining at most `fuel`
+/// tableaux.
+fun simplex : (field α, decidable_order α) ⇒ ℕ → tableau α → outcome α where
+  simplex Zero t = Exhausted |
+  simplex (Suc fuel) t =
+    (case first_violation t of
+       Nothing ⇒ Feasible t
+     | Just v ⇒
+         (case entering t (rise v) (definition (violated_row v)) of
+            Nothing ⇒ Conflict v
+          | Just j ⇒ simplex fuel (pivot_and_update t v j)))
+
+/// A raw feasible result is returned only at a tableau with no basic
+/// violation, independently of the caller's initial invariants.
+lemma simplex_feasible_no_violation:
+    fixes α : {field, decidable_order}
+  assumes result: simplex fuel t = Feasible u
+    shows first_violation u = Nothing
+using result
+by (induct fuel t rule: simplex.induct) (auto simp del: suitable.simps)
+
+/// Every feasible tableau returned by raw simplex retains strict key order
+/// in each row. This concerns the search itself, before any result checker.
+proposition simplex_feasible_sorted:
+    fixes α : {field, decidable_order}
+      and t : tableau α
+  assumes ordered: ∀r. r ∈ to_list (rows t) ⇒
+        sorted (<) (List.map fst (definition r))
+      and result: simplex fuel t = Feasible u
+    shows ∀r. r ∈ to_list (rows u) ⇒ sorted (<) (List.map fst (definition r))
+using assms
+proof (induct fuel arbitrary: t)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc remaining current)
+  show ?case
+  proof (cases first_violation current)
+    case Nothing
+    then show ?thesis
+      using Suc.prems
+      by simp
+  next
+    case (Just v)
+    have violation: first_violation current = Just v
+      using Just
+      by assumption
+    have leaving: violated_row v ∈ to_list (rows current)
+      using violation
+      by (auto dest: first_violation_row)
+    have next_ordered: ∀r. r ∈ to_list (rows (pivot_and_update current v j)) ⇒
+        sorted (<) (List.map fst (definition r)) for j
+      using leaving Suc.prems(1)
+      by (rule pivot_and_update_sorted)
+    show ?thesis
+    proof (cases entering current (rise v) (definition (violated_row v)))
+      case Nothing
+      then show ?thesis
+        using Suc.prems violation
+        by simp
+    next
+      case (Just j)
+      have result: simplex remaining (pivot_and_update current v j) = Feasible u
+        using Suc.prems(2) violation Just
+        by simp
+      show ?thesis
+        by (iprover only: Suc.IH next_ordered result Suc.prems(3))
+    qed
+  qed
+qed
+
+/// Pivot, assignment and recomputation preserve the represented row system
+/// at every assignment; values are not substituted into this equivalence.
+lemma pivot_and_update_equivalent_rows:
+    fixes α : {field}
+      and x : ℕ → delta α
+      and t : tableau α
+  assumes unique: distinct (List.map basic (to_list (rows t)))
+      and leaving: violated_row v ∈ to_list (rows t)
+      and nonzero: coefficient (definition (violated_row v)) j ≠ 0
+    shows (∀r. r ∈ to_list (rows t) ⇒ x (basic r) = evaluate_parts (definition r) x) ⇔
+      (∀r. r ∈ to_list (rows (pivot_and_update t v j)) ⇒
+        x (basic r) = evaluate_parts (definition r) x)
+proof -
+  obtain b p where row: violated_row v = Row b p
+    by (cases violated_row v) auto
+  have member: Row b p ∈ to_list (rows t)
+    using leaving row
+    by simp
+  have pivot: coefficient p j ≠ 0
+    using nonzero row
+    by simp
+  have actual_rows: to_list (rows (pivot_and_update t v j)) =
+      List.map (repivot b j (solve_for b j p)) (to_list (rows t))
+    using row
+    by (cases t) (simp add: pivot_and_update.def assign.def recompute.def)
+  show ?thesis
+    using repivot_rows_equivalent[OF unique member pivot]
+    by (simp only: actual_rows)
+qed
+
+/// Actual pivot choices preserve the pointwise row system under the
+/// maintained structural basis invariant.
+lemma selected_pivot_equivalent_rows:
+    fixes α : {field, decidable_order}
+      and x : ℕ → delta α
+  assumes violation: first_violation t = Just v
+      and choice: entering t (rise v) (definition (violated_row v)) = Just j
+      and basis: valid_basis t
+    shows (∀r. r ∈ to_list (rows t) ⇒ x (basic r) = evaluate_parts (definition r) x) ⇔
+      (∀r. r ∈ to_list (rows (pivot_and_update t v j)) ⇒
+        x (basic r) = evaluate_parts (definition r) x)
+proof -
+  have unique: distinct (List.map basic (to_list (rows t)))
+      and ordered: ∀r. r ∈ to_list (rows t) ⇒ sorted (<) (List.map fst (definition r))
+    using basis
+    by (auto simp only: valid_basis.def)
+  have member: violated_row v ∈ to_list (rows t)
+    using violation
+    by (auto dest: first_violation_row)
+  have nonzero: coefficient (definition (violated_row v)) j ≠ 0
+    using violation choice ordered
+    by (rule selected_pivot_nonzero)
+  show ?thesis
+    using unique member nonzero
+    by (rule pivot_and_update_equivalent_rows)
+qed
+
+/// Recomputing after an actual selected exchange restores the row equations
+/// from the maintained basis invariant alone.
+lemma selected_pivot_rows_hold:
+    fixes α : {field, decidable_order}
+  assumes violation: first_violation t = Just v
+      and choice: entering t (rise v) (definition (violated_row v)) = Just j
+      and basis: valid_basis t
+    shows rows_hold (pivot_and_update t v j)
+proof -
+  have member: violated_row v ∈ to_list (rows t)
+    using violation
+    by (auto dest: first_violation_row)
+  have ordered: sorted (<) (List.map fst (definition (violated_row v)))
+    using basis member
+    by (auto simp only: valid_basis.def)
+  then have keys: distinct (List.map fst (definition (violated_row v)))
+    by (rule sorted_distinct)
+  show ?thesis
+    using selected_pivot_rows[OF violation choice] basis keys
+    by (auto simp only: valid_basis.def)
+qed
+
+/// Every raw feasible result retains the allocated independent basis and
+/// ordered sparse rows of its starting tableau.
+theorem simplex_feasible_valid_basis:
+    fixes α : {field, decidable_order}
+  assumes basis: valid_basis t
+      and result: simplex fuel t = Feasible u
+    shows valid_basis u
+using assms
+by (induct fuel t rule: simplex.induct)
+  (auto simp del: suitable.simps intro: selected_pivot_valid_basis)
+
+/// Raw simplex preserves satisfaction of its current row equations, given
+/// the actual structural invariant and an initially satisfying assignment.
+theorem simplex_feasible_rows_hold:
+    fixes α : {field, decidable_order}
+  assumes basis: valid_basis t
+      and rows: rows_hold t
+      and result: simplex fuel t = Feasible u
+    shows rows_hold u
+using assms
+by (induct fuel t rule: simplex.induct)
+  (auto simp del: suitable.simps intro: selected_pivot_valid_basis selected_pivot_rows_hold)
+
+/// Every raw feasible result represents exactly the original row system:
+/// repeated pivot substitutions preserve it at every perturbed assignment.
+theorem simplex_feasible_equivalent_rows:
+    fixes α : {field, decidable_order}
+      and x : ℕ → delta α
+  assumes basis: valid_basis t
+      and result: simplex fuel t = Feasible u
+    shows (∀r. r ∈ to_list (rows t) ⇒ x (basic r) = evaluate_parts (definition r) x) ⇔
+      (∀r. r ∈ to_list (rows u) ⇒ x (basic r) = evaluate_parts (definition r) x)
+proof -
+  let ?holds = λrs. ∀r. r ∈ rs ⇒ x (basic r) = evaluate_parts (definition r) x
+  have equivalent: ?holds (to_list (rows t)) ⇔ ?holds (to_list (rows u))
+    using assms
+  proof (induct fuel arbitrary: t)
+    case Zero
+    then show ?case
+      by simp
+  next
+    case (Suc remaining current)
+    show ?case
+    proof (cases first_violation current)
+      case Nothing
+      then have current = u
+        using Suc.prems(2)
+        by simp
+      then show ?thesis
+        by simp
+    next
+      case (Just v)
+      have violation: first_violation current = Just v
+        using Just
+        by assumption
+      show ?thesis
+      proof (cases entering current (rise v) (definition (violated_row v)))
+        case Nothing
+        then show ?thesis
+          using Suc.prems(2) violation
+          by simp
+      next
+        case (Just j)
+        have choice: entering current (rise v) (definition (violated_row v)) = Just j
+          using Just
+          by assumption
+        have next_basis: valid_basis (pivot_and_update current v j)
+          using violation choice Suc.prems(1)
+          by (rule selected_pivot_valid_basis)
+        have returned: simplex remaining (pivot_and_update current v j) = Feasible u
+          using Suc.prems(2) violation choice
+          by simp
+        have step: ?holds (to_list (rows current)) ⇔
+            ?holds (to_list (rows (pivot_and_update current v j)))
+          using violation choice Suc.prems(1)
+          by (rule selected_pivot_equivalent_rows)
+        have tail: ?holds (to_list (rows (pivot_and_update current v j))) ⇔ ?holds (to_list (rows u))
+          by (iprover only: Suc.IH next_basis returned)
+        show ?thesis
+          by (iprover only: step tail)
+      qed
+    qed
+  qed
+  show ?thesis
+    using equivalent
+    by assumption
+qed
+
+/// A selected exchange changes rows and values, never the optional bound maps.
+lemma lower_bound_pivot_and_update [simp]:
+  fixes α : {field}
+  shows lower_bound (pivot_and_update t v j) i = lower_bound t i
+by (cases t) (simp add: lower_bound.def pivot_and_update.def assign.def recompute.def)
+
+/// Upper bounds retain their actual optional lookup through exchange and recomputation.
+lemma upper_bound_pivot_and_update [simp]:
+  fixes α : {field}
+  shows upper_bound (pivot_and_update t v j) i = upper_bound t i
+by (cases t) (simp add: upper_bound.def pivot_and_update.def assign.def recompute.def)
+
+/// The full basis invariant supplies the range and independence premises
+/// of the canonical nonbasic-bound preservation theorem.
+lemma selected_pivot_nonbasic_bounds:
+    fixes α : {field, decidable_order}
+  assumes violation: first_violation t = Just v
+      and choice: entering t (rise v) (definition (violated_row v)) = Just j
+      and basis: valid_basis t
+      and nonbasic: within_bounds t (List.map basic (to_list (rows t)))
+      and compatible: ∀i l u. lower_bound t i = Just l ⇒ upper_bound t i = Just u ⇒ l ≤ u
+    shows within_bounds (pivot_and_update t v j)
+      (List.map basic (to_list (rows (pivot_and_update t v j))))
+using selected_pivot_within_bounds[OF violation choice nonbasic] basis compatible
+by (auto simp only: valid_basis.def)
+
+/// Every feasible result retains all nonbasic bounds when each original
+/// optional lower-upper pair is compatible.
+theorem simplex_feasible_within_bounds:
+    fixes α : {field, decidable_order}
+  assumes basis: valid_basis t
+      and nonbasic: within_bounds t (List.map basic (to_list (rows t)))
+      and compatible: ∀i l u. lower_bound t i = Just l ⇒ upper_bound t i = Just u ⇒ l ≤ u
+      and result: simplex fuel t = Feasible u
+    shows within_bounds u (List.map basic (to_list (rows u)))
+using assms
+by (induct fuel t rule: simplex.induct)
+  (auto simp del: suitable.simps
+    intro: selected_pivot_valid_basis selected_pivot_nonbasic_bounds)
+
+/// A raw feasible result preserves each lower-bound lookup, including
+/// missing slots, through every actual exchange.
+lemma simplex_feasible_lower_bound:
+    fixes α : {field, decidable_order}
+  assumes result: simplex fuel t = Feasible u
+    shows lower_bound u i = lower_bound t i
+using result
+by (induct fuel t rule: simplex.induct) (auto simp del: suitable.simps)
+
+/// A raw feasible result likewise preserves every upper-bound lookup.
+lemma simplex_feasible_upper_bound:
+    fixes α : {field, decidable_order}
+  assumes result: simplex fuel t = Feasible u
+    shows upper_bound u i = upper_bound t i
+using result
+by (induct fuel t rule: simplex.induct) (auto simp del: suitable.simps)
+
+/// The assignment of a raw feasible result satisfies every optional bound,
+/// before a model checker is consulted.
+theorem simplex_feasible_bounds:
+    fixes α : {field, decidable_order}
+  assumes basis: valid_basis t
+      and nonbasic: within_bounds t (List.map basic (to_list (rows t)))
+      and compatible: ∀i l u. lower_bound t i = Just l ⇒ upper_bound t i = Just u ⇒ l ≤ u
+      and result: simplex fuel t = Feasible u
+    shows ∀i. between (lower_bound u i) (assignment u i) (upper_bound u i)
+proof -
+  have bounded: within_bounds u (List.map basic (to_list (rows u)))
+    using assms
+    by (rule simplex_feasible_within_bounds)
+  have none: first_violation u = Nothing
+    using result
+    by (rule simplex_feasible_no_violation)
+  show ?thesis
+    using none bounded
+    by (rule no_violation_bounds_all)
+qed
+
+/// Every raw conflict comes from an actual visited tableau satisfying any
+/// invariant maintained by the selected pivot operation.
+theorem simplex_conflict_invariant:
+    fixes α : {field, decidable_order}
+      and P : tableau α → prop
+  assumes initial: P t
+      and preserve: ∀s v j. P s ⇒ first_violation s = Just v ⇒
+        entering s (rise v) (definition (violated_row v)) = Just j ⇒ P (pivot_and_update s v j)
+      and result: simplex fuel t = Conflict v
+    shows ∃s. P s ∧ first_violation s = Just v ∧
+      entering s (rise v) (definition (violated_row v)) = Nothing
+using assms
+by (induct fuel t rule: simplex.induct)
+  (auto simp del: suitable.simps intro: preserve)
+
+/// A raw conflict is reported at an actual visited tableau with exactly the
+/// input optional bound maps, independently of structural basis assumptions.
+theorem simplex_conflict_bounds:
+    fixes α : {field, decidable_order}
+  assumes result: simplex fuel t = Conflict v
+    shows ∃s. (∀i. lower_bound s i = lower_bound t i ∧ upper_bound s i = upper_bound t i) ∧
+      first_violation s = Just v ∧
+      entering s (rise v) (definition (violated_row v)) = Nothing
+proof -
+  let ?P = λs. ∀i. lower_bound s i = lower_bound t i ∧ upper_bound s i = upper_bound t i
+  have initial: ?P t
+    by simp
+  have preserve: ∀s w j. ?P s ⇒ first_violation s = Just w ⇒
+      entering s (rise w) (definition (violated_row w)) = Just j ⇒ ?P (pivot_and_update s w j)
+    by (simp only: lower_bound_pivot_and_update upper_bound_pivot_and_update)
+  show ?thesis
+    using initial preserve result
+    by (rule simplex_conflict_invariant)
+qed
+
+/// The actual entering scan fails exactly when every listed coefficient
+/// is blocked; no row entry is skipped by that finite search.
+lemma entering_none:
+  fixes α : {field, decidable_order}
+  shows entering t increasing p = Nothing ⇔
+    (∀i a. (i, a) ∈ p ⇒ suitable t increasing (i, a) = False)
+by (induct t increasing p rule: entering.induct) (auto simp del: suitable.simps)
+
+/// The conflict form denotes zero at every model of the input row system.
+/// This follows through the actual selected pivots, without assuming that
+/// the assignment satisfies any constraint bound.
+theorem simplex_conflict_form_zero:
+    fixes α : {field, decidable_order}
+      and x : ℕ → delta α
+  assumes basis: valid_basis t
+      and candidate: ∀r. r ∈ to_list (rows t) ⇒
+        x (basic r) = evaluate_parts (definition r) x
+      and result: simplex fuel t = Conflict v
+    shows evaluate_parts (conflict_form v) x = 0
+proof -
+  let ?system = λs. ∀r. r ∈ to_list (rows s) ⇒ x (basic r) = evaluate_parts (definition r) x
+  let ?P = λs. valid_basis s ∧ ?system s
+  have initial: ?P t
+    using basis candidate
+    by auto
+  have preserve: ?P (pivot_and_update s w j)
+    if invariant: ?P s and violation: first_violation s = Just w
+      and choice: entering s (rise w) (definition (violated_row w)) = Just j for s w j
+  proof -
+    have basis: valid_basis s
+        and candidate: ?system s
+      using invariant
+      by auto
+    have next_basis: valid_basis (pivot_and_update s w j)
+      using violation choice basis
+      by (rule selected_pivot_valid_basis)
+    have equivalent: ?system s ⇔ ?system (pivot_and_update s w j)
+      using violation choice basis
+      by (rule selected_pivot_equivalent_rows)
+    show ?thesis
+      using next_basis equivalent candidate
+      by auto
+  qed
+  have maintained: ∀s w j. ?P s ⇒ first_violation s = Just w ⇒
+      entering s (rise w) (definition (violated_row w)) = Just j ⇒ ?P (pivot_and_update s w j)
+    by (iprover only: preserve)
+  have terminal: ∃s. ?P s ∧ first_violation s = Just v ∧
+      entering s (rise v) (definition (violated_row v)) = Nothing
+    using initial maintained result
+    by (rule simplex_conflict_invariant)
+  obtain s where invariant: ?P s
+      and violation: first_violation s = Just v
+    using terminal
+    by auto
+  have member: violated_row v ∈ to_list (rows s)
+    using violation
+    by (auto dest: first_violation_row)
+  have row: x (basic (violated_row v)) = evaluate_parts (definition (violated_row v)) x
+    using invariant member
+    by auto
+  show ?thesis
+    using row
+    by (rule evaluate_parts_conflict_form)
+qed
+
+/// A raw conflict retains a valid basis and arises at an actual violation
+/// whose entire stored row has no suitable entering coefficient.
+theorem simplex_conflict_valid_basis:
+    fixes α : {field, decidable_order}
+  assumes basis: valid_basis t
+      and result: simplex fuel t = Conflict v
+    shows ∃s. valid_basis s ∧ first_violation s = Just v ∧
+      (∀i a. (i, a) ∈ definition (violated_row v) ⇒
+        suitable s (rise v) (i, a) = False)
+proof -
+  have preserve: ∀s v j. valid_basis s ⇒ first_violation s = Just v ⇒
+      entering s (rise v) (definition (violated_row v)) = Just j ⇒ valid_basis (pivot_and_update s v j)
+    by (iprover only: selected_pivot_valid_basis)
+  have ∃s. valid_basis s ∧ first_violation s = Just v ∧
+      entering s (rise v) (definition (violated_row v)) = Nothing
+    using basis preserve result
+    by (rule simplex_conflict_invariant)
+  then show ?thesis
+    by (simp only: entering_none)
+qed
+
+/// A blocked upper-directed row coefficient is nonpositive when its
+/// variable has no lower bound, and zero when it has neither bound.
+lemma blocked_upper_only_coefficient:
+    fixes α : {field, decidable_order}
+  assumes lower: lower_bound t i = Nothing
+      and blocked: suitable t False (i, a) = False
+    shows a ≤ 0 ∧ (upper_bound t i = Nothing ⇒ a = 0)
+using assms
+by (auto simp: can_fall.def can_rise.def not_less_iff intro: le_antisym)
+
+/// If an actual variable cannot rise, every value satisfying its optional
+/// upper bound lies below its current assignment.
+lemma cannot_rise_bounds:
+    fixes α : {zero, decidable_order}
+  assumes blocked: can_rise t i = False
+      and bounded: between (lower_bound t i) y (upper_bound t i)
+    shows y ≤ assignment t i
+using assms
+by (cases upper_bound t i)
+  (auto simp add: can_rise.def between.def not_less_iff del: decidable_order_delta.simps intro: le_trans)
+
+/// In an upper-bound-only blocked row, its current value is no larger
+/// than its value at the upper bounds. A coefficient without an upper bound
+/// is necessarily zero and contributes nothing to either side.
+lemma blocked_upper_row_bound:
+    fixes α : {linear_ordered_field, decidable_order}
+  assumes lower: ∀i. lower_bound t i = Nothing
+      and stopped: entering t False p = Nothing
+    shows evaluate_parts p (assignment t) ≤
+      evaluate_parts p (λi. default 0 (upper_bound t i))
+proof -
+  have contribution: scale_delta a (assignment t i) ≤
+      scale_delta a (default 0 (upper_bound t i))
+    if member: (i, a) ∈ p for i a
+  proof -
+    have blocked: suitable t False (i, a) = False
+      using stopped member
+      by (simp only: entering_none; auto)
+    have nonpositive: a ≤ 0
+      using blocked_upper_only_coefficient[where t = t and i = i and a = a]
+        lower blocked
+      by auto
+    show ?thesis
+    proof (cases a = 0)
+      case True
+      then show ?thesis
+        by (simp only: True scale_delta_zero; rule le_refl)
+    next
+      case False
+      have negative: a < 0
+        using nonpositive False
+        by (auto simp: less.def intro: le_antisym)
+      have negative_test: (a <? 0) = True
+        using negative
+        by (simp only: compare_less_true)
+      have movement: can_rise t i = False
+        using blocked negative_test
+        by auto
+      have bounded: between (lower_bound t i) (default 0 (upper_bound t i)) (upper_bound t i)
+        using lower
+        by (cases upper_bound t i)
+          (auto simp add: between.def del: decidable_order_delta.simps)
+      have bound: default 0 (upper_bound t i) ≤ assignment t i
+        using movement bounded
+        by (rule cannot_rise_bounds)
+      show ?thesis
+        using nonpositive bound
+        by (rule scale_delta_nonpositive_antitone; auto)
+    qed
+  qed
+  show ?thesis
+    using contribution
+    by (rule evaluate_parts_mono; auto)
+qed
+
+/// If an actual variable cannot fall, every value satisfying its optional
+/// lower bound lies above its current assignment.
+lemma cannot_fall_bounds:
+    fixes α : {zero, decidable_order}
+  assumes blocked: can_fall t i = False
+      and bounded: between (lower_bound t i) y (upper_bound t i)
+    shows assignment t i ≤ y
+using assms
+by (cases lower_bound t i)
+  (auto simp add: can_fall.def between.def not_less_iff del: decidable_order_delta.simps intro: le_trans)
+
+/// With no rising move for a row coefficient, any value respecting that
+/// variable's bounds contributes no more than the current assignment.
+lemma blocked_rising_contribution:
+    fixes α : {linear_ordered_field, decidable_order}
+  assumes blocked: suitable t True (i, a) = False
+      and bounded: between (lower_bound t i) y (upper_bound t i)
+    shows scale_delta a y ≤ scale_delta a (assignment t i)
+proof (cases a = 0)
+  case True
+  then show ?thesis
+    by (simp only: True scale_delta_zero; rule le_refl)
+next
+  case False
+  have nonzero: a ≠ 0
+    using False
+    by assumption
+  show ?thesis
+  proof (cases 0 < a)
+    case True
+    have positive_test: (0 <? a) = True
+      using True
+      by (simp only: compare_less_true)
+    have movement: can_rise t i = False
+      using blocked positive_test
+      by (auto simp: suitable.simps)
+    have bound: y ≤ assignment t i
+      using movement bounded
+      by (rule cannot_rise_bounds)
+    show ?thesis
+      using True bound
+      by (rule scale_delta_positive_mono; auto)
+  next
+    case False
+    have negative: ¬(0 < a)
+      using False
+      by assumption
+    have nonpositive: a ≤ 0
+      using negative
+      by (simp only: not_less_iff)
+    have sign: a < 0
+      using nonpositive nonzero
+      by (auto simp only: less.def intro: le_antisym)
+    have negative_test: (a <? 0) = True
+      using sign
+      by (simp only: compare_less_true)
+    have movement: can_fall t i = False
+      using blocked negative_test
+      by (auto simp: suitable.simps)
+    have bound: assignment t i ≤ y
+      using movement bounded
+      by (rule cannot_fall_bounds)
+    show ?thesis
+      using nonpositive bound
+      by (rule scale_delta_nonpositive_antitone; auto)
+  qed
+qed
+
+/// With no falling move for a row coefficient, any value respecting that
+/// variable's bounds contributes no less than the current assignment.
+lemma blocked_falling_contribution:
+    fixes α : {linear_ordered_field, decidable_order}
+  assumes blocked: suitable t False (i, a) = False
+      and bounded: between (lower_bound t i) y (upper_bound t i)
+    shows scale_delta a (assignment t i) ≤ scale_delta a y
+proof (cases a = 0)
+  case True
+  then show ?thesis
+    by (simp only: True scale_delta_zero; rule le_refl)
+next
+  case False
+  have nonzero: a ≠ 0
+    using False
+    by assumption
+  show ?thesis
+  proof (cases 0 < a)
+    case True
+    have positive_test: (0 <? a) = True
+      using True
+      by (simp only: compare_less_true)
+    have movement: can_fall t i = False
+      using blocked positive_test
+      by (auto simp: suitable.simps)
+    have bound: assignment t i ≤ y
+      using movement bounded
+      by (rule cannot_fall_bounds)
+    show ?thesis
+      using True bound
+      by (rule scale_delta_positive_mono; auto)
+  next
+    case False
+    have negative: ¬(0 < a)
+      using False
+      by assumption
+    have nonpositive: a ≤ 0
+      using negative
+      by (simp only: not_less_iff)
+    have sign: a < 0
+      using nonpositive nonzero
+      by (auto simp only: less.def intro: le_antisym)
+    have negative_test: (a <? 0) = True
+      using sign
+      by (simp only: compare_less_true)
+    have movement: can_rise t i = False
+      using blocked negative_test
+      by (auto simp: suitable.simps)
+    have bound: y ≤ assignment t i
+      using movement bounded
+      by (rule cannot_rise_bounds)
+    show ?thesis
+      using nonpositive bound
+      by (rule scale_delta_nonpositive_antitone; auto)
+  qed
+qed
+
+/// An actual violated row with no entering coefficient is incompatible
+/// with any assignment satisfying that row and all of the tableau's bounds.
+theorem blocked_row_infeasible:
+    fixes α : {linear_ordered_field, decidable_order}
+      and y : ℕ → delta α
+  assumes violation: row_violation t (violated_row v) = Just v
+      and stopped: entering t (rise v) (definition (violated_row v)) = Nothing
+      and current: assignment t (basic (violated_row v)) =
+        evaluate_parts (definition (violated_row v)) (assignment t)
+      and candidate: y (basic (violated_row v)) = evaluate_parts (definition (violated_row v)) y
+      and bounds: ∀i. between (lower_bound t i) (y i) (upper_bound t i)
+    shows ⊥
+proof (cases rise v)
+  case True
+  have blocked: ∀i a. (i, a) ∈ definition (violated_row v) ⇒ suitable t True (i, a) = False
+    using stopped True
+    by (simp only: entering_none)
+  have contributions: ∀i a. (i, a) ∈ definition (violated_row v) ⇒
+      scale_delta a (y i) ≤ scale_delta a (assignment t i)
+    using blocked bounds
+    by (intro; rule blocked_rising_contribution; auto simp del: suitable.simps decidable_order_delta.simps)
+  have form: evaluate_parts (definition (violated_row v)) y ≤
+      evaluate_parts (definition (violated_row v)) (assignment t)
+    using contributions
+    by (rule evaluate_parts_mono; auto)
+  have capped: y (basic (violated_row v)) ≤ assignment t (basic (violated_row v))
+    using form current candidate
+    by (simp only: current candidate)
+  have lower: target v ≤ y (basic (violated_row v))
+      and violated: assignment t (basic (violated_row v)) < target v
+    using row_violation_correct[OF violation] bounds[of (basic (violated_row v))] True
+    by (auto simp add: between.def del: decidable_order_delta.simps)
+  have target v ≤ assignment t (basic (violated_row v))
+    using lower capped
+    by (rule le_trans)
+  then show ⊥
+    using violated
+    by (auto dest: less_not_le)
+next
+  case False
+  have blocked: ∀i a. (i, a) ∈ definition (violated_row v) ⇒ suitable t False (i, a) = False
+    using stopped False
+    by (simp only: entering_none)
+  have contributions: ∀i a. (i, a) ∈ definition (violated_row v) ⇒
+      scale_delta a (assignment t i) ≤ scale_delta a (y i)
+    using blocked bounds
+    by (intro; rule blocked_falling_contribution; auto simp del: suitable.simps decidable_order_delta.simps)
+  have form: evaluate_parts (definition (violated_row v)) (assignment t) ≤
+      evaluate_parts (definition (violated_row v)) y
+    using contributions
+    by (rule evaluate_parts_mono; auto)
+  have capped: assignment t (basic (violated_row v)) ≤ y (basic (violated_row v))
+    using form current candidate
+    by (simp only: current candidate)
+  have upper: y (basic (violated_row v)) ≤ target v
+      and violated: target v < assignment t (basic (violated_row v))
+    using row_violation_correct[OF violation] bounds[of (basic (violated_row v))] False
+    by (auto simp add: between.def del: decidable_order_delta.simps)
+  have assignment t (basic (violated_row v)) ≤ target v
+    using capped upper
+    by (rule le_trans)
+  then show ⊥
+    using violated
+    by (auto dest: less_not_le)
+qed
+
+/// A raw conflict rules out every assignment satisfying the original row
+/// equations and bounds, independently of a conflict-certificate checker.
+theorem simplex_conflict_infeasible:
+    fixes α : {linear_ordered_field, decidable_order}
+      and y : ℕ → delta α
+  assumes basis: valid_basis t
+      and current: rows_hold t
+      and candidate: ∀r. r ∈ to_list (rows t) ⇒
+        y (basic r) = evaluate_parts (definition r) y
+      and bounds: ∀i. between (lower_bound t i) (y i) (upper_bound t i)
+      and result: simplex fuel t = Conflict v
+    shows ⊥
+proof -
+  let ?system = λs. ∀r. r ∈ to_list (rows s) ⇒ y (basic r) = evaluate_parts (definition r) y
+  let ?bounds = λs. ∀i. between (lower_bound s i) (y i) (upper_bound s i)
+  let ?P = λs. valid_basis s ∧ rows_hold s ∧ ?system s ∧ ?bounds s
+  have initial: ?P t
+    using basis current candidate bounds
+    by auto
+  have preserve: ?P (pivot_and_update s w j)
+    if invariant: ?P s and violation: first_violation s = Just w
+      and choice: entering s (rise w) (definition (violated_row w)) = Just j for s w j
+  proof -
+    have basis: valid_basis s
+        and current: rows_hold s
+        and candidate: ?system s
+        and bounds: ?bounds s
+      using invariant
+      by auto
+    have next_basis: valid_basis (pivot_and_update s w j)
+      using violation choice basis
+      by (rule selected_pivot_valid_basis)
+    have next_current: rows_hold (pivot_and_update s w j)
+      using violation choice basis
+      by (rule selected_pivot_rows_hold)
+    have equivalent: ?system s ⇔ ?system (pivot_and_update s w j)
+      using violation choice basis
+      by (rule selected_pivot_equivalent_rows)
+    have next_candidate: ?system (pivot_and_update s w j)
+      using candidate equivalent
+      by auto
+    have next_bounds: ?bounds (pivot_and_update s w j)
+      using bounds
+      by (simp only: lower_bound_pivot_and_update upper_bound_pivot_and_update)
+    show ?thesis
+      using next_basis next_current next_candidate next_bounds
+      by auto
+  qed
+  have maintained: ∀s w j. ?P s ⇒ first_violation s = Just w ⇒
+      entering s (rise w) (definition (violated_row w)) = Just j ⇒ ?P (pivot_and_update s w j)
+    by (iprover only: preserve)
+  have terminal: ∃s. ?P s ∧ first_violation s = Just v ∧
+      entering s (rise v) (definition (violated_row v)) = Nothing
+    using initial maintained result
+    by (rule simplex_conflict_invariant)
+  obtain s where invariant: ?P s
+             and violation: first_violation s = Just v
+             and stopped: entering s (rise v) (definition (violated_row v)) = Nothing
+    using terminal
+    by auto
+  have member: violated_row v ∈ to_list (rows s)
+      and reported: row_violation s (violated_row v) = Just v
+    using violation
+    by (auto dest: first_violation_row)
+  have row_current: assignment s (basic (violated_row v)) =
+      evaluate_parts (definition (violated_row v)) (assignment s)
+    using invariant member
+    by (auto simp only: rows_hold_members)
+  have row_candidate: y (basic (violated_row v)) = evaluate_parts (definition (violated_row v)) y
+      and terminal_bounds: ?bounds s
+    using invariant member
+    by auto
+  show ⊥
+    using reported stopped row_current row_candidate terminal_bounds
+    by (rule blocked_row_infeasible)
+qed

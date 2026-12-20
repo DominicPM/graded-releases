@@ -1,0 +1,246 @@
+/// Symbolic execution of straight-line AArch64 code by resolution.
+///
+/// A weakest-precondition rule for an instruction, such as
+/// `ResourceHeap.wp_decode_eor_shifted_register_x`, states its hypotheses in
+/// a fixed shape: the instruction's side conditions, the forcing of each source
+/// register, and the consumption `P ⊢ X rd ↦[full] old ⋆ ((X rd ↦[full] new)
+/// −∗ Q ())` of the destination. The values `old`, `first` and `second`, and
+/// the frame that the consumption leaves, are not given by the instruction.
+/// They are read from the precondition `P`. Writing each of them in a proof
+/// repeats what the precondition already says.
+///
+/// This theory supplies the remaining rules of a Horn-clause program over
+/// assertions, so that the `backchain` method of the prover finds them. A rule
+/// is applied backwards: its conclusion is unified with the obligation and its
+/// premises become obligations in turn, the unknowns of the rule being fixed
+/// by whatever the precondition owns.
+///
+/// - [`SeparationLogic.weakest_sequential_sequence`] composes the first
+///   instruction of a sequence with the rest, the assertion between them being
+///   the unknown that the first instruction's consumption fixes.
+/// - [`ResourceHeap.register_reads_provided`] forces a source register to the
+///   value that the precondition provides it with.
+/// - [`ResourceHeap.register_reads_provided_resize`] does the same for a source register read at
+///   another width, as a W-width instruction does: the value is the provided value resized.
+/// - [`ResourceHeap.carry_reads_provided`] forces the carry flag, which ADC and SBC read, to the
+///   carry bit of the flags that the precondition provides.
+/// - [`SeparationLogic.consume`], with the extraction rules of
+///   [`theory@Logic.Separation.Frame`], consumes the destination and leaves the
+///   frame.
+/// - [`ResourceHeap.entails_register`] and [`ResourceHeap.entails_last_register`]
+///   entail an owned register of the postcondition from the register that the
+///   execution leaves, their values to be proved equal; that equality is the
+///   only obligation of a proof that the execution has computed the intended
+///   value, and `backchain` returns it as a subgoal.
+/// - [`ResourceHeap.entails_flags`] and [`ResourceHeap.entails_last_flags`] do the same for the
+///   condition flags `NZCV ↦[p] v` that a flag-setting instruction leaves, the flags being owned
+///   as one four-bit word.
+/// - [`ResourceHeap.entails_empty`] discharges the empty frame that remains beside the last cell
+///   of a goal when that frame is itself a product of frames that own nothing.
+///
+/// The bundle [`ResourceHeap.symbolic`] collects these rules. A proof of a
+/// sequence of instructions offers the bundle and the instructions' rules:
+///
+/// ```
+/// using answers exclusive destination
+/// by (simp only: swap.def;
+///   backchain intro: symbolic wp_decode_eor_shifted_register_x;
+///   simp only: shifted_register_zero; bitwise)
+/// ```
+///
+/// The assumptions of the theorem are chained in with `using`, because a proof
+/// method consults only the facts it is given. The goal's hypotheses may be
+/// given to the rules of one instruction family only; mixing families is the
+/// same call with the rules of each.
+theory Language.AArch64.ProgramLogic.Symbolic where
+
+open import Computability.Imperative.Basic as Expression
+open import Data.Word.Field
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Function.Basic
+open import Language.AArch64.Assembly.Shift.Operand
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Support
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Sequential
+open import Language.Sail.Weakest
+open import Logic.Separation.Basic
+open import Logic.Separation.Frame
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// An unshifted register operand is the register's value.
+lemma shifted_register_zero:
+  fixes bits : word 64
+  shows shifted_register 0 0 bits = bits
+by (simp add: shifted_register.def shift_operand.simps decode_shift.def Types.shift_type.case.simps)
+
+context ResourceHeap where
+  include Notation
+
+  /// A general-purpose register that the precondition provides, with some
+  /// frame, is forced to the value that it is owned with.
+  lemma register_reads_provided:
+      fixes full p : π
+        and r : word 5
+        and v : word 64
+        and P F : set (machine_resource π)
+    assumes register: r ≠ 31
+        and owned: provides P (X r ↦[p] v ⋆ F)
+      shows P ⊩[machine_interp full]
+        (x_operand (unsigned r) ∘ fst : configuration → word 64) = v
+  proof -
+    have forced: X r ↦[p] v ⋆ F ⊩[machine_interp full]
+        (x_operand (unsigned r) ∘ fst : configuration → word 64) = v
+      by (rule Logic.forces_left[OF register_reads[OF register]])
+    show ?thesis
+      by (rule Logic.forces_entails[OF Logic.provides_entails[OF owned] forced])
+  qed
+
+  /// A general-purpose register that the precondition provides, with some frame, is forced to the
+  /// provided value resized, when it is read at another width: a W source is the low word of the
+  /// 64-bit cell that holds it. At the width of the cell the rule [`register_reads_provided`]
+  /// applies instead, and comes first in [`ResourceHeap.symbolic`].
+  lemma register_reads_provided_resize:
+      fixes α : {dimension}
+        and full p : π
+        and r : word 5
+        and v : word 64
+        and P F : set (machine_resource π)
+    assumes register: r ≠ 31
+        and owned: provides P (X r ↦[p] v ⋆ F)
+      shows P ⊩[machine_interp full]
+        (x_operand (unsigned r) ∘ fst : configuration → word α) = resize v
+  proof -
+    have forced: X r ↦[p] v ⋆ F ⊩[machine_interp full]
+        (x_operand (unsigned r) ∘ fst : configuration → word α) = resize v
+      by (rule Logic.forces_left[OF register_reads_resize[OF register]])
+    show ?thesis
+      by (rule Logic.forces_entails[OF Logic.provides_entails[OF owned] forced])
+  qed
+
+  /// The carry flag is forced to the carry bit of the condition flags that the precondition
+  /// provides, with some frame.
+  lemma carry_reads_provided:
+      fixes full p : π
+        and nzcv : word 4
+        and P F : set (machine_resource π)
+    assumes owned: provides P (NZCV ↦[p] nzcv ⋆ F)
+      shows P ⊩[machine_interp full] (carry_bit ∘ fst) = nzcv[1 : 1]
+  proof -
+    have forced: NZCV ↦[p] nzcv ⋆ F ⊩[machine_interp full]
+        (carry_bit ∘ fst) = nzcv[1 : 1]
+      by (rule Logic.forces_left[OF carry_reads])
+    show ?thesis
+      by (rule Logic.forces_entails[OF Logic.provides_entails[OF owned] forced])
+  qed
+
+  /// An assertion that provides a register, with a frame that entails the rest of
+  /// a goal, entails that register at any value the stored one is equal to.
+  lemma entails_register:
+      fixes p : π
+        and r : word 5
+        and v w : word 64
+        and P F R : set (machine_resource π)
+    assumes owned: provides P (X r ↦[p] v ⋆ F)
+        and same: v = w
+        and rest: F ⊢ R
+      shows P ⊢ X r ↦[p] w ⋆ R
+  proof -
+    have retargeted: P ⊢ X r ↦[p] w ⋆ F
+      using Logic.provides_entails[OF owned]
+      by (simp only: same)
+    show ?thesis
+      by (rule subset_trans[OF retargeted Logic.separating_monotone[OF subset_refl rest]])
+  qed
+
+  /// The last register of a goal is entailed by an assertion that provides it
+  /// with a frame that owns nothing.
+  lemma entails_last_register:
+      fixes p : π
+        and r : word 5
+        and v w : word 64
+        and P F : set (machine_resource π)
+    assumes owned: provides P (X r ↦[p] v ⋆ F)
+        and same: v = w
+        and rest: F ⊢ emp
+      shows P ⊢ X r ↦[p] w
+  proof -
+    have retargeted: P ⊢ X r ↦[p] w ⋆ F
+      using Logic.provides_entails[OF owned]
+      by (simp only: same)
+    have trimmed: X r ↦[p] w ⋆ F ⊢ X r ↦[p] w ⋆ emp
+      by (rule Logic.separating_monotone[OF subset_refl rest])
+    show ?thesis
+      by (rule subset_trans[OF retargeted trimmed[simplified Logic.separating_right_unit]])
+  qed
+
+  /// An assertion that provides the condition flags, with a frame that entails the rest of a goal,
+  /// entails those flags at any four-bit word the stored one is equal to.
+  lemma entails_flags:
+      fixes p : π
+        and v w : word 4
+        and P F R : set (machine_resource π)
+    assumes owned: provides P (NZCV ↦[p] v ⋆ F)
+        and same: v = w
+        and rest: F ⊢ R
+      shows P ⊢ NZCV ↦[p] w ⋆ R
+  proof -
+    have retargeted: P ⊢ NZCV ↦[p] w ⋆ F
+      using Logic.provides_entails[OF owned]
+      by (simp only: same)
+    show ?thesis
+      by (rule subset_trans[OF retargeted Logic.separating_monotone[OF subset_refl rest]])
+  qed
+
+  /// The last cell of a goal, the condition flags, is entailed by an assertion that provides them
+  /// with a frame that owns nothing.
+  lemma entails_last_flags:
+      fixes p : π
+        and v w : word 4
+        and P F : set (machine_resource π)
+    assumes owned: provides P (NZCV ↦[p] v ⋆ F)
+        and same: v = w
+        and rest: F ⊢ emp
+      shows P ⊢ NZCV ↦[p] w
+  proof -
+    have retargeted: P ⊢ NZCV ↦[p] w ⋆ F
+      using Logic.provides_entails[OF owned]
+      by (simp only: same)
+    have trimmed: NZCV ↦[p] w ⋆ F ⊢ NZCV ↦[p] w ⋆ emp
+      by (rule Logic.separating_monotone[OF subset_refl rest])
+    show ?thesis
+      by (rule subset_trans[OF retargeted trimmed[simplified Logic.separating_right_unit]])
+  qed
+
+  /// A product of two assertions that each own nothing owns nothing.
+  lemma entails_empty:
+      fixes A B : set (machine_resource π)
+    assumes left: A ⊢ emp
+        and right: B ⊢ emp
+      shows A ⋆ B ⊢ emp
+  proof -
+    have A ⋆ B ⊢ emp ⋆ emp
+      by (rule Logic.separating_monotone[OF left right])
+    then show ?thesis
+      by (simp only: Logic.separating_left_unit)
+  qed
+
+  /// The rules that symbolic execution of straight-line code needs besides the
+  /// weakest-precondition rule of each instruction, in the order of preference.
+  lemmas symbolic =
+    Logic.weakest_sequential_sequence Logic.provides_whole Logic.provides_first Logic.provides_left
+    Logic.provides_right Logic.consume Logic.consume_whole
+    Logic.entails_reassociate entails_register entails_flags Logic.entails_extract
+    Logic.entails_wand subset_refl entails_last_register entails_last_flags entails_empty
+    register_reads_provided register_reads_provided_resize carry_reads_provided
+end

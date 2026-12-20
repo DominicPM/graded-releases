@@ -1,0 +1,271 @@
+/// The primitives of `Sys` over the external world of
+/// [`theory@Language.OCaml.Semantics.World`], as the runtime of OCaml 5.5.1
+/// gives them on a 64-bit little-endian Unix, such as AArch64 or x86-64
+/// Linux: the directory, the environment, the command line, the processor
+/// time and the constants of the platform.
+///
+/// | Primitive | Gives |
+/// | --- | --- |
+/// | `caml_sys_file_exists` | whether a path names a file |
+/// | `caml_sys_is_regular_file`, `caml_sys_is_directory` | the kind of the file a path names |
+/// | `caml_sys_remove` | the path removed from the directory |
+/// | `caml_sys_rename` | the file of one path moved to another |
+/// | `caml_sys_getenv`, `caml_sys_getenv_opt` | the value of an environment variable |
+/// | `caml_sys_executable_name` | the name of the executable |
+/// | `caml_sys_get_argv` | the name of the executable, with the array of arguments |
+/// | `caml_sys_argv` | the array of arguments |
+/// | `caml_sys_modify_argv` | a new array of arguments |
+/// | `caml_sys_time` | the processor time used, in seconds |
+/// | `caml_sys_io_buffer_size` | the size of a channel's buffer |
+/// | `caml_sys_get_config` | the system `"Unix"`, a word of 64 bits, and little-endian order |
+/// | `%big_endian`, `%word_size`, `%int_size`, `%max_wosize` | the byte order and the sizes of words, ints and blocks |
+/// | `%ostype_unix`, `%ostype_win32`, `%ostype_cygwin` | that the system is Unix |
+///
+/// A path or a name is a string, and a string holding the byte `0` is none:
+/// `Sys.file_exists` answers `false` for it, `Sys.remove` and `Sys.rename`
+/// raise `Sys_error` with the system's description of `ENOENT`, as the
+/// runtime's check of a path does, and `Sys.getenv` raises `Not_found`. A
+/// path that names no file is refused alike ([`remove_refused`],
+/// [`rename_refused`]), and `Sys.is_regular_file` and `Sys.is_directory`
+/// raise `Sys_error` for it, as `stat` fails. A path that names a file
+/// names a regular file, since the world's directory has no
+/// subdirectories and no path of its own. `Sys.getenv` raises `Not_found` for a variable
+/// that the environment lacks, and `Sys.getenv_opt` answers `None`. The
+/// environment is the one the program reads, as for a program that is not
+/// set-user-ID, whose environment the runtime does not consult.
+///
+/// The array of arguments is a block of the memory, which the runtime
+/// allocates at start and the world records ([`world_arguments`]):
+/// `caml_sys_argv` and `caml_sys_get_argv` answer that block, so that
+/// every reading of `Sys.argv` shares it, and `caml_sys_modify_argv`
+/// records another.
+///
+/// `Sys.time` answers the processor time that the process has used, which
+/// the program cannot predict: the machine answers any finite float that is
+/// not `-0.0` and whose value is at least the last reading, the only
+/// property of the time that is modelled, and records it
+/// ([`world_processor_time`]).
+///
+/// Not yet given steps: the end of the program `caml_sys_exit`.
+///
+/// The steps are world steps [`system_world_step`], which [`system_step`]
+/// lifts to threads, starting none ([`system_step_forks`]) and never from a
+/// finished thread ([`system_step_unfinished`]). They start only from calls
+/// of the primitives that [`system_primitives`] names ([`system_claims`],
+/// [`system_step_claimed`]). [`SystemStepNotation`] prints them in the forms
+/// of [`MachineNotation`].
+theory Language.OCaml.Semantics.Step.System where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Cast
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Order
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+open import Data.Char.Equality
+open import Data.Float.Fields
+open import Data.Float.Format
+open import Data.Float.Type
+open import Data.Float.Value
+open import Data.List.Basic
+open import Data.List.Equality
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.String.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Step.Channels
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Semantics.World
+
+/// `e` is `Not_found`, with the slots `slots` of the predefined exceptions.
+def not_found : exception_slots → value α → prop where
+  not_found slots e = ∃b. lookup "Not_found" slots = Just b ∧ e = Structured (ExtensionShape b) []
+
+context includes MachineNotation where
+
+  section World steps
+
+  /// `(x, w) ⟶[system_world_step slots] (y, w')`: the configuration `x` in
+  /// the world `w` may take a step of a primitive of `Sys` to `y` in the
+  /// world `w'`, raising the predefined exceptions of the slots `slots`.
+  ///
+  /// The rules are:
+  /// - `caml_sys_file_exists` answers whether the path names a file
+  ///   ([`names_file`]), `caml_sys_is_regular_file` answers `true` and
+  ///   `caml_sys_is_directory` `false` for a path that names one, and both
+  ///   raise `Sys_error` for a path that names none;
+  /// - `caml_sys_remove` removes the path from the directory
+  ///   ([`removes`]), and `caml_sys_rename` renames the first path to the
+  ///   second ([`renames`]), returning `()`; each raises `Sys_error` where
+  ///   the world refuses ([`remove_refused`], [`rename_refused`]);
+  /// - `caml_sys_getenv` answers the value of the variable, raising
+  ///   `Not_found` for a name holding the byte `0` or missing from the
+  ///   environment, and `caml_sys_getenv_opt` answers `Some` of the value
+  ///   or `None`;
+  /// - `caml_sys_executable_name` answers the name of the executable,
+  ///   `caml_sys_argv` the array of arguments, and `caml_sys_get_argv` the
+  ///   pair of both; `caml_sys_modify_argv` makes the array given the array
+  ///   of arguments and returns `()`;
+  /// - `caml_sys_time` answers a finite float other than `-0.0` whose value
+  ///   is at least the last reading, recording its value;
+  /// - `caml_sys_io_buffer_size` answers [`io_buffer_size`],
+  ///   `caml_sys_get_config` the triple `("Unix", 64, false)`, `%big_endian`
+  ///   `false`, `%word_size` `64`, `%int_size` `63`, `%max_wosize`
+  ///   $2^{54} - 1$, `%ostype_unix` `true` and `%ostype_win32` and
+  ///   `%ostype_cygwin` `false`.
+  inductive system_world_step (slots : exception_slots) : world_relation α where
+    names_file w (to_list path) ⇒
+      (⟨Calling "caml_sys_file_exists" [Text path]; K⟩, w) ⟶[system_world_step]
+        (⟨Return (boolean_value True); K⟩, w) |
+    ¬names_file w (to_list path) ⇒
+      (⟨Calling "caml_sys_file_exists" [Text path]; K⟩, w) ⟶[system_world_step]
+        (⟨Return (boolean_value False); K⟩, w) |
+    removes w (to_list path) w' ⇒
+      (⟨Calling "caml_sys_remove" [Text path]; K⟩, w) ⟶[system_world_step] (⟨Return unit_value; K⟩, w') |
+    remove_refused w (to_list path) message ⇒
+      system_failure slots message e ⇒
+      (⟨Calling "caml_sys_remove" [Text path]; K⟩, w) ⟶[system_world_step] (⟨Raise e; K⟩, w) |
+    renames w (to_list source) (to_list target) w' ⇒
+      (⟨Calling "caml_sys_rename" [Text source; Text target]; K⟩, w) ⟶[system_world_step]
+        (⟨Return unit_value; K⟩, w') |
+    rename_refused w (to_list source) (to_list target) message ⇒
+      system_failure slots message e ⇒
+      (⟨Calling "caml_sys_rename" [Text source; Text target]; K⟩, w) ⟶[system_world_step] (⟨Raise e; K⟩, w) |
+    0 ∉ to_list name ⇒
+      world_environment w (to_list name) = Just found ⇒
+      (⟨Calling "caml_sys_getenv" [Text name]; K⟩, w) ⟶[system_world_step]
+        (⟨Return (Text (of_list found)); K⟩, w) |
+    0 ∈ to_list name ⇒
+      not_found slots e ⇒
+      (⟨Calling "caml_sys_getenv" [Text name]; K⟩, w) ⟶[system_world_step] (⟨Raise e; K⟩, w) |
+    world_environment w (to_list name) = Nothing ⇒
+      not_found slots e ⇒
+      (⟨Calling "caml_sys_getenv" [Text name]; K⟩, w) ⟶[system_world_step] (⟨Raise e; K⟩, w) |
+    0 ∉ to_list name ⇒
+      world_environment w (to_list name) = Just found ⇒
+      (⟨Calling "caml_sys_getenv_opt" [Text name]; K⟩, w) ⟶[system_world_step]
+        (⟨Return (some_value (Text (of_list found))); K⟩, w) |
+    0 ∈ to_list name ⇒
+      (⟨Calling "caml_sys_getenv_opt" [Text name]; K⟩, w) ⟶[system_world_step] (⟨Return none_value; K⟩, w) |
+    world_environment w (to_list name) = Nothing ⇒
+      (⟨Calling "caml_sys_getenv_opt" [Text name]; K⟩, w) ⟶[system_world_step] (⟨Return none_value; K⟩, w) |
+    (⟨Calling "caml_sys_executable_name" [v]; K⟩, w) ⟶[system_world_step]
+      (⟨Return (Text (of_list (world_executable w))); K⟩, w) |
+    (⟨Calling "caml_sys_argv" [v]; K⟩, w) ⟶[system_world_step]
+      (⟨Return (Reference (world_arguments w)); K⟩, w) |
+    (⟨Calling "caml_sys_get_argv" [v]; K⟩, w) ⟶[system_world_step]
+      (⟨Return (Structured TupleShape [Text (of_list (world_executable w)); Reference (world_arguments w)]); K⟩,
+        w) |
+    (⟨Calling "caml_sys_modify_argv" [Reference b]; K⟩, w) ⟶[system_world_step]
+      (⟨Return unit_value; K⟩, with_world_arguments b w) |
+    names_file w (to_list path) ⇒
+      (⟨Calling "caml_sys_is_regular_file" [Text path]; K⟩, w) ⟶[system_world_step]
+        (⟨Return (boolean_value True); K⟩, w) |
+    names_file w (to_list path) ⇒
+      (⟨Calling "caml_sys_is_directory" [Text path]; K⟩, w) ⟶[system_world_step]
+        (⟨Return (boolean_value False); K⟩, w) |
+    ¬names_file w (to_list path) ⇒
+      system_failure slots (missing_file (to_list path)) e ⇒
+      (⟨Calling "caml_sys_is_regular_file" [Text path]; K⟩, w) ⟶[system_world_step] (⟨Raise e; K⟩, w) |
+    ¬names_file w (to_list path) ⇒
+      system_failure slots (missing_file (to_list path)) e ⇒
+      (⟨Calling "caml_sys_is_directory" [Text path]; K⟩, w) ⟶[system_world_step] (⟨Raise e; K⟩, w) |
+    value x = Just reading ⇒
+      negative x = False ⇒
+      world_processor_time w ≤ reading ⇒
+      (⟨Calling "caml_sys_time" [v]; K⟩, w) ⟶[system_world_step]
+        (⟨Return (Floating x); K⟩, with_world_processor_time reading w) |
+    (⟨Calling "caml_sys_io_buffer_size" [v]; K⟩, w) ⟶[system_world_step]
+      (⟨Return (Integer (of_nat io_buffer_size)); K⟩, w) |
+    (⟨Calling "caml_sys_get_config" [v]; K⟩, w) ⟶[system_world_step]
+      (⟨Return (Structured TupleShape [Text (of_string "Unix"); Integer 64; boolean_value False]); K⟩, w) |
+    (⟨Calling "%big_endian" [v]; K⟩, w) ⟶[system_world_step] (⟨Return (boolean_value False); K⟩, w) |
+    (⟨Calling "%word_size" [v]; K⟩, w) ⟶[system_world_step] (⟨Return (Integer 64); K⟩, w) |
+    (⟨Calling "%int_size" [v]; K⟩, w) ⟶[system_world_step] (⟨Return (Integer 63); K⟩, w) |
+    (⟨Calling "%max_wosize" [v]; K⟩, w) ⟶[system_world_step] (⟨Return (Integer 18014398509481983); K⟩, w) |
+    (⟨Calling "%ostype_unix" [v]; K⟩, w) ⟶[system_world_step] (⟨Return (boolean_value True); K⟩, w) |
+    (⟨Calling "%ostype_win32" [v]; K⟩, w) ⟶[system_world_step] (⟨Return (boolean_value False); K⟩, w) |
+    (⟨Calling "%ostype_cygwin" [v]; K⟩, w) ⟶[system_world_step] (⟨Return (boolean_value False); K⟩, w)
+
+  section System steps
+
+  /// `(t, s) ⟶[system_step p M] (t', s') ⊳ forks`: under the policy `p`
+  /// and the memory model `M`, the thread `t` in the state `s` may take a
+  /// step of a primitive of `Sys` to the thread `t'` in the state `s'`,
+  /// starting the threads `forks`: a world step, which changes the world of
+  /// the state alone.
+  inductive system_step (p : policy α) (M : machine_memory σ ν α) : thread_relation α σ ν where
+    (⟨c; K⟩, state_world s) ⟶[system_world_step (predefined_slots s)] (⟨c'; K'⟩, w') ⇒
+      (mk_thread c K V domain storage, s) ⟶[system_step]
+        (mk_thread c' K' V domain storage, with_state_world w' s) ⊳ []
+
+  section Properties
+
+  /// A step of a primitive of `Sys` starts no thread.
+  lemma system_step_forks:
+    assumes (t, s) ⟶[system_step p M] (t', s') ⊳ forks
+      shows forks = []
+  using assms
+  by (auto simp: system_step.cases)
+
+  /// The configuration that a world step of a primitive of `Sys` starts
+  /// from has not finished.
+  lemma system_world_step_source:
+    assumes system_world_step slots x y
+      shows finished (configuration_control (fst x)) (configuration_frames (fst x)) = Nothing
+  using assms
+  by (induct rule: system_world_step.induct; safe; simp add: finished.simps)
+
+  /// A finished thread takes no step of a primitive of `Sys`.
+  lemma system_step_unfinished:
+    assumes (t, s) ⟶[system_step p M] (t', s') ⊳ forks
+      shows finished (thread_control t) (thread_frames t) = Nothing
+  using assms
+  by (induct rule: system_step.induct) (auto dest: system_world_step_source)
+
+  section Claims
+
+  /// The names of the primitives of `Sys` over the world: those that
+  /// [`system_world_step`] calls.
+  def system_primitives : list string where
+    system_primitives =
+      ["caml_sys_file_exists"; "caml_sys_remove"; "caml_sys_rename"; "caml_sys_getenv"; "caml_sys_getenv_opt";
+        "caml_sys_executable_name"; "caml_sys_argv"; "caml_sys_get_argv"; "caml_sys_modify_argv";
+        "caml_sys_is_regular_file"; "caml_sys_is_directory"; "caml_sys_time"; "caml_sys_io_buffer_size";
+        "caml_sys_get_config"; "%big_endian"; "%word_size"; "%int_size"; "%max_wosize"; "%ostype_unix";
+        "%ostype_win32"; "%ostype_cygwin"]
+
+  /// `system_claims x`: the configuration `x` calls a primitive of `Sys`
+  /// over the world. These are the configurations that the primitives of
+  /// `Sys` claim: their steps start from no other
+  /// ([`system_step_claimed`]).
+  def system_claims : configuration α → prop where
+    system_claims x = ∃text vs. configuration_control x = Calling text vs ∧ text ∈ system_primitives
+
+  /// Every world step of a primitive of `Sys` starts from a configuration
+  /// that the primitives of `Sys` claim.
+  lemma system_world_claimed:
+    assumes system_world_step slots x y
+      shows system_claims (fst x)
+  using assms
+  by (induct rule: system_world_step.induct; safe; simp add: system_claims.def;
+    compute add: system_primitives.def)
+
+  /// Every step of a primitive of `Sys` starts from a configuration that
+  /// they claim.
+  lemma system_step_claimed:
+    assumes (t, s) ⟶[system_step p M] (t', s') ⊳ forks
+      shows system_claims ⟨thread_control t; thread_frames t⟩
+  using assms
+  by (induct rule: system_step.induct) (auto dest: system_world_claimed)
+end
+
+/// The notation that prints the steps of the primitives of `Sys` in the
+/// forms of [`MachineNotation`].
+bundle SystemStepNotation where
+  notation (output) system_world_transition :
+      x:7 "⟶[" "system_world_step" slots:1001 "]" y:7 at 6 = system_world_step slots x y
+  notation (output) system_transition :
+      "(" t:0 "," s:0 ")" "⟶[" "system_step" p:1001 M:1001 "]" "(" t':0 "," s':0 ")" "⊳" forks:7 at 6 =
+    system_step p M t s t' s' forks
+end

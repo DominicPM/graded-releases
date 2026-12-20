@@ -1,0 +1,134 @@
+/// Lazy notification of a theory solver: how the engine keeps the theory's
+/// view of its trail up to date.
+///
+/// The engine does not call the theory on every assignment. Assigning a
+/// literal and opening a level change nothing for the theory, and
+/// backtracking to level `k` only lowers two counters of the state
+/// ([`theory@Logic.Propositional.SAT.CDCL.State.Trail`]): the number of trail
+/// literals the theory has been told of, [`notified`], to the start of level
+/// `k + 1`, and the least level returned to, [`lowest_level`], to `k`. Before
+/// the engine next consults the theory, it [synchronises][`synchronise`] it.
+/// If the engine returned below the level the theory knows of,
+/// [`theory_level`], the theory is told of the return to the lowest level
+/// reached. Then the trail is walked from position [`notified`]: the levels
+/// that begin, by the control stack, at or before each literal's position
+/// are opened, and each literal over an observed variable is reported.
+/// Finally levels are opened up to the current one. The theory's view is
+/// then the observed literals on the trail, level by level, as the contracts
+/// of [`theory@Logic.Propositional.SAT.CDCL.Propagator.Basic`] describe it.
+/// The theory files each literal under the level whose part of the trail
+/// holds it, which is the part that backtracking removes it with.
+/// Chronological backtracking may assign a literal of a lower level there;
+/// a return to a level that keeps such literals assigns them again after
+/// its part of the trail, and the theory is told of them again. A
+/// synchronisation costs one step for each literal assigned since the last
+/// one and for each level opened.
+///
+/// A variable that starts being observed ([`observe`]) is frozen, so that
+/// inprocessing neither eliminates nor substitutes it; the caller first
+/// restores a variable that was eliminated. An observed variable must be
+/// reported in the level of its part of the trail, so one assigned above the
+/// root level is unassigned by backtracking below its level, and one
+/// assigned at the root level is reported at once, after a return to the
+/// root level that keeps it.
+theory Logic.Propositional.SAT.CDCL.Propagator.Notify where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Propagator
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+section Synchronisation
+
+/// Report `n` decision levels opened.
+fun open_levels : ℕ → Propagator.propagator τ γ → τ → τ where
+  open_levels Zero _ t = t |
+  open_levels (Suc n) p t = open_levels n p (Propagator.opened p t)
+
+/// Open, to a theory at level `d`, at most `n` levels after `d` that begin
+/// at or before trail position `i` by the control stack `control`. The
+/// result is the theory's state and level.
+fun open_through : ℕ → Propagator.propagator τ γ → Array.array ℕ → ℕ → τ → ℕ → τ × ℕ where
+  open_through Zero _ _ _ t d = (t, d) |
+  open_through (Suc n) p control i t d =
+    (if default 0 (Array.get control (Suc d)) ≤? i then
+       open_through n p control i (Propagator.opened p t) (Suc d)
+     else (t, d))
+
+/// Report the `k` trail literals from position `i` on to a theory at level
+/// `d`, at most the engine's level `top`: open the levels that begin, by the
+/// control stack `control`, at or before each literal's position, and report
+/// each literal over an observed variable. The result is the theory's state
+/// and level.
+fun notify_from : ℕ → Propagator.propagator τ γ → Array.array ℕ → Array.array ℕ → ℕ →
+    Array.array bool → τ → ℕ → ℕ → τ × ℕ where
+  notify_from Zero _ _ _ _ _ t _ d = (t, d) |
+  notify_from (Suc k) p trail control top watched t i d =
+    (let (t1, e) = open_through (top - d) p control i t d in
+     let l = default 0 (Array.get trail i) in
+     let v = variable l in
+     let t2 = (if default False (Array.get watched v) then Propagator.assigned p t1 l else t1) in
+     notify_from k p trail control top watched t2 (Suc i) e)
+
+/// Bring the theory up to date with the trail: report the return to the
+/// lowest level reached since the last synchronisation if the theory knows
+/// of a higher one, then the trail literals it has not been told of, and
+/// then the levels up to the current one.
+def synchronise : Propagator.propagator τ γ → solver τ γ → solver τ γ where
+  synchronise p s =
+    (let low = lowest_level s in
+     let told = theory_level s in
+     let start = notified s in
+     let n = assigned s - start in
+     let d = level s in
+     let t0 = (if low <? told then Propagator.backtracked p (theory s) low else theory s) in
+     let (t1, e) =
+       notify_from n p (trail s) (control s) d (observed s) t0 start (minimum low told) in
+     let t2 = open_levels (d - e) p t1 in
+     let s1 = with_theory t2 s in
+     let s2 = with_notified (assigned s1) s1 in
+     let s3 = with_theory_level d s2 in
+     with_lowest_level d s3)
+
+section Observation
+
+/// Whether the theory observes variable `v`.
+def is_observed : solver τ γ → ℕ → bool where
+  is_observed s v = default False (Array.get (observed s) v)
+
+/// Start observing variable `v`, creating it and every variable below it
+/// when it is new, and freeze it. A variable assigned above the root level
+/// is unassigned first, by backtracking below its level. For a variable
+/// assigned at the root level, the engine returns to the root level, keeping
+/// the root-level literals assigned above it, and synchronises the theory
+/// before observing it, and then reports its literal, which lies before
+/// every literal still to be reported. Observing an observed variable
+/// changes nothing.
+def observe : Propagator.propagator τ γ → solver τ γ → ℕ → solver τ γ where
+  observe p s v =
+    (let s1 = ensure_variables s (Suc v) in
+     if is_observed s1 v then s1
+     else
+       (let e = level_of s1 v in
+        let l = (if value s1 (positive v) == Holds then positive v else negative v) in
+        let free = value s1 l == Unassigned in
+        let root = notb free && e == 0 in
+        let s2 =
+          (if free then s1
+           else if root then synchronise p (backtrack_keeping s1 0)
+           else backtrack s1 (e - 1)) in
+        let count = default 0 (Array.get (frozen s2) v) in
+        let s3 = with_frozen (Array.set (frozen s2) v (Suc count)) s2 in
+        let s4 = with_observed (Array.set (observed s3) v True) s3 in
+        if root then with_theory (Propagator.assigned p (theory s4) l) s4 else s4))

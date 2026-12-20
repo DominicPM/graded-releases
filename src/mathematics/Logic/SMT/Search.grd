@@ -1,0 +1,543 @@
+/// Boolean search for a theory solver that checks conjunctions.
+///
+/// Each call to CDCL solves the input clauses together with all the
+/// theory lemmas learnt so far. A conflict excludes the current Boolean
+/// model. A refutation includes the certificates for the extra clauses
+/// before the propositional proof that uses them.
+theory Logic.SMT.Search where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Index
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Proof.Lemmas
+open import Logic.Propositional.CNF.Semantics
+import Logic.Propositional.CNF.Verdict as Verdict
+import Logic.Propositional.CNF.Verification as Verification
+open import Logic.Propositional.SAT.CDCL.Completeness
+open import Logic.Propositional.SAT.CDCL.Search.Fuel
+open import Logic.Propositional.SAT.CDCL.Search.Termination
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.Certify
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+section The assignment supplied to the theory
+
+/// Sign a variable according to its truth value.
+fun signed : ℕ → bool → literal ℕ where
+  signed i True = Positive i |
+  signed i False = Negative i
+
+/// Sign the variables in order, starting at zero. Zipping the two lists
+/// visits each truth value once.
+def assignment_literals : list bool → list (literal ℕ) where
+  assignment_literals bits = zip_with signed [0 ..< length bits] bits
+
+/// The literal at each position records the corresponding Boolean value.
+lemma assignment_tabulate:
+  fixes bits : list bool
+  shows assignment_literals bits =
+    tabulate (λi. signed i (Verification.valuation bits i)) (length bits)
+proof -
+  let ?indices = [0 ..< length bits]
+  have entries: [Verification.valuation bits i | i ← ?indices] = bits
+    using tabulate_nth[of bits False]
+    by (simp add: tabulate.def Verification.valuation.def)
+  have indices: [identity i | i ← ?indices] = ?indices
+    by (simp add: list.map_identity)
+  show ?thesis
+    using zip_with_maps[of signed identity ?indices (Verification.valuation bits)]
+    by (simp only: indices entries assignment_literals.def tabulate.def identity.def)
+qed
+
+/// Each variable occurs once, in increasing order.
+lemma assignment_indices:
+  fixes bits : list bool
+  shows [literal_index l | l ← assignment_literals bits] = [0 ..< length bits]
+proof -
+  have same: literal_index (signed i b) = i for i b
+    by (cases b) simp
+  have index: (λl. literal_index l) ∘ (λi. signed i (Verification.valuation bits i)) = identity
+    by (ext; simp add: compose.def identity.def same)
+  show ?thesis
+    by (simp only: assignment_tabulate tabulate.def list.map_compose index list.map_identity)
+qed
+
+/// The assignment supplied to the theory consists of the true literals
+/// of the declared variables.
+lemma assignment_member:
+  shows l ∈ assignment_literals bits ⇔
+    literal_index l < length bits ∧ evaluate_literal (Verification.valuation bits) l = True
+proof -
+  have matches: l = signed i b ⇔ literal_index l = i ∧ evaluate_literal (constant b) l = True
+      for i b
+    by (cases l; cases b) (simp add: constant.def)
+  show ?thesis
+    by (cases l; auto simp: assignment_tabulate member_tabulate matches constant.def)
+qed
+
+/// Legal conjunctions mention every variable exactly once.
+def complete_assignment : ℕ → list (literal ℕ) → prop where
+  complete_assignment n ls =
+    (distinct [literal_index l | l ← ls] ∧ (∀l ← ls. literal_index l < n) ∧ length ls = n)
+
+/// All the declared variables occur in an assignment of the correct size.
+lemma assignment_complete:
+  assumes size: length bits = n
+    shows complete_assignment n (assignment_literals bits)
+proof -
+  have size_ls: length (assignment_literals bits) = n
+    using size
+    by (simp add: assignment_tabulate)
+  show ?thesis
+    using size size_ls
+    by (auto simp: complete_assignment.def assignment_indices list.every_member assignment_member)
+qed
+
+section Theory responses
+
+/// A verdict for a conjunction over numbered variables.
+alias response ν γ = Verdict.verdict ν ℕ γ
+
+/// On a complete assignment a conflict comes with a valid certificate
+/// and consists of negations of the supplied literals.
+def checked_conflicts : ℕ → (clause ℕ → γ → bool) → (list (literal ℕ) → response ν γ) → prop where
+  checked_conflicts n validate callback =
+    ∀ls c g. complete_assignment n ls ⇒ callback ls = Verdict.Conflict c g ⇒
+      validate c g = True ∧ ∀l ← c. negate_literal l ∈ ls
+
+/// A model returned for a complete assignment passes admission and the
+/// literal tests for that assignment.
+def checked_models : ℕ → (ν → bool) → (ν → literal ℕ → bool) →
+    (list (literal ℕ) → response ν γ) → prop where
+  checked_models n admit test callback =
+    ∀ls m. complete_assignment n ls ⇒ callback ls = Verdict.Consistent m ⇒
+      admit m = True ∧ ∀l ← ls. test m l = True
+
+/// The theory solver answers every complete assignment.
+def productive_check : ℕ → (list (literal ℕ) → response ν γ) → prop where
+  productive_check n callback =
+    ∀ls. complete_assignment n ls ⇒ callback ls ≠ Verdict.Unknown
+
+section Search with theory lemmas
+
+/// Append the theory lemmas in the same order as their certificates.
+/// The next available identifier is the length of the input clause list.
+def strengthened : problem → list (clause ℕ × γ) → problem where
+  strengthened p extra =
+    mk_problem (variable_count p) (clause_list p ++ [c | (c, _) ← extra])
+
+/// Check each certified Boolean model against the theory. A conflict
+/// adds a clause to the next run and consumes one unit of fuel. If CDCL
+/// refutes the extended input, prepend the certificates for the added
+/// clauses without renumbering any of the proof steps.
+fun search_modulo_loop : (list (literal ℕ) → response ν γ) → problem →
+    list (clause ℕ × γ) → ℕ → answer ν γ where
+  search_modulo_loop callback p extra Zero = Unknown |
+  search_modulo_loop callback p extra (Suc k) =
+    (case solve (Suc k) (strengthened p extra) of
+       Unknown ⇒ Unknown
+     | Unsat steps ⇒ Unsat (prepend_lemmas (length (clause_list p)) extra (propositional_steps steps))
+     | Sat bits ⇒
+         case callback (assignment_literals bits) of
+           Verdict.Consistent m ⇒ Sat m
+         | Verdict.Conflict c g ⇒ search_modulo_loop callback p ((c, g) # extra) k
+         | Verdict.Unknown ⇒ Unknown)
+
+/// Start the search with the original problem and no theory lemmas.
+def search_modulo : (list (literal ℕ) → response ν γ) → ℕ → problem → answer ν γ where
+  search_modulo callback fuel p = search_modulo_loop callback p [] fuel
+
+/// Neither CDCL nor the theory solver changes a decisive answer when
+/// the loop starts with more fuel.
+lemma search_modulo_loop_add_fuel:
+  assumes decisive: search_modulo_loop callback p extra fuel ≠ Unknown
+    shows search_modulo_loop callback p extra (fuel + more) = search_modulo_loop callback p extra fuel
+using decisive
+proof (induct fuel arbitrary: extra)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc k learned)
+  let ?q = strengthened p learned
+  have answered: solve (Suc k) ?q ≠ Unknown
+    using Suc.prems
+    by auto
+  have larger: Suc k ≤ Suc (k + more)
+    by omega
+  have same: solve (Suc (k + more)) ?q = solve (Suc k) ?q
+    by (rule solve_more_fuel[OF answered larger])
+  show ?case
+  proof (cases (solve (Suc k) ?q))
+    case (Sat bits)
+    then show ?thesis
+      using Suc.prems Suc.IH same
+      by (cases (callback (assignment_literals bits)); auto)
+  next
+    case (Unsat steps)
+    then show ?thesis
+      using same
+      by simp
+  next
+    case Unknown
+    then show ?thesis
+      using answered
+      by simp
+  qed
+qed
+
+/// Extra fuel preserves the exact model or proof returned.
+theorem search_modulo_add_fuel:
+  assumes decisive: search_modulo callback fuel p ≠ Unknown
+    shows search_modulo callback (fuel + more) p = search_modulo callback fuel p
+using decisive
+by (simp only: search_modulo.def; rule search_modulo_loop_add_fuel)
+
+section Certificates
+
+/// Each conflict on a complete assignment has a valid certificate,
+/// and every literal of the conflict mentions a declared variable.
+lemma conflict_valid:
+  assumes checked: checked_conflicts n validate callback
+      and size: length bits = n
+      and conflict: callback (assignment_literals bits) = Verdict.Conflict c g
+    shows validate c g = True ∧ ∀l ← c. literal_index l < n
+proof -
+  have accepted: validate c g = True
+   and contrary: ∀l ← c. negate_literal l ∈ assignment_literals bits
+    using checked assignment_complete[OF size] conflict
+    by (auto simp: checked_conflicts.def)
+  show ?thesis
+    using accepted contrary size
+    by (auto simp: list.every_member assignment_member)
+qed
+
+/// Every refutation returned by the loop checks against the input
+/// clauses, provided the theory solver certifies its conflicts.
+lemma search_modulo_loop_refutes:
+  assumes checked: checked_conflicts (variable_count p) validate callback
+      and valid: ∀c g. (c, g) ∈ extra ⇒ validate c g = True
+      and returned: search_modulo_loop callback p extra fuel = Unsat steps
+    shows refutes_modulo validate (variable_count p) (clause_list p) steps = True
+using valid returned
+proof (induct fuel arbitrary: extra)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc k learned)
+  let ?q = strengthened p learned
+  show ?case
+  proof (cases (solve (Suc k) ?q))
+    case (Unsat ss)
+    have result: steps = prepend_lemmas (length (clause_list p)) learned (propositional_steps ss)
+      using Unsat Suc.prems(2)
+      by simp
+    have certified: certify ?q (search (Suc k) ?q) = Unsat ss
+      using Unsat
+      by (simp only: solve.def)
+    have refuted: refutes (variable_count p) (clause_list p ++ [c | (c, _) ← learned]) ss = True
+      using certify_refutes[OF certified]
+      by (simp add: strengthened.def)
+    show ?thesis
+      using result refutes_with_lemmas[OF Suc.prems(1) refuted]
+      by simp
+  next
+    case Unknown
+    then show ?thesis
+      using Suc.prems(2)
+      by simp
+  next
+    case (Sat bits)
+    have certified: certify ?q (search (Suc k) ?q) = Sat bits
+      using Sat
+      by (simp only: solve.def)
+    have size: length bits = variable_count p
+      using certify_accepts_model[OF certified]
+      by (auto simp: accepts_model.def strengthened.def)
+    obtain c g where conflict: callback (assignment_literals bits) = Verdict.Conflict c g
+      using Suc.prems(2) Sat
+      by (cases (callback (assignment_literals bits)); auto)
+    have later: search_modulo_loop callback p ((c, g) # learned) k = Unsat steps
+      using Suc.prems(2) Sat conflict
+      by simp
+    have valid: ∀d h. (d, h) ∈ (c, g) # learned ⇒ validate d h = True
+      using Suc.prems(1) conflict_valid[OF checked size conflict]
+      by auto
+    show ?thesis
+      by (rule Suc.IH[OF valid later])
+  qed
+qed
+
+/// Each refutation includes the theory lemmas the checker needs.
+theorem search_modulo_unsat_checked:
+  assumes checked: checked_conflicts (variable_count p) validate callback
+      and returned: search_modulo callback fuel p = Unsat steps
+    shows refutes_modulo validate (variable_count p) (clause_list p) steps = True
+using returned
+by (simp only: search_modulo.def;
+  rule search_modulo_loop_refutes[OF checked, where extra = [] and fuel = fuel]; auto)
+
+/// The theory solver checks every literal of the Boolean model. A true
+/// literal of each input clause therefore passes the model test.
+lemma assignment_tests:
+  assumes accepted: accepts_model (strengthened p extra) bits = True
+      and checked: checked_models (variable_count p) admit test callback
+      and returned: callback (assignment_literals bits) = Verdict.Consistent m
+    shows admit m = True ∧ allb (anyb (test m)) (clause_list p) = True
+proof -
+  have size: length bits = variable_count p
+    using accepted
+    by (auto simp: accepts_model.def strengthened.def)
+  have admitted: admit m = True
+   and tests: ∀l ← assignment_literals bits. test m l = True
+    using checked assignment_complete[OF size] returned
+    by (auto simp: checked_models.def)
+  have satisfied: Verification.valuation bits ⊨ clause_list p
+    using accepts_model_satisfies[OF accepted]
+    by (simp add: strengthened.def)
+  have bounded: bounded_variables (variable_count p) (clause_list p)
+    using accepts_model_well_formed[OF accepted]
+    by (auto simp: strengthened.def well_formed.def bounded_variables.def list.every_member)
+  have passed: anyb (test m) c = True if member: c ∈ clause_list p for c
+  proof -
+    obtain l where present: l ∈ c
+               and holds: evaluate_literal (Verification.valuation bits) l = True
+      using satisfies_member[OF satisfied member]
+      by (auto simp: satisfies_clause_iff any_member true_iff)
+    have literal_index l < length bits
+      using size bounded member present
+      by (auto simp: bounded_variables.def list.every_member)
+    then have l ∈ assignment_literals bits
+      using holds
+      by (simp add: assignment_member)
+    then show ?thesis
+      using tests present
+      by (auto simp: list.every_member any_member true_iff)
+  qed
+  show ?thesis
+    using passed admitted
+    by (auto simp: list.every_member true_iff)
+qed
+
+/// The original clauses pass the model tests irrespective of which
+/// theory lemmas have been added to the Boolean problem.
+lemma search_modulo_loop_tests:
+  assumes checked: checked_models (variable_count p) admit test callback
+      and returned: search_modulo_loop callback p extra fuel = Sat m
+    shows admit m = True ∧ allb (anyb (test m)) (clause_list p) = True
+using returned
+proof (induct fuel arbitrary: extra)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc k learned)
+  let ?q = strengthened p learned
+  obtain bits where found: solve (Suc k) ?q = Sat bits
+    using Suc.prems
+    by (cases (solve (Suc k) ?q); auto)
+  have certified: certify ?q (search (Suc k) ?q) = Sat bits
+    using found
+    by (simp only: solve.def)
+  have accepted: accepts_model ?q bits = True
+    by (rule certify_accepts_model[OF certified])
+  show ?case
+    using Suc.prems Suc.IH found assignment_tests[OF accepted checked]
+    by (cases (callback (assignment_literals bits)); auto)
+qed
+
+/// Every returned model passes admission and the input clause tests.
+theorem search_modulo_sat_checked:
+  assumes checked: checked_models (variable_count p) admit test callback
+      and returned: search_modulo callback fuel p = Sat m
+    shows admit m = True ∧ allb (anyb (test m)) (clause_list p) = True
+using returned
+by (simp only: search_modulo.def;
+  rule search_modulo_loop_tests[OF checked, where extra = [] and fuel = fuel]; auto)
+
+section Progress
+
+/// Count Boolean models of the input and the theory lemmas. Only lists
+/// of exactly the declared length count. This measure is for the proof
+/// of termination and is never computed by the solver.
+def remaining_models : problem → list (clause ℕ × γ) → ℕ where
+  remaining_models p extra =
+    length (filter (λbits. length bits == variable_count p &&
+      evaluate (Verification.valuation bits) (clause_list (strengthened p extra)))
+      (bounded_lists [False; True] (variable_count p)))
+
+/// Adding a theory lemma which is false on the current Boolean model
+/// excludes that model and introduces none.
+lemma conflict_decreases:
+  assumes checked: checked_conflicts (variable_count p) validate callback
+      and accepted: accepts_model (strengthened p extra) bits = True
+      and conflict: callback (assignment_literals bits) = Verdict.Conflict c g
+    shows remaining_models p ((c, g) # extra) < remaining_models p extra
+proof -
+  let ?extended = (c, g) # extra
+  let ?kept = λlearned bs. length bs == variable_count p &&
+      evaluate (Verification.valuation bs) (clause_list (strengthened p learned))
+  let ?words = bounded_lists [False; True] (variable_count p)
+  have size: length bits = variable_count p
+    using accepted
+    by (auto simp: accepts_model.def strengthened.def)
+  have alphabet: b ∈ [False; True] for b
+    by (cases b) simp
+  have listed: bits ∈ ?words
+    using size alphabet
+    by (auto simp: member_bounded_lists)
+  have contrary: ∀l ← c. negate_literal l ∈ assignment_literals bits
+    using checked assignment_complete[OF size] conflict
+    by (auto simp: checked_conflicts.def)
+  have rejected: ¬Verification.valuation bits ⊨ c
+    using contrary
+    by (auto simp: satisfies_clause_iff any_member list.every_member assignment_member true_iff)
+  have weaker: ∀bs. bs ∈ ?words ⇒ lift (?kept ?extended bs) ⇒ lift (?kept extra bs)
+    by (auto simp: strengthened.def uncurry.def)
+  have dropped: ¬lift (?kept ?extended bits)
+    using rejected
+    by (simp add: strengthened.def uncurry.def satisfies_clause.def)
+  have retained: lift (?kept extra bits)
+    using accepts_model_satisfies[OF accepted] size
+    by (simp add: satisfies.def)
+  show ?thesis
+    using length_filter_strict_mono[OF weaker listed dropped retained]
+    by (simp only: remaining_models.def)
+qed
+
+/// A theory conflict preserves the variable bound. All the literals
+/// of the new clause come from the checked Boolean assignment.
+lemma conflict_preserves_bound:
+  assumes formed: well_formed (strengthened p extra)
+      and bounded: ∀l ← c. literal_index l < variable_count p
+    shows well_formed (strengthened p ((c, g) # extra))
+using formed bounded
+by (auto simp: strengthened.def well_formed.def bounded_variables.def uncurry.def)
+
+/// Each conflict removes at least one Boolean model and consumes
+/// one unit of fuel. The variable count does not change, so the same
+/// CDCL bound suffices for every strengthened problem.
+lemma search_modulo_loop_limit:
+  assumes checked: checked_conflicts (variable_count p) validate callback
+      and productive: productive_check (variable_count p) callback
+      and formed: well_formed (strengthened p extra)
+      and enough: search_limit (variable_count p) + Suc (remaining_models p extra) ≤ fuel
+    shows search_modulo_loop callback p extra fuel ≠ Unknown
+using formed enough
+proof (induct fuel arbitrary: extra)
+  case Zero
+  then show ?case
+    by omega
+next
+  case (Suc k learned)
+  let ?q = strengthened p learned
+  have size: variable_count ?q = variable_count p
+    by (simp add: strengthened.def)
+  have budget: search_limit (variable_count ?q) ≤ Suc k
+    using size Suc.prems(2)
+    by (simp only: size; omega)
+  have decisive: solve (Suc k) ?q ≠ Unknown
+    by (rule solve_limit[OF Suc.prems(1) budget])
+  show ?case
+  proof (cases (solve (Suc k) ?q))
+    case Unknown
+    then show ?thesis
+      using decisive
+      by simp
+  next
+    case (Unsat ss)
+    then show ?thesis
+      by simp
+  next
+    case (Sat bits)
+    have certified: certify ?q (search (Suc k) ?q) = Sat bits
+      using Sat
+      by (simp only: solve.def)
+    have accepted: accepts_model ?q bits = True
+      by (rule certify_accepts_model[OF certified])
+    have length: length bits = variable_count p
+      using accepted
+      by (auto simp: accepts_model.def strengthened.def)
+    show ?thesis
+    proof (cases (callback (assignment_literals bits)))
+      case Unknown
+      then show ?thesis
+        using productive assignment_complete[OF length]
+        by (auto simp: productive_check.def)
+    next
+      case (Consistent m)
+      then show ?thesis
+        using Sat
+        by simp
+    next
+      case (Conflict c g)
+      let ?extended = (c, g) # learned
+      have smaller: remaining_models p ?extended < remaining_models p learned
+        by (rule conflict_decreases[OF checked accepted Conflict])
+      have remaining: search_limit (variable_count p) + Suc (remaining_models p ?extended) ≤ k
+        using smaller Suc.prems(2)
+        by omega
+      have bounded: ∀l ← c. literal_index l < variable_count p
+        using conflict_valid[OF checked length Conflict]
+        by simp
+      have next_problem: well_formed (strengthened p ?extended)
+        by (rule conflict_preserves_bound[OF Suc.prems(1) bounded])
+      show ?thesis
+        using Suc.IH[OF next_problem remaining] Sat Conflict
+        by simp
+    qed
+  qed
+qed
+
+/// A sufficient budget for the theory search. The extra unit covers
+/// the final Boolean call after the last possible theory conflict.
+def modulo_limit : problem → ℕ where
+  modulo_limit p =
+    search_limit (variable_count p) + Suc (remaining_models p ([] : list (clause ℕ × unit)))
+
+/// With a productive theory solver the Boolean model count bounds
+/// the number of conflicts before the search must return an answer.
+theorem search_modulo_limit:
+    fixes callback : list (literal ℕ) → response ν γ
+  assumes formed: well_formed p
+      and checked: checked_conflicts (variable_count p) validate callback
+      and productive: productive_check (variable_count p) callback
+      and enough: modulo_limit p ≤ fuel
+    shows search_modulo callback fuel p ≠ Unknown
+proof -
+  let ?start = ([] : list (clause ℕ × γ))
+  have initial: well_formed (strengthened p ?start)
+    using formed
+    by (simp add: strengthened.def well_formed.def)
+  have budget: search_limit (variable_count p) + Suc (remaining_models p ?start) ≤ fuel
+    using enough
+    by (simp add: modulo_limit.def remaining_models.def strengthened.def)
+  show ?thesis
+    using search_modulo_loop_limit[OF checked productive initial budget]
+    by (simp only: search_modulo.def)
+qed
+
+/// A productive theory solver decides the original problem for every
+/// sufficiently large budget.
+theorem search_modulo_sufficient_fuel:
+    fixes callback : list (literal ℕ) → response ν γ
+  assumes formed: well_formed p
+      and checked: checked_conflicts (variable_count p) validate callback
+      and productive: productive_check (variable_count p) callback
+    shows ∃bound. ∀fuel ≥ bound. search_modulo callback fuel p ≠ Unknown
+using search_modulo_limit[OF formed checked productive]
+by (witness (modulo_limit p); auto)

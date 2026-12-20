@@ -1,0 +1,432 @@
+/// Growing a decision tree with any rule for the splits and any rule for the leaves.
+///
+/// The trainer works greedily from the root. The *split rule* sees the samples of a
+/// node and chooses a test, or nothing. A chosen test sends each sample to one of two
+/// subtrees, which are grown on their own samples. Where nothing is chosen, or the
+/// depth limit is reached, the *leaf rule* turns the samples into an answer
+/// ([`grow_tree`]). Nothing is pruned.
+///
+/// If the leaf rule minimises loss on its own samples, the tree does at
+/// least as well on the training sample as any constant answer
+/// ([`grow_tree_loss_le_constant`]). Raising the depth limit cannot increase
+/// training loss ([`grow_tree_deeper`]). If every split divides the samples
+/// and the leaf rule is correct whenever no split is chosen, a depth limit
+/// of at least the sample count suffices for perfect training accuracy
+/// ([`grow_tree_consistent`]).
+///
+/// [`least_cost_split`] considers tests that divide the samples and minimises
+/// the sum of the two resulting costs. It looks only one split ahead, so
+/// the tree need not be optimal for its depth.
+theory MachineLearning.DecisionTree.Growth where
+
+open import Algebra.BigOperators.List as ListOperators
+open import Algebra.BigOperators.Ordered.Grouping
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Extremum
+open import Data.Maybe.Basic
+open import Data.Tree.Decision
+open import Foundations.Decidability
+open import Function.Basic
+open import Order.Linear
+
+/// Whether a Boolean test takes both values on a list of samples.
+def divides : (σ → bool) → list σ → bool where
+  divides test samples = anyb test samples && anyb (negate ∘ test) samples
+
+/// Each side of a dividing test holds fewer samples.
+lemma divides_shorter:
+    fixes test : σ → bool
+      and samples : list σ
+  assumes divided: lift (divides test samples)
+    shows length (filter test samples) < length samples ∧
+      length (filter (negate ∘ test) samples) < length samples
+proof -
+  obtain accepted where accepted_member: accepted ∈ samples
+                    and passes: lift (test accepted)
+    using divided
+    by (auto simp: divides.def anyb_member)
+  obtain rejected where rejected_member: rejected ∈ samples
+                    and fails: ¬lift (test rejected)
+    using divided
+    by (auto simp: divides.def anyb_member)
+  have all: filter (constant True) samples = samples
+    by (rule filter_true)
+  have accepted_shorter: length (filter test samples) < length (filter (constant True) samples)
+    by (rule length_filter_strict_mono[where x = rejected]; auto simp: rejected_member fails constant.def)
+  have rejected_shorter: length (filter (negate ∘ test) samples) < length (filter (constant True) samples)
+    by (rule length_filter_strict_mono[where x = accepted]; auto simp: accepted_member passes constant.def)
+  show ?thesis
+    using accepted_shorter rejected_shorter
+    by (simp only: all)
+qed
+
+/// A test that tells two of the samples apart divides them.
+lemma divides_apart:
+    fixes test : σ → bool
+      and samples : list σ
+  assumes first_member: first ∈ samples
+      and second_member: second ∈ samples
+      and differs: test first ≠ test second
+    shows lift (divides test samples)
+using first_member second_member differs
+by (cases (test first); cases (test second); auto simp: divides.def anyb_member)
+
+/// A test that does not divide the samples takes one value on all of them.
+lemma undivided_side:
+    fixes test : σ → bool
+      and samples : list σ
+  assumes undivided: divides test samples = False
+    shows (∀s. s ∈ samples ⇒ test s = True) ∨ ∀s. s ∈ samples ⇒ test s = False
+proof (cases (anyb test samples))
+  case True
+  have none: anyb (negate ∘ test) samples = False
+    using undivided
+    by (simp add: divides.def True)
+  have test s = True if member: s ∈ samples for s
+  proof (cases (test s))
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    have lift (anyb (negate ∘ test) samples)
+      using member False
+      by (auto simp: anyb_member)
+    then show ?thesis
+      by (simp add: none)
+  qed
+  then show ?thesis
+    by blast
+next
+  case False
+  have test s = False if member: s ∈ samples for s
+  proof (cases (test s))
+    case True
+    have lift (anyb test samples)
+      using member True
+      by (auto simp: anyb_member)
+    then show ?thesis
+      by (simp add: False)
+  next
+    case False
+    then show ?thesis
+      by simp
+  qed
+  then show ?thesis
+    by blast
+qed
+
+/// Grow a tree of at most the given depth on the samples.
+fun grow_tree : (list σ → maybe κ) → (list σ → α) → (κ → σ → bool) → ℕ → list σ → decision_tree κ α where
+  grow_tree choose leaf test Zero samples = DecisionLeaf (leaf samples) |
+  grow_tree choose leaf test (Suc depth) samples =
+    (case choose samples of
+      Nothing ⇒ DecisionLeaf (leaf samples) |
+      Just split ⇒ DecisionBranch split
+        (grow_tree choose leaf test depth (filter (negate ∘ test split) samples))
+        (grow_tree choose leaf test depth (filter (test split) samples)))
+
+/// Where a test is chosen, the tree branches on it.
+lemma grow_tree_branch:
+  assumes chosen: choose samples = Just split
+    shows grow_tree choose leaf test (Suc depth) samples =
+      DecisionBranch split
+        (grow_tree choose leaf test depth (filter (negate ∘ test split) samples))
+        (grow_tree choose leaf test depth (filter (test split) samples))
+by (simp add: chosen)
+
+/// Applying a function to what the leaf rule gives applies it to every prediction.
+lemma grow_tree_leaf_function:
+  fixes choose : list σ → maybe κ
+    and leaf : list σ → α
+    and g : α → β
+    and test : κ → σ → bool
+    and depth : ℕ
+    and samples : list σ
+    and s : σ
+  shows decision_evaluate test (grow_tree choose (λpart. g (leaf part)) test depth samples) s =
+    g (decision_evaluate test (grow_tree choose leaf test depth samples) s)
+proof (induct depth arbitrary: samples)
+  case (Zero part)
+  show ?case
+    by simp
+next
+  case (Suc limit part)
+  show ?case
+    by (cases (choose part)) (auto simp: Suc.IH)
+qed
+
+/// The loss of a branch is the sum of the losses of its subtrees, each on the
+/// samples that reach it.
+lemma branch_loss:
+  fixes γ : {additive_comm_monoid}
+    and loss : α → σ → γ
+    and test : κ → σ → bool
+  shows (Σs ← samples. loss (decision_evaluate test (DecisionBranch split left right) s) s) =
+    (Σs ← filter (test split) samples. loss (decision_evaluate test right s) s) +
+      (Σs ← filter (negate ∘ test split) samples. loss (decision_evaluate test left s) s)
+proof -
+  let ?tree = decision_evaluate test (DecisionBranch split left right)
+  have accepted: (Σs ← filter (test split) samples. loss (?tree s) s) =
+      (Σs ← filter (test split) samples. loss (decision_evaluate test right s) s)
+    by (rule ListOperators.sum_congruence; auto simp: true_iff)
+  have rejected: (Σs ← filter (negate ∘ test split) samples. loss (?tree s) s) =
+      (Σs ← filter (negate ∘ test split) samples. loss (decision_evaluate test left s) s)
+    by (rule ListOperators.sum_congruence; auto simp: true_iff false_iff)
+  show ?thesis
+    by (simp only: sum_filter_complement[where P = test split and xs = samples] accepted rejected)
+qed
+
+/// The training loss of a grown tree is at most that of any constant answer.
+theorem grow_tree_loss_le_constant:
+    fixes γ : {ordered_additive_comm_monoid}
+      and loss : α → σ → γ
+      and choose : list σ → maybe κ
+      and leaf : list σ → α
+      and test : κ → σ → bool
+      and depth : ℕ
+      and samples : list σ
+      and answer : α
+  assumes best: ∀part other. (Σs ← part. loss (leaf part) s) ≤ (Σs ← part. loss other s)
+    shows (Σs ← samples. loss (decision_evaluate test (grow_tree choose leaf test depth samples) s) s) ≤
+      (Σs ← samples. loss answer s)
+proof (induct depth arbitrary: samples)
+  case (Zero part)
+  show ?case
+    by (simp; rule best)
+next
+  case (Suc limit part)
+  show ?case
+  proof (cases (choose part))
+    case Nothing
+    show ?thesis
+      by (simp add: Nothing; rule best)
+  next
+    case (Just split)
+    show ?thesis
+      by (simp only: grow_tree_branch[OF Just] branch_loss
+        sum_filter_complement[where P = test split and xs = part and f = loss answer];
+        rule add_mono; rule Suc.IH)
+  qed
+qed
+
+/// A greater depth limit does not increase the training loss.
+theorem grow_tree_deeper:
+    fixes γ : {ordered_additive_comm_monoid}
+      and loss : α → σ → γ
+      and choose : list σ → maybe κ
+      and leaf : list σ → α
+      and test : κ → σ → bool
+      and shallow deep : ℕ
+      and samples : list σ
+  assumes best: ∀part other. (Σs ← part. loss (leaf part) s) ≤ (Σs ← part. loss other s)
+      and deeper: shallow ≤ deep
+    shows (Σs ← samples. loss (decision_evaluate test (grow_tree choose leaf test deep samples) s) s) ≤
+      (Σs ← samples. loss (decision_evaluate test (grow_tree choose leaf test shallow samples) s) s)
+using deeper
+proof (induct shallow arbitrary: deep samples)
+  case (Zero limit part)
+  show ?case
+    using grow_tree_loss_le_constant[OF best, where depth = limit and samples = part and answer = leaf part]
+    by simp
+next
+  case (Suc bound limit part)
+  obtain rest where limit: limit = Suc rest
+                and below: bound ≤ rest
+    using Suc.prems
+    by (cases limit) auto
+  show ?case
+  proof (cases (choose part))
+    case Nothing
+    show ?thesis
+      by (simp add: limit Nothing)
+  next
+    case (Just split)
+    show ?thesis
+      by (simp only: limit grow_tree_branch[OF Just] branch_loss; rule add_mono; rule Suc.IH[OF below])
+  qed
+qed
+
+/// A grown tree uses only tests that the split rule can choose.
+theorem grow_tree_tests:
+    fixes choose : list σ → maybe κ
+      and test : κ → σ → bool
+      and samples : list σ
+  assumes chosen: ∀part split. choose part = Just split ⇒ split ∈ candidates
+      and used: split ∈ decision_tests (grow_tree choose leaf test depth samples)
+    shows split ∈ candidates
+using used
+proof (induct depth arbitrary: samples)
+  case (Zero part)
+  then show ?case
+    by simp
+next
+  case (Suc limit part)
+  show ?case
+  proof (cases (choose part))
+    case Nothing
+    show ?thesis
+      using Suc.prems
+      by (simp add: Nothing)
+  next
+    case (Just first)
+    have candidate: first ∈ candidates
+      by (rule chosen[OF Just])
+    show ?thesis
+      using Suc.prems Suc.IH candidate
+      by (auto simp: Just member_append)
+  qed
+qed
+
+/// A tree grown to a depth of at least the number of samples is correct on every
+/// sample, if each chosen test divides the samples of its node and the leaf rule
+/// is correct on samples for which no test is chosen.
+theorem grow_tree_consistent:
+    fixes choose : list σ → maybe κ
+      and leaf : list σ → α
+      and test : κ → σ → bool
+      and correct : α → σ → prop
+      and depth : ℕ
+      and samples : list σ
+  assumes leaves: ∀part. (∀s. s ∈ part ⇒ s ∈ samples) ⇒ choose part = Nothing ⇒
+        ∀s. s ∈ part ⇒ correct (leaf part) s
+      and divided: ∀part split. choose part = Just split ⇒ lift (divides (test split) part)
+      and enough: length samples ≤ depth
+    shows ∀s. s ∈ samples ⇒ correct (decision_evaluate test (grow_tree choose leaf test depth samples) s) s
+using leaves enough
+proof (induct depth arbitrary: samples)
+  case (Zero part s)
+  show ?case
+    using Zero.prems(2) Zero.prems(3)
+    by (cases part) auto
+next
+  case (Suc limit part s)
+  show ?case
+  proof (cases (choose part))
+    case Nothing
+    show ?thesis
+      using Suc.prems(1)[of part] Suc.prems(3)
+      by (simp add: Nothing)
+  next
+    case (Just split)
+    have accepted_short: length (filter (test split) part) ≤ limit
+      using divides_shorter[OF divided[OF Just]] Suc.prems(2)
+      by arith
+    have rejected_short: length (filter (negate ∘ test split) part) ≤ limit
+      using divides_shorter[OF divided[OF Just]] Suc.prems(2)
+      by arith
+    have narrowed: ∀piece. (∀s. s ∈ piece ⇒ s ∈ filter keep part) ⇒ choose piece = Nothing ⇒
+        ∀s. s ∈ piece ⇒ correct (leaf piece) s for keep
+      using Suc.prems(1)
+      by (simp only: member_filter; iprover)
+    show ?thesis
+      using Suc.IH[OF narrowed accepted_short, of s] Suc.IH[OF narrowed rejected_short, of s] Suc.prems(3)
+      by (cases (test split s)) (auto simp: Just)
+  qed
+qed
+
+/// Choose a dividing test that minimises the sum of the two child costs.
+/// Return `Nothing` if the parent cost is non-positive or no test divides
+/// the samples.
+def least_cost_split : (zero γ, plus γ, decidable_order γ) ⇒
+    (list σ → γ) → (κ → σ → bool) → list κ → list σ → maybe κ where
+  least_cost_split cost test candidates samples =
+    if cost samples ≤? 0 then Nothing
+    else select_least (λsplit. cost (filter (test split) samples) + cost (filter (negate ∘ test split) samples))
+      (filter (λsplit. divides (test split) samples) candidates)
+
+/// A chosen test is a candidate and divides the samples.
+lemma least_cost_split_divides:
+    fixes γ : {zero, plus, decidable_order}
+      and cost : list σ → γ
+      and test : κ → σ → bool
+  assumes chosen: least_cost_split cost test candidates samples = Just split
+    shows split ∈ candidates ∧ lift (divides (test split) samples)
+proof (cases (cost samples ≤? 0))
+  case True
+  show ?thesis
+    using chosen
+    by (simp add: least_cost_split.def True)
+next
+  case False
+  have selected: select_least
+        (λsplit. cost (filter (test split) samples) + cost (filter (negate ∘ test split) samples))
+        (filter (λsplit. divides (test split) samples) candidates) = Just split
+    using chosen
+    by (simp add: least_cost_split.def False)
+  have split ∈ filter (λsplit. divides (test split) samples) candidates
+    by (rule select_least_member[OF selected])
+  then show ?thesis
+    by simp
+qed
+
+/// No dividing candidate leaves a smaller total cost than the chosen one.
+theorem least_cost_split_minimum:
+    fixes γ : {zero, plus, decidable_order}
+      and cost : list σ → γ
+      and test : κ → σ → bool
+  assumes chosen: least_cost_split cost test candidates samples = Just split
+      and candidate: other ∈ candidates
+      and divided: lift (divides (test other) samples)
+    shows cost (filter (test split) samples) + cost (filter (negate ∘ test split) samples) ≤
+      cost (filter (test other) samples) + cost (filter (negate ∘ test other) samples)
+proof (cases (cost samples ≤? 0))
+  case True
+  show ?thesis
+    using chosen
+    by (simp add: least_cost_split.def True)
+next
+  case False
+  have selected: select_least
+        (λsplit. cost (filter (test split) samples) + cost (filter (negate ∘ test split) samples))
+        (filter (λsplit. divides (test split) samples) candidates) = Just split
+    using chosen
+    by (simp add: least_cost_split.def False)
+  show ?thesis
+    by (rule select_least_le[OF selected]; simp add: candidate divided)
+qed
+
+/// Nothing is chosen only if the samples have no positive cost or no candidate
+/// divides them.
+lemma least_cost_split_nothing:
+    fixes γ : {zero, plus, decidable_order}
+      and cost : list σ → γ
+      and test : κ → σ → bool
+  assumes stopped: least_cost_split cost test candidates samples = Nothing
+      and candidate: split ∈ candidates
+      and divided: lift (divides (test split) samples)
+    shows cost samples ≤ 0
+proof (cases (cost samples ≤? 0))
+  case True
+  then show ?thesis
+    by (simp add: true_iff)
+next
+  case False
+  have empty: filter (λsplit. divides (test split) samples) candidates = []
+    using stopped
+    by (simp add: least_cost_split.def False)
+  have split ∈ filter (λsplit. divides (test split) samples) candidates
+    by (simp add: candidate divided)
+  then show ?thesis
+    by (simp add: empty)
+qed
+
+/// Nothing is chosen for samples of positive cost only if no candidate tells two of
+/// them apart.
+lemma least_cost_split_stopped:
+    fixes γ : {zero, plus, decidable_order}
+      and cost : list σ → γ
+      and test : κ → σ → bool
+  assumes stopped: least_cost_split cost test candidates samples = Nothing
+      and candidate: split ∈ candidates
+      and first_member: first ∈ samples
+      and second_member: second ∈ samples
+      and differs: test split first ≠ test split second
+    shows cost samples ≤ 0
+by (rule least_cost_split_nothing[OF stopped candidate];
+  rule divides_apart[where test = test split, OF first_member second_member differs])

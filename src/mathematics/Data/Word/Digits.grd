@@ -1,0 +1,1046 @@
+/// Machine words read digit by digit.
+///
+/// Digit $i$ of a word $x$ is its bit `x[i]`. Every operation that
+/// rearranges digits — resizing, slicing, subranges `x[hi : lo]`,
+/// concatenation `x ∥ y`, sign extension, field replacement, repetition and
+/// reversal — has a law here giving the digits of its result as a Boolean
+/// expression in the digits of its arguments, with the positions compared by
+/// `<?` and `≤?`.
+/// The `digits` method combines the laws with extensionality, so that equations
+/// such as `((resize (x ∥ y) : word 64)[63 : 32] : word 32) = x` are proved by
+/// comparing digits.
+///
+/// These operations cover the bit-vector prelude of Sail's Arm model: zero and
+/// sign extension are `resize` and `signed_resize`, vector slices are
+/// subranges, `@` is `∥`, `replicate_bits` is `repeat_digits`, Arm's
+/// `BitReverse` and `Reverse` are `reverse_digits` and `reverse_blocks`, a
+/// one-bit read `x[i]` is the bit read of [`theory@Data.Word.Bit`], and a
+/// single bit as a value is a word of width one, read by `word_boolean`.
+/// The loop by which Arm's pseudocode reverses digits, setting each digit of
+/// a word in turn, is `reverse_digits` ([`reverse_digits_fold`]).
+theory Data.Word.Digits where
+
+open import Algebra.Repetition
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bit
+open import Arithmetic.Natural.Bitwise
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Parity
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Boolean.Bitwise
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.Word.Bit
+open import Data.Word.Bitwise
+open import Data.Word.Bytes
+open import Data.Word.Field
+open import Data.Word.Mask
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Signed
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Order.Linear
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// Digit laws for the natural numbers that represent words.
+section Natural digits
+
+declare bit_mod_power [simp]
+
+/// The digits of a multiple of a power of two are those of the factor, moved up
+/// by the exponent.
+lemma bit_mul_power_shift [simp]:
+  fixes n k i : ℕ
+  shows bit (n ⋅ 2 ^ k) i = (k ≤? i && bit n (i - k))
+proof (cases (k ≤? i))
+  case True
+  have k ≤ i
+    using True
+    by simp
+  then have shape: k + (i - k) = i
+    by omega
+  have bit (n ⋅ 2 ^ k) (k + (i - k)) = bit n (i - k)
+    by (rule bit_mul_power)
+  then show ?thesis
+    by (simp only: True true_conjunction shape)
+next
+  case False
+  have i < k
+    using False
+    by simp
+  then show ?thesis
+    by (simp only: False false_conjunction bit_mul_power_below)
+qed
+
+/// The digits of `2 ^ k - 1` are the `k` lowest.
+lemma bit_power_minus_one [simp]:
+  fixes k i : ℕ
+  shows bit ((2 : ℕ) ^ k - 1) i = (i <? k)
+proof (cases (i <? k))
+  case True
+  have i < k
+    using True
+    by simp
+  then show ?thesis
+    by (simp only: True bit_mask_below)
+next
+  case False
+  have above: k ≤ i
+    using False
+    by simp
+  have positive: (2 : ℕ) ^ k ≠ Zero
+    by simp
+  have small: (2 : ℕ) ^ k - 1 < 2 ^ k
+    using positive
+    by omega
+  show ?thesis
+    by (simp only: False bit_above_bound[OF small above])
+qed
+
+/// Below a power of two, the digits of the complement `2 ^ k - 1 - m` are the
+/// negated digits of `m` below the power.
+lemma bit_power_complement:
+    fixes m k i : ℕ
+  assumes bounded: m < 2 ^ k
+    shows bit ((2 : ℕ) ^ k - 1 - m) i = (i <? k && notb (bit m i))
+proof -
+  have complement: (m XOR ((2 : ℕ) ^ k - 1)) = 2 ^ k - 1 - m
+    using bounded
+    by (rule bitwise_xor_mask)
+  have digits: bit ((2 : ℕ) ^ k - 1 - m) i = exclusive_or (bit m i) (i <? k)
+    by (simp only: complement[symmetric] bit_of_xor bit_power_minus_one)
+  show ?thesis
+  proof (cases (i <? k))
+    case True
+    show ?thesis
+      by (cases (bit m i)) (simp add: digits True)
+  next
+    case False
+    have k ≤ i
+      using False
+      by simp
+    then have clear: bit m i = False
+      by (rule bit_above_bound[OF bounded])
+    show ?thesis
+      by (simp add: digits False clear)
+  qed
+qed
+
+/// The sign digits that sign extension adds above the old width.
+lemma sign_digits:
+  fixes m n : ℕ
+  shows (2 : ℕ) ^ n - 2 ^ m = (2 ^ (n - m) - 1) ⋅ 2 ^ m
+proof (cases (m ≤ n))
+  case True
+  have exponent: m + (n - m) = n
+    using True
+    by omega
+  have whole: (2 : ℕ) ^ m ⋅ 2 ^ (n - m) = 2 ^ n
+    by (simp only: power_add[symmetric] exponent)
+  have (2 : ℕ) ^ n - 2 ^ m = 2 ^ m ⋅ 2 ^ (n - m) - 2 ^ m ⋅ 1
+    by (simp only: whole; simp)
+  also have ... = 2 ^ m ⋅ (2 ^ (n - m) - 1)
+    by (rule mul_sub[symmetric])
+  also have ... = (2 ^ (n - m) - 1) ⋅ 2 ^ m
+    by ring
+  finally show ?thesis
+    by (exact this)
+next
+  case False
+  have smaller: n ≤ m
+    using False
+    by omega
+  have shrink: (2 : ℕ) ^ n ≤ 2 ^ m
+    using power_le_power[of 2 n m] smaller
+    by simp
+  have left: (2 : ℕ) ^ n - 2 ^ m = Zero
+    using shrink
+    by omega
+  have n - m = Zero
+    using False
+    by omega
+  then have right: ((2 : ℕ) ^ (n - m) - 1) ⋅ 2 ^ m = Zero
+    by simp
+  show ?thesis
+    by (simp only: left right)
+qed
+
+/// Digits at equal positions agree: the last step of a digit-by-digit proof
+/// whose positions differ only by arithmetic.
+lemma bit_same_position:
+    fixes n i j : ℕ
+  assumes i = j
+    shows bit n i = bit n j
+using assms
+by simp
+
+/// Evaluating the position tests that digit laws produce.
+section Position tests
+
+/// A strict comparison that holds evaluates its test to `True`.
+lemma compare_less_holds [simp]:
+    fixes α : {decidable_order}
+      and x y : α
+  assumes x < y
+    shows (x <? y) = True
+using assms
+by simp
+
+/// A strict comparison that fails evaluates its test to `False`.
+lemma compare_less_fails [simp]:
+    fixes α : {decidable_order}
+      and x y : α
+  assumes ¬x < y
+    shows (x <? y) = False
+using assms
+by (simp add: not_less_iff)
+
+/// From a lower bound `k ≤ i`, comparing `i - k` with `n` is comparing `i` with
+/// `k + n`.
+lemma compare_less_subtract:
+    fixes i k n : ℕ
+  assumes low: k ≤ i
+    shows (i - k <? n) = (i <? k + n)
+proof (cases (i < k + n))
+  case True
+  have i - k < n
+    using True low
+    by omega
+  then show ?thesis
+    using True
+    by simp
+next
+  case False
+  have ¬i - k < n
+    using False low
+    by omega
+  then show ?thesis
+    using False
+    by simp
+qed
+
+/// The digits of complements, concatenations, sign extensions and field
+/// replacements.
+section Word operations
+
+/// A bit of a conjunction is the conjunction of the bits.
+lemma bit_word_and:
+  fixes x y : word α
+    and α : {dimension}
+  shows (x AND y)[i] = (x[i] && y[i])
+by (simp only: unsigned_and bit_of_and)
+
+/// A bit of a disjunction is the disjunction of the bits.
+lemma bit_word_or:
+  fixes x y : word α
+    and α : {dimension}
+  shows (x OR y)[i] = (x[i] || y[i])
+by (simp only: unsigned_or bit_of_or)
+
+/// A bit of an exclusive disjunction is the exclusive disjunction of the bits.
+lemma bit_word_xor:
+  fixes x y : word α
+    and α : {dimension}
+  shows (x XOR y)[i] = exclusive_or x[i] y[i]
+by (simp only: unsigned_xor bit_of_xor)
+
+/// A left shift by `k` moves bit `i - k` to position `i`: the positions below
+/// `k` are cleared, and the bits shifted past the width are dropped.
+lemma bit_shift_left:
+  fixes x : word α
+    and α : {dimension}
+  shows (x << k)[i] = (i <? dimension_of (univ : set α) && k ≤? i && x[i - k])
+by (simp only: unsigned_shift_left bit_mod_power bit_mul_power_shift)
+
+/// A right shift by `k` moves bit `k + i` to position `i`.
+lemma bit_shift_right:
+  fixes x : word α
+    and α : {dimension}
+  shows (x >> k)[i] = x[k + i]
+by (simp only: unsigned_shift_right bit_div_power)
+
+/// Resizing keeps the bits below the new width and clears the rest: zero
+/// extension when the new width is larger, truncation when it is smaller.
+lemma bit_resize:
+  fixes x : word α
+    and α β : {dimension}
+  shows (resize x : word β)[i] = (i <? dimension_of (univ : set β) && x[i])
+by (simp only: unsigned_resize bit_mod_power)
+
+/// The bits of a slice from position `lo` are those of the word from `lo`
+/// upwards, below the width of the slice.
+lemma bit_slice:
+  fixes x : word α
+    and α β : {dimension}
+  shows (slice lo x : word β)[i] = (i <? dimension_of (univ : set β) && x[lo + i])
+by (simp only: unsigned_slice bit_mod_power bit_div_power)
+
+/// The digits of a complement are the negated digits within the width.
+lemma bit_complement [simp]:
+  fixes x : word α
+    and α : {dimension}
+  shows (NOT x)[i] = (i <? dimension_of (univ : set α) && notb x[i])
+by (simp only: unsigned_not width.def bit_power_complement[OF unsigned_less_modulus])
+
+/// The digits of a concatenation `x ∥ y` are those of `y` below its width and
+/// those of `x` from there upwards.
+lemma bit_concatenate [simp]:
+  fixes x : word α
+    and y : word β
+    and α β : {dimension}
+  shows (x ∥ y)[i] =
+    (if i <? dimension_of (univ : set β) then y[i]
+     else x[i - dimension_of (univ : set β)])
+by (simp only: unsigned_concatenate bit_shifted_add[OF unsigned_less_modulus])
+
+/// The value of a sign extension: the old value with the sign digits above
+/// the old width, reduced to the new width.
+lemma unsigned_signed_resize:
+  fixes x : word α
+    and α β : {dimension}
+  shows unsigned (signed_resize x : word β) =
+    ((if most_significant x then 2 ^ (dimension_of (univ : set β) - dimension_of (univ : set α)) - 1 else 0) ⋅
+      2 ^ dimension_of (univ : set α) + unsigned x) mod 2 ^ dimension_of (univ : set β)
+proof (cases (most_significant x))
+  case True
+  have (signed_resize x : word β) = from_natural (unsigned x +
+      (2 ^ dimension_of (univ : set β) - 2 ^ dimension_of (univ : set α)))
+    by (simp only: signed_resize.def width.def True bool.case.simps)
+  then show ?thesis
+    by (simp only: unsigned_from_natural sign_digits True bool.case.simps add_comm)
+next
+  case False
+  have (signed_resize x : word β) = from_natural (unsigned x + 0)
+    by (simp only: signed_resize.def False bool.case.simps)
+  then show ?thesis
+    by (simp only: False bool.case.simps; simp)
+qed
+
+/// The digits of a sign extension are those of the word below the old width
+/// and copies of its sign from there up to the new width.
+lemma bit_signed_resize [simp]:
+  fixes x : word α
+    and α β : {dimension}
+  shows (signed_resize x : word β)[i] =
+    (i <? dimension_of (univ : set β) &&
+      (if i <? dimension_of (univ : set α) then x[i] else most_significant x))
+proof -
+  let ?sign = (if most_significant x then 2 ^ (dimension_of (univ : set β) - dimension_of (univ : set α)) - 1 else 0 : ℕ)
+  have digits: (signed_resize x : word β)[i] =
+      (i <? dimension_of (univ : set β) &&
+        (if i <? dimension_of (univ : set α) then x[i]
+         else bit ?sign (i - dimension_of (univ : set α))))
+    by (simp only: unsigned_signed_resize bit_mod_power bit_shifted_add[OF unsigned_less_modulus])
+  have sign: i < dimension_of (univ : set β) ∧ dimension_of (univ : set α) ≤ i ⇒
+      bit ?sign (i - dimension_of (univ : set α)) = most_significant x
+  proof
+    assume range: i < dimension_of (univ : set β) ∧ dimension_of (univ : set α) ≤ i
+    have inside: i - dimension_of (univ : set α) < dimension_of (univ : set β) - dimension_of (univ : set α)
+      using range
+      by omega
+    show bit ?sign (i - dimension_of (univ : set α)) = most_significant x
+      using inside
+      by (cases (most_significant x)) auto
+  qed
+  show ?thesis
+    using sign
+    by (cases (i <? dimension_of (univ : set β)); cases (i <? dimension_of (univ : set α))) (auto simp: digits)
+qed
+
+/// The digits of a field replacement are those of the field inside it, within
+/// the word, and those of the old word elsewhere.
+lemma bit_replace_field [simp]:
+  fixes old : word α
+    and value : word β
+    and α β : {dimension}
+  shows (replace_field old offset value)[i] =
+    (if offset ≤? i && i <? offset + dimension_of (univ : set β)
+     then i <? dimension_of (univ : set α) && value[i - offset]
+     else old[i])
+proof -
+  have bounded: ((2 ^ dimension_of (univ : set β) - 1) mod 2 ^ dimension_of (univ : set α) ⋅ 2 ^ offset) mod 2 ^ dimension_of (univ : set α) < (2 : ℕ) ^ dimension_of (univ : set α)
+    by (rule remainder_less) simp
+  have inside: i < dimension_of (univ : set α) ⇒ i - offset < dimension_of (univ : set α)
+    by omega
+  have outside: ¬i < dimension_of (univ : set α) ⇒ old[i] = False
+    by (auto simp: not_less_iff intro: bit_unsigned_above)
+  have beyond: offset + dimension_of (univ : set β) ≤ i ⇒ value[i - offset] = False
+  proof
+    assume offset + dimension_of (univ : set β) ≤ i
+    then have dimension_of (univ : set β) ≤ i - offset
+      by omega
+    then show value[i - offset] = False
+      by (rule bit_unsigned_above)
+  qed
+  show ?thesis
+    by (cases (i < dimension_of (univ : set α)); cases (offset ≤ i))
+      (auto simp: replace_field.def mask.def bit_power_complement[OF bounded] compare_less_subtract inside outside beyond)
+qed
+
+/// Typed field replacement is the corresponding subrange update. Both
+/// operations clip writes at the destination width, even when the replacement
+/// word is wider than the destination.
+lemma replace_field_as_subrange_update:
+  fixes α β : {dimension}
+    and old : word α
+    and value : word β
+  shows replace_field old offset value =
+    old[offset + dimension_of (univ : set β) - 1 : offset := value]
+proof (rule word_equal_from_prefix)
+  have same: (replace_field old offset value)[i] =
+      old[offset + dimension_of (univ : set β) - 1 : offset := value][i]
+      if below: i < dimension_of (univ : set α)
+      for i : ℕ
+  proof -
+    have nonzero: dimension_of (univ : set β) ≠ Zero
+      by (rule dimension.positive)
+    have positive: 0 < dimension_of (univ : set β)
+      using nonzero
+      by omega
+    have upper: (i ≤? offset + dimension_of (univ : set β) - 1) =
+        (i <? offset + dimension_of (univ : set β))
+      using positive
+      by (simp only: boolean_eq_iff lift_compare lift_compare_less; omega)
+    show ?thesis
+      by (simp only: bit_replace_field bit_update_subrange[OF below] upper compare_less_holds[OF below]
+        true_conjunction)
+  qed
+  show ?thesis
+    by (intro; rule same; assumption)
+qed
+
+/// Repeating the digits of a word, as Arm's `Replicate` does.
+section Repetition
+
+/// The natural whose digits are `copies` copies of the `size` low digits of
+/// `value`.
+fun repeated_digits : ℕ → ℕ → ℕ → ℕ where
+  repeated_digits value size Zero = Zero |
+  repeated_digits value size (Suc copies) = repeated_digits value size copies ⋅ 2 ^ size + value
+
+/// Removing one block from a position above it leaves the position within the
+/// block unchanged.
+lemma mod_subtract_block:
+    fixes i size : ℕ
+  assumes above: size ≤ i
+    shows (i - size) mod size = i mod size
+proof -
+  have whole: size ⋅ 1 + (i - size) = i
+    using above
+    by (simp; omega)
+  have (size ⋅ 1 + (i - size)) mod size = (i - size) mod size
+    by (rule add_multiple_mod)
+  then show ?thesis
+    by (simp only: whole)
+qed
+
+/// The digits of a repetition are those of the block, read at the position
+/// within the block, below the total length.
+lemma bit_repeated_digits:
+    fixes value size copies : ℕ
+  assumes small: value < 2 ^ size
+    shows ∀i. bit (repeated_digits value size copies) i = (i <? copies ⋅ size && bit value (i mod size))
+proof (induct copies)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc count)
+  have expand: Suc count ⋅ size = size + count ⋅ size
+    by ring
+  show ?case
+  proof
+    fix i : ℕ
+    show bit (repeated_digits value size (Suc count)) i = (i <? Suc count ⋅ size && bit value (i mod size))
+    proof (cases (i < size))
+      case True
+      have i < size + count ⋅ size
+        using True
+        by omega
+      then show ?thesis
+        using True
+        by (simp add: bit_shifted_add[OF small] expand)
+    next
+      case False
+      have above: size ≤ i
+        using False
+        by omega
+      show ?thesis
+        using Suc.hyps False
+        by (simp add: bit_shifted_add[OF small] expand compare_less_subtract[OF above] mod_subtract_block[OF above])
+    qed
+  qed
+qed
+
+/// The digits of a word repeated to the width of another index type, lowest
+/// first: Sail's `replicate_bits`, written `Replicate` in Arm's pseudocode.
+def repeat_digits : (dimension α, dimension β) ⇒ word α → word β where
+  repeat_digits x = from_natural (repeated_digits (unsigned x) (width x) (dimension_of (univ : set β)))
+
+/// Digit `i` of a repetition is digit `i mod n` of the word of width `n`,
+/// below the new width.
+lemma bit_repeat_digits [simp]:
+  fixes x : word α
+    and α β : {dimension}
+  shows (repeat_digits x : word β)[i] =
+    (i <? dimension_of (univ : set β) && x[i mod dimension_of (univ : set α)])
+proof -
+  have small: unsigned x < 2 ^ width x
+    by (simp add: unsigned_less_modulus)
+  have digits: (repeat_digits x : word β)[i] =
+      (i <? dimension_of (univ : set β) &&
+        (i <? dimension_of (univ : set β) ⋅ width x && x[i mod width x]))
+    using bit_repeated_digits[OF small]
+    by (simp add: repeat_digits.def)
+  obtain e where shape: width x = Suc e
+    using width_suc[of x]
+    by auto
+  have expand: dimension_of (univ : set β) ⋅ Suc e = dimension_of (univ : set β) + dimension_of (univ : set β) ⋅ e
+    by ring
+  have long: i < dimension_of (univ : set β) ⇒ i < dimension_of (univ : set β) ⋅ width x
+    by (simp only: shape expand; omega)
+  show ?thesis
+    using long
+    by (cases (i < dimension_of (univ : set β))) (auto simp: digits width.def)
+qed
+
+/// The low `n` digits of a word repeated to the width of another index type,
+/// lowest first: Sail's `replicate_bits` of a word whose width `n` is known
+/// only at run time, held in a word of a fixed type with its digits from `n` up
+/// clear. Taking `n` to be the width of `x` gives `repeat_digits x`; taking it
+/// to be zero gives zero.
+def repeat_digits_from : (dimension α, dimension β) ⇒ ℕ → word α → word β where
+  repeat_digits_from n x = from_natural (repeated_digits (unsigned x mod 2 ^ n) n (dimension_of (univ : set β)))
+
+/// Repeating as many low digits as the word has is repeating the whole word.
+lemma repeat_digits_from_width:
+  fixes x : word α
+    and α β : {dimension}
+  shows (repeat_digits_from (width x) x : word β) = repeat_digits x
+by (simp add: repeat_digits_from.def repeat_digits.def)
+
+/// Digit `i` of a repetition of the low `n` digits is digit `i mod n` of the
+/// word, below the new width; every digit is clear when `n` is zero.
+lemma bit_repeat_digits_from [simp]:
+  fixes x : word α
+    and α β : {dimension}
+  shows (repeat_digits_from n x : word β)[i] =
+    (i <? dimension_of (univ : set β) && 0 <? n && x[i mod n])
+proof -
+  have small: unsigned x mod 2 ^ n < 2 ^ n
+    by (rule remainder_less; simp)
+  have digits: (repeat_digits_from n x : word β)[i] =
+      (i <? dimension_of (univ : set β) &&
+        (i <? dimension_of (univ : set β) ⋅ n && bit (unsigned x mod 2 ^ n) (i mod n)))
+    using bit_repeated_digits[OF small]
+    by (simp add: repeat_digits_from.def)
+  show ?thesis
+  proof (cases n)
+    case Zero
+    show ?thesis
+      by (simp only: digits; simp add: Zero bit_mod_power)
+  next
+    case (Suc e)
+    have within: i mod n < n
+      by (rule remainder_less; simp add: Suc)
+    have expand: dimension_of (univ : set β) ⋅ Suc e = dimension_of (univ : set β) + dimension_of (univ : set β) ⋅ e
+      by ring
+    have long: i < dimension_of (univ : set β) ⇒ i < dimension_of (univ : set β) ⋅ n
+      by (simp only: Suc expand; omega)
+    have positive: 0 < n
+      by (simp add: Suc)
+    show ?thesis
+      using long positive
+      by (simp only: digits bit_mod_power_below[OF within]; cases (i < dimension_of (univ : set β)); auto)
+  qed
+qed
+
+/// Reversing the digits of a word, or its blocks of digits, as Arm's
+/// `BitReverse` and `Reverse` do.
+section Reversal
+
+/// A word with its digits in reverse order: Arm's `BitReverse`, the `RBIT`
+/// instruction.
+def reverse_digits : dimension α ⇒ word α → word α where
+  reverse_digits x = from_natural (reversed_digits (unsigned x) (width x))
+
+/// Digit `i` of a reversed word is digit `n - 1 - i` of the word of width `n`.
+lemma bit_reverse_digits [simp]:
+  fixes x : word α
+    and α : {dimension}
+  shows (reverse_digits x)[i] =
+    (i <? dimension_of (univ : set α) && x[dimension_of (univ : set α) - 1 - i])
+proof -
+  have digits: bit (reversed_digits (unsigned x) (dimension_of (univ : set α))) i =
+      (i <? dimension_of (univ : set α) && x[dimension_of (univ : set α) - 1 - i])
+    using bit_reversed_digits
+    by blast
+  show ?thesis
+  proof (cases (i <? dimension_of (univ : set α)))
+    case True
+    show ?thesis
+      by (simp only: reverse_digits.def width.def unsigned_from_natural bit_mod_power digits True true_conjunction)
+  next
+    case False
+    show ?thesis
+      by (simp only: reverse_digits.def width.def unsigned_from_natural bit_mod_power digits False false_conjunction)
+  qed
+qed
+
+/// A word with its blocks of `size` digits in reverse order, the digits within
+/// each block kept: Arm's `Reverse`, behind `REV16`, `REV32` and `REV64`.
+/// Digits above the last whole block become zero.
+def reverse_blocks : dimension α ⇒ ℕ → word α → word α where
+  reverse_blocks size x = from_natural (reversed_blocks (unsigned x) size (width x div size))
+
+/// Digit `i` of a block reversal is the digit at the same place in the
+/// mirror-image block, within the whole blocks.
+lemma bit_reverse_blocks [simp]:
+  fixes x : word α
+    and α : {dimension}
+  shows (reverse_blocks size x)[i] =
+    (i <? size ⋅ (dimension_of (univ : set α) div size) &&
+      x[size ⋅ (dimension_of (univ : set α) div size - 1 - i div size) + i mod size])
+proof -
+  let ?blocks = dimension_of (univ : set α) div size
+  have digits: bit (reversed_blocks (unsigned x) size ?blocks) i =
+      (i <? size ⋅ ?blocks && x[size ⋅ (?blocks - 1 - i div size) + i mod size])
+    using bit_reversed_blocks
+    by blast
+  have whole: size ⋅ ?blocks ≤ dimension_of (univ : set α)
+    by (rule mul_div_le)
+  show ?thesis
+  proof (cases (i < size ⋅ ?blocks))
+    case True
+    have inside: i < dimension_of (univ : set α)
+      using True whole
+      by omega
+    show ?thesis
+      by (simp only: reverse_blocks.def width.def unsigned_from_natural bit_mod_power digits compare_less_holds[OF True] compare_less_holds[OF inside] true_conjunction)
+  next
+    case False
+    show ?thesis
+      by (simp only: reverse_blocks.def width.def unsigned_from_natural bit_mod_power digits compare_less_fails[OF False] false_conjunction; cases (i <? dimension_of (univ : set α))) simp
+  qed
+qed
+
+/// Reversing blocks of eight digits reverses the bytes.
+lemma reverse_blocks_eight:
+  fixes x : word α
+    and α : {dimension}
+  shows reverse_blocks 8 x = reverse_bytes x
+by (simp only: reverse_blocks.def reverse_bytes.def from_bytes_reverse_bytes)
+
+/// A single block as wide as the word is left in place.
+lemma reverse_blocks_width:
+  fixes x : word α
+    and α : {dimension}
+  shows reverse_blocks (dimension_of (univ : set α)) x = x
+proof -
+  have nonzero: dimension_of (univ : set α) ≠ Zero
+    by (simp add: dimension.positive)
+  have digit: (reverse_blocks (dimension_of (univ : set α)) x)[j] = x[j]
+      if below: j < dimension_of (univ : set α)
+      for j
+    by (simp only: bit_reverse_blocks div_self[OF nonzero] div_less[OF below] mod_less[OF below]; simp add: below)
+  show ?thesis
+    by (rule word_equal_from_prefix; intro; rule digit; assumption)
+qed
+
+/// Mirroring the blocks of `c = 8 ⋅ m` digits among `K` blocks moves digit
+/// `j`, at bit `j mod 8` of byte `s` of block `b`, to the same bit and byte of
+/// block `K - 1 - b`; that place lies within the `m ⋅ K` bytes, and reversing
+/// the bytes then moves it to the same bit of byte `m - 1 - s` of block `b`.
+lemma mirrored_byte_position:
+    fixes c m K j : ℕ
+  assumes bytes: c = 8 ⋅ m
+      and positive: 0 < m
+      and below: j < c ⋅ K
+    shows (c ⋅ (K - 1 - j div c) + j mod c <? 8 ⋅ (m ⋅ K)) = True ∧
+      8 ⋅ (m ⋅ K - 1 - (c ⋅ (K - 1 - j div c) + j mod c) div 8) + (c ⋅ (K - 1 - j div c) + j mod c) mod 8 =
+        8 ⋅ (m ⋅ (j div 8 div m) + (m - 1 - j div 8 mod m)) + j mod 8
+proof -
+  obtain b where block: j div 8 div m = b
+    by blast
+  obtain s where slot: j div 8 mod m = s
+    by blast
+  have nonzero: m ≠ Zero
+    using positive
+    by omega
+  have small: s < m
+    using remainder_less[OF nonzero, of (j div 8)]
+    by (simp only: slot)
+  have tail: j mod 8 < 8
+    by (rule remainder_less) simp
+  have byte_parts: 8 ⋅ (j div 8) + j mod 8 = j
+    by (rule reconstruction)
+  have container_parts: m ⋅ b + s = j div 8
+    using reconstruction[of m (j div 8)]
+    by (simp only: block slot)
+  have product: c ⋅ b = 8 ⋅ (m ⋅ b)
+    by (simp only: bytes mul_assoc)
+  have located: c ⋅ b + (8 ⋅ s + j mod 8) = j
+    using product byte_parts container_parts
+    by omega
+  have offset_small: 8 ⋅ s + j mod 8 < c
+    using small tail bytes
+    by omega
+  have block_position: j div c = b
+    by (rule quotient_of_parts[OF located offset_small])
+  have offset_position: j mod c = 8 ⋅ s + j mod 8
+    by (rule remainder_of_parts[OF located offset_small])
+  have container_nonzero: c ≠ Zero
+    using bytes positive
+    by omega
+  have j div c < K
+    using div_less_iff[OF container_nonzero] below
+    by blast
+  then have block_below: b < K
+    by (simp only: block_position)
+  have spread: K - 1 - b + b + 1 = K
+    using block_below
+    by omega
+  have expanded: m ⋅ (K - 1 - b + b + 1) = m ⋅ (K - 1 - b) + m ⋅ b + m
+    by (simp only: mul_add; simp)
+  have distributed: m ⋅ K = m ⋅ (K - 1 - b) + m ⋅ b + m
+    using expanded
+    by (simp only: spread)
+  have mirrored_product: c ⋅ (K - 1 - b) = 8 ⋅ (m ⋅ (K - 1 - b))
+    by (simp only: bytes mul_assoc)
+  have mirrored_parts: 8 ⋅ (m ⋅ (K - 1 - b) + s) + j mod 8 = c ⋅ (K - 1 - b) + (8 ⋅ s + j mod 8)
+    using mirrored_product
+    by omega
+  have mirrored_below: c ⋅ (K - 1 - b) + (8 ⋅ s + j mod 8) < 8 ⋅ (m ⋅ K)
+    using mirrored_parts distributed small tail
+    by omega
+  have place: 8 ⋅ (m ⋅ K - 1 - (m ⋅ (K - 1 - b) + s)) + j mod 8 = 8 ⋅ (m ⋅ b + (m - 1 - s)) + j mod 8
+    using distributed small
+    by omega
+  show ?thesis
+    by (simp only: block slot block_position offset_position quotient_of_parts[OF mirrored_parts tail]
+      remainder_of_parts[OF mirrored_parts tail] compare_less_holds[OF mirrored_below] place)
+qed
+
+/// Reversing the bytes of a word and then its blocks of `c = 8 ⋅ m` digits,
+/// when `K` such blocks fill the word, reverses the bytes within each block:
+/// digit `j`, in byte `s` of block `b`, is the same digit of byte
+/// `m - 1 - s` of block `b`. This is Arm's `REV16`, `REV32` and `REV64`.
+lemma bit_reverse_blocks_reverse_bytes:
+    fixes x : word α
+      and α : {dimension}
+  assumes bytes: c = 8 ⋅ m
+      and positive: 0 < m
+      and whole: dimension_of (univ : set α) = c ⋅ K
+      and below: j < dimension_of (univ : set α)
+    shows (reverse_blocks c (reverse_bytes x))[j] =
+      x[8 ⋅ (m ⋅ (j div 8 div m) + (m - 1 - j div 8 mod m)) + j mod 8]
+proof -
+  have container_nonzero: c ≠ Zero
+    using bytes positive
+    by omega
+  have eight_nonzero: (8 : ℕ) ≠ Zero
+    by simp
+  have scaled: c ⋅ K = 8 ⋅ (m ⋅ K)
+    by (simp only: bytes mul_assoc)
+  have containers: dimension_of (univ : set α) div c = K
+    by (simp only: whole exact_division[OF container_nonzero])
+  have byte_count: dimension_of (univ : set α) div 8 = m ⋅ K
+    by (simp only: whole scaled exact_division[OF eight_nonzero])
+  have inside: j < c ⋅ K
+    using below
+    by (simp only: whole)
+  show ?thesis
+    by (simp only: reverse_blocks_eight[symmetric] bit_reverse_blocks containers byte_count
+      compare_less_holds[OF inside] true_conjunction mirrored_byte_position[OF bytes positive inside])
+qed
+
+/// Words of width one are single digits, read by `word_boolean`.
+section Single digits
+
+/// The one-digit subrange `x[i : i]` reads digit `i`.
+lemma word_boolean_subrange [simp]:
+  fixes x : word α
+    and α : {dimension}
+  shows word_boolean (x[i : i] : word 1) = x[i]
+proof -
+  have width: Zero < Suc i - i
+    by omega
+  show ?thesis
+    by (simp only: word_boolean.def unsigned_subrange bit_mod_power bit_div_power; simp add: width)
+qed
+
+/// Shifting digit `i` to the bottom of a one-digit word reads it.
+lemma word_boolean_resize_shift [simp]:
+  fixes x : word α
+    and α : {dimension}
+  shows word_boolean (resize (x >> i) : word 1) = x[i]
+by (simp only: word_boolean.def unsigned_resize unsigned_shift_right bit_mod_power bit_div_power; simp)
+
+/// The zero word of width one is the digit `False`.
+lemma word_boolean_zero [simp]:
+  shows word_boolean (0 : word 1) = False
+by (simp add: word_boolean.def)
+
+/// The unit word of width one is the digit `True`.
+lemma word_boolean_one [simp]:
+  shows word_boolean (1 : word 1) = True
+by (simp add: word_boolean.def)
+
+/// One-digit words are equal exactly when their digits are.
+lemma word_one_eq_iff [simp]:
+  fixes v w : word 1
+  shows v = w ⇔ word_boolean v = word_boolean w
+by (auto intro: word_boolean_injective)
+
+/// Encoding bit `i` as a word of width one gives the one-digit subrange
+/// `x[i : i]`, at every position.
+lemma boolean_word_bit:
+  fixes x : word α
+    and α : {dimension}
+  shows boolean_word x[i] = (x[i : i] : word 1)
+by (rule word_boolean_injective; simp only: word_boolean_boolean_word word_boolean_subrange)
+
+/// A zero one-digit subrange means its source bit is clear.
+lemma subrange_zero_bit:
+    fixes x : word α
+      and α : {dimension}
+  assumes clear: (x[i : i] : word 1) = 0
+    shows x[i] = False
+using clear
+by (simp only: word_boolean_subrange[symmetric] word_boolean_zero)
+
+/// Testing the one-digit subrange `x[i : i]` against one reads digit `i`.
+lemma subrange_equal_one:
+  fixes x : word α
+    and α : {dimension}
+  shows ((x[i : i] : word 1) == 1) = x[i]
+by (rule lift_injective; simp add: true_iff)
+
+/// Proving equations of words digit by digit.
+section Digit proofs
+
+/// Proves word equations by comparing digits below the width. Each
+/// operation is rewritten in terms of its inputs before the method
+/// splits on the position tests.
+///
+/// Digit `i` of `n div 2` is digit `Suc i` of `n`. Using [`bit_suc`] in
+/// this direction keeps shifts in the position, where `omega` can
+/// compare them. In particular, a read at position 40 does not expand
+/// into 40 divisions of a symbolic value.
+method digits =
+  (try (rule word_equal_from_prefix));
+  simp only: word_one_eq_iff word_boolean_zero word_boolean_one word_boolean_subrange
+    word_boolean_resize_shift most_significant.def width.def unsigned_resize unsigned_slice
+    unsigned_subrange unsigned_shift_left unsigned_shift_right unsigned_and unsigned_or
+    unsigned_xor unsigned_negate_one unsigned_zero bit_mod_power bit_div_power
+    bit_mul_power_shift bit_power_minus_one bit_complement bit_of_and bit_of_or bit_of_xor
+    bit_concatenate bit_signed_resize bit_replace_field bit_repeat_digits bit_repeat_digits_from
+    bit_reverse_digits bit_reverse_blocks zero_bit;
+  auto simp flip: bit_suc;
+  (try (rule bit_same_position; omega));
+  (try omega)
+
+/// Reversing all digits after reversing bytes reverses the bits inside each
+/// byte, provided whole bytes fill the word.
+lemma bit_reverse_digits_reverse_bytes:
+    fixes x : word α
+      and α : {dimension}
+  assumes whole: dimension_of (univ : set α) = 8 ⋅ K
+      and below: i < dimension_of (univ : set α)
+    shows (reverse_digits (reverse_bytes x))[i] =
+      x[8 ⋅ (i div 8) + (7 - i mod 8)]
+proof -
+  let ?n = dimension_of (univ : set α)
+  let ?j = ?n - 1 - i
+  let ?q = i div 8
+  let ?r = i mod 8
+  have rem: ?r < 8
+    by (rule remainder_less) simp
+  have parts: 8 ⋅ ?q + ?r = i
+    by (rule reconstruction)
+  have q_bound: ?q < K
+    using whole below parts rem
+    by omega
+  have mirrored: ?j = 8 ⋅ (K - 1 - ?q) + (7 - ?r)
+    using whole below parts rem q_bound
+    by omega
+  have remainder: 7 - ?r < 8
+    using rem
+    by omega
+  have decomposition: ?j div 8 = K - 1 - ?q ∧ ?j mod 8 = 7 - ?r
+    by (rule divide_characterisation[OF mirrored[symmetric] remainder])
+  have index_bound: ?j < ?n
+    using below
+    by omega
+  have index_back: 8 ⋅ (K - 1 - ?j div 8) + ?j mod 8 = 8 ⋅ ?q + (7 - ?r)
+    using decomposition q_bound
+    by omega
+  have eight_nonzero: (8 : ℕ) ≠ Zero
+    by simp
+  have byte_count: ?n div 8 = K
+    by (simp only: whole exact_division[OF eight_nonzero])
+  have capacity: 8 ⋅ (?n div 8) = ?n
+    by (simp only: byte_count; exact whole[symmetric])
+  have index_capacity: ?j < 8 ⋅ K
+    using index_bound
+    by (simp only: whole)
+  show ?thesis
+    by (simp only: bit_reverse_digits reverse_blocks_eight[symmetric] bit_reverse_blocks
+      byte_count capacity compare_less_holds[OF below] compare_less_holds[OF index_bound] compare_less_holds[OF index_capacity]
+      true_conjunction index_back)
+qed
+
+/// Reversing the digits twice restores the word.
+lemma reverse_digits_reverse_digits [simp]:
+  fixes x : word α
+    and α : {dimension}
+  shows reverse_digits (reverse_digits x) = x
+by digits
+
+/// Setting digit `n - 1 - i` of a word `start` to digit `i` of `x`, for `i`
+/// below `k`, gives at each place `j` of the width `n` digit `n - 1 - j` of
+/// `x` when `n - 1 - j` is below `k`, and digit `j` of `start` otherwise.
+lemma reverse_digits_fold_prefix:
+    fixes x start : word α
+      and α : {dimension}
+  assumes below: j < dimension_of (univ : set α)
+    shows k ≤ dimension_of (univ : set α) ⇒
+      (foldl (λresult i. result[dimension_of (univ : set α) - 1 - i := x[i]]) start
+        [0 ..< k])[j] =
+      (if dimension_of (univ : set α) - 1 - j <? k then x[dimension_of (univ : set α) - 1 - j]
+       else start[j])
+proof (induct k)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc n)
+  let ?N = dimension_of (univ : set α)
+  show ?case
+  proof
+    assume within: Suc n ≤ ?N
+    have earlier: n ≤ ?N
+      using within
+      by omega
+    have appended: [0 ..< Suc n] = [0 ..< n] ++ [n]
+      by (rule interval_list_suc; simp)
+    show (foldl (λresult i. result[?N - 1 - i := x[i]]) start [0 ..< Suc n])[j] =
+        (if ?N - 1 - j <? Suc n then x[?N - 1 - j] else start[j])
+    proof (cases j = ?N - 1 - n)
+      case True
+      have mirrored: ?N - 1 - j = n
+        using True within
+        by omega
+      show ?thesis
+        by (simp add: appended True[symmetric] bit_update_bit_same[OF below] mirrored)
+    next
+      case False
+      have mirrored: ?N - 1 - j ≠ n
+        using False below
+        by omega
+      have test: (?N - 1 - j <? Suc n) = (?N - 1 - j <? n)
+        using mirrored
+        by (simp only: boolean_eq_iff lift_compare_less; omega)
+      show ?thesis
+        by (simp add: appended bit_update_bit_other[OF False] Suc.IH[OF earlier] test)
+    qed
+  qed
+qed
+
+/// Reversing the digits of a word sets digit `n - 1 - i` of any starting
+/// word, for each place `i` of the width `n` in turn, to digit `i` of the
+/// word: the loop by which Arm's pseudocode computes `BitReverse`.
+lemma reverse_digits_fold:
+  fixes x start : word α
+    and α : {dimension}
+  shows foldl (λresult i. result[dimension_of (univ : set α) - 1 - i := x[i]]) start
+      [0 ..< dimension_of (univ : set α)] = reverse_digits x
+proof -
+  let ?N = dimension_of (univ : set α)
+  have digit: (foldl (λresult i. result[?N - 1 - i := x[i]]) start [0 ..< ?N])[j] =
+      (reverse_digits x)[j]
+      if below: j < ?N
+      for j
+  proof -
+    have mirrored_below: ?N - 1 - j < ?N
+      using below
+      by omega
+    have mirrored: (?N - 1 - j <? ?N) = True
+      using mirrored_below
+      by simp
+    have below_test: (j <? ?N) = True
+      using below
+      by simp
+    show ?thesis
+      by (simp add: reverse_digits_fold_prefix[OF below le_refl] mirrored below_test)
+  qed
+  show ?thesis
+    by (rule word_equal_from_prefix; intro; rule digit; assumption)
+qed
+
+/// Field reads and writes, concatenation, sign extension and repetition at the
+/// widths of Arm's registers.
+section Examples
+
+/// Reading back a field that was just written.
+example field_read:
+  fixes x : word 64
+    and v : word 4
+  shows ((replace_field x 8 v)[11 : 8] : word 4) = v
+by digits
+
+/// Setting a single digit.
+example digit_write:
+  fixes x : word 64
+  shows (replace_field x 5 (1 : word 1))[5 : 5] = (1 : word 1)
+by digits
+
+/// A digit of the upper half of a concatenation.
+example concatenation_digit:
+  fixes x y : word 32
+  shows (resize (x ∥ y) : word 64)[40 : 40] = (x[8 : 8] : word 1)
+by digits
+
+/// The upper half of a concatenation of two halves.
+example upper_half:
+  fixes x y : word 32
+  shows ((resize (x ∥ y) : word 64)[63 : 32] : word 32) = x
+by digits
+
+/// Sign extension copies the sign into the top digit.
+example sign_extension:
+  fixes x : word 8
+  shows (signed_resize x : word 64)[63 : 63] = (x[7 : 7] : word 1)
+by digits
+
+/// Each block of a repetition is the repeated word.
+example repetition:
+  fixes x : word 8
+  shows ((repeat_digits x : word 64)[23 : 16] : word 8) = x
+by digits
+
+/// Complement commutes with taking the low byte.
+example complement_low_byte:
+  fixes x : word 64
+  shows (NOT x)[7 : 0] = (NOT (x[7 : 0] : word 8))
+by digits
+
+/// The top byte of a reversed word is its low byte reversed.
+example reversed_low_byte:
+  fixes x : word 64
+  shows ((reverse_digits x)[63 : 56] : word 8) = reverse_digits (x[7 : 0] : word 8)
+by digits
+
+/// Swapping the halfwords of a word moves the low halfword to the top.
+example halfword_swap:
+  fixes x : word 32
+  shows ((reverse_blocks 16 x)[31 : 16] : word 16) = x[15 : 0]
+by digits

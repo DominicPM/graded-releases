@@ -1,0 +1,211 @@
+/// The results and errors of elaborating SMT-LIB scripts.
+///
+/// Elaboration reads the s-expressions of a script as commands and builds
+/// the [`problem`] they state: the term table of `Logic.SMT.Terms.Table`,
+/// holding every term that occurs, the [`check_query`] of each `check-sat`
+/// or `check-sat-assuming` command, which gives the nodes of the formulas
+/// asserted when it is read, in order, the formulas it assumes, the names
+/// of the named assertions, the quantified facts cited so far, the
+/// assertions whose quantifiers were weakened and the status declared for
+/// it,
+/// the datatypes declared, the names of the declared symbols, sorts,
+/// datatypes and constructors by their numbers, as responses print them,
+/// and the logic of the script. A script outside the supported fragment, or
+/// one that is ill-formed or ill-sorted, gives an [`elaboration_error`]
+/// with the byte offset of the s-expression at fault, which
+/// `Data.Bytes.Scan.position` turns into a line and column.
+///
+/// Names are the codes of the bytes of a symbol, so that a simple symbol
+/// and the quoted symbol of the same text are one name ([`name_of`]).
+theory Logic.SMT.SMTLIB.Elaboration.Basic where
+
+import Data.Bytes.Basic as Bytes
+open import Data.List.Basic
+import Data.List.Container
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Logic.SMT.Datatypes.Signature
+import Logic.SMT.Quantifiers.Fact as Facts
+open import Logic.SMT.SMTLIB.SExpression
+open import Logic.SMT.SMTLIB.Token
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Problems.
+section Problems
+
+/// The status a script declares with `(set-info :status …)`.
+data status
+  /// The script declares that its assertions are satisfiable.
+  = Satisfiable
+  /// The script declares that its assertions are unsatisfiable.
+  | Unsatisfiable
+  /// The script declares that its status is unknown.
+  | Undetermined
+  /// The script declares no status.
+  | Unstated
+  deriving eq
+
+/// What a `check-sat` command of a script asks: whether the formulas
+/// asserted when it is read are satisfiable together, and, for
+/// `check-sat-assuming`, together with the formulas it assumes.
+structure check_query = CheckQuery
+  /// The nodes of the asserted formulas, in the order of their assertions.
+  query_assertions : list ℕ,
+  /// The assumed formulas, in order, each node with the formula as
+  /// written; none for `check-sat`.
+  query_assumptions : list (ℕ × sexpr),
+  /// The asserted formulas that `:named` names, each node with its name,
+  /// in the order of their assertions.
+  query_names : list (ℕ × list ℕ),
+  /// The quantified facts that the assertions made so far cite, the fact
+  /// numbered `k` at position `k`. A fact constrains a problem only
+  /// through its atom, so those of closed assertion levels stay, and no
+  /// number is reused.
+  query_facts : list Facts.fact,
+  /// The asserted formulas that were weakened, each node with the offsets
+  /// of the quantifiers in it read as $\top$ or $\bot$, in the order of
+  /// their assertions. The script's assertions entail the query's, so a
+  /// refutation of the query refutes the script, but a model of it may be
+  /// no model of the script.
+  query_weakened : list (ℕ × list ℕ),
+  /// The status declared for the query.
+  query_status : status
+
+/// A command of a script that asks for a response. A request after a
+/// query concerns the latest one, numbered by its position among the
+/// queries; a request before every query concerns none.
+data script_request
+  /// `check-sat` or `check-sat-assuming`: the answer to its query.
+  = AnswerRequest ℕ
+  /// `get-unsat-core`: the names of the named assertions in the core of
+  /// the refutation of the query.
+  | UnsatCoreRequest (maybe ℕ)
+  /// `get-unsat-assumptions`: the assumed formulas in that core.
+  | UnsatAssumptionsRequest (maybe ℕ)
+  /// `echo`: the string literal, as written.
+  | EchoRequest (list ℕ)
+  /// `get-model`: the model of the query on the declared constants that
+  /// names refer to, each name with its node, and on the declared
+  /// functions, each name with its number and the sorts of its arguments
+  /// and result.
+  | ModelRequest (maybe ℕ) (list (list ℕ × ℕ)) (list (list ℕ × ℕ × list sort × sort))
+  /// `get-value`: the values in the model of the query of the terms, each
+  /// node with the term as written.
+  | ValueRequest (maybe ℕ) (list (ℕ × sexpr))
+  /// `get-info`: the information that the keyword named by the list asks
+  /// for, given the latest query and the number of open assertion levels.
+  | InfoRequest (maybe ℕ) ℕ (list ℕ)
+  /// `get-option`: the value of the option named by the list, as the
+  /// latest `set-option` of it writes it, if any.
+  | OptionRequest (list ℕ) (maybe sexpr)
+  /// A command outside the fragment that asks for output, such as
+  /// `get-proof`: the response `unsupported`.
+  | UnsupportedRequest
+  /// A command without a response of its own, once `:print-success` is
+  /// true: the response `success`.
+  | SuccessRequest
+
+/// How a response writes a sort: by the symbol of a sort of a theory, of
+/// a declared sort or of a datatype, as a bit-vector sort, or as the
+/// application of a sort constructor, such as `Array` or a parametric
+/// datatype, to the written sorts of its arguments.
+data written_sort
+  /// The sort that the symbol names.
+  = WrittenSymbol (list ℕ)
+  /// The bit-vectors of the given width, `(_ BitVec n)`.
+  | WrittenBitVector ℕ
+  /// The application `(S A…)` of the sort constructor that the symbol
+  /// names to the written sorts of its arguments.
+  | WrittenApplication (list ℕ) (list written_sort)
+
+/// The problem a script states. The table and the datatypes are those of
+/// the whole script, and serve every query: the table only grows, and each
+/// query's assertions are nodes of it.
+structure problem = Problem
+  /// The term table, with every term of the script.
+  terms : table,
+  /// The query of each `check-sat` command, in order.
+  queries : list check_query,
+  /// The commands that ask for a response, in order.
+  requests : list script_request,
+  /// The datatypes the script declares, in order.
+  datatypes : signature,
+  /// The name of each uninterpreted constant, by its number.
+  constant_names : Vector.vector (list ℕ),
+  /// The name of each uninterpreted function, by its number.
+  function_names : Vector.vector (list ℕ),
+  /// How each uninterpreted sort is written, by its number: by the name
+  /// that `declare-sort` gives it, or as the application of a sort
+  /// constructor.
+  sort_names : Vector.vector written_sort,
+  /// How each datatype is written, by its number: by its name, or as the
+  /// application of a parametric datatype that it is an instance of.
+  datatype_names : Vector.vector written_sort,
+  /// The name of each datatype constructor, by its number.
+  constructor_names : Vector.vector (list ℕ),
+  /// The name of the logic the script sets, or the empty name.
+  logic : list ℕ
+
+/// Errors.
+section Errors
+
+/// Why a script states no problem, with the byte offset of the s-expression
+/// at fault.
+data elaboration_error
+  /// The bytes are not a sequence of s-expressions.
+  = Syntax syntax_error
+  /// The symbol at the offset is neither declared nor a symbol of a theory.
+  | UnknownSymbol ℕ
+  /// The sort at the offset is neither declared nor a sort of a theory.
+  | UnknownSort ℕ
+  /// No reading of the application at the offset fits the sorts of its
+  /// arguments.
+  | IllSorted ℕ
+  /// Several readings of the overloaded symbol applied at the offset fit
+  /// the sorts of its arguments, and no `(as f S)` chooses among them.
+  | Ambiguous ℕ
+  /// The symbol or sort declared at the offset is already declared.
+  | Redeclared ℕ
+  /// The datatype declared at the offset has no value: none of its
+  /// constructors builds one from values of the sorts of its fields, as
+  /// SMT-LIB requires.
+  | Uninhabited ℕ
+  /// The `match` at the offset has no case for some constructor of the
+  /// datatype of the term it takes apart, and no variable case.
+  | Inexhaustive ℕ
+  /// The `pop` at the offset closes more assertion levels than are open.
+  | Unbalanced ℕ
+  /// The term asserted at the offset is not a formula.
+  | NotFormula ℕ
+  /// The construct at the offset is outside the fragment the engine
+  /// decides, such as a floating-point sort or the command `reset`.
+  | Unsupported ℕ
+  /// The command or term at the offset does not have the shape SMT-LIB
+  /// gives it.
+  | Malformed ℕ
+
+/// Names and offsets.
+section Names
+
+/// The name a token writes: the text of a simple or quoted symbol, or of a
+/// keyword without its colon. No other token is a name.
+def name_of : Bytes.bytes → token → maybe (list ℕ) where
+  name_of b t =
+    (case t of
+       Symbol i n ⇒ Just (Bytes.slice b i n)
+     | QuotedSymbol i n ⇒ Just (Bytes.slice b i n)
+     | Keyword i n ⇒ Just (Bytes.slice b i n)
+     | _ ⇒ Nothing)
+
+/// The name a simple or quoted symbol writes, as the names of terms, sorts
+/// and declarations are written; a keyword names an attribute instead.
+def symbol_name_of : Bytes.bytes → token → maybe (list ℕ) where
+  symbol_name_of b t = (case t of Keyword _ _ ⇒ Nothing | _ ⇒ name_of b t)
+
+/// The offset of the first byte of an s-expression.
+fun offset_of : sexpr → ℕ where
+  offset_of (Atom l) = offset l |
+  offset_of (Compound o es) = o

@@ -1,0 +1,160 @@
+/// Leaf routines and calls of typed instructions that return through the link register.
+///
+/// A leaf routine of the assembly layer is a list of instructions followed by `RET X30`
+/// ([`leaf_code`]). The assembly layer's instructions have no return, and the translated Sail
+/// specification has no decoder for one, so what a dispatcher of words does with the word of
+/// `RET X30` is a hypothesis about the dispatcher ([`ResourceHeap.returns_through`]): from the
+/// flag clear, the program counter anywhere and the link register holding a target, it sets the
+/// flag, moves the program counter to the target and leaves the link register and everything else
+/// as it was. Beside it, the contracts of the generated executions of the routine's instructions
+/// ([`ResourceHeap.instruction_chain`]) are all that a leaf routine
+/// ([`ResourceHeap.wp_a64_leaf_program`]) or a call of one ([`ResourceHeap.wp_a64_call_program`])
+/// needs. The chain ends with the link register still holding the target, so the routine
+/// preserves it, and the frame of the chain's last assertion is the routine's own.
+theory Language.AArch64.ProgramLogic.Fetch.Return where
+
+open import Algebra.Separation.Basic
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Word.Field
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Language.AArch64.Assembly.Branch.Register.Encoding
+open import Language.AArch64.Assembly.Instruction
+open import Language.AArch64.Assembly.Register.Operands
+open import Language.AArch64.ProgramLogic.Fetch.Call
+open import Language.AArch64.ProgramLogic.Fetch.Execute
+open import Language.AArch64.ProgramLogic.Fetch.Leaf
+open import Language.AArch64.ProgramLogic.Fetch.Program
+open import Language.AArch64.ProgramLogic.Fetch.Run
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.State.Core
+open import Language.Sail.Basic
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The code of a leaf routine: the encodings of its instructions, then the word of `RET X30`.
+def leaf_code : list instruction → list (word 32) where
+  leaf_code program = encode_instructions program ++ [encode_ret (GPR (register_of 30))]
+
+context ResourceHeap where
+  include Notation
+
+  /// A dispatcher of words returns through the link register when the decoding of the word of
+  /// `RET X30` takes the flag clear, the program counter anywhere and the link register holding a
+  /// target, beside any frame, to the flag set and the program counter at the target, the link
+  /// register and the frame unchanged.
+  def returns_through : relation machine_request machine_response → π →
+      (word 32 → machine unit) → prop where
+    returns_through H full dispatch =
+      ∀q target here rest.
+        BranchTaken ↦[full] False ⋆ PC ↦[full] here ⋆ X 30 ↦[q] target ⋆ rest ⊢
+          𝒲𝒫[H, machine_interp full]
+            sequential (dispatch (encode_ret (GPR (register_of 30))))
+            {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+              X 30 ↦[q] target ⋆ rest}
+
+  /// A placed leaf routine of typed instructions, entered at an aligned program counter with the
+  /// flag and the routine owned, for a dispatcher that dispatches its instructions and returns
+  /// through the link register: from the chain of contracts of the instructions, which ends with
+  /// the link register holding the target, the run takes one step per instruction and one for the
+  /// return, and ends at the target with the routine still owned and the last assertion holding
+  /// beside the same frame.
+  lemma wp_a64_leaf_program:
+      fixes H : relation machine_request machine_response
+        and full p q : π
+        and dispatch : word 32 → machine unit
+        and program : list instruction
+        and address target : word 64
+        and old : bool
+        and pre rest frame : set (machine_resource π)
+    assumes aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and dispatched: all (dispatches dispatch) program
+        and chain: instruction_chain H full program pre (X 30 ↦[q] target ⋆ frame)
+        and returning: returns_through H full dispatch
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] leaf_code program ⋆ pre ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch (length program))
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] leaf_code program ⋆
+            (X 30 ↦[q] target ⋆ frame) ⋆ rest}
+  proof -
+    have straight: straight_line H full dispatch (encode_instructions program) pre
+        (X 30 ↦[q] target ⋆ frame)
+      by (rule straight_line_program[OF dispatched chain])
+    have returns: BranchTaken ↦[full] False ⋆
+        PC ↦[full] (address + from_natural (4 ⋅ length (encode_instructions program))) ⋆
+        X 30 ↦[q] target ⋆ frame ⊢
+        𝒲𝒫[H, machine_interp full]
+          sequential (dispatch (encode_ret (GPR (register_of 30))))
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            X 30 ↦[q] target ⋆ frame}
+      using returning
+      by (simp only: returns_through.def; blast)
+    show ?thesis
+      using wp_a64_leaf[OF aligned exclusive straight returns]
+      by (simp only: leaf_code.def length_encode_instructions)
+  qed
+
+  /// A call of a placed leaf routine of typed instructions: the linking branch to the routine's
+  /// aligned start, the routine's chain of contracts, which ends with the link register holding
+  /// the return address, and the return through the link register. The two code regions stay
+  /// owned and the last assertion holds beside the same frame.
+  lemma wp_a64_call_program:
+      fixes H : relation machine_request machine_response
+        and full p q : π
+        and dispatch : word 32 → machine unit
+        and program : list instruction
+        and address start back : word 64
+        and call : word 32
+        and later : list (word 32)
+        and old : bool
+        and pre entry rest frame : set (machine_resource π)
+    assumes aligned: address[1 : 0] = (0 : word 2)
+        and start_aligned: start[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and linking: BranchTaken ↦[full] False ⋆ PC ↦[full] address ⋆ pre ⊢
+          𝒲𝒫[H, machine_interp full] sequential (dispatch call)
+            {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] start ⋆ entry}
+        and dispatched: all (dispatches dispatch) program
+        and chain: instruction_chain H full program entry (X 30 ↦[q] back ⋆ frame)
+        and returning: returns_through H full dispatch
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] (call # later) ⋆
+          Code[resize start] ↦[p] leaf_code program ⋆ pre ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_call dispatch (length program))
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] back ⋆
+            Code[resize address] ↦[p] (call # later) ⋆
+            Code[resize start] ↦[p] leaf_code program ⋆
+            (X 30 ↦[q] back ⋆ frame) ⋆ rest}
+  proof -
+    have straight: straight_line H full dispatch (encode_instructions program) entry
+        (X 30 ↦[q] back ⋆ frame)
+      by (rule straight_line_program[OF dispatched chain])
+    have returns: BranchTaken ↦[full] False ⋆
+        PC ↦[full] (start + from_natural (4 ⋅ length (encode_instructions program))) ⋆
+        X 30 ↦[q] back ⋆ frame ⊢
+        𝒲𝒫[H, machine_interp full]
+          sequential (dispatch (encode_ret (GPR (register_of 30))))
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] back ⋆
+            X 30 ↦[q] back ⋆ frame}
+      using returning
+      by (simp only: returns_through.def; blast)
+    show ?thesis
+      using wp_a64_call[OF aligned start_aligned exclusive linking straight returns]
+      by (simp only: leaf_code.def length_encode_instructions)
+  qed
+end

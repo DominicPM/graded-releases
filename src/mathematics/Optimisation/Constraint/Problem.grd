@@ -1,0 +1,434 @@
+/// Optimisation over constraint models, and the checker of a solver's
+/// answers.
+///
+/// The [`minimisation`] problem of a model minimises a linear objective
+/// $\sum_i c_i x_i$ over its solutions; with no objective terms every
+/// solution is optimal, so it is also the problem of satisfying the model.
+/// [`holds_test`] checks one constraint. [`solves`] accepts an assignment
+/// exactly when it satisfies the entire model ([`solves_iff`]).
+/// For a circuit, [`walk`] follows successors from node $0$. The test checks
+/// that the walk visits each node once and that every arc, including the
+/// return to the start, follows the assigned successor. Scheduling constraints
+/// use the tests in `Optimisation.Scheduling.Basic`.
+///
+/// [`certify`] checks a solver's answer with a
+/// [`certificate`][`Optimisation.Constraint.Certificate.certificate`]. A
+/// proposed solution lists the values of variables in order ([`reading`]).
+/// To certify a solution of value $v$ as optimal, the checker verifies the
+/// solution and rules out any solution of value at most $v-1$. A refutation
+/// of the model itself establishes infeasibility.
+/// Every status it reports holds ([`certify_reports`]). Everything holds at
+/// grade $I$.
+theory Optimisation.Constraint.Problem where
+
+import Algebra.Group.Basic
+import Algebra.Monoid
+import Algebra.OrderedSemiring
+import Algebra.Ring.Basic
+import Algebra.Ring.Ordered
+import Algebra.Semiring
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+import Arithmetic.Integer.Discrete
+open import Arithmetic.Integer.Equality
+import Arithmetic.Integer.Order as Integer
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Count
+open import Data.List.Cyclic
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Equality
+import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Optimisation.Basic
+open import Optimisation.Constraint.Certificate
+open import Optimisation.Constraint.Explanation
+open import Optimisation.Constraint.Model
+import Optimisation.PseudoBoolean.Constraint as Pseudo
+import Optimisation.PseudoBoolean.Log as Log
+open import Optimisation.Scheduling.Basic
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// Deciding satisfaction.
+section Satisfaction
+
+/// Whether node $u$ leads to node $v$ in a circuit over the successor
+/// variables $xs$ under an assignment.
+def leads_to_test : (ℕ → ℤ) → list ℕ → ℕ → ℕ → bool where
+  leads_to_test a xs u v =
+    (case nth xs u of
+       Nothing ⇒ False
+     | Just x ⇒ a x == Integer.of_nat v)
+
+/// Read the successor of node $u$ as a natural number. A missing entry or
+/// a negative value gives $0$.
+def successor_node : (ℕ → ℤ) → list ℕ → ℕ → ℕ where
+  successor_node a xs u =
+    (case nth xs u of
+       Nothing ⇒ 0
+     | Just x ⇒ natural_part (a x))
+
+/// The walk of $n$ nodes from a node, following successors.
+fun walk : (ℕ → ℤ) → list ℕ → ℕ → ℕ → list ℕ where
+  walk a xs u Zero = []
+| walk a xs u (Suc n) = u # walk a xs (successor_node a xs u) n
+
+/// Whether an assignment satisfies a constraint, decided by computation.
+/// A circuit is tested by walking its successors from node $0$ and checking
+/// that the walk is a tour of the nodes joined by its arcs.
+fun holds_test : (ℕ → ℤ) → constraint → bool where
+  holds_test a (Linear terms b) = (linear_value a terms ≤? b)
+| holds_test a (AllDifferent xs) = distinct_test [a x | x ← xs]
+| holds_test a (Element i zs y) =
+    0 ≤? a i &&
+      (case nth zs (natural_part (a i)) of
+         Nothing ⇒ False
+       | Just z ⇒ a y == a z)
+| holds_test a (Table xs rows) = contains [a x | x ← xs] rows
+| holds_test a (Circuit xs) =
+    let tour = walk a xs 0 (length xs) in
+    permutation_test tour [0 ..< length xs] && allb (λ(u, v). leads_to_test a xs u v) (cyclic_edges tour)
+| holds_test a (NoOverlap tasks) = no_overlap_test [place a w | w ← tasks]
+| holds_test a (Cumulative tasks capacity) = capacity_test [place a w | w ← tasks] capacity
+
+/// The test is sound: an assignment passing it satisfies the constraint.
+lemma holds_test_sound:
+  assumes passed: holds_test a C = True
+    shows a ⊨ C
+proof (cases C)
+  case (Linear terms b)
+  then show ?thesis
+    using passed
+    by simp
+next
+  case (AllDifferent xs)
+  then show ?thesis
+    using passed
+    by (simp add: true_iff)
+next
+  case (Element i zs y)
+  have nonnegative: 0 ≤ a i
+   and found: (case nth zs (natural_part (a i)) of Nothing ⇒ False | Just z ⇒ a y == a z) = True
+    using passed Element
+    by (cases 0 ≤ a i; auto)
+  obtain z where position: nth zs (natural_part (a i)) = Just z
+             and equal: a y = a z
+    using found
+    by (cases nth zs (natural_part (a i)); auto)
+  have a i = Integer.of_nat (natural_part (a i))
+    by (simp only: natural_part_of_nonneg[OF nonnegative] magnitude_of_nonneg[OF nonnegative])
+  then show ?thesis
+    using Element position equal
+    by auto
+next
+  case (Table xs rows)
+  then show ?thesis
+    using passed
+    by simp
+next
+  case (Circuit xs)
+  define tour where tour = walk a xs 0 (length xs)
+  have permuted: permutation_test tour [0 ..< length xs] = True
+   and arcs: allb (λ(u, v). leads_to_test a xs u v) (cyclic_edges tour) = True
+    using passed Circuit
+    by (auto simp: tour_def)
+  have Permutation.permutation tour [0 ..< length xs]
+    using permuted permutation_test_reflects
+    by (simp add: true_iff)
+  moreover have leads_to a xs u v if edge: (u, v) ∈ cyclic_edges tour for u v
+  proof -
+    have leads_to_test a xs u v = True
+      using arcs edge
+      by (auto simp: true_iff allb_member)
+    then show ?thesis
+      by (cases nth xs u; auto simp: leads_to_test.def leads_to.def)
+  qed
+  ultimately show ?thesis
+    using Circuit
+    by (auto simp: cyclically_related.def)
+next
+  case (NoOverlap tasks)
+  then show ?thesis
+    using passed no_overlap_test_sound
+    by simp
+next
+  case (Cumulative tasks capacity)
+  then show ?thesis
+    using passed capacity_test_sound
+    by simp
+qed
+
+/// Following a chain of assigned successors recovers each node in order.
+lemma walk_chain:
+  assumes chain: ∀u v. (u, v) ∈ closing_edges origin first rest ⇒ leads_to a xs u v
+    shows walk a xs first (Suc (length rest)) = first # rest
+using chain
+proof (induct rest arbitrary: first)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons following tail current)
+  have step: leads_to a xs current following
+   and later: ∀u v. (u, v) ∈ closing_edges origin following tail ⇒ leads_to a xs u v
+    using Cons.prems
+    by auto
+  have successor_node a xs current = following
+    using step
+    by (auto simp: leads_to.def successor_node.def)
+  then show ?case
+    using Cons.IH[OF later]
+    by simp
+qed
+
+/// A tour need not begin at node $0$. Rotating a non-empty tour to that
+/// node gives exactly the walk used by the circuit test.
+lemma walk_circuit:
+  assumes listed: Permutation.permutation tour [0 ..< length xs]
+      and follows: cyclically_related (leads_to a xs) tour
+    shows Permutation.permutation (walk a xs 0 (length xs)) [0 ..< length xs] ∧
+      cyclically_related (leads_to a xs) (walk a xs 0 (length xs))
+proof (cases length xs)
+  case Zero
+  then show ?thesis
+    by simp
+next
+  case (Suc n)
+  have 0 ∈ [0 ..< length xs]
+    using Suc
+    by (simp add: member_interval_list; omega)
+  then have 0 ∈ tour
+    using Permutation.member_permutation[OF Permutation.sym[OF listed]]
+    by iprover
+  then obtain prefix suffix where split: tour = prefix ++ 0 # suffix
+    using member_split
+    by auto
+  let ?rest = suffix ++ prefix
+  have rotated: Permutation.permutation (0 # ?rest) [0 ..< length xs]
+    using Permutation.trans[OF Permutation.append_comm[where xs = (0 : ℕ) # suffix and ys = prefix]] listed
+    by (simp add: split)
+  have related: cyclically_related (leads_to a xs) (0 # ?rest)
+    using cyclically_related_append_rotate[where xs = prefix and ys = (0 : ℕ) # suffix and R = leads_to a xs] follows
+    by (simp add: split)
+  have size: Suc (length ?rest) = length xs
+    using Permutation.length[OF rotated]
+    by (simp add: length_interval_list)
+  have walk a xs 0 (Suc (length ?rest)) = 0 # ?rest
+    by (rule walk_chain[where origin = (0 : ℕ)]) (simp add: related[simplified cyclically_related.def])
+  then show ?thesis
+    using size rotated related
+    by simp
+qed
+
+/// Every assignment satisfying a constraint passes its test. For a
+/// circuit the successor walk gives a tour, and for cumulative tasks
+/// the capacity bound holds in particular at each start time.
+lemma holds_test_complete:
+    fixes C : constraint
+  assumes satisfied: a ⊨ C
+    shows holds_test a C = True
+proof (cases C)
+  case (Linear terms b)
+  then show ?thesis
+    using satisfied
+    by simp
+next
+  case (AllDifferent xs)
+  then show ?thesis
+    using satisfied
+    by (simp add: true_iff)
+next
+  case (Element i zs y)
+  then obtain j z where index: a i = Integer.of_nat j
+                    and entry: nth zs j = Just z
+                    and equal: a y = a z
+    using satisfied
+    by auto
+  show ?thesis
+    using Element index entry equal
+    by (simp add: Integer.of_nat_nonneg)
+next
+  case (Table xs rows)
+  then show ?thesis
+    using satisfied
+    by simp
+next
+  case (Circuit xs)
+  then obtain tour where listed: Permutation.permutation tour [0 ..< length xs]
+                     and follows: cyclically_related (leads_to a xs) tour
+    using satisfied
+    by auto
+  let ?walk = walk a xs 0 (length xs)
+  have permuted: permutation_test ?walk [0 ..< length xs] = True
+   and related: cyclically_related (leads_to a xs) ?walk
+    using walk_circuit[OF listed follows]
+    by (auto simp: permutation_test_reflects true_iff)
+  have leads_to_test a xs u v = True if edge: (u, v) ∈ cyclic_edges ?walk for u v
+    using related edge
+    by (auto simp: cyclically_related.def leads_to.def leads_to_test.def)
+  then have allb (λ(u, v). leads_to_test a xs u v) (cyclic_edges ?walk) = True
+    by (auto simp: true_iff allb_member)
+  then show ?thesis
+    using Circuit permuted
+    by simp
+next
+  case (NoOverlap tasks)
+  then show ?thesis
+    using satisfied no_overlap_test_complete
+    by simp
+next
+  case (Cumulative tasks capacity)
+  then show ?thesis
+    using satisfied
+    by (auto simp: within_capacity.def capacity_test.def true_iff allb_member)
+qed
+
+/// Whether an assignment satisfies every constraint of a model.
+def solves : (ℕ → ℤ) → list constraint → bool where
+  solves a model = allb (holds_test a) model
+
+/// An assignment passes the test exactly when it satisfies the model.
+theorem solves_iff:
+  shows lift (solves a model) ⇔ a ⊨ model
+using holds_test_sound holds_test_complete
+by (auto simp: solves.def true_iff allb_member satisfies_all.def all_member)
+
+/// An assignment passing [`solves`] is a solution.
+lemma solves_sound:
+  assumes passed: solves a model = True
+    shows a ⊨ model
+using passed
+by (simp add: true_iff solves_iff)
+
+/// The problem and its checker.
+section Checking
+
+/// The problem of minimising the linear objective $\sum_i c_i x_i$, given
+/// by its terms, over the solutions of a model. With no terms every
+/// solution is optimal, so this is also the problem of satisfying the
+/// model.
+def minimisation : list constraint → list (ℤ × ℕ) → problem (ℕ → ℤ) ℤ where
+  minimisation model terms = Problem {a | a ⊨ model} (λa. linear_value a terms) Minimise
+
+/// The assignment read from a list of values by position: variable $x$
+/// takes the value at position $x$, counted from $0$, and variables beyond
+/// the list take $0$.
+def reading : list ℤ → ℕ → ℤ where
+  reading values x = default 0 (nth values x)
+
+/// Report `Optimal` if the proposed solution passes the test and the certificate
+/// rules out any strictly smaller objective value. With no proposed solution,
+/// report `Infeasible` if the certificate refutes the model. Return `Unknown`
+/// in every other case.
+def certify : list constraint → list (ℤ × ℕ) → maybe (list ℤ) → certificate → status (ℕ → ℤ) ℤ where
+  certify model terms candidate cert =
+    (case candidate of
+       Nothing ⇒ (if refutes model cert then Infeasible else Unknown)
+     | Just values ⇒
+         let a = reading values in
+         if solves a model && bounds model terms (linear_value a terms - 1) cert then Optimal a else Unknown)
+
+/// Every status the checker reports holds of the problem.
+theorem certify_reports:
+  shows reports (minimisation model terms) (certify model terms candidate cert)
+proof (cases candidate)
+  case Nothing
+  show ?thesis
+  proof (cases refutes model cert)
+    case True
+    then have ¬satisfiable model
+      by (rule refutes_sound)
+    then show ?thesis
+      using Nothing True
+      by (auto simp: certify.def infeasible.def minimisation.def satisfiable.def)
+  next
+    case False
+    then show ?thesis
+      using Nothing
+      by (simp add: certify.def)
+  qed
+next
+  case (Just values)
+  define a where a = reading values
+  show ?thesis
+  proof (cases solves a model && bounds model terms (linear_value a terms - 1) cert)
+    case True
+    have solution: a ⊨ model
+      using True solves_sound
+      by auto
+    have bounded: bounds model terms (linear_value a terms - 1) cert = True
+      using True
+      by auto
+    have linear_value a terms ≤ linear_value b terms if other: b ⊨ model for b
+    proof -
+      have linear_value a terms - 1 < linear_value b terms
+        using bounded other
+        by (rule bounds_sound)
+      then show ?thesis
+        by omega
+    qed
+    then show ?thesis
+      using Just True solution
+      by (auto simp: certify.def optimal.def minimisation.def a_def)
+  next
+    case False
+    then show ?thesis
+      using Just
+      by (simp add: certify.def a_def)
+  qed
+qed
+
+/// Examples.
+section Examples
+
+/// The model $x_0 \ge 1$.
+def at_least_one : list constraint where
+  at_least_one = [Linear [(-1, 0)] (-1)]
+
+/// The certificate that $x_0 \ge 1$ leaves no solution with $x_0 \le 0$:
+/// the atom $x_0 \ge 1$, explained by the model and refuted by the bound.
+def at_least_one_certificate : certificate where
+  at_least_one_certificate =
+    Certificate (Array.Array [AtLeast 0 1]) [Explained 0 Direct [Positive 0]; Explained 1 Direct [Negative 0]]
+      [Log.Rup (Pseudo.Constraint [] 1) [0; 1]]
+
+/// The checker reports $x_0 = 1$ optimal for minimising $x_0$.
+example at_least_one_certified:
+  shows certify at_least_one [(1, 0)] (Just [1]) at_least_one_certificate = Optimal (reading [1])
+by compute
+
+/// Hence $x_0 = 1$ minimises $x_0$ subject to $x_0 \ge 1$.
+corollary at_least_one_optimal:
+  shows optimal (minimisation at_least_one [(1, 0)]) (reading [1])
+proof -
+  have reports (minimisation at_least_one [(1, 0)])
+      (certify at_least_one [(1, 0)] (Just [1]) at_least_one_certificate)
+    by (rule certify_reports)
+  then show ?thesis
+    using at_least_one_certified
+    by simp
+qed
+
+/// A worse solution is not certified by the same certificate.
+example worse_refused:
+  shows certify at_least_one [(1, 0)] (Just [2]) at_least_one_certificate = Unknown
+by compute
+
+/// The successors $1, 2, 0$ of three nodes form a circuit, while $1, 0, 2$
+/// close the subtour $0 \to 1 \to 0$.
+example circuit_tested:
+  shows holds_test (λx. if x == 0 then 1 else if x == 1 then 2 else 0) (Circuit [0; 1; 2]) = True ∧
+    holds_test (λx. if x == 0 then 1 else if x == 1 then 0 else 2) (Circuit [0; 1; 2]) = False
+by compute

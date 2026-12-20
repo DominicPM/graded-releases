@@ -1,0 +1,468 @@
+/// # Grouping sets
+///
+/// `GROUP BY GROUPING SETS`, `ROLLUP` and `CUBE`, derived from grouped
+/// aggregation.
+///
+/// A grouping set is described by a mask over the grouping keys: `True` for
+/// a key grouped on and `False` for one omitted. Its query
+/// ([`grouping_set`]) aggregates over the grouped keys and gives one row per
+/// group: the values of all the keys in their original order, NULL for the
+/// omitted ones, followed by the aggregate values and then one indicator per
+/// key, `0` for a grouped key and `1` for an omitted one, as SQL's
+/// `GROUPING` function reports them. The NULL key columns come from a left
+/// outer join on `FALSE` against the input projected onto the omitted keys,
+/// which pads every group with NULLs and gives the padding the column types
+/// of those keys made nullable.
+///
+/// [`grouping_sets`] is the `UNION ALL` of the grouping sets of a list of
+/// masks. `ROLLUP (k₁, …, kₙ)` groups on each prefix of the keys, from all of
+/// them down to none ([`rollup_masks`], [`rollup`]), and `CUBE (k₁, …, kₙ)`
+/// on every subset of them ([`cube`]). `ROLLUP` is written
+/// `SELECT a₁, …, aₘ FROM q GROUP BY ROLLUP (k₁, …, kₙ)` in the bundle
+/// [`GroupingNotation`], and `CUBE` is applied by name. As with
+/// `GROUP BY` in the core spelling, the keys are output before the
+/// aggregates rather than repeated in the select list.
+///
+/// Without its indicators, a grouping set is the aggregation over its
+/// grouped keys with NULL in place of each omitted key
+/// ([`grouping_set_aggregate`]). So the set of all the keys is ordinary
+/// grouped aggregation ([`grouping_set_full`]), and a `ROLLUP` of one key is
+/// the grouped aggregation followed by the grand total ([`rollup_single`]).
+/// The indicators are needed: when a key is itself NULL, its group and the
+/// grand total of a `ROLLUP` agree on the key and every aggregate, and only
+/// the indicator tells them apart ([`rollup_indicators`],
+/// [`rollup_without_indicators`]). A `CUBE` of one key is its `ROLLUP`
+/// ([`cube_single`]).
+///
+/// On a typed input with typed keys and aggregates, a grouping set has the
+/// key types, those of the omitted keys made nullable, followed by the
+/// aggregate types and an integer indicator type that is never NULL for
+/// each key ([`grouping_set_type`]).
+///
+/// This is the semantics of the stated fragment. It is not claimed to agree
+/// with any database engine or with the ISO standard.
+theory Language.SQL.Algebra.Grouping.Sets where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.List.Index
+open import Data.List.Tuples
+open import Data.Maybe.Basic
+open import Data.Maybe.Combination
+import Data.Maybe.Equality
+open import Data.Maybe.Lists
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Group
+open import Data.Multiset.Map as MultisetMap
+import Data.Nat.Equality
+open import Data.Product.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Algebra.Equivalence.Basic
+open import Language.SQL.Algebra.Syntax
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Value.Basic
+
+/// The derived forms and their spelling.
+section Grouping sets
+
+/// The entries a mask keeps, in order: the keys a grouping set groups on, or
+/// their types.
+def grouped_keys : list bool → list α → list α where
+  grouped_keys mask ks = List.map snd (List.filter fst (List.zip mask ks))
+
+/// The entries a mask drops, in order: the keys a grouping set omits, or
+/// their types.
+def omitted_keys : list bool → list α → list α where
+  omitted_keys mask ks = List.map snd (List.filter (λ(grouped, k). notb grouped) (List.zip mask ks))
+
+/// The key columns of a grouping set, read from a grouped row padded with
+/// NULLs: a grouped key is the next grouped column, counted from `$i`, and
+/// an omitted key the next padding column, counted from `$o`.
+fun key_columns : ℕ → ℕ → list bool → list scalar where
+  key_columns i o [] = [] |
+  key_columns i o (True # mask) = Column i # key_columns (Suc i) o mask |
+  key_columns i o (False # mask) = Column o # key_columns i (Suc o) mask
+
+/// The `GROUPING` indicators of a mask: `0` for a grouped key and `1` for an
+/// omitted one.
+def grouping_indicators : list bool → list scalar where
+  grouping_indicators mask =
+    List.map (λgrouped. if grouped then Constant (Just (IntegerValue 0)) else Constant (Just (IntegerValue 1))) mask
+
+/// The grouping set of keys `ks` given by a mask: the aggregation of `q` over
+/// the grouped keys, padded with NULLs typed as the omitted keys, then
+/// projected onto all the keys in order, the aggregates and the indicators.
+def grouping_set : list scalar → list aggregate → list bool → query τ → query τ where
+  grouping_set ks as mask q =
+    let grouped = grouped_keys mask ks in
+    let omitted = omitted_keys mask ks in
+    Project (key_columns 0 (length grouped + length as) mask ++ column_range (length grouped) (length as) ++
+        grouping_indicators mask)
+      (LeftJoin (length omitted) (Constant (Just (BooleanValue False))) (Aggregate grouped as q) (Project omitted q))
+
+/// `GROUP BY GROUPING SETS`: the `UNION ALL` of the grouping sets of a
+/// non-empty list of masks. With no masks it is the empty literal, which has
+/// no type, as SQL has no empty list of grouping sets.
+fun grouping_sets : list scalar → list aggregate → list (list bool) → query τ → query τ where
+  grouping_sets ks as [] q = Literal [] |
+  grouping_sets ks as [mask] q = grouping_set ks as mask q |
+  grouping_sets ks as (mask # next # masks) q =
+    UnionAll (grouping_set ks as mask q) (grouping_sets ks as (next # masks) q)
+
+/// The masks of `ROLLUP` on `n` keys: each prefix of the keys, from all of
+/// them down to none.
+fun rollup_masks : ℕ → list (list bool) where
+  rollup_masks Zero = [[]] |
+  rollup_masks (Suc n) = List.map (Cons True) (rollup_masks n) ++ [List.replicate (Suc n) False]
+
+/// `GROUP BY ROLLUP (k₁, …, kₙ)`: the grouping sets of the prefixes of the
+/// keys.
+def rollup : list scalar → list aggregate → query τ → query τ where
+  rollup ks as q = grouping_sets ks as (rollup_masks (length ks)) q
+
+/// `GROUP BY CUBE (k₁, …, kₙ)`: the grouping sets of every subset of the
+/// keys, one mask for each choice of grouping or omitting every key.
+def cube : list scalar → list aggregate → query τ → query τ where
+  cube ks as q = grouping_sets ks as (tuples (length ks) [True; False]) q
+
+/// SQL spelling of `ROLLUP`, for use with `SQLNotation`:
+/// `SELECT a₁, …, aₘ FROM q GROUP BY ROLLUP (k₁, …, kₙ)`.
+bundle GroupingNotation where
+  notation sql_rollup : "SELECT" as:0 separated by "," "FROM" q:14
+    "GROUP" "BY" "ROLLUP" "(" ks:0 separated by "," ")" at 13 =
+    rollup (fold Cons Nil ks) (fold Cons Nil as) q
+end
+
+/// The rows of grouping sets.
+section Rows
+
+/// Every key is grouped on by the mask of all keys.
+lemma grouped_keys_all [simp]:
+  shows grouped_keys (List.replicate (length ks) True) ks = ks
+by (induct ks) (auto simp: grouped_keys.def)
+
+/// The key columns of a grouping set with NULL in place of each omitted key,
+/// a grouped key being the next column counted from `$i`.
+fun null_keys : ℕ → list bool → list scalar where
+  null_keys i [] = [] |
+  null_keys i (grouped # mask) =
+    (if grouped then Column i # null_keys (Suc i) mask else Constant Nothing # null_keys i mask)
+
+/// There is one key column for each entry of the mask.
+lemma length_null_keys [simp]:
+  shows length (null_keys i mask) = length mask
+by (induct mask arbitrary: i) auto
+
+/// With every key grouped, the key columns are a range of columns.
+lemma null_keys_all [simp]:
+  shows null_keys i (List.replicate n True) = column_range i n
+by (induct n arbitrary: i) auto
+
+/// The padding columns of a grouping set lie beyond the grouped row, so on
+/// that row they read as NULL.
+lemma project_row_key_columns:
+  assumes beyond: length r ≤ o
+    shows project_row (key_columns i o mask) r = project_row (null_keys i mask) r
+using beyond
+by (induct mask arbitrary: i o) (auto simp: project_row.def column_value_beyond le_suc_iff)
+
+/// On a grouped row with `g` key columns and `a` aggregate columns, padded
+/// with NULLs, the columns of a grouping set before its indicators are its
+/// keys with NULL in place of each omitted one, followed by the aggregates.
+lemma project_row_grouping:
+    fixes g a n : ℕ
+      and mask : list bool
+      and es : list scalar
+      and s : row
+  assumes width: length s = g + a
+    shows project_row (column_range 0 (length mask + a))
+        (project_row (key_columns 0 (g + a) mask ++ column_range g a ++ es) (s ++ List.replicate n Nothing)) =
+      project_row (null_keys 0 mask ++ column_range g a) s
+proof -
+  let ?kept = project_row (null_keys 0 mask) s ++ project_row (column_range g a) s
+  have keys: project_row (key_columns 0 (g + a) mask) s = project_row (null_keys 0 mask) s
+    using width
+    by (simp add: project_row_key_columns)
+  show ?thesis
+    using project_row_column_range_left[of ?kept (project_row es s)]
+    by (simp add: keys project_row_append)
+qed
+
+/// Grouping sets as grouped aggregation.
+section Laws
+
+context includes QueryEquivalence SQLNotation where
+  /// Without its indicators, a grouping set is the aggregation over its
+  /// grouped keys, with NULL in place of each omitted key.
+  theorem grouping_set_aggregate:
+      fixes q : query τ
+    assumes keyed: length mask = length ks
+      shows Project (column_range 0 (length ks + length as)) (grouping_set ks as mask q) ≡
+        Project (null_keys 0 mask ++ column_range (length (grouped_keys mask ks)) (length as))
+          (Aggregate (grouped_keys mask ks) as q)
+  proof -
+    let ?grouped = grouped_keys mask ks
+    let ?width = length ?grouped + length as
+    let ?outer = project_row (column_range 0 (length ks + length as))
+    let ?inner = project_row (key_columns 0 ?width mask ++ column_range (length ?grouped) (length as) ++
+        grouping_indicators mask)
+    let ?pad = λr : row. r ++ List.replicate (length (omitted_keys mask ks)) Nothing
+    let ?trim = project_row (column_range 0 ?width)
+    let ?result = project_row (null_keys 0 mask ++ column_range (length ?grouped) (length as))
+    have pointwise: ?outer (?inner (?trim x ++ List.replicate (length (omitted_keys mask ks)) Nothing)) =
+        ?result (?trim x)
+      for x
+      using project_row_grouping[of (length ?grouped) (length as) (length (omitted_keys mask ks)) mask
+          (grouping_indicators mask) (?trim x)] keyed
+      by simp
+    have composite: (?outer ∘ (?inner ∘ (?pad ∘ ?trim))) x = (?result ∘ ?trim) x
+      for x
+      by (simp only: compose_apply pointwise)
+    have each: eval D (Project (column_range 0 (length ks + length as)) (grouping_set ks as mask q)) =
+        eval D (Project (null_keys 0 mask ++ column_range (length ?grouped) (length as)) (Aggregate ?grouped as q))
+      for D
+    proof -
+      let ?groups = group_rows ?grouped as (eval D q)
+      have congruent: ∀x ∈# ?groups. (?outer ∘ (?inner ∘ (?pad ∘ ?trim))) x = (?result ∘ ?trim) x
+        using composite
+        by blast
+      have eval D (Project (column_range 0 (length ks + length as)) (grouping_set ks as mask q)) =
+          Multiset.map ?outer (Multiset.map ?inner (Multiset.map ?pad ?groups))
+        by (simp add: grouping_set.def left_join_false)
+      also have ... = Multiset.map ?outer (Multiset.map ?inner (Multiset.map ?pad (Multiset.map ?trim ?groups)))
+        by (simp only: project_group_rows)
+      also have ... = Multiset.map (?outer ∘ (?inner ∘ (?pad ∘ ?trim))) ?groups
+        by (simp only: MultisetMap.map_compose)
+      also have ... = Multiset.map (?result ∘ ?trim) ?groups
+        by (rule MultisetMap.map_congruence[OF congruent])
+      also have ... = Multiset.map ?result (Multiset.map ?trim ?groups)
+        by (simp only: MultisetMap.map_compose)
+      also have ... = Multiset.map ?result ?groups
+        by (simp only: project_group_rows)
+      finally show ?thesis
+        by simp
+    qed
+    show ?thesis
+      by (simp only: bag_equal.def each)
+  qed
+
+  /// Without its indicators, the grouping set of all the keys is ordinary
+  /// grouped aggregation.
+  corollary grouping_set_full:
+    fixes q : query τ
+    shows Project (column_range 0 (length ks + length as)) (grouping_set ks as (List.replicate (length ks) True) q) ≡
+      Aggregate ks as q
+  proof -
+    have joined: column_range 0 (length ks) ++ column_range (length ks) (length as) =
+        column_range 0 (length ks + length as)
+      by (simp add: column_range_append)
+    have trimmed: Project (column_range 0 (length ks) ++ column_range (length ks) (length as)) (Aggregate ks as q) ≡
+        Aggregate ks as q
+      by (simp add: bag_equal.def joined)
+    show ?thesis
+      using grouping_set_aggregate[of q (List.replicate (length ks) True) ks as] trimmed
+      by (auto intro: bag_equal_trans)
+  qed
+
+  /// Without its indicators, a `ROLLUP` of one key is the aggregation grouped
+  /// on that key followed by the grand total, its key NULL.
+  theorem rollup_single:
+    fixes q : query τ
+    shows Project (column_range 0 (Suc (length as))) (rollup [k] as q) ≡
+      Aggregate [k] as q UNION ALL Project (NULL # column_range 0 (length as)) (Aggregate [] as q)
+  proof -
+    have grouped: Project (column_range 0 (Suc (length as))) (grouping_set [k] as [True] q) ≡ Aggregate [k] as q
+      using grouping_set_full[of q ([k]) as]
+      by simp
+    have total: Project (column_range 0 (Suc (length as))) (grouping_set [k] as [False] q) ≡
+        Project (NULL # column_range 0 (length as)) (Aggregate [] as q)
+      using grouping_set_aggregate[of q ([False]) ([k]) as]
+      by (simp add: grouped_keys.def)
+    show ?thesis
+      using grouped total
+      by (simp add: bag_equal.def rollup.def)
+  qed
+
+  /// A `CUBE` of one key is its `ROLLUP`.
+  lemma cube_single:
+    shows cube [k] as q = rollup [k] as q
+  by (simp add: cube.def rollup.def)
+end
+
+/// The column types of grouping sets.
+section Typing
+
+/// The types of the key columns of a grouping set: the type of a grouped
+/// key, and that of an omitted key made nullable.
+def key_types : list bool → list column_type → list column_type where
+  key_types mask cs = List.map (λ(grouped, c). if grouped then c else nullable_column c) (List.zip mask cs)
+
+/// The grouped keys of typed keys have the grouped types.
+lemma scalar_types_grouped_keys:
+  assumes typed: traverse (scalar_type cs) ks = Just kts
+    shows traverse (scalar_type cs) (grouped_keys mask ks) = Just (grouped_keys mask kts)
+using typed
+proof (induct mask arbitrary: ks kts)
+  case Nil
+  then show ?case
+    by (simp add: grouped_keys.def)
+next
+  case (Cons grouped rest)
+  then show ?case
+    by (cases ks) (auto simp: grouped_keys.def map2_eq_just)
+qed
+
+/// The omitted keys of typed keys have the omitted types.
+lemma scalar_types_omitted_keys:
+  assumes typed: traverse (scalar_type cs) ks = Just kts
+    shows traverse (scalar_type cs) (omitted_keys mask ks) = Just (omitted_keys mask kts)
+using typed
+proof (induct mask arbitrary: ks kts)
+  case Nil
+  then show ?case
+    by (simp add: omitted_keys.def)
+next
+  case (Cons grouped rest)
+  then show ?case
+    by (cases ks) (auto simp: omitted_keys.def map2_eq_just)
+qed
+
+/// The key columns of a grouping set, read from a row whose grouped key
+/// columns start after `P` and whose NULL padding, typed as the omitted keys
+/// made nullable, starts after a further `M`, have the key types.
+lemma scalar_types_key_columns:
+  assumes keyed: length mask = length kts
+    shows traverse (scalar_type (P ++ grouped_keys mask kts ++ M ++ List.map nullable_column (omitted_keys mask kts) ++ R))
+        (key_columns (length P) (length P + length (grouped_keys mask kts) + length M) mask) =
+      Just (key_types mask kts)
+using keyed
+proof (induct mask arbitrary: kts P M)
+  case Nil
+  then show ?case
+    by (simp add: key_types.def)
+next
+  case (Cons grouped rest types before middle)
+  obtain t ts where split: types = t # ts
+    using Cons.prems
+    by (cases types) auto
+  have keyed: length rest = length ts
+    using Cons.prems split
+    by simp
+  show ?case
+  proof (cases grouped)
+    case True
+    have later: traverse (scalar_type ((before ++ [t]) ++ grouped_keys rest ts ++ middle ++
+          List.map nullable_column (omitted_keys rest ts) ++ R))
+        (key_columns (length (before ++ [t])) (length (before ++ [t]) + length (grouped_keys rest ts) + length middle)
+          rest) =
+      Just (key_types rest ts)
+      using Cons.IH keyed
+      by blast
+    show ?thesis
+      using True split later
+      by (simp add: grouped_keys.def omitted_keys.def key_types.def)
+  next
+    case False
+    let ?padding = List.map nullable_column (omitted_keys rest ts) ++ R
+    have later: traverse (scalar_type (before ++ grouped_keys rest ts ++ (middle ++ [nullable_column t]) ++ ?padding))
+        (key_columns (length before)
+          (length before + length (grouped_keys rest ts) + length (middle ++ [nullable_column t])) rest) =
+      Just (key_types rest ts)
+      using Cons.IH keyed
+      by blast
+    have index: length before + length (grouped_keys rest ts) + length middle =
+        length before + (length (grouped_keys rest ts) + length middle)
+      by (simp add: Arithmetic.Natural.Basic.add_assoc)
+    have reads: nth (before ++ grouped_keys rest ts ++ middle ++ nullable_column t # ?padding)
+        (length before + length (grouped_keys rest ts) + length middle) = Just (nullable_column t)
+      by (simp only: index nth_append_right nth_append_length)
+    show ?thesis
+      using False split later reads
+      by (simp add: grouped_keys.def omitted_keys.def key_types.def)
+  qed
+qed
+
+/// The indicators are integers that are never NULL.
+lemma scalar_types_grouping_indicators:
+  shows traverse (scalar_type cs) (grouping_indicators mask) =
+    Just (List.replicate (length mask) (ColumnType IntegerType False))
+by (induct mask) (auto simp: grouping_indicators.def)
+
+/// On a typed input with typed keys and aggregates, a grouping set has the
+/// key types, those of the omitted keys made nullable, then the aggregate
+/// types, then one integer indicator type per key.
+theorem grouping_set_type:
+  assumes input: type_of S q = Just cs
+      and keys: traverse (scalar_type cs) ks = Just kts
+      and aggregates: traverse (aggregate_type cs) as = Just ats
+      and keyed: length mask = length ks
+    shows type_of S (grouping_set ks as mask q) =
+      Just (key_types mask kts ++ ats ++ List.replicate (length mask) (ColumnType IntegerType False))
+proof -
+  let ?grouped = grouped_keys mask kts
+  let ?omitted = omitted_keys mask kts
+  have grouped: traverse (scalar_type cs) (grouped_keys mask ks) = Just ?grouped
+    by (rule scalar_types_grouped_keys[OF keys])
+  have omitted: traverse (scalar_type cs) (omitted_keys mask ks) = Just ?omitted
+    by (rule scalar_types_omitted_keys[OF keys])
+  have widths: length (grouped_keys mask ks) = length ?grouped ∧ length (omitted_keys mask ks) = length ?omitted ∧
+      length as = length ats ∧ length mask = length kts
+    using length_traverse[OF grouped] length_traverse[OF omitted] length_traverse[OF aggregates]
+      length_traverse[OF keys] keyed
+    by simp
+  have padded: type_of S (LeftJoin (length (omitted_keys mask ks)) (Constant (Just (BooleanValue False)))
+      (Aggregate (grouped_keys mask ks) as q) (Project (omitted_keys mask ks) q)) =
+      Just (?grouped ++ ats ++ List.map nullable_column ?omitted)
+    using input grouped omitted aggregates widths
+    by (simp add: left_join_type.def condition_typed.def)
+  have key_part: traverse (scalar_type (?grouped ++ ats ++ List.map nullable_column ?omitted))
+      (key_columns 0 (length ?grouped + length ats) mask) = Just (key_types mask kts)
+    using scalar_types_key_columns[of mask kts ([] : list column_type) ats ([] : list column_type)] widths
+    by simp
+  have range_part: traverse (scalar_type (?grouped ++ ats ++ List.map nullable_column ?omitted))
+      (column_range (length ?grouped) (length ats)) = Just ats
+    by (rule scalar_types_column_range)
+  show ?thesis
+    using input padded key_part range_part widths
+    by (simp add: grouping_set.def traverse_append scalar_types_grouping_indicators)
+qed
+
+/// The indicators tell a group whose key is NULL from the grand total.
+section Indicators
+
+context includes SQLNotation QueryDenotation GroupingNotation where
+  /// On a single row whose one column is NULL, `COUNT(*)` with `ROLLUP` on
+  /// that column gives two rows: the group of the NULL key and the grand
+  /// total. Both have a NULL key and a count of one; their indicators
+  /// differ.
+  proposition rollup_indicators:
+      fixes q : query τ
+    assumes single: ⟦q⟧[D] = {#[Nothing]#}
+      shows ⟦SELECT COUNT(*) FROM q GROUP BY ROLLUP ($0)⟧[D] =
+        {#[Nothing; Just (IntegerValue 1); Just (IntegerValue 0)]#} +
+          {#[Nothing; Just (IntegerValue 1); Just (IntegerValue 1)]#}
+  using single
+  by (simp add: rollup.def grouping_set.def left_join_false group_by.def aggregate_row.def
+      project_row.def column_value.def grouping_indicators.def count_datum.def grouped_keys.def
+      omitted_keys.def filter_singleton)
+
+  /// Without the indicators, the group of the NULL key and the grand total of
+  /// [`rollup_indicators`] are the same row, so the result cannot tell them
+  /// apart.
+  corollary rollup_without_indicators:
+      fixes q : query τ
+    assumes single: ⟦q⟧[D] = {#[Nothing]#}
+      shows ⟦SELECT $0, $1 FROM (SELECT COUNT(*) FROM q GROUP BY ROLLUP ($0))⟧[D] =
+        {#[Nothing; Just (IntegerValue 1)]#} + {#[Nothing; Just (IntegerValue 1)]#}
+  using rollup_indicators[OF single]
+  by (simp add: project_row.def column_value.def)
+end

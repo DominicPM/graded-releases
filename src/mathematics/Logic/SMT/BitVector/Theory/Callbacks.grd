@@ -1,0 +1,319 @@
+/// The callbacks of the bit-vector solver make checked steps for its
+/// leaves.
+///
+/// The bit-vector solver acts on the workspace of the engine only by taking
+/// the atoms of Boolean nodes, claiming blocks of private variables for the
+/// wires of the cones it blasts, and submitting requests. It certifies its
+/// clauses by the leaves of [`bit_vector_leaf`]: the gate and link clauses
+/// of blasting ([`blast_leaf`]), and the unit clauses of the equations that
+/// linear forms decide ([`word_leaf`]). It submits the blasting clauses
+/// unchecked, since the replay of the bit-vector telescope establishes
+/// them, and sends each unit clause of an equation through the checker's
+/// test of the equation leaves
+/// (`Logic.SMT.BitVector.Theory.Solver.word_test`), which is stable: a
+/// clause it accepts in a table it accepts in every acyclic extension of
+/// the table ([`word_test_stable`]). So each callback makes checked steps
+/// (`Logic.SMT.Core.Validity.checked_step`) with the blasting leaves
+/// unchecked and the equation leaves checked by that test. Registering a
+/// node takes the atom of a Boolean node and sends the unit clause of an
+/// equation that linear forms decide ([`register_term_step`]), and taking a
+/// merge requests an equation or nothing ([`merge_bits_step`]). Claiming the
+/// wires of the blasted cones and submitting their observations, their
+/// clauses and the refusals of circuits that leave their wires is a solver
+/// step for the blasting leaves ([`flush_step`]), and so are
+/// the partial and final checks that blast the scheduled cones
+/// ([`propagate_bits_step`], [`check_bits_step`]). **The callbacks of the
+/// bit-vector solver therefore make checked steps for its leaves**
+/// ([`bit_vectors_steps`]), in the sense of
+/// `Logic.SMT.Core.Invariants.keeps_workspace`. So they extend the atoms of
+/// every workspace ([`bit_vectors_keeps_atoms`]), keep workspaces valid for
+/// every monotone property of requests that accepts these leaves
+/// ([`bit_vectors_keeps_valid`]), and keep them valid for the requests that
+/// the test checks ([`bit_vectors_keeps_checked`]). Every result holds at
+/// grade $I$.
+theory Logic.SMT.BitVector.Theory.Callbacks where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Function.Basic
+import Logic.SMT.BitVector.Theory.Blast.Certificate as Blast
+import Logic.SMT.BitVector.Theory.Refine as Refine
+import Logic.SMT.BitVector.Theory.Rewrite.Table as Words
+open import Logic.SMT.BitVector.Theory.Solver
+import Logic.SMT.BitVector.Theory.State as State
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Invariants
+import Logic.SMT.Core.Theory as Theory
+open import Logic.SMT.Core.Validity
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.Terms.Extension
+
+/// Leaves.
+section Leaves
+
+/// The leaves of the gate and link clauses of blasting, which the solver
+/// submits unchecked.
+def blast_leaf : Certificate.leaf → prop where
+  blast_leaf g = ∃b. g = Certificate.Blast b
+
+/// The leaf of the unit clauses of the equations that linear forms decide,
+/// which the solver checks before sending.
+def word_leaf : Certificate.leaf → prop where
+  word_leaf g = (g = Certificate.WordEquation)
+
+/// **The leaves of the bit-vector solver's clauses**: the gate and link
+/// clauses of blasting, and the unit clauses of the equations that linear
+/// forms decide.
+def bit_vector_leaf : Certificate.leaf → prop where
+  bit_vector_leaf g = (∃b. g = Certificate.Blast b) ∨ g = Certificate.WordEquation
+
+/// **The checker's test of the equation leaves is stable**: an acyclic
+/// extension of a table decides the equation nodes of the table as the
+/// table does (`Logic.SMT.BitVector.Theory.Rewrite.Table.validate_equation_extends`).
+lemma word_test_stable:
+  shows stable_test word_test
+proof -
+  have kept: word_test t' c g = True
+      if extended: extends t t'
+     and ordered: acyclic t'
+     and accepted: word_test t c g = True
+      for t t' c g
+    using accepted Words.validate_equation_extends[OF extended ordered]
+    by (cases g) (auto simp: word_test.def)
+  show ?thesis
+    using kept
+    by (simp add: stable_test.def)
+qed
+
+/// Registration.
+section Registration
+
+/// Registering a node is a checked step: a Boolean node takes its atom,
+/// and the unit clause of an equation that linear forms decide is sent
+/// through the checker's test.
+lemma register_term_step:
+  fixes s : solver_state
+    and t : ℕ
+    and ws : workspace
+  shows checked_step blast_leaf word_leaf word_test ws (snd (register_term s t ws))
+proof -
+  obtain w1 v where atomic: atom ws t = (w1, v)
+    by (cases (atom ws t)) auto
+  have taken: solver_step blast_leaf ws w1
+    by (rule atom_solver_step[OF atomic])
+  have first: checked_step blast_leaf word_leaf word_test ws w1
+    by (rule solver_checked_step[OF taken])
+  have leaf: word_leaf Certificate.WordEquation
+    by (simp add: word_leaf.def)
+  have unit: checked_step blast_leaf word_leaf word_test w1
+      (submit_checked word_test w1 cs Certificate.WordEquation False)
+      for cs
+    by (rule submit_checked_step[OF leaf])
+  show ?thesis
+    using atomic first checked_step_trans[OF first unit] checked_step_refl[of blast_leaf word_leaf word_test ws]
+    by (auto simp: register_term.def let_in.def)
+qed
+
+/// Blasting and requests.
+section Requests
+
+/// Submitting the observation of each variable of a list is a solver step.
+lemma submit_observations_step:
+  fixes ws : workspace
+    and vs : list ℕ
+  shows solver_step K ws (submit_observations ws vs)
+proof (induct vs arbitrary: ws)
+  case Nil
+  then show ?case
+    by (simp add: solver_step_refl)
+next
+  case (Cons v rest)
+  have observed: solver_step K ws (submit ws (Observe v))
+    by (rule submit_solver_step) simp
+  show ?case
+    using solver_step_trans[OF observed Cons.IH]
+    by simp
+qed
+
+/// Submitting each clause of a list with its blast leaf is a solver step
+/// for the blasting leaves.
+lemma submit_clauses_step:
+  fixes ws : workspace
+  shows solver_step blast_leaf ws (submit_clauses ws cs)
+proof (induct ws cs rule: submit_clauses.induct)
+  case (eq1 w)
+  then show ?case
+    by (simp add: solver_step_refl)
+next
+  case (eq2 w codes leaf rest)
+  have leaves: ∀cs g f. blast_request w codes leaf = Clause cs g f ⇒ blast_leaf g
+    by (cases leaf) (auto simp: blast_leaf.def)
+  have sent: solver_step blast_leaf w (submit w (blast_request w codes leaf))
+    by (rule submit_solver_step[OF leaves])
+  show ?case
+    using solver_step_trans[OF sent eq2.IH]
+    by simp
+qed
+
+/// Submitting refusals is a solver step.
+lemma submit_refusals_step:
+  fixes ws : workspace
+    and n : ℕ
+  shows solver_step K ws (submit_refusals ws n)
+proof (induct n arbitrary: ws)
+  case Zero
+  then show ?case
+    by (simp add: solver_step_refl)
+next
+  case (Suc m)
+  have refused: solver_step K ws (submit ws Refused)
+    by (rule submit_solver_step) simp
+  show ?case
+    using solver_step_trans[OF refused Suc.IH]
+    by simp
+qed
+
+/// Claiming the wires as private variables, then submitting the queued
+/// observations and clauses and the refusals, is a solver step for the
+/// blasting leaves.
+lemma flush_step:
+  assumes result: flush s start after ws = (s', ws')
+    shows solver_step blast_leaf ws ws'
+proof -
+  have claimed: solver_step blast_leaf ws (if b then fst (fresh ws f n) else ws) for b f n
+  proof -
+    obtain w v where allocated: fresh ws f n = (w, v)
+      by (cases (fresh ws f n)) auto
+    show ?thesis
+      using fresh_solver_step[OF allocated] allocated solver_step_refl[of blast_leaf ws]
+      by (cases b) auto
+  qed
+  have submitted: solver_step blast_leaf w (submit_refusals (submit_clauses (submit_observations w vs) cs) k)
+      for w vs cs k
+    by (rule solver_step_trans[OF solver_step_trans[OF submit_observations_step submit_clauses_step]
+      submit_refusals_step])
+  obtain s1 observed where observations: State.take_observations s = (s1, observed)
+    by (cases (State.take_observations s)) auto
+  obtain s2 queued where clauses: State.take_clauses s1 = (s2, queued)
+    by (cases (State.take_clauses s1)) auto
+  obtain s3 refused where refusals: State.take_refusals s2 = (s3, refused)
+    by (cases (State.take_refusals s2)) auto
+  have solver_step blast_leaf ws (snd (flush s start after ws))
+    using observations clauses refusals solver_step_trans[OF claimed submitted]
+    by (simp add: flush.def let_in.def)
+  then show ?thesis
+    using result
+    by simp
+qed
+
+/// **The partial check is a solver step for the blasting leaves**: it
+/// blasts the scheduled cones and submits their requests.
+theorem propagate_bits_step:
+  fixes s : solver_state
+    and ws : workspace
+  shows solver_step blast_leaf ws (snd (propagate_bits s ws))
+using flush_step
+by (auto simp: propagate_bits.def let_in.def)
+
+/// **The final check is a solver step for the blasting leaves**: it blasts
+/// the scheduled cones, refines the violated abstractions, submits their
+/// requests, and admits that it cannot conclude once the wire budget is
+/// exhausted.
+theorem check_bits_step:
+  fixes s : solver_state
+    and ws : workspace
+  shows solver_step blast_leaf ws (snd (check_bits s ws))
+proof -
+  obtain s1 middle where blasted: State.blast_roots (bits s) (next_variable ws) = (s1, middle)
+    by (cases (State.blast_roots (bits s) (next_variable ws))) auto
+  obtain s2 after accepted where refined: Refine.final_check s1 middle = (s2, after, accepted)
+    by (cases (Refine.final_check s1 middle)) auto
+  obtain s3 w1 where flushed: flush s2 (next_variable ws) after ws = (s3, w1)
+    by (cases (flush s2 (next_variable ws) after ws)) auto
+  have first: solver_step blast_leaf ws w1
+    by (rule flush_step[OF flushed])
+  have given_up: solver_step blast_leaf w1 (submit w1 Inconclusive)
+    by (rule submit_solver_step) simp
+  show ?thesis
+    using blasted refined flushed first solver_step_trans[OF first given_up]
+    by (cases (State.exhausted s3)) (auto simp: check_bits.def let_in.def)
+qed
+
+/// Merges.
+section Merges
+
+/// **Taking a merge is a solver step**: it requests an equation or
+/// nothing.
+lemma merge_bits_step:
+  fixes s : solver_state
+    and ws : workspace
+  shows solver_step blast_leaf ws (snd (merge_bits s x y c ws))
+proof -
+  have requested: solver_step blast_leaf ws (submit ws (Equality a b)) for a b
+    by (rule submit_solver_step) simp
+  show ?thesis
+    using requested solver_step_refl[of blast_leaf ws]
+    by (cases (merge_equation (bits s) x y c)) (auto simp: merge_bits.def)
+qed
+
+/// The solver.
+section Solver
+
+/// **The callbacks of the bit-vector solver make checked steps for its
+/// leaves**, with the blasting leaves unchecked and the equation leaves
+/// checked by the checker's test: registering a node is a checked step,
+/// merging two classes and the partial and final checks are solver steps
+/// for the blasting leaves, and every other callback returns the workspace
+/// it was given.
+theorem bit_vectors_steps:
+  shows keeps_workspace (checked_step blast_leaf word_leaf word_test) bit_vectors
+proof -
+  have merged: checked_step blast_leaf word_leaf word_test ws (snd (merge_bits s x y c ws)) for s x y c ws
+    by (rule solver_checked_step[OF merge_bits_step])
+  have propagated: checked_step blast_leaf word_leaf word_test ws (snd (propagate_bits s ws)) for s ws
+    by (rule solver_checked_step[OF propagate_bits_step])
+  have checked: checked_step blast_leaf word_leaf word_test ws (snd (check_bits s ws)) for s ws
+    by (rule solver_checked_step[OF check_bits_step])
+  show ?thesis
+    by (simp add: keeps_workspace.def bit_vectors.def register_term_step merged propagated checked
+      checked_step_refl)
+qed
+
+/// **The callbacks of the bit-vector solver extend the atoms of every
+/// workspace.**
+theorem bit_vectors_keeps_atoms:
+  shows keeps_workspace extends_atoms bit_vectors
+by (rule checked_steps_keep_atoms[OF bit_vectors_steps])
+
+/// **The callbacks of the bit-vector solver keep workspaces valid** for a
+/// monotone property of requests that accepts its leaves: they make checked
+/// steps for them, and the solver gives no explanations.
+theorem bit_vectors_keeps_valid:
+  assumes monotone: monotone_requests Q
+      and others: accepts bit_vector_leaf Q
+    shows keeps_valid Q bit_vectors
+proof -
+  have words: accepts word_leaf Q
+    by (rule accepts_mono[OF others]) (auto simp: bit_vector_leaf.def word_leaf.def)
+  have blasts: accepts blast_leaf Q
+    by (rule accepts_mono[OF others]) (auto simp: bit_vector_leaf.def blast_leaf.def)
+  show ?thesis
+    by (rule checked_steps_keep_valid[OF monotone words blasts bit_vectors_steps]) (simp add: bit_vectors.def)
+qed
+
+/// **The callbacks of the bit-vector solver keep workspaces valid for the
+/// requests that the checker's test of the equation leaves checks**: they
+/// make checked steps for that test, which is stable ([`word_test_stable`]),
+/// those requests accept the blasting leaves, which are not equation
+/// leaves, and the solver gives no explanations. So every equation lemma
+/// that the solver sends reads as a clause that the test accepts in every
+/// acyclic extension of the workspace's table.
+theorem bit_vectors_keeps_checked:
+  shows keeps_valid (checked_request word_leaf word_test) bit_vectors
+proof -
+  have apart: accepts blast_leaf (checked_request word_leaf word_test)
+    by (rule checked_request_apart) (auto simp: blast_leaf.def word_leaf.def)
+  show ?thesis
+    by (rule checked_steps_keep_checked[OF word_test_stable apart bit_vectors_steps]) (simp add: bit_vectors.def)
+qed

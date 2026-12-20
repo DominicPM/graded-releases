@@ -1,0 +1,1853 @@
+/// Correctness of the executable IEEE quantiser.
+///
+/// [`round_rational`] rounds an exact rational to a binary floating-point
+/// encoding by a bounded search over encoding codes ([`quantise_magnitude`]).
+/// This theory proves that the search meets the relational specification, so
+/// the algorithm is no longer its own specification. For every format and
+/// every rounding direction:
+///
+/// - when the exact input does not round to an infinity, the result is a
+///   finite encoding satisfying `input ↝[direction] result`
+///   ([`round_rational_finite`]): the nearest value with ties to an even
+///   significand or away from zero (IEEE 754-2019 §4.3.1), or the nearest value
+///   no less than, no greater than, or no greater in magnitude than the input
+///   (§4.3.2);
+/// - when it does round to an infinity in the sense of [`rounds_to_infinity`],
+///   the result is the infinity with the sign of the input
+///   ([`round_rational_infinite`]), as §4.3.1 and §4.3.2 require of overflow,
+///   with thresholds given by [`largest_finite`] and [`finite_limit`];
+/// - a nonzero input keeps its sign, even when it rounds to a zero
+///   ([`round_rational_sign`]); an exact zero takes the caller's sign
+///   ([`round_rational_zero`]).
+///
+/// The proof reads the finite nonnegative encodings as the codes below
+/// [`infinity_code`], ordered by value. The search returns the largest code
+/// whose value does not exceed the magnitude, so the magnitude lies between
+/// that code's value and the next; the lemmas of [`theory@Data.Float.Rounding`] about
+/// adjacent values then give each direction's condition. Every result holds at
+/// grade `I`.
+theory Data.Float.CorrectRounding where
+
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Ring.Absolute
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Ring.Power
+open import Algebra.Semiring
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Cast
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Modulus
+open import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Order
+open import Data.Boolean.Basic
+open import Data.Float.Arithmetic
+open import Data.Float.Binary.Basic
+open import Data.Float.Binary.Codes
+open import Data.Float.Binary.Value
+open import Data.Float.Fields as Fields
+open import Data.Float.Format
+open import Data.Float.Infinity
+open import Data.Float.Quantisation
+open import Data.Float.Rounded
+open import Data.Float.Rounding
+open import Data.Float.Type
+open import Data.Float.Value
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Comparison
+open import Order.Linear
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// Encodings as codes.
+///
+/// A finite nonnegative encoding is determined by its exponent and fraction
+/// fields, which together form a code below [`infinity_code`]; the value of a
+/// code is [`binary_magnitude`], which increases with the code.
+section Codes
+
+/// The code of the positive infinity: all exponent bits set and a zero
+/// fraction. The codes below it are exactly the finite nonnegative encodings,
+/// and [`binary_magnitude`] extends to it with the value $2^{e_{\max} + 1}$.
+def infinity_code : float_format α ⇒ set α → ℕ where
+  infinity_code carrier = maximum_exponent (exponent_width carrier) ⋅ 2 ^ fraction_width carrier
+
+/// The encoding with the given sign whose exponent and fraction fields are the
+/// high and low parts of `code`.
+def code_float : float_format α ⇒ bool → ℕ → float α where
+  code_float sign code =
+    from_fields sign (code div 2 ^ fraction_width (univ : set α)) (code mod 2 ^ fraction_width (univ : set α))
+
+/// The infinity code lies between the first normal code and the number of
+/// codes: the exponent field has at least one bit.
+lemma infinity_code_bounds:
+  fixes α : {float_format}
+  shows 2 ^ fraction_width (univ : set α) ≤ infinity_code (univ : set α) ∧
+    infinity_code (univ : set α) < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  have nonzero: maximum_exponent ?e ≠ 0
+    by (rule maximum_exponent_nonzero[OF float_format.exponent_positive])
+  obtain predecessor where maximum: maximum_exponent ?e = Suc predecessor
+    using nonzero
+    by (cases (maximum_exponent ?e)) auto
+  have all_ones: maximum_exponent ?e + 1 = 2 ^ ?e
+    using nonzero
+    by (simp only: maximum_exponent.def; omega)
+  have code: infinity_code (univ : set α) = 2 ^ ?f + predecessor ⋅ 2 ^ ?f
+    by (simp only: infinity_code.def maximum suc_mul)
+  have total: (2 : ℕ) ^ (?e + ?f) = (maximum_exponent ?e + 1) ⋅ 2 ^ ?f
+    by (simp only: all_ones power_add)
+  have expanded: (2 : ℕ) ^ (?e + ?f) = 2 ^ ?f + predecessor ⋅ 2 ^ ?f + 2 ^ ?f
+    by (simp only: total maximum; ring)
+  have radix: 0 < (2 : ℕ) ^ ?f
+    by simp
+  show ?thesis
+    using code expanded radix
+    by omega
+qed
+
+/// A code within the field widths splits into an exponent and a fraction that
+/// each fit their fields.
+lemma code_field_bounds:
+    fixes α : {float_format}
+      and code : ℕ
+  assumes inside: code < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+    shows code div 2 ^ fraction_width (univ : set α) < 2 ^ exponent_width (univ : set α) ∧
+      code mod 2 ^ fraction_width (univ : set α) < 2 ^ fraction_width (univ : set α)
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  have total: (2 : ℕ) ^ (?e + ?f) = 2 ^ ?f ⋅ 2 ^ ?e
+    by (simp only: power_add mul_comm)
+  have quotient: code div 2 ^ ?f < 2 ^ ?e
+    using inside total
+    by (simp add: div_less_iff)
+  have remainder: code mod 2 ^ ?f < 2 ^ ?f
+    using fraction_field_bound[of ?f code]
+    by (simp only: fraction_field.def)
+  show ?thesis
+    using quotient remainder
+    by iprover
+qed
+
+/// A code within the field widths is stored exactly: [`code_float`] has the
+/// requested sign and the code's exponent and fraction fields.
+lemma code_float_fields:
+    fixes α : {float_format}
+      and code : ℕ
+  assumes inside: code < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+    shows negative (code_float sign code : float α) = sign ∧
+      exponent (code_float sign code : float α) = code div 2 ^ fraction_width (univ : set α) ∧
+      Fields.fraction (code_float sign code : float α) = code mod 2 ^ fraction_width (univ : set α)
+proof -
+  have bounds: code div 2 ^ fraction_width (univ : set α) < 2 ^ exponent_width (univ : set α) ∧
+      code mod 2 ^ fraction_width (univ : set α) < 2 ^ fraction_width (univ : set α)
+    by (rule code_field_bounds[OF inside])
+  show ?thesis
+    using from_fields_correct[of (code div 2 ^ fraction_width (univ : set α))
+      (code mod 2 ^ fraction_width (univ : set α)) sign] bounds
+    by (simp only: code_float.def; iprover)
+qed
+
+/// A code below the infinity code denotes its magnitude, negated when the sign
+/// is set.
+lemma value_code_float:
+    fixes α : {float_format}
+      and code : ℕ
+  assumes finite: code < infinity_code (univ : set α)
+    shows value (code_float sign code : float α) =
+      Just (if sign
+        then -binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) code
+        else binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) code)
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  let ?word = unsigned (encoding (code_float sign code : float α))
+  have inside: code < 2 ^ (?e + ?f)
+    using finite infinity_code_bounds[where α = α]
+    by omega
+  have fields: negative (code_float sign code : float α) = sign ∧
+      exponent (code_float sign code : float α) = code div 2 ^ ?f ∧
+      Fields.fraction (code_float sign code : float α) = code mod 2 ^ ?f
+    by (rule code_float_fields[OF inside])
+  have word_sign: sign_field ?e ?f ?word = sign
+    using fields
+    by (simp only: negative.def; iprover)
+  have word_exponent: exponent_field ?e ?f ?word = code div 2 ^ ?f
+    using fields
+    by (simp only: exponent.def; iprover)
+  have word_fraction: fraction_field ?f ?word = code mod 2 ^ ?f
+    using fields
+    by (simp only: Fields.fraction.def; iprover)
+  have product: infinity_code (univ : set α) = 2 ^ ?f ⋅ maximum_exponent ?e
+    by (simp only: infinity_code.def mul_comm)
+  have below_maximum: code div 2 ^ ?f < maximum_exponent ?e
+    using finite product
+    by (simp add: div_less_iff)
+  have distinct: code div 2 ^ ?f ≠ maximum_exponent ?e
+    by (rule less_ne[OF below_maximum])
+  have not_maximum: (code div 2 ^ ?f == maximum_exponent ?e) = False
+    using distinct
+    by simp
+  have quotient_bound: code div 2 ^ ?f < 2 ^ ?e
+    using code_field_bounds[OF inside]
+    by iprover
+  have code_exponent: exponent_field ?e ?f code = code div 2 ^ ?f
+    using quotient_bound
+    by (simp add: exponent_field.def)
+  have code_fraction: fraction_field ?f code = code mod 2 ^ ?f
+    by (simp only: fraction_field.def)
+  have magnitude: binary_magnitude ?e ?f ?word = binary_magnitude ?e ?f code
+    by (rule binary_magnitude_fields; simp only: word_exponent word_fraction code_exponent code_fraction)
+  have finite_word: finite_class (classify_encoding ?e ?f ?word) = True
+    by (cases (code div 2 ^ ?f == 0); cases (code mod 2 ^ ?f == 0);
+      simp add: classify_encoding.def word_exponent word_fraction not_maximum)
+  show ?thesis
+    by (simp add: value.def binary_value.def binary_rational.def finite_word word_sign magnitude)
+qed
+
+/// The infinity code with a sign is the infinity with that sign.
+lemma code_float_infinity:
+  fixes α : {float_format}
+  shows (code_float sign (infinity_code (univ : set α)) : float α) = float_infinity sign
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  have parts: 2 ^ ?f ⋅ maximum_exponent ?e + 0 = infinity_code (univ : set α)
+    by (simp only: infinity_code.def; ring)
+  have radix: 0 < (2 : ℕ) ^ ?f
+    by simp
+  have fields: infinity_code (univ : set α) div 2 ^ ?f = maximum_exponent ?e ∧
+      infinity_code (univ : set α) mod 2 ^ ?f = 0
+    by (rule divide_characterisation[OF parts radix])
+  show ?thesis
+    using fields
+    by (simp only: code_float.def float_infinity.def; simp)
+qed
+
+/// The retained significand of a code is even exactly when the code is: the
+/// fraction's low bit is the code's low bit.
+lemma even_significand_code_float:
+    fixes α : {float_format}
+      and code : ℕ
+  assumes inside: code < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+    shows even_significand (code_float sign code : float α) = (code mod 2 == 0)
+proof -
+  let ?f = fraction_width (univ : set α)
+  have fraction: Fields.fraction (code_float sign code : float α) = code mod 2 ^ ?f
+    using code_float_fields[OF inside]
+    by iprover
+  obtain lower_width where width: ?f = Suc lower_width
+    using float_format.fraction_positive[where α = α]
+    by (cases ?f) auto
+  have radix: (2 : ℕ) ^ ?f = 2 ⋅ 2 ^ lower_width
+    by (simp only: width pow.simps)
+  have decomposition: code mod 2 ^ ?f = code mod 2 + 2 ⋅ (code div 2 mod 2 ^ lower_width)
+    by (simp only: radix mod_mul_decomposition)
+  have parity: code mod 2 ^ ?f mod 2 = code mod 2
+    by (simp only: decomposition; omega)
+  show ?thesis
+    by (simp only: even_significand_float fraction parity)
+qed
+
+/// Every finite value of the format is the magnitude of some code below the
+/// infinity code, or its negation.
+lemma encoded_value_code:
+    fixes α : {float_format}
+      and number : float α
+  assumes encoded: denotation number = Just rational
+    shows ∃code < infinity_code (univ : set α).
+      rational = binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) code ∨
+        rational = -binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) code
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  let ?word = unsigned (encoding number)
+  let ?exponent = exponent number
+  let ?fraction = Fields.fraction number
+  let ?code = 2 ^ ?f ⋅ ?exponent + ?fraction
+  have denotation_fields: finite_class (classification number) = True ∧ rational = binary_rational ?e ?f ?word
+    by (rule float_finite_denotation_fields[OF encoded])
+  have nonzero: maximum_exponent ?e ≠ 0
+    by (rule maximum_exponent_nonzero[OF float_format.exponent_positive])
+  have not_top: ?exponent ≠ maximum_exponent ?e
+  proof
+    assume top: ?exponent = maximum_exponent ?e
+    have infinite: finite_class (classification number) = False
+      using top nonzero
+      by (cases (?fraction == 0); cases (quiet number);
+        simp add: classification.def classify_encoding.def exponent.def Fields.fraction.def
+          Fields.quiet.def)
+    show ⊥
+      using denotation_fields infinite
+      by simp
+  qed
+  have all_ones: maximum_exponent ?e + 1 = 2 ^ ?e
+    using nonzero
+    by (simp only: maximum_exponent.def; omega)
+  have exponent_small: ?exponent + 1 ≤ maximum_exponent ?e
+    using exponent_bound[of number] all_ones not_top
+    by omega
+  have fraction_small: ?fraction < 2 ^ ?f
+    by (rule fraction_bound)
+  have scaled: 2 ^ ?f ⋅ (?exponent + 1) ≤ 2 ^ ?f ⋅ maximum_exponent ?e
+    by (rule mul_le_mono_left[OF exponent_small])
+  have distribute: (2 : ℕ) ^ ?f ⋅ (?exponent + 1) = 2 ^ ?f ⋅ ?exponent + 2 ^ ?f
+    by ring
+  have product: infinity_code (univ : set α) = 2 ^ ?f ⋅ maximum_exponent ?e
+    by (simp only: infinity_code.def mul_comm)
+  have finite: ?code < infinity_code (univ : set α)
+    using scaled distribute product fraction_small
+    by omega
+  have parts: 2 ^ ?f ⋅ ?exponent + ?fraction = ?code
+    by simp
+  have code_fields: ?code div 2 ^ ?f = ?exponent ∧ ?code mod 2 ^ ?f = ?fraction
+    by (rule divide_characterisation[OF parts fraction_small])
+  have code_exponent: exponent_field ?e ?f ?code = ?exponent
+    using code_fields exponent_bound[of number]
+    by (simp add: exponent_field.def)
+  have code_fraction: fraction_field ?f ?code = ?fraction
+    using code_fields
+    by (simp add: fraction_field.def)
+  have word_exponent: exponent_field ?e ?f ?word = ?exponent
+    by (simp only: exponent.def)
+  have word_fraction: fraction_field ?f ?word = ?fraction
+    by (simp only: Fields.fraction.def)
+  have magnitude: binary_magnitude ?e ?f ?word = binary_magnitude ?e ?f ?code
+    by (rule binary_magnitude_fields; simp only: word_exponent word_fraction code_exponent code_fraction)
+  have signed: rational = binary_magnitude ?e ?f ?code ∨ rational = -binary_magnitude ?e ?f ?code
+    using denotation_fields magnitude
+    by (cases (sign_field ?e ?f ?word); simp add: binary_rational.def)
+  show ?thesis
+    using finite signed
+    by blast
+qed
+
+/// No finite value lies strictly between the magnitude of a finite code and a
+/// bound at most the next code's magnitude, nor between their negations. At
+/// the largest finite code there is no next code, and every bound qualifies.
+lemma adjacent_codes:
+    fixes α : {float_format}
+      and lower : ℕ
+  assumes finite: lower < infinity_code (univ : set α)
+      and gap: lower + 1 < infinity_code (univ : set α) ⇒
+        bound ≤ binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1)
+    shows ∀other : float α. ∀value. denotation other = Just value ⇒
+      (value ≤ binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower ∨
+        bound ≤ value) ∧
+      (value ≤ -bound ∨
+        -binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower ≤ value)
+proof
+     fix other : float α
+     and value : ℚ
+  assume encoded: denotation other = Just value
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  let ?magnitude = binary_magnitude ?e ?f
+  obtain code where code_finite: code < infinity_code (univ : set α)
+                and signed: value = ?magnitude code ∨ value = -?magnitude code
+    using encoded_value_code[OF encoded]
+    by blast
+  have room: infinity_code (univ : set α) < 2 ^ (?e + ?f)
+    using infinity_code_bounds[where α = α]
+    by iprover
+  have code_inside: code < 2 ^ (?e + ?f)
+    using code_finite room
+    by omega
+  have lower_inside: lower < 2 ^ (?e + ?f)
+    using finite room
+    by omega
+  have code_nonnegative: 0 ≤ ?magnitude code
+    by (rule binary_magnitude_nonnegative)
+  have lower_nonnegative: 0 ≤ ?magnitude lower
+    by (rule binary_magnitude_nonnegative)
+  have ordered: ?magnitude code ≤ ?magnitude lower ∨ bound ≤ ?magnitude code
+  proof (cases (code ≤ lower))
+    case True
+    show ?thesis
+      using binary_magnitude_mono[OF True lower_inside]
+      by iprover
+  next
+    case False
+    have successor: lower + 1 ≤ code
+      using False
+      by omega
+    have next_finite: lower + 1 < infinity_code (univ : set α)
+      using successor code_finite
+      by omega
+    have ?magnitude (lower + 1) ≤ ?magnitude code
+      by (rule binary_magnitude_mono[OF successor code_inside])
+    then show ?thesis
+      using gap[OF next_finite]
+      by (iprover intro: le_trans)
+  qed
+  show (value ≤ ?magnitude lower ∨ bound ≤ value) ∧ (value ≤ -bound ∨ -?magnitude lower ≤ value)
+    using signed ordered code_nonnegative lower_nonnegative
+    by arith
+qed
+
+/// The largest finite magnitude of the format, $b^{e_{\max}}(b - b^{1 - p})$
+/// with $b = 2$: the magnitude of the code below the infinity code.
+def largest_finite : float_format α ⇒ set α → ℚ where
+  largest_finite carrier =
+    binary_magnitude (exponent_width carrier) (fraction_width carrier) (infinity_code carrier - 1)
+
+/// The magnitude $2^{e_{\max} + 1}$ the format would represent next if its
+/// exponent were unbounded: the magnitude of the infinity code. With
+/// [`largest_finite`] it fixes the overflow thresholds of
+/// [`rounds_to_infinity`].
+def finite_limit : float_format α ⇒ set α → ℚ where
+  finite_limit carrier =
+    binary_magnitude (exponent_width carrier) (fraction_width carrier) (infinity_code carrier)
+
+/// The largest finite magnitude is below the next power of two.
+lemma largest_below_limit:
+  fixes α : {float_format}
+  shows largest_finite (univ : set α) < finite_limit (univ : set α)
+proof -
+  have bounds: 2 ^ fraction_width (univ : set α) ≤ infinity_code (univ : set α) ∧
+      infinity_code (univ : set α) < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+    by (rule infinity_code_bounds)
+  have radix: 0 < (2 : ℕ) ^ fraction_width (univ : set α)
+    by simp
+  have order: infinity_code (univ : set α) - 1 < infinity_code (univ : set α)
+    using bounds radix
+    by omega
+  have room: infinity_code (univ : set α) < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+    using bounds
+    by iprover
+  show ?thesis
+    by (simp only: largest_finite.def finite_limit.def; rule binary_magnitude_strict_mono[OF order room])
+qed
+
+/// The largest finite magnitude is nonnegative.
+lemma largest_nonnegative:
+  fixes α : {float_format}
+  shows 0 ≤ largest_finite (univ : set α)
+by (simp only: largest_finite.def; rule binary_magnitude_nonnegative)
+
+/// The largest finite code is odd, since the infinity code is a multiple of
+/// the fraction's radix. A tie between the largest finite magnitude and
+/// [`finite_limit`] therefore rounds to the even significand above, the
+/// infinity.
+lemma infinity_code_predecessor_odd:
+  fixes α : {float_format}
+  shows (infinity_code (univ : set α) - 1) mod 2 ≠ 0
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  obtain lower_width where width: ?f = Suc lower_width
+    using float_format.fraction_positive[where α = α]
+    by (cases ?f) auto
+  have doubled: infinity_code (univ : set α) = 2 ⋅ (maximum_exponent ?e ⋅ 2 ^ lower_width)
+    by (simp only: infinity_code.def width pow.simps; ring)
+  have bounds: 2 ^ ?f ≤ infinity_code (univ : set α) ∧ infinity_code (univ : set α) < 2 ^ (?e + ?f)
+    by (rule infinity_code_bounds)
+  have radix: 0 < (2 : ℕ) ^ ?f
+    by simp
+  show ?thesis
+    using doubled bounds radix
+    by omega
+qed
+
+/// The quantiser's search.
+///
+/// The quantiser finds the largest code whose value is at most the magnitude
+/// being rounded, then keeps it or takes its successor. Each lemma below
+/// exposes that code with its bracket and the choice made in one family of
+/// directions.
+section Search
+
+/// The search for the largest code below `infinity` whose magnitude is at most
+/// `size` finds a code bracketing `size`: its magnitude is at most `size`, and
+/// the next code, when below `infinity`, has a larger magnitude. The search
+/// starts from code zero, whose magnitude is zero, so `size` must be
+/// nonnegative.
+lemma admitted_code_bracket:
+    fixes size : ℚ
+  assumes room: infinity ≤ 2 ^ (exponent_bits + fraction_bits)
+      and occupied: 0 < infinity
+      and nonnegative: 0 ≤ size
+      and search: greatest_admitted_code (exponent_bits + fraction_bits)
+          (λcode. code ≤? infinity - 1 &&
+            notb case size ⋚ binary_magnitude exponent_bits fraction_bits code of Less ⇒ True | _ ⇒ False)
+          0 = lower
+    shows lower < infinity ∧ binary_magnitude exponent_bits fraction_bits lower ≤ size ∧
+      (lower + 1 < infinity ⇒ size < binary_magnitude exponent_bits fraction_bits (lower + 1))
+proof -
+  let ?magnitude = binary_magnitude exponent_bits fraction_bits
+  let ?admits = λcode. code ≤? infinity - 1 &&
+    notb case size ⋚ ?magnitude code of Less ⇒ True | _ ⇒ False
+  have admits_iff: ?admits code = True ⇔ code < infinity ∧ ?magnitude code ≤ size
+    for code
+  proof -
+    have capped: (code ≤? infinity - 1) = True ⇔ code < infinity
+      using occupied
+      by (simp; omega)
+    have separate: ?admits code = True ⇔ (code ≤? infinity - 1) = True ∧ ?magnitude code ≤ size
+      by (cases (size ⋚ ?magnitude code); auto dest: less_not_le intro: less_le)
+    show ?thesis
+      by (simp only: separate capped)
+  qed
+  have start: ?admits 0 = True
+    using occupied nonnegative
+    by (simp only: admits_iff; simp)
+  have admitted_lower: ?admits lower = True
+    using greatest_admitted_code_sound[where admits = ?admits and start = 0 and bits = exponent_bits + fraction_bits]
+      start search
+    by simp
+  have sound: lower < infinity ∧ ?magnitude lower ≤ size
+    using admitted_lower admits_iff[of lower]
+    by iprover
+  have downward: ∀x y. x ≤ y ⇒ ?admits y = True ⇒ ?admits x = True
+  proof
+       fix x y : ℕ
+    assume order: x ≤ y
+       and admitted: ?admits y = True
+    have bounded: y < infinity ∧ ?magnitude y ≤ size
+      using admitted admits_iff[of y]
+      by iprover
+    have inside: y < 2 ^ (exponent_bits + fraction_bits)
+      using bounded room
+      by omega
+    have finite: x < infinity
+      using bounded order
+      by omega
+    have monotone: ?magnitude x ≤ ?magnitude y
+      by (rule binary_magnitude_mono[OF order inside])
+    have small: ?magnitude x ≤ size
+      using monotone bounded
+      by (iprover intro: le_trans)
+    show ?admits x = True
+      using finite small admits_iff[of x]
+      by iprover
+  qed
+  have successor: lower + 1 < infinity ⇒ size < ?magnitude (lower + 1)
+  proof
+    assume next_finite: lower + 1 < infinity
+    have rejected: ?admits (lower + 1) ≠ True
+    proof
+      assume admitted: ?admits (lower + 1) = True
+      have inside: lower + 1 < 0 + 2 ^ (exponent_bits + fraction_bits)
+        using next_finite room
+        by omega
+      have from_zero: 0 ≤ lower + 1
+        by omega
+      have lower + 1 ≤ greatest_admitted_code (exponent_bits + fraction_bits) ?admits 0
+        by (rule greatest_admitted_code_maximal[where admits = ?admits and start = 0 and code = lower + 1
+          and bits = exponent_bits + fraction_bits, OF downward from_zero inside admitted])
+      then show ⊥
+        using search
+        by omega
+    qed
+    have ¬(?magnitude (lower + 1) ≤ size)
+      using rejected next_finite admits_iff[of (lower + 1)]
+      by iprover
+    then show size < ?magnitude (lower + 1)
+      by (rule not_le_less)
+  qed
+  show ?thesis
+    using sound successor
+    by iprover
+qed
+
+/// The quantiser's search over a format's finite codes brackets a nonnegative
+/// magnitude.
+lemma search_bracket:
+    fixes α : {float_format}
+      and size : ℚ
+  assumes nonnegative: 0 ≤ size
+      and search: greatest_admitted_code (exponent_width (univ : set α) + fraction_width (univ : set α))
+          (λcode. code ≤? maximum_exponent (exponent_width (univ : set α)) ⋅ 2 ^ fraction_width (univ : set α) - 1 &&
+            notb case size ⋚ binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) code of
+              Less ⇒ True | _ ⇒ False) 0 = lower
+    shows lower < infinity_code (univ : set α) ∧
+      binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower ≤ size ∧
+      (lower + 1 < infinity_code (univ : set α) ⇒
+        size < binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1))
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  have bounds: 2 ^ ?f ≤ maximum_exponent ?e ⋅ 2 ^ ?f ∧ maximum_exponent ?e ⋅ 2 ^ ?f < 2 ^ (?e + ?f)
+    using infinity_code_bounds[where α = α]
+    by (simp only: infinity_code.def)
+  have radix: 0 < (2 : ℕ) ^ ?f
+    by simp
+  have room: maximum_exponent ?e ⋅ 2 ^ ?f ≤ 2 ^ (?e + ?f)
+    using bounds
+    by omega
+  have occupied: 0 < maximum_exponent ?e ⋅ 2 ^ ?f
+    using bounds radix
+    by omega
+  show ?thesis
+    using admitted_code_bracket[OF room occupied nonnegative search]
+    by (simp only: infinity_code.def)
+qed
+
+/// A bracket around a magnitude beyond the largest finite magnitude is at the
+/// largest finite code.
+lemma bracket_top:
+    fixes α : {float_format}
+      and lower : ℕ
+  assumes code_finite: lower < infinity_code (univ : set α)
+      and successor: lower + 1 < infinity_code (univ : set α) ⇒
+        size < binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1)
+      and beyond: largest_finite (univ : set α) < size
+    shows lower = infinity_code (univ : set α) - 1
+proof (cases (lower + 1 < infinity_code (univ : set α)))
+  case True
+  have below: size < binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1)
+    by (rule successor[OF True])
+  have room: infinity_code (univ : set α) < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+    using infinity_code_bounds[where α = α]
+    by iprover
+  have order: lower + 1 ≤ infinity_code (univ : set α) - 1
+    using True
+    by omega
+  have last_inside: infinity_code (univ : set α) - 1 <
+      2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+    using room
+    by omega
+  have mono: binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1) ≤
+      largest_finite (univ : set α)
+    by (simp only: largest_finite.def; rule binary_magnitude_mono[OF order last_inside])
+  have impossible: ¬(size <
+      binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1))
+    using mono beyond
+    by arith
+  show ?thesis
+    using impossible below
+    by iprover
+next
+  case False
+  show ?thesis
+    using False code_finite
+    by omega
+qed
+
+/// Below the round-to-nearest overflow threshold, a bracket at a finite code
+/// either has a finite successor or lies below the midpoint between the
+/// largest finite magnitude and the next power of two.
+lemma bracket_threshold:
+    fixes α : {float_format}
+      and lower : ℕ
+  assumes code_finite: lower < infinity_code (univ : set α)
+      and threshold: ¬(largest_finite (univ : set α) + finite_limit (univ : set α) ≤ 2 ⋅ size)
+    shows lower + 1 < infinity_code (univ : set α) ∨
+      2 ⋅ size < binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower +
+        binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1)
+proof (cases (lower + 1 < infinity_code (univ : set α)))
+  case True
+  show ?thesis
+    using True
+    by iprover
+next
+  case False
+  have last: lower = infinity_code (univ : set α) - 1
+    using False code_finite
+    by omega
+  have successor_code: lower + 1 = infinity_code (univ : set α)
+    using False code_finite
+    by omega
+  have largest: binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower =
+      largest_finite (univ : set α)
+    by (simp only: largest_finite.def last)
+  have limit: binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1) =
+      finite_limit (univ : set α)
+    by (simp only: finite_limit.def successor_code)
+  have below_threshold: 2 ⋅ size <
+      binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower +
+        binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1)
+    using threshold largest limit
+    by arith
+  show ?thesis
+    using below_threshold
+    by iprover
+qed
+
+/// A nonzero input is quantised as its absolute value with its sign.
+lemma quantise_rational_nonzero:
+    fixes α : {float_format}
+  assumes nonzero: input ≠ 0
+    shows (quantise_rational rule zero_negative input : quantisation α) =
+      quantise_magnitude rule (input <? 0) (comparison |input|)
+proof -
+  have magnitude: (if input <? 0 then -input else input) = |input|
+    using abs_cases[of input]
+    by (cases (input <? 0); auto)
+  show ?thesis
+    using nonzero magnitude
+    by (simp add: quantise_rational.def)
+qed
+
+/// Every quantised magnitude is the code found by the search or its successor,
+/// so at most the infinity code, with the requested sign.
+lemma quantise_magnitude_code:
+    fixes α : {float_format}
+      and number : float α
+  assumes quantised: quantise_magnitude rule sign (comparison size) = Quantised number overflowed tiny inexact
+      and nonnegative: 0 ≤ size
+    shows ∃code ≤ infinity_code (univ : set α). number = code_float sign code
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  let ?lower = greatest_admitted_code (?e + ?f)
+    (λcode. code ≤? maximum_exponent ?e ⋅ 2 ^ ?f - 1 &&
+      notb case size ⋚ binary_magnitude ?e ?f code of Less ⇒ True | _ ⇒ False) 0
+  have bracket: ?lower < infinity_code (univ : set α) ∧ binary_magnitude ?e ?f ?lower ≤ size ∧
+      (?lower + 1 < infinity_code (univ : set α) ⇒ size < binary_magnitude ?e ?f (?lower + 1))
+    by (rule search_bracket[OF nonnegative]; simp)
+  have finite: ?lower < infinity_code (univ : set α)
+    using bracket
+    by iprover
+  have lower_bound: ?lower ≤ infinity_code (univ : set α)
+    using finite
+    by omega
+  have successor_bound: ?lower + 1 ≤ infinity_code (univ : set α)
+    using finite
+    by omega
+  have choice: number = code_float sign ?lower ∨ number = code_float sign (?lower + 1)
+    using quantised
+    by (auto simp: quantise_magnitude.def code_float.def)
+  show ?thesis
+    using choice lower_bound successor_bound
+    by blast
+qed
+
+/// Rounding towards zero, and the directed rounding pointing towards zero on
+/// the side of the sign, keeps the code found by the search.
+lemma quantise_magnitude_inward:
+    fixes α : {float_format}
+      and number : float α
+  assumes quantised: quantise_magnitude (RoundIEEE direction) sign (comparison size) =
+        Quantised number overflowed tiny inexact
+      and nonnegative: 0 ≤ size
+      and inward: direction = TowardsZero ∨ direction = TowardsPositive ∧ sign = True ∨
+        direction = TowardsNegative ∧ sign = False
+  obtains lower where lower < infinity_code (univ : set α)
+      and binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower ≤ size
+      and lower + 1 < infinity_code (univ : set α) ⇒
+        size < binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1)
+      and number = code_float sign lower
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  let ?lower = greatest_admitted_code (?e + ?f)
+    (λcode. code ≤? maximum_exponent ?e ⋅ 2 ^ ?f - 1 &&
+      notb case size ⋚ binary_magnitude ?e ?f code of Less ⇒ True | _ ⇒ False) 0
+  have bracket: ?lower < infinity_code (univ : set α) ∧ binary_magnitude ?e ?f ?lower ≤ size ∧
+      (?lower + 1 < infinity_code (univ : set α) ⇒ size < binary_magnitude ?e ?f (?lower + 1))
+    by (rule search_bracket[OF nonnegative]; simp)
+  have finite: ?lower < infinity_code (univ : set α)
+    using bracket
+    by iprover
+  have small: binary_magnitude ?e ?f ?lower ≤ size
+    using bracket
+    by iprover
+  have successor: ?lower + 1 < infinity_code (univ : set α) ⇒ size < binary_magnitude ?e ?f (?lower + 1)
+    using bracket
+    by iprover
+  have result: number = code_float sign ?lower
+    using inward quantised
+    by (auto simp: quantise_magnitude.def code_float.def)
+  show thesis
+    by (rule that[OF finite small successor result])
+qed
+
+/// The directed rounding pointing away from zero on the side of the sign keeps
+/// an exact code and otherwise takes its successor.
+lemma quantise_magnitude_outward:
+    fixes α : {float_format}
+      and number : float α
+  assumes quantised: quantise_magnitude (RoundIEEE direction) sign (comparison size) =
+        Quantised number overflowed tiny inexact
+      and nonnegative: 0 ≤ size
+      and outward: direction = TowardsPositive ∧ sign = False ∨ direction = TowardsNegative ∧ sign = True
+  obtains lower where lower < infinity_code (univ : set α)
+      and binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower ≤ size
+      and lower + 1 < infinity_code (univ : set α) ⇒
+        size < binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1)
+      and size = binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower ⇒
+        number = code_float sign lower
+      and size ≠ binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower ⇒
+        number = code_float sign (lower + 1)
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  let ?lower = greatest_admitted_code (?e + ?f)
+    (λcode. code ≤? maximum_exponent ?e ⋅ 2 ^ ?f - 1 &&
+      notb case size ⋚ binary_magnitude ?e ?f code of Less ⇒ True | _ ⇒ False) 0
+  have bracket: ?lower < infinity_code (univ : set α) ∧ binary_magnitude ?e ?f ?lower ≤ size ∧
+      (?lower + 1 < infinity_code (univ : set α) ⇒ size < binary_magnitude ?e ?f (?lower + 1))
+    by (rule search_bracket[OF nonnegative]; simp)
+  have finite: ?lower < infinity_code (univ : set α)
+    using bracket
+    by iprover
+  have small: binary_magnitude ?e ?f ?lower ≤ size
+    using bracket
+    by iprover
+  have successor: ?lower + 1 < infinity_code (univ : set α) ⇒ size < binary_magnitude ?e ?f (?lower + 1)
+    using bracket
+    by iprover
+  have exact: size = binary_magnitude ?e ?f ?lower ⇒ number = code_float sign ?lower
+  proof
+    assume equal: size = binary_magnitude ?e ?f ?lower
+    have compared: size ⋚ binary_magnitude ?e ?f ?lower = Equal
+      using equal
+      by simp
+    show number = code_float sign ?lower
+      using outward quantised compared
+      by (auto simp: quantise_magnitude.def code_float.def)
+  qed
+  have inexact: size ≠ binary_magnitude ?e ?f ?lower ⇒ number = code_float sign (?lower + 1)
+  proof
+    assume distinct: size ≠ binary_magnitude ?e ?f ?lower
+    have reverse: binary_magnitude ?e ?f ?lower ≠ size
+    proof
+      assume same: binary_magnitude ?e ?f ?lower = size
+      show ⊥
+        using distinct same
+        by simp
+    qed
+    have above: binary_magnitude ?e ?f ?lower < size
+      by (rule le_neq_less[OF small reverse])
+    have compared: size ⋚ binary_magnitude ?e ?f ?lower = Greater
+      using above
+      by simp
+    show number = code_float sign (?lower + 1)
+      using outward quantised compared
+      by (auto simp: quantise_magnitude.def code_float.def)
+  qed
+  show thesis
+    by (rule that[OF finite small successor exact inexact])
+qed
+
+/// Rounding to nearest with ties to even keeps the code found by the search
+/// below the midpoint, takes its successor above it, and at the midpoint takes
+/// whichever of the two is even.
+lemma quantise_magnitude_nearest_even:
+    fixes α : {float_format}
+      and number : float α
+  assumes quantised: quantise_magnitude (RoundIEEE NearestEven) sign (comparison size) =
+        Quantised number overflowed tiny inexact
+      and nonnegative: 0 ≤ size
+  obtains lower where lower < infinity_code (univ : set α)
+      and binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower ≤ size
+      and lower + 1 < infinity_code (univ : set α) ⇒
+        size < binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1)
+      and 2 ⋅ size <
+          binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower +
+            binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1) ⇒
+        number = code_float sign lower
+      and binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower +
+            binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1) <
+          2 ⋅ size ⇒
+        number = code_float sign (lower + 1)
+      and 2 ⋅ size =
+          binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower +
+            binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1) ⇒
+        number = code_float sign (if lower mod 2 == 0 then lower else lower + 1)
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  let ?lower = greatest_admitted_code (?e + ?f)
+    (λcode. code ≤? maximum_exponent ?e ⋅ 2 ^ ?f - 1 &&
+      notb case size ⋚ binary_magnitude ?e ?f code of Less ⇒ True | _ ⇒ False) 0
+  let ?low = binary_magnitude ?e ?f ?lower
+  let ?high = binary_magnitude ?e ?f (?lower + 1)
+  have bracket: ?lower < infinity_code (univ : set α) ∧ ?low ≤ size ∧
+      (?lower + 1 < infinity_code (univ : set α) ⇒ size < ?high)
+    by (rule search_bracket[OF nonnegative]; simp)
+  have finite: ?lower < infinity_code (univ : set α)
+    using bracket
+    by iprover
+  have small: ?low ≤ size
+    using bracket
+    by iprover
+  have successor: ?lower + 1 < infinity_code (univ : set α) ⇒ size < ?high
+    using bracket
+    by iprover
+  have room: ?lower + 1 < 2 ^ (?e + ?f)
+    using finite infinity_code_bounds[where α = α]
+    by omega
+  have increasing: ?low < ?high
+    by (rule binary_magnitude_increasing[OF room])
+  have below: 2 ⋅ size < ?low + ?high ⇒ number = code_float sign ?lower
+  proof
+    assume nearer: 2 ⋅ size < ?low + ?high
+    have midpoint: size < (?low + ?high) / 2
+      using nearer
+      by arith
+    have compared: size ⋚ (?low + ?high) / 2 = Less
+      using midpoint
+      by simp
+    show number = code_float sign ?lower
+      using quantised compared
+      by (auto simp: quantise_magnitude.def code_float.def)
+  qed
+  have above: ?low + ?high < 2 ⋅ size ⇒ number = code_float sign (?lower + 1)
+  proof
+    assume farther: ?low + ?high < 2 ⋅ size
+    have midpoint: (?low + ?high) / 2 < size
+      using farther
+      by arith
+    have inexact: ?low < size
+      using farther increasing
+      by arith
+    have compared: size ⋚ (?low + ?high) / 2 = Greater ∧ size ⋚ ?low = Greater
+      using midpoint inexact
+      by simp
+    show number = code_float sign (?lower + 1)
+      using quantised compared
+      by (auto simp: quantise_magnitude.def code_float.def)
+  qed
+  have tie: 2 ⋅ size = ?low + ?high ⇒
+      number = code_float sign (if ?lower mod 2 == 0 then ?lower else ?lower + 1)
+  proof
+    assume halfway: 2 ⋅ size = ?low + ?high
+    have midpoint: size = (?low + ?high) / 2
+      using halfway
+      by arith
+    have inexact: ?low < size
+      using halfway increasing
+      by arith
+    have compared: size ⋚ (?low + ?high) / 2 = Equal ∧ size ⋚ ?low = Greater
+      using midpoint inexact
+      by simp
+    show number = code_float sign (if ?lower mod 2 == 0 then ?lower else ?lower + 1)
+      using quantised compared
+      by (cases (?lower mod 2 == 0); auto simp: quantise_magnitude.def code_float.def)
+  qed
+  show thesis
+    by (rule that[OF finite small successor below above tie])
+qed
+
+/// Rounding to nearest with ties away from zero keeps the code found by the
+/// search below the midpoint and takes its successor from the midpoint up.
+lemma quantise_magnitude_nearest_away:
+    fixes α : {float_format}
+      and number : float α
+  assumes quantised: quantise_magnitude (RoundIEEE NearestAway) sign (comparison size) =
+        Quantised number overflowed tiny inexact
+      and nonnegative: 0 ≤ size
+  obtains lower where lower < infinity_code (univ : set α)
+      and binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower ≤ size
+      and lower + 1 < infinity_code (univ : set α) ⇒
+        size < binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1)
+      and 2 ⋅ size <
+          binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower +
+            binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1) ⇒
+        number = code_float sign lower
+      and binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower +
+            binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1) ≤
+          2 ⋅ size ⇒
+        number = code_float sign (lower + 1)
+proof -
+  let ?e = exponent_width (univ : set α)
+  let ?f = fraction_width (univ : set α)
+  let ?lower = greatest_admitted_code (?e + ?f)
+    (λcode. code ≤? maximum_exponent ?e ⋅ 2 ^ ?f - 1 &&
+      notb case size ⋚ binary_magnitude ?e ?f code of Less ⇒ True | _ ⇒ False) 0
+  let ?low = binary_magnitude ?e ?f ?lower
+  let ?high = binary_magnitude ?e ?f (?lower + 1)
+  have bracket: ?lower < infinity_code (univ : set α) ∧ ?low ≤ size ∧
+      (?lower + 1 < infinity_code (univ : set α) ⇒ size < ?high)
+    by (rule search_bracket[OF nonnegative]; simp)
+  have finite: ?lower < infinity_code (univ : set α)
+    using bracket
+    by iprover
+  have small: ?low ≤ size
+    using bracket
+    by iprover
+  have successor: ?lower + 1 < infinity_code (univ : set α) ⇒ size < ?high
+    using bracket
+    by iprover
+  have room: ?lower + 1 < 2 ^ (?e + ?f)
+    using finite infinity_code_bounds[where α = α]
+    by omega
+  have increasing: ?low < ?high
+    by (rule binary_magnitude_increasing[OF room])
+  have below: 2 ⋅ size < ?low + ?high ⇒ number = code_float sign ?lower
+  proof
+    assume nearer: 2 ⋅ size < ?low + ?high
+    have midpoint: size < (?low + ?high) / 2
+      using nearer
+      by arith
+    have compared: size ⋚ (?low + ?high) / 2 = Less
+      using midpoint
+      by simp
+    show number = code_float sign ?lower
+      using quantised compared
+      by (auto simp: quantise_magnitude.def code_float.def)
+  qed
+  have above: ?low + ?high ≤ 2 ⋅ size ⇒ number = code_float sign (?lower + 1)
+  proof
+    assume farther: ?low + ?high ≤ 2 ⋅ size
+    have midpoint: (?low + ?high) / 2 ≤ size
+      using farther
+      by arith
+    have inexact: ?low < size
+      using farther increasing
+      by arith
+    have compared: size ⋚ (?low + ?high) / 2 ≠ Less ∧ size ⋚ ?low = Greater
+      using midpoint inexact
+      by (simp add: le_not_less)
+    show number = code_float sign (?lower + 1)
+      using quantised compared
+      by (cases (size ⋚ (?low + ?high) / 2); auto simp: quantise_magnitude.def code_float.def)
+  qed
+  show thesis
+    by (rule that[OF finite small successor below above])
+qed
+
+/// Correctness in each direction.
+///
+/// A direction that never rounds away from zero on the input's side returns
+/// the lower code; one that always does returns the successor of an inexact
+/// lower code; the nearest directions compare the input with the midpoint.
+section Directions
+
+context includes Rounding.Notation where
+
+  /// Rounding a nonzero input towards zero, upwards when it is negative, or
+  /// downwards when it is positive returns its correctly rounded finite value.
+  /// Such a rounding never overflows to an infinity.
+  lemma round_inward_correct:
+      fixes α : {float_format}
+        and number : float α
+    assumes quantised: quantise_rational (RoundIEEE direction) zero_negative input =
+          Quantised number overflowed tiny inexact
+        and nonzero: input ≠ 0
+        and inward: direction = TowardsZero ∨ direction = TowardsPositive ∧ input < 0 ∨
+          direction = TowardsNegative ∧ 0 < input
+      shows input ↝[direction] number
+  proof -
+    let ?code_value = binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α))
+    have magnitude_form: quantise_magnitude (RoundIEEE direction) (input <? 0) (comparison |input|) =
+        Quantised number overflowed tiny inexact
+      using quantised
+      by (simp only: quantise_rational_nonzero[OF nonzero])
+    have nonnegative: 0 ≤ |input|
+      by simp
+    have direction_sign: direction = TowardsZero ∨ direction = TowardsPositive ∧ (input <? 0) = True ∨
+        direction = TowardsNegative ∧ (input <? 0) = False
+      using inward
+      by (cases (input <? 0); auto)
+    obtain lower where finite: lower < infinity_code (univ : set α)
+                   and small: ?code_value lower ≤ |input|
+                   and successor: lower + 1 < infinity_code (univ : set α) ⇒
+                     |input| < ?code_value (lower + 1)
+                   and result: number = code_float (input <? 0) lower
+      by (rule quantise_magnitude_inward[OF magnitude_form nonnegative direction_sign])
+    have bounded: ∃bound > |input|. lower + 1 < infinity_code (univ : set α) ⇒ bound ≤ ?code_value (lower + 1)
+    proof (cases (lower + 1 < infinity_code (univ : set α)))
+      case True
+      have beyond: |input| < ?code_value (lower + 1)
+        by (rule successor[OF True])
+      show ?thesis
+        using beyond
+        by (blast intro: le_refl)
+    next
+      case False
+      have beyond: |input| < |input| + 1
+        by arith
+      show ?thesis
+        using beyond False
+        by blast
+    qed
+    obtain bound where beyond: |input| < bound
+                   and gap: lower + 1 < infinity_code (univ : set α) ⇒ bound ≤ ?code_value (lower + 1)
+      using bounded
+      by blast
+    have adjacent: ∀other : float α. ∀value. denotation other = Just value ⇒
+        (value ≤ ?code_value lower ∨ bound ≤ value) ∧ (value ≤ -bound ∨ -?code_value lower ≤ value)
+      by (rule adjacent_codes[OF finite gap])
+    have encoded: denotation number = Just (if input <? 0 then -?code_value lower else ?code_value lower)
+      using value_code_float[OF finite] result
+      by simp
+    show ?thesis
+      by (rule adjacent_directed_inner[OF adjacent nonzero small beyond inward encoded])
+  qed
+
+  /// Rounding a positive input upwards, or a negative input downwards, returns
+  /// its correctly rounded finite value when it does not round to an infinity:
+  /// beyond the largest finite magnitude it would.
+  lemma round_outward_correct:
+      fixes α : {float_format}
+        and number : float α
+    assumes quantised: quantise_rational (RoundIEEE direction) zero_negative input =
+          Quantised number overflowed tiny inexact
+        and nonzero: input ≠ 0
+        and outward: direction = TowardsPositive ∧ 0 < input ∨ direction = TowardsNegative ∧ input < 0
+        and finite: ¬rounds_to_infinity direction (largest_finite (univ : set α)) (finite_limit (univ : set α)) input
+      shows input ↝[direction] number
+  proof -
+    let ?code_value = binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α))
+    have magnitude_form: quantise_magnitude (RoundIEEE direction) (input <? 0) (comparison |input|) =
+        Quantised number overflowed tiny inexact
+      using quantised
+      by (simp only: quantise_rational_nonzero[OF nonzero])
+    have nonnegative: 0 ≤ |input|
+      by simp
+    have direction_sign: direction = TowardsPositive ∧ (input <? 0) = False ∨
+        direction = TowardsNegative ∧ (input <? 0) = True
+      using outward
+      by (cases (input <? 0); auto)
+    obtain lower where code_finite: lower < infinity_code (univ : set α)
+                   and small: ?code_value lower ≤ |input|
+                   and successor: lower + 1 < infinity_code (univ : set α) ⇒
+                     |input| < ?code_value (lower + 1)
+                   and exact: |input| = ?code_value lower ⇒ number = code_float (input <? 0) lower
+                   and inexact: |input| ≠ ?code_value lower ⇒ number = code_float (input <? 0) (lower + 1)
+      by (rule quantise_magnitude_outward[OF magnitude_form nonnegative direction_sign])
+    let ?low = ?code_value lower
+    let ?high = ?code_value (lower + 1)
+    show ?thesis
+    proof (cases (|input| = ?low))
+      case True
+      have encoded: denotation number = Just (if input <? 0 then -?low else ?low)
+        using value_code_float[OF code_finite] exact[OF True]
+        by simp
+      show ?thesis
+        by (rule rounds_to_signed_magnitude[OF encoded True])
+    next
+      case False
+      have above: ?low < |input|
+        using small False
+        by arith
+      have interior: lower + 1 < infinity_code (univ : set α)
+      proof (cases (lower + 1 < infinity_code (univ : set α)))
+        case True
+        show ?thesis
+          by (rule True)
+      next
+        case False
+        have last: lower = infinity_code (univ : set α) - 1
+          using False code_finite
+          by omega
+        have largest: ?low = largest_finite (univ : set α)
+          by (simp only: largest_finite.def last)
+        have magnitude: largest_finite (univ : set α) < |input|
+          using above largest
+          by arith
+        have overflowing: rounds_to_infinity direction (largest_finite (univ : set α)) (finite_limit (univ : set α))
+            input
+          by (rule outward_overflow[OF outward magnitude])
+        show ?thesis
+          using finite overflowing
+          by iprover
+      qed
+      have below: |input| ≤ ?high
+        using successor[OF interior]
+        by arith
+      have gap: lower + 1 < infinity_code (univ : set α) ⇒ ?high ≤ ?high
+        by (simp add: le_refl)
+      have adjacent: ∀other : float α. ∀value. denotation other = Just value ⇒
+          (value ≤ ?low ∨ ?high ≤ value) ∧ (value ≤ -?high ∨ -?low ≤ value)
+        by (rule adjacent_codes[OF code_finite gap])
+      have encoded: denotation number = Just (if input <? 0 then -?high else ?high)
+        using value_code_float[OF interior] inexact[OF False]
+        by simp
+      show ?thesis
+        by (rule adjacent_directed_outer[OF adjacent above below outward encoded])
+    qed
+  qed
+
+  /// At a tie, the quantiser's choice of the even code of the bracket is the
+  /// rounding to nearest with ties to even (IEEE 754-2019 §4.3.1).
+  lemma round_nearest_even_tie:
+      fixes α : {float_format}
+        and number : float α
+    assumes interior: lower + 1 < infinity_code (univ : set α)
+        and small: binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower ≤
+          |input|
+        and below: |input| ≤
+          binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1)
+        and tie: 2 ⋅ |input| =
+          binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) lower +
+            binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α)) (lower + 1)
+        and chosen: number = code_float (input <? 0) (if lower mod 2 == 0 then lower else lower + 1)
+      shows input ↝[NearestEven] number
+  proof -
+    let ?code_value = binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α))
+    let ?low = ?code_value lower
+    let ?high = ?code_value (lower + 1)
+    have room: infinity_code (univ : set α) < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+      using infinity_code_bounds[where α = α]
+      by iprover
+    have code_finite: lower < infinity_code (univ : set α)
+      using interior
+      by omega
+    have gap: lower + 1 < infinity_code (univ : set α) ⇒ ?high ≤ ?high
+      by (simp add: le_refl)
+    have adjacent: ∀other : float α. ∀value. denotation other = Just value ⇒
+        (value ≤ ?low ∨ ?high ≤ value) ∧ (value ≤ -?high ∨ -?low ≤ value)
+      by (rule adjacent_codes[OF code_finite gap])
+    have lower_half: 2 ⋅ |input| ≤ ?low + ?high
+      using tie
+      by arith
+    have upper_half: ?low + ?high ≤ 2 ⋅ |input|
+      using tie
+      by arith
+    show ?thesis
+    proof (cases (lower mod 2 = 0))
+      case True
+      have test: (lower mod 2 == 0) = True
+        using True
+        by simp
+      have inside: lower < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+        using code_finite room
+        by omega
+      have result: number = code_float (input <? 0) lower
+        by (simp only: chosen test; simp)
+      have encoded: denotation number = Just (if input <? 0 then -?low else ?low)
+        using value_code_float[OF code_finite] result
+        by simp
+      have parity: even_significand number = True
+        using even_significand_code_float[OF inside] result test
+        by simp
+      have even: 2 ⋅ |input| = ?low + ?high ⇒ even_significand number = True
+        using parity
+        by iprover
+      show ?thesis
+        by (rule adjacent_nearest_even_inner[OF adjacent small lower_half even encoded])
+    next
+      case False
+      have test: (lower mod 2 == 0) = False
+        using False
+        by simp
+      have odd: lower mod 2 ≠ 0
+        using test
+        by simp
+      have successor_even: (lower + 1) mod 2 = 0
+        using odd
+        by omega
+      have successor_test: ((lower + 1) mod 2 == 0) = True
+        using successor_even
+        by simp
+      have inside: lower + 1 < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+        using interior room
+        by omega
+      have result: number = code_float (input <? 0) (lower + 1)
+        by (simp only: chosen test; simp)
+      have encoded: denotation number = Just (if input <? 0 then -?high else ?high)
+        using value_code_float[OF interior] result
+        by simp
+      have parity: even_significand number = True
+        using even_significand_code_float[OF inside] result successor_test
+        by simp
+      have even: 2 ⋅ |input| = ?low + ?high ⇒ even_significand number = True
+        using parity
+        by iprover
+      show ?thesis
+        by (rule adjacent_nearest_even_outer[OF adjacent below upper_half even encoded])
+    qed
+  qed
+
+  /// Rounding a nonzero input to nearest with ties to even returns its correctly
+  /// rounded finite value below the overflow threshold.
+  lemma round_nearest_even_correct:
+      fixes α : {float_format}
+        and number : float α
+    assumes quantised: quantise_rational (RoundIEEE NearestEven) zero_negative input =
+          Quantised number overflowed tiny inexact
+        and nonzero: input ≠ 0
+        and finite: ¬rounds_to_infinity NearestEven (largest_finite (univ : set α)) (finite_limit (univ : set α)) input
+      shows input ↝[NearestEven] number
+  proof -
+    let ?code_value = binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α))
+    have magnitude_form: quantise_magnitude (RoundIEEE NearestEven) (input <? 0) (comparison |input|) =
+        Quantised number overflowed tiny inexact
+      using quantised
+      by (simp only: quantise_rational_nonzero[OF nonzero])
+    have nonnegative: 0 ≤ |input|
+      by simp
+    obtain lower where code_finite: lower < infinity_code (univ : set α)
+                   and small: ?code_value lower ≤ |input|
+                   and successor: lower + 1 < infinity_code (univ : set α) ⇒
+                     |input| < ?code_value (lower + 1)
+                   and nearer: 2 ⋅ |input| < ?code_value lower + ?code_value (lower + 1) ⇒
+                     number = code_float (input <? 0) lower
+                   and farther: ?code_value lower + ?code_value (lower + 1) < 2 ⋅ |input| ⇒
+                     number = code_float (input <? 0) (lower + 1)
+                   and halfway: 2 ⋅ |input| = ?code_value lower + ?code_value (lower + 1) ⇒
+                     number = code_float (input <? 0) (if lower mod 2 == 0 then lower else lower + 1)
+      by (rule quantise_magnitude_nearest_even[OF magnitude_form nonnegative])
+    let ?low = ?code_value lower
+    let ?high = ?code_value (lower + 1)
+    have gap: lower + 1 < infinity_code (univ : set α) ⇒ ?high ≤ ?high
+      by (simp add: le_refl)
+    have adjacent: ∀other : float α. ∀value. denotation other = Just value ⇒
+        (value ≤ ?low ∨ ?high ≤ value) ∧ (value ≤ -?high ∨ -?low ≤ value)
+      by (rule adjacent_codes[OF code_finite gap])
+    have threshold: ¬(largest_finite (univ : set α) + finite_limit (univ : set α) ≤ 2 ⋅ |input|)
+      using finite
+      by simp
+    have interior_or_nearer: lower + 1 < infinity_code (univ : set α) ∨ 2 ⋅ |input| < ?low + ?high
+      by (rule bracket_threshold[OF code_finite threshold])
+    show ?thesis
+    proof (cases (2 ⋅ |input| < ?low + ?high))
+      case True
+      have encoded: denotation number = Just (if input <? 0 then -?low else ?low)
+        using value_code_float[OF code_finite] nearer[OF True]
+        by simp
+      have half: 2 ⋅ |input| ≤ ?low + ?high
+        using True
+        by arith
+      have even: 2 ⋅ |input| = ?low + ?high ⇒ even_significand number = True
+      proof
+        assume tie: 2 ⋅ |input| = ?low + ?high
+        have never: 2 ⋅ |input| ≠ ?low + ?high
+          using True
+          by arith
+        show even_significand number = True
+          using never tie
+          by iprover
+      qed
+      show ?thesis
+        by (rule adjacent_nearest_even_inner[OF adjacent small half even encoded])
+    next
+      case False
+      have interior: lower + 1 < infinity_code (univ : set α)
+        using interior_or_nearer False
+        by iprover
+      have below: |input| ≤ ?high
+        using successor[OF interior]
+        by arith
+      show ?thesis
+      proof (cases (?low + ?high < 2 ⋅ |input|))
+        case True
+        have encoded: denotation number = Just (if input <? 0 then -?high else ?high)
+          using value_code_float[OF interior] farther[OF True]
+          by simp
+        have half: ?low + ?high ≤ 2 ⋅ |input|
+          using True
+          by arith
+        have even: 2 ⋅ |input| = ?low + ?high ⇒ even_significand number = True
+        proof
+          assume tie: 2 ⋅ |input| = ?low + ?high
+          have never: 2 ⋅ |input| ≠ ?low + ?high
+            using True
+            by arith
+          show even_significand number = True
+            using never tie
+            by iprover
+        qed
+        show ?thesis
+          by (rule adjacent_nearest_even_outer[OF adjacent below half even encoded])
+      next
+        case False
+        have tie: 2 ⋅ |input| = ?low + ?high
+          using False
+          by arith
+        show ?thesis
+          by (rule round_nearest_even_tie[OF interior small below tie halfway[OF tie]])
+      qed
+    qed
+  qed
+
+  /// Rounding a nonzero input to nearest with ties away from zero returns its
+  /// correctly rounded finite value below the overflow threshold.
+  lemma round_nearest_away_correct:
+      fixes α : {float_format}
+        and number : float α
+    assumes quantised: quantise_rational (RoundIEEE NearestAway) zero_negative input =
+          Quantised number overflowed tiny inexact
+        and nonzero: input ≠ 0
+        and finite: ¬rounds_to_infinity NearestAway (largest_finite (univ : set α)) (finite_limit (univ : set α)) input
+      shows input ↝[NearestAway] number
+  proof -
+    let ?code_value = binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α))
+    have magnitude_form: quantise_magnitude (RoundIEEE NearestAway) (input <? 0) (comparison |input|) =
+        Quantised number overflowed tiny inexact
+      using quantised
+      by (simp only: quantise_rational_nonzero[OF nonzero])
+    have nonnegative: 0 ≤ |input|
+      by simp
+    obtain lower where code_finite: lower < infinity_code (univ : set α)
+                   and small: ?code_value lower ≤ |input|
+                   and successor: lower + 1 < infinity_code (univ : set α) ⇒
+                     |input| < ?code_value (lower + 1)
+                   and nearer: 2 ⋅ |input| < ?code_value lower + ?code_value (lower + 1) ⇒
+                     number = code_float (input <? 0) lower
+                   and farther: ?code_value lower + ?code_value (lower + 1) ≤ 2 ⋅ |input| ⇒
+                     number = code_float (input <? 0) (lower + 1)
+      by (rule quantise_magnitude_nearest_away[OF magnitude_form nonnegative])
+    let ?low = ?code_value lower
+    let ?high = ?code_value (lower + 1)
+    have gap: lower + 1 < infinity_code (univ : set α) ⇒ ?high ≤ ?high
+      by (simp add: le_refl)
+    have adjacent: ∀other : float α. ∀value. denotation other = Just value ⇒
+        (value ≤ ?low ∨ ?high ≤ value) ∧ (value ≤ -?high ∨ -?low ≤ value)
+      by (rule adjacent_codes[OF code_finite gap])
+    have threshold: ¬(largest_finite (univ : set α) + finite_limit (univ : set α) ≤ 2 ⋅ |input|)
+      using finite
+      by simp
+    have interior_or_nearer: lower + 1 < infinity_code (univ : set α) ∨ 2 ⋅ |input| < ?low + ?high
+      by (rule bracket_threshold[OF code_finite threshold])
+    show ?thesis
+    proof (cases (2 ⋅ |input| < ?low + ?high))
+      case True
+      have encoded: denotation number = Just (if input <? 0 then -?low else ?low)
+        using value_code_float[OF code_finite] nearer[OF True]
+        by simp
+      show ?thesis
+        by (rule adjacent_nearest_away_inner[OF adjacent small True encoded])
+    next
+      case False
+      have half: ?low + ?high ≤ 2 ⋅ |input|
+        using False
+        by arith
+      have interior: lower + 1 < infinity_code (univ : set α)
+        using interior_or_nearer False
+        by iprover
+      have below: |input| ≤ ?high
+        using successor[OF interior]
+        by arith
+      have ordered: 0 ≤ ?low
+        by (rule binary_magnitude_nonnegative)
+      have encoded: denotation number = Just (if input <? 0 then -?high else ?high)
+        using value_code_float[OF interior] farther[OF half]
+        by simp
+      show ?thesis
+        by (rule adjacent_nearest_away_outer[OF adjacent ordered below half encoded])
+    qed
+  qed
+
+  /// From the overflow threshold, rounding to nearest with ties to even returns
+  /// the infinity with the input's sign: the threshold is the midpoint between
+  /// the largest finite magnitude, whose code is odd, and the next power of
+  /// two.
+  lemma round_nearest_even_infinite:
+      fixes α : {float_format}
+        and number : float α
+    assumes quantised: quantise_rational (RoundIEEE NearestEven) zero_negative input =
+          Quantised number overflowed tiny inexact
+        and infinite: rounds_to_infinity NearestEven (largest_finite (univ : set α)) (finite_limit (univ : set α)) input
+      shows number = float_infinity (input <? 0)
+  proof -
+    let ?code_value = binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α))
+    have threshold: largest_finite (univ : set α) + finite_limit (univ : set α) ≤ 2 ⋅ |input|
+      using infinite
+      by simp
+    have beyond: largest_finite (univ : set α) < |input|
+      using threshold largest_below_limit[where α = α]
+      by arith
+    have nonzero: input ≠ 0
+    proof
+      assume zero: input = 0
+      have vanishing: |input| = 0
+        using zero
+        by simp
+      show ⊥
+        using beyond largest_nonnegative[where α = α] vanishing
+        by arith
+    qed
+    have magnitude_form: quantise_magnitude (RoundIEEE NearestEven) (input <? 0) (comparison |input|) =
+        Quantised number overflowed tiny inexact
+      using quantised
+      by (simp only: quantise_rational_nonzero[OF nonzero])
+    have nonnegative: 0 ≤ |input|
+      by simp
+    obtain lower where code_finite: lower < infinity_code (univ : set α)
+                   and ?code_value lower ≤ |input|
+                   and successor: lower + 1 < infinity_code (univ : set α) ⇒ |input| < ?code_value (lower + 1)
+                   and 2 ⋅ |input| < ?code_value lower + ?code_value (lower + 1) ⇒
+                     number = code_float (input <? 0) lower
+                   and farther: ?code_value lower + ?code_value (lower + 1) < 2 ⋅ |input| ⇒
+                     number = code_float (input <? 0) (lower + 1)
+                   and halfway: 2 ⋅ |input| = ?code_value lower + ?code_value (lower + 1) ⇒
+                     number = code_float (input <? 0) (if lower mod 2 == 0 then lower else lower + 1)
+      by (rule quantise_magnitude_nearest_even[OF magnitude_form nonnegative])
+    have last: lower = infinity_code (univ : set α) - 1
+      by (rule bracket_top[OF code_finite successor beyond])
+    have successor_code: lower + 1 = infinity_code (univ : set α)
+      using last code_finite
+      by omega
+    have largest: ?code_value lower = largest_finite (univ : set α)
+      by (simp only: largest_finite.def last)
+    have limit: ?code_value (lower + 1) = finite_limit (univ : set α)
+      by (simp only: finite_limit.def successor_code)
+    have infinite_code: number = code_float (input <? 0) (infinity_code (univ : set α))
+    proof (cases (2 ⋅ |input| = ?code_value lower + ?code_value (lower + 1)))
+      case True
+      have odd: lower mod 2 ≠ 0
+        using infinity_code_predecessor_odd[where α = α]
+        by (simp only: last)
+      have test: (lower mod 2 == 0) = False
+        using odd
+        by simp
+      show ?thesis
+        using halfway[OF True] test successor_code
+        by simp
+    next
+      case False
+      have strict: ?code_value lower + ?code_value (lower + 1) < 2 ⋅ |input|
+        using False threshold largest limit
+        by arith
+      show ?thesis
+        using farther[OF strict] successor_code
+        by simp
+    qed
+    show ?thesis
+      by (simp only: infinite_code code_float_infinity)
+  qed
+
+  /// From the overflow threshold, rounding to nearest with ties away from zero
+  /// returns the infinity with the input's sign.
+  lemma round_nearest_away_infinite:
+      fixes α : {float_format}
+        and number : float α
+    assumes quantised: quantise_rational (RoundIEEE NearestAway) zero_negative input =
+          Quantised number overflowed tiny inexact
+        and infinite: rounds_to_infinity NearestAway (largest_finite (univ : set α)) (finite_limit (univ : set α)) input
+      shows number = float_infinity (input <? 0)
+  proof -
+    let ?code_value = binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α))
+    have threshold: largest_finite (univ : set α) + finite_limit (univ : set α) ≤ 2 ⋅ |input|
+      using infinite
+      by simp
+    have beyond: largest_finite (univ : set α) < |input|
+      using threshold largest_below_limit[where α = α]
+      by arith
+    have nonzero: input ≠ 0
+    proof
+      assume zero: input = 0
+      have vanishing: |input| = 0
+        using zero
+        by simp
+      show ⊥
+        using beyond largest_nonnegative[where α = α] vanishing
+        by arith
+    qed
+    have magnitude_form: quantise_magnitude (RoundIEEE NearestAway) (input <? 0) (comparison |input|) =
+        Quantised number overflowed tiny inexact
+      using quantised
+      by (simp only: quantise_rational_nonzero[OF nonzero])
+    have nonnegative: 0 ≤ |input|
+      by simp
+    obtain lower where code_finite: lower < infinity_code (univ : set α)
+                   and ?code_value lower ≤ |input|
+                   and successor: lower + 1 < infinity_code (univ : set α) ⇒ |input| < ?code_value (lower + 1)
+                   and 2 ⋅ |input| < ?code_value lower + ?code_value (lower + 1) ⇒
+                     number = code_float (input <? 0) lower
+                   and farther: ?code_value lower + ?code_value (lower + 1) ≤ 2 ⋅ |input| ⇒
+                     number = code_float (input <? 0) (lower + 1)
+      by (rule quantise_magnitude_nearest_away[OF magnitude_form nonnegative])
+    have last: lower = infinity_code (univ : set α) - 1
+      by (rule bracket_top[OF code_finite successor beyond])
+    have successor_code: lower + 1 = infinity_code (univ : set α)
+      using last code_finite
+      by omega
+    have largest: ?code_value lower = largest_finite (univ : set α)
+      by (simp only: largest_finite.def last)
+    have limit: ?code_value (lower + 1) = finite_limit (univ : set α)
+      by (simp only: finite_limit.def successor_code)
+    have half: ?code_value lower + ?code_value (lower + 1) ≤ 2 ⋅ |input|
+      using threshold largest limit
+      by arith
+    show ?thesis
+      using farther[OF half] successor_code
+      by (simp add: code_float_infinity)
+  qed
+
+  /// A directed rounding that rounds to an infinity returns the infinity with
+  /// the input's sign.
+  lemma round_outward_infinite:
+      fixes α : {float_format}
+        and number : float α
+    assumes quantised: quantise_rational (RoundIEEE direction) zero_negative input =
+          Quantised number overflowed tiny inexact
+        and outward: direction = TowardsPositive ∨ direction = TowardsNegative
+        and infinite: rounds_to_infinity direction (largest_finite (univ : set α)) (finite_limit (univ : set α)) input
+      shows number = float_infinity (input <? 0)
+  proof -
+    let ?code_value = binary_magnitude (exponent_width (univ : set α)) (fraction_width (univ : set α))
+    have nonnegative_largest: 0 ≤ largest_finite (univ : set α)
+      by (rule largest_nonnegative)
+    have signed: direction = TowardsPositive ∧ 0 < input ∧ largest_finite (univ : set α) < |input| ∨
+        direction = TowardsNegative ∧ input < 0 ∧ largest_finite (univ : set α) < |input|
+      by (rule directed_infinity_sign[OF outward infinite nonnegative_largest])
+    have beyond: largest_finite (univ : set α) < |input|
+      using signed
+      by iprover
+    have nonzero: input ≠ 0
+    proof
+      assume zero: input = 0
+      have vanishing: |input| = 0
+        using zero
+        by simp
+      show ⊥
+        using beyond nonnegative_largest vanishing
+        by arith
+    qed
+    have direction_sign: direction = TowardsPositive ∧ (input <? 0) = False ∨
+        direction = TowardsNegative ∧ (input <? 0) = True
+      using signed
+      by (cases (input <? 0); auto)
+    have magnitude_form: quantise_magnitude (RoundIEEE direction) (input <? 0) (comparison |input|) =
+        Quantised number overflowed tiny inexact
+      using quantised
+      by (simp only: quantise_rational_nonzero[OF nonzero])
+    have nonnegative: 0 ≤ |input|
+      by simp
+    obtain lower where code_finite: lower < infinity_code (univ : set α)
+                   and ?code_value lower ≤ |input|
+                   and successor: lower + 1 < infinity_code (univ : set α) ⇒ |input| < ?code_value (lower + 1)
+                   and |input| = ?code_value lower ⇒ number = code_float (input <? 0) lower
+                   and inexact: |input| ≠ ?code_value lower ⇒ number = code_float (input <? 0) (lower + 1)
+      by (rule quantise_magnitude_outward[OF magnitude_form nonnegative direction_sign])
+    have last: lower = infinity_code (univ : set α) - 1
+      by (rule bracket_top[OF code_finite successor beyond])
+    have successor_code: lower + 1 = infinity_code (univ : set α)
+      using last code_finite
+      by omega
+    have largest: ?code_value lower = largest_finite (univ : set α)
+      by (simp only: largest_finite.def last)
+    have distinct: |input| ≠ ?code_value lower
+      using beyond largest
+      by arith
+    show ?thesis
+      using inexact[OF distinct] successor_code
+      by (simp add: code_float_infinity)
+  qed
+end
+
+/// Correct rounding.
+section Correctness
+
+context includes Rounding.Notation where
+
+  /// **Correct rounding.** Unless the exact input rounds to an infinity, the
+  /// quantiser returns a finite encoding that rounds it in the requested
+  /// direction (IEEE 754-2019 §4.3.1, §4.3.2). An exact zero is represented
+  /// exactly by the zero of the requested sign.
+  theorem round_rational_finite:
+      fixes α : {float_format}
+        and number : float α
+    assumes rounded: round_rational direction zero_negative input = Quantised number overflowed tiny inexact
+        and finite: ¬rounds_to_infinity direction (largest_finite (univ : set α)) (finite_limit (univ : set α)) input
+      shows input ↝[direction] number
+  proof -
+    have quantised: quantise_rational (RoundIEEE direction) zero_negative input =
+        Quantised number overflowed tiny inexact
+      using rounded
+      by (simp only: round_rational.def)
+    show ?thesis
+    proof (cases (input = 0))
+      case True
+      have zero: number = from_fields zero_negative 0 0
+        using rounded
+        by (simp add: True round_rational_zero)
+      have zero_code: from_fields zero_negative 0 0 = (code_float zero_negative 0 : float α)
+        by (simp add: code_float.def)
+      have bounds: 2 ^ fraction_width (univ : set α) ≤ infinity_code (univ : set α) ∧
+          infinity_code (univ : set α) < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+        by (rule infinity_code_bounds)
+      have radix: 0 < (2 : ℕ) ^ fraction_width (univ : set α)
+        by simp
+      have occupied: 0 < infinity_code (univ : set α)
+        using bounds radix
+        by omega
+      have represented: denotation number = Just input
+        using value_code_float[OF occupied] zero zero_code True
+        by simp
+      show ?thesis
+        by (rule rounds_to_exact[OF represented])
+    next
+      case False
+      have nonzero: input ≠ 0
+        by (rule False)
+      show ?thesis
+      proof (cases direction)
+        case NearestEven
+        have specific: quantise_rational (RoundIEEE NearestEven) zero_negative input =
+            Quantised number overflowed tiny inexact
+          using quantised
+          by (simp only: NearestEven)
+        have bounded: ¬rounds_to_infinity NearestEven (largest_finite (univ : set α))
+            (finite_limit (univ : set α)) input
+          using finite
+          by (simp only: NearestEven)
+        have correct: input ↝[NearestEven] number
+          by (rule round_nearest_even_correct[OF specific nonzero bounded])
+        show ?thesis
+          by (simp only: NearestEven correct)
+      next
+        case NearestAway
+        have specific: quantise_rational (RoundIEEE NearestAway) zero_negative input =
+            Quantised number overflowed tiny inexact
+          using quantised
+          by (simp only: NearestAway)
+        have bounded: ¬rounds_to_infinity NearestAway (largest_finite (univ : set α))
+            (finite_limit (univ : set α)) input
+          using finite
+          by (simp only: NearestAway)
+        have correct: input ↝[NearestAway] number
+          by (rule round_nearest_away_correct[OF specific nonzero bounded])
+        show ?thesis
+          by (simp only: NearestAway correct)
+      next
+        case TowardsPositive
+        show ?thesis
+        proof (cases (input < 0))
+          case True
+          have inward: direction = TowardsZero ∨ direction = TowardsPositive ∧ input < 0 ∨
+              direction = TowardsNegative ∧ 0 < input
+            using TowardsPositive True
+            by iprover
+          show ?thesis
+            by (rule round_inward_correct[OF quantised nonzero inward])
+        next
+          case False
+          have positive: 0 < input
+            using False nonzero
+            by arith
+          have outward: direction = TowardsPositive ∧ 0 < input ∨ direction = TowardsNegative ∧ input < 0
+            using TowardsPositive positive
+            by iprover
+          show ?thesis
+            by (rule round_outward_correct[OF quantised nonzero outward finite])
+        qed
+      next
+        case TowardsNegative
+        show ?thesis
+        proof (cases (input < 0))
+          case True
+          have outward: direction = TowardsPositive ∧ 0 < input ∨ direction = TowardsNegative ∧ input < 0
+            using TowardsNegative True
+            by iprover
+          show ?thesis
+            by (rule round_outward_correct[OF quantised nonzero outward finite])
+        next
+          case False
+          have positive: 0 < input
+            using False nonzero
+            by arith
+          have inward: direction = TowardsZero ∨ direction = TowardsPositive ∧ input < 0 ∨
+              direction = TowardsNegative ∧ 0 < input
+            using TowardsNegative positive
+            by iprover
+          show ?thesis
+            by (rule round_inward_correct[OF quantised nonzero inward])
+        qed
+      next
+        case TowardsZero
+        have inward: direction = TowardsZero ∨ direction = TowardsPositive ∧ input < 0 ∨
+            direction = TowardsNegative ∧ 0 < input
+          using TowardsZero
+          by iprover
+        show ?thesis
+          by (rule round_inward_correct[OF quantised nonzero inward])
+      qed
+    qed
+  qed
+
+  /// **Overflow.** When the exact input rounds to an infinity, the quantiser
+  /// returns the infinity with the input's sign (IEEE 754-2019 §4.3.1, §4.3.2,
+  /// §7.4).
+  theorem round_rational_infinite:
+      fixes α : {float_format}
+        and number : float α
+    assumes rounded: round_rational direction zero_negative input = Quantised number overflowed tiny inexact
+        and infinite: rounds_to_infinity direction (largest_finite (univ : set α)) (finite_limit (univ : set α)) input
+      shows number = float_infinity (input <? 0)
+  proof -
+    have quantised: quantise_rational (RoundIEEE direction) zero_negative input =
+        Quantised number overflowed tiny inexact
+      using rounded
+      by (simp only: round_rational.def)
+    show ?thesis
+    proof (cases direction)
+      case NearestEven
+      have specific: quantise_rational (RoundIEEE NearestEven) zero_negative input =
+          Quantised number overflowed tiny inexact
+        using quantised
+        by (simp only: NearestEven)
+      have overflowing: rounds_to_infinity NearestEven (largest_finite (univ : set α))
+          (finite_limit (univ : set α)) input
+        using infinite
+        by (simp only: NearestEven)
+      show ?thesis
+        by (rule round_nearest_even_infinite[OF specific overflowing])
+    next
+      case NearestAway
+      have specific: quantise_rational (RoundIEEE NearestAway) zero_negative input =
+          Quantised number overflowed tiny inexact
+        using quantised
+        by (simp only: NearestAway)
+      have overflowing: rounds_to_infinity NearestAway (largest_finite (univ : set α))
+          (finite_limit (univ : set α)) input
+        using infinite
+        by (simp only: NearestAway)
+      show ?thesis
+        by (rule round_nearest_away_infinite[OF specific overflowing])
+    next
+      case TowardsPositive
+      have outward: direction = TowardsPositive ∨ direction = TowardsNegative
+        using TowardsPositive
+        by iprover
+      show ?thesis
+        by (rule round_outward_infinite[OF quantised outward infinite])
+    next
+      case TowardsNegative
+      have outward: direction = TowardsPositive ∨ direction = TowardsNegative
+        using TowardsNegative
+        by iprover
+      show ?thesis
+        by (rule round_outward_infinite[OF quantised outward infinite])
+    next
+      case TowardsZero
+      have impossible: rounds_to_infinity TowardsZero (largest_finite (univ : set α))
+          (finite_limit (univ : set α)) input
+        using infinite
+        by (simp only: TowardsZero)
+      show ?thesis
+        using impossible
+        by simp
+    qed
+  qed
+
+  /// **Sign.** The result of rounding a nonzero input has the input's sign, even
+  /// when its magnitude rounds to a zero.
+  theorem round_rational_sign:
+      fixes α : {float_format}
+        and number : float α
+    assumes rounded: round_rational direction zero_negative input = Quantised number overflowed tiny inexact
+        and nonzero: input ≠ 0
+      shows negative number = (input <? 0)
+  proof -
+    have magnitude_form: quantise_magnitude (RoundIEEE direction) (input <? 0) (comparison |input|) =
+        Quantised number overflowed tiny inexact
+      using rounded
+      by (simp only: round_rational.def quantise_rational_nonzero[OF nonzero])
+    have nonnegative: 0 ≤ |input|
+      by simp
+    obtain code where bounded: code ≤ infinity_code (univ : set α)
+                  and result: number = code_float (input <? 0) code
+      using quantise_magnitude_code[OF magnitude_form nonnegative]
+      by blast
+    have inside: code < 2 ^ (exponent_width (univ : set α) + fraction_width (univ : set α))
+      using bounded infinity_code_bounds[where α = α]
+      by omega
+    show ?thesis
+      using code_float_fields[OF inside] result
+      by simp
+  qed
+end

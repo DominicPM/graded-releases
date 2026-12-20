@@ -1,0 +1,752 @@
+/// Back-propagation for networks of rectified units, and the derivative that it computes.
+///
+/// One forward and one backward pass compute the derivatives of a scalar
+/// function of the network output with respect to the parameters
+/// ([`backpropagate`]) and the input ([`backpropagate_moving`]). The function
+/// enters through its cotangent, the list of output derivatives. [`pull_back`]
+/// propagates derivatives back through a layer. For each unit, the derivative
+/// with respect to its score gives the bias derivative. Multiplying it by
+/// the layer input gives the weight derivatives ([`layer_gradient`]).
+///
+/// A rectified unit has a kink where its score is zero, and no derivative there. So the
+/// theorems assume that no hidden unit has score zero at the input in question
+/// ([`scores_nonzero`]). The code runs at a kink too, and then counts the unit as
+/// inactive, but nothing is claimed about the result.
+///
+/// Under that assumption, the derivative along any direction in the space of parameters is
+/// the sum over the parameters of gradient times direction ([`network_pairing`]). This is
+/// [`backpropagate_derivative`] for any function of the output, and
+/// [`loss_gradient_derivative`] for the squared error on samples. A direction that changes
+/// one parameter only gives the partial derivative in that parameter. Shapes need not
+/// agree, as missing coordinates are zero. Along the gradient itself, the derivative is
+/// positive exactly when some entry of the gradient is not zero
+/// ([`network_pairing_self_positive_iff`]).
+///
+/// Another loss needs only its own cotangent: the assumption of
+/// [`backpropagate_derivative`] on the loss says what the derivative of the loss is when
+/// the output moves, and mentions no network parameters.
+theory MachineLearning.Network.Training.Backpropagation where
+
+open import Algebra.BigOperators.List as ListOperators
+open import Algebra.Coordinate.List
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Pointwise.Basic
+open import Algebra.Polynomial.CoefficientList.Operations
+open import Algebra.Ring.Absolute
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Analysis.Derivative
+open import Analysis.Differentiation.List
+open import Analysis.Differentiation.Rules
+open import Analysis.Differentiation.Sum
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Product.Basic
+open import Function.Basic
+open import MachineLearning.Network.Training.Basic
+open import Order.Linear
+open import Topology.Filter.Basic
+open import Topology.Filter.Field
+open import Topology.Filter.Order
+
+/// The two passes.
+section Algorithm
+
+/// The errors of the inputs of a layer, from the errors of its units: each input gets the
+/// sum of the errors times the weights through which it acts.
+def pull_back : (plus γ, times γ) ⇒ list (unit_parameters γ) → list γ → list γ where
+  pull_back units errors = coordinate_sum (zip_with (λe u. [e ⋅ w | w ← weights u]) errors units)
+
+/// The gradient for the units of a layer: the error for the bias, and the error times
+/// the input for the weights.
+def layer_gradient : times γ ⇒ list (unit_parameters γ) → list γ → list γ → list (unit_parameters γ) where
+  layer_gradient units errors input = zip_with (λe _. Unit e [e ⋅ x | x ← input]) errors units
+
+/// Keep the values at which the score is positive, and put zero for the others.
+def pass_active : (zero γ, decidable_order γ) ⇒ list γ → list γ → list γ where
+  pass_active scores values = zip_with (λs e. if 0 <? s then e else 0) scores values
+
+/// The errors of the input and the gradient for the parameters, from the cotangent of a
+/// function of the output.
+fun backpropagate : (zero γ, plus γ, times γ, decidable_order γ) ⇒
+    (list γ → list γ) → list (list (unit_parameters γ)) → list (unit_parameters γ) → list γ →
+      list γ × network_parameters γ where
+  backpropagate cotangent [] last input =
+    let errors = cotangent (affine_layer last input) in
+      (pull_back last errors, Network [] (layer_gradient last errors input)) |
+  backpropagate cotangent (layer # rest) last input =
+    let scores = affine_layer layer input in
+      let (errors, gradient) = backpropagate cotangent rest last [rectify s | s ← scores] in
+        let active = pass_active scores errors in
+          (pull_back layer active,
+            Network (layer_gradient layer active input # hidden gradient) (output gradient))
+
+/// No hidden unit has score zero at the input.
+fun scores_nonzero : (zero γ, plus γ, times γ, decidable_order γ) ⇒
+    list (list (unit_parameters γ)) → list γ → prop where
+  scores_nonzero [] input = ⊤ |
+  scores_nonzero (layer # rest) input =
+    ((∀s. s ∈ affine_layer layer input ⇒ s ≠ 0) ∧ scores_nonzero rest [rectify s | s ← affine_layer layer input])
+
+/// Pairing a gradient with a direction.
+section Pairing
+
+/// The sum of the products of the parameters of two units.
+def unit_pairing : (zero γ, plus γ, times γ) ⇒ unit_parameters γ → unit_parameters γ → γ where
+  unit_pairing g d = bias g ⋅ bias d + list_dot (weights g) (weights d)
+
+/// The sum of the products over the units that both layers have.
+fun layer_pairing : (zero γ, plus γ, times γ) ⇒
+    list (unit_parameters γ) → list (unit_parameters γ) → γ where
+  layer_pairing (g # gs) (d # ds) = unit_pairing g d + layer_pairing gs ds |
+  layer_pairing gs ds = 0
+
+/// The sum of the products over the layers that both lists have.
+fun layers_pairing : (zero γ, plus γ, times γ) ⇒
+    list (list (unit_parameters γ)) → list (list (unit_parameters γ)) → γ where
+  layers_pairing (g # gs) (d # ds) = layer_pairing g d + layers_pairing gs ds |
+  layers_pairing gs ds = 0
+
+/// The sum of the products over the parameters that both networks have.
+def network_pairing : (zero γ, plus γ, times γ) ⇒ network_parameters γ → network_parameters γ → γ where
+  network_pairing g d = layers_pairing (hidden g) (hidden d) + layer_pairing (output g) (output d)
+
+/// The pairing with a layer that has no units is zero.
+lemma layer_pairing_nil [simp]:
+  fixes γ : {zero, plus, times}
+    and g : list (unit_parameters γ)
+  shows layer_pairing g [] = 0
+by (cases g) auto
+
+/// The pairing with no layers is zero.
+lemma layers_pairing_nil [simp]:
+  fixes γ : {zero, plus, times}
+    and g : list (list (unit_parameters γ))
+  shows layers_pairing g [] = 0
+by (cases g) auto
+
+/// One layer.
+section Layers
+
+/// The derivatives of the scores of a layer when its units move along directions and its
+/// input moves with the given slopes.
+fun layer_slopes : (zero γ, plus γ, times γ) ⇒
+    list (unit_parameters γ) → list (unit_parameters γ) → list γ → list γ → list γ where
+  layer_slopes directions [] input slopes = [] |
+  layer_slopes [] (u # us) input slopes = list_dot (weights u) slopes # layer_slopes [] us input slopes |
+  layer_slopes (d # ds) (u # us) input slopes =
+    (affine_score d input + list_dot (weights u) slopes) # layer_slopes ds us input slopes
+
+/// The backward pass through a layer is adjoint to the derivative of its scores.
+lemma layer_slopes_adjoint:
+  fixes γ : {comm_ring}
+    and directions units : list (unit_parameters γ)
+    and errors input slopes : list γ
+  shows list_dot errors (layer_slopes directions units input slopes) =
+    layer_pairing (layer_gradient units errors input) directions + list_dot (pull_back units errors) slopes
+proof (induct units arbitrary: directions errors)
+  case (Nil ds es)
+  show ?case
+    by (cases es) (auto simp: layer_gradient.def pull_back.def coordinate_sum.def)
+next
+  case (Cons u us ds es)
+  have shorter: list_dot later (layer_slopes others us input slopes) =
+      layer_pairing (layer_gradient us later input) others + list_dot (pull_back us later) slopes for others later
+    by (rule Cons.IH)
+  show ?case
+  proof (cases es)
+    case Nil
+    show ?thesis
+      by (simp add: Nil layer_gradient.def pull_back.def coordinate_sum.def)
+  next
+    case (Cons e later)
+    have known: es = e # later
+      by assumption
+    have pulled: list_dot (pull_back (u # us) (e # later)) slopes =
+        e ⋅ list_dot (weights u) slopes + list_dot (pull_back us later) slopes
+      by (simp add: pull_back.def coordinate_sum.def list_dot_add_left list_dot_scale_left)
+    show ?thesis
+    proof (cases ds)
+      case Nil
+      show ?thesis
+        using shorter[where later = later and others = []]
+        by (simp add: Nil known pulled)
+    next
+      case (Cons d others)
+      have paired: layer_pairing (layer_gradient (u # us) (e # later) input) (d # others) =
+          e ⋅ affine_score d input + layer_pairing (layer_gradient us later input) others
+        by (simp add: layer_gradient.def unit_pairing.def affine_score.def list_dot_scale_left
+          list_dot_symmetric[of (weights d) input]; ring)
+      show ?thesis
+        using shorter[where later = later and others = others]
+        by (simp add: Cons known pulled paired; ring)
+    qed
+  qed
+qed
+
+/// Keeping the active values is its own adjoint.
+lemma pass_active_adjoint:
+  fixes γ : {comm_ring, decidable_order}
+    and scores errors slopes : list γ
+  shows list_dot errors (pass_active scores slopes) = list_dot (pass_active scores errors) slopes
+proof (induct scores arbitrary: errors slopes)
+  case (Nil es ds)
+  show ?case
+    by (cases es) (auto simp: pass_active.def)
+next
+  case (Cons s rest es ds)
+  have passed: pass_active (s # rest) (v # vs) = (if 0 <? s then v else 0) # pass_active rest vs for v vs
+    by (simp add: pass_active.def)
+  have dropped: pass_active (s # rest) [] = []
+    by (simp add: pass_active.def)
+  have shorter: list_dot later (pass_active rest vs) = list_dot (pass_active rest later) vs for later vs
+    by (rule Cons.IH)
+  show ?case
+  proof (cases es)
+    case Nil
+    show ?thesis
+      by (simp add: Nil dropped)
+  next
+    case (Cons e later)
+    show ?thesis
+      by (cases ds; cases (0 <? s)) (auto simp: Cons passed dropped shorter)
+  qed
+qed
+
+/// Rectified units.
+section Rectification
+
+/// Away from zero the rectified value has derivative one where the number is positive,
+/// and zero where it is negative.
+lemma derivative_rectify:
+    fixes γ : {linear_ordered_field, decidable_order}
+      and x : γ
+  assumes nonzero: x ≠ 0
+    shows rectify′(x) = if 0 <? x then 1 else 0
+proof (cases (0 <? x))
+  case True
+  have positive: 0 < x
+    using True
+    by simp
+  have near: ∀ᶠ y in 𝓝 x. identity y = rectify y
+  proof -
+    have same: identity y = rectify y if |y - x| < x for y
+    proof -
+      have 0 < y
+        using that
+        by (simp only: abs_less_iff; arith)
+      then have (0 <? y) = True
+        by simp
+      then show ?thesis
+        by (simp add: rectify.def)
+    qed
+    show ?thesis
+      using positive same
+      by (simp only: eventually_nhds; blast)
+  qed
+  show ?thesis
+    using derivative_congruence[OF derivative_identity near]
+    by (simp add: True)
+next
+  case False
+  have negative: x < 0
+    using False less_or_greater[OF nonzero]
+    by (auto simp: true_iff)
+  have near: ∀ᶠ y in 𝓝 x. constant 0 y = rectify y
+  proof -
+    have same: constant 0 y = rectify y if |y - x| < -x for y
+    proof -
+      have y < 0
+        using that
+        by (simp only: abs_less_iff; arith)
+      then have (0 <? y) = False
+        by (simp only: compare_less_false; arith)
+      then show ?thesis
+        by (simp add: rectify.def)
+    qed
+    have 0 < -x
+      using negative
+      by arith
+    then show ?thesis
+      using same
+      by (simp only: eventually_nhds; blast)
+  qed
+  show ?thesis
+    using derivative_congruence[OF derivative_constant near]
+    by (simp add: False)
+qed
+
+/// Where no score is zero, the slopes of the rectified scores are those of the active ones.
+lemma has_derivatives_rectify:
+    fixes γ : {linear_ordered_field, decidable_order}
+      and scores : list (γ → γ)
+      and slopes : list γ
+      and a : γ
+  assumes moving: has_derivatives scores slopes a
+      and nonzero: ∀s. s ∈ [f a | f ← scores] ⇒ s ≠ 0
+    shows has_derivatives [rectify ∘ f | f ← scores] (pass_active [f a | f ← scores] slopes) a
+proof -
+  have differentiable: ∀f. f ∈ scores ⇒ rectify′(f a) = (if 0 <? f a then 1 else 0)
+    using nonzero
+    by (auto intro: derivative_rectify)
+  have kept: (if 0 <? s then 1 else 0) ⋅ d = (if 0 <? s then d else 0) for s d : γ
+    by (cases (0 <? s)) (auto simp: semiring.zero_mul)
+  show ?thesis
+    using has_derivatives_compose[where D = λs. if 0 <? s then 1 else 0, OF moving differentiable]
+    by (simp only: kept pass_active.def)
+qed
+
+/// The values of rectified functions are the rectified values.
+lemma rectified_values:
+  fixes γ : {linear_ordered_field, decidable_order}
+    and scores : list (γ → γ)
+    and t : γ
+  shows [f t | f ← [rectify ∘ h | h ← scores]] = [rectify s | s ← [h t | h ← scores]]
+by (induct scores) auto
+
+/// The scores of a layer move with the slopes computed above when its units move along
+/// directions and its input moves.
+lemma affine_layer_moving:
+    fixes γ : {linear_ordered_field}
+      and directions units : list (unit_parameters γ)
+      and inputs : list (γ → γ)
+      and slopes : list γ
+  assumes moving: has_derivatives inputs slopes 0
+  obtains scores where has_derivatives scores (layer_slopes directions units [f 0 | f ← inputs] slopes) 0
+      and ∀t. affine_layer (move_layer t directions units) [f t | f ← inputs] = [g t | g ← scores]
+proof -
+  have still: (λt : γ. c)′(0) = 0 for c : γ
+    using derivative_constant[where c = c and x = (0 : γ)]
+    by (simp only: constant_eq)
+  have resting: (λt. affine_score u [f t | f ← inputs])′(0) = list_dot (weights u) slopes for u
+  proof -
+    have (λt. bias u + list_dot (weights u) [f t | f ← inputs])′(0) = 0 + list_dot (weights u) slopes
+      by (rule derivative_add_expression[OF still derivative_list_dot[OF moving]])
+    then show ?thesis
+      by (simp add: affine_score.def)
+  qed
+  have moved: (λt. affine_score (move_unit t d u) [f t | f ← inputs])′(0) =
+      affine_score d [f 0 | f ← inputs] + list_dot (weights u) slopes for d u
+  proof -
+    have identical: (λt : γ. t)′(0) = 1
+      using derivative_identity[where x = (0 : γ)]
+      by (simp only: identity_eq)
+    have product: (λt. t ⋅ affine_score d [f t | f ← inputs])′(0) =
+        1 ⋅ affine_score d [f 0 | f ← inputs] + 0 ⋅ list_dot (weights d) slopes
+      by (rule derivative_multiply_expression[OF identical resting])
+    have total: list_dot (weights u) slopes +
+        (1 ⋅ affine_score d [f 0 | f ← inputs] + 0 ⋅ list_dot (weights d) slopes) =
+        affine_score d [f 0 | f ← inputs] + list_dot (weights u) slopes
+      by ring
+    show ?thesis
+      using derivative_value[OF derivative_add_expression[OF resting[of u] product] total]
+      by (simp only: affine_score_move)
+  qed
+  have ∃scores. has_derivatives scores (layer_slopes directions units [f 0 | f ← inputs] slopes) 0 ∧
+      (∀t. affine_layer (move_layer t directions units) [f t | f ← inputs] = [g t | g ← scores])
+  proof (induct units arbitrary: directions)
+    case (Nil ds)
+    show ?case
+      by (witness ([] : list (γ → γ)); simp add: affine_layer.def move_layer.def)
+  next
+    case (Cons u us ds)
+    show ?case
+    proof (cases ds)
+      case Nil
+      obtain scores where later: has_derivatives scores (layer_slopes [] us [f 0 | f ← inputs] slopes) 0
+                      and agree: ∀t. affine_layer (move_layer t [] us) [f t | f ← inputs] = [g t | g ← scores]
+        using Cons.IH[where directions = []]
+        by blast
+      show ?thesis
+        using later agree resting[of u]
+        by (witness ((λt. affine_score u [f t | f ← inputs]) # scores);
+          simp add: Nil affine_layer.def move_layer.def)
+    next
+      case (Cons d others)
+      obtain scores where later: has_derivatives scores (layer_slopes others us [f 0 | f ← inputs] slopes) 0
+                      and agree: ∀t. affine_layer (move_layer t others us) [f t | f ← inputs] = [g t | g ← scores]
+        using Cons.IH[where directions = others]
+        by blast
+      show ?thesis
+        using later agree moved[of d u]
+        by (witness ((λt. affine_score (move_unit t d u) [f t | f ← inputs]) # scores);
+          simp add: Cons affine_layer.def move_layer.def)
+    qed
+  qed
+  then show ?thesis
+    using that
+    by blast
+qed
+
+/// When a gradient is zero.
+section Nonzero gradients
+
+/// The parameters of a layer in one list: the bias of each unit, then its weights.
+def layer_entries : list (unit_parameters γ) → list γ where
+  layer_entries units = concat [bias u # weights u | u ← units]
+
+/// All parameters of a network in one list, from the first hidden layer to the output.
+def network_entries : network_parameters γ → list γ where
+  network_entries network = concat [layer_entries units | units ← hidden network] ++ layer_entries (output network)
+
+/// The pairing of a layer with itself is the sum of the squares of its entries.
+lemma layer_pairing_self:
+  fixes γ : {comm_semiring}
+    and units : list (unit_parameters γ)
+  shows layer_pairing units units = list_dot (layer_entries units) (layer_entries units)
+proof (induct units)
+  case Nil
+  show ?case
+    by (simp add: layer_entries.def)
+next
+  case (Cons u us)
+  have entries: layer_entries (u # us) = (bias u # weights u) ++ layer_entries us
+    by (simp add: layer_entries.def)
+  show ?case
+    by (simp only: entries list_dot_append layer_pairing.simps unit_pairing.def list_dot.simps Cons.IH)
+qed
+
+/// The pairing of the hidden layers with themselves is the sum of the squares of their entries.
+lemma layers_pairing_self:
+  fixes γ : {comm_semiring}
+    and layers : list (list (unit_parameters γ))
+  shows layers_pairing layers layers =
+    list_dot (concat [layer_entries units | units ← layers]) (concat [layer_entries units | units ← layers])
+by (induct layers) (auto simp: list_dot_append layer_pairing_self)
+
+/// The pairing of a gradient with itself is the sum of the squares of its entries.
+lemma network_pairing_self:
+  fixes γ : {comm_semiring}
+    and gradient : network_parameters γ
+  shows network_pairing gradient gradient = list_dot (network_entries gradient) (network_entries gradient)
+by (simp only: network_pairing.def network_entries.def list_dot_append layer_pairing_self layers_pairing_self)
+
+/// The pairing of a gradient with itself is positive exactly when some entry of the
+/// gradient is not zero.
+theorem network_pairing_self_positive_iff:
+  fixes γ : {linear_ordered_field, decidable_order}
+    and gradient : network_parameters γ
+  shows 0 < network_pairing gradient gradient ⇔ ∃w. w ∈ network_entries gradient ∧ w ≠ 0
+by (simp only: network_pairing_self list_dot_self_positive_iff)
+
+/// The whole network.
+section Networks
+
+/// Directions for a network with a first layer consist of one for that layer and of others
+/// for the rest. Where none are given, the first layer does not move.
+lemma directions_split:
+    fixes γ : {comm_ring}
+      and directions layers : list (list (unit_parameters γ))
+      and layer : list (unit_parameters γ)
+  obtains first others where ∀t. update_each (move_layer t) directions (layer # layers) =
+        move_layer t first layer # update_each (move_layer t) others layers
+      and ∀h hs. layers_pairing (h # hs) directions = layer_pairing h first + layers_pairing hs others
+proof (cases directions)
+  case Nil
+  show ?thesis
+    by (rule that[where first = [] and others = []]) (auto simp: Nil move_layer.def)
+next
+  case (Cons d ds)
+  show ?thesis
+    by (rule that[of d ds]) (auto simp: Cons)
+qed
+
+/// The derivative computed by the two passes when the input moves as well, for directions
+/// given layer by layer.
+lemma backpropagate_moving:
+    fixes γ : {linear_ordered_field, decidable_order}
+      and loss : list γ → γ
+      and cotangent : list γ → list γ
+      and directions layers : list (list (unit_parameters γ))
+      and last_direction last : list (unit_parameters γ)
+      and inputs : list (γ → γ)
+      and slopes prediction : list γ
+  assumes differentiable: ∀outputs speeds. [f 0 | f ← outputs] = prediction ⇒ has_derivatives outputs speeds 0 ⇒
+        (λt. loss [f t | f ← outputs])′(0) = list_dot (cotangent prediction) speeds
+      and predicted: network_output layers last [f 0 | f ← inputs] = prediction
+      and nonzero: scores_nonzero layers [f 0 | f ← inputs]
+      and moving: has_derivatives inputs slopes 0
+      and result: backpropagate cotangent layers last [f 0 | f ← inputs] = (errors, gradient)
+    shows (λt. loss (network_output (update_each (move_layer t) directions layers)
+          (move_layer t last_direction last) [f t | f ← inputs]))′(0) =
+      layers_pairing (hidden gradient) directions + layer_pairing (output gradient) last_direction +
+        list_dot errors slopes
+using predicted nonzero moving result
+proof (induct layers arbitrary: directions inputs slopes errors gradient)
+  case (Nil ds moved speeds es g)
+  let ?input = [f 0 | f ← moved]
+  have given: has_derivatives moved speeds 0
+    using Nil.prems
+    by simp
+  obtain scores where later: has_derivatives scores (layer_slopes last_direction last ?input speeds) 0
+                  and agree: ∀t. affine_layer (move_layer t last_direction last) [f t | f ← moved] =
+                        [h t | h ← scores]
+    by (rule affine_layer_moving[OF given])
+  have start: [h 0 | h ← scores] = prediction
+    using agree[of 0] Nil.prems
+    by simp
+  have parts: es = pull_back last (cotangent prediction) and
+      pieces: g = Network [] (layer_gradient last (cotangent prediction) ?input)
+    using Nil.prems
+    by (auto simp: let_in.def)
+  show ?case
+    using differentiable[OF start later]
+    by (simp add: agree parts pieces layer_slopes_adjoint)
+next
+  case (Cons layer rest ds moved speeds es g)
+  let ?input = [f 0 | f ← moved]
+  obtain first others where split_moved: ∀t. update_each (move_layer t) ds (layer # rest) =
+                                move_layer t first layer # update_each (move_layer t) others rest
+                        and split_pairing: ∀h hs. layers_pairing (h # hs) ds =
+                                layer_pairing h first + layers_pairing hs others
+    by (rule directions_split)
+  have given: has_derivatives moved speeds 0
+    using Cons.prems
+    by simp
+  obtain scores where later: has_derivatives scores (layer_slopes first layer ?input speeds) 0
+                  and agree: ∀t. affine_layer (move_layer t first layer) [f t | f ← moved] = [h t | h ← scores]
+    by (rule affine_layer_moving[OF given])
+  have start: [h 0 | h ← scores] = affine_layer layer ?input
+    using agree[of 0]
+    by simp
+  have active: ∀s. s ∈ [h 0 | h ← scores] ⇒ s ≠ 0
+    using Cons.prems
+    by (simp add: start)
+  have rectified: [f t | f ← [rectify ∘ h | h ← scores]] = [rectify s | s ← [h t | h ← scores]] for t
+    by (rule rectified_values)
+  have onward: has_derivatives [rectify ∘ h | h ← scores]
+      (pass_active [h 0 | h ← scores] (layer_slopes first layer ?input speeds)) 0
+    by (rule has_derivatives_rectify[OF later active])
+  obtain passed found where result: backpropagate cotangent rest last
+                              [rectify s | s ← affine_layer layer ?input] = (passed, found)
+    by (cases (backpropagate cotangent rest last [rectify s | s ← affine_layer layer ?input])) auto
+  have parts: es = pull_back layer (pass_active (affine_layer layer ?input) passed) and
+      pieces: g = Network
+        (layer_gradient layer (pass_active (affine_layer layer ?input) passed) ?input # hidden found)
+        (output found)
+    using Cons.prems
+    by (auto simp: let_in.def result)
+  have prediction_kept: network_output rest last [f 0 | f ← [rectify ∘ h | h ← scores]] = prediction
+    using Cons.prems
+    by (simp only: rectified start network_output.simps)
+  have nonzero_kept: scores_nonzero rest [f 0 | f ← [rectify ∘ h | h ← scores]]
+    using Cons.prems
+    by (simp only: rectified start scores_nonzero.simps)
+  have result_kept: backpropagate cotangent rest last [f 0 | f ← [rectify ∘ h | h ← scores]] = (passed, found)
+    using result
+    by (simp only: rectified start)
+  have moves: (λt. loss (network_output (update_each (move_layer t) ds (layer # rest))
+        (move_layer t last_direction last) [f t | f ← moved]))′(0) =
+      layers_pairing (hidden found) others + layer_pairing (output found) last_direction +
+        (layer_pairing (layer_gradient layer (pass_active (affine_layer layer ?input) passed) ?input) first +
+          list_dot es speeds)
+    using Cons.IH[OF prediction_kept nonzero_kept onward result_kept, where directions = others]
+    by (simp add: rectified split_moved agree parts start pass_active_adjoint layer_slopes_adjoint)
+  have total: layers_pairing (hidden found) others + layer_pairing (output found) last_direction +
+        (layer_pairing (layer_gradient layer (pass_active (affine_layer layer ?input) passed) ?input) first +
+          list_dot es speeds) =
+      layers_pairing (hidden g) ds + layer_pairing (output g) last_direction + list_dot es speeds
+    by (simp add: pieces split_pairing; ring)
+  show ?case
+    by (rule derivative_value[OF moves total])
+qed
+
+/// **Back-propagation computes the derivative.** Suppose that a function of the output is
+/// differentiable at the prediction for an input, with the given cotangent: when the
+/// output moves, the function changes at the rate of the inner product of the cotangent
+/// with the rates of the outputs. Suppose also that no hidden unit has score zero at the
+/// input. Then the derivative of the function of the output, when the parameters move
+/// along a direction, is the pairing of the computed gradient with the direction.
+theorem backpropagate_derivative:
+    fixes γ : {linear_ordered_field, decidable_order}
+      and loss : list γ → γ
+      and cotangent : list γ → list γ
+      and direction network : network_parameters γ
+      and input prediction : list γ
+  assumes predicted: prediction = network_output (hidden network) (output network) input
+      and differentiable: ∀outputs speeds. [f 0 | f ← outputs] = prediction ⇒ has_derivatives outputs speeds 0 ⇒
+        (λt. loss [f t | f ← outputs])′(0) = list_dot (cotangent prediction) speeds
+      and nonzero: scores_nonzero (hidden network) input
+      and result: backpropagate cotangent (hidden network) (output network) input = (errors, gradient)
+    shows (λt. loss (network_output (hidden (move_network t direction network))
+        (output (move_network t direction network)) input))′(0) = network_pairing gradient direction
+proof -
+  have still: [f t | f ← [constant x | x ← input]] = input for t : γ
+    by (induct input) auto
+  have resting: has_derivatives [constant x | x ← input] [0 ⋅ x | x ← input] 0
+    by (rule has_derivatives_constant)
+  have vanishing: list_dot errors [0 ⋅ x | x ← input] = 0
+  proof -
+    have list_dot errors [0 ⋅ x | x ← input] = 0 ⋅ list_dot errors input
+      by (rule list_dot_scale_right)
+    then show ?thesis
+      by (simp only: semiring.zero_mul)
+  qed
+  have start: network_output (hidden network) (output network) [f 0 | f ← [constant x | x ← input]] = prediction
+    by (simp only: still predicted)
+  have active: scores_nonzero (hidden network) [f 0 | f ← [constant x | x ← input]]
+    using nonzero
+    by (simp only: still)
+  have passes: backpropagate cotangent (hidden network) (output network)
+      [f 0 | f ← [constant x | x ← input]] = (errors, gradient)
+    using result
+    by (simp only: still)
+  have total: layers_pairing (hidden gradient) (hidden direction) +
+      layer_pairing (output gradient) (output direction) + list_dot errors [0 ⋅ x | x ← input] =
+      network_pairing gradient direction
+    by (simp only: vanishing network_pairing.def; simp)
+  show ?thesis
+    using derivative_value[OF backpropagate_moving[OF differentiable start active resting passes,
+        where directions = hidden direction and last_direction = output direction] total]
+    by (simp add: still move_network.def)
+qed
+
+/// The squared error on samples.
+section Samples
+
+/// The sum of two gradients for a layer. A unit that only one has is kept.
+def add_layers : plus γ ⇒ list (unit_parameters γ) → list (unit_parameters γ) → list (unit_parameters γ) where
+  add_layers = add_coefficients (λu v. Unit (bias u + bias v) (add_coefficients add (weights u) (weights v)))
+
+/// The sum of two gradients for a network. A layer that only one has is kept.
+def add_networks : plus γ ⇒ network_parameters γ → network_parameters γ → network_parameters γ where
+  add_networks m n = Network (add_coefficients add_layers (hidden m) (hidden n)) (add_layers (output m) (output n))
+
+/// The cotangent of the squared distance to a target: twice the difference.
+def squared_error_cotangent : ring γ ⇒ list γ → list γ → list γ where
+  squared_error_cotangent target prediction = [2 ⋅ e | e ← add_coefficients add prediction [-b | b ← target]]
+
+/// The gradient of the squared error over samples: the sum of the gradients at each.
+def loss_gradient : (ring γ, decidable_order γ) ⇒
+    network_parameters γ → list (list γ × list γ) → network_parameters γ where
+  loss_gradient network samples =
+    foldr (λs total. add_networks
+      (snd (backpropagate (squared_error_cotangent (snd s)) (hidden network) (output network) (fst s))) total)
+      (Network [] []) samples
+
+/// Pairing is additive in the gradient of a layer.
+lemma layer_pairing_add:
+  fixes γ : {comm_ring}
+    and g h d : list (unit_parameters γ)
+  shows layer_pairing (add_layers g h) d = layer_pairing g d + layer_pairing h d
+proof (induct g arbitrary: h d)
+  case (Nil hs ds)
+  show ?case
+    by (simp add: add_layers.def)
+next
+  case (Cons u us hs ds)
+  have shorter: layer_pairing (add_layers us vs) es = layer_pairing us es + layer_pairing vs es for vs es
+    by (rule Cons.IH)
+  show ?case
+  proof (cases hs)
+    case Nil
+    show ?thesis
+      by (simp add: Nil add_layers.def)
+  next
+    case (Cons v vs)
+    show ?thesis
+      using shorter[where vs = vs]
+      by (cases ds) (simp add: Cons add_layers.def unit_pairing.def list_dot_add_left; ring)
+  qed
+qed
+
+/// Pairing is additive in the gradient of the hidden layers.
+lemma layers_pairing_add:
+  fixes γ : {comm_ring}
+    and g h d : list (list (unit_parameters γ))
+  shows layers_pairing (add_coefficients add_layers g h) d = layers_pairing g d + layers_pairing h d
+proof (induct g arbitrary: h d)
+  case (Nil hs ds)
+  show ?case
+    by simp
+next
+  case (Cons u us hs ds)
+  have shorter: layers_pairing (add_coefficients add_layers us vs) es =
+      layers_pairing us es + layers_pairing vs es for vs es
+    by (rule Cons.IH)
+  show ?case
+  proof (cases hs)
+    case Nil
+    show ?thesis
+      by (simp add: Nil)
+  next
+    case (Cons v vs)
+    show ?thesis
+      by (cases ds) (simp add: Cons shorter layer_pairing_add; ring)
+  qed
+qed
+
+/// Pairing is additive in the gradient.
+lemma network_pairing_add:
+  fixes γ : {comm_ring}
+    and g h d : network_parameters γ
+  shows network_pairing (add_networks g h) d = network_pairing g d + network_pairing h d
+by (simp add: network_pairing.def add_networks.def layers_pairing_add layer_pairing_add; ring)
+
+/// Pairing a sum of gradients is the sum of the pairings.
+lemma network_pairing_sum:
+  fixes γ : {comm_ring}
+    and g : α → network_parameters γ
+    and direction : network_parameters γ
+    and xs : list α
+  shows network_pairing (foldr (λx total. add_networks (g x) total) (Network [] []) xs) direction =
+    (Σx ← xs. network_pairing (g x) direction)
+proof (induct xs)
+  case Nil
+  show ?case
+    by (simp add: network_pairing.def)
+next
+  case (Cons y ys)
+  then show ?case
+    by (simp add: network_pairing_add)
+qed
+
+/// **The gradient of the squared error.** If no hidden unit has score zero on any sample,
+/// the derivative of the squared error along any direction is the pairing of the computed
+/// gradient with that direction.
+theorem loss_gradient_derivative:
+    fixes γ : {linear_ordered_field, decidable_order}
+      and direction network : network_parameters γ
+      and samples : list (list γ × list γ)
+  assumes nonzero: ∀s. s ∈ samples ⇒ scores_nonzero (hidden network) (fst s)
+    shows (λt. training_loss (move_network t direction network) samples)′(0) =
+      network_pairing (loss_gradient network samples) direction
+proof -
+  let ?gradient = λs. snd (backpropagate (squared_error_cotangent (snd s)) (hidden network) (output network) (fst s))
+  let ?error = λs t. list_squared_distance (network_output (hidden (move_network t direction network))
+    (output (move_network t direction network)) (fst s)) (snd s)
+  have each: (?error s)′(0) = network_pairing (?gradient s) direction if listed: s ∈ samples for s
+  proof -
+    let ?prediction = network_output (hidden network) (output network) (fst s)
+    have differentiable: ∀outputs speeds. [f 0 | f ← outputs] = ?prediction ⇒ has_derivatives outputs speeds 0 ⇒
+        (λt. list_squared_distance [f t | f ← outputs] (snd s))′(0) =
+          list_dot (squared_error_cotangent (snd s) ?prediction) speeds
+    proof intro
+         fix outputs : list (γ → γ)
+         and speeds : list γ
+      assume start: [f 0 | f ← outputs] = ?prediction
+         and moving: has_derivatives outputs speeds 0
+      show (λt. list_squared_distance [f t | f ← outputs] (snd s))′(0) =
+          list_dot (squared_error_cotangent (snd s) ?prediction) speeds
+        using derivative_list_squared_distance[OF moving, where target = snd s]
+        by (simp only: start squared_error_cotangent.def)
+    qed
+    obtain errors found where passes: backpropagate (squared_error_cotangent (snd s)) (hidden network)
+                                  (output network) (fst s) = (errors, found)
+      by (cases (backpropagate (squared_error_cotangent (snd s)) (hidden network) (output network) (fst s))) auto
+    have same: ?prediction = network_output (hidden network) (output network) (fst s)
+      by simp
+    show ?thesis
+      using backpropagate_derivative[where loss = λys. list_squared_distance ys (snd s) and
+          direction = direction, OF same differentiable nonzero[OF listed] passes]
+      by (simp only: passes snd_pair)
+  qed
+  have (Σs ← samples. ?error s)′(0) = Σs ← samples. network_pairing (?gradient s) direction
+    by (rule derivative_list_sum; intro; rule each)
+  then show ?thesis
+    by (simp only: sum_eq training_loss.def loss_gradient.def network_pairing_sum)
+qed

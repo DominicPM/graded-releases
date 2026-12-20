@@ -1,0 +1,567 @@
+/// Refutations returned by the propositional CDCL loop.
+///
+/// After a variable is eliminated, the remaining variables still suffice
+/// for the proof of a refutation. The only steps that need a separate
+/// argument are the scheduled inprocessing rounds. A round must preserve
+/// replay of the proof log and record the empty clause if it detects a
+/// contradiction.
+theory Logic.Propositional.SAT.CDCL.Proof.Execution where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+open import Logic.Propositional.SAT.CDCL.Decide.Frame
+open import Logic.Propositional.SAT.CDCL.Decide.Rephase
+open import Logic.Propositional.SAT.CDCL.Incremental.Assumptions
+open import Logic.Propositional.SAT.CDCL.Incremental.Frame.Assumptions
+open import Logic.Propositional.SAT.CDCL.Inprocess.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Schedule
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Learn
+open import Logic.Propositional.SAT.CDCL.Proof.Loop
+open import Logic.Propositional.SAT.CDCL.Proof.Lucky
+open import Logic.Propositional.SAT.CDCL.Proof.Marks
+open import Logic.Propositional.SAT.CDCL.Proof.Records
+open import Logic.Propositional.SAT.CDCL.Proof.Root
+open import Logic.Propositional.SAT.CDCL.Proof.Theory
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Frame
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Bounds
+open import Logic.Propositional.SAT.CDCL.Search.Capacity
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Frame
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Loop
+open import Logic.Propositional.SAT.CDCL.Search.Reduce.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Reduce.Frame
+open import Logic.Propositional.SAT.CDCL.Search.Restart
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Frame
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.Certify
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+/// A consistent search state with a checked proof log and no theory lemmas.
+/// Some variables may already have been eliminated.
+def ready_to_search : ℕ → cnf ℕ → solver τ γ → prop where
+  ready_to_search n clauses s =
+    checked_state n clauses s ∧ propositional_log s ∧ inconsistent s = False
+
+/// At the start of a round an inconsistent state must already have a
+/// checked derivation of the empty clause. Otherwise the search continues.
+def round_checked : ℕ → cnf ℕ → solver τ γ → prop where
+  round_checked n clauses s =
+    ready_to_search n clauses s ∨
+      inconsistent s = True ∧ refuted_log n clauses s ∧ propositional_log s
+
+/// The identity explanation adds no theory lemmas.
+lemma identity_logged:
+  shows explanation_logged (λt : τ. ⊤) (λt ls g. ⊥) (λt : solver τ γ. λv. t)
+by (simp add: explanation_logged.def keeps_logged_refl)
+
+/// Propagation preserves the state needed for conflict analysis.
+lemma propagate_ready:
+  assumes ready: ready_to_search n clauses s
+      and propagated: propagate s 0 = (t, c)
+    shows ready_to_search n clauses t
+proof -
+  have checked: checked_state n clauses s
+    using ready
+    by (simp add: ready_to_search.def)
+  show ?thesis
+    using ready propagate_checked_state[OF checked propagated]
+      propagate_log[of s 0] propagate_inconsistent[of s 0] propagated
+    by (simp add: ready_to_search.def propositional_log.def logged.def)
+qed
+
+/// Resolving a conflict either preserves the state needed for another
+/// round or leaves a checked derivation of the empty clause on refutation.
+lemma resolution_ready:
+    fixes s : solver τ γ
+  assumes ready: ready_to_search n clauses s
+      and conflict: conflicting (values s) (arena s) c
+    shows (∀t. resolve (λt v. t) s c = Next t ⇒ ready_to_search n clauses t) ∧
+      ∀t. resolve (λt v. t) s c = Done (Refuted t) ⇒ refuted_log n clauses t ∧ propositional_log t
+proof -
+  have checked: checked_state n clauses s
+   and consistent: inconsistent s = False
+   and plain: propositional_log s
+    using ready
+    by (auto simp: ready_to_search.def)
+  have keeps: explanation_keeps_inconsistent (λt v. t)
+    by (simp add: explanation_keeps_inconsistent.def)
+  have kept: propositional_log (turn_engine (resolve (λt v. t) s c))
+    using resolve_logged[OF identity_logged, of s c] plain
+    by (auto simp: propositional_log.def keeps_logged.def)
+  have continued: ready_to_search n clauses t if resolved: resolve (λt v. t) s c = Next t for t
+    using resolve_checked_state[OF checked conflict explainer_identity checked_explainer_identity
+        resolved]
+      resolve_inconsistent[OF keeps resolved] consistent kept resolved
+    by (simp add: ready_to_search.def)
+  have refuted: refuted_log n clauses t ∧ propositional_log t
+      if resolved: resolve (λt v. t) s c = Done (Refuted t) for t
+    using resolve_checked_refutation[OF checked conflict explainer_identity
+        checked_explainer_identity resolved] kept resolved
+    by simp
+  show ?thesis
+    using continued refuted
+    by auto
+qed
+
+/// Recording newly fixed literals as unit clauses leaves the log ready
+/// for maintenance.
+lemma units_ready:
+    fixes s : solver τ γ
+  assumes ready: ready_to_search n clauses s
+    shows ready_to_search n clauses (derive_units (λt v. t) s)
+proof -
+  have checked: checked_state n clauses s
+   and plain: propositional_log s
+    using ready
+    by (auto simp: ready_to_search.def)
+  have keeps: explanation_keeps_inconsistent (λt v. t)
+    by (simp add: explanation_keeps_inconsistent.def)
+  have kept: propositional_log (derive_units (λt v. t) s)
+    using derive_units_logged[OF identity_logged, of s] plain
+    by (auto simp: propositional_log.def keeps_logged.def)
+  show ?thesis
+    using ready derive_units_checked_state[OF checked explainer_identity checked_explainer_identity]
+      derive_units_inconsistent[OF keeps, of s] kept
+    by (simp add: ready_to_search.def)
+qed
+
+/// Postponing the next maintenance action changes only the schedule.
+lemma postpone_checked_round:
+  assumes ready: round_checked n clauses s
+    shows round_checked n clauses (postpone old s)
+proof -
+  have kept: keeps_checked (postpone old s) s
+   and marked: marks (postpone old s) = marks s
+   and untouched: touched (postpone old s) = touched s
+    by (simp add: keeps_checked.def keeps_engine.def postpone.def)
+  have checked: checked_state n clauses (postpone old s) if first: checked_state n clauses s
+    using keeps_checked_state[OF kept marked untouched first]
+    by blast
+  show ?thesis
+    using ready checked
+    by (auto simp: round_checked.def ready_to_search.def propositional_log.def logged.def
+      refuted_log.def postpone.def)
+qed
+
+/// Recording the effort and scheduling the next round leave the analysis
+/// marks as the final vivification pass left them.
+lemma inprocess_round_idle_marks:
+  assumes ready: search_invariant s
+      and clear: marks_clear s
+    shows idle_marks (inprocess_round s)
+proof -
+  let ?c = counts s
+  let ?budget = (ticks ?c - inprocess_ticks ?c) ⋅ inprocess_effort (parameters s) div 1000
+  have idle: idle_marks (inprocess s ?budget)
+    by (rule inprocess_idle_marks[OF ready search_idle_marks[OF ready clear]])
+  show ?thesis
+    using idle
+    by (simp add: inprocess_round.def idle_marks.def marks_clear.def)
+qed
+
+/// After inprocessing it suffices to check replay of the propositional
+/// log. A consistent state needs a store for its clauses. A contradiction
+/// needs a replayed proof of the empty clause.
+lemma inprocess_round_checked:
+  assumes ready: checked_state n clauses s
+      and plain: propositional_log (inprocess_round s)
+      and replay: inconsistent (inprocess_round s) = False ⇒
+        ∃store. checked_log n clauses store (inprocess_round s)
+      and refuted: inconsistent (inprocess_round s) = True ⇒
+        refuted_log n clauses (inprocess_round s)
+    shows round_checked n clauses (inprocess_round s)
+proof (cases (inconsistent (inprocess_round s)))
+  case True
+  show ?thesis
+    using True plain refuted[OF True]
+    by (simp add: round_checked.def)
+next
+  case False
+  have valid: search_invariant s
+   and clear: marks_clear s
+   and bound: variables s ≤ n
+    using ready
+    by (auto simp: checked_state.def)
+  have same: variables (inprocess_round s) = variables s
+    using inprocess_round_dimensions[OF valid]
+    by (simp add: dimensions.def)
+  have checked: checked_state n clauses (inprocess_round s)
+    using inprocess_round_search[OF valid] inprocess_round_idle_marks[OF valid clear]
+      same bound replay[OF False]
+    by (simp add: checked_state.def idle_marks.def)
+  show ?thesis
+    using False plain checked
+    by (simp add: round_checked.def ready_to_search.def)
+qed
+
+/// Ordinary maintenance preserves the proof log. If an inprocessing
+/// round runs, it consumes the current turn and may find a contradiction.
+lemma maintenance_ready:
+    fixes s : solver τ γ
+  assumes ready: ready_to_search n clauses s
+      and round: inprocess_due s = True ⇒ round_checked n clauses (inprocess_round s)
+      and run: maintain s = (u, busy)
+    shows ready_to_search n clauses u ∨ busy = True ∧ round_checked n clauses u
+proof -
+  have checked: checked_state n clauses s
+   and consistent: inconsistent s = False
+   and plain: propositional_log s
+    using ready
+    by (auto simp: ready_to_search.def)
+  let ?t = fst (scheduled s)
+  let ?q = maintenance_at (schedule s)
+  have result: u = s ∨ busy = True ∧ u = postpone ?q ?t
+    using maintain_cases[of s] run
+    by auto
+  have choice: ?t = switch_mode s ∨ ?t = restart s ∨ ?t = reduce s ∨ ?t = rephase s ∨ ?t = s ∨
+      ?t = inprocess_round s ∧ inprocess_due s = True
+  proof (cases (inprocess_due s))
+    case False
+    show ?thesis
+      using maintain_idle_cases[OF False]
+      by auto
+  next
+    case True
+    note due = True
+    show ?thesis
+    proof (cases (mode_switch_due s))
+      case True
+      then show ?thesis
+        by (simp add: scheduled.def)
+    next
+      case False
+      then show ?thesis
+        using due
+        by (cases (restart_due s); cases (reduce_due s); auto simp: scheduled.def)
+    qed
+  qed
+  have standard: ready_to_search n clauses u
+      if ordinary: ?t = switch_mode s ∨ ?t = restart s ∨ ?t = reduce s ∨ ?t = rephase s ∨ ?t = s
+  proof -
+    have kept: keeps_lemmas (log s) (log ?t)
+     and clear: inconsistent ?t = False
+      using ordinary consistent
+      by auto
+    have logged: propositional_log ?t
+      using kept plain
+      by (auto simp: propositional_log.def logged.def keeps_lemmas.def)
+    have active: propositional_log u ∧ inconsistent u = False
+      using result logged clear plain consistent
+      by (auto simp: propositional_log.def logged.def postpone.def)
+    show ?thesis
+      using maintain_checked_state[OF checked ordinary run] active
+      by (simp add: ready_to_search.def)
+  qed
+  have processing: round_checked n clauses (postpone ?q ?t)
+      if same: ?t = inprocess_round s
+     and due: inprocess_due s = True
+    using same postpone_checked_round[OF round[OF due], of ?q]
+    by simp
+  show ?thesis
+    using choice standard processing result ready
+    by auto
+qed
+
+/// Taking an assumption preserves the checked log when the search
+/// continues and the control stack has space for the new level.
+lemma assumption_ready:
+    fixes s : solver τ γ
+  assumes ready: ready_to_search n clauses s
+      and room: Suc (level s) < Array.length (control s)
+      and step: next_assumption (λt v. t) s = Assumed u
+    shows ready_to_search n clauses u
+proof -
+  have checked: checked_state n clauses s
+   and plain: propositional_log s
+    using ready
+    by (auto simp: ready_to_search.def)
+  have keeps: explanation_keeps_inconsistent (λt v. t)
+    by (simp add: explanation_keeps_inconsistent.def)
+  have kept: propositional_log u
+    using next_assumption_logged[OF identity_logged, of s] step plain
+    by (auto simp: propositional_log.def keeps_logged.def)
+  show ?thesis
+    using ready next_assumption_checked_state[OF checked room step] kept
+      next_assumption_inconsistent[OF keeps, of s] step
+    by (simp add: ready_to_search.def)
+qed
+
+/// A decision with room for the new level preserves the proof log.
+lemma decision_ready:
+  assumes ready: ready_to_search n clauses s
+      and room: Suc (level s) < Array.length (control s)
+      and decided: decide s = (u, True)
+    shows ready_to_search n clauses u
+proof -
+  have checked: checked_state n clauses s
+    using ready
+    by (simp add: ready_to_search.def)
+  show ?thesis
+    using ready decide_checked_state[OF checked room decided] decide_log[of s]
+      decide_inconsistent[of s] decided
+    by (simp add: ready_to_search.def propositional_log.def logged.def)
+qed
+
+/// To justify a refutation it suffices to check the maintenance
+/// rounds reached from the initial state. The predicate `P` need
+/// only hold at loop entries, before propagation.
+theorem run_refuted_from:
+    fixes s : solver τ γ
+  assumes ready: round_checked n clauses s
+      and reached: P s
+      and advance: ∀t x : solver τ γ. P t ⇒ run (Suc Zero) (λt v. t) t = Exhausted x ⇒ P x
+      and rounds: ∀t w : solver τ γ. P t ⇒ propagate t 0 = (w, 0) ⇒
+        ready_to_search n clauses (derive_units (λt v. t) w) ⇒
+        inprocess_due (derive_units (λt v. t) w) = True ⇒
+        round_checked n clauses (inprocess_round (derive_units (λt v. t) w))
+      and refuted: run fuel (λt v. t) s = Refuted u
+    shows refuted_log n clauses u ∧ propositional_log u
+using ready reached refuted
+proof (induct fuel arbitrary: s)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc k t)
+  let ?explain = λt : solver τ γ. λv : ℕ. t
+  have start: round_checked n clauses t
+   and here: P t
+   and result: run (Suc k) ?explain t = Refuted u
+    using Suc.prems
+    by auto
+  show ?case
+  proof (cases (inconsistent t))
+    case True
+    then show ?thesis
+      using start result
+      by (auto simp: round_checked.def ready_to_search.def)
+  next
+    case False
+    note consistent = False
+    have current: ready_to_search n clauses t
+      using start consistent
+      by (auto simp: round_checked.def)
+    have valid: search_invariant t
+      using current
+      by (simp add: ready_to_search.def checked_state.def)
+    obtain t1 c where propagated: propagate t 0 = (t1, c)
+      by (cases (propagate t 0)) auto
+    have ready_1: ready_to_search n clauses t1
+      by (rule propagate_ready[OF current propagated])
+    have later: refuted_log n clauses u ∧ propositional_log u
+        if ready_x: ready_to_search n clauses x
+       and first: run (Suc Zero) ?explain t = Exhausted x
+       and answer: run k ?explain x = Refuted u for x
+    proof -
+      have started: round_checked n clauses x
+        using ready_x
+        by (simp add: round_checked.def)
+      have next_entry: P x
+        using advance here first
+        by iprover
+      show ?thesis
+        by (rule Suc.IH[OF started next_entry answer])
+    qed
+    show ?thesis
+    proof (cases (0 <? c))
+      case True
+      have positive: 0 < c
+        using True
+        by simp
+      have conflict: conflicting (values t1) (arena t1) c
+        by (rule propagate_conflict[OF valid propagated positive])
+      have step: (case resolve ?explain t1 c of Next x ⇒ run k ?explain x | Done o ⇒ o) = Refuted u
+        using result consistent propagated True
+        by simp
+      show ?thesis
+        using step resolution_ready[OF ready_1 conflict] later consistent propagated True
+        by (cases (resolve ?explain t1 c)) auto
+    next
+      case False
+      let ?t2 = derive_units ?explain t1
+      have ready_2: ready_to_search n clauses ?t2
+        by (rule units_ready[OF ready_1])
+      have checked_2: inprocess_due ?t2 = True ⇒ round_checked n clauses (inprocess_round ?t2)
+      proof -
+        have no_conflict: propagate t 0 = (t1, 0)
+          using propagated False
+          by (cases c; simp)
+        show ?thesis
+          using rounds here no_conflict ready_2
+          by (iprover only: this)
+      qed
+      obtain t3 busy where maintained: maintain ?t2 = (t3, busy)
+        by (cases (maintain ?t2)) auto
+      have maintained_3: ready_to_search n clauses t3 ∨ busy = True ∧ round_checked n clauses t3
+        by (rule maintenance_ready[OF ready_2 checked_2 maintained])
+      note quiet = False
+      show ?thesis
+      proof (cases busy)
+        case True
+        have start_3: round_checked n clauses t3
+          using maintained_3
+          by (auto simp: round_checked.def)
+        have answer_3: run k ?explain t3 = Refuted u
+          using result consistent propagated quiet maintained True
+          by (simp add: let_in.def)
+        have first: run (Suc Zero) ?explain t = Exhausted t3
+          using consistent propagated quiet maintained True
+          by (simp add: let_in.def)
+        have reached_3: P t3
+          using advance here first
+          by iprover
+        show ?thesis
+          by (rule Suc.IH[OF start_3 reached_3 answer_3])
+      next
+        case False
+        have ready_3: ready_to_search n clauses t3
+          using maintained_3 False
+          by auto
+        let ?room = Suc (level t3) < Array.length (control t3)
+        let ?step = next_assumption ?explain t3
+        have assumed: ready_to_search n clauses x
+            if step: ?step = Assumed x
+           and room: ?room for x
+          by (rule assumption_ready[OF ready_3 room step])
+        have held: x = t3 if step: ?step = AllHold x for x
+          using step
+          by (cases (Array.length (assumptions t3) ≤? level t3);
+            cases (value t3 (default 0 (Array.get (assumptions t3) (level t3))));
+            simp add: next_assumption.def)
+        obtain t5 decided where choosing: decide t3 = (t5, decided)
+          by (cases (decide t3)) auto
+        have picked: ready_to_search n clauses t5
+            if set: decided = True
+           and room: ?room
+          using choosing set decision_ready[OF ready_3 room]
+          by simp
+        note path = result consistent propagated quiet maintained False
+        show ?thesis
+        proof (cases ?step)
+          case (Assumed x)
+          then show ?thesis
+            using path assumed later
+            by (cases (Suc (level t3) <? Array.length (control t3))) (auto simp: let_in.def)
+        next
+          case (Contradicted x)
+          then show ?thesis
+            using path
+            by (simp add: let_in.def)
+        next
+          case (AllHold x)
+          then show ?thesis
+            using path held[OF AllHold] choosing picked later
+            by (cases decided; cases (Suc (level t3) <? Array.length (control t3));
+              auto simp: let_in.def)
+        qed
+      qed
+    qed
+  qed
+qed
+
+/// A refutation returned by the propositional loop has a checked log
+/// provided each scheduled inprocessing round preserves replay and
+/// justifies any contradiction it reports.
+theorem run_refuted:
+    fixes s : solver τ γ
+  assumes ready: round_checked n clauses s
+      and rounds: ∀t : solver τ γ. ready_to_search n clauses t ⇒ inprocess_due t = True ⇒
+        round_checked n clauses (inprocess_round t)
+      and refuted: run fuel (λt v. t) s = Refuted u
+    shows refuted_log n clauses u ∧ propositional_log u
+proof -
+  have every: ∀t w : solver τ γ. ⊤ ⇒ propagate t 0 = (w, 0) ⇒
+      ready_to_search n clauses (derive_units (λt v. t) w) ⇒
+      inprocess_due (derive_units (λt v. t) w) = True ⇒
+      round_checked n clauses (inprocess_round (derive_units (λt v. t) w))
+    using rounds
+    by iprover
+  have start: ⊤
+   and advance: ∀t x : solver τ γ. ⊤ ⇒ run (Suc Zero) (λt v. t) t = Exhausted x ⇒ ⊤
+    by simp
+  show ?thesis
+    by (rule run_refuted_from[where P = (λt. ⊤), OF ready start advance every refuted])
+qed
+
+/// A refutation reached with a checked inprocessing schedule has a
+/// replayable proof log containing an empty clause.
+theorem search_refuted_log:
+  assumes formed: well_formed p
+      and rounds: ∀t : solver unit unit. ready_to_search (variable_count p) (clause_list p) t ⇒
+        inprocess_due t = True ⇒ round_checked (variable_count p) (clause_list p) (inprocess_round t)
+      and answer: search_outcome fuel p = Refuted u
+    shows refuted_log (variable_count p) (clause_list p) u ∧ propositional_log u
+proof -
+  let ?n = variable_count p
+  let ?clauses = clause_list p
+  have accepted: refuted_log ?n ?clauses u ∧ propositional_log u
+      if ready: theory_checked ?n ?clauses s
+     and plain: propositional_log s
+     and run: run fuel (λt v. t) s = Refuted u for s : solver unit unit
+  proof -
+    have start: round_checked ?n ?clauses s
+      using ready plain checked_search_state
+      by (auto simp: theory_checked.def round_checked.def ready_to_search.def)
+    show ?thesis
+      by (rule run_refuted[OF start rounds run])
+  qed
+  show ?thesis
+    using refuted_outcome_cases[OF formed answer] accepted
+    by blast
+qed
+
+/// The solver returns a certificate whenever the search refutes the
+/// input and each scheduled inprocessing pass preserves replay.
+theorem refutation_accepted:
+  assumes formed: well_formed p
+      and rounds: ∀t : solver unit unit. ready_to_search (variable_count p) (clause_list p) t ⇒
+        inprocess_due t = True ⇒ round_checked (variable_count p) (clause_list p) (inprocess_round t)
+      and answer: search_outcome fuel p = Refuted u
+    shows ∃ss. solve fuel p = Unsat ss
+using search_refuted_log[OF formed rounds answer] certified_refutation[OF answer]
+by blast
+
+/// A checked inprocessing schedule suffices for the default CDCL solver
+/// to return only LRAT refutations that the checker accepts.
+theorem search_accepted:
+  assumes formed: well_formed p
+      and rounds: ∀t : solver unit unit. ready_to_search (variable_count p) (clause_list p) t ⇒
+        inprocess_due t = True ⇒ round_checked (variable_count p) (clause_list p) (inprocess_round t)
+      and answer: search fuel p = Unsat ss
+    shows refutes (variable_count p) (clause_list p) ss = True
+proof -
+  obtain u where refuted: search_outcome fuel p = Refuted u
+    using answer
+    by (cases (search_outcome fuel p)) (auto simp: search_proposal)
+  have listed: refutation u (length (clause_list p)) = Just ss
+    using answer refuted
+    by (cases (refutation u (length (clause_list p)))) (auto simp: search_proposal)
+  show ?thesis
+    using search_refuted_log[OF formed rounds refuted] listed
+    by (auto intro: propositional_refutation)
+qed

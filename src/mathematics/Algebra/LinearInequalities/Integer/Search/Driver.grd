@@ -1,0 +1,615 @@
+/// Bounded search for certificates of integer linear inequalities.
+///
+/// [`integer_search`] checks a proposed assignment first, if supplied.
+/// If this fails or no assignment was supplied, it tries cancellation
+/// by addition, real shadows, unary grey cases, Pugh's multivariable
+/// cases and finally a combination of grey and dark shadows.
+/// [`numbered_search`] also tries unit and modular substitution before branching.
+/// The variable list determines the order of elimination and the order
+/// in which the search tries unary cases.
+///
+/// Each refutation must pass the [tree checker][`check_tree`]. Exhausting
+/// the search without finding a certificate gives [`GaveUp`].
+theory Algebra.LinearInequalities.Integer.Search.Driver where
+
+open import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Integer.Certificate
+open import Algebra.LinearInequalities.Integer.Normalization
+open import Algebra.LinearInequalities.Integer.Search.DarkBranch
+open import Algebra.LinearInequalities.Integer.Search.DarkShadow
+open import Algebra.LinearInequalities.Integer.Search.Elimination
+open import Algebra.LinearInequalities.Integer.Search.Equations
+open import Algebra.LinearInequalities.Integer.Search.GreyShadow
+open import Algebra.LinearInequalities.Integer.Search.Pugh
+open import Algebra.LinearInequalities.Integer.Search.PughTree
+open import Algebra.LinearInequalities.Integer.Search.RefutationTree
+open import Algebra.LinearInequalities.Integer.Search.Result
+open import Algebra.LinearInequalities.Integer.Search.Selection
+open import Algebra.LinearInequalities.Integer.Search.Shadow
+open import Algebra.LinearInequalities.Integer.Split
+open import Algebra.LinearInequalities.Integer.Trace
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate
+open import Algebra.Pointwise.Basic
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Division
+import Arithmetic.Integer.Equality
+open import Arithmetic.Integer.Floored
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Induction
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Numbers.GCD
+open import Order.Comparison
+open import Order.Linear
+
+context includes FormNotation where
+
+  /// Explicit resource bounds for deterministic integer search.
+  structure integer_search_limits = IntegerSearchLimits
+    /// Exact integer layers allowed for each unary grey request.
+    unary_fuel : ℕ,
+    /// Total cases allowed for one multivariable Pugh request.
+    pugh_cases : ℕ,
+    /// Source rows allowed when deriving a Pugh request.
+    pugh_constraints : ℕ,
+    /// Opposing upper rows allowed in a supported Pugh dark family.
+    dark_pair_fuel : ℕ,
+    /// Absolute proof-table size allowed after appending a dark family.
+    dark_table_rows : ℕ,
+    /// Pair constructions allowed at each initial real-shadow stage.
+    real_fuel : ℕ,
+    /// Pair constructions allowed at each grey-tree branch stage.
+    branch_elimination_fuel : ℕ
+
+  /// Try automatic unary grey selection for the remaining variables in their
+  /// supplied order, retaining only the first checked refutation tree.
+  fun first_grey_refutation : (eq κ, decidable_order κ) ⇒
+      ℕ → ℕ → list κ → list (constraint κ ℤ) → list κ →
+      Maybe.maybe (refutation_tree κ) where
+    first_grey_refutation maximum_fuel elimination_fuel all_variables rows [] =
+      Maybe.Nothing |
+    first_grey_refutation maximum_fuel elimination_fuel all_variables rows
+        (variable # variables) =
+      (case automatic_grey_search maximum_fuel elimination_fuel all_variables
+          rows variable Maybe.Nothing of
+         Refuted tree ⇒ Maybe.Just tree
+       | _ ⇒ first_grey_refutation maximum_fuel elimination_fuel
+           all_variables rows variables)
+
+  /// When every upper bound is negative, cancellation of the
+  /// variable terms suffices for a contradiction. Try the sum
+  /// with unit weights first. This gives a single certificate
+  /// step for a cycle of strict difference inequalities.
+  def initial_search : (eq κ, decidable_order κ) ⇒
+      ℕ → list κ → list (constraint κ ℤ) → search_result certificate κ where
+    initial_search fuel variables rows =
+      (if allb (λr. bound r <? 0) rows then
+         let refs = map (hypothesis_reference ∘ row_index) (indexed_rows_from 0 rows) in
+         case certify_refutation rows [combination_step refs 0] of
+           Refuted trace ⇒ Refuted trace
+         | _ ⇒ search fuel variables rows
+       else search fuel variables rows)
+
+  /// Try the three branching methods in turn. Only a refutation
+  /// terminates this search. Each method checks its own tree.
+  def branch_search : (eq κ, decidable_order κ) ⇒
+      integer_search_limits → list κ → list (constraint κ ℤ) →
+      Maybe.maybe (refutation_tree κ) where
+    branch_search limits variables rows =
+      (case first_grey_refutation
+          (unary_fuel limits) (branch_elimination_fuel limits)
+          variables rows variables of
+         Maybe.Just tree ⇒ Maybe.Just tree
+       | Maybe.Nothing ⇒
+           (case pugh_search
+               (pugh_cases limits) (pugh_constraints limits)
+               (branch_elimination_fuel limits)
+               variables rows Maybe.Nothing of
+              Refuted tree ⇒ Maybe.Just tree
+            | _ ⇒
+                (case pugh_dark_search
+                    (DarkBranchLimits
+                      (pugh_cases limits) (pugh_constraints limits)
+                      (dark_pair_fuel limits) (dark_table_rows limits)
+                      (branch_elimination_fuel limits))
+                    variables rows of
+                   Refuted tree ⇒ Maybe.Just tree
+                 | _ ⇒ Maybe.Nothing)))
+
+  /// The caller must supply a checked refutation if the first search
+  /// succeeded. Branch only if that search failed, then test any
+  /// remaining proposed model.
+  def continue_search : (eq κ, decidable_order κ) ⇒
+      integer_search_limits → list κ → list (constraint κ ℤ) →
+      Maybe.maybe (κ → ℤ) → search_result certificate κ →
+      search_result (refutation_tree κ) κ where
+    continue_search limits variables rows candidate first =
+      (case first of
+         Refuted trace ⇒ Refuted (Leaf trace)
+       | Satisfiable x ⇒ certify_valuation rows x
+       | GaveUp ⇒
+           (case branch_search limits variables rows of
+              Maybe.Just tree ⇒ Refuted tree
+            | Maybe.Nothing ⇒
+                (case candidate of
+                   Maybe.Nothing ⇒ GaveUp
+                 | Maybe.Just x ⇒ certify_valuation rows x)))
+
+  /// Run the bounded searches for an arbitrary ordered variable type.
+  def integer_search_core : (eq κ, decidable_order κ) ⇒
+      integer_search_limits → list κ → list (constraint κ ℤ) →
+      Maybe.maybe (κ → ℤ) → search_result (refutation_tree κ) κ where
+    integer_search_core limits variables rows candidate =
+      continue_search limits variables rows candidate
+        (initial_search (real_fuel limits) variables rows)
+
+  /// Numbered variables admit a fresh identifier for modular
+  /// substitution. If projection and substitution both fail, try
+  /// propagating bounds in both directions for a pair of variables.
+  /// Each projection uses the same bound on its number of pairs.
+  def numbered_projection :
+      ℕ → list ℕ → list (constraint ℕ ℤ) → search_result certificate ℕ where
+    numbered_projection fuel variables rows =
+      (case initial_search fuel variables rows of
+         GaveUp ⇒
+           (case equation_search fuel (linked_order variables rows) rows of
+              GaveUp ⇒ refined_search fuel variables rows
+            | result ⇒ result)
+       | answer ⇒ answer)
+
+  /// Search for a refutation over numbered variables, without a
+  /// proposed model. Try modular substitution before branching.
+  def numbered_search :
+      integer_search_limits → list ℕ → list (constraint ℕ ℤ) →
+      search_result (refutation_tree ℕ) ℕ where
+    numbered_search limits variables rows =
+      continue_search limits variables rows Maybe.Nothing
+        (numbered_projection (real_fuel limits) variables rows)
+
+  /// Accept a checked caller candidate before running any bounded search.
+  ///
+  /// A rejected candidate has no proof authority. The core then receives no
+  /// candidate, so it cannot repeat candidate work after exhausting its
+  /// refutation searches.
+  def integer_search : (eq κ, decidable_order κ) ⇒
+      integer_search_limits → list κ → list (constraint κ ℤ) →
+      Maybe.maybe (κ → ℤ) → search_result (refutation_tree κ) κ where
+    integer_search limits variables rows candidate =
+      (case candidate of
+         Maybe.Just proposed ⇒
+           (case certify_valuation rows proposed of
+              GaveUp ⇒ integer_search_core limits variables rows Maybe.Nothing
+            | accepted ⇒ accepted)
+       | Maybe.Nothing ⇒
+           integer_search_core limits variables rows Maybe.Nothing)
+
+end
+
+/// A tree selected by the grey traversal has already passed its structural
+/// checker before it is retained.
+lemma first_grey_refutation_checked:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result:
+      first_grey_refutation maximum_fuel elimination_fuel all_variables rows
+        variables = Maybe.Just tree
+    shows check_tree rows tree = True
+using result
+proof (induct variables)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons selected_variable remaining)
+  show ?case
+  proof (cases automatic_grey_search maximum_fuel elimination_fuel
+      all_variables rows selected_variable Maybe.Nothing)
+    case (Refuted proposed)
+    have tree = proposed
+      using Cons.prems Refuted
+      by simp
+    moreover have check_tree rows proposed = True
+      using Refuted
+      by (rule automatic_grey_search_refuted_checked)
+    ultimately show ?thesis
+      by simp
+  next
+    case (Satisfiable x)
+    then show ?thesis
+      using Cons.prems Cons.IH
+      by simp
+  next
+    case GaveUp
+    then show ?thesis
+      using Cons.prems Cons.IH
+      by simp
+  qed
+qed
+
+/// Either the sum or the elimination trace has passed the same
+/// checker on the normalised input rows.
+lemma initial_search_checked:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes found: initial_search fuel variables rows = Refuted trace
+    shows check_tree rows (Leaf trace) = True
+proof -
+  let ?refs = map (hypothesis_reference ∘ row_index) (indexed_rows_from 0 rows)
+  have source: certify_refutation rows [combination_step ?refs 0] = Refuted trace ∨
+      search fuel variables rows = Refuted trace
+    using found
+    by (cases certify_refutation rows [combination_step ?refs 0]) (auto simp: initial_search.def)
+  show ?thesis
+    using source
+    by (simp only: check_tree.simps; iprover only: this certify_refutation_checked search_refuted_checked)
+qed
+
+/// Only a checked unary, multivariable or dark tree can be returned.
+lemma branch_search_checked:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result: branch_search limits variables rows = Maybe.Just tree
+    shows check_tree rows tree = True
+proof -
+  let ?grey = first_grey_refutation (unary_fuel limits) (branch_elimination_fuel limits)
+      variables rows variables
+  let ?pugh = pugh_search (pugh_cases limits) (pugh_constraints limits)
+      (branch_elimination_fuel limits) variables rows Maybe.Nothing
+  let ?dark = pugh_dark_search
+      (DarkBranchLimits (pugh_cases limits) (pugh_constraints limits)
+        (dark_pair_fuel limits) (dark_table_rows limits) (branch_elimination_fuel limits))
+      variables rows
+  have source: ?grey = Maybe.Just tree ∨ ?pugh = Refuted tree ∨ ?dark = Refuted tree
+  proof (cases ?grey)
+    case (Just proposed)
+    then show ?thesis
+      using result
+      by (simp add: branch_search.def)
+  next
+    case Nothing
+    then show ?thesis
+      using result
+      by (cases ?pugh; cases ?dark; auto simp: branch_search.def)
+  qed
+  show ?thesis
+    using source
+    by (iprover only: this first_grey_refutation_checked
+        pugh_search_refuted_checked pugh_dark_search_refuted_checked)
+qed
+
+/// A checked initial refutation or a checked branch supplies every
+/// tree returned by the continuation.
+lemma continue_search_checked:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result: continue_search limits variables rows candidate first = Refuted tree
+      and checked: ∀trace. first = Refuted trace ⇒ check_tree rows (Leaf trace) = True
+    shows check_tree rows tree = True
+proof (cases first)
+  case (Refuted trace)
+  then show ?thesis
+    using checked result
+    by (auto simp: continue_search.def)
+next
+  case (Satisfiable x)
+  then show ?thesis
+    using result
+    by (auto simp: continue_search.def certify_valuation.def)
+next
+  case GaveUp
+  have branch_search limits variables rows = Maybe.Just tree
+    using result GaveUp
+    by (cases branch_search limits variables rows; cases candidate;
+        auto simp: continue_search.def certify_valuation.def)
+  then show ?thesis
+    by (rule branch_search_checked)
+qed
+
+/// Every straight-line search checks its certificate against
+/// the original rows.
+lemma numbered_projection_checked:
+  assumes found: numbered_projection fuel variables rows = Refuted trace
+    shows check_tree rows (Leaf trace) = True
+proof -
+  have source: initial_search fuel variables rows = Refuted trace ∨
+      equation_search fuel (linked_order variables rows) rows = Refuted trace ∨
+      refined_search fuel variables rows = Refuted trace
+    using found
+    by (cases initial_search fuel variables rows;
+        cases equation_search fuel (linked_order variables rows) rows;
+        auto simp: numbered_projection.def)
+  have ?thesis if initial: initial_search fuel variables rows = Refuted trace
+    by (rule initial_search_checked[OF initial])
+  moreover have ?thesis if later:
+      equation_search fuel (linked_order variables rows) rows = Refuted trace ∨
+      refined_search fuel variables rows = Refuted trace
+    using later
+    by (simp only: check_tree.simps; iprover only: this equation_search_checked refined_search_checked)
+  ultimately show ?thesis
+    using source
+    by auto
+qed
+
+/// Every driver refutation has passed the complete tree checker.
+lemma integer_search_core_refuted_checked:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result:
+      integer_search_core limits variables rows candidate = Refuted tree
+    shows check_tree rows tree = True
+using result
+by (simp only: integer_search_core.def; rule continue_search_checked;
+    iprover only: this initial_search_checked)
+
+/// The numbered driver returns a tree checked against the original
+/// input, even when projection introduced a fresh variable.
+lemma numbered_search_refuted_checked:
+  assumes result: numbered_search limits variables rows = Refuted tree
+    shows check_tree rows tree = True
+using result
+by (simp only: numbered_search.def; rule continue_search_checked;
+    iprover only: this numbered_projection_checked)
+
+/// A refutation from the numbered driver excludes every model.
+theorem numbered_search_refuted_sound:
+  assumes result: numbered_search limits variables rows = Refuted tree
+    shows ¬ ∃x. ∀c. c ∈ rows ⇒ holds c x
+by (rule check_tree_sound[OF numbered_search_refuted_checked[OF result]])
+
+/// Every public driver refutation comes from the checked search core.
+lemma integer_search_refuted_checked:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result:
+      integer_search limits variables rows candidate = Refuted tree
+    shows check_tree rows tree = True
+proof -
+  have core:
+      integer_search_core limits variables rows Maybe.Nothing =
+        Refuted tree
+    using result
+    by (cases candidate)
+      (auto simp: integer_search.def certify_valuation.def)
+  show ?thesis
+    using core
+    by (rule integer_search_core_refuted_checked)
+qed
+
+/// Every driver refutation excludes a valuation of the source rows.
+theorem integer_search_refuted_sound:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result:
+      integer_search limits variables rows candidate = Refuted tree
+    shows ¬ ∃x. ∀c. c ∈ rows ⇒ holds c x
+proof -
+  have accepted: check_tree rows tree = True
+    using result
+    by (rule integer_search_refuted_checked)
+  show ?thesis
+    using accepted
+    by (rule check_tree_sound)
+qed
+
+/// A returned assignment must pass the source-row checker, whether
+/// it came from the initial search or from the supplied candidate.
+lemma continue_search_satisfiable_sound:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result: continue_search limits variables rows candidate first = Satisfiable x
+    shows ∀c. c ∈ rows ⇒ holds c x
+proof -
+  let ?model = (Satisfiable : integer_valuation κ → search_result (refutation_tree κ) κ) x
+  have source: ∃proposed. certify_valuation rows proposed = ?model
+  proof (cases first)
+    case (Refuted trace)
+    then show ?thesis
+      using result
+      by (simp add: continue_search.def)
+  next
+    case (Satisfiable proposed)
+    then show ?thesis
+      using result
+      by (witness proposed; simp add: continue_search.def)
+  next
+    case GaveUp
+    then show ?thesis
+      using result
+      by (cases branch_search limits variables rows; cases candidate; auto simp: continue_search.def)
+  qed
+  show ?thesis
+    using source
+    by (iprover only: this certify_valuation_sound)
+qed
+
+/// Every driver model passes the source-row valuation checker.
+theorem integer_search_core_satisfiable_sound:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result:
+      integer_search_core limits variables rows candidate = Satisfiable x
+    shows ∀c. c ∈ rows ⇒ holds c x
+using result
+by (simp only: integer_search_core.def; rule continue_search_satisfiable_sound)
+
+/// The numbered driver checks assignments on all the source rows.
+theorem numbered_search_satisfiable_sound:
+  assumes result: numbered_search limits variables rows = Satisfiable x
+    shows ∀c. c ∈ rows ⇒ holds c x
+using result
+by (simp only: numbered_search.def; rule continue_search_satisfiable_sound)
+
+/// Every public driver model is checked against the source rows.
+theorem integer_search_satisfiable_sound:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes result:
+      integer_search limits variables rows candidate = Satisfiable x
+    shows ∀c. c ∈ rows ⇒ holds c x
+proof (cases candidate)
+  case Nothing
+  have core:
+      integer_search_core limits variables rows Maybe.Nothing =
+        Satisfiable x
+    using result Nothing
+    by (simp add: integer_search.def)
+  show ?thesis
+    using core
+    by (rule integer_search_core_satisfiable_sound)
+next
+  case (Just proposed)
+  show ?thesis
+  proof (cases allb (λc. holds_test c proposed) (normalise_constraints rows))
+    case True
+    have certified: certify_valuation rows proposed = Satisfiable x
+      using result Just True
+      by (auto simp: integer_search.def certify_valuation.def)
+    show ?thesis
+      using certified
+      by (rule certify_valuation_sound)
+  next
+    case False
+    have core:
+        integer_search_core limits variables rows Maybe.Nothing =
+          Satisfiable x
+      using result Just False
+      by (simp add: integer_search.def certify_valuation.def)
+    show ?thesis
+      using core
+      by (rule integer_search_core_satisfiable_sound)
+  qed
+qed
+
+context includes FormNotation where
+
+  /// Three upper bounds add to $0 ≤ -3$. No pair needs
+  /// to be eliminated and each row is used exactly once.
+  example cyclic_difference:
+    shows initial_search 0 [0; 1; 2]
+        [Constraint [((0 : ℕ), 1); (1, -1)] False (-1);
+         Constraint [(1, 1); (2, -1)] False (-1);
+         Constraint [(0, -1); (2, 1)] False (-1)] =
+      Refuted [combination_step [hypothesis_reference 0; hypothesis_reference 1; hypothesis_reference 2] 0]
+  by compute
+
+  /// Ordinary projection loses the divisibility obstruction in
+  /// $3x + 5y = 1$, $y = 0$. Modular substitution recovers it
+  /// without spending any branching fuel.
+  example modular_gap_without_branching:
+    shows
+      (case numbered_search (IntegerSearchLimits 0 0 0 0 0 4 0) [0; 1]
+          [Constraint [(0, 3); (1, 5)] False 1;
+           Constraint [(1, 1)] False 0;
+           Constraint [(0, -3); (1, -5)] False (-1);
+           Constraint [(1, -1)] False 0] of
+         Refuted (Leaf trace) ⇒ True
+       | _ ⇒ False) = True
+  by compute
+
+  /// In $3x + 5y = 1$ and $3z + 5w = 0$, the link $y = 2w$ forces
+  /// $3(x - 2z) = 1$. Projecting $x$ and $z$ before both linked variables
+  /// can lose the obstruction modulo three.
+  example linked_gap:
+    shows
+      (case numbered_search (IntegerSearchLimits 0 0 0 0 0 8 0) [0; 1; 2; 3]
+          [Constraint [(2, 1); (3, -2)] False 0;
+           Constraint [(0, 3); (2, 5)] False 1;
+           Constraint [(0, -3); (2, -5)] False (-1);
+           Constraint [(1, 3); (3, 5)] False 0;
+           Constraint [(1, -3); (3, -5)] False 0;
+           Constraint [(2, -1); (3, 2)] False 0] of
+         Refuted (Leaf trace) ⇒ True
+       | _ ⇒ False) = True
+  by compute
+
+  /// Substituting $y = t$ and $t = w$ before modular reduction
+  /// recovers the common term of the two remaining equations.
+  /// Their difference forces $3(x-z) = 1$.
+  example chained_gap:
+    shows
+      (case numbered_search (IntegerSearchLimits 0 0 0 0 0 8 0) [0; 1; 2; 3; 4]
+          [Constraint [(0, 3); (2, 5)] False 1;
+           Constraint [(0, -3); (2, -5)] False (-1);
+           Constraint [(1, 3); (3, 5)] False 0;
+           Constraint [(1, -3); (3, -5)] False 0;
+           Constraint [(2, 1); (4, -1)] False 0;
+           Constraint [(2, -1); (4, 1)] False 0;
+           Constraint [(3, 1); (4, -1)] False 0;
+           Constraint [(3, -1); (4, 1)] False 0] of
+         Refuted (Leaf trace) ⇒ True
+       | _ ⇒ False) = True
+  by compute
+
+  /// The driver discovers the integer-only gap without a separately chosen
+  /// branching variable: the sole variable comes from the enumerated list.
+  example automatic_gap_without_chosen_variable:
+    shows
+      (case integer_search (IntegerSearchLimits 0 1 2 0 0 2 2) [0]
+          [Constraint [((0 : ℕ), 2)] False 1;
+           Constraint [((0 : ℕ), -2)] False (-1)]
+          Maybe.Nothing of
+         Refuted tree ⇒ True
+       | Satisfiable valuation ⇒ False
+       | GaveUp ⇒ False) = True
+  by compute
+
+  /// A three-point feasible interval exceeds a one-layer grey cap. Real
+  /// shadow finds no contradiction and no model is proposed, so the bounded
+  /// driver gives up rather than choosing an unbounded split.
+  example over_cap_returns_gave_up:
+    shows
+      (case integer_search (IntegerSearchLimits 1 1 2 0 0 2 2) [0]
+          [Constraint [((0 : ℕ), -1)] False 0;
+           Constraint [((0 : ℕ), 1)] False 2]
+          Maybe.Nothing of
+         Refuted tree ⇒ False
+       | Satisfiable valuation ⇒ False
+       | GaveUp ⇒ True) = True
+  by compute
+
+  /// With zero pair fuel at the initial real-shadow stage, the driver reaches
+  /// Pugh selection after unary search gives up. It derives `2x + y` from the
+  /// integer-only system `2x + y = 1`, `y = 0`; no caller chooses the split
+  /// expression or branching variable. Branch search has its own explicit
+  /// pair fuel.
+  example multivariable_gap_through_driver:
+    shows
+      (case integer_search (IntegerSearchLimits 0 1 4 0 0 0 8) [1; 0]
+          [Constraint [((0 : ℕ), 2); (1, 1)] False 1;
+           Constraint [((0 : ℕ), -2); (1, -1)] False (-1);
+           Constraint [((1 : ℕ), 1)] False 0;
+           Constraint [((1 : ℕ), -1)] False 0]
+          Maybe.Nothing of
+         Refuted tree ⇒ True
+       | Satisfiable valuation ⇒ False
+       | GaveUp ⇒ False) = True
+  by compute
+
+  /// Ordinary Pugh elimination needs four pairs on the complementary branch
+  /// after its three-pair finite side. The generated combined path stays within
+  /// the same elimination bound by constructing the two-row dark family, then
+  /// checks the complete multivariable tree.
+  example multivariable_dark_tree_through_driver:
+    shows
+      (case integer_search (IntegerSearchLimits 0 1 3 2 6 0 3) [0]
+          [Constraint [((0 : ℕ), -2); (1, -1)] False 0;
+           Constraint [((0 : ℕ), 2); (1, 1)] False 1;
+           Constraint [((0 : ℕ), 2); (1, 1)] False (-1)]
+          Maybe.Nothing of
+         Refuted tree ⇒ True
+       | Satisfiable valuation ⇒ False
+       | GaveUp ⇒ False) = True
+  by compute
+
+end

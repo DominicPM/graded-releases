@@ -1,0 +1,400 @@
+/// An eight-bit gate ALU model and checked control-path contracts.
+///
+/// Three opcode pins select ADD, SUB, AND, OR, XOR, NOT, LSL1 and LSR1.
+/// The word-level specification uses modular arithmetic and logical word
+/// operations; the separate netlist uses prefix carry cells, an AND/NOT
+/// decoder and enabled OR buses, with result and Z/N/C/V status outputs.
+/// Decoder, output-bus and modular-addition contracts are checked below.
+/// The complete result and all four status flags are refined by the final
+/// theorem. This combinational model makes no timing, pipeline or power claim.
+theory Logic.Propositional.Circuit.ALU where
+
+open import Data.Boolean.Basic
+import Data.Word.Bitwise
+import Data.Word.Order
+import Data.Word.Ring
+import Data.Word.Shift
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.BitVector.Compilation.Counterexamples
+import Logic.SMT.BitVector.Theory.Reflection
+open import Sets.Finite.Dimension
+
+section Prefix arithmetic
+
+/// The propagation and generation buses after all eight prefix positions.
+structure prefix_signals = PrefixSignals
+  /// The independent XOR propagation signal at each input position.
+  propagation : word 8,
+  /// The generate bus produced by the three prefix levels.
+  generation : word 8
+
+/// A three-level parallel-prefix network. Adjacent groups of one, two and
+/// four positions are combined by AND/OR cells and fixed wire shifts.
+def prefix_scan : word 8 → word 8 → prefix_signals where
+  prefix_scan x y =
+    (let p0 = x XOR y in
+     let g0 = x AND y in
+     let g1 = g0 OR (p0 AND (g0 << 1)) in
+     let p1 = p0 AND (p0 << 1) in
+     let g2 = g1 OR (p1 AND (g1 << 2)) in
+     let p2 = p1 AND (p1 << 2) in
+     let g4 = g2 OR (p2 AND (g2 << 4)) in
+     PrefixSignals p0 g4)
+
+/// XOR the data-propagation wires with the preceding-position carry wires.
+def prefix_sum : word 8 → word 8 → word 8 where
+  prefix_sum x y =
+    (let wires = prefix_scan x y in
+     propagation wires XOR (generation wires << 1))
+
+/// The three-level prefix network computes modular addition for every pair
+/// of input bytes. SMT checks the ordinary word equation through the
+/// extracted SAT solver and kernel reconstruction of its certificate.
+lemma prefix_sum_correct:
+  fixes x y : word 8
+  shows prefix_sum x y = x + y
+by (simp only: prefix_sum.def prefix_scan.def prefix_signals.simps let_in.def;
+  sat (work 10000000))
+
+/// The carry leaving the most significant position, represented at bit seven.
+def prefix_carry : prefix_signals → word 8 where
+  prefix_carry wires = generation wires AND 128
+
+/// The prefix carry wire agrees with the independent unsigned-carry
+/// expression using the scalar modular sum. All input bytes remain arbitrary.
+lemma prefix_carry_correct:
+  fixes x y : word 8
+  shows prefix_carry (prefix_scan x y) =
+    ((x AND y) OR ((x OR y) AND NOT (x + y))) AND 128
+by (simp only: prefix_carry.def prefix_scan.def prefix_signals.simps let_in.def;
+  sat (work 10000000))
+
+/// XOR the carry into bit seven with the carry leaving it. Both signals
+/// come from the prefix network, rather than a scalar arithmetic operation.
+def prefix_overflow : prefix_signals → word 8 where
+  prefix_overflow wires = (generation wires XOR (generation wires << 1)) AND 128
+
+/// The prefix carry taps agree with signed-overflow detection from the
+/// operand signs and the scalar modular result.
+lemma prefix_overflow_correct:
+  fixes x y : word 8
+  shows prefix_overflow (prefix_scan x y) =
+    NOT (x XOR y) AND (x XOR (x + y)) AND 128
+by (simp only: prefix_overflow.def prefix_scan.def prefix_signals.simps let_in.def;
+  sat (work 10000000))
+
+/// Complementing the first prefix-adder input and the sum implements
+/// ordinary modular subtraction; this reuses the checked addition contract.
+lemma prefix_subtract_correct:
+  fixes x y : word 8
+  shows NOT (prefix_sum (NOT x) y) = x - y
+by (simp only: prefix_sum_correct; sat (work 10000000))
+
+/// The carry of the complementary-input addition is exactly unsigned borrow
+/// for the independently specified modular subtraction.
+lemma prefix_subtract_carry_correct:
+  fixes x y : word 8
+  shows prefix_carry (prefix_scan (NOT x) y) =
+    ((NOT x AND y) OR ((NOT x OR y) AND (x - y))) AND 128
+proof -
+  have correction: NOT (NOT x + y) = x - y
+    by (sat (work 10000000))
+  show ?thesis
+    using prefix_carry_correct[of (NOT x) y]
+    by (simp only: correction)
+qed
+
+/// Complementary-input overflow agrees with the independent sign-bit
+/// criterion for subtraction. The remaining bit identity is proved by SMT.
+lemma prefix_subtract_overflow_correct:
+  fixes x y : word 8
+  shows prefix_overflow (prefix_scan (NOT x) y) =
+    (x XOR y) AND (x XOR (x - y)) AND 128
+proof -
+  have correction: NOT x + y = NOT (x - y)
+    by (sat (work 10000000))
+  have complement: NOT (NOT x XOR y) AND (NOT x XOR NOT value) AND 128 =
+      (x XOR y) AND (x XOR value) AND 128 for value : word 8
+    by sat
+  show ?thesis
+    using prefix_overflow_correct[of (NOT x) y]
+    by (simp only: correction complement)
+qed
+
+section Opcode decoding and output bus
+
+/// One-hot control lines for the eight ALU operations.
+structure selection = Selects
+  /// Select addition.
+  add_line : bool,
+  /// Select subtraction.
+  subtract_line : bool,
+  /// Select conjunction.
+  and_line : bool,
+  /// Select disjunction.
+  or_line : bool,
+  /// Select exclusive disjunction.
+  xor_line : bool,
+  /// Select complement of the first operand.
+  not_line : bool,
+  /// Select a one-position logical shift left.
+  left_line : bool,
+  /// Select a one-position logical shift right.
+  right_line : bool
+
+/// The three opcode pins feed an ordinary AND/NOT decoder. The pins are
+/// ordered most significant first; codes 000 through 111 select the fields
+/// in their displayed order.
+def decode : bool → bool → bool → selection where
+  decode high middle low =
+    Selects
+      (notb high && notb middle && notb low)
+      (notb high && notb middle && low)
+      (notb high && middle && notb low)
+      (notb high && middle && low)
+      (high && notb middle && notb low)
+      (high && notb middle && low)
+      (high && middle && notb low)
+      (high && middle && low)
+
+/// Gate every data line of one byte by an enable pin. This is eight
+/// parallel two-input AND gates, with an all-zero or all-one control mask.
+def enabled_byte : bool → word 8 → word 8 where
+  enabled_byte pin value = value AND (if pin then NOT 0 else 0)
+
+/// The ALU output bus is an OR tree over eight independently enabled
+/// datapath outputs. No opcode case dispatch occurs in this netlist.
+def bus : selection → word 8 → word 8 → word 8 → word 8 →
+    word 8 → word 8 → word 8 → word 8 → word 8 where
+  bus pins addition subtraction conjunction disjunction exclusive complement left right =
+    enabled_byte (add_line pins) addition OR
+    enabled_byte (subtract_line pins) subtraction OR
+    enabled_byte (and_line pins) conjunction OR
+    enabled_byte (or_line pins) disjunction OR
+    enabled_byte (xor_line pins) exclusive OR
+    enabled_byte (not_line pins) complement OR
+    enabled_byte (left_line pins) left OR
+    enabled_byte (right_line pins) right
+
+/// The enabled OR bus selects exactly the input named by all three
+/// arbitrary opcode pins. All eight data inputs remain arbitrary bytes.
+lemma bus_selects_word:
+  fixes high middle low : bool
+    and addition subtraction conjunction disjunction exclusive complement left right : word 8
+  shows bus (decode high middle low)
+      addition subtraction conjunction disjunction exclusive complement left right =
+    (if high then
+       (if middle then (if low then right else left)
+        else (if low then complement else exclusive))
+     else
+       (if middle then (if low then disjunction else conjunction)
+        else (if low then subtraction else addition)))
+by (cases high; cases middle; cases low;
+    simp only: decode.def bus.def enabled_byte.def selection.simps
+      negate_true negate_false true_conjunction false_conjunction bool.case.simps;
+    sat)
+
+/// The ordinary word-level specification. Arithmetic is addition and
+/// subtraction in the byte ring, rather than a second carry recurrence.
+def word_specification : bool → bool → bool → word 8 → word 8 → word 8 where
+  word_specification high middle low x y =
+    (if high then
+       (if middle then (if low then x >> 1 else x << 1)
+        else (if low then NOT x else x XOR y))
+     else
+       (if middle then (if low then x OR y else x AND y)
+        else (if low then x - y else x + y)))
+
+/// Exactly one output line is active. Coverage excludes a floating output
+/// bus, and mutual exclusion excludes competing arithmetic or logical drivers.
+def one_hot : selection → prop where
+  one_hot pins =
+    ((
+      lift (add_line pins) ∨
+      lift (subtract_line pins) ∨
+      lift (and_line pins) ∨
+      lift (or_line pins) ∨
+      lift (xor_line pins) ∨
+      lift (not_line pins) ∨
+      lift (left_line pins) ∨
+      lift (right_line pins)) ∧
+     ¬(lift (add_line pins) ∧
+       (lift (subtract_line pins) ∨ lift (and_line pins) ∨ lift (or_line pins) ∨
+        lift (xor_line pins) ∨ lift (not_line pins) ∨ lift (left_line pins) ∨
+        lift (right_line pins))) ∧
+     ¬(lift (subtract_line pins) ∧
+       (lift (and_line pins) ∨ lift (or_line pins) ∨ lift (xor_line pins) ∨
+        lift (not_line pins) ∨ lift (left_line pins) ∨ lift (right_line pins))) ∧
+     ¬(lift (and_line pins) ∧
+       (lift (or_line pins) ∨ lift (xor_line pins) ∨ lift (not_line pins) ∨
+        lift (left_line pins) ∨ lift (right_line pins))) ∧
+     ¬(lift (or_line pins) ∧
+       (lift (xor_line pins) ∨ lift (not_line pins) ∨ lift (left_line pins) ∨
+        lift (right_line pins))) ∧
+     ¬(lift (xor_line pins) ∧
+       (lift (not_line pins) ∨ lift (left_line pins) ∨ lift (right_line pins))) ∧
+     ¬(lift (not_line pins) ∧
+       (lift (left_line pins) ∨ lift (right_line pins))) ∧
+     ¬(lift (left_line pins) ∧
+       (lift (right_line pins))))
+
+/// Exactly one decoded driver is active for every three-bit opcode.
+/// The contract includes both coverage and pairwise exclusion of all eight
+/// arithmetic, logical and shift operation lines.
+lemma decoder_correct:
+  fixes high middle low : bool
+  shows one_hot (decode high middle low)
+by (simp only: decode.def one_hot.def selection.simps
+    lift_conjunction lift_disjunction lift_negate; sat)
+
+section Word-level specification and physical result
+
+/// Read a flag wire represented by an isolated set bit or zero.
+def flag_set : word 8 → bool where
+  flag_set signal = notb (signal == 0)
+
+/// An explicit eight-input OR reduction, followed by inversion of its
+/// isolated low bit. The byte-level equality comparator remains solely in
+/// the specification; this implementation is a three-level zero-detector tree.
+def zero_detector : word 8 → bool where
+  zero_detector value =
+    (let half = value OR (value >> 4) in
+     let pair = half OR (half >> 2) in
+     let reduced = pair OR (pair >> 1) in
+     notb (flag_set (reduced AND 1)))
+
+/// The ALU result byte and its four status pins. Carry means unsigned carry
+/// for addition and borrow for subtraction. Logical operations clear carry
+/// and overflow; shifts report their outgoing bit and clear overflow.
+structure result = Result
+  /// The selected eight-bit result, with ordinary modular wrap.
+  result_byte : word 8,
+  /// Whether every result bit is zero.
+  zero_flag : bool,
+  /// The result's sign bit, independent of overflow.
+  negative_flag : bool,
+  /// Carry, borrow or the outgoing shift bit as documented for the opcode.
+  carry_flag : bool,
+  /// Signed arithmetic overflow, cleared for logical and shift operations.
+  overflow_flag : bool
+
+/// The independent word-level carry and borrow specifications. These
+/// formulae use the arithmetic result and operand bits, rather than a
+/// recurrence or the implementation's internal generate signals.
+def carry_specification : bool → bool → bool → word 8 → word 8 → word 8 where
+  carry_specification high middle low x y =
+    (if high then
+       (if middle then (if low then (x << 7) AND 128 else x AND 128) else 0)
+     else
+       (if middle then 0
+        else (if low then
+          ((NOT x AND y) OR ((NOT x OR y) AND (x - y))) AND 128
+        else
+          ((x AND y) OR ((x OR y) AND NOT (x + y))) AND 128)))
+
+/// Signed overflow specified by the input and arithmetic-result sign bits.
+def overflow_specification : bool → bool → bool → word 8 → word 8 → word 8 where
+  overflow_specification high middle low x y =
+    (if high then 0
+     else (if middle then 0
+       else (if low then (x XOR y) AND (x XOR (x - y)) AND 128
+         else NOT (x XOR y) AND (x XOR (x + y)) AND 128)))
+
+/// Complete word-level ALU behaviour for all eight opcodes and both
+/// arbitrary operands. The specification contains scalar word arithmetic
+/// and logical operations and does not refer to the prefix network.
+def behaviour : bool → bool → bool → word 8 → word 8 → result where
+  behaviour high middle low x y =
+    (let value = word_specification high middle low x y in
+     Result value (value == 0) (flag_set (value AND 128))
+       (flag_set (carry_specification high middle low x y))
+       (flag_set (overflow_specification high middle low x y)))
+
+/// The physical datapaths, decode lines, enabled output bus and flag bus.
+/// Addition and subtraction have separate prefix networks. Subtraction
+/// complements its first adder input and sum; neither datapath uses scalar
+/// subtraction. Carry and overflow are tapped from the prefix wires. The
+/// explicit zero-detector tree and sign tap observe the selected output bus.
+def netlist : bool → bool → bool → word 8 → word 8 → result where
+  netlist high middle low x y =
+    (let pins = decode high middle low in
+     let add_wires = prefix_scan x y in
+     let subtract_wires = prefix_scan (NOT x) y in
+     let added = propagation add_wires XOR (generation add_wires << 1) in
+     let subtracted = NOT (propagation subtract_wires XOR (generation subtract_wires << 1)) in
+     let value = bus pins added subtracted
+       (x AND y) (x OR y) (x XOR y) (NOT x) (x << 1) (x >> 1) in
+     let carry = bus pins (prefix_carry add_wires) (prefix_carry subtract_wires)
+       0 0 0 0 (x AND 128) ((x << 7) AND 128) in
+     let overflow = bus pins (prefix_overflow add_wires) (prefix_overflow subtract_wires)
+       0 0 0 0 0 0 in
+     Result value (zero_detector value) (flag_set (value AND 128))
+       (flag_set carry) (flag_set overflow))
+
+/// The reduction tree reports equality to zero for every input byte.
+lemma zero_detector_correct:
+  fixes value : word 8
+  shows zero_detector value = (value == 0)
+by (simp only: zero_detector.def flag_set.def let_in.def negate_negate;
+    sat (work 10000000))
+
+/// The enabled result bus implements the word-level operation selected by
+/// all three opcode pins.
+lemma result_bus_correct:
+  fixes high middle low : bool
+    and x y : word 8
+  shows bus (decode high middle low)
+      (prefix_sum x y) (NOT (prefix_sum (NOT x) y))
+      (x AND y) (x OR y) (x XOR y) (NOT x) (x << 1) (x >> 1) =
+    word_specification high middle low x y
+by (simp only: prefix_subtract_correct;
+    simp only: prefix_sum_correct bus_selects_word word_specification.def)
+
+/// The enabled carry bus implements carry, borrow and outgoing shift-bit
+/// selection for all opcodes.
+lemma carry_bus_correct:
+  fixes high middle low : bool
+    and x y : word 8
+  shows bus (decode high middle low)
+      (prefix_carry (prefix_scan x y))
+      (prefix_carry (prefix_scan (NOT x) y))
+      0 0 0 0 (x AND 128) ((x << 7) AND 128) =
+    carry_specification high middle low x y
+by (simp only: bus_selects_word carry_specification.def prefix_carry_correct
+    prefix_subtract_carry_correct if_same)
+
+/// The enabled overflow bus agrees with the arithmetic sign-bit
+/// specification and is clear for logical and shift operations.
+lemma overflow_bus_correct:
+  fixes high middle low : bool
+    and x y : word 8
+  shows bus (decode high middle low)
+      (prefix_overflow (prefix_scan x y))
+      (prefix_overflow (prefix_scan (NOT x) y))
+      0 0 0 0 0 0 =
+    overflow_specification high middle low x y
+by (simp only: bus_selects_word overflow_specification.def prefix_overflow_correct
+    prefix_subtract_overflow_correct if_same)
+
+/// The gate-level ALU netlist implements the complete word-level behaviour
+/// for every opcode and pair of input bytes, including all four status flags.
+theorem netlist_correct:
+  fixes high middle low : bool
+    and x y : word 8
+  shows netlist high middle low x y = behaviour high middle low x y
+proof -
+  have added: propagation (prefix_scan x y) XOR (generation (prefix_scan x y) << 1) =
+      prefix_sum x y
+    by (simp only: prefix_sum.def let_in.def)
+  have subtracted:
+      NOT (propagation (prefix_scan (NOT x) y) XOR
+        (generation (prefix_scan (NOT x) y) << 1)) =
+      NOT (prefix_sum (NOT x) y)
+    by (simp only: prefix_sum.def let_in.def)
+  show ?thesis
+    by (simp only: netlist.def behaviour.def let_in.def added subtracted
+        result_bus_correct carry_bus_correct overflow_bus_correct
+        zero_detector_correct)
+qed

@@ -1,0 +1,596 @@
+/// The numeric operators of a dialect: `+`, `-`, `*`, `/`, `%` and the
+/// comparisons, over integers and exact decimals.
+///
+/// Each is a [strict function][`strict_function`] over an operation of
+/// [`theory@Language.SQL.Value.Numeric`]: a NULL operand gives NULL. Two
+/// integers give an integer, and integers are unbounded. A result involving
+/// a decimal is a decimal of the dialect's [`numeric_format`]: it is rounded
+/// to the format's scale in the format's rounding mode, and a result too
+/// large for the format's precision fails with [`numeric_overflow`]
+/// ([`fit_result`]). ISO SQL leaves the precision and scale of decimal
+/// results, and the rounding of quotients, to the implementation; here they
+/// are the format's parameters. A quotient involving a decimal is computed
+/// to the format's scale before it is fitted.
+///
+/// Division and remainder by zero fail with `DivisionByZero`: the operation
+/// on values returns `Nothing` exactly for a non-numeric operand or a zero
+/// divisor, and the typing excludes the first. `-` is both negation, of one
+/// operand, and subtraction, of two. The comparisons compare the decimals
+/// the operands denote.
+///
+/// [`numeric_operators`] gives these meanings by name; everything it gives
+/// is well typed and deterministic ([`numeric_operators_well_typed`]). A
+/// dialect overloading these operators tells numbers from other values by
+/// [`numeric_value`]: the values of the types they accept are numbers
+/// ([`binary_signature_numeric`], [`minus_signature_numeric`],
+/// [`comparison_signature_numeric`]). Everything holds at grade `I`.
+theory Language.SQL.Dialect.Numeric where
+
+open import Algebra.Field.Rounding
+open import Arithmetic.Integer.Basic
+open import Data.Boolean.Basic
+import Data.Char.Equality
+open import Data.Decimal.Basic
+open import Data.Decimal.Fixed
+open import Data.Decimal.Order
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.List.Relation
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Language.Outcome.Basic
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Dialect.Basic
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Numeric
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// Decimal results.
+section Formats
+
+/// The choices a dialect makes for decimal results.
+structure numeric_format = NumericFormat
+  /// The rounding mode of decimal results.
+  result_mode : rounding_mode,
+  /// The number of significant digits of a decimal result.
+  result_precision : ℕ,
+  /// The number of places of a decimal result, and of a quotient.
+  result_scale : ℕ
+
+/// The base type of the decimal results of a format.
+def decimal_result : numeric_format → base_type where
+  decimal_result format = DecimalType (result_precision format) (result_scale format)
+
+/// The failure of a decimal result too large for the format's precision.
+def numeric_overflow : failure where
+  numeric_overflow = Raised "numeric overflow"
+
+/// A numeric result in the format: an integer unchanged, and a decimal
+/// rounded to the format's scale, or `Nothing` when it is then too large
+/// for the format's precision.
+fun fit_result : numeric_format → value → maybe value where
+  fit_result format (DecimalValue d) =
+    Maybe.map DecimalValue (fit (result_mode format) (result_precision format) (result_scale format) d) |
+  fit_result format v = Just v
+
+/// A fitted decimal has the format's decimal type.
+lemma fit_result_decimal:
+  assumes fitted: fit_result format (DecimalValue d) = Just r
+    shows value_has_type (decimal_result format) r
+using fitted fit_just_iff
+by (auto simp: decimal_result.def)
+
+/// The outcome of a numeric operation: the failure `error` when it gives
+/// no value, and otherwise its value in the format, or an overflow.
+fun numeric_outcome : numeric_format → failure → maybe value → possible failure datum where
+  numeric_outcome format error Nothing = fail error |
+  numeric_outcome format error (Just v) = or_fail numeric_overflow (fit_result format v)
+
+/// A numeric outcome has exactly one outcome.
+lemma numeric_outcome_deterministic [simp]:
+  shows determinate (numeric_outcome format error result)
+by (cases result) auto
+
+/// Kinds of numeric operations.
+section Kinds
+
+/// A result `r` of two operands `v` and `w` matches their kinds when two
+/// integers give an integer, and a decimal operand gives a decimal.
+def kinds_match : value → value → value → prop where
+  kinds_match v w r =
+    ((∃a b n. v = IntegerValue a ∧ w = IntegerValue b ∧ r = IntegerValue n) ∨
+     (((∃d. v = DecimalValue d) ∨ (∃d. w = DecimalValue d)) ∧ (∃d. r = DecimalValue d)))
+
+/// An operation of two numeric values preserves kinds when each of its
+/// results matches the kinds of its operands.
+def kind_preserving : (value → value → maybe value) → prop where
+  kind_preserving operation = (∀v w r. operation v w = Just r ⇒ kinds_match v w r)
+
+/// Exact combination preserves kinds.
+lemma numeric_operation_kind_preserving:
+  fixes f : ℤ → ℤ → ℤ
+    and g : decimal → decimal → decimal
+  shows kind_preserving (numeric_operation f g)
+by (auto simp: kind_preserving.def; cases v; cases w; auto simp: kinds_match.def)
+
+/// Division preserves kinds.
+lemma numeric_divide_kind_preserving:
+  fixes mode : rounding_mode
+    and quotient_places : ℕ
+  shows kind_preserving (numeric_divide mode quotient_places)
+by (auto simp: kind_preserving.def; cases v; cases w; auto simp: kinds_match.def)
+
+/// The remainder preserves kinds.
+lemma numeric_remainder_kind_preserving:
+  shows kind_preserving numeric_remainder
+by (auto simp: kind_preserving.def; cases v; cases w; auto simp: kinds_match.def)
+
+/// Typing.
+section Signatures
+
+/// Whether the operand of a numeric operation is a decimal: `Just False`
+/// for an integer, `Just True` for a decimal, and `Nothing` for anything
+/// else.
+fun decimal_operand : list base_type → maybe bool where
+  decimal_operand [IntegerType] = Just False |
+  decimal_operand [DecimalType precision scale] = Just True |
+  decimal_operand bases = Nothing
+
+/// Whether either operand of a numeric operation is a decimal: `Just False`
+/// for two integers, `Just True` for two numbers of which one is a
+/// decimal, and `Nothing` for anything else.
+fun decimal_operands : list base_type → maybe bool where
+  decimal_operands [IntegerType; IntegerType] = Just False |
+  decimal_operands [IntegerType; DecimalType precision scale] = Just True |
+  decimal_operands [DecimalType precision scale; IntegerType] = Just True |
+  decimal_operands [DecimalType precision scale; DecimalType precision' scale'] = Just True |
+  decimal_operands bases = Nothing
+
+/// The type of a numeric result: a decimal of the format when an operand
+/// is a decimal, and an integer otherwise.
+def numeric_result : numeric_format → bool → base_type where
+  numeric_result format involves_decimal = (if involves_decimal then decimal_result format else IntegerType)
+
+/// The typing of a numeric operation of one operand.
+def unary_signature : numeric_format → list base_type → maybe base_type where
+  unary_signature format bases = Maybe.map (numeric_result format) (decimal_operand bases)
+
+/// The typing of a numeric operation of two operands.
+def binary_signature : numeric_format → list base_type → maybe base_type where
+  binary_signature format bases = Maybe.map (numeric_result format) (decimal_operands bases)
+
+/// The typing of `-`: of one operand as negation, and of two as
+/// subtraction.
+def minus_signature : numeric_format → list base_type → maybe base_type where
+  minus_signature format bases = or_else (unary_signature format bases) (binary_signature format bases)
+
+/// The typing of a comparison: two numeric operands give a Boolean.
+def comparison_signature : list base_type → maybe base_type where
+  comparison_signature bases = Maybe.map (λinvolves_decimal. BooleanType) (decimal_operands bases)
+
+/// Operators.
+section Operators
+
+/// A numeric operation of two values, applied to a list of values.
+fun numeric_binary : numeric_format → failure → (value → value → maybe value) → list value →
+    possible failure datum where
+  numeric_binary format error operation [v; w] = numeric_outcome format error (operation v w) |
+  numeric_binary format error operation values = fail argument_error
+
+/// Negation of one value, or subtraction of two.
+fun minus_call : numeric_format → list value → possible failure datum where
+  minus_call format [v] = numeric_outcome format argument_error (numeric_negate v) |
+  minus_call format [v; w] = numeric_outcome format argument_error (numeric_subtract v w) |
+  minus_call format values = fail argument_error
+
+/// `+` on numbers.
+def add_operator : numeric_format → function_spec where
+  add_operator format =
+    strict_function (binary_signature format) (numeric_binary format argument_error numeric_add)
+
+/// `-` on numbers: negation and subtraction.
+def minus_operator : numeric_format → function_spec where
+  minus_operator format = strict_function (minus_signature format) (minus_call format)
+
+/// `*` on numbers.
+def multiply_operator : numeric_format → function_spec where
+  multiply_operator format =
+    strict_function (binary_signature format) (numeric_binary format argument_error numeric_multiply)
+
+/// `/` on numbers: a truncated quotient of integers, and otherwise a
+/// quotient to the format's scale. Division by zero fails.
+def divide_operator : numeric_format → function_spec where
+  divide_operator format =
+    strict_function (binary_signature format)
+      (numeric_binary format DivisionByZero (numeric_divide (result_mode format) (result_scale format)))
+
+/// `%` on numbers: the remainder of truncated division. Division by zero
+/// fails.
+def remainder_operator : numeric_format → function_spec where
+  remainder_operator format =
+    strict_function (binary_signature format) (numeric_binary format DivisionByZero numeric_remainder)
+
+/// A comparison of numbers by a test on the decimals they denote.
+def comparison_operator : (decimal → decimal → bool) → function_spec where
+  comparison_operator test = strict_function comparison_signature (comparison_call (numeric_comparison test))
+
+/// Typing and determinism.
+section Typing
+
+/// The values of a numeric outcome are fitted values of the operation.
+lemma done_numeric_outcome [simp]:
+  shows Done output ∈ numeric_outcome format error result ⇔
+    (∃r u. result = Just r ∧ fit_result format r = Just u ∧ output = Just u)
+by (cases result) auto
+
+/// Two integers of numeric types are of integer types.
+lemma decimal_operands_integers:
+  assumes typed: related value_has_type bases [IntegerValue a; IntegerValue b]
+      and operands: decimal_operands bases = Just involves_decimal
+    shows involves_decimal = False
+using typed operands
+by (induct bases rule: decimal_operands.induct) (auto simp: cons_iff)
+
+/// A decimal operand is of a decimal type.
+lemma decimal_operands_decimal:
+  assumes typed: related value_has_type bases [v; w]
+      and operands: decimal_operands bases = Just involves_decimal
+      and decimal_value: (∃d. v = DecimalValue d) ∨ (∃d. w = DecimalValue d)
+    shows involves_decimal = True
+using typed operands decimal_value
+by (induct bases rule: decimal_operands.induct) (auto simp: cons_iff)
+
+/// A kind-preserving result, fitted to the format, has the type the
+/// operands' types give it.
+lemma numeric_result_typed:
+  assumes kinds: kinds_match v w r
+      and typed: related value_has_type bases [v; w]
+      and operands: decimal_operands bases = Just involves_decimal
+      and fitted: fit_result format r = Just u
+    shows value_has_type (numeric_result format involves_decimal) u
+proof -
+  have (∃a b n. v = IntegerValue a ∧ w = IntegerValue b ∧ r = IntegerValue n) ∨
+       (((∃d. v = DecimalValue d) ∨ (∃d. w = DecimalValue d)) ∧ (∃d. r = DecimalValue d))
+    using kinds
+    by (simp only: kinds_match.def)
+  then show ?thesis
+  proof
+    assume ∃a b n. v = IntegerValue a ∧ w = IntegerValue b ∧ r = IntegerValue n
+    then obtain a b n where integers: v = IntegerValue a ∧ w = IntegerValue b ∧ r = IntegerValue n
+      by blast
+    then have involves_decimal = False
+      using typed operands decimal_operands_integers
+      by blast
+    then show ?thesis
+      using integers fitted
+      by (auto simp: numeric_result.def)
+  next
+    assume decimals: ((∃d. v = DecimalValue d) ∨ (∃d. w = DecimalValue d)) ∧ (∃d. r = DecimalValue d)
+    then have involves_decimal = True
+      using typed operands decimal_operands_decimal
+      by blast
+    moreover obtain d where r = DecimalValue d
+      using decimals
+      by blast
+    ultimately show ?thesis
+      using fitted fit_result_decimal
+      by (auto simp: numeric_result.def)
+  qed
+qed
+
+/// A kind-preserving operation of two numbers, fitted to the format, is
+/// well typed.
+theorem numeric_binary_well_typed:
+  assumes preserving: kind_preserving operation
+    shows well_typed_function (strict_function (binary_signature format) (numeric_binary format error operation))
+proof (rule strict_function_well_typed)
+  fix bases : list base_type
+  and result : base_type
+  and values : list value
+  and output : datum
+  assume signed: binary_signature format bases = Just result
+     and typed: related value_has_type bases values
+     and reached: Done output ∈ numeric_binary format error operation values
+  obtain involves_decimal where operands: decimal_operands bases = Just involves_decimal
+                   and typed_result: result = numeric_result format involves_decimal
+    using signed
+    by (cases decimal_operands bases) (auto simp: binary_signature.def)
+  obtain v w r u where values: values = [v; w]
+                   and computed: operation v w = Just r
+                   and fitted: fit_result format r = Just u
+                   and output: output = Just u
+    using reached
+    by (induct format error operation values rule: numeric_binary.induct) auto
+  have kinds_match v w r
+    using preserving computed
+    by (simp add: kind_preserving.def)
+  then have value_has_type (numeric_result format involves_decimal) u
+    using typed values operands fitted
+    by (auto intro: numeric_result_typed)
+  then show ∃v. output = Just v ∧ value_has_type result v
+    using output typed_result
+    by simp
+qed
+
+/// `+` is well typed.
+lemma add_operator_well_typed [simp]:
+  shows well_typed_function (add_operator format)
+using numeric_operation_kind_preserving
+by (simp add: add_operator.def numeric_add.def numeric_binary_well_typed)
+
+/// A negated number, fitted to the format, has the type its operand's type
+/// gives it.
+lemma numeric_negate_typed:
+  assumes typed: related value_has_type bases [v]
+      and operand: decimal_operand bases = Just involves_decimal
+      and negated: numeric_negate v = Just r
+      and fitted: fit_result format r = Just u
+    shows value_has_type (numeric_result format involves_decimal) u
+using typed operand negated fitted fit_result_decimal
+by (induct bases rule: decimal_operand.induct; cases v) (auto simp: cons_iff numeric_result.def)
+
+/// `-` is well typed, as negation and as subtraction.
+lemma minus_operator_well_typed [simp]:
+  fixes format : numeric_format
+  shows well_typed_function (minus_operator format)
+proof (simp only: minus_operator.def; rule strict_function_well_typed)
+  fix bases : list base_type
+  and result : base_type
+  and values : list value
+  and output : datum
+  assume signed: minus_signature format bases = Just result
+     and typed: related value_has_type bases values
+     and reached: Done output ∈ minus_call format values
+  have (∃v r u. values = [v] ∧ numeric_negate v = Just r ∧ fit_result format r = Just u ∧
+                output = Just u) ∨
+       (∃v w r u. values = [v; w] ∧ numeric_subtract v w = Just r ∧ fit_result format r = Just u ∧
+                  output = Just u)
+    using reached
+    by (induct format values rule: minus_call.induct) auto
+  then show ∃v. output = Just v ∧ value_has_type result v
+  proof
+    assume ∃v r u. values = [v] ∧ numeric_negate v = Just r ∧ fit_result format r = Just u ∧
+                   output = Just u
+    then obtain v r u where values: values = [v]
+                        and negated: numeric_negate v = Just r
+                        and fitted: fit_result format r = Just u
+                        and output: output = Just u
+      by blast
+    obtain b where bases: bases = [b]
+      using typed values
+      by (auto simp: cons_iff)
+    obtain involves_decimal where operand: decimal_operand bases = Just involves_decimal
+                              and typed_result: result = numeric_result format involves_decimal
+      using signed bases
+      by (cases b) (auto simp: minus_signature.def unary_signature.def binary_signature.def)
+    have related value_has_type bases [v]
+      using typed values
+      by simp
+    then have value_has_type (numeric_result format involves_decimal) u
+      using operand negated fitted
+      by (rule numeric_negate_typed)
+    then show ?thesis
+      using output typed_result
+      by simp
+  next
+    assume ∃v w r u. values = [v; w] ∧ numeric_subtract v w = Just r ∧ fit_result format r = Just u ∧
+                     output = Just u
+    then obtain v w r u where values: values = [v; w]
+                          and subtracted: numeric_subtract v w = Just r
+                          and fitted: fit_result format r = Just u
+                          and output: output = Just u
+      by blast
+    obtain first second where bases: bases = [first; second]
+      using typed values
+      by (auto simp: cons_iff)
+    have binary_signature format bases = Just result
+      using signed bases
+      by (cases first) (auto simp: minus_signature.def unary_signature.def)
+    then obtain involves_decimal where operands: decimal_operands bases = Just involves_decimal
+                                  and typed_result: result = numeric_result format involves_decimal
+      by (cases decimal_operands bases) (auto simp: binary_signature.def)
+    have kinds_match v w r
+      using numeric_operation_kind_preserving subtracted
+      by (auto simp: kind_preserving.def numeric_subtract.def)
+    then have value_has_type (numeric_result format involves_decimal) u
+      using typed values operands fitted
+      by (auto intro: numeric_result_typed)
+    then show ?thesis
+      using output typed_result
+      by simp
+  qed
+qed
+
+/// `*` is well typed.
+lemma multiply_operator_well_typed [simp]:
+  shows well_typed_function (multiply_operator format)
+using numeric_operation_kind_preserving
+by (simp add: multiply_operator.def numeric_multiply.def numeric_binary_well_typed)
+
+/// `/` is well typed.
+lemma divide_operator_well_typed [simp]:
+  shows well_typed_function (divide_operator format)
+using numeric_divide_kind_preserving
+by (simp add: divide_operator.def numeric_binary_well_typed)
+
+/// `%` is well typed.
+lemma remainder_operator_well_typed [simp]:
+  shows well_typed_function (remainder_operator format)
+using numeric_remainder_kind_preserving
+by (simp add: remainder_operator.def numeric_binary_well_typed)
+
+/// A comparison gives Booleans.
+lemma comparison_operator_well_typed [simp]:
+  fixes test : decimal → decimal → bool
+  shows well_typed_function (comparison_operator test)
+proof -
+  have ∀bases result. comparison_signature bases = Just result ⇒ result = BooleanType
+    by (auto simp: comparison_signature.def)
+  then show ?thesis
+    by (simp add: comparison_operator.def strict_function_well_typed_iff comparison_call_well_typed)
+qed
+
+/// A numeric operation of two values has exactly one outcome.
+lemma numeric_binary_deterministic [simp]:
+  shows determinate (numeric_binary format error operation values)
+by (induct format error operation values rule: numeric_binary.induct) auto
+
+/// Negation and subtraction have exactly one outcome.
+lemma minus_call_deterministic [simp]:
+  shows determinate (minus_call format values)
+by (induct format values rule: minus_call.induct) auto
+
+/// `+` has exactly one outcome.
+lemma add_operator_deterministic [simp]:
+  shows deterministic_function (add_operator format)
+by (simp add: add_operator.def strict_function_deterministic)
+
+/// `-` has exactly one outcome.
+lemma minus_operator_deterministic [simp]:
+  shows deterministic_function (minus_operator format)
+by (simp add: minus_operator.def strict_function_deterministic)
+
+/// `*` has exactly one outcome.
+lemma multiply_operator_deterministic [simp]:
+  shows deterministic_function (multiply_operator format)
+by (simp add: multiply_operator.def strict_function_deterministic)
+
+/// `/` has exactly one outcome.
+lemma divide_operator_deterministic [simp]:
+  shows deterministic_function (divide_operator format)
+by (simp add: divide_operator.def strict_function_deterministic)
+
+/// `%` has exactly one outcome.
+lemma remainder_operator_deterministic [simp]:
+  shows deterministic_function (remainder_operator format)
+by (simp add: remainder_operator.def strict_function_deterministic)
+
+/// A comparison has exactly one outcome.
+lemma comparison_operator_deterministic [simp]:
+  fixes test : decimal → decimal → bool
+  shows deterministic_function (comparison_operator test)
+by (simp add: comparison_operator.def strict_function_deterministic)
+
+/// Numbers among values.
+section Dispatch
+
+/// Whether a value is a number: an integer or a decimal.
+fun numeric_value : value → bool where
+  numeric_value (IntegerValue n) = True |
+  numeric_value (DecimalValue d) = True |
+  numeric_value v = False
+
+/// The values of the types a numeric operation of one operand accepts are
+/// numbers.
+lemma decimal_operand_numeric:
+  assumes operand: decimal_operand bases = Just involves_decimal
+      and typed: related value_has_type bases values
+    shows allb numeric_value values = True
+using operand typed
+by (induct bases rule: decimal_operand.induct) (auto simp: cons_iff)
+
+/// The values of the types a numeric operation of two operands accepts are
+/// numbers.
+lemma decimal_operands_numeric:
+  assumes operands: decimal_operands bases = Just involves_decimal
+      and typed: related value_has_type bases values
+    shows allb numeric_value values = True
+using operands typed
+by (induct bases rule: decimal_operands.induct) (auto simp: cons_iff)
+
+/// The operands of an arithmetic operator of two operands are numbers.
+lemma binary_signature_numeric:
+  assumes signed: binary_signature format bases = Just result
+      and typed: related value_has_type bases values
+    shows allb numeric_value values = True
+using signed typed decimal_operands_numeric
+by (auto simp: binary_signature.def)
+
+/// The operands of `-` on numbers are numbers.
+lemma minus_signature_numeric:
+  assumes signed: minus_signature format bases = Just result
+      and typed: related value_has_type bases values
+    shows allb numeric_value values = True
+using signed typed decimal_operand_numeric decimal_operands_numeric
+by (auto simp: minus_signature.def unary_signature.def binary_signature.def or_else_eq_just)
+
+/// The operands of a comparison of numbers are numbers.
+lemma comparison_signature_numeric:
+  assumes signed: comparison_signature bases = Just result
+      and typed: related value_has_type bases values
+    shows allb numeric_value values = True
+using signed typed decimal_operands_numeric
+by (auto simp: comparison_signature.def)
+
+/// Calls.
+section Calls
+
+/// Integer division by zero fails.
+lemma divide_operator_zero:
+  shows call (divide_operator format) [Just (IntegerValue a); Just (IntegerValue 0)] =
+    fail DivisionByZero
+by (simp add: divide_operator.def strict_function.def strict_call.def)
+
+/// Division is not total: it accepts two integers and fails on a zero
+/// divisor.
+lemma divide_operator_not_total:
+  fixes format : numeric_format
+  shows ¬total_function (divide_operator format)
+proof
+  assume total: total_function (divide_operator format)
+  have accepted: call_type (divide_operator format) [ColumnType IntegerType False; ColumnType IntegerType False] =
+      Just (ColumnType IntegerType False)
+    by (simp add: divide_operator.def strict_function.def strict_type.def binary_signature.def numeric_result.def)
+  have related datum_has_type [ColumnType IntegerType False; ColumnType IntegerType False]
+      [Just (IntegerValue 1); Just (IntegerValue 0)]
+    by simp
+  then have failure_free (call (divide_operator format) [Just (IntegerValue 1); Just (IntegerValue 0)])
+    using total accepted
+    by (simp only: total_function.def) blast
+  then show ⊥
+    by (auto simp add: divide_operator_zero failure_free.def)
+qed
+
+/// Integer addition is exact.
+lemma add_operator_integers:
+  shows call (add_operator format) [Just (IntegerValue a); Just (IntegerValue b)] =
+    pure (Just (IntegerValue (a + b)))
+by (simp add: add_operator.def numeric_add.def strict_function.def strict_call.def)
+
+/// Integer multiplication is exact.
+lemma multiply_operator_integers:
+  shows call (multiply_operator format) [Just (IntegerValue a); Just (IntegerValue b)] =
+    pure (Just (IntegerValue (a ⋅ b)))
+by (simp add: multiply_operator.def numeric_multiply.def strict_function.def strict_call.def)
+
+/// The operators by name.
+section Names
+
+/// The numeric operators by name, in a format: the arithmetic operators
+/// `+`, `-`, `*`, `/` and `%`, and the comparisons `<`, `<=`, `>`, `>=`,
+/// `=` and `<>`.
+def numeric_operators : numeric_format → string → maybe function_spec where
+  numeric_operators format name =
+    (if name == "+" then Just (add_operator format)
+     else if name == "-" then Just (minus_operator format)
+     else if name == "*" then Just (multiply_operator format)
+     else if name == "/" then Just (divide_operator format)
+     else if name == "%" then Just (remainder_operator format)
+     else if name == "<" then Just (comparison_operator (<?))
+     else if name == "<=" then Just (comparison_operator (≤?))
+     else if name == ">" then Just (comparison_operator (λx y. y <? x))
+     else if name == ">=" then Just (comparison_operator (λx y. y ≤? x))
+     else if name == "=" then Just (comparison_operator (==))
+     else if name == "<>" then Just (comparison_operator (≠?))
+     else Nothing)
+
+/// Every numeric operator is well typed and deterministic.
+theorem numeric_operators_well_typed:
+  assumes named: numeric_operators format name = Just f
+    shows well_typed_function f ∧ deterministic_function f
+using named
+by (auto simp: numeric_operators.def)

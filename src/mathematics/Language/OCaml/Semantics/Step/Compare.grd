@@ -1,0 +1,1118 @@
+/// Polymorphic comparison as steps of the OCaml abstract machine: `compare`,
+/// `=`, `<>`, `<`, `<=`, `>` and `>=` of the standard library of OCaml
+/// 5.5.1.
+///
+/// The standard library declares them as the primitives `%compare`,
+/// `%equal`, `%notequal`, `%lessthan`, `%lessequal`, `%greaterthan` and
+/// `%greaterequal` ([`comparison_primitives`]). A call starts the control
+/// [`Comparing`], which holds the pairs still to compare and compares them
+/// left to right, depth first, as the runtime's `caml_compare`
+/// (`do_compare_val` in `runtime/compare.c`) does: the first pair that
+/// differs decides the answer, and the values are equal when no pair is
+/// left. `min` and `max` are OCaml source in the standard library, over
+/// `<=` and `>=`.
+///
+/// The runtime compares the representations of values that
+/// [`theory@Language.OCaml.Semantics.Representation`] gives, which
+/// polymorphic hashing reads too ([`representation_order`]):
+/// - an immediate is less than every block, and two immediates are ordered
+///   by value;
+/// - two blocks of different tags are ordered by their tags;
+/// - strings and byte sequences by their bytes, lexicographically, and then
+///   by their lengths;
+/// - floats by their IEEE order, in which `0.0` equals `-0.0`. A NaN makes
+///   `=`, `<`, `<=`, `>` and `>=` false and `<>` true, while `compare` takes
+///   every NaN as equal to every other and below every other float
+///   ([`total_float_verdict`]);
+/// - boxed integers of one width by value, and of different widths by
+///   their custom operations;
+/// - objects and extension constructors' slots by their identities;
+/// - other blocks by their sizes, and then by their fields, so that
+///   mutable values are compared by their contents, as they are when each
+///   cell is read, with one load per cell, and a lazy value by its state;
+/// - a recursive value by its unfolding, so that comparing cyclic values may
+///   not terminate, as in OCaml.
+///
+/// Two functions raise `Invalid_argument "compare: functional value"` and
+/// two continuations `Invalid_argument "compare: continuation value"`, which
+/// includes two lazy values not forced, whose blocks hold functions. Only
+/// `compare` first tests whether the two values are physically equal and
+/// then takes them as equal without looking inside, so `compare r r` is `0`
+/// for a reference `r`, even to a function, while `r = r` compares the
+/// contents. On immutable values the answer of that test is the
+/// implementation's, as [`physically_equal`] allows. The blocks the runtime
+/// owns are not compared: the machine is stuck on them.
+///
+/// The steps come in the layers of
+/// [`theory@Language.OCaml.Semantics.Step.Core`]: head steps
+/// [`compare_head_step`] start and finish a comparison, inspecting steps
+/// [`compare_inspecting_step`] read headers and recursive values, access
+/// steps [`compare_access_step`] load the cells of mutable values, and
+/// [`compare_step`] lifts them to threads, starting none
+/// ([`compare_step_forks`]) and never from a finished thread
+/// ([`compare_step_unfinished`]). [`CompareStepNotation`] prints them in the
+/// forms of [`MachineNotation`].
+///
+/// Comparison claims the configurations its steps start from
+/// ([`compare_claims`], [`compare_step_claimed`]): calls of the primitives
+/// that [`comparison_primitives`] lists, and the comparing control.
+///
+/// A run of comparison through memories that agree on headers and fixed
+/// cells and whose loads answer one snapshot of the cells is a run of
+/// [`snapshot_compare_step`] ([`compare_step_snapshot`]). Such a run works on
+/// the first pair of its worklist alone ([`snapshot_compare_front`]), so
+/// that a run that empties a worklist empties each of its suffixes on the
+/// way ([`compare_run_suffix`]).
+///
+/// Values that a comparison finds equal in such a run ([`compared_equal`])
+/// are physically equal values that `compare` drops, are found equal once
+/// one of them is replaced, have
+/// representations it concludes equal, or have parts it finds equal in turn
+/// ([`compared_equal_cases`], [`representation_order_equal`],
+/// [`representation_order_descending`]).
+theory Language.OCaml.Semantics.Step.Compare where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+open import Data.Char.Equality
+open import Data.Float.Comparison
+open import Data.Float.Format
+open import Data.Float.Type
+open import Data.List.Basic
+open import Data.List.Equality
+import Data.List.Relation as Relation
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Representation
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.References
+open import Order.Comparison
+open import Relation.Basic
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+section Primitives and answers
+
+/// The primitives of the polymorphic comparisons, by their declared names.
+def comparison_primitives : list (string × comparison) where
+  comparison_primitives =
+    [("%compare", TotalCompare); ("%equal", StructuralEqual); ("%notequal", StructuralNotEqual);
+      ("%lessthan", StructuralLess); ("%lessequal", StructuralLessEqual);
+      ("%greaterthan", StructuralGreater); ("%greaterequal", StructuralGreaterEqual)]
+
+/// The verdict on a pair of compared values: ordered, or unordered because
+/// a comparison other than `compare` met a NaN.
+data verdict
+  /// The first value is less than, equal to or greater than the second.
+  = Decided ordering
+  /// The values are unordered.
+  | Unordered
+
+/// Whether a comparison other than `compare` holds of values in the given
+/// order.
+fun comparison_holds : comparison → ordering → bool where
+  comparison_holds StructuralEqual Equal = True |
+  comparison_holds StructuralNotEqual Equal = False |
+  comparison_holds StructuralNotEqual o = True |
+  comparison_holds StructuralLess Less = True |
+  comparison_holds StructuralLessEqual Greater = False |
+  comparison_holds StructuralLessEqual o = True |
+  comparison_holds StructuralGreater Greater = True |
+  comparison_holds StructuralGreaterEqual Less = False |
+  comparison_holds StructuralGreaterEqual o = True |
+  comparison_holds k o = False
+
+/// The value a comparison returns on a verdict: `-1`, `0` or `1` for
+/// `compare`, as `caml_compare` normalises it, and a Boolean for the
+/// others, of which only `<>` holds of unordered values.
+fun comparison_answer : comparison → verdict → value α where
+  comparison_answer TotalCompare (Decided Less) = Integer (-1) |
+  comparison_answer TotalCompare (Decided Equal) = Integer 0 |
+  comparison_answer TotalCompare (Decided Greater) = Integer 1 |
+  comparison_answer k (Decided o) = boolean_value (comparison_holds k o) |
+  comparison_answer StructuralNotEqual Unordered = boolean_value True |
+  comparison_answer k Unordered = boolean_value False
+
+section Constants
+
+/// The rank of a float in the order that `compare` gives NaNs, from its
+/// comparison with itself: a NaN, unordered with itself, is below every
+/// other float.
+fun nan_rank : floating_order → ℕ where
+  nan_rank FloatUnordered = 0 |
+  nan_rank o = 1
+
+/// The verdict on an IEEE comparison.
+fun float_verdict : floating_order → verdict where
+  float_verdict FloatLess = Decided Less |
+  float_verdict FloatEqual = Decided Equal |
+  float_verdict FloatGreater = Decided Greater |
+  float_verdict FloatUnordered = Unordered
+
+/// The verdict of `compare` on two floats: their IEEE order, and among
+/// unordered floats NaNs equal and below every other float.
+def total_float_verdict : float 64 → float 64 → verdict where
+  total_float_verdict x y =
+    case compare_float x y of
+      FloatUnordered ⇒ Decided (nan_rank (compare_float x x) ⋚ nan_rank (compare_float y y)) |
+      o ⇒ float_verdict o
+
+/// The verdict of the comparison `k` on two floats: [`total_float_verdict`]
+/// for `compare`, and their IEEE order for the other comparisons.
+fun comparison_float_verdict : comparison → float 64 → float 64 → verdict where
+  comparison_float_verdict TotalCompare x y = total_float_verdict x y |
+  comparison_float_verdict k x y = float_verdict (compare_float x y)
+
+/// The pairs that compare two strings, or two byte sequences: their bytes
+/// as characters, position by position, and then their lengths, so that of
+/// two strings that agree as far as the shorter goes the shorter is less.
+def byte_pairs : list (visited α) → list (visited α) → ℕ → ℕ → comparison_worklist α where
+  byte_pairs xs ys n n' = zip xs ys ++ [(Known (Integer (of_nat n)), Known (Integer (of_nat n')))]
+
+/// The exception `Invalid_argument message`, built with the slot of the
+/// predefined exception.
+def invalid_argument_value : block → string → value α where
+  invalid_argument_value b message = Structured (ExtensionShape b) [Text (of_string message)]
+
+section Representations
+
+/// What `caml_compare` does next with a pair of values: conclude with a
+/// verdict, compare the pairs of their parts first, or refuse to compare
+/// them.
+data comparison_outcome α
+  /// The verdict on the pair: when it is equal, comparison goes on with the
+  /// pairs left.
+  = Concluded verdict
+  /// The pairs of their parts, to be compared before the pairs left.
+  | Descending (comparison_worklist α)
+  /// Refuse the pair, raising `Invalid_argument` with the message.
+  | Refused string
+
+/// What `caml_compare` does with two blocks of the same tag: strings are
+/// compared by their bytes and then their lengths, floats by
+/// [`comparison_float_verdict`], boxed integers of one width by value and of
+/// different widths by their custom operations, objects by their
+/// identities, and other blocks by their sizes and then their fields. Two
+/// functions and two continuations are refused.
+fun same_tag_order : comparison → representation α → representation α → maybe (comparison_outcome α) where
+  same_tag_order k (Tagged t xs) (Tagged t' ys) =
+    Just (case length xs ⋚ length ys of Equal ⇒ Descending (zip xs ys) | o ⇒ Concluded (Decided o)) |
+  same_tag_order k (StringTagged xs) (StringTagged ys) = Just (Descending (byte_pairs xs ys (length xs) (length ys))) |
+  same_tag_order k (DoubleTagged x) (DoubleTagged y) = Just (Concluded (comparison_float_verdict k x y)) |
+  same_tag_order k (CustomTagged c i) (CustomTagged d j) =
+    Just (Concluded (Decided (case custom_rank c ⋚ custom_rank d of Equal ⇒ i ⋚ j | o ⇒ o))) |
+  same_tag_order k (ObjectTagged i) (ObjectTagged j) = Just (Concluded (Decided (i ⋚ j))) |
+  same_tag_order k ClosureTagged ClosureTagged = Just (Refused "compare: functional value") |
+  same_tag_order k ContinuationTagged ContinuationTagged = Just (Refused "compare: continuation value") |
+  same_tag_order k r r' = Nothing
+
+/// What `caml_compare` does with two values of the representations `r` and
+/// `r'`: an immediate is less than a block and two immediates are ordered
+/// by value, blocks of different tags are ordered by their tags, and blocks
+/// of the same tag by [`same_tag_order`].
+fun representation_order : comparison → representation α → representation α → maybe (comparison_outcome α) where
+  representation_order k (Immediate i) (Immediate j) = Just (Concluded (Decided (i ⋚ j))) |
+  representation_order k (Immediate i) r = Just (Concluded (Decided Less)) |
+  representation_order k r (Immediate j) = Just (Concluded (Decided Greater)) |
+  representation_order k r r' =
+    case block_tag r ⋚ block_tag r' of
+      Equal ⇒ same_tag_order k r r' |
+      o ⇒ Just (Concluded (Decided o))
+
+/// What comparison concludes from two representations equal under the
+/// comparison `k`: two immediates of one value, two floats that `k` finds
+/// equal, two boxed integers of one width and value, or two objects of one
+/// identity. No other pair of representations is concluded equal: blocks of
+/// other tags are compared through their fields.
+lemma representation_order_equal:
+  assumes order: representation_order k r r' = Just (Concluded (Decided Equal))
+    shows (∃i. r = Immediate i ∧ r' = Immediate i) ∨
+      (∃x y. r = DoubleTagged x ∧ r' = DoubleTagged y ∧ comparison_float_verdict k x y = Decided Equal) ∨
+      (∃c i. r = CustomTagged c i ∧ r' = CustomTagged c i) ∨ ∃i. r = ObjectTagged i ∧ r' = ObjectTagged i
+proof -
+  have tags: (case o of Equal ⇒ a | o' ⇒ Just (Concluded (Decided o'))) = Just (Concluded (Decided Equal)) ⇔
+      o = Equal ∧ a = Just (Concluded (Decided Equal))
+    for o : ordering and a : maybe (comparison_outcome α)
+    by (cases o; simp)
+  have sizes: (case o of Equal ⇒ Descending z | o' ⇒ Concluded (Decided o')) ≠ Concluded (Decided Equal)
+    for o : ordering and z : comparison_worklist α
+    by (cases o; simp)
+  have ranks: (case o of Equal ⇒ o'' | o' ⇒ o') = Equal ⇔ o = Equal ∧ o'' = Equal for o o'' : ordering
+    by (cases o; simp)
+  have kinds: custom_rank c = custom_rank d ⇔ c = d for c d
+    by (cases c; cases d; simp)
+  have blocks: P ∧ Q ⇒ R ∨ Q for P Q R : prop
+    by simp
+  have same: (∃i. r = Immediate i ∧ r' = Immediate i) ∨ same_tag_order k r r' = Just (Concluded (Decided Equal))
+    using order
+    by (cases r; cases r'; (simp only: representation_order.simps tags; erule blocks) | simp)
+  show ?thesis
+    using same
+    by (cases r; cases r'; simp add: sizes ranks kinds)
+qed
+
+/// What comparison descends into from two representations: blocks of one
+/// tag and size, by their fields in turn, or two strings, by their bytes
+/// and then their lengths ([`byte_pairs`]).
+lemma representation_order_descending:
+  assumes order: representation_order k r r' = Just (Descending parts)
+    shows (∃t fs gs. r = Tagged t fs ∧ r' = Tagged t gs ∧ length fs = length gs ∧ parts = zip fs gs) ∨
+      ∃xs ys. r = StringTagged xs ∧ r' = StringTagged ys ∧ parts = byte_pairs xs ys (length xs) (length ys)
+proof -
+  have tags: (case o of Equal ⇒ a | o' ⇒ Just (Concluded (Decided o'))) = Just (Descending parts) ⇔
+      o = Equal ∧ a = Just (Descending parts)
+    for o : ordering and a : maybe (comparison_outcome α)
+    by (cases o; simp)
+  have sizes: Just (case o of Equal ⇒ Descending z | o' ⇒ Concluded (Decided o')) = Just (Descending parts) ⇔
+      o = Equal ∧ z = parts
+    for o : ordering and z : comparison_worklist α
+    by (cases o; simp)
+  have second: P ∧ Q ⇒ Q for P Q : prop
+    by simp
+  have same: same_tag_order k r r' = Just (Descending parts)
+    using order
+    by (cases r; cases r'; (simp only: representation_order.simps tags; erule second) | simp)
+  have tagged: t = t' if representation_order k (Tagged t fs) (Tagged t' gs) = Just (Descending parts) for t t' fs gs
+    using that
+    by (simp only: representation_order.simps tags block_tag.simps comparison_equal; blast)
+  have (∃t t' fs gs. r = Tagged t fs ∧ r' = Tagged t' gs ∧ length fs = length gs ∧ parts = zip fs gs) ∨
+      ∃xs ys. r = StringTagged xs ∧ r' = StringTagged ys ∧ parts = byte_pairs xs ys (length xs) (length ys)
+    using same
+    by (cases r; cases r'; simp add: sizes)
+  then show ?thesis
+    using order tagged
+    by blast
+qed
+
+/// `distinguished M m x y`: in the memory `m` of the model `M`, physical
+/// equality may find the values visited `x` and `y` different, which
+/// `compare` tests before looking inside them. What is not a value is never
+/// physically equal to anything.
+def distinguished : machine_memory σ ν α → σ → visited α → visited α → prop where
+  distinguished M m x y = ∀v w. x = Known v ⇒ y = Known w ⇒ physically_equal header_shape M m v w False
+
+context includes MachineNotation where
+
+  section Head steps
+
+  /// `⟨c; K⟩ ⟶[compare_head_step] ⟨c'; K'⟩`: the control `c` with the
+  /// frames `K` may take a step of comparison to `c'` with `K'`, whatever
+  /// the memory, the state and the rest of the thread.
+  ///
+  /// The rules are:
+  /// - a comparison primitive applied to two values compares them;
+  /// - when no pair is left, the values are equal.
+  inductive compare_head_step : configuration_step α where
+    lookup text comparison_primitives = Just k ⇒
+      ⟨Calling text [v; w]; K⟩ ⟶[compare_head_step] ⟨Comparing k [(Known v, Known w)]; K⟩ |
+    ⟨Comparing k []; K⟩ ⟶[compare_head_step] ⟨Return (comparison_answer k (Decided Equal)); K⟩
+
+  section Inspecting steps
+
+  /// `⟨c; K⟩ ⟶[compare_inspecting_step M m slots] ⟨c'; K'⟩`: the control
+  /// `c` with the frames `K` may take a step of comparison to `c'` with
+  /// `K'` after inspecting the memory `m` of the model `M` and the slots
+  /// `slots` of the predefined exceptions, changing neither.
+  ///
+  /// The rules are:
+  /// - `compare` drops a pair whose values are physically equal;
+  /// - a value is replaced, on either side, by the value the runtime
+  ///   represents it as ([`transparent`]);
+  /// - a pair of representations is compared by [`representation_order`],
+  ///   unless `compare` finds the two physically equal: the pair is dropped
+  ///   when equal, otherwise its verdict decides the answer, the pairs of
+  ///   its parts are compared first, or it raises `Invalid_argument`;
+  /// - a lazy value is replaced, on either side, by the cell holding its
+  ///   state, unless `compare` finds it physically equal to the other
+  ///   value.
+  inductive compare_inspecting_step (M : machine_memory σ ν α) (m : σ) (slots : exception_slots) :
+      configuration_step α where
+    physically_equal header_shape M m v w True ⇒
+      ⟨Comparing TotalCompare ((Known v, Known w) # rest); K⟩ ⟶[compare_inspecting_step]
+        ⟨Comparing TotalCompare rest; K⟩ |
+    transparent M m v v' ⇒
+      ⟨Comparing k ((Known v, y) # rest); K⟩ ⟶[compare_inspecting_step] ⟨Comparing k ((Known v', y) # rest); K⟩ |
+    transparent M m w w' ⇒
+      ⟨Comparing k ((x, Known w) # rest); K⟩ ⟶[compare_inspecting_step] ⟨Comparing k ((x, Known w') # rest); K⟩ |
+    represented M m x r ⇒ represented M m y r' ⇒ (k = TotalCompare ⇒ distinguished M m x y) ⇒
+      representation_order k r r' = Just (Concluded (Decided Equal)) ⇒
+      ⟨Comparing k ((x, y) # rest); K⟩ ⟶[compare_inspecting_step] ⟨Comparing k rest; K⟩ |
+    represented M m x r ⇒ represented M m y r' ⇒ (k = TotalCompare ⇒ distinguished M m x y) ⇒
+      representation_order k r r' = Just (Concluded d) ⇒ d ≠ Decided Equal ⇒
+      ⟨Comparing k ((x, y) # rest); K⟩ ⟶[compare_inspecting_step] ⟨Return (comparison_answer k d); K⟩ |
+    represented M m x r ⇒ represented M m y r' ⇒ (k = TotalCompare ⇒ distinguished M m x y) ⇒
+      representation_order k r r' = Just (Descending parts) ⇒
+      ⟨Comparing k ((x, y) # rest); K⟩ ⟶[compare_inspecting_step] ⟨Comparing k (parts ++ rest); K⟩ |
+    represented M m x r ⇒ represented M m y r' ⇒ (k = TotalCompare ⇒ distinguished M m x y) ⇒
+      representation_order k r r' = Just (Refused message) ⇒ lookup "Invalid_argument" slots = Just e ⇒
+      ⟨Comparing k ((x, y) # rest); K⟩ ⟶[compare_inspecting_step]
+        ⟨Raise (invalid_argument_value e message); K⟩ |
+    header M m b = Just (LazyBlock, n) ⇒ (k = TotalCompare ⇒ distinguished M m (Known (Reference b)) y) ⇒
+      ⟨Comparing k ((Known (Reference b), y) # rest); K⟩ ⟶[compare_inspecting_step]
+        ⟨Comparing k ((InCell (mk_location b 0), y) # rest); K⟩ |
+    header M m b = Just (LazyBlock, n) ⇒ (k = TotalCompare ⇒ distinguished M m x (Known (Reference b))) ⇒
+      ⟨Comparing k ((x, Known (Reference b)) # rest); K⟩ ⟶[compare_inspecting_step]
+        ⟨Comparing k ((x, InCell (mk_location b 0)) # rest); K⟩
+
+  section Access steps
+
+  /// `⟨c; K; m; V⟩ ⟶[compare_access_step M] ⟨c'; K'; m'; V'⟩`: the control
+  /// `c` with the frames `K` may take a step of comparison to `c'` with
+  /// `K'` by exactly one access of the memory model `M`, from the memory `m`
+  /// and the thread's view `V` to `m'` and `V'`.
+  ///
+  /// The rules are:
+  /// - the cells of the next pair are loaded, nonatomically, as the runtime
+  ///   reads them, the first's before the second's;
+  /// - the first cell of a nonempty array is loaded, on either side, the
+  ///   first's before the second's, unless `compare` finds the array
+  ///   physically equal to the other value: the element read gives the
+  ///   array's tag, and the array is the block of that tag whose fields are
+  ///   its cells ([`read_array`]).
+  inductive compare_access_step (M : machine_memory σ ν α) : access_relation α σ ν where
+    memory_step M m V (Load Nonatomic l) m' V' (Loaded v) ⇒
+      ⟨Comparing k ((InCell l, y) # rest); K; m; V⟩ ⟶[compare_access_step]
+        ⟨Comparing k ((Known v, y) # rest); K; m'; V'⟩ |
+    (∀l'. x ≠ InCell l') ⇒ memory_step M m V (Load Nonatomic l) m' V' (Loaded w) ⇒
+      ⟨Comparing k ((x, InCell l) # rest); K; m; V⟩ ⟶[compare_access_step]
+        ⟨Comparing k ((x, Known w) # rest); K; m'; V'⟩ |
+    header M m b = Just (ArrayBlock, Suc n) ⇒ (k = TotalCompare ⇒ distinguished M m (Known (Reference b)) y) ⇒
+      memory_step M m V (Load Nonatomic (mk_location b 0)) m' V' (Loaded v) ⇒
+      ⟨Comparing k ((Known (Reference b), y) # rest); K; m; V⟩ ⟶[compare_access_step]
+        ⟨Comparing k ((read_array b n v, y) # rest); K; m'; V'⟩ |
+    header M m b = Just (ArrayBlock, Suc n) ⇒ (∀l'. x ≠ InCell l') ⇒
+      (k = TotalCompare ⇒ distinguished M m x (Known (Reference b))) ⇒
+      memory_step M m V (Load Nonatomic (mk_location b 0)) m' V' (Loaded w) ⇒
+      ⟨Comparing k ((x, Known (Reference b)) # rest); K; m; V⟩ ⟶[compare_access_step]
+        ⟨Comparing k ((x, read_array b n w) # rest); K; m'; V'⟩
+
+  section Comparison steps
+
+  /// `(t, s) ⟶[compare_step p M] (t', s') ⊳ forks`: under the policy `p`
+  /// and the memory model `M`, the thread `t` in the state `s` may take a
+  /// step of comparison to the thread `t'` in the state `s'`, starting the
+  /// threads `forks`.
+  ///
+  /// A head step and an inspecting step change only the control and the
+  /// frames of the thread, an access step also its view and the memory of
+  /// the state, and none starts a thread.
+  inductive compare_step (p : policy α) (M : machine_memory σ ν α) : thread_relation α σ ν where
+    ⟨c; K⟩ ⟶[compare_head_step] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[compare_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K⟩ ⟶[compare_inspecting_step M (state_memory s) (predefined_slots s)] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[compare_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K; state_memory s; V⟩ ⟶[compare_access_step M] ⟨c'; K'; m'; V'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[compare_step]
+        (mk_thread c' K' V' domain storage, with_state_memory m' s) ⊳ []
+
+  section Properties
+
+  /// A step of comparison starts no thread.
+  lemma compare_step_forks:
+    assumes (t, s) ⟶[compare_step p M] (t', s') ⊳ forks
+      shows forks = []
+  using assms
+  by (auto simp: compare_step.cases)
+
+  /// A head step of comparison starts from no finished control.
+  lemma compare_head_step_unfinished:
+    assumes ⟨c; K⟩ ⟶[compare_head_step] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: compare_head_step.cases finished.simps)
+
+  /// An inspecting step of comparison starts from no finished control.
+  lemma compare_inspecting_step_unfinished:
+    assumes ⟨c; K⟩ ⟶[compare_inspecting_step M m slots] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: compare_inspecting_step.cases finished.simps)
+
+  /// An access step of comparison starts from no finished control.
+  lemma compare_access_step_unfinished:
+    assumes ⟨c; K; m; V⟩ ⟶[compare_access_step M] ⟨c'; K'; m'; V'⟩
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: compare_access_step.cases finished.simps)
+
+  /// A finished thread takes no step of comparison.
+  lemma compare_step_unfinished:
+    assumes (t, s) ⟶[compare_step p M] (t', s') ⊳ forks
+      shows finished (thread_control t) (thread_frames t) = Nothing
+  using assms
+  by (auto simp: compare_step.cases
+    dest: compare_head_step_unfinished compare_inspecting_step_unfinished compare_access_step_unfinished)
+
+  section Claims
+
+  /// `compare_claims x`: the configuration `x` calls a primitive that
+  /// [`comparison_primitives`] lists, or is comparing. These are the
+  /// configurations that polymorphic comparison claims: its steps start
+  /// from no other ([`compare_step_claimed`]).
+  def compare_claims : configuration α → prop where
+    compare_claims x =
+      (∃text vs k. configuration_control x = Calling text vs ∧ lookup text comparison_primitives = Just k) ∨
+        ∃k pairs. configuration_control x = Comparing k pairs
+
+  /// Every head step of polymorphic comparison starts from a configuration
+  /// that it claims.
+  lemma compare_head_claimed:
+    assumes compare_head_step x y
+      shows compare_claims x
+  using assms
+  by (induct rule: compare_head_step.induct; safe; simp add: compare_claims.def)
+
+  /// Every inspecting step of polymorphic comparison starts from a
+  /// configuration that it claims.
+  lemma compare_inspecting_claimed:
+    assumes compare_inspecting_step M m slots x y
+      shows compare_claims x
+  using assms
+  by (induct rule: compare_inspecting_step.induct; safe; simp add: compare_claims.def)
+
+  /// Every access step of polymorphic comparison starts from a
+  /// configuration that it claims.
+  lemma compare_access_claimed:
+    assumes compare_access_step M x m V y m' V'
+      shows compare_claims x
+  using assms
+  by (induct rule: compare_access_step.induct; safe; simp add: compare_claims.def)
+
+  /// Every step of polymorphic comparison starts from a configuration that
+  /// it claims.
+  lemma compare_step_claimed:
+    assumes (t, s) ⟶[compare_step p M] (t', s') ⊳ forks
+      shows compare_claims ⟨thread_control t; thread_frames t⟩
+  using assms
+  by (induct rule: compare_step.induct)
+    (auto dest: compare_head_claimed compare_inspecting_claimed compare_access_claimed)
+
+  section Snapshots
+
+  /// `x ⟶[snapshot_compare_step M m slots contents] y`: the configuration
+  /// `x` may take a step of comparison to `y` in a run that reads the
+  /// memory `m` of the model `M`, the slots `slots` of the predefined
+  /// exceptions and the snapshot `contents` of the cells: a head step, an
+  /// inspecting step in `m`, or an access step whose load `contents`
+  /// answers.
+  ///
+  /// A step of comparison in a memory that agrees with `m` on headers and
+  /// fixed cells, among memories whose loads answer `contents` in full, is a
+  /// snapshot step ([`compare_step_snapshot`]).
+  inductive snapshot_compare_step (M : machine_memory σ ν α) (m : σ) (slots : exception_slots)
+      (contents : location → maybe (value α)) : configuration_step α where
+    x ⟶[compare_head_step] y ⇒ x ⟶[snapshot_compare_step] y |
+    x ⟶[compare_inspecting_step M m slots] y ⇒ x ⟶[snapshot_compare_step] y |
+    contents l = Just v ⇒
+      ⟨Comparing k ((InCell l, y) # rest); K⟩ ⟶[snapshot_compare_step] ⟨Comparing k ((Known v, y) # rest); K⟩ |
+    (∀l'. x ≠ InCell l') ⇒ contents l = Just w ⇒
+      ⟨Comparing k ((x, InCell l) # rest); K⟩ ⟶[snapshot_compare_step] ⟨Comparing k ((x, Known w) # rest); K⟩ |
+    header M m b = Just (ArrayBlock, Suc n) ⇒ (k = TotalCompare ⇒ distinguished M m (Known (Reference b)) y) ⇒
+      contents (mk_location b 0) = Just v ⇒
+      ⟨Comparing k ((Known (Reference b), y) # rest); K⟩ ⟶[snapshot_compare_step]
+        ⟨Comparing k ((read_array b n v, y) # rest); K⟩ |
+    header M m b = Just (ArrayBlock, Suc n) ⇒ (∀l'. x ≠ InCell l') ⇒
+      (k = TotalCompare ⇒ distinguished M m x (Known (Reference b))) ⇒ contents (mk_location b 0) = Just w ⇒
+      ⟨Comparing k ((x, Known (Reference b)) # rest); K⟩ ⟶[snapshot_compare_step]
+        ⟨Comparing k ((x, read_array b n w) # rest); K⟩
+
+  /// An inspecting step of comparison in one memory is one in every memory
+  /// with the same headers and fixed cells: representations, transparency
+  /// and physical equality read nothing else ([`represented_agreeing`],
+  /// [`transparent_agreeing`], [`identical_agreeing`]).
+  lemma compare_inspecting_agreeing:
+    assumes headers: header M s = header M m
+        and fixed: fixed_content M s = fixed_content M m
+        and step: x ⟶[compare_inspecting_step M s slots] y
+      shows x ⟶[compare_inspecting_step M m slots] y
+  proof -
+    have apart: distinguished M m a a' if distinguished M s a a' for a a'
+      using that
+      by (simp add: distinguished.def physically_equal.simps)
+    have physical: physically_equal header_shape M m v w True if physically_equal header_shape M s v w True for v w
+      using that
+      by (simp add: physically_equal.simps identical_agreeing[OF headers fixed])
+    have block: header M m b = h if header M s b = h for b h
+      using that
+      by (simp add: headers)
+    have guarded: k = TotalCompare ⇒ distinguished M m a a'
+      if before: k = TotalCompare ⇒ distinguished M s a a'
+      for k a a'
+    proof -
+      assume total: k = TotalCompare
+      show distinguished M m a a'
+        by (rule apart[OF before[OF total]])
+    qed
+    show ?thesis
+      using step
+    proof (induct rule: compare_inspecting_step.induct[case_names identity left_transparent right_transparent
+      equal decision descend refusal left_lazy right_lazy])
+      case identity
+      show ?case
+        by (rule compare_inspecting_step.intros(1)[OF physical[OF identity]])
+    next
+      case left_transparent
+      show ?case
+        by (rule compare_inspecting_step.intros(2)[OF transparent_agreeing[OF headers fixed left_transparent]])
+    next
+      case right_transparent
+      show ?case
+        by (rule compare_inspecting_step.intros(3)[OF transparent_agreeing[OF headers fixed right_transparent]])
+    next
+      case equal
+      show ?case
+        by (rule compare_inspecting_step.intros(4)[OF
+          represented_agreeing[OF headers equal(1)] represented_agreeing[OF headers equal(2)]
+          guarded[OF equal(3)] equal(4)])
+    next
+      case decision
+      show ?case
+        by (rule compare_inspecting_step.intros(5)[OF
+          represented_agreeing[OF headers decision(1)] represented_agreeing[OF headers decision(2)]
+          guarded[OF decision(3)] decision(4) decision(5)])
+    next
+      case descend
+      show ?case
+        by (rule compare_inspecting_step.intros(6)[OF
+          represented_agreeing[OF headers descend(1)] represented_agreeing[OF headers descend(2)]
+          guarded[OF descend(3)] descend(4)])
+    next
+      case refusal
+      show ?case
+        by (rule compare_inspecting_step.intros(7)[OF
+          represented_agreeing[OF headers refusal(1)] represented_agreeing[OF headers refusal(2)]
+          guarded[OF refusal(3)] refusal(4) refusal(5)])
+    next
+      case left_lazy
+      show ?case
+        by (rule compare_inspecting_step.intros(8)[OF block[OF left_lazy(1)] guarded[OF left_lazy(2)]])
+    next
+      case right_lazy
+      show ?case
+        by (rule compare_inspecting_step.intros(9)[OF block[OF right_lazy(1)] guarded[OF right_lazy(2)]])
+    qed
+  qed
+
+  /// A step of comparison in a memory of `states` that agrees with `m` on
+  /// headers and fixed cells, when every load from `states` answers the
+  /// snapshot `contents` and stays in `states`, is a snapshot step; it
+  /// leaves a memory of `states` and the slots of the predefined exceptions
+  /// as they were.
+  lemma compare_step_snapshot:
+      fixes states : set σ
+    assumes step: (t, s) ⟶[compare_step p M] (t', s') ⊳ forks
+        and agreeing: state_memory s ∈ immutably_agreeing M m
+        and current: state_memory s ∈ states
+        and loads: reads_fully_as M states contents
+      shows ⟨thread_control t; thread_frames t⟩ ⟶[snapshot_compare_step M m (predefined_slots s) contents]
+          ⟨thread_control t'; thread_frames t'⟩ ∧ state_memory s' ∈ states ∧
+        predefined_slots s' = predefined_slots s
+  proof -
+    have headers: header M (state_memory s) = header M m
+        and fixed: fixed_content M (state_memory s) = fixed_content M m
+      using agreeing
+      by (auto simp: immutably_agreeing.def)
+    have answered: contents l = Just v ∧ m' ∈ states
+      if memory_step M (state_memory s) V (Load k l) m' V' (Loaded v) for V k l m' V' v
+      using loads current that
+      by (auto simp: reads_fully_as.def)
+    have apart: distinguished M m a a' if distinguished M (state_memory s) a a' for a a'
+      using that
+      by (simp add: distinguished.def physically_equal.simps)
+    have access: ⟨c; K⟩ ⟶[snapshot_compare_step M m (predefined_slots s) contents] ⟨c'; K'⟩ ∧ m' ∈ states
+      if ⟨c; K; state_memory s; V⟩ ⟶[compare_access_step M] ⟨c'; K'; m'; V'⟩ for c K V c' K' m' V'
+      using that
+      by (auto simp: compare_access_step.cases headers intro: snapshot_compare_step.intros dest: answered apart)
+    show ?thesis
+      using step current
+      by (auto simp: compare_step.cases intro: snapshot_compare_step.intros
+        dest: compare_inspecting_agreeing[OF headers fixed] access)
+  qed
+
+  /// Every snapshot step of comparison starts from a configuration that
+  /// comparison claims.
+  lemma snapshot_compare_claimed:
+    assumes x ⟶[snapshot_compare_step M m slots contents] z
+      shows compare_claims x
+  using assms
+  by (induct rule: snapshot_compare_step.induct)
+    (auto simp: compare_claims.def dest: compare_head_claimed compare_inspecting_claimed)
+
+  /// A run of snapshot steps of comparison from a configuration that
+  /// comparison does not claim, such as a returned value, takes no step.
+  lemma snapshot_compare_unclaimed_run:
+    assumes run: x ⟶[(snapshot_compare_step M m slots contents)∗] z
+        and unclaimed: ¬compare_claims x
+      shows z = x
+  proof -
+    have ∀x z. x ⟶[(snapshot_compare_step M m slots contents)∗] z ⇒ ¬compare_claims x ⇒ z = x
+      by (induct rule: closure.induct[of (snapshot_compare_step M m slots contents)])
+        (auto dest: snapshot_compare_claimed)
+    then show ?thesis
+      using run unclaimed
+      by auto
+  qed
+
+  /// An inspecting step of comparison from a worklist replaces its first
+  /// pair by pairs put in front of the rest, or returns or raises.
+  lemma compare_inspecting_front:
+    assumes x ⟶[compare_inspecting_step M m slots] y
+      shows ∀k q rest K. x = ⟨Comparing k (q # rest); K⟩ ⇒
+        (∃front. y = ⟨Comparing k (front ++ rest); K⟩) ∨ (∃v. y = ⟨Return v; K⟩) ∨ ∃v. y = ⟨Raise v; K⟩
+  proof -
+    have drop: ∃front. queue = front ++ queue for queue : comparison_worklist α
+      by (witness ([])) simp
+    have single: ∃front. p # queue = front ++ queue for p and queue : comparison_worklist α
+      by (witness ([p])) simp
+    have parts: ∃front. ps ++ queue = front ++ queue for ps queue : comparison_worklist α
+      by blast
+    show ?thesis
+      using assms
+      by (induct rule: compare_inspecting_step.induct; safe; simp add: drop single parts)
+  qed
+
+  /// A snapshot step of comparison from a worklist replaces its first pair
+  /// by pairs put in front of the rest, or returns or raises: comparison
+  /// works on the first pair alone.
+  lemma snapshot_compare_front:
+    assumes step: ⟨Comparing k (q # rest); K⟩ ⟶[snapshot_compare_step M m slots contents] z
+      shows (∃front. z = ⟨Comparing k (front ++ rest); K⟩) ∨ (∃v. z = ⟨Return v; K⟩) ∨ ∃v. z = ⟨Raise v; K⟩
+  proof -
+    have single: ∃front. p # queue = front ++ queue for p and queue : comparison_worklist α
+      by (witness ([p])) simp
+    have head: ¬⟨Comparing k (q # rest); K⟩ ⟶[compare_head_step] z
+      by (auto simp: compare_head_step.cases)
+    show ?thesis
+      using step head
+      by (auto simp: snapshot_compare_step.cases single dest: compare_inspecting_front)
+  qed
+
+  /// A run of snapshot steps of comparison that empties a worklist empties
+  /// every suffix of it on the way: the pairs in front are compared first,
+  /// and the rest is left as it is until they are done. The proof is by
+  /// induction on the run, each step changing only the front
+  /// ([`snapshot_compare_front`]).
+  lemma compare_run_suffix:
+    assumes run: ⟨Comparing k (front ++ rest); K⟩ ⟶[(snapshot_compare_step M m slots contents)∗] ⟨Comparing k []; K⟩
+      shows ⟨Comparing k rest; K⟩ ⟶[(snapshot_compare_step M m slots contents)∗] ⟨Comparing k []; K⟩
+  proof -
+    let ?R = snapshot_compare_step M m slots contents
+    let ?done = ⟨Comparing k []; K⟩
+    let ?rest = ⟨Comparing k rest; K⟩
+    have stopped: ⊥ if ⟨c; K⟩ ⟶[?R∗] ?done and ¬compare_claims ⟨c; K⟩ for c
+      using snapshot_compare_unclaimed_run[OF that] that(2)
+      by (auto simp: compare_claims.def)
+    have moved: ?rest ⟶[?R∗] ?done
+      if step: ⟨Comparing k (q # f ++ rest); K⟩ ⟶[?R] y
+        and later: y ⟶[?R∗] ?done
+        and hypothesis: ∀ahead. y = ⟨Comparing k (ahead ++ rest); K⟩ ⇒ ?rest ⟶[?R∗] ?done
+      for q f y
+    proof -
+      consider (shifted) ahead where y = ⟨Comparing k (ahead ++ f ++ rest); K⟩
+        | (returned) v where y = ⟨Return v; K⟩
+        | (raised) v where y = ⟨Raise v; K⟩
+        using snapshot_compare_front[OF step]
+        by auto
+      then show ?thesis
+      proof cases
+        case (shifted ahead)
+        then show ?thesis
+          using hypothesis[of (ahead ++ f)]
+          by simp
+      next
+        case (returned v)
+        then show ?thesis
+          using later stopped[of (Return v)]
+          by (simp add: compare_claims.def)
+      next
+        case (raised v)
+        then show ?thesis
+          using later stopped[of (Raise v)]
+          by (simp add: compare_claims.def)
+      qed
+    qed
+    have stepping: ?rest ⟶[?R∗] ?done
+      if step: x ⟶[?R] y
+        and later: y ⟶[?R∗] ?done
+        and hypothesis: ∀ahead. y = ⟨Comparing k (ahead ++ rest); K⟩ ⇒ ?rest ⟶[?R∗] ?done
+        and start: x = ⟨Comparing k (initial ++ rest); K⟩
+      for x y initial
+    proof (cases initial)
+      case Nil
+      then show ?thesis
+        using step later start closure_step
+        by auto
+    next
+      case (Cons q f)
+      then show ?thesis
+        using moved[of q f y] step later hypothesis start
+        by auto
+    qed
+    have advanced: x ⟶[?R∗] z ∧ (∀ahead. x = ⟨Comparing k (ahead ++ rest); K⟩ ⇒ ?rest ⟶[?R∗] z)
+      if step: x ⟶[?R] y
+        and induction: z = ?done ⇒
+          y ⟶[?R∗] z ∧ (∀ahead. y = ⟨Comparing k (ahead ++ rest); K⟩ ⇒ ?rest ⟶[?R∗] z)
+        and ending: z = ?done
+      for x y z
+    proof -
+      have later: y ⟶[?R∗] ?done
+          and hypothesis: ∀ahead. y = ⟨Comparing k (ahead ++ rest); K⟩ ⇒ ?rest ⟶[?R∗] ?done
+        using induction ending
+        by auto
+      have ?rest ⟶[?R∗] z if x = ⟨Comparing k (ahead ++ rest); K⟩ for ahead
+        using stepping[OF step later hypothesis that] ending
+        by simp
+      then show ?thesis
+        using closure_step[OF step later] ending
+        by auto
+    qed
+    have ∀x z. x ⟶[?R∗] z ⇒ z = ?done ⇒
+        x ⟶[?R∗] z ∧ (∀ahead. x = ⟨Comparing k (ahead ++ rest); K⟩ ⇒ ?rest ⟶[?R∗] z)
+    proof (induct rule: closure.induct[of ?R])
+      show ∀x. x = ?done ⇒ x ⟶[?R∗] x ∧ (∀ahead. x = ⟨Comparing k (ahead ++ rest); K⟩ ⇒ ?rest ⟶[?R∗] x)
+        by auto
+    next
+      show ∀x y z. x ⟶[?R] y ∧
+          (z = ?done ⇒ y ⟶[?R∗] z ∧ ∀ahead. y = ⟨Comparing k (ahead ++ rest); K⟩ ⇒ ?rest ⟶[?R∗] z) ⇒
+          z = ?done ⇒ x ⟶[?R∗] z ∧ ∀ahead. x = ⟨Comparing k (ahead ++ rest); K⟩ ⇒ ?rest ⟶[?R∗] z
+        using advanced
+        by blast
+    qed
+    then show ?thesis
+      using run
+      by auto
+  qed
+
+  section Equal pairs
+
+  /// `compare_replaces M m contents x x'`: comparison, reading the memory
+  /// `m` of the model `M` and the snapshot `contents` of the cells, may
+  /// replace the value visited `x` by `x'` before it looks inside it: a value
+  /// by the value it is transparent to, a lazy value by the cell holding its
+  /// state, a cell by what the snapshot says it holds, and a nonempty array
+  /// by its block, whose tag its first element gives.
+  inductive compare_replaces (M : machine_memory σ ν α) (m : σ) (contents : location → maybe (value α)) :
+      visited α → visited α → prop where
+    transparent M m v v' ⇒ compare_replaces (Known v) (Known v') |
+    header M m b = Just (LazyBlock, n) ⇒ compare_replaces (Known (Reference b)) (InCell (mk_location b 0)) |
+    contents l = Just v ⇒ compare_replaces (InCell l) (Known v) |
+    header M m b = Just (ArrayBlock, Suc n) ⇒ contents (mk_location b 0) = Just v ⇒
+      compare_replaces (Known (Reference b)) (read_array b n v)
+
+  /// `identical_visited M m x y`: the values visited `x` and `y` are known
+  /// values identical in the memory `m` of the model `M`, which `compare`
+  /// may find physically equal.
+  def identical_visited : machine_memory σ ν α → σ → visited α → visited α → prop where
+    identical_visited M m x y = ∃v w. x = Known v ∧ y = Known w ∧ identical header_shape M m v w
+
+  /// An inspecting step of a comparison from the pair `(a, b)` drops it when
+  /// `compare` finds the two physically equal, replaces one of its values,
+  /// drops a pair it concludes equal, descends into the pairs of their parts,
+  /// or leaves comparison, by a verdict or a refusal.
+  lemma compare_inspecting_pair:
+    assumes step: ⟨Comparing k ((a, b) # rest); K⟩ ⟶[compare_inspecting_step M m slots] z
+      shows k = TotalCompare ∧ identical_visited M m a b ∧ z = ⟨Comparing k rest; K⟩ ∨
+        (∃a'. compare_replaces M m contents a a' ∧ z = ⟨Comparing k ((a', b) # rest); K⟩) ∨
+        (∃b'. compare_replaces M m contents b b' ∧ z = ⟨Comparing k ((a, b') # rest); K⟩) ∨
+        (∃r r'. represented M m a r ∧ represented M m b r' ∧
+          representation_order k r r' = Just (Concluded (Decided Equal)) ∧ z = ⟨Comparing k rest; K⟩) ∨
+        (∃r r' parts. represented M m a r ∧ represented M m b r' ∧
+          representation_order k r r' = Just (Descending parts) ∧ z = ⟨Comparing k (parts ++ rest); K⟩) ∨
+        ¬compare_claims z
+  proof -
+    have shape: ⟨Comparing k₁ ((a₁, b₁) # rest₁); K₁⟩ = ⟨Comparing k₂ ((a₂, b₂) # rest₂); K₂⟩ ⇔
+        k₁ = k₂ ∧ a₁ = a₂ ∧ b₁ = b₂ ∧ rest₁ = rest₂ ∧ K₁ = K₂
+      for k₁ k₂ a₁ a₂ b₁ b₂ rest₁ rest₂ K₁ K₂
+      by auto
+    have returned: ¬compare_claims ⟨Return v; K₁⟩ for v K₁
+      by (simp add: compare_claims.def)
+    have raised: ¬compare_claims ⟨Raise v; K₁⟩ for v K₁
+      by (simp add: compare_claims.def)
+    have physical: identical_visited M m (Known v) (Known w) if physically_equal header_shape M m v w True for v w
+      using that
+      by (simp add: identical_visited.def)
+    show ?thesis
+      using step
+      by (simp only: compare_inspecting_step.cases; safe; simp only: shape; safe;
+        blast intro: compare_replaces.intros returned raised physical)
+  qed
+
+  /// A snapshot step of a comparison from the pair `(a, b)` drops it when
+  /// `compare` finds the two physically equal, replaces one of its values,
+  /// drops a pair it concludes equal, descends into the pairs of their parts,
+  /// or leaves comparison.
+  lemma snapshot_compare_pair:
+    assumes step: ⟨Comparing k ((a, b) # rest); K⟩ ⟶[snapshot_compare_step M m slots contents] z
+      shows k = TotalCompare ∧ identical_visited M m a b ∧ z = ⟨Comparing k rest; K⟩ ∨
+        (∃a'. compare_replaces M m contents a a' ∧ z = ⟨Comparing k ((a', b) # rest); K⟩) ∨
+        (∃b'. compare_replaces M m contents b b' ∧ z = ⟨Comparing k ((a, b') # rest); K⟩) ∨
+        (∃r r'. represented M m a r ∧ represented M m b r' ∧
+          representation_order k r r' = Just (Concluded (Decided Equal)) ∧ z = ⟨Comparing k rest; K⟩) ∨
+        (∃r r' parts. represented M m a r ∧ represented M m b r' ∧
+          representation_order k r r' = Just (Descending parts) ∧ z = ⟨Comparing k (parts ++ rest); K⟩) ∨
+        ¬compare_claims z
+  proof -
+    have shape: ⟨Comparing k₁ ((a₁, b₁) # rest₁); K₁⟩ = ⟨Comparing k₂ ((a₂, b₂) # rest₂); K₂⟩ ⇔
+        k₁ = k₂ ∧ a₁ = a₂ ∧ b₁ = b₂ ∧ rest₁ = rest₂ ∧ K₁ = K₂
+      for k₁ k₂ a₁ a₂ b₁ b₂ rest₁ rest₂ K₁ K₂
+      by auto
+    consider (headed) ⟨Comparing k ((a, b) # rest); K⟩ ⟶[compare_head_step] z
+      | (inspected) ⟨Comparing k ((a, b) # rest); K⟩ ⟶[compare_inspecting_step M m slots] z
+      | (accessed) (∃a'. compare_replaces M m contents a a' ∧ z = ⟨Comparing k ((a', b) # rest); K⟩) ∨
+          (∃b'. compare_replaces M m contents b b' ∧ z = ⟨Comparing k ((a, b') # rest); K⟩)
+      using step
+      by (simp only: snapshot_compare_step.cases; safe; simp only: shape; safe;
+        blast intro: compare_replaces.intros)
+    then show ?thesis
+    proof cases
+      case headed
+      then show ?thesis
+        by (auto simp: compare_head_step.cases)
+    next
+      case inspected
+      then show ?thesis
+        by (rule compare_inspecting_pair)
+    next
+      case accessed
+      then show ?thesis
+        by blast
+    qed
+  qed
+
+  /// `compared_equal k M m slots contents x y`: a run of snapshot steps of
+  /// the comparison `k`, reading the memory `m` of the model `M`, the slots
+  /// `slots` of the predefined exceptions and the snapshot `contents` of the
+  /// cells, finds the values visited `x` and `y` equal: from a worklist whose
+  /// first pair they are, it empties the worklist.
+  def compared_equal : comparison → machine_memory σ ν α → σ → exception_slots → (location → maybe (value α)) →
+      visited α → visited α → prop where
+    compared_equal k M m slots contents x y =
+      ∃rest K. ⟨Comparing k ((x, y) # rest); K⟩ ⟶[(snapshot_compare_step M m slots contents)∗] ⟨Comparing k []; K⟩
+
+  /// Values that a comparison finds equal are physically equal values that
+  /// `compare` drops, are found equal after one of them is replaced, have
+  /// representations it concludes equal, or have representations whose parts
+  /// it finds equal in turn, in a run that empties the worklist of those
+  /// parts.
+  lemma compared_equal_cases:
+    assumes equal: compared_equal k M m slots contents x y
+      shows k = TotalCompare ∧ identical_visited M m x y ∨
+        (∃x'. compare_replaces M m contents x x' ∧ compared_equal k M m slots contents x' y) ∨
+        (∃y'. compare_replaces M m contents y y' ∧ compared_equal k M m slots contents x y') ∨
+        (∃r r'. represented M m x r ∧ represented M m y r' ∧
+          representation_order k r r' = Just (Concluded (Decided Equal))) ∨
+        ∃r r' parts rest K. represented M m x r ∧ represented M m y r' ∧
+          representation_order k r r' = Just (Descending parts) ∧
+          ⟨Comparing k (parts ++ rest); K⟩ ⟶[(snapshot_compare_step M m slots contents)∗] ⟨Comparing k []; K⟩
+  proof -
+    let ?R = snapshot_compare_step M m slots contents
+    obtain rest K where run: ⟨Comparing k ((x, y) # rest); K⟩ ⟶[?R∗] ⟨Comparing k []; K⟩
+      using equal
+      by (auto simp: compared_equal.def)
+    have ∀u v. u ⟶[?R∗] v ⇒ u = v ∨ ∃w. u ⟶[?R] w ∧ w ⟶[?R∗] v
+      by (induct rule: closure.induct[of ?R]) auto
+    then obtain z where step: ⟨Comparing k ((x, y) # rest); K⟩ ⟶[?R] z
+        and later: z ⟶[?R∗] ⟨Comparing k []; K⟩
+      using run
+      by auto
+    have claimed: ⊥ if ¬compare_claims z
+    proof -
+      have ⟨Comparing k []; K⟩ = z
+        using later that
+        by (rule snapshot_compare_unclaimed_run)
+      then show ⊥
+        using that
+        by (auto simp: compare_claims.def)
+    qed
+    have found: compared_equal k M m slots contents u v if ⟨Comparing k ((u, v) # rest); K⟩ ⟶[?R∗] ⟨Comparing k []; K⟩
+      for u v
+      using that
+      by (auto simp: compared_equal.def)
+    consider (shared) k = TotalCompare ∧ identical_visited M m x y
+      | (replaced_left) x' where compare_replaces M m contents x x' ∧ z = ⟨Comparing k ((x', y) # rest); K⟩
+      | (replaced_right) y' where compare_replaces M m contents y y' ∧ z = ⟨Comparing k ((x, y') # rest); K⟩
+      | (concluded) r r' where represented M m x r ∧ represented M m y r' ∧
+          representation_order k r r' = Just (Concluded (Decided Equal))
+      | (descended) r r' parts where represented M m x r ∧ represented M m y r' ∧
+          representation_order k r r' = Just (Descending parts) ∧ z = ⟨Comparing k (parts ++ rest); K⟩
+      | (unclaimed) ¬compare_claims z
+      using snapshot_compare_pair[OF step]
+      by blast
+    then show ?thesis
+    proof cases
+      case shared
+      then show ?thesis
+        by blast
+    next
+      case (replaced_left x')
+      then have compared_equal k M m slots contents x' y
+        using later found
+        by auto
+      then show ?thesis
+        using replaced_left
+        by blast
+    next
+      case (replaced_right y')
+      then have compared_equal k M m slots contents x y'
+        using later found
+        by auto
+      then show ?thesis
+        using replaced_right
+        by blast
+    next
+      case (concluded r r')
+      then show ?thesis
+        by blast
+    next
+      case (descended r r' parts)
+      then have ⟨Comparing k (parts ++ rest); K⟩ ⟶[?R∗] ⟨Comparing k []; K⟩
+        using later
+        by auto
+      then have ∃r r' parts rest K. represented M m x r ∧ represented M m y r' ∧
+          representation_order k r r' = Just (Descending parts) ∧ ⟨Comparing k (parts ++ rest); K⟩ ⟶[?R∗] ⟨Comparing k []; K⟩
+        using descended
+        by blast
+      then show ?thesis
+        by simp
+    next
+      case unclaimed
+      then show ?thesis
+        using claimed
+        by blast
+    qed
+  qed
+
+  /// A run that empties a worklist finds equal, pair by pair, the values of
+  /// two lists of one length whose pairs are put in front of it.
+  lemma compared_equal_zip:
+    assumes run: ⟨Comparing k (zip xs ys ++ rest); K⟩ ⟶[(snapshot_compare_step M m slots contents)∗]
+          ⟨Comparing k []; K⟩
+        and lengths: length xs = length ys
+      shows Relation.related (compared_equal k M m slots contents) xs ys
+  using run lengths
+  proof (induct xs arbitrary: ys)
+    case (Nil zs)
+    have empty: zs' = [] if 0 = length zs' for zs' : list (visited α)
+      using that
+      by (cases zs') auto
+    show ?case
+      using Nil.prems(2)
+      by (auto dest: empty)
+  next
+    case (Cons a tail zs)
+    obtain b others where shape: zs = b # others
+      using Cons.prems(2)
+      by (cases zs) auto
+    have whole: ⟨Comparing k ([(a, b)] ++ zip tail others ++ rest); K⟩
+        ⟶[(snapshot_compare_step M m slots contents)∗] ⟨Comparing k []; K⟩
+      using Cons.prems(1) shape
+      by simp
+    have first: compared_equal k M m slots contents a b
+      using whole
+      by (auto simp: compared_equal.def)
+    have later: ⟨Comparing k (zip tail others ++ rest); K⟩ ⟶[(snapshot_compare_step M m slots contents)∗]
+        ⟨Comparing k []; K⟩
+      using whole
+      by (rule compare_run_suffix)
+    show ?case
+      using Cons.IH[OF later] first shape Cons.prems(2)
+      by simp
+  qed
+
+  /// Identical values represented as immediates are one immediate: an
+  /// immediate has no components, so identity leaves it as it is.
+  lemma identical_immediates:
+    assumes same: identical header_shape M m v w
+        and left: represented M m (Known v) (Immediate i)
+        and right: represented M m (Known w) (Immediate j)
+      shows i = j
+  proof -
+    obtain R where bisimulation: sharing_bisimulation header_shape M m R
+        and related: R v w
+      using same
+      by (auto simp: identical.def)
+    have stored: ⊥ if represented M m (Known (Stored b)) r for b r
+      using that
+      by (auto simp: represented.cases)
+    have constant: xs = [] if represented M m (Known (Structured form xs)) (Immediate n) for form xs n
+      using that
+      by (auto simp: represented.cases)
+    have equal: v = w
+    proof -
+      have components_related R v w
+        using bisimulation related left right stored
+        by (auto simp: sharing_bisimulation.def)
+      then show ?thesis
+        using left right constant
+        by (auto simp: components_related.def represented.cases)
+    qed
+    show ?thesis
+      using represented_unique[OF left] right equal
+      by auto
+  qed
+
+  /// Immediates that a comparison finds equal, which it does not replace,
+  /// are of one value.
+  lemma compared_equal_immediate:
+    assumes equal: compared_equal k M m slots contents x y
+        and left: represented M m x (Immediate i)
+        and right: represented M m y (Immediate j)
+        and settled_left: ∀x'. ¬compare_replaces M m contents x x'
+        and settled_right: ∀y'. ¬compare_replaces M m contents y y'
+      shows i = j
+  proof -
+    have immediates: r = Immediate i ∧ r' = Immediate j if represented M m x r and represented M m y r' for r r'
+      using represented_unique[OF that(1) left] represented_unique[OF that(2) right]
+      by blast
+    consider (shared) v w where x = Known v ∧ y = Known w ∧ identical header_shape M m v w
+      | (concluded) r r' where represented M m x r ∧ represented M m y r' ∧
+        representation_order k r r' = Just (Concluded (Decided Equal))
+      | (descended) r r' parts where represented M m x r ∧ represented M m y r' ∧
+        representation_order k r r' = Just (Descending parts)
+      using compared_equal_cases[OF equal] settled_left settled_right
+      by (auto simp: identical_visited.def)
+    then show ?thesis
+    proof cases
+      case (shared v w)
+      then show ?thesis
+        using identical_immediates left right
+        by auto
+    next
+      case (concluded r r')
+      then show ?thesis
+        using immediates[of r r']
+        by auto
+    next
+      case (descended r r' parts)
+      then show ?thesis
+        using immediates[of r r']
+        by auto
+    qed
+  qed
+end
+
+/// The notation that prints the steps of this theory in the forms of
+/// [`MachineNotation`], with which it is read.
+bundle CompareStepNotation where
+  notation (output) compare_head_transition :
+      x:7 "⟶[" "compare_head_step" "]" y:7 at 6 = compare_head_step x y
+  notation (output) compare_inspecting_transition :
+      x:7 "⟶[" "compare_inspecting_step" M:1001 m:1001 slots:1001 "]" y:7 at 6 =
+    compare_inspecting_step M m slots x y
+  notation (output) compare_access_transition :
+      "⟨" c:0 ";" K:0 ";" m:0 ";" V:0 "⟩" "⟶[" "compare_access_step" M:1001 "]"
+        "⟨" c':0 ";" K':0 ";" m':0 ";" V':0 "⟩" at 6 =
+    compare_access_step M (mk_configuration c K) m V (mk_configuration c' K') m' V'
+  notation (output) compare_transition :
+      "(" t:0 "," s:0 ")" "⟶[" "compare_step" p:1001 M:1001 "]" "(" t':0 "," s':0 ")" "⊳" forks:7 at 6 =
+    compare_step p M t s t' s' forks
+  notation (output) snapshot_compare_transition :
+      x:7 "⟶[" "snapshot_compare_step" M:1001 m:1001 slots:1001 contents:1001 "]" y:7 at 6 =
+    snapshot_compare_step M m slots contents x y
+end

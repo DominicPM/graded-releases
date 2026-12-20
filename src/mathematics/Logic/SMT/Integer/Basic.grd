@@ -1,0 +1,187 @@
+/// Integer values and the rounding of bounds on integer variables of the
+/// simplex procedure.
+///
+/// A simplex variable of integer sort takes integer values in every model.
+/// So a bound $s + d\delta$ on it, asserted by the literal of an atom with a
+/// rational constant, may be rounded to the nearest integer on its side:
+/// [`round_down`] gives the greatest integer at or below the bound and
+/// [`round_up`] the least integer at or above it. Rounding changes a bound
+/// exactly when the bound is not an integer value ([`integral_value`]),
+/// and every such change is the split of a branch tree of
+/// [`theory@Logic.SMT.Integer.Certificate`] whose other branch contradicts
+/// the literal. [`assert_rounded`] asserts the bounds of literals rounded on
+/// integer variables, which are marked in an array of flags.
+///
+/// When the simplex procedure finds a feasible assignment, branch and bound
+/// looks for an integer variable whose value is not an integer
+/// ([`choose_fractional`]). Among such variables it prefers one with both
+/// bounds, and of those the one whose bounds are closest together, as Z3
+/// does: few integers lie between its bounds, so few splits fix it. The
+/// variables are taken in turn, as cvc5 takes them, from the variable after
+/// the last one branched on; branching again and again on one unbounded
+/// variable need not end, even when a split on another would. The value
+/// lies strictly between the integers $k$ and $k + 1$, where $k$ is the
+/// value rounded down, so [`branch`] requests the split
+/// $x \le k \lor x \ge k + 1$, which excludes it.
+theory Logic.SMT.Integer.Basic where
+
+open import Algebra.Field.Floor
+open import Algebra.LinearInequalities.Infinitesimal
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Floor
+import Arithmetic.Rational.Order
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+open import Data.Maybe.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+open import Logic.SMT.Integer.Check
+open import Logic.SMT.Linear.Atoms
+open import Logic.SMT.Linear.Basic
+open import Logic.SMT.Linear.Bounds
+open import Logic.SMT.Linear.Simplex
+open import Logic.SMT.Linear.Tableau
+open import Order.Linear
+
+/// Integer values among perturbed values.
+section Integer values
+
+/// Whether a rational is an integer: its floor, read back as a rational,
+/// is itself.
+def integer_valued : ℚ → bool where
+  integer_valued q = (rational (floor_by_division q) == q)
+
+/// The test decides whether a rational is an integer: a rational equal to
+/// the image of its floor is an integer, and an integer is its own floor.
+lemma integer_valued_iff:
+  fixes q : ℚ
+  shows integer_valued q = True ⇔ is_integer q
+proof
+  assume integer_valued q = True
+  then have q = of_int (floor_by_division q)
+    by (simp add: integer_valued.def rational.def of_int_fraction)
+  then show is_integer q
+    by (auto simp add: is_integer.def)
+next
+  assume is_integer q
+  then obtain k where value: q = of_int k
+    by (auto simp add: is_integer.def)
+  then show integer_valued q = True
+    by (simp add: integer_valued.def rational.def of_int_fraction[symmetric] floor_by_division_floor)
+qed
+
+/// Whether the perturbed value $s + d\delta$ is an integer: $d$ is zero and
+/// $s$ is an integer.
+def integral_value : ℚ → ℚ → bool where
+  integral_value s d = (d == 0 && integer_valued s)
+
+/// Rounding the bounds of integer variables.
+section Rounding
+
+/// The greatest integer at or below the perturbed value $s + d\delta$: the
+/// integer below $s$, which is $\lceil s \rceil - 1$, when $d$ is negative,
+/// and $\lfloor s \rfloor$ otherwise.
+def round_down : ℚ → ℚ → ℤ where
+  round_down s d = (if d <? 0 then ceiling_by_division s - 1 else floor_by_division s)
+
+/// The least integer at or above the perturbed value $s + d\delta$: the
+/// integer above $s$, which is $\lfloor s \rfloor + 1$, when $d$ is
+/// positive, and $\lceil s \rceil$ otherwise.
+def round_up : ℚ → ℚ → ℤ where
+  round_up s d = (if 0 <? d then floor_by_division s + 1 else ceiling_by_division s)
+
+/// Assert the bound of literal `l` on the simplex state as
+/// [`assert_literal`] does, but rounded to an integer when the variable of
+/// its atom is integral by the flags `integral`: an upper bound by
+/// [`round_down`] and a lower bound by [`round_up`].
+def assert_rounded : simplex → atoms → array bool → ℕ → simplex × ℕ where
+  assert_rounded s m integral l =
+    (let a = Literal.variable l in
+     case variable_code m a of
+       Zero ⇒ (s, 0)
+     | Suc v ⇒
+         (if default False (get integral v) then
+            (let c = constant_at m a in
+             let strict = strict_at m a in
+             if Literal.is_negative l then
+               assert_lower_bound s v (rational (round_up c (lower_part strict))) 0 l
+             else assert_upper_bound s v (rational (round_down c (upper_part strict))) 0 l)
+          else assert_literal s m l))
+
+/// Branch and bound.
+section Branching
+
+/// The width $u - l$ of the bounds $l \le x \le u$ of variable `v`, on
+/// their standard parts, when it has both bounds.
+def bound_width : bounds → ℕ → maybe ℚ where
+  bound_width b v =
+    (case lower_bound b v of
+       Nothing ⇒ Nothing
+     | Just (Delta l _) ⇒
+         (case upper_bound b v of
+            Nothing ⇒ Nothing
+          | Just (Delta u _) ⇒ Just (u - l)))
+
+/// Whether a variable with the bound width `w` is a better variable to
+/// branch on than the candidate with code `best` and bound width `width`:
+/// any variable is better than no candidate, and of two variables the one
+/// whose bounds are narrower, a variable without both bounds being no
+/// better than any other.
+fun narrower_bounds : maybe ℚ → ℕ → maybe ℚ → bool where
+  narrower_bounds _ Zero _ = True |
+  narrower_bounds Nothing (Suc _) _ = False |
+  narrower_bounds (Just _) (Suc _) Nothing = True |
+  narrower_bounds (Just w) (Suc _) (Just width) = w <? width
+
+/// Scan the `count` variables from `v` on for an integer variable to
+/// branch on, from the candidate with code `best`, zero for none and
+/// `u + 1` for variable `u`, and bound width `width`. A variable that is
+/// integral by the flags `integral` and whose value is not an integer
+/// replaces the candidate when its bounds are narrower.
+fun scan_fractional :
+    bounds → array bool → assignment → ℕ → ℕ → ℕ → maybe ℚ → ℕ × maybe ℚ where
+  scan_fractional _ _ _ Zero _ best width = (best, width) |
+  scan_fractional b integral x (Suc count) v best width =
+    (let s = default 0 (get (standard_parts x) v) in
+     let d = default 0 (get (infinitesimal_parts x) v) in
+     if default False (get integral v) && notb (integral_value s d) then
+       (let w = bound_width b v in
+        if narrower_bounds w best width then
+          scan_fractional b integral x count (Suc v) (Suc v) w
+        else scan_fractional b integral x count (Suc v) best width)
+     else scan_fractional b integral x count (Suc v) best width)
+
+/// The code of the integer variable to branch on among the first `count`
+/// variables, zero for none and `v + 1` for variable `v`. The candidates
+/// are the variables integral by the flags `integral` whose values are not
+/// integers, taken in turn from `start` and on from the first variable
+/// after the last. The choice is the first candidate with the narrowest
+/// bounds, when some candidate has both bounds, and the first candidate
+/// otherwise.
+def choose_fractional : bounds → array bool → assignment → ℕ → ℕ → ℕ where
+  choose_fractional b integral x count start =
+    (let (best, width) = scan_fractional b integral x (count - start) start 0 Nothing in
+     let (chosen, _) = scan_fractional b integral x start 0 best width in
+     chosen)
+
+/// The split that excludes the value of an integer variable of a simplex
+/// state whose value is not an integer, chosen by [`choose_fractional`]
+/// from the variable `start` on: the variable $x$ and the value $k$
+/// rounded down, for the atom $x \le k$, whose complement holds of
+/// integers exactly when $x \ge k + 1$. Nothing when every integer
+/// variable has an integer value.
+def branch : simplex → array bool → ℕ → maybe (ℕ × ℤ) where
+  branch e integral start =
+    (let x = values e in
+     case choose_fractional (limits e) integral x (variable_count (table e)) start of
+       Zero ⇒ Nothing
+     | Suc v ⇒
+         Just
+           (v, round_down (default 0 (get (standard_parts x) v))
+                 (default 0 (get (infinitesimal_parts x) v))))

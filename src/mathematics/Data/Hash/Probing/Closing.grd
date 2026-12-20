@@ -1,0 +1,1772 @@
+/// Closing the hole that deleting an entry leaves in the table of a hash map.
+///
+/// Clearing the slot of a deleted entry would stop the probes for later
+/// entries of the same run at the hole. Following Knuth's Algorithm R,
+/// [`Data.Hash.Map.close_from`] instead scans on from the hole, moving back
+/// into it every entry whose home slot does not lie after the hole and up to
+/// the scanned slot, until it meets a vacant slot. Measured in steps from a
+/// common slot, probes add their offsets ([`probe_slot_offset`],
+/// [`probe_slot_eq`]) and the cyclic interval test of the scan compares steps
+/// ([`between_probe`]). A slot is [placed][`placed`] for a home slot when the
+/// probe from the home meets it after occupied slots only, and moving a
+/// reference keeps the references distinct and referring to the same entries
+/// ([`codes_move`]). The invariant [`closing`] of the scan holds at its start
+/// ([`closing_start`]) and is kept by skipping or moving an entry
+/// ([`closing_skip`], [`closing_move`]), so that each step of the scan
+/// continues it ([`closing_step`]); when the scan meets a vacant slot,
+/// clearing the hole leaves a [closed][`closed`] table ([`closing_stop`]).
+/// Closing the hole that deleting an entry leaves therefore closes up the
+/// table ([`close_from_closes`], [`close_from_entry`]). Everything holds at
+/// grade $I$.
+theory Data.Hash.Probing.Closing where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+open import Data.Hash.Basic
+open import Data.Hash.Map
+open import Data.Hash.Probing.Basic
+open import Data.Hash.Probing.Insertion
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Order.Linear
+
+/// Probes from a common slot measured in steps, and the runs after a hole.
+section Steps
+
+/// Probing from a slot of the table adds the number of steps, less the
+/// number of slots once the probe has passed the last slot.
+lemma probe_slot_offset:
+  assumes inside: i < c
+      and steps: t < c
+    shows probe_slot c i t = (if i + t <? c then i + t else i + t - c)
+proof (cases (i + t < c))
+  case True
+  have (i + t <? c) = True
+    using True
+    by simp
+  then show ?thesis
+    using probe_slot_straight[OF True]
+    by simp
+next
+  case False
+  have split: t = (c - i) + (i + t - c)
+    using False inside
+    by omega
+  have bound: 0 + (i + t - c) < c
+    using steps inside
+    by omega
+  have (i + t <? c) = False
+    using False
+    by (simp; omega)
+  then show ?thesis
+    using split probe_slot_add[of c i (c - i) (i + t - c)] probe_slot_wrap[OF inside]
+      probe_slot_straight[OF bound]
+    by simp
+qed
+
+/// Probing from a slot of the table through every slot returns to it.
+lemma probe_slot_full:
+  assumes inside: i < c
+    shows probe_slot c i c = i
+proof -
+  have bound: 0 + i < c
+    using inside
+    by omega
+  have c = (c - i) + i
+    using inside
+    by omega
+  then show ?thesis
+    using probe_slot_add[of c i (c - i) i] probe_slot_wrap[OF inside] probe_slot_straight[OF bound]
+    by simp
+qed
+
+/// Probing as many more steps as there are slots meets the same slot.
+lemma probe_slot_cycle:
+  assumes inside: i < c
+    shows probe_slot c i (t + c) = probe_slot c i t
+using probe_slot_add[of c i t c] probe_slot_full[OF probe_slot_below[OF inside, of t]]
+by simp
+
+/// Within as many steps as there are slots, probing from a slot of the
+/// table meets each slot at most once.
+lemma probe_slot_injective:
+  assumes inside: i < c
+      and first: s < c
+      and second: t < c
+      and same: probe_slot c i s = probe_slot c i t
+    shows s = t
+using same probe_slot_offset[OF inside first] probe_slot_offset[OF inside second] inside first
+  second
+by (cases (i + s <? c); cases (i + t <? c); simp; omega)
+
+/// Distinct steps below the number of slots probe distinct slots.
+lemma probe_slot_apart:
+  assumes inside: i < c
+      and early: s < c
+      and late: t < c
+      and apart: s ≠ t
+    shows probe_slot c i s ≠ probe_slot c i t
+proof
+  assume probe_slot c i s = probe_slot c i t
+  then have s = t
+    by (rule probe_slot_injective[OF inside early late])
+  then show ⊥
+    using apart
+    by simp
+qed
+
+/// Two probes from a slot of the table, of fewer than twice as many steps
+/// as there are slots and of fewer steps than there are slots, meet the same
+/// slot exactly when their steps differ by nothing or by the number of
+/// slots.
+lemma probe_slot_eq:
+  assumes inside: i < c
+      and first: x < c + c
+      and second: y < c
+    shows probe_slot c i x = probe_slot c i y ⇔ (x = y ∨ x = y + c)
+proof (cases (x < c))
+  case True
+  have probe_slot c i x = probe_slot c i y ⇒ x = y
+    using probe_slot_injective[OF inside True second]
+    by simp
+  then show ?thesis
+    using True
+    by auto
+next
+  case False
+  have shifted: x = (x - c) + c
+    using False
+    by omega
+  have below: x - c < c
+    using first False
+    by omega
+  have cycled: probe_slot c i x = probe_slot c i (x - c)
+    using probe_slot_cycle[OF inside, of (x - c)] shifted
+    by simp
+  have same: probe_slot c i x = probe_slot c i y ⇔ x - c = y
+    using cycled probe_slot_injective[OF inside below second]
+    by auto
+  have steps: x - c = y ⇔ (x = y ∨ x = y + c)
+    using False second
+    by omega
+  show ?thesis
+    using same steps
+    by simp
+qed
+
+/// The home slot lies after the hole, up to the scanned slot, cyclically.
+lemma between_true:
+  shows between hole k h = True ⇔
+    ((hole < k ∧ hole < h ∧ h ≤ k) ∨ (¬hole < k ∧ (hole < h ∨ h ≤ k)))
+by (cases (hole <? k); cases (hole <? h); cases (h ≤? k); auto simp: between.def)
+
+/// Measured in steps from a common slot, a home slot lies after a hole and
+/// up to a later scanned slot exactly when its steps lie between theirs.
+lemma between_probe:
+  assumes inside: i < c
+      and order: a < b
+      and bound: b < c
+      and home_steps: r < c
+    shows between (probe_slot c i a) (probe_slot c i b) (probe_slot c i r) = True
+      ⇔ (a < r ∧ r ≤ b)
+proof -
+  have early: a < c
+    using order bound
+    by omega
+  show ?thesis
+    using between_true[of (probe_slot c i a) (probe_slot c i b) (probe_slot c i r)]
+      probe_slot_offset[OF inside early] probe_slot_offset[OF inside bound]
+      probe_slot_offset[OF inside home_steps] order bound home_steps inside
+    by (cases (i + a <? c); cases (i + b <? c); cases (i + r <? c); simp; omega)
+qed
+
+/// Slots placed for a home slot, reached from it after occupied slots only.
+section Placement
+
+/// Slot `p` is placed for home slot `h` when the probe from `h` meets `p`
+/// within as many steps as there are slots, after occupied slots only.
+def placed : Array.array ℕ → ℕ → ℕ → prop where
+  placed slots h p =
+    (∃d. d < Array.length slots ∧ probe_slot (Array.length slots) h d = p ∧
+       (∀u. u < d ⇒ code_at slots (probe_slot (Array.length slots) h u) ≠ 0))
+
+/// The probe from a slot reaches an entry exactly when a slot referring to
+/// the entry is placed for it.
+lemma reaches_placed:
+  shows reaches table h f ⇔ (∃p. code_at table p = Suc f ∧ placed table h p)
+by (auto simp: reaches.def placed.def)
+
+/// Measured in steps from a common slot `i` of a table of `c` slots, a slot
+/// is placed for a home slot when the probe from the home reaches it within
+/// the table, with or without passing slot `i`, after occupied slots only.
+lemma placed_within:
+  assumes size: Array.length table = c
+      and inside: i < c
+      and home_steps: r < c
+      and slot_steps: t < c
+    shows placed table (probe_slot c i r) (probe_slot c i t) ⇔
+      (∃d. d < c ∧ (r + d = t ∨ r + d = t + c) ∧
+        (∀u. u < d ⇒ code_at table (probe_slot c i (r + u)) ≠ 0))
+proof -
+  have moved: probe_slot c (probe_slot c i r) u = probe_slot c i (r + u) for u
+    using probe_slot_add[of c i r u]
+    by simp
+  have meets: probe_slot c i (r + d) = probe_slot c i t ⇔ (r + d = t ∨ r + d = t + c)
+      if steps: d < c for d
+  proof -
+    have bound: r + d < c + c
+      using home_steps steps
+      by omega
+    show ?thesis
+      by (rule probe_slot_eq[OF inside bound slot_steps])
+  qed
+  show ?thesis
+    using moved meets size
+    by (auto simp: placed.def)
+qed
+
+/// A slot placed for a home slot stays placed in a table of as many slots
+/// in which every occupied slot is occupied.
+lemma placed_mono:
+  assumes place: placed table h p
+      and size: Array.length other = Array.length table
+      and kept: ∀q. code_at table q ≠ 0 ⇒ code_at other q ≠ 0
+    shows placed other h p
+proof -
+  obtain d where steps: d < Array.length table
+             and meets: probe_slot (Array.length table) h d = p
+             and run: ∀u. u < d ⇒ code_at table (probe_slot (Array.length table) h u) ≠ 0
+    using place
+    by (auto simp: placed.def)
+  have ∀u. u < d ⇒ code_at other (probe_slot (Array.length table) h u) ≠ 0
+    using run kept
+    by blast
+  then show ?thesis
+    using steps meets size
+    by (auto simp: placed.def)
+qed
+
+/// Measured in steps from slot `i`, a run of occupied slots from step `r`
+/// to step `t` that meets step `x` meets every later step `y` before `t`,
+/// cyclically; so it avoids step `x` when step `y` is vacant.
+lemma run_avoids:
+  assumes inside: i < c
+      and home_steps: r < c
+      and slot_steps: t < c
+      and target: y < c
+      and steps: d < c
+      and ends: r + d = t ∨ r + d = t + c
+      and order: (x ≤ y ∧ y < t) ∨ (t < x ∧ x ≤ y)
+      and run: ∀u. u < d ⇒ code_at table (probe_slot c i (r + u)) ≠ 0
+      and vacant: code_at table (probe_slot c i y) = 0
+      and before: u < d
+    shows probe_slot c i (r + u) ≠ probe_slot c i x
+proof
+  assume hit: probe_slot c i (r + u) = probe_slot c i x
+  have bound: r + u < c + c
+    using home_steps steps before
+    by omega
+  have early: x < c
+    using order target
+    by omega
+  have offsets: r + u = x ∨ r + u = x + c
+    using hit probe_slot_eq[OF inside bound early]
+    by simp
+  have later: u + (y - x) < d
+    using offsets ends order slot_steps target before
+    by omega
+  have occupied: code_at table (probe_slot c i (r + (u + (y - x)))) ≠ 0
+    using run later
+    by blast
+  have r + (u + (y - x)) = y ∨ r + (u + (y - x)) = y + c
+    using offsets order
+    by omega
+  then have probe_slot c i (r + (u + (y - x))) = probe_slot c i y
+    using probe_slot_cycle[OF inside, of y]
+    by auto
+  then show ⊥
+    using occupied vacant
+    by simp
+qed
+
+/// Measured in steps from slot `i`, a slot placed for a home slot stays
+/// placed in a table of as many slots that keeps occupied every occupied
+/// slot but the one `x` steps from `i`, when the slot `y` steps from `i` is
+/// vacant and lies cyclically from step `x` on and before the placed slot.
+lemma placed_clear:
+  assumes size: Array.length table = c
+      and other_size: Array.length other = c
+      and inside: i < c
+      and home_steps: r < c
+      and slot_steps: t < c
+      and target: y < c
+      and order: (x ≤ y ∧ y < t) ∨ (t < x ∧ x ≤ y)
+      and vacant: code_at table (probe_slot c i y) = 0
+      and kept: ∀q. q ≠ probe_slot c i x ⇒ code_at table q ≠ 0 ⇒ code_at other q ≠ 0
+      and place: placed table (probe_slot c i r) (probe_slot c i t)
+    shows placed other (probe_slot c i r) (probe_slot c i t)
+proof -
+  obtain d where steps: d < c
+             and ends: r + d = t ∨ r + d = t + c
+             and run: ∀u. u < d ⇒ code_at table (probe_slot c i (r + u)) ≠ 0
+    using place placed_within[OF size inside home_steps slot_steps]
+    by auto
+  have new_run: code_at other (probe_slot c i (r + u)) ≠ 0 if before: u < d for u
+  proof -
+    have avoid: probe_slot c i (r + u) ≠ probe_slot c i x
+      by (rule run_avoids[OF inside home_steps slot_steps target steps ends order run vacant
+        before])
+    have code_at table (probe_slot c i (r + u)) ≠ 0
+      using run before
+      by blast
+    then show ?thesis
+      using kept avoid
+      by blast
+  qed
+  show ?thesis
+    using placed_within[OF other_size inside home_steps slot_steps] steps ends new_run
+    by blast
+qed
+
+/// Measured in steps from slot `i`, when the slot `b` steps from `i` is
+/// placed for a home slot that does not lie after an earlier step `a` and up
+/// to step `b`, the probe from the home meets step `a` first: that slot is
+/// placed for the home in a table of as many slots that keeps occupied every
+/// occupied slot but the one at step `b`.
+lemma placed_before:
+  assumes size: Array.length table = c
+      and other_size: Array.length other = c
+      and inside: i < c
+      and home_steps: r < c
+      and order: a < b
+      and scan_inside: b < c
+      and outside: r ≤ a ∨ b < r
+      and kept: ∀q. q ≠ probe_slot c i b ⇒ code_at table q ≠ 0 ⇒ code_at other q ≠ 0
+      and place: placed table (probe_slot c i r) (probe_slot c i b)
+    shows placed other (probe_slot c i r) (probe_slot c i a)
+proof -
+  have early: a < c
+    using order scan_inside
+    by omega
+  obtain d where steps: d < c
+             and ends: r + d = b ∨ r + d = b + c
+             and run: ∀u. u < d ⇒ code_at table (probe_slot c i (r + u)) ≠ 0
+    using place placed_within[OF size inside home_steps scan_inside]
+    by auto
+  have shift: b - a ≤ d ∧ d - (b - a) < c ∧
+      (r + (d - (b - a)) = a ∨ r + (d - (b - a)) = a + c)
+    using ends outside order steps home_steps
+    by omega
+  have new_run: code_at other (probe_slot c i (r + u)) ≠ 0 if before: u < d - (b - a) for u
+  proof -
+    have inner: u < d
+      using before shift
+      by omega
+    have bound: r + u < c + c
+      using home_steps steps inner
+      by omega
+    have offsets: ¬(r + u = b ∨ r + u = b + c)
+      using before shift ends steps order
+      by omega
+    have probe_slot c i (r + u) ≠ probe_slot c i b
+      using offsets probe_slot_eq[OF inside bound scan_inside]
+      by simp
+    moreover have code_at table (probe_slot c i (r + u)) ≠ 0
+      using run inner
+      by blast
+    ultimately show ?thesis
+      using kept
+      by blast
+  qed
+  show ?thesis
+    using placed_within[OF other_size inside home_steps early] shift new_run
+    by blast
+qed
+
+/// Measured in steps from slot `i`, when the slots before step `b` are
+/// occupied, the slot at step `b` is placed for every home step after a hole
+/// at step `a` and up to `b`, with the hole cleared.
+lemma placed_after_hole:
+  assumes size: Array.length table = c
+      and inside: i < c
+      and scan_inside: b < c
+      and after: a < r
+      and within: r ≤ b
+      and run: ∀t. t < b ⇒ code_at table (probe_slot c i t) ≠ 0
+    shows placed (Array.set table (probe_slot c i a) 0) (probe_slot c i r) (probe_slot c i b)
+proof -
+  have home_steps: r < c
+    using within scan_inside
+    by omega
+  have early: a < c
+    using after home_steps
+    by omega
+  have new_run: code_at (Array.set table (probe_slot c i a) 0) (probe_slot c i (r + u)) ≠ 0
+      if before: u < b - r for u
+  proof -
+    have short: r + u < b
+      using before within
+      by omega
+    have bound: r + u < c
+      using short scan_inside
+      by omega
+    have other: a ≠ r + u
+      using after
+      by omega
+    have apart: probe_slot c i a ≠ probe_slot c i (r + u)
+      by (rule probe_slot_apart[OF inside early bound other])
+    have code_at table (probe_slot c i (r + u)) ≠ 0
+      using run short
+      by blast
+    then show ?thesis
+      using code_at_set_other[OF apart, of table 0]
+      by simp
+  qed
+  have steps: b - r < c ∧ r + (b - r) = b
+    using within scan_inside
+    by omega
+  have size_cleared: Array.length (Array.set table (probe_slot c i a) 0) = c
+    using size
+    by simp
+  show ?thesis
+    using placed_within[OF size_cleared inside home_steps scan_inside] steps new_run
+    by blast
+qed
+
+/// In a formed table, every slot referring to an entry is placed for the
+/// home slot of the entry.
+lemma formed_placed:
+  assumes formed: table_formed m
+      and coded: code_at (slots m) p = Suc g
+    shows placed (slots m) (home (capacity m) (stored_hash m g)) p
+proof -
+  have below: codes_below (slots m) (count m)
+      and distinct: codes_distinct (slots m)
+      and reach: ∀g. g < count m ⇒ reaches (slots m) (home (capacity m) (stored_hash m g)) g
+    using formed
+    by (simp add: table_formed.def)
+  have g < count m
+    by (rule codes_below_entry[OF below coded])
+  then have reaches (slots m) (home (capacity m) (stored_hash m g)) g
+    using reach
+    by blast
+  then obtain q where slot_code: code_at (slots m) q = Suc g
+                  and place: placed (slots m) (home (capacity m) (stored_hash m g)) q
+    using reaches_placed[of (slots m) (home (capacity m) (stored_hash m g)) g]
+    by auto
+  have equal: code_at (slots m) q = code_at (slots m) p
+    using slot_code coded
+    by simp
+  have occupied: code_at (slots m) q ≠ 0
+    using slot_code
+    by simp
+  have q = p
+    by (rule codes_distinct_same[OF distinct equal occupied])
+  then show ?thesis
+    using place
+    by simp
+qed
+
+/// Clearing, writing and moving references: vacancies and references.
+section Writing
+
+/// An occupied slot lies within the table.
+lemma occupied_below:
+  assumes occupied: code_at table p ≠ 0
+    shows p < Array.length table
+proof -
+  have Array.get table p ≠ Nothing
+    using occupied
+    by (auto simp: code_at.def)
+  then show ?thesis
+    using Array.get_none_iff[of table p]
+    by (simp; omega)
+qed
+
+/// Writing a reference into a slot of the table keeps every occupied slot
+/// occupied.
+lemma occupied_write:
+  assumes inside: j < Array.length table
+      and occupied: code_at table q ≠ 0
+    shows code_at (Array.set table j (Suc x)) q ≠ 0
+proof (cases (j = q))
+  case True
+  have at_slot: j = q
+    using True
+    by simp
+  show ?thesis
+    using code_at_fill_same[OF inside, of (Suc x)] at_slot
+    by simp
+next
+  case False
+  have apart: j ≠ q
+    using False
+    by simp
+  show ?thesis
+    using code_at_set_other[OF apart, of table (Suc x)] occupied
+    by simp
+qed
+
+/// Writing a slot keeps every other occupied slot occupied.
+lemma occupied_set_other:
+  assumes apart: q ≠ j
+      and occupied: code_at table q ≠ 0
+    shows code_at (Array.set table j x) q ≠ 0
+proof -
+  have away: j ≠ q
+    using apart
+    by auto
+  show ?thesis
+    using code_at_set_other[OF away, of table x] occupied
+    by simp
+qed
+
+/// Filling a cleared slot `j` again and then clearing a slot `k` keeps
+/// occupied every slot but `k` that is occupied with `j` cleared.
+lemma occupied_refill:
+  assumes inside: j < Array.length table
+      and apart: q ≠ k
+      and occupied: code_at (Array.set table j 0) q ≠ 0
+    shows code_at (Array.set (Array.set table j (Suc x)) k 0) q ≠ 0
+proof -
+  have away: j ≠ q
+  proof
+    assume j = q
+    then show ⊥
+      using occupied code_at_fill_same[OF inside, of 0]
+      by simp
+  qed
+  have code_at table q ≠ 0
+    using code_at_set_other[OF away, of table 0] occupied
+    by simp
+  then have code_at (Array.set table j (Suc x)) q ≠ 0
+    by (rule occupied_write[OF inside])
+  then show ?thesis
+    by (rule occupied_set_other[OF apart])
+qed
+
+/// Clearing an occupied slot of the table leaves one vacancy more.
+lemma vacancies_clear:
+  assumes inside: j < Array.length table
+      and occupied: code_at table j = Suc e
+    shows vacancies (Array.set table j 0) = Suc (vacancies table)
+proof -
+  obtain x where read: Array.get table j = Just x
+    using Array.get_exists[OF inside]
+    by auto
+  have back: Array.set table j (Suc e) = table
+    using read occupied Array.set_get[of table j (Suc e)]
+    by (simp add: code_at.def)
+  have vacant: code_at (Array.set table j 0) j = 0
+    by (rule code_at_fill_same[OF inside])
+  have still: j < Array.length (Array.set table j 0)
+    using inside
+    by simp
+  show ?thesis
+    using vacancies_fill[OF vacant still, of e] back
+    by simp
+qed
+
+/// Writing a reference into an occupied slot of the table keeps the
+/// vacancies.
+lemma vacancies_replace:
+  assumes inside: j < Array.length table
+      and occupied: code_at table j = Suc e
+    shows vacancies (Array.set table j (Suc f)) = vacancies table
+proof -
+  have vacant: code_at (Array.set table j 0) j = 0
+    by (rule code_at_fill_same[OF inside])
+  have still: j < Array.length (Array.set table j 0)
+    using inside
+    by simp
+  show ?thesis
+    using vacancies_fill[OF vacant still, of f] vacancies_clear[OF inside occupied]
+    by simp
+qed
+
+/// Clearing a slot keeps the references below a bound and distinct.
+lemma codes_clear:
+  shows (codes_below table n ⇒ codes_below (Array.set table j 0) n) ∧
+    (codes_distinct table ⇒ codes_distinct (Array.set table j 0))
+proof -
+  have same: code_at (Array.set table j 0) p = code_at table p
+      if occupied: code_at (Array.set table j 0) p ≠ 0 for p
+  proof (cases (j = p))
+    case True
+    have at_slot: j = p
+      using True
+      by simp
+    have p < Array.length (Array.set table j 0)
+      by (rule occupied_below[OF occupied])
+    then have inside: j < Array.length table
+      using at_slot
+      by simp
+    have code_at (Array.set table j 0) j = 0
+      by (rule code_at_fill_same[OF inside])
+    then show ?thesis
+      using occupied at_slot
+      by simp
+  next
+    case False
+    have apart: j ≠ p
+      using False
+      by simp
+    show ?thesis
+      by (rule code_at_set_other[OF apart])
+  qed
+  have below: codes_below (Array.set table j 0) n if old: codes_below table n
+  proof -
+    have f < n if coded: code_at (Array.set table j 0) p = Suc f for p f
+    proof -
+      have occupied: code_at (Array.set table j 0) p ≠ 0
+        using coded
+        by simp
+      have code_at table p = Suc f
+        using same[OF occupied] coded
+        by simp
+      then show ?thesis
+        by (rule codes_below_entry[OF old])
+    qed
+    then show ?thesis
+      by (simp add: codes_below.def; blast)
+  qed
+  have distinct: codes_distinct (Array.set table j 0) if old: codes_distinct table
+  proof -
+    have p = q
+        if equal: code_at (Array.set table j 0) p = code_at (Array.set table j 0) q
+        and occupied: code_at (Array.set table j 0) p ≠ 0
+        for p q
+    proof -
+      have occupied_q: code_at (Array.set table j 0) q ≠ 0
+        using equal occupied
+        by simp
+      have equal_old: code_at table p = code_at table q
+        using equal same[OF occupied] same[OF occupied_q]
+        by simp
+      have occupied_old: code_at table p ≠ 0
+        using occupied same[OF occupied]
+        by simp
+      show ?thesis
+        by (rule codes_distinct_same[OF old equal_old occupied_old])
+    qed
+    then show ?thesis
+      by (simp add: codes_distinct.def; blast)
+  qed
+  show ?thesis
+    using below distinct
+    by blast
+qed
+
+/// A table whose slots refer to the entries that those of another table
+/// refer to, exchanged by an involution of the slots, keeps their bound,
+/// their distinctness and the entries referred to.
+lemma codes_exchange:
+  assumes moved: ∀p. code_at other p = code_at table (exchange p)
+      and involution: ∀p. exchange (exchange p) = p
+    shows (codes_below table n ⇒ codes_below other n) ∧
+      (codes_distinct table ⇒ codes_distinct other) ∧
+      (∀g. (∃p. code_at other p = Suc g) ⇔ (∃p. code_at table p = Suc g))
+proof -
+  have below: codes_below other n if old: codes_below table n
+  proof -
+    have e < n if coded: code_at other p = Suc e for p e
+    proof -
+      have code_at table (exchange p) = Suc e
+        using moved coded
+        by simp
+      then show ?thesis
+        by (rule codes_below_entry[OF old])
+    qed
+    then show ?thesis
+      by (simp add: codes_below.def; blast)
+  qed
+  have distinct: codes_distinct other if old: codes_distinct table
+  proof -
+    have p = q
+        if equal: code_at other p = code_at other q
+        and occupied: code_at other p ≠ 0
+        for p q
+    proof -
+      have equal_old: code_at table (exchange p) = code_at table (exchange q)
+        using moved equal
+        by simp
+      have occupied_old: code_at table (exchange p) ≠ 0
+        using moved occupied
+        by simp
+      have exchange p = exchange q
+        by (rule codes_distinct_same[OF old equal_old occupied_old])
+      then have exchange (exchange p) = exchange (exchange q)
+        by simp
+      then show ?thesis
+        using involution
+        by simp
+    qed
+    then show ?thesis
+      by (simp add: codes_distinct.def; blast)
+  qed
+  have referenced: (∃p. code_at other p = Suc g) ⇔ (∃p. code_at table p = Suc g) for g
+  proof
+    assume ∃p. code_at other p = Suc g
+    then obtain p where found: code_at other p = Suc g
+      by auto
+    have code_at table (exchange p) = Suc g
+      using moved found
+      by simp
+    then show ∃p. code_at table p = Suc g
+      by blast
+  next
+    assume ∃p. code_at table p = Suc g
+    then obtain p where found: code_at table p = Suc g
+      by auto
+    have code_at other (exchange p) = Suc g
+      using moved involution found
+      by simp
+    then show ∃p. code_at other p = Suc g
+      by blast
+  qed
+  show ?thesis
+    using below distinct referenced
+    by blast
+qed
+
+/// Exchanging two slots twice leaves every slot in place.
+lemma exchange_involution:
+  fixes x y p : ℕ
+  shows (λq. q)(x := y)(y := x) ((λq. q)(x := y)(y := x) p) = p
+proof (cases (x = y))
+  case True
+  then show ?thesis
+    by (cases (p = y); simp)
+next
+  case False
+  have apart: x ≠ y ∧ y ≠ x
+    using False
+    by auto
+  show ?thesis
+    using apart
+    by (cases (p = x); cases (p = y); simp)
+qed
+
+/// Moving the reference in slot `y` into the vacant slot `x` keeps the
+/// references below a bound, distinct, and to the same entries.
+lemma codes_move:
+  assumes inside: x < Array.length table
+      and vacant: code_at table x = 0
+      and source: code_at table y = Suc f
+    shows (codes_below table n ⇒ codes_below (Array.set (Array.set table x (Suc f)) y 0) n) ∧
+      (codes_distinct table ⇒ codes_distinct (Array.set (Array.set table x (Suc f)) y 0)) ∧
+      (∀g. (∃p. code_at (Array.set (Array.set table x (Suc f)) y 0) p = Suc g) ⇔
+        (∃p. code_at table p = Suc g))
+proof -
+  have apart: x ≠ y ∧ y ≠ x
+    using vacant source
+    by auto
+  have origin: y < Array.length table
+    using source occupied_below[of table y]
+    by simp
+  have moved: code_at (Array.set (Array.set table x (Suc f)) y 0) p =
+      code_at table ((λq. q)(x := y)(y := x) p) for p
+  proof (cases (p = x ∨ p = y))
+    case True
+    then show ?thesis
+      using apart inside origin source vacant
+      by (auto simp: code_at.def)
+  next
+    case False
+    have away: x ≠ p ∧ y ≠ p ∧ p ≠ x ∧ p ≠ y
+      using False
+      by auto
+    show ?thesis
+      using away
+      by (simp add: code_at.def)
+  qed
+  show ?thesis
+    using codes_exchange[of (Array.set (Array.set table x (Suc f)) y 0) table
+        ((λq. q)(x := y)(y := x)) n] moved exchange_involution
+    by blast
+qed
+
+/// Writing a reference to an entry that no slot refers to keeps the
+/// references distinct.
+lemma codes_distinct_fresh:
+  assumes distinct: codes_distinct table
+      and fresh: ∀q. code_at table q ≠ Suc e
+      and inside: j < Array.length table
+    shows codes_distinct (Array.set table j (Suc e))
+proof -
+  have filled: code_at (Array.set table j (Suc e)) j = Suc e
+    by (rule code_at_fill_same[OF inside])
+  have same: p = q
+      if equal: code_at (Array.set table j (Suc e)) p = code_at (Array.set table j (Suc e)) q
+      and occupied: code_at (Array.set table j (Suc e)) p ≠ 0
+      for p q
+  proof (cases (j = p))
+    case True
+    have hit: j = p
+      using True
+      by simp
+    show ?thesis
+    proof (cases (j = q))
+      case True
+      have hit_q: j = q
+        using True
+        by simp
+      show ?thesis
+        using hit hit_q
+        by simp
+    next
+      case False
+      have apart: j ≠ q
+        using False
+        by simp
+      have code_at table q = Suc e
+        using equal filled hit code_at_set_other[OF apart, of table (Suc e)]
+        by simp
+      then show ?thesis
+        using fresh
+        by simp
+    qed
+  next
+    case False
+    have apart: j ≠ p
+      using False
+      by simp
+    have early: code_at (Array.set table j (Suc e)) p = code_at table p
+      by (rule code_at_set_other[OF apart])
+    show ?thesis
+    proof (cases (j = q))
+      case True
+      have hit_q: j = q
+        using True
+        by simp
+      have code_at table p = Suc e
+        using equal filled hit_q early
+        by simp
+      then show ?thesis
+        using fresh
+        by simp
+    next
+      case False
+      have apart_q: j ≠ q
+        using False
+        by simp
+      have late: code_at (Array.set table j (Suc e)) q = code_at table q
+        by (rule code_at_set_other[OF apart_q])
+      have equal_old: code_at table p = code_at table q
+        using equal early late
+        by simp
+      have occupied_old: code_at table p ≠ 0
+        using occupied early
+        by simp
+      show ?thesis
+        by (rule codes_distinct_same[OF distinct equal_old occupied_old])
+    qed
+  qed
+  show ?thesis
+    using same
+    by (simp add: codes_distinct.def; blast)
+qed
+
+/// The scan that closes the hole a deletion leaves.
+section Closing
+
+/// The invariant of the scan that closes a hole, in steps from slot `i` of
+/// a table of `c` slots: the hole lies `a` steps from `i`, still holding a
+/// stale reference, and the scan has reached the slot `b` steps from `i`.
+/// A vacant slot lies ahead of the scan and the slots before it are
+/// occupied. With the hole cleared, every other scanned slot is placed for
+/// the home slot of its entry, and the references lie below the count of
+/// `m`, are distinct and refer to the entries that `origin` refers to.
+/// Every unscanned slot is placed for the home slot of its entry with the
+/// hole occupied, and clearing the hole would leave as many vacancies as
+/// `origin` has.
+def closing : hash_map κ ν → Array.array ℕ → Array.array ℕ →
+    ℕ → ℕ → ℕ → ℕ → prop where
+  closing m origin table c i a b =
+    (Array.length table = c ∧ i < c ∧ a < b ∧
+     (∃w. b ≤ w ∧ w < c ∧ code_at table (probe_slot c i w) = 0) ∧
+     (∀t. t < b ⇒ code_at table (probe_slot c i t) ≠ 0) ∧
+     (∀t g. t < b ⇒ t ≠ a ⇒ code_at table (probe_slot c i t) = Suc g ⇒
+        placed (Array.set table (probe_slot c i a) 0) (home c (stored_hash m g))
+          (probe_slot c i t)) ∧
+     (∀t g. b ≤ t ⇒ t < c ⇒ code_at table (probe_slot c i t) = Suc g ⇒
+        placed table (home c (stored_hash m g)) (probe_slot c i t)) ∧
+     codes_below (Array.set table (probe_slot c i a) 0) (count m) ∧
+     codes_distinct (Array.set table (probe_slot c i a) 0) ∧
+     (∀g. (∃p. code_at (Array.set table (probe_slot c i a) 0) p = Suc g) ⇔
+        (∃p. code_at origin p = Suc g)) ∧
+     Suc (vacancies table) = vacancies origin)
+
+/// A table closes up `origin` for a map with `c` slots: it has as many
+/// vacancies, its references lie below the count of `m`, are distinct and
+/// refer to the same entries, and every slot referring to an entry is
+/// placed for the home slot of the entry.
+def closed : hash_map κ ν → Array.array ℕ → ℕ → Array.array ℕ → prop where
+  closed m origin c table =
+    (vacancies table = vacancies origin ∧ codes_below table (count m) ∧ codes_distinct table ∧
+     (∀g. (∃p. code_at table p = Suc g) ⇔ (∃p. code_at origin p = Suc g)) ∧
+     (∀p g. code_at table p = Suc g ⇒ placed table (home c (stored_hash m g)) p))
+
+/// The scan of a closing table lies within the table after the hole, and
+/// the hole is a slot of the table that still refers to an entry.
+lemma closing_bounds:
+  assumes scan: closing m origin table c i a b
+    shows Array.length table = c ∧ i < c ∧ a < b ∧ b < c ∧
+      probe_slot c i a < Array.length table ∧ (∃x. code_at table (probe_slot c i a) = Suc x)
+proof -
+  have size: Array.length table = c
+      and inside: i < c
+      and order: a < b
+      and ahead: ∃w. b ≤ w ∧ w < c ∧ code_at table (probe_slot c i w) = 0
+      and run: ∀t. t < b ⇒ code_at table (probe_slot c i t) ≠ 0
+    using scan
+    by (simp add: closing.def)
+  obtain w where ahead_from: b ≤ w
+             and ahead_below: w < c
+    using ahead
+    by auto
+  have scan_inside: b < c
+    using ahead_from ahead_below
+    by omega
+  have hole_inside: probe_slot c i a < Array.length table
+    using probe_slot_below[OF inside, of a] size
+    by simp
+  have code_at table (probe_slot c i a) ≠ 0
+    using run order
+    by blast
+  then have ∃x. code_at table (probe_slot c i a) = Suc x
+    by (cases (code_at table (probe_slot c i a))) auto
+  then show ?thesis
+    using size inside order scan_inside hole_inside
+    by blast
+qed
+
+/// When the scanned slot of a closing table is occupied, a vacant slot lies
+/// after it, and the slots up to it are occupied.
+lemma closing_advance:
+  assumes scan: closing m origin table c i a b
+      and occupied: code_at table (probe_slot c i b) ≠ 0
+    shows (∃w. Suc b ≤ w ∧ w < c ∧ code_at table (probe_slot c i w) = 0) ∧
+      (∀t. t < Suc b ⇒ code_at table (probe_slot c i t) ≠ 0)
+proof -
+  have ahead: ∃w. b ≤ w ∧ w < c ∧ code_at table (probe_slot c i w) = 0
+      and run: ∀t. t < b ⇒ code_at table (probe_slot c i t) ≠ 0
+    using scan
+    by (simp add: closing.def)
+  obtain w where ahead_from: b ≤ w
+             and ahead_below: w < c
+             and ahead_vacant: code_at table (probe_slot c i w) = 0
+    using ahead
+    by auto
+  have w ≠ b
+    using ahead_vacant occupied
+    by auto
+  then have later: Suc b ≤ w
+    using ahead_from
+    by omega
+  have run_next: code_at table (probe_slot c i t) ≠ 0 if early: t < Suc b for t
+  proof (cases (t < b))
+    case True
+    then show ?thesis
+      using run
+      by blast
+  next
+    case False
+    have t = b
+      using False early
+      by omega
+    then show ?thesis
+      using occupied
+      by simp
+  qed
+  show ?thesis
+    using later ahead_below ahead_vacant run_next
+    by blast
+qed
+
+/// When the scan of a closing table meets a vacant slot, clearing the hole
+/// leaves every slot referring to an entry placed for the home slot of the
+/// entry.
+lemma closing_stop_placed:
+  assumes scan: closing m origin table c i a b
+      and stop: code_at table (probe_slot c i b) = 0
+      and coded: code_at (Array.set table (probe_slot c i a) 0) p = Suc g
+    shows placed (Array.set table (probe_slot c i a) 0) (home c (stored_hash m g)) p
+proof -
+  have size: Array.length table = c
+      and inside: i < c
+      and order: a < b
+      and scan_inside: b < c
+      and hole_inside: probe_slot c i a < Array.length table
+    using closing_bounds[OF scan]
+    by auto
+  have scanned: ∀t g. t < b ⇒ t ≠ a ⇒ code_at table (probe_slot c i t) = Suc g ⇒
+        placed (Array.set table (probe_slot c i a) 0) (home c (stored_hash m g))
+          (probe_slot c i t)
+      and unscanned: ∀t g. b ≤ t ⇒ t < c ⇒ code_at table (probe_slot c i t) = Suc g ⇒
+        placed table (home c (stored_hash m g)) (probe_slot c i t)
+    using scan
+    by (simp add: closing.def)
+  have size_cleared: Array.length (Array.set table (probe_slot c i a) 0) = c
+    using size
+    by simp
+  have p_inside: p < c
+    using coded occupied_below[of (Array.set table (probe_slot c i a) 0) p] size_cleared
+    by simp
+  obtain t where slot_steps: t < c
+             and meets: probe_slot c i t = p
+    using probe_slot_covers[OF inside p_inside]
+    by auto
+  have apart: probe_slot c i a ≠ p
+    using coded code_at_fill_same[OF hole_inside, of 0]
+    by auto
+  have old: code_at table (probe_slot c i t) = Suc g
+    using coded code_at_set_other[OF apart, of table 0] meets
+    by simp
+  have not_hole: t ≠ a
+    using apart meets
+    by auto
+  have not_scan: t ≠ b
+    using old stop
+    by auto
+  show ?thesis
+  proof (cases (t < b))
+    case True
+    then show ?thesis
+      using scanned not_hole old meets
+      by blast
+  next
+    case False
+    have late: b ≤ t
+      using False
+      by omega
+    have positive: c ≠ 0
+      using inside
+      by omega
+    obtain r where home_steps: r < c
+               and home_meets: probe_slot c i r = home c (stored_hash m g)
+      using probe_slot_covers[OF inside home_below[OF positive]]
+      by auto
+    have place: placed table (probe_slot c i r) (probe_slot c i t)
+      using unscanned late slot_steps old home_meets
+      by simp
+    have order_run: (a ≤ b ∧ b < t) ∨ (t < a ∧ a ≤ b)
+      using order late not_scan
+      by omega
+    have kept: ∀q. q ≠ probe_slot c i a ⇒ code_at table q ≠ 0 ⇒
+        code_at (Array.set table (probe_slot c i a) 0) q ≠ 0
+      using occupied_set_other
+      by blast
+    have placed (Array.set table (probe_slot c i a) 0) (probe_slot c i r) (probe_slot c i t)
+      by (rule placed_clear[OF size size_cleared inside home_steps slot_steps scan_inside
+        order_run stop kept place])
+    then show ?thesis
+      using home_meets meets
+      by simp
+  qed
+qed
+
+/// When the scan meets a vacant slot, clearing the hole closes the table.
+lemma closing_stop:
+  assumes scan: closing m origin table c i a b
+      and stop: code_at table (probe_slot c i b) = 0
+    shows closed m origin c (Array.set table (probe_slot c i a) 0)
+proof -
+  have hole_inside: probe_slot c i a < Array.length table
+      and hole_entry: ∃x. code_at table (probe_slot c i a) = Suc x
+    using closing_bounds[OF scan]
+    by auto
+  obtain x where hole_code: code_at table (probe_slot c i a) = Suc x
+    using hole_entry
+    by auto
+  have codes: codes_below (Array.set table (probe_slot c i a) 0) (count m) ∧
+        codes_distinct (Array.set table (probe_slot c i a) 0) ∧
+        (∀g. (∃p. code_at (Array.set table (probe_slot c i a) 0) p = Suc g) ⇔
+          (∃p. code_at origin p = Suc g))
+      and counted: Suc (vacancies table) = vacancies origin
+    using scan
+    by (simp add: closing.def)
+  have vacancies (Array.set table (probe_slot c i a) 0) = vacancies origin
+    using vacancies_clear[OF hole_inside hole_code] counted
+    by simp
+  then show ?thesis
+    using codes closing_stop_placed[OF scan stop]
+    by (auto simp: closed.def)
+qed
+
+/// When the scanned slot refers to an entry whose home slot lies after the
+/// hole and up to the scanned slot, the entry stays and the scan moves on.
+lemma closing_skip:
+  assumes scan: closing m origin table c i a b
+      and entry: code_at table (probe_slot c i b) = Suc f
+      and home_meets: probe_slot c i r = home c (stored_hash m f)
+      and after: a < r
+      and within: r ≤ b
+    shows closing m origin table c i a (Suc b)
+proof -
+  have size: Array.length table = c
+      and inside: i < c
+      and order: a < b
+      and scan_inside: b < c
+    using closing_bounds[OF scan]
+    by auto
+  have run: ∀t. t < b ⇒ code_at table (probe_slot c i t) ≠ 0
+      and scanned: ∀t g. t < b ⇒ t ≠ a ⇒ code_at table (probe_slot c i t) = Suc g ⇒
+        placed (Array.set table (probe_slot c i a) 0) (home c (stored_hash m g))
+          (probe_slot c i t)
+      and unscanned: ∀t g. b ≤ t ⇒ t < c ⇒ code_at table (probe_slot c i t) = Suc g ⇒
+        placed table (home c (stored_hash m g)) (probe_slot c i t)
+    using scan
+    by (simp add: closing.def)
+  have occupied: code_at table (probe_slot c i b) ≠ 0
+    using entry
+    by simp
+  have here: placed (Array.set table (probe_slot c i a) 0) (probe_slot c i r) (probe_slot c i b)
+    by (rule placed_after_hole[OF size inside scan_inside after within run])
+  have scanned_next: placed (Array.set table (probe_slot c i a) 0) (home c (stored_hash m g))
+        (probe_slot c i t)
+      if early_slot: t < Suc b
+      and not_hole: t ≠ a
+      and coded: code_at table (probe_slot c i t) = Suc g
+      for t g
+  proof (cases (t < b))
+    case True
+    then show ?thesis
+      using scanned not_hole coded
+      by blast
+  next
+    case False
+    have at_scan: t = b
+      using False early_slot
+      by omega
+    have g = f
+      using coded entry at_scan
+      by simp
+    then show ?thesis
+      using here at_scan home_meets
+      by simp
+  qed
+  have unscanned_next: placed table (home c (stored_hash m g)) (probe_slot c i t)
+      if late: Suc b ≤ t
+      and slot_steps: t < c
+      and coded: code_at table (probe_slot c i t) = Suc g
+      for t g
+  proof -
+    have b ≤ t
+      using late
+      by omega
+    then show ?thesis
+      using unscanned slot_steps coded
+      by blast
+  qed
+  have order_next: a < Suc b
+    using order
+    by omega
+  show ?thesis
+    using scan closing_advance[OF scan occupied] order_next scanned_next unscanned_next
+    by (simp add: closing.def)
+qed
+
+/// Moving the scanned entry of a closing table into the hole leaves a vacant
+/// slot after the scanned slot and the slots up to it occupied.
+lemma closing_move_ahead:
+  assumes scan: closing m origin table c i a b
+      and entry: code_at table (probe_slot c i b) = Suc f
+    shows (∃w. Suc b ≤ w ∧ w < c ∧
+        code_at (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i w) = 0) ∧
+      (∀t. t < Suc b ⇒
+        code_at (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i t) ≠ 0)
+proof -
+  have inside: i < c
+      and order: a < b
+      and scan_inside: b < c
+      and hole_inside: probe_slot c i a < Array.length table
+    using closing_bounds[OF scan]
+    by auto
+  have occupied: code_at table (probe_slot c i b) ≠ 0
+    using entry
+    by simp
+  have advance: (∃w. Suc b ≤ w ∧ w < c ∧ code_at table (probe_slot c i w) = 0) ∧
+      (∀t. t < Suc b ⇒ code_at table (probe_slot c i t) ≠ 0)
+    by (rule closing_advance[OF scan occupied])
+  obtain w where later: Suc b ≤ w
+             and ahead_below: w < c
+             and vacant: code_at table (probe_slot c i w) = 0
+    using advance
+    by auto
+  have early: a < c
+    using order scan_inside
+    by omega
+  have other: a ≠ w
+    using order later
+    by omega
+  have apart: probe_slot c i a ≠ probe_slot c i w
+    by (rule probe_slot_apart[OF inside early ahead_below other])
+  have code_at (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i w) = 0
+    using code_at_set_other[OF apart, of table (Suc f)] vacant
+    by simp
+  then show ?thesis
+    using later ahead_below advance occupied_write[OF hole_inside]
+    by blast
+qed
+
+/// Moving the scanned entry of a closing table into the hole and clearing the
+/// scanned slot keeps the references below the count, distinct and to the
+/// entries of `origin`; the move keeps the vacancies of the table.
+lemma closing_move_codes:
+  assumes scan: closing m origin table c i a b
+      and entry: code_at table (probe_slot c i b) = Suc f
+    shows codes_below
+        (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0) (count m) ∧
+      codes_distinct
+        (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0) ∧
+      (∀g. (∃p. code_at
+          (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0) p =
+            Suc g) ⇔
+        (∃p. code_at origin p = Suc g)) ∧
+      Suc (vacancies (Array.set table (probe_slot c i a) (Suc f))) = vacancies origin
+proof -
+  have inside: i < c
+      and order: a < b
+      and scan_inside: b < c
+      and hole_inside: probe_slot c i a < Array.length table
+      and hole_entry: ∃x. code_at table (probe_slot c i a) = Suc x
+    using closing_bounds[OF scan]
+    by auto
+  have codes: codes_below (Array.set table (probe_slot c i a) 0) (count m) ∧
+        codes_distinct (Array.set table (probe_slot c i a) 0) ∧
+        (∀g. (∃p. code_at (Array.set table (probe_slot c i a) 0) p = Suc g) ⇔
+          (∃p. code_at origin p = Suc g))
+      and counted: Suc (vacancies table) = vacancies origin
+    using scan
+    by (simp add: closing.def)
+  obtain x where hole_code: code_at table (probe_slot c i a) = Suc x
+    using hole_entry
+    by auto
+  have early: a < c
+    using order scan_inside
+    by omega
+  have other: a ≠ b
+    using order
+    by omega
+  have scan_apart: probe_slot c i a ≠ probe_slot c i b
+    by (rule probe_slot_apart[OF inside early scan_inside other])
+  have hole_cleared: code_at (Array.set table (probe_slot c i a) 0) (probe_slot c i a) = 0
+    by (rule code_at_fill_same[OF hole_inside])
+  have source: code_at (Array.set table (probe_slot c i a) 0) (probe_slot c i b) = Suc f
+    using code_at_set_other[OF scan_apart, of table 0] entry
+    by simp
+  have cleared_inside: probe_slot c i a < Array.length (Array.set table (probe_slot c i a) 0)
+    using hole_inside
+    by simp
+  have Suc (vacancies (Array.set table (probe_slot c i a) (Suc f))) = vacancies origin
+    using vacancies_replace[OF hole_inside hole_code, of f] counted
+    by simp
+  then show ?thesis
+    using codes_move[OF cleared_inside hole_cleared source, of (count m)] codes
+    by simp
+qed
+
+/// Moving the scanned entry of a closing table into the hole and clearing the
+/// scanned slot leaves the hole placed for the home slot of the entry, when
+/// that home slot does not lie after the hole and up to the scanned slot.
+lemma closing_move_hole:
+  assumes scan: closing m origin table c i a b
+      and entry: code_at table (probe_slot c i b) = Suc f
+      and home_steps: r < c
+      and home_meets: probe_slot c i r = home c (stored_hash m f)
+      and outside: r ≤ a ∨ b < r
+    shows placed (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0)
+      (home c (stored_hash m f)) (probe_slot c i a)
+proof -
+  have size: Array.length table = c
+      and inside: i < c
+      and order: a < b
+      and scan_inside: b < c
+      and hole_inside: probe_slot c i a < Array.length table
+    using closing_bounds[OF scan]
+    by auto
+  have unscanned: ∀t g. b ≤ t ⇒ t < c ⇒ code_at table (probe_slot c i t) = Suc g ⇒
+      placed table (home c (stored_hash m g)) (probe_slot c i t)
+    using scan
+    by (simp add: closing.def)
+  have scan_from: b ≤ b
+    by simp
+  have place: placed table (probe_slot c i r) (probe_slot c i b)
+    using unscanned scan_from scan_inside entry home_meets
+    by simp
+  have size_next: Array.length
+      (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0) = c
+    using size
+    by simp
+  have kept: ∀q. q ≠ probe_slot c i b ⇒ code_at table q ≠ 0 ⇒
+      code_at (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0) q ≠ 0
+    using occupied_set_other occupied_write[OF hole_inside]
+    by blast
+  have placed (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0)
+      (probe_slot c i r) (probe_slot c i a)
+    by (rule placed_before[OF size size_next inside home_steps order scan_inside outside kept
+      place])
+  then show ?thesis
+    using home_meets
+    by simp
+qed
+
+/// Moving the scanned entry of a closing table into the hole and clearing the
+/// scanned slot leaves every other scanned slot placed for the home slot of
+/// its entry.
+lemma closing_move_scanned:
+  assumes scan: closing m origin table c i a b
+      and entry: code_at table (probe_slot c i b) = Suc f
+      and before_scan: t < b
+      and not_hole: t ≠ a
+      and coded: code_at table (probe_slot c i t) = Suc g
+    shows placed (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0)
+      (home c (stored_hash m g)) (probe_slot c i t)
+proof -
+  have size: Array.length table = c
+      and inside: i < c
+      and order: a < b
+      and scan_inside: b < c
+      and hole_inside: probe_slot c i a < Array.length table
+    using closing_bounds[OF scan]
+    by auto
+  have scanned: ∀t g. t < b ⇒ t ≠ a ⇒ code_at table (probe_slot c i t) = Suc g ⇒
+      placed (Array.set table (probe_slot c i a) 0) (home c (stored_hash m g)) (probe_slot c i t)
+    using scan
+    by (simp add: closing.def)
+  have occupied: code_at table (probe_slot c i b) ≠ 0
+    using entry
+    by simp
+  obtain w where later: Suc b ≤ w
+             and ahead_below: w < c
+             and vacant: code_at table (probe_slot c i w) = 0
+    using closing_advance[OF scan occupied]
+    by auto
+  have early: a < c
+    using order scan_inside
+    by omega
+  have other: a ≠ w
+    using order later
+    by omega
+  have apart: probe_slot c i a ≠ probe_slot c i w
+    by (rule probe_slot_apart[OF inside early ahead_below other])
+  have vacant_cleared: code_at (Array.set table (probe_slot c i a) 0) (probe_slot c i w) = 0
+    using code_at_set_other[OF apart, of table 0] vacant
+    by simp
+  have positive: c ≠ 0
+    using inside
+    by omega
+  obtain s where entry_steps: s < c
+             and entry_meets: probe_slot c i s = home c (stored_hash m g)
+    using probe_slot_covers[OF inside home_below[OF positive]]
+    by auto
+  have place: placed (Array.set table (probe_slot c i a) 0) (probe_slot c i s) (probe_slot c i t)
+    using scanned before_scan not_hole coded entry_meets
+    by simp
+  have slot_steps: t < c
+    using before_scan scan_inside
+    by omega
+  have order_run: (b ≤ w ∧ w < t) ∨ (t < b ∧ b ≤ w)
+    using before_scan later
+    by omega
+  have size_cleared: Array.length (Array.set table (probe_slot c i a) 0) = c
+    using size
+    by simp
+  have size_next: Array.length
+      (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0) = c
+    using size
+    by simp
+  have kept: ∀q. q ≠ probe_slot c i b ⇒
+      code_at (Array.set table (probe_slot c i a) 0) q ≠ 0 ⇒
+      code_at (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0) q ≠ 0
+    using occupied_refill[OF hole_inside]
+    by blast
+  have placed (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0)
+      (probe_slot c i s) (probe_slot c i t)
+    by (rule placed_clear[OF size_cleared size_next inside entry_steps slot_steps ahead_below
+      order_run vacant_cleared kept place])
+  then show ?thesis
+    using entry_meets
+    by simp
+qed
+
+/// Moving the scanned entry of a closing table into the hole keeps every slot
+/// after the scanned one placed for the home slot of its entry.
+lemma closing_move_unscanned:
+  assumes scan: closing m origin table c i a b
+      and late: Suc b ≤ t
+      and slot_steps: t < c
+      and coded: code_at (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i t) = Suc g
+    shows placed (Array.set table (probe_slot c i a) (Suc f)) (home c (stored_hash m g))
+      (probe_slot c i t)
+proof -
+  have inside: i < c
+      and order: a < b
+      and scan_inside: b < c
+      and hole_inside: probe_slot c i a < Array.length table
+    using closing_bounds[OF scan]
+    by auto
+  have unscanned: ∀t g. b ≤ t ⇒ t < c ⇒ code_at table (probe_slot c i t) = Suc g ⇒
+      placed table (home c (stored_hash m g)) (probe_slot c i t)
+    using scan
+    by (simp add: closing.def)
+  have early: a < c
+    using order scan_inside
+    by omega
+  have other: a ≠ t
+    using order late
+    by omega
+  have apart: probe_slot c i a ≠ probe_slot c i t
+    by (rule probe_slot_apart[OF inside early slot_steps other])
+  have old: code_at table (probe_slot c i t) = Suc g
+    using coded code_at_set_other[OF apart, of table (Suc f)]
+    by simp
+  have late_from: b ≤ t
+    using late
+    by omega
+  have place: placed table (home c (stored_hash m g)) (probe_slot c i t)
+    using unscanned late_from slot_steps old
+    by blast
+  have same_size: Array.length (Array.set table (probe_slot c i a) (Suc f)) = Array.length table
+    by simp
+  show ?thesis
+    using placed_mono[OF place same_size] occupied_write[OF hole_inside]
+    by blast
+qed
+
+/// When the scanned slot refers to an entry whose home slot does not lie
+/// after the hole and up to the scanned slot, the entry moves into the hole
+/// and the scanned slot becomes the hole.
+lemma closing_move:
+  assumes scan: closing m origin table c i a b
+      and entry: code_at table (probe_slot c i b) = Suc f
+      and home_steps: r < c
+      and home_meets: probe_slot c i r = home c (stored_hash m f)
+      and outside: r ≤ a ∨ b < r
+    shows closing m origin (Array.set table (probe_slot c i a) (Suc f)) c i b (Suc b)
+proof -
+  have size: Array.length table = c
+      and inside: i < c
+      and order: a < b
+      and scan_inside: b < c
+      and hole_inside: probe_slot c i a < Array.length table
+    using closing_bounds[OF scan]
+    by auto
+  have scanned_next: placed
+        (Array.set (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i b) 0)
+        (home c (stored_hash m g)) (probe_slot c i t)
+      if early_slot: t < Suc b
+      and not_scan: t ≠ b
+      and coded: code_at (Array.set table (probe_slot c i a) (Suc f)) (probe_slot c i t) = Suc g
+      for t g
+  proof (cases (t = a))
+    case True
+    have g = f
+      using coded True code_at_fill_same[OF hole_inside, of (Suc f)]
+      by simp
+    then show ?thesis
+      using closing_move_hole[OF scan entry home_steps home_meets outside] True
+      by simp
+  next
+    case False
+    have before_scan: t < b
+      using early_slot not_scan
+      by omega
+    have early: a < c
+      using order scan_inside
+      by omega
+    have slot_steps: t < c
+      using before_scan scan_inside
+      by omega
+    have other: a ≠ t
+      using False
+      by auto
+    have apart: probe_slot c i a ≠ probe_slot c i t
+      by (rule probe_slot_apart[OF inside early slot_steps other])
+    have code_at table (probe_slot c i t) = Suc g
+      using coded code_at_set_other[OF apart, of table (Suc f)]
+      by simp
+    then show ?thesis
+      by (rule closing_move_scanned[OF scan entry before_scan False])
+  qed
+  have size_moved: Array.length (Array.set table (probe_slot c i a) (Suc f)) = c
+    using size
+    by simp
+  have order_next: b < Suc b
+    by omega
+  show ?thesis
+    using size_moved inside order_next closing_move_ahead[OF scan entry] scanned_next
+      closing_move_unscanned[OF scan] closing_move_codes[OF scan entry]
+    by (simp add: closing.def)
+qed
+
+/// Closing a hole keeps the number of slots.
+lemma length_close_from:
+  shows Array.length (close_from table hs hole k r) = Array.length table
+proof (induct r arbitrary: table hole k)
+  case (Zero current gap scan)
+  then show ?case
+    by simp
+next
+  case (Suc n current gap scan)
+  show ?case
+  proof (cases (code_at current scan))
+    case Zero
+    then show ?thesis
+      by simp
+  next
+    case (Suc f)
+    then show ?thesis
+      using Suc.IH
+      by (cases (between gap scan (home (Array.length current) (default Zero (Vector.get hs f))));
+        simp)
+  qed
+qed
+
+/// One step of [`Data.Hash.Map.close_from`] from a closing scan whose
+/// scanned slot refers to an entry continues one slot further on, from a
+/// closing scan of the table, or of the table with the entry moved into the
+/// hole.
+lemma closing_step:
+  assumes scan: closing m origin table c i a b
+      and entry: code_at table (probe_slot c i b) = Suc f
+    shows ∃moved gap. closing m origin moved c i gap (Suc b) ∧
+      close_from table (hashes m) (probe_slot c i a) (probe_slot c i b) (Suc n) =
+        close_from moved (hashes m) (probe_slot c i gap) (probe_slot c i (Suc b)) n
+proof -
+  have size: Array.length table = c
+      and inside: i < c
+      and order: a < b
+      and scan_inside: b < c
+    using closing_bounds[OF scan]
+    by auto
+  have positive: c ≠ 0
+    using inside
+    by omega
+  have step: next_slot c (probe_slot c i b) = probe_slot c i (Suc b)
+    using probe_slot_after[of c i b]
+    by simp
+  obtain s where home_steps: s < c
+             and home_meets: probe_slot c i s = home c (stored_hash m f)
+    using probe_slot_covers[OF inside home_below[OF positive]]
+    by auto
+  have choice: between (probe_slot c i a) (probe_slot c i b) (home c (stored_hash m f)) =
+      True ⇔ (a < s ∧ s ≤ b)
+    using home_meets between_probe[OF inside order scan_inside home_steps]
+    by simp
+  show ?thesis
+  proof (cases (a < s ∧ s ≤ b))
+    case True
+    have after: a < s
+      using True
+      by simp
+    have within: s ≤ b
+      using True
+      by simp
+    have taken: between (probe_slot c i a) (probe_slot c i b) (home c (stored_hash m f)) = True
+      using choice True
+      by simp
+    have close_from table (hashes m) (probe_slot c i a) (probe_slot c i b) (Suc n) =
+        close_from table (hashes m) (probe_slot c i a) (probe_slot c i (Suc b)) n
+      using entry size step taken
+      by (simp add: stored_hash.def)
+    then show ?thesis
+      using closing_skip[OF scan entry home_meets after within]
+      by blast
+  next
+    case False
+    have outside: s ≤ a ∨ b < s
+      using False
+      by omega
+    have refused: between (probe_slot c i a) (probe_slot c i b) (home c (stored_hash m f)) =
+        False
+      using choice False
+      by (cases (between (probe_slot c i a) (probe_slot c i b) (home c (stored_hash m f)))) auto
+    have close_from table (hashes m) (probe_slot c i a) (probe_slot c i b) (Suc n) =
+        close_from (Array.set table (probe_slot c i a) (Suc f)) (hashes m) (probe_slot c i b)
+          (probe_slot c i (Suc b)) n
+      using entry size step refused
+      by (simp add: stored_hash.def)
+    then show ?thesis
+      using closing_move[OF scan entry home_steps home_meets outside]
+      by blast
+  qed
+qed
+
+/// From a scan satisfying the invariant, with enough slots left to reach
+/// the vacant slot ahead, closing the hole leaves a closed table.
+lemma close_from_closes:
+  assumes scan: closing m origin table c i a b
+      and enough: c ≤ b + r
+    shows closed m origin c (close_from table (hashes m) (probe_slot c i a) (probe_slot c i b) r)
+using scan enough
+proof (induct r arbitrary: table a b)
+  case (Zero current hole scanning)
+  have scanning < c
+    using closing_bounds[OF Zero.prems(1)]
+    by auto
+  then show ?case
+    using Zero.prems(2)
+    by omega
+next
+  case (Suc n current hole scanning)
+  note invariant = Suc.prems(1)
+  note closes = Suc.IH
+  have enough_next: c ≤ Suc scanning + n
+    using Suc.prems(2)
+    by omega
+  show ?case
+  proof (cases (code_at current (probe_slot c i scanning)))
+    case Zero
+    have stop: code_at current (probe_slot c i scanning) = 0
+      using Zero
+      by simp
+    have close_from current (hashes m) (probe_slot c i hole) (probe_slot c i scanning) (Suc n) =
+        Array.set current (probe_slot c i hole) 0
+      using stop
+      by simp
+    then show ?thesis
+      using closing_stop[OF invariant stop]
+      by simp
+  next
+    case (Suc f)
+    have entry: code_at current (probe_slot c i scanning) = Suc f
+      using Suc
+      by simp
+    obtain moved gap where next_scan: closing m origin moved c i gap (Suc scanning)
+                       and unfolded: close_from current (hashes m) (probe_slot c i hole)
+                         (probe_slot c i scanning) (Suc n) =
+                         close_from moved (hashes m) (probe_slot c i gap)
+                           (probe_slot c i (Suc scanning)) n
+      using closing_step[OF invariant entry, of n]
+      by auto
+    show ?thesis
+      using unfolded closes[OF next_scan enough_next]
+      by simp
+  qed
+qed
+
+/// A formed table has a vacant slot after any slot `i` referring to an
+/// entry, measured in steps from `i`.
+lemma formed_ahead:
+  assumes formed: table_formed m
+      and found: code_at (slots m) i = Suc e
+    shows ∃w. 1 ≤ w ∧ w < capacity m ∧ code_at (slots m) (probe_slot (capacity m) i w) = 0
+proof -
+  have counted: count m < capacity m ∧ count m + vacancies (slots m) = capacity m
+    using formed
+    by (simp add: table_formed.def)
+  have size: Array.length (slots m) = capacity m
+    by (simp add: capacity.def)
+  have occupied: code_at (slots m) i ≠ 0
+    using found
+    by simp
+  have inside: i < capacity m
+    using occupied_below[OF occupied] size
+    by simp
+  have vacancy: vacancies (slots m) ≠ 0
+    using counted
+    by omega
+  obtain j where vacant_inside: j < Array.length (slots m)
+             and vacant: code_at (slots m) j = 0
+    using vacancy_exists[OF vacancy]
+    by auto
+  have target: j < capacity m
+    using vacant_inside size
+    by simp
+  obtain w where vacant_steps: w < capacity m
+             and vacant_meets: probe_slot (capacity m) i w = j
+    using probe_slot_covers[OF inside target]
+    by auto
+  have w ≠ 0
+  proof
+    assume w = 0
+    then have j = i
+      using vacant_meets
+      by simp
+    then show ⊥
+      using vacant found
+      by simp
+  qed
+  then have later: 1 ≤ w
+    by omega
+  show ?thesis
+    using later vacant_steps vacant_meets vacant
+    by auto
+qed
+
+/// The scan that deletes the entry referred to by slot `i` of a formed
+/// table starts with the hole at slot `i` and the slot after it.
+lemma closing_start:
+  assumes formed: table_formed m
+      and found: code_at (slots m) i = Suc e
+    shows closing m (Array.set (slots m) i 0) (slots m) (capacity m) i 0 1
+proof -
+  have below: codes_below (slots m) (count m)
+      and distinct: codes_distinct (slots m)
+    using formed
+    by (simp add: table_formed.def)
+  have size: Array.length (slots m) = capacity m
+    by (simp add: capacity.def)
+  have occupied: code_at (slots m) i ≠ 0
+    using found
+    by simp
+  have slot_inside: i < Array.length (slots m)
+    by (rule occupied_below[OF occupied])
+  have run: code_at (slots m) (probe_slot (capacity m) i t) ≠ 0 if early: t < 1 for t
+  proof -
+    have t = 0
+      using early
+      by omega
+    then show ?thesis
+      using occupied
+      by simp
+  qed
+  have scanned: placed (Array.set (slots m) i 0) (home (capacity m) (stored_hash m g))
+        (probe_slot (capacity m) i t)
+      if early: t < 1
+      and not_hole: t ≠ 0
+      for t g
+    using early not_hole
+    by omega
+  have cleared: codes_below (Array.set (slots m) i 0) (count m) ∧
+      codes_distinct (Array.set (slots m) i 0)
+    using codes_clear[of (slots m) (count m) i] below distinct
+    by blast
+  have counted: Suc (vacancies (slots m)) = vacancies (Array.set (slots m) i 0)
+    using vacancies_clear[OF slot_inside found]
+    by simp
+  show ?thesis
+    using size slot_inside formed_ahead[OF formed found] run scanned formed_placed[OF formed]
+      cleared counted
+    by (auto simp: closing.def)
+qed
+
+/// Closing the hole that deleting the entry referred to by slot `i` of a
+/// formed table leaves, scanning on from the slot after `i` through every
+/// slot, closes up the table with slot `i` cleared.
+lemma close_from_entry:
+  assumes formed: table_formed m
+      and found: code_at (slots m) i = Suc e
+    shows closed m (Array.set (slots m) i 0) (capacity m)
+      (close_from (slots m) (hashes m) i (next_slot (capacity m) i) (capacity m))
+proof -
+  have enough: capacity m ≤ 1 + capacity m
+    by omega
+  have first: probe_slot (capacity m) i 1 = next_slot (capacity m) i
+    using probe_slot_after[of (capacity m) i 0]
+    by simp
+  show ?thesis
+    using close_from_closes[OF closing_start[OF formed found] enough] first
+    by simp
+qed

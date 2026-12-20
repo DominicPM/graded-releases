@@ -1,0 +1,403 @@
+/// Deleting clauses keeps the engine's log checked.
+///
+/// The engine deletes clauses of its arena by marking them as garbage and
+/// logging the deletion of their identifiers, and the checker then forgets
+/// the clauses stored under those identifiers. An arena that marks live
+/// clauses of at least two literals as garbage, and changes nothing else
+/// the log reads, [forgets][`forgets`] them; forgetting composes
+/// ([`forgets_append`]). The log stays
+/// [checked][`Logic.Propositional.SAT.CDCL.Proof.Correct.checked_log`] with
+/// the store that has forgotten them: the remaining live clauses of the
+/// arena carry other identifiers
+/// ([`identifiers_apart`][`Logic.Propositional.SAT.CDCL.Proof.Correct.identifiers_apart`]),
+/// and no root unit is stored under a forgotten identifier, since the store
+/// holds a clause of at least two literals there ([`forget_checked`]).
+/// Both halves of that argument stand alone: an arena whose live clauses
+/// the store holds under apart identifiers keeps the log checked
+/// ([`checked_log_arena`]), and so does logging the deletion of identifiers
+/// that no live clause carries and under which no unit is stored
+/// ([`delete_checked`]); strengthening a clause in place uses them too.
+/// Deleting a single clause is a case ([`delete_clause_checked`]), and
+/// removing the watches of the clause first changes nothing the checked log
+/// reads ([`discard_checked`]).
+///
+/// Every result holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Proof.Delete where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Proof.Propagation
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Replay
+open import Logic.Propositional.SAT.CDCL.State.Basic
+import Logic.Propositional.SAT.CDCL.State.Clauses as Clauses
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+
+/// Forgetting clauses of the arena.
+section Forgetting
+
+/// **The arena `b` forgets the clauses of the arena `a` with identifiers
+/// `ids`**: it has the same references, keeps the identifier and the
+/// literals of every clause and every garbage clause as garbage, and every
+/// listed identifier is that of a live clause of `a` of at least two
+/// literals which `b` marks as garbage. Garbage clauses of `b` that `a`
+/// held live need not be listed: the checker may keep clauses the engine
+/// no longer uses.
+def forgets : list ℕ → Arena.arena → Arena.arena → prop where
+  forgets ids a b =
+    Layout.references b = Layout.references a ∧
+    (∀c. c ∈ Layout.references a ⇒
+       Arena.identifier b c = Arena.identifier a c ∧ Arena.literals b c = Arena.literals a c ∧
+       (lift (Arena.garbage a c) ⇒ lift (Arena.garbage b c))) ∧
+    ∀i. i ∈ ids ⇒
+      ∃c. c ∈ Layout.references a ∧ ¬lift (Arena.garbage a c) ∧ lift (Arena.garbage b c) ∧
+        2 ≤ Arena.size a c ∧ Arena.identifier a c = i
+
+/// An arena holding the same clauses forgets none of them.
+lemma forgets_same_clauses:
+  assumes same: Headers.same_clauses a b
+    shows forgets [] a b
+using same
+by (simp add: forgets.def Headers.same_clauses.def)
+
+/// Marking a live clause of at least two literals as garbage forgets it.
+lemma forgets_mark_garbage:
+  assumes laid: Layout.well_formed a
+      and member: r ∈ Layout.references a
+      and live: ¬lift (Arena.garbage a r)
+      and long: 2 ≤ Arena.size a r
+    shows forgets [Arena.identifier a r] a (Arena.mark_garbage a r)
+proof -
+  have kept: Arena.identifier (Arena.mark_garbage a r) c = Arena.identifier a c ∧
+      Arena.literals (Arena.mark_garbage a r) c = Arena.literals a c ∧
+      (lift (Arena.garbage a c) ⇒ lift (Arena.garbage (Arena.mark_garbage a r) c))
+    if listed: c ∈ Layout.references a for c
+    using Headers.mark_garbage_keeps[OF laid member listed] Headers.garbage_mark_garbage[OF laid member listed]
+    by (cases (c == r); auto)
+  have marked: lift (Arena.garbage (Arena.mark_garbage a r) r)
+    using Headers.garbage_mark_garbage[OF laid member member]
+    by simp
+  show ?thesis
+    using kept marked member live long Headers.mark_garbage_keeps[OF laid member member]
+    by (auto simp: forgets.def)
+qed
+
+/// Forgetting composes: the clauses forgotten later were live before, since
+/// forgetting revives no garbage clause, and those forgotten first stay
+/// garbage.
+lemma forgets_append:
+  assumes first: forgets ids1 a b
+      and second: forgets ids2 b c
+    shows forgets (ids2 ++ ids1) a c
+proof -
+  have later: ∃t. t ∈ Layout.references a ∧ ¬lift (Arena.garbage a t) ∧ lift (Arena.garbage c t) ∧
+      2 ≤ Arena.size a t ∧ Arena.identifier a t = i
+      if listed: i ∈ ids2 for i
+  proof -
+    obtain t where member: t ∈ Layout.references b
+               and alive: ¬lift (Arena.garbage b t)
+               and dead: lift (Arena.garbage c t)
+               and long: 2 ≤ Arena.size b t
+               and named: Arena.identifier b t = i
+      using second listed
+      by (auto simp: forgets.def)
+    have member_a: t ∈ Layout.references a
+      using first member
+      by (simp add: forgets.def)
+    have same: Arena.identifier b t = Arena.identifier a t ∧ Arena.literals b t = Arena.literals a t ∧
+        (lift (Arena.garbage a t) ⇒ lift (Arena.garbage b t))
+      using first member_a
+      by (simp add: forgets.def)
+    have length (Arena.literals b t) = length (Arena.literals a t)
+      using same
+      by simp
+    then have sized: Arena.size b t = Arena.size a t
+      by simp
+    show ?thesis
+      using member_a alive dead long named same sized
+      by auto
+  qed
+  have earlier: ∃t. t ∈ Layout.references a ∧ ¬lift (Arena.garbage a t) ∧ lift (Arena.garbage c t) ∧
+      2 ≤ Arena.size a t ∧ Arena.identifier a t = i
+      if listed: i ∈ ids1 for i
+  proof -
+    obtain t where member: t ∈ Layout.references a
+               and alive: ¬lift (Arena.garbage a t)
+               and dead: lift (Arena.garbage b t)
+               and long: 2 ≤ Arena.size a t
+               and named: Arena.identifier a t = i
+      using first listed
+      by (auto simp: forgets.def)
+    have member_b: t ∈ Layout.references b
+      using first member
+      by (simp add: forgets.def)
+    have lift (Arena.garbage c t)
+      using second member_b dead
+      by (simp add: forgets.def)
+    then show ?thesis
+      using member alive long named
+      by auto
+  qed
+  show ?thesis
+    using first second later earlier
+    by (auto simp: forgets.def)
+qed
+
+/// Changing the arena and logging deletions.
+section Logging deletions
+
+/// **Changing the arena keeps the log checked**, with the same store, when
+/// the store holds every live clause of the new arena and their identifiers
+/// stay apart: nothing else the checked log reads depends on the arena.
+lemma checked_log_arena:
+  assumes checked: checked_log n clauses store s
+      and listed: arena_stored store (with_arena b s)
+      and apart: identifiers_apart b
+    shows checked_log n clauses store (with_arena b s)
+using checked listed apart
+by (simp add: checked_log.def units_stored.def trail_at.def level_of.def reason_of.def unit_of.def)
+
+/// Deleting other identifiers from the store keeps a clause it held.
+lemma stores_clause_delete:
+  assumes held: stores_clause store i c
+      and outside: i ∉ ids
+    shows stores_clause (delete_clauses store ids) i c
+using held lookup_clause_delete_other[OF outside, of store]
+by (simp add: stores_clause.def)
+
+/// **Logging the deletion of identifiers keeps the log checked**, with the
+/// store that has forgotten them, when no live clause of the arena carries
+/// one of them and no unit clause is stored under one of them: the live
+/// clauses and the root units stay stored.
+lemma delete_checked:
+  assumes checked: checked_log n clauses store s
+      and unused: ∀c. c ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) c) ⇒
+        Arena.identifier (arena s) c ∉ ids
+      and no_unit: ∀k l. k ∈ ids ⇒ lookup_clause store k ≠ Just [l]
+    shows checked_log n clauses (delete_clauses store ids) (with_log (Proof.add_deletion (log s) ids) s)
+proof -
+  let ?a = arena s
+  let ?t = with_log (Proof.add_deletion (log s) ids) s
+  let ?store = delete_clauses store ids
+  have replayed: replays n clauses (log s) store
+   and fresh: next_id s = Array.length store
+   and entries: variables s ≤ Array.length (units s)
+   and stored: units_stored store s
+   and listed: arena_stored store s
+   and apart: identifiers_apart ?a
+    using checked
+    by (auto simp: checked_log.def)
+  have listed_t: arena_stored ?store ?t
+  proof -
+    have each: stores_clause ?store (Arena.identifier ?a c) (Proof.decode (Arena.literals ?a c))
+        if listed_c: c ∈ Layout.references ?a
+       and live_c: ¬lift (Arena.garbage ?a c) for c
+    proof -
+      have outside: Arena.identifier ?a c ∉ ids
+        using unused listed_c live_c
+        by blast
+      have held: stores_clause store (Arena.identifier ?a c) (Proof.decode (Arena.literals ?a c))
+        using listed listed_c live_c
+        by (simp add: arena_stored.def)
+      show ?thesis
+        by (rule stores_clause_delete[OF held outside])
+    qed
+    show ?thesis
+      using each
+      by (simp add: arena_stored.def)
+  qed
+  have stored_t: units_stored ?store ?t
+  proof -
+    have each: lookup_clause ?store k = Just [l]
+        if unit: lookup_clause store k = Just [l] for k l
+    proof -
+      have outside: k ∉ ids
+        using no_unit unit
+        by blast
+      show ?thesis
+        using unit lookup_clause_delete_other[OF outside]
+        by simp
+    qed
+    show ?thesis
+      using stored each
+      by (auto simp: units_stored.def let_in.def trail_at.def level_of.def reason_of.def unit_of.def)
+  qed
+  have replayed_t: replays n clauses (Proof.add_deletion (log s) ids) ?store
+    by (rule add_deletion_replays[OF replayed])
+  show ?thesis
+    using replayed_t fresh entries stored_t listed_t apart
+    by (simp add: checked_log.def)
+qed
+
+/// **Forgetting clauses and logging their deletions keeps the log
+/// checked**, with the store that has forgotten their identifiers: the
+/// arena that forgets them keeps the other live clauses stored and apart
+/// ([`checked_log_arena`]), which carry other identifiers than the
+/// forgotten clauses
+/// ([`identifiers_apart`][`Logic.Propositional.SAT.CDCL.Proof.Correct.identifiers_apart`]),
+/// and no root unit is stored under a forgotten identifier, where the store
+/// holds a clause of at least two literals ([`delete_checked`]).
+lemma forget_checked:
+  assumes checked: checked_log n clauses store s
+      and forgotten: forgets ids (arena s) b
+    shows checked_log n clauses (delete_clauses store ids)
+      (with_log (Proof.add_deletion (log s) ids) (with_arena b s))
+proof -
+  let ?a = arena s
+  let ?b = with_arena b s
+  have listed: arena_stored store s
+   and apart: identifiers_apart ?a
+    using checked
+    by (auto simp: checked_log.def)
+  have kept: c ∈ Layout.references ?a ∧ ¬lift (Arena.garbage ?a c) ∧
+      Arena.identifier b c = Arena.identifier ?a c ∧ Arena.literals b c = Arena.literals ?a c
+      if listed_c: c ∈ Layout.references b
+     and live_c: ¬lift (Arena.garbage b c) for c
+  proof -
+    have listed_a: c ∈ Layout.references ?a
+      using forgotten listed_c
+      by (simp add: forgets.def)
+    show ?thesis
+      using forgotten listed_a live_c
+      by (auto simp: forgets.def)
+  qed
+  have listed_b: arena_stored store ?b
+  proof -
+    have each: stores_clause store (Arena.identifier b c) (Proof.decode (Arena.literals b c))
+        if listed_c: c ∈ Layout.references b
+       and live_c: ¬lift (Arena.garbage b c) for c
+      using listed kept[OF listed_c live_c]
+      by (simp add: arena_stored.def)
+    show ?thesis
+      using each
+      by (simp add: arena_stored.def)
+  qed
+  have apart_b: identifiers_apart b
+  proof -
+    have each: r1 = r2
+        if listed_1: r1 ∈ Layout.references b
+       and live_1: ¬lift (Arena.garbage b r1)
+       and listed_2: r2 ∈ Layout.references b
+       and live_2: ¬lift (Arena.garbage b r2)
+       and equal: Arena.identifier b r1 = Arena.identifier b r2 for r1 r2
+      using apart kept[OF listed_1 live_1] kept[OF listed_2 live_2] equal
+      by (auto simp: identifiers_apart.def)
+    show ?thesis
+      using each
+      by (simp add: identifiers_apart.def)
+  qed
+  have checked_b: checked_log n clauses store ?b
+    by (rule checked_log_arena[OF checked listed_b apart_b])
+  have outside: Arena.identifier b c ∉ ids
+      if listed_c: c ∈ Layout.references b
+     and live_c: ¬lift (Arena.garbage b c) for c
+  proof
+    assume inside: Arena.identifier b c ∈ ids
+    obtain d where member: d ∈ Layout.references ?a
+               and alive: ¬lift (Arena.garbage ?a d)
+               and dead: lift (Arena.garbage b d)
+               and named: Arena.identifier ?a d = Arena.identifier b c
+      using forgotten inside
+      by (auto simp: forgets.def)
+    have old: c ∈ Layout.references ?a ∧ ¬lift (Arena.garbage ?a c) ∧
+        Arena.identifier b c = Arena.identifier ?a c
+      using kept[OF listed_c live_c]
+      by simp
+    have d = c
+      using apart member alive old named
+      by (auto simp: identifiers_apart.def)
+    then show ⊥
+      using dead live_c
+      by simp
+  qed
+  have unused: ∀c. c ∈ Layout.references (arena ?b) ⇒ ¬lift (Arena.garbage (arena ?b) c) ⇒
+      Arena.identifier (arena ?b) c ∉ ids
+    using outside
+    by simp
+  have long_stored: lookup_clause store k ≠ Just [l]
+      if inside: k ∈ ids for k l
+  proof
+    assume unit: lookup_clause store k = Just [l]
+    obtain d where member: d ∈ Layout.references ?a
+               and alive: ¬lift (Arena.garbage ?a d)
+               and long: 2 ≤ Arena.size ?a d
+               and named: Arena.identifier ?a d = k
+      using forgotten inside
+      by (auto simp: forgets.def)
+    obtain e where lookup_clause store k = Just e
+               and length e = length (Proof.decode (Arena.literals ?a d))
+      using arena_stored_members[OF listed member alive] named
+      by auto
+    then have length [l] = length (Proof.decode (Arena.literals ?a d))
+      using unit
+      by simp
+    then show ⊥
+      using long
+      by (simp add: Proof.decode.def; omega)
+  qed
+  have no_unit: ∀k l. k ∈ ids ⇒ lookup_clause store k ≠ Just [l]
+    using long_stored
+    by blast
+  show ?thesis
+    using delete_checked[OF checked_b unused no_unit]
+    by simp
+qed
+
+/// Deleting single clauses.
+section Deletion
+
+/// **Deleting a live clause of at least two literals keeps the log
+/// checked**, with the store that has forgotten its identifier: marking it
+/// as garbage forgets it ([`forgets_mark_garbage`], [`forget_checked`]).
+lemma delete_clause_checked:
+  assumes checked: checked_log n clauses store s
+      and laid: Layout.well_formed (arena s)
+      and member: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and long: 2 ≤ Arena.size (arena s) r
+    shows checked_log n clauses (delete_clauses store [Arena.identifier (arena s) r]) (Clauses.delete_clause s r)
+proof -
+  have forgotten: forgets [Arena.identifier (arena s) r] (arena s) (Arena.mark_garbage (arena s) r)
+    by (rule forgets_mark_garbage[OF laid member live long])
+  show ?thesis
+    using forget_checked[OF checked forgotten]
+    by (simp add: Clauses.delete_clause.def let_in.def)
+qed
+
+/// **Discarding a live clause of at least two literals keeps the log
+/// checked**, with the store that has forgotten its identifier: removing its
+/// watches changes nothing the checked log reads, and deleting it keeps the
+/// log checked ([`delete_clause_checked`]).
+lemma discard_checked:
+  assumes checked: checked_log n clauses store s
+      and laid: Layout.well_formed (arena s)
+      and member: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and long: 2 ≤ Arena.size (arena s) r
+    shows checked_log n clauses (delete_clauses store [Arena.identifier (arena s) r]) (Clauses.discard s r)
+proof -
+  let ?w = with_watches (Clauses.unwatch (Clauses.unwatch (watches s) (Arena.literal (arena s) r 0) r)
+    (Arena.literal (arena s) r 1) r) s
+  have checked_w: checked_log n clauses store ?w
+    using checked
+    by (simp add: checked_log.def units_stored.def arena_stored.def identifiers_apart.def trail_at.def
+      level_of.def reason_of.def unit_of.def)
+  show ?thesis
+    using delete_clause_checked[OF checked_w] laid member live long
+    by (simp add: Clauses.discard.def let_in.def)
+qed

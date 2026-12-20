@@ -1,0 +1,271 @@
+/// Scanning byte strings: classes of ASCII bytes, digit values, runs of
+/// bytes of a class, fields, numerals, lines, and the line and column of an
+/// offset.
+///
+/// The classes are tests on byte codes. Digits are valued in every base up
+/// to sixteen by one function, [`digit_value`], which gives sixteen for a
+/// byte that is no digit, so a reader in base $r$ accepts a byte exactly
+/// when its value is below $r$ and tests and values it at once. The runs
+/// and numerals start at an offset and stop at the first byte outside them
+/// or at the end, returning the offset where they stop, and examine each
+/// byte once. [`field_bounds`] gives the bounds of the maximal runs of
+/// bytes outside a class between two offsets, such as the tokens of a line
+/// between blanks, and [`numeral_between`] reads a decimal numeral filling
+/// such bounds. Readers report offsets; [`position`] turns an offset into a
+/// line and a column for a diagnostic, counting the bytes before it.
+///
+/// [`skip_codes`], [`run_codes`] and [`digits_onto`] read the same runs
+/// from the list of codes of the bytes (`Data.Bytes.Basic.to_list`),
+/// counting offsets as they go, so that a reader evaluated in the kernel
+/// reads its input in one pass.
+theory Data.Bytes.Scan where
+
+import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Extremum
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic as Bytes
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Linear
+
+/// Classes of ASCII bytes and the values of digits.
+section Classes
+
+/// Whether a byte is a decimal digit, `0` to `9`.
+def is_digit : ℕ → bool where
+  is_digit c = 48 ≤? c && c ≤? 57
+
+/// Whether a byte is a lowercase ASCII letter, `a` to `z`.
+def is_lower : ℕ → bool where
+  is_lower c = 97 ≤? c && c ≤? 122
+
+/// Whether a byte is an uppercase ASCII letter, `A` to `Z`.
+def is_upper : ℕ → bool where
+  is_upper c = 65 ≤? c && c ≤? 90
+
+/// Whether a byte is an ASCII letter.
+def is_letter : ℕ → bool where
+  is_letter c = is_lower c || is_upper c
+
+/// Whether a byte is a line feed, the end of a line.
+def is_newline : ℕ → bool where
+  is_newline c = (c == 10)
+
+/// Whether a byte is ASCII white space: a space, or a horizontal tab, line
+/// feed, vertical tab, form feed or carriage return.
+def is_space : ℕ → bool where
+  is_space c = c == 32 || 9 ≤? c && c ≤? 13
+
+/// Whether a byte is a printable ASCII character, from the space to `~`.
+def is_printable : ℕ → bool where
+  is_printable c = 32 ≤? c && c ≤? 126
+
+/// The value of a byte as a digit in a base up to sixteen: `0` to `9` are
+/// worth zero to nine, and `a` to `f` and `A` to `F` ten to fifteen. Any
+/// other byte is worth sixteen, which is a digit in no such base.
+def digit_value : ℕ → ℕ where
+  digit_value c =
+    if is_digit c then c - 48
+    else if 97 ≤? c && c ≤? 102 then c - 87
+    else if 65 ≤? c && c ≤? 70 then c - 55
+    else 16
+
+/// Whether a byte is a hexadecimal digit.
+def is_hex_digit : ℕ → bool where
+  is_hex_digit c = (digit_value c <? 16)
+
+/// A byte valued below ten is a decimal digit.
+lemma digit_value_below:
+  assumes small: digit_value y < 10
+    shows 48 ≤ y ∧ y < 58
+proof (cases is_digit y)
+  case True
+  then have 48 ≤ y ∧ y ≤ 57
+    by (simp only: is_digit.def true_iff lift_conjunction lift_compare)
+  then show ?thesis
+    by omega
+next
+  case False
+  note not_digit = False
+  show ?thesis
+  proof (cases 97 ≤? y && y ≤? 102)
+    case True
+    then have 97 ≤ y
+      by (simp only: true_iff lift_conjunction lift_compare; blast)
+    moreover have digit_value y = y - 87
+      using not_digit True
+      by (simp only: digit_value.def bool.case.simps)
+    ultimately show ?thesis
+      using small
+      by omega
+  next
+    case False
+    note not_lower = False
+    show ?thesis
+    proof (cases 65 ≤? y && y ≤? 70)
+      case True
+      then have 65 ≤ y
+        by (simp only: true_iff lift_conjunction lift_compare; blast)
+      moreover have digit_value y = y - 55
+        using not_digit not_lower True
+        by (simp only: digit_value.def bool.case.simps)
+      ultimately show ?thesis
+        using small
+        by omega
+    next
+      case False
+      have digit_value y = 16
+        using not_digit not_lower False
+        by (simp only: digit_value.def bool.case.simps)
+      then show ?thesis
+        using small
+        by omega
+    qed
+  qed
+qed
+
+/// A decimal digit is valued by its distance from `0`.
+lemma digit_value_decimal:
+  assumes digit: 48 ≤ y ∧ y < 58
+    shows digit_value y = y - 48
+proof -
+  have lift (is_digit y)
+    using digit
+    by (simp only: is_digit.def lift_conjunction lift_compare; omega)
+  then have is_digit y = True
+    by (simp only: true_iff)
+  then show ?thesis
+    by (simp only: digit_value.def bool.case.simps)
+qed
+
+/// Runs of bytes and numerals.
+section Runs
+
+/// The first offset from `i` whose byte is not in class `p`, examining at
+/// most `remaining` bytes.
+fun skip_from : (ℕ → bool) → bytes → ℕ → ℕ → ℕ where
+  skip_from p b i Zero = i |
+  skip_from p b i (Suc remaining) = if p (code_at b i) then skip_from p b (Suc i) remaining else i
+
+/// The first offset from `i` whose byte is not in class `p`, or the size
+/// when the run reaches the end.
+def skip_while : (ℕ → bool) → bytes → ℕ → ℕ where
+  skip_while p b i = skip_from p b i (size b - i)
+
+/// The value in base `r` of the digits from offset `i`, accumulated onto
+/// `total`, with the offset after them, examining at most `remaining` bytes.
+fun digits_from : ℕ → bytes → ℕ → ℕ → ℕ → ℕ × ℕ where
+  digits_from r b total i Zero = (total, i) |
+  digits_from r b total i (Suc remaining) =
+    let d = digit_value (code_at b i) in
+    if d <? r then digits_from r b (r ⋅ total + d) (Suc i) remaining else (total, i)
+
+/// The value in base `r`, at most sixteen, of the longest run of digits
+/// from offset `i`, with the offset after it; an empty run is worth zero
+/// and ends at `i`.
+def natural_at : ℕ → bytes → ℕ → ℕ × ℕ where
+  natural_at r b i = digits_from r b Zero i (size b - i)
+
+/// The bounds of the maximal runs of bytes not in class `p` from offset `i`
+/// up to offset `e`, each given by the offset of its first byte and the
+/// offset after its last, in order, finding at most `rounds` runs.
+fun field_bounds_from : (ℕ → bool) → bytes → ℕ → ℕ → ℕ → list (ℕ × ℕ) where
+  field_bounds_from p b i e Zero = [] |
+  field_bounds_from p b i e (Suc rounds) =
+    let j = skip_from p b i (e - i) in
+    if j <? e then
+      (let k = skip_from (negate ∘ p) b j (e - j) in
+       (j, k) # field_bounds_from p b k e rounds)
+    else []
+
+/// The bounds of the fields of the bytes from offset `i` up to offset `e`:
+/// their maximal nonempty runs of bytes not in class `p`, the separators.
+/// Each run holds a byte, so there are at most $e - i$ of them.
+def field_bounds : (ℕ → bool) → bytes → ℕ → ℕ → list (ℕ × ℕ) where
+  field_bounds p b i e = field_bounds_from p b i e (e - i)
+
+/// The value of the decimal numeral whose digits are the bytes from offset
+/// `j` up to offset `k`, or `Nothing` when they are not a nonempty run of
+/// decimal digits.
+def numeral_between : bytes → ℕ → ℕ → maybe ℕ where
+  numeral_between b j k =
+    let (value, stop) = digits_from 10 b Zero j (k - j) in
+    if j <? stop && stop == k then Just value else Nothing
+
+/// Runs of codes read in one pass.
+section Streams
+
+/// The offset after the longest run of codes in class `p` at the front of
+/// `cs`, counting from offset `i`, with the codes after the run.
+fun skip_codes : (ℕ → bool) → ℕ → list ℕ → ℕ × list ℕ where
+  skip_codes p i [] = (i, []) |
+  skip_codes p i (c # cs) = if p c then skip_codes p (Suc i) cs else (i, c # cs)
+
+/// The longest run of codes in class `p` at the front of `cs`, after the
+/// codes `run` read so far, newest first, counting from offset `i`: the
+/// whole run in order, the offset after it and the codes after it.
+fun run_codes : (ℕ → bool) → list ℕ → ℕ → list ℕ → list ℕ × ℕ × list ℕ where
+  run_codes p run i [] = (reverse run, i, []) |
+  run_codes p run i (c # cs) =
+    if p c then run_codes p (c # run) (Suc i) cs else (reverse run, i, c # cs)
+
+/// The value in base `r`, at most sixteen, of the longest run of digits at
+/// the front of `cs`, accumulated onto `total`: the value, `k` plus the
+/// number of digits, and the codes after them.
+fun digits_onto : ℕ → ℕ → ℕ → list ℕ → ℕ × ℕ × list ℕ where
+  digits_onto r total k [] = (total, k, []) |
+  digits_onto r total k (c # cs) =
+    let d = digit_value c in
+    if d <? r then digits_onto r (r ⋅ total + d) (Suc k) cs else (total, k, c # cs)
+
+/// Lines and the numerals on them.
+section Lines
+
+/// Whether a byte separates the tokens of a line: a space, a horizontal tab
+/// or a carriage return, so that lines may also end in a carriage return and
+/// a line feed.
+def is_blank : ℕ → bool where
+  is_blank c = c == 32 || c == 9 || c == 13
+
+/// Whether a byte continues a line, that is, is not a line feed.
+def in_line : ℕ → bool where
+  in_line c = notb (is_newline c)
+
+/// The offset of the line after the one containing offset `i`: just past
+/// its line feed, or the size on the last line.
+def next_line : Bytes.bytes → ℕ → ℕ where
+  next_line b i = let e = skip_while in_line b i in if e <? size b then Suc e else e
+
+/// A decimal numeral after blanks from offset `i`, with the offset after
+/// it, or `Nothing` when no digit follows the blanks.
+def blank_numeral : Bytes.bytes → ℕ → maybe (ℕ × ℕ) where
+  blank_numeral b i =
+    let start = skip_while is_blank b i in
+    let (value, stop) = natural_at 10 b start in
+    if start <? stop then Just (value, stop) else Nothing
+
+/// Positions for diagnostics.
+section Positions
+
+/// The line and column after the `remaining` bytes from offset `i`, from
+/// line `line` and column `column`.
+fun position_from : bytes → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ where
+  position_from b line column i Zero = (line, column) |
+  position_from b line column i (Suc remaining) =
+    if is_newline (code_at b i) then position_from b (Suc line) 1 (Suc i) remaining
+    else position_from b line (Suc column) (Suc i) remaining
+
+/// The line and column, both counted from one, of the byte at an offset:
+/// one more than the number of line feeds before it, and one more than the
+/// number of bytes between the last of them and the offset. An offset
+/// beyond the end is read as the end.
+def position : bytes → ℕ → ℕ × ℕ where
+  position b offset =
+    let n = size b in
+    position_from b 1 1 Zero (minimum offset n)

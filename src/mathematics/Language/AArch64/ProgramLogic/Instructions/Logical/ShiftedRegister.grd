@@ -1,0 +1,1064 @@
+/// AND, ORR, EOR and ANDS (shifted register), with BIC, ORN, EON and BICS, on
+/// the Sail-generated Arm specification.
+///
+/// The specification gives each of the eight logical shifted-register
+/// encodings its own decoder, and each runs one execute function,
+/// `execute_logical_shifted_register`, at the operation and complement that
+/// the `opc` and `N` fields select. It reads `X[n]`, reads `X[m]` shifted by
+/// the specification's `shift_reg` as its fields name ([`shifted_register`],
+/// [`ResourceHeap.wp_shift_reg`]), complements the shifted operand for BIC,
+/// ORN, EON and BICS, combines the two ([`logical_operation`]), sets `N` and
+/// `Z` from the result and clears `C` and `V` for ANDS and BICS
+/// ([`condition_flags`]), and writes the result to `X[d]`.
+///
+/// Each rule is a weakest-precondition entailment of
+/// [`theory@Logic.Separation.Language.Program`], composed from the accessor
+/// rules of [`theory@Language.AArch64.ProgramLogic.Accessors`], from a
+/// precondition that forces both source registers. Three rules for the
+/// execute function at each register width carry the argument, for any
+/// operation and complement. Without the flags, the instruction with
+/// destination `rd ≠ 31` needs the exclusively owned destination and the
+/// postcondition once it holds the result
+/// ([`ResourceHeap.wp_execute_logical_shifted_register_x`]); with them, it
+/// also needs the exclusively owned flags
+/// ([`ResourceHeap.wp_execute_logical_shifted_register_flags_x`]); and with
+/// the zero register as destination, which discards the result, it needs
+/// only the flags ([`ResourceHeap.wp_execute_logical_shifted_register_test_x`]),
+/// with the `_w` rules for 32-bit registers. Each decoder has its rules on
+/// 64-bit and 32-bit registers, stated with the bitwise operation it performs
+/// ([`logical_operation_values`]): AND and BIC
+/// ([`ResourceHeap.wp_decode_and_shifted_register_x`],
+/// [`ResourceHeap.wp_decode_bic_shifted_register_x`]), ORR and ORN
+/// ([`ResourceHeap.wp_decode_orr_shifted_register_x`],
+/// [`ResourceHeap.wp_decode_orn_shifted_register_x`]), EOR and EON
+/// ([`ResourceHeap.wp_decode_eor_shifted_register_x`],
+/// [`ResourceHeap.wp_decode_eon_x`]), ANDS and BICS
+/// ([`ResourceHeap.wp_decode_ands_shifted_register_x`],
+/// [`ResourceHeap.wp_decode_bics_x`]), and TST, which is ANDS with the zero
+/// register as destination ([`ResourceHeap.wp_decode_tst_shifted_register_x`]),
+/// with the `_w` rules for 32-bit registers. The rules for the flag-setting
+/// instructions name the result and its flags and state them by equations, as the
+/// rules of the adder do, so that symbolic execution of a listing can match them.
+/// Each decoder requests two
+/// unspecified values that it subsequently overwrites; the execute function
+/// requests an unspecified result before computing the actual result. Their
+/// rules therefore assume an enabled choice handler that supplies only
+/// well-formed answers. A 32-bit form needs a shift amount below 32, as the
+/// decoder rejects any other. MOV (register) is ORR
+/// with the zero register as first operand and an unshifted second, which it
+/// copies ([`move_register_value`]): it needs the exclusively owned
+/// destination and only reads its source
+/// ([`ResourceHeap.wp_move_register_x`], [`ResourceHeap.wp_move_register_w`]).
+theory Language.AArch64.ProgramLogic.Instructions.Logical.ShiftedRegister where
+
+open import Algebra.Numeral
+open import Algebra.Ring.Basic
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.Lens.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Word.Automation
+open import Data.Word.Bitwise
+open import Data.Word.Digits
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Shift
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.Assembly.Shift.Operand
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Instructions.Logical.Basic
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Lenses.Direct
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Language.Sail.Weakest
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// MOV (register) writes its source: the disjunction of zero with the
+/// unshifted second operand is the second.
+lemma move_register_value:
+  fixes α : {dimension}
+    and second : word α
+  shows 0 OR shifted_register 0b00 0 second = second
+by (simp add: shifted_register.def shift_operand.simps decode_shift.def)
+
+context ResourceHeap where
+  include Notation
+
+  /// AND, ORR, EOR, BIC, ORN and EON (shifted register) on 64-bit registers:
+  /// from a precondition that forces the sources to `first` and `second`, the
+  /// instruction needs the exclusively owned destination and the
+  /// postcondition once it holds [`logical_operation`] of the first and the
+  /// shifted second.
+  lemma wp_execute_logical_shifted_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] logical_operation op complemented first (shift_operand shift_type amount second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_logical_shifted_register (unsigned rd) 64 complemented (unsigned rm) (unsigned rn) op False
+          amount shift_type) {Q}
+  proof -
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full] sequential (write_x (of_nat (unsigned rd)) result) {Q}
+        if selected: result = logical_operation op complemented first (shift_operand shift_type amount second)
+        for result : word 64
+    proof -
+      have replaced: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize result −∗ Q ())
+        by (simp only: resize_self selected; rule consumed)
+      show ?thesis
+        by (rule wp_write_x[OF exclusive destination register_write_width_sixty_four replaced])
+    qed
+    show ?thesis
+      by (simp only: execute_logical_shifted_register.def
+        with_condition_flags_bits[symmetric] data_size_sixty_four bool.case.simps sequential_bind sequential_if;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_shift_reg[OF register_field_bound register_read_width_sixty_four read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        simp only: let_in.def when.def bool.case.simps followed_by.def sequential_bind sequential_pure;
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        rule writing; simp add: logical_operation.def let_in.def)
+  qed
+
+  /// ANDS and BICS (shifted register) on 64-bit registers: as
+  /// [`ResourceHeap.wp_execute_logical_shifted_register_x`], with the
+  /// exclusively owned flags as well, which receive `N` from the top bit of
+  /// the result and `Z` from its being zero, with `C` and `V` clear.
+  lemma wp_execute_logical_shifted_register_flags_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and nzcv : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (let result = logical_operation op complemented first (shift_operand shift_type amount second) in
+           X rd ↦[full] result ⋆ NZCV ↦[full] condition_flags result[63 : 63] (is_zero_bit result) 0 0 −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_logical_shifted_register (unsigned rd) 64 complemented (unsigned rm) (unsigned rn) op True
+          amount shift_type) {Q}
+  proof -
+    have top: (64 : ℕ) - 1 = 63
+      by omega
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential
+            (modify_register pstate (with_condition_flags (condition_flags result[63 : 63] (is_zero_bit result) 0 0)) ≫
+              write_x (of_nat (unsigned rd)) result) {Q}
+        if selected: result = logical_operation op complemented first (shift_operand shift_type amount second)
+        for result : word 64
+    proof -
+      have replaced: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] resize result ⋆ NZCV ↦[full] condition_flags result[63 : 63] (is_zero_bit result) 0 0 −∗
+            Q ())
+        using consumed
+        by (simp only: resize_self selected let_in.def)
+      show ?thesis
+        by (simp only: followed_by.def sequential_bind; rule Logic.program_weakest_bind;
+          rule wp_write_flags_x[OF exclusive destination register_write_width_sixty_four replaced])
+    qed
+    show ?thesis
+      by (simp only: execute_logical_shifted_register.def
+        with_condition_flags_bits[symmetric] data_size_sixty_four bool.case.simps sequential_bind sequential_if;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_shift_reg[OF register_field_bound register_read_width_sixty_four read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        simp only: let_in.def when.def bool.case.simps top condition_flags_clear
+          with_condition_flags_bits[symmetric];
+        rule writing; simp add: logical_operation.def let_in.def)
+  qed
+
+  /// AND, ORR, EOR, BIC, ORN and EON (shifted register) on 32-bit registers:
+  /// as on 64-bit registers, with the low words of the sources, and the
+  /// destination receiving the result zero-extended.
+  lemma wp_execute_logical_shifted_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (logical_operation op complemented first (shift_operand shift_type amount second)) −∗
+            Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_logical_shifted_register (unsigned rd) 32 complemented (unsigned rm) (unsigned rn) op False
+          amount shift_type) {Q}
+  proof -
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full] sequential (write_x (of_nat (unsigned rd)) result) {Q}
+        if selected: result = logical_operation op complemented first (shift_operand shift_type amount second)
+        for result : word 32
+    proof -
+      have replaced: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize result −∗ Q ())
+        by (simp only: selected; rule consumed)
+      show ?thesis
+        by (rule wp_write_x[OF exclusive destination register_write_width_thirty_two replaced])
+    qed
+    show ?thesis
+      by (simp only: execute_logical_shifted_register.def
+        with_condition_flags_bits[symmetric] equal_refl bool.case.simps sequential_bind sequential_if;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_shift_reg[OF register_field_bound register_read_width_thirty_two read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        simp only: let_in.def when.def bool.case.simps followed_by.def sequential_bind sequential_pure;
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        rule writing; simp add: logical_operation.def let_in.def)
+  qed
+
+  /// ANDS and BICS (shifted register) on 32-bit registers: as on 64-bit
+  /// registers, with `N` from bit 31 of the result.
+  lemma wp_execute_logical_shifted_register_flags_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and nzcv : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (let result = logical_operation op complemented first (shift_operand shift_type amount second) in
+           X rd ↦[full] resize result ⋆ NZCV ↦[full] condition_flags result[31 : 31] (is_zero_bit result) 0 0 −∗
+             Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_logical_shifted_register (unsigned rd) 32 complemented (unsigned rm) (unsigned rn) op True
+          amount shift_type) {Q}
+  proof -
+    have top: (32 : ℕ) - 1 = 31
+      by omega
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential
+            (modify_register pstate (with_condition_flags (condition_flags result[31 : 31] (is_zero_bit result) 0 0)) ≫
+              write_x (of_nat (unsigned rd)) result) {Q}
+        if selected: result = logical_operation op complemented first (shift_operand shift_type amount second)
+        for result : word 32
+    proof -
+      have replaced: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] resize result ⋆ NZCV ↦[full] condition_flags result[31 : 31] (is_zero_bit result) 0 0 −∗
+            Q ())
+        using consumed
+        by (simp only: selected let_in.def)
+      show ?thesis
+        by (simp only: followed_by.def sequential_bind; rule Logic.program_weakest_bind;
+          rule wp_write_flags_x[OF exclusive destination register_write_width_thirty_two replaced])
+    qed
+    show ?thesis
+      by (simp only: execute_logical_shifted_register.def
+        with_condition_flags_bits[symmetric] equal_refl bool.case.simps sequential_bind sequential_if;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_shift_reg[OF register_field_bound register_read_width_thirty_two read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        simp only: let_in.def when.def bool.case.simps top condition_flags_clear
+          with_condition_flags_bits[symmetric];
+        rule writing; simp add: logical_operation.def let_in.def)
+  qed
+
+  /// TST (shifted register) on 64-bit registers, the flag-setting execute
+  /// function with the zero register as destination: from a precondition
+  /// that forces the sources to `first` and `second`, it needs only the
+  /// exclusively owned flags and the postcondition once they hold the flags
+  /// of the result, which is discarded.
+  lemma wp_execute_logical_shifted_register_test_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and first second : word 64
+        and nzcv : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆
+          (let result = logical_operation op complemented first (shift_operand shift_type amount second) in
+           NZCV ↦[full] condition_flags result[63 : 63] (is_zero_bit result) 0 0 −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_logical_shifted_register 31 64 complemented (unsigned rm) (unsigned rn) op True amount
+          shift_type) {Q}
+  proof -
+    have top: (64 : ℕ) - 1 = 63
+      by omega
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential
+            (modify_register pstate (with_condition_flags (condition_flags result[63 : 63] (is_zero_bit result) 0 0)) ≫
+              write_x (of_nat 31) result) {Q}
+        if selected: result = logical_operation op complemented first (shift_operand shift_type amount second)
+        for result : word 64
+    proof -
+      have flagged: P ⊢ NZCV ↦[full] nzcv ⋆
+          (NZCV ↦[full] condition_flags result[63 : 63] (is_zero_bit result) 0 0 −∗ Q ())
+        using consumed
+        by (simp only: selected let_in.def)
+      show ?thesis
+        by (simp only: followed_by.def sequential_bind; rule Logic.program_weakest_bind;
+          rule wp_write_flags_zero[OF exclusive register_write_width_sixty_four flagged])
+    qed
+    show ?thesis
+      by (simp only: execute_logical_shifted_register.def
+        with_condition_flags_bits[symmetric] data_size_sixty_four bool.case.simps sequential_bind sequential_if;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_shift_reg[OF register_field_bound register_read_width_sixty_four read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        simp only: let_in.def when.def bool.case.simps top condition_flags_clear
+          with_condition_flags_bits[symmetric];
+        rule writing; simp add: logical_operation.def let_in.def)
+  qed
+
+  /// TST (shifted register) on 32-bit registers: as on 64-bit registers, with
+  /// `N` from bit 31 of the result.
+  lemma wp_execute_logical_shifted_register_test_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and first second : word 32
+        and nzcv : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆
+          (let result = logical_operation op complemented first (shift_operand shift_type amount second) in
+           NZCV ↦[full] condition_flags result[31 : 31] (is_zero_bit result) 0 0 −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_logical_shifted_register 31 32 complemented (unsigned rm) (unsigned rn) op True amount
+          shift_type) {Q}
+  proof -
+    have top: (32 : ℕ) - 1 = 31
+      by omega
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential
+            (modify_register pstate (with_condition_flags (condition_flags result[31 : 31] (is_zero_bit result) 0 0)) ≫
+              write_x (of_nat 31) result) {Q}
+        if selected: result = logical_operation op complemented first (shift_operand shift_type amount second)
+        for result : word 32
+    proof -
+      have flagged: P ⊢ NZCV ↦[full] nzcv ⋆
+          (NZCV ↦[full] condition_flags result[31 : 31] (is_zero_bit result) 0 0 −∗ Q ())
+        using consumed
+        by (simp only: selected let_in.def)
+      show ?thesis
+        by (simp only: followed_by.def sequential_bind; rule Logic.program_weakest_bind;
+          rule wp_write_flags_zero[OF exclusive register_write_width_thirty_two flagged])
+    qed
+    show ?thesis
+      by (simp only: execute_logical_shifted_register.def
+        with_condition_flags_bits[symmetric] equal_refl bool.case.simps sequential_bind sequential_if;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_shift_reg[OF register_field_bound register_read_width_thirty_two read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        simp only: let_in.def when.def bool.case.simps top condition_flags_clear
+          with_condition_flags_bits[symmetric];
+        rule writing; simp add: logical_operation.def let_in.def)
+  qed
+
+  /// AND Xd, Xn, Xm (shifted register) on 64-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds the
+  /// conjunction of the source and the shifted second.
+  lemma wp_decode_and_shifted_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] (first AND shifted_register shift imm6 second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_and_shifted_register rd rn imm6 rm 0 shift 0b00 1) {Q}
+  by (simp only: decode_and_shifted_register.def let_in.def equal_refl equal_other[OF zero_ne_one]
+      bool.case.simps uncurry_pair sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_logical_shifted_register_x[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// AND Wd, Wn, Wm (shifted register) on 32-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds,
+  /// zero-extended, the conjunction of the source and the shifted second. The
+  /// shift amount is below 32.
+  lemma wp_decode_and_shifted_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and bounded: (imm6[5 : 5] : word 1) = 0
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (first AND shifted_register shift imm6 second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_and_shifted_register rd rn imm6 rm 0 shift 0b00 0) {Q}
+  by (simp only: decode_and_shifted_register.def let_in.def subrange_zero_bit[OF bounded] equal_refl
+    equal_other[OF zero_ne_one]
+      bool.case.simps uncurry_pair when.def followed_by.def sequential_bind sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_logical_shifted_register_w[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// BIC Xd, Xn, Xm (shifted register) on 64-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds the
+  /// conjunction of the source and the complemented shifted second.
+  lemma wp_decode_bic_shifted_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] (first AND NOT (shifted_register shift imm6 second)) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_bic_shifted_register rd rn imm6 rm 1 shift 0b00 1) {Q}
+  by (simp only: decode_bic_shifted_register.def let_in.def equal_refl equal_other[OF zero_ne_one]
+      bool.case.simps uncurry_pair sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_logical_shifted_register_x[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// BIC Wd, Wn, Wm (shifted register) on 32-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds,
+  /// zero-extended, the conjunction of the source and the complemented shifted
+  /// second. The shift amount is below 32.
+  lemma wp_decode_bic_shifted_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and bounded: (imm6[5 : 5] : word 1) = 0
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (first AND NOT (shifted_register shift imm6 second)) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_bic_shifted_register rd rn imm6 rm 1 shift 0b00 0) {Q}
+  by (simp only: decode_bic_shifted_register.def let_in.def subrange_zero_bit[OF bounded] equal_refl
+    equal_other[OF zero_ne_one]
+      bool.case.simps uncurry_pair when.def followed_by.def sequential_bind sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_logical_shifted_register_w[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// ORR Xd, Xn, Xm (shifted register) on 64-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds the
+  /// disjunction of the source and the shifted second.
+  lemma wp_decode_orr_shifted_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] (first OR shifted_register shift imm6 second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_orr_shifted_register rd rn imm6 rm 0 shift 0b01 1) {Q}
+  by (simp only: decode_orr_shifted_register.def let_in.def equal_refl equal_other[OF zero_ne_one] literal_comparison
+      bool.case.simps uncurry_pair sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_logical_shifted_register_x[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// ORR Wd, Wn, Wm (shifted register) on 32-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds,
+  /// zero-extended, the disjunction of the source and the shifted second. The
+  /// shift amount is below 32.
+  lemma wp_decode_orr_shifted_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and bounded: (imm6[5 : 5] : word 1) = 0
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (first OR shifted_register shift imm6 second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_orr_shifted_register rd rn imm6 rm 0 shift 0b01 0) {Q}
+  by (simp only: decode_orr_shifted_register.def let_in.def subrange_zero_bit[OF bounded] equal_refl
+    equal_other[OF zero_ne_one] literal_comparison
+      bool.case.simps uncurry_pair when.def followed_by.def sequential_bind sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_logical_shifted_register_w[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// ORN Xd, Xn, Xm (shifted register) on 64-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds the
+  /// disjunction of the source and the complemented shifted second.
+  lemma wp_decode_orn_shifted_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] (first OR NOT (shifted_register shift imm6 second)) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_orn_shifted_register rd rn imm6 rm 1 shift 0b01 1) {Q}
+  by (simp only: decode_orn_shifted_register.def let_in.def equal_refl equal_other[OF zero_ne_one] literal_comparison
+      bool.case.simps uncurry_pair sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_logical_shifted_register_x[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// ORN Wd, Wn, Wm (shifted register) on 32-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds,
+  /// zero-extended, the disjunction of the source and the complemented shifted
+  /// second. The shift amount is below 32.
+  lemma wp_decode_orn_shifted_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and bounded: (imm6[5 : 5] : word 1) = 0
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (first OR NOT (shifted_register shift imm6 second)) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_orn_shifted_register rd rn imm6 rm 1 shift 0b01 0) {Q}
+  by (simp only: decode_orn_shifted_register.def let_in.def subrange_zero_bit[OF bounded] equal_refl
+    equal_other[OF zero_ne_one] literal_comparison
+      bool.case.simps uncurry_pair when.def followed_by.def sequential_bind sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_logical_shifted_register_w[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// MOV Xd, Xm, ORR with the zero register as first operand and an unshifted
+  /// second, on 64-bit registers: from a precondition that forces the source
+  /// to `second`, the instruction needs the exclusively owned destination and
+  /// the postcondition once it holds `second`.
+  lemma wp_move_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rm : word 5
+        and old second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] second −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_orr_shifted_register rd 31 0 rm 0 0b00 0b01 1) {Q}
+  by (rule wp_decode_orr_shifted_register_x[where old = old, OF enabled valid exclusive destination
+      zero_register_field_reads read_second];
+    simp only: move_register_value; rule consumed)
+
+  /// MOV Wd, Wm on 32-bit registers: from a precondition that forces the
+  /// source to `second`, the instruction needs the exclusively owned
+  /// destination and the postcondition once it holds `second`, zero-extended.
+  lemma wp_move_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rm : word 5
+        and old : word 64
+        and second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize second −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_orr_shifted_register rd 31 0 rm 0 0b00 0b01 0) {Q}
+  proof -
+    have bounded: ((0 : word 6)[5 : 5] : word 1) = 0
+      by (rule unsigned_injective; simp add: unsigned_subrange)
+    show ?thesis
+      by (rule wp_decode_orr_shifted_register_w[where old = old, OF enabled valid exclusive destination bounded
+          zero_register_field_reads read_second];
+        simp only: move_register_value; rule consumed)
+  qed
+
+  /// EOR Xd, Xn, Xm (shifted register) on 64-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds the
+  /// exclusive disjunction of the source and the shifted second.
+  lemma wp_decode_eor_shifted_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] (first XOR shifted_register shift imm6 second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_eor_shifted_register rd rn imm6 rm 0 shift 0b10 1) {Q}
+  by (simp only: decode_eor_shifted_register.def let_in.def equal_refl equal_other[OF zero_ne_one] literal_comparison
+      bool.case.simps uncurry_pair sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_logical_shifted_register_x[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// EOR Wd, Wn, Wm (shifted register) on 32-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds,
+  /// zero-extended, the exclusive disjunction of the source and the shifted
+  /// second. The shift amount is below 32.
+  lemma wp_decode_eor_shifted_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and bounded: (imm6[5 : 5] : word 1) = 0
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (first XOR shifted_register shift imm6 second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_eor_shifted_register rd rn imm6 rm 0 shift 0b10 0) {Q}
+  by (simp only: decode_eor_shifted_register.def let_in.def subrange_zero_bit[OF bounded] equal_refl
+    equal_other[OF zero_ne_one] literal_comparison
+      bool.case.simps uncurry_pair when.def followed_by.def sequential_bind sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_logical_shifted_register_w[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// EON Xd, Xn, Xm (shifted register) on 64-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds the
+  /// exclusive disjunction of the source and the complemented shifted second.
+  lemma wp_decode_eon_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] (first XOR NOT (shifted_register shift imm6 second)) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_eon rd rn imm6 rm 1 shift 0b10 1) {Q}
+  by (simp only: decode_eon.def let_in.def equal_refl equal_other[OF zero_ne_one] literal_comparison
+      bool.case.simps uncurry_pair sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_logical_shifted_register_x[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// EON Wd, Wn, Wm (shifted register) on 32-bit registers: from a precondition
+  /// that forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned destination and the postcondition once it holds,
+  /// zero-extended, the exclusive disjunction of the source and the
+  /// complemented shifted second. The shift amount is below 32.
+  lemma wp_decode_eon_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and bounded: (imm6[5 : 5] : word 1) = 0
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (first XOR NOT (shifted_register shift imm6 second)) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_eon rd rn imm6 rm 1 shift 0b10 0) {Q}
+  by (simp only: decode_eon.def let_in.def subrange_zero_bit[OF bounded] equal_refl
+    equal_other[OF zero_ne_one] literal_comparison
+      bool.case.simps uncurry_pair when.def followed_by.def sequential_bind sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_logical_shifted_register_w[where old = old, OF enabled valid exclusive destination read_first
+      read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values; rule consumed)
+
+  /// ANDS Xd, Xn, Xm (shifted register) on 64-bit registers: from a precondition that forces the
+  /// sources to `first` and `second`, the instruction needs the exclusively owned destination and
+  /// flags and the postcondition once they hold the `result`, the conjunction of the source and
+  /// the shifted second, and its `flags`: `N` from its top bit, `Z` from its being zero, and `C`
+  /// and `V` clear.
+  lemma wp_decode_ands_shifted_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second result : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and conjoined: first AND shifted_register shift imm6 second = result
+        and flagged: condition_flags result[63 : 63] (is_zero_bit result) 0 0 = flags
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] result ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ands_shifted_register rd rn imm6 rm 0 shift 0b11 1) {Q}
+  by (simp only: decode_ands_shifted_register.def let_in.def equal_refl
+      equal_other[OF zero_ne_one] literal_comparison bool.case.simps uncurry_pair sequential_bind;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_logical_shifted_register_flags_x[where old = old and nzcv = nzcv,
+      OF enabled valid exclusive destination read_first read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values let_in.def conjoined
+      flagged; rule consumed)
+
+  /// ANDS Wd, Wn, Wm (shifted register) on 32-bit registers: from a precondition that forces the
+  /// sources to `first` and `second`, the instruction needs the exclusively owned destination and
+  /// flags and the postcondition once they hold the `result`, zero-extended, the conjunction of
+  /// the source and the shifted second, and its `flags`: `N` from its top bit, `Z` from its being
+  /// zero, and `C` and `V` clear. The shift amount is below 32.
+  lemma wp_decode_ands_shifted_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second result : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and bounded: (imm6[5 : 5] : word 1) = 0
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and conjoined: first AND shifted_register shift imm6 second = result
+        and flagged: condition_flags result[31 : 31] (is_zero_bit result) 0 0 = flags
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] resize result ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ands_shifted_register rd rn imm6 rm 0 shift 0b11 0) {Q}
+  by (simp only: decode_ands_shifted_register.def let_in.def subrange_zero_bit[OF bounded] equal_refl
+      equal_other[OF zero_ne_one] literal_comparison bool.case.simps uncurry_pair when.def followed_by.def
+      sequential_bind sequential_pure;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_logical_shifted_register_flags_w[where old = old and nzcv = nzcv,
+      OF enabled valid exclusive destination read_first read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values let_in.def conjoined
+      flagged; rule consumed)
+
+  /// BICS Xd, Xn, Xm (shifted register) on 64-bit registers: from a precondition that forces the
+  /// sources to `first` and `second`, the instruction needs the exclusively owned destination and
+  /// flags and the postcondition once they hold the `result`, the conjunction of the source and
+  /// the complemented shifted second, and its `flags`: `N` from its top bit, `Z` from its being
+  /// zero, and `C` and `V` clear.
+  lemma wp_decode_bics_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second result : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and conjoined: first AND NOT (shifted_register shift imm6 second) = result
+        and flagged: condition_flags result[63 : 63] (is_zero_bit result) 0 0 = flags
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] result ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_bics rd rn imm6 rm 1 shift 0b11 1) {Q}
+  by (simp only: decode_bics.def let_in.def equal_refl equal_other[OF zero_ne_one] literal_comparison
+      bool.case.simps uncurry_pair sequential_bind;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_logical_shifted_register_flags_x[where old = old and nzcv = nzcv,
+      OF enabled valid exclusive destination read_first read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values let_in.def conjoined
+      flagged; rule consumed)
+
+  /// BICS Wd, Wn, Wm (shifted register) on 32-bit registers: from a precondition that forces the
+  /// sources to `first` and `second`, the instruction needs the exclusively owned destination and
+  /// flags and the postcondition once they hold the `result`, zero-extended, the conjunction of
+  /// the source and the complemented shifted second, and its `flags`: `N` from its top bit, `Z`
+  /// from its being zero, and `C` and `V` clear. The shift amount is below 32.
+  lemma wp_decode_bics_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second result : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and bounded: (imm6[5 : 5] : word 1) = 0
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and conjoined: first AND NOT (shifted_register shift imm6 second) = result
+        and flagged: condition_flags result[31 : 31] (is_zero_bit result) 0 0 = flags
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] resize result ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_bics rd rn imm6 rm 1 shift 0b11 0) {Q}
+  by (simp only: decode_bics.def let_in.def subrange_zero_bit[OF bounded] equal_refl equal_other[OF zero_ne_one]
+      literal_comparison bool.case.simps uncurry_pair when.def followed_by.def sequential_bind
+      sequential_pure;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_logical_shifted_register_flags_w[where old = old and nzcv = nzcv,
+      OF enabled valid exclusive destination read_first read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values let_in.def conjoined
+      flagged; rule consumed)
+
+  /// TST Xn, Xm (shifted register) on 64-bit registers, ANDS with the zero register as
+  /// destination: from a precondition that forces the sources to `first` and `second`, the
+  /// instruction needs only the exclusively owned flags and the postcondition once they hold
+  /// `flags`, those of the `result`, the conjunction of the source and the shifted second, which
+  /// is otherwise discarded: `N` from its top bit, `Z` from its being zero, and `C` and `V`
+  /// clear.
+  lemma wp_decode_tst_shifted_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and first second result : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and conjoined: first AND shifted_register shift imm6 second = result
+        and flagged: condition_flags result[63 : 63] (is_zero_bit result) 0 0 = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ands_shifted_register 31 rn imm6 rm 0 shift 0b11 1) {Q}
+  by (simp only: decode_ands_shifted_register.def let_in.def equal_refl
+      equal_other[OF zero_ne_one] literal_comparison register_field_thirty_one bool.case.simps uncurry_pair
+      sequential_bind;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_logical_shifted_register_test_x[where nzcv = nzcv, OF enabled valid
+      exclusive read_first read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values let_in.def conjoined
+      flagged; rule consumed)
+
+  /// TST Wn, Wm (shifted register) on 32-bit registers, ANDS with the zero register as
+  /// destination: from a precondition that forces the sources to `first` and `second`, the
+  /// instruction needs only the exclusively owned flags and the postcondition once they hold
+  /// `flags`, those of the `result`, the conjunction of the source and the shifted second, which
+  /// is otherwise discarded: `N` from its top bit, `Z` from its being zero, and `C` and `V`
+  /// clear. The shift amount is below 32.
+  lemma wp_decode_tst_shifted_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and first second result : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and bounded: (imm6[5 : 5] : word 1) = 0
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and conjoined: first AND shifted_register shift imm6 second = result
+        and flagged: condition_flags result[31 : 31] (is_zero_bit result) 0 0 = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ands_shifted_register 31 rn imm6 rm 0 shift 0b11 0) {Q}
+  by (simp only: decode_ands_shifted_register.def let_in.def subrange_zero_bit[OF bounded] equal_refl
+      equal_other[OF zero_ne_one] literal_comparison register_field_thirty_one bool.case.simps uncurry_pair
+      when.def followed_by.def sequential_bind sequential_pure;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_logical_shifted_register_test_w[where nzcv = nzcv, OF enabled valid
+      exclusive read_first read_second];
+    simp only: shifted_register.def[symmetric] logical_operation_values let_in.def conjoined
+      flagged; rule consumed)
+end

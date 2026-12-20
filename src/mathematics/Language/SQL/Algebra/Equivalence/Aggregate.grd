@@ -1,0 +1,221 @@
+/// Laws of grouping and aggregation.
+///
+/// Grouping by keys with no aggregates lists each distinct key once, so it is
+/// `SELECT DISTINCT` of the keys ([`group_by_distinct`]). Without keys an
+/// aggregation has exactly one group, and `COUNT(*)` reports the number of
+/// rows ([`count_rows_value`]). Counts and sums over a `UNION ALL` combine the
+/// counts and sums of the two operands: counts add
+/// ([`count_rows_union_all`]), while a sum, being NULL over no integers, adds
+/// where both are present and otherwise keeps whichever is present
+/// ([`sum_union_all`]).
+///
+/// A `HAVING` condition that reads only the keys of the grouped row may be
+/// evaluated on the input rows instead, as a `WHERE` condition before
+/// grouping ([`having_pushdown`]). The condition must agree with its pushed
+/// form on every group, whatever the aggregates of that group; for example a
+/// test of the first key against a constant pushes down to the same test of
+/// the key expression ([`having_key_pushdown`]). With no keys the pushdown
+/// fails ([`theory@Language.SQL.Algebra.Equivalence.Counterexamples`]).
+///
+/// Grouping a projection groups the original rows by the keys read through
+/// the projection, with each aggregate's argument read through it
+/// ([`aggregate_project`]).
+theory Language.SQL.Algebra.Equivalence.Aggregate where
+
+open import Algebra.BigOperators.Multiset
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Bind as Bind
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Group
+open import Data.Multiset.Map as MultisetMap
+open import Data.Multiset.Product
+import Data.Nat.Equality
+import Data.Product.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Algebra.Equivalence.Basic
+open import Language.SQL.Algebra.Syntax
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+
+section Grouping and counting
+
+context includes QueryDenotation QueryEquivalence SQLNotation Multiset.SizeNotation where
+  /// Grouping by keys with no aggregates gives each distinct key row once.
+  /// The aggregate list is empty, which the `SELECT` spelling cannot express,
+  /// so the grouping is written with its constructor.
+  lemma group_by_distinct:
+    shows Aggregate (k # ks) [] q ≡ SELECT DISTINCT * FROM Project (k # ks) q
+  proof -
+    have keys_only: (λ(key, G). key ++ aggregate_row [] G) = (fst : row × multiset row → row)
+      by (auto intro: extensionality simp: aggregate_row.def)
+    show ?thesis
+      by (simp add: bag_equal.def keys_only keys_group_by)
+  qed
+
+  /// Without keys, `COUNT(*)` gives one row holding the number of rows.
+  lemma count_rows_value:
+    shows ⟦SELECT COUNT(*) FROM q⟧[D] = {#[count_datum |⟦q⟧[D]|]#}
+  by (simp add: aggregate_row.def)
+
+  /// The count of a `UNION ALL` is the sum of the counts.
+  lemma count_rows_union_all:
+    shows SELECT COUNT(*) FROM (a UNION ALL b) ≡
+      SELECT $0 + $1 FROM ((SELECT COUNT(*) FROM a) CROSS JOIN (SELECT COUNT(*) FROM b))
+  by (simp add: bag_equal.def aggregate_row.def project_row.def column_value.def count_datum.def add_eq_union)
+
+  /// The sum of a `UNION ALL` is the sum of the two sums where both are
+  /// present, and otherwise whichever is present: `SUM` is NULL over no
+  /// integers, and `+` is NULL when either operand is.
+  lemma sum_union_all:
+    fixes a b : query τ
+    shows SELECT SUM(e) FROM (a UNION ALL b) ≡
+      SELECT COALESCE($0 + $1, COALESCE($0, $1)) FROM ((SELECT SUM(e) FROM a) CROSS JOIN (SELECT SUM(e) FROM b))
+  proof -
+    have separated: integers e (union A B) = union (integers e A) (integers e B) for A B
+      by (simp add: integers.def)
+    have pointwise: ⟦SELECT SUM(e) FROM (a UNION ALL b)⟧[D] =
+        ⟦SELECT COALESCE($0 + $1, COALESCE($0, $1)) FROM ((SELECT SUM(e) FROM a) CROSS JOIN (SELECT SUM(e) FROM b))⟧[D]
+        for D
+      by (cases (|integers e ⟦a⟧[D]| == Zero); cases (|integers e ⟦b⟧[D]| == Zero))
+        (auto simp: aggregate_row.def project_row.def separated sum_datum.def coalesce.def column_value.def
+          add_eq_union size_zero)
+    show ?thesis
+      by (simp add: bag_equal.def pointwise)
+  qed
+end
+
+section Pushing conditions below grouping
+
+context includes QueryDenotation QueryEquivalence SQLNotation where
+  /// A `HAVING` condition `h` on the grouped rows equals a `WHERE` condition
+  /// `h'` on the input rows when, on every row, `h` at that row's key agrees
+  /// with `h'`, whatever aggregate values follow the key.
+  theorem having_pushdown:
+    assumes key_only: ∀r G. holds h (project_row (k # ks) r ++ aggregate_row as G) = holds h' r
+      shows (SELECT * FROM Aggregate (k # ks) as q WHERE h) ≡ Aggregate (k # ks) as (SELECT * FROM q WHERE h')
+  proof -
+    have pushed: ⟦SELECT * FROM Aggregate (k # ks) as q WHERE h⟧[D] = ⟦Aggregate (k # ks) as (SELECT * FROM q WHERE h')⟧[D] for D
+    proof -
+      let ?key = project_row (k # ks)
+      let ?row = λg : row × multiset row. fst g ++ aggregate_row as (snd g)
+      let ?passes = λkey. holds h (key ++ aggregate_row as empty)
+      have row_eq: (λ(key, G). key ++ aggregate_row as G) = ?row
+        by (auto intro: extensionality)
+      have on_groups: holds h (?row g) = ?passes (fst g) if grouped: g ∈# group_by ?key ⟦q⟧[D] for g
+      proof -
+        obtain x where x ∈# ⟦q⟧[D] and fst g = ?key x
+          using grouped
+          by (cases g) (auto simp: member_group_by member_map)
+        then show ?thesis
+          using key_only
+          by auto
+      qed
+      have on_rows: ?passes (?key x) = holds h' x for x
+        using key_only
+        by auto
+      have ⟦SELECT * FROM Aggregate (k # ks) as q WHERE h⟧[D] =
+          Multiset.map ?row (Multiset.filter (λg. holds h (?row g)) (group_by ?key ⟦q⟧[D]))
+        by (simp add: row_eq MultisetMap.filter_map compose_eq)
+      also have ... = Multiset.map ?row (Multiset.filter (λg. ?passes (fst g)) (group_by ?key ⟦q⟧[D]))
+        by (simp only: MultisetMap.filter_congruence[OF on_groups])
+      also have ... = Multiset.map ?row (group_by ?key (Multiset.filter (λx. ?passes (?key x)) ⟦q⟧[D]))
+        using filter_group_by_key[of ?key ?passes (⟦q⟧[D])]
+        by simp
+      also have ... = ⟦Aggregate (k # ks) as (SELECT * FROM q WHERE h')⟧[D]
+        by (simp add: row_eq on_rows)
+      finally show ?thesis
+        by simp
+    qed
+    show ?thesis
+      by (simp add: bag_equal.def pushed)
+  qed
+
+  /// Testing the first key of each group against a constant, after grouping,
+  /// is testing the key expression against it before grouping.
+  corollary having_key_pushdown:
+    shows (SELECT * FROM Aggregate [k] as q WHERE $0 = Constant d) ≡
+      Aggregate [k] as (SELECT * FROM q WHERE k = Constant d)
+  proof -
+    have key_only: ∀r G. holds ($0 = Constant d) (project_row [k] r ++ aggregate_row as G) = holds (k = Constant d) r
+      by (simp add: holds.def project_row.def column_value.def)
+    show ?thesis
+      using having_pushdown[OF key_only]
+      by simp
+  qed
+
+  /// Dropping the group whose first key is NULL, after grouping, is
+  /// dropping the rows whose key expression is NULL before grouping.
+  corollary having_key_null_pushdown:
+    shows (SELECT * FROM Aggregate [k] as q WHERE $0 IS NOT NULL) ≡
+      Aggregate [k] as (SELECT * FROM q WHERE k IS NOT NULL)
+  proof -
+    have key_only: ∀r G. holds ($0 IS NOT NULL) (project_row [k] r ++ aggregate_row as G) = holds (k IS NOT NULL) r
+      by (simp add: holds.def project_row.def column_value.def)
+    show ?thesis
+      using having_pushdown[OF key_only]
+      by simp
+  qed
+end
+
+/// Grouping a projection.
+section Projection
+
+/// The aggregate read above a projection onto the expressions `es`: its
+/// argument is read through `es`.
+fun substitute_aggregate : list scalar → aggregate → aggregate where
+  substitute_aggregate es CountRows = CountRows |
+  substitute_aggregate es (Count e) = Count (substitute es e) |
+  substitute_aggregate es (CountDistinct e) = CountDistinct (substitute es e) |
+  substitute_aggregate es (Sum e) = Sum (substitute es e) |
+  substitute_aggregate es (Min e) = Min (substitute es e) |
+  substitute_aggregate es (Max e) = Max (substitute es e)
+
+/// An aggregate read through a projection has, on a group, the value of
+/// the original on the projected group.
+lemma eval_aggregate_substitute:
+  shows eval_aggregate (substitute_aggregate es a) G = eval_aggregate a (Multiset.map (project_row es) G)
+by (cases a) (auto simp: integers.def present_values.def Bind.bind_map compose_eq)
+
+/// Aggregates read through a projection have, on a group, the values of
+/// the originals on the projected group.
+lemma aggregate_row_substitute:
+  shows aggregate_row (List.map (substitute_aggregate es) as) G = aggregate_row as (Multiset.map (project_row es) G)
+by (induct as) (auto simp: aggregate_row.def eval_aggregate_substitute)
+
+/// Grouping projected rows groups the original rows by the keys read
+/// through the projection, with the aggregates read through it.
+lemma group_rows_project:
+  shows group_rows ks as (Multiset.map (project_row es) M) =
+    group_rows (List.map (substitute es) ks) (List.map (substitute_aggregate es) as) M
+proof (cases ks)
+  case Nil
+  then show ?thesis
+    by (simp add: aggregate_row_substitute)
+next
+  case (Cons k rest)
+  have rows: (λ(key, G). key ++ aggregate_row as G) ∘ (λ(key, G). (key, Multiset.map (project_row es) G)) =
+      (λ(key, G). key ++ aggregate_row as (Multiset.map (project_row es) G))
+    by (auto intro: extensionality simp: compose_eq)
+  show ?thesis
+    by (simp add: Cons group_by_map MultisetMap.map_compose rows aggregate_row_substitute project_row_compose)
+qed
+
+context includes QueryDenotation QueryEquivalence SQLNotation where
+  /// Grouping a projection groups the original rows by the keys read
+  /// through the projection, with the aggregates read through it.
+  theorem aggregate_project:
+    shows Aggregate ks as (Project es q) ≡
+      Aggregate (List.map (substitute es) ks) (List.map (substitute_aggregate es) as) q
+  by (simp add: bag_equal.def group_rows_project)
+end

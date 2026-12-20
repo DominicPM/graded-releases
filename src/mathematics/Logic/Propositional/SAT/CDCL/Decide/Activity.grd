@@ -1,0 +1,179 @@
+/// Variable activities: the decision heuristic of the stable search mode.
+///
+/// Every variable has an activity score. Conflict analysis bumps each variable
+/// it meets by the current increment, and every conflict raises the increment
+/// by a constant factor, so that recent bumps outweigh old ones exponentially:
+/// the exponential variable state independent decaying sum (EVSIDS) of Chaff
+/// and MiniSat. Decisions take a waiting variable of greatest activity from a
+/// keyed heap ([`theory@Data.Heap.Keyed.Basic`]). A decision pops its variable, and
+/// backtracking puts every variable it unassigns back ([`reinsert`]); assigned
+/// variables may still wait, and the caller skips them when they reach the top.
+///
+/// Scores that no conflict has set yet still order the decisions. Variable
+/// $v$ of the first $n$ starts with score $v$, below one bump ([`initial`]),
+/// so that the heap first serves the newest variable, as the focused mode's
+/// queue does, and a bumped variable outranks every variable not yet bumped.
+/// A variable added during search, such as a lemma's atom or an encoding's
+/// gate, enters with score zero ([`add_variable`]). A case split that a
+/// theory declares instead goes above every score, the newest highest
+/// ([`put_first`]), as z3 and cvc5 favour their split literals: the search
+/// decides it next, and again first once backtracking unassigns it, until
+/// conflicts bump other variables past it. The activities keep the greatest
+/// score for the purpose.
+///
+/// Scores and the increment are naturals. The increment starts at $2^{10}$,
+/// or at $n$ when that is greater, and grows by a nineteenth of itself after
+/// every conflict, which is the decay factor $0.95$. The greatest score starts
+/// below the first increment. An added variable leaves it, a split raises it
+/// by one, and a conflict by at most the increment, when analysis bumps a
+/// variable at most once per conflict. The increments grow geometrically, so
+/// every score stays below twenty-one times the current increment plus the
+/// number of variables. When the increment passes $2^{55}$, it, the greatest
+/// score and every score are divided by $2^{45}$ ([`rescale`]), so with fewer
+/// than $2^{59}$ variables every value stays below $2^{61}$, a small machine
+/// integer. Division rounding down is monotone, so the heap stays in order,
+/// ties being allowed, and the greatest score stays the greatest.
+theory Logic.Propositional.SAT.CDCL.Decide.Activity where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Extremum
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Heap.Keyed.Basic as Keyed
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+open import Function.Basic
+open import Order.Linear
+
+section Activities
+
+/// The activity scores of the variables, their greatest score and the heap of
+/// waiting variables.
+structure activity = Activity
+  /// The score of each variable.
+  scores : Array.array ℕ,
+  /// The amount by which the next bump raises a score.
+  increment : ℕ,
+  /// A bound on every score, which is the greatest score while every bump
+  /// names a variable; zero without variables.
+  greatest : ℕ,
+  /// The waiting variables, greatest score first.
+  heap : Keyed.keyed_heap
+
+/// The heap order: a greater score is served first.
+def greater : ℕ → ℕ → bool where
+  greater x y = y <? x
+
+/// The least first increment, $2^{10}$.
+def first_increment : ℕ where
+  first_increment = 1024
+
+/// The increment above which every score is rescaled, $2^{55}$.
+def increment_limit : ℕ where
+  increment_limit = 36028797018963968
+
+/// The divisor of a rescaling, $2^{45}$.
+def rescale_divisor : ℕ where
+  rescale_divisor = 35184372088832
+
+/// The activities of `n` variables, every variable waiting. Variable `v`
+/// starts with score `v` and the increment with the greater of
+/// [`first_increment`] and `n`, so every initial score stays below one bump:
+/// the heap serves the newest variable first, and a bumped variable outranks
+/// every variable not yet bumped.
+def initial : ℕ → activity where
+  initial n =
+    (let ranks = Array.Array [0 ..< n] in
+     let waiting = Keyed.full greater ranks n in
+     Activity ranks (maximum first_increment n) (n - 1) waiting)
+
+/// The score of a variable; zero outside the scores.
+def score : activity → ℕ → ℕ where
+  score a v = default 0 (Array.get (scores a) v)
+
+section Bumping and decay
+
+/// Raise the score of a variable by the increment, moving it up the heap
+/// if it is waiting, and the greatest score with it.
+fun bump : activity → ℕ → activity where
+  bump (Activity points step peak waiting) v =
+    (let old = default 0 (Array.get points v) in
+     let raised = Array.set points v (old + step) in
+     let moved = Keyed.promote greater raised waiting v in
+     Activity raised step (maximum peak (old + step)) moved)
+
+/// Give a variable a score one above the greatest, which it becomes, moving it
+/// up the heap if it is waiting: the heap serves it before every other
+/// variable until a bump passes it, as it does a theory's declared case
+/// split.
+fun put_first : activity → ℕ → activity where
+  put_first (Activity points step peak waiting) v =
+    (let raised = Array.set points v (Suc peak) in
+     Activity raised step (Suc peak) (Keyed.promote greater raised waiting v))
+
+/// Divide `count` scores from variable `v` on by the rescale divisor.
+fun rescale_from : ℕ → ℕ → Array.array ℕ → Array.array ℕ where
+  rescale_from Zero v points = points |
+  rescale_from (Suc count) v points =
+    (let old = default 0 (Array.get points v) in
+     rescale_from count (Suc v) (Array.set points v (old div rescale_divisor)))
+
+/// Divide the increment, the greatest score and every score by the rescale
+/// divisor; the heap stays in order.
+fun rescale : activity → activity where
+  rescale (Activity points step peak waiting) =
+    (let n = Array.length points in
+     Activity (rescale_from n 0 points) (step div rescale_divisor)
+       (peak div rescale_divisor) waiting)
+
+/// Raise the increment after a conflict, by a nineteenth of itself, and
+/// rescale once it passes the limit.
+fun decay : activity → activity where
+  decay (Activity points step peak waiting) =
+    (let raised = step + step div 19 in
+     if increment_limit <? raised then rescale (Activity points raised peak waiting)
+     else Activity points raised peak waiting)
+
+section Waiting variables
+
+/// Take a waiting variable of greatest score out of the heap, or
+/// `Nothing` when none waits.
+fun pop : activity → activity × maybe ℕ where
+  pop (Activity points step peak waiting) =
+    (case Keyed.top waiting of
+       Nothing ⇒ (Activity points step peak waiting, Nothing)
+     | Just v ⇒
+         (let rest = Keyed.remove greater points waiting v in
+          (Activity points step peak rest, Just v)))
+
+/// Let a variable wait again, as backtracking does when it unassigns it; a
+/// waiting variable stays where it is.
+fun reinsert : activity → ℕ → activity where
+  reinsert (Activity points step peak waiting) v =
+    (let grown = Keyed.insert greater points waiting v in
+     Activity points step peak grown)
+
+/// Stop a variable waiting, as elimination does when it removes it.
+fun withdraw : activity → ℕ → activity where
+  withdraw (Activity points step peak waiting) v =
+    (let shrunk = Keyed.remove greater points waiting v in
+     Activity points step peak shrunk)
+
+/// Let every variable wait, keeping the scores, as on entering stable
+/// mode; the heap is rebuilt in linear time.
+fun refill : activity → activity where
+  refill (Activity points step peak waiting) =
+    (let n = Array.length points in
+     let refilled = Keyed.full greater points n in
+     Activity points step peak refilled)
+
+/// Add a variable with score zero, waiting.
+fun add_variable : activity → activity where
+  add_variable (Activity points step peak waiting) =
+    (let v = Array.length points in
+     let extended = Array.push points 0 in
+     let grown = Keyed.insert greater extended (Keyed.extend waiting) v in
+     Activity extended step peak grown)

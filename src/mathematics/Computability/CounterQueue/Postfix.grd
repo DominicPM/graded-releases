@@ -1,0 +1,1093 @@
+/// Recognising postfix formula codes on a counter machine with a FIFO queue.
+///
+/// The reader clears its working registers, scans the prescribed number
+/// of bits and checks that exactly one formula remains. It re-emits the
+/// code and preserves earlier failures. Acceptance concerns syntax alone.
+/// Checking for free variables and bounding the cost of compiled code
+/// are separate tasks.
+theory Computability.CounterQueue.Postfix where
+
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Computability.Counter.Clear as Clear
+import Computability.Counter.ClearTime as ClearTime
+import Computability.Counter.ControlTime as CounterControl
+import Computability.Counter.Move as Move
+import Computability.Counter.Relocation as CounterRelocation
+import Computability.Counter.Step as CounterStep
+import Computability.Counter.Syntax as Counter
+import Computability.Counter.Time as CounterTime
+import Computability.CounterQueue.ControlTime as Control
+import Computability.CounterQueue.ReadBranch as ReadBranch
+import Computability.CounterQueue.Relocation as Relocation
+import Computability.CounterQueue.Repeat as Repeat
+import Computability.CounterQueue.Step as Step
+import Computability.CounterQueue.Syntax as Queue
+import Computability.CounterQueue.Time as Time
+open import Computability.Imperative.Completion
+import Computability.Imperative.Time as Counted
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Index
+open import Data.List.Update
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Product.Basic
+open import Function.Basic
+import Function.PartialIteration as Iteration
+import Logic.Propositional.Encoding as Encoding
+open import Order.Linear
+
+/// The five live postfix registers retain cap, token, failure tally, depth
+/// and atom classification; every later register belongs to the caller.
+def register_frame : ℕ → ℕ → ℕ → ℕ → ℕ → list ℕ where
+  register_frame budget value missing depth atom = [budget; value; missing; depth; atom]
+
+/// Process one token, saving the index for an atom and updating the number
+/// of available subtrees. Record failure if an implication lacks operands.
+/// The caller must first clear the atom flag.
+def token_step : Queue.program where
+  token_step =
+    [Queue.Register (Counter.Decrement 1 1 4);
+     Queue.Register (Counter.Decrement 1 2 5);
+     Queue.Register (Counter.Increment 4 3);
+     Queue.Register (Counter.Increment 3 9);
+     Queue.Register (Counter.Increment 3 9);
+     Queue.Register (Counter.Decrement 3 6 8);
+     Queue.Register (Counter.Decrement 3 7 8);
+     Queue.Register (Counter.Increment 3 9);
+     Queue.Register (Counter.Increment 2 9)]
+
+/// Token 0 denotes falsity, 1 denotes implication and $n+2$ denotes atom
+/// $n$. An implication with fewer than two operands adds one failure.
+fun token_registers : ℕ → ℕ → ℕ → ℕ → list ℕ where
+  token_registers budget Zero missing depth = register_frame budget Zero missing (Suc depth) Zero |
+  token_registers budget (Suc Zero) missing Zero = register_frame budget Zero (Suc missing) Zero Zero |
+  token_registers budget (Suc Zero) missing (Suc Zero) = register_frame budget Zero (Suc missing) Zero Zero |
+  token_registers budget (Suc Zero) missing (Suc (Suc depth)) = register_frame budget Zero missing (Suc depth) Zero |
+  token_registers budget (Suc (Suc atom)) missing depth = register_frame budget atom missing (Suc depth) 1
+
+/// Count token instructions, including failed depth tests.
+fun token_time : ℕ → ℕ → ℕ where
+  token_time Zero depth = 2 |
+  token_time (Suc Zero) Zero = 4 |
+  token_time (Suc Zero) (Suc depth) = 5 |
+  token_time (Suc (Suc atom)) depth = 4
+
+/// All token cases execute the fixed table and preserve the queue and tail.
+lemma evaluates_token_step:
+  shows Time.evaluates_in token_step (token_time value depth)
+    (Queue.mk_configuration Zero (register_frame budget value missing depth Zero ++ extra) bits)
+    (Queue.mk_configuration (length token_step) (token_registers budget value missing depth ++ extra) bits)
+by (induct budget value missing depth rule: token_registers.induct)
+  (simp add: token_step.def register_frame.def token_registers.simps token_time.simps
+    Time.evaluates_in.def Time.normal_step.def Iteration.iterate.simps
+    Step.step.simps Step.execute.simps Step.lift_register_result.simps
+    CounterStep.execute.simps Counted.normal_result.simps)
+
+/// Clear the flag that marks the end of an atom.
+def clear_kind : Queue.program where
+  clear_kind = Step.embed_program (Clear.clear 4)
+
+/// Clearing the atom flag preserves every other register and the queue.
+lemma evaluates_clear_kind:
+  fixes budget value missing depth kind : ℕ
+    and extra : list ℕ
+    and bits : list bool
+  shows Time.evaluates_in clear_kind (Suc kind)
+    (Queue.mk_configuration Zero (register_frame budget value missing depth kind ++ extra) bits)
+    (Queue.mk_configuration (length clear_kind)
+      (register_frame budget value missing depth Zero ++ extra) bits)
+proof -
+  let ?before = register_frame budget value missing depth kind ++ extra
+  let ?after = register_frame budget value missing depth Zero ++ extra
+  have present: nth ?before 4 = Just kind
+    by (simp add: register_frame.def)
+  have counter: CounterTime.evaluates_in (Clear.clear 4) (Suc kind)
+      (Zero, ?before) (length (Clear.clear 4), ?after)
+    using ClearTime.evaluates_clear_in[OF present]
+    by (simp add: register_frame.def)
+  show ?thesis
+    using Time.evaluates_in_embed[where source = Clear.clear 4 and word = bits
+      and state = (Zero, ?before) and successor = (length (Clear.clear 4), ?after)] counter
+    by (simp add: clear_kind.def Step.embed_program.def Step.embed_configuration.simps)
+qed
+
+/// Clear the atom flag before processing a token, whatever its old value.
+def token_action : Queue.program where
+  token_action = Relocation.prepend clear_kind token_step
+
+/// Processing a token costs one clearing loop plus the token instructions.
+lemma evaluates_token_action:
+  fixes budget value missing depth old_atom : ℕ
+    and extra : list ℕ
+    and bits : list bool
+  shows Time.evaluates_in token_action (Suc old_atom + token_time value depth)
+    (Queue.mk_configuration Zero (register_frame budget value missing depth old_atom ++ extra) bits)
+    (Queue.mk_configuration (length token_action)
+      (token_registers budget value missing depth ++ extra) bits)
+proof -
+  let ?before = register_frame budget value missing depth old_atom ++ extra
+  let ?middle = register_frame budget value missing depth Zero ++ extra
+  have first: Time.evaluates_in clear_kind (Suc old_atom)
+      (Queue.mk_configuration Zero ?before bits) (Queue.mk_configuration (length clear_kind) ?middle bits)
+    by (rule evaluates_clear_kind)
+  have second: Time.evaluates_in token_step (token_time value depth)
+      (Queue.mk_configuration Zero ?middle bits)
+      (Queue.mk_configuration (length token_step)
+        (token_registers budget value missing depth ++ extra) bits)
+    by (rule evaluates_token_step)
+  show ?thesis
+    using Control.evaluates_in_sequence_exit[OF first second]
+    by (simp add: token_action.def clear_kind.def)
+qed
+
+/// Successful stack updates retain their exact new subtree count.
+lemma token_registers_depth:
+  assumes updated: Encoding.push_depth value depth = Just after
+    shows nth (token_registers budget value missing depth) 3 = Just after
+using updated
+by (induct budget value missing depth rule: token_registers.induct)
+  (auto simp: token_registers.simps register_frame.def Encoding.push_depth.simps)
+
+/// The failure count is unchanged exactly when the stack update succeeds.
+lemma token_registers_failure:
+  shows nth (token_registers budget value missing depth) 2 = Just missing ⇔
+    (∃after. Encoding.push_depth value depth = Just after)
+by (induct budget value missing depth rule: token_registers.induct)
+  (auto simp: token_registers.simps register_frame.def Encoding.push_depth.simps)
+
+/// The streaming frame adds a retained atomic index after the existing
+/// token registers. Its kind flag says whether the current bit completed an atom.
+def scan_registers : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → list ℕ where
+  scan_registers budget value missing depth kind index =
+    register_frame budget value missing depth kind ++ [index]
+
+/// On a separator, process the token, save its index, clear the token
+/// accumulator and re-emit `False`.
+def on_false : Queue.program where
+  on_false = Relocation.prepend token_action
+    (Relocation.prepend (Step.embed_program (Move.move 1 5)) [Queue.Emit False 1])
+
+/// A marker extends the current unary token, clears the current-bit kind and
+/// re-emits True, retaining the previously observed atomic index.
+def on_true : Queue.program where
+  on_true = Relocation.prepend clear_kind
+    [Queue.Register (Counter.Increment 1 1); Queue.Emit True 2]
+
+/// On an empty queue, record a failure and clear the atom flag.
+def on_empty : Queue.program where
+  on_empty = Relocation.prepend clear_kind [Queue.Register (Counter.Increment 2 1)]
+
+/// Read once and branch on a marker, a separator or an empty queue.
+def bit_step : Queue.program where
+  bit_step = ReadBranch.read_branch on_false on_true on_empty
+
+/// After a separator the token count is zero. Register 5 holds the atom
+/// index for an atom and zero otherwise.
+def separator_registers : ℕ → ℕ → ℕ → ℕ → list ℕ where
+  separator_registers budget value missing depth =
+    replace (token_registers budget value missing depth) 1 Zero ++ [value - 2]
+
+/// Register 1 holds the token value minus two, truncated at zero.
+lemma token_registers_value:
+  shows nth (token_registers budget value missing depth) 1 = Just (value - 2)
+by (induct budget value missing depth rule: token_registers.induct)
+  (simp add: token_registers.simps register_frame.def)
+
+/// Moving the index to register 5 produces the separator result and
+/// preserves all later registers.
+lemma separator_registers_move:
+  shows replace (replace (token_registers budget value missing depth ++ index # extra) 1 Zero)
+    5 (value - 2) = separator_registers budget value missing depth ++ extra
+by (induct budget value missing depth rule: token_registers.induct)
+  (simp add: token_registers.simps register_frame.def separator_registers.def)
+
+/// Every token result has the same five allocated live registers.
+lemma length_token_registers [simp]:
+  shows length (token_registers budget value missing depth) = 5
+by (induct budget value missing depth rule: token_registers.induct)
+  (simp add: token_registers.simps register_frame.def)
+
+/// Processing a separator stores the index, clears the token accumulator
+/// and appends the separator to the queue.
+theorem evaluates_bit_false:
+  fixes budget value missing depth kind index : ℕ
+    and extra : list ℕ
+    and bits : list bool
+  shows Time.evaluates_in bit_step
+    (2 ⋅ (value - 2) + index + kind + token_time value depth + 6)
+    (Queue.mk_configuration Zero (scan_registers budget value missing depth kind index ++ extra)
+      (False # bits))
+    (Queue.mk_configuration (length bit_step)
+      (separator_registers budget value missing depth ++ extra) (bits ++ [False]))
+proof -
+  let ?before = scan_registers budget value missing depth kind index ++ extra
+  let ?middle = token_registers budget value missing depth ++ index # extra
+  let ?after = separator_registers budget value missing depth ++ extra
+  let ?move = Step.embed_program (Move.move 1 5)
+  let ?emit = [Queue.Emit False 1]
+  have token: Time.evaluates_in token_action (Suc kind + token_time value depth)
+      (Queue.mk_configuration Zero ?before bits)
+      (Queue.mk_configuration (length token_action) ?middle bits)
+    using evaluates_token_action[where budget = budget and value = value and missing = missing
+      and depth = depth and old_atom = kind and extra = index # extra and bits = bits]
+    by (simp add: scan_registers.def append_assoc)
+  have source: nth ?middle 1 = Just (value - 2)
+    by (simp add: nth_append_left token_registers_value)
+  have target: nth ?middle 5 = Just index
+    using nth_append_length[where xs = token_registers budget value missing depth
+      and y = index and ys = extra]
+    by simp
+  have apart: (1 : ℕ) ≠ 5
+    by simp
+  have counter: CounterTime.evaluates_in (Move.move 1 5) (2 ⋅ (value - 2) + index + 2)
+      (Zero, ?middle) (length (Move.move 1 5), ?after)
+    using Move.evaluates_move_in[where source = 1 and target = 5, OF apart source target]
+    by (simp add: separator_registers_move)
+  have moved: Time.evaluates_in ?move (2 ⋅ (value - 2) + index + 2)
+      (Queue.mk_configuration Zero ?middle bits) (Queue.mk_configuration (length ?move) ?after bits)
+    using Time.evaluates_in_embed[where source = Move.move 1 5 and word = bits
+      and state = (Zero, ?middle) and successor = (length (Move.move 1 5), ?after)] counter
+    by (simp add: Step.embed_program.def Step.embed_configuration.simps)
+  have emitted: Time.evaluates_in ?emit 1 (Queue.mk_configuration Zero ?after bits)
+      (Queue.mk_configuration (length ?emit) ?after (bits ++ [False]))
+    by (simp add: Time.evaluates_in.def Time.normal_step.def Iteration.iterate.simps
+      Step.step.simps Step.execute.simps Counted.normal_result.simps)
+  have tail: Time.evaluates_in (Relocation.prepend ?move ?emit)
+      ((2 ⋅ (value - 2) + index + 2) + 1) (Queue.mk_configuration Zero ?middle bits)
+      (Queue.mk_configuration (length (Relocation.prepend ?move ?emit)) ?after (bits ++ [False]))
+    by (rule Control.evaluates_in_sequence_exit[OF moved emitted])
+  have body: Time.evaluates_in on_false
+      ((Suc kind + token_time value depth) + ((2 ⋅ (value - 2) + index + 2) + 1))
+      (Queue.mk_configuration Zero ?before bits)
+      (Queue.mk_configuration (length on_false) ?after (bits ++ [False]))
+    by (simp only: on_false.def; rule Control.evaluates_in_sequence_exit[OF token tail])
+  have actual: Time.evaluates_in bit_step
+      (Suc (Suc ((Suc kind + token_time value depth) + ((2 ⋅ (value - 2) + index + 2) + 1))))
+      (Queue.mk_configuration Zero ?before (False # bits))
+      (Queue.mk_configuration (length bit_step) ?after (bits ++ [False]))
+    by (simp only: bit_step.def; rule ReadBranch.evaluates_read_false[OF body])
+  have count: Suc (Suc ((Suc kind + token_time value depth) +
+      ((2 ⋅ (value - 2) + index + 2) + 1))) =
+      2 ⋅ (value - 2) + index + kind + token_time value depth + 6
+    by omega
+  show ?thesis
+    using actual
+    by (simp only: count)
+qed
+
+/// A True bit extends the current unary token, clears the current-bit kind
+/// and retains the previously saved atomic index while re-emitting the bit.
+theorem evaluates_bit_true:
+  fixes budget value missing depth kind index : ℕ
+    and extra : list ℕ
+    and bits : list bool
+  shows Time.evaluates_in bit_step (kind + 5)
+    (Queue.mk_configuration Zero (scan_registers budget value missing depth kind index ++ extra)
+      (True # bits))
+    (Queue.mk_configuration (length bit_step)
+      (scan_registers budget (Suc value) missing depth Zero index ++ extra) (bits ++ [True]))
+proof -
+  let ?before = scan_registers budget value missing depth kind index ++ extra
+  let ?middle = scan_registers budget value missing depth Zero index ++ extra
+  let ?after = scan_registers budget (Suc value) missing depth Zero index ++ extra
+  let ?tail = [Queue.Register (Counter.Increment 1 1); Queue.Emit True 2]
+  have first: Time.evaluates_in clear_kind (Suc kind)
+      (Queue.mk_configuration Zero ?before bits) (Queue.mk_configuration (length clear_kind) ?middle bits)
+    using evaluates_clear_kind[where budget = budget and value = value and missing = missing
+      and depth = depth and kind = kind and extra = index # extra and bits = bits]
+    by (simp add: scan_registers.def append_assoc)
+  have tail: Time.evaluates_in ?tail 2 (Queue.mk_configuration Zero ?middle bits)
+      (Queue.mk_configuration (length ?tail) ?after (bits ++ [True]))
+    by (simp add: Time.evaluates_in.def Time.normal_step.def Iteration.iterate.simps
+      Step.step.simps Step.execute.simps Step.lift_register_result.simps CounterStep.execute.simps
+      Counted.normal_result.simps scan_registers.def register_frame.def)
+  have body: Time.evaluates_in on_true (Suc kind + 2) (Queue.mk_configuration Zero ?before bits)
+      (Queue.mk_configuration (length on_true) ?after (bits ++ [True]))
+    by (simp only: on_true.def; rule Control.evaluates_in_sequence_exit[OF first tail])
+  have actual: Time.evaluates_in bit_step (Suc (Suc (Suc kind + 2)))
+      (Queue.mk_configuration Zero ?before (True # bits))
+      (Queue.mk_configuration (length bit_step) ?after (bits ++ [True]))
+    by (simp only: bit_step.def; rule ReadBranch.evaluates_read_true[OF body])
+  show ?thesis
+    using actual
+    by simp
+qed
+
+/// An empty queue adds one failure and clears the atom flag. The unfinished
+/// token and saved index are unchanged.
+theorem evaluates_bit_empty:
+  fixes budget value missing depth kind index : ℕ
+    and extra : list ℕ
+  shows Time.evaluates_in bit_step (kind + 3)
+    (Queue.mk_configuration Zero (scan_registers budget value missing depth kind index ++ extra) [])
+    (Queue.mk_configuration (length bit_step)
+      (scan_registers budget value (Suc missing) depth Zero index ++ extra) [])
+proof -
+  let ?before = scan_registers budget value missing depth kind index ++ extra
+  let ?middle = scan_registers budget value missing depth Zero index ++ extra
+  let ?after = scan_registers budget value (Suc missing) depth Zero index ++ extra
+  let ?tail = [Queue.Register (Counter.Increment 2 1)]
+  have first: Time.evaluates_in clear_kind (Suc kind)
+      (Queue.mk_configuration Zero ?before []) (Queue.mk_configuration (length clear_kind) ?middle [])
+    using evaluates_clear_kind[where budget = budget and value = value and missing = missing
+      and depth = depth and kind = kind and extra = index # extra and bits = []]
+    by (simp add: scan_registers.def append_assoc)
+  have tail: Time.evaluates_in ?tail 1 (Queue.mk_configuration Zero ?middle [])
+      (Queue.mk_configuration (length ?tail) ?after [])
+    by (simp add: Time.evaluates_in.def Time.normal_step.def Iteration.iterate.simps
+      Step.step.simps Step.execute.simps Step.lift_register_result.simps CounterStep.execute.simps
+      Counted.normal_result.simps scan_registers.def register_frame.def)
+  have body: Time.evaluates_in on_empty (Suc kind + 1) (Queue.mk_configuration Zero ?before [])
+      (Queue.mk_configuration (length on_empty) ?after [])
+    by (simp only: on_empty.def; rule Control.evaluates_in_sequence_exit[OF first tail])
+  have actual: Time.evaluates_in bit_step (Suc (Suc kind + 1))
+      (Queue.mk_configuration Zero ?before [])
+      (Queue.mk_configuration (length bit_step) ?after [])
+    by (simp only: bit_step.def; rule ReadBranch.evaluates_read_empty[OF body])
+  show ?thesis
+    using actual
+    by simp
+qed
+
+/// Streaming postfix state retains both the unfinished token and the atomic
+/// index exposed to a subsequent closedness check.
+structure scan_state =
+  state_value : ℕ,
+  state_missing : ℕ,
+  state_depth : ℕ,
+  state_kind : ℕ,
+  state_index : ℕ
+
+/// Embed semantic streaming state in the six-register parser frame.
+def state_registers : ℕ → scan_state → list ℕ where
+  state_registers budget state =
+    scan_registers budget (state_value state) (state_missing state) (state_depth state)
+      (state_kind state) (state_index state)
+
+/// Complete the token and save its index. Stack underflow adds a failure
+/// even if an earlier token has already failed.
+def complete_state : scan_state → scan_state where
+  complete_state state =
+    (let value = state_value state in
+     let result = Encoding.push_depth value (state_depth state) in
+     mk_scan_state Zero
+       (case result of Nothing ⇒ Suc (state_missing state) | Just depth ⇒ state_missing state)
+       (case result of Nothing ⇒ Zero | Just depth ⇒ depth)
+       (if value <? 2 then Zero else 1) (value - 2))
+
+/// A marker extends the token and clears the atom flag without changing
+/// the index. A separator completes the token.
+fun advance_state : bool → scan_state → scan_state where
+  advance_state False state = complete_state state |
+  advance_state True state =
+    mk_scan_state (Suc (state_value state)) (state_missing state) (state_depth state)
+      Zero (state_index state)
+
+/// Apply the state transitions in input order.
+fun scan_states : list bool → scan_state → scan_state where
+  scan_states [] state = state |
+  scan_states (bit # rest) state = scan_states rest (advance_state bit state)
+
+/// Count instructions for one bit. Only a separator incurs the cost of
+/// clearing the previous index.
+fun bit_time : bool → scan_state → ℕ where
+  bit_time False state =
+    2 ⋅ (state_value state - 2) + state_index state + state_kind state +
+      token_time (state_value state) (state_depth state) + 6 |
+  bit_time True state = state_kind state + 5
+
+/// Include loop tests and jumps in the scan time.
+fun scan_time : list bool → scan_state → ℕ where
+  scan_time [] state = 1 |
+  scan_time (bit # rest) state =
+    bit_time bit state + scan_time rest (advance_state bit state) + 2
+
+/// Completing a token gives the same registers as processing its separator.
+lemma complete_state_registers:
+  shows state_registers budget (complete_state (mk_scan_state value missing depth kind index)) =
+    separator_registers budget value missing depth
+by (induct budget value missing depth rule: token_registers.induct)
+  (simp add: state_registers.def complete_state.def scan_registers.def separator_registers.def
+    register_frame.def token_registers.simps Encoding.push_depth.simps compare_less.def
+    decidable_order_nat.unfoldings at_most.simps)
+
+/// A step updates the scanner state, re-emits the bit and preserves the
+/// registers beyond the scanner.
+lemma evaluates_bit_state:
+  fixes state : scan_state
+    and extra : list ℕ
+    and bits : list bool
+    and budget : ℕ
+    and bit : bool
+  shows Time.evaluates_in bit_step (bit_time bit state)
+    (Queue.mk_configuration Zero (state_registers budget state ++ extra) (bit # bits))
+    (Queue.mk_configuration (length bit_step)
+      (state_registers budget (advance_state bit state) ++ extra) (bits ++ [bit]))
+proof -
+  obtain value missing depth kind index where form: state = mk_scan_state value missing depth kind index
+    by (cases state) auto
+  show ?thesis
+  proof (cases bit)
+    case False
+    show ?thesis
+      using evaluates_bit_false[where budget = budget and value = value and missing = missing
+        and depth = depth and kind = kind and index = index and extra = extra and bits = bits]
+      by (simp only: False form advance_state.simps complete_state_registers;
+        simp add: state_registers.def bit_time.simps)
+  next
+    case True
+    show ?thesis
+      using evaluates_bit_true[where budget = budget and value = value and missing = missing
+        and depth = depth and kind = kind and index = index and extra = extra and bits = bits]
+      by (simp add: True form advance_state.simps state_registers.def bit_time.simps)
+  qed
+qed
+
+/// Register 0 holds the remaining bit budget.
+lemma state_registers_budget [simp]:
+  shows nth (state_registers budget state ++ extra) 0 = Just budget
+by (simp add: state_registers.def scan_registers.def register_frame.def)
+
+/// Updating register 0 changes only the bit budget.
+lemma replace_state_budget [simp]:
+  shows replace (state_registers budget state ++ extra) 0 remaining =
+    state_registers remaining state ++ extra
+by (simp add: state_registers.def scan_registers.def register_frame.def)
+
+/// Use register 0 to count down the bits to scan.
+def scan_loop : Queue.program where
+  scan_loop = Repeat.repeat Zero bit_step
+
+/// The loop moves the entire prefix behind the suffix, even for invalid
+/// input. The instruction count includes all tests and jumps.
+theorem evaluates_scan_loop:
+  fixes code suffix : list bool
+    and state : scan_state
+    and extra : list ℕ
+  shows Time.evaluates_in scan_loop (scan_time code state)
+    (Queue.mk_configuration Zero (state_registers (length code) state ++ extra) (code ++ suffix))
+    (Queue.mk_configuration (length scan_loop)
+      (state_registers Zero (scan_states code state) ++ extra) (suffix ++ code))
+proof (induct code arbitrary: state suffix)
+  case (Nil before protected)
+  have guard: nth (state_registers Zero before ++ extra) 0 = Just Zero
+    by simp
+  show ?case
+    using Repeat.evaluates_repeat_zero[OF guard, where body = bit_step and word = protected]
+    by (simp add: scan_loop.def scan_time.simps scan_states.simps)
+next
+  case (Cons bit rest before protected)
+  let ?start = state_registers (length (bit # rest)) before ++ extra
+  let ?advanced = advance_state bit before
+  let ?middle = state_registers (length rest) ?advanced ++ extra
+  have guard: nth ?start 0 = Just (Suc (length rest))
+    by simp
+  have body: Time.evaluates_in bit_step (bit_time bit before)
+      (Queue.mk_configuration Zero (replace ?start 0 (length rest)) ((bit # rest) ++ protected))
+      (Queue.mk_configuration (length bit_step) ?middle (rest ++ (protected ++ [bit])))
+    using evaluates_bit_state[where budget = length rest and state = before and extra = extra
+      and bits = rest ++ protected and bit = bit]
+    by (simp add: append_assoc)
+  have remaining: Time.evaluates_in (Repeat.repeat Zero bit_step) (scan_time rest ?advanced)
+      (Queue.mk_configuration Zero ?middle (rest ++ (protected ++ [bit])))
+      (Queue.mk_configuration (length scan_loop)
+        (state_registers Zero (scan_states rest ?advanced) ++ extra) ((protected ++ [bit]) ++ rest))
+    using Cons.IH[where state = ?advanced and suffix = protected ++ [bit]]
+    by (simp only: scan_loop.def)
+  have actual: Time.evaluates_in (Repeat.repeat Zero bit_step)
+      (bit_time bit before + scan_time rest ?advanced + 2)
+      (Queue.mk_configuration Zero ?start ((bit # rest) ++ protected))
+      (Queue.mk_configuration (length scan_loop)
+        (state_registers Zero (scan_states rest ?advanced) ++ extra) ((protected ++ [bit]) ++ rest))
+    by (rule Repeat.evaluates_repeat_step[OF guard body remaining])
+  show ?case
+    using actual
+    by (simp add: scan_loop.def scan_time.simps scan_states.simps append_assoc)
+qed
+
+/// Processing one bit cannot decrease the failure count.
+lemma advance_state_missing:
+  fixes state : scan_state
+    and bit : bool
+  shows state_missing state ≤ state_missing (advance_state bit state)
+by (cases bit; cases (Encoding.push_depth (state_value state) (state_depth state)))
+  (simp add: advance_state.simps complete_state.def; omega)
+
+/// No later input bit can erase an earlier recorded postfix failure.
+lemma scan_states_missing:
+  fixes state : scan_state
+    and bits : list bool
+  shows state_missing state ≤ state_missing (scan_states bits state)
+proof (induct bits arbitrary: state)
+  case (Nil before)
+  show ?case
+    by (simp add: scan_states.simps)
+next
+  case (Cons bit rest before)
+  have first: state_missing before ≤ state_missing (advance_state bit before)
+    by (rule advance_state_missing)
+  have remaining: state_missing (advance_state bit before) ≤
+      state_missing (scan_states rest (advance_state bit before))
+    by (rule Cons.IH)
+  show ?case
+    using first remaining
+    by (simp only: scan_states.simps; omega)
+qed
+
+/// The depth scan succeeds with the stated depth exactly when the loop
+/// adds no failures, leaves no unfinished token and ends at that depth.
+lemma scan_states_reflect:
+  fixes state : scan_state
+    and bits : list bool
+    and after : ℕ
+  shows Encoding.scan_depth bits (state_value state) (state_depth state) = Just after ⇔
+    state_missing (scan_states bits state) = state_missing state ∧
+      state_value (scan_states bits state) = Zero ∧ state_depth (scan_states bits state) = after
+proof (induct bits arbitrary: state)
+  case (Nil before)
+  show ?case
+    by (cases (state_value before)) (simp add: Encoding.scan_depth.simps scan_states.simps)
+next
+  case (Cons bit rest before)
+  show ?case
+  proof (cases bit)
+    case True
+    show ?thesis
+      using Cons.IH[where state = advance_state True before]
+      by (simp add: True scan_states.simps advance_state.simps Encoding.scan_depth.simps)
+  next
+    case False
+    note separator = False
+    let ?completed = complete_state before
+    show ?thesis
+    proof (cases (Encoding.push_depth (state_value before) (state_depth before)))
+      case Nothing
+      have excess: Suc (state_missing before) ≤ state_missing (scan_states rest ?completed)
+        using scan_states_missing[where state = ?completed and bits = rest]
+        by (simp add: complete_state.def Nothing)
+      have retained: state_missing (scan_states rest ?completed) ≠ state_missing before
+        using excess
+        by omega
+      show ?thesis
+        by (simp add: separator scan_states.simps advance_state.simps Encoding.scan_depth.simps
+          Nothing retained)
+    next
+      case (Just height)
+      have fields: state_value ?completed = Zero ∧ state_missing ?completed = state_missing before ∧
+          state_depth ?completed = height
+        by (simp add: complete_state.def Just)
+      show ?thesis
+        using Cons.IH[where state = ?completed] fields
+        by (simp add: separator scan_states.simps advance_state.simps Encoding.scan_depth.simps Just)
+    qed
+  qed
+qed
+
+/// The initial state has all five parser fields set to zero.
+def initial_state : scan_state where
+  initial_state = mk_scan_state Zero Zero Zero Zero Zero
+
+/// Test for an unfinished token first. If none remains, test the stack
+/// depth. Record a failure for an unfinished token or a depth other than one.
+fun finish_state : scan_state → scan_state where
+  finish_state (mk_scan_state (Suc value) missing depth kind index) =
+    mk_scan_state value (Suc missing) depth kind index |
+  finish_state (mk_scan_state Zero missing Zero kind index) =
+    mk_scan_state Zero (Suc missing) Zero kind index |
+  finish_state (mk_scan_state Zero missing (Suc Zero) kind index) =
+    mk_scan_state Zero missing Zero kind index |
+  finish_state (mk_scan_state Zero missing (Suc (Suc depth)) kind index) =
+    mk_scan_state Zero (Suc missing) depth kind index
+
+/// Count the tests and any failure increment on the selected path.
+fun finish_time : scan_state → ℕ where
+  finish_time (mk_scan_state (Suc value) missing depth kind index) = 2 |
+  finish_time (mk_scan_state Zero missing Zero kind index) = 3 |
+  finish_time (mk_scan_state Zero missing (Suc Zero) kind index) = 3 |
+  finish_time (mk_scan_state Zero missing (Suc (Suc depth)) kind index) = 4
+
+/// The final failure count is zero exactly when there were no earlier
+/// failures, no token is pending and one subtree remains.
+lemma finish_state_zero:
+  shows state_missing (finish_state state) = Zero ⇔
+    state_missing state = Zero ∧ state_value state = Zero ∧ state_depth state = 1
+by (induct state rule: finish_state.induct) (simp add: finish_state.simps)
+
+/// Starting from zero, the scanner and final tests accept exactly the
+/// words that the formula decoder accepts.
+theorem scan_states_valid:
+  fixes bits : list bool
+  shows state_missing (finish_state (scan_states bits initial_state)) = Zero ⇔
+    (∃p. Encoding.decode bits = Just p)
+proof -
+  have recognition: Encoding.decode_depth bits = Just 1 ⇔
+      state_missing (scan_states bits initial_state) = Zero ∧
+        state_value (scan_states bits initial_state) = Zero ∧
+          state_depth (scan_states bits initial_state) = 1
+    using scan_states_reflect[where bits = bits and state = initial_state and after = 1]
+    by (simp add: initial_state.def Encoding.scan_depth_zero)
+  show ?thesis
+    by (simp only: finish_state_zero; iprover only: recognition Encoding.decode_depth_reflects)
+qed
+
+/// Four instructions test for an unfinished token and a stack depth other
+/// than one. Either error increments the failure count. The atom flag and
+/// index are unchanged.
+def finish : Queue.program where
+  finish =
+    [Queue.Register (Counter.Decrement 1 3 1);
+     Queue.Register (Counter.Decrement 3 2 3);
+     Queue.Register (Counter.Decrement 3 3 4);
+     Queue.Register (Counter.Increment 2 4)]
+
+/// The four outcomes cover an unfinished token and final depths of zero,
+/// one or more than one.
+theorem evaluates_finish:
+  shows Time.evaluates_in finish (finish_time state)
+    (Queue.mk_configuration Zero (state_registers budget state ++ extra) bits)
+    (Queue.mk_configuration (length finish) (state_registers budget (finish_state state) ++ extra) bits)
+by (induct state rule: finish_state.induct)
+  (simp add: finish.def finish_time.simps finish_state.simps state_registers.def
+    scan_registers.def register_frame.def Time.evaluates_in.def Time.normal_step.def
+    Iteration.iterate.simps Step.step.simps Step.execute.simps Step.lift_register_result.simps
+    CounterStep.execute.simps Counted.normal_result.simps)
+
+/// Scan the prefix before checking for an unfinished token and testing the depth.
+def validator : Queue.program where
+  validator = Relocation.prepend scan_loop finish
+
+/// Validation takes the scan time plus the time for the final tests.
+/// The scanned code follows the untouched suffix.
+theorem evaluates_validator:
+  fixes code suffix : list bool
+    and state : scan_state
+    and extra : list ℕ
+  shows Time.evaluates_in validator
+    (scan_time code state + finish_time (scan_states code state))
+    (Queue.mk_configuration Zero (state_registers (length code) state ++ extra) (code ++ suffix))
+    (Queue.mk_configuration (length validator)
+      (state_registers Zero (finish_state (scan_states code state)) ++ extra) (suffix ++ code))
+proof -
+  have scanned: Time.evaluates_in scan_loop (scan_time code state)
+      (Queue.mk_configuration Zero (state_registers (length code) state ++ extra) (code ++ suffix))
+      (Queue.mk_configuration (length scan_loop)
+        (state_registers Zero (scan_states code state) ++ extra) (suffix ++ code))
+    by (rule evaluates_scan_loop)
+  have finished: Time.evaluates_in finish (finish_time (scan_states code state))
+      (Queue.mk_configuration Zero (state_registers Zero (scan_states code state) ++ extra) (suffix ++ code))
+      (Queue.mk_configuration (length finish)
+        (state_registers Zero (finish_state (scan_states code state)) ++ extra) (suffix ++ code))
+    by (rule evaluates_finish)
+  show ?thesis
+    by (simp only: validator.def; rule Control.evaluates_in_sequence_exit[OF scanned finished])
+qed
+
+/// Starting from zero, register 2 ends at zero exactly for complete formula
+/// codes. The reader does not check whether a formula has free variables.
+corollary validator_flag:
+  shows nth (state_registers Zero (finish_state (scan_states bits initial_state)) ++ extra) 2 = Just Zero ⇔
+    (∃p. Encoding.decode bits = Just p)
+by (simp add: state_registers.def scan_registers.def register_frame.def scan_states_valid)
+
+/// Reset the parser while preserving the failure count.
+def reset_state : scan_state → scan_state where
+  reset_state state = mk_scan_state Zero (state_missing state) Zero Zero Zero
+
+/// Clear the token, depth, atom flag and index. Preserve the budget,
+/// failure count and all registers beyond the parser.
+def reset : Queue.program where
+  reset = Step.embed_program
+    (CounterRelocation.prepend
+      (CounterRelocation.prepend (Clear.clear 1) (Clear.clear 3))
+      (CounterRelocation.prepend (Clear.clear 4) (Clear.clear 5)))
+
+/// Clearing each register takes one instruction per decrement plus a
+/// final zero test.
+theorem evaluates_reset:
+  fixes state : scan_state
+    and extra : list ℕ
+    and bits : list bool
+    and budget : ℕ
+  shows Time.evaluates_in reset
+    (state_value state + state_depth state + state_kind state + state_index state + 4)
+    (Queue.mk_configuration Zero (state_registers budget state ++ extra) bits)
+    (Queue.mk_configuration (length reset) (state_registers budget (reset_state state) ++ extra) bits)
+proof -
+  let ?before = state_registers budget state ++ extra
+  let ?middle = state_registers budget
+    (mk_scan_state Zero (state_missing state) Zero (state_kind state) (state_index state)) ++ extra
+  let ?after = state_registers budget (reset_state state) ++ extra
+  let ?first = CounterRelocation.prepend (Clear.clear 1) (Clear.clear 3)
+  let ?second = CounterRelocation.prepend (Clear.clear 4) (Clear.clear 5)
+  let ?program = CounterRelocation.prepend ?first ?second
+  have first: CounterTime.evaluates_in ?first
+      (Suc (state_value state) + Suc (state_depth state)) (Zero, ?before) (length ?first, ?middle)
+    using ClearTime.evaluates_clear_pair_in[where left = 1 and right = 3 and xs = ?before
+      and a = state_value state and b = state_depth state]
+    by (simp add: state_registers.def scan_registers.def register_frame.def)
+  have second: CounterTime.evaluates_in ?second
+      (Suc (state_kind state) + Suc (state_index state)) (Zero, ?middle) (length ?second, ?after)
+    using ClearTime.evaluates_clear_pair_in[where left = 4 and right = 5 and xs = ?middle
+      and a = state_kind state and b = state_index state]
+    by (simp add: state_registers.def scan_registers.def register_frame.def reset_state.def)
+  have combined: CounterTime.evaluates_in ?program
+      ((Suc (state_value state) + Suc (state_depth state)) +
+        (Suc (state_kind state) + Suc (state_index state)))
+      (Zero, ?before) (length ?program, ?after)
+    by (rule CounterControl.evaluates_in_sequence_exit[OF first second])
+  have count: (Suc (state_value state) + Suc (state_depth state)) +
+      (Suc (state_kind state) + Suc (state_index state)) =
+      state_value state + state_depth state + state_kind state + state_index state + 4
+    by omega
+  have actual: CounterTime.evaluates_in ?program
+      (state_value state + state_depth state + state_kind state + state_index state + 4)
+      (Zero, ?before) (length ?program, ?after)
+    using combined
+    by (simp only: count)
+  show ?thesis
+    using Time.evaluates_in_embed[where source = ?program and word = bits
+      and state = (Zero, ?before) and successor = (length ?program, ?after)] actual
+    by (simp add: reset.def Step.embed_program.def Step.embed_configuration.simps)
+qed
+
+/// After a reset, the final failure count is zero exactly when the initial
+/// count was zero and the input encodes a formula.
+lemma reset_state_valid:
+  fixes before : scan_state
+    and code : list bool
+  shows state_missing (finish_state (scan_states code (reset_state before))) = Zero ⇔
+    state_missing before = Zero ∧ (∃p. Encoding.decode code = Just p)
+proof (cases (state_missing before))
+  case Zero
+  have fresh: reset_state before = initial_state
+    by (simp add: reset_state.def initial_state.def Zero)
+  show ?thesis
+    by (simp add: fresh scan_states_valid Zero)
+next
+  case (Suc missing)
+  have retained: state_missing (reset_state before) ≤ state_missing (scan_states code (reset_state before))
+    by (rule scan_states_missing)
+  have nonzero: state_missing (scan_states code (reset_state before)) ≠ Zero
+    using retained Suc
+    by (simp only: reset_state.def; simp; omega)
+  show ?thesis
+    by (simp add: finish_state_zero nonzero Suc)
+qed
+
+/// Reset the parser before validating the prefix.
+def reader : Queue.program where
+  reader = Relocation.prepend reset validator
+
+/// The reader resets, scans and then runs the final tests.
+def reader_state : list bool → scan_state → scan_state where
+  reader_state code state = finish_state (scan_states code (reset_state state))
+
+/// Include the cost of clearing all four working registers.
+def reader_time : list bool → scan_state → ℕ where
+  reader_time code state =
+    (state_value state + state_depth state + state_kind state + state_index state + 4) +
+      (scan_time code (reset_state state) + finish_time (scan_states code (reset_state state)))
+
+/// The reader accepts arbitrary initial register values with the prefix
+/// length in register 0. It moves the prefix behind the suffix and preserves
+/// earlier failures and all registers beyond the parser.
+theorem evaluates_reader:
+  fixes code suffix : list bool
+    and state : scan_state
+    and extra : list ℕ
+  shows Time.evaluates_in reader (reader_time code state)
+    (Queue.mk_configuration Zero (state_registers (length code) state ++ extra) (code ++ suffix))
+    (Queue.mk_configuration (length reader)
+      (state_registers Zero (reader_state code state) ++ extra) (suffix ++ code))
+proof -
+  have initialised: Time.evaluates_in reset
+      (state_value state + state_depth state + state_kind state + state_index state + 4)
+      (Queue.mk_configuration Zero (state_registers (length code) state ++ extra) (code ++ suffix))
+      (Queue.mk_configuration (length reset)
+        (state_registers (length code) (reset_state state) ++ extra) (code ++ suffix))
+    by (rule evaluates_reset)
+  have parsed: Time.evaluates_in validator
+      (scan_time code (reset_state state) + finish_time (scan_states code (reset_state state)))
+      (Queue.mk_configuration Zero (state_registers (length code) (reset_state state) ++ extra)
+        (code ++ suffix))
+      (Queue.mk_configuration (length validator)
+        (state_registers Zero (reader_state code state) ++ extra) (suffix ++ code))
+    by (simp only: reader_state.def; rule evaluates_validator)
+  show ?thesis
+    by (simp only: reader.def reader_time.def;
+      rule Control.evaluates_in_sequence_exit[OF initialised parsed])
+qed
+
+/// Register 2 ends at zero exactly when it started at zero and the decoder
+/// accepts the entire prefix.
+corollary reader_flag:
+  shows nth (state_registers Zero (reader_state code state) ++ extra) 2 = Just Zero ⇔
+    state_missing state = Zero ∧ (∃p. Encoding.decode code = Just p)
+by (simp add: state_registers.def scan_registers.def register_frame.def
+  reader_state.def reset_state_valid)
+
+/// Every fixed token route uses at most five source instructions.
+lemma token_time_le:
+  shows token_time value depth ≤ 5
+by (induct value depth rule: token_time.induct) (simp add: token_time.simps)
+
+/// With a one-bit flag, a common bound on the token and index gives a
+/// linear bound on the cost of processing one bit.
+lemma bit_time_le:
+  assumes value: state_value state ≤ bound
+      and index: state_index state ≤ bound
+      and kind: state_kind state ≤ 1
+    shows bit_time bit state ≤ 3 ⋅ bound + 12
+proof -
+  have token: token_time (state_value state) (state_depth state) ≤ 5
+    by (rule token_time_le)
+  show ?thesis
+    using value index kind token
+    by (cases bit) (simp only: bit_time.simps; omega)
+qed
+
+/// One bit increases the common bound on the token and index by at most
+/// one and leaves the atom flag at zero or one.
+lemma advance_state_bounds:
+  assumes value: state_value state ≤ bound
+      and index: state_index state ≤ bound
+    shows state_value (advance_state bit state) ≤ Suc bound ∧
+      state_index (advance_state bit state) ≤ Suc bound ∧ state_kind (advance_state bit state) ≤ 1
+using value index
+by (cases bit; cases (state_value state <? 2))
+  (simp add: advance_state.simps complete_state.def; omega)
+
+/// For bounded initial token and index values and a one-bit flag, the
+/// scan costs at most a quadratic function of the input length.
+lemma scan_time_le:
+    fixes code : list bool
+      and state : scan_state
+      and bound : ℕ
+  assumes value: state_value state ≤ bound
+      and index: state_index state ≤ bound
+      and kind: state_kind state ≤ 1
+    shows scan_time code state ≤ length code ⋅ (3 ⋅ (bound + length code) + 14) + 1
+using value index kind
+proof (induct code arbitrary: state bound)
+  case (Nil before limit)
+  show ?case
+    by (simp add: scan_time.simps)
+next
+  case (Cons bit rest before limit)
+  let ?advanced = advance_state bit before
+  let ?unit = 3 ⋅ (limit + Suc (length rest)) + 14
+  have current: bit_time bit before ≤ 3 ⋅ limit + 12
+    by (rule bit_time_le[OF Cons.prems(1) Cons.prems(2) Cons.prems(3)])
+  have after_value: state_value ?advanced ≤ Suc limit
+   and after_index: state_index ?advanced ≤ Suc limit
+   and after_kind: state_kind ?advanced ≤ 1
+    using advance_state_bounds[OF Cons.prems(1) Cons.prems(2)]
+    by auto
+  have remaining: scan_time rest ?advanced ≤
+      length rest ⋅ (3 ⋅ (Suc limit + length rest) + 14) + 1
+    by (rule Cons.IH[OF after_value after_index after_kind])
+  have same_bound: Suc limit + length rest = limit + Suc (length rest)
+    by omega
+  have tail: scan_time rest ?advanced ≤ length rest ⋅ ?unit + 1
+    using remaining
+    by (simp only: same_bound)
+  have guard_body: bit_time bit before + 2 ≤ ?unit
+    using current
+    by omega
+  show ?case
+    using tail guard_body
+    by (simp only: scan_time.simps length.simps suc_mul; omega)
+qed
+
+/// The final tests take at most four instructions.
+lemma finish_time_le:
+  shows finish_time state ≤ 4
+by (induct state rule: finish_time.induct) (simp add: finish_time.simps)
+
+/// Add the initial clearing cost to a quadratic bound in the prefix length.
+def reader_allowance : ℕ → scan_state → ℕ where
+  reader_allowance size state =
+    state_value state + state_depth state + state_kind state + state_index state +
+      size ⋅ (3 ⋅ size + 14) + 9
+
+/// The reset establishes the bounds needed for the scan on every input.
+lemma reader_time_le:
+  fixes code : list bool
+    and state : scan_state
+  shows reader_time code state ≤ reader_allowance (length code) state
+proof -
+  have value: state_value (reset_state state) ≤ Zero
+    by (simp add: reset_state.def)
+  have index: state_index (reset_state state) ≤ Zero
+    by (simp add: reset_state.def)
+  have kind: state_kind (reset_state state) ≤ 1
+    by (simp add: reset_state.def)
+  have scan: scan_time code (reset_state state) ≤ length code ⋅ (3 ⋅ length code + 14) + 1
+    using scan_time_le[OF value index kind, where code = code]
+    by simp
+  have final: finish_time (scan_states code (reset_state state)) ≤ 4
+    by (rule finish_time_le)
+  show ?thesis
+    using scan final
+    by (simp only: reader_time.def reader_allowance.def; omega)
+qed
+
+/// The bound covers malformed input and arbitrary initial working registers.
+corollary reader_within:
+  fixes code suffix : list bool
+    and state : scan_state
+    and extra : list ℕ
+  shows Time.evaluates_within reader (reader_allowance (length code) state)
+    (Queue.mk_configuration Zero (state_registers (length code) state ++ extra) (code ++ suffix))
+    (Queue.mk_configuration (length reader)
+      (state_registers Zero (reader_state code state) ++ extra) (suffix ++ code))
+by (rule Control.evaluates_in_within[OF evaluates_reader reader_time_le])
+
+/// Every encoded streaming state has six live registers.
+lemma length_state_registers [simp]:
+  shows length (state_registers budget state) = 6
+by (simp add: state_registers.def scan_registers.def register_frame.def)
+
+/// Any store with at least six registers splits into a scanner state and
+/// a tail, with register 0 giving the budget.
+lemma decompose_state_registers:
+    fixes store : list ℕ
+      and budget : ℕ
+  assumes cap: nth store 0 = Just budget
+      and allocated: 6 ≤ length store
+  obtains state extra where store = state_registers budget state ++ extra
+proof -
+  have first_three: 3 ≤ length store
+    using allocated
+    by omega
+  obtain cap_value value missing rest where first: store = cap_value # value # missing # rest
+    using length_at_least_three[OF first_three]
+    by (iprover only: this)
+  have last_three: 3 ≤ length rest
+    using allocated
+    by (simp add: first; omega)
+  obtain depth kind index extra where second: rest = depth # kind # index # extra
+    using length_at_least_three[OF last_three]
+    by (iprover only: this)
+  have frame: store = state_registers budget (mk_scan_state value missing depth kind index) ++ extra
+    using cap
+    by (simp add: first second state_registers.def scan_registers.def register_frame.def)
+  show ?thesis
+    by (rule that[OF frame])
+qed
+
+/// Every caller-tail read is independent of the live state and bit cap.
+lemma state_registers_tail:
+  fixes budget offset : ℕ
+    and state : scan_state
+    and extra : list ℕ
+  shows nth (state_registers budget state ++ extra) (6 + offset) = nth extra offset
+using nth_append_right[where xs = state_registers budget state and ys = extra and i = offset]
+by simp
+
+/// Changing the live parser state cannot alter any caller register beyond
+/// the six-register prefix.
+lemma state_registers_outside:
+  assumes outside: 6 ≤ address
+    shows nth (state_registers budget state ++ extra) address =
+      nth (state_registers other_budget other_state ++ extra) address
+proof -
+  obtain offset where address: address = 6 + offset
+    using outside
+    by (simp add: le_iff_add add_comm; iprover only: this)
+  show ?thesis
+    by (simp only: address state_registers_tail)
+qed
+
+/// Register 1 holds the token accumulator.
+lemma state_registers_value [simp]:
+  shows nth (state_registers budget state ++ extra) 1 = Just (state_value state)
+by (simp add: state_registers.def scan_registers.def register_frame.def)
+
+/// Register 2 holds the failure count.
+lemma state_registers_missing [simp]:
+  shows nth (state_registers budget state ++ extra) 2 = Just (state_missing state)
+by (simp add: state_registers.def scan_registers.def register_frame.def)
+
+/// Register 3 counts the available subtrees.
+lemma state_registers_depth [simp]:
+  shows nth (state_registers budget state ++ extra) 3 = Just (state_depth state)
+by (simp add: state_registers.def scan_registers.def register_frame.def)
+
+/// Register 4 holds the atom flag.
+lemma state_registers_kind [simp]:
+  shows nth (state_registers budget state ++ extra) 4 = Just (state_kind state)
+by (simp add: state_registers.def scan_registers.def register_frame.def)
+
+/// Register 5 holds the saved index.
+lemma state_registers_index [simp]:
+  shows nth (state_registers budget state ++ extra) 5 = Just (state_index state)
+by (simp add: state_registers.def scan_registers.def register_frame.def)
+
+/// Every observed bit gives a zero/one current-atom classification.
+lemma advance_state_kind_le:
+  fixes state : scan_state
+    and bit : bool
+  shows state_kind (advance_state bit state) ≤ 1
+by (cases bit; cases (state_value state <? 2))
+  (simp add: advance_state.simps complete_state.def; omega)
+
+/// A zero/one classification remains bounded throughout the complete scan.
+lemma scan_states_kind_le:
+    fixes state : scan_state
+      and code : list bool
+  assumes kind: state_kind state ≤ 1
+    shows state_kind (scan_states code state) ≤ 1
+using kind
+proof (induct code arbitrary: state)
+  case (Nil before)
+  show ?case
+    by (simp add: scan_states.simps; exact Nil.prems)
+next
+  case (Cons bit rest before)
+  have bounded: state_kind (advance_state bit before) ≤ 1
+    by (rule advance_state_kind_le)
+  show ?case
+    by (simp only: scan_states.simps; rule Cons.IH[OF bounded])
+qed
+
+/// The final tests preserve the atom flag and saved index.
+lemma finish_state_atom [simp]:
+  shows state_kind (finish_state state) = state_kind state ∧
+    state_index (finish_state state) = state_index state
+by (induct state rule: finish_state.induct) (simp add: finish_state.simps)
+
+/// The reader leaves the atom flag at zero or one.
+lemma reader_state_kind_le:
+  shows state_kind (reader_state code state) ≤ 1
+proof -
+  have initial: state_kind (reset_state state) ≤ 1
+    by (simp add: reset_state.def)
+  have scanned: state_kind (scan_states code (reset_state state)) ≤ 1
+    by (rule scan_states_kind_le[OF initial])
+  show ?thesis
+    using scanned
+    by (simp add: reader_state.def)
+qed
+
+/// A clean finishing flag leaves no unfinished token in the output accumulator.
+lemma finish_state_value_zero:
+  assumes clean: state_missing (finish_state state) = Zero
+    shows state_value (finish_state state) = Zero
+using clean
+by (induct state rule: finish_state.induct)
+  (simp add: finish_state.simps scan_state.simps)
+
+/// Successful validation leaves the token accumulator at zero.
+lemma reader_state_value_zero:
+    fixes code
+      and state
+  assumes clean: state_missing (reader_state code state) = Zero
+    shows state_value (reader_state code state) = Zero
+using finish_state_value_zero[where state = scan_states code (reset_state state)] clean
+by (simp only: reader_state.def; iprover only: this)

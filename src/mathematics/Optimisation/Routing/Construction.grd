@@ -1,0 +1,323 @@
+/// Constructing tours and routes: nearest neighbour and the savings method.
+///
+/// The nearest-neighbour heuristic ([`nearest_neighbour`]) starts a tour at
+/// city `0` and goes each time to the nearest city not yet visited, chosen
+/// by [`extract_minimum`][`Data.List.Extremum.extract_minimum`]. It always
+/// gives a tour of the cities ([`nearest_neighbour_feasible`]); no bound on
+/// its cost relative to the optimum is claimed, since none holds for
+/// arbitrary distances.
+///
+/// The Clarke–Wright savings method ([`savings`]) starts with a separate
+/// route from depot `0` for each customer. It considers ordered pairs of
+/// distinct customers in decreasing order of the saving
+/// $d(i,0)+d(0,j)-d(i,j)$. If one route ends at `i` and another begins at
+/// `j`, [`merge`] joins them when the direct leg is shorter than the detour
+/// via the depot and the combined demand fits in one vehicle.
+///
+/// The cost identity [`merge_saving`] and the comparisons avoid subtraction.
+/// The algorithm uses a commutative additive monoid with decidable order.
+/// If each customer fits in one vehicle, the routes serve every customer
+/// once within capacity ([`savings_feasible`]). Everything holds at grade `I`.
+theory Optimisation.Routing.Construction where
+
+open import Algebra.BigOperators.List
+open import Algebra.Monoid
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.List.Extremum
+open import Data.List.Find
+open import Data.List.Permutation as Permutation
+open import Data.List.Sort.By
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Optimisation.Basic
+open import Optimisation.Routing.Model
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// Tours by repeatedly visiting the nearest unvisited city.
+section Nearest neighbour
+
+/// The walk on from `current` through the `unvisited` cities that goes
+/// each time to the nearest of them. After `fuel` steps the remaining
+/// cities follow in their order, so the walk visits every unvisited city
+/// whatever the fuel.
+fun nearest_walk : decidable_order α ⇒ ℕ → (ℕ → ℕ → α) → ℕ → list ℕ → list ℕ where
+  nearest_walk Zero dist current unvisited = unvisited
+| nearest_walk (Suc fuel) dist current unvisited =
+    (case extract_minimum (closer dist current) unvisited of
+       Nothing ⇒ []
+     | Just (closest, rest) ⇒ closest # nearest_walk fuel dist closest rest)
+
+/// The walk is a permutation of the unvisited list, including any repetitions.
+lemma nearest_walk_permutation:
+  fixes α : {decidable_order}
+    and dist : ℕ → ℕ → α
+  shows permutation (nearest_walk fuel dist current unvisited) unvisited
+proof (induct fuel arbitrary: current unvisited)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc steps start cities)
+  show ?case
+  proof (cases extract_minimum (closer dist start) cities)
+    case Nothing
+    then have cities = []
+      by simp
+    then show ?thesis
+      using Nothing
+      by simp
+  next
+    case (Just found)
+    obtain closest rest where pair: found = (closest, rest)
+      by (cases found) auto
+    have extracted: extract_minimum (closer dist start) cities = Just (closest, rest)
+      by (simp only: Just pair)
+    have permutation (nearest_walk steps dist closest rest) rest
+      by (rule Suc.IH)
+    then have permutation (closest # nearest_walk steps dist closest rest) (closest # rest)
+      by (rule cons)
+    moreover have permutation (closest # rest) cities
+      using Permutation.sym extract_minimum_permutation[OF extracted]
+      by blast
+    ultimately have permutation (closest # nearest_walk steps dist closest rest) cities
+      by (rule trans)
+    then show ?thesis
+      using extracted
+      by simp
+  qed
+qed
+
+/// The nearest-neighbour tour of `cities` from the first of them, with one
+/// step of fuel for each other city.
+fun nearest_tour : decidable_order α ⇒ (ℕ → ℕ → α) → list ℕ → list ℕ where
+  nearest_tour dist [] = []
+| nearest_tour dist (first # rest) = first # nearest_walk (length rest) dist first rest
+
+/// The nearest-neighbour tour of the cities `0, …, n - 1` from city `0`.
+def nearest_neighbour : decidable_order α ⇒ ℕ → (ℕ → ℕ → α) → list ℕ where
+  nearest_neighbour n dist = nearest_tour dist [0 ..< n]
+
+/// The nearest-neighbour tour is a tour of the cities.
+theorem nearest_neighbour_feasible:
+  fixes α : {additive_comm_monoid, decidable_order}
+    and dist : ℕ → ℕ → α
+  shows nearest_neighbour n dist ∈ feasible (travelling_salesman n dist)
+proof -
+  have permutation (nearest_tour dist cities) cities for cities
+  proof (cases cities)
+    case Nil
+    then show ?thesis
+      by simp
+  next
+    case (Cons first rest)
+    have permutation (nearest_walk (length rest) dist first rest) rest
+      by (rule nearest_walk_permutation)
+    then show ?thesis
+      using Cons
+      by (simp; rule cons)
+  qed
+  then show ?thesis
+    by (simp add: nearest_neighbour.def travelling_salesman.def)
+qed
+
+/// Routes by joining routes in decreasing order of savings.
+section Savings
+
+/// A route with customers is the walk from the depot through them and
+/// back.
+lemma route_cost_walk:
+    fixes α : {additive_comm_monoid}
+      and dist : ℕ → ℕ → α
+  assumes nonempty: route ≠ []
+    shows route_cost dist route = walk_cost dist 0 route 0
+using nonempty
+by (cases route) auto
+
+/// Joining a route ending at `i` to a route starting at `j` replaces the
+/// legs from `i` to the depot and from the depot to `j` by the leg from `i`
+/// to `j`: the saving of the join, stated without subtraction.
+theorem merge_saving:
+  fixes α : {additive_comm_monoid}
+    and dist : ℕ → ℕ → α
+  shows route_cost dist (xs ++ [i]) + route_cost dist (j # ys) + dist i j =
+    route_cost dist (xs ++ i # j # ys) + dist i 0 + dist 0 j
+proof -
+  have ending: xs ++ [i] ≠ []
+    by (cases xs) auto
+  have joined: xs ++ i # j # ys ≠ []
+    by (cases xs) auto
+  have first: route_cost dist (xs ++ [i]) = walk_cost dist 0 xs i + dist i 0
+    using route_cost_walk[OF ending] walk_cost_join[where xs = xs and ys = []]
+    by simp
+  have merged: route_cost dist (xs ++ i # j # ys) = walk_cost dist 0 xs i + (dist i j + walk_cost dist j ys 0)
+    using route_cost_walk[OF joined] walk_cost_join[where xs = xs and ys = j # ys]
+    by simp
+  show ?thesis
+    by (simp add: first merged additive_monoid.assoc additive_comm_monoid.comm Algebra.Monoid.add_left_comm)
+qed
+
+/// Whether going straight from `i` to `j` is strictly shorter than going
+/// from `i` to the depot and on to `j`: a positive saving.
+def saves : (additive_comm_monoid α, decidable_order α) ⇒ (ℕ → ℕ → α) → ℕ → ℕ → bool where
+  saves dist i j = notb (dist i 0 + dist 0 j ≤? dist i j)
+
+/// Join the first route ending at `i` to the first other route starting at
+/// `j`, when the saving is positive and the joined route fits in a vehicle;
+/// otherwise leave the routes unchanged.
+fun merge : (additive_comm_monoid α, decidable_order α) ⇒
+    (ℕ → ℕ → α) → (ℕ → ℕ) → ℕ → ℕ × ℕ → list (list ℕ) → list (list ℕ) where
+  merge dist demand capacity (i, j) routes =
+    (case extract_first (λroute. last route == Just i) routes of
+       Nothing ⇒ routes
+     | Just (first, others) ⇒
+         (case extract_first (λroute. head route == Just j) others of
+            Nothing ⇒ routes
+          | Just (second, rest) ⇒
+              if saves dist i j && (route_demand demand (first ++ second) ≤? capacity)
+              then (first ++ second) # rest else routes))
+
+/// The routes together visit the customers with the multiplicities in
+/// `customers`, and each route stays within capacity.
+def serves : (ℕ → ℕ) → ℕ → list ℕ → list (list ℕ) → prop where
+  serves demand capacity customers routes =
+    (permutation (concat routes) customers ∧ (∀route ← routes. route_demand demand route ≤ capacity))
+
+/// A join keeps the routes serving the customers within the capacity.
+lemma merge_serves:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ℕ → ℕ → α
+  assumes serving: serves demand capacity customers routes
+    shows serves demand capacity customers (merge dist demand capacity (i, j) routes)
+proof (cases extract_first (λroute. last route == Just i) routes)
+  case Nothing
+  then show ?thesis
+    using serving
+    by simp
+next
+  case (Just found)
+  obtain first others where found: found = (first, others)
+    by (cases found) auto
+  have one: extract_first (λroute. last route == Just i) routes = Just (first, others)
+    by (simp only: Just found)
+  show ?thesis
+  proof (cases extract_first (λroute. head route == Just j) others)
+    case Nothing
+    then show ?thesis
+      using serving one
+      by simp
+  next
+    case (Just picked)
+    obtain second rest where picked: picked = (second, rest)
+      by (cases picked) auto
+    have two: extract_first (λroute. head route == Just j) others = Just (second, rest)
+      by (simp only: Just picked)
+    have routes_order: permutation routes (first # others)
+      by (rule extract_first_permutation[OF one])
+    have others_order: permutation others (second # rest)
+      by (rule extract_first_permutation[OF two])
+    have reordered: permutation routes (first # second # rest)
+      using routes_order others_order
+      by (auto intro: trans)
+    have permutation (concat routes) (concat (first # second # rest))
+      by (rule permutation_concat[OF reordered])
+    then have shuffled: permutation (concat routes) (concat ((first ++ second) # rest))
+      by simp
+    show ?thesis
+    proof (cases saves dist i j && (route_demand demand (first ++ second) ≤? capacity))
+      case True
+      then have lift (saves dist i j && (route_demand demand (first ++ second) ≤? capacity))
+        by simp
+      then have within: route_demand demand (first ++ second) ≤ capacity
+        by simp
+      have kept: ∀route ← rest. route_demand demand route ≤ capacity
+        using serving reordered Permutation.member[of routes (first # second # rest)]
+        by (auto simp: serves.def all_member)
+      have permutation (concat ((first ++ second) # rest)) customers
+        using shuffled serving Permutation.sym
+        by (auto simp: serves.def intro: trans)
+      then show ?thesis
+        using within kept True one two
+        by (simp add: serves.def)
+    next
+      case False
+      then show ?thesis
+        using serving one two
+        by simp
+    qed
+  qed
+qed
+
+/// Consider the given pairs in turn, joining routes by [`merge`].
+fun merge_all : (additive_comm_monoid α, decidable_order α) ⇒
+    (ℕ → ℕ → α) → (ℕ → ℕ) → ℕ → list (ℕ × ℕ) → list (list ℕ) → list (list ℕ) where
+  merge_all dist demand capacity [] routes = routes
+| merge_all dist demand capacity (link # links) routes =
+    merge_all dist demand capacity links (merge dist demand capacity link routes)
+
+/// Joins keep the routes serving the customers within the capacity.
+lemma merge_all_serves:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ℕ → ℕ → α
+  assumes serving: serves demand capacity customers routes
+    shows serves demand capacity customers (merge_all dist demand capacity links routes)
+using serving
+proof (induct links arbitrary: routes)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons link rest start)
+  obtain i j where split: link = (i, j)
+    by (cases link) auto
+  have serves demand capacity customers (merge dist demand capacity (i, j) start)
+    using Cons.prems
+    by (rule merge_serves)
+  then show ?case
+    using Cons.IH split
+    by simp
+qed
+
+/// Whether joining at `(i, j)` saves at least as much as joining at
+/// `(k, l)`, compared without subtraction.
+fun saves_more : (additive_comm_monoid α, decidable_order α) ⇒ (ℕ → ℕ → α) → ℕ × ℕ → ℕ × ℕ → bool where
+  saves_more dist (i, j) (k, l) = (dist k 0 + dist 0 l + dist i j ≤? dist i 0 + dist 0 j + dist k l)
+
+/// The savings method of Clarke and Wright for the customers
+/// `1, …, n - 1`: one route for each customer, joined at the ordered pairs
+/// of distinct customers in decreasing order of saving.
+def savings : (additive_comm_monoid α, decidable_order α) ⇒
+    ℕ → (ℕ → ℕ → α) → (ℕ → ℕ) → ℕ → list (list ℕ) where
+  savings n dist demand capacity =
+    (let customers = [1 ..< n] in
+     merge_all dist demand capacity
+       (sort_by (saves_more dist) [(i, j) | i ← customers, j ← customers, notb (i == j)])
+       [[c] | c ← customers])
+
+/// When each customer fits in a vehicle alone, the savings method gives
+/// routes serving every customer exactly once within the capacity.
+theorem savings_feasible:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ℕ → ℕ → α
+  assumes fits: ∀c. 1 ≤ c ⇒ c < n ⇒ demand c ≤ capacity
+    shows savings n dist demand capacity ∈ feasible (vehicle_routing n dist demand capacity)
+proof -
+  let ?customers = [1 ..< n]
+  have ∀route ← [[c] | c ← ?customers]. route_demand demand route ≤ capacity
+    using fits
+    by (auto simp: all_member route_demand.def member_interval_list)
+  then have serves demand capacity ?customers [[c] | c ← ?customers]
+    by (simp add: serves.def concat_singletons)
+  then have serves demand capacity ?customers (savings n dist demand capacity)
+    by (simp add: savings.def merge_all_serves)
+  then show ?thesis
+    by (simp add: serves.def vehicle_routing.def)
+qed

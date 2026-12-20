@@ -1,0 +1,361 @@
+/// Solving SMT-LIB scripts: the bridge from the problem that a script
+/// states to the engine of `Logic.SMT.Engine`.
+///
+/// A script asks one query at each `check-sat` or `check-sat-assuming`
+/// command. [`engine_problem`] gives the engine, for a query of a script,
+/// the term table of the script, the formulas asserted and assumed for the
+/// query without repeats, since the certificate checker numbers the units
+/// of its input clauses by distinct assertions
+/// (`Logic.SMT.Certificate.Check.problem`), the quantified facts cited so
+/// far, and the datatypes the script declares. A script without a
+/// `check-sat` command asks nothing.
+///
+/// The core of a refutation ([`refutation_core`]) is the set of formulas
+/// whose input units the hints of its proof cite. Theory lemmas cite no
+/// input, and the instance of a quantified fact is the clause of the fact's
+/// atom false or the instance true, so a proof using a fact cites the unit
+/// of its atom; the formulas of the core alone are therefore refuted by the
+/// same proof. A refutation split by cases or breaking a symmetry is not
+/// taken apart: its core is every formula, since the breaking steps rest on
+/// every assertion. The core gives the named assertions that `get-unsat-core`
+/// lists ([`unsat_core`]) and the assumptions that `get-unsat-assumptions`
+/// lists ([`unsat_assumptions`]).
+///
+/// [`solve_script`] elaborates a script and solves its queries in turn on
+/// one engine with every theory (`Logic.SMT.Engine.solve_next`), keeping a
+/// refutation only once its certificate checks against the query's own
+/// problem ([`solve_incrementally`]). A script asking one query has the
+/// symmetry of its formulas broken first ([`solve_broken`]): the engine
+/// solves the query's problem with breaking clauses that keep it
+/// satisfiable if it was (`Logic.SMT.Symmetry.Breaking.broken`), and its
+/// refutation becomes a symmetric certificate of the query's own problem.
+/// When the answer is unknown, such a script then seeks a model through
+/// unconstrained-term elimination
+/// (`Logic.SMT.Engine.model_by_elimination`), which values every node of
+/// the table, and keeps the unknown answer when none is found. The reduced
+/// problem is searched only then: searched first, it would take the time
+/// of every query that the search answers anyway, and its refutation is no
+/// certificate of the query's problem.
+/// The engine is told the formulas a query asserts, which come first in its
+/// problem ([`asserted_count`]), and the terms whose values the query's
+/// `get-value` requests ask for ([`observed_nodes`]), so that its model
+/// gives them values. [`search_script`] proposes an answer to each query
+/// afresh without checking it, for its certificate to be replayed elsewhere
+/// ([`search_each`]). [`compare_script`] solves the queries both ways and
+/// lists those whose answers differ. Each [answer][`script_answer`] keeps
+/// the problem elaborated, so that the statuses the script declares and the
+/// names of its symbols stay at hand, and [`contradicts_status`] tells
+/// whether an outcome contradicts the status declared for its query. A
+/// model of a query whose assertions were weakened is a model of the
+/// weakened formulas only, so the query claims no model
+/// ([`claimed_outcome`]).
+///
+/// The theory holds definitions only. Evaluating the engine in the kernel
+/// is far too slow for whole searches, so the evidence for these entry
+/// points comes from the extracted engine.
+theory Logic.SMT.SMTLIB.Solve where
+
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Sum.Basic as Sum
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Proof.LRAT as LRAT
+import Logic.SMT.Certificate.Basic as Certificate
+import Logic.SMT.Certificate.Check as Check
+open import Logic.SMT.Core.Model
+import Logic.SMT.Engine as Engine
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Script
+open import Logic.SMT.SMTLIB.SExpression
+import Logic.SMT.Symmetry.Breaking as Breaking
+open import Logic.SMT.Terms.Table
+
+/// Problems.
+section Problems
+
+/// The assertions of a list without repeats, in order, keeping the first
+/// occurrence of each; `seen` marks the nodes met, and every node is below
+/// its length.
+fun distinct_assertions : Array.array bool → list ℕ → list ℕ where
+  distinct_assertions seen [] = [] |
+  distinct_assertions seen (a # rest) =
+    (if default False (Array.get seen a) then distinct_assertions seen rest
+     else a # distinct_assertions (Array.set seen a True) rest)
+
+/// The problem that the engine receives for the query `q` of the problem
+/// `p` of a script: the table of `p`, the assertions and assumptions of `q`
+/// without repeats, the facts cited so far and the datatypes of `p`.
+def engine_problem : problem → check_query → Check.problem where
+  engine_problem p q =
+    (let t = terms p in
+     let formulas = query_assertions q ++ List.map (λ(v, _). v) (query_assumptions q) in
+     Check.Problem t (distinct_assertions (Array.make (size t) False) formulas) (query_facts q)
+       (datatypes p))
+
+/// Cores.
+section Cores
+
+/// The clauses that the hints of an LRAT step cite.
+def step_hints : LRAT.step γ → list ℕ where
+  step_hints s = (case s of LRAT.Add _ _ hints ⇒ hints | _ ⇒ [])
+
+/// The first `n` input clauses, marked where the hints of a proof cite
+/// them.
+def cited_inputs : ℕ → list (LRAT.step γ) → Array.array bool where
+  cited_inputs n proof =
+    foldl (λa i. Array.set a i True) (Array.make n False) (concat (List.map step_hints proof))
+
+/// The formulas of a list, the first at position `i`, whose positions are
+/// marked.
+fun marked_formulas : Array.array bool → ℕ → list ℕ → list ℕ where
+  marked_formulas _ _ [] = [] |
+  marked_formulas marks i (a # rest) =
+    (if default False (Array.get marks i) then a # marked_formulas marks (Suc i) rest
+     else marked_formulas marks (Suc i) rest)
+
+/// The core of the refutation `c` of the query `q` of the problem `p`: the
+/// formulas, asserted or assumed, whose input units its proof cites, or
+/// every formula for a refutation split by cases or breaking a symmetry,
+/// whose breaking steps rest on every assertion.
+def refutation_core : problem → check_query → Certificate.certificate node → list ℕ where
+  refutation_core p q c =
+    (let formulas = Check.assertions (engine_problem p q) in
+     case c of
+       Certificate.Refutation _ _ _ proof ⇒
+         marked_formulas (cited_inputs (length formulas) proof) 0 formulas
+     | Certificate.Cases _ _ ⇒ formulas
+     | Certificate.Symmetric _ _ _ ⇒ formulas)
+
+/// The nodes of the table of `p`, marked where they are in the list.
+def node_marks : problem → list ℕ → Array.array bool where
+  node_marks p vs = foldl (λa v. Array.set a v True) (Array.make (size (terms p)) False) vs
+
+/// The names of the named assertions of the query `q` of the problem `p`
+/// in the core of its refutation, in the order of their assertions, if
+/// the outcome `r` refutes it: the response to `get-unsat-core`.
+def unsat_core :
+    problem → check_query → Certificate.outcome model node → maybe (list (list ℕ)) where
+  unsat_core p q r =
+    (case r of
+       Certificate.Refuted c ⇒
+         (let marks = node_marks p (refutation_core p q c) in
+          Just (List.map (λ(_, x). x)
+                  (filter (λ(v, _). default False (Array.get marks v)) (query_names q))))
+     | _ ⇒ Nothing)
+
+/// The assumed formulas of the query `q` of the problem `p` in the core of
+/// its refutation, in order and as written, if the outcome `r` refutes it:
+/// the response to `get-unsat-assumptions`.
+def unsat_assumptions :
+    problem → check_query → Certificate.outcome model node → maybe (list sexpr) where
+  unsat_assumptions p q r =
+    (case r of
+       Certificate.Refuted c ⇒
+         (let marks = node_marks p (refutation_core p q c) in
+          Just (List.map (λ(_, e). e)
+                  (filter (λ(v, _). default False (Array.get marks v)) (query_assumptions q))))
+     | _ ⇒ Nothing)
+
+/// Answers.
+section Answers
+
+/// The answer to a script: the problem it states and the engine's outcome
+/// for each of its queries, in order, a refutation for the query `q` being
+/// one of `engine_problem (answered_problem a) q`.
+structure script_answer = ScriptAnswer
+  /// The problem the script states, with the statuses it declares.
+  answered_problem : problem,
+  /// The outcome of the engine for each query.
+  answered_outcomes : list (Certificate.outcome model node)
+
+/// Whether an outcome contradicts the status `s` declared for its query: a
+/// model of a query declared unsatisfiable, or a refutation of one
+/// declared satisfiable.
+def contradicts : status → Certificate.outcome model node → bool where
+  contradicts s r =
+    (case (r, s) of
+       (Certificate.Model _, Unsatisfiable) ⇒ True
+     | (Certificate.Refuted _, Satisfiable) ⇒ True
+     | _ ⇒ False)
+
+/// The outcome that the query `q` claims of the script, given the outcome
+/// `r` of its problem: a model of a query whose assertions were weakened
+/// is withheld as unknown.
+def claimed_outcome : check_query → Certificate.outcome model node →
+    Certificate.outcome model node where
+  claimed_outcome q r =
+    (case (query_weakened q, r) of
+       (_ # _, Certificate.Model _) ⇒ Certificate.Unknown Certificate.Incomplete
+     | _ ⇒ r)
+
+/// Whether an answer contradicts the status declared for one of its
+/// queries, by the outcome that the query claims.
+def contradicts_status : script_answer → bool where
+  contradicts_status a =
+    anyb (λ(q, r). contradicts (query_status q) (claimed_outcome q r))
+      (zip (queries (answered_problem a)) (answered_outcomes a))
+
+/// Solving.
+section Solving
+
+/// The number of formulas that the query `q` of the problem `p` asserts,
+/// without repeats: the first formulas of its engine problem.
+def asserted_count : problem → check_query → ℕ where
+  asserted_count p q =
+    length (distinct_assertions (Array.make (size (terms p)) False) (query_assertions q))
+
+/// The nodes of the terms whose values the `get-value` requests about the
+/// query numbered `k` of the problem `p` ask for.
+def observed_nodes : problem → ℕ → list ℕ where
+  observed_nodes p k =
+    concat
+      (List.map
+         (λr.
+            (case r of
+               ValueRequest (Just j) vs ⇒ (if j == k then List.map (λ(v, _). v) vs else [])
+             | _ ⇒ []))
+         (requests p))
+
+/// The outcomes of the queries `qs` of the problem `p`, the first numbered
+/// `k`, solved in turn under the limits `l` from the engine state `sc`.
+fun solve_queries : Engine.limits → problem → ℕ → Engine.script → list check_query →
+    list (Certificate.outcome model node) where
+  solve_queries _ _ _ _ [] = [] |
+  solve_queries l p k sc (q # qs) =
+    (let (sc', r) =
+       Engine.solve_next sc (engine_problem p q) (asserted_count p q) (observed_nodes p k) l in
+     r # solve_queries l p (Suc k) sc' qs)
+
+/// The outcome of the query `q`, the only query of the problem `p`, under
+/// the limits `l` with the symmetry of its formulas broken, when it cites
+/// no facts and the breaking steps that
+/// `Logic.SMT.Symmetry.Breaking.broken` finds pass the checker's tests of
+/// them (`Logic.SMT.Certificate.Check.symmetric_checks`). The engine solves
+/// the query's problem extended by the breaking clauses
+/// (`Logic.SMT.Certificate.Check.symmetric_problem`), asserting them with
+/// the query's assertions when it assumes nothing and assuming them
+/// otherwise. A refutation that the engine keeps checks against that
+/// problem, so it is kept as a symmetric certificate of the query's own
+/// problem. Nothing is returned when nothing is broken, and the query is
+/// then solved as it stands.
+def solve_broken :
+    problem → check_query → Engine.limits → maybe (Certificate.outcome model node) where
+  solve_broken p q l =
+    (let base = engine_problem p q in
+     case Check.facts base of
+       _ # _ ⇒ Nothing
+     | [] ⇒
+         (case Breaking.broken (Check.terms base) (Check.assertions base) of
+            (_, []) ⇒ Nothing
+          | (added, ss) ⇒
+              (if Check.symmetric_checks base added ss then
+                 (let p' = Check.symmetric_problem base added ss in
+                  let k =
+                    (case query_assumptions q of
+                       [] ⇒ length (Check.assertions p')
+                     | _ ⇒ asserted_count p q) in
+                  let sc = Engine.begin_script p' l in
+                  case snd (Engine.solve_next sc p' k (observed_nodes p 0) l) of
+                    Certificate.Refuted c ⇒
+                      Just (Certificate.Refuted (Certificate.Symmetric added ss c))
+                  | r ⇒ Just r)
+               else Nothing)))
+
+/// The outcomes of the queries of the problem `p` under the limits `l`,
+/// solved in turn on one engine: for each, a model of its assertions and
+/// assumptions, a refutation whose certificate checks against its own
+/// problem, or unknown. The only query of a script asking one has the
+/// symmetry of its formulas broken first, when [`solve_broken`] finds a
+/// symmetry to break, and an unknown answer to it gives way to the model
+/// found through unconstrained-term elimination when there is one
+/// (`Logic.SMT.Engine.model_by_elimination`).
+def solve_incrementally : problem → Engine.limits → list (Certificate.outcome model node) where
+  solve_incrementally p l =
+    (case queries p of
+       [] ⇒ []
+     | [q] ⇒
+         (let found =
+            (case solve_broken p q l of
+               Just r ⇒ [r]
+             | Nothing ⇒ solve_queries l p 0 (Engine.begin_script (engine_problem p q) l) [q]) in
+          case found of
+            [Certificate.Unknown _] ⇒
+              (case Engine.model_by_elimination (engine_problem p q) l of
+                 Just m ⇒ [Certificate.Model m]
+               | Nothing ⇒ found)
+          | _ ⇒ found)
+     | q # _ ⇒ solve_queries l p 0 (Engine.begin_script (engine_problem p q) l) (queries p))
+
+/// The answer to the script `b` under the limits `l` that `answer` gives
+/// to its problem's queries, or why the script states no problem.
+def answer_script : (problem → Engine.limits → list (Certificate.outcome model node)) →
+    Bytes.bytes → Engine.limits → elaboration_error + script_answer where
+  answer_script answer b l =
+    Sum.map identity (λp. ScriptAnswer p (answer p l)) (elaborate_script b)
+
+/// Solve the queries of the script `b` in turn under the limits `l` with
+/// every theory ([`solve_incrementally`]).
+def solve_script : Bytes.bytes → Engine.limits → elaboration_error + script_answer where
+  solve_script b l = answer_script solve_incrementally b l
+
+/// The outcomes of the queries of the problem `p` under the limits `l`,
+/// each searched for afresh as `Logic.SMT.Engine.search_problem` does: the
+/// answers are proposed, and a refutation's certificate is not checked.
+def search_each : problem → Engine.limits → list (Certificate.outcome model node) where
+  search_each p l = List.map (λq. Engine.search_problem (engine_problem p q) l) (queries p)
+
+/// Search for an answer to each query of the script `b` under the limits
+/// `l` with every theory ([`search_each`]).
+def search_script : Bytes.bytes → Engine.limits → elaboration_error + script_answer where
+  search_script b l = answer_script search_each b l
+
+/// Comparison.
+section Comparison
+
+/// The outcomes of the queries of the problem `p` under the limits `l`,
+/// each solved alone as `Logic.SMT.Engine.solve_problem` does.
+def solve_each : problem → Engine.limits → list (Certificate.outcome model node) where
+  solve_each p l = List.map (λq. Engine.solve_problem (engine_problem p q) l) (queries p)
+
+/// Whether two outcomes give one answer: both a model, both a refutation,
+/// or both unknown.
+def same_answer : Certificate.outcome model node → Certificate.outcome model node → bool where
+  same_answer r r' =
+    (case (r, r') of
+       (Certificate.Model _, Certificate.Model _) ⇒ True
+     | (Certificate.Refuted _, Certificate.Refuted _) ⇒ True
+     | (Certificate.Unknown _, Certificate.Unknown _) ⇒ True
+     | _ ⇒ False)
+
+/// The two ways of solving the queries of a script, side by side.
+structure script_comparison = ScriptComparison
+  /// The answer of the queries solved in turn on one engine
+  /// ([`solve_script`]).
+  incremental_answer : script_answer,
+  /// The outcome of each query solved alone ([`solve_each`]).
+  separate_outcomes : list (Certificate.outcome model node),
+  /// The numbers of the queries whose two answers differ, in order.
+  differing_queries : list ℕ
+
+/// Solve the queries of the script `b` under the limits `l` both in turn
+/// on one engine and each alone, and compare their answers query by
+/// query. Every refutation either way carries a certificate of its own
+/// query's problem that has been checked.
+def compare_script : Bytes.bytes → Engine.limits → elaboration_error + script_comparison where
+  compare_script b l =
+    Sum.map identity
+      (λa.
+         (let separate = solve_each (answered_problem a) l in
+          let pairs = zip (answered_outcomes a) separate in
+          let differing =
+            List.map (λ(k, _). k)
+              (filter (λ(_, rs). (let (r, r') = rs in negate (same_answer r r')))
+                 (zip [0 ..< length pairs] pairs)) in
+          ScriptComparison a separate differing))
+      (solve_script b l)

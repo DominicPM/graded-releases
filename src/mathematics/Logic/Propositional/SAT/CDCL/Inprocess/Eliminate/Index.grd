@@ -1,0 +1,308 @@
+/// Maintaining the occurrence lists during elimination.
+///
+/// A list may still contain a reference to a deleted clause.
+/// Filtering out garbage must give precisely the live irredundant
+/// clauses containing the requested literal.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Index where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Pool.Basic as Pool
+import Data.Vector.Pool.Compaction as Compaction
+import Data.Vector.Pool.Laws as PoolLaws
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Allocation as Allocation
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Installation
+open import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Membership
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Order.Linear
+
+section The occurrence index
+
+/// Every stored reference belongs to the arena. There is one
+/// occurrence list for each literal, and scanning that list
+/// returns just the live irredundant clauses on the literal.
+def indexed_clauses : ℕ → Arena.arena → Occurrence.occurrences → prop where
+  indexed_clauses n a lists =
+    Occurrence.names_clauses lists a ∧ Pool.count lists = n + n ∧
+    ∀l r. r ∈ clauses_of a lists l ⇔ r ∈ Layout.references a ∧
+      ¬lift (Arena.garbage a r) ∧ Arena.redundant a r = False ∧ l ∈ Arena.literals a r
+
+/// Adding clauses to occurrence lists leaves the number of
+/// available lists unchanged.
+lemma build_from_count:
+  assumes formed: PoolLaws.well_formed lists
+    shows Pool.count (Occurrence.build_from k a d lists) = Pool.count lists
+using formed
+proof (induct k arbitrary: d lists)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc j r current)
+  let ?connected = Occurrence.connect current a r
+  have valid: PoolLaws.well_formed ?connected
+      and count: Pool.count ?connected = Pool.count current
+    using recorded_connect[OF Suc.prems, where a = a and d = r and l = 0 and r = 0]
+    by simp
+  show ?case
+    using Suc.IH[OF valid] Suc.IH[OF Suc.prems] count
+    by (cases (Arena.limit a ≤? r); cases (Occurrence.irredundant a r); simp)
+qed
+
+/// Building the lists starts with an exact index. Every literal
+/// in a live clause is within the range of the pool.
+theorem indexed_build:
+  assumes formed: Layout.well_formed a
+      and fit: clauses_fit a n
+    shows indexed_clauses n a (Occurrence.build a n)
+proof -
+  let ?lists = Occurrence.build a n
+  have initial: PoolLaws.well_formed (Occurrence.empty n)
+    by (simp add: Occurrence.empty.def)
+  have count: Pool.count ?lists = n + n
+    using build_from_count[OF initial, where k = Arena.limit a and a = a and d = Arena.first]
+    by (simp add: Occurrence.build.def Occurrence.empty.def)
+  have named: Occurrence.names_clauses ?lists a
+    by (rule Occurrence.names_clauses_build[OF formed])
+  have member: r ∈ clauses_of a ?lists l ⇔ r ∈ Layout.references a ∧
+      ¬lift (Arena.garbage a r) ∧ Arena.redundant a r = False ∧ l ∈ Arena.literals a r for l r
+  proof -
+    have code: l < n + n
+        if listed: r ∈ Layout.references a
+       and live: ¬lift (Arena.garbage a r)
+       and contains: l ∈ Arena.literals a r
+      using clauses_fit_clause[OF fit listed live] contains
+      by simp
+    show ?thesis
+      using code
+      by (cases (Arena.garbage a r); cases (Arena.redundant a r))
+        (auto simp: clauses_of_recorded recorded_build Occurrence.irredundant.def)
+  qed
+  show ?thesis
+    using named count member
+    by (simp add: indexed_clauses.def)
+qed
+
+/// Even an occurrence of a deleted clause still names a slot.
+lemma recorded_reference:
+  assumes named: Occurrence.names_clauses lists a
+      and stored: recorded lists l r
+    shows r ∈ Layout.references a
+proof -
+  obtain j where inside: j < Occurrence.count lists l
+             and same: Occurrence.occurrence lists l j = r
+    using stored
+    by (auto simp: recorded.def)
+  show ?thesis
+    using Occurrence.occurrence_member[OF named inside] same
+    by simp
+qed
+
+/// For a live slot, membership can be read directly from the
+/// occurrence list without traversing the other slots.
+lemma indexed_live:
+  assumes indexed: indexed_clauses n a lists
+      and listed: r ∈ Layout.references a
+      and live: ¬lift (Arena.garbage a r)
+    shows recorded lists l r ⇔ Arena.redundant a r = False ∧ l ∈ Arena.literals a r
+proof -
+  have exact: r ∈ clauses_of a lists l ⇔ r ∈ Layout.references a ∧ ¬lift (Arena.garbage a r) ∧
+      Arena.redundant a r = False ∧ l ∈ Arena.literals a r
+    using indexed
+    by (simp add: indexed_clauses.def)
+  show ?thesis
+    using exact listed live
+    by (simp add: clauses_of_recorded)
+qed
+
+/// A live-slot test suffices, because the scan skips garbage
+/// and the index never names a missing slot.
+lemma indexed_from_live:
+  assumes named: Occurrence.names_clauses lists a
+      and count: Pool.count lists = n + n
+      and exact: ∀l r. r ∈ Layout.references a ⇒ ¬lift (Arena.garbage a r) ⇒
+        (recorded lists l r ⇔ Arena.redundant a r = False ∧ l ∈ Arena.literals a r)
+    shows indexed_clauses n a lists
+proof -
+  have member: r ∈ clauses_of a lists l ⇔ r ∈ Layout.references a ∧
+      ¬lift (Arena.garbage a r) ∧ Arena.redundant a r = False ∧ l ∈ Arena.literals a r for l r
+    using exact[of l r] recorded_reference[OF named, where l = l and r = r]
+    by (auto simp: clauses_of_recorded)
+  show ?thesis
+    using named count member
+    by (simp add: indexed_clauses.def)
+qed
+
+/// Deleting clauses by setting their garbage flags leaves the
+/// occurrence index exact for every surviving clause.
+theorem indexed_survivors:
+  assumes indexed: indexed_clauses n a lists
+      and refs: Layout.references b = Layout.references a
+      and survivors: ∀r. r ∈ Layout.references b ⇒ ¬lift (Arena.garbage b r) ⇒
+        r ∈ Layout.references a ∧ ¬lift (Arena.garbage a r) ∧
+        Arena.literals b r = Arena.literals a r ∧ Arena.redundant b r = Arena.redundant a r
+    shows indexed_clauses n b lists
+proof -
+  have prior: Occurrence.names_clauses lists a
+      and count: Pool.count lists = n + n
+    using indexed
+    by (simp add: indexed_clauses.def)
+  have named: Occurrence.names_clauses lists b
+    by (rule Occurrence.names_clauses_same[OF prior refs])
+  have member: recorded lists l r ⇔ Arena.redundant b r = False ∧ l ∈ Arena.literals b r
+      if listed: r ∈ Layout.references b
+     and live: ¬lift (Arena.garbage b r) for l r
+  proof -
+    have old: r ∈ Layout.references a
+        and present: ¬lift (Arena.garbage a r)
+        and same: Arena.literals b r = Arena.literals a r ∧ Arena.redundant b r = Arena.redundant a r
+      using survivors listed live
+      by auto
+    show ?thesis
+      using indexed_live[OF indexed old present, where l = l] same
+      by simp
+  qed
+  show ?thesis
+    using member
+    by (rule indexed_from_live[OF named count]; blast)
+qed
+
+section Adding resolvents
+
+/// A fresh slot cannot have occurred in the old index. Connecting
+/// it adds exactly the literals stored in that slot.
+lemma indexed_allocate:
+  assumes formed: Layout.well_formed a
+      and indexed: indexed_clauses n a lists
+      and codes: ∀l. l ∈ ls ⇒ l < n + n
+      and allocated: Arena.allocate a i False 0 ls = (b, d)
+    shows indexed_clauses n b (Occurrence.connect lists b d)
+proof -
+  let ?u = Occurrence.connect lists b d
+  have named: Occurrence.names_clauses lists a
+      and count: Pool.count lists = n + n
+      and valid: PoolLaws.well_formed lists
+    using indexed
+    by (simp add: indexed_clauses.def Occurrence.names_clauses.def)
+  have refs: Layout.references b = Layout.references a ++ [d]
+    using Allocation.well_formed_allocate[OF formed allocated]
+    by simp
+  have old: Occurrence.names_clauses lists b
+    using named refs
+    by (auto simp: Occurrence.names_clauses.def)
+  have listed: d ∈ Layout.references b
+    using refs
+    by simp
+  have named_u: Occurrence.names_clauses ?u b
+    by (rule Occurrence.names_clauses_connect[OF old listed])
+  have count_u: Pool.count ?u = n + n
+    using recorded_connect[OF valid, where a = b and d = d and l = 0 and r = 0] count
+    by simp
+  have member: recorded ?u l r ⇔ Arena.redundant b r = False ∧ l ∈ Arena.literals b r
+      if current: r ∈ Layout.references b
+     and live: ¬lift (Arena.garbage b r) for l r
+  proof -
+    have update: recorded ?u l r ⇔ recorded lists l r ∨
+        r = d ∧ l < n + n ∧ l ∈ Arena.literals b d
+      using recorded_connect[OF valid, where a = b and d = d and l = l and r = r] count
+      by simp
+    show ?thesis
+    proof (cases (r = d))
+      case True
+      have absent: ¬recorded lists l d
+        using recorded_reference[OF named, where l = l and r = d] allocated_fresh[OF formed allocated]
+        by blast
+      have new: Arena.redundant b d = False ∧ Arena.literals b d = ls
+        using Allocation.header_allocate[OF allocated] Allocation.literals_allocate[OF allocated]
+        by (simp add: Arena.redundant.def)
+      show ?thesis
+        using True new codes update absent
+        by auto
+    next
+      case False
+      have earlier: r ∈ Layout.references a
+        using current refs False
+        by simp
+      have present: ¬lift (Arena.garbage a r)
+          and same: Arena.redundant b r = Arena.redundant a r ∧ Arena.literals b r = Arena.literals a r
+        using Allocation.allocate_old[OF formed allocated earlier] live
+        by (simp add: Arena.garbage.def Arena.redundant.def)
+      show ?thesis
+        using indexed_live[OF indexed earlier present, where l = l] update False same
+        by simp
+    qed
+  qed
+  show ?thesis
+    using member
+    by (rule indexed_from_live[OF named_u count_u]; blast)
+qed
+
+/// Short resolvents do not touch the index. Connecting each
+/// longer resolvent maintains exact membership.
+theorem indexed_resolvents:
+  assumes formed: Layout.well_formed (arena s)
+      and indexed: indexed_clauses n (arena s) lists
+      and fits: resolvents_fit n found
+      and run: add_resolvents found s lists short added = (t, lists1, short1, added1)
+    shows indexed_clauses n (arena t) lists1
+using formed indexed fits run
+proof (induct found arbitrary: s lists short added)
+  case Nil
+  then show ?case
+    by auto
+next
+  case (Cons entry rest s0 lists0 short0 added0)
+  obtain ls c d where split: entry = (ls, c, d)
+    by (cases entry; auto)
+  let ?i = next_id s0
+  let ?u = with_next_id (Suc ?i) (with_log (Proof.add_derived (log s0) ?i ls [c; d]) s0)
+  have formed_u: Layout.well_formed (arena ?u)
+      and index_u: indexed_clauses n (arena ?u) lists0
+    using Cons.prems(1) Cons.prems(2)
+    by simp
+  have codes: ∀l. l ∈ ls ⇒ l < n + n
+      and rest_fits: resolvents_fit n rest
+    using Cons.prems(3) split
+    by (auto simp: resolvents_fit.def)
+  show ?case
+  proof (cases (length ls ≤? 1))
+    case True
+    have later: add_resolvents rest ?u lists0 ((ls, ?i) # short0) added0 =
+        (t, lists1, short1, added1)
+      using Cons.prems(4) split True
+      by simp
+    show ?thesis
+      by (rule Cons.IH[OF formed_u index_u rest_fits later])
+  next
+    case False
+    obtain b r where allocated: Arena.allocate (arena ?u) ?i False 0 ls = (b, r)
+      by (cases (Arena.allocate (arena ?u) ?i False 0 ls); auto)
+    let ?v = with_arena b ?u
+    let ?lists = Occurrence.connect lists0 b r
+    have formed_v: Layout.well_formed (arena ?v)
+      using Allocation.well_formed_allocate[OF formed_u allocated]
+      by simp
+    have index_v: indexed_clauses n (arena ?v) ?lists
+      using indexed_allocate[OF formed_u index_u codes allocated]
+      by simp
+    have later: add_resolvents rest ?v ?lists short0 (r # added0) = (t, lists1, short1, added1)
+      using allocated split False Cons.prems(4)
+      by simp
+    show ?thesis
+      by (rule Cons.IH[OF formed_v index_v rest_fits later])
+  qed
+qed

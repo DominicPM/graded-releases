@@ -1,0 +1,1427 @@
+/// Reading linear and mixed integer programmes from MPS files and writing
+/// linear programmes in column order.
+///
+/// [`records`] splits lines into tokens at blanks, discarding empty lines and
+/// lines whose first token starts with `*`. [`read_mps`] expects `NAME` with an
+/// optional name, then an optional `OBJSENSE` section. The direction defaults
+/// to minimisation. [`parse_sense_word`] lists the accepted forms of `MIN` and
+/// `MAX`. Next come `ROWS` and `COLUMNS`, optionally `RHS` and `BOUNDS`, and
+/// finally `ENDATA`.
+///
+/// The first free row (`N`) supplies the cost. Rows of type `L`, `G` and `E`
+/// give upper bounds, lower bounds and equalities respectively. A missing
+/// right-hand side defaults to zero. A column record names a variable and
+/// pairs one or two rows with coefficients. A decimal may omit digits on
+/// one side of the point ([`Data.Decimal.Text.parse_abbreviated`]).
+///
+/// `UP`, `LO` and `FX` set an upper bound, a lower bound or a fixed value.
+/// `MI` and `PL` remove the lower and upper bound respectively. `FR` frees
+/// the variable on both sides. With no lower-side declaration, a variable
+/// defaults to nonnegative ([`with_defaults`]).
+///
+/// The columns that must take integer values are those whose records lie
+/// between the integrality markers `'INTORG'` and `'INTEND'` of the
+/// `COLUMNS` section ([`unmark`]), and those given a bound of type `BV`
+/// (binary: between 0 and 1), `LI` or `UI` (an integer lower or upper
+/// bound, otherwise as `LO` and `UP`). [`read_mps`] gives the programme
+/// with its integer columns, and [`parse_mps`] reads a linear programme,
+/// refusing a text that names an integer column.
+///
+/// The reader rejects `RANGES`, multiple right-hand side or bound sets,
+/// duplicate row names and references to unknown rows. A right-hand side
+/// must refer to a constrained row and may appear only once per row.
+/// Each variable may have at most one declaration for each side. Negative
+/// `UP` and `UI` bounds require an explicit lower-side declaration. Integer
+/// columns require an upper-side declaration. Integrality markers must
+/// balance and cannot nest.
+///
+/// [`show_mps`] writes every constraint as an `L` row named by its position
+/// ([`row_name`]), the columns in the order of the variables, the
+/// right-hand sides, and an `FR` bound freeing each variable. Reading the
+/// text of a programme whose variables are names ([`is_name`]) and whose
+/// constraints are not strict gives the programme back with the terms of
+/// each form grouped by column and no integer column ([`read_show_mps`],
+/// [`parse_show_mps`]), which states the same
+/// problem ([`problem_columnwise`]).
+///
+/// [`has_optimum`] refers to the rational programme read from the text.
+/// [`numbered_mps`] replaces variable names with indices for the search.
+/// If parsing fails, it returns [`refused`], whose only constraint is $0<0$.
+/// That programme has no optimum. A proof of an optimum for the numbered
+/// programme therefore establishes the optimum for the text
+/// ([`has_optimum_numbered`]). Everything holds at grade `I`.
+theory Optimisation.Linear.Format.MPS where
+
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate as Inequalities
+import Algebra.Pointwise.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.Order
+open import Data.Boolean.Basic
+open import Data.Bytes.Scan
+open import Data.Char.Basic
+import Data.Char.Equality
+open import Data.Decimal.Basic
+open import Data.Decimal.Order
+open import Data.Decimal.Ring
+open import Data.Decimal.Text
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.List.Equality
+open import Data.List.Keyed
+open import Data.List.TakeWhile
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.String.Numeral
+open import Data.String.Tokens
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Optimisation.Basic
+open import Optimisation.Linear.Format.Basic
+open import Optimisation.Linear.Format.Names
+open import Optimisation.Linear.Model
+open import Order.Linear
+
+/// Records and sections.
+section Records
+
+/// Whether a record is a comment: its first token starts with an asterisk
+/// (character 42).
+fun comment_record : list string → bool where
+  comment_record [] = False
+| comment_record ([] # ws) = False
+| comment_record ((c # cs) # ws) = (code c == 42)
+
+/// The records of a text: its nonempty lines of tokens that are not
+/// comments.
+def records : string → list (list string) where
+  records text = [l | l ← token_lines text, l ≠? [] && notb (comment_record l)]
+
+/// Whether a record holds data: a record of a single token starts a
+/// section.
+def data_record : list string → bool where
+  data_record l = notb (length l == 1)
+
+/// The records after the header record `h`, when the records start with it.
+fun after_header : string → list (list string) → maybe (list (list string)) where
+  after_header h [] = Nothing
+| after_header h (l # ls) = (if l == [h] then Just ls else Nothing)
+
+/// The section with header `h` at the start of the records: its data
+/// records and the records after them.
+def read_section : string → list (list string) → maybe (list (list string) × list (list string)) where
+  read_section h ls = Maybe.map (λrest. (take_while data_record rest, drop_while data_record rest)) (after_header h ls)
+
+/// An optional section: as [`read_section`], and no data records when the
+/// records do not start with the header.
+def optional_section : string → list (list string) → list (list string) × list (list string) where
+  optional_section h ls = (case read_section h ls of Just parts ⇒ parts | Nothing ⇒ ([], ls))
+
+/// The direction a word of the objective sense section names.
+def parse_sense_word : string → maybe sense where
+  parse_sense_word w =
+    (if w == "MIN" || w == "MINIMIZE" || w == "MINIMISE" then Just Minimise
+     else if w == "MAX" || w == "MAXIMIZE" || w == "MAXIMISE" then Just Maximise
+     else Nothing)
+
+/// The token of a record of one token.
+fun single : list string → maybe string where
+  single [] = Nothing
+| single [w] = Just w
+| single (v # w # ws) = Nothing
+
+/// Read the optional objective sense section, a header `OBJSENSE` and a
+/// record of the direction; without it the cost is minimised.
+def read_direction : list (list string) → maybe (sense × list (list string)) where
+  read_direction ls =
+    (case after_header "OBJSENSE" ls of
+       Nothing ⇒ Just (Minimise, ls)
+     | Just rest ⇒
+         (case rest of
+            [] ⇒ Nothing
+          | l # more ⇒ Maybe.bind (single l) (λw. Maybe.map (λd. (d, more)) (parse_sense_word w))))
+
+/// Whether a record names the programme: `NAME`, optionally followed by a
+/// name.
+fun name_record : list string → bool where
+  name_record [] = False
+| name_record (w # ws) = (w == "NAME" && length ws ≤? 1)
+
+/// Entries.
+section Entries
+
+/// Read a record of the rows: its type, `N` for a free row, `L` for at
+/// most, `G` for at least or `E` for equal, and its name.
+fun parse_row_record : list string → maybe (string × string) where
+  parse_row_record [] = Nothing
+| parse_row_record [t] = Nothing
+| parse_row_record [t; r] = (if contains t ["N"; "L"; "G"; "E"] then Just (t, r) else Nothing)
+| parse_row_record (t # r # x # rest) = Nothing
+
+/// Read a record of the columns or of the right-hand sides: a name followed
+/// by one or two pairs of a row and a value.
+fun parse_entries : list string → maybe (list (string × string × decimal)) where
+  parse_entries [] = Nothing
+| parse_entries [a] = Nothing
+| parse_entries [a; b] = Nothing
+| parse_entries [c; r; x] = Maybe.map (λa. [(c, r, a)]) (parse_abbreviated x)
+| parse_entries [a; b; d; e] = Nothing
+| parse_entries [c; r; x; s; y] =
+    Maybe.bind (parse_abbreviated x) (λa. Maybe.map (λb. [(c, r, a); (c, s, b)]) (parse_abbreviated y))
+| parse_entries (a # b # d # e # f # g # rest) = Nothing
+
+/// Read a record of the bounds: its type, the name of its set, its column
+/// and its value, zero for the types `FR`, `MI`, `PL` and `BV`, which take
+/// none.
+fun parse_bound_record : list string → maybe (string × string × string × decimal) where
+  parse_bound_record [] = Nothing
+| parse_bound_record [a] = Nothing
+| parse_bound_record [a; b] = Nothing
+| parse_bound_record [t; s; c] = (if contains t ["FR"; "MI"; "PL"; "BV"] then Just (t, s, c, 0) else Nothing)
+| parse_bound_record [t; s; c; x] =
+    (if contains t ["UP"; "LO"; "FX"; "LI"; "UI"] then Maybe.map (λb. (t, s, c, b)) (parse_abbreviated x)
+     else Nothing)
+| parse_bound_record (a # b # d # e # f # rest) = Nothing
+
+/// The constraints of a bound: at most for `UP` and `UI`, at least for
+/// `LO` and `LI`, both for `FX`, between 0 and 1 for `BV`, and none for
+/// `FR`, `MI` and `PL`.
+fun bound_constraints : string × string × string × decimal → list (constraint string decimal) where
+  bound_constraints (t, s, c, b) =
+    (if t == "UP" || t == "UI" then [at_most [(c, 1)] b]
+     else if t == "LO" || t == "LI" then [at_least [(c, 1)] b]
+     else if t == "FX" then [at_most [(c, 1)] b; at_least [(c, 1)] b]
+     else if t == "BV" then [at_most [(c, 1)] 1; at_least [(c, 1)] 0]
+     else [])
+
+/// The types of bound that set or remove the lower bound of a column.
+def lower_types : list string where
+  lower_types = ["LO"; "FX"; "FR"; "MI"; "LI"; "BV"]
+
+/// The types of bound that set or remove the upper bound of a column.
+def upper_types : list string where
+  upper_types = ["UP"; "FX"; "FR"; "PL"; "UI"; "BV"]
+
+/// The types of bound that make a column take integer values.
+def integer_types : list string where
+  integer_types = ["BV"; "LI"; "UI"]
+
+/// Check that all strings are equal. The empty list passes.
+fun same_names : list string → bool where
+  same_names [] = True
+| same_names (s # ss) = allb (λt. t == s) ss
+
+/// The constraints a row of type `t` states of its form and right-hand
+/// side.
+def relate_row : string → sparse_form string decimal → decimal → list (constraint string decimal) where
+  relate_row t p b =
+    (if t == "L" then [at_most p b]
+     else if t == "G" then [at_least p b]
+     else if t == "E" then [at_most p b; at_least p b]
+     else [])
+
+/// The form of a row: the entries of the row, in order.
+def row_form : string → list (string × string × decimal) → sparse_form string decimal where
+  row_form r entries = [(c, a) | (c, s, a) ← entries, s == r]
+
+/// The right-hand side of a row, zero when no entry gives one.
+def right_side : string → list (string × string × decimal) → decimal where
+  right_side r sides = (case lookup r [(s, b) | (name, s, b) ← sides] of Just b ⇒ b | Nothing ⇒ 0)
+
+/// Integrality markers.
+section Markers
+
+/// For a three-token record with `'MARKER'` in the middle, return the final
+/// token. `'INTORG'` starts a run of integer columns and `'INTEND'` ends it.
+fun marker_word : list string → maybe string where
+  marker_word [] = Nothing
+| marker_word [a] = Nothing
+| marker_word [a; b] = Nothing
+| marker_word [m; k; w] = (if k == "'MARKER'" then Just w else Nothing)
+| marker_word (a # b # d # e # rest) = Nothing
+
+/// Separate the integrality markers from the records of the columns: the
+/// records that are not markers, and the columns, named by the first token
+/// of their records, inside runs of integer columns; `inside` says whether
+/// a run is open. A marker that opens a run inside one or closes none, a
+/// marker of another word, and a run left open are refused.
+fun unmark : bool → list (list string) → maybe (list (list string) × list string) where
+  unmark inside [] = (if inside then Nothing else Just ([], []))
+| unmark inside (l # ls) =
+    (case marker_word l of
+       Just w ⇒
+         (if w == "'INTORG'" && notb inside then unmark True ls
+          else if w == "'INTEND'" && inside then unmark False ls
+          else Nothing)
+     | Nothing ⇒
+         Maybe.map (λ(kept, marked). (l # kept, (if inside then List.take 1 l ++ marked else marked)))
+           (unmark inside ls))
+
+/// Programmes.
+section Programmes
+
+/// Assemble a programme and its integer columns from its direction, the
+/// records of its rows and columns, the columns marked integer, and the
+/// records of its right-hand sides and bounds.
+def assemble : sense → list (list string) → list (list string) → list string → list (list string) →
+    list (list string) → maybe (programme string decimal × list string) where
+  assemble direction row_records column_records marked side_records bound_records =
+    Maybe.bind (all_present [parse_row_record l | l ← row_records]) (λrows.
+      Maybe.bind (head [r | (t, r) ← rows, t == "N"]) (λobjective.
+        Maybe.bind (all_present [parse_entries l | l ← column_records]) (λcolumns.
+          Maybe.bind (all_present [parse_entries l | l ← side_records]) (λside_lists.
+            Maybe.bind (all_present [parse_bound_record l | l ← bound_records]) (λbounds.
+              (let row_names = List.map snd rows in
+               let constrained = [(t, r) | (t, r) ← rows, notb (t == "N")] in
+               let entries = List.concat columns in
+               let sides = List.concat side_lists in
+               let lowered = [c | (t, s, c, b) ← bounds, contains t lower_types] in
+               let raised = [c | (t, s, c, b) ← bounds, contains t upper_types] in
+               let integers = deduplicate (marked ++ [c | (t, s, c, b) ← bounds, contains t integer_types]) in
+               if distinct_test row_names && allb (λ(c, r, a). contains r row_names) entries &&
+                  allb (λ(s, r, b). contains r (List.map snd constrained)) sides &&
+                  distinct_test [r | (s, r, b) ← sides] && same_names [s | (s, r, b) ← sides] &&
+                  same_names [s | (t, s, c, b) ← bounds] && distinct_test lowered && distinct_test raised &&
+                  allb (λ(t, s, c, b). notb ((t == "UP" || t == "UI") && b <? 0) || contains c lowered) bounds &&
+                  allb (λc. contains c raised) integers
+               then
+                 Just (with_defaults lowered
+                   (Programme
+                     (List.concat [relate_row t (row_form r entries) (right_side r sides) | (t, r) ← constrained] ++
+                      List.concat [bound_constraints e | e ← bounds])
+                     (row_form objective entries) direction), integers)
+               else Nothing))))))
+
+/// Read the closing sections: the optional right-hand side and bounds
+/// sections, then the record `ENDATA` ending the records.
+def read_closing : list (list string) → maybe (list (list string) × list (list string)) where
+  read_closing ls =
+    (let (sides, after_sides) = optional_section "RHS" ls in
+     let (bounds, after_bounds) = optional_section "BOUNDS" after_sides in
+     if after_bounds == [["ENDATA"]] then Just (sides, bounds) else Nothing)
+
+/// Read a programme and its integer columns from its records.
+def read_records : list (list string) → maybe (programme string decimal × list string) where
+  read_records ls =
+    (case ls of
+       [] ⇒ Nothing
+     | header # rest ⇒
+         (if name_record header then
+            Maybe.bind (read_direction rest) (λ(direction, after_sense).
+              Maybe.bind (read_section "ROWS" after_sense) (λ(rows, after_rows).
+                Maybe.bind (read_section "COLUMNS" after_rows) (λ(columns, after_columns).
+                  Maybe.bind (unmark False columns) (λ(kept, marked).
+                    Maybe.bind (read_closing after_columns) (λ(sides, bounds).
+                      assemble direction rows kept marked sides bounds)))))
+          else Nothing))
+
+/// Read a programme and its integer columns from its text.
+def read_mps : string → maybe (programme string decimal × list string) where
+  read_mps text = read_records (records text)
+
+/// Read a linear programme from its text, refusing a text that names an
+/// integer column.
+def parse_mps : string → maybe (programme string decimal) where
+  parse_mps text = Maybe.bind (read_mps text) (λ(P, integers). (case integers of [] ⇒ Just P | c # cs ⇒ Nothing))
+
+/// Printing.
+section Printing
+
+/// The name of the `k`-th row.
+def row_name : ℕ → string where
+  row_name k = 'R' # show_natural k
+
+/// The name of the objective row.
+def objective_name : string where
+  objective_name = "COST"
+
+/// Items named as rows from the `k`-th on.
+fun label_rows : ℕ → list α → list (string × α) where
+  label_rows k [] = []
+| label_rows k (x # xs) = (row_name k, x) # label_rows (Suc k) xs
+
+/// The entries of the terms of a form in the row `r`.
+def tag : string → sparse_form string decimal → list (string × string × decimal) where
+  tag r p = [(c, r, a) | (c, a) ← p]
+
+/// The entries of the column `v`: its terms in the cost and then in each
+/// labelled constraint.
+def column_entries : list (string × constraint string decimal) → sparse_form string decimal → string →
+    list (string × string × decimal) where
+  column_entries rows q v =
+    tag objective_name (filter (λ(w, a). w == v) q) ++
+      List.concat [tag r (filter (λ(w, a). w == v) (form c)) | (r, c) ← rows]
+
+/// The word of a direction.
+fun sense_word : sense → string where
+  sense_word Minimise = "MIN"
+| sense_word Maximise = "MAX"
+
+/// The records of a programme: every constraint a row at most its right-hand
+/// side, the columns in the order of the variables, and every variable free.
+def mps_records : programme string decimal → list (list string) where
+  mps_records P =
+    (let rows = label_rows 0 (constraints P) in
+     [["NAME"]; ["OBJSENSE"]; [sense_word (direction P)]; ["ROWS"]; ["N"; objective_name]] ++
+       [["L"; r] | (r, c) ← rows] ++ [["COLUMNS"]] ++
+       [[c; r; show_decimal a] | (c, r, a) ← List.concat [column_entries rows (cost P) v | v ← names P]] ++
+       [["RHS"]] ++ [["RHS"; r; show_decimal (Inequalities.bound c)] | (r, c) ← rows] ++
+       [["BOUNDS"]] ++ [["FR"; "BOUND"; v] | v ← names P] ++ [["ENDATA"]])
+
+/// The text of a programme.
+def show_mps : programme string decimal → string where
+  show_mps P = write_lines (mps_records P)
+
+/// Rows of written programmes.
+section Written rows
+
+/// An empty entry list gives an empty row.
+lemma row_form_nil [simp]:
+  shows row_form s [] = []
+by (simp add: row_form.def)
+
+/// Reading a row from appended entries reads it from each in turn.
+lemma row_form_append [simp]:
+  shows row_form s (xs ++ ys) = row_form s xs ++ row_form s ys
+by (simp add: row_form.def)
+
+/// Reading a row from concatenated entries reads it from each in turn.
+lemma row_form_concat:
+  shows row_form s (List.concat xss) = List.concat [row_form s xs | xs ← xss]
+by (induct xss) (auto simp add: row_form.def)
+
+/// The entries of a form in the row `r` give the form in that row and
+/// nothing in the others.
+lemma row_form_tag:
+  shows row_form s (tag r p) = (if r == s then p else [])
+proof (induct p)
+  case Nil
+  show ?case
+    by (simp add: row_form.def tag.def)
+next
+  case (Cons term rest)
+  obtain c a where term: term = (c, a)
+    by (cases term) auto
+  show ?case
+    using Cons.IH term
+    by (cases r == s) (auto simp add: row_form.def tag.def)
+qed
+
+/// Names of rows.
+section Row names
+
+/// Distinct positions name distinct rows.
+lemma row_name_injective:
+  assumes same: row_name i = row_name j
+    shows i = j
+proof -
+  have show_natural i = show_natural j
+    using same
+    by (simp add: row_name.def)
+  then have Just i = Just j
+    by (simp only: parse_show_natural[symmetric])
+  then show ?thesis
+    by simp
+qed
+
+/// The rows labelled from the `k`-th on are named from the `k`-th on and
+/// hold the labelled items.
+lemma member_label_rows:
+  assumes member: (r, x) ∈ label_rows k xs
+    shows (∃j. k ≤ j ∧ r = row_name j) ∧ x ∈ xs
+using member
+proof (induct xs arbitrary: k)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons y ys start)
+  have first: (∃j. start ≤ j ∧ r = row_name j) ∧ x ∈ y # ys if here: (r, x) = (row_name start, y)
+    using here
+    by auto
+  have later: (∃j. start ≤ j ∧ r = row_name j) ∧ x ∈ y # ys if there: (r, x) ∈ label_rows (Suc start) ys
+  proof -
+    obtain j where bound: Suc start ≤ j
+               and name: r = row_name j
+               and item: x ∈ ys
+      using Cons.IH[OF there]
+      by blast
+    have start ≤ j
+      using bound
+      by omega
+    then show ?thesis
+      using name item
+      by auto
+  qed
+  show ?case
+    using Cons.prems first later
+    by auto
+qed
+
+/// Labelled rows have distinct names.
+lemma distinct_label_rows:
+  shows distinct [r | (r, x) ← label_rows k xs]
+proof (induct xs arbitrary: k)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons y ys start)
+  have row_name start ∉ [r | (r, x) ← label_rows (Suc start) ys]
+  proof
+    assume row_name start ∈ [r | (r, x) ← label_rows (Suc start) ys]
+    then obtain x where (row_name start, x) ∈ label_rows (Suc start) ys
+      by (auto simp add: list.member_map)
+    then obtain j where later: Suc start ≤ j
+                    and same: row_name start = row_name j
+      using member_label_rows
+      by blast
+    have start = j
+      by (rule row_name_injective[OF same])
+    then show ⊥
+      using later
+      by omega
+  qed
+  then show ?case
+    using Cons.IH[of (Suc start)]
+    by simp
+qed
+
+/// No labelled row is the objective row.
+lemma objective_label_rows:
+  assumes member: (r, x) ∈ label_rows k xs
+    shows r ≠ objective_name
+proof -
+  obtain j where name: r = row_name j
+    using member_label_rows[OF member]
+    by blast
+  have code 'R' = 82 ∧ code 'C' = 67
+    by compute
+  then have 'R' ≠ 'C'
+    by auto
+  then show ?thesis
+    using name
+    by (simp add: row_name.def objective_name.def)
+qed
+
+/// Labelling keeps the items.
+lemma map_label_rows:
+  shows [f x | (r, x) ← label_rows k xs] = [f x | x ← xs]
+by (induct xs arbitrary: k) auto
+
+/// Reading written columns.
+section Written columns
+
+/// Reading a row from the entries of forms in labelled rows reads the form
+/// of each row of that name.
+lemma row_form_tags:
+  fixes R : list (string × β)
+    and f : β → sparse_form string decimal
+  shows List.concat [row_form s xs | xs ← [tag r (f x) | (r, x) ← R]] =
+    List.concat [(if r == s then f x else []) | (r, x) ← R]
+proof (induct R)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons item rest)
+  obtain r x where item: item = (r, x)
+    by (cases item) auto
+  show ?case
+    using Cons.IH item
+    by (simp add: row_form_tag)
+qed
+
+/// The entries of the columns, read as a row, give the form of that row
+/// grouped by column.
+lemma row_form_columns:
+  assumes distinct: distinct [r | (r, c) ← R]
+      and member: (s, d) ∈ R
+      and other: s ≠ objective_name
+    shows row_form s (List.concat [column_entries R q v | v ← N]) = by_columns N (form d)
+proof -
+  have column: row_form s (column_entries R q v) = filter (λ(w, a). w == v) (form d) for v
+  proof -
+    have test: (objective_name == s) = False
+      using other
+      by auto
+    have row_form s (column_entries R q v) =
+        List.concat [(if r == s then filter (λ(w, a). w == v) (form c) else []) | (r, c) ← R]
+      by (simp add: column_entries.def row_form_concat row_form_tag row_form_tags test)
+    then show ?thesis
+      using select_key[OF distinct member]
+      by simp
+  qed
+  show ?thesis
+    by (induct N) (auto simp add: row_form_concat column by_columns.def)
+qed
+
+/// The entries of the columns, read as the objective row, give the cost
+/// grouped by column.
+lemma objective_columns:
+  assumes absent: ∀r c. (r, c) ∈ R ⇒ r ≠ objective_name
+    shows row_form objective_name (List.concat [column_entries R q v | v ← N]) = by_columns N q
+proof -
+  have column: row_form objective_name (column_entries R q v) = filter (λ(w, a). w == v) q for v
+  proof -
+    have List.concat [(if r == objective_name then filter (λ(w, a). w == v) (form c) else []) | (r, c) ← R] = []
+      by (rule absent_key[OF absent])
+    then show ?thesis
+      by (simp add: column_entries.def row_form_concat row_form_tag row_form_tags)
+  qed
+  show ?thesis
+    by (induct N) (auto simp add: row_form_concat column by_columns.def)
+qed
+
+/// The entries of a form in a row are its terms in that row.
+lemma member_tag:
+  shows (c, s, a) ∈ tag r p ⇔ s = r ∧ (c, a) ∈ p
+proof (induct p)
+  case Nil
+  show ?case
+    by (simp add: tag.def)
+next
+  case (Cons term rest)
+  obtain w b where term: term = (w, b)
+    by (cases term) auto
+  show ?case
+    using Cons.IH term
+    by (auto simp add: tag.def)
+qed
+
+/// The entries of a column name the column, and the objective row or a
+/// labelled row.
+lemma member_column_entries:
+  assumes member: (c, s, a) ∈ column_entries R q v
+    shows c = v ∧ (s = objective_name ∨ (∃d. (s, d) ∈ R))
+proof -
+  have (c, s, a) ∈ tag objective_name (filter (λ(w, b). w == v) q) ∨
+      (∃r d. (r, d) ∈ R ∧ (c, s, a) ∈ tag r (filter (λ(w, b). w == v) (form d)))
+    using member
+    by (auto simp add: column_entries.def member_concat dest: member_pair_comprehension)
+  then show ?thesis
+    by (auto simp add: member_tag)
+qed
+
+/// Written records.
+section Written records
+
+/// Whether a record can be written and read back: its entries are tokens,
+/// it is not empty and it is no comment.
+def written_record : list string → bool where
+  written_record l = (allb is_token l && l ≠? [] && notb (comment_record l))
+
+/// Splitting the text of records that can be written gives the records back.
+lemma records_write:
+  assumes written: ∀l ← L. lift (written_record l)
+    shows records (write_lines L) = L
+proof -
+  have good: ∀l. l ∈ L ⇒ (∀w. w ∈ l ⇒ lift (is_token w)) ∧ l ≠ [] ∧ comment_record l = False
+    using written
+    by (auto simp add: all_member written_record.def allb_member false_iff)
+  have tokens: ∀l w. l ∈ L ⇒ w ∈ l ⇒ lift (is_token w)
+    using good
+    by blast
+  have occupied: ∀l. l ∈ L ⇒ l ≠ []
+    using good
+    by blast
+  show ?thesis
+    using good
+    by (simp add: records.def token_lines_write[OF tokens occupied] filter_all)
+qed
+
+/// The name of a row is a token.
+lemma token_row_name:
+  shows lift (is_token (row_name k))
+proof -
+  have letter: code 'R' ≠ 32 ∧ code 'R' ≠ 9 ∧ code 'R' ≠ 13 ∧ code 'R' ≠ 10
+    by compute
+  show ?thesis
+    by (simp only: row_name.def; rule token_cons[OF solid_code[OF letter] token_show_natural])
+qed
+
+/// A record beginning with a valid variable name cannot start a comment.
+lemma name_not_comment:
+  assumes name: lift (is_name v)
+    shows comment_record (v # ws) = False
+proof -
+  obtain c cs where shape: v = c # cs
+                and first: (65 ≤ code c ∧ code c ≤ 90) ∨ (97 ≤ code c ∧ code c ≤ 122)
+    using name_codes[OF name]
+    by blast
+  have code c ≠ 42
+    using first
+    by omega
+  then show ?thesis
+    by (simp add: shape)
+qed
+
+/// A record of one token that can be written can still be written when
+/// tokens follow it.
+lemma written_extend:
+  assumes head: written_record [w] = True
+      and tokens: ∀x. x ∈ ws ⇒ lift (is_token x)
+    shows lift (written_record (w # ws))
+proof -
+  have comment_record (w # ws) = comment_record [w]
+    by (cases w) auto
+  then show ?thesis
+    using head tokens
+    by (auto simp add: written_record.def allb_member)
+qed
+
+/// A record of a name followed by tokens can be written.
+lemma written_name:
+  assumes name: lift (is_name v)
+      and tokens: ∀x. x ∈ ws ⇒ lift (is_token x)
+    shows lift (written_record (v # ws))
+proof -
+  have comment_record (v # ws) = False
+    by (rule name_not_comment[OF name])
+  then show ?thesis
+    using token_name[OF name] tokens
+    by (auto simp add: written_record.def allb_member)
+qed
+
+/// Splitting the text of a programme whose variables are names gives its
+/// records back.
+lemma records_show_mps:
+  assumes names: ∀v. v ∈ names P ⇒ lift (is_name v)
+    shows records (show_mps P) = mps_records P
+proof -
+  define R where R = label_rows 0 (constraints P)
+  have labelled: lift (is_token r) if row: (r, c) ∈ R for r c
+  proof -
+    have (r, c) ∈ label_rows 0 (constraints P)
+      using row
+      by (simp add: R_def)
+    then obtain j where r = row_name j
+      using member_label_rows
+      by blast
+    then show ?thesis
+      by (simp add: token_row_name)
+  qed
+  have rows: lift (written_record l) if member: l ∈ [["L"; r] | (r, c) ← R] for l
+  proof -
+    obtain r c where row: (r, c) ∈ R
+                 and record: l = ["L"; r]
+      using member_pair_comprehension[OF member]
+      by blast
+    have head: written_record ["L"] = True
+      by compute
+    have tail: ∀x. x ∈ [r] ⇒ lift (is_token x)
+      using labelled[OF row]
+      by simp
+    show ?thesis
+      using written_extend[OF head tail] record
+      by simp
+  qed
+  have columns: lift (written_record l)
+    if member: l ∈ [[c; r; show_decimal a] | (c, r, a) ← List.concat [column_entries R (cost P) v | v ← names P]] for l
+  proof -
+    obtain c r a where entry: (c, r, a) ∈ List.concat [column_entries R (cost P) v | v ← names P]
+                   and record: l = [c; r; show_decimal a]
+      using member_triple_comprehension[OF member]
+      by blast
+    obtain v where variable: v ∈ names P
+               and inside: (c, r, a) ∈ column_entries R (cost P) v
+      using entry
+      by (auto simp add: member_concat list.member_map)
+    have column: c = v ∧ (r = objective_name ∨ (∃d. (r, d) ∈ R))
+      by (rule member_column_entries[OF inside])
+    have name: lift (is_name c)
+      using column variable names
+      by auto
+    have objective_value: is_token objective_name = True
+      by compute
+    have objective: lift (is_token objective_name)
+      by (simp only: objective_value; simp)
+    have lift (is_token r)
+      using column labelled objective
+      by blast
+    then have ∀x. x ∈ [r; show_decimal a] ⇒ lift (is_token x)
+      using token_show_decimal
+      by auto
+    then show ?thesis
+      using written_name[OF name] record
+      by simp
+  qed
+  have sides: lift (written_record l)
+    if member: l ∈ [["RHS"; r; show_decimal (Inequalities.bound c)] | (r, c) ← R] for l
+  proof -
+    obtain r c where row: (r, c) ∈ R
+                 and record: l = ["RHS"; r; show_decimal (Inequalities.bound c)]
+      using member_pair_comprehension[OF member]
+      by blast
+    have head: written_record ["RHS"] = True
+      by compute
+    have tail: ∀x. x ∈ [r; show_decimal (Inequalities.bound c)] ⇒ lift (is_token x)
+      using labelled[OF row] token_show_decimal
+      by auto
+    show ?thesis
+      using written_extend[OF head tail] record
+      by simp
+  qed
+  have bounds: lift (written_record l) if member: l ∈ [["FR"; "BOUND"; v] | v ← names P] for l
+  proof -
+    obtain v where variable: v ∈ names P
+               and record: l = ["FR"; "BOUND"; v]
+      using member
+      by (auto simp add: list.member_map)
+    have head: written_record ["FR"] = True
+      by compute
+    have bound: is_token "BOUND" = True
+      by compute
+    have lift (is_token v)
+      using variable names token_name
+      by auto
+    then have tail: ∀x. x ∈ ["BOUND"; v] ⇒ lift (is_token x)
+      using bound
+      by auto
+    show ?thesis
+      using written_extend[OF head tail] record
+      by simp
+  qed
+  have shape: mps_records P =
+      [["NAME"]; ["OBJSENSE"]; [sense_word (direction P)]; ["ROWS"]; ["N"; objective_name]] ++
+      [["L"; r] | (r, c) ← R] ++ [["COLUMNS"]] ++
+      [[c; r; show_decimal a] | (c, r, a) ← List.concat [column_entries R (cost P) v | v ← names P]] ++
+      [["RHS"]] ++ [["RHS"; r; show_decimal (Inequalities.bound c)] | (r, c) ← R] ++ [["BOUNDS"]] ++
+      [["FR"; "BOUND"; v] | v ← names P] ++ [["ENDATA"]]
+    by (simp only: mps_records.def R_def let_apply)
+  have opening: ∀l ← [["NAME"]; ["OBJSENSE"]; [sense_word (direction P)]; ["ROWS"]; ["N"; objective_name]].
+      lift (written_record l)
+  proof (cases direction P)
+    case Minimise
+    then show ?thesis
+      by (simp only: Minimise; compute)
+  next
+    case Maximise
+    then show ?thesis
+      by (simp only: Maximise; compute)
+  qed
+  have keywords: (∀l ← [["COLUMNS"]]. lift (written_record l)) ∧ (∀l ← [["RHS"]]. lift (written_record l)) ∧
+      (∀l ← [["BOUNDS"]]. lift (written_record l)) ∧ (∀l ← [["ENDATA"]]. lift (written_record l))
+    by compute
+  have pieces: (∀l ← [["L"; r] | (r, c) ← R]. lift (written_record l)) ∧
+      (∀l ← [[c; r; show_decimal a] | (c, r, a) ← List.concat [column_entries R (cost P) v | v ← names P]].
+        lift (written_record l)) ∧
+      (∀l ← [["RHS"; r; show_decimal (Inequalities.bound c)] | (r, c) ← R]. lift (written_record l)) ∧
+      (∀l ← [["FR"; "BOUND"; v] | v ← names P]. lift (written_record l))
+    using rows columns sides bounds
+    by (simp only: all_member; blast)
+  have every: ∀l ← mps_records P. lift (written_record l)
+    using opening keywords pieces
+    by (simp only: shape all_append; blast)
+  show ?thesis
+    by (simp only: show_mps.def; rule records_write[OF every])
+qed
+
+/// Written sections.
+section Written sections
+
+/// Reading the expected header consumes exactly one record.
+lemma after_header_same:
+  shows after_header h ([h] # ls) = Just ls
+by simp
+
+/// A section of data records ends at the next header record.
+lemma read_section_written:
+  assumes holding: ∀l ← xs. lift (data_record l)
+      and header: data_record y = False
+    shows read_section h ([h] # (xs ++ y # ys)) = Just (xs, y # ys)
+using take_drop_while_failing[OF holding header]
+by (simp add: read_section.def after_header_same)
+
+/// An optional section that is present is read as a section.
+lemma optional_section_written:
+  assumes holding: ∀l ← xs. lift (data_record l)
+      and header: data_record y = False
+    shows optional_section h ([h] # (xs ++ y # ys)) = (xs, y # ys)
+by (simp add: optional_section.def read_section_written[OF holding header])
+
+/// A record of two tokens or more holds data.
+lemma data_record_long:
+  shows data_record (x # y # zs) = True
+by (simp add: data_record.def)
+
+/// The objective sense section of a written programme gives its direction.
+lemma read_direction_written:
+  shows read_direction (["OBJSENSE"] # ([sense_word d] # ls)) = Just (d, ls)
+proof -
+  have words: parse_sense_word "MIN" = Just Minimise ∧ parse_sense_word "MAX" = Just Maximise
+    by compute
+  have parse_sense_word (sense_word d) = Just d
+    using words
+    by (cases d) auto
+  then show ?thesis
+    by (simp add: read_direction.def after_header_same)
+qed
+
+/// A printed row name or objective name cannot serve as an integrality marker.
+lemma marker_word_written:
+  assumes row: r = objective_name ∨ (∃j. r = row_name j)
+    shows marker_word [c; r; x] = Nothing
+using row
+by (auto simp add: objective_name.def row_name.def)
+
+/// No printed column record is an integrality marker.
+lemma marker_word_columns:
+    fixes P : programme string decimal
+  assumes member: l ∈ [[c; r; show_decimal a] |
+          (c, r, a) ← List.concat [column_entries (label_rows 0 (constraints P)) (cost P) v | v ← names P]]
+    shows marker_word l = Nothing
+proof -
+  obtain c r a where entry: (c, r, a) ∈ List.concat [column_entries (label_rows 0 (constraints P)) (cost P) v | v ← names P]
+                 and record: l = [c; r; show_decimal a]
+    using member_triple_comprehension[OF member]
+    by blast
+  obtain v where inside: (c, r, a) ∈ column_entries (label_rows 0 (constraints P)) (cost P) v
+    using entry
+    by (auto simp add: member_concat list.member_map)
+  have r = objective_name ∨ (∃d. (r, d) ∈ label_rows 0 (constraints P))
+    using member_column_entries[OF inside]
+    by blast
+  then have r = objective_name ∨ (∃j. r = row_name j)
+    using member_label_rows
+    by blast
+  then show ?thesis
+    using record
+    by (simp add: marker_word_written)
+qed
+
+/// Without markers, the reader keeps every record and marks no column as integer.
+lemma unmark_unmarked:
+  assumes unmarked: ∀l. l ∈ ls ⇒ marker_word l = Nothing
+    shows unmark False ls = Just (ls, [])
+using unmarked
+by (induct ls) auto
+
+/// Closing sections that are read in turn are read together.
+lemma read_closing_sections:
+  assumes sides: optional_section "RHS" ls = (ss, after_sides)
+      and bounds: optional_section "BOUNDS" after_sides = (bs, after_bounds)
+      and ending: (after_bounds == [["ENDATA"]]) = True
+    shows read_closing ls = Just (ss, bs)
+by (simp add: read_closing.def sides bounds ending)
+
+/// Records whose sections are read in turn are read as the programme
+/// assembled from the sections.
+lemma read_records_sections:
+  assumes name: name_record header = True
+      and sense: read_direction rest = Just (d, after_sense)
+      and rows: read_section "ROWS" after_sense = Just (rs, after_rows)
+      and columns: read_section "COLUMNS" after_rows = Just (cs, after_columns)
+      and marked: unmark False cs = Just (ks, ms)
+      and closing: read_closing after_columns = Just (ss, bs)
+    shows read_records (header # rest) = assemble d rs ks ms ss bs
+by (simp add: read_records.def name sense rows columns marked closing)
+
+/// The records of a written programme fall into its sections, and mark no
+/// column integer.
+lemma read_records_written:
+  fixes P : programme string decimal
+  shows read_records (mps_records P) =
+    assemble (direction P) (["N"; objective_name] # [["L"; r] | (r, c) ← label_rows 0 (constraints P)])
+      [[c; r; show_decimal a] | (c, r, a) ← List.concat [column_entries (label_rows 0 (constraints P)) (cost P) v | v ← names P]]
+      []
+      [["RHS"; r; show_decimal (Inequalities.bound c)] | (r, c) ← label_rows 0 (constraints P)]
+      [["FR"; "BOUND"; v] | v ← names P]
+proof -
+  define R where R = label_rows 0 (constraints P)
+  define rows where rows = ["N"; objective_name] # [["L"; r] | (r, c) ← R]
+  define columns where
+    columns = [[c; r; show_decimal a] | (c, r, a) ← List.concat [column_entries R (cost P) v | v ← names P]]
+  define sides where sides = [["RHS"; r; show_decimal (Inequalities.bound c)] | (r, c) ← R]
+  define bounds where bounds = [["FR"; "BOUND"; v] | v ← names P]
+  define after_bounds where after_bounds = bounds ++ [["ENDATA"]]
+  define after_sides where after_sides = sides ++ ["BOUNDS"] # after_bounds
+  define after_columns where after_columns = columns ++ ["RHS"] # after_sides
+  define after_sense where after_sense = ["ROWS"] # (rows ++ ["COLUMNS"] # after_columns)
+  have shape: mps_records P = ["NAME"] # (["OBJSENSE"] # ([sense_word (direction P)] # after_sense))
+    by (simp add: mps_records.def R_def rows_def columns_def sides_def bounds_def after_sense_def after_columns_def
+      after_sides_def after_bounds_def)
+  have columns_header: data_record ["COLUMNS"] = False
+    by compute
+  have sides_header: data_record ["RHS"] = False
+    by compute
+  have bounds_header: data_record ["BOUNDS"] = False
+    by compute
+  have end_header: data_record ["ENDATA"] = False
+    by compute
+  have rows_data: ∀l ← rows. lift (data_record l)
+    by (auto simp add: all_member rows_def data_record_long dest: member_pair_comprehension)
+  have columns_data: ∀l ← columns. lift (data_record l)
+    by (auto simp add: all_member columns_def data_record_long dest: member_triple_comprehension)
+  have sides_data: ∀l ← sides. lift (data_record l)
+    by (auto simp add: all_member sides_def data_record_long dest: member_pair_comprehension)
+  have bounds_data: ∀l ← bounds. lift (data_record l)
+    by (auto simp add: all_member bounds_def data_record_long list.member_map)
+  have unmarked: marker_word l = Nothing if member: l ∈ columns for l
+  proof -
+    have l ∈ [[c; r; show_decimal a] |
+        (c, r, a) ← List.concat [column_entries (label_rows 0 (constraints P)) (cost P) v | v ← names P]]
+      using member
+      by (simp only: columns_def R_def)
+    then show ?thesis
+      by (rule marker_word_columns)
+  qed
+  have marked: unmark False columns = Just (columns, [])
+    using unmarked
+    by (auto intro: unmark_unmarked)
+  have name: name_record ["NAME"] = True
+    by compute
+  have ending: ([["ENDATA"]] == [["ENDATA"]]) = True
+    by compute
+  have sense: read_direction (["OBJSENSE"] # ([sense_word (direction P)] # after_sense)) = Just (direction P, after_sense)
+    by (rule read_direction_written)
+  have rows_section: read_section "ROWS" after_sense = Just (rows, ["COLUMNS"] # after_columns)
+    by (simp only: after_sense_def; rule read_section_written[OF rows_data columns_header])
+  have columns_section: read_section "COLUMNS" (["COLUMNS"] # after_columns) = Just (columns, ["RHS"] # after_sides)
+    by (simp only: after_columns_def; rule read_section_written[OF columns_data sides_header])
+  have sides_section: optional_section "RHS" (["RHS"] # after_sides) = (sides, ["BOUNDS"] # after_bounds)
+    by (simp only: after_sides_def; rule optional_section_written[OF sides_data bounds_header])
+  have bounds_section: optional_section "BOUNDS" (["BOUNDS"] # after_bounds) = (bounds, [["ENDATA"]])
+    by (simp only: after_bounds_def; rule optional_section_written[OF bounds_data end_header])
+  have read_records (mps_records P) = assemble (direction P) rows columns [] sides bounds
+    by (simp only: shape;
+      rule read_records_sections[OF name sense rows_section columns_section marked
+        read_closing_sections[OF sides_section bounds_section ending]])
+  then show ?thesis
+    by (simp only: rows_def columns_def sides_def bounds_def R_def)
+qed
+
+/// Written programmes.
+section Written programmes
+
+/// Reading the records of written rows.
+lemma read_rows_written:
+  fixes R : list (string × constraint string decimal)
+  shows all_present [parse_row_record l | l ← [["L"; r] | (r, c) ← R]] = Just [("L", r) | (r, c) ← R] ∧
+    List.map snd [("L", r) | (r, c) ← R] = [r | (r, c) ← R] ∧
+    [(t, r) | (t, r) ← [("L", r) | (r, c) ← R], notb (t == "N")] = [("L", r) | (r, c) ← R]
+proof -
+  have known: contains "L" ["N"; "L"; "G"; "E"] = True ∧ ("L" == "N") = False
+    by compute
+  show ?thesis
+  proof (induct R)
+    case Nil
+    show ?case
+      by simp
+  next
+    case (Cons item rest)
+    obtain r c where item: item = (r, c)
+      by (cases item) auto
+    show ?case
+      using Cons.IH item known
+      by simp
+  qed
+qed
+
+/// Reading the records of written columns.
+lemma read_columns_written:
+  fixes E : list (string × string × decimal)
+  shows all_present [parse_entries l | l ← [[c; r; show_decimal a] | (c, r, a) ← E]] =
+      Just [[(c, r, a)] | (c, r, a) ← E] ∧
+    List.concat [[(c, r, a)] | (c, r, a) ← E] = E
+proof (induct E)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons item rest)
+  obtain c r a where item: item = (c, r, a)
+    by (cases item) auto
+  show ?case
+    using Cons.IH item
+    by (simp add: parse_abbreviated_show_decimal)
+qed
+
+/// Reading the records of written right-hand sides.
+lemma read_sides_written:
+  fixes R : list (string × constraint string decimal)
+  shows all_present [parse_entries l | l ← [["RHS"; r; show_decimal (Inequalities.bound c)] | (r, c) ← R]] =
+      Just [[("RHS", r, Inequalities.bound c)] | (r, c) ← R] ∧
+    List.concat [[("RHS", r, Inequalities.bound c)] | (r, c) ← R] = [("RHS", r, Inequalities.bound c) | (r, c) ← R] ∧
+    [r | (s, r, b) ← [("RHS", r, Inequalities.bound c) | (r, c) ← R]] = [r | (r, c) ← R] ∧
+    [(s, b) | (name, s, b) ← [("RHS", r, Inequalities.bound c) | (r, c) ← R]] =
+      [(r, Inequalities.bound c) | (r, c) ← R] ∧
+    (∀s. s ∈ [s | (s, r, b) ← [("RHS", r, Inequalities.bound c) | (r, c) ← R]] ⇒ s = "RHS")
+proof (induct R)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons item rest)
+  obtain r c where item: item = (r, c)
+    by (cases item) auto
+  show ?case
+    using Cons.IH item
+    by (auto simp add: parse_abbreviated_show_decimal)
+qed
+
+/// Reading the records of written bounds, each freeing a variable.
+lemma read_bounds_written:
+  fixes N : list string
+  shows all_present [parse_bound_record l | l ← [["FR"; "BOUND"; v] | v ← N]] =
+    Just [("FR", "BOUND", v, (0 : decimal)) | v ← N]
+proof -
+  have known: contains "FR" ["FR"; "MI"; "PL"; "BV"] = True
+    by compute
+  show ?thesis
+  proof (induct N)
+    case Nil
+    show ?case
+      by simp
+  next
+    case (Cons v rest)
+    show ?case
+      using Cons.IH known
+      by simp
+  qed
+qed
+
+/// Bounds of a type that sets or removes both bounds of a column, one for
+/// each variable, list the variables among both sides.
+lemma bound_types_free:
+    fixes N : list string
+  assumes both: contains t lower_types = True ∧ contains t upper_types = True
+    shows [c | (u, s, c, b) ← [(t, w, v, (0 : decimal)) | v ← N], contains u lower_types] = N ∧
+      [c | (u, s, c, b) ← [(t, w, v, (0 : decimal)) | v ← N], contains u upper_types] = N
+proof (induct N)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons v rest)
+  show ?case
+    using Cons.IH
+    by (simp add: both)
+qed
+
+/// Bounds of one set all name that set.
+lemma bound_sets_same:
+  fixes N : list string
+  shows ∀s. s ∈ [s | (u, s, c, b) ← [(t, w, v, (0 : decimal)) | v ← N]] ⇒ s = w
+proof (induct N)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons v rest)
+  then show ?case
+    by auto
+qed
+
+/// Written bounds raise no negative upper bound, state no constraint and
+/// make no column integer.
+lemma bound_checks_written:
+  fixes N M : list string
+  shows allb (λ(t, s, c, b). notb ((t == "UP" || t == "UI") && b <? 0) || contains c M)
+        [("FR", "BOUND", v, (0 : decimal)) | v ← N] = True ∧
+    List.concat [bound_constraints e | e ← [("FR", "BOUND", v, (0 : decimal)) | v ← N]] = [] ∧
+    [c | (t, s, c, b) ← [("FR", "BOUND", v, (0 : decimal)) | v ← N], contains t integer_types] = []
+proof -
+  have known: ("FR" == "UP" || "FR" == "UI") = False ∧ ("FR" == "LO" || "FR" == "LI") = False ∧ ("FR" == "FX") = False ∧
+      ("FR" == "BV") = False ∧ contains "FR" integer_types = False
+    by compute
+  show ?thesis
+    using known
+    by (induct N) auto
+qed
+
+/// A list of copies of a single string passes [`same_names`].
+lemma same_names_constant:
+  assumes constant: ∀t. t ∈ ts ⇒ t = s
+    shows same_names ts = True
+using constant
+by (cases ts) (auto simp add: allb_member true_iff)
+
+/// Rows of type `L` relate each form to its right-hand side by at most.
+lemma relate_written_rows:
+  fixes R : list (string × constraint string decimal)
+    and E S : list (string × string × decimal)
+  shows List.concat [relate_row t (row_form r E) (right_side r S) | (t, r) ← [("L", r) | (r, c) ← R]] =
+    [at_most (row_form r E) (right_side r S) | (r, c) ← R]
+proof -
+  have known: ("L" == "L") = True
+    by compute
+  show ?thesis
+  proof (induct R)
+    case Nil
+    show ?case
+      by simp
+  next
+    case (Cons item rest)
+    obtain r c where item: item = (r, c)
+      by (cases item) auto
+    show ?case
+      using Cons.IH item known
+      by (simp add: relate_row.def)
+  qed
+qed
+
+/// Assembling the records of a written programme whose constraints are not
+/// strict gives the programme with its terms grouped by column, and no
+/// integer column.
+lemma assemble_written:
+  assumes nonstrict: ∀c. c ∈ constraints P ⇒ strict c = False
+    shows assemble (direction P) (["N"; objective_name] # [["L"; r] | (r, c) ← label_rows 0 (constraints P)])
+      [[c; r; show_decimal a] | (c, r, a) ← List.concat [column_entries (label_rows 0 (constraints P)) (cost P) v | v ← names P]]
+      []
+      [["RHS"; r; show_decimal (Inequalities.bound c)] | (r, c) ← label_rows 0 (constraints P)]
+      [["FR"; "BOUND"; v] | v ← names P] =
+      Just (columnwise P, [])
+proof -
+  define R where R = label_rows 0 (constraints P)
+  define N where N = names P
+  define E where E = List.concat [column_entries R (cost P) v | v ← N]
+  define S where S = [("RHS", r, Inequalities.bound c) | (r, c) ← R]
+  have distinct_rows: distinct [r | (r, c) ← R]
+    by (simp add: R_def distinct_label_rows)
+  have outside: ∀r c. (r, c) ∈ R ⇒ r ≠ objective_name
+    using objective_label_rows
+    by (auto simp add: R_def)
+  have objective_absent: objective_name ∉ [r | (r, c) ← R]
+    using outside keys_member
+    by blast
+  have row_names: distinct_test (objective_name # [r | (r, c) ← R]) = True
+    using distinct_rows objective_absent
+    by (simp add: true_iff)
+  have distinct_row_names: distinct_test [r | (r, c) ← R] = True
+    using distinct_rows
+    by (simp add: true_iff)
+  have free_types: contains "FR" lower_types = True ∧ contains "FR" upper_types = True
+    by compute
+  have distinct_columns: distinct_test N = True
+    by (simp add: N_def names.def true_iff)
+  have known_entry: lift ((λ(c, r, a). contains r (objective_name # [r | (r, c) ← R])) x) if entry: x ∈ E for x
+  proof -
+    obtain c r a where triple: x = (c, r, a)
+      by (cases x) auto
+    obtain v where (c, r, a) ∈ column_entries R (cost P) v
+      using entry triple
+      by (auto simp add: E_def member_concat list.member_map)
+    then have r = objective_name ∨ (∃d. (r, d) ∈ R)
+      using member_column_entries
+      by blast
+    then have r ∈ objective_name # [r | (r, c) ← R]
+      using member_keys
+      by auto
+    then show ?thesis
+      using triple
+      by simp
+  qed
+  have entries: allb (λ(c, r, a). contains r (objective_name # [r | (r, c) ← R])) E = True
+    using known_entry
+    by (simp add: true_iff allb_member)
+  have known_side: lift ((λ(s, r, b). contains r [r | (r, c) ← R]) x) if side: x ∈ S for x
+  proof -
+    obtain r c where (r, c) ∈ R
+                 and x = ("RHS", r, Inequalities.bound c)
+      using side member_pair_comprehension
+      by (auto simp add: S_def)
+    then show ?thesis
+      using member_keys
+      by auto
+  qed
+  have sides: allb (λ(s, r, b). contains r [r | (r, c) ← R]) S = True
+    using known_side
+    by (simp add: true_iff allb_member)
+  have side_constant: ∀s. s ∈ [s | (s, r, b) ← S] ⇒ s = "RHS"
+    using read_sides_written[of R]
+    by (simp only: S_def; blast)
+  have side_names: same_names [s | (s, r, b) ← S] = True
+    by (rule same_names_constant[OF side_constant])
+  have bound_names: same_names [s | (t, s, c, b) ← [("FR", "BOUND", v, (0 : decimal)) | v ← N]] = True
+    by (rule same_names_constant[OF bound_sets_same])
+  have right: right_side r S = Inequalities.bound c if row: (r, c) ∈ R for r c
+  proof -
+    have pairs: [(s, b) | (name, s, b) ← S] = [(r, Inequalities.bound c) | (r, c) ← R]
+      using read_sides_written[of R]
+      by (simp add: S_def)
+    have present: (r, Inequalities.bound c) ∈ [(r, Inequalities.bound c) | (r, c) ← R]
+      using row
+      by (auto simp add: list.member_map)
+    have unique: w = Inequalities.bound c if other: (r, w) ∈ [(r, Inequalities.bound c) | (r, c) ← R] for w
+    proof -
+      obtain q d where (q, d) ∈ R
+                   and (r, w) = (q, Inequalities.bound d)
+        using member_pair_comprehension[OF other]
+        by blast
+      then have (r, d) ∈ R ∧ w = Inequalities.bound d
+        by auto
+      then show ?thesis
+        using unique_value[OF distinct_rows row]
+        by auto
+    qed
+    have lookup r [(r, Inequalities.bound c) | (r, c) ← R] = Just (Inequalities.bound c)
+      using lookup_unique present unique
+      by blast
+    then show ?thesis
+      using pairs
+      by (simp add: right_side.def)
+  qed
+  have rows: [at_most (row_form r E) (right_side r S) | (r, c) ← R] =
+      [Constraint (by_columns N (form c)) (strict c) (Inequalities.bound c) | (r, c) ← R]
+  proof (rule pair_comprehension_congruence)
+    show ∀r c. (r, c) ∈ R ⇒ at_most (row_form r E) (right_side r S) =
+        Constraint (by_columns N (form c)) (strict c) (Inequalities.bound c)
+    proof -
+      have agree: at_most (row_form r E) (right_side r S) =
+          Constraint (by_columns N (form c)) (strict c) (Inequalities.bound c) if row: (r, c) ∈ R for r c
+      proof -
+        have labelled: (r, c) ∈ label_rows 0 (constraints P)
+          using row
+          by (simp add: R_def)
+        have c ∈ constraints P
+          using member_label_rows[OF labelled]
+          by blast
+        then have strict: strict c = False
+          using nonstrict
+          by blast
+        have other: r ≠ objective_name
+          using outside row
+          by blast
+        have row_form r E = by_columns N (form c)
+          using row_form_columns[OF distinct_rows row other]
+          by (simp add: E_def)
+        then show ?thesis
+          using right[OF row] strict
+          by (simp add: at_most.def)
+      qed
+      then show ?thesis
+        by blast
+    qed
+  qed
+  have constraints_written: [Constraint (by_columns N (form c)) (strict c) (Inequalities.bound c) | (r, c) ← R] =
+      [Constraint (by_columns N (form c)) (strict c) (Inequalities.bound c) | c ← constraints P]
+    by (simp add: R_def map_label_rows)
+  have objective: row_form objective_name E = by_columns N (cost P)
+    using objective_columns[OF outside]
+    by (simp add: E_def)
+  have parsed_rows: all_present [parse_row_record l | l ← ["N"; objective_name] # [["L"; r] | (r, c) ← R]] =
+      Just (("N", objective_name) # [("L", r) | (r, c) ← R])
+  proof -
+    have parse_row_record ["N"; objective_name] = Just ("N", objective_name)
+      by compute
+    then show ?thesis
+      using read_rows_written[of R]
+      by simp
+  qed
+  have first: head [r | (t, r) ← ("N", objective_name) # [("L", r) | (r, c) ← R], t == "N"] = Just objective_name
+  proof -
+    have ("N" == "N") = True
+      by compute
+    then show ?thesis
+      by simp
+  qed
+  have constrained: [(t, r) | (t, r) ← ("N", objective_name) # [("L", r) | (r, c) ← R], notb (t == "N")] =
+      [("L", r) | (r, c) ← R]
+  proof -
+    have ("N" == "N") = True
+      by compute
+    then show ?thesis
+      using read_rows_written[of R]
+      by simp
+  qed
+  have covered: ∀v. v ∈ names (columnwise P) ⇒ v ∈ N
+    using names_columnwise
+    by (auto simp add: N_def)
+  have shape: Programme [Constraint (by_columns N (form c)) (strict c) (Inequalities.bound c) | c ← constraints P]
+      (by_columns N (cost P)) (direction P) = columnwise P
+    by (simp add: columnwise.def N_def)
+  have assemble (direction P) (["N"; objective_name] # [["L"; r] | (r, c) ← R])
+      [[c; r; show_decimal a] | (c, r, a) ← E] [] [["RHS"; r; show_decimal (Inequalities.bound c)] | (r, c) ← R]
+      [["FR"; "BOUND"; v] | v ← N] =
+      Just (with_defaults N (columnwise P), [])
+    using parsed_rows first constrained read_rows_written[of R] read_columns_written[of E] read_sides_written[of R]
+      read_bounds_written[of N] bound_types_free[OF free_types] bound_checks_written[of N N] row_names entries sides distinct_row_names side_names bound_names
+      distinct_columns relate_written_rows[of R E S] rows constraints_written objective shape
+    by (simp add: assemble.def S_def[symmetric])
+  then show ?thesis
+    using with_defaults_covered[OF covered]
+    by (simp add: R_def N_def E_def)
+qed
+
+/// Reading the text of a programme whose constraints are not strict and
+/// whose variables are names gives the programme back with the terms of
+/// each form grouped by column, in the order of the variables, and no
+/// integer column.
+theorem read_show_mps:
+  assumes names: ∀v. v ∈ names P ⇒ lift (is_name v)
+      and nonstrict: ∀c. c ∈ constraints P ⇒ strict c = False
+    shows read_mps (show_mps P) = Just (columnwise P, [])
+by (simp add: read_mps.def records_show_mps[OF names] read_records_written assemble_written[OF nonstrict])
+
+/// Reading the text of such a programme as a linear programme gives it
+/// back with the terms of each form grouped by column.
+corollary parse_show_mps:
+  assumes names: ∀v. v ∈ names P ⇒ lift (is_name v)
+      and nonstrict: ∀c. c ∈ constraints P ⇒ strict c = False
+    shows parse_mps (show_mps P) = Just (columnwise P)
+by (simp add: parse_mps.def read_show_mps[OF names nonstrict])
+
+/// Claims about texts.
+section Claims about texts
+
+/// `v` is the optimum of the linear programme that an MPS text states,
+/// read over the rationals. No value is the optimum of a text the reader
+/// refuses.
+def has_optimum : string → ℚ → prop where
+  has_optimum text v = (case parse_mps text of Just P ⇒ optimum (problem (rational P)) v | Nothing ⇒ ⊥)
+
+/// The programme standing for a text the reader refuses: its one
+/// constraint, $0 < 0$, holds at no assignment, so no claim of an optimum
+/// about it can be certified.
+def refused : programme ℕ ℚ where
+  refused = Programme [Constraint [] True 0] [] Minimise
+
+/// No assignment is feasible for the programme of a refused text.
+lemma refused_infeasible:
+  shows infeasible (problem refused)
+proof -
+  have never: ¬holds (Constraint [] True 0) x for x : ℕ → ℚ
+    by (simp add: holds.def)
+  have Constraint [] True 0 ∈ constraints refused
+    by (simp add: refused.def)
+  then show ?thesis
+    using never
+    by (auto simp add: infeasible.def)
+qed
+
+/// The programme over the rationals that an MPS text states, numbered by
+/// its names, as the searches take it, and [`refused`] for a refused
+/// text.
+def numbered_mps : string → programme ℕ ℚ where
+  numbered_mps text = (case parse_mps text of Just P ⇒ number (names (rational P)) (rational P) | Nothing ⇒ refused)
+
+/// An optimum of the numbered programme of a text is the optimum of the
+/// programme the text states: numbering keeps the optimum
+/// ([`optimum_number`]), and the programme of a refused text has none.
+lemma has_optimum_numbered:
+  assumes numbered: optimum (problem (numbered_mps text)) v
+    shows has_optimum text v
+proof (cases parse_mps text)
+  case (Just P)
+  have optimum (problem (number (names (rational P)) (rational P))) v
+    using numbered Just
+    by (simp add: numbered_mps.def)
+  then show ?thesis
+    using Just
+    by (simp add: has_optimum.def optimum_number)
+next
+  case Nothing
+  obtain x where best: optimal (problem refused) x
+    using numbered Nothing
+    by (auto simp add: numbered_mps.def optimum.def)
+  show ?thesis
+    using optimal_not_infeasible[OF best] refused_infeasible
+    by auto
+qed

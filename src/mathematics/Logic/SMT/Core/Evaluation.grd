@@ -1,0 +1,442 @@
+/// Evaluating the nodes of a term table from the values of its
+/// uninterpreted constants.
+///
+/// [`operator_value`] gives the value of an application from the values of
+/// its arguments, for the operators whose values the core can compute
+/// ([`evaluable`]):
+///
+/// - the connectives and the conditional, with the meanings of
+///   `Logic.SMT.Core.Model.meaning`, and a conditional of any sort by the
+///   truth value of its condition;
+/// - an equation by whether its sides are the same value
+///   (`Logic.SMT.Terms.Value.same_value`), and distinctness by whether no
+///   two arguments are, as the engine's models value them
+///   (`Logic.SMT.Core.Model.equation_value`,
+///   `Logic.SMT.Core.Model.distinct_values`), and a proxy by the formula it
+///   names;
+/// - numerals, sums, negations, differences and products of numbers, their
+///   comparisons, and an integer read as a real;
+/// - reads, writes and constant arrays, through the array values of
+///   `Logic.SMT.Terms.Value`, a read finding the last write at the same
+///   index or the default;
+/// - constructions and constructor tests;
+/// - the bit-vector operators, by the reference semantics
+///   `Logic.SMT.BitVector.Theory.Semantics.apply`, a comparison giving the
+///   truth of its one-bit result.
+///
+/// An application whose arguments do not have values of the kinds its
+/// operator takes, or whose operator is not evaluable, such as an
+/// uninterpreted function or a selector, has no value. An equation of two
+/// arrays over an index sort whose number of values the values do not
+/// tell, a datatype or an array sort, is true when they agree at every
+/// index that either updates, as for `same_value`.
+///
+/// [`evaluate`] values the nodes of a table in order, arguments before
+/// their applications, and an uninterpreted constant by a given valuation,
+/// giving a `Logic.SMT.Core.Model.model` of the table. [`satisfies`] tells
+/// whether every given formula is true in such a model.
+///
+/// [`complete`] completes a model by definitions: each defined constant
+/// takes the value of its right side, which is evaluated, through the
+/// definitions of the constants it contains, from the values that the model
+/// gives the other uninterpreted constants, and every node above a defined
+/// constant is valued afresh from its arguments. An application of an
+/// uninterpreted function among these takes the value of an application of
+/// the same function, valued by the model and above no defined constant,
+/// whose arguments have the same values. Preprocessing that solves the
+/// asserted definitions of a problem takes their constants out of the
+/// search (`Logic.SMT.Preprocess.Solve`), and so completes its models.
+///
+/// The equations of the values of a sort are decided exactly where the
+/// sort is [exact][`exact_sort`]: it holds no datatype, whose fields may
+/// hold arrays, and no array indexed by an array sort. Arrays indexed by
+/// truth values or words are compared at every index when their updates
+/// cover the sort, and the other index sorts have infinitely many values,
+/// so that arrays agreeing at every updated index are the same exactly
+/// when their defaults are. [`evaluates_exactly`] tells whether every node
+/// of a table is evaluable and of an exact sort, so that `satisfies` decides
+/// the truth of its formulas in a model whose values have their nodes'
+/// sorts.
+theory Logic.SMT.Core.Evaluation where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.Equality
+import Arithmetic.Rational.Order
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+import Data.Tree.Basic as Tree
+import Data.Vector.Basic as Vector
+import Data.Word.Bitvector.Basic as Bitvector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.BitVector.Theory.Operator as Bv
+import Logic.SMT.BitVector.Theory.Semantics as Reference
+import Logic.SMT.Core.Model as Model
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+open import Order.Linear
+
+/// Arguments of one kind.
+section Arguments
+
+/// The truth value of a value, when it is one.
+fun logical_argument : value → maybe bool where
+  logical_argument (Logical b) = Just b |
+  logical_argument _ = Nothing
+
+/// The number of a value, when it is one.
+fun number_argument : value → maybe ℚ where
+  number_argument (Number q) = Just q |
+  number_argument _ = Nothing
+
+/// The bitvector of a value, when it is a word.
+fun word_argument : value → maybe Bitvector.bitvector where
+  word_argument (Word w x) = Just (Bitvector.bitvector w x) |
+  word_argument _ = Nothing
+
+/// Applications.
+section Applications
+
+/// The value of the bit-vector operator `f` applied to the values `vs`,
+/// when they are words it takes: the word of its reference value, or for a
+/// comparison the truth of its one-bit result.
+def bits_value : Bv.operator → list value → maybe value where
+  bits_value f vs =
+    (case traverse word_argument vs of
+       Nothing ⇒ Nothing
+     | Just bs ⇒
+         (case Reference.apply f bs of
+            Nothing ⇒ Nothing
+          | Just b ⇒
+              Just
+                (if Bv.comparison f then Logical (Bitvector.value b == 1)
+                 else Word (Bitvector.size b) (Bitvector.value b))))
+
+/// The truth value of the comparison `test` of two numbers among the
+/// values `vs`, when they are two numbers.
+def compare_numbers : (ℚ → ℚ → bool) → list value → maybe value where
+  compare_numbers test vs =
+    (case traverse number_argument vs of
+       Just [p; q] ⇒ Just (Logical (test p q))
+     | _ ⇒ Nothing)
+
+/// The number that `combine` gives from the numbers among the values `vs`,
+/// when they are all numbers.
+def combine_numbers : (list ℚ → maybe ℚ) → list value → maybe value where
+  combine_numbers combine vs =
+    (case traverse number_argument vs of
+       Nothing ⇒ Nothing
+     | Just qs ⇒ (case combine qs of Nothing ⇒ Nothing | Just q ⇒ Just (Number q)))
+
+/// The difference of the first of the numbers `qs` and the second, when
+/// there are two.
+def difference : list ℚ → maybe ℚ where
+  difference qs = (case qs of [p; q] ⇒ Just (p - q) | _ ⇒ Nothing)
+
+/// The negation of the one number of `qs`, when it holds exactly one.
+def negation : list ℚ → maybe ℚ where
+  negation qs = (case qs of [q] ⇒ Just (-q) | _ ⇒ Nothing)
+
+/// The value of the operator `o` applied to the values `vs` of its
+/// arguments, when the core computes it and the arguments have the kinds
+/// of values the operator takes.
+def operator_value : operator → list value → maybe value where
+  operator_value o vs =
+    (case o of
+       Equal ⇒ (case vs of [x; y] ⇒ Just (Logical (same_value x y)) | _ ⇒ Nothing)
+     | Distinct ⇒ Just (Logical (Model.distinct_values (List.map Just vs)))
+     | IfThenElse ⇒
+         (case vs of
+            [Logical c; x; y] ⇒ Just (if c then x else y)
+          | _ ⇒ Nothing)
+     | Proxy ⇒ (case vs of [x] ⇒ Just x | _ ⇒ Nothing)
+     | Numeral q ⇒ (case vs of [] ⇒ Just (Number q) | _ ⇒ Nothing)
+     | Add ⇒ combine_numbers (λqs. Just (foldl (λp q. p + q) 0 qs)) vs
+     | Negate ⇒ combine_numbers negation vs
+     | Subtract ⇒ combine_numbers difference vs
+     | Multiply ⇒ combine_numbers (λqs. Just (foldl (λp q. p ⋅ q) 1 qs)) vs
+     | LessEqual ⇒ compare_numbers (λp q. p ≤? q) vs
+     | Less ⇒ compare_numbers (λp q. p <? q) vs
+     | GreaterEqual ⇒ compare_numbers (λp q. q ≤? p) vs
+     | Greater ⇒ compare_numbers (λp q. q <? p) vs
+     | ToReal ⇒ (case vs of [Number q] ⇒ Just (Number q) | _ ⇒ Nothing)
+     | Select ⇒ (case vs of [a; i] ⇒ read_by same_value a i | _ ⇒ Nothing)
+     | Store ⇒
+         (case vs of
+            [a; i; e] ⇒ (case base_element a of Nothing ⇒ Nothing | Just _ ⇒ Just (Update a i e))
+          | _ ⇒ Nothing)
+     | ConstantArray _ ⇒ (case vs of [e] ⇒ Just (Uniform e) | _ ⇒ Nothing)
+     | Constructor c ⇒ Just (Construction c vs)
+     | Tester c ⇒ (case vs of [Construction d _] ⇒ Just (Logical (c == d)) | _ ⇒ Nothing)
+     | Bits f ⇒ bits_value f vs
+     | _ ⇒
+         (case traverse logical_argument vs of
+            Nothing ⇒ Nothing
+          | Just bs ⇒ (case Model.meaning o bs of Nothing ⇒ Nothing | Just b ⇒ Just (Logical b))))
+
+/// Whether the core computes the values of the applications of the
+/// operator `o` ([`operator_value`]); an uninterpreted constant is valued
+/// by the valuation given to [`evaluate`].
+fun evaluable : operator → bool where
+  evaluable Truth = True |
+  evaluable Falsity = True |
+  evaluable Not = True |
+  evaluable And = True |
+  evaluable Or = True |
+  evaluable Xor = True |
+  evaluable Implies = True |
+  evaluable Iff = True |
+  evaluable IfThenElse = True |
+  evaluable Equal = True |
+  evaluable Distinct = True |
+  evaluable Proxy = True |
+  evaluable (Constant _) = True |
+  evaluable (Numeral _) = True |
+  evaluable Add = True |
+  evaluable Negate = True |
+  evaluable Subtract = True |
+  evaluable Multiply = True |
+  evaluable LessEqual = True |
+  evaluable Less = True |
+  evaluable GreaterEqual = True |
+  evaluable Greater = True |
+  evaluable ToReal = True |
+  evaluable Select = True |
+  evaluable Store = True |
+  evaluable (ConstantArray _) = True |
+  evaluable (Constructor _) = True |
+  evaluable (Tester _) = True |
+  evaluable (Bits _) = True |
+  evaluable _ = False
+
+/// Tables.
+section Tables
+
+/// The value of the node `k` of the table `t`, given the values `vs` of the
+/// nodes before it: that of the valuation `assigned` for an uninterpreted
+/// constant, and otherwise its operator's value on its arguments' values.
+def node_value : table → (ℕ → maybe value) → Vector.vector (maybe value) → ℕ → maybe value where
+  node_value t assigned vs k =
+    (case (operator_of t k, arguments_of t k) of
+       (Constant _, []) ⇒ assigned k
+     | (o, xs) ⇒
+         (case traverse (Model.found vs) xs of Nothing ⇒ Nothing | Just ws ⇒ operator_value o ws))
+
+/// The values of the nodes of the table `t` from `k`, `remaining` of them,
+/// after the values `vs` of the nodes before.
+fun node_values_from :
+    table → (ℕ → maybe value) → Vector.vector (maybe value) → ℕ → ℕ →
+    Vector.vector (maybe value) where
+  node_values_from _ _ vs _ Zero = vs |
+  node_values_from t assigned vs k (Suc remaining) =
+    node_values_from t assigned (Vector.push vs (node_value t assigned vs k)) (Suc k) remaining
+
+/// The model of the table `t` that values its uninterpreted constants by
+/// `assigned` and every other node by its operator ([`node_value`]).
+def evaluate : table → (ℕ → maybe value) → Model.model where
+  evaluate t assigned = Model.Model (node_values_from t assigned Vector.empty Zero (size t))
+
+/// Whether every node of `rs` is true in the model `m`.
+def satisfies : Model.model → list ℕ → bool where
+  satisfies m rs = allb (λr. case Model.value_at m r of Just (Logical True) ⇒ True | _ ⇒ False) rs
+
+/// Definitions.
+section Definitions
+
+/// Whether each node of the table `t` lies above a defined constant, the
+/// right side of each defined constant given by `sides`: a defined constant
+/// does, and so does an application of an argument that does. The nodes
+/// are visited in order, arguments before their applications.
+def above_definitions : table → Array.array (maybe ℕ) → Array.array bool where
+  above_definitions t sides =
+    foldl
+      (λa k.
+         Array.set a k
+           ((case default Nothing (Array.get sides k) of Just _ ⇒ True | Nothing ⇒ False) ||
+              anyb (λx. default False (Array.get a x)) (arguments_of t k)))
+      (Array.make (size t) False) [0 ..< size t]
+
+/// The applications of each uninterpreted function, by its number, among
+/// the nodes of the table `t` that have values among `vs` and lie above no
+/// defined constant (`above`): the applications whose values the model
+/// gives, which no definition changes.
+def valued_applications :
+    table → Vector.vector (maybe value) → Array.array bool → Array.array (list ℕ) where
+  valued_applications t vs above =
+    (let functions =
+       foldl (λc k. case operator_of t k of Function f ⇒ maximum c (Suc f) | _ ⇒ c) Zero
+         [0 ..< size t] in
+     foldl
+       (λa k.
+          case (operator_of t k, default False (Array.get above k), Model.found vs k) of
+            (Function f, False, Just _) ⇒ Array.set a f (k # default [] (Array.get a f))
+          | _ ⇒ a)
+       (Array.make functions []) [0 ..< size t])
+
+/// The value among `vs` of the first node among `js` of the table `t` whose
+/// arguments have the values `ws`, place by place, when one has a value.
+fun congruent_value : table → Vector.vector (maybe value) → list value → list ℕ → maybe value where
+  congruent_value _ _ _ [] = Nothing |
+  congruent_value t vs ws (j # js) =
+    (case (Model.found vs j, traverse (Model.found vs) (arguments_of t j)) of
+       (Just v, Just us) ⇒
+         (if pairwise_by same_value ws us then Just v else congruent_value t vs ws js)
+     | _ ⇒ congruent_value t vs ws js)
+
+/// The value of the node `k` of the table `t` afresh, given the values `vs`
+/// of the nodes it needs: its operator's value on its arguments' values
+/// ([`node_value`]); for an application of an uninterpreted function, the
+/// value of an application of the same function among `applications` whose
+/// arguments have the same values ([`congruent_value`]); and otherwise its
+/// value in `vs`.
+def revalued :
+    table → (ℕ → maybe value) → Array.array (list ℕ) → Vector.vector (maybe value) → ℕ →
+    maybe value where
+  revalued t assigned applications vs k =
+    (case node_value t assigned vs k of
+       Just w ⇒ Just w
+     | Nothing ⇒
+         (case (operator_of t k, traverse (Model.found vs) (arguments_of t k)) of
+            (Function f, Just ws) ⇒
+              or_else (congruent_value t vs ws (default [] (Array.get applications f)))
+                (Model.found vs k)
+          | _ ⇒ Model.found vs k))
+
+/// The values `vs` of the nodes of the table `t` once the nodes on the
+/// stack are valued, each after the nodes that its value needs: the right
+/// side of a defined constant, given by `sides`, and the arguments of any
+/// other node. An item `(k, False)` enters the node `k` and `(k, True)`
+/// leaves it and values it: a defined constant as its right side, and any
+/// other node afresh ([`revalued`]), an uninterpreted constant by the
+/// valuation `assigned` and an application of a function by an application
+/// among `applications`. `entered` marks the nodes entered, and at most
+/// `fuel` items are taken.
+fun define_from :
+    table → (ℕ → maybe value) → Array.array (maybe ℕ) → Array.array (list ℕ) → list (ℕ × bool) →
+    Array.array bool → Vector.vector (maybe value) → ℕ → Vector.vector (maybe value) where
+  define_from _ _ _ _ _ _ vs Zero = vs |
+  define_from _ _ _ _ [] _ vs (Suc _) = vs |
+  define_from t assigned sides applications ((k, True) # stack) entered vs (Suc fuel) =
+    (let v =
+       (case default Nothing (Array.get sides k) of
+          Just r ⇒ Model.found vs r
+        | Nothing ⇒ revalued t assigned applications vs k) in
+     define_from t assigned sides applications stack entered (Vector.set vs k v) fuel) |
+  define_from t assigned sides applications ((k, False) # stack) entered vs (Suc fuel) =
+    (if default False (Array.get entered k) then
+       define_from t assigned sides applications stack entered vs fuel
+     else
+       (let sources =
+          (case default Nothing (Array.get sides k) of Just r ⇒ [r] | Nothing ⇒ arguments_of t k) in
+        let items = List.map (λa. (a, False)) sources ++ (k, True) # stack in
+        define_from t assigned sides applications items (Array.set entered k True) vs fuel))
+
+/// The values `vs` with each node of the table `t` above a defined constant
+/// (`above`) but the defined constants, whose right sides `sides` gives,
+/// valued afresh ([`revalued`]) in order, arguments before their
+/// applications.
+def revalue :
+    table → (ℕ → maybe value) → Array.array (maybe ℕ) → Array.array bool → Array.array (list ℕ) →
+    Vector.vector (maybe value) → Vector.vector (maybe value) where
+  revalue t assigned sides above applications vs =
+    foldl
+      (λws k.
+         case (default False (Array.get above k), default Nothing (Array.get sides k)) of
+           (True, Nothing) ⇒ Vector.set ws k (revalued t assigned applications ws k)
+         | _ ⇒ ws)
+      vs [0 ..< size t]
+
+/// The model `m` of the table `t` completed by the definitions `defined`,
+/// pairs $(x, r)$ of an uninterpreted constant $x$ and its right side $r$,
+/// with at most one definition of each constant, the first given: each
+/// defined constant takes the value of its right side, evaluated through
+/// the definitions of the constants it contains, every node below a right
+/// side is evaluated afresh ([`define_from`]), and then so is every node
+/// above a defined constant, in order ([`revalue`]). An application of an
+/// uninterpreted function valued afresh takes the value that `m` gives an
+/// application of the same function above no defined constant whose
+/// arguments have the same values ([`valued_applications`]), and keeps its
+/// value in `m` where there is none. The other uninterpreted constants keep
+/// their values in `m`, and so does every node that is neither below a
+/// right side nor above a defined constant. The definitions must be
+/// acyclic, no right side reaching its own constant through the
+/// definitions; where they are not, a node met again while it is being
+/// valued keeps its value in `m`. A node of evaluable operators
+/// ([`evaluable`]) takes the value that its operators give it, and a node of
+/// another operator, but an application of a function, keeps its value in
+/// `m`.
+def complete : table → list (ℕ × ℕ) → Model.model → Model.model where
+  complete t defined m =
+    (case defined of
+       [] ⇒ m
+     | _ # _ ⇒
+         (let n = size t in
+          let sides =
+            foldl (λa (x, r). Array.set a x (Just r)) (Array.make n Nothing) (reverse defined) in
+          let above = above_definitions t sides in
+          let applications = valued_applications t (Model.node_values m) above in
+          let fuel =
+            foldl (λc k. c + length (arguments_of t k) + 2) (length defined + 1) [0 ..< n] in
+          let stack = List.map (λ(x, _). (x, False)) defined in
+          let entered = Array.make n False in
+          let assigned = Model.value_at m in
+          let vs =
+            define_from t assigned sides applications stack entered (Model.node_values m) fuel in
+          Model.Model (revalue t assigned sides above applications vs)))
+
+/// Exactness.
+section Exactness
+
+/// Whether the equations of the values of the sort `s` are decided exactly
+/// by `Logic.SMT.Terms.Value.same_value`: every sort but a datatype, whose
+/// fields may hold arrays, and an array sort holding one or indexed by an
+/// array sort, whose number of values the values do not tell.
+fun exact_sort : sort → bool where
+  exact_sort (Datatype _) = False |
+  exact_sort (ArraySort (ArraySort _ _) _) = False |
+  exact_sort (ArraySort index element) = exact_sort index && exact_sort element |
+  exact_sort _ = True
+
+/// Whether every node of the table `t` has an evaluable operator
+/// ([`evaluable`]) and an exact sort ([`exact_sort`]).
+def evaluates_exactly : table → bool where
+  evaluates_exactly t =
+    allb (λk. evaluable (operator_of t k) && exact_sort (sort_of t k)) [0 ..< size t]
+
+/// Examples.
+section Examples
+
+/// Constants $x$ and $y$ of an uninterpreted sort at positions 2 and 3, and
+/// the applications $f(x)$ and $f(y)$ at 4 and 5, after truth and falsity.
+/// The indices are left empty, as completion reads only the nodes.
+def congruence_table : table where
+  congruence_table =
+    (let s = Uninterpreted 0 in
+     Table
+       (Vector.of_list
+          [Node Truth [] Boolean; Node Falsity [] Boolean; Node (Constant 0) [] s;
+           Node (Constant 1) [] s; Node (Function 0) [2] s; Node (Function 0) [3] s])
+       HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty 2)
+
+/// A model that values $y$ and $f(y)$ alone, completed by the definition of
+/// $x$ as $y$, gives $f(x)$ the value of $f(y)$.
+example complete_congruent_application:
+  shows Model.value_at
+      (complete congruence_table [(2, 3)]
+         (Model.Model
+            (Vector.of_list
+               [Just (Logical True); Just (Logical False); Nothing; Just (Element 0); Nothing;
+                Just (Element 1)])))
+      4 = Just (Element 1)
+by compute

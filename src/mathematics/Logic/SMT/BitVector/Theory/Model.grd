@@ -1,0 +1,153 @@
+/// Models of the `QF_BV` theory solver: the bitvector of every registered
+/// term under the reported values, for the model the engine reports and
+/// for model-based theory combination.
+///
+/// [`node_values`] computes the value of every node in one pass in
+/// registration order, where arguments precede their applications. A
+/// blasted opaque node takes the value of its block's reported wires
+/// ([`block_value`]), which are observed, and an opaque node that is not
+/// blasted takes zero, since nothing in the theory constrains it. An
+/// application takes its operator's value on its arguments' values by
+/// [`apply`], and an equation the truth of the equation of its arguments'
+/// values. So an abstracted application takes its operator's value, which
+/// its abstract block's reported value need not be. The values are checked
+/// against the atoms of the theory: a node is [determined][`determined`]
+/// when the reported values give its value, and [agrees][`agrees`] with the
+/// reported truth of its atom, if it has one, when that truth is its
+/// value. The final check of [`theory@Logic.SMT.BitVector.Theory.Refine`]
+/// accepts an assignment whose values every node is determined by and
+/// agrees with, which are then a model of the theory's atoms.
+/// [`coincident`] pairs the shared terms of equal widths and
+/// values through a hash map from the [key][`word_key`] of each value to
+/// the first term with it.
+theory Logic.SMT.BitVector.Theory.Model where
+
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+import Data.Hash.Map as Hash
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+open import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Data.Word.Bitvector.Basic
+open import Data.Word.Bitvector.Blocks
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.BitVector.Theory.Blast.Telescope
+open import Logic.SMT.BitVector.Theory.Semantics
+open import Logic.SMT.BitVector.Theory.State
+
+/// The values of the nodes.
+section Values
+
+/// The natural spelt by the reported values of a block of wires, least
+/// significant first, or `Nothing` when a wire has no reported value.
+fun block_value : Vector.vector ℕ → list ℕ → maybe ℕ where
+  block_value reported [] = Just 0 |
+  block_value reported (w # rest) =
+    (let code = read reported w in
+     if code == 0 then Nothing
+     else Maybe.map (λhigh. (code - 1) + 2 ⋅ high) (block_value reported rest))
+
+/// The value of a node from the values of the nodes before it; a node
+/// whose value cannot be formed, such as an ill-formed application, takes
+/// zero.
+def node_value : state → Vector.vector bitvector → ℕ → bitvector where
+  node_value s computed n =
+    (let width = read (widths s) n in
+     let zero = bitvector width 0 in
+     let argument_values = traverse (Vector.get computed) (argument_nodes s n) in
+     case Vector.get (shapes s) n of
+       Just Opaque ⇒
+         Maybe.default zero (Maybe.map (bitvector width) (block_value (values s) (block_of s n)))
+     | Just (Application f) ⇒ Maybe.default zero (Maybe.bind argument_values (apply f))
+     | Just Equality ⇒
+         (case argument_values of
+            Just [b; c] ⇒ of_bool (value b == value c)
+          | other ⇒ zero)
+     | Nothing ⇒ zero)
+
+/// Extend the values of the first nodes by the values of the next `k`.
+fun extend_values : state → ℕ → Vector.vector bitvector → Vector.vector bitvector where
+  extend_values s Zero computed = computed |
+  extend_values s (Suc k) computed =
+    (let x = node_value s computed (Vector.size computed) in
+     extend_values s k (Vector.push computed x))
+
+/// The value of every node, by node.
+def node_values : state → Vector.vector bitvector where
+  node_values s = extend_values s (Vector.size (terms s)) Vector.empty
+
+/// The value of a registered term among the values of the nodes;
+/// `Nothing` for a term that is not registered.
+def term_word : state → Vector.vector bitvector → ℕ → maybe bitvector where
+  term_word s computed t =
+    (let code = read (node_of_term s) t in
+     if code == 0 then Nothing else Vector.get computed (code - 1))
+
+/// The width and value of a registered term among the values of the
+/// nodes; `Nothing` for a term that is not registered.
+def term_value : state → Vector.vector bitvector → ℕ → maybe (ℕ × ℕ) where
+  term_value s computed t = Maybe.map (λb. (size b, value b)) (term_word s computed t)
+
+/// Checking the values against the atoms.
+section Checking
+
+/// Whether the reported values determine the value of a node: a blasted
+/// opaque node needs a reported value on every wire of its block, and the
+/// value of any other node follows from its arguments' or is zero. An
+/// opaque node that is not blasted lies in the cone of no blasted node.
+def determined : state → ℕ → bool where
+  determined s n =
+    (case Vector.get (shapes s) n of
+       Just Opaque ⇒
+         notb (blasted_node s n) ||
+           (case block_value (values s) (block_of s n) of
+              Just x ⇒ True
+            | Nothing ⇒ False)
+     | other ⇒ True)
+
+/// Whether a node agrees with the reported truth of its atom, given the
+/// values of the nodes: a node without an atom agrees, and the node of an
+/// atom agrees when it is blasted and the atom's reported truth is whether
+/// the node's one-bit value is one. An atom without a reported truth
+/// disagrees.
+def agrees : state → Vector.vector bitvector → ℕ → bool where
+  agrees s computed n =
+    (let code = read (atoms s) n in
+     code == 0 ||
+       (let truth = read (values s) (code - 1) in
+        let one = Maybe.default False (Maybe.map (λb. value b == 1) (Vector.get computed n)) in
+        blasted_node s n && (if truth == 2 then one else truth == 1 && notb one)))
+
+/// Model-based theory combination.
+section Combination
+
+/// A natural that determines the width and value of a bitvector: its
+/// value with a one bit above its top bit, since the value lies below two
+/// to the width.
+def word_key : bitvector → ℕ where
+  word_key b = 2 ^ size b + value b
+
+/// Pair each term of a list with the first term before it of the same
+/// width and value, given the first term of each key seen so far; terms
+/// that are not registered are skipped.
+fun pair_coincident : state → Vector.vector bitvector → Hash.hash_map ℕ ℕ → list ℕ →
+    list (ℕ × ℕ) → list (ℕ × ℕ) where
+  pair_coincident s computed firsts [] pairs = pairs |
+  pair_coincident s computed firsts (t # rest) pairs =
+    (case term_word s computed t of
+       Nothing ⇒ pair_coincident s computed firsts rest pairs
+     | Just b ⇒
+         (let (e, seen) = Hash.find_or_insert firsts (word_key b) t in
+          let first = Maybe.default t (Hash.value_at seen e) in
+          pair_coincident s computed seen rest (if first == t then pairs else (first, t) # pairs)))
+
+/// The pairs of the given shared terms with equal widths and values, each
+/// term paired with the first of its value, so that the pairs connect the
+/// terms of each value.
+def coincident : state → list ℕ → list (ℕ × ℕ) where
+  coincident s shared = pair_coincident s (node_values s) Hash.empty shared []

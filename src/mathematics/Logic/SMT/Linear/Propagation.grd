@@ -1,0 +1,152 @@
+/// Unate propagation for linear arithmetic: the atoms that a newly asserted
+/// bound decides, and the reasons for their literals.
+///
+/// The atoms of a simplex variable $v$ compare it with constants. When a
+/// literal $l$ asserts a tighter upper bound $u$ on $v$, every atom whose
+/// bound $k$, or $k - \delta$ for a strict atom, lies at or above $u$ holds,
+/// so its positive literal is implied. When $l$ asserts a tighter lower bound
+/// $w$, every atom whose complement's bound $k + \delta$, or $k$ for a strict
+/// atom, lies at or below $w$ fails, so its negative literal is implied.
+/// The atoms that the previous bound decided were implied when that bound
+/// was asserted, so [`implied_after`] implies only the atoms that the new
+/// bound decides and the previous one, read by [`previous_bound`] before
+/// the assertion, did not, skipping the atom of $l$. [`assert_propagate`]
+/// asserts a literal and propagates its bound.
+///
+/// Each implied literal $p$ records $l$ as its reason. Its explanation,
+/// [`implication_reasons`], is the conflict between the bound of $l$ and
+/// the bound of the complement of $p$, with weight one on each, as in
+/// [`bound_reasons`]; its clause is $p \lor \lnot l$. The reasons are
+/// indexed by literal, so a literal's reason never stands for its
+/// complement: a bound may imply the complement of a literal implied
+/// earlier, before that literal's own bound is asserted, and conflict
+/// analysis then explains both. A reason is overwritten when its literal
+/// is implied again, so it is read only while its literal is on the
+/// trail.
+theory Logic.SMT.Linear.Propagation where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Rational.Basic
+open import Data.Array.Basic as Array
+open import Data.Array.Growth
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+open import Logic.SMT.Linear.Atoms
+open import Logic.SMT.Linear.Basic
+open import Logic.SMT.Linear.Bounds
+open import Logic.SMT.Linear.Explanation
+open import Logic.SMT.Linear.Simplex
+
+/// Implied literals and their reasons.
+section Implications
+
+/// The literals implied by asserted bounds, with their reasons.
+structure implications = Implications
+  /// The code of the literal whose bound implied each literal: zero for
+  /// none and `l + 1` for literal `l`. A literal's entry never stands for
+  /// its complement.
+  implied_by : array ℕ,
+  /// The implied literals not yet reported, oldest first.
+  pending : Vector.vector ℕ
+
+/// No implied literals.
+def empty_implications : implications where
+  empty_implications = Implications empty Vector.empty
+
+/// The implied literals not yet reported, oldest first, and the
+/// implications without them.
+def drain : implications → implications × list ℕ where
+  drain n =
+    (let reported = Vector.to_list (pending n) in
+     (with_pending (Vector.clear (pending n)) n, reported))
+
+/// The weighted reasons of the implied literal `p`: the bound of its reason
+/// $l$ conflicts with the bound of the complement of `p`, so the clause of
+/// the reasons is $p \lor \lnot l$. A literal without a reason has none.
+def implication_reasons : implications → ℕ → weights where
+  implication_reasons n p =
+    (case default 0 (get (implied_by n) p) of
+       Zero ⇒ []
+     | Suc l ⇒ bound_reasons (Literal.complement p) l)
+
+/// The atoms that a bound decides.
+section Unate implications
+
+/// Whether the bound $s + d\delta$ of a variable on the side `side` entails
+/// the bound $k + e\delta$ on the same side: an upper bound lies at or
+/// below it, and a lower bound at or above it.
+fun entails : bound_side → ℚ → ℚ → ℚ → ℚ → bool where
+  entails Lower s d k e = at_most k e s d |
+  entails Upper s d k e = at_most s d k e
+
+/// For each atom of a variable-linked list from the code `code` on, imply
+/// the literal whose bound the new bound $s + d\delta$ of literal `l` on the
+/// side `side` entails; skip the atom of `l`, and the atoms whose bound the previous bound
+/// $r + e\delta$, present when `bounded` holds, entailed already. The loop
+/// runs on the fields of the implications.
+fun imply_atoms :
+    atoms → ℕ → bound_side → ℚ → ℚ → bool → ℚ → ℚ → ℕ → ℕ → array ℕ → Vector.vector ℕ →
+      implications where
+  imply_atoms _ _ _ _ _ _ _ _ Zero _ reasons queue = Implications reasons queue |
+  imply_atoms _ _ _ _ _ _ _ _ (Suc _) Zero reasons queue = Implications reasons queue |
+  imply_atoms m l side s d bounded r e (Suc fuel) (Suc a) reasons queue =
+    (let next = atom_successor m a in
+     let k = constant_at m a in
+     let part = bound_part side (strict_at m a) in
+     let newly = entails side s d k part && notb (bounded && entails side r e k part) in
+     if newly && notb (a == Literal.variable l) then
+       (let p = side_literal side a in
+        imply_atoms m l side s d bounded r e fuel next (set (cover reasons p 0) p (Suc l))
+          (Vector.push queue p))
+     else imply_atoms m l side s d bounded r e fuel next reasons queue)
+
+/// The bound on the side of literal `l` that asserting it may replace, read
+/// before the assertion: its reason code, zero for none, and its standard
+/// and infinitesimal parts.
+def previous_bound : bounds → atoms → ℕ → ℕ × ℚ × ℚ where
+  previous_bound b m l =
+    (case variable_code m (Literal.variable l) of
+       Zero ⇒ (0, 0, 0)
+     | Suc v ⇒
+         (let side = literal_side l in
+          let (s, d) = bound_parts b side v in
+          (bound_code b side v, s, d)))
+
+/// Imply the literals of the other atoms of the variable of literal `l`
+/// that its bound newly decides, once `l` has been asserted without a
+/// conflict, giving the bounds `b`. The bound that the assertion may have
+/// replaced is `previous`, as [`previous_bound`] read it; a bound no tighter
+/// than that one was not recorded and implies nothing.
+def implied_after : bounds → atoms → implications → ℕ → ℕ × ℚ × ℚ → implications where
+  implied_after b m n l previous =
+    (let a = Literal.variable l in
+     case variable_code m a of
+       Zero ⇒ n
+     | Suc v ⇒
+         (let side = literal_side l in
+          if bound_code b side v == Suc l then
+            (let (old, r, e) = previous in
+             let k = constant_at m a in
+             let d = bound_part side (strict_at m a) in
+             let bounded = (case old of Zero ⇒ False | Suc i ⇒ True) in
+             imply_atoms m l side k d bounded r e (Array.length (atom_variable m))
+               (atoms_start m v) (implied_by n) (pending n))
+          else n))
+
+/// Assert literal `l` on the simplex state, and imply the literals of the
+/// other atoms of its variable that its bound newly decides. Return the
+/// state, the implications and the conflict code of [`assert_literal`]. A
+/// conflict implies nothing.
+def assert_propagate : simplex → atoms → implications → ℕ → simplex × implications × ℕ where
+  assert_propagate s m n l =
+    (let previous = previous_bound (limits s) m l in
+     let (t, conflict) = assert_literal s m l in
+     case conflict of
+       Suc j ⇒ (t, n, conflict)
+     | Zero ⇒ (let implied = implied_after (limits t) m n l previous in (t, implied, 0)))

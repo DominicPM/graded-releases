@@ -1,0 +1,341 @@
+/// The values of string terms in a model, built from normal forms after
+/// cvc5: the lengths come from the model of the integers, and the words
+/// from the normal forms of the classes.
+///
+/// The core values the classes of strings after those of the integers
+/// (`Logic.SMT.Core.Model`), so the length of every string class is known
+/// when its word is chosen. A class is valued ([`string_value`]):
+///
+/// - by the characters of its literal, when it holds one;
+/// - by the concatenation of the words of the components of its first
+///   normal node (`Logic.SMT.Strings.Theory.Solver.Compare`), when it holds
+///   one: a literal gives its characters, and an atom the word of its class,
+///   which waits until that class is valued;
+/// - otherwise, as an atomic class ([`atomic_word`]): by the letter of the
+///   code $n$ of an application $\mathrm{str.from\_code}(n)$ that it holds,
+///   when it has one letter ([`class_code`]); and else by the word of its
+///   length that numbers its rank among the atomic classes ([`atom_rank`],
+///   [`atom_word`]): the digits of its rank, least significant first and
+///   padded with zeros, in the base of the number of
+///   [free letters][`free_letters`], the letters of the third plane of
+///   Unicode, whose codes start at $2^{17}$, that no literal uses, each digit
+///   written as the free letter it numbers.
+///
+/// When the final check accepts an assignment, every class with a base has
+/// a normal node or a literal, and the normal nodes of a class agree. The
+/// check then numbers the atomic classes in the order of their roots and
+/// finds the free letters, in passes over the table ([`number_atoms`]), and
+/// the model reads them. With $b$ free letters, different atomic classes of
+/// length $n$ get different words while there are at most $b^n$ atomic
+/// classes, so at every length while there are at most $b$; $b$ is $2^{16}$
+/// unless literals use letters of the third plane. Those words differ from
+/// every literal, whose letters are not free. Once the problem mentions
+/// codes, every atomic class holds a code term when the check accepts
+/// (`Logic.SMT.Strings.Theory.Solver.Code`), so every atomic class of one
+/// letter takes the letter of its code, and the codes of different classes
+/// of one letter differ, as do those of the literals of one letter.
+///
+/// The check accepts only when these words satisfy every registered
+/// concatenation ([`words_hold`]): the word of its class, with each atom
+/// standing for the word of its class, is the words of its arguments'
+/// classes in order. A class whose normal nodes were never compared, or
+/// whose concatenations flatten to no normal node, fails this, and the check
+/// then admits that it cannot conclude rather than report a model.
+///
+/// Before the integers are valued, the check can already tell that the model
+/// will give a string node a word outside a language ([`model_rejects`]). The
+/// model's word for a node is the words of the components of its form in order
+/// ([`string_value`], [`class_form`]): its letters, and for each atom the word
+/// of its class, an atomic class. While the problem mentions no codes, the
+/// model spells every atomic class with letters from `atom_base` on
+/// ([`atomic_word`], [`atom_word`]), at a length the check does not yet know.
+/// So the model's word lies among the words of the form in which each atom
+/// stands for any word of those letters, the empty word included, and when none
+/// of these lies in the language, neither does the model's word. The test
+/// settles the words $\Sigma^* w \Sigma^*$ in which a nonempty word `w` occurs
+/// whose letters lie below `atom_base` ([`contained_word`]) when `w` is no
+/// infix of the letters of the form with every atom deleted ([`form_letters`]):
+/// an occurrence of `w` touches no letter of an atom, so it would lie among
+/// consecutive letters of the form with only empty atoms between them. Deleting
+/// the atoms admits more neighbours than the model can, so the test needs no
+/// lengths. It leaves every other language unsettled.
+theory Logic.SMT.Strings.Theory.Solver.Model where
+
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Floor
+import Computability.FormalLanguage.Regular.Expression.Extended.Basic as Regex
+import Computability.FormalLanguage.Regular.Expression.Extended.Classes as Classes
+open import Data.Boolean.Basic
+import Data.Hash.Basic
+import Data.Hash.Map as Hash
+import Data.Linked.Registry as Registry
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.List.Infix
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.EGraph.Basic
+import Logic.SMT.EGraph.Query as Query
+open import Logic.SMT.Strings.Theory.Nodes
+import Logic.SMT.Strings.Theory.Operations as Operations
+import Logic.SMT.Strings.Theory.Operator as Str
+open import Logic.SMT.Strings.Theory.Solver.Compare
+open import Logic.SMT.Strings.Theory.Solver.Flatten
+open import Logic.SMT.Strings.Theory.Solver.Propagate
+open import Logic.SMT.Strings.Theory.Solver.State
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+open import Numbers.Positional.Basic
+open import Order.Linear
+
+/// Words.
+section Words
+
+/// The first code of the letters of the words of atomic classes, $2^{17}$:
+/// the first letter of the third plane of Unicode.
+def atom_base : ℕ where
+  atom_base = 131072
+
+/// The letters from `atom_base` on of the literals among `remaining` nodes
+/// from the `k`-th, added to `taken`.
+fun taken_from : table → ℕ → ℕ → Classes.code_set → Classes.code_set where
+  taken_from _ _ Zero taken = taken |
+  taken_from terms k (Suc remaining) taken =
+    (let high = filter (λc. atom_base ≤? c) (literal_codes (operator_of terms k)) in
+     let taken = foldr (λc s. Classes.insert (Classes.Interval c c) s) taken high in
+     taken_from terms (Suc k) remaining taken)
+
+/// The free letters for the words of atomic classes: the codes from
+/// `atom_base` to the last code of the alphabet that no literal of the
+/// table uses.
+def free_letters : table → Classes.code_set where
+  free_letters terms =
+    (let taken = taken_from terms Zero (size terms) [] in
+     Classes.difference [Classes.Interval atom_base Operations.last_code] taken)
+
+/// The letter that the digit `d` numbers among the free letters `letters`,
+/// in increasing order, or the code `atom_base + d` beyond them.
+fun nth_letter : Classes.code_set → ℕ → ℕ where
+  nth_letter [] d = atom_base + d |
+  nth_letter (Classes.Interval lo hi # rest) d =
+    (if lo + d ≤? hi then lo + d else nth_letter rest (d - Suc (hi - lo)))
+
+/// The word of `n` letters that numbers the rank `r` of an atomic class with
+/// the free letters `letters`: the digits of `r` in the base of their
+/// number, least significant first and padded with zeros, each written as
+/// the free letter it numbers; with fewer than two free letters, the digits
+/// in base $2^{16}$ as the codes from `atom_base` on.
+def atom_word : Classes.code_set → ℕ → ℕ → list ℕ where
+  atom_word letters r n =
+    (let base = Classes.size letters in
+     let spelled =
+       (if base <? 2 then List.map (λd. d + atom_base) (digits 65536 r) ++ replicate n atom_base
+        else List.map (nth_letter letters) (digits base r) ++ replicate n (nth_letter letters 0)) in
+     take n spelled)
+
+/// The length of a string node in the model: the value of its length node,
+/// once that is valued.
+def model_length : (ℕ → maybe value) → table → ℕ → maybe ℕ where
+  model_length valued terms x =
+    (case length_of terms x of
+       Nothing ⇒ Nothing
+     | Just l ⇒
+         (case valued l of
+            Just (Number q) ⇒ Just (natural_part (floor_by_division q))
+          | _ ⇒ Nothing))
+
+/// The length of the class of a string node in the model: that of its
+/// first member, in ring order from the root, whose length node is valued.
+def class_length : egraph → (ℕ → maybe value) → table → ℕ → maybe ℕ where
+  class_length g valued terms x =
+    Query.fold_members
+      (λfound m.
+         case found of
+           Just _ ⇒ found
+         | Nothing ⇒ model_length valued terms m)
+      Nothing g x
+
+/// The word a component of a normal node stands for, when it is known: a
+/// nonempty literal its characters, and an atom the word of its class, once
+/// that is valued.
+def piece : (ℕ → maybe value) → table → ℕ → maybe (list ℕ) where
+  piece valued terms x =
+    (case literal_codes (operator_of terms x) of
+       c # w ⇒ Just (c # w)
+     | [] ⇒ (case valued x of Just (Characters w) ⇒ Just w | _ ⇒ Nothing))
+
+/// Ranks.
+section Ranks
+
+/// Add to `ranks` the ranks of the atomic classes of strings whose roots
+/// lie among `remaining` nodes from the `k`-th, numbering them in order
+/// from `count`.
+fun number_from :
+    string_state → egraph → table → ℕ → ℕ → ℕ → Hash.hash_map ℕ ℕ → Hash.hash_map ℕ ℕ where
+  number_from _ _ _ _ Zero _ ranks = ranks |
+  number_from state g terms k (Suc remaining) count ranks =
+    (if Query.find g k == k && sort_of terms k == String && atomic_class state g terms k then
+       number_from state g terms (Suc k) remaining (Suc count) (Hash.insert ranks k count)
+     else number_from state g terms (Suc k) remaining count ranks)
+
+/// Number the atomic classes of strings in the order of their roots, and
+/// keep their ranks and the free letters in the state.
+def number_atoms : string_state → egraph → table → string_state where
+  number_atoms state g terms =
+    (let ranks = number_from state g terms Zero (size terms) Zero Hash.empty in
+     with_atom_letters (free_letters terms) (with_ranks ranks state))
+
+/// The rank of the atomic class with root `r`, as the final check numbered
+/// it.
+def atom_rank : string_state → ℕ → ℕ where
+  atom_rank state r = default Zero (Hash.lookup (ranks state) r)
+
+/// The code of an integer node in the model: its value, once that is
+/// valued, as a natural number.
+def model_code : (ℕ → maybe value) → ℕ → maybe ℕ where
+  model_code valued n =
+    (case valued n of
+       Just (Number q) ⇒ Just (natural_part (floor_by_division q))
+     | _ ⇒ Nothing)
+
+/// The code of the first application $\mathrm{str.from\_code}(n)$ in the
+/// class of a string node, in ring order from the root: the value of `n`.
+def class_code : egraph → (ℕ → maybe value) → table → ℕ → maybe ℕ where
+  class_code g valued terms x =
+    Query.fold_members
+      (λfound m.
+         case found of
+           Just _ ⇒ found
+         | Nothing ⇒
+             (case (operator_of terms m, arguments_of terms m) of
+                (Text Str.FromCode, [n]) ⇒ model_code valued n
+              | _ ⇒ Nothing))
+      Nothing g x
+
+/// The word of the atomic class with root `r` and length `n` in the model:
+/// the letter of its code when it has one letter and a code, and otherwise
+/// the word of its rank.
+def atomic_word : string_state → egraph → (ℕ → maybe value) → table → ℕ → ℕ → list ℕ where
+  atomic_word state g valued terms r n =
+    (let ranked = atom_word (atom_letters state) (atom_rank state r) n in
+     if n == Suc Zero then (case class_code g valued terms r of Just c ⇒ [c] | Nothing ⇒ ranked)
+     else ranked)
+
+/// Values.
+section Values
+
+/// The value of the class of the string node `t`, given the values of the
+/// classes valued before it: the characters of its literal, the word of its
+/// first normal node, or its [atomic word][`atomic_word`].
+/// `Nothing` for a node that is not a string, or while a class it depends
+/// on waits to be valued.
+def string_value : string_state → egraph → table → (ℕ → maybe value) → ℕ → maybe value where
+  string_value state g terms valued t =
+    (if notb (sort_of terms t == String) then Nothing
+     else
+       (case class_first state g Literals t of
+          Just l ⇒ Just (Characters (literal_codes (operator_of terms l)))
+        | Nothing ⇒
+            (case filter (normal state g terms) (class_listed state g Concatenations t) of
+               p # _ ⇒
+                 Maybe.map (Characters ∘ concat)
+                   (traverse (piece valued terms) (components terms p))
+             | [] ⇒
+                 (case class_length g valued terms t of
+                    Just n ⇒ Just (Characters (atomic_word state g valued terms (Query.find g t) n))
+                  | Nothing ⇒ Nothing))))
+
+/// Checking the words against the concatenations.
+section Checks
+
+/// The word that the model gives the class of the string node `t`
+/// ([`string_value`]), with each atom standing for the word of its class:
+/// the letters of its literal, the form of its first normal node, or else
+/// the atom of the class alone
+/// (`Logic.SMT.Strings.Theory.Solver.Flatten.class_atom`).
+def class_form : string_state → egraph → table → ℕ → list component where
+  class_form state g terms t =
+    (case class_first state g Literals t of
+       Just l ⇒ List.map Letter (literal_codes (operator_of terms l))
+     | Nothing ⇒
+         (case filter (normal state g terms) (class_listed state g Concatenations t) of
+            p # _ ⇒ form_of terms p
+          | [] ⇒ [Atom (class_atom g terms t)]))
+
+/// Whether the model's form of the class of the string node `t` is an atom
+/// alone, so that the model chooses the word of the class.
+def atom_form : string_state → egraph → table → ℕ → bool where
+  atom_form state g terms t = (case class_form state g terms t of [Atom _] ⇒ True | _ ⇒ False)
+
+/// Whether the model's words satisfy the concatenation `s`: the word of its
+/// class is the words of its arguments' classes in order.
+def concatenation_holds : string_state → egraph → table → ℕ → bool where
+  concatenation_holds state g terms s =
+    class_form state g terms s
+      == concat (List.map (class_form state g terms) (arguments_of terms s))
+
+/// Whether the model's words satisfy each concatenation among `remaining`
+/// registered nodes from the item `i`.
+fun words_hold_from : string_state → egraph → table → ℕ → ℕ → bool where
+  words_hold_from _ _ _ _ Zero = True |
+  words_hold_from state g terms i (Suc remaining) =
+    (let s = Registry.value_of (lists state) i in
+     (notb (operator_of terms s == Text Str.Concatenate) || concatenation_holds state g terms s)
+       && words_hold_from state g terms (Suc i) remaining)
+
+/// Whether the model's words satisfy every registered concatenation. The
+/// final check accepts only when they do, so in an accepted model the word
+/// of the class of each registered concatenation $x_1 \cdots x_n$ is the
+/// words of the classes of $x_1, \dots, x_n$ in order: the class forms agree
+/// letter for letter and atom for atom, and the model spells each atom as
+/// the word of its class ([`string_value`]).
+def words_hold : string_state → egraph → table → bool where
+  words_hold state g terms = words_hold_from state g terms Zero (Registry.item_count (lists state))
+
+/// Languages that the model's words surely avoid.
+section Rejections
+
+/// The letters of a model's form, with every atom deleted.
+fun form_letters : list component → list ℕ where
+  form_letters [] = [] |
+  form_letters (Letter c # rest) = c # form_letters rest |
+  form_letters (Atom _ # rest) = form_letters rest
+
+/// The word `w` of an expression $w \cdot \Sigma^*$: a chain of classes of
+/// one letter, each concatenated before the rest, that ends in every word.
+fun occurrence_word : Regex.regex → maybe (list ℕ) where
+  occurrence_word (Regex.Complement Regex.Empty) = Just [] |
+  occurrence_word (Regex.Concatenate (Regex.Characters (Classes.Interval c d # [])) rest) when c == d =
+    (case occurrence_word rest of
+       Just w ⇒ Just (c # w)
+     | Nothing ⇒ Nothing) |
+  occurrence_word _ = Nothing
+
+/// The word `w` of an expression $\Sigma^* w \Sigma^*$ of the words in which
+/// `w` occurs, as `Logic.SMT.Strings.Theory.Schema.words_containing` builds
+/// it.
+fun contained_word : Regex.regex → maybe (list ℕ) where
+  contained_word (Regex.Concatenate (Regex.Complement Regex.Empty) rest) = occurrence_word rest |
+  contained_word _ = Nothing
+
+/// Whether the model surely gives the string node `x` a word outside the
+/// language of `r`, before the integers are valued: the problem mentions no
+/// codes, and `r` is the expression of the words in which a nonempty word
+/// `w` occurs ([`contained_word`]) whose letters lie below `atom_base` and
+/// which is no infix of the letters of the form of `x` with every atom
+/// deleted. `False` leaves the language unsettled.
+def model_rejects : string_state → egraph → table → ℕ → Regex.regex → bool where
+  model_rejects state g terms x r =
+    notb (coded state)
+      && (case contained_word r of
+            Just (c # w) ⇒
+              allb (λd. d <? atom_base) (c # w)
+                && notb (infix_test (c # w) (form_letters (class_form state g terms x)))
+          | _ ⇒ False)

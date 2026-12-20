@@ -1,0 +1,420 @@
+/// Merging classes of the E-graph: union by size with congruence closure,
+/// the proof forest, the theory slots and the events for the core.
+///
+/// [`assign`] asserts the truth value of an atom: a true equation queues the
+/// merge of its two sides, a false one is recorded and reported against the
+/// slot terms of the two classes ([`separate`]), and any other Boolean atom
+/// queues its merge with $\top$ or $\bot$. A false equation also denies
+/// every unassigned equation between its two classes: the core hears that
+/// each such equation is false ([`deny_between`]), unless another false
+/// equation already joins the two classes ([`separated`]). [`propagate`]
+/// performs the queued merges until none is left, each by [`union`], and
+/// the core then takes the events they caused ([`take_events`]).
+///
+/// A union keeps the root of the larger class, or the class of $\top$ or
+/// $\bot$, and absorbs the other. In one pass over the uses of the absorbed
+/// members, before they move, it takes each application out of the
+/// congruence table under its signature from before the union and enters
+/// it again under its signature after it, which queues the merges of the
+/// applications that have become congruent, and it checks each equation
+/// among them ([`move_use`]). It moves the absorbed members to the kept
+/// root, and denies the unassigned equations between two
+/// classes that a false equation now separates, once for each pair of
+/// classes ([`deny_uses`]). It reports the observed atoms of a class that
+/// has reached $\top$ or $\bot$, and combines the slot terms of the two
+/// classes: a family with slot terms in both hears that they are now
+/// equal. The forest gains an edge between the two nodes merged, carrying
+/// the merge's justification, after the absorbed side's tree is rerooted
+/// at its node (Nieuwenhuis and Oliveras). Merging $\top$ with $\bot$ adds
+/// that edge only and marks the E-graph inconsistent, so that the
+/// contradiction can be explained.
+///
+/// Above level zero every change is recorded on the trail
+/// (`Logic.SMT.EGraph.Backtrack`).
+theory Logic.SMT.EGraph.Merge where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Hash.Map as HashMap
+import Data.Linked.Basic as Linked
+open import Data.List.Basic
+open import Data.List.Deduplicate
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Insert
+open import Logic.SMT.EGraph.Query
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// The proof forest.
+section Forest
+
+/// Reverse the forest path from `x` to the root of its tree, at most
+/// `remaining` edges, giving `x` the parent code `previous` and the
+/// justification `carried`; each edge keeps its justification.
+fun reroot_from : Array.array ℕ → Array.array ℕ → ℕ → ℕ → ℕ → ℕ → proof_forest where
+  reroot_from parent justification x previous carried Zero = Forest parent justification |
+  reroot_from parent justification x previous carried (Suc remaining) =
+    (let p = entry parent x in
+     let j = entry justification x in
+     let parent' = Array.set parent x previous in
+     let justification' = Array.set justification x carried in
+     case p of
+       Zero ⇒ Forest parent' justification'
+     | Suc y ⇒ reroot_from parent' justification' y (Suc x) j remaining)
+
+/// Make `x` the root of its tree in the forest, following at most
+/// `remaining` edges.
+fun reroot : proof_forest → ℕ → ℕ → proof_forest where
+  reroot (Forest parent justification) x remaining =
+    reroot_from parent justification x Zero Zero remaining
+
+/// Add the edge from the root `x` of its tree to `y`, justified by `j`.
+fun link : proof_forest → ℕ → ℕ → ℕ → proof_forest where
+  link (Forest parent justification) x y j =
+    Forest (Array.set parent x (Suc y)) (Array.set justification x j)
+
+/// Congruence under moving roots.
+section Congruence
+
+/// Take the application `p` out of the congruence table, before the roots
+/// of its arguments move: remove its entry when it is one, and mark it as
+/// outside the table. With `all`, an application congruent with another
+/// entry is marked as outside too, so that it is entered again.
+fun detach : congruence_table → Array.array ℕ → table → bool → ℕ → congruence_table where
+  detach (Congruence signatures congruent pending) root terms all p =
+    (let c = entry congruent p in
+     if c == Suc p then
+       (let s = signature_in (find_in root) terms p in
+        Congruence (HashMap.delete signatures s) (Array.set congruent p Zero) pending)
+     else if all then Congruence signatures (Array.set congruent p Zero) pending
+     else Congruence signatures congruent pending)
+
+/// Enter the application `p` again after the roots of its arguments have
+/// moved, when it was taken out of the table, where `root` gives the root
+/// of each node's class.
+def reattach : congruence_table → (ℕ → ℕ) → table → ℕ → congruence_table where
+  reattach congruence root terms p =
+    (let c = entry (congruent congruence) p in
+     if c == Zero && congruence_node terms p then
+       enter congruence root (signature_in root terms p) p
+     else congruence)
+
+/// The events of an equation among the uses of a class whose roots have
+/// moved, where `root` gives the root of each node's class.
+def recheck : list event → (ℕ → ℕ) → Array.array ℕ → table → ℕ → list event where
+  recheck events root assignment terms p =
+    (case operator_of terms p of
+       Equal ⇒ check_equation events root assignment terms p
+     | _ ⇒ events)
+
+/// The root of node `t` after a union that joins the class of the root
+/// `absorbed` to that of `kept`, read from the roots `root` before it.
+def joined_root : Array.array ℕ → ℕ → ℕ → ℕ → ℕ where
+  joined_root root kept absorbed t = (let r = find_in root t in if r == absorbed then kept else r)
+
+/// Move the use `p` of a member of the class that a union absorbs, adding
+/// to the congruence table and the events `acc`, while the roots `root`
+/// still name the absorbed root and `joined` gives the roots after the
+/// union: `p` leaves the table under its old signature ([`detach`]),
+/// enters it again under its new one ([`reattach`]), and is checked when
+/// it is an equation ([`recheck`]). Moving the uses one at a time gives
+/// the entries, codes and queued merges that taking every use out before
+/// entering any gives: a signature after the union never names the
+/// absorbed root, which the old signature of every use still to be moved
+/// does, and a use met again, as an application with two arguments in the
+/// absorbed class is, already lies where it belongs.
+def move_use :
+    congruence_table × list event → Array.array ℕ → (ℕ → ℕ) → Array.array ℕ → table → ℕ →
+    congruence_table × list event where
+  move_use acc root joined assignment terms p =
+    (let (congruence, events) = acc in
+     (reattach (detach congruence root terms False p) joined terms p,
+      recheck events joined assignment terms p))
+
+/// Disequalities.
+section Disequalities
+
+/// Deny the unassigned equations between the classes of the roots `r` and
+/// `s`, found among the uses of the members of the smaller class, because
+/// of the false equation `f`.
+def deny_between :
+    list event → Array.array ℕ → partition → use_lists → Array.array ℕ → table → ℕ → ℕ → ℕ →
+    list event where
+  deny_between events root classes uses assignment terms r s f =
+    (let (small, large) = smaller_class (sizes classes) r s in
+     let deny =
+       (λevs p.
+          if entry assignment p == Zero && equation_between root terms small large p then
+            Disequal p f # evs
+          else evs) in
+     fold_class_uses deny events (members classes) (cells uses) (users uses) small)
+
+/// Deny what the use `p` of a member of the class of the root `kept`
+/// shows when it is an equation between that class and another, adding to
+/// the events and the roots of the other classes already denied, `acc`:
+/// `p` itself when it is unassigned and a false equation separates the two
+/// classes, and every unassigned equation between them when `p` is false
+/// and the other class's root is not yet among those denied.
+def deny_use :
+    list event × list ℕ → Array.array ℕ → partition → use_lists → Array.array ℕ → table → ℕ →
+    ℕ → list event × list ℕ where
+  deny_use acc root classes uses assignment terms kept p =
+    (let (events, denied) = acc in
+     case equation_roots root terms p of
+       Nothing ⇒ acc
+     | Just (ru, rv) ⇒
+         (let other = (if ru == kept then rv else ru) in
+          let value = entry assignment p in
+          if ru == rv || notb (ru == kept || rv == kept) then acc
+          else if value == Zero then
+            (case denial_between root classes uses assignment terms kept other of
+               Nothing ⇒ acc
+             | Just f ⇒ (Disequal p f # events, denied))
+          else if value == 2 && notb (contains other denied) then
+            (deny_between events root classes uses assignment terms kept other p, other # denied)
+          else acc))
+
+/// Deny the unassigned equations that a union separates, by the uses of
+/// the members `moved` that the class of the root `kept` absorbed, in ring
+/// order from the absorbed root ([`deny_use`]), under the classes after the
+/// union, whose roots are `root`. The union lists `moved` before it joins
+/// the rings, so that the denial reads only the joined ones.
+def deny_uses :
+    list event → Array.array ℕ → partition → use_lists → Array.array ℕ → table → ℕ → list ℕ →
+    list event where
+  deny_uses events root classes uses assignment terms kept moved =
+    fst
+      (fold_member_uses (λacc p. deny_use acc root classes uses assignment terms kept p)
+         (events, []) moved (cells uses) (users uses))
+
+/// Union.
+section Union
+
+/// Whether a root is $\top$ or $\bot$.
+def constant_root : ℕ → bool where
+  constant_root r = (r == truth || r == falsity)
+
+/// Combine the slot terms of the classes of the roots `kept` and
+/// `absorbed`, merged for the cause `c`, for the families with indices from
+/// `i`, `remaining` of them: an absorbed slot term moves to a kept class
+/// without one, and two slot terms of one family are reported equal, with
+/// the cause.
+fun merge_slots : egraph → ℕ → ℕ → merge_cause → ℕ → ℕ → egraph where
+  merge_slots g kept absorbed c i Zero = g |
+  merge_slots (EGraph classes forest uses congruence slots assignment observed active generations
+                 applications trail levels redo events inconsistent)
+              kept absorbed c i (Suc remaining) =
+    (let k = family_count ⋅ kept + i in
+     let sk = entry slots k in
+     let sx = entry slots (family_count ⋅ absorbed + i) in
+     let opened = notb (Vector.is_empty levels) in
+     case sx of
+       Zero ⇒
+         merge_slots
+           (EGraph classes forest uses congruence slots assignment observed active generations
+              applications trail levels redo events inconsistent) kept absorbed c (Suc i) remaining
+     | Suc u ⇒
+         (case sk of
+            Zero ⇒
+              merge_slots
+                (EGraph classes forest uses congruence (Array.set slots k sx) assignment observed
+                   active generations applications
+                   (if opened then record trail SlotMoved k Zero Zero else trail) levels redo events
+                   inconsistent) kept absorbed c (Suc i) remaining
+          | Suc v ⇒
+              merge_slots
+                (EGraph classes forest uses congruence slots assignment observed active generations
+                   applications trail levels redo (Merged (family_at i) v u c # events)
+                   inconsistent) kept absorbed c (Suc i) remaining))
+
+/// Merge the classes of the nodes `a` and `b`, justified by `j`: zero for
+/// congruence, `l + 1` for the literal `l`. Nodes already in one class
+/// change nothing. The slot terms that the merge makes equal are reported
+/// with the new forest edge and its justification as their cause.
+fun union : egraph → table → ℕ → ℕ → ℕ → egraph where
+  union (EGraph (Classes root members sizes falsehoods) forest (Uses cells users) congruence slots
+           assignment observed active generations applications trail levels redo events
+           inconsistent)
+        terms a b j =
+    (let ra = default a (Array.get root a) in
+     let rb = default b (Array.get root b) in
+     let n = Array.length root in
+     let opened = notb (Vector.is_empty levels) in
+     if ra == rb then
+       EGraph (Classes root members sizes falsehoods) forest (Uses cells users) congruence slots
+         assignment observed active generations applications trail levels redo events inconsistent
+     else if constant_root ra && constant_root rb then
+       EGraph (Classes root members sizes falsehoods) (link (reroot forest b n) b a j)
+         (Uses cells users) congruence slots assignment observed active generations applications
+         (if opened then record trail Collapsed b Zero Zero else trail) levels redo events True
+     else
+       (let sa = entry sizes ra in
+        let sb = entry sizes rb in
+        let keep_a = constant_root ra || (notb (constant_root rb) && sb ≤? sa) in
+        let kept = (if keep_a then ra else rb) in
+        let absorbed = (if keep_a then rb else ra) in
+        let x = (if keep_a then b else a) in
+        let y = (if keep_a then a else b) in
+        let m = Linked.size members in
+        let joined = joined_root root kept absorbed in
+        let (congruence', checked) =
+          fold_class_uses (λacc p. move_use acc root joined assignment terms p) (congruence, events)
+            members cells users absorbed in
+        let root' = Linked.fold (λr t. Array.set r t kept) root members absorbed m in
+        let events' =
+          (if constant_root kept then
+             Linked.fold (λe t. if flag observed t then Implied t (kept == truth) # e else e)
+               checked members absorbed m
+           else checked) in
+        let moved = Linked.ring members absorbed in
+        let members' = Linked.join_raw members kept absorbed in
+        let sizes' = Array.set sizes kept (sa + sb) in
+        let falsehoods' = Array.set falsehoods kept (entry falsehoods ra + entry falsehoods rb) in
+        let denied =
+          deny_uses events' root' (Classes root' members' sizes' falsehoods') (Uses cells users)
+            assignment terms kept moved in
+        let forest' = link (reroot forest x n) x y j in
+        let trail' = (if opened then record trail Joined kept absorbed x else trail) in
+        merge_slots
+          (EGraph (Classes root' members' sizes' falsehoods') forest' (Uses cells users)
+             congruence' slots assignment observed active generations applications trail' levels
+             redo denied inconsistent)
+          kept absorbed (United x y j) Zero family_count))
+
+/// Queue the merge of the nodes `a` and `b`, justified by `j`.
+fun queue : egraph → ℕ → ℕ → ℕ → egraph where
+  queue (EGraph classes forest uses (Congruence signatures congruent pending) slots assignment
+           observed active generations applications trail levels redo events inconsistent) a b j =
+    (let pending' = Vector.push (Vector.push (Vector.push pending a) b) j in
+     EGraph classes forest uses (Congruence signatures congruent pending') slots assignment observed
+       active generations applications trail levels redo events inconsistent)
+
+/// Forget the queued merges.
+fun clear_pending : egraph → egraph where
+  clear_pending (EGraph classes forest uses (Congruence signatures congruent pending) slots
+                   assignment observed active generations applications trail levels redo events
+                   inconsistent) =
+    EGraph classes forest uses (Congruence signatures congruent (Vector.clear pending)) slots
+      assignment observed active generations applications trail levels redo events inconsistent
+
+/// Perform the queued merges from the `i`-th, at most `remaining` of them,
+/// and forget them; an inconsistent E-graph performs no more.
+fun propagate_from : egraph → table → ℕ → ℕ → egraph where
+  propagate_from g terms i Zero = clear_pending g |
+  propagate_from g terms i (Suc remaining) =
+    (let queued = pending (congruence g) in
+     let n = Vector.size queued in
+     let a = default Zero (Vector.get queued (3 ⋅ i)) in
+     let b = default Zero (Vector.get queued (3 ⋅ i + 1)) in
+     let j = default Zero (Vector.get queued (3 ⋅ i + 2)) in
+     if inconsistent g || n ≤? 3 ⋅ i then clear_pending g
+     else propagate_from (union g terms a b j) terms (Suc i) remaining)
+
+/// Perform the queued merges and those they cause, at most `fuel` of them.
+def propagate : egraph → table → ℕ → egraph where
+  propagate g terms fuel = propagate_from g terms Zero fuel
+
+/// Assignments.
+section Assignments
+
+/// Record the truth value code `v` of the equation `e`, on the trail above
+/// level zero, counting its sides while it is false ([`recount`]).
+fun set_assignment : egraph → table → ℕ → ℕ → egraph where
+  set_assignment (EGraph (Classes root members sizes falsehoods) forest uses congruence slots
+                    assignment observed active generations applications trail levels redo events
+                    inconsistent) terms e v =
+    (let opened = notb (Vector.is_empty levels) in
+     let falsehoods' = recount falsehoods root terms e (entry assignment e) v in
+     EGraph (Classes root members sizes falsehoods') forest uses congruence slots
+       (Array.set assignment e v) observed active generations applications
+       (if opened then record trail Assigned e Zero Zero else trail) levels redo events
+       inconsistent)
+
+/// Report the false equation `e` between `a` and `b`: as `Clash e` when they
+/// are already in one class, and otherwise to every family with slot terms
+/// in both classes, from the family with index `i`, `remaining` of them.
+fun separate_from : egraph → ℕ → ℕ → ℕ → ℕ → ℕ → egraph where
+  separate_from g e a b i Zero = g |
+  separate_from (EGraph (Classes root members sizes falsehoods) forest uses congruence slots
+                   assignment observed active generations applications trail levels redo events
+                   inconsistent)
+                e a b i (Suc remaining) =
+    (let ra = default a (Array.get root a) in
+     let rb = default b (Array.get root b) in
+     let sa = entry slots (family_count ⋅ ra + i) in
+     let sb = entry slots (family_count ⋅ rb + i) in
+     let events' =
+       (case sa of
+          Zero ⇒ events
+        | Suc u ⇒ (case sb of Zero ⇒ events | Suc v ⇒ Separated (family_at i) u v e # events)) in
+     separate_from
+       (EGraph (Classes root members sizes falsehoods) forest uses congruence slots assignment
+          observed active generations applications trail levels redo events' inconsistent)
+       e a b (Suc i) remaining)
+
+/// Whether a false equation joins the classes of the roots `r` and `s`
+/// ([`denial_between`]).
+def separated : egraph → table → ℕ → ℕ → bool where
+  separated g terms r s =
+    (case denial_between (root (classes g)) (classes g) (uses g) (assignment g) terms r s of
+       Nothing ⇒ False
+     | Just _ ⇒ True)
+
+/// Report the false equation `e` between `a` and `b`, whose roots are `ra`
+/// and `rb`: as `Clash e` when they are one root, and otherwise to the
+/// families with slot terms in both classes, denying the unassigned
+/// equations between the two classes unless `known`, when another false
+/// equation joins them already.
+fun separate : egraph → table → ℕ → ℕ → ℕ → ℕ → ℕ → bool → egraph where
+  separate (EGraph classes forest uses congruence slots assignment observed active generations
+              applications trail levels redo events inconsistent) terms e a b ra rb known =
+    (if ra == rb then
+       EGraph classes forest uses congruence slots assignment observed active generations
+         applications trail levels redo (Clash e # events) inconsistent
+     else
+       (let denied =
+          (if known then events
+           else deny_between events (root classes) classes uses assignment terms ra rb e) in
+        separate_from
+          (EGraph classes forest uses congruence slots assignment observed active generations
+             applications trail levels redo denied inconsistent)
+          e a b Zero family_count))
+
+/// Assert that the atom `t` has the truth value `value`, assigned by the
+/// literal `l`. A true equation of two arguments queues the merge of its
+/// sides, a false one is recorded and reported ([`separate`]), knowing
+/// whether a false equation already joins the classes of its sides
+/// ([`separated`]), and any other Boolean atom queues its merge with
+/// $\top$ or $\bot$; each merge is justified by `l`.
+def assign : egraph → table → ℕ → bool → ℕ → egraph where
+  assign g terms t value l =
+    (case (operator_of terms t, equation_pair (arguments_of terms t)) of
+       (Equal, Just (a, b)) ⇒
+         (if value then queue (set_assignment g terms t 1) a b (Suc l)
+          else
+            (let r = root (classes g) in
+             let ra = default a (Array.get r a) in
+             let rb = default b (Array.get r b) in
+             let known = (if ra == rb then False else separated g terms ra rb) in
+             separate (set_assignment g terms t 2) terms t a b ra rb known))
+     | _ ⇒ queue g t (if value then truth else falsity) (Suc l))
+
+/// Events.
+section Events
+
+/// The events reported since they were last taken, oldest first, leaving
+/// none.
+fun take_events : egraph → egraph × list event where
+  take_events (EGraph classes forest uses congruence slots assignment observed active generations
+                 applications trail levels redo events inconsistent) =
+    (EGraph classes forest uses congruence slots assignment observed active generations
+       applications trail levels redo [] inconsistent, reverse events)

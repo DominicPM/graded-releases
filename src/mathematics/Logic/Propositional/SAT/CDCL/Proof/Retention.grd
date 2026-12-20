@@ -1,0 +1,264 @@
+/// A clause recorded before a sequence of additions is still available
+/// afterwards. In particular, a later failed probe can add units at the
+/// root without invalidating an implication derived by an earlier one.
+theory Logic.Propositional.SAT.CDCL.Proof.Retention where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Proof.Propagation
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Chain
+open import Logic.Propositional.SAT.CDCL.Analyse.Frame
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Records
+open import Logic.Propositional.SAT.CDCL.Proof.Replay
+import Logic.Propositional.SAT.CDCL.Propagate.Basic as Propagate
+open import Logic.Propositional.SAT.CDCL.Propagate.Frame
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Frame
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+section Store entries
+
+/// From a fixed starting store the list of proof steps determines
+/// the final store. Any checks of the steps must reach that store.
+lemma checked_prefix_unique:
+  assumes first: checked_prefix validate store assignment ss a
+      and second: checked_prefix validate store assignment ss b
+    shows a = b
+using first second
+proof (induct ss arbitrary: store)
+  case Nil
+  show ?case
+    using Nil.prems checked_prefix_nil_reached
+    by blast
+next
+  case (Cons step rest current)
+  show ?case
+  proof (cases step)
+    case (Add i c hs)
+    have left: checked_prefix validate (Array.push current (Just c)) assignment rest a
+        and right: checked_prefix validate (Array.push current (Just c)) assignment rest b
+      using checked_prefix_cons Cons.prems Add
+      by blast
+    show ?thesis
+      by (rule Cons.IH[OF left right])
+  next
+    case (Lemma i c g)
+    have left: checked_prefix validate (Array.push current (Just c)) assignment rest a
+        and right: checked_prefix validate (Array.push current (Just c)) assignment rest b
+      using checked_prefix_cons Cons.prems Lemma
+      by blast
+    show ?thesis
+      by (rule Cons.IH[OF left right])
+  next
+    case (Delete ids)
+    have left: checked_prefix validate (delete_clauses current ids) assignment rest a
+        and right: checked_prefix validate (delete_clauses current ids) assignment rest b
+      using checked_prefix_cons Cons.prems Delete
+      by blast
+    show ?thesis
+      by (rule Cons.IH[OF left right])
+  qed
+qed
+
+/// Every successful replay of the log keeps each occupied slot of
+/// the earlier store. This also records that the log can be decoded.
+def retains : ℕ → cnf ℕ → clause_store → Proof.log γ → prop where
+  retains n clauses store lg =
+    settled lg ∧ ∃ss. Proof.steps lg = Just ss ∧
+      ∀db. checked_prefix (λc g. True) (initial_store clauses) (Array.make n Nothing) ss db ⇒
+        ∀i c. lookup_clause store i = Just c ⇒ lookup_clause db i = Just c
+
+/// Replaying the same log again produces the same store.
+lemma retains_replay:
+  assumes replay: replays n clauses lg store
+    shows retains n clauses store lg
+proof -
+  obtain ss where settled: settled lg
+              and listed: Proof.steps lg = Just ss
+              and checked: checked_prefix (λc g. True) (initial_store clauses)
+                (Array.make n Nothing) ss store
+    using replay
+    by (auto simp: replays.def)
+  have unique: db = store if also_checked: checked_prefix (λc g. True) (initial_store clauses)
+      (Array.make n Nothing) ss db for db
+    by (rule checked_prefix_unique[OF also_checked checked])
+  show ?thesis
+    using settled listed unique
+    by (auto simp: retains.def)
+qed
+
+/// Reading any of the old identifiers after replay gives the same clause.
+lemma retains_lookup:
+  assumes kept: retains n clauses store lg
+      and replay: replays n clauses lg db
+      and present: lookup_clause store i = Just c
+    shows lookup_clause db i = Just c
+using kept replay present
+by (auto simp: retains.def replays.def)
+
+/// One addition at the end of a checked history leaves earlier
+/// identifiers untouched.
+lemma checked_append_lookup:
+  assumes old: ∀db. checked_prefix validate original assignment ss db ⇒
+        ∀j d. lookup_clause store j = Just d ⇒ lookup_clause db j = Just d
+      and checked: checked_prefix validate original assignment (ss ++ [Add i c hs]) db
+      and present: lookup_clause store j = Just d
+    shows lookup_clause db j = Just d
+proof -
+  obtain middle where first: checked_prefix validate original assignment ss middle
+                  and last: checked_prefix validate middle assignment [Add i c hs] db
+    using checked_prefix_split[OF checked]
+    by blast
+  have before: lookup_clause middle j = Just d
+    using old first present
+    by blast
+  have below: j < Array.length middle
+    by (rule lookup_clause_present_bound[OF before])
+  have final: db = Array.push middle (Just c)
+    using checked_prefix_single_add[OF last]
+    by blast
+  show ?thesis
+    using before lookup_clause_push_below[OF below, of c] final
+    by simp
+qed
+
+/// A derived clause occupies a fresh slot, leaving the earlier
+/// records available for later hints.
+lemma retains_derived:
+  assumes kept: retains n clauses store lg
+    shows retains n clauses store (Proof.add_derived lg i ls hs)
+proof -
+  obtain ss where settled: settled lg
+              and listed: Proof.steps lg = Just ss
+              and old: ∀db. checked_prefix (λc g. True) (initial_store clauses) (Array.make n Nothing) ss db ⇒
+                ∀j d. lookup_clause store j = Just d ⇒ lookup_clause db j = Just d
+    using kept
+    by (auto simp: retains.def)
+  let ?lg = Proof.add_derived lg i ls hs
+  let ?steps = ss ++ [Add i (Proof.decode ls) hs]
+  have final: settled ?lg
+      and linked: Proof.steps ?lg = Just ?steps
+    using add_derived_steps[OF settled listed, of i ls hs]
+    by blast
+  have preserved: ∀db. checked_prefix (λc g. True) (initial_store clauses) (Array.make n Nothing) ?steps db ⇒
+      ∀j d. lookup_clause store j = Just d ⇒ lookup_clause db j = Just d
+    using checked_append_lookup[OF old, where i = i and c = Proof.decode ls and hs = hs]
+    by iprover
+  show ?thesis
+    using final linked preserved
+    by (simp add: retains.def)
+qed
+
+section Root propagation
+
+/// Justifying a literal either records its unit clause or changes
+/// its reason. Neither operation removes a clause.
+lemma retains_justify_unit:
+  assumes kept: retains n clauses store (log s)
+    shows retains n clauses store (log (justify_unit s l r))
+proof (cases (units_recorded (reasons s) (variable l) (Arena.literals (arena s) r)))
+  case False
+  show ?thesis
+    using False kept
+    by (simp add: justify_unit.def)
+next
+  case True
+  have derived: retains n clauses store (log (derive_unit s l r))
+    by (simp add: derive_unit_updates; rule retains_derived[OF kept])
+  show ?thesis
+    using True derived
+    by (simp add: justify_unit.def)
+qed
+
+/// Each root literal can add a unit, leaving all previous entries
+/// available as reasons for later literals.
+lemma retains_derive_from:
+  assumes kept: retains n clauses store (log s)
+    shows retains n clauses store (log (derive_from k (λt v. t) s p))
+using kept
+proof (induct k arbitrary: s p)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc j t q)
+  let ?l = trail_at t q
+  let ?r = reason_of t (variable ?l)
+  have justified: retains n clauses store (log (justify_unit t ?l ?r))
+    by (rule retains_justify_unit[OF Suc.prems])
+  show ?case
+    using Suc.IH[OF Suc.prems, of (Suc q)] Suc.IH[OF justified, of (Suc q)]
+    by (simp add: if_distrib[of log] if_distrib[of (retains n clauses store)])
+qed
+
+/// Root propagation never removes an earlier entry, even if it
+/// derives a conflict and appends the empty clause.
+lemma retains_settle_root:
+  assumes kept: retains n clauses store (log s)
+    shows retains n clauses store (log (settle_root s))
+proof -
+  let ?explain = λt v. t
+  obtain u c where run: Propagate.propagate s 0 = (u, c)
+    by (cases (Propagate.propagate s 0); auto)
+  have before: retains n clauses store (log u)
+    using propagate_log[of s 0] run kept
+    by simp
+  let ?d = derive_units ?explain u
+  have units: retains n clauses store (log ?d)
+    using retains_derive_from[OF before, of (assigned u - fixed u) (fixed u)] before
+    by (cases (level u == 0); simp add: derive_units.def)
+  obtain t hs found where walked: chain ?d c = (t, hs, found)
+    by (cases (chain ?d c); auto)
+  have unchanged: log t = log ?d
+    using chain_log[of ?d c] walked
+    by simp
+  have empty: retains n clauses store
+      (Proof.add_derived (log ?d) (next_id (clear_analysis t)) [] hs)
+    by (rule retains_derived[OF units])
+  show ?thesis
+    using units run walked empty unchanged
+    by (cases (c == 0); cases found; simp add: settle_root.def refute.def)
+qed
+
+/// A failed probe can append its unit and the units it forces.
+/// Earlier implications remain in the proof store.
+theorem retains_learn_failed:
+  assumes kept: retains n clauses store (log s)
+    shows retains n clauses store (log (learn_failed s l c))
+proof -
+  obtain t hs found where walked: chain (keep_clause s [l]) c = (t, hs, found)
+    by (cases (chain (keep_clause s [l]) c); auto)
+  let ?b = backtrack (clear_analysis t) 0
+  have unchanged: log t = log s
+    using chain_log[of (keep_clause s [l]) c] walked
+    by simp
+  let ?k = complement l
+  let ?i = next_id ?b
+  let ?d = with_next_id (Suc ?i) (with_log (Proof.add_derived (log ?b) ?i [?k] hs) ?b)
+  let ?a = assign ?d ?k 0
+  let ?u = with_units (Array.set (units ?a) (variable l) ?i) ?a
+  have before: retains n clauses store (log ?u)
+    using retains_derived[OF kept, of ?i ([?k]) hs] unchanged
+    by simp
+  show ?thesis
+    using walked unchanged kept retains_settle_root[OF before]
+    by (cases found; simp add: learn_failed.def)
+qed

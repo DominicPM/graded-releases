@@ -1,0 +1,711 @@
+/// Monte Carlo tree search: simulated play guided by the results so far.
+///
+/// Each simulation follows a path through the search tree, adds at most
+/// one position, then records the outcome or estimate at every move on the
+/// path ([`simulate`]). At a visited position, the bandit rule
+/// ([`theory@MachineLearning.Bandits.Basic`]) tries each move before repeating
+/// one, then chooses a move with the highest score. Results are recorded
+/// from the moving player’s perspective. [`recommend`] chooses the first move
+/// among those tried most often. [`search`] accepts a previous tree, so the
+/// caller can resume a search.
+///
+/// The score is an argument, and nothing proved here depends on it. With
+/// [`ucb_score`], the confidence bound of UCB1 on naturals, the search is UCT
+/// (Kocsis and Szepesvári, *Bandit based Monte-Carlo planning*, 2006). That
+/// score is rounded to whole units, so outcomes should be given on a large
+/// scale: for a game that is won or lost, as $0$ and $1000$ rather than $0$ and
+/// $1$, where most scores tie and the first move is taken. [`rational_score`]
+/// has neither a root nor rounding and suits outcomes of any scale. It is not
+/// UCB1, and no regret bound is claimed for it.
+///
+/// From an unvisited root, the visit counts add up ([`search_counts`]) and
+/// no move is repeated while another remains untried ([`search_untried`]).
+/// A common upper bound on outcomes and estimates bounds all recorded means
+/// ([`search_totals`]). With positive depth and $m>0$ legal root moves,
+/// $m+1$ simulations suffice to try them all ([`search_tries_every_move`]).
+/// After $n>0$ simulations the recommendation is legal ([`recommend_valid`])
+/// and has been tried at least $(n-1)/m$ times ([`recommend_share`]).
+///
+/// None of this says that the recommended move is good. In the game of taking
+/// one to three stones from ten, where the last stone wins, a trial with
+/// [`rational_score`] and random play recommended a losing move after 300
+/// simulations and the winning one after 1000. That trial was run outside the
+/// prover, by a separate program with a different random generator.
+///
+/// Neither convergence to the best move nor a regret bound is claimed: the
+/// analysis of UCB1 is for rewards whose law does not change, and within a tree
+/// it changes as the positions below are explored. What can be proved of one
+/// finished search is in [`theory@MachineLearning.TreeSearch.Bounds`].
+/// Everything here is constructive.
+theory MachineLearning.TreeSearch.Search where
+
+open import Algebra.BigOperators.List
+open import Algebra.BigOperators.Ordered.Basic
+open import Algebra.Field.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Semiring
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Cast as NaturalCast
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Logarithm
+open import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.List.Container
+open import Data.List.Extremum
+open import Data.List.Index
+open import Data.List.Update
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import MachineLearning.Bandits.Basic
+open import MachineLearning.Bandits.UpperConfidence
+open import MachineLearning.TreeSearch.Game
+open import Order.Linear
+
+/// The tree and one simulation.
+section Simulation
+
+/// A tree of the positions visited: for each the results of its moves, as the
+/// player who moves counts them, and the trees of the positions they lead to.
+data tree
+  /// A position not yet added.
+  = Unvisited
+  /// A position with the results of its moves and their trees.
+  | Visited (list arm) (list tree)
+
+/// The results of the moves at the root; none before the first simulation.
+fun root_arms : tree → list arm where
+  root_arms Unvisited = [] |
+  root_arms (Visited arms children) = arms
+
+/// The tree below a move; a move without one leads to a position not visited.
+fun child : tree → ℕ → tree where
+  child Unvisited i = Unvisited |
+  child (Visited arms children) i = default Unvisited (nth children i)
+
+/// The outcome where play has ended, and the estimate elsewhere.
+def settle : game σ → (σ → ℕ) → σ → ℕ where
+  settle g estimate s = if moves g s == 0 then outcome g s else estimate s
+
+/// A result as the player who moves counts it: the minimiser counts what is
+/// missing from the greatest outcome.
+def credit : game σ → ℕ → σ → ℕ → ℕ where
+  credit g highest s result = if maximises g s then result else highest - result
+
+/// What a simulation brings back is at most any bound on the outcomes and on the
+/// estimates.
+lemma settle_bounded:
+  assumes outcomes: outcome g s ≤ highest
+      and estimated: estimate s ≤ highest
+    shows settle g estimate s ≤ highest
+proof (cases moves g s == 0)
+  case True
+  show ?thesis
+    using outcomes
+    by (simp add: settle.def True)
+next
+  case False
+  show ?thesis
+    using estimated
+    by (simp add: settle.def False)
+qed
+
+/// A credit is at most the greatest outcome when the result is.
+lemma credit_bounded:
+  assumes bounded: result ≤ highest
+    shows credit g highest s result ≤ highest
+proof (cases maximises g s)
+  case True
+  show ?thesis
+    using bounded
+    by (simp add: credit.def True)
+next
+  case False
+  show ?thesis
+    by (simp add: credit.def False; arith)
+qed
+
+/// One simulation, with at most `depth` positions on its path. At the depth
+/// limit the tree is left as it is, so the positions below the limit are
+/// estimated and never added.
+fun simulate :
+    decidable_order β ⇒
+      game σ → ℕ → (ℕ → arm → β) → (σ → ℕ) → ℕ → σ → tree → tree × ℕ where
+  simulate g highest score estimate Zero s t = (t, settle g estimate s) |
+  simulate g highest score estimate (Suc depth) s Unvisited =
+    (Visited (start (moves g s)) (replicate (moves g s) Unvisited), settle g estimate s) |
+  simulate g highest score estimate (Suc depth) s (Visited arms children) =
+    if moves g s == 0
+      then (Visited arms children, outcome g s)
+      else
+        let i = select (score (Σa ← arms. pulls a)) arms in
+        let (grown, result) =
+          simulate g highest score estimate depth (successor g s i) (default Unvisited (nth children i)) in
+          (Visited (record i (credit g highest s result) arms) (replace children i grown), result)
+
+/// A search: one simulation for each estimate, starting from the tree given.
+fun search :
+    decidable_order β ⇒
+      game σ → ℕ → (ℕ → arm → β) → ℕ → σ → tree → list (σ → ℕ) → tree where
+  search g highest score depth s t [] = t |
+  search g highest score depth s t (estimate # estimates) =
+    search g highest score depth s (fst (simulate g highest score estimate depth s t)) estimates
+
+/// The move tried most often, and the first of them on a tie.
+def recommend : tree → ℕ where
+  recommend t = maximum_index pulls (root_arms t)
+
+/// Two scores.
+section Scores
+
+/// The score of UCB1 on naturals: the mean and the confidence bonus after `t`
+/// tries, both in whole units, for outcomes at most `highest`.
+def ucb_score : ℕ → ℕ → arm → ℕ where
+  ucb_score highest t a = mean a + bonus highest t a
+
+/// The exact mean and a bonus of `c ⋅ ⌈log₂ t⌉ / pulls a`. Not UCB1, whose bonus
+/// is a root.
+def rational_score : ℚ → ℕ → arm → ℚ where
+  rational_score c t a =
+    (NaturalCast.of_nat (total a) + c ⋅ NaturalCast.of_nat ⌈log₂ t⌉) / NaturalCast.of_nat (pulls a)
+
+/// Facts about every position in the tree.
+section Invariants
+
+/// A property of every position in a tree grown with the given depth limit. It
+/// is told how often the position was reached and the results of its moves.
+/// Positions at the limit are never added, and a position above it is missing
+/// exactly when it was never reached.
+fun every_node : game σ → (ℕ → σ → list arm → prop) → ℕ → ℕ → σ → tree → prop where
+  every_node g P Zero n s t = (t = Unvisited) |
+  every_node g P (Suc depth) n s Unvisited = (n = 0) |
+  every_node g P (Suc depth) n s (Visited arms children) =
+    length arms = moves g s ∧ length children = moves g s ∧ P n s arms ∧
+      ∀i a t. nth arms i = Just a ⇒ nth children i = Just t ⇒
+        every_node g P depth (pulls a) (successor g s i) t
+
+/// A position never reached satisfies every property of visited positions.
+lemma every_node_unvisited:
+  shows every_node g P depth 0 s Unvisited
+by (cases depth) auto
+
+/// The result of a simulation was settled at some position.
+lemma simulate_settled:
+  fixes β : {decidable_order}
+    and score : ℕ → arm → β
+  shows ∃p. snd (simulate g highest score estimate depth s t) = settle g estimate p
+proof (induct depth arbitrary: s t)
+  case (Zero position grown)
+  show ?case
+    by auto
+next
+  case (Suc k position grown)
+  show ?case
+  proof (cases grown)
+    case Unvisited
+    then show ?thesis
+      by auto
+  next
+    case (Visited arms children)
+    show ?thesis
+    proof (cases moves g position == 0)
+      case True
+      have settle g estimate position = outcome g position
+        by (simp only: settle.def True bool.case.simps)
+      then show ?thesis
+        using True
+        by (simp add: Visited; auto)
+    next
+      case False
+      let ?i = select (score (Σa ← arms. pulls a)) arms
+      let ?below = simulate g highest score estimate k (successor g position ?i) (default Unvisited (nth children ?i))
+      obtain p where found: snd ?below = settle g estimate p
+        using Suc.IH
+        by blast
+      have snd (simulate g highest score estimate (Suc k) position grown) = snd ?below
+        by (cases ?below) (simp add: Visited False let_in.def)
+      then show ?thesis
+        using found
+        by auto
+    qed
+  qed
+qed
+
+/// **One simulation preserves a property of every position.** It suffices that
+/// the property holds of a position when it is added, and is kept when play ends
+/// there again and when a result is recorded at the move selected.
+theorem simulate_every_node:
+    fixes β : {decidable_order}
+      and g : game σ
+      and score : ℕ → arm → β
+      and P : ℕ → σ → list arm → prop
+      and result : ℕ → prop
+  assumes fresh: ∀s. P 1 s (start (moves g s))
+      and ended: ∀n s arms. moves g s = 0 ⇒ P n s arms ⇒ P (Suc n) s arms
+      and recorded: ∀n s arms r. P n s arms ⇒ length arms = moves g s ⇒ moves g s ≠ 0 ⇒ result r ⇒
+            P (Suc n) s (record (select (score (Σa ← arms. pulls a)) arms) (credit g highest s r) arms)
+      and settled: ∀p. result (settle g estimate p)
+      and grown: every_node g P depth n s t
+    shows every_node g P depth (Suc n) s (fst (simulate g highest score estimate depth s t))
+  using grown
+proof (induct depth arbitrary: n s t)
+  case (Zero count position below)
+  then show ?case
+    by simp
+next
+  case (Suc k count position below)
+  show ?case
+  proof (cases below)
+    case Unvisited
+    have never: count = 0
+      using Suc.prems Unvisited
+      by simp
+    show ?thesis
+      using fresh
+      by (auto simp: Unvisited never start.def every_node_unvisited nth_replicate_eq)
+  next
+    case (Visited arms children)
+    have shape: length arms = moves g position ∧ length children = moves g position
+      using Suc.prems Visited
+      by simp
+    have holds: P count position arms
+      using Suc.prems Visited
+      by simp
+    have below_holds: ∀i a c. nth arms i = Just a ⇒ nth children i = Just c ⇒
+        every_node g P k (pulls a) (successor g position i) c
+      using Suc.prems Visited
+      by simp
+    show ?thesis
+    proof (cases moves g position == 0)
+      case True
+      have over: moves g position = 0
+        using True
+        by simp
+      show ?thesis
+        using shape holds below_holds ended over
+        by (simp add: Visited over)
+    next
+      case False
+      have playing: moves g position ≠ 0
+        using False
+        by simp
+      let ?i = select (score (Σa ← arms. pulls a)) arms
+      have nonempty: arms ≠ []
+        using shape playing
+        by auto
+      have inside: ?i < length arms
+        by (rule select_valid[OF nonempty])
+      obtain a where arm_entry: nth arms ?i = Just a
+        using nth_exists[OF inside]
+        by blast
+      obtain c where child_entry: nth children ?i = Just c
+        using nth_exists[of ?i children] inside shape
+        by auto
+      let ?reached = successor g position ?i
+      let ?below = simulate g highest score estimate k ?reached c
+      have later: every_node g P k (Suc (pulls a)) ?reached (fst ?below)
+        using Suc.IH below_holds arm_entry child_entry
+        by blast
+      obtain p where found: snd ?below = settle g estimate p
+        using simulate_settled
+        by blast
+      have outcome_holds: result (snd ?below)
+        using settled
+        by (simp only: found)
+      have stepped: fst (simulate g highest score estimate (Suc k) position below) =
+          Visited (record ?i (credit g highest position (snd ?below)) arms) (replace children ?i (fst ?below))
+        by (cases ?below) (simp add: Visited False let_in.def child_entry)
+      have kept: P (Suc count) position (record ?i (credit g highest position (snd ?below)) arms)
+        using recorded holds shape playing outcome_holds
+        by blast
+      have entries: every_node g P k (pulls b) (successor g position j) d
+        if arm_at: nth (record ?i (credit g highest position (snd ?below)) arms) j = Just b
+       and child_at: nth (replace children ?i (fst ?below)) j = Just d
+        for j b d
+      proof (cases ?i == j)
+        case True
+        have same: ?i = j
+          using True
+          by simp
+        have b = Arm (Suc (pulls a)) (total a + credit g highest position (snd ?below))
+          using arm_at arm_entry
+          by (auto simp: nth_record same)
+        moreover have d = fst ?below
+          using child_at child_entry
+          by (auto simp: nth_replace same)
+        ultimately show ?thesis
+          using later
+          by (simp add: same)
+      next
+        case False
+        have nth arms j = Just b
+          using arm_at
+          by (simp add: nth_record False)
+        moreover have nth children j = Just d
+          using child_at
+          by (simp add: nth_replace False)
+        ultimately show ?thesis
+          using below_holds
+          by blast
+      qed
+      show ?thesis
+        using shape kept entries
+        by (simp add: stepped length_replace)
+    qed
+  qed
+qed
+
+/// A whole search preserves such a property, and every simulation counts as one
+/// visit to the root.
+theorem search_every_node:
+    fixes β : {decidable_order}
+      and g : game σ
+      and score : ℕ → arm → β
+      and P : ℕ → σ → list arm → prop
+      and result : ℕ → prop
+  assumes fresh: ∀s. P 1 s (start (moves g s))
+      and ended: ∀n s arms. moves g s = 0 ⇒ P n s arms ⇒ P (Suc n) s arms
+      and recorded: ∀n s arms r. P n s arms ⇒ length arms = moves g s ⇒ moves g s ≠ 0 ⇒ result r ⇒
+            P (Suc n) s (record (select (score (Σa ← arms. pulls a)) arms) (credit g highest s r) arms)
+      and settled: ∀estimate p. estimate ∈ estimates ⇒ result (settle g estimate p)
+      and grown: every_node g P depth n s t
+    shows every_node g P depth (n + length estimates) s (search g highest score depth s t estimates)
+  using settled grown
+proof (induct estimates arbitrary: n t)
+  case (Nil count below)
+  then show ?case
+    by simp
+next
+  case (Cons estimate later count below)
+  have first: every_node g P depth (Suc count) s (fst (simulate g highest score estimate depth s below))
+    by (rule simulate_every_node[where P = P and result = result, OF fresh ended recorded]) (auto intro: Cons.prems)
+  have remaining: ∀e p. e ∈ later ⇒ result (settle g e p)
+    using Cons.prems
+    by auto
+  have every_node g P depth (Suc count + length later) s
+      (search g highest score depth s (fst (simulate g highest score estimate depth s below)) later)
+    by (rule Cons.IH[OF remaining first])
+  then show ?case
+    by simp
+qed
+
+/// What holds of any search.
+section Searches
+
+/// **The counts add up.** At every position in the tree where play goes on, the
+/// tries of its moves number one less than the visits to it: the visit that
+/// added it tried none. The root is visited once in each simulation, and another
+/// position once for each try of the move that leads to it. The claim is about
+/// positions in the tree; those at the depth limit are visited without being
+/// added, and are not counted further.
+theorem search_counts:
+  fixes β : {decidable_order}
+    and g : game σ
+    and score : ℕ → arm → β
+    and estimates : list (σ → ℕ)
+  shows every_node g (λn s arms. moves g s ≠ 0 ⇒ Suc (Σa ← arms. pulls a) = n) depth (length estimates) s
+    (search g highest score depth s Unvisited estimates)
+proof -
+  let ?P = λn s arms. moves g s ≠ 0 ⇒ Suc (Σa ← arms. pulls a) = n
+  have fresh: ∀s. ?P 1 s (start (moves g s))
+    by (simp add: start_pulls)
+  have ended: ∀n s arms. moves g s = 0 ⇒ ?P n s arms ⇒ ?P (Suc n) s arms
+    by auto
+  have recorded: ∀n s arms r. ?P n s arms ⇒ length arms = moves g s ⇒ moves g s ≠ 0 ⇒ ⊤ ⇒
+      ?P (Suc n) s (record (select (score (Σa ← arms. pulls a)) arms) (credit g highest s r) arms)
+  proof intro
+       fix n r : ℕ
+       and position : σ
+       and arms : list arm
+    assume counted: ?P n position arms
+       and shape: length arms = moves g position
+       and playing: moves g position ≠ 0
+    have nonempty: arms ≠ []
+      using shape playing
+      by auto
+    let ?i = select (score (Σa ← arms. pulls a)) arms
+    show Suc (Σa ← record ?i (credit g highest position r) arms. pulls a) = Suc n
+      using counted[OF playing]
+      by (simp add: pulls_record[OF select_valid[OF nonempty]])
+  qed
+  have trivial: ∀estimate. ∀p : σ. estimate ∈ estimates ⇒ ⊤
+    by auto
+  have every_node g ?P depth (0 + length estimates) s (search g highest score depth s Unvisited estimates)
+    by (rule search_every_node[where P = ?P and result = (λr. ⊤),
+      OF fresh ended recorded trivial every_node_unvisited])
+  then show ?thesis
+    by simp
+qed
+
+/// **Every move is tried before any is repeated.** At every position in the
+/// tree, while one move is untried no move has been tried twice.
+theorem search_untried:
+  fixes β : {decidable_order}
+    and g : game σ
+    and score : ℕ → arm → β
+    and estimates : list (σ → ℕ)
+  shows every_node g (λn s arms. (∃a. a ∈ arms ∧ pulls a = 0) ⇒ ∀a. a ∈ arms ⇒ pulls a ≤ 1) depth
+    (length estimates) s (search g highest score depth s Unvisited estimates)
+proof -
+  let ?P = λn : ℕ. λs : σ. λarms. (∃a. a ∈ arms ∧ pulls a = 0) ⇒ ∀a. a ∈ arms ⇒ pulls a ≤ 1
+  have fresh: ∀s. ?P 1 s (start (moves g s))
+    by (auto simp: start.def)
+  have ended: ∀n s arms. moves g s = 0 ⇒ ?P n s arms ⇒ ?P (Suc n) s arms
+    by auto
+  have recorded: ∀n s arms r. ?P n s arms ⇒ length arms = moves g s ⇒ moves g s ≠ 0 ⇒ ⊤ ⇒
+      ?P (Suc n) s (record (select (score (Σa ← arms. pulls a)) arms) (credit g highest s r) arms)
+  proof intro
+    fix n r : ℕ
+    and position : σ
+    and arms : list arm
+    and b : arm
+    let ?i = select (score (Σa ← arms. pulls a)) arms
+    assume once: ?P n position arms
+       and left_over: ∃a. a ∈ record ?i (credit g highest position r) arms ∧ pulls a = 0
+       and member: b ∈ record ?i (credit g highest position r) arms
+    obtain u where in_new: u ∈ record ?i (credit g highest position r) arms
+               and untried: pulls u = 0
+      using left_over
+      by blast
+    have untried_member: u ∈ arms
+      using member_record[OF in_new] untried
+      by auto
+    have old: ∀a. a ∈ arms ⇒ pulls a ≤ 1
+      using once untried_member untried
+      by blast
+    obtain c where chosen: nth arms ?i = Just c
+               and new: pulls c = 0
+      using select_untried[OF untried_member untried]
+      by blast
+    have shared: pulls b ≤ 1 if held: b ∈ arms
+      using old held
+      by blast
+    have changed: pulls b ≤ 1
+        if found: ∃d. nth arms ?i = Just d ∧ b = Arm (Suc (pulls d)) (total d + credit g highest position r)
+    proof -
+      obtain d where entry: nth arms ?i = Just d
+                 and shape: b = Arm (Suc (pulls d)) (total d + credit g highest position r)
+        using found
+        by blast
+      have same: d = c
+        using entry chosen
+        by simp
+      show ?thesis
+        by (simp add: shape same new)
+    qed
+    show pulls b ≤ 1
+      using member_record[OF member] shared changed
+      by blast
+  qed
+  have trivial: ∀estimate. ∀p : σ. estimate ∈ estimates ⇒ ⊤
+    by auto
+  have every_node g ?P depth (0 + length estimates) s (search g highest score depth s Unvisited estimates)
+    by (rule search_every_node[where P = ?P and result = (λr. ⊤),
+      OF fresh ended recorded trivial every_node_unvisited])
+  then show ?thesis
+    by simp
+qed
+
+/// **Means stay in range.** When outcomes and estimates are at most `highest`,
+/// no total exceeds `highest` times the tries, at every position in the tree.
+theorem search_totals:
+    fixes β : {decidable_order}
+      and g : game σ
+      and score : ℕ → arm → β
+      and estimates : list (σ → ℕ)
+  assumes outcomes: ∀s. outcome g s ≤ highest
+      and estimated: ∀estimate s. estimate ∈ estimates ⇒ estimate s ≤ highest
+    shows every_node g (λn s arms. ∀a. a ∈ arms ⇒ total a ≤ highest ⋅ pulls a) depth (length estimates) s
+      (search g highest score depth s Unvisited estimates)
+proof -
+  let ?P = λn : ℕ. λs : σ. λarms. ∀a. a ∈ arms ⇒ total a ≤ highest ⋅ pulls a
+  have fresh: ∀s. ?P 1 s (start (moves g s))
+    by (auto simp: start.def)
+  have ended: ∀n s arms. moves g s = 0 ⇒ ?P n s arms ⇒ ?P (Suc n) s arms
+    by auto
+  have recorded: ∀n s arms r. ?P n s arms ⇒ length arms = moves g s ⇒ moves g s ≠ 0 ⇒ r ≤ highest ⇒
+      ?P (Suc n) s (record (select (score (Σa ← arms. pulls a)) arms) (credit g highest s r) arms)
+  proof intro
+    fix n r : ℕ
+    and position : σ
+    and arms : list arm
+    and b : arm
+    let ?i = select (score (Σa ← arms. pulls a)) arms
+    assume within: ?P n position arms
+       and bounded: r ≤ highest
+       and member: b ∈ record ?i (credit g highest position r) arms
+    have credited: credit g highest position r ≤ highest
+      by (rule credit_bounded[OF bounded])
+    have grown: total c + credit g highest position r ≤ highest ⋅ Suc (pulls c) if entry: nth arms ?i = Just c for c
+    proof -
+      have total c ≤ highest ⋅ pulls c
+        using within nth_member_bound[OF entry]
+        by blast
+      then have total c + credit g highest position r ≤ highest ⋅ pulls c + highest
+        using credited
+        by (rule add_mono)
+      then show ?thesis
+        by (simp only: mul_suc; arith)
+    qed
+    have shared: total b ≤ highest ⋅ pulls b if old: b ∈ arms
+      using within old
+      by blast
+    have changed: total b ≤ highest ⋅ pulls b
+        if found: ∃c. nth arms ?i = Just c ∧ b = Arm (Suc (pulls c)) (total c + credit g highest position r)
+    proof -
+      obtain c where entry: nth arms ?i = Just c
+                 and shape: b = Arm (Suc (pulls c)) (total c + credit g highest position r)
+        using found
+        by blast
+      show ?thesis
+        using grown[OF entry]
+        by (simp add: shape)
+    qed
+    show total b ≤ highest ⋅ pulls b
+      using member_record[OF member] shared changed
+      by blast
+  qed
+  have settled: ∀estimate p. estimate ∈ estimates ⇒ settle g estimate p ≤ highest
+    using outcomes estimated
+    by (blast intro: settle_bounded)
+  have every_node g ?P depth (0 + length estimates) s (search g highest score depth s Unvisited estimates)
+    by (rule search_every_node[where P = ?P and result = (· ≤ highest),
+      OF fresh ended recorded settled every_node_unvisited])
+  then show ?thesis
+    by simp
+qed
+
+/// The root of a finished search, and the move recommended there.
+section Recommendations
+
+/// After at least one simulation the root has one arm for each of its moves, and
+/// their tries number one less than the simulations.
+lemma search_root:
+    fixes β : {decidable_order}
+      and g : game σ
+      and score : ℕ → arm → β
+      and estimates : list (σ → ℕ)
+  assumes playing: moves g s ≠ 0
+      and simulated: estimates ≠ []
+    shows length (root_arms (search g highest score (Suc depth) s Unvisited estimates)) = moves g s ∧
+      Suc (Σa ← root_arms (search g highest score (Suc depth) s Unvisited estimates). pulls a) = length estimates
+proof (cases search g highest score (Suc depth) s Unvisited estimates)
+  case Unvisited
+  then show ?thesis
+    using search_counts[where g = g and highest = highest and score = score and depth = Suc depth and s = s
+      and estimates = estimates] simulated
+    by simp
+next
+  case (Visited arms children)
+  then show ?thesis
+    using search_counts[where g = g and highest = highest and score = score and depth = Suc depth and s = s
+      and estimates = estimates] playing
+    by simp
+qed
+
+/// **Enough simulations try every move.** One more simulation than there are
+/// moves is enough to try each move at the root.
+theorem search_tries_every_move:
+    fixes β : {decidable_order}
+      and g : game σ
+      and score : ℕ → arm → β
+      and estimates : list (σ → ℕ)
+  assumes enough: moves g s < length estimates
+      and member: a ∈ root_arms (search g highest score (Suc depth) s Unvisited estimates)
+    shows pulls a ≠ 0
+proof
+  let ?t = search g highest score (Suc depth) s Unvisited estimates
+  assume untried: pulls a = 0
+  have simulated: estimates ≠ []
+    using enough
+    by auto
+  have shape: every_node g (λn s arms. (∃a. a ∈ arms ∧ pulls a = 0) ⇒ ∀a. a ∈ arms ⇒ pulls a ≤ 1)
+      (Suc depth) (length estimates) s ?t
+    by (rule search_untried)
+  have once: ∀b. b ∈ root_arms ?t ⇒ pulls b ≤ 1
+    using shape member untried
+    by (cases ?t) auto
+  have playing: moves g s ≠ 0
+    using shape member
+    by (cases ?t) auto
+  have missing: pulls a < 1
+    by (simp add: untried)
+  have (Σb ← root_arms ?t. pulls b) < (Σb ← root_arms ?t. 1)
+    by (rule sum_strict_mono[OF once member missing])
+  then have few: (Σb ← root_arms ?t. pulls b) < length (root_arms ?t)
+    by simp
+  show ⊥
+    using few enough search_root[where g = g and highest = highest and score = score and depth = depth,
+      OF playing simulated]
+    by arith
+qed
+
+/// From an unvisited root with legal moves and a positive depth limit, one
+/// or more simulations give a legal recommendation.
+theorem recommend_valid:
+    fixes β : {decidable_order}
+      and g : game σ
+      and score : ℕ → arm → β
+      and estimates : list (σ → ℕ)
+  assumes playing: moves g s ≠ 0
+      and simulated: estimates ≠ []
+    shows recommend (search g highest score (Suc depth) s Unvisited estimates) < moves g s
+proof -
+  let ?arms = root_arms (search g highest score (Suc depth) s Unvisited estimates)
+  have size: length ?arms = moves g s
+    using search_root[OF playing simulated]
+    by blast
+  have nonempty: ?arms ≠ []
+    using size playing
+    by auto
+  show ?thesis
+    using maximum_index_bound[OF nonempty, of pulls]
+    by (simp add: recommend.def size)
+qed
+
+/// If the root has $m>0$ moves and the depth limit is positive, the
+/// recommended move has at least $(n-1)/m$ tries after $n>0$ simulations
+/// from an unvisited root. The first simulation adds the root.
+theorem recommend_share:
+    fixes β : {decidable_order}
+      and g : game σ
+      and score : ℕ → arm → β
+      and estimates : list (σ → ℕ)
+  assumes playing: moves g s ≠ 0
+      and simulated: estimates ≠ []
+    shows ∃a. nth (root_arms (search g highest score (Suc depth) s Unvisited estimates))
+        (recommend (search g highest score (Suc depth) s Unvisited estimates)) = Just a ∧
+      length estimates ≤ Suc (moves g s ⋅ pulls a)
+proof -
+  let ?t = search g highest score (Suc depth) s Unvisited estimates
+  have size: length (root_arms ?t) = moves g s
+    using search_root[OF playing simulated]
+    by blast
+  have counted: Suc (Σa ← root_arms ?t. pulls a) = length estimates
+    using search_root[OF playing simulated]
+    by blast
+  have nonempty: root_arms ?t ≠ []
+    using size playing
+    by auto
+  obtain a where entry: nth (root_arms ?t) (maximum_index pulls (root_arms ?t)) = Just a
+             and greatest: ∀b. b ∈ root_arms ?t ⇒ pulls b ≤ pulls a
+    using maximum_index_greatest[OF nonempty, of pulls]
+    by blast
+  have (Σa ← root_arms ?t. pulls a) ≤ moves g s ⋅ pulls a
+    using sum_upper_bound[OF greatest]
+    by (simp only: size scale_eq_mul)
+  then have Suc (Σa ← root_arms ?t. pulls a) ≤ Suc (moves g s ⋅ pulls a)
+    by simp
+  then have length estimates ≤ Suc (moves g s ⋅ pulls a)
+    by (simp only: counted)
+  then show ?thesis
+    using entry
+    by (simp add: recommend.def)
+qed

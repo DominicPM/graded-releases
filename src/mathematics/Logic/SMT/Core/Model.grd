@@ -1,0 +1,500 @@
+/// The model of a problem that the engine builds once the search has found
+/// an assignment that every theory accepts.
+///
+/// Every class of the E-graph receives one value, and every node in the
+/// E-graph the value of its class, but for an equation. The core values the
+/// classes of its own sorts: a class of formulas is true exactly when it is
+/// the class of $\top$, and each class of an uninterpreted sort is a fresh
+/// element. The E-graph decides an equation by its sides, merging them when
+/// it is true and keeping them apart when it is false, and never puts the
+/// equation in the class of $\top$ or $\bot$
+/// (`Logic.SMT.EGraph.Merge.assign`); no congruence or other merge reaches
+/// it either, so an equation stands alone in its class. The core gives that
+/// class no value, and the equation is valued by its sides instead. A
+/// class of another sort is valued by the theory owning the sort, through
+/// the class's slot term of that family (`evaluate` of
+/// `Logic.SMT.Core.Theory`), given the values of the classes valued before
+/// it and a supply of fresh values. A class with no slot term of the family
+/// is unconstrained by the theory, and gets a fresh value. A class of the
+/// regular languages gets no value: no theory values a language, and no
+/// value reads one, since a membership is a formula, which the core values,
+/// and the words of the strings are built without the languages.
+///
+/// The classes are valued in dependency order, by the [depth][`depth`] of
+/// their sorts and then by first member: the base sorts, then the strings,
+/// the datatypes, and the arrays after their indices and elements. A
+/// theory that gives no value is waiting for a class valued later, such as
+/// a field of a datatype value in a class of the same depth, and is asked
+/// again in the next round ([`value_rounds`]). A round that values no
+/// class leaves the model undetermined, and [`model_of`] gives none: each
+/// class still waiting has a slot term whose theory waits for another of
+/// them, a cycle that no theory's final check refutes, such as a datatype
+/// value stored in an array among its own fields. A fresh value there
+/// would break one of the equations of the cycle. Every other round values
+/// a class, so there are at most as many rounds as classes.
+///
+/// Fresh values are kept apart from every value given out by a
+/// [stock][`stock`] of bounds and records ([`fresh_value`]): a fresh
+/// number, element or string lies above every one given out, and a fresh
+/// word or truth value is the least of its sort not given out. A compound
+/// value of a class, an array or a datatype construction, is recorded
+/// through the atomic values it is built from ([`note`]). A sort can be
+/// exhausted, every value of it given out, as the bit-vectors of width one
+/// are once both bits are, or the Booleans once both truth values are. It
+/// has no fresh value then, and nor has a datatype, whose constructors only
+/// its theory knows.
+///
+/// The default of an array needs a value of its element sort. Where the
+/// sort has no fresh value, the theory is offered a value already given
+/// out, the sort's candidate of the current attempt ([`supply`]), or takes
+/// a value the array holds. Such a model is reported only if it keeps the
+/// shared terms of different classes apart, as model-based combination
+/// assumes of every family's model ([`keeps_shared_apart`]); otherwise the
+/// classes are valued again with the next candidates, while one remains,
+/// and the model is then undetermined rather than guessed ([`model_of`]).
+///
+/// A formula outside the E-graph, a connective or conditional that the
+/// search decides alone, gets the truth value its operator gives to the
+/// values of its arguments ([`meaning`]); arguments precede the nodes
+/// containing them, so the nodes are valued in order. An equation, in the
+/// E-graph or not, is true exactly when its sides have the same value
+/// (`Logic.SMT.Terms.Value.same_value`), which compares arrays
+/// extensionally, and has no value when a side has none
+/// ([`equation_value`]), as evaluating it from its sides gives. An
+/// uninterpreted constant outside the E-graph takes no part in the problem,
+/// and takes a fresh value of its sort where the core can build one
+/// ([`fresh_value`]). Any other node outside the E-graph has no value.
+theory Logic.SMT.Core.Model where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Floor
+import Arithmetic.Rational.Order
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Hash.Basic
+import Data.Hash.Map as Hash
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+import Data.Product.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.Core.Dispatch as Dispatch
+open import Logic.SMT.Core.Internalise
+open import Logic.SMT.Core.State
+open import Logic.SMT.Core.Theory
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+import Logic.SMT.EGraph.Query as Query
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+open import Order.Linear
+
+/// Fresh values.
+section Fresh values
+
+/// Bounds on and records of the values given out so far, which keep fresh
+/// values apart from them.
+structure stock = Stock
+  /// An integer above every number given out.
+  next_number : ℤ,
+  /// A natural above the number of every element given out.
+  next_element : ℕ,
+  /// Whether false is given out.
+  given_false : bool,
+  /// Whether true is given out.
+  given_true : bool,
+  /// The words given out, each as its width and value.
+  given_words : Hash.hash_map (ℕ × ℕ) unit,
+  /// The least word of each width that is not given out, by width; zero
+  /// for a width absent here, of which no word is given out.
+  least_words : Hash.hash_map ℕ ℕ,
+  /// A natural above the length of every string given out.
+  next_length : ℕ
+
+/// The stock before any value is given out.
+def empty_stock : stock where
+  empty_stock = Stock 0 Zero False False Hash.empty Hash.empty Zero
+
+/// The least word of the width `w` that the stock `u` has not given out,
+/// or $2^w$ when it has given out every word of the width.
+def least_word : stock → ℕ → ℕ where
+  least_word u w = default Zero (Hash.lookup (least_words u) w)
+
+/// A value of the sort apart from every value given out, where the core
+/// can build one: the integer `next_number`, the element `next_element`,
+/// a truth value or the least word of the width not given out, the string
+/// of `next_length` letters a (code 97), and the constant array of a fresh
+/// element. There is none when every truth value, or every word of the
+/// width, is given out, nor of a datatype, whose constructors only the
+/// datatype theory knows, or of the regular languages.
+fun fresh_value : stock → sort → maybe value where
+  fresh_value u Boolean when notb (given_false u) = Just (Logical False) |
+  fresh_value u Boolean when notb (given_true u) = Just (Logical True) |
+  fresh_value u Integer = Just (Number (fraction (next_number u, Zero))) |
+  fresh_value u Real = Just (Number (fraction (next_number u, Zero))) |
+  fresh_value u (Uninterpreted _) = Just (Element (next_element u)) |
+  fresh_value u (BitVector width) =
+    (let x = least_word u width in if x <? 2 ^ width then Just (Word width x) else Nothing) |
+  fresh_value u (ArraySort _ element) =
+    (case fresh_value u element of Nothing ⇒ Nothing | Just v ⇒ Just (Uniform v)) |
+  fresh_value u String = Just (Characters (replicate (next_length u) 97)) |
+  fresh_value _ _ = Nothing
+
+/// The value numbered `k` of the sort `s`, in a fixed order, where the core
+/// can name one: false and then true, the words of a width in order, and
+/// the constant arrays of those as elements. The other sorts have none.
+fun candidate : ℕ → sort → maybe value where
+  candidate k Boolean when k == 0 = Just (Logical False) |
+  candidate k Boolean when k == 1 = Just (Logical True) |
+  candidate k (BitVector width) when k <? 2 ^ width = Just (Word width k) |
+  candidate k (ArraySort _ element) =
+    (case candidate k element of Nothing ⇒ Nothing | Just v ⇒ Just (Uniform v)) |
+  candidate _ _ = Nothing
+
+/// The number of candidates of the sort `s` ([`candidate`]).
+fun candidate_count : sort → ℕ where
+  candidate_count Boolean = 2 |
+  candidate_count (BitVector width) = 2 ^ width |
+  candidate_count (ArraySort _ element) = candidate_count element |
+  candidate_count _ = Zero
+
+/// The value offered to a theory for a default of the sort `s`: a fresh
+/// value where there is one, and otherwise the candidate numbered `k`.
+def supply : stock → ℕ → sort → maybe value where
+  supply u k s = or_else (fresh_value u s) (candidate k s)
+
+/// An integer above the number `q` and above every number below `n`.
+def above : ℤ → ℚ → ℤ where
+  above n q = (if q <? fraction (n, Zero) then n else floor_by_division q + 1)
+
+/// The least word of the width `w` from `x` that the words `given` do not
+/// hold, looking at most `remaining` words further.
+fun unused_from : Hash.hash_map (ℕ × ℕ) unit → ℕ → ℕ → ℕ → ℕ where
+  unused_from _ _ x Zero = x |
+  unused_from given w x (Suc remaining) =
+    (if Hash.contains given (w, x) then unused_from given w (Suc x) remaining else x)
+
+/// The stock once the word `x` of the width `w` is given out. The least
+/// word of the width not given out moves past `x` when it was `x`; no more
+/// than the words given out lie in its way.
+fun note_word : stock → ℕ → ℕ → stock where
+  note_word (Stock n m f t words least l) w x =
+    (let words' = Hash.insert words (w, x) () in
+     let least' =
+       (if x == default Zero (Hash.lookup least w) then
+          Hash.insert least w (unused_from words' w (Suc x) (Hash.count words'))
+        else least) in
+     Stock n m f t words' least' l)
+
+/// The stock once the atomic value `v` is given out: the value raises its
+/// own bound or joins its record. A compound value is left to its parts
+/// ([`note`]).
+fun note_atomic : stock → value → stock where
+  note_atomic (Stock n m f t words least l) (Logical b) =
+    (if b then Stock n m f True words least l else Stock n m True t words least l) |
+  note_atomic (Stock n m f t words least l) (Number q) = Stock (above n q) m f t words least l |
+  note_atomic (Stock n m f t words least l) (Element k) =
+    Stock n (maximum m (Suc k)) f t words least l |
+  note_atomic u (Word w x) = note_word u w x |
+  note_atomic (Stock n m f t words least l) (Characters cs) =
+    Stock n m f t words least (maximum l (Suc (length cs))) |
+  note_atomic u _ = u
+
+/// The atomic values that the value `v` is built from, in order: `v`
+/// itself when it is atomic.
+fun atomic_parts : value → list value where
+  atomic_parts (Construction _ vs) = concat (List.map atomic_parts vs) |
+  atomic_parts (Uniform v) = atomic_parts v |
+  atomic_parts (Update a i x) = atomic_parts a ++ atomic_parts i ++ atomic_parts x |
+  atomic_parts v = [v]
+
+/// The stock once the value `v` of a class is given out, recording each
+/// atomic value it is built from: those of the classes it is built from,
+/// already given out, and the fresh values the theory built it with.
+def note : stock → value → stock where
+  note u v = foldl note_atomic u (atomic_parts v)
+
+/// Valuing the classes.
+section Classes
+
+/// The depth of a sort in the order of valuation: the base sorts first,
+/// then the strings, whose models read the integer lengths of strings, then
+/// the datatypes, and the arrays after their indices and elements.
+fun depth : sort → ℕ where
+  depth String = 1 |
+  depth RegularLanguage = 1 |
+  depth (Datatype _) = 2 |
+  depth (ArraySort index element) = Suc (maximum (depth index) (depth element)) |
+  depth _ = Zero
+
+/// The values of the classes found so far, by root, the stock, and the
+/// defaults that may reuse a value given out.
+structure valuation = Valuation
+  /// The value of each class, by its root, coded as nothing until found.
+  class_values : Array.array (maybe value),
+  /// Bounds on and records of the values given out.
+  unused : stock,
+  /// The number of the candidate offered for a default of a sort without
+  /// a fresh value ([`supply`]).
+  candidate_number : ℕ,
+  /// The element sorts without a fresh value of the classes of arrays
+  /// valued so far, whose defaults may reuse a value given out.
+  reused : list sort
+
+/// The value of the class with root `r`, once it has one.
+def class_value : valuation → ℕ → maybe value where
+  class_value vs r = (case Array.get (class_values vs) r of Nothing ⇒ Nothing | Just v ⇒ v)
+
+/// Give the class with root `r` the value `v`, when there is one.
+fun settle : valuation → ℕ → maybe value → valuation where
+  settle (Valuation values u k ss) _ Nothing = Valuation values u k ss |
+  settle (Valuation values u k ss) r (Just v) =
+    Valuation (Array.set values r (Just v)) (note u v) k ss
+
+/// The valuation once its theory values a class of the sort `s`: an array
+/// sort whose element sort has no fresh value adds that sort to those whose
+/// defaults may reuse a value.
+fun mark_reuse : valuation → sort → valuation where
+  mark_reuse (Valuation values u k ss) (ArraySort _ e) =
+    (case fresh_value u e of
+       Just _ ⇒ Valuation values u k ss
+     | Nothing ⇒ Valuation values u k (if anyb (λs. s == e) ss then ss else e # ss)) |
+  mark_reuse vs _ = vs
+
+/// The core's value for the class with root `r` of one of its sorts, `k`,
+/// in the table `current`: a class of formulas is true exactly when it is
+/// the class of $\top$, so one that the search left unassigned is false,
+/// and a class of an uninterpreted sort is a fresh element. The class of an
+/// equation, which holds the equation alone, gets none, since the equation
+/// is valued by its sides ([`node_value`]).
+def core_value : table → stock → sort → ℕ → maybe value where
+  core_value current u k r =
+    (case k of
+       Boolean ⇒
+         (case Dispatch.equation_sides (operator_of current r) (arguments_of current r) of
+            Just _ ⇒ Nothing
+          | Nothing ⇒ Just (Logical (r == truth)))
+     | _ ⇒ fresh_value u k)
+
+/// Value the class with root `r`: by the core at its own sorts, without a
+/// value at the regular languages, by a fresh value when the class has no
+/// slot term of its sort's family, leaving it without one when its sort has
+/// none, and by that family's theory otherwise. Nothing when the theory
+/// gives no value yet. A class of a regular-language constant has a slot
+/// term of the strings, whose theory values only words, so asking it would
+/// leave the class waiting in every round, and the model undetermined; the
+/// class is settled without a value instead, as one with no slot term is.
+/// The theory is offered the valuation's candidate for a default without a
+/// fresh value ([`supply`]), and an array sort that may need one is
+/// recorded ([`mark_reuse`]).
+def attempt : solver θ → engine θ → valuation → ℕ → maybe valuation where
+  attempt s e vs r =
+    (let g = graph e in
+     let current = terms (work e) in
+     let k = sort_of current r in
+     let f = sort_family k in
+     let u = unused vs in
+     if f == Core then Just (settle vs r (core_value current u k r))
+     else if k == RegularLanguage then Just (settle vs r Nothing)
+     else
+       (case Query.slot g f r of
+          Zero ⇒ Just (settle vs r (fresh_value u k))
+        | Suc t ⇒
+            (let valued = (λd. class_value vs (Query.find g d)) in
+             case evaluate s (theories e) g current valued (supply u (candidate_number vs)) f t of
+               Nothing ⇒ Nothing
+             | Just v ⇒ Just (settle (mark_reuse vs k) r (Just v)))))
+
+/// One round over the waiting classes with roots `rs`, in order: each is
+/// valued if it can be. The classes still waiting, in order, and whether
+/// any class was valued, follow the valuation.
+fun value_round :
+    solver θ → engine θ → valuation → list ℕ → list ℕ → bool →
+    valuation × list ℕ × bool where
+  value_round _ _ vs [] waiting progressed = (vs, reverse waiting, progressed) |
+  value_round s e vs (r # rs) waiting progressed =
+    (case attempt s e vs r of
+       Nothing ⇒ value_round s e vs rs (r # waiting) progressed
+     | Just vs' ⇒ value_round s e vs' rs waiting True)
+
+/// Value the waiting classes with roots `rs` in rounds, at most
+/// `remaining` of them, until none waits. Nothing when a round values no
+/// class, since the waiting classes then wait for each other, or when the
+/// rounds run out first.
+fun value_rounds : solver θ → engine θ → valuation → list ℕ → ℕ → maybe valuation where
+  value_rounds _ _ vs [] _ = Just vs |
+  value_rounds _ _ _ (_ # _) Zero = Nothing |
+  value_rounds s e vs (r # rs) (Suc remaining) =
+    (let (vs1, waiting, progressed) = value_round s e vs (r # rs) [] False in
+     if progressed then value_rounds s e vs1 waiting remaining else Nothing)
+
+/// Whether the values `vs` that are known are pairwise different values
+/// ([`same_value`]).
+fun distinct_values : list (maybe value) → bool where
+  distinct_values [] = True |
+  distinct_values (Nothing # vs) = distinct_values vs |
+  distinct_values (Just x # vs) =
+    notb (anyb (λw. case w of Just y ⇒ same_value x y | Nothing ⇒ False) vs)
+      && distinct_values vs
+
+/// Whether the valuation gives the shared terms of every family, one in
+/// each class (`Logic.SMT.Core.Dispatch.shared_terms`), different values:
+/// what model-based combination assumes of the theories' models once a
+/// final check accepts, and what a default reusing a value may break.
+def keeps_shared_apart : engine θ → valuation → bool where
+  keeps_shared_apart e classes =
+    allb
+      (λi. distinct_values
+             [class_value classes (Query.find (graph e) t)
+                | t ← Dispatch.shared_terms e (family_at i)])
+      [0 ..< family_count]
+
+/// The roots of the classes of the nodes in the E-graph from `t`,
+/// `remaining` of them, in reverse order of their first members, after
+/// `acc`; `seen` marks the classes met.
+fun roots_from : egraph → Array.array bool → ℕ → ℕ → list ℕ → list ℕ where
+  roots_from _ _ _ Zero acc = acc |
+  roots_from g seen t (Suc remaining) acc =
+    (let r = Query.find g t in
+     if Query.flag (active g) t && notb (Query.flag seen r) then
+       roots_from g (Array.set seen r True) (Suc t) remaining (r # acc)
+     else roots_from g seen (Suc t) remaining acc)
+
+/// The roots of the classes of the E-graph in the order of valuation: by
+/// the depth of their sorts, and by first member within a depth.
+def class_order : engine θ → list ℕ where
+  class_order e =
+    (let current = terms (work e) in
+     let n = size current in
+     let rs = reverse (roots_from (graph e) (Array.make n False) Zero n []) in
+     let level = (λr. depth (sort_of current r)) in
+     let deepest = foldl (λd r. maximum d (level r)) Zero rs in
+     concat [filter (λr. level r == d) rs | d ← [0 .. deepest]])
+
+/// Valuing the nodes.
+section Nodes
+
+/// The truth value of a value, when it is one.
+fun truth_of : maybe value → maybe bool where
+  truth_of (Just (Logical b)) = Just b |
+  truth_of _ = Nothing
+
+/// The truth value of a formula applying the operator `o` to formulas with
+/// the truth values `xs`, where the core fixes it, with the meanings of
+/// `Logic.SMT.Terms.Semantics.core_meaning`.
+fun meaning : operator → list bool → maybe bool where
+  meaning Truth [] = Just True |
+  meaning Falsity [] = Just False |
+  meaning Not [a] = Just (notb a) |
+  meaning And xs = Just (allb (λa. a) xs) |
+  meaning Or xs = Just (anyb (λa. a) xs) |
+  meaning Implies [a; b] = Just (notb a || b) |
+  meaning Iff [a; b] = Just (if a then b else notb b) |
+  meaning Xor [a; b] = Just (if a then notb b else b) |
+  meaning IfThenElse [c; x; y] = Just (if c then x else y) |
+  meaning _ _ = Nothing
+
+/// The value of the node `t` among the values `vs` of the nodes before it.
+def found : Vector.vector (maybe value) → ℕ → maybe value where
+  found vs t = (case Vector.get vs t of Nothing ⇒ Nothing | Just v ⇒ v)
+
+/// The truth value of an equation whose sides have the values `x` and `y`:
+/// whether they are the same value, and none when a side has none.
+fun equation_value : maybe value → maybe value → maybe value where
+  equation_value (Just x) (Just y) = Just (Logical (same_value x y)) |
+  equation_value _ _ = Nothing
+
+/// The value of the node `t`, given the values `vs` of the nodes before
+/// it: for an equation, the truth value its sides' values give it
+/// ([`equation_value`]); for any other node in the E-graph, its class's
+/// value; the truth value of a formula the search decides alone, a fresh
+/// value for an uninterpreted constant outside the E-graph, and none
+/// otherwise.
+def node_value : engine θ → valuation → Vector.vector (maybe value) → ℕ → maybe value where
+  node_value e classes vs t =
+    (let g = graph e in
+     let current = terms (work e) in
+     case Dispatch.equation_sides (operator_of current t) (arguments_of current t) of
+       Just (a, b) ⇒ equation_value (found vs a) (found vs b)
+     | Nothing ⇒
+         (if Query.flag (active g) t then class_value classes (Query.find g t)
+          else if propositional current t then
+            (case traverse (truth_of ∘ found vs) (arguments_of current t) of
+               Nothing ⇒ Nothing
+             | Just bs ⇒
+                 (case meaning (operator_of current t) bs of
+                    Nothing ⇒ Nothing
+                  | Just b ⇒ Just (Logical b)))
+          else
+            (case (operator_of current t, arguments_of current t) of
+               (Constant _, []) ⇒ fresh_value (unused classes) (sort_of current t)
+             | _ ⇒ Nothing)))
+
+/// The values of the nodes from `t`, `remaining` of them, after the values
+/// `vs` of the nodes before.
+fun node_values_from :
+    engine θ → valuation → Vector.vector (maybe value) → ℕ → ℕ →
+    Vector.vector (maybe value) where
+  node_values_from _ _ vs _ Zero = vs |
+  node_values_from e classes vs t (Suc remaining) =
+    node_values_from e classes (Vector.push vs (node_value e classes vs t)) (Suc t) remaining
+
+/// Models.
+section Models
+
+/// A model of a problem: the value of each node of its term table, by
+/// position, where the node has one.
+structure model = Model
+  /// The value of each node, by position, coded as nothing for none.
+  node_values : Vector.vector (maybe value)
+
+/// The value of the node `t` in the model `m`, when it has one.
+def value_at : model → ℕ → maybe value where
+  value_at m t = found (node_values m) t
+
+/// The classes valued in rounds, in the order of valuation `rs`, offering
+/// the candidates numbered `k` for defaults, at most `remaining` attempts:
+/// the first valuation whose defaults reuse no value, or that keeps the
+/// shared terms of different classes apart ([`keeps_shared_apart`]).
+/// Otherwise the next candidates are tried while a reused sort has one.
+fun value_classes : solver θ → engine θ → list ℕ → ℕ → ℕ → maybe valuation where
+  value_classes _ _ _ _ Zero = Nothing |
+  value_classes s e rs k (Suc remaining) =
+    (let blank = Valuation (Array.make (size (terms (work e))) Nothing) empty_stock k [] in
+     case value_rounds s e blank rs (Suc (length rs)) of
+       Nothing ⇒ Nothing
+     | Just classes ⇒
+         (case reused classes of
+            [] ⇒ Just classes
+          | sorts ⇒
+              (if keeps_shared_apart e classes then Just classes
+               else if anyb (λx. Suc k <? candidate_count x) sorts then
+                 value_classes s e rs (Suc k) remaining
+               else Nothing)))
+
+/// The model of the engine's problem, from the theories' models: the
+/// classes valued in rounds, in the order of valuation, and then the nodes
+/// in order. Nothing when the classes wait for each other, or when no
+/// candidate for the defaults that reuse a value keeps the shared terms
+/// apart. A sort with candidates has no fresh value only once each of its
+/// values is given out, by a class or a default, so it has no more
+/// candidates than the classes, and the attempts are at most one more.
+def model_of : solver θ → engine θ → maybe model where
+  model_of s e =
+    (let n = size (terms (work e)) in
+     let rs = class_order e in
+     case value_classes s e rs Zero (Suc (length rs)) of
+       Nothing ⇒ Nothing
+     | Just classes ⇒ Just (Model (node_values_from e classes Vector.empty Zero n)))

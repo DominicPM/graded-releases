@@ -1,0 +1,184 @@
+/// The cases of SMT-LIB `match` terms.
+///
+/// `(match t ((p e)…))` takes the value of `t`, which belongs to a
+/// datatype, apart: the first case whose pattern matches gives the value
+/// of the term. A pattern is either a constructor of the datatype applied
+/// to variables, a constructor without fields, or a variable, which matches
+/// every value. A match is elaborated as a chain of conditionals over the
+/// testers of the node of `t` ([`resolve_match`], [`match_chain`]).
+///
+/// - A constructor case binds its variables to the selectors of its fields
+///   applied to that node, and it is taken when the constructor's tester
+///   holds.
+/// - A variable case binds its variable to the node itself and ends the
+///   chain, so later cases are never reached.
+///
+/// A pattern's constructor is resolved within the datatype of `t`
+/// ([`pattern_constructor`]), so that the overloaded constructors of a
+/// parametric datatype name those of the instance that `t` belongs to.
+///
+/// A match without a variable case must have a case for every constructor
+/// of the datatype, and is refused as `Inexhaustive` otherwise. Its last
+/// case then ends the chain, and it is taken exactly when no earlier
+/// tester holds. The bodies of the cases are elaborated by the machine of
+/// `Logic.SMT.SMTLIB.Elaboration.Terms.Machine`.
+theory Logic.SMT.SMTLIB.Elaboration.Terms.Match where
+
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.List.Basic as List
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Sum.Basic as Sum
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Scope
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Basic
+open import Logic.SMT.SMTLIB.SExpression
+import Logic.SMT.SMTLIB.Token as Token
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Patterns.
+section Patterns
+
+/// A case of a match once its pattern is resolved.
+structure match_case = MatchCase
+  /// The variables that the pattern binds, each with its node.
+  case_bindings : list (list ℕ × ℕ),
+  /// The node of the tester under which the case is taken, or none for
+  /// the case that ends the chain.
+  case_test : maybe ℕ,
+  /// The body.
+  case_body : sexpr
+
+/// The names of the variables of a constructor pattern, if each is a
+/// symbol.
+fun pattern_names : Bytes.bytes → list sexpr → maybe (list (list ℕ)) where
+  pattern_names _ [] = Just [] |
+  pattern_names b (e # es) =
+    (case (e, pattern_names b es) of
+       (Atom l, Just xs) ⇒
+         Maybe.map (λx. x # xs) (symbol_name_of b (Token.token l))
+     | _ ⇒ Nothing)
+
+/// The constructor of the datatype `d` that the lexeme `l` names in the
+/// frame `k`, among the signatures of its binding, with the sorts of its
+/// fields.
+def pattern_constructor : Bytes.bytes → scope → ℕ → ℕ → Token.lexeme → maybe (ℕ × list sort) where
+  pattern_constructor b s k d l =
+    (let constructor =
+       (λ(f, ss, r).
+          (case (f, r) of
+             (Constructor c, Datatype e) ⇒ (if e == d then [(c, ss)] else [])
+           | _ ⇒ [])) in
+     let constructors = (λx. concat (List.map constructor (default [] (Maybe.map signatures x)))) in
+     Maybe.bind (symbol_name_of b (Token.token l)) (λx. head (constructors (resolve_in s k x))))
+
+/// The selectors of the fields of the constructor `c`, among the
+/// constructors of a datatype with their selectors.
+def constructor_selectors : ℕ → list (ℕ × list ℕ) → maybe (list ℕ) where
+  constructor_selectors c cs =
+    Maybe.map (λ(_, fs). fs) (find (λ(e, _). e == c) cs)
+
+/// The nodes of the selectors `fs` applied to the node `v`, each with the
+/// sort of its field.
+fun field_nodes : table → ℕ → list (ℕ × sort) → table × list ℕ where
+  field_nodes t _ [] = (t, []) |
+  field_nodes t v ((f, a) # fs) =
+    (let (t1, x) = make_node t (Selector f) [v] a in
+     let (t2, xs) = field_nodes t1 v fs in
+     (t2, x # xs))
+
+/// The case of the pattern `p` and the body `e` in a match on the node
+/// `v` of the datatype `d`, in the frame `k`. It gives the table after the
+/// case's tester and selector nodes, and the constructor that the pattern
+/// matches unless the pattern is a variable.
+def resolve_case : Bytes.bytes → scope → ℕ → table → ℕ → ℕ → sexpr → sexpr →
+    elaboration_error + (table × maybe ℕ × match_case) where
+  resolve_case b s k t d v p e =
+    (case p of
+       Atom l ⇒
+         (case (pattern_constructor b s k d l, symbol_name_of b (Token.token l)) of
+            (Just (c, []), _) ⇒
+              (let (t', test) = make_node t (Tester c) [v] Boolean in
+               Inr (t', Just c, MatchCase [] (Just test) e))
+          | (Just _, _) ⇒ Inl (Malformed (Token.offset l))
+          | (Nothing, Just x) ⇒ Inr (t, Nothing, MatchCase [(x, v)] Nothing e)
+          | (Nothing, Nothing) ⇒ Inl (Malformed (Token.offset l)))
+     | Compound o (Atom l # variables) ⇒
+         (case (pattern_constructor b s k d l, pattern_names b variables) of
+            (Just (c, ss), Just xs) ⇒
+              (let fs = default [] (constructor_selectors c (constructors_of s d)) in
+               if List.length xs == List.length ss && List.length fs == List.length ss then
+                 (let (t1, test) = make_node t (Tester c) [v] Boolean in
+                  let (t2, fields) = field_nodes t1 v (zip fs ss) in
+                  Inr (t2, Just c, MatchCase (zip xs fields) (Just test) e))
+               else Inl (Malformed o))
+          | _ ⇒ Inl (Malformed o))
+     | Compound o _ ⇒ Inl (Malformed o))
+
+/// Matches.
+section Matches
+
+/// The cases `(p e)…` of a match on the node `v` of the datatype `d` in
+/// the frame `k`, up to its first variable case, with the constructors
+/// that they match.
+fun resolve_cases : Bytes.bytes → scope → ℕ → table → ℕ → ℕ → list sexpr →
+    elaboration_error + (table × list ℕ × list match_case) where
+  resolve_cases _ _ _ t _ _ [] = Inr (t, [], []) |
+  resolve_cases b s k t d v (u # us) =
+    (case u of
+       Compound _ [p; e] ⇒
+         Sum.bind (resolve_case b s k t d v p e)
+           (λ(t', c, m).
+              (case c of
+                 Nothing ⇒ Inr (t', [], [m])
+               | Just c' ⇒
+                   Sum.map identity (λ(t'', cs, ms). (t'', c' # cs, m # ms))
+                     (resolve_cases b s k t' d v us)))
+     | _ ⇒ Inl (Malformed (offset_of u)))
+
+/// The cases with the test of the last one removed, so that it ends the
+/// chain.
+fun end_chain : list match_case → list match_case where
+  end_chain [] = [] |
+  end_chain [m] = [with_case_test Nothing m] |
+  end_chain (m # ms) = m # end_chain ms
+
+/// Whether a case ends the chain.
+def ends_chain : match_case → bool where
+  ends_chain m = (case case_test m of Nothing ⇒ True | Just _ ⇒ False)
+
+/// The cases of the match at offset `o` on the node `v` in the frame `k`,
+/// with the table after their tester and selector nodes. The chain ends at
+/// the first variable case, or else at the last case once every
+/// constructor of the datatype has a case.
+def resolve_match : Bytes.bytes → scope → ℕ → table → ℕ → ℕ → list sexpr →
+    elaboration_error + (table × list match_case) where
+  resolve_match b s k t o v cases =
+    (case sort_of t v of
+       Datatype d ⇒
+         Sum.bind (resolve_cases b s k t d v cases)
+           (λ(t', covered, ms).
+              (if anyb ends_chain ms then Inr (t', ms)
+               else if allb (λ(c, _). anyb (λe. e == c) covered) (constructors_of s d) then
+                 Inr (t', end_chain ms)
+               else Inl (Inexhaustive o)))
+     | _ ⇒ Inl (IllSorted o))
+
+/// The node of the chain of conditionals over the tests of the cases of
+/// the match at offset `o`, whose bodies have the nodes `xs` in order, or
+/// why the bodies have different sorts.
+fun match_chain : table → ℕ → list (maybe ℕ) → list ℕ → elaboration_error + (table × ℕ) where
+  match_chain t o (Just c # cs) (x # y # ys) =
+    (let later = match_chain t o cs (y # ys) in
+     Sum.bind later
+       (λ(t', z).
+          (let a = sort_of t' x in
+           if a == sort_of t' z then Inr (make_node t' IfThenElse [c; x; z] a)
+           else Inl (IllSorted o)))) |
+  match_chain t _ _ (x # _) = Inr (t, x) |
+  match_chain _ o _ [] = Inl (Malformed o)

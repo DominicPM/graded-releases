@@ -1,0 +1,522 @@
+/// One step of the Arm machine: fetch, decode, execute and advance.
+///
+/// The specification translated from Sail has the decoder and the executor of
+/// each instruction but not the step that runs them. [`a64_step`] is that
+/// step, with the shape of the architecture's `__InstructionExecute`
+/// (`fetch.sail` in the Sail Arm model): it fetches the instruction word at the
+/// program counter ([`fetch_word`]), clears `__BranchTaken`, runs the decoding
+/// of the word, and advances the program counter by four unless the
+/// instruction took a branch. The decoding is a parameter, a computation for
+/// each word ([`a64_step`] takes it as `dispatch`), so a step is stated and
+/// proved for the decoder of each instruction before a top-level dispatcher
+/// exists; the housekeeping of the architectural step that is outside the
+/// registers of the program logic (performance events, software step, the
+/// branch-type register, statistical profiling) is not part of it.
+///
+/// The step is verified by the contract of the decoding of its word. Given the
+/// fetched word `w`, `dispatch w = d` and a contract for `d`, an
+/// instruction that does not branch needs the program counter, the branch-taken
+/// flag and the owned code beside the contract's precondition, and leaves the
+/// program counter four on, the flag clear and the code still owned beside the
+/// contract's postcondition ([`ResourceHeap.wp_a64_step_fall_through_generic`]). An
+/// instruction that branches has a contract that owns the program counter and
+/// the flag it clears, and sets them to its target and to true
+/// ([`ResourceHeap.wp_a64_step_branch_generic`]). Both follow from the same argument
+/// ([`ResourceHeap.wp_a64_step_generic`]), and hold for any assertion `flag` that
+/// owns the branch-taken flag with a write and a read rule.
+///
+/// The flag is owned as `BranchTaken ↦[full] b`, and the two cases are stated on it
+/// ([`ResourceHeap.wp_a64_step_fall_through`] and [`ResourceHeap.wp_a64_step_branch`])
+/// from the generic ones, with the write and read rules of the flag.
+theory Language.AArch64.ProgramLogic.Fetch.Step where
+
+open import Algebra.Numeral
+open import Algebra.Separation.Basic
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Division
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.Lens.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.Product.Basic
+open import Data.Sum.Basic
+open import Data.Word.Bytes
+open import Data.Word.Field
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Fetch.Word
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Direct
+open import Language.Sail.Basic
+open import Language.Sail.Memory
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// Advance the program counter to the next instruction.
+def advance_pc : machine unit where
+  advance_pc =
+    let address ← pc_read in
+     write_register pc (address + 4)
+
+/// One step of the machine: fetch the instruction word at the program
+/// counter, clear the branch-taken flag, run the decoding of the word, and
+/// advance the program counter unless the instruction took a branch.
+def a64_step : (word 32 → machine unit) → machine unit where
+  a64_step dispatch =
+    let w ← fetch_word in
+     write_register branch_taken False ≫
+     (dispatch w ≫
+      (let taken ← read_register branch_taken in
+       if taken then pure () else advance_pc))
+
+context ResourceHeap where
+  include Notation
+
+  /// A fetched instruction either falls through or branches, for any assertion
+  /// `flag` that owns the branch-taken flag. The precondition forces the
+  /// program counter and the four bytes at it; the flag is cleared and the
+  /// contract of the decoding then takes `pre` to `post`, which forces the
+  /// flag as `taken`. If it is clear, `post` owns the counter and the step
+  /// advances it; if it is set, `post` entails the postcondition.
+  lemma wp_a64_step_generic:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and dispatch : word 32 → machine unit
+        and d : machine unit
+        and address target : word 64
+        and w : word 32
+        and old taken : bool
+        and flag : bool → set (machine_resource π)
+        and pre post : set (machine_resource π)
+        and Q : unit → set (machine_resource π)
+    assumes aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and counter: P ⊩[machine_interp full]
+          (read pc ∘ fst : configuration → word 64) = address
+        and bytes: P ⊩[machine_interp full]
+          (λ(s, contents). read_bytes contents (resize address) 4) = word_bytes w
+        and decoded: dispatch w = d
+        and write_flag: ∀R value Q'. R ⊢ flag old ⋆ (flag value −∗ Q' ()) ⇒
+          R ⊢ 𝒲𝒫[H, machine_interp full]
+            sequential (write_register branch_taken value : machine unit) {Q'}
+        and read_flag: ∀R value Q'.
+          R ⊩[machine_interp full] (read branch_taken ∘ fst : configuration → bool) = value ⇒
+            R ⊢ Q' value ⇒ R ⊢ 𝒲𝒫[H, machine_interp full]
+              sequential (read_register branch_taken : machine bool) {Q'}
+        and enter: P ⊢ flag old ⋆ (flag False −∗ pre)
+        and executes: pre ⊢ 𝒲𝒫[H, machine_interp full] sequential d {λ_. post}
+        and flagged: post ⊩[machine_interp full]
+          (read branch_taken ∘ fst : configuration → bool) = taken
+        and falls: taken = False ⇒
+          post ⊢ PC ↦[full] target ⋆ (PC ↦[full] (target + 4) −∗ Q ())
+        and branches: taken = True ⇒ post ⊢ Q ()
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (a64_step dispatch) {Q}
+  proof -
+    have chosen: taken = True ⇒ post ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (pure () : machine unit) {Q}
+      by (intro; simp; rule Logic.program_weakest_pure; rule branches; assumption)
+    have otherwise: taken = False ⇒
+        post ⊢ 𝒲𝒫[H, machine_interp full] sequential advance_pc {Q}
+    proof -
+      assume no_branch: taken = False
+      have target_read: post ⊩[machine_interp full]
+          (read pc ∘ fst : configuration → word 64) = target
+        by (rule Logic.forces_entails[OF falls[OF no_branch]]; rule Logic.forces_left;
+          rule counter_reads)
+      show ?thesis
+        by (simp only: advance_pc.def sequential_bind; rule Logic.program_weakest_bind;
+          rule wp_pc_read[OF target_read]; rule wp_write_pc[where old = target, OF exclusive];
+          rule falls[OF no_branch])
+    qed
+    have after: post ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (if taken then pure () else advance_pc : machine unit) {Q}
+      by (simp only: sequential_if; rule Logic.program_weakest_if[OF chosen otherwise])
+    have finish: post ⊢ 𝒲𝒫[H, machine_interp full]
+        (let t ← sequential (read_register branch_taken : machine bool) in
+         sequential (if t then pure () else advance_pc : machine unit)) {Q}
+      by (rule Logic.program_weakest_bind;
+        rule read_flag[of post taken (λt. 𝒲𝒫[H, machine_interp full]
+          sequential (if t then pure () else advance_pc : machine unit) {Q}),
+          OF flagged];
+        rule after)
+    have rest: pre ⊢ 𝒲𝒫[H, machine_interp full]
+        (let x ← sequential d in
+         let t ← sequential (read_register branch_taken : machine bool) in
+         sequential (if t then pure () else advance_pc : machine unit)) {Q}
+      by (rule Logic.program_weakest_bind; rule Logic.program_weakest_consequence[OF executes];
+        intro; rule finish)
+    have written: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (write_register branch_taken False : machine unit) {λ_. pre}
+      by (rule write_flag[of P False (λ_. pre), OF enter])
+    show ?thesis
+      by (simp only: a64_step.def followed_by.def sequential_bind; rule Logic.program_weakest_bind;
+        rule wp_fetch_word[OF aligned counter bytes]; simp only: decoded;
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_consequence[OF written]; intro;
+        rule rest)
+  qed
+
+  /// A fetched instruction that does not branch, for any assertion `flag` that
+  /// owns the branch-taken flag: the contract of its decoding runs beside the
+  /// program counter, the flag and the owned code, and the step leaves the
+  /// counter four on and the flag clear.
+  lemma wp_a64_step_fall_through_generic:
+      fixes H : relation machine_request machine_response
+        and full p : π
+        and dispatch : word 32 → machine unit
+        and d : machine unit
+        and address : word 64
+        and w : word 32
+        and ws : list (word 32)
+        and old : bool
+        and flag : bool → set (machine_resource π)
+        and pre0 post0 rest : set (machine_resource π)
+    assumes aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and decoded: dispatch w = d
+        and write_flag: ∀R value Q'. R ⊢ flag old ⋆ (flag value −∗ Q' ()) ⇒
+          R ⊢ 𝒲𝒫[H, machine_interp full]
+            sequential (write_register branch_taken value : machine unit) {Q'}
+        and read_flag: ∀R value Q'.
+          R ⊩[machine_interp full] (read branch_taken ∘ fst : configuration → bool) = value ⇒
+            R ⊢ Q' value ⇒ R ⊢ 𝒲𝒫[H, machine_interp full]
+              sequential (read_register branch_taken : machine bool) {Q'}
+        and flag_reads: ∀b. flag b ⊩[machine_interp full]
+          (read branch_taken ∘ fst : configuration → bool) = b
+        and contract: pre0 ⊢ 𝒲𝒫[H, machine_interp full] sequential d {λ_. post0}
+      shows PC ↦[full] address ⋆
+          flag old ⋆ Code[resize address] ↦[p] (w # ws) ⋆ pre0 ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_step dispatch)
+          {λ_. PC ↦[full] (address + 4) ⋆
+            flag False ⋆ Code[resize address] ↦[p] (w # ws) ⋆ post0 ⋆ rest}
+  proof -
+    let ?C = (Code[resize address] ↦[p] (w # ws))
+    let ?P = PC ↦[full] address ⋆ flag old ⋆ ?C ⋆ pre0 ⋆ rest
+    let ?R = PC ↦[full] address ⋆ flag False ⋆ ?C ⋆ rest
+    let ?pre = PC ↦[full] address ⋆ flag False ⋆ ?C ⋆ pre0 ⋆ rest
+    let ?post = PC ↦[full] address ⋆ flag False ⋆ ?C ⋆ post0 ⋆ rest
+    have counter: ?P ⊩[machine_interp full] (read pc ∘ fst : configuration → word 64) = address
+      by (rule Logic.forces_left; rule counter_reads)
+    have bytes: ?P ⊩[machine_interp full]
+        (λ(s, contents). read_bytes contents (resize address) 4) = word_bytes w
+      by (rule Logic.forces_right; rule Logic.forces_right; rule Logic.forces_left;
+        rule code_bytes_forced)
+    have inner: PC ↦[full] address ⋆ ?C ⋆ pre0 ⋆ rest ⊢ flag False −∗ ?pre
+      by (simp flip: Logic.separating_adjunction;
+        simp add: Logic.separating_associative Logic.separating_commutative
+          Logic.separating_left_commutative)
+    have shuffled: ?P = flag old ⋆ PC ↦[full] address ⋆ ?C ⋆ pre0 ⋆ rest
+      by (rule Logic.separating_left_commutative)
+    have enter: ?P ⊢ flag old ⋆ (flag False −∗ ?pre)
+      by (simp only: shuffled; rule Logic.separating_monotone[OF subset_refl inner])
+    have split: ?pre ⊢ pre0 ⋆ ?R
+      by (simp add: Logic.separating_associative Logic.separating_commutative
+        Logic.separating_left_commutative)
+    have wrapped: pre0 ⊢ 𝒲𝒫[H, machine_interp full] sequential d {λ_. ?R −∗ ?post}
+      by (rule Logic.program_weakest_consequence[OF contract]; intro;
+        simp flip: Logic.separating_adjunction;
+        simp add: Logic.separating_associative Logic.separating_commutative
+          Logic.separating_left_commutative)
+    have executes: ?pre ⊢ 𝒲𝒫[H, machine_interp full] sequential d {λ_. ?post}
+      by (rule Logic.program_weakest_frame_wand[OF split wrapped])
+    have flagged: ?post ⊩[machine_interp full]
+        (read branch_taken ∘ fst : configuration → bool) = False
+      by (rule Logic.forces_right; rule Logic.forces_left; rule flag_reads)
+    have falls: ?post ⊢ PC ↦[full] address ⋆ (PC ↦[full] (address + 4) −∗
+        PC ↦[full] (address + 4) ⋆ flag False ⋆ ?C ⋆ post0 ⋆ rest)
+      by (rule Logic.separating_monotone[OF subset_refl];
+        simp flip: Logic.separating_adjunction;
+        simp add: Logic.separating_associative Logic.separating_commutative
+          Logic.separating_left_commutative)
+    show ?thesis
+      by (rule wp_a64_step_generic[where target = address,
+          OF aligned exclusive counter bytes decoded write_flag read_flag enter executes flagged];
+        intro; try (rule falls); simp)
+  qed
+
+  /// A fetched instruction that branches, for any assertion `flag` that owns the
+  /// branch-taken flag: the contract of its decoding takes the clear flag and the
+  /// program counter to the set flag and the target, and the step leaves them
+  /// there beside the owned code.
+  lemma wp_a64_step_branch_generic:
+      fixes H : relation machine_request machine_response
+        and full p : π
+        and dispatch : word 32 → machine unit
+        and d : machine unit
+        and address target : word 64
+        and w : word 32
+        and ws : list (word 32)
+        and old : bool
+        and flag : bool → set (machine_resource π)
+        and pre0 post0 rest : set (machine_resource π)
+    assumes aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and decoded: dispatch w = d
+        and write_flag: ∀R value Q'. R ⊢ flag old ⋆ (flag value −∗ Q' ()) ⇒
+          R ⊢ 𝒲𝒫[H, machine_interp full]
+            sequential (write_register branch_taken value : machine unit) {Q'}
+        and read_flag: ∀R value Q'.
+          R ⊩[machine_interp full] (read branch_taken ∘ fst : configuration → bool) = value ⇒
+            R ⊢ Q' value ⇒ R ⊢ 𝒲𝒫[H, machine_interp full]
+              sequential (read_register branch_taken : machine bool) {Q'}
+        and flag_reads: ∀b. flag b ⊩[machine_interp full]
+          (read branch_taken ∘ fst : configuration → bool) = b
+        and contract: flag False ⋆ PC ↦[full] address ⋆ pre0 ⊢
+          𝒲𝒫[H, machine_interp full] sequential d
+            {λ_. flag True ⋆ PC ↦[full] target ⋆ post0}
+      shows PC ↦[full] address ⋆
+          flag old ⋆ Code[resize address] ↦[p] (w # ws) ⋆ pre0 ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_step dispatch)
+          {λ_. flag True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] (w # ws) ⋆ post0 ⋆ rest}
+  proof -
+    let ?C = (Code[resize address] ↦[p] (w # ws))
+    let ?P = PC ↦[full] address ⋆ flag old ⋆ ?C ⋆ pre0 ⋆ rest
+    let ?pre = flag False ⋆ PC ↦[full] address ⋆ pre0 ⋆ ?C ⋆ rest
+    let ?post = flag True ⋆ PC ↦[full] target ⋆ ?C ⋆ post0 ⋆ rest
+    have counter: ?P ⊩[machine_interp full] (read pc ∘ fst : configuration → word 64) = address
+      by (rule Logic.forces_left; rule counter_reads)
+    have bytes: ?P ⊩[machine_interp full]
+        (λ(s, contents). read_bytes contents (resize address) 4) = word_bytes w
+      by (rule Logic.forces_right; rule Logic.forces_right; rule Logic.forces_left;
+        rule code_bytes_forced)
+    have inner: PC ↦[full] address ⋆ ?C ⋆ pre0 ⋆ rest ⊢ flag False −∗ ?pre
+      by (simp flip: Logic.separating_adjunction;
+        simp add: Logic.separating_associative Logic.separating_commutative
+          Logic.separating_left_commutative)
+    have shuffled: ?P = flag old ⋆ PC ↦[full] address ⋆ ?C ⋆ pre0 ⋆ rest
+      by (rule Logic.separating_left_commutative)
+    have enter: ?P ⊢ flag old ⋆ (flag False −∗ ?pre)
+      by (simp only: shuffled; rule Logic.separating_monotone[OF subset_refl inner])
+    have split: ?pre ⊢ (flag False ⋆ PC ↦[full] address ⋆ pre0) ⋆ ?C ⋆ rest
+      by (simp add: Logic.separating_associative Logic.separating_commutative
+        Logic.separating_left_commutative)
+    have wrapped: flag False ⋆ PC ↦[full] address ⋆ pre0 ⊢
+        𝒲𝒫[H, machine_interp full] sequential d {λ_. ?C ⋆ rest −∗ ?post}
+      by (rule Logic.program_weakest_consequence[OF contract]; intro;
+        simp flip: Logic.separating_adjunction;
+        simp add: Logic.separating_associative Logic.separating_commutative
+          Logic.separating_left_commutative)
+    have executes: ?pre ⊢ 𝒲𝒫[H, machine_interp full] sequential d {λ_. ?post}
+      by (rule Logic.program_weakest_frame_wand[OF split wrapped])
+    have flagged: ?post ⊩[machine_interp full]
+        (read branch_taken ∘ fst : configuration → bool) = True
+      by (rule Logic.forces_left; rule flag_reads)
+    show ?thesis
+      by (rule wp_a64_step_generic[where target = target,
+          OF aligned exclusive counter bytes decoded write_flag read_flag enter executes flagged];
+        intro; try (rule subset_refl); simp)
+  qed
+
+  /// The step of a fetched instruction that does not branch, on the owned
+  /// branch-taken flag: the program counter advances by four and the flag is
+  /// clear, beside the owned code and the contract's postcondition. The
+  /// contract is that of the decoding of the fetched word, `dispatch w = d`,
+  /// for the computation `d` that leaves the program counter and the flag
+  /// alone, and the counter's share is the exclusive one `full`.
+  lemma wp_a64_step_fall_through:
+      fixes H : relation machine_request machine_response
+        and full p : π
+        and dispatch : word 32 → machine unit
+        and d : machine unit
+        and address : word 64
+        and w : word 32
+        and ws : list (word 32)
+        and old : bool
+        and pre0 post0 rest : set (machine_resource π)
+    assumes aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and decoded: dispatch w = d
+        and contract: pre0 ⊢ 𝒲𝒫[H, machine_interp full] sequential d {λ_. post0}
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆ Code[resize address] ↦[p] (w # ws) ⋆ pre0 ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_step dispatch)
+          {λ_. PC ↦[full] (address + 4) ⋆ BranchTaken ↦[full] False ⋆
+            Code[resize address] ↦[p] (w # ws) ⋆ post0 ⋆ rest}
+  proof -
+    have written: ∀R value Q'.
+          R ⊢ BranchTaken ↦[full] old ⋆ (BranchTaken ↦[full] value −∗ Q' ()) ⇒
+        R ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential (write_register branch_taken value : machine unit) {Q'}
+      by (intro; rule wp_write_branch_taken[where old = old, OF exclusive]; assumption)
+    have read: ∀R value Q'. R ⊩[machine_interp full]
+          (read branch_taken ∘ fst : configuration → bool) = value ⇒
+        R ⊢ Q' value ⇒ R ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential (read_register branch_taken : machine bool) {Q'}
+      by (intro; rule wp_read_branch_taken; assumption)
+    have flag_reads: ∀b. BranchTaken ↦[full] b ⊩[machine_interp full]
+        (read branch_taken ∘ fst : configuration → bool) = b
+      by (intro; rule branch_taken_reads)
+    show ?thesis
+      by (rule wp_a64_step_fall_through_generic[where flag = (λb. BranchTaken ↦[full] b),
+          OF aligned exclusive decoded written read flag_reads contract])
+  qed
+
+  /// The step of a fetched instruction that branches, on the owned
+  /// branch-taken flag: the contract of its decoding takes the clear flag and
+  /// the program counter to the set flag and the target, and the step leaves
+  /// them there beside the owned code and the contract's postcondition.
+  lemma wp_a64_step_branch:
+      fixes H : relation machine_request machine_response
+        and full p : π
+        and dispatch : word 32 → machine unit
+        and d : machine unit
+        and address target : word 64
+        and w : word 32
+        and ws : list (word 32)
+        and old : bool
+        and pre0 post0 rest : set (machine_resource π)
+    assumes aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and decoded: dispatch w = d
+        and contract: BranchTaken ↦[full] False ⋆ PC ↦[full] address ⋆ pre0 ⊢
+          𝒲𝒫[H, machine_interp full] sequential d
+            {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆ post0}
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆ Code[resize address] ↦[p] (w # ws) ⋆ pre0 ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_step dispatch)
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] (w # ws) ⋆ post0 ⋆ rest}
+  proof -
+    have written: ∀R value Q'.
+          R ⊢ BranchTaken ↦[full] old ⋆ (BranchTaken ↦[full] value −∗ Q' ()) ⇒
+        R ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential (write_register branch_taken value : machine unit) {Q'}
+      by (intro; rule wp_write_branch_taken[where old = old, OF exclusive]; assumption)
+    have read: ∀R value Q'. R ⊩[machine_interp full]
+          (read branch_taken ∘ fst : configuration → bool) = value ⇒
+        R ⊢ Q' value ⇒ R ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential (read_register branch_taken : machine bool) {Q'}
+      by (intro; rule wp_read_branch_taken; assumption)
+    have flag_reads: ∀b. BranchTaken ↦[full] b ⊩[machine_interp full]
+        (read branch_taken ∘ fst : configuration → bool) = b
+      by (intro; rule branch_taken_reads)
+    show ?thesis
+      by (rule wp_a64_step_branch_generic[where flag = (λb. BranchTaken ↦[full] b),
+          OF aligned exclusive decoded written read flag_reads contract])
+  qed
+
+  /// The step of a fetched instruction that resolves whether it branches, on
+  /// the owned branch-taken flag: a conditional branch, a compare-and-branch
+  /// or a test-and-branch, whose decoding leaves the flag at its resolved value
+  /// `taken` and the program counter at `exit`. The step leaves the counter at
+  /// `exit` if the branch was taken and four bytes on if it was not. The two
+  /// cases of [`ResourceHeap.wp_a64_step_fall_through`] and
+  /// [`ResourceHeap.wp_a64_step_branch`] are the instances where `taken` is
+  /// false and true.
+  lemma wp_a64_step_resolved:
+      fixes H : relation machine_request machine_response
+        and full p : π
+        and dispatch : word 32 → machine unit
+        and d : machine unit
+        and address exit : word 64
+        and w : word 32
+        and ws : list (word 32)
+        and old taken : bool
+        and pre0 post0 rest : set (machine_resource π)
+    assumes aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and decoded: dispatch w = d
+        and contract: BranchTaken ↦[full] False ⋆ PC ↦[full] address ⋆ pre0 ⊢
+          𝒲𝒫[H, machine_interp full] sequential d
+            {λ_. BranchTaken ↦[full] taken ⋆ PC ↦[full] exit ⋆ post0}
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆ Code[resize address] ↦[p] (w # ws) ⋆ pre0 ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_step dispatch)
+          {λ_. BranchTaken ↦[full] taken ⋆
+            PC ↦[full] (if taken then exit else exit + 4) ⋆
+            Code[resize address] ↦[p] (w # ws) ⋆ post0 ⋆ rest}
+  proof -
+    let ?C = (Code[resize address] ↦[p] (w # ws))
+    let ?P = PC ↦[full] address ⋆ BranchTaken ↦[full] old ⋆ ?C ⋆ pre0 ⋆ rest
+    let ?pre = BranchTaken ↦[full] False ⋆ PC ↦[full] address ⋆ pre0 ⋆ ?C ⋆ rest
+    let ?post = BranchTaken ↦[full] taken ⋆ PC ↦[full] exit ⋆ ?C ⋆ post0 ⋆ rest
+    let ?final = BranchTaken ↦[full] taken ⋆
+      PC ↦[full] (if taken then exit else exit + 4) ⋆ ?C ⋆ post0 ⋆ rest
+    have next_false: taken = False ⇒ (if taken then exit else exit + 4) = exit + 4
+      by (intro; simp)
+    have next_true: taken = True ⇒ (if taken then exit else exit + 4) = exit
+      by (intro; simp)
+    have written: ∀R value Q'.
+          R ⊢ BranchTaken ↦[full] old ⋆ (BranchTaken ↦[full] value −∗ Q' ()) ⇒
+        R ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential (write_register branch_taken value : machine unit) {Q'}
+      by (intro; rule wp_write_branch_taken[where old = old, OF exclusive]; assumption)
+    have read: ∀R value Q'. R ⊩[machine_interp full]
+          (read branch_taken ∘ fst : configuration → bool) = value ⇒
+        R ⊢ Q' value ⇒ R ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential (read_register branch_taken : machine bool) {Q'}
+      by (intro; rule wp_read_branch_taken; assumption)
+    have flag_reads: ∀b. BranchTaken ↦[full] b ⊩[machine_interp full]
+        (read branch_taken ∘ fst : configuration → bool) = b
+      by (intro; rule branch_taken_reads)
+    have counter: ?P ⊩[machine_interp full] (read pc ∘ fst : configuration → word 64) = address
+      by (rule Logic.forces_left; rule counter_reads)
+    have bytes: ?P ⊩[machine_interp full]
+        (λ(s, contents). read_bytes contents (resize address) 4) = word_bytes w
+      by (rule Logic.forces_right; rule Logic.forces_right; rule Logic.forces_left;
+        rule code_bytes_forced)
+    have inner: PC ↦[full] address ⋆ ?C ⋆ pre0 ⋆ rest ⊢ BranchTaken ↦[full] False −∗ ?pre
+      by (simp flip: Logic.separating_adjunction;
+        simp add: Logic.separating_associative Logic.separating_commutative
+          Logic.separating_left_commutative)
+    have shuffled: ?P = BranchTaken ↦[full] old ⋆ PC ↦[full] address ⋆ ?C ⋆ pre0 ⋆ rest
+      by (rule Logic.separating_left_commutative)
+    have enter: ?P ⊢ BranchTaken ↦[full] old ⋆ (BranchTaken ↦[full] False −∗ ?pre)
+      by (simp only: shuffled; rule Logic.separating_monotone[OF subset_refl inner])
+    have split: ?pre ⊢ (BranchTaken ↦[full] False ⋆ PC ↦[full] address ⋆ pre0) ⋆ ?C ⋆ rest
+      by (simp add: Logic.separating_associative Logic.separating_commutative
+        Logic.separating_left_commutative)
+    have wrapped: BranchTaken ↦[full] False ⋆ PC ↦[full] address ⋆ pre0 ⊢
+        𝒲𝒫[H, machine_interp full] sequential d {λ_. ?C ⋆ rest −∗ ?post}
+      by (rule Logic.program_weakest_consequence[OF contract]; intro;
+        simp flip: Logic.separating_adjunction;
+        simp add: Logic.separating_associative Logic.separating_commutative
+          Logic.separating_left_commutative)
+    have executes: ?pre ⊢ 𝒲𝒫[H, machine_interp full] sequential d {λ_. ?post}
+      by (rule Logic.program_weakest_frame_wand[OF split wrapped])
+    have flagged: ?post ⊩[machine_interp full]
+        (read branch_taken ∘ fst : configuration → bool) = taken
+      by (rule Logic.forces_left; rule flag_reads)
+    have leading: ?post = PC ↦[full] exit ⋆ BranchTaken ↦[full] taken ⋆ ?C ⋆ post0 ⋆ rest
+      by (rule Logic.separating_left_commutative)
+    have falls: taken = False ⇒
+        ?post ⊢ PC ↦[full] exit ⋆ (PC ↦[full] (exit + 4) −∗ ?final)
+    proof -
+      assume no_branch: taken = False
+      show ?thesis
+        by (simp only: next_false[OF no_branch] leading;
+          rule Logic.separating_monotone[OF subset_refl];
+          simp flip: Logic.separating_adjunction;
+          simp add: Logic.separating_associative Logic.separating_commutative
+            Logic.separating_left_commutative)
+    qed
+    have branches: taken = True ⇒ ?post ⊢ ?final
+    proof -
+      assume branch: taken = True
+      show ?thesis
+        by (simp only: next_true[OF branch]; rule subset_refl)
+    qed
+    show ?thesis
+      by (rule wp_a64_step_generic[where target = exit,
+          OF aligned exclusive counter bytes decoded written read enter executes flagged];
+        intro; try (rule falls; assumption); try (rule branches; assumption))
+  qed
+end

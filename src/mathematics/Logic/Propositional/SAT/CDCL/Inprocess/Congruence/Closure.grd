@@ -1,0 +1,336 @@
+/// Gate congruence closure: the classes of literals that and gates over
+/// equivalent inputs make equivalent, with the clauses that derive them.
+///
+/// The and gates found in a pass ([`gates`]) are closed by the congruence
+/// closure of [`theory@Logic.Congruence.Closure`], over the literal codes as
+/// its elements. Each gate `x ↔ a₁ ∧ … ∧ aₙ` is an application with output
+/// `x`, and since conjunction is commutative and idempotent ([`gate_laws`]),
+/// its normal form under the classes of the literals is the conjunction of
+/// the sorted representatives of its inputs without repetition; a gate whose
+/// inputs lie in one class equals that class. Gates
+/// of one normal form have equivalent outputs, and merging two classes
+/// re-normalises only the gates using the smaller, so chains of congruent
+/// gates close in one pass, as in CaDiCaL's congruence closure (Biere,
+/// Fazekas, Fleury and Froleyks, *Clausal congruence closure*, 2024).
+///
+/// Every equivalence `x ↔ y` found is derived as the two clauses `¬x ∨ y`
+/// and `x ∨ ¬y`, each by reverse unit propagation, and only then merged
+/// ([`with_equivalence`], [`close_gates`]). The `i`-th equivalence derived
+/// in a pass is recorded in the [state of the closure][`type@merging`] with
+/// the identifiers of its two clauses, and both its merges, of `x` with
+/// `y` and of `¬x` with `¬y`, label their edges of the proof forest
+/// `Hypothesis i`: here a hypothesis is the `i`-th derived equivalence, not
+/// an equation given at the start, of which a pass has none. Merging the
+/// complements too keeps the classes closed under complement, with the
+/// class of `¬l` led by the complement of the leader of the class of `l`,
+/// since the sizes of the two classes agree. A path between two literals
+/// of one class in the proof forest
+/// ([`Logic.Congruence.Explanation.meeting_paths`]) is a chain of
+/// equivalences, each edge making its next literal true by one of its
+/// equivalence's clauses ([`chain_hints`]).
+///
+/// To derive `¬x ∨ y` for congruent gates, the hints assume `x` true and
+/// `y` false: the binary clauses `¬x ∨ aᵢ` of the gate of `x` make its
+/// inputs true, chains make true each input of the gate of `y` from the
+/// input of its class, and the base clause `y ∨ ¬b₁ ∨ … ∨ ¬bₙ` of the gate
+/// of `y` is falsified ([`derivation_hints`]). A gate equal to a class is
+/// treated alike, with the literal of the class in place of the other gate.
+/// The checker rejects a hint already satisfied, so a hint making true a
+/// literal true already is left out ([`step_hints`]). Hints cite the clauses
+/// of the gates and those of earlier equivalences, whose identifiers follow
+/// one another from the first identifier the pass gives. The derivations
+/// are returned in order ([`gate_equivalences`]), and the pass derives
+/// them. Gates with complementary inputs, and classes that would meet their
+/// complements, which would call for unit clauses, are left alone.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Closure where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.UnionFind.Basic as UnionFind
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Congruence.Basic
+open import Logic.Congruence.Closure
+open import Logic.Congruence.Explanation
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Order.Linear
+
+/// The gates of a pass.
+section Gates
+
+/// The connective of a gate.
+data connective =
+  /// Conjunction: an and gate, or an or gate by the complement of its output.
+    Conjunction
+  deriving decidable_order
+
+/// The and gates found in a pass, numbered in the order found.
+structure gates = Gates
+  /// The node of each gate: the conjunction of its inputs, in increasing
+  /// order of their codes.
+  table : term_table connective,
+  /// The output literal of each gate.
+  outputs : Array.array ℕ,
+  /// The identifiers of the clauses of each gate: its base clause, then the
+  /// binary clause of each input, in the order of the inputs.
+  justifications : Array.array (list ℕ),
+  /// For each literal code, one more than the number of the gate whose
+  /// output it is, or zero.
+  defining : Array.array ℕ
+
+/// No gates, for the literals of `n` variables.
+def no_gates : ℕ → gates where
+  no_gates n = Gates Array.empty Array.empty Array.empty (Array.make (n + n) 0)
+
+/// Add the gate with output `l`, the inputs `inputs` in increasing order,
+/// and the clause identifiers `justification`.
+def add_gate : gates → ℕ → list ℕ → list ℕ → gates where
+  add_gate gs l inputs justification =
+    (let k = Array.length (table gs) in
+     Gates (Array.push (table gs) (Apply Conjunction inputs)) (Array.push (outputs gs) l)
+       (Array.push (justifications gs) justification) (Array.set (defining gs) l (Suc k)))
+
+/// The output of gate `k`.
+def output_of : gates → ℕ → ℕ where
+  output_of gs k = default 0 (Array.get (outputs gs) k)
+
+/// The inputs of gate `k`.
+def inputs_of : gates → ℕ → list ℕ where
+  inputs_of gs k = (case Array.get (table gs) k of Nothing ⇒ [] | Just n ⇒ arguments n)
+
+/// The clause identifiers of gate `k`: its base clause, then the binary
+/// clause of each input.
+def justification_of : gates → ℕ → list ℕ where
+  justification_of gs k = default [] (Array.get (justifications gs) k)
+
+/// The laws of the connectives: conjunction is commutative and idempotent.
+fun gate_laws : connective → law where
+  gate_laws Conjunction = Semilattice
+
+/// Hints.
+section Hints
+
+/// The identifier of the clause of equivalence `i`, of the literals `x` and
+/// `y` with the clauses `¬x ∨ y` and `x ∨ ¬y`, that makes the other end of
+/// one of its edges true when its end `u` is: `¬x ∨ y` from `x` or from
+/// `¬y`, and `x ∨ ¬y` from `y` or from `¬x`.
+def implication : Array.array (ℕ × ℕ × ℕ × ℕ) → ℕ → ℕ → ℕ where
+  implication equivalences i u =
+    (case Array.get equivalences i of
+       Nothing ⇒ 0
+     | Just (x, y, forward, backward) ⇒ (if u == x || u == complement y then forward else backward))
+
+/// Make `w` true from the true literal `u` across an edge of the proof
+/// forest labelled `why`, adding the clause to the hints, reversed, unless
+/// `w` is true already. Every edge of a pass is labelled with its
+/// equivalence.
+def step_hints : Array.array (ℕ × ℕ × ℕ × ℕ) → ℕ → ℕ → reason → Stamp.stamps → list ℕ →
+    Stamp.stamps × list ℕ where
+  step_hints equivalences u w why marks hints =
+    (if Stamp.marked marks w then (marks, hints)
+     else
+       (case why of
+          Hypothesis i ⇒ (Stamp.mark marks w, implication equivalences i u # hints)
+        | Congruence ⇒ (marks, hints)))
+
+/// Follow edges of the proof forest from their lower ends to their upper
+/// ends, from a true literal.
+fun climb_hints : Array.array (ℕ × ℕ × ℕ × ℕ) → list (ℕ × ℕ × reason) → Stamp.stamps →
+    list ℕ → Stamp.stamps × list ℕ where
+  climb_hints equivalences [] marks hints = (marks, hints) |
+  climb_hints equivalences ((u, w, why) # edges) marks hints =
+    (let (marks1, hints1) = step_hints equivalences u w why marks hints in
+     climb_hints equivalences edges marks1 hints1)
+
+/// Follow edges of the proof forest from their upper ends to their lower
+/// ends, from a true literal.
+fun descend_hints : Array.array (ℕ × ℕ × ℕ × ℕ) → list (ℕ × ℕ × reason) → Stamp.stamps →
+    list ℕ → Stamp.stamps × list ℕ where
+  descend_hints equivalences [] marks hints = (marks, hints) |
+  descend_hints equivalences ((u, w, why) # edges) marks hints =
+    (let (marks1, hints1) = step_hints equivalences w u why marks hints in
+     descend_hints equivalences edges marks1 hints1)
+
+/// Make `b` true from the true literal `a` of its class, along the path
+/// between them in the proof forest: up from `a` to their nearest common
+/// ancestor, then down to `b`.
+def chain_hints : Array.array (maybe (ℕ × reason)) → Array.array (ℕ × ℕ × ℕ × ℕ) → ℕ → ℕ →
+    Stamp.stamps → list ℕ → Stamp.stamps × list ℕ where
+  chain_hints forest equivalences a b marks hints =
+    (let (up, down) = meeting_paths forest a b in
+     let (marks1, hints1) = climb_hints equivalences up marks hints in
+     descend_hints equivalences (reverse down) marks1 hints1)
+
+/// Make the inputs of a gate true from its true output by their binary
+/// clauses, whose identifiers are given in the same order, leaving out
+/// those true already.
+fun input_hints : list ℕ → list ℕ → Stamp.stamps → list ℕ → Stamp.stamps × list ℕ where
+  input_hints [] ids marks hints = (marks, hints) |
+  input_hints (a # inputs) [] marks hints = (marks, hints) |
+  input_hints (a # inputs) (i # ids) marks hints =
+    (if Stamp.marked marks a then input_hints inputs ids marks hints
+     else input_hints inputs ids (Stamp.mark marks a) (i # hints))
+
+/// Record each of the literals under the representative of its class.
+fun witness_inputs : UnionFind.union_find → list ℕ → Array.array ℕ → Array.array ℕ where
+  witness_inputs parts [] witnesses = witnesses |
+  witness_inputs parts (a # rest) witnesses =
+    witness_inputs parts rest (Array.set witnesses (UnionFind.find parts a) a)
+
+/// Make each of the literals true, unless it is true already, from the
+/// true literal recorded under the representative of its class.
+fun reach_inputs : Array.array (maybe (ℕ × reason)) → Array.array (ℕ × ℕ × ℕ × ℕ) →
+    UnionFind.union_find → Array.array ℕ → list ℕ → Stamp.stamps → list ℕ →
+    Stamp.stamps × list ℕ where
+  reach_inputs forest equivalences parts witnesses [] marks hints = (marks, hints) |
+  reach_inputs forest equivalences parts witnesses (b # rest) marks hints =
+    (if Stamp.marked marks b then
+       reach_inputs forest equivalences parts witnesses rest marks hints
+     else
+       (let a = default b (Array.get witnesses (UnionFind.find parts b)) in
+        let (marks1, hints1) = chain_hints forest equivalences a b marks hints in
+        reach_inputs forest equivalences parts witnesses rest marks1 hints1))
+
+/// One end of an equivalence.
+data endpoint =
+  /// The output of the gate with the given number.
+    Output ℕ
+  /// A literal standing for its class.
+  | Plain ℕ
+
+/// The literal of an end.
+fun endpoint_literal : gates → endpoint → ℕ where
+  endpoint_literal gs (Output k) = output_of gs k |
+  endpoint_literal gs (Plain l) = l
+
+/// The hints deriving `¬s ∨ t` for the literals `s` of the end `source` and
+/// `t` of the end `target`, whose gates have inputs of the same classes, or
+/// whose gate has inputs of the class of the literal: with `s` true and `t`
+/// false, the binary clauses of the gate of `source` make its inputs true,
+/// chains make true the inputs of the gate of `target`, or its literal, and
+/// the base clause of that gate, or the last link of the chain, is
+/// falsified. The result is the hints, the marks and the recorded literals.
+def derivation_hints : gates → closure connective → Array.array (ℕ × ℕ × ℕ × ℕ) → Stamp.stamps →
+    Array.array ℕ → endpoint → endpoint → list ℕ × Stamp.stamps × Array.array ℕ where
+  derivation_hints gs st equivalences marks witnesses source target =
+    (let parts = classes st in
+     let s = endpoint_literal gs source in
+     let t = endpoint_literal gs target in
+     let marks0 = Stamp.mark (Stamp.mark (Stamp.reset marks) s) (complement t) in
+     let (sources, marks1, hints1) =
+       (case source of
+          Output g ⇒
+            (let ins = inputs_of gs g in
+             let (m, h) = input_hints ins (drop 1 (justification_of gs g)) marks0 [] in
+             (ins, m, h))
+        | Plain l ⇒ ([l], marks0, [])) in
+     let witnesses1 = witness_inputs parts sources witnesses in
+     let (targets, base) =
+       (case target of
+          Output h ⇒ (inputs_of gs h, take 1 (justification_of gs h))
+        | Plain l ⇒ ([l], [])) in
+     let (marks2, hints2) =
+       reach_inputs (forest st) equivalences parts witnesses1 targets marks1 hints1 in
+     (reverse (base ++ hints2), marks2, witnesses1))
+
+/// The ends of the equivalence of the gate output `a` and the literal `b`
+/// that the closure found: the gate of `a` and the class of `b`, when the
+/// inputs of the gate of `a` lie in that class, or the gates of `a` and `b`,
+/// when their keys agree.
+def equivalence_ends : gates → UnionFind.union_find → ℕ → ℕ → maybe (endpoint × endpoint) where
+  equivalence_ends gs parts a b =
+    (case default 0 (Array.get (defining gs) a) of
+       Zero ⇒ Nothing
+     | Suc g ⇒
+         (let key = representative_set parts (inputs_of gs g) in
+          case key of
+            [r] ⇒ (if r == UnionFind.find parts b then Just (Output g, Plain b) else Nothing)
+          | _ ⇒
+              (case default 0 (Array.get (defining gs) b) of
+                 Zero ⇒ Nothing
+               | Suc h ⇒
+                   (if key == representative_set parts (inputs_of gs h)
+                    then Just (Output g, Output h) else Nothing))))
+
+/// Closure.
+section Closure
+
+/// The state of the closure of a pass.
+structure merging = Merging
+  /// The classes, signatures, use lists, proof forest and pending
+  /// equations.
+  state : closure connective,
+  /// The equivalences derived so far, numbered in order: for each, its
+  /// literals `x` and `y` and the identifiers of `¬x ∨ y` and `x ∨ ¬y`.
+  equivalences : Array.array (ℕ × ℕ × ℕ × ℕ),
+  /// The literals made true by the hints of a derivation.
+  marks : Stamp.stamps,
+  /// A true literal under the representative of each class, for hints.
+  witnesses : Array.array ℕ,
+  /// The derivations so far, in reverse order: the two literals of each
+  /// clause and its hints.
+  derived : list ((ℕ × ℕ) × list ℕ)
+
+/// The closure with the pending equations `pending`.
+def with_pending : list (ℕ × ℕ × reason) → closure connective → closure connective where
+  with_pending rest st = Closure (classes st) (signatures st) (uses st) (forest st) rest
+
+/// Derive the equivalence of the literals `a` and `b` whose ends are
+/// `source` and `target`, as the next equivalence, whose clauses have the
+/// identifiers following `first` and the earlier equivalences' clauses, and
+/// merge both its classes and those of the complements in the closure `st`,
+/// which takes the place of that of `m`.
+def with_equivalence : gates → ℕ → merging → closure connective → ℕ → ℕ → endpoint → endpoint →
+    merging where
+  with_equivalence gs first m st a b source target =
+    (let (forward, marks1, witnesses1) =
+       derivation_hints gs st (equivalences m) (marks m) (witnesses m) source target in
+     let (backward, marks2, witnesses2) =
+       derivation_hints gs st (equivalences m) marks1 witnesses1 target source in
+     let i = Array.length (equivalences m) in
+     let identifier = first + i + i in
+     let once = merge gate_laws (table gs) (outputs gs) st a b (Hypothesis i) in
+     let merged =
+       merge gate_laws (table gs) (outputs gs) once (complement a) (complement b) (Hypothesis i) in
+     Merging merged (Array.push (equivalences m) (a, b, identifier, Suc identifier)) marks2
+       witnesses2 (((a, complement b), backward) # ((complement a, b), forward) # derived m))
+
+/// Merge the pending equations of the closure of the gates of a pass over
+/// `n` variables, at most `fuel` of them, deriving each equivalence first.
+/// An equation already within a class, between a class and its complement,
+/// of one variable, or whose ends the gates do not give, is dropped.
+fun close_gates : ℕ → gates → ℕ → ℕ → merging → merging where
+  close_gates Zero gs n first m = m |
+  close_gates (Suc fuel) gs n first m =
+    (case pending (state m) of
+       [] ⇒ m
+     | (a, b, why) # rest ⇒
+         (let st = with_pending rest (state m) in
+          let parts = classes st in
+          let ra = UnionFind.find parts a in
+          let fresh = notb (ra == UnionFind.find parts b) &&
+            notb (ra == UnionFind.find parts (complement b)) &&
+            notb (variable a == variable b) && a <? n + n && b <? n + n in
+          let ends = (if fresh then equivalence_ends gs parts a b else Nothing) in
+          case ends of
+            Nothing ⇒ close_gates fuel gs n first (with_state st m)
+          | Just (source, target) ⇒
+              close_gates fuel gs n first (with_equivalence gs first m st a b source target)))
+
+/// The equivalences of the outputs of congruent gates among the gates `gs`
+/// over `n` variables, merging at most `fuel` pending equations, as the
+/// clauses of two literals to derive in order, each with its hints, where
+/// the clauses are given the identifiers from `first` on.
+def gate_equivalences : ℕ → ℕ → ℕ → gates → list ((ℕ × ℕ) × list ℕ) where
+  gate_equivalences fuel n first gs =
+    (let st = start gate_laws (n + n) (table gs) (outputs gs) [] in
+     let m = close_gates fuel gs n first
+       (Merging st Array.empty (Stamp.make_stamps (n + n)) (Array.make (n + n) 0) []) in
+     reverse (derived m))

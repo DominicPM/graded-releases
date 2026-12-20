@@ -1,0 +1,329 @@
+/// Data-modification statements over the core language: `INSERT`,
+/// `DELETE`, `UPDATE`, `MERGE` and their sequences.
+///
+/// A [`statement`] changes an instance of the named tables, and
+/// [`execute`] `dialect K D s` is the set of its possible outcomes on the
+/// instance `D` under the catalog `K`: a new instance, or a failure. Every
+/// query and expression a statement holds is evaluated by the core semantics
+/// of [`theory@Language.SQL.Core.Denotation`] on the instance before the
+/// statement, in the empty environment, so a statement reads the tables as
+/// they were when it began:
+///
+/// - `INSERT INTO t q` adds the rows of `q` to `t`; `VALUES` is the literal
+///   query, and `INSERT INTO t TABLE t` doubles `t`.
+/// - `DELETE FROM t WHERE c` keeps the rows of `t` on which `c` is false or
+///   unknown ([`kept_rows`]), evaluating `c` on each row in any order.
+/// - `UPDATE t SET $i₁ = e₁, …, $iₙ = eₙ WHERE c` replaces each row on which
+///   `c` is true by the row with the listed columns set to the values of
+///   their expressions ([`updated_row`]). The [assignments][`assignment`]
+///   are simultaneous: every expression reads the row before the update, so
+///   `SET $0 = $1, $1 = $0` swaps two columns.
+/// - `MERGE INTO t USING q ON c …` updates or deletes the target rows that
+///   exactly one source row matches, inserts rows for the source rows that
+///   match none, and fails with `Cardinality` when a target row has several
+///   matches ([`merged_rows`], [`merge_several_matches`]).
+/// - [`Sequence`] `s s'` runs `s'` on the instance `s` leaves.
+///
+/// Constraints are checked at the end of each statement, as immediate
+/// constraints are ([`commit`]): a statement whose result is not
+/// [`legal`] for the catalog fails with `ConstraintViolation`. A failure
+/// carries no instance, so a failing statement, or a sequence one of whose
+/// statements fails, leaves no partial change behind: rolling back is the
+/// absence of a result ([`fail_in_store`]), and every result is legal
+/// ([`execute_legal`]). A failure of a condition or a query, such as a
+/// scalar subquery with several rows, likewise fails the whole statement.
+/// [`theory@Language.SQL.Modification.Examples`] gives closed examples with
+/// their exact sets of outcomes.
+///
+/// The fragment is deliberately small. Referential actions such as
+/// `ON DELETE CASCADE`, deferred constraints, triggers, defaults and
+/// generated columns, `RETURNING` and concurrent transactions are not
+/// modelled. A row that does not fit its table's column types, including a
+/// NULL in a column the schema declares non-nullable, is rejected as a
+/// constraint violation; the implicit casts an engine may apply to inserted
+/// data are not modelled. Agreement with any database engine or with the
+/// ISO standard is not claimed. Everything holds at grade `I`.
+theory Language.SQL.Modification.Basic where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Relation as ListRelation
+open import Data.Maybe.Basic as Maybe
+open import Data.Multiset.Basic as Multiset
+import Data.Multiset.Bind as Bind
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Function.Update
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Constraint.Basic
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Modification.Assignment
+open import Language.SQL.Modification.Merge
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// The statements.
+section Statements
+
+/// Data-modification statements on tables named by `τ`.
+data statement τ
+  /// `INSERT INTO t q`: add the rows of the query to the table.
+  = Insert τ (query τ)
+  /// `DELETE FROM t WHERE c`: remove the rows on which the condition is
+  /// true.
+  | Delete τ (expression τ)
+  /// `UPDATE t SET $i₁ = e₁, …, $iₙ = eₙ WHERE c`: on each row on which the
+  /// condition is true, set each listed column to the value its expression
+  /// has on the row before the update.
+  | Update τ (list (assignment (query τ))) (expression τ)
+  /// `MERGE INTO t USING q ON c` with the action on target rows matched by
+  /// one source row and, for a `WHEN NOT MATCHED THEN INSERT VALUES (…)`
+  /// clause, the expressions of the row each unmatched source row inserts.
+  | Merge τ (query τ) (expression τ) (matched_action (query τ)) (maybe (list (expression τ)))
+  /// Run the first statement, then the second on the instance it leaves.
+  | Sequence (statement τ) (statement τ)
+
+/// The possible outcomes of a statement, and the check at its end.
+section Execution
+
+/// The rows a `DELETE` keeps: those on which its condition is false or
+/// unknown, the condition evaluated on each row in any order.
+def kept_rows : dialect → scalar meaning → multiset row → possible failure (multiset row) where
+  kept_rows dialect c M =
+    flat_each (λr. map_result (λx. keep_if (notb (truth x == Truth)) r) (evaluate dialect empty_environment r c)) M
+
+/// The row an `UPDATE` makes of `r`: when the condition is true on it, `r`
+/// with each listed column set to its expression's value on `r`, the
+/// expressions evaluated in any order; otherwise `r` itself.
+def updated_row : dialect → list (assignment meaning) → scalar meaning → row → possible failure row where
+  updated_row dialect assignments c r =
+    Outcome.bind (evaluate dialect empty_environment r c)
+      (λx. if truth x == Truth then map_result (assign r) (assignment_values dialect r assignments) else pure r)
+
+/// The check at the end of a statement: the instance when it is legal for
+/// the catalog, and the failure `ConstraintViolation` when it is not.
+def commit : catalog τ → (τ → multiset row) → possible failure (τ → multiset row) where
+  commit K D = {o | (legal K D ∧ o = Done D) ∨ (¬legal K D ∧ o = Fail ConstraintViolation)}
+
+/// Replace the rows of the table `t` by each possible result of `m`, then
+/// check the instance.
+def store : eq τ ⇒ catalog τ → (τ → multiset row) → τ → possible failure (multiset row) →
+    possible failure (τ → multiset row) where
+  store K D t m = Outcome.bind m (λM. commit K (D(t := M)))
+
+/// The possible outcomes of a statement on the instance `D` under the
+/// catalog `K`: a legal instance, or a failure.
+fun execute : eq τ ⇒ dialect → catalog τ → (τ → multiset row) → statement τ →
+    possible failure (τ → multiset row) where
+  execute dialect K D (Insert t q) = store K D t (map_result (D t + ·) (outcomes dialect D q empty_environment)) |
+  execute dialect K D (Delete t c) = store K D t (kept_rows dialect (scalar.map (outcomes dialect D) c) (D t)) |
+  execute dialect K D (Update t assignments c) =
+    store K D t
+      (each (updated_row dialect (List.map (assignment.map (outcomes dialect D)) assignments)
+         (scalar.map (outcomes dialect D) c)) (D t)) |
+  execute dialect K D (Merge t q c action insertion) =
+    store K D t
+      (Outcome.bind (outcomes dialect D q empty_environment)
+         (merged_rows dialect (scalar.map (outcomes dialect D) c) (matched_action.map (outcomes dialect D) action)
+            (Maybe.map (List.map (scalar.map (outcomes dialect D))) insertion) (D t))) |
+  execute dialect K D (Sequence first second) =
+    Outcome.bind (execute dialect K D first) (λE. execute dialect K E second)
+
+/// The check's outcomes, the legality of every result, the rows of
+/// conditions with a single value on each row, and the failure of a `MERGE`
+/// matching a target row twice.
+section Laws
+
+/// A legal instance passes the check.
+lemma commit_legal:
+  assumes legal_instance: legal K D
+    shows commit K D = pure D
+using legal_instance
+by (auto simp add: commit.def)
+
+/// An instance that is not legal fails the check.
+lemma commit_illegal:
+  assumes illegal: ¬legal K D
+    shows commit K D = fail ConstraintViolation
+using illegal
+by (auto simp add: commit.def)
+
+/// The check's only result is the instance itself, when it is legal.
+lemma done_in_commit [simp]:
+  shows Done E ∈ commit K D ⇔ E = D ∧ legal K D
+by (auto simp add: commit.def)
+
+/// The check's only failure is `ConstraintViolation`, when the instance is
+/// not legal.
+lemma fail_in_commit [simp]:
+  shows Fail e ∈ commit K D ⇔ e = ConstraintViolation ∧ ¬legal K D
+by (auto simp add: commit.def)
+
+/// Storing a single bag checks the instance with that bag in the table.
+lemma store_pure [simp]:
+  fixes τ : {eq}
+  shows store K D t (pure M) = commit K (D(t := M))
+by (simp add: store.def)
+
+/// A statement fails when computing the new rows fails, or when the
+/// instance holding some possible new rows is not legal; no failure carries
+/// a partial instance.
+lemma fail_in_store:
+  fixes τ : {eq}
+  shows Fail e ∈ store K D t m ⇔
+    Fail e ∈ m ∨ (∃M. Done M ∈ m ∧ e = ConstraintViolation ∧ ¬legal K (D(t := M)))
+by (auto simp add: store.def)
+
+/// Every instance a statement can leave is legal for the catalog.
+theorem execute_legal:
+    fixes τ : {eq}
+      and s : statement τ
+  assumes completed: Done E ∈ execute dialect K D s
+    shows legal K E
+using completed
+by (induct s arbitrary: D E) (auto simp add: store.def)
+
+/// Replacing a table of a legal instance by rows of the table's column
+/// types gives a legal instance when every declared constraint holds of
+/// the result.
+lemma legal_update:
+    fixes τ : {eq}
+      and t : τ
+  assumes legal_instance: legal K D
+      and rows: ∀r ∈# M. related datum_has_type (tables K t) r
+      and constrained: ∀c. c ∈ constraints K ⇒ satisfies (D(t := M)) c
+    shows legal K (D(t := M))
+using legal_instance rows constrained
+by (auto simp add: legal.def instance_of.def update.def)
+
+/// A condition with a single value on every row keeps the rows on which
+/// that value is not true.
+lemma kept_rows_pure:
+  assumes determined: ∀r ∈# M. evaluate dialect empty_environment r c = pure (value r)
+    shows kept_rows dialect c M = pure (Multiset.filter (λr. notb (truth (value r) == Truth)) M)
+proof -
+  have pointwise: ∀r ∈# M. map_result (λx. keep_if (notb (truth x == Truth)) r)
+      (evaluate dialect empty_environment r c) = pure (if notb (truth (value r) == Truth) then {#r#} else Multiset.empty)
+    using determined
+    by (auto simp add: keep_if.def)
+  show ?thesis
+    using flat_each_pure[OF pointwise]
+    by (simp add: kept_rows.def Bind.bind_guarded_singleton)
+qed
+
+/// A `MERGE` can fail with `Cardinality` whenever some source the query can
+/// give matches a target row twice, whatever the other rows give.
+theorem merge_several_matches:
+    fixes τ : {eq}
+      and t : τ
+  assumes target: r ∈# D t
+      and source: Done S ∈ outcomes dialect D q empty_environment
+      and matches: Done N ∈ matching_rows dialect empty_environment (scalar.map (outcomes dialect D) c) r S
+      and several: Suc (Suc Zero) ≤ size N
+    shows Fail Cardinality ∈ execute dialect K D (Merge t q c action insertion)
+proof -
+  have Fail Cardinality ∈ merged_target dialect (matched_action.map (outcomes dialect D) action) r N
+    using several
+    by (simp add: merged_target.def)
+  then have Fail Cardinality ∈
+      each (λx. Outcome.bind (matching_rows dialect empty_environment (scalar.map (outcomes dialect D) c) x S)
+        (merged_target dialect (matched_action.map (outcomes dialect D) action) x)) (D t)
+    using target matches
+    by (auto simp add: fail_in_each)
+  then show ?thesis
+    using source
+    by (auto simp add: store.def merged_rows.def)
+qed
+
+/// SQL spelling for statements and assignments.
+section Notation
+
+/// SQL spelling for statements, used together with `CoreNotation`:
+/// `INSERT INTO t q`, `DELETE FROM t WHERE c`, `DELETE FROM t`,
+/// `UPDATE t SET $i₁ = e₁, …, $iₙ = eₙ WHERE c` and the same without
+/// `WHERE`, which acts on every row, and `MERGE INTO t USING q ON c`
+/// followed by `WHEN MATCHED THEN UPDATE SET …` or
+/// `WHEN MATCHED THEN DELETE`, by
+/// `WHEN NOT MATCHED THEN INSERT VALUES (e₁, …, eₙ)`, or by a matched clause
+/// and then the insertion. Inside `SET`, `$i = e` is the [`assignment`]
+/// `Assign i e`, read as an assignment only where one is expected and
+/// elsewhere as the dialect's comparison. Sequences are written with
+/// [`Sequence`].
+bundle ModificationNotation where
+  notation sql_insert : "INSERT" "INTO" t:1000 q:13 at 12 = Insert t q
+  notation sql_delete_where : "DELETE" "FROM" t:1000 "WHERE" c:0 at 12 = Delete t c
+  notation sql_delete : "DELETE" "FROM" t:1000 at 12 = Delete t (Constant (Just (BooleanValue True)))
+  notation sql_update_where : "UPDATE" t:1000 "SET" as:0 separated by "," "WHERE" c:0 at 12 =
+    Update t (fold Cons Nil as) c
+  notation sql_update : "UPDATE" t:1000 "SET" as:0 separated by "," at 12 =
+    Update t (fold Cons Nil as) (Constant (Just (BooleanValue True)))
+  notation sql_assignment : "$" i:1001 "=" e:7 at 6 = Assign i e
+  notation sql_merge_update_insert : "MERGE" "INTO" t:1000 "USING" q:14 "ON" c:0
+    "WHEN" "MATCHED" "THEN" "UPDATE" "SET" as:0 separated by ","
+    "WHEN" "NOT" "MATCHED" "THEN" "INSERT" "VALUES" "(" es:0 separated by "," ")" at 12 =
+    Merge t q c (UpdateMatched (fold Cons Nil as)) (Just (fold Cons Nil es))
+  notation sql_merge_delete_insert : "MERGE" "INTO" t:1000 "USING" q:14 "ON" c:0
+    "WHEN" "MATCHED" "THEN" "DELETE"
+    "WHEN" "NOT" "MATCHED" "THEN" "INSERT" "VALUES" "(" es:0 separated by "," ")" at 12 =
+    Merge t q c DeleteMatched (Just (fold Cons Nil es))
+  notation sql_merge_update : "MERGE" "INTO" t:1000 "USING" q:14 "ON" c:0
+    "WHEN" "MATCHED" "THEN" "UPDATE" "SET" as:0 separated by "," at 12 =
+    Merge t q c (UpdateMatched (fold Cons Nil as)) Nothing
+  notation sql_merge_delete : "MERGE" "INTO" t:1000 "USING" q:14 "ON" c:0
+    "WHEN" "MATCHED" "THEN" "DELETE" at 12 =
+    Merge t q c DeleteMatched Nothing
+  notation sql_merge_insert : "MERGE" "INTO" t:1000 "USING" q:14 "ON" c:0
+    "WHEN" "NOT" "MATCHED" "THEN" "INSERT" "VALUES" "(" es:0 separated by "," ")" at 12 =
+    Merge t q c KeepMatched (Just (fold Cons Nil es))
+end
+
+context includes CoreNotation ModificationNotation where
+  /// The spelling of a simultaneous assignment.
+  example swap_spelling:
+    fixes t : τ
+    shows (UPDATE t SET $0 = $1, $1 = $0 WHERE $0 IS NULL) =
+      Update t [Assign 0 (Column 0 1); Assign 1 (Column 0 0)] (IsNull (Column 0 0))
+  by simp
+
+  /// The spelling of an insertion from a query.
+  example insert_spelling:
+    fixes t u : τ
+    shows (INSERT INTO t SELECT $0, $1 + 1 FROM TABLE u WHERE $0 = 1) =
+      Insert t (Project [Column 0 0; Operator "+" [Column 0 1; Constant (Just (IntegerValue 1))]]
+        (Where (Operator "=" [Column 0 0; Constant (Just (IntegerValue 1))]) (Table u)))
+  by simp
+
+  /// The spelling of a deletion.
+  example delete_spelling:
+    fixes t : τ
+    shows (DELETE FROM t WHERE $0 = 1 AND $1 IS NULL) =
+      Delete t (And (Operator "=" [Column 0 0; Constant (Just (IntegerValue 1))]) (IsNull (Column 0 1)))
+  by simp
+
+  /// The spelling of an upsert: update the matched row, insert the others.
+  example upsert_spelling:
+    fixes t u : τ
+    shows (MERGE INTO t USING TABLE u ON $0 = $2 WHEN MATCHED THEN UPDATE SET $1 = $3
+        WHEN NOT MATCHED THEN INSERT VALUES ($0, $1)) =
+      Merge t (Table u) (Operator "=" [Column 0 0; Column 0 2]) (UpdateMatched [Assign 1 (Column 0 3)])
+        (Just [Column 0 0; Column 0 1])
+  by simp
+
+  /// The spelling of a merge that deletes the matched rows.
+  example merge_delete_spelling:
+    fixes t u : τ
+    shows (MERGE INTO t USING TABLE u ON $0 = $1 AND $1 IS NOT NULL WHEN MATCHED THEN DELETE) =
+      Merge t (Table u) (And (Operator "=" [Column 0 0; Column 0 1]) (Not (IsNull (Column 0 1)))) DeleteMatched Nothing
+  by simp
+end

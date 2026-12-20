@@ -1,0 +1,271 @@
+/// Linear sum assignment certified by dual potentials.
+///
+/// The [`assignment`] problem of size $n$ with costs $c_{ij}$ sends each row
+/// $i < n$ to a column $s(i) < n$, no column twice ([`assigns`]), at
+/// the least total cost $\sum_{i<n} c_{i,s(i)}$. A certificate is an
+/// assignment $s$ with potentials $u$ on the rows and $v$ on the
+/// columns. The potentials are dual feasible when $u_i + v_j \le c_{ij}$ for
+/// all rows and columns, as for transportation
+/// (`Optimisation.Network.Transport`). An assignment uses every column exactly once
+/// ([`assigns_permutation`]), so then every assignment costs at least
+/// $\sum_{i<n} (u_i + v_i)$ ([`assignment_bound`]). The checker
+/// [`check_assignment`] verifies that $s$ is an assignment, that the
+/// potentials are dual feasible and that the cost of $s$ equals their
+/// bound. An accepted assignment is cheapest ([`check_assignment_sound`]).
+///
+/// The search [`assignment_search`] uses a bipartite network with unit
+/// capacities. Each row supplies one unit and each column demands one.
+/// After $n$ rounds the search reads a candidate assignment from the flow.
+/// [`certify_assignment`] checks the assignment and its potentials.
+/// Over a linearly ordered ring, [`assignment_search_reports`] justifies
+/// every status the search returns.
+///
+/// Everything holds at grade `I`.
+theory Optimisation.Network.Assignment where
+
+open import Algebra.BigOperators.Interval
+open import Algebra.BigOperators.List
+open import Algebra.BigOperators.Ordered.Basic
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Ordered
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Permutation
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Optimisation.Basic
+open import Optimisation.Network.Basic
+open import Optimisation.Network.MinCostFlow
+open import Optimisation.Network.Transport
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// The linear sum assignment problem.
+section Problem
+
+/// `s` assigns the rows $0, \dots, n - 1$ to distinct columns among
+/// $0, \dots, n - 1$. Such a map permutes the segment
+/// ([`assigns_permutation`]).
+def assigns : ℕ → (ℕ → ℕ) → prop where
+  assigns n s = ((∀i < n. s i < n) ∧ (∀i < n. ∀j < n. s i = s j ⇒ i = j))
+
+/// The linear sum assignment problem with costs `c`: assignments of the
+/// rows to the columns, valued by their total cost, with smaller values
+/// better.
+def assignment : ordered_additive_comm_monoid α ⇒ ℕ → (ℕ → ℕ → α) → problem (ℕ → ℕ) α where
+  assignment n c = Problem {s | assigns n s} (λs. Σi < n. c i (s i)) Minimise
+
+/// An assignment lists every column exactly once.
+lemma assigns_permutation:
+  assumes assigned: assigns n s
+    shows permutation (map s [0 ..< n]) [0 ..< n]
+proof -
+  have into: ∀i < n. s i < n
+      and injective: ∀i < n. ∀j < n. s i = s j ⇒ i = j
+    using assigned
+    by (auto simp: assigns.def)
+  have members: ∀i j. i ∈ [0 ..< n] ⇒ j ∈ [0 ..< n] ⇒ s i = s j ⇒ i = j
+    using injective
+    by auto
+  have repetition_free: distinct (map s [0 ..< n])
+    by (rule distinct_map[OF distinct_interval_list members])
+  have inside: ∀j. j ∈ map s [0 ..< n] ⇒ j ∈ [0 ..< n]
+    using into
+    by (auto simp: list.member_map)
+  show ?thesis
+    by (rule permutation_of_subset[OF repetition_free distinct_interval_list inside]; simp)
+qed
+
+/// Dual feasible potentials bound the cost of every assignment from below:
+/// summing $u_i + v_{s(i)} \le c_{i,s(i)}$ over the rows, the
+/// column potentials are summed once each.
+lemma assignment_bound:
+    fixes α : {ordered_additive_comm_monoid}
+      and c : ℕ → ℕ → α
+  assumes dual: ∀i < n. ∀j < n. u i + v j ≤ c i j
+      and assigned: assigns n s
+    shows (Σi < n. u i + v i) ≤ (Σi < n. c i (s i))
+proof -
+  have into: ∀i < n. s i < n
+    using assigned
+    by (simp add: assigns.def)
+  have reindexed: (Σi < n. v (s i)) = (Σi < n. v i)
+    using sum_permutation[OF assigns_permutation[OF assigned], of v]
+    by (simp only: sum_map compose_eq)
+  have pointwise: ∀i. i ∈ [0 ..< n] ⇒ u i + v (s i) ≤ c i (s i)
+    using dual into
+    by auto
+  have (Σi < n. u i + v i) = (Σi < n. u i) + (Σi < n. v i)
+    by (rule sum_add)
+  also have ... = (Σi < n. u i + v (s i))
+    using reindexed
+    by (simp add: sum_add)
+  also have ... ≤ (Σi < n. c i (s i))
+    by (rule sum_mono[OF pointwise])
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// Executable tests and the certificate checker.
+section Certificates
+
+/// Whether `s` maps the rows into the columns without repetition.
+def assigned : ℕ → (ℕ → ℕ) → bool where
+  assigned n s = (allb (λi. s i <? n) [0 ..< n] && distinct_test (map s [0 ..< n]))
+
+/// The assignment checker: `s` is an assignment, the potentials are dual
+/// feasible, and the cost of `s` equals their bound.
+def check_assignment : (ordered_additive_comm_monoid α, decidable_order α, eq α) ⇒
+    ℕ → (ℕ → ℕ → α) → (ℕ → ℕ) → (ℕ → α) → (ℕ → α) → bool where
+  check_assignment n c s u v =
+    (assigned n s && dual_feasible n n c u v && ((Σi < n. c i (s i)) == (Σi < n. u i + v i)))
+
+/// The status an assignment and potentials certify: optimal when the
+/// checker accepts them, an assignment with the potentials' bound when the
+/// potentials are only dual feasible, and nothing otherwise.
+def certify_assignment : (ordered_additive_comm_monoid α, decidable_order α, eq α) ⇒
+    ℕ → (ℕ → ℕ → α) → (ℕ → ℕ) → (ℕ → α) → (ℕ → α) → status (ℕ → ℕ) α where
+  certify_assignment n c s u v =
+    (if check_assignment n c s u v then Optimal s
+     else if assigned n s && dual_feasible n n c u v then Feasible s (Σi < n. u i + v i)
+     else Unknown)
+
+/// A map passing the test is an assignment.
+lemma assigned_assigns:
+  assumes accepted: lift (assigned n s)
+    shows assigns n s
+proof -
+  have into: ∀i < n. s i < n
+      and repetition_free: distinct (map s [0 ..< n])
+    using accepted
+    by (auto simp: assigned.def list.every_member)
+  have ∀i < n. ∀j < n. s i = s j ⇒ i = j
+    using distinct_map_injective_on_members[OF repetition_free]
+    by auto
+  then show ?thesis
+    using into
+    by (auto simp: assigns.def)
+qed
+
+/// Potentials passing the test bound every assignment from below.
+lemma assignment_dual_bound:
+    fixes α : {ordered_additive_comm_monoid, decidable_order}
+      and c : ℕ → ℕ → α
+  assumes accepted: lift (dual_feasible n n c u v)
+    shows bound (assignment n c) (Σi < n. u i + v i)
+proof -
+  have ∀i < n. ∀j < n. u i + v j ≤ c i j
+    using accepted
+    by (simp add: dual_feasible_reflects)
+  then show ?thesis
+    by (auto simp: bound.def assignment.def intro: assignment_bound)
+qed
+
+/// Soundness of the assignment checker: an accepted assignment is cheapest.
+///
+/// Its cost equals the bound of dual feasible potentials, which bounds
+/// every assignment ([`assignment_dual_bound`], [`optimal_of_bound`]).
+theorem check_assignment_sound:
+    fixes α : {ordered_additive_comm_monoid, decidable_order, eq}
+      and c : ℕ → ℕ → α
+  assumes accepted: lift (check_assignment n c s u v)
+    shows reports (assignment n c) (Optimal s)
+proof -
+  have admitted: lift (assigned n s)
+      and dual: lift (dual_feasible n n c u v)
+      and equal: (Σi < n. c i (s i)) = (Σi < n. u i + v i)
+    using accepted
+    by (auto simp: check_assignment.def)
+  have admissible: s ∈ feasible (assignment n c)
+    using assigned_assigns[OF admitted]
+    by (simp add: assignment.def)
+  have bounded: bound (assignment n c) (objective (assignment n c) s)
+    using assignment_dual_bound[OF dual] equal
+    by (simp add: assignment.def)
+  show ?thesis
+    using optimal_of_bound[OF admissible bounded]
+    by simp
+qed
+
+/// Every status the certifier returns holds of the assignment problem.
+theorem certify_assignment_reports:
+  fixes α : {ordered_additive_comm_monoid, decidable_order, eq}
+    and c : ℕ → ℕ → α
+  shows reports (assignment n c) (certify_assignment n c s u v)
+proof (cases check_assignment n c s u v)
+  case True
+  then have lift (check_assignment n c s u v)
+    by simp
+  then have reports (assignment n c) (Optimal s)
+    by (rule check_assignment_sound)
+  then show ?thesis
+    using True
+    by (simp add: certify_assignment.def)
+next
+  case False
+  show ?thesis
+  proof (cases assigned n s && dual_feasible n n c u v)
+    case True
+    then have lift (assigned n s && dual_feasible n n c u v)
+      by simp
+    then have admitted: lift (assigned n s)
+        and dual: lift (dual_feasible n n c u v)
+      by auto
+    have admissible: s ∈ feasible (assignment n c)
+      using assigned_assigns[OF admitted]
+      by (simp add: assignment.def)
+    have reports (assignment n c) (Feasible s (Σi < n. u i + v i))
+      using admissible assignment_dual_bound[OF dual]
+      by simp
+    then show ?thesis
+      using True ‹check_assignment n c s u v = False›
+      by (simp add: certify_assignment.def)
+  next
+    case False
+    then show ?thesis
+      using ‹check_assignment n c s u v = False›
+      by (simp add: certify_assignment.def)
+  qed
+qed
+
+/// The Hungarian method as successive cheapest paths, whose answers are
+/// checked.
+section Search
+
+/// The first column to which `f` sends flow from row `i`, or $0$ when
+/// there is none.
+def matched_column : (ordered_comm_ring α, decidable_order α) ⇒ ℕ → (ℕ → ℕ → α) → ℕ → ℕ where
+  matched_column n f i =
+    (case filter (λj. 0 <? f i (n + j)) [0 ..< n] of
+      [] ⇒ 0
+    | j # rest ⇒ j)
+
+/// Run $n$ rounds of the shortest-path search on the [`bipartite_network`].
+/// If $d$ gives the final residual labels, take $v_j = d_{n+j}$ for column
+/// $j$ and set $u_i = c_{i,s(i)} - v_{s(i)}$ so that each proposed match
+/// is tight. The certifier checks the remaining inequalities.
+def assignment_search : (ordered_comm_ring α, decidable_order α, eq α) ⇒
+    ℕ → (ℕ → ℕ → α) → status (ℕ → ℕ) α where
+  assignment_search n c =
+    (let N = bipartite_network n n 1 in
+     let w = bipartite_cost n c in
+     let f = send_rounds n N w (bipartite_supply n (λi. 1) (λj. 1)) (λx y. 0) in
+     let labels = distances N w f (vertices N) in
+     let s = matched_column n f in
+     let v = (λj. distance labels (n + j)) in
+     certify_assignment n c s (λi. c i (s i) - v (s i)) v)
+
+/// Every status the search returns holds of the assignment problem.
+theorem assignment_search_reports:
+  fixes α : {linear_ordered_comm_ring, decidable_order, eq}
+    and c : ℕ → ℕ → α
+  shows reports (assignment n c) (assignment_search n c)
+by (simp add: assignment_search.def certify_assignment_reports)

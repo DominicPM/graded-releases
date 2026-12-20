@@ -1,0 +1,2188 @@
+/// The callbacks of the string solver make string steps, which keep the
+/// requests validated and extend the atoms of the workspace.
+///
+/// A primitive step of the string solver ([`primitive_step`]) interns an
+/// internable node or shape, sends a lemma, sends the clauses of internable
+/// literal shapes that follow the schemas of their lemmas, admits that the
+/// final check cannot conclude, takes the literal of a node or hints a
+/// literal. A string step ([`string_step`]) is a path of primitive steps.
+/// Interning an internable node or shape ([`intern_node_step`],
+/// [`intern_shape_step`]), sending a lemma ([`send_lemma_step`]), sending
+/// the clauses of a reduction or an unfolding ([`reductions_step`],
+/// [`unfoldings_step`]), hinting the equation of a node with a word
+/// ([`hint_word_step`]) and denying both halves of a bisection
+/// ([`deny_halves_step`]) are string steps.
+/// So are the steps of the solver built from them: registering a node
+/// ([`register_node_step`]), reducing every recorded application but the
+/// settled ones, and then the deferred ones not settled ([`reduce_all_step`],
+/// [`reduce_unsettled_step`]), guessing words for the classes whose
+/// memberships wait for their unfolding ([`guess_memberships_step`]) and
+/// unfolding the other recorded memberships ([`unfold_memberships_step`]),
+/// sending the slice lemmas of the
+/// memberships in stars of classes ([`slice_memberships_step`]), sending the
+/// append lemmas of the false memberships of concatenations in them
+/// ([`append_memberships_step`]), sending the factor lemmas of the true
+/// memberships in them ([`factor_memberships_step`]), deriving the
+/// memberships of words after
+/// literals ([`derive_memberships_step`]), comparing
+/// the normal nodes of every class ([`compare_all_step`]), spelling the
+/// numerals of the applications of
+/// `str.to_int` ([`spell_numerals_step`]), separating the false equations
+/// ([`separate_all_step`]), evaluating every recorded application and
+/// membership ([`evaluate_all_step`]), searching with every recorded
+/// application ([`search_indices_step`]), giving code terms
+/// ([`ensure_codes_step`]) and flattening every registered concatenation
+/// and literal ([`flatten_all_step`]), and so is the final check that runs
+/// them in turn ([`check_strings_step`]). The string solver therefore keeps
+/// workspaces by string steps ([`string_solver_steps`]), in the sense of
+/// `Logic.SMT.Core.Invariants.keeps_workspace`.
+///
+/// The validity of workspaces and of steps between them is that of
+/// [`theory@Logic.SMT.Core.Validity`], for the property that a request is
+/// validated (`Logic.SMT.Strings.Theory.Soundness.Sending.validated_request`).
+/// Growing keeps a request validated ([`validated_request_monotone`]), and
+/// the property accepts every leaf but the string lemmas
+/// (`Logic.SMT.Core.Validity.accepts`): every request that no string lemma
+/// certifies is validated ([`validated_request_others`]). Every primitive
+/// step is valid for this property ([`primitive_valid`]), so every string
+/// step is ([`string_step_valid`]). Every primitive step also extends the
+/// atoms of the workspace (`Logic.SMT.Core.Invariants.extends_atoms`),
+/// keeping its variables and the alignment of its atoms, so every string
+/// step does ([`string_step_extends_atoms`]).
+///
+/// For every other monotone property that accepts the string lemmas, as
+/// the requests that another theory's test checks do, every primitive step
+/// is valid ([`primitive_accepted`]), and so is every string step
+/// ([`string_step_accepted`]).
+///
+/// **The string solver's callbacks keep workspaces valid** for validated
+/// requests (`Logic.SMT.Core.Validity.keeps_valid`)
+/// ([`string_solver_keeps_validated`]): every clause it sends certified by a
+/// string lemma reads as a clause over nodes that the validator of string
+/// leaves accepts in every acyclic extension of the table. They keep
+/// workspaces valid for every monotone property that accepts the string
+/// lemmas ([`string_solver_keeps_valid`]). **They extend the atoms of every
+/// workspace** ([`string_solver_keeps_atoms`]). Every result holds at grade
+/// $I$.
+theory Logic.SMT.Strings.Theory.Soundness.Callbacks where
+
+open import Arithmetic.Natural.Basic
+import Computability.FormalLanguage.Regular.Expression.Extended.Basic as Regex
+import Computability.FormalLanguage.Regular.Expression.Extended.Search as Search
+open import Data.Boolean.Basic
+import Data.Linked.Registry as Registry
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Invariants
+open import Logic.SMT.Core.Shape
+import Logic.SMT.Core.Theory as Theory
+open import Logic.SMT.Core.Validity
+open import Logic.SMT.Core.Workspace
+import Logic.SMT.EGraph.Query as Query
+open import Logic.SMT.Strings.Theory.Certificate
+open import Logic.SMT.Strings.Theory.Nodes
+import Logic.SMT.Strings.Theory.Operator as Str
+open import Logic.SMT.Strings.Theory.Schema
+open import Logic.SMT.Strings.Theory.Solver.Code
+open import Logic.SMT.Strings.Theory.Solver.Compare
+open import Logic.SMT.Strings.Theory.Solver.Evaluate
+open import Logic.SMT.Strings.Theory.Solver.Final
+import Logic.SMT.Strings.Theory.Solver.Flatten as Flatten
+open import Logic.SMT.Strings.Theory.Solver.Lemmas
+open import Logic.SMT.Strings.Theory.Solver.Membership
+import Logic.SMT.Strings.Theory.Solver.Model as Model
+open import Logic.SMT.Strings.Theory.Solver.Numerals
+open import Logic.SMT.Strings.Theory.Solver.Propagate
+open import Logic.SMT.Strings.Theory.Solver.Reduction
+open import Logic.SMT.Strings.Theory.Solver.Search
+import Logic.SMT.Strings.Theory.Solver.State as State
+open import Logic.SMT.Strings.Theory.Soundness.Sending
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Interning
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Shape
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+open import Relation.Basic
+
+/// Primitive steps and the string steps they make.
+section Steps
+
+/// **A primitive step of the string solver** interns an internable node or
+/// shape, sends a lemma, sends clauses of internable literal shapes, the
+/// clause at each position `i` the schema of the lemma `leaf (k + i)` over
+/// the table, admits that the final check cannot conclude, takes the
+/// literal of a node, or hints a literal.
+inductive primitive_step : workspace → workspace → prop where
+  internable n ∧ intern_node ws n = (ws', k) ⇒ primitive_step ws ws' |
+  internable_shape a = True ∧ intern_shape ws a = (ws', k) ⇒ primitive_step ws ws' |
+  primitive_step ws (send_lemma ws reason) |
+  allb (allb internable_literal) clauses = True ∧
+    (∀i < length clauses. expected_clause (terms ws) (leaf (k + i)) = nth clauses i) ⇒
+    primitive_step ws (send_clauses ws leaf k clauses) |
+  primitive_step ws (submit ws Inconclusive) |
+  literal ws t asserted = (ws', c) ⇒ primitive_step ws ws' |
+  primitive_step ws (submit ws (Hint l))
+
+/// **A string step** is a path of primitive steps: the reflexive–transitive
+/// closure of [`primitive_step`].
+def string_step : workspace → workspace → prop where
+  string_step ws ws' = primitive_step∗ ws ws'
+
+/// Staying in a workspace is a string step.
+lemma string_step_refl:
+  shows string_step ws ws
+by (simp add: string_step.def)
+
+/// String steps compose.
+lemma string_step_trans:
+  assumes first: string_step ws ws1
+      and second: string_step ws1 ws2
+    shows string_step ws ws2
+using first second closure_trans[of primitive_step ws2]
+by (auto simp: string_step.def)
+
+/// A stage that is a string step after a string step leaves a string step.
+lemma string_stage:
+  assumes before: string_step ws w
+      and stage: string_step w (snd p)
+      and split: p = (s', w')
+    shows string_step ws w'
+using string_step_trans[OF before stage] split
+by simp
+
+/// A primitive step is a string step.
+lemma primitive_string_step:
+  assumes primitive: primitive_step ws ws'
+    shows string_step ws ws'
+using primitive
+by (auto simp: string_step.def)
+
+/// The primitive steps of interning and sending.
+section Primitives
+
+/// Interning an internable node is a string step.
+lemma intern_node_step:
+  assumes admitted: internable n
+      and result: intern_node ws n = (ws', k)
+    shows string_step ws ws'
+using admitted result primitive_step.intros(1)
+by (auto intro: primitive_string_step)
+
+/// A node of a theory operator is internable.
+lemma text_internable:
+  shows internable (Node (Text o) xs s)
+by (simp add: internable.def)
+
+/// Interning an internable shape is a string step.
+lemma intern_shape_step:
+  assumes admitted: internable_shape a = True
+      and result: intern_shape ws a = (ws', k)
+    shows string_step ws ws'
+using admitted result primitive_step.intros(2)
+by (auto intro: primitive_string_step)
+
+/// **Sending a lemma is a string step.**
+lemma send_lemma_step:
+  shows string_step ws (send_lemma ws reason)
+by (rule primitive_string_step[OF primitive_step.intros(3)])
+
+/// Sending clauses of internable literal shapes, the clause at each
+/// position `i` the schema of the lemma `leaf (k + i)` over the table, is a
+/// string step.
+lemma send_clauses_step:
+  assumes internable: allb (allb internable_literal) clauses = True
+      and schema: ∀i < length clauses. expected_clause (terms ws) (leaf (k + i)) = nth clauses i
+    shows string_step ws (send_clauses ws leaf k clauses)
+using internable schema primitive_step.intros(4)[of clauses ws leaf k]
+by (auto intro: primitive_string_step)
+
+/// Admitting that the final check cannot conclude is a string step.
+lemma inconclusive_step:
+  shows string_step ws (submit ws Inconclusive)
+by (rule primitive_string_step[OF primitive_step.intros(5)])
+
+/// Taking the literal of a node is a string step.
+lemma literal_step:
+  assumes result: literal ws t asserted = (ws', c)
+    shows string_step ws ws'
+using result primitive_step.intros(6)
+by (auto intro: primitive_string_step)
+
+/// Hinting a literal is a string step.
+lemma hint_step:
+  shows string_step ws (submit ws (Hint l))
+by (rule primitive_string_step[OF primitive_step.intros(7)])
+
+/// Interning the equation of two nodes is a string step.
+lemma equality_step:
+  assumes result: equality ws x y = (ws', e)
+    shows string_step ws ws'
+proof -
+  have intern_node ws (equation_node x y) = (ws', e)
+    using result
+    by (simp add: equality.def)
+  then show ?thesis
+    by (rule intern_node_step[OF equation_internable])
+qed
+
+/// **Sending the reduction of a node is a string step.**
+lemma reductions_step:
+  shows string_step ws (send_clauses ws (Reduction u) Zero (expected_reduction (terms ws) u))
+proof (intro; rule send_clauses_step)
+  show allb (allb internable_literal) (expected_reduction (terms ws) u) = True
+    by (rule reduction_internable)
+  show ∀i < length (expected_reduction (terms ws) u).
+      expected_clause (terms ws) (Reduction u (Zero + i)) = nth (expected_reduction (terms ws) u) i
+    by (simp add: reduction_schema)
+qed
+
+/// **Sending the unfolding of a membership is a string step.**
+lemma unfoldings_step:
+  assumes operands: membership_operands (terms ws) m = Just (x, r)
+    shows string_step ws
+      (send_clauses ws (unfold_leaf m holds) Zero (expected_unfolding m x r holds))
+proof (rule send_clauses_step)
+  show allb (allb internable_literal) (expected_unfolding m x r holds) = True
+    by (rule unfolding_internable)
+  show ∀i < length (expected_unfolding m x r holds).
+      expected_clause (terms ws) (unfold_leaf m holds (Zero + i)) =
+        nth (expected_unfolding m x r holds) i
+    by (simp add: unfolding_schema[OF operands])
+qed
+
+/// Interning the nodes of literals and concatenations.
+section Nodes
+
+/// Interning the literal node of a word is a string step.
+lemma literal_node_step:
+  assumes result: Flatten.literal_node ws w = (ws', l)
+    shows string_step ws ws'
+proof -
+  have intern_node ws (Node (Text (Str.Literal w)) [] String) = (ws', l)
+    using result
+    by (simp add: Flatten.literal_node.def)
+  then show ?thesis
+    by (rule intern_node_step[OF text_internable])
+qed
+
+/// Interning the concatenation of a list of string nodes is a string step.
+lemma concatenation_node_step:
+  assumes result: Flatten.concatenation_node ws xs = (ws', x)
+    shows string_step ws ws'
+proof (cases xs)
+  case Nil
+  have Flatten.literal_node ws [] = (ws', x)
+    using result Nil
+    by simp
+  then show ?thesis
+    by (rule literal_node_step)
+next
+  case (Cons y rest)
+  note outer = Cons
+  show ?thesis
+  proof (cases rest)
+    case Nil
+    then show ?thesis
+      using result outer string_step_refl[of ws]
+      by simp
+  next
+    case (Cons z more)
+    have intern_node ws (Node (Text Str.Concatenate) xs String) = (ws', x)
+      using result outer Cons
+      by simp
+    then show ?thesis
+      by (rule intern_node_step[OF text_internable])
+  qed
+qed
+
+/// Reducing and unfolding the recorded nodes.
+section Reductions
+
+/// Reducing a node is a string step.
+lemma reduce_application_step:
+  shows string_step ws (snd (reduce_application state ws u))
+proof intro
+  show ?thesis
+    using reduce_application_cases[of state ws u] reductions_step string_step_refl[of ws]
+    by auto
+qed
+
+/// Reducing those of `remaining` recorded applications from the `j`-th
+/// that are wanted is a string step.
+lemma reduce_from_step:
+  shows string_step ws (snd (reduce_from wanted state ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?t = default Zero (Vector.get (State.extended s) i)
+  let ?step = (if wanted s (terms w) ?t then reduce_application s w ?t else (s, w))
+  obtain s1 w1 where reduced: ?step = (s1, w1)
+    by (cases ?step) auto
+  have string_step w (snd ?step)
+    using reduce_application_step[of w s ?t] string_step_refl[of w]
+    by (cases (wanted s (terms w) ?t)) auto
+  then have first: string_step w w1
+    using reduced
+    by simp
+  have rest: string_step w1 (snd (reduce_from wanted s1 w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: reduce_from wanted s w i (Suc r) = reduce_from wanted s1 w1 (Suc i) r
+    using reduced
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first rest] unfolded
+    by simp
+qed
+
+/// **Reducing every recorded application but the settled ones is a string
+/// step.**
+theorem reduce_all_step:
+  shows string_step ws (snd (reduce_all state g ws))
+by (simp add: reduce_all.def reduce_from_step)
+
+/// Reducing the deferred applications that are not settled is a string
+/// step.
+lemma reduce_unsettled_step:
+  shows string_step ws (snd (reduce_unsettled state g ws))
+by (simp add: reduce_unsettled.def reduce_from_step)
+
+/// The literal of a word is an internable shape.
+lemma word_internable:
+  shows internable_shape (word_shape w) = True
+by (simp add: word_shape.def)
+
+/// **Hinting the equation of a node with a word is a string step.**
+lemma hint_word_step:
+  fixes state : State.string_state
+    and ws : workspace
+    and x root : ℕ
+    and w : list ℕ
+  shows string_step ws (fst (snd (hint_word state g ws x root w)))
+proof -
+  obtain w1 v where shaped: intern_shape ws (word_shape w) = (w1, v)
+    by (cases (intern_shape ws (word_shape w))) auto
+  obtain w2 e where equated: equality w1 x v = (w2, e)
+    by (cases (equality w1 x v)) auto
+  obtain w3 l where taken: literal w2 e True = (w3, l)
+    by (cases (literal w2 e True)) auto
+  have interned: string_step ws w2
+    by (rule string_step_trans[OF intern_shape_step[OF word_internable shaped]
+      equality_step[OF equated]])
+  have hinted: string_step ws (submit w3 (Hint l))
+    by (rule string_step_trans[OF string_step_trans[OF interned literal_step[OF taken]] hint_step])
+  show ?thesis
+    using interned hinted shaped equated taken
+    by (cases (Query.assignment_code g e == Zero))
+      (auto simp: hint_word.def Function.Basic.let_in.def)
+qed
+
+/// **Denying the memberships of a class is a string step.**
+lemma deny_class_step:
+  fixes state : State.string_state
+    and ws : workspace
+    and x : ℕ
+  shows string_step ws (fst (snd (deny_class state g ws x)))
+using send_lemma_step[of ws] string_step_refl[of ws]
+by (cases (State.was_sent state (NoCommonWord x (class_truths state g (terms ws) x) guess_fuel)))
+  (auto simp: deny_class.def Function.Basic.let_in.def)
+
+/// Guessing a word for a class leaves the workspace, hints a word or denies
+/// the memberships of the class.
+lemma guess_class_cases:
+  fixes state : State.string_state
+    and ws : workspace
+    and x : ℕ
+  shows fst (snd (guess_class state g ws x)) = ws ∨
+    (∃root w. guess_class state g ws x = hint_word state g ws x root w) ∨
+    guess_class state g ws x = deny_class state g ws x
+proof (cases (Model.atom_form state g (terms ws) x))
+  case False
+  then show ?thesis
+    by (simp add: guess_class.def)
+next
+  case True
+  note atomic = True
+  let ?root = Query.find g x
+  show ?thesis
+  proof (cases (class_word state g (terms ws) x))
+    case (Witness w)
+    then show ?thesis
+      using atomic
+      by (cases (State.was_guessed state x w || State.was_guessed state ?root w))
+        (auto simp: guess_class.def Function.Basic.let_in.def)
+  next
+    case NoWord
+    then show ?thesis
+      using atomic
+      by (simp add: guess_class.def Function.Basic.let_in.def)
+  next
+    case OutOfFuel
+    then show ?thesis
+      using atomic
+      by (simp add: guess_class.def Function.Basic.let_in.def)
+  qed
+qed
+
+/// **Guessing a word for a class is a string step.**
+lemma guess_class_step:
+  fixes state : State.string_state
+    and ws : workspace
+    and x : ℕ
+  shows string_step ws (fst (snd (guess_class state g ws x)))
+proof -
+  have outcome: fst (snd (guess_class state g ws x)) = ws ∨
+      (∃root w. guess_class state g ws x = hint_word state g ws x root w) ∨
+      guess_class state g ws x = deny_class state g ws x
+    by (rule guess_class_cases)
+  have hinted: string_step ws (fst (snd (hint_word state g ws x root w))) for root w
+    by (rule hint_word_step)
+  show ?thesis
+    using outcome hinted deny_class_step string_step_refl[of ws]
+    by auto
+qed
+
+/// Guessing words for the classes of `remaining` recorded memberships from
+/// the `j`-th is a string step.
+lemma guess_from_step:
+  shows string_step ws (fst (snd (guess_from state g ws tried hinted j remaining)))
+proof (induct remaining arbitrary: state ws tried hinted j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w ts hs i)
+  let ?m = default Zero (Vector.get (State.memberships s) i)
+  show ?case
+  proof (cases (membership_operands (terms w) ?m))
+    case Nothing
+    have rest: string_step w (fst (snd (guess_from s g w ts hs (Suc i) r)))
+      by (rule Suc.IH)
+    show ?thesis
+      using Nothing rest
+      by (simp add: Function.Basic.let_in.def)
+  next
+    case (Just operands)
+    obtain y r' where split: operands = (y, r')
+      by (cases operands) auto
+    let ?root = Query.find g y
+    show ?thesis
+    proof (cases (guessable s g (terms w) ?m && notb (anyb (· == ?root) ts)))
+      case False
+      have rest: string_step w (fst (snd (guess_from s g w ts hs (Suc i) r)))
+        by (rule Suc.IH)
+      show ?thesis
+        using Just split False rest
+        by (simp add: Function.Basic.let_in.def)
+    next
+      case True
+      obtain s1 w1 b where guessed: guess_class s g w y = (s1, w1, b)
+        by (cases (guess_class s g w y)) auto
+      have string_step w (fst (snd (guess_class s g w y)))
+        by (rule guess_class_step)
+      then have first: string_step w w1
+        using guessed
+        by simp
+      have rest: string_step w1
+          (fst (snd (guess_from s1 g w1 (?root # ts) (if b then ?root # hs else hs) (Suc i) r)))
+        by (rule Suc.IH)
+      show ?thesis
+        using Just split True guessed string_step_trans[OF first rest]
+        by (simp add: Function.Basic.let_in.def)
+    qed
+  qed
+qed
+
+/// **Guessing words for the classes whose memberships wait for their
+/// unfolding is a string step.**
+theorem guess_memberships_step:
+  shows string_step ws (fst (snd (guess_memberships state g ws)))
+by (simp add: guess_memberships.def guess_from_step)
+
+/// Unfolding a membership is a string step.
+lemma unfold_membership_step:
+  shows string_step ws (snd (unfold_membership state g ws m))
+proof intro
+  show ?thesis
+    using unfold_membership_cases[of state g ws m] unfoldings_step string_step_refl[of ws]
+    by auto
+qed
+
+/// The first half of a bisection is internable.
+lemma bisection_first_internable:
+  assumes all: allb (allb internable_literal) cs = True
+      and found: bisection_halves cs = Just (a, b)
+    shows internable_shape a = True
+using all found
+by (induct cs rule: bisection_halves.induct) auto
+
+/// The second half of a bisection is internable.
+lemma bisection_second_internable:
+  assumes all: allb (allb internable_literal) cs = True
+      and found: bisection_halves cs = Just (a, b)
+    shows internable_shape b = True
+using all found
+by (induct cs rule: bisection_halves.induct) auto
+
+/// Denying that the string of a true membership in a class of letters lies
+/// in both halves of its bisection is a string step.
+lemma deny_class_halves_step:
+  assumes found: membership_operands (terms ws) m = Just (x, Regex.Characters c)
+      and holds: fixed_truth g m = Just True
+    shows string_step ws (snd (deny_halves state g ws m))
+proof (cases (bisection_halves (expected_class (Named m) (Named x) c)))
+  case Nothing
+  then show ?thesis
+    using found holds
+    by (simp add: deny_halves.def string_step_refl)
+next
+  case (Just halves)
+  note bisected = Just
+  obtain a b where pair: halves = (a, b)
+    by (cases halves) auto
+  have all: allb (allb internable_literal) (expected_class (Named m) (Named x) c) = True
+    using unfolding_internable[of m x (Regex.Characters c) True]
+    by (simp add: expected_unfolding.def)
+  have first: internable_shape a = True
+    using bisection_first_internable[OF all] bisected pair
+    by simp
+  have second: internable_shape b = True
+    using bisection_second_internable[OF all] bisected pair
+    by simp
+  obtain w1 k where one: intern_shape ws a = (w1, k)
+    by (cases (intern_shape ws a)) auto
+  obtain w2 l where two: intern_shape w1 b = (w2, l)
+    by (cases (intern_shape w1 b)) auto
+  have interned: string_step ws w2
+    by (rule string_step_trans[OF intern_shape_step[OF first one] intern_shape_step[OF second two]])
+  let ?reason = NoCommonWord x [(k, True); (l, True)] guess_fuel
+  have sent: string_step ws (send_lemma w2 ?reason)
+    by (rule string_step_trans[OF interned send_lemma_step])
+  show ?thesis
+    using found holds bisected pair one two interned sent
+    by (cases (State.was_sent state (Unfold m Zero)); cases (State.was_sent state ?reason);
+      auto simp: deny_halves.def Function.Basic.let_in.def string_step_refl)
+qed
+
+/// **Denying that the string of a true membership in a class of letters
+/// lies in both halves of its bisection is a string step.**
+lemma deny_halves_step:
+  shows string_step ws (snd (deny_halves state g ws m))
+proof (cases (membership_operands (terms ws) m))
+  case Nothing
+  then show ?thesis
+    by (simp add: deny_halves.def string_step_refl)
+next
+  case (Just operands)
+  note found = Just
+  obtain x r where named: operands = (x, r)
+    by (cases operands) auto
+  show ?thesis
+  proof (cases (fixed_truth g m))
+    case Nothing
+    then show ?thesis
+      using found named
+      by (cases r) (auto simp: deny_halves.def string_step_refl)
+  next
+    case (Just truth)
+    note fixed = Just
+    show ?thesis
+    proof (cases r)
+      case (Characters c)
+      then show ?thesis
+        using found named fixed deny_class_halves_step[of ws m x c g state]
+        by (cases truth) (auto simp: deny_halves.def string_step_refl)
+    qed (auto simp: deny_halves.def string_step_refl found named fixed)
+  qed
+qed
+
+/// Unfolding a membership and denying both halves of the bisection that
+/// it sends is a string step.
+lemma unfold_exclusive_step:
+  shows string_step ws (snd (unfold_exclusive state g ws m))
+proof -
+  obtain s1 w1 where unfolded: unfold_membership state g ws m = (s1, w1)
+    by (cases (unfold_membership state g ws m)) auto
+  have string_step ws (snd (unfold_membership state g ws m))
+    by (rule unfold_membership_step)
+  then have first: string_step ws w1
+    using unfolded
+    by simp
+  show ?thesis
+    using first string_step_trans[OF first deny_halves_step[of w1 s1 g m]] unfolded
+    by (cases (State.was_sent state (Unfold m Zero)))
+      (auto simp: unfold_exclusive.def Function.Basic.let_in.def)
+qed
+
+/// Unfolding `remaining` recorded memberships from the `j`-th, but those of
+/// the classes hinted, is a string step.
+lemma unfold_from_step:
+  shows string_step ws (snd (unfold_from state g ws hinted j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?m = default Zero (Vector.get (State.memberships s) i)
+  let ?step =
+    (if guessed_for s g (terms w) hinted ?m then (s, w) else unfold_exclusive s g w ?m)
+  obtain s1 w1 where step: ?step = (s1, w1)
+    by (cases ?step) auto
+  have string_step w (snd ?step)
+    using unfold_exclusive_step[of w s g ?m] string_step_refl[of w]
+    by (cases (guessed_for s g (terms w) hinted ?m)) auto
+  then have first: string_step w w1
+    using step
+    by simp
+  have rest: string_step w1 (snd (unfold_from s1 g w1 hinted (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: unfold_from s g w hinted i (Suc r) = unfold_from s1 g w1 hinted (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first rest] unfolded
+    by simp
+qed
+
+/// **Guessing words and then unfolding every recorded membership but those
+/// of the classes hinted is a string step.**
+theorem unfold_memberships_step:
+  shows string_step ws (snd (unfold_memberships state g ws))
+proof -
+  obtain s1 w1 h where guessed: guess_memberships state g ws = (s1, w1, h)
+    by (cases (guess_memberships state g ws)) auto
+  have string_step ws (fst (snd (guess_memberships state g ws)))
+    by (rule guess_memberships_step)
+  then have first: string_step ws w1
+    using guessed
+    by simp
+  show ?thesis
+    using string_step_trans[OF first unfold_from_step] guessed
+    by (simp add: unfold_memberships.def Function.Basic.let_in.def)
+qed
+
+/// Sending the slice lemmas of the memberships in stars of classes.
+section Slices
+
+/// Sending the slice lemma of a membership at an application is a string
+/// step.
+lemma slice_membership_step:
+  shows string_step ws (snd (slice_membership state g ws m s))
+using send_lemma_step string_step_refl
+by (cases (expected_star_slice (terms ws) m s))
+  (auto simp: slice_membership.def Function.Basic.let_in.def)
+
+/// Sending the slice lemmas of the membership `m` at `remaining` recorded
+/// applications from the `j`-th is a string step.
+lemma slice_from_step:
+  shows string_step ws (snd (slice_from state g ws m j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?u = default Zero (Vector.get (State.extended s) i)
+  obtain s1 w1 where step: slice_membership s g w m ?u = (s1, w1)
+    by (cases (slice_membership s g w m ?u)) auto
+  have string_step w (snd (slice_membership s g w m ?u))
+    by (rule slice_membership_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have rest: string_step w1 (snd (slice_from s1 g w1 m (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: slice_from s g w m i (Suc r) = slice_from s1 g w1 m (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first rest] unfolded
+    by simp
+qed
+
+/// Sending the slice lemmas of `remaining` recorded memberships from the
+/// `j`-th is a string step.
+lemma slice_memberships_from_step:
+  shows string_step ws (snd (slice_memberships_from state g ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?m = default Zero (Vector.get (State.memberships s) i)
+  let ?n = Vector.size (State.extended s)
+  obtain s1 w1 where step: slice_from s g w ?m Zero ?n = (s1, w1)
+    by (cases (slice_from s g w ?m Zero ?n)) auto
+  have string_step w (snd (slice_from s g w ?m Zero ?n))
+    by (rule slice_from_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have rest: string_step w1 (snd (slice_memberships_from s1 g w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded:
+      slice_memberships_from s g w i (Suc r) = slice_memberships_from s1 g w1 (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first rest] unfolded
+    by simp
+qed
+
+/// **Sending the slice lemmas of every recorded membership in the star of a
+/// class is a string step.**
+theorem slice_memberships_step:
+  shows string_step ws (snd (slice_memberships state g ws))
+by (simp add: slice_memberships.def slice_memberships_from_step)
+
+/// Sending the append lemmas of the memberships of concatenations in stars
+/// of classes.
+section Appends
+
+/// Sending the append lemma of a membership is a string step.
+lemma append_membership_step:
+  shows string_step ws (snd (append_membership state g ws m))
+using send_lemma_step string_step_refl
+by (cases (expected_star_append (terms ws) m))
+  (auto simp: append_membership.def Function.Basic.let_in.def)
+
+/// Sending the append lemmas of `remaining` recorded memberships from the
+/// `j`-th is a string step.
+lemma append_from_step:
+  fixes state : State.string_state
+    and ws : workspace
+    and j remaining : ℕ
+  shows string_step ws (snd (append_from state g ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?m = default Zero (Vector.get (State.memberships s) i)
+  obtain s1 w1 where step: append_membership s g w ?m = (s1, w1)
+    by (cases (append_membership s g w ?m)) auto
+  have string_step w (snd (append_membership s g w ?m))
+    by (rule append_membership_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have rest: string_step w1 (snd (append_from s1 g w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: append_from s g w i (Suc r) = append_from s1 g w1 (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first rest] unfolded
+    by simp
+qed
+
+/// **Sending the append lemma of every recorded membership of a
+/// concatenation in the star of a class is a string step.**
+theorem append_memberships_step:
+  shows string_step ws (snd (append_memberships state g ws))
+by (simp add: append_memberships.def append_from_step)
+
+/// Sending the factor lemmas of the true memberships in stars of classes.
+section Factors
+
+/// Sending the factor lemma of a membership at a part is a string step.
+lemma factor_part_step:
+  shows string_step ws (snd (factor_part state g ws m r y k z))
+using send_lemma_step string_step_refl
+by (cases (held_shape (terms ws) (membership_shape (Named z) r));
+    cases (expected_star_factor (terms ws) m y k))
+  (auto simp: factor_part.def Function.Basic.let_in.def)
+
+/// Sending the factor lemmas of a membership at the parts `zs` of a
+/// concatenation is a string step.
+lemma factor_parts_step:
+  fixes state : State.string_state
+    and ws : workspace
+    and k : ℕ
+    and zs : list ℕ
+  shows string_step ws (snd (factor_parts state g ws m r y k zs))
+proof (induct zs arbitrary: state ws k)
+  case Nil
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Cons z rest s w i)
+  obtain s1 w1 where step: factor_part s g w m r y i z = (s1, w1)
+    by (cases (factor_part s g w m r y i z)) auto
+  have string_step w (snd (factor_part s g w m r y i z))
+    by (rule factor_part_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have rest: string_step w1 (snd (factor_parts s1 g w1 m r y (Suc i) rest))
+    by (rule Cons.IH)
+  have unfolded: factor_parts s g w m r y i (z # rest) = factor_parts s1 g w1 m r y (Suc i) rest
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first rest] unfolded
+    by simp
+qed
+
+/// Sending the factor lemmas of a membership at the parts of the
+/// concatenations `ys` is a string step.
+lemma factor_concatenations_step:
+  fixes state : State.string_state
+    and ws : workspace
+    and ys : list ℕ
+  shows string_step ws (snd (factor_concatenations state g ws m r ys))
+proof (induct ys arbitrary: state ws)
+  case Nil
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Cons y rest s w)
+  let ?zs = arguments_of (terms w) y
+  obtain s1 w1 where step: factor_parts s g w m r y Zero ?zs = (s1, w1)
+    by (cases (factor_parts s g w m r y Zero ?zs)) auto
+  have string_step w (snd (factor_parts s g w m r y Zero ?zs))
+    by (rule factor_parts_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have rest: string_step w1 (snd (factor_concatenations s1 g w1 m r rest))
+    by (rule Cons.IH)
+  have unfolded: factor_concatenations s g w m r (y # rest) = factor_concatenations s1 g w1 m r rest
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first rest] unfolded
+    by simp
+qed
+
+/// Sending the factor lemmas of a membership is a string step.
+lemma factor_membership_step:
+  shows string_step ws (snd (factor_membership state g ws m))
+using factor_concatenations_step string_step_refl
+by (cases (membership_operands (terms ws) m)) (auto simp: factor_membership.def)
+
+/// Sending the factor lemmas of `remaining` recorded memberships from the
+/// `j`-th is a string step.
+lemma factor_from_step:
+  fixes state : State.string_state
+    and ws : workspace
+    and j remaining : ℕ
+  shows string_step ws (snd (factor_from state g ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?m = default Zero (Vector.get (State.memberships s) i)
+  obtain s1 w1 where step: factor_membership s g w ?m = (s1, w1)
+    by (cases (factor_membership s g w ?m)) auto
+  have string_step w (snd (factor_membership s g w ?m))
+    by (rule factor_membership_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have rest: string_step w1 (snd (factor_from s1 g w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: factor_from s g w i (Suc r) = factor_from s1 g w1 (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first rest] unfolded
+    by simp
+qed
+
+/// **Sending the factor lemmas of every recorded true membership in the
+/// star of a class is a string step.**
+theorem factor_memberships_step:
+  shows string_step ws (snd (factor_memberships state g ws))
+by (simp add: factor_memberships.def factor_from_step)
+
+/// Deriving memberships by the literals that begin their words.
+section Derivations
+
+/// Deriving a membership is a string step.
+lemma derive_membership_step:
+  shows string_step ws (snd (derive_membership state g ws m))
+proof (cases (fixed_truth g m))
+  case Nothing
+  then show ?thesis
+    by (simp add: derive_membership.def string_step_refl)
+next
+  case (Just truth)
+  then show ?thesis
+    using send_lemma_step string_step_refl
+    by (cases (expected_derivation (terms ws) m truth))
+      (auto simp: derive_membership.def Function.Basic.let_in.def)
+qed
+
+/// Deriving `remaining` recorded memberships from the `j`-th is a string
+/// step.
+lemma derive_from_step:
+  fixes state : State.string_state
+    and ws : workspace
+    and j remaining : ℕ
+  shows string_step ws (snd (derive_from state g ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?m = default Zero (Vector.get (State.memberships s) i)
+  obtain s1 w1 where step: derive_membership s g w ?m = (s1, w1)
+    by (cases (derive_membership s g w ?m)) auto
+  have string_step w (snd (derive_membership s g w ?m))
+    by (rule derive_membership_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have rest: string_step w1 (snd (derive_from s1 g w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: derive_from s g w i (Suc r) = derive_from s1 g w1 (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first rest] unfolded
+    by simp
+qed
+
+/// **Deriving every recorded membership of a concatenation after a literal
+/// is a string step.**
+theorem derive_memberships_step:
+  shows string_step ws (snd (derive_memberships state g ws))
+by (simp add: derive_memberships.def derive_from_step)
+
+/// Registering a node.
+section Registration
+
+/// **Registering a node is a string step**: it sends the lemmas of the
+/// length of the node, if any.
+theorem register_node_step:
+  shows string_step ws (snd (register_node state g t ws))
+proof intro
+  have twice: string_step ws (send_lemma (send_lemma ws (LengthNonnegative t)) (EmptyLength t))
+    by (rule string_step_trans[OF send_lemma_step send_lemma_step])
+  show ?thesis
+    using send_lemma_step string_step_refl[of ws] twice
+    by (auto simp: register_node.def Function.Basic.let_in.def)
+qed
+
+/// Separating the false equations.
+section Disequalities
+
+/// Separating an equation is a string step.
+lemma separate_step:
+  shows string_step ws (snd (separate state g ws e))
+proof (cases (arguments_of (terms ws) e))
+  case Nil
+  then show ?thesis
+    by (simp add: separate.def string_step_refl)
+next
+  case (Cons x rest)
+  then show ?thesis
+    using send_lemma_step string_step_refl[of ws]
+    by (cases rest) (auto simp: separate.def Function.Basic.let_in.def)
+qed
+
+/// Separating `remaining` recorded equations from the `j`-th is a string
+/// step.
+lemma separate_from_step:
+  shows string_step ws (snd (separate_from state g ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?e = default Zero (Vector.get (State.equations s) i)
+  obtain s1 w1 where step: separate s g w ?e = (s1, w1)
+    by (cases (separate s g w ?e)) auto
+  have string_step w (snd (separate s g w ?e))
+    by (rule separate_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have later: string_step w1 (snd (separate_from s1 g w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: separate_from s g w i (Suc r) = separate_from s1 g w1 (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first later] unfolded
+    by simp
+qed
+
+/// **Separating every recorded equation is a string step.**
+theorem separate_all_step:
+  shows string_step ws (snd (separate_all state g ws))
+by (simp add: separate_all.def separate_from_step)
+
+/// Spelling the numerals of the applications of `str.to_int`.
+section Numerals
+
+/// Spelling the numeral of an application of `str.to_int` is a string step.
+lemma spell_numeral_step:
+  shows string_step ws (snd (spell_numeral state g ws t))
+proof intro
+  have sent: ∀r. string_step ws (send_lemma ws r)
+    using send_lemma_step
+    by blast
+  show ?thesis
+  proof (cases (arguments_of (terms ws) t))
+    case Nil
+    then show ?thesis
+      by (cases (operator_of (terms ws) t)) (auto simp: spell_numeral.def string_step_refl)
+  next
+    case (Cons x rest)
+    then show ?thesis
+      using sent
+      by (cases rest; cases (letter_count state g (terms ws) x); cases (operator_of (terms ws) t))
+        (auto simp: spell_numeral.def Function.Basic.let_in.def string_step_refl)
+  qed
+qed
+
+/// Spelling the numerals of `remaining` recorded applications from the
+/// `j`-th is a string step.
+lemma spell_from_step:
+  shows string_step ws (snd (spell_from state g ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?t = default Zero (Vector.get (State.extended s) i)
+  obtain s1 w1 where step: spell_numeral s g w ?t = (s1, w1)
+    by (cases (spell_numeral s g w ?t)) auto
+  have string_step w (snd (spell_numeral s g w ?t))
+    by (rule spell_numeral_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have later: string_step w1 (snd (spell_from s1 g w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: spell_from s g w i (Suc r) = spell_from s1 g w1 (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first later] unfolded
+    by simp
+qed
+
+/// **Spelling the numerals of every recorded application is a string
+/// step.**
+theorem spell_numerals_step:
+  shows string_step ws (snd (spell_numerals state g ws))
+by (simp add: spell_numerals.def spell_from_step)
+
+/// Comparing the normal nodes of the classes.
+section Comparisons
+
+/// Interning the nodes of segments is a string step.
+lemma segment_nodes_step:
+  shows segment_nodes ws d segments done = (ws', xs) ⇒ string_step ws ws'
+proof (induct segments arbitrary: ws done)
+  case Nil
+  then show ?case
+    using string_step_refl
+    by auto
+next
+  case (Cons p rest w e)
+  show ?case
+  proof (cases p)
+    case (Part x)
+    have segment_nodes w d rest (x # e) = (ws', xs)
+      using Cons.prems Part
+      by simp
+    then show ?thesis
+      using Cons.IH
+      by blast
+  next
+    case (Run letters)
+    obtain w1 l where literal: Flatten.literal_node w (side_form d letters) = (w1, l)
+      by (cases (Flatten.literal_node w (side_form d letters))) auto
+    have first: string_step w w1
+      by (rule literal_node_step[OF literal])
+    have segment_nodes w1 d rest (l # e) = (ws', xs)
+      using Cons.prems Run literal
+      by (simp add: Function.Basic.let_in.def)
+    then have later: string_step w1 ws'
+      using Cons.IH
+      by blast
+    show ?thesis
+      by (rule string_step_trans[OF first later])
+  qed
+qed
+
+/// Re-bracketing a normal node is a string step.
+lemma rebracket_step:
+  shows string_step ws (fst (rebracket ws d p ks))
+proof intro
+  let ?segments = foldr split_at (segments_of d (terms ws) p) ks
+  obtain w1 xs where nodes: segment_nodes ws d ?segments [] = (w1, xs)
+    by (cases (segment_nodes ws d ?segments [])) auto
+  have first: string_step ws w1
+    by (rule segment_nodes_step[OF nodes])
+  obtain w2 q where joined: Flatten.concatenation_node w1 (side_form d xs) = (w2, q)
+    by (cases (Flatten.concatenation_node w1 (side_form d xs))) auto
+  have later: string_step w1 w2
+    by (rule concatenation_node_step[OF joined])
+  have fst (rebracket ws d p ks) = w2
+    using nodes joined
+    by (simp add: rebracket.def Function.Basic.let_in.def)
+  then show ?thesis
+    using string_step_trans[OF first later]
+    by simp
+qed
+
+/// Re-bracketing two normal nodes is a string step.
+lemma rebracket_pair_step:
+  shows string_step ws (fst (rebracket_pair ws d s t ks))
+proof intro
+  obtain w1 u us where left: rebracket ws d s ks = (w1, u, us)
+    by (cases (rebracket ws d s ks)) auto
+  obtain w2 v vs where right: rebracket w1 d t ks = (w2, v, vs)
+    by (cases (rebracket w1 d t ks)) auto
+  have first: string_step ws w1
+    using rebracket_step[of ws d s ks] left
+    by simp
+  have later: string_step w1 w2
+    using rebracket_step[of w1 d t ks] right
+    by simp
+  have fst (rebracket_pair ws d s t ks) = w2
+    using left right
+    by (simp add: rebracket_pair.def Function.Basic.let_in.def)
+  then show ?thesis
+    using string_step_trans[OF first later]
+    by simp
+qed
+
+/// Aligning the lemma of a first difference is a string step.
+lemma aligned_lemma_step:
+  shows string_step ws (fst (aligned_lemma ws reason))
+proof (cases (alignment_points reason))
+  case Nothing
+  then show ?thesis
+    by (simp add: aligned_lemma.def string_step_refl)
+next
+  case (Just points)
+  obtain d s t ks where split: points = (d, s, t, ks)
+    by (cases points) auto
+  obtain w1 u us v vs where paired: rebracket_pair ws d s t ks = (w1, (u, us), (v, vs))
+    by (cases (rebracket_pair ws d s t ks)) auto
+  have fst (aligned_lemma ws reason) = w1
+    using Just split paired
+    by (simp add: aligned_lemma.def Function.Basic.let_in.def)
+  then show ?thesis
+    using rebracket_pair_step[of ws d s t ks] paired
+    by simp
+qed
+
+/// Choosing the aligned lemma of a first difference is a string step.
+lemma chosen_lemma_step:
+  shows string_step ws (fst (chosen_lemma state ws found))
+proof (cases (loop_lemma (terms ws) found))
+  case Nothing
+  then show ?thesis
+    using aligned_lemma_step[of ws found]
+    by (simp add: chosen_lemma.def)
+next
+  case (Just loop)
+  obtain built reason pairs where aligned: aligned_lemma ws loop = (built, reason, pairs)
+    by (cases (aligned_lemma ws loop)) auto
+  have looped: string_step ws built
+    using aligned_lemma_step[of ws loop] aligned
+    by simp
+  show ?thesis
+    using Just aligned looped aligned_lemma_step[of ws found]
+    by (cases (State.was_sent state reason)) (auto simp: chosen_lemma.def Function.Basic.let_in.def)
+qed
+
+/// Sending that nodes equal their re-bracketings is a string step.
+lemma send_associations_step:
+  shows string_step ws (snd (send_associations state ws pairs))
+proof (induct pairs arbitrary: state ws)
+  case Nil
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Cons pair rest st w)
+  obtain u v where split: pair = (u, v)
+    by (cases pair) auto
+  have skipped: string_step w (snd (send_associations st w rest))
+    by (rule Cons.IH)
+  have later: string_step (send_lemma w (Associate u v))
+      (snd (send_associations (State.record_sent st (Associate u v)) (send_lemma w (Associate u v))
+        rest))
+    by (rule Cons.IH)
+  have sent: string_step w (snd (send_associations (State.record_sent st (Associate u v))
+      (send_lemma w (Associate u v)) rest))
+    by (rule string_step_trans[OF send_lemma_step later])
+  show ?case
+    using split skipped sent
+    by (auto simp: Function.Basic.let_in.def)
+qed
+
+/// Comparing two normal nodes is a string step.
+lemma compare_pair_step:
+  shows string_step ws (snd (compare_pair state g ws s t))
+proof (cases (difference_lemma g (terms ws) s t))
+  case Nothing
+  then show ?thesis
+    by (simp add: compare_pair.def string_step_refl)
+next
+  case (Just found)
+  obtain built reason pairs where chosen: chosen_lemma state ws found = (built, reason, pairs)
+    by (cases (chosen_lemma state ws found)) auto
+  have first: string_step ws built
+    using chosen_lemma_step[of ws state found] chosen
+    by simp
+  obtain s1 w1 where associated: send_associations state built pairs = (s1, w1)
+    by (cases (send_associations state built pairs)) auto
+  have second: string_step built w1
+    using send_associations_step[of built state pairs] associated
+    by simp
+  have sent: string_step ws (send_lemma w1 reason)
+    using string_step_trans[OF string_step_trans[OF first second] send_lemma_step]
+    by blast
+  show ?thesis
+    using Just chosen associated sent string_step_refl[of ws]
+    by (auto simp: compare_pair.def Function.Basic.let_in.def)
+qed
+
+/// Comparing a normal node with each of a list of others is a string step.
+lemma compare_with_step:
+  shows string_step ws (snd (compare_with state g ws p qs))
+proof (induct qs arbitrary: state ws)
+  case Nil
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Cons q others s w)
+  obtain s1 w1 where step: compare_pair s g w p q = (s1, w1)
+    by (cases (compare_pair s g w p q)) auto
+  have string_step w (snd (compare_pair s g w p q))
+    by (rule compare_pair_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have later: string_step w1 (snd (compare_with s1 g w1 p others))
+    by (rule Cons.IH)
+  have unfolded: compare_with s g w p (q # others) = compare_with s1 g w1 p others
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first later] unfolded
+    by simp
+qed
+
+/// Comparing the normal nodes of a class is a string step.
+lemma compare_class_step:
+  shows string_step ws (snd (compare_class state g ws x))
+proof intro
+  have compared: ∀p qs. string_step ws (snd (compare_with state g ws p qs))
+    using compare_with_step
+    by blast
+  show ?thesis
+    using compared
+    by (auto simp: compare_class.def Function.Basic.let_in.def string_step_refl)
+qed
+
+/// Comparing the classes led by `remaining` registered nodes from the
+/// `j`-th is a string step.
+lemma compare_from_step:
+  shows string_step ws (snd (compare_from state g ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?t = Registry.value_of (State.lists s) i
+  let ?p = (if leads s g ?t then compare_class s g w ?t else (s, w))
+  obtain s1 w1 where step: ?p = (s1, w1)
+    by (cases ?p) auto
+  have classed: string_step w (snd (compare_class s g w ?t))
+    by (rule compare_class_step)
+  have string_step w (snd ?p)
+    using classed string_step_refl[of w]
+    by (cases (leads s g ?t)) auto
+  then have first: string_step w w1
+    using step
+    by simp
+  have later: string_step w1 (snd (compare_from s1 g w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: compare_from s g w i (Suc r) = compare_from s1 g w1 (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first later] unfolded
+    by simp
+qed
+
+/// **Comparing the normal nodes of every class is a string step.**
+theorem compare_all_step:
+  shows string_step ws (snd (compare_all state g ws))
+by (simp add: compare_all.def compare_from_step)
+
+/// Evaluating the recorded nodes.
+section Evaluations
+
+/// The shape of the node of a value is internable: a word literal, or an
+/// integer numeral without arguments.
+lemma value_shape_internable:
+  assumes found: value_shape outcome = Just w
+    shows internable_shape w = True
+using found
+by (cases outcome) auto
+
+/// Interning the node of a value is a string step.
+lemma value_node_step:
+  assumes found: value_node ws outcome = Just (ws', v)
+    shows string_step ws ws'
+proof (cases (value_shape outcome))
+  case Nothing
+  then show ?thesis
+    using found string_step_refl[of ws]
+    by (cases outcome) (auto simp: value_node.def)
+next
+  case (Just w)
+  obtain w1 n where interned: intern_shape ws w = (w1, n)
+    by (cases (intern_shape ws w)) auto
+  have first: string_step ws w1
+    by (rule intern_shape_step[OF value_shape_internable[OF Just] interned])
+  then show ?thesis
+    using found Just interned string_step_refl[of ws]
+    by (cases outcome) (auto simp: value_node.def)
+qed
+
+/// The application that an evaluation gives is of a string operator, so it
+/// is internable.
+lemma evaluation_node_internable:
+  assumes found: evaluation g u t = Just (o, args, outcome)
+    shows internable (Node o args s)
+using found text_internable
+by (auto simp: evaluation.def Function.Basic.let_in.def)
+
+/// Evaluating a recorded node is a string step.
+lemma evaluate_node_step:
+  shows string_step ws (snd (evaluate_node state g ws t))
+proof (cases (evaluation g (terms ws) t))
+  case Nothing
+  then show ?thesis
+    by (simp add: evaluate_node.def string_step_refl)
+next
+  case (Just found)
+  note evaluated = Just
+  obtain o args outcome where split: found = (o, args, outcome)
+    by (cases found) auto
+  let ?n = Node o args (sort_of (terms ws) t)
+  obtain w1 u where interned: intern_node ws ?n = (w1, u)
+    by (cases (intern_node ws ?n)) auto
+  have evaluates: evaluation g (terms ws) t = Just (o, args, outcome)
+    using evaluated split
+    by simp
+  have first: string_step ws w1
+    by (rule intern_node_step[OF evaluation_node_internable[OF evaluates] interned])
+  show ?thesis
+  proof (cases (value_node w1 outcome))
+    case Nothing
+    then show ?thesis
+      using evaluated split interned string_step_refl[of ws]
+      by (simp add: evaluate_node.def Function.Basic.let_in.def)
+  next
+    case (Just valued)
+    obtain w2 v where named: valued = (w2, v)
+      by (cases valued) auto
+    have second: string_step w1 w2
+      using Just named value_node_step
+      by blast
+    have sent: string_step ws (send_lemma w2 (Evaluate u v))
+      using string_step_trans[OF string_step_trans[OF first second] send_lemma_step]
+      by blast
+    show ?thesis
+      using evaluated split interned Just named sent string_step_refl[of ws]
+      by (auto simp: evaluate_node.def Function.Basic.let_in.def)
+  qed
+qed
+
+/// Evaluating `remaining` nodes of a recorded vector from the `j`-th is a
+/// string step.
+lemma evaluate_from_step:
+  shows string_step ws (snd (evaluate_from recorded state g ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?t = default Zero (Vector.get (recorded s) i)
+  obtain s1 w1 where step: evaluate_node s g w ?t = (s1, w1)
+    by (cases (evaluate_node s g w ?t)) auto
+  have string_step w (snd (evaluate_node s g w ?t))
+    by (rule evaluate_node_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have later: string_step w1 (snd (evaluate_from recorded s1 g w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: evaluate_from recorded s g w i (Suc r) = evaluate_from recorded s1 g w1 (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first later] unfolded
+    by simp
+qed
+
+/// **Evaluating every recorded application and membership is a string
+/// step.**
+theorem evaluate_all_step:
+  shows string_step ws (snd (evaluate_all state g ws))
+proof intro
+  let ?first = evaluate_from State.extended state g ws Zero (Vector.size (State.extended state))
+  obtain s1 w1 where step: ?first = (s1, w1)
+    by (cases ?first) auto
+  have string_step ws (snd ?first)
+    by (rule evaluate_from_step)
+  then have first: string_step ws w1
+    using step
+    by simp
+  let ?second = evaluate_from State.memberships s1 g w1 Zero (Vector.size (State.memberships s1))
+  have second: string_step w1 (snd ?second)
+    by (rule evaluate_from_step)
+  have unfolded: evaluate_all state g ws = ?second
+    using step
+    by (simp add: evaluate_all.def Function.Basic.let_in.def)
+  show ?thesis
+    using string_step_trans[OF first second] unfolded
+    by simp
+qed
+
+/// Searching with the applications of `str.indexof`.
+section Searches
+
+/// The search application of a node is an application of `str.indexof`,
+/// so it is internable.
+lemma search_node_internable:
+  assumes found: search_node state g u t = Just n
+    shows internable n
+proof -
+  have text: ∃o. operator_of u t = Text o
+    using found
+    by (cases (operator_of u t)) (auto simp: search_node.def)
+  obtain o where operator: operator_of u t = Text o
+    using text
+    by blast
+  have index: o = Str.IndexOf
+    using found operator
+    by (cases o) (auto simp: search_node.def)
+  obtain x rest where first: arguments_of u t = x # rest
+    using found operator index
+    by (cases (arguments_of u t)) (auto simp: search_node.def)
+  obtain y later where second: rest = y # later
+    using found operator index first
+    by (cases rest) (auto simp: search_node.def)
+  obtain m more where third: later = m # more
+    using found operator index first second
+    by (cases later) (auto simp: search_node.def)
+  have fourth: more = []
+    using found operator index first second third
+    by (cases more) (auto simp: search_node.def)
+  show ?thesis
+    using found operator index first second third fourth text_internable
+    by (auto simp: search_node.def Function.Basic.let_in.def)
+qed
+
+/// Searching with a recorded node is a string step.
+lemma search_index_step:
+  shows string_step ws (snd (search_index state g ws t))
+proof (cases (search_node state g (terms ws) t))
+  case Nothing
+  then show ?thesis
+    using string_step_refl[of ws]
+    by (simp add: search_index.def)
+next
+  case (Just n)
+  obtain built v where interned: intern_node ws n = (built, v)
+    by (cases (intern_node ws n)) auto
+  have first: string_step ws built
+    by (rule intern_node_step[OF search_node_internable[OF Just] interned])
+  have second: string_step built (snd (reduce_application state built v))
+    by (rule reduce_application_step)
+  have reduced: string_step ws (snd (reduce_application state built v))
+    by (rule string_step_trans[OF first second])
+  show ?thesis
+    using Just interned reduced string_step_refl[of ws]
+    by (auto simp: search_index.def Function.Basic.let_in.def)
+qed
+
+/// Searching with `remaining` recorded applications from the `j`-th is a
+/// string step.
+lemma search_index_from_step:
+  shows string_step ws (snd (search_index_from state g ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?t = default Zero (Vector.get (State.extended s) i)
+  obtain s1 w1 where step: search_index s g w ?t = (s1, w1)
+    by (cases (search_index s g w ?t)) auto
+  have string_step w (snd (search_index s g w ?t))
+    by (rule search_index_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have later: string_step w1 (snd (search_index_from s1 g w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: search_index_from s g w i (Suc r) = search_index_from s1 g w1 (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first later] unfolded
+    by simp
+qed
+
+/// **Searching with every recorded application is a string step.**
+theorem search_indices_step:
+  shows string_step ws (snd (search_indices state g ws))
+by (simp add: search_indices.def search_index_from_step)
+
+/// Giving code terms.
+section Codes
+
+/// Giving a node its code term is a string step.
+lemma ensure_code_step:
+  shows string_step ws (snd (ensure_code state ws k))
+proof intro
+  obtain w1 c where interned: intern_shape ws (code_shape (Named k)) = (w1, c)
+    by (cases (intern_shape ws (code_shape (Named k)))) auto
+  have admitted: internable_shape (code_shape (Named k)) = True
+    by simp
+  have first: string_step ws w1
+    by (rule intern_shape_step[OF admitted interned])
+  have second: string_step w1 (snd (reduce_application state w1 c))
+    by (rule reduce_application_step)
+  have unfolded: ensure_code state ws k = reduce_application state w1 c
+    using interned
+    by (simp add: ensure_code.def Function.Basic.let_in.def)
+  show ?thesis
+    using string_step_trans[OF first second] unfolded
+    by simp
+qed
+
+/// Giving code terms to the nodes that need them among `remaining` nodes
+/// from the `j`-th is a string step.
+lemma code_from_step:
+  shows string_step ws (snd (code_from state g ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?p = (if needs_code s g (terms w) i then ensure_code s w i else (s, w))
+  obtain s1 w1 where step: ?p = (s1, w1)
+    by (cases ?p) auto
+  have coded: string_step w (snd (ensure_code s w i))
+    by (rule ensure_code_step)
+  have string_step w (snd ?p)
+    using coded string_step_refl[of w]
+    by (cases (needs_code s g (terms w) i)) auto
+  then have first: string_step w w1
+    using step
+    by simp
+  have later: string_step w1 (snd (code_from s1 g w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: code_from s g w i (Suc r) = code_from s1 g w1 (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first later] unfolded
+    by simp
+qed
+
+/// **Giving code terms to the nodes that need them is a string step.**
+theorem ensure_codes_step:
+  shows string_step ws (snd (ensure_codes state g ws))
+by (auto simp: ensure_codes.def code_from_step string_step_refl)
+
+/// Flattening the registered concatenations and literals.
+section Flattening
+
+/// Interning the literal of a run of letters in front of a list of nodes
+/// is a string step.
+lemma run_node_step:
+  assumes result: Flatten.run_node ws run done = (ws', xs)
+    shows string_step ws ws'
+proof (cases run)
+  case Nil
+  then show ?thesis
+    using result string_step_refl[of ws]
+    by simp
+next
+  case (Cons c cs)
+  obtain w1 l where literal: Flatten.literal_node ws (reverse (c # cs)) = (w1, l)
+    by (cases (Flatten.literal_node ws (reverse (c # cs)))) auto
+  have Flatten.run_node ws run done = (w1, l # done)
+    using Cons literal
+    by (simp add: Function.Basic.let_in.def)
+  then show ?thesis
+    using result literal_node_step[OF literal]
+    by simp
+qed
+
+/// Interning the nodes of a word of components, with its maximal runs of
+/// letters as literals, is a string step.
+lemma run_nodes_step:
+  shows Flatten.run_nodes ws cs run done = (ws', xs) ⇒ string_step ws ws'
+proof (induct cs arbitrary: ws run done)
+  case Nil
+  obtain w1 d where flushed: Flatten.run_node ws run done = (w1, d)
+    by (cases (Flatten.run_node ws run done)) auto
+  have Flatten.run_nodes ws [] run done = (w1, reverse d)
+    using flushed
+    by (simp add: Function.Basic.let_in.def)
+  then show ?case
+    using Nil.prems run_node_step[OF flushed]
+    by simp
+next
+  case (Cons c rest w r d)
+  show ?case
+  proof (cases c)
+    case (Letter code)
+    have Flatten.run_nodes w rest (code # r) d = (ws', xs)
+      using Cons.prems Letter
+      by simp
+    then show ?thesis
+      using Cons.IH
+      by blast
+  next
+    case (Atom x)
+    obtain w1 d1 where flushed: Flatten.run_node w r d = (w1, d1)
+      by (cases (Flatten.run_node w r d)) auto
+    have first: string_step w w1
+      by (rule run_node_step[OF flushed])
+    have Flatten.run_nodes w1 rest [] (x # d1) = (ws', xs)
+      using Cons.prems Atom flushed
+      by (simp add: Function.Basic.let_in.def)
+    then have later: string_step w1 ws'
+      using Cons.IH
+      by blast
+    show ?thesis
+      by (rule string_step_trans[OF first later])
+  qed
+qed
+
+/// Interning the flat node of a word of components is a string step.
+lemma flat_node_step:
+  assumes result: Flatten.flat_node ws form = (ws', f)
+    shows string_step ws ws'
+proof -
+  obtain w1 xs where nodes: Flatten.run_nodes ws form [] [] = (w1, xs)
+    by (cases (Flatten.run_nodes ws form [] [])) auto
+  have first: string_step ws w1
+    by (rule run_nodes_step[OF nodes])
+  have Flatten.concatenation_node w1 xs = (ws', f)
+    using result nodes
+    by (simp add: Flatten.flat_node.def Function.Basic.let_in.def)
+  then have later: string_step w1 ws'
+    by (rule concatenation_node_step)
+  show ?thesis
+    by (rule string_step_trans[OF first later])
+qed
+
+/// Flattening a concatenation or a literal by one step is a string step.
+lemma flatten_once_step:
+  shows string_step ws (snd (Flatten.flatten_step state g ws s))
+proof intro
+  let ?word = is_literal (operator_of (terms ws) s)
+  let ?ys = (if ?word then []
+    else List.map (Flatten.replacement state g (terms ws)) (arguments_of (terms ws) s))
+  show ?thesis
+  proof (cases (expand (Suc (size (terms ws))) (terms ws) (if ?word then [s] else ?ys) []))
+    case Nothing
+    then show ?thesis
+      using string_step_refl[of ws]
+      by (simp add: Flatten.flatten_step.def Function.Basic.let_in.def)
+  next
+    case (Just form)
+    obtain w1 f where flat: Flatten.flat_node ws form = (w1, f)
+      by (cases (Flatten.flat_node ws form)) auto
+    have first: string_step ws w1
+      by (rule flat_node_step[OF flat])
+    let ?q = (if ?word then (w1, s) else intern_node w1 (Node (Text Str.Concatenate) ?ys String))
+    obtain w2 m where node: ?q = (w2, m)
+      by (cases ?q) auto
+    have string_step w1 w2
+      using node string_step_refl[of w1] intern_node_step[OF text_internable]
+      by (cases ?word) auto
+    then have second: string_step ws w2
+      by (rule string_step_trans[OF first])
+    have sent: string_step ws (send_lemma w2 (Associate m f))
+      by (rule string_step_trans[OF second send_lemma_step])
+    show ?thesis
+      using Just flat node first second sent
+      by (auto simp: Flatten.flatten_step.def Function.Basic.let_in.def)
+  qed
+qed
+
+/// Sending the cycle lemmas of `remaining` positions from the `j`-th is a
+/// string step.
+lemma send_cycles_step:
+  shows string_step ws (snd (Flatten.send_cycles state ws s k j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r st w i)
+  have skipped: string_step w (snd (Flatten.send_cycles st w s k (Suc i) r))
+    by (rule Suc.IH)
+  have later: string_step (send_lemma w (Cycle s k i))
+      (snd (Flatten.send_cycles (State.record_sent st (Cycle s k i)) (send_lemma w (Cycle s k i))
+        s k (Suc i) r))
+    by (rule Suc.IH)
+  have sent: string_step w (snd (Flatten.send_cycles (State.record_sent st (Cycle s k i))
+      (send_lemma w (Cycle s k i)) s k (Suc i) r))
+    by (rule string_step_trans[OF send_lemma_step later])
+  show ?case
+    using skipped sent
+    by (auto simp: Function.Basic.let_in.def)
+qed
+
+/// Flattening a registered node, or sending its cycle lemmas, is a string
+/// step.
+lemma flatten_node_step:
+  shows string_step ws (snd (Flatten.flatten state g ws s))
+proof intro
+  have cycles: ∀k. string_step ws
+      (snd (Flatten.send_cycles state ws s k Zero (length (arguments_of (terms ws) s))))
+    using send_cycles_step
+    by blast
+  have once: string_step ws (snd (Flatten.flatten_step state g ws s))
+    by (rule flatten_once_step)
+  show ?thesis
+    using cycles once
+    by (cases (Flatten.cycle_position g s (arguments_of (terms ws) s) Zero))
+      (auto simp: Flatten.flatten.def Function.Basic.let_in.def)
+qed
+
+/// Flattening `remaining` registered nodes from the `j`-th is a string step.
+lemma flatten_from_step:
+  shows string_step ws (snd (Flatten.flatten_from state g ws j remaining))
+proof (induct remaining arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: string_step_refl)
+next
+  case (Suc r s w i)
+  let ?t = Registry.value_of (State.lists s) i
+  obtain s1 w1 where step: Flatten.flatten s g w ?t = (s1, w1)
+    by (cases (Flatten.flatten s g w ?t)) auto
+  have string_step w (snd (Flatten.flatten s g w ?t))
+    by (rule flatten_node_step)
+  then have first: string_step w w1
+    using step
+    by simp
+  have later: string_step w1 (snd (Flatten.flatten_from s1 g w1 (Suc i) r))
+    by (rule Suc.IH)
+  have unfolded: Flatten.flatten_from s g w i (Suc r) = Flatten.flatten_from s1 g w1 (Suc i) r
+    using step
+    by (simp add: Function.Basic.let_in.def)
+  show ?case
+    using string_step_trans[OF first later] unfolded
+    by simp
+qed
+
+/// **Flattening every registered concatenation and literal is a string
+/// step.**
+theorem flatten_all_step:
+  shows string_step ws (snd (Flatten.flatten_all state g ws))
+by (simp add: Flatten.flatten_all.def flatten_from_step)
+
+/// The final check.
+section Check
+
+/// The stages of the final check are a string step: each of them is, and so
+/// is the admission that it cannot conclude.
+lemma check_stages_step:
+  shows string_step ws (snd (check_stages state g ws))
+proof intro
+  obtain s1 w1 where e1: reduce_all (settle state g) g ws = (s1, w1)
+    by (cases (reduce_all (settle state g) g ws)) auto
+  have v1: string_step ws w1
+    by (rule string_stage[OF string_step_refl reduce_all_step e1])
+  obtain s2 w2 where e2: evaluate_all s1 g w1 = (s2, w2)
+    by (cases (evaluate_all s1 g w1)) auto
+  have v2: string_step ws w2
+    by (rule string_stage[OF v1 evaluate_all_step e2])
+  obtain s3 w3 where e3: search_indices s2 g w2 = (s3, w3)
+    by (cases (search_indices s2 g w2)) auto
+  have v3: string_step ws w3
+    by (rule string_stage[OF v2 search_indices_step e3])
+  obtain s4 w4 where e4: unfold_memberships s3 g w3 = (s4, w4)
+    by (cases (unfold_memberships s3 g w3)) auto
+  have v4: string_step ws w4
+    by (rule string_stage[OF v3 unfold_memberships_step e4])
+  obtain s5 w5 where e5: slice_memberships s4 g w4 = (s5, w5)
+    by (cases (slice_memberships s4 g w4)) auto
+  have v5: string_step ws w5
+    by (rule string_stage[OF v4 slice_memberships_step e5])
+  obtain s6 w6 where e6: append_memberships s5 g w5 = (s6, w6)
+    by (cases (append_memberships s5 g w5)) auto
+  have v6: string_step ws w6
+    by (rule string_stage[OF v5 append_memberships_step e6])
+  obtain s7 w7 where e7: factor_memberships s6 g w6 = (s7, w7)
+    by (cases (factor_memberships s6 g w6)) auto
+  have v7: string_step ws w7
+    by (rule string_stage[OF v6 factor_memberships_step e7])
+  obtain s8 w8 where e8: derive_memberships s7 g w7 = (s8, w8)
+    by (cases (derive_memberships s7 g w7)) auto
+  have v8: string_step ws w8
+    by (rule string_stage[OF v7 derive_memberships_step e8])
+  obtain s9 w9 where e9: Flatten.flatten_all s8 g w8 = (s9, w9)
+    by (cases (Flatten.flatten_all s8 g w8)) auto
+  have v9: string_step ws w9
+    by (rule string_stage[OF v8 flatten_all_step e9])
+  obtain s10 w10 where e10: compare_all s9 g w9 = (s10, w10)
+    by (cases (compare_all s9 g w9)) auto
+  have v10: string_step ws w10
+    by (rule string_stage[OF v9 compare_all_step e10])
+  obtain s11 w11 where e11: spell_numerals s10 g w10 = (s11, w11)
+    by (cases (spell_numerals s10 g w10)) auto
+  have v11: string_step ws w11
+    by (rule string_stage[OF v10 spell_numerals_step e11])
+  obtain s12 w12 where e12: separate_all s11 g w11 = (s12, w12)
+    by (cases (separate_all s11 g w11)) auto
+  have v12: string_step ws w12
+    by (rule string_stage[OF v11 separate_all_step e12])
+  obtain s13 w13 where e13: ensure_codes s12 g w12 = (s13, w13)
+    by (cases (ensure_codes s12 g w12)) auto
+  have v13: string_step ws w13
+    by (rule string_stage[OF v12 ensure_codes_step e13])
+  obtain s14 w14 where e14: reduce_unsettled s13 g w13 = (s14, w14)
+    by (cases (reduce_unsettled s13 g w13)) auto
+  have v14: string_step ws w14
+    by (rule string_stage[OF v13 reduce_unsettled_step e14])
+  have closing: string_step ws (submit w14 Inconclusive)
+    by (rule string_step_trans[OF v14 inconclusive_step])
+  show ?thesis
+    using e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12 e13 e14 v13 v14 closing
+    by (auto simp: check_stages.def Function.Basic.let_in.def)
+qed
+
+/// **The final check is a string step**: its stages are, and recording the
+/// derived memberships leaves the workspace.
+theorem check_strings_step:
+  shows string_step ws (snd (check_strings state g ws))
+proof -
+  obtain s1 w1 where staged: check_stages state g ws = (s1, w1)
+    by (cases (check_stages state g ws)) auto
+  have string_step ws (snd (check_stages state g ws))
+    by (rule check_stages_step)
+  then show ?thesis
+    using staged
+    by (simp add: check_strings.def Function.Basic.let_in.def)
+qed
+
+/// The validity of string steps.
+section Validity
+
+/// A request validated in a workspace is validated in every workspace that
+/// grows from it.
+lemma validated_request_monotone:
+  shows monotone_requests validated_request
+by (simp only: validated_request.def; rule checked_request_monotone)
+
+/// Every request that no string lemma certifies is validated: validated
+/// requests accept every leaf that is not a string lemma.
+lemma validated_request_others:
+  shows accepts (λg. ∀l. g ≠ Certificate.String l) validated_request
+by (auto simp: accepts.def validated_request.def checked_request.def string_leaf.def)
+
+/// **Sending a lemma is a valid step.**
+lemma send_lemma_valid:
+  shows valid_step validated_request ws (send_lemma ws reason)
+using send_lemma_grows send_lemma_validated
+by (auto simp: valid_step.def valid_workspace.def grows.def validated_requests.def)
+
+/// Sending clauses of internable literal shapes, the clause at each
+/// position `i` the schema of the lemma `leaf (k + i)` over the table, is a
+/// valid step.
+lemma send_clauses_valid:
+  assumes internable: allb (allb internable_literal) clauses = True
+      and schema: ∀i < length clauses. expected_clause (terms ws) (leaf (k + i)) = nth clauses i
+    shows valid_step validated_request ws (send_clauses ws leaf k clauses)
+using send_clauses_grows send_clauses_validated internable schema
+by (auto simp: valid_step.def valid_workspace.def grows.def validated_requests.def)
+
+/// **Every primitive step is a valid step**: the admission that the final
+/// check cannot conclude and a hint are validated requests.
+lemma primitive_valid:
+  assumes primitive: primitive_step ws ws'
+    shows valid_step validated_request ws ws'
+proof -
+  have inconclusive: validated_request w Inconclusive for w
+    by (simp add: validated_request.def checked_request.def)
+  have hinted: validated_request w (Hint l) for w l
+    by (simp add: validated_request.def checked_request.def)
+  show ?thesis
+    using primitive
+    by (induct rule: primitive_step.induct)
+      (auto intro: intern_node_valid_step[OF validated_request_monotone]
+        intern_shape_valid_step[OF validated_request_monotone] send_lemma_valid
+        send_clauses_valid submit_valid_step[OF validated_request_monotone inconclusive]
+        literal_valid_step[OF validated_request_monotone]
+        submit_valid_step[OF validated_request_monotone hinted])
+qed
+
+/// **Every string step is a valid step**: valid steps form a reflexive and
+/// transitive relation that contains every primitive step.
+theorem string_step_valid:
+  assumes stepped: string_step ws ws'
+    shows valid_step validated_request ws ws'
+proof -
+  have contained: ∀x y. primitive_step x y ⇒ valid_step validated_request x y
+    using primitive_valid
+    by blast
+  show ?thesis
+    using closure_least[OF valid_step_reflexive valid_step_transitive contained] stepped
+    by (simp add: string_step.def)
+qed
+
+/// The validity of string steps for the requests of other theories.
+section Accepting properties
+
+/// Declaring the case split of a clause is a valid step for a monotone
+/// property that accepts the string lemmas: a split is not a clause.
+lemma declare_split_accepted:
+  assumes monotone: monotone_requests Q
+      and accepted: accepts string_leaf Q
+    shows valid_step Q ws (declare_split ws reason clause)
+proof (cases (declared_case (terms ws) reason clause))
+  case Nothing
+  then show ?thesis
+    by (simp add: declare_split.def valid_step_refl)
+next
+  case (Just l)
+  then show ?thesis
+    using submit_accepted_valid_step[OF monotone accepted]
+    by (simp add: declare_split.def)
+qed
+
+/// Submitting internable literal shapes is a valid step for a monotone
+/// property that accepts the string lemmas: it interns their clause,
+/// submits it certified by a string lemma and declares its case split.
+lemma submit_shapes_accepted:
+  assumes monotone: monotone_requests Q
+      and accepted: accepts string_leaf Q
+      and internable: allb internable_literal shapes = True
+    shows valid_step Q ws (submit_shapes ws reason shapes)
+proof -
+  obtain ws1 cs where interned: intern_clause ws shapes [] = (ws1, cs)
+    by (cases (intern_clause ws shapes [])) auto
+  have interning: valid_step Q ws ws1
+    by (rule intern_clause_valid_step[OF monotone internable interned])
+  have leaf: string_leaf (Certificate.String reason)
+    by (auto simp: string_leaf.def)
+  have sent: valid_step Q ws1 (submit ws1 (Clause cs (Certificate.String reason) False))
+    using submit_accepted_valid_step[OF monotone accepted] leaf
+    by auto
+  show ?thesis
+    using valid_step_trans[OF valid_step_trans[OF interning sent] declare_split_accepted[OF monotone accepted]]
+      submit_shapes_sent[OF interned]
+    by simp
+qed
+
+/// Sending a lemma is a valid step for a monotone property that accepts
+/// the string lemmas.
+lemma send_lemma_accepted:
+  assumes monotone: monotone_requests Q
+      and accepted: accepts string_leaf Q
+    shows valid_step Q ws (send_lemma ws reason)
+proof (cases (expected_clause (terms ws) reason))
+  case Nothing
+  then show ?thesis
+    using submit_accepted_valid_step[OF monotone accepted]
+    by (simp add: send_lemma.def)
+next
+  case (Just shapes)
+  then show ?thesis
+    using submit_shapes_accepted[OF monotone accepted expected_clause_internable[OF Just]]
+    by (simp add: send_lemma.def)
+qed
+
+/// Sending clauses of internable literal shapes is a valid step for a
+/// monotone property that accepts the string lemmas.
+lemma send_clauses_accepted:
+  assumes monotone: monotone_requests Q
+      and accepted: accepts string_leaf Q
+      and internable: allb (allb internable_literal) clauses = True
+    shows valid_step Q ws (send_clauses ws leaf k clauses)
+using internable
+proof (induct clauses arbitrary: ws k)
+  case Nil
+  then show ?case
+    by (simp add: valid_step_refl)
+next
+  case (Cons c rest w j)
+  let ?w = submit_shapes w (leaf j) c
+  have first: valid_step Q w ?w
+    using submit_shapes_accepted[OF monotone accepted] Cons.prems
+    by (simp add: true_iff)
+  have later: valid_step Q ?w (send_clauses ?w leaf (Suc j) rest)
+    using Cons.IH Cons.prems
+    by (simp add: true_iff)
+  show ?case
+    using valid_step_trans[OF first later]
+    by simp
+qed
+
+/// **Every primitive step is a valid step for every monotone property that
+/// accepts the string lemmas**: it interns, takes a literal, or submits a
+/// clause certified by a string lemma or a request that is no clause.
+lemma primitive_accepted:
+  assumes monotone: monotone_requests Q
+      and accepted: accepts string_leaf Q
+      and primitive: primitive_step ws ws'
+    shows valid_step Q ws ws'
+using primitive
+by (induct rule: primitive_step.induct)
+  (auto intro: intern_node_valid_step[OF monotone] intern_shape_valid_step[OF monotone]
+    send_lemma_accepted[OF monotone accepted] send_clauses_accepted[OF monotone accepted]
+    submit_accepted_valid_step[OF monotone accepted] literal_valid_step[OF monotone])
+
+/// **Every string step is a valid step for every monotone property that
+/// accepts the string lemmas**, as every primitive step is.
+theorem string_step_accepted:
+  assumes monotone: monotone_requests Q
+      and accepted: accepts string_leaf Q
+      and stepped: string_step ws ws'
+    shows valid_step Q ws ws'
+proof -
+  have contained: ∀x y. primitive_step x y ⇒ valid_step Q x y
+    using primitive_accepted[OF monotone accepted]
+    by blast
+  show ?thesis
+    using closure_least[OF valid_step_reflexive valid_step_transitive contained] stepped
+    by (simp add: string_step.def)
+qed
+
+/// String steps extend the atoms of the workspace.
+section Atoms
+
+/// Declaring the case split of a clause extends the atoms.
+lemma declare_split_extends_atoms:
+  shows extends_atoms ws (declare_split ws reason clause)
+by (rule extends_atoms_same[OF declare_split_atoms])
+
+/// Submitting the clause of literal shapes as a string lemma, with its case
+/// split, extends the atoms.
+lemma submit_shapes_extends_atoms:
+  shows extends_atoms ws (submit_shapes ws reason shapes)
+proof -
+  obtain w cs where interned: intern_clause ws shapes [] = (w, cs)
+    by (cases (intern_clause ws shapes [])) auto
+  show ?thesis
+    using extends_atoms_trans[OF intern_clause_extends_atoms[OF interned]
+        extends_atoms_trans[OF submit_extends_atoms declare_split_extends_atoms]]
+      interned
+    by (simp add: submit_shapes.def)
+qed
+
+/// Sending a lemma extends the atoms.
+lemma send_lemma_extends_atoms:
+  shows extends_atoms ws (send_lemma ws reason)
+by (cases (expected_clause (terms ws) reason))
+  (auto simp: send_lemma.def submit_shapes_extends_atoms submit_extends_atoms)
+
+/// Sending clauses of literal shapes extends the atoms.
+lemma send_clauses_extends_atoms:
+  shows extends_atoms ws (send_clauses ws leaf k clauses)
+proof (induct clauses arbitrary: ws k)
+  case Nil
+  then show ?case
+    by (simp add: extends_atoms_refl)
+next
+  case (Cons c rest w j)
+  show ?case
+    using extends_atoms_trans[OF submit_shapes_extends_atoms Cons.IH]
+    by simp
+qed
+
+/// Every primitive step extends the atoms.
+lemma primitive_extends_atoms:
+  assumes primitive: primitive_step ws ws'
+    shows extends_atoms ws ws'
+using primitive
+by (induct rule: primitive_step.induct)
+  (auto intro: intern_node_extends_atoms intern_shape_extends_atoms send_lemma_extends_atoms
+    send_clauses_extends_atoms submit_extends_atoms literal_extends_atoms)
+
+/// **Every string step extends the atoms**: extending the atoms is a
+/// reflexive and transitive relation that contains every primitive step.
+theorem string_step_extends_atoms:
+  assumes stepped: string_step ws ws'
+    shows extends_atoms ws ws'
+proof -
+  have contained: ∀x y. primitive_step x y ⇒ extends_atoms x y
+    using primitive_extends_atoms
+    by blast
+  show ?thesis
+    using closure_least[OF extends_atoms_reflexive extends_atoms_transitive contained] stepped
+    by (simp add: string_step.def)
+qed
+
+/// The callbacks of the string solver.
+section Solver
+
+/// **The string solver keeps workspaces by string steps**: registering a
+/// node and the final check are string steps, and every other callback
+/// returns the workspace it was given.
+theorem string_solver_steps:
+  shows keeps_workspace string_step string_solver
+by (simp add: keeps_workspace.def string_solver.def register_node_step check_strings_step
+  string_step_refl)
+
+/// **Every callback of the string solver keeps workspaces valid for
+/// validated requests**: what the string solver sends, from registration to
+/// the final check, validates in every acyclic extension of the table it is
+/// sent over.
+theorem string_solver_keeps_validated:
+  shows keeps_valid validated_request string_solver
+using string_step_valid[OF register_node_step] string_step_valid[OF check_strings_step]
+by (simp add: keeps_valid.def keeps_workspace.def string_solver.def valid_step_refl)
+
+/// **The callbacks of the string solver keep workspaces valid** for every
+/// monotone property of requests that accepts its leaves, the string
+/// lemmas: they make string steps, and the solver gives no explanations.
+theorem string_solver_keeps_valid:
+  assumes monotone: monotone_requests Q
+      and accepted: accepts string_leaf Q
+    shows keeps_valid Q string_solver
+using string_step_accepted[OF monotone accepted register_node_step]
+  string_step_accepted[OF monotone accepted check_strings_step]
+by (simp add: keeps_valid.def keeps_workspace.def string_solver.def valid_step_refl)
+
+/// **The callbacks of the string solver extend the atoms of every
+/// workspace**: each keeps its variables, and the alignment of its atoms.
+theorem string_solver_keeps_atoms:
+  shows keeps_workspace extends_atoms string_solver
+using string_step_extends_atoms[OF register_node_step]
+  string_step_extends_atoms[OF check_strings_step]
+by (simp add: keeps_workspace.def string_solver.def extends_atoms_refl)

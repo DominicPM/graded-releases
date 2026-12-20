@@ -1,0 +1,1431 @@
+/// RUP refutations with theory lemmas and deletion, in an LRAT-style format.
+///
+/// This checker supports the reverse-unit-propagation fragment of LRAT,
+/// extended with certified theory lemmas. RAT additions are checked by
+/// `Logic.Propositional.CNF.Proof.RAT`, which takes this checker's own
+/// transition ([`check_step`]) for every other step.
+/// A proof is a sequence of steps over numbered clauses. The input
+/// clauses are numbered from zero in order. An addition step names the next
+/// identifier, a clause, and hints: the identifiers of the clauses that
+/// reverse unit propagation uses, in the order it uses them. A deletion step
+/// forgets the contents of clauses that are no longer needed. Deleted
+/// identifiers remain as absent entries in the append-only store, so its
+/// size still grows with the number of additions. A proof refutes the input
+/// when it adds the empty clause.
+/// Solvers emit such proofs during conflict analysis, where the hints are
+/// exactly the antecedents of the learned clause, so checking ([`check`])
+/// involves no search.
+///
+/// A lemma step adds a clause justified not by propagation but by a
+/// certificate of type $\gamma$, which a validator supplied to the checker
+/// accepts or rejects. A DPLL(T) solver records its theory lemmas this way.
+/// Pure propositional checking ([`refutes`]) uses the validator
+/// [`reject`], which accepts no lemma.
+///
+/// Identifiers here are consecutive, so the clause store grows by appending.
+/// One assignment array, allocated once, serves every step: reverse unit
+/// propagation reopens the variables it assigns, so a step costs time in
+/// proportion to its clause and its hinted clauses. A clause can be scanned
+/// again each time it is hinted; the proof's number of identifiers alone
+/// therefore does not bound the number of literal occurrences inspected.
+/// These costs also depend on the array and scalar implementations, and on
+/// the supplied validator for theory lemmas. The checker threads
+/// its clause store and assignment array through the steps and never reuses
+/// an earlier version of either, so an implementation can update both in
+/// place. Retaining the supplied proof also retains its earlier clauses and
+/// hints, independently of deletions from the checker's store.
+///
+/// Soundness ([`refutes_sound`]) holds at grade $I$: every valuation
+/// satisfying the input satisfies every clause the checker stores, since
+/// additions are entailed by reverse unit propagation and deletions only
+/// forget; an accepted proof stores the empty clause, which no valuation
+/// satisfies. With lemmas ([`refutes_modulo_sound`]), the same holds of
+/// every valuation that also satisfies each accepted lemma. A proof
+/// accepted modulo one validator is accepted modulo every validator that
+/// accepts its lemmas ([`refutes_modulo_validators`]). A truth assignment
+/// to atoms need not be decidable, but irrefutably some
+/// valuation agrees with it on the finitely many atoms of a proof
+/// ([`agreeing_valuation`]), which carries soundness over to theories
+/// (`Logic.SMT.Combination`).
+theory Logic.Propositional.CNF.Proof.LRAT where
+
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Index
+open import Data.Map as Map
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Update
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+open import Logic.Propositional.CNF.Semantics
+
+section Proofs and their checker
+
+/// A step of an LRAT proof, with lemma certificates of type `γ`.
+data step γ
+  /// Add the clause under the given identifier, which must be the next one,
+  /// justified by reverse unit propagation along the hinted clauses.
+  = Add ℕ (clause ℕ) (list ℕ)
+  /// Add the clause under the given identifier, which must be the next one,
+  /// justified by a certificate for the checker's validator.
+  | Lemma ℕ (clause ℕ) γ
+  /// Delete the clauses with the given identifiers.
+  | Delete (list ℕ)
+
+/// The validator accepting no lemma, for pure propositional proofs.
+def reject : clause ℕ → γ → bool where
+  reject c certificate = False
+
+/// The clause store holding the input clauses under the identifiers
+/// `0`, `1`, … in order.
+def initial_store : cnf ℕ → clause_store where
+  initial_store clauses = Array.Array [Just c | c ← clauses]
+
+/// Reading the numbered initial store gives exactly the corresponding
+/// optional input-clause lookup, including an out-of-range identifier.
+lemma lookup_initial_store:
+  fixes clauses : cnf ℕ
+    and i : ℕ
+  shows lookup_clause (initial_store clauses) i = nth clauses i
+by (cases (nth clauses i)) (simp add: lookup_clause.def initial_store.def)
+
+/// Forget the clauses with the given identifiers; an identifier with no
+/// clause is ignored.
+fun delete_clauses : clause_store → list ℕ → clause_store where
+  delete_clauses store [] = store |
+  delete_clauses store (i # identifiers) = delete_clauses (Array.set store i Nothing) identifiers
+
+/// Deleting clauses preserves the store's identifier range.
+lemma delete_clauses_length [simp]:
+  shows Array.length (delete_clauses store identifiers) = Array.length store
+by (induct identifiers arbitrary: store) simp
+
+/// Deletion cannot restore a clause that was already absent.
+lemma lookup_clause_delete_nothing:
+    fixes store : clause_store
+      and i : ℕ
+  assumes lookup_clause store i = Nothing
+    shows lookup_clause (delete_clauses store identifiers) i = Nothing
+using assms
+proof (induct identifiers arbitrary: store)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons j remaining)
+  show ?case
+  proof -
+    fix current
+    assume absent: lookup_clause current i = Nothing
+    have cleared: lookup_clause (Array.set current j Nothing) i = Nothing
+    proof (cases (i == j))
+      case True
+      then show ?thesis
+        by simp
+    next
+      case False
+      then have j ≠ i
+        by auto
+      then show ?thesis
+        using absent
+        by (simp add: lookup_clause_set_other)
+    qed
+    have lookup_clause (delete_clauses (Array.set current j Nothing) remaining) i = Nothing
+      using cleared
+      by (rule Cons.IH)
+    then show lookup_clause (delete_clauses current (j # remaining)) i = Nothing
+      by simp
+  qed
+qed
+
+/// Every explicitly deleted identifier is absent afterwards.
+lemma lookup_clause_delete_member:
+    fixes store : clause_store
+      and i : ℕ
+  assumes i ∈ identifiers
+    shows lookup_clause (delete_clauses store identifiers) i = Nothing
+using assms
+proof (induct identifiers arbitrary: store)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons j remaining)
+  then show ?case
+    by (cases (i == j)) (auto intro: lookup_clause_delete_nothing)
+qed
+
+/// Deletion preserves every identifier outside the deletion list.
+lemma lookup_clause_delete_other:
+    fixes store : clause_store
+      and i : ℕ
+  assumes i ∉ identifiers
+    shows lookup_clause (delete_clauses store identifiers) i = lookup_clause store i
+using assms
+proof (induct identifiers arbitrary: store)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons j remaining)
+  show ?case
+  proof -
+    fix current
+    assume outside: i ∉ j # remaining
+    then have remaining: i ∉ remaining
+      and different: j ≠ i
+      by auto
+    have lookup_clause (delete_clauses (Array.set current j Nothing) remaining) i =
+      lookup_clause (Array.set current j Nothing) i
+      using remaining
+      by (rule Cons.IH)
+    then show lookup_clause (delete_clauses current (j # remaining)) i = lookup_clause current i
+      using different
+      by (simp add: lookup_clause_set_other)
+  qed
+qed
+
+/// A clause that survives deletion was already present and was not among
+/// the deleted identifiers.
+lemma lookup_clause_delete_present:
+    fixes clauses : clause_store
+  assumes lookup_clause (delete_clauses clauses identifiers) i = Just c
+    shows i ∉ identifiers ∧ lookup_clause clauses i = Just c
+proof -
+  have outside: i ∉ identifiers
+    using assms lookup_clause_delete_member
+    by auto
+  have lookup_clause (delete_clauses clauses identifiers) i = lookup_clause clauses i
+    using outside
+    by (rule lookup_clause_delete_other)
+  then show ?thesis
+    using outside assms
+    by simp
+qed
+
+/// Check LRAT steps against a clause store with an open assignment array,
+/// validating lemmas with `validate`, and succeeding exactly when a
+/// correctly justified step adds the empty clause. An addition under any
+/// identifier other than the next one, with hints that do not lead reverse
+/// unit propagation to a conflict, or with a rejected certificate, rejects
+/// the proof.
+fun check : (clause ℕ → γ → bool) → clause_store → assignment_array → list (step γ) → bool where
+  check validate store assignment [] = False |
+  check validate store assignment (Add i c hints # steps) =
+    i == Array.length store &&
+      (case rup store assignment c hints of
+        (justified, reopened) ⇒
+          justified &&
+            (case c of
+               [] ⇒ True
+             | l # literals ⇒ check validate (Array.push store (Just c)) reopened steps)) |
+  check validate store assignment (Lemma i c certificate # steps) =
+    i == Array.length store && validate c certificate &&
+      (case c of
+         [] ⇒ True
+       | l # literals ⇒ check validate (Array.push store (Just c)) assignment steps) |
+  check validate store assignment (Delete identifiers # steps) =
+    check validate (delete_clauses store identifiers) assignment steps
+
+/// Check an LRAT refutation of a normal form over `variable_count`
+/// variables, validating lemmas with `validate`, with one open assignment
+/// array of that size.
+def refutes_modulo : (clause ℕ → γ → bool) → ℕ → cnf ℕ → list (step γ) → bool where
+  refutes_modulo validate variable_count clauses steps =
+    check validate (initial_store clauses) (Array.make variable_count Nothing) steps
+
+/// Check a pure propositional LRAT refutation, accepting no lemma.
+def refutes : ℕ → cnf ℕ → list (step γ) → bool where
+  refutes variable_count clauses steps = refutes_modulo reject variable_count clauses steps
+
+section Single steps
+
+/// The verdict on one step of a proof.
+data step_verdict
+  /// The step is not correctly justified, and the proof is rejected.
+  = Rejects
+  /// The step adds the empty clause, and the proof is accepted.
+  | Contradicts
+  /// Checking continues from the given clause store and assignment array.
+  | Continues clause_store assignment_array
+
+/// Store a justified clause: the empty clause refutes, and any other
+/// clause is appended to the store, from which checking continues.
+def push_clause : clause_store → assignment_array → clause ℕ → step_verdict where
+  push_clause store assignment c =
+    (case c of
+       [] ⇒ Contradicts
+     | l # literals ⇒ Continues (Array.push store (Just c)) assignment)
+
+/// Check one step against a clause store with an open assignment array,
+/// validating lemmas with `validate`. This is the transition that
+/// [`check`] makes at each step ([`check_step_unfold`]); a checker of an
+/// extended proof format takes it for the steps of this one.
+fun check_step : (clause ℕ → γ → bool) → clause_store → assignment_array → step γ → step_verdict where
+  check_step validate store assignment (Add i c hints) =
+    (case rup store assignment c hints of
+       (justified, reopened) ⇒
+         if i == Array.length store && justified then push_clause store reopened c else Rejects) |
+  check_step validate store assignment (Lemma i c certificate) =
+    if i == Array.length store && validate c certificate then push_clause store assignment c else Rejects |
+  check_step validate store assignment (Delete identifiers) =
+    Continues (delete_clauses store identifiers) assignment
+
+/// Checking a proof makes the transition of its first step, then checks
+/// the remaining steps from the store and array that the step leaves.
+lemma check_step_unfold:
+  shows check validate store assignment (s # steps) =
+    (case check_step validate store assignment s of
+       Rejects ⇒ False
+     | Contradicts ⇒ True
+     | Continues next reopened ⇒ check validate next reopened steps)
+proof (cases s)
+  case (Add i c hints)
+  obtain justified reopened where checked: rup store assignment c hints = (justified, reopened)
+    by (cases (rup store assignment c hints)) auto
+  show ?thesis
+  proof (cases (i == Array.length store && justified))
+    case True
+    then show ?thesis
+      using Add checked
+      by (cases c) (auto simp: push_clause.def)
+  next
+    case False
+    then show ?thesis
+      using Add checked
+      by auto
+  qed
+next
+  case (Lemma i c certificate)
+  show ?thesis
+  proof (cases (i == Array.length store && validate c certificate))
+    case True
+    then show ?thesis
+      using Lemma
+      by (cases c) (auto simp: push_clause.def)
+  next
+    case False
+    then show ?thesis
+      using Lemma
+      by auto
+  qed
+next
+  case (Delete identifiers)
+  then show ?thesis
+    by simp
+qed
+
+/// Deleting the same identifiers preserves per-clause permutations,
+/// including absent and out-of-range identifiers.
+lemma permuted_store_delete:
+    fixes first second : clause_store
+      and identifiers : list ℕ
+  assumes related: permuted_store first second
+    shows permuted_store (delete_clauses first identifiers) (delete_clauses second identifiers)
+using related
+proof (induct identifiers arbitrary: first second)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons i older left right)
+  have updated: permuted_store (Array.set left i Nothing) (Array.set right i Nothing)
+    using Cons.prems
+    by (rule permuted_store_clear)
+  have permuted_store (delete_clauses (Array.set left i Nothing) older)
+      (delete_clauses (Array.set right i Nothing) older)
+    using updated
+    by (rule Cons.IH)
+  then show ?case
+    by simp
+qed
+
+/// Reordering stored clause occurrences leaves the complete LRAT
+/// verdict unchanged. Emitted lemma clauses and their validator inputs
+/// remain identical; no validator-invariance assumption is required.
+lemma check_permuted_store:
+    fixes validate : clause ℕ → γ → bool
+      and first second : clause_store
+      and assignment : assignment_array
+      and steps : list (step γ)
+  assumes related: permuted_store first second
+    shows check validate first assignment steps = check validate second assignment steps
+using related
+proof (induct steps arbitrary: first second assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons entry older left right initial)
+  have related: permuted_store left right
+    using Cons.prems
+    by assumption
+  have size: Array.length left = Array.length right
+    using related
+    by (rule permuted_store_length)
+  show ?case
+  proof (cases entry)
+    case (Add i c identifiers)
+    have same_rup: rup left initial c identifiers = rup right initial c identifiers
+      using related
+      by (rule rup_permuted_store)
+    obtain accepted reopened where execution: rup left initial c identifiers = (accepted, reopened)
+      by (cases (rup left initial c identifiers)) auto
+    have next_stores: permuted_store (Array.push left (Just c)) (Array.push right (Just c))
+      using related
+      by (rule permuted_store_push)
+    have next_check: check validate (Array.push left (Just c)) reopened older =
+        check validate (Array.push right (Just c)) reopened older
+      using next_stores
+      by (rule Cons.IH)
+    show ?thesis
+      using Add size same_rup execution next_check
+      by (cases c) simp
+  next
+    case (Lemma i c certificate)
+    have next_stores: permuted_store (Array.push left (Just c)) (Array.push right (Just c))
+      using related
+      by (rule permuted_store_push)
+    have next_check: check validate (Array.push left (Just c)) initial older =
+        check validate (Array.push right (Just c)) initial older
+      using next_stores
+      by (rule Cons.IH)
+    show ?thesis
+      using Lemma size next_check
+      by (cases c) simp
+  next
+    case (Delete identifiers)
+    have next_stores: permuted_store (delete_clauses left identifiers) (delete_clauses right identifiers)
+      using related
+      by (rule permuted_store_delete)
+    have next_check: check validate (delete_clauses left identifiers) initial older =
+        check validate (delete_clauses right identifiers) initial older
+      using next_stores
+      by (rule Cons.IH)
+    show ?thesis
+      using Delete next_check
+      by simp
+  qed
+qed
+
+section Checked certificate prefixes
+
+/// A checked certificate prefix records genuine accepted additions,
+/// accepted theory lemmas and deletions, with their exact store transitions.
+/// Every RUP step restores the same supplied checker array. An empty clause
+/// may already end checking, so prefix execution is not asserted.
+inductive checked_prefix :
+    (clause ℕ → γ → bool) → clause_store → assignment_array →
+      list (step γ) → clause_store → prop where
+  checked_prefix validate clauses assignment [] clauses |
+  rup clauses assignment c identifiers = (True, assignment) ∧
+    checked_prefix validate (Array.push clauses (Just c)) assignment steps reached ⇒
+      checked_prefix validate clauses assignment
+        (Add (Array.length clauses) c identifiers # steps) reached |
+  validate c certificate = True ∧
+    checked_prefix validate (Array.push clauses (Just c)) assignment steps reached ⇒
+      checked_prefix validate clauses assignment
+        (Lemma (Array.length clauses) c certificate # steps) reached |
+  checked_prefix validate (delete_clauses clauses identifiers) assignment steps reached ⇒
+    checked_prefix validate clauses assignment (Delete identifiers # steps) reached
+
+/// The empty history changes no store.
+lemma checked_prefix_nil [simp]:
+  shows checked_prefix validate clauses assignment [] clauses
+by (rule checked_prefix.intros(1))
+
+/// A checked RUP addition followed by a checked history is a checked history.
+lemma checked_prefix_add:
+    fixes validate : clause ℕ → γ → bool
+      and clauses reached : clause_store
+      and assignment : assignment_array
+      and c : clause ℕ
+      and identifiers : list ℕ
+      and steps : list (step γ)
+  assumes accepted: rup clauses assignment c identifiers = (True, assignment)
+      and tail: checked_prefix validate (Array.push clauses (Just c)) assignment steps reached
+    shows checked_prefix validate clauses assignment
+      (Add (Array.length clauses) c identifiers # steps) reached
+proof (rule checked_prefix.intros(2)[of clauses assignment c identifiers validate steps reached])
+  show rup clauses assignment c identifiers = (True, assignment) ∧
+      checked_prefix validate (Array.push clauses (Just c)) assignment steps reached
+    using accepted tail
+    by auto
+qed
+
+/// A checked lemma followed by a checked history is a checked history.
+lemma checked_prefix_lemma:
+    fixes validate : clause ℕ → γ → bool
+      and clauses reached : clause_store
+      and assignment : assignment_array
+      and c : clause ℕ
+      and certificate : γ
+      and steps : list (step γ)
+  assumes accepted: validate c certificate = True
+      and tail: checked_prefix validate (Array.push clauses (Just c)) assignment steps reached
+    shows checked_prefix validate clauses assignment
+      (Lemma (Array.length clauses) c certificate # steps) reached
+proof (rule checked_prefix.intros(3)[of validate c certificate clauses assignment steps reached])
+  show validate c certificate = True ∧
+      checked_prefix validate (Array.push clauses (Just c)) assignment steps reached
+    using accepted tail
+    by auto
+qed
+
+/// A deletion followed by a checked history is a checked history.
+lemma checked_prefix_delete:
+    fixes validate : clause ℕ → γ → bool
+      and clauses reached : clause_store
+      and assignment : assignment_array
+      and identifiers : list ℕ
+      and steps : list (step γ)
+  assumes checked_prefix validate (delete_clauses clauses identifiers) assignment steps reached
+    shows checked_prefix validate clauses assignment (Delete identifiers # steps) reached
+using assms
+by (rule checked_prefix.intros(4))
+
+/// An accepted continuation after a checked prefix accepts the combined
+/// certificate. If the prefix already adds the empty clause, acceptance
+/// occurs there; no claim that later steps are executed is needed.
+lemma checked_prefix_accepts:
+  shows ∀validate clauses assignment steps reached.
+    checked_prefix validate clauses assignment steps reached ⇒
+      ∀suffix. check validate reached assignment suffix = True ⇒
+        check validate clauses assignment (steps ++ suffix) = True
+by (induct rule: checked_prefix.induct) auto
+
+/// Genuine checked prefixes compose at their exact clause store.
+lemma checked_prefix_append:
+  shows ∀validate clauses assignment steps reached.
+    checked_prefix validate clauses assignment steps reached ⇒
+      ∀suffix final_store.
+        checked_prefix validate reached assignment suffix final_store ⇒
+          checked_prefix validate clauses assignment (steps ++ suffix) final_store
+by (induct rule: checked_prefix.induct)
+   (auto intro: checked_prefix_add checked_prefix_lemma checked_prefix_delete)
+
+/// Appending one accepted RUP addition extends a checked history.
+lemma checked_prefix_snoc_add:
+    fixes validate : clause ℕ → γ → bool
+      and clauses reached : clause_store
+      and assignment : assignment_array
+      and c : clause ℕ
+      and identifiers : list ℕ
+      and steps : list (step γ)
+  assumes history: checked_prefix validate clauses assignment steps reached
+      and accepted: rup reached assignment c identifiers =
+        (True, assignment)
+    shows checked_prefix validate clauses assignment
+      (steps ++ [Add (Array.length reached) c identifiers]) (Array.push reached (Just c))
+proof -
+  have one: checked_prefix validate reached assignment [Add (Array.length reached) c identifiers]
+      (Array.push reached (Just c))
+    using accepted
+    by (rule checked_prefix_add; simp)
+  have compose: ∀suffix final_store. checked_prefix validate reached assignment suffix final_store ⇒
+      checked_prefix validate clauses assignment (steps ++ suffix) final_store
+    using checked_prefix_append[of validate clauses assignment steps reached] history
+    by auto
+  show ?thesis
+    using compose[of ([Add (Array.length reached) c identifiers]) (Array.push reached (Just c))] one
+    by auto
+qed
+
+/// Appending one accepted certified lemma extends the genuine checked
+/// prefix at its next actual identifier. The validator sees the supplied
+/// original clause, without any assumption about reordering certificates.
+lemma checked_prefix_snoc_lemma:
+    fixes validate : clause ℕ → γ → bool
+      and clauses reached : clause_store
+      and assignment : assignment_array
+      and c : clause ℕ
+      and certificate : γ
+      and steps : list (step γ)
+  assumes history: checked_prefix validate clauses assignment steps reached
+      and accepted: validate c certificate = True
+    shows checked_prefix validate clauses assignment
+      (steps ++ [Lemma (Array.length reached) c certificate]) (Array.push reached (Just c))
+proof -
+  have suffix: checked_prefix validate reached assignment
+      [Lemma (Array.length reached) c certificate] (Array.push reached (Just c))
+    by (rule checked_prefix_lemma[OF accepted]; simp)
+  show ?thesis
+    using checked_prefix_append[of validate clauses assignment steps reached] history suffix
+    by auto
+qed
+
+/// Appending a deletion extends a checked history with the exact forgotten store.
+lemma checked_prefix_snoc_delete:
+    fixes validate : clause ℕ → γ → bool
+      and clauses reached : clause_store
+      and assignment : assignment_array
+      and identifiers : list ℕ
+      and steps : list (step γ)
+  assumes history: checked_prefix validate clauses assignment steps reached
+    shows checked_prefix validate clauses assignment (steps ++ [Delete identifiers])
+      (delete_clauses reached identifiers)
+proof -
+  have one: checked_prefix validate reached assignment [Delete identifiers]
+      (delete_clauses reached identifiers)
+    by (rule checked_prefix_delete; simp)
+  have compose: ∀suffix final_store. checked_prefix validate reached assignment suffix final_store ⇒
+      checked_prefix validate clauses assignment (steps ++ suffix) final_store
+    using checked_prefix_append[of validate clauses assignment steps reached] history
+    by auto
+  show ?thesis
+    using compose[of ([Delete identifiers]) (delete_clauses reached identifiers)] one
+    by auto
+qed
+
+/// **The first step of a checked history is checked**: an addition adds
+/// its clause under the store's length, justified by reverse unit
+/// propagation; a lemma adds its clause under the store's length, accepted
+/// by the validator; and the rest of the history is checked from the store
+/// the step leaves. The history itself is restated so that the induction
+/// carries it.
+lemma checked_prefix_cons:
+  shows ∀validate clauses assignment steps reached.
+    checked_prefix validate clauses assignment steps reached ⇒
+      checked_prefix validate clauses assignment steps reached ∧
+      (∀i c hints rest. steps = Add i c hints # rest ⇒
+         i = Array.length clauses ∧ rup clauses assignment c hints = (True, assignment) ∧
+           checked_prefix validate (Array.push clauses (Just c)) assignment rest reached) ∧
+      (∀i c g rest. steps = Lemma i c g # rest ⇒
+         i = Array.length clauses ∧ validate c g = True ∧
+           checked_prefix validate (Array.push clauses (Just c)) assignment rest reached) ∧
+      ∀identifiers rest. steps = Delete identifiers # rest ⇒
+        checked_prefix validate (delete_clauses clauses identifiers) assignment rest reached
+by (induct rule: checked_prefix.induct)
+  (auto intro: checked_prefix_add checked_prefix_lemma checked_prefix_delete)
+
+/// The empty history reaches only the store it starts from.
+lemma checked_prefix_nil_reached:
+  shows ∀validate clauses assignment steps reached.
+    checked_prefix validate clauses assignment steps reached ⇒
+      steps = [] ⇒ reached = clauses
+by (induct rule: checked_prefix.induct) auto
+
+/// **A checked history splits at any point**: its first part is checked
+/// up to some store, from which its second part is checked
+/// ([`checked_prefix_cons`] inverts each step).
+lemma checked_prefix_split:
+  assumes checked: checked_prefix validate clauses assignment (first ++ second) reached
+    shows ∃middle. checked_prefix validate clauses assignment first middle ∧
+      checked_prefix validate middle assignment second reached
+using checked
+proof (induct first arbitrary: clauses)
+  case Nil
+  then show ?case
+    by auto
+next
+  case (Cons s rest store)
+  have unfolded: checked_prefix validate store assignment (s # rest ++ second) reached
+    using Cons.prems
+    by simp
+  show ?case
+  proof (cases s)
+    case (Add i c hs)
+    have first_step: i = Array.length store ∧ rup store assignment c hs = (True, assignment) ∧
+        checked_prefix validate (Array.push store (Just c)) assignment (rest ++ second) reached
+      using checked_prefix_cons unfolded Add
+      by blast
+    obtain middle where before: checked_prefix validate (Array.push store (Just c)) assignment rest middle
+                    and after: checked_prefix validate middle assignment second reached
+      using Cons.IH first_step
+      by blast
+    have checked_prefix validate store assignment (Add (Array.length store) c hs # rest) middle
+      using first_step before
+      by (auto intro: checked_prefix_add)
+    then show ?thesis
+      using after Add first_step
+      by auto
+  next
+    case (Lemma i c g)
+    have first_step: i = Array.length store ∧ validate c g = True ∧
+        checked_prefix validate (Array.push store (Just c)) assignment (rest ++ second) reached
+      using checked_prefix_cons unfolded Lemma
+      by blast
+    obtain middle where before: checked_prefix validate (Array.push store (Just c)) assignment rest middle
+                    and after: checked_prefix validate middle assignment second reached
+      using Cons.IH first_step
+      by blast
+    have checked_prefix validate store assignment (Lemma (Array.length store) c g # rest) middle
+      using first_step before
+      by (auto intro: checked_prefix_lemma)
+    then show ?thesis
+      using after Lemma first_step
+      by auto
+  next
+    case (Delete ids)
+    have first_step: checked_prefix validate (delete_clauses store ids) assignment (rest ++ second) reached
+      using checked_prefix_cons unfolded Delete
+      by blast
+    obtain middle where before: checked_prefix validate (delete_clauses store ids) assignment rest middle
+                    and after: checked_prefix validate middle assignment second reached
+      using Cons.IH first_step
+      by blast
+    have checked_prefix validate store assignment (Delete ids # rest) middle
+      using before
+      by (rule checked_prefix_delete)
+    then show ?thesis
+      using after Delete
+      by auto
+  qed
+qed
+
+/// **A step adds the empty clause** when it adds it, justified by reverse
+/// unit propagation or as a theory lemma. A deletion adds no clause.
+fun adds_empty : step γ → prop where
+  adds_empty (Add i c hints) = (c = []) |
+  adds_empty (Lemma i c certificate) = (c = []) |
+  adds_empty (Delete identifiers) = ⊥
+
+/// A checked history with a step that adds the empty clause is accepted:
+/// checking stops at that addition, whether reverse unit propagation
+/// justifies it or the validator accepts it as a lemma.
+lemma checked_prefix_refutes:
+  shows ∀validate clauses assignment steps reached.
+    checked_prefix validate clauses assignment steps reached ⇒
+      ∀event. event ∈ steps ⇒ adds_empty event ⇒ check validate clauses assignment steps = True
+by (induct rule: checked_prefix.induct) auto
+
+/// A checked history is checked by every validator that accepts its lemmas.
+lemma checked_prefix_validators:
+  shows ∀validate clauses assignment steps reached.
+    checked_prefix validate clauses assignment steps reached ⇒
+      ∀other. (∀i c g. Lemma i c g ∈ steps ⇒ other c g = True) ⇒
+        checked_prefix other clauses assignment steps reached
+by (induct rule: checked_prefix.induct)
+   (auto intro: checked_prefix_add checked_prefix_lemma checked_prefix_delete)
+
+section Fresh clause introductions
+
+/// Clause identifiers introduced by additions and certified theory lemmas,
+/// in chronological order. Deletions introduce no identifier.
+fun introduced_identifiers : list (step γ) → list ℕ where
+  introduced_identifiers [] = [] |
+  introduced_identifiers (Add i c hints # steps) = i # introduced_identifiers steps |
+  introduced_identifiers (Lemma i c certificate # steps) = i # introduced_identifiers steps |
+  introduced_identifiers (Delete identifiers # steps) = introduced_identifiers steps
+
+/// Whether a recorded history introduces an identifier through a theory
+/// lemma. Deletions do not erase its origin, and no equality decision on
+/// certificate payloads is required. This observer is used in progress proofs.
+def lemma_origin : list (step γ) → ℕ → bool where
+  lemma_origin steps i = anyb (λevent. case event of
+    Add j c hints ⇒ False
+  | Lemma j c certificate ⇒ i == j
+  | Delete identifiers ⇒ False) steps
+
+/// The Boolean origin observer is exactly membership of a lemma step
+/// with that identifier, independently of its original clause or certificate.
+lemma lemma_origin_iff:
+  fixes steps : list (step γ)
+    and i : ℕ
+  shows lemma_origin steps i = True ⇔ ∃c certificate. Lemma i c certificate ∈ steps
+proof (induct steps)
+  case Nil
+  then show ?case
+    by (simp add: lemma_origin.def)
+next
+  case (Cons event older)
+  then show ?case
+    by (cases event) (auto simp: lemma_origin.def)
+qed
+
+/// An empty history has no lemma origins.
+lemma lemma_origin_nil [simp]:
+  shows lemma_origin ([] : list (step γ)) i = False
+by (simp add: lemma_origin.def)
+
+/// A propositional addition leaves every lemma-origin observation unchanged.
+lemma lemma_origin_add [simp]:
+  shows lemma_origin (Add j c justification # steps) i = lemma_origin steps i
+by (simp add: lemma_origin.def)
+
+/// A lemma records its identifier's origin and retains every earlier origin.
+lemma lemma_origin_lemma [simp]:
+  shows lemma_origin (Lemma j c certificate # steps) i = (i == j || lemma_origin steps i)
+by (simp add: lemma_origin.def)
+
+/// Deletion affects clause liveness but does not erase recorded origins.
+lemma lemma_origin_delete [simp]:
+  shows lemma_origin (Delete identifiers # steps) i = lemma_origin steps i
+by (simp add: lemma_origin.def)
+
+/// A genuine checked prefix never shortens its numbered clause store.
+/// Deletions clear slots while additions and lemmas append fresh ones.
+lemma checked_prefix_length:
+  shows ∀validate clauses assignment steps reached.
+    checked_prefix validate clauses assignment steps reached ⇒
+      Array.length clauses ≤ Array.length reached
+by (induct rule: checked_prefix.induct) (simp; omega)
+
+/// A genuine checked prefix introduces pairwise distinct non-input
+/// identifiers. Every introduction lies before the final store boundary,
+/// and that boundary never moves backwards even across deletion steps.
+lemma checked_prefix_introductions:
+  shows ∀validate clauses assignment steps reached.
+    checked_prefix validate clauses assignment steps reached ⇒
+      Array.length clauses ≤ Array.length reached ∧
+      distinct (introduced_identifiers steps) ∧
+      ∀i. i ∈ introduced_identifiers steps ⇒
+        Array.length clauses ≤ i ∧ i < Array.length reached
+proof -
+  have advance: low ≤ high ∧ distinct (low # identifiers) ∧
+        ∀i. i ∈ low # identifiers ⇒ low ≤ i ∧ i < high
+      if size: Suc low ≤ high
+      and unique: distinct identifiers
+      and bounds: ∀i. i ∈ identifiers ⇒ Suc low ≤ i ∧ i < high
+      for low high : ℕ and identifiers : list ℕ
+  proof -
+    have fresh: low ∉ identifiers
+    proof
+      assume low ∈ identifiers
+      then have Suc low ≤ low
+        using bounds
+        by auto
+      then show ⊥
+        by omega
+    qed
+    have range: low ≤ i ∧ i < high if member: i ∈ low # identifiers for i
+    proof (cases (i == low))
+      case True
+      then show ?thesis
+        using size
+        by (simp; omega)
+    next
+      case False
+      have Suc low ≤ i ∧ i < high
+        using bounds member False
+        by auto
+      then show ?thesis
+        by omega
+    qed
+    have span: low ≤ high
+      using size
+      by omega
+    show ?thesis
+      using span unique fresh range
+      by auto
+  qed
+  show ?thesis
+    using advance
+    by (induct rule: checked_prefix.induct) auto
+qed
+
+/// An identifier occurs in the introduction list exactly when an addition
+/// or a certified theory lemma with that identifier occurs in the history.
+lemma member_introduced_identifiers:
+  fixes steps : list (step γ)
+    and i : ℕ
+  shows i ∈ introduced_identifiers steps ⇔
+    (∃c hints. Add i c hints ∈ steps) ∨ ∃c certificate. Lemma i c certificate ∈ steps
+proof (induct steps)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons first tail)
+  then show ?case
+    by (cases first) auto
+qed
+
+/// Distinct introductions prevent a single identifier from having both
+/// propositional-addition and theory-lemma origins, regardless of payloads.
+lemma distinct_introduced_origins:
+    fixes steps : list (step γ)
+  assumes distinct (introduced_identifiers steps)
+    shows ∀i c hints d certificate.
+      Add i c hints ∈ steps ⇒ Lemma i d certificate ∉ steps
+using assms
+proof (induct steps)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons first tail)
+  then show ?case
+    by (cases first) (auto simp: member_introduced_identifiers)
+qed
+
+/// Every checked history gives each introduced identifier one origin;
+/// no accepted lemma can reuse a propositional addition's identifier.
+lemma checked_prefix_origins_disjoint:
+    fixes validate : clause ℕ → γ → bool
+      and clauses reached : clause_store
+      and assignment : assignment_array
+      and steps : list (step γ)
+  assumes history: checked_prefix validate clauses assignment steps reached
+    shows ∀i c hints d certificate.
+      Add i c hints ∈ steps ⇒ Lemma i d certificate ∉ steps
+proof -
+  have unique: distinct (introduced_identifiers steps)
+    using checked_prefix_introductions[of validate clauses assignment steps reached] history
+    by auto
+  show ?thesis
+    by (rule distinct_introduced_origins[OF unique])
+qed
+
+section Theory lemma collection
+
+/// The clauses that the lemma steps of a proof add, in order.
+fun lemma_clauses : list (step γ) → list (clause ℕ) where
+  lemma_clauses [] = [] |
+  lemma_clauses (Add i c hints # steps) = lemma_clauses steps |
+  lemma_clauses (Lemma i c certificate # steps) = c # lemma_clauses steps |
+  lemma_clauses (Delete identifiers # steps) = lemma_clauses steps
+
+section Soundness
+
+/// The input clauses are exactly the clauses of the initial store, so every
+/// model of the input satisfies the initial store.
+lemma satisfies_initial_store:
+    fixes v : ℕ → bool
+      and clauses : cnf ℕ
+  assumes model: v ⊨ clauses
+    shows v ⊨ initial_store clauses
+proof -
+  have v ⊨ d if stored: lookup_clause (initial_store clauses) j = Just d for j d
+  proof -
+    have nth clauses j = Just d
+      using stored
+      by (cases (nth clauses j)) (auto simp: lookup_clause.def initial_store.def)
+    then have member: d ∈ clauses
+      by (auto dest: nth_member_bound)
+    show ?thesis
+      using model member
+      by (rule satisfies_member)
+  qed
+  then show ?thesis
+    by (auto simp: satisfies_store.def)
+qed
+
+/// The initial numbered store and its input conjunction have precisely
+/// the same models. No clause or literal distinctness assumption is needed.
+lemma satisfies_initial_store_iff:
+  fixes v : ℕ → bool
+    and clauses : cnf ℕ
+  shows v ⊨ initial_store clauses ⇔ v ⊨ clauses
+proof
+  assume model: v ⊨ initial_store clauses
+  have satisfied: v ⊨ c if member: c ∈ clauses for c
+  proof -
+    obtain i where input: nth clauses i = Just c
+      using member_nth[OF member]
+      by auto
+    have stored: lookup_clause (initial_store clauses) i = Just c
+      using input
+      by (simp only: lookup_initial_store)
+    show ?thesis
+      using model stored
+      by (auto simp only: satisfies_store.def)
+  qed
+  show v ⊨ clauses
+    using satisfied
+    by (auto simp: satisfies_iff list.every_member)
+next
+  assume model: v ⊨ clauses
+  show v ⊨ initial_store clauses
+    by (rule satisfies_initial_store[OF model])
+qed
+
+/// Appending a satisfied clause keeps a clause store satisfied.
+lemma satisfies_store_push:
+    fixes v : ℕ → bool
+      and store : clause_store
+      and c : clause ℕ
+  assumes store_model: v ⊨ store
+      and clause_model: v ⊨ c
+    shows v ⊨ Array.push store (Just c)
+proof -
+  have v ⊨ d if stored: lookup_clause (Array.push store (Just c)) j = Just d for j d
+  proof (cases (Array.get (Array.push store (Just c)) j))
+    case Nothing
+    then show ?thesis
+      using stored
+      by (simp add: lookup_clause.def)
+  next
+    case (Just m)
+    then have Array.get store j = Just m ∨ m = Just c
+      by (rule Array.get_push_cases)
+    then show ?thesis
+      using Just stored store_model clause_model
+      by (auto simp: satisfies_store.def lookup_clause.def)
+  qed
+  then show ?thesis
+    by (auto simp: satisfies_store.def)
+qed
+
+/// Deleting the clause under an identifier keeps a clause store satisfied.
+lemma satisfies_store_set_nothing:
+    fixes v : ℕ → bool
+      and store : clause_store
+  assumes store_model: v ⊨ store
+    shows v ⊨ Array.set store i Nothing
+proof -
+  have v ⊨ d if stored: lookup_clause (Array.set store i Nothing) j = Just d for j d
+  proof (cases (j == i))
+    case True
+    then have index: j = i
+      by simp
+    have lookup_clause (Array.set store i Nothing) i = Nothing
+      by (cases (Array.get (Array.set store i Nothing) i))
+         (auto simp: lookup_clause.def dest: Array.get_set_same_entry)
+    then show ?thesis
+      using stored index
+      by simp
+  next
+    case False
+    then have i ≠ j
+      by auto
+    then have lookup_clause (Array.set store i Nothing) j = lookup_clause store j
+      by (simp add: lookup_clause.def)
+    then show ?thesis
+      using stored store_model
+      by (auto simp: satisfies_store.def)
+  qed
+  then show ?thesis
+    by (auto simp: satisfies_store.def)
+qed
+
+/// Deleting clauses keeps a clause store satisfied.
+lemma satisfies_delete_clauses:
+    fixes v : ℕ → bool
+      and store : clause_store
+  assumes v ⊨ store
+    shows v ⊨ delete_clauses store identifiers
+using assms
+by (induct identifiers arbitrary: store) (auto intro: satisfies_store_set_nothing)
+
+/// An accepted proof refutes every valuation satisfying the starting store
+/// and each accepted lemma of the proof, when checking starts from an open
+/// assignment array.
+lemma check_sound:
+    fixes v : ℕ → bool
+      and store : clause_store
+  assumes accepted: check validate store assignment steps = True
+      and open_array: value assignment = ∅
+      and model: v ⊨ store
+      and lemma_models: ∀i c certificate. Lemma i c certificate ∈ steps ⇒ validate c certificate = True ⇒ v ⊨ c
+    shows ⊥
+using accepted open_array model lemma_models
+proof (induct steps arbitrary: store assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons step remaining current array)
+  note accepted_here = Cons.prems(1)
+  note open_here = Cons.prems(2)
+  note current_model = Cons.prems(3)
+  note lemmas_here = Cons.prems(4)
+  note induction = Cons.IH
+  have lemmas_remaining: ∀i c certificate. Lemma i c certificate ∈ remaining ⇒ validate c certificate = True ⇒ v ⊨ c
+    using lemmas_here
+    by auto
+  show ?case
+  proof (cases step)
+    case (Add i c hints)
+    obtain justified reopened where checked: rup current array c hints = (justified, reopened)
+      by (cases (rup current array c hints)) auto
+    have accepted_step: justified = True
+      using accepted_here Add checked
+      by auto
+    have outcome: rup current array c hints = (True, reopened)
+      using checked accepted_step
+      by simp
+    have clause_model: v ⊨ c
+      using open_here outcome current_model
+      by (rule rup_sound)
+    have reopened_open: value reopened = ∅
+      using open_here checked
+      by (rule rup_unassigned)
+    show ?thesis
+    proof (cases c)
+      case Nil
+      then show ?thesis
+        using clause_model
+        by simp
+    next
+      case (Cons l literals)
+      have check validate (Array.push current (Just c)) reopened remaining = True
+        using accepted_here Add Cons checked
+        by auto
+      moreover have v ⊨ Array.push current (Just c)
+        using current_model clause_model
+        by (rule satisfies_store_push)
+      ultimately show ?thesis
+        using reopened_open lemmas_remaining
+        by (auto intro: induction)
+    qed
+  next
+    case (Lemma i c certificate)
+    have validated: validate c certificate = True
+      using accepted_here Lemma
+      by auto
+    have clause_model: v ⊨ c
+      using lemmas_here Lemma validated
+      by auto
+    show ?thesis
+    proof (cases c)
+      case Nil
+      then show ?thesis
+        using clause_model
+        by simp
+    next
+      case (Cons l literals)
+      have check validate (Array.push current (Just c)) array remaining = True
+        using accepted_here Lemma Cons
+        by auto
+      moreover have v ⊨ Array.push current (Just c)
+        using current_model clause_model
+        by (rule satisfies_store_push)
+      ultimately show ?thesis
+        using open_here lemmas_remaining
+        by (auto intro: induction)
+    qed
+  next
+    case (Delete identifiers)
+    have check validate (delete_clauses current identifiers) array remaining = True
+      using accepted_here Delete
+      by simp
+    moreover have v ⊨ delete_clauses current identifiers
+      using current_model
+      by (rule satisfies_delete_clauses)
+    ultimately show ?thesis
+      using open_here lemmas_remaining
+      by (auto intro: induction)
+  qed
+qed
+
+/// Admitting a clause that refutes admits the empty clause.
+lemma push_clause_contradicts:
+  assumes push_clause store assignment c = Contradicts
+    shows c = []
+using assms
+by (cases c) (simp add: push_clause.def)
+
+/// Admitting a nonempty clause keeps the array, and keeps every valuation
+/// satisfying the store and the clause a model of the extended store.
+lemma push_clause_continues:
+    fixes v : ℕ → bool
+  assumes admitted: push_clause store assignment c = Continues next reopened
+      and store_model: v ⊨ store
+      and clause_model: v ⊨ c
+    shows reopened = assignment ∧ v ⊨ next
+proof (cases c)
+  case Nil
+  then show ?thesis
+    using admitted
+    by (simp add: push_clause.def)
+next
+  case (Cons l literals)
+  have extended: v ⊨ Array.push store (Just c)
+    using store_model clause_model
+    by (rule satisfies_store_push)
+  show ?thesis
+    using admitted Cons extended
+    by (auto simp: push_clause.def)
+qed
+
+/// A step that continues checking leaves the array open, and keeps every
+/// valuation satisfying the store, and the step's lemma if it is one, a
+/// model of the store from which checking continues.
+lemma check_step_continues:
+    fixes v : ℕ → bool
+  assumes continued: check_step validate store assignment s = Continues next reopened
+      and open_array: value assignment = ∅
+      and model: v ⊨ store
+      and lemma_model: ∀i c certificate. s = Lemma i c certificate ⇒ validate c certificate = True ⇒ v ⊨ c
+    shows value reopened = ∅ ∧ v ⊨ next
+proof (cases s)
+  case (Add i c hints)
+  obtain justified array where checked: rup store assignment c hints = (justified, array)
+    by (cases (rup store assignment c hints)) auto
+  have accepted: justified = True ∧ push_clause store array c = Continues next reopened
+    using continued Add checked
+    by (cases (i == Array.length store); cases justified) auto
+  then have admitted: push_clause store array c = Continues next reopened
+    by simp
+  have clause_model: v ⊨ c
+    using open_array checked accepted model
+    by (auto intro: rup_sound)
+  have array_open: value array = ∅
+    using open_array checked
+    by (rule rup_unassigned)
+  have reopened = array ∧ v ⊨ next
+    using admitted model clause_model
+    by (rule push_clause_continues)
+  then show ?thesis
+    using array_open
+    by simp
+next
+  case (Lemma i c certificate)
+  have accepted: validate c certificate = True ∧ push_clause store assignment c = Continues next reopened
+    using continued Lemma
+    by (cases (i == Array.length store); cases (validate c certificate)) auto
+  then have admitted: push_clause store assignment c = Continues next reopened
+    by simp
+  have clause_model: v ⊨ c
+    using lemma_model Lemma accepted
+    by auto
+  have reopened = assignment ∧ v ⊨ next
+    using admitted model clause_model
+    by (rule push_clause_continues)
+  then show ?thesis
+    using open_array
+    by simp
+next
+  case (Delete identifiers)
+  have next = delete_clauses store identifiers ∧ reopened = assignment
+    using continued Delete
+    by simp
+  then show ?thesis
+    using open_array model
+    by (auto intro: satisfies_delete_clauses)
+qed
+
+/// A step that refutes has no model among the valuations satisfying the
+/// store, and the step's lemma if it is one, from an open array.
+lemma check_step_contradicts:
+    fixes v : ℕ → bool
+  assumes refuted: check_step validate store assignment s = Contradicts
+      and open_array: value assignment = ∅
+      and model: v ⊨ store
+      and lemma_model: ∀i c certificate. s = Lemma i c certificate ⇒ validate c certificate = True ⇒ v ⊨ c
+    shows ⊥
+proof (cases s)
+  case (Add i c hints)
+  obtain justified array where checked: rup store assignment c hints = (justified, array)
+    by (cases (rup store assignment c hints)) auto
+  have accepted: justified = True ∧ push_clause store array c = Contradicts
+    using refuted Add checked
+    by (cases (i == Array.length store); cases justified) auto
+  have v ⊨ c
+    using open_array checked accepted model
+    by (auto intro: rup_sound)
+  then show ?thesis
+    using accepted
+    by (auto dest: push_clause_contradicts)
+next
+  case (Lemma i c certificate)
+  have accepted: validate c certificate = True ∧ push_clause store assignment c = Contradicts
+    using refuted Lemma
+    by (cases (i == Array.length store); cases (validate c certificate)) auto
+  have v ⊨ c
+    using lemma_model Lemma accepted
+    by auto
+  then show ?thesis
+    using accepted
+    by (auto dest: push_clause_contradicts)
+next
+  case (Delete identifiers)
+  then show ?thesis
+    using refuted
+    by simp
+qed
+
+/// LRAT checking modulo lemmas is sound: no valuation satisfies both the
+/// input and every lemma of an accepted refutation that the validator
+/// accepts. The proof is checked with any variable count; variables beyond
+/// it only make reverse unit propagation weaker.
+theorem refutes_modulo_sound:
+    fixes v : ℕ → bool
+  assumes accepted: refutes_modulo validate variable_count clauses steps = True
+      and model: v ⊨ clauses
+      and lemma_models: ∀i c certificate. Lemma i c certificate ∈ steps ⇒ validate c certificate = True ⇒ v ⊨ c
+    shows ⊥
+proof -
+  have store_model: v ⊨ initial_store clauses
+    using model
+    by (rule satisfies_initial_store)
+  have check validate (initial_store clauses) (Array.make variable_count Nothing) steps = True
+    using accepted
+    by (simp add: refutes_modulo.def)
+  then show ⊥
+    using value_make_nothing[of variable_count] store_model lemma_models
+    by (rule check_sound)
+qed
+
+/// LRAT checking is sound: a normal form with an accepted LRAT refutation is
+/// unsatisfiable.
+theorem refutes_sound:
+  assumes refutes variable_count clauses steps = True
+    shows unsatisfiable clauses
+proof -
+  have ¬v ⊨ clauses for v
+  proof
+    assume model: v ⊨ clauses
+    have accepted: refutes_modulo reject variable_count clauses steps = True
+      using assms
+      by (simp add: refutes.def)
+    show ⊥
+      using accepted model
+      by (rule refutes_modulo_sound) (simp add: reject.def)
+  qed
+  then show ?thesis
+    by (simp add: unsatisfiable.def)
+qed
+
+section Validators
+
+/// **Checking accepted with one validator is accepted with every validator
+/// that accepts the proof's lemmas**: the validator is asked only of lemma
+/// steps.
+lemma check_validators:
+  assumes accepted: check validate store assignment steps = True
+      and others: ∀i c g. Lemma i c g ∈ steps ⇒ other c g = True
+    shows check other store assignment steps = True
+using accepted others
+proof (induct steps arbitrary: store assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons step remaining current array)
+  show ?case
+  proof (cases step)
+    case (Add i c hints)
+    obtain justified reopened where checked: rup current array c hints = (justified, reopened)
+      by (cases (rup current array c hints)) auto
+    show ?thesis
+      using Cons.prems Cons.IH Add checked
+      by (cases c) auto
+  next
+    case (Lemma i c g)
+    show ?thesis
+      using Cons.prems Cons.IH Lemma
+      by (cases c) auto
+  next
+    case (Delete identifiers)
+    show ?thesis
+      using Cons.prems Cons.IH Delete
+      by auto
+  qed
+qed
+
+/// **A refutation accepted modulo one validator is accepted modulo every
+/// validator that accepts its lemmas** ([`check_validators`]).
+theorem refutes_modulo_validators:
+  assumes accepted: refutes_modulo validate variable_count clauses steps = True
+      and others: ∀i c g. Lemma i c g ∈ steps ⇒ other c g = True
+    shows refutes_modulo other variable_count clauses steps = True
+proof -
+  have checked: check validate (initial_store clauses) (Array.make variable_count Nothing) steps = True
+    using accepted
+    by (simp add: refutes_modulo.def)
+  have check other (initial_store clauses) (Array.make variable_count Nothing) steps = True
+    by (rule check_validators[OF checked others])
+  then show ?thesis
+    by (simp add: refutes_modulo.def)
+qed
+
+section Valuations agreeing with a truth assignment
+
+/// The clause of a lemma step is among the lemma clauses of the proof.
+lemma member_lemma_clauses:
+  assumes Lemma i c certificate ∈ steps
+    shows c ∈ lemma_clauses steps
+using assms
+by (induct steps rule: lemma_clauses.induct) auto
+
+/// Irrefutably, some valuation agrees with a truth assignment to atoms on
+/// the atoms of finitely many literals, though the truth of an atom need
+/// not be decidable.
+lemma agreeing_valuation:
+  fixes truth : ℕ → prop
+  shows ¬¬∃v. ∀l ← literals. v (literal_index l) = True ⇔ truth (literal_index l)
+proof (induct literals)
+  case Nil
+  have ∃v. ∀l ← ([] : list (literal ℕ)). v (literal_index l) = True ⇔ truth (literal_index l)
+    by (witness (λx : ℕ. False); auto)
+  then show ?case
+    by blast
+next
+  case (Cons l rest)
+  show ?case
+  proof
+    assume none: ¬(∃v. ∀m ← l # rest. v (literal_index m) = True ⇔ truth (literal_index m))
+    have ¬(∃v. ∀m ← rest. v (literal_index m) = True ⇔ truth (literal_index m))
+    proof
+      assume ∃v. ∀m ← rest. v (literal_index m) = True ⇔ truth (literal_index m)
+      then obtain v where agrees: ∀m ← rest. v (literal_index m) = True ⇔ truth (literal_index m)
+        by blast
+      have extended: ∀m ← l # rest. v(literal_index l := b) (literal_index m) = True ⇔ truth (literal_index m)
+        if decided: b = True ⇔ truth (literal_index l) for b
+      proof -
+        have v(literal_index l := b) (literal_index m) = True ⇔ truth (literal_index m) if member: m ∈ l # rest for m
+        proof (cases (literal_index m == literal_index l))
+          case True
+          then have literal_index m = literal_index l
+            by simp
+          then show ?thesis
+            using decided
+            by simp
+        next
+          case False
+          then have other: literal_index m ≠ literal_index l
+            by auto
+          then have m ∈ rest
+            using member
+            by auto
+          then show ?thesis
+            using agrees other
+            by (auto simp: list.every_member)
+        qed
+        then show ?thesis
+          by (auto simp: list.every_member)
+      qed
+      have undecided: ¬truth (literal_index l)
+      proof
+        assume decided: truth (literal_index l)
+        have ∀m ← l # rest. v(literal_index l := True) (literal_index m) = True ⇔ truth (literal_index m)
+          by (rule extended) (simp add: decided)
+        then show ⊥
+          using none
+          by blast
+      qed
+      have ∀m ← l # rest. v(literal_index l := False) (literal_index m) = True ⇔ truth (literal_index m)
+        by (rule extended) (simp add: undecided)
+      then show ⊥
+        using none
+        by blast
+    qed
+    then show ⊥
+      using Cons.IH
+      by blast
+  qed
+qed
+
+/// Initial clause storage preserves the normal form's variable bound.
+lemma bounded_store_initial:
+  assumes bounded_variables bound clauses
+    shows bounded_store bound (initial_store clauses)
+proof -
+  have literal_index l < bound
+      if stored: lookup_clause (initial_store clauses) i = Just c
+      and member: l ∈ c
+      for i : ℕ and c : clause ℕ and l : literal ℕ
+  proof -
+    have nth clauses i = Just c
+      using stored
+      by (cases (nth clauses i)) (auto simp: lookup_clause.def initial_store.def)
+    then have c ∈ clauses
+      by (auto dest: nth_member_bound)
+    then show ?thesis
+      using assms member
+      by (auto simp: bounded_variables.def list.every_member)
+  qed
+  then show ?thesis
+    by (auto simp: bounded_store.def)
+qed

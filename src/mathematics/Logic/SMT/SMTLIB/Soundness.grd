@@ -1,0 +1,600 @@
+/// Soundness of refutations returned by the SMT-LIB solver.
+///
+/// The engine's two entry points keep a refutation only when its
+/// certificate checks against the problem
+/// ([`solve_problem_refuted_checked`], [`solve_next_refuted_checked`],
+/// from `Logic.SMT.Core.Soundness`). So does every query of a script,
+/// whether solved in turn on one engine
+/// (`Logic.SMT.SMTLIB.Solve.solve_incrementally`,
+/// `Logic.SMT.SMTLIB.Solve.solve_script`) or each alone
+/// (`Logic.SMT.SMTLIB.Solve.solve_each`): a refutation at a
+/// position of the outcomes has a certificate that checks against the
+/// problem of the query at that position
+/// ([`solve_queries_refuted_checked`],
+/// [`solve_incrementally_refuted_checked`], [`solve_each_refuted_checked`],
+/// [`solve_script_refuted_checked`]). The only query of a script asking
+/// one may be solved with the symmetry of its formulas broken; the
+/// refutation kept then is the engine's refutation of the problem with the
+/// breaking clauses, as a symmetric certificate whose breaking steps pass
+/// the checker's tests of them ([`solve_broken_refuted`],
+/// [`solve_broken_refuted_checked`]). Such a refutation refutes the query's
+/// assertions and assumptions under the dispatch meanings of its
+/// certificate ([`solve_incrementally_refuted_sound`] and [`solve_script_refuted_sound`], from
+/// `Logic.SMT.Certificate.Soundness.check_sound`).
+///
+/// Each string lemma of a refutation among the outcomes of a script's
+/// queries, solved in turn on one engine, reads over nodes as a clause that
+/// the string validator accepts in the checker's table, when the problem's
+/// table is indexed ([`solve_queries_string_lemma`],
+/// [`solve_incrementally_string_lemma`]); these refutations are flat, since
+/// one kept with the symmetry broken is a symmetric certificate
+/// ([`solve_broken_symmetric`]). The table of the problem that a script
+/// states is indexed
+/// (`Logic.SMT.SMTLIB.Elaboration.Invariants.Script.elaborate_script_indexed`),
+/// so for a script no hypothesis remains ([`solve_script_string_lemma`]).
+/// The queries share the script's table, and from query to query the
+/// engine's state stays without inprocessing, with aligned atoms,
+/// satisfying the validity invariant for validated requests and over that
+/// table (`Logic.SMT.Frame.solve_next_valid` and its companions), so the
+/// readback of the refutation of the next query of a script applies to each
+/// (`Logic.SMT.Frame.solve_next_string_lemma`). Its acyclicity hypothesis
+/// holds of a refutation that the engine keeps: it keeps one only when its
+/// certificate checks, and the check's admissibility test runs the linear
+/// acyclicity test (`Logic.SMT.Certificate.Soundness.check_acyclic_nodes`).
+/// That the engine's search proposes only certificates that pass this test
+/// is not shown; the readback of a refutation that the search proposes
+/// keeps it a hypothesis (`Logic.SMT.Frame.search_problem_string_lemma`).
+///
+/// Every result holds at grade $I$.
+theory Logic.SMT.SMTLIB.Soundness where
+
+open import Arithmetic.Rational.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+open import Data.Maybe.Lists
+open import Data.Product.Basic
+import Data.Sum.Basic as Sum
+open import Function.Basic
+import Logic.Propositional.CNF.Proof.LRAT as LRAT
+import Logic.SMT.Certificate.Basic as Certificate
+import Logic.SMT.Certificate.Check as Check
+open import Logic.SMT.Certificate.Soundness
+open import Logic.SMT.Core.Incremental
+open import Logic.SMT.Core.Interning
+open import Logic.SMT.Core.Soundness
+import Logic.SMT.Core.State as State
+import Logic.SMT.Core.Steps.Incremental as Steps
+open import Logic.SMT.Datatypes.Soundness
+import Logic.SMT.Engine as Engine
+import Logic.SMT.Frame as Frame
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Invariants.Script
+open import Logic.SMT.SMTLIB.Elaboration.Script
+open import Logic.SMT.SMTLIB.Solve
+open import Logic.SMT.Strings.Theory.Check
+import Logic.SMT.Strings.Theory.Soundness.Sending as Sending
+import Logic.SMT.Symmetry.Breaking as Breaking
+open import Logic.SMT.Terms.Interning
+open import Logic.SMT.Terms.Semantics
+open import Logic.SMT.Theory
+
+/// The engine.
+section Engine
+
+/// A refutation that the engine answers to a problem has a certificate
+/// that checks against the problem.
+lemma solve_problem_refuted_checked:
+  assumes refuted: Engine.solve_problem p l = Certificate.Refuted c
+    shows Check.check p c = True
+using refuted solve_refuted_checked
+by (auto simp: Engine.solve_problem.def)
+
+/// A refutation that the engine answers to the next query of a script has
+/// a certificate that checks against the query's problem, whether the
+/// script goes on or begins afresh.
+lemma solve_next_refuted_checked:
+  assumes refuted: Engine.solve_next sc p k observed l = (sc', Certificate.Refuted c)
+    shows Check.check p c = True
+proof -
+  let ?kept = Engine.same_facts (Engine.instantiated sc) (Check.facts p) &&
+    (notb (Engine.solve_equations l) || unprepared (Engine.answered sc))
+  let ?current = (if ?kept then sc
+    else Engine.with_fresh_starts (Suc (Engine.fresh_starts sc)) (Engine.begin_script p l))
+  let ?previous = Engine.restore_budgets (Engine.answered ?current)
+  obtain state found where queried:
+      solve_query (Engine.theories p) (Engine.steps l) (Engine.request_budget l)
+        (Engine.solve_equations l) ?previous p k observed = (state, found)
+    by (cases (solve_query (Engine.theories p) (Engine.steps l) (Engine.request_budget l)
+      (Engine.solve_equations l) ?previous p k observed)) auto
+  have found = Certificate.Refuted c
+    using refuted queried
+    by (cases ?current) (auto simp: Engine.solve_next.def)
+  then show ?thesis
+    using queried solve_query_refuted_checked
+    by blast
+qed
+
+/// Symmetry breaking.
+section Symmetry breaking
+
+/// A refutation that the only query `q` of the problem `p` keeps with the
+/// symmetry of its formulas broken is a refutation that the engine answers
+/// to the query's problem extended by breaking clauses, as a symmetric
+/// certificate whose breaking steps pass the checker's tests of them.
+lemma solve_broken_refuted:
+  assumes broken: solve_broken p q l = Just (Certificate.Refuted c)
+  obtains added ss k inner where Check.symmetric_checks (engine_problem p q) added ss = True
+      and snd (Engine.solve_next
+          (Engine.begin_script (Check.symmetric_problem (engine_problem p q) added ss) l)
+          (Check.symmetric_problem (engine_problem p q) added ss) k (observed_nodes p 0) l) =
+        Certificate.Refuted inner
+      and c = Certificate.Symmetric added ss inner
+proof -
+  let ?base = engine_problem p q
+  obtain added ss where found:
+      Breaking.broken (Check.terms ?base) (Check.assertions ?base) = (added, ss)
+    by (cases (Breaking.broken (Check.terms ?base) (Check.assertions ?base))) auto
+  let ?p' = Check.symmetric_problem ?base added ss
+  let ?k = (case query_assumptions q of
+              [] ⇒ length (Check.assertions ?p')
+            | _ ⇒ asserted_count p q)
+  have facts: Check.facts ?base = []
+    using broken
+    by (cases (Check.facts ?base)) (auto simp: solve_broken.def Function.Basic.let_in.def)
+  have checks: Check.symmetric_checks ?base added ss = True
+    using broken facts found
+    by (cases ss; cases (Check.symmetric_checks ?base added ss))
+      (auto simp: solve_broken.def Function.Basic.let_in.def)
+  obtain inner where
+      snd (Engine.solve_next (Engine.begin_script ?p' l) ?p' ?k (observed_nodes p 0) l) =
+        Certificate.Refuted inner
+      and c = Certificate.Symmetric added ss inner
+    using broken facts found checks
+    by (cases ss; cases (snd (Engine.solve_next (Engine.begin_script ?p' l) ?p' ?k
+      (observed_nodes p 0) l))) (auto simp: solve_broken.def Function.Basic.let_in.def)
+  then show thesis
+    using that checks
+    by blast
+qed
+
+/// A refutation that the only query `q` of the problem `p` keeps with the
+/// symmetry of its formulas broken has a certificate that checks against
+/// the query's problem: the engine's refutation checks against the
+/// problem with the breaking clauses ([`solve_next_refuted_checked`]), and
+/// its breaking steps pass the checker's tests of them.
+lemma solve_broken_refuted_checked:
+  assumes broken: solve_broken p q l = Just (Certificate.Refuted c)
+    shows Check.check (engine_problem p q) c = True
+proof -
+  let ?base = engine_problem p q
+  obtain added ss k inner where checks: Check.symmetric_checks ?base added ss = True
+      and solved: snd (Engine.solve_next
+          (Engine.begin_script (Check.symmetric_problem ?base added ss) l)
+          (Check.symmetric_problem ?base added ss) k (observed_nodes p 0) l) =
+        Certificate.Refuted inner
+      and kept: c = Certificate.Symmetric added ss inner
+    by (rule solve_broken_refuted[OF broken])
+  have inner: Check.check (Check.symmetric_problem ?base added ss) inner = True
+    using solved solve_next_refuted_checked
+    by (cases (Engine.solve_next (Engine.begin_script (Check.symmetric_problem ?base added ss) l)
+      (Check.symmetric_problem ?base added ss) k (observed_nodes p 0) l)) auto
+  show ?thesis
+    using checks inner kept
+    by (simp add: Check.check.def)
+qed
+
+/// A refutation kept with the symmetry broken is a symmetric certificate.
+lemma solve_broken_symmetric:
+  assumes broken: solve_broken p q l = Just (Certificate.Refuted c)
+  obtains added ss inner where c = Certificate.Symmetric added ss inner
+using broken solve_broken_refuted that
+by blast
+
+/// Scripts.
+section Scripts
+
+/// A refutation among the outcomes of queries solved in turn has a
+/// certificate that checks against the problem of the query at its
+/// position.
+lemma solve_queries_refuted_checked:
+  assumes refuted: nth (solve_queries l p k sc qs) j = Just (Certificate.Refuted c)
+    shows ∃q. nth qs j = Just q ∧ Check.check (engine_problem p q) c = True
+using refuted
+proof (induct qs arbitrary: k sc j)
+  case (Nil n w i)
+  then show ?case
+    by simp
+next
+  case (Cons q rest n w i)
+  obtain w' r where answered: Engine.solve_next w (engine_problem p q) (asserted_count p q)
+      (observed_nodes p n) l = (w', r)
+    by (cases (Engine.solve_next w (engine_problem p q) (asserted_count p q)
+      (observed_nodes p n) l)) auto
+  show ?case
+  proof (cases i)
+    case Zero
+    then have r = Certificate.Refuted c
+      using Cons.prems answered
+      by simp
+    then show ?thesis
+      using answered Zero solve_next_refuted_checked
+      by auto
+  next
+    case (Suc m)
+    then have nth (solve_queries l p (Suc n) w' rest) m = Just (Certificate.Refuted c)
+      using Cons.prems answered
+      by simp
+    then show ?thesis
+      using Cons.IH Suc
+      by auto
+  qed
+qed
+
+/// A refutation among the outcomes of the queries of a problem, the first
+/// `q`, solved in turn on one engine, is the refutation at its position
+/// among the outcomes of the queries solved in turn from the script
+/// beginning with `q`, or the one that `q`, the only query, keeps with the
+/// symmetry of its formulas broken.
+lemma solve_incrementally_refuted:
+  assumes refuted: nth (solve_incrementally p l) j = Just (Certificate.Refuted c)
+      and query: queries p = q # rest
+    shows nth (solve_queries l p 0 (Engine.begin_script (engine_problem p q) l) (queries p)) j =
+        Just (Certificate.Refuted c) ∨
+      j = 0 ∧ solve_broken p q l = Just (Certificate.Refuted c)
+using refuted query
+by (cases rest; cases (solve_broken p q l); cases j) (auto simp: solve_incrementally.def)
+
+/// A refutation among the outcomes of the queries of a problem, solved in
+/// turn on one engine, has a certificate that checks against the problem of
+/// the query at its position.
+theorem solve_incrementally_refuted_checked:
+  assumes refuted: nth (solve_incrementally p l) j = Just (Certificate.Refuted c)
+    shows ∃q. nth (queries p) j = Just q ∧ Check.check (engine_problem p q) c = True
+proof (cases (queries p))
+  case Nil
+  then show ?thesis
+    using refuted
+    by (simp add: solve_incrementally.def)
+next
+  case (Cons q rest)
+  from solve_incrementally_refuted[OF refuted Cons]
+  show ?thesis
+  proof
+    assume nth (solve_queries l p 0 (Engine.begin_script (engine_problem p q) l) (queries p)) j =
+        Just (Certificate.Refuted c)
+    then show ?thesis
+      by (rule solve_queries_refuted_checked)
+  next
+    assume broken: j = 0 ∧ solve_broken p q l = Just (Certificate.Refuted c)
+    then have Check.check (engine_problem p q) c = True
+      using solve_broken_refuted_checked
+      by blast
+    then show ?thesis
+      using broken Cons
+      by simp
+  qed
+qed
+
+/// A refutation among the outcomes of the queries of a problem, each
+/// solved alone, has a certificate that checks against the problem of the
+/// query at its position.
+theorem solve_each_refuted_checked:
+  assumes refuted: nth (solve_each p l) j = Just (Certificate.Refuted c)
+    shows ∃q. nth (queries p) j = Just q ∧ Check.check (engine_problem p q) c = True
+proof -
+  obtain q where query: nth (queries p) j = Just q
+             and solved: Engine.solve_problem (engine_problem p q) l = Certificate.Refuted c
+    using refuted
+    by (cases (nth (queries p) j)) (auto simp: solve_each.def nth_map)
+  then show ?thesis
+    using solve_problem_refuted_checked
+    by blast
+qed
+
+/// A refutation among the outcomes that
+/// `Logic.SMT.SMTLIB.Solve.solve_script` answers to a
+/// script has a certificate that checks against the problem of the query
+/// at its position in the problem the script states.
+theorem solve_script_refuted_checked:
+  assumes solved: solve_script b l = Sum.Inr a
+      and refuted: nth (answered_outcomes a) j = Just (Certificate.Refuted c)
+    shows ∃q. nth (queries (answered_problem a)) j = Just q ∧
+      Check.check (engine_problem (answered_problem a) q) c = True
+proof -
+  obtain p where answer: a = ScriptAnswer p (solve_incrementally p l)
+    using solved
+    by (cases (elaborate_script b)) (auto simp: solve_script.def answer_script.def)
+  show ?thesis
+    using refuted answer solve_incrementally_refuted_checked
+    by auto
+qed
+
+/// **A refutation that the engine answers to a query of a script refutes
+/// the query.** Under the
+/// [ring sorting][`Logic.SMT.Terms.Semantics.ring_sorting`] that gives the
+/// constructors the fields of the script's datatypes, whose integers are
+/// the images of integers, and any carriers `U`, no model of the script's
+/// table under the dispatch meanings of the certificate makes every
+/// assertion and assumption of the query hold
+/// (`Logic.SMT.Certificate.Soundness.check_sound`).
+theorem solve_incrementally_refuted_sound:
+  assumes refuted: nth (solve_incrementally p l) j = Just (Certificate.Refuted c)
+      and query: nth (queries p) j = Just q
+      and sorted: sorting = ring_sorting (fields_of (datatypes p)) U
+    shows ¬∃I.
+        models (table_theory sorting
+          (dispatch_meaning (extensional_certificate c) sorting (engine_problem p q)) (terms p)) I ∧
+        ∀a. a ∈ Check.assertions (engine_problem p q) ⇒
+           holds (table_theory sorting
+             (dispatch_meaning (extensional_certificate c) sorting (engine_problem p q)) (terms p))
+             I a
+proof -
+  have checked: Check.check (engine_problem p q) c = True
+    using solve_incrementally_refuted_checked[OF refuted] query
+    by auto
+  have problem: Check.terms (engine_problem p q) = terms p ∧
+      Check.datatypes (engine_problem p q) = datatypes p
+    by (simp add: engine_problem.def)
+  have sorted_problem: sorting = ring_sorting (fields_of (Check.datatypes (engine_problem p q))) U
+    using sorted problem
+    by simp
+  show ?thesis
+    using check_sound[OF sorted_problem checked] problem
+    by auto
+qed
+
+/// Removing repeated assertions never introduces a new formula.
+lemma distinct_assertions_member:
+  assumes kept: v ∈ distinct_assertions seen xs
+    shows v ∈ xs
+using kept
+by (induct xs arbitrary: seen) auto
+
+/// Each input to the engine comes either from an assertion in scope
+/// or from an assumption supplied with this query.
+lemma query_input:
+  assumes input: v ∈ Check.assertions (engine_problem p q)
+    shows v ∈ query_assertions q ∨ ∃s. (v, s) ∈ query_assumptions q
+proof -
+  have v ∈ query_assertions q ++ [w | (w, _) ← query_assumptions q]
+    using input
+    by (auto simp: engine_problem.def dest: distinct_assertions_member)
+  then show ?thesis
+    by (auto simp: member_append list.member_map uncurry.def intro: pair_eta[symmetric])
+qed
+
+/// A refutation returned for a script rules out any interpretation
+/// satisfying all the assertions in scope and all the assumptions of
+/// the selected query. Repeated formulas need no special treatment.
+theorem solve_script_refuted_sound:
+  assumes solved: solve_script b l = Sum.Inr a
+      and refuted: nth (answered_outcomes a) j = Just (Certificate.Refuted c)
+      and problem: answered_problem a = p
+      and query: nth (queries p) j = Just q
+      and sorted: sorting = ring_sorting (fields_of (datatypes p)) U
+      and semantics: M = table_theory sorting
+        (dispatch_meaning (extensional_certificate c) sorting (engine_problem p q)) (terms p)
+    shows ¬∃I. models M I ∧ (∀v. v ∈ query_assertions q ⇒ holds M I v) ∧
+      ∀v s. (v, s) ∈ query_assumptions q ⇒ holds M I v
+proof -
+  have answer: a = ScriptAnswer p (solve_incrementally p l)
+    using solved problem
+    by (cases (elaborate_script b)) (auto simp: solve_script.def answer_script.def)
+  have result: nth (solve_incrementally p l) j = Just (Certificate.Refuted c)
+    using refuted
+    by (simp add: answer)
+  have impossible: ¬∃I. models M I ∧
+      ∀v. v ∈ Check.assertions (engine_problem p q) ⇒ holds M I v
+    using solve_incrementally_refuted_sound[OF result query sorted]
+    by (simp only: semantics)
+  show ?thesis
+    by (iprover only: impossible query_input)
+qed
+
+/// The string lemmas of refutations.
+section String lemmas
+
+/// Each string lemma of a refutation among the outcomes of queries solved
+/// in turn from the engine state `sc` reads over nodes as a clause that the
+/// validator accepts in the checker's table, when the problem's table is
+/// indexed and the state of `sc` is without inprocessing, has aligned
+/// atoms, satisfies the validity invariant for validated requests and is
+/// over the problem's table. Each query has the problem's table and keeps
+/// these invariants (`Logic.SMT.Frame.solve_next_without_inprocessing`,
+/// `Logic.SMT.Frame.solve_next_aligned`, `Logic.SMT.Frame.solve_next_valid`,
+/// `Logic.SMT.Frame.solve_next_original`), and the refutation that it keeps
+/// has passed the check's acyclicity test ([`solve_next_refuted_checked`],
+/// `Logic.SMT.Certificate.Soundness.check_acyclic_nodes`), so the readback
+/// of its refutation applies (`Logic.SMT.Frame.solve_next_string_lemma`).
+lemma solve_queries_string_lemma:
+  assumes off: Steps.without_inprocessing (Engine.answered sc)
+      and aligned: atoms_aligned (State.work (engine_of (Engine.answered sc)))
+      and state: Steps.valid_state Sending.validated_request (Engine.answered sc)
+      and sound: indexed (terms p)
+      and script: original (Engine.answered sc) = terms p
+      and refuted: nth (solve_queries l p k sc qs) j =
+        Just (Certificate.Refuted (Certificate.Refutation added listed tel target))
+      and member: LRAT.Lemma u c (Certificate.String s) ∈ target
+    shows ∃q d. nth qs j = Just q ∧
+      traverse (Check.node_literal (Check.variables (Check.assertions (engine_problem p q)) listed)) c =
+        Just d ∧
+      validate_string (Check.extend (terms p) added) d s = True
+using off aligned state script refuted
+proof (induct qs arbitrary: k sc j)
+  case (Nil n w i)
+  then show ?case
+    by simp
+next
+  case (Cons q rest n w i)
+  let ?p = engine_problem p q
+  obtain w' r where answered: Engine.solve_next w ?p (asserted_count p q) (observed_nodes p n) l =
+      (w', r)
+    by (cases (Engine.solve_next w ?p (asserted_count p q) (observed_nodes p n) l)) auto
+  have table: Check.terms ?p = terms p
+    by (simp add: engine_problem.def Function.Basic.let_in.def)
+  have stopped: Steps.without_inprocessing (Engine.answered w)
+    using Cons.prems
+    by blast
+  have lined: atoms_aligned (State.work (engine_of (Engine.answered w)))
+    using Cons.prems
+    by blast
+  have valid: Steps.valid_state Sending.validated_request (Engine.answered w)
+    using Cons.prems
+    by blast
+  have tabled: Check.terms ?p = original (Engine.answered w)
+    using Cons.prems table
+    by simp
+  have indexing: indexed (Check.terms ?p)
+    using sound table
+    by simp
+  show ?case
+  proof (cases i)
+    case Zero
+    then have kept: Engine.solve_next w ?p (asserted_count p q) (observed_nodes p n) l =
+        (w', Certificate.Refuted (Certificate.Refutation added listed tel target))
+      using Cons.prems answered
+      by simp
+    have solved: snd (Engine.solve_next w ?p (asserted_count p q) (observed_nodes p n) l) =
+        Certificate.Refuted (Certificate.Refutation added listed tel target)
+      using kept
+      by simp
+    have ordered: Check.acyclic_nodes (Check.extend (Check.terms ?p) added) = True
+      by (rule check_acyclic_nodes[OF solve_next_refuted_checked[OF kept]])
+    obtain d where traverse (Check.node_literal (Check.variables (Check.assertions ?p) listed)) c = Just d
+        and validate_string (Check.extend (Check.terms ?p) added) d s = True
+      by (rule Frame.solve_next_string_lemma[OF stopped lined valid indexing tabled solved ordered
+        member])
+    then show ?thesis
+      using Zero table
+      by auto
+  next
+    case (Suc m)
+    have later: nth (solve_queries l p (Suc n) w' rest) m =
+        Just (Certificate.Refuted (Certificate.Refutation added listed tel target))
+      using Cons.prems answered Suc
+      by simp
+    have next_state: Engine.answered w' =
+        Engine.answered (fst (Engine.solve_next w ?p (asserted_count p q) (observed_nodes p n) l))
+      using answered
+      by simp
+    have Steps.without_inprocessing (Engine.answered w')
+      using Frame.solve_next_without_inprocessing[OF stopped] next_state
+      by simp
+    moreover have atoms_aligned (State.work (engine_of (Engine.answered w')))
+      using Frame.solve_next_aligned[OF stopped lined] next_state
+      by simp
+    moreover have Steps.valid_state Sending.validated_request (Engine.answered w')
+      using Frame.solve_next_valid[OF stopped valid indexing] next_state
+      by simp
+    moreover have original (Engine.answered w') = terms p
+      using Frame.solve_next_original[OF stopped tabled] next_state table
+      by simp
+    ultimately show ?thesis
+      using Cons.IH later Suc
+      by auto
+  qed
+qed
+
+/// **Each string lemma of a refutation among the outcomes of the queries of
+/// a problem, solved in turn on one engine, reads over nodes as a clause
+/// that the validator accepts in the checker's table**, when the problem's
+/// table is indexed, a precondition on the input. The script that begins
+/// over the first query's problem satisfies the invariants of
+/// [`solve_queries_string_lemma`]
+/// (`Logic.SMT.Frame.script_begin_without_inprocessing`,
+/// `Logic.SMT.Frame.script_begin_aligned`,
+/// `Logic.SMT.Frame.script_begin_valid`,
+/// `Logic.SMT.Frame.script_begin_original`), since the problem of every
+/// query has the problem's table. The flat refutation named is not one
+/// kept with the symmetry broken, which is a symmetric certificate
+/// ([`solve_broken_symmetric`]). No acyclicity hypothesis remains, since a
+/// refutation that the engine keeps has passed the check.
+theorem solve_incrementally_string_lemma:
+  assumes sound: indexed (terms p)
+      and refuted: nth (solve_incrementally p l) j =
+        Just (Certificate.Refuted (Certificate.Refutation added listed tel target))
+      and member: LRAT.Lemma u c (Certificate.String s) ∈ target
+  obtains q d where nth (queries p) j = Just q
+      and traverse (Check.node_literal (Check.variables (Check.assertions (engine_problem p q)) listed)) c =
+        Just d
+      and validate_string (Check.extend (terms p) added) d s = True
+proof (cases (queries p))
+  case Nil
+  then show thesis
+    using refuted
+    by (simp add: solve_incrementally.def)
+next
+  case (Cons q rest)
+  let ?sc = Engine.begin_script (engine_problem p q) l
+  let ?flat = Certificate.Refutation added listed tel target
+  have table: Check.terms (engine_problem p q) = terms p
+    by (simp add: engine_problem.def Function.Basic.let_in.def)
+  have indexing: indexed (Check.terms (engine_problem p q))
+    using sound table
+    by simp
+  have state: Steps.valid_state Sending.validated_request (Engine.answered ?sc)
+    by (rule Frame.script_begin_valid[OF indexing])
+  have script: original (Engine.answered ?sc) = terms p
+    using Frame.script_begin_original table
+    by simp
+  from solve_incrementally_refuted[OF refuted Cons]
+  have queried: nth (solve_queries l p 0 ?sc (queries p)) j = Just (Certificate.Refuted ?flat)
+  proof
+    assume nth (solve_queries l p 0 ?sc (queries p)) j = Just (Certificate.Refuted ?flat)
+    then show ?thesis
+      by simp
+  next
+    assume j = 0 ∧ solve_broken p q l = Just (Certificate.Refuted ?flat)
+    then obtain added' ss inner where ?flat = Certificate.Symmetric added' ss inner
+      using solve_broken_symmetric
+      by blast
+    then show ?thesis
+      by simp
+  qed
+  show thesis
+    using solve_queries_string_lemma[OF Frame.script_begin_without_inprocessing
+      Frame.script_begin_aligned state sound script queried member] that
+    by blast
+qed
+
+/// **Each string lemma of a refutation among the outcomes that
+/// `Logic.SMT.SMTLIB.Solve.solve_script` answers to a script reads over
+/// nodes as a clause that the validator accepts in the checker's table.**
+/// The table of the problem that the script states is indexed
+/// (`Logic.SMT.SMTLIB.Elaboration.Invariants.Script.elaborate_script_indexed`),
+/// so [`solve_incrementally_string_lemma`] applies with no hypothesis on
+/// the input.
+theorem solve_script_string_lemma:
+  assumes solved: solve_script b l = Sum.Inr a
+      and refuted: nth (answered_outcomes a) j =
+        Just (Certificate.Refuted (Certificate.Refutation added listed tel target))
+      and member: LRAT.Lemma u c (Certificate.String s) ∈ target
+  obtains q d where nth (queries (answered_problem a)) j = Just q
+      and traverse
+        (Check.node_literal (Check.variables (Check.assertions (engine_problem (answered_problem a) q)) listed)) c =
+        Just d
+      and validate_string (Check.extend (terms (answered_problem a)) added) d s = True
+proof -
+  obtain p where elaborated: elaborate_script b = Sum.Inr p
+      and answer: a = ScriptAnswer p (solve_incrementally p l)
+    using solved
+    by (cases (elaborate_script b)) (auto simp: solve_script.def answer_script.def)
+  have indexing: indexed (terms p)
+    by (rule elaborate_script_indexed[OF elaborated])
+  have queried: nth (solve_incrementally p l) j =
+      Just (Certificate.Refuted (Certificate.Refutation added listed tel target))
+    using refuted answer
+    by simp
+  have problem: answered_problem a = p
+    using answer
+    by simp
+  obtain q d where nth (queries p) j = Just q
+      and traverse (Check.node_literal (Check.variables (Check.assertions (engine_problem p q)) listed)) c =
+        Just d
+      and validate_string (Check.extend (terms p) added) d s = True
+    by (rule solve_incrementally_string_lemma[OF indexing queried member])
+  then show thesis
+    using that problem
+    by simp
+qed

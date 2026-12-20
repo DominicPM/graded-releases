@@ -1,0 +1,486 @@
+/// Deterministic control transitions of conditionals, sequences and
+/// exception handling.
+theory Language.OCaml.Semantics.Control where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Container
+open import Data.List.Distinct
+open import Data.List.Equality
+open import Data.List.Permutation
+import Data.List.Relation as Relation
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Evaluation
+open import Language.OCaml.Semantics.Interpreter
+open import Language.OCaml.Semantics.Language
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Policy
+open import Language.OCaml.Semantics.Step.Channels
+open import Language.OCaml.Semantics.Step.Compare
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Step.Domains
+open import Language.OCaml.Semantics.Step.Effects
+open import Language.OCaml.Semantics.Step.Floats
+open import Language.OCaml.Semantics.Step.Hash
+open import Language.OCaml.Semantics.Step.Machine
+open import Language.OCaml.Semantics.Step.Modules
+open import Language.OCaml.Semantics.Step.Objects
+open import Language.OCaml.Semantics.Step.System
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Derived
+open import Language.OCaml.Syntax.Flags
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Notation
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.References
+open import Language.OCaml.Syntax.Terms
+import Logic.Binding.Term as Named
+open import Logic.Separation.Language.Basic
+open import Relation.Basic
+
+context includes MachineNotation CoreStepNotation StepNotation where
+
+  section Conditionals, sequencing and exception handlers
+
+  /// Returning the first operand of an OCaml disjunction collects its value
+  /// without evaluating the second operand.
+  lemma sequential_or_collects:
+    fixes α : {eq}
+      and first second : term α
+    shows ⟨Return v; Gather (sequential_or first second) env [] [1] # K⟩ ⟶[head_step p]
+        ⟨Combining (sequential_or first second) env [v]; K⟩
+  proof -
+    let ?args = [standard_primitive "||" "%sequor" 2 boolean_operator_type;
+      unlabelled_argument first; unlabelled_argument second]
+    have name: primitive_name (compiler_primitive "%sequor" 2) = "%sequor"
+      by (simp only: compiler_primitive.def primitive_name.simps)
+    have short: short_circuit (Expression Apply) ?args
+      by (simp only: short_circuit.def standard_primitive.def; witness (compiler_primitive "%sequor" 2);
+        witness (standard_value "||"); witness boolean_operator_type; witness (unlabelled_argument first);
+        witness (unlabelled_argument second); simp only: name; auto)
+    have schedule: strict_order (Expression Apply) ?args [1]
+      by (rule strict_order.intros(2)[OF short])
+    have read: Relation.related (λj w. lookup (j : ℕ) [(1, v)] = Just w) [1] [v]
+      by simp
+    show ?thesis
+      using head_step.intros(16)[OF schedule read, where env = env and K = K and p = p]
+      by (simp only: sequential_or.def binary_primitive.def application.def)
+  qed
+
+  /// Short-circuit disjunction starts its first operand, leaving the
+  /// second one untouched under every lawful evaluation policy.
+  lemma sequential_or_enters:
+      fixes α : {eq}
+        and first second : term α
+    assumes lawful: lawful_policy p
+      shows (head_step p)∗ ⟨Evaluating (sequential_or first second) env; K⟩
+        ⟨Evaluating first env; Gather (sequential_or first second) env [] [1] # K⟩
+  proof -
+    let ?e = sequential_or first second
+    let ?args = [standard_primitive "||" "%sequor" 2 boolean_operator_type;
+      unlabelled_argument first; unlabelled_argument second]
+    have name: primitive_name (compiler_primitive "%sequor" 2) = "%sequor"
+      by (simp only: compiler_primitive.def primitive_name.simps)
+    have short: short_circuit (Expression Apply) ?args
+      by (simp only: short_circuit.def standard_primitive.def; witness (compiler_primitive "%sequor" 2);
+        witness (standard_value "||"); witness boolean_operator_type; witness (unlabelled_argument first);
+        witness (unlabelled_argument second); simp only: name; auto)
+    have strict: strict_order (Expression Apply) ?args [1]
+      by (rule strict_order.intros(2)[OF short])
+    have scheduled: evaluation_order p (node (Expression Apply) ?args) [1] = [1]
+      by (rule singleton_permutation; rule Data.List.Permutation.sym; rule evaluation_order_permutation[OF lawful])
+    have perm: permutation ([1] : list ℕ) [1]
+      by simp
+    have item: nth ?args 1 = Just (unlabelled_argument first)
+      by compute
+    have gathered: ⟨Evaluating ?e env; K⟩ ⟶[head_step p] ⟨Evaluating (unlabelled_argument first) env; Gather ?e env [] [1] # K⟩
+      using head_step.intros(13)[OF strict scheduled perm item, where env = env and K = K]
+      by (simp only: sequential_or.def binary_primitive.def application.def)
+    have entered: ⟨Evaluating (unlabelled_argument first) env; Gather ?e env [] [1] # K⟩ ⟶[head_step p]
+        ⟨Evaluating first env; Gather ?e env [] [1] # K⟩
+      using head_step.intros(7)[where label = Unlabelled and e = first and env = env and p = p and K = Gather ?e env [] [1] # K]
+      by (simp only: unlabelled_argument.def supplied_argument.def)
+    show ?thesis
+      by (rule closure_step[OF gathered closure_single[OF entered]])
+  qed
+
+  /// A false first operand resumes a sequential disjunction at its second operand.
+  lemma sequential_or_false_runs:
+    fixes α : {eq}
+      and first second : term α
+    shows (head_step p)∗ ⟨Combining (sequential_or first second) env [boolean_value False]; K⟩ ⟨Evaluating second env; K⟩
+  proof -
+    have enter: ⟨Combining (sequential_or first second) env [boolean_value False]; K⟩ ⟶[head_step p]
+        ⟨Evaluating (supplied_argument Unlabelled second) env; K⟩
+      by (simp only: sequential_or.def binary_primitive.def standard_primitive.def unlabelled_argument.def supplied_argument.def;
+        rule head_step.intros(29); simp only: compiler_primitive.def primitive_name.simps)
+    show ?thesis
+      by (rule closure_step[OF enter]; rule closure_single[OF head_step.intros(7)])
+  qed
+
+  /// When the left list is empty the first structural branch is selected,
+  /// for any right operand, without reading memory or adding bindings.
+  lemma match_empty_left:
+    fixes env : environment name
+    shows ⟨Matching (mk_case_search (Expression (Match loc)) ValueCases
+        (Normal (Structured TupleShape [list_value []; right]))
+        (match_case (tuple_pattern [nil_pattern; wildcard_pattern]) e # rest) env) []; K⟩
+        ⟶[inspecting_step M m slots units] ⟨Evaluating e env; K⟩
+  proof -
+    let ?cs = match_case (tuple_pattern [nil_pattern; wildcard_pattern]) e # rest
+    let ?v = Normal (Structured TupleShape [list_value []; right])
+    let ?search = mk_case_search (Expression (Match loc)) ValueCases ?v ?cs env
+    have selected: selects (inspection_of M m slots units (search_environment ?search) [])
+        (search_cases ?search) (search_scrutinee ?search) (Selected 0 [] [] Nothing e)
+      by (simp only: search_cases.simps search_scrutinee.simps; rule empty_left_selects)
+    have ordinary: ¬binding_symbol (search_symbol ?search)
+      by simp
+    show ?thesis
+      using inspecting_step.intros(16)[OF selected ordinary, where K = K]
+      by simp
+  qed
+
+  /// A match on two local variables enters a leading `([], _)` branch when the left variable holds the empty list.
+  lemma empty_tuple_branch_runs:
+      fixes env : environment name
+    assumes left: atom_value env a = Just (list_value [])
+        and right: atom_value env b = Just v
+      shows (thread_step (ocaml_language run_policy M))∗
+        (mk_thread (Evaluating (match_expression loc (unlabelled_tuple [local_value a; local_value b])
+          (match_case (tuple_pattern [nil_pattern; wildcard_pattern]) e # rest)) env) K V d st, s)
+        (mk_thread (Evaluating e env) K V d st, s)
+  proof -
+    let ?tuple = unlabelled_tuple [local_value a; local_value b]
+    let ?cs = match_case (tuple_pattern [nil_pattern; wildcard_pattern]) e # rest
+    let ?frames = Handler (Expression (Match loc)) ?cs env # K
+    let ?v = Structured TupleShape [list_value []; v]
+    let ?search = mk_case_search (Expression (Match loc)) ValueCases (Normal ?v) ?cs env
+    have start: ⟨Evaluating (match_expression loc ?tuple ?cs) env; K⟩ ⟶[head_step run_policy] ⟨Evaluating ?tuple env; ?frames⟩
+      by (rule head_step.intros(87))
+    have tuple: (head_step run_policy)∗ ⟨Evaluating ?tuple env; ?frames⟩ ⟨Return ?v; ?frames⟩
+      by (rule tuple_variables_ready[OF left right])
+    have inspect: ⟨Return ?v; ?frames⟩ ⟶[head_step run_policy] ⟨Matching ?search []; K⟩
+      by (rule head_step.intros(89))
+    have reach: (head_step run_policy)∗ ⟨Evaluating (match_expression loc ?tuple ?cs) env; K⟩ ⟨Matching ?search []; K⟩
+      by (rule closure_step[OF start]; rule closure_trans[OF tuple]; rule closure_single[OF inspect])
+    have reached: (thread_step (ocaml_language run_policy M))∗
+        (mk_thread (Evaluating (match_expression loc ?tuple ?cs) env) K V d st, s)
+        (mk_thread (Matching ?search []) K V d st, s)
+      using head_path_under_frames[OF reach, where below = [] and M = M and V = V and domain = d and storage = st and s = s]
+      by (simp only: configuration_control.simps configuration_frames.simps Data.List.Basic.append_nil)
+    show ?thesis
+      by (rule closure_trans[OF reached]; rule closure_single[OF inspecting_thread_step[OF match_empty_left]])
+  qed
+
+  /// A true first operand decides an OCaml disjunction.
+  lemma sequential_or_true:
+    fixes α : {eq}
+      and first second : term α
+    shows ⟨Combining (sequential_or first second) env [boolean_value True]; K⟩ ⟶[head_step p]
+        ⟨Return (boolean_value True); K⟩
+  by (simp only: sequential_or.def binary_primitive.def standard_primitive.def;
+    rule head_step.intros(28); simp only: compiler_primitive.def primitive_name.simps)
+
+  /// A sequence always evaluates its first operand before its second.
+  lemma sequence_strict:
+    fixes positions : list ℕ
+    shows strict_order (Expression Sequence) [e; f] positions ⇔ positions = [0]
+  proof
+    assume ordered: strict_order (Expression Sequence) [e; f] positions
+    have unique: sym = Expression Sequence ⇒ indices = [0] if strict_order sym ts indices for sym ts indices
+      using that
+      by (induct rule: strict_order.induct) (auto simp: short_circuit.def partial_application.def)
+    show positions = [0]
+      using unique[OF ordered] by simp
+  next
+    assume positions = [0]
+    moreover have strict_order (Expression Sequence) [e; f] [0]
+      by (rule strict_order.intros(1); auto simp: short_circuit.def partial_application.def)
+    ultimately show strict_order (Expression Sequence) [e; f] positions
+      by simp
+  qed
+
+  /// A conditional, with or without an `else` branch, evaluates its
+  /// condition first and gathers nothing else.
+  lemma conditional_strict:
+    fixes positions : list ℕ
+    shows strict_order (Expression IfThenElse) (c # branches) positions ⇔ positions = [0]
+  proof
+    assume ordered: strict_order (Expression IfThenElse) (c # branches) positions
+    have unique: sym = Expression IfThenElse ⇒ indices = [0] if strict_order sym ts indices for sym ts indices
+      using that
+      by (induct rule: strict_order.induct) (auto simp: short_circuit.def partial_application.def)
+    show positions = [0]
+      using unique[OF ordered]
+      by simp
+  next
+    assume positions = [0]
+    moreover have strict_order (Expression IfThenElse) (c # branches) [0]
+      by (rule strict_order.intros(1); auto simp: short_circuit.def partial_application.def)
+    ultimately show strict_order (Expression IfThenElse) (c # branches) positions
+      by simp
+  qed
+
+  /// The deterministic control transitions for conditionals, sequences and
+  /// exception handlers. Only entry to a conditional or a sequence consults
+  /// the evaluation policy.
+  inductive control_transition (p : policy α) : configuration α → configuration α → prop where
+    control_transition ⟨Evaluating (try_expression e cases) env; K⟩
+      ⟨Evaluating e env; Handler (Expression Try) cases env # K⟩ |
+    control_transition ⟨Return v; Handler (Expression Try) cases env # K⟩ ⟨Return v; K⟩ |
+    control_transition ⟨Raise v; Handler (Expression Try) cases env # K⟩
+      ⟨Matching (mk_case_search (Expression Try) ExceptionCases (Normal v) cases env) []; K⟩ |
+    evaluation_order p (sequence e f) [0] = [0] ⇒
+      control_transition ⟨Evaluating (sequence e f) env; K⟩ ⟨Evaluating e env; Gather (sequence e f) env [] [0] # K⟩ |
+    control_transition ⟨Return v; Gather (sequence e f) env [] [0] # K⟩ ⟨Combining (sequence e f) env [v]; K⟩ |
+    control_transition ⟨Combining (sequence e f) env [v]; K⟩ ⟨Evaluating f env; K⟩ |
+    control_transition ⟨Raise x; Gather (sequence e f) env [] [0] # K⟩ ⟨Raise x; K⟩ |
+    evaluation_order p (if_then_else c e₁ e₂) [0] = [0] ⇒
+      control_transition ⟨Evaluating (if_then_else c e₁ e₂) env; K⟩
+        ⟨Evaluating c env; Gather (if_then_else c e₁ e₂) env [] [0] # K⟩ |
+    control_transition ⟨Return v; Gather (if_then_else c e₁ e₂) env [] [0] # K⟩
+      ⟨Combining (if_then_else c e₁ e₂) env [v]; K⟩ |
+    control_transition ⟨Combining (if_then_else c e₁ e₂) env [boolean_value True]; K⟩ ⟨Evaluating e₁ env; K⟩ |
+    control_transition ⟨Combining (if_then_else c e₁ e₂) env [boolean_value False]; K⟩ ⟨Evaluating e₂ env; K⟩ |
+    control_transition ⟨Raise x; Gather (if_then_else c e₁ e₂) env [] [0] # K⟩ ⟨Raise x; K⟩ |
+    evaluation_order p (if_then c e) [0] = [0] ⇒
+      control_transition ⟨Evaluating (if_then c e) env; K⟩ ⟨Evaluating c env; Gather (if_then c e) env [] [0] # K⟩ |
+    control_transition ⟨Return v; Gather (if_then c e) env [] [0] # K⟩ ⟨Combining (if_then c e) env [v]; K⟩ |
+    control_transition ⟨Combining (if_then c e) env [boolean_value True]; K⟩ ⟨Evaluating e env; K⟩ |
+    control_transition ⟨Combining (if_then c e) env [boolean_value False]; K⟩ ⟨Return unit_value; K⟩ |
+    control_transition ⟨Raise x; Gather (if_then c e) env [] [0] # K⟩ ⟨Raise x; K⟩
+
+  /// Each control transition takes one head step.
+  lemma control_transition_head:
+      fixes α : {eq}
+    assumes control_transition p x y
+      shows head_step p x y
+  using assms
+  by (induct rule: control_transition.induct) (auto simp: sequence.def if_then_else.def if_then.def Relation.cons_iff
+    sequence_strict conditional_strict intro: head_step.intros)
+
+  /// Each control transition determines its head successor.
+  lemma control_head_only:
+      fixes α : {eq}
+    assumes control: control_transition p x y
+        and stepped: head_step p x z
+      shows z = y
+  proof -
+    note value_forms = constant_expression.def variable_expression.def primitive_expression.def
+      function_expression.def tuple_expression.def construct_expression.def record_expression.def
+      extension_constructor_expression.def
+    note wrapped_forms = supplied_argument.def attributed.def type_constraint.def new_type.def
+      function_body.def parameter.def optional_parameter.def function_cases.def
+    note scope_forms = recursive_let.def nonrecursive_let.def nonrecursive_definition.def
+      match_expression.def try_expression.def application.def
+    note control_forms = if_then_else.def if_then.def sequence.def while_loop.def for_loop.def
+      assertion.def
+    note access_forms = record_update.def field_access.def atomic_location.def
+    note transition_forms = control_transition.cases sequence_strict conditional_strict
+      true_constructor_not_false true_constructor_not_false[symmetric] Relation.cons_iff
+    show ?thesis
+      using stepped control
+      by (induct rule: head_step.induct;
+        auto simp: transition_forms value_forms wrapped_forms scope_forms control_forms access_forms
+          dest: coercion_expression_node polymorphic_annotation_node strict_order_positions)
+  qed
+
+  /// These control transitions never inspect the global state.
+  lemma control_no_inspection:
+      fixes α : {eq}
+    assumes control: control_transition p x y
+        and stepped: inspecting_step M m slots units x z
+      shows ⊥
+  using stepped control
+  by (induct rule: inspecting_step.induct; safe; auto simp: control_transition.cases try_expression.def sequence.def
+    if_then_else.def if_then.def assertion.def field_access.def record_update.def exception_slot.def predefined.def)
+
+  /// These control transitions never access memory.
+  lemma control_no_access:
+      fixes α : {eq}
+    assumes control: control_transition p x y
+        and stepped: access_step p M slots units x m V z m' V'
+      shows ⊥
+  using stepped control
+  by (induct rule: access_step.induct; safe; auto simp: control_transition.cases try_expression.def sequence.def
+    if_then_else.def if_then.def lazy_expression.def construct_expression.def record_expression.def record_update.def
+    array_expression.def field_access.def)
+
+  /// A control transition determines the core step, including its state and forks.
+  lemma control_core_only:
+      fixes α : {eq}
+    assumes control: control_transition p ⟨c; K⟩ ⟨c'; K'⟩
+        and stepped: (mk_thread c K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks
+      shows t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+  using stepped
+  by (auto simp: core_step.cases dest: control_head_only[OF control] control_no_inspection[OF control]
+    control_no_access[OF control])
+
+  section Whole-machine steps
+
+  /// Each deterministic control transition performs exactly the
+  /// prescribed step of the whole machine, preserving state and view.
+  theorem control_only_step:
+      fixes α : {eq}
+    assumes transition: control_transition p ⟨c; K⟩ ⟨c'; K'⟩
+      shows (mk_thread c K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks ⇔
+        t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+  proof
+    assume moved: (mk_thread c K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks
+    have core: (mk_thread c K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks
+      using moved transition
+      by (auto simp: step.def control_transition.cases try_expression.def sequence.def if_then_else.def if_then.def
+        module_claims.def object_claims.def
+        effect_claims.def domain_claims.def compare_claims.def hash_claims.def channel_claims.def
+        float_claims.def system_claims.def dest: module_step_claimed object_step_claimed effect_step_claimed
+        domain_step_claimed compare_step_claimed hash_step_claimed channel_step_claimed float_step_claimed
+        system_step_claimed)
+    show t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+      by (rule control_core_only[OF transition core])
+  next
+    assume moved: t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+    have head: ⟨c; K⟩ ⟶[head_step p] ⟨c'; K'⟩
+      by (rule control_transition_head[OF transition])
+    then have (mk_thread c K V domain storage, s) ⟶[core_step p M] (mk_thread c' K' V domain storage, s) ⊳ []
+      by (rule core_step.intros(1))
+    then show (mk_thread c K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks
+      using moved by (simp add: step.def)
+  qed
+
+  /// A single unguarded wildcard case selects its body for every normal
+  /// value. It binds no atoms and its pattern performs no heap inspection.
+  lemma wildcard_selects:
+    assumes selected: selects I [clause [] wildcard Nothing body] (Normal v) selection
+      shows selection = Selected 0 [] [] Nothing body
+  proof -
+    have writing: ys = [] ∧ q = wildcard ∧ h = Nothing ∧ f = body
+        if same: clause [] wildcard Nothing body = clause ys q h f for ys q h f
+      using same
+      by (cases ys; cases h; auto simp: scope.def)
+    have matched: o = Matched [] if matches I wildcard (Normal v) o for o
+      using that
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern Wildcard) []) (Normal v)])
+    show ?thesis
+      using selected
+      by (simp only: selects.cases[of I ([clause [] wildcard Nothing body]) (Normal v) selection];
+          auto dest: writing matched simp: selects.cases[of I ([]) (Normal v)] simp del: clause.simps)
+  qed
+
+  /// Searching a single unguarded wildcard case outside a binding selects its
+  /// body without reading or writing storage.
+  theorem wildcard_only_step:
+      fixes α : {eq}
+    assumes unbound: ¬binding_symbol sym
+      shows (mk_thread (Matching (mk_case_search sym kind (Normal x)
+        [clause [] wildcard Nothing e] env) loads) K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks ⇔
+      t' = mk_thread (Evaluating e env) K V domain storage ∧ s' = s ∧ forks = []
+  proof -
+    let ?search = mk_case_search sym kind (Normal x) [clause [] wildcard Nothing e] env
+    have inspects: y = ⟨Evaluating e env; configuration_frames a⟩
+        if inspected: inspecting_step M m slots units a y and control: configuration_control a = Matching ?search loads
+        for m slots units a y
+      using inspected control unbound
+      by (induct rule: inspecting_step.induct; safe; auto dest: wildcard_selects simp del: clause.simps)
+    have no_access: ⊥
+        if accessed: access_step p M slots units a m W y m' W' and control: configuration_control a = Matching ?search loads
+        for slots units a m W y m' W'
+      using accessed control
+      by (induct rule: access_step.induct; safe; auto dest: wildcard_selects simp del: clause.simps)
+    have exclusive: ¬noncore_claims ⟨Matching ?search loads; K⟩
+      using unbound
+      by (auto simp: noncore_claims.def module_claims.def object_claims.def effect_claims.def domain_claims.def
+          compare_claims.def hash_claims.def channel_claims.def float_claims.def system_claims.def)
+    have chosen: selects I [clause [] wildcard Nothing e] (Normal x) (Selected 0 [] [] Nothing e) for I
+      by (rule selects.intros(1); rule matches.intros(2))
+    have selected: ⟨Matching ?search loads; K⟩ ⟶[inspecting_step M (state_memory s) (predefined_slots s) (linked_units s)]
+        ⟨Evaluating e env; K⟩
+      using inspecting_step.intros(16)[where search = ?search and binding = ([]) and e = e and M = M and
+        m = state_memory s and slots = predefined_slots s and units = linked_units s and loads = loads and
+        i = 0 and xs = ([]) and K = K] chosen
+      by (simp add: unbound)
+    show ?thesis
+      by (simp only: step_core_iff[OF exclusive];
+        auto simp only: core_step.cases thread.injective configuration.injective configuration_control.simps
+          configuration_frames.simps dest: matching_head inspects no_access intro: core_step.intros(2)[OF selected])
+  qed
+
+  /// Combining a generative constructor with its slot returns an exception
+  /// carrying that exact slot and the gathered arguments.
+  theorem extension_constructor_only_step:
+      fixes α : {eq}
+    assumes extension: extension_tag (constructor_tag c)
+      shows (mk_thread (Combining (construct_expression c ts) env (ExtensionSlot b # vs)) K V domain storage, s)
+          ⟶[step p M] (t', s') ⊳ forks ⇔
+        t' = mk_thread (Return (Structured (ExtensionShape b) vs)) K V domain storage ∧ s' = s ∧ forks = []
+  proof -
+    let ?source = Combining (construct_expression c ts) env (ExtensionSlot b # vs)
+    let ?answer = Return (Structured (ExtensionShape b) vs)
+    have head: y = ⟨?answer; configuration_frames a⟩
+        if step: head_step p a y and control: configuration_control a = ?source for a y
+      using step control extension
+      by (induct rule: head_step.induct; safe; auto simp: construct_expression.def tuple_expression.def
+          assertion.def extension_constructor_expression.def variant_expression.simps record_expression.def
+          field_access.def application.def sequence.def if_then_else.def if_then.def)
+    have no_inspection: ⊥ if inspected: inspecting_step M m slots units a y and control: configuration_control a = ?source
+        for m slots units a y
+      using inspected control
+      by (induct rule: inspecting_step.induct; safe; auto simp: construct_expression.def
+          field_access.def record_update.def assertion.def)
+    have no_access: ⊥ if accessed: access_step p M slots units a m W y m' W' and control: configuration_control a = ?source
+        for slots units a m W y m' W'
+      using accessed control
+      by (induct rule: access_step.induct; safe; auto simp: construct_expression.def
+          lazy_expression.def record_expression.def record_update.def array_expression.def field_access.def)
+    have exclusive: ¬noncore_claims ⟨?source; K⟩
+      by (auto simp: noncore_claims.def module_claims.def object_claims.def effect_claims.def domain_claims.def
+          compare_claims.def hash_claims.def channel_claims.def float_claims.def system_claims.def construct_expression.def)
+    have built: ⟨?source; K⟩ ⟶[head_step p] ⟨?answer; K⟩
+      by (rule head_step.intros(21)[OF extension])
+    show ?thesis
+      by (simp only: step_core_iff[OF exclusive]; auto simp: core_step.cases
+          dest: head no_inspection no_access intro: core_step.intros(1)[OF built])
+  qed
+
+  /// A raised value reaches an unguarded wildcard handler in two thread
+  /// steps, preserving the heap, caller frames and lexical environment.
+  lemma wildcard_handler_run:
+    fixes α : {eq}
+      and p : policy α
+    shows (thread_step (ocaml_language p M))∗
+      (mk_thread (Raise x) (Handler (Expression Try) [clause [] wildcard Nothing e] env # K) V domain storage, s)
+      (mk_thread (Evaluating e env) K V domain storage, s)
+  proof -
+    let ?cs = [clause [] wildcard Nothing e]
+    let ?search = mk_case_search (Expression Try) ExceptionCases (Normal x) ?cs env
+    let ?inspect = inspection_of M (state_memory s) (predefined_slots s) (linked_units s) env []
+    have unwind: control_transition p ⟨Raise x; Handler (Expression Try) ?cs env # K⟩ ⟨Matching ?search []; K⟩
+      by (rule control_transition.intros(3))
+    have first: thread_step (ocaml_language p M)
+        (mk_thread (Raise x) (Handler (Expression Try) ?cs env # K) V domain storage, s)
+        (mk_thread (Matching ?search []) K V domain storage, s)
+      by (simp only: thread_step.simps ocaml_moves control_only_step[OF unwind]; simp)
+    have chosen: selects ?inspect ?cs (Normal x) (Selected 0 [] [] Nothing e)
+      by (rule selects.intros(1); rule matches.intros(2))
+    have inspected: ⟨Matching ?search []; K⟩ ⟶[inspecting_step M (state_memory s) (predefined_slots s) (linked_units s)]
+        ⟨Evaluating e env; K⟩
+      using inspecting_step.intros(16)[where search = ?search and binding = ([]) and e = e and M = M and m = (state_memory s) and slots = (predefined_slots s) and units = (linked_units s) and loads = ([]) and i = 0 and xs = ([]) and K = K] chosen
+      by simp
+    have core: (mk_thread (Matching ?search []) K V domain storage, s) ⟶[core_step p M]
+        (mk_thread (Evaluating e env) K V domain storage, s) ⊳ []
+      by (rule core_step.intros(2)[OF inspected])
+    have second: thread_step (ocaml_language p M)
+        (mk_thread (Matching ?search []) K V domain storage, s)
+        (mk_thread (Evaluating e env) K V domain storage, s)
+      using core by (simp add: thread_step.simps ocaml_moves step.def)
+    show ?thesis
+      by (rule closure_step[OF first closure_single[OF second]])
+  qed
+end

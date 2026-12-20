@@ -1,0 +1,368 @@
+/// Stable compaction of decoded side fields.
+///
+/// The decoder leaves each side of a configuration as a padded word of
+/// optional digits tagged with its side. Compaction selects the present digits
+/// of one side, in order, into a reserved field, and restores the left side in
+/// the usual nearest-first orientation.
+theory Computability.Turing.Nondeterministic.Workspace.Compaction where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Subtraction
+import Computability.Turing.Alphabet.Tape as TapeSymbols
+import Computability.Turing.Control.Tagged as Tagged
+import Computability.Turing.Machine as Machine
+open import Computability.Turing.Nondeterministic.Basic
+open import Computability.Turing.Nondeterministic.Time
+open import Computability.Turing.Nondeterministic.Workspace.Basic
+open import Computability.Turing.Nondeterministic.Workspace.Rank.Decoder
+import Computability.Turing.Reflection as Reflection
+import Computability.Turing.Routines.Scan.Copy as Copy
+import Computability.Turing.Routines.Scan.Transfer.Fields as TransferFields
+import Computability.Turing.Space as Space
+import Computability.Turing.Tape.Basic as Tape
+import Computability.Turing.Time as Time
+import Computability.Turing.Track.Transfer as Transfer
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+open import Data.List.Basic as List
+import Data.Maybe.Basic as Maybe
+import Data.Maybe.Lists as Options
+import Data.Nat.Equality
+open import Data.Product.Basic as Product
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Sets.Set.Basic
+
+/// A passive bit identifies the side represented by the active digit.
+alias side_cell σ α = bool × workspace_symbol σ α
+
+/// Combine a side tag with every optional digit while preserving slot order.
+def tagged_radix : bool → list (Maybe.maybe α) → list (side_cell σ α) where
+  tagged_radix side digits = [(side, encode_radix_digit digit) | digit ← digits]
+
+/// Select present cells belonging to the given side. Padding remains
+/// visible in the original raw track and consumes no destination slot.
+fun side_selected : bool → side_cell σ α → bool where
+  side_selected side (tag, StoredCell cell) = (tag == side) |
+  side_selected side cell = False
+
+/// On a uniformly tagged source word, select its present entries in order.
+lemma filter_tagged_radix:
+  fixes digits : list (Maybe.maybe α)
+  shows filter (side_selected side) (tagged_radix tag digits) =
+    if tag == side then tagged_radix tag (List.map Maybe.Just (Options.present_values digits)) else []
+proof (induct digits)
+  case Nil
+  show ?case
+    by (cases (tag == side)) (simp add: tagged_radix.def Options.present_values.simps)
+next
+  case (Cons digit rest)
+  show ?case
+    using Cons.IH
+    by (cases digit; cases (tag == side))
+      (simp add: tagged_radix.def Options.present_values.simps encode_radix_digit.simps
+        side_selected.simps filter.simps)
+qed
+
+/// The Boolean side tag selects one of the two contiguous padded fields,
+/// retrieving its non-padding cells in nearest-first order.
+lemma filter_radix_side:
+  fixes left right : list (Maybe.maybe α)
+  shows filter (side_selected side)
+    (tagged_radix False right ++ tagged_radix True left) =
+      tagged_radix side (List.map Maybe.Just (Options.present_values (if side then left else right)))
+by (cases side) (simp add: filter_append filter_tagged_radix)
+
+/// Compile stable compaction of one packed-rank side from the raw tagged
+/// digits. The destination cells are reserved on the independently writable track.
+def compact_side : (eq σ, eq α, eq γ) ⇒ (side_cell σ α → ℕ) →
+    side_cell σ α → list (side_cell σ α) →
+    list (side_cell σ α × TransferFields.field_cell (side_cell σ α) (workspace_symbol σ α) γ) →
+    list γ → bool → side_cell σ α × TransferFields.field_cell (side_cell σ α) (workspace_symbol σ α) γ →
+    side_cell σ α × TransferFields.field_cell (side_cell σ α) (workspace_symbol σ α) γ →
+    Machine.machine ℕ
+      (side_cell σ α × TransferFields.field_cell (side_cell σ α) (workspace_symbol σ α) γ) where
+  compact_side code exterior spectators alphabet span side anchor marker =
+    Transfer.prepare_and_select code exterior spectators alphabet (List.map fst alphabet)
+      (FieldEnd # List.map (snd ∘ fst) alphabet) span (side_selected side) (λcell _. snd cell) anchor marker
+
+/// Fill a reserved side with exactly the present symbols of the indicated
+/// rank field, keeping the physical raw word and restoring the anchor.
+/// The allotted capacity bounds the distance from the destination start.
+theorem evaluates_compact_side:
+    fixes σ α γ : {eq}
+      and code : side_cell σ α → ℕ
+      and exterior : side_cell σ α
+      and spectators : list (side_cell σ α)
+      and span bridge : list γ
+      and alphabet cells ls rs :
+        list (side_cell σ α × TransferFields.field_cell (side_cell σ α) (workspace_symbol σ α) γ)
+      and anchor marker :
+        side_cell σ α × TransferFields.field_cell (side_cell σ α) (workspace_symbol σ α) γ
+      and left right : list (Maybe.maybe α)
+  assumes code: injective code
+      and blank: exterior ∈ spectators
+      and passive: Tape.uses_symbols spectators (TapeSymbols.map_symbols fst (Tape.mk_tape (cells ++ marker # ls) anchor rs))
+      and word: ∀cell. cell ∈ cells ⇒ cell ∈ alphabet
+      and delimit: marker ∉ alphabet
+      and anchor: anchor ∉ List.map (Copy.copy_cell TransferFields.Source) alphabet
+      and left_boundary: snd marker = TransferFields.Boundary
+      and right_boundary: snd anchor = TransferFields.Boundary
+      and raw: List.map fst cells = tagged_radix False right ++ tagged_radix True left
+      and reserve: List.map snd rs = List.map TransferFields.Span bridge ++
+        replicate capacity (TransferFields.Vacant FieldEnd) ++ TransferFields.Boundary # suffix
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and capacity: length (Options.present_values (if side then left else right)) ≤ capacity
+  obtains output where
+      Time.evaluates_in (compact_side code exterior spectators alphabet span side anchor marker)
+        (Suc (2 ⋅ length cells + 3) + TransferFields.selected_transfer_count (side_selected side)
+          (length bridge) Zero Zero (List.map fst cells))
+        (Machine.start (compact_side code exterior spectators alphabet span side anchor marker)
+          (Tape.mk_tape (cells ++ marker # ls) anchor rs))
+        (Tagged.state (Suc Zero) (Transfer.field_control_code code TransferFields.Done), output)
+      and TapeSymbols.map_symbols snd output =
+        Tape.mk_tape (List.map TransferFields.Source (List.map fst cells) ++ TransferFields.Boundary # List.map snd ls)
+          TransferFields.Boundary (List.map TransferFields.Span bridge ++
+            [TransferFields.Filled (StoredCell (a, False)) | a ← Options.present_values (if side then left else right)] ++
+            replicate (capacity - length (Options.present_values (if side then left else right)))
+              (TransferFields.Vacant FieldEnd) ++ TransferFields.Boundary # suffix)
+      and TapeSymbols.map_symbols fst output = TapeSymbols.map_symbols fst (Tape.mk_tape (cells ++ marker # ls) anchor rs)
+      and Space.space_within (compact_side code exterior spectators alphabet span side anchor marker)
+        (Space.window_size (Tape.mk_tape (cells ++ marker # ls) anchor rs))
+        (Machine.start (compact_side code exterior spectators alphabet span side anchor marker)
+          (Tape.mk_tape (cells ++ marker # ls) anchor rs))
+proof -
+  let ?source = Tape.mk_tape (cells ++ marker # ls) anchor rs
+  let ?program = compact_side code exterior spectators alphabet span side anchor marker
+  let ?sources = List.map fst alphabet
+  let ?targets = FieldEnd # List.map (snd ∘ fst) alphabet
+  let ?reserves = (replicate capacity FieldEnd : list (workspace_symbol σ α))
+  let ?pending = List.map fst cells
+  let ?keep = (side_selected side : side_cell σ α → bool)
+  let ?selected = filter ?keep ?pending
+  let ?present = Options.present_values (if side then left else right)
+  let ?time = Suc (2 ⋅ length cells + 3) + TransferFields.selected_transfer_count ?keep (length bridge) Zero Zero ?pending
+  let ?field = (List.map TransferFields.Span bridge :
+    list (TransferFields.field_cell (side_cell σ α) (workspace_symbol σ α) γ))
+  have source: ∀a. a ∈ ?pending ⇒ a ∈ ?sources
+    by (simp only: list.member_map; iprover only: word)
+  have reserved: ∀b. b ∈ ?reserves ⇒ b ∈ ?targets
+    by (simp only: member_replicate member_cons; iprover)
+  have closed: ∀a b. a ∈ ?sources ⇒ b ∈ ?targets ⇒ snd a ∈ ?targets
+    by (simp only: member_cons list.member_map compose_apply; iprover)
+  have selected: ?selected = tagged_radix side (List.map Maybe.Just ?present)
+    by (simp only: raw filter_radix_side)
+  have count: length ?selected = length ?present
+    by (simp only: selected tagged_radix.def length_map)
+  have fits: length ?selected ≤ length ?reserves
+    using capacity
+    by (simp only: count length_replicate)
+  have reserve_shape: List.map snd rs = ?field ++ List.map TransferFields.Vacant ?reserves ++ TransferFields.Boundary # suffix
+    by (simp only: reserve map_replicate)
+  obtain output where
+       run: Time.evaluates_in ?program ?time (Machine.start ?program ?source)
+        (Tagged.state (Suc Zero) (Transfer.field_control_code code TransferFields.Done), output)
+                  and observed: TapeSymbols.map_symbols snd output =
+                     Tape.mk_tape (List.map TransferFields.Source ?pending ++ TransferFields.Boundary # List.map snd ls) TransferFields.Boundary
+                       (?field ++ List.map TransferFields.Filled (zip_with (λcell _. snd cell) ?selected (take (length ?selected) ?reserves)) ++
+                         List.map TransferFields.Vacant (drop (length ?selected) ?reserves) ++ TransferFields.Boundary # suffix)
+                  and unchanged: TapeSymbols.map_symbols fst output = TapeSymbols.map_symbols fst ?source
+                  and window: Space.space_within ?program (Space.window_size ?source) (Machine.start ?program ?source)
+    using Transfer.evaluates_prepare_and_select[OF code blank passive word delimit anchor left_boundary right_boundary
+      reserve_shape source reserved supported closed fits]
+    by (simp only: compact_side.def; iprover)
+  have first: zip_with (λcell _. snd cell) xs ys = List.map snd xs if length xs = length ys
+      for xs : list (side_cell σ α)
+      and ys : list (workspace_symbol σ α)
+    using that
+    by (induct xs arbitrary: ys) (cases ys; auto simp: zip_with.simps)
+  have sized: length (take (length ?selected) ?reserves) = length ?selected
+    by (rule length_take[OF fits])
+  have paired: zip_with (λcell _. snd cell) ?selected (take (length ?selected) ?reserves) = List.map snd ?selected
+    by (rule first[OF sized[symmetric]])
+  have values: List.map snd ?selected = [StoredCell (a, False) | a ← ?present]
+    by (simp only: selected tagged_radix.def list.map_compose
+      compose_eq snd_pair encode_radix_digit.simps)
+  have merged: zip_with (λcell _. snd cell) ?selected (take (length ?selected) ?reserves) =
+      [StoredCell (a, False) | a ← ?present]
+    by (simp only: paired values)
+  have drop_vacant: drop k (replicate n (FieldEnd : workspace_symbol σ α)) = replicate (n - k) FieldEnd for k n
+  proof -
+    let ?word = (replicate n FieldEnd : list (workspace_symbol σ α))
+    have same: List.map (constant FieldEnd) ?word = ?word
+      by (simp only: map_constant length_replicate)
+    have dropped: drop k (List.map (constant (FieldEnd : workspace_symbol σ α)) ?word) =
+        List.map (constant FieldEnd) (drop k ?word)
+      by (simp only: drop_map)
+    show ?thesis
+      using dropped
+      by (simp only: same map_constant length_drop length_replicate)
+  qed
+  have rest: List.map TransferFields.Vacant (drop (length ?selected) ?reserves) =
+      replicate (capacity - length ?present) (TransferFields.Vacant FieldEnd)
+    by (simp only: count drop_vacant map_replicate)
+  have target: TapeSymbols.map_symbols snd output =
+      Tape.mk_tape (List.map TransferFields.Source ?pending ++ TransferFields.Boundary # List.map snd ls) TransferFields.Boundary
+        (?field ++ [TransferFields.Filled (StoredCell (a, False)) | a ← ?present] ++
+          replicate (capacity - length ?present) (TransferFields.Vacant FieldEnd) ++ TransferFields.Boundary # suffix)
+    using observed
+    by (simp only: merged rest list.map_compose compose_eq)
+  show thesis
+    by (rule that[OF run target unchanged window])
+qed
+
+/// The writable compaction role shares a cell with its tagged raw digit.
+alias compaction_role σ α =
+  TransferFields.field_cell (side_cell σ α) (workspace_symbol σ α) (Maybe.maybe (workspace_symbol σ α))
+
+/// Every physical cell retains a raw coordinate and an independent compaction role.
+alias compaction_cell σ α = side_cell σ α × compaction_role σ α
+
+/// Materialise the canonical left tape cells with the reflected native
+/// compactor. Selected values retain their nearest-first order on the left
+/// of the anchor, so physical forward order is the reversed left tape word.
+/// The raw digit track and both exterior frames remain available unchanged.
+theorem evaluates_compact_left:
+    fixes σ α γ : {eq}
+      and code : side_cell σ α → ℕ
+      and exterior : side_cell σ α
+      and spectators : list (side_cell σ α)
+      and span bridge : list γ
+      and alphabet cells ls rs :
+        list (side_cell σ α × TransferFields.field_cell (side_cell σ α) (workspace_symbol σ α) γ)
+      and anchor marker :
+        side_cell σ α × TransferFields.field_cell (side_cell σ α) (workspace_symbol σ α) γ
+      and left right : list (Maybe.maybe α)
+  assumes code: injective code
+      and blank: exterior ∈ spectators
+      and passive: Tape.uses_symbols spectators (TapeSymbols.map_symbols fst (Tape.mk_tape rs anchor (cells ++ marker # ls)))
+      and word: ∀cell. cell ∈ cells ⇒ cell ∈ alphabet
+      and delimit: marker ∉ alphabet
+      and anchor: anchor ∉ List.map (Copy.copy_cell TransferFields.Source) alphabet
+      and left_boundary: snd marker = TransferFields.Boundary
+      and right_boundary: snd anchor = TransferFields.Boundary
+      and raw: List.map fst cells = tagged_radix False right ++ tagged_radix True left
+      and reserve: List.map snd rs = List.map TransferFields.Span bridge ++
+        replicate capacity (TransferFields.Vacant FieldEnd) ++ TransferFields.Boundary # suffix
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and capacity: length (Options.present_values left) ≤ capacity
+  obtains output where
+      Time.evaluates_in (Reflection.reflect_machine
+        (compact_side code exterior spectators alphabet span True anchor marker))
+        (Suc (2 ⋅ length cells + 3) + TransferFields.selected_transfer_count (side_selected True)
+          (length bridge) Zero Zero (List.map fst cells))
+        (Machine.start (Reflection.reflect_machine
+        (compact_side code exterior spectators alphabet span True anchor marker))
+          (Tape.mk_tape rs anchor (cells ++ marker # ls)))
+        (Tagged.state (Suc Zero) (Transfer.field_control_code code TransferFields.Done), output)
+      and TapeSymbols.map_symbols snd output =
+        Tape.mk_tape (List.map TransferFields.Span bridge ++
+            [TransferFields.Filled (StoredCell (a, False)) | a ← Options.present_values left] ++
+            replicate (capacity - length (Options.present_values left))
+              (TransferFields.Vacant FieldEnd) ++ TransferFields.Boundary # suffix)
+          TransferFields.Boundary
+          (List.map TransferFields.Source (List.map fst cells) ++ TransferFields.Boundary # List.map snd ls)
+      and TapeSymbols.map_symbols fst output = TapeSymbols.map_symbols fst (Tape.mk_tape rs anchor (cells ++ marker # ls))
+      and Space.space_within (Reflection.reflect_machine
+        (compact_side code exterior spectators alphabet span True anchor marker))
+        (Space.window_size (Tape.mk_tape rs anchor (cells ++ marker # ls)))
+        (Machine.start (Reflection.reflect_machine
+        (compact_side code exterior spectators alphabet span True anchor marker))
+          (Tape.mk_tape rs anchor (cells ++ marker # ls)))
+proof -
+  let ?program = compact_side code exterior spectators alphabet span True anchor marker
+  let ?source = Tape.mk_tape (cells ++ marker # ls) anchor rs
+  let ?input = Tape.mk_tape rs anchor (cells ++ marker # ls)
+  have passive_source: Tape.uses_symbols spectators (TapeSymbols.map_symbols fst ?source)
+    using passive
+    by (auto simp: Tape.uses_symbols.def TapeSymbols.map_symbols_mk Tape.stored_word.def member_reverse)
+  have capacity_true: length (Options.present_values (if True then left else right)) ≤ capacity
+    using capacity
+    by simp
+  obtain output where
+      run: Time.evaluates_in ?program
+        (Suc (2 ⋅ length cells + 3) + TransferFields.selected_transfer_count (side_selected True)
+          (length bridge) Zero Zero (List.map fst cells))
+        (Machine.start ?program ?source)
+        (Tagged.state (Suc Zero) (Transfer.field_control_code code TransferFields.Done), output)
+                  and role: TapeSymbols.map_symbols snd output =
+                    Tape.mk_tape (List.map TransferFields.Source (List.map fst cells) ++ TransferFields.Boundary # List.map snd ls)
+                      TransferFields.Boundary (List.map TransferFields.Span bridge ++
+                        [TransferFields.Filled (StoredCell (a, False)) | a ← Options.present_values left] ++
+                        replicate (capacity - length (Options.present_values left))
+                          (TransferFields.Vacant FieldEnd) ++ TransferFields.Boundary # suffix)
+                  and raw_track: TapeSymbols.map_symbols fst output = TapeSymbols.map_symbols fst ?source
+                  and bounded: Space.space_within ?program (Space.window_size ?source) (Machine.start ?program ?source)
+    using evaluates_compact_side[where side = True, OF code blank passive_source word delimit anchor left_boundary
+      right_boundary raw reserve supported capacity_true]
+    by (simp; iprover)
+  have reflected_start: Reflection.reflect_configuration (Machine.start ?program ?source) =
+      Machine.start (Reflection.reflect_machine ?program) ?input
+    by (simp only: Reflection.reflect_configuration.def Machine.start.def fst_pair snd_pair
+      Reflection.reflect_machine.def Machine.initial.simps Reflection.reflect_tape.def Tape.tape.simps)
+  have reflected_final: Reflection.reflect_configuration
+      (Tagged.state (Suc Zero) (Transfer.field_control_code code TransferFields.Done), output) =
+      (Tagged.state (Suc Zero) (Transfer.field_control_code code TransferFields.Done), Reflection.reflect_tape output)
+    by (simp only: Reflection.reflect_configuration.def fst_pair snd_pair)
+  have actual: Time.evaluates_in (Reflection.reflect_machine ?program)
+      (Suc (2 ⋅ length cells + 3) + TransferFields.selected_transfer_count (side_selected True)
+        (length bridge) Zero Zero (List.map fst cells))
+      (Machine.start (Reflection.reflect_machine ?program) ?input)
+      (Tagged.state (Suc Zero) (Transfer.field_control_code code TransferFields.Done), Reflection.reflect_tape output)
+    using Reflection.evaluates_reflect[OF run]
+    by (simp only: reflected_start reflected_final)
+  have map_first: TapeSymbols.map_symbols fst (Reflection.reflect_tape tape) =
+      Reflection.reflect_tape (TapeSymbols.map_symbols fst tape) for tape
+    by (cases tape) (simp add: Reflection.reflect_tape.def TapeSymbols.map_symbols_mk)
+  have map_second: TapeSymbols.map_symbols snd (Reflection.reflect_tape tape) =
+      Reflection.reflect_tape (TapeSymbols.map_symbols snd tape) for tape
+    by (cases tape) (simp add: Reflection.reflect_tape.def TapeSymbols.map_symbols_mk)
+  have TapeSymbols.map_symbols snd (Reflection.reflect_tape output) =
+      Reflection.reflect_tape (TapeSymbols.map_symbols snd output)
+    by (rule map_second)
+  also have ... = Reflection.reflect_tape
+      (Tape.mk_tape (List.map TransferFields.Source (List.map fst cells) ++ TransferFields.Boundary # List.map snd ls)
+        TransferFields.Boundary (List.map TransferFields.Span bridge ++
+          [TransferFields.Filled (StoredCell (a, False)) | a ← Options.present_values left] ++
+          replicate (capacity - length (Options.present_values left))
+            (TransferFields.Vacant FieldEnd) ++ TransferFields.Boundary # suffix))
+    by (simp only: role)
+  also have ... = Tape.mk_tape (List.map TransferFields.Span bridge ++
+      [TransferFields.Filled (StoredCell (a, False)) | a ← Options.present_values left] ++
+      replicate (capacity - length (Options.present_values left))
+        (TransferFields.Vacant FieldEnd) ++ TransferFields.Boundary # suffix)
+      TransferFields.Boundary
+      (List.map TransferFields.Source (List.map fst cells) ++ TransferFields.Boundary # List.map snd ls)
+    by (simp only: Reflection.reflect_tape.def Tape.tape.simps)
+  finally have active: TapeSymbols.map_symbols snd (Reflection.reflect_tape output) =
+      Tape.mk_tape (List.map TransferFields.Span bridge ++
+        [TransferFields.Filled (StoredCell (a, False)) | a ← Options.present_values left] ++
+        replicate (capacity - length (Options.present_values left))
+          (TransferFields.Vacant FieldEnd) ++ TransferFields.Boundary # suffix)
+        TransferFields.Boundary
+        (List.map TransferFields.Source (List.map fst cells) ++ TransferFields.Boundary # List.map snd ls)
+    by (exact this)
+  have TapeSymbols.map_symbols fst (Reflection.reflect_tape output) =
+      Reflection.reflect_tape (TapeSymbols.map_symbols fst output)
+    by (rule map_first)
+  also have ... = Reflection.reflect_tape (TapeSymbols.map_symbols fst ?source)
+    by (simp only: raw_track)
+  also have ... = TapeSymbols.map_symbols fst ?input
+    by (simp only: Reflection.reflect_tape.def TapeSymbols.map_symbols_mk Tape.tape.simps)
+  finally have unchanged: TapeSymbols.map_symbols fst (Reflection.reflect_tape output) = TapeSymbols.map_symbols fst ?input
+    by (exact this)
+  have size: Space.window_size ?input = Space.window_size ?source
+    using Reflection.window_size_reflect_tape[where t = (?source)]
+    by (simp only: Reflection.reflect_tape.def Tape.tape.simps)
+  have reflected_space: Space.space_within (Reflection.reflect_machine ?program)
+      (Space.window_size ?source) (Reflection.reflect_configuration (Machine.start ?program ?source))
+    using bounded
+    by (simp only: Reflection.space_within_reflect)
+  have safe: Space.space_within (Reflection.reflect_machine ?program)
+      (Space.window_size ?input) (Machine.start (Reflection.reflect_machine ?program) ?input)
+    using reflected_space
+    by (simp only: reflected_start size)
+  show thesis
+    by (rule that[OF actual active unchanged safe])
+qed

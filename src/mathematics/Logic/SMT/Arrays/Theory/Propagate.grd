@@ -1,0 +1,151 @@
+/// The callbacks through which the array theory solver follows the E-graph:
+/// registering terms, merging and separating classes, and placing the
+/// registrations that backtracking has made pending.
+///
+/// The solver names the lists of a class by the class's slot term for the
+/// arrays ([`Logic.SMT.EGraph.Query.slot_term`]). A registered read, store or constant array is
+/// registered on the lists of its kinds (`Logic.SMT.Arrays.Theory.State`)
+/// and each registration is inserted into the lists of its owner's class,
+/// after the instances that the insertion owes are sent ([`place`]); a new
+/// store also gets the read at its own index, and a new constant array the
+/// read at the inhabitant of its index sort that the term table remembers,
+/// if any, which the datatype solver's acyclicity search follows when the
+/// problem reads the array nowhere. When two classes merge, the
+/// instances owed between their lists are sent and the absorbed class's
+/// lists are appended to the kept class's ([`merge_classes`]). When an
+/// equation between arrays is false, its extensionality lemma is sent with
+/// the inhabitant of the index sort that the term table remembers
+/// ([`extend`]); with none, the lemma waits for the final check. Each
+/// equation between arrays is recorded for that check.
+///
+/// Registrations persist across backtracking but their insertions do not:
+/// backtracking makes them pending, and every callback that receives the
+/// E-graph first places the pending registrations under the current slot
+/// terms ([`settle`]). The E-graph reports merges after its fixpoint, so a
+/// slot term it gives may already name a class whose merges are still to
+/// be reported. Such a slot term is the kept one of each of those merges,
+/// and the lists agree with the classes once they are reported. A node
+/// attached to no slot yet names its class's lists itself: attaching it
+/// later either makes it the slot term or reports it merged with the slot
+/// term already there.
+theory Logic.SMT.Arrays.Theory.Propagate where
+
+open import Data.Boolean.Basic
+import Data.Linked.Registry as Registry
+open import Data.List.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Arrays.Theory.Lemmas
+open import Logic.SMT.Arrays.Theory.Merge
+open import Logic.SMT.Arrays.Theory.State
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Query
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Placing registrations.
+section Placing
+
+/// Insert the registration `i` into its list of its owner's class, after
+/// sending the instances that the insertion owes.
+def place : array_state → egraph → workspace → ℕ → array_state × workspace where
+  place state g ws i =
+    (let r = slot_term g Arrays (Registry.owner_of (lists state) i) in
+     let owing = insertion_obligations (terms ws) state i r in
+     let (state, ws) = discharge_all state ws owing in
+     (insert state i r, ws))
+
+/// Place `remaining` pending registrations from the `j`-th.
+fun place_pending : array_state → egraph → workspace → ℕ → ℕ → array_state × workspace where
+  place_pending state g ws j Zero = (state, ws) |
+  place_pending state g ws j (Suc remaining) =
+    (let i = Registry.pending_at (lists state) j in
+     let (state, ws) = place state g ws i in
+     place_pending state g ws (Suc j) remaining)
+
+/// Place every pending registration, then forget them.
+def settle : array_state → egraph → workspace → array_state × workspace where
+  settle state g ws =
+    (let n = Registry.pending_count (lists state) in
+     if n == Zero then (state, ws)
+     else (let (state, ws) = place_pending state g ws Zero n in (clear_pending state, ws)))
+
+/// Callbacks.
+section Callbacks
+
+/// The array of a read from its arguments, zero where it has none.
+fun read_array : list ℕ → ℕ where
+  read_array (a # rest) = a |
+  read_array [] = Zero
+
+/// The two sides of an equation from its arguments, zeros where it has
+/// fewer.
+fun equation_sides : list ℕ → ℕ × ℕ where
+  equation_sides (a # b # rest) = (a, b) |
+  equation_sides xs = (Zero, Zero)
+
+/// Whether a sort is an array sort.
+fun is_array : sort → bool where
+  is_array (ArraySort i e) = True |
+  is_array s = False
+
+/// Register the node `t`: a read joins the reads of its array's class, a
+/// store the stores of its own class and the bases of its base's class,
+/// with the read at its own index sent, and a constant array the constant
+/// arrays of its class, with its read at the remembered inhabitant of its
+/// index sort sent; an equation between arrays is recorded.
+def register_node : array_state → egraph → ℕ → workspace → array_state × workspace where
+  register_node state g t ws =
+    (let (state, ws) = settle state g ws in
+     let n = Registry.item_count (lists state) in
+     let arguments = arguments_of (terms ws) t in
+     let arrays = is_array (sort_of (terms ws) (read_array arguments)) in
+     case operator_of (terms ws) t of
+       Select ⇒ place (register state Reads t (read_array arguments)) g ws n
+     | Store ⇒
+         (let (a, i, v) = store_parts arguments in
+          let state = register (register state Stores t t) Bases t a in
+          let (state, ws) = place state g ws n in
+          let (state, ws) = place state g ws (Suc n) in
+          (state, send_read_same ws t))
+     | ConstantArray _ ⇒
+         (let (state, ws) = place (register state Constants t t) g ws n in
+          case witness (terms ws) (index_sort (sort_of (terms ws) t)) of
+            Zero ⇒ (state, ws)
+          | Suc w ⇒ discharge state ws (OfConstant t w))
+     | Equal ⇒ (if arrays then (note_equation state t, ws) else (state, ws))
+     | o ⇒ (state, ws))
+
+/// Merge the class with the absorbed slot term `y` into the class with
+/// the kept slot term `x`: send the instances owed between their lists,
+/// then append the lists of `y` to those of `x`.
+def merge_classes : array_state → egraph → ℕ → ℕ → workspace → array_state × workspace where
+  merge_classes state g x y ws =
+    (let (state, ws) = settle state g ws in
+     let owing = merge_obligations (terms ws) state x y in
+     let (state, ws) = discharge_all state ws owing in
+     (merge state x y, ws))
+
+/// Send the extensionality lemma of the equation `e` between two arrays,
+/// with the inhabitant of their index sort that the term table remembers,
+/// unless it has been sent; nothing for an equation between other terms or
+/// an index sort without a remembered inhabitant.
+def extend : array_state → workspace → ℕ → array_state × workspace where
+  extend state ws e =
+    (let (a, b) = equation_sides (arguments_of (terms ws) e) in
+     case sort_of (terms ws) a of
+       ArraySort i v ⇒
+         (case witness (terms ws) i of
+            Zero ⇒ (state, ws)
+          | Suc w ⇒ discharge_extensional state ws a b w)
+     | s ⇒ (state, ws))
+
+/// The equation `e` is false: send its extensionality lemma when it is an
+/// equation between arrays.
+def separate_classes : array_state → egraph → ℕ → workspace → array_state × workspace where
+  separate_classes state g e ws =
+    (let (state, ws) = settle state g ws in
+     extend state ws e)

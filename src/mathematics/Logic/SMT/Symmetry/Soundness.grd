@@ -1,0 +1,1281 @@
+/// Soundness of symmetry breaking.
+///
+/// Exchanging two uninterpreted constants turns a model of a term table
+/// into another, under meanings of the theory operators that leave every
+/// constant free to mean anything: the [exchanged][`exchanged`] model gives
+/// each node the value of its image under the
+/// [exchange][`Logic.SMT.Symmetry.Exchange.exchange`] ([`exchanged_model`]).
+/// Valid breaking steps ([`Logic.SMT.Symmetry.Check.breaking_valid`]) then
+/// turn a model in which the assertions hold into one in which, besides,
+/// the term of every step has the value of a node of its clause
+/// ([`steps_sound`]). When the term has the value of a node `d` outside
+/// the clause, the admitted exchange of `d` with the step's fresh constant
+/// moves the term's value into the clause. That exchange keeps the
+/// assertions, which it maps into the assertions, and the truth of every
+/// earlier step, whose term and clause nodes it fixes ([`breaking_kept`]).
+/// Extending the model to the nodes that the clauses add gives,
+/// irrefutably, a model of the extension in which the assertions and the
+/// clauses hold ([`breaking_sound`]). So a refutation of the problem with
+/// the breaking clauses asserted refutes the problem. Everything here holds
+/// at grade $I$.
+theory Logic.SMT.Symmetry.Soundness where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.List.Permutation as Permutation
+open import Data.List.Sort.By
+open import Data.Maybe.Basic
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Logic.SMT.Symmetry.Certificate
+open import Logic.SMT.Symmetry.Check
+open import Logic.SMT.Symmetry.Exchange
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Semantics
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Theory
+open import Order.Linear
+
+/// Images.
+section Images
+
+/// A node and another with its key have one operator and one sort, and
+/// their arguments are permutations of each other.
+lemma bag_key_permutation:
+  assumes same: bag_key m = bag_key n
+    shows operator m = operator n ∧ sort m = sort n ∧ permutation (arguments m) (arguments n)
+proof -
+  obtain o xs s where m_def: m = Node o xs s
+    by (cases m) auto
+  obtain o' ys s' where n_def: n = Node o' ys s'
+    by (cases n) auto
+  have parts: o = o' ∧ s = s' ∧ sort_by (λx y. x ≤? y) xs = sort_by (λx y. x ≤? y) ys
+    using same
+    by (simp add: m_def n_def)
+  have permutation xs (sort_by (λx y. x ≤? y) ys)
+    using parts sort_by_permutation[of (λx y. x ≤? y) xs]
+    by (auto intro: Permutation.sym)
+  then have permutation xs ys
+    using sort_by_permutation[of (λx y. x ≤? y) ys]
+    by (rule Permutation.trans)
+  then show ?thesis
+    using parts
+    by (simp add: m_def n_def)
+qed
+
+/// A position that [`Logic.SMT.Symmetry.Exchange.position_of`] finds lies
+/// within the table and holds the node, or, when the node's operator is
+/// unordered at its arguments, a node with the same key.
+lemma position_of_node:
+  assumes found: position_of t b n = Just j
+    shows j < size t ∧
+      (node_at t j = n ∨
+       unordered (operator n) (arguments n) = True ∧ bag_key (node_at t j) = bag_key n)
+proof (cases (checked_lookup t n))
+  case (Just k)
+  then show ?thesis
+    using found checked_lookup_node[of t n k]
+    by (simp add: position_of.def)
+next
+  case Nothing
+  show ?thesis
+  proof (cases (unordered (operator n) (arguments n)))
+    case True
+    show ?thesis
+    proof (cases (HashMap.lookup b (bag_key n)))
+      case Nothing
+      then show ?thesis
+        using found ‹checked_lookup t n = Nothing› True
+        by (simp add: position_of.def)
+    next
+      case (Just k)
+      then show ?thesis
+        using found ‹checked_lookup t n = Nothing› True
+        by (cases (k <? size t && bag_key (node_at t k) == bag_key n))
+          (auto simp: position_of.def true_iff)
+    qed
+  next
+    case False
+    then show ?thesis
+      using found Nothing
+      by (simp add: position_of.def)
+  qed
+qed
+
+/// A position that [`Logic.SMT.Symmetry.Exchange.position_of`] finds holds a node with the operator
+/// and the sort of the node sought.
+lemma position_of_shape:
+  assumes found: position_of t b n = Just j
+    shows operator (node_at t j) = operator n ∧ sort (node_at t j) = sort n
+proof -
+  consider (same) node_at t j = n
+         | (reordered) unordered (operator n) (arguments n) = True ∧
+             bag_key (node_at t j) = bag_key n
+    using position_of_node[OF found]
+    by blast
+  then show ?thesis
+  proof cases
+    case same
+    then show ?thesis
+      by simp
+  next
+    case reordered
+    then have bag_key (node_at t j) = bag_key n
+      by simp
+    then show ?thesis
+      using bag_key_permutation[of (node_at t j) n]
+      by simp
+  qed
+qed
+
+/// The image of the position `k` under the images `v`: the position that
+/// `v` gives it, or `k` itself when it has none.
+def image_of : Vector.vector ℕ → ℕ → ℕ where
+  image_of v k = default k (Vector.get v k)
+
+/// The images of a list of positions, when each has one, are the image of
+/// each.
+lemma images_map:
+  assumes found: traverse (Vector.get v) xs = Just ys
+    shows ys = List.map (image_of v) xs
+using found
+proof (induct xs arbitrary: ys)
+  case (Nil ws)
+  then show ?case
+    by simp
+next
+  case (Cons z zs ws)
+  show ?case
+  proof (cases (Vector.get v z))
+    case Nothing
+    then show ?thesis
+      using Cons.prems
+      by simp
+  next
+    case (Just y)
+    show ?thesis
+    proof (cases (traverse (Vector.get v) zs))
+      case Nothing
+      then show ?thesis
+        using Cons.prems Just
+        by simp
+    next
+      case (Just us)
+      then show ?thesis
+        using Cons.prems Cons.IH[of us] ‹Vector.get v z = Just y›
+        by (auto simp: image_of.def)
+    qed
+  qed
+qed
+
+/// Images found in a well-formed vector are found again in any vector
+/// that agrees with it below its size.
+lemma images_extend:
+  assumes found: traverse (Vector.get v) xs = Just ys
+      and formed: VectorLaws.well_formed v
+      and kept: ∀k < Vector.size v. Vector.get w k = Vector.get v k
+    shows traverse (Vector.get w) xs = Just ys
+using found
+proof (induct xs arbitrary: ys)
+  case (Nil ws)
+  then show ?case
+    by simp
+next
+  case (Cons z zs ws)
+  show ?case
+  proof (cases (Vector.get v z))
+    case Nothing
+    then show ?thesis
+      using Cons.prems
+      by simp
+  next
+    case (Just y)
+    have ¬(Vector.size v ≤ z)
+      using VectorLaws.get_none_iff[OF formed, of z] Just
+      by auto
+    then have z < Vector.size v
+      by (rule not_le_less)
+    then have same: Vector.get w z = Just y
+      using kept Just
+      by simp
+    show ?thesis
+    proof (cases (traverse (Vector.get v) zs))
+      case Nothing
+      then show ?thesis
+        using Cons.prems Just
+        by simp
+    next
+      case (Just us)
+      then show ?thesis
+        using Cons.prems Cons.IH[of us] ‹Vector.get v z = Just y› same
+        by simp
+    qed
+  qed
+qed
+
+/// An image found from a well-formed vector of images is found again from
+/// any vector that agrees with it below its size.
+lemma exchange_image_extend:
+  assumes image: exchange_image t b a c v n = Just j
+      and formed: VectorLaws.well_formed v
+      and kept: ∀k < Vector.size v. Vector.get w k = Vector.get v k
+    shows exchange_image t b a c w n = Just j
+proof (cases (traverse (Vector.get v) (arguments n)))
+  case Nothing
+  then show ?thesis
+    using image
+    by (simp add: exchange_image.def)
+next
+  case (Just ys)
+  have traverse (Vector.get w) (arguments n) = Just ys
+    using Just formed kept
+    by (rule images_extend)
+  then show ?thesis
+    using image Just
+    by (simp add: exchange_image.def)
+qed
+
+/// The loop invariant of [`Logic.SMT.Symmetry.Exchange.exchange_from`]: from
+/// a well-formed vector `v` of images, it keeps the images in `v` and finds
+/// one for each of the next `n` positions, the image of that position's node
+/// under the images found.
+lemma exchange_from_images:
+  assumes found: exchange_from t b a c n v = Just w
+      and formed: VectorLaws.well_formed v
+    shows (∀k < Vector.size v. Vector.get w k = Vector.get v k) ∧
+      ∀k ≥ Vector.size v. k < Vector.size v + n ⇒
+        ∃j. Vector.get w k = Just j ∧ exchange_image t b a c w (node_at t k) = Just j
+using found formed
+proof (induct n arbitrary: v)
+  case (Zero u)
+  then show ?case
+    by (auto simp: not_le_iff[symmetric])
+next
+  case (Suc m u)
+  obtain j where image: exchange_image t b a c u (node_at t (Vector.size u)) = Just j
+      and rest: exchange_from t b a c m (Vector.push u j) = Just w
+    using Suc.prems
+    by (cases (exchange_image t b a c u (node_at t (Vector.size u)))) auto
+  have formed_u: VectorLaws.well_formed u
+    using Suc.prems
+    by simp
+  have formed': VectorLaws.well_formed (Vector.push u j)
+    using formed_u
+    by (rule VectorLaws.well_formed_push)
+  have later:
+      (∀k < Vector.size (Vector.push u j). Vector.get w k = Vector.get (Vector.push u j) k) ∧
+      ∀k ≥ Vector.size (Vector.push u j). k < Vector.size (Vector.push u j) + m ⇒
+        (∃i. Vector.get w k = Just i ∧ exchange_image t b a c w (node_at t k) = Just i)
+    using rest formed'
+    by (rule Suc.IH)
+  have kept: Vector.get w k = Vector.get u k if below: k < Vector.size u for k
+  proof -
+    have other: k ≠ Vector.size u
+      using below
+      by (rule less_ne)
+    have k ≤ Vector.size u
+      using below
+      by (rule less_le)
+    then have k < Vector.size (Vector.push u j)
+      by (simp add: less_iff_suc_le)
+    then have Vector.get w k = Vector.get (Vector.push u j) k
+      using later
+      by blast
+    also have ... = Vector.get u k
+      using VectorLaws.get_push[OF formed_u, of j k] other
+      by simp
+    finally show ?thesis
+      by (exact this)
+  qed
+  have top: Vector.get w (Vector.size u) = Just j
+    using later VectorLaws.get_push[OF formed_u, of j (Vector.size u)]
+    by auto
+  have top_image: exchange_image t b a c w (node_at t (Vector.size u)) = Just j
+    using image formed_u kept
+    by (rule exchange_image_extend)
+  have fresh: ∃i. Vector.get w k = Just i ∧ exchange_image t b a c w (node_at t k) = Just i
+    if lower: Vector.size u ≤ k
+   and upper: k < Vector.size u + Suc m
+    for k
+  proof (cases (Vector.size u = k))
+    case True
+    then show ?thesis
+      using top top_image
+      by auto
+  next
+    case False
+    have Vector.size u < k
+      using lower False
+      by (rule le_neq_less)
+    then have Vector.size (Vector.push u j) ≤ k
+      by (simp add: less_iff_suc_le)
+    moreover have k < Vector.size (Vector.push u j) + m
+      using upper
+      by simp
+    ultimately show ?thesis
+      using later
+      by blast
+  qed
+  show ?case
+    using kept fresh
+    by auto
+qed
+
+/// Every position of the table has an image under a successful
+/// [exchange][`Logic.SMT.Symmetry.Exchange.exchange`]: the image of its
+/// node under the images of all the positions.
+lemma exchange_images:
+  assumes found: exchange t bg a b = Just v
+      and inside: k < size t
+    shows ∃j. Vector.get v k = Just j ∧ exchange_image t bg a b v (node_at t k) = Just j
+proof -
+  have exchange_from t bg a b (size t) Vector.empty = Just v
+    using found
+    by (simp add: exchange.def)
+  then have (∀i < Vector.size (Vector.empty : Vector.vector ℕ).
+        Vector.get v i = Vector.get Vector.empty i) ∧
+      ∀i ≥ Vector.size (Vector.empty : Vector.vector ℕ).
+         i < Vector.size (Vector.empty : Vector.vector ℕ) + size t ⇒
+         (∃j. Vector.get v i = Just j ∧ exchange_image t bg a b v (node_at t i) = Just j)
+    using VectorLaws.well_formed_empty
+    by (rule exchange_from_images)
+  then show ?thesis
+    using inside
+    by (simp add: Vector.empty.def)
+qed
+
+/// Under a successful [exchange][`Logic.SMT.Symmetry.Exchange.exchange`],
+/// each position of the table is found as the position of its image node:
+/// its node with the constants exchanged in its operator and its arguments
+/// replaced by their images.
+lemma exchange_position:
+  assumes found: exchange t bg a b = Just v
+      and inside: k < size t
+    shows position_of t bg
+        (Node (exchange_operator a b (operator_of t k)) (List.map (image_of v) (arguments_of t k))
+           (sort_of t k)) =
+      Just (image_of v k)
+proof -
+  obtain j where image: Vector.get v k = Just j
+      and node: exchange_image t bg a b v (node_at t k) = Just j
+    using exchange_images[OF found inside]
+    by auto
+  obtain ys where arguments: traverse (Vector.get v) (arguments (node_at t k)) = Just ys
+    using node
+    by (cases (traverse (Vector.get v) (arguments (node_at t k)))) (auto simp: exchange_image.def)
+  have listed: ys = List.map (image_of v) (arguments_of t k)
+    using images_map[OF arguments]
+    by (simp add: arguments_of.def)
+  have position_of t bg
+      (Node (exchange_operator a b (operator (node_at t k))) ys (sort (node_at t k))) = Just j
+    using node
+    by (simp add: exchange_image.def arguments)
+  then show ?thesis
+    using listed image
+    by (simp add: image_of.def operator_of.def sort_of.def)
+qed
+
+/// The image of a position of the table under a successful exchange lies
+/// within the table.
+lemma exchange_inside:
+  assumes found: exchange t bg a b = Just v
+      and inside: k < size t
+    shows image_of v k < size t
+using position_of_node[OF exchange_position[OF found inside]]
+by simp
+
+/// The image of a position of the table under a successful exchange has
+/// the position's sort.
+lemma exchange_sort:
+  assumes found: exchange t bg a b = Just v
+      and inside: k < size t
+    shows sort_of t (image_of v k) = sort_of t k
+using position_of_shape[OF exchange_position[OF found inside]]
+by (simp add: sort_of.def)
+
+/// An operator unordered at some arguments is conjunction, disjunction or
+/// distinctness, or equality at two arguments.
+lemma unordered_cases:
+  assumes listed: unordered o ys = True
+    shows o = And ∨ o = Or ∨ o = Distinct ∨ o = Equal ∧ ∃p q. ys = [p; q]
+using listed
+by (induct o ys rule: unordered.induct) auto
+
+/// Under the core meanings, an operator that is unordered at its arguments
+/// gives the same element at any permutation of them. A conjunction, a
+/// disjunction or a distinctness reads its arguments as a multiset, and an
+/// equation $x = y$ is the proposition $y = x$, by propositional
+/// extensionality.
+lemma unordered_meaning:
+  assumes core: core_meaning f
+      and listed: unordered o ys = True
+      and reordered: permutation xs ys
+    shows f o s (List.map w xs) = f o s (List.map w ys)
+proof -
+  have mapped: permutation (List.map w xs) (List.map w ys)
+    using Permutation.map reordered
+    by blast
+  have members: z ∈ List.map w xs ⇔ z ∈ List.map w ys for z
+    using Permutation.member mapped
+    by blast
+  consider (conjunction) o = And
+         | (disjunction) o = Or
+         | (distinctness) o = Distinct
+         | (equation) p q where o = Equal ∧ ys = [p; q]
+    using unordered_cases[OF listed]
+    by auto
+  then show ?thesis
+  proof cases
+    case conjunction
+    then show ?thesis
+      using members
+      by (simp add: core_meaning_and[OF core] all_member)
+  next
+    case disjunction
+    then show ?thesis
+      using members
+      by (simp add: core_meaning_or[OF core] any_member)
+  next
+    case distinctness
+    have distinct (List.map w xs) ⇔ distinct (List.map w ys)
+      using permutation_distinct mapped
+      by blast
+    then show ?thesis
+      using distinctness
+      by (simp add: core_meaning_distinct[OF core])
+  next
+    case (equation p q)
+    have permutation [p; q] xs
+      using reordered equation
+      by (auto intro: Permutation.sym)
+    then have xs = [p; q] ∨ xs = [q; p]
+      by (rule pair_permutation)
+    then show ?thesis
+      using equation
+      by (auto simp: core_meaning_equal[OF core])
+  qed
+qed
+
+/// Under the core meanings, the image of a position of the table under a
+/// successful exchange applies the position's operator, with the constants
+/// exchanged, to the images of its arguments: exactly, or in another order
+/// when that operator is unordered at them.
+lemma exchange_apply:
+  assumes found: exchange t bg a b = Just v
+      and inside: k < size t
+      and core: core_meaning f
+    shows f (operator_of t (image_of v k)) (sort_of t (image_of v k))
+        (List.map w (arguments_of t (image_of v k))) =
+      f (exchange_operator a b (operator_of t k)) (sort_of t k)
+        (List.map (w ∘ image_of v) (arguments_of t k))
+proof -
+  let ?n = Node (exchange_operator a b (operator_of t k))
+    (List.map (image_of v) (arguments_of t k)) (sort_of t k)
+  have mapped: List.map (w ∘ image_of v) (arguments_of t k) = List.map w (arguments ?n)
+    by (simp add: list.map_compose)
+  have position: position_of t bg ?n = Just (image_of v k)
+    using found inside
+    by (rule exchange_position)
+  consider (same) node_at t (image_of v k) = ?n
+         | (reordered) unordered (operator ?n) (arguments ?n) = True ∧
+             bag_key (node_at t (image_of v k)) = bag_key ?n
+    using position_of_node[OF position]
+    by blast
+  then show ?thesis
+  proof cases
+    case same
+    then show ?thesis
+      using mapped
+      by (simp add: operator_of.def sort_of.def arguments_of.def)
+  next
+    case reordered
+    have listed: unordered (operator ?n) (arguments ?n) = True
+      using reordered
+      by simp
+    have bag_key (node_at t (image_of v k)) = bag_key ?n
+      using reordered
+      by simp
+    then have parts: operator (node_at t (image_of v k)) = operator ?n ∧
+        sort (node_at t (image_of v k)) = sort ?n ∧
+        permutation (arguments (node_at t (image_of v k))) (arguments ?n)
+      by (rule bag_key_permutation)
+    then have reordered': permutation (arguments (node_at t (image_of v k))) (arguments ?n)
+      by simp
+    have f (operator ?n) (sort ?n) (List.map w (arguments (node_at t (image_of v k)))) =
+        f (operator ?n) (sort ?n) (List.map w (arguments ?n))
+      using core listed reordered'
+      by (rule unordered_meaning)
+    then show ?thesis
+      using parts mapped
+      by (simp add: operator_of.def sort_of.def arguments_of.def)
+  qed
+qed
+
+/// Exchanged models.
+section Exchanged models
+
+/// Exchanging the constants numbered `a` and `b` in the operator before
+/// applying the meanings `f` gives each of the two constants the meaning
+/// of the other.
+lemma exchange_operations:
+  shows f ∘ exchange_operator a b = f(Constant a := f (Constant b))(Constant b := f (Constant a))
+proof -
+  have f (exchange_operator a b o) = f(Constant a := f (Constant b))(Constant b := f (Constant a)) o
+    for o
+    by (cases o) (auto simp: update.def)
+  then show ?thesis
+    by (auto simp: compose_eq)
+qed
+
+/// The denotation `I` with the constants numbered `a` and `b` exchanged,
+/// under the images `v` of an [exchange][`Logic.SMT.Symmetry.Exchange.exchange`]: each position
+/// denotes what its image denotes in `I`, and each of the two constants
+/// means what the other means in `I`.
+def exchanged : Vector.vector ℕ → ℕ → ℕ → denotation α δ → denotation α δ where
+  exchanged v a b I = Denotation (value I ∘ image_of v) (apply I ∘ exchange_operator a b)
+
+/// **Exchanging two constants keeps a model.** Under meanings of the theory
+/// operators that leave any constant free to mean anything, a successful
+/// exchange turns a model of a table into its [exchanged][`exchanged`]
+/// denotation, another model. Each node denotes its image's element in the
+/// original model: the image applies the node's operator, with the
+/// constants exchanged, to the images of the node's arguments, possibly in
+/// another order for an operator whose core meaning reads them as a
+/// multiset ([`exchange_apply`]), and it has the node's sort.
+theorem exchanged_model:
+  assumes found: exchange t bg a b = Just v
+      and model: models (table_theory sorting meaning t) I
+      and rebinding: ∀f m g. meaning f ⇒ meaning f(Constant m := g)
+    shows models (table_theory sorting meaning t) (exchanged v a b I)
+proof -
+  have evaluated: evaluates t I
+    using model
+    by (simp add: table_theory.def)
+  have sorted: well_sorted sorting t I
+    using model
+    by (simp add: table_theory.def)
+  have core: core_meaning (apply I)
+    using model
+    by (simp add: table_theory.def)
+  have meant: meaning (apply I)
+    using model
+    by (simp add: table_theory.def)
+  have node: value I (image_of v k) =
+      apply I (exchange_operator a b (operator_of t k)) (sort_of t k)
+        (List.map (value I ∘ image_of v) (arguments_of t k))
+    if inside: k < size t
+    for k
+  proof -
+    have image_of v k < size t
+      using found inside
+      by (rule exchange_inside)
+    then have value I (image_of v k) =
+        apply I (operator_of t (image_of v k)) (sort_of t (image_of v k))
+          (List.map (value I) (arguments_of t (image_of v k)))
+      using evaluated
+      by (simp add: evaluates.def)
+    also have ... = apply I (exchange_operator a b (operator_of t k)) (sort_of t k)
+        (List.map (value I ∘ image_of v) (arguments_of t k))
+      using found inside core
+      by (rule exchange_apply)
+    finally show ?thesis
+      by (exact this)
+  qed
+  have sort: has_sort sorting (value I (image_of v k)) (sort_of t k)
+    if inside: k < size t
+    for k
+  proof -
+    have image_of v k < size t
+      using found inside
+      by (rule exchange_inside)
+    then have has_sort sorting (value I (image_of v k)) (sort_of t (image_of v k))
+      using sorted
+      by (simp add: well_sorted.def)
+    then show ?thesis
+      using exchange_sort[OF found inside]
+      by simp
+  qed
+  have once: meaning (apply I)(Constant a := apply I (Constant b))
+    using rebinding meant
+    by blast
+  have twice:
+      meaning (apply I)(Constant a := apply I (Constant b))(Constant b := apply I (Constant a))
+    using rebinding once
+    by blast
+  have evaluates t (exchanged v a b I)
+    using node
+    by (simp add: evaluates.def exchanged.def)
+  moreover have well_sorted sorting t (exchanged v a b I)
+    using sort
+    by (simp add: well_sorted.def exchanged.def)
+  moreover have core_meaning (apply (exchanged v a b I))
+    using core
+    by (simp add: exchanged.def core_meaning.def)
+  moreover have meaning (apply (exchanged v a b I))
+    using twice
+    by (simp add: exchanged.def exchange_operations)
+  ultimately show ?thesis
+    by (simp add: table_theory.def)
+qed
+
+/// Restrictions, clauses and marks.
+section Restrictions and clauses
+
+/// A node with another side than `x` is an equation of `x` with that side,
+/// in either order.
+lemma other_side_cases:
+  assumes side: other_side x n = Just e
+    shows ∃s. n = Node Equal [x; e] s ∨ n = Node Equal [e; x] s
+using side
+by (induct x n rule: other_side.induct) auto
+
+/// In a denotation that evaluates the table with the core meanings, one of
+/// the equations `qs` with the node `x` holds exactly when `x` has the value
+/// of one of their other sides.
+lemma other_sides_holds:
+  assumes evaluated: evaluates t I
+      and core: core_meaning (apply I)
+      and sides: traverse (other_side x ∘ node_at t) qs = Just es
+      and inside: ∀q. q ∈ qs ⇒ q < size t
+    shows (∃q ← qs. truth_of (value I q)) ⇔ ∃e ← es. value I x = value I e
+using sides inside
+proof (induct qs arbitrary: es)
+  case (Nil fs)
+  then show ?case
+    by simp
+next
+  case (Cons p ps fs)
+  obtain e es' where side: other_side x (node_at t p) = Just e
+      and rest: traverse (other_side x ∘ node_at t) ps = Just es'
+      and listed: fs = e # es'
+    using Cons.prems
+    by (cases (other_side x (node_at t p)); cases (traverse (other_side x ∘ node_at t) ps)) auto
+  have position: p < size t
+    using Cons.prems
+    by simp
+  obtain s where shape: node_at t p = Node Equal [x; e] s ∨ node_at t p = Node Equal [e; x] s
+    using other_side_cases[OF side]
+    by blast
+  have value I p =
+      apply I (operator_of t p) (sort_of t p) (List.map (value I) (arguments_of t p))
+    using evaluated position
+    by (simp add: evaluates.def)
+  then have equation: truth_of (value I p) ⇔ value I x = value I e
+    using shape
+    by (auto simp: operator_of.def sort_of.def arguments_of.def core_meaning_equal[OF core])
+  have later: ∀r. r ∈ ps ⇒ r < size t
+    using Cons.prems
+    by simp
+  have (∃r ← ps. truth_of (value I r)) ⇔ (∃d ← es'. value I x = value I d)
+    using rest later
+    by (rule Cons.IH)
+  then show ?case
+    using equation listed
+    by simp
+qed
+
+/// A node of which the node `x` has disjunction sides is a disjunction of
+/// equations with `x`.
+lemma disjunction_sides_cases:
+  assumes sides: disjunction_sides t x n = Just ds
+    shows ∃qs s. n = Node Or qs s ∧ traverse (other_side x ∘ node_at t) qs = Just ds
+using sides
+by (induct t x n rule: disjunction_sides.induct) auto
+
+/// In a model of an acyclic table, a disjunction `r` of equations with the
+/// node `x` holds exactly when `x` has the value of one of their other
+/// sides.
+lemma disjunction_holds:
+  assumes model: models (table_theory sorting meaning t) I
+      and acyclicity: acyclic t
+      and inside: r < size t
+      and sides: disjunction_sides t x (node_at t r) = Just ds
+    shows holds (table_theory sorting meaning t) I r ⇔ ∃d ← ds. value I x = value I d
+proof -
+  obtain qs s where shape: node_at t r = Node Or qs s
+      and listed: traverse (other_side x ∘ node_at t) qs = Just ds
+    using disjunction_sides_cases[OF sides]
+    by blast
+  have evaluated: evaluates t I
+    using model
+    by (simp add: table_theory.def)
+  have core: core_meaning (apply I)
+    using model
+    by (simp add: table_theory.def)
+  have below: q < size t if argument: q ∈ qs for q
+  proof -
+    have q < r
+      using acyclicity inside argument shape
+      by (simp add: acyclic.def arguments_of.def)
+    then show ?thesis
+      using inside
+      by (rule less_trans)
+  qed
+  have value I r = apply I Or s (List.map (value I) qs)
+    using evaluated inside shape
+    by (simp add: evaluates.def operator_of.def sort_of.def arguments_of.def)
+  then have holds (table_theory sorting meaning t) I r ⇔ ∃q ← qs. truth_of (value I q)
+    by (simp add: table_theory.def core_meaning_or[OF core] compose_eq)
+  also have ... ⇔ (∃d ← ds. value I x = value I d)
+    using evaluated core listed below
+    by (rule other_sides_holds)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// An asserted conjunct is an assertion or an argument of an asserted
+/// conjunction.
+lemma asserted_conjunct_cases:
+  assumes conjunct: r ∈ asserted_conjuncts t as
+    shows r ∈ as ∨ ∃a. a ∈ as ∧ operator_of t a = And ∧ r ∈ arguments_of t a
+proof -
+  have r ∈ as ∨
+      r ∈ concat ([if operator_of t a == And then arguments_of t a else [] | a ← as])
+    using conjunct
+    by (simp add: asserted_conjuncts.def)
+  then show ?thesis
+    by (auto simp: member_concat list.member_map)
+qed
+
+/// The asserted conjuncts of assertions within an acyclic table lie within
+/// it.
+lemma asserted_conjunct_inside:
+  assumes acyclicity: acyclic t
+      and inside: within t as
+      and conjunct: r ∈ asserted_conjuncts t as
+    shows r < size t
+proof -
+  consider (listed) r ∈ as
+         | (argument) a where a ∈ as ∧ operator_of t a = And ∧ r ∈ arguments_of t a
+    using asserted_conjunct_cases[OF conjunct]
+    by blast
+  then show ?thesis
+  proof cases
+    case listed
+    then show ?thesis
+      using inside
+      by (simp add: within.def)
+  next
+    case (argument a)
+    have position: a < size t
+      using inside argument
+      by (simp add: within.def)
+    have r < a
+      using acyclicity position argument
+      by (simp add: acyclic.def)
+    then show ?thesis
+      using position
+      by (rule less_trans)
+  qed
+qed
+
+/// In a model of a table in which the assertions within it hold, every
+/// asserted conjunct holds.
+lemma asserted_conjunct_holds:
+  assumes model: models (table_theory sorting meaning t) I
+      and asserted: ∀a. a ∈ as ⇒ holds (table_theory sorting meaning t) I a
+      and inside: within t as
+      and conjunct: r ∈ asserted_conjuncts t as
+    shows holds (table_theory sorting meaning t) I r
+proof -
+  consider (listed) r ∈ as
+         | (argument) a where a ∈ as ∧ operator_of t a = And ∧ r ∈ arguments_of t a
+    using asserted_conjunct_cases[OF conjunct]
+    by blast
+  then show ?thesis
+  proof cases
+    case listed
+    then show ?thesis
+      using asserted
+      by blast
+  next
+    case (argument a)
+    have position: a < size t
+      using inside argument
+      by (simp add: within.def)
+    have value I a = apply I And (sort_of t a) (List.map (value I) (arguments_of t a))
+      using model position argument
+      by (simp add: table_theory.def evaluates.def)
+    moreover have truth_of (value I a)
+      using asserted argument
+      by (auto simp: table_theory.def)
+    moreover have core_meaning (apply I)
+      using model
+      by (simp add: table_theory.def)
+    ultimately show ?thesis
+      using argument
+      by (auto simp: table_theory.def core_meaning_and all_member list.member_map)
+  qed
+qed
+
+/// A position marked by a fold of writes was written by it, or was marked
+/// before.
+lemma marks_member:
+  assumes marked: default False (Array.get (foldl (λm a. Array.set m a True) m bs) k) = True
+    shows k ∈ bs ∨ default False (Array.get m k) = True
+using marked
+proof (induct bs arbitrary: m)
+  case (Nil m')
+  then show ?case
+    by simp
+next
+  case (Cons c cs m')
+  have default False (Array.get (foldl (λm a. Array.set m a True) (Array.set m' c True) cs) k) =
+      True
+    using Cons.prems
+    by simp
+  then have k ∈ cs ∨ default False (Array.get (Array.set m' c True) k) = True
+    by (rule Cons.IH)
+  then show ?case
+    by (cases (c = k)) (auto simp: Array.get_set)
+qed
+
+/// A position that the [marks][`Logic.SMT.Symmetry.Check.assertion_marks`]
+/// of the assertions mark is an assertion.
+lemma marked_assertion:
+  assumes marks: marked (assertion_marks t as) j = True
+    shows ∃k. j = Just k ∧ k ∈ as
+proof (cases j)
+  case Nothing
+  then show ?thesis
+    using marks
+    by simp
+next
+  case (Just k)
+  have unmarked: default False (Array.get (Array.make (size t) False) k) = False
+    by (cases (k <? size t)) (simp add: Array.get_make_eq)
+  have default False (Array.get (foldl (λm a. Array.set m a True) (Array.make (size t) False) as)
+      k) = True
+    using marks Just
+    by (simp add: assertion_marks.def)
+  then have k ∈ as ∨ default False (Array.get (Array.make (size t) False) k) = True
+    by (rule marks_member)
+  then show ?thesis
+    using Just unmarked
+    by auto
+qed
+
+/// An image maps to a position exactly when it is that position.
+lemma maps_to_reflects:
+  shows lift (maps_to j y) ⇔ j = Just y
+by (cases j) auto
+
+/// Breaking steps.
+section Steps
+
+/// Whether the breaking step `s` holds in the denotation `I`, its clause
+/// being a node of the extension `t'`: the clause is a disjunction of
+/// equations between the step's term and the nodes `es`, and the term has
+/// the value of one of them.
+def breaking_holds : table → denotation α δ → breaking → prop where
+  breaking_holds t' I s =
+    (case disjunction_sides t' (term s) (node_at t' (clause s)) of
+       Nothing ⇒ ⊥
+     | Just es ⇒ ∃e ← es. value I (term s) = value I e)
+
+/// **A step keeps its truth where its nodes keep their values.** A
+/// breaking step holds in a denotation exactly when it holds in another
+/// that gives its term and the other sides of its clause the same values.
+/// The checker fixes the term and those sides of every earlier step in
+/// each later exchange ([`Logic.SMT.Symmetry.Check.steps_valid`]), so the earlier steps keep their
+/// truth.
+lemma breaking_kept:
+  assumes sides: disjunction_sides t' (term s) (node_at t' (clause s)) = Just es
+      and agree: ∀y. y ∈ term s # es ⇒ value J y = value I y
+    shows breaking_holds t' J s ⇔ breaking_holds t' I s
+using sides agree
+by (auto simp: breaking_holds.def any_member)
+
+/// An [admitted][`Logic.SMT.Symmetry.Check.exchange_admitted`] exchange of the constants at `d` and
+/// `c` has images that map `c` to `d`, fix the term `x` and the nodes
+/// `fixed`, and map every assertion to a marked position.
+lemma exchange_admitted_cases:
+  assumes admitted: exchange_admitted t bg as m fixed x d c = True
+    shows ∃a b v. exchange t bg a b = Just v ∧ Vector.get v c = Just d ∧
+      (∀y. y ∈ x # fixed ⇒ Vector.get v y = Just y) ∧
+      ∀y. y ∈ as ⇒ marked m (Vector.get v y) = True
+proof -
+  obtain a where first: constant_number (node_at t d) = Just a
+    using admitted
+    by (cases (constant_number (node_at t d))) (auto simp: exchange_admitted.def)
+  obtain b where second: constant_number (node_at t c) = Just b
+    using admitted first
+    by (cases (constant_number (node_at t c))) (auto simp: exchange_admitted.def)
+  obtain v where found: exchange t bg a b = Just v
+    using admitted first second
+    by (cases (exchange t bg a b)) (auto simp: exchange_admitted.def)
+  show ?thesis
+    using admitted first second found
+    by (auto simp: exchange_admitted.def maps_to_reflects allb_member true_iff)
+qed
+
+/// **One breaking step.** Let `I` be a model of the table in which the
+/// assertions hold, and in which the step's term `x` has the value of `d`,
+/// a node that its restriction allows. When `d` is among the other sides
+/// `es` of the clause, `I` satisfies the step already. Otherwise the
+/// exchange of the constants at `d` and `c` is admitted, and the
+/// [exchanged][`exchanged`] model satisfies it: there `x` keeps its value,
+/// and `c` takes the value of `d`. The exchanged model also keeps the
+/// values of the nodes `fixed`, and its assertions hold, since each is the
+/// image of an assertion that holds in `I`. Soundness needs only that the
+/// exchange maps the assertions into the assertions, not that it permutes
+/// them.
+lemma breaking_step:
+  assumes model: models (table_theory sorting meaning t) I
+      and asserted: ∀a. a ∈ as ⇒ holds (table_theory sorting meaning t) I a
+      and rebinding: ∀f m g. meaning f ⇒ meaning f(Constant m := g)
+      and sides: disjunction_sides t' x (node_at t' b) = Just es
+      and fresh: c ∈ es
+      and restricted: value I x = value I d
+      and admitted: d ∈ es ∨ exchange_admitted t bg as (assertion_marks t as) fixed x d c = True
+    shows ∃J. models (table_theory sorting meaning t) J ∧
+      (∀a. a ∈ as ⇒ holds (table_theory sorting meaning t) J a) ∧
+      (∀y. y ∈ fixed ⇒ value J y = value I y) ∧ breaking_holds t' J (Breaking x r b c)
+proof -
+  consider (kept) d ∈ es
+         | (moved) exchange_admitted t bg as (assertion_marks t as) fixed x d c = True
+    using admitted
+    by blast
+  then show ?thesis
+  proof cases
+    case kept
+    have breaking_holds t' I (Breaking x r b c)
+      using sides kept restricted
+      by (auto simp: breaking_holds.def any_member)
+    then show ?thesis
+      using model asserted
+      by blast
+  next
+    case moved
+    obtain a' b' v where found: exchange t bg a' b' = Just v
+        and image: Vector.get v c = Just d
+        and stays: ∀y. y ∈ x # fixed ⇒ Vector.get v y = Just y
+        and marks: ∀y. y ∈ as ⇒ marked (assertion_marks t as) (Vector.get v y) = True
+      using exchange_admitted_cases[OF moved]
+      by blast
+    let ?J = exchanged v a' b' I
+    have values: value ?J y = value I (image_of v y) for y
+      by (simp add: exchanged.def)
+    have holds (table_theory sorting meaning t) ?J a if listed: a ∈ as for a
+    proof -
+      have marked (assertion_marks t as) (Vector.get v a) = True
+        using marks listed
+        by blast
+      then obtain k where image_a: Vector.get v a = Just k
+          and assertion: k ∈ as
+        using marked_assertion
+        by blast
+      have holds (table_theory sorting meaning t) I k
+        using asserted assertion
+        by blast
+      then show ?thesis
+        using image_a
+        by (simp add: table_theory.def exchanged.def image_of.def)
+    qed
+    moreover have value ?J y = value I y if listed: y ∈ fixed for y
+      using stays listed values
+      by (simp add: image_of.def)
+    moreover have breaking_holds t' ?J (Breaking x r b c)
+    proof -
+      have value ?J x = value I x
+        using stays values
+        by (simp add: image_of.def)
+      moreover have value ?J c = value I d
+        using image values
+        by (simp add: image_of.def)
+      ultimately have value ?J x = value ?J c
+        using restricted
+        by simp
+      then show ?thesis
+        using sides fresh
+        by (auto simp: breaking_holds.def any_member)
+    qed
+    moreover have models (table_theory sorting meaning t) ?J
+      using found model rebinding
+      by (rule exchanged_model)
+    ultimately show ?thesis
+      by blast
+  qed
+qed
+
+/// The checks that a valid first step passes: its term is a node of the
+/// table, its restriction an asserted conjunct equating the term with the
+/// nodes `ds`, and its clause a disjunction equating the term with the
+/// nodes `es` of the table, among them its fresh constant; each `d` of `ds`
+/// is among `es` or has its exchange with that constant admitted; and the
+/// later steps are valid with the term and `es` fixed as well.
+lemma steps_valid_cons:
+  assumes valid: steps_valid t t' bg as m cs fixed (Breaking x r b c # ss) = True
+    shows ∃ds es. x < size t ∧ r ∈ cs ∧ disjunction_sides t x (node_at t r) = Just ds ∧
+      disjunction_sides t' x (node_at t' b) = Just es ∧ c ∈ es ∧ (∀e. e ∈ es ⇒ e < size t) ∧
+      (∀d. d ∈ ds ⇒ d ∈ es ∨ exchange_admitted t bg as m fixed x d c = True) ∧
+      steps_valid t t' bg as m cs (x # es ++ fixed) ss = True
+proof -
+  obtain ds where restriction: disjunction_sides t x (node_at t r) = Just ds
+    using valid
+    by (cases (disjunction_sides t x (node_at t r))) auto
+  obtain es where clause: disjunction_sides t' x (node_at t' b) = Just es
+    using valid restriction
+    by (cases (disjunction_sides t' x (node_at t' b))) auto
+  show ?thesis
+    using valid restriction clause
+    by (auto simp: allb_member true_iff)
+qed
+
+/// **Valid steps are sound.** From a model of an acyclic table in which the
+/// assertions within it hold, the valid breaking steps `ss` give another in
+/// which the assertions hold, the nodes `fixed` keep their values and every
+/// step holds. The proof is induction on the steps. The asserted
+/// restriction of a step gives a node `d` whose value its term has
+/// ([`disjunction_holds`]), and [`breaking_step`] gives a model satisfying
+/// the step that keeps the fixed nodes; the later steps fix the step's term
+/// and the other sides of its clause, so it still holds after them
+/// ([`breaking_kept`]). No step is classical.
+theorem steps_sound:
+  assumes valid:
+        steps_valid t t' bg as (assertion_marks t as) (asserted_conjuncts t as) fixed ss = True
+      and model: models (table_theory sorting meaning t) I
+      and asserted: ∀a. a ∈ as ⇒ holds (table_theory sorting meaning t) I a
+      and rebinding: ∀f m g. meaning f ⇒ meaning f(Constant m := g)
+      and acyclicity: acyclic t
+      and inside: within t as
+    shows ∃J. models (table_theory sorting meaning t) J ∧
+      (∀a. a ∈ as ⇒ holds (table_theory sorting meaning t) J a) ∧
+      (∀y. y ∈ fixed ⇒ value J y = value I y) ∧ ∀s. s ∈ ss ⇒ breaking_holds t' J s
+using valid model asserted
+proof (induct ss arbitrary: fixed I)
+  case (Nil fixed' I')
+  then show ?case
+    by auto
+next
+  case (Cons s ss' fixed' I')
+  obtain x r b c where step: s = Breaking x r b c
+    by (cases s) auto
+  have valid': steps_valid t t' bg as (assertion_marks t as) (asserted_conjuncts t as) fixed'
+      (Breaking x r b c # ss') = True
+    using Cons.prems step
+    by simp
+  obtain ds es where restriction_listed: r ∈ asserted_conjuncts t as
+      and restriction: disjunction_sides t x (node_at t r) = Just ds
+      and clause: disjunction_sides t' x (node_at t' b) = Just es
+      and fresh: c ∈ es
+      and admitted: ∀d. d ∈ ds ⇒
+        d ∈ es ∨ exchange_admitted t bg as (assertion_marks t as) fixed' x d c = True
+      and rest: steps_valid t t' bg as (assertion_marks t as) (asserted_conjuncts t as)
+        (x # es ++ fixed') ss' = True
+    using steps_valid_cons[OF valid']
+    by blast
+  have model': models (table_theory sorting meaning t) I'
+    using Cons.prems
+    by simp
+  have asserted': ∀a. a ∈ as ⇒ holds (table_theory sorting meaning t) I' a
+    using Cons.prems
+    by simp
+  have restriction_holds: holds (table_theory sorting meaning t) I' r
+    using model' asserted' inside restriction_listed
+    by (rule asserted_conjunct_holds)
+  have position: r < size t
+    using acyclicity inside restriction_listed
+    by (rule asserted_conjunct_inside)
+  have ∃d ← ds. value I' x = value I' d
+    using disjunction_holds[OF model' acyclicity position restriction] restriction_holds
+    by blast
+  then obtain d where allowed: d ∈ ds
+      and restricted: value I' x = value I' d
+    by (auto simp: any_member)
+  have d ∈ es ∨ exchange_admitted t bg as (assertion_marks t as) fixed' x d c = True
+    using admitted allowed
+    by blast
+  then obtain J' where model'': models (table_theory sorting meaning t) J'
+      and asserted'': ∀a. a ∈ as ⇒ holds (table_theory sorting meaning t) J' a
+      and kept: ∀y. y ∈ fixed' ⇒ value J' y = value I' y
+      and first: breaking_holds t' J' (Breaking x r b c)
+    using breaking_step[OF model' asserted' rebinding clause fresh restricted]
+    by blast
+  have ∃J. models (table_theory sorting meaning t) J ∧
+      (∀a. a ∈ as ⇒ holds (table_theory sorting meaning t) J a) ∧
+      (∀y. y ∈ x # es ++ fixed' ⇒ value J y = value J' y) ∧
+      ∀s. s ∈ ss' ⇒ breaking_holds t' J s
+    using rest model'' asserted''
+    by (rule Cons.IH)
+  then obtain J where model''': models (table_theory sorting meaning t) J
+      and asserted''': ∀a. a ∈ as ⇒ holds (table_theory sorting meaning t) J a
+      and agree: ∀y. y ∈ x # es ++ fixed' ⇒ value J y = value J' y
+      and later: ∀s. s ∈ ss' ⇒ breaking_holds t' J s
+    by blast
+  have ∀y. y ∈ term (Breaking x r b c) # es ⇒ value J y = value J' y
+    using agree
+    by simp
+  then have breaking_holds t' J (Breaking x r b c) ⇔ breaking_holds t' J' (Breaking x r b c)
+    using clause breaking_kept[of t' (Breaking x r b c) es J J']
+    by simp
+  then have now: breaking_holds t' J s
+    using first step
+    by simp
+  have ∀y. y ∈ fixed' ⇒ value J y = value I' y
+    using agree kept
+    by simp
+  then show ?case
+    using model''' asserted''' now later
+    by auto
+qed
+
+/// The term of a valid step and the other sides of its clause are nodes of
+/// the table.
+lemma steps_valid_sides:
+  assumes valid: steps_valid t t' bg as m cs fixed ss = True
+      and listed: s ∈ ss
+    shows ∃es. disjunction_sides t' (term s) (node_at t' (clause s)) = Just es ∧
+      ∀y. y ∈ term s # es ⇒ y < size t
+using valid listed
+proof (induct ss arbitrary: fixed)
+  case (Nil fixed')
+  then show ?case
+    by simp
+next
+  case (Cons s' ss' fixed')
+  obtain x r b c where step: s' = Breaking x r b c
+    by (cases s') auto
+  have valid': steps_valid t t' bg as m cs fixed' (Breaking x r b c # ss') = True
+    using Cons.prems step
+    by simp
+  obtain es where bound: x < size t
+      and clause: disjunction_sides t' x (node_at t' b) = Just es
+      and sides: ∀e. e ∈ es ⇒ e < size t
+      and rest: steps_valid t t' bg as m cs (x # es ++ fixed') ss' = True
+    using steps_valid_cons[OF valid']
+    by blast
+  consider (head) s = s'
+         | (later) s ∈ ss'
+    using Cons.prems
+    by auto
+  then show ?case
+  proof cases
+    case head
+    then show ?thesis
+      using step clause bound sides
+      by auto
+  next
+    case later
+    show ?thesis
+      using rest later
+      by (rule Cons.IH)
+  qed
+qed
+
+/// Breaking clauses over an extension of the table.
+section Extensions
+
+/// **Symmetry breaking is sound.** Let the valid breaking steps `ss` of
+/// the table `t`, with the assertions `as` within it, have their clauses in
+/// an acyclic extension `t'` of `t` whose new nodes are defined over the
+/// models of `t`, under meanings of the theory operators that leave any
+/// constant free to mean anything. Then every model of `t` in which the
+/// assertions hold irrefutably gives a model of `t'` in which the
+/// assertions and every breaking clause hold. So a refutation of the
+/// assertions together with the clauses over `t'` refutes the assertions
+/// over `t`.
+///
+/// [`steps_sound`] gives a model of `t` that satisfies every step, and
+/// [`Logic.SMT.Terms.Extension.extension_values`] extends it, irrefutably,
+/// to the new nodes, keeping the old values; there a clause holds exactly
+/// when its step does ([`disjunction_holds`], [`breaking_kept`]). The
+/// irrefutability comes from the extension alone. The grade is $I$.
+theorem breaking_sound:
+  assumes valid: breaking_valid t t' as ss = True
+      and rebinding: ∀f m g. meaning f ⇒ meaning f(Constant m := g)
+      and extension: extends t t'
+      and acyclicity: acyclic t'
+      and defined: ∀k ≥ size t. k < size t' ⇒ model_defined sorting meaning t t' k
+      and inside: within t as
+      and clauses: within t' (List.map clause ss)
+      and model: models (table_theory sorting meaning t) I
+      and asserted: ∀a. a ∈ as ⇒ holds (table_theory sorting meaning t) I a
+    shows ¬¬∃N. models (table_theory sorting meaning t') N ∧
+      ∀a. a ∈ as ++ List.map clause ss ⇒ holds (table_theory sorting meaning t') N a
+proof -
+  have ordered: acyclic t
+    using extension acyclicity
+    by (rule acyclic_prefix)
+  have steps: steps_valid t t' (bag t) as (assertion_marks t as) (asserted_conjuncts t as) [] ss =
+      True
+    using valid
+    by (simp add: breaking_valid.def)
+  obtain J where model_J: models (table_theory sorting meaning t) J
+      and asserted_J: ∀a. a ∈ as ⇒ holds (table_theory sorting meaning t) J a
+      and broken: ∀s. s ∈ ss ⇒ breaking_holds t' J s
+    using steps_sound[OF steps model asserted rebinding ordered inside]
+    by blast
+  have extended: ∃N. models (table_theory sorting meaning t') N ∧
+      ∀a. a ∈ as ++ List.map clause ss ⇒ holds (table_theory sorting meaning t') N a
+    if below: extends_below sorting t t' J (size t') v
+    for v
+  proof -
+    let ?N = Denotation v (apply J)
+    have conservative: models (table_theory sorting meaning t') ?N ∧
+        ∀a < size t. holds (table_theory sorting meaning t') ?N a ⇔
+          holds (table_theory sorting meaning t) J a
+      using model_J extension acyclicity below
+      by (rule extends_below_model)
+    have model_N: models (table_theory sorting meaning t') ?N
+      using conservative
+      by simp
+    have old: value ?N y = value J y if position: y < size t for y
+      using below position
+      by (simp add: extends_below.def)
+    have assertion: holds (table_theory sorting meaning t') ?N a if listed: a ∈ as for a
+    proof -
+      have a < size t
+        using inside listed
+        by (simp add: within.def)
+      then show ?thesis
+        using conservative asserted_J listed
+        by blast
+    qed
+    have breaking: holds (table_theory sorting meaning t') ?N (clause s) if listed: s ∈ ss for s
+    proof -
+      obtain es where sides: disjunction_sides t' (term s) (node_at t' (clause s)) = Just es
+          and bounds: ∀y. y ∈ term s # es ⇒ y < size t
+        using steps_valid_sides[OF steps listed]
+        by blast
+      have agree: ∀y. y ∈ term s # es ⇒ value ?N y = value J y
+        using bounds old
+        by blast
+      have breaking_holds t' ?N s
+        using breaking_kept[OF sides agree] broken listed
+        by blast
+      then have ∃e ← es. value ?N (term s) = value ?N e
+        using sides
+        by (simp add: breaking_holds.def)
+      moreover have position: clause s < size t'
+        using clauses listed
+        by (auto simp: within.def list.member_map)
+      ultimately show ?thesis
+        using disjunction_holds[OF model_N acyclicity position sides]
+        by blast
+    qed
+    show ?thesis
+      using model_N assertion breaking
+      by (auto simp: list.member_map)
+  qed
+  have ¬¬∃v. extends_below sorting t t' J (size t') v
+    using model_J extension acyclicity defined
+    by (rule extension_values)
+  then show ?thesis
+    using extended
+    by iprover
+qed

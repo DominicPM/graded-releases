@@ -1,0 +1,137 @@
+/// The callbacks through which the datatype theory solver follows the
+/// E-graph: registering terms, merging classes, expanding a term when a
+/// tester of it holds, and placing the registrations that backtracking has
+/// made pending.
+///
+/// The solver names the lists of a class by the class's slot term for the
+/// datatypes ([`Logic.SMT.EGraph.Query.slot_term`]). A registered
+/// constructor application joins the constructions of its class, a
+/// selector or tester application the selections or tests of its
+/// argument's class, and any other term of a datatype sort the terms of
+/// its class (`Logic.SMT.Datatypes.State`), each after the lemmas that the
+/// insertion owes (`Logic.SMT.Datatypes.Merge`) are sent ([`place`]). A
+/// registered tester also sends the exhaustion of its argument
+/// (`Logic.SMT.Datatypes.Split`), so that the search assigns its
+/// constructor. When two classes merge, the lemmas owed between them are
+/// sent and the absorbed class's lists are appended to the kept class's
+/// ([`merge_classes`]). When the search makes a tester $\mathrm{is}_c\,t$
+/// true and the class of $t$ has no constructor application, $t$ is
+/// expanded into $c$ applied to fresh fields ([`assign_tester`]).
+///
+/// Registrations persist across backtracking but their insertions do not:
+/// backtracking makes them pending, and every callback that receives the
+/// E-graph first places the pending registrations under the current slot
+/// terms ([`settle`]). The E-graph reports merges after its fixpoint, so a
+/// slot term it gives may already name a class whose merges are still to
+/// be reported. Such a slot term is the kept one of each of those merges,
+/// and the lists agree with the classes once they are reported.
+theory Logic.SMT.Datatypes.Propagate where
+
+open import Data.Boolean.Basic
+import Data.Linked.Registry as Registry
+open import Data.List.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.Datatypes.Lemmas
+open import Logic.SMT.Datatypes.Merge
+open import Logic.SMT.Datatypes.Signature
+open import Logic.SMT.Datatypes.Split
+open import Logic.SMT.Datatypes.State
+import Logic.SMT.EGraph.Basic as EGraph
+open import Logic.SMT.EGraph.Query
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Placing registrations.
+section Placing
+
+/// Insert the registration `i` into its list of its owner's class, after
+/// sending the lemmas that the insertion owes.
+def place :
+    datatype_state → signature → EGraph.egraph → workspace → ℕ → datatype_state × workspace where
+  place state s g ws i =
+    (let r = slot_term g Datatypes (Registry.owner_of (lists state) i) in
+     let tasks = insertion_tasks (terms ws) state i r in
+     let (state, ws) = discharge_all state ws s tasks in
+     (insert state i r, ws))
+
+/// Place `remaining` pending registrations from the `j`-th.
+fun place_pending :
+    datatype_state → signature → EGraph.egraph → workspace → ℕ → ℕ →
+      datatype_state × workspace where
+  place_pending state s g ws j Zero = (state, ws) |
+  place_pending state s g ws j (Suc remaining) =
+    (let i = Registry.pending_at (lists state) j in
+     let (state, ws) = place state s g ws i in
+     place_pending state s g ws (Suc j) remaining)
+
+/// Place every pending registration, then forget them.
+def settle :
+    datatype_state → signature → EGraph.egraph → workspace → datatype_state × workspace where
+  settle state s g ws =
+    (let n = Registry.pending_count (lists state) in
+     if n == Zero then (state, ws)
+     else (let (state, ws) = place_pending state s g ws Zero n in (clear_pending state, ws)))
+
+/// Callbacks.
+section Callbacks
+
+/// The argument of a selector or tester application, zero where it has
+/// none.
+fun applied_to : list ℕ → ℕ where
+  applied_to (x # rest) = x |
+  applied_to [] = Zero
+
+/// Register the node `t`: a constructor application joins the
+/// constructions of its class, a selector or tester application the
+/// selections or tests of its argument's class, with the exhaustion of
+/// the argument for a tester, and any other term of a datatype sort the
+/// terms of its class; a selection of a datatype field is such a term too.
+def register_node :
+    datatype_state → signature → EGraph.egraph → ℕ → workspace → datatype_state × workspace where
+  register_node state s g t ws =
+    (let (state, ws) = settle state s g ws in
+     let n = Registry.item_count (lists state) in
+     let x = applied_to (arguments_of (terms ws) t) in
+     let valued = notb (datatype_code (sort_of (terms ws) t) == Zero) in
+     case operator_of (terms ws) t of
+       Constructor c ⇒ place (register state Constructions t t) s g ws n
+     | Selector f ⇒
+         (let (state, ws) = place (register state Selections t x) s g ws n in
+          if valued then place (register state Terms t t) s g ws (Suc n) else (state, ws))
+     | Tester d ⇒
+         (let (state, ws) = place (register state Tests t x) s g ws n in
+          send_exhaustive state ws s x)
+     | o ⇒ (if valued then place (register state Terms t t) s g ws n else (state, ws)))
+
+/// Merge the class with the absorbed slot term `y` into the class with
+/// the kept slot term `x`: send the lemmas owed between their lists, then
+/// append the lists of `y` to those of `x`.
+def merge_classes :
+    datatype_state → signature → EGraph.egraph → ℕ → ℕ → workspace →
+      datatype_state × workspace where
+  merge_classes state s g x y ws =
+    (let (state, ws) = settle state s g ws in
+     let tasks = merge_tasks (terms ws) state x y in
+     let (state, ws) = discharge_all state ws s tasks in
+     (merge state x y, ws))
+
+/// The literal `l` is true: when it asserts a tester $\mathrm{is}_c\,t$
+/// and the class of $t$ has no constructor application, expand $t$ into
+/// $c$ applied to fresh fields.
+def assign_tester :
+    datatype_state → signature → EGraph.egraph → ℕ → workspace → datatype_state × workspace where
+  assign_tester state s g l ws =
+    (let (state, ws) = settle state s g ws in
+     case node_of_literal ws l of
+       Zero ⇒ (state, ws)
+     | Suc r ⇒
+         (let t = applied_to (arguments_of (terms ws) r) in
+          let tester = (case operator_of (terms ws) r of Tester c ⇒ True | o ⇒ False) in
+          let built = construction (lists state) (slot_term g Datatypes t) in
+          if Literal.is_negative l || notb tester || notb (built == Zero) then (state, ws)
+          else (let (state, ws, expanded) = send_expansion state ws s t r in (state, ws))))

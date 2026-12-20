@@ -1,0 +1,188 @@
+/// Theory lemmas during the search: adding a clause at any decision level.
+///
+/// A theory solver adds clauses while the engine is deep in its search: the
+/// clauses it requests, and the explanations of its conflicts. Each is logged
+/// first as an LRAT lemma with the theory's certificate, under the next
+/// identifier, and then placed by what the current assignment makes of it
+/// ([`add_clause`]). Placement keeps the watching invariant of propagation
+/// ([`theory@Logic.Propositional.SAT.CDCL.Propagate.Basic`]): a clause is
+/// watched by two literals that are not false, or by a true literal and the
+/// false literal of highest level when the true one was assigned no later,
+/// or it is a reason or a conflict.
+///
+/// The literals are first summarised ([`summarise`]): how many are not
+/// false, the first two such, and the two false literals of highest level.
+/// With two literals that are not false the clause is stored watching them.
+/// With one, `x`, it is stored watching `x` and the highest false literal, of
+/// level `m`; when `x` is open or was assigned above `m`, the engine first
+/// returns to level `m` and then assigns `x` with the clause as reason. With
+/// none, the two highest levels `m₁ ≥ m₂` decide: if they are equal the
+/// clause is a conflict at level `m₁`, to which the engine returns; otherwise
+/// the engine returns to `m₂`, where the clause is unit, and assigns its
+/// literal of level `m₁`. Each return keeps the literals of at most the
+/// level returned to that chronological backtracking assigned above its
+/// beginning ([`backtrack_keeping`]), so the clause's other false literals
+/// stay false. A unit clause is placed at the root level with its
+/// identifier as the literal's unit clause, and the empty clause, or a unit
+/// clause false at the root level, makes the engine inconsistent, with the
+/// empty clause derived from the unit clauses. A unit clause whose literal
+/// is false at the root level without a unit clause of its complement, the
+/// complement of a theory literal its theory did not explain, refutes
+/// nothing and is only logged ([`place_unit`]). A lemma mentioning a new
+/// variable creates it; the caller first restores any variable that
+/// inprocessing eliminated. The theory supplies clauses with distinct
+/// literals; otherwise a hint citing the clause fails the checker, which
+/// costs completeness but not soundness.
+theory Logic.Propositional.SAT.CDCL.Propagator.Lemma where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+/// What the current assignment makes of a clause.
+section Summaries
+
+/// A clause under the current assignment: its literals that are not false,
+/// counted, with the first two of them; and its false literals, counted, with
+/// the two of highest level and their levels.
+structure summary = Summary
+  /// The number of literals that are not false.
+  free : ℕ,
+  /// The first literal that is not false.
+  first_free : ℕ,
+  /// The second literal that is not false.
+  second_free : ℕ,
+  /// The number of false literals.
+  falses : ℕ,
+  /// A false literal of highest level.
+  first_false : ℕ,
+  /// Its level.
+  first_level : ℕ,
+  /// A false literal of highest level among the others.
+  second_false : ℕ,
+  /// Its level.
+  second_level : ℕ
+
+/// The summary of the empty clause.
+def nothing : summary where
+  nothing = Summary 0 0 0 0 0 0 0 0
+
+/// Count one more literal `l` that is not false.
+fun add_free : summary → ℕ → summary where
+  add_free (Summary n a b k f d g e) l =
+    if n == 0 then Summary 1 l b k f d g e
+    else if n == 1 then Summary 2 a l k f d g e
+    else Summary (Suc n) a b k f d g e
+
+/// Count one more false literal `l`, of level `m`.
+fun add_false : summary → ℕ → ℕ → summary where
+  add_false (Summary n a b k f d g e) l m =
+    if k == 0 then Summary n a b 1 l m g e
+    else if d <? m then Summary n a b (Suc k) l m f d
+    else if k == 1 || e <? m then Summary n a b (Suc k) f d l m
+    else Summary n a b (Suc k) f d g e
+
+/// Summarise the literals of a clause under the literal values and the
+/// levels of the variables.
+fun summarise : list ℕ → Array.array truth → Array.array ℕ → summary → summary where
+  summarise [] values levels sum = sum |
+  summarise (l # rest) values levels sum =
+    if default Unassigned (Array.get values l) == Fails then
+      (let m = default 0 (Array.get levels (variable l)) in
+       summarise rest values levels (add_false sum l m))
+    else summarise rest values levels (add_free sum l)
+
+/// The literals of a clause with `a` and `b` first, to be watched.
+def watching : list ℕ → ℕ → ℕ → list ℕ where
+  watching c a b = a # b # filter (λk. notb (k == a) && notb (k == b)) c
+
+/// The number of variables a clause needs: one more than its largest
+/// variable, and zero for the empty clause.
+fun needed : list ℕ → ℕ where
+  needed [] = 0 |
+  needed (l # rest) = let n = needed rest in if n ≤? variable l then Suc (variable l) else n
+
+/// Placing a logged clause.
+section Placement
+
+/// Place a clause of one literal `x`, logged as clause `i`: at the root level
+/// it becomes the unit clause of `x`. A root-level true `x` needs nothing.
+/// A root-level false `x` whose complement has the reason `0`, and so a
+/// recorded unit clause, makes the engine inconsistent with the empty clause
+/// derived from that unit clause and clause `i`. Any other root-level false
+/// `x`, such as the complement of a theory literal that its theory did not
+/// explain, has no unit clause to cite: the clause stays in the log and
+/// nothing else changes.
+def place_unit : solver τ γ → ℕ → ℕ → solver τ γ where
+  place_unit s i x =
+    let v = variable x in
+    let root = level_of s v == 0 in
+    let truth = value s x in
+    if root && truth == Holds then s
+    else if root && truth == Fails then
+      (if reason_of s v == 0 then
+         (let j = next_id s in
+          let hints = [unit_of s v; i] in
+          let s1 = with_log (Proof.add_derived (log s) j [] hints) s in
+          with_inconsistent True (with_next_id (Suc j) s1))
+       else s)
+    else
+      let s1 = assign (backtrack s 0) x 0 in
+      with_units (Array.set (units s1) v i) s1
+
+/// Place a clause of at least two literals, logged as clause `i`, by its
+/// summary, which counts its literals for its glue. The result is the engine
+/// and the conflicting clause, `0` when there is none.
+def place_long : solver τ γ → ℕ → bool → list ℕ → summary → solver τ γ × ℕ where
+  place_long s i forgettable c sum =
+    let n = free sum + falses sum in
+    if 2 ≤? free sum then
+      (fst (store s i forgettable n (watching c (first_free sum) (second_free sum))), 0)
+    else if free sum == 1 then
+      (let x = first_free sum in
+       let m = first_level sum in
+       let order = watching c x (first_false sum) in
+       if value s x == Holds && level_of s (variable x) ≤? m then
+         (fst (store s i forgettable n order), 0)
+       else
+         let (s1, r) = store (backtrack_keeping s m) i forgettable n order in
+         (assign s1 x r, 0))
+    else
+      let order = watching c (first_false sum) (second_false sum) in
+      let m1 = first_level sum in
+      let m2 = second_level sum in
+      if m1 == m2 then store (backtrack_keeping s m1) i forgettable n order
+      else
+        let (s1, r) = store (backtrack_keeping s m2) i forgettable n order in
+        (assign s1 (first_false sum) r, 0)
+
+/// Add the clause with the given literal codes as a lemma justified by a
+/// certificate, forgettable when the flag says so: log it under the next
+/// identifier and place it under the current assignment. The result is the
+/// engine and the conflicting clause, `0` when there is none; a clause that
+/// refutes the problem leaves the engine inconsistent.
+def add_clause : solver τ γ → list ℕ → γ → bool → solver τ γ × ℕ where
+  add_clause s c certificate forgettable =
+    (let s0 = ensure_variables s (needed c) in
+     let i = next_id s0 in
+     let s1 = with_log (Proof.add_lemma (log s0) i c certificate) s0 in
+     let s2 = with_next_id (Suc i) s1 in
+     let sum = summarise c (values s2) (levels s2) nothing in
+     case c of
+       [] ⇒ (with_inconsistent True s2, 0)
+     | x # rest ⇒
+         (case rest of
+            [] ⇒ (place_unit s2 i x, 0)
+          | y # more ⇒ place_long s2 i forgettable c sum))

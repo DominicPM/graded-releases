@@ -1,0 +1,731 @@
+/// Conflict analysis: the first-UIP clause learned from a conflict.
+///
+/// A conflict at decision level `d` is resolved backwards along the trail
+/// (Marques-Silva and Sakallah, 1999; Zhang et al., 2001). Every variable met
+/// in the conflicting clause or in a reason is marked as *seen*. A literal
+/// of a lower level joins the learned clause; one of level `d` is *pending*,
+/// and the analysis walks back along the trail to the latest pending variable
+/// and continues with its reason. When a single pending variable remains, it
+/// is the *first unique implication point*: its complement, false under the
+/// trail, completes the learned clause, which is the conflicting clause
+/// resolved with the reasons met. Root-level literals are left out; the
+/// proof cites their unit clauses
+/// ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Chain`]).
+///
+/// While it learns, the analysis counts the decision levels of the clause,
+/// its *glue* (Audemard and Simon, 2009), and keeps for each level met the
+/// number of its literals in the clause and the least trail position among
+/// them, which minimisation uses. The per-level entries carry the stamp of
+/// the analysis that wrote them, so they are reset without a pass over the
+/// levels. Every marked variable is recorded once in [`touched`], so
+/// clearing the marks costs time in the number of variables met.
+///
+/// The marks of a variable are a sum of distinct flags ([`seen`],
+/// [`kept`], [`removable`], [`poison`], [`visited`] and [`reason_side`]), so
+/// the analysis, minimisation, the hint chain and bumping share one array of
+/// naturals. Every variable is unmarked when an analysis begins.
+///
+/// Chronological backtracking may leave literals of lower levels above those
+/// of level `d` on the trail, so the walk back resolves only seen literals of
+/// level `d`, and the conflict is analysed at its own level, the highest of
+/// its literals ([`conflict_level`]), once the engine has returned there.
+///
+/// The analysis also finds reasons to strengthen on the fly (Han and
+/// Somenzi, *On-the-fly clause improvement*, 2009). Once a reason is
+/// resolved, the resolvent contains every literal of the reason except its
+/// implied literal and those of the root level, so the resolvent consists
+/// of exactly these literals when it has one literal fewer than the reason
+/// has above the root level, which counting decides. It is then a clause
+/// false at level `d` that subsumes the reason; when it keeps at least two
+/// literals of level `d`, it can replace the reason, and the last such
+/// reason is reported.
+///
+/// A reason assigned by a theory and not yet explained (reason `1`) stops the
+/// analysis, which then reports the variable; the caller explains it and
+/// analyses the conflict again. The loop holds the arrays it writes as
+/// separate arguments and returns them once ([`resolve`]).
+///
+/// The learned clause is arranged for watching and backjumping: its first
+/// literal stays first, one of the others of the highest level comes
+/// second, and the rest follow in order ([`arrange_highest`]), so arranging
+/// reorders the clause ([`arrange_permutation`]), keeping its literals
+/// ([`member_arrange`]), and jumps back to a level at least that of each
+/// literal after the first ([`arrange_jump_above`]).
+theory Logic.Propositional.SAT.CDCL.Analyse.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Product.Basic as Product
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Order.Linear
+
+/// The flags of the analysis marks, marking variables seen, and clearing them.
+section Marks
+
+/// The flag of a variable met by the analysis.
+def seen : ℕ where
+  seen = 1
+
+/// The flag of a variable whose literal is in the learned clause.
+def kept : ℕ where
+  kept = 2
+
+/// The flag of a variable whose literal minimisation has shown to be
+/// implied by the learned clause.
+def removable : ℕ where
+  removable = 4
+
+/// The flag of a variable whose literal minimisation has shown not to be
+/// implied by the learned clause.
+def poison : ℕ where
+  poison = 8
+
+/// The flag of a variable whose reason, or unit clause, the hint chain has
+/// already cited.
+def visited : ℕ where
+  visited = 16
+
+/// The flag of a reason-side variable: one that the analysis did not meet,
+/// whose literal is in the reason of a literal of the learned clause, and
+/// which is bumped with the variables met.
+def reason_side : ℕ where
+  reason_side = 32
+
+/// Whether the marks `m` include the flag `f`.
+def has : ℕ → ℕ → bool where
+  has m f = (m div f mod 2 == 1)
+
+/// The marks `m` with the flag `f` added.
+def flag : ℕ → ℕ → ℕ where
+  flag m f = (if has m f then m else m + f)
+
+/// The marks of a variable.
+def mark_of : Array.array ℕ → ℕ → ℕ where
+  mark_of marks v = Maybe.default 0 (Array.get marks v)
+
+/// Writing the flag `seen` for a variable within the marks makes it seen.
+lemma seen_set_same:
+  assumes room: v < Array.length ms
+    shows has (mark_of (Array.set ms v seen) v) seen = True
+using room
+by (simp add: mark_of.def has.def seen.def)
+
+/// Writing the flag `seen` for a variable leaves the marks of every other
+/// variable as they were.
+lemma seen_set_other:
+  assumes apart: v ≠ w
+    shows mark_of (Array.set ms v seen) w = mark_of ms w
+using apart
+by (simp add: mark_of.def)
+
+/// Writing the flag `seen` for a variable keeps every seen variable seen.
+lemma seen_set_keeps:
+  assumes room: v < Array.length ms
+      and marked: has (mark_of ms w) seen = True
+    shows has (mark_of (Array.set ms v seen) w) seen = True
+proof (cases (w = v))
+  case True
+  show ?thesis
+    using True seen_set_same[OF room]
+    by simp
+next
+  case False
+  have apart: v ≠ w
+    using False
+    by blast
+  show ?thesis
+    using marked seen_set_other[OF apart]
+    by simp
+qed
+
+/// The flags of the analysis other than `seen` are even, so that adding or
+/// removing them leaves whether a variable is seen unchanged.
+lemma even_flags:
+  shows kept mod 2 = 0 ∧ removable mod 2 = 0 ∧ poison mod 2 = 0
+by (simp add: kept.def removable.def poison.def suc_mod)
+
+/// Adding a flag of the analysis to the marks of a seen variable keeps it
+/// seen.
+lemma flag_keeps_seen:
+  assumes marked: has m seen = True
+      and named: f = seen ∨ f = kept ∨ f = removable ∨ f = poison
+    shows has (flag m f) seen = True
+proof (cases (has m f))
+  case True
+  show ?thesis
+    using True marked
+    by (simp add: flag.def)
+next
+  case False
+  have unset: has m f = False
+    using False
+    by simp
+  have even: f mod 2 = 0
+  proof (cases (f = seen))
+    case True
+    have ⊥
+      using True marked unset
+      by simp
+    then show ?thesis
+      by blast
+  next
+    case False
+    show ?thesis
+      using False named even_flags
+      by auto
+  qed
+  have parity: (m + f) mod 2 = m mod 2
+    using even add_mod[of m f 2]
+    by simp
+  show ?thesis
+    using unset parity marked
+    by (simp add: flag.def has.def seen.def)
+qed
+
+/// Removing a flag of the analysis other than `seen` that the marks
+/// include leaves whether a variable is seen unchanged.
+lemma unflag_keeps_seen:
+  assumes flagged: has m f = True
+      and named: f = kept ∨ f = removable ∨ f = poison
+    shows has (m - f) seen = has m seen
+proof -
+  have even: f mod 2 = 0
+    using named even_flags
+    by auto
+  have bounded: f ≤ m
+  proof (cases (f ≤ m))
+    case True
+    show ?thesis
+      using True
+      by simp
+  next
+    case False
+    have smaller: m < f
+      using False
+      by omega
+    have ⊥
+      using flagged smaller
+      by (simp add: has.def)
+    then show ?thesis
+      by blast
+  qed
+  have whole: m - f + f = m
+    using bounded
+    by omega
+  have parity: m mod 2 = (m - f) mod 2
+    using whole even add_mod[of (m - f) f 2]
+    by simp
+  show ?thesis
+    using parity
+    by (simp add: has.def seen.def)
+qed
+
+/// The marks `ms'` have the length of the marks `ms`, and every variable
+/// seen in `ms` is seen in `ms'`.
+def keeps_seen : Array.array ℕ → Array.array ℕ → prop where
+  keeps_seen ms ms' =
+    (Array.length ms' = Array.length ms ∧
+     (∀v. has (mark_of ms v) seen = True ⇒ has (mark_of ms' v) seen = True))
+
+/// Marks keep their own seen variables.
+lemma keeps_seen_reflexive:
+  shows keeps_seen ms ms
+by (simp add: keeps_seen.def)
+
+/// Keeping the seen variables composes.
+lemma keeps_seen_transitive:
+  assumes first: keeps_seen ms ms1
+      and second: keeps_seen ms1 ms2
+    shows keeps_seen ms ms2
+using first second
+by (simp add: keeps_seen.def)
+
+/// Writing marks for a variable that keep it seen when it was keeps the
+/// seen variables.
+lemma keeps_seen_set:
+  assumes marked: has (mark_of ms v) seen = True ⇒ has x seen = True
+    shows keeps_seen ms (Array.set ms v x)
+proof -
+  have each: has (mark_of (Array.set ms v x) w) seen = True
+      if seen_w: has (mark_of ms w) seen = True for w
+  proof (cases (w = v))
+    case True
+    have same: w = v
+      using True
+      by simp
+    show ?thesis
+    proof (cases (v < Array.length ms))
+      case True
+      show ?thesis
+        using True same seen_w marked
+        by (simp add: mark_of.def)
+    next
+      case False
+      have outside: Array.length ms ≤ v
+        using False
+        by omega
+      show ?thesis
+        using Array.set_outside[OF outside] seen_w
+        by simp
+    qed
+  next
+    case False
+    have apart: v ≠ w
+      using False
+      by blast
+    show ?thesis
+      using seen_w apart
+      by (simp add: mark_of.def)
+  qed
+  show ?thesis
+    using each
+    by (simp add: keeps_seen.def)
+qed
+
+/// Adding a flag of the analysis to the marks of a variable keeps the seen
+/// variables.
+lemma keeps_seen_flag:
+  assumes named: f = seen ∨ f = kept ∨ f = removable ∨ f = poison
+    shows keeps_seen ms (Array.set ms v (flag (mark_of ms v) f))
+proof -
+  have marked: has (mark_of ms v) seen = True ⇒ has (flag (mark_of ms v) f) seen = True
+    using flag_keeps_seen named
+    by blast
+  show ?thesis
+    by (rule keeps_seen_set[OF marked])
+qed
+
+/// Removing a flag of the analysis other than `seen` from the marks of a
+/// variable that include it keeps the seen variables.
+lemma keeps_seen_unflag:
+  assumes flagged: has (mark_of ms v) f = True
+      and named: f = kept ∨ f = removable ∨ f = poison
+    shows keeps_seen ms (Array.set ms v (mark_of ms v - f))
+proof -
+  have marked: has (mark_of ms v) seen = True ⇒ has (mark_of ms v - f) seen = True
+    using unflag_keeps_seen[OF flagged named]
+    by simp
+  show ?thesis
+    by (rule keeps_seen_set[OF marked])
+qed
+
+/// Adding the flag `seen` makes a variable seen.
+lemma flag_seen:
+  shows has (flag m seen) seen = True
+proof (cases (has m seen))
+  case True
+  show ?thesis
+    using True
+    by (simp add: flag.def)
+next
+  case False
+  have unset: has m seen = False
+    using False
+    by simp
+  have below: m mod 2 < 2
+    by (rule remainder_less; simp)
+  have apart: m mod 2 ≠ 1
+    using unset
+    by (simp add: has.def seen.def)
+  have even: m mod 2 = 0
+    using below apart
+    by omega
+  have parity: (m + 1) mod 2 = 1
+    using even add_mod[of m 1 2]
+    by simp
+  show ?thesis
+    using unset parity
+    by (simp add: flag.def has.def seen.def)
+qed
+
+/// A variable that marks keeping the seen variables of `ms` do not have
+/// seen is not seen in `ms`.
+lemma keeps_seen_unseen:
+  assumes kept: keeps_seen ms ms'
+      and unseen: has (mark_of ms' v) seen = False
+    shows has (mark_of ms v) seen = False
+proof (cases (has (mark_of ms v) seen))
+  case True
+  have has (mark_of ms' v) seen = True
+    using True kept
+    by (simp add: keeps_seen.def)
+  then show ?thesis
+    using unseen
+    by simp
+next
+  case False
+  show ?thesis
+    using False
+    by simp
+qed
+
+/// Clear the marks of the `k` touched variables from index `i` on.
+fun unmark : ℕ → Vector.vector ℕ → Array.array ℕ → ℕ → Array.array ℕ where
+  unmark Zero touched marks i = marks |
+  unmark (Suc k) touched marks i =
+    (let v = Maybe.default 0 (Vector.get touched i) in
+     unmark k touched (Array.set marks v 0) (Suc i))
+
+/// Clear every mark, and the touched variables.
+def clear_analysis : solver τ γ → solver τ γ where
+  clear_analysis s =
+    (let t = touched s in
+     let s1 = with_marks (unmark (Vector.size t) t (marks s) 0) s in
+     with_touched (Vector.clear (touched s1)) s1)
+
+/// Learning the first-UIP clause of a conflict.
+section First unique implication point
+
+/// The outcome of the analysis of a conflict.
+data status
+  /// The learned clause is complete.
+  = Learned
+  /// The conflict admits no analysis: it has no literal of the conflict
+  /// level, or the fuel ran out.
+  | Unanalysable
+  /// The theory reason of the variable must be explained first.
+  | Explain ℕ
+
+/// The first-UIP loop, with fuel. While `k` is below the size `n` of the
+/// clause at `r`, it meets literal `k` of that clause, counting in `above`
+/// those above the root level; afterwards it walks back from trail position
+/// `i` to the latest seen variable, which is pending, and continues with its
+/// reason, or stops when it is the last pending one. Here `d` is the
+/// conflict level, `stamp` the stamp of this analysis, `pending` the number
+/// of pending variables, `width` the number and `learned` the list, latest
+/// first, of the literals of lower levels, `glue` the number of levels met
+/// and `candidate` the last reason found to strengthen, or `0`. The result
+/// is the written arrays, the learned literals of lower levels, the
+/// complement of the unique implication point, the glue, the candidate and
+/// the [`status`] of the analysis.
+fun resolve : ℕ → ℕ → ℕ → Arena.arena → Array.array ℕ → Array.array ℕ → Array.array ℕ →
+    Array.array ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → list ℕ → ℕ → Array.array ℕ →
+    Vector.vector ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ →
+    Array.array ℕ × Vector.vector ℕ × Array.array ℕ × Array.array ℕ × Array.array ℕ × list ℕ ×
+      ℕ × ℕ × ℕ × status where
+  resolve Zero _ _ _ _ _ _ _ _ _ _ _ _ _ _ glue learned candidate marks touched stamps counts
+      firsts =
+    (marks, touched, stamps, counts, firsts, learned, 0, glue, candidate, Unanalysable) |
+  resolve (Suc fuel) d stamp a levels reasons positions trail r k n above i pending width glue
+      learned candidate marks touched stamps counts firsts =
+    (if k <? n then
+       (let l = Arena.literal a r k in
+        let v = variable l in
+        let lv = Maybe.default 0 (Array.get levels v) in
+        if lv == 0 then
+          resolve fuel d stamp a levels reasons positions trail r (Suc k) n above i pending width
+            glue learned candidate marks touched stamps counts firsts
+        else if has (mark_of marks v) seen then
+          resolve fuel d stamp a levels reasons positions trail r (Suc k) n (Suc above) i pending
+            width glue learned candidate marks touched stamps counts firsts
+        else if lv == d then
+          resolve fuel d stamp a levels reasons positions trail r (Suc k) n (Suc above) i
+            (Suc pending) width glue learned candidate (Array.set marks v seen)
+            (Vector.push touched v) stamps counts firsts
+        else
+          (let p = Maybe.default 0 (Array.get positions v) in
+           let met = (Maybe.default 0 (Array.get stamps lv) == stamp) in
+           let c = Maybe.default 0 (Array.get counts lv) in
+           let f = Maybe.default 0 (Array.get firsts lv) in
+           if met then
+             resolve fuel d stamp a levels reasons positions trail r (Suc k) n (Suc above) i
+               pending (Suc width) glue (l # learned) candidate (Array.set marks v seen)
+               (Vector.push touched v) stamps (Array.set counts lv (Suc c))
+               (Array.set firsts lv (minimum f p))
+           else
+             resolve fuel d stamp a levels reasons positions trail r (Suc k) n (Suc above) i
+               pending (Suc width) (Suc glue) (l # learned) candidate (Array.set marks v seen)
+               (Vector.push touched v) (Array.set stamps lv stamp) (Array.set counts lv 1)
+               (Array.set firsts lv p)))
+     else if i == 0 then
+       (marks, touched, stamps, counts, firsts, learned, 0, glue, candidate, Unanalysable)
+     else
+       (let l = Maybe.default 0 (Array.get trail (i - 1)) in
+        let v = variable l in
+        let current = has (mark_of marks v) seen && (Maybe.default 0 (Array.get levels v) == d) in
+        if notb current then
+          resolve fuel d stamp a levels reasons positions trail r k n above (i - 1) pending width
+            glue learned candidate marks touched stamps counts firsts
+        else if pending == 0 then
+          (marks, touched, stamps, counts, firsts, learned, 0, glue, candidate, Unanalysable)
+        else if pending == 1 then
+          (marks, touched, stamps, counts, firsts, learned, complement l, glue, candidate, Learned)
+        else
+          (let reason = Maybe.default 0 (Array.get reasons v) in
+           let subsumed = (pending + width + 1 == above) in
+           let found = (if subsumed then r else candidate) in
+           if reason == 0 then
+             (marks, touched, stamps, counts, firsts, learned, 0, glue, found, Unanalysable)
+           else if reason == 1 then
+             (marks, touched, stamps, counts, firsts, learned, 0, glue, found, Explain v)
+           else
+             resolve fuel d stamp a levels reasons positions trail reason 0 (Arena.size a reason) 0
+               (i - 1) (pending - 1) width glue learned found marks touched stamps counts
+               firsts)))
+
+/// The highest level of the `n` literals of the clause at `c` from literal
+/// `k` on, at least `top`.
+fun highest_level : ℕ → Arena.arena → Array.array ℕ → ℕ → ℕ → ℕ → ℕ where
+  highest_level Zero _ _ _ _ top = top |
+  highest_level (Suc n) a levels c k top =
+    (let lv = Maybe.default 0 (Array.get levels (variable (Arena.literal a c k))) in
+     highest_level n a levels c (Suc k) (maximum top lv))
+
+/// The level of a conflict on the clause at `c`: the highest level of its
+/// literals, which are all false. It is the current level unless
+/// chronological backtracking left the conflict below it.
+def conflict_level : solver τ γ → ℕ → ℕ where
+  conflict_level s c = (let a = arena s in highest_level (Arena.size a c) a (levels s) c 0 0)
+
+/// Analyse a conflict on the clause at `c` at the current level. The result
+/// is the engine with the analysis marks, the learned clause with the
+/// complement of the unique implication point first, its glue, the reason
+/// found to strengthen, or `0`, and the status of [`resolve`].
+def analyse : solver τ γ → ℕ → solver τ γ × list ℕ × ℕ × ℕ × status where
+  analyse s c =
+    (let d = level s in
+     let stamp = Suc (conflicts (counts s)) in
+     let a = arena s in
+     let fuel = assigned s + Arena.limit a + 2 in
+     let (m, t, st, cn, f, learned, uip, glue, candidate, need) =
+       resolve fuel d stamp a (levels s) (reasons s) (positions s) (trail s) c 0 (Arena.size a c)
+         0 (assigned s) 0 0 1 [] 0 (marks s) (touched s) (level_stamps s) (level_counts s)
+         (level_firsts s) in
+     (with_analysis m t st cn f s, uip # learned, glue, candidate, need))
+
+/// The analysis loop returns its arrays, the learned literals of lower
+/// levels, the complement of the unique implication point, the glue, the
+/// reason found to strengthen and the status.
+lemma resolve_outcome:
+  obtains ms' ts' sts' cs' fs' ls' u' g' x' need' where
+      resolve e d stamp a lvs rs ps tr r k n above i p w gl l x ms ts sts cs fs =
+        (ms', ts', sts', cs', fs', ls', u', g', x', need')
+by (rule that; simp add: Product.equal_pair_iff)
+
+/// The analysis of a conflict on the clause at `c` returns what its loop
+/// returns, with the complement of the unique implication point first in
+/// the learned clause.
+lemma analyse_result:
+  assumes run: resolve (assigned s + Arena.limit (arena s) + 2) (level s)
+        (Suc (conflicts (counts s))) (arena s) (levels s) (reasons s) (positions s) (trail s) c 0
+        (Arena.size (arena s) c) 0 (assigned s) 0 0 1 [] 0 (marks s) (touched s)
+        (level_stamps s) (level_counts s) (level_firsts s) =
+        (ms, ts, sts, cs, fs, ls, u, g, x, need)
+    shows analyse s c = (with_analysis ms ts sts cs fs s, u # ls, g, x, need)
+by (simp only: analyse.def let_in.def run; simp)
+
+/// Ordering a learned clause for watching and backjumping.
+section Arranging the learned clause
+
+/// The literal of highest level among the literals and its level, starting
+/// from the best so far.
+fun highest : Array.array ℕ → list ℕ → ℕ → ℕ → ℕ × ℕ where
+  highest levels [] best top = (best, top) |
+  highest levels (l # ls) best top =
+    (let lv = Maybe.default 0 (Array.get levels (variable l)) in
+     if top <? lv then highest levels ls l lv else highest levels ls best top)
+
+/// The literals other than `l`, in order.
+fun without : ℕ → list ℕ → list ℕ where
+  without l [] = [] |
+  without l (k # ks) = (if k == l then ks else k # without l ks)
+
+/// Put the literal of highest level second in a learned clause, after its
+/// first literal, and give the level to jump back to: that literal's
+/// level, or `0` for a unit clause.
+def arrange : Array.array ℕ → list ℕ → list ℕ × ℕ where
+  arrange levels clause =
+    (case clause of
+       [] ⇒ ([], 0)
+     | u # rest ⇒
+         (case rest of
+            [] ⇒ ([u], 0)
+          | l # more ⇒
+              (let (best, top) =
+                 highest levels more l (Maybe.default 0 (Array.get levels (variable l))) in
+               (u # best # without best rest, top))))
+
+/// The literal of highest level that the search finds is the best so far,
+/// at the level so far, or one of the literals, at its own level; that
+/// level is at least the level so far and the level of every literal.
+lemma highest_found:
+  assumes found: highest lvs ls best top = (b, t)
+    shows ((b = best ∧ t = top) ∨ (b ∈ ls ∧ t = Maybe.default 0 (Array.get lvs (variable b)))) ∧
+      top ≤ t ∧ (∀m. m ∈ ls ⇒ Maybe.default 0 (Array.get lvs (variable m)) ≤ t)
+using found
+proof (induct ls arbitrary: best top)
+  case (Nil best1 top1)
+  then show ?case
+    by simp
+next
+  case (Cons l rest best1 top1)
+  let ?lv = Maybe.default 0 (Array.get lvs (variable l))
+  show ?case
+  proof (cases (top1 < ?lv))
+    case True
+    have raised: (top1 <? ?lv) = True
+      using True
+      by simp
+    have later: highest lvs rest l ?lv = (b, t)
+      using raised Cons.prems
+      by simp
+    show ?thesis
+      using True Cons.IH[OF later]
+      by auto
+  next
+    case False
+    have kept: (top1 <? ?lv) = False
+      and below: ?lv ≤ top1
+      using False
+      by (simp; omega)
+    have later: highest lvs rest best1 top1 = (b, t)
+      using kept Cons.prems
+      by simp
+    show ?thesis
+      using below Cons.IH[OF later]
+      by auto
+  qed
+qed
+
+/// A member of a list followed by the other literals reorders the list.
+lemma without_permutation:
+  assumes member: l ∈ ks
+    shows permutation ks (l # without l ks)
+using member
+proof (induct ks)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons k rest)
+  show ?case
+  proof (cases (k = l))
+    case True
+    have found: (k == l) = True
+      using True
+      by simp
+    show ?thesis
+      using found True
+      by simp
+  next
+    case False
+    have passed: (k == l) = False
+      using False
+      by simp
+    have inside: l ∈ rest
+      using False Cons.prems
+      by auto
+    have head: permutation (k # rest) (k # l # without l rest)
+      using Cons.IH[OF inside]
+      by auto
+    have swapped: permutation (k # l # without l rest) (l # k # without l rest)
+      by (rule Permutation.swap)
+    show ?thesis
+      using passed Permutation.trans[OF head swapped]
+      by simp
+  qed
+qed
+
+/// Arranging a clause of at least two literals keeps the first, puts second
+/// one of the others of the highest level, the level to jump back to, and
+/// follows it by the remaining ones in order.
+lemma arrange_highest:
+  assumes arranged: arrange lvs (u # l # ls) = (ks, jump)
+  obtains b where ks = u # b # without b (l # ls)
+      and b ∈ l # ls
+      and jump = Maybe.default 0 (Array.get lvs (variable b))
+      and ∀m. m ∈ l # ls ⇒ Maybe.default 0 (Array.get lvs (variable m)) ≤ jump
+proof -
+  obtain b t where found: highest lvs ls l (Maybe.default 0 (Array.get lvs (variable l))) = (b, t)
+    by (cases (highest lvs ls l (Maybe.default 0 (Array.get lvs (variable l)))); auto)
+  have result: ks = u # b # without b (l # ls) ∧ jump = t
+    using arranged found
+    by (simp add: arrange.def)
+  show thesis
+    using that result highest_found[OF found]
+    by auto
+qed
+
+/// Arranging a clause reorders its literals.
+lemma arrange_permutation:
+  assumes arranged: arrange lvs clause = (ks, jump)
+    shows permutation clause ks
+proof (cases clause)
+  case Nil
+  show ?thesis
+    using Nil arranged
+    by (simp add: arrange.def)
+next
+  case (Cons u rest)
+  have whole: clause = u # rest
+    using Cons
+    by simp
+  show ?thesis
+  proof (cases rest)
+    case Nil
+    show ?thesis
+      using whole Nil arranged
+      by (simp add: arrange.def)
+  next
+    case (Cons l ls)
+    have split: arrange lvs (u # l # ls) = (ks, jump)
+      using whole Cons arranged
+      by simp
+    obtain b where named: ks = u # b # without b (l # ls)
+        and member: b ∈ l # ls
+      using arrange_highest[OF split]
+      by blast
+    have longer: clause = u # l # ls
+      using whole Cons
+      by simp
+    show ?thesis
+      using named longer without_permutation[OF member]
+      by auto
+  qed
+qed
+
+/// Arranging a clause keeps its literals.
+lemma member_arrange:
+  assumes arranged: arrange lvs clause = (ks, jump)
+    shows m ∈ ks ⇔ m ∈ clause
+using Permutation.member[of clause ks] arrange_permutation[OF arranged]
+by auto
+
+/// Arranging a clause jumps back to a level at least that of each literal
+/// after the first.
+lemma arrange_jump_above:
+  assumes arranged: arrange lvs (u # ls) = (ks, jump)
+      and member: m ∈ ls
+    shows Maybe.default 0 (Array.get lvs (variable m)) ≤ jump
+proof (cases ls)
+  case Nil
+  show ?thesis
+    using Nil member
+    by simp
+next
+  case (Cons l more)
+  have split: arrange lvs (u # l # more) = (ks, jump)
+    using Cons arranged
+    by simp
+  have highest: ∀m. m ∈ l # more ⇒ Maybe.default 0 (Array.get lvs (variable m)) ≤ jump
+    using arrange_highest[OF split]
+    by blast
+  show ?thesis
+    using highest member Cons
+    by blast
+qed

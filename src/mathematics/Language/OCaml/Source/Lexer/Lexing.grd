@@ -1,0 +1,347 @@
+/// The OCaml 5.5.1 lexer: the tokens and comments of a source file.
+///
+/// [`lex`] reads the bytes of a source file, from the start of the file of
+/// the given name, as `Lexer.token` does: with the `token` rule of
+/// [`theory@Language.OCaml.Source.Lexer.Rules`] between tokens, and the
+/// rules of [`theory@Language.OCaml.Source.Lexer.Strings`] inside string
+/// literals, quoted strings and comments, each step consuming at least one
+/// byte ([`step`]). It gives the tokens with their locations, ending with
+/// the end of input, and the comments with theirs, as `Lexer.comments`
+/// lists them; line ends and comments are no tokens. At the first error the
+/// lexer stops ([`lexing`]): it gives the tokens and comments read before
+/// it, after which a parser reading the tokens meets the error.
+///
+/// The lexer is that of `parsing/lexer.mll` at tag 5.5.1 of the OCaml
+/// sources (SHA-256
+/// `8d7a2180cdabfa3c752329b8ab30ae855478676392fb2dfe671a7d79f548855b`),
+/// as the compiler runs it on a source file: without a preprocessor, so a
+/// backslash before a line end is an illegal character, and with no
+/// keywords added or removed. Warnings do not stop it and are not recorded.
+theory Language.OCaml.Source.Lexer.Lexing where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Arithmetic.Natural.WellFounded
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Data.Sum.Basic
+open import Function.Basic
+open import Language.OCaml.Source.Lexer.Basic
+open import Language.OCaml.Source.Lexer.Rules
+open import Language.OCaml.Source.Lexer.Strings
+open import Language.OCaml.Source.Locations
+import Language.OCaml.Source.Tokens as Token
+open import Order.Linear
+
+/// The state of the lexer.
+section States
+
+/// A comment being read: the location of the opening of the outermost
+/// comment, those of the comments nested in it that are still open,
+/// innermost first, and the text so far, last byte first.
+structure comment_reading = CommentReading
+  /// The location of the opening of the outermost comment.
+  outermost : location,
+  /// The locations of the openings of the nested comments still open,
+  /// innermost first.
+  nested : list location,
+  /// The text of the comment so far, last byte first.
+  text : list ℕ
+
+/// The location of the opening of the innermost open comment, where an
+/// error inside a comment is reported.
+def innermost : comment_reading → location where
+  innermost reading = default (outermost reading) (head (nested reading))
+
+/// A string literal being read: its kind, the location of its opening,
+/// the position where its contents start, and the contents so far, last
+/// byte first.
+structure literal_reading = LiteralReading
+  /// The kind of the literal.
+  form : literal_form,
+  /// The location of the opening `"`, `{id|`, `{%name id|` or
+  /// `{%%name id|`.
+  opening : location,
+  /// The position after the opening.
+  contents_start : position,
+  /// The contents so far, last byte first.
+  contents : list ℕ
+
+/// What the lexer is reading.
+data mode
+  /// The bytes between tokens, with the `token` rule.
+  = Between
+  /// A string literal or quoted string outside comments.
+  | InLiteral literal_reading
+  /// A comment.
+  | InComment comment_reading
+  /// A string literal inside a comment, opened at the given location.
+  | InCommentString comment_reading location
+  /// A quoted string with the given delimiter inside a comment, opened at
+  /// the given location.
+  | InCommentQuoted comment_reading location string
+
+/// The state of the lexer: what it is reading, its position, and the
+/// tokens and comments read so far, last first.
+structure lexer = Lexer
+  /// What the lexer is reading.
+  mode : mode,
+  /// The position before the next byte.
+  current : position,
+  /// The tokens given so far, with their locations, last first.
+  given : list (Token.token × location),
+  /// The comments recorded so far, with their locations, last first.
+  recorded : list (bytes × location)
+
+/// The result of lexing: the tokens read, with their locations, ending
+/// with the end of input unless the lexer stopped at an error; the
+/// comments read, with theirs; and the error, with its location, if one
+/// stopped the lexer.
+structure lexing = Lexing
+  /// The tokens read, in order.
+  tokens : list (Token.token × location),
+  /// The comments read, in order, `Lexer.comments`.
+  comments : list (bytes × location),
+  /// The error that stopped the lexer, and its location.
+  failure : maybe (lexical_error × location)
+
+/// Steps.
+section Steps
+
+/// The token of a closed string literal of the given kind, with its
+/// contents and their location.
+def literal_token : literal_form → bytes → location → Token.token where
+  literal_token form contents place =
+    case form of
+      Plain ⇒ Token.StringLiteral contents place Nothing
+    | Quoted id ⇒ Token.StringLiteral contents place (Just id)
+    | QuotedExpression name name_place id ⇒
+        Token.QuotedStringExpression name name_place contents place (Just id)
+    | QuotedItem name name_place id ⇒ Token.QuotedStringItem name name_place contents place (Just id)
+
+/// The step of the rule that reads a literal of the given kind outside
+/// comments: `string` for a plain string literal, `quoted_string` with the
+/// delimiter otherwise.
+def read_literal : literal_form → ℕ → list ℕ → string_step where
+  read_literal form c rest =
+    case form of
+      Plain ⇒ read_string False c rest
+    | Quoted id ⇒ read_quoted id c rest
+    | QuotedExpression name name_place id ⇒ read_quoted id c rest
+    | QuotedItem name name_place id ⇒ read_quoted id c rest
+
+/// The lexer `state` moved to the position `p`, with the token `token` at
+/// the location `place` added.
+def give : lexer → position → Token.token → location → lexer where
+  give state p token place = with_given ((token, place) # given state) (with_current p state)
+
+/// The step of the lexer state `state` between tokens, at the bytes
+/// `c # rest` from the position `p`: an error, or the number of bytes the
+/// step consumes after `c` and the next state.
+def step_between : lexer → position → ℕ → list ℕ → lexical_error × location + ℕ × lexer where
+  step_between state p c rest =
+    case read_token p c rest of
+      Give n token ⇒ Inr (n - 1, give state (forward p n) token (span p (forward p n)))
+    | GiveLine n chars token ⇒
+        let q = next_line p n chars in
+        Inr (n - 1, give state q token (span p q))
+    | Skip n ⇒ Inr (n - 1, with_current (forward p n) state)
+    | EndLine n ⇒ Inr (n - 1, with_current (next_line p n 0) state)
+    | Refuse n problem ⇒ Inl (problem, span p (forward p n))
+    | Misdirect n text ⇒
+        Inl (InvalidDirective (of_list (35 # text)), span (forward p 1) (forward p (Suc n)))
+    | StartLiteral n form ⇒
+        let q = forward p n in
+        Inr (n - 1, Lexer (InLiteral (LiteralReading form (span p q) q [])) q (given state) (recorded state))
+    | StartComment n text ⇒
+        let q = forward p n in
+        Inr (n - 1, Lexer (InComment (CommentReading (span p q) [] (reverse text))) q (given state)
+                      (recorded state))
+    | Record n text ⇒
+        let q = forward p n in
+        Inr (n - 1, with_recorded ((of_list text, span p q) # recorded state) (with_current q state))
+    | Direct n line file ⇒
+        let finish = offset p + n in
+        Inr (n - 1, with_current (Position file line finish finish) state)
+
+/// The step of the lexer state `state` inside the literal `literal` outside
+/// comments, at the bytes `c # rest` from the position `p`.
+def step_literal : lexer → literal_reading → position → ℕ → list ℕ →
+    lexical_error × location + ℕ × lexer where
+  step_literal state literal p c rest =
+    let reading = λbytes. InLiteral (with_contents (reverse_onto bytes (contents literal)) literal) in
+    case read_literal (form literal) c rest of
+      Store n bytes ⇒ Inr (n - 1, with_mode (reading bytes) (with_current (forward p n) state))
+    | StoreLine n chars bytes ⇒
+        Inr (n - 1, with_mode (reading bytes) (with_current (next_line p n chars) state))
+    | Close n ⇒
+        let q = forward p n in
+        let text = of_list (reverse (contents literal)) in
+        let token = literal_token (form literal) text (span (contents_start literal) p) in
+        Inr (n - 1, with_mode Between (give state q token (span (start (opening literal)) q)))
+    | Reject n problem ⇒ Inl (problem, span p (forward p n))
+
+/// The comment `reading` with bytes added to its text.
+def keep : comment_reading → list ℕ → comment_reading where
+  keep reading bytes = with_text (reverse_onto bytes (text reading)) reading
+
+/// The step of the lexer state `state` inside the comment `reading`, at the
+/// bytes `c # rest` from the position `p`. Closing the outermost comment
+/// records it, with the location from its opening to its close.
+def step_comment : lexer → comment_reading → position → ℕ → list ℕ →
+    lexical_error × location + ℕ × lexer where
+  step_comment state reading p c rest =
+    let moved = λn. with_current (forward p n) state in
+    case read_comment c rest of
+      Nest ⇒
+        let opened = with_nested (span p (forward p 2) # nested reading) (keep reading [40; 42]) in
+        Inr (1, with_mode (InComment opened) (moved 2))
+    | Unnest ⇒
+        (case nested reading of
+           [] ⇒
+             let place = span (start (outermost reading)) (forward p 2) in
+             let closed = (of_list (reverse (text reading)), place) # recorded state in
+             Inr (1, with_mode Between (with_recorded closed (moved 2)))
+         | inner # outer ⇒
+             Inr (1, with_mode (InComment (with_nested outer (keep reading [42; 41]))) (moved 2)))
+    | Keep n bytes ⇒ Inr (n - 1, with_mode (InComment (keep reading bytes)) (moved n))
+    | KeepLine n chars bytes ⇒
+        Inr (n - 1, with_mode (InComment (keep reading bytes)) (with_current (next_line p n chars) state))
+    | OpenString ⇒
+        Inr (0, with_mode (InCommentString (keep reading [34]) (span p (forward p 1))) (moved 1))
+    | OpenQuoted n delimiter ⇒
+        let opened = keep reading (take n (c # rest)) in
+        Inr (n - 1, with_mode (InCommentQuoted opened (span p (forward p n)) delimiter) (moved n))
+
+/// The step of the lexer state `state` inside a string literal, or a quoted
+/// string with the delimiter `delimiter` when `quoted` holds, inside the
+/// comment `reading`, at the bytes `c # rest` from the position `p`.
+///
+/// The literal's bytes are added to the comment's text, escapes as written;
+/// a quoted string's closing is added with the delimiter's normal form.
+def step_comment_literal : lexer → comment_reading → location → maybe string → position → ℕ →
+    list ℕ → lexical_error × location + ℕ × lexer where
+  step_comment_literal state reading opening delimiter p c rest =
+    let inside = λkept.
+      case delimiter of
+        Nothing ⇒ InCommentString kept opening
+      | Just id ⇒ InCommentQuoted kept opening id in
+    let result =
+      case delimiter of
+        Nothing ⇒ read_string True c rest
+      | Just id ⇒ read_quoted id c rest in
+    case result of
+      Store n bytes ⇒ Inr (n - 1, with_mode (inside (keep reading bytes)) (with_current (forward p n) state))
+    | StoreLine n chars bytes ⇒
+        Inr (n - 1, with_mode (inside (keep reading bytes)) (with_current (next_line p n chars) state))
+    | Close n ⇒
+        let closing = case delimiter of Nothing ⇒ [34] | Just id ⇒ 124 # encode id ++ [125] in
+        Inr (n - 1, with_mode (InComment (keep reading closing)) (with_current (forward p n) state))
+    | Reject n problem ⇒ Inl (problem, span p (forward p n))
+
+/// The step of the lexer state `state` at the bytes `c # rest`: an error,
+/// or the number of bytes the step consumes after `c` and the next state.
+def step : lexer → ℕ → list ℕ → lexical_error × location + ℕ × lexer where
+  step state c rest =
+    let p = current state in
+    case mode state of
+      Between ⇒ step_between state p c rest
+    | InLiteral literal ⇒ step_literal state literal p c rest
+    | InComment reading ⇒ step_comment state reading p c rest
+    | InCommentString reading opening ⇒ step_comment_literal state reading opening Nothing p c rest
+    | InCommentQuoted reading opening id ⇒ step_comment_literal state reading opening (Just id) p c rest
+
+/// Lexing.
+section Lexing
+
+/// The result of the lexer state `state` at the end of the input: the end
+/// of input between tokens, and an error inside a literal or a comment.
+def finish : lexer → lexing where
+  finish state =
+    let p = current state in
+    let read = λfailure. Lexing (reverse (given state)) (reverse (recorded state)) failure in
+    case mode state of
+      Between ⇒ Lexing (reverse ((Token.EndOfInput, span p p) # given state)) (reverse (recorded state)) Nothing
+    | InLiteral literal ⇒ read (Just (UnterminatedString, opening literal))
+    | InComment reading ⇒ read (Just (UnterminatedComment (outermost reading), innermost reading))
+    | InCommentString reading opening ⇒
+        read (Just (UnterminatedStringInComment (outermost reading) opening, innermost reading))
+    | InCommentQuoted reading opening id ⇒
+        read (Just (UnterminatedStringInComment (outermost reading) opening, innermost reading))
+
+/// Run the lexer from the state `state` on the bytes `codes`, to their end
+/// or to the first error.
+fun run : lexer → list ℕ → lexing where
+  run state [] = finish state |
+  run state (c # rest) =
+    case step state c rest of
+      Inl failure ⇒ Lexing (reverse (given state)) (reverse (recorded state)) (Just failure)
+    | Inr (n, next) ⇒ run next (drop n rest)
+termination relation (measure (λ(state, codes). length codes))
+  by (auto intro: measure_well_founded simp add: sub_le)
+
+/// The tokens and comments of the source file of the given name with the
+/// given bytes, or those before the first error and the error.
+def lex : bytes → list ℕ → lexing where
+  lex name codes = run (Lexer Between (initial_position name) [] []) codes
+
+/// Examples.
+section Examples
+
+/// The tokens of a phrase without their locations: a parenthesised
+/// operator, a float literal and a comment, which gives no token.
+example phrase_tokens:
+  shows List.map fst (tokens (lex (of_string "a.ml") (encode "let (+.) x = x *. 2.5e1 (* twice *)"))) =
+          [Token.Let; Token.LeftParenthesis; Token.PlusDot; Token.RightParenthesis;
+           Token.LowercaseIdentifier "x"; Token.Equal; Token.LowercaseIdentifier "x";
+           Token.InfixOperator3 "*."; Token.FloatLiteral "2.5e1" Nothing; Token.EndOfInput]
+by compute
+
+/// Locations count lines from one and columns from the start of the line.
+example token_locations:
+  shows tokens (lex (of_string "a.ml") (encode "x\n  y")) =
+          [(Token.LowercaseIdentifier "x",
+            span (Position (of_string "a.ml") 1 0 0) (Position (of_string "a.ml") 1 0 1));
+           (Token.LowercaseIdentifier "y",
+            span (Position (of_string "a.ml") 2 2 4) (Position (of_string "a.ml") 2 2 5));
+           (Token.EndOfInput,
+            span (Position (of_string "a.ml") 2 2 5) (Position (of_string "a.ml") 2 2 5))]
+by compute
+
+/// Comments nest and are recorded with their text, a documentation comment's
+/// text starting with `*`; a string inside a comment hides its `*)`.
+example comment_texts:
+  shows List.map fst (comments (lex (of_string "a.ml") (encode "(* a (* b *) \"*)\" *) (** doc *)"))) =
+          [of_string " a (* b *) \"*)\" "; of_string "* doc "]
+by compute
+
+/// A string literal gives its contents, with escapes read, and their
+/// location.
+example string_literal:
+  shows List.map fst (tokens (lex (of_string "a.ml") (encode "\"a\\tb\""))) =
+          [Token.StringLiteral (of_list [97; 9; 98])
+             (span (Position (of_string "a.ml") 1 0 1) (Position (of_string "a.ml") 1 0 5)) Nothing;
+           Token.EndOfInput]
+by compute
+
+/// A line directive renumbers the next line and renames the file.
+example line_directive:
+  shows List.map snd (tokens (lex (of_string "a.ml") (encode "# 10 \"b.ml\"\nx"))) =
+          [span (Position (of_string "b.ml") 10 12 12) (Position (of_string "b.ml") 10 12 13);
+           span (Position (of_string "b.ml") 10 12 13) (Position (of_string "b.ml") 10 12 13)]
+by compute
+
+/// The lexer stops at an unterminated string, after the tokens before it.
+example unterminated_string:
+  shows lex (of_string "a.ml") (encode "x \"ab") =
+          Lexing [(Token.LowercaseIdentifier "x",
+                   span (Position (of_string "a.ml") 1 0 0) (Position (of_string "a.ml") 1 0 1))]
+                 []
+                 (Just (UnterminatedString,
+                        span (Position (of_string "a.ml") 1 0 2) (Position (of_string "a.ml") 1 0 3)))
+by compute

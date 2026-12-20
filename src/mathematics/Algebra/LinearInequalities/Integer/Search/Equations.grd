@@ -1,0 +1,672 @@
+/// Choosing an integer equation for modular substitution.
+///
+/// Ignore empty forms and rows that already have a unit coefficient.
+/// First look for neighbouring bounds with a pivot of size two, the
+/// smallest remaining possibility. Otherwise sort by the signed key
+/// to bring opposite sides together even when the input separates
+/// them. Choose a least positive coefficient among these equations.
+theory Algebra.LinearInequalities.Integer.Search.Equations where
+
+open import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Integer.Certificate as Integer
+open import Algebra.LinearInequalities.Integer.Normalization
+open import Algebra.LinearInequalities.Integer.Search.Dominance
+open import Algebra.LinearInequalities.Integer.Search.Elimination
+open import Algebra.LinearInequalities.Integer.Search.Modular
+open import Algebra.LinearInequalities.Integer.Search.Result
+open import Algebra.LinearInequalities.Integer.Search.Substitution
+open import Algebra.LinearInequalities.Integer.Trace
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Discrete
+import Arithmetic.Integer.Equality
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.List.Equality
+open import Data.List.Extremum
+open import Data.List.Find
+open import Data.List.Index
+open import Data.List.Sort.Basic
+open import Data.List.Sort.By
+open import Data.List.Sort.Strict
+import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Product.Basic
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Linear
+
+/// Reserve the successor of the largest identifier, or zero if
+/// there are none. Include variables used in the constraints even
+/// when the supplied elimination order omits them.
+def fresh : list ℕ → list (constraint ℕ ℤ) → ℕ where
+  fresh variables rows =
+    let used = variables ++ [i | r ← rows, (i, a) ← form r] in
+    case select_greatest identity used of
+      Maybe.Nothing ⇒ 0
+    | Maybe.Just largest ⇒ Suc largest
+
+/// The auxiliary variable is larger than every supplied or used
+/// variable, including any introduced by earlier substitutions.
+theorem fresh_greater:
+  assumes used: i ∈ variables ∨ ∃r. r ∈ rows ∧ i ∈ map fst (form r)
+    shows i < fresh variables rows
+proof -
+  let ?all = variables ++ [j | r ← rows, (j, a) ← form r]
+  have listed: i ∈ ?all
+    using used
+    by (auto simp: list.member_map member_bind)
+  show ?thesis
+  proof (cases select_greatest identity ?all)
+    case Nothing
+    then show ?thesis
+      using listed
+      by auto
+  next
+    case (Just largest)
+    have i ≤ largest
+      using select_greatest_ge[OF Just] listed
+      by auto
+    then show ?thesis
+      by (simp add: fresh.def Just less_iff_suc_le)
+  qed
+qed
+
+/// The chosen equation retains both absolute references and the
+/// positive coefficient used to construct the modulus.
+structure pivot κ = Pivot
+  /// The bound with the positive coefficient.
+  upper_row : indexed_row κ,
+  /// Its opposite bound.
+  lower_row : indexed_row κ,
+  /// Variable to eliminate after reducing the coefficients.
+  pivot_variable : κ,
+  /// The selected coefficient, greater than one.
+  pivot_size : ℤ
+
+/// Orient the form and bound by the leading non-zero coefficient.
+def signed_key : indexed_row κ → sparse_form κ ℤ × ℤ where
+  signed_key r =
+    let p = form (row_fact r) in
+    let b = bound (row_fact r) in
+    case direction r of
+      [] ⇒ (p, b)
+    | (i, a) # rest ⇒ if a <? 0 then (scale_form (-1) p, -b) else (p, b)
+
+/// Order the keys lexicographically, breaking ties on the form by
+/// comparing the oriented bounds.
+def key_order : (eq κ, decidable_order κ) ⇒
+    sparse_form κ ℤ × ℤ → sparse_form κ ℤ × ℤ → bool where
+  key_order u v =
+    if fst u == fst v then snd u ≤? snd v else precedes (fst u) (fst v)
+
+/// A constant has no pivot. A row with a unit coefficient already
+/// admits direct substitution and needs no modular reduction.
+def eligible : indexed_row κ → bool where
+  eligible r =
+    (case form (row_fact r) of
+       [] ⇒ False
+     | p ⇒ notb (anyb (λ(i, a). a == 1 || a == -1) p))
+
+/// Filter after numbering, so each reference still addresses the
+/// original table even when intervening rows are discarded.
+def eligible_rows : list (constraint κ ℤ) → list (indexed_row κ) where
+  eligible_rows rows = filter eligible (indexed_rows_from 0 rows)
+
+/// Three rows are needed before sorting can change which pairs
+/// are neighbours. Inspect only the first three list constructors.
+def several : list α → bool where
+  several rows = (case rows of _ # _ # _ # rest ⇒ True | _ ⇒ False)
+
+/// Group opposite bounds by their signed keys. Two surviving rows
+/// are already adjacent, so there is no need to sort them.
+def group_by_key : (eq κ, decidable_order κ) ⇒ list (indexed_row κ) → list (indexed_row κ) where
+  group_by_key rows =
+    if several rows then
+      let keyed = [(signed_key r, r) | r ← rows] in
+      map snd (sort_by (λa b. key_order (fst a) (fst b)) keyed)
+    else rows
+
+/// Grouping never changes a row or its reference.
+lemma group_member:
+  fixes κ : {eq, decidable_order}
+    and rows : list (indexed_row κ)
+  shows r ∈ group_by_key rows ⇔ r ∈ rows
+by (auto simp: group_by_key.def list.member_map sort_by_member)
+
+/// Group the eligible rows of the source table.
+def ordered_rows : (eq κ, decidable_order κ) ⇒
+    list (constraint κ ℤ) → list (indexed_row κ) where
+  ordered_rows rows = group_by_key (eligible_rows rows)
+
+/// Opposite non-strict bounds describe the same equation.
+def opposite_bounds : eq κ ⇒ constraint κ ℤ → constraint κ ℤ → bool where
+  opposite_bounds upper lower =
+    notb (strict upper) && notb (strict lower) &&
+      bound lower == -bound upper && form lower == scale_form (-1) (form upper)
+
+/// List the positive coefficients in the first orientation of
+/// an equation. The caller has already removed unit coefficients.
+def candidates : eq κ ⇒ indexed_row κ → indexed_row κ → list (pivot κ) where
+  candidates upper lower =
+    if opposite_bounds (row_fact upper) (row_fact lower)
+    then [Pivot upper lower j a | (j, a) ← form (row_fact upper), 1 <? a]
+    else []
+
+/// Try both orientations of each adjacent pair. Each coefficient
+/// is considered at most once for each of the row's two neighbours.
+def neighbours : eq κ ⇒ list (indexed_row κ) → list (pivot κ) where
+  neighbours rows = bind (zip rows (tail rows)) (λ(r, s). candidates r s ++ candidates s r)
+
+/// The complete scan of the eligible rows grouped by signed key.
+def proposals : (eq κ, decidable_order κ) ⇒ list (constraint κ ℤ) → list (pivot κ) where
+  proposals rows = neighbours (ordered_rows rows)
+
+/// Search the unsorted rows first for a pivot that no admissible
+/// choice can improve. With two rows there is only one pair to try.
+def adjacent : eq κ ⇒ list (indexed_row κ) → Maybe.maybe (pivot κ) where
+  adjacent rows =
+    if several rows then find (λq. pivot_size q == 2) (neighbours rows)
+    else Maybe.Nothing
+
+/// An adjacent pivot of size two avoids sorting. Otherwise perform
+/// the complete scan and choose a least positive pivot.
+def select : (eq κ, decidable_order κ) ⇒ list (constraint κ ℤ) → Maybe.maybe (pivot κ) where
+  select rows =
+    let active = eligible_rows rows in
+    case adjacent active of
+      Maybe.Just q ⇒ Maybe.Just q
+    | Maybe.Nothing ⇒ select_least pivot_size (neighbours (group_by_key active))
+
+/// Sorting an indexed table preserves the correspondence between
+/// each row and its absolute source position.
+lemma ordered_lookup:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes listed: r ∈ ordered_rows rows
+    shows nth rows (row_index r) = Maybe.Just (row_fact r)
+proof -
+  have indexed: r ∈ indexed_rows_from 0 rows
+    using listed
+    by (auto simp: ordered_rows.def group_member eligible_rows.def)
+  show ?thesis
+    by (rule indexed_lookup[OF indexed])
+qed
+
+/// Each candidate carries an actual positive term and two non-strict
+/// constraints with opposite forms and bounds.
+lemma candidate_rows:
+    fixes κ : {eq}
+      and r s : indexed_row κ
+  assumes listed: q ∈ candidates r s
+    shows upper_row q = r ∧ lower_row q = s ∧
+      strict (row_fact r) = False ∧ strict (row_fact s) = False ∧
+      form (row_fact s) = scale_form (-1) (form (row_fact r)) ∧
+      bound (row_fact s) = -bound (row_fact r) ∧
+      (pivot_variable q, pivot_size q) ∈ form (row_fact r) ∧ 1 < pivot_size q
+using listed
+by (auto simp: candidates.def opposite_bounds.def list.member_map member_bind)
+
+/// Either orientation returned by the scan uses two original rows.
+lemma neighbour_rows:
+    fixes κ : {eq}
+      and rows : list (indexed_row κ)
+  assumes proposal: q ∈ neighbours rows
+    shows upper_row q ∈ rows ∧ lower_row q ∈ rows ∧
+      q ∈ candidates (upper_row q) (lower_row q)
+proof -
+  obtain r s where paired: (r, s) ∈ zip rows (tail rows)
+               and either: q ∈ candidates r s ∨ q ∈ candidates s r
+    using proposal
+    by (auto simp: neighbours.def member_bind)
+  have first: r ∈ rows
+    and second: s ∈ rows
+    using member_zip[OF paired]
+    by (cases rows) auto
+  have ?thesis if low: a ∈ rows
+              and high: b ∈ rows
+              and admissible: q ∈ candidates a b for a b
+    using candidate_rows[OF admissible] low high admissible
+    by auto
+  then show ?thesis
+    using either first second
+    by auto
+qed
+
+/// Sorting before the scan preserves both original references.
+lemma proposal_rows:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes proposal: q ∈ proposals rows
+    shows upper_row q ∈ ordered_rows rows ∧ lower_row q ∈ ordered_rows rows ∧
+      q ∈ candidates (upper_row q) (lower_row q)
+using proposal
+by (simp only: proposals.def; rule neighbour_rows)
+
+/// An early choice occurs in the unsorted scan and has size two.
+lemma adjacent_result:
+    fixes κ : {eq}
+      and rows : list (indexed_row κ)
+  assumes early: adjacent rows = Maybe.Just q
+    shows q ∈ neighbours rows ∧ pivot_size q = 2
+proof -
+  have found: find (λp. pivot_size p == 2) (neighbours rows) = Maybe.Just q
+    using early
+    by (auto simp: adjacent.def)
+  show ?thesis
+    using find_just[OF found]
+    by auto
+qed
+
+/// Selection either takes an adjacent pair or uses the complete scan.
+lemma select_cases:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes chosen: select rows = Maybe.Just q
+    shows adjacent (eligible_rows rows) = Maybe.Just q ∨
+      select_least pivot_size (proposals rows) = Maybe.Just q
+using chosen
+by (cases adjacent (eligible_rows rows)) (auto simp: select.def proposals.def ordered_rows.def)
+
+/// In either case the selected pivot uses the original rows.
+lemma selected_rows:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes chosen: select rows = Maybe.Just q
+    shows upper_row q ∈ ordered_rows rows ∧ lower_row q ∈ ordered_rows rows ∧
+      q ∈ candidates (upper_row q) (lower_row q)
+proof -
+  have ?thesis if adjacent: adjacent (eligible_rows rows) = Maybe.Just q
+  proof -
+    have listed: q ∈ neighbours (eligible_rows rows)
+      using adjacent_result[OF adjacent]
+      by auto
+    show ?thesis
+      using neighbour_rows[OF listed]
+      by (simp add: ordered_rows.def group_member)
+  qed
+  moreover have ?thesis if full: select_least pivot_size (proposals rows) = Maybe.Just q
+    by (rule proposal_rows[OF select_least_member[OF full]])
+  ultimately show ?thesis
+    using select_cases[OF chosen]
+    by auto
+qed
+
+/// An adjacent choice cannot lose a smaller admissible pivot in the
+/// complete scan, since every candidate has an integer size above one.
+lemma select_minimal:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes chosen: select rows = Maybe.Just q
+    shows ∀r ← proposals rows. pivot_size q ≤ pivot_size r
+proof -
+  have ?thesis if adjacent: adjacent (eligible_rows rows) = Maybe.Just q
+  proof -
+    have minimum: pivot_size q = 2
+      using adjacent_result[OF adjacent]
+      by auto
+    have pivot_size q ≤ pivot_size r if listed: r ∈ proposals rows for r
+    proof -
+      have candidate: r ∈ candidates (upper_row r) (lower_row r)
+        using proposal_rows[OF listed]
+        by auto
+      have 1 < pivot_size r
+        using candidate_rows[OF candidate]
+        by auto
+      then show ?thesis
+        using minimum
+        by arith
+    qed
+    then show ?thesis
+      by (auto simp: list.every_member)
+  qed
+  moreover have ?thesis if full: select_least pivot_size (proposals rows) = Maybe.Just q
+    by (simp only: list.every_member; rule select_least_le[OF full])
+  ultimately show ?thesis
+    using select_cases[OF chosen]
+    by auto
+qed
+
+/// Write the chosen equation as $p(x) + c = 0$, taking the form
+/// from the side with a positive pivot.
+def pivot_form : pivot κ → sparse_form κ ℤ where
+  pivot_form q = form (row_fact (upper_row q))
+
+/// The constant term is the negative of the chosen upper bound.
+def pivot_constant : pivot κ → ℤ where
+  pivot_constant q = -bound (row_fact (upper_row q))
+
+/// The two selected references resolve to the equation $p(x)+c=0$
+/// in the original table. The modulus can therefore be chosen as
+/// the successor of a positive coefficient in $p$.
+theorem select_equation:
+    fixes κ : {eq, decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes chosen: select rows = Maybe.Just q
+    shows nth rows (row_index (upper_row q)) =
+        Maybe.Just (Constraint (pivot_form q) False (-pivot_constant q)) ∧
+      nth rows (row_index (lower_row q)) =
+        Maybe.Just (Constraint (scale_form (-1) (pivot_form q)) False (pivot_constant q)) ∧
+      (pivot_variable q, pivot_size q) ∈ pivot_form q ∧ 1 < pivot_size q
+proof -
+  have upper: upper_row q ∈ ordered_rows rows
+    and lower: lower_row q ∈ ordered_rows rows
+    and candidate: q ∈ candidates (upper_row q) (lower_row q)
+    using selected_rows[OF chosen]
+    by auto
+  let ?r = row_fact (upper_row q)
+  let ?s = row_fact (lower_row q)
+  have first: nth rows (row_index (upper_row q)) = Maybe.Just ?r
+    by (rule ordered_lookup[OF upper])
+  have second: nth rows (row_index (lower_row q)) = Maybe.Just ?s
+    by (rule ordered_lookup[OF lower])
+  obtain p b where r: ?r = Constraint p False b
+    using candidate_rows[OF candidate]
+    by (cases ?r) auto
+  have s: ?s = Constraint (scale_form (-1) p) False (-b)
+    using candidate_rows[OF candidate] r
+    by (cases ?s) auto
+  have term: (pivot_variable q, pivot_size q) ∈ p
+    and positive: 1 < pivot_size q
+    using candidate_rows[OF candidate] r
+    by auto
+  show ?thesis
+    by (simp add: first second term positive r s pivot_form.def pivot_constant.def)
+qed
+
+/// Move the preferred variables to the front, retaining the supplied
+/// order within each part.
+def prioritise : (α → bool) → list α → list α where
+  prioritise P xs =
+    let (first, rest) = partition P xs in
+    first ++ rest
+
+/// Reordering neither admits new variables nor drops old ones.
+lemma prioritise_member [simp]:
+  shows x ∈ prioritise P xs ⇔ x ∈ xs
+by (cases P x) (auto simp: prioritise.def partition.def)
+
+/// When a binary bound has a unit coefficient and the opposite bound
+/// holds, one variable can be expressed in terms of the other.
+def binary_unit_bound : eq κ ⇒ constraint κ ℤ → bool where
+  binary_unit_bound r =
+    (case form r of
+       [(i, a); (j, b)] ⇒ notb (strict r) && notb (i == j) &&
+         notb (a == 0) && notb (b == 0) && (a == 1 || a == -1 || b == 1 || b == -1)
+     | _ ⇒ False)
+
+/// Look for the opposite of the first binary unit bound, even if
+/// other rows intervene. Trying just one such bound keeps the scan
+/// linear. If it gives an equation, try its variables early.
+def linked_order : eq κ ⇒ list κ → list (constraint κ ℤ) → list κ where
+  linked_order variables rows =
+    (case find binary_unit_bound rows of
+       Maybe.Nothing ⇒ variables
+     | Maybe.Just r ⇒
+         if anyb (opposite_bounds r) rows
+         then prioritise (λj. anyb (λ(i, a). i == j) (form r)) variables
+         else variables)
+
+/// Giving priority to a unit link preserves the supplied variables.
+lemma linked_order_member [simp]:
+  fixes κ : {eq}
+    and variables : list κ
+  shows i ∈ linked_order variables rows ⇔ i ∈ variables
+by (cases find binary_unit_bound rows) (auto simp: linked_order.def)
+
+/// Eliminate the pivot first, then the first other variable of its
+/// equation if supplied. Delaying a shared term can lose a divisibility
+/// constraint. The fresh variable comes last.
+def pivot_order : pivot ℕ → list ℕ → ℕ → list ℕ where
+  pivot_order q variables s =
+    let rest = filter (λj. notb (j == pivot_variable q)) variables in
+    let other = find (λ(i, a). notb (i == pivot_variable q)) (pivot_form q) in
+    let ordered = case other of
+        Maybe.Nothing ⇒ rest
+      | Maybe.Just (i, a) ⇒ prioritise (· == i) rest
+    in pivot_variable q # ordered ++ [s]
+
+/// The pivot and the fresh identifier are the only variables the order
+/// can add, even when the caller omitted some of the equation's terms.
+lemma pivot_order_member:
+  shows i ∈ pivot_order q variables s ⇔ i = pivot_variable q ∨ i ∈ variables ∨ i = s
+by (cases find (λ(j, a). notb (j == pivot_variable q)) (pivot_form q);
+    cases i == pivot_variable q; auto simp: pivot_order.def)
+
+/// Select a single equation and project the augmented system. The
+/// checker sees the original rows and two copy steps, with no extra
+/// variable in its table. Reject any proposal that fails replay.
+def modular_search : ℕ → list ℕ → list (constraint ℕ ℤ) → search_result certificate ℕ where
+  modular_search fuel variables rows =
+    (case select (normalise_constraints rows) of
+       Maybe.Nothing ⇒ GaveUp
+     | Maybe.Just q ⇒
+         let s = fresh variables rows in
+         let augmented = introduce (pivot_size q + 1) s (pivot_form q) (pivot_constant q) rows in
+         case search fuel (pivot_order q variables s) augmented of
+           Refuted trace ⇒ certify_refutation rows
+             (copy_step (row_index (upper_row q)) # copy_step (row_index (lower_row q)) # trace)
+         | _ ⇒ GaveUp)
+
+/// A modular refutation replays on the original table. The normalisation
+/// step deals with strict bounds before the checker reads the certificate.
+lemma modular_search_refuted_checked:
+  assumes result: modular_search fuel variables rows = Refuted trace
+    shows Integer.check (normalise_constraints rows) trace = True
+proof -
+  obtain q where chosen: select (normalise_constraints rows) = Maybe.Just q
+    using result
+    by (cases select (normalise_constraints rows)) (auto simp: modular_search.def)
+  let ?s = fresh variables rows
+  let ?augmented = introduce (pivot_size q + 1) ?s (pivot_form q) (pivot_constant q) rows
+  obtain proposal where certified: certify_refutation rows proposal = Refuted trace
+    using result
+    by (cases search fuel (pivot_order q variables ?s) ?augmented)
+      (auto simp: modular_search.def chosen)
+  show ?thesis
+    using certify_refutation_checked[OF certified]
+    by auto
+qed
+
+/// A successful search refutes the original constraints, including
+/// strict bounds. No ordering assumption is needed for soundness.
+theorem modular_search_sound:
+  assumes result: modular_search fuel variables rows = Refuted trace
+    shows ¬ ∃x. ∀c ← rows. holds c x
+using check_normalised_sound[OF modular_search_refuted_checked[OF result]]
+by (simp add: list.every_member)
+
+/// Variables eliminated by substitution can leave zero coefficients.
+/// Drop those terms before choosing an equation, so the auxiliary
+/// search sees only variables that still occur.
+def residual_rows : elimination_state κ → list (constraint κ ℤ) where
+  residual_rows state =
+    [Constraint (direction r) False (upper_limit r) | r ← active_rows state]
+
+/// A residual row expresses precisely the bound of its source row,
+/// even when the source uses a strict inequality.
+lemma residual_rows_hold:
+  fixes κ : {eq, decidable_order}
+    and state : elimination_state κ
+  shows (∀c ← residual_rows state. holds c x) ⇔ ∀r ← active_rows state. holds (row_fact r) x
+by (simp only: holds_direction; auto simp: residual_rows.def list.every_member list.member_map holds.def)
+
+/// Try a contradiction already present after substitution. Otherwise
+/// search on the residual table, then check the translated trace
+/// against the original input.
+def residual_search :
+    ℕ → list ℕ → list (constraint ℕ ℤ) → elimination_state ℕ →
+    search_result certificate ℕ where
+  residual_search fuel pending rows state =
+    (case finish_refutation rows state of
+       Refuted trace ⇒ Refuted trace
+     | _ ⇒
+         (case modular_search fuel pending (residual_rows state) of
+            Refuted trace ⇒ certify_refutation rows (append_residual state trace)
+          | _ ⇒ GaveUp))
+
+/// The residual table need not be trusted. Both ways of returning
+/// a certificate replay it on the original normalised input.
+lemma residual_search_checked:
+  assumes found: residual_search fuel pending rows state = Refuted trace
+    shows Integer.check (normalise_constraints rows) trace = True
+proof -
+  have source: finish_refutation rows state = Refuted trace ∨
+      (∃proposal. certify_refutation rows proposal = Refuted trace)
+    using found
+    by (cases finish_refutation rows state; cases modular_search fuel pending (residual_rows state);
+        auto simp: residual_search.def)
+  show ?thesis
+    using source
+    by (iprover only: this finish_refutation_checked certify_refutation_checked)
+qed
+
+/// Substitute exact unit equations before trying modular reduction.
+/// Skip the second table if no rows were derived.
+def unit_search : ℕ → list ℕ → list (constraint ℕ ℤ) → search_result certificate ℕ where
+  unit_search fuel variables rows =
+    (case substitute_variables fuel variables (initial_elimination_state rows) of
+       Maybe.Nothing ⇒ GaveUp
+     | Maybe.Just (state, pending) ⇒
+         (case certificate_trace (proof_state state) of
+            [] ⇒ GaveUp
+          | _ # _ ⇒ residual_search fuel pending rows state))
+
+/// The only successful path through unit substitution is a checked
+/// refutation of the original rows.
+lemma unit_search_checked:
+  assumes found: unit_search fuel variables rows = Refuted trace
+    shows Integer.check (normalise_constraints rows) trace = True
+proof -
+  obtain state pending where done:
+      substitute_variables fuel variables (initial_elimination_state rows) = Maybe.Just (state, pending)
+    using found
+    by (cases substitute_variables fuel variables (initial_elimination_state rows)) (auto simp: unit_search.def)
+  have residual_search fuel pending rows state = Refuted trace
+    using found
+    by (cases certificate_trace (proof_state state)) (auto simp: unit_search.def done)
+  then show ?thesis
+    by (rule residual_search_checked)
+qed
+
+/// If substitution provides no certificate, the original table
+/// remains available for direct modular reduction.
+def equation_search : ℕ → list ℕ → list (constraint ℕ ℤ) → search_result certificate ℕ where
+  equation_search fuel variables rows =
+    (case unit_search fuel variables rows of
+       Refuted trace ⇒ Refuted trace
+     | _ ⇒ modular_search fuel variables rows)
+
+/// Each route checks its trace on the same source table.
+lemma equation_search_checked:
+  assumes found: equation_search fuel variables rows = Refuted trace
+    shows Integer.check (normalise_constraints rows) trace = True
+proof -
+  have source: unit_search fuel variables rows = Refuted trace ∨
+      modular_search fuel variables rows = Refuted trace
+    using found
+    by (cases unit_search fuel variables rows) (auto simp: equation_search.def)
+  show ?thesis
+    using source
+    by (iprover only: this unit_search_checked modular_search_refuted_checked)
+qed
+
+/// Normalising strict bounds changes no variable identifiers. The
+/// original key order and freshness therefore hold on the search table.
+lemma fresh_table:
+  assumes ordered: ∀r ← rows. sorted (<) (map fst (form r))
+    shows ∀r ← normalise_constraints rows.
+      sorted (<) (map fst (form r)) ∧ fresh variables rows ∉ map fst (form r)
+proof -
+  have absent: fresh variables rows ∉ map fst (form r) if listed: r ∈ rows for r
+  proof
+    assume member: fresh variables rows ∈ map fst (form r)
+    have present: ∃t. t ∈ rows ∧ fresh variables rows ∈ map fst (form t)
+      by (witness r; simp add: listed member)
+    have fresh variables rows < fresh variables rows
+      by (rule fresh_greater; simp only: present)
+    then show ⊥
+      by simp
+  qed
+  show ?thesis
+    using ordered absent
+    by (auto simp: list.every_member normalise_constraints.def
+        list.member_map normalise_constraint.def)
+qed
+
+/// The automatically chosen modulus and fresh variable produce an
+/// equation accepted by the ordinary unit-substitution test.
+theorem selected_unit:
+  assumes ordered: ∀r ← rows. sorted (<) (map fst (form r))
+      and chosen: select (normalise_constraints rows) = Maybe.Just q
+    shows unit_equation (pivot_variable q)
+      (modular_lower (pivot_size q + 1) (fresh variables rows)
+        (pivot_form q) (pivot_constant q) i)
+      (modular_upper (pivot_size q + 1) (fresh variables rows)
+        (pivot_form q) (pivot_constant q) k) = True
+proof -
+  have first: nth (normalise_constraints rows) (row_index (upper_row q)) =
+        Maybe.Just (Constraint (pivot_form q) False (-pivot_constant q))
+    and term: (pivot_variable q, pivot_size q) ∈ pivot_form q
+    and size: 1 < pivot_size q
+    using select_equation[OF chosen]
+    by auto
+  have keys: sorted (<) (map fst (pivot_form q))
+    and absent: fresh variables rows ∉ map fst (pivot_form q)
+    using fresh_table[OF ordered, where variables = variables] nth_member_bound[OF first]
+    by (auto simp: list.every_member)
+  have positive: 0 < pivot_size q
+    using size
+    by arith
+  show ?thesis
+    by (rule modular_unit_equation[OF sorted_distinct[OF keys] absent term positive])
+qed
+
+/// On a source table with strictly ordered keys, no successful
+/// projection is lost when the original checker replays it.
+theorem modular_search_keeps:
+  assumes ordered: ∀r ← rows. sorted (<) (map fst (form r))
+      and chosen: select (normalise_constraints rows) = Maybe.Just q
+      and found: search fuel (pivot_order q variables (fresh variables rows))
+        (introduce (pivot_size q + 1) (fresh variables rows)
+          (pivot_form q) (pivot_constant q) rows) = Refuted trace
+    shows modular_search fuel variables rows = Refuted
+      (copy_step (row_index (upper_row q)) # copy_step (row_index (lower_row q)) # trace)
+proof -
+  have first: nth (normalise_constraints rows) (row_index (upper_row q)) =
+        Maybe.Just (Constraint (pivot_form q) False (-pivot_constant q))
+    and second: nth (normalise_constraints rows) (row_index (lower_row q)) =
+        Maybe.Just (Constraint (scale_form (-1) (pivot_form q)) False (pivot_constant q))
+    using select_equation[OF chosen]
+    by auto
+  have accepted: Integer.check (normalise_constraints rows)
+      (copy_step (row_index (upper_row q)) # copy_step (row_index (lower_row q)) # trace) = True
+    by (rule modular_search_checked[OF fresh_table[OF ordered] first second found])
+  show ?thesis
+    by (simp add: modular_search.def chosen found certify_refutation.def accepted)
+qed
+
+/// The two sides of $3x + 5y = 1$ are separated, the upper side
+/// is strict before normalisation and the supplied order omits $x$.
+/// The missing identifier must not be used for the fresh variable.
+example separated_equation:
+  shows
+    (case modular_search 4 [1]
+        [Constraint [(1, -5); (2, -3)] False (-1);
+         Constraint [(1, 1)] False 0;
+         Constraint [(1, 5); (2, 3)] True 2;
+         Constraint [(1, -1)] False 0] of
+       Refuted trace ⇒ True
+     | _ ⇒ False) = True
+by compute

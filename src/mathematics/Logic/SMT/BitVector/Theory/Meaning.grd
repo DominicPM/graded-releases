@@ -1,0 +1,717 @@
+/// The meaning of the bit-vector operators in the models of a term table,
+/// and the bridge from a table to the telescopes that bit-blasting builds.
+///
+/// [`bitvector_meaning`] says that every operator `Bits f` applied to
+/// bitvectors denotes the bitvector that the reference semantics of
+/// `Logic.SMT.BitVector.Theory.Semantics` gives them, as an element of the
+/// application's sort ([`element_at`]): a comparison, of the Boolean sort,
+/// denotes the proposition that its one-bit value is set. It leaves open
+/// arguments that are not bitvectors and applications that the reference
+/// semantics rejects.
+///
+/// The entries of a telescope of `Logic.SMT.BitVector.Theory.Blast.Telescope`
+/// stand for nodes of a table. [`telescope_fits`] checks, entry by entry,
+/// that a telescope describes the table: an input is a bit-vector node of its
+/// width, an application or an abstraction is a node that applies its
+/// operator to the nodes of earlier bit-vector entries at the sort that the
+/// width rule assigns, an equality is a Boolean equation between the nodes of
+/// two earlier entries of one width, and a refinement names an earlier entry.
+/// In every model of the table whose bit-vector operators have their
+/// meanings, a fitting telescope, evaluated at the bitvectors that its input
+/// nodes denote ([`word_of`]), gives every entry a value that
+/// [represents][`represents`] the element of its node
+/// ([`telescope_values`]), and its inputs have their widths
+/// ([`telescope_input_widths`]). These are the hypotheses under which
+/// bit-blasting realizes its telescope.
+theory Logic.SMT.BitVector.Theory.Meaning where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+import Data.Word.Bitvector.Basic as Bitvector
+open import Data.Word.Bitvector.Blocks
+open import Foundations.DecidableEquality
+import Logic.SMT.BitVector.Theory.Blast.Certificate as Blast
+import Logic.SMT.BitVector.Theory.Blast.Telescope as Telescope
+import Logic.SMT.BitVector.Theory.Operator as Bv
+import Logic.SMT.BitVector.Theory.Semantics as Reference
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Semantics
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Validity
+open import Logic.SMT.Theory
+open import Order.Linear
+
+/// The meaning of the bit-vector operators.
+section Meanings
+
+/// The element that a bit-vector value gives a node of a sort: the bitvector
+/// itself, and at the Boolean sort, where the one-bit value of a comparison
+/// stands for its truth, the proposition that its bit is set.
+fun element_at : sort → Bitvector.bitvector → element α δ where
+  element_at Boolean c = Proposition (Bitvector.value c = 1) |
+  element_at _ c = Word c
+
+/// The bit-vector operators have their meanings on bitvectors: an operator
+/// applied to bitvectors denotes, as an element of its sort, the bitvector
+/// that the reference semantics gives them. Arguments that are not
+/// bitvectors and applications to the wrong number of arguments are left
+/// open.
+def bitvector_meaning : operations α δ → prop where
+  bitvector_meaning f =
+    ∀b s bs c. Reference.apply b bs = Just c ⇒ f (Bits b) s (List.map Word bs) = element_at s c
+
+/// The bitvector an element is, and the empty bitvector for an element that
+/// is not one.
+fun word_of : element α δ → Bitvector.bitvector where
+  word_of (Word b) = b |
+  word_of _ = Bitvector.bitvector 0 0
+
+/// Whether a bitvector represents the element of a node of a sort: a Boolean
+/// node holds exactly when the bit is set, and any other node denotes the
+/// bitvector.
+def represents : sort → element α δ → Bitvector.bitvector → prop where
+  represents s x c =
+    (case s of
+       Boolean ⇒ truth_of x ⇔ Bitvector.value c = 1
+     | _ ⇒ x = Word c)
+
+/// An element of a bit-vector sort is the bitvector it is, of the sort's
+/// width.
+lemma bit_vector_element:
+  assumes sorted: has_sort sorting x (BitVector w)
+    shows x = Word (word_of x) ∧ Bitvector.size (word_of x) = w
+using sorted
+by (cases x) auto
+
+/// The value a bit-vector operator gives a node represents the node's
+/// element.
+lemma element_at_represents:
+  shows represents s (element_at s c) c
+by (cases s) (auto simp: represents.def)
+
+/// Telescopes that fit a table.
+section Fitting
+
+/// The node of an entry, or `Nothing` for a refinement, which has none.
+fun entry_node : Blast.entry → maybe ℕ where
+  entry_node (Blast.Input k _ _) = Just k |
+  entry_node (Blast.Apply k _ _ _) = Just k |
+  entry_node (Blast.Equal k _ _ _) = Just k |
+  entry_node (Blast.Abstract k _ _ _) = Just k |
+  entry_node (Blast.Refine _ _) = Nothing
+
+/// The width of a bit-vector node of a table, or `Nothing` for a node of
+/// another sort.
+def node_width : table → ℕ → maybe ℕ where
+  node_width t k = (case sort_of t k of BitVector w ⇒ Just w | _ ⇒ Nothing)
+
+/// The node and width of an earlier entry whose node is a bit-vector node.
+def word_entry : table → Vector.vector Blast.entry → ℕ → maybe (ℕ × ℕ) where
+  word_entry t earlier i =
+    Maybe.bind (Vector.get earlier i) (λe.
+      Maybe.bind (entry_node e) (λk. Maybe.map (λw. (k, w)) (node_width t k)))
+
+/// Whether node `k` applies `f` to the nodes of earlier bit-vector entries,
+/// at the sort that the width rule gives: the Boolean sort for a comparison.
+def application_fits : table → Vector.vector Blast.entry → ℕ → Bv.operator → list ℕ → bool where
+  application_fits t earlier k f a =
+    (case traverse (word_entry t earlier) a of
+       Just ps ⇒
+         k <? size t && operator_of t k == Bits f && arguments_of t k == List.map fst ps &&
+         (case Bv.result_width f (List.map snd ps) of
+            Just w ⇒ sort_of t k == (if Bv.comparison f then Boolean else BitVector w)
+          | Nothing ⇒ False)
+     | Nothing ⇒ False)
+
+/// Whether node `k` is a Boolean equation between the nodes of two earlier
+/// bit-vector entries of one width.
+def equation_fits : table → Vector.vector Blast.entry → ℕ → ℕ → ℕ → bool where
+  equation_fits t earlier k i j =
+    (case traverse (word_entry t earlier) [i; j] of
+       Just [(a, m); (b, n)] ⇒
+         k <? size t && operator_of t k == Equal && arguments_of t k == [a; b] && m == n &&
+         sort_of t k == Boolean
+     | _ ⇒ False)
+
+/// Whether an entry fits a table after the earlier entries: an input names a
+/// bit-vector node of its width, an application or an abstraction a node
+/// that [fits][`application_fits`] it, an equality an
+/// [equation][`equation_fits`] between the nodes of its entries, and a
+/// refinement an earlier entry.
+fun entry_fits : table → Vector.vector Blast.entry → Blast.entry → bool where
+  entry_fits t _ (Blast.Input k w _) = k <? size t && sort_of t k == BitVector w |
+  entry_fits t earlier (Blast.Apply k f a _) = application_fits t earlier k f a |
+  entry_fits t earlier (Blast.Equal k i j _) = equation_fits t earlier k i j |
+  entry_fits t earlier (Blast.Abstract k f a _) = application_fits t earlier k f a |
+  entry_fits _ earlier (Blast.Refine k _) = (k <? Vector.size earlier)
+
+/// Whether the remaining entries of a telescope fit a table after the
+/// earlier ones.
+fun fits_after : table → Vector.vector Blast.entry → list Blast.entry → bool where
+  fits_after _ _ [] = True |
+  fits_after t earlier (e # rest) =
+    entry_fits t earlier e && fits_after t (Vector.push earlier e) rest
+
+/// Whether a telescope fits a table, entry by entry.
+def telescope_fits : table → list Blast.entry → bool where
+  telescope_fits t entries = fits_after t Vector.empty entries
+
+/// Fitting extensions of a table.
+section Extensions
+
+/// The node of an application that fits a table is a node of the table.
+lemma application_fits_node:
+  assumes fitting: application_fits t earlier k f a = True
+    shows k < size t
+using fitting
+by (cases (traverse (word_entry t earlier) a)) (auto simp: application_fits.def true_iff)
+
+/// The node of an equation that fits a table is a node of the table.
+lemma equation_fits_node:
+  assumes fitting: equation_fits t earlier k i j = True
+    shows k < size t
+using fitting
+by (cases (word_entry t earlier i); cases (word_entry t earlier j)) (auto simp: equation_fits.def true_iff)
+
+/// The node of an entry that fits a table is a node of the table.
+lemma entry_fits_node:
+  assumes fitting: entry_fits t earlier e = True
+      and named: entry_node e = Just k
+    shows k < size t
+using fitting named application_fits_node equation_fits_node
+by (cases e) (auto simp: true_iff)
+
+/// An extension of a table reads the node and width of an earlier entry as
+/// the table does, when the earlier entries name nodes of the table.
+lemma word_entry_extends:
+  assumes extended: extends t t'
+      and below: ∀i e k. Vector.get earlier i = Just e ⇒ entry_node e = Just k ⇒ k < size t
+    shows word_entry t' earlier i = word_entry t earlier i
+proof (cases (Vector.get earlier i))
+  case Nothing
+  then show ?thesis
+    by (simp add: word_entry.def)
+next
+  case (Just e)
+  have entry: Vector.get earlier i = Just e
+    using Just
+    by simp
+  show ?thesis
+  proof (cases (entry_node e))
+    case Nothing
+    then show ?thesis
+      using entry
+      by (simp add: word_entry.def)
+  next
+    case (Just k)
+    have sort_of t' k = sort_of t k
+      using extends_reads[OF extended] below Just entry
+      by blast
+    then show ?thesis
+      using Just entry
+      by (simp add: word_entry.def node_width.def)
+  qed
+qed
+
+/// An entry that fits a table after earlier entries naming nodes of the
+/// table fits every extension of the table.
+lemma entry_fits_extends:
+  assumes extended: extends t t'
+      and below: ∀i e k. Vector.get earlier i = Just e ⇒ entry_node e = Just k ⇒ k < size t
+      and fitting: entry_fits t earlier e = True
+    shows entry_fits t' earlier e = True
+proof -
+  have words: traverse (word_entry t' earlier) a = traverse (word_entry t earlier) a for a
+    by (rule traverse_cong; simp add: word_entry_extends[OF extended below])
+  have kept: k < size t ⇒ (k <? size t') = (k <? size t) ∧ operator_of t' k = operator_of t k ∧
+      arguments_of t' k = arguments_of t k ∧ sort_of t' k = sort_of t k for k
+    using extends_bound_same[OF extended] extends_reads[OF extended]
+    by blast
+  have applied: application_fits t' earlier k f a = True if fits: application_fits t earlier k f a = True for k f a
+    using fits words kept[OF application_fits_node[OF fits]]
+    by (simp add: application_fits.def)
+  have equated: equation_fits t' earlier k i j = True if fits: equation_fits t earlier k i j = True for k i j
+    using fits words kept[OF equation_fits_node[OF fits]]
+    by (simp add: equation_fits.def)
+  show ?thesis
+    using fitting applied equated kept extends_bound[OF extended]
+    by (cases e) (auto simp: true_iff)
+qed
+
+/// Entries that fit a table after earlier entries naming nodes of the table
+/// fit every extension of the table.
+lemma fits_after_extends:
+  assumes extended: extends t t'
+      and formed: VectorLaws.well_formed earlier
+      and below: ∀i e k. Vector.get earlier i = Just e ⇒ entry_node e = Just k ⇒ k < size t
+      and fitting: fits_after t earlier entries = True
+    shows fits_after t' earlier entries = True
+using formed below fitting
+proof (induct entries arbitrary: earlier)
+  case (Nil earlier')
+  then show ?case
+    by simp
+next
+  case (Cons e rest earlier')
+  have fitted: entry_fits t earlier' e = True
+    using Cons.prems(3)
+    by (simp add: true_iff)
+  have later_fit: fits_after t (Vector.push earlier' e) rest = True
+    using Cons.prems(3)
+    by (simp add: true_iff)
+  have pushed_formed: VectorLaws.well_formed (Vector.push earlier' e)
+    by (rule VectorLaws.well_formed_push[OF Cons.prems(1)])
+  have pushed_below: ∀i e' k. Vector.get (Vector.push earlier' e) i = Just e' ⇒ entry_node e' = Just k ⇒ k < size t
+    using Cons.prems(2) entry_fits_node[OF fitted] VectorLaws.get_push[OF Cons.prems(1)]
+    by auto
+  have entry_fits t' earlier' e = True
+    by (rule entry_fits_extends[OF extended Cons.prems(2) fitted])
+  then show ?case
+    using Cons.IH[OF pushed_formed pushed_below later_fit]
+    by (simp add: true_iff)
+qed
+
+/// **A telescope that fits a table fits every extension of the table.**
+lemma telescope_fits_extends:
+  assumes extended: extends t t'
+      and fitting: telescope_fits t entries = True
+    shows telescope_fits t' entries = True
+proof -
+  have Vector.get (Vector.empty : Vector.vector Blast.entry) i = Nothing for i
+    using VectorLaws.get_none_iff[OF VectorLaws.well_formed_empty, of i]
+    by (simp add: Vector.empty.def)
+  then have below: ∀i e k. Vector.get (Vector.empty : Vector.vector Blast.entry) i = Just e ⇒
+      entry_node e = Just k ⇒ k < size t
+    by simp
+  show ?thesis
+    using fits_after_extends[OF extended VectorLaws.well_formed_empty below] fitting
+    by (simp add: telescope_fits.def)
+qed
+
+/// The values of a fitting telescope in the models of a table.
+section Values
+
+/// Values that represent the nodes of the earlier entries of a telescope, one
+/// for each entry: the value of an entry with a node represents the element
+/// of the node, a node of the table.
+def represented : table → denotation α δ → Vector.vector Blast.entry →
+    Vector.vector Bitvector.bitvector → prop where
+  represented t I earlier values =
+    VectorLaws.well_formed earlier ∧ VectorLaws.well_formed values ∧
+     Vector.size values = Vector.size earlier ∧
+     ∀i e x k. Vector.get earlier i = Just e ⇒ Vector.get values i = Just x ⇒
+        entry_node e = Just k ⇒ k < size t ∧ represents (sort_of t k) (value I k) x
+
+/// No values represent no entries.
+lemma represented_empty:
+  shows represented t I Vector.empty Vector.empty
+proof -
+  have none: Vector.get (Vector.empty : Vector.vector Blast.entry) i = Nothing for i
+    using VectorLaws.get_none_iff[OF VectorLaws.well_formed_empty, of i]
+    by (simp add: Vector.empty.def)
+  have sizes: Vector.size (Vector.empty : Vector.vector Bitvector.bitvector) =
+      Vector.size (Vector.empty : Vector.vector Blast.entry)
+    by (simp add: Vector.empty.def)
+  show ?thesis
+    using none sizes
+    by (simp add: represented.def)
+qed
+
+/// A value that represents the node of an entry, if it has one, extends
+/// values that represent the earlier entries.
+lemma represented_push:
+  assumes earlier_values: represented t I earlier values
+      and pushed: ∀k. entry_node e = Just k ⇒ k < size t ∧ represents (sort_of t k) (value I k) x
+    shows represented t I (Vector.push earlier e) (Vector.push values x)
+proof -
+  have formed: VectorLaws.well_formed earlier ∧ VectorLaws.well_formed values
+    using earlier_values
+    by (simp add: represented.def)
+  have same: Vector.size values = Vector.size earlier
+    using earlier_values
+    by (simp add: represented.def)
+  have old: ∀i e x k. Vector.get earlier i = Just e ⇒ Vector.get values i = Just x ⇒
+      entry_node e = Just k ⇒ k < size t ∧ represents (sort_of t k) (value I k) x
+    using earlier_values
+    by (simp add: represented.def)
+  show ?thesis
+    using formed same old pushed
+    by (auto simp: represented.def VectorLaws.well_formed_push VectorLaws.get_push)
+qed
+
+/// The values of earlier bit-vector entries are bitvectors of their widths,
+/// which their nodes denote.
+lemma word_entries_values:
+  assumes model: models (table_theory sorting meaning t) I
+      and earlier_values: represented t I earlier values
+      and read: traverse (word_entry t earlier) a = Just ps
+    shows ∃cs. traverse (Vector.get values) a = Just cs ∧
+      List.map (value I) (List.map fst ps) = List.map Word cs ∧
+      List.map Bitvector.size cs = List.map snd ps
+using read
+proof (induct a arbitrary: ps)
+  case (Nil pairs)
+  then show ?case
+    by simp
+next
+  case (Cons i is pairs)
+  obtain k w rest where first: word_entry t earlier i = Just (k, w)
+                    and later: traverse (word_entry t earlier) is = Just rest
+                    and parts: pairs = (k, w) # rest
+    using Cons.prems
+    by (auto simp: Maybe.bind_eq_just Maybe.map_eq_just)
+  obtain e where found: Vector.get earlier i = Just e
+             and node: entry_node e = Just k
+             and width: node_width t k = Just w
+    using first
+    by (auto simp: word_entry.def Maybe.bind_eq_just Maybe.map_eq_just)
+  have sorted: sort_of t k = BitVector w
+    using width
+    by (cases (sort_of t k)) (auto simp: node_width.def)
+  have formed: VectorLaws.well_formed earlier ∧ VectorLaws.well_formed values
+    using earlier_values
+    by (simp add: represented.def)
+  have same: Vector.size values = Vector.size earlier
+    using earlier_values
+    by (simp add: represented.def)
+  have below: i < Vector.size values
+    using found same VectorLaws.get_none_iff[of earlier i] formed
+    by auto
+  obtain x where value_found: Vector.get values i = Just x
+    using VectorLaws.get_below[of values i] formed below
+    by auto
+  have held: k < size t ∧ represents (BitVector w) (value I k) x
+    using earlier_values found value_found node sorted
+    by (auto simp: represented.def)
+  have denoted: value I k = Word x
+    using held
+    by (simp add: represents.def)
+  have sized: Bitvector.size x = w
+    using model_sort[OF model, of k] held sorted denoted
+    by simp
+  obtain cs where rest_read: traverse (Vector.get values) is = Just cs
+              and rest_denoted: List.map (value I) (List.map fst rest) = List.map Word cs
+              and rest_sized: List.map Bitvector.size cs = List.map snd rest
+    using Cons.IH[OF later]
+    by blast
+  show ?case
+    using value_found rest_read rest_denoted rest_sized denoted sized parts
+    by (witness (x # cs)) simp
+qed
+
+/// The value of each entry of a fitting telescope.
+section Entries
+
+/// The application of a bit-vector operator that fits a table, in a model
+/// whose bit-vector operators have their meanings, takes a value that
+/// represents its node, after values that represent the earlier entries.
+lemma application_value:
+  assumes model: models (table_theory sorting meaning t) I
+      and meant: bitvector_meaning (apply I)
+      and earlier_values: represented t I earlier values
+      and fitted: application_fits t earlier k f a = True
+    shows ∃x. Maybe.bind (traverse (Vector.get values) a) (Reference.apply f) = Just x ∧
+      k < size t ∧ represents (sort_of t k) (value I k) x
+proof (cases (traverse (word_entry t earlier) a))
+  case Nothing
+  then show ?thesis
+    using fitted
+    by (simp add: application_fits.def)
+next
+  case (Just ps)
+  have read: traverse (word_entry t earlier) a = Just ps
+    using Just
+    by simp
+  show ?thesis
+  proof (cases (Bv.result_width f (List.map snd ps)))
+    case Nothing
+    then show ?thesis
+      using fitted read
+      by (simp add: application_fits.def)
+  next
+    case (Just w)
+    have checks: k < size t ∧ operator_of t k = Bits f ∧ arguments_of t k = List.map fst ps
+      using fitted read Just
+      by (simp add: application_fits.def true_iff)
+    obtain cs where values_read: traverse (Vector.get values) a = Just cs
+                and denoted: List.map (value I) (List.map fst ps) = List.map Word cs
+                and sized: List.map Bitvector.size cs = List.map snd ps
+      using word_entries_values[OF model earlier_values read]
+      by blast
+    obtain x where applied: Reference.apply f cs = Just x
+      using Reference.apply_admitted[of f cs w] Just sized
+      by auto
+    have meaning_value: value I k = element_at (sort_of t k) x
+      using model_value[OF model, of k] checks denoted meant applied
+      by (auto simp: bitvector_meaning.def)
+    show ?thesis
+      using values_read applied checks meaning_value element_at_represents
+      by auto
+  qed
+qed
+
+/// An equation between two bit-vector entries that fits a table, in a model
+/// of the table, takes a value that represents its node, after values that
+/// represent the earlier entries.
+lemma equation_value:
+  assumes model: models (table_theory sorting meaning t) I
+      and earlier_values: represented t I earlier values
+      and fitted: equation_fits t earlier k i j = True
+    shows ∃x. Telescope.evaluate_entry input values (Blast.Equal k i j s) = Just x ∧
+      k < size t ∧ represents (sort_of t k) (value I k) x
+proof -
+  have shape: ∃a m b n. traverse (word_entry t earlier) [i; j] = Just [(a, m); (b, n)]
+  proof (cases (traverse (word_entry t earlier) [i; j]))
+    case Nothing
+    then show ?thesis
+      using fitted
+      by (simp add: equation_fits.def)
+  next
+    case (Just ps)
+    then show ?thesis
+      by (auto simp: Maybe.bind_eq_just Maybe.map_eq_just)
+  qed
+  obtain a m b n where read: traverse (word_entry t earlier) [i; j] = Just [(a, m); (b, n)]
+    using shape
+    by blast
+  have checks: k < size t ∧ operator_of t k = Equal ∧ arguments_of t k = [a; b] ∧ m = n ∧
+      sort_of t k = Boolean
+    using fitted read
+    by (simp add: equation_fits.def true_iff)
+  obtain cs where values_read: traverse (Vector.get values) [i; j] = Just cs
+              and denoted: List.map (value I) [a; b] = List.map Word cs
+              and sized: List.map Bitvector.size cs = [m; n]
+    using word_entries_values[OF model earlier_values read]
+    by auto
+  obtain l r where left: Vector.get values i = Just l
+               and right: Vector.get values j = Just r
+               and parts: cs = [l; r]
+    using values_read
+    by (auto simp: Maybe.bind_eq_just Maybe.map_eq_just)
+  have core: core_meaning (apply I)
+    using model
+    by (simp add: table_theory.def)
+  have equation: value I k = Proposition (Word l = Word r)
+    using model_value[OF model, of k] checks denoted parts core
+    by (simp add: core_meaning.def)
+  have same: l = r ⇔ Bitvector.value l = Bitvector.value r
+    using Bitvector.extensionality[of l r] sized parts checks
+    by auto
+  show ?thesis
+    using left right checks equation same
+    by (auto simp: represents.def)
+qed
+
+/// An entry that fits a table, in a model whose bit-vector operators have
+/// their meanings, takes a value that represents its node, if it has one,
+/// after values that represent the earlier entries. An input takes the
+/// bitvector its node denotes.
+lemma entry_value:
+  assumes model: models (table_theory sorting meaning t) I
+      and meant: bitvector_meaning (apply I)
+      and earlier_values: represented t I earlier values
+      and fitted: entry_fits t earlier e = True
+    shows ∃x. Telescope.evaluate_entry (λk. word_of (value I k)) values e = Just x ∧
+      ∀k. entry_node e = Just k ⇒ k < size t ∧ represents (sort_of t k) (value I k) x
+proof (cases e)
+  case (Input k w s)
+  have checks: k < size t ∧ sort_of t k = BitVector w
+    using fitted Input
+    by (simp add: true_iff)
+  have sorted: has_sort sorting (value I k) (BitVector w)
+    using model_sort[OF model, of k] checks
+    by simp
+  have element: value I k = Word (word_of (value I k))
+    using bit_vector_element[OF sorted]
+    by blast
+  show ?thesis
+    using Input checks element
+    by (simp add: represents.def)
+next
+  case (Apply k f a s)
+  have fitted_application: application_fits t earlier k f a = True
+    using fitted Apply
+    by simp
+  show ?thesis
+    using application_value[OF model meant earlier_values fitted_application] Apply
+    by simp
+next
+  case (Equal k i j s)
+  have fitted_equation: equation_fits t earlier k i j = True
+    using fitted Equal
+    by simp
+  have evaluated: ∃x. Telescope.evaluate_entry (λk. word_of (value I k)) values
+      (Blast.Equal k i j s) = Just x ∧ k < size t ∧ represents (sort_of t k) (value I k) x
+    by (rule equation_value[OF model earlier_values fitted_equation])
+  show ?thesis
+    using evaluated Equal
+    by simp
+next
+  case (Abstract k f a s)
+  have fitted_application: application_fits t earlier k f a = True
+    using fitted Abstract
+    by simp
+  show ?thesis
+    using application_value[OF model meant earlier_values fitted_application] Abstract
+    by simp
+next
+  case (Refine k s)
+  have below: k < Vector.size values
+    using fitted Refine earlier_values
+    by (simp add: represented.def)
+  obtain x where found: Vector.get values k = Just x
+    using VectorLaws.get_below[of values k] earlier_values below
+    by (auto simp: represented.def)
+  show ?thesis
+    using Refine found
+    by simp
+qed
+
+/// The values of a whole fitting telescope.
+section Telescopes
+
+/// The remaining entries of a telescope that fit a table take values that
+/// represent their nodes, after values that represent the earlier entries.
+lemma fits_after_values:
+  assumes model: models (table_theory sorting meaning t) I
+      and meant: bitvector_meaning (apply I)
+      and fits: fits_after t earlier rest = True
+      and earlier_values: represented t I earlier values
+    shows ∃final. Telescope.evaluate_entries (λk. word_of (value I k)) values rest = Just final ∧
+      represented t I (Vector.push_list earlier rest) final
+using fits earlier_values
+proof (induct rest arbitrary: earlier values)
+  case (Nil entries known)
+  then show ?case
+    by (simp add: Telescope.evaluate_entries.simps)
+next
+  case (Cons e remaining entries known)
+  have fitted: entry_fits t entries e = True
+    using Cons.prems(1)
+    by (simp add: true_iff)
+  have later_fit: fits_after t (Vector.push entries e) remaining = True
+    using Cons.prems(1)
+    by (simp add: true_iff)
+  obtain x where evaluated: Telescope.evaluate_entry (λk. word_of (value I k)) known e = Just x
+             and held: ∀k. entry_node e = Just k ⇒
+               k < size t ∧ represents (sort_of t k) (value I k) x
+    using entry_value[OF model meant Cons.prems(2) fitted]
+    by blast
+  have pushed: represented t I (Vector.push entries e) (Vector.push known x)
+    by (rule represented_push[OF Cons.prems(2) held])
+  obtain final where later: Telescope.evaluate_entries (λk. word_of (value I k))
+                       (Vector.push known x) remaining = Just final
+                 and final_held: represented t I
+                   (Vector.push_list (Vector.push entries e) remaining) final
+    using Cons.IH[OF later_fit pushed]
+    by blast
+  show ?case
+    using evaluated later final_held
+    by (simp add: Telescope.evaluate_entries.simps)
+qed
+
+/// The values of a telescope in the models of a table: when the telescope
+/// fits the table, in a model whose bit-vector operators have their
+/// meanings, the telescope evaluated at the bitvectors that its input nodes
+/// denote takes a value at every entry, which represents the element of the
+/// entry's node.
+theorem telescope_values:
+  assumes model: models (table_theory sorting meaning t) I
+      and meant: bitvector_meaning (apply I)
+      and fits: telescope_fits t entries = True
+    shows ∃values. Telescope.evaluate (λk. word_of (value I k)) entries = Just values ∧
+      length values = length entries ∧
+      ∀i e x k. nth entries i = Just e ⇒ nth values i = Just x ⇒ entry_node e = Just k ⇒
+        represents (sort_of t k) (value I k) x
+proof -
+  have fitted: fits_after t Vector.empty entries = True
+    using fits
+    by (simp add: telescope_fits.def)
+  obtain final where evaluated: Telescope.evaluate_entries (λk. word_of (value I k))
+                       Vector.empty entries = Just final
+                 and held: represented t I (Vector.push_list Vector.empty entries) final
+    using fits_after_values[OF model meant fitted represented_empty]
+    by blast
+  let ?pushed = Vector.push_list (Vector.empty : Vector.vector Blast.entry) entries
+  have formed: VectorLaws.well_formed ?pushed ∧ VectorLaws.well_formed final ∧
+      Vector.size final = Vector.size ?pushed
+    using held
+    by (simp add: represented.def)
+  have listed: Vector.to_list ?pushed = entries
+    using VectorLaws.to_list_push_list[OF VectorLaws.well_formed_empty, of entries]
+    by simp
+  have lengths: length (Vector.to_list final) = length entries
+    using VectorLaws.length_to_list[of final] VectorLaws.length_to_list[of ?pushed] formed listed
+    by simp
+  have read: nth entries i = Vector.get ?pushed i for i
+    using VectorLaws.nth_to_list[of ?pushed i] listed
+    by simp
+  have pointwise: ∀i e x k. nth entries i = Just e ⇒ nth (Vector.to_list final) i = Just x ⇒
+      entry_node e = Just k ⇒ represents (sort_of t k) (value I k) x
+    using held read
+    by (auto simp: represented.def)
+  show ?thesis
+    using evaluated lengths pointwise
+    by (witness (Vector.to_list final)) (simp add: Telescope.evaluate.def)
+qed
+
+/// The inputs of the remaining entries of a telescope that fit a table take,
+/// in every model, bitvectors of their widths.
+lemma fits_after_input_widths:
+  assumes model: models (table_theory sorting meaning t) I
+      and fits: fits_after t earlier rest = True
+    shows ∀k w s. Blast.Input k w s ∈ rest ⇒ Bitvector.size (word_of (value I k)) = w
+using fits
+proof (induct rest arbitrary: earlier)
+  case (Nil entries)
+  then show ?case
+    by simp
+next
+  case (Cons e remaining entries)
+  have fitted: entry_fits t entries e = True
+    using Cons.prems(1)
+    by (simp add: true_iff)
+  have later_fit: fits_after t (Vector.push entries e) remaining = True
+    using Cons.prems(1)
+    by (simp add: true_iff)
+  have first: Bitvector.size (word_of (value I k)) = w if input: e = Blast.Input k w s
+  proof -
+    have checks: k < size t ∧ sort_of t k = BitVector w
+      using fitted input
+      by (simp add: true_iff)
+    have sorted: has_sort sorting (value I k) (BitVector w)
+      using model_sort[OF model, of k] checks
+      by simp
+    show ?thesis
+      using bit_vector_element[OF sorted]
+      by blast
+  qed
+  show ?case
+    using first Cons.IH later_fit Cons.prems(2)
+    by auto
+qed
+
+/// The inputs of a telescope that fits a table take, in every model,
+/// bitvectors of their widths.
+lemma telescope_input_widths:
+  assumes model: models (table_theory sorting meaning t) I
+      and fits: telescope_fits t entries = True
+    shows ∀k w s. Blast.Input k w s ∈ entries ⇒ Bitvector.size (word_of (value I k)) = w
+proof -
+  have fitted: fits_after t Vector.empty entries = True
+    using fits
+    by (simp add: telescope_fits.def)
+  show ?thesis
+    by (rule fits_after_input_widths[OF model fitted])
+qed

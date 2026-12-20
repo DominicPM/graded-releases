@@ -1,0 +1,693 @@
+/// The meaning of OCaml signatures as semantic module types.
+///
+/// A signature `sig … end` describes modules whose components have the
+/// types it specifies. Its type components may be abstract, so its meaning
+/// is a [module type][`module_type`]: for each [realisation][`realisation`]
+/// of the module's type components, which gives each type constructor and
+/// submodule of the module by name and name space a
+/// [denotation][`type_denotation`], a [semantic type][`semantic_type`] of
+/// module values. The realisation is static: types have no run-time
+/// existence, and a module meets a signature when it has the module type at
+/// some realisation, as the abstraction theorems of ML modules state.
+///
+/// A signature is interpreted ([`theory@Logic.Binding.Interpretation`]) in
+/// an algebra of [signature denotations][`signature_denotation`] that
+/// extends that of [type expressions][`theory@Language.OCaml.Typing.Denotation`]:
+/// a type expression inside a signature denotes exactly what it denotes as a
+/// type ([`PersistentStepIndexedLogic.signature_denotes_type`]), and a
+/// signature's meaning respects α-equivalence and depends only on its free atoms. A
+/// binder of a signature, such as the atom of `type t` or of `module M : S`,
+/// gives its atom some denotation obeying the laws; the item binding it then
+/// requires that denotation to be the realisation's component of that name,
+/// so that a later path `t`, `M.t` or `M.N.t` denotes the realised component
+/// through [`selection`]. The atom of a value `val x : τ` is never read by a
+/// type.
+///
+/// The type variables of a type expression have their meanings from an
+/// environment. A type declaration `type ('a, 'b) t = τ` binds its
+/// parameters in the environment of its manifest, and a signature denotes a
+/// module type when it does so in every environment, so that a signature
+/// whose meaning depends on a free type variable denotes nothing. Values of
+/// polymorphic types, such as `val empty : 'a list`, are therefore not yet
+/// given a meaning, as polymorphic types are not.
+///
+/// The items given a meaning are the values `val x : τ`, recursive groups
+/// of public abstract and manifest type declarations without constraints,
+/// such as `type t` and `type 'a t = 'a list and u`, the modules
+/// `module M : S`, floating attributes and the end of the items. External
+/// values, which the compiler calls directly, variant, record, open and
+/// private types, `type nonrec`, exceptions, module types, functor types,
+/// `with` constraints, inclusions, recursive modules and classes denote
+/// nothing yet.
+theory Language.OCaml.Typing.Modules.Signatures where
+
+open import Algebra.Permutation
+import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Container
+open import Data.List.Equality
+open import Data.List.Relation
+import Data.Maybe.Basic as Maybe
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Declarations
+open import Language.OCaml.Syntax.Flags
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.Terms
+open import Language.OCaml.Syntax.Types
+open import Language.OCaml.Typing.Basic
+open import Language.OCaml.Typing.Data
+open import Language.OCaml.Typing.Denotation
+open import Logic.Binding.Applications
+open import Logic.Binding.Interpretation
+import Logic.Binding.Term as Named
+open import Logic.Separation.Basic
+open import Logic.Separation.Later
+open import Sets.Set.Basic
+
+/// Module types.
+section Module types
+
+/// A realisation of the type components of a module: the denotation of
+/// each type constructor and submodule by its name and name space. A
+/// submodule's denotation holds the realisation of its own components, as
+/// `Components ξ`.
+alias realisation α β = list (component_name × type_denotation α β)
+
+/// A module type: the semantic type of modules at each realisation of
+/// their type components.
+alias module_type α β = realisation α β → semantic_type α β
+
+/// The specification of the components of a structure: at each
+/// realisation, the assertion that a list of components meets it.
+alias component_specification α β = realisation α β → components β → set (α × ℕ)
+
+/// Signature denotations.
+section Denotations
+
+/// What a term of a signature denotes.
+data signature_denotation α β
+  /// A type expression or a path: its denotation as a type.
+  = TypeDenotation (type_denotation α β)
+  /// The kind of an abstract type, which has no constructors or fields.
+  | AbstractType
+  /// A type declaration: the name of the type constructor and the
+  /// denotations it admits.
+  | DeclaredType name (type_denotation α β → prop)
+  /// A value description: the name and type of the value.
+  | DeclaredValue name (semantic_type α β)
+  /// A chain of signature items: the specification of the components of
+  /// the structures meeting it.
+  | Specification (component_specification α β)
+  /// A module type expression: its module type.
+  | ModuleType (module_type α β)
+  /// The scope node of a binder: the denotations of its subterms.
+  | Subterms (list (signature_denotation α β))
+  /// A binder: the denotation given to its atom and that of its body.
+  | Bound (type_denotation α β) (signature_denotation α β)
+
+/// The meaning of a term of a signature: in each environment of type
+/// variables, the set of its denotations.
+alias signature_meaning α β = type_environment α β → signature_denotation α β → prop
+
+/// The meaning of a term in the interpretation: a relation from the
+/// meanings of the subterms applied after it to its own meaning.
+alias signature_relation α β = list (signature_meaning α β) → signature_meaning α β
+
+/// The meaning of a term as a type in an environment: the type
+/// denotations it has.
+def type_meanings : signature_meaning α β → type_environment α β → denotations α β where
+  type_meanings c env d = c env (TypeDenotation d)
+
+/// The environment of type variables with the named parameters of a type
+/// declaration bound to the argument types in order; an anonymous
+/// parameter `_` binds nothing.
+fun bind_parameters : list (Maybe.maybe name) → list (semantic_type α β) → type_environment α β → type_environment α β where
+  bind_parameters (Maybe.Just text # names) (t # types) env = bind_parameters names types env(text := t) |
+  bind_parameters (Maybe.Nothing # names) (t # types) env = bind_parameters names types env |
+  bind_parameters names types env = env
+
+/// The type former of a manifest type declaration with the named
+/// parameters: at as many argument types as parameters, the types its
+/// manifest denotes with the parameters bound to them.
+def manifest_former :
+    list (Maybe.maybe name) → (type_environment α β → denotations α β) → type_environment α β → type_former α β where
+  manifest_former names manifest env types t =
+    length types = length names ∧ manifest (bind_parameters names types env) (Proper t)
+
+/// The binder chain of a scope: `scoped e xs ds` when `e` binds atoms
+/// denoted by `xs` in order around a scope node whose subterms denote `ds`.
+fun scoped : signature_denotation α β → list (type_denotation α β) → list (signature_denotation α β) → prop where
+  scoped (Bound x inner) (y # ys) ds = x = y ∧ scoped inner ys ds |
+  scoped (Subterms es) [] ds = es = ds |
+  scoped e xs ds = ⊥
+
+/// The realisation gives each declared type constructor, in order, the
+/// denotation of its atom, which the declaration admits.
+fun realises : realisation α β → list (signature_denotation α β) → list (type_denotation α β) → prop where
+  realises realised [] [] = ⊤ |
+  realises realised (DeclaredType text admits # declared) (x # xs) =
+    admits x ∧ lookup (text, TypeNamespace) realised = Maybe.Just x ∧ realises realised declared xs |
+  realises realised declared xs = ⊥
+
+context PersistentStepIndexedLogic where
+  include Notation
+
+  section Specifications
+
+  /// The components meeting `val x : t`, for the value named `text`: the
+  /// component of that name has the type `t`.
+  def value_component : name → semantic_type α β → components β → set (α × ℕ) where
+    value_component text t cs = ∃ₐw. ⌜lookup (text, ValueNamespace) cs = Maybe.Just w⌝ ⋆ t w
+
+  /// The components meeting `module M : S`, for the module named `text`
+  /// whose atom denotes `x`: the realisation's submodule of that name is
+  /// `x`, which holds the realisation of its own components, and the
+  /// component of that name has the module type of `S` there.
+  def module_component : name → module_type α β → type_denotation α β → component_specification α β where
+    module_component text signature x realised cs =
+      ∃ₐinner w. ⌜x = Components inner ∧ lookup (text, ModuleNamespace) realised = Maybe.Just x ∧
+        lookup (text, ModuleNamespace) cs = Maybe.Just w⌝ ⋆ signature inner w
+
+  /// The module type of the structures whose components meet a
+  /// specification.
+  def structures_meeting : component_specification α β → module_type α β where
+    structures_meeting specified realised v = ∃ₐcs. ⌜v = ModuleComponents cs⌝ ⋆ specified realised cs
+
+  /// The denotations admitted by an abstract type constructor with `n`
+  /// parameters: the type formers obeying the laws that give types only at
+  /// `n` arguments.
+  def abstract_former : ℕ → type_denotation α β → prop where
+    abstract_former n x =
+      (∃former. x = Former former ∧ ∀types t. former types t ⇒ length types = n) ∧ denotation_laws x
+
+  section Rules
+
+  /// What a declaration node denotes: the kind of an abstract type; a value
+  /// described by `val` with the type its type expression denotes; and a
+  /// public type constructor without constraints, either abstract, which
+  /// admits every type former of its arity obeying the laws, or manifest,
+  /// which admits only the type former of its manifest. Every other form
+  /// denotes nothing yet.
+  fun declaration_rule : declaration_symbol → signature_relation α β where
+    declaration_rule AbstractKind [] env d = d = AbstractType |
+    declaration_rule (ValueDescription text Maybe.Nothing) [value_type] env d =
+      ∃t. value_type env (TypeDenotation (Proper t)) ∧ d = DeclaredValue text t |
+    declaration_rule (TypeDeclaration text parameters Public constraints False) [kind] env d =
+      constraints = 0 ∧ kind env AbstractType ∧ d = DeclaredType text (abstract_former (length parameters)) |
+    declaration_rule (TypeDeclaration text parameters Public constraints True) [kind; manifest] env d =
+      constraints = 0 ∧ kind env AbstractType ∧
+        d = DeclaredType text (· = Former (manifest_former (map parameter_variable parameters)
+          (type_meanings manifest) env)) |
+    declaration_rule f cs env d = ⊥
+
+  /// What a signature item denotes, as the specification of the components
+  /// it and the rest of its chain describe: a value of the type its
+  /// description gives; a recursive group of type declarations whose atoms
+  /// the realisation gives, as the declarations admit; a module of the
+  /// module type of its signature at the realisation's submodule of its
+  /// name, which its atom denotes; and nothing more at the end of the chain.
+  /// A floating attribute denotes what the rest does, and every other item
+  /// nothing yet.
+  fun item_rule : item_form → signature_relation α β where
+    item_rule Value [description; rest] env d =
+      ∃text t x specified. description env (DeclaredValue text t) ∧ rest env (Bound x (Specification specified)) ∧
+        d = Specification (λrealised cs. value_component text t cs ⋆ specified realised cs) |
+    item_rule (TypeDefinitions Recursive) [group] env d =
+      ∃e xs declared specified. group env e ∧ scoped e xs (declared ++ [Specification specified]) ∧
+        d = Specification (λrealised cs. ⌜realises realised declared xs⌝ ⋆ specified realised cs) |
+    item_rule (ModuleSpecification (Maybe.Just text)) [signature; rest] env d =
+      ∃M x specified. signature env (ModuleType M) ∧ rest env (Bound x (Specification specified)) ∧
+        d = Specification (λrealised cs. module_component text M x realised cs ⋆ specified realised cs) |
+    item_rule (FloatingAttribute attribute) [rest] env d = rest env d |
+    item_rule EndOfItems [] env d = d = Specification (λrealised cs. emp) |
+    item_rule f cs env d = ⊥
+
+  /// What a module type node denotes: a signature the module type of the
+  /// structures meeting its items. Every other module type denotes nothing
+  /// yet.
+  fun module_rule : module_form → signature_relation α β where
+    module_rule Signature [items] env d =
+      ∃specified. items env (Specification specified) ∧ d = ModuleType (structures_meeting specified) |
+    module_rule f cs env d = ⊥
+
+  /// What a node denotes, given the meanings of its subterms: as a type,
+  /// what the rules of type expressions give; a declaration, a module type
+  /// or an item what its rule gives; a scope node the denotations of its
+  /// subterms; and an attributed node what the node attributed does.
+  fun signature_rule : symbol → signature_relation α β where
+    signature_rule f cs env (TypeDenotation d) = type_meaning env f [type_meanings c env | c ← cs] d |
+    signature_rule (Declaration f) cs env d = declaration_rule f cs env d |
+    signature_rule (Module f) cs env d = module_rule f cs env d |
+    signature_rule (Item f) cs env d = item_rule f cs env d |
+    signature_rule Scope cs env d = ∃ds. d = Subterms ds ∧ related (λc e. c env e) cs ds |
+    signature_rule (Attributed attributes) [c] env d = c env d |
+    signature_rule f cs env d = ⊥
+
+  section Interpretation
+
+  /// The algebra of signature denotations. A term denotes a relation from
+  /// the meanings of the subterms applied after it to its own meaning; an
+  /// atom denotes as a type what the valuation gives it, and a binder gives
+  /// its atom some denotation obeying the laws and records it beside the
+  /// body's.
+  def signature_algebra : semantic_algebra symbol (type_denotation α β) (signature_relation α β) where
+    signature_algebra =
+      mk_semantic_algebra signature_rule (λf a cs. f (a [] # cs))
+        (λbody cs env d. cs = [] ∧ ∃x inner. d = Bound x inner ∧ denotation_laws x ∧ body x [] env inner)
+        (λx cs env d. cs = [] ∧ d = TypeDenotation x)
+
+  /// `signature_denotes valuation t env d`: the term `t` of a signature
+  /// denotes `d` when the atoms have the denotations `valuation` gives and
+  /// the type variables the semantic types `env` gives.
+  def signature_denotes : eq β ⇒ type_valuation α β → term β → signature_meaning α β where
+    signature_denotes valuation t = interpret signature_algebra valuation t []
+
+  /// `module_type_of valuation S M`: the signature `S` denotes the module
+  /// type `M` in every environment of type variables.
+  def module_type_of : eq β ⇒ type_valuation α β → term β → module_type α β → prop where
+    module_type_of valuation signature M = ∀env. signature_denotes valuation signature env (ModuleType M)
+
+  /// An application spine denotes what its head denotes, given the
+  /// meanings of its arguments in order.
+  lemma interpret_signature_algebra_applications:
+    fixes β : {eq}
+      and head : term β
+      and valuation : type_valuation α β
+    shows interpret signature_algebra valuation (applications head ts) cs =
+      interpret signature_algebra valuation head ([interpret signature_algebra valuation t [] | t ← ts] ++ cs)
+  by (induct ts arbitrary: head cs) (simp add: signature_algebra.def)
+
+  /// A node denotes what its symbol's rule gives from the meanings of its
+  /// subterms.
+  lemma signature_denotes_node:
+    fixes β : {eq}
+      and ts : list (term β)
+    shows signature_denotes valuation (node f ts) env d =
+      signature_rule f [signature_denotes valuation t | t ← ts] env d
+  by (simp add: signature_denotes.def node.def interpret_signature_algebra_applications)
+    (simp add: signature_algebra.def)
+
+  /// An atom denotes as a type what the valuation gives it.
+  lemma signature_denotes_var:
+    fixes β : {eq}
+      and valuation : type_valuation α β
+    shows signature_denotes valuation (Named.var x) env d = d = TypeDenotation (valuation x)
+  by (simp add: signature_denotes.def signature_algebra.def)
+
+  /// A binder denotes a denotation obeying the laws, given to its atom,
+  /// beside what its body denotes with the atom so valued.
+  lemma signature_denotes_bind:
+    fixes β : {eq}
+      and t : term β
+    shows signature_denotes valuation (Named.bind x t) env d =
+      ∃y inner. d = Bound y inner ∧ denotation_laws y ∧ signature_denotes valuation(x := y) t env inner
+  by (simp add: signature_denotes.def signature_algebra.def)
+
+  /// Denotations depend only on the valuation of free atoms.
+  theorem signature_denotes_agree:
+      fixes β : {eq}
+        and t : term β
+    assumes ∀x ∈ Named.free t. valuation x = other x
+      shows signature_denotes valuation t = signature_denotes other t
+  using interpret_agree[OF assms]
+  by (simp add: signature_denotes.def)
+
+  /// Renaming atoms renames their denotations: denotations are invariant
+  /// under permutations of atoms, and so under α-equivalence.
+  theorem signature_denotes_permute:
+    fixes β : {eq}
+      and t : term β
+      and permutation : perm β
+    shows signature_denotes valuation (Named.permute permutation t) =
+      signature_denotes (valuation ∘ apply permutation) t
+  by (simp add: signature_denotes.def interpret_permute)
+
+  /// A term denotes as a type in a signature exactly what it denotes as a
+  /// type expression, whatever the meanings of the subterms applied after
+  /// it.
+  lemma interpret_signature_algebra_type:
+    fixes β : {eq}
+      and t : term β
+    shows ∀(valuation : type_valuation α β) cs env d.
+      interpret signature_algebra valuation t cs env (TypeDenotation d) =
+        interpret (type_algebra env) valuation t [type_meanings c env | c ← cs] d
+  proof (induct t rule: Named.term_induct)
+    case var
+    show ?case
+      by (simp add: signature_algebra.def type_algebra.def map_eq_nil)
+  next
+    case const
+    show ?case
+      by (simp add: signature_algebra.def type_algebra.def)
+  next
+    case (app left right)
+    have argument: type_meanings (interpret signature_algebra valuation right []) env =
+        interpret (type_algebra env) valuation right []
+      for valuation : type_valuation α β
+      and env : type_environment α β
+      using app(2) by (auto simp: type_meanings.def)
+    show ?case
+      using app(1) argument by (simp add: signature_algebra.def type_algebra.def)
+  next
+    case bind
+    show ?case
+      by (simp add: signature_algebra.def type_algebra.def)
+  qed
+
+  /// A type expression denotes as a type in a signature exactly what it
+  /// denotes as a type expression.
+  theorem signature_denotes_type:
+    fixes β : {eq}
+      and t : term β
+    shows signature_denotes valuation t env (TypeDenotation d) = denotes env valuation t d
+  by (simp add: signature_denotes.def denotes.def interpret_signature_algebra_type)
+
+  /// A signature `sig val x : int end` denotes the module type of the
+  /// structures whose component `x` is an integer.
+  example value_signature:
+    fixes β : {eq}
+      and valuation : type_valuation α β
+      and y : β
+      and text : name
+    shows module_type_of valuation
+      (node (Module Signature)
+        [value_item (value_description text Maybe.Nothing (node (Type TypeConstructor) [int_path]))
+          (Named.bind y end_of_items)])
+      (structures_meeting (λrealised cs. value_component text int_type cs ⋆ emp))
+  proof -
+    have described: signature_denotes valuation
+        (value_description text Maybe.Nothing (node (Type TypeConstructor) [int_path])) env
+        (DeclaredValue text int_type)
+      for env
+      by (auto simp: value_description.def signature_denotes_node signature_denotes_type int_path.def
+        denotes_predefined_application proper_types.def)
+    have rest: signature_denotes valuation (Named.bind y end_of_items) env
+        (Bound (Components []) (Specification (λrealised cs. emp)))
+      for env
+      by (simp add: signature_denotes_bind end_of_items.def signature_denotes_node)
+    show ?thesis
+      using described rest
+      by (simp add: module_type_of.def signature_denotes_node value_item.def) blast
+  qed
+
+  section Laws
+
+  /// The laws of a component specification: its assertion obeys the laws
+  /// at every realisation and list of components.
+  def specification_laws : component_specification α β → prop where
+    specification_laws specified = ∀realised cs. assertion_laws (specified realised cs)
+
+  /// The laws of a signature denotation: a type denotation, the type of a
+  /// value, a specification, the module type at every realisation, the
+  /// subterms of a scope and the atom and body of a binder obey the laws.
+  fun signature_denotation_laws : signature_denotation α β → prop where
+    signature_denotation_laws (TypeDenotation d) = denotation_laws d |
+    signature_denotation_laws (DeclaredValue text t) = semantic_type_laws t |
+    signature_denotation_laws (Specification specified) = specification_laws specified |
+    signature_denotation_laws (ModuleType M) = ∀realised. semantic_type_laws (M realised) |
+    signature_denotation_laws (Subterms ds) = ∀d ← ds. signature_denotation_laws d |
+    signature_denotation_laws (Bound x inner) = denotation_laws x ∧ signature_denotation_laws inner |
+    signature_denotation_laws d = ⊤
+
+  /// The laws of a meaning in an environment: from subterms whose
+  /// denotations there obey the laws it gives only denotations that obey
+  /// them.
+  def signature_meaning_laws : type_environment α β → signature_relation α β → prop where
+    signature_meaning_laws env f =
+      ∀cs d. (∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e) ⇒ f cs env d ⇒ signature_denotation_laws d
+
+  /// The components meeting `val x : t` obey the laws when `t` does.
+  lemma value_component_laws:
+    assumes semantic_type_laws t
+      shows assertion_laws (value_component text t cs)
+  using assms
+  by (auto simp: value_component.def semantic_type_laws.def
+    intro!: assertion_laws_existential assertion_laws_pure_separating)
+
+  /// The components meeting `module M : S` obey the laws when the module
+  /// type of `S` does at every realisation.
+  lemma module_component_laws:
+    assumes ∀realised. semantic_type_laws (M realised)
+      shows assertion_laws (module_component text M x realised cs)
+  using assms
+  by (auto simp: module_component.def semantic_type_laws.def
+    intro!: assertion_laws_existential assertion_laws_pure_separating)
+
+  /// The structures meeting a specification obeying the laws have a module
+  /// type obeying them.
+  lemma structures_meeting_laws:
+    assumes specification_laws specified
+      shows semantic_type_laws (structures_meeting specified realised)
+  using assms
+  by (auto simp: structures_meeting.def semantic_type_laws.def specification_laws.def
+    intro!: assertion_laws_existential assertion_laws_pure_separating)
+
+  /// The subterms of a scope whose binder chain obeys the laws obey them.
+  lemma scoped_laws:
+    assumes scoped e xs ds
+        and signature_denotation_laws e
+      shows ∀d ← ds. signature_denotation_laws d
+  using assms
+  by (induct e xs ds rule: scoped.induct) auto
+
+  /// Subterms related to their denotations obeying the laws give
+  /// denotations obeying them.
+  lemma related_laws:
+    assumes related (λc e. c env e) cs ds
+        and ∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e
+      shows ∀d ← ds. signature_denotation_laws d
+  using assms
+  proof (induct cs arbitrary: ds)
+    case Nil
+    then show ?case
+      by simp
+  next
+    case (Cons c rest others)
+    then show ?case
+      by (cases others) auto
+  qed
+
+  /// Subterms whose denotations obey the laws have type meanings whose
+  /// denotations obey them.
+  lemma type_meanings_laws:
+    assumes ∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e
+      shows ∀c ← [type_meanings c env | c ← cs]. ∀e. c e ⇒ denotation_laws e
+  using assms
+  by (induct cs) (auto simp: type_meanings.def)
+
+  /// A declaration node denotes something obeying the laws when its
+  /// subterms do.
+  lemma declaration_rule_laws:
+    assumes declaration_rule f cs env d
+        and ∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e
+      shows signature_denotation_laws d
+  using assms
+  by (induct f cs env d rule: declaration_rule.induct) auto
+
+  /// An item node denotes something obeying the laws when its subterms do.
+  lemma item_rule_laws:
+    assumes item_rule f cs env d
+        and ∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e
+      shows signature_denotation_laws d
+  using assms
+  by (induct f cs env d rule: item_rule.induct)
+    (auto simp: specification_laws.def dest!: scoped_laws
+      intro!: assertion_laws_separating assertion_laws_pure_separating assertion_laws_emp
+        value_component_laws module_component_laws)
+
+  /// A module type node denotes something obeying the laws when its
+  /// subterms do.
+  lemma module_rule_laws:
+    assumes module_rule f cs env d
+        and ∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e
+      shows signature_denotation_laws d
+  using assms
+  by (induct f cs env d rule: module_rule.induct) (auto intro: structures_meeting_laws)
+
+  /// A node of any symbol denotes something obeying the laws when its
+  /// subterms and the type variables do.
+  lemma signature_meaning_laws_rule:
+      fixes env : type_environment α β
+    assumes variables: ∀text. semantic_type_laws (env text)
+      shows signature_meaning_laws env (signature_rule f)
+  proof -
+    have types: ∀g cs d. (∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e) ⇒
+        type_meaning env g [type_meanings c env | c ← cs] d ⇒ denotation_laws d
+      using meaning_laws_type_meaning[OF variables] type_meanings_laws
+      by (simp add: meaning_laws.def) blast
+    have signature_denotation_laws d
+      if ∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e
+     and signature_rule f cs env d
+      for cs d
+      using types that
+      by (induct f cs env d rule: signature_rule.induct)
+        (auto simp: type_meanings.def dest: declaration_rule_laws item_rule_laws module_rule_laws related_laws)
+    then show ?thesis
+      by (simp add: signature_meaning_laws.def)
+  qed
+
+  /// Applying a meaning that obeys the laws to an argument that obeys them
+  /// gives a meaning that obeys them.
+  lemma signature_meaning_laws_application:
+      fixes env : type_environment α β
+    assumes head: signature_meaning_laws env f
+        and argument: signature_meaning_laws env a
+      shows signature_meaning_laws env (λcs. f (a [] # cs))
+  proof -
+    have none: ∀c ← ([] : list (signature_meaning α β)). ∀e. c env e ⇒ signature_denotation_laws e
+      by simp
+    have ∀cs d. (∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e) ⇒ a cs env d ⇒ signature_denotation_laws d
+      using argument by (simp add: signature_meaning_laws.def)
+    then have argument_laws: ∀e. a [] env e ⇒ signature_denotation_laws e
+      using none by iprover
+    have head_laws: ∀cs d. (∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e) ⇒ f cs env d ⇒
+        signature_denotation_laws d
+      using head by (simp add: signature_meaning_laws.def)
+    have signature_denotation_laws d
+      if subterms: ∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e
+     and f (a [] # cs) env d
+      for cs d
+    proof -
+      have ∀c ← a [] # cs. ∀e. c env e ⇒ signature_denotation_laws e
+        using argument_laws subterms by simp
+      then show ?thesis
+        using head_laws that(2) by iprover
+    qed
+    then show ?thesis
+      by (simp add: signature_meaning_laws.def)
+  qed
+
+  /// Every denotation of a term of a signature obeys the laws when the type
+  /// variables and the atoms denote types and type formers obeying them.
+  theorem signature_denotes_laws:
+      fixes β : {eq}
+        and t : term β
+    assumes variables: ∀text. semantic_type_laws (env text)
+        and atoms: ∀x. denotation_laws (valuation x)
+        and signature_denotes valuation t env d
+      shows signature_denotation_laws d
+  proof -
+    have ∀(valuation : type_valuation α β). (∀x. denotation_laws (valuation x)) ⇒
+        signature_meaning_laws env (interpret signature_algebra valuation t)
+    proof (induct t rule: Named.term_induct)
+      case var
+      then show ?case
+        by (auto simp: signature_algebra.def signature_meaning_laws.def)
+    next
+      case const
+      show ?case
+        using variables by (simp add: signature_algebra.def signature_meaning_laws_rule)
+    next
+      case app
+      then show ?case
+        by (simp add: signature_algebra.def signature_meaning_laws_application)
+    next
+      case (bind a body)
+      have bound: signature_meaning_laws env (interpret signature_algebra assigned (Named.bind a body))
+        if lawful: ∀x. denotation_laws (assigned x)
+        for assigned : type_valuation α β
+      proof -
+        have none: ∀c ← ([] : list (signature_meaning α β)). ∀e. c env e ⇒ signature_denotation_laws e
+          by simp
+        have signature_denotation_laws (Bound y e)
+          if atom: denotation_laws y
+         and body_denotes: interpret signature_algebra assigned(a := y) body [] env e
+          for y e
+        proof -
+          have ∀x. denotation_laws (assigned(a := y) x)
+          proof
+            fix x
+            show denotation_laws (assigned(a := y) x)
+              using lawful atom by (cases x = a; simp)
+          qed
+          then have signature_meaning_laws env (interpret signature_algebra assigned(a := y) body)
+            using bind by iprover
+          then have ∀cs d. (∀c ← cs. ∀e. c env e ⇒ signature_denotation_laws e) ⇒
+              interpret signature_algebra assigned(a := y) body cs env d ⇒ signature_denotation_laws d
+            by (simp add: signature_meaning_laws.def)
+          then have signature_denotation_laws e
+            using none body_denotes by iprover
+          then show ?thesis
+            using atom by simp
+        qed
+        then show ?thesis
+          by (auto simp: signature_algebra.def signature_meaning_laws.def)
+      qed
+      show ?case
+        using bound by iprover
+    qed
+    then have every: ∀cs e. (∀c ← cs. ∀e'. c env e' ⇒ signature_denotation_laws e') ⇒
+        interpret signature_algebra valuation t cs env e ⇒ signature_denotation_laws e
+      using atoms by (simp add: signature_meaning_laws.def) blast
+    have none: ∀c ← ([] : list (signature_meaning α β)). ∀e. c env e ⇒ signature_denotation_laws e
+      by simp
+    have interpret signature_algebra valuation t [] env d
+      using assms(3) by (simp add: signature_denotes.def)
+    then show ?thesis
+      using every none by iprover
+  qed
+
+  /// A signature's module type obeys the laws at every realisation when the
+  /// atoms denote types and type formers obeying them.
+  corollary module_type_of_laws:
+      fixes β : {eq}
+        and S : term β
+    assumes atoms: ∀x. denotation_laws (valuation x)
+        and module_type_of valuation S M
+      shows semantic_type_laws (M realised)
+  proof -
+    have ∃(env : type_environment α β). ∀text. semantic_type_laws (env text)
+      using semantic_type_laws_unit by blast
+    then obtain env : type_environment α β where variables: ∀text. semantic_type_laws (env text)
+      by blast
+    have signature_denotes valuation S env (ModuleType M)
+      using assms(2) by (simp add: module_type_of.def)
+    then have signature_denotation_laws (ModuleType M)
+      by (rule signature_denotes_laws[OF variables atoms])
+    then show ?thesis
+      by simp
+  qed
+  section Modules meeting a signature
+
+  /// The semantic type of the modules meeting a signature: those of one of
+  /// its module types at some realisation. A signature with abstract types
+  /// has a module type for each denotation of their atoms, each requiring
+  /// the realisation to give those atoms' denotations, so the existential
+  /// over module types and realisations leaves the type components unknown:
+  /// this is the type of a module sealed by the signature, whose clients
+  /// know its type components only through the signature.
+  def signature_type : eq β ⇒ type_valuation α β → term β → semantic_type α β where
+    signature_type valuation signature v = ∃ₐM realised. ⌜module_type_of valuation signature M⌝ ⋆ M realised v
+
+  /// A module of one of a signature's module types, at some realisation,
+  /// has the type of the signature.
+  lemma signature_type_intro:
+      fixes β : {eq}
+        and S : term β
+    assumes module_type_of valuation S M
+      shows M realised v ⊢ signature_type valuation S v
+  using Indexed.pure_frame_intro[OF assms]
+  by (auto simp: signature_type.def subset.def)
+
+  /// The type of a signature obeys the laws when its atoms denote types and
+  /// type formers obeying them.
+  theorem semantic_type_laws_signature_type:
+      fixes β : {eq}
+        and S : term β
+    assumes atoms: ∀x. denotation_laws (valuation x)
+      shows semantic_type_laws (signature_type valuation S)
+  proof -
+    have module_laws: assertion_laws (M realised v) if module_type_of valuation S M for M realised v
+      using module_type_of_laws[OF atoms that] by (simp add: semantic_type_laws.def)
+    have assertion_laws (⌜module_type_of valuation S M⌝ ⋆ M realised v) for M realised v
+      using module_laws by (blast intro: assertion_laws_pure_separating)
+    then show ?thesis
+      by (auto simp: semantic_type_laws.def signature_type.def intro!: assertion_laws_existential)
+  qed
+
+end

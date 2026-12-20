@@ -1,0 +1,829 @@
+/// Contextual specifications of sequential OCaml computations.
+///
+/// A specification describes what a computation hands to its caller on a
+/// return and on a raise. It is proved under the caller's actual frames, so
+/// an effect always sees the handlers that surround its performance. What
+/// those frames owe ([`OCamlProgramLogic.continuation`]) is an assertion held
+/// beside the precondition, so a frame passes through a computation
+/// ([`OCamlProgramLogic.contextual_frame`]). A specification is an entailment
+/// of the [contextual assertion][`OCamlProgramLogic.contextual_assertion`],
+/// which states it inside the logic, as a function's contract does. The two
+/// continuations here preserve the domain and its local storage.
+theory Language.OCaml.ProgramLogic.Context where
+
+open import Algebra.Permutation
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.List.Permutation
+import Data.List.Relation as Relation
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Memory.Sequential
+open import Language.OCaml.ProgramLogic.Basic
+open import Language.OCaml.ProgramLogic.Lifting
+open import Language.OCaml.Semantics.Bindings
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Constants
+open import Language.OCaml.Semantics.Control
+open import Language.OCaml.Semantics.Gather
+open import Language.OCaml.Semantics.Language
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Policy
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Derived
+open import Language.OCaml.Syntax.Notation
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.Terms
+import Logic.Binding.Term as Named
+open import Logic.Separation.Basic
+open import Logic.Separation.Later
+open import Logic.Separation.Partial
+open import Sets.Set.Basic
+
+context includes MachineNotation where
+
+  /// A gather transition preserves the state, starts no thread and is
+  /// the only step available to its source thread.
+  lemma gather_pure_step:
+      fixes α : {eq}
+    assumes transition: gather_transition p ⟨c; K⟩ ⟨c'; K'⟩
+      shows pure_step p M (mk_thread c K V domain storage) (mk_thread c' K' V domain storage)
+  using gather_only_step[OF transition] head_step_unfinished[OF gather_transition_head[OF transition]]
+  by (auto simp: pure_step.def thread_result.def)
+
+  /// A control transition preserves the state, starts no thread and is
+  /// the only step available to its source thread.
+  lemma control_pure_step:
+      fixes α : {eq}
+    assumes transition: control_transition p ⟨c; K⟩ ⟨c'; K'⟩
+      shows pure_step p M (mk_thread c K V domain storage) (mk_thread c' K' V domain storage)
+  using control_only_step[OF transition] head_step_unfinished[OF control_transition_head[OF transition]]
+  by (auto simp: pure_step.def thread_result.def)
+
+  /// A transition of a variable binding preserves the state, starts no
+  /// thread and is the only step available to its source thread.
+  lemma binding_pure_step:
+      fixes α : {eq}
+    assumes transition: binding_transition ⟨c; K⟩ ⟨c'; K'⟩
+      shows pure_step p M (mk_thread c K V domain storage) (mk_thread c' K' V domain storage)
+  using binding_only_step[OF transition] transition
+  by (auto simp: pure_step.def thread_result.def binding_transition.cases finished.simps)
+
+  /// Entering a single variable binding is an inspection with no condition
+  /// on the memory that keeps the state: its successors evaluate the bound
+  /// expression under the frame of each opening of the binding's scope.
+  lemma let_entry_inspecting:
+      fixes α : {eq}
+    assumes lawful: lawful_policy p
+      shows inspecting p (mk_thread (Evaluating (variable_let location n z rhs body) env) K () domain storage) (λm. ⊤)
+        (λs u. ∃ys w e. scope ys [node (Pattern (VariablePattern n)) [Named.var w]; e] =
+            scope [z] [node (Pattern (VariablePattern n)) [Named.var z]; body] ∧
+          u = mk_thread (Evaluating rhs env) (Binding (variable_group location n w rhs e) env [] [0] # K) () domain storage)
+        identity
+  proof -
+    have written: ∃ys w e. scope ys [node (Pattern (VariablePattern n)) [Named.var w]; e] =
+        scope [z] [node (Pattern (VariablePattern n)) [Named.var z]; body]
+      by blast
+    show ?thesis
+      using let_only_step[OF lawful] written
+      by (auto simp: inspecting.def thread_result.def finished.simps)
+  qed
+end
+
+context OCamlProgramLogic where
+  include MachineNotation
+
+  include Logic.Program.Notation
+
+  /// What the caller's frames `K` owe a computation: returning a value with
+  /// `R` and raising an exception with `X` each satisfy the final
+  /// postcondition `Q` under `K`. One resource serves both branches, as
+  /// exactly one of them runs, so a frame of the computation reaches both.
+  def continuation : stack α → ℕ → value α → (outcome α → set (ρ × ℕ)) →
+      (value α → set (ρ × ℕ)) → (value α → set (ρ × ℕ)) → set (ρ × ℕ) where
+    continuation K domain storage Q R X =
+      (∀ₐv. R v −∗ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}) ∩
+        ∀ₐx. X x −∗ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+
+  /// The assertion that the control `c` satisfies its caller whenever
+  /// returning a value with `R` and raising an exception with `X` do so:
+  /// under every frame stack and final postcondition, the continuation
+  /// there yields the judgement of `c`.
+  def contextual_assertion : control α → ℕ → value α → (value α → set (ρ × ℕ)) →
+      (value α → set (ρ × ℕ)) → set (ρ × ℕ) where
+    contextual_assertion c domain storage R X =
+      ∀ₐ K Q. continuation K domain storage Q R X −∗ 𝒲𝒫 mk_thread c K () domain storage {Q}
+
+  /// The source weakest precondition at the current domain and local storage,
+  /// with postconditions for normal return and an uncaught exception.
+  bundle SourceWPNotation where
+    notation source_weakest_precondition : "𝒲𝒫" "[" d:0 "," s:0 "]" c:0 "{" R:0 "," X:0 "}" at 1001 =
+      contextual_assertion c d s R X
+  end
+
+  include SourceWPNotation
+
+  /// Starting from `P`, the control `c` satisfies its caller whenever
+  /// returning a value with `R` and raising an exception with `X` do so.
+  /// The caller chooses the frame stack and the final postcondition, and
+  /// its continuation is an assertion held beside `P`.
+  def contextual : control α → ℕ → value α → set (ρ × ℕ) →
+      (value α → set (ρ × ℕ)) → (value α → set (ρ × ℕ)) → prop where
+    contextual c domain storage P R X = P ⊢ 𝒲𝒫[domain, storage] c {R, X}
+
+  /// The continuation is closed, as the judgement is.
+  lemma closed_continuation:
+    shows indexed_closed join units (continuation K domain storage Q R X)
+  proof -
+    have indexed_closed join units (R v −∗ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}) for v
+      using Logic.Program.closed_partial_weakest
+      by (simp add: indexed_closed.def Indexed.closed_wand)
+    moreover have indexed_closed join units (X x −∗ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}) for x
+      using Logic.Program.closed_partial_weakest
+      by (simp add: indexed_closed.def Indexed.closed_wand)
+    ultimately show ?thesis
+      by (simp add: continuation.def indexed_closed.def Indexed.closed_universal Indexed.closed_intersection)
+  qed
+
+  /// The contextual assertion is closed, as the judgement is.
+  lemma closed_contextual_assertion:
+    shows indexed_closed join units (contextual_assertion c domain storage R X)
+  proof -
+    have indexed_closed join units
+        (continuation K domain storage Q R X −∗ 𝒲𝒫 mk_thread c K () domain storage {Q}) for K Q
+      using Logic.Program.closed_partial_weakest
+      by (simp add: indexed_closed.def Indexed.closed_wand)
+    then show ?thesis
+      by (simp add: contextual_assertion.def indexed_closed.def Indexed.closed_universal)
+  qed
+
+  /// A contextual specification holds exactly when its precondition beside
+  /// every continuation yields the judgement.
+  lemma contextual_iff:
+    shows contextual c domain storage P R X ⇔
+      ∀K Q. P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 mk_thread c K () domain storage {Q}
+  proof -
+    have contextual c domain storage P R X ⇔
+        ∀K Q. P ⊢ continuation K domain storage Q R X −∗ 𝒲𝒫 mk_thread c K () domain storage {Q}
+      by (auto simp: contextual.def contextual_assertion.def universal.def subset.def)
+    then show ?thesis
+      by (simp add: Indexed.separating_adjunction)
+  qed
+
+  /// A returned value and its resources, beside the continuation, satisfy
+  /// the final postcondition.
+  lemma continuation_return:
+    shows R v ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+  proof -
+    have continuation K domain storage Q R X ⊢ R v −∗ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+      by (auto simp: continuation.def universal.def subset.def)
+    then have continuation K domain storage Q R X ⋆ R v ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+      by (simp only: Indexed.separating_adjunction)
+    then show ?thesis
+      by (simp add: Indexed.separating_commutative)
+  qed
+
+  /// A raised exception and its resources, beside the continuation,
+  /// satisfy the final postcondition.
+  lemma continuation_raise:
+    shows X x ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+  proof -
+    have continuation K domain storage Q R X ⊢ X x −∗ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+      by (auto simp: continuation.def universal.def subset.def)
+    then have continuation K domain storage Q R X ⋆ X x ⊢ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+      by (simp only: Indexed.separating_adjunction)
+    then show ?thesis
+      by (simp add: Indexed.separating_commutative)
+  qed
+
+  /// An assertion that, beside each returned and each raised resource,
+  /// satisfies the final postcondition is a continuation.
+  lemma continuation_intro:
+    assumes normal: ∀v. R v ⋆ M ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+        and exceptional: ∀x. X x ⋆ M ⊢ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+      shows M ⊢ continuation K domain storage Q R X
+  proof -
+    have returns: M ⊢ R v −∗ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q} for v
+    proof -
+      have M ⋆ R v ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+        using normal
+        by (simp add: Indexed.separating_commutative)
+      then show ?thesis
+        by (simp add: Indexed.separating_adjunction)
+    qed
+    have raises: M ⊢ X x −∗ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q} for x
+    proof -
+      have M ⋆ X x ⊢ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+        using exceptional
+        by (simp add: Indexed.separating_commutative)
+      then show ?thesis
+        by (simp add: Indexed.separating_adjunction)
+    qed
+    show ?thesis
+      using returns raises
+      by (auto simp: continuation.def universal.def subset.def)
+  qed
+
+  /// Weakening the assertions handed to a continuation strengthens it.
+  lemma continuation_monotone:
+    assumes normal: ∀v. R v ⊢ R' v
+        and exceptional: ∀x. X x ⊢ X' x
+      shows continuation K domain storage Q R' X' ⊢ continuation K domain storage Q R X
+  proof -
+    have returns: ∀v. R v ⋆ continuation K domain storage Q R' X' ⊢
+        𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+    proof
+      fix v
+      have framed: R v ⋆ continuation K domain storage Q R' X' ⊢ R' v ⋆ continuation K domain storage Q R' X'
+        by (rule Indexed.frame[OF normal[of v]])
+      show R v ⋆ continuation K domain storage Q R' X' ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+        by (rule subset_trans[OF framed continuation_return])
+    qed
+    have raises: ∀x. X x ⋆ continuation K domain storage Q R' X' ⊢
+        𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+    proof
+      fix x
+      have framed: X x ⋆ continuation K domain storage Q R' X' ⊢ X' x ⋆ continuation K domain storage Q R' X'
+        by (rule Indexed.frame[OF exceptional[of x]])
+      show X x ⋆ continuation K domain storage Q R' X' ⊢ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+        by (rule subset_trans[OF framed continuation_raise])
+    qed
+    show ?thesis
+      by (rule continuation_intro[OF returns raises])
+  qed
+
+  /// A contextual specification holds beside every continuation.
+  lemma contextual_elim:
+    assumes computation: contextual c domain storage P R X
+      shows P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 mk_thread c K () domain storage {Q}
+  using computation
+  by (simp only: contextual_iff; iprover)
+
+  /// A contextual specification can be used with any actual continuation
+  /// once its normal and exceptional branches have been verified there.
+  lemma weakest_context:
+    assumes computation: P ⊢ 𝒲𝒫[domain, storage] c {R, X}
+        and normal: ∀v. R v ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+        and exceptional: ∀v. X v ⊢ 𝒲𝒫 mk_thread (Raise v) K () domain storage {Q}
+      shows P ⊢ 𝒲𝒫 mk_thread c K () domain storage {Q}
+  proof -
+    have returning: R v ⋆ emp ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q} for v
+    proof -
+      have framed: R v ⋆ emp ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q} ⋆ emp
+        by (rule Indexed.frame[OF normal[of v]])
+      have closed: indexed_closed join units 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+        by (rule Logic.Program.closed_partial_weakest)
+      have right_unit: 𝒲𝒫 mk_thread (Return v) K () domain storage {Q} ⋆ emp =
+          𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+        by (rule Indexed.separating_right_unit[OF closed[simplified indexed_closed.def]])
+      show ?thesis
+        using framed by (simp only: right_unit)
+    qed
+    have raising: X x ⋆ emp ⊢ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q} for x
+    proof -
+      have framed: X x ⋆ emp ⊢ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q} ⋆ emp
+        by (rule Indexed.frame[OF exceptional[of x]])
+      have closed: indexed_closed join units 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+        by (rule Logic.Program.closed_partial_weakest)
+      have right_unit: 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q} ⋆ emp =
+          𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+        by (rule Indexed.separating_right_unit[OF closed[simplified indexed_closed.def]])
+      show ?thesis
+        using framed by (simp only: right_unit)
+    qed
+    have returns: ∀v. R v ⋆ emp ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+      by (intro; rule returning)
+    have raises: ∀x. X x ⋆ emp ⊢ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+      by (intro; rule raising)
+    have unit: P ⊢ P ⋆ emp
+      using Indexed.separating_unit_intro[of P]
+      by (simp add: Indexed.separating_commutative)
+    have framed: P ⋆ emp ⊢ P ⋆ continuation K domain storage Q R X
+      by (rule Indexed.separating_monotone[OF subset_refl continuation_intro[OF returns raises]])
+    have specified: contextual c domain storage P R X
+      using computation by (simp only: contextual.def)
+    show ?thesis
+      by (rule subset_trans[OF subset_trans[OF unit framed] contextual_elim[OF specified]])
+  qed
+
+  /// Strengthening the input assertion and weakening both output
+  /// assertions preserves a contextual specification.
+  lemma contextual_consequence:
+    assumes computation: contextual c domain storage P R X
+        and input: P' ⊢ P
+        and normal: ∀v. R v ⊢ R' v
+        and exceptional: ∀x. X x ⊢ X' x
+      shows contextual c domain storage P' R' X'
+  proof -
+    have usable: P' ⋆ continuation K domain storage Q R' X' ⊢ 𝒲𝒫 mk_thread c K () domain storage {Q} for K Q
+    proof -
+      have strengthened: P' ⋆ continuation K domain storage Q R' X' ⊢ P ⋆ continuation K domain storage Q R X
+        by (rule Indexed.separating_monotone[OF input continuation_monotone[OF normal exceptional]])
+      show ?thesis
+        by (rule subset_trans[OF strengthened contextual_elim[OF computation]])
+    qed
+    show ?thesis
+      using usable
+      by (simp only: contextual_iff; iprover)
+  qed
+
+  /// A return hands its value and resources to the normal continuation.
+  lemma contextual_return:
+    shows contextual (Return v) domain storage (R v) R X
+  using continuation_return
+  by (simp only: contextual_iff; iprover)
+
+  /// A raise hands its exception and resources to the exceptional continuation.
+  lemma contextual_raise:
+    shows contextual (Raise v) domain storage (X v) R X
+  using continuation_raise
+  by (simp only: contextual_iff; iprover)
+
+  /// An inspection with no condition on the memory, each of whose
+  /// successors the continuation under `K` verifies beside `P`, costs one
+  /// later, which the closed continuation passes.
+  lemma weakest_continued_inspecting:
+    assumes inspects: inspecting policy t (λm. ⊤) next change
+        and continues: ∀s t'. next s t' ⇒ P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 t' {Q}
+      shows ▷P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 t {Q}
+  proof -
+    have delayed: ▷P ⋆ continuation K domain storage Q R X ⊢ ▷(P ⋆ continuation K domain storage Q R X)
+      using Indexed.separating_monotone[OF subset_refl later_intro[OF closed_continuation]]
+      by (simp only: later_separating)
+    show ?thesis
+      by (rule subset_trans[OF delayed wp_thread_inspecting[OF inspects continues]])
+  qed
+
+  /// A pure step to a thread that the continuation under `K` verifies
+  /// beside `P` costs one later.
+  lemma weakest_continued_step:
+    assumes step: pure_step policy sequential_model t t'
+        and successor: P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 t' {Q}
+      shows ▷P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 t {Q}
+  using successor
+  by (auto intro: weakest_continued_inspecting[OF pure_step_inspecting[OF step]])
+
+  /// A verified pure step to a computation under the frames `K` costs one
+  /// later, which the closed continuation under `K` passes.
+  lemma weakest_contextual_step:
+    assumes step: pure_step policy sequential_model t (mk_thread c K () domain storage)
+        and computation: contextual c domain storage P R X
+      shows ▷P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 t {Q}
+  by (rule weakest_continued_step[OF step contextual_elim[OF computation]])
+
+  /// A verified pure transition under every suffix costs one later and
+  /// preserves both branches of the contextual specification.
+  lemma contextual_pure:
+    assumes step: ∀K. pure_step policy sequential_model (mk_thread c K () domain storage)
+            (mk_thread c' K () domain storage)
+        and successor: contextual c' domain storage P R X
+      shows contextual c domain storage (▷P) R X
+  proof -
+    have usable: ▷P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 mk_thread c K () domain storage {Q} for K Q
+    proof -
+      have transition: pure_step policy sequential_model (mk_thread c K () domain storage)
+          (mk_thread c' K () domain storage)
+        using step
+        by blast
+      show ?thesis
+        by (rule weakest_contextual_step[OF transition successor])
+    qed
+    show ?thesis
+      using usable
+      by (simp only: contextual_iff; iprover)
+  qed
+
+  /// A constructor that evaluates an operand under a new frame inherits the
+  /// operand's specification. The continuation of the constructor must give
+  /// that of the operand under the frame, and installing the frame costs one
+  /// later.
+  proposition contextual_bind:
+    assumes push: ∀K. pure_step policy sequential_model (mk_thread c K () domain storage)
+            (mk_thread e (caller_frame # K) () domain storage)
+        and operand: contextual e domain storage P R X
+        and continuing: ∀K Q. continuation K domain storage Q S Y ⊢
+          continuation (caller_frame # K) domain storage Q R X
+      shows contextual c domain storage (▷P) S Y
+  proof -
+    have usable: ▷P ⋆ continuation K domain storage Q S Y ⊢ 𝒲𝒫 mk_thread c K () domain storage {Q} for K Q
+    proof -
+      have pushed: pure_step policy sequential_model (mk_thread c K () domain storage)
+          (mk_thread e (caller_frame # K) () domain storage)
+        using push
+        by blast
+      have framed: continuation K domain storage Q S Y ⊢ continuation (caller_frame # K) domain storage Q R X
+        using continuing
+        by blast
+      show ?thesis
+        by (rule subset_trans[OF Indexed.separating_monotone[OF subset_refl framed]
+          weakest_contextual_step[OF pushed operand]])
+    qed
+    show ?thesis
+      using usable
+      by (simp only: contextual_iff; iprover)
+  qed
+
+  /// A frame held beside a computation is handed on, unchanged, to both of
+  /// its continuations.
+  theorem contextual_frame:
+    assumes computation: contextual c domain storage P R X
+      shows contextual c domain storage (P ⋆ M) (λv. R v ⋆ M) (λx. X x ⋆ M)
+  proof -
+    have usable: (P ⋆ M) ⋆ continuation K domain storage Q (λv. R v ⋆ M) (λx. X x ⋆ M) ⊢
+        𝒲𝒫 mk_thread c K () domain storage {Q} for K Q
+    proof -
+      let ?C = continuation K domain storage Q (λv. R v ⋆ M) (λx. X x ⋆ M)
+      have returning: R v ⋆ M ⋆ ?C ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q} for v
+        using continuation_return[where R = λv. R v ⋆ M and X = λx. X x ⋆ M and v = v]
+        by (simp only: Indexed.separating_associative)
+      have raising: X x ⋆ M ⋆ ?C ⊢ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q} for x
+        using continuation_raise[where R = λv. R v ⋆ M and X = λx. X x ⋆ M and x = x]
+        by (simp only: Indexed.separating_associative)
+      have returns: ∀v. R v ⋆ M ⋆ ?C ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+        using returning
+        by blast
+      have raises: ∀x. X x ⋆ M ⋆ ?C ⊢ 𝒲𝒫 mk_thread (Raise x) K () domain storage {Q}
+        using raising
+        by blast
+      have P ⋆ M ⋆ ?C ⊢ P ⋆ continuation K domain storage Q R X
+        by (rule Indexed.separating_monotone[OF subset_refl continuation_intro[OF returns raises]])
+      then have regrouped: (P ⋆ M) ⋆ ?C ⊢ P ⋆ continuation K domain storage Q R X
+        by (simp only: Indexed.separating_associative)
+      show ?thesis
+        by (rule subset_trans[OF regrouped contextual_elim[OF computation]])
+    qed
+    show ?thesis
+      using usable
+      by (simp only: contextual_iff; iprover)
+  qed
+
+  /// Evaluating an expression with an immediate step has the contextual
+  /// specification of its successor one step later.
+  lemma contextual_immediate:
+    assumes immediate: immediate_step env e c
+        and successor: contextual c domain storage P R X
+      shows contextual (Evaluating e env) domain storage (▷P) R X
+  proof -
+    have steps: ∀K. pure_step policy sequential_model (mk_thread (Evaluating e env) K () domain storage)
+        (mk_thread c K () domain storage)
+      by (intro; rule immediate_pure_step[OF immediate])
+    show ?thesis
+      by (rule contextual_pure[OF steps successor])
+  qed
+
+  /// An expression that returns `u` in one immediate step, such as an
+  /// atom, a constant, a function or a primitive, needs no resource: it
+  /// returns `u` a step later and never raises. This is the specification
+  /// of an immediate operand of a gathered node.
+  lemma contextual_immediate_value:
+    assumes immediate: immediate_step env e (Return u)
+      shows contextual (Evaluating e env) domain storage emp (λv. ▷⌜v = u⌝) (λx. ▷Y x)
+  proof -
+    have returned: contextual (Return u) domain storage (▷⌜u = u⌝) (λv. ▷⌜v = u⌝) (λx. ▷Y x)
+      by (rule contextual_return)
+    have delayed: emp ⊢ ▷▷⌜u = u⌝
+      using later_emp later_monotone[OF later_emp]
+      by (auto simp: Indexed.pure_true intro: subset_trans)
+    show ?thesis
+      by (rule contextual_consequence[OF contextual_immediate[OF immediate returned] delayed];
+        blast intro: subset_refl)
+  qed
+
+  /// A resolved local name returns the value found in its environment.
+  /// The path and the atom each take one step before the caller resumes.
+  lemma source_wp_local_value [wp]:
+    assumes found: atom_value env x = Just v
+        and returned: P ⊢ ▷▷R v
+      shows P ⊢ 𝒲𝒫[domain, storage] Evaluating (local_value x) env {R, X}
+  proof -
+    have path: immediate_step env (local_value x) (Evaluating (Named.var x) env)
+      by (simp only: local_value.def; rule immediate_step.intros(5))
+    have atom: immediate_step env (Named.var x) (Return v)
+      by (rule immediate_step.intros(1)[OF found])
+    have read: contextual (Evaluating (local_value x) env) domain storage (▷▷R v) R X
+      by (rule contextual_immediate[OF path contextual_immediate[OF atom contextual_return]])
+    show ?thesis
+      using returned read
+      by (auto simp: contextual.def intro: subset_trans)
+  qed
+
+  /// A literal returns its denoted value in a single evaluation step.
+  lemma source_wp_literal [wp]:
+    assumes returned: P ⊢ ▷R (constant_value c)
+      shows P ⊢ 𝒲𝒫[domain, storage] Evaluating (constant_expression c) env {R, X}
+  proof -
+    have step: immediate_step env (constant_expression c) (Return (constant_value c))
+      by (rule immediate_step.intros(2))
+
+    show ?thesis
+      using returned contextual_immediate[OF step contextual_return]
+      by (auto simp: contextual.def intro: subset_trans)
+  qed
+
+  /// Every deterministic sequence or handler transition costs one later.
+  lemma weakest_control_transition:
+    assumes transition: control_transition policy ⟨c; K⟩ ⟨c'; K'⟩
+        and successor: P ⊢ 𝒲𝒫 mk_thread c' K' () domain storage {Q}
+      shows ▷P ⊢ 𝒲𝒫 mk_thread c K () domain storage {Q}
+  by (rule subset_trans[OF later_monotone[OF successor] wp_thread_pure_step[OF control_pure_step[OF transition]]])
+
+  /// Taking a step to gather an operand costs one later.
+  lemma weakest_gather_transition:
+    assumes transition: gather_transition policy ⟨c; K⟩ ⟨c'; K'⟩
+        and successor: P ⊢ 𝒲𝒫 mk_thread c' K' () domain storage {Q}
+      shows ▷P ⊢ 𝒲𝒫 mk_thread c K () domain storage {Q}
+  by (rule subset_trans[OF later_monotone[OF successor] wp_thread_pure_step[OF gather_pure_step[OF transition]]])
+
+  /// Evaluate an operand under a frame. Its return and raise each remove
+  /// the frame, continuing at the corresponding specified control.
+  lemma contextual_install:
+    assumes enter: ∀K. control_transition policy ⟨c; K⟩ ⟨e; caller_frame # K⟩
+        and operand: contextual e domain storage P (λv. ▷A v) (λx. ▷B x)
+        and pop_return: ∀v K. control_transition policy ⟨Return v; caller_frame # K⟩ ⟨r v; K⟩
+        and pop_raise: ∀x K. control_transition policy ⟨Raise x; caller_frame # K⟩ ⟨h x; K⟩
+        and returned: ∀v. contextual (r v) domain storage (A v) R X
+        and raised: ∀x. contextual (h x) domain storage (B x) R X
+      shows contextual c domain storage (▷P) R X
+  proof -
+    have continuing: continuation K domain storage Q R X ⊢
+        continuation (caller_frame # K) domain storage Q (λv. ▷A v) (λx. ▷B x) for K Q
+    proof -
+      have returning: ▷A v ⋆ continuation K domain storage Q R X ⊢
+          𝒲𝒫 mk_thread (Return v) (caller_frame # K) () domain storage {Q} for v
+      proof -
+        have transition: control_transition policy ⟨Return v; caller_frame # K⟩ ⟨r v; K⟩
+          using pop_return
+          by blast
+        have branch: contextual (r v) domain storage (A v) R X
+          using returned
+          by blast
+        show ?thesis
+          by (rule weakest_contextual_step[OF control_pure_step[OF transition] branch])
+      qed
+      have raising: ▷B x ⋆ continuation K domain storage Q R X ⊢
+          𝒲𝒫 mk_thread (Raise x) (caller_frame # K) () domain storage {Q} for x
+      proof -
+        have transition: control_transition policy ⟨Raise x; caller_frame # K⟩ ⟨h x; K⟩
+          using pop_raise
+          by blast
+        have branch: contextual (h x) domain storage (B x) R X
+          using raised
+          by blast
+        show ?thesis
+          by (rule weakest_contextual_step[OF control_pure_step[OF transition] branch])
+      qed
+      have returns: ∀v. ▷A v ⋆ continuation K domain storage Q R X ⊢
+          𝒲𝒫 mk_thread (Return v) (caller_frame # K) () domain storage {Q}
+        using returning
+        by blast
+      have raises: ∀x. ▷B x ⋆ continuation K domain storage Q R X ⊢
+          𝒲𝒫 mk_thread (Raise x) (caller_frame # K) () domain storage {Q}
+        using raising
+        by blast
+      show ?thesis
+        by (rule continuation_intro[OF returns raises])
+    qed
+    have pushed: ∀K. pure_step policy sequential_model (mk_thread c K () domain storage)
+        (mk_thread e (caller_frame # K) () domain storage)
+      using enter
+      by (auto intro: control_pure_step)
+    have framed: ∀K Q. continuation K domain storage Q R X ⊢
+        continuation (caller_frame # K) domain storage Q (λv. ▷A v) (λx. ▷B x)
+      using continuing
+      by blast
+    show ?thesis
+      by (rule contextual_bind[OF pushed operand framed])
+  qed
+
+  /// A try returns normal results unchanged and verifies each exceptional
+  /// result by searching its handler clauses.
+  proposition contextual_try:
+    assumes operand: contextual (Evaluating e env) domain storage P (λv. ▷R v) (λx. ▷H x)
+        and handlers: ∀x. contextual (Matching (mk_case_search (Expression Try) ExceptionCases (Normal x) cases env) [])
+            domain storage (H x) R X
+      shows contextual (Evaluating (try_expression e cases) env) domain storage (▷P) R X
+  proof -
+    have entered: ∀K. control_transition policy ⟨Evaluating (try_expression e cases) env; K⟩
+        ⟨Evaluating e env; Handler (Expression Try) cases env # K⟩
+      by (auto intro: control_transition.intros)
+    have normal: ∀v K. control_transition policy ⟨Return v; Handler (Expression Try) cases env # K⟩ ⟨Return v; K⟩
+      by (auto intro: control_transition.intros)
+    have exceptional: ∀x K. control_transition policy ⟨Raise x; Handler (Expression Try) cases env # K⟩
+        ⟨Matching (mk_case_search (Expression Try) ExceptionCases (Normal x) cases env) []; K⟩
+      by (auto intro: control_transition.intros)
+    have values: ∀v. contextual (Return v) domain storage (R v) R X
+      by (auto intro: contextual_return)
+    show ?thesis
+      by (rule contextual_install[OF entered operand normal exceptional values handlers])
+  qed
+
+  /// A sequence evaluates its first operand, ignores its normal value and
+  /// evaluates the second operand with the remaining resources. An exception
+  /// from the first operand unwinds its frame without entering the second.
+  proposition contextual_sequence:
+    assumes lawful: lawful_policy policy
+        and first: contextual (Evaluating e env) domain storage P (λv. ▷▷M) (λx. ▷X x)
+        and second: contextual (Evaluating f env) domain storage M R X
+      shows contextual (Evaluating (sequence e f) env) domain storage (▷P) R X
+  proof -
+    have scheduled: evaluation_order policy (sequence e f) [0] = [0]
+      by (rule singleton_permutation; rule Data.List.Permutation.sym; rule evaluation_order_permutation[OF lawful])
+    have combine: contextual (Combining (sequence e f) env [v]) domain storage (▷M) R X for v
+    proof -
+      have steps: ∀K. pure_step policy sequential_model (mk_thread (Combining (sequence e f) env [v]) K () domain storage)
+          (mk_thread (Evaluating f env) K () domain storage)
+        by (auto intro: control_pure_step control_transition.intros)
+      show ?thesis
+        by (rule contextual_pure[OF steps second])
+    qed
+    have entered: ∀K. control_transition policy ⟨Evaluating (sequence e f) env; K⟩
+        ⟨Evaluating e env; Gather (sequence e f) env [] [0] # K⟩
+      using scheduled by (auto intro: control_transition.intros)
+    have normal: ∀v K. control_transition policy ⟨Return v; Gather (sequence e f) env [] [0] # K⟩
+        ⟨Combining (sequence e f) env [v]; K⟩
+      by (auto intro: control_transition.intros)
+    have exceptional: ∀x K. control_transition policy ⟨Raise x; Gather (sequence e f) env [] [0] # K⟩ ⟨Raise x; K⟩
+      by (auto intro: control_transition.intros)
+    have raised: ∀x. contextual (Raise x) domain storage (X x) R X
+      by (auto intro: contextual_raise)
+    show ?thesis
+      by (rule contextual_install[OF entered first normal exceptional combine raised])
+  qed
+
+  /// `let x = rhs in body` evaluates `rhs`, binds its value and evaluates
+  /// the body, under a lawful policy. Entering the binding opens its scope
+  /// by some writing `w`, `e`, so the premise on the body ranges over every
+  /// writing; an exception from `rhs` unwinds the binding.
+  proposition contextual_variable_let:
+    assumes lawful: lawful_policy policy
+        and bound: contextual (Evaluating rhs env) domain storage P (λv. ▷▷A v) (λx. ▷X x)
+        and body: ∀ys w e. scope ys [node (Pattern (VariablePattern n)) [Named.var w]; e] =
+            scope [z] [node (Pattern (VariablePattern n)) [Named.var z]; body] ⇒
+          ∀v. contextual (Evaluating e (env ++ [(w, v)])) domain storage (A v) R X
+      shows contextual (Evaluating (variable_let location n z rhs body) env) domain storage (▷P) R X
+  proof -
+    have opened: P ⋆ continuation K domain storage Q R X ⊢
+        𝒲𝒫 mk_thread (Evaluating rhs env) (Binding (variable_group location n w rhs e) env [] [0] # K) () domain storage {Q}
+      if writing: scope ys [node (Pattern (VariablePattern n)) [Named.var w]; e] =
+          scope [z] [node (Pattern (VariablePattern n)) [Named.var z]; body] for ys w e K Q
+    proof -
+      have returned: ▷▷A v ⋆ continuation K domain storage Q R X ⊢
+          𝒲𝒫 mk_thread (Return v) (Binding (variable_group location n w rhs e) env [] [0] # K) () domain storage {Q}
+        for v
+      proof -
+        have searched: binding_transition ⟨Return v; Binding (variable_group location n w rhs e) env [] [0] # K⟩
+            ⟨Matching (variable_search location n w e env v) []; Binding (variable_group location n w rhs e) env [] [0] # K⟩
+          by (rule binding_transition.intros(1))
+        have selected: binding_transition
+            ⟨Matching (variable_search location n w e env v) []; Binding (variable_group location n w rhs e) env [] [0] # K⟩
+            ⟨Evaluating e (env ++ [(w, v)]); K⟩
+          by (rule binding_transition.intros(2))
+        have continued: contextual (Evaluating e (env ++ [(w, v)])) domain storage (A v) R X
+          using body writing
+          by blast
+        show ?thesis
+          by (rule weakest_continued_step[OF binding_pure_step[OF searched]
+            weakest_contextual_step[OF binding_pure_step[OF selected] continued]])
+      qed
+      have raised: ▷X x ⋆ continuation K domain storage Q R X ⊢
+          𝒲𝒫 mk_thread (Raise x) (Binding (variable_group location n w rhs e) env [] [0] # K) () domain storage {Q}
+        for x
+        by (rule weakest_contextual_step[OF binding_pure_step[OF binding_transition.intros(3)] contextual_raise])
+      have framed: continuation K domain storage Q R X ⊢
+          continuation (Binding (variable_group location n w rhs e) env [] [0] # K) domain storage Q (λv. ▷▷A v)
+            (λx. ▷X x)
+        using returned raised
+        by (blast intro: continuation_intro)
+      show ?thesis
+        by (rule subset_trans[OF Indexed.separating_monotone[OF subset_refl framed] contextual_elim[OF bound]])
+    qed
+    have usable: ▷P ⋆ continuation K domain storage Q R X ⊢
+        𝒲𝒫 mk_thread (Evaluating (variable_let location n z rhs body) env) K () domain storage {Q} for K Q
+    proof -
+      have continues: ∀(s : sequential_state α) t'. (∃ys w e. scope ys [node (Pattern (VariablePattern n)) [Named.var w]; e] =
+            scope [z] [node (Pattern (VariablePattern n)) [Named.var z]; body] ∧
+          t' = mk_thread (Evaluating rhs env) (Binding (variable_group location n w rhs e) env [] [0] # K) ()
+            domain storage) ⇒
+        P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 t' {Q}
+        using opened
+        by blast
+      show ?thesis
+        by (rule weakest_continued_inspecting[OF let_entry_inspecting[OF lawful] continues])
+    qed
+    show ?thesis
+      using usable
+      by (simp only: contextual_iff; iprover)
+  qed
+
+  /// A variable binding passes the value of its right-hand side to its body.
+  /// The continuation covers every opening of the binder. Its permutation
+  /// fixes all other free atoms, and the caller gives the body those same
+  /// bindings together with the new value.
+  theorem source_wp_variable_let [wp]:
+    assumes lawful: lawful_policy policy
+        and bound: W ⊢ 𝒲𝒫[domain, storage] Evaluating rhs env
+          {λv. ▷▷(∀ₐp. ⌜∀y ∈ Named.free body. y ≠ z ⇒ apply p y = y⌝ −∗
+            𝒲𝒫[domain, storage] Evaluating (Named.permute p body) (env ++ [(apply p z, v)]) {R, X}), λx. ▷X x}
+      shows W ⊢ 𝒲𝒫[domain, storage] Evaluating (variable_let location n z rhs body) env {R, X}
+  proof -
+    let ?fixed = λp. ∀y ∈ Named.free body. y ≠ z ⇒ apply p y = y
+    let ?B = λp v. 𝒲𝒫[domain, storage] Evaluating (Named.permute p body) (env ++ [(apply p z, v)]) {R, X}
+    let ?A = λv. ∀ₐp. ⌜?fixed p⌝ −∗ ?B p v
+    let ?entry = 𝒲𝒫[domain, storage] Evaluating rhs env {λv. ▷▷?A v, λx. ▷X x}
+
+    have opened: contextual (Evaluating e (env ++ [(w, v)])) domain storage (?A v) R X
+      if same: scope ys [node (Pattern (VariablePattern n)) [Named.var w]; e] =
+          scope [z] [node (Pattern (VariablePattern n)) [Named.var z]; body] for ys w e v
+    proof -
+      obtain p where fixed: ∀y ∈ Named.free (scope [z] [node (Pattern (VariablePattern n)) [Named.var z]; body]).
+            apply p y = y
+          and changed: [Named.permute p t | t ← [node (Pattern (VariablePattern n)) [Named.var z]; body]] =
+            [node (Pattern (VariablePattern n)) [Named.var w]; e]
+        using scope_inversion[OF same[symmetric]]
+        by (iprover only: this)
+
+      have unchanged: ?fixed p
+        using fixed
+        by (auto simp: scope.def free_node)
+
+      have written: apply p z = w ∧ Named.permute p body = e
+        using changed
+        by simp
+
+      have ?A v ⊢ ⌜?fixed p⌝ −∗ ?B p v
+        by (auto simp: universal.def subset.def)
+
+      then show ?thesis
+        using unchanged written closed_contextual_assertion
+        by (simp add: contextual.def Indexed.pure_true Indexed.wand_left_unit indexed_closed.def)
+    qed
+
+    have operand: contextual (Evaluating rhs env) domain storage ?entry (λv. ▷▷?A v) (λx. ▷X x)
+      by (simp only: contextual.def subset_refl)
+
+    have entry: W ⊢ ▷?entry
+      by (rule subset_trans[OF bound later_intro[OF closed_contextual_assertion]])
+
+    have bodies: ∀ys w e. scope ys [node (Pattern (VariablePattern n)) [Named.var w]; e] =
+          scope [z] [node (Pattern (VariablePattern n)) [Named.var z]; body] ⇒
+        ∀v. contextual (Evaluating e (env ++ [(w, v)])) domain storage (?A v) R X
+      using opened
+      by blast
+
+    have bound_variable: ▷?entry ⊢ 𝒲𝒫[domain, storage] Evaluating (variable_let location n z rhs body) env {R, X}
+      using contextual_variable_let[OF lawful operand bodies]
+      by (simp only: contextual.def)
+
+    show ?thesis
+      by (rule subset_trans[OF entry bound_variable])
+  qed
+
+  /// A returned value establishes its normal postcondition in the caller's stack.
+  lemma source_wp_return [wp]:
+    assumes result: P ⊢ R v
+      shows P ⊢ 𝒲𝒫[domain, storage] Return v {R, X}
+  using result contextual_return
+  by (simp only: contextual.def; iprover intro: subset_trans)
+
+  /// A raised value establishes its exceptional postcondition in the caller's stack.
+  lemma source_wp_raise [wp]:
+    assumes exception: P ⊢ X x
+      shows P ⊢ 𝒲𝒫[domain, storage] Raise x {R, X}
+  using exception contextual_raise
+  by (simp only: contextual.def; iprover intro: subset_trans)
+
+  /// At top level normal results and uncaught exceptions feed the two
+  /// corresponding outcomes to the same final postcondition.
+  lemma source_wp_closed:
+    assumes computation: P ⊢ 𝒲𝒫[domain, storage] c {λv. Q (Returned v), λx. Q (Uncaught x)}
+        and closed: ∀o. indexed_closed join units (Q o)
+      shows P ⊢ 𝒲𝒫 mk_thread c [] () domain storage {Q}
+  proof -
+    have normal: Q (Returned v) ⊢ 𝒲𝒫 mk_thread (Return v) [] () domain storage {Q} for v
+      using closed by (auto intro: wp_thread_return)
+    have exceptional: Q (Uncaught x) ⊢ 𝒲𝒫 mk_thread (Raise x) [] () domain storage {Q} for x
+    proof -
+      have finished: thread_result (mk_thread (Raise x) [] () domain storage) (Uncaught x)
+        by (simp add: thread_result.def)
+      show ?thesis
+        using closed by (auto intro: wp_thread_result[OF finished] subset_refl)
+    qed
+    show ?thesis
+      using normal exceptional by (auto intro: weakest_context[OF computation])
+  qed
+
+  /// The thread evaluating `e` in `env` satisfies the final postcondition
+  /// `Q` when the evaluation returns and raises as `Q` says.
+  corollary source_wp_evaluation:
+    assumes computation: P ⊢ 𝒲𝒫[domain, storage] Evaluating e env {λv. Q (Returned v), λx. Q (Uncaught x)}
+        and closed: ∀o. indexed_closed join units (Q o)
+      shows P ⊢ 𝒲𝒫 evaluation_thread e env domain storage {Q}
+  using source_wp_closed[OF computation closed]
+  by (simp add: evaluation_thread.def)
+end

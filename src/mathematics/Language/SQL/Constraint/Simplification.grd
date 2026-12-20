@@ -1,0 +1,1372 @@
+/// Simplifying queries by the keys a catalog declares.
+///
+/// The declarations of a catalog justify several rewrites. `DISTINCT` is
+/// redundant over a selection of a table with a declared key, projected
+/// onto expressions that include every key column
+/// ([`Language.SQL.Constraint.Keys.distinct_project_key`]). A join of a
+/// table to the table its foreign key references, on the equality of the
+/// key columns, projected onto the first table's columns, is that
+/// projection of the first table alone when the referencing columns are NOT
+/// NULL and the referenced ones UNIQUE
+/// ([`Language.SQL.Constraint.Keys.foreign_key_join`]). The same holds when
+/// the referencing table is one of several in a product under selections,
+/// its columns found at their offset in the product's rows
+/// ([`product_rows`], [`foreign_key_partners_sound`]), so a chain or a star
+/// of joins along foreign keys can be dropped one join at a time. Along
+/// such a key every row has exactly one partner, so the semi-join of
+/// `EXISTS` keeps every row and the anti-joins of `NOT EXISTS` and of
+/// `NOT IN` none ([`partnered_semi_join`], [`partnered_anti_join`]).
+///
+/// [`simplify_keys`] applies the rewrites throughout a query, wherever
+/// executable tests on the catalog recognise their hypotheses: a declared
+/// key, of a table or of the left operand of a join to a declared UNIQUE
+/// key, kept by the projection ([`rows_distinct`]), or a declared foreign
+/// key with NOT NULL columns from a table of the product joined, whose join
+/// condition equates exactly the key columns, in either order
+/// ([`partnered`]). Such a join is dropped when nothing reads the joined
+/// table ([`eliminable`]), tried again on the product left after each join
+/// it drops ([`eliminate_join`]); such a semi-join is dropped and such an
+/// anti-join emptied ([`drop_semi_join`], [`drop_anti_join`]). Each
+/// conjunct of a `WHERE` clause or join condition is first moved below the
+/// joins, inner or left outer, whose left operand has rows of a fixed width
+/// ([`row_width`]) holding every column it reads ([`sink_filter`],
+/// [`sink_conjuncts`]), so that it does not hide the joins beneath it; a
+/// conjunct stopping at an inner join rejoins that join's condition. A left
+/// outer join needs no foreign key: when equalities among the conjuncts of
+/// its condition equate a declared UNIQUE key of the right table with
+/// columns of the left row, each left row has at most one partner and is
+/// kept once, matched or padded, so the outer join is dropped when nothing
+/// reads the right table ([`outer_eliminable`]); the left operand may
+/// itself be such a join, so a chain of them is dropped from the last. Each
+/// test is sound, never complete: it only reads declarations. The
+/// simplified query denotes the same multiset as the original on every
+/// legal instance ([`simplify_keys_sound`]), so queries whose
+/// simplifications are equivalent under the catalog's schema are equivalent
+/// under the catalog ([`keys_match_sound`]). The method
+/// `sql_constrained_equivalence` of
+/// [`theory@Language.SQL.Automation.Method`] proves equivalence under a
+/// concrete catalog this way, closing the simplified goal with
+/// `sql_equivalence`.
+///
+/// Everything holds at grade `I`.
+theory Language.SQL.Constraint.Simplification where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+import Data.List.Equality
+import Data.List.Relation as ListRelation
+open import Data.Maybe.Basic as Maybe
+open import Data.Multiset.Basic as Multiset
+import Data.Multiset.Bind as Bind
+open import Data.Multiset.Difference
+open import Data.Multiset.Map as MultisetMap
+open import Data.Multiset.Product
+import Data.Nat.Equality
+open import Data.Product.Basic
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Algebra.Equivalence.Basic
+open import Language.SQL.Algebra.Equivalence.Join
+open import Language.SQL.Algebra.Equivalence.Selection
+open import Language.SQL.Algebra.Join.Outer
+open import Language.SQL.Algebra.Syntax
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Constraint.Basic
+open import Language.SQL.Constraint.Equivalence
+open import Language.SQL.Constraint.Keys
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Order.Linear
+
+/// Conditions that equate columns.
+section Column equalities
+
+/// The pairs of columns a condition equates, when it is a conjunction of
+/// equalities between columns: `$i = $j` gives the pair `(i, j)`, and a
+/// conjunction the pairs of both sides. Any other condition gives `Nothing`.
+fun equated_columns : scalar → maybe (list (ℕ × ℕ)) where
+  equated_columns (Binary Equal (Column i) (Column j)) = Just [(i, j)] |
+  equated_columns (Binary And a b) =
+    Maybe.bind (equated_columns a) (λpairs. Maybe.map (pairs ++ ·) (equated_columns b)) |
+  equated_columns e = Nothing
+
+/// Two columns of a row agree when they hold the same value and it is not
+/// NULL: the condition `$i = $j` holds exactly then.
+fun columns_agree : row → ℕ × ℕ → prop where
+  columns_agree r (i, j) = (column_value r i = column_value r j ∧ column_value r i ≠ Nothing)
+
+/// A conjunction of column equalities holds on a row exactly when every
+/// pair of columns it equates agrees.
+lemma equated_columns_holds:
+  assumes equated: equated_columns c = Just pairs
+    shows lift (holds c r) ⇔ (∀p. p ∈ pairs ⇒ columns_agree r p)
+using equated
+by (induct c arbitrary: pairs rule: equated_columns.induct) (auto simp add: holds_equal holds_and)
+
+/// The pairs of columns equated by those conjuncts of a condition that are
+/// equalities between columns, ignoring its other conjuncts: `$i = $j`
+/// gives the pair `(i, j)`, a conjunction the pairs of both sides, and any
+/// other condition none.
+fun conjunct_equalities : scalar → list (ℕ × ℕ) where
+  conjunct_equalities (Binary Equal (Column i) (Column j)) = [(i, j)] |
+  conjunct_equalities (Binary And a b) = conjunct_equalities a ++ conjunct_equalities b |
+  conjunct_equalities e = []
+
+/// On a row where a condition holds, every pair of columns its conjuncts
+/// equate agrees.
+lemma conjunct_equalities_hold:
+  assumes true: lift (holds c r)
+    shows ∀p. p ∈ conjunct_equalities c ⇒ columns_agree r p
+using true
+by (induct c rule: conjunct_equalities.induct) (auto simp add: holds_equal holds_and)
+
+/// Agreement of two columns does not depend on their order.
+lemma columns_agree_swap:
+  shows columns_agree r (swap p) ⇔ columns_agree r p
+by (cases p) auto
+
+/// The pairs equating the key columns of a row of width `width` with the
+/// referenced columns of the row that follows it.
+def key_pairs : ℕ → list ℕ → list ℕ → list (ℕ × ℕ) where
+  key_pairs width columns target_columns =
+    [(i, width + j) | (i, j) ← zip columns target_columns]
+
+/// Whether two lists of pairs of columns state the same equalities, each
+/// pair of either list occurring in the other in one order or the other.
+def same_equalities : list (ℕ × ℕ) → list (ℕ × ℕ) → bool where
+  same_equalities pairs required =
+    (allb (λp. contains p required || contains (swap p) required) pairs &&
+     allb (λp. contains p pairs || contains (swap p) pairs) required)
+
+/// Lists of pairs stating the same equalities hold on the same rows.
+lemma same_equalities_agree:
+  assumes same: lift (same_equalities pairs required)
+    shows (∀p. p ∈ pairs ⇒ columns_agree r p) ⇔ (∀p. p ∈ required ⇒ columns_agree r p)
+proof -
+  have forward: p ∈ required ∨ swap p ∈ required if p ∈ pairs for p
+    using same that
+    by (auto simp add: same_equalities.def list.every_member)
+  have backward: p ∈ pairs ∨ swap p ∈ pairs if p ∈ required for p
+    using same that
+    by (auto simp add: same_equalities.def list.every_member)
+  show ?thesis
+    using forward backward columns_agree_swap
+    by blast
+qed
+
+/// A condition stating exactly the equalities of a key with the referenced
+/// columns of the following row holds on a row with a present key exactly
+/// when the two keys are equal.
+lemma key_condition:
+  assumes equated: equated_columns c = Just pairs
+      and same: lift (same_equalities pairs (key_pairs (length r) columns target_columns))
+      and lengths: length columns = length target_columns
+      and keyed: present (key_of columns r)
+    shows lift (holds c (r ++ s)) ⇔ key_of target_columns s = key_of columns r
+proof -
+  have present_columns: column_value r i ≠ Nothing if i ∈ columns for i
+    using keyed that
+    by (auto simp add: present.def key_of.def)
+  have agreeing: columns_agree (r ++ s) (i, length r + j) ⇔ column_value r i = column_value s j
+      if (i, j) ∈ zip columns target_columns for i j
+  proof -
+    have column_value r i ≠ Nothing
+      using that member_zip present_columns
+      by blast
+    then show ?thesis
+      by (auto simp add: column_value_append_present)
+  qed
+  have lift (holds c (r ++ s)) ⇔
+      (∀p. p ∈ key_pairs (length r) columns target_columns ⇒ columns_agree (r ++ s) p)
+    using equated_columns_holds[OF equated] same_equalities_agree[OF same]
+    by blast
+  also have ... ⇔ (∀i j. (i, j) ∈ zip columns target_columns ⇒ column_value r i = column_value s j)
+    using agreeing
+    by (auto simp add: key_pairs.def)
+  also have ... ⇔ key_of columns r = key_of target_columns s
+    using map_eq_iff_zip[OF lengths]
+    by (simp add: key_of.def)
+  finally show ?thesis
+    by auto
+qed
+
+/// Tests on the declarations of a catalog.
+section Declarations
+
+/// Whether a constraint declares the column of the table NOT NULL, directly
+/// or as part of its primary key.
+fun not_null_declaration : eq τ ⇒ τ → ℕ → constraint τ → bool where
+  not_null_declaration relation column (NotNull t k) = (t == relation && k == column) |
+  not_null_declaration relation column (PrimaryKey t columns) = (t == relation && contains column columns) |
+  not_null_declaration relation column d = False
+
+/// Whether a column type, if there is one, is not nullable.
+fun non_nullable : maybe column_type → bool where
+  non_nullable (Just c) = notb (nullable c) |
+  non_nullable Nothing = False
+
+/// Whether the declarations of a catalog make the column of the table NOT
+/// NULL: a constraint declares it, or its schema type is not nullable.
+def not_null_by : eq τ ⇒ catalog τ → τ → ℕ → bool where
+  not_null_by K relation column =
+    (anyb (not_null_declaration relation column) (constraints K) || non_nullable (nth (tables K relation) column))
+
+/// A column the test accepts is NOT NULL by the declarations.
+lemma not_null_by_sound:
+    fixes τ : {eq}
+  assumes tested: lift (not_null_by K relation column)
+    shows declared_not_null K relation column
+proof -
+  have declared_not_null K relation column if lift (not_null_declaration relation column d) and d ∈ constraints K for d
+    using that
+    by (cases d) (auto simp add: declared_not_null.def)
+  moreover have declared_not_null K relation column if lift (non_nullable (nth (tables K relation) column))
+    using that
+    by (cases nth (tables K relation) column) (auto simp add: declared_not_null.def)
+  ultimately show ?thesis
+    using tested
+    by (auto simp add: not_null_by.def anyb_member)
+qed
+
+/// Whether a constraint declares a key of the table that passes the test
+/// `keeps`: its primary key, or UNIQUE columns that are each NOT NULL by
+/// the declarations.
+fun key_declaration : eq τ ⇒ catalog τ → τ → (list ℕ → bool) → constraint τ → bool where
+  key_declaration K relation keeps (PrimaryKey t columns) = (t == relation && keeps columns) |
+  key_declaration K relation keeps (Unique t columns) =
+    (t == relation && keeps columns && allb (not_null_by K relation) columns) |
+  key_declaration K relation keeps d = False
+
+/// Whether the catalog declares a key of the table that passes the test
+/// `keeps`.
+def keyed_by : eq τ ⇒ catalog τ → τ → (list ℕ → bool) → bool where
+  keyed_by K relation keeps = anyb (key_declaration K relation keeps) (constraints K)
+
+/// A table the test accepts has a declared key passing the test.
+lemma keyed_by_sound:
+    fixes τ : {eq}
+  assumes tested: lift (keyed_by K relation keeps)
+    shows ∃columns. declared_key K relation columns ∧ lift (keeps columns)
+proof -
+  obtain d where listed: d ∈ constraints K
+             and accepted: lift (key_declaration K relation keeps d)
+    using tested
+    by (auto simp add: keyed_by.def anyb_member)
+  show ?thesis
+    using listed accepted not_null_by_sound
+    by (cases d) (auto simp add: declared_key.def list.every_member)
+qed
+
+/// Whether an expression is the column `$column`.
+fun is_column : ℕ → scalar → bool where
+  is_column column (Column i) = (i == column) |
+  is_column column e = False
+
+/// Whether a projection onto the expressions keeps every one of the columns.
+def kept_by : list scalar → list ℕ → bool where
+  kept_by es columns = allb (λcolumn. anyb (is_column column) es) columns
+
+/// Columns the test accepts are among the expressions.
+lemma kept_by_sound:
+  assumes tested: lift (kept_by es columns)
+    shows ∀column. column ∈ columns ⇒ Column column ∈ es
+proof -
+  have Column column ∈ es if e ∈ es and lift (is_column column e) for column e
+    using that
+    by (cases e) auto
+  then show ?thesis
+    using tested
+    by (auto simp add: kept_by.def list.every_member anyb_member)
+qed
+
+/// Widths of rows.
+section Row widths
+
+/// The width that every row of a query has on a legal instance, when the
+/// query fixes one: tables, projections, selections and products of them,
+/// and left outer joins padded with as many NULLs as the right operand has
+/// columns.
+fun row_width : catalog τ → query τ → maybe ℕ where
+  row_width K (Table t) = Just (length (tables K t)) |
+  row_width K (Project es q) = Just (length es) |
+  row_width K (Where c q) = row_width K q |
+  row_width K (Cross a b) = Maybe.bind (row_width K a) (λm. Maybe.map (m + ·) (row_width K b)) |
+  row_width K (LeftJoin n c a b) =
+    Maybe.bind (row_width K a) (λm. Maybe.bind (row_width K b) (λk. if k == n then Just (m + n) else Nothing)) |
+  row_width K q = Nothing
+
+/// On a legal instance, every row of a query has the width it fixes.
+lemma row_width_sound:
+  assumes legal_instance: legal K D
+      and fixed: row_width K q = Just width
+      and stored: r ∈# eval D q
+    shows length r = width
+using fixed stored
+proof (induct q arbitrary: width r)
+  case (Table t w x)
+  show ?case
+    using legal_instance Table.prems
+    by (auto simp add: legal.def instance_of.def intro: ListRelation.length[symmetric])
+next
+  case (Project es inner w x)
+  then show ?case
+    by (auto simp add: member_map project_row.def)
+next
+  case (Cross a b w x)
+  then show ?case
+    by (auto simp add: member_map)
+next
+  case (LeftJoin n c a b w x)
+  obtain m where left: row_width K a = Just m
+    using LeftJoin.prems
+    by (cases row_width K a) auto
+  obtain k where right: row_width K b = Just k
+    using LeftJoin.prems left
+    by (cases row_width K b) auto
+  have padded: k = n
+    using LeftJoin.prems left right
+    by (cases (k == n)) auto
+  have total: w = m + n
+    using LeftJoin.prems left right padded
+    by simp
+  obtain y where first: y ∈# eval D a
+             and rows: x ∈# left_join_rows n c y (eval D b)
+    using LeftJoin.prems
+    by (auto simp add: Bind.member_bind)
+  have length y = m
+    using LeftJoin.IH(1)[OF left first]
+    by simp
+  then show ?case
+    using left_join_rows_member[OF rows] LeftJoin.IH(2)[OF right] padded total
+    by auto
+qed auto
+
+/// Products of tables under selections.
+section Products
+
+/// Whether a query is a product of tables under selections.
+fun is_product : query τ → bool where
+  is_product (Table t) = True |
+  is_product (Where c q) = is_product q |
+  is_product (Cross a b) = (is_product a && is_product b) |
+  is_product q = False
+
+/// The width of the rows of a product of tables under selections: the
+/// number of columns of its tables together.
+fun product_width : catalog τ → query τ → ℕ where
+  product_width K (Table t) = length (tables K t) |
+  product_width K (Where c q) = product_width K q |
+  product_width K (Cross a b) = product_width K a + product_width K b |
+  product_width K q = 0
+
+/// The offsets at which the columns of each occurrence of a table begin in
+/// the rows of a product of tables under selections.
+fun table_offsets : eq τ ⇒ catalog τ → τ → query τ → list ℕ where
+  table_offsets K relation (Table t) = (if t == relation then [0] else []) |
+  table_offsets K relation (Where c q) = table_offsets K relation q |
+  table_offsets K relation (Cross a b) =
+    table_offsets K relation a ++ [product_width K a + z | z ← table_offsets K relation b] |
+  table_offsets K relation q = []
+
+/// On a legal instance, every row of a product of tables under selections
+/// has the product's width.
+lemma product_row_width:
+  assumes product: lift (is_product q)
+      and legal_instance: legal K D
+      and stored: r ∈# eval D q
+    shows length r = product_width K q
+using product stored
+proof (induct q arbitrary: r)
+  case (Table t x)
+  show ?case
+    using legal_instance Table.prems
+    by (auto simp add: legal.def instance_of.def intro: ListRelation.length[symmetric])
+next
+  case (Cross a b x)
+  then show ?case
+    by (auto simp add: member_map)
+qed auto
+
+/// On a legal instance, every row of a product of tables under selections
+/// holds a row of a table at each offset at which the table occurs.
+lemma product_rows:
+    fixes τ : {eq}
+  assumes product: lift (is_product q)
+      and legal_instance: legal K D
+      and stored: r ∈# eval D q
+      and placed: offset ∈ table_offsets K relation q
+    shows ∃p m s. r = p ++ m ++ s ∧ length p = offset ∧ m ∈# D relation
+using product stored placed
+proof (induct q arbitrary: r offset)
+  case (Table t x position)
+  have placed_at: position = 0 ∧ t = relation
+    using Table.prems
+    by (cases t == relation) auto
+  have x ∈# D relation
+    using Table.prems placed_at
+    by simp
+  moreover have length ([] : row) = position
+    using placed_at
+    by simp
+  moreover have x = [] ++ x ++ []
+    by simp
+  ultimately show ?case
+    by blast
+next
+  case (Where c inner x position)
+  then show ?case
+    by auto
+next
+  case (Cross a b x position)
+  obtain ra rb where split: x = ra ++ rb
+                 and left: ra ∈# eval D a
+                 and right: rb ∈# eval D b
+    using Cross.prems
+    by (auto simp add: member_map)
+  have left_product: lift (is_product a)
+    using Cross.prems
+    by simp
+  have right_product: lift (is_product b)
+    using Cross.prems
+    by simp
+  show ?case
+  proof (cases position ∈ table_offsets K relation a)
+    case True
+    have ∃p m s. ra = p ++ m ++ s ∧ length p = position ∧ m ∈# D relation
+      using Cross.IH(1) left_product left True
+      by blast
+    then obtain p m s where decomposed: ra = p ++ m ++ s
+                        and prefix: length p = position
+                        and member: m ∈# D relation
+      by blast
+    have x = p ++ m ++ (s ++ rb)
+      using split decomposed
+      by simp
+    then show ?thesis
+      using prefix member
+      by blast
+  next
+    case False
+    obtain inner_offset where shifted: position = product_width K a + inner_offset
+                          and listed: inner_offset ∈ table_offsets K relation b
+      using Cross.prems False
+      by auto
+    have ∃p m s. rb = p ++ m ++ s ∧ length p = inner_offset ∧ m ∈# D relation
+      using Cross.IH(2) right_product right listed
+      by blast
+    then obtain p m s where decomposed: rb = p ++ m ++ s
+                        and prefix: length p = inner_offset
+                        and member: m ∈# D relation
+      by blast
+    have x = (ra ++ p) ++ m ++ s
+      using split decomposed
+      by simp
+    moreover have length (ra ++ p) = position
+      using product_row_width[OF left_product legal_instance left] prefix shifted
+      by simp
+    ultimately show ?thesis
+      using member
+      by blast
+  qed
+qed auto
+
+/// On a legal instance, a condition reading only the columns of the left
+/// operand of a product, whose rows have a fixed width, may be applied to
+/// that operand alone.
+lemma where_cross_left:
+  assumes legal_instance: legal K D
+      and fixed: row_width K a = Just width
+      and below: column_bound p ≤ width
+    shows eval D (Where p (Cross a b)) = eval D (Cross (Where p a) b)
+proof -
+  have rows: matches p r (eval D b) = (if holds p r then Multiset.map (List.append r) (eval D b) else empty)
+      if member: r ∈# eval D a for r
+  proof -
+    have columns_below (length r) p
+      using below row_width_sound[OF legal_instance fixed member] columns_below_bound
+      by simp
+    then have prefix: holds p (r ++ s) = holds p r for s
+      by (rule holds_columns_below)
+    have tested: (λs. holds p (r ++ s)) = constant (holds p r)
+      by (auto intro: extensionality simp: prefix constant.def)
+    show ?thesis
+      by (cases (holds p r)) (auto simp: matches.def tested)
+  qed
+  have eval D (Where p (Cross a b)) = Bind.bind (eval D a) (λr. matches p r (eval D b))
+    using join_matches[of D p a b]
+    by (simp add: inner_join.def)
+  also have ... = Bind.bind (eval D a) (λr. if holds p r then Multiset.map (List.append r) (eval D b) else empty)
+    by (rule Bind.bind_congruence) (simp add: rows)
+  also have ... = eval D (Cross (Where p a) b)
+    by (simp add: cross_rows Bind.bind_filter)
+  finally show ?thesis
+    by simp
+qed
+
+/// Whether the rows of a query have a fixed width holding every column a
+/// condition reads.
+def reads_within : catalog τ → scalar → query τ → bool where
+  reads_within K p a = Maybe.default False (Maybe.map (column_bound p ≤? ·) (row_width K a))
+
+/// On a legal instance, a condition the test accepts reads only the columns
+/// of each row of the query.
+lemma reads_within_sound:
+  assumes legal_instance: legal K D
+      and readable: lift (reads_within K p a)
+      and stored: r ∈# eval D a
+    shows columns_below (length r) p
+proof -
+  obtain width where fixed: row_width K a = Just width
+                 and below: column_bound p ≤ width
+    using readable
+    by (cases row_width K a) (auto simp add: reads_within.def)
+  show ?thesis
+    using below row_width_sound[OF legal_instance fixed stored] columns_below_bound
+    by simp
+qed
+
+/// On a legal instance, a condition reading only columns within the fixed
+/// width of the rows of a query commutes with a product taking the query as
+/// left operand.
+lemma cross_sink:
+  assumes legal_instance: legal K D
+      and readable: lift (reads_within K p a)
+    shows eval D (Cross (Where p a) b) = eval D (Where p (Cross a b))
+proof -
+  obtain width where fixed: row_width K a = Just width
+                 and below: column_bound p ≤ width
+    using readable
+    by (cases row_width K a) (auto simp add: reads_within.def)
+  show ?thesis
+    using where_cross_left[OF legal_instance fixed below]
+    by simp
+qed
+
+/// On a legal instance, such a condition also commutes with a left outer
+/// join taking the query as left operand: every row of the join extends
+/// a left row, matched or padded, on which the condition is already
+/// decided.
+lemma left_join_sink:
+  assumes legal_instance: legal K D
+      and readable: lift (reads_within K p a)
+    shows eval D (LeftJoin n c (Where p a) b) = eval D (Where p (LeftJoin n c a b))
+proof -
+  obtain width where fixed: row_width K a = Just width
+                 and below: column_bound p ≤ width
+    using readable
+    by (cases row_width K a) (auto simp add: reads_within.def)
+  have rows: Multiset.filter (holds p) (left_join_rows n c r (eval D b)) =
+      (if holds p r then left_join_rows n c r (eval D b) else empty)
+      if member: r ∈# eval D a for r
+  proof -
+    have columns_below (length r) p
+      using below row_width_sound[OF legal_instance fixed member] columns_below_bound
+      by simp
+    then have prefix: holds p (r ++ s) = holds p r for s
+      by (rule holds_columns_below)
+    have ∀x ∈# left_join_rows n c r (eval D b). holds p x = constant (holds p r) x
+      using prefix
+      by (auto simp: constant.def dest: left_join_rows_member)
+    then have Multiset.filter (holds p) (left_join_rows n c r (eval D b)) =
+        Multiset.filter (constant (holds p r)) (left_join_rows n c r (eval D b))
+      by (rule MultisetMap.filter_congruence)
+    then show ?thesis
+      by (cases (holds p r)) auto
+  qed
+  have eval D (Where p (LeftJoin n c a b)) =
+      Bind.bind (eval D a) (λr. Multiset.filter (holds p) (left_join_rows n c r (eval D b)))
+    by (simp add: Bind.filter_bind)
+  also have ... = Bind.bind (eval D a) (λr. if holds p r then left_join_rows n c r (eval D b) else empty)
+    by (rule Bind.bind_congruence) (simp add: rows)
+  also have ... = eval D (LeftJoin n c (Where p a) b)
+    by (simp add: Bind.bind_filter)
+  finally show ?thesis
+    by simp
+qed
+
+/// A selection by a conjunction is the selection by its first conjunct
+/// followed by the selection by its second.
+lemma where_conjunction:
+  shows eval D (Where (Binary And c p) q) = eval D (Where p (Where c q))
+using where_fusion
+by (simp add: bag_equal.def)
+
+/// The selection by `p`, applied below the other selections it meets and
+/// below the products and the inner and left outer joins whose left operand
+/// has rows of a fixed width holding every column `p` reads. A `WHERE`
+/// clause on the columns of the first tables of a join so moves below the
+/// joins of the later ones, which may then be dropped. Stopping at an inner
+/// join, it is conjoined with the join's condition, so that the equalities
+/// of a key split across conjuncts come together again.
+fun sink_filter : catalog τ → scalar → query τ → query τ where
+  sink_filter K p (Where c (Cross a b)) =
+    (if reads_within K p a then Where c (sink_filter K p (Cross a b)) else Where (Binary And c p) (Cross a b)) |
+  sink_filter K p (Where c q) = Where c (sink_filter K p q) |
+  sink_filter K p (Cross a b) =
+    (if reads_within K p a then Cross (sink_filter K p a) b else Where p (Cross a b)) |
+  sink_filter K p (LeftJoin n c a b) =
+    (if reads_within K p a then LeftJoin n c (sink_filter K p a) b else Where p (LeftJoin n c a b)) |
+  sink_filter K p q = Where p q
+
+/// On a legal instance, the selection applied lower denotes the selection.
+lemma sink_filter_sound:
+  assumes legal_instance: legal K D
+    shows eval D (sink_filter K p q) = eval D (Where p q)
+using cross_sink[OF legal_instance] left_join_sink[OF legal_instance]
+by (induct K p q rule: sink_filter.induct)
+  (auto simp: where_conjunction MultisetMap.filter_filter conjunction_comm conjunction_left_comm)
+
+/// The selection by `p`, each of its conjuncts applied as far below the
+/// joins as the columns it reads allow ([`sink_filter`]), so that a
+/// conjunct on the first tables of a join is not held back by one on a
+/// later table.
+fun sink_conjuncts : catalog τ → scalar → query τ → query τ where
+  sink_conjuncts K (Binary And p p') q = sink_conjuncts K p' (sink_conjuncts K p q) |
+  sink_conjuncts K p q = sink_filter K p q
+
+/// On a legal instance, the conjuncts applied lower denote the selection.
+lemma sink_conjuncts_sound:
+  assumes legal_instance: legal K D
+    shows eval D (sink_conjuncts K p q) = eval D (Where p q)
+using sink_filter_sound[OF legal_instance]
+by (induct K p q rule: sink_conjuncts.induct) (auto simp: where_conjunction)
+
+/// A key read at an offset into a row is the key of the row found there,
+/// when that key is present.
+lemma key_of_offset:
+  assumes keyed: present (key_of columns m)
+      and prefix: length p = offset
+    shows key_of [offset + x | x ← columns] (p ++ m ++ s) = key_of columns m
+proof -
+  have column_value (p ++ m ++ s) (offset + i) = column_value m i if listed: i ∈ columns for i
+  proof -
+    have column_value m i ≠ Nothing
+      using keyed listed
+      by (auto simp add: present.def key_of.def)
+    then show ?thesis
+      using prefix column_value_append_right[of p (m ++ s) i]
+      by (simp add: column_value_append_present)
+  qed
+  then show ?thesis
+    by (simp add: key_of.def list.map_compose compose_eq map_eq_iff_pointwise)
+qed
+
+/// Joins along declared foreign keys.
+section Foreign keys
+
+/// Whether a constraint declares the columns of the table UNIQUE, directly
+/// or as its primary key.
+fun unique_declaration : eq τ ⇒ τ → list ℕ → constraint τ → bool where
+  unique_declaration target target_columns (Unique t columns) = (t == target && columns == target_columns) |
+  unique_declaration target target_columns (PrimaryKey t columns) = (t == target && columns == target_columns) |
+  unique_declaration target target_columns d = False
+
+/// Whether a condition's equated columns, if it equates columns, state
+/// exactly the required equalities.
+fun equalities_match : list (ℕ × ℕ) → maybe (list (ℕ × ℕ)) → bool where
+  equalities_match required (Just pairs) = same_equalities pairs required |
+  equalities_match required Nothing = False
+
+/// Whether a constraint is a foreign key from a table of the product `a`
+/// to `target` that gives every row of `a` exactly one partner in `target`
+/// under the condition `c`: `a` is a product of tables under selections,
+/// the key's columns are NOT NULL by the declarations, the referenced
+/// columns are declared UNIQUE, and the condition equates exactly the key
+/// columns of one occurrence of the referencing table in `a` with the
+/// referenced ones.
+fun foreign_key_partners : eq τ ⇒ catalog τ → scalar → query τ → τ → constraint τ → bool where
+  foreign_key_partners K c a target (ForeignKey relation columns t target_columns) =
+    (let width = product_width K a in
+     is_product a && t == target && length columns == length target_columns &&
+     allb (not_null_by K relation) columns &&
+     anyb (unique_declaration target target_columns) (constraints K) &&
+     anyb (λoffset. equalities_match (key_pairs width [offset + x | x ← columns] target_columns)
+                                     (equated_columns c))
+       (table_offsets K relation a)) |
+  foreign_key_partners K c a target d = False
+
+/// On a legal instance, a foreign key the test accepts gives every row of
+/// `a` exactly one partner in `target`.
+lemma foreign_key_partners_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+      and listed: d ∈ constraints K
+      and accepted: lift (foreign_key_partners K c a target d)
+      and stored: r ∈# eval D a
+    shows ∃s. matches c r (D target) = {#r ++ s#}
+using listed accepted
+proof (induct d)
+  case (ForeignKey relation columns t target_columns)
+  let ?width = product_width K a
+  have satisfied: satisfies D declared if declared ∈ constraints K for declared
+    using legal_instance that
+    by (simp add: legal.def)
+  have product: lift (is_product a)
+    using ForeignKey.prems
+    by (auto simp add: let_in.def)
+  have referencing: ForeignKey relation columns target target_columns ∈ constraints K
+    using ForeignKey.prems
+    by (auto simp add: let_in.def)
+  have lengths: length columns = length target_columns
+    using ForeignKey.prems
+    by (auto simp add: let_in.def)
+  obtain d' where other: d' ∈ constraints K
+              and unique_accepted: lift (unique_declaration target target_columns d')
+    using ForeignKey.prems
+    by (auto simp add: let_in.def anyb_member)
+  have referenced: Unique target target_columns ∈ constraints K ∨ PrimaryKey target target_columns ∈ constraints K
+    using other unique_accepted
+    by (cases d') auto
+  have target_unique: unique target_columns (D target)
+    using referenced satisfied[of (Unique target target_columns)] satisfied[of (PrimaryKey target target_columns)]
+    by (auto simp add: primary_key.def)
+  have required: ∀column. column ∈ columns ⇒ declared_not_null K relation column
+    using ForeignKey.prems not_null_by_sound
+    by (auto simp add: let_in.def list.every_member)
+  obtain offset where placed: offset ∈ table_offsets K relation a
+                  and matched: lift (equalities_match
+                                       (key_pairs ?width [offset + x | x ← columns] target_columns)
+                                       (equated_columns c))
+    using ForeignKey.prems
+    by (auto simp add: let_in.def anyb_member)
+  obtain pairs where equated: equated_columns c = Just pairs
+                 and same: lift (same_equalities pairs
+                                   (key_pairs ?width [offset + x | x ← columns] target_columns))
+    using matched
+    by (cases equated_columns c) auto
+  have wide: length r = ?width
+    using product legal_instance stored
+    by (rule product_row_width)
+  obtain p m rest where decomposed: r = p ++ m ++ rest
+                    and prefix: length p = offset
+                    and member: m ∈# D relation
+    using product_rows[OF product legal_instance stored placed]
+    by blast
+  have keyed: present (key_of columns m)
+    using legal_instance required member
+    by (rule declared_not_null_present)
+  have shifted: key_of [offset + x | x ← columns] r = key_of columns m
+    using key_of_offset[OF keyed prefix] decomposed
+    by simp
+  obtain s where partner: s ∈# D target
+             and agrees: key_of target_columns s = key_of columns m
+    using satisfied[of (ForeignKey relation columns target target_columns)] referencing member keyed
+    by (auto simp add: references.def)
+  have Multiset.filter (λu. holds c (r ++ u)) (D target) = {#s#}
+    using target_unique partner
+  proof (rule unique_filter_key)
+    show present (key_of target_columns s)
+      using keyed agrees
+      by simp
+    have same_width:
+        lift (same_equalities pairs (key_pairs (length r) [offset + x | x ← columns] target_columns))
+      using same wide
+      by simp
+    have shifted_lengths: length [offset + x | x ← columns] = length target_columns
+      using lengths
+      by simp
+    have shifted_keyed: present (key_of [offset + x | x ← columns] r)
+      using keyed shifted
+      by simp
+    show ∀u. lift (holds c (r ++ u)) ⇔ key_of target_columns u = key_of target_columns s
+      using key_condition[OF equated same_width shifted_lengths shifted_keyed] shifted agrees
+      by auto
+  qed
+  then show ?case
+    by (auto simp add: matches.def)
+qed auto
+
+/// Whether the catalog declares a foreign key giving every row of a
+/// product of tables exactly one partner in a table under a condition.
+fun partnered : eq τ ⇒ catalog τ → scalar → query τ → query τ → bool where
+  partnered K c a (Table target) = anyb (foreign_key_partners K c a target) (constraints K) |
+  partnered K c a b = False
+
+/// On a legal instance, every row of `a` has exactly one partner in `b`
+/// when the test accepts them.
+lemma partnered_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+      and tested: lift (partnered K c a b)
+    shows ∀r ∈# eval D a. ∃s. matches c r (eval D b) = {#r ++ s#}
+proof -
+  obtain target d where joined: b = Table target
+                    and listed: d ∈ constraints K
+                    and accepted: lift (foreign_key_partners K c a target d)
+    using tested
+    by (cases b) (auto simp add: anyb_member)
+  show ?thesis
+    using foreign_key_partners_sound[OF legal_instance listed accepted] joined
+    by auto
+qed
+
+/// Whether `SELECT es FROM a JOIN target ON c` may drop the join: every row
+/// of `a`, a product of tables under selections, has exactly one partner in
+/// the table `target` by a declared foreign key, and the expressions read
+/// only the columns of `a`.
+def eliminable : eq τ ⇒ catalog τ → list scalar → scalar → query τ → τ → bool where
+  eliminable K es c a target =
+    (is_product a && allb (λe. column_bound e ≤? product_width K a) es && partnered K c a (Table target))
+
+/// On a legal instance, a join the test accepts may be dropped.
+lemma eliminable_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+      and tested: lift (eliminable K es c a target)
+    shows eval D (Project es (Where c (Cross a (Table target)))) = eval D (Project es a)
+proof -
+  have product: lift (is_product a)
+    using tested
+    by (simp add: eliminable.def)
+  have reads: ∀e. e ∈ es ⇒ column_bound e ≤ product_width K a
+    using tested
+    by (auto simp add: eliminable.def list.every_member)
+  have accepted: lift (partnered K c a (Table target))
+    using tested
+    by (simp add: eliminable.def)
+  have partners: ∀r ∈# eval D a. ∃s. matches c r (eval D (Table target)) = {#r ++ s#}
+    using legal_instance accepted
+    by (rule partnered_sound)
+  have wide: length r = product_width K a if stored: r ∈# eval D a for r
+    using product legal_instance stored
+    by (rule product_row_width)
+  have narrow: ∀r ∈# eval D a. ∀e. e ∈ es ⇒ columns_below (length r) e
+    using wide reads columns_below_bound
+    by auto
+  have eval D (Project es (inner_join c a (Table target))) = eval D (Project es a)
+    using partners narrow
+    by (rule join_single_partner)
+  then show ?thesis
+    by (simp add: inner_join.def)
+qed
+
+/// On a legal instance, every row of `a` has a partner in `b` when the
+/// test accepts them.
+lemma partnered_has_partner:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+      and tested: lift (partnered K c a b)
+    shows ∀r ∈# eval D a. lift (has_partner c r (eval D b))
+proof
+  fix r
+  assume member: r ∈# eval D a
+  obtain s where matched: matches c r (eval D b) = {#r ++ s#}
+    using partnered_sound[OF legal_instance tested] member
+    by blast
+  have r ++ s ∈# matches c r (eval D b)
+    by (simp add: matched)
+  then show lift (has_partner c r (eval D b))
+    by (auto simp: has_partner_iff matches.def MultisetMap.member_map)
+qed
+
+/// On a legal instance, the semi-join of `EXISTS` along a foreign key the
+/// test accepts keeps every row of its left operand.
+lemma partnered_semi_join:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+      and tested: lift (partnered K c a b)
+    shows eval D (SemiJoin c a b) = eval D a
+using partnered_has_partner[OF legal_instance tested]
+by (simp add: MultisetMap.filter_all)
+
+/// A condition that holds is not false: it evaluates to `Truth`.
+lemma holds_not_false:
+  assumes true: lift (holds c r)
+    shows truth (eval_scalar c r) ≠ Falsehood
+using true
+by (auto simp: holds.def)
+
+/// On a legal instance, the anti-join along a foreign key the test accepts
+/// keeps no row, whether of `NOT EXISTS` or the null-aware one of `NOT IN`.
+/// Every row has a partner making the condition true, so the `NOT EXISTS`
+/// test fails, and the `NOT IN` test, which asks every partner to make the
+/// condition false, fails too, whatever NULLs the other rows hold. The test
+/// asks for NOT NULL referencing columns, without which a row might have no
+/// partner.
+lemma partnered_anti_join:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+      and tested: lift (partnered K c a b)
+    shows eval D (AntiJoin m c a b) = empty
+proof -
+  have kept: ∀r ∈# eval D a. anti_keeps m c r (eval D b) = constant False r
+  proof
+    fix r
+    assume member: r ∈# eval D a
+    obtain s where partner: s ∈# eval D b
+               and true: lift (holds c (r ++ s))
+      using partnered_has_partner[OF legal_instance tested] member
+      by (auto simp: has_partner_iff)
+    have tested_at: lift (P s) if every_row: lift (every P (eval D b)) for P
+      using every_row partner every_reflects
+      by blast
+    have dropped: ¬lift (anti_keeps m c r (eval D b))
+    proof (cases m)
+      case NotExists
+      then show ?thesis
+        using tested_at[of (λu. notb (holds c (r ++ u)))] true
+        by auto
+    next
+      case NotIn
+      then show ?thesis
+        using tested_at[of (λu. truth (eval_scalar c (r ++ u)) == Falsehood)] holds_not_false[OF true]
+        by auto
+    qed
+    show anti_keeps m c r (eval D b) = constant False r
+      using dropped
+      by (cases (anti_keeps m c r (eval D b))) (auto simp: constant.def)
+  qed
+  have eval D (AntiJoin m c a b) = Multiset.filter (λr. anti_keeps m c r (eval D b)) (eval D a)
+    by simp
+  also have ... = Multiset.filter (constant False) (eval D a)
+    using kept
+    by (rule MultisetMap.filter_congruence)
+  finally show ?thesis
+    by simp
+qed
+
+/// Outer joins to UNIQUE keys.
+section Outer joins
+
+/// Whether a pair of columns of a joined row equates the column `j` of the
+/// right row with a column of the left row, of width `width`.
+fun links : ℕ → ℕ → ℕ × ℕ → bool where
+  links width j (i, k) = ((k == width + j && i <? width) || (i == width + j && k <? width))
+
+/// Whether pairs of columns equate each of the columns of the right row
+/// with a column of the left row.
+def pins : ℕ → list ℕ → list (ℕ × ℕ) → bool where
+  pins width columns pairs = allb (λj. anyb (links width j) pairs) columns
+
+/// A column of the left row reads the same when the right row follows it.
+lemma column_value_left:
+  assumes inside: i < length r
+    shows column_value (r ++ s) i = column_value r i
+proof -
+  have columns_below (length r) (Column i)
+    using inside
+    by simp
+  then show ?thesis
+    using eval_scalar_columns_below[of r (Column i) s]
+    by simp
+qed
+
+/// Two right rows that a condition, by equalities among its conjuncts,
+/// pinning the columns joins to the same left row agree on those columns,
+/// which are present.
+lemma pinned_partners:
+  assumes pinned: lift (pins (length r) columns (conjunct_equalities c))
+      and first: lift (holds c (r ++ s))
+      and second: lift (holds c (r ++ t))
+    shows present (key_of columns s) ∧ key_of columns s = key_of columns t
+proof -
+  let ?pairs = conjunct_equalities c
+  have linked: ∀j. j ∈ columns ⇒ (∃p. p ∈ ?pairs ∧ lift (links (length r) j p))
+    using pinned
+    by (auto simp add: pins.def list.every_member anyb_member)
+  have agree_first: ∀p. p ∈ ?pairs ⇒ columns_agree (r ++ s) p
+    using first
+    by (rule conjunct_equalities_hold)
+  have agree_second: ∀p. p ∈ ?pairs ⇒ columns_agree (r ++ t) p
+    using second
+    by (rule conjunct_equalities_hold)
+  have same: column_value s j = column_value t j ∧ column_value s j ≠ Nothing if listed: j ∈ columns for j
+  proof -
+    obtain p where member: p ∈ ?pairs
+               and link: lift (links (length r) j p)
+      using linked listed
+      by blast
+    obtain i k where pair: p = (i, k)
+      by (cases p) auto
+    have agree_s: columns_agree (r ++ s) (i, k)
+      using agree_first member pair
+      by blast
+    have agree_t: columns_agree (r ++ t) (i, k)
+      using agree_second member pair
+      by blast
+    have (k = length r + j ∧ i < length r) ∨ (i = length r + j ∧ k < length r)
+      using link pair
+      by simp
+    then show ?thesis
+    proof
+      assume ordered: k = length r + j ∧ i < length r
+      have column_value s j = column_value r i ∧ column_value r i ≠ Nothing
+        using agree_s ordered column_value_left[of i r s]
+        by auto
+      moreover have column_value t j = column_value r i
+        using agree_t ordered column_value_left[of i r t]
+        by auto
+      ultimately show ?thesis
+        by simp
+    next
+      assume swapped: i = length r + j ∧ k < length r
+      have column_value s j = column_value r k ∧ column_value r k ≠ Nothing
+        using agree_s swapped column_value_left[of k r s]
+        by auto
+      moreover have column_value t j = column_value r k
+        using agree_t swapped column_value_left[of k r t]
+        by auto
+      ultimately show ?thesis
+        by simp
+    qed
+  qed
+  show ?thesis
+    using same
+    by (auto simp add: key_of.def present.def map_eq_iff_pointwise)
+qed
+
+/// Whether a constraint declares UNIQUE columns of `target`, directly or as
+/// its primary key, that equalities among the conjuncts of the condition
+/// pin to the left row of width `width`.
+fun pinned_key : eq τ ⇒ τ → ℕ → scalar → constraint τ → bool where
+  pinned_key target width c (Unique t columns) = (t == target && pins width columns (conjunct_equalities c)) |
+  pinned_key target width c (PrimaryKey t columns) = (t == target && pins width columns (conjunct_equalities c)) |
+  pinned_key target width c d = False
+
+/// On a legal instance, a condition pinning a declared UNIQUE key of the
+/// target joins each left row of the width to at most one of its rows.
+lemma pinned_key_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+      and listed: d ∈ constraints K
+      and accepted: lift (pinned_key target (length r) c d)
+    shows size (matches c r (D target)) ≤ 1
+proof -
+  have satisfied: satisfies D declared if declared ∈ constraints K for declared
+    using legal_instance that
+    by (simp add: legal.def)
+  obtain columns where keyed: unique columns (D target)
+                   and pinned: lift (pins (length r) columns (conjunct_equalities c))
+    using listed accepted satisfied
+    by (cases d) (auto simp add: primary_key.def)
+  have size (Multiset.filter (λs. holds c (r ++ s)) (D target)) ≤ 1
+    using keyed
+  proof (rule unique_filter_size)
+    show ∀s. lift (holds c (r ++ s)) ⇒ present (key_of columns s)
+      using pinned_partners[OF pinned]
+      by blast
+    show ∀s t. lift (holds c (r ++ s)) ⇒ lift (holds c (r ++ t)) ⇒ key_of columns s = key_of columns t
+      using pinned_partners[OF pinned]
+      by blast
+  qed
+  then show ?thesis
+    by (simp add: matches.def)
+qed
+
+/// Whether every row of `a` has at most one partner in `b` under the
+/// condition `c`: `b` is a table, the rows of `a` have a fixed width, and
+/// equalities among the conjuncts of `c` pin a declared UNIQUE key of `b` to
+/// columns of the row of `a`.
+fun single_partners : eq τ ⇒ catalog τ → scalar → query τ → query τ → bool where
+  single_partners K c a (Table target) =
+    Maybe.default False (Maybe.map (λwidth. anyb (pinned_key target width c) (constraints K)) (row_width K a)) |
+  single_partners K c a b = False
+
+/// On a legal instance, every row of `a` has at most one partner in `b`
+/// when the test accepts them.
+lemma single_partners_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+      and tested: lift (single_partners K c a b)
+    shows ∀r ∈# eval D a. size (matches c r (eval D b)) ≤ 1
+proof -
+  obtain target where joined: b = Table target
+    using tested
+    by (cases b) auto
+  obtain width where fixed: row_width K a = Just width
+    using tested joined
+    by (cases row_width K a) auto
+  obtain d where listed: d ∈ constraints K
+             and accepted: lift (pinned_key target width c d)
+    using tested joined fixed
+    by (auto simp add: anyb_member)
+  have wide: length r = width if stored: r ∈# eval D a for r
+    using legal_instance fixed stored
+    by (rule row_width_sound)
+  show ?thesis
+    using pinned_key_sound[OF legal_instance listed] accepted wide joined
+    by auto
+qed
+
+/// Whether `SELECT es FROM a LEFT JOIN b ON c` may drop the outer join: the
+/// rows of `a` have a fixed width holding every column the expressions
+/// read, and every row of `a` has at most one partner in `b`
+/// ([`single_partners`]).
+def outer_eliminable : eq τ ⇒ catalog τ → list scalar → scalar → query τ → query τ → bool where
+  outer_eliminable K es c a b = (allb (λe. reads_within K e a) es && single_partners K c a b)
+
+/// On a legal instance, an outer join the test accepts may be dropped.
+lemma outer_eliminable_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+      and tested: lift (outer_eliminable K es c a b)
+    shows eval D (Project es (LeftJoin n c a b)) = eval D (Project es a)
+proof -
+  have single: ∀r ∈# eval D a. size (matches c r (eval D b)) ≤ 1
+    using tested single_partners_sound[OF legal_instance]
+    by (auto simp add: outer_eliminable.def)
+  have narrow: ∀r ∈# eval D a. ∀e. e ∈ es ⇒ columns_below (length r) e
+    using tested reads_within_sound[OF legal_instance]
+    by (auto simp add: outer_eliminable.def list.every_member)
+  show ?thesis
+    using left_join_single_partner[OF single narrow]
+    by simp
+qed
+
+/// Removing duplicates over a declared key.
+section Distinct rows
+
+/// Whether the rows of `q` satisfying every condition of `cs` have, at the
+/// same columns, a declared key passing the test `keeps`: `q` is a table
+/// with such a key, a selection of such a query, its condition joining
+/// `cs`, or a product whose left operand has such a key and in which each
+/// left row has at most one partner under one of the conditions
+/// ([`single_partners`]), as in a join to a declared UNIQUE key.
+fun keyed_query : eq τ ⇒ catalog τ → (list ℕ → bool) → list scalar → query τ → bool where
+  keyed_query K keeps cs (Table t) = keyed_by K t keeps |
+  keyed_query K keeps cs (Where c q) = keyed_query K keeps (c # cs) q |
+  keyed_query K keeps cs (Cross a b) = (anyb (λc. single_partners K c a b) cs && keyed_query K keeps [] a) |
+  keyed_query K keeps cs q = False
+
+/// On a legal instance, the rows of a query the test accepts that satisfy
+/// the conditions have a primary key passing the test.
+lemma keyed_query_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+      and tested: lift (keyed_query K keeps cs q)
+    shows ∃columns. primary_key columns (Multiset.filter (λr. allb (λc. holds c r) cs) (eval D q)) ∧
+      lift (keeps columns)
+using tested
+proof (induct q arbitrary: cs)
+  case (Table t conditions)
+  obtain columns where keyed: declared_key K t columns
+                   and kept: lift (keeps columns)
+    using Table.prems keyed_by_sound
+    by fastforce
+  show ?case
+    using declared_key_filter[OF keyed legal_instance] kept
+    by auto
+next
+  case (Where c inner conditions)
+  obtain columns where keyed: primary_key columns
+                                (Multiset.filter (λr. allb (λd. holds d r) (c # conditions)) (eval D inner))
+                   and kept: lift (keeps columns)
+    using Where.IH Where.prems
+    by auto
+  show ?case
+    using keyed kept
+    by (auto simp add: MultisetMap.filter_filter)
+next
+  case (Cross a b conditions)
+  obtain c where listed: c ∈ conditions
+             and single: lift (single_partners K c a b)
+    using Cross.prems
+    by (auto simp add: anyb_member)
+  obtain columns where keyed: primary_key columns (Multiset.filter (λr. allb (λd. holds d r) []) (eval D a))
+                   and kept: lift (keeps columns)
+    using Cross.IH(1) Cross.prems
+    by auto
+  have left_keyed: primary_key columns (eval D a)
+    using keyed
+    by (simp add: MultisetMap.filter_all)
+  have joined: primary_key columns (eval D (Where c (Cross a b)))
+    using join_primary_key[OF left_keyed single_partners_sound[OF legal_instance single]] join_matches[of D c a b]
+    by (simp add: inner_join.def)
+  have narrowed: Multiset.filter (λr. allb (λd. holds d r) conditions) (eval D (Cross a b)) =
+      Multiset.filter (λr. allb (λd. holds d r) conditions) (eval D (Where c (Cross a b)))
+  proof -
+    have implied: lift (holds c r) if all: lift (allb (λd. holds d r) conditions) for r
+      using all listed
+      by (induct conditions) auto
+    have conjoined: (holds c r && allb (λd. holds d r) conditions) = allb (λd. holds d r) conditions for r
+      using implied
+      by (auto simp add: boolean_eq_iff)
+    show ?thesis
+      by (simp add: MultisetMap.filter_filter conjoined)
+  qed
+  have Multiset.filter (λr. allb (λd. holds d r) conditions) (eval D (Cross a b)) ⊆# eval D (Where c (Cross a b))
+    using narrowed filter_submultiset
+    by simp
+  then show ?case
+    using primary_key_submultiset joined kept
+    by blast
+qed auto
+
+/// Whether the rows of a query are distinct by a declared key: the query
+/// has one ([`keyed_query`]), or is a projection of such a query onto
+/// expressions keeping every key column.
+fun rows_distinct : eq τ ⇒ catalog τ → query τ → bool where
+  rows_distinct K (Project es q) = keyed_query K (kept_by es) [] q |
+  rows_distinct K q = keyed_query K (λcolumns. True) [] q
+
+/// On a legal instance, `DISTINCT` leaves a query the test accepts
+/// unchanged.
+lemma rows_distinct_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+      and tested: lift (rows_distinct K q)
+    shows eval D (Distinct q) = eval D q
+proof -
+  have keyed: ∃columns. primary_key columns (eval D p) ∧ lift (keeps columns)
+      if accepted: lift (keyed_query K keeps [] p) for keeps p
+    using keyed_query_sound[OF legal_instance accepted]
+    by (simp add: MultisetMap.filter_all)
+  have whole: eval D (Distinct p) = eval D p if accepted: lift (keyed_query K (λcolumns. True) [] p) for p
+    using keyed[OF accepted] deduplicate_primary_key
+    by auto
+  have projected: eval D (Distinct (Project es p)) = eval D (Project es p)
+      if accepted: lift (keyed_query K (kept_by es) [] p) for es p
+  proof -
+    obtain columns where primary: primary_key columns (eval D p)
+                     and kept: lift (kept_by es columns)
+      using keyed[OF accepted]
+      by blast
+    show ?thesis
+      using deduplicate_project_key[OF primary kept_by_sound[OF kept]]
+      by simp
+  qed
+  have (∃es p. q = Project es p ∧ lift (keyed_query K (kept_by es) [] p)) ∨
+      lift (keyed_query K (λcolumns. True) [] q)
+    using tested
+    by (cases q) auto
+  then show ?thesis
+    using whole projected
+    by blast
+qed
+
+/// Simplifying a whole query.
+section Simplification
+
+/// A projection, dropping the joins to tables along declared foreign keys
+/// and the outer joins to declared UNIQUE keys that the tests accept, the
+/// last first, as long as they accept them.
+fun eliminate_join : eq τ ⇒ catalog τ → list scalar → query τ → query τ where
+  eliminate_join K es (Where c (Cross a (Table target))) =
+    (if eliminable K es c a target then eliminate_join K es a
+     else Project es (Where c (Cross a (Table target)))) |
+  eliminate_join K es (LeftJoin n c a b) =
+    (if outer_eliminable K es c a b then eliminate_join K es a else Project es (LeftJoin n c a b)) |
+  eliminate_join K es q = Project es q
+
+/// `DISTINCT`, omitted when the rows are distinct by a declared key.
+def drop_distinct : eq τ ⇒ catalog τ → query τ → query τ where
+  drop_distinct K q = (if rows_distinct K q then q else Distinct q)
+
+/// A semi-join, dropped when a declared foreign key partners every left
+/// row.
+def drop_semi_join : eq τ ⇒ catalog τ → scalar → query τ → query τ → query τ where
+  drop_semi_join K c a b = (if partnered K c a b then a else SemiJoin c a b)
+
+/// An anti-join, of `NOT EXISTS` or the null-aware one of `NOT IN`, empty
+/// when a declared foreign key partners every left row.
+def drop_anti_join : eq τ ⇒ catalog τ → anti_join_mode → scalar → query τ → query τ → query τ where
+  drop_anti_join K m c a b = (if partnered K c a b then Literal [] else AntiJoin m c a b)
+
+/// The query with the rewrites applied wherever their tests accept them,
+/// innermost first, and each conjunct of a selection moved as far below the
+/// joins as the columns it reads allow ([`sink_conjuncts`]).
+fun simplify_keys : eq τ ⇒ catalog τ → query τ → query τ where
+  simplify_keys K (Table t) = Table t |
+  simplify_keys K (Literal rows) = Literal rows |
+  simplify_keys K (Project es q) = eliminate_join K es (simplify_keys K q) |
+  simplify_keys K (Where c q) = sink_conjuncts K c (simplify_keys K q) |
+  simplify_keys K (Cross a b) = Cross (simplify_keys K a) (simplify_keys K b) |
+  simplify_keys K (LeftJoin n c a b) = LeftJoin n c (simplify_keys K a) (simplify_keys K b) |
+  simplify_keys K (SemiJoin c a b) = drop_semi_join K c (simplify_keys K a) (simplify_keys K b) |
+  simplify_keys K (AntiJoin m c a b) = drop_anti_join K m c (simplify_keys K a) (simplify_keys K b) |
+  simplify_keys K (Distinct q) = drop_distinct K (simplify_keys K q) |
+  simplify_keys K (UnionAll a b) = UnionAll (simplify_keys K a) (simplify_keys K b) |
+  simplify_keys K (IntersectAll a b) = IntersectAll (simplify_keys K a) (simplify_keys K b) |
+  simplify_keys K (ExceptAll a b) = ExceptAll (simplify_keys K a) (simplify_keys K b) |
+  simplify_keys K (Aggregate ks as q) = Aggregate ks as (simplify_keys K q)
+
+/// On a legal instance, the projection with the joins dropped denotes the
+/// projection.
+lemma eliminate_join_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+    shows eval D (eliminate_join K es q) = eval D (Project es q)
+using eliminable_sound[OF legal_instance] outer_eliminable_sound[OF legal_instance]
+by (induct K es q rule: eliminate_join.induct) auto
+
+/// On a legal instance, `DISTINCT`, omitted when the test accepts the rows,
+/// denotes `DISTINCT`.
+lemma drop_distinct_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+    shows eval D (drop_distinct K q) = eval D (Distinct q)
+using rows_distinct_sound[OF legal_instance]
+by (cases rows_distinct K q) (auto simp add: drop_distinct.def)
+
+/// On a legal instance, the semi-join, dropped when the test accepts it,
+/// denotes the semi-join.
+lemma drop_semi_join_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+    shows eval D (drop_semi_join K c a b) = eval D (SemiJoin c a b)
+using partnered_semi_join[OF legal_instance]
+by (cases partnered K c a b) (auto simp add: drop_semi_join.def)
+
+/// On a legal instance, the anti-join, emptied when the test accepts it,
+/// denotes the anti-join.
+lemma drop_anti_join_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+    shows eval D (drop_anti_join K m c a b) = eval D (AntiJoin m c a b)
+using partnered_anti_join[OF legal_instance]
+by (cases partnered K c a b) (auto simp add: drop_anti_join.def Multiset.empty.def)
+
+/// On a legal instance, the simplified query denotes the original.
+theorem simplify_keys_sound:
+    fixes τ : {eq}
+  assumes legal_instance: legal K D
+    shows eval D (simplify_keys K q) = eval D q
+using eliminate_join_sound[OF legal_instance] drop_distinct_sound[OF legal_instance]
+  drop_semi_join_sound[OF legal_instance] drop_anti_join_sound[OF legal_instance]
+  sink_conjuncts_sound[OF legal_instance]
+by (induct q) auto
+
+context includes CatalogEquivalence QueryEquivalence SQLNotation where
+  /// Queries whose simplifications are equivalent under the schema of a
+  /// catalog are equivalent under the catalog.
+  theorem keys_match_sound:
+      fixes τ : {eq}
+    assumes simplified: simplify_keys K q ≡[tables K] simplify_keys K q'
+      shows q ≡[K] q'
+  proof -
+    have eval D q = eval D q' if legal_instance: legal K D for D
+    proof -
+      have eval D q = eval D (simplify_keys K q)
+        using simplify_keys_sound[OF legal_instance]
+        by simp
+      also have ... = eval D (simplify_keys K q')
+        using simplified legal_instance
+        by (simp add: query_equivalent.def legal.def)
+      also have ... = eval D q'
+        using simplify_keys_sound[OF legal_instance]
+        by simp
+      finally show ?thesis
+        by simp
+    qed
+    then show ?thesis
+      by (simp add: catalog_equivalent.def)
+  qed
+
+  /// [`keys_match_sound`] for a catalog given by its definition `K =
+  /// Catalog S cs`, which the method `sql_constrained_equivalence` takes as
+  /// a chained fact so that the simplification can read the declarations.
+  theorem defined_keys_match_sound:
+      fixes τ : {eq}
+    assumes defined: K = Catalog S cs
+        and simplified: simplify_keys (Catalog S cs) q ≡[S] simplify_keys (Catalog S cs) q'
+      shows q ≡[K] q'
+  using defined simplified keys_match_sound[of (Catalog S cs) q q']
+  by simp
+end

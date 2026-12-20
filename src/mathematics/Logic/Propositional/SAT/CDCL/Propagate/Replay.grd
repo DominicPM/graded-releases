@@ -1,0 +1,1207 @@
+/// Replaying the saved trail keeps the invariants of the trail.
+///
+/// Propagation holds the arrays it changes as separate arguments and writes
+/// them back into the engine once
+/// ([`with_propagation`][`Logic.Propositional.SAT.CDCL.State.Basic.with_propagation`]).
+/// Writing back the arrays of one replayed assignment is assigning the
+/// literal in the engine written back before it ([`with_propagation_assign`]),
+/// so the laws of
+/// [`assign_at`][`Logic.Propositional.SAT.CDCL.State.Trail.assign_at`] apply
+/// to every step: one at the current level with a reason clause that
+/// propagates its literal and holds it among its first two literals keeps
+/// the invariants of the trail ([`trail_invariant_written`]), since the
+/// other literals of that clause are assigned at no higher level. So does
+/// assigning an unassigned code at the root level with no reason clause, as
+/// a learned unit clause is asserted ([`trail_invariant_assign_unit`]). The
+/// invariants depend only on the fields of the engine that they describe
+/// ([`trail_invariant_same`]), so changing its counters keeps them
+/// ([`trail_invariant_counts`]); backtracking, chronologically or not, keeps
+/// them too ([`trail_invariant_backtrack_keeping`]), assigning again the
+/// literals of lower levels it keeps ([`backtrack_keeping_reassigning`]). So
+/// a failing literal of level at most the target still fails
+/// ([`backtrack_keeping_fails`]), and every assigned literal of a higher
+/// level becomes unassigned ([`backtrack_keeping_unassigns`]).
+///
+/// A saved reason that still [implies][`Logic.Propositional.SAT.CDCL.Propagate.Basic.implies`]
+/// its literal is a clause reference, not garbage, holding the literal at
+/// position `0` or `1`, whose other literals fail ([`implies_reason`]). The
+/// saved trail is only a hint, so `implies` does not check that the reason
+/// is still a clause of the arena with at least two literals, nor that the
+/// literal is a code of the engine's variables; the saved trail
+/// [fits][`saved_fits`] the arena when it does, however much of it has been
+/// replayed ([`saved_fits_replayed`]), a cleared saved trail fits every
+/// arena ([`saved_fits_clear`]), and a saved trail that fits an arena fits
+/// every arena with all of its references whose live clauses among them
+/// were live and have at least two literals ([`saved_fits_transfer`]).
+/// Then the reason propagates
+/// the literal and watches it among its first two literals
+/// ([`implies_propagates`]), and replaying keeps the trail consistent, its
+/// levels recorded and ordered, its decisions first and its reasons causal,
+/// watched and levelled ([`trail_invariant_replay`]).
+///
+/// Propagation only extends the trail: an engine [extends][`extends_trail`]
+/// the trail of another when it keeps its number of fixed literals and its
+/// assigned literals at their positions with their levels and reasons, and
+/// adds literals at the current level with clause reasons. Extension is
+/// reflexive and transitive ([`extends_trail_reflexive`],
+/// [`extends_trail_transitive`]) and reads only the trail, the levels, the
+/// current level, the reasons and the numbers of assigned and fixed literals
+/// ([`extends_trail_same`]). Assigning an unassigned code at the current
+/// level extends a consistent trail with recorded levels when the assignment
+/// has a clause reason ([`extends_trail_assign_at`]), so
+/// writing back one assignment and replaying the saved trail do too
+/// ([`extends_trail_written`], [`extends_trail_replay`]). An extension
+/// keeps fixed reasons and the fixed literals assigned
+/// ([`reasons_fixed_extends`]). Everything holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Propagate.Replay where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Laws as VectorLaws
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+import Logic.Propositional.SAT.CDCL.Propagate.Saved as Saved
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Chronological
+open import Logic.Propositional.SAT.CDCL.State.Fixed
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.State.Watched
+open import Order.Linear
+
+/// The invariants of the trail that propagation keeps.
+section Invariants
+
+/// The invariants of the trail that propagation keeps: the trail is
+/// consistent, its levels are recorded and ordered, decisions come first in
+/// their levels, and the reasons are causal, watched and levelled.
+def trail_invariant : solver τ γ → prop where
+  trail_invariant s =
+    trail_consistent s ∧ levels_recorded s ∧ levels_ordered s ∧ decisions_first s ∧
+      reasons_causal s ∧ reasons_watched s ∧ reasons_levelled s
+
+/// Engines with the same values, levels, reasons, trail positions, trail,
+/// numbers of assigned literals and variables, control stack, level and
+/// arena have the invariants of the trail together.
+lemma trail_invariant_same:
+  assumes same: values t = values s ∧ levels t = levels s ∧ reasons t = reasons s ∧
+      positions t = positions s ∧ trail t = trail s ∧ assigned t = assigned s ∧
+      variables t = variables s ∧ control t = control s ∧ level t = level s ∧ arena t = arena s
+    shows trail_invariant t ⇔ trail_invariant s
+using views_same[of t s] levels_recorded_same[of t s] levels_ordered_same[of t s]
+  decisions_first_same[of t s] reasons_causal_same[of t s] reasons_watched_same[of t s]
+  reasons_levelled_same[of t s] same
+by (simp add: trail_invariant.def)
+
+/// Changing the counters of an engine keeps the invariants of its trail.
+lemma trail_invariant_counts:
+  assumes kept: trail_invariant s
+    shows trail_invariant (with_counts c s)
+using kept trail_invariant_same[of (with_counts c s) s]
+by simp
+
+/// Setting the reason of variable `v` to `x` keeps the invariants of the
+/// trail when a reason `0` marks a root-level variable and a clause reason
+/// `x` explains the literal of `v` on the trail, watches it, and has no
+/// other literal at a higher level. A reason `1`, a theory's, needs nothing.
+lemma trail_invariant_set_reason:
+  assumes kept: trail_invariant s
+      and decided: x = 0 ⇒ level_of s v = 0
+      and clause: 2 ≤ x ⇒ ∀q < assigned s. variable (trail_at s q) = v ⇒
+        explains s x q ∧ trail_at s q ∈ take 2 (Arena.literals (arena s) x) ∧
+        ∀m. m ∈ Arena.literals (arena s) x ⇒ m ≠ trail_at s q ⇒
+          level_of s (variable m) ≤ level_of s v
+    shows trail_invariant (with_reasons (Array.set (reasons s) v x) s)
+proof -
+  let ?t = with_reasons (Array.set (reasons s) v x) s
+  have consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and first: decisions_first s
+      and causal: reasons_causal s
+      and watched: reasons_watched s
+      and levelled: reasons_levelled s
+    using kept
+    by (auto simp: trail_invariant.def)
+  have consistent_t: trail_consistent ?t
+    using views_same[of ?t s] consistent
+    by simp
+  have recorded_t: levels_recorded ?t
+    using recorded
+    by (simp add: levels_recorded.def level_of.def position_of.def trail_at.def level_start.def)
+  have ordered_t: levels_ordered ?t
+    using levels_ordered_same[of ?t s] ordered
+    by simp
+  have first_t: decisions_first ?t
+  proof -
+    have reason_of ?t (variable (trail_at s q)) ≠ 0
+        if here: q < assigned s
+       and raised: 0 < level_of s (variable (trail_at s q))
+       and later: level_start s (level_of s (variable (trail_at s q))) < q for q
+    proof -
+      have old: reason_of s (variable (trail_at s q)) ≠ 0
+        using first here raised later
+        by (simp add: decisions_first.def)
+      show ?thesis
+        using reason_of_set_cases[of s v x (variable (trail_at s q))] old decided raised
+        by auto
+    qed
+    then show ?thesis
+      using first
+      by (simp add: decisions_first.def level_of.def level_start.def trail_at.def)
+  qed
+  have same_explains: explains ?t r q = explains s r q for r q
+    by (simp add: explains.def reason_propagates.def value.def position_of.def trail_at.def)
+  have chosen: reason_of ?t (variable (trail_at s q)) = reason_of s (variable (trail_at s q)) ∨
+      variable (trail_at s q) = v ∧ reason_of ?t (variable (trail_at s q)) = x for q
+    by (rule reason_of_set_cases)
+  have causal_t: reasons_causal ?t
+  proof -
+    have explains ?t (reason_of ?t (variable (trail_at s q))) q
+        if here: q < assigned s
+       and caused: 2 ≤ reason_of ?t (variable (trail_at s q)) for q
+      using chosen[of q] causal here caused clause same_explains
+      by (auto simp: reasons_causal.def)
+    then show ?thesis
+      by (simp add: reasons_causal.def trail_at.def)
+  qed
+  have watched_t: reasons_watched ?t
+  proof -
+    have trail_at s q ∈ take 2 (Arena.literals (arena s) (reason_of ?t (variable (trail_at s q))))
+        if here: q < assigned s
+       and caused: 2 ≤ reason_of ?t (variable (trail_at s q)) for q
+      using chosen[of q] watched here caused clause
+      by (auto simp: reasons_watched.def)
+    then show ?thesis
+      by (simp add: reasons_watched.def trail_at.def)
+  qed
+  have levelled_t: reasons_levelled ?t
+  proof -
+    have level_of s (variable m) ≤ level_of s (variable (trail_at s q))
+        if here: q < assigned s
+       and caused: 2 ≤ reason_of ?t (variable (trail_at s q))
+       and member: m ∈ Arena.literals (arena s) (reason_of ?t (variable (trail_at s q)))
+       and other: m ≠ trail_at s q
+        for q m
+      using chosen[of q] levelled here caused member other clause
+      by (auto simp: reasons_levelled.def)
+    then show ?thesis
+      by (simp add: reasons_levelled.def level_of.def trail_at.def)
+  qed
+  show ?thesis
+    using consistent_t recorded_t ordered_t first_t causal_t watched_t levelled_t
+    by (simp add: trail_invariant.def)
+qed
+
+/// Backtracking, chronologically or not, keeps the invariants of the trail.
+lemma trail_invariant_backtrack_keeping:
+  assumes kept: trail_invariant s
+    shows trail_invariant (backtrack_keeping s k)
+proof -
+  have consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and first: decisions_first s
+      and causal: reasons_causal s
+      and watched: reasons_watched s
+      and levelled: reasons_levelled s
+    using kept
+    by (auto simp: trail_invariant.def)
+  show ?thesis
+    using backtrack_keeping_invariants[OF consistent recorded ordered first causal watched levelled]
+    by (simp add: trail_invariant.def)
+qed
+
+/// Backtracking below the current level reassigns: the engine backtracked
+/// to level `k` assigns again the literals of level at most `k` among the
+/// `j` trail literals from the start of level `k + 1` on, which are all the
+/// trail literals from there on.
+lemma backtrack_keeping_reassigning:
+  assumes kept: trail_invariant s
+      and above: k < level s
+  obtains j where reassigning s k j (backtrack_keeping s k)
+      and level_start s (Suc k) + j = assigned s
+proof -
+  have consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and first: decisions_first s
+      and causal: reasons_causal s
+      and watched: reasons_watched s
+      and levelled: reasons_levelled s
+    using kept
+    by (auto simp: trail_invariant.def)
+  let ?start = level_start s (Suc k)
+  let ?kept = out_of_order (assigned s - ?start) (trail s) (levels s) k ?start []
+  have started: ?start ≤ assigned s
+    using level_start_assigned[OF ordered] above
+    by auto
+  have descends: ¬(level s ≤ k)
+    using above
+    by omega
+  have keeping: backtrack_keeping s k = reassign ?kept (backtrack s k)
+    using descends
+    by (simp add: backtrack_keeping.def)
+  have scanned: ?start + (assigned s - ?start) ≤ assigned s
+      and ends: ?start + (assigned s - ?start) = assigned s
+    using started
+    by omega
+  show thesis
+    using that[of (assigned s - ?start)] ends
+      reassigning_gathered[OF consistent recorded ordered first causal watched levelled above
+        scanned keeping]
+    by simp
+qed
+
+/// Backtracking to level `k` keeps every failing literal of level at most
+/// `k` failing: it keeps or assigns again the trail literal that holds its
+/// complement.
+lemma backtrack_keeping_fails:
+  assumes kept: trail_invariant s
+      and failing: value s m = Fails
+      and low: level_of s (variable m) ≤ k
+    shows value (backtrack_keeping s k) m = Fails
+proof (cases (k < level s))
+  case False
+  have stays: level s ≤ k
+    using False
+    by omega
+  have backtrack_keeping s k = s
+    using stays backtrack_above[OF stays]
+    by (simp add: backtrack_keeping.def)
+  then show ?thesis
+    using failing
+    by simp
+next
+  case True
+  let ?u = backtrack_keeping s k
+  have consistent: trail_consistent s
+      and agree: values_agree s
+    using kept
+    by (auto simp: trail_invariant.def trail_consistent.def)
+  have set: value s m ≠ Unassigned
+    using failing
+    by simp
+  have code: m < variables s + variables s
+    by (rule value_code[OF agree set])
+  have holding: value s (complement m) = Holds
+    using value_complement[OF agree code] failing
+    by simp
+  obtain q where position: q < assigned s
+      and named: trail_at s q = complement m
+    using holds_on_trail[OF consistent holding]
+    by blast
+  have same: variable (trail_at s q) = variable m
+    using named complement_code
+    by simp
+  obtain j where reassigned: reassigning s k j ?u
+      and ends: level_start s (Suc k) + j = assigned s
+    by (rule backtrack_keeping_reassigning[OF kept True])
+  have reached: q < level_start s (Suc k) ∨
+      q < level_start s (Suc k) + j ∧ level_of s (variable (trail_at s q)) ≤ k
+    using same ends position low
+    by auto
+  have held: value ?u (complement m) = Holds
+    using reassigning_holds[OF reassigned position reached] named
+    by simp
+  have agree_u: values_agree ?u
+    using trail_invariant_backtrack_keeping[OF kept]
+    by (simp add: trail_invariant.def trail_consistent.def)
+  have code_u: m < variables ?u + variables ?u
+    using code backtrack_keeping_frame[of s k]
+    by simp
+  show ?thesis
+    using value_complement[OF agree_u code_u] held
+    by (cases (value ?u m); simp)
+qed
+
+/// Backtracking to level `k` unassigns every assigned literal of a higher
+/// level.
+lemma backtrack_keeping_unassigns:
+  assumes kept: trail_invariant s
+      and set: value s m ≠ Unassigned
+      and high: k < level_of s (variable m)
+    shows value (backtrack_keeping s k) m = Unassigned
+proof -
+  let ?u = backtrack_keeping s k
+  have consistent: trail_consistent s
+      and recorded: levels_recorded s
+    using kept
+    by (auto simp: trail_invariant.def)
+  obtain q where position: q < assigned s
+      and same: variable (trail_at s q) = variable m
+    using assigned_on_trail[OF consistent set]
+    by blast
+  have higher: k < level_of s (variable (trail_at s q))
+    using high same
+    by simp
+  have bounded: level_of s (variable (trail_at s q)) ≤ level s
+    using recorded position
+    by (simp add: levels_recorded.def)
+  have above: k < level s
+    using higher bounded
+    by omega
+  have after: level_start s (Suc k) ≤ q
+  proof (cases (q < level_start s (Suc k)))
+    case True
+    have level_of s (variable (trail_at s q)) ≤ k
+      using recorded above True position
+      by (simp add: levels_recorded.def)
+    then show ?thesis
+      using higher
+      by omega
+  next
+    case False
+    then show ?thesis
+      by omega
+  qed
+  obtain j where reassigned: reassigning s k j ?u
+    using backtrack_keeping_reassigning[OF kept above]
+    by blast
+  have later: level_start s (Suc k) + j ≤ q ∨ k < level_of s (variable (trail_at s q))
+    using higher
+    by simp
+  have cleared: value ?u (trail_at s q) = Unassigned
+    by (rule reassigning_pending[OF reassigned after position later])
+  have agree_u: values_agree ?u
+    using trail_invariant_backtrack_keeping[OF kept]
+    by (simp add: trail_invariant.def trail_consistent.def)
+  have code_u: trail_at s q < variables ?u + variables ?u
+    using trail_at_holds[OF consistent position] backtrack_keeping_frame[of s k]
+    by simp
+  have either: m = trail_at s q ∨ m = complement (trail_at s q)
+    using same_variable_code[of m (trail_at s q)] same
+    by simp
+  show ?thesis
+    using either cleared value_complement[OF agree_u code_u]
+    by auto
+qed
+
+/// Assigning an unassigned code at a level no higher than the current one,
+/// with a reason clause that propagates the code, holds it among its first
+/// two literals and has no other literal of a higher level, keeps the
+/// invariants of the trail.
+theorem trail_invariant_assign_at:
+  assumes kept: trail_invariant s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and low: d ≤ level s
+      and clause: 2 ≤ r
+      and propagates: reason_propagates s r l
+      and watches: l ∈ take 2 (Arena.literals (arena s) r)
+      and others: ∀m. m ∈ Arena.literals (arena s) r ⇒ m ≠ l ⇒ level_of s (variable m) ≤ d
+    shows trail_invariant (assign_at s l r d)
+proof -
+  have consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and first: decisions_first s
+      and causal: reasons_causal s
+      and watched: reasons_watched s
+      and levelled: reasons_levelled s
+    using kept
+    by (auto simp: trail_invariant.def)
+  have reason: 2 ≤ r ⇒ reason_propagates s r l
+    using propagates
+    by simp
+  have listed: 2 ≤ r ⇒ l ∈ take 2 (Arena.literals (arena s) r)
+    using watches
+    by simp
+  have decision: 0 < d ⇒ level_start s d < assigned s ⇒ r ≠ 0
+    using clause
+    by (simp; omega)
+  have below: 2 ≤ r ⇒ ∀m. m ∈ Arena.literals (arena s) r ⇒ m ≠ l ⇒ level_of s (variable m) ≤ d
+    using others
+    by simp
+  show ?thesis
+    using trail_consistent_assign_at[OF consistent code unset, of r d]
+      levels_recorded_assign_at[OF recorded ordered consistent code unset low, of r]
+      levels_ordered_assign_at[OF ordered, of l r d]
+      decisions_first_assign_at[OF first recorded ordered consistent code unset low decision]
+      reasons_causal_assign_at[OF causal recorded consistent code unset reason, of d]
+      reasons_watched_assign_at[OF watched recorded consistent code unset listed, of d]
+      reasons_levelled_assign_at[OF levelled causal recorded consistent code unset reason below]
+    by (simp add: trail_invariant.def)
+qed
+
+/// Assigning an unassigned code at the root level with no reason clause, as
+/// a learned unit clause is asserted, keeps the invariants of the trail.
+theorem trail_invariant_assign_unit:
+  assumes kept: trail_invariant s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+    shows trail_invariant (assign_at s l 0 0)
+proof -
+  have consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and first: decisions_first s
+      and causal: reasons_causal s
+      and watched: reasons_watched s
+      and levelled: reasons_levelled s
+    using kept
+    by (auto simp: trail_invariant.def)
+  have low: 0 ≤ level s
+    by simp
+  have reason: 2 ≤ (0 : ℕ) ⇒ reason_propagates s 0 l
+      and listed: 2 ≤ (0 : ℕ) ⇒ l ∈ take 2 (Arena.literals (arena s) 0)
+      and decision: 0 < (0 : ℕ) ⇒ level_start s 0 < assigned s ⇒ (0 : ℕ) ≠ 0
+      and below: 2 ≤ (0 : ℕ) ⇒
+        ∀m. m ∈ Arena.literals (arena s) 0 ⇒ m ≠ l ⇒ level_of s (variable m) ≤ 0
+    by simp
+  show ?thesis
+    using trail_consistent_assign_at[OF consistent code unset, of 0 0]
+      levels_recorded_assign_at[OF recorded ordered consistent code unset low, of 0]
+      levels_ordered_assign_at[OF ordered, of l 0 0]
+      decisions_first_assign_at[OF first recorded ordered consistent code unset low decision]
+      reasons_causal_assign_at[OF causal recorded consistent code unset reason, of 0]
+      reasons_watched_assign_at[OF watched recorded consistent code unset listed, of 0]
+      reasons_levelled_assign_at[OF levelled causal recorded consistent code unset reason below]
+    by (simp add: trail_invariant.def)
+qed
+
+/// Writing back the arrays of propagation.
+section Writing back
+
+/// Writing back the arrays of propagation gives the engine those values and
+/// that arena, and keeps its number of variables and its level.
+lemma with_propagation_fields [simp]:
+  shows values (with_propagation vs ls rs ps ts n p a w t s) = vs ∧
+    arena (with_propagation vs ls rs ps ts n p a w t s) = a ∧
+    variables (with_propagation vs ls rs ps ts n p a w t s) = variables s ∧
+    level (with_propagation vs ls rs ps ts n p a w t s) = level s
+by (simp add: with_propagation.def)
+
+/// Writing back an engine's own arrays of propagation leaves it unchanged.
+lemma with_propagation_self:
+  shows with_propagation (values s) (levels s) (reasons s) (positions s) (trail s) (assigned s)
+      (propagated s) (arena s) (watches s) (saved s) s = s
+by (cases s) (simp add: with_propagation.def)
+
+/// A literal has its value under the literal values written back.
+lemma value_with_propagation [simp]:
+  shows value (with_propagation vs ls rs ps ts n p a w t s) l = truth_at vs l
+by (simp add: value.def truth_at.def)
+
+/// Writing back the arrays of one assignment of literal `l` at level `d`
+/// with reason `r` is assigning `l` in the engine written back before it.
+lemma with_propagation_assign:
+  shows with_propagation (Array.set (Array.set vs l Holds) (complement l) Fails)
+      (Array.set ls (variable l) d) (Array.set rs (variable l) r) (Array.set ps (variable l) n)
+      (Array.set ts n l) (Suc n) p a w t s =
+    assign_at (with_propagation vs ls rs ps ts n p a w t s) l r d
+by (simp add: with_propagation.def assign_at.def)
+
+/// Writing back the arrays of an assignment of an unassigned code at the
+/// current level, with a reason clause that propagates the code in the
+/// engine written back before and holds it among its first two literals,
+/// keeps the invariants of the trail.
+theorem trail_invariant_written:
+  assumes kept: trail_invariant (with_propagation vs ls rs ps ts n p a w t s)
+      and code: l < variables s + variables s
+      and unset: truth_at vs l = Unassigned
+      and current: level s = d
+      and clause: 2 ≤ r
+      and propagates: reason_propagates (with_propagation vs ls rs ps ts n p a w t s) r l
+      and watches: l ∈ take 2 (Arena.literals a r)
+    shows trail_invariant (with_propagation (Array.set (Array.set vs l Holds) (complement l) Fails)
+      (Array.set ls (variable l) d) (Array.set rs (variable l) r) (Array.set ps (variable l) n)
+      (Array.set ts n l) (Suc n) p a w t s)
+proof -
+  let ?s = with_propagation vs ls rs ps ts n p a w t s
+  have recorded: levels_recorded ?s
+      and consistent: trail_consistent ?s
+    using kept
+    by (auto simp: trail_invariant.def)
+  have low: d ≤ level ?s
+    using current
+    by simp
+  have others: ∀m. m ∈ Arena.literals (arena ?s) r ⇒ m ≠ l ⇒ level_of ?s (variable m) ≤ d
+    using propagates_levels[OF propagates recorded consistent] current
+    by auto
+  have trail_invariant (assign_at ?s l r d)
+    using trail_invariant_assign_at[OF kept, of l d r] code unset low clause propagates watches
+      others
+    by simp
+  then show ?thesis
+    by (simp add: with_propagation_assign)
+qed
+
+/// Saved reasons that imply their literals.
+section Implying
+
+/// The literals of a clause are its literal slots below its size.
+lemma member_literals:
+  shows m ∈ Arena.literals a r ⇔ ∃i < Arena.size a r. m = Arena.literal a r i
+by (simp add: Layout.literals_tabulate member_tabulate)
+
+/// When the `k` literals of the clause at `r` from position `p` on are
+/// false apart from the one at position `skip`, each of them but that one
+/// fails.
+lemma others_false_fails:
+  assumes false: lift (others_false k vs a r skip p)
+      and above: p ≤ i
+      and below: i < p + k
+      and other: i ≠ skip
+    shows truth_at vs (Arena.literal a r i) = Fails
+using false above below
+proof (induct k arbitrary: p)
+  case (Zero start)
+  then show ?case
+    by omega
+next
+  case (Suc j start)
+  have passed: (start == skip || truth_at vs (Arena.literal a r start) == Fails) = True
+      and rest: lift (others_false j vs a r skip (Suc start))
+    using Suc.prems
+    by (cases (start == skip || truth_at vs (Arena.literal a r start) == Fails); simp)
+  show ?case
+  proof (cases (i = start))
+    case True
+    have (start == skip) = False
+      using True other
+      by simp
+    then show ?thesis
+      using True passed
+      by simp
+  next
+    case False
+    have later: Suc start ≤ i
+      using False Suc.prems
+      by omega
+    have within: i < Suc start + j
+      using Suc.prems
+      by omega
+    show ?thesis
+      by (rule Suc.IH[OF rest later within])
+  qed
+qed
+
+/// A saved reason `r` that implies `q` is a clause reference other than
+/// `ignore`, not garbage, holding `q` at position `0` or `1`, whose
+/// literals other than `q` fail.
+lemma implies_reason:
+  assumes implied: lift (implies vs a ignore r q)
+    shows 2 ≤ r ∧ r ≠ ignore ∧ ¬lift (Arena.garbage a r) ∧
+      (Arena.literal a r 0 = q ∨ Arena.literal a r 1 = q) ∧
+      ∀i < Arena.size a r. Arena.literal a r i ≠ q ⇒ truth_at vs (Arena.literal a r i) = Fails
+proof -
+  have checked: (r ≤? 1 || r == ignore || Arena.garbage a r) = False
+    using implied
+    by (cases (r ≤? 1 || r == ignore || Arena.garbage a r); simp add: implies.def)
+  have kept: 2 ≤ r ∧ r ≠ ignore ∧ ¬lift (Arena.garbage a r)
+    using checked
+    by (cases (r ≤? 1); cases (r == ignore); simp; omega)
+  have fails: truth_at vs (Arena.literal a r i) = Fails
+      if i < Arena.size a r and Arena.literal a r i ≠ q for i
+  proof (cases (Arena.literal a r 0 == q))
+    case True
+    have apart: i ≠ 0
+      using that True
+      by auto
+    have lift (others_false (Arena.size a r) vs a r 0 0)
+      using implied checked True
+      by (simp add: implies.def)
+    then show ?thesis
+      using others_false_fails[of (Arena.size a r) vs a r 0 0 i] that apart
+      by simp
+  next
+    case False
+    have first: (Arena.literal a r 1 == q) = True
+      using implied checked False
+      by (cases (Arena.literal a r 1 == q); simp add: implies.def)
+    have apart: i ≠ 1
+      using that first
+      by auto
+    have lift (others_false (Arena.size a r) vs a r 1 0)
+      using implied checked False first
+      by (simp add: implies.def)
+    then show ?thesis
+      using others_false_fails[of (Arena.size a r) vs a r 1 0 i] that apart
+      by simp
+  qed
+  have position: Arena.literal a r 0 = q ∨ Arena.literal a r 1 = q
+    using implied checked
+    by (cases (Arena.literal a r 0 == q); cases (Arena.literal a r 1 == q);
+        simp add: implies.def)
+  show ?thesis
+    using kept position fails
+    by blast
+qed
+
+/// A saved reason that implies its literal, is a clause of the arena and
+/// has at least two literals propagates the literal and holds it among its
+/// first two literals.
+theorem implies_propagates:
+  assumes implied: lift (implies (values s) (arena s) ignore r q)
+      and listed: r ∈ Layout.references (arena s)
+      and long: 2 ≤ Arena.size (arena s) r
+    shows reason_propagates s r q ∧ q ∈ take 2 (Arena.literals (arena s) r)
+proof -
+  have reason: ¬lift (Arena.garbage (arena s) r) ∧
+      (Arena.literal (arena s) r 0 = q ∨ Arena.literal (arena s) r 1 = q) ∧
+      ∀i < Arena.size (arena s) r. Arena.literal (arena s) r i ≠ q ⇒
+        truth_at (values s) (Arena.literal (arena s) r i) = Fails
+    using implies_reason[OF implied]
+    by simp
+  have zero: (0 <? Arena.size (arena s) r) = True
+      and one: (1 <? Arena.size (arena s) r) = True
+    using long
+    by (auto simp: less_iff_suc_le)
+  have watched: q ∈ take 2 (Arena.literals (arena s) r)
+    using reason zero one
+    by (auto simp: member_first_two Layout.nth_literals)
+  have member: q ∈ Arena.literals (arena s) r
+    using watched member_take
+    by blast
+  have others: value s m = Fails if m ∈ Arena.literals (arena s) r and m ≠ q for m
+    using that reason
+    by (auto simp: member_literals value.def truth_at.def)
+  show ?thesis
+    using listed reason member others watched
+    by (simp add: reason_propagates.def)
+qed
+
+/// Replaying.
+section Replaying
+
+/// The saved trail `st` fits the arena `a` of an engine with `n` variables:
+/// every saved reason that is a clause reference is a clause of the arena,
+/// and when it is not garbage it has at least two literals and the literal
+/// saved with it is a code of the variables. Decisions and theory
+/// assignments are unconstrained, and so are the literals of garbage
+/// reasons, since replaying stops at them. The saved reasons are clauses of
+/// the arena of the backjump that saved them, and stay clauses of every
+/// arena that keeps its references.
+def saved_fits : Arena.arena → ℕ → Saved.saved → prop where
+  saved_fits a n st =
+    ∀i. 2 ≤ Saved.reason st i ⇒
+      Saved.reason st i ∈ Layout.references a ∧
+      (¬lift (Arena.garbage a (Saved.reason st i)) ⇒
+         2 ≤ Arena.size a (Saved.reason st i) ∧ Saved.literal st i < n + n)
+
+/// Whether a saved trail fits an arena does not depend on how much of it
+/// has been replayed.
+lemma saved_fits_replayed:
+  shows saved_fits a n (Saved.with_replayed x st) ⇔ saved_fits a n st
+by (simp add: saved_fits.def Saved.literal.def Saved.reason.def)
+
+/// A saved trail with every literal forgotten fits every arena.
+lemma saved_fits_clear:
+  shows saved_fits a n (Saved.clear st)
+by (cases st; simp add: saved_fits.def Saved.reason.def)
+
+/// A saved trail that fits an arena fits every arena with all of its
+/// references whose live clauses among them were live and have at least
+/// two literals.
+lemma saved_fits_transfer:
+  assumes fits: saved_fits a n st
+      and grown: ∀r. r ∈ Layout.references a ⇒ r ∈ Layout.references b
+      and live: ∀r. r ∈ Layout.references a ⇒ ¬lift (Arena.garbage b r) ⇒
+        ¬lift (Arena.garbage a r) ∧ 2 ≤ Arena.size b r
+    shows saved_fits b n st
+using fits grown live
+by (auto simp: saved_fits.def)
+
+/// Replaying a saved literal `q`, an unassigned code whose saved reason `r`
+/// implies it and is a clause of the arena with at least two literals, at
+/// the current level keeps the invariants of the trail of the engine into
+/// which the arrays are written back.
+lemma trail_invariant_replay_step:
+  assumes kept: trail_invariant (with_propagation vs ls rs ps ts n p a w t s)
+      and implied: lift (implies vs a ignore r q)
+      and listed: r ∈ Layout.references a
+      and long: 2 ≤ Arena.size a r
+      and code: q < variables s + variables s
+      and unset: truth_at vs q = Unassigned
+      and current: level s = d
+    shows trail_invariant (with_propagation (Array.set (Array.set vs q Holds) (complement q) Fails)
+      (Array.set ls (variable q) d) (Array.set rs (variable q) r) (Array.set ps (variable q) n)
+      (Array.set ts n q) (Suc n) p a w t s)
+proof -
+  let ?s = with_propagation vs ls rs ps ts n p a w t s
+  have reasoned: lift (implies (values ?s) (arena ?s) ignore r q)
+    using implied
+    by simp
+  have clause: 2 ≤ r
+    using implies_reason[OF implied]
+    by simp
+  have step: reason_propagates ?s r q ∧ q ∈ take 2 (Arena.literals (arena ?s) r)
+    using implies_propagates[OF reasoned] listed long
+    by simp
+  show ?thesis
+    using trail_invariant_written[OF kept code unset current clause] step
+    by simp
+qed
+
+/// Replaying the saved trail, for any number of entries from any entry on,
+/// at the current level, keeps the invariants of the trail of the engine
+/// into which its arrays are written back, when the saved trail fits the
+/// arena.
+theorem trail_invariant_replay:
+  assumes kept: trail_invariant (with_propagation vs ls rs ps ts n p a w t s)
+      and fits: saved_fits a (variables s) st
+      and at_level: level s = d
+      and result: replay k ignore d st x vs ls rs ps ts n a spent =
+        (vs', ls', rs', ps', ts', n', x', spent', c)
+    shows trail_invariant (with_propagation vs' ls' rs' ps' ts' n' p a w t s)
+using kept result
+proof (induct k arbitrary: x vs ls rs ps ts n spent)
+  case (Zero x0 vs0 ls0 rs0 ps0 ts0 n0 spent0)
+  then show ?case
+    by auto
+next
+  case (Suc j x0 vs0 ls0 rs0 ps0 ts0 n0 spent0)
+  let ?q = Saved.literal st x0
+  let ?r = Saved.reason st x0
+  let ?s = with_propagation vs0 ls0 rs0 ps0 ts0 n0 p a w t s
+  have current: trail_invariant ?s
+    using Suc.prems
+    by simp
+  show ?case
+  proof (cases (truth_at vs0 ?q))
+    case Holds
+    have rest: replay j ignore d st (Suc x0) vs0 ls0 rs0 ps0 ts0 n0 a spent0 =
+        (vs', ls', rs', ps', ts', n', x', spent', c)
+      using Suc.prems Holds
+      by simp
+    show ?thesis
+      by (rule Suc.IH[OF current rest])
+  next
+    case Fails
+    then show ?thesis
+      using Suc.prems
+      by (cases (implies vs0 a ignore ?r ?q); auto)
+  next
+    case Unassigned
+    show ?thesis
+    proof (cases (implies vs0 a ignore ?r ?q))
+      case False
+      then show ?thesis
+        using Suc.prems Unassigned
+        by auto
+    next
+      case True
+      have implied: lift (implies vs0 a ignore ?r ?q)
+        using True
+        by simp
+      have reason: 2 ≤ ?r ∧ ¬lift (Arena.garbage a ?r)
+        using implies_reason[OF implied]
+        by simp
+      have fitted: ?r ∈ Layout.references a ∧ 2 ≤ Arena.size a ?r ∧
+          ?q < variables s + variables s
+        using fits reason
+        by (simp add: saved_fits.def)
+      have written: trail_invariant (with_propagation
+          (Array.set (Array.set vs0 ?q Holds) (complement ?q) Fails)
+          (Array.set ls0 (variable ?q) d) (Array.set rs0 (variable ?q) ?r)
+          (Array.set ps0 (variable ?q) n0) (Array.set ts0 n0 ?q) (Suc n0) p a w t s)
+        using trail_invariant_replay_step[OF current implied] fitted Unassigned at_level
+        by simp
+      have rest: replay j ignore d st (Suc x0)
+          (Array.set (Array.set vs0 ?q Holds) (complement ?q) Fails)
+          (Array.set ls0 (variable ?q) d) (Array.set rs0 (variable ?q) ?r)
+          (Array.set ps0 (variable ?q) n0) (Array.set ts0 n0 ?q) (Suc n0) a (Suc spent0) =
+        (vs', ls', rs', ps', ts', n', x', spent', c)
+        using Suc.prems Unassigned True
+        by simp
+      show ?thesis
+        by (rule Suc.IH[OF written rest])
+    qed
+  qed
+qed
+
+/// Extending the trail.
+section Extending the trail
+
+/// Propagation keeps the current level, the number of fixed literals and
+/// every existing assignment with its level and reason. It appends new
+/// assignments at that level, each justified by a clause.
+def extends_trail : solver τ γ → solver τ γ → prop where
+  extends_trail u s =
+    assigned s ≤ assigned u ∧ fixed u = fixed s ∧ level u = level s ∧
+      (∀q < assigned s. trail_at u q = trail_at s q ∧
+         level_of u (variable (trail_at s q)) = level_of s (variable (trail_at s q)) ∧
+         reason_of u (variable (trail_at s q)) = reason_of s (variable (trail_at s q))) ∧
+      ∀q < assigned u. assigned s ≤ q ⇒
+        2 ≤ reason_of u (variable (trail_at u q)) ∧ level_of u (variable (trail_at u q)) = level s
+
+/// Every engine extends its own trail.
+lemma extends_trail_reflexive:
+  shows extends_trail s s
+proof -
+  have added: 2 ≤ reason_of s (variable (trail_at s q)) ∧
+      level_of s (variable (trail_at s q)) = level s
+      if below: q < assigned s
+     and past: assigned s ≤ q for q
+    using below past
+    by omega
+  show ?thesis
+    using added
+    by (simp add: extends_trail.def)
+qed
+
+/// Extending the trail composes.
+lemma extends_trail_transitive:
+  assumes first: extends_trail u s
+      and second: extends_trail w u
+    shows extends_trail w s
+proof -
+  have grown: assigned s ≤ assigned u ∧ fixed u = fixed s ∧ level u = level s
+      and kept: ∀q < assigned s. trail_at u q = trail_at s q ∧
+        level_of u (variable (trail_at s q)) = level_of s (variable (trail_at s q)) ∧
+        reason_of u (variable (trail_at s q)) = reason_of s (variable (trail_at s q))
+      and fresh: ∀q < assigned u. assigned s ≤ q ⇒
+        2 ≤ reason_of u (variable (trail_at u q)) ∧ level_of u (variable (trail_at u q)) = level s
+    using first
+    by (auto simp: extends_trail.def)
+  have grown_w: assigned u ≤ assigned w ∧ fixed w = fixed u ∧ level w = level u
+      and kept_w: ∀q < assigned u. trail_at w q = trail_at u q ∧
+        level_of w (variable (trail_at u q)) = level_of u (variable (trail_at u q)) ∧
+        reason_of w (variable (trail_at u q)) = reason_of u (variable (trail_at u q))
+      and fresh_w: ∀q < assigned w. assigned u ≤ q ⇒
+        2 ≤ reason_of w (variable (trail_at w q)) ∧ level_of w (variable (trail_at w q)) = level u
+    using second
+    by (auto simp: extends_trail.def)
+  have longer: assigned s ≤ assigned w
+    using grown grown_w
+    by omega
+  have step: trail_at w q = trail_at s q ∧
+      level_of w (variable (trail_at s q)) = level_of s (variable (trail_at s q)) ∧
+      reason_of w (variable (trail_at s q)) = reason_of s (variable (trail_at s q))
+      if early: q < assigned s for q
+  proof -
+    have later: q < assigned u
+      using early grown
+      by omega
+    have inner: trail_at u q = trail_at s q ∧
+        level_of u (variable (trail_at s q)) = level_of s (variable (trail_at s q)) ∧
+        reason_of u (variable (trail_at s q)) = reason_of s (variable (trail_at s q))
+      using kept early
+      by blast
+    have outer: trail_at w q = trail_at u q ∧
+        level_of w (variable (trail_at u q)) = level_of u (variable (trail_at u q)) ∧
+        reason_of w (variable (trail_at u q)) = reason_of u (variable (trail_at u q))
+      using kept_w later
+      by blast
+    show ?thesis
+      using inner outer
+      by simp
+  qed
+  have added: 2 ≤ reason_of w (variable (trail_at w q)) ∧
+      level_of w (variable (trail_at w q)) = level s
+      if past: assigned s ≤ q
+     and below: q < assigned w for q
+  proof (cases (q < assigned u))
+    case True
+    have outer: trail_at w q = trail_at u q ∧
+        level_of w (variable (trail_at u q)) = level_of u (variable (trail_at u q)) ∧
+        reason_of w (variable (trail_at u q)) = reason_of u (variable (trail_at u q))
+      using kept_w True
+      by blast
+    show ?thesis
+      using outer fresh True past
+      by simp
+  next
+    case False
+    have assigned u ≤ q
+      using False
+      by omega
+    then show ?thesis
+      using fresh_w below grown
+      by simp
+  qed
+  show ?thesis
+    using longer grown grown_w step added
+    by (simp add: extends_trail.def)
+qed
+
+/// Whether an engine extends a trail depends only on its trail, its levels,
+/// its current level, its reasons and its numbers of assigned and fixed literals.
+lemma extends_trail_same:
+  assumes same: trail t = trail u ∧ levels t = levels u ∧ reasons t = reasons u ∧
+      assigned t = assigned u ∧ fixed t = fixed u ∧ level t = level u
+    shows extends_trail t s ⇔ extends_trail u s
+using same
+by (simp add: extends_trail.def trail_at.def level_of.def reason_of.def)
+
+/// Assigning a fresh literal at the current level extends a consistent
+/// trail with recorded levels when a clause justifies the assignment.
+lemma extends_trail_assign_at:
+  assumes consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and clause: 2 ≤ r
+    shows extends_trail (assign_at s l r (level s)) s
+proof -
+  let ?t = assign_at s l r (level s)
+  have read: trail_at ?t q = trail_at s q ∧
+      level_of ?t (variable (trail_at s q)) = level_of s (variable (trail_at s q)) ∧
+      reason_of ?t (variable (trail_at s q)) =
+        reason_of s (variable (trail_at s q))
+      if early: q < assigned s for q
+  proof -
+    have other: variable l ≠ variable (trail_at s q)
+      using trail_variable_unassigned[OF consistent early unset]
+      by auto
+    show ?thesis
+      using assign_at_earlier[OF early] assign_at_other[OF other]
+      by simp
+  qed
+  have room: assigned s < Array.length (trail s)
+    by (rule trail_room[OF consistent code unset])
+  have small: variable l < Array.length (reasons s) ∧ variable l < Array.length (levels s)
+    using code_below[OF code] recorded
+    by (simp add: levels_recorded.def)
+  have own: trail_at ?t (assigned s) = l ∧
+      reason_of ?t (variable l) = r ∧
+      level_of ?t (variable l) = level s
+    using assign_at_records[of s l r (level s)] room small
+    by (simp add: trail_at.def reason_of.def level_of.def)
+  have counts: assigned ?t = Suc (assigned s) ∧ fixed ?t = fixed s ∧ level ?t = level s
+    by (simp add: assign_at.def)
+  have added: 2 ≤ reason_of ?t (variable (trail_at ?t q)) ∧
+      level_of ?t (variable (trail_at ?t q)) = level s
+      if past: assigned s ≤ q
+     and below: q < assigned ?t for q
+  proof -
+    have q = assigned s
+      using past below counts
+      by omega
+    then show ?thesis
+      using own clause
+      by simp
+  qed
+  show ?thesis
+    using read counts added
+    by (simp add: extends_trail.def)
+qed
+
+/// An extension of a trail whose fixed literals are assigned and have
+/// fixed reasons keeps them so.
+lemma reasons_fixed_extends:
+  assumes extended: extends_trail u s
+      and fixed_reasons: reasons_fixed s
+      and settled: fixed s ≤ assigned s
+    shows reasons_fixed u ∧ fixed u ≤ assigned u
+proof -
+  have grown: assigned s ≤ assigned u ∧ fixed u = fixed s
+      and kept: ∀q < assigned s. trail_at u q = trail_at s q ∧
+        reason_of u (variable (trail_at s q)) = reason_of s (variable (trail_at s q))
+    using extended
+    by (auto simp: extends_trail.def)
+  have every: reason_of u (variable (trail_at u q)) ≤ 1 if early: q < fixed u for q
+  proof -
+    have below: q < assigned s
+      using early grown settled
+      by omega
+    have same: trail_at u q = trail_at s q ∧
+        reason_of u (variable (trail_at s q)) = reason_of s (variable (trail_at s q))
+      using kept below
+      by blast
+    show ?thesis
+      using same fixed_reasons early grown below
+      by (simp add: reasons_fixed.def)
+  qed
+  show ?thesis
+    using every grown settled
+    by (simp add: reasons_fixed.def; omega)
+qed
+
+/// Writing back the arrays of an assignment of an unassigned code with a
+/// clause reason at the current level extends the previous trail.
+lemma extends_trail_written:
+  assumes kept: trail_invariant (with_propagation vs ls rs ps ts n p a w t s)
+      and code: l < variables s + variables s
+      and unset: truth_at vs l = Unassigned
+      and clause: 2 ≤ r
+      and current: level s = d
+    shows extends_trail (with_propagation (Array.set (Array.set vs l Holds) (complement l) Fails)
+      (Array.set ls (variable l) d) (Array.set rs (variable l) r) (Array.set ps (variable l) n)
+      (Array.set ts n l) (Suc n) p a w t s) (with_propagation vs ls rs ps ts n p a w t s)
+proof -
+  let ?s = with_propagation vs ls rs ps ts n p a w t s
+  have consistent: trail_consistent ?s
+      and recorded: levels_recorded ?s
+    using kept
+    by (auto simp: trail_invariant.def)
+  have code_s: l < variables ?s + variables ?s
+    using code
+    by simp
+  have unset_s: value ?s l = Unassigned
+    using unset
+    by simp
+  show ?thesis
+    using extends_trail_assign_at[OF consistent recorded code_s unset_s clause] current
+    by (simp add: with_propagation_assign)
+qed
+
+/// Replaying the saved trail, for any number of entries from any entry on,
+/// at the current level, extends the trail of the engine into which its
+/// arrays are written back, when the saved trail fits the arena.
+theorem extends_trail_replay:
+  assumes kept: trail_invariant (with_propagation vs ls rs ps ts n p a w t s)
+      and fits: saved_fits a (variables s) st
+      and at_level: level s = d
+      and result: replay k ignore d st x vs ls rs ps ts n a spent =
+        (vs', ls', rs', ps', ts', n', x', spent', c)
+    shows extends_trail (with_propagation vs' ls' rs' ps' ts' n' p a w t s)
+      (with_propagation vs ls rs ps ts n p a w t s)
+using kept result
+proof (induct k arbitrary: x vs ls rs ps ts n spent)
+  case (Zero x0 vs0 ls0 rs0 ps0 ts0 n0 spent0)
+  then show ?case
+    using extends_trail_reflexive
+    by auto
+next
+  case (Suc j x0 vs0 ls0 rs0 ps0 ts0 n0 spent0)
+  let ?q = Saved.literal st x0
+  let ?r = Saved.reason st x0
+  let ?s = with_propagation vs0 ls0 rs0 ps0 ts0 n0 p a w t s
+  have current: trail_invariant ?s
+    using Suc.prems
+    by simp
+  show ?case
+  proof (cases (truth_at vs0 ?q))
+    case Holds
+    have rest: replay j ignore d st (Suc x0) vs0 ls0 rs0 ps0 ts0 n0 a spent0 =
+        (vs', ls', rs', ps', ts', n', x', spent', c)
+      using Suc.prems Holds
+      by simp
+    show ?thesis
+      by (rule Suc.IH[OF current rest])
+  next
+    case Fails
+    then show ?thesis
+      using Suc.prems extends_trail_reflexive
+      by (cases (implies vs0 a ignore ?r ?q); auto)
+  next
+    case Unassigned
+    show ?thesis
+    proof (cases (implies vs0 a ignore ?r ?q))
+      case False
+      then show ?thesis
+        using Suc.prems Unassigned extends_trail_reflexive
+        by auto
+    next
+      case True
+      let ?vs = Array.set (Array.set vs0 ?q Holds) (complement ?q) Fails
+      let ?ls = Array.set ls0 (variable ?q) d
+      let ?rs = Array.set rs0 (variable ?q) ?r
+      let ?ps = Array.set ps0 (variable ?q) n0
+      let ?ts = Array.set ts0 n0 ?q
+      have implied: lift (implies vs0 a ignore ?r ?q)
+        using True
+        by simp
+      have reason: 2 ≤ ?r ∧ ¬lift (Arena.garbage a ?r)
+        using implies_reason[OF implied]
+        by simp
+      have fitted: ?r ∈ Layout.references a ∧ 2 ≤ Arena.size a ?r ∧
+          ?q < variables s + variables s
+        using fits reason
+        by (simp add: saved_fits.def)
+      have written: trail_invariant (with_propagation ?vs ?ls ?rs ?ps ?ts (Suc n0) p a w t s)
+        using trail_invariant_replay_step[OF current implied] fitted Unassigned at_level
+        by simp
+      have code: ?q < variables s + variables s
+          and clause: 2 ≤ ?r
+        using fitted reason
+        by auto
+      have first: extends_trail (with_propagation ?vs ?ls ?rs ?ps ?ts (Suc n0) p a w t s) ?s
+        by (rule extends_trail_written[OF current code Unassigned clause at_level])
+      have rest: replay j ignore d st (Suc x0) ?vs ?ls ?rs ?ps ?ts (Suc n0) a (Suc spent0) =
+        (vs', ls', rs', ps', ts', n', x', spent', c)
+        using Suc.prems Unassigned True
+        by simp
+      show ?thesis
+        using extends_trail_transitive[OF first Suc.IH[OF written rest]]
+        by simp
+    qed
+  qed
+qed
+
+/// Replay either consumes its entire allowance or stops at a literal
+/// that does not hold. In particular, it never stops at a literal it
+/// has just skipped because that literal already held.
+lemma replay_stops:
+  assumes result: replay k ignore d st x vs ls rs ps ts n a t =
+        (vs', ls', rs', ps', ts', n', x', t', c)
+    shows x + k ≤ x' ∨ truth_at vs' (Saved.literal st x') ≠ Holds
+using result
+proof (induct k arbitrary: x vs ls rs ps ts n t)
+  case Zero
+  then show ?case
+    by auto
+next
+  case (Suc j x0 vs0 ls0 rs0 ps0 ts0 n0 t0)
+  let ?q = Saved.literal st x0
+  let ?r = Saved.reason st x0
+  have later: x0 + Suc j ≤ x' ∨ truth_at vs' (Saved.literal st x') ≠ Holds
+      if rest: replay j ignore d st (Suc x0) vs1 ls1 rs1 ps1 ts1 n1 a t1 =
+        (vs', ls', rs', ps', ts', n', x', t', c) for vs1 ls1 rs1 ps1 ts1 n1 t1
+    using Suc.IH[OF rest]
+    by simp
+  show ?case
+  proof (cases (truth_at vs0 ?q))
+    case Holds
+    then show ?thesis
+      using Suc.prems later
+      by auto
+  next
+    case Fails
+    then show ?thesis
+      using Suc.prems
+      by (cases (implies vs0 a ignore ?r ?q)) auto
+  next
+    case Unassigned
+    then show ?thesis
+      using Suc.prems later
+      by (cases (implies vs0 a ignore ?r ?q)) auto
+  qed
+qed
+
+/// A complete replay cannot immediately trigger a second replay at the
+/// same true trail literal. This bounds the number of replay steps of
+/// the propagation loop without a separate bound on the saved trail.
+theorem replay_no_repeat:
+  assumes result: replay (Saved.length st - x) ignore d st x vs ls rs ps ts n a t =
+        (vs', ls', rs', ps', ts', n', x', t', c)
+      and held: truth_at vs' l = Holds
+    shows (x' <? Saved.length st && Saved.literal st x' == l) = False
+proof (cases (x' <? Saved.length st))
+  case False
+  then show ?thesis
+    by simp
+next
+  case True
+  have earlier: x' < Saved.length st
+    using True
+    by simp
+  have short: ¬(x + (Saved.length st - x) ≤ x')
+    using earlier
+    by omega
+  have fresh: Saved.literal st x' ≠ l
+    using replay_stops[OF result] short held
+    by auto
+  have different: (Saved.literal st x' == l) = False
+    using fresh
+    by simp
+  show ?thesis
+    using different
+    by simp
+qed

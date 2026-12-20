@@ -1,0 +1,161 @@
+/// The lexical syntax of SMT-LIB 2.6: reading the bytes of a script as a
+/// list of lexemes.
+///
+/// [`lex`] reads a script once, from left to right, taking at each point
+/// the longest token that starts there. White space (space, tab, line feed
+/// and carriage return) and comments, from `;` to the end of the line,
+/// separate tokens. The tokens are parentheses; numerals, without leading
+/// zeros; decimals `n.d…`; hexadecimal `#x…` and binary `#b…` literals;
+/// string literals between double quotes, with a quote inside written
+/// twice; simple symbols, of letters, digits and the punctuation
+/// `~ ! @ $ % ^ & * _ - + = < > . ? /`, not starting with a digit; quoted
+/// symbols between bars, which contain neither a bar nor a backslash; and
+/// keywords, a colon followed by symbol characters. An input that is no
+/// such sequence of tokens gives a [`lexical_error`] with the offset of the
+/// token where reading stopped.
+theory Logic.SMT.SMTLIB.Lexer where
+
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.Bytes.Scan
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Sum.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.SMTLIB.Token
+open import Order.Linear
+
+/// Classes of bytes.
+section Classes
+
+/// Whether a byte is SMT-LIB white space: a space, horizontal tab, line
+/// feed or carriage return.
+def is_whitespace : ℕ → bool where
+  is_whitespace c = c == 32 || c == 9 || c == 10 || c == 13
+
+/// Whether a byte is one of the punctuation characters of simple symbols,
+/// `~ ! @ $ % ^ & * _ - + = < > . ? /`.
+def is_symbol_punctuation : ℕ → bool where
+  is_symbol_punctuation c =
+    c == 126 || c == 33 || c == 64 || c == 36 || c == 37 || c == 94 || c == 38 || c == 42 ||
+    c == 95 || c == 45 || c == 43 || c == 61 || c == 60 || c == 62 || c == 46 || c == 63 ||
+    c == 47
+
+/// Whether a byte may occur in a simple symbol or a keyword: a letter, a
+/// digit or a punctuation character of symbols.
+def is_symbol_byte : ℕ → bool where
+  is_symbol_byte c = is_letter c || is_digit c || is_symbol_punctuation c
+
+/// Whether a byte may occur in a quoted symbol: anything but a bar (byte
+/// 124) or a backslash (byte 92).
+def is_quoted_byte : ℕ → bool where
+  is_quoted_byte c = notb (c == 124 || c == 92)
+
+/// Errors and literals.
+section Literals
+
+/// Why an input is not a sequence of SMT-LIB tokens, with the offset of the
+/// token where reading stopped.
+data lexical_error
+  /// The byte at the offset starts no token.
+  = UnexpectedByte ℕ
+  /// The string literal from the offset has no closing quote.
+  | UnterminatedString ℕ
+  /// The quoted symbol from the offset has no closing bar, or contains a
+  /// backslash.
+  | UnterminatedSymbol ℕ
+  /// The numeral from the offset has a leading zero, the decimal from it no
+  /// digit after its point, or the `#x` or `#b` literal from it no digit.
+  | MalformedNumber ℕ
+  /// The colon at the offset is not followed by a symbol character.
+  | EmptyKeyword ℕ
+  deriving eq
+
+/// The text of a string literal from offset `i`, after the codes `text`
+/// read so far, newest first: the whole text in order, with each doubled
+/// quote (byte 34) kept as two, the offset of the closing quote and the
+/// codes after it; nothing when the literal is never closed.
+fun string_from : list ℕ → ℕ → list ℕ → maybe (list ℕ × ℕ × list ℕ) where
+  string_from text i [] = Nothing |
+  string_from text i (c # cs) =
+    if c == 34 then
+      (case cs of
+         d # ds ⇒ if d == 34 then string_from (34 # 34 # text) (i + 2) ds else Just (reverse text, i, cs)
+       | [] ⇒ Just (reverse text, i, cs))
+    else string_from (c # text) (Suc i) cs
+
+/// The radix of a literal whose `#` is followed by the codes `cs`: 16 for
+/// `#x` (byte 120), 2 for `#b` (byte 98), and zero for anything else.
+def radix_of : list ℕ → ℕ where
+  radix_of cs = (case cs of x # _ ⇒ if x == 120 then 16 else if x == 98 then 2 else Zero | [] ⇒ Zero)
+
+/// Lexing.
+section Lexing
+
+/// Read the tokens of the codes `cs`, from offset `i`, onto the lexemes
+/// `done` read so far, newest first, examining at most `remaining` tokens.
+/// Each token or comment consumes at least one byte, so one more token than
+/// bytes suffices, and running out reports the offset reached. The bytes
+/// that start tokens are `;` (59), `(` (40), `)` (41), `"` (34), `|` (124),
+/// `:` (58), `#` (35) and `.` (46) after the digits of a decimal. Each code
+/// is examined once, so the lexemes take time linear in the input, also
+/// when evaluated in the kernel.
+fun lex_from : list lexeme → ℕ → list ℕ → ℕ → lexical_error + list lexeme where
+  lex_from done i cs Zero = Inl (UnexpectedByte i) |
+  lex_from done i cs (Suc remaining) =
+    (let (j, rest) = skip_codes is_whitespace i cs in
+     case rest of
+       [] ⇒ Inr (reverse done)
+     | c # more ⇒
+         if c == 59 then
+           (let (k, after) = skip_codes in_line j rest in lex_from done k after remaining)
+         else if c == 40 then lex_from (Lexeme Open j [] # done) (Suc j) more remaining
+         else if c == 41 then lex_from (Lexeme Close j [] # done) (Suc j) more remaining
+         else if c == 34 then
+           case string_from [] (Suc j) more of
+             Just (text, e, after) ⇒
+               lex_from (Lexeme (String (Suc j) (e - Suc j)) j text # done) (Suc e) after remaining
+           | Nothing ⇒ Inl (UnterminatedString j)
+         else if c == 124 then
+           (let (text, e, after) = run_codes is_quoted_byte [] (Suc j) more in
+            case after of
+              x # others when x == 124 ⇒
+                lex_from (Lexeme (QuotedSymbol (Suc j) (e - Suc j)) j text # done) (Suc e) others remaining
+            | _ ⇒ Inl (UnterminatedSymbol j))
+         else if c == 58 then
+           (let (text, e, after) = run_codes is_symbol_byte [] (Suc j) more in
+            if Suc j <? e then lex_from (Lexeme (Keyword (Suc j) (e - Suc j)) j text # done) e after remaining
+            else Inl (EmptyKeyword j))
+         else if c == 35 then
+           (let r = radix_of more in
+            let (value, digits, after) = digits_onto r Zero Zero (drop 1 more) in
+            if r == Zero then Inl (UnexpectedByte j)
+            else if digits == Zero then Inl (MalformedNumber j)
+            else
+              let t = (if r == 16 then Hexadecimal value digits else Binary value digits) in
+              lex_from (Lexeme t j [] # done) (j + 2 + digits) after remaining)
+         else if is_digit c then
+           (let (value, digits, after) = digits_onto 10 Zero Zero rest in
+            if c == 48 && 1 <? digits then Inl (MalformedNumber j)
+            else
+              case after of
+                x # fraction when x == 46 ⇒
+                  (let (mantissa, places, others) = digits_onto 10 value Zero fraction in
+                   if Zero <? places then
+                     lex_from (Lexeme (Decimal mantissa places) j [] # done) (j + digits + 1 + places) others
+                       remaining
+                   else Inl (MalformedNumber j))
+              | _ ⇒ lex_from (Lexeme (Numeral value) j [] # done) (j + digits) after remaining)
+         else if is_symbol_byte c then
+           (let (text, e, after) = run_codes is_symbol_byte [] j rest in
+            lex_from (Lexeme (Symbol j (e - j)) j text # done) e after remaining)
+         else Inl (UnexpectedByte j))
+
+/// The lexemes of an SMT-LIB script, in order, read in one pass over its
+/// bytes.
+def lex : Bytes.bytes → lexical_error + list lexeme where
+  lex b = lex_from [] Zero (Bytes.to_list b) (Suc (Bytes.size b))

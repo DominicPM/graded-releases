@@ -1,0 +1,235 @@
+/// Closed examples of the core semantics of SQL.
+///
+/// Each example computes the possible outcomes of a small query or
+/// expression. Grouping without keys gives one row even on an empty table
+/// ([`count_rows_empty`]). `FALSE AND 1/0` in the standard dialect may give
+/// `FALSE` or fail with a division by zero, since the operands may be
+/// evaluated in either order and a false operand decides the conjunction
+/// ([`false_and_divide_by_zero`]). A semi-join whose condition is true with
+/// one partner and fails with another may keep the row, stopping at the
+/// true partner ([`semi_join_may_keep`]), or fail, meeting the failing one
+/// first ([`semi_join_may_fail`]).
+///
+/// The check of [`theory@Language.SQL.Core.Safety.Expressions`] is not
+/// vacuous: the standard dialect's `||` is total, so `$0 || '!'` cannot fail
+/// on a row whose first column is a text ([`concatenate_failure_free`]),
+/// while its division is not, so the check rejects `1/0`
+/// ([`divide_not_safe`]), which fails. The query `SELECT $0 || '!' FROM t`
+/// over a table of texts passes the check on queries and so cannot fail
+/// ([`select_concatenate_failure_free`]).
+///
+/// A grouped sum filtered by a scalar subquery taking a minimum names only
+/// order-insensitive aggregates of the standard dialect, as simplification
+/// decides, and so has at most one result
+/// ([`grouped_sum_at_most_one_result`]). Everything holds at grade `I`.
+theory Language.SQL.Core.Examples where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+open import Data.Char.Basic
+import Data.Char.Equality
+open import Data.List.Basic as List
+open import Data.List.Equality
+open import Data.List.Index
+open import Data.List.Relation
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+open import Data.Multiset.Basic as Multiset
+import Data.Multiset.Bind
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Typing as Algebra
+open import Language.SQL.Core.Aggregate
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Determinism
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Safety.Expressions
+open import Language.SQL.Core.Safety.Queries
+open import Language.SQL.Core.Scalar as Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Core.Typing.Expressions
+open import Language.SQL.Core.Typing.Queries
+open import Language.SQL.Dialect.Basic
+open import Language.SQL.Dialect.Numeric
+open import Language.SQL.Dialect.Standard
+open import Language.SQL.Dialect.Text
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// Grouping.
+section Grouping
+
+/// `SELECT COUNT(*) FROM t` over an empty table has the single outcome of
+/// one row holding zero, in any dialect.
+lemma count_rows_empty:
+  assumes empty_table: D t = Multiset.empty
+    shows outcomes dialect D (Aggregate [] [CountRows] (Table t)) env = pure {#[Just (IntegerValue 0)]#}
+using empty_table
+by (simp add: aggregate_query.def aggregate_row_outcomes.def count_datum.def)
+
+/// Evaluation order.
+section Evaluation order
+
+/// `1/0` fails with a division by zero in the standard dialect.
+lemma divide_by_zero:
+  shows evaluate standard env r (Operator "/" [Constant (Just (IntegerValue 1)); Constant (Just (IntegerValue 0))]) =
+    fail DivisionByZero
+by (simp add: standard_divide divide_operator_zero)
+
+/// `FALSE AND 1/0` may give `FALSE`, evaluating the false operand first,
+/// or fail with a division by zero, evaluating the division first.
+lemma false_and_divide_by_zero:
+  fixes env : environment
+    and r : row
+  shows evaluate standard env r
+      (And (Constant (Just (BooleanValue False)))
+         (Operator "/" [Constant (Just (IntegerValue 1)); Constant (Just (IntegerValue 0))])) =
+    pure (Just (BooleanValue False)) ∪ fail DivisionByZero
+proof (rule extensionality)
+  fix o : outcome failure datum
+  show o ∈ evaluate standard env r
+      (And (Constant (Just (BooleanValue False)))
+         (Operator "/" [Constant (Just (IntegerValue 1)); Constant (Just (IntegerValue 0))])) ⇔
+    o ∈ pure (Just (BooleanValue False)) ∪ fail DivisionByZero
+    by (auto simp add: divide_by_zero Scalar.conjunction.def conjoin_first.def)
+qed
+
+/// Stopping at a deciding partner.
+section Stopping early
+
+/// A join condition on a row and a partner: true when the partner's column
+/// is present, and otherwise a scalar subquery with two rows, which fails
+/// with `Cardinality`.
+def null_guard : expression τ where
+  null_guard = If (IsNull (Column 0 1)) (Subquery (Literal [[Nothing]; [Nothing]])) (Constant (Just (BooleanValue True)))
+
+/// The guard is true with a present partner.
+lemma null_guard_present:
+  shows evaluate dialect env [Just (IntegerValue 1); Just (IntegerValue 1)] (scalar.map (outcomes dialect D) null_guard) =
+    pure (Just (BooleanValue True))
+by (simp add: null_guard.def column_value.def)
+
+/// The guard fails with a NULL partner.
+lemma null_guard_null:
+  shows evaluate dialect env [Just (IntegerValue 1); Nothing] (scalar.map (outcomes dialect D) null_guard) =
+    fail Cardinality
+by (simp add: null_guard.def column_value.def single_datum_several size.spec)
+
+/// A semi-join of the row `[1]` with the partners `[1]` and `[NULL]` may keep
+/// the row: the guard is true with the first partner, and evaluation may stop
+/// there, although the guard fails with the second.
+lemma semi_join_may_keep:
+  shows Done {#[Just (IntegerValue 1)]#} ∈
+    outcomes dialect D
+      (SemiJoin null_guard (Literal [[Just (IntegerValue 1)]]) (Literal [[Just (IntegerValue 1)]; [Nothing]])) env
+proof -
+  have decided: Done {#Truth#} ∈
+      partner_truths (· = Truth) dialect env (scalar.map (outcomes dialect D) null_guard)
+        [Just (IntegerValue 1)] (of_list [[Just (IntegerValue 1)]; [Nothing]])
+  proof -
+    have Done Truth ∈
+        map_result truth
+          (evaluate dialect env [Just (IntegerValue 1); Just (IntegerValue 1)] (scalar.map (outcomes dialect D) null_guard))
+      by (simp add: null_guard_present)
+    then show ?thesis
+      by (auto simp add: partner_truths.def done_in_decide_any)
+  qed
+  have kept: keep_if (notb (every (λt. notb (t == Truth)) {#Truth#})) [Just (IntegerValue 1)] = {#[Just (IntegerValue 1)]#}
+    by (simp add: keep_if.def every.def Multiset.filter_singleton)
+  show ?thesis
+    using decided kept
+    by (auto simp add: filter_join_query.def flat_each.def simp flip: Multiset.singleton.def)
+qed
+
+/// The same semi-join may fail: evaluation may meet the failing partner
+/// first.
+lemma semi_join_may_fail:
+  shows Fail Cardinality ∈
+    outcomes dialect D
+      (SemiJoin null_guard (Literal [[Just (IntegerValue 1)]]) (Literal [[Just (IntegerValue 1)]; [Nothing]])) env
+by (auto simp add: filter_join_query.def flat_each.def partner_truths.def fail_in_each null_guard_null)
+
+/// A grouped query in the standard dialect with at most one result.
+section Determinism
+
+/// `SELECT SUM($1) FROM t WHERE $1 > (SELECT MIN($1) FROM t) GROUP BY $0`
+/// has at most one result in the standard dialect: `SUM` and `MIN` do not
+/// depend on the order of a group.
+lemma grouped_sum_at_most_one_result:
+  fixes D : τ → multiset row
+    and t : τ
+    and env : environment
+  shows at_most_one_result (outcomes standard D
+      (Aggregate [Column 0 0] [Named "SUM" [1]]
+         (Where (Operator ">" [Column 0 1; Subquery (Aggregate [] [Named "MIN" [1]] (Table t))]) (Table t))) env)
+by (rule standard_at_most_one_result) simp
+
+/// Failure freedom.
+section Failure freedom
+
+/// `$0 || '!'` cannot fail in the standard dialect on a row whose first
+/// column is a text, possibly NULL: `||` is total, and the expression is
+/// typed.
+lemma concatenate_failure_free:
+  assumes scope: fits sc env
+      and row: related datum_has_type [ColumnType TextType admits_null] r
+    shows failure_free (evaluate standard env r (Operator "||" [Column 0 0; Constant (Just (TextValue "!"))]))
+proof -
+  let ?e = (Operator "||" [Column 0 0; Constant (Just (TextValue "!"))] : scalar meaning)
+  have subqueries: scalar.every (λx : meaning. safe_subquery (λsc. Nothing) x False) ?e
+    by simp
+  have checked: safe_expression standard (scalar.map (λx : meaning. False) ?e)
+    using concatenate_operator_total
+    by (simp add: standard_concatenate total_entry.def)
+  have typed: expression_type standard sc [ColumnType TextType admits_null] (scalar.map (λx : meaning. λsc. Nothing) ?e) =
+      Just (ColumnType TextType admits_null)
+    by (simp add: standard_concatenate column_type_at.def concatenate_operator.def strict_function.def
+                  strict_type.def)
+  have failure_free (evaluate standard env r (scalar.map (λx : meaning. x) ?e))
+    by (rule expression_failure_free[OF standard_well_typed subqueries checked scope row typed])
+  then show ?thesis
+    by simp
+qed
+
+/// The check rejects `1/0` in the standard dialect, which fails
+/// ([`divide_by_zero`]): its division is not total.
+lemma divide_not_safe:
+  shows ¬safe_expression standard
+      (Operator "/" [Constant (Just (IntegerValue 1)); Constant (Just (IntegerValue 0))] : scalar bool)
+using divide_operator_not_total
+by (auto simp add: standard_divide total_entry.def)
+
+/// `SELECT $0 || '!' FROM t` cannot fail in the standard dialect when the
+/// table `t` has one column of texts, possibly NULL: the query is typed and
+/// passes the check on queries.
+lemma select_concatenate_failure_free:
+    fixes S : Algebra.schema τ
+      and D : τ → multiset row
+  assumes stored: Algebra.instance_of S D
+      and texts: S t = [ColumnType TextType admits_null]
+      and scope: fits sc env
+    shows failure_free (outcomes standard D
+      (Project [Operator "||" [Column 0 0; Constant (Just (TextValue "!"))]] (Table t)) env)
+proof -
+  let ?q = Project [Operator "||" [Column 0 0; Constant (Just (TextValue "!"))]] (Table t)
+  have typed: query_type standard S ?q sc = Just [ColumnType TextType admits_null]
+    using texts
+    by (simp add: project_shape.def standard_concatenate column_type_at.def concatenate_operator.def
+                  strict_function.def strict_type.def fixed_signature.def)
+  have checked: error_free standard ?q
+    using concatenate_operator_total
+    by (simp add: standard_concatenate total_entry.def)
+  show ?thesis
+    by (rule query_failure_free[OF standard_well_typed stored scope typed checked])
+qed

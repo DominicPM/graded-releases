@@ -1,0 +1,199 @@
+/// The lemmas of the string solver, sent as clauses over the workspace with
+/// their certificate leaves.
+///
+/// The clause of every lemma is the one that its schema gives
+/// (`Logic.SMT.Strings.Theory.Schema.expected_clause`), the schema by which
+/// the validator of string leaves reads it
+/// (`Logic.SMT.Strings.Theory.Check`): the solver interns the literal shapes
+/// of the schema (`Logic.SMT.Core.Shape`), so the clause that it sends and
+/// the clause that the validator expects are given by one definition. A
+/// lemma whose schema refuses the nodes it names is not sent, and the check
+/// admits instead that it cannot conclude ([`send_lemma`]). The leaves of
+/// reductions and of unfoldings each justify one clause of a list that the
+/// node they name fixes, which the solver computes once and sends clause by
+/// clause ([`send_clauses`]).
+///
+/// String lemmas hold in every model, so their clauses are not forgettable.
+///
+/// Two lemmas declare a case of their clause a case split
+/// ([`declared_case`], [`constant@Split`]): the search decides it next and
+/// keeps its variable first after backtracking, so that an assignment that a
+/// final check has refused is not rebuilt before the case. The denial of a
+/// combination of memberships ([`NoCommonWord`]) declares the first
+/// membership it asserts, and the reduction $[b; k = -1]$ of
+/// $b = \mathrm{str.contains}(x, y)$, with $k = \mathrm{str.indexof}(x, y,
+/// 0)$, declares that the pattern does not occur. The search orders the cases
+/// of every other clause as it orders any variable.
+///
+/// A split lemma (`AtomSplit`, `LetterSplit`) names witnesses: $x = y \cdot
+/// \mathrm{suffix}(x, \ell(y))$, $x = c \cdot \mathrm{suffix}(x, 1)$, and from
+/// the back $\mathrm{prefix}(x, \ell(x) - m)$
+/// (`Logic.SMT.Strings.Theory.Schema.expected_extension`). As cvc5 does with
+/// its skolems, the solver keeps the applications of `str.prefix` and
+/// `str.suffix` that a split lemma first interns as fresh words,
+/// [witnesses][`note_witnesses`], and does not reduce them
+/// (`Logic.SMT.Strings.Theory.Solver.Reduction.reduce_all`). Hash-consing can
+/// make a witness the very node that a later lemma names for its meaning: the
+/// unfolding of $x \in R$ reads $\mathrm{suffix}(x, 1)$, LetterSplit's witness
+/// from the front. Every lemma other than a [word lemma][`word_lemma`]
+/// therefore promotes each witness that its clause names or that the table
+/// already holds as the node of one of its applications ([`promote_clauses`],
+/// [`record_promoting`]), and a promoted witness is an application like any
+/// other, reduced at the next check. A word lemma, of lengths, flattening,
+/// comparison, separation or evaluation, holds for every word of a witness that
+/// it mentions, so it promotes none. The certificates do not change: the leaves
+/// name the same nodes, and fewer reductions are sent.
+theory Logic.SMT.Strings.Theory.Solver.Lemmas where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.WellFounded
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Shape
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.Strings.Theory.Certificate
+import Logic.SMT.Strings.Theory.Operator as Str
+open import Logic.SMT.Strings.Theory.Schema
+open import Logic.SMT.Strings.Theory.Solver.State
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Shape
+open import Logic.SMT.Terms.Table
+
+/// Sending lemmas.
+section Sending
+
+/// The case of the clause of a lemma, given by its literal codes, that the
+/// solver declares a case split, when the clause asserts at least two
+/// literals: the first that the denial of a combination of memberships
+/// asserts, and the second, $k = -1$, of the reduction $[b; k = -1]$ of an
+/// application $b$ of `str.contains`.
+def declared_case : table → string_lemma → list ℕ → maybe ℕ where
+  declared_case terms reason clause =
+    (case filter (λl. notb (Literal.is_negative l)) clause of
+       a # b # _ ⇒
+         (case reason of
+            NoCommonWord _ _ _ ⇒ Just a
+          | Reduction u _ ⇒
+              (case operator_of terms u of
+                 Text Str.Contains ⇒ Just b
+               | _ ⇒ Nothing)
+          | _ ⇒ Nothing)
+     | _ ⇒ Nothing)
+
+/// Declare the [case split][`declared_case`] of a sent clause, if it has one.
+def declare_split : workspace → string_lemma → list ℕ → workspace where
+  declare_split ws reason clause =
+    (case declared_case (terms ws) reason clause of
+       Just l ⇒ submit ws (Split l)
+     | Nothing ⇒ ws)
+
+/// Submit the clause of the literal shapes, certified by a string lemma, and
+/// declare its case split.
+def submit_shapes : workspace → string_lemma → list literal_shape → workspace where
+  submit_shapes ws reason shapes =
+    (let (ws, clause) = intern_clause ws shapes [] in
+     declare_split (submit ws (Clause clause (Certificate.String reason) False)) reason clause)
+
+/// Send a string lemma with the clause of its schema, or admit that the
+/// check cannot conclude when the schema refuses the nodes that the lemma
+/// names.
+def send_lemma : workspace → string_lemma → workspace where
+  send_lemma ws reason =
+    (case expected_clause (terms ws) reason of
+       Just shapes ⇒ submit_shapes ws reason shapes
+     | Nothing ⇒ submit ws Inconclusive)
+
+/// Send the clauses of a list from the `k`-th, the clause at each position
+/// `i` certified by the lemma `leaf i`.
+fun send_clauses : workspace → (ℕ → string_lemma) → ℕ → list (list literal_shape) → workspace where
+  send_clauses ws _ _ [] = ws |
+  send_clauses ws leaf k (c # rest) =
+    send_clauses (submit_shapes ws (leaf k) c) leaf (Suc k) rest
+
+/// Witnesses of splits.
+section Witnesses
+
+/// Whether a lemma is a split, whose clause names witnesses.
+fun split_lemma : string_lemma → bool where
+  split_lemma (AtomSplit _ _ _ _) = True |
+  split_lemma (LetterSplit _ _ _ _) = True |
+  split_lemma _ = False
+
+/// Whether a lemma is a word lemma, which holds for every word of a witness
+/// that it mentions: a lemma of lengths, flattening, comparison, separation
+/// or evaluation.
+fun word_lemma : string_lemma → bool where
+  word_lemma (LengthNonnegative _) = True |
+  word_lemma (LengthConcatenation _) = True |
+  word_lemma (LengthLiteral _) = True |
+  word_lemma (EmptyLength _) = True |
+  word_lemma (Associate _ _) = True |
+  word_lemma (Cycle _ _ _) = True |
+  word_lemma (Unify _ _ _ _) = True |
+  word_lemma (EndpointEmpty _ _ _ _) = True |
+  word_lemma (EndpointConflict _ _ _ _) = True |
+  word_lemma (LetterConflict _ _ _ _) = True |
+  word_lemma (AtomSplit _ _ _ _) = True |
+  word_lemma (LetterSplit _ _ _ _) = True |
+  word_lemma (Loop _ _ _ _ _) = True |
+  word_lemma (Disequality _ _) = True |
+  word_lemma (Evaluate _ _) = True |
+  word_lemma _ = False
+
+/// Note as witnesses the applications of `str.prefix` and `str.suffix`
+/// among `remaining` nodes of the table from the `k`-th.
+fun note_witnesses : string_state → table → ℕ → ℕ → string_state where
+  note_witnesses state _ _ Zero = state |
+  note_witnesses state terms k (Suc remaining) =
+    (let state =
+       (case operator_of terms k of
+          Text Str.Prefix ⇒ note_witness state k
+        | Text Str.Suffix ⇒ note_witness state k
+        | _ ⇒ state) in
+     note_witnesses state terms (Suc k) remaining)
+
+/// Promote every witness that the shapes name, or that the table holds as
+/// the node of one of their applications or of an application below them.
+fun promote_shapes : string_state → table → list term_shape → string_state where
+  promote_shapes state _ [] = state |
+  promote_shapes state terms (Named n # rest) = promote_shapes (promote state n) terms rest |
+  promote_shapes state terms (Applied o ss s # rest) =
+    (let state = promote_shapes state terms ss in
+     let state =
+       (case held_shape terms (Applied o ss s) of
+          Just n ⇒ promote state n
+        | Nothing ⇒ state) in
+     promote_shapes state terms rest)
+termination relation (measure (λ(_, _, ss). shapes_size ss))
+by (auto simp: shapes_size.def intro: measure_well_founded)
+
+/// Promote every witness that the literal shapes of a clause mention.
+fun promote_literals : string_state → table → list literal_shape → string_state where
+  promote_literals state _ [] = state |
+  promote_literals state terms (Atomic a _ # rest) =
+    promote_literals (promote_shapes state terms [a]) terms rest |
+  promote_literals state terms (Equated a b _ # rest) =
+    promote_literals (promote_shapes state terms [a; b]) terms rest
+
+/// Promote every witness that the clauses mention.
+fun promote_clauses : string_state → table → list (list literal_shape) → string_state where
+  promote_clauses state _ [] = state |
+  promote_clauses state terms (c # rest) =
+    promote_clauses (promote_literals state terms c) terms rest
+
+/// Record that the lemma `reason` is sent, and promote every witness that
+/// its clause mentions unless it is a [word lemma][`word_lemma`].
+def record_promoting : string_state → table → string_lemma → string_state where
+  record_promoting state terms reason =
+    (let state = record_sent state reason in
+     if word_lemma reason then state
+     else
+       (case expected_clause terms reason of
+          Just shapes ⇒ promote_literals state terms shapes
+        | Nothing ⇒ state))

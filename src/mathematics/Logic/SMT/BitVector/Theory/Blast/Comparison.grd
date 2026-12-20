@@ -1,0 +1,1497 @@
+/// Circuits for the comparisons of bitvectors: equality and the unsigned and
+/// signed orders, each giving one wire that holds exactly when the comparison
+/// does.
+///
+/// Every gate is a [checked constraint][`Logic.SMT.BitVector.Basic.constraint`]
+/// allocated from a state of [`theory@Logic.SMT.BitVector.Compilation.Basic`].
+/// [`nonzero_wire`] disjoins the wires of a block one at a time, and equality
+/// complements the disjunction of the exclusive disjunction of two blocks. In
+/// the unsigned order `a < b` complements the final carry of the
+/// [subtraction circuit][`join_subtraction`] `a + NOT b + 1`, which carries
+/// out exactly when `a ≥ b`. Inverting the sign bits of both operands turns
+/// the signed order into the unsigned one, and `a ≤ b` is the complement of
+/// `b < a`. Two empty blocks are equal and neither is below the other.
+///
+/// Each circuit has three laws. Under every assignment satisfying its gates,
+/// its one wire holds exactly when the comparison of the bitvectors its
+/// operand blocks spell does (`equal_wire_sound`, `less_wire_sound`, and so
+/// on), and the gates of the state it extends still hold (`*_prior_holds`).
+/// Every finite assignment that realizes the state and holds the operand
+/// blocks extends to one that realizes the circuit (`*_realizes`), in the
+/// sense of [`theory@Logic.SMT.BitVector.Compilation.Models`]. The unsigned
+/// order reads the borrow of the subtraction circuit
+/// ([`join_subtraction_borrow`]), and inverting the sign wire of a block
+/// spells its [biased value][`biased`] ([`invert_sign_sound`]). Every gate
+/// is compatible, an input having the width of its output, so its clauses
+/// state exactly its equation ([`equal_wire_compatible`] and so on).
+theory Logic.SMT.BitVector.Theory.Blast.Comparison where
+
+open import Arithmetic.Natural.Basic as Natural
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.List.Snoc
+open import Data.Maybe.Basic as Maybe
+open import Data.Nat.Equality
+open import Data.Word.Binary
+open import Data.Word.Bitvector.Basic
+open import Data.Word.Bitvector.Bitwise
+open import Data.Word.Bitvector.Blocks
+open import Data.Word.Bitvector.Extraction
+open import Data.Word.Bitvector.Order
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.Circuit.Clauses.Vector
+import Logic.SMT.BitVector.Basic as Wire
+open import Logic.SMT.BitVector.Compilation.Basic as Compilation
+open import Logic.SMT.BitVector.Compilation.Models
+open import Logic.SMT.BitVector.Theory.Blast.Wiring
+open import Logic.SMT.BitVector.Theory.Semantics
+open import Order.Linear
+
+/// Single wires and reductions of a block to one wire.
+section Reductions
+
+/// A state with another output block, keeping its constraints, frontier and
+/// visits: how an operand block already allocated enters a circuit.
+def with_output : list ℕ → translation → translation where
+  with_output block state =
+    Translation block (pending state) (next_wire state) (visited_nodes state)
+
+/// Allocate a wire fixed to false.
+def false_wire : limits → translation → maybe translation where
+  false_wire bounds state =
+    reserve bounds (next_wire state) 1 (pending state) (visited_nodes state)
+      (λoutput. Wire.Constant output [False])
+
+/// Allocate the complement of the single output wire of a state.
+def complement_wire : limits → translation → maybe translation where
+  complement_wire bounds state =
+    reserve bounds (next_wire state) 1 (pending state) (visited_nodes state)
+      (λoutput. Wire.Complement output (wires state))
+
+/// Allocate the disjunction of an accumulated wire with each wire of a block in
+/// turn, one one-bit gate per wire. The result's only output wire holds when
+/// the accumulated wire or some wire of the block holds.
+fun disjoin_wires : limits → ℕ → list ℕ → translation → maybe translation where
+  disjoin_wires bounds accumulated [] state = Just (with_output [accumulated] state) |
+  disjoin_wires bounds accumulated (wire # rest) state =
+    Maybe.bind (reserve bounds (next_wire state) 1 (pending state) (visited_nodes state)
+        (λoutput. Wire.Disjunction output [accumulated] [wire]))
+      (λreserved. disjoin_wires bounds (next_wire state) rest reserved)
+
+/// Allocate a wire that holds exactly when some wire of the block holds, so
+/// exactly when the block spells a nonzero bitvector. The empty block gets a
+/// wire fixed to false.
+fun nonzero_wire : limits → list ℕ → translation → maybe translation where
+  nonzero_wire bounds [] state = false_wire bounds state |
+  nonzero_wire bounds (wire # rest) state = disjoin_wires bounds wire rest state
+
+/// Equality and the orders.
+section Comparisons
+
+/// Allocate a wire that holds exactly when two blocks of one width spell the
+/// same bitvector: the complement of the disjunction of their exclusive
+/// disjunction. Blocks of different widths are rejected.
+def equal_wire : limits → list ℕ → list ℕ → translation → maybe translation where
+  equal_wire bounds left right state =
+    Maybe.bind (Compilation.join bounds Wire.ExclusiveDisjunction left (with_output right state))
+      (λdifference. Maybe.bind (nonzero_wire bounds (wires difference) difference)
+        (complement_wire bounds))
+
+/// Allocate a wire that holds exactly when the first block spells a bitvector
+/// below the second's in the unsigned order: the complement of the final carry
+/// of their subtraction, the last wire the subtraction circuit allocates.
+/// Neither of two empty blocks is below the other; blocks of different widths
+/// are rejected.
+fun less_wire : limits → list ℕ → list ℕ → translation → maybe translation where
+  less_wire bounds [] [] state = false_wire bounds state |
+  less_wire bounds (first # rest) right state =
+    Maybe.bind (join_subtraction bounds (first # rest) (with_output right state))
+      (λdifference.
+        (let carry = next_wire difference - 1 in
+         complement_wire bounds (with_output [carry] difference))) |
+  less_wire bounds [] (first # rest) state = Nothing
+
+/// Allocate a wire that holds exactly when the first block spells a bitvector
+/// at most the second's in the unsigned order: the complement of the second
+/// being below the first.
+def less_equal_wire : limits → list ℕ → list ℕ → translation → maybe translation where
+  less_equal_wire bounds left right state =
+    Maybe.bind (less_wire bounds right left state) (complement_wire bounds)
+
+/// Replace the top wire of a block by a fresh wire holding its complement.
+/// Inverting the sign bit maps the signed order onto the unsigned one. The
+/// empty block is unchanged.
+fun invert_sign : limits → list ℕ → translation → maybe translation where
+  invert_sign bounds [] state = Just (with_output [] state) |
+  invert_sign bounds (first # rest) state =
+    (let block = first # rest in
+     Maybe.map (λsign. with_output (butlast block ++ wires sign) sign)
+       (complement_wire bounds (with_output [top_wire first block] state)))
+
+/// Allocate a wire that holds exactly when the first block spells a bitvector
+/// below the second's in the signed order: the unsigned order after inverting
+/// both sign bits.
+def signed_less_wire : limits → list ℕ → list ℕ → translation → maybe translation where
+  signed_less_wire bounds left right state =
+    Maybe.bind (invert_sign bounds left state) (λleft_biased.
+      Maybe.bind (invert_sign bounds right left_biased) (λright_biased.
+        less_wire bounds (wires left_biased) (wires right_biased) right_biased))
+
+/// Allocate a wire that holds exactly when the first block spells a bitvector
+/// at most the second's in the signed order: the complement of the second
+/// being below the first.
+def signed_less_equal_wire : limits → list ℕ → list ℕ → translation →
+    maybe translation where
+  signed_less_equal_wire bounds left right state =
+    Maybe.bind (signed_less_wire bounds right left state) (complement_wire bounds)
+
+/// Laws of the comparison circuits.
+section Laws
+
+/// A wire fixed to false spells false.
+lemma false_wire_sound:
+  assumes run: false_wire bounds state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = of_bool False
+proof -
+  have fixed: Wire.holds v (Wire.Constant (wires result) [False])
+    using run holds
+    by (auto simp: false_wire.def)
+  show ?thesis
+    using fixed
+    by (simp add: Wire.holds.simps)
+qed
+
+/// A complement wire spells the complement of its state's output.
+lemma complement_wire_sound:
+  assumes run: complement_wire bounds state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = NOT (decode v (wires state))
+proof -
+  have complemented: Wire.holds v (Wire.Complement (wires result) (wires state))
+    using run holds
+    by (auto simp: complement_wire.def)
+  show ?thesis
+    using complemented
+    by (simp only: Wire.holds.simps)
+qed
+
+/// A wire fixed to false keeps the constraints of its state.
+lemma false_wire_prior_holds:
+  assumes run: false_wire bounds state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+using run holds
+by (auto simp: false_wire.def)
+
+/// A complement wire keeps the constraints of its state.
+lemma complement_wire_prior_holds:
+  assumes run: complement_wire bounds state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+using run holds
+by (auto simp: complement_wire.def)
+
+/// The disjunction of a block's wires pushes its gates onto the constraints
+/// of its state.
+lemma disjoin_wires_extends:
+  assumes run: disjoin_wires bounds accumulated block state = Just result
+    shows ∃fresh. pending result = fresh ++ pending state
+using run
+proof (induct block arbitrary: accumulated state)
+  case (Nil first before)
+  then show ?case
+    by (witness Nil) (auto simp: with_output.def)
+next
+  case (Cons wire rest first before)
+  obtain reserved where allocated: reserve bounds (next_wire before) 1 (pending before)
+      (visited_nodes before) (λoutput. Wire.Disjunction output [first] [wire]) =
+        Just reserved
+      and later: disjoin_wires bounds (next_wire before) rest reserved = Just result
+    using Cons.prems
+    by (auto simp: Maybe.bind_eq_just)
+  obtain fresh where grown: pending result = fresh ++ pending reserved
+    using Cons.IH[OF later]
+    by blast
+  have pushed: pending reserved =
+      Wire.Disjunction [next_wire before ..< next_wire before + 1] [first] [wire] # pending before
+    using allocated
+    by simp
+  show ?case
+    using grown pushed
+    by (witness (fresh ++ [Wire.Disjunction [next_wire before ..< next_wire before + 1] [first]
+      [wire]])) simp
+qed
+
+/// The disjunction of a block's wires keeps the constraints of its state.
+lemma disjoin_wires_prior_holds:
+  assumes run: disjoin_wires bounds accumulated block state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  obtain fresh where grown: pending result = fresh ++ pending state
+    using disjoin_wires_extends[OF run]
+    by blast
+  show ?thesis
+    using holds grown
+    by auto
+qed
+
+/// The one output wire of the disjunction of an accumulated wire with a
+/// block's wires holds exactly when the accumulated wire below the block
+/// spells a nonzero bitvector.
+lemma disjoin_wires_sound:
+  assumes run: disjoin_wires bounds accumulated block state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = of_bool (notb (value (decode v (accumulated # block)) == 0))
+using run holds
+proof (induct block arbitrary: accumulated state)
+  case (Nil first before)
+  then show ?case
+    by (cases (v first)) (auto simp: with_output.def from_bits.simps)
+next
+  case (Cons wire rest first before)
+  obtain reserved where allocated: reserve bounds (next_wire before) 1 (pending before)
+      (visited_nodes before) (λoutput. Wire.Disjunction output [first] [wire]) =
+        Just reserved
+      and later: disjoin_wires bounds (next_wire before) rest reserved = Just result
+    using Cons.prems
+    by (auto simp: Maybe.bind_eq_just)
+  have earlier: ∀c. c ∈ pending reserved ⇒ Wire.holds v c
+    by (rule disjoin_wires_prior_holds[OF later Cons.prems(2)])
+  have joined: v (next_wire before) = (v first || v wire)
+  proof -
+    have Wire.holds v (Wire.Disjunction [next_wire before] [first] [wire])
+      using allocated earlier
+      by (auto simp: interval_list_suc)
+    then have of_bool (v (next_wire before)) = of_bool (v first || v wire)
+      by (simp add: Wire.holds.simps)
+    then show ?thesis
+      by (rule of_bool_injective)
+  qed
+  have remaining: decode v (wires result) =
+      of_bool (notb (value (decode v (next_wire before # rest)) == 0))
+    using Cons.IH later Cons.prems(2)
+    by blast
+  show ?case
+    using remaining joined
+    by (cases (v first); cases (v wire); cases (from_bits (List.map v rest));
+      simp add: from_bits.simps eq_nat.simps)
+qed
+
+/// The nonzero wire of a block keeps the constraints of its state.
+lemma nonzero_wire_prior_holds:
+  assumes run: nonzero_wire bounds block state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof (cases block)
+  case Nil
+  have fixed: false_wire bounds state = Just result
+    using run Nil
+    by simp
+  show ?thesis
+    by (rule false_wire_prior_holds[OF fixed holds])
+next
+  case (Cons first rest)
+  have disjoined: disjoin_wires bounds first rest state = Just result
+    using run Cons
+    by simp
+  show ?thesis
+    by (rule disjoin_wires_prior_holds[OF disjoined holds])
+qed
+
+/// The nonzero wire of a block holds exactly when the block spells a
+/// nonzero bitvector; the empty block spells zero.
+lemma nonzero_wire_sound:
+  assumes run: nonzero_wire bounds block state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = of_bool (notb (value (decode v block) == 0))
+proof (cases block)
+  case Nil
+  have fixed: false_wire bounds state = Just result
+    using run Nil
+    by simp
+  show ?thesis
+    using false_wire_sound[OF fixed holds] Nil
+    by (simp add: from_bits.simps)
+next
+  case (Cons first rest)
+  have disjoined: disjoin_wires bounds first rest state = Just result
+    using run Cons
+    by simp
+  show ?thesis
+    using disjoin_wires_sound[OF disjoined holds] Cons
+    by simp
+qed
+
+/// The equality wire of two blocks keeps the constraints of its state.
+lemma equal_wire_prior_holds:
+  assumes run: equal_wire bounds left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  obtain difference nonzero where
+      joined: Compilation.join bounds Wire.ExclusiveDisjunction left (with_output right state) =
+        Just difference
+      and tested: nonzero_wire bounds (wires difference) difference = Just nonzero
+      and complemented: complement_wire bounds nonzero = Just result
+    using run
+    by (auto simp: equal_wire.def Maybe.bind_eq_just)
+  have tested_holds: ∀c. c ∈ pending nonzero ⇒ Wire.holds v c
+    by (rule complement_wire_prior_holds[OF complemented holds])
+  have joined_holds: ∀c. c ∈ pending difference ⇒ Wire.holds v c
+    by (rule nonzero_wire_prior_holds[OF tested tested_holds])
+  show ?thesis
+    using joined joined_holds
+    by (auto simp: Compilation.join.def with_output.def)
+qed
+
+/// The equality wire of two blocks holds exactly when they spell bitvectors
+/// of equal values.
+lemma equal_wire_sound:
+  assumes run: equal_wire bounds left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = of_bool (value (decode v left) == value (decode v right))
+proof -
+  obtain difference nonzero where
+      joined: Compilation.join bounds Wire.ExclusiveDisjunction left (with_output right state) =
+        Just difference
+      and tested: nonzero_wire bounds (wires difference) difference = Just nonzero
+      and complemented: complement_wire bounds nonzero = Just result
+    using run
+    by (auto simp: equal_wire.def Maybe.bind_eq_just)
+  have tested_holds: ∀c. c ∈ pending nonzero ⇒ Wire.holds v c
+    by (rule complement_wire_prior_holds[OF complemented holds])
+  have joined_holds: ∀c. c ∈ pending difference ⇒ Wire.holds v c
+    by (rule nonzero_wire_prior_holds[OF tested tested_holds])
+  have sizes: size (decode v left) = size (decode v right)
+    using join_width[OF joined]
+    by (simp add: with_output.def)
+  have difference_value: decode v (wires difference) = decode v left XOR decode v right
+    using join_sound[OF joined joined_holds, where operation = (λa b. a XOR b)]
+    by (simp add: with_output.def Wire.holds.simps)
+  have same: value (decode v left XOR decode v right) = 0 ⇔
+      value (decode v left) = value (decode v right)
+  proof
+    assume zero: value (decode v left XOR decode v right) = 0
+    show value (decode v left) = value (decode v right)
+      using value_bitwise_xor_eq_zero[OF sizes] zero
+      by simp
+  next
+    assume equal: value (decode v left) = value (decode v right)
+    have decode v left = decode v right
+      by (rule extensionality[OF sizes equal])
+    then show value (decode v left XOR decode v right) = 0
+      using value_bitwise_xor_eq_zero[OF sizes]
+      by simp
+  qed
+  show ?thesis
+    using complement_wire_sound[OF complemented holds] nonzero_wire_sound[OF tested tested_holds]
+      difference_value same
+    by (cases (value (decode v left) == value (decode v right))) auto
+qed
+
+/// The unsigned order wire of two blocks keeps the constraints of its state.
+lemma less_wire_prior_holds:
+  assumes run: less_wire bounds left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof (cases left)
+  case Nil
+  have fixed: false_wire bounds state = Just result
+    using run Nil
+    by (cases right) auto
+  show ?thesis
+    by (rule false_wire_prior_holds[OF fixed holds])
+next
+  case (Cons first rest)
+  obtain difference where
+      subtracted: join_subtraction bounds left (with_output right state) = Just difference
+      and complemented: complement_wire bounds (with_output [next_wire difference - 1] difference) =
+        Just result
+    using run Cons
+    by (auto simp: Maybe.bind_eq_just let_in.def)
+  have difference_holds: ∀c. c ∈ pending difference ⇒ Wire.holds v c
+    using complement_wire_prior_holds[OF complemented holds]
+    by (simp add: with_output.def)
+  show ?thesis
+    using join_subtraction_prior_holds[OF subtracted difference_holds]
+    by (simp add: with_output.def)
+qed
+
+/// The unsigned order wire of two blocks holds exactly when the first spells
+/// a bitvector of smaller value than the second.
+lemma less_wire_sound:
+  assumes run: less_wire bounds left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = of_bool (value (decode v left) <? value (decode v right))
+proof (cases left)
+  case Nil
+  have empty: right = []
+    using run Nil
+    by (cases right) auto
+  have fixed: false_wire bounds state = Just result
+    using run Nil empty
+    by simp
+  show ?thesis
+    using false_wire_sound[OF fixed holds] Nil empty
+    by (simp add: from_bits.simps)
+next
+  case (Cons first rest)
+  obtain difference where
+      subtracted: join_subtraction bounds left (with_output right state) = Just difference
+      and complemented: complement_wire bounds (with_output [next_wire difference - 1] difference) =
+        Just result
+    using run Cons
+    by (auto simp: Maybe.bind_eq_just let_in.def)
+  have difference_holds: ∀c. c ∈ pending difference ⇒ Wire.holds v c
+    using complement_wire_prior_holds[OF complemented holds]
+    by (simp add: with_output.def)
+  have borrow: v (next_wire difference - 1) = True ⇔ decode v right ≤ decode v left
+    using join_subtraction_borrow[OF subtracted difference_holds]
+    by (simp add: with_output.def)
+  have output: decode v (wires result) = of_bool (notb (v (next_wire difference - 1)))
+    using complement_wire_sound[OF complemented holds]
+    by (simp add: with_output.def)
+  have less: (value (decode v left) <? value (decode v right)) =
+      (notb (v (next_wire difference - 1)))
+    using borrow
+    by (cases (v (next_wire difference - 1))) auto
+  show ?thesis
+    by (simp only: output less)
+qed
+
+/// The unsigned non-strict order wire of two blocks keeps the constraints of
+/// its state.
+lemma less_equal_wire_prior_holds:
+  assumes run: less_equal_wire bounds left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  obtain below where
+      compared: less_wire bounds right left state = Just below
+      and complemented: complement_wire bounds below = Just result
+    using run
+    by (auto simp: less_equal_wire.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule less_wire_prior_holds[OF compared complement_wire_prior_holds[OF complemented holds]])
+qed
+
+/// The unsigned non-strict order wire of two blocks holds exactly when the
+/// first spells a bitvector of value at most the second's.
+lemma less_equal_wire_sound:
+  assumes run: less_equal_wire bounds left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = of_bool (value (decode v left) ≤? value (decode v right))
+proof -
+  obtain below where
+      compared: less_wire bounds right left state = Just below
+      and complemented: complement_wire bounds below = Just result
+    using run
+    by (auto simp: less_equal_wire.def Maybe.bind_eq_just)
+  have below_holds: ∀c. c ∈ pending below ⇒ Wire.holds v c
+    by (rule complement_wire_prior_holds[OF complemented holds])
+  show ?thesis
+    using complement_wire_sound[OF complemented holds] less_wire_sound[OF compared below_holds]
+    by (simp add: compare_less.def)
+qed
+
+/// Inverting the sign wire of a block keeps the constraints of its state.
+lemma invert_sign_prior_holds:
+  assumes run: invert_sign bounds block state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof (cases block)
+  case Nil
+  then show ?thesis
+    using run holds
+    by (auto simp: with_output.def)
+next
+  case (Cons first rest)
+  obtain sign where
+      complemented: complement_wire bounds (with_output [top_wire first block] state) = Just sign
+      and kept: pending result = pending sign
+    using run Cons
+    by (auto simp: let_in.def with_output.def)
+  have sign_holds: ∀c. c ∈ pending sign ⇒ Wire.holds v c
+    using holds kept
+    by simp
+  show ?thesis
+    using complement_wire_prior_holds[OF complemented sign_holds]
+    by (simp add: with_output.def)
+qed
+
+/// Inverting the sign wire of a block spells the biased value of its
+/// bitvector, which orders two's-complement bitvectors of one size as the
+/// integers they denote.
+lemma invert_sign_sound:
+  assumes run: invert_sign bounds block state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows value (decode v (wires result)) = biased (decode v block)
+proof (cases block)
+  case Nil
+  then show ?thesis
+    using run
+    by (auto simp: with_output.def biased.def from_bits.simps)
+next
+  case (Cons first rest)
+  have nonempty: block ≠ []
+    using Cons
+    by simp
+  obtain lower top where parts: block = lower ++ [top]
+    using snoc_decomposition[OF nonempty]
+    by blast
+  have listed: first # rest = lower ++ [top]
+    using Cons parts
+    by simp
+  have unfolded: Maybe.map (λsign. with_output (butlast (first # rest) ++ wires sign) sign)
+      (complement_wire bounds (with_output [top_wire first (first # rest)] state)) = Just result
+    using run Cons
+    by (simp add: let_in.def)
+  have initial: butlast (first # rest) = lower
+    by (simp only: listed butlast_append)
+  have highest: top_wire first (first # rest) = top
+    by (simp add: listed top_wire.def)
+  obtain sign where
+      complemented: complement_wire bounds (with_output [top] state) = Just sign
+      and output: wires result = lower ++ wires sign
+      and kept: pending result = pending sign
+    using unfolded
+    by (auto simp: initial highest with_output.def)
+  have sign_holds: ∀c. c ∈ pending sign ⇒ Wire.holds v c
+    using holds kept
+    by simp
+  have flipped: decode v (wires sign) = of_bool (notb (v top))
+    using complement_wire_sound[OF complemented sign_holds]
+    by (simp add: with_output.def)
+  let ?x = value (decode v lower)
+  let ?m = length lower
+  have small: ?x < 2 ^ ?m
+    using value_less[of (decode v lower)]
+    by simp
+  have doubled: (2 : ℕ) ^ Suc ?m = 2 ^ ?m + 2 ^ ?m
+    by (simp only: pow.simps; omega)
+  have spelled: decode v block = of_bool (v top) ∥ decode v lower
+    by (simp only: parts decode_append decode_single)
+  show ?thesis
+  proof (cases (v top))
+    case True
+    have inverted: value (decode v (wires result)) = ?x
+      using True
+      by (simp add: output flipped decode_append)
+    have wrapped: 2 ^ ?m + ?x + 2 ^ ?m = 2 ^ Suc ?m ⋅ 1 + ?x
+      using doubled
+      by omega
+    have fits: ?x < 2 ^ Suc ?m
+      using small doubled
+      by omega
+    have biased (decode v block) = (2 ^ ?m + ?x + 2 ^ ?m) mod 2 ^ Suc ?m
+      using True
+      by (simp add: biased.def spelled)
+    also have ... = ?x
+      by (simp only: wrapped add_multiple_mod mod_less[OF fits])
+    finally show ?thesis
+      using inverted
+      by simp
+  next
+    case False
+    have inverted: value (decode v (wires result)) = 2 ^ ?m + ?x
+      using False
+      by (simp add: output flipped decode_append)
+    have fits: ?x + 2 ^ ?m < 2 ^ Suc ?m
+      using small doubled
+      by omega
+    have biased (decode v block) = (?x + 2 ^ ?m) mod 2 ^ Suc ?m
+      using False
+      by (simp add: biased.def spelled)
+    also have ... = 2 ^ ?m + ?x
+      by (simp only: mod_less[OF fits] Natural.add_comm)
+    finally show ?thesis
+      using inverted
+      by simp
+  qed
+qed
+
+/// The signed order wire of two blocks keeps the constraints of its state.
+lemma signed_less_wire_prior_holds:
+  assumes run: signed_less_wire bounds left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  obtain left_biased right_biased where
+      first: invert_sign bounds left state = Just left_biased
+      and second: invert_sign bounds right left_biased = Just right_biased
+      and compared: less_wire bounds (wires left_biased) (wires right_biased) right_biased =
+        Just result
+    using run
+    by (auto simp: signed_less_wire.def Maybe.bind_eq_just)
+  have right_holds: ∀c. c ∈ pending right_biased ⇒ Wire.holds v c
+    by (rule less_wire_prior_holds[OF compared holds])
+  have left_holds: ∀c. c ∈ pending left_biased ⇒ Wire.holds v c
+    by (rule invert_sign_prior_holds[OF second right_holds])
+  show ?thesis
+    by (rule invert_sign_prior_holds[OF first left_holds])
+qed
+
+/// The signed order wire of two blocks holds exactly when the first spells
+/// a bitvector of smaller biased value, so of smaller two's-complement
+/// value, than the second.
+lemma signed_less_wire_sound:
+  assumes run: signed_less_wire bounds left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = of_bool (biased (decode v left) <? biased (decode v right))
+proof -
+  obtain left_biased right_biased where
+      first: invert_sign bounds left state = Just left_biased
+      and second: invert_sign bounds right left_biased = Just right_biased
+      and compared: less_wire bounds (wires left_biased) (wires right_biased) right_biased =
+        Just result
+    using run
+    by (auto simp: signed_less_wire.def Maybe.bind_eq_just)
+  have right_holds: ∀c. c ∈ pending right_biased ⇒ Wire.holds v c
+    by (rule less_wire_prior_holds[OF compared holds])
+  have left_holds: ∀c. c ∈ pending left_biased ⇒ Wire.holds v c
+    by (rule invert_sign_prior_holds[OF second right_holds])
+  show ?thesis
+    using less_wire_sound[OF compared holds] invert_sign_sound[OF first left_holds]
+      invert_sign_sound[OF second right_holds]
+    by simp
+qed
+
+/// The signed non-strict order wire of two blocks keeps the constraints of
+/// its state.
+lemma signed_less_equal_wire_prior_holds:
+  assumes run: signed_less_equal_wire bounds left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  obtain below where
+      compared: signed_less_wire bounds right left state = Just below
+      and complemented: complement_wire bounds below = Just result
+    using run
+    by (auto simp: signed_less_equal_wire.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule signed_less_wire_prior_holds[OF compared
+      complement_wire_prior_holds[OF complemented holds]])
+qed
+
+/// The signed non-strict order wire of two blocks holds exactly when the
+/// first spells a bitvector of biased value at most the second's.
+lemma signed_less_equal_wire_sound:
+  assumes run: signed_less_equal_wire bounds left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = of_bool (biased (decode v left) ≤? biased (decode v right))
+proof -
+  obtain below where
+      compared: signed_less_wire bounds right left state = Just below
+      and complemented: complement_wire bounds below = Just result
+    using run
+    by (auto simp: signed_less_equal_wire.def Maybe.bind_eq_just)
+  have below_holds: ∀c. c ∈ pending below ⇒ Wire.holds v c
+    by (rule complement_wire_prior_holds[OF complemented holds])
+  show ?thesis
+    using complement_wire_sound[OF complemented holds]
+      signed_less_wire_sound[OF compared below_holds]
+    by (simp add: compare_less.def)
+qed
+
+/// A state with another output block realized by a finite assignment holding
+/// the block is realized by it.
+lemma with_output_realizes:
+  assumes model: realizes prefix state
+      and inside: ∀i. i ∈ block ⇒ i < length prefix
+    shows realizes prefix (with_output block state)
+using model inside
+by (simp add: realizes.def with_output.def)
+
+/// A wire fixed to false is a single wire.
+lemma false_wire_width:
+  assumes run: false_wire bounds state = Just result
+    shows length (wires result) = 1
+using run
+by (auto simp: false_wire.def interval_list_suc)
+
+/// The one wire of a false wire is the state's next wire, and the frontier
+/// moves past it.
+lemma false_wire_single:
+  assumes run: false_wire bounds state = Just result
+    shows wires result = [next_wire state] ∧ next_wire result = Suc (next_wire state)
+using run
+by (auto simp: false_wire.def reserve.def interval_list_suc let_in.def)
+
+/// The wire of a false wire is false under every assignment satisfying its
+/// constraints.
+lemma false_wire_clear:
+  assumes run: false_wire bounds state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows v (next_wire state) = False
+using false_wire_sound[OF run holds] false_wire_single[OF run]
+by (auto simp: decode_single dest: of_bool_injective)
+
+/// A complement wire is a single wire.
+lemma complement_wire_width:
+  assumes run: complement_wire bounds state = Just result
+    shows length (wires result) = 1
+using run
+by (auto simp: complement_wire.def interval_list_suc)
+
+/// A wire fixed to false extends every realized state.
+lemma false_wire_realizes:
+  assumes run: false_wire bounds state = Just result
+      and model: realizes prefix state
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  have allocated: reserve bounds (next_wire state) (length [False]) (pending state)
+      (visited_nodes state) (λoutput. Wire.Constant output [False]) = Just result
+    using run
+    by (simp add: false_wire.def)
+  have frontier: length prefix = next_wire state
+      and prior: forces prefix (pending state)
+    using model
+    by (auto simp only: realizes.def)
+  show ?thesis
+    by (rule reserve_constant_realizes[OF allocated frontier prior])
+qed
+
+/// The complement of the single output wire of a realized state extends it.
+lemma complement_wire_realizes:
+  assumes run: complement_wire bounds state = Just result
+      and model: realizes prefix state
+      and single: length (wires state) = 1
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  have allocated: reserve bounds (next_wire state) (length (wires state)) (pending state)
+      (visited_nodes state) (λoutput. Wire.Complement output (wires state)) = Just result
+    using run single
+    by (simp add: complement_wire.def)
+  have frontier: length prefix = next_wire state
+      and prior: forces prefix (pending state)
+      and inside: ∀i. i ∈ wires state ⇒ i < length prefix
+    using model
+    by (auto simp only: realizes.def)
+  have width: ∀a : bitvector. size (NOT a) = size a
+    by simp
+  have equation: ∀v output. Wire.holds v (Wire.Complement output (wires state)) ⇔
+      decode v output = NOT (decode v (wires state))
+    by (simp only: Wire.holds.simps)
+  show ?thesis
+    by (rule reserve_unary_realizes[OF allocated frontier prior inside width equation])
+qed
+
+/// The disjunction of a block's wires is a single wire.
+lemma disjoin_wires_width:
+  assumes run: disjoin_wires bounds accumulated block state = Just result
+    shows length (wires result) = 1
+using run
+proof (induct block arbitrary: accumulated state)
+  case (Nil first before)
+  then show ?case
+    by (auto simp: with_output.def)
+next
+  case (Cons wire rest first before)
+  obtain reserved where
+      later: disjoin_wires bounds (next_wire before) rest reserved = Just result
+    using Cons.prems
+    by (auto simp: Maybe.bind_eq_just)
+  show ?case
+    by (rule Cons.IH[OF later])
+qed
+
+/// The disjunction of a block's wires extends every realized state holding
+/// the accumulated wire and the block.
+lemma disjoin_wires_realizes:
+  assumes run: disjoin_wires bounds accumulated block state = Just result
+      and model: realizes prefix state
+      and accumulated_inside: accumulated < length prefix
+      and inside: ∀i. i ∈ block ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+using run model accumulated_inside inside
+proof (induct block arbitrary: accumulated state prefix)
+  case (Nil first before assigned)
+  have exact: result = with_output [first] before
+    using Nil.prems(1)
+    by simp
+  have held: ∀i. i ∈ [first] ⇒ i < length assigned
+    using Nil.prems(3)
+    by simp
+  show ?case
+    using with_output_realizes[OF Nil.prems(2) held]
+    by (witness Nil) (simp add: exact)
+next
+  case (Cons wire rest first before assigned)
+  obtain reserved where
+      allocated: reserve bounds (next_wire before) 1 (pending before) (visited_nodes before)
+        (λoutput. Wire.Disjunction output [first] [wire]) = Just reserved
+      and later: disjoin_wires bounds (next_wire before) rest reserved = Just result
+    using Cons.prems(1)
+    by (auto simp: Maybe.bind_eq_just)
+  have reserved_run: reserve bounds (next_wire before) (length [first]) (pending before)
+      (visited_nodes before) (λoutput. Wire.Disjunction output [first] [wire]) = Just reserved
+    using allocated
+    by simp
+  have frontier: length assigned = next_wire before
+      and prior: forces assigned (pending before)
+    using Cons.prems(2)
+    by (auto simp only: realizes.def)
+  have first_inside: ∀i. i ∈ [first] ⇒ i < length assigned
+    using Cons.prems(3)
+    by simp
+  have wire_inside: ∀i. i ∈ [wire] ⇒ i < length assigned
+    using Cons.prems(4)
+    by simp
+  have width: ∀a b : bitvector. size (a OR b) = size a
+    by simp
+  have equation: ∀v output. Wire.holds v (Wire.Disjunction output [first] [wire]) ⇔
+      decode v output = decode v [first] OR decode v [wire]
+    by (simp only: Wire.holds.simps)
+  obtain inner where joined: realizes (assigned ++ inner) reserved
+    using reserve_binary_realizes[OF reserved_run frontier prior first_inside wire_inside width
+      equation]
+    by blast
+  have output: next_wire before < length (assigned ++ inner)
+    using joined allocated
+    by (auto simp: realizes.def)
+  have rest_inside: ∀i. i ∈ rest ⇒ i < length (assigned ++ inner)
+    using Cons.prems(4) wires_inside_append[of rest assigned inner]
+    by simp
+  obtain outer where model: realizes ((assigned ++ inner) ++ outer) result
+    using Cons.IH later joined output rest_inside
+    by blast
+  show ?case
+    using model
+    by (witness (inner ++ outer)) (simp only: append_assoc)
+qed
+
+/// The nonzero wire of a block is a single wire.
+lemma nonzero_wire_width:
+  assumes run: nonzero_wire bounds block state = Just result
+    shows length (wires result) = 1
+proof (cases block)
+  case Nil
+  have fixed: false_wire bounds state = Just result
+    using run Nil
+    by simp
+  show ?thesis
+    by (rule false_wire_width[OF fixed])
+next
+  case (Cons first rest)
+  have disjoined: disjoin_wires bounds first rest state = Just result
+    using run Cons
+    by simp
+  show ?thesis
+    by (rule disjoin_wires_width[OF disjoined])
+qed
+
+/// The nonzero wire of a block extends every realized state holding the
+/// block.
+lemma nonzero_wire_realizes:
+  assumes run: nonzero_wire bounds block state = Just result
+      and model: realizes prefix state
+      and inside: ∀i. i ∈ block ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof (cases block)
+  case Nil
+  have fixed: false_wire bounds state = Just result
+    using run Nil
+    by simp
+  show ?thesis
+    by (rule false_wire_realizes[OF fixed model])
+next
+  case (Cons first rest)
+  have disjoined: disjoin_wires bounds first rest state = Just result
+    using run Cons
+    by simp
+  have first_inside: first < length prefix
+    using inside Cons
+    by simp
+  have rest_inside: ∀i. i ∈ rest ⇒ i < length prefix
+    using inside Cons
+    by simp
+  show ?thesis
+    by (rule disjoin_wires_realizes[OF disjoined model first_inside rest_inside])
+qed
+
+/// The equality wire of two blocks is a single wire.
+lemma equal_wire_width:
+  assumes run: equal_wire bounds left right state = Just result
+    shows length (wires result) = 1
+proof -
+  obtain nonzero where complemented: complement_wire bounds nonzero = Just result
+    using run
+    by (auto simp: equal_wire.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule complement_wire_width[OF complemented])
+qed
+
+/// The equality wire of two blocks extends every realized state holding
+/// both blocks.
+lemma equal_wire_realizes:
+  assumes run: equal_wire bounds left right state = Just result
+      and model: realizes prefix state
+      and left_inside: ∀i. i ∈ left ⇒ i < length prefix
+      and right_inside: ∀i. i ∈ right ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  obtain difference nonzero where
+      joined: Compilation.join bounds Wire.ExclusiveDisjunction left (with_output right state) =
+        Just difference
+      and tested: nonzero_wire bounds (wires difference) difference = Just nonzero
+      and complemented: complement_wire bounds nonzero = Just result
+    using run
+    by (auto simp: equal_wire.def Maybe.bind_eq_just)
+  have right_model: realizes prefix (with_output right state)
+    by (rule with_output_realizes[OF model right_inside])
+  have width: ∀a b : bitvector. size (a XOR b) = size a
+    by simp
+  have equation: ∀v output.
+      Wire.holds v (Wire.ExclusiveDisjunction output left (wires (with_output right state))) ⇔
+        decode v output = decode v left XOR decode v (wires (with_output right state))
+    by (simp only: Wire.holds.simps)
+  obtain inner where difference_model: realizes (prefix ++ inner) difference
+    using join_realizes[OF joined right_model left_inside width equation]
+    by blast
+  have difference_inside: ∀i. i ∈ wires difference ⇒ i < length (prefix ++ inner)
+    using difference_model
+    by (simp only: realizes.def)
+  obtain middle where nonzero_model: realizes ((prefix ++ inner) ++ middle) nonzero
+    using nonzero_wire_realizes[OF tested difference_model difference_inside]
+    by blast
+  obtain outer where result_model: realizes (((prefix ++ inner) ++ middle) ++ outer) result
+    using complement_wire_realizes[OF complemented nonzero_model nonzero_wire_width[OF tested]]
+    by blast
+  show ?thesis
+    using result_model
+    by (witness (inner ++ middle ++ outer)) (simp only: append_assoc)
+qed
+
+/// The unsigned order wire of two blocks is a single wire.
+lemma less_wire_width:
+  assumes run: less_wire bounds left right state = Just result
+    shows length (wires result) = 1
+proof (cases left)
+  case Nil
+  have fixed: false_wire bounds state = Just result
+    using run Nil
+    by (cases right) auto
+  show ?thesis
+    by (rule false_wire_width[OF fixed])
+next
+  case (Cons first rest)
+  obtain difference where
+      complemented: complement_wire bounds (with_output [next_wire difference - 1] difference) =
+        Just result
+    using run Cons
+    by (auto simp: Maybe.bind_eq_just let_in.def)
+  show ?thesis
+    by (rule complement_wire_width[OF complemented])
+qed
+
+/// The unsigned order wire of two blocks extends every realized state
+/// holding both blocks.
+lemma less_wire_realizes:
+  assumes run: less_wire bounds left right state = Just result
+      and model: realizes prefix state
+      and left_inside: ∀i. i ∈ left ⇒ i < length prefix
+      and right_inside: ∀i. i ∈ right ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof (cases left)
+  case Nil
+  have fixed: false_wire bounds state = Just result
+    using run Nil
+    by (cases right) auto
+  show ?thesis
+    by (rule false_wire_realizes[OF fixed model])
+next
+  case (Cons first rest)
+  obtain difference where
+      subtracted: join_subtraction bounds left (with_output right state) = Just difference
+      and complemented: complement_wire bounds (with_output [next_wire difference - 1] difference) =
+        Just result
+    using run Cons
+    by (auto simp: Maybe.bind_eq_just let_in.def)
+  have right_model: realizes prefix (with_output right state)
+    by (rule with_output_realizes[OF model right_inside])
+  obtain inner where difference_model: realizes (prefix ++ inner) difference
+    using join_subtraction_realizes[OF subtracted right_model left_inside]
+    by blast
+  have positive: 0 < next_wire difference
+    using subtracted
+    by (auto simp: join_subtraction.def join_ripple.def Maybe.bind_eq_just)
+  have carry_inside: ∀i. i ∈ [next_wire difference - 1] ⇒ i < length (prefix ++ inner)
+    using difference_model positive
+    by (auto simp: realizes.def)
+  have carry_model: realizes (prefix ++ inner) (with_output [next_wire difference - 1] difference)
+    by (rule with_output_realizes[OF difference_model carry_inside])
+  have single: length (wires (with_output [next_wire difference - 1] difference)) = 1
+    by (simp add: with_output.def)
+  obtain outer where result_model: realizes ((prefix ++ inner) ++ outer) result
+    using complement_wire_realizes[OF complemented carry_model single]
+    by blast
+  show ?thesis
+    using result_model
+    by (witness (inner ++ outer)) (simp only: append_assoc)
+qed
+
+/// The unsigned non-strict order wire of two blocks is a single wire.
+lemma less_equal_wire_width:
+  assumes run: less_equal_wire bounds left right state = Just result
+    shows length (wires result) = 1
+proof -
+  obtain below where complemented: complement_wire bounds below = Just result
+    using run
+    by (auto simp: less_equal_wire.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule complement_wire_width[OF complemented])
+qed
+
+/// The unsigned non-strict order wire of two blocks extends every realized
+/// state holding both blocks.
+lemma less_equal_wire_realizes:
+  assumes run: less_equal_wire bounds left right state = Just result
+      and model: realizes prefix state
+      and left_inside: ∀i. i ∈ left ⇒ i < length prefix
+      and right_inside: ∀i. i ∈ right ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  obtain below where
+      compared: less_wire bounds right left state = Just below
+      and complemented: complement_wire bounds below = Just result
+    using run
+    by (auto simp: less_equal_wire.def Maybe.bind_eq_just)
+  obtain inner where below_model: realizes (prefix ++ inner) below
+    using less_wire_realizes[OF compared model right_inside left_inside]
+    by blast
+  obtain outer where result_model: realizes ((prefix ++ inner) ++ outer) result
+    using complement_wire_realizes[OF complemented below_model less_wire_width[OF compared]]
+    by blast
+  show ?thesis
+    using result_model
+    by (witness (inner ++ outer)) (simp only: append_assoc)
+qed
+
+/// Inverting the sign wire of a block keeps its width.
+lemma invert_sign_width:
+  assumes run: invert_sign bounds block state = Just result
+    shows length (wires result) = length block
+proof (cases block)
+  case Nil
+  then show ?thesis
+    using run
+    by (auto simp: with_output.def)
+next
+  case (Cons first rest)
+  obtain sign where
+      complemented: complement_wire bounds (with_output [top_wire first block] state) = Just sign
+      and output: wires result = butlast block ++ wires sign
+    using run Cons
+    by (auto simp: let_in.def with_output.def)
+  have nonempty: block ≠ []
+    using Cons
+    by simp
+  obtain lower top where parts: block = lower ++ [top]
+    using snoc_decomposition[OF nonempty]
+    by blast
+  show ?thesis
+    using output complement_wire_width[OF complemented] parts
+    by simp
+qed
+
+/// Inverting the sign wire of a block extends every realized state holding
+/// the block.
+lemma invert_sign_realizes:
+  assumes run: invert_sign bounds block state = Just result
+      and model: realizes prefix state
+      and inside: ∀i. i ∈ block ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof (cases block)
+  case Nil
+  have exact: result = with_output [] state
+    using run Nil
+    by simp
+  have empty: ∀i. i ∈ [] ⇒ i < length prefix
+    by simp
+  show ?thesis
+    using with_output_realizes[OF model empty]
+    by (witness Nil) (simp add: exact)
+next
+  case (Cons first rest)
+  have nonempty: block ≠ []
+    using Cons
+    by simp
+  obtain lower top where parts: block = lower ++ [top]
+    using snoc_decomposition[OF nonempty]
+    by blast
+  have listed: first # rest = lower ++ [top]
+    using Cons parts
+    by simp
+  have unfolded: Maybe.map (λsign. with_output (butlast (first # rest) ++ wires sign) sign)
+      (complement_wire bounds (with_output [top_wire first (first # rest)] state)) = Just result
+    using run Cons
+    by (simp add: let_in.def)
+  have initial: butlast (first # rest) = lower
+    by (simp only: listed butlast_append)
+  have highest: top_wire first (first # rest) = top
+    by (simp add: listed top_wire.def)
+  obtain sign where
+      complemented: complement_wire bounds (with_output [top] state) = Just sign
+      and exact: result = with_output (lower ++ wires sign) sign
+    using unfolded
+    by (auto simp: initial highest)
+  have top_inside: ∀i. i ∈ [top] ⇒ i < length prefix
+    using inside parts
+    by simp
+  have single: length (wires (with_output [top] state)) = 1
+    by (simp add: with_output.def)
+  obtain inner where sign_model: realizes (prefix ++ inner) sign
+    using complement_wire_realizes[OF complemented with_output_realizes[OF model top_inside]
+      single]
+    by blast
+  have lower_inside: ∀i. i ∈ lower ⇒ i < length prefix
+    using inside parts
+    by simp
+  have lower_extended: ∀i. i ∈ lower ⇒ i < length (prefix ++ inner)
+    by (rule wires_inside_append[OF lower_inside])
+  have sign_inside: ∀i. i ∈ wires sign ⇒ i < length (prefix ++ inner)
+    using sign_model
+    by (simp only: realizes.def)
+  have output_inside: ∀i. i ∈ lower ++ wires sign ⇒ i < length (prefix ++ inner)
+    using lower_extended sign_inside
+    by auto
+  show ?thesis
+    using with_output_realizes[OF sign_model output_inside]
+    by (witness inner) (simp add: exact)
+qed
+
+/// The signed order wire of two blocks is a single wire.
+lemma signed_less_wire_width:
+  assumes run: signed_less_wire bounds left right state = Just result
+    shows length (wires result) = 1
+proof -
+  obtain left_biased right_biased where
+      compared: less_wire bounds (wires left_biased) (wires right_biased) right_biased =
+        Just result
+    using run
+    by (auto simp: signed_less_wire.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule less_wire_width[OF compared])
+qed
+
+/// The signed order wire of two blocks extends every realized state holding
+/// both blocks.
+lemma signed_less_wire_realizes:
+  assumes run: signed_less_wire bounds left right state = Just result
+      and model: realizes prefix state
+      and left_inside: ∀i. i ∈ left ⇒ i < length prefix
+      and right_inside: ∀i. i ∈ right ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  obtain left_biased right_biased where
+      first: invert_sign bounds left state = Just left_biased
+      and second: invert_sign bounds right left_biased = Just right_biased
+      and compared: less_wire bounds (wires left_biased) (wires right_biased) right_biased =
+        Just result
+    using run
+    by (auto simp: signed_less_wire.def Maybe.bind_eq_just)
+  obtain inner where left_model: realizes (prefix ++ inner) left_biased
+    using invert_sign_realizes[OF first model left_inside]
+    by blast
+  have right_extended: ∀i. i ∈ right ⇒ i < length (prefix ++ inner)
+    by (rule wires_inside_append[OF right_inside])
+  obtain middle where right_model: realizes ((prefix ++ inner) ++ middle) right_biased
+    using invert_sign_realizes[OF second left_model right_extended]
+    by blast
+  have left_biased_inside: ∀i. i ∈ wires left_biased ⇒ i < length (prefix ++ inner)
+    using left_model
+    by (simp only: realizes.def)
+  have left_biased_extended: ∀i. i ∈ wires left_biased ⇒
+      i < length ((prefix ++ inner) ++ middle)
+    by (rule wires_inside_append[OF left_biased_inside])
+  have right_biased_inside: ∀i. i ∈ wires right_biased ⇒
+      i < length ((prefix ++ inner) ++ middle)
+    using right_model
+    by (simp only: realizes.def)
+  obtain outer where result_model: realizes (((prefix ++ inner) ++ middle) ++ outer) result
+    using less_wire_realizes[OF compared right_model left_biased_extended right_biased_inside]
+    by blast
+  show ?thesis
+    using result_model
+    by (witness (inner ++ middle ++ outer)) (simp only: append_assoc)
+qed
+
+/// The signed non-strict order wire of two blocks is a single wire.
+lemma signed_less_equal_wire_width:
+  assumes run: signed_less_equal_wire bounds left right state = Just result
+    shows length (wires result) = 1
+proof -
+  obtain below where complemented: complement_wire bounds below = Just result
+    using run
+    by (auto simp: signed_less_equal_wire.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule complement_wire_width[OF complemented])
+qed
+
+/// The signed non-strict order wire of two blocks extends every realized
+/// state holding both blocks.
+lemma signed_less_equal_wire_realizes:
+  assumes run: signed_less_equal_wire bounds left right state = Just result
+      and model: realizes prefix state
+      and left_inside: ∀i. i ∈ left ⇒ i < length prefix
+      and right_inside: ∀i. i ∈ right ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  obtain below where
+      compared: signed_less_wire bounds right left state = Just below
+      and complemented: complement_wire bounds below = Just result
+    using run
+    by (auto simp: signed_less_equal_wire.def Maybe.bind_eq_just)
+  obtain inner where below_model: realizes (prefix ++ inner) below
+    using signed_less_wire_realizes[OF compared model right_inside left_inside]
+    by blast
+  obtain outer where result_model: realizes ((prefix ++ inner) ++ outer) result
+    using complement_wire_realizes[OF complemented below_model
+      signed_less_wire_width[OF compared]]
+    by blast
+  show ?thesis
+    using result_model
+    by (witness (inner ++ outer)) (simp only: append_assoc)
+qed
+
+/// The gates of the comparison circuits are compatible.
+section Compatibility
+
+/// An operand block entering a circuit keeps the stack compatible.
+lemma with_output_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+    shows ∀c. c ∈ pending (with_output block state) ⇒ Wire.compatible c = True
+using prior
+by (simp add: with_output.def)
+
+/// A wire fixed to false keeps a compatible stack compatible.
+lemma false_wire_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: false_wire bounds state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  have reserved: reserve bounds (next_wire state) 1 (pending state) (visited_nodes state)
+      (λoutput. Wire.Constant output [False]) = Just result
+    using run
+    by (simp only: false_wire.def)
+  have built: ∀output : list ℕ. length output = 1 ⇒
+      Wire.compatible (Wire.Constant output [False]) = True
+    by (simp add: Wire.compatible.simps)
+  show ?thesis
+    by (rule reserve_compatible[OF prior built reserved])
+qed
+
+/// The complement of a single wire keeps a compatible stack compatible.
+lemma complement_wire_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and single: length (wires state) = 1
+      and run: complement_wire bounds state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  have reserved: reserve bounds (next_wire state) 1 (pending state) (visited_nodes state)
+      (λoutput. Wire.Complement output (wires state)) = Just result
+    using run
+    by (simp only: complement_wire.def)
+  have built: ∀output : list ℕ. length output = 1 ⇒
+      Wire.compatible (Wire.Complement output (wires state)) = True
+    using single
+    by (simp add: Wire.compatible.simps)
+  show ?thesis
+    by (rule reserve_compatible[OF prior built reserved])
+qed
+
+/// The disjunction of a block's wires keeps a compatible stack compatible.
+lemma disjoin_wires_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: disjoin_wires bounds accumulated block state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+using prior run
+proof (induct block arbitrary: accumulated state)
+  case (Nil held current)
+  then show ?case
+    by (auto simp: with_output.def)
+next
+  case (Cons wire rest held current)
+  obtain reserved where step: reserve bounds (next_wire current) 1 (pending current)
+                                (visited_nodes current)
+                                (λoutput. Wire.Disjunction output [held] [wire]) =
+                                Just reserved
+                    and remaining: disjoin_wires bounds (next_wire current) rest reserved =
+                      Just result
+    using Cons.prems(2)
+    by (auto simp: Maybe.bind_eq_just)
+  have built: ∀output : list ℕ. length output = 1 ⇒
+      Wire.compatible (Wire.Disjunction output [held] [wire]) = True
+    by (simp add: Wire.compatible.simps)
+  have reserved_compatible: ∀c. c ∈ pending reserved ⇒ Wire.compatible c = True
+    by (rule reserve_compatible[OF Cons.prems(1) built step])
+  show ?case
+    by (rule Cons.IH[OF reserved_compatible remaining])
+qed
+
+/// The nonzero wire of a block keeps a compatible stack compatible.
+lemma nonzero_wire_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: nonzero_wire bounds block state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof (cases block)
+  case Nil
+  have fixed: false_wire bounds state = Just result
+    using run Nil
+    by simp
+  show ?thesis
+    by (rule false_wire_compatible[OF prior fixed])
+next
+  case (Cons wire rest)
+  have disjoined: disjoin_wires bounds wire rest state = Just result
+    using run Cons
+    by simp
+  show ?thesis
+    by (rule disjoin_wires_compatible[OF prior disjoined])
+qed
+
+/// The equality wire of two blocks keeps a compatible stack compatible.
+lemma equal_wire_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: equal_wire bounds left right state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  obtain difference nonzero where joined: Compilation.join bounds Wire.ExclusiveDisjunction left
+                                    (with_output right state) = Just difference
+                              and tested: nonzero_wire bounds (wires difference) difference =
+                                Just nonzero
+                              and complemented: complement_wire bounds nonzero = Just result
+    using run
+    by (auto simp: equal_wire.def Maybe.bind_eq_just)
+  have gate: ∀output : list ℕ. length output = length left ⇒
+      length (wires (with_output right state)) = length left ⇒
+      Wire.compatible (Wire.ExclusiveDisjunction output left (wires (with_output right state))) =
+        True
+    by (simp add: Wire.compatible.simps)
+  have difference_compatible: ∀c. c ∈ pending difference ⇒ Wire.compatible c = True
+    by (rule join_compatible[OF with_output_compatible[OF prior] gate joined])
+  have nonzero_compatible: ∀c. c ∈ pending nonzero ⇒ Wire.compatible c = True
+    by (rule nonzero_wire_compatible[OF difference_compatible tested])
+  show ?thesis
+    by (rule complement_wire_compatible[OF nonzero_compatible nonzero_wire_width[OF tested]
+      complemented])
+qed
+
+/// The unsigned order wire of two blocks keeps a compatible stack compatible.
+lemma less_wire_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: less_wire bounds left right state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+using prior run
+proof (induct bounds left right state rule: less_wire.induct)
+  case (eq1 limits start)
+  have fixed: false_wire limits start = Just result
+    using eq1.prems(2)
+    by simp
+  show ?case
+    by (rule false_wire_compatible[OF eq1.prems(1) fixed])
+next
+  case (eq2 limits first rest second start)
+  obtain difference where subtracted: join_subtraction limits (first # rest)
+                              (with_output second start) = Just difference
+                      and complemented: complement_wire limits
+                        (with_output [next_wire difference - 1] difference) = Just result
+    using eq2.prems(2)
+    by (auto simp: Maybe.bind_eq_just let_in.def)
+  have difference_compatible: ∀c. c ∈ pending difference ⇒ Wire.compatible c = True
+    by (rule join_subtraction_compatible[OF with_output_compatible[OF eq2.prems(1)] subtracted])
+  have single: length (wires (with_output [next_wire difference - 1] difference)) = 1
+    by (simp add: with_output.def)
+  show ?case
+    by (rule complement_wire_compatible[OF with_output_compatible[OF difference_compatible]
+      single complemented])
+qed auto
+
+/// The unsigned order-or-equality wire of two blocks keeps a compatible
+/// stack compatible.
+lemma less_equal_wire_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: less_equal_wire bounds left right state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  obtain below where compared: less_wire bounds right left state = Just below
+                 and complemented: complement_wire bounds below = Just result
+    using run
+    by (auto simp: less_equal_wire.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule complement_wire_compatible[OF less_wire_compatible[OF prior compared]
+      less_wire_width[OF compared] complemented])
+qed
+
+/// Inverting the sign wire of a block keeps a compatible stack compatible.
+lemma invert_sign_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: invert_sign bounds block state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof (cases block)
+  case Nil
+  show ?thesis
+    using prior run Nil
+    by (auto simp: with_output.def)
+next
+  case (Cons first rest)
+  obtain sign where complemented: complement_wire bounds
+                      (with_output [top_wire first (first # rest)] state) = Just sign
+                and exact: result = with_output (butlast (first # rest) ++ wires sign) sign
+    using run Cons
+    by (auto simp: let_in.def Maybe.map_eq_just)
+  have single: length (wires (with_output [top_wire first (first # rest)] state)) = 1
+    by (simp add: with_output.def)
+  have sign_compatible: ∀c. c ∈ pending sign ⇒ Wire.compatible c = True
+    by (rule complement_wire_compatible[OF with_output_compatible[OF prior] single
+      complemented])
+  show ?thesis
+    using sign_compatible exact
+    by (simp add: with_output.def)
+qed
+
+/// The signed order wire of two blocks keeps a compatible stack compatible.
+lemma signed_less_wire_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: signed_less_wire bounds left right state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  obtain left_biased right_biased where left_inverted: invert_sign bounds left state =
+                                          Just left_biased
+                                    and right_inverted: invert_sign bounds right left_biased =
+                                      Just right_biased
+                                    and compared: less_wire bounds (wires left_biased)
+                                      (wires right_biased) right_biased = Just result
+    using run
+    by (auto simp: signed_less_wire.def Maybe.bind_eq_just)
+  have left_compatible: ∀c. c ∈ pending left_biased ⇒ Wire.compatible c = True
+    by (rule invert_sign_compatible[OF prior left_inverted])
+  have right_compatible: ∀c. c ∈ pending right_biased ⇒ Wire.compatible c = True
+    by (rule invert_sign_compatible[OF left_compatible right_inverted])
+  show ?thesis
+    by (rule less_wire_compatible[OF right_compatible compared])
+qed
+
+/// The signed order-or-equality wire of two blocks keeps a compatible stack
+/// compatible.
+lemma signed_less_equal_wire_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: signed_less_equal_wire bounds left right state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  obtain below where compared: signed_less_wire bounds right left state = Just below
+                 and complemented: complement_wire bounds below = Just result
+    using run
+    by (auto simp: signed_less_equal_wire.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule complement_wire_compatible[OF signed_less_wire_compatible[OF prior compared]
+      signed_less_wire_width[OF compared] complemented])
+qed

@@ -1,0 +1,356 @@
+/// Rounds of SAT sweeping: the literals and equivalences that the clauses
+/// near each variable imply.
+///
+/// A round ([`sweep_with`]) visits the active unassigned variables in turn from
+/// a given one on, within a budget of ticks; the inprocessing schedule runs one
+/// ([`sweep_round`]) from the variable where the previous one stopped, under
+/// the engine's parameters. Around each variable `v` it gathers an environment
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Environment`]) and
+/// loads its clauses into a small solver
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Call`]), as CaDiCaL
+/// and Kissat do. A first call without assumptions finds a model, or shows the
+/// environment, and so the clauses, unsatisfiable. The literals true in the
+/// model are the candidates for the environment's *backbone*, the literals it
+/// implies ([`try_backbones`]): each is assumed false, and when a call refutes
+/// that, its unit clause is replayed in the engine's proof
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Lift`]) and assigned
+/// at the root level; when a call finds a model instead, the candidates false
+/// in it are dropped, and so are those whose variables flip in it
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Call`]), each flip
+/// checked against the environment's clauses alone. The literals of the other
+/// variables whose values agree with that of `v` in the first model are the
+/// candidates for literals equivalent to `v` ([`try_equivalences`]): `v` is
+/// equivalent to `y` when calls refute both `v ∧ ¬y` and `¬v ∧ y`, and then
+/// both binary clauses are replayed and stored, for equivalent-literal
+/// substitution to merge, while a model drops the candidates that disagree with
+/// `v` in it, or whose variables flip in it. A variable found equivalent to `v`
+/// is passed over for the rest of the round, so that the round derives each
+/// equivalence once.
+///
+/// Whatever the environment implies, the clauses imply, so every clause that
+/// sweeping adds keeps the clauses' models. A replayed clause is used only
+/// while its literals are unassigned in the engine, as they were when its
+/// environment was gathered, and of distinct variables ([`use_derived`]): a
+/// unit clause is assigned and propagated, a longer clause stored, and a clause
+/// whose literal has been assigned since then is left to the proof alone. The
+/// ticks of the small solvers count against the round's budget, and the round
+/// reports the variable to start the next round from, where the budget ran out.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Round where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Proof.LRAT
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic as Probe
+open import Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Call
+open import Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Environment
+open import Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Lift
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+/// Using derived clauses.
+section Using
+
+/// Whether every literal is unassigned in the engine.
+fun all_unassigned : solver τ γ → list ℕ → bool where
+  all_unassigned _ [] = True |
+  all_unassigned s (l # ls) = (value s l == Unassigned) && all_unassigned s ls
+
+/// Mark the variables of the literal codes `codes` with their signs while
+/// each is below `n` and unmarked. The result is the marks and whether
+/// every variable was, so that, from clear marks, the codes are of
+/// distinct variables below `n`.
+fun mark_fresh : ℕ → Array.array ℕ → list ℕ → Array.array ℕ × bool where
+  mark_fresh _ marks [] = (marks, True) |
+  mark_fresh n marks (l # ls) =
+    (let v = variable l in
+     if v <? n && default 0 (Array.get marks v) == 0 then
+       mark_fresh n (Array.set marks v (sign_mark l)) ls
+     else (marks, False))
+
+/// Use in the engine the replayed clause with literal codes `codes` and
+/// identifier `i`, while its literals are unassigned: the empty clause
+/// makes the engine inconsistent, a unit clause is assigned and propagated
+/// at the root level, and a longer clause is stored. The clause is used
+/// only when the marks show its literals to be of distinct variables of
+/// the engine ([`mark_fresh`]); the marks are cleared again. The check
+/// never fires while the marks are clear, as the analysis leaves them, on
+/// a clause derived by the small solver, whose literals are of distinct
+/// variables of the environment. Storing a clause keeps the invariants of
+/// the engine for distinct codes of its variables
+/// (`Logic.Propositional.SAT.CDCL.Analyse.Invariants.store_invariants`).
+def use_derived : solver τ γ → ℕ → list ℕ → solver τ γ where
+  use_derived s i codes =
+    (if notb (all_unassigned s codes) then s
+     else
+       (let (marks1, fresh) = mark_fresh (variables s) (marks s) codes in
+        let s0 = with_marks (clear_marks codes marks1) s in
+        if notb fresh then s0
+        else
+          (let s1 = place s0 i codes in
+           if inconsistent s1 then s1 else Probe.settle_root s1)))
+
+/// Replay in the engine the derivation `steps` over the `m` clauses of the
+/// environment `e`, and use its clause. An inconsistent engine is left as
+/// it is, so that the empty clause stays the last record of its log.
+def use_derivation : solver τ γ → environment → ℕ → list (step δ) → solver τ γ where
+  use_derivation s e m steps =
+    (if inconsistent s then s
+     else
+       (let (s1, found) = lift_derivation s e m steps in
+        case found of
+          Nothing ⇒ s1
+        | Just (i, codes) ⇒ use_derived s1 i codes))
+
+/// Add the ticks of the small solver `t`, and the `m` clauses gathered, to
+/// those of the engine.
+def charge : solver τ γ → solver unit unit → ℕ → solver τ γ where
+  charge s t m =
+    (let c = counts s in
+     with_counts (with_ticks (ticks c + ticks (counts t) + m) c) s)
+
+/// Backbones.
+section Backbones
+
+/// The literals true in the small solver's assignment of its `k` variables
+/// from `i` on, latest first, before `rest`, but for those whose variables
+/// flip in turn under `values`, a model of the clauses of the flip table
+/// `table` that agrees with the assignment on the variables from `i` on.
+fun model_literals : ℕ → flip_table → Array.array bool → solver τ γ → ℕ → list ℕ → list ℕ where
+  model_literals Zero _ _ _ _ rest = rest |
+  model_literals (Suc k) table values t i rest =
+    (let x = positive i in
+     let l = (if value t x == Holds then x else negative i) in
+     let (values1, flipped) = flip_variable table values i in
+     model_literals k table values1 t (Suc i) (if flipped then rest else l # rest))
+
+/// The literals of `ls` true in the small solver's assignment, before
+/// `rest`, but for those whose variables flip in turn under `values`, a
+/// model of the clauses of the flip table `table` that agrees with the
+/// assignment on the variables of `ls`, which are distinct.
+fun still_true : flip_table → Array.array bool → solver τ γ → list ℕ → list ℕ → list ℕ where
+  still_true _ _ _ [] rest = rest |
+  still_true table values t (l # ls) rest =
+    (if value t l == Holds then
+       (let (values1, flipped) = flip_variable table values (variable l) in
+        still_true table values1 t ls (if flipped then rest else l # rest))
+     else still_true table values t ls rest)
+
+/// Try at most `k` of the backbone candidates `ls`, literals of the small
+/// solver `t`, with flip table `table`, over the `m` clauses of the
+/// environment `e` of the engine `s`, each by a call under its complement
+/// for at most `fuel` steps while the small solver's ticks stay below
+/// `limit`: a refuted candidate's unit clause is replayed and used, a model
+/// drops the candidates false in it or whose variables flip in it, and a
+/// candidate assigned in the engine is passed over. The flag tells whether
+/// the limits held.
+fun try_backbones : ℕ → solver τ γ → solver unit unit → flip_table → environment → ℕ → ℕ → ℕ →
+    list ℕ → solver τ γ × solver unit unit × bool where
+  try_backbones Zero s t _ _ _ _ _ _ = (s, t, True) |
+  try_backbones (Suc k) s t table e m fuel limit candidates =
+    (case candidates of
+       [] ⇒ (s, t, True)
+     | l # rest ⇒
+         (if inconsistent s then (s, t, True)
+          else if notb (value s (engine_literal e l) == Unassigned) then
+            try_backbones k s t table e m fuel limit rest
+          else
+            (let (t1, answer) = call_small fuel limit m t [complement l] in
+             case answer of
+               SweepModel ⇒
+                 (let remaining = still_true table (model_values table t1) t1 rest [] in
+                  try_backbones k s t1 table e m fuel limit remaining)
+             | SweepDerived steps ⇒
+                 try_backbones k (use_derivation s e m steps) t1 table e m fuel limit rest
+             | SweepUndecided ⇒ (s, t1, False))))
+
+/// Equivalences.
+section Equivalences
+
+/// The literal of each of the small solver's `k` variables from `i` on,
+/// other than that of the literal `x` and those assigned at the root level,
+/// whose value in the small solver's assignment is that of `x`, latest
+/// first, before `rest`, but for those whose variables flip in turn under
+/// `values`, a model of the clauses of the flip table `table` that agrees
+/// with the assignment on the variables from `i` on.
+fun agreeing_from : ℕ → flip_table → Array.array bool → solver τ γ → ℕ → ℕ → list ℕ →
+    list ℕ where
+  agreeing_from Zero _ _ _ _ _ rest = rest |
+  agreeing_from (Suc k) table values t x i rest =
+    (let y = positive i in
+     let l = (if value t y == value t x then y else negative i) in
+     let skip = (i == variable x) || (level_of t i == 0) in
+     if skip then agreeing_from k table values t x (Suc i) rest
+     else
+       (let (values1, flipped) = flip_variable table values i in
+        agreeing_from k table values1 t x (Suc i) (if flipped then rest else l # rest)))
+
+/// The literals of `ys` whose values in the small solver's assignment are
+/// that of the literal `x`, before `rest`, but for those whose variables
+/// flip in turn under `values`, a model of the clauses of the flip table
+/// `table` that agrees with the assignment on the variables of `ys`, which
+/// are distinct and other than that of `x`.
+fun still_agreeing : flip_table → Array.array bool → solver τ γ → ℕ → list ℕ → list ℕ →
+    list ℕ where
+  still_agreeing _ _ _ _ [] rest = rest |
+  still_agreeing table values t x (y # ys) rest =
+    (if value t y == value t x then
+       (let (values1, flipped) = flip_variable table values (variable y) in
+        still_agreeing table values1 t x ys (if flipped then rest else y # rest))
+     else still_agreeing table values t x ys rest)
+
+/// Try at most `k` of the candidates `ys` for literals equivalent to the
+/// literal `x`, literals of the small solver `t`, with flip table `table`,
+/// over the `m` clauses of the environment `e` of the engine `s`, with
+/// calls as for backbones: `x` is equivalent to `y` when calls refute both
+/// `x ∧ ¬y` and `¬x ∧ y`, and both derived clauses are then replayed and
+/// used, and the variable of `y` is marked in `merged`; a model drops the
+/// candidates that disagree with `x` in it or whose variables flip in it.
+/// The search stops once `x` is assigned in the engine, and passes over a
+/// candidate assigned there or marked. The flag tells whether the limits
+/// held.
+fun try_equivalences : ℕ → solver τ γ → solver unit unit → flip_table → Stamp.stamps →
+    environment → ℕ → ℕ → ℕ → ℕ → list ℕ →
+    solver τ γ × solver unit unit × Stamp.stamps × bool where
+  try_equivalences Zero s t _ merged _ _ _ _ _ _ = (s, t, merged, True) |
+  try_equivalences (Suc k) s t table merged e m fuel limit x candidates =
+    (case candidates of
+       [] ⇒ (s, t, merged, True)
+     | y # rest ⇒
+         (let u = engine_literal e y in
+          if inconsistent s || notb (value s (engine_literal e x) == Unassigned) then
+            (s, t, merged, True)
+          else if notb (value s u == Unassigned) || Stamp.marked merged (variable u) then
+            try_equivalences k s t table merged e m fuel limit x rest
+          else
+            (let (t1, forward) = call_small fuel limit m t [x; complement y] in
+             case forward of
+               SweepModel ⇒
+                 (let remaining = still_agreeing table (model_values table t1) t1 x rest [] in
+                  try_equivalences k s t1 table merged e m fuel limit x remaining)
+             | SweepUndecided ⇒ (s, t1, merged, False)
+             | SweepDerived implication ⇒
+                 (let (t2, backward) = call_small fuel limit m t1 [complement x; y] in
+                  case backward of
+                    SweepModel ⇒
+                      (let remaining = still_agreeing table (model_values table t2) t2 x rest [] in
+                       try_equivalences k s t2 table merged e m fuel limit x remaining)
+                  | SweepUndecided ⇒ (s, t2, merged, False)
+                  | SweepDerived converse ⇒
+                      (let s1 = use_derivation s e m implication in
+                       let s2 = use_derivation s1 e m converse in
+                       let merged1 = Stamp.mark merged (variable u) in
+                       try_equivalences k s2 t2 table merged1 e m fuel limit x rest)))))
+
+/// Rounds.
+section Rounds
+
+/// Sweep variable `v` of the engine `s`, whose occurrence lists are `lists`,
+/// with an environment to the given depth of at most `most_clauses` clauses
+/// and `most_variables` variables, gathered in the workspace `w` and the
+/// vectors of `e`, while the engine's ticks stay below `limit`, passing over
+/// the variables marked in `merged` as candidates for equivalence: the
+/// engine, the workspace and the environment, the marks, and whether the
+/// budget held. An environment of fewer than two clauses is passed over.
+/// The backbone and equivalence candidates each start from their own copy
+/// of the first model ([`model_values`]), since flipping changes the copy
+/// it is given.
+def sweep_variable : solver τ γ → Occurrence.occurrences → sweep_workspace → environment →
+    Stamp.stamps → ℕ → ℕ → ℕ → ℕ → ℕ →
+    solver τ γ × sweep_workspace × environment × Stamp.stamps × bool where
+  sweep_variable s lists w e merged v depth most_clauses most_variables limit =
+    (let (w1, e1) = gather_environment s lists w e v depth most_clauses most_variables in
+     let m = Vector.size (clause_references e1) in
+     if m <? 2 then (s, w1, e1, merged, True)
+     else
+       (let n = Vector.size (engine_variables e1) in
+        let (t, table) = small_solver (parameters s) (arena s) w1 e1 in
+        let budget = limit - ticks (counts s) in
+        let fuel = Suc budget in
+        let (t1, first) = call_small fuel budget m t [] in
+        case first of
+          SweepUndecided ⇒ (charge s t1 m, w1, e1, merged, False)
+        | SweepDerived steps ⇒ (charge (use_derivation s e1 m steps) t1 m, w1, e1, merged, True)
+        | SweepModel ⇒
+            (let backbone = model_literals n table (model_values table t1) t1 0 [] in
+             let x = positive 0 in
+             let equivalent = agreeing_from n table (model_values table t1) t1 x 0 [] in
+             let (s1, t2, held) = try_backbones n s t1 table e1 m fuel budget backbone in
+             if notb held then (charge s1 t2 m, w1, e1, merged, False)
+             else
+               (let (s2, t3, merged1, done) =
+                  try_equivalences n s1 t2 table merged e1 m fuel budget x equivalent in
+                (charge s2 t3 m, w1, e1, merged1, done)))))
+
+/// Sweep at most `k` variables in turn from variable `v` on, from the first
+/// again after the last, as [`sweep_variable`] does, while the engine is
+/// consistent and its ticks stay below `limit`: the engine and the variable
+/// to start from next. A variable found equivalent to an earlier one, and
+/// marked in `merged`, is passed over.
+fun sweep_in_turn : ℕ → solver τ γ → Occurrence.occurrences → sweep_workspace → environment →
+    Stamp.stamps → ℕ → ℕ → ℕ → ℕ → ℕ → solver τ γ × ℕ where
+  sweep_in_turn Zero s _ _ _ _ v _ _ _ _ = (s, v) |
+  sweep_in_turn (Suc k) s lists w e merged v depth most_clauses most_variables limit =
+    (let u = (if v <? variables s then v else 0) in
+     if inconsistent s || limit ≤? ticks (counts s) then (s, u)
+     else
+       (let eligible = is_active s u && value s (positive u) == Unassigned in
+        if eligible && notb (Stamp.marked merged u) then
+          (let (s1, w1, e1, merged1, held) =
+             sweep_variable s lists w e merged u depth most_clauses most_variables limit in
+           if notb held then (s1, u)
+           else
+             sweep_in_turn k s1 lists w1 e1 merged1 (Suc u) depth most_clauses most_variables
+               limit)
+        else sweep_in_turn k s lists w e merged (Suc u) depth most_clauses most_variables limit))
+
+/// A round of sweeping within a budget of `effort` ticks, from variable
+/// `start` on, around each variable with an environment to the given depth
+/// of at most `most_clauses` clauses and `most_variables` variables: the
+/// engine and the variable to start the next round from. The engine must be
+/// consistent, at the root level, propagated, and every root-level literal
+/// must have its unit clause; otherwise nothing changes.
+def sweep_with : solver τ γ → ℕ → ℕ → ℕ → ℕ → ℕ → solver τ γ × ℕ where
+  sweep_with s effort start depth most_clauses most_variables =
+    (let ready =
+       notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+         fixed s == assigned s in
+     if notb ready then (s, start)
+     else
+       (let n = variables s in
+        let a = arena s in
+        let lists = Occurrence.build a n in
+        let w = make_sweep_workspace n (Arena.limit a) in
+        let limit = ticks (counts s) + effort in
+        let e = empty_environment in
+        let merged = Stamp.make_stamps n in
+        sweep_in_turn n s lists w e merged start depth most_clauses most_variables limit))
+
+/// A round of sweeping within a budget of `effort` ticks under the engine's
+/// parameters [`sweep_depth`], [`sweep_clauses`] and [`sweep_variables`],
+/// from the variable where the previous round stopped, which the schedule
+/// records ([`sweep_next`]); none when [`sweep_clauses`] is `0`.
+def sweep_round : solver τ γ → ℕ → solver τ γ where
+  sweep_round s effort =
+    (let o = parameters s in
+     let most_clauses = sweep_clauses o in
+     if most_clauses == 0 then s
+     else
+       (let start = sweep_next (schedule s) in
+        let depth = sweep_depth o in
+        let (s1, next) = sweep_with s effort start depth most_clauses (sweep_variables o) in
+        with_schedule (with_sweep_next next (schedule s1)) s1))

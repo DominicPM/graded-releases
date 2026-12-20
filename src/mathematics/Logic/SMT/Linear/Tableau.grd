@@ -1,0 +1,248 @@
+/// Sparse simplex tableaux over the rationals, stored in a flat arena of
+/// entries, and the perturbed values of their variables.
+///
+/// A tableau expresses each *basic* variable as a linear form in the
+/// *nonbasic* ones, one row for each basic variable:
+/// $$x_{b_r} = \sum_j a_{rj}\,x_j.$$
+/// Each nonzero coefficient $a_{rj}$ is an *entry* of an arena. Entry $e$
+/// holds its variable, its row and its coefficient, and is linked into the
+/// list of its row and into the doubly linked list of its column. A link is
+/// a code: zero ends a list and $e + 1$ refers to entry $e$, and the row of a
+/// variable is coded in the same way. So every array of a tableau holds
+/// naturals, apart from the coefficients; removing an entry from its column
+/// takes constant time ([`release_entry`]), and released entries are reused
+/// through a free list ([`new_entry`]). The scratch array [`position`] serves
+/// the row operations of `Logic.SMT.Linear.Pivot`, which edit one row at a
+/// time.
+///
+/// An [`assignment`] holds the perturbed value $a + b\delta$ of every
+/// variable as its standard and infinitesimal parts, in two arrays. It is
+/// kept apart from the tableau, so that moving values along a column reads
+/// the tableau and writes only the assignment.
+///
+/// [`row_form`] recovers the linear form of a row and [`perturbed_value`]
+/// reads a variable’s value from the assignment. A traversal of a row or
+/// column visits at most [`capacity`] entries, enough to reach the end
+/// of every list in a well-formed tableau.
+theory Logic.SMT.Linear.Tableau where
+
+open import Algebra.LinearInequalities.Infinitesimal
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Data.Array.Basic as Array
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+open import Function.Basic
+
+section Tableaux and assignments
+
+/// A sparse simplex tableau whose entries live in a flat arena. Every link is
+/// a code: zero for none and `e + 1` for entry `e`.
+structure tableau = Tableau
+  /// The variable of each entry.
+  entry_variable : array ℕ,
+  /// The row of each entry.
+  entry_row : array ℕ,
+  /// The coefficient of each entry.
+  entry_coefficient : array ℚ,
+  /// The next entry of the same row; for a released entry, the next released
+  /// entry.
+  next_in_row : array ℕ,
+  /// The next entry of the same column.
+  next_in_column : array ℕ,
+  /// The previous entry of the same column.
+  previous_in_column : array ℕ,
+  /// The first released entry, which the next allocation reuses.
+  free_entry : ℕ,
+  /// The basic variable of each row.
+  row_basic : array ℕ,
+  /// The first entry of each row.
+  row_first : array ℕ,
+  /// The first entry of each column.
+  column_first : array ℕ,
+  /// The number of entries of each column.
+  column_size : array ℕ,
+  /// The row of each variable: zero for a nonbasic variable and `r + 1` for
+  /// the basic variable of row `r`.
+  basic_row : array ℕ,
+  /// Scratch for row operations: the code of each variable's entry in the row
+  /// being edited, and zero outside an edit.
+  position : array ℕ
+
+/// The perturbed values of the variables of a tableau.
+structure assignment = Assignment
+  /// The standard part of each variable's value.
+  standard_parts : array ℚ,
+  /// The infinitesimal part of each variable's value.
+  infinitesimal_parts : array ℚ
+
+/// The tableau without variables, rows or entries.
+def empty_tableau : tableau where
+  empty_tableau =
+    Tableau empty empty empty empty empty empty 0 empty empty empty empty empty empty
+
+/// The assignment of no variables.
+def empty_assignment : assignment where
+  empty_assignment = Assignment empty empty
+
+section Reading
+
+/// The number of entries the arena holds, released ones included. It bounds
+/// the length of every row and column of a well-formed tableau.
+def capacity : tableau → ℕ where
+  capacity t = Array.length (entry_variable t)
+
+/// The number of variables.
+def variable_count : tableau → ℕ where
+  variable_count t = Array.length (basic_row t)
+
+/// The number of rows.
+def row_count : tableau → ℕ where
+  row_count t = Array.length (row_basic t)
+
+/// The variable of entry `e`.
+def variable_at : tableau → ℕ → ℕ where
+  variable_at t e = default 0 (get (entry_variable t) e)
+
+/// The row of entry `e`.
+def row_at : tableau → ℕ → ℕ where
+  row_at t e = default 0 (get (entry_row t) e)
+
+/// The coefficient of entry `e`.
+def coefficient_at : tableau → ℕ → ℚ where
+  coefficient_at t e = default 0 (get (entry_coefficient t) e)
+
+/// The code of the entry after entry `e` in its row.
+def row_successor : tableau → ℕ → ℕ where
+  row_successor t e = default 0 (get (next_in_row t) e)
+
+/// The code of the entry after entry `e` in its column.
+def column_successor : tableau → ℕ → ℕ where
+  column_successor t e = default 0 (get (next_in_column t) e)
+
+/// The basic variable of row `r`.
+def basic_of : tableau → ℕ → ℕ where
+  basic_of t r = default 0 (get (row_basic t) r)
+
+/// The code of the first entry of row `r`.
+def row_start : tableau → ℕ → ℕ where
+  row_start t r = default 0 (get (row_first t) r)
+
+/// The code of the first entry of the column of variable `v`.
+def column_start : tableau → ℕ → ℕ where
+  column_start t v = default 0 (get (column_first t) v)
+
+/// The number of entries of the column of variable `v`.
+def column_length : tableau → ℕ → ℕ where
+  column_length t v = default 0 (get (column_size t) v)
+
+/// The row of variable `v` as a code: zero when `v` is nonbasic.
+def row_code : tableau → ℕ → ℕ where
+  row_code t v = default 0 (get (basic_row t) v)
+
+/// Combine the entries of an index-linked list from the left, following the
+/// links `next` from the code `start` and visiting at most `fuel` entries.
+fun fold_linked : (β → ℕ → β) → array ℕ → ℕ → ℕ → β → β where
+  fold_linked f next Zero start result = result |
+  fold_linked f next (Suc fuel) Zero result = result |
+  fold_linked f next (Suc fuel) (Suc e) result =
+    fold_linked f next fuel (default 0 (get next e)) (f result e)
+
+/// Combine the entries of row `r` from the left, in list order.
+def fold_row : (β → ℕ → β) → β → tableau → ℕ → β where
+  fold_row f result t r = fold_linked f (next_in_row t) (capacity t) (row_start t r) result
+
+/// Combine the entries of the column of variable `v` from the left, in list
+/// order.
+def fold_column : (β → ℕ → β) → β → tableau → ℕ → β where
+  fold_column f result t v =
+    fold_linked f (next_in_column t) (capacity t) (column_start t v) result
+
+section Growth
+
+/// Add a nonbasic variable without entries, returning the tableau and the
+/// variable's number.
+def add_variable : tableau → tableau × ℕ where
+  add_variable t =
+    let v = variable_count t in
+    (with_column_first (push (column_first t) 0)
+       (with_column_size (push (column_size t) 0)
+          (with_basic_row (push (basic_row t) 0) (with_position (push (position t) 0) t))),
+     v)
+
+/// Give a new variable the value zero.
+def add_value : assignment → assignment where
+  add_value x = Assignment (push (standard_parts x) 0) (push (infinitesimal_parts x) 0)
+
+/// Add an empty row defining the variable `v`, returning the tableau and the
+/// row's number. The variable becomes basic; it must have no entries, as a
+/// new slack variable has none.
+def add_row : tableau → ℕ → tableau × ℕ where
+  add_row t v =
+    let r = row_count t in
+    (with_row_basic (push (row_basic t) v)
+       (with_row_first (push (row_first t) 0) (with_basic_row (set (basic_row t) v (Suc r)) t)),
+     r)
+
+/// Extend the arena by one entry, which the caller links.
+fun grow : tableau → tableau where
+  grow (Tableau variables rows coefficients row_links column_links column_back free basics
+      firsts columns sizes codes scratch) =
+    Tableau (push variables 0) (push rows 0) (push coefficients 0) (push row_links 0)
+      (push column_links 0) (push column_back 0) free basics firsts columns sizes codes scratch
+
+/// Fill entry `e` with the coefficient `a` of variable `v` in row `r`, and
+/// link it at the front of the row and of the column. The record is rebuilt
+/// once; every link is read before it is written.
+fun link_entry : tableau → ℕ → ℕ → ℕ → ℚ → tableau where
+  link_entry (Tableau variables rows coefficients row_links column_links column_back free basics
+      firsts columns sizes codes scratch) e r v a =
+    let row_head = default 0 (get firsts r) in
+    let column_head = default 0 (get columns v) in
+    let size = default 0 (get sizes v) in
+    let back = set column_back e 0 in
+    Tableau (set variables e v) (set rows e r) (set coefficients e a)
+      (set row_links e row_head) (set column_links e column_head)
+      (case column_head of Zero ⇒ back | Suc h ⇒ set back h (Suc e))
+      free basics (set firsts r (Suc e)) (set columns v (Suc e)) (set sizes v (Suc size))
+      codes scratch
+
+/// Allocate an entry for the coefficient `a` of variable `v` in row `r`,
+/// linked at the front of the row and of the column, and return its index.
+/// The first released entry is reused; otherwise the arena grows.
+def new_entry : tableau → ℕ → ℕ → ℚ → tableau × ℕ where
+  new_entry t r v a =
+    (case free_entry t of
+       Zero ⇒ (let e = capacity t in (link_entry (grow t) e r v a, e))
+     | Suc e ⇒
+         let next = row_successor t e in (link_entry (with_free_entry next t) e r v a, e))
+
+/// Unlink entry `e` from its column and put it on the free list. The entry
+/// must already be unlinked from its row, whose list the caller rebuilds.
+fun release_entry : tableau → ℕ → tableau where
+  release_entry (Tableau variables rows coefficients row_links column_links column_back free basics
+      firsts columns sizes codes scratch) e =
+    let v = default 0 (get variables e) in
+    let before = default 0 (get column_back e) in
+    let after = default 0 (get column_links e) in
+    let size = default 0 (get sizes v) in
+    let forward = (case before of Zero ⇒ column_links | Suc p ⇒ set column_links p after) in
+    let firsts_of_columns = (case before of Zero ⇒ set columns v after | Suc p ⇒ columns) in
+    Tableau variables rows coefficients (set row_links e free) forward
+      (case after of Zero ⇒ column_back | Suc n ⇒ set column_back n before)
+      (Suc e) basics firsts firsts_of_columns (set sizes v (size - 1)) codes scratch
+
+section Views
+
+/// Row `r` as a sparse form over its nonbasic variables, with its entries in
+/// the reverse of list order.
+def row_form : tableau → ℕ → sparse_form ℕ ℚ where
+  row_form t r = fold_row (λp e. (variable_at t e, coefficient_at t e) # p) [] t r
+
+/// The perturbed value of variable `v`, zero for a variable outside the
+/// assignment.
+def perturbed_value : assignment → ℕ → delta ℚ where
+  perturbed_value x v =
+    Delta (default 0 (get (standard_parts x) v)) (default 0 (get (infinitesimal_parts x) v))

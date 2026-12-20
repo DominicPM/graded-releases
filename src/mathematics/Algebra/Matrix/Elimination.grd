@@ -1,0 +1,1026 @@
+/// Solving square linear systems by Gaussian elimination.
+///
+/// The solver works on lists, so that every entry it computes is stored and
+/// used again rather than recomputed. An equation is a list of coefficients,
+/// one for each unknown in a fixed order, with its right-hand side. To solve a
+/// system, take the first equation whose leading coefficient $p$ is nonzero,
+/// clear the leading unknown from every other equation by subtracting a
+/// multiple of the pivot equation ([`clear`]), solve the smaller system for the
+/// remaining unknowns, and recover the leading one from the pivot equation
+/// $p\,v + \sum_j r_j x_j = t$ ([`solve_equations`]). If every leading
+/// coefficient vanishes there is no pivot, and the solver reports failure.
+/// Eliminating each of $n$ unknowns updates at most $n^2$ coefficients, so a
+/// system of $n$ equations takes $O(n^3)$ field operations, where Cramer's rule
+/// ([`fact@Algebra.Matrix.Cramer.cramer_rule`]) over Leibniz determinants takes
+/// factorially many.
+///
+/// A matrix over a finite index type is solved from a list of its indices
+/// ([`solve`]). When the list holds each index once, the solver succeeds
+/// exactly on the nonsingular matrices ([`solve_succeeds`]), and then returns
+/// the only solution of $A x = b$ ([`solve_unique`]). The field needs a Boolean
+/// equality test, as on $\mathbb Q$ or a finite field, to find pivots; nothing
+/// here uses an ordering, classical logic or choice.
+theory Algebra.Matrix.Elimination where
+
+open import Algebra.BigOperators.Index
+open import Algebra.BigOperators.Interval
+open import Algebra.BigOperators.List as ListOperators
+open import Algebra.Field.Basic
+open import Algebra.Group.Basic
+open import Algebra.Matrix.Basic as Matrix
+open import Algebra.Matrix.Cofactor.Basic as Cofactor
+open import Algebra.Matrix.Cramer
+open import Algebra.Matrix.Determinant
+open import Algebra.Matrix.Operations as Operations
+open import Algebra.Matrix.Singular
+open import Algebra.Monoid
+open import Algebra.Pointwise.Basic
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.List.Find
+open import Data.List.Padding
+open import Data.List.Snoc
+open import Data.Maybe.Basic as Maybe
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Sets.Finite.Index
+
+/// Equations as coefficient lists.
+section Equations
+
+/// The left-hand side $\sum_j r_j x_j$ of an equation with coefficients $r$ at
+/// the values $x$ of the unknowns, pairing the two lists position by position.
+def row_value : (zero α, plus α, times α) ⇒ list α → list α → α where
+  row_value row values = Σentry ← zip row values. fst entry ⋅ snd entry
+
+/// An equation without unknowns has left-hand side zero.
+lemma row_value_nil [simp]:
+  fixes α : {zero, plus, times}
+    and values : list α
+  shows row_value [] values = 0
+by (simp add: row_value.def)
+
+/// Without values the left-hand side is the empty sum.
+lemma row_value_no_values [simp]:
+  fixes α : {zero, plus, times}
+    and row : list α
+  shows row_value row [] = 0
+by (cases row) (auto simp: row_value.def)
+
+/// The leading unknown contributes its coefficient times its value.
+lemma row_value_cons [simp]:
+  fixes α : {zero, plus, times}
+    and a v : α
+    and row values : list α
+  shows row_value (a # row) (v # values) = a ⋅ v + row_value row values
+by (simp add: row_value.def)
+
+/// Subtracting a multiple of one equation from another subtracts the same
+/// multiple of its left-hand side.
+lemma row_value_subtract:
+    fixes α : {field}
+      and factor : α
+      and row other values : list α
+  assumes lengths: length row = length other
+    shows row_value (zip_with (λx y. x - factor ⋅ y) row other) values =
+      row_value row values - factor ⋅ row_value other values
+using lengths
+proof (induct row arbitrary: other values)
+  case (Nil subtracted arguments)
+  show ?case
+    using Nil.prems
+    by (cases subtracted) auto
+next
+  case (Cons a entries subtracted arguments)
+  obtain b rest where shape: subtracted = b # rest
+    using Cons.prems
+    by (cases subtracted) auto
+  have shorter: length entries = length rest
+    using Cons.prems
+    by (simp add: shape)
+  show ?case
+  proof (cases arguments)
+    case Nil
+    show ?thesis
+      by (simp add: Nil)
+  next
+    case (Cons v remaining)
+    show ?thesis
+      by (simp add: shape Cons Cons.IH[OF shorter]; ring)
+  qed
+qed
+
+/// A left-hand side sums over the values given, and the coefficients missing
+/// from a short equation count as zero.
+lemma row_value_padded:
+  fixes α : {semiring}
+    and row values : list α
+  shows row_value row values = (Σj < length values. padded_nth 0 row j ⋅ padded_nth 0 values j)
+proof (induct values arbitrary: row)
+  case (Nil entries)
+  show ?case
+    by simp
+next
+  case (Cons v rest entries)
+  show ?case
+  proof (cases entries)
+    case Nil
+    show ?thesis
+      by (simp add: Nil semiring.zero_mul)
+  next
+    case (Cons a remaining)
+    show ?thesis
+      by (simp only: Cons row_value_cons Cons.IH length.simps sum_suc_front; simp)
+  qed
+qed
+
+/// A left-hand side is additive in the values, so the difference of two lists
+/// of values gives the difference of their left-hand sides.
+lemma row_value_difference:
+    fixes α : {comm_ring}
+      and row values others : list α
+  assumes lengths: length values = length others
+    shows row_value row (zip_with subtract values others) = row_value row values - row_value row others
+using lengths
+proof (induct values arbitrary: row others)
+  case (Nil entries subtracted)
+  show ?case
+    using Nil.prems
+    by (cases subtracted) auto
+next
+  case (Cons v rest entries subtracted)
+  obtain u remaining where shape: subtracted = u # remaining
+    using Cons.prems
+    by (cases subtracted) auto
+  have shorter: length rest = length remaining
+    using Cons.prems
+    by (simp add: shape)
+  show ?case
+  proof (cases entries)
+    case Nil
+    show ?thesis
+      by (simp add: Nil)
+  next
+    case (Cons a coefficients)
+    show ?thesis
+      by (simp add: shape Cons Cons.IH[OF shorter]; ring)
+  qed
+qed
+
+/// Whether an equation can serve as a pivot: it has a leading coefficient,
+/// and that coefficient is nonzero.
+fun leads : (zero α, eq α) ⇒ list α × α → bool where
+  leads ([], target) = False |
+  leads (a # row, target) = (a ≠? 0)
+
+/// Clear the leading unknown of an equation by a pivot equation
+/// $p\,v + \sum_j r_j x_j = t$ with $p \ne 0$: subtracting $a / p$ times the
+/// pivot equation cancels the leading coefficient $a$, which is dropped.
+fun clear : field α ⇒ α → list α → α → list α × α → list α × α where
+  clear p pivot_row pivot_target ([], target) = ([], target) |
+  clear p pivot_row pivot_target (a # row, target) =
+    let factor = a / p in
+      (zip_with (λx y. x - factor ⋅ y) row pivot_row, target - factor ⋅ pivot_target)
+
+/// Gaussian elimination for a system in the given number of unknowns. The
+/// result lists the values of the unknowns in order, or is `Nothing` when some
+/// unknown has no pivot.
+fun solve_equations : (field α, eq α) ⇒ ℕ → list (list α × α) → maybe (list α) where
+  solve_equations Zero system = Just [] |
+  solve_equations (Suc n) system =
+    (case extract_first leads system of
+      Just ((p # row, target), others) ⇒
+        Maybe.map (λvalues. (target - row_value row values) / p # values)
+          (solve_equations n (List.map (clear p row target) others)) |
+      _ ⇒ Nothing)
+
+/// A system is square when it has as many equations as unknowns, and every
+/// equation has one coefficient for each unknown.
+def square : ℕ → list (list α × α) → prop where
+  square n system = length system = n ∧ ∀row target. (row, target) ∈ system ⇒ length row = n
+
+/// The values solve a system when they satisfy each of its equations.
+def solves : (zero α, plus α, times α) ⇒ list (list α × α) → list α → prop where
+  solves system values = ∀row target. (row, target) ∈ system ⇒ row_value row values = target
+
+/// The homogeneous form of a system replaces every right-hand side by zero.
+def homogeneous : zero α ⇒ list (list α × α) → list (list α × α) where
+  homogeneous system = [(fst equation, 0) | equation ← system]
+
+/// A system is kernel-free when only zero values solve its homogeneous form.
+def kernel_free : (zero α, plus α, times α) ⇒ ℕ → list (list α × α) → prop where
+  kernel_free n system =
+    ∀values. length values = n ⇒ solves (homogeneous system) values ⇒ values = replicate n 0
+
+/// An equation belongs to the homogeneous form exactly when its right-hand side
+/// is zero and some equation of the system has its coefficients.
+lemma homogeneous_member:
+  fixes α : {zero}
+    and system : list (list α × α)
+    and row : list α
+    and right : α
+  shows (row, right) ∈ homogeneous system ⇔ right = 0 ∧ ∃target. (row, target) ∈ system
+by (auto simp: homogeneous.def list.member_map)
+
+/// Values solving the homogeneous form of a kernel-free system are zero.
+lemma kernel_free_zeros:
+    fixes α : {zero, plus, times}
+      and n : ℕ
+      and system : list (list α × α)
+      and values : list α
+  assumes free: kernel_free n system
+      and measured: length values = n
+      and solved: solves (homogeneous system) values
+    shows values = replicate n 0
+using free measured solved
+by (simp only: kernel_free.def; blast)
+
+/// Correctness of elimination.
+section Correctness
+
+/// The value that back substitution gives the leading unknown satisfies the
+/// pivot equation.
+lemma back_substitution:
+    fixes α : {field}
+      and p rest target : α
+  assumes nonzero: p ≠ 0
+    shows p ⋅ ((target - rest) / p) + rest = target
+proof -
+  have p ⋅ ((target - rest) / p) + rest = (target - rest) / p ⋅ p + rest
+    by ring
+  also have ... = target
+    by (simp only: fraction.def divide_mul_cancel[OF nonzero]; ring)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// When the values satisfy the pivot equation, they satisfy another equation
+/// exactly when the values without the leading one satisfy its cleared form.
+/// The right-hand sides $c$ and $d$ are arbitrary, so the same law covers the
+/// given system and its homogeneous form.
+lemma cleared_equation:
+    fixes α : {field}
+      and p a v c d : α
+      and pivot_row row values : list α
+  assumes nonzero: p ≠ 0
+      and lengths: length row = length pivot_row
+      and pivot: p ⋅ v + row_value pivot_row values = c
+    shows a ⋅ v + row_value row values = d ⇔
+      row_value (zip_with (λx y. x - a / p ⋅ y) row pivot_row) values = d - a / p ⋅ c
+proof -
+  let ?factor = a / p
+  have cancel: ?factor ⋅ p = a
+    by (simp only: fraction.def; rule divide_mul_cancel[OF nonzero])
+  have difference: a ⋅ v + row_value row values - d =
+      row_value row values - ?factor ⋅ row_value pivot_row values - (d - ?factor ⋅ c)
+  proof -
+    have a ⋅ v + row_value row values - d = ?factor ⋅ p ⋅ v + row_value row values - d
+      by (simp only: cancel)
+    also have ... = row_value row values - ?factor ⋅ row_value pivot_row values -
+        (d - ?factor ⋅ (p ⋅ v + row_value pivot_row values))
+      by ring
+    finally show ?thesis
+      by (simp only: pivot)
+  qed
+  have a ⋅ v + row_value row values = d ⇔ a ⋅ v + row_value row values - d = 0
+    by (simp only: subtract_eq_zero)
+  also have ... ⇔ row_value row values - ?factor ⋅ row_value pivot_row values = d - ?factor ⋅ c
+    by (simp only: difference subtract_eq_zero)
+  finally show ?thesis
+    by (simp only: row_value_subtract[OF lengths])
+qed
+
+/// When no equation of a square system can serve as a pivot, every leading
+/// coefficient is zero.
+lemma no_pivot:
+    fixes α : {field, eq}
+      and n : ℕ
+      and system : list (list α × α)
+      and row : list α
+      and target : α
+  assumes failed: extract_first leads system = Nothing
+      and square: square (Suc n) system
+      and member: (row, target) ∈ system
+    shows ∃rest. row = 0 # rest
+proof -
+  have absent: ¬lift (leads (row, target))
+    using extract_first_present[of leads system] failed member
+    by auto
+  have length row = Suc n
+    using square member
+    by (auto simp: square.def)
+  then obtain a rest where shape: row = a # rest
+    by (cases row) auto
+  have a = 0
+    using absent field.zero_decidable[of a]
+    by (auto simp: shape)
+  then show ?thesis
+    by (simp add: shape)
+qed
+
+/// A selected pivot equation of a square system has a nonzero leading
+/// coefficient, and clearing the other equations leaves a square system in one
+/// unknown fewer.
+lemma selected_pivot:
+    fixes α : {field, eq}
+      and n : ℕ
+      and system others : list (list α × α)
+      and equation : list α × α
+  assumes selected: extract_first leads system = Just (equation, others)
+      and square: square (Suc n) system
+  obtains p row target where equation = (p # row, target)
+      and p ≠ 0
+      and length row = n
+      and ∀other. other ∈ system ⇔ other = (p # row, target) ∨ other ∈ others
+      and length others = n
+proof -
+  obtain before after where leading: lift (leads equation)
+                        and located: system = before ++ equation # after
+                        and remaining: others = before ++ after
+    using extract_first_split[OF selected]
+    by auto
+  obtain coefficients target where parts: equation = (coefficients, target)
+    by (cases equation) auto
+  have wide: length coefficients = Suc n
+    using square
+    by (auto simp: square.def located parts)
+  obtain p row where shape: coefficients = p # row
+    using wide
+    by (cases coefficients) auto
+  have nonzero: p ≠ 0
+    using leading
+    by (simp add: parts shape)
+  have narrow: length row = n
+    using wide
+    by (simp add: shape)
+  have members: ∀other. other ∈ system ⇔ other = (p # row, target) ∨ other ∈ others
+    by (auto simp: located remaining parts shape)
+  have count: length others = n
+    using square
+    by (simp add: square.def located remaining)
+  have form: equation = (p # row, target)
+    by (simp only: parts shape)
+  show thesis
+    by (rule that[OF form nonzero narrow members count])
+qed
+
+/// The left-hand side of every equation vanishes when all unknowns are zero.
+lemma row_value_zeros [simp]:
+  fixes α : {field}
+    and n : ℕ
+    and row : list α
+  shows row_value row (replicate n 0) = 0
+proof (induct row arbitrary: n)
+  case (Nil count)
+  show ?case
+    by simp
+next
+  case (Cons a entries count)
+  show ?case
+  proof (cases count)
+    case Zero
+    show ?thesis
+      by (simp add: Zero)
+  next
+    case (Suc smaller)
+    show ?thesis
+      by (simp add: Suc Cons.IH)
+  qed
+qed
+
+/// The cleared equations are the cleared forms of the equations given, each of
+/// which has a leading coefficient.
+lemma cleared_member:
+    fixes α : {field}
+      and n : ℕ
+      and p target right : α
+      and row coefficients : list α
+      and others : list (list α × α)
+  assumes wide: ∀other constant_term. (other, constant_term) ∈ others ⇒ length other = Suc n
+    shows (coefficients, right) ∈ List.map (clear p row target) others ⇔
+      ∃a other constant_term. (a # other, constant_term) ∈ others ∧
+        coefficients = zip_with (λx y. x - a / p ⋅ y) other row ∧ right = constant_term - a / p ⋅ target
+proof
+  assume (coefficients, right) ∈ List.map (clear p row target) others
+  then obtain equation where member: equation ∈ others
+                         and image: clear p row target equation = (coefficients, right)
+    by (auto simp: list.member_map)
+  obtain full constant_term where parts: equation = (full, constant_term)
+    by (cases equation) auto
+  have length full = Suc n
+    using wide member
+    by (auto simp: parts)
+  then obtain a other where shape: full = a # other
+    by (cases full) auto
+  have listed: (a # other, constant_term) ∈ others
+    using member
+    by (simp only: parts shape)
+  have cleared: coefficients = zip_with (λx y. x - a / p ⋅ y) other row ∧ right = constant_term - a / p ⋅ target
+    using image
+    by (auto simp: parts shape)
+  show ∃a other constant_term. (a # other, constant_term) ∈ others ∧
+      coefficients = zip_with (λx y. x - a / p ⋅ y) other row ∧ right = constant_term - a / p ⋅ target
+    using listed cleared
+    by blast
+next
+  assume ∃a other constant_term. (a # other, constant_term) ∈ others ∧
+      coefficients = zip_with (λx y. x - a / p ⋅ y) other row ∧ right = constant_term - a / p ⋅ target
+  then obtain a other constant_term where member: (a # other, constant_term) ∈ others
+                                      and left: coefficients = zip_with (λx y. x - a / p ⋅ y) other row
+                                      and side: right = constant_term - a / p ⋅ target
+    by auto
+  have clear p row target (a # other, constant_term) = (coefficients, right)
+    by (simp add: left side)
+  then show (coefficients, right) ∈ List.map (clear p row target) others
+    using member
+    by (auto simp: list.member_map)
+qed
+
+/// Clearing the other equations of a square system leaves a square system in
+/// one unknown fewer.
+lemma cleared_square:
+    fixes α : {field}
+      and n : ℕ
+      and p target : α
+      and row : list α
+      and others : list (list α × α)
+  assumes narrow: length row = n
+      and count: length others = n
+      and wide: ∀other constant_term. (other, constant_term) ∈ others ⇒ length other = Suc n
+    shows square n (List.map (clear p row target) others)
+proof -
+  have length coefficients = n
+      if listed: (coefficients, right) ∈ List.map (clear p row target) others
+      for coefficients right
+  proof -
+    obtain a other constant_term where member: (a # other, constant_term) ∈ others
+                                   and left: coefficients = zip_with (λx y. x - a / p ⋅ y) other row
+      using listed
+      by (simp only: cleared_member[OF wide]; blast)
+    have length (a # other) = Suc n
+      using wide member
+      by blast
+    then have length other = length row
+      by (simp add: narrow)
+    then show ?thesis
+      by (simp add: left length_zip_with narrow)
+  qed
+  then show ?thesis
+    by (auto simp: square.def count)
+qed
+
+/// Values that satisfy the pivot equation solve the other equations exactly
+/// when the values without the leading one solve the cleared equations.
+lemma cleared_solves:
+    fixes α : {field}
+      and n : ℕ
+      and p v target : α
+      and row values : list α
+      and others : list (list α × α)
+  assumes nonzero: p ≠ 0
+      and narrow: length row = n
+      and wide: ∀other constant_term. (other, constant_term) ∈ others ⇒ length other = Suc n
+      and pivot: p ⋅ v + row_value row values = target
+    shows solves (List.map (clear p row target) others) values ⇔ solves others (v # values)
+proof -
+  have lengths: length other = length row if member: (a # other, constant_term) ∈ others for a other constant_term
+    using wide member
+    by (auto simp: narrow)
+  show ?thesis
+  proof
+    assume reduced: solves (List.map (clear p row target) others) values
+    have row_value full (v # values) = constant_term if member: (full, constant_term) ∈ others
+        for full constant_term
+    proof -
+      have length full = Suc n
+        using wide member
+        by blast
+      then obtain a other where shape: full = a # other
+        by (cases full) auto
+      have inside: (a # other, constant_term) ∈ others
+        using member
+        by (simp only: shape)
+      have (zip_with (λx y. x - a / p ⋅ y) other row, constant_term - a / p ⋅ target) ∈
+          List.map (clear p row target) others
+        using inside
+        by (simp only: cleared_member[OF wide]; blast)
+      then have row_value (zip_with (λx y. x - a / p ⋅ y) other row) values = constant_term - a / p ⋅ target
+        using reduced
+        by (simp only: solves.def; blast)
+      then show ?thesis
+        by (simp only: shape row_value_cons cleared_equation[OF nonzero lengths[OF inside] pivot])
+    qed
+    then show solves others (v # values)
+      by (simp only: solves.def; blast)
+  next
+    assume solved: solves others (v # values)
+    have row_value coefficients values = right
+        if listed: (coefficients, right) ∈ List.map (clear p row target) others
+        for coefficients right
+    proof -
+      obtain a other constant_term where member: (a # other, constant_term) ∈ others
+                                     and left: coefficients = zip_with (λx y. x - a / p ⋅ y) other row
+                                     and side: right = constant_term - a / p ⋅ target
+        using listed
+        by (simp only: cleared_member[OF wide]; blast)
+      have row_value (a # other) (v # values) = constant_term
+        using solved member
+        by (simp only: solves.def; blast)
+      then show ?thesis
+        by (simp only: left side row_value_cons cleared_equation[OF nonzero lengths[OF member] pivot])
+    qed
+    then show solves (List.map (clear p row target) others) values
+      by (simp only: solves.def; blast)
+  qed
+qed
+
+/// Clearing commutes with passing to the homogeneous form.
+lemma homogeneous_clear:
+  fixes α : {field}
+    and p target : α
+    and row : list α
+    and others : list (list α × α)
+  shows homogeneous (List.map (clear p row target) others) = List.map (clear p row 0) (homogeneous others)
+proof (induct others)
+  case Nil
+  show ?case
+    by (simp add: homogeneous.def)
+next
+  case (Cons equation rest)
+  obtain coefficients right where parts: equation = (coefficients, right)
+    by (cases equation) auto
+  show ?case
+    using Cons.IH
+    by (cases coefficients) (auto simp: homogeneous.def parts)
+qed
+
+/// Clearing preserves being kernel-free: the pivot equation
+/// $p\,v + \sum_j r_j x_j = 0$ determines $v$ from the other values, and makes
+/// it zero when they are.
+lemma kernel_free_clear:
+    fixes α : {field}
+      and n : ℕ
+      and p target : α
+      and row : list α
+      and system others : list (list α × α)
+  assumes nonzero: p ≠ 0
+      and narrow: length row = n
+      and wide: ∀other constant_term. (other, constant_term) ∈ others ⇒ length other = Suc n
+      and members: ∀other. other ∈ system ⇔ other = (p # row, target) ∨ other ∈ others
+    shows kernel_free (Suc n) system ⇔ kernel_free n (List.map (clear p row target) others)
+proof -
+  have homogeneous_wide: ∀other constant_term. (other, constant_term) ∈ homogeneous others ⇒ length other = Suc n
+    using wide
+    by (auto simp: homogeneous_member)
+  have transfer: solves (homogeneous system) (v # values) ⇔
+      solves (homogeneous (List.map (clear p row target) others)) values
+      if pivot: p ⋅ v + row_value row values = 0
+      for v values
+  proof -
+    have solves (homogeneous system) (v # values) ⇔ solves (homogeneous others) (v # values)
+      using pivot members
+      by (auto simp: solves.def homogeneous_member)
+    also have ... ⇔ solves (List.map (clear p row 0) (homogeneous others)) values
+      by (simp only: cleared_solves[OF nonzero narrow homogeneous_wide pivot])
+    finally show ?thesis
+      by (simp only: homogeneous_clear)
+  qed
+  show ?thesis
+  proof
+    assume whole: kernel_free (Suc n) system
+    have values = replicate n 0
+        if measured: length values = n
+       and solved: solves (homogeneous (List.map (clear p row target) others)) values
+        for values
+    proof -
+      let ?v = (0 - row_value row values) / p
+      have pivot: p ⋅ ?v + row_value row values = 0
+        by (rule back_substitution[OF nonzero])
+      have lifted: solves (homogeneous system) (?v # values)
+        using solved
+        by (simp only: transfer[OF pivot])
+      have longer: length (?v # values) = Suc n
+        by (simp add: measured)
+      have ?v # values = replicate (Suc n) 0
+        by (rule kernel_free_zeros[OF whole longer lifted])
+      then show ?thesis
+        by simp
+    qed
+    then show kernel_free n (List.map (clear p row target) others)
+      by (simp only: kernel_free.def; blast)
+  next
+    assume smaller: kernel_free n (List.map (clear p row target) others)
+    have full = replicate (Suc n) 0
+        if measured: length full = Suc n
+       and solved: solves (homogeneous system) full
+        for full
+    proof -
+      obtain v values where shape: full = v # values
+        using measured
+        by (cases full) auto
+      have pivot_member: (p # row, 0) ∈ homogeneous system
+        using members
+        by (auto simp: homogeneous_member)
+      have pivot: p ⋅ v + row_value row values = 0
+      proof -
+        have row_value (p # row) full = 0
+          using solved pivot_member
+          by (simp only: solves.def; blast)
+        then show ?thesis
+          by (simp only: shape row_value_cons)
+      qed
+      have reduced: solves (homogeneous (List.map (clear p row target) others)) values
+        using solved
+        by (simp only: shape transfer[OF pivot])
+      have shorter: length values = n
+        using measured
+        by (simp add: shape)
+      have zeros: values = replicate n 0
+        by (rule kernel_free_zeros[OF smaller shorter reduced])
+      have p ⋅ v = 0
+        using pivot
+        by (simp add: zeros)
+      then have p = 0 ∨ v = 0
+        by (rule semiring_without_zero_divisors.zero_product)
+      then have v = 0
+        using nonzero
+        by auto
+      then show ?thesis
+        by (simp add: shape zeros)
+    qed
+    then show kernel_free (Suc n) system
+      by (simp only: kernel_free.def; blast)
+  qed
+qed
+
+/// **Soundness.** The values returned for a square system solve it.
+theorem solve_equations_solves:
+    fixes α : {field, eq}
+      and n : ℕ
+      and system : list (list α × α)
+      and values : list α
+  assumes square: square n system
+      and solved: solve_equations n system = Just values
+    shows length values = n ∧ solves system values
+using square solved
+proof (induct n arbitrary: system values)
+  case (Zero equations result)
+  show ?case
+    using Zero.prems
+    by (auto simp: square.def solves.def)
+next
+  case (Suc m equations result)
+  have shape: square (Suc m) equations
+    by (rule Suc.prems(1))
+  obtain equation others where selected: extract_first leads equations = Just (equation, others)
+    using Suc.prems(2)
+    by (cases (extract_first leads equations)) auto
+  obtain p row target where parts: equation = (p # row, target)
+                        and nonzero: p ≠ 0
+                        and narrow: length row = m
+                        and members: ∀other. other ∈ equations ⇔ other = (p # row, target) ∨ other ∈ others
+                        and count: length others = m
+    by (rule selected_pivot[OF selected shape])
+  have wide: ∀other constant_term. (other, constant_term) ∈ others ⇒ length other = Suc m
+    using shape members
+    by (auto simp: square.def)
+  obtain remaining where found: solve_equations m (List.map (clear p row target) others) = Just remaining
+                     and extended: result = (target - row_value row remaining) / p # remaining
+    using Suc.prems(2)
+    by (auto simp: selected parts)
+  have reduced: length remaining = m ∧ solves (List.map (clear p row target) others) remaining
+    by (rule Suc.IH[OF cleared_square[OF narrow count wide] found])
+  have pivot: p ⋅ ((target - row_value row remaining) / p) + row_value row remaining = target
+    by (rule back_substitution[OF nonzero])
+  have rest: solves others result
+    using reduced
+    by (simp only: extended cleared_solves[OF nonzero narrow wide pivot])
+  have first: row_value (p # row) result = target
+    by (simp only: extended row_value_cons pivot)
+  show ?case
+    using reduced rest first members
+    by (auto simp: extended solves.def)
+qed
+
+/// **Success.** Elimination finds values for a square system exactly when the
+/// system is kernel-free. Where every leading coefficient vanishes, the values
+/// $1, 0, \dots, 0$ make every left-hand side vanish.
+theorem solve_equations_succeeds:
+    fixes α : {field, eq}
+      and n : ℕ
+      and system : list (list α × α)
+  assumes square: square n system
+    shows (∃values. solve_equations n system = Just values) ⇔ kernel_free n system
+using square
+proof (induct n arbitrary: system)
+  case (Zero equations)
+  show ?case
+    by (auto simp: kernel_free.def)
+next
+  case (Suc m equations)
+  show ?case
+  proof (cases (extract_first leads equations))
+    case Nothing
+    have row_value row (1 # replicate m 0) = 0 if member: (row, target) ∈ equations for row target
+    proof -
+      obtain rest where row = 0 # rest
+        using no_pivot[OF Nothing Suc.prems member]
+        by auto
+      then show ?thesis
+        by simp
+    qed
+    then have killed: solves (homogeneous equations) (1 # replicate m 0)
+      by (simp only: solves.def homogeneous_member; blast)
+    have measured: length (1 # replicate m (0 : α)) = Suc m
+      by simp
+    have ¬kernel_free (Suc m) equations
+    proof
+      assume free: kernel_free (Suc m) equations
+      have 1 # replicate m 0 = replicate (Suc m) (0 : α)
+        by (rule kernel_free_zeros[OF free measured killed])
+      then show ⊥
+        by simp
+    qed
+    then show ?thesis
+      by (simp add: Nothing)
+  next
+    case (Just selection)
+    obtain equation others where pair: selection = (equation, others)
+      by (cases selection) auto
+    have selected: extract_first leads equations = Just (equation, others)
+      by (simp only: Just pair)
+    obtain p row target where parts: equation = (p # row, target)
+                          and nonzero: p ≠ 0
+                          and narrow: length row = m
+                          and members: ∀other. other ∈ equations ⇔ other = (p # row, target) ∨ other ∈ others
+                          and count: length others = m
+      by (rule selected_pivot[OF selected Suc.prems])
+    have wide: ∀other constant_term. (other, constant_term) ∈ others ⇒ length other = Suc m
+      using Suc.prems members
+      by (auto simp: square.def)
+    let ?reduced = List.map (clear p row target) others
+    have step: (∃values. solve_equations (Suc m) equations = Just values) ⇔
+        (∃values. solve_equations m ?reduced = Just values)
+      by (auto simp: selected parts)
+    have kernel: kernel_free (Suc m) equations ⇔ kernel_free m ?reduced
+      by (rule kernel_free_clear[OF nonzero narrow wide members])
+    show ?thesis
+      by (simp only: step kernel Suc.IH[OF cleared_square[OF narrow count wide]])
+  qed
+qed
+
+/// Matrices over a finite index type.
+section Matrices
+
+context includes Matrix.Notation Cofactor.Notation where
+  /// The equations of $A x = b$, one for each listed index in order.
+  def equations : list ι → matrix ι α → (ι → α) → list (list α × α) where
+    equations order A b = [([A[i, j] | j ← order], b i) | i ← order]
+
+  /// The vector whose coordinates at the listed indices are the listed values,
+  /// and zero at every other index.
+  def assignment : (eq ι, zero α) ⇒ list ι → list α → ι → α where
+    assignment order values i = default 0 (lookup i (zip order values))
+
+  /// Solve $A x = b$ by Gaussian elimination over a list of the indices; the
+  /// result is `Nothing` when some unknown has no pivot.
+  def solve : (eq ι, field α, eq α) ⇒ list ι → matrix ι α → (ι → α) → maybe (ι → α) where
+    solve order A b = Maybe.map (assignment order) (solve_equations (length order) (equations order A b))
+
+  /// Reading an assignment at its own distinct indices returns the values.
+  lemma assignment_values:
+      fixes ι : {eq}
+        and α : {zero}
+        and order : list ι
+        and values : list α
+    assumes unique: distinct order
+        and lengths: length values = length order
+      shows List.map (assignment order values) order = values
+  using unique lengths
+  proof (induct order arbitrary: values)
+    case (Nil listed)
+    show ?case
+      using Nil.prems
+      by simp
+  next
+    case (Cons i rest listed)
+    obtain v remaining where shape: listed = v # remaining
+      using Cons.prems(2)
+      by (cases listed) auto
+    have later: List.map (assignment rest remaining) rest = remaining
+      using Cons.prems
+      by (auto intro: Cons.IH simp: shape)
+    have elsewhere: ∀j. j ∈ rest ⇒ assignment (i # rest) listed j = assignment rest remaining j
+      using Cons.prems(1)
+      by (auto simp: assignment.def shape)
+    have List.map (assignment (i # rest) listed) rest = List.map (assignment rest remaining) rest
+      by (simp add: map_eq_iff_pointwise elsewhere)
+    then show ?case
+      by (simp add: later assignment.def shape)
+  qed
+
+  /// The equations of a matrix form a square system.
+  lemma equations_square:
+    fixes order : list ι
+      and A : matrix ι α
+      and b : ι → α
+    shows square (length order) (equations order A b)
+  by (auto simp: square.def equations.def list.member_map)
+
+  /// A tabulated row at tabulated values is the sum of the products over the
+  /// listed indices.
+  lemma row_value_tabulated:
+    fixes α : {additive_monoid, times}
+      and order : list ι
+      and f x : ι → α
+    shows row_value (List.map f order) (List.map x order) = (Σj ← order. f j ⋅ x j)
+  by (induct order) auto
+
+  /// Over a complete enumeration of the indices, a row of the equations at a
+  /// vector is the corresponding coordinate of the matrix action.
+  lemma equation_value:
+      fixes ι : {finite_index}
+        and α : {semiring}
+        and order : list ι
+        and A : matrix ι α
+        and x : ι → α
+        and i : ι
+    assumes enumerated: index_enumerates order
+      shows row_value [A[i, j] | j ← order] (List.map x order) = (A ⋅ᵥ x) i
+  by (simp only: row_value_tabulated action_entry index_sum_enumeration[OF enumerated])
+
+  /// Over a complete enumeration of the indices, the values of a vector solve
+  /// the equations exactly when the matrix sends it to the right-hand side.
+  lemma equations_solved:
+      fixes ι : {finite_index}
+        and α : {semiring}
+        and order : list ι
+        and A : matrix ι α
+        and b x : ι → α
+    assumes enumerated: index_enumerates order
+      shows solves (equations order A b) (List.map x order) ⇔ A ⋅ᵥ x = b
+  proof -
+    have every: ∀i. i ∈ order
+      using enumerated
+      by (simp add: index_enumerates.def)
+    have solves (equations order A b) (List.map x order) ⇔ (∀i. (A ⋅ᵥ x) i = b i)
+      using every
+      by (auto simp: solves.def equations.def list.member_map equation_value[OF enumerated])
+    also have ... ⇔ A ⋅ᵥ x = b
+      by auto
+    finally show ?thesis
+      by (exact this)
+  qed
+
+  /// The equations of a matrix are kernel-free exactly when it is nonsingular.
+  lemma equations_kernel_free:
+      fixes ι : {finite_index, eq}
+        and α : {field}
+        and order : list ι
+        and A : matrix ι α
+        and b : ι → α
+    assumes enumerated: index_enumerates order
+      shows kernel_free (length order) (equations order A b) ⇔ det(A) ≠ 0
+  proof -
+    have unique: distinct order
+     and every: ∀i. i ∈ order
+      using enumerated
+      by (auto simp: index_enumerates.def)
+    have homogeneous_equations: homogeneous (equations order A b) = equations order A 0
+      by (simp add: homogeneous.def equations.def list.map_compose compose_apply map_eq_iff_pointwise zero_apply)
+    show ?thesis
+    proof
+      assume free: kernel_free (length order) (equations order A b)
+      have v = 0 if killed: A ⋅ᵥ v = 0 for v
+      proof ext
+        fix i : ι
+        have solved: solves (homogeneous (equations order A b)) (List.map v order)
+          by (simp only: homogeneous_equations equations_solved[OF enumerated] killed)
+        have zeros: List.map v order = replicate (length order) 0
+          by (rule kernel_free_zeros[OF free length_map solved])
+        have v i ∈ List.map v order
+          using every
+          by (auto simp: list.member_map)
+        then have v i ∈ replicate (length order) 0
+          by (simp only: zeros)
+        then show v i = (0 : ι → α) i
+          by simp
+      qed
+      then show det(A) ≠ 0
+        by (rule kernel_free_nonsingular; blast)
+    next
+      assume nonsingular: det(A) ≠ 0
+      have values = replicate (length order) 0
+          if measured: length values = length order
+         and solved: solves (homogeneous (equations order A b)) values
+          for values
+      proof -
+        let ?x = assignment order values
+        have read: List.map ?x order = values
+          by (rule assignment_values[OF unique measured])
+        have killed: A ⋅ᵥ ?x = 0
+          using solved
+          by (simp only: homogeneous_equations read flip: equations_solved[OF enumerated])
+        have vanishes: ?x i = 0 for i
+        proof -
+          have det(A) ⋅ ?x i = 0
+            by (rule kernel_determinant[OF killed])
+          then have det(A) = 0 ∨ ?x i = 0
+            by (rule semiring_without_zero_divisors.zero_product)
+          then show ?thesis
+            using nonsingular
+            by auto
+        qed
+        have values = [?x i | i ← order]
+          by (simp only: read)
+        also have ... = [0 | i ← order]
+          by (simp add: map_eq_iff_pointwise vanishes)
+        also have ... = replicate (length order) 0
+          by simp
+        finally show ?thesis
+          by (exact this)
+      qed
+      then show kernel_free (length order) (equations order A b)
+        by (simp only: kernel_free.def; blast)
+    qed
+  qed
+
+  /// **Elimination solves linear systems.** Over a complete enumeration of the
+  /// indices, every vector the solver returns is a solution of $A x = b$.
+  theorem solve_sound:
+      fixes ι : {finite_index, eq}
+        and α : {field, eq}
+        and order : list ι
+        and A : matrix ι α
+        and b x : ι → α
+    assumes enumerated: index_enumerates order
+        and solved: solve order A b = Just x
+      shows A ⋅ᵥ x = b
+  proof -
+    obtain values where found: solve_equations (length order) (equations order A b) = Just values
+                    and vector: x = assignment order values
+      using solved
+      by (auto simp: solve.def)
+    have length values = length order ∧ solves (equations order A b) values
+      by (rule solve_equations_solves[OF equations_square found])
+    then have solves (equations order A b) (List.map x order)
+      using enumerated
+      by (simp add: vector assignment_values index_enumerates.def)
+    then show ?thesis
+      by (simp only: equations_solved[OF enumerated])
+  qed
+
+  /// **Elimination succeeds exactly on nonsingular matrices**, whatever the
+  /// right-hand side.
+  theorem solve_succeeds:
+      fixes ι : {finite_index, eq}
+        and α : {field, eq}
+        and order : list ι
+        and A : matrix ι α
+        and b : ι → α
+    assumes enumerated: index_enumerates order
+      shows (∃x. solve order A b = Just x) ⇔ det(A) ≠ 0
+  proof -
+    have (∃x. solve order A b = Just x) ⇔
+        (∃values. solve_equations (length order) (equations order A b) = Just values)
+      by (auto simp: solve.def)
+    then show ?thesis
+      by (simp only: solve_equations_succeeds[OF equations_square] equations_kernel_free[OF enumerated])
+  qed
+
+  /// For a nonsingular matrix, the solver returns a vector exactly when it is
+  /// the solution of $A x = b$.
+  theorem solve_unique:
+      fixes ι : {finite_index, eq}
+        and α : {field, eq}
+        and order : list ι
+        and A : matrix ι α
+        and b x : ι → α
+    assumes enumerated: index_enumerates order
+        and nonsingular: det(A) ≠ 0
+      shows solve order A b = Just x ⇔ A ⋅ᵥ x = b
+  proof
+    assume solve order A b = Just x
+    then show A ⋅ᵥ x = b
+      by (rule solve_sound[OF enumerated])
+  next
+    assume solution: A ⋅ᵥ x = b
+    obtain y where found: solve order A b = Just y
+      using solve_succeeds[OF enumerated, of A b] nonsingular
+      by auto
+    have A ⋅ᵥ y = b
+      by (rule solve_sound[OF enumerated found])
+    then have y = x
+      using solution
+      by (simp only: cramer_rule[OF nonsingular]; auto)
+    then show solve order A b = Just x
+      by (simp only: found)
+  qed
+end

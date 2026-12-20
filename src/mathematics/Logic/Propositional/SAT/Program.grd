@@ -1,0 +1,281 @@
+/// The certifying SAT solver as a program: from the bytes of a DIMACS file
+/// to its answer and its proof.
+///
+/// The input is read by [`read`][`Logic.Propositional.CNF.DIMACS.read`],
+/// its clauses become a [`problem`][`type@Logic.Propositional.SAT.Problem.problem`]
+/// ([`problem_of`]), and the CDCL engine solves the problem
+/// ([`solve`][`Logic.Propositional.SAT.CDCL.Solver.solve`]), whose answers
+/// pass certification. Given enough fuel, every successfully parsed problem
+/// yields a checked answer ([`solve_bytes_limit`]).
+/// A satisfying assignment is a model of the parsed clauses
+/// ([`solve_bytes_sat`]),
+/// and a refutation means that those clauses are unsatisfiable
+/// ([`solve_bytes_unsat`]).
+///
+/// [`run`] writes the answer in the output format of the SAT competitions,
+/// and a refutation as LRAT text. With enough fuel it always produces
+/// the model or the proof bytes ([`run_limit`]). An input that is not a
+/// DIMACS problem is answered `s UNKNOWN` after a comment line that says
+/// why: the line and column at which reading stopped, or the number of
+/// clauses read when it is not the number the header declares
+/// ([`error_text`]).
+theory Logic.Propositional.SAT.Program where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.Bytes.Scan
+open import Data.Bytes.Write
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Data.Sum.Basic as Sum
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+import Logic.Propositional.CNF.DIMACS as DIMACS
+open import Logic.Propositional.CNF.Proof.LRAT
+import Logic.Propositional.CNF.Proof.RAT as RAT
+open import Logic.Propositional.CNF.Proof.Text
+open import Logic.Propositional.CNF.Semantics
+import Logic.Propositional.CNF.Verification as Verification
+import Logic.Propositional.SAT.CDCL.Completeness as Complete
+open import Logic.Propositional.SAT.CDCL.Proof.Default
+open import Logic.Propositional.SAT.CDCL.Search.Termination
+import Logic.Propositional.SAT.CDCL.Solver as CDCL
+open import Logic.Propositional.SAT.Certify
+open import Logic.Propositional.SAT.Output
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+/// Solving the problem of a DIMACS file.
+section Solving
+
+/// The problem of a DIMACS reading: its declared variables and its clauses.
+def problem_of : DIMACS.dimacs → problem where
+  problem_of d = mk_problem (DIMACS.variables d) (DIMACS.to_cnf d)
+
+/// Solve the problem of a DIMACS reading with the given fuel.
+def solve_dimacs : ℕ → DIMACS.dimacs → answer (list bool) unit where
+  solve_dimacs fuel d = CDCL.solve fuel (problem_of d)
+
+/// Read the bytes of a DIMACS file and solve its problem with the given
+/// fuel, or give the reason that they are not a DIMACS problem.
+def solve_bytes : ℕ → Bytes.bytes → DIMACS.dimacs_error + answer (list bool) unit where
+  solve_bytes fuel input = Sum.map identity (solve_dimacs fuel) (DIMACS.read input)
+
+/// A satisfying answer to the bytes of a DIMACS file is a model of the
+/// clauses read from them.
+theorem solve_bytes_sat:
+  assumes solve_bytes fuel input = Inr (Sat assignment)
+  obtains d where DIMACS.read input = Inr d
+      and Verification.valuation assignment ⊨ DIMACS.to_cnf d
+proof (cases DIMACS.read input)
+  case (Inl e)
+  show thesis
+    using assms Inl
+    by (simp add: solve_bytes.def)
+next
+  case (Inr d)
+  have CDCL.solve fuel (problem_of d) = Sat assignment
+    using assms Inr
+    by (simp add: solve_bytes.def solve_dimacs.def)
+  then have Verification.valuation assignment ⊨ clause_list (problem_of d)
+    by (rule CDCL.solve_sat)
+  then show thesis
+    using Inr that
+    by (simp add: problem_of.def)
+qed
+
+/// A refutation of the bytes of a DIMACS file means that the clauses read
+/// from them are unsatisfiable.
+theorem solve_bytes_unsat:
+  assumes solve_bytes fuel input = Inr (Unsat steps)
+  obtains d where DIMACS.read input = Inr d
+      and unsatisfiable (DIMACS.to_cnf d)
+proof (cases DIMACS.read input)
+  case (Inl e)
+  show thesis
+    using assms Inl
+    by (simp add: solve_bytes.def)
+next
+  case (Inr d)
+  have CDCL.solve fuel (problem_of d) = Unsat steps
+    using assms Inr
+    by (simp add: solve_bytes.def solve_dimacs.def)
+  then have unsatisfiable (clause_list (problem_of d))
+    by (rule CDCL.solve_unsat)
+  then show thesis
+    using Inr that
+    by (simp add: problem_of.def)
+qed
+
+/// Parsing a DIMACS file enforces the variable bound required by CDCL.
+lemma problem_of_well_formed:
+  assumes parsed: DIMACS.read input = Inr d
+    shows well_formed (problem_of d)
+using DIMACS.read_bounded[OF parsed]
+by (simp add: well_formed.def problem_of.def)
+
+/// At or above the search bound for the declared number of variables,
+/// the bytes of a successfully parsed file yield a model or an LRAT
+/// refutation. No separate assumption on the literal indices is needed.
+theorem solve_bytes_limit:
+  assumes parsed: DIMACS.read input = Inr d
+      and enough: search_limit (DIMACS.variables d) ≤ fuel
+    shows (∃assignment. solve_bytes fuel input = Inr (Sat assignment)) ∨
+      ∃steps. solve_bytes fuel input = Inr (Unsat steps)
+proof -
+  have bound: search_limit (variable_count (problem_of d)) ≤ fuel
+    using enough
+    by (simp add: problem_of.def)
+  have decisive: solve_dimacs fuel d ≠ Unknown
+    using Complete.solve_limit[OF problem_of_well_formed[OF parsed] bound]
+    by (simp only: solve_dimacs.def)
+  show ?thesis
+    using parsed decisive
+    by (cases (solve_dimacs fuel d); auto simp: solve_bytes.def)
+qed
+
+/// Read a DIMACS problem and an LRAT refutation independently.
+/// Reject either file if its reader reports an error. The checker
+/// starts from the clauses in the input, with no extra lemmas.
+def check_refutation : Bytes.bytes → Bytes.bytes → bool where
+  check_refutation input certificate =
+    (case DIMACS.read input of
+       Inl _ ⇒ False
+     | Inr d ⇒
+         case (read certificate : proof_error + list (RAT.step unit)) of
+           Inl _ ⇒ False
+         | Inr steps ⇒ RAT.refutes (DIMACS.variables d) (DIMACS.to_cnf d) steps)
+
+/// An accepted proof file refutes the clauses read from the input.
+/// This result makes no assumption about the program that wrote it.
+theorem check_refutation_sound:
+  assumes accepted: check_refutation input certificate = True
+  obtains d where DIMACS.read input = Inr d
+      and unsatisfiable (DIMACS.to_cnf d)
+proof (cases DIMACS.read input)
+  case (Inl e)
+  show thesis
+    using accepted Inl by (simp add: check_refutation.def)
+next
+  case (Inr d)
+  note parsed = Inr
+  show thesis
+  proof (cases (read certificate : proof_error + list (RAT.step unit)))
+    case (Inl e)
+    show thesis
+      using accepted parsed Inl by (simp add: check_refutation.def)
+  next
+    case (Inr steps)
+    have checked: RAT.refutes (DIMACS.variables d) (DIMACS.to_cnf d) steps = True
+      using accepted parsed Inr by (simp add: check_refutation.def)
+    show thesis
+      by (rule that[OF parsed RAT.refutes_sound[OF checked]])
+  qed
+qed
+
+/// Writing the answer.
+section Output
+
+/// The byte codes of a string.
+def codes : string → list ℕ where
+  codes text = Bytes.to_list (Bytes.of_string text)
+
+/// The codes of the answer `s UNKNOWN`.
+def unknown : list ℕ where
+  unknown = Bytes.to_list (answer_text (Unknown : answer (list bool) unit))
+
+/// The comment line saying that reading stopped, for the reason `what`, at
+/// the line and column of the byte at offset `o` of the input, then
+/// `s UNKNOWN`.
+def located : Bytes.bytes → string → ℕ → Bytes.bytes where
+  located input what o =
+    let (line, column) = position input o in
+    Bytes.of_list
+      (codes "c " ++ codes what ++ codes " at line " ++ decimal_onto line [] ++
+       codes ", column " ++ decimal_onto column [newline] ++ unknown)
+
+/// The answer to an input that is not a DIMACS problem: a comment line that
+/// says why, then `s UNKNOWN`.
+fun error_text : Bytes.bytes → DIMACS.dimacs_error → Bytes.bytes where
+  error_text input (DIMACS.MissingHeader o) = located input "no header" o |
+  error_text input (DIMACS.BadHeader o) = located input "malformed header" o |
+  error_text input (DIMACS.UnexpectedByte o) = located input "unexpected byte" o |
+  error_text input (DIMACS.VariableOutOfRange o) = located input "undeclared variable" o |
+  error_text input (DIMACS.UnterminatedClause o) = located input "unterminated clause" o |
+  error_text _ (DIMACS.ClauseCount n) =
+    Bytes.of_list
+      (codes "c " ++ decimal_onto n [] ++
+       codes " clauses read, not the number that the header declares\n" ++ unknown)
+
+/// Answer the bytes of a DIMACS file with the given fuel: the status line,
+/// with the model of a satisfying answer, and the LRAT text of a
+/// refutation.
+def run : ℕ → Bytes.bytes → Bytes.bytes × maybe Bytes.bytes where
+  run fuel input =
+    (case DIMACS.read input of
+       Inl e ⇒ (error_text input e, Nothing)
+     | Inr d ⇒
+         let a = solve_dimacs fuel d in
+         (answer_text a, proof_text (problem_of d) a))
+
+/// For a successfully parsed file, sufficient fuel gives either the
+/// output for a satisfying assignment or the bytes of a checked LRAT
+/// refutation. The guarantee concerns the steps passed to the writer.
+/// Reading the bytes back is a separate question.
+theorem run_limit:
+  assumes parsed: DIMACS.read input = Inr d
+      and enough: search_limit (DIMACS.variables d) ≤ fuel
+    shows (∃assignment. Verification.valuation assignment ⊨ DIMACS.to_cnf d ∧
+        run fuel input = (answer_text (Sat assignment : answer (list bool) unit), Nothing)) ∨
+      unsatisfiable (DIMACS.to_cnf d) ∧ ∃steps : list (step unit).
+        refutes (DIMACS.variables d) (DIMACS.to_cnf d) steps = True ∧
+        ∃bytes. write (length (DIMACS.to_cnf d)) steps = Just bytes ∧
+          run fuel input = (Bytes.of_string "s UNSATISFIABLE\n", Just bytes)
+proof -
+  let ?p = problem_of d
+  have formed: well_formed ?p
+    by (rule problem_of_well_formed[OF parsed])
+  have bound: search_limit (variable_count ?p) ≤ fuel
+    using enough
+    by (simp add: problem_of.def)
+  show ?thesis
+  proof (cases (CDCL.solve fuel ?p))
+    case (Sat assignment)
+    have model: Verification.valuation assignment ⊨ DIMACS.to_cnf d
+      using CDCL.solve_sat[OF Sat]
+      by (simp add: problem_of.def)
+    show ?thesis
+      by (left; witness assignment; simp add: model run.def parsed let_in.def solve_dimacs.def Sat)
+  next
+    case (Unsat steps)
+    have proposed: CDCL.search fuel ?p = Unsat steps
+      using Unsat
+      by (simp only: Complete.solve_search[OF formed])
+    have accepted: certify ?p (CDCL.search fuel ?p) = Unsat steps
+      using Unsat
+      by (simp only: CDCL.solve.def)
+    have checked: refutes (DIMACS.variables d) (DIMACS.to_cnf d) steps = True
+      using certify_refutes[OF accepted]
+      by (simp add: problem_of.def)
+    have impossible: unsatisfiable (DIMACS.to_cnf d)
+      by (rule refutes_sound[OF checked])
+    obtain bytes where written: write (length (DIMACS.to_cnf d)) steps = Just bytes
+      using write_propositional[OF default_refutation_plain[OF formed proposed]]
+      by iprover
+    have inputs: clause_list ?p = DIMACS.to_cnf d
+      by (simp add: problem_of.def)
+    have output: run fuel input = (Bytes.of_string "s UNSATISFIABLE\n", Just bytes)
+      by (simp add: run.def parsed let_in.def solve_dimacs.def Unsat inputs written)
+    show ?thesis
+      using impossible checked written output
+      by iprover
+  next
+    case Unknown
+    show ?thesis
+      using Unknown Complete.solve_limit[OF formed bound]
+      by simp
+  qed
+qed

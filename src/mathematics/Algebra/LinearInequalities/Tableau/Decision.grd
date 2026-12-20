@@ -1,0 +1,1484 @@
+/// A certified decision procedure for conjunctions of linear constraints
+/// over an ordered field.
+///
+/// Each constraint $p_k(x) \le b_k$, or $p_k(x) < b_k$, on the variables
+/// $x_0, \dots, x_{n-1}$ receives a slack variable $x_{n+k}$, defined by the
+/// row $x_{n+k} = p_k$ and bounded above by $b_k$, or by $b_k - \delta$ when
+/// strict, so that every constraint becomes a bound on a perturbed number
+/// ([`initial`]). The [simplex search][`Algebra.LinearInequalities.Tableau.Check.simplex`]
+/// then ends in a feasible tableau or a conflict.
+///
+/// Neither answer is trusted. A feasible perturbed assignment is realised by
+/// a positive field element small enough for every constraint
+/// ([`Algebra.LinearInequalities.Infinitesimal.common_realisation_bound`]),
+/// and the realised solution is returned only once it passes
+/// [`Algebra.LinearInequalities.Sparse.Certificate.holds_test`] for every
+/// constraint. A [conflict][`Algebra.LinearInequalities.Tableau.Check.conflict_form`]
+/// weights the constraints of its slack variables, and the weighted
+/// constraints are returned only once
+/// [`Algebra.LinearInequalities.Sparse.Certificate.check`] accepts them as a
+/// certificate of infeasibility. So [`decide_satisfiable`] and
+/// [`decide_unsatisfiable`] hold whatever the search does, constructively,
+/// over every linearly ordered field with decidable comparisons.
+theory Algebra.LinearInequalities.Tableau.Decision where
+
+open import Algebra.BigOperators.List
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Infinitesimal
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate
+open import Algebra.LinearInequalities.Tableau.Basic
+open import Algebra.LinearInequalities.Tableau.Check
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Pointwise.Basic
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Index
+open import Data.List.Sort.Basic
+open import Data.List.Sort.Strict
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Function.Basic
+open import Order.Linear
+
+/// Constraints as bounds on slack variables.
+section Encoding
+
+/// The bound on the perturbed value of a constraint's form: the bound
+/// itself, less the infinitesimal when the constraint is strict.
+def perturbed_bound : field α ⇒ constraint ℕ α → delta α where
+  perturbed_bound c = Delta (bound c) (if strict c then -1 else 0)
+
+/// Every original strict or nonstrict constraint gives its perturbed bound
+/// when the assignment has zero infinitesimal coefficients.
+lemma holds_lifted_bound:
+    fixes α : {field, decidable_order}
+      and x : ℕ → α
+  assumes holds c x
+    shows Delta (evaluate (form c) x) 0 ≤ perturbed_bound c
+using assms
+by (cases strict c; cases (bound c ≤? evaluate (form c) x))
+  (auto simp: holds.def perturbed_bound.def delta_le_iff less.def intro: le_antisym)
+
+/// The standard part of the actual weighted perturbed bounds is the bound
+/// of the checker combination; strictness affects only the infinitesimal part.
+lemma weighted_perturbed_bound_standard:
+  fixes α : {linear_ordered_field, decidable_order}
+    and l : list (α × constraint ℕ α)
+  shows standard (Σ(w, c) ← l. scale_delta w (perturbed_bound c)) =
+    bound (combine l)
+by (induct l rule: combine.induct) (auto simp: perturbed_bound.def add_weighted.def)
+
+/// If a nonnegative combination is not strict, every strict input has
+/// weight zero, so its actual weighted infinitesimal contribution vanishes.
+lemma weighted_perturbed_bound_non_strict:
+    fixes α : {linear_ordered_field, decidable_order}
+      and l : list (α × constraint ℕ α)
+  assumes weights: ∀w c. (w, c) ∈ l ⇒ 0 ≤ w
+      and non_strict: strict (combine l) = False
+    shows infinitesimal (Σ(w, c) ← l. scale_delta w (perturbed_bound c)) = 0
+using assms
+proof (induct l rule: combine.induct)
+  case eq1
+  show ?case
+    by simp
+next
+  case (eq2 w c others)
+  have weight: 0 ≤ w
+      and remaining: ∀u d. (u, d) ∈ others ⇒ 0 ≤ u
+    using eq2.prems
+    by auto
+  have tail_non_strict: strict (combine others) = False
+      and head_non_strict: (strict c && 0 <? w) = False
+    using eq2.prems
+    by (auto simp: add_weighted.def)
+  have zero_weight: w = 0 if strict c = True
+    using weight head_non_strict that
+    by (auto simp: not_less_iff intro: le_antisym)
+  have head_zero: infinitesimal (scale_delta w (perturbed_bound c)) = 0
+    using zero_weight
+    by (cases strict c) (auto simp: perturbed_bound.def)
+  have tail_zero: infinitesimal
+      (Σ(u, d) ← others. scale_delta u (perturbed_bound d)) = 0
+    using remaining tail_non_strict
+    by (rule eq2.IH)
+  show ?case
+    using head_zero tail_zero
+    by simp
+qed
+
+/// A negative sum of the actual perturbed input bounds yields exactly the
+/// checker's strict/nonstrict bound obstruction. Infinitesimal magnitudes
+/// may add; no equality with the single perturbation of the combined bound
+/// is asserted.
+lemma weighted_perturbed_bound_negative:
+    fixes α : {linear_ordered_field, decidable_order}
+      and l : list (α × constraint ℕ α)
+  assumes weights: ∀w c. (w, c) ∈ l ⇒ 0 ≤ w
+      and negative: (Σ(w, c) ← l. scale_delta w (perturbed_bound c)) < 0
+    shows bound (combine l) < 0 ∨ (strict (combine l) = True ∧ bound (combine l) ≤ 0)
+proof -
+  let ?total = Σ(w, c) ← l. scale_delta w (perturbed_bound c)
+  have standard: standard ?total = bound (combine l)
+    by (rule weighted_perturbed_bound_standard)
+  have compared: standard ?total < 0 ∨ (standard ?total = 0 ∧ infinitesimal ?total < 0)
+    using negative
+    by (cases ?total) (auto simp: zero_delta.unfoldings delta_less_iff)
+  have non_strict: infinitesimal ?total = 0 if strict (combine l) = False
+    using weights that
+    by (rule weighted_perturbed_bound_non_strict)
+  show ?thesis
+    using standard compared non_strict
+    by (cases strict (combine l)) (auto simp: less.def)
+qed
+
+/// The rows defining the slack variables of constraints, numbered from `s`,
+/// with each form sorted and its repeated coefficients merged. Collecting
+/// first makes pivot selection inspect the total coefficient of a variable.
+fun slack_rows : plus α ⇒ ℕ → list (constraint ℕ α) → list (row α) where
+  slack_rows s [] = [] |
+  slack_rows s (c # C) = Row s (collect (form c)) # slack_rows (Suc s) C
+
+/// The tableau of constraints on the variables below `n`: the slack
+/// variable `n + k` is defined by the form of the `k`th constraint and
+/// bounded above by its perturbed bound, and every variable starts at zero.
+def initial : field α ⇒ ℕ → list (constraint ℕ α) → tableau α where
+  initial n C =
+    Tableau (Array (slack_rows n C))
+      (Array.make (n + List.length C) Nothing)
+      (Array (replicate n Nothing ++ List.map (Just ∘ perturbed_bound) C))
+      (Array.make (n + List.length C) 0)
+
+/// The initial tableau assigns zero to every variable, including indices
+/// beyond its finite value array, where the assignment uses its zero default.
+lemma assignment_initial [simp]:
+  fixes α : {field}
+    and C : list (constraint ℕ α)
+  shows assignment (initial n C) i = 0
+proof (cases i < n + List.length C)
+  case True
+  then show ?thesis
+    by (simp add: initial.def assignment.def)
+next
+  case False
+  have get (Array.make (n + List.length C) (0 : delta α)) i = Nothing
+    using False
+    by (simp add: get_none_iff not_less_iff)
+  then show ?thesis
+    by (simp add: initial.def assignment.def)
+qed
+
+/// Initial slack rows agree with the actual all-zero assignment. This is
+/// an invariant of raw initialization, without relying on a certificate test.
+lemma initial_rows_hold:
+  fixes α : {field}
+    and C : list (constraint ℕ α)
+  shows rows_hold (initial n C)
+proof -
+  have assignment (initial n C) = 0
+    by (ext; simp)
+  then show ?thesis
+    by (simp add: rows_hold.def)
+qed
+
+/// The basic variables of the initial rows occupy exactly the slack
+/// interval, in its increasing order.
+lemma basic_slack_rows:
+  fixes α : {plus}
+  shows List.map basic (slack_rows n C) = [n ..< n + List.length C]
+proof (induct C arbitrary: n)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons c rest start)
+  have nonempty: start < start + Suc (List.length rest)
+    by omega
+  show ?case
+    using Cons.IH[of (Suc start)] interval_list_cons[OF nonempty]
+    by simp
+qed
+
+/// Both bound arrays and the value array have capacity n+|C| for the
+/// original and slack variables. No form well-formedness premise is needed.
+lemma initial_capacity:
+  fixes α : {field}
+  shows Array.length (lower (initial n C)) = n + List.length C ∧
+    Array.length (upper (initial n C)) = n + List.length C ∧
+    Array.length (values (initial n C)) = n + List.length C
+by (simp add: initial.def)
+
+/// Initialization installs no lower bound, including outside its arrays.
+lemma lower_bound_initial:
+  fixes α : {field}
+  shows lower_bound (initial n C) i = Nothing
+proof (cases i < n + List.length C)
+  case True
+  then show ?thesis
+    by (simp add: initial.def lower_bound.def)
+next
+  case False
+  have get (lower (initial n C)) i = Nothing
+    using False
+    by (simp add: initial.def get_none_iff not_less_iff)
+  then show ?thesis
+    by (simp add: lower_bound.def)
+qed
+
+/// Initial optional bounds are compatible at every index. Every constraint
+/// is represented as an upper bound on its own slack variable.
+lemma initial_compatible_bounds:
+  fixes α : {field, decidable_order}
+  shows ∀i l u. lower_bound (initial n C) i = Just l ⇒
+    upper_bound (initial n C) i = Just u ⇒ l ≤ u
+by (simp add: lower_bound_initial)
+
+/// Initial nonbasic variables have neither bound; all constrained slack
+/// variables belong to the basis. Both missing-slot cases are explicit.
+lemma initial_within_bounds:
+  fixes α : {field, decidable_order}
+  shows within_bounds (initial n C)
+    (List.map basic (to_list (rows (initial n C))))
+proof -
+  let ?N = n + List.length C
+  have size: Array.length (upper (initial n C)) = ?N
+    by (simp add: initial.def)
+  have lower: join (get (lower (initial n C)) i) = Nothing for i
+    using lower_bound_initial[of n C i]
+    by (simp only: lower_bound.def)
+  have bounded: between (join (get (lower (initial n C)) i))
+      (assignment (initial n C) i) (join (get (upper (initial n C)) i))
+    if outside: i ∉ List.map basic (to_list (rows (initial n C))) for i
+  proof -
+    have absent: ¬(n ≤ i ∧ i < ?N)
+      using outside
+      by (simp add: initial.def basic_slack_rows member_interval_list)
+    have upper: join (get (upper (initial n C)) i) = Nothing
+    proof (cases i < n)
+      case True
+      then show ?thesis
+        by (simp add: initial.def nth_append_left nth_replicate)
+    next
+      case False
+      have ?N ≤ i
+        using absent False
+        by omega
+      then have get (upper (initial n C)) i = Nothing
+        by (simp only: get_none_iff size)
+      then show ?thesis
+        by simp
+    qed
+    show ?thesis
+      by (simp add: lower upper between.def)
+  qed
+  show ?thesis
+    using bounded
+    by (auto simp: within_bounds.def)
+qed
+
+/// Every initial slack row has strictly ordered variable keys, because
+/// initialization collects each original form before pivot selection.
+lemma slack_rows_sorted:
+  fixes α : {plus}
+  shows ∀r. r ∈ slack_rows n C ⇒ sorted (<) (List.map fst (definition r))
+by (induct C arbitrary: n) (auto intro: sorted_collect)
+
+/// The actual initialized tableau has strictly ordered row keys, without
+/// any sortedness or duplicate restriction on the input constraints.
+lemma initial_sorted:
+  fixes α : {field}
+  shows ∀r. r ∈ to_list (rows (initial n C)) ⇒
+    sorted (<) (List.map fst (definition r))
+by (simp add: initial.def; rule slack_rows_sorted)
+
+/// The initialized tableau has no repeated variable key within any row.
+/// This is the coefficient invariant required for safe entering selection.
+lemma initial_distinct_keys:
+  fixes α : {field}
+  shows ∀r. r ∈ to_list (rows (initial n C)) ⇒
+    distinct (List.map fst (definition r))
+by (auto intro: initial_sorted sorted_distinct)
+
+/// A feasible tableau returned from initialization retains distinct keys
+/// in every actual row, without relying on its model checker.
+proposition feasible_distinct_keys:
+    fixes α : {field, decidable_order}
+  assumes result: simplex fuel (initial n C) = Feasible t
+    shows ∀r. r ∈ to_list (rows t) ⇒ distinct (List.map fst (definition r))
+proof -
+  have ordered: ∀r. r ∈ to_list (rows t) ⇒
+      sorted (<) (List.map fst (definition r))
+    using initial_sorted result
+    by (rule simplex_feasible_sorted)
+  show ?thesis
+    using ordered
+    by (auto intro: sorted_distinct)
+qed
+
+/// Every initialized row retains the collected form of an actual input
+/// constraint; no new right-hand-side variable is invented.
+lemma slack_rows_origin:
+    fixes α : {plus}
+  assumes row: r ∈ slack_rows n C
+    shows ∃c. c ∈ C ∧ definition r = collect (form c)
+using row
+by (induct C arbitrary: n) auto
+
+/// Initial basic variables are distinct, regardless of the input forms.
+lemma initial_distinct_basics:
+  fixes α : {field}
+  shows distinct (List.map basic (to_list (rows (initial n C))))
+by (simp add: initial.def basic_slack_rows)
+
+/// Every initial basic variable has an allocated assignment slot.
+lemma initial_basics_below:
+  fixes α : {field}
+  shows ∀r. r ∈ to_list (rows (initial n C)) ⇒
+    basic r < Array.length (values (initial n C))
+proof -
+  have bounds: basic r < n + List.length C if r ∈ slack_rows n C for r
+  proof -
+    have basic r ∈ List.map basic (slack_rows n C)
+      using that
+      by (simp only: list.member_map; witness r; auto)
+    then show ?thesis
+      by (simp add: basic_slack_rows member_interval_list)
+  qed
+  show ?thesis
+    using bounds
+    by (simp add: initial.def)
+qed
+
+/// A slack row's variable comes from an input form, so an input index
+/// bound is inherited without any sortedness assumption on the input.
+lemma slack_rows_terms_below:
+    fixes α : {plus}
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < m
+    shows ∀r i a. r ∈ slack_rows n C ⇒ (i, a) ∈ definition r ⇒ i < m
+proof -
+  have bounded: i < m if row: r ∈ slack_rows n C
+      and term: (i, a) ∈ definition r for r i a
+  proof -
+    obtain c where member: c ∈ C and original: definition r = collect (form c)
+      using row
+      by (auto dest: slack_rows_origin)
+    have collected: ∃b. (i, b) ∈ collect (form c)
+      using term original
+      by auto
+    then have source: ∃b. (i, b) ∈ form c
+      by (simp only: member_collect)
+    show ?thesis
+      by (iprover only: inputs member source)
+  qed
+  show ?thesis
+    by (iprover only: bounded)
+qed
+
+/// Every original variable stays within the initialized value array when
+/// the declared dimension bounds the variable indices of the input forms.
+lemma initial_terms_below:
+    fixes α : {field}
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+    shows ∀r i a. r ∈ to_list (rows (initial n C)) ⇒
+      (i, a) ∈ definition r ⇒ i < Array.length (values (initial n C))
+proof -
+  have terms: ∀r i a. r ∈ slack_rows n C ⇒ (i, a) ∈ definition r ⇒ i < n
+    using inputs
+    by (rule slack_rows_terms_below)
+  have capacity: n ≤ Array.length (values (initial n C))
+    by (simp add: initial.def; omega)
+  have bounded: i < Array.length (values (initial n C))
+    if row: r ∈ to_list (rows (initial n C)) and term: (i, a) ∈ definition r for r i a
+  proof -
+    have source: i < n
+      using terms row term
+      by (auto simp: initial.def)
+    show ?thesis
+      using source capacity
+      by omega
+  qed
+  show ?thesis
+    by (iprover only: bounded)
+qed
+
+/// Original variables lie below n while all slack basic variables lie at
+/// or above n, so no initial right-hand side mentions any basic variable.
+lemma initial_independent:
+    fixes α : {field}
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+    shows ∀r s i a. r ∈ to_list (rows (initial n C)) ⇒
+      s ∈ to_list (rows (initial n C)) ⇒
+      (i, a) ∈ definition r ⇒ basic s ≠ i
+proof -
+  have terms: ∀r i a. r ∈ slack_rows n C ⇒ (i, a) ∈ definition r ⇒ i < n
+    using inputs
+    by (rule slack_rows_terms_below)
+  have independent: basic s ≠ i
+    if row: r ∈ to_list (rows (initial n C))
+      and basic: s ∈ to_list (rows (initial n C))
+      and term: (i, a) ∈ definition r for r s i a
+  proof -
+    have original: i < n
+      using terms row term
+      by (auto simp: initial.def)
+    have present: basic s ∈ List.map basic (slack_rows n C)
+      using basic
+      by (simp only: initial.def; simp only: list.member_map; witness s; simp)
+    then have slack: n ≤ basic s
+      by (simp add: basic_slack_rows member_interval_list)
+    show ?thesis
+      using original slack
+      by omega
+  qed
+  show ?thesis
+    by (iprover only: independent)
+qed
+
+/// Initialization has a valid allocated basis whenever the declared
+/// dimension bounds every variable occurring in the input constraints.
+theorem initial_valid_basis:
+    fixes α : {field}
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+    shows valid_basis (initial n C)
+proof -
+  have terms: ∀r i a. r ∈ to_list (rows (initial n C)) ⇒
+      (i, a) ∈ definition r ⇒ i < Array.length (values (initial n C))
+    using inputs
+    by (rule initial_terms_below)
+  have independent: ∀r s i a. r ∈ to_list (rows (initial n C)) ⇒
+      s ∈ to_list (rows (initial n C)) ⇒ (i, a) ∈ definition r ⇒ basic s ≠ i
+    using inputs
+    by (rule initial_independent)
+  show ?thesis
+    using initial_distinct_basics initial_basics_below terms independent initial_sorted
+    by (simp only: valid_basis.def; iprover)
+qed
+
+/// Looking up an initialized row is exactly looking up its input constraint
+/// and attaching the corresponding slack index; absent offsets stay absent.
+lemma nth_slack_rows:
+  fixes α : {plus}
+  shows nth (slack_rows n C) k =
+    (case nth C k of Nothing ⇒ Nothing | Just c ⇒ Just (Row (n + k) (collect (form c))))
+proof (induct C arbitrary: n k)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons first rest start offset)
+  then show ?case
+    by (cases offset) auto
+qed
+
+/// The initial row system is exactly the indexed equations assigning each
+/// slack variable the value of its original, uncollected input form.
+lemma slack_rows_equations:
+  fixes α : {semiring}
+    and x : ℕ → delta α
+  shows (∀r. r ∈ slack_rows n C ⇒ x (basic r) = evaluate_parts (definition r) x) ⇔
+    (∀k c. nth C k = Just c ⇒ x (n + k) = evaluate_parts (form c) x)
+proof
+  assume rows: ∀r. r ∈ slack_rows n C ⇒ x (basic r) = evaluate_parts (definition r) x
+  have each: x (n + k) = evaluate_parts (form c) x if entry: nth C k = Just c for k c
+  proof -
+    have selected: nth (slack_rows n C) k = Just (Row (n + k) (collect (form c)))
+      using entry
+      by (simp add: nth_slack_rows)
+    have member: Row (n + k) (collect (form c)) ∈ slack_rows n C
+      using selected
+      by (auto dest: nth_member_bound)
+    show ?thesis
+      using rows[of (Row (n + k) (collect (form c)))] member
+      by simp
+  qed
+  show ∀k c. nth C k = Just c ⇒ x (n + k) = evaluate_parts (form c) x
+    by (iprover only: each)
+next
+  assume indexed: ∀k c. nth C k = Just c ⇒ x (n + k) = evaluate_parts (form c) x
+  have each: x (basic r) = evaluate_parts (definition r) x if member: r ∈ slack_rows n C for r
+  proof -
+    obtain k where selected: nth (slack_rows n C) k = Just r
+      using member
+      by (auto dest: member_nth)
+    have lookup: nth (slack_rows n C) k =
+        (case nth C k of Nothing ⇒ Nothing | Just c ⇒ Just (Row (n + k) (collect (form c))))
+      by (rule nth_slack_rows)
+    obtain c where entry: nth C k = Just c and row: r = Row (n + k) (collect (form c))
+      using selected lookup
+      by (cases nth C k) auto
+    show ?thesis
+      using indexed[of k c] entry row
+      by simp
+  qed
+  show ∀r. r ∈ slack_rows n C ⇒ x (basic r) = evaluate_parts (definition r) x
+    by (iprover only: each)
+qed
+
+/// An arbitrary offset in the initial slack block has exactly the optional
+/// bound obtained from that input position, including absent positions.
+lemma upper_bound_initial_offset:
+  fixes α : {field}
+    and C : list (constraint ℕ α)
+  shows upper_bound (initial n C) (n + k) =
+    (case nth C k of Nothing ⇒ Nothing | Just c ⇒ Just (perturbed_bound c))
+proof -
+  have suffix: nth (replicate n Nothing ++ List.map (Just ∘ perturbed_bound) C) (n + k) =
+      nth (List.map (Just ∘ perturbed_bound) C) k
+    using nth_append_right[of (replicate n Nothing) (List.map (Just ∘ perturbed_bound) C) k]
+    by simp
+  show ?thesis
+    by (cases nth C k) (simp add: upper_bound.def initial.def suffix nth_map)
+qed
+
+/// Original coordinates and absent slack entries have no initialized upper
+/// bound, exactly the coordinates omitted by the slack-weight projection.
+lemma upper_bound_initial_absent:
+    fixes α : {field}
+      and C : list (constraint ℕ α)
+  assumes absent: i < n ∨ nth C (i - n) = Nothing
+    shows upper_bound (initial n C) i = Nothing
+proof (cases i < n)
+  case True
+  show ?thesis
+    using True
+    by (simp add: upper_bound.def initial.def nth_append_left nth_replicate)
+next
+  case False
+  have outside: n ≤ i
+    using False
+    by omega
+  have offset: n + (i - n) = i
+    using outside
+    by omega
+  have entry: nth C (i - n) = Nothing
+    using absent False
+    by auto
+  show ?thesis
+    using upper_bound_initial_offset[where C = C and n = n and k = (i - n)] offset entry
+    by simp
+qed
+
+/// Defaulting an initialized optional upper bound to zero gives the exact
+/// slack-bound assignment, with zero at original and absent coordinates.
+lemma upper_bound_initial_value:
+  fixes α : {field}
+    and C : list (constraint ℕ α)
+  shows default 0 (upper_bound (initial n C) i) =
+    (if i <? n then 0 else case nth C (i - n) of Nothing ⇒ 0 | Just c ⇒ perturbed_bound c)
+proof (cases i < n)
+  case True
+  have absent: upper_bound (initial n C) i = Nothing
+    using True
+    by (auto intro: upper_bound_initial_absent)
+  have test: (i <? n) = True
+    using True
+    by (simp only: compare_less_true)
+  show ?thesis
+    by (simp add: absent test)
+next
+  case False
+  have outside: n ≤ i
+    using False
+    by omega
+  have test: (i <? n) = False
+    using outside
+    by (simp only: compare_less_false)
+  have offset: n + (i - n) = i
+    using outside
+    by omega
+  have upper: upper_bound (initial n C) i =
+      (case nth C (i - n) of Nothing ⇒ Nothing | Just c ⇒ Just (perturbed_bound c))
+    using upper_bound_initial_offset[where C = C and n = n and k = (i - n)] offset
+    by simp
+  show ?thesis
+    by (cases nth C (i - n)) (simp add: upper test)
+qed
+
+/// The actual initialized upper-bound lookup at a slack position is the
+/// perturbed bound of exactly that indexed input constraint.
+lemma upper_bound_initial_slack:
+    fixes α : {field}
+  assumes entry: nth C k = Just c
+    shows upper_bound (initial n C) (n + k) = Just (perturbed_bound c)
+using entry
+by (simp add: upper_bound_initial_offset)
+
+/// Every field assignment to the original variables extends to the
+/// initialized row system with zero infinitesimal parts, preserving
+/// the value of each slack variable's input form.
+theorem initial_rows_model:
+    fixes α : {field}
+      and x : ℕ → α
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+    shows ∃y. (∀i. i < n ⇒ y i = Delta (x i) 0) ∧
+      (∀k c. nth C k = Just c ⇒ y (n + k) = Delta (evaluate (form c) x) 0) ∧
+      (∀r. r ∈ to_list (rows (initial n C)) ⇒
+        y (basic r) = evaluate_parts (definition r) y)
+proof -
+  let ?y = λi. if i <? n then Delta (x i) 0 else
+    (case nth C (i - n) of Nothing ⇒ 0 | Just c ⇒ Delta (evaluate (form c) x) 0)
+  have original: ?y i = Delta (x i) 0 if inside: i < n for i
+  proof -
+    have test: (i <? n) = True
+      using inside
+      by (simp only: compare_less_true)
+    show ?thesis
+      by (simp add: test)
+  qed
+  have slack: ?y (n + k) = Delta (evaluate (form c) x) 0
+    if entry: nth C k = Just c for k c
+  proof -
+    have n ≤ n + k
+      by omega
+    then have test: (n + k <? n) = False
+      by (simp only: compare_less_false)
+    show ?thesis
+      using entry
+      by (simp add: test)
+  qed
+  have value: evaluate_parts (form c) ?y = Delta (evaluate (form c) x) 0
+    if member: c ∈ C for c
+  proof -
+    have agree: ?y i = Delta (x i) 0
+      if term: (i, a) ∈ form c for i a
+    proof -
+      have i < n
+        by (iprover only: inputs member term)
+      then show ?thesis
+        by (rule original)
+    qed
+    have evaluate_parts (form c) ?y = evaluate_parts (form c) (λi. Delta (x i) 0)
+      using agree
+      by (rule evaluate_parts_agree)
+    then show ?thesis
+      by (simp only: evaluate_parts_lift)
+  qed
+  have indexed: ∀k c. nth C k = Just c ⇒ ?y (n + k) = evaluate_parts (form c) ?y
+    using slack value
+    by (auto dest: nth_member_bound)
+  have rows: ∀r. r ∈ to_list (rows (initial n C)) ⇒
+      ?y (basic r) = evaluate_parts (definition r) ?y
+    using indexed
+    by (simp add: initial.def slack_rows_equations[of (?y) n C])
+  show ?thesis
+    by (witness (?y); simp only: original slack rows)
+qed
+
+/// Every model of the original constraints extends to a model of the
+/// actual initialized slack equations and optional bounds.
+theorem initial_model:
+    fixes α : {field, decidable_order}
+      and x : ℕ → α
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+      and satisfied: ∀c. c ∈ C ⇒ holds c x
+    shows ∃y. (∀i. i < n ⇒ y i = Delta (x i) 0) ∧
+      (∀r. r ∈ to_list (rows (initial n C)) ⇒
+      y (basic r) = evaluate_parts (definition r) y) ∧
+      (∀i. between (lower_bound (initial n C) i) (y i) (upper_bound (initial n C) i))
+proof -
+  obtain y where original: ∀i. i < n ⇒ y i = Delta (x i) 0
+      and slack: ∀k c. nth C k = Just c ⇒ y (n + k) = Delta (evaluate (form c) x) 0
+      and rows: ∀r. r ∈ to_list (rows (initial n C)) ⇒
+        y (basic r) = evaluate_parts (definition r) y
+    using initial_rows_model[where x = x and C = C and n = n] inputs
+    by auto
+  have bounded: between (lower_bound (initial n C) i) (y i)
+      (upper_bound (initial n C) i) for i
+  proof (cases i < n)
+    case True
+    have upper: upper_bound (initial n C) i = Nothing
+      using True
+      by (simp add: upper_bound.def initial.def nth_append_left nth_replicate)
+    show ?thesis
+      by (auto simp add: lower_bound_initial upper between.def del: decidable_order_delta.simps)
+  next
+    case False
+    have outside: n ≤ i
+      using False
+      by omega
+    have offset: n + (i - n) = i
+      using outside
+      by omega
+    have upper: upper_bound (initial n C) i =
+        (case nth C (i - n) of Nothing ⇒ Nothing | Just c ⇒ Just (perturbed_bound c))
+      using upper_bound_initial_offset[where C = C and n = n and k = (i - n)] offset
+      by simp
+    show ?thesis
+    proof (cases nth C (i - n))
+      case Nothing
+      show ?thesis
+        by (auto simp add: lower_bound_initial upper Nothing between.def del: decidable_order_delta.simps)
+    next
+      case (Just c)
+      have member: c ∈ C
+        using Just
+        by (auto dest: nth_member_bound)
+      have lifted: Delta (evaluate (form c) x) 0 ≤ perturbed_bound c
+        by (iprover only: holds_lifted_bound satisfied member)
+      have assigned: y i = Delta (evaluate (form c) x) 0
+        using slack[OF Just] offset
+        by simp
+      show ?thesis
+        using lifted
+        by (auto simp add: lower_bound_initial upper Just assigned between.def del: decidable_order_delta.simps)
+    qed
+  qed
+  show ?thesis
+    by (witness y; simp only: original rows bounded)
+qed
+
+/// A raw feasible assignment still satisfies every original input form's
+/// slack equation, despite all intervening exchanges of basis.
+theorem feasible_original_rows:
+    fixes α : {field, decidable_order}
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+      and result: simplex fuel (initial n C) = Feasible t
+    shows ∀k c. nth C k = Just c ⇒
+      assignment t (n + k) = evaluate_parts (form c) (assignment t)
+proof -
+  have basis: valid_basis (initial n C)
+    using inputs
+    by (rule initial_valid_basis)
+  have current: rows_hold t
+    using basis initial_rows_hold result
+    by (rule simplex_feasible_rows_hold)
+  have equivalent:
+      (∀r. r ∈ to_list (rows (initial n C)) ⇒
+        assignment t (basic r) = evaluate_parts (definition r) (assignment t)) ⇔
+      (∀r. r ∈ to_list (rows t) ⇒
+        assignment t (basic r) = evaluate_parts (definition r) (assignment t))
+    using basis result
+    by (rule simplex_feasible_equivalent_rows)
+  have original: ∀r. r ∈ slack_rows n C ⇒
+      assignment t (basic r) = evaluate_parts (definition r) (assignment t)
+    using equivalent current
+    by (simp only: rows_hold_members initial.def; auto)
+  show ?thesis
+    using original
+    by (simp only: slack_rows_equations)
+qed
+
+/// The raw feasible assignment respects every original perturbed linear
+/// inequality, using the original uncollected forms before any model test.
+theorem feasible_perturbed_constraints:
+    fixes α : {field, decidable_order}
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+      and result: simplex fuel (initial n C) = Feasible t
+    shows ∀c. c ∈ C ⇒ evaluate_parts (form c) (assignment t) ≤ perturbed_bound c
+proof -
+  have basis: valid_basis (initial n C)
+    using inputs
+    by (rule initial_valid_basis)
+  have bounded: ∀i. between (lower_bound t i) (assignment t i) (upper_bound t i)
+    using basis initial_within_bounds initial_compatible_bounds result
+    by (rule simplex_feasible_bounds)
+  have equations: ∀k c. nth C k = Just c ⇒
+      assignment t (n + k) = evaluate_parts (form c) (assignment t)
+    using inputs result
+    by (rule feasible_original_rows)
+  have each: evaluate_parts (form c) (assignment t) ≤ perturbed_bound c
+    if member: c ∈ C for c
+  proof -
+    obtain k where entry: nth C k = Just c
+      using member
+      by (auto dest: member_nth)
+    have upper: upper_bound t (n + k) = Just (perturbed_bound c)
+      using simplex_feasible_upper_bound[OF result, of (n + k)]
+        upper_bound_initial_slack[OF entry]
+      by simp
+    show ?thesis
+      using bounded[of (n + k)] equations[of k c] entry upper
+      by (auto simp only: between.def)
+  qed
+  show ?thesis
+    by (iprover only: each)
+qed
+
+/// Realising a perturbed upper bound at a positive infinitesimal enforces
+/// the original strictness flag, not merely its nonstrict relaxation.
+lemma realised_bound_holds:
+    fixes α : {linear_ordered_field}
+      and x : ℕ → delta α
+  assumes positive: 0 < e
+      and realised: realise e (evaluate_parts (form c) x) ≤ realise e (perturbed_bound c)
+    shows holds c (realise e ∘ x)
+proof -
+  have compared: evaluate (form c) (realise e ∘ x) ≤ realise e (perturbed_bound c)
+    using realised
+    by (simp only: realise_evaluate_parts)
+  show ?thesis
+    using positive compared
+    by (cases strict c) (auto simp: holds.def perturbed_bound.def realise.def; arith)
+qed
+
+/// The actual common positive realisation of a raw feasible assignment
+/// satisfies every original strict or nonstrict constraint in the field.
+theorem feasible_realised_constraints:
+    fixes α : {linear_ordered_field, decidable_order}
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+      and result: simplex fuel (initial n C) = Feasible t
+    shows ∀c. c ∈ C ⇒ holds c
+      (realise (common_realisation_bound
+        ([(evaluate_parts (form d) (assignment t), perturbed_bound d) | d ← C])) ∘ assignment t)
+proof -
+  let ?x = assignment t
+  let ?comparisons = [(evaluate_parts (form d) ?x, perturbed_bound d) | d ← C]
+  let ?e = common_realisation_bound ?comparisons
+  have perturbed: ∀c. c ∈ C ⇒ evaluate_parts (form c) ?x ≤ perturbed_bound c
+    using inputs result
+    by (rule feasible_perturbed_constraints)
+  have all: ∀u w. (u, w) ∈ ?comparisons ⇒ u ≤ w
+    using perturbed
+    by (auto simp: list.member_map)
+  have positive: 0 < ?e
+    using all
+    by (rule common_realisation_bound_positive)
+  have each: holds c (realise ?e ∘ ?x) if member: c ∈ C for c
+  proof -
+    have pair: (evaluate_parts (form c) ?x, perturbed_bound c) ∈ ?comparisons
+      using member
+      by (simp only: list.member_map; witness c; auto)
+    have realised: realise ?e (evaluate_parts (form c) ?x) ≤ realise ?e (perturbed_bound c)
+      using all pair
+      by (rule realise_common)
+    show ?thesis
+      using positive realised
+      by (rule realised_bound_holds)
+  qed
+  show ?thesis
+    by (iprover only: each)
+qed
+
+/// The constraints of the slack variables of a conflict form, weighted by
+/// their coefficients; the variables below `n` are not slack variables and
+/// are left out. The slack variable `n + i` belongs to the `i`th entry of
+/// `C`, which may be a constraint or anything that names one, such as the
+/// literal that asserts it.
+fun weigh : ℕ → list β → sparse_form ℕ α → list (α × β) where
+  weigh n C [] = [] |
+  weigh n C ((s, w) # e) =
+    (if s <? n then weigh n C e
+     else case nth C (s - n) of
+            Nothing ⇒ weigh n C e
+          | Just c ⇒ (w, c) # weigh n C e)
+
+/// The weighted values selected from slack coordinates equal the sparse
+/// form evaluated with zero at original and absent coordinates.
+lemma weigh_evaluate:
+  fixes α : {semiring}
+    and f : β → α
+  shows (Σ(w, c) ← weigh n C e. w ⋅ f c) =
+    evaluate e (λi. if i <? n then 0 else
+      (case nth C (i - n) of Nothing ⇒ 0 | Just c ⇒ f c))
+proof (induct n C e rule: weigh.induct)
+  case eq1
+  show ?case
+    by simp
+next
+  case (eq2 m D s w rest)
+  then show ?case
+    by (cases s <? m; cases nth D (s - m)) auto
+qed
+
+/// The actual weighted perturbed values selected from slack coordinates
+/// equal componentwise sparse evaluation, zeroing original or absent inputs.
+lemma weigh_evaluate_parts:
+  fixes α : {semiring}
+    and f : β → delta α
+  shows (Σ(w, c) ← weigh n C e. scale_delta w (f c)) =
+    evaluate_parts e (λi. if i <? n then 0 else
+      (case nth C (i - n) of Nothing ⇒ 0 | Just c ⇒ f c))
+proof (induct n C e rule: weigh.induct)
+  case eq1
+  show ?case
+    by (simp add: evaluate_parts.def zero_delta.unfoldings)
+next
+  case (eq2 m D s w rest)
+  then show ?case
+    by (cases s <? m; cases nth D (s - m))
+      (auto simp: evaluate_parts.def scale_delta.def zero_delta.unfoldings plus_delta.unfoldings)
+qed
+
+/// The procedure.
+section Procedure
+
+/// The verdict on a conjunction of constraints.
+data verdict α =
+  /// The values of a solution, indexed by variable.
+    Satisfiable (array α)
+  /// Weighted constraints that the certificate checker accepts.
+  | Unsatisfiable (list (α × constraint ℕ α))
+  /// No checked answer was found.
+  | Unknown
+
+/// The assignment given by an array of values, zero beyond its end.
+def valuation : zero α ⇒ array α → ℕ → α where
+  valuation a i = default 0 (get a i)
+
+/// The values of the variables below `n` in a feasible tableau, realised by
+/// a field element small enough for every constraint.
+def solution : (linear_ordered_field α, decidable_order α) ⇒ ℕ → list (constraint ℕ α) → tableau α → array α where
+  solution n C t =
+    (let x = assignment t in
+     let e = common_realisation_bound [(evaluate_parts (form c) x, perturbed_bound c) | c ← C] in
+     Array [realise e (x i) | i ← [Zero ..< n]])
+
+/// The finite returned array agrees with the actual realised assignment
+/// at every declared original variable; only out-of-range entries use zero.
+lemma valuation_solution:
+    fixes α : {linear_ordered_field, decidable_order}
+  assumes inside: i < n
+    shows valuation (solution n C t) i =
+      realise (common_realisation_bound
+        ([(evaluate_parts (form c) (assignment t), perturbed_bound c) | c ← C]))
+        (assignment t i)
+using inside
+by (simp add: valuation.def solution.def nth_map nth_initial_segment)
+
+/// A raw feasible search result already yields a satisfying finite
+/// solution of the original constraints, before the defensive model checker.
+theorem feasible_solution_satisfies:
+    fixes α : {linear_ordered_field, decidable_order}
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+      and result: simplex fuel (initial n C) = Feasible t
+    shows ∀c. c ∈ C ⇒ holds c (valuation (solution n C t))
+proof -
+  let ?e = common_realisation_bound
+    ([(evaluate_parts (form d) (assignment t), perturbed_bound d) | d ← C])
+  let ?x = realise ?e ∘ assignment t
+  have realised: ∀c. c ∈ C ⇒ holds c ?x
+    using inputs result
+    by (rule feasible_realised_constraints)
+  have each: holds c (valuation (solution n C t)) if member: c ∈ C for c
+  proof -
+    have agree: valuation (solution n C t) i = ?x i
+      if term: (i, a) ∈ form c for i a
+    proof -
+      have inside: i < n
+        by (iprover only: inputs member term)
+      show valuation (solution n C t) i = ?x i
+        using valuation_solution[OF inside]
+        by simp
+    qed
+    have holds c (valuation (solution n C t)) ⇔ holds c ?x
+      using agree
+      by (rule holds_agree)
+    then show ?thesis
+      using realised member
+      by auto
+  qed
+  show ?thesis
+    by (iprover only: each)
+qed
+
+/// Decide a conjunction of constraints on the variables below `n`,
+/// examining at most `fuel` tableaux.
+def decide : (linear_ordered_field α, decidable_order α) ⇒ ℕ → ℕ → list (constraint ℕ α) → verdict α where
+  decide fuel n C =
+    (case simplex fuel (initial n C) of
+       Feasible t ⇒
+         (let a = solution n C t in
+          if allb (λc. holds_test c (valuation a)) C then Satisfiable a else Unknown)
+     | Conflict v ⇒
+         (let l = weigh n C (conflict_form v) in
+          if check l then Unsatisfiable l else Unknown)
+     | Exhausted ⇒ Unknown)
+
+/// Soundness of the verdicts.
+section Soundness
+
+/// Weighted constraint membership records the exact original slack index
+/// and its selected input position, including repeated constraints.
+lemma weigh_member_iff:
+  shows (w, c) ∈ weigh n C e ⇔
+    (∃k. (n + k, w) ∈ e ∧ nth C k = Just c)
+proof (induct n C e rule: weigh.induct)
+  case eq1
+  show ?case
+    by simp
+next
+  case (eq2 m D s u rest)
+  have offset: m + (s - m) = s if outside: ¬s < m
+    using outside
+    by omega
+  have lower: ¬m + k < m for k
+    by omega
+  have cancel: m + k = m + j ⇔ k = j for k j
+    by omega
+  have head: ∃k. (m + k, u) ∈ (s, u) # rest ∧ nth D k = Just d
+    if outside: ¬s < m and entry: nth D (s - m) = Just d for d
+    using offset[OF outside] entry
+    by (witness (s - m); simp)
+  show ?case
+    using eq2.IH head lower
+    by (cases s <? m; cases nth D (s - m))
+      (auto simp: compare_less_true compare_less_false not_less_iff lower cancel)
+qed
+
+/// The weighted constraints of a conflict are among the constraints.
+lemma weigh_member:
+  assumes (w, c) ∈ weigh n C e
+    shows c ∈ C
+using assms
+by (auto simp: weigh_member_iff dest: nth_member_bound)
+
+/// A raw simplex conflict excludes every original field model of the input
+/// constraints, including their strictness flags. Any such model would extend
+/// to the actual initial rows and bounds, contradicting the row-system
+/// semantics preserved along the reported search.
+theorem simplex_conflict_unsatisfiable:
+    fixes α : {linear_ordered_field, decidable_order}
+      and C : list (constraint ℕ α)
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+      and result: simplex fuel (initial n C) = Conflict v
+    shows ¬ (∃x. ∀c. c ∈ C ⇒ holds c x)
+proof
+  assume ∃x. ∀c. c ∈ C ⇒ holds c x
+  then obtain x where satisfied: ∀c. c ∈ C ⇒ holds c x
+    by auto
+  have basis: valid_basis (initial n C)
+    using inputs
+    by (rule initial_valid_basis)
+  obtain y where candidate: ∀r. r ∈ to_list (rows (initial n C)) ⇒
+      y (basic r) = evaluate_parts (definition r) y
+    and bounded: ∀i. between (lower_bound (initial n C) i) (y i) (upper_bound (initial n C) i)
+    using initial_model[where x = x and C = C and n = n] inputs satisfied
+    by auto
+  show ⊥
+    using basis initial_rows_hold candidate bounded result
+    by (rule simplex_conflict_infeasible)
+qed
+
+/// An actual conflict from an initialized upper-bound-only tableau has a
+/// falling basic variable and nonpositive row coefficients. Every coordinate
+/// omitted by the slack-weight projection has coefficient zero.
+theorem initial_conflict_coefficients:
+    fixes α : {field, decidable_order}
+      and C : list (constraint ℕ α)
+  assumes result: simplex fuel (initial n C) = Conflict v
+    shows rise v = False ∧
+      (∀i a. (i, a) ∈ definition (violated_row v) ⇒
+        a ≤ 0 ∧ ((i < n ∨ nth C (i - n) = Nothing) ⇒ a = 0))
+proof -
+  obtain s where bounds: ∀i. lower_bound s i = lower_bound (initial n C) i ∧
+          upper_bound s i = upper_bound (initial n C) i
+      and violation: first_violation s = Just v
+      and stopped: entering s (rise v) (definition (violated_row v)) = Nothing
+    using simplex_conflict_bounds[where t = (initial n C) and fuel = fuel and v = v] result
+    by auto
+  have lower: ∀i. lower_bound s i = Nothing
+    using bounds
+    by (simp add: lower_bound_initial)
+  have falling: rise v = False
+    using lower violation
+    by (auto dest: first_violation_no_lower)
+  have row: a ≤ 0 ∧ ((i < n ∨ nth C (i - n) = Nothing) ⇒ a = 0)
+    if member: (i, a) ∈ definition (violated_row v) for i a
+  proof -
+    have blocked: suitable s False (i, a) = False
+      using stopped falling member
+      by (simp only: entering_none; auto)
+    have coefficient: a ≤ 0 ∧ (upper_bound s i = Nothing ⇒ a = 0)
+      using lower[of i] blocked
+      by (rule blocked_upper_only_coefficient)
+    have absent: upper_bound s i = Nothing if i < n ∨ nth C (i - n) = Nothing
+      using upper_bound_initial_absent[where C = C and n = n and i = i] that bounds
+      by auto
+    show ?thesis
+      using coefficient absent
+      by auto
+  qed
+  show ?thesis
+    using falling row
+    by auto
+qed
+
+/// Every coefficient actually exported from an initialized raw conflict
+/// is nonnegative, and omitted original or absent slack coordinates are zero.
+theorem initial_conflict_form_coefficients:
+    fixes α : {linear_ordered_field, decidable_order}
+      and C : list (constraint ℕ α)
+  assumes result: simplex fuel (initial n C) = Conflict v
+    shows ∀i w. (i, w) ∈ conflict_form v ⇒
+      0 ≤ w ∧ ((i < n ∨ nth C (i - n) = Nothing) ⇒ w = 0)
+proof -
+  let ?r = violated_row v
+  let ?omitted = λi. i < n ∨ nth C (i - n) = Nothing
+  let ?P = λi w. 0 ≤ w ∧ (?omitted i ⇒ w = 0)
+  have falling: rise v = False
+      and coefficients: ∀i a. (i, a) ∈ definition ?r ⇒ a ≤ 0 ∧ (?omitted i ⇒ a = 0)
+    using initial_conflict_coefficients[where C = C and n = n and fuel = fuel and v = v] result
+    by auto
+  obtain s where bounds: ∀i. lower_bound s i = lower_bound (initial n C) i ∧
+          upper_bound s i = upper_bound (initial n C) i
+      and violation: first_violation s = Just v
+    using simplex_conflict_bounds[where t = (initial n C) and fuel = fuel and v = v] result
+    by auto
+  have lower: ∀i. lower_bound s i = Nothing
+    using bounds
+    by (simp add: lower_bound_initial)
+  have upper: upper_bound (initial n C) (basic ?r) = Just (target v)
+    using first_violation_no_lower[where t = s and v = v] lower violation bounds
+    by auto
+  have basic_present: ¬?omitted (basic ?r)
+  proof
+    assume missing: ?omitted (basic ?r)
+    have upper_bound (initial n C) (basic ?r) = Nothing
+      using missing
+      by (rule upper_bound_initial_absent)
+    then show ⊥
+      using upper
+      by simp
+  qed
+  have closed: ∀i a b. ?P i a ⇒ ?P i b ⇒ ?P i (a + b)
+    by (auto intro: add_nonneg)
+  have basic: ∀i a. (i, a) ∈ [(basic ?r, 1)] ⇒ ?P i a
+    using basic_present
+    by auto
+  have negated: ∀i a. (i, a) ∈ definition ?r ⇒ ?P i (-a)
+    using coefficients
+    by auto
+  have scalar: -1 ⋅ a = -a for a : α
+    by ring
+  have scaling: ∀i w. (i, w) ∈ scale_form (-1) p ⇒ ?P i w
+    if values: ∀i a. (i, a) ∈ p ⇒ ?P i (-a) for p
+    using values
+    by (induct p) (auto simp: scale_form.def scalar)
+  have other: ∀i w. (i, w) ∈ scale_form (-1) (definition ?r) ⇒ ?P i w
+    using negated
+    by (rule scaling)
+  have merged: ∀i w. (i, w) ∈ plus_form [(basic ?r, 1)] (scale_form (-1) (definition ?r)) ⇒ ?P i w
+    using closed basic other
+    by (rule plus_form_closed)
+  show ?thesis
+    using merged falling
+    by (simp add: conflict_form.def)
+qed
+
+/// Weights selected from an actual initialized raw conflict pass the
+/// checker's nonnegativity test, before testing its form or combined bound.
+theorem initial_conflict_nonnegative_weights:
+    fixes α : {linear_ordered_field, decidable_order}
+      and C : list (constraint ℕ α)
+  assumes result: simplex fuel (initial n C) = Conflict v
+    shows nonnegative_weights (weigh n C (conflict_form v)) = True
+proof -
+  have coefficients: ∀i w. (i, w) ∈ conflict_form v ⇒ 0 ≤ w
+    using initial_conflict_form_coefficients[where C = C and n = n and fuel = fuel and v = v] result
+    by auto
+  have selected: ∀w c. (w, c) ∈ weigh n C (conflict_form v) ⇒ 0 ≤ w
+    using coefficients
+    by (auto simp: weigh_member_iff)
+  show ?thesis
+    using selected
+    by (auto intro: nonnegative_weights_complete)
+qed
+
+/// The form of the original weighted constraints generated by a raw
+/// conflict vanishes at every field assignment. Arbitrary input row models,
+/// rather than models of the infeasible constraints, establish this identity.
+theorem initial_conflict_combined_form_zero:
+    fixes α : {linear_ordered_field, decidable_order}
+      and C : list (constraint ℕ α)
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+      and result: simplex fuel (initial n C) = Conflict v
+    shows ∀x. evaluate (form (combine (weigh n C (conflict_form v)))) x = 0
+proof
+  fix x
+  let ?e = conflict_form v
+  let ?value = λc. evaluate (form c) x
+  let ?projected = λi. if i <? n then 0 else
+    (case nth C (i - n) of Nothing ⇒ 0 | Just c ⇒ ?value c)
+  obtain y where original: ∀i. i < n ⇒ y i = Delta (x i) 0
+      and slack: ∀k c. nth C k = Just c ⇒ y (n + k) = Delta (evaluate (form c) x) 0
+      and rows: ∀r. r ∈ to_list (rows (initial n C)) ⇒
+        y (basic r) = evaluate_parts (definition r) y
+    using initial_rows_model[where x = x and C = C and n = n] inputs
+    by auto
+  have basis: valid_basis (initial n C)
+    using inputs
+    by (rule initial_valid_basis)
+  have parts: evaluate_parts ?e y = 0
+    using basis rows result
+    by (rule simplex_conflict_form_zero)
+  have zero: evaluate ?e (standard ∘ y) = 0
+    using parts
+    by (auto simp: evaluate_parts.def zero_delta.unfoldings)
+  have omitted: w = 0 if member: (i, w) ∈ ?e
+      and missing: i < n ∨ nth C (i - n) = Nothing for i w
+    using initial_conflict_form_coefficients[where C = C and n = n and fuel = fuel and v = v]
+      result member missing
+    by auto
+  have contribution: w ⋅ (standard ∘ y) i = w ⋅ ?projected i
+    if member: (i, w) ∈ ?e for i w
+  proof (cases i < n)
+    case True
+    have w = 0
+      using member True
+      by (auto intro: omitted)
+    then show ?thesis
+      by simp
+  next
+    case False
+    have outside: n ≤ i
+      using False
+      by omega
+    have test: (i <? n) = False
+      using outside
+      by (simp only: compare_less_false)
+    have offset: n + (i - n) = i
+      using outside
+      by omega
+    show ?thesis
+    proof (cases nth C (i - n))
+      case Nothing
+      have w = 0
+        using member Nothing
+        by (auto intro: omitted)
+      then show ?thesis
+        by simp
+    next
+      case (Just c)
+      have assigned: y i = Delta (evaluate (form c) x) 0
+        using slack[OF Just] offset
+        by simp
+      show ?thesis
+        by (simp add: assigned Just test compose.def)
+    qed
+  qed
+  have projected_zero: evaluate ?e ?projected = 0
+    using evaluate_contributions_agree[where p = (?e) and x = (standard ∘ y) and y = (?projected)]
+      contribution zero
+    by auto
+  show evaluate (form (combine (weigh n C ?e))) x = 0
+    using projected_zero
+    by (simp only: evaluate_combine weigh_evaluate)
+qed
+
+/// The actual weighted perturbed input bounds of a raw conflict have a
+/// negative sum. The terminal violated row supplies the strict comparison;
+/// blocked movements compare its other contributions with their upper bounds.
+theorem initial_conflict_weighted_bound_negative:
+    fixes α : {linear_ordered_field, decidable_order}
+      and C : list (constraint ℕ α)
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+      and result: simplex fuel (initial n C) = Conflict v
+    shows (Σ(w, c) ← weigh n C (conflict_form v).
+      scale_delta w (perturbed_bound c)) < 0
+proof -
+  let ?start = initial n C
+  let ?bounds = λs. ∀i. lower_bound s i = lower_bound ?start i ∧
+    upper_bound s i = upper_bound ?start i
+  let ?P = λs. valid_basis s ∧ rows_hold s ∧ ?bounds s
+  have basis: valid_basis ?start
+    using inputs
+    by (rule initial_valid_basis)
+  have initial: ?P ?start
+    using basis initial_rows_hold
+    by auto
+  have preserve: ?P (pivot_and_update s w j)
+    if invariant: ?P s and violation: first_violation s = Just w
+      and choice: entering s (rise w) (definition (violated_row w)) = Just j for s w j
+  proof -
+    have basis: valid_basis s
+        and current: rows_hold s
+        and bounds: ?bounds s
+      using invariant
+      by auto
+    have next_basis: valid_basis (pivot_and_update s w j)
+      using violation choice basis
+      by (rule selected_pivot_valid_basis)
+    have next_current: rows_hold (pivot_and_update s w j)
+      using violation choice basis
+      by (rule selected_pivot_rows_hold)
+    have next_bounds: ?bounds (pivot_and_update s w j)
+      using bounds
+      by (simp only: lower_bound_pivot_and_update upper_bound_pivot_and_update)
+    show ?thesis
+      using next_basis next_current next_bounds
+      by auto
+  qed
+  have maintained: ∀s w j. ?P s ⇒ first_violation s = Just w ⇒
+      entering s (rise w) (definition (violated_row w)) = Just j ⇒ ?P (pivot_and_update s w j)
+    by (iprover only: preserve)
+  have terminal: ∃s. ?P s ∧ first_violation s = Just v ∧
+      entering s (rise v) (definition (violated_row v)) = Nothing
+    using initial maintained result
+    by (rule simplex_conflict_invariant)
+  obtain s where invariant: ?P s
+      and violation: first_violation s = Just v
+      and stopped: entering s (rise v) (definition (violated_row v)) = Nothing
+    using terminal
+    by auto
+  let ?r = violated_row v
+  let ?u = λi. default 0 (upper_bound s i)
+  have lower: ∀i. lower_bound s i = Nothing
+    using invariant
+    by (simp add: lower_bound_initial)
+  have falling: rise v = False
+      and upper: upper_bound s (basic ?r) = Just (target v)
+      and violated: target v < assignment s (basic ?r)
+    using first_violation_no_lower[where t = s and v = v] lower violation
+    by auto
+  have member: ?r ∈ to_list (rows s)
+    using violation
+    by (auto dest: first_violation_row)
+  have row: assignment s (basic ?r) = evaluate_parts (definition ?r) (assignment s)
+    using invariant member
+    by (auto simp only: rows_hold_members)
+  have stopped_upper: entering s False (definition ?r) = Nothing
+    using stopped falling
+    by simp
+  have comparison: evaluate_parts (definition ?r) (assignment s) ≤ evaluate_parts (definition ?r) ?u
+    using lower stopped_upper
+    by (rule blocked_upper_row_bound; auto)
+  have gap: ?u (basic ?r) < evaluate_parts (definition ?r) ?u
+    using violated row comparison upper
+    by (simp only: upper default_just; iprover intro: less_le_trans)
+  have difference: evaluate_parts (conflict_form v) ?u =
+      ?u (basic ?r) - evaluate_parts (definition ?r) ?u
+    using evaluate_parts_conflict_difference[where v = v and x = (?u)] falling
+    by simp
+  have negative: evaluate_parts (conflict_form v) ?u < 0
+    using gap
+    by (simp only: difference delta_subtract_negative)
+  have projected: ?u i =
+      (if i <? n then 0 else case nth C (i - n) of Nothing ⇒ 0 | Just c ⇒ perturbed_bound c) for i
+    using invariant upper_bound_initial_value[where C = C and n = n and i = i]
+    by auto
+  show ?thesis
+    using negative
+    by (simp only: weigh_evaluate_parts flip: projected)
+qed
+
+/// Every raw conflict of the actual initialized simplex search produces an
+/// accepted original-constraint certificate. Its weights are nonnegative,
+/// its collected combined form is zero, and its actual weighted perturbed
+/// bounds give the checker's strict or nonstrict contradiction.
+theorem simplex_conflict_certificate:
+    fixes α : {linear_ordered_field, decidable_order}
+      and C : list (constraint ℕ α)
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+      and result: simplex fuel (initial n C) = Conflict v
+    shows check (weigh n C (conflict_form v)) = True
+proof -
+  let ?l = weigh n C (conflict_form v)
+  have weights: nonnegative_weights ?l = True
+    using initial_conflict_nonnegative_weights[where C = C and n = n and fuel = fuel and v = v] result
+    by auto
+  have form_zero: ∀x. evaluate (form (combine ?l)) x = 0
+    using initial_conflict_combined_form_zero[where C = C and n = n and fuel = fuel and v = v]
+      inputs result
+    by auto
+  have collected_zero: vanishes (collect (form (combine ?l))) = True
+    using form_zero
+    by (rule vanishes_collect_complete[where eq_j = eq_nat and p = (form (combine ?l))]; auto)
+  have nonnegative: ∀w c. (w, c) ∈ ?l ⇒ 0 ≤ w
+    using weights
+    by (rule nonnegative_weights_member; auto)
+  have negative: (Σ(w, c) ← ?l. scale_delta w (perturbed_bound c)) < 0
+    using initial_conflict_weighted_bound_negative[where C = C and n = n and fuel = fuel and v = v]
+      inputs result
+    by auto
+  have obstruction: bound (combine ?l) < 0 ∨
+      (strict (combine ?l) = True ∧ bound (combine ?l) ≤ 0)
+    using nonnegative negative
+    by (rule weighted_perturbed_bound_negative; auto)
+  show ?thesis
+    using weights collected_zero obstruction
+    by (auto simp: check.def)
+qed
+
+/// A returned raw conflict is not discarded by the defensive certificate
+/// check: the executable decision returns its actual weighted input list.
+/// This is relative to that search result, not a termination or fuel bound.
+corollary decide_conflict:
+    fixes α : {linear_ordered_field, decidable_order}
+      and C : list (constraint ℕ α)
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+      and result: simplex fuel (initial n C) = Conflict v
+    shows decide fuel n C = Unsatisfiable (weigh n C (conflict_form v))
+using inputs result simplex_conflict_certificate[where C = C and n = n and fuel = fuel and v = v]
+by (simp add: decide.def)
+
+/// An unsatisfiable verdict is sound: no assignment satisfies every
+/// constraint.
+///
+/// The verdict carries weighted constraints, drawn from the constraints,
+/// that [`Algebra.LinearInequalities.Sparse.Certificate.check`] accepted,
+/// so by [`Algebra.LinearInequalities.Sparse.Certificate.check_sound`] no
+/// assignment satisfies them all.
+theorem decide_unsatisfiable:
+    fixes α : {linear_ordered_field, decidable_order}
+  assumes decided: decide fuel n C = Unsatisfiable l
+    shows ¬ (∃x. ∀c. c ∈ C ⇒ holds c x)
+proof
+  assume ∃x. ∀c. c ∈ C ⇒ holds c x
+  then obtain x where all: ∀c. c ∈ C ⇒ holds c x
+    by auto
+  obtain v where accepted: check l = True
+             and weighed: l = weigh n C (conflict_form v)
+    using decided
+    by (cases simplex fuel (initial n C)) (auto simp: decide.def)
+  have ∀w c. (w, c) ∈ l ⇒ holds c x
+    using all weighed
+    by (auto dest: weigh_member)
+  moreover have ¬ (∃y. ∀w c. (w, c) ∈ l ⇒ holds c y)
+    using accepted
+    by (rule check_sound)
+  ultimately show ⊥
+    by auto
+qed
+
+/// A satisfiable verdict is sound: its values satisfy every constraint.
+theorem decide_satisfiable:
+    fixes α : {linear_ordered_field, decidable_order}
+  assumes decided: decide fuel n C = Satisfiable a
+    shows ∀c. c ∈ C ⇒ holds c (valuation a)
+proof -
+  have allb (λc. holds_test c (valuation a)) C = True
+    using decided
+    by (cases simplex fuel (initial n C)) (auto simp: decide.def)
+  then show ?thesis
+    by (auto simp: true_iff list.every_member intro: holds_test_sound)
+qed
+
+/// A raw feasible branch always passes the defensive assignment checker
+/// when the declared dimension bounds every original input variable.
+theorem decide_feasible:
+    fixes α : {linear_ordered_field, decidable_order}
+  assumes inputs: ∀c i a. c ∈ C ⇒ (i, a) ∈ form c ⇒ i < n
+      and result: simplex fuel (initial n C) = Feasible t
+    shows decide fuel n C = Satisfiable (solution n C t)
+proof -
+  have satisfied: ∀c. c ∈ C ⇒ holds c (valuation (solution n C t))
+    using inputs result
+    by (rule feasible_solution_satisfies)
+  have accepted: holds_test c (valuation (solution n C t)) = True if member: c ∈ C for c
+  proof -
+    have holds c (valuation (solution n C t))
+      using satisfied member
+      by auto
+    then show ?thesis
+      by (rule holds_test_complete)
+  qed
+  have checked: allb (λc. holds_test c (valuation (solution n C t))) C = True
+    using accepted
+    by (auto simp: true_iff list.every_member)
+  show ?thesis
+    using result checked
+    by (simp add: decide.def)
+qed

@@ -1,0 +1,736 @@
+/// ADD, ADDS, SUB and SUBS (immediate) on the Sail-generated Arm
+/// specification.
+///
+/// The specification's execute function for the family
+/// ([`execute_add_subtract_immediate`]) reads its first operand from register
+/// `n`, or from the selected stack pointer when `n` is 31, adds the immediate
+/// or its complement with a carry in, sets the condition flags when asked, and
+/// writes the result to register `d`, or to the selected stack pointer when
+/// `d` is 31 and the flags are not set. The source requests three unspecified
+/// values that it subsequently overwrites. With an environment answering
+/// every choice, the weakest precondition is the postcondition at the
+/// registers it leaves ([`add_subtract_immediate_effect`],
+/// [`execute_add_subtract_immediate_step`]). The decoded instruction runs
+/// it at the register fields, the width that `sf` selects and the immediate
+/// that `sh` shifts ([`decode_add_immediate_step`]). Each decoder first
+/// requests an unspecified word that is overwritten; its weakest-precondition
+/// rule assumes an environment answering every choice. The fixed machine
+/// environment does so. Therefore the machine has a
+/// transition for the instruction from every configuration, and every
+/// transition ends at those registers with the memory unchanged
+/// ([`add_subtract_immediate_transition`], [`add_immediate_transition`]).
+/// The specification gives each of the four encodings its own decoder, and
+/// the decoders of ADDS, SUB and SUBS are that of ADD
+/// ([`decode_adds_immediate_add`], [`decode_sub_immediate_add`],
+/// [`decode_subs_immediate_add`]), so these results hold for all four.
+///
+/// Over the ownership assertions of
+/// [`theory@Language.AArch64.ProgramLogic.Ownership`], the instructions with
+/// general-purpose registers meet their postconditions from preconditions
+/// that entail them, in the style of
+/// [`theory@Logic.Separation.Language.Program`], composed from the accessor
+/// rules of [`theory@Language.AArch64.ProgramLogic.Accessors`]. Each needs
+/// the source that its precondition forces. Three rules for the execute
+/// function, at either register width, carry the argument. Without the flags,
+/// the instruction needs the exclusively owned destination with the
+/// postcondition once it holds the sum or the difference
+/// ([`ResourceHeap.wp_execute_add_subtract_immediate`]); with them, it also
+/// needs the exclusively owned flags, which take the flags of the adder
+/// ([`ResourceHeap.wp_execute_add_subtract_immediate_flags`]); and with the
+/// zero register as destination, which discards the result, it needs only
+/// the flags ([`ResourceHeap.wp_execute_add_subtract_immediate_compare`]).
+/// Each decoder has its rules on 64-bit and 32-bit registers: ADD and SUB
+/// ([`ResourceHeap.wp_decode_add_immediate_x`],
+/// [`ResourceHeap.wp_decode_sub_immediate_x`]), ADDS and SUBS
+/// ([`ResourceHeap.wp_decode_adds_immediate_x`],
+/// [`ResourceHeap.wp_decode_subs_immediate_x`]), and CMN and CMP, which are
+/// ADDS and SUBS with the zero register as destination
+/// ([`ResourceHeap.wp_decode_cmn_immediate_x`],
+/// [`ResourceHeap.wp_decode_cmp_immediate_x`]), with the `_w` rules for
+/// 32-bit registers. The execute and decoded rules need a choice
+/// handler that offers
+/// at least one response and supplies only well-formed choice answers.
+theory Language.AArch64.ProgramLogic.Instructions.AddSubtract.Immediate where
+
+open import Algebra.Ring.Basic
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Computability.Imperative.Basic as Expression
+open import Computability.Imperative.Hoare
+open import Data.Boolean.Basic
+open import Data.Lens.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Word.Bitwise
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Carry
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Direct
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.Memory
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Language.Sail.Weakest
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The registers after ADD, ADDS, SUB or SUBS (immediate) with destination
+/// `d`, immediate `imm` and source `n`, from registers `s`: the sum of the
+/// source, the selected stack pointer for 31, and the immediate, or its
+/// complement with a carry in for a subtraction, goes to register `d`, or to
+/// the selected stack pointer when `d` is 31 and the flags are not set; when
+/// they are set, the flags of the sum are written first.
+def add_subtract_immediate_effect : dimension α ⇒
+    ℕ → word α → ℕ → bool → bool → State.state → State.state where
+  add_subtract_immediate_effect d imm n set_flags subtraction s =
+    let operand1 =
+      (if n == 31 then resize (read (selected_stack_pointer (read pstate s)) s)
+       else resize (read (general_register n) s)) in
+    let (carry_in, operand2) = (if subtraction then (1, NOT imm) else (0, imm)) in
+    let (result, nzcv) = add_with_carry operand1 operand2 carry_in in
+    let flagged = (if set_flags then write pstate (with_condition_flags nzcv (read pstate s)) s else s) in
+    if d ≠? 31 then write (general_register d) (resize result) flagged
+    else if set_flags then flagged
+    else write (selected_stack_pointer (read pstate flagged)) (resize result) flagged
+
+/// The immediate operand of ADD, ADDS, SUB and SUBS (immediate): the twelve
+/// bits of the encoding, shifted left by twelve bits when `sh` is set, at the
+/// width of the operation.
+def shifted_immediate : dimension α ⇒ word 12 → word 1 → word α where
+  shifted_immediate imm12 sh = if sh == 0 then resize imm12 else resize (imm12 ∥ (0 : word 12))
+
+/// The execute function of ADD, ADDS, SUB and SUBS (immediate) leaves the
+/// registers of [`add_subtract_immediate_effect`] and the memory unchanged.
+lemma execute_add_subtract_immediate_step:
+    fixes α : {dimension}
+      and H : relation machine_request machine_response
+      and Q : unit → set configuration
+      and imm : word α
+  assumes destination: d ≤ 31
+      and source: n ≤ 31
+      and width_supported: register_write_width (width imm)
+      and answers: answers_choices H
+    shows (s, contents) ∈ wp H (sequential (execute_add_subtract_immediate d imm n set_flags subtraction)) Q R E ⇔
+      (add_subtract_immediate_effect d imm n set_flags subtraction s, contents) ∈ Q ()
+proof (cases set_flags)
+  case True
+  show ?thesis
+    by (simp only: True execute_add_subtract_immediate.def let_in.def uncurry_eq
+      with_condition_flags_bits[symmetric];
+      simp only: followed_by.def sequential_bind sequential_unknown
+        wp_bind wp_unknown[OF answers] in_collect with_condition_flags_bits[symmetric]
+          sequential_when wp_when bool.case.simps wp_sequential_modify_register
+        read_source_step[OF source register_read_width_word[OF width_supported]]
+        write_destination_step[OF destination register_write_width_word[OF width_supported]])
+      (simp add: add_subtract_immediate_effect.def with_condition_flags.def let_in.def uncurry_eq)
+next
+  case False
+  show ?thesis
+    by (simp only: False execute_add_subtract_immediate.def let_in.def uncurry_eq
+      with_condition_flags_bits[symmetric];
+      simp only: followed_by.def sequential_bind sequential_unknown
+        wp_bind wp_unknown[OF answers] in_collect with_condition_flags_bits[symmetric]
+          sequential_when wp_when bool.case.simps wp_pure
+        read_source_step[OF source register_read_width_word[OF width_supported]]
+        write_destination_step[OF destination register_write_width_word[OF width_supported]])
+      (simp add: add_subtract_immediate_effect.def let_in.def uncurry_eq)
+qed
+
+/// The registers after decoded ADD, ADDS, SUB or SUBS (immediate), from
+/// registers `s`: those of [`add_subtract_immediate_effect`] at the register
+/// fields `rd` and `rn`, at 64 bits when `sf` is set and 32 otherwise, with the
+/// shifted immediate, subtracting when `op` is set and setting the flags when
+/// the `S` field, `flags`, is.
+def add_immediate_effect : word 5 → word 5 → word 12 → word 1 → word 1 → word 1 → word 1 → State.state →
+    State.state where
+  add_immediate_effect rd rn imm12 sh flags op sf s =
+    if sf == 1 then
+      add_subtract_immediate_effect (unsigned rd) (shifted_immediate imm12 sh : word 64) (unsigned rn)
+        (flags == 1) (op == 1) s
+    else
+      add_subtract_immediate_effect (unsigned rd) (shifted_immediate imm12 sh : word 32) (unsigned rn)
+        (flags == 1) (op == 1) s
+
+/// Decoded ADD, ADDS, SUB or SUBS (immediate) runs the execute function at the
+/// decoded fields, provided the environment answers every choice.
+lemma decode_add_immediate_step:
+    fixes H : relation machine_request machine_response
+      and Q : unit → set configuration
+  assumes answers: answers_choices H
+    shows (s, contents) ∈ wp H (sequential (decode_add_immediate rd rn imm12 sh flags op sf)) Q R E ⇔
+    (add_immediate_effect rd rn imm12 sh flags op sf s, contents) ∈ Q ()
+proof (cases sf == 1)
+  case True
+  show ?thesis
+    by (simp only: True decode_add_immediate.def add_immediate_effect.def shifted_immediate.def zeros.def let_in.def
+        sequential_if sequential_bind sequential_unknown wp_bind wp_unknown[OF answers] in_collect bool.case.simps
+        execute_add_subtract_immediate_step[OF register_field_bound register_field_bound
+          register_write_width_sixty_four answers]; simp)
+next
+  case False
+  show ?thesis
+    by (simp only: False decode_add_immediate.def add_immediate_effect.def shifted_immediate.def zeros.def let_in.def
+        sequential_if sequential_bind sequential_unknown wp_bind wp_unknown[OF answers] in_collect bool.case.simps
+        execute_add_subtract_immediate_step[OF register_field_bound register_field_bound
+          register_write_width_thirty_two answers]; simp)
+qed
+
+/// ADD, ADDS, SUB and SUBS (immediate) have a transition from every
+/// configuration, and each ends at the registers of
+/// [`add_subtract_immediate_effect`] with the memory unchanged.
+theorem add_subtract_immediate_transition:
+    fixes α : {dimension}
+      and imm : word α
+  assumes destination: d ≤ 31
+      and source: n ≤ 31
+      and width_supported: register_write_width (width imm)
+    shows (∃events final. machine_transition (execute_add_subtract_immediate d imm n set_flags subtraction)
+        (s, contents) events final) ∧
+      ∀events final. machine_transition (execute_add_subtract_immediate d imm n set_flags subtraction)
+          (s, contents) events final ⇒
+        final = (add_subtract_immediate_effect d imm n set_flags subtraction s, contents)
+proof -
+  have valid: (s, contents) ∈ wp environment (sequential (execute_add_subtract_immediate d imm n set_flags subtraction))
+      (λ_. {(add_subtract_immediate_effect d imm n set_flags subtraction s, contents)}) (λ_. ∅) (λ_. ∅)
+    by (simp only: execute_add_subtract_immediate_step[OF destination source width_supported
+        answers_choices_environment] in_singleton)
+  show ?thesis
+    using machine_transition_wp[OF valid]
+    by (simp only: in_singleton)
+qed
+
+/// Decoded ADD, ADDS, SUB and SUBS (immediate) have a transition from every
+/// configuration, and each ends at the registers of [`add_immediate_effect`]
+/// with the memory unchanged.
+theorem add_immediate_transition:
+  shows (∃events final.
+      machine_transition (decode_add_immediate rd rn imm12 sh flags op sf) (s, contents) events final) ∧
+    ∀events final.
+      machine_transition (decode_add_immediate rd rn imm12 sh flags op sf) (s, contents) events final ⇒
+        final = (add_immediate_effect rd rn imm12 sh flags op sf s, contents)
+proof -
+  have valid: (s, contents) ∈ wp environment (sequential (decode_add_immediate rd rn imm12 sh flags op sf))
+      (λ_. {(add_immediate_effect rd rn imm12 sh flags op sf s, contents)}) (λ_. ∅) (λ_. ∅)
+    by (simp only: decode_add_immediate_step[OF answers_choices_environment] in_singleton)
+  show ?thesis
+    using machine_transition_wp[OF valid]
+    by (simp only: in_singleton)
+qed
+
+/// ADDS (immediate) decodes as ADD does: the encodings differ only in fields
+/// that pass on to the execute function.
+lemma decode_adds_immediate_add:
+  shows decode_adds_immediate rd rn imm12 sh s op sf = decode_add_immediate rd rn imm12 sh s op sf
+by (simp only: decode_adds_immediate.def decode_add_immediate.def)
+
+/// SUB (immediate) decodes as ADD does.
+lemma decode_sub_immediate_add:
+  shows decode_sub_immediate rd rn imm12 sh s op sf = decode_add_immediate rd rn imm12 sh s op sf
+by (simp only: decode_sub_immediate.def decode_add_immediate.def)
+
+/// SUBS (immediate) decodes as ADD does.
+lemma decode_subs_immediate_add:
+  shows decode_subs_immediate rd rn imm12 sh s op sf = decode_add_immediate rd rn imm12 sh s op sf
+by (simp only: decode_subs_immediate.def decode_add_immediate.def)
+
+/// The second operand and carry in that ADD, ADDS, SUB and SUBS (immediate)
+/// pass to the adder: the immediate with no carry, or, when subtracting, its
+/// complement with a carry in.
+lemma add_subtract_immediate_operands:
+  fixes α : {dimension}
+    and imm : word α
+  shows snd (if subtracting then ((1 : word 1), NOT imm) else ((0 : word 1), imm)) =
+      (if subtracting then NOT imm else imm) ∧
+    fst (if subtracting then ((1 : word 1), NOT imm) else ((0 : word 1), imm)) = (if subtracting then 1 else 0)
+by (cases subtracting; simp only: bool.case.simps fst_pair snd_pair)
+
+context ResourceHeap where
+  include Notation
+
+  /// ADD and SUB (immediate) at a supported width: from a precondition that
+  /// forces the source to `first`, the execute function without the flags
+  /// needs the exclusively owned destination and the postcondition once it
+  /// holds, zero-extended, the sum of `first` and the immediate, or their
+  /// difference when subtracting.
+  lemma wp_execute_add_subtract_immediate:
+      fixes α : {dimension}
+        and H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and imm first : word α
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and width_supported: register_write_width (width imm)
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word α) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (if subtracting then first - imm else first + imm) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_add_subtract_immediate (unsigned rd) imm (unsigned rn) False subtracting) {Q}
+  proof -
+    have register: unsigned rn ≠ 31
+      using register_field_below[OF source]
+      by omega
+    have general: unsigned rd ≠ 31
+      using register_field_below[OF destination]
+      by omega
+    have target: (unsigned rd == 31 && notb False) = False
+      by (simp only: equal_other[OF general] false_conjunction)
+    have adder: fst (add_with_carry first (if subtracting then NOT imm else imm) (if subtracting then 1 else 0)) =
+        (if subtracting then first - imm else first + imm)
+      by (cases subtracting; simp only: bool.case.simps add_with_carry_sum add_with_carry_difference)
+    show ?thesis
+      by (simp only: execute_add_subtract_immediate.def let_in.def uncurry_eq with_condition_flags_bits[symmetric];
+        simp only: followed_by.def sequential_bind sequential_if sequential_when when_false
+          equal_other[OF register] target bool.case.simps with_condition_flags_bits[symmetric];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_word[OF width_supported] read_first];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        simp only: add_subtract_immediate_operands adder sequential_pure Expression.bind_pure;
+        rule wp_write_x[OF exclusive destination register_write_width_word[OF width_supported] consumed])
+  qed
+
+  /// ADDS and SUBS (immediate) at a supported width: from a precondition that
+  /// forces the source to `first`, the execute function with the flags needs
+  /// the exclusively owned destination and flags and the postcondition once
+  /// they hold the result and the flags of the adder, which adds the
+  /// immediate, or its complement with a carry in when subtracting.
+  lemma wp_execute_add_subtract_immediate_flags:
+      fixes α : {dimension}
+        and H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and imm first result : word α
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and width_supported: register_write_width (width imm)
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word α) = first
+        and adder: add_with_carry first (if subtracting then NOT imm else imm) (if subtracting then 1 else 0) =
+          (result, flags)
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] resize result ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_add_subtract_immediate (unsigned rd) imm (unsigned rn) True subtracting) {Q}
+  proof -
+    have register: unsigned rn ≠ 31
+      using register_field_below[OF source]
+      by omega
+    have general: unsigned rd ≠ 31
+      using register_field_below[OF destination]
+      by omega
+    have target: (unsigned rd == 31 && notb True) = False
+      by (simp only: equal_other[OF general] false_conjunction)
+    have flagged: P ⊢ 𝒲𝒫[H, machine_interp full] sequential (modify_register pstate (with_condition_flags flags))
+        {λ_. 𝒲𝒫[H, machine_interp full] sequential (write_x (of_nat (unsigned rd)) result) {Q}}
+      by (rule wp_write_flags_x[OF exclusive destination register_write_width_word[OF width_supported] consumed])
+    show ?thesis
+      by (simp only: execute_add_subtract_immediate.def let_in.def uncurry_eq with_condition_flags_bits[symmetric];
+        simp only: followed_by.def sequential_bind sequential_if sequential_when when_true equal_other[OF register]
+          target bool.case.simps with_condition_flags_bits[symmetric];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_word[OF width_supported] read_first];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        simp only: add_subtract_immediate_operands adder fst_pair snd_pair sequential_bind;
+        rule Logic.program_weakest_bind; rule flagged)
+  qed
+
+  /// CMN and CMP (immediate) at a supported width, ADDS and SUBS with the
+  /// zero register as destination: from a precondition that forces the source
+  /// to `first`, the execute function needs only the exclusively owned flags
+  /// and the postcondition once they hold the flags of the adder. The result
+  /// is discarded.
+  lemma wp_execute_add_subtract_immediate_compare:
+      fixes α : {dimension}
+        and H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and imm first : word α
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and source: rn ≠ 31
+        and width_supported: register_write_width (width imm)
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word α) = first
+        and compared: snd (add_with_carry first (if subtracting then NOT imm else imm) (if subtracting then 1 else 0)) =
+          flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_add_subtract_immediate 31 imm (unsigned rn) True subtracting) {Q}
+  proof -
+    have register: unsigned rn ≠ 31
+      using register_field_below[OF source]
+      by omega
+    have target: ((31 : ℕ) == 31 && notb True) = False
+      by (simp only: equal_refl true_conjunction negate_true)
+    show ?thesis
+      by (simp only: execute_add_subtract_immediate.def let_in.def uncurry_eq with_condition_flags_bits[symmetric];
+        simp only: followed_by.def sequential_bind sequential_if sequential_when when_true equal_other[OF register]
+          target bool.case.simps with_condition_flags_bits[symmetric];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_word[OF width_supported] read_first];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        simp only: add_subtract_immediate_operands compared sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule wp_write_flags_zero[OF exclusive register_write_width_word[OF width_supported] consumed])
+  qed
+
+  /// ADD Xd, Xn, #imm on 64-bit registers: from a precondition that forces the
+  /// source to `first`, the instruction needs the exclusively owned destination
+  /// and the postcondition once it holds the sum of the source and the shifted
+  /// immediate.
+  lemma wp_decode_add_immediate_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old first : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] (first + shifted_immediate imm12 sh) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_add_immediate rd rn imm12 sh 0 0 1) {Q}
+  by (simp only: decode_add_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate[where old = old, OF enabled valid exclusive destination source
+      register_write_width_sixty_four read_first];
+    simp only: bool.case.simps resize_self; rule consumed)
+
+  /// ADD Wd, Wn, #imm on 32-bit registers: from a precondition that forces the
+  /// source to `first`, the instruction needs the exclusively owned destination
+  /// and the postcondition once it holds, zero-extended, the sum of the source
+  /// and the shifted immediate.
+  lemma wp_decode_add_immediate_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and first : word 32
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize (first + shifted_immediate imm12 sh) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_add_immediate rd rn imm12 sh 0 0 0) {Q}
+  by (simp only: decode_add_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate[where old = old, OF enabled valid exclusive destination source
+      register_write_width_thirty_two read_first];
+    simp only: bool.case.simps; rule consumed)
+
+  /// SUB Xd, Xn, #imm on 64-bit registers: from a precondition that forces the
+  /// source to `first`, the instruction needs the exclusively owned destination
+  /// and the postcondition once it holds the source less the shifted immediate.
+  lemma wp_decode_sub_immediate_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old first : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] (first - shifted_immediate imm12 sh) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_sub_immediate rd rn imm12 sh 0 1 1) {Q}
+  by (simp only: decode_sub_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate[where old = old, OF enabled valid exclusive destination source
+      register_write_width_sixty_four read_first];
+    simp only: bool.case.simps resize_self; rule consumed)
+
+  /// SUB Wd, Wn, #imm on 32-bit registers: from a precondition that forces the
+  /// source to `first`, the instruction needs the exclusively owned destination
+  /// and the postcondition once it holds, zero-extended, the source less the
+  /// shifted immediate.
+  lemma wp_decode_sub_immediate_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and first : word 32
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize (first - shifted_immediate imm12 sh) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_sub_immediate rd rn imm12 sh 0 1 0) {Q}
+  by (simp only: decode_sub_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate[where old = old, OF enabled valid exclusive destination source
+      register_write_width_thirty_two read_first];
+    simp only: bool.case.simps; rule consumed)
+
+  /// ADDS Xd, Xn, #imm on 64-bit registers: from a precondition that forces the
+  /// source to `first`, the instruction needs the exclusively owned destination
+  /// and flags and the postcondition once they hold the sum of the source and
+  /// the shifted immediate and its flags.
+  lemma wp_decode_adds_immediate_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old first sum : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and added: add_with_carry first (shifted_immediate imm12 sh) 0 = (sum, flags)
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] sum ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_adds_immediate rd rn imm12 sh 1 0 1) {Q}
+  by (simp only: decode_adds_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate_flags[where old = old and nzcv = nzcv and result = sum and
+      flags = flags, OF enabled valid exclusive destination source register_write_width_sixty_four read_first];
+    simp only: bool.case.simps resize_self added consumed)
+
+  /// ADDS Wd, Wn, #imm on 32-bit registers: from a precondition that forces the
+  /// source to `first`, the instruction needs the exclusively owned destination
+  /// and flags and the postcondition once they hold, zero-extended, the sum of
+  /// the source and the shifted immediate and its flags.
+  lemma wp_decode_adds_immediate_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and first sum : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and added: add_with_carry first (shifted_immediate imm12 sh) 0 = (sum, flags)
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] resize sum ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_adds_immediate rd rn imm12 sh 1 0 0) {Q}
+  by (simp only: decode_adds_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate_flags[where old = old and nzcv = nzcv and result = sum and
+      flags = flags, OF enabled valid exclusive destination source register_write_width_thirty_two read_first];
+    simp only: bool.case.simps added consumed)
+
+  /// SUBS Xd, Xn, #imm on 64-bit registers: from a precondition that forces the
+  /// source to `first`, the instruction needs the exclusively owned destination
+  /// and flags and the postcondition once they hold the source less the shifted
+  /// immediate and its flags.
+  lemma wp_decode_subs_immediate_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old first difference : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and subtracted: add_with_carry first (NOT (shifted_immediate imm12 sh)) 1 = (difference, flags)
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] difference ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_subs_immediate rd rn imm12 sh 1 1 1) {Q}
+  by (simp only: decode_subs_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate_flags[where old = old and nzcv = nzcv and result = difference and
+      flags = flags, OF enabled valid exclusive destination source register_write_width_sixty_four read_first];
+    simp only: bool.case.simps resize_self subtracted consumed)
+
+  /// SUBS Wd, Wn, #imm on 32-bit registers: from a precondition that forces the
+  /// source to `first`, the instruction needs the exclusively owned destination
+  /// and flags and the postcondition once they hold, zero-extended, the source
+  /// less the shifted immediate and its flags.
+  lemma wp_decode_subs_immediate_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and first difference : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and subtracted: add_with_carry first (NOT (shifted_immediate imm12 sh)) 1 = (difference, flags)
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] resize difference ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_subs_immediate rd rn imm12 sh 1 1 0) {Q}
+  by (simp only: decode_subs_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate_flags[where old = old and nzcv = nzcv and result = difference and
+      flags = flags, OF enabled valid exclusive destination source register_write_width_thirty_two read_first];
+    simp only: bool.case.simps subtracted consumed)
+
+  /// CMN Xn, #imm on 64-bit registers, ADDS with the zero register as
+  /// destination: from a precondition that forces the source to `first`, the
+  /// instruction needs only the exclusively owned flags and the postcondition
+  /// once they hold the flags of the sum of the source and the shifted
+  /// immediate.
+  lemma wp_decode_cmn_immediate_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and first : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and compared: snd (add_with_carry first (shifted_immediate imm12 sh) 0) = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_adds_immediate 31 rn imm12 sh 1 0 1) {Q}
+  by (simp only: decode_adds_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] register_field_thirty_one bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate_compare[where nzcv = nzcv and flags = flags, OF enabled valid exclusive
+      source register_write_width_sixty_four read_first];
+    simp only: bool.case.simps compared consumed)
+
+  /// CMN Wn, #imm on 32-bit registers, ADDS with the zero register as
+  /// destination: from a precondition that forces the source to `first`, the
+  /// instruction needs only the exclusively owned flags and the postcondition
+  /// once they hold the flags of the sum of the source and the shifted
+  /// immediate.
+  lemma wp_decode_cmn_immediate_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and first : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and compared: snd (add_with_carry first (shifted_immediate imm12 sh) 0) = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_adds_immediate 31 rn imm12 sh 1 0 0) {Q}
+  by (simp only: decode_adds_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] register_field_thirty_one bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate_compare[where nzcv = nzcv and flags = flags, OF enabled valid exclusive
+      source register_write_width_thirty_two read_first];
+    simp only: bool.case.simps compared consumed)
+
+  /// CMP Xn, #imm on 64-bit registers, SUBS with the zero register as
+  /// destination: from a precondition that forces the source to `first`, the
+  /// instruction needs only the exclusively owned flags and the postcondition
+  /// once they hold the flags of the source less the shifted immediate.
+  lemma wp_decode_cmp_immediate_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and first : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and compared: snd (add_with_carry first (NOT (shifted_immediate imm12 sh)) 1) = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_subs_immediate 31 rn imm12 sh 1 1 1) {Q}
+  by (simp only: decode_subs_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] register_field_thirty_one bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate_compare[where nzcv = nzcv and flags = flags, OF enabled valid exclusive
+      source register_write_width_sixty_four read_first];
+    simp only: bool.case.simps compared consumed)
+
+  /// CMP Wn, #imm on 32-bit registers, SUBS with the zero register as
+  /// destination: from a precondition that forces the source to `first`, the
+  /// instruction needs only the exclusively owned flags and the postcondition
+  /// once they hold the flags of the source less the shifted immediate.
+  lemma wp_decode_cmp_immediate_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and first : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and source: rn ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and compared: snd (add_with_carry first (NOT (shifted_immediate imm12 sh)) 1) = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_subs_immediate 31 rn imm12 sh 1 1 0) {Q}
+  by (simp only: decode_subs_immediate.def shifted_immediate.def[symmetric] let_in.def equal_refl
+      equal_other[OF zero_ne_one] register_field_thirty_one bool.case.simps zeros.def sequential_bind;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule wp_execute_add_subtract_immediate_compare[where nzcv = nzcv and flags = flags, OF enabled valid exclusive
+      source register_write_width_thirty_two read_first];
+    simp only: bool.case.simps compared consumed)
+end

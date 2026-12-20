@@ -1,0 +1,303 @@
+/// CCMP and CCMN on the Sail-generated Arm specification.
+///
+/// The conditional comparisons test a condition
+/// ([`theory@Language.AArch64.ProgramLogic.Condition`]). When it holds, they
+/// compare `X[n]` with `X[m]`, or with a five-bit immediate, and set the
+/// condition flags from the comparison: CCMP adds the complement of the second
+/// operand with a carry in, as CMP does, and CCMN adds the operand itself, as
+/// CMN does. Otherwise they set the flags to the immediate `nzcv` field. Either
+/// way they then record the instruction in the statistical-profiling sample
+/// when one is in flight ([`ResourceHeap.wp_sample_other_operation`]). The
+/// flags they set, as a function of the flags they find, are
+/// [`conditional_compare`]. CCMN decodes as CCMP does
+/// ([`decode_ccmn_register_ccmp`], [`decode_ccmn_immediate_ccmp`]), so the
+/// decoded rules are stated for CCMP.
+///
+/// Each rule is a weakest-precondition entailment of
+/// [`theory@Logic.Separation.Language.Program`], composed from the accessor
+/// rules of [`theory@Language.AArch64.ProgramLogic.Accessors`] and
+/// [`ResourceHeap.wp_condition_holds_of`]. From a precondition that
+/// forces the source registers, the instruction needs the exclusively owned
+/// flags and the postcondition once they hold [`conditional_compare`] of
+/// their old value. The owned flags also force the outcome of the condition
+/// ([`ResourceHeap.condition_reads`]). There is a rule for the register form
+/// on 64-bit and on 32-bit registers
+/// ([`ResourceHeap.wp_execute_compare_register_x`],
+/// [`ResourceHeap.wp_execute_compare_register_w`]), and one for the
+/// immediate form at any supported width
+/// ([`ResourceHeap.wp_execute_compare_immediate`]). The decoded rules follow
+/// from them; each has the literal `sf` field of its width in its conclusion, which selects
+/// it from the decoder's literal width alone.
+/// The handler must answer the unspecified choice made by the condition test.
+theory Language.AArch64.ProgramLogic.Instructions.ConditionalCompare.Basic where
+
+open import Algebra.Ring.Basic
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Word.Bit
+open import Data.Word.Bitwise
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Condition
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Lenses.Direct
+open import Language.AArch64.Specification.State.Lenses.Groups.StatisticalProfiling
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The condition flags that CCMP or CCMN sets when it finds the flags
+/// `flags`. When the condition `cond` holds of `flags`
+/// ([`condition_holds_of`]), they are the flags of
+/// [`add_with_carry`] comparing `first` with `second`: CCMP (`subtraction`
+/// set) adds the complement of `second` with a carry in, and CCMN adds
+/// `second` with none. Otherwise they are the instruction's immediate flags
+/// `nzcv`.
+def conditional_compare : dimension α ⇒ word 4 → bool → word 4 → word 4 → word α → word α → word 4 where
+  conditional_compare cond subtraction nzcv flags first second =
+    if condition_holds_of cond flags then
+      let (carry_in, operand) = (if subtraction then ((1 : word 1), NOT second) else ((0 : word 1), second)) in
+      snd (add_with_carry first operand carry_in)
+    else nzcv
+
+/// CCMN (register) decodes as CCMP (register) does: the encodings differ
+/// only in the `op` field, which both pass on to the execute function.
+lemma decode_ccmn_register_ccmp:
+  shows decode_ccmn_register nzcv rn cond rm op sf = decode_ccmp_register nzcv rn cond rm op sf
+by (simp only: decode_ccmn_register.def decode_ccmp_register.def)
+
+/// CCMN (immediate) decodes as CCMP (immediate) does.
+lemma decode_ccmn_immediate_ccmp:
+  shows decode_ccmn_immediate nzcv rn cond imm op sf = decode_ccmp_immediate nzcv rn cond imm op sf
+by (simp only: decode_ccmn_immediate.def decode_ccmp_immediate.def)
+
+context ResourceHeap where
+  include Notation
+
+  /// Setting the condition flags to `flags` and then recording the
+  /// instruction in the statistical-profiling sample, as the conditional
+  /// comparisons end, needs the exclusively owned flags and the postcondition
+  /// once they hold their new value `new`, which `flags` computes.
+  lemma wp_write_flags_sample:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and old flags new : word 4
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and consumed: P ⊢ NZCV ↦[full] old ⋆ (NZCV ↦[full] new −∗ Q ())
+        and computed: flags = new
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (modify_register pstate (with_condition_flags flags) ≫
+          (let in_flight ← read_register spe_sample_in_flight in
+             when in_flight (spe_sample_add_op_other True taken))) {Q}
+  by (simp only: computed followed_by.def sequential_bind; rule Logic.program_weakest_bind;
+    rule Logic.program_weakest_consequence[OF wp_write_flags[OF exclusive consumed]];
+    rule unit.induct; rule wp_sample_other_operation; rule subset_refl)
+
+  /// CCMP and CCMN (register) on 64-bit registers: from a precondition that
+  /// forces the sources to `first` and `second`, the instruction needs the
+  /// exclusively owned flags and the postcondition once they hold
+  /// [`conditional_compare`] of their old value `old`.
+  lemma wp_execute_compare_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and first second : word 64
+        and cond nzcv old : word 4
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and answers: answers_choices H
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ NZCV ↦[full] old ⋆
+          (NZCV ↦[full] conditional_compare cond subtraction nzcv old first second −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_compare_register cond 64 nzcv (unsigned rm) (unsigned rn) subtraction) {Q}
+  by (simp only: execute_compare_register.def data_size_sixty_four bool.case.simps sequential_bind sequential_if
+      with_condition_flags_bits[symmetric];
+    rule Logic.program_weakest_bind;
+    rule wp_condition_holds_of[OF answers
+      Logic.forces_entails[OF consumed Logic.forces_left[OF condition_reads]]];
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_if; intro;
+    try (rule Logic.program_weakest_bind;
+      rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+      rule Logic.program_weakest_bind;
+      rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_second]);
+    simp only: sequential_pure; rule Logic.program_weakest_pure; simp only: let_in.def uncurry_pair uncurry_eq;
+    rule wp_write_flags_sample[OF exclusive consumed]; simp add: conditional_compare.def let_in.def uncurry_eq)
+
+  /// CCMP and CCMN (register) on 32-bit registers: as on 64-bit registers,
+  /// with the low words of the sources.
+  lemma wp_execute_compare_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and first second : word 32
+        and cond nzcv old : word 4
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and answers: answers_choices H
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ NZCV ↦[full] old ⋆
+          (NZCV ↦[full] conditional_compare cond subtraction nzcv old first second −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_compare_register cond 32 nzcv (unsigned rm) (unsigned rn) subtraction) {Q}
+  by (simp only: execute_compare_register.def equal_refl bool.case.simps sequential_bind sequential_if
+      with_condition_flags_bits[symmetric];
+    rule Logic.program_weakest_bind;
+    rule wp_condition_holds_of[OF answers
+      Logic.forces_entails[OF consumed Logic.forces_left[OF condition_reads]]];
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_if; intro;
+    try (rule Logic.program_weakest_bind;
+      rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+      rule Logic.program_weakest_bind;
+      rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_second]);
+    simp only: sequential_pure; rule Logic.program_weakest_pure; simp only: let_in.def uncurry_pair uncurry_eq;
+    rule wp_write_flags_sample[OF exclusive consumed]; simp add: conditional_compare.def let_in.def uncurry_eq)
+
+  /// CCMP and CCMN (immediate) at a supported width: from a precondition that
+  /// forces the source to `first`, comparing it with `immediate` needs the
+  /// exclusively owned flags and the postcondition once they hold
+  /// [`conditional_compare`] of their old value `old`.
+  lemma wp_execute_compare_immediate:
+      fixes α : {dimension}
+        and H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and first immediate : word α
+        and cond nzcv old : word 4
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and answers: answers_choices H
+        and readable: register_read_width (dimension_of (univ : set α))
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word α) = first
+        and consumed: P ⊢ NZCV ↦[full] old ⋆
+          (NZCV ↦[full] conditional_compare cond subtraction nzcv old first immediate −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_compare_immediate cond nzcv immediate (unsigned rn) subtraction) {Q}
+  by (simp only: execute_compare_immediate.def let_in.def sequential_bind
+      sequential_if with_condition_flags_bits[symmetric];
+    rule Logic.program_weakest_bind;
+    rule wp_condition_holds_of[OF answers
+      Logic.forces_entails[OF consumed Logic.forces_left[OF condition_reads]]];
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_if; intro;
+    try (rule Logic.program_weakest_bind; rule wp_read_x[OF register_field_bound readable read_first]);
+    simp only: sequential_pure; rule Logic.program_weakest_pure; simp only: let_in.def uncurry_pair uncurry_eq;
+    rule wp_write_flags_sample[OF exclusive consumed]; simp add: conditional_compare.def let_in.def uncurry_eq)
+
+  /// Decoded CCMP (register) on 64-bit registers, with `sf` set:
+  /// [`ResourceHeap.wp_execute_compare_register_x`] at its register fields,
+  /// subtracting when `op` is set. By [`decode_ccmn_register_ccmp`] it covers
+  /// CCMN (register) too.
+  lemma wp_decode_ccmp_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and first second : word 64
+        and cond nzcv old : word 4
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and answers: answers_choices H
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ NZCV ↦[full] old ⋆
+          (NZCV ↦[full] conditional_compare cond (op == 1) nzcv old first second −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ccmp_register nzcv rn cond rm op 1) {Q}
+  by (simp only: decode_ccmp_register.def let_in.def equal_refl bool.case.simps;
+    rule wp_execute_compare_register_x[OF exclusive answers read_first read_second consumed])
+
+  /// Decoded CCMP (register) on 32-bit registers, with `sf` clear:
+  /// [`ResourceHeap.wp_execute_compare_register_w`] at its register fields.
+  lemma wp_decode_ccmp_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and first second : word 32
+        and cond nzcv old : word 4
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and answers: answers_choices H
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ NZCV ↦[full] old ⋆
+          (NZCV ↦[full] conditional_compare cond (op == 1) nzcv old first second −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ccmp_register nzcv rn cond rm op 0) {Q}
+  by (simp only: decode_ccmp_register.def let_in.def equal_other[OF zero_ne_one] bool.case.simps;
+    rule wp_execute_compare_register_w[OF exclusive answers read_first read_second consumed])
+
+  /// Decoded CCMP (immediate) on 64-bit registers, with `sf` set:
+  /// [`ResourceHeap.wp_execute_compare_immediate`] with the five-bit immediate
+  /// zero-extended. By [`decode_ccmn_immediate_ccmp`] it covers CCMN
+  /// (immediate) too.
+  lemma wp_decode_ccmp_immediate_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn imm : word 5
+        and first : word 64
+        and cond nzcv old : word 4
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and answers: answers_choices H
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and consumed: P ⊢ NZCV ↦[full] old ⋆
+          (NZCV ↦[full] conditional_compare cond (op == 1) nzcv old first (resize imm) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ccmp_immediate nzcv rn cond imm op 1) {Q}
+  by (simp only: decode_ccmp_immediate.def let_in.def equal_refl bool.case.simps;
+    rule wp_execute_compare_immediate[OF exclusive answers register_read_width_sixty_four
+      read_first consumed])
+
+  /// Decoded CCMP (immediate) on 32-bit registers, with `sf` clear:
+  /// [`ResourceHeap.wp_execute_compare_immediate`] with the five-bit immediate
+  /// zero-extended.
+  lemma wp_decode_ccmp_immediate_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn imm : word 5
+        and first : word 32
+        and cond nzcv old : word 4
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and answers: answers_choices H
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and consumed: P ⊢ NZCV ↦[full] old ⋆
+          (NZCV ↦[full] conditional_compare cond (op == 1) nzcv old first (resize imm) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ccmp_immediate nzcv rn cond imm op 0) {Q}
+  by (simp only: decode_ccmp_immediate.def let_in.def equal_other[OF zero_ne_one] bool.case.simps;
+    rule wp_execute_compare_immediate[OF exclusive answers register_read_width_thirty_two
+      read_first consumed])
+end

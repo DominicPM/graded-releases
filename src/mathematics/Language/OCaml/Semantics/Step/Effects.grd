@@ -1,0 +1,459 @@
+/// The steps of OCaml's effect handlers: performing an effect, which
+/// captures the frames up to the innermost handler of effects, handling it,
+/// and resuming or discontinuing the captured continuation at most once.
+///
+/// OCaml 5.5.1 has two kinds of handler, and the machine has a frame for
+/// each. A `match` or `try` with effect cases `effect p, k -> e` is a
+/// [`Handler`] frame whose cases include an effect case. The deep handlers
+/// of the standard library, `Effect.Deep.match_with` and
+/// `Effect.Deep.try_with`, and the shallow ones of `Effect.Shallow` run a
+/// computation on a stack allocated by the primitive `caml_alloc_stack`
+/// from three functions, for a value returned, an exception raised and an
+/// effect performed; the bottom of such a stack is a [`DeepHandler`]
+/// frame. The functions
+/// `continue`, `discontinue`, `match_with`, `continue_with` and the rest of
+/// the module `Effect` are OCaml source in the standard library, over the
+/// primitives that this theory gives meaning to:
+///
+/// | Primitive | Meaning |
+/// | --- | --- |
+/// | `%perform` | perform an effect |
+/// | `caml_alloc_stack` | a new stack with a deep handler at its bottom |
+/// | `%runstack` | apply a function on top of a stack |
+/// | `%resume` | the same for a continuation's stack; none raises `Effect.Continuation_already_resumed` |
+/// | `caml_continuation_use_noexc` | take a continuation's stack, or none if it was resumed |
+/// | `caml_continuation_use_and_update_handler_noexc` | the same, with the handler at the bottom replaced |
+/// | `%reperform` | perform an effect again, above the frames of a continuation's last fiber |
+/// | `caml_get_continuation_callstack` | a continuation's backtrace, which is empty |
+///
+/// Performing an effect captures the frames one by one in the control
+/// [`Perform`], up to the innermost frame that handles effects. There the
+/// captured frames, with the handler's frame itself, become a stack: a
+/// [`StackBlock`] in the memory, a value [`Stack`], so that the handler is
+/// deep and handles the effects of the resumed computation too. The effect
+/// is then [`Captured`], and a [`ContinuationBlock`] is allocated for it,
+/// as in the runtime: its first cell holds the stack until the
+/// continuation is resumed, when it is taken atomically and replaced by
+/// [`NoStack`], so that a continuation is resumed at most once, even by
+/// racing domains; its second, fixed, cell holds the stack of the
+/// continuation's last fiber, which the standard library reads with
+/// `%field1`. A deep handler applies its effect function to the effect,
+/// the continuation and that stack. The function runs below the handler:
+/// on the frames under its frame, with the handler gone. A `match` or
+/// `try` searches its cases for the effect with its continuation, as
+/// [`selects`] does, below its frame too; when no effect case selects the
+/// effect, it is performed again above the frames of the continuation,
+/// which the next handler captures. An effect that reaches the bottom of a
+/// thread with no handler raises `Effect.Unhandled` where it was
+/// performed, with every frame restored, so that the exception handlers in
+/// between see it.
+///
+/// The runtime keeps one continuation object while an effect is performed
+/// again and extends it in place; the machine gives the next handler a new
+/// stack holding all the frames and a new continuation, and leaves the
+/// declined continuation unused. The standard library never keeps a
+/// declined continuation, so the difference is invisible to programs that
+/// use it. Likewise the runtime replaces the handler of a continuation's
+/// last fiber in place, where the machine allocates a stack with the new
+/// handler. The exceptions the runtime raises,
+/// `Effect.Unhandled` and `Effect.Continuation_already_resumed`, are those
+/// that the module `Effect` registers by `Callback.register_exception`;
+/// when none is registered the runtime fails fatally, and the machine is
+/// stuck.
+///
+/// The steps come in the layers of
+/// [`theory@Language.OCaml.Semantics.Step.Core`]: head steps
+/// [`effect_head_step`] change only the control and the frames, inspecting
+/// steps [`effect_inspecting_step`] also read immutable memory and the
+/// registered values, access steps [`effect_access_step`] make exactly one
+/// memory access, and [`effect_step`] lifts them to threads. The bundle
+/// [`EffectStepNotation`] prints them in the forms of [`MachineNotation`].
+///
+/// Effects claim the configurations their steps start from
+/// ([`effect_claims`], [`effect_step_claimed`]): calls of the primitives
+/// that [`effect_primitives`] names, performing and captured effects, the
+/// matching of a performed effect against a handler's cases, and returns
+/// and raises into the frames of handlers and continuations.
+theory Language.OCaml.Semantics.Step.Effects where
+
+open import Data.Boolean.Basic
+open import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Container
+open import Data.List.Equality
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Language.Memory.Basic
+open import Language.Memory.Sequential
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Terms
+
+section Stacks and continuations
+
+/// The frames that handle effects: a [`Handler`] with an effect case, and
+/// the [`DeepHandler`] at the bottom of a stack.
+fun handles_effects : frame α → prop where
+  handles_effects (Handler sym cases env) = ∃c ← cases. ∃t. c = node (Component EffectCase) [t] |
+  handles_effects (DeepHandler on_value on_exception on_effect) = ⊤ |
+  handles_effects f = ⊥
+
+/// The frames of the stack held by a block of the memory `m`.
+def stack_frames : machine_memory σ ν α → σ → block → stack α → prop where
+  stack_frames M m b frames = ∃n. header M m b = Just (StackBlock frames, n)
+
+/// The cells of a new continuation of the stack `s`: the stack, until the
+/// continuation is resumed, and, fixed, the stack of its last fiber.
+def continuation_cells : block → list (discipline × maybe (value α)) where
+  continuation_cells s = [(Ordinary, Just (Stack s)); (Fixed, Just (Stack s))]
+
+/// The stack of the last fiber of the continuation `k` in the memory `m`,
+/// which its second cell holds.
+def last_fiber : machine_memory σ ν α → σ → block → block → prop where
+  last_fiber M m k s = fixed_content M m (mk_location k 1) = Just (Stack s)
+
+/// Taking the stack of a continuation: a stack is replaced by no stack,
+/// and no stack stays as it is.
+def take_stack : value α → maybe (value α) → prop where
+  take_stack v w = v ≠ NoStack ∧ w = Just NoStack ∨ v = NoStack ∧ w = Nothing
+
+/// The exception registered with the runtime by the name, applied to
+/// arguments in place of those it was registered with: `Effect.Unhandled`
+/// is registered applied to a placeholder effect and raised applied to the
+/// effect performed.
+def registered_exception : list (string × value α) → string → list (value α) → value α → prop where
+  registered_exception named text arguments exception =
+    ∃slot placeholders. lookup text named = Just (Structured (ExtensionShape slot) placeholders) ∧
+      length placeholders = length arguments ∧ exception = Structured (ExtensionShape slot) arguments
+
+context includes MachineNotation where
+
+  section Head steps
+
+  /// `⟨c; K⟩ ⟶[effect_head_step] ⟨c'; K'⟩`: the control `c` with the frames
+  /// `K` may take a step of effect handling to `c'` with `K'`, whatever the
+  /// memory, the state and the rest of the thread.
+  ///
+  /// The rules are:
+  /// - `%perform` performs its effect;
+  /// - an effect captures a frame that does not handle effects;
+  /// - a deep handler applies its value function to the value returned and
+  ///   its exception function to the exception raised, below its frame.
+  inductive effect_head_step : configuration_step α where
+    ⟨Calling "%perform" [v]; K⟩ ⟶[effect_head_step] ⟨Perform v []; K⟩ |
+    ¬handles_effects f ⇒
+      ⟨Perform v inner; f # K⟩ ⟶[effect_head_step] ⟨Perform v (inner ++ [f]); K⟩ |
+    ⟨Return v; DeepHandler on_value on_exception on_effect # K⟩ ⟶[effect_head_step]
+      ⟨Applying on_value [v]; K⟩ |
+    ⟨Raise v; DeepHandler on_value on_exception on_effect # K⟩ ⟶[effect_head_step]
+      ⟨Applying on_exception [v]; K⟩
+
+  section Inspecting steps
+
+  /// `⟨c; K⟩ ⟶[effect_inspecting_step M m slots units named] ⟨c'; K'⟩`:
+  /// the control `c` with the frames `K` may step to `c'` with `K'` after
+  /// inspecting the memory `m` of the model `M`, the slots `slots` of the
+  /// predefined exceptions, the modules `units` of the compilation units
+  /// linked so far and the values `named` registered with the runtime,
+  /// changing none of them.
+  ///
+  /// The rules are:
+  /// - a search among the effect cases of a `match` or `try` that no case
+  ///   selects performs the effect again, above the frames of the last fiber
+  ///   of its continuation;
+  /// - an effect with no frame left raises `Effect.Unhandled` of it, with
+  ///   the frames it captured restored;
+  /// - `%runstack` and `%resume` apply a function to an argument above the
+  ///   frames of a stack, and `%resume` of no stack raises
+  ///   `Effect.Continuation_already_resumed`;
+  /// - `%reperform` performs an effect again, above the frames of the last
+  ///   fiber of a continuation.
+  inductive effect_inspecting_step (M : machine_memory σ ν α) (m : σ) (slots : exception_slots)
+      (units : linked_modules α) (named : list (string × value α)) : eq α ⇒ configuration_step α where
+    selects (inspection_of M m slots units (search_environment search) loads) (search_cases search)
+        (search_scrutinee search) Exhausted ⇒
+      search_kind search = EffectCases k ⇒
+      search_scrutinee search = Performed v c ⇒
+      last_fiber M m k s ⇒
+      stack_frames M m s frames ⇒
+      ⟨Matching search loads; K⟩ ⟶[effect_inspecting_step] ⟨Perform v frames; K⟩ |
+    registered_exception named "Effect.Unhandled" [v] x ⇒
+      ⟨Perform v inner; []⟩ ⟶[effect_inspecting_step] ⟨Raise x; inner⟩ |
+    stack_frames M m s frames ⇒
+      ⟨Calling "%runstack" [Stack s; f; v]; K⟩ ⟶[effect_inspecting_step] ⟨Applying f [v]; frames ++ K⟩ |
+    stack_frames M m s frames ⇒
+      ⟨Calling "%resume" [Stack s; f; v; fiber]; K⟩ ⟶[effect_inspecting_step]
+        ⟨Applying f [v]; frames ++ K⟩ |
+    registered_exception named "Effect.Continuation_already_resumed" [] x ⇒
+      ⟨Calling "%resume" [NoStack; f; v; fiber]; K⟩ ⟶[effect_inspecting_step] ⟨Raise x; K⟩ |
+    stack_frames M m s frames ⇒
+      ⟨Calling "%reperform" [v; k; Stack s]; K⟩ ⟶[effect_inspecting_step] ⟨Perform v frames; K⟩
+
+  section Access steps
+
+  /// `⟨c; K; m; V⟩ ⟶[effect_access_step M] ⟨c'; K'; m'; V'⟩`: the control
+  /// `c` with the frames `K` may step to `c'` with `K'` by exactly one
+  /// access of the memory model `M`, from the memory `m` and the thread's
+  /// view `V` to `m'` and `V'`.
+  ///
+  /// The rules are:
+  /// - an effect reaching a frame that handles effects allocates the stack
+  ///   of the frames captured and that frame, and is then [`Captured`];
+  /// - a captured effect allocates a continuation of its stack: a `match`
+  ///   or `try` with effect cases then searches its cases for the effect
+  ///   with the continuation, and a deep handler applies its effect function
+  ///   to the effect, the continuation and the stack of its last fiber, both
+  ///   below their frames;
+  /// - `caml_alloc_stack` allocates a stack holding a deep handler;
+  /// - `caml_continuation_use_noexc` takes the stack of a continuation,
+  ///   answering it, or no stack if the continuation was resumed before;
+  /// - `caml_continuation_use_and_update_handler_noexc` allocates a stack of
+  ///   the frames of a continuation's last fiber with the deep handler at
+  ///   its bottom replaced, and a [`Consume`] frame then takes the stack of
+  ///   the continuation, answering the new stack, or no stack if the
+  ///   continuation was resumed before;
+  /// - `caml_get_continuation_callstack` allocates an empty backtrace.
+  inductive effect_access_step (M : machine_memory σ ν α) : access_relation α σ ν where
+    handles_effects f ⇒
+      memory_step M m V (Allocate (StackBlock (inner ++ [f])) []) m' V' (Allocated s) ⇒
+      ⟨Perform v inner; f # K; m; V⟩ ⟶[effect_access_step] ⟨Captured v s; f # K; m'; V'⟩ |
+    memory_step M m V (Allocate ContinuationBlock (continuation_cells s)) m' V' (Allocated k) ⇒
+      ⟨Captured v s; Handler sym cases env # K; m; V⟩ ⟶[effect_access_step]
+        ⟨Matching (mk_case_search sym (EffectCases k) (Performed v (Reference k)) cases env) []; K; m'; V'⟩ |
+    memory_step M m V (Allocate ContinuationBlock (continuation_cells s)) m' V' (Allocated k) ⇒
+      ⟨Captured v s; DeepHandler on_value on_exception on_effect # K; m; V⟩ ⟶[effect_access_step]
+        ⟨Applying on_effect [v; Reference k; Stack s]; K; m'; V'⟩ |
+    memory_step M m V (Allocate (StackBlock [DeepHandler on_value on_exception on_effect]) []) m' V'
+        (Allocated s) ⇒
+      ⟨Calling "caml_alloc_stack" [on_value; on_exception; on_effect]; K; m; V⟩ ⟶[effect_access_step]
+        ⟨Return (Stack s); K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location k 0) take_stack) m' V' (Updated u w) ⇒
+      ⟨Calling "caml_continuation_use_noexc" [Reference k]; K; m; V⟩ ⟶[effect_access_step]
+        ⟨Return u; K; m'; V'⟩ |
+    last_fiber M m k s₀ ⇒
+      stack_frames M m s₀ (frames ++ [DeepHandler on_value₀ on_exception₀ on_effect₀]) ⇒
+      memory_step M m V (Allocate (StackBlock (frames ++ [DeepHandler on_value on_exception on_effect])) [])
+        m' V' (Allocated s) ⇒
+      ⟨Calling "caml_continuation_use_and_update_handler_noexc"
+          [Reference k; on_value; on_exception; on_effect]; K; m; V⟩ ⟶[effect_access_step]
+        ⟨Return (Stack s); Consume k # K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location k 0) take_stack) m' V' (Updated (Stack s₀) w) ⇒
+      ⟨Return v; Consume k # K; m; V⟩ ⟶[effect_access_step] ⟨Return v; K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location k 0) take_stack) m' V' (Updated NoStack w) ⇒
+      ⟨Return v; Consume k # K; m; V⟩ ⟶[effect_access_step] ⟨Return NoStack; K; m'; V'⟩ |
+    memory_step M m V (Allocate ArrayBlock []) m' V' (Allocated b) ⇒
+      ⟨Calling "caml_get_continuation_callstack" [k; depth]; K; m; V⟩ ⟶[effect_access_step]
+        ⟨Return (Reference b); K; m'; V'⟩
+
+  section Effect steps
+
+  /// `(t, s) ⟶[effect_step p M] (t', s') ⊳ forks`: under the policy `p` and
+  /// the memory model `M`, the thread `t` in the state `s` may take a step
+  /// of effect handling to the thread `t'` in the state `s'`, starting the
+  /// threads `forks`.
+  ///
+  /// A head step and an inspecting step change only the control and the
+  /// frames of the thread, an access step also its view and the memory of
+  /// the state, and none starts a thread.
+  inductive effect_step (p : policy α) (M : machine_memory σ ν α) : eq α ⇒ thread_relation α σ ν where
+    ⟨c; K⟩ ⟶[effect_head_step] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[effect_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K⟩ ⟶[effect_inspecting_step M (state_memory s) (predefined_slots s) (linked_units s) (named_values s)]
+        ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[effect_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K; state_memory s; V⟩ ⟶[effect_access_step M] ⟨c'; K'; m'; V'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[effect_step]
+        (mk_thread c' K' V' domain storage, with_state_memory m' s) ⊳ []
+
+  section Properties
+
+  /// A step of effect handling starts no thread.
+  lemma effect_step_forks:
+      fixes α : {eq}
+    assumes (t, s) ⟶[effect_step p M] (t', s') ⊳ forks
+      shows forks = []
+  using assms
+  by (auto simp: effect_step.cases)
+
+  /// A head step of effect handling starts from no finished control.
+  lemma effect_head_step_unfinished:
+    assumes ⟨c; K⟩ ⟶[effect_head_step] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: effect_head_step.cases finished.simps)
+
+  /// An inspecting step of effect handling starts from no finished
+  /// control.
+  lemma effect_inspecting_step_unfinished:
+      fixes α : {eq}
+    assumes ⟨c; K⟩ ⟶[effect_inspecting_step M m slots units named] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: effect_inspecting_step.cases finished.simps)
+
+  /// An access step of effect handling starts from no finished control.
+  lemma effect_access_step_unfinished:
+    assumes ⟨c; K; m; V⟩ ⟶[effect_access_step M] ⟨c'; K'; m'; V'⟩
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: effect_access_step.cases finished.simps)
+
+  /// Every access step of effect handling allocates a block or takes the
+  /// stack of a continuation. No step of effect handling stores a stack
+  /// into an existing cell, so a continuation whose stack has been taken
+  /// keeps no stack.
+  lemma effect_access_step_accesses:
+    assumes ⟨c; K; m; V⟩ ⟶[effect_access_step M] ⟨c'; K'; m'; V'⟩
+      shows (∃h cells b. memory_step M m V (Allocate h cells) m' V' (Allocated b)) ∨
+              ∃l u w. memory_step M m V (Update l take_stack) m' V' (Updated u w)
+  using assms
+  by (auto simp: effect_access_step.cases)
+
+  /// A finished thread takes no step of effect handling.
+  lemma effect_step_unfinished:
+      fixes α : {eq}
+    assumes (t, s) ⟶[effect_step p M] (t', s') ⊳ forks
+      shows finished (thread_control t) (thread_frames t) = Nothing
+  using assms
+  by (auto simp: effect_step.cases
+    dest: effect_head_step_unfinished effect_inspecting_step_unfinished effect_access_step_unfinished)
+
+  section Claims
+
+  /// The names of the primitives of effects: those that
+  /// [`effect_head_step`], [`effect_inspecting_step`] and
+  /// [`effect_access_step`] call.
+  def effect_primitives : list string where
+    effect_primitives =
+      ["%perform"; "%runstack"; "%resume"; "%reperform"; "caml_alloc_stack"; "caml_continuation_use_noexc";
+        "caml_continuation_use_and_update_handler_noexc"; "caml_get_continuation_callstack"]
+
+  /// `effect_claims x`: the configuration `x` calls a primitive of
+  /// effects, performs or has captured an effect, matches a performed
+  /// effect against the cases of a handler, returns or raises into a
+  /// [`DeepHandler`] frame, or returns into a [`Consume`] frame. These are
+  /// the configurations that effects claim: their steps start from no other
+  /// ([`effect_step_claimed`]).
+  def effect_claims : configuration α → prop where
+    effect_claims x =
+      (∃text vs. configuration_control x = Calling text vs ∧ text ∈ effect_primitives) ∨
+        (∃v inner. configuration_control x = Perform v inner) ∨
+        (∃v stack. configuration_control x = Captured v stack) ∨
+        (∃search loads k v c.
+          configuration_control x = Matching search loads ∧ search_kind search = EffectCases k ∧
+            search_scrutinee search = Performed v c) ∨
+        (∃v on_value on_exception on_effect K.
+          x = ⟨Return v; DeepHandler on_value on_exception on_effect # K⟩ ∨
+            x = ⟨Raise v; DeepHandler on_value on_exception on_effect # K⟩) ∨
+        ∃v k K. x = ⟨Return v; Consume k # K⟩
+
+  /// Every head step of effects starts from a configuration that they
+  /// claim.
+  lemma effect_head_claimed:
+    assumes effect_head_step x y
+      shows effect_claims x
+  using assms
+  by (induct rule: effect_head_step.induct; safe; simp add: effect_claims.def; compute add: effect_primitives.def)
+
+  /// Every inspecting step of effects starts from a configuration that they
+  /// claim.
+  lemma effect_inspecting_claimed:
+      fixes α : {eq}
+    assumes effect_inspecting_step M m slots units named x y
+      shows effect_claims x
+  using assms
+  by (induct rule: effect_inspecting_step.induct; safe; simp add: effect_claims.def;
+    compute add: effect_primitives.def)
+
+  /// Every access step of effects starts from a configuration that they
+  /// claim.
+  lemma effect_access_claimed:
+    assumes effect_access_step M x m V y m' V'
+      shows effect_claims x
+  using assms
+  by (induct rule: effect_access_step.induct; safe; simp add: effect_claims.def;
+    compute add: effect_primitives.def)
+
+  /// Every step of effects starts from a configuration that they claim.
+  lemma effect_step_claimed:
+      fixes α : {eq}
+    assumes (t, s) ⟶[effect_step p M] (t', s') ⊳ forks
+      shows effect_claims ⟨thread_control t; thread_frames t⟩
+  using assms
+  by (induct rule: effect_step.induct) (auto dest: effect_head_claimed effect_inspecting_claimed effect_access_claimed)
+end
+
+section One-shot continuations
+
+/// Taking a continuation's stack leaves no stack in its cell.
+lemma take_stack_leaves:
+  assumes take_stack v w
+    shows default v w = NoStack
+using assms
+by (cases w) (auto simp: take_stack.def)
+
+/// In sequential memory, taking the stack of a continuation leaves its
+/// first cell holding no stack.
+lemma sequential_take_stack:
+    fixes m : sequential_memory (block_header α) (value α)
+  assumes sequential_step m (Update l take_stack) m' (Updated u w)
+    shows ∃d. cell_at m' l = Just (mk_cell d (Just NoStack) False)
+proof -
+  obtain d where held: cell_at m l = Just (mk_cell d (Just u) False)
+      and taken: take_stack u w
+      and written: m' = write_cell m l (mk_cell d (Just (default u w)) False)
+    using sequential_step.cases[of m (Update l take_stack) m' (Updated u w)] assms
+    by auto
+  have cell_at m' l = Just (mk_cell d (Just (default u w)) False)
+    using written cell_at_write_same[OF held]
+    by simp
+  then show ?thesis
+    using take_stack_leaves[OF taken]
+    by auto
+qed
+
+/// In sequential memory, taking the stack of a continuation that holds no
+/// stack answers no stack.
+lemma sequential_take_taken:
+    fixes m : sequential_memory (block_header α) (value α)
+  assumes held: cell_at m l = Just (mk_cell d (Just NoStack) claimed)
+      and step: sequential_step m (Update l take_stack) m' (Updated u w)
+    shows u = NoStack
+using sequential_step.cases[of m (Update l take_stack) m' (Updated u w)] held step
+by auto
+
+/// In sequential memory, a continuation is resumed at most once: of two
+/// takes of its stack in a row, the second answers no stack.
+theorem continuation_resumed_once:
+    fixes m : sequential_memory (block_header α) (value α)
+  assumes first: sequential_step m (Update l take_stack) m₁ (Updated u₁ w₁)
+      and second: sequential_step m₁ (Update l take_stack) m₂ (Updated u₂ w₂)
+    shows u₂ = NoStack
+proof -
+  obtain d where cell_at m₁ l = Just (mk_cell d (Just NoStack) False)
+    using sequential_take_stack[OF first]
+    by auto
+  then show ?thesis
+    using second
+    by (rule sequential_take_taken)
+qed
+
+/// The notation that prints the steps of this theory in the forms of
+/// [`MachineNotation`], with which it is read.
+bundle EffectStepNotation where
+  notation (output) effect_head_transition :
+      x:7 "⟶[" "effect_head_step" "]" y:7 at 6 = effect_head_step x y
+  notation (output) effect_inspecting_transition :
+      x:7 "⟶[" "effect_inspecting_step" M:1001 m:1001 slots:1001 units:1001 named:1001 "]" y:7 at 6 =
+    effect_inspecting_step M m slots units named x y
+  notation (output) effect_access_transition :
+      "⟨" c:0 ";" K:0 ";" m:0 ";" V:0 "⟩" "⟶[" "effect_access_step" M:1001 "]"
+        "⟨" c':0 ";" K':0 ";" m':0 ";" V':0 "⟩" at 6 =
+    effect_access_step M (mk_configuration c K) m V (mk_configuration c' K') m' V'
+  notation (output) effect_transition :
+      "(" t:0 "," s:0 ")" "⟶[" "effect_step" p:1001 M:1001 "]" "(" t':0 "," s':0 ")" "⊳" forks:7 at 6 =
+    effect_step p M t s t' s' forks
+end

@@ -1,0 +1,492 @@
+/// The steps of the theory loop that consult the theory without adding
+/// clauses keep the engine checked.
+///
+/// An engine is [checked for the search][`checked_search`] against a
+/// problem's clauses over `n` variables when it has the invariants of the
+/// search, clear marks, only active variables, at most `n` variables and a
+/// log checked with some store. The theory loop may create variables as it
+/// goes, when the theory observes or prefers a new one, so the results that
+/// create variables hold while their number stays within `n`
+/// ([`add_variables_checked_search`], [`ensure_variables_checked_search`]);
+/// the number of variables never decreases ([`ensure_variables_grows`],
+/// [`observe_grows`]). Synchronising the theory changes only its view of
+/// the trail ([`synchronise_checked_search`]), so asking it for a decision
+/// keeps the engine checked ([`decision_hint_checked_search`]), as do
+/// preferring a variable ([`prefer_checked_search`]), backtracking
+/// ([`backtrack_checked_search`], [`backtrack_keeping_checked_search`]) and
+/// observing a variable ([`observe_checked_search`]). Asking for a decision
+/// also keeps the level and the control stack ([`decision_hint_control`]),
+/// and a hint it passes on is an open literal over a variable of the engine
+/// ([`decision_hint_open`]).
+///
+/// With inprocessing off no variable is deactivated, and restoring the
+/// variables a theory lemma mentions changes nothing
+/// ([`restore_all_active`]).
+///
+/// Every result holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Proof.External where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Inprocess.Restore as Restore
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Learn
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Basic
+open import Logic.Propositional.SAT.CDCL.Propagator.External
+open import Logic.Propositional.SAT.CDCL.Propagator.Notify
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Chronological
+open import Logic.Propositional.SAT.CDCL.State.Frame
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+/// New variables.
+section Variables
+
+/// A new variable has no unit identifier of its own: reading the unit of
+/// any variable after adding one reads what it read before.
+lemma unit_of_add_variable:
+  fixes s : solver τ γ
+  shows unit_of (add_variable s) v = unit_of s v
+using Array.get_none_iff[of (units s) (Array.length (units s))]
+by (cases (v = Array.length (units s)); simp add: add_variable.def unit_of.def Array.get_push)
+
+/// **Adding a variable keeps the log checked** with the same store: the new
+/// variable is unassigned, so no root unit and no clause of the arena
+/// changes.
+lemma add_variable_checked:
+  assumes checked: checked_log n clauses store s
+    shows checked_log n clauses store (add_variable s)
+proof -
+  have stored: units_stored store (add_variable s)
+    using checked
+    by (simp add: checked_log.def units_stored.def trail_at_add_variable level_of_add_variable
+      reason_of_add_variable unit_of_add_variable; simp add: add_variable.def)
+  show ?thesis
+    using checked stored
+    by (simp add: checked_log.def arena_stored.def; simp add: add_variable.def)
+qed
+
+/// Adding a variable keeps the marks clear: the new variable's mark is `0`.
+lemma add_variable_marks_clear:
+  assumes clear: marks_clear s
+    shows marks_clear (add_variable s)
+using clear Array.get_none_iff[of (marks s) (Array.length (marks s))]
+by (simp add: marks_clear.def add_variable.def Array.get_push; auto)
+
+/// **Every variable of the engine is active**: the activity array covers
+/// the variables and marks none of its entries inactive. With
+/// inprocessing off nothing deactivates a variable, so restoring variables
+/// changes nothing ([`restore_all_active`]).
+def all_active : solver τ γ → prop where
+  all_active s = variables s ≤ Array.length (active s) ∧ ∀v. Array.get (active s) v ≠ Just False
+
+/// A new variable is active, so adding it keeps every variable active.
+lemma add_variable_all_active:
+  assumes active: all_active s
+    shows all_active (add_variable s)
+proof -
+  have each: Array.get (Array.push (active s) True) v ≠ Just False for v
+    using active
+    by (cases (v = Array.length (active s)); auto simp: all_active.def Array.get_push)
+  show ?thesis
+    using active each
+    by (simp add: all_active.def add_variable.def)
+qed
+
+/// No variable of an engine whose variables are all active is removed.
+lemma all_active_removed:
+  assumes active: all_active s
+    shows Restore.removed s v = False
+proof (cases (v < variables s))
+  case True
+  then have v < Array.length (active s)
+    using active
+    by (simp add: all_active.def; omega)
+  then obtain b where got: Array.get (active s) v = Just b
+    using Array.get_exists
+    by blast
+  then have b = True
+    using active
+    by (cases b; auto simp: all_active.def)
+  then show ?thesis
+    using got
+    by (simp add: Restore.removed.def is_active.def)
+next
+  case False
+  then have test: (v <? variables s) = False
+    by (simp; omega)
+  show ?thesis
+    by (simp add: Restore.removed.def test)
+qed
+
+/// **Restoring variables changes nothing when every variable is active.**
+lemma restore_all_active:
+  assumes active: all_active s
+    shows Restore.restore s vs = s
+proof -
+  have Restore.any_removed s vs = False
+    using all_active_removed[OF active]
+    by (induct vs) simp
+  then show ?thesis
+    by (simp add: Restore.restore.def)
+qed
+
+/// The engine checked for the search.
+section Checked engines
+
+/// **An engine is checked for the search** against a problem's clauses
+/// over `n` variables when it has the invariants of the search, clear marks,
+/// only active variables, at most `n` variables and a log checked with some
+/// store. Unlike [`root_checked`][`Logic.Propositional.SAT.CDCL.Proof.Root.root_checked`]
+/// it holds at every level.
+def checked_search : ℕ → cnf ℕ → solver τ γ → prop where
+  checked_search n clauses s =
+    search_invariant s ∧ marks_clear s ∧ all_active s ∧ variables s ≤ n ∧
+      ∃store. checked_log n clauses store s
+
+/// A checked state has clear marks, a valid search state and at most
+/// `n` variables. Its proof log checks against the input clauses. Variables
+/// that inprocessing has eliminated need not be active.
+def checked_state : ℕ → cnf ℕ → solver τ γ → prop where
+  checked_state n clauses s =
+    search_invariant s ∧ marks_clear s ∧ variables s ≤ n ∧
+      ∃store. checked_log n clauses store s
+
+/// The theory loop also requires every variable to be active.
+lemma checked_search_state:
+  assumes checked: checked_search n clauses s
+    shows checked_state n clauses s
+using checked
+by (simp add: checked_search.def checked_state.def)
+
+/// A step preserving the checked state and the variable flags preserves
+/// the stronger invariant required by the theory loop.
+lemma checked_state_search:
+  assumes checked: checked_search n clauses s
+      and step: checked_state n clauses u ∧ keeps_variables u s
+    shows checked_search n clauses u
+using checked step
+by (simp add: checked_search.def checked_state.def all_active.def keeps_variables.def)
+
+/// A change outside the fields used by the search and the proof log
+/// preserves the checked state and the variable flags.
+lemma keeps_checked_state:
+  assumes same: keeps_checked u s
+      and marked: marks u = marks s
+      and untouched: touched u = touched s
+      and checked: checked_state n clauses s
+    shows checked_state n clauses u ∧ keeps_variables u s
+proof -
+  have ready: search_invariant u
+    using keeps_engine_search[of u s] same marked untouched checked
+    by (simp add: keeps_checked.def checked_state.def)
+  obtain store where logged: checked_log n clauses store s
+    using checked
+    by (auto simp: checked_state.def)
+  have checked_log n clauses store u
+    by (rule checked_log_keeps[OF same logged])
+  then show ?thesis
+    using ready marked same checked
+    by (auto simp: checked_state.def marks_clear.def keeps_variables.def keeps_checked.def keeps_engine.def)
+qed
+
+/// An engine that agrees with a checked one on everything the checked log
+/// and the invariants of the engine read, including the activity flags,
+/// and on the marks and the touched variables, is checked too.
+lemma keeps_checked_search:
+  assumes same: keeps_checked u s
+      and marked: marks u = marks s
+      and untouched: touched u = touched s
+      and checked: checked_search n clauses s
+    shows checked_search n clauses u
+using keeps_checked_state[OF same marked untouched checked_search_state[OF checked]]
+by (rule checked_state_search[OF checked])
+
+/// Adding variables keeps the engine checked while their number stays
+/// within `n`.
+lemma add_variables_checked_search:
+  assumes checked: checked_search n clauses s
+      and bound: variables (add_variables k s) ≤ n
+    shows checked_search n clauses (add_variables k s)
+using checked bound
+proof (induct k arbitrary: s)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc j u)
+  have grown: variables (add_variable u) ≤ n
+    using Suc.prems add_variables_count[of j (add_variable u)]
+    by (simp; omega)
+  obtain store where logged: checked_log n clauses store u
+    using Suc.prems
+    by (auto simp: checked_search.def)
+  have checked_search n clauses (add_variable u)
+    using Suc.prems grown add_variable_search add_variable_marks_clear add_variable_all_active
+      add_variable_checked[OF logged]
+    by (auto simp: checked_search.def)
+  then show ?case
+    using Suc.IH Suc.prems
+    by simp
+qed
+
+/// Ensuring that variables exist keeps the engine checked while their
+/// number stays within `n`.
+lemma ensure_variables_checked_search:
+  assumes checked: checked_search n clauses s
+      and bound: variables (ensure_variables s m) ≤ n
+    shows checked_search n clauses (ensure_variables s m)
+using add_variables_checked_search[OF checked] bound
+by (simp add: ensure_variables.def Function.Basic.let_in.def)
+
+/// Ensuring that variables exist never lowers their number.
+lemma ensure_variables_grows:
+  fixes s : solver τ γ
+  shows variables s ≤ variables (ensure_variables s m)
+proof -
+  have variables (add_variables (m - variables s) s) = m - variables s + variables s
+    by (rule add_variables_count)
+  then show ?thesis
+    by (simp add: ensure_variables.def Function.Basic.let_in.def; omega)
+qed
+
+/// Consulting the theory.
+section Consulting the theory
+
+/// Synchronising the theory with the trail changes only the theory's view
+/// of the trail, so it keeps everything the checked log and the search
+/// invariants read, the marks and the touched variables.
+lemma synchronise_keeps_checked:
+  fixes p : Basic.propagator τ γ
+    and s : solver τ γ
+  shows keeps_checked (synchronise p s) s ∧ marks (synchronise p s) = marks s ∧
+    touched (synchronise p s) = touched s
+proof -
+  let ?low = lowest_level s
+  let ?t0 = (if ?low <? theory_level s then Basic.backtracked p (theory s) ?low else theory s)
+  obtain t1 e
+    where notified: notify_from (assigned s - notified s) p (trail s) (control s) (level s)
+        (observed s) ?t0 (notified s) (minimum ?low (theory_level s)) = (t1, e)
+    by (cases (notify_from (assigned s - notified s) p (trail s) (control s) (level s)
+      (observed s) ?t0 (notified s) (minimum ?low (theory_level s)))) auto
+  show ?thesis
+    using notified
+    by (simp add: synchronise.def Function.Basic.let_in.def Prelude.Product.uncurry.def
+      keeps_checked.def keeps_engine.def)
+qed
+
+/// **Synchronising the theory keeps the engine checked.**
+lemma synchronise_checked_search:
+  assumes checked: checked_search n clauses s
+    shows checked_search n clauses (synchronise p s)
+using synchronise_keeps_checked[of p s] keeps_checked_search checked
+by blast
+
+/// Replacing the state of the theory keeps the engine checked.
+lemma with_theory_checked_search:
+  assumes checked: checked_search n clauses s
+    shows checked_search n clauses (with_theory t s)
+using keeps_checked_search[of (with_theory t s) s] checked
+by (simp add: keeps_checked.def keeps_engine.def)
+
+/// **Preferring a variable keeps the engine checked** while the number of
+/// variables stays within `n`: it may create the variable, and otherwise
+/// changes only the decision order.
+lemma prefer_checked_search:
+  assumes checked: checked_search n clauses s
+      and bound: variables (prefer s v) ≤ n
+    shows checked_search n clauses (prefer s v)
+proof -
+  let ?s1 = ensure_variables s (Suc v)
+  have grown: checked_search n clauses ?s1
+    using ensure_variables_checked_search[OF checked] bound
+    by (simp add: prefer.def Function.Basic.let_in.def)
+  show ?thesis
+    using keeps_checked_search[of (prefer s v) ?s1] grown
+    by (simp add: prefer.def Function.Basic.let_in.def keeps_checked.def keeps_engine.def)
+qed
+
+/// **Asking the theory for a decision keeps the engine checked**: it
+/// synchronises the theory and replaces its state.
+lemma decision_hint_checked_search:
+  assumes checked: checked_search n clauses s
+    shows checked_search n clauses (fst (decision_hint p s))
+proof -
+  let ?s1 = synchronise p s
+  obtain t hint where hinted: Basic.decide p (theory ?s1) = (t, hint)
+    by (cases (Basic.decide p (theory ?s1))) auto
+  have checked_search n clauses (with_theory t ?s1)
+    by (rule with_theory_checked_search[OF synchronise_checked_search[OF checked]])
+  then show ?thesis
+    using hinted
+    by (cases hint) (simp add: decision_hint.def Function.Basic.let_in.def if_distrib[of fst])
+qed
+
+/// **Asking the theory for a decision keeps the level and the control
+/// stack**: synchronising the theory and replacing its state leave the
+/// trail alone.
+lemma decision_hint_control:
+  fixes p : Basic.propagator τ γ
+    and s : solver τ γ
+  shows level (fst (decision_hint p s)) = level s ∧ control (fst (decision_hint p s)) = control s
+proof -
+  obtain t hint where proposed: Basic.decide p (theory (synchronise p s)) = (t, hint)
+    by (cases (Basic.decide p (theory (synchronise p s)))) auto
+  show ?thesis
+    using proposed synchronise_keeps_checked[of p s]
+    by (cases hint) (simp add: decision_hint.def Function.Basic.let_in.def if_distrib[of fst] keeps_checked.def
+      keeps_engine.def)
+qed
+
+/// **A hint that the theory's decision gives is an open literal over a
+/// variable of the engine**: the hint is passed on only when its variable
+/// is below the number of variables, active, and the literal unassigned.
+lemma decision_hint_open:
+  assumes hinted: decision_hint p s = (u, Just l)
+    shows variable l < variables u ∧ value u l = Unassigned
+proof -
+  obtain t hint where proposed: Basic.decide p (theory (synchronise p s)) = (t, hint)
+    by (cases (Basic.decide p (theory (synchronise p s)))) auto
+  let ?s2 = with_theory t (synchronise p s)
+  show ?thesis
+  proof (cases hint)
+    case Nothing
+    show ?thesis
+      using hinted proposed Nothing
+      by (simp add: decision_hint.def Function.Basic.let_in.def)
+  next
+    case (Just k)
+    show ?thesis
+    proof (cases (variable k <? variables (synchronise p s) && is_active ?s2 (variable k) &&
+        value ?s2 k == Unassigned))
+      case True
+      have chosen: u = ?s2 ∧ l = k
+        using hinted proposed Just True
+        by (simp add: decision_hint.def Function.Basic.let_in.def)
+      show ?thesis
+        using chosen True
+        by (simp add: conjunction_true_iff)
+    next
+      case False
+      show ?thesis
+        using hinted proposed Just False
+        by (simp add: decision_hint.def Function.Basic.let_in.def)
+    qed
+  qed
+qed
+
+/// Backtracking and observing.
+section Backtracking and observing
+
+/// Backtracking preserves the proof log and the variable flags.
+lemma backtrack_checked_state:
+  assumes checked: checked_state n clauses s
+    shows checked_state n clauses (backtrack s k) ∧ keeps_variables (backtrack s k) s
+proof -
+  obtain store where logged: checked_log n clauses store s
+    using checked
+    by (auto simp: checked_state.def)
+  have ordered: levels_ordered s
+    using checked
+    by (simp add: checked_state.def search_invariant.def idle_invariant.def engine_invariant.def
+      trail_invariant.def)
+  show ?thesis
+    using checked backtrack_search[of s k] backtrack_active[of s k]
+      checked_log_backtrack[OF logged ordered, of k]
+    by (auto simp: checked_state.def marks_clear.def keeps_variables.def)
+qed
+
+/// **Backtracking keeps the engine checked.**
+lemma backtrack_checked_search:
+  assumes checked: checked_search n clauses s
+    shows checked_search n clauses (backtrack s k)
+using backtrack_checked_state[OF checked_search_state[OF checked], of k]
+by (rule checked_state_search[OF checked])
+
+/// Keeping out-of-order assignments on backtracking also preserves the
+/// proof log and the variable flags.
+lemma backtrack_keeping_checked_state:
+  assumes checked: checked_state n clauses s
+    shows checked_state n clauses (backtrack_keeping s k) ∧ keeps_variables (backtrack_keeping s k) s
+proof -
+  obtain store where logged: checked_log n clauses store s
+    using checked
+    by (auto simp: checked_state.def)
+  have kept: trail_invariant s
+    using checked
+    by (simp add: checked_state.def search_invariant.def idle_invariant.def engine_invariant.def)
+  show ?thesis
+    using checked backtrack_keeping_search[of s k] backtrack_keeping_frame[of s k]
+      checked_log_backtrack_keeping[OF logged kept, of k]
+    by (auto simp: checked_state.def marks_clear.def keeps_variables.def)
+qed
+
+/// **Backtracking that keeps the literals assigned out of order keeps the
+/// engine checked.**
+lemma backtrack_keeping_checked_search:
+  assumes checked: checked_search n clauses s
+    shows checked_search n clauses (backtrack_keeping s k)
+using backtrack_keeping_checked_state[OF checked_search_state[OF checked], of k]
+by (rule checked_state_search[OF checked])
+
+/// Observing a variable never lowers the number of variables.
+lemma observe_grows:
+  fixes s : solver τ γ
+  shows variables s ≤ variables (observe p s v)
+proof -
+  let ?s1 = ensure_variables s (Suc v)
+  have kept: variables (observe p s v) = variables ?s1
+    using backtrack_active backtrack_keeping_frame synchronise_keeps_checked
+    by (simp add: observe.def Function.Basic.let_in.def keeps_checked.def keeps_engine.def
+      if_distrib[of variables])
+  show ?thesis
+    using kept ensure_variables_grows[of s (Suc v)]
+    by simp
+qed
+
+/// **Observing a variable keeps the engine checked** while the number of
+/// variables stays within `n`: it creates the variable when it is new,
+/// backtracks or synchronises at the root when the variable is assigned,
+/// and then only records the variable as observed and frozen.
+lemma observe_checked_search:
+  assumes checked: checked_search n clauses s
+      and bound: variables (observe p s v) ≤ n
+    shows checked_search n clauses (observe p s v)
+proof -
+  let ?s1 = ensure_variables s (Suc v)
+  have kept: variables (observe p s v) = variables ?s1
+    using backtrack_active backtrack_keeping_frame synchronise_keeps_checked
+    by (simp add: observe.def Function.Basic.let_in.def keeps_checked.def keeps_engine.def
+      if_distrib[of variables])
+  have grown: checked_search n clauses ?s1
+    using ensure_variables_checked_search[OF checked] bound kept
+    by simp
+  have moved: checked_search n clauses u
+      if u = ?s1 ∨ u = synchronise p (backtrack_keeping ?s1 0) ∨ u = backtrack ?s1 e for u e
+    using that synchronise_checked_search[OF backtrack_keeping_checked_search[OF grown]]
+      backtrack_checked_search[OF grown] grown
+    by auto
+  have marked: checked_search n clauses (with_observed obs (with_frozen fr u))
+      if found: checked_search n clauses u for u obs fr
+    using keeps_checked_search[of (with_observed obs (with_frozen fr u)) u] found
+    by (simp add: keeps_checked.def keeps_engine.def)
+  show ?thesis
+    using moved marked with_theory_checked_search grown
+    by (simp add: observe.def Function.Basic.let_in.def; auto)
+qed

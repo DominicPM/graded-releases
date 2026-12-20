@@ -1,0 +1,707 @@
+/// Tables learnt by temporal differences.
+///
+/// A temporal-difference method keeps a table of estimated values and moves one
+/// entry at a time towards a *target* computed from a single experience: the
+/// reward received, plus the discounted value that the table itself gives to what
+/// follows. Reading the target from the table being learnt is called
+/// *bootstrapping* (Sutton, *Learning to predict by the methods of temporal
+/// differences*, 1988). The methods differ only in the keys of the table and in
+/// how the value of what follows is read, so that reading is a parameter
+/// `bootstrap` here, and the step ([`learn`]) and its repetition along a list of
+/// experiences ([`learn_all`]) are shared.
+///
+/// The table is a hash map with default value zero ([`entry`]). Each step
+/// updates one entry. The cost of reading the next value depends on the
+/// chosen `bootstrap` function.
+///
+/// Three facts hold for every choice of `bootstrap` satisfying a stated
+/// condition, all constructively. A step changes only the entry of its key
+/// ([`entry_adjust`], [`learn_all_unvisited`]). If `bootstrap` never exceeds the
+/// bound of the table it reads, learning from bounded rewards keeps the table
+/// bounded ([`learn_all_bounded`]). If `bootstrap` is nonexpansive, and some
+/// values solve the equations that the experiences state, then no step increases
+/// the largest distance from that solution ([`learn_all_error`]), and every entry
+/// that is visited at least once, in whatever order, ends within
+/// $1 - \alpha(1 - \gamma)$ times the initial distance, for rate $\alpha$ and
+/// discount $\gamma$ ([`learn_all_visited_error`]).
+theory MachineLearning.Reinforcement.TemporalDifference.Basic where
+
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Absolute
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+import Data.Hash.Entries as Entries
+open import Data.Hash.Map
+open import Data.Hash.Probing.Basic
+import Data.Hash.Probing.Insertion as Insertion
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Linear
+
+/// Tables with default zero.
+section Tables
+
+/// The value of a key in a table, zero for a key without an entry.
+def entry : (eq κ, hashable κ, zero β) ⇒ hash_map κ β → κ → β where
+  entry table key = default 0 (lookup table key)
+
+/// Move the value of a key towards a goal, by the fraction `rate` of the
+/// difference.
+def adjust : (eq κ, hashable κ, ring β) ⇒ β → κ → β → hash_map κ β → hash_map κ β where
+  adjust rate key goal table =
+    let old = entry table key in insert table key (old + rate ⋅ (goal - old))
+
+/// The empty table is zero everywhere.
+lemma entry_empty [simp]:
+  fixes κ : {eq, hashable}
+    and β : {zero}
+    and key : κ
+  shows entry (empty : hash_map κ β) key = 0
+by (simp add: entry.def Entries.lookup_empty)
+
+/// Moving a value keeps a table well formed.
+lemma adjust_well_formed:
+    fixes κ : {eq, hashable}
+      and β : {ring}
+      and rate goal : β
+      and key : κ
+      and table : hash_map κ β
+  assumes formed: well_formed table
+    shows well_formed (adjust rate key goal table)
+by (simp only: adjust.def let_in.def; rule Insertion.well_formed_insert[OF formed])
+
+/// **Only the adjusted entry changes.** It moves by the fraction `rate` of its
+/// distance from the goal.
+theorem entry_adjust:
+    fixes κ : {eq, hashable}
+      and β : {ring}
+      and rate goal : β
+      and key other : κ
+      and table : hash_map κ β
+  assumes formed: well_formed table
+    shows entry (adjust rate key goal table) other =
+      (if other == key then entry table key + rate ⋅ (goal - entry table key) else entry table other)
+proof (cases (other = key))
+  case True
+  then show ?thesis
+    by (simp add: entry.def adjust.def Insertion.lookup_insert_same[OF formed])
+next
+  case False
+  show ?thesis
+    using False Insertion.lookup_insert_other[OF formed False]
+    by (simp add: entry.def adjust.def)
+qed
+
+/// Learning from experience.
+section Experience
+
+/// One experience: the entry it informs, the reward received, and what came
+/// next. For action values the key is a state and an action, for state values a
+/// state.
+structure experience κ ν β = Experience
+  /// The key of the entry that the experience informs.
+  key : κ,
+  /// The reward received.
+  gain : β,
+  /// What came next, or `Nothing` when the episode ended.
+  arrival : maybe ν
+
+/// The target of an experience under the values `V`: the reward received plus
+/// the discounted value `bootstrap` reads from `V` for what came next, or the
+/// reward alone when the episode ended.
+def target : ring β ⇒ β → ((κ → β) → ν → β) → (κ → β) → experience κ ν β → β where
+  target discount bootstrap V step =
+    gain step + discount ⋅ (case arrival step of Nothing ⇒ 0 | Just following ⇒ bootstrap V following)
+
+/// Learn from one experience: move its entry towards its target under the
+/// current table.
+def learn :
+    (eq κ, hashable κ, ring β) ⇒
+      β → β → ((κ → β) → ν → β) → hash_map κ β → experience κ ν β → hash_map κ β where
+  learn rate discount bootstrap table step =
+    adjust rate (key step) (target discount bootstrap (entry table) step) table
+
+/// Learn from every experience of a list, from the front.
+def learn_all :
+    (eq κ, hashable κ, ring β) ⇒
+      β → β → ((κ → β) → ν → β) → hash_map κ β → list (experience κ ν β) → hash_map κ β where
+  learn_all rate discount bootstrap table steps = foldl (learn rate discount bootstrap) table steps
+
+/// Learning from an experience leaves the entries of other keys alone.
+lemma learn_other:
+    fixes κ : {eq, hashable}
+      and β : {ring}
+      and rate discount : β
+      and bootstrap : (κ → β) → ν → β
+      and table : hash_map κ β
+      and step : experience κ ν β
+      and k : κ
+  assumes formed: well_formed table
+      and other: k ≠ key step
+    shows entry (learn rate discount bootstrap table step) k = entry table k
+using other
+by (simp add: learn.def entry_adjust[OF formed])
+
+/// Learning from experiences keeps a table well formed.
+lemma learn_all_well_formed:
+    fixes κ : {eq, hashable}
+      and β : {ring}
+      and rate discount : β
+      and bootstrap : (κ → β) → ν → β
+      and table : hash_map κ β
+      and steps : list (experience κ ν β)
+  assumes formed: well_formed table
+    shows well_formed (learn_all rate discount bootstrap table steps)
+using formed
+by (induct steps arbitrary: table) (auto simp: learn_all.def learn.def intro: adjust_well_formed)
+
+/// **Entries that are not visited do not change.**
+theorem learn_all_unvisited:
+    fixes κ : {eq, hashable}
+      and β : {ring}
+      and rate discount : β
+      and bootstrap : (κ → β) → ν → β
+      and table : hash_map κ β
+      and steps : list (experience κ ν β)
+      and k : κ
+  assumes formed: well_formed table
+      and absent: ∀step. step ∈ steps ⇒ key step ≠ k
+    shows entry (learn_all rate discount bootstrap table steps) k = entry table k
+using formed absent
+proof (induct steps arbitrary: table)
+  case (Nil start)
+  show ?case
+    by (simp add: learn_all.def)
+next
+  case (Cons step rest start)
+  let ?learnt = learn rate discount bootstrap start step
+  have kept: well_formed ?learnt
+    using Cons.prems
+    by (auto simp: learn.def intro: adjust_well_formed)
+  have later: entry (learn_all rate discount bootstrap ?learnt rest) k = entry ?learnt k
+    using Cons.prems
+    by (auto intro: Cons.IH[OF kept])
+  have other: k ≠ key step
+    using Cons.prems
+    by auto
+  have formed: well_formed start
+    using Cons.prems
+    by blast
+  have here: entry ?learnt k = entry start k
+    by (rule learn_other[OF formed other])
+  show ?case
+    using later here
+    by (simp add: learn_all.def)
+qed
+
+/// **Settled entries stay correct.** Call some keys settled, and suppose that
+/// the target of an experience at a settled key is the value `optimal` gives to
+/// that key, whenever the values at all settled keys are those of `optimal`.
+/// Then a table holding `optimal` at every settled key still does after
+/// learning, at any rate.
+theorem learn_all_settled:
+    fixes κ : {eq, hashable}
+      and β : {ring}
+      and rate discount : β
+      and bootstrap : (κ → β) → ν → β
+      and optimal : κ → β
+      and settled : κ → prop
+      and table : hash_map κ β
+      and steps : list (experience κ ν β)
+  assumes formed: well_formed table
+      and closed: ∀V step. step ∈ steps ⇒ settled (key step) ⇒ (∀k. settled k ⇒ V k = optimal k) ⇒
+        target discount bootstrap V step = optimal (key step)
+      and start: ∀k. settled k ⇒ entry table k = optimal k
+    shows ∀k. settled k ⇒ entry (learn_all rate discount bootstrap table steps) k = optimal k
+using formed closed start
+proof (induct steps arbitrary: table)
+  case (Nil first place)
+  then show ?case
+    by (simp add: learn_all.def)
+next
+  case (Cons step rest first place)
+  let ?learnt = learn rate discount bootstrap first step
+  have first_formed: well_formed first
+    using Cons.prems
+    by blast
+  have first_settled: ∀k. settled k ⇒ entry first k = optimal k
+    using Cons.prems
+    by blast
+  have goal: target discount bootstrap (entry first) step = optimal (key step) if settled (key step)
+    using Cons.prems that
+    by auto
+  have later: ∀V other. other ∈ rest ⇒ settled (key other) ⇒ (∀k. settled k ⇒ V k = optimal k) ⇒
+      target discount bootstrap V other = optimal (key other)
+    using Cons.prems
+    by auto
+  have kept: well_formed ?learnt
+    by (simp only: learn.def; rule adjust_well_formed[OF first_formed])
+  have next_settled: ∀k. settled k ⇒ entry ?learnt k = optimal k
+  proof intro
+       fix k : κ
+    assume holds: settled k
+    have old: entry first k = optimal k
+      using first_settled holds
+      by blast
+    show entry ?learnt k = optimal k
+    proof (cases (k = key step))
+      case True
+      have here: settled (key step)
+        using holds
+        by (simp only: True)
+      show ?thesis
+        using old
+        by (simp add: True learn.def entry_adjust[OF first_formed] goal[OF here])
+    next
+      case False
+      show ?thesis
+        by (simp only: learn_other[OF first_formed False] old)
+    qed
+  qed
+  show ?case
+    using Cons.IH[OF kept later next_settled] Cons.prems
+    by (simp add: learn_all.def)
+qed
+
+/// **A solution is unchanged by learning.** If the target of every experience
+/// under the values `optimal` is the value they give to its key, then a table
+/// holding `optimal` still holds it after learning, at any rate.
+corollary learn_all_optimal:
+    fixes κ : {eq, hashable}
+      and β : {ring}
+      and rate discount : β
+      and bootstrap : (κ → β) → ν → β
+      and optimal : κ → β
+      and table : hash_map κ β
+      and steps : list (experience κ ν β)
+  assumes formed: well_formed table
+      and solved: ∀step. step ∈ steps ⇒ target discount bootstrap optimal step = optimal (key step)
+      and start: entry table = optimal
+    shows entry (learn_all rate discount bootstrap table steps) = optimal
+proof -
+  have closed: ∀V step. step ∈ steps ⇒ ⊤ ⇒ (∀k. ⊤ ⇒ V k = optimal k) ⇒
+      target discount bootstrap V step = optimal (key step)
+  proof intro
+       fix V : κ → β
+       and step : experience κ ν β
+    assume member: step ∈ steps
+       and all: ∀k. ⊤ ⇒ V k = optimal k
+    have same: V = optimal
+      using all
+      by (ext; simp)
+    show target discount bootstrap V step = optimal (key step)
+      using solved member
+      by (simp only: same; blast)
+  qed
+  have initial: ∀k. ⊤ ⇒ entry table k = optimal k
+    by (simp add: start)
+  have ∀k. ⊤ ⇒ entry (learn_all rate discount bootstrap table steps) k = optimal k
+    by (rule learn_all_settled[where settled = (λk. ⊤), OF formed closed initial])
+  then show ?thesis
+    by (ext; simp)
+qed
+
+/// Bounds on one adjustment.
+section Adjustment
+
+/// Moving a value towards a goal, by a fraction in $[0,1]$, leaves it at most as
+/// far from a centre as the same average of the two distances.
+lemma adjustment_distance:
+    fixes β : {linear_ordered_comm_ring}
+      and rate old goal centre first second : β
+  assumes rate_nonnegative: 0 ≤ rate
+      and rate_at_most: rate ≤ 1
+      and old_bound: |old - centre| ≤ first
+      and goal_bound: |goal - centre| ≤ second
+    shows |old + rate ⋅ (goal - old) - centre| ≤ (1 - rate) ⋅ first + rate ⋅ second
+proof -
+  have weight: 0 ≤ 1 - rate
+    using rate_at_most
+    by arith
+  have regrouped: old + rate ⋅ (goal - old) - centre = rate ⋅ (goal - centre) - (1 - rate) ⋅ (centre - old)
+    by ring
+  have old_distance: |centre - old| ≤ first
+    using old_bound
+    by (simp only: abs_difference_commute[of centre old])
+  have |rate ⋅ (goal - centre) - (1 - rate) ⋅ (centre - old)| ≤ |rate| ⋅ second + (1 - rate) ⋅ first
+    by (rule abs_combination_le[OF weight goal_bound old_distance])
+  then show ?thesis
+    by (simp only: regrouped abs_of_nonneg[OF rate_nonnegative]; arith)
+qed
+
+/// Learning from an experience whose target is within `second` of a value moves
+/// the entry of its key to within the average of `first` and `second` of it.
+lemma learn_visited:
+    fixes κ : {eq, hashable}
+      and β : {linear_ordered_comm_ring}
+      and rate discount centre first second : β
+      and bootstrap : (κ → β) → ν → β
+      and table : hash_map κ β
+      and step : experience κ ν β
+  assumes formed: well_formed table
+      and rate_nonnegative: 0 ≤ rate
+      and rate_at_most: rate ≤ 1
+      and old_bound: |entry table (key step) - centre| ≤ first
+      and goal_bound: |target discount bootstrap (entry table) step - centre| ≤ second
+    shows |entry (learn rate discount bootstrap table step) (key step) - centre| ≤
+      (1 - rate) ⋅ first + rate ⋅ second
+using adjustment_distance[OF rate_nonnegative rate_at_most old_bound goal_bound]
+by (simp add: learn.def entry_adjust[OF formed])
+
+/// Bounded values.
+section Bounds
+
+/// Learning from one experience with a reward of size at most `largest` keeps
+/// every entry within `bound`, when `bootstrap` reads a value within `bound` from
+/// every table within `bound`, and `bound` leaves room for the largest reward and
+/// the discounted bound.
+lemma learn_bounded:
+    fixes κ : {eq, hashable}
+      and β : {linear_ordered_comm_ring}
+      and rate discount largest bound : β
+      and bootstrap : (κ → β) → ν → β
+      and table : hash_map κ β
+      and step : experience κ ν β
+  assumes formed: well_formed table
+      and rate_nonnegative: 0 ≤ rate
+      and rate_at_most: rate ≤ 1
+      and discount_nonnegative: 0 ≤ discount
+      and reward: |gain step| ≤ largest
+      and room: largest + discount ⋅ bound ≤ bound
+      and bounded: ∀V following. (∀k. |V k| ≤ bound) ⇒ |bootstrap V following| ≤ bound
+      and start: ∀k. |entry table k| ≤ bound
+    shows |entry (learn rate discount bootstrap table step) k| ≤ bound
+proof (cases (k = key step))
+  case True
+  let ?value = case arrival step of Nothing ⇒ 0 | Just following ⇒ bootstrap (entry table) following
+  have bound_nonnegative: 0 ≤ bound
+    using start abs_nonneg[of (entry table k)]
+    by (blast intro: le_trans)
+  have read: |?value| ≤ bound
+    using bounded start bound_nonnegative
+    by (cases (arrival step)) auto
+  have scaled: |discount ⋅ ?value| ≤ discount ⋅ bound
+    by (simp only: abs_mul abs_of_nonneg[OF discount_nonnegative]; rule mul_left_mono[OF read discount_nonnegative])
+  have goal_bound: |target discount bootstrap (entry table) step - 0| ≤ bound
+    using triangle[of (gain step) (discount ⋅ ?value)] reward scaled room
+    by (simp add: target.def; arith)
+  have old_bound: |entry table (key step) - 0| ≤ bound
+    using start
+    by simp
+  have moved: |entry (learn rate discount bootstrap table step) (key step) - 0| ≤
+      (1 - rate) ⋅ bound + rate ⋅ bound
+    by (rule learn_visited[OF formed rate_nonnegative rate_at_most old_bound goal_bound])
+  have average: (1 - rate) ⋅ bound + rate ⋅ bound = bound
+    by ring
+  show ?thesis
+    using moved
+    by (simp add: True average)
+next
+  case False
+  show ?thesis
+    using start
+    by (simp only: learn_other[OF formed False])
+qed
+
+/// **Learnt values stay bounded.** Suppose every reward has size at most
+/// `largest`, and `bootstrap` has this property: from values all of size at most
+/// `bound` it reads a value of size at most `bound`. Choosing a greatest value, a
+/// weighted average or a single entry all have it. If `largest` plus the
+/// discounted `bound` is at most `bound`, a table within `bound` stays within it.
+theorem learn_all_bounded:
+    fixes κ : {eq, hashable}
+      and β : {linear_ordered_comm_ring}
+      and rate discount largest bound : β
+      and bootstrap : (κ → β) → ν → β
+      and table : hash_map κ β
+      and steps : list (experience κ ν β)
+  assumes formed: well_formed table
+      and rate_nonnegative: 0 ≤ rate
+      and rate_at_most: rate ≤ 1
+      and discount_nonnegative: 0 ≤ discount
+      and rewards: ∀step. step ∈ steps ⇒ |gain step| ≤ largest
+      and room: largest + discount ⋅ bound ≤ bound
+      and bounded: ∀V following. (∀k. |V k| ≤ bound) ⇒ |bootstrap V following| ≤ bound
+      and start: ∀k. |entry table k| ≤ bound
+    shows ∀k. |entry (learn_all rate discount bootstrap table steps) k| ≤ bound
+using formed rewards start
+proof (induct steps arbitrary: table)
+  case (Nil first)
+  then show ?case
+    by (simp add: learn_all.def)
+next
+  case (Cons step rest first)
+  have first_formed: well_formed first
+    using Cons.prems
+    by blast
+  have reward: |gain step| ≤ largest
+    using Cons.prems
+    by simp
+  have first_bound: ∀k. |entry first k| ≤ bound
+    using Cons.prems
+    by blast
+  have kept: well_formed (learn rate discount bootstrap first step)
+    by (simp only: learn.def; rule adjust_well_formed[OF first_formed])
+  have next_bound: ∀k. |entry (learn rate discount bootstrap first step) k| ≤ bound
+    by (intro; rule learn_bounded[OF first_formed rate_nonnegative rate_at_most discount_nonnegative reward room
+      bounded first_bound])
+  have later: ∀other. other ∈ rest ⇒ |gain other| ≤ largest
+    using Cons.prems
+    by simp
+  show ?case
+    using Cons.IH[OF kept later next_bound]
+    by (simp add: learn_all.def)
+qed
+
+/// Distance from an optimum.
+section Error
+
+/// When two readings of what came next differ by at most `error`, the targets
+/// differ by at most the discounted `error`.
+lemma target_difference:
+    fixes β : {linear_ordered_comm_ring}
+      and discount error : β
+      and bootstrap : (κ → β) → ν → β
+      and V W : κ → β
+      and step : experience κ ν β
+  assumes discount_nonnegative: 0 ≤ discount
+      and error_nonnegative: 0 ≤ error
+      and close: ∀following. |bootstrap V following - bootstrap W following| ≤ error
+    shows |target discount bootstrap V step - target discount bootstrap W step| ≤ discount ⋅ error
+proof (cases (arrival step))
+  case Nothing
+  show ?thesis
+    using mul_nonneg[OF discount_nonnegative error_nonnegative]
+    by (simp add: target.def Nothing)
+next
+  case (Just following)
+  have apart: target discount bootstrap V step - target discount bootstrap W step =
+      discount ⋅ (bootstrap V following - bootstrap W following)
+    by (simp only: target.def Just maybe.case.simps; ring)
+  have read: |bootstrap V following - bootstrap W following| ≤ error
+    using close
+    by blast
+  show ?thesis
+    by (simp only: apart abs_mul abs_of_nonneg[OF discount_nonnegative];
+      rule mul_left_mono[OF read discount_nonnegative])
+qed
+
+/// Learning from one experience whose target is within `discount ⋅ error` of the
+/// optimal value keeps every entry within `error` of its own optimal value, and
+/// keeps an entry that is already within the reduced error of its optimal value
+/// there.
+lemma learn_error:
+    fixes κ : {eq, hashable}
+      and β : {linear_ordered_comm_ring}
+      and rate discount error : β
+      and bootstrap : (κ → β) → ν → β
+      and optimal : κ → β
+      and table : hash_map κ β
+      and step : experience κ ν β
+      and k : κ
+  assumes formed: well_formed table
+      and rate_nonnegative: 0 ≤ rate
+      and rate_at_most: rate ≤ 1
+      and discount_at_most: discount ≤ 1
+      and goal_bound: |target discount bootstrap (entry table) step - optimal (key step)| ≤ discount ⋅ error
+      and start: ∀k. |entry table k - optimal k| ≤ error
+    shows |entry (learn rate discount bootstrap table step) k - optimal k| ≤ error ∧
+      (k = key step ∨ |entry table k - optimal k| ≤ (1 - rate ⋅ (1 - discount)) ⋅ error ⇒
+        |entry (learn rate discount bootstrap table step) k - optimal k| ≤ (1 - rate ⋅ (1 - discount)) ⋅ error)
+proof (cases (k = key step))
+  case True
+  have error_nonnegative: 0 ≤ error
+    using start abs_nonneg[of (entry table k - optimal k)]
+    by (blast intro: le_trans)
+  have gap: 0 ≤ 1 - discount
+    using discount_at_most
+    by arith
+  have saving: 0 ≤ rate ⋅ (1 - discount) ⋅ error
+    by (rule mul_nonneg[OF mul_nonneg[OF rate_nonnegative gap] error_nonnegative])
+  have old_bound: |entry table (key step) - optimal (key step)| ≤ error
+    using start
+    by blast
+  have moved: |entry (learn rate discount bootstrap table step) (key step) - optimal (key step)| ≤
+      (1 - rate) ⋅ error + rate ⋅ (discount ⋅ error)
+    by (rule learn_visited[OF formed rate_nonnegative rate_at_most old_bound goal_bound])
+  have factor: (1 - rate) ⋅ error + rate ⋅ (discount ⋅ error) = (1 - rate ⋅ (1 - discount)) ⋅ error
+    by ring
+  have reduced: |entry (learn rate discount bootstrap table step) (key step) - optimal (key step)| ≤
+      (1 - rate ⋅ (1 - discount)) ⋅ error
+    using moved
+    by (simp only: factor)
+  have below: (1 - rate ⋅ (1 - discount)) ⋅ error ≤ error
+  proof -
+    have (1 - rate ⋅ (1 - discount)) ⋅ error = error - rate ⋅ (1 - discount) ⋅ error
+      by ring
+    then show ?thesis
+      using saving
+      by arith
+  qed
+  show ?thesis
+    using reduced le_trans[OF reduced below]
+    by (simp only: True; blast)
+next
+  case False
+  show ?thesis
+    using start False
+    by (simp only: learn_other[OF formed False]; blast)
+qed
+
+/// **Learning never increases the largest error.** Two conditions relate
+/// `bootstrap` and the experiences to the values `optimal`. First, `bootstrap` is
+/// *nonexpansive* at `optimal`: from values all within `error` of `optimal` it
+/// reads a value within `error` of the one it reads from `optimal`. Reading a
+/// single entry, a weighted average or a greatest entry all have this property.
+/// Second, `optimal` *solves* the experiences: the target of each one under
+/// `optimal` is the optimal value of its key. Then a table within `error` of
+/// `optimal` stays within it.
+theorem learn_all_error:
+    fixes κ : {eq, hashable}
+      and β : {linear_ordered_comm_ring}
+      and rate discount error : β
+      and bootstrap : (κ → β) → ν → β
+      and optimal : κ → β
+      and table : hash_map κ β
+      and steps : list (experience κ ν β)
+  assumes formed: well_formed table
+      and rate_nonnegative: 0 ≤ rate
+      and rate_at_most: rate ≤ 1
+      and discount_nonnegative: 0 ≤ discount
+      and discount_at_most: discount ≤ 1
+      and nonexpansive: ∀V following. (∀k. |V k - optimal k| ≤ error) ⇒
+        |bootstrap V following - bootstrap optimal following| ≤ error
+      and solved: ∀step. step ∈ steps ⇒ target discount bootstrap optimal step = optimal (key step)
+      and start: ∀k. |entry table k - optimal k| ≤ error
+    shows ∀k. |entry (learn_all rate discount bootstrap table steps) k - optimal k| ≤ error
+using formed solved start
+proof (induct steps arbitrary: table)
+  case (Nil first seen)
+  then show ?case
+    by (simp add: learn_all.def)
+next
+  case (Cons step rest first seen)
+  have first_formed: well_formed first
+    using Cons.prems
+    by blast
+  have first_error: ∀k. |entry first k - optimal k| ≤ error
+    using Cons.prems
+    by blast
+  have goal_bound: |target discount bootstrap (entry first) step - optimal (key step)| ≤ discount ⋅ error
+  proof -
+    have here: target discount bootstrap optimal step = optimal (key step)
+      using Cons.prems
+      by simp
+    have close: ∀following. |bootstrap (entry first) following - bootstrap optimal following| ≤ error
+      using nonexpansive first_error
+      by blast
+    have error_nonnegative: 0 ≤ error
+      using first_error abs_nonneg[of (entry first (key step) - optimal (key step))]
+      by (blast intro: le_trans)
+    show ?thesis
+      using target_difference[OF discount_nonnegative error_nonnegative close, of step]
+      by (simp only: here)
+  qed
+  have later: ∀other. other ∈ rest ⇒ target discount bootstrap optimal other = optimal (key other)
+    using Cons.prems
+    by simp
+  have kept: well_formed (learn rate discount bootstrap first step)
+    by (simp only: learn.def; rule adjust_well_formed[OF first_formed])
+  have step_error: |entry (learn rate discount bootstrap first step) place - optimal place| ≤ error ∧
+      (place = key step ∨ |entry first place - optimal place| ≤ (1 - rate ⋅ (1 - discount)) ⋅ error ⇒
+        |entry (learn rate discount bootstrap first step) place - optimal place| ≤
+          (1 - rate ⋅ (1 - discount)) ⋅ error) for place
+    by (rule learn_error[OF first_formed rate_nonnegative rate_at_most discount_at_most goal_bound first_error])
+  have next_error: ∀k. |entry (learn rate discount bootstrap first step) k - optimal k| ≤ error
+    using step_error
+    by blast
+  show ?case
+    using Cons.IH[OF kept later next_error]
+    by (simp add: learn_all.def)
+qed
+
+/// **Error bound for visited entries.** Under the hypotheses of
+/// [`learn_all_error`], let $E$ bound the initial error of the entire table.
+/// Every visited entry ends with error at most $(1-\alpha(1-\gamma))E$.
+/// An entry already within this bound remains there, even if unvisited.
+///
+/// A visit averages the entry's own error, at most `error`, with the error of
+/// its target, at most `discount ⋅ error`.
+theorem learn_all_visited_error:
+    fixes κ : {eq, hashable}
+      and β : {linear_ordered_comm_ring}
+      and rate discount error : β
+      and bootstrap : (κ → β) → ν → β
+      and optimal : κ → β
+      and table : hash_map κ β
+      and steps : list (experience κ ν β)
+      and k : κ
+  assumes formed: well_formed table
+      and rate_nonnegative: 0 ≤ rate
+      and rate_at_most: rate ≤ 1
+      and discount_nonnegative: 0 ≤ discount
+      and discount_at_most: discount ≤ 1
+      and nonexpansive: ∀V following. (∀k. |V k - optimal k| ≤ error) ⇒
+        |bootstrap V following - bootstrap optimal following| ≤ error
+      and solved: ∀step. step ∈ steps ⇒ target discount bootstrap optimal step = optimal (key step)
+      and start: ∀k. |entry table k - optimal k| ≤ error
+      and covered: (∃step. step ∈ steps ∧ key step = k) ∨
+        |entry table k - optimal k| ≤ (1 - rate ⋅ (1 - discount)) ⋅ error
+    shows |entry (learn_all rate discount bootstrap table steps) k - optimal k| ≤
+      (1 - rate ⋅ (1 - discount)) ⋅ error
+using formed solved start covered
+proof (induct steps arbitrary: table)
+  case (Nil first)
+  then show ?case
+    by (simp add: learn_all.def)
+next
+  case (Cons step rest first)
+  have first_formed: well_formed first
+    using Cons.prems
+    by blast
+  have first_error: ∀k. |entry first k - optimal k| ≤ error
+    using Cons.prems
+    by blast
+  have goal_bound: |target discount bootstrap (entry first) step - optimal (key step)| ≤ discount ⋅ error
+  proof -
+    have here: target discount bootstrap optimal step = optimal (key step)
+      using Cons.prems
+      by simp
+    have close: ∀following. |bootstrap (entry first) following - bootstrap optimal following| ≤ error
+      using nonexpansive first_error
+      by blast
+    have error_nonnegative: 0 ≤ error
+      using first_error abs_nonneg[of (entry first (key step) - optimal (key step))]
+      by (blast intro: le_trans)
+    show ?thesis
+      using target_difference[OF discount_nonnegative error_nonnegative close, of step]
+      by (simp only: here)
+  qed
+  have later: ∀other. other ∈ rest ⇒ target discount bootstrap optimal other = optimal (key other)
+    using Cons.prems
+    by simp
+  have kept: well_formed (learn rate discount bootstrap first step)
+    by (simp only: learn.def; rule adjust_well_formed[OF first_formed])
+  have step_error: |entry (learn rate discount bootstrap first step) place - optimal place| ≤ error ∧
+      (place = key step ∨ |entry first place - optimal place| ≤ (1 - rate ⋅ (1 - discount)) ⋅ error ⇒
+        |entry (learn rate discount bootstrap first step) place - optimal place| ≤
+          (1 - rate ⋅ (1 - discount)) ⋅ error) for place
+    by (rule learn_error[OF first_formed rate_nonnegative rate_at_most discount_at_most goal_bound first_error])
+  have next_error: ∀k. |entry (learn rate discount bootstrap first step) k - optimal k| ≤ error
+    using step_error
+    by blast
+  have next_covered: (∃other. other ∈ rest ∧ key other = k) ∨
+      |entry (learn rate discount bootstrap first step) k - optimal k| ≤ (1 - rate ⋅ (1 - discount)) ⋅ error
+    using Cons.prems step_error[of k]
+    by auto
+  show ?case
+    using Cons.IH[OF kept later next_error next_covered]
+    by (simp add: learn_all.def)
+qed

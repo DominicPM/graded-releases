@@ -1,0 +1,877 @@
+/// The soundness of the arithmetic lemma validators over a term table.
+///
+/// A lemma of linear arithmetic is a clause of comparisons. Its hypotheses
+/// are the constraints that the negations of its literals assert over the
+/// affine forms of the table's nodes
+/// ([`Logic.SMT.Linear.Terms.negated_comparison`]), and a comparison is read
+/// as a constraint only when its arguments are numeric. Under meanings that
+/// refine the comparison and arithmetic meanings of
+/// [`theory@Logic.SMT.Linear.Semantics`], such a comparison node holds in a
+/// model exactly when its constraint, its rational coefficients read in the
+/// carrier through `of_rat`, holds at the numbers that the nodes denote
+/// ([`comparison_holds`]). So in a model that falsifies a clause every
+/// hypothesis holds at those numbers ([`clause_constraints_hold`]), and every
+/// leaf of the table that the integer validator treats as integral denotes
+/// an integer ([`integral_leaf_integer`]). A Farkas–Motzkin certificate
+/// checked over the rationals rules out an assignment in any linearly
+/// ordered field satisfying its weighted hypotheses read there
+/// (`Algebra.LinearInequalities.Sparse.Transfer.transfer_check_sound`), so
+/// every clause that the Farkas–Motzkin validator accepts is a lemma of the
+/// table ([`validate_farkas_sound`]). The integer and product validators
+/// refute the same hypotheses.
+///
+/// The arithmetic nodes that a refutation may add, namely numerals, sums,
+/// products, negations, differences, readings of integers as reals and
+/// comparisons, give elements of their sorts from elements of their
+/// arguments' sorts ([`defined_arithmetic_defined`]). Every result holds at
+/// grade $I$.
+theory Logic.SMT.Linear.Soundness where
+
+open import Algebra.BigOperators.List
+open import Algebra.Field.CharacteristicZero
+open import Algebra.Field.Ordered
+import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Sparse.Basic
+import Algebra.LinearInequalities.Sparse.Certificate as Sparse
+open import Algebra.LinearInequalities.Sparse.Transfer
+open import Algebra.Monoid
+import Algebra.Pointwise.Basic
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Cast
+open import Arithmetic.Rational.Order
+import Arithmetic.Rational.Reduction as Reduction
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Deduplicate as Deduplicate
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.SMT.Linear.Check
+open import Logic.SMT.Linear.Semantics
+open import Logic.SMT.Linear.Terms
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Semantics
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Theory
+open import Order.Linear
+
+/// Constraints of comparisons.
+section Comparisons
+
+/// Moving the constants of two affine values across a bound.
+lemma rearrange_bound:
+  fixes α : {linear_ordered_field}
+    and p q c d : α
+  shows (p + -1 ⋅ q < d - c ⇔ p + c < q + d) ∧ (p + -1 ⋅ q ≤ d - c ⇔ p + c ≤ q + d)
+proof -
+  have regroup: p + -1 ⋅ q + c = p + c - q
+    by ring
+  have commute: d + q = q + d
+    by ring
+  show ?thesis
+    using regroup commute
+    by (simp add: less_subtract_iff le_subtract_iff subtract_less_iff subtract_le_iff)
+qed
+
+/// The constraint $u \le v$, or $u < v$ when `strict` holds, between two
+/// affine forms holds in a linearly ordered field at an assignment exactly
+/// when their values compare so.
+lemma at_most_affine_holds:
+  fixes α : {linear_ordered_field}
+    and x : ℕ → α
+  shows Sparse.holds (transfer of_rat (at_most_affine u v strict)) x ⇔
+    if strict then affine_value u x < affine_value v x else affine_value u x ≤ affine_value v x
+proof -
+  have additive: ∀a b. (of_rat (a + b) : α) = of_rat a + of_rat b
+    by simp
+  have multiplicative: ∀a b. (of_rat (a ⋅ b) : α) = of_rat a ⋅ of_rat b
+    by simp
+  show ?thesis
+    by (cases u; cases v)
+      (simp add: Sparse.holds.def transfer.def transfer_drop_zeros_evaluate
+         transfer_plus_form[OF additive] transfer_scale_form[OF multiplicative] rearrange_bound)
+qed
+
+/// The constraint that a comparison of two forms asserts: $u \le v$ or
+/// $u < v$ for $\le$ and $<$, and $v \le u$ or $v < u$ for $\ge$ and $>$.
+lemma compare_affine_cases:
+  assumes compared: compare_affine o u v = Just c
+    shows o = LessEqual ∧ c = at_most_affine u v False ∨
+      o = Less ∧ c = at_most_affine u v True ∨
+      o = GreaterEqual ∧ c = at_most_affine v u False ∨
+      o = Greater ∧ c = at_most_affine v u True
+using compared
+by (cases o) auto
+
+/// A node that asserts a constraint has two arguments, whose forms the
+/// constraint compares.
+lemma comparison_of_shape:
+  assumes compared: comparison_of forms o xs = Just c
+    shows ∃a b x y. xs = [a; b] ∧ forms a = Just x ∧ forms b = Just y ∧ compare_affine o x y = Just c
+using compared
+by (induct forms o xs rule: comparison_of.induct) auto
+
+/// A position with an argument is a node of the table, since every
+/// position beyond it holds truth, which has none.
+lemma arguments_position:
+  assumes argument: a ∈ arguments_of t k
+    shows k < size t
+proof (cases (k <? size t))
+  case True
+  then show ?thesis
+    by (simp add: true_iff lift_compare_less)
+next
+  case False
+  then have Vector.get (nodes t) k = Nothing
+    by (cases (nodes t)) (auto simp: size.def false_iff lift_compare_less not_less_iff
+      dest: le_less_trans)
+  then show ?thesis
+    using argument
+    by (simp add: arguments_of.def node_at.def)
+qed
+
+/// A node that asserts a constraint compares numeric arguments, and its
+/// constraint is the one its operator gives their forms.
+lemma comparison_reads:
+  assumes compared: comparison t forms k = Just c
+    shows (∀a. a ∈ arguments_of t k ⇒ numeric (sort_of t a) = True) ∧
+      comparison_of forms (operator_of t k) (arguments_of t k) = Just c
+proof (cases (allb (λa. numeric (sort_of t a)) (arguments_of t k)))
+  case True
+  then show ?thesis
+    using compared
+    by (simp add: comparison.def allb_reflects list.every_member true_iff compose.def)
+next
+  case False
+  then show ?thesis
+    using compared
+    by (simp add: comparison.def)
+qed
+
+/// Under meanings that refine the comparison and arithmetic meanings, a
+/// node that asserts a constraint holds in a model exactly when the
+/// constraint, read in the carrier, holds at the numbers that the nodes
+/// denote. Its arguments
+/// are numeric, so each denotes the value of its form
+/// (`Logic.SMT.Linear.Semantics.affines_sound`), and its operator compares
+/// them.
+theorem comparison_holds:
+    fixes α : {archimedean_field}
+      and meaning : operations α δ → prop
+  assumes model: models (table_theory sorting meaning t) I
+      and comparisons: ∀f. meaning f ⇒ comparison_meaning f
+      and arithmetic: ∀f. meaning f ⇒ arithmetic_meaning f
+      and compared: comparison t (get (table_forms t)) k = Just c
+    shows holds (table_theory sorting meaning t) I k ⇔
+      Sparse.holds (transfer of_rat c) (number_of ∘ value I)
+proof -
+  have reads: (∀a. a ∈ arguments_of t k ⇒ numeric (sort_of t a) = True) ∧
+      comparison_of (get (table_forms t)) (operator_of t k) (arguments_of t k) = Just c
+    using compared
+    by (rule comparison_reads)
+  then obtain a b x y where arguments: arguments_of t k = [a; b]
+                        and left: get (table_forms t) a = Just x
+                        and right: get (table_forms t) b = Just y
+                        and compared_forms: compare_affine (operator_of t k) x y = Just c
+    using comparison_of_shape
+    by blast
+  have affine: compare_affine (operator_of t k) (form_at (table_forms t) a)
+      (form_at (table_forms t) b) = Just c
+    using left right compared_forms
+    by (simp add: form_at.def)
+  have position: k < size t
+    using arguments arguments_position[of a t k]
+    by simp
+  have first: value I a = Number (affine_value (form_at (table_forms t) a) (number_of ∘ value I))
+    using model arithmetic
+    by (rule affines_sound) (simp add: reads arguments)
+  have second: value I b = Number (affine_value (form_at (table_forms t) b) (number_of ∘ value I))
+    using model arithmetic
+    by (rule affines_sound) (simp add: reads arguments)
+  have meant: comparison_meaning (apply I)
+    using model comparisons
+    by (simp add: table_theory.def)
+  have value I k = apply I (operator_of t k) (sort_of t k) [value I a; value I b]
+    using model position arguments
+    by (simp add: table_theory.def evaluates.def)
+  then show ?thesis
+    using compare_affine_cases[OF affine] meant first second
+    by (auto simp: comparison_meaning.def at_most_affine_holds table_theory.def)
+qed
+
+/// The constraint that the negation of a literal over a comparison asserts
+/// holds at the numbers that the nodes denote, in a model where the
+/// negation holds.
+lemma negated_comparison_holds:
+    fixes α : {archimedean_field}
+      and meaning : operations α δ → prop
+  assumes model: models (table_theory sorting meaning t) I
+      and comparisons: ∀f. meaning f ⇒ comparison_meaning f
+      and arithmetic: ∀f. meaning f ⇒ arithmetic_meaning f
+      and negated: negated_comparison t (get (table_forms t)) l = Just h
+      and falsified: literal_holds (holds (table_theory sorting meaning t) I) (negate_literal l)
+    shows Sparse.holds (transfer of_rat h) (number_of ∘ value I)
+proof (cases l)
+  case (Positive k)
+  obtain c where compared: comparison t (get (table_forms t)) k = Just c
+             and complemented: h = Sparse.complement c
+    using negated Positive
+    by (cases (comparison t (get (table_forms t)) k)) (auto simp: literal_comparison.def)
+  have Sparse.holds (transfer of_rat (Sparse.complement c)) (number_of ∘ value I) ⇔
+      ¬Sparse.holds (transfer of_rat c) (number_of ∘ value I)
+    by (rule transfer_complement_holds[OF of_rat_ring_homomorphism])
+  then show ?thesis
+    using comparison_holds[OF model comparisons arithmetic compared] falsified Positive
+      complemented
+    by auto
+next
+  case (Negative k)
+  obtain c where compared: comparison t (get (table_forms t)) k = Just c
+             and kept: h = c
+    using negated Negative
+    by (cases (comparison t (get (table_forms t)) k)) (auto simp: literal_comparison.def)
+  show ?thesis
+    using comparison_holds[OF model comparisons arithmetic compared] falsified Negative kept
+    by auto
+qed
+
+/// **The hypotheses of a falsified clause hold.** In a model that falsifies
+/// a lemma clause, every hypothesis that
+/// [`Logic.SMT.Linear.Terms.negated_comparison`] reads from a literal holds at the
+/// numbers that the nodes denote. The Farkas, integer and product
+/// validators refute exactly these hypotheses.
+theorem clause_constraints_hold:
+    fixes α : {archimedean_field}
+      and meaning : operations α δ → prop
+  assumes model: models (table_theory sorting meaning t) I
+      and comparisons: ∀f. meaning f ⇒ comparison_meaning f
+      and arithmetic: ∀f. meaning f ⇒ arithmetic_meaning f
+      and read: traverse (negated_comparison t (get (table_forms t))) c = Just hs
+      and falsified: conjunction_holds (holds (table_theory sorting meaning t) I)
+          (List.map negate_literal c)
+    shows ∀h. h ∈ hs ⇒ Sparse.holds (transfer of_rat h) (number_of ∘ value I)
+using read falsified
+proof (induct c arbitrary: hs)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest cs)
+  obtain h0 hs' where first: negated_comparison t (get (table_forms t)) l = Just h0
+                  and later: traverse (negated_comparison t (get (table_forms t))) rest = Just hs'
+                  and built: cs = h0 # hs'
+    using Cons.prems(1)
+    by (cases (negated_comparison t (get (table_forms t)) l);
+        cases (traverse (negated_comparison t (get (table_forms t))) rest)) auto
+  have negation: literal_holds (holds (table_theory sorting meaning t) I) (negate_literal l)
+    using Cons.prems(2)
+    by (simp add: conjunction_holds.def)
+  have Sparse.holds (transfer of_rat h0) (number_of ∘ value I)
+    using model comparisons arithmetic first negation
+    by (rule negated_comparison_holds)
+  moreover have ∀h. h ∈ hs' ⇒ Sparse.holds (transfer of_rat h) (number_of ∘ value I)
+    using Cons.hyps later Cons.prems(2)
+    by (simp add: conjunction_holds.def)
+  ultimately show ?case
+    using built Cons.prems(3)
+    by auto
+qed
+
+/// A leaf that the integer validator treats as integral denotes an integer
+/// in every model, since its sort is the integers.
+lemma integral_leaf_integer:
+    fixes α : {ring}
+      and sorting : sorting α δ
+  assumes model: models (table_theory sorting meaning t) I
+      and integers: integral sorting = is_integer
+      and integral: integral_leaf t v = True
+    shows ∃z. (number_of ∘ value I) v = of_int z
+proof -
+  have sorted: sort_of t v = Integer
+    using integral
+    by (simp add: integral_leaf.def lift_equal true_iff)
+  then have numeric (sort_of t v) = True
+    by simp
+  then have position: v < size t
+    by (rule numeric_position)
+  have has_sort sorting (value I v) (sort_of t v)
+    using model position
+    by (simp add: table_theory.def well_sorted.def)
+  then show ?thesis
+    using sorted integers
+    by (cases (value I v)) (auto simp: is_integer.def)
+qed
+
+/// Farkas–Motzkin leaves.
+section Farkas
+
+/// In a model that falsifies a lemma clause, every hypothesis that
+/// Farkas–Motzkin weights cite holds at the numbers that the nodes denote:
+/// each is asserted by the negation of a literal of the clause.
+lemma farkas_hypotheses_hold:
+    fixes α : {archimedean_field}
+      and meaning : operations α δ → prop
+  assumes model: models (table_theory sorting meaning t) I
+      and comparisons: ∀f. meaning f ⇒ comparison_meaning f
+      and arithmetic: ∀f. meaning f ⇒ arithmetic_meaning f
+      and falsified: conjunction_holds (holds (table_theory sorting meaning t) I)
+          (List.map negate_literal c)
+      and read: traverse (farkas_hypothesis t (get (table_forms t)) c) weights = Just hs
+    shows ∀w h. (w, h) ∈ hs ⇒ Sparse.holds (transfer of_rat h) (number_of ∘ value I)
+using read
+proof (induct weights arbitrary: hs)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons entry rest cs)
+  obtain u l where pair: entry = (u, l)
+    by (cases entry) auto
+  have cited: negate_literal l ∈ c
+    using Cons.prems(1) pair
+    by (cases (Deduplicate.contains (negate_literal l) c)) auto
+  obtain h0 hs' where first: negated_comparison t (get (table_forms t)) (negate_literal l) = Just h0
+                  and later: traverse (farkas_hypothesis t (get (table_forms t)) c) rest = Just hs'
+                  and built: cs = (u, h0) # hs'
+    using Cons.prems(1) pair cited
+    by (cases (negated_comparison t (get (table_forms t)) (negate_literal l));
+        cases (traverse (farkas_hypothesis t (get (table_forms t)) c) rest)) auto
+  have negation: literal_holds (holds (table_theory sorting meaning t) I)
+      (negate_literal (negate_literal l))
+    using falsified cited
+    by (auto simp: conjunction_holds.def list.every_member compose.def)
+  have Sparse.holds (transfer of_rat h0) (number_of ∘ value I)
+    using model comparisons arithmetic first negation
+    by (rule negated_comparison_holds)
+  moreover have ∀v g. (v, g) ∈ hs' ⇒ Sparse.holds (transfer of_rat g) (number_of ∘ value I)
+    using Cons.hyps later
+    by blast
+  ultimately show ?case
+    using built Cons.prems(2)
+    by auto
+qed
+
+/// **The Farkas–Motzkin validator is sound.** Under meanings that refine
+/// the comparison and arithmetic meanings, every clause that
+/// [`Logic.SMT.Linear.Check.validate_farkas`] accepts over the forms of the
+/// table's nodes is a lemma of the table: in a model falsifying it, the
+/// weighted hypotheses hold at the numbers that the nodes denote
+/// ([`farkas_hypotheses_hold`]), which their certificate, checked over the
+/// rationals, excludes in the carrier
+/// (`Algebra.LinearInequalities.Sparse.Transfer.transfer_check_sound`).
+theorem validate_farkas_sound:
+    fixes α : {archimedean_field}
+      and meaning : operations α δ → prop
+  assumes comparisons: ∀f. meaning f ⇒ comparison_meaning f
+      and arithmetic: ∀f. meaning f ⇒ arithmetic_meaning f
+    shows sound_validator (table_theory sorting meaning t) (validate_farkas t (get (table_forms t)))
+proof -
+  have ⊥ if accepted: validate_farkas t (get (table_forms t)) c weights = True
+        and model: models (table_theory sorting meaning t) I
+        and falsified: conjunction_holds (holds (table_theory sorting meaning t) I)
+              (List.map negate_literal c)
+        for c weights I
+  proof -
+    obtain hs where read: traverse (farkas_hypothesis t (get (table_forms t)) c) weights = Just hs
+                and checked: Sparse.check hs = True
+      using accepted
+      by (cases (traverse (farkas_hypothesis t (get (table_forms t)) c) weights)) (auto simp: validate_farkas.def)
+    have ∀w h. (w, h) ∈ hs ⇒ Sparse.holds (transfer of_rat h) (number_of ∘ value I)
+      using model comparisons arithmetic falsified read
+      by (rule farkas_hypotheses_hold)
+    then show ⊥
+      using transfer_check_sound[OF cast_ordered_ring_map checked]
+      by blast
+  qed
+  then show ?thesis
+    by (auto simp: sound_validator.def theory_lemma.def consistent.def)
+qed
+
+/// The arithmetic nodes that a lemma may add.
+section Admitted nodes
+
+/// The shapes of the nodes that
+/// [`Logic.SMT.Linear.Terms.admitted_operator`] admits.
+lemma admitted_operator_cases:
+  assumes admitted: admitted_operator t o s xs = True
+    shows (∃q. o = Numeral q ∧ xs = [] ∧ admitted_numeral s q = True) ∨
+      (o = Add ∨ o = Multiply) ∧ numeric s = True ∧ all_of_sort t s xs = True ∨
+      (∃x. o = Negate ∧ xs = [x] ∧ numeric s = True ∧ all_of_sort t s xs = True) ∨
+      (∃x y ys. o = Subtract ∧ xs = x # y # ys ∧ numeric s = True ∧ all_of_sort t s xs = True) ∨
+      (∃x. o = ToReal ∧ xs = [x] ∧ s = Real ∧ sort_of t x = Integer) ∨
+      (∃x. o = ToInteger ∧ xs = [x] ∧ s = Integer ∧ sort_of t x = Real) ∨
+      (o = LessEqual ∨ o = Less ∨ o = GreaterEqual ∨ o = Greater) ∧
+        comparable_arguments t s xs = True
+using admitted
+by (induct t o s xs rule: admitted_operator.induct) (auto simp: lift_equal true_iff)
+
+/// The shapes of the nodes that
+/// [`Logic.SMT.Linear.Terms.quotient_operator`] admits.
+lemma quotient_operator_cases:
+  assumes quotient: quotient_operator t o s xs = True
+    shows ∃x d. (o = IntegerDivide ∨ o = Modulo) ∧ xs = [x; d] ∧ s = Integer ∧
+      all_of_sort t Integer [x; d] = True
+using quotient
+by (induct t o s xs rule: quotient_operator.induct) (auto simp: lift_equal true_iff)
+
+/// An element of a numeric sort is the number it is, one of the sorting's
+/// integers at the integers.
+lemma numeric_element:
+    fixes α : {zero}
+      and sorting : sorting α δ
+  assumes sorted: has_sort sorting x s
+      and arithmetic_sort: numeric s = True
+    shows x = Number (number_of x) ∧ (s = Integer ⇒ integral sorting (number_of x))
+using sorted arithmetic_sort
+by (cases x; cases s) auto
+
+/// A number has a numeric sort when it is one of the sorting's integers,
+/// if that sort is the integers.
+lemma numeric_number:
+  assumes arithmetic_sort: numeric s = True
+      and integral: s = Integer ⇒ integral sorting q
+    shows has_sort sorting (Number q) s
+using arithmetic_sort integral
+by (cases s) auto
+
+/// A numeral that may stand at a sort is an element of it: at the
+/// integers its code in lowest terms has denominator one.
+lemma admitted_numeral_sort:
+    fixes α : {characteristic_zero_field}
+      and sorting : sorting α δ
+  assumes admitted: admitted_numeral s q = True
+      and integers: integral sorting = is_integer
+    shows has_sort sorting (Number (of_rat q)) s
+proof -
+  have arithmetic_sort: numeric s = True
+    using admitted
+    by (cases s) auto
+  have s = Integer ⇒ (∃z. (of_rat q : α) = of_int z)
+  proof -
+    assume integer: s = Integer
+    obtain n e where code: Reduction.lowest_code q = (n, e)
+      by (cases (Reduction.lowest_code q)) auto
+    have e = Zero
+      using admitted integer code
+      by (simp add: lift_equal true_iff)
+    then have q = of_int n
+      using Reduction.fraction_lowest_code[of q] code
+      by (simp add: of_int_fraction)
+    then show ∃z. (of_rat q : α) = of_int z
+      by auto
+  qed
+  then show ?thesis
+    using arithmetic_sort integers
+    by (auto intro: numeric_number simp: is_integer.def)
+qed
+
+/// Elements of one numeric sort are the numbers they are.
+lemma numbers_of_sort:
+    fixes α : {zero}
+      and sorting : sorting α δ
+  assumes sorted: ∀a. a ∈ xs ⇒ has_sort sorting (v a) s
+      and arithmetic_sort: numeric s = True
+    shows List.map v xs = List.map Number (List.map (number_of ∘ v) xs)
+proof -
+  have ∀a. a ∈ xs ⇒ v a = Number (number_of (v a))
+    using sorted numeric_element arithmetic_sort
+    by blast
+  then show ?thesis
+    by (induct xs) auto
+qed
+
+/// Sums and products of integers are integers.
+lemma integral_sum_product:
+    fixes α : {ring}
+      and qs : list α
+  assumes integral: ∀q. q ∈ qs ⇒ ∃z. q = of_int z
+    shows (∃z. (Σq ← qs. q) = of_int z) ∧ ∃z. (∏q ← qs. q) = of_int z
+using integral
+proof (induct qs)
+  case Nil
+  have (Σq ← []. q) = (of_int 0 : α) ∧ (∏q ← []. q) = (of_int 1 : α)
+    by simp
+  then show ?case
+    by blast
+next
+  case (Cons q rest)
+  obtain a where head: q = of_int a
+    using Cons.prems
+    by auto
+  obtain b c where sum: (Σp ← rest. p) = of_int b
+               and product: (∏p ← rest. p) = of_int c
+    using Cons.hyps Cons.prems
+    by auto
+  have (Σp ← q # rest. p) = of_int (a + b) ∧ (∏p ← q # rest. p) = of_int (a ⋅ c)
+    by (simp add: head sum product)
+  then show ?case
+    by blast
+qed
+
+/// Arguments that all have one numeric sort denote numbers, integers at
+/// the integers.
+lemma all_of_sort_numbers:
+    fixes α : {zero}
+      and sorting : sorting α δ
+  assumes sorted: ∀a. a ∈ xs ⇒ has_sort sorting (v a) (sort_of t a)
+      and all: all_of_sort t s xs = True
+      and arithmetic_sort: numeric s = True
+    shows List.map v xs = List.map Number (List.map (number_of ∘ v) xs) ∧
+      (s = Integer ⇒ ∀q. q ∈ List.map (number_of ∘ v) xs ⇒ integral sorting q)
+proof -
+  have of_sort: ∀a. a ∈ xs ⇒ has_sort sorting (v a) s
+    using sorted all
+    by (auto simp: all_of_sort.def allb_reflects list.every_member true_iff lift_equal compose.def)
+  have List.map v xs = List.map Number (List.map (number_of ∘ v) xs)
+    using of_sort arithmetic_sort
+    by (rule numbers_of_sort)
+  moreover have s = Integer ⇒ ∀q. q ∈ List.map (number_of ∘ v) xs ⇒ integral sorting q
+    using of_sort numeric_element arithmetic_sort
+    by (auto simp: list.member_map)
+  ultimately show ?thesis
+    by blast
+qed
+
+/// The arguments that a comparison may compare: two terms of one numeric
+/// sort, compared at the Boolean sort.
+lemma comparable_arguments_shape:
+  assumes compared: comparable_arguments t s xs = True
+    shows ∃a b. xs = [a; b] ∧ s = Boolean ∧ numeric (sort_of t a) = True ∧
+      sort_of t b = sort_of t a
+using compared
+by (induct t s xs rule: comparable_arguments.induct) (auto simp: lift_equal true_iff)
+
+/// An admitted numeral denotes an element of its sort.
+lemma numeral_value:
+    fixes α : {archimedean_field}
+      and f : operations α δ
+  assumes arithmetic: arithmetic_meaning f
+      and integers: integral sorting = is_integer
+      and shape: ∃q. o = Numeral q ∧ xs = [] ∧ admitted_numeral s q = True
+    shows has_sort sorting (f o s (List.map v xs)) s
+proof -
+  obtain q where operator: o = Numeral q
+             and empty: xs = []
+             and fitting: admitted_numeral s q = True
+    using shape
+    by blast
+  show ?thesis
+    using arithmetic admitted_numeral_sort[OF fitting integers]
+    by (simp add: operator empty arithmetic_meaning.def)
+qed
+
+/// A sum or a product of terms of a numeric sort denotes an element of it.
+lemma sum_product_value:
+    fixes α : {archimedean_field}
+      and f : operations α δ
+  assumes arithmetic: arithmetic_meaning f
+      and sorted: ∀a. a ∈ xs ⇒ has_sort sorting (v a) (sort_of t a)
+      and integers: integral sorting = is_integer
+      and shape: (o = Add ∨ o = Multiply) ∧ numeric s = True ∧ all_of_sort t s xs = True
+    shows has_sort sorting (f o s (List.map v xs)) s
+proof -
+  have all: all_of_sort t s xs = True
+    using shape
+    by blast
+  have arithmetic_sort: numeric s = True
+    using shape
+    by blast
+  have numbers: List.map v xs = List.map Number (List.map (number_of ∘ v) xs) ∧
+      (s = Integer ⇒ ∀q. q ∈ List.map (number_of ∘ v) xs ⇒ ∃z. q = of_int z)
+    using all_of_sort_numbers[OF sorted all arithmetic_sort] integers
+    by (simp add: is_integer.def)
+  have integral: s = Integer ⇒
+      (∃z. (Σq ← List.map (number_of ∘ v) xs. q) = of_int z) ∧
+      (∃z. (∏q ← List.map (number_of ∘ v) xs. q) = of_int z)
+    using numbers integral_sum_product
+    by blast
+  show ?thesis
+    using shape numbers integral arithmetic numeric_number[of s] integers
+    by (auto simp: arithmetic_meaning.def is_integer.def)
+qed
+
+/// A negation of a term of a numeric sort denotes an element of it.
+lemma negate_value:
+    fixes α : {archimedean_field}
+      and f : operations α δ
+  assumes arithmetic: arithmetic_meaning f
+      and sorted: ∀a. a ∈ xs ⇒ has_sort sorting (v a) (sort_of t a)
+      and integers: integral sorting = is_integer
+      and shape: ∃x. o = Negate ∧ xs = [x] ∧ numeric s = True ∧ all_of_sort t s xs = True
+    shows has_sort sorting (f o s (List.map v xs)) s
+proof -
+  obtain x where operator: o = Negate
+             and single: xs = [x]
+             and arithmetic_sort: numeric s = True
+             and all: all_of_sort t s xs = True
+    using shape
+    by blast
+  have numbers: List.map v xs = List.map Number (List.map (number_of ∘ v) xs) ∧
+      (s = Integer ⇒ ∀q. q ∈ List.map (number_of ∘ v) xs ⇒ ∃z. q = of_int z)
+    using all_of_sort_numbers[OF sorted all arithmetic_sort] integers
+    by (simp add: is_integer.def)
+  obtain q where element: v x = Number q
+    using numbers single
+    by auto
+  have integral: s = Integer ⇒ (∃z. -q = of_int z)
+  proof -
+    assume integer: s = Integer
+    obtain z where q = of_int z
+      using numbers integer single element
+      by auto
+    then have -q = of_int (-z)
+      by simp
+    then show ∃z. -q = of_int z
+      by blast
+  qed
+  have f o s (List.map v xs) = Number (-q)
+    using arithmetic
+    by (simp add: operator single element arithmetic_meaning.def)
+  then show ?thesis
+    using arithmetic_sort integral integers
+    by (simp add: numeric_number is_integer.def)
+qed
+
+/// A difference of two or more terms of a numeric sort denotes an element
+/// of it.
+lemma subtract_value:
+    fixes α : {archimedean_field}
+      and f : operations α δ
+  assumes arithmetic: arithmetic_meaning f
+      and sorted: ∀a. a ∈ xs ⇒ has_sort sorting (v a) (sort_of t a)
+      and integers: integral sorting = is_integer
+      and shape: ∃x y ys. o = Subtract ∧ xs = x # y # ys ∧ numeric s = True ∧
+          all_of_sort t s xs = True
+    shows has_sort sorting (f o s (List.map v xs)) s
+proof -
+  obtain x y ys where operator: o = Subtract
+                  and several: xs = x # y # ys
+                  and arithmetic_sort: numeric s = True
+                  and all: all_of_sort t s xs = True
+    using shape
+    by blast
+  have numbers: List.map v xs = List.map Number (List.map (number_of ∘ v) xs) ∧
+      (s = Integer ⇒ ∀q. q ∈ List.map (number_of ∘ v) xs ⇒ ∃z. q = of_int z)
+    using all_of_sort_numbers[OF sorted all arithmetic_sort] integers
+    by (simp add: is_integer.def)
+  have mapped: List.map v xs = List.map Number (List.map (number_of ∘ v) xs)
+    using numbers
+    by blast
+  let ?rest = Σq ← List.map (number_of ∘ v) (y # ys). q
+  have integral: s = Integer ⇒ (∃z. number_of (v x) - ?rest = of_int z)
+  proof -
+    assume integer: s = Integer
+    obtain a where first: number_of (v x) = of_int a
+      using numbers integer several
+      by auto
+    obtain b where rest: ?rest = of_int b
+      using numbers integer several integral_sum_product[of (List.map (number_of ∘ v) (y # ys))]
+      by auto
+    have number_of (v x) - ?rest = of_int (a - b)
+      by (simp only: first rest of_int_subtract)
+    then show ∃z. number_of (v x) - ?rest = of_int z
+      by blast
+  qed
+  have f o s (List.map Number (List.map (number_of ∘ v) xs)) = Number (number_of (v x) - ?rest)
+    using arithmetic
+    by (simp add: operator several arithmetic_meaning.def)
+  then show ?thesis
+    using arithmetic_sort integral mapped integers
+    by (simp add: numeric_number is_integer.def)
+qed
+
+/// An integer term read as a real denotes a real.
+lemma to_real_value:
+    fixes α : {archimedean_field}
+      and f : operations α δ
+  assumes arithmetic: arithmetic_meaning f
+      and sorted: ∀a. a ∈ xs ⇒ has_sort sorting (v a) (sort_of t a)
+      and shape: ∃x. o = ToReal ∧ xs = [x] ∧ s = Real ∧ sort_of t x = Integer
+    shows has_sort sorting (f o s (List.map v xs)) s
+proof -
+  obtain x where operator: o = ToReal
+             and single: xs = [x]
+             and real: s = Real
+             and integer: sort_of t x = Integer
+    using shape
+    by blast
+  have has_sort sorting (v x) Integer
+    using sorted single integer
+    by auto
+  then obtain q where element: v x = Number q
+    using numeric_element[of sorting (v x) Integer]
+    by auto
+  show ?thesis
+    using arithmetic
+    by (simp add: operator single element real arithmetic_meaning.def)
+qed
+
+/// The integer part of a real term denotes an integer, the floor of the
+/// real.
+lemma to_integer_value:
+    fixes α : {archimedean_field}
+      and f : operations α δ
+  assumes arithmetic: arithmetic_meaning f
+      and sorted: ∀a. a ∈ xs ⇒ has_sort sorting (v a) (sort_of t a)
+      and integers: integral sorting = is_integer
+      and shape: ∃x. o = ToInteger ∧ xs = [x] ∧ s = Integer ∧ sort_of t x = Real
+    shows has_sort sorting (f o s (List.map v xs)) s
+proof -
+  obtain x where operator: o = ToInteger
+             and single: xs = [x]
+             and integer: s = Integer
+             and real: sort_of t x = Real
+    using shape
+    by blast
+  have has_sort sorting (v x) Real
+    using sorted single real
+    by auto
+  then obtain q where element: v x = Number q
+    using numeric_element[of sorting (v x) Real]
+    by auto
+  obtain z where value: f o Integer (List.map v xs) = Number (of_int z)
+    using arithmetic
+    by (auto simp: operator single element arithmetic_meaning.def)
+  show ?thesis
+    using numeric_number[of Integer sorting (of_int z)] integers
+    by (simp add: integer value)
+qed
+
+/// A comparison of two terms of one numeric sort denotes a proposition.
+lemma comparison_value:
+    fixes α : {preorder, zero}
+      and f : operations α δ
+  assumes comparison: comparison_meaning f
+      and sorted: ∀a. a ∈ xs ⇒ has_sort sorting (v a) (sort_of t a)
+      and shape: (o = LessEqual ∨ o = Less ∨ o = GreaterEqual ∨ o = Greater) ∧
+          comparable_arguments t s xs = True
+    shows has_sort sorting (f o s (List.map v xs)) s
+proof -
+  obtain a b where pair: xs = [a; b]
+               and boolean: s = Boolean
+               and arithmetic_sort: numeric (sort_of t a) = True
+               and same: sort_of t b = sort_of t a
+    using shape comparable_arguments_shape
+    by blast
+  obtain p where first: v a = Number p
+    using numeric_element[of sorting (v a) (sort_of t a)] sorted pair arithmetic_sort
+    by auto
+  obtain q where second: v b = Number q
+    using numeric_element[of sorting (v b) (sort_of t a)] sorted pair same arithmetic_sort
+    by auto
+  show ?thesis
+    using comparison shape
+    by (auto simp: pair first second boolean comparison_meaning.def)
+qed
+
+/// An admitted arithmetic node denotes an element of its sort at
+/// arguments of their sorts, under the comparison and arithmetic
+/// meanings.
+lemma admitted_value:
+    fixes α : {archimedean_field}
+      and f : operations α δ
+  assumes comparison: comparison_meaning f
+      and arithmetic: arithmetic_meaning f
+      and admitted: admitted_operator t o s xs = True
+      and sorted: ∀a. a ∈ xs ⇒ has_sort sorting (v a) (sort_of t a)
+      and integers: integral sorting = is_integer
+    shows has_sort sorting (f o s (List.map v xs)) s
+using admitted_operator_cases[OF admitted] numeral_value[OF arithmetic integers]
+  sum_product_value[OF arithmetic sorted integers] negate_value[OF arithmetic sorted integers]
+  subtract_value[OF arithmetic sorted integers] to_real_value[OF arithmetic sorted]
+  to_integer_value[OF arithmetic sorted integers] comparison_value[OF comparison sorted]
+by blast
+
+/// An integer quotient or remainder of two integers denotes an integer,
+/// whatever the divisor, under the arithmetic meanings.
+lemma quotient_value:
+    fixes α : {archimedean_field}
+      and f : operations α δ
+  assumes arithmetic: arithmetic_meaning f
+      and quotient: quotient_operator t o s xs = True
+      and sorted: ∀a. a ∈ xs ⇒ has_sort sorting (v a) (sort_of t a)
+      and integers: integral sorting = is_integer
+    shows has_sort sorting (f o s (List.map v xs)) s
+proof -
+  obtain x d where operator: o = IntegerDivide ∨ o = Modulo
+               and pair: xs = [x; d]
+               and integer: s = Integer
+               and integral_arguments: all_of_sort t Integer [x; d] = True
+    using quotient_operator_cases[OF quotient]
+    by blast
+  have pair_sorted: ∀a. a ∈ [x; d] ⇒ has_sort sorting (v a) (sort_of t a)
+    using sorted pair
+    by simp
+  have numbers: List.map v [x; d] = List.map Number (List.map (number_of ∘ v) [x; d]) ∧
+      (Integer = Integer ⇒ ∀q. q ∈ List.map (number_of ∘ v) [x; d] ⇒ ∃z. q = of_int z)
+    using all_of_sort_numbers[OF pair_sorted integral_arguments] integers
+    by (simp add: is_integer.def)
+  obtain a k where dividend: number_of (v x) = of_int a
+               and divisor: number_of (v d) = of_int k
+    using numbers
+    by (auto simp: compose.def)
+  have arguments: List.map v xs = [Number (of_int a); Number (of_int k)]
+    using numbers pair dividend divisor
+    by (simp add: compose.def)
+  obtain b where value: f o s [Number (of_int a); Number (of_int k)] = Number (of_int b)
+    using operator arithmetic_integer_divide_integral[OF arithmetic]
+      arithmetic_modulo_integral[OF arithmetic]
+    by blast
+  have value_at: f o Integer (List.map v xs) = Number (of_int b)
+    using value
+    by (simp only: arguments integer)
+  show ?thesis
+    using numeric_number[of Integer sorting (of_int b)] integers
+    by (simp add: integer value_at)
+qed
+
+/// **The admitted arithmetic nodes are defined.** Under meanings that
+/// refine the comparison and arithmetic meanings, every node that
+/// [`Logic.SMT.Linear.Terms.defined_arithmetic`] admits gives an element
+/// of its sort from elements of its arguments' sorts, so a refutation may
+/// add it to the table: an operator its arguments fix, and an integer
+/// quotient or remainder, an integer whatever its divisor.
+theorem defined_arithmetic_defined:
+    fixes α : {archimedean_field}
+      and meaning : operations α δ → prop
+  assumes comparisons: ∀f. meaning f ⇒ comparison_meaning f
+      and arithmetic: ∀f. meaning f ⇒ arithmetic_meaning f
+      and admitted: defined_arithmetic t k = True
+      and integers: integral sorting = is_integer
+    shows defined_by sorting meaning t k
+proof -
+  have operator: admitted_operator t (operator_of t k) (sort_of t k) (arguments_of t k) = True ∨
+      quotient_operator t (operator_of t k) (sort_of t k) (arguments_of t k) = True
+    using admitted
+    by (simp add: defined_arithmetic.def operator_of.def sort_of.def arguments_of.def true_iff)
+  have has_sort sorting (f (operator_of t k) (sort_of t k) (List.map v (arguments_of t k)))
+      (sort_of t k)
+    if meant: meaning f
+   and sorted: ∀a. a ∈ arguments_of t k ⇒ has_sort sorting (v a) (sort_of t a)
+   for f v
+  proof -
+    have comparison_meaning f ∧ arithmetic_meaning f
+      using comparisons arithmetic meant
+      by blast
+    then show ?thesis
+      using admitted_value quotient_value operator sorted integers
+      by blast
+  qed
+  then show ?thesis
+    by (auto simp: defined_by.def)
+qed

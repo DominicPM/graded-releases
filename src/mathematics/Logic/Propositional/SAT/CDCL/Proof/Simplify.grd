@@ -1,0 +1,991 @@
+/// Root-level simplification keeps the engine's log checked.
+///
+/// [`simplify`][`Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic.simplify`]
+/// visits every live clause at the root level. It deletes a satisfied
+/// clause and a tautology, which the checker forgets
+/// ([`forget_checked`][`Logic.Propositional.SAT.CDCL.Proof.Delete.forget_checked`]),
+/// leaves alone a clause that keeps all its literals or fewer than two, and
+/// otherwise strengthens the clause in place: it logs the clause of the
+/// kept literals under the next identifier, gives that identifier and those
+/// literals to the clause, and logs the deletion of its old identifier.
+/// Strengthening a live clause in place by a clause that reverse unit
+/// propagation justifies keeps the log
+/// [checked][`Logic.Propositional.SAT.CDCL.Proof.Correct.checked_log`]
+/// ([`strengthen_in_place_checked`]).
+///
+/// The hints of a strengthened clause are the stored units of the removed
+/// literals, the last one first, followed by the old clause. At the root
+/// level each removed literal is false with reason `0`, so its unit is the
+/// stored unit clause of its complement. The clause holds no true literal,
+/// and, not being a tautology, no literal together with its complement
+/// ([`tautological_complement`]), so the checker can falsify its kept
+/// literals; the units then falsify the removed ones, and the old clause is
+/// falsified, which justifies the strengthened clause
+/// ([`strengthened_rup`]).
+///
+/// Simplifying one live clause therefore keeps the log checked
+/// ([`simplify_clause_checked`]), and so does simplifying every clause of a
+/// tiling of the arena ([`simplify_from_checked`]): the trail, the levels and
+/// the variables stay as they were, and the arena stays well formed with
+/// fitting clauses. Simplifying an engine with a consistent trail, recorded
+/// levels and a well-formed arena whose clauses fit keeps its log checked
+/// ([`simplify_checked`]); rebuilding the watch lists changes nothing the
+/// checked log reads.
+///
+/// Every result holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Proof.Simplify where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.Map
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.Implication
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Proof.Propagation as Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Invariants
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Delete
+open import Logic.Propositional.SAT.CDCL.Proof.Learn
+open import Logic.Propositional.SAT.CDCL.Proof.Replay
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// Strengthening a clause in place.
+section Strengthening in place
+
+/// Renaming a live clause of an arena whose live clauses the store holds,
+/// with identifiers below the store's length, to that length and giving it
+/// the literals `ls`, while keeping every other clause, leaves an arena whose
+/// live clauses the store holds once the clause of `ls` is pushed.
+lemma rename_stored:
+  assumes listed: arena_stored store t
+      and fresh: next_id t = Array.length store
+      and replaced: replaces_clause r (arena t) b
+      and named: ∀q. q ∈ Layout.references (arena t) ⇒ q ≠ r ⇒
+        Arena.identifier b q = Arena.identifier (arena t) q
+      and renamed: Arena.identifier b r = next_id t
+      and shrunk: Arena.literals b r = ls
+    shows arena_stored (Array.push store (Just (Proof.decode ls))) (with_arena b u)
+proof -
+  let ?a = arena t
+  let ?store = Array.push store (Just (Proof.decode ls))
+  have same_refs: Layout.references b = Layout.references ?a
+    using replaced
+    by (simp add: replaces_clause.def)
+  have same_garbage: Arena.garbage b q = Arena.garbage ?a q
+      if listed_q: q ∈ Layout.references ?a for q
+    using replaced listed_q
+    by (simp add: replaces_clause.def Arena.garbage.def)
+  have stored_b: stores_clause ?store (Arena.identifier b q) (Proof.decode (Arena.literals b q))
+      if listed_q: q ∈ Layout.references ?a
+     and live_q: ¬lift (Arena.garbage ?a q) for q
+  proof (cases (q == r))
+    case True
+    have lookup_clause ?store (Arena.identifier b q) = Just (Proof.decode (Arena.literals b q))
+      using True renamed shrunk fresh
+      by simp
+    then show ?thesis
+      by (rule stores_clause_lookup)
+  next
+    case False
+    have other: q ≠ r
+      using False
+      by simp
+    have same_literals: Arena.literals b q = Arena.literals ?a q
+      using replaced listed_q other
+      by (simp add: replaces_clause.def)
+    have stores_clause store (Arena.identifier ?a q) (Proof.decode (Arena.literals ?a q))
+      using listed listed_q live_q
+      by (simp add: arena_stored.def)
+    then show ?thesis
+      using stores_clause_push[of store (Arena.identifier ?a q) (Proof.decode (Arena.literals ?a q))
+          (Proof.decode ls)] named other same_literals listed_q
+      by simp
+  qed
+  show ?thesis
+    using stored_b same_refs same_garbage
+    by (simp add: arena_stored.def)
+qed
+
+/// Renaming a live clause of an arena whose live clauses carry apart
+/// identifiers below the store's length to that length, while keeping every
+/// other identifier, keeps the identifiers apart, and no live clause then
+/// carries the old identifier.
+lemma rename_apart:
+  assumes listed: arena_stored store t
+      and apart: identifiers_apart (arena t)
+      and fresh: next_id t = Array.length store
+      and member: r ∈ Layout.references (arena t)
+      and live: ¬lift (Arena.garbage (arena t) r)
+      and replaced: replaces_clause r (arena t) b
+      and named: ∀q. q ∈ Layout.references (arena t) ⇒ q ≠ r ⇒
+        Arena.identifier b q = Arena.identifier (arena t) q
+      and renamed: Arena.identifier b r = next_id t
+    shows identifiers_apart b ∧
+      ∀q. q ∈ Layout.references b ⇒ ¬lift (Arena.garbage b q) ⇒
+        Arena.identifier b q ≠ Arena.identifier (arena t) r
+proof -
+  let ?a = arena t
+  have same_refs: Layout.references b = Layout.references ?a
+    using replaced
+    by (simp add: replaces_clause.def)
+  have same_garbage: Arena.garbage b q = Arena.garbage ?a q
+      if listed_q: q ∈ Layout.references ?a for q
+    using replaced listed_q
+    by (simp add: replaces_clause.def Arena.garbage.def)
+  have older: Arena.identifier ?a q < next_id t
+      if listed_q: q ∈ Layout.references ?a
+     and live_q: ¬lift (Arena.garbage ?a q) for q
+    using arena_stored_below[OF listed listed_q live_q] fresh
+    by simp
+  have each: q1 = q2
+      if listed_1: q1 ∈ Layout.references ?a
+     and live_1: ¬lift (Arena.garbage ?a q1)
+     and listed_2: q2 ∈ Layout.references ?a
+     and live_2: ¬lift (Arena.garbage ?a q2)
+     and equal: Arena.identifier b q1 = Arena.identifier b q2 for q1 q2
+  proof (cases (q1 == r))
+    case True
+    note first = True
+    show ?thesis
+    proof (cases (q2 == r))
+      case True
+      then show ?thesis
+        using first
+        by simp
+    next
+      case False
+      then show ?thesis
+        using first equal renamed named listed_2 older[OF listed_2 live_2]
+        by auto
+    qed
+  next
+    case False
+    note first = False
+    show ?thesis
+    proof (cases (q2 == r))
+      case True
+      then show ?thesis
+        using first equal renamed named listed_1 older[OF listed_1 live_1]
+        by auto
+    next
+      case False
+      then show ?thesis
+        using first equal named listed_1 listed_2 apart live_1 live_2
+        by (auto simp: identifiers_apart.def)
+    qed
+  qed
+  have unused: Arena.identifier b q ≠ Arena.identifier ?a r
+      if listed_q: q ∈ Layout.references ?a
+     and live_q: ¬lift (Arena.garbage ?a q) for q
+  proof (cases (q == r))
+    case True
+    then show ?thesis
+      using renamed older[OF member live]
+      by auto
+  next
+    case False
+    have q ≠ r
+      using False
+      by simp
+    then show ?thesis
+      using named listed_q apart member live live_q
+      by (auto simp: identifiers_apart.def)
+  qed
+  show ?thesis
+    using each unused same_refs same_garbage
+    by (simp add: identifiers_apart.def)
+qed
+
+/// **Strengthening a clause in place keeps the log checked**: logging a
+/// clause that reverse unit propagation justifies under the next
+/// identifier, giving it to a live clause of the arena in place of that
+/// clause's literals and identifier, and logging the deletion of the old
+/// identifier. The new clause is stored under the store's length, above
+/// every live identifier ([`derive_checked`]); the arena then holds stored
+/// clauses under apart identifiers ([`rename_stored`], [`rename_apart`],
+/// [`checked_log_arena`]); and no live clause carries the old identifier,
+/// under which the store holds a clause of at least two literals
+/// ([`delete_checked`]).
+lemma strengthen_in_place_checked:
+  assumes checked: checked_log n clauses store t
+      and fit: clauses_fit (arena t) (variables t)
+      and member: r ∈ Layout.references (arena t)
+      and live: ¬lift (Arena.garbage (arena t) r)
+      and justified: rup store (Array.make n Nothing) (Proof.decode ls) hs = (True, Array.make n Nothing)
+      and replaced: replaces_clause r (arena t) b
+      and named: ∀q. q ∈ Layout.references (arena t) ⇒ q ≠ r ⇒
+        Arena.identifier b q = Arena.identifier (arena t) q
+      and renamed: Arena.identifier b r = next_id t
+      and shrunk: Arena.literals b r = ls
+    shows checked_log n clauses
+      (delete_clauses (Array.push store (Just (Proof.decode ls))) [Arena.identifier (arena t) r])
+      (with_log (Proof.add_deletion (Proof.add_derived (log t) (next_id t) ls hs) [Arena.identifier (arena t) r])
+        (with_arena b (with_next_id (Suc (next_id t)) t)))
+proof -
+  let ?a = arena t
+  let ?old = Arena.identifier ?a r
+  let ?i = next_id t
+  let ?store = Array.push store (Just (Proof.decode ls))
+  let ?t1 = with_next_id (Suc ?i) (with_log (Proof.add_derived (log t) ?i ls hs) t)
+  let ?u = with_arena b ?t1
+  have checked_1: checked_log n clauses ?store ?t1
+    by (rule derive_checked[OF checked justified])
+  have fresh: ?i = Array.length store
+   and listed: arena_stored store t
+   and apart: identifiers_apart ?a
+    using checked
+    by (auto simp: checked_log.def)
+  have listed_u: arena_stored ?store ?u
+    by (rule rename_stored[OF listed fresh replaced named renamed shrunk])
+  have apart_b: identifiers_apart b
+   and unused_b: ∀q. q ∈ Layout.references b ⇒ ¬lift (Arena.garbage b q) ⇒ Arena.identifier b q ≠ ?old
+    using rename_apart[OF listed apart fresh member live replaced named renamed]
+    by auto
+  have checked_u: checked_log n clauses ?store ?u
+    by (rule checked_log_arena[OF checked_1 listed_u apart_b])
+  have unused: ∀q. q ∈ Layout.references (arena ?u) ⇒ ¬lift (Arena.garbage (arena ?u) q) ⇒
+      Arena.identifier (arena ?u) q ∉ [?old]
+    using unused_b
+    by simp
+  have long: 2 ≤ length (Arena.literals ?a r)
+    using clauses_fit_clause[OF fit member live]
+    by simp
+  obtain e where found: lookup_clause store ?old = Just e
+             and sized: length e = length (Proof.decode (Arena.literals ?a r))
+    using arena_stored_members[OF listed member live]
+    by auto
+  have old_stored: lookup_clause ?store ?old = Just e
+    using found lookup_clause_push_below[of ?old store (Proof.decode ls)]
+      arena_stored_below[OF listed member live] fresh
+    by simp
+  have short: lookup_clause ?store ?old ≠ Just [l] for l
+  proof
+    assume lookup_clause ?store ?old = Just [l]
+    then have length [l] = length (Proof.decode (Arena.literals ?a r))
+      using old_stored sized
+      by simp
+    then show ⊥
+      using long
+      by (simp add: Proof.decode.def; omega)
+  qed
+  have no_unit: ∀k l. k ∈ [?old] ⇒ lookup_clause ?store k ≠ Just [l]
+    using short
+    by simp
+  have deleted: checked_log n clauses (delete_clauses ?store [?old])
+      (with_log (Proof.add_deletion (log ?u) [?old]) ?u)
+    by (rule delete_checked[OF checked_u unused no_unit])
+  have same: keeps_checked
+      (with_log (Proof.add_deletion (Proof.add_derived (log t) ?i ls hs) [?old])
+        (with_arena b (with_next_id (Suc ?i) t)))
+      (with_log (Proof.add_deletion (log ?u) [?old]) ?u)
+    by (simp add: keeps_checked.def keeps_engine.def)
+  show ?thesis
+    by (rule checked_log_keeps[OF same deleted])
+qed
+
+/// Reverse unit propagation of strengthened clauses.
+section Strengthened clauses
+
+/// A list of literal codes that is not tautological holds no literal
+/// together with its complement.
+lemma tautological_complement:
+  assumes untautological: tautological ls = False
+      and member: l ∈ ls
+    shows complement l ∉ ls
+using untautological member
+proof (induct ls)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons x rest)
+  have absent: complement x ∉ rest
+      and rest_free: tautological rest = False
+    using Cons.prems(1)
+    by auto
+  have differs: complement x ≠ x
+    using complement_code[of x]
+    by simp
+  show ?case
+  proof (cases (l == x))
+    case True
+    then show ?thesis
+      using absent differs
+      by auto
+  next
+    case False
+    have inside: l ∈ rest
+      using Cons.prems(2) False
+      by auto
+    have outside: complement l ∉ rest
+      using Cons.IH[OF rest_free inside]
+      by simp
+    have complement l ≠ x
+    proof
+      assume equal: complement l = x
+      have read_literal (complement x) = read_literal l
+        using equal[symmetric]
+        by (simp add: read_literal_complement)
+      then have literal_code (read_literal (complement x)) = literal_code (read_literal l)
+        by simp
+      then have complement x = l
+        by simp
+      then show ⊥
+        using absent inside
+        by simp
+    qed
+    then show ?thesis
+      using outside
+      by simp
+  qed
+qed
+
+/// At the root level a removable literal fails, and the store holds the
+/// unit clause of its complement under the unit identifier of its variable:
+/// it is false with reason `0`, so its variable is a root unit.
+lemma removable_unit:
+  assumes consistent: trail_consistent t
+      and recorded: levels_recorded t
+      and root: level t = 0
+      and stored: units_stored store t
+      and removed: lift (removable (values t) (reasons t) m)
+    shows Trail.value t m = Fails ∧
+      lookup_clause store (default 0 (Array.get (units t) (variable m))) =
+        Just [negate_literal (read_literal m)]
+proof -
+  have failing: default Unassigned (Array.get (values t) m) = Fails
+   and reasoned_1: default 1 (Array.get (reasons t) (variable m)) = 0
+    using removed
+    by (auto simp: removable.def)
+  have fails: Trail.value t m = Fails
+    using failing
+    by (simp add: Trail.value.def)
+  have default 0 (Array.get (reasons t) (variable m)) = 0
+    using reasoned_1
+    by (cases (Array.get (reasons t) (variable m))) auto
+  then have reasoned: reason_of t (variable m) = 0
+    by (simp add: reason_of.def)
+  have levelled: level_of t (variable m) = 0
+    using root_level_of[OF consistent recorded root] fails
+    by simp
+  show ?thesis
+    using fails unit_of_failing[OF consistent stored fails levelled reasoned]
+    by (simp add: unit_of.def)
+qed
+
+/// The checker falsifies the kept literals of a clause of variables below
+/// `n` that is not tautological: they hold no literal together with its
+/// complement ([`tautological_complement`]).
+lemma kept_falsified:
+  assumes untautological: tautological ls = False
+      and below: ∀m. m ∈ ls ⇒ variable m < n
+    shows status (Propagation.value (falsify (Array.make n Nothing) (Proof.decode (kept_literals vs rs ls))))
+      (Proof.decode (kept_literals vs rs ls)) = Falsified
+proof -
+  let ?kept = kept_literals vs rs ls
+  have kept_iff: m ∈ ?kept ⇔ m ∈ ls ∧ ¬lift (removable vs rs m)
+      for m
+    by (simp add: kept_literals.def)
+  have no_pair: negate_literal x ∉ Proof.decode ?kept
+      if decoded: x ∈ Proof.decode ?kept for x
+  proof
+    assume paired: negate_literal x ∈ Proof.decode ?kept
+    obtain m where kept_m: m ∈ ?kept
+               and read_m: x = read_literal m
+      using decoded
+      by (auto simp: Proof.decode.def)
+    obtain m' where kept_m': m' ∈ ?kept
+                and read_m': negate_literal x = read_literal m'
+      using paired
+      by (auto simp: Proof.decode.def)
+    have read_literal m' = read_literal (complement m)
+      using read_m read_m'
+      by (simp add: read_literal_complement)
+    then have literal_code (read_literal m') = literal_code (read_literal (complement m))
+      by simp
+    then have m' = complement m
+      by simp
+    then show ⊥
+      using tautological_complement[OF untautological] kept_iff kept_m kept_m'
+      by auto
+  qed
+  have bounded: literal_index x < n
+      if decoded: x ∈ Proof.decode ?kept for x
+  proof -
+    obtain m where kept_m: m ∈ ?kept
+               and read_m: x = read_literal m
+      using decoded
+      by (auto simp: Proof.decode.def)
+    show ?thesis
+      using below kept_iff kept_m read_m literal_index_read[of m]
+      by auto
+  qed
+  have unset: literal_value ∅ x ≠ Just True
+      for x
+    by (cases x) auto
+  show ?thesis
+    by (rule falsify_consistent; simp add: no_pair bounded unset)
+qed
+
+/// The variables of a chain of unit literals are those of the literal
+/// codes they complement.
+lemma unit_chain_indices:
+  fixes xs : list ℕ
+    and h : ℕ → ℕ
+  shows [literal_index (fst p) | p ← [(negate_literal (read_literal l), h l) | l ← xs]] =
+    [variable l | l ← xs]
+by (induct xs; simp add: literal_index_read)
+
+/// The hints of a chain of unit literals are their unit identifiers.
+lemma unit_chain_hints:
+  fixes xs : list ℕ
+    and h : ℕ → ℕ
+  shows [snd p | p ← [(negate_literal (read_literal l), h l) | l ← xs]] = [h l | l ← xs]
+by (induct xs; simp)
+
+/// Each literal of a clause is a kept literal or the complement of a unit
+/// literal of a removable one.
+lemma kept_or_removed:
+  shows ∀x. x ∈ Proof.decode ls ⇒
+    x ∈ Proof.decode (kept_literals vs rs ls) ∨
+      negate_literal x ∈ [fst p | p ← [(negate_literal (read_literal l), h l) | l ← filter (removable vs rs) ls]]
+proof -
+  have covered: x ∈ Proof.decode (kept_literals vs rs ls) ∨
+      negate_literal x ∈ [fst p | p ← [(negate_literal (read_literal l), h l) | l ← filter (removable vs rs) ls]]
+      if decoded: x ∈ Proof.decode ls for x
+  proof -
+    obtain m where listed_m: m ∈ ls
+               and read_m: x = read_literal m
+      using decoded
+      by (auto simp: Proof.decode.def)
+    show ?thesis
+    proof (cases (removable vs rs m))
+      case True
+      have m ∈ filter (removable vs rs) ls
+        using listed_m True
+        by simp
+      then show ?thesis
+        using read_m
+        by auto
+    next
+      case False
+      have m ∈ kept_literals vs rs ls
+        using listed_m False
+        by (simp add: kept_literals.def)
+      then show ?thesis
+        using read_m
+        by (auto simp: Proof.decode.def)
+    qed
+  qed
+  show ?thesis
+    using covered
+    by blast
+qed
+
+/// **Reverse unit propagation justifies a clause shrunk by its root-level
+/// false literals**, along the hints that simplification logs: the unit
+/// clauses of the removed literals' complements, the last one first, then
+/// the clause itself. At the root level the removed literals are false with
+/// reason `0`, so their units are stored ([`removable_unit`]); the clause
+/// holds no true literal and no literal with its complement, so the checker
+/// falsifies the kept literals ([`kept_falsified`]), the units falsify the
+/// removed ones, and the old clause is then falsified
+/// ([`justified_chain_rup`][`Logic.Propositional.CNF.Proof.Implication.justified_chain_rup`]).
+lemma strengthened_rup:
+  assumes consistent: trail_consistent t
+      and recorded: levels_recorded t
+      and root: level t = 0
+      and stored: units_stored store t
+      and listed: arena_stored store t
+      and fit: clauses_fit (arena t) (variables t)
+      and member: r ∈ Layout.references (arena t)
+      and live: ¬lift (Arena.garbage (arena t) r)
+      and unsatisfied: ∀l. l ∈ Arena.literals (arena t) r ⇒ Trail.value t l ≠ Holds
+      and untautological: tautological (Arena.literals (arena t) r) = False
+      and bound: variables t ≤ n
+    shows rup store (Array.make n Nothing)
+        (Proof.decode (kept_literals (values t) (reasons t) (Arena.literals (arena t) r)))
+        (reverse [default 0 (Array.get (units t) (variable l)) |
+           l ← filter (removable (values t) (reasons t)) (Arena.literals (arena t) r)] ++
+         [Arena.identifier (arena t) r]) = (True, Array.make n Nothing)
+proof -
+  let ?ls = Arena.literals (arena t) r
+  let ?removed = filter (removable (values t) (reasons t)) ?ls
+  let ?kept = kept_literals (values t) (reasons t) ?ls
+  let ?chain = [(negate_literal (read_literal l), default 0 (Array.get (units t) (variable l))) |
+    l ← ?removed]
+  let ?assignment = falsify (Array.make n Nothing) (Proof.decode ?kept)
+  have agree: values_agree t
+    using consistent
+    by (simp add: trail_consistent.def)
+  have unique: distinct ?ls
+      and codes: ∀m. m ∈ ?ls ⇒ m < variables t + variables t
+    using clauses_fit_clause[OF fit member live]
+    by auto
+  have below: variable m < n
+      if listed_m: m ∈ ?ls for m
+  proof -
+    have variable m < variables t
+      using code_below[of m (variables t)] codes listed_m
+      by simp
+    then show ?thesis
+      using bound
+      by omega
+  qed
+  have removed_unit: Trail.value t m = Fails ∧
+      lookup_clause store (default 0 (Array.get (units t) (variable m))) =
+        Just [negate_literal (read_literal m)]
+      if removed_m: m ∈ ?removed for m
+    using removable_unit[OF consistent recorded root stored] removed_m
+    by simp
+  have opposite_removed: m' ≠ complement m
+      if removed_m: m ∈ ?removed
+     and listed_m': m' ∈ ?ls for m m'
+  proof
+    assume flipped: m' = complement m
+    have Trail.value t m' = Holds
+      using flipped value_complement[OF agree] codes removed_unit[OF removed_m] removed_m
+      by auto
+    then show ⊥
+      using unsatisfied listed_m'
+      by blast
+  qed
+  have same_removed: m = m'
+      if removed_m: m ∈ ?removed
+     and removed_m': m' ∈ ?removed
+     and same: variable m' = variable m for m m'
+    using same_variable_code[OF same] opposite_removed[OF removed_m] removed_m'
+    by auto
+  have separate: variable m' ≠ variable m
+      if removed_m: m ∈ ?removed
+     and kept_m': m' ∈ ?kept for m m'
+  proof
+    assume same: variable m' = variable m
+    have m' = m ∨ m' = complement m
+      by (rule same_variable_code[OF same])
+    then show ⊥
+      using opposite_removed[OF removed_m] removed_m kept_m'
+      by (auto simp: kept_literals.def)
+  qed
+  have falsified: status (Propagation.value ?assignment) (Proof.decode ?kept) = Falsified
+    using kept_falsified[OF untautological] below
+    by blast
+  have chained: ∀p. p ∈ ?chain ⇒ lookup_clause store (snd p) = Just [fst p]
+    using removed_unit
+    by auto
+  have justified: justified_chain store (Proof.decode ?kept) ?chain
+    by (rule justified_chain_units[OF chained])
+  have distinct_chain: distinct [literal_index (fst p) | p ← ?chain]
+    using distinct_map[of ?removed variable] unique same_removed unit_chain_indices
+    by auto
+  have bounded: ∀p. p ∈ ?chain ⇒ literal_index (fst p) < Array.length ?assignment
+    using below literal_index_read
+    by auto
+  have apart: ∀p. p ∈ ?chain ⇒ literal_index (fst p) ∉ [literal_index x | x ← Proof.decode ?kept]
+    using separate
+    by (auto simp: Proof.decode.def literal_index_read)
+  have closed: ∀x. x ∈ Proof.decode ?ls ⇒
+      x ∈ Proof.decode ?kept ∨ negate_literal x ∈ [fst p | p ← ?chain]
+    by (rule kept_or_removed)
+  obtain stored_clause
+    where conflict: lookup_clause store (Arena.identifier (arena t) r) = Just stored_clause
+      and members: ∀x. x ∈ stored_clause ⇔ x ∈ Proof.decode ?ls
+    using arena_stored_members[OF listed member live]
+    by auto
+  have closed_stored: ∀x. x ∈ stored_clause ⇒
+      x ∈ Proof.decode ?kept ∨ negate_literal x ∈ [fst p | p ← ?chain]
+    using closed members
+    by blast
+  have rup store (Array.make (Array.length ?assignment) Nothing) (Proof.decode ?kept)
+      (reverse [snd p | p ← ?chain] ++ [Arena.identifier (arena t) r]) =
+      (True, Array.make (Array.length ?assignment) Nothing)
+    by (rule justified_chain_rup[OF falsified justified distinct_chain bounded apart conflict closed_stored])
+  then show ?thesis
+    by (simp add: unit_chain_hints)
+qed
+
+/// Simplifying clauses.
+section Simplifying clauses
+
+/// **Simplifying a live clause keeps the log checked**, at the root level of
+/// an engine with a consistent trail, recorded levels and a well-formed arena
+/// whose clauses fit: a satisfied clause and a tautology are forgotten, a
+/// clause left alone changes nothing, and any other clause is strengthened in
+/// place by its kept literals, which reverse unit propagation justifies.
+lemma simplify_clause_checked:
+  assumes checked: checked_log n clauses store s
+      and consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and root: level s = 0
+      and formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and member: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and bound: variables s ≤ n
+      and run: simplify_clause (arena s) (values s) (reasons s) (units s) (log s) (next_id s) r =
+        (b, lg, i)
+    shows ∃store1. checked_log n clauses store1 (with_next_id i (with_log lg (with_arena b s)))
+proof -
+  let ?a = arena s
+  let ?old = Arena.identifier ?a r
+  let ?vs = values s
+  let ?rs = reasons s
+  have stored: units_stored store s
+      and listed: arena_stored store s
+    using checked
+    by (auto simp: checked_log.def)
+  have long: 2 ≤ Arena.size ?a r
+    using clauses_fit_clause[OF fit member live]
+    by simp
+  have dropped: checked_log n clauses (delete_clauses store [?old])
+      (with_log (Proof.add_deletion (log s) [?old]) (with_arena (Arena.mark_garbage ?a r) s))
+    by (rule forget_checked[OF checked forgets_mark_garbage[OF formed member live long]])
+  have order: (0 : ℕ) ≤ 0
+      and inside: 0 + Arena.size ?a r ≤ Arena.size ?a r
+    by auto
+  have whole: take (Arena.size ?a r) (drop 0 (Arena.literals ?a r)) = Arena.literals ?a r
+    using take_length[of (Arena.literals ?a r)]
+    by simp
+  show ?thesis
+  proof (cases (satisfied_from (Arena.size ?a r) ?a ?vs r 0))
+    case True
+    have result: b = Arena.mark_garbage ?a r ∧ lg = Proof.add_deletion (log s) [?old] ∧ i = next_id s
+      using run True
+      by (simp add: simplify_clause.def)
+    have same: keeps_checked (with_next_id i (with_log lg (with_arena b s)))
+        (with_log (Proof.add_deletion (log s) [?old]) (with_arena (Arena.mark_garbage ?a r) s))
+      using result
+      by (simp add: keeps_checked.def keeps_engine.def)
+    show ?thesis
+      using checked_log_keeps[OF same dropped]
+      by blast
+  next
+    case False
+    note unsatisfied = False
+    let ?kept = kept_from (Arena.size ?a r) ?a ?vs ?rs r 0 0
+    show ?thesis
+    proof (cases (?kept == Arena.size ?a r || ?kept <? 2))
+      case True
+      have result: b = ?a ∧ lg = log s ∧ i = next_id s
+        using run unsatisfied True
+        by (simp add: simplify_clause.def)
+      have same: keeps_checked (with_next_id i (with_log lg (with_arena b s))) s
+        using result
+        by (simp add: keeps_checked.def keeps_engine.def)
+      show ?thesis
+        using checked_log_keeps[OF same checked]
+        by blast
+    next
+      case False
+      note shrinking = False
+      show ?thesis
+      proof (cases (tautological (Arena.literals ?a r)))
+        case True
+        have result: b = Arena.mark_garbage ?a r ∧ lg = Proof.add_deletion (log s) [?old] ∧
+            i = next_id s
+          using run unsatisfied shrinking True
+          by (simp add: simplify_clause.def)
+        have same: keeps_checked (with_next_id i (with_log lg (with_arena b s)))
+            (with_log (Proof.add_deletion (log s) [?old]) (with_arena (Arena.mark_garbage ?a r) s))
+          using result
+          by (simp add: keeps_checked.def keeps_engine.def)
+        show ?thesis
+          using checked_log_keeps[OF same dropped]
+          by blast
+      next
+        case False
+        have untautological: tautological (Arena.literals ?a r) = False
+          using False
+          by simp
+        let ?strip = strip_from (Arena.size ?a r) ?a ?vs ?rs (units s) r 0 0 [?old]
+        obtain c rest where stripping: ?strip = (c, rest)
+          by (cases ?strip; auto)
+        obtain width hints where split: rest = (width, hints)
+          by (cases rest; auto)
+        have run_c: ?strip = (c, width, hints)
+          using stripping split
+          by simp
+        let ?d = Arena.set_identifier (Arena.shrink c r width) r (next_id s)
+        let ?ls = Arena.literals ?d r
+        have result: b = ?d ∧ lg = Proof.add_deletion (Proof.add_derived (log s) (next_id s) ?ls hints) [?old] ∧
+            i = Suc (next_id s)
+          using run unsatisfied shrinking untautological run_c
+          by (simp add: simplify_clause.def)
+        have rewritten: rewrites_literals r ?a c
+          by (rule strip_from_rewrites[OF formed member order inside run_c])
+        have fewer: width ≤ Arena.size c r
+          using rewritten member strip_from_bound[OF run_c]
+          by (auto simp: rewrites_literals.def)
+        have renamed: replaces_clause r ?a ?d ∧ ?ls = take width (Arena.literals c r) ∧
+            (∀q. q ∈ Layout.references ?a ⇒
+               Arena.identifier ?d q = (if q == r then next_id s else Arena.identifier ?a q))
+          by (rule replaces_shrink_rename[OF rewritten member fewer])
+        have prefix: take width (Arena.literals c r) = kept_literals ?vs ?rs (Arena.literals ?a r)
+          using strip_from_prefix[OF formed member order inside run_c] whole
+          by simp
+        have hinted: hints = reverse [default 0 (Array.get (units s) (variable l)) |
+            l ← filter (removable ?vs ?rs) (Arena.literals ?a r)] ++ [?old]
+          using strip_from_hints[OF formed member order inside run_c] whole
+          by simp
+        have open_literals: ∀l. l ∈ Arena.literals ?a r ⇒ Trail.value s l ≠ Holds
+          using satisfied_from_false[OF inside] unsatisfied whole
+          by (simp add: Trail.value.def)
+        have justified: rup store (Array.make n Nothing) (Proof.decode ?ls) hints =
+            (True, Array.make n Nothing)
+          using strengthened_rup[OF consistent recorded root stored listed fit member live open_literals
+            untautological bound] renamed prefix hinted
+          by simp
+        have named: ∀q. q ∈ Layout.references ?a ⇒ q ≠ r ⇒ Arena.identifier ?d q = Arena.identifier ?a q
+          using renamed
+          by auto
+        have identified: Arena.identifier ?d r = next_id s
+          using renamed member
+          by auto
+        have replaced: replaces_clause r ?a ?d
+          using renamed
+          by blast
+        have shrunk: Arena.literals ?d r = ?ls
+          by simp
+        have strengthened: checked_log n clauses
+            (delete_clauses (Array.push store (Just (Proof.decode ?ls))) [?old])
+            (with_log (Proof.add_deletion (Proof.add_derived (log s) (next_id s) ?ls hints) [?old])
+              (with_arena ?d (with_next_id (Suc (next_id s)) s)))
+          by (rule strengthen_in_place_checked[OF checked fit member live justified replaced named
+            identified shrunk])
+        have same: keeps_checked (with_next_id i (with_log lg (with_arena b s)))
+            (with_log (Proof.add_deletion (Proof.add_derived (log s) (next_id s) ?ls hints) [?old])
+              (with_arena ?d (with_next_id (Suc (next_id s)) s)))
+          using result
+          by (simp add: keeps_checked.def keeps_engine.def)
+        show ?thesis
+          using checked_log_keeps[OF same strengthened]
+          by blast
+      qed
+    qed
+  qed
+qed
+
+/// **Simplifying the clauses of a tiling keeps the log checked**: each step
+/// simplifies a live clause, which keeps the log checked
+/// ([`simplify_clause_checked`]) and the arena fitting, while the trail, the
+/// levels and the variables of the engine stay as they were.
+lemma simplify_from_checked:
+  assumes consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and root: level s = 0
+      and bound: variables s ≤ n
+      and checked: checked_log n clauses store (with_next_id i (with_log lg (with_arena a s)))
+      and formed: Layout.well_formed a
+      and fit: clauses_fit a (variables s)
+      and tiled: Layout.tiles a r cs (Arena.limit a)
+      and listed: ∀q. q ∈ cs ⇒ q ∈ Layout.references a
+      and run: simplify_from k a (values s) (reasons s) (units s) lg i r = (b, lg1, i1)
+    shows ∃store1. checked_log n clauses store1 (with_next_id i1 (with_log lg1 (with_arena b s)))
+using checked formed fit tiled listed run
+proof (induct k arbitrary: a lg i store r cs)
+  case (Zero a0 lg0 i0 store0 r0 cs0)
+  have b = a0 ∧ lg1 = lg0 ∧ i1 = i0
+    using Zero.prems(6)
+    by simp
+  then show ?case
+    using Zero.prems(1)
+    by auto
+next
+  case (Suc k0 a0 lg0 i0 store0 r0 cs0)
+  let ?u = with_next_id i0 (with_log lg0 (with_arena a0 s))
+  have checked_0: checked_log n clauses store0 ?u
+      and formed_0: Layout.well_formed a0
+      and fit_0: clauses_fit a0 (variables s)
+      and tiled_0: Layout.tiles a0 r0 cs0 (Arena.limit a0)
+      and listed_0: ∀q. q ∈ cs0 ⇒ q ∈ Layout.references a0
+      and run_0: simplify_from (Suc k0) a0 (values s) (reasons s) (units s) lg0 i0 r0 = (b, lg1, i1)
+    using Suc.prems
+    by auto
+  show ?case
+  proof (cases (Arena.limit a0 ≤ r0))
+    case True
+    have (Arena.limit a0 ≤? r0) = True
+      using True
+      by simp
+    then have b = a0 ∧ lg1 = lg0 ∧ i1 = i0
+      using run_0
+      by simp
+    then show ?thesis
+      using checked_0
+      by auto
+  next
+    case False
+    have going: (Arena.limit a0 ≤? r0) = False
+      using False
+      by simp
+    obtain rest where shape: cs0 = r0 # rest
+                  and later: Layout.tiles a0 (Arena.next a0 r0) rest (Arena.limit a0)
+      using tiled_0 False
+      by (cases cs0; auto)
+    have member: r0 ∈ Layout.references a0
+        and rest_listed: ∀q. q ∈ rest ⇒ q ∈ Layout.references a0
+      using listed_0 shape
+      by auto
+    show ?thesis
+    proof (cases (Arena.garbage a0 r0))
+      case True
+      have tail_run: simplify_from k0 a0 (values s) (reasons s) (units s) lg0 i0 (Arena.next a0 r0) =
+          (b, lg1, i1)
+        using run_0 going True
+        by simp
+      show ?thesis
+        by (rule Suc.IH[OF checked_0 formed_0 fit_0 later rest_listed tail_run])
+    next
+      case False
+      have live: ¬lift (Arena.garbage a0 r0)
+        using False
+        by simp
+      let ?clause = simplify_clause a0 (values s) (reasons s) (units s) lg0 i0 r0
+      obtain b2 rest2 where clause_split: ?clause = (b2, rest2)
+        by (cases ?clause; auto)
+      obtain lg2 i2 where pair: rest2 = (lg2, i2)
+        by (cases rest2; auto)
+      have clause_run: ?clause = (b2, lg2, i2)
+        using clause_split pair
+        by simp
+      have consistent_u: trail_consistent ?u
+        using consistent views_same[of ?u s]
+        by simp
+      have recorded_u: levels_recorded ?u
+        using recorded levels_recorded_same[of ?u s]
+        by simp
+      have root_u: level ?u = 0
+        using root
+        by simp
+      have formed_u: Layout.well_formed (arena ?u)
+          and fit_u: clauses_fit (arena ?u) (variables ?u)
+          and member_u: r0 ∈ Layout.references (arena ?u)
+          and live_u: ¬lift (Arena.garbage (arena ?u) r0)
+          and bound_u: variables ?u ≤ n
+        using formed_0 fit_0 member live bound
+        by auto
+      have clause_run_u: simplify_clause (arena ?u) (values ?u) (reasons ?u) (units ?u) (log ?u) (next_id ?u) r0 =
+          (b2, lg2, i2)
+        using clause_run
+        by simp
+      obtain store2 where checked_u: checked_log n clauses store2
+          (with_next_id i2 (with_log lg2 (with_arena b2 ?u)))
+        using simplify_clause_checked[OF checked_0 consistent_u recorded_u root_u formed_u fit_u member_u
+          live_u bound_u clause_run_u]
+        by blast
+      have same: keeps_checked (with_next_id i2 (with_log lg2 (with_arena b2 s)))
+          (with_next_id i2 (with_log lg2 (with_arena b2 ?u)))
+        by (simp add: keeps_checked.def keeps_engine.def)
+      have checked_2: checked_log n clauses store2 (with_next_id i2 (with_log lg2 (with_arena b2 s)))
+        by (rule checked_log_keeps[OF same checked_u])
+      have kept: keeps_fitting (variables s) a0 b2
+        by (rule simplify_clause_fits[OF formed_0 fit_0 member live clause_run])
+      have formed_b: Layout.well_formed b2
+          and ends: Arena.limit b2 = Arena.limit a0
+          and same_refs: Layout.references b2 = Layout.references a0
+          and fit_b: clauses_fit b2 (variables s)
+        using kept
+        by (auto simp: keeps_fitting.def)
+      have tiles_b: Layout.tiles b2 (Arena.next a0 r0) rest (Arena.limit b2)
+        using tiles_keeps_fitting[OF kept later rest_listed] ends
+        by simp
+      have listed_b: ∀q. q ∈ rest ⇒ q ∈ Layout.references b2
+        using rest_listed same_refs
+        by simp
+      have tail_run: simplify_from k0 b2 (values s) (reasons s) (units s) lg2 i2 (Arena.next a0 r0) =
+          (b, lg1, i1)
+        using run_0 going False clause_run
+        by simp
+      show ?thesis
+        by (rule Suc.IH[OF checked_2 formed_b fit_b tiles_b listed_b tail_run])
+    qed
+  qed
+qed
+
+/// **Root-level simplification keeps the log checked**, for an engine with a
+/// consistent trail, recorded levels and a well-formed arena whose clauses
+/// fit: nothing changes unless the engine is ready at the root level, and
+/// otherwise every clause from the first is simplified, which keeps the log
+/// checked ([`simplify_from_checked`]), and the watch lists are rebuilt,
+/// which the checked log does not read.
+theorem simplify_checked:
+  assumes checked: checked_log n clauses store s
+      and consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and bound: variables s ≤ n
+    shows ∃store1. checked_log n clauses store1 (simplify s)
+proof (cases (notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+    fixed s == assigned s))
+  case False
+  have simplify s = s
+    using False
+    by (simp add: simplify.def)
+  then show ?thesis
+    using checked
+    by auto
+next
+  case True
+  have root: level s = 0
+    using True
+    by auto
+  let ?run = simplify_from (Arena.limit (arena s)) (arena s) (values s) (reasons s) (units s)
+    (log s) (next_id s) Arena.first
+  obtain a rest where run: ?run = (a, rest)
+    by (cases ?run; auto)
+  obtain lg i where split: rest = (lg, i)
+    by (cases rest; auto)
+  have run_a: ?run = (a, lg, i)
+    using run split
+    by simp
+  have same: keeps_checked (with_next_id (next_id s) (with_log (log s) (with_arena (arena s) s))) s
+    by (simp add: keeps_checked.def keeps_engine.def)
+  have checked_s: checked_log n clauses store
+      (with_next_id (next_id s) (with_log (log s) (with_arena (arena s) s)))
+    by (rule checked_log_keeps[OF same checked])
+  have tiled: Layout.tiles (arena s) Arena.first (Layout.references (arena s)) (Arena.limit (arena s))
+    using formed
+    by (simp add: Layout.well_formed.def)
+  have listed: ∀q. q ∈ Layout.references (arena s) ⇒ q ∈ Layout.references (arena s)
+    by simp
+  obtain store1 where checked_1: checked_log n clauses store1
+      (with_next_id i (with_log lg (with_arena a s)))
+    using simplify_from_checked[OF consistent recorded root bound checked_s formed fit tiled listed run_a]
+    by blast
+  have result: simplify s = with_watches (Watch.rebuild (variables s) a)
+      (with_next_id i (with_log lg (with_arena a s)))
+    using True run_a
+    by (simp add: simplify.def)
+  have checked_log n clauses store1 (simplify s)
+    using checked_1 result
+    by (simp add: checked_log.def units_stored.def arena_stored.def identifiers_apart.def trail_at.def
+      level_of.def reason_of.def unit_of.def)
+  then show ?thesis
+    by blast
+qed

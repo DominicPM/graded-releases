@@ -1,0 +1,670 @@
+/// Shrinking a learned clause preserves the reasons supporting its
+/// literals. Only the literal at the first recorded trail position of
+/// each level can trigger a shrink, so its count is used at most once.
+theory Logic.Propositional.SAT.CDCL.Analyse.Reduction where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Sublists
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Asserting
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Climbing
+open import Logic.Propositional.SAT.CDCL.Analyse.Exploration
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Marks
+open import Logic.Propositional.SAT.CDCL.Analyse.Minimise
+open import Logic.Propositional.SAT.CDCL.Analyse.Pending
+open import Logic.Propositional.SAT.CDCL.Analyse.Reachability
+open import Logic.Propositional.SAT.CDCL.Analyse.Shrink
+open import Logic.Propositional.SAT.CDCL.Analyse.Support
+open import Logic.Propositional.SAT.CDCL.Analyse.Touched
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+section Counts for the remaining blocks
+
+/// Only a literal at the recorded first position for its level can
+/// trigger a shrink. Counts below two do not trigger one.
+def block_counts : solver τ γ → list ℕ → prop where
+  block_counts s ls =
+    ∀l. l ∈ ls ⇒
+      let v = variable l in
+      let lv = level_of s v in
+      let n = default 0 (Array.get (level_counts s) lv) in
+      position_of s v = default 0 (Array.get (level_firsts s) lv) ⇒
+        2 ≤ n ⇒ pending_count s lv (marks s) (assigned s) ≤ n
+
+/// Assignments to different variables on a consistent trail cannot
+/// occupy the same position.
+lemma failed_positions_apart:
+  assumes valid: trail_invariant s
+      and left: value s l = Fails
+      and right: value s m = Fails
+      and apart: variable l ≠ variable m
+    shows position_of s (variable l) ≠ position_of s (variable m)
+proof -
+  have recorded: levels_recorded s
+      and consistent: trail_consistent s
+    using valid
+    by (auto simp: trail_invariant.def)
+  have a: value s l ≠ Unassigned
+      and b: value s m ≠ Unassigned
+    using left right
+    by simp
+  have left_at: variable (trail_at s (position_of s (variable l))) = variable l
+    using position_assigned[OF recorded consistent a]
+    by blast
+  have right_at: variable (trail_at s (position_of s (variable m))) = variable m
+    using position_assigned[OF recorded consistent b]
+    by blast
+  show ?thesis
+  proof
+    assume equal: position_of s (variable l) = position_of s (variable m)
+    have variable l = variable (trail_at s (position_of s (variable l)))
+      by (rule left_at[symmetric])
+    also have ... = variable (trail_at s (position_of s (variable m)))
+      using equal
+      by simp
+    also have ... = variable m
+      by (rule right_at)
+    finally have variable l = variable m
+      by simp
+    then show ⊥
+      using apart
+      by simp
+  qed
+qed
+
+/// A block changes only the analysis arrays. If it leaves the seen
+/// flags at another level unchanged, that level has the same count
+/// in every prefix of the trail.
+lemma pending_count_block:
+  assumes shrunk: shrink_block s d count = (u, found)
+      and same: ∀v. level_of s v ≠ d ⇒
+        has (mark_of (marks u) v) seen = has (mark_of (marks s) v) seen
+      and apart: lv ≠ d
+    shows pending_count u lv (marks u) i = pending_count s lv (marks s) i
+proof -
+  obtain ms t where named: u =
+      with_analysis ms t (level_stamps s) (level_counts s) (level_firsts s) s
+    by (rule shrink_block_fields[OF shrunk])
+  have equal: pending_at u lv (marks u) q = pending_at s lv (marks s) q for q
+  proof -
+    let ?v = variable (trail_at s q)
+    have both: level_of u ?v = level_of s ?v ∧ trail_at u q = trail_at s q
+      using named
+      by (simp add: level_of.def trail_at.def with_analysis.def)
+    show ?thesis
+    proof (cases (level_of s ?v = lv))
+      case True
+      have level_of s ?v ≠ d
+        using True apart
+        by simp
+      then show ?thesis
+        using same both
+        by (simp add: pending_at.def)
+    next
+      case False
+      show ?thesis
+        using both False
+        by (cases (has (mark_of (marks u) ?v) seen)) (simp add: pending_at.def)
+    qed
+  qed
+  show ?thesis
+    by (induct i) (simp add: equal)
+qed
+
+/// Later candidates have valid counts. If a literal is at the same
+/// level as the one just processed, it cannot also occupy the first
+/// position at that level.
+lemma block_counts_tail:
+  assumes valid: trail_invariant s
+      and failed: ∀m. m ∈ l # ls ⇒ value s m = Fails
+      and unique: distinct [variable m | m ← l # ls]
+      and before: block_counts s ls
+      and start: position_of s (variable l) =
+        default 0 (Array.get (level_firsts s) (level_of s (variable l)))
+      and shrunk: shrink_block s (level_of s (variable l)) count = (u, found)
+      and same: ∀v. level_of s v ≠ level_of s (variable l) ⇒
+        has (mark_of (marks u) v) seen = has (mark_of (marks s) v) seen
+    shows block_counts u ls
+proof -
+  obtain ms t where named: u =
+      with_analysis ms t (level_stamps s) (level_counts s) (level_firsts s) s
+    by (rule shrink_block_fields[OF shrunk])
+  let ?d = level_of s (variable l)
+  have good: pending_count u (level_of s (variable m)) (marks u) (assigned s) ≤ n
+      if member: m ∈ ls
+     and first: position_of s (variable m) =
+       default 0 (Array.get (level_firsts s) (level_of s (variable m)))
+     and size: n = default 0 (Array.get (level_counts s) (level_of s (variable m)))
+     and many: 2 ≤ n for m n
+  proof -
+    have a: value s l = Fails
+        and b: value s m = Fails
+        and different: variable l ≠ variable m
+      using member failed unique
+      by (auto simp: list.member_map)
+    have apart: level_of s (variable m) ≠ ?d
+      using first start failed_positions_apart[OF valid a b different]
+      by auto
+    have prior: pending_count s (level_of s (variable m)) (marks s) (assigned s) ≤ n
+      using before member first size many
+      by (auto simp: block_counts.def)
+    show ?thesis
+      using prior pending_count_block[OF shrunk same apart, where i = assigned s]
+      by simp
+  qed
+  have counts: level_counts u = level_counts s ∧ level_firsts u = level_firsts s ∧
+      assigned u = assigned s ∧ levels u = levels s ∧ positions u = positions s
+    using named
+    by (simp add: with_analysis.def)
+  show ?thesis
+    using good counts
+    by (auto simp: block_counts.def position_of.def level_of.def)
+qed
+
+section Reducing the blocks
+
+/// The remaining literals fail below the conflict level and have
+/// distinct variables. Each candidate still has a valid upper bound
+/// on the number of marked variables at its level.
+def remaining_blocks : solver τ γ → list ℕ → prop where
+  remaining_blocks s ls =
+    (∀l. l ∈ ls ⇒ value s l = Fails ∧ level_of s (variable l) < level s) ∧
+      distinct [variable l | l ← ls] ∧ block_counts s ls
+
+/// Skipping a literal leaves the requirements on the tail unchanged.
+lemma remaining_tail:
+  assumes before: remaining_blocks s (l # ls)
+    shows remaining_blocks s ls
+using before
+by (auto simp: remaining_blocks.def block_counts.def)
+
+/// The variables reached during analysis still have support, and each
+/// removable variable has its own reason among those variables.
+def supported_removals : solver τ γ → Array.array ℕ → list ℕ → prop where
+  supported_removals s ms ls =
+    supports s (linked s ms) ls ∧
+    ∀v. has (mark_of ms v) removable = True ⇒ backed s (linked s ms) v
+
+/// Shrinking changes neither the levels nor the reasons on the trail.
+lemma supported_removals_block:
+  assumes shrunk: shrink_block s lv count = (u, found)
+    shows supported_removals u ms ls ⇔ supported_removals s ms ls
+proof -
+  obtain m t where named: u =
+      with_analysis m t (level_stamps s) (level_counts s) (level_firsts s) s
+    by (rule shrink_block_fields[OF shrunk])
+  show ?thesis
+    using named
+    by (simp add: supported_removals.def supports.def linked.def backed.def
+        level_of.def reason_of.def with_analysis.def)
+qed
+
+/// At the first position for a level the count bounds the number of
+/// marked variables. The block may therefore use that count to decide
+/// whether the literals at this level have a common reason.
+lemma reduce_block:
+  assumes valid: trail_invariant s
+      and room: variables s ≤ Array.length (marks s)
+      and tracked: marks_tracked [] (marks s)
+      and remaining: remaining_blocks s (l # ls)
+      and prior: supported_removals s (marks s) (fresh ++ clause)
+      and many: 2 ≤ default 0 (Array.get (level_counts s) (level_of s (variable l)))
+      and first: position_of s (variable l) =
+        default 0 (Array.get (level_firsts s) (level_of s (variable l)))
+      and block: shrink_block s (level_of s (variable l))
+        (default 0 (Array.get (level_counts s) (level_of s (variable l)))) = (u, found)
+    shows trail_invariant u ∧ variables u ≤ Array.length (marks u) ∧
+      marks_tracked [] (marks u) ∧ remaining_blocks u ls ∧
+      supported_removals u (marks u) ((if 2 ≤? found then (found - 2) # fresh else fresh) ++ clause)
+proof -
+  let ?d = level_of s (variable l)
+  have ordered: levels_ordered s
+    using valid
+    by (simp add: trail_invariant.def)
+  have lower: ?d < level s
+      and failed: ∀m. m ∈ l # ls ⇒ value s m = Fails
+      and unique: distinct [variable m | m ← l # ls]
+      and counts: block_counts s (l # ls)
+    using remaining
+    by (auto simp: remaining_blocks.def)
+  have above: Suc ?d ≤ level s
+    using lower
+    by omega
+  have opened: level_start s (Suc ?d) ≤ assigned s
+    by (rule level_start_assigned[OF ordered above])
+  let ?count = default 0 (Array.get (level_counts s) ?d)
+  have counted: pending_count s ?d (marks s) (assigned s) ≤ ?count
+    using counts first many
+    by (auto simp: block_counts.def)
+  have known: supports s (linked s (marks s)) (fresh ++ clause)
+      and justified: ∀v. has (mark_of (marks s) v) removable = True ⇒ backed s (linked s (marks s)) v
+    using prior
+    by (auto simp: supported_removals.def)
+  note bounds = valid room tracked lower opened counted
+  have supported: supports s (linked s (marks u))
+        (if 2 ≤? found then (found - 2) # (fresh ++ clause) else fresh ++ clause)
+      and reasons: ∀v. has (mark_of (marks u) v) removable = True ⇒ backed s (linked s (marks u)) v
+      and same: ∀v. level_of s v ≠ ?d ⇒
+        has (mark_of (marks u) v) seen = has (mark_of (marks s) v) seen
+    using shrink_block_support[OF bounds known justified block]
+    by blast
+  let ?fresh = if 2 ≤? found then (found - 2) # fresh else fresh
+  have extended: supported_removals s (marks u) (?fresh ++ clause)
+    using supported reasons
+    by (cases (2 ≤? found)) (simp add: supported_removals.def)
+  have after: supported_removals u (marks u) (?fresh ++ clause)
+    using extended supported_removals_block[OF block]
+    by blast
+  have tail: remaining_blocks s ls
+    by (rule remaining_tail[OF remaining])
+  have before: block_counts s ls
+    using tail
+    by (simp add: remaining_blocks.def)
+  have bounded: block_counts u ls
+    by (rule block_counts_tail[OF valid failed unique before first block same])
+  obtain m t where named: u =
+      with_analysis m t (level_stamps s) (level_counts s) (level_firsts s) s
+    by (rule shrink_block_fields[OF block])
+  have valid_u: trail_invariant u
+    using valid named trail_invariant_same[of u s]
+    by (simp add: with_analysis.def)
+  have later: remaining_blocks u ls
+    using tail bounded named
+    by (simp add: remaining_blocks.def with_analysis.def level_of.def value.def)
+  have start: shrinking s [] []
+    by (simp add: shrinking.def all_seen.def)
+  have room_u: variables u ≤ Array.length (marks u)
+    using shrink_block_shrinking[OF valid lower room start block]
+    by blast
+  show ?thesis
+    using valid_u room_u shrink_block_tracked[OF tracked block] later after
+    by blast
+qed
+
+/// Each block adds at most one literal. The original literals remain
+/// available until all blocks have been processed.
+lemma shrink_blocks_support:
+  assumes valid: trail_invariant s
+      and room: variables s ≤ Array.length (marks s)
+      and tracked: marks_tracked [] (marks s)
+      and remaining: remaining_blocks s bs
+      and prior: supported_removals s (marks s) (fresh ++ clause)
+      and shrunk: shrink_blocks bs s fresh = (u, fresh')
+    shows supported_removals s (marks u) (fresh' ++ clause)
+using valid room tracked remaining prior shrunk
+proof (induct bs arbitrary: s fresh)
+  case (Nil s1 fresh1)
+  then show ?case
+    by auto
+next
+  case (Cons l rest s1 fresh1)
+  let ?d = level_of s1 (variable l)
+  let ?c = default 0 (Array.get (level_counts s1) ?d)
+  let ?first = default 0 (Array.get (level_firsts s1) ?d)
+  let ?p = position_of s1 (variable l)
+  have valid_1: trail_invariant s1
+      and room_1: variables s1 ≤ Array.length (marks s1)
+      and tracked_1: marks_tracked [] (marks s1)
+      and remaining_1: remaining_blocks s1 (l # rest)
+      and prior_1: supported_removals s1 (marks s1) (fresh1 ++ clause)
+      and shrunk_1: shrink_blocks (l # rest) s1 fresh1 = (u, fresh')
+    using Cons.prems
+    by auto
+  show ?case
+  proof (cases (2 ≤? ?c && ?p == ?first))
+    case True
+    have guarded: (2 ≤? ?c && ?p == ?first) = True
+      using True
+      by simp
+    have many: 2 ≤ ?c
+        and first: ?p = ?first
+      using guarded
+      by auto
+    obtain s2 found where block: shrink_block s1 ?d ?c = (s2, found)
+      by (cases (shrink_block s1 ?d ?c); auto)
+    let ?fresh = if 2 ≤? found then (found - 2) # fresh1 else fresh1
+    note inputs = valid_1 room_1 tracked_1 remaining_1 prior_1
+    have valid_2: trail_invariant s2
+        and room_2: variables s2 ≤ Array.length (marks s2)
+        and tracked_2: marks_tracked [] (marks s2)
+        and remaining_2: remaining_blocks s2 rest
+        and prior_2: supported_removals s2 (marks s2) (?fresh ++ clause)
+      using reduce_block[OF inputs many first block]
+      by auto
+    have onward: shrink_blocks rest s2 ?fresh = (u, fresh')
+      using guarded block shrunk_1
+      by simp
+    have later: supported_removals s2 (marks u) (fresh' ++ clause)
+      using Cons.IH valid_2 room_2 tracked_2 remaining_2 prior_2 onward
+      by blast
+    show ?thesis
+      using later supported_removals_block[OF block]
+      by blast
+  next
+    case False
+    have unguarded: (2 ≤? ?c && ?p == ?first) = False
+      using False
+      by simp
+    have onward: shrink_blocks rest s1 fresh1 = (u, fresh')
+      using unguarded shrunk_1
+      by simp
+    show ?thesis
+      using Cons.IH valid_1 room_1 tracked_1 remaining_tail[OF remaining_1] prior_1 onward
+      by blast
+  qed
+qed
+
+/// Filtering retains every literal whose variable is not removable.
+lemma unremoved_member:
+  assumes member: l ∈ ls
+      and retained: has (mark_of ms (variable l)) removable = False
+    shows l ∈ unremoved ls ms
+using member
+proof (induct ls)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons m rest)
+  show ?case
+    using Cons retained
+    by (cases (has (mark_of ms (variable m)) removable); auto)
+qed
+
+/// A clause retains its support if each omitted literal has a reason
+/// using only the supporting variables.
+lemma supports_filter:
+  assumes prior: supports s P ls
+      and kept: ∀l. l ∈ ls ⇒ l ∈ rest ∨ backed s P (variable l)
+    shows supports s P rest
+using prior kept
+by (auto simp: supports.def)
+
+/// A removed literal has a reason among the linked variables. The
+/// implication point and the new literals remain in the clause.
+lemma unremoved_support:
+  assumes prior: supported_removals s ms (fresh ++ uip # ls)
+    shows supports s (linked s ms) (uip # (unremoved ls ms ++ fresh))
+proof -
+  have kept: l ∈ unremoved ls ms ∨ backed s (linked s ms) (variable l)
+      if member: l ∈ ls for l
+  proof (cases (has (mark_of ms (variable l)) removable))
+    case True
+    show ?thesis
+      using prior True
+      by (auto simp: supported_removals.def)
+  next
+    case False
+    show ?thesis
+      using unremoved_member[OF member False]
+      by blast
+  qed
+  have supported: supports s (linked s ms) (fresh ++ uip # ls)
+    using prior
+    by (simp add: supported_removals.def)
+  have included: ∀l. l ∈ fresh ++ uip # ls ⇒
+      l ∈ uip # (unremoved ls ms ++ fresh) ∨ backed s (linked s ms) (variable l)
+    using kept
+    by auto
+  show ?thesis
+    by (rule supports_filter[OF supported included])
+qed
+
+/// Shrinking an asserting clause keeps its support and leaves all
+/// literals after the implication point marked as seen.
+theorem shrink_clause_support:
+  assumes valid: trail_invariant s
+      and room: variables s ≤ Array.length (marks s)
+      and tracked: marks_tracked [] (marks s)
+      and counted: ∀lv < level s. 2 ≤ default 0 (Array.get (level_counts s) lv) ⇒
+        pending_count s lv (marks s) (assigned s) ≤ default 0 (Array.get (level_counts s) lv)
+      and initial: ∀v. has (mark_of (marks s) v) removable = False
+      and prior: supports s (linked s (marks s)) (uip # ls)
+      and asserted: asserting s (level s) uip ls
+      and marked: all_seen (marks s) ls
+      and shrunk: shrink_clause s (uip # ls) = (u, clause)
+    shows supports s (linked s (marks u)) clause ∧ all_seen (marks u) (tail clause)
+proof (cases (in_order ls (levels s) (positions s) (control s)))
+  case False
+  have named: u = s ∧ clause = uip # ls
+    using False shrunk
+    by (simp add: shrink_clause.def)
+  show ?thesis
+    using named prior marked
+    by simp
+next
+  case True
+  obtain s1 fresh where blocks: shrink_blocks ls s [] = (s1, fresh)
+    by (cases (shrink_blocks ls s []); auto)
+  let ?ks = unremoved ls (marks s1)
+  have named: u = s1 ∧ clause = uip # (?ks ++ fresh)
+    using True blocks shrunk
+    by (simp add: shrink_clause.def)
+  have lower: ∀l. l ∈ ls ⇒ level_of s (variable l) < level s
+    using asserted
+    by (simp add: asserting.def)
+  have remaining: remaining_blocks s ls
+    using asserted counted
+    by (auto simp: remaining_blocks.def block_counts.def asserting.def)
+  have supported: supported_removals s (marks s) ([] ++ uip # ls)
+    using initial prior
+    by (simp add: supported_removals.def)
+  have after: supported_removals s (marks s1) (fresh ++ uip # ls)
+    by (rule shrink_blocks_support[OF valid room tracked remaining supported blocks])
+  have final: supports s (linked s (marks s1)) (uip # (?ks ++ fresh))
+    by (rule unremoved_support[OF after])
+  have start: shrinking s ls []
+    using marked
+    by (simp add: shrinking.def all_seen.def)
+  have members: m ∈ ls if member: m ∈ ?ks for m
+    using member_sublists_member[of ls m] unremoved_sublist[of ls (marks s1)] member
+    by blast
+  have seen: all_seen (marks s1) (?ks ++ fresh)
+    using shrink_blocks_shrinking[OF valid lower room start blocks] members
+    by (auto simp: shrinking.def all_seen.def)
+  show ?thesis
+    using named final seen
+    by simp
+qed
+
+section The final conflict cut
+
+/// A change of heuristics or marks cannot affect the reasons used
+/// to derive a variable.
+lemma cut_kept:
+  assumes same: keeps_engine t s
+      and cut: cuts_conflict s c ls
+    shows cuts_conflict t c ls
+using same cut
+by (simp add: keeps_engine.def cuts_conflict.def reason_closed.def
+  trail_at.def level_of.def reason_of.def)
+
+/// The count of pending variables depends only on the trail, its
+/// levels and the supplied marks.
+lemma pending_count_kept:
+  assumes same: keeps_engine u s
+    shows pending_count u lv ms i = pending_count s lv ms i
+proof -
+  have same_at: pending_at u lv ms p = pending_at s lv ms p for p
+    using same
+    by (simp add: pending_at.def keeps_engine.def trail_at.def level_of.def)
+  show ?thesis
+    by (induct i) (simp add: same_at)
+qed
+
+/// Conflict analysis supplies the initial count for every level at
+/// which shrinking may take place.
+lemma analysed_counts:
+  assumes valid: trail_invariant s
+      and clear: ∀v. mark_of (marks s) v = 0
+      and analysed: analyse s c = (u, clause, g, cand, need)
+    shows ∀lv < level u. 2 ≤ default 0 (Array.get (level_counts u) lv) ⇒
+      pending_count u lv (marks u) (assigned u) ≤ default 0 (Array.get (level_counts u) lv)
+proof -
+  have same: keeps_engine u s
+    using analyse_keeps[OF analysed]
+    by blast
+  have bound: pending_count u lv (marks u) (assigned u) ≤ n
+      if lower: lv < level u
+     and size: n = default 0 (Array.get (level_counts u) lv)
+     and many: 2 ≤ n for lv n
+  proof -
+    have below: lv < level s
+      using same lower
+      by (simp add: keeps_engine.def)
+    have sufficient: pending_count s lv (marks u) (assigned s) ≤ n
+      by (rule analyse_count[OF valid clear analysed below size many])
+    show ?thesis
+      using sufficient same pending_count_kept[OF same]
+      by (simp add: keeps_engine.def)
+  qed
+  show ?thesis
+    using bound
+    by auto
+qed
+
+/// Removing a supported literal preserves the cut because its original
+/// variable remains linked. The same argument then applies during
+/// minimisation of the shorter clause.
+lemma shrink_minimise_cut:
+  assumes valid: trail_invariant s
+      and room: variables s ≤ Array.length (marks s)
+      and tracked: marks_tracked [] (marks s)
+      and counted: ∀lv < level s. 2 ≤ default 0 (Array.get (level_counts s) lv) ⇒
+        pending_count s lv (marks s) (assigned s) ≤ default 0 (Array.get (level_counts s) lv)
+      and initial: ∀v. has (mark_of (marks s) v) removable = False
+      and prior: supports s (linked s (marks s)) (uip # ls)
+      and asserted: asserting s (level s) uip ls
+      and marked: all_seen (marks s) ls
+      and cut: cuts_conflict s c (uip # ls)
+      and shrunk: shrink_clause s (uip # ls) = (u, clause)
+      and minimised: minimise u clause = (t, final)
+    shows cuts_conflict s c final
+proof -
+  note start = valid room tracked counted initial prior asserted marked
+  have support: supports s (linked s (marks u)) clause
+      and seen: all_seen (marks u) (tail clause)
+    using shrink_clause_support[OF start shrunk]
+    by auto
+  obtain ks where named: clause = uip # ks
+              and shorter: asserting s (level s) uip ks
+    using shrink_clause_asserting[OF valid asserted marked room shrunk]
+    by blast
+  have lower: ∀l. l ∈ tail (uip # ls) ⇒ level_of s (variable l) < level s
+    using asserted
+    by (simp add: asserting.def)
+  have retained: keeps_seen (marks s) (marks u)
+    by (rule shrink_clause_seen[OF valid lower shrunk])
+  have original: all_seen (marks u) ls
+    using marked retained
+    by (auto simp: all_seen.def keeps_seen.def)
+  have required: ∀l. l ∈ ls ⇒ linked s (marks u) (variable l)
+    by (rule linked_asserting[OF asserted original])
+  have supported: supports s (linked s (marks u)) (uip # ks)
+    using named support
+    by simp
+  have reduced: cuts_conflict s c (uip # ks)
+    by (rule supported_cut[OF valid asserted cut supported required])
+  have same: keeps_engine u s
+    by (rule shrink_clause_keeps[OF shrunk])
+  have valid_u: trail_invariant u
+    using valid same trail_invariant_same[of u s]
+    by (simp add: keeps_engine.def)
+  have room_u: variables u ≤ Array.length (marks u)
+    using same room retained
+    by (simp add: keeps_seen.def keeps_engine.def)
+  have tracked_u: marks_tracked [] (marks u)
+    by (rule shrink_clause_tracked[OF tracked shrunk])
+  have asserted_u: asserting u (level u) uip ks
+    using shorter same
+    by (simp add: asserting.def keeps_engine.def value.def level_of.def)
+  have marked_u: all_seen (marks u) ks
+      and minimise_u: minimise u (uip # ks) = (t, final)
+    using named seen minimised
+    by simp
+  have supported_u: supports u (linked u (marks u)) (uip # ks)
+    using same supported
+    by (simp add: supports.def linked.def backed.def level_of.def reason_of.def keeps_engine.def)
+  have cut_u: cuts_conflict u c (uip # ks)
+    by (rule cut_kept[OF same reduced])
+  note inputs = valid_u room_u tracked_u asserted_u marked_u supported_u cut_u
+  have done: cuts_conflict u c final
+    by (rule minimise_cut[OF inputs minimise_u])
+  have reverse: keeps_engine s u
+    using same
+    by (simp add: keeps_engine.def)
+  show ?thesis
+    by (rule cut_kept[OF reverse done])
+qed
+
+/// The clause that the proof walk receives still cuts the conflict.
+/// This holds with or without the optional shrinking pass.
+theorem reduced_cut:
+  assumes valid: trail_invariant s
+      and clear: ∀v. mark_of (marks s) v = 0
+      and analysed: analyse s c = (u, uip # ls, g, cand, need)
+      and asserted: asserting u (level u) uip ls
+      and marked: all_seen (marks u) ls
+      and room: variables u ≤ Array.length (marks u)
+      and tracked: marks_tracked [] (marks u)
+      and cut: cuts_conflict s c (uip # ls)
+      and shrunk: (if e then shrink_clause u (uip # ls) else (u, uip # ls)) = (s0, shrunk)
+      and minimised: minimise s0 shrunk = (s1, minimised)
+    shows cuts_conflict u c minimised
+proof -
+  have same: keeps_engine u s
+    using analyse_keeps[OF analysed]
+    by blast
+  have valid_u: trail_invariant u
+    using valid same trail_invariant_same[of u s]
+    by (simp add: keeps_engine.def)
+  have cut_u: cuts_conflict u c (uip # ls)
+    by (rule cut_kept[OF same cut])
+  have prior: supports u (linked u (marks u)) (uip # ls)
+    using analyse_support[OF clear analysed] same
+    by (simp add: supports.def linked.def backed.def level_of.def reason_of.def keeps_engine.def)
+  show ?thesis
+  proof (cases e)
+    case True
+    have shrink: shrink_clause u (uip # ls) = (s0, shrunk)
+      using shrunk True
+      by simp
+    have counted: ∀lv < level u. 2 ≤ default 0 (Array.get (level_counts u) lv) ⇒
+        pending_count u lv (marks u) (assigned u) ≤ default 0 (Array.get (level_counts u) lv)
+      by (rule analysed_counts[OF valid clear analysed])
+    have initial: ∀v. has (mark_of (marks u) v) removable = False
+      by (rule analyse_not_removable[OF clear analysed])
+    note inputs = valid_u room tracked counted initial prior asserted marked
+    show ?thesis
+      by (rule shrink_minimise_cut[OF inputs cut_u shrink minimised])
+  next
+    case False
+    have unchanged: s0 = u ∧ shrunk = uip # ls
+      using shrunk False
+      by simp
+    have result: minimise u (uip # ls) = (s1, minimised)
+      using unchanged minimised
+      by simp
+    note inputs = valid_u room tracked asserted marked prior cut_u
+    show ?thesis
+      by (rule minimise_cut[OF inputs result])
+  qed
+qed

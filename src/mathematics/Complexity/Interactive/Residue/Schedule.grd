@@ -1,0 +1,1699 @@
+/// Generating operation descriptors and framing transcripts between rounds.
+/// A counter loop emits a dense block of degree reductions. Bounded readers
+/// record incomplete fields as failures. Each round uses the saved transcript
+/// length to restore unread bits after the valuation array. The input reader
+/// handles formula syntax separately.
+theory Complexity.Interactive.Residue.Schedule where
+
+open import Algebra.Polynomial.CarrierEvaluation
+open import Algebra.Polynomial.CoefficientList.Operations
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Induction
+import Arithmetic.Natural.Residue as Residue
+open import Arithmetic.Natural.Subtraction
+import Complexity.Interactive.Quantified as Operations
+import Complexity.Interactive.Residue.Native as Native
+import Complexity.Interactive.Residue.Valuation as Valuation
+import Computability.Counter.Copy as Copy
+import Computability.Counter.CopyTime as CopyTime
+import Computability.Counter.Doubling as Doubling
+import Computability.Counter.Halving as Halving
+import Computability.Counter.Increment as CounterIncrement
+import Computability.Counter.Move as Move
+import Computability.Counter.Time as CounterTime
+import Computability.CounterQueue.Branch as Branch
+import Computability.CounterQueue.ControlTime as Control
+import Computability.CounterQueue.Fields as Fields
+import Computability.CounterQueue.Horner as Horner
+import Computability.CounterQueue.Range as Range
+import Computability.CounterQueue.Relocation as Relocation
+import Computability.CounterQueue.Step as Step
+import Computability.CounterQueue.Syntax as Queue
+import Computability.CounterQueue.Time as Time
+import Computability.CounterQueue.Unary as Bounded
+import Computability.CounterQueue.Words as Words
+import Computability.Turing.Control.Tagged as Tagged
+import Computability.Turing.CounterQueue.Basic as Compiled
+import Computability.Turing.CounterQueue.Semantics as Simulation
+import Computability.Turing.Machine as Machine
+import Computability.Turing.Space as Space
+open import Computability.Turing.Tape.Basic
+import Computability.Turing.Time as NativeTime
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Codec.NaturalBit as Bit
+import Data.Codec.Unary as Unary
+open import Data.List.Basic as Lists
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Index
+open import Data.List.Interleave
+open import Data.List.Update
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Product.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.Prenex as Prenex
+import Logic.Propositional.Quantification as Quantifiers
+
+section Schedule boundary
+
+/// The idle array-round boundary followed by a saved remaining-transcript
+/// length. Additional schedule metadata remains in the exterior register tail.
+def registers : list ℕ → ℕ → ℕ → ℕ → list ℕ where
+  registers core position count remaining =
+    Valuation.idle_registers core position count ++ [remaining]
+
+/// An empty core exposes precisely the schedule's passive metadata.
+lemma registers_core:
+  fixes core : list ℕ
+    and position count remaining : ℕ
+  shows registers core position count remaining =
+    core ++ registers [] position count remaining
+using Valuation.idle_registers_append[where left = core and right = [] and position = position and count = count]
+by (simp only: registers.def append_nil append_assoc)
+
+section Descriptor production
+
+/// The protected schedule stores each verifier-owned opcode immediately
+/// before its coordinate, in the same order as the typed operation list.
+def descriptor_fields : list (Operations.coordinate_operation ℕ) → list ℕ where
+  descriptor_fields operations =
+    interleave (Lists.map Native.operation_code operations)
+      (Lists.map Operations.operation_coordinate operations)
+
+/// One operation contributes precisely its two retained fields.
+lemma descriptor_fields_cons:
+  shows descriptor_fields (operation # operations) =
+    Native.operation_code operation # Operations.operation_coordinate operation # descriptor_fields operations
+by (simp add: descriptor_fields.def interleave.simps)
+
+/// Every operation contributes exactly two protected entries.
+lemma length_descriptor_fields:
+  shows length (descriptor_fields operations) = 2 ⋅ length operations
+by (simp add: descriptor_fields.def; omega)
+
+/// Existing generic interleaving fixes both exact protected field addresses.
+lemma descriptor_fields_nth:
+  fixes operations : list (Operations.coordinate_operation ℕ)
+    and position : ℕ
+  shows nth (descriptor_fields operations) (2 ⋅ position) =
+      Maybe.map Native.operation_code (nth operations position) ∧
+    nth (descriptor_fields operations) (Suc (2 ⋅ position)) =
+      Maybe.map Operations.operation_coordinate (nth operations position)
+using nth_interleave[where xs = (Lists.map Native.operation_code operations)
+  and ys = (Lists.map Operations.operation_coordinate operations) and i = position]
+by (simp add: descriptor_fields.def nth_map)
+
+/// The protected typed operation suffix follows the writable valuation prefix.
+/// Runtime reads and writes use the canonical Array interface.
+def scheduled_array : Array.array ℕ → list (Operations.coordinate_operation ℕ) → Array.array ℕ where
+  scheduled_array valuation operations =
+    Array.Array (Array.to_list valuation ++ descriptor_fields operations)
+
+/// Physical allocation includes both the valuation and its protected plan.
+lemma length_scheduled_array:
+  shows Array.length (scheduled_array valuation operations) =
+    Array.length valuation + 2 ⋅ length operations
+by (cases valuation) (simp add: scheduled_array.def length_descriptor_fields)
+
+/// Reading within the valuation prefix returns the original value.
+lemma get_scheduled_array_valuation:
+  assumes coordinate: index < Array.length valuation
+    shows Array.get (scheduled_array valuation operations) index = Array.get valuation index
+using coordinate
+by (cases valuation) (simp add: scheduled_array.def nth_append_left)
+
+/// The two protected fields hold the prescribed opcode and coordinate.
+lemma get_scheduled_array_operation:
+    fixes valuation : Array.array ℕ
+      and operations : list (Operations.coordinate_operation ℕ)
+      and position : ℕ
+      and selected : Operations.coordinate_operation ℕ
+  assumes operation: nth operations position = Just selected
+    shows Array.get (scheduled_array valuation operations) (Array.length valuation + 2 ⋅ position) =
+        Just (Native.operation_code selected) ∧
+      Array.get (scheduled_array valuation operations) (Array.length valuation + Suc (2 ⋅ position)) =
+        Just (Operations.operation_coordinate selected)
+using descriptor_fields_nth[where operations = operations and position = position] operation
+by (cases valuation) (simp only: scheduled_array.def Array.get.simps Array.length.simps
+  Array.array.simps nth_append_right; simp only: Maybe.map.simps)
+
+/// Writing within the valuation prefix leaves every scheduled operation intact.
+lemma set_scheduled_array_valuation:
+  assumes coordinate: index < Array.length valuation
+    shows Array.set (scheduled_array valuation operations) index value =
+      scheduled_array (Array.set valuation index value) operations
+using coordinate
+by (cases valuation) (simp add: scheduled_array.def replace_append_left)
+
+/// Encode verifier-owned operations by their actual opcode and coordinate,
+/// using the same unary fields consumed by the descriptor reader.
+def descriptor_word : list (Operations.coordinate_operation ℕ) → list bool where
+  descriptor_word operations = Unary.encode (descriptor_fields operations)
+
+/// The typed degree-reduction block has exactly the literal affine tag and
+/// each supplied coordinate, in that order.
+lemma descriptor_word_reductions:
+  shows descriptor_word (Lists.map Operations.ReduceDegree coordinates) =
+    concat [Unary.encode [2; coordinate] | coordinate ← coordinates]
+by (induct coordinates) (simp add: descriptor_word.def descriptor_fields.def interleave.simps
+  Native.operation_code.simps
+  Operations.operation_coordinate.simps Unary.encode_append)
+
+/// Emit one verifier-owned reduction descriptor: the fixed affine opcode and
+/// the actual retained coordinate cursor. The generic preserving writer restores
+/// the whole input register frame.
+def emit_reduction : Queue.program where
+  emit_reduction = Relocation.prepend (Words.emit_word (Unary.encode [2]))
+    (Bounded.preserving_emitter 27 28 4)
+
+/// Literal-tag emission followed by one generic preserving writer has the
+/// same original linear allowance and whole-store guarantee.
+lemma evaluates_emit_reduction:
+    fixes store : list ℕ
+      and coordinate : ℕ
+      and word : list bool
+  assumes cursor: nth store 27 = Just coordinate
+      and temporary: nth store 28 = Just Zero
+      and workspace: nth store 4 = Just Zero
+    shows Time.evaluates_within emit_reduction (7 ⋅ coordinate + 9)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length emit_reduction) store (word ++ Unary.encode [2; coordinate]))
+proof -
+  let ?tag = Words.emit_word (Unary.encode [2])
+  let ?writer = Bounded.preserving_emitter 27 28 4
+  have tag: Time.evaluates_in ?tag 3
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length ?tag) store (word ++ Unary.encode [2]))
+    using Words.evaluates_emit_word[where bits = Unary.encode [2] and store = store and input = word]
+    by (simp add: Unary.encode.simps Unary.ones.simps)
+  have writer: Time.evaluates_in ?writer (7 ⋅ coordinate + 6)
+      (Queue.mk_configuration Zero store (word ++ Unary.encode [2]))
+      (Queue.mk_configuration (length ?writer) store (word ++ Unary.encode [2; coordinate]))
+    using Bounded.evaluates_preserving_emitter_in[where source = 27 and temporary = 28 and workspace = 4
+      and value = coordinate and old_temporary = Zero and old_workspace = Zero and store = store
+      and word = (word ++ Unary.encode [2])] cursor temporary workspace
+    by (simp add: distinct.simps replace_lookup[OF temporary] replace_lookup[OF workspace]
+      Unary.encode.simps append_assoc)
+  have actual: Time.evaluates_in emit_reduction (3 + (7 ⋅ coordinate + 6))
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length emit_reduction) store (word ++ Unary.encode [2; coordinate]))
+    by (simp only: emit_reduction.def; rule Control.evaluates_in_sequence_exit[OF tag writer])
+  show ?thesis
+    by (rule Control.evaluates_in_within[OF actual]; omega)
+qed
+
+/// Enumerate the verifier's dense coordinate range using one fixed counter
+/// loop. The count and cursor are runtime registers; they never enlarge its
+/// finite instruction table.
+def reduction_pass : Queue.program where
+  reduction_pass = Range.range_loop 26 27 emit_reduction
+
+/// The loop emits a block of reductions of the stored length and preserves
+/// the other registers and the previous queue contents.
+theorem evaluates_reduction_pass:
+    fixes store : list ℕ
+      and count : ℕ
+      and word : list bool
+  assumes count: nth store 26 = Just count
+      and cursor: nth store 27 = Just Zero
+      and temporary: nth store 28 = Just Zero
+      and workspace: nth store 4 = Just Zero
+    shows Time.evaluates_within reduction_pass (count ⋅ (7 ⋅ count + 12) + 1)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length reduction_pass) (replace (replace store 26 Zero) 27 count)
+        (word ++ descriptor_word (Lists.map Operations.ReduceDegree [Zero ..< count])))
+proof -
+  let ?frame = Range.range_frame 26 27 store
+  have different: (26 : ℕ) ≠ 27
+    by simp
+  have count_bound: 26 < length store
+    using nth_member_bound[OF count] by iprover
+  have cursor_bound: 27 < length store
+    using nth_member_bound[OF cursor] by iprover
+  have guards: ∀i n. nth (?frame i n) 26 = Just n
+      and positions: ∀i n. nth (?frame i n) 27 = Just i
+      and lowered: ∀i n. replace (?frame i (Suc n)) 26 n = ?frame i n
+      and advanced: ∀i n. replace (?frame i n) 27 (Suc i) = ?frame (Suc i) n
+    using Range.range_frame_updates[OF different count_bound cursor_bound] by auto
+  have scratch: nth (?frame i n) 28 = Just Zero ∧ nth (?frame i n) 4 = Just Zero for i n
+    using temporary workspace by (simp add: Range.range_frame.def nth_replace_other)
+  have writer: ∀i n. Zero ≤ i ⇒ Suc (i + n) = Zero + count ⇒
+      (∀prefix. Time.evaluates_within emit_reduction (7 ⋅ count + 9)
+        (Queue.mk_configuration Zero (?frame i n) prefix)
+        (Queue.mk_configuration (length emit_reduction) (?frame i n)
+          (prefix ++ Unary.encode [2; i])))
+  proof
+       fix i n : ℕ
+    assume lower: Zero ≤ i
+       and final_count: Suc (i + n) = Zero + count
+    have position: i ≤ count
+      using final_count by omega
+    have cost: 7 ⋅ i + 9 ≤ 7 ⋅ count + 9
+      using position by omega
+    show ∀prefix. Time.evaluates_within emit_reduction (7 ⋅ count + 9)
+        (Queue.mk_configuration Zero (?frame i n) prefix)
+        (Queue.mk_configuration (length emit_reduction) (?frame i n)
+          (prefix ++ Unary.encode [2; i]))
+    proof
+      fix prefix : list bool
+      have body: Time.evaluates_within emit_reduction (7 ⋅ i + 9)
+          (Queue.mk_configuration Zero (?frame i n) prefix)
+          (Queue.mk_configuration (length emit_reduction) (?frame i n)
+            (prefix ++ Unary.encode [2; i]))
+        using evaluates_emit_reduction[where store = (?frame i n) and coordinate = i and word = prefix]
+          positions[where i = i and n = n] scratch[where i = i and n = n]
+        by iprover
+      show ?thesis
+        by (rule Control.evaluates_within_mono[OF body cost])
+    qed
+  qed
+  have loop: Time.evaluates_within (Range.range_loop 26 27 emit_reduction)
+      (count ⋅ ((7 ⋅ count + 9) + 3) + 1)
+      (Queue.mk_configuration Zero (?frame Zero count) word)
+      (Queue.mk_configuration (length (Range.range_loop 26 27 emit_reduction)) (?frame (Zero + count) Zero)
+        (word ++ Range.range_fragments (λi n. Unary.encode [2; i]) Zero count))
+    by (rule Range.evaluates_range_within[OF guards positions lowered advanced writer])
+  have initial: ?frame Zero count = store
+    by (simp only: Range.range_frame.def replace_lookup[OF count] replace_lookup[OF cursor])
+  have fragments: Range.range_fragments (λi n. Unary.encode [2; i]) Zero count =
+      descriptor_word (Lists.map Operations.ReduceDegree [Zero ..< count])
+    by (simp only: Range.range_fragments_interval descriptor_word_reductions add_zero)
+  have allowance: (7 ⋅ count + 9) + 3 = 7 ⋅ count + 12
+    by omega
+  have final: ?frame count Zero = replace (replace store 26 Zero) 27 count
+    by (simp only: Range.range_frame.def)
+  show ?thesis
+    using loop by (simp only: reduction_pass.def initial fragments allowance add_zero final)
+qed
+
+/// One fixed native table generates every finite dense reduction sweep.
+/// Its range count and coordinate cursor remain runtime data.
+def reduction_pass_machine : Machine.natural_machine where
+  reduction_pass_machine = Compiled.compile reduction_pass
+
+/// Native execution generates the same typed reduction block and retains the
+/// whole encoded exterior. This phase assumes only the actual runtime counter
+/// allocation; derivation of that count from a formula remains a separate
+/// input parsing obligation.
+theorem evaluates_native_reduction_pass:
+    fixes store : list ℕ
+      and count : ℕ
+      and word : list bool
+      and initial : tape ℕ
+  assumes count: nth store 26 = Just count
+      and cursor: nth store 27 = Just Zero
+      and temporary: nth store 28 = Just Zero
+      and workspace: nth store 4 = Just Zero
+      and stored: initial = Compiled.store store word used queue_padding register_padding
+  obtains used' queue_padding' register_padding' final where
+      final = Compiled.store (replace (replace store 26 Zero) 27 count)
+        (word ++ descriptor_word (Lists.map Operations.ReduceDegree [Zero ..< count]))
+        used' queue_padding' register_padding'
+      and NativeTime.evaluates_within reduction_pass_machine
+        (Simulation.time_allowance (Space.window_size initial) (count ⋅ (7 ⋅ count + 12) + 1))
+        (Machine.start reduction_pass_machine initial)
+        (Compiled.entry reduction_pass (length reduction_pass), final)
+      and Space.window_size final ≤ Space.window_size initial + (count ⋅ (7 ⋅ count + 12) + 1)
+proof -
+  have source: Time.evaluates_within reduction_pass (count ⋅ (7 ⋅ count + 12) + 1)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length reduction_pass) (replace (replace store 26 Zero) 27 count)
+        (word ++ descriptor_word (Lists.map Operations.ReduceDegree [Zero ..< count])))
+    by (rule evaluates_reduction_pass[OF count cursor temporary workspace])
+  show ?thesis
+    using Simulation.evaluates_within_simulation[OF source,
+      where used = used and queue_padding = queue_padding and register_padding = register_padding] that
+    by (simp only: Simulation.native_configuration.def Queue.configuration.simps
+      Compiled.compile.def Machine.start.def Tagged.assemble.def Machine.machine.simps
+      snd_pair reduction_pass_machine.def stored; iprover)
+qed
+
+section Descriptor fields
+
+/// Read one capped descriptor, then store only a complete field in its retained
+/// destination. A failed field keeps its partial accumulator and adds no further
+/// input observations; the same guard restores the Boolean failure flag.
+def read_descriptor : ℕ → Queue.program where
+  read_descriptor target = Relocation.prepend Bounded.bounded_reader
+    (Branch.branch 2 (Branch.record_failure 2) (Step.embed_program (Move.move 1 target)))
+
+/// A complete field replaces its retained destination and consumes the parser
+/// accumulator. A failed field retains its actual partial parser state.
+def descriptor_result : Unary.prefix_result → ℕ → list ℕ → list ℕ where
+  descriptor_result parsed target store =
+    (let parsed_store = Bounded.bounded_result_store parsed Zero store in
+      if Unary.prefix_complete parsed
+      then replace (replace parsed_store 1 Zero) target (Unary.prefix_value parsed)
+      else parsed_store)
+
+/// Only a separator permits a write. If the read limit expires or the input
+/// ends early, the destination and metadata suffix remain unchanged.
+lemma evaluates_read_descriptor:
+    fixes store : list ℕ
+      and budget target old : ℕ
+      and word : list bool
+  assumes allocated: 3 ≤ target
+      and budget: nth store 0 = Just budget
+      and accumulator: nth store 1 = Just Zero
+      and live: nth store 2 = Just Zero
+      and destination: nth store target = Just old
+    shows Time.evaluates_within (read_descriptor target) (5 ⋅ budget + old + 6)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length (read_descriptor target))
+        (descriptor_result (Unary.read_bounded_field budget word Zero) target store)
+        (Unary.prefix_rest (Unary.read_bounded_field budget word Zero)))
+proof -
+  let ?parsed = Unary.read_bounded_field budget word Zero
+  let ?middle = Bounded.bounded_result_store ?parsed Zero store
+  let ?rest = Unary.prefix_rest ?parsed
+  let ?move = Step.embed_program (Move.move 1 target)
+  let ?guard = Branch.branch 2 (Branch.record_failure 2) ?move
+  have address: target = 3 + (target - 3)
+    using allocated by omega
+  have prefix: store = [budget; Zero; Zero] ++ drop 3 store
+    using prefix_from_nth[where prefix = [budget; Zero; Zero] and xs = store] budget accumulator live
+    by (simp add: all_less_suc)
+  have input_read: nth ([budget; Zero; Zero] ++ drop 3 store) (3 + (target - 3)) = Just old
+    using destination
+    by (simp only: prefix[symmetric] address[symmetric])
+  have middle_read: nth ?middle (3 + (target - 3)) = Just old
+    using input_read
+      nth_append_right[where xs = [budget; Zero; Zero] and ys = (drop 3 store) and i = (target - 3)]
+      nth_append_right[where xs = (Bounded.bounded_result_registers ?parsed Zero)
+        and ys = (drop 3 store) and i = (target - 3)]
+    by (simp add: Bounded.bounded_result_store.def Bounded.bounded_result_registers.def)
+  have target_after: nth ?middle target = Just old
+    using middle_read by (simp only: address[symmetric])
+  have bound: Unary.prefix_value ?parsed ≤ budget
+    using Unary.read_bounded_field_bounds[where budget = budget and word = word and value = Zero]
+    by simp
+  have parser: Time.evaluates_within Bounded.bounded_reader (3 ⋅ budget + 2)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length Bounded.bounded_reader) ?middle ?rest)
+    by (rule Control.evaluates_in_within[OF Bounded.evaluates_bounded_reader_store[OF budget accumulator live]
+      Bounded.bounded_read_time_le])
+  have guarded: Time.evaluates_within ?guard (2 ⋅ budget + old + 4)
+      (Queue.mk_configuration Zero ?middle ?rest)
+      (Queue.mk_configuration (length ?guard) (descriptor_result ?parsed target store) ?rest)
+  proof (cases (Unary.prefix_complete ?parsed))
+    case True
+    have zero: nth ?middle 2 = Just Zero
+      by (simp add: Bounded.bounded_result_store.def Bounded.bounded_result_registers.def True)
+    have value: nth ?middle 1 = Just (Unary.prefix_value ?parsed)
+      by (simp add: Bounded.bounded_result_store.def Bounded.bounded_result_registers.def)
+    have different: 1 ≠ target
+      using allocated by omega
+    have actual_move: CounterTime.evaluates_in (Move.move 1 target)
+        (2 ⋅ Unary.prefix_value ?parsed + old + 2) (Zero, ?middle)
+        (length (Move.move 1 target), descriptor_result ?parsed target store)
+      using Move.evaluates_move_in[OF different value target_after]
+      by (simp only: descriptor_result.def let_apply True bool.case.simps)
+    have allowance: 2 ⋅ Unary.prefix_value ?parsed + old + 2 ≤ 2 ⋅ budget + old + 3
+      using bound by omega
+    have moved: CounterTime.evaluates_within (Move.move 1 target) (2 ⋅ budget + old + 3)
+        (Zero, ?middle) (length (Move.move 1 target), descriptor_result ?parsed target store)
+      by (rule CounterTime.evaluates_in_within[OF actual_move allowance])
+    have body: Time.evaluates_within ?move (2 ⋅ budget + old + 3)
+        (Queue.mk_configuration Zero ?middle ?rest)
+        (Queue.mk_configuration (length ?move) (descriptor_result ?parsed target store) ?rest)
+      by (rule Time.evaluates_within_embed_exit[OF moved])
+    show ?thesis
+      using Branch.evaluates_branch_zero_within[OF zero body, where positive = (Branch.record_failure 2)]
+      by simp
+  next
+    case False
+    have failed: nth ?middle 2 = Just (Suc Zero)
+      by (simp add: Bounded.bounded_result_store.def Bounded.bounded_result_registers.def False)
+    have stopped: Time.evaluates_within ?guard 3
+        (Queue.mk_configuration Zero ?middle ?rest)
+        (Queue.mk_configuration (length ?guard) ?middle ?rest)
+      by (rule Control.evaluates_in_within[OF Branch.evaluates_recorded_failure_guard[OF failed]]; simp)
+    have allowance: 3 ≤ 2 ⋅ budget + old + 4
+      by omega
+    show ?thesis
+      using Control.evaluates_within_mono[OF stopped allowance]
+      by (simp only: descriptor_result.def let_apply False bool.case.simps)
+  qed
+  have actual: Time.evaluates_within (read_descriptor target)
+      ((3 ⋅ budget + 2) + (2 ⋅ budget + old + 4))
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length (read_descriptor target))
+        (descriptor_result ?parsed target store) ?rest)
+    by (simp only: read_descriptor.def; rule Control.evaluates_within_sequence_exit[OF parser guarded])
+  have cost: (3 ⋅ budget + 2) + (2 ⋅ budget + old + 4) = 5 ⋅ budget + old + 6
+    by omega
+  show ?thesis
+    using actual by (simp only: cost)
+qed
+
+/// Compile the descriptor reader once for its fixed destination address. The
+/// actual input budget, descriptor value and other registers remain runtime data.
+def descriptor_machine : ℕ → Machine.natural_machine where
+  descriptor_machine target = Compiled.compile (read_descriptor target)
+
+/// The actual native descriptor reader implements the same all-message result
+/// and preserves the complete stored register/FIFO boundary. Source time is
+/// linear in the supplied read cap and old destination value; native simulation
+/// charges both this allowance and the original physical input window.
+theorem evaluates_native_descriptor:
+    fixes store : list ℕ
+      and budget target old : ℕ
+      and word : list bool
+      and initial : tape ℕ
+  assumes allocated: 3 ≤ target
+      and budget: nth store 0 = Just budget
+      and accumulator: nth store 1 = Just Zero
+      and live: nth store 2 = Just Zero
+      and destination: nth store target = Just old
+      and stored: initial = Compiled.store store word used queue_padding register_padding
+  obtains used' queue_padding' register_padding' final where
+      final = Compiled.store
+        (descriptor_result (Unary.read_bounded_field budget word Zero) target store)
+        (Unary.prefix_rest (Unary.read_bounded_field budget word Zero))
+        used' queue_padding' register_padding'
+      and NativeTime.evaluates_within (descriptor_machine target)
+        (Simulation.time_allowance (Space.window_size initial) (5 ⋅ budget + old + 6))
+        (Machine.start (descriptor_machine target) initial)
+        (Compiled.entry (read_descriptor target) (length (read_descriptor target)), final)
+      and Space.window_size final ≤ Space.window_size initial + (5 ⋅ budget + old + 6)
+proof -
+  have source: Time.evaluates_within (read_descriptor target) (5 ⋅ budget + old + 6)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length (read_descriptor target))
+        (descriptor_result (Unary.read_bounded_field budget word Zero) target store)
+        (Unary.prefix_rest (Unary.read_bounded_field budget word Zero)))
+    by (rule evaluates_read_descriptor[OF allocated budget accumulator live destination])
+  show ?thesis
+    using Simulation.evaluates_within_simulation[OF source,
+      where used = used and queue_padding = queue_padding and register_padding = register_padding] that
+    by (simp only: Simulation.native_configuration.def Queue.configuration.simps
+      Compiled.compile.def Machine.start.def Tagged.assemble.def Machine.machine.simps
+      snd_pair descriptor_machine.def stored; iprover)
+qed
+
+section Binder fields
+
+/// A linear source allowance for one bounded binder field and its two genuine
+/// output-clearing loops. The actual old destination values are included.
+def binder_time : ℕ → ℕ → ℕ → ℕ where
+  binder_time budget old_index old_mode = 5 ⋅ budget + old_index + old_mode + 8
+
+/// Parse a bounded field and derive its retained quantifier and coordinate through
+/// the actual generic halving block.
+def read_binder : Queue.program where
+  read_binder = Relocation.prepend Bounded.bounded_reader
+    (Branch.branch 2 (Branch.record_failure 2) (Step.embed_program (Halving.halve 1 20 17)))
+
+/// The operation prescribed by a retained prenex binder code.
+def binder_operation : ℕ → Operations.coordinate_operation ℕ where
+  binder_operation code =
+    (let (q, coordinate) = Prenex.binder_decode code in Operations.Eliminate q coordinate)
+
+/// A decoded binder selects only the two quantifier opcodes, with its actual
+/// coordinate bounded by the code.
+lemma binder_operation_bounds:
+  fixes code : ℕ
+  shows Native.operation_code (binder_operation code) ≤ 1 ∧
+    Operations.operation_coordinate (binder_operation code) ≤ code
+proof -
+  obtain coordinate kind where decoded: Bit.decode code = (coordinate, kind)
+    by (cases (Bit.decode code)) simp
+  have encoded: Bit.encode (coordinate, kind) = code
+    using Bit.encode_decode[where n = code] by (simp only: decoded)
+  show ?thesis
+    using encoded
+    by (cases kind) (simp add: binder_operation.def Prenex.binder_decode.def decoded
+      Prenex.binder_kind.simps Operations.operation_coordinate.simps Native.operation_code.simps
+      Bit.encode.simps; omega)
+qed
+
+/// Only a complete code installs its quotient as the saved coordinate and its
+/// parity as the quantifier opcode. A malformed field retains the canonical
+/// parser failure state, including the actual partial unary accumulator.
+def binder_result : Unary.prefix_result → list ℕ → list ℕ where
+  binder_result parsed store =
+    (let parsed_store = Bounded.bounded_result_store parsed Zero store in
+      if Unary.prefix_complete parsed
+      then (let operation = binder_operation (Unary.prefix_value parsed) in
+        replace (replace (replace parsed_store 1 Zero) 20
+          (Operations.operation_coordinate operation)) 17 (Native.operation_code operation))
+      else parsed_store)
+
+/// A complete binder read installs precisely its typed operation fields.
+lemma binder_result_operation:
+    fixes parsed : Unary.prefix_result
+      and store : list ℕ
+      and old_index old_mode : ℕ
+  assumes complete: Unary.prefix_complete parsed = True
+      and index: nth store 20 = Just old_index
+      and mode: nth store 17 = Just old_mode
+    shows nth (binder_result parsed store) 20 =
+        Just (Operations.operation_coordinate (binder_operation (Unary.prefix_value parsed))) ∧
+      nth (binder_result parsed store) 17 =
+        Just (Native.operation_code (binder_operation (Unary.prefix_value parsed)))
+proof -
+  let ?middle = Bounded.bounded_result_store parsed Zero store
+  have index_present: nth ?middle 20 = Just old_index
+    using Bounded.bounded_result_store_other[where index = 20 and parsed = parsed
+      and missing = Zero and store = store] index by simp
+  have mode_present: nth ?middle 17 = Just old_mode
+    using Bounded.bounded_result_store_other[where index = 17 and parsed = parsed
+      and missing = Zero and store = store] mode by simp
+  have index_bound: 20 < length ?middle
+    using nth_member_bound[OF index_present] by iprover
+  have mode_bound: 17 < length ?middle
+    using nth_member_bound[OF mode_present] by iprover
+  show ?thesis
+    using complete index_bound mode_bound
+    by (cases (Prenex.binder_decode (Unary.prefix_value parsed)))
+      (simp add: binder_result.def binder_operation.def let_apply nth_replace_same
+        nth_replace_other length_replace Operations.operation_coordinate.simps)
+qed
+
+/// Reading a binder leaves every other retained metadata slot unchanged.
+lemma binder_result_other:
+    fixes parsed : Unary.prefix_result
+      and store : list ℕ
+      and address : ℕ
+  assumes retained: 3 ≤ address
+      and index: address ≠ 20
+      and mode: address ≠ 17
+    shows nth (binder_result parsed store) address = nth store address
+proof -
+  have accumulator: 1 ≠ address
+    using retained by omega
+  have index_other: 20 ≠ address
+    using index by iprover
+  have mode_other: 17 ≠ address
+    using mode by iprover
+  have original: nth (Bounded.bounded_result_store parsed Zero store) address = nth store address
+    by (rule Bounded.bounded_result_store_other[OF retained])
+  show ?thesis
+    using original index_other mode_other accumulator
+    by (cases (Unary.prefix_complete parsed); cases (Prenex.binder_decode (Unary.prefix_value parsed)))
+      (simp add: binder_result.def binder_operation.def let_apply nth_replace_other)
+qed
+
+/// Decoding preserves the parser's failure flag.
+lemma binder_result_failure:
+  fixes parsed : Unary.prefix_result
+    and store : list ℕ
+  shows nth (binder_result parsed store) 2 =
+    Just (if Unary.prefix_complete parsed then Zero else 1)
+proof -
+  have slot: nth (Bounded.bounded_result_store parsed Zero store) 2 =
+      Just (if Unary.prefix_complete parsed then Zero else 1)
+    using Bounded.bounded_result_store_slots[where parsed = parsed and missing = Zero and store = store]
+    by simp
+  show ?thesis
+    using slot
+    by (cases (Unary.prefix_complete parsed); cases (Prenex.binder_decode (Unary.prefix_value parsed)))
+      (simp add: binder_result.def binder_operation.def let_apply nth_replace_other)
+qed
+
+/// The reader handles malformed inputs. Its running time includes clearing
+/// both old outputs before installing the decoded values on success.
+lemma evaluates_read_binder:
+    fixes store : list ℕ
+      and budget old_index old_mode : ℕ
+      and word : list bool
+  assumes budget: nth store 0 = Just budget
+      and accumulator: nth store 1 = Just Zero
+      and live: nth store 2 = Just Zero
+      and index: nth store 20 = Just old_index
+      and mode: nth store 17 = Just old_mode
+    shows Time.evaluates_within read_binder (binder_time budget old_index old_mode)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length read_binder)
+        (binder_result (Unary.read_bounded_field budget word Zero) store)
+        (Unary.prefix_rest (Unary.read_bounded_field budget word Zero)))
+proof -
+  let ?parsed = Unary.read_bounded_field budget word Zero
+  let ?middle = Bounded.bounded_result_store ?parsed Zero store
+  let ?rest = Unary.prefix_rest ?parsed
+  let ?halve = Step.embed_program (Halving.halve 1 20 17)
+  let ?guard = Branch.branch 2 (Branch.record_failure 2) ?halve
+  have old_index: nth ?middle 20 = Just old_index
+    using Bounded.bounded_result_store_other[where index = 20 and parsed = ?parsed
+      and missing = Zero and store = store]
+      index by simp
+  have old_mode: nth ?middle 17 = Just old_mode
+    using Bounded.bounded_result_store_other[where index = 17 and parsed = ?parsed
+      and missing = Zero and store = store]
+      mode by simp
+  have parsed_slots: nth ?middle 0 = Just (Unary.prefix_budget ?parsed) ∧
+      nth ?middle 1 = Just (Unary.prefix_value ?parsed) ∧
+      nth ?middle 2 = Just (if Unary.prefix_complete ?parsed then Zero else 1)
+    using Bounded.bounded_result_store_slots[where parsed = ?parsed and missing = Zero and store = store]
+    by simp
+  have value_bound: Unary.prefix_value ?parsed ≤ budget
+    using Unary.read_bounded_field_bounds[where budget = budget and word = word and value = Zero] by simp
+  have parser: Time.evaluates_within Bounded.bounded_reader (3 ⋅ budget + 2)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length Bounded.bounded_reader) ?middle ?rest)
+    by (rule Control.evaluates_in_within[OF Bounded.evaluates_bounded_reader_store[OF budget accumulator live]
+      Bounded.bounded_read_time_le])
+  have guarded: Time.evaluates_within ?guard (2 ⋅ budget + old_index + old_mode + 6)
+      (Queue.mk_configuration Zero ?middle ?rest)
+      (Queue.mk_configuration (length ?guard) (binder_result ?parsed store) ?rest)
+  proof (cases (Unary.prefix_complete ?parsed))
+    case True
+    have zero: nth ?middle 2 = Just Zero
+      using parsed_slots True by simp
+    have present: nth ?middle 1 = Just (Unary.prefix_value ?parsed)
+      using parsed_slots by iprover
+    obtain coordinate kind where decoded: Bit.decode (Unary.prefix_value ?parsed) = (coordinate, kind)
+      by (cases (Bit.decode (Unary.prefix_value ?parsed))) simp
+    have encoded: Bit.encode (coordinate, kind) = Unary.prefix_value ?parsed
+      using Bit.encode_decode[where n = Unary.prefix_value ?parsed] by (simp only: decoded)
+    have encoded_value: nth ?middle 1 = Just (Bit.encode (coordinate, kind))
+      using present by (simp only: encoded)
+    have halved: CounterTime.evaluates_in (Halving.halve 1 20 17)
+        (old_index + old_mode + 3 ⋅ coordinate + (if kind then 5 else 3)) (Zero, ?middle)
+        (length (Halving.halve 1 20 17), binder_result ?parsed store)
+      using Halving.evaluates_halve_code[where source = 1 and half = 20 and parity = 17 and xs = ?middle
+        and n = coordinate and bit = kind and old_half = old_index and old_parity = old_mode]
+        encoded_value old_index old_mode
+      by (cases kind) (simp add: binder_result.def Prenex.binder_decode.def
+        Prenex.binder_kind.simps Native.operation_code.simps Operations.operation_coordinate.simps
+        binder_operation.def let_apply True decoded distinct.simps)
+    have cost: old_index + old_mode + 3 ⋅ coordinate + (if kind then 5 else 3) ≤
+        2 ⋅ budget + old_index + old_mode + 5
+      using value_bound encoded by (cases kind) (simp add: Bit.encode.simps; omega)
+    have bounded: CounterTime.evaluates_within (Halving.halve 1 20 17)
+        (2 ⋅ budget + old_index + old_mode + 5) (Zero, ?middle)
+        (length (Halving.halve 1 20 17), binder_result ?parsed store)
+      by (rule CounterTime.evaluates_in_within[OF halved cost])
+    have body: Time.evaluates_within ?halve (2 ⋅ budget + old_index + old_mode + 5)
+        (Queue.mk_configuration Zero ?middle ?rest)
+        (Queue.mk_configuration (length ?halve) (binder_result ?parsed store) ?rest)
+      by (rule Time.evaluates_within_embed_exit[OF bounded])
+    show ?thesis
+      using Branch.evaluates_branch_zero_within[OF zero body, where positive = (Branch.record_failure 2)] by simp
+  next
+    case False
+    have failed: nth ?middle 2 = Just (Suc Zero)
+      using parsed_slots False by simp
+    have stopped: Time.evaluates_in ?guard 3
+        (Queue.mk_configuration Zero ?middle ?rest)
+        (Queue.mk_configuration (length ?guard) ?middle ?rest)
+      by (rule Branch.evaluates_recorded_failure_guard[OF failed])
+    have allowance: 3 ≤ 2 ⋅ budget + old_index + old_mode + 6
+      by omega
+    show ?thesis
+      using Control.evaluates_in_within[OF stopped allowance]
+      by (simp only: binder_result.def let_apply False bool.case.simps)
+  qed
+  have actual: Time.evaluates_within read_binder
+      ((3 ⋅ budget + 2) + (2 ⋅ budget + old_index + old_mode + 6))
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length read_binder) (binder_result ?parsed store) ?rest)
+    by (simp only: read_binder.def; rule Control.evaluates_within_sequence_exit[OF parser guarded])
+  have cost: (3 ⋅ budget + 2) + (2 ⋅ budget + old_index + old_mode + 6) =
+      5 ⋅ budget + old_index + old_mode + 8 by omega
+  show ?thesis
+    using actual by (simp only: cost binder_time.def)
+qed
+
+/// Compile one fixed native binder installer; values and read caps never
+/// select or enlarge its finite instruction table.
+def read_binder_machine : Machine.natural_machine where
+  read_binder_machine = Compiled.compile read_binder
+
+/// A complete field installs the index and opcode. An incomplete field
+/// leaves the retained outputs unchanged and preserves the partial parse.
+theorem evaluates_native_binder:
+    fixes store : list ℕ
+      and budget old_index old_mode : ℕ
+      and word : list bool
+      and initial : tape ℕ
+  assumes budget: nth store 0 = Just budget
+      and accumulator: nth store 1 = Just Zero
+      and live: nth store 2 = Just Zero
+      and index: nth store 20 = Just old_index
+      and mode: nth store 17 = Just old_mode
+      and stored: initial = Compiled.store store word used queue_padding register_padding
+  obtains used' queue_padding' register_padding' final where
+      final = Compiled.store
+        (binder_result (Unary.read_bounded_field budget word Zero) store)
+        (Unary.prefix_rest (Unary.read_bounded_field budget word Zero))
+        used' queue_padding' register_padding'
+      and NativeTime.evaluates_within read_binder_machine
+        (Simulation.time_allowance (Space.window_size initial) (binder_time budget old_index old_mode))
+        (Machine.start read_binder_machine initial)
+        (Compiled.entry read_binder (length read_binder), final)
+      and Space.window_size final ≤ Space.window_size initial + binder_time budget old_index old_mode
+proof -
+  have source: Time.evaluates_within read_binder (binder_time budget old_index old_mode)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length read_binder)
+        (binder_result (Unary.read_bounded_field budget word Zero) store)
+        (Unary.prefix_rest (Unary.read_bounded_field budget word Zero)))
+    by (rule evaluates_read_binder[OF budget accumulator live index mode])
+  show ?thesis
+    using Simulation.evaluates_within_simulation[OF source,
+      where used = used and queue_padding = queue_padding and register_padding = register_padding] that
+    by (simp only: Simulation.native_configuration.def Queue.configuration.simps
+      Compiled.compile.def Machine.start.def Tagged.assemble.def Machine.machine.simps
+      snd_pair read_binder_machine.def stored; iprover)
+qed
+
+/// Emit the actual retained operation code and coordinate through the same
+/// generic source-preserving writer, retaining the complete register frame.
+def emit_current_operation : Queue.program where
+  emit_current_operation = Relocation.prepend
+    (Bounded.preserving_emitter 17 28 4) (Bounded.preserving_emitter 20 28 4)
+
+/// Both runtime fields are generated by actual copy/emission instructions;
+/// no descriptor word or writer execution is supplied to the theorem.
+lemma evaluates_emit_current_operation:
+    fixes store : list ℕ
+      and mode coordinate : ℕ
+      and word : list bool
+  assumes mode: nth store 17 = Just mode
+      and coordinate: nth store 20 = Just coordinate
+      and temporary: nth store 28 = Just Zero
+      and workspace: nth store 4 = Just Zero
+    shows Time.evaluates_in emit_current_operation (7 ⋅ mode + 7 ⋅ coordinate + 12)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length emit_current_operation) store (word ++ Unary.encode [mode; coordinate]))
+proof -
+  have first: Time.evaluates_in (Bounded.preserving_emitter 17 28 4) (7 ⋅ mode + 6)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length (Bounded.preserving_emitter 17 28 4))
+        store (word ++ Unary.encode [mode]))
+    using Bounded.evaluates_preserving_emitter_in[where source = 17 and temporary = 28 and workspace = 4
+      and value = mode and old_temporary = Zero and old_workspace = Zero and store = store and word = word]
+      mode temporary workspace
+    by (simp add: distinct.simps replace_lookup[OF temporary] replace_lookup[OF workspace])
+  have second: Time.evaluates_in (Bounded.preserving_emitter 20 28 4) (7 ⋅ coordinate + 6)
+      (Queue.mk_configuration Zero store (word ++ Unary.encode [mode]))
+      (Queue.mk_configuration (length (Bounded.preserving_emitter 20 28 4))
+        store (word ++ Unary.encode [mode; coordinate]))
+    using Bounded.evaluates_preserving_emitter_in[where source = 20 and temporary = 28 and workspace = 4
+      and value = coordinate and old_temporary = Zero and old_workspace = Zero and store = store
+      and word = (word ++ Unary.encode [mode])] coordinate temporary workspace
+    by (simp add: distinct.simps replace_lookup[OF temporary] replace_lookup[OF workspace]
+      Unary.encode.simps append_assoc)
+  have actual: Time.evaluates_in emit_current_operation ((7 ⋅ mode + 6) + (7 ⋅ coordinate + 6))
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length emit_current_operation) store (word ++ Unary.encode [mode; coordinate]))
+    by (simp only: emit_current_operation.def; rule Control.evaluates_in_sequence_exit[OF first second])
+  have cost: (7 ⋅ mode + 6) + (7 ⋅ coordinate + 6) = 7 ⋅ mode + 7 ⋅ coordinate + 12
+    by omega
+  show ?thesis
+    using actual
+    by (simp only: cost)
+qed
+
+/// Linear source allowance for actual binder reading and descriptor emission.
+def binder_production_time : ℕ → ℕ → ℕ → ℕ where
+  binder_production_time budget old_index old_mode =
+    12 ⋅ budget + old_index + old_mode + 28
+
+/// Emit the verifier-owned operation only after its bounded binder code was
+/// read completely and decoded by the actual halving block.
+def produce_binder : Queue.program where
+  produce_binder = Relocation.prepend read_binder
+    (Branch.branch 2 (Branch.record_failure 2) emit_current_operation)
+
+/// The FIFO suffix produced by the binder phase contains exactly its decoded
+/// operation on success; a malformed field produces no operation.
+def binder_output : Unary.prefix_result → list bool where
+  binder_output parsed =
+    Unary.prefix_rest parsed ++
+      (if Unary.prefix_complete parsed
+       then descriptor_word [binder_operation (Unary.prefix_value parsed)] else [])
+
+/// The complete all-message producer derives both fields from the actual
+/// bounded input. Rejection retains the partial parser state and emits nothing.
+lemma evaluates_produce_binder:
+    fixes store : list ℕ
+      and budget old_index old_mode : ℕ
+      and word : list bool
+  assumes budget: nth store 0 = Just budget
+      and accumulator: nth store 1 = Just Zero
+      and live: nth store 2 = Just Zero
+      and index: nth store 20 = Just old_index
+      and mode: nth store 17 = Just old_mode
+      and temporary: nth store 28 = Just Zero
+      and workspace: nth store 4 = Just Zero
+    shows Time.evaluates_within produce_binder (binder_production_time budget old_index old_mode)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length produce_binder)
+        (binder_result (Unary.read_bounded_field budget word Zero) store)
+        (binder_output (Unary.read_bounded_field budget word Zero)))
+proof -
+  let ?parsed = Unary.read_bounded_field budget word Zero
+  let ?middle = binder_result ?parsed store
+  let ?rest = Unary.prefix_rest ?parsed
+  let ?guard = Branch.branch 2 (Branch.record_failure 2) emit_current_operation
+  have read: Time.evaluates_within read_binder (binder_time budget old_index old_mode)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length read_binder) ?middle ?rest)
+    by (rule evaluates_read_binder[OF budget accumulator live index mode])
+  have guarded: Time.evaluates_within ?guard (7 ⋅ budget + 20)
+      (Queue.mk_configuration Zero ?middle ?rest)
+      (Queue.mk_configuration (length ?guard) ?middle (binder_output ?parsed))
+  proof (cases (Unary.prefix_complete ?parsed))
+    case True
+    let ?operation = binder_operation (Unary.prefix_value ?parsed)
+    let ?mode = Native.operation_code ?operation
+    let ?coordinate = Operations.operation_coordinate ?operation
+    have fields: nth ?middle 20 = Just ?coordinate ∧ nth ?middle 17 = Just ?mode
+      by (rule binder_result_operation[OF True index mode])
+    have zero: nth ?middle 2 = Just Zero
+      using binder_result_failure[where parsed = ?parsed and store = store] True by simp
+    have temporary: nth ?middle 28 = Just Zero
+      using binder_result_other[where address = 28 and parsed = ?parsed and store = store]
+        temporary by simp
+    have workspace: nth ?middle 4 = Just Zero
+      using binder_result_other[where address = 4 and parsed = ?parsed and store = store]
+        workspace by simp
+    have emitted: Time.evaluates_in emit_current_operation (7 ⋅ ?mode + 7 ⋅ ?coordinate + 12)
+        (Queue.mk_configuration Zero ?middle ?rest)
+        (Queue.mk_configuration (length emit_current_operation) ?middle (binder_output ?parsed))
+      using evaluates_emit_current_operation[where mode = ?mode
+        and coordinate = ?coordinate and word = ?rest and store = ?middle] fields temporary workspace True
+      by (simp add: binder_output.def descriptor_word.def descriptor_fields.def interleave.simps)
+    have value_bound: Unary.prefix_value ?parsed ≤ budget
+      using Unary.read_bounded_field_bounds[where budget = budget and word = word and value = Zero] by simp
+    have bounds: ((?mode) ≤ 1) ∧ ((?coordinate) ≤ Unary.prefix_value ?parsed)
+      by (rule binder_operation_bounds)
+    have cost: 7 ⋅ ?mode + 7 ⋅ ?coordinate + 12 ≤ 7 ⋅ budget + 19
+      using bounds value_bound by omega
+    have body: Time.evaluates_within emit_current_operation (7 ⋅ budget + 19)
+        (Queue.mk_configuration Zero ?middle ?rest)
+        (Queue.mk_configuration (length emit_current_operation) ?middle (binder_output ?parsed))
+      by (rule Control.evaluates_in_within[OF emitted cost])
+    show ?thesis
+      using Branch.evaluates_branch_zero_within[OF zero body, where positive = (Branch.record_failure 2)]
+      by simp
+  next
+    case False
+    have failed: nth ?middle 2 = Just (Suc Zero)
+      using binder_result_failure[where parsed = ?parsed and store = store] False by simp
+    have stopped: Time.evaluates_in ?guard 3
+        (Queue.mk_configuration Zero ?middle ?rest)
+        (Queue.mk_configuration (length ?guard) ?middle ?rest)
+      by (rule Branch.evaluates_recorded_failure_guard[OF failed])
+    have allowance: 3 ≤ 7 ⋅ budget + 20
+      by omega
+    show ?thesis
+      using Control.evaluates_in_within[OF stopped allowance] False
+      by (simp only: binder_output.def bool.case.simps append_nil)
+  qed
+  have actual: Time.evaluates_within produce_binder
+      (binder_time budget old_index old_mode + (7 ⋅ budget + 20))
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length produce_binder) ?middle (binder_output ?parsed))
+    by (simp only: produce_binder.def; rule Control.evaluates_within_sequence_exit[OF read guarded])
+  have cost: binder_time budget old_index old_mode + (7 ⋅ budget + 20) =
+      12 ⋅ budget + old_index + old_mode + 28
+    by (simp only: binder_time.def; omega)
+  show ?thesis
+    using actual
+    by (simp only: cost binder_production_time.def)
+qed
+
+/// Compile the complete binder producer once for all runtime field values.
+def produce_binder_machine : Machine.natural_machine where
+  produce_binder_machine = Compiled.compile produce_binder
+
+/// The fixed native producer preserves the whole encoded exterior and emits
+/// only the operation derived from a complete actual binder field.
+theorem evaluates_native_binder_production:
+    fixes store : list ℕ
+      and budget old_index old_mode : ℕ
+      and word : list bool
+      and initial : tape ℕ
+  assumes budget: nth store 0 = Just budget
+      and accumulator: nth store 1 = Just Zero
+      and live: nth store 2 = Just Zero
+      and index: nth store 20 = Just old_index
+      and mode: nth store 17 = Just old_mode
+      and temporary: nth store 28 = Just Zero
+      and workspace: nth store 4 = Just Zero
+      and stored: initial = Compiled.store store word used queue_padding register_padding
+  obtains used' queue_padding' register_padding' final where
+      final = Compiled.store
+        (binder_result (Unary.read_bounded_field budget word Zero) store)
+        (binder_output (Unary.read_bounded_field budget word Zero))
+        used' queue_padding' register_padding'
+      and NativeTime.evaluates_within produce_binder_machine
+        (Simulation.time_allowance (Space.window_size initial)
+          (binder_production_time budget old_index old_mode))
+        (Machine.start produce_binder_machine initial)
+        (Compiled.entry produce_binder (length produce_binder), final)
+      and Space.window_size final ≤ Space.window_size initial +
+        binder_production_time budget old_index old_mode
+proof -
+  have source: Time.evaluates_within produce_binder
+      (binder_production_time budget old_index old_mode)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length produce_binder)
+        (binder_result (Unary.read_bounded_field budget word Zero) store)
+        (binder_output (Unary.read_bounded_field budget word Zero)))
+    by (rule evaluates_produce_binder[OF budget accumulator live index mode temporary workspace])
+  show ?thesis
+    using Simulation.evaluates_within_simulation[OF source,
+      where used = used and queue_padding = queue_padding and register_padding = register_padding] that
+    by (simp only: Simulation.native_configuration.def Queue.configuration.simps
+      Compiled.compile.def Machine.start.def Tagged.assemble.def Machine.machine.simps
+      snd_pair produce_binder_machine.def stored; iprover)
+qed
+
+/// Compute the first protected field index from retained logical length and
+/// actual round cursor, then copy the physical array length for navigation.
+def prepare_plan_index : Queue.program where
+  prepare_plan_index = Relocation.prepend
+    (Step.embed_program (Doubling.copy_double_add 24 25 18 19 4))
+    (Step.embed_program (Copy.copy 21 19 5))
+
+/// Add twice the round index to the logical length and copy the physical
+/// size, preserving the source registers, exterior registers and queue.
+lemma evaluates_prepare_plan_index:
+    fixes store : list ℕ
+      and logical position total : ℕ
+      and word : list bool
+  assumes logical: nth store 24 = Just logical
+      and position: nth store 25 = Just position
+      and total: nth store 21 = Just total
+      and index: nth store 18 = Just Zero
+      and count: nth store 19 = Just Zero
+      and workspace: nth store 4 = Just Zero
+      and auxiliary: nth store 5 = Just Zero
+    shows Time.evaluates_in prepare_plan_index (5 ⋅ logical + 8 ⋅ position + 5 ⋅ total + 13)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length prepare_plan_index)
+        (replace (replace store 18 (logical + 2 ⋅ position)) 19 total) word)
+proof -
+  let ?affine = Doubling.copy_double_add 24 25 18 19 4
+  let ?copy = Copy.copy 21 19 5
+  let ?first = Step.embed_program ?affine
+  let ?second = Step.embed_program ?copy
+  let ?middle = replace store 18 (logical + 2 ⋅ position)
+  let ?final = replace ?middle 19 total
+  have workspace_zero: nth ?middle 4 = Just Zero
+    using workspace by (simp add: nth_replace_other)
+  have count_zero: nth ?middle 19 = Just Zero
+    using count by (simp add: nth_replace_other)
+  have cleared: replace (replace ?middle 4 Zero) 19 Zero = ?middle
+    by (simp only: replace_lookup[OF workspace_zero] replace_lookup[OF count_zero])
+  have affine: CounterTime.evaluates_in ?affine (5 ⋅ logical + 8 ⋅ position + 9)
+      (Zero, store) (length ?affine, ?middle)
+    using Doubling.evaluates_copy_double_add_in[where left = 24 and right = 25 and target = 18
+      and temporary = 19 and workspace = 4 and a = logical and b = position
+      and old_target = Zero and old_temporary = Zero and old_workspace = Zero and store = store]
+      logical position index count workspace
+    by (simp only: cleared add_right_zero; auto)
+  have first: Time.evaluates_in ?first (5 ⋅ logical + 8 ⋅ position + 9)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length ?first) ?middle word)
+    using Time.evaluates_in_embed[where source = ?affine and word = word
+      and state = (Zero, store) and successor = (length ?affine, ?middle)] affine
+    by (simp add: Step.embed_configuration.simps Step.embed_program.def)
+  have total_present: nth ?middle 21 = Just total
+    using total by (simp add: nth_replace_other)
+  have auxiliary_zero: nth ?middle 5 = Just Zero
+    using auxiliary by (simp add: nth_replace_other)
+  have auxiliary_after: nth ?final 5 = Just Zero
+    using auxiliary_zero by (simp add: nth_replace_other)
+  have source_target: (21 : ℕ) ≠ 19
+    by omega
+  have source_workspace: (21 : ℕ) ≠ 5
+    by omega
+  have target_workspace: (19 : ℕ) ≠ 5
+    by omega
+  have copied: CounterTime.evaluates_in ?copy (5 ⋅ total + 4)
+      (Zero, ?middle) (length ?copy, ?final)
+    using CopyTime.evaluates_copy_in[OF source_target source_workspace target_workspace
+      total_present count_zero auxiliary_zero]
+    by (simp only: add_right_zero replace_lookup[OF auxiliary_after])
+  have second: Time.evaluates_in ?second (5 ⋅ total + 4)
+      (Queue.mk_configuration Zero ?middle word)
+      (Queue.mk_configuration (length ?second) ?final word)
+    using Time.evaluates_in_embed[where source = ?copy and word = word
+      and state = (Zero, ?middle) and successor = (length ?copy, ?final)] copied
+    by (simp add: Step.embed_configuration.simps Step.embed_program.def)
+  have actual: Time.evaluates_in prepare_plan_index
+      ((5 ⋅ logical + 8 ⋅ position + 9) + (5 ⋅ total + 4))
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length prepare_plan_index) ?final word)
+    by (simp only: prepare_plan_index.def; rule Control.evaluates_in_sequence_exit[OF first second])
+  have cost: (5 ⋅ logical + 8 ⋅ position + 9) + (5 ⋅ total + 4) =
+      5 ⋅ logical + 8 ⋅ position + 5 ⋅ total + 13
+    by omega
+  show ?thesis
+    using actual
+    by (simp only: cost)
+qed
+
+/// The actual unary FIFO word of the valuation and protected plan.
+def scheduled_word : Array.array ℕ → list (Operations.coordinate_operation ℕ) → list bool where
+  scheduled_word valuation operations =
+    Unary.encode (Array.to_list (scheduled_array valuation operations))
+
+/// Select the expected opcode or coordinate of a verifier-owned operation.
+def expected_field : bool → Operations.coordinate_operation ℕ → ℕ where
+  expected_field second operation =
+    (if second then Operations.operation_coordinate operation else Native.operation_code operation)
+
+/// The coordinate immediately follows the opcode.
+def prepare_plan_field : bool → Queue.program where
+  prepare_plan_field second = Relocation.prepend prepare_plan_index
+    (Step.embed_program (CounterIncrement.increments 18 (if second then 1 else Zero)))
+
+/// Reaching the coordinate takes one extra instruction to increment the index.
+lemma evaluates_prepare_plan_field:
+    fixes store : list ℕ
+      and logical position total : ℕ
+      and word : list bool
+      and second : bool
+  assumes logical: nth store 24 = Just logical
+      and position: nth store 25 = Just position
+      and total: nth store 21 = Just total
+      and index: nth store 18 = Just Zero
+      and count: nth store 19 = Just Zero
+      and workspace: nth store 4 = Just Zero
+      and auxiliary: nth store 5 = Just Zero
+    shows Time.evaluates_in (prepare_plan_field second)
+      (5 ⋅ logical + 8 ⋅ position + 5 ⋅ total + 13 + (if second then 1 else Zero))
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length (prepare_plan_field second))
+        (replace (replace store 18 (logical + 2 ⋅ position + (if second then 1 else Zero))) 19 total) word)
+proof -
+  let ?base = logical + 2 ⋅ position
+  let ?offset = (if second then 1 else Zero)
+  let ?middle = replace (replace store 18 ?base) 19 total
+  let ?finish = replace (replace store 18 (?base + ?offset)) 19 total
+  let ?increment = CounterIncrement.increments 18 ?offset
+  let ?body = Step.embed_program ?increment
+  have first: Time.evaluates_in prepare_plan_index (5 ⋅ logical + 8 ⋅ position + 5 ⋅ total + 13)
+      (Queue.mk_configuration Zero store word)
+      (Queue.mk_configuration (length prepare_plan_index) ?middle word)
+    by (rule evaluates_prepare_plan_index[OF logical position total index count workspace auxiliary])
+  have bound: 18 < length store
+    using nth_member_bound[OF index] by iprover
+  have present: nth ?middle 18 = Just ?base
+    by (simp add: nth_replace_other nth_replace_same[OF bound])
+  have order: ?offset + ?base = ?base + ?offset
+    by omega
+  have separate: (19 : ℕ) ≠ 18
+    by omega
+  have finish: replace ?middle 18 (?offset + ?base) = ?finish
+    by (simp only: order replace_overwrite_across[OF separate])
+  have incremented: CounterTime.evaluates_in ?increment ?offset (Zero, ?middle)
+      (length ?increment, ?finish)
+    using CounterIncrement.evaluates_increments_in[OF present, where n = ?offset]
+    by (simp only: CounterIncrement.length_increments finish)
+  have body: Time.evaluates_in ?body ?offset
+      (Queue.mk_configuration Zero ?middle word)
+      (Queue.mk_configuration (length ?body) ?finish word)
+    using Time.evaluates_in_embed[where source = ?increment and word = word
+      and state = (Zero, ?middle) and successor = (length ?increment, ?finish)] incremented
+    by (simp add: Step.embed_configuration.simps Step.embed_program.def)
+  show ?thesis
+    by (simp only: prepare_plan_field.def; rule Control.evaluates_in_sequence_exit[OF first body])
+qed
+
+/// A selected typed operation fixes the actual array entry at either field.
+lemma get_expected_field:
+    fixes valuation : Array.array ℕ
+      and operations : list (Operations.coordinate_operation ℕ)
+      and position : ℕ
+      and selected : Operations.coordinate_operation ℕ
+      and second : bool
+  assumes operation: nth operations position = Just selected
+    shows Array.get (scheduled_array valuation operations)
+      (Array.length valuation + 2 ⋅ position + (if second then 1 else Zero)) =
+      Just (expected_field second selected)
+using get_scheduled_array_operation[OF operation, where valuation = valuation]
+by (cases second) (simp add: expected_field.def)
+
+/// Compute a protected field address, read its actual unary array cell and
+/// restore the unread transcript behind that array.
+def lookup_expected_field : ℕ → bool → Queue.program where
+  lookup_expected_field target second = Relocation.prepend (prepare_plan_field second)
+    (Relocation.prepend (Fields.lookup_fields 18 19 4 target 5) (Words.preserving_rotation 23 19 4))
+
+/// Navigation charges the actual retained dimensions, complete array encoding,
+/// old target content and preserved transcript length.
+def expected_lookup_time : Array.array ℕ → list (Operations.coordinate_operation ℕ) →
+    ℕ → ℕ → ℕ → bool → ℕ where
+  expected_lookup_time valuation operations position unread previous second =
+    5 ⋅ Array.length valuation + 8 ⋅ position +
+      5 ⋅ Array.length (scheduled_array valuation operations) +
+      14 ⋅ length (scheduled_word valuation operations) +
+      10 ⋅ unread + previous + 22 + (if second then 1 else Zero)
+
+/// Reading the protected field changes only the result register and restores
+/// every unread bit.
+lemma evaluates_lookup_expected_field:
+    fixes valuation : Array.array ℕ
+      and operations : list (Operations.coordinate_operation ℕ)
+      and selected : Operations.coordinate_operation ℕ
+      and store : list ℕ
+      and position target previous : ℕ
+      and suffix : list bool
+      and second : bool
+  assumes operation: nth operations position = Just selected
+      and separate: target ∉ [4; 5; 18; 19; 23]
+      and logical: nth store 24 = Just (Array.length valuation)
+      and position: nth store 25 = Just position
+      and total: nth store 21 = Just (Array.length (scheduled_array valuation operations))
+      and unread: nth store 23 = Just (length suffix)
+      and index: nth store 18 = Just Zero
+      and count: nth store 19 = Just Zero
+      and workspace: nth store 4 = Just Zero
+      and auxiliary: nth store 5 = Just Zero
+      and target: nth store target = Just previous
+    shows Time.evaluates_within (lookup_expected_field target second)
+      (expected_lookup_time valuation operations position (length suffix) previous second)
+      (Queue.mk_configuration Zero store
+        (scheduled_word valuation operations ++ suffix))
+      (Queue.mk_configuration (length (lookup_expected_field target second))
+        (replace store target (expected_field second selected))
+        (scheduled_word valuation operations ++ suffix))
+proof -
+  let ?array = scheduled_array valuation operations
+  let ?bits = scheduled_word valuation operations
+  let ?address = Array.length valuation + 2 ⋅ position + (if second then 1 else Zero)
+  let ?value = expected_field second selected
+  let ?prepared = replace (replace store 18 ?address) 19 (Array.length ?array)
+  let ?result = replace store target ?value
+  let ?read = Fields.lookup_fields 18 19 4 target 5
+  let ?rotate = Words.preserving_rotation 23 19 4
+  let ?prefix_cost = 5 ⋅ Array.length valuation + 8 ⋅ position +
+    5 ⋅ Array.length ?array + 13 + (if second then 1 else Zero)
+  let ?read_cost = 14 ⋅ length ?bits + previous + 4
+  let ?return_cost = 10 ⋅ length suffix + 5
+  have target_workspace: target ≠ 4
+      and target_auxiliary: target ≠ 5
+      and target_index: target ≠ 18
+      and target_count: target ≠ 19
+      and target_unread: target ≠ 23
+    using separate by auto
+  have index_target: 18 ≠ target
+    using target_index by iprover
+  have count_target: 19 ≠ target
+    using target_count by iprover
+  have index_count: (18 : ℕ) ≠ 19
+    by omega
+  have count_index: (19 : ℕ) ≠ 18
+    by omega
+  have field: Array.get ?array ?address = Just ?value
+    by (rule get_expected_field[OF operation])
+  obtain before after where array: Array.to_list ?array = before ++ ?value # after
+      and before: length before = ?address
+    using Array.get_decomposition[OF field] by iprover
+  have total_length: Array.length ?array = length (before ++ ?value # after)
+    by (simp only: Array.length_to_list array)
+  have prepare: Time.evaluates_in (prepare_plan_field second) ?prefix_cost
+      (Queue.mk_configuration Zero store (?bits ++ suffix))
+      (Queue.mk_configuration (length (prepare_plan_field second)) ?prepared (?bits ++ suffix))
+    by (rule evaluates_prepare_plan_field[OF logical position total index count workspace auxiliary])
+  have index_bound: 18 < length store
+    using nth_member_bound[OF index] by iprover
+  have count_bound: 19 < length store
+    using nth_member_bound[OF count] by iprover
+  have ready_index: nth ?prepared 18 = Just (length before)
+    using before
+    by (simp only: nth_replace_other[OF count_index] nth_replace_same[OF index_bound])
+  have ready_count: nth ?prepared 19 = Just (length (before ++ ?value # after))
+    by (simp only: nth_replace_same length_replace count_bound total_length)
+  have ready_workspace: nth ?prepared 4 = Just Zero
+    using workspace by (simp add: nth_replace_other)
+  have ready_auxiliary: nth ?prepared 5 = Just Zero
+    using auxiliary by (simp add: nth_replace_other)
+  have ready_target: nth ?prepared target = Just previous
+    using target index_target count_target by (simp only: nth_replace_other)
+  have addresses: distinct [18; 19; 4; target; 5]
+    using target_workspace target_auxiliary target_index target_count
+    by (auto simp: distinct.simps)
+  have cleared: replace (replace ?prepared 18 Zero) 19 Zero = store
+    by (simp only: replace_overwrite_across[OF count_index] replace_replace
+      replace_lookup[OF index] replace_lookup[OF count])
+  have read: Time.evaluates_in ?read
+      (9 ⋅ length before + Fields.rotation_count before + Fields.rotation_count after +
+        9 ⋅ ?value + previous + 16)
+      (Queue.mk_configuration Zero ?prepared (?bits ++ suffix))
+      (Queue.mk_configuration (length ?read) ?result (suffix ++ ?bits))
+    using Fields.evaluates_lookup_fields[OF addresses ready_index ready_count
+      ready_workspace ready_target ready_auxiliary, where suffix = suffix]
+    by (simp only: scheduled_word.def array cleared)
+  have read_bound: 9 ⋅ length before + Fields.rotation_count before + Fields.rotation_count after +
+      9 ⋅ ?value + previous + 16 ≤ ?read_cost
+    using Fields.lookup_fields_count_bound[where prefix = before and remaining = after
+      and value = ?value and previous = previous]
+    by (simp only: scheduled_word.def array)
+  have read_within: Time.evaluates_within ?read ?read_cost
+      (Queue.mk_configuration Zero ?prepared (?bits ++ suffix))
+      (Queue.mk_configuration (length ?read) ?result (suffix ++ ?bits))
+    by (rule Control.evaluates_in_within[OF read read_bound])
+  have saved: nth ?result 23 = Just (length suffix)
+    using unread target_unread by (simp only: nth_replace_other)
+  have result_count: nth ?result 19 = Just Zero
+    using count target_count by (simp only: nth_replace_other)
+  have result_workspace: nth ?result 4 = Just Zero
+    using workspace target_workspace by (simp only: nth_replace_other)
+  have rotation_addresses: distinct ([23; 19; 4] : list ℕ)
+    by (simp add: distinct.simps)
+  have rotated: Time.evaluates_in ?rotate ?return_cost
+      (Queue.mk_configuration Zero ?result (suffix ++ ?bits))
+      (Queue.mk_configuration (length ?rotate) ?result (?bits ++ suffix))
+    using Words.evaluates_preserving_rotation[OF rotation_addresses saved result_count result_workspace,
+      where suffix = ?bits]
+    by (simp only: add_right_zero replace_lookup[OF result_count]
+      replace_lookup[OF result_workspace])
+  have return_within: Time.evaluates_within ?rotate ?return_cost
+      (Queue.mk_configuration Zero ?result (suffix ++ ?bits))
+      (Queue.mk_configuration (length ?rotate) ?result (?bits ++ suffix))
+    by (rule Control.evaluates_in_within[OF rotated]; simp)
+  have body: Time.evaluates_within (Relocation.prepend ?read ?rotate) (?read_cost + ?return_cost)
+      (Queue.mk_configuration Zero ?prepared (?bits ++ suffix))
+      (Queue.mk_configuration (length (Relocation.prepend ?read ?rotate)) ?result (?bits ++ suffix))
+    by (rule Control.evaluates_within_sequence_exit[OF read_within return_within])
+  have first: Time.evaluates_within (prepare_plan_field second) ?prefix_cost
+      (Queue.mk_configuration Zero store (?bits ++ suffix))
+      (Queue.mk_configuration (length (prepare_plan_field second)) ?prepared (?bits ++ suffix))
+    by (rule Control.evaluates_in_within[OF prepare]; simp)
+  have actual: Time.evaluates_within (lookup_expected_field target second)
+      (?prefix_cost + (?read_cost + ?return_cost))
+      (Queue.mk_configuration Zero store (?bits ++ suffix))
+      (Queue.mk_configuration (length (lookup_expected_field target second)) ?result (?bits ++ suffix))
+    by (simp only: lookup_expected_field.def; rule Control.evaluates_within_sequence_exit[OF first body])
+  have cost: ?prefix_cost + (?read_cost + ?return_cost) =
+      expected_lookup_time valuation operations position (length suffix) previous second
+    by (simp only: expected_lookup_time.def; omega)
+  show ?thesis
+    using actual
+    by (simp only: cost)
+qed
+
+/// Compile the selected expected-field phase once. Runtime dimensions and
+/// every plan value remain data in the protected array.
+def lookup_expected_field_machine : ℕ → bool → Machine.natural_machine where
+  lookup_expected_field_machine target second = Compiled.compile (lookup_expected_field target second)
+
+/// Actual native execution installs the prescribed field, restores the complete
+/// FIFO boundary and charges both the input window and source navigation time.
+theorem evaluates_native_expected_lookup:
+    fixes valuation : Array.array ℕ
+      and operations : list (Operations.coordinate_operation ℕ)
+      and selected : Operations.coordinate_operation ℕ
+      and store : list ℕ
+      and position target previous : ℕ
+      and suffix : list bool
+      and second : bool
+      and initial : tape ℕ
+  assumes operation: nth operations position = Just selected
+      and separate: target ∉ [4; 5; 18; 19; 23]
+      and logical: nth store 24 = Just (Array.length valuation)
+      and position: nth store 25 = Just position
+      and total: nth store 21 = Just (Array.length (scheduled_array valuation operations))
+      and unread: nth store 23 = Just (length suffix)
+      and index: nth store 18 = Just Zero
+      and count: nth store 19 = Just Zero
+      and workspace: nth store 4 = Just Zero
+      and auxiliary: nth store 5 = Just Zero
+      and target: nth store target = Just previous
+      and stored: initial = Compiled.store store (scheduled_word valuation operations ++ suffix)
+        used queue_padding register_padding
+  obtains used' queue_padding' register_padding' final where
+      final = Compiled.store (replace store target (expected_field second selected))
+        (scheduled_word valuation operations ++ suffix) used' queue_padding' register_padding'
+      and NativeTime.evaluates_within (lookup_expected_field_machine target second)
+        (Simulation.time_allowance (Space.window_size initial)
+          (expected_lookup_time valuation operations position (length suffix) previous second))
+        (Machine.start (lookup_expected_field_machine target second) initial)
+        (Compiled.entry (lookup_expected_field target second)
+          (length (lookup_expected_field target second)), final)
+      and Space.window_size final ≤ Space.window_size initial +
+        expected_lookup_time valuation operations position (length suffix) previous second
+proof -
+  have source: Time.evaluates_within (lookup_expected_field target second)
+      (expected_lookup_time valuation operations position (length suffix) previous second)
+      (Queue.mk_configuration Zero store (scheduled_word valuation operations ++ suffix))
+      (Queue.mk_configuration (length (lookup_expected_field target second))
+        (replace store target (expected_field second selected))
+        (scheduled_word valuation operations ++ suffix))
+    by (rule evaluates_lookup_expected_field[OF operation separate logical position total unread
+      index count workspace auxiliary target])
+  show ?thesis
+    using Simulation.evaluates_within_simulation[OF source,
+      where used = used and queue_padding = queue_padding and register_padding = register_padding] that
+    by (simp only: Simulation.native_configuration.def Queue.configuration.simps
+      Compiled.compile.def Machine.start.def Tagged.assemble.def Machine.machine.simps
+      snd_pair lookup_expected_field_machine.def stored; iprover)
+qed
+
+section Transcript restoration
+
+/// Move the saved number of remaining transcript bits past the retained array.
+/// Both the saved length and the idle active counter are preserved.
+def rotate_remaining : Queue.program where
+  rotate_remaining = Words.preserving_rotation 23 19 4
+
+/// Actual copying and counted FIFO rotation restore the complete schedule
+/// boundary through the generic source-preserving rotation interface.
+theorem evaluates_rotate_remaining:
+    fixes core tail : list ℕ
+      and bits suffix : list bool
+      and position count : ℕ
+  assumes size: length core = 18
+      and workspace: nth core 4 = Just Zero
+    shows Time.evaluates_in rotate_remaining (10 ⋅ length bits + 5)
+      (Queue.mk_configuration Zero (registers core position count (length bits) ++ tail) (bits ++ suffix))
+      (Queue.mk_configuration (length rotate_remaining)
+        (registers core position count (length bits) ++ tail) (suffix ++ bits))
+proof -
+  let ?remaining = length bits
+  let ?initial = registers core position count ?remaining ++ tail
+  have prefix_size: length (Valuation.idle_registers core position count) = 23
+    by (simp only: Valuation.idle_registers.def; rule Valuation.length_registers[OF size])
+  have saved: nth ?initial 23 = Just ?remaining
+    using nth_append_length[where xs = (Valuation.idle_registers core position count) and y = ?remaining and ys = tail]
+    by (simp only: registers.def prefix_size append_assoc append.simps)
+  have target: nth ?initial 19 = Just Zero
+    by (simp add: registers.def Valuation.idle_registers.def append_assoc Valuation.metadata_slots[OF size])
+  have scratch: nth ?initial 4 = Just Zero
+    using workspace by (simp add: registers.def Valuation.idle_registers.def Valuation.nth_core size append_assoc)
+  have addresses: distinct ([23; 19; 4] : list ℕ)
+    by (simp add: distinct.simps)
+  have actual: Time.evaluates_in (Words.preserving_rotation 23 19 4) (10 ⋅ length bits + Zero + Zero + 5)
+      (Queue.mk_configuration Zero ?initial (bits ++ suffix))
+      (Queue.mk_configuration (length (Words.preserving_rotation 23 19 4))
+        (replace (replace ?initial 19 Zero) 4 Zero) (suffix ++ bits))
+    by (rule Words.evaluates_preserving_rotation[OF addresses saved target scratch])
+  show ?thesis
+    using actual
+    by (simp only: rotate_remaining.def add_right_zero
+      replace_lookup[OF target] replace_lookup[OF scratch])
+qed
+
+/// Finish a live round by updating the valuation and restoring the unread
+/// transcript behind it. A recorded failure leaves the array and transcript
+/// untouched and preserves the failure flag.
+def guarded_update : Queue.program where
+  guarded_update = Branch.branch 2 (Branch.record_failure 2) (Relocation.prepend Valuation.update rotate_remaining)
+
+/// Both branches restore the queue for the next round. Only acceptance
+/// requires the lookup and workspace hypotheses.
+theorem evaluates_guarded_update:
+    fixes core tail : list ℕ
+      and bits : list bool
+      and values : Array.array ℕ
+      and position old challenge : ℕ
+      and accepted : bool
+  assumes size: length core = 18
+      and workspace: accepted = True ⇒ nth core 4 = Just Zero
+      and auxiliary: accepted = True ⇒ nth core 5 = Just Zero
+      and challenge: accepted = True ⇒ nth core 14 = Just challenge
+      and entry: accepted = True ⇒ Array.get values position = Just old
+      and failure: nth core 2 = Just (if accepted then Zero else 1)
+    shows Time.evaluates_within guarded_update
+      (24 ⋅ length (Unary.encode (Array.to_list values)) + 7 ⋅ challenge + 10 ⋅ length bits + 19)
+      (Queue.mk_configuration Zero
+        (registers core position (Array.length values) (length bits) ++ tail)
+        (Unary.encode (Array.to_list values) ++ bits))
+      (Queue.mk_configuration (length guarded_update)
+        (registers core position (Array.length values) (length bits) ++ tail)
+        ((if accepted then Unary.encode (Array.to_list (Array.set values position challenge))
+          else Unary.encode (Array.to_list values)) ++ bits))
+proof (cases accepted)
+  case True
+  let ?array = Unary.encode (Array.to_list values)
+  let ?updated = Unary.encode (Array.to_list (Array.set values position challenge))
+  let ?store = registers core position (Array.length values) (length bits) ++ tail
+  let ?body = Relocation.prepend Valuation.update rotate_remaining
+  have ready_workspace: nth core 4 = Just Zero
+      and ready_auxiliary: nth core 5 = Just Zero
+      and ready_challenge: nth core 14 = Just challenge
+      and selected: Array.get values position = Just old
+    by (iprover only: workspace auxiliary challenge entry True)
+  have flag: nth ?store 2 = Just Zero
+    using failure by (simp add: registers.def Valuation.idle_registers.def Valuation.nth_core size append_assoc True)
+  obtain prefix remaining where entries: Array.to_list values = prefix ++ old # remaining
+      and position: length prefix = position
+    using Array.get_decomposition[OF selected]
+    by iprover
+  have updated: Array.to_list (Array.set values position challenge) = prefix ++ challenge # remaining
+    by (simp only: Array.to_list_set entries position[symmetric] replace_append_length)
+  have update: Time.evaluates_within Valuation.update
+      (24 ⋅ length ?array + 7 ⋅ challenge + 13)
+      (Queue.mk_configuration Zero ?store (?array ++ bits))
+      (Queue.mk_configuration (length Valuation.update) ?store (bits ++ ?updated))
+    using Valuation.evaluates_update[OF size ready_workspace ready_auxiliary ready_challenge,
+      where prefix = prefix and remaining = remaining and old = old
+        and tail = (length bits # tail) and bits = bits]
+    by (simp only: registers.def append_assoc append.simps entries[symmetric]
+      position Array.length_to_list updated)
+  have rotation: Time.evaluates_in rotate_remaining (10 ⋅ length bits + 5)
+      (Queue.mk_configuration Zero ?store (bits ++ ?updated))
+      (Queue.mk_configuration (length rotate_remaining) ?store (?updated ++ bits))
+    by (rule evaluates_rotate_remaining[OF size ready_workspace])
+  have bounded_rotation: Time.evaluates_within rotate_remaining (10 ⋅ length bits + 5)
+      (Queue.mk_configuration Zero ?store (bits ++ ?updated))
+      (Queue.mk_configuration (length rotate_remaining) ?store (?updated ++ bits))
+    by (rule Control.evaluates_in_within[OF rotation]; simp)
+  have body: Time.evaluates_within ?body
+      ((24 ⋅ length ?array + 7 ⋅ challenge + 13) + (10 ⋅ length bits + 5))
+      (Queue.mk_configuration Zero ?store (?array ++ bits))
+      (Queue.mk_configuration (length ?body) ?store (?updated ++ bits))
+    by (rule Control.evaluates_within_sequence_exit[OF update bounded_rotation])
+  have cost: ((24 ⋅ length ?array + 7 ⋅ challenge + 13) + (10 ⋅ length bits + 5)) + 1 =
+      24 ⋅ length ?array + 7 ⋅ challenge + 10 ⋅ length bits + 19
+    by omega
+  show ?thesis
+    using Branch.evaluates_branch_zero_within[OF flag body, where positive = (Branch.record_failure 2)]
+    by (simp only: guarded_update.def True bool.case.simps cost)
+next
+  case False
+  let ?array = Unary.encode (Array.to_list values)
+  let ?store = registers core position (Array.length values) (length bits) ++ tail
+  let ?body = Relocation.prepend Valuation.update rotate_remaining
+  have flag: nth ?store 2 = Just (Suc Zero)
+    using failure by (simp add: registers.def Valuation.idle_registers.def Valuation.nth_core size append_assoc False)
+  have actual: Time.evaluates_in guarded_update 3
+      (Queue.mk_configuration Zero ?store (?array ++ bits))
+      (Queue.mk_configuration (length guarded_update) ?store (?array ++ bits))
+    using Branch.evaluates_recorded_failure_guard[OF flag, where zero = ?body and bits = (?array ++ bits)]
+    by (simp only: guarded_update.def)
+  have bound: 3 ≤ 24 ⋅ length ?array + 7 ⋅ challenge + 10 ⋅ length bits + 19
+    by omega
+  show ?thesis
+    using Control.evaluates_in_within[OF actual bound]
+    by (simp only: False bool.case.simps)
+qed
+
+section A framed round step
+
+/// One scheduled round retains the unread transcript behind its valuation.
+def round_step : Queue.program where
+  round_step = Relocation.prepend Valuation.lookup
+    (Relocation.prepend Native.round_controller (Relocation.prepend rotate_remaining guarded_update))
+
+/// Charge both actual transcript rotations in addition to the closed round.
+def step_time : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ where
+  step_time count width p array_size challenge remaining =
+    Valuation.round_time count width p array_size challenge + 20 ⋅ remaining + 10
+
+/// The concrete round leaves the updated or unchanged valuation before the
+/// untouched future transcript. The saved index, size and remaining-length
+/// fields, and every exterior register, survive both acceptance outcomes.
+theorem evaluates_step:
+    fixes coefficients tail : list ℕ
+      and padding remainder : list bool
+      and values : Array.array ℕ
+      and position width p mode old claim challenge endpoint : ℕ
+      and evaluate : ℕ → ℕ
+  assumes entry: Array.get values position = Just old
+      and evaluation: evaluate = horner (Residue.add p) Zero (Residue.multiply p) coefficients
+      and framed: width = length (Unary.encode (reverse coefficients)) + length padding
+      and endpoint: endpoint = Native.endpoint_value p mode (evaluate Zero) (evaluate 1) old
+      and modulus: 1 < p
+      and coefficients: ∀coefficient ← coefficients. coefficient < p
+      and challenge: challenge < p
+      and valid: mode < 3
+      and claim: claim ≤ p
+      and coordinate: mode = 2 ⇒ old < p
+    shows Time.evaluates_within round_step
+      (step_time (length coefficients) width p
+          (length (Unary.encode (Array.to_list values))) challenge (length remainder))
+      (Queue.mk_configuration Zero
+        (registers (Native.initial_round_registers (length coefficients) width p challenge Zero claim mode)
+          position (Array.length values) (length remainder) ++ tail)
+        (Unary.encode (Array.to_list values) ++ Unary.encode (reverse coefficients) ++ padding ++ remainder))
+      (Queue.mk_configuration (length round_step)
+        (registers (Native.confirmed_registers Zero p endpoint (evaluate challenge) challenge old claim)
+          position (Array.length values) (length remainder) ++ tail)
+        ((if endpoint == claim then Unary.encode (Array.to_list (Array.set values position challenge))
+          else Unary.encode (Array.to_list values)) ++ remainder))
+proof -
+  let ?array = Unary.encode (Array.to_list values)
+  let ?wire = Unary.encode (reverse coefficients) ++ padding
+  let ?remaining = length remainder
+  let ?initial = Native.initial_round_registers (length coefficients) width p challenge Zero claim mode
+  let ?loaded = Native.initial_round_registers (length coefficients) width p challenge old claim mode
+  let ?checked = Native.confirmed_registers Zero p endpoint (evaluate challenge) challenge old claim
+  let ?start = registers ?initial position (Array.length values) ?remaining ++ tail
+  let ?middle = registers ?loaded position (Array.length values) ?remaining ++ tail
+  let ?finish = registers ?checked position (Array.length values) ?remaining ++ tail
+  let ?word = (if endpoint == claim then Unary.encode (Array.to_list (Array.set values position challenge)) else ?array) ++ remainder
+  let ?metadata = registers [] position (Array.length values) ?remaining ++ tail
+  let ?finish_round = Relocation.prepend rotate_remaining guarded_update
+  let ?tail = Relocation.prepend Native.round_controller ?finish_round
+  obtain prefix rest_values where entries: Array.to_list values = prefix ++ old # rest_values
+      and position: length prefix = position
+    using Array.get_decomposition[OF entry]
+    by iprover
+  have initial_size: length ?initial = 18
+    by (rule Native.length_initial_round_registers)
+  have initial_workspace: nth ?initial 4 = Just Zero
+      and initial_auxiliary: nth ?initial 5 = Just Zero
+    by (simp add: Native.initial_round_workspaces)
+  have first: Time.evaluates_within Valuation.lookup (24 ⋅ length ?array + 12)
+      (Queue.mk_configuration Zero ?start (?array ++ ?wire ++ remainder))
+      (Queue.mk_configuration (length Valuation.lookup) ?middle ((?wire ++ remainder) ++ ?array))
+    using Valuation.evaluates_lookup[OF initial_size initial_workspace initial_auxiliary Native.initial_round_coordinate_value,
+      where prefix = prefix and remaining = rest_values
+        and value = old and tail = (?remaining # tail)
+        and bits = (?wire ++ remainder)]
+    by (simp only: registers.def Native.initial_round_coordinate entries[symmetric]
+      position Array.length_to_list append_assoc append.simps; simp)
+  have middle_frame: ?middle = ?loaded ++ ?metadata
+    using registers_core[where core = ?loaded and position = position
+      and count = (Array.length values) and remaining = ?remaining]
+    by (simp only: append_assoc)
+  have final_frame: ?finish = ?checked ++ ?metadata
+    using registers_core[where core = ?checked and position = position
+      and count = (Array.length values) and remaining = ?remaining]
+    by (simp only: append_assoc)
+  have round: Time.evaluates_within Native.round_controller (Native.round_time (length coefficients) width p)
+      (Queue.mk_configuration Zero ?middle ((?wire ++ remainder) ++ ?array))
+      (Queue.mk_configuration (length Native.round_controller) ?finish (remainder ++ ?array))
+    using Native.evaluates_polynomial_round[OF evaluation framed modulus coefficients challenge valid claim coordinate,
+      where tail = ?metadata and suffix = (remainder ++ ?array)]
+    by (simp only: endpoint[symmetric] middle_frame final_frame append_assoc)
+  have checked_size: length ?checked = 18
+    by simp
+  have checked_workspace: nth ?checked 4 = Just Zero
+      and checked_auxiliary: nth ?checked 5 = Just Zero
+    by (simp add: Native.confirmed_round_workspaces)
+  have checked_challenge: nth ?checked 14 = Just challenge
+    by (rule Native.confirmed_round_challenge)
+  have checked_failure: nth ?checked 2 = Just (if endpoint == claim then Zero else 1)
+    by (rule Native.confirmed_round_failure)
+  have rotation: Time.evaluates_in rotate_remaining (10 ⋅ ?remaining + 5)
+      (Queue.mk_configuration Zero ?finish (remainder ++ ?array))
+      (Queue.mk_configuration (length rotate_remaining) ?finish (?array ++ remainder))
+    by (rule evaluates_rotate_remaining[OF checked_size checked_workspace])
+  have bounded_rotation: Time.evaluates_within rotate_remaining (10 ⋅ ?remaining + 5)
+      (Queue.mk_configuration Zero ?finish (remainder ++ ?array))
+      (Queue.mk_configuration (length rotate_remaining) ?finish (?array ++ remainder))
+    by (rule Control.evaluates_in_within[OF rotation]; simp)
+  have live_workspace: (endpoint == claim) = True ⇒ nth ?checked 4 = Just Zero
+      and live_auxiliary: (endpoint == claim) = True ⇒ nth ?checked 5 = Just Zero
+      and live_challenge: (endpoint == claim) = True ⇒ nth ?checked 14 = Just challenge
+      and live_entry: (endpoint == claim) = True ⇒ Array.get values position = Just old
+    by (iprover only: checked_workspace checked_auxiliary checked_challenge entry)
+  have update: Time.evaluates_within guarded_update
+      (24 ⋅ length ?array + 7 ⋅ challenge + 10 ⋅ ?remaining + 19)
+      (Queue.mk_configuration Zero ?finish (?array ++ remainder))
+      (Queue.mk_configuration (length guarded_update) ?finish ?word)
+    by (rule evaluates_guarded_update[OF checked_size live_workspace live_auxiliary
+      live_challenge live_entry checked_failure])
+  have finished: Time.evaluates_within ?finish_round
+      ((10 ⋅ ?remaining + 5) + (24 ⋅ length ?array + 7 ⋅ challenge + 10 ⋅ ?remaining + 19))
+      (Queue.mk_configuration Zero ?finish (remainder ++ ?array))
+      (Queue.mk_configuration (length ?finish_round) ?finish ?word)
+    by (rule Control.evaluates_within_sequence_exit[OF bounded_rotation update])
+  have tail: Time.evaluates_within ?tail
+      (Native.round_time (length coefficients) width p +
+        ((10 ⋅ ?remaining + 5) + (24 ⋅ length ?array + 7 ⋅ challenge + 10 ⋅ ?remaining + 19)))
+      (Queue.mk_configuration Zero ?middle ((?wire ++ remainder) ++ ?array))
+      (Queue.mk_configuration (length ?tail) ?finish ?word)
+    by (rule Control.evaluates_within_sequence_exit[OF round finished])
+  have cost: (24 ⋅ length ?array + 12) +
+      (Native.round_time (length coefficients) width p +
+        ((10 ⋅ ?remaining + 5) + (24 ⋅ length ?array + 7 ⋅ challenge + 10 ⋅ ?remaining + 19))) =
+      Valuation.round_time (length coefficients) width p (length ?array) challenge + 20 ⋅ ?remaining + 10
+    by (simp only: Valuation.round_time.def; omega)
+  show ?thesis
+    using Control.evaluates_within_sequence_exit[OF first tail]
+    by (simp only: round_step.def step_time.def cost append_assoc)
+qed
+
+/// Compile the suffix-restoring round step once, with every runtime value
+/// retained as tape data rather than an instruction-table parameter.
+def step_machine : Machine.natural_machine where
+  step_machine = Compiled.compile round_step
+
+/// The actual fixed native step preserves all future transcript bits after
+/// the updated or unchanged valuation, with the charged compiler allowances.
+theorem evaluates_native_step:
+    fixes coefficients tail : list ℕ
+      and padding remainder : list bool
+      and values : Array.array ℕ
+      and position width p mode old claim challenge endpoint : ℕ
+      and evaluate : ℕ → ℕ
+      and initial : tape ℕ
+  assumes entry: Array.get values position = Just old
+      and evaluation: evaluate = horner (Residue.add p) Zero (Residue.multiply p) coefficients
+      and framed: width = length (Unary.encode (reverse coefficients)) + length padding
+      and endpoint: endpoint = Native.endpoint_value p mode (evaluate Zero) (evaluate 1) old
+      and modulus: 1 < p
+      and coefficients: ∀coefficient ← coefficients. coefficient < p
+      and challenge: challenge < p
+      and valid: mode < 3
+      and claim: claim ≤ p
+      and coordinate: mode = 2 ⇒ old < p
+      and stored: initial = Compiled.store
+        (registers (Native.initial_round_registers (length coefficients) width p challenge Zero claim mode)
+          position (Array.length values) (length remainder) ++ tail)
+        (Unary.encode (Array.to_list values) ++ Unary.encode (reverse coefficients) ++ padding ++ remainder)
+        used queue_padding register_padding
+  obtains used' queue_padding' register_padding' final where
+      final = Compiled.store
+        (registers (Native.confirmed_registers Zero p endpoint (evaluate challenge) challenge old claim)
+          position (Array.length values) (length remainder) ++ tail)
+        ((if endpoint == claim
+          then Unary.encode (Array.to_list (Array.set values position challenge))
+          else Unary.encode (Array.to_list values)) ++ remainder)
+        used' queue_padding' register_padding'
+      and NativeTime.evaluates_within step_machine
+        (Simulation.time_allowance (Space.window_size initial)
+          (step_time (length coefficients) width p
+          (length (Unary.encode (Array.to_list values))) challenge (length remainder)))
+        (Machine.start step_machine initial)
+        (Compiled.entry round_step (length round_step), final)
+      and Space.window_size final ≤ Space.window_size initial +
+        step_time (length coefficients) width p
+          (length (Unary.encode (Array.to_list values))) challenge (length remainder)
+proof -
+  have source: Time.evaluates_within round_step
+      (step_time (length coefficients) width p
+          (length (Unary.encode (Array.to_list values))) challenge (length remainder))
+      (Queue.mk_configuration Zero
+        (registers (Native.initial_round_registers (length coefficients) width p challenge Zero claim mode)
+          position (Array.length values) (length remainder) ++ tail)
+        (Unary.encode (Array.to_list values) ++ Unary.encode (reverse coefficients) ++ padding ++ remainder))
+      (Queue.mk_configuration (length round_step)
+        (registers (Native.confirmed_registers Zero p endpoint (evaluate challenge) challenge old claim)
+          position (Array.length values) (length remainder) ++ tail)
+        ((if endpoint == claim
+          then Unary.encode (Array.to_list (Array.set values position challenge))
+          else Unary.encode (Array.to_list values)) ++ remainder))
+    by (rule evaluates_step[OF entry evaluation framed endpoint modulus coefficients challenge valid claim coordinate])
+  show ?thesis
+    using Simulation.evaluates_within_simulation[OF source, where used = used
+        and queue_padding = queue_padding and register_padding = register_padding] that
+    by (simp only: Simulation.native_configuration.def Queue.configuration.simps Compiled.compile.def Machine.start.def
+      Tagged.assemble.def Machine.machine.simps snd_pair step_machine.def stored; iprover)
+qed

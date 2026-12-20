@@ -1,0 +1,547 @@
+/// Lifting rules of OCaml's program logic: from the machine's steps to the
+/// judgement $\mathcal{WP}\ t\ \{Q\}$ of [`OCamlProgramLogic`].
+///
+/// The generic [lifting rules][`theory@Logic.Separation.Lifting`] speak of
+/// every step a thread may take. For the OCaml machine they are stated
+/// through two descriptions of a thread's steps:
+///
+/// - a thread steps *purely* to `t'` ([`pure_step`]) when it has not
+///   finished and, in every state, its steps are exactly the step to `t'`
+///   that keeps the state and starts no thread. A head step of a
+///   configuration under its own frames is such a step of the thread with
+///   any frames below them, once it is the thread's only step
+///   ([`head_pure_step`]), and an expression with an
+///   [immediate step][`immediate_step`] steps purely under any frames
+///   ([`immediate_pure_step`]);
+/// - a thread performs an *access* `a` of the memory and continues as
+///   `next r` with its response `r` ([`accessing`]) when its steps, in
+///   every state whose memory meets a condition, are exactly the memory's
+///   steps by `a`: the condition lets the access depend on what the thread
+///   reads first, such as the header naming an instance variable's cell;
+/// - a thread *inspects* the state ([`inspecting`]) when, in every state
+///   whose memory meets a condition, its steps are exactly those to the
+///   threads a relation gives, changing the state only outside the memory
+///   and starting no thread: a method call reading an object's header, the
+///   creation of an object taking the next identity, or a step whose
+///   successor is determined only up to the renaming of its bound atoms. A
+///   pure step is the inspection with no condition whose only successor is
+///   its target ([`pure_step_inspecting`]).
+///
+/// The rules are entailments. A finished thread is verified by its
+/// postcondition at its outcome ([`OCamlProgramLogic.wp_thread_result`],
+/// [`OCamlProgramLogic.wp_thread_return`]). A pure step costs one later
+/// ([`OCamlProgramLogic.wp_thread_pure_step`]):
+/// $$\triangleright\mathcal{WP}\ t'\ \{Q\} \vdash \mathcal{WP}\ t\ \{Q\},$$
+/// in particular the immediate step of an expression
+/// ([`OCamlProgramLogic.wp_thread_immediate`]) and the unwinding of a frame
+/// by a raised exception ([`OCamlProgramLogic.wp_thread_unwind`]).
+/// An access verified by an [access triple][`MemoryOwnership.access_triple`] of
+/// [`theory@Language.Memory.Ownership`] is a step of the judgement
+/// ([`OCamlProgramLogic.wp_thread_access`]): if $\{P\}\ a\ \{R\}$ and each
+/// response's postcondition beside $W$ verifies the continuation, then
+/// $$P \star \triangleright W \vdash \mathcal{WP}\ t\ \{Q\},$$
+/// given that $P$ ensures the access's condition; a triple answering only
+/// one response needs the continuation only there
+/// ([`OCamlProgramLogic.wp_thread_answered_access`]). The memory's update in
+/// the triple becomes the judgement's update, since the state interpretation
+/// holds the authority over the memory
+/// ([`OCamlProgramLogic.interp_update`]). An inspecting step costs
+/// one later beside an ownership `P` that ensures its condition
+/// ([`OCamlProgramLogic.wp_thread_inspecting_step`]): if $P \star W$ verifies
+/// every successor, then
+/// $$P \star \triangleright W \vdash \mathcal{WP}\ t\ \{Q\}.$$
+/// An inspection with no condition needs no ownership
+/// ([`OCamlProgramLogic.wp_thread_inspecting`]).
+///
+/// There is no general bind rule for frames: a performed effect that
+/// reaches the end of a thread's own frames raises `Effect.Unhandled` there,
+/// whereas frames below may handle it. The step rules therefore hold under
+/// any frames, as [`head_pure_step`] states.
+theory Language.OCaml.ProgramLogic.Lifting where
+
+open import Algebra.Separation.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Memory.Basic
+open import Language.Memory.Ownership
+open import Language.Memory.Sequential
+open import Language.OCaml.ProgramLogic.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Language
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Step.Machine
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.Terms
+import Logic.Binding.Term as Named
+open import Logic.Separation.Basic
+open import Logic.Separation.Discrete
+open import Logic.Separation.Formula
+open import Logic.Separation.Iteration
+open import Logic.Separation.Language.Basic
+open import Logic.Separation.Later
+open import Logic.Separation.Lifting
+open import Logic.Separation.Partial
+open import Logic.Separation.Updates
+open import Sets.Set.Basic
+
+context includes MachineNotation CoreStepNotation StepNotation where
+
+  /// The thread `t` steps purely to `t'` under the policy `p` and the memory
+  /// model `M`: it has not finished, and in every state its steps are
+  /// exactly the step to `t'` that keeps the state and starts no thread.
+  def pure_step : eq α ⇒ policy α → machine_memory σ ν α → thread α ν → thread α ν → prop where
+    pure_step p M t t' =
+      (∀o. ¬thread_result t o) ∧
+        ∀s t'' s' forks. (t, s) ⟶[step p M] (t'', s') ⊳ forks ⇔ t'' = t' ∧ s' = s ∧ forks = []
+
+  /// The thread `t` performs the access `a` of the sequentially consistent
+  /// memory under the policy `p` in the memories where `holds` does, and
+  /// continues as `next r` with its response `r`: it has not finished, and in
+  /// every state whose memory satisfies `holds` its steps are exactly the
+  /// memory's steps by `a`, which change only the state's memory and start no
+  /// thread. The condition lets the access depend on what the thread reads
+  /// first, such as the header naming the cell of an instance variable.
+  def accessing : eq α ⇒ policy α → sequential_thread α → (sequential_memory (block_header α) (value α) → prop) →
+      access (block_header α) (value α) → (response (value α) → sequential_thread α) → prop where
+    accessing p t holds a next =
+      (∀o. ¬thread_result t o) ∧
+        ∀s. holds (state_memory s) ⇒ ∀t' s' forks. (t, s) ⟶[step p sequential_model] (t', s') ⊳ forks ⇔
+          ∃m' r. sequential_step (state_memory s) a m' r ∧ t' = next r ∧
+            s' = with_state_memory m' s ∧ forks = []
+
+  /// The thread `t` inspects the state under the policy `p` in the memories
+  /// where `holds` does: it has not finished, `change` keeps the memory, and
+  /// in every state whose memory satisfies `holds` there is a thread `t'`
+  /// with `next s t'`, and the steps are exactly those to such a thread that
+  /// change the state by `change` and start no thread.
+  def inspecting : eq α ⇒ policy α → sequential_thread α → (sequential_memory (block_header α) (value α) → prop) →
+      (sequential_state α → sequential_thread α → prop) → (sequential_state α → sequential_state α) → prop where
+    inspecting p t holds next change =
+      (∀o. ¬thread_result t o) ∧ (∀s. state_memory (change s) = state_memory s) ∧
+        ∀s. holds (state_memory s) ⇒ (∃t'. next s t') ∧
+          ∀t' s' forks. (t, s) ⟶[step p sequential_model] (t', s') ⊳ forks ⇔
+            next s t' ∧ s' = change s ∧ forks = []
+
+  /// A head step of a configuration under its own frames is a pure step of
+  /// the thread with any frames `below` them, once it is the thread's only
+  /// step.
+  lemma head_pure_step:
+      fixes α : {eq}
+    assumes head: ⟨c; K⟩ ⟶[head_step p] ⟨c'; K'⟩
+        and only: ∀s t' s' forks. (mk_thread c (K ++ below) V domain storage, s) ⟶[step p M] (t', s') ⊳ forks ⇒
+          t' = mk_thread c' (K' ++ below) V domain storage ∧ s' = s ∧ forks = []
+      shows pure_step p M (mk_thread c (K ++ below) V domain storage) (mk_thread c' (K' ++ below) V domain storage)
+  proof -
+    have lowered: ⟨c; K ++ below⟩ ⟶[head_step p] ⟨c'; K' ++ below⟩
+      using head_step_append[OF head, of below]
+      by simp
+    have unfinished: finished c (K ++ below) = Nothing
+      by (rule head_step_unfinished[OF lowered])
+    have stepped: (mk_thread c (K ++ below) V domain storage, s) ⟶[step p M]
+        (mk_thread c' (K' ++ below) V domain storage, s) ⊳ [] for s
+      using lowered
+      by (auto simp: step.def intro: core_step.intros)
+    show ?thesis
+      using unfinished stepped only
+      by (auto simp: pure_step.def thread_result.def)
+  qed
+
+  /// An expression with an immediate step steps purely to the control the
+  /// step gives, under any frames.
+  lemma immediate_pure_step:
+      fixes α : {eq}
+    assumes immediate: immediate_step env e c
+      shows pure_step p M (mk_thread (Evaluating e env) K V domain storage) (mk_thread c K V domain storage)
+  using immediate_only_step[OF immediate]
+  by (auto simp: pure_step.def thread_result.def finished.simps)
+
+  /// A pure step of the sequentially consistent machine is an inspection
+  /// with no condition on the memory whose only successor is `t'` and which
+  /// keeps the state.
+  lemma pure_step_inspecting:
+      fixes α : {eq}
+    assumes pure: pure_step p sequential_model t t'
+      shows inspecting p t (λm. ⊤) (λs u. u = t') identity
+  using pure
+  by (auto simp: pure_step.def inspecting.def)
+
+  /// An exception raised into a frame that unwinds it steps purely to the
+  /// exception raised into the frames below.
+  lemma unwind_pure_step:
+      fixes α : {eq}
+    assumes unwinding: unwinds f
+      shows pure_step p M (mk_thread (Raise x) (f # K) V domain storage)
+        (mk_thread (Raise x) K V domain storage)
+  using unwind_only_step[OF unwinding]
+  by (auto simp: pure_step.def thread_result.def finished.simps)
+
+  /// Applying the closure of a function with a parameter to arguments steps
+  /// purely to the search of the parameter's case for the first argument,
+  /// under the frame that applies the result to the remaining arguments.
+  lemma parameter_pure_step:
+    fixes α : {eq}
+    shows pure_step p M (mk_thread (Applying (Closure env (function_expression (parameter label location
+        (scope xs [pattern; c])))) (v # vs)) K V domain storage)
+      (mk_thread (Matching (mk_case_search (Component (Parameter label location False)) ValueCases (Normal v)
+        [clause xs pattern Nothing c] env) []) (remaining vs K) V domain storage)
+  using parameter_only_step
+  by (auto simp: pure_step.def thread_result.def finished.simps)
+
+  /// A search of a single variable case for a value, outside a `let`, is an
+  /// inspection with no condition on the memory that keeps the state, whose
+  /// successors evaluate the body of each writing of the case with its
+  /// variable bound to the value.
+  lemma variable_case_inspecting:
+      fixes α : {eq}
+    assumes unbound: ¬binding_symbol sym
+      shows inspecting p (mk_thread (Matching (mk_case_search sym kind (Normal v)
+          [clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c] env) loads) K () domain storage)
+        (λm. ⊤)
+        (λs u. ∃ys w e. clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+            clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c ∧
+          u = mk_thread (Evaluating e (env ++ [(w, v)])) K () domain storage)
+        identity
+  using variable_only_step[OF unbound]
+  by (auto simp: inspecting.def thread_result.def finished.simps simp del: clause.simps)
+end
+
+context OCamlProgramLogic where
+  include MachineNotation
+
+  include StepNotation
+
+  include OCamlMemory.MemoryOwnership.ResourceLogic.Notation
+
+  include OCamlMemory.MemoryOwnership.ResourceLogic.UpdateNotation
+
+  include Logic.Program.Notation
+
+  include Indexed.IterationNotation
+
+  section Values
+
+  /// A finished thread is verified by every closed assertion that entails
+  /// the postcondition at its outcome.
+  proposition wp_thread_result:
+    assumes finished: thread_result t o
+        and closed: indexed_closed join units P
+        and entails: P ⊢ Q o
+      shows P ⊢ 𝒲𝒫 t {Q}
+  proof -
+    have returned: returned (ocaml_language policy sequential_model) t
+      using finished
+      by (auto simp: returned.def ocaml_result)
+    have values: P ⊢ Q v if finishing: result (ocaml_language policy sequential_model) t v for v
+    proof -
+      have v = o
+        using finishing finished
+        by (simp add: ocaml_result thread_result.def)
+      then show ?thesis
+        using entails
+        by simp
+    qed
+    have ∀v. result (ocaml_language policy sequential_model) t v ⇒ P ⊢ Q v
+      using values
+      by blast
+    then show ?thesis
+      by (rule Logic.Program.partial_weakest_result[OF returned closed])
+  qed
+
+  /// A thread that has returned `v` with no frame left is verified by a
+  /// closed postcondition at `v`.
+  corollary wp_thread_return:
+    assumes closed: indexed_closed join units (Q (Returned v))
+      shows Q (Returned v) ⊢ 𝒲𝒫 mk_thread (Return v) [] () domain storage {Q}
+  proof -
+    have finished: thread_result (mk_thread (Return v) [] () domain storage) (Returned v)
+      by (simp add: thread_result.def)
+    have entails: Q (Returned v) ⊢ Q (Returned v)
+      by (rule subset_refl)
+    show ?thesis
+      by (rule wp_thread_result[OF finished closed entails])
+  qed
+
+  section Steps
+
+  /// Owning `P` beside the interpretation of a state means owning it, at
+  /// some resource, beside the interpretation of the state's memory.
+  lemma interp_owned:
+    assumes held: x ⊨ discrete P ⋆ Logic.interp s
+      shows ∃y. y ⊨ memory_interp (state_memory s) ⋆ P
+  proof -
+    have x ⊨ discrete (memory_interp (state_memory s) ⋆ P) ⋆ Logic.Formulas.Invariants.Invariants.world
+      using held
+      by (simp only: Logic.interp.def state_meaning_interp discrete_separating
+        Indexed.separating_associative Indexed.separating_commutative Indexed.separating_left_commutative)
+    then obtain y i where (y, i) ⊨ discrete (memory_interp (state_memory s) ⋆ P)
+      by (cases x) (blast elim: indexed_separating_elim)
+    then show ?thesis
+      by (auto simp: satisfaction_discrete)
+  qed
+
+  /// A basic update of the memory's interpretation beside `P` is an update
+  /// of the state's interpretation beside `P`: the invariants are
+  /// unaffected.
+  lemma interp_update:
+    assumes updated: memory_interp (state_memory s) ⋆ P ⊢ ⇛(memory_interp (state_memory s') ⋆ R)
+      shows discrete P ⋆ Logic.interp s ⊢ indexed_update join (discrete R ⋆ Logic.interp s')
+  proof -
+    let ?world = Logic.Formulas.Invariants.Invariants.world
+    have lifted: discrete (memory_interp (state_memory s) ⋆ P) ⊢ discrete (⇛(memory_interp (state_memory s') ⋆ R))
+      using updated
+      by (simp add: discrete_entails)
+    have raised: discrete (memory_interp (state_memory s) ⋆ P) ⊢
+        indexed_update join (discrete (memory_interp (state_memory s') ⋆ R))
+      by (rule subset_trans[OF lifted discrete_indexed_update])
+    have discrete (memory_interp (state_memory s) ⋆ P) ⋆ ?world ⊢
+        indexed_update join (discrete (memory_interp (state_memory s') ⋆ R) ⋆ ?world)
+      by (rule subset_trans[OF Indexed.frame[OF raised] indexed_update_frame])
+    then show ?thesis
+      by (simp only: Logic.interp.def state_meaning_interp discrete_separating
+        Indexed.separating_associative Indexed.separating_commutative Indexed.separating_left_commutative)
+  qed
+
+  /// An access verified by an access triple is a step of the judgement: if
+  /// the ownership `P` ensures the condition under which the thread `t`
+  /// performs the access `a`, the access takes `P` to `R`, and the
+  /// postcondition `R r` of each response beside `W` verifies the
+  /// continuation `next r`, then `P` beside `W` one step later verifies the
+  /// thread. The postconditions are closed, as ownership is.
+  theorem wp_thread_access:
+    assumes accesses: accessing policy t holds a next
+        and knows: ∀m x. x ⊨ memory_interp m ⋆ P ⇒ holds m
+        and triple: access_triple P a R
+        and closed: ∀r. resource_closed join units (R r)
+        and continues: ∀r. discrete (R r) ⋆ W ⊢ 𝒲𝒫 next r {Q}
+      shows discrete P ⋆ ▷W ⊢ 𝒲𝒫 t {Q}
+  proof -
+    let ?language = ocaml_language policy sequential_model
+    have running: ¬returned ?language t
+      using accesses
+      by (auto simp: accessing.def returned.def ocaml_result)
+    have steps: reducible ?language t s ∧ ∀t' s' fs. moves ?language t s t' s' fs ⇒
+        ∃S. indexed_closed join units S ∧ discrete P ⋆ Logic.interp s ⊢ indexed_update join (S ⋆ Logic.interp s') ∧
+          S ⋆ W ⊢ (⋆f ← fs. 𝒲𝒫 f {forked}) ⋆ 𝒲𝒫 t' {Q}
+        if held: x ⊨ discrete P ⋆ Logic.interp s for s x
+    proof -
+      obtain y where owned: y ⊨ memory_interp (state_memory s) ⋆ P
+        using interp_owned[OF held]
+        by blast
+      have known: holds (state_memory s)
+        using knows owned
+        by blast
+      have ∃m r. sequential_step (state_memory s) a m r
+        using triple owned
+        by (simp only: access_triple_operational; blast)
+      then have enabled: reducible ?language t s
+        using accesses known
+        by (simp add: accessing.def reducible.def ocaml_moves; blast)
+      have ∃S. indexed_closed join units S ∧ discrete P ⋆ Logic.interp s ⊢ indexed_update join (S ⋆ Logic.interp s') ∧
+          S ⋆ W ⊢ (⋆f ← fs. 𝒲𝒫 f {forked}) ⋆ 𝒲𝒫 t' {Q}
+        if moved: moves ?language t s t' s' fs for t' s' fs
+      proof -
+        obtain m r where access: sequential_step (state_memory s) a m r
+                     and target: t' = next r
+                     and state: s' = with_state_memory m s
+                     and none: fs = []
+          using accesses known moved
+          by (simp only: accessing.def ocaml_moves; iprover only: this)
+        have changed: memory_interp (state_memory s) ⋆ P ⊢ ⇛(memory_interp m ⋆ R r)
+          using triple access
+          by (simp only: access_triple_operational; blast)
+        have updated: discrete P ⋆ Logic.interp s ⊢ indexed_update join (discrete (R r) ⋆ Logic.interp s')
+          by (rule interp_update) (simp add: state changed)
+        have verified: discrete (R r) ⋆ W ⊢ 𝒲𝒫 next r {Q}
+          using continues
+          by blast
+        have continued: discrete (R r) ⋆ W ⊢ (⋆f ← fs. 𝒲𝒫 f {forked}) ⋆ 𝒲𝒫 t' {Q}
+          using subset_trans[OF verified Indexed.separating_unit_intro]
+          by (simp only: target none Indexed.separating_list_nil)
+        have indexed_closed join units (discrete (R r))
+          using closed
+          by (simp add: closed_discrete)
+        then show ?thesis
+          using updated continued
+          by blast
+      qed
+      then show ?thesis
+        using enabled
+        by blast
+    qed
+    show ?thesis
+      by (rule Logic.Program.partial_weakest_owned_step[OF running steps])
+  qed
+
+  /// An access whose triple answers only `answer` is a step of the judgement
+  /// once `R` beside `W` verifies the continuation at that answer, as the
+  /// rules of loads, claims and stores give.
+  corollary wp_thread_answered_access:
+    assumes accesses: accessing policy t holds a next
+        and knows: ∀m x. x ⊨ memory_interp m ⋆ P ⇒ holds m
+        and triple: access_triple P a (λr. ⌜r = answer⌝ ⋆ R)
+        and closed: resource_closed join units R
+        and continues: discrete R ⋆ W ⊢ 𝒲𝒫 next answer {Q}
+      shows discrete P ⋆ ▷W ⊢ 𝒲𝒫 t {Q}
+  proof -
+    have discrete_closed: indexed_closed join units (discrete R)
+      using closed
+      by (simp add: closed_discrete)
+    have framed_closed: indexed_closed join units (discrete R ⋆ W)
+      using discrete_closed
+      by (simp add: indexed_closed.def Indexed.closed_separating)
+    have answered: discrete (⌜r = answer⌝ ⋆ R) ⋆ W ⊢ 𝒲𝒫 next r {Q} for r
+    proof -
+      have guarded: discrete (⌜r = answer⌝ ⋆ R) ⋆ W = ⌜r = answer⌝ ⋆ discrete R ⋆ W
+        by (simp only: discrete_separating discrete_pure Indexed.separating_associative)
+      show ?thesis
+        using continues framed_closed
+        by (simp add: guarded indexed_closed.def Indexed.pure_entailment_left)
+    qed
+    have closed_answers: ∀r. resource_closed join units (⌜r = answer⌝ ⋆ R)
+      using closed
+      by (simp add: closed_separating_right)
+    show ?thesis
+      by (rule wp_thread_access[OF accesses knows triple closed_answers]) (simp add: answered)
+  qed
+
+  /// An inspecting step costs one later: if the ownership `P` ensures the
+  /// condition under which the thread `t` inspects the state, and `P` beside
+  /// `W` verifies every successor, then `P` beside `W` one step later
+  /// verifies the thread. `P` is closed, as ownership is.
+  theorem wp_thread_inspecting_step:
+    assumes inspects: inspecting policy t holds next change
+        and knows: ∀m x. x ⊨ memory_interp m ⋆ P ⇒ holds m
+        and closed: resource_closed join units P
+        and continues: ∀s t'. next s t' ⇒ discrete P ⋆ W ⊢ 𝒲𝒫 t' {Q}
+      shows discrete P ⋆ ▷W ⊢ 𝒲𝒫 t {Q}
+  proof -
+    let ?language = ocaml_language policy sequential_model
+    have running: ¬returned ?language t
+      using inspects
+      by (auto simp: inspecting.def returned.def ocaml_result)
+    have steps: reducible ?language t s ∧ ∀t' s' fs. moves ?language t s t' s' fs ⇒
+        ∃S. indexed_closed join units S ∧ discrete P ⋆ Logic.interp s ⊢ indexed_update join (S ⋆ Logic.interp s') ∧
+          S ⋆ W ⊢ (⋆f ← fs. 𝒲𝒫 f {forked}) ⋆ 𝒲𝒫 t' {Q}
+        if held: x ⊨ discrete P ⋆ Logic.interp s for s x
+    proof -
+      have known: holds (state_memory s)
+        using knows interp_owned[OF held]
+        by blast
+      have enabled: reducible ?language t s
+        using inspects known
+        by (simp add: inspecting.def reducible.def ocaml_moves; blast)
+      have ∃S. indexed_closed join units S ∧ discrete P ⋆ Logic.interp s ⊢ indexed_update join (S ⋆ Logic.interp s') ∧
+          S ⋆ W ⊢ (⋆f ← fs. 𝒲𝒫 f {forked}) ⋆ 𝒲𝒫 t' {Q}
+        if moved: moves ?language t s t' s' fs for t' s' fs
+      proof -
+        have target: next s t' and state: s' = change s and none: fs = []
+          using inspects known moved
+          by (simp add: inspecting.def ocaml_moves)
+        have same: state_memory s' = state_memory s
+          using inspects state
+          by (simp add: inspecting.def)
+        have updated: discrete P ⋆ Logic.interp s ⊢ indexed_update join (discrete P ⋆ Logic.interp s')
+          by (rule interp_update) (simp add: same basic_update_intro)
+        have verified: discrete P ⋆ W ⊢ 𝒲𝒫 t' {Q}
+          using continues target
+          by blast
+        have continued: discrete P ⋆ W ⊢ (⋆f ← fs. 𝒲𝒫 f {forked}) ⋆ 𝒲𝒫 t' {Q}
+          using subset_trans[OF verified Indexed.separating_unit_intro]
+          by (simp only: none Indexed.separating_list_nil)
+        have indexed_closed join units (discrete P)
+          using closed
+          by (simp add: closed_discrete)
+        then show ?thesis
+          using updated continued
+          by blast
+      qed
+      then show ?thesis
+        using enabled
+        by blast
+    qed
+    show ?thesis
+      by (rule Logic.Program.partial_weakest_owned_step[OF running steps])
+  qed
+
+  /// An inspection with no condition on the memory needs no ownership: if
+  /// `W` verifies every successor, then `W` one step later verifies the
+  /// thread.
+  corollary wp_thread_inspecting:
+    assumes inspects: inspecting policy t (λm. ⊤) next change
+        and continues: ∀s t'. next s t' ⇒ W ⊢ 𝒲𝒫 t' {Q}
+      shows ▷W ⊢ 𝒲𝒫 t {Q}
+  proof -
+    let ?language = ocaml_language policy sequential_model
+    have running: ¬returned ?language t
+      using inspects
+      by (auto simp: inspecting.def returned.def ocaml_result)
+    have progress: ∀s. reducible ?language t s
+      using inspects
+      by (simp add: inspecting.def reducible.def ocaml_moves; blast)
+    have stepped: ∀s t' s' fs. moves ?language t s t' s' fs ⇒
+        fs = [] ∧ Logic.interp s' = Logic.interp s ∧ W ⊢ 𝒲𝒫 t' {Q}
+      using inspects continues
+      by (auto simp: inspecting.def ocaml_moves Logic.interp.def state_meaning_interp)
+    show ?thesis
+      by (rule Logic.Program.partial_weakest_preserving_step[OF running progress stepped])
+  qed
+
+  /// A pure step costs one later: it is the inspection whose only successor
+  /// is `t'`.
+  corollary wp_thread_pure_step:
+    assumes pure: pure_step policy sequential_model t t'
+      shows ▷𝒲𝒫 t' {Q} ⊢ 𝒲𝒫 t {Q}
+  using pure_step_inspecting[OF pure]
+  by (rule wp_thread_inspecting) simp
+
+  /// The immediate step of an expression costs one later.
+  corollary wp_thread_immediate:
+    assumes immediate: immediate_step env e c
+      shows ▷𝒲𝒫 mk_thread c K () domain storage {Q} ⊢ 𝒲𝒫 mk_thread (Evaluating e env) K () domain storage {Q}
+  by (rule wp_thread_pure_step[OF immediate_pure_step[OF immediate]])
+
+  /// Entering a function with a parameter costs one later: it starts the
+  /// search of the parameter's case for the first argument.
+  corollary wp_thread_parameter:
+    fixes v vs
+    shows ▷𝒲𝒫 mk_thread (Matching (mk_case_search (Component (Parameter label location False)) ValueCases (Normal v)
+        [clause xs pattern Nothing c] env) []) (remaining vs K) () domain storage {Q} ⊢
+      𝒲𝒫 mk_thread (Applying (Closure env (function_expression (parameter label location (scope xs [pattern; c]))))
+        (v # vs)) K () domain storage {Q}
+  by (rule wp_thread_pure_step[OF parameter_pure_step])
+
+  /// An exception raised into a frame that unwinds it drops the frame,
+  /// which costs one later.
+  corollary wp_thread_unwind:
+    assumes unwinding: unwinds f
+      shows ▷𝒲𝒫 mk_thread (Raise x) K () domain storage {Q} ⊢
+        𝒲𝒫 mk_thread (Raise x) (f # K) () domain storage {Q}
+  by (rule wp_thread_pure_step[OF unwind_pure_step[OF unwinding]])
+
+  /// Matching a value against a single variable case, outside a `let`,
+  /// costs one later: if `W` verifies the body of every writing `w -> e` of
+  /// the case with `w` bound to the value, then `W` one step later verifies
+  /// the search. The premise ranges over every writing, as the step chooses
+  /// one only up to renaming the atoms the case binds.
+  corollary wp_thread_variable_case:
+    assumes unbound: ¬binding_symbol sym
+        and continues: ∀ys w e. clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+            clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c ⇒
+          W ⊢ 𝒲𝒫 mk_thread (Evaluating e (env ++ [(w, v)])) K () domain storage {Q}
+      shows ▷W ⊢ 𝒲𝒫 mk_thread (Matching (mk_case_search sym kind (Normal v)
+          [clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c] env) loads) K () domain storage {Q}
+  proof -
+    have ∀(s : sequential_state α) t'. (∃ys w e. clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+          clause xs (node (Pattern (VariablePattern n)) [Named.var z]) Nothing c ∧
+        t' = mk_thread (Evaluating e (env ++ [(w, v)])) K () domain storage) ⇒ W ⊢ 𝒲𝒫 t' {Q}
+      using continues
+      by blast
+    then show ?thesis
+      by (rule wp_thread_inspecting[OF variable_case_inspecting[OF unbound]])
+  qed
+end

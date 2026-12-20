@@ -1,0 +1,460 @@
+/// The agreement of the bit-vector theory solver with its blast
+/// certificate across its callbacks. A solver state and a workspace agree
+/// ([`solver_agrees`]) when the theory's state agrees with the reference
+/// blaster
+/// ([`Logic.SMT.BitVector.Theory.Agreement.State.agrees`]) and every
+/// request of the workspace that is a clause with a blasting leaf is the
+/// clause that its leaf reads in the certificate of the state
+/// ([`requests_read`]).
+///
+/// Registering a term ([`register_term_agrees`]), recording a reported
+/// literal ([`assign_agrees`]), taking a merge ([`merge_bits_agrees`]),
+/// propagation ([`propagate_bits_agrees`]) and the final check
+/// ([`check_bits_agrees`]) keep the agreement and only extend the
+/// certificate, so the clauses requested earlier still read as themselves
+/// in every later certificate ([`requests_read_extends`]). Flushing the
+/// queued clauses ([`flush_agrees`]) submits each with its blasting leaf,
+/// as the clause that the leaf reads.
+///
+/// These results concern the solver's own certificate,
+/// `Logic.SMT.BitVector.Theory.State.certificate`, which a refutation of
+/// the non-incremental search carries unchanged. The incremental search
+/// renames the certificate (`Logic.SMT.Core.Incremental`), which these
+/// results do not address.
+theory Logic.SMT.BitVector.Theory.Agreement.Solver where
+
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+open import Data.Maybe.Lists
+import Data.Product.Basic
+open import Function.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.SMT.BitVector.Theory.Agreement.Basic
+open import Logic.SMT.BitVector.Theory.Agreement.Refine
+open import Logic.SMT.BitVector.Theory.Agreement.State
+open import Logic.SMT.BitVector.Theory.Blast.Certificate
+open import Logic.SMT.BitVector.Theory.Refine
+import Logic.SMT.BitVector.Theory.Rewrite.Table as Words
+open import Logic.SMT.BitVector.Theory.Solver
+open import Logic.SMT.BitVector.Theory.State
+import Logic.SMT.Certificate.Basic as Certificate
+import Logic.SMT.Core.Interning as Interning
+open import Logic.SMT.Core.Workspace as Workspace
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Requests that read in a certificate.
+section Requests
+
+/// Whether a request that is a clause with a blasting leaf is the clause,
+/// as literal codes, that its leaf reads in a certificate. Every other
+/// request is.
+def request_read : blast_certificate → request → prop where
+  request_read c r =
+    ∀codes l f. r = Clause codes (Certificate.Blast l) f ⇒
+      ∃d. certificate_leaf c l = Just d ∧ codes = List.map literal_code d
+
+/// Whether every request of a workspace reads in a certificate.
+def requests_read : blast_certificate → workspace → prop where
+  requests_read c ws = ∀r. r ∈ requests ws ⇒ request_read c r
+
+/// Submitting a request puts it first among the requests.
+lemma requests_submit:
+  shows requests (submit ws r) = r # requests ws
+by (cases ws) simp
+
+/// Submitting a request that reads in a certificate keeps the requests
+/// read.
+lemma submit_read:
+  assumes read: requests_read c ws
+      and request: request_read c r
+    shows requests_read c (submit ws r)
+using read request
+by (auto simp: requests_read.def requests_submit)
+
+/// Allocating variables keeps the requests.
+lemma fresh_requests:
+  shows requests (fst (fresh ws f n)) = requests ws
+by (cases ws) simp
+
+/// Sending a lemma whose leaf is not a blasting leaf through a test keeps
+/// the requests read.
+lemma submit_checked_read:
+  assumes read: requests_read c ws
+      and other: ∀l. g ≠ Certificate.Blast l
+    shows requests_read c (submit_checked V ws cs g f)
+proof -
+  have request_read c Refused ∧ request_read c (Clause cs g f)
+    using other
+    by (simp add: request_read.def)
+  then show ?thesis
+    using submit_read[OF read]
+    by (cases (traverse (code_literal ws) cs)) (auto simp: submit_checked.def)
+qed
+
+/// Submitting observations keeps the requests read.
+lemma submit_observations_read:
+  assumes read: requests_read c ws
+    shows requests_read c (submit_observations ws observed)
+using read
+proof (induct observed arbitrary: ws)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons v rest ws')
+  have request_read c (Observe v)
+    by (simp add: request_read.def)
+  then have requests_read c (submit ws' (Observe v))
+    by (rule submit_read[OF Cons.prems])
+  then show ?case
+    using Cons.IH
+    by simp
+qed
+
+/// Submitting clauses that their blasting leaves read in a certificate
+/// keeps the requests read.
+lemma submit_clauses_read:
+  assumes read: requests_read c ws
+      and queued: ∀codes l. (codes, l) ∈ taken ⇒
+                    ∃d. certificate_leaf c l = Just d ∧ codes = List.map literal_code d
+    shows requests_read c (submit_clauses ws taken)
+using read queued
+proof (induct taken arbitrary: ws)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons p rest ws')
+  obtain codes l where pair: p = (codes, l)
+    by (cases p) simp
+  have clause: request_read c (Clause codes (Certificate.Blast l) False)
+    using Cons.prems pair
+    by (auto simp: request_read.def)
+  have request_read c (blast_request ws' codes l)
+    using clause
+    by (cases l) (auto simp: request_read.def)
+  then have requests_read c (submit ws' (blast_request ws' codes l))
+    by (rule submit_read[OF Cons.prems(1)])
+  then show ?case
+    using Cons.IH Cons.prems pair
+    by simp
+qed
+
+/// Submitting refusals keeps the requests read.
+lemma submit_refusals_read:
+  assumes read: requests_read c ws
+    shows requests_read c (submit_refusals ws n)
+using read
+proof (induct n arbitrary: ws)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc m ws')
+  have request_read c Refused
+    by (simp add: request_read.def)
+  then have requests_read c (submit ws' Refused)
+    by (rule submit_read[OF Suc.prems])
+  then show ?case
+    using Suc.IH
+    by simp
+qed
+
+/// Requests that read in the certificate of a state read the same in the
+/// certificate of every agreeing state that extends it.
+lemma requests_read_extends:
+  assumes grown: extends s s'
+      and agreeing: agrees s'
+      and read: requests_read (certificate s) ws
+    shows requests_read (certificate s') ws
+proof -
+  have request_read (certificate s') r if old: request_read (certificate s) r for r
+    using old extends_leaf[OF grown agreeing]
+    by (simp add: request_read.def; blast)
+  then show ?thesis
+    using read
+    by (simp add: requests_read.def)
+qed
+
+/// The theory's state.
+section States
+
+/// A step that keeps the telescope keeps the certificate.
+lemma keeps_telescope_certificate:
+  assumes kept: keeps_telescope s s'
+    shows certificate s' = certificate s
+using kept
+by (simp add: keeps_telescope.def certificate.def)
+
+/// Steps that keep the telescope compose.
+lemma keeps_telescope_trans:
+  assumes first: keeps_telescope s s'
+      and second: keeps_telescope s' s''
+    shows keeps_telescope s s''
+using first second
+by (simp add: keeps_telescope.def)
+
+/// Taking the queued clauses keeps the certificate.
+lemma take_clauses_certificate:
+  shows certificate (fst (take_clauses s)) = certificate s
+by (simp add: take_clauses.def certificate.def)
+
+/// Registering opaque terms keeps the telescope.
+lemma register_opaque_keeps_telescope:
+  shows keeps_telescope s (register_opaque s term_table ts)
+proof (induct ts arbitrary: s)
+  case Nil
+  then show ?case
+    by (simp add: keeps_telescope_refl)
+next
+  case (Cons a rest s')
+  let ?s1 = if bit_vector_sort (sort_of term_table a) then register s' a Opaque [] (sort_width (sort_of term_table a))
+            else s'
+  have keeps_telescope s' ?s1
+    using register_keeps_telescope keeps_telescope_refl
+    by (cases (bit_vector_sort (sort_of term_table a))) auto
+  then show ?case
+    using keeps_telescope_trans[OF this Cons.IH[of ?s1 term_table]]
+    by simp
+qed
+
+/// **Flushing keeps the invariant**: it extends the certificate by
+/// nothing, and submits every queued clause with its blasting leaf as the
+/// clause that the leaf reads, or a refusal.
+lemma flush_agrees:
+  assumes agreeing: agrees s
+      and read: requests_read (certificate s) ws
+    shows agrees (fst (flush s start after ws)) ∧ extends s (fst (flush s start after ws)) ∧
+      requests_read (certificate (fst (flush s start after ws))) (snd (flush s start after ws))
+proof -
+  let ?ws = if start <? after then fst (fresh ws BitVectors (after - start)) else ws
+  obtain s1 observed where observing: take_observations s = (s1, observed)
+    by (cases (take_observations s)) simp
+  obtain s2 taken where taking: take_clauses s1 = (s2, taken)
+    by (cases (take_clauses s1)) simp
+  have kept: keeps_telescope s s1
+    using take_observations_keeps_telescope[of s] observing
+    by simp
+  have first: agrees s1 ∧ extends s s1
+    by (rule keeps_telescope_agrees[OF agreeing kept])
+  then have agreeing1: agrees s1
+    by blast
+  have second: agrees s2 ∧ extends s1 s2 ∧
+      (∀codes l. (codes, l) ∈ taken ⇒
+         ∃d. certificate_leaf (certificate s1) l = Just d ∧ codes = List.map literal_code d)
+    using take_clauses_agrees[OF agreeing1] taking
+    by simp
+  obtain s3 refused where refusing: take_refusals s2 = (s3, refused)
+    by (cases (take_refusals s2)) simp
+  have kept3: keeps_telescope s2 s3
+    using take_refusals_keeps_telescope[of s2] refusing
+    by simp
+  have agreeing2: agrees s2
+    using second
+    by blast
+  have third: agrees s3 ∧ extends s2 s3
+    by (rule keeps_telescope_agrees[OF agreeing2 kept3])
+  have grown: extends s s3
+    using first second third extends_trans
+    by blast
+  have same: certificate s3 = certificate s
+    using take_clauses_certificate[of s1] taking keeps_telescope_certificate[OF kept]
+      keeps_telescope_certificate[OF kept3]
+    by simp
+  have fresh_read: requests_read (certificate s) ?ws
+    using read fresh_requests[of ws BitVectors (after - start)]
+    by (cases (start <? after)) (auto simp: requests_read.def)
+  have read': requests_read (certificate s) (submit_clauses (submit_observations ?ws observed) taken)
+    using submit_clauses_read[OF submit_observations_read[OF fresh_read]] second keeps_telescope_certificate[OF kept]
+    by simp
+  have read'': requests_read (certificate s3)
+      (submit_refusals (submit_clauses (submit_observations ?ws observed) taken) refused)
+    using submit_refusals_read[OF read'] same
+    by simp
+  have flushed: flush s start after ws =
+      (s3, submit_refusals (submit_clauses (submit_observations ?ws observed) taken) refused)
+    by (simp add: flush.def observing taking refusing)
+  show ?thesis
+    using third grown read''
+    by (simp add: flushed)
+qed
+
+/// The solver's callbacks.
+section Callbacks
+
+/// Whether a solver state and a workspace agree: the theory's state agrees
+/// with the reference blaster, and every request of the workspace reads in
+/// its certificate.
+def solver_agrees : solver_state → workspace → prop where
+  solver_agrees s ws = agrees (bits s) ∧ requests_read (certificate (bits s)) ws
+
+/// The solver state with nothing registered agrees with the workspace over
+/// a term table.
+lemma initial_state_agrees:
+  shows solver_agrees (initial_state budget width eagerly) (Workspace.initial term_table)
+by (simp add: solver_agrees.def initial_state.def initial_agrees requests_read.def Workspace.initial.def)
+
+/// Registering a term keeps the telescope and the requests read.
+lemma register_term_keeps:
+  assumes read: requests_read c ws
+    shows keeps_telescope (bits s) (bits (fst (register_term s t ws))) ∧ requests_read c (snd (register_term s t ws))
+proof -
+  let ?term_table = Workspace.terms ws
+  let ?s2 = register (register_opaque (bits s) ?term_table (arguments_of ?term_table t)) t (node_shape ?term_table t)
+    (if opaque_shape (node_shape ?term_table t) then [] else arguments_of ?term_table t)
+    (sort_width (sort_of ?term_table t))
+  have registered: keeps_telescope (bits s) ?s2
+    using keeps_telescope_trans[OF register_opaque_keeps_telescope register_keeps_telescope]
+    by blast
+  obtain ws1 v where atomed: atom ws t = (ws1, v)
+    by (cases (atom ws t)) simp
+  have read1: requests_read c ws1
+    using read Interning.atom_requests[OF atomed]
+    by (simp add: requests_read.def)
+  have checked: requests_read c (submit_checked word_test ws1 cs Certificate.WordEquation False) for cs
+    by (rule submit_checked_read[OF read1]) simp
+  have atom_kept: keeps_telescope (bits s) (register_atom ?s2 t v)
+    by (rule keeps_telescope_trans[OF registered register_atom_keeps_telescope])
+  show ?thesis
+    using registered atom_kept read checked atomed read1
+    by (cases (Words.equation_truth ?term_table t)) (auto simp: register_term.def)
+qed
+
+/// Registering a term keeps the agreement.
+lemma register_term_agrees:
+  assumes agreeing: solver_agrees s ws
+    shows solver_agrees (fst (register_term s t ws)) (snd (register_term s t ws)) ∧
+      extends (bits s) (bits (fst (register_term s t ws)))
+proof -
+  have read: requests_read (certificate (bits s)) ws
+    using agreeing
+    by (simp add: solver_agrees.def)
+  have kept: keeps_telescope (bits s) (bits (fst (register_term s t ws))) ∧
+      requests_read (certificate (bits s)) (snd (register_term s t ws))
+    by (rule register_term_keeps[OF read])
+  have same: certificate (bits (fst (register_term s t ws))) = certificate (bits s)
+    using kept keeps_telescope_certificate
+    by blast
+  have agrees (bits s)
+    using agreeing
+    by (simp add: solver_agrees.def)
+  then show ?thesis
+    using kept keeps_telescope_agrees same
+    by (auto simp: solver_agrees.def)
+qed
+
+/// Recording a reported literal keeps the agreement.
+lemma assign_agrees:
+  assumes agreeing: solver_agrees s ws
+    shows solver_agrees (with_bits (assign (bits s) reported) s) ws ∧ extends (bits s) (assign (bits s) reported)
+proof -
+  have agreeing0: agrees (bits s)
+    using agreeing
+    by (simp add: solver_agrees.def)
+  have agrees (assign (bits s) reported) ∧ extends (bits s) (assign (bits s) reported)
+    by (rule keeps_telescope_agrees[OF agreeing0 assign_keeps_telescope])
+  then show ?thesis
+    using agreeing keeps_telescope_certificate[OF assign_keeps_telescope, of (bits s) reported]
+    by (simp add: solver_agrees.def)
+qed
+
+/// Taking a merge keeps the agreement.
+lemma merge_bits_agrees:
+  assumes agreeing: solver_agrees s ws
+    shows solver_agrees (fst (merge_bits s x y cause ws)) (snd (merge_bits s x y cause ws)) ∧
+      extends (bits s) (bits (fst (merge_bits s x y cause ws)))
+proof -
+  have agreeing0: agrees (bits s)
+    using agreeing
+    by (simp add: solver_agrees.def)
+  have grown: extends (bits s) (bits s)
+    using keeps_telescope_agrees[OF agreeing0 keeps_telescope_refl]
+    by blast
+  have equality: solver_agrees s (submit ws (Workspace.Equality a b)) for a b
+    using agreeing submit_read[of (certificate (bits s)) ws (Workspace.Equality a b)]
+    by (simp add: solver_agrees.def request_read.def)
+  show ?thesis
+    using agreeing grown equality
+    by (cases (merge_equation (bits s) x y cause)) (auto simp: merge_bits.def)
+qed
+
+/// **Propagation keeps the agreement**: it blasts the scheduled cones and
+/// submits their clauses, each as the clause that its leaf reads.
+lemma propagate_bits_agrees:
+  assumes agreeing: solver_agrees s ws
+    shows solver_agrees (fst (propagate_bits s ws)) (snd (propagate_bits s ws)) ∧
+      extends (bits s) (bits (fst (propagate_bits s ws)))
+proof -
+  have agreeing0: agrees (bits s)
+    using agreeing
+    by (simp add: solver_agrees.def)
+  obtain s1 after where blasted: blast_roots (bits s) (next_variable ws) = (s1, after)
+    by (cases (blast_roots (bits s) (next_variable ws))) simp
+  have first: agrees s1 ∧ extends (bits s) s1
+    using blast_roots_agrees[OF agreeing0, of (next_variable ws)] blasted
+    by simp
+  then have agreeing1: agrees s1
+    by blast
+  have read: requests_read (certificate s1) ws
+    using agreeing first requests_read_extends
+    by (auto simp: solver_agrees.def)
+  obtain s2 ws1 where flushed: flush s1 (next_variable ws) after ws = (s2, ws1)
+    by (cases (flush s1 (next_variable ws) after ws)) simp
+  have second: agrees s2 ∧ extends s1 s2 ∧ requests_read (certificate s2) ws1
+    using flush_agrees[OF agreeing1 read, of (next_variable ws) after] flushed
+    by simp
+  have propagate_bits s ws = (with_bits s2 s, ws1)
+    by (simp add: propagate_bits.def blasted flushed)
+  then show ?thesis
+    using first second extends_trans
+    by (auto simp: solver_agrees.def)
+qed
+
+/// **The final check keeps the agreement**: it blasts the scheduled cones,
+/// refines violated abstractions and submits their clauses, each as the
+/// clause that its leaf reads.
+lemma check_bits_agrees:
+  assumes agreeing: solver_agrees s ws
+    shows solver_agrees (fst (check_bits s ws)) (snd (check_bits s ws)) ∧
+      extends (bits s) (bits (fst (check_bits s ws)))
+proof -
+  have agreeing0: agrees (bits s)
+    using agreeing
+    by (simp add: solver_agrees.def)
+  obtain s1 middle where blasted: blast_roots (bits s) (next_variable ws) = (s1, middle)
+    by (cases (blast_roots (bits s) (next_variable ws))) simp
+  have first: agrees s1 ∧ extends (bits s) s1
+    using blast_roots_agrees[OF agreeing0, of (next_variable ws)] blasted
+    by simp
+  then have agreeing1: agrees s1
+    by blast
+  obtain s2 after accepted where checked: final_check s1 middle = (s2, after, accepted)
+    by (cases (final_check s1 middle)) auto
+  have second: agrees s2 ∧ extends s1 s2
+    using final_check_agrees[OF agreeing1, of middle] checked
+    by simp
+  then have agreeing2: agrees s2
+    by blast
+  have read: requests_read (certificate s2) ws
+    using agreeing first second extends_trans requests_read_extends
+    by (auto simp: solver_agrees.def)
+  obtain s3 ws1 where flushed: flush s2 (next_variable ws) after ws = (s3, ws1)
+    by (cases (flush s2 (next_variable ws) after ws)) simp
+  have third: agrees s3 ∧ extends s2 s3 ∧ requests_read (certificate s3) ws1
+    using flush_agrees[OF agreeing2 read, of (next_variable ws) after] flushed
+    by simp
+  have inconclusive: requests_read (certificate s3) (submit ws1 Inconclusive)
+    using third submit_read[of (certificate s3) ws1 Inconclusive]
+    by (simp add: request_read.def)
+  have grown: extends (bits s) s3
+    using first second third extends_trans
+    by blast
+  show ?thesis
+    using third inconclusive grown
+    by (cases (exhausted s3)) (auto simp: check_bits.def blasted checked flushed solver_agrees.def)
+qed

@@ -1,0 +1,467 @@
+/// Bounded variable elimination: removing a variable by replacing the
+/// clauses on it with their resolvents, when there are not many more of
+/// these.
+///
+/// Eliminating a variable `x` by clause distribution (Davis and Putnam, 1960)
+/// replaces the irredundant clauses containing `x` and those containing
+/// `¬x` by every resolvent of one with the other on `x`; the result is
+/// satisfiable exactly when the clauses were. Bounded elimination (Eén and
+/// Biere, *Effective preprocessing in SAT through variable and clause
+/// elimination*, 2005) does so only when the resolvents that are not
+/// tautologies outnumber the clauses they replace by at most a bound
+/// ([`eliminate_variable`]). As in CaDiCaL, the bound is `0` until a round
+/// tries every candidate, and each such round raises it to `1` and then
+/// doubles it, up to the parameter [`elimination_bound`] ([`grown_bound`]);
+/// the engine counts those rounds ([`completed_eliminations`]). A variable is
+/// also left alone when a resolvent has more than
+/// [`elimination_resolvent_size`] literals, or when one of its literals has
+/// more than [`elimination_occurrences`] clauses and the other has any, which
+/// bounds the cost of trying it and the size of the clauses it adds. When
+/// the clauses contain a gate defining `x`, only the resolvents of a gate
+/// clause with another clause are needed
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Gates`]). A resolvent
+/// `C ∨ D` of `C ∨ x` and `D ∨ ¬x` is derived by reverse unit propagation
+/// from its two antecedents: with its literals false, `C ∨ x` makes `x` true
+/// and `D ∨ ¬x` is falsified. If a clause on the variable contains a
+/// complementary pair, the solver leaves the variable alone. Such a
+/// clause could never propagate the pivot or become false.
+///
+/// The replaced clauses are pushed to the extension, each with its own
+/// literal of `x` as witness
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Reconstruct`]), so that
+/// a model of the remaining clauses extends to them, and leave the arena.
+/// They are weakened, not deleted, and stay in the proof. The learned
+/// clauses on an eliminated variable are deleted at the end of the round,
+/// and the variable leaves the search. Frozen and observed variables are
+/// never eliminated.
+///
+/// A round first removes the root-level satisfied clauses and false literals
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic`]), so that
+/// every literal of a clause is open, and builds the occurrence lists of the
+/// irredundant clauses
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Occurrence`]). It then
+/// visits the variables in order of their numbers of occurrences, fewest
+/// first, from a keyed heap ([`theory@Data.Heap.Keyed.Basic`]), adding each
+/// resolvent to the arena and the occurrence lists, until the literals read
+/// reach the budget. Each resolvent then deletes the clauses it subsumes, as
+/// CaDiCaL's backward subsumption during elimination does
+/// ([`backward_from`]): they are listed for its literal of least cost, and
+/// they are deleted from the log. The numbers follow the elimination: each resolvent
+/// raises those of its variables and each weakened clause lowers them, and a
+/// variable whose number falls returns to the heap, so that a variable
+/// refused before is tried again once it has fewer clauses
+/// ([`rescore`]). A unit resolvent ends the round after its variable, and is
+/// assigned at the root level; the watch lists are rebuilt and the root
+/// level propagated again.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Heap.Keyed.Basic as Keyed
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Parents
+import Logic.Propositional.SAT.CDCL.Inprocess.Gates as Gates
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic as Probe
+import Logic.Propositional.SAT.CDCL.Inprocess.Reconstruct as Reconstruct
+import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic as Simplify
+import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic as Substitute
+import Logic.Propositional.SAT.CDCL.Inprocess.Subsume.Basic as Subsume
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// The clauses on a literal.
+section Occurrences
+
+/// The live clauses among the `count` references of the occurrence list of
+/// `l` from index `j` on, in order.
+fun live_from : ℕ → Arena.arena → Occurrence.occurrences → ℕ → ℕ → list ℕ where
+  live_from Zero _ _ _ _ = [] |
+  live_from (Suc count) a lists l j =
+    let r = Occurrence.occurrence lists l j in
+    if Arena.garbage a r then live_from count a lists l (Suc j)
+    else r # live_from count a lists l (Suc j)
+
+/// The live irredundant clauses containing `l`.
+def clauses_of : Arena.arena → Occurrence.occurrences → ℕ → list ℕ where
+  clauses_of a lists l = live_from (Occurrence.count lists l) a lists l 0
+
+/// Resolvents.
+section Resolvents
+
+/// Put the `count` literals of the clause at `r` from position `k` on, other
+/// than the pivot `p` and the marked ones, in front of `rest`, unless one of
+/// them has its complement marked, which makes the resolvent a tautology.
+fun resolve_from : ℕ → Arena.arena → Stamp.stamps → ℕ → ℕ → ℕ → list ℕ → list ℕ × bool where
+  resolve_from Zero _ _ _ _ _ rest = (rest, False) |
+  resolve_from (Suc count) a marks p r k rest =
+    let l = Arena.literal a r k in
+    if l == p || Stamp.marked marks l then resolve_from count a marks p r (Suc k) rest
+    else if Stamp.marked marks (complement l) then (rest, True)
+    else resolve_from count a marks p r (Suc k) (l # rest)
+
+/// Add to `found` the resolvents on `x` of the clause at `c`, whose literals
+/// other than `x` are `side` and are marked, with the clauses `others`
+/// containing `¬x`: each that is not a tautology, with the identifiers of
+/// its antecedents. The count of resolvents stops at `room + 1`, which a
+/// resolvent of more than `widest` literals makes it at once. The result is
+/// the marks, the resolvents, their count and the literals read.
+fun resolve_with : list ℕ → Arena.arena → Stamp.stamps → ℕ → list ℕ → ℕ →
+    list (list ℕ × ℕ × ℕ) → ℕ → ℕ → ℕ → ℕ → Stamp.stamps × list (list ℕ × ℕ × ℕ) × ℕ × ℕ where
+  resolve_with [] _ marks _ _ _ found count _ _ work = (marks, found, count, work) |
+  resolve_with (d # others) a marks x side c found count room widest work =
+    if room <? count then (marks, found, count, work)
+    else
+      let n = Arena.size a d in
+      let (literals, tautology) = resolve_from n a marks (complement x) d 0 side in
+      if tautology then resolve_with others a marks x side c found count room widest (work + n)
+      else if widest <? length literals then (marks, found, Suc room, work + n)
+      else
+        let resolvent = (literals, Arena.identifier a c, Arena.identifier a d) in
+        resolve_with others a marks x side c (resolvent # found) (Suc count) room widest
+          (work + n)
+
+/// The resolvents on `x` of the clauses `positives`, containing `x`, with the
+/// clauses `negatives`, containing `¬x`, counted up to `room + 1`, which a
+/// resolvent of more than `widest` literals makes the count at once, and the
+/// literals read. The marks are reset for each clause of `positives`.
+fun resolvents_from : list ℕ → list ℕ → Arena.arena → Stamp.stamps → ℕ →
+    list (list ℕ × ℕ × ℕ) → ℕ → ℕ → ℕ → ℕ → Stamp.stamps × list (list ℕ × ℕ × ℕ) × ℕ × ℕ where
+  resolvents_from [] _ _ marks _ found count _ _ work = (marks, found, count, work) |
+  resolvents_from (c # positives) negatives a marks x found count room widest work =
+    if room <? count then (marks, found, count, work)
+    else
+      let n = Arena.size a c in
+      let marked = Subsume.mark_from n a (Stamp.reset marks) c 0 in
+      let side = filter (λl. notb (l == x)) (Arena.literals a c) in
+      let (marks1, found1, count1, work1) =
+        resolve_with negatives a marked x side c found count room widest (work + n) in
+      resolvents_from positives negatives a marks1 x found1 count1 room widest work1
+
+/// The schedule.
+section Schedule
+
+/// The elimination bound after `k` more rounds that tried every candidate,
+/// from the bound `b`: each such round raises it from `0` to `1` and
+/// otherwise doubles it, up to `greatest`.
+fun grown_bound : ℕ → ℕ → ℕ → ℕ where
+  grown_bound Zero _ b = b |
+  grown_bound (Suc k) greatest b =
+    if greatest ≤? b then b else grown_bound k greatest (minimum greatest (maximum 1 (2 ⋅ b)))
+
+/// The order of the schedule: fewer occurrences first.
+def fewer : ℕ → ℕ → bool where
+  fewer x y = x <? y
+
+/// Record, for each of the `k` variables from `v` on, its number of
+/// occurrences: the lengths of the occurrence lists of its two literals.
+fun occurrences_from : ℕ → Occurrence.occurrences → Array.array ℕ → ℕ → Array.array ℕ where
+  occurrences_from Zero _ counts _ = counts |
+  occurrences_from (Suc k) lists counts v =
+    let x = positive v in
+    let count = Occurrence.count lists x + Occurrence.count lists (complement x) in
+    occurrences_from k lists (Array.set counts v count) (Suc v)
+
+/// Lower by one the occurrence count of the variable of each literal other
+/// than those of variable `v`, and give the variable back to the heap at
+/// its new place.
+fun lower_counts : list ℕ → ℕ → Array.array ℕ → Keyed.keyed_heap →
+    Array.array ℕ × Keyed.keyed_heap where
+  lower_counts [] _ counts heap = (counts, heap) |
+  lower_counts (l # ls) v counts heap =
+    let u = variable l in
+    if u == v then lower_counts ls v counts heap
+    else
+      let number = default 0 (Array.get counts u) in
+      let lowered = Array.set counts u (number - 1) in
+      let placed =
+        (if Keyed.contains heap u then Keyed.promote fewer lowered heap u
+         else Keyed.insert fewer lowered heap u) in
+      lower_counts ls v lowered placed
+
+/// Raise by one the occurrence count of the variable of each literal, and
+/// move the variable back in the heap if it is there.
+fun raise_counts : list ℕ → Array.array ℕ → Keyed.keyed_heap →
+    Array.array ℕ × Keyed.keyed_heap where
+  raise_counts [] counts heap = (counts, heap) |
+  raise_counts (l # ls) counts heap =
+    let u = variable l in
+    let number = default 0 (Array.get counts u) in
+    let raised = Array.set counts u (Suc number) in
+    let moved = Keyed.demote fewer raised heap u in
+    raise_counts ls raised moved
+
+/// The occurrence counts and the heap after eliminating variable `v`: the
+/// clauses at the references `removed` are weakened and the resolvents
+/// `added`, read in the arena `a`, take their place.
+fun rescore : list ℕ → list (list ℕ × ℕ × ℕ) → Arena.arena → ℕ → Array.array ℕ →
+    Keyed.keyed_heap → Array.array ℕ × Keyed.keyed_heap where
+  rescore [] [] _ _ counts heap = (counts, heap) |
+  rescore [] ((literals, _, _) # added) a v counts heap =
+    let (counts1, heap1) = raise_counts literals counts heap in
+    rescore [] added a v counts1 heap1 |
+  rescore (r # removed) added a v counts heap =
+    let (counts1, heap1) = lower_counts (Arena.literals a r) v counts heap in
+    rescore removed added a v counts1 heap1
+
+/// Eliminating one variable.
+section Elimination
+
+/// Derive each resolvent from its two antecedents and add it: a clause of at
+/// least two literals to the arena and the occurrence lists as irredundant,
+/// with its reference before `added`, and a shorter one, with its
+/// identifier, to `short`.
+fun add_resolvents : list (list ℕ × ℕ × ℕ) → solver τ γ → Occurrence.occurrences →
+    list (list ℕ × ℕ) → list ℕ →
+    solver τ γ × Occurrence.occurrences × list (list ℕ × ℕ) × list ℕ where
+  add_resolvents [] s lists short added = (s, lists, short, added) |
+  add_resolvents ((literals, c, d) # rest) s lists short added =
+    let i = next_id s in
+    let s1 = with_next_id (Suc i) (with_log (Proof.add_derived (log s) i literals [c; d]) s) in
+    if length literals ≤? 1 then add_resolvents rest s1 lists ((literals, i) # short) added
+    else
+      let (a, r) = Arena.allocate (arena s1) i False 0 literals in
+      let connected = Occurrence.connect lists a r in
+      add_resolvents rest (with_arena a s1) connected short (r # added)
+
+/// Delete the clauses among the `count` listed for the literal `l` from
+/// index `j` on that the live clause at `c`, of `n` literals all marked,
+/// subsumes, while `effort` lasts, logging their deletion. The result is
+/// the arena, the log, the references of the deleted clauses, before
+/// `deleted`, and the effort left.
+fun subsumed_from : ℕ → Arena.arena → Occurrence.occurrences → Stamp.stamps → Proof.log γ → ℕ →
+    ℕ → ℕ → ℕ → ℕ → list ℕ → Arena.arena × Proof.log γ × list ℕ × ℕ where
+  subsumed_from Zero a _ _ lg effort _ _ _ _ deleted = (a, lg, deleted, effort) |
+  subsumed_from (Suc count) a lists marks lg effort c n l j deleted =
+    let d = Occurrence.occurrence lists l j in
+    let m = Arena.size a d in
+    if effort == 0 then (a, lg, deleted, effort)
+    else if d == c || Arena.garbage a d || m <? n then
+      subsumed_from count a lists marks lg effort c n l (Suc j) deleted
+    else
+      let (hits, _, _) = Subsume.compare_from m a marks d 0 0 0 0 in
+      let left = effort - m in
+      if hits == n then
+        (let old = Arena.identifier a d in
+         let gone = Arena.mark_garbage a d in
+         let logged = Proof.add_deletion lg [old] in
+         subsumed_from count gone lists marks logged left c n l (Suc j) (d # deleted))
+      else subsumed_from count a lists marks lg left c n l (Suc j) deleted
+
+/// Use each live clause at the references to delete the clauses it
+/// subsumes, listed for its literal of least cost, while `effort` lasts.
+/// The result is the arena, the marks, the log, the references of the
+/// deleted clauses, before `deleted`, and the effort left.
+fun backward_from : list ℕ → Arena.arena → Occurrence.occurrences → Stamp.stamps → Proof.log γ →
+    ℕ → list ℕ → Arena.arena × Stamp.stamps × Proof.log γ × list ℕ × ℕ where
+  backward_from [] a _ marks lg effort deleted = (a, marks, lg, deleted, effort) |
+  backward_from (c # rest) a lists marks lg effort deleted =
+    if effort == 0 then (a, marks, lg, deleted, effort)
+    else if Arena.garbage a c then backward_from rest a lists marks lg effort deleted
+    else
+      let n = Arena.size a c in
+      let start = Arena.literal a c 0 in
+      let p = Subsume.best_from (n - 1) a lists c 1 start (Subsume.cost lists start) in
+      let marked = Subsume.mark_from n a (Stamp.reset marks) c 0 in
+      let listed = Occurrence.count lists p in
+      let (a1, lg1, deleted1, left) =
+        subsumed_from listed a lists marked lg (effort - n) c n p 0 deleted in
+      backward_from rest a1 lists marked lg1 left deleted1
+
+/// Push the clauses at the references, each with the witness `w`, to the
+/// extension, and remove them from the arena; they stay in the proof.
+fun weaken : list ℕ → ℕ → Arena.arena → Reconstruct.extension →
+    Arena.arena × Reconstruct.extension where
+  weaken [] _ a e = (a, e) |
+  weaken (r # rest) w a e =
+    let pushed = Reconstruct.push e w (Arena.literals a r) (Arena.identifier a r) in
+    weaken rest w (Arena.mark_garbage a r) pushed
+
+/// A new clause of at least two literals gets its first two
+/// literals as watches. The root trail has already been scanned,
+/// so the solver would miss the clause if both were false.
+/// Shorter clauses are handled separately by root propagation.
+fun watchable : Array.array truth → list (list ℕ × ℕ × ℕ) → bool where
+  watchable _ [] = True |
+  watchable vs ((ls, _, _) # rest) =
+    (case ls of
+       [] ⇒ watchable vs rest
+     | x # xs ⇒
+         (case xs of
+            [] ⇒ watchable vs rest
+          | y # _ ⇒
+              if default Unassigned (Array.get vs x) == Fails &&
+                default Unassigned (Array.get vs y) == Fails then False
+              else watchable vs rest))
+
+/// Eliminate variable `v` when the resolvents of its irredundant clauses
+/// that are not tautologies, those of gate clauses with the others when a
+/// gate defines `v`, outnumber those clauses by at most `bound` and have at
+/// most `widest` literals each: add the resolvents, weaken the clauses, let
+/// the resolvents delete the clauses they subsume, reading at most about
+/// `effort` literals, and take `v` out of the search. A variable with more
+/// than `busiest` clauses on one literal and some on the other is left alone
+/// without resolving. A complementary pair in a parent clause also
+/// rules out the elimination, as does a resolvent whose two initial
+/// watches are already false. The result records the engine, the
+/// occurrence lists, the marks, the updated occurrence counts and heap,
+/// the work charged to the budget and any resolvents of length below two.
+/// The budget counts one unit per parent and one per literal examined
+/// during resolution and backward subsumption.
+def eliminate_variable : solver τ γ → Occurrence.occurrences → Stamp.stamps → Array.array ℕ →
+    Keyed.keyed_heap → ℕ → ℕ → ℕ → ℕ → ℕ →
+    solver τ γ × Occurrence.occurrences × Stamp.stamps × Array.array ℕ × Keyed.keyed_heap × ℕ ×
+      list (list ℕ × ℕ) where
+  eliminate_variable s lists marks counts heap bound widest busiest effort v =
+    let x = positive v in
+    let a = arena s in
+    let positives = clauses_of a lists x in
+    let negatives = clauses_of a lists (complement x) in
+    let p = length positives in
+    let q = length negatives in
+    if 0 <? minimum p q && busiest <? maximum p q then (s, lists, marks, counts, heap, p + q, [])
+    else
+      let parents = positives ++ negatives in
+      let (checked, valid) = inspect_parents parents a marks in
+      if notb valid then (s, lists, checked, counts, heap, p + q, [])
+      else
+        let room = p + q + bound in
+        let (marks1, gate_positives, other_positives, gate_negatives, other_negatives) =
+          Gates.split_by_gate a checked x positives negatives in
+        let (marks2, found1, count1, work1) =
+          resolvents_from gate_positives other_negatives a marks1 x [] 0 room widest (p + q) in
+        let (marks3, found, count, work) =
+          resolvents_from other_positives gate_negatives a marks2 x found1 count1 room widest
+            work1 in
+        if room <? count || notb (watchable (values s) found) then
+          (s, lists, marks3, counts, heap, work, [])
+        else
+          let (s1, lists1, short, added) = add_resolvents (reverse found) s lists [] [] in
+          let (counts1, heap1) = rescore parents found (arena s1) v counts heap in
+          let (a1, e1) = weaken positives x (arena s1) (extension s1) in
+          let (a2, e2) = weaken negatives (complement x) a1 e1 in
+          let budget = effort - work in
+          let (a3, marks4, lg, deleted, left) =
+            backward_from (reverse added) a2 lists1 marks3 (log s1) budget [] in
+          let (counts2, heap2) = rescore deleted [] a3 v counts1 heap1 in
+          let s2 = with_log lg (with_extension e2 (with_arena a3 s1)) in
+          let spent = work + (budget - left) in
+          (deactivate s2 v, lists1, marks4, counts2, heap2, spent, short)
+
+/// Whether variable `v` may be eliminated: it is active, unassigned and not
+/// frozen.
+def candidate : solver τ γ → ℕ → bool where
+  candidate s v =
+    is_active s v && value s (positive v) == Unassigned &&
+      default 0 (Array.get (frozen s) v) == 0
+
+/// A round.
+section Rounds
+
+/// Eliminate what can be among at most `k` variables taken from the heap,
+/// ordered by the occurrence counts `counts`, which each elimination
+/// updates, under the bound `bound` and the limits `widest` and `busiest` of
+/// [`eliminate_variable`], until the literals read reach `limit` or a
+/// resolvent of fewer than two literals appears, which is returned, with
+/// whether the heap ran out, so that every candidate was tried.
+fun eliminate_from : ℕ → solver τ γ → Occurrence.occurrences → Stamp.stamps → Array.array ℕ →
+    Keyed.keyed_heap → ℕ → ℕ → ℕ → ℕ → ℕ → solver τ γ × list (list ℕ × ℕ) × bool where
+  eliminate_from Zero s _ _ _ _ _ _ _ _ _ = (s, [], False) |
+  eliminate_from (Suc k) s lists marks counts heap bound widest busiest work limit =
+    if limit ≤? work then (s, [], False)
+    else
+      (case Keyed.pop fewer counts heap of
+         Nothing ⇒ (s, [], True)
+       | Just (v, rest) ⇒
+           if notb (candidate s v) then
+             eliminate_from k s lists marks counts rest bound widest busiest work limit
+           else
+             (let (s1, lists1, marks1, counts1, heap1, used, short) =
+                eliminate_variable s lists marks counts rest bound widest busiest (limit - work)
+                  v in
+              case short of
+                [] ⇒
+                  eliminate_from k s1 lists1 marks1 counts1 heap1 bound widest busiest
+                    (work + used) limit
+              | _ # _ ⇒ (s1, short, False)))
+
+/// Whether one of the `count` literals of the clause at `r` from position `k`
+/// on is over a variable out of the search.
+fun inactive_from : ℕ → Arena.arena → Array.array bool → ℕ → ℕ → bool where
+  inactive_from Zero _ _ _ _ = False |
+  inactive_from (Suc count) a active r k =
+    notb (default True (Array.get active (variable (Arena.literal a r k)))) ||
+      inactive_from count a active r (Suc k)
+
+/// Delete every live learned clause from the reference `r` on over a
+/// variable out of the search, visiting at most `remaining` clauses.
+fun purge_from : ℕ → solver τ γ → ℕ → solver τ γ where
+  purge_from Zero s _ = s |
+  purge_from (Suc remaining) s r =
+    let a = arena s in
+    if Arena.limit a ≤? r then s
+    else
+      let following = Arena.next a r in
+      let stale =
+        notb (Arena.garbage a r) && Arena.redundant a r &&
+          inactive_from (Arena.size a r) a (active s) r 0 in
+      purge_from remaining (if stale then delete_clause s r else s) following
+
+/// One round under the bound `bound` and the limits `widest` and `busiest`
+/// of [`eliminate_variable`], reading at most about `effort` literals. The
+/// result is the engine and whether the round tried every candidate.
+/// Nothing changes unless the engine is consistent, at the root level, at
+/// the propagation fixpoint, and every root-level literal has its unit
+/// clause in the log, theory literals included.
+def eliminate_round : solver τ γ → ℕ → ℕ → ℕ → ℕ → solver τ γ × bool where
+  eliminate_round s effort bound widest busiest =
+    let ready =
+      notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+        fixed s == assigned s && Substitute.explained_from (assigned s) s 0 in
+    if notb ready then (s, False)
+    else
+      let s0 = Simplify.simplify s in
+      let n = variables s0 in
+      let lists = Occurrence.build (arena s0) n in
+      let marks = Stamp.make_stamps (n + n) in
+      let counts = occurrences_from n lists (Array.make n 0) 0 in
+      let heap = Keyed.full fewer counts n in
+      let (s1, short, completed) =
+        eliminate_from (n + effort) s0 lists marks counts heap bound widest busiest 0 effort in
+      let extent = Arena.limit (arena s1) in
+      let s2 = purge_from extent s1 Arena.first in
+      let w = Watch.rebuild n (arena s2) in
+      let s3 = Substitute.place_short (reverse short) (with_watches w s2) in
+      let s4 = (if inconsistent s3 then s3 else Probe.settle_root s3) in
+      (s4, completed)
+
+/// Eliminate the variables whose resolvents outnumber their clauses by at
+/// most the bound of the rounds completed so far, under the limits of the
+/// parameters, reading at most about `effort` literals, and count the round
+/// if it tried every candidate.
+def eliminate : solver τ γ → ℕ → solver τ γ where
+  eliminate s effort =
+    let o = parameters s in
+    let bound = grown_bound (completed_eliminations (counts s)) (elimination_bound o) 0 in
+    let widest = elimination_resolvent_size o in
+    let busiest = elimination_occurrences o in
+    let (s1, completed) = eliminate_round s effort bound widest busiest in
+    if completed then
+      (let c = counts s1 in
+       with_counts (with_completed_eliminations (Suc (completed_eliminations c)) c) s1)
+    else s1

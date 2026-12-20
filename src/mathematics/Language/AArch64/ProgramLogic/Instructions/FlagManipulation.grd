@@ -1,0 +1,460 @@
+/// Flag-manipulation instructions on the Sail-generated Arm specification.
+///
+/// AXFLAG and XAFLAG convert the condition flags between two formats, SETF8 and SETF16 set `N`,
+/// `Z` and `V` from the low byte or halfword of a register and leave `C`, and RMIF copies four
+/// bits of a rotated register into the flags that a mask selects. Each instruction
+/// reads the condition flags `NZCV` and rewrites some or all of them; none of them writes a
+/// general-purpose register. CFINV, the fifth instruction of the extension, is in
+/// [`theory@Language.AArch64.ProgramLogic.Instructions.Flags`], which also shows that the
+/// source-ordered reads and writes of AXFLAG and XAFLAG are one modification of the process state
+/// ([`execute_axflag_modify`] and [`execute_xaflag_modify`]).
+///
+/// Every rule is a weakest-precondition entailment of
+/// [`theory@Logic.Separation.Language.Program`]: from exclusive ownership of the flags, holding
+/// `old`, and the postcondition once they hold the new flags, the instruction runs and the frame
+/// is preserved. The new flags are given by a function of the old flags ([`axflag_flags`],
+/// [`xaflag_flags`], [`setf8_flags`], [`setf16_flags`] and [`rmif_flags`]); the SETF and RMIF
+/// rules read their source register, which the precondition forces, as the rules of
+/// [`theory@Language.AArch64.ProgramLogic.Accessors`] do. All of them rest on
+/// [`ResourceHeap.wp_modify_flags`], which turns an arbitrary modification of the process state
+/// that agrees on the owned flags with an update of those flags into a rule. The decoders'
+/// extension checks are not modelled.
+///
+/// The `wp_decode_*` rules add the decoder: the precondition forces the feature vector
+/// ([`ResourceHeap.wp_feature_probe`]) with a true entry for the extension that the decoder
+/// requires.
+theory Language.AArch64.ProgramLogic.Instructions.FlagManipulation where
+
+open import Algebra.Numeral
+open import Algebra.Ring.Basic
+open import Algebra.Separation.Basic
+open import Arithmetic.Natural.Basic
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.Boolean.Bitwise
+open import Data.Boolean.Equality
+open import Data.Lens.Basic
+open import Data.Map
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+import Data.Prompt.Basic as Prompt
+open import Data.Word.Bit
+open import Data.Word.Bitwise
+open import Data.Word.Digits
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Instructions.Decoder
+open import Language.AArch64.ProgramLogic.Instructions.Flags
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Features
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Core
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The condition flags `NZCV` after AXFLAG: `N` and `V` are cleared, `Z` becomes `Z ∨ V`, and `C`
+/// becomes `C ∧ ¬V`.
+def axflag_flags : word 4 → word 4 where
+  axflag_flags flags =
+    condition_flags 0 (flags[2 : 2] OR flags[0 : 0]) (flags[1 : 1] AND NOT flags[0 : 0]) 0
+
+/// The condition flags `NZCV` after XAFLAG: `N` becomes `¬C ∧ ¬Z`, `Z` becomes `Z ∧ C`, `C`
+/// becomes `C ∨ Z`, and `V` becomes `¬C ∧ Z`.
+def xaflag_flags : word 4 → word 4 where
+  xaflag_flags flags =
+    condition_flags (NOT flags[1 : 1] AND NOT flags[2 : 2]) (flags[2 : 2] AND flags[1 : 1])
+      (flags[1 : 1] OR flags[2 : 2]) (NOT flags[1 : 1] AND flags[2 : 2])
+
+/// The condition flags after SETF8 of the low word `value` of a register, from the flags `old`:
+/// `N` is bit 7, `Z` says that the low byte is zero, `V` is bit 8 exclusive-or bit 7, and `C` is
+/// unchanged.
+def setf8_flags : word 32 → word 4 → word 4 where
+  setf8_flags value old =
+    condition_flags value[7 : 7] (boolean_word (resize value == (zeros : word 8))) old[1 : 1]
+      (value[8 : 8] XOR value[7 : 7])
+
+/// The condition flags after SETF16 of the low word `value` of a register, from the flags `old`:
+/// `N` is bit 15, `Z` says that the low halfword is zero, `V` is bit 16 exclusive-or bit 15, and
+/// `C` is unchanged.
+def setf16_flags : word 32 → word 4 → word 4 where
+  setf16_flags value old =
+    condition_flags value[15 : 15] (boolean_word (resize value == (zeros : word 16))) old[1 : 1]
+      (value[16 : 16] XOR value[15 : 15])
+
+/// The exclusive disjunction of two one-digit subranges, read as a digit, says whether the two
+/// digits differ: the overflow flag of [`setf8_flags`] and [`setf16_flags`] is the Boolean test the
+/// specification writes.
+lemma word_boolean_xor_subrange:
+  fixes x : word α
+    and α : {dimension}
+  shows word_boolean (x[i : i] XOR x[j : j] : word 1) = (x[i] ≠? x[j])
+by (simp only: boolean_word_bit[symmetric] word_boolean.def bit_word_xor;
+  simp only: word_boolean.def[symmetric] word_boolean_boolean_word;
+  cases x[i]; cases x[j]; simp add: unequal.def exclusive_or.def)
+
+/// The four bits that RMIF selects: those of the register `value` concatenated with itself,
+/// starting at bit `lsb`.
+def rmif_rotated : ℕ → word 64 → word 4 where
+  rmif_rotated lsb value = ((resize (value ∥ value) : word 128)[lsb + 3 : lsb] : word 4)
+
+/// The condition flags after RMIF with rotation `lsb` and mask `mask` of the register `value`,
+/// from the flags `old`: each flag whose mask bit is set takes the corresponding bit of the
+/// rotated register, and the others keep their value.
+def rmif_flags : ℕ → word 4 → word 64 → word 4 → word 4 where
+  rmif_flags lsb mask value old =
+    let rotated = rmif_rotated lsb value in
+    condition_flags
+      (if (mask[3 : 3] : word 1) == 1 then rotated[3 : 3] else old[3 : 3])
+      (if (mask[2 : 2] : word 1) == 1 then rotated[2 : 2] else old[2 : 2])
+      (if (mask[1 : 1] : word 1) == 1 then rotated[1 : 1] else old[1 : 1])
+      (if (mask[0 : 0] : word 1) == 1 then rotated[0 : 0] else old[0 : 0])
+
+/// Modifying a well-behaved register by the identity does nothing.
+lemma modify_register_identity:
+    fixes r : lens σ α
+  assumes very_well_behaved r
+    shows (modify_register r (λx. x) : sail σ μ ε φ ξ unit) = pure ()
+using assms
+by (ext; auto simp: modify_register.def write_register.def read_register.def Expression.bind.def
+  modify.def get.def Expression.pure.def Prompt.bind_pure very_well_behaved.def)
+
+/// A conditional modification of a well-behaved register is a modification by the function or by
+/// the identity.
+lemma when_modify_register:
+  assumes very_well_behaved r
+    shows (when c (modify_register r f) : sail σ μ ε φ ξ unit) =
+      modify_register r (if c then f else λx. x)
+proof (cases c)
+  case True
+  show ?thesis
+    by (simp add: True)
+next
+  case False
+  show ?thesis
+    by (simp add: False modify_register_identity[OF assms])
+qed
+
+/// Setting the negative, zero and overflow flags of a process state whose carry flag is `c`
+/// sets its four flags to the bits `negative`, `zero`, `c` and `overflow`, the carry flag
+/// being unchanged.
+lemma flags_modify_carry_kept:
+    fixes processor : Types.process_state
+      and n z v : bool
+      and negative zero overflow c : word 1
+  assumes Types.carry processor = word_boolean c
+      and negative = boolean_word n
+      and zero = boolean_word z
+      and overflow = boolean_word v
+    shows (Types.with_overflow v ∘ Types.with_zero z ∘ Types.with_negative n) processor =
+      with_condition_flags (condition_flags negative zero c overflow) processor
+using assms
+by (subst add: Types.process_state.eta[symmetric,
+    of ((Types.with_overflow v ∘ Types.with_zero z ∘ Types.with_negative n) processor)]
+  Types.process_state.eta[symmetric,
+    of (with_condition_flags (condition_flags negative zero c overflow) processor)];
+  simp add: Function.Basic.compose.def with_condition_flags.def flags_negative_bit
+    flags_zero_bit flags_carry_bit flags_overflow_bit)
+
+/// Setting each of the four flags of a process state to a bit of `rotated`, when its condition
+/// holds, sets the flags to that bit or to the bit of the old flags `old` that the process state
+/// has.
+lemma flags_modify_selected:
+    fixes processor : Types.process_state
+      and c3 c2 c1 c0 : bool
+      and rotated old : word 4
+  assumes Types.negative processor = word_boolean old[3 : 3]
+      and Types.zero processor = word_boolean old[2 : 2]
+      and Types.carry processor = word_boolean old[1 : 1]
+      and Types.overflow processor = word_boolean old[0 : 0]
+    shows ((if c0 then Types.with_overflow (word_boolean rotated[0 : 0]) else λp. p) ∘
+        (if c1 then Types.with_carry (word_boolean rotated[1 : 1]) else λp. p) ∘
+        (if c2 then Types.with_zero (word_boolean rotated[2 : 2]) else λp. p) ∘
+        (if c3 then Types.with_negative (word_boolean rotated[3 : 3]) else λp. p)) processor =
+      with_condition_flags
+        (condition_flags (if c3 then rotated[3 : 3] else old[3 : 3])
+          (if c2 then rotated[2 : 2] else old[2 : 2])
+          (if c1 then rotated[1 : 1] else old[1 : 1])
+          (if c0 then rotated[0 : 0] else old[0 : 0])) processor
+using assms
+by (subst add: Types.process_state.eta[symmetric,
+    of (((if c0 then Types.with_overflow (word_boolean rotated[0 : 0]) else λp. p) ∘
+      (if c1 then Types.with_carry (word_boolean rotated[1 : 1]) else λp. p) ∘
+      (if c2 then Types.with_zero (word_boolean rotated[2 : 2]) else λp. p) ∘
+      (if c3 then Types.with_negative (word_boolean rotated[3 : 3]) else λp. p)) processor)]
+  Types.process_state.eta[symmetric,
+    of (with_condition_flags
+      (condition_flags (if c3 then rotated[3 : 3] else old[3 : 3])
+        (if c2 then rotated[2 : 2] else old[2 : 2])
+        (if c1 then rotated[1 : 1] else old[1 : 1])
+        (if c0 then rotated[0 : 0] else old[0 : 0])) processor)];
+  cases c3; cases c2; cases c1; cases c0;
+  simp add: Function.Basic.compose.def with_condition_flags.def flags_negative_bit
+    flags_zero_bit flags_carry_bit flags_overflow_bit)
+
+/// SETF16 selects the halfword branch of the specification because the bit position 15 differs
+/// from 7.
+lemma fifteen_not_seven:
+  shows ((15 : ℕ) == 7) = False
+by simp
+
+context ResourceHeap where
+  include Notation
+
+  /// AXFLAG needs the exclusively owned flags and the postcondition once they hold the converted
+  /// flags.
+  lemma wp_execute_axflag:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and old : word 4
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and consumed: P ⊢ NZCV ↦[full] old ⋆ (NZCV ↦[full] axflag_flags old −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential execute_axflag {Q}
+  by (simp only: execute_axflag_modify;
+    rule wp_modify_flags[OF exclusive consumed];
+    auto simp: with_condition_flags.def boolean_word_bit axflag_flags.def flags_negative_bit flags_zero_bit
+      flags_carry_bit flags_overflow_bit)
+
+  /// XAFLAG needs the exclusively owned flags and the postcondition once they hold the converted
+  /// flags.
+  lemma wp_execute_xaflag:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and old : word 4
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and consumed: P ⊢ NZCV ↦[full] old ⋆ (NZCV ↦[full] xaflag_flags old −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential execute_xaflag {Q}
+  by (simp only: execute_xaflag_modify;
+    rule wp_modify_flags[OF exclusive consumed];
+    auto simp: with_condition_flags.def boolean_word_bit xaflag_flags.def flags_negative_bit flags_zero_bit
+      flags_carry_bit flags_overflow_bit)
+
+  /// SETF8 of a register whose low word the precondition forces to be `value` needs the
+  /// exclusively owned flags and the postcondition once they hold the flags of the low byte.
+  lemma wp_execute_setf_eight:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and old : word 4
+        and value : word 32
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = value
+        and consumed: P ⊢ NZCV ↦[full] old ⋆ (NZCV ↦[full] setf8_flags value old −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (execute_setf 7 (unsigned rn)) {Q}
+  by (simp only: execute_setf.def equal_refl bool.case.simps let_in.def modify_register_then
+      modify_register.def[symmetric] modify_register_pair_then[OF pstate_very_well_behaved]
+      modify_register_modify_register[OF pstate_very_well_behaved] sequential_bind;
+    rule Logic.program_weakest_bind;
+    rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_source];
+    rule wp_modify_flags[OF exclusive consumed];
+    intro; simp only: setf8_flags.def Function.Basic.compose_assoc;
+    rule flags_modify_carry_kept; auto simp: boolean_word_bit word_boolean_xor_subrange)
+
+  /// SETF16 of a register whose low word the precondition forces to be `value` needs the
+  /// exclusively owned flags and the postcondition once they hold the flags of the low halfword.
+  lemma wp_execute_setf_sixteen:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and old : word 4
+        and value : word 32
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = value
+        and consumed: P ⊢ NZCV ↦[full] old ⋆ (NZCV ↦[full] setf16_flags value old −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (execute_setf 15 (unsigned rn)) {Q}
+  by (simp only: execute_setf.def fifteen_not_seven bool.case.simps let_in.def modify_register_then
+      modify_register.def[symmetric] modify_register_pair_then[OF pstate_very_well_behaved]
+      modify_register_modify_register[OF pstate_very_well_behaved] sequential_bind;
+    rule Logic.program_weakest_bind;
+    rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_source];
+    rule wp_modify_flags[OF exclusive consumed];
+    intro; simp only: setf16_flags.def Function.Basic.compose_assoc;
+    rule flags_modify_carry_kept; auto simp: boolean_word_bit word_boolean_xor_subrange)
+
+  /// RMIF of a register that the precondition forces to be `value` needs the exclusively owned
+  /// flags and the postcondition once they hold the flags that the mask selects from the rotated
+  /// register.
+  lemma wp_execute_rmif:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and lsb : ℕ
+        and mask old : word 4
+        and rn : word 5
+        and value : word 64
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = value
+        and consumed: P ⊢ NZCV ↦[full] old ⋆
+          (NZCV ↦[full] rmif_flags lsb mask value old −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (execute_rmif lsb mask (unsigned rn)) {Q}
+  by (simp only: execute_rmif.def let_in.def sequential_bind modify_register.def[symmetric]
+      when_modify_register[OF pstate_very_well_behaved];
+    rule Logic.program_weakest_bind;
+    rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_source];
+    simp only: modify_register_pair_then[OF pstate_very_well_behaved]
+      modify_register_modify_register[OF pstate_very_well_behaved];
+    rule wp_modify_flags[OF exclusive consumed];
+    intro; simp only: rmif_flags.def rmif_rotated.def let_in.def subrange_equal_one;
+    simp only: word_boolean_subrange[symmetric]; rule flags_modify_selected; auto)
+
+  /// Decoded AXFLAG when the flag-format extension is implemented:
+  /// [`ResourceHeap.wp_execute_axflag`] on the flags.
+  lemma wp_decode_axflag:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and c_rm : word 4
+        and old : word 4
+        and Q : unit → set (machine_resource π)
+    assumes forced: P ⊩[machine_interp full] (State.feature_impl ∘ fst) = features
+        and present: feature_present features Types.FlagManipulation2
+        and exclusive: exclusive join full
+        and consumed: P ⊢ NZCV ↦[full] old ⋆ (NZCV ↦[full] axflag_flags old −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_axflag c_rm) {Q}
+  proof -
+    show ?thesis
+      by (simp only: decode_axflag.def have_flag_format_ext.def;
+        rule wp_feature_gate[OF forced present];
+        rule wp_execute_axflag[OF exclusive consumed])
+  qed
+
+  /// Decoded XAFLAG when the flag-format extension is implemented:
+  /// [`ResourceHeap.wp_execute_xaflag`] on the flags.
+  lemma wp_decode_xaflag:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and c_rm : word 4
+        and old : word 4
+        and Q : unit → set (machine_resource π)
+    assumes forced: P ⊩[machine_interp full] (State.feature_impl ∘ fst) = features
+        and present: feature_present features Types.FlagManipulation2
+        and exclusive: exclusive join full
+        and consumed: P ⊢ NZCV ↦[full] old ⋆ (NZCV ↦[full] xaflag_flags old −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_xaflag c_rm) {Q}
+  proof -
+    show ?thesis
+      by (simp only: decode_xaflag.def have_flag_format_ext.def;
+        rule wp_feature_gate[OF forced present];
+        rule wp_execute_xaflag[OF exclusive consumed])
+  qed
+
+  /// Decoded SETF8 when the flag-manipulation extension is implemented, with `sf` and `sz` as
+  /// the encoding requires: [`ResourceHeap.wp_execute_setf_eight`] on the flags.
+  lemma wp_decode_setf_eight:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and sz sf : word 1
+        and old : word 4
+        and value : word 32
+        and Q : unit → set (machine_resource π)
+    assumes forced: P ⊩[machine_interp full] (State.feature_impl ∘ fst) = features
+        and present: feature_present features Types.FlagManipulation
+        and narrow: sf = 0
+        and size: sz = 0
+        and exclusive: exclusive join full
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = value
+        and consumed: P ⊢ NZCV ↦[full] old ⋆ (NZCV ↦[full] setf8_flags value old −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_setf rn sz sf) {Q}
+  proof -
+    have accepted: (sf ≠? 0) = False
+      by (simp add: narrow)
+    have selected: (sz == 1) = False
+      by (simp add: size zero_ne_one)
+    show ?thesis
+      by (simp only: decode_setf.def have_flag_manipulate_ext.def;
+        rule wp_feature_field_gate[OF forced present accepted];
+        simp only: let_in.def selected bool.case.simps;
+        rule wp_execute_setf_eight[OF exclusive read_source consumed])
+  qed
+
+  /// Decoded SETF16 when the flag-manipulation extension is implemented, with `sf` and `sz` as
+  /// the encoding requires: [`ResourceHeap.wp_execute_setf_sixteen`] on the flags.
+  lemma wp_decode_setf_sixteen:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and sz sf : word 1
+        and old : word 4
+        and value : word 32
+        and Q : unit → set (machine_resource π)
+    assumes forced: P ⊩[machine_interp full] (State.feature_impl ∘ fst) = features
+        and present: feature_present features Types.FlagManipulation
+        and narrow: sf = 0
+        and size: sz = 1
+        and exclusive: exclusive join full
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = value
+        and consumed: P ⊢ NZCV ↦[full] old ⋆ (NZCV ↦[full] setf16_flags value old −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_setf rn sz sf) {Q}
+  proof -
+    have accepted: (sf ≠? 0) = False
+      by (simp add: narrow)
+    have selected: (sz == 1) = True
+      by (simp add: size zero_ne_one)
+    show ?thesis
+      by (simp only: decode_setf.def have_flag_manipulate_ext.def;
+        rule wp_feature_field_gate[OF forced present accepted];
+        simp only: let_in.def selected bool.case.simps;
+        rule wp_execute_setf_sixteen[OF exclusive read_source consumed])
+  qed
+
+  /// Decoded RMIF when the flag-manipulation extension is implemented and `sf` is set:
+  /// [`ResourceHeap.wp_execute_rmif`] at the rotation `imm6`.
+  lemma wp_decode_rmif:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and mask old : word 4
+        and rn : word 5
+        and imm6 : word 6
+        and sf : word 1
+        and value : word 64
+        and Q : unit → set (machine_resource π)
+    assumes forced: P ⊩[machine_interp full] (State.feature_impl ∘ fst) = features
+        and present: feature_present features Types.FlagManipulation
+        and wide: sf = 1
+        and exclusive: exclusive join full
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = value
+        and consumed: P ⊢ NZCV ↦[full] old ⋆
+          (NZCV ↦[full] rmif_flags (unsigned imm6) mask value old −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_rmif mask rn imm6 sf) {Q}
+  proof -
+    have accepted: (sf ≠? 1) = False
+      by (simp add: wide)
+    show ?thesis
+      by (simp only: decode_rmif.def have_flag_manipulate_ext.def;
+        rule wp_feature_field_gate[OF forced present accepted];
+        simp only: let_in.def;
+        rule wp_execute_rmif[OF exclusive read_source consumed])
+  qed
+end

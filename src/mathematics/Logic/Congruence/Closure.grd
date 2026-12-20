@@ -1,0 +1,356 @@
+/// Congruence closure of ground equations by union–find and a signature
+/// table.
+///
+/// [`close`] searches for the [congruence closure][`Logic.Congruence.Basic.congruent`]
+/// of equations between nodes of a [term table][`type@Logic.Congruence.Basic.term_table`].
+/// It follows the incremental approach of Nieuwenhuis and Oliveras (2007),
+/// using [union–find][`type@Data.UnionFind.Basic.union_find`] to represent
+/// classes. A node’s *signature* consists of its symbol and the representatives
+/// of its arguments. An [AVL tree][`type@Data.Tree.Search.AVL.avl_tree`]
+/// indexes nodes by signature. A representative’s *use list* records the
+/// nodes with an argument in its class.
+///
+/// Each application $f(a_1,\ldots,a_n)$ has an [output][`output_at`]. For
+/// [`close`], the node itself is its output and its signature is its normal
+/// form. The more general [`normalise`] also handles commutative, idempotent
+/// symbols. It sorts the argument representatives, removes duplicates and
+/// returns the representative itself when only one remains.
+///
+/// [`merge`] joins distinct classes by size and recalculates normal forms for
+/// applications using the smaller class. Matching signatures give pending
+/// equations between outputs. A labelled forest edge records the reason
+/// for each union. [`propagate`] processes at most one pending equation per
+/// unit of fuel, including equations already satisfied.
+///
+/// [`classes_merge`] identifies the partition update with union by size.
+/// [`count_classes_close`] proves that the element count is preserved.
+/// For in-range endpoints, [`well_formed_classes_merge`] preserves the
+/// union–find invariant and [`represents_classes_merge`] accounts for the
+/// new equation. These results concern the partition. The decision procedure
+/// checks proposed proofs and models independently.
+theory Logic.Congruence.Closure where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Sort.By
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+import Data.Tree.Basic as Tree
+import Data.Tree.Search.AVL as AVL
+open import Data.UnionFind.Basic as UnionFind
+import Data.UnionFind.Equivalence as Equivalence
+import Data.UnionFind.Invariant as Partition
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Congruence.Basic
+open import Order.Linear
+
+/// The state of the algorithm.
+section State
+
+/// Why two elements were found equal.
+data reason =
+  /// The hypothesis at the given position, read in either direction.
+    Hypothesis ℕ
+  /// The two elements are the outputs of applications of one normal form, or
+  /// an application's output and the element it equals.
+  | Congruence
+
+/// The state of congruence closure over a table of applications.
+structure closure σ = Closure
+  /// The classes of the elements found equal.
+  classes : union_find,
+  /// Each signature present, mapped to an application having it. Entries
+  /// whose arguments are no longer all representatives are stale and never
+  /// looked up again.
+  signatures : AVL.avl_tree (node σ) ℕ,
+  /// For each representative, the applications with an argument in its
+  /// class.
+  uses : array (list ℕ),
+  /// The proof forest: the edge from each element towards the root of its
+  /// tree, labelled with why its two ends are equal, or `Nothing` at a root.
+  forest : array (maybe (ℕ × reason)),
+  /// The equations found but not yet merged, each with its reason.
+  pending : list (ℕ × ℕ × reason)
+
+/// The normal form of an application under a partition.
+data normal_form σ =
+  /// A signature, which the applications it makes equal share.
+    Signature (node σ)
+  /// An element that the application equals.
+  | Element ℕ
+
+/// The law of a symbol, which decides the normal forms of its applications.
+data law =
+  /// No law: an application's normal form is its signature.
+    Free
+  /// An application depends only on the set of its arguments, as for a
+  /// commutative, idempotent operation such as conjunction: its normal form
+  /// applies the symbol to the representatives of its arguments, sorted and
+  /// without repetition, and an application whose arguments all lie in one
+  /// class equals that class.
+  | Semilattice
+
+/// The signature of a node under a partition: its symbol applied to the
+/// representatives of its arguments.
+fun signature : union_find → node σ → node σ where
+  signature classes (Apply f xs) = Apply f (List.map (UnionFind.find classes) xs)
+
+/// Drop each entry of a list equal to the entry before it, so that a sorted
+/// list keeps one copy of each entry.
+fun collapse_repeats : list ℕ → list ℕ where
+  collapse_repeats [] = [] |
+  collapse_repeats [x] = [x] |
+  collapse_repeats (x # y # rest) =
+    (if x == y then collapse_repeats (y # rest) else x # collapse_repeats (y # rest))
+
+/// The representatives of the elements `xs` under a partition, sorted and
+/// without repetition: the arguments of an application of a commutative,
+/// idempotent symbol under the partition.
+def representative_set : union_find → list ℕ → list ℕ where
+  representative_set classes xs =
+    collapse_repeats (sort_by (λu w. u ≤? w) (List.map (UnionFind.find classes) xs))
+
+/// The normal form of an application under a partition, by the law of its
+/// symbol: the signature of an application of a free symbol, and for a
+/// commutative, idempotent symbol the class of its arguments when they lie
+/// in one, and otherwise the symbol applied to their representative set.
+fun normalise : (σ → law) → union_find → node σ → normal_form σ where
+  normalise laws classes (Apply f xs) =
+    (case laws f of
+       Free ⇒ Signature (signature classes (Apply f xs))
+     | Semilattice ⇒
+         (let key = representative_set classes xs in
+          case key of
+            [r] ⇒ Element r
+          | _ ⇒ Signature (Apply f key)))
+
+/// The element that the application at index `k` equals: its entry among
+/// the outputs, or `k` itself beyond them, so that a term table, without
+/// outputs, has each node as its own.
+def output_at : array ℕ → ℕ → ℕ where
+  output_at outputs k = default k (get outputs k)
+
+/// Add an application to the use list of an element; an element outside the
+/// partition has none.
+def add_use : array (list ℕ) → ℕ → ℕ → array (list ℕ) where
+  add_use uses x k = (case get uses x of Nothing ⇒ uses | Just us ⇒ set uses x (k # us))
+
+/// Add an application to the use lists of each of its arguments.
+fun add_uses : array (list ℕ) → ℕ → list ℕ → array (list ℕ) where
+  add_uses uses k [] = uses |
+  add_uses uses k (x # xs) = add_uses (add_use uses x k) k xs
+
+/// The hypotheses, as pending equations, each labelled with its position.
+fun hypotheses : ℕ → list (ℕ × ℕ) → list (ℕ × ℕ × reason) where
+  hypotheses i [] = [] |
+  hypotheses i ((a, b) # E) = (a, b, Hypothesis i) # hypotheses (Suc i) E
+
+/// Enter at most `fuel` applications of the table from index `k` on, each in
+/// the use lists of its arguments and under its normal form by the symbols'
+/// `laws`: an application equal to an element, or whose signature is
+/// already present, waits to be merged with it, and any other is entered
+/// under its signature. The table and the outputs are read by index, so
+/// they are left as they are for the merges.
+fun enter_nodes : decidable_order σ ⇒ (σ → law) → term_table σ → array ℕ → ℕ → ℕ → closure σ →
+    closure σ where
+  enter_nodes laws table outputs k Zero state = state |
+  enter_nodes laws table outputs k (Suc fuel) (Closure classes signatures uses forest pending) =
+    (case get table k of
+       Nothing ⇒ Closure classes signatures uses forest pending
+     | Just n ⇒
+         (let used = add_uses uses k (arguments n) in
+          case normalise laws classes n of
+            Element e ⇒
+              enter_nodes laws table outputs (Suc k) fuel
+                (Closure classes signatures used forest
+                   ((output_at outputs k, e, Congruence) # pending))
+          | Signature s ⇒
+              (case AVL.lookup s signatures of
+                 Just j ⇒
+                   enter_nodes laws table outputs (Suc k) fuel
+                     (Closure classes signatures used forest
+                        ((output_at outputs k, output_at outputs j, Congruence) # pending))
+               | Nothing ⇒
+                   enter_nodes laws table outputs (Suc k) fuel
+                     (Closure classes (AVL.update s k signatures) used forest pending))))
+
+/// The state before any merge over `n` elements: singleton classes, every
+/// application entered, and the hypotheses pending.
+def start : decidable_order σ ⇒ (σ → law) → ℕ → term_table σ → array ℕ → list (ℕ × ℕ) →
+    closure σ where
+  start laws n table outputs E =
+    enter_nodes laws table outputs Zero (Array.length table)
+      (Closure (singletons n) Tree.Leaf (make n []) (make n Nothing) (hypotheses Zero E))
+
+/// Merging classes.
+section Merging
+
+/// Reverse the path of the proof forest from `x` to its root, giving `x` the
+/// edge `edge`, so that `x` becomes the root of its tree before it is linked
+/// beneath another element. At most `fuel` edges are reversed.
+fun reroot : ℕ → array (maybe (ℕ × reason)) → ℕ → maybe (ℕ × reason) →
+    array (maybe (ℕ × reason)) where
+  reroot Zero forest x edge = set forest x edge |
+  reroot (Suc fuel) forest x edge =
+    (case get forest x of
+       Just (Just (p, why)) ⇒ reroot fuel (set forest x edge) p (Just (x, why))
+     | _ ⇒ set forest x edge)
+
+/// Re-enter the applications using a class that has just been attached
+/// beneath the representative `root`, under their new normal forms. An
+/// application equal to an element, or whose new signature is already
+/// present, waits to be merged with it; any other is entered under its
+/// signature and joins the use list of `root`.
+fun relocate : decidable_order σ ⇒ (σ → law) → term_table σ → array ℕ → ℕ → list ℕ →
+    closure σ → closure σ where
+  relocate laws table outputs root [] state = state |
+  relocate laws table outputs root (u # us) (Closure classes signatures uses forest pending) =
+    (case get table u of
+       Nothing ⇒
+         relocate laws table outputs root us (Closure classes signatures uses forest pending)
+     | Just n ⇒
+         (case normalise laws classes n of
+            Element e ⇒
+              relocate laws table outputs root us
+                (Closure classes signatures uses forest
+                   ((output_at outputs u, e, Congruence) # pending))
+          | Signature s ⇒
+              (case AVL.lookup s signatures of
+                 Just j ⇒
+                   relocate laws table outputs root us
+                     (Closure classes signatures uses forest
+                        ((output_at outputs u, output_at outputs j, Congruence) # pending))
+               | Nothing ⇒
+                   relocate laws table outputs root us
+                     (Closure classes (AVL.update s u signatures) (add_use uses root u) forest
+                        pending))))
+
+/// Merge the classes of `a` and `b`, which `why` shows equal. The
+/// representative of the smaller class is attached beneath that of the
+/// larger, the proof forest gains the edge from `a` to `b`, and the
+/// applications using the smaller class are re-entered under their new
+/// normal forms. Elements already in one class leave the state unchanged.
+fun merge : decidable_order σ ⇒ (σ → law) → term_table σ → array ℕ → closure σ → ℕ → ℕ →
+    reason → closure σ where
+  merge laws table outputs (Closure classes signatures uses forest pending) a b why =
+    (let ra = UnionFind.find classes a in
+     let rb = UnionFind.find classes b in
+     if ra == rb then Closure classes signatures uses forest pending
+     else
+       (let (child, root) =
+          (if size_at classes ra <? size_at classes rb then (ra, rb) else (rb, ra)) in
+        let moved = (case get uses child of Nothing ⇒ [] | Just us ⇒ us) in
+        relocate laws table outputs root moved
+          (Closure (link classes child root) signatures (set uses child [])
+             (reroot (Array.length forest) forest a (Just (b, why))) pending)))
+
+/// Merge pending equations until none remain, at most `fuel` of them.
+fun propagate : decidable_order σ ⇒ (σ → law) → ℕ → term_table σ → array ℕ → closure σ →
+    closure σ where
+  propagate laws Zero table outputs state = state |
+  propagate laws (Suc fuel) table outputs (Closure classes signatures uses forest []) =
+    Closure classes signatures uses forest [] |
+  propagate laws (Suc fuel) table outputs
+      (Closure classes signatures uses forest ((a, b, why) # rest)) =
+    propagate laws fuel table outputs
+      (merge laws table outputs (Closure classes signatures uses forest rest) a b why)
+
+/// Process at most `fuel` equations, treating every symbol as free and each
+/// node as its own output. The resulting state may still have pending work.
+def close : decidable_order σ ⇒ ℕ → term_table σ → list (ℕ × ℕ) → closure σ where
+  close fuel table E =
+    propagate (λf. Free) fuel table empty (start (λf. Free) (Array.length table) table empty E)
+
+/// Test whether the pending list is empty.
+def complete : closure σ → bool where
+  complete state = (case pending state of [] ⇒ True | _ ⇒ False)
+
+section Partition correspondence
+
+/// Registering applications changes signatures, use lists and pending work,
+/// while retaining the exact current union–find partition.
+lemma classes_enter_nodes:
+  fixes σ : {decidable_order}
+  shows classes (enter_nodes laws table outputs k fuel state) = classes state
+by (induct laws table outputs k fuel state rule: enter_nodes.induct) auto
+
+/// Relocating signatures and their users leaves the exact partition intact.
+lemma classes_relocate:
+  fixes σ : {decidable_order}
+  shows classes (relocate laws table outputs root users state) = classes state
+by (induct laws table outputs root users state rule: relocate.induct) auto
+
+/// Updating the signatures and proof forest leaves the partition obtained
+/// by a single union by size.
+lemma classes_merge:
+  fixes σ : {decidable_order}
+  shows classes (merge laws table outputs state a b why) = UnionFind.union (classes state) a b
+by (cases state) (auto simp: UnionFind.union.def classes_relocate)
+
+/// Initial registration leaves the singleton partition of the elements.
+lemma classes_start:
+  fixes σ : {decidable_order}
+  shows classes (start laws n table outputs E) = singletons n
+by (simp add: start.def classes_enter_nodes)
+
+/// A merge preserves the number of elements.
+lemma count_classes_merge:
+  fixes σ : {decidable_order}
+  shows count (classes (merge laws table outputs state a b why)) = count (classes state)
+by (simp add: classes_merge)
+
+/// Processing pending equations preserves the partition's element domain,
+/// including when fuel runs out with equations still pending.
+lemma count_classes_propagate:
+  fixes σ : {decidable_order}
+  shows count (classes (propagate laws fuel table outputs state)) = count (classes state)
+by (induct laws fuel table outputs state rule: propagate.induct)
+   (simp only: propagate.simps count_classes_merge; auto)
+
+/// The partition has one slot per node, regardless of the fuel or whether
+/// the equation endpoints are in range.
+lemma count_classes_close:
+  fixes σ : {decidable_order}
+  shows count (classes (close fuel table E)) = Array.length table
+by (simp add: close.def count_classes_propagate classes_start)
+
+/// The initial singleton partition satisfies the union–find invariant.
+lemma well_formed_classes_start:
+  fixes σ : {decidable_order}
+  shows Partition.well_formed (classes (start laws n table outputs E))
+using Partition.well_formed_singletons[of n]
+by (simp only: classes_start)
+
+/// A merge with both endpoints in range preserves the union–find invariant
+/// by the corresponding result for union by size.
+lemma well_formed_classes_merge:
+    fixes σ : {decidable_order}
+  assumes formed: Partition.well_formed (classes state)
+      and left: a < count (classes state)
+      and right: b < count (classes state)
+    shows Partition.well_formed (classes (merge laws table outputs state a b why))
+using Partition.well_formed_union[OF formed left right]
+by (simp only: classes_merge)
+
+/// The initial partition represents the equivalence generated by the empty list.
+lemma represents_classes_start:
+  fixes σ : {decidable_order}
+  shows Equivalence.represents (classes (start laws n table outputs E)) []
+using Equivalence.represents_singletons[of n]
+by (simp only: classes_start)
+
+/// For endpoints in range, merging adds the supplied equation to the list
+/// generating the represented equivalence.
+lemma represents_classes_merge:
+    fixes σ : {decidable_order}
+  assumes represented: Equivalence.represents (classes state) merged
+      and left: a < count (classes state)
+      and right: b < count (classes state)
+    shows Equivalence.represents (classes (merge laws table outputs state a b why))
+      (merged ++ [(a, b)])
+using Equivalence.represents_union[OF represented left right]
+by (simp only: classes_merge)

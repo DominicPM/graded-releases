@@ -1,0 +1,155 @@
+/// Splitting a term of a datatype into the cases of its constructors.
+///
+/// A class of a datatype sort that has no constructor application must
+/// sometimes be given one: when a selector or a tester is applied to it,
+/// or when its sort has finitely many values. The solver splits it on
+/// demand. [`send_exhaustive`] sends
+/// $\mathrm{is}_{c_1}\,t \lor \ldots \lor \mathrm{is}_{c_n}\,t$ over the
+/// testers of the constructors of the datatype of $t$, and once the search
+/// makes a tester $\mathrm{is}_c\,t$ true, [`send_expansion`] sends
+/// $\neg\mathrm{is}_c\,t \lor t = c\,x_1 \ldots x_k$ with fresh constants
+/// $x_i$ for the fields.
+///
+/// The leaf of an expansion names an inhabitant of each field sort, which
+/// the replay substitutes for the field when the tester fails, since a
+/// field sort may be empty: the term $t$ itself for a field of its own
+/// sort, and otherwise the inhabitant that the term table remembers. When
+/// a field sort has none, no expansion is sent. Both lemmas are recorded
+/// in the state and sent once: an exhaustion as the term with itself, and
+/// an expansion as the term with its tester.
+///
+/// A datatype with eta, one constructor $c$ whose fields are all named by
+/// selectors $f_i$, needs neither: [`send_eta`] sends
+/// $t = c\,(f_1\,t) \ldots (f_k\,t)$, whose fields are the selections of
+/// $t$ itself, so that no field sort needs an inhabitant. It is recorded
+/// as the term with that construction.
+theory Logic.SMT.Datatypes.Split where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.Datatypes.Certificate
+open import Logic.SMT.Datatypes.Lemmas
+open import Logic.SMT.Datatypes.Signature
+open import Logic.SMT.Datatypes.State
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Exhaustion.
+section Exhaustion
+
+/// The literals asserting the testers of `remaining` constructors from the
+/// number `c`, applied to the node `t`.
+fun tester_literals : workspace → ℕ → ℕ → ℕ → workspace × list ℕ where
+  tester_literals ws t c Zero = (ws, []) |
+  tester_literals ws t c (Suc remaining) =
+    (let (ws, r) = intern_node ws (Node (Tester c) [t] Boolean) in
+     let (ws, l) = literal ws r True in
+     let (ws, ls) = tester_literals ws t (Suc c) remaining in
+     (ws, l # ls))
+
+/// Send the exhaustion of the node `t` of a datatype sort, unless it has
+/// been sent; nothing for a node of another sort.
+def send_exhaustive : datatype_state → workspace → signature → ℕ → datatype_state × workspace where
+  send_exhaustive state ws s t =
+    (case datatype_code (sort_of (terms ws) t) of
+       Zero ⇒ (state, ws)
+     | Suc d ⇒
+         (if was_sent state t t then (state, ws)
+          else
+            (let (ws, ls) = tester_literals ws t (first_constructor s d) (constructor_count s d) in
+             (record_sent state t t, send_lemma ws s ls (Exhaustive t)))))
+
+/// Expansion.
+section Expansion
+
+/// The inhabitants of the sorts of `remaining` fields from position `k` of
+/// the constructor `c`, for an expansion of the node `t`: `t` for a field
+/// of its sort and the remembered inhabitant otherwise, or nothing when a
+/// field sort has none.
+fun field_inhabitants : table → signature → ℕ → ℕ → ℕ → ℕ → Maybe.maybe (list ℕ) where
+  field_inhabitants terms s t c k Zero = Maybe.Just [] |
+  field_inhabitants terms s t c k (Suc remaining) =
+    (case field_sort_at s c k of
+       Maybe.Nothing ⇒ Maybe.Nothing
+     | Maybe.Just field ⇒
+         (let w = (if field == sort_of terms t then Suc t else witness terms field) in
+          case w of
+            Zero ⇒ Maybe.Nothing
+          | Suc v ⇒
+              (case field_inhabitants terms s t c (Suc k) remaining of
+                 Maybe.Nothing ⇒ Maybe.Nothing
+               | Maybe.Just vs ⇒ Maybe.Just (v # vs))))
+
+/// Fresh constants for `remaining` fields from position `k` of the
+/// constructor `c`, of their sorts.
+fun fresh_fields : workspace → signature → ℕ → ℕ → ℕ → workspace × list ℕ where
+  fresh_fields ws s c k Zero = (ws, []) |
+  fresh_fields ws s c k (Suc remaining) =
+    (let field = Maybe.default Boolean (field_sort_at s c k) in
+     let (ws, x) = new_constant ws field in
+     let (ws, xs) = fresh_fields ws s c (Suc k) remaining in
+     (ws, x # xs))
+
+/// Send the expansion of the node `t` by the constructor of its tester
+/// `r`, unless it has been sent, and tell whether the expansion is sent or
+/// was sent before: `False` when a field sort of the constructor has no
+/// inhabitant, and nothing is sent.
+def send_expansion :
+    datatype_state → workspace → signature → ℕ → ℕ → datatype_state × workspace × bool where
+  send_expansion state ws s t r =
+    (case operator_of (terms ws) r of
+       Tester c ⇒
+         (let n = constructor_arity s c in
+          let own = sort_of (terms ws) t in
+          if was_sent state t r then (state, ws, True)
+          else
+            (case field_inhabitants (terms ws) s t c Zero n of
+               Maybe.Nothing ⇒ (state, ws, False)
+             | Maybe.Just vs ⇒
+                 (let (ws, xs) = fresh_fields ws s c Zero n in
+                  let (ws, e) = intern_node ws (Node (Constructor c) xs own) in
+                  let (ws, tested) = literal ws r False in
+                  let (ws, built) = equation ws t e True in
+                  (record_sent state t r, send_lemma ws s [tested; built] (Expand t e xs vs), True))))
+     | o ⇒ (state, ws, True))
+
+/// Eta.
+section Eta
+
+/// The selections from the node `t` of `remaining` fields from position
+/// `k` of the constructor `c`, each at the sort of its field. A field
+/// without a selector ends them.
+fun field_selections : workspace → signature → ℕ → ℕ → ℕ → ℕ → workspace × list ℕ where
+  field_selections ws s t c k Zero = (ws, []) |
+  field_selections ws s t c k (Suc remaining) =
+    (case field_selector_at s c k of
+       Zero ⇒ (ws, [])
+     | Suc f ⇒
+         (let field = Maybe.default Boolean (field_sort_at s c k) in
+          let (ws, x) = intern_node ws (Node (Selector f) [t] field) in
+          let (ws, xs) = field_selections ws s t c (Suc k) remaining in
+          (ws, x # xs)))
+
+/// Send the eta lemma $t = c\,(f_1\,t) \ldots (f_k\,t)$ of the node `t`
+/// of a datatype with eta, whose one constructor $c$ has every field
+/// named, unless it has been sent; nothing for a node of another sort.
+/// The selections are the fields, so no field sort needs an inhabitant.
+def send_eta : datatype_state → workspace → signature → ℕ → datatype_state × workspace where
+  send_eta state ws s t =
+    (let own = sort_of (terms ws) t in
+     case datatype_code own of
+       Zero ⇒ (state, ws)
+     | Suc d ⇒
+         (let c = first_constructor s d in
+          let (ws, xs) = field_selections ws s t c Zero (constructor_arity s c) in
+          let (ws, e) = intern_node ws (Node (Constructor c) xs own) in
+          if was_sent state t e then (state, ws)
+          else
+            (let (ws, l) = equation ws t e True in
+             (record_sent state t e, send_lemma ws s [l] (Eta t e)))))

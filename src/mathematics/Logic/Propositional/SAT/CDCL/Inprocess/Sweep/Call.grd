@@ -1,0 +1,264 @@
+/// The small solver of sweeping: an engine of its own over the clauses of an
+/// environment, called under assumptions, and the flipping of its models.
+///
+/// [`small_solver`] makes the clauses of an environment
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Environment`]) the
+/// input clauses of a fresh engine under the engine's parameters, and indexes
+/// the same clauses in a flip table ([`flip_table`]). A call ([`call_small`])
+/// assumes some literals
+/// ([`theory@Logic.Propositional.SAT.CDCL.Incremental.Assumptions`]) and
+/// searches with a loop of its own ([`search_small`]): propagation, learning,
+/// the assumptions and decisions, without the restarts, reductions,
+/// inprocessing and rephasing that an environment of a few hundred clauses does
+/// not need, and only while the solver's ticks stay below a limit. The engine's
+/// own search loop is out of reach, since it runs sweeping among its
+/// inprocessing.
+///
+/// A call answers with a model, left in the small solver's assignment until
+/// the next call, or with a derivation from the environment's clauses
+/// alone, trimmed and ready to be replayed in the engine's proof. When the
+/// solver finds an assumption false, the derivation is that of the clause of
+/// complements of a core, which it logs last, or, for an assumption whose
+/// complement holds at the root level, that of the unit clause of the
+/// complement, as an incremental call finds it. When the environment's
+/// clauses are unsatisfiable, the derivation is that of the empty clause.
+/// The small solver keeps its learned clauses from call to call.
+///
+/// A model of the environment's clauses tells the sweep which candidates to
+/// drop, and flipping a model, as CaDiCaL and Kissat do, finds others without a
+/// call: [`flip_variable`] changes the value of a variable when every clause
+/// containing its true literal has another true literal, so that the assignment
+/// stays a model, and the candidates whose values it changes are dropped as
+/// well. The invariant is that the flip table holds exactly the small solver's
+/// input clauses, the environment's clauses as [`small_solver`] passes them,
+/// built from the same list. A flip is therefore checked against the
+/// environment's clauses alone, never against the clauses the small solver
+/// learns or against clauses outside the environment, so that dropping a
+/// candidate never depends on clauses outside the environment. Dropping a
+/// candidate only saves calls: what the sweep derives is checked in the
+/// engine's proof either way. A flip reads the clauses of one literal, and its
+/// work is not counted in ticks.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Call where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+open import Logic.Propositional.SAT.CDCL.Incremental.Assumptions
+open import Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Environment
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+import Logic.Propositional.SAT.CDCL.Proof.Trim as Trim
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+/// Loading the small solver.
+section Loading
+
+/// The clauses of a small solver over `n` variables, indexed for flipping
+/// its models: the clauses by index and, for each literal code, the indices
+/// of the clauses containing it.
+structure flip_table = FlipTable
+  /// The number of variables.
+  flip_variables : ℕ,
+  /// The clauses, by index.
+  flip_clauses : Array.array (list ℕ),
+  /// The indices of the clauses of each literal code, latest first.
+  flip_occurrences : Array.array (list ℕ)
+
+/// Add the index `j` to the occurrence lists of the literal codes `ls`.
+fun note_occurrences : Array.array (list ℕ) → ℕ → list ℕ → Array.array (list ℕ) where
+  note_occurrences lists _ [] = lists |
+  note_occurrences lists j (l # ls) =
+    (let old = default [] (Array.get lists l) in
+     note_occurrences (Array.set lists l (j # old)) j ls)
+
+/// Add the clauses `cs`, indexed from `j` on, to the clauses `clauses` and
+/// the occurrence lists `lists`.
+fun index_clauses : Array.array (list ℕ) → Array.array (list ℕ) → ℕ → list (list ℕ) →
+    Array.array (list ℕ) × Array.array (list ℕ) where
+  index_clauses clauses lists _ [] = (clauses, lists) |
+  index_clauses clauses lists j (c # cs) =
+    index_clauses (Array.push clauses c) (note_occurrences lists j c) (Suc j) cs
+
+/// The flip table of the clauses `cs` over `n` variables.
+def flip_table_of : ℕ → list (list ℕ) → flip_table where
+  flip_table_of n cs =
+    (let (clauses, lists) = index_clauses Array.empty (Array.make (n + n) []) 0 cs in
+     FlipTable n clauses lists)
+
+/// The small solver of the environment `e` under the parameters `o`, with
+/// its flip table: an engine over the environment's variables whose input
+/// clauses are its clauses, in order, and the flip table of the same
+/// clauses.
+def small_solver : options → Arena.arena → sweep_workspace → environment →
+    solver unit unit × flip_table where
+  small_solver o a w e =
+    (let clauses = local_clauses a w e in
+     let n = Vector.size (engine_variables e) in
+     (add_inputs (initial o n (length clauses) ()) 0 clauses, flip_table_of n clauses))
+
+/// The search of the small solver.
+section Searching
+
+/// How a search of the small solver ends, with the solver as it ends.
+data small_end τ γ
+  /// Every variable is assigned and no clause is false.
+  = SmallSatisfied (solver τ γ)
+  /// The log ends with the derivation of the empty clause.
+  | SmallRefuted (solver τ γ)
+  /// An assumption is false, and those flagged failed form a core.
+  | SmallContradicted (solver τ γ)
+  /// The steps or the ticks ran out, or a step could not be justified.
+  | SmallSpent (solver τ γ)
+
+/// No theory reasons to explain, since the small solver has no theory.
+def unexplained : solver τ γ → ℕ → solver τ γ where
+  unexplained s _ = s
+
+/// Search for at most `k` steps while the ticks stay below `limit`.
+fun search_small : ℕ → ℕ → solver τ γ → small_end τ γ where
+  search_small Zero _ s = SmallSpent s |
+  search_small (Suc k) limit s =
+    (if inconsistent s then SmallRefuted s
+     else if limit ≤? ticks (counts s) then SmallSpent s
+     else
+       (let (s1, c) = propagate s 0 in
+        if 0 <? c then
+          (if conflict_level s1 c == 0 then
+             (let (s2, refuted) = refute unexplained (backtrack_keeping s1 0) c in
+              if refuted then SmallRefuted s2 else SmallSpent s2)
+           else
+             (let (s2, learned) = learn unexplained s1 c in
+              if learned then search_small k limit s2 else SmallSpent s2))
+        else
+          (case next_assumption unexplained (derive_units unexplained s1) of
+             Assumed s2 ⇒ search_small k limit s2
+           | Contradicted s2 ⇒ SmallContradicted s2
+           | AllHold s2 ⇒
+               (let (s3, decided) = decide s2 in
+                if decided then search_small k limit s3 else SmallSatisfied s3))))
+
+/// Calls.
+section Calls
+
+/// The answer of a call of the small solver.
+data sweep_answer
+  /// The clauses have a model in which the assumptions hold: the small
+  /// solver's assignment.
+  = SweepModel
+  /// The trimmed derivation of a clause from the clauses that the
+  /// assumptions falsify, or of the empty clause.
+  | SweepDerived (list (step unit))
+  /// No answer within the limits.
+  | SweepUndecided
+
+/// The first of the literals false in the engine, if any.
+fun first_false : solver τ γ → list ℕ → maybe ℕ where
+  first_false _ [] = Nothing |
+  first_false s (l # ls) = (if value s l == Fails then Just l else first_false s ls)
+
+/// The trimmed derivation of the clause of record `e` in the log of the
+/// small solver `t`, whose first `m` clauses are its input clauses; no
+/// answer when the log refuses it.
+def derived_from : solver unit unit → ℕ → ℕ → sweep_answer where
+  derived_from t m e =
+    (case Trim.trim_to (log t) m (next_id t) e 0 of
+       Nothing ⇒ SweepUndecided
+     | Just (steps, _, _) ⇒ SweepDerived steps)
+
+/// The answer of the small solver `t`, whose first `m` clauses are its
+/// input clauses, on finding an assumption false: back at the root level
+/// with the unit clauses of its root-level literals and the assumptions
+/// released, the derivation of the clause of complements of the core,
+/// logged last, or of the unit clause of the complement of a core literal
+/// false at the root level.
+def contradicted : solver unit unit → ℕ → solver unit unit × sweep_answer where
+  contradicted t m =
+    (let c = core t in
+     let last = Proof.count (log t) - 1 in
+     let t1 = release_assumptions (derive_units unexplained (backtrack_keeping t 0)) in
+     let answer =
+       (case first_false t1 c of
+          Nothing ⇒ derived_from t1 m last
+        | Just a ⇒
+            (let lg = log t1 in
+             case Proof.record_of (Proof.count lg) lg (unit_of t1 (variable a)) of
+               Nothing ⇒ SweepUndecided
+             | Just e ⇒ derived_from t1 m e)) in
+     (t1, answer))
+
+/// Call the small solver `t`, whose first `m` clauses are its input
+/// clauses, under the assumptions `literals`, searching for at most `fuel`
+/// steps while its ticks stay below `limit`: the solver and the answer.
+/// After a model the solver keeps its assignment until the next call, which
+/// returns to the root level first; otherwise it is back at the root level.
+def call_small : ℕ → ℕ → ℕ → solver unit unit → list ℕ → solver unit unit × sweep_answer where
+  call_small fuel limit m t literals =
+    (case search_small fuel limit (assume_literals (backtrack_keeping t 0) literals) of
+       SmallSatisfied t1 ⇒ (release_assumptions t1, SweepModel)
+     | SmallRefuted t1 ⇒
+         (let answer = derived_from t1 m (Proof.count (log t1) - 1) in
+          (release_assumptions t1, answer))
+     | SmallContradicted t1 ⇒ contradicted t1 m
+     | SmallSpent t1 ⇒ (release_assumptions (backtrack_keeping t1 0), SweepUndecided))
+
+/// Flipping.
+section Flipping
+
+/// The values of the small solver's `k` variables from `i` on, pushed onto
+/// `values`: true for a variable whose positive literal holds.
+fun model_from : ℕ → solver τ γ → ℕ → Array.array bool → Array.array bool where
+  model_from Zero _ _ values = values |
+  model_from (Suc k) t i values =
+    model_from k t (Suc i) (Array.push values (value t (positive i) == Holds))
+
+/// The small solver's assignment of the variables of the flip table, as
+/// Booleans.
+def model_values : flip_table → solver τ γ → Array.array bool where
+  model_values table t = model_from (flip_variables table) t 0 Array.empty
+
+/// Whether the literal code `l` holds under the Boolean values `values`.
+def holds_in : Array.array bool → ℕ → bool where
+  holds_in values l =
+    (let b = default False (Array.get values (variable l)) in
+     if is_negative l then notb b else b)
+
+/// Whether a literal of `ls` other than `l` holds under `values`.
+fun other_holds : Array.array bool → ℕ → list ℕ → bool where
+  other_holds _ _ [] = False |
+  other_holds values l (k # ks) = (notb (k == l) && holds_in values k) || other_holds values l ks
+
+/// Whether each clause of the flip table indexed in `js` has a literal
+/// other than `l` that holds under `values`.
+fun supported : flip_table → Array.array bool → ℕ → list ℕ → bool where
+  supported _ _ _ [] = True |
+  supported table values l (j # js) =
+    other_holds values l (default [] (Array.get (flip_clauses table) j)) &&
+      supported table values l js
+
+/// Flip variable `v` under the values `values` of a model of the clauses of
+/// the flip table, when every clause containing its true literal has
+/// another true literal, so that the flipped values are a model too: the
+/// values and whether `v` was flipped.
+def flip_variable : flip_table → Array.array bool → ℕ → Array.array bool × bool where
+  flip_variable table values v =
+    (let b = default False (Array.get values v) in
+     let l = (if b then positive v else negative v) in
+     let free = supported table values l (default [] (Array.get (flip_occurrences table) l)) in
+     if free then (Array.set values v (notb b), True) else (values, False))

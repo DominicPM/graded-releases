@@ -1,0 +1,266 @@
+/// The possible outcomes of core queries.
+///
+/// [`outcomes`] `dialect D q` is the meaning of the query `q` on the instance
+/// `D` of its named tables: for each environment, the set of its possible
+/// outcomes, each a multiset of rows or a failure. It is given
+/// compositionally, one combinator on meanings for each constructor, so that
+/// equivalences of queries can later be proved by congruence.
+///
+/// Evaluation leaves every order open that SQL leaves open. The rows of a
+/// bag are processed in any order ([`each`]), as are the expressions of a
+/// row ([`any_order`]) and the two inputs of a binary query ([`both`]), so
+/// every failure met along any order is a possible outcome. A condition
+/// keeps a row only when it is true, so NULL and false both drop it.
+///
+/// A left outer join evaluates its condition on every pair of rows. A
+/// semi-join or anti-join may stop at a deciding partner, as `ANY` and `ALL`
+/// may in [`theory@Language.SQL.Core.Scalar`]: a true condition decides that
+/// a semi-join keeps the left row and that an anti-join drops it, and for
+/// `NOT IN` a true or unknown one decides that it drops it, whether or not
+/// the condition fails with other partners ([`decide_any`]). The rows of
+/// each input are computed in full first: an engine that stops producing
+/// the right input early is not covered, which would need a semantics of
+/// partial evaluation.
+///
+/// A query nested in another reads the enclosing rows through the
+/// environment: [`lateral_query`] and the subqueries of expressions see the
+/// current row at depth one. `WITH` binds the rows of its first query at
+/// index zero ([`bind_table`]), and `WITH RECURSIVE` repeats its step on the
+/// rows of the previous round until a round gives no new rows
+/// ([`recursive_query`]); a recursion that never stops has no outcome
+/// ([`run`]). Grouping without keys gives exactly one row, even on an empty
+/// input ([`grouped_outcomes`]).
+///
+/// When the function run on each row has a single outcome, so has running
+/// it over a bag ([`flat_each_pure`]). When a condition has a single value
+/// on each row, the rows it keeps are those on which that value is true
+/// ([`where_rows_pure`]), and when a join condition has a single value on
+/// each pair of rows, the matching rows are the pairs on which it is true
+/// ([`matching_rows_pure`]). Everything holds at grade `I`.
+theory Language.SQL.Core.Denotation where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Container
+import Data.List.Equality
+open import Data.List.Prefix
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Bind as Bind
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Difference
+import Data.Multiset.Map as MultisetMap
+open import Data.Multiset.Product
+import Data.Nat.Equality
+open import Data.Sum.Basic as Sum
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Iteration
+open import Language.Outcome.Multiset
+open import Language.SQL.Core.Aggregate
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+
+/// Rows.
+section Rows
+
+/// Run `f` on every row of a bag in any order and collect all the rows it
+/// gives.
+def flat_each : (row → possible failure (multiset row)) → multiset row → possible failure (multiset row) where
+  flat_each f M = map_result (λN. Bind.bind N (λX. X)) (each f M)
+
+/// The rows of a bag on which a condition is true.
+def where_rows : dialect → environment → scalar meaning → multiset row → possible failure (multiset row) where
+  where_rows dialect env c M =
+    flat_each (λr. map_result (λx. if truth x == Truth then {#r#} else Multiset.empty) (evaluate dialect env r c)) M
+
+/// The concatenations of a row with the rows of a bag on which a join
+/// condition is true.
+def matching_rows : dialect → environment → scalar meaning → row → multiset row → possible failure (multiset row) where
+  matching_rows dialect env c r B = where_rows dialect env c (Multiset.map (List.append r) B)
+
+/// The rows a left row contributes to a left outer join, given the width of
+/// the right input: its matches, or the row padded with NULLs when it has
+/// none.
+def pad_unmatched : ℕ → row → multiset row → multiset row where
+  pad_unmatched width r N = (if size N == Zero then {#r ++ List.replicate width Nothing#} else N)
+
+/// The row alone when the test holds, and no row otherwise.
+def keep_if : bool → row → multiset row where
+  keep_if b r = (if b then {#r#} else Multiset.empty)
+
+/// Grouping, by the values of key expressions on each row; without keys,
+/// one row of the aggregates over the whole bag.
+fun grouped_outcomes : dialect → environment → list (scalar meaning) → list aggregate → multiset row → possible failure (multiset row) where
+  grouped_outcomes dialect env [] as M = map_result (λr. {#r#}) (aggregate_row_outcomes dialect as M) |
+  grouped_outcomes dialect env (k # ks) as M =
+    Outcome.bind (each (λr. map_result (λkey. (key, r)) (any_order (List.map (evaluate dialect env r) (k # ks)))) M)
+      (group_outcomes dialect as)
+
+/// One round of a recursive common table expression, from the rows seen so
+/// far and the rows the latest round added: it stops with the rows seen when
+/// the latest round added none, and otherwise runs the step `s` on the
+/// latest rows, bound at index zero, and adds the rows `fresh seen N` keeps
+/// of its result `N`.
+fun round_step : (multiset row → multiset row → multiset row) → meaning → environment → multiset row × multiset row →
+    possible failure (multiset row × multiset row + multiset row) where
+  round_step fresh s env (seen, latest) =
+    (if size latest == Zero then pure (Inr seen) else
+       map_result (λN. let added = fresh seen N in Inl (seen + added, added)) (s (bind_table latest env)))
+
+/// The rounds of a recursive common table expression: from the rows `fresh
+/// empty A` of the anchor, [`round_step`] is repeated until a round adds no
+/// rows; the result is all the rows added.
+def rounds : (multiset row → multiset row → multiset row) → meaning → environment → multiset row → possible failure (multiset row) where
+  rounds fresh s env A = run (round_step fresh s env) (fresh Multiset.empty A, fresh Multiset.empty A)
+
+/// Queries.
+section Queries
+
+/// `SELECT es`.
+def project_query : dialect → list (scalar meaning) → meaning → meaning where
+  project_query dialect es m env = Outcome.bind (m env) (each (λr. any_order (List.map (evaluate dialect env r) es)))
+
+/// `WHERE c`.
+def where_query : dialect → scalar meaning → meaning → meaning where
+  where_query dialect c m env = Outcome.bind (m env) (where_rows dialect env c)
+
+/// The two inputs of a binary query, evaluated in either order, combined.
+def combine_query : (multiset row → multiset row → multiset row) → meaning → meaning → meaning where
+  combine_query f m n env = map_result (λ(A, B). f A B) (both (m env) (n env))
+
+/// The product of two queries.
+def cross_query : meaning → meaning → meaning where
+  cross_query m n = combine_query (λA B. Multiset.map (λ(r, s). r ++ s) (A ×# B)) m n
+
+/// `CROSS JOIN LATERAL`: the right query on each left row, at depth one.
+def lateral_query : meaning → meaning → meaning where
+  lateral_query m n env = Outcome.bind (m env) (flat_each (λr. map_result (Multiset.map (List.append r)) (n (enter r env))))
+
+/// `LEFT JOIN … ON c`, given the width of the right input.
+def left_join_query : dialect → ℕ → scalar meaning → meaning → meaning → meaning where
+  left_join_query dialect width c m n env =
+    Outcome.bind (both (m env) (n env))
+      (λ(A, B). flat_each (λr. map_result (pad_unmatched width r) (matching_rows dialect env c r B)) A)
+
+/// The truths of a join condition on a left row with each right row, in any
+/// order, possibly stopping at one that `decides` holds of.
+def partner_truths : (truth_value → prop) → dialect → environment → scalar meaning → row → multiset row →
+    possible failure (multiset truth_value) where
+  partner_truths decides dialect env c r B =
+    decide_any decides (λs. map_result truth (evaluate dialect env (r ++ s) c)) B
+
+/// The left rows kept by the test `keep` of the truths of the condition with
+/// their right partners, possibly stopping at a truth that `decides` holds
+/// of: semi-joins and anti-joins.
+def filter_join_query : (truth_value → prop) → (multiset truth_value → bool) → dialect → scalar meaning →
+    meaning → meaning → meaning where
+  filter_join_query decides keep dialect c m n env =
+    Outcome.bind (both (m env) (n env))
+      (λ(A, B). flat_each (λr. map_result (λT. keep_if (keep T) r) (partner_truths decides dialect env c r B)) A)
+
+/// `GROUP BY ks` with the aggregates `as`.
+def aggregate_query : dialect → list (scalar meaning) → list aggregate → meaning → meaning where
+  aggregate_query dialect ks as m env = Outcome.bind (m env) (grouped_outcomes dialect env ks as)
+
+/// `WITH x AS (a) b`.
+def with_query : meaning → meaning → meaning where
+  with_query m n env = Outcome.bind (m env) (λA. n (bind_table A env))
+
+/// `WITH RECURSIVE`, the rows each round adds chosen by `fresh`.
+def recursive_query : (multiset row → multiset row → multiset row) → meaning → meaning → meaning → meaning where
+  recursive_query fresh m s n env =
+    Outcome.bind (m env) (λA. Outcome.bind (rounds fresh s env A) (λT. n (bind_table T env)))
+
+/// The possible outcomes of a query on an instance of its named tables, as a
+/// function of the environment.
+fun outcomes : dialect → (τ → multiset row) → query τ → meaning where
+  outcomes dialect D (Table t) = (λenv. pure (D t)) |
+  outcomes dialect D (Bound i) = (λenv. pure (table_at env i)) |
+  outcomes dialect D (Literal rs) = (λenv. pure (of_list rs)) |
+  outcomes dialect D (Project es q) =
+    project_query dialect (List.map (scalar.map (outcomes dialect D)) es) (outcomes dialect D q) |
+  outcomes dialect D (Where c q) = where_query dialect (scalar.map (outcomes dialect D) c) (outcomes dialect D q) |
+  outcomes dialect D (Cross a b) = cross_query (outcomes dialect D a) (outcomes dialect D b) |
+  outcomes dialect D (Lateral a b) = lateral_query (outcomes dialect D a) (outcomes dialect D b) |
+  outcomes dialect D (LeftJoin width c a b) =
+    left_join_query dialect width (scalar.map (outcomes dialect D) c) (outcomes dialect D a) (outcomes dialect D b) |
+  outcomes dialect D (SemiJoin c a b) =
+    filter_join_query (· = Truth) (λT. notb (every (λt. notb (t == Truth)) T)) dialect
+      (scalar.map (outcomes dialect D) c) (outcomes dialect D a) (outcomes dialect D b) |
+  outcomes dialect D (AntiJoin c a b) =
+    filter_join_query (· = Truth) (every (λt. notb (t == Truth))) dialect
+      (scalar.map (outcomes dialect D) c) (outcomes dialect D a) (outcomes dialect D b) |
+  outcomes dialect D (NullAwareAntiJoin c a b) =
+    filter_join_query (· ≠ Falsehood) (every (· == Falsehood)) dialect
+      (scalar.map (outcomes dialect D) c) (outcomes dialect D a) (outcomes dialect D b) |
+  outcomes dialect D (Distinct q) = (λenv. map_result deduplicate (outcomes dialect D q env)) |
+  outcomes dialect D (UnionAll a b) = combine_query (λA B. A + B) (outcomes dialect D a) (outcomes dialect D b) |
+  outcomes dialect D (IntersectAll a b) = combine_query (λA B. A ∩# B) (outcomes dialect D a) (outcomes dialect D b) |
+  outcomes dialect D (ExceptAll a b) = combine_query (λA B. A - B) (outcomes dialect D a) (outcomes dialect D b) |
+  outcomes dialect D (Aggregate ks as q) =
+    aggregate_query dialect (List.map (scalar.map (outcomes dialect D)) ks) as (outcomes dialect D q) |
+  outcomes dialect D (With a b) = with_query (outcomes dialect D a) (outcomes dialect D b) |
+  outcomes dialect D (WithRecursive a s b) =
+    recursive_query (λseen N. N) (outcomes dialect D a) (outcomes dialect D s) (outcomes dialect D b) |
+  outcomes dialect D (WithRecursiveDistinct a s b) =
+    recursive_query (λseen N. deduplicate N - seen) (outcomes dialect D a) (outcomes dialect D s) (outcomes dialect D b)
+
+/// Running over rows, keeping rows and matching rows have a single outcome
+/// when the function run on each row, the condition or the join condition
+/// has one.
+section Single outcomes
+
+/// Running `f` on each row and flattening has exactly one outcome when `f`
+/// has exactly one at each row: the bind of the results.
+lemma flat_each_pure:
+    fixes f : row → possible failure (multiset row)
+      and g : row → multiset row
+  assumes pointwise: ∀r ∈# M. f r = pure (g r)
+    shows flat_each f M = pure (Bind.bind M g)
+using each_pure_on[OF pointwise]
+by (simp add: flat_each.def Bind.bind_map compose_eq)
+
+/// A condition with a single value `v r` on each row `r` of `M` keeps the
+/// rows on which that value is true.
+lemma where_rows_pure:
+    fixes v : row → datum
+  assumes determined: ∀r ∈# M. evaluate dialect env r c = pure (v r)
+    shows where_rows dialect env c M = pure (Multiset.filter (λr. truth (v r) == Truth) M)
+proof -
+  have pointwise: ∀r ∈# M. map_result (λx. if truth x == Truth then {#r#} else Multiset.empty) (evaluate dialect env r c) =
+      pure (if truth (v r) == Truth then {#r#} else Multiset.empty)
+    using determined
+    by simp
+  show ?thesis
+    using flat_each_pure[OF pointwise]
+    by (simp add: where_rows.def Bind.bind_guarded_singleton)
+qed
+
+/// A join condition with a single value on each concatenation of a row
+/// with the rows of `S` matches the rows of `S` on which that value is true.
+lemma matching_rows_pure:
+  assumes determined: ∀s ∈# S. evaluate dialect env (r ++ s) c = pure (value s)
+    shows matching_rows dialect env c r S =
+      pure (Multiset.map (List.append r) (Multiset.filter (λs. truth (value s) == Truth) S))
+proof -
+  have pointwise: ∀x ∈# Multiset.map (List.append r) S.
+      map_result (λy. if truth y == Truth then {#x#} else Multiset.empty) (evaluate dialect env x c) =
+        pure (if truth (value (List.drop (List.length r) x)) == Truth then {#x#} else Multiset.empty)
+    using determined
+    by (auto simp add: MultisetMap.member_map)
+  have flat_each (λx. map_result (λy. if truth y == Truth then {#x#} else Multiset.empty) (evaluate dialect env x c))
+        (Multiset.map (List.append r) S) =
+      pure (Multiset.filter (λx. truth (value (List.drop (List.length r) x)) == Truth) (Multiset.map (List.append r) S))
+    using flat_each_pure[OF pointwise]
+    by (simp add: Bind.bind_guarded_singleton)
+  then show ?thesis
+    by (simp add: matching_rows.def where_rows.def MultisetMap.filter_map compose_eq)
+qed

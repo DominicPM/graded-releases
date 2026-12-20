@@ -1,0 +1,590 @@
+/// Finite binary-word emission and capped FIFO rewriting.
+///
+/// Each possible input bit has its own block of write instructions. When
+/// the counter equals the length of an input prefix, the program rewrites
+/// only that prefix. It appends the output after the untouched suffix.
+theory Computability.CounterQueue.Words where
+
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Subtraction
+import Computability.Counter.Copy as Copy
+import Computability.Counter.CopyTime as CopyTime
+import Computability.Counter.Increment as CounterIncrement
+import Computability.Counter.Time as CounterTime
+import Computability.Counter.Transfer as Transfer
+import Computability.Counter.TransferTime as TransferTime
+open import Computability.CounterQueue.ControlTime
+open import Computability.CounterQueue.ReadBranch
+open import Computability.CounterQueue.Relocation
+open import Computability.CounterQueue.Repeat
+open import Computability.CounterQueue.Step
+open import Computability.CounterQueue.Syntax
+open import Computability.CounterQueue.Time
+open import Computability.Imperative.Completion
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Index
+open import Data.List.Update
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+
+/// Emit a fixed word using one instruction per bit.
+fun emit_word : list bool → program where
+  emit_word [] = []
+| emit_word (bit # bits) = prepend [Emit bit 1] (emit_word bits)
+
+/// Appending one bit takes one instruction and leaves the registers unchanged.
+lemma evaluates_emit_bit:
+  shows evaluates_in [Emit bit 1] 1 (mk_configuration Zero store input)
+    (mk_configuration 1 store (input ++ [bit]))
+proof -
+  have first: step [Emit bit 1] (mk_configuration Zero store input) =
+      Normal (mk_configuration 1 store (input ++ [bit]))
+    by simp
+  have stop: evaluates_in [Emit bit 1] Zero
+      (mk_configuration 1 store (input ++ [bit]))
+      (mk_configuration 1 store (input ++ [bit]))
+    by simp
+  show ?thesis
+    using evaluates_in_step[OF first stop]
+    by simp
+qed
+
+/// Appending a word takes as many steps as there are bits. For the empty
+/// word the program halts immediately.
+theorem evaluates_emit_word:
+  shows evaluates_in (emit_word bits) (length bits)
+    (mk_configuration Zero store input)
+    (mk_configuration (length (emit_word bits)) store (input ++ bits))
+proof (induct bits arbitrary: input)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons bit bits)
+  have first: evaluates_in [Emit bit 1] 1 (mk_configuration Zero store input)
+      (mk_configuration (length [Emit bit 1]) store (input ++ [bit]))
+    using evaluates_emit_bit
+    by simp
+  have later: evaluates_in (emit_word bits) (length bits)
+      (mk_configuration Zero store (input ++ [bit]))
+      (mk_configuration (length (emit_word bits)) store ((input ++ [bit]) ++ bits))
+    by (rule Cons.IH)
+  show ?case
+    using evaluates_in_sequence[OF first later]
+    by (simp add: emit_word.simps shift.simps append_assoc)
+qed
+
+/// The two possible output words are compiled into fixed finite branches.
+def rewrite_bit : (bool → list bool) → program where
+  rewrite_bit output = read_branch (emit_word (output False)) (emit_word (output True)) []
+
+/// A consumed bit selects its compiled literal output, preserving all registers.
+lemma evaluates_rewrite_bit:
+  shows evaluates_in (rewrite_bit output) (length (output bit) + 2)
+    (mk_configuration Zero store (bit # input))
+    (mk_configuration (length (rewrite_bit output)) store (input ++ output bit))
+proof (cases bit)
+  case False
+  show ?thesis
+    using evaluates_read_false[OF evaluates_emit_word, where on_true = (emit_word (output True)) and on_empty = []]
+    by (simp add: False rewrite_bit.def)
+next
+  case True
+  show ?thesis
+    using evaluates_read_true[OF evaluates_emit_word, where on_false = (emit_word (output False)) and on_empty = []]
+    by (simp add: True rewrite_bit.def)
+qed
+
+/// Repeat the rewrite according to the counter. If the count is at most
+/// the input length, the loop never reads the bits it appends.
+def rewrite_prefix : ℕ → (bool → list bool) → program where
+  rewrite_prefix counter output = repeat counter (rewrite_bit output)
+
+/// Count the read, writes, branch jump, guard and backward jump for each
+/// bit, plus a final test for zero.
+fun rewrite_count : (bool → list bool) → list bool → ℕ where
+  rewrite_count output [] = 1
+| rewrite_count output (bit # bits) =
+    length (output bit) + rewrite_count output bits + 4
+
+/// Rewriting a prefix of the specified length clears the counter and
+/// leaves the untouched suffix at the front of the queue.
+theorem evaluates_rewrite_prefix:
+  assumes cap: nth store counter = Just (length bits)
+    shows evaluates_in (rewrite_prefix counter output) (rewrite_count output bits)
+      (mk_configuration Zero store (bits ++ suffix))
+      (mk_configuration (length (rewrite_prefix counter output))
+        (replace store counter Zero) (suffix ++ concat [output bit | bit ← bits]))
+using cap
+proof (induct bits arbitrary: store suffix)
+  case (Nil xs tail)
+  have zero: nth xs counter = Just Zero
+    using Nil.prems
+    by simp
+  have same: replace xs counter Zero = xs
+    using Nil.prems
+    by (simp only: length.simps; rule replace_lookup)
+  show ?case
+    using evaluates_repeat_zero[OF zero, where body = (rewrite_bit output) and word = tail]
+    by (simp add: rewrite_prefix.def rewrite_count.simps same)
+next
+  case (Cons bit rest xs tail)
+  have positive: nth xs counter = Just (Suc (length rest))
+    using Cons.prems
+    by simp
+  let ?updated = replace xs counter (length rest)
+  have present: nth ?updated counter = Just (length rest)
+    using Cons.prems
+    by (simp add: nth_replace)
+  have body: evaluates_in (rewrite_bit output) (length (output bit) + 2)
+      (mk_configuration Zero ?updated (bit # (rest ++ tail)))
+      (mk_configuration (length (rewrite_bit output)) ?updated ((rest ++ tail) ++ output bit))
+    by (rule evaluates_rewrite_bit)
+  have later: evaluates_in (rewrite_prefix counter output) (rewrite_count output rest)
+      (mk_configuration Zero ?updated (rest ++ (tail ++ output bit)))
+      (mk_configuration (length (rewrite_prefix counter output))
+        (replace ?updated counter Zero) ((tail ++ output bit) ++ concat [output bit | bit ← rest]))
+    by (rule Cons.IH[OF present])
+  show ?case
+    using evaluates_repeat_step[OF positive body, where cost = (rewrite_count output rest)]
+      later
+    by (simp add: rewrite_prefix.def rewrite_count.simps append_assoc replace_replace add_assoc;
+      iprover only: this)
+qed
+
+/// Every literal output bit contributes exactly one stored emit instruction.
+lemma length_emit_word [simp]:
+  shows length (emit_word bits) = length bits
+by (induct bits) (simp add: emit_word.simps)
+
+/// A uniform bound on the two compiled outputs gives a linear source allowance.
+lemma rewrite_count_bound:
+  assumes short: ∀bit. length (output bit) ≤ width
+    shows rewrite_count output bits ≤ (width + 4) ⋅ length bits + 1
+proof (induct bits)
+  case Nil
+  show ?case
+    by (simp add: rewrite_count.simps)
+next
+  case (Cons bit rest)
+  have bound: length (output bit) ≤ width
+    by (iprover only: short)
+  show ?case
+    using Cons.IH bound
+    by (simp add: rewrite_count.simps mul_suc; arith)
+qed
+
+section Counted rotation
+
+/// Move the specified prefix behind the suffix by rewriting each bit as itself.
+def rotate_prefix : ℕ → program where
+  rotate_prefix counter = rewrite_prefix counter (λbit. [bit])
+
+/// The rotation program consists of seven instructions.
+lemma length_rotate_prefix [simp]:
+  shows length (rotate_prefix counter) = 7
+by (simp only: rotate_prefix.def rewrite_prefix.def length_repeat rewrite_bit.def
+  length_read_branch read_common_exit.def length_emit_word length.simps; simp)
+
+/// Rotating a prefix of $n$ bits takes $5n+1$ instructions. The counter
+/// returns to zero and every other register keeps its value.
+theorem evaluates_rotate_prefix:
+  assumes cap: nth store counter = Just (length bits)
+    shows evaluates_in (rotate_prefix counter) (5 ⋅ length bits + 1)
+      (mk_configuration Zero store (bits ++ suffix))
+      (mk_configuration (length (rotate_prefix counter))
+        (replace store counter Zero) (suffix ++ bits))
+proof -
+  have count: rewrite_count (λbit. [bit]) bits = 5 ⋅ length bits + 1
+    by (induct bits) (simp add: rewrite_count.simps mul_suc; omega)
+  show ?thesis
+    using evaluates_rewrite_prefix[OF cap, where output = (λbit. [bit]) and suffix = suffix]
+    by (simp only: rotate_prefix.def count concat_singletons)
+qed
+
+/// Copy the prefix length into the counter before rotating the prefix,
+/// so that the original length remains available.
+def preserving_rotation : ℕ → ℕ → ℕ → program where
+  preserving_rotation saved counter workspace =
+    prepend (embed_program (Copy.copy saved counter workspace))
+      (rotate_prefix counter)
+
+/// Arbitrary old scratch contents are charged. The retained length and all
+/// exterior registers survive, and both scratch registers end at zero.
+lemma evaluates_preserving_rotation:
+    fixes saved counter workspace old_counter old_workspace : ℕ
+      and store : list ℕ
+      and bits suffix : list bool
+  assumes addresses: distinct [saved; counter; workspace]
+      and saved: nth store saved = Just (length bits)
+      and counter: nth store counter = Just old_counter
+      and workspace: nth store workspace = Just old_workspace
+    shows evaluates_in (preserving_rotation saved counter workspace)
+      (10 ⋅ length bits + old_counter + old_workspace + 5)
+      (mk_configuration Zero store (bits ++ suffix))
+      (mk_configuration (length (preserving_rotation saved counter workspace))
+        (replace (replace store counter Zero) workspace Zero) (suffix ++ bits))
+proof -
+  have saved_counter: saved ≠ counter
+      and saved_workspace: saved ≠ workspace
+      and counter_workspace: counter ≠ workspace
+      and workspace_counter: workspace ≠ counter
+    using addresses by (auto simp: distinct.simps)
+  let ?copy = Copy.copy saved counter workspace
+  let ?middle = replace (replace store counter (length bits)) workspace Zero
+  let ?result = replace (replace store counter Zero) workspace Zero
+  have copied: CounterTime.evaluates_in ?copy (5 ⋅ length bits + old_counter + old_workspace + 4)
+      (Zero, store) (length ?copy, ?middle)
+    by (rule CopyTime.evaluates_copy_in[OF saved_counter saved_workspace counter_workspace
+      saved counter workspace])
+  have first: evaluates_in (embed_program ?copy)
+      (5 ⋅ length bits + old_counter + old_workspace + 4)
+      (mk_configuration Zero store (bits ++ suffix))
+      (mk_configuration (length (embed_program ?copy)) ?middle (bits ++ suffix))
+    using evaluates_in_embed[where source = ?copy and word = (bits ++ suffix)
+      and state = (Zero, store) and successor = (length ?copy, ?middle)] copied
+    by (simp add: embed_configuration.simps embed_program.def)
+  have counter_bound: counter < length store
+    using nth_member_bound[OF counter] by iprover
+  have present: nth ?middle counter = Just (length bits)
+    using workspace_counter
+    by (simp only: nth_replace_other nth_replace_same[OF counter_bound])
+  have result: replace ?middle counter Zero = ?result
+    by (simp only: replace_overwrite_across[OF workspace_counter])
+  have rotated: evaluates_in (rotate_prefix counter) (5 ⋅ length bits + 1)
+      (mk_configuration Zero ?middle (bits ++ suffix))
+      (mk_configuration (length (rotate_prefix counter)) ?result (suffix ++ bits))
+    using evaluates_rotate_prefix[OF present, where suffix = suffix]
+    by (simp only: result)
+  have actual: evaluates_in (preserving_rotation saved counter workspace)
+      ((5 ⋅ length bits + old_counter + old_workspace + 4) + (5 ⋅ length bits + 1))
+      (mk_configuration Zero store (bits ++ suffix))
+      (mk_configuration (length (preserving_rotation saved counter workspace)) ?result (suffix ++ bits))
+    by (simp only: preserving_rotation.def; rule evaluates_in_sequence_exit[OF first rotated])
+  have cost: (5 ⋅ length bits + old_counter + old_workspace + 4) + (5 ⋅ length bits + 1) =
+      10 ⋅ length bits + old_counter + old_workspace + 5
+    by omega
+  show ?thesis
+    using actual
+    by (simp only: cost)
+qed
+
+section Counted discard
+
+/// Read one arbitrary padding bit; EOF records one missing observation.
+def discard_bit : ℕ → program where
+  discard_bit missing = read_branch [] [] (embed_program (CounterIncrement.increments missing 1))
+
+/// Discarding a bit takes two instructions.
+lemma evaluates_discard_bit_present:
+  fixes missing : ℕ
+    and store : list ℕ
+    and bit : bool
+    and bits : list bool
+  shows evaluates_in (discard_bit missing) 2 (mk_configuration Zero store (bit # bits))
+    (mk_configuration (length (discard_bit missing)) store bits)
+proof -
+  have vacant: evaluates_in [] Zero (mk_configuration Zero store bits)
+      (mk_configuration (length ([] : program)) store bits)
+    by simp
+  show ?thesis
+    using evaluates_read_false[OF vacant,
+      where on_true = [] and on_empty = (embed_program (CounterIncrement.increments missing 1))]
+      evaluates_read_true[OF vacant,
+      where on_false = [] and on_empty = (embed_program (CounterIncrement.increments missing 1))]
+    by (cases bit) (simp add: discard_bit.def)
+qed
+
+/// On an empty queue, two instructions increment the count of missing bits
+/// and leave the queue empty.
+lemma evaluates_discard_bit_empty:
+  assumes tally: nth store missing = Just amount
+    shows evaluates_in (discard_bit missing) 2 (mk_configuration Zero store [])
+      (mk_configuration (length (discard_bit missing)) (replace store missing (Suc amount)) [])
+proof -
+  note source = CounterIncrement.evaluates_increments_in[OF tally, where n = 1]
+  have body: evaluates_in (embed_program (CounterIncrement.increments missing 1)) 1
+      (mk_configuration Zero store [])
+      (mk_configuration (length (embed_program (CounterIncrement.increments missing 1)))
+        (replace store missing (Suc amount)) [])
+    using evaluates_in_embed[where source = (CounterIncrement.increments missing 1) and word = []
+      and count = 1 and state = (Zero, store) and successor = (1, replace store missing (Suc amount))] source
+    by (simp only: embed_configuration.simps embed_program.def length_map CounterIncrement.length_increments;
+      simp)
+  show ?thesis
+    using evaluates_read_empty[OF body, where on_false = [] and on_true = []]
+    by (simp add: discard_bit.def)
+qed
+
+/// Observe exactly the supplied count of front positions, discarding every
+/// present bit and tallying absent positions. No padding bit value is required.
+def discard_prefix : ℕ → ℕ → program where
+  discard_prefix counter missing = repeat counter (discard_bit missing)
+
+/// The arbitrary-bit discard has four fixed rows, independent of tally values.
+lemma length_discard_bit [simp]:
+  shows length (discard_bit missing) = 4
+by (simp only: discard_bit.def length_read_branch read_common_exit.def length.simps
+  embed_program.def length_map CounterIncrement.length_increments; simp)
+
+/// The capped discard adds only its guard and backward jump to the bit reader.
+lemma length_discard_prefix [simp]:
+  shows length (discard_prefix counter missing) = 6
+by (simp only: discard_prefix.def length_repeat length_discard_bit; simp)
+
+/// A counted discard has uniform exact time on all FIFOs, including truncation.
+/// It clears its count, reports every absent position in the supplied tally,
+/// retains the exact unconsumed suffix and changes no other register.
+theorem evaluates_discard_prefix:
+  assumes different: counter ≠ missing
+      and cap: nth store counter = Just count
+      and tally: nth store missing = Just amount
+    shows evaluates_in (discard_prefix counter missing) (4 ⋅ count + 1)
+      (mk_configuration Zero store bits)
+      (mk_configuration (length (discard_prefix counter missing))
+        (replace (replace store counter Zero) missing (amount + (count - length bits)))
+        (drop count bits))
+using cap tally
+proof (induct count arbitrary: store amount bits)
+  case (Zero xs old input)
+  have unchanged: replace (replace xs counter Zero) missing old = xs
+    using Zero.prems
+    by (simp add: replace_lookup)
+  show ?case
+    using evaluates_repeat_zero[OF Zero.prems(1), where body = (discard_bit missing) and word = input]
+    by (simp add: discard_prefix.def unchanged)
+next
+  case (Suc n xs old input)
+  have reverse: missing ≠ counter
+    using different by auto
+  let ?lowered = replace xs counter n
+  have positive: nth xs counter = Just (Suc n)
+    using Suc.prems by iprover
+  have counter_bound: counter < length xs
+    using positive nth_member_bound by auto
+  have tally_bound: missing < length xs
+    using Suc.prems(2) nth_member_bound by auto
+  have lower_cap: nth ?lowered counter = Just n
+    using counter_bound by simp
+  have lower_tally: nth ?lowered missing = Just old
+    using Suc.prems(2) different by (simp add: nth_replace_other)
+  have empty_drop: drop n ([] : list bool) = []
+    by (cases n) simp
+  show ?case
+  proof (cases input)
+    case Nil
+    let ?after = replace ?lowered missing (Suc old)
+    have body: evaluates_in (discard_bit missing) 2 (mk_configuration Zero ?lowered [])
+        (mk_configuration (length (discard_bit missing)) ?after [])
+      by (rule evaluates_discard_bit_empty[OF lower_tally])
+    have cap_after: nth ?after counter = Just n
+      using lower_cap by (simp only: nth_replace_other[OF reverse])
+    have tally_after: nth ?after missing = Just (Suc old)
+      using tally_bound by simp
+    have later: evaluates_in (repeat counter (discard_bit missing)) (4 ⋅ n + 1)
+        (mk_configuration Zero ?after [])
+        (mk_configuration (length (discard_prefix counter missing))
+          (replace (replace ?after counter Zero) missing (Suc old + (n - length ([] : list bool))))
+          (drop n ([] : list bool)))
+      using Suc.IH[OF cap_after tally_after]
+      by (simp only: discard_prefix.def)
+    have reorder: replace ?after counter Zero =
+        replace (replace ?lowered counter Zero) missing (Suc old)
+      by (rule replace_commute[OF reverse])
+    have actual: evaluates_in (discard_prefix counter missing) (2 + (4 ⋅ n + 1) + 2)
+        (mk_configuration Zero xs [])
+        (mk_configuration (length (discard_prefix counter missing))
+          (replace (replace ?after counter Zero) missing (Suc old + n)) [])
+      using evaluates_repeat_step[OF positive body later]
+      by (simp add: discard_prefix.def empty_drop)
+    show ?thesis
+      using actual
+      by (simp add: Nil reorder replace_replace add_assoc empty_drop)
+  next
+    case (Cons bit rest)
+    have body: evaluates_in (discard_bit missing) 2 (mk_configuration Zero ?lowered (bit # rest))
+        (mk_configuration (length (discard_bit missing)) ?lowered rest)
+      by (rule evaluates_discard_bit_present)
+    have later: evaluates_in (repeat counter (discard_bit missing)) (4 ⋅ n + 1)
+        (mk_configuration Zero ?lowered rest)
+        (mk_configuration (length (discard_prefix counter missing))
+          (replace (replace ?lowered counter Zero) missing (old + (n - length rest)))
+          (drop n rest))
+      using Suc.IH[OF lower_cap lower_tally]
+      by (simp only: discard_prefix.def)
+    have actual: evaluates_in (discard_prefix counter missing) (2 + (4 ⋅ n + 1) + 2)
+        (mk_configuration Zero xs (bit # rest))
+        (mk_configuration (length (discard_prefix counter missing))
+          (replace (replace ?lowered counter Zero) missing (old + (n - length rest)))
+          (drop n rest))
+      using evaluates_repeat_step[OF positive body later]
+      by (simp only: discard_prefix.def)
+    show ?thesis
+      using actual
+      by (simp add: Cons replace_replace add_assoc)
+  qed
+qed
+
+/// Save the first prefix length, then rotate it together with a second
+/// protected prefix. The formerly trailing word becomes the FIFO front.
+def capture_rotation : ℕ → ℕ → ℕ → ℕ → ℕ → program where
+  capture_rotation protected saved counter temporary workspace =
+    prepend (embed_program (Copy.copy counter saved workspace))
+      (prepend (embed_program (Copy.copy protected temporary workspace))
+        (prepend (embed_program (Transfer.transfer temporary counter))
+          (rotate_prefix counter)))
+
+/// Save the original first-prefix length and clear the two scratch registers
+/// and consumed rotation counter, retaining the rest of the finite store.
+def capture_rotation_store : ℕ → ℕ → ℕ → ℕ → ℕ → list ℕ → list ℕ where
+  capture_rotation_store saved counter temporary workspace amount store =
+    replace (replace (replace (replace store saved amount) workspace Zero)
+      temporary Zero) counter Zero
+
+/// The program saves the length of `rest` and changes the queue from
+/// `rest ++ output ++ component` to `component ++ rest ++ output`. The
+/// count includes clearing the destination and work registers.
+theorem evaluates_capture_rotation:
+    fixes store : list ℕ
+      and rest output component : list bool
+  assumes distinct: distinct [counter; protected; saved; temporary; workspace]
+      and remaining: nth store counter = Just (length rest)
+      and protected: nth store protected = Just (length output)
+      and saved: nth store saved = Just old_saved
+      and temporary: nth store temporary = Just old_temporary
+      and workspace: nth store workspace = Just old_workspace
+    shows evaluates_in (capture_rotation protected saved counter temporary workspace)
+      (10 ⋅ length rest + 12 ⋅ length output +
+        old_saved + old_temporary + old_workspace + 10)
+      (mk_configuration Zero store (rest ++ output ++ component))
+      (mk_configuration (length (capture_rotation protected saved counter temporary workspace))
+        (capture_rotation_store saved counter temporary workspace (length rest) store)
+        (component ++ rest ++ output))
+proof -
+  have saved_protected: saved ≠ protected
+      and workspace_protected: workspace ≠ protected
+      and saved_temporary: saved ≠ temporary
+      and workspace_temporary: workspace ≠ temporary
+      and saved_counter: saved ≠ counter
+      and workspace_counter: workspace ≠ counter
+      and temporary_counter: temporary ≠ counter
+    using distinct
+    by auto
+  let ?copy_rest = Copy.copy counter saved workspace
+  let ?copy_output = Copy.copy protected temporary workspace
+  let ?transfer = Transfer.transfer temporary counter
+  let ?first = replace (replace store saved (length rest)) workspace Zero
+  let ?second = replace (replace ?first temporary (length output)) workspace Zero
+  let ?third = replace (replace ?second temporary Zero) counter (length output + length rest)
+  let ?last = replace ?third counter Zero
+  let ?queue = rest ++ output ++ component
+  have copy_rest: CounterTime.evaluates_in ?copy_rest
+      (5 ⋅ length rest + old_saved + old_workspace + 4)
+      (Zero, store) (length ?copy_rest, ?first)
+    using CopyTime.evaluates_copy_in[where source = counter and target = saved
+      and workspace = workspace and xs = store] distinct remaining saved workspace
+    by auto
+  have first_output: nth ?first protected = Just (length output)
+      and first_temporary: nth ?first temporary = Just old_temporary
+    by (simp only: nth_replace_other[OF workspace_protected]
+      nth_replace_other[OF saved_protected] nth_replace_other[OF workspace_temporary]
+      nth_replace_other[OF saved_temporary] protected temporary)
+  have first_workspace: nth ?first workspace = Just Zero
+    using nth_member_bound[OF workspace]
+    by simp
+  have copy_output: CounterTime.evaluates_in ?copy_output
+      (5 ⋅ length output + old_temporary + 4)
+      (Zero, ?first) (length ?copy_output, ?second)
+    using CopyTime.evaluates_copy_in[where source = protected and target = temporary
+      and workspace = workspace and xs = ?first]
+      distinct first_output first_temporary first_workspace
+    by auto
+  have second_temporary: nth ?second temporary = Just (length output)
+    using nth_member_bound[OF temporary]
+    by (simp add: nth_replace_other[OF workspace_temporary])
+  have second_remaining: nth ?second counter = Just (length rest)
+    by (simp only: nth_replace_other[OF workspace_counter]
+      nth_replace_other[OF temporary_counter] nth_replace_other[OF saved_counter] remaining)
+  have transferred: CounterTime.evaluates_in ?transfer (2 ⋅ length output + 1)
+      (Zero, ?second) (length ?transfer, ?third)
+    using TransferTime.evaluates_transfer_in[where source = temporary and target = counter
+      and xs = ?second] distinct second_temporary second_remaining
+    by (simp add: TransferTime.length_transfer; auto)
+  have embedded_rest: evaluates_in (embed_program ?copy_rest)
+      (5 ⋅ length rest + old_saved + old_workspace + 4)
+      (mk_configuration Zero store ?queue)
+      (mk_configuration (length (embed_program ?copy_rest)) ?first ?queue)
+    using evaluates_in_embed[where source = ?copy_rest and word = ?queue
+      and state = (Zero, store) and successor = (length ?copy_rest, ?first)] copy_rest
+    by (simp add: embed_configuration.simps embed_program.def)
+  have embedded_output: evaluates_in (embed_program ?copy_output)
+      (5 ⋅ length output + old_temporary + 4)
+      (mk_configuration Zero ?first ?queue)
+      (mk_configuration (length (embed_program ?copy_output)) ?second ?queue)
+    using evaluates_in_embed[where source = ?copy_output and word = ?queue
+      and state = (Zero, ?first) and successor = (length ?copy_output, ?second)] copy_output
+    by (simp add: embed_configuration.simps embed_program.def)
+  have embedded_transfer: evaluates_in (embed_program ?transfer)
+      (2 ⋅ length output + 1)
+      (mk_configuration Zero ?second ?queue)
+      (mk_configuration (length (embed_program ?transfer)) ?third ?queue)
+    using evaluates_in_embed[where source = ?transfer and word = ?queue
+      and state = (Zero, ?second) and successor = (length ?transfer, ?third)] transferred
+    by (simp add: embed_configuration.simps embed_program.def)
+  have ready: nth ?third counter = Just (length (rest ++ output))
+    using remaining nth_member_bound[OF remaining]
+    by (simp add: add_comm)
+  have rotated: evaluates_in (rotate_prefix counter)
+      (5 ⋅ length (rest ++ output) + 1)
+      (mk_configuration Zero ?third ?queue)
+      (mk_configuration (length (rotate_prefix counter)) ?last
+        (component ++ rest ++ output))
+    using evaluates_rotate_prefix[OF ready, where suffix = component]
+    by (simp only: append_assoc)
+  have tail: evaluates_in
+      (prepend (embed_program ?transfer) (rotate_prefix counter))
+      ((2 ⋅ length output + 1) + (5 ⋅ length (rest ++ output) + 1))
+      (mk_configuration Zero ?second ?queue)
+      (mk_configuration
+        (length (prepend (embed_program ?transfer) (rotate_prefix counter)))
+        ?last (component ++ rest ++ output))
+    by (rule evaluates_in_sequence_exit[OF embedded_transfer rotated])
+  have middle: evaluates_in
+      (prepend (embed_program ?copy_output)
+        (prepend (embed_program ?transfer) (rotate_prefix counter)))
+      ((5 ⋅ length output + old_temporary + 4) +
+        ((2 ⋅ length output + 1) + (5 ⋅ length (rest ++ output) + 1)))
+      (mk_configuration Zero ?first ?queue)
+      (mk_configuration
+        (length (prepend (embed_program ?copy_output)
+          (prepend (embed_program ?transfer) (rotate_prefix counter))))
+        ?last (component ++ rest ++ output))
+    by (rule evaluates_in_sequence_exit[OF embedded_output tail])
+  have actual: evaluates_in (capture_rotation protected saved counter temporary workspace)
+      ((5 ⋅ length rest + old_saved + old_workspace + 4) +
+        ((5 ⋅ length output + old_temporary + 4) +
+          ((2 ⋅ length output + 1) + (5 ⋅ length (rest ++ output) + 1))))
+      (mk_configuration Zero store ?queue)
+      (mk_configuration (length (capture_rotation protected saved counter temporary workspace))
+        ?last (component ++ rest ++ output))
+    by (simp only: capture_rotation.def;
+      rule evaluates_in_sequence_exit[OF embedded_rest middle])
+  have final: ?last = capture_rotation_store saved counter temporary workspace (length rest) store
+    using distinct
+    by (simp add: capture_rotation_store.def replace_overwrite_across replace_replace)
+  have count:
+      (5 ⋅ length rest + old_saved + old_workspace + 4) +
+        ((5 ⋅ length output + old_temporary + 4) +
+          ((2 ⋅ length output + 1) + (5 ⋅ length (rest ++ output) + 1))) =
+      10 ⋅ length rest + 12 ⋅ length output +
+        old_saved + old_temporary + old_workspace + 10
+    by (simp only: length_append; omega)
+  show ?thesis
+    using actual
+    by (simp only: final count)
+qed

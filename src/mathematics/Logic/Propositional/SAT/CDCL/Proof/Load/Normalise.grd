@@ -1,0 +1,1007 @@
+/// Normalising a clause against the root-level assignment as it is loaded.
+///
+/// Loading a clause ([`load_clause`][`Logic.Propositional.SAT.CDCL.State.Clauses.load_clause`])
+/// first normalises its literal codes
+/// ([`normalise`][`Logic.Propositional.SAT.CDCL.State.Clauses.normalise`]):
+/// it marks each variable met with the sign it was met with, drops a
+/// repeated literal, gives up on a clause with a true literal or with a
+/// literal and its complement, keeps the unassigned literals and collects
+/// the unit identifiers of the false ones as hints. The marks record the
+/// literals kept and dropped so far ([`normalising`]), so the literals kept
+/// and the false literals have distinct variables, and every literal of a
+/// clause that is not satisfied is kept or false ([`normalise_open`]). A
+/// clause left unchanged is kept as it is ([`normalise_unchanged`]), and the
+/// marks change only at the variables of the clause ([`normalise_marks`]),
+/// keeping their length ([`normalise_marks_length`]).
+///
+/// At the root level of an engine whose assigned literals have no reasons,
+/// every false literal is a root unit whose unit clause the store holds, so
+/// reverse unit propagation justifies the kept literals along the hints and
+/// the clause itself ([`normalise_rup`]): the units falsify the dropped false
+/// literals, and the clause is then falsified.
+///
+/// Every result holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Proof.Load.Normalise where
+
+open import Arithmetic.Natural.Basic
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+import Data.List.Permutation as Permutation
+import Data.Map as Map
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.Implication
+import Logic.Propositional.CNF.Proof.Propagation as Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Marks
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Simplify
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+
+/// Marks.
+section Marks
+
+/// A sign mark is nonzero.
+lemma sign_mark_nonzero:
+  shows sign_mark l ≠ 0
+by (cases (is_negative l); simp add: sign_mark.def)
+
+/// Codes with the same variable and the same sign mark are equal.
+lemma sign_mark_same:
+  assumes same: variable a = variable b
+      and signed: sign_mark a = sign_mark b
+    shows a = b
+proof (cases (read_literal a))
+  case (Positive x)
+  have code_a: a = positive x
+    by (rule code_positive[OF Positive])
+  show ?thesis
+  proof (cases (read_literal b))
+    case (Positive y)
+    have code_b: b = positive y
+      by (rule code_positive[OF ‹read_literal b = Positive y›])
+    show ?thesis
+      using same code_a code_b
+      by simp
+  next
+    case (Negative y)
+    have code_b: b = negative y
+      by (rule code_negative[OF Negative])
+    show ?thesis
+      using signed code_a code_b
+      by (simp add: sign_mark.def)
+  qed
+next
+  case (Negative x)
+  have code_a: a = negative x
+    by (rule code_negative[OF Negative])
+  show ?thesis
+  proof (cases (read_literal b))
+    case (Positive y)
+    have code_b: b = positive y
+      by (rule code_positive[OF Positive])
+    show ?thesis
+      using signed code_a code_b
+      by (simp add: sign_mark.def)
+  next
+    case (Negative y)
+    have code_b: b = negative y
+      by (rule code_negative[OF ‹read_literal b = Negative y›])
+    show ?thesis
+      using same code_a code_b
+      by simp
+  qed
+qed
+
+/// The literals kept and the false literals met so far while normalising,
+/// in the order met, agree with the marks: their variables are distinct,
+/// each is marked with its own sign, and every marked variable is one of
+/// theirs.
+def normalising : list ℕ → list ℕ → Array.array ℕ → prop where
+  normalising retained dropped ms =
+    (distinct [variable y | y ← retained ++ dropped] ∧
+     (∀y. y ∈ retained ++ dropped ⇒ mark_of ms (variable y) = sign_mark y) ∧
+     ∀v. mark_of ms v ≠ 0 ⇒ ∃y. y ∈ retained ++ dropped ∧ variable y = v)
+
+/// Nothing has been met under clear marks.
+lemma normalising_clear:
+  assumes clear: ∀v. mark_of ms v = 0
+    shows normalising [] [] ms
+using clear
+by (simp add: normalising.def)
+
+/// Marking the variable of a new literal with its sign and recording the
+/// literal as kept or false keeps the marks in agreement.
+lemma normalising_mark:
+  assumes consistent: normalising retained dropped ms
+      and room: variable l < Array.length ms
+      and unmarked: mark_of ms (variable l) = 0
+      and placed: kept2 = l # retained ∧ failed2 = dropped ∨ kept2 = retained ∧ failed2 = dropped ++ [l]
+    shows normalising kept2 failed2 (Array.set ms (variable l) (sign_mark l))
+proof -
+  let ?ms = Array.set ms (variable l) (sign_mark l)
+  have unique: distinct [variable y | y ← retained ++ dropped]
+      and signed: ∀y. y ∈ retained ++ dropped ⇒ mark_of ms (variable y) = sign_mark y
+      and marked: ∀v. mark_of ms v ≠ 0 ⇒ ∃y. y ∈ retained ++ dropped ∧ variable y = v
+    using consistent
+    by (auto simp: normalising.def)
+  have fresh: variable y ≠ variable l
+      if listed: y ∈ retained ++ dropped for y
+  proof
+    assume same: variable y = variable l
+    have own_y: mark_of ms (variable y) = sign_mark y
+      using signed listed
+      by blast
+    have mark_of ms (variable l) = sign_mark y
+      using own_y same
+      by simp
+    then show ⊥
+      using unmarked sign_mark_nonzero[of y]
+      by simp
+  qed
+  have members: y ∈ kept2 ++ failed2 ⇔ y = l ∨ y ∈ retained ++ dropped
+      for y
+    using placed
+    by auto
+  have unique2: distinct [variable y | y ← kept2 ++ failed2]
+    using placed unique fresh
+    by auto
+  have own: mark_of ?ms (variable l) = sign_mark l
+    using room
+    by (simp add: mark_of.def)
+  have other: mark_of ?ms w = mark_of ms w
+      if apart: w ≠ variable l for w
+    by (rule mark_of_set_other[OF apart])
+  have signed2: mark_of ?ms (variable y) = sign_mark y
+      if listed: y ∈ kept2 ++ failed2 for y
+  proof (cases (y = l))
+    case True
+    show ?thesis
+      using True own
+      by simp
+  next
+    case False
+    have old: y ∈ retained ++ dropped
+      using members[of y] listed False
+      by simp
+    show ?thesis
+      using other[OF fresh[OF old]] signed old
+      by auto
+  qed
+  have marked2: ∃y. y ∈ kept2 ++ failed2 ∧ variable y = w
+      if nonzero: mark_of ?ms w ≠ 0 for w
+  proof (cases (w = variable l))
+    case True
+    show ?thesis
+      using True members[of l]
+      by auto
+  next
+    case False
+    obtain y where old: y ∈ retained ++ dropped
+               and named: variable y = w
+      using marked other[OF False] nonzero
+      by auto
+    show ?thesis
+      using members[of y] old named
+      by auto
+  qed
+  show ?thesis
+    using unique2 signed2 marked2
+    by (simp add: normalising.def)
+qed
+
+/// Normalising.
+section Normalising
+
+/// Normalising meets a literal whose variable is marked with its own sign
+/// as a duplicate: the clause changes.
+lemma normalise_owned:
+  assumes owned: mark_of ms (variable l) = sign_mark l
+    shows normalise (l # ls) vs us ms ks hs ch sat = normalise ls vs us ms ks hs True sat
+proof -
+  have raw: default 0 (Array.get ms (variable l)) = sign_mark l
+    using owned
+    by (simp add: mark_of.def)
+  show ?thesis
+    by (simp add: raw let_in.def)
+qed
+
+/// Normalising meets a literal whose variable is marked with the other sign
+/// as the complement of a literal met: the clause is satisfied.
+lemma normalise_opposed:
+  assumes marked: mark_of ms (variable l) ≠ 0
+      and unowned: mark_of ms (variable l) ≠ sign_mark l
+    shows normalise (l # ls) vs us ms ks hs ch sat = normalise ls vs us ms ks hs ch True
+proof -
+  have raw_marked: default 0 (Array.get ms (variable l)) ≠ 0
+    using marked
+    by (simp add: mark_of.def)
+  have raw_unowned: default 0 (Array.get ms (variable l)) ≠ sign_mark l
+    using unowned
+    by (simp add: mark_of.def)
+  show ?thesis
+    by (simp add: raw_marked raw_unowned let_in.def)
+qed
+
+/// The test of an unmarked variable against a sign mark fails.
+lemma zero_sign_mark:
+  shows (0 == sign_mark l) = False
+by (cases (is_negative l); simp add: sign_mark.def)
+
+/// Normalising marks an unmarked variable of a true literal: the clause is
+/// satisfied.
+lemma normalise_holds:
+  assumes unmarked: mark_of ms (variable l) = 0
+      and holding: default Unassigned (Array.get vs l) = Holds
+    shows normalise (l # ls) vs us ms ks hs ch sat =
+      normalise ls vs us (Array.set ms (variable l) (sign_mark l)) ks hs ch True
+proof -
+  have raw: default 0 (Array.get ms (variable l)) = 0
+    using unmarked
+    by (simp add: mark_of.def)
+  show ?thesis
+    by (simp add: raw holding zero_sign_mark let_in.def)
+qed
+
+/// Normalising marks an unmarked variable of a false literal and drops the
+/// literal, recording the unit identifier of its variable: the clause
+/// changes.
+lemma normalise_fails:
+  assumes unmarked: mark_of ms (variable l) = 0
+      and failing: default Unassigned (Array.get vs l) = Fails
+    shows normalise (l # ls) vs us ms ks hs ch sat =
+      normalise ls vs us (Array.set ms (variable l) (sign_mark l)) ks
+        (default 0 (Array.get us (variable l)) # hs) True sat
+proof -
+  have raw: default 0 (Array.get ms (variable l)) = 0
+    using unmarked
+    by (simp add: mark_of.def)
+  show ?thesis
+    by (simp add: raw failing zero_sign_mark let_in.def)
+qed
+
+/// Normalising marks an unmarked variable of an unassigned literal and
+/// keeps the literal.
+lemma normalise_unassigned:
+  assumes unmarked: mark_of ms (variable l) = 0
+      and unset: default Unassigned (Array.get vs l) = Unassigned
+    shows normalise (l # ls) vs us ms ks hs ch sat =
+      normalise ls vs us (Array.set ms (variable l) (sign_mark l)) (l # ks) hs ch sat
+proof -
+  have raw: default 0 (Array.get ms (variable l)) = 0
+    using unmarked
+    by (simp add: mark_of.def)
+  show ?thesis
+    by (simp add: raw unset zero_sign_mark let_in.def)
+qed
+
+/// Normalising from a satisfied state ends satisfied.
+lemma normalise_satisfied:
+  assumes run: normalise ls vs us ms retained hs ch True = (ms', kept', hs', ch', sat')
+    shows sat' = True
+using run
+proof (induct ls arbitrary: ms retained hs ch)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest ms1 kept1 hs1 ch1)
+  show ?case
+    using Cons.prems Cons.IH
+    by (cases (default Unassigned (Array.get vs l)); auto simp: let_in.def)
+qed
+
+/// Normalising from a changed state ends changed.
+lemma normalise_changed:
+  assumes run: normalise ls vs us ms retained hs True sat = (ms', kept', hs', ch', sat')
+    shows ch' = True
+using run
+proof (induct ls arbitrary: ms retained hs sat)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest ms1 kept1 hs1 sat1)
+  show ?case
+    using Cons.prems Cons.IH
+    by (cases (default Unassigned (Array.get vs l)); auto simp: let_in.def)
+qed
+
+/// **Normalising changes the marks only at the variables of the clause.**
+lemma normalise_marks:
+  assumes run: normalise ls vs us ms retained hs ch sat = (ms', kept', hs', ch', sat')
+    shows mark_of ms' v = mark_of ms v ∨ ∃l. l ∈ ls ∧ variable l = v
+using run
+proof (induct ls arbitrary: ms retained hs ch sat)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest ms1 kept1 hs1 ch1 sat1)
+  have others: mark_of (Array.set ms1 (variable l) (sign_mark l)) v = mark_of ms1 v ∨ variable l = v
+    using mark_of_set_other[of v (variable l) ms1 (sign_mark l)]
+    by (cases (v = variable l); auto)
+  show ?case
+    using Cons.prems Cons.IH others
+    by (cases (default Unassigned (Array.get vs l)); auto simp: let_in.def)
+qed
+
+/// Normalising keeps the length of the marks.
+lemma normalise_marks_length:
+  assumes run: normalise ls vs us ms retained hs ch sat = (ms', kept', hs', ch', sat')
+    shows Array.length ms' = Array.length ms
+using run
+proof (induct ls arbitrary: ms retained hs ch sat)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest ms1 kept1 hs1 ch1 sat1)
+  show ?case
+    using Cons.prems Cons.IH
+    by (cases (default Unassigned (Array.get vs l)); auto simp: let_in.def)
+qed
+
+/// **A clause that normalising leaves unchanged and unsatisfied is kept as
+/// it is**: each of its literals is met once and unassigned.
+lemma normalise_unchanged:
+  assumes run: normalise ls vs us ms retained hs ch sat = (ms', kept', hs', False, False)
+    shows kept' = reverse retained ++ ls
+using run
+proof (induct ls arbitrary: ms retained hs ch sat)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest ms1 kept1 hs1 ch1 sat1)
+  let ?v = variable l
+  let ?own = sign_mark l
+  let ?ms = Array.set ms1 ?v ?own
+  have run1: normalise (l # rest) vs us ms1 kept1 hs1 ch1 sat1 = (ms', kept', hs', False, False)
+    using Cons.prems
+    by simp
+  have unowned: mark_of ms1 ?v ≠ ?own
+  proof
+    assume owned: mark_of ms1 ?v = ?own
+    have normalise rest vs us ms1 kept1 hs1 True sat1 = (ms', kept', hs', False, False)
+      using run1 normalise_owned[OF owned]
+      by simp
+    then show ⊥
+      using normalise_changed[OF this]
+      by simp
+  qed
+  have unmarked: mark_of ms1 ?v = 0
+  proof (cases (mark_of ms1 ?v = 0))
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    have normalise rest vs us ms1 kept1 hs1 ch1 True = (ms', kept', hs', False, False)
+      using run1 normalise_opposed[OF False unowned]
+      by simp
+    then show ?thesis
+      using normalise_satisfied[OF this]
+      by simp
+  qed
+  have unset: default Unassigned (Array.get vs l) = Unassigned
+  proof (cases (default Unassigned (Array.get vs l)))
+    case Holds
+    have normalise rest vs us ?ms kept1 hs1 ch1 True = (ms', kept', hs', False, False)
+      using run1 normalise_holds[OF unmarked Holds]
+      by simp
+    then show ?thesis
+      using normalise_satisfied[OF this]
+      by simp
+  next
+    case Fails
+    have normalise rest vs us ?ms kept1 (default 0 (Array.get us ?v) # hs1) True sat1 =
+        (ms', kept', hs', False, False)
+      using run1 normalise_fails[OF unmarked Fails]
+      by simp
+    then show ?thesis
+      using normalise_changed[OF this]
+      by simp
+  next
+    case Unassigned
+    then show ?thesis
+      by simp
+  qed
+  have run_rest: normalise rest vs us ?ms (l # kept1) hs1 ch1 sat1 = (ms', kept', hs', False, False)
+    using run1 normalise_unassigned[OF unmarked unset]
+    by simp
+  show ?case
+    using Cons.IH[OF run_rest]
+    by simp
+qed
+
+/// The outcome of normalising the literals `ls` that it does not find
+/// satisfied, from the literals `retained` kept and the false literals
+/// `dropped` met before, as the literals `kept'` and the hints `hs'`: some
+/// false literals give the hints, the last one first; the literals kept and
+/// those false ones have distinct variables; each false one was met before
+/// or is a false literal of `ls`; each kept one was kept before or is an
+/// unassigned literal of `ls`; and every literal met is kept or false.
+def normalised_open : Array.array truth → Array.array ℕ → list ℕ → list ℕ → list ℕ → list ℕ → list ℕ →
+    prop where
+  normalised_open vs us ls retained dropped kept' hs' =
+    ∃failed'. hs' = reverse [default 0 (Array.get us (variable y)) | y ← failed'] ∧
+      distinct [variable y | y ← kept' ++ failed'] ∧
+      (∀y. y ∈ failed' ⇒ y ∈ dropped ∨ y ∈ ls ∧ default Unassigned (Array.get vs y) = Fails) ∧
+      (∀y. y ∈ kept' ⇒ y ∈ retained ∨ y ∈ ls ∧ default Unassigned (Array.get vs y) = Unassigned) ∧
+      ∀x. x ∈ retained ++ dropped ∨ x ∈ ls ⇒ x ∈ kept' ∨ x ∈ failed'
+
+/// The false literals `failed'` witness an open outcome of normalising.
+lemma normalised_open_intro:
+  assumes unique: distinct [variable y | y ← kept' ++ failed']
+      and failing: ∀y. y ∈ failed' ⇒ y ∈ dropped ∨ y ∈ ls ∧ default Unassigned (Array.get vs y) = Fails
+      and keeping: ∀y. y ∈ kept' ⇒ y ∈ retained ∨ y ∈ ls ∧ default Unassigned (Array.get vs y) = Unassigned
+      and covered: ∀x. x ∈ retained ++ dropped ∨ x ∈ ls ⇒ x ∈ kept' ∨ x ∈ failed'
+      and hinted: hs' = reverse [default 0 (Array.get us (variable y)) | y ← failed']
+    shows normalised_open vs us ls retained dropped kept' hs'
+proof -
+  have ∃failed'. hs' = reverse [default 0 (Array.get us (variable y)) | y ← failed'] ∧
+      distinct [variable y | y ← kept' ++ failed'] ∧
+      (∀y. y ∈ failed' ⇒ y ∈ dropped ∨ y ∈ ls ∧ default Unassigned (Array.get vs y) = Fails) ∧
+      (∀y. y ∈ kept' ⇒ y ∈ retained ∨ y ∈ ls ∧ default Unassigned (Array.get vs y) = Unassigned) ∧
+      ∀x. x ∈ retained ++ dropped ∨ x ∈ ls ⇒ x ∈ kept' ∨ x ∈ failed'
+    using unique failing keeping covered hinted
+    by blast
+  then show ?thesis
+    by (simp add: normalised_open.def)
+qed
+
+/// Normalising no literals keeps the literals kept before, in reverse, and
+/// the hints of the false ones met before.
+lemma normalised_open_nil:
+  assumes unique: distinct [variable y | y ← retained ++ dropped]
+    shows normalised_open vs us [] retained dropped (reverse retained)
+      (reverse [default 0 (Array.get us (variable y)) | y ← dropped])
+proof -
+  let ?variables = [variable y | y ← retained]
+  have reversed: distinct (reverse ?variables)
+    using permutation_distinct[OF Permutation.reverse[of ?variables]] unique
+    by simp
+  have unique': distinct [variable y | y ← reverse retained ++ dropped]
+    using reversed unique
+    by (simp add: reverse_map member_reverse)
+  have failing: ∀y. y ∈ dropped ⇒ y ∈ dropped ∨ y ∈ [] ∧ default Unassigned (Array.get vs y) = Fails
+    by simp
+  have keeping: ∀y. y ∈ reverse retained ⇒
+      y ∈ retained ∨ y ∈ [] ∧ default Unassigned (Array.get vs y) = Unassigned
+    by (simp add: member_reverse)
+  have covered: ∀x. x ∈ retained ++ dropped ∨ x ∈ [] ⇒ x ∈ reverse retained ∨ x ∈ dropped
+    by (auto simp: member_reverse)
+  have hinted: reverse [default 0 (Array.get us (variable y)) | y ← dropped] =
+      reverse [default 0 (Array.get us (variable y)) | y ← dropped]
+    by simp
+  show ?thesis
+    by (rule normalised_open_intro[OF unique' failing keeping covered hinted])
+qed
+
+/// A literal met again, with its variable marked with its own sign, adds
+/// nothing to an open outcome.
+lemma normalised_open_owned:
+  assumes listed: l ∈ retained ++ dropped
+      and opened: normalised_open vs us rest retained dropped kept' hs'
+    shows normalised_open vs us (l # rest) retained dropped kept' hs'
+proof -
+  obtain d where unique_d: distinct [variable y | y ← kept' ++ d]
+             and failing_d: ∀y. y ∈ d ⇒ y ∈ dropped ∨ y ∈ rest ∧ default Unassigned (Array.get vs y) = Fails
+             and keeping_d: ∀y. y ∈ kept' ⇒
+               y ∈ retained ∨ y ∈ rest ∧ default Unassigned (Array.get vs y) = Unassigned
+             and covered_d: ∀x. x ∈ retained ++ dropped ∨ x ∈ rest ⇒ x ∈ kept' ∨ x ∈ d
+             and hinted_d: hs' = reverse [default 0 (Array.get us (variable y)) | y ← d]
+    using opened
+    by (auto simp: normalised_open.def)
+  have failing_l: ∀y. y ∈ d ⇒ y ∈ dropped ∨ y ∈ l # rest ∧ default Unassigned (Array.get vs y) = Fails
+    using failing_d
+    by auto
+  have keeping_l: ∀y. y ∈ kept' ⇒
+      y ∈ retained ∨ y ∈ l # rest ∧ default Unassigned (Array.get vs y) = Unassigned
+    using keeping_d
+    by auto
+  have covered_l: ∀x. x ∈ retained ++ dropped ∨ x ∈ l # rest ⇒ x ∈ kept' ∨ x ∈ d
+    using covered_d listed
+    by auto
+  show ?thesis
+    by (rule normalised_open_intro[OF unique_d failing_l keeping_l covered_l hinted_d])
+qed
+
+/// A false literal met for the first time joins the false ones of an open
+/// outcome.
+lemma normalised_open_fails:
+  assumes false_l: default Unassigned (Array.get vs l) = Fails
+      and opened: normalised_open vs us rest retained (dropped ++ [l]) kept' hs'
+    shows normalised_open vs us (l # rest) retained dropped kept' hs'
+proof -
+  obtain d where unique_d: distinct [variable y | y ← kept' ++ d]
+             and failing_d: ∀y. y ∈ d ⇒
+               y ∈ dropped ++ [l] ∨ y ∈ rest ∧ default Unassigned (Array.get vs y) = Fails
+             and keeping_d: ∀y. y ∈ kept' ⇒
+               y ∈ retained ∨ y ∈ rest ∧ default Unassigned (Array.get vs y) = Unassigned
+             and covered_d: ∀x. x ∈ retained ++ (dropped ++ [l]) ∨ x ∈ rest ⇒ x ∈ kept' ∨ x ∈ d
+             and hinted_d: hs' = reverse [default 0 (Array.get us (variable y)) | y ← d]
+    using opened
+    by (auto simp: normalised_open.def)
+  have failing_l: ∀y. y ∈ d ⇒ y ∈ dropped ∨ y ∈ l # rest ∧ default Unassigned (Array.get vs y) = Fails
+    using failing_d false_l
+    by auto
+  have keeping_l: ∀y. y ∈ kept' ⇒
+      y ∈ retained ∨ y ∈ l # rest ∧ default Unassigned (Array.get vs y) = Unassigned
+    using keeping_d
+    by auto
+  have covered_l: ∀x. x ∈ retained ++ dropped ∨ x ∈ l # rest ⇒ x ∈ kept' ∨ x ∈ d
+    using covered_d
+    by auto
+  show ?thesis
+    by (rule normalised_open_intro[OF unique_d failing_l keeping_l covered_l hinted_d])
+qed
+
+/// An unassigned literal met for the first time joins the kept ones of an
+/// open outcome.
+lemma normalised_open_unassigned:
+  assumes open_l: default Unassigned (Array.get vs l) = Unassigned
+      and opened: normalised_open vs us rest (l # retained) dropped kept' hs'
+    shows normalised_open vs us (l # rest) retained dropped kept' hs'
+proof -
+  obtain d where unique_d: distinct [variable y | y ← kept' ++ d]
+             and failing_d: ∀y. y ∈ d ⇒ y ∈ dropped ∨ y ∈ rest ∧ default Unassigned (Array.get vs y) = Fails
+             and keeping_d: ∀y. y ∈ kept' ⇒
+               y ∈ l # retained ∨ y ∈ rest ∧ default Unassigned (Array.get vs y) = Unassigned
+             and covered_d: ∀x. x ∈ (l # retained) ++ dropped ∨ x ∈ rest ⇒ x ∈ kept' ∨ x ∈ d
+             and hinted_d: hs' = reverse [default 0 (Array.get us (variable y)) | y ← d]
+    using opened
+    by (auto simp: normalised_open.def)
+  have failing_l: ∀y. y ∈ d ⇒ y ∈ dropped ∨ y ∈ l # rest ∧ default Unassigned (Array.get vs y) = Fails
+    using failing_d
+    by auto
+  have keeping_l: ∀y. y ∈ kept' ⇒
+      y ∈ retained ∨ y ∈ l # rest ∧ default Unassigned (Array.get vs y) = Unassigned
+    using keeping_d open_l
+    by auto
+  have covered_l: ∀x. x ∈ retained ++ dropped ∨ x ∈ l # rest ⇒ x ∈ kept' ∨ x ∈ d
+    using covered_d
+    by auto
+  show ?thesis
+    by (rule normalised_open_intro[OF unique_d failing_l keeping_l covered_l hinted_d])
+qed
+
+/// A literal whose variable is marked with its own sign has been met: it
+/// is among the literals kept and the false ones.
+lemma normalising_owned:
+  assumes consistent: normalising retained dropped ms
+      and owned: mark_of ms (variable l) = sign_mark l
+    shows l ∈ retained ++ dropped
+proof -
+  have signed: ∀y. y ∈ retained ++ dropped ⇒ mark_of ms (variable y) = sign_mark y
+   and marked: ∀w. mark_of ms w ≠ 0 ⇒ ∃y. y ∈ retained ++ dropped ∧ variable y = w
+    using consistent
+    by (auto simp: normalising.def)
+  have nonzero: mark_of ms (variable l) ≠ 0
+    using owned sign_mark_nonzero[of l]
+    by simp
+  obtain y where listed_y: y ∈ retained ++ dropped
+             and same: variable y = variable l
+    using marked nonzero
+    by blast
+  have own_y: mark_of ms (variable y) = sign_mark y
+    using signed listed_y
+    by blast
+  have signed_y: sign_mark y = sign_mark l
+    using own_y same owned
+    by simp
+  have y = l
+    by (rule sign_mark_same[OF same signed_y])
+  then show ?thesis
+    using listed_y
+    by simp
+qed
+
+/// **Normalising a clause that it does not find satisfied keeps distinct
+/// unassigned literals and drops false ones**, from accumulators that agree
+/// with the marks ([`normalising`]): the outcome is open
+/// ([`normalised_open`]), literal by literal ([`normalised_open_owned`],
+/// [`normalised_open_fails`], [`normalised_open_unassigned`]).
+lemma normalise_open:
+  assumes run: normalise ls vs us ms retained hs ch sat = (ms', kept', hs', ch', sat')
+      and sized: ∀x. x ∈ ls ⇒ variable x < Array.length ms
+      and consistent: normalising retained dropped ms
+      and hinted: hs = reverse [default 0 (Array.get us (variable y)) | y ← dropped]
+      and unsatisfied: sat' = False
+    shows normalised_open vs us ls retained dropped kept' hs'
+using run sized consistent hinted unsatisfied
+proof (induct ls arbitrary: ms retained hs ch sat dropped)
+  case (Nil ms1 kept1 hs1 ch1 sat1 dropped1)
+  have result: kept' = reverse kept1 ∧ hs' = hs1
+    using Nil.prems
+    by auto
+  have unique: distinct [variable y | y ← kept1 ++ dropped1]
+    using Nil.prems
+    by (simp add: normalising.def)
+  have hinted1: hs1 = reverse [default 0 (Array.get us (variable y)) | y ← dropped1]
+    using Nil.prems
+    by simp
+  show ?case
+    using normalised_open_nil[OF unique, of vs us] result hinted1
+    by simp
+next
+  case (Cons l rest ms1 kept1 hs1 ch1 sat1 failed1)
+  let ?v = variable l
+  let ?own = sign_mark l
+  let ?ms = Array.set ms1 ?v ?own
+  let ?u = default 0 (Array.get us ?v)
+  have run1: normalise (l # rest) vs us ms1 kept1 hs1 ch1 sat1 = (ms', kept', hs', ch', sat')
+      and sized1: ∀x. x ∈ l # rest ⇒ variable x < Array.length ms1
+      and consistent1: normalising kept1 failed1 ms1
+      and hinted1: hs1 = reverse [default 0 (Array.get us (variable y)) | y ← failed1]
+    using Cons.prems
+    by auto
+  have sized_rest: ∀x. x ∈ rest ⇒ variable x < Array.length ms1
+    using sized1
+    by simp
+  have sized_set: ∀x. x ∈ rest ⇒ variable x < Array.length ?ms
+    using sized1
+    by simp
+  have room: ?v < Array.length ms1
+    using sized1
+    by simp
+  have unsatisfied: sat' = False
+    using Cons.prems
+    by simp
+  show normalised_open vs us (l # rest) kept1 failed1 kept' hs'
+  proof (cases (mark_of ms1 ?v = ?own))
+    case True
+    have run_rest: normalise rest vs us ms1 kept1 hs1 True sat1 = (ms', kept', hs', ch', sat')
+      using run1 normalise_owned[OF True]
+      by simp
+    have opened: normalised_open vs us rest kept1 failed1 kept' hs'
+      using Cons.IH[OF run_rest sized_rest consistent1 hinted1] unsatisfied
+      by blast
+    show ?thesis
+      by (rule normalised_open_owned[OF normalising_owned[OF consistent1 True] opened])
+  next
+    case False
+    note unowned = False
+    show ?thesis
+    proof (cases (mark_of ms1 ?v = 0))
+      case False
+      have run_rest: normalise rest vs us ms1 kept1 hs1 ch1 True = (ms', kept', hs', ch', sat')
+        using run1 normalise_opposed[OF ‹mark_of ms1 (variable l) ≠ 0› unowned]
+        by simp
+      show ?thesis
+        using normalise_satisfied[OF run_rest] unsatisfied
+        by simp
+    next
+      case True
+      note unmarked = True
+      show ?thesis
+      proof (cases (default Unassigned (Array.get vs l)))
+        case Holds
+        have run_rest: normalise rest vs us ?ms kept1 hs1 ch1 True = (ms', kept', hs', ch', sat')
+          using run1 normalise_holds[OF unmarked Holds]
+          by simp
+        show ?thesis
+          using normalise_satisfied[OF run_rest] unsatisfied
+          by simp
+      next
+        case Fails
+        have run_rest: normalise rest vs us ?ms kept1 (?u # hs1) True sat1 = (ms', kept', hs', ch', sat')
+          using run1 normalise_fails[OF unmarked Fails]
+          by simp
+        have consistent2: normalising kept1 (failed1 ++ [l]) ?ms
+          by (rule normalising_mark[OF consistent1 room unmarked]) simp
+        have hinted2: ?u # hs1 = reverse [default 0 (Array.get us (variable y)) | y ← failed1 ++ [l]]
+          using hinted1
+          by (simp add: map_append)
+        have opened: normalised_open vs us rest kept1 (failed1 ++ [l]) kept' hs'
+          using Cons.IH[OF run_rest sized_set consistent2 hinted2] unsatisfied
+          by blast
+        show ?thesis
+          by (rule normalised_open_fails[OF Fails opened])
+      next
+        case Unassigned
+        have run_rest: normalise rest vs us ?ms (l # kept1) hs1 ch1 sat1 = (ms', kept', hs', ch', sat')
+          using run1 normalise_unassigned[OF unmarked Unassigned]
+          by simp
+        have consistent2: normalising (l # kept1) failed1 ?ms
+          by (rule normalising_mark[OF consistent1 room unmarked]) simp
+        have opened: normalised_open vs us rest (l # kept1) failed1 kept' hs'
+          using Cons.IH[OF run_rest sized_set consistent2 hinted1] unsatisfied
+          by blast
+        show ?thesis
+          by (rule normalised_open_unassigned[OF Unassigned opened])
+      qed
+    qed
+  qed
+qed
+
+/// **Normalising a clause under clear marks that it does not find satisfied
+/// keeps distinct unassigned literals of the clause** ([`normalise_open`]).
+lemma normalise_kept:
+  assumes run: normalise ls vs us ms [] [] False False = (ms', retained, hints, changed, False)
+      and sized: ∀x. x ∈ ls ⇒ variable x < Array.length ms
+      and clear: ∀v. mark_of ms v = 0
+    shows distinct retained ∧ ∀y. y ∈ retained ⇒ y ∈ ls ∧ default Unassigned (Array.get vs y) = Unassigned
+proof -
+  have hinted: ([] : list ℕ) = reverse [default 0 (Array.get us (variable y)) | y ← ([] : list ℕ)]
+    by simp
+  obtain dropped where unique: distinct [variable y | y ← retained ++ dropped]
+                   and listed: ∀y. y ∈ retained ⇒ y ∈ ls ∧ default Unassigned (Array.get vs y) = Unassigned
+    using normalise_open[OF run sized normalising_clear[OF clear] hinted]
+    by (auto simp: normalised_open.def)
+  have distinct [variable y | y ← retained]
+    using unique
+    by simp
+  then show ?thesis
+    using distinct_of_distinct_map listed
+    by blast
+qed
+
+/// If normalising first reports satisfaction during this suffix, the
+/// input contains opposite literals or a literal that already holds.
+/// The marked variables account for the part before the suffix.
+lemma normalise_witness:
+  assumes run: normalise ls vs us ms retained hs ch False = (ms', kept', hs', ch', True)
+      and sized: ∀x. x ∈ ls ⇒ variable x < Array.length ms
+      and consistent: normalising retained dropped ms
+      and source: ∀x. x ∈ ls ∨ x ∈ retained ∨ x ∈ dropped ⇒ x ∈ original
+    shows (∃l. l ∈ original ∧ complement l ∈ original) ∨
+      ∃l. l ∈ original ∧ default Unassigned (Array.get vs l) = Holds
+using run sized consistent source
+proof (induct ls arbitrary: ms retained hs ch dropped)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest ms1 kept1 hs1 ch1 failed1)
+  let ?v = variable l
+  let ?own = sign_mark l
+  let ?ms = Array.set ms1 ?v ?own
+  let ?u = default 0 (Array.get us ?v)
+  have step: normalise (l # rest) vs us ms1 kept1 hs1 ch1 False = (ms', kept', hs', ch', True)
+      and room: ?v < Array.length ms1
+      and sized: ∀x. x ∈ rest ⇒ variable x < Array.length ms1
+      and marked: normalising kept1 failed1 ms1
+      and member: l ∈ original
+      and source: ∀x. x ∈ rest ∨ x ∈ kept1 ∨ x ∈ failed1 ⇒ x ∈ original
+    using Cons.prems
+    by auto
+  show ?case
+  proof (cases (mark_of ms1 ?v = ?own))
+    case True
+    have run: normalise rest vs us ms1 kept1 hs1 True False = (ms', kept', hs', ch', True)
+      using step normalise_owned[OF True]
+      by simp
+    show ?thesis
+      by (rule Cons.IH[OF run sized marked source])
+  next
+    case False
+    note other = False
+    show ?thesis
+    proof (cases (mark_of ms1 ?v = 0))
+      case False
+      obtain y where seen: y ∈ kept1 ++ failed1
+                 and same: variable y = ?v
+        using marked False
+        by (auto simp: normalising.def)
+      have mark_of ms1 (variable y) = sign_mark y
+        using marked seen
+        by (simp add: normalising.def)
+      then have signed: mark_of ms1 ?v = sign_mark y
+        using same
+        by simp
+      have y = complement l
+        using same_variable_code[OF same] signed other
+        by auto
+      then show ?thesis
+        using seen source member
+        by auto
+    next
+      case True
+      note unmarked = True
+      have sized_set: ∀x. x ∈ rest ⇒ variable x < Array.length ?ms
+        using sized
+        by simp
+      show ?thesis
+      proof (cases (default Unassigned (Array.get vs l)))
+        case Holds
+        then show ?thesis
+          using member
+          by auto
+      next
+        case Fails
+        have run: normalise rest vs us ?ms kept1 (?u # hs1) True False = (ms', kept', hs', ch', True)
+          using step normalise_fails[OF unmarked Fails]
+          by simp
+        have marks: normalising kept1 (failed1 ++ [l]) ?ms
+          by (rule normalising_mark[OF marked room unmarked]) simp
+        show ?thesis
+          using Cons.IH[OF run sized_set marks] source member
+          by auto
+      next
+        case Unassigned
+        have run: normalise rest vs us ?ms (l # kept1) hs1 ch1 False = (ms', kept', hs', ch', True)
+          using step normalise_unassigned[OF unmarked Unassigned]
+          by simp
+        have marks: normalising (l # kept1) failed1 ?ms
+          by (rule normalising_mark[OF marked room unmarked]) simp
+        show ?thesis
+          using Cons.IH[OF run sized_set marks] source member
+          by auto
+      qed
+    qed
+  qed
+qed
+
+/// With clear marks, a clause discarded as satisfied either contains a
+/// complementary pair or already has a true literal.
+lemma normalise_true:
+  assumes run: normalise ls vs us ms [] [] False False = (ms', retained, hints, changed, True)
+      and sized: ∀x. x ∈ ls ⇒ variable x < Array.length ms
+      and clear: ∀v. mark_of ms v = 0
+    shows (∃l. l ∈ ls ∧ complement l ∈ ls) ∨
+      ∃l. l ∈ ls ∧ default Unassigned (Array.get vs l) = Holds
+by (rule normalise_witness[OF run sized normalising_clear[OF clear]]) simp
+
+/// Justification.
+section Justification
+
+/// The complement of a literal is another literal.
+lemma negate_literal_other:
+  fixes x : literal ℕ
+  shows negate_literal x ≠ x
+by (cases x; simp)
+
+/// **Reverse unit propagation justifies the literals that normalising keeps
+/// from a clause it does not find satisfied**, along its hints and then the
+/// clause, at the root level of an engine whose assigned literals have no
+/// reasons and whose marks are clear: the false literals dropped are root
+/// units whose unit clauses the store holds
+/// ([`unit_of_failing`][`Logic.Propositional.SAT.CDCL.Proof.Correct.unit_of_failing`]),
+/// the kept literals have distinct variables, so the checker falsifies them,
+/// and every literal of the clause is kept or false ([`normalise_open`]).
+lemma normalise_rup:
+  assumes consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and root: level s = 0
+      and stored: units_stored database s
+      and unreasoned: ∀k. value s k ≠ Unassigned ⇒ reason_of s (variable k) = 0
+      and clear: marks_clear s
+      and sized: ∀x. x ∈ ls ⇒ variable x < Array.length (marks s)
+      and below: ∀x. x ∈ ls ⇒ variable x < n
+      and held: Propagation.lookup_clause database i = Just (Proof.decode ls)
+      and run: normalise ls (values s) (units s) (marks s) [] [] False False = (ms, retained, hints, changed, False)
+    shows rup database (Array.make n Nothing) (Proof.decode retained) (hints ++ [i]) = (True, Array.make n Nothing)
+proof -
+  have started: normalising [] [] (marks s)
+    using clear
+    by (simp add: normalising.def marks_clear.def mark_of.def)
+  have none: ([] : list ℕ) = reverse [default 0 (Array.get (units s) (variable y)) | y ← ([] : list ℕ)]
+    by simp
+  obtain dropped
+    where hinted: hints = reverse [default 0 (Array.get (units s) (variable y)) | y ← dropped]
+      and unique: distinct [variable y | y ← retained ++ dropped]
+      and failing: ∀y. y ∈ dropped ⇒ y ∈ ls ∧ default Unassigned (Array.get (values s) y) = Fails
+      and kept_listed: ∀y. y ∈ retained ⇒ y ∈ ls
+      and covered: ∀x. x ∈ ls ⇒ x ∈ retained ∨ x ∈ dropped
+    using normalise_open[OF run sized started none]
+    by (auto simp: normalised_open.def)
+  let ?chain = [(negate_literal (read_literal y), default 0 (Array.get (units s) (variable y))) | y ← dropped]
+  let ?assignment = falsify (Array.make n Nothing) (Proof.decode retained)
+  have unique_kept: distinct [variable y | y ← retained]
+      and unique_failed: distinct [variable y | y ← dropped]
+      and apart_variables: ∀y z. y ∈ retained ⇒ z ∈ dropped ⇒ variable y ≠ variable z
+    using unique
+    by auto
+  have same_kept: ∀y z. y ∈ retained ⇒ z ∈ retained ⇒ variable y = variable z ⇒ y = z
+    using distinct_map_injective_on_members[OF unique_kept]
+    by simp
+  have no_pair: negate_literal x ∉ Proof.decode retained
+      if decoded: x ∈ Proof.decode retained for x
+  proof
+    assume paired: negate_literal x ∈ Proof.decode retained
+    obtain m where kept_m: m ∈ retained
+               and read_m: x = read_literal m
+      using decoded
+      by (auto simp: Proof.decode.def)
+    obtain m' where kept_m': m' ∈ retained
+                and read_m': negate_literal x = read_literal m'
+      using paired
+      by (auto simp: Proof.decode.def)
+    have variable m' = literal_index (read_literal m')
+      by (simp add: literal_index_read)
+    also have ... = literal_index (negate_literal x)
+      by (simp add: read_m')
+    also have ... = literal_index (read_literal m)
+      by (simp add: read_m)
+    also have ... = variable m
+      by (simp add: literal_index_read)
+    finally have variable m' = variable m
+      by (exact this)
+    then have same: m' = m
+      using same_kept kept_m kept_m'
+      by blast
+    have negate_literal x = read_literal m'
+      by (rule read_m')
+    also have ... = read_literal m
+      by (simp add: same)
+    also have ... = x
+      by (simp add: read_m)
+    finally have negate_literal x = x
+      by (exact this)
+    then show ⊥
+      by (cases x; simp)
+  qed
+  have bounded: literal_index x < n
+      if decoded: x ∈ Proof.decode retained for x
+  proof -
+    obtain m where kept_m: m ∈ retained
+               and read_m: x = read_literal m
+      using decoded
+      by (auto simp: Proof.decode.def)
+    show ?thesis
+      using below kept_listed kept_m read_m literal_index_read[of m]
+      by auto
+  qed
+  have unset: literal_value Map.empty x ≠ Just True
+      for x
+    by (cases x; simp add: Map.empty.def)
+  have falsified: status (Propagation.value ?assignment) (Proof.decode retained) = Falsified
+    by (rule falsify_consistent; simp add: no_pair bounded unset)
+  have unit: Propagation.lookup_clause database (default 0 (Array.get (units s) (variable y))) =
+      Just [negate_literal (read_literal y)]
+      if failed_y: y ∈ dropped for y
+  proof -
+    have fails: value s y = Fails
+      using failing failed_y
+      by (simp add: Trail.value.def)
+    have levelled: level_of s (variable y) = 0
+      using root_level_of[OF consistent recorded root, of y] fails
+      by simp
+    have reasoned: reason_of s (variable y) = 0
+      using unreasoned fails
+      by simp
+    show ?thesis
+      using unit_of_failing[OF consistent stored fails levelled reasoned]
+      by (simp add: unit_of.def)
+  qed
+  have chained: ∀p. p ∈ ?chain ⇒ Propagation.lookup_clause database (snd p) = Just [fst p]
+    using unit
+    by auto
+  have justified: justified_chain database (Proof.decode retained) ?chain
+    by (rule justified_chain_units[OF chained])
+  have distinct_chain: distinct [literal_index (fst p) | p ← ?chain]
+    using unique_failed unit_chain_indices[of dropped]
+    by simp
+  have bounded_chain: ∀p. p ∈ ?chain ⇒ literal_index (fst p) < Array.length ?assignment
+    using below failing literal_index_read
+    by auto
+  have apart: ∀p. p ∈ ?chain ⇒ literal_index (fst p) ∉ [literal_index x | x ← Proof.decode retained]
+    using apart_variables
+    by (auto simp: Proof.decode.def literal_index_read)
+  have closed: ∀x. x ∈ Proof.decode ls ⇒
+      x ∈ Proof.decode retained ∨ negate_literal x ∈ [fst p | p ← ?chain]
+    using covered
+    by (auto simp: Proof.decode.def)
+  have rup database (Array.make (Array.length ?assignment) Nothing) (Proof.decode retained)
+      (reverse [snd p | p ← ?chain] ++ [i]) = (True, Array.make (Array.length ?assignment) Nothing)
+    by (rule justified_chain_rup[OF falsified justified distinct_chain bounded_chain apart held closed])
+  then show ?thesis
+    using hinted
+    by (simp add: unit_chain_hints)
+qed

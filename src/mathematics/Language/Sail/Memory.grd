@@ -1,0 +1,275 @@
+/// The memory accesses of Sail's concurrency interface.
+///
+/// A Sail specification reads and writes memory through requests that
+/// describe each access ([`memory_access`]): its kind, the virtual address
+/// it was made at when there is one, the physical address it reaches, the
+/// architecture's summary of the translation that produced that address,
+/// the number of bytes and whether an allocation tag is accessed with them.
+/// These are the fields of Sail's `Mem_read_request` and `Mem_write_request`
+/// (`concurrency_interface/read_write_v1.sail`), parametric in the widths
+/// of the two addresses, the translation summary and the architecture's own
+/// kinds of access. The value of a write is not part of the access: it
+/// travels with the write request itself ([`theory@Language.Sail.Basic`]),
+/// so one type of access serves reads and writes alike.
+///
+/// The kind of an access ([`access_kind`]) is an explicit access by an
+/// instruction, with its variety and ordering strength ([`explicit_access`]),
+/// an instruction fetch, a translation table walk, or a kind particular to
+/// the architecture.
+///
+/// An access names the first byte of memory it reaches by its physical
+/// address and the number of bytes by its size, and the flat memory of the
+/// sequential semantics answers it from those bytes
+/// ([`theory@Language.Sail.Sequential`]).
+///
+/// Sail's two memory outcomes, `sail_mem_read` and `sail_mem_write`, make
+/// these requests of the environment and read its answer as Sail's
+/// `result`: the value read, or the success of a write, on the left, and
+/// the fault that aborted the access on the right ([`read_memory`],
+/// [`write_memory`]). Allocation tags are outside the memory interface, so
+/// an access of one fails.
+theory Language.Sail.Memory where
+
+open import Arithmetic.Natural.Basic
+open import Computability.Imperative.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Sum.Basic
+import Data.Word.Bitvector.Basic as Bitvector
+open import Data.Word.Bitvector.Bytes
+open import Data.Word.Bytes
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Language.Sail.Basic
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+section Accesses
+
+/// The varieties of an explicit access: Sail's `Access_variety`.
+data access_variety
+  /// An ordinary access.
+  = PlainAccess
+  /// An exclusive access, of a load-exclusive or store-exclusive pair.
+  | ExclusiveAccess
+  /// One half of an atomic read-modify-write.
+  | AtomicAccess
+
+/// The ordering strengths of an explicit access: Sail's `Access_strength`.
+data access_strength
+  /// No ordering beyond that of the program.
+  = Relaxed
+  /// A release or an acquire.
+  | ReleaseAcquire
+  /// An acquire that is release consistent with processor consistency
+  /// (RCpc).
+  | ProcessorConsistent
+
+/// An access made explicitly by an instruction: Sail's
+/// `Explicit_access_kind`.
+structure explicit_access =
+  /// Whether the access is plain, exclusive or atomic.
+  variety : access_variety,
+  /// The ordering the access imposes.
+  strength : access_strength
+
+/// The kinds of memory access, over the kinds `κ` particular to an
+/// architecture: Sail's `Access_kind`.
+data access_kind κ
+  /// An access made explicitly by an instruction.
+  = Explicit explicit_access
+  /// The fetch of an instruction.
+  | InstructionFetch
+  /// A read of a translation table.
+  | TranslationWalk
+  /// An access of a kind particular to the architecture.
+  | Architectural κ
+
+/// A memory access, with a virtual address of the width of `ν`, a physical
+/// address of the width of `π`, a translation summary `τ` and the
+/// architecture's own kinds of access `κ`: Sail's `Mem_read_request`, and
+/// `Mem_write_request` without its value.
+structure memory_access ν π τ κ =
+  /// The kind of access.
+  access : access_kind κ,
+  /// The virtual address of the access, if it was made at one: there is none
+  /// when translation is off.
+  virtual_address : maybe (word ν),
+  /// The physical address of the first byte accessed.
+  physical_address : word π,
+  /// The architecture's summary of the translation of the access.
+  translation : τ,
+  /// The number of bytes accessed.
+  size : ℕ,
+  /// Whether an allocation tag is accessed with the bytes.
+  tag : bool
+
+/// A request in version 2 of Sail's memory interface, with a word of
+/// address width `π`, an architecture-specific address space `σ` and an
+/// access kind `κ`. The byte and capability tag counts are values so
+/// requests of different sizes can occur in the same execution trace.
+structure memory_request_v2 π σ κ =
+  /// The kind of access requested by the architecture.
+  request_access_kind : κ,
+  /// The first address the request accesses.
+  request_base_address : word π,
+  /// The address space used for the access.
+  request_address_space : σ,
+  /// The number of data bytes requested.
+  request_byte_count : ℕ,
+  /// The number of capability tags requested. This is zero without CHERI.
+  request_tag_count : ℕ
+
+section Outcomes
+
+/// The answer to a read as Sail's `sail_mem_read` gives it: the bytes read,
+/// as a word of the width of `α` with the least significant byte first and
+/// no allocation tag, or the fault that aborted the read. Any other answer
+/// is a fault of the computation.
+fun read_answer : dimension α ⇒ response φ → sail σ μ ε φ ξ (word α × maybe bool + φ) where
+  read_answer (Chosen digits) = fail () |
+  read_answer (ChosenReal x) = fail () |
+  read_answer (Bytes values) = pure (Inl (word_from_bytes values, Nothing)) |
+  read_answer (Aborted fault) = pure (Inr fault) |
+  read_answer Acknowledged = fail ()
+
+/// Read memory: Sail's `sail_mem_read` outcome, which asks the environment
+/// for the bytes of an access and answers with them as a word, or with the
+/// fault that aborted the read ([`read_answer`]). A read of an allocation
+/// tag fails: allocation tags are outside the memory interface. Nothing
+/// here relates the number of bytes of the access to the width of `α`:
+/// Sail's request type ties the two together, and the translation of a
+/// Sail model always reads into a word of `size access` bytes.
+def read_memory : dimension α ⇒ memory_access ν π τ κ →
+    sail σ (memory_access ν π τ κ) ε φ ξ (word α × maybe bool + φ) where
+  read_memory access =
+    if tag access then fail ()
+    else let answer ← perform (ReadMemory access) in read_answer answer
+
+/// The answer to a write as Sail's `sail_mem_write` gives it: an
+/// acknowledgement is the success `Inl (Just True)`, as Sail's emulator
+/// reports a completed write, and an abort gives its fault. Any other answer
+/// is a fault of the computation.
+fun write_answer : response φ → sail σ μ ε φ ξ (maybe bool + φ) where
+  write_answer (Chosen digits) = fail () |
+  write_answer (ChosenReal x) = fail () |
+  write_answer (Bytes values) = fail () |
+  write_answer (Aborted fault) = pure (Inr fault) |
+  write_answer Acknowledged = pure (Inl (Just True))
+
+/// Write memory: Sail's `sail_mem_write` outcome, for a write request given
+/// by its access and the value it writes, if any, as a word whose bytes are
+/// written least significant first ([`write_answer`]). A request without a
+/// value writes nothing and succeeds, as in Sail's emulator. A write of an
+/// allocation tag fails: allocation tags are outside the memory interface.
+fun write_memory : dimension α ⇒ memory_access ν π τ κ × maybe (word α) →
+    sail σ (memory_access ν π τ κ) ε φ ξ (maybe bool + φ) where
+  write_memory (access, Nothing) = (if tag access then fail () else pure (Inl (Just True))) |
+  write_memory (access, Just value) =
+    (if tag access then fail ()
+     else let answer ← perform (WriteMemory access (word_bytes value)) in write_answer answer)
+
+/// Read memory into a bitvector whose bit width is eight times the request's
+/// byte count. As for a fixed-width read, an abort is returned and a tagged
+/// access or an answer of the wrong kind is a computation fault.
+def read_memory_bitvector : memory_access ν π τ κ →
+    sail σ (memory_access ν π τ κ) ε φ ξ (Bitvector.bitvector × maybe bool + φ) where
+  read_memory_bitvector access =
+    if tag access then fail ()
+    else let answer ← perform (ReadMemory access) in
+      case answer of
+        Bytes values ⇒ pure (Inl (bitvector_from_bytes (8 ⋅ size access) values, Nothing)) |
+        Aborted fault ⇒ pure (Inr fault) |
+        _ ⇒ fail ()
+
+/// Write a bitvector's complete bytes, least significant first. A write
+/// without a value succeeds without making a request. Tagged accesses fault.
+fun write_memory_bitvector : memory_access ν π τ κ × maybe Bitvector.bitvector →
+    sail σ (memory_access ν π τ κ) ε φ ξ (maybe bool + φ) where
+  write_memory_bitvector (access, Nothing) =
+    (if tag access then fail () else pure (Inl (Just True))) |
+  write_memory_bitvector (access, Just value) =
+    (if tag access then fail ()
+     else let answer ← perform (WriteMemory access (bitvector_bytes value)) in write_answer answer)
+
+/// At a matching width, the bitvector read makes the same request as the
+/// word read and converts its successful value. Abort and fault behaviour agree.
+lemma read_memory_bitvector_of_word:
+    fixes α : {dimension}
+      and access : memory_access ν π τ κ
+  assumes matching: dimension_of (univ : set α) = 8 ⋅ size access
+    shows read_memory_bitvector access =
+      (let result ← (read_memory access :
+          sail σ (memory_access ν π τ κ) ε φ ξ (word α × maybe bool + φ)) in
+       pure (case result of Inl (w, allocation_tag) ⇒ Inl (Bitvector.of_word w, allocation_tag) |
+         Inr fault ⇒ Inr fault))
+proof -
+  have at_dimension: bitvector_from_bytes (dimension_of (univ : set α)) values =
+      Bitvector.of_word (word_from_bytes values : word α) for values
+    by (rule bitvector_from_bytes_dimension)
+  then have decode: bitvector_from_bytes (8 ⋅ size access) values =
+      Bitvector.of_word (word_from_bytes values : word α) for values
+    by (simp only: matching)
+  have answer:
+      (case response of
+         Bytes values ⇒ pure (Inl (bitvector_from_bytes (8 ⋅ size access) values, Nothing)) |
+         Aborted fault ⇒ pure (Inr fault) |
+         _ ⇒ fail ()) =
+      (let result ← (read_answer response : sail σ μ ε φ ξ (word α × maybe bool + φ)) in
+       pure (case result of Inl (w, allocation_tag) ⇒ Inl (Bitvector.of_word w, allocation_tag) |
+         Inr fault ⇒ Inr fault)) for response
+    by (cases response; simp only: response.case.simps read_answer.simps bind_pure bind_fail
+      sum.case.simps uncurry_pair decode)
+  show ?thesis
+    by (cases (tag access); simp only: read_memory_bitvector.def read_memory.def bool.case.simps
+      bind_fail bind_associative answer)
+qed
+
+/// An embedded word produces the same write request and consumes the same
+/// answer as the word itself, including the case of an absent payload.
+lemma write_memory_bitvector_of_word:
+  fixes α : {dimension}
+    and access : memory_access ν π τ κ
+    and payload : maybe (word α)
+  shows write_memory_bitvector (access, Data.Maybe.Basic.map Bitvector.of_word payload) =
+    write_memory (access, payload)
+by (cases payload; simp add: bitvector_bytes_of_word)
+
+/// Memory outcomes without capability tags, using decreasing-order Sail
+/// vectors for the bytes and address order at the environment boundary.
+section VersionTwo
+
+/// Read exactly the requested number of bytes, or return the abort
+/// supplied by the environment. A successful read returns the byte
+/// vector and an empty tag vector. A tagged request or a reply of the
+/// wrong kind or size faults.
+def read_memory_v2 : memory_request_v2 π α κ →
+    sail σ (memory_request_v2 π α κ) ε φ ξ (list byte × list bool + φ) where
+  read_memory_v2 access =
+    if request_tag_count access == 0 then
+      let answer ← perform (ReadMemory access) in
+      case answer of
+        Bytes values ⇒
+          (if length values == request_byte_count access then pure (Inl (reverse values, []))
+           else fail ()) |
+        Aborted fault ⇒ pure (Inr fault) |
+        _ ⇒ fail ()
+    else fail ()
+
+/// Write exactly the requested number of bytes. Acknowledgement returns
+/// unit, and an abort returns its fault. A tagged request, a mismatched
+/// vector length or a reply of the wrong kind faults.
+def write_memory_v2 : memory_request_v2 π α κ → list byte → list bool →
+    sail σ (memory_request_v2 π α κ) ε φ ξ (unit + φ) where
+  write_memory_v2 access values tags =
+    if request_tag_count access == 0 && length tags == 0 &&
+       length values == request_byte_count access then
+      let answer ← perform (WriteMemory access (reverse values)) in
+      case answer of
+        Acknowledged ⇒ pure (Inl ()) |
+        Aborted fault ⇒ pure (Inr fault) |
+        _ ⇒ fail ()
+    else fail ()

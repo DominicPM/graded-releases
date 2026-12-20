@@ -1,0 +1,432 @@
+/// Branch and bound for the travelling salesman problem, certified by a
+/// tree of edge fixings with a Held–Karp bound at each leaf.
+///
+/// A *fixing* requires a tour to use certain edges and avoid others
+/// ([`respects`]). [`unordered_edge`] records the smaller city first.
+/// [`fixed_distance`] adds nothing to forced edges, `exclusion` to forbidden
+/// edges that are not forced, and `surcharge` to all remaining edges.
+///
+/// A tour respecting $k$ distinct forced edges and all exclusions has at
+/// most $n-k$ legs subject to the surcharge ([`fixed_tour_cost`]). For
+/// $n \ge 3$, the Held–Karp bound of [`theory@Optimisation.Routing.Bounds`]
+/// on the modified distances therefore exceeds the original cost of such
+/// a tour by at most $\mathit{surcharge}\,(n-k)$ ([`fixed_held_karp_le`]).
+///
+/// Each branch of a [`fixing_tree`] forbids an edge on one side and forces
+/// it on the other. [`certifies`] checks the adjusted bound at each leaf.
+/// Every tour respecting the root conditions follows a branch to a leaf,
+/// so the bound holds for all such tours ([`certifies_bound`]). With no
+/// root conditions this gives a lower bound ([`checked_branch_bound`]).
+/// A tour attaining it is optimal ([`checked_branch_optimal`]).
+///
+/// [`branch_and_bound`] searches depth first, using
+/// [subgradient optimisation][`Optimisation.Routing.Subgradient.subgradient`]
+/// to choose multipliers. The search may leave a leaf with too weak a
+/// bound. The checker will then reject the certificate. Everything holds
+/// at grade `I`.
+theory Optimisation.Routing.BranchBound where
+
+open import Algebra.BigOperators.List
+import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Extremum
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Count
+open import Data.List.Cyclic
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Permutation as Permutation
+import Data.Maybe.Basic as Maybe
+open import Data.Nat.Equality
+open import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Optimisation.Basic
+open import Optimisation.Routing.Bounds
+open import Optimisation.Routing.Model
+open import Optimisation.Routing.Subgradient
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// Fixed edges and the distances that account for them.
+section Fixings
+
+/// The edge joining the two cities of a leg, the smaller city first.
+fun unordered_edge : ℕ × ℕ → ℕ × ℕ where
+  unordered_edge (u, v) = if u ≤? v then (u, v) else (v, u)
+
+/// The edges of the legs of a tour, including the leg back to its first
+/// city.
+def tour_edges : list ℕ → list (ℕ × ℕ) where
+  tour_edges tour = map unordered_edge (cyclic_edges tour)
+
+/// A tour respects fixings when each forced edge is the edge of one of its
+/// legs and no forbidden edge is.
+def respects : list (ℕ × ℕ) → list (ℕ × ℕ) → list ℕ → prop where
+  respects forced forbidden tour =
+    (∀e. e ∈ forced ⇒ e ∈ tour_edges tour) ∧ ∀e. e ∈ tour_edges tour ⇒ e ∉ forbidden
+
+/// The extra length of an edge under fixings: nothing for a forced edge,
+/// `exclusion` for a forbidden edge that is not forced, and `surcharge`
+/// for any other edge.
+def fixed_surcharge : ℕ → ℕ → list (ℕ × ℕ) → list (ℕ × ℕ) → ℕ × ℕ → ℕ where
+  fixed_surcharge surcharge exclusion forced forbidden e =
+    if contains e forced then 0 else if contains e forbidden then exclusion else surcharge
+
+/// The distances under fixings: each leg lengthened by the extra length of
+/// its edge.
+def fixed_distance : ℕ → ℕ → list (ℕ × ℕ) → list (ℕ × ℕ) → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ where
+  fixed_distance surcharge exclusion forced forbidden dist u v =
+    dist u v + fixed_surcharge surcharge exclusion forced forbidden (unordered_edge (u, v))
+
+/// Over edges none of which is forbidden, the extra lengths are the
+/// surcharge for each edge that is not forced.
+lemma fixed_surcharge_sum:
+    fixes edges forbidden : list (ℕ × ℕ)
+  assumes allowed: ∀e. e ∈ edges ⇒ e ∉ forbidden
+    shows (Σe ← edges. fixed_surcharge surcharge exclusion forced forbidden e) =
+      surcharge ⋅ length (filter (negate ∘ (λe. contains e forced)) edges)
+using allowed
+proof (induct edges)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons edge rest)
+  have outside: edge ∉ forbidden
+    using Cons.prems
+    by simp
+  have onwards: (Σe ← rest. fixed_surcharge surcharge exclusion forced forbidden e) =
+      surcharge ⋅ length (filter (negate ∘ (λe. contains e forced)) rest)
+    using Cons.IH Cons.prems
+    by simp
+  have absent: contains edge forbidden = False
+    using outside
+    by simp
+  show ?case
+    using onwards
+    by (cases contains edge forced; simp add: fixed_surcharge.def absent mul_suc)
+qed
+
+/// Suppose the forced edges are distinct and the tour respects the fixings.
+/// At least one leg per forced edge incurs no surcharge. Each remaining
+/// leg incurs at most `surcharge` ([`fixed_surcharge_sum`]).
+theorem fixed_tour_cost:
+  assumes unique: distinct forced
+      and respected: respects forced forbidden tour
+    shows tour_cost (fixed_distance surcharge exclusion forced forbidden dist) tour + surcharge ⋅ length forced ≤
+      tour_cost dist tour + surcharge ⋅ length tour
+proof -
+  let ?forced = λe. contains e forced
+  let ?extra = fixed_surcharge surcharge exclusion forced forbidden
+  let ?edges = tour_edges tour
+  let ?kept = length (filter ?forced ?edges)
+  let ?other = length (filter (negate ∘ ?forced) ?edges)
+  have split: tour_cost (fixed_distance surcharge exclusion forced forbidden dist) tour =
+      tour_cost dist tour + (Σe ← ?edges. ?extra e)
+  proof -
+    have tour_cost (fixed_distance surcharge exclusion forced forbidden dist) tour =
+        (Σe ← cyclic_edges tour. dist (fst e) (snd e) + ?extra (unordered_edge e))
+      by (simp add: tour_cost_edges fixed_distance.def)
+    also have ... = tour_cost dist tour + (Σe ← cyclic_edges tour. ?extra (unordered_edge e))
+      by (simp add: sum_add tour_cost_edges)
+    also have ... = tour_cost dist tour + (Σe ← ?edges. ?extra e)
+      by (simp add: tour_edges.def sum_map compose_eq)
+    finally show ?thesis
+      by (exact this)
+  qed
+  have avoided: ∀e. e ∈ ?edges ⇒ e ∉ forbidden
+    using respected
+    by (simp add: respects.def)
+  have extra: (Σe ← ?edges. ?extra e) = surcharge ⋅ ?other
+    by (rule fixed_surcharge_sum[OF avoided])
+  have used: ∀e. e ∈ forced ⇒ e ∈ filter ?forced ?edges
+    using respected
+    by (simp add: respects.def)
+  have enough: length forced ≤ ?kept
+    using distinct_length_le[of forced] unique used
+    by blast
+  have whole: ?kept + ?other = length tour
+    using length_filter_complement[of ?forced ?edges]
+    by (simp add: tour_edges.def)
+  have scaled: surcharge ⋅ length forced ≤ surcharge ⋅ ?kept
+    by (rule mul_le_mono_left[OF enough])
+  have total: surcharge ⋅ length tour = surcharge ⋅ ?kept + surcharge ⋅ ?other
+    using mul_add[of surcharge ?kept ?other] whole
+    by simp
+  show ?thesis
+    using split extra scaled total
+    by omega
+qed
+
+/// The Held–Karp bound of the distances under fixings, for any surcharge,
+/// exclusion and multipliers, is at most `surcharge ⋅ (n - k)` more than
+/// the length of every tour of at least three cities respecting `k`
+/// different forced edges and some forbidden edges.
+theorem fixed_held_karp_le:
+  assumes three: 3 ≤ n
+      and feasible: permutation tour [0 ..< n]
+      and unique: distinct forced
+      and respected: respects forced forbidden tour
+    shows held_karp n (fixed_distance surcharge exclusion forced forbidden dist) multiplier + surcharge ⋅ length forced ≤
+      tour_cost dist tour + surcharge ⋅ n
+proof -
+  have bounded: held_karp n (fixed_distance surcharge exclusion forced forbidden dist) multiplier ≤
+      tour_cost (fixed_distance surcharge exclusion forced forbidden dist) tour
+    using held_karp_bound[OF three] feasible
+    by (simp add: bound.def travelling_salesman.def)
+  have size: length tour = n
+    using Permutation.length[OF feasible]
+    by simp
+  have lengthened: tour_cost (fixed_distance surcharge exclusion forced forbidden dist) tour + surcharge ⋅ length forced ≤
+      tour_cost dist tour + surcharge ⋅ n
+    using fixed_tour_cost[OF unique respected] size
+    by simp
+  show ?thesis
+    using bounded lengthened
+    by omega
+qed
+
+/// Certificates of branch and bound and their checker.
+section Branching
+
+/// A certificate that every tour respecting some fixings costs at least a
+/// value.
+data fixing_tree
+  /// A Held–Karp bound for a surcharge, an exclusion and the multipliers
+  /// listed by city.
+  = Bound ℕ ℕ (list ℕ)
+  /// A branch on an edge: the tours without the edge, then the tours with
+  /// it.
+  | Branch (ℕ × ℕ) fixing_tree fixing_tree
+
+/// Whether a certificate shows that every tour of the cities
+/// `0, …, n - 1` respecting the fixings costs at least `value`. At a leaf
+/// the forced edges must be different and the Held–Karp bound under the
+/// fixings must reach `value` plus the surcharge for the legs whose edges
+/// are not forced; a branch adds its edge to the forbidden edges on one
+/// side and to the forced edges on the other.
+fun certifies : ℕ → (ℕ → ℕ → ℕ) → ℕ → list (ℕ × ℕ) → list (ℕ × ℕ) → fixing_tree → bool where
+  certifies n dist value forced forbidden (Bound surcharge exclusion multipliers) =
+    distinct_test forced &&
+      value + surcharge ⋅ n ≤?
+        held_karp n (fixed_distance surcharge exclusion forced forbidden dist) (Maybe.default 0 ∘ nth multipliers) +
+          surcharge ⋅ length forced |
+  certifies n dist value forced forbidden (Branch edge absent present) =
+    certifies n dist value forced (edge # forbidden) absent &&
+      certifies n dist value (edge # forced) forbidden present
+
+/// A checked certificate bounds every tour of at least three cities that
+/// respects its fixings: at a leaf by [`fixed_held_karp_le`], and at a
+/// branch by the side the tour takes.
+theorem certifies_bound:
+  assumes three: 3 ≤ n
+      and feasible: permutation tour [0 ..< n]
+      and certified: lift (certifies n dist value forced forbidden tree)
+      and respected: respects forced forbidden tour
+    shows value ≤ tour_cost dist tour
+using certified respected
+proof (induct tree arbitrary: forced forbidden)
+  case (Bound surcharge exclusion multipliers fixed_in fixed_out)
+  have unique: distinct fixed_in
+    using Bound.prems
+    by simp
+  have reaches: value + surcharge ⋅ n ≤
+      held_karp n (fixed_distance surcharge exclusion fixed_in fixed_out dist) (Maybe.default 0 ∘ nth multipliers) +
+        surcharge ⋅ length fixed_in
+    using Bound.prems
+    by simp
+  have respected: respects fixed_in fixed_out tour
+    using Bound.prems
+    by simp
+  have held_karp n (fixed_distance surcharge exclusion fixed_in fixed_out dist) (Maybe.default 0 ∘ nth multipliers) +
+      surcharge ⋅ length fixed_in ≤ tour_cost dist tour + surcharge ⋅ n
+    by (rule fixed_held_karp_le[OF three feasible unique respected])
+  then show ?case
+    using reaches
+    by omega
+next
+  case (Branch edge absent present fixed_in fixed_out)
+  have sides: lift (certifies n dist value fixed_in (edge # fixed_out) absent) ∧
+      lift (certifies n dist value (edge # fixed_in) fixed_out present)
+    using Branch.prems
+    by simp
+  have respected: respects fixed_in fixed_out tour
+    using Branch.prems
+    by simp
+  show ?case
+  proof (cases contains edge (tour_edges tour))
+    case True
+    have respects (edge # fixed_in) fixed_out tour
+      using True respected
+      by (auto simp: respects.def)
+    then show ?thesis
+      using Branch.IH(2) sides
+      by blast
+  next
+    case False
+    have respects fixed_in (edge # fixed_out) tour
+      using False respected
+      by (auto simp: respects.def)
+    then show ?thesis
+      using Branch.IH(1) sides
+      by blast
+  qed
+qed
+
+/// A certificate checked with no fixings bounds every tour of at least
+/// three cities: its value is a lower bound of the travelling salesman
+/// problem.
+corollary checked_branch_bound:
+  assumes three: 3 ≤ n
+      and certified: lift (certifies n dist value [] [] tree)
+    shows bound (travelling_salesman n dist) value
+proof -
+  have shorter: value ≤ tour_cost dist tour if feasible: permutation tour [0 ..< n] for tour
+  proof -
+    have free: respects [] [] tour
+      by (simp add: respects.def)
+    show ?thesis
+      by (rule certifies_bound[OF three feasible certified free])
+  qed
+  then show ?thesis
+    by (simp add: bound.def travelling_salesman.def)
+qed
+
+/// A list of cities that passes the permutation test is an optimal tour
+/// when a certificate checked with no fixings shows that no tour of the
+/// cities is shorter.
+corollary checked_branch_optimal:
+  assumes tested: lift (permutation_test tour [0 ..< n])
+      and three: 3 ≤ n
+      and certified: lift (certifies n dist (tour_cost dist tour) [] [] tree)
+    shows reports (travelling_salesman n dist) (Optimal tour)
+proof -
+  have feasible: permutation tour [0 ..< n]
+    using tested
+    by (simp only: permutation_test_reflects)
+  have bound (travelling_salesman n dist) (tour_cost dist tour)
+    by (rule checked_branch_bound[OF three certified])
+  then show ?thesis
+    using feasible
+    by (simp add: optimal_bound travelling_salesman.def)
+qed
+
+/// The untrusted search for certificates.
+section Search
+
+/// The longest distance between two of the cities `0, …, n - 1`.
+def longest_distance : ℕ → (ℕ → ℕ → ℕ) → ℕ where
+  longest_distance n dist = foldr maximum 0 [dist u v | u ← [0 ..< n], v ← [0 ..< n]]
+
+/// The city joined to `city` by the first of `edges` that does not lead
+/// back to `previous`, if any.
+fun next_city : ℕ → ℕ → list (ℕ × ℕ) → Maybe.maybe ℕ where
+  next_city previous city [] = Maybe.Nothing
+| next_city previous city ((u, v) # rest) =
+    if u == city && notb (v == previous) then Maybe.Just v
+    else if v == city && notb (u == previous) then Maybe.Just u
+    else next_city previous city rest
+
+/// Follow [`next_city`] until the walk returns to `0`, runs out of fuel or
+/// has no next city. Prepend the cities visited after `city` to `walk` in
+/// reverse order, omitting the final return to `0`.
+fun trace_walk : ℕ → list (ℕ × ℕ) → ℕ → ℕ → list ℕ → list ℕ where
+  trace_walk Zero edges previous city walk = walk
+| trace_walk (Suc fuel) edges previous city walk =
+    (case next_city previous city edges of
+       Maybe.Nothing ⇒ walk
+     | Maybe.Just next ⇒ if next == 0 then walk else trace_walk fuel edges city next (next # walk))
+
+/// Trace a proposed tour from city `0`. On a 1-tree where every vertex has
+/// degree two this follows the cycle. The permutation test checks the
+/// resulting list of cities.
+def tree_tour : ℕ → list (ℕ × ℕ × ℕ) → list ℕ where
+  tree_tour n tree = reverse (trace_walk n (map snd tree) 0 0 [0])
+
+/// Whether an edge meets a city of degree above two, the degrees listed by
+/// city.
+fun crowded : list ℕ → ℕ × ℕ → bool where
+  crowded degrees (u, v) = 2 <? Maybe.default 0 (nth degrees u) || 2 <? Maybe.default 0 (nth degrees v)
+
+/// Whether to branch on the weighted edge `first` rather than on `second`:
+/// an edge meeting a city of degree above two comes first, and among
+/// edges alike in that the heavier.
+fun outranks : list ℕ → ℕ × ℕ × ℕ → ℕ × ℕ × ℕ → bool where
+  outranks degrees (w, first) (x, second) =
+    if crowded degrees first then notb (crowded degrees second) || x <? w
+    else notb (crowded degrees second) && x <? w
+
+/// The weighted edge of a 1-tree to branch on: the first of the edges that
+/// are not forced that no other such edge outranks, if any.
+fun branching_edge : list ℕ → list (ℕ × ℕ) → list (ℕ × ℕ × ℕ) → Maybe.maybe (ℕ × ℕ × ℕ) where
+  branching_edge degrees forced [] = Maybe.Nothing
+| branching_edge degrees forced (e # rest) =
+    let other = branching_edge degrees forced rest in
+    if contains (snd e) forced then other
+    else (case other of
+            Maybe.Nothing ⇒ Maybe.Just e
+          | Maybe.Just f ⇒ if outranks degrees f e then Maybe.Just f else Maybe.Just e)
+
+/// Depth-first branch and bound below a node with the given fixings, at
+/// most `depth` branches deep: a certificate for the node and the shortest
+/// tour met, with its length, starting from `best`.
+///
+/// Subgradient optimisation, at most `steps` steps from the multipliers
+/// `start` of the parent node, looks for a Held–Karp bound of the fixed
+/// distances that reaches the length of `best` plus the surcharge for the
+/// legs whose edges are not forced, which makes the node a leaf. A node
+/// whose lightest 1-tree is a tour is a leaf too, and that tour replaces
+/// `best` when shorter. Otherwise the node branches on the edge chosen by
+/// [`branching_edge`], first forbidding it and then forcing it, each side
+/// starting from the multipliers found here; the shortest tour met on the
+/// first side is the incumbent of the second. A leaf at which the search
+/// gave up, at the depth limit or without an edge to branch on, carries a
+/// bound that may fall short, and [`certifies`] then refuses the tree.
+fun explore : ℕ → ℕ → ℕ → (ℕ → ℕ → ℕ) → ℕ → ℕ → list (ℕ × ℕ) → list (ℕ × ℕ) → list ℕ → ℕ × list ℕ →
+    fixing_tree × ℕ × list ℕ where
+  explore Zero steps n dist surcharge exclusion forced forbidden start best = (Bound surcharge exclusion start, best)
+| explore (Suc depth) steps n dist surcharge exclusion forced forbidden start best =
+    let fixed = fixed_distance surcharge exclusion forced forbidden dist in
+    let target = fst best + surcharge ⋅ (n - length forced) in
+    let (multipliers, value) = subgradient steps n fixed target 0 0 start (start, 0) in
+    let leaf = Bound surcharge exclusion multipliers in
+    if target ≤? value then (leaf, best)
+    else
+      let tree = one_tree n fixed (Maybe.default 0 ∘ nth multipliers) in
+      let degrees = one_tree_degrees n tree in
+      if allb (λd. d == 2) degrees then
+        (let tour = tree_tour n tree in
+         let length = tour_cost dist tour in
+         (leaf, if length <? fst best then (length, tour) else best))
+      else
+        (case branching_edge degrees forced tree of
+           Maybe.Nothing ⇒ (leaf, best)
+         | Maybe.Just edge ⇒
+             let (absent, found) =
+               explore depth steps n dist surcharge exclusion forced (snd edge # forbidden) multipliers best in
+             let (present, final) =
+               explore depth steps n dist surcharge exclusion (snd edge # forced) forbidden multipliers found in
+             (Branch (snd edge) absent present, final))
+
+/// Search to depth `depth` with at most `steps` subgradient iterations at
+/// each node. Start with the pair `upper`, `tour` and return a candidate
+/// certificate with the best pair found. If the longest distance is $D$,
+/// the surcharge is $2D$ and the exclusion penalty is $(n+2)D$. These
+/// penalties guide the search. [`certifies`] checks the resulting bounds.
+///
+/// A caller that expects the optimum $v$ but has no tour of that length
+/// passes `upper` $= v + 1$ with any tour: bounds above $v$ may then close
+/// the subtrees without a tour of length $v$, while the search descends
+/// towards a lightest 1-tree that is such a tour. Nothing guarantees that
+/// it finds one.
+def branch_and_bound : ℕ → ℕ → ℕ → (ℕ → ℕ → ℕ) → ℕ → list ℕ → fixing_tree × ℕ × list ℕ where
+  branch_and_bound depth steps n dist upper tour =
+    let longest = longest_distance n dist in
+    explore depth steps n dist (2 ⋅ longest) ((n + 2) ⋅ longest) [] [] (replicate n 0) (upper, tour)

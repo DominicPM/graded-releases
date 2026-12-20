@@ -1,0 +1,510 @@
+/// Incremental solving with the core engine: one engine and one term table
+/// for the queries of a script, each answered as a problem of its own.
+///
+/// The queries of an SMT-LIB script share its term table, and each asserts
+/// some of its formulas and assumes others. The engine keeps an incremental
+/// session (`Logic.Propositional.SAT.CDCL.Incremental.Session`) over the
+/// whole script. The assertions are made in scopes, each opened with a
+/// selector, a private variable of the core: an assertion `r` is the clause
+/// $r \lor \neg s$ for the selector `s` of its scope, and each call assumes
+/// the selectors of the open scopes. The scopes follow the queries
+/// ([`fit_scopes`]): the open scopes whose assertions begin the query's
+/// assertions stay open, the others are closed by the unit clauses of their
+/// selectors' negations, and the query's further assertions are made in a
+/// new scope. Under `push` and `pop` the assertions of a query are those of
+/// the levels it keeps followed by new ones, so the scopes follow the
+/// levels, and `reset-assertions` closes them all.
+///
+/// The formulas of a query that the session has not met are prepared as
+/// [`Logic.SMT.Core.Solver.prepare`] prepares assertions: rewritten,
+/// after being solved for their definitions when the query solves
+/// equations, internalised with the nodes their registration interns, and
+/// defined by the definitional clauses of their polarities
+/// ([`prepare_roots`]). Every such clause, like every rewriting and theory
+/// lemma, holds whatever is asserted, so it is sent to the search once, for
+/// every later query, and a node reached later in a further polarity
+/// receives only the clauses of that polarity ([`missing_definitions`]).
+/// Only the assertions depend on their scopes, and a clause that the search
+/// learns from an assertion keeps the negation of its scope's selector.
+///
+/// A constant that solving eliminates reaches no theory: the definition
+/// that consumed it is an atom outside the core, which the lemmas of the
+/// split derive. So a query solves its formulas only when the session has
+/// prepared no formula before, the query observes no node and the theories
+/// instantiate no quantified facts ([`solves_query`]), and a session whose
+/// query has solved must answer no further one, whose formulas could
+/// mention the constant again (`Logic.SMT.Engine.solve_next` begins such a
+/// query afresh). The model of a query that solves gives each eliminated
+/// constant the value of its right side
+/// (`Logic.SMT.Core.Solver.complete_answer`).
+///
+/// The nodes that a query observes, the terms whose values its `get-value`
+/// requests ask for, are rewritten as its formulas are, and the nodes they
+/// are rewritten to are internalised with all their definitional clauses
+/// ([`prepare_observed`]). Nothing is asserted of an observed node, so no
+/// clause ties it to the node it is rewritten to. Every rewriting rule is
+/// valid, so the two nodes have one value in every model, and the model of
+/// a query values each observed node as the node it is rewritten to
+/// ([`observed_model`]). A term that a formula contains is rewritten to the
+/// node that the formula's rewriting built, so a term both asserted and
+/// observed is internalised once.
+///
+/// A query's assumptions are the assumptions of its call. A model is read
+/// from the engine as the search left it. A refutation is relative to a
+/// core of the selectors and assumptions, and refutes the session's clauses
+/// with their unit clauses. Fixing the open scopes' selectors true and the
+/// closed ones false restricts it
+/// (`Logic.Propositional.CNF.Proof.Restriction`) onto the units of the
+/// query's formulas: an assertion of an open scope becomes the unit of its
+/// formula, the unit of an assumption the unit of its formula, and the
+/// clauses of closed scopes and the selectors' units drop out. The atom of
+/// the `i`-th formula is renamed to the variable `i`, so the result is a
+/// flat refutation of the query's own problem, as
+/// `Logic.SMT.Certificate.Check` numbers it ([`certificate`]), and
+/// [`solve_query`] keeps it only when it checks.
+theory Logic.SMT.Core.Incremental where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+import Data.Array.Growth as Growth
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+import Logic.Propositional.CNF.Proof.LRAT as LRAT
+import Logic.Propositional.CNF.Proof.Restriction as Restriction
+import Logic.Propositional.SAT.CDCL.Incremental.Session as Session
+import Logic.Propositional.SAT.CDCL.Incremental.Solve as Calls
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+import Logic.Propositional.SAT.CDCL.Propagator.Notify as Notify
+import Logic.Propositional.SAT.CDCL.State.Basic as SAT
+import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+open import Logic.Propositional.SAT.Certify
+open import Logic.Propositional.SAT.Problem
+import Logic.SMT.BitVector.Theory.Blast.Certificate as Blast
+import Logic.SMT.Certificate.Basic as Certificate
+import Logic.SMT.Certificate.Check as Check
+open import Logic.SMT.Core.Dispatch
+open import Logic.SMT.Core.Internalise
+open import Logic.SMT.Core.Model
+open import Logic.SMT.Core.Solver
+open import Logic.SMT.Core.State
+open import Logic.SMT.Core.Theory
+open import Logic.SMT.Core.Workspace
+import Logic.SMT.Preprocess.Certificate as Preprocess
+import Logic.SMT.Preprocess.Equations as Equations
+import Logic.SMT.Preprocess.Solve as Solve
+import Logic.SMT.Preprocess.Tseitin as Tseitin
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Sessions.
+section Sessions
+
+/// An open scope: its selector and the assertions made in it, in order.
+structure scope = Scope
+  /// The selector, a private variable of the core.
+  selector : ℕ,
+  /// The asserted nodes, in order.
+  covered : list ℕ
+
+/// What a clause that the session added asserts.
+data admission
+  /// `Asserted r s`: the node `r`, in the scope with the selector `s`.
+  = Asserted ℕ ℕ
+  /// The closing of the scope with the given selector.
+  | Closing ℕ
+
+/// The state of incremental solving over a script.
+structure incremental θ = Incremental
+  /// The session, with the engine as its theory state.
+  session : Session.session (engine θ) Certificate.leaf,
+  /// The table of the script, which certificates extend.
+  original : table,
+  /// The open scopes, innermost first.
+  scopes : list scope,
+  /// What each clause of the session asserts, in the order of the clauses.
+  admitted : Vector.vector admission,
+  /// The selectors of the closed scopes.
+  closed : list ℕ,
+  /// The polarity codes whose definitional clauses each node has been
+  /// sent, in the code of `Logic.SMT.Preprocess.Tseitin.polarities`.
+  emitted : Array.array ℕ,
+  /// Whether each node has been prepared as a formula of a query.
+  prepared : Array.array bool
+
+/// The engine of the session.
+def engine_of : incremental θ → engine θ where
+  engine_of i = SAT.theory (Session.solver_in (session i))
+
+/// The number of clauses that the search of the session has learned over
+/// all its queries so far. The clauses learned before a query are available
+/// to it, apart from those that a reduction has deleted since.
+def learned_so_far : incremental θ → ℕ where
+  learned_so_far i = SAT.learned (SAT.counts (Session.solver_in (session i)))
+
+/// The state for the script with the table `original`, with the theory
+/// solvers in the state `t`: the table receives the equations that the
+/// definitional clauses of its conditional terms and distinctness nodes
+/// cite, and the session holds no clause and no scope.
+def begin_script : θ → table → incremental θ where
+  begin_script t original =
+    let e = start (Equations.intern_all_equations original) t in
+    let u = Session.begin_session search_options e (mk_problem 0 []) in
+    Incremental u original [] Vector.empty [] Array.empty Array.empty
+
+/// The state with the engine `e` as the theory state of its session.
+def with_engine : engine θ → incremental θ → incremental θ where
+  with_engine e i =
+    let u = session i in
+    with_session (Session.with_solver_in (SAT.with_theory e (Session.solver_in u)) u) i
+
+/// The state with the search back at the root level and the engine told
+/// of it, as the theory solver `s` hears it.
+def at_root : solver θ → incremental θ → incremental θ where
+  at_root s i =
+    let u = session i in
+    let back = Notify.synchronise (client s) (Trail.backtrack (Session.solver_in u) 0) in
+    with_session (Session.with_solver_in back u) i
+
+/// Whether the session has prepared no formula of a query: so it is when it
+/// begins, and preparing a formula marks it.
+def unprepared : incremental θ → bool where
+  unprepared i = (Array.length (prepared i) == Zero)
+
+/// Scopes.
+section Scopes
+
+/// The nodes `xs` after the prefix `ps`, when they begin with it.
+fun after_prefix : list ℕ → list ℕ → maybe (list ℕ) where
+  after_prefix [] xs = Just xs |
+  after_prefix (_ # _) [] = Nothing |
+  after_prefix (p # ps) (x # xs) = if p == x then after_prefix ps xs else Nothing
+
+/// The number of the scopes `ss`, outermost first, whose assertions, in
+/// order, begin the assertions `rs`, with the assertions after theirs.
+fun kept_scopes : list scope → list ℕ → ℕ × list ℕ where
+  kept_scopes [] rs = (Zero, rs) |
+  kept_scopes (Scope _ covered # ss) rs =
+    (case after_prefix covered rs of
+       Nothing ⇒ (Zero, rs)
+     | Just rest ⇒ let (k, left) = kept_scopes ss rest in (Suc k, left))
+
+/// Close the innermost open scope, if any, by the unit clause of the
+/// negation of its selector.
+def close_innermost : incremental θ → incremental θ where
+  close_innermost i =
+    (case scopes i of
+       [] ⇒ i
+     | Scope a _ # rest ⇒
+         let recorded = Vector.push (admitted i) (Closing a) in
+         with_session (Session.close_scope (session i))
+           (with_scopes rest (with_admitted recorded (with_closed (a # closed i) i))))
+
+/// Close the `n` innermost open scopes.
+fun close_scopes : incremental θ → ℕ → incremental θ where
+  close_scopes i Zero = i |
+  close_scopes i (Suc n) = close_scopes (close_innermost i) n
+
+/// Make the assertions `rs` in a new scope, unless there are none: its
+/// selector is a new private variable of the core, and each assertion is
+/// the unit clause of its atom, which the session extends by the negation
+/// of the selector.
+fun open_with : incremental θ → list ℕ → incremental θ where
+  open_with i [] = i |
+  open_with i (r # rs) =
+    (let e = engine_of i in
+     let (ws1, a) = fresh (work e) Core 1 in
+     let (ws2, codes) = clause_codes ws1 (List.map CNF.Positive (r # rs)) in
+     let i1 = with_engine (with_work ws2 e) i in
+     let u = foldl Session.admit_in_scope (Session.open_scope (session i1) a)
+               [[c] | c ← codes] in
+     let made = [Asserted x a | x ← r # rs] in
+     with_session u
+       (with_scopes (Scope a (r # rs) # scopes i1)
+          (with_admitted (Vector.push_list (admitted i1) made) i1)))
+
+/// Fit the scopes to the assertions `rs` of a query: the open scopes whose
+/// assertions begin `rs` stay open, the others are closed, and the rest of
+/// `rs` is asserted in a new scope.
+def fit_scopes : incremental θ → list ℕ → incremental θ where
+  fit_scopes i rs =
+    let current = scopes i in
+    let (k, rest) = kept_scopes (reverse current) rs in
+    open_with (close_scopes i (length current - k)) rest
+
+/// Preparing formulas.
+section Preparation
+
+/// The polarity code of the polarities in the code `needed` that are not
+/// in the code `had`.
+def missing_polarity : ℕ → ℕ → ℕ where
+  missing_polarity needed had =
+    if had == 3 || needed == had then Zero
+    else if had == Zero then needed
+    else if needed == 3 then Tseitin.flip_polarity had
+    else needed
+
+/// The definitional clauses of the nodes below `t` that their polarity
+/// codes `codes` require and that have not been sent, by the codes
+/// `emitted`, before `acc`, with the codes sent once they are.
+fun missing_from : table → Array.array ℕ → Array.array ℕ → ℕ →
+    list (CNF.clause ℕ × Preprocess.rewrite_lemma) →
+    Array.array ℕ × list (CNF.clause ℕ × Preprocess.rewrite_lemma) where
+  missing_from _ _ emitted Zero acc = (emitted, acc) |
+  missing_from terms codes emitted (Suc t) acc =
+    let had = default Zero (Array.get emitted t) in
+    let q = missing_polarity (default Zero (Array.get codes t)) had in
+    if q == Zero then missing_from terms codes emitted t acc
+    else
+      let sent = Array.set (Growth.cover emitted t Zero) t (Tseitin.join_polarity had q) in
+      missing_from terms codes sent t (Tseitin.required terms t q ++ acc)
+
+/// The definitional clauses that the formulas `roots`, reached with the
+/// polarity code `p`, require and that have not been sent, by the codes
+/// `emitted`, in increasing order of node, with the codes sent once they
+/// are.
+def missing_definitions : table → Array.array ℕ → ℕ → list ℕ →
+    Array.array ℕ × list (CNF.clause ℕ × Preprocess.rewrite_lemma) where
+  missing_definitions terms emitted p roots =
+    missing_from terms (Tseitin.polarities terms p roots) emitted (size terms) []
+
+/// Rewrite the nodes `roots` over the table of the engine `e`, after solving
+/// them for their definitions when `solving` holds, as
+/// `Logic.SMT.Preprocess.Solve.preprocess_assertions` preprocesses
+/// assertions: the engine with the table that this extends, the nodes it
+/// built receiving the equations their definitional clauses cite, then the
+/// rewritten nodes in order, the lemmas that derive them, such as
+/// $\neg r \lor r'$ for a node `r` that changed into `r'`, and the
+/// definitions solved.
+def rewrite_roots : bool → engine θ → list ℕ →
+    engine θ × list ℕ × list (CNF.clause ℕ × Preprocess.rewrite_lemma) × list (ℕ × ℕ) where
+  rewrite_roots solving e roots =
+    let current = terms (work e) in
+    let before = size current in
+    let preprocessed = Solve.preprocess_assertions solving current roots in
+    let simplified = Solve.preprocessed_table preprocessed in
+    let extended = Equations.intern_equations_from simplified before (size simplified - before) in
+    (with_work (with_terms extended (work e)) e, Solve.preprocessed_roots preprocessed,
+     Solve.preprocessed_lemmas preprocessed, Solve.solved_definitions preprocessed)
+
+/// Prepare the formulas `roots` on the engine `e` at the root level, with
+/// the theory solver `s` and the codes `emitted` of the definitional
+/// clauses sent, as `Logic.SMT.Core.Solver.prepare` prepares assertions:
+/// the nodes interned since the last service are served, the formulas are
+/// rewritten, after being solved for their definitions when `solving` holds
+/// ([`rewrite_roots`]), the rewritten formulas are internalised
+/// with the nodes their registration interns, and the rewriting lemmas and
+/// the definitional clauses not yet sent go to the search, the nodes they
+/// cite internalised first. The engine, the codes sent and the definitions
+/// solved follow.
+def prepare_roots :
+    solver θ → bool → engine θ → Array.array ℕ → list ℕ →
+    engine θ × Array.array ℕ × list (ℕ × ℕ) where
+  prepare_roots s solving e emitted roots =
+    (let e0 = serve s e (served (records e)) (serve_bound (size (terms (work e)))) in
+     let (e1, targets, rewrites, defined) = rewrite_roots solving e0 roots in
+     let n = size (terms (work e1)) in
+     let e2 = serve s (internalise s e1 targets) n (serve_bound n) in
+     let p = (if serves s Quantifiers then 3 else 1) in
+     let (sent, clauses) = missing_definitions (terms (work e2)) emitted p targets in
+     let cited = concat [List.map CNF.literal_index c | (c, _) ← clauses] in
+     let m = size (terms (work e2)) in
+     let e3 = serve s (internalise_defined s e2 cited) m (serve_bound m) in
+     (foldl send_definition e3 (rewrites ++ clauses), sent, defined))
+
+/// Prepare the nodes `observed` of a query, whose values its model gives,
+/// on the engine `e` with the theory solver `s`: they are rewritten as
+/// formulas are, but never solved ([`rewrite_roots`]), and the nodes they
+/// are rewritten to are internalised with all their definitional clauses,
+/// then served. Nothing is asserted of an observed node, so solving its
+/// equations would be unsound and its rewriting lemma is not sent. The
+/// engine follows, with each observed node paired with the node it is
+/// rewritten to. A query that observes nothing leaves the engine as it is.
+fun prepare_observed : solver θ → engine θ → list ℕ → engine θ × list (ℕ × ℕ) where
+  prepare_observed _ e [] = (e, []) |
+  prepare_observed s e (t # ts) =
+    let (e1, targets, _, _) = rewrite_roots False e (t # ts) in
+    let n = size (terms (work e1)) in
+    (serve s (internalise_defined s e1 targets) n (serve_bound n), zip (t # ts) targets)
+
+/// Certificates.
+section Certificates
+
+/// The position of the node `r` in the code `positions`, which holds one
+/// more than the position of each formula of a query, by node.
+def formula_position : Array.array ℕ → ℕ → maybe ℕ where
+  formula_position positions r = Code.decode (default Zero (Array.get positions r))
+
+/// The input of a query's problem that a clause of the session becomes,
+/// with the selectors `live` of the open scopes: the unit of its formula
+/// for an assertion of an open scope, and nothing otherwise.
+fun admission_input : list ℕ → Array.array ℕ → admission → maybe ℕ where
+  admission_input live positions (Asserted r a) when anyb (· == a) live = formula_position positions r |
+  admission_input _ _ _ = Nothing
+
+/// The input of a query's problem that the unit clause of the literal `l`
+/// of a core becomes: nothing for the selector of an open scope, and the
+/// unit of its formula for an assumption.
+def core_input : workspace → list ℕ → Array.array ℕ → ℕ → maybe ℕ where
+  core_input ws live positions l =
+    let v = Literal.variable l in
+    if anyb (· == v) live || Literal.is_negative l then Nothing
+    else Maybe.bind (Code.decode (node_of_variable ws v)) (formula_position positions)
+
+/// The variables from `v` on, `remaining` of them, renamed into `renamed`:
+/// the atom of a formula to the position that `slots` holds one more than,
+/// and every other variable to the next number from `next`, with its node,
+/// or nothing for a private variable, after `others` reversed.
+fun rename_from : Array.array ℕ → workspace → ℕ → ℕ → ℕ → Array.array ℕ → list (maybe ℕ) →
+    Array.array ℕ × list (maybe ℕ) where
+  rename_from _ _ _ _ Zero renamed others = (renamed, reverse others) |
+  rename_from slots ws v next (Suc remaining) renamed others =
+    (case Array.get slots v of
+       Just (Suc k) ⇒ rename_from slots ws (Suc v) next remaining (Array.set renamed v k) others
+     | _ ⇒
+         rename_from slots ws (Suc v) (Suc next) remaining (Array.set renamed v next)
+           (Code.decode (node_of_variable ws v) # others))
+
+/// The flat refutation of a query's problem with the formulas `formulas`
+/// from the refutation `steps` of the session's clauses and the unit
+/// clauses of the core `relative`: restricted by the selectors, the open
+/// scopes' true and the closed ones' false, onto the units of the formulas,
+/// with the atom of the `i`-th formula renamed to the variable `i` and the
+/// other variables after them, in order, with the nodes the session added
+/// to the script's table and the telescope of the theory solver `s`, its
+/// wires renamed alike, keeping each entry's block consecutive, with the
+/// refutation's variables as its wire bound.
+def certificate :
+    solver θ → incremental θ → list ℕ → list ℕ → list (LRAT.step Certificate.leaf) →
+    maybe (Certificate.certificate node) where
+  certificate s i formulas relative steps =
+    (let ws = work (engine_of i) in
+     let current = terms ws in
+     let nv = next_variable ws in
+     let m = length formulas in
+     let numbered = zip [0 ..< m] formulas in
+     let positions =
+       foldl (λa (k, r). Array.set a r (Suc k)) (Array.make (size current) Zero) numbered in
+     let live = List.map selector (scopes i) in
+     let unfixed = Array.make nv Nothing in
+     let retired = foldl (λa v. Array.set a v (Just False)) unfixed (closed i) in
+     let marks = foldl (λa v. Array.set a v (Just True)) retired live in
+     let inputs =
+       List.map (admission_input live positions) (Vector.to_list (admitted i)) ++
+         List.map (core_input ws live positions) relative in
+     let place = (λa (k, r). case atom_code ws r of Zero ⇒ a | Suc v ⇒ Array.set a v (Suc k)) in
+     let slots = foldl place (Array.make nv Zero) numbered in
+     let (renamed, others) = rename_from slots ws 0 m nv (Array.make nv Zero) [] in
+     let fixed = (λv. join (Array.get marks v)) in
+     let renaming = (λv. default Zero (Array.get renamed v)) in
+     let blasted = Blast.rename_certificate renaming (m + length others) (telescope s (theories (engine_of i))) in
+     case Restriction.restrict fixed renaming inputs m steps of
+       Nothing ⇒ Nothing
+     | Just proof ⇒
+         Just
+           (Certificate.Refutation (added_nodes current (size (original i))) others blasted proof))
+
+/// Queries.
+section Queries
+
+/// Why a call that ended as `ended` after at most `fuel` steps gave no
+/// answer: its budget when its steps ran out, and incompleteness otherwise.
+fun unknown_reason : ℕ → Calls.ending → Certificate.reason where
+  unknown_reason fuel Calls.Spent = Certificate.Budget fuel |
+  unknown_reason _ _ = Certificate.Incomplete
+
+/// The model `m` with the first node of each pair of `views` valued as the
+/// second: an observed node takes the value of the node it is rewritten to
+/// ([`prepare_observed`]), the value it has in every model. Every value is
+/// read from `m` itself, so the order of the pairs does not matter.
+def observed_model : list (ℕ × ℕ) → model → model where
+  observed_model views m =
+    (let values = [(t, value_at m t') | (t, t') ← views] in
+     Model (foldl (λvs (t, v). Vector.set vs t v) (node_values m) values))
+
+/// The outcome of a call of the session in the state `i`, for a query with
+/// the formulas `formulas`, from its answer, the core `relative` it is
+/// relative to, and the reason `why` for no answer: the model of the
+/// engine, which values the observed nodes as the nodes they are rewritten
+/// to by the pairs `views` ([`observed_model`]), a flat refutation of the
+/// query's problem, or unknown.
+fun outcome : solver θ → incremental θ → list ℕ → list ℕ → list (ℕ × ℕ) →
+    answer (list bool) Certificate.leaf → Certificate.reason → Certificate.outcome model node where
+  outcome s i _ _ views (Sat _) _ =
+    (case model_of s (engine_of i) of
+       Nothing ⇒ Certificate.Unknown Certificate.Incomplete
+     | Just found ⇒ Certificate.Model (observed_model views found)) |
+  outcome s i formulas relative _ (Unsat steps) _ =
+    (case certificate s i formulas relative steps of
+       Nothing ⇒ Certificate.Unknown Certificate.Incomplete
+     | Just c ⇒ Certificate.Refuted c) |
+  outcome _ _ _ _ _ Unknown why = Certificate.Unknown why
+
+/// Whether a query that observes the nodes `observed`, in the state `i`
+/// with the theory solver `s`, solves its formulas for their definitions
+/// when the search solves equations (`solving`): only as the first query
+/// that prepares a formula in its session, when it observes no node, and
+/// when the theories instantiate no quantified facts. A formula prepared
+/// before could mention a constant that solving takes out of the core's
+/// sight, and so could an observed node, which is internalised although
+/// nothing ties it to the definitions, or an instance of a quantified fact,
+/// which solving does not rewrite.
+def solves_query : solver θ → bool → incremental θ → list ℕ → bool where
+  solves_query s solving i observed =
+    solving && unprepared i && length observed == Zero && notb (serves s Quantifiers)
+
+/// Search for an answer to the query whose problem is `p`, of the script
+/// of the state `i`, the first `k` of its formulas asserted and the others
+/// assumed, with the theory solver `s`, for at most `fuel` steps of the
+/// loop, the core queuing at most `budget` requests at each consultation,
+/// and the formulas solved for their definitions when `solving` holds and
+/// the query may solve them ([`solves_query`]). A session whose query has
+/// solved must answer no further query.
+/// The formulas not prepared before are prepared, the nodes `observed`
+/// rewritten and internalised with all their definitional clauses, so that
+/// a model values them, as the nodes they are rewritten to, although
+/// nothing is asserted of them ([`prepare_observed`]), the scopes fitted
+/// to the assertions, and the session called under the assumptions' atoms.
+/// A model is completed by the definitions that preparing solved
+/// (`Logic.SMT.Core.Solver.complete_answer`). The answer is proposed, not
+/// certified.
+def search_query : solver θ → ℕ → ℕ → bool → incremental θ → Check.problem → ℕ → list ℕ →
+    incremental θ × Certificate.outcome model node where
+  search_query s fuel budget solving i p k observed =
+    let formulas = Check.assertions p in
+    let i1 = at_root s i in
+    let roots = filter (λr. notb (default False (Array.get (prepared i1) r))) formulas in
+    let solves = solves_query s solving i1 observed in
+    let (e1, sent, defined) = prepare_roots s solves (engine_of i1) (emitted i1) roots in
+    let prepared_terms = terms (work e1) in
+    let (e2, views) = prepare_observed s e1 observed in
+    let (ws3, literals) = clause_codes (work e2) (List.map CNF.Positive (drop k formulas)) in
+    let marked = foldl (λa r. Array.set (Growth.cover a r False) r True) (prepared i1) roots in
+    let i2 = with_engine (with_work ws3 e2) (with_emitted sent (with_prepared marked i1)) in
+    case fit_scopes i2 (take k formulas) of
+      Incremental u3 table opened admissions retired polarities ready ⇒
+        let (u, found, relative, ended) =
+          Session.propose_session fuel (client s) budget u3 literals in
+        let i4 = Incremental u table opened admissions retired polarities ready in
+        let answered = outcome s i4 formulas relative views found (unknown_reason fuel ended) in
+        (i4, complete_answer prepared_terms defined answered)
+
+/// Solve the query as [`search_query`] does, keeping a refutation only when
+/// its certificate checks against the query's problem, and answering
+/// unknown as incomplete when it does not.
+def solve_query : solver θ → ℕ → ℕ → bool → incremental θ → Check.problem → ℕ → list ℕ →
+    incremental θ × Certificate.outcome model node where
+  solve_query s fuel budget solving i p k observed =
+    (let (i', found) = search_query s fuel budget solving i p k observed in
+     case found of
+       Certificate.Refuted c ⇒
+         (i', if Check.check p c then found else Certificate.Unknown Certificate.Incomplete)
+     | _ ⇒ (i', found))

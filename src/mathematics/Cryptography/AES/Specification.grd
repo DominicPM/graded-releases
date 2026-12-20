@@ -1,0 +1,168 @@
+/// Computed AES-128 encryption, decryption and key expansion.
+///
+/// This is the functional algorithm in FIPS 197 (2023), with actual byte
+/// operations and the fixed column-major state layout. The S-box is computed
+/// by polynomial inversion and its affine transformation. No pseudorandomness
+/// assumption or security claim is part of these algorithm definitions.
+theory Cryptography.AES.Specification where
+
+open import Arithmetic.Natural.Basic
+open import Cryptography.AES.Byte
+open import Cryptography.AES.State
+open import Data.Word.Bitwise
+open import Data.Word.Bytes
+open import Data.Word.Ring
+open import Data.Word.Rotate
+open import Data.Word.Type
+open import Function.Basic
+open import Sets.Finite.Dimension
+
+declare let_apply [algebra]
+
+section SubBytes
+
+/// The 254th polynomial power, using the binary addition chain. Zero maps
+/// to zero, as required by the AES substitution convention.
+def inverse_byte : byte → byte where
+  inverse_byte value =
+    (let p2 = multiply value value in
+     let p4 = multiply p2 p2 in
+     let p8 = multiply p4 p4 in
+     let p16 = multiply p8 p8 in
+     let p32 = multiply p16 p16 in
+     let p64 = multiply p32 p32 in
+     let p128 = multiply p64 p64 in
+     multiply p2 (multiply p4 (multiply p8 (multiply p16
+       (multiply p32 (multiply p64 p128))))))
+
+declare inverse_byte.def [algebra]
+
+/// The AES affine transformation of a polynomial-byte inverse.
+def affine_byte : byte → byte where
+  affine_byte value = value XOR rotate_left value 1 XOR rotate_left value 2
+    XOR rotate_left value 3 XOR rotate_left value 4 XOR 99
+
+declare affine_byte.def [algebra]
+
+/// The inverse affine transformation, before polynomial-byte inversion.
+def inverse_affine_byte : byte → byte where
+  inverse_affine_byte value = rotate_left value 1 XOR rotate_left value 3
+    XOR rotate_left value 6 XOR 5
+
+declare inverse_affine_byte.def [algebra]
+
+/// The actual forward AES substitution, including the zero input.
+def substitute_byte : byte → byte where
+  substitute_byte value = affine_byte (inverse_byte value)
+
+declare substitute_byte.def [algebra]
+
+/// The actual inverse AES substitution.
+def inverse_substitute_byte : byte → byte where
+  inverse_substitute_byte value = inverse_byte (inverse_affine_byte value)
+
+declare inverse_substitute_byte.def [algebra]
+
+/// Apply SubBytes to every byte in its existing position.
+def sub_bytes : state → state where
+  sub_bytes value = map_state (map_column substitute_byte) value
+
+/// Apply InvSubBytes to every byte in its existing position.
+def inverse_sub_bytes : state → state where
+  inverse_sub_bytes value = map_state (map_column inverse_substitute_byte) value
+
+section MixColumns
+
+/// Multiply one column by the FIPS polynomial matrix with first row
+/// 02,03,01,01. Coefficients are polynomial-byte products.
+fun mix_column : column → column where
+  mix_column (Column a b c d) =
+    Column (multiply 2 a XOR multiply 3 b XOR c XOR d)
+      (a XOR multiply 2 b XOR multiply 3 c XOR d)
+      (a XOR b XOR multiply 2 c XOR multiply 3 d)
+      (multiply 3 a XOR b XOR c XOR multiply 2 d)
+
+/// Multiply by the inverse matrix with first row 0E,0B,0D,09.
+fun inverse_mix_column : column → column where
+  inverse_mix_column (Column a b c d) =
+    Column (multiply 14 a XOR multiply 11 b XOR multiply 13 c XOR multiply 9 d)
+      (multiply 9 a XOR multiply 14 b XOR multiply 11 c XOR multiply 13 d)
+      (multiply 13 a XOR multiply 9 b XOR multiply 14 c XOR multiply 11 d)
+      (multiply 11 a XOR multiply 13 b XOR multiply 9 c XOR multiply 14 d)
+
+/// Apply MixColumns independently to the four state columns.
+def mix_columns : state → state where
+  mix_columns value = map_state mix_column value
+
+/// Apply InvMixColumns independently to the four state columns.
+def inverse_mix_columns : state → state where
+  inverse_mix_columns value = map_state inverse_mix_column value
+
+section AES-128 key expansion
+
+/// Rotate an AES key word left by one byte, preserving row order.
+fun rotate_column : column → column where
+  rotate_column (Column a b c d) = Column b c d a
+
+/// The first Rcon byte for round n+1. Other bytes in the word are zero.
+fun round_constant : ℕ → byte where
+  round_constant Zero = 1 |
+  round_constant (Suc n) = xtime (round_constant n)
+
+/// Expand four consecutive AES-128 key words into the next four words.
+fun next_round_key : byte → state → state where
+  next_round_key constant (State a b c d) =
+    (let first = xor_column a
+       (xor_column (map_column substitute_byte (rotate_column d)) (Column constant 0 0 0)) in
+     let second = xor_column b first in
+     let third = xor_column c second in
+     let fourth = xor_column d third in
+     State first second third fourth)
+
+/// Round key zero is the supplied 128-bit key. Rounds one through ten use
+/// exactly the FIPS AES-128 recurrence, with no supplied key schedule.
+fun round_key : state → ℕ → state where
+  round_key key Zero = key |
+  round_key key (Suc n) = next_round_key (round_constant n) (round_key key n)
+
+section Encryption and decryption
+
+/// A regular AES round: SubBytes, ShiftRows, MixColumns, AddRoundKey.
+def round : state → state → state where
+  round key value = add_round_key key (mix_columns (shift_rows (sub_bytes value)))
+
+/// The tenth AES-128 round omits MixColumns.
+def final_round : state → state → state where
+  final_round key value = add_round_key key (shift_rows (sub_bytes value))
+
+/// The inverse of the displayed regular-round composition, in reverse
+/// operation order, using the unmodified corresponding round key.
+def inverse_round : state → state → state where
+  inverse_round key value = inverse_sub_bytes
+    (inverse_shift_rows (inverse_mix_columns (add_round_key key value)))
+
+/// The inverse of the displayed final-round composition.
+def inverse_final_round : state → state → state where
+  inverse_final_round key value = inverse_sub_bytes (inverse_shift_rows (add_round_key key value))
+
+/// Apply the first n regular rounds with their actual expanded keys.
+fun encryption_rounds : ℕ → state → state → state where
+  encryption_rounds Zero key value = value |
+  encryption_rounds (Suc n) key value =
+    round (round_key key (Suc n)) (encryption_rounds n key value)
+
+/// Undo those regular rounds from round n down through round one.
+fun decryption_rounds : ℕ → state → state → state where
+  decryption_rounds Zero key value = value |
+  decryption_rounds (Suc n) key value =
+    decryption_rounds n key (inverse_round (round_key key (Suc n)) value)
+
+/// Encrypt one actual 128-bit block with an actual 128-bit key.
+def encrypt : state → state → state where
+  encrypt key plaintext = final_round (round_key key 10)
+    (encryption_rounds 9 key (add_round_key key plaintext))
+
+/// Decrypt using the same expanded keys in the reverse round order.
+def decrypt : state → state → state where
+  decrypt key ciphertext = add_round_key key
+    (decryption_rounds 9 key (inverse_final_round (round_key key 10) ciphertext))

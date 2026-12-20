@@ -1,0 +1,655 @@
+/// The steps of the theory loop that add the theory's lemmas keep the
+/// engine checked.
+///
+/// An engine is checked for the theory loop ([`theory_checked`]) when it is
+/// [checked for the search][`Logic.Propositional.SAT.CDCL.Proof.External.checked_search`]
+/// and is consistent. A step of the theory is
+/// checked ([`checked_step`]) when it leaves an engine checked for the
+/// search, whose log is refuted when the step reports a refutation, which
+/// is otherwise checked for the theory loop, and in which a conflict the
+/// step reports is a conflicting clause.
+///
+/// Through a propagator of distinct lemmas
+/// (`Logic.Propositional.SAT.CDCL.Propagator.Frame.distinct_lemmas`) that
+/// mentions only variables below the bound ([`mentions_below`]), every step
+/// that adds the theory's lemmas from an engine checked for the theory loop
+/// is checked: adding a lemma ([`place_lemma_checked`]), which first derives
+/// the root units by the theory's explanations and then adds the clause
+/// ([`theory@Logic.Propositional.SAT.CDCL.Proof.Placement`]), draining the
+/// theory's requests ([`drain_checked`]), taking a proposal of the theory
+/// ([`theory_step_checked`]), which assigns an open literal with the
+/// theory's reason `1` ([`assign_theory_checked_search`]), and the final
+/// check ([`final_check_checked`]). With inprocessing off no variable is
+/// removed, so restoring the variables of a lemma changes nothing.
+///
+/// Every result holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Proof.Theory where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Distinct
+open import Data.Maybe.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Inprocess.Restore as Restore
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Learn
+open import Logic.Propositional.SAT.CDCL.Proof.Loop
+open import Logic.Propositional.SAT.CDCL.Proof.Materialise
+open import Logic.Propositional.SAT.CDCL.Proof.Placement
+open import Logic.Propositional.SAT.CDCL.Proof.Root
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Basic
+open import Logic.Propositional.SAT.CDCL.Propagator.External
+open import Logic.Propositional.SAT.CDCL.Propagator.Frame
+open import Logic.Propositional.SAT.CDCL.Propagator.Lemma
+open import Logic.Propositional.SAT.CDCL.Propagator.Notify
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Chronological
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Fixed
+open import Logic.Propositional.SAT.CDCL.State.Frame
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.State.Watched
+open import Order.Linear
+
+/// Bounded propagators.
+section Bounds
+
+/// **A propagator mentions only variables below `n`** when every clause
+/// that it explains or requests needs at most `n` variables and every
+/// variable that it asks to observe or to prefer is below `n`. Through such
+/// a propagator the theory loop never creates a variable beyond `n`.
+def mentions_below : ℕ → Basic.propagator τ γ → prop where
+  mentions_below n p =
+    (∀t l t' c g. Basic.explain p t l = (t', Just (c, g)) ⇒ needed c ≤ n) ∧
+    (∀t t' c g f. Basic.request p t = (t', Just (Basic.Clause c g f)) ⇒ needed c ≤ n) ∧
+    (∀t t' v. Basic.request p t = (t', Just (Basic.Observe v)) ⇒ v < n) ∧
+    ∀t t' v. Basic.request p t = (t', Just (Basic.Prefer v)) ⇒ v < n
+
+/// Ensuring that at most `n` variables exist leaves at most `n` of them.
+lemma ensure_variables_within:
+  assumes bound: variables s ≤ n
+      and needs: m ≤ n
+    shows variables (ensure_variables s m) ≤ n
+proof -
+  have variables (add_variables (m - variables s) s) = m - variables s + variables s
+    by (rule add_variables_count)
+  then show ?thesis
+    using bound needs
+    by (simp add: ensure_variables.def let_in.def; omega)
+qed
+
+/// Observing a variable leaves the variables that ensuring it exists does.
+lemma observe_variables:
+  fixes s : solver τ γ
+  shows variables (observe p s v) = variables (ensure_variables s (Suc v))
+using backtrack_active backtrack_keeping_frame synchronise_keeps_checked
+by (simp add: observe.def let_in.def keeps_checked.def keeps_engine.def if_distrib[of variables])
+
+/// Engines checked for the theory loop and checked steps.
+section Checked steps
+
+/// **An engine is checked for the theory loop** against a problem's clauses
+/// over `n` variables when it is checked for the search and consistent.
+def theory_checked : ℕ → cnf ℕ → solver τ γ → prop where
+  theory_checked n clauses s = checked_search n clauses s ∧ inconsistent s = False
+
+/// **A step of the theory is checked** when the engine it leaves is checked
+/// for the search, its log is refuted when the step reports a refutation,
+/// it is otherwise checked for the theory loop, and a conflict that the
+/// step reports is a conflicting clause.
+def checked_step : ℕ → cnf ℕ → solver τ γ → step → prop where
+  checked_step n clauses u t =
+    checked_search n clauses u ∧ (t = Refuted ⇒ refuted_log n clauses u) ∧
+      (t ≠ Refuted ⇒ theory_checked n clauses u) ∧
+      ∀k. t = Conflict k ⇒ conflicting (values u) (arena u) k
+
+/// An engine checked for the theory loop gives a checked step whose outcome
+/// is neither a refutation nor a conflict.
+lemma theory_checked_step:
+  assumes ready: theory_checked n clauses u
+      and calm: t = Quiet ∨ t = Progress ∨ t = Accepted ∨ t = GiveUp
+    shows checked_step n clauses u t
+using ready calm
+by (auto simp: checked_step.def theory_checked.def)
+
+/// Replacing the theory's state keeps the engine checked for the theory
+/// loop.
+lemma with_theory_theory_checked:
+  assumes ready: theory_checked n clauses s
+    shows theory_checked n clauses (with_theory t s)
+using ready with_theory_checked_search[of n clauses s t]
+by (simp add: theory_checked.def)
+
+/// Synchronising the theory and replacing its state keep the engine
+/// checked for the theory loop.
+lemma consult_theory_checked:
+  assumes ready: theory_checked n clauses s
+    shows theory_checked n clauses (with_theory t (synchronise p s))
+using with_theory_checked_search synchronise_checked_search ready
+by (auto simp: theory_checked.def)
+
+/// Assigning a theory literal.
+section Theory literals
+
+/// Assigning an unassigned code at the current level with the theory's
+/// reason `1` keeps the invariants of the trail: a reason `1` needs no
+/// clause, and a nonzero reason is no decision.
+lemma trail_invariant_assign_theory:
+  assumes kept: trail_invariant s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+    shows trail_invariant (assign_at s l 1 (level s))
+proof -
+  have consistent: trail_consistent s
+   and recorded: levels_recorded s
+   and ordered: levels_ordered s
+   and first: decisions_first s
+   and causal: reasons_causal s
+   and watched: reasons_watched s
+   and levelled: reasons_levelled s
+    using kept
+    by (auto simp: trail_invariant.def)
+  have low: level s ≤ level s
+    by simp
+  have reason: 2 ≤ (1 : ℕ) ⇒ reason_propagates s 1 l
+   and listed: 2 ≤ (1 : ℕ) ⇒ l ∈ take 2 (Arena.literals (arena s) 1)
+   and decision: 0 < level s ⇒ level_start s (level s) < assigned s ⇒ (1 : ℕ) ≠ 0
+   and below: 2 ≤ (1 : ℕ) ⇒
+     ∀m. m ∈ Arena.literals (arena s) 1 ⇒ m ≠ l ⇒ level_of s (variable m) ≤ level s
+    by simp
+  show ?thesis
+    using trail_consistent_assign_at[OF consistent code unset, of 1 (level s)]
+      levels_recorded_assign_at[OF recorded ordered consistent code unset low, of 1]
+      levels_ordered_assign_at[OF ordered, of l 1 (level s)]
+      decisions_first_assign_at[OF first recorded ordered consistent code unset low decision]
+      reasons_causal_assign_at[OF causal recorded consistent code unset reason, of (level s)]
+      reasons_watched_assign_at[OF watched recorded consistent code unset listed, of (level s)]
+      reasons_levelled_assign_at[OF levelled causal recorded consistent code unset reason below]
+    by (simp add: trail_invariant.def)
+qed
+
+/// **Assigning an unassigned code with the theory's reason `1` keeps the
+/// invariants of the search**: it keeps the invariants of the trail, and
+/// the literal joins the trail after the fixed part, whose reasons stay.
+lemma assign_theory_search:
+  assumes ready: search_invariant s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+    shows search_invariant (assign s l 1)
+proof -
+  have kept: trail_invariant s
+   and fixed_kept: fixed_invariant s
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have assigned_trail: trail_invariant (assign_at s l 1 (level s))
+    by (rule trail_invariant_assign_theory[OF kept code unset])
+  have consistent: trail_consistent s
+    using kept
+    by (simp add: trail_invariant.def)
+  have fixed_reasons: reasons_fixed s
+   and settled: fixed s ≤ assigned s
+   and rooted: 0 < level s ⇒ fixed s ≤ level_start s 1
+    using fixed_kept
+    by (auto simp: fixed_invariant.def)
+  have reasons_u: reasons_fixed (assign_at s l 1 (level s))
+    by (rule reasons_fixed_assign_at[OF fixed_reasons consistent unset settled])
+  have fixed_u: fixed_invariant (assign_at s l 1 (level s))
+    using reasons_u settled rooted
+    by (simp add: fixed_invariant.def assign_at.def level_start.def; omega)
+  have coded_u: assumptions_fit (assign s l 1)
+    using ready assumptions_fit_same[of s (assign s l 1)]
+    by (simp add: search_invariant.def assign.def assign_at.def)
+  show ?thesis
+    using ready assigned_trail fixed_u coded_u
+    by (simp add: assign.def assign_at.def search_invariant.def idle_invariant.def
+        engine_invariant.def)
+qed
+
+/// **Assigning an unassigned code with the theory's reason `1` keeps the
+/// engine checked**: a nonzero reason makes no root unit, so the log stays
+/// checked with the same store
+/// ([`assign_reason_checked`][`Logic.Propositional.SAT.CDCL.Proof.Placement.assign_reason_checked`]).
+theorem assign_theory_checked_search:
+  assumes checked: checked_search n clauses s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+    shows checked_search n clauses (assign s l 1)
+proof -
+  obtain store where logged: checked_log n clauses store s
+    using checked
+    by (auto simp: checked_search.def)
+  have ready: search_invariant s
+    using checked
+    by (simp add: checked_search.def)
+  have consistent: trail_consistent s
+   and recorded: levels_recorded s
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  have logged_u: checked_log n clauses store (assign s l 1)
+    using assign_reason_checked[OF logged consistent recorded code unset, of 1 (level s)]
+    by (simp add: assign.def)
+  show ?thesis
+    using checked assign_theory_search[OF ready code unset] logged_u
+    by (auto simp: checked_search.def marks_clear.def all_active.def assign.def assign_at.def let_in.def)
+qed
+
+/// Adding the theory's lemmas.
+section Adding lemmas
+
+/// **Adding a theory lemma keeps the engine checked for the theory loop**,
+/// or refutes it, or reports a conflicting clause, when its literals are
+/// distinct and it needs at most `n` variables. With every variable active,
+/// restoring changes nothing; deriving the root units by the theory's
+/// explanations keeps the engine checked
+/// ([`derive_units_checked_search`][`Logic.Propositional.SAT.CDCL.Proof.Loop.derive_units_checked_search`]),
+/// its variables and its flag, and adding the clause keeps it checked and
+/// leaves a refuted log when it makes the engine inconsistent
+/// ([`add_clause_checked_search`][`Logic.Propositional.SAT.CDCL.Proof.Placement.add_clause_checked_search`],
+/// [`add_clause_refuted_log`][`Logic.Propositional.SAT.CDCL.Proof.Placement.add_clause_refuted_log`]).
+theorem place_lemma_checked:
+  assumes ready: theory_checked n clauses s
+      and distinct_explained: distinct_lemmas p
+      and unique: distinct c
+      and bound: needed c ≤ n
+      and placed: place_lemma p s c g f = (u, t)
+    shows checked_step n clauses u t
+proof -
+  let ?s1 = settle p s
+  have checked: checked_search n clauses s
+   and consistent: inconsistent s = False
+    using ready
+    by (auto simp: theory_checked.def)
+  have restored: Restore.restore s (List.map variable c) = s
+    using restore_all_active checked
+    by (auto simp: checked_search.def)
+  have explaining: explainer (materialise p)
+    by (rule materialise_explainer[OF distinct_explained])
+  have checked_1: checked_search n clauses ?s1
+    using derive_units_checked_search[OF checked explaining
+      materialise_checked_explainer[OF distinct_explained]]
+    by (simp add: settle.def)
+  have consistent_1: inconsistent ?s1 = False
+    using consistent
+    by simp
+  have counted_1: variables ?s1 ≤ n
+    using checked_1
+    by (simp add: checked_search.def)
+  have within: variables (ensure_variables ?s1 (needed c)) ≤ n
+    by (rule ensure_variables_within[OF counted_1 bound])
+  obtain w k where added_w: add_clause ?s1 c g f = (w, k)
+    by (cases (add_clause ?s1 c g f)) auto
+  have result: (u, t) = added w k
+    using placed restored added_w
+    by (simp add: place_lemma.def let_in.def)
+  have checked_w: checked_search n clauses w ∧ (k ≠ 0 ⇒ conflicting (values w) (arena w) k)
+    by (rule add_clause_checked_search[OF checked_1 unique within added_w])
+  have refuted_w: inconsistent w = True ⇒ refuted_log n clauses w
+    using add_clause_refuted_log[OF checked_1 within consistent_1 added_w]
+    by blast
+  show ?thesis
+    using result checked_w refuted_w
+    by (cases (inconsistent w); cases (k = 0); auto simp: added.def checked_step.def theory_checked.def)
+qed
+
+/// Requests.
+section Requests
+
+/// Observing a variable below `n` that a request asks for keeps the engine
+/// checked for the theory loop.
+lemma observe_theory_checked:
+  assumes ready: theory_checked n clauses s
+      and below: v < n
+    shows theory_checked n clauses (observe p (Restore.restore s [v]) v)
+proof -
+  have checked: checked_search n clauses s
+    using ready
+    by (simp add: theory_checked.def)
+  have restored: Restore.restore s [v] = s
+    using restore_all_active checked
+    by (auto simp: checked_search.def)
+  have counted: variables s ≤ n
+    using checked
+    by (simp add: checked_search.def)
+  have needs: Suc v ≤ n
+    using below
+    by omega
+  have bound: variables (observe p s v) ≤ n
+    using observe_variables ensure_variables_within[OF counted needs]
+    by simp
+  show ?thesis
+    using observe_checked_search[OF checked bound] ready restored
+    by (auto simp: theory_checked.def)
+qed
+
+/// Preferring a variable below `n` that a request asks for keeps the engine
+/// checked for the theory loop.
+lemma prefer_theory_checked:
+  assumes ready: theory_checked n clauses s
+      and below: v < n
+    shows theory_checked n clauses (prefer s v)
+proof -
+  have checked: checked_search n clauses s
+    using ready
+    by (simp add: theory_checked.def)
+  have counted: variables s ≤ n
+    using checked
+    by (simp add: checked_search.def)
+  have needs: Suc v ≤ n
+    using below
+    by omega
+  have bound: variables (prefer s v) ≤ n
+    using ensure_variables_within[OF counted needs]
+    by (simp add: prefer.def let_in.def)
+  show ?thesis
+    using prefer_checked_search[OF checked bound] ready
+    by (auto simp: theory_checked.def)
+qed
+
+/// Adding a clause that the theory requests as a lemma is a checked step
+/// through a propagator of distinct lemmas that mentions only variables
+/// below `n` ([`place_lemma_checked`]).
+lemma clause_request_checked:
+  assumes ready: theory_checked n clauses s
+      and distinct_explained: distinct_lemmas p
+      and mentions: mentions_below n p
+      and requested: Basic.request p t0 = (t1, Just (Basic.Clause c g f))
+      and placing: place_lemma p s c g f = (w, outcome)
+    shows checked_step n clauses w outcome
+proof -
+  have unique: distinct c
+    using distinct_explained requested
+    by (auto simp: distinct_lemmas.def)
+  have bound: needed c ≤ n
+    using mentions requested
+    by (auto simp: mentions_below.def)
+  show ?thesis
+    by (rule place_lemma_checked[OF ready distinct_explained unique bound placing])
+qed
+
+/// **Draining the theory's requests is a checked step** through a
+/// propagator of distinct lemmas that mentions only variables below `n`:
+/// each clause is added as a lemma ([`clause_request_checked`]), and draining
+/// goes on only after progress, which leaves the engine checked for the
+/// theory loop; observing and preferring variables keep it so.
+theorem drain_checked:
+  assumes ready: theory_checked n clauses s
+      and distinct_explained: distinct_lemmas p
+      and mentions: mentions_below n p
+      and drained: drain k p s b = (u, t)
+    shows checked_step n clauses u t
+using ready drained
+proof (induct k arbitrary: s b)
+  case Zero
+  then show ?case
+    using theory_checked_step
+    by auto
+next
+  case (Suc j x a)
+  have later: theory_checked n clauses y ⇒ drain j p y e = (u, t) ⇒ checked_step n clauses u t for y e
+    using Suc.IH
+    by blast
+  let ?s1 = synchronise p x
+  obtain t1 asked where requested: Basic.request p (theory ?s1) = (t1, asked)
+    by (cases (Basic.request p (theory ?s1))) auto
+  let ?s2 = with_theory t1 ?s1
+  have ready_2: theory_checked n clauses ?s2
+    using consult_theory_checked Suc.prems
+    by blast
+  show ?case
+  proof (cases asked)
+    case Nothing
+    then show ?thesis
+      using requested Suc.prems theory_checked_step[OF ready_2]
+      by (cases a; simp add: let_in.def)
+  next
+    case (Just r)
+    note request = Just
+    show ?thesis
+    proof (cases r)
+      case (Clause c g f)
+      obtain w outcome where placing: place_lemma p ?s2 c g f = (w, outcome)
+        by (cases (place_lemma p ?s2 c g f)) auto
+      have asked_clause: Basic.request p (theory ?s1) = (t1, Just (Basic.Clause c g f))
+        using requested request Clause
+        by simp
+      have step_w: checked_step n clauses w outcome
+        by (rule clause_request_checked[OF ready_2 distinct_explained mentions asked_clause placing])
+      show ?thesis
+      proof (cases (outcome = Progress))
+        case True
+        have ready_w: theory_checked n clauses w
+          using step_w True
+          by (simp add: checked_step.def)
+        have continued: drain j p w True = (u, t)
+          using requested request Clause placing True Suc.prems
+          by (simp add: let_in.def)
+        show ?thesis
+          by (rule later[OF ready_w continued])
+      next
+        case False
+        have result: w = u ∧ outcome = t
+          using requested request Clause placing False Suc.prems
+          by (simp add: let_in.def)
+        show ?thesis
+          using step_w result
+          by auto
+      qed
+    next
+      case (Observe v)
+      have below: v < n
+        using mentions requested request Observe
+        by (auto simp: mentions_below.def)
+      have continued: drain j p (observe p (Restore.restore ?s2 [v]) v) True = (u, t)
+        using requested request Observe Suc.prems
+        by (simp add: let_in.def)
+      show ?thesis
+        by (rule later[OF observe_theory_checked[OF ready_2 below] continued])
+    next
+      case (Prefer v)
+      have below: v < n
+        using mentions requested request Prefer
+        by (auto simp: mentions_below.def)
+      have continued: drain j p (prefer ?s2 v) True = (u, t)
+        using requested request Prefer Suc.prems
+        by (simp add: let_in.def)
+      show ?thesis
+        by (rule later[OF prefer_theory_checked[OF ready_2 below] continued])
+    qed
+  qed
+qed
+
+/// Proposals and the final check.
+section Proposals
+
+/// **Assigning an open literal over a variable of the engine with the
+/// theory's reason `1` is a checked step**: the literal is a code of the
+/// variables, so the engine stays checked
+/// ([`assign_theory_checked_search`]), and assigning keeps the flag.
+lemma theory_literal_checked:
+  assumes ready: theory_checked n clauses s
+      and below: variable l < variables s
+      and unset: value s l = Unassigned
+    shows checked_step n clauses (assign s l 1) Progress
+proof -
+  have checked: checked_search n clauses s
+    using ready
+    by (simp add: theory_checked.def)
+  have code: l < variables s + variables s
+    using below code_below_iff[of l (variables s)]
+    by simp
+  show ?thesis
+    using assign_theory_checked_search[OF checked code unset] ready
+    by (auto simp: theory_checked.def checked_step.def)
+qed
+
+/// Adding the theory's explanation of a literal as a lemma is a checked
+/// step through a propagator of distinct lemmas that mentions only
+/// variables below `n` ([`place_lemma_checked`]).
+lemma explanation_checked:
+  assumes ready: theory_checked n clauses (with_theory t2 s)
+      and distinct_explained: distinct_lemmas p
+      and mentions: mentions_below n p
+      and explained: Basic.explain p (theory s) l = (t2, answer)
+      and answered: answer = Just (c, g)
+      and placing: place_lemma p (with_theory t2 s) c g True = (u, t)
+    shows checked_step n clauses u t
+proof -
+  have unique: distinct c
+    using distinct_explained explained answered
+    by (auto simp: distinct_lemmas.def)
+  have bound: needed c ≤ n
+    using mentions explained answered
+    by (auto simp: mentions_below.def)
+  show ?thesis
+    by (rule place_lemma_checked[OF ready distinct_explained unique bound placing])
+qed
+
+/// **Taking a proposal of the theory is a checked step** through a
+/// propagator of distinct lemmas that mentions only variables below `n`. An
+/// open literal over an observed variable of the engine is assigned with
+/// the theory's reason `1` ([`theory_literal_checked`]); the explanation of a false
+/// literal is added as a lemma ([`explanation_checked`]); without a
+/// proposal the requests are drained ([`drain_checked`]).
+theorem theory_step_checked:
+  assumes ready: theory_checked n clauses s
+      and distinct_explained: distinct_lemmas p
+      and mentions: mentions_below n p
+      and stepped: theory_step p budget s = (u, t)
+    shows checked_step n clauses u t
+proof -
+  let ?s1 = synchronise p s
+  obtain t1 proposal where proposed: Basic.propagate p (theory ?s1) = (t1, proposal)
+    by (cases (Basic.propagate p (theory ?s1))) auto
+  let ?s2 = with_theory t1 ?s1
+  have ready_2: theory_checked n clauses ?s2
+    by (rule consult_theory_checked[OF ready])
+  have gave_up: checked_step n clauses ?s2 GiveUp
+    using theory_checked_step[OF ready_2]
+    by simp
+  show ?thesis
+  proof (cases proposal)
+    case Nothing
+    have drained: drain budget p ?s2 False = (u, t)
+      using Nothing proposed stepped
+      by (simp add: theory_step.def let_in.def)
+    show ?thesis
+      by (rule drain_checked[OF ready_2 distinct_explained mentions drained])
+  next
+    case (Just l)
+    note proposing = Just
+    obtain t2 answer where explained: Basic.explain p (theory ?s2) l = (t2, answer)
+      by (cases (Basic.explain p (theory ?s2) l)) auto
+    have asked: Basic.explain p t1 l = (t2, answer)
+      using explained
+      by simp
+    have ready_3: theory_checked n clauses (with_theory t2 ?s2)
+      by (rule with_theory_theory_checked[OF ready_2])
+    show ?thesis
+    proof (cases (variable l <? variables ?s2 && is_observed ?s2 (variable l)))
+      case False
+      have refused: (variable l <? variables ?s1 && is_observed ?s2 (variable l)) = False
+        using False
+        by simp
+      have result: u = ?s2 ∧ t = GiveUp
+        using proposed proposing stepped
+        by (simp add: theory_step.def let_in.def refused)
+      show ?thesis
+        using gave_up result
+        by auto
+    next
+      case True
+      note seen = True
+      have below: variable l < variables ?s2
+        using seen
+        by (simp add: conjunction_true_iff)
+      have admitted: (variable l <? variables ?s1 && is_observed ?s2 (variable l)) = True
+        using seen
+        by simp
+      show ?thesis
+      proof (cases (value ?s2 l))
+        case Unassigned
+        have result: u = assign ?s2 l 1 ∧ t = Progress
+          using proposed proposing stepped Unassigned
+          by (simp add: theory_step.def let_in.def admitted)
+        show ?thesis
+          using theory_literal_checked[OF ready_2 below Unassigned] result
+          by auto
+      next
+        case Holds
+        have result: u = ?s2 ∧ t = GiveUp
+          using proposed proposing stepped Holds
+          by (simp add: theory_step.def let_in.def admitted)
+        show ?thesis
+          using gave_up result
+          by auto
+      next
+        case Fails
+        show ?thesis
+        proof (cases answer)
+          case Nothing
+          have result: u = with_theory t2 ?s2 ∧ t = GiveUp
+            using proposed proposing stepped Fails
+            by (simp add: theory_step.def let_in.def admitted asked Nothing)
+          show ?thesis
+            using theory_checked_step[OF ready_3] result
+            by auto
+        next
+          case (Just pair)
+          obtain c g where answered: answer = Just (c, g)
+            using Just
+            by (cases pair) auto
+          have placing: place_lemma p (with_theory t2 ?s2) c g True = (u, t)
+            using proposed proposing stepped Fails
+            by (simp add: theory_step.def let_in.def admitted asked answered)
+          show ?thesis
+            by (rule explanation_checked[OF ready_3 distinct_explained mentions explained answered placing])
+        qed
+      qed
+    qed
+  qed
+qed
+
+/// **The theory's final check is a checked step** through a propagator of
+/// distinct lemmas that mentions only variables below `n`: an acceptance
+/// leaves the engine checked for the theory loop, and a refusal drains the
+/// requests ([`drain_checked`]).
+theorem final_check_checked:
+  assumes ready: theory_checked n clauses s
+      and distinct_explained: distinct_lemmas p
+      and mentions: mentions_below n p
+      and checked: final_check p budget s = (u, t)
+    shows checked_step n clauses u t
+proof -
+  let ?s1 = synchronise p s
+  obtain t1 accepted where verdict: Basic.check p (theory ?s1) = (t1, accepted)
+    by (cases (Basic.check p (theory ?s1))) auto
+  let ?s2 = with_theory t1 ?s1
+  have ready_2: theory_checked n clauses ?s2
+    by (rule consult_theory_checked[OF ready])
+  obtain w outcome where drained: drain budget p ?s2 False = (w, outcome)
+    by (cases (drain budget p ?s2 False)) auto
+  have step_w: checked_step n clauses w outcome
+    by (rule drain_checked[OF ready_2 distinct_explained mentions drained])
+  have quiet: checked_step n clauses w GiveUp if calm: outcome = Quiet
+    using step_w calm
+    by (simp add: checked_step.def)
+  show ?thesis
+    using checked verdict drained step_w quiet theory_checked_step[OF ready_2]
+    by (cases accepted; cases (outcome = Quiet); auto simp: final_check.def let_in.def)
+qed

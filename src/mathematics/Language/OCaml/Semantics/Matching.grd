@@ -1,0 +1,1677 @@
+/// Matching OCaml values against patterns, and selecting the case of a
+/// `match`, `try` or `function`.
+///
+/// A pattern is a term of [`theory@Language.OCaml.Syntax.Patterns`] whose
+/// variables are atoms bound by the enclosing case. Matching it against a
+/// value either succeeds with an [`environment`] giving each of its
+/// variables a value, fails, or needs something from the running program
+/// first ([`match_outcome`]):
+///
+/// - the value of a mutable cell, such as a field of a record with a
+///   mutable field or an element of an array, which is a load from the
+///   memory, so that a race on the cell is visible to the memory model;
+/// - the value of a lazy value, forcing it, which runs arbitrary code.
+///
+/// Matching is thus a machine interaction rather than a pure function. The
+/// matcher reads the cells loaded and the lazy values forced so far in an
+/// [`inspection`], and asks for one more with a [`request`]; the machine
+/// performs it, records the answer and matches again. The OCaml manual
+/// leaves open which parts of a value a match inspects and in which order,
+/// and says that a match may force lazy values in patterns that are not
+/// selected in the end. [`matches`] is accordingly a relation: a
+/// structured pattern fails as soon as one of its components fails, and may
+/// ask for any cell or lazy value one of its components needs, in any
+/// order. Or-patterns are tried from left to right, binding the variables
+/// of the alternative that matches, and an alias `p as x` binds `x` to the
+/// whole value beside the bindings of `p`.
+///
+/// A constructor of a variant type matches by its resolved reference, and an
+/// exception or extension constructor by the identity of the block its
+/// definition allocated, which the inspection finds for the constructor's
+/// path, so that two evaluations of a functor body define different
+/// exceptions. A float constant matches the floats equal to it in the IEEE
+/// order, so `0.0` matches `-0.0` and no constant matches a NaN; other
+/// constants match their own value. The type checker expands character
+/// ranges `'a'..'z'` and patterns `#t` into or-patterns, so they need no
+/// rule of their own. An immutable value built by a recursive definition is
+/// [unfolded][`unfolds`] one level when a pattern inspects it.
+///
+/// The cases of a `match` see the outcome of their scrutinee, a value
+/// returned, an exception raised or an effect performed with its
+/// continuation ([`subject`]): value cases match a returned value, cases
+/// `exception p` a raised exception, and effect cases `effect p, k` a
+/// performed effect, binding `k` to its continuation. [`selects`] tries
+/// the cases in order and selects the first whose pattern matches; the
+/// machine then evaluates its guard, if any, and on `false` selects again
+/// among the later cases, so guards run in order. When no case matches, a
+/// returned value raises `Match_failure` with the location of the
+/// construct, an exception is raised again and an effect is performed
+/// again, to the enclosing handlers ([`unhandled`]). Two selections for
+/// the same subject agree on the case they select ([`selects_agree`]) when
+/// no case binds an atom of the constructor paths of its pattern.
+theory Language.OCaml.Semantics.Matching where
+
+open import Algebra.Permutation
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Cast
+open import Data.Bytes.Basic
+open import Data.Float.Comparison
+open import Data.Float.Format
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.List.Prefix
+import Data.List.Relation as Relation
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Function.Basic
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Constants
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Notation
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.References
+open import Language.OCaml.Syntax.Terms
+import Logic.Binding.Term as Named
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+section What a match observes
+
+/// What a match needs from the running program before it can go on: the
+/// value of a mutable cell, which the machine loads, or the value of a lazy
+/// value, which the machine forces.
+data request
+  /// Load the cell.
+  = Read location
+  /// Force the lazy value held by the block.
+  | Force block
+
+/// What a pattern is matched against: a value the scrutinee returned, an
+/// exception it raised, an effect it performed, or a mutable cell whose
+/// value the match has not yet read.
+data subject α
+  /// A value returned.
+  = Normal (value α)
+  /// A raised exception, which only cases `exception p` match.
+  | Exception (value α)
+  /// A performed effect with its continuation, which only effect cases
+  /// `effect p, k` match.
+  | Performed (value α) (value α)
+  /// A mutable cell not yet read.
+  | Unread location
+
+/// The outcome of matching a pattern.
+data match_outcome α
+  /// The pattern matches, binding its variables as the environment says.
+  = Matched (environment α)
+  /// The pattern does not match.
+  | Unmatched
+  /// The match needs a cell loaded or a lazy value forced first.
+  | Needs request
+
+/// What the matcher knows of the running program, for terms over the atoms
+/// `α`.
+structure inspection α =
+  /// The structured value each recursive immutable block unfolds to, as
+  /// [`unfolds`] gives it in the current memory.
+  unfolding : block → value α → prop,
+  /// The shape of each block of mutable structured data, from its header,
+  /// such as that of a constructor with a mutable inline record.
+  mutable_shape : block → maybe shape,
+  /// The number of cells of each block, from its header; an array has one
+  /// for each element.
+  block_size : block → maybe ℕ,
+  /// The value of each mutable cell the match has loaded.
+  cell_read : location → maybe (value α),
+  /// The value of each lazy value the match has forced.
+  lazy_forced : block → maybe (value α),
+  /// The identity of the extension constructor each path names in the
+  /// environment of the match, such as the block of `Not_found`.
+  extension_identity : term α → maybe block
+
+/// A cell as a subject: its value if the match has read it.
+fun cell_subject : location → maybe (value α) → subject α where
+  cell_subject l Nothing = Unread l |
+  cell_subject l (Just v) = Normal v
+
+/// The cells of a block at the given positions, as subjects.
+def cells : inspection α → block → list ℕ → list (subject α) where
+  cells I b positions =
+    [cell_subject (mk_location b i) (cell_read I (mk_location b i)) | i ← positions]
+
+/// Values as subjects.
+def subjects : list (value α) → list (subject α) where
+  subjects vs = [Normal v | v ← vs]
+
+/// The positions of record fields.
+def field_positions : list label_reference → list ℕ where
+  field_positions labels = [label_position label | label ← labels]
+
+/// A value shows the structured value `w` to a pattern that inspects it: it
+/// is `w`, or a recursive immutable block that unfolds to `w`.
+def exposes : inspection α → value α → value α → prop where
+  exposes I v w = v = w ∨ ∃b. v = Stored b ∧ unfolding I b w
+
+/// A reference is not structured data: mutable data is inspected through its
+/// cells.
+lemma exposes_reference [simp]:
+  shows ¬exposes I (Reference b) (Structured s vs)
+  by (simp add: exposes.def)
+
+/// When each recursive block unfolds to at most one value, a value exposes
+/// at most one structured value.
+lemma exposes_unique:
+  assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+      and exposes I v (Structured s vs)
+      and exposes I v (Structured s' vs')
+    shows s = s' ∧ vs = vs'
+  using assms
+  by (auto simp: exposes.def)
+
+section Matching patterns
+
+/// A constant pattern matches a value equal to its constant: equal in the
+/// IEEE order for floats, so that zeros of either sign are equal and a NaN
+/// equals nothing, and identical otherwise.
+fun same_constant : value α → value α → prop where
+  same_constant (Floating x) (Floating y) = compare_float x y = FloatEqual |
+  same_constant (Floating x) w = ⊥ |
+  same_constant v w = v = w
+
+/// The outcome is a successful match.
+fun matched : match_outcome α → prop where
+  matched (Matched binding) = ⊤ |
+  matched Unmatched = ⊥ |
+  matched (Needs r) = ⊥
+
+/// A successful match with further bindings after its own.
+fun extend_binding : match_outcome α → environment α → match_outcome α where
+  extend_binding (Matched binding) more = Matched (binding ++ more) |
+  extend_binding Unmatched more = Unmatched |
+  extend_binding (Needs r) more = Needs r
+
+/// The patterns that may match a raised exception: `exception p`, and
+/// or-patterns and constrained patterns, which may contain one.
+fun admits_exceptions : pattern_symbol → prop where
+  admits_exceptions ExceptionPattern = ⊤ |
+  admits_exceptions OrPattern = ⊤ |
+  admits_exceptions ConstrainedPattern = ⊤ |
+  admits_exceptions s = ⊥
+
+/// The patterns that match a subject by matching a component against the
+/// same subject: or-patterns and constrained patterns.
+fun forwards_subject : pattern_symbol → prop where
+  forwards_subject OrPattern = ⊤ |
+  forwards_subject ConstrainedPattern = ⊤ |
+  forwards_subject s = ⊥
+
+/// The tags of exception and extension constructors, whose patterns carry
+/// the constructor's path.
+fun extension_tag : constructor_tag → prop where
+  extension_tag ConstantExtension = ⊤ |
+  extension_tag BoxedExtension = ⊤ |
+  extension_tag tag = ⊥
+
+/// The number of subterms that the annotation `C (type a b) (p : τ)` of a
+/// constructor pattern adds before its arguments: the type and the atoms of
+/// its locally abstract types.
+fun annotation_width : maybe (list name) → ℕ where
+  annotation_width Nothing = 0 |
+  annotation_width (Just names) = Suc (length names)
+
+/// The wildcard pattern `_`.
+def wildcard : term α where
+  wildcard = node (Pattern Wildcard) []
+
+/// `matches I p S o`: matching the pattern `p` against the subject `S` may
+/// have the outcome `o`; `matches_all I ps Ss o` matches the patterns `ps`
+/// against the subjects `Ss` in pairs.
+///
+/// A wildcard matches without reading its subject; every other pattern
+/// needs an unread cell read. A variable, an alias and an unpacked
+/// first-class module bind their atoms. A tuple, a constructor, a
+/// polymorphic variant or an immutable record matches when the value has
+/// its shape and the components match, and fails when the value has
+/// another constructor, extension constructor or tag. A constructor with a
+/// mutable inline record is mutable data whose header has the constructor's
+/// shape, and its argument pattern matches the record itself. A record pattern
+/// against mutable data matches the cells of its fields, and an array
+/// pattern the cells of an array of its length. A lazy pattern matches the
+/// forced value, which it needs first. No pattern matches a performed
+/// effect, which only effect cases select. Matching several components
+/// succeeds when all do, with their bindings in order, and otherwise has
+/// the outcome of any one that does not succeed.
+inductive matches (I : inspection α) : term α → subject α → match_outcome α → prop
+    and matches_all : list (term α) → list (subject α) → match_outcome α → prop where
+  p ≠ wildcard ⇒ matches p (Unread l) (Needs (Read l)) |
+  matches wildcard (Normal v) (Matched []) |
+  matches wildcard (Unread l) (Matched []) |
+  matches (node (Pattern (VariablePattern n)) [Named.var x]) (Normal v) (Matched [(x, v)]) |
+  matches p (Normal v) o ⇒
+    matches (node (Pattern (AliasPattern n)) [p; Named.var x]) (Normal v)
+      (extend_binding o [(x, v)]) |
+  same_constant (constant_value c) v ⇒
+    matches (node (Pattern (ConstantPattern c)) []) (Normal v) (Matched []) |
+  ¬same_constant (constant_value c) v ⇒
+    matches (node (Pattern (ConstantPattern c)) []) (Normal v) Unmatched |
+  exposes I v (Structured TupleShape vs) ⇒ matches_all ps (subjects vs) o ⇒
+    matches (node (Pattern (TuplePattern labels)) ps) (Normal v) o |
+  ¬extension_tag (constructor_tag c) ⇒ length prefix = annotation_width a ⇒
+    exposes I v (Structured (ConstructorShape c) vs) ⇒ matches_all ps (subjects vs) o ⇒
+    matches (node (Pattern (ConstructorPattern c a)) (prefix ++ ps)) (Normal v) o |
+  ¬extension_tag (constructor_tag c) ⇒ length prefix = annotation_width a ⇒
+    length ps = constructor_arity c ⇒ exposes I v (Structured (ConstructorShape c') vs) ⇒
+    c' ≠ c ⇒ matches (node (Pattern (ConstructorPattern c a)) (prefix ++ ps)) (Normal v) Unmatched |
+  extension_tag (constructor_tag c) ⇒ length prefix = annotation_width a ⇒
+    extension_identity I path = Just e ⇒ exposes I v (Structured (ExtensionShape e) vs) ⇒
+    matches_all ps (subjects vs) o ⇒
+    matches (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) (Normal v) o |
+  extension_tag (constructor_tag c) ⇒ length prefix = annotation_width a ⇒
+    length ps = constructor_arity c ⇒ extension_identity I path = Just e ⇒
+    exposes I v (Structured (ExtensionShape e') vs) ⇒ e' ≠ e ⇒
+    matches (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) (Normal v)
+      Unmatched |
+  ¬extension_tag (constructor_tag c) ⇒ length prefix = annotation_width a ⇒
+    mutable_shape I b = Just (ConstructorShape c) ⇒ matches_all ps [Normal (Reference b)] o ⇒
+    matches (node (Pattern (ConstructorPattern c a)) (prefix ++ ps)) (Normal (Reference b)) o |
+  ¬extension_tag (constructor_tag c) ⇒ length prefix = annotation_width a ⇒
+    length ps = constructor_arity c ⇒ mutable_shape I b = Just (ConstructorShape c') ⇒ c' ≠ c ⇒
+    matches (node (Pattern (ConstructorPattern c a)) (prefix ++ ps)) (Normal (Reference b))
+      Unmatched |
+  extension_tag (constructor_tag c) ⇒ length prefix = annotation_width a ⇒
+    extension_identity I path = Just e ⇒ mutable_shape I b = Just (ExtensionShape e) ⇒
+    matches_all ps [Normal (Reference b)] o ⇒
+    matches (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) (Normal (Reference b))
+      o |
+  extension_tag (constructor_tag c) ⇒ length prefix = annotation_width a ⇒
+    length ps = constructor_arity c ⇒ extension_identity I path = Just e ⇒
+    mutable_shape I b = Just (ExtensionShape e') ⇒ e' ≠ e ⇒
+    matches (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) (Normal (Reference b))
+      Unmatched |
+  exposes I v (Structured (VariantShape l) vs) ⇒ matches_all ps (subjects vs) o ⇒
+    matches (node (Pattern (VariantPattern l carries)) ps) (Normal v) o |
+  exposes I v (Structured (VariantShape l') vs) ⇒ l' ≠ l ⇒
+    matches (node (Pattern (VariantPattern l carries)) ps) (Normal v) Unmatched |
+  exposes I v (Structured (RecordShape representation fields) vs) ⇒
+    Relation.related (λlabel w. nth vs (label_position label) = Just w) labels ws ⇒
+    matches_all ps (subjects ws) o ⇒
+    matches (node (Pattern (RecordPattern labels openness)) ps) (Normal v) o |
+  matches_all ps (cells I b (field_positions labels)) o ⇒
+    matches (node (Pattern (RecordPattern labels openness)) ps) (Normal (Reference b)) o |
+  block_size I b = Just (length ps) ⇒ matches_all ps (cells I b [0 ..< length ps]) o ⇒
+    matches (node (Pattern (ArrayPattern kind)) ps) (Normal (Reference b)) o |
+  block_size I b = Just n ⇒ n ≠ length ps ⇒
+    matches (node (Pattern (ArrayPattern kind)) ps) (Normal (Reference b)) Unmatched |
+  lazy_forced I b = Just w ⇒ matches p (Normal w) o ⇒
+    matches (node (Pattern LazyPattern) [p]) (Normal (Reference b)) o |
+  lazy_forced I b = Nothing ⇒
+    matches (node (Pattern LazyPattern) [p]) (Normal (Reference b)) (Needs (Force b)) |
+  matches p S (Matched binding) ⇒
+    matches (node (Pattern OrPattern) [p; q]) S (Matched binding) |
+  matches p S Unmatched ⇒ matches q S o ⇒ matches (node (Pattern OrPattern) [p; q]) S o |
+  matches p S (Needs r) ⇒ matches (node (Pattern OrPattern) [p; q]) S (Needs r) |
+  matches q S (Needs r) ⇒ matches (node (Pattern OrPattern) [p; q]) S (Needs r) |
+  matches p (Normal e) o ⇒ matches (node (Pattern ExceptionPattern) [p]) (Exception e) o |
+  matches (node (Pattern ExceptionPattern) [p]) (Normal v) Unmatched |
+  ¬admits_exceptions s ⇒ matches (node (Pattern s) ts) (Exception e) Unmatched |
+  ¬forwards_subject s ⇒ matches (node (Pattern s) ts) (Performed v k) Unmatched |
+  matches p S o ⇒ matches (node (Pattern ConstrainedPattern) [p; annotation]) S o |
+  matches t S o ⇒ matches (node (Attributed attributes) [t]) S o |
+  matches (node (Pattern (UnpackPattern (Just n))) [Named.var m]) (Normal v) (Matched [(m, v)]) |
+  matches (node (Pattern (UnpackPattern Nothing)) []) (Normal v) (Matched []) |
+  matches_all [] [] (Matched []) |
+  matches p S (Matched binding) ⇒ matches_all ps Ss (Matched more) ⇒
+    matches_all (p # ps) (S # Ss) (Matched (binding ++ more)) |
+  matches p S o ⇒ ¬matched o ⇒ length ps = length Ss ⇒ matches_all (p # ps) (S # Ss) o |
+  matches_all ps Ss o ⇒ ¬matched o ⇒ matches_all (p # ps) (S # Ss) o
+
+/// Patterns that match their subjects together are as many as the
+/// subjects.
+lemma matches_all_length:
+    fixes I : inspection α
+  assumes all: matches_all I ps Ss o
+      and success: matched o
+    shows length ps = length Ss
+proof -
+  have ∀(ps : list (term α)) (Ss : list (subject α)) (o : match_outcome α).
+      matches_all I ps Ss o ⇒ matched o ⇒ length ps = length Ss
+    using matches.mutual_induct[of I (λ(p : term α) (S : subject α) (o : match_outcome α). ⊤)
+      (λ(ps : list (term α)) (Ss : list (subject α)) (o : match_outcome α).
+        matched o ⇒ length ps = length Ss)]
+    by auto
+  then show ?thesis
+    using all success
+    by blast
+qed
+
+section Selecting a case
+
+/// The case selected among the cases of a `match`, `try` or `function`.
+data selection α
+  /// The case at the position, counted from zero, with the atoms it
+  /// binds, their values, its guard if it has one, and its body. An effect
+  /// case binds its continuation's atom first, then its pattern's.
+  = Selected ℕ (list α) (environment α) (maybe (term α)) (term α)
+  /// No case matches.
+  | Exhausted
+  /// The match needs a cell loaded or a lazy value forced first.
+  | Wanted request
+
+/// The subject is a performed effect.
+fun performed : subject α → prop where
+  performed (Performed v c) = ⊤ |
+  performed S = ⊥
+
+/// `selects I cases S c`: matching the subject `S` against the cases in
+/// order may select `c`. The first case whose pattern matches is selected,
+/// after every earlier one has failed; when all fail, none is. A match may
+/// ask for what any of the cases needs, as OCaml may force lazy values in
+/// cases it does not select. After the guard of the selected case at
+/// position `i` evaluates to `false`, selection continues among the cases
+/// after position `i`.
+///
+/// Value and exception cases fail on a performed effect, and effect cases
+/// are passed over by a returned value or a raised exception. An effect
+/// case `effect p, k` selects a performed effect when `p` matches the effect,
+/// binding `k` to the continuation.
+inductive selects (I : inspection α) : cases α → subject α → selection α → prop where
+  matches I p S (Matched binding) ⇒ selects (clause xs p g e # cs) S (Selected 0 xs binding g e) |
+  matches I p S Unmatched ⇒ selects cs S (Selected i ys binding h f) ⇒
+    selects (clause xs p g e # cs) S (Selected (Suc i) ys binding h f) |
+  selects [] S Exhausted |
+  matches I p S Unmatched ⇒ selects cs S Exhausted ⇒ selects (clause xs p g e # cs) S Exhausted |
+  matches I p S (Needs r) ⇒ selects (clause xs p g e # cs) S (Wanted r) |
+  selects cs S (Wanted r) ⇒ selects (c # cs) S (Wanted r) |
+  matches I p (Normal v) (Matched binding) ⇒
+    selects (effect_clause k xs p g e # cs) (Performed v c)
+      (Selected 0 (k # xs) ((k, c) # binding) g e) |
+  matches I p (Normal v) Unmatched ⇒ selects cs (Performed v c) (Selected i ys binding h f) ⇒
+    selects (effect_clause k xs p g e # cs) (Performed v c) (Selected (Suc i) ys binding h f) |
+  matches I p (Normal v) Unmatched ⇒ selects cs (Performed v c) Exhausted ⇒
+    selects (effect_clause k xs p g e # cs) (Performed v c) Exhausted |
+  matches I p (Normal v) (Needs r) ⇒
+    selects (effect_clause k xs p g e # cs) (Performed v c) (Wanted r) |
+  ¬performed S ⇒ selects cs S (Selected i ys binding h f) ⇒
+    selects (effect_clause k xs p g e # cs) S (Selected (Suc i) ys binding h f) |
+  ¬performed S ⇒ selects cs S Exhausted ⇒ selects (effect_clause k xs p g e # cs) S Exhausted
+
+/// The empty list matches its ordinary constructor pattern without inspecting storage.
+lemma nil_pattern_matches:
+  shows matches I (pattern_term nil_pattern) (Normal (list_value [])) (Matched [])
+proof -
+  have ordinary: ¬extension_tag (constructor_tag nil_constructor)
+    by compute
+  have width: length [] = annotation_width Nothing
+    by simp
+  have exposed: exposes I (list_value []) (Structured (ConstructorShape nil_constructor) [])
+    by (simp add: exposes.def)
+  have components: matches_all I [] (subjects []) (Matched [])
+    by (simp add: subjects.def; rule matches_all.intros(1))
+  show ?thesis
+    using matches.intros(9)[OF ordinary width exposed components]
+    by (simp only: nil_pattern.def constructor_pattern.def pattern_term.simps; simp)
+qed
+
+/// An empty first component selects the unguarded `([], _)` case, independently of the second component.
+lemma empty_left_selects:
+  fixes right : value name
+  shows selects I (match_case (tuple_pattern [nil_pattern; wildcard_pattern]) e # rest)
+    (Normal (Structured TupleShape [list_value []; right])) (Selected 0 [] [] Nothing e)
+proof -
+  let ?p = tuple_pattern [nil_pattern; wildcard_pattern]
+  have wildcard: matches I (pattern_term wildcard_pattern) (Normal right) (Matched [])
+    using matches.intros(2)[where I = I and v = right] by (simp add: wildcard.def wildcard_pattern.def)
+  have done: matches_all I [] [] (Matched [])
+    by (rule matches_all.intros(1))
+  have tail: matches_all I [pattern_term wildcard_pattern] [Normal right] (Matched [])
+    using matches_all.intros(2)[OF wildcard done] by simp
+  have both: matches_all I [pattern_term nil_pattern; pattern_term wildcard_pattern]
+      (subjects [list_value []; right]) (Matched [])
+    using matches_all.intros(2)[OF nil_pattern_matches tail]
+    by (simp add: subjects.def)
+  have exposed: exposes I (Structured TupleShape [list_value []; right]) (Structured TupleShape [list_value []; right])
+    by (simp add: exposes.def)
+  have tuple: matches I (pattern_term ?p) (Normal (Structured TupleShape [list_value []; right])) (Matched [])
+    using matches.intros(8)[OF exposed both] by (simp add: tuple_pattern.def)
+  have atoms: pattern_atoms ?p = []
+    by compute
+  show ?thesis
+    using selects.intros(1)[OF tuple, where xs = [] and cs = rest and e = e and g = Nothing]
+    by (simp only: match_case.def atoms)
+qed
+
+/// Matching and selection written as judgements under an inspection `I`:
+/// `I ⊢ p ≈ S ⇝ o` is [`matches`] `I p S o`, matching the pattern `p`
+/// against the subject `S` may have the outcome `o`; `I ⊢ ps ≈⋆ Ss ⇝ o` is
+/// [`matches_all`] `I ps Ss o`, for patterns and subjects in pairs; and
+/// `I ⊢ S ▸ cs ⇝ c` is [`selects`] `I cs S c`, the cases `cs` may select
+/// `c` for the subject `S`.
+bundle MatchingNotation where
+  notation pattern_matching : I:7 "⊢" p:0 "≈" S:0 "⇝" o:7 at 6 = matches I p S o
+  notation patterns_matching : I:7 "⊢" ps:0 "≈⋆" Ss:0 "⇝" o:7 at 6 = matches_all I ps Ss o
+  notation case_selection : I:7 "⊢" S:0 "▸" cs:0 "⇝" c:7 at 6 = selects I cs S c
+end
+
+section Match failure
+
+/// The path of the predefined exception `Match_failure`.
+def match_failure_path : term α where
+  match_failure_path = node (Path (Predefined ExtensionNamespace "Match_failure")) []
+
+/// The exception `Match_failure (file, line, column)` for a construct at
+/// the location, given the identity of `Match_failure`.
+def match_failure : block → source_location → value α where
+  match_failure identity location =
+    Structured (ExtensionShape identity)
+      [Structured TupleShape
+        [Text (source_file location); Integer (source_line location);
+          Integer (of_nat (source_column location))]]
+
+/// What a match at the location raises when no case matches its subject: a
+/// returned value raises `Match_failure` with the location, a raised
+/// exception is raised again, and a performed effect is performed again
+/// with the same continuation.
+fun unhandled : inspection α → source_location → subject α → subject α → prop where
+  unhandled I location (Normal v) S =
+    ∃identity. extension_identity I match_failure_path = Just identity ∧
+      S = Exception (match_failure identity location) |
+  unhandled I location (Exception e) S = S = Exception e |
+  unhandled I location (Performed v c) S = S = Performed v c |
+  unhandled I location (Unread l) S = ⊥
+
+section Determinacy
+
+/// Two outcomes of matching one pattern against one subject are compatible
+/// when they do not contradict each other: two bindings are equal, and a
+/// pattern does not both match and fail. An outcome that needs a cell read
+/// or a lazy value forced is compatible with every outcome, since a match
+/// may ask for what one component needs while another component already
+/// decides it.
+fun compatible : match_outcome α → match_outcome α → prop where
+  compatible (Matched binding) (Matched binding') = binding = binding' |
+  compatible (Matched binding) Unmatched = ⊥ |
+  compatible Unmatched (Matched binding) = ⊥ |
+  compatible outcome outcome' = ⊤
+
+/// A need is compatible with every outcome.
+lemma compatible_needs [simp]:
+  shows compatible o (Needs r)
+  by (cases o) auto
+
+/// Extending two compatible outcomes by the same bindings keeps them
+/// compatible.
+lemma compatible_extend_binding:
+  assumes compatible o o'
+    shows compatible (extend_binding o binding) (extend_binding o' binding)
+  using assms
+  by (cases o; cases o') auto
+
+/// Two outcomes that are not successful matches are compatible.
+lemma compatible_unmatched:
+  assumes ¬matched o
+      and ¬matched o'
+    shows compatible o o'
+  using assms
+  by (cases o; cases o') auto
+
+context includes MatchingNotation where
+
+  /// No pattern matches a performed effect, which only effect cases select:
+  /// matching any pattern against it fails.
+  lemma matches_performed:
+    assumes I ⊢ p ≈ Performed v c ⇝ o
+      shows o = Unmatched
+  proof -
+    have (∀p S o. I ⊢ p ≈ S ⇝ o ⇒ ∀v c. S = Performed v c ⇒ o = Unmatched) ∧
+        ∀ps Ss o. I ⊢ ps ≈⋆ Ss ⇝ o ⇒ ⊤
+      by (induct rule: matches.mutual_induct taking (I)
+          (λp S o. ∀v c. S = Performed v c ⇒ o = Unmatched) (λps Ss o. ⊤)) auto
+    then show ?thesis
+      using assms
+      by blast
+  qed
+
+  /// Matching has no contradictory outcomes when each recursive block unfolds
+  /// to at most one value: any two outcomes of matching a pattern against a
+  /// subject, or patterns against subjects in pairs, are compatible. The
+  /// proof inverts the second derivation at each rule of the first; the shape
+  /// a value exposes is unique, a constructor's annotation fixes where its
+  /// arguments start, and an extension constructor's path names one block.
+  lemma matching_compatible:
+      fixes I : inspection α
+    assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+      shows (∀p S o. I ⊢ p ≈ S ⇝ o ⇒ ∀o'. I ⊢ p ≈ S ⇝ o' ⇒ compatible o o') ∧
+        ∀ps Ss o. I ⊢ ps ≈⋆ Ss ⇝ o ⇒ ∀o'. I ⊢ ps ≈⋆ Ss ⇝ o' ⇒ compatible o o'
+  proof (induct rule: matches.mutual_induct taking (I)
+      (λp S o. ∀o'. I ⊢ p ≈ S ⇝ o' ⇒ compatible o o')
+      (λps Ss o. ∀o'. I ⊢ ps ≈⋆ Ss ⇝ o' ⇒ compatible o o'))
+    case (case1 p l)
+    show ?case
+      by simp
+  next
+    case (case2 v)
+    show ?case
+      using case2
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern Wildcard) []) (Normal v)])
+  next
+    case (case3 l)
+    show ?case
+      using case3
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern Wildcard) []) (Unread l)])
+  next
+    case (case4 n x v)
+    show ?case
+      using case4
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (VariablePattern n)) [Named.var x]) (Normal v)])
+  next
+    case (case5 p v o n x)
+    show ?case
+      using case5
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (AliasPattern n)) [p; Named.var x]) (Normal v)]; blast intro: compatible_extend_binding)
+  next
+    case (case6 c v)
+    show ?case
+      using case6
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (ConstantPattern c)) []) (Normal v)])
+  next
+    case (case7 c v)
+    show ?case
+      using case7
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (ConstantPattern c)) []) (Normal v)])
+  next
+    case (case8 v vs ps o labels)
+    have reference: v ≠ Reference b for b
+      using case8
+      by auto
+    have shape: exposes I v (Structured s ws) ⇔ s = TupleShape ∧ ws = vs for s ws
+      using functional case8 exposes_unique
+      by blast
+    show ?case
+      using case8
+      by (simp add: wildcard.def reference shape matches.cases[of I (node (Pattern (TuplePattern labels)) ps) (Normal v)])
+  next
+    case (case9 c prefix a v vs ps o)
+    have append: prefix' = prefix ∧ ps' = ps
+        if prefix ++ ps = prefix' ++ ps' and length prefix' = annotation_width a for prefix' ps'
+      using that case9 append_fixed_length_injective[of prefix prefix' ps ps']
+      by auto
+    have reference: v ≠ Reference b for b
+      using case9
+      by auto
+    have shape: exposes I v (Structured s ws) ⇔ s = ConstructorShape c ∧ ws = vs for s ws
+      using functional case9 exposes_unique
+      by blast
+    show ?case
+      using case9
+      by (simp add: wildcard.def reference shape matches.cases[of I (node (Pattern (ConstructorPattern c a)) (prefix ++ ps)) (Normal v)]; blast dest: append)
+  next
+    case (case10 c prefix a ps v c' vs)
+    have reference: v ≠ Reference b for b
+      using case10
+      by auto
+    have shape: exposes I v (Structured s ws) ⇔ s = ConstructorShape c' ∧ ws = vs for s ws
+      using functional case10 exposes_unique
+      by blast
+    show ?case
+      using case10
+      by (simp add: wildcard.def reference shape matches.cases[of I (node (Pattern (ConstructorPattern c a)) (prefix ++ ps)) (Normal v)]; auto)
+  next
+    case (case11 c prefix a path e v vs ps o)
+    have append: prefix' = prefix ∧ path' = path ∧ ps' = ps
+        if prefix ++ path # ps = prefix' ++ path' # ps' and length prefix' = annotation_width a
+        for prefix' path' ps'
+      using that case11 append_fixed_length_injective[of prefix prefix' (path # ps) (path' # ps')]
+      by simp
+    have known: e' = e if extension_identity I path = Just e' for e'
+      using that case11
+      by simp
+    have reference: v ≠ Reference b for b
+      using case11
+      by auto
+    have shape: exposes I v (Structured s ws) ⇔ s = ExtensionShape e ∧ ws = vs for s ws
+      using functional case11 exposes_unique
+      by blast
+    show ?case
+      using case11
+      by (simp add: wildcard.def reference shape matches.cases[of I (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) (Normal v)]; blast dest: append known)
+  next
+    case (case12 c prefix a ps path e v e' vs)
+    have append: prefix' = prefix ∧ path' = path ∧ ps' = ps
+        if prefix ++ path # ps = prefix' ++ path' # ps' and length prefix' = annotation_width a
+        for prefix' path' ps'
+      using that case12 append_fixed_length_injective[of prefix prefix' (path # ps) (path' # ps')]
+      by simp
+    have known: e'' = e if extension_identity I path = Just e'' for e''
+      using that case12
+      by simp
+    have reference: v ≠ Reference b for b
+      using case12
+      by auto
+    have shape: exposes I v (Structured s ws) ⇔ s = ExtensionShape e' ∧ ws = vs for s ws
+      using functional case12 exposes_unique
+      by blast
+    show ?case
+      using case12
+      by (simp add: wildcard.def reference shape matches.cases[of I (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) (Normal v)]; auto dest: append known)
+  next
+    case (case13 c prefix a b ps o)
+    have append: prefix' = prefix ∧ ps' = ps
+        if prefix ++ ps = prefix' ++ ps' and length prefix' = annotation_width a for prefix' ps'
+      using that case13 append_fixed_length_injective[of prefix prefix' ps ps']
+      by auto
+    show ?case
+      using case13
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (ConstructorPattern c a)) (prefix ++ ps)) (Normal (Reference b))]; blast dest: append)
+  next
+    case (case14 c prefix a ps b c')
+    show ?case
+      using case14
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (ConstructorPattern c a)) (prefix ++ ps)) (Normal (Reference b))]; auto)
+  next
+    case (case15 c prefix a path e b ps o)
+    have append: prefix' = prefix ∧ path' = path ∧ ps' = ps
+        if prefix ++ path # ps = prefix' ++ path' # ps' and length prefix' = annotation_width a
+        for prefix' path' ps'
+      using that case15 append_fixed_length_injective[of prefix prefix' (path # ps) (path' # ps')]
+      by simp
+    have known: e' = e if extension_identity I path = Just e' for e'
+      using that case15
+      by simp
+    show ?case
+      using case15
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) (Normal (Reference b))]; blast dest: append known)
+  next
+    case (case16 c prefix a ps path e b e')
+    have append: prefix' = prefix ∧ path' = path ∧ ps' = ps
+        if prefix ++ path # ps = prefix' ++ path' # ps' and length prefix' = annotation_width a
+        for prefix' path' ps'
+      using that case16 append_fixed_length_injective[of prefix prefix' (path # ps) (path' # ps')]
+      by simp
+    have known: e'' = e if extension_identity I path = Just e'' for e''
+      using that case16
+      by simp
+    show ?case
+      using case16
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) (Normal (Reference b))]; auto dest: append known)
+  next
+    case (case17 v l vs ps o carries)
+    have reference: v ≠ Reference b for b
+      using case17
+      by auto
+    have shape: exposes I v (Structured s ws) ⇔ s = VariantShape l ∧ ws = vs for s ws
+      using functional case17 exposes_unique
+      by blast
+    show ?case
+      using case17
+      by (simp add: wildcard.def reference shape matches.cases[of I (node (Pattern (VariantPattern l carries)) ps) (Normal v)])
+  next
+    case (case18 v l' vs l carries ps)
+    have reference: v ≠ Reference b for b
+      using case18
+      by auto
+    have shape: exposes I v (Structured s ws) ⇔ s = VariantShape l' ∧ ws = vs for s ws
+      using functional case18 exposes_unique
+      by blast
+    show ?case
+      using case18
+      by (simp add: wildcard.def reference shape matches.cases[of I (node (Pattern (VariantPattern l carries)) ps) (Normal v)]; auto)
+  next
+    case (case19 v representation fields vs labels ws ps o openness)
+    have reference: v ≠ Reference b for b
+      using case19
+      by auto
+    have shape: exposes I v (Structured s ws') ⇔ s = RecordShape representation fields ∧ ws' = vs for s ws'
+      using functional case19 exposes_unique
+      by blast
+    have labelled: ws' = ws
+        if Relation.related (λlabel w. nth vs (label_position label) = Just w) labels ws' for ws'
+      using that case19 Relation.related_unique
+      by auto
+    show ?case
+      using case19
+      by (simp add: wildcard.def reference shape matches.cases[of I (node (Pattern (RecordPattern labels openness)) ps) (Normal v)]; blast dest: labelled)
+  next
+    case (case20 ps b labels o openness)
+    show ?case
+      using case20
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (RecordPattern labels openness)) ps) (Normal (Reference b))])
+  next
+    case (case21 b ps o kind)
+    show ?case
+      using case21
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (ArrayPattern kind)) ps) (Normal (Reference b))])
+  next
+    case (case22 b n ps kind)
+    show ?case
+      using case22
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (ArrayPattern kind)) ps) (Normal (Reference b))]; auto)
+  next
+    case (case23 b w p o)
+    show ?case
+      using case23
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern LazyPattern) [p]) (Normal (Reference b))])
+  next
+    case (case24 b p)
+    show ?case
+      by simp
+  next
+    case (case25 p S binding q)
+    show ?case
+      using case25
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern OrPattern) [p; q]) S]; auto)
+  next
+    case (case26 p S q o)
+    show ?case
+      using case26
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern OrPattern) [p; q]) S]; auto dest: matches_performed)
+  next
+    case (case27 p S r q)
+    show ?case
+      by simp
+  next
+    case (case28 q S r p)
+    show ?case
+      by simp
+  next
+    case (case29 p e o)
+    show ?case
+      using case29
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern ExceptionPattern) [p]) (Exception e)])
+  next
+    case (case30 p v)
+    show ?case
+      using case30
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern ExceptionPattern) [p]) (Normal v)]; auto)
+  next
+    case (case31 s ts e)
+    show ?case
+      using case31
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern s) ts) (Exception e)]; auto)
+  next
+    case (case32 s ts v k)
+    show ?case
+      using case32
+      by (auto dest: matches_performed)
+  next
+    case (case33 p S o annotation)
+    show ?case
+      using case33
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern ConstrainedPattern) [p; annotation]) S]; auto dest: matches_performed)
+  next
+    case (case34 t S o attributes)
+    show ?case
+      using case34
+      by (simp add: wildcard.def matches.cases[of I (node (Attributed attributes) [t]) S])
+  next
+    case (case35 n m v)
+    show ?case
+      using case35
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (UnpackPattern (Just n))) [Named.var m]) (Normal v)]; auto)
+  next
+    case (case36 v)
+    show ?case
+      using case36
+      by (simp add: wildcard.def matches.cases[of I (node (Pattern (UnpackPattern Nothing)) []) (Normal v)]; auto)
+  next
+    case case37
+    show ?case
+      using case37
+      by (simp add: matches_all.cases[of I ([]) ([])])
+  next
+    case (case38 p S binding ps Ss more)
+    show ?case
+      using case38
+      by (simp add: matches_all.cases[of I (p # ps) (S # Ss)]; auto)
+  next
+    case (case39 p S o ps Ss)
+    show ?case
+      using case39
+      by (simp add: matches_all.cases[of I (p # ps) (S # Ss)]; auto intro: compatible_unmatched)
+  next
+    case (case40 ps Ss o p S)
+    show ?case
+      using case40
+      by (simp add: matches_all.cases[of I (p # ps) (S # Ss)]; auto intro: compatible_unmatched)
+  qed
+
+  /// Two outcomes of matching one pattern against one subject are compatible,
+  /// under an inspection that unfolds each recursive block to at most one
+  /// value.
+  lemma matches_compatible:
+      fixes I : inspection α
+    assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+        and first: I ⊢ p ≈ S ⇝ o
+        and second: I ⊢ p ≈ S ⇝ o'
+      shows compatible o o'
+    using matching_compatible[OF functional] first second
+    by blast
+
+  /// A pattern that matches a subject binds its atoms to one environment.
+  lemma matches_binding_unique:
+      fixes I : inspection α
+    assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+        and first: I ⊢ p ≈ S ⇝ Matched binding
+        and second: I ⊢ p ≈ S ⇝ Matched binding'
+      shows binding = binding'
+    using matches_compatible[OF functional first second]
+    by simp
+
+  /// A pattern that matches a subject does not also fail to match it.
+  lemma matches_excludes_failure:
+      fixes I : inspection α
+    assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+        and success: I ⊢ p ≈ S ⇝ Matched binding
+      shows ¬I ⊢ p ≈ S ⇝ Unmatched
+    using matches_compatible[OF functional success]
+    by auto
+
+end
+
+section Renaming
+
+/// `extension_path path p`: `path` is the path of an extension constructor
+/// that the pattern `p` names, as a subterm of `p`.
+inductive extension_path : term α → term α → prop where
+  extension_tag (constructor_tag c) ⇒ length prefix = annotation_width a ⇒
+    extension_path path (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps)) |
+  t ∈ ts ⇒ extension_path path t ⇒ extension_path path (node s ts)
+
+/// An outcome of matching with its bound atoms renamed.
+fun rename_outcome : perm α → match_outcome α → match_outcome α where
+  rename_outcome renaming (Matched binding) = Matched [(apply renaming x, v) | (x, v) ← binding] |
+  rename_outcome renaming Unmatched = Unmatched |
+  rename_outcome renaming (Needs r) = Needs r
+
+/// Renaming commutes with extending a binding.
+lemma rename_extend_binding [simp]:
+  shows rename_outcome renaming (extend_binding o binding) =
+    extend_binding (rename_outcome renaming o) [(apply renaming x, v) | (x, v) ← binding]
+  by (cases o) auto
+
+/// Renaming keeps whether an outcome matched.
+lemma matched_rename [simp]:
+  shows matched (rename_outcome renaming o) ⇔ matched o
+  by (cases o) auto
+
+/// The wildcard has no atoms, so every renaming fixes it.
+lemma permute_wildcard_fixed [simp]:
+  fixes renaming : perm α
+  shows Named.permute renaming (wildcard : term α) = wildcard
+  by (simp add: wildcard.def)
+
+/// A renamed pattern is the wildcard exactly when the pattern is.
+lemma permute_wildcard [simp]:
+  fixes renaming : perm α
+  shows Named.permute renaming p = wildcard ⇔ p = wildcard
+proof -
+  have Named.permute renaming p = wildcard ⇒ p = wildcard
+  proof
+    assume Named.permute renaming p = wildcard
+    then have Named.permute renaming⁻¹ (Named.permute renaming p) = wildcard
+      by simp
+    then show p = wildcard
+      by simp
+  qed
+  then show ?thesis
+    by auto
+qed
+
+/// The renaming fixes every extension path of the pattern.
+def paths_fixed : perm α → term α → prop where
+  paths_fixed renaming p = ∀path. extension_path path p ⇒ Named.permute renaming path = path
+
+/// A renaming that fixes the extension paths of a node fixes those of its
+/// subterms.
+lemma paths_fixed_component:
+  assumes paths_fixed renaming (node s ts)
+      and t ∈ ts
+    shows paths_fixed renaming t
+  using assms
+  by (auto simp: paths_fixed.def intro: extension_path.intros(2))
+
+/// A renaming that fixes the extension paths of an extension constructor's
+/// pattern fixes its path.
+lemma paths_fixed_extension:
+  assumes paths_fixed renaming (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps))
+      and extension_tag (constructor_tag c)
+      and length prefix = annotation_width a
+    shows Named.permute renaming path = path
+  using assms
+  by (auto simp: paths_fixed.def intro: extension_path.intros(1))
+
+context includes Named.ActionNotation MatchingNotation where
+
+  /// Renaming the atoms of an inspection precomposes its extension path queries
+  /// with the inverse permutation. Its observations of heap blocks stay fixed.
+  def rename_inspection : perm α → inspection α → inspection α where
+    rename_inspection renaming I =
+      with_extension_identity (extension_identity I ∘ Named.permute renaming⁻¹) I
+
+  /// The new resolver returns the same extension slot for each renamed path in this pattern.
+  def paths_agree : (term α → maybe block) → inspection α → perm α → term α → prop where
+    paths_agree resolve I renaming p =
+      ∀path. extension_path path p ⇒ resolve (renaming • path) = extension_identity I path
+
+  /// Agreement on a pattern entails agreement on a component.
+  lemma paths_agree_component:
+    assumes paths_agree resolve I renaming (node s ts)
+        and t ∈ ts
+      shows paths_agree resolve I renaming t
+    using assms
+    by (auto simp: paths_agree.def intro: extension_path.intros(2))
+
+  /// Agreement on an extension pattern covers the path immediately after its annotations.
+  lemma paths_agree_extension:
+    assumes paths_agree resolve I renaming (node (Pattern (ConstructorPattern c a)) (prefix ++ path # ps))
+        and extension_tag (constructor_tag c)
+        and length prefix = annotation_width a
+      shows resolve (renaming • path) = extension_identity I path
+    using assms
+    by (auto simp: paths_agree.def intro: extension_path.intros(1))
+
+  /// Changing extension resolution preserves every structured value exposed to a match.
+  lemma exposes_with_extension_identity [simp]:
+    shows exposes (with_extension_identity resolve I) v w ⇔ exposes I v w
+  by (simp add: exposes.def)
+
+  /// Changing extension resolution preserves the cells observed by a pattern.
+  lemma cells_with_extension_identity [simp]:
+    shows cells (with_extension_identity resolve I) b positions = cells I b positions
+  by (simp add: cells.def)
+
+  /// A new resolver may interpret a renamed pattern when it agrees on the
+  /// extension paths that occur in that pattern. All other memory reads are preserved.
+  lemma matching_transport:
+    fixes I : inspection α
+      and renaming : perm α
+      and resolve : term α → maybe block
+    shows (∀p S o. I ⊢ p ≈ S ⇝ o ⇒ paths_agree resolve I renaming p ⇒
+        with_extension_identity resolve I ⊢ renaming • p ≈ S ⇝ rename_outcome renaming o) ∧
+      ∀ps Ss o. I ⊢ ps ≈⋆ Ss ⇝ o ⇒ (∀t. t ∈ ps ⇒ paths_agree resolve I renaming t) ⇒
+        with_extension_identity resolve I ⊢ [renaming • p | p ← ps] ≈⋆ Ss ⇝ rename_outcome renaming o
+  proof (induct rule: matches.mutual_induct taking (I)
+      (λp S o. paths_agree resolve I renaming p ⇒ with_extension_identity resolve I ⊢ renaming • p ≈ S ⇝ rename_outcome renaming o)
+      (λps Ss o. (∀t. t ∈ ps ⇒ paths_agree resolve I renaming t) ⇒
+        with_extension_identity resolve I ⊢ [renaming • p | p ← ps] ≈⋆ Ss ⇝ rename_outcome renaming o))
+    case (case1 p l)
+    show ?case
+      using case1
+      by (auto dest: paths_agree_component intro: matches.intros(1))
+  next
+    case (case2 v)
+    show ?case
+      using case2
+      by (auto dest: paths_agree_component intro: matches.intros(2))
+  next
+    case (case3 l)
+    show ?case
+      using case3
+      by (auto dest: paths_agree_component intro: matches.intros(3))
+  next
+    case (case4 n x v)
+    show ?case
+      using case4
+      by (auto dest: paths_agree_component intro: matches.intros(4))
+  next
+    case (case5 p v o n x)
+    show ?case
+      using case5
+      by (auto dest: paths_agree_component intro: matches.intros(5))
+  next
+    case (case6 c v)
+    show ?case
+      using case6
+      by (auto dest: paths_agree_component intro: matches.intros(6))
+  next
+    case (case7 c v)
+    show ?case
+      using case7
+      by (auto dest: paths_agree_component intro: matches.intros(7))
+  next
+    case (case8 v vs ps o labels)
+    show ?case
+      using case8
+      by (auto dest: paths_agree_component intro: matches.intros(8))
+  next
+    case (case9 c prefix a v vs ps o)
+    have components: with_extension_identity resolve I ⊢ [renaming • t | t ← ps] ≈⋆ subjects vs ⇝ rename_outcome renaming o
+      using case9 paths_agree_component[OF case9.prems]
+      by auto
+    show ?case
+      using case9 components matches.intros(9)[of (with_extension_identity resolve I) c ([renaming • t | t ← prefix]) a v vs ([renaming • t | t ← ps]) (rename_outcome renaming o)]
+      by simp
+  next
+    case (case10 c prefix a ps v c' vs)
+    show ?case
+      using case10 matches.intros(10)[of (with_extension_identity resolve I) c ([renaming • t | t ← prefix]) a ([renaming • t | t ← ps]) v c' vs]
+      by simp
+  next
+    case (case11 c prefix a path e v vs ps o)
+    have path: resolve (renaming • path) = extension_identity I path
+      using case11 paths_agree_extension[OF case11.prems]
+      by blast
+    have components: with_extension_identity resolve I ⊢ [renaming • t | t ← ps] ≈⋆ subjects vs ⇝ rename_outcome renaming o
+      using case11 paths_agree_component[OF case11.prems]
+      by auto
+    show ?case
+      using case11 path components matches.intros(11)[of (with_extension_identity resolve I) c ([renaming • t | t ← prefix]) a (renaming • path) e v vs ([renaming • t | t ← ps]) (rename_outcome renaming o)]
+      by simp
+  next
+    case (case12 c prefix a ps path e v e' vs)
+    have path: resolve (renaming • path) = extension_identity I path
+      using case12 paths_agree_extension[OF case12.prems]
+      by blast
+    show ?case
+      using case12 path matches.intros(12)[of (with_extension_identity resolve I) c ([renaming • t | t ← prefix]) a ([renaming • t | t ← ps]) (renaming • path) e v e' vs]
+      by simp
+  next
+    case (case13 c prefix a b ps o)
+    have components: with_extension_identity resolve I ⊢ [renaming • t | t ← ps] ≈⋆ [Normal (Reference b)] ⇝ rename_outcome renaming o
+      using case13 paths_agree_component[OF case13.prems]
+      by auto
+    show ?case
+      using case13 components matches.intros(13)[of (with_extension_identity resolve I) c ([renaming • t | t ← prefix]) a b ([renaming • t | t ← ps]) (rename_outcome renaming o)]
+      by simp
+  next
+    case (case14 c prefix a ps b c')
+    show ?case
+      using case14 matches.intros(14)[of (with_extension_identity resolve I) c ([renaming • t | t ← prefix]) a ([renaming • t | t ← ps]) b c']
+      by simp
+  next
+    case (case15 c prefix a path e b ps o)
+    have path: resolve (renaming • path) = extension_identity I path
+      using case15 paths_agree_extension[OF case15.prems]
+      by blast
+    have components: with_extension_identity resolve I ⊢ [renaming • t | t ← ps] ≈⋆ [Normal (Reference b)] ⇝ rename_outcome renaming o
+      using case15 paths_agree_component[OF case15.prems]
+      by auto
+    show ?case
+      using case15 path components matches.intros(15)[of (with_extension_identity resolve I) c ([renaming • t | t ← prefix]) a (renaming • path) e b ([renaming • t | t ← ps]) (rename_outcome renaming o)]
+      by simp
+  next
+    case (case16 c prefix a ps path e b e')
+    have path: resolve (renaming • path) = extension_identity I path
+      using case16 paths_agree_extension[OF case16.prems]
+      by blast
+    show ?case
+      using case16 path matches.intros(16)[of (with_extension_identity resolve I) c ([renaming • t | t ← prefix]) a ([renaming • t | t ← ps]) (renaming • path) e b e']
+      by simp
+  next
+    case (case17 v l vs ps o carries)
+    show ?case
+      using case17
+      by (auto dest: paths_agree_component intro: matches.intros(17))
+  next
+    case (case18 v l' vs l carries ps)
+    show ?case
+      using case18
+      by (auto dest: paths_agree_component intro: matches.intros(18))
+  next
+    case (case19 v representation fields vs labels ws ps o openness)
+    show ?case
+      using case19
+      by (auto dest: paths_agree_component intro: matches.intros(19))
+  next
+    case (case20 ps b labels o openness)
+    show ?case
+      using case20
+      by (auto dest: paths_agree_component intro: matches.intros(20))
+  next
+    case (case21 b ps o kind)
+    show ?case
+      using case21
+      by (auto dest: paths_agree_component intro: matches.intros(21))
+  next
+    case (case22 b n ps kind)
+    show ?case
+      using case22
+      by (auto dest: paths_agree_component intro: matches.intros(22))
+  next
+    case (case23 b w p o)
+    show ?case
+      using case23
+      by (auto dest: paths_agree_component intro: matches.intros(23))
+  next
+    case (case24 b p)
+    show ?case
+      using case24
+      by (auto dest: paths_agree_component intro: matches.intros(24))
+  next
+    case (case25 p S binding q)
+    show ?case
+      using case25
+      by (auto dest: paths_agree_component intro: matches.intros(25))
+  next
+    case (case26 p S q o)
+    show ?case
+      using case26
+      by (auto dest: paths_agree_component intro: matches.intros(26))
+  next
+    case (case27 p S r q)
+    show ?case
+      using case27
+      by (auto dest: paths_agree_component intro: matches.intros(27))
+  next
+    case (case28 q S r p)
+    show ?case
+      using case28
+      by (auto dest: paths_agree_component intro: matches.intros(28))
+  next
+    case (case29 p e o)
+    show ?case
+      using case29
+      by (auto dest: paths_agree_component intro: matches.intros(29))
+  next
+    case (case30 p v)
+    show ?case
+      using case30
+      by (auto dest: paths_agree_component intro: matches.intros(30))
+  next
+    case (case31 s ts e)
+    show ?case
+      using case31
+      by (auto dest: paths_agree_component intro: matches.intros(31))
+  next
+    case (case32 s ts v k)
+    show ?case
+      using case32
+      by (auto dest: paths_agree_component intro: matches.intros(32))
+  next
+    case (case33 p S o annotation)
+    show ?case
+      using case33
+      by (auto dest: paths_agree_component intro: matches.intros(33))
+  next
+    case (case34 t S o attributes)
+    show ?case
+      using case34
+      by (auto dest: paths_agree_component intro: matches.intros(34))
+  next
+    case (case35 n m v)
+    show ?case
+      using case35
+      by (auto dest: paths_agree_component intro: matches.intros(35))
+  next
+    case (case36 v)
+    show ?case
+      using case36
+      by (auto dest: paths_agree_component intro: matches.intros(36))
+  next
+    case case37
+    show ?case
+      by (auto intro: matches_all.intros(1))
+  next
+    case (case38 p S binding ps Ss more)
+    have head: with_extension_identity resolve I ⊢ renaming • p ≈ S ⇝ rename_outcome renaming (Matched binding)
+      using case38.IH case38.prems by simp
+    have tail: with_extension_identity resolve I ⊢ [renaming • q | q ← ps] ≈⋆ Ss ⇝
+        rename_outcome renaming (Matched more)
+      using case38.IH case38.prems by simp
+    show ?case
+      using head tail
+      by (simp only: Data.List.Basic.map.simps rename_outcome.simps map_append; rule matches_all.intros(2); assumption)
+  next
+    case (case39 p S o ps Ss)
+    show ?case
+      using case39
+      by (auto intro: matches_all.intros(3))
+  next
+    case (case40 ps Ss o p S)
+    show ?case
+      using case40
+      by (auto intro: matches_all.intros(4))
+  qed
+
+  /// Matching is invariant under renaming atoms that fix the extension paths
+  /// of the pattern: a renamed pattern matches the same subjects, binding the
+  /// renamed atoms to the same values. This is the nominal form of the
+  /// invariance; a case binding no atom of its extension paths meets it for
+  /// every renaming of its bound atoms.
+  lemma matching_permute:
+    fixes I : inspection α
+      and renaming : perm α
+    shows (∀p S o. I ⊢ p ≈ S ⇝ o ⇒ paths_fixed renaming p ⇒
+        I ⊢ renaming • p ≈ S ⇝ rename_outcome renaming o) ∧
+      ∀ps Ss o. I ⊢ ps ≈⋆ Ss ⇝ o ⇒ (∀t. t ∈ ps ⇒ paths_fixed renaming t) ⇒
+        I ⊢ [renaming • p | p ← ps] ≈⋆ Ss ⇝ rename_outcome renaming o
+  proof -
+    have agreeing: paths_agree (extension_identity I) I renaming p if paths_fixed renaming p for p
+      using that
+      by (auto simp: paths_agree.def paths_fixed.def)
+
+    have self: with_extension_identity (extension_identity I) I = I
+      by (cases I) simp
+
+    show ?thesis
+      using matching_transport[of I renaming (extension_identity I)] agreeing
+      by (simp only: self; iprover)
+  qed
+
+  /// Simultaneous renaming of the pattern and its path resolver transports matching.
+  lemma matching_rename:
+    fixes I : inspection α
+      and renaming : perm α
+    shows (∀p S o. I ⊢ p ≈ S ⇝ o ⇒ rename_inspection renaming I ⊢ renaming • p ≈ S ⇝ rename_outcome renaming o) ∧
+      ∀ps Ss o. I ⊢ ps ≈⋆ Ss ⇝ o ⇒
+        rename_inspection renaming I ⊢ [renaming • p | p ← ps] ≈⋆ Ss ⇝ rename_outcome renaming o
+  proof -
+    let ?lookup = extension_identity I ∘ Named.permute renaming⁻¹
+    have agreeing: paths_agree ?lookup I renaming p for p
+      by (simp add: paths_agree.def)
+    have moved: with_extension_identity ?lookup I = rename_inspection renaming I
+      by (simp only: rename_inspection.def)
+    show ?thesis
+      using matching_transport[of I renaming ?lookup] agreeing
+      by (simp only: moved; iprover)
+  qed
+
+end
+
+section Agreement of selections
+
+/// The extension paths of the case's pattern mention no atom the case
+/// binds: however the case is written as [`case_pattern`] `c xs p`, every
+/// atom free in an extension path of `p` is free in `c`. Type-checked
+/// OCaml meets this, as a constructor path never refers to a variable of
+/// its own pattern.
+def paths_unbound : term α → prop where
+  paths_unbound c =
+    ∀xs p path. case_pattern c xs p ⇒ extension_path path p ⇒ ∀z ∈ Named.free path. z ∈ Named.free c
+
+/// Two ways of writing a case whose extension paths it does not bind have
+/// patterns related by a renaming that fixes their extension paths.
+lemma case_renaming:
+  assumes unbound: paths_unbound c
+      and first: case_pattern c xs p
+      and second: case_pattern c ys q
+    shows ∃renaming : perm α. paths_fixed renaming p ∧ Named.permute renaming p = q
+proof -
+  obtain renaming : perm α where fixed: ∀z ∈ Named.free c. apply renaming z = z
+      and renamed: Named.permute renaming p = q
+    using case_inversion[OF first second]
+    by blast
+  have paths_fixed renaming p
+    using unbound first fixed
+    by (auto simp: paths_fixed.def paths_unbound.def intro: Named.permute_fixed)
+  then show ?thesis
+    using renamed
+    by blast
+qed
+
+/// Two selections agree when they do not contradict each other: two
+/// selected cases are at the same position, and a match does not both
+/// select a case and exhaust the cases. A selection that needs a cell read
+/// or a lazy value forced agrees with every selection. The atoms, bindings,
+/// guards and bodies of two selected cases agree only up to renaming the
+/// atoms the case binds.
+fun agree : selection α → selection α → prop where
+  agree (Selected i xs binding g e) (Selected j ys binding' h f) = i = j |
+  agree (Selected i xs binding g e) Exhausted = ⊥ |
+  agree Exhausted (Selected j ys binding h f) = ⊥ |
+  agree c c' = ⊤
+
+context includes MatchingNotation where
+
+  /// Two ways of writing a case whose extension paths it does not bind
+  /// match a subject compatibly, up to renaming the atoms the case binds,
+  /// under an inspection that unfolds each recursive block to at most one
+  /// value.
+  lemma case_matching_compatible:
+      fixes I : inspection α
+    assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+        and unbound: paths_unbound c
+        and first: case_pattern c xs p
+        and second: case_pattern c ys q
+        and matching: I ⊢ p ≈ S ⇝ o
+        and matching': I ⊢ q ≈ S ⇝ o'
+      shows ∃renaming : perm α. compatible (rename_outcome renaming o) o'
+  proof -
+    obtain renaming : perm α where fixed: paths_fixed renaming p
+        and renamed: Named.permute renaming p = q
+      using case_renaming[OF unbound first second]
+      by blast
+    have renamed_matching: I ⊢ q ≈ S ⇝ rename_outcome renaming o
+      using matching_permute[of I renaming] matching fixed renamed
+      by blast
+    show ?thesis
+      using matches_compatible[OF functional renamed_matching matching']
+      by blast
+  qed
+
+  /// Two ways of writing a value or exception case whose extension paths it
+  /// does not bind do not disagree on whether their patterns match a
+  /// subject.
+  lemma clause_outcomes:
+      fixes I : inspection α
+    assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+        and same: clause xs p g e = clause ys q h f
+        and unbound: paths_unbound (clause ys q h f)
+        and matching: I ⊢ p ≈ S ⇝ o
+        and matching': I ⊢ q ≈ S ⇝ o'
+      shows (∀binding. o = Matched binding ⇒ o' ≠ Unmatched) ∧
+        (o = Unmatched ⇒ ∀binding. o' ≠ Matched binding)
+  proof -
+    have first: case_pattern (clause ys q h f) xs p
+      by (simp only: same[symmetric] case_pattern_clause)
+    obtain renaming : perm α where compatible (rename_outcome renaming o) o'
+      using case_matching_compatible[OF functional unbound first case_pattern_clause matching matching']
+      by blast
+    then show ?thesis
+      by (cases o; cases o') auto
+  qed
+
+  /// Two ways of writing an effect case whose extension paths it does not
+  /// bind do not disagree on whether their patterns match a subject.
+  lemma effect_clause_outcomes:
+      fixes I : inspection α
+    assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+        and same: effect_clause k xs p g e = effect_clause k' ys q h f
+        and unbound: paths_unbound (effect_clause k' ys q h f)
+        and matching: I ⊢ p ≈ S ⇝ o
+        and matching': I ⊢ q ≈ S ⇝ o'
+      shows (∀binding. o = Matched binding ⇒ o' ≠ Unmatched) ∧
+        (o = Unmatched ⇒ ∀binding. o' ≠ Matched binding)
+  proof -
+    have first: case_pattern (effect_clause k' ys q h f) xs p
+      by (simp only: same[symmetric] case_pattern_effect_clause)
+    obtain renaming : perm α where compatible (rename_outcome renaming o) o'
+      using case_matching_compatible[OF functional unbound first case_pattern_effect_clause matching matching']
+      by blast
+    then show ?thesis
+      by (cases o; cases o') auto
+  qed
+
+  /// Selecting a case has no contradictory outcomes when each recursive
+  /// block unfolds to at most one value and no case binds an atom of its
+  /// extension paths: any two selections among the same cases for the same
+  /// subject agree. The proof inverts the second selection at each rule of
+  /// the first; the two derivations may write a case with different bound
+  /// atoms, which renaming invariance of matching reconciles.
+  lemma selection_agreement:
+      fixes I : inspection α
+    assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+      shows ∀cs S c. I ⊢ S ▸ cs ⇝ c ⇒ ∀c'. I ⊢ S ▸ cs ⇝ c' ⇒ (∀d. d ∈ cs ⇒ paths_unbound d) ⇒
+        agree c c'
+  proof (induct rule: selects.induct[of I] taking
+      (λcs S c. ∀c'. I ⊢ S ▸ cs ⇝ c' ⇒ (∀d. d ∈ cs ⇒ paths_unbound d) ⇒ agree c c'))
+    case (case1 p S binding xs g e cs)
+    show ?case
+      using case1 clause_outcomes[OF functional]
+      by (simp add: selects.cases[of I (clause xs p g e # cs) S]; iprover)
+  next
+    case (case2 p S cs i ys binding h f xs g e)
+    have later: (∀d. d ∈ cs ⇒ paths_unbound d) ⇒
+        (∀j zs binding' h' f'. I ⊢ S ▸ cs ⇝ Selected j zs binding' h' f' ⇒ i = j) ∧
+          ¬I ⊢ S ▸ cs ⇝ Exhausted
+      using case2.IH
+      by force
+    show ?case
+      using case2 later clause_outcomes[OF functional]
+      by (simp add: selects.cases[of I (clause xs p g e # cs) S]; iprover)
+  next
+    case (case3 S)
+    show ?case
+      using case3
+      by (simp add: selects.cases[of I ([]) S])
+  next
+    case (case4 p S cs xs g e)
+    have later: (∀d. d ∈ cs ⇒ paths_unbound d) ⇒
+        ∀j zs binding' h' f'. ¬I ⊢ S ▸ cs ⇝ Selected j zs binding' h' f'
+      using case4.IH
+      by force
+    show ?case
+      using case4 later clause_outcomes[OF functional]
+      by (simp add: selects.cases[of I (clause xs p g e # cs) S]; iprover)
+  next
+    case (case5 p S r xs g e cs)
+    show ?case
+      by simp
+  next
+    case (case6 cs S r c)
+    show ?case
+      by simp
+  next
+    case (case7 p v binding k xs g e cs c)
+    show ?case
+      using case7 effect_clause_outcomes[OF functional]
+      by (simp add: selects.cases[of I (effect_clause k xs p g e # cs) (Performed v c)]; iprover)
+  next
+    case (case8 p v cs c i ys binding h f k xs g e)
+    have later: (∀d. d ∈ cs ⇒ paths_unbound d) ⇒
+        (∀j zs binding' h' f'. I ⊢ Performed v c ▸ cs ⇝ Selected j zs binding' h' f' ⇒ i = j) ∧
+          ¬I ⊢ Performed v c ▸ cs ⇝ Exhausted
+      using case8.IH
+      by force
+    show ?case
+      using case8 later effect_clause_outcomes[OF functional]
+      by (simp add: selects.cases[of I (effect_clause k xs p g e # cs) (Performed v c)]; iprover)
+  next
+    case (case9 p v cs c k xs g e)
+    have later: (∀d. d ∈ cs ⇒ paths_unbound d) ⇒
+        ∀j zs binding' h' f'. ¬I ⊢ Performed v c ▸ cs ⇝ Selected j zs binding' h' f'
+      using case9.IH
+      by force
+    show ?case
+      using case9 later effect_clause_outcomes[OF functional]
+      by (simp add: selects.cases[of I (effect_clause k xs p g e # cs) (Performed v c)]; iprover)
+  next
+    case (case10 p v r k xs g e cs c)
+    show ?case
+      by simp
+  next
+    case (case11 S cs i ys binding h f k xs p g e)
+    have later: (∀d. d ∈ cs ⇒ paths_unbound d) ⇒
+        (∀j zs binding' h' f'. I ⊢ S ▸ cs ⇝ Selected j zs binding' h' f' ⇒ i = j) ∧
+          ¬I ⊢ S ▸ cs ⇝ Exhausted
+      using case11.IH
+      by force
+    have returned: ∀v c. S ≠ Performed v c
+      using case11.hyps
+      by auto
+    show ?case
+      using later returned
+      by (simp add: selects.cases[of I (effect_clause k xs p g e # cs) S]; iprover)
+  next
+    case (case12 S cs k xs p g e)
+    have later: (∀d. d ∈ cs ⇒ paths_unbound d) ⇒
+        ∀j zs binding' h' f'. ¬I ⊢ S ▸ cs ⇝ Selected j zs binding' h' f'
+      using case12.IH
+      by force
+    have returned: ∀v c. S ≠ Performed v c
+      using case12.hyps
+      by auto
+    show ?case
+      using later returned
+      by (simp add: selects.cases[of I (effect_clause k xs p g e # cs) S]; iprover)
+  qed
+
+  /// Two selections among cases that bind no atom of their extension paths
+  /// agree, under an inspection that unfolds each recursive block to at most
+  /// one value.
+  lemma selects_agree:
+      fixes I : inspection α
+        and cs : cases α
+    assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+        and unbound: ∀d. d ∈ cs ⇒ paths_unbound d
+        and first: I ⊢ S ▸ cs ⇝ c
+        and second: I ⊢ S ▸ cs ⇝ c'
+      shows agree c c'
+    using selection_agreement[OF functional] unbound first second
+    by blast
+
+  /// When a non-effect subject selects a clause, that position contains a
+  /// value or exception clause whose pattern yielded exactly the selected
+  /// bindings in the same nominal opening as its guard and body.
+  lemma selected_clause_match:
+      fixes I : inspection α
+    assumes selected: I ⊢ S ▸ cs ⇝ Selected i xs binding g e
+        and ordinary: ¬performed S
+      shows ∃p. nth cs i = Just (clause xs p g e) ∧ I ⊢ p ≈ S ⇝ Matched binding
+  proof -
+    have lookup: ∀cs S c. I ⊢ S ▸ cs ⇝ c ⇒ ∀i xs binding g e.
+        c = Selected i xs binding g e ⇒ ¬performed S ⇒
+        ∃p. nth cs i = Just (clause xs p g e) ∧ I ⊢ p ≈ S ⇝ Matched binding
+      by (induct rule: selects.induct[of I] taking (λcs S c. ∀i xs binding g e.
+        c = Selected i xs binding g e ⇒ ¬performed S ⇒
+          ∃p. nth cs i = Just (clause xs p g e) ∧ I ⊢ p ≈ S ⇝ Matched binding))
+        (auto simp del: clause.simps)
+    show ?thesis
+      using lookup selected ordinary by blast
+  qed
+
+  /// Cases that bind no atom of their extension paths select at most one
+  /// position for a subject.
+  lemma selects_position_unique:
+      fixes I : inspection α
+        and cs : cases α
+    assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+        and unbound: ∀d. d ∈ cs ⇒ paths_unbound d
+        and first: I ⊢ S ▸ cs ⇝ Selected i xs binding g e
+        and second: I ⊢ S ▸ cs ⇝ Selected j ys binding' h f
+      shows i = j
+    using selects_agree[OF functional unbound first second]
+    by simp
+
+  /// Cases that bind no atom of their extension paths do not both select a
+  /// case for a subject and fail to match it.
+  lemma selects_excludes_exhaustion:
+      fixes I : inspection α
+        and cs : cases α
+    assumes functional: ∀b v w. unfolding I b v ⇒ unfolding I b w ⇒ v = w
+        and unbound: ∀d. d ∈ cs ⇒ paths_unbound d
+        and selected: I ⊢ S ▸ cs ⇝ Selected i xs binding g e
+      shows ¬I ⊢ S ▸ cs ⇝ Exhausted
+  proof
+    assume exhausted: I ⊢ S ▸ cs ⇝ Exhausted
+    show ⊥
+      using selects_agree[OF functional unbound selected exhausted]
+      by simp
+  qed
+
+end
+
+section Variable cases
+
+context includes MatchingNotation where
+
+  /// A single variable case `x -> c` selects its body for a value, binding
+  /// the pattern's variable to the value. The selected atoms, variable and
+  /// body are those of some writing of the case, which determines them only
+  /// up to renaming the atoms the case binds. The proof shows that every
+  /// writing of the case is an unguarded variable case, whose pattern
+  /// matches the value.
+  lemma variable_selects:
+    assumes I ⊢ Normal v ▸ [clause xs (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c] ⇝ selection
+      shows ∃ys y e. selection = Selected 0 ys [(y, v)] Nothing e ∧
+        clause ys (node (Pattern (VariablePattern n)) [Named.var y]) Nothing e =
+          clause xs (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c
+  proof -
+    have outcome: ∀ys q h f o.
+        clause xs (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c = clause ys q h f ⇒
+          I ⊢ q ≈ Normal v ⇝ o ⇒
+            h = Nothing ∧ (∃y. q = node (Pattern (VariablePattern n)) [Named.var y] ∧ o = Matched [(y, v)])
+    proof intro
+      fix ys q h f o
+      assume same: clause xs (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c = clause ys q h f
+         and matched: I ⊢ q ≈ Normal v ⇝ o
+      have unguarded: h = Nothing
+      proof (cases h)
+        case (Just g)
+        have scoped: scope xs [node (Pattern (VariablePattern n)) [Named.var x]; c] = scope ys [q; g; f]
+          using same Just
+          by simp
+        obtain renaming where [Named.permute renaming t | t ← [node (Pattern (VariablePattern n)) [Named.var x]; c]] =
+            [q; g; f]
+          using scope_inversion[OF scoped]
+          by blast
+        then show ?thesis
+          by simp
+      qed simp
+      obtain renaming where renamed: Named.permute renaming (node (Pattern (VariablePattern n)) [Named.var x]) = q
+        using clause_inversion[OF same]
+        by blast
+      have variable: q = node (Pattern (VariablePattern n)) [Named.var (apply renaming x)]
+        using renamed
+        by simp
+      have o = Matched [(apply renaming x, v)]
+        using matched variable
+        by (simp add: wildcard.def
+          matches.cases[of I (node (Pattern (VariablePattern n)) [Named.var (apply renaming x)]) (Normal v)])
+      then show h = Nothing ∧ (∃y. q = node (Pattern (VariablePattern n)) [Named.var y] ∧ o = Matched [(y, v)])
+        using unguarded variable
+        by blast
+    qed
+    show ?thesis
+      using assms
+      by (simp only: selects.cases[of I ([clause xs (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c])
+        (Normal v) selection]; auto dest: outcome simp: selects.cases[of I ([]) (Normal v)] simp del: clause.simps)
+  qed
+
+  /// A writing `w -> e` of the single variable case `x -> c` binds exactly
+  /// its pattern's variable `w`, which is not free in the case, and every
+  /// other atom free in its body `e` is free in the case. The proof
+  /// inverts the binder: a renaming fixing the case's free atoms takes `x`
+  /// to `w`, which is free in the case only if it is `x`, and `x` is not.
+  lemma variable_writing:
+    assumes same: clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+          clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c
+      shows ys = [w] ∧ w ∉ Named.free (clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c) ∧
+        ∀z ∈ Named.free e. z ≠ w ⇒
+          z ∈ Named.free (clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c)
+  proof -
+    obtain renaming where fixed: ∀z ∈
+          Named.free (clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c). apply renaming z = z
+        and renamed: Named.permute renaming (node (Pattern (VariablePattern n)) [Named.var x]) =
+          node (Pattern (VariablePattern n)) [Named.var w]
+      using clause_inversion[OF same[symmetric]]
+      by blast
+    have mapped: apply renaming x = w
+      using renamed
+      by simp
+    have unbound: x ∉ Named.free (clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c)
+      by (simp add: scope.def free_node)
+    have fresh: w ∉ Named.free (clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c)
+    proof
+      assume free: w ∈ Named.free (clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c)
+      then have x = w
+        using fixed mapped
+        by auto
+      then show ⊥
+        using free unbound
+        by simp
+    qed
+    have scoped: binders ys (node Scope [node (Pattern (VariablePattern n)) [Named.var w]; e]) =
+        binders [x] (node Scope [node (Pattern (VariablePattern n)) [Named.var x]; c])
+      using same
+      by (simp add: scope.def)
+    have length ys = 1
+      using binders_node_length[OF scoped]
+      by simp
+    then obtain y where single: ys = [y]
+      by (cases ys) auto
+    have bound: Named.bind x (node Scope [node (Pattern (VariablePattern n)) [Named.var x]; c]) =
+        Named.bind y (node Scope [node (Pattern (VariablePattern n)) [Named.var w]; e])
+      using scoped single
+      by simp
+    obtain swap where swapped: apply swap x = y
+        and moved: Named.permute swap (node Scope [node (Pattern (VariablePattern n)) [Named.var x]; c]) =
+          node Scope [node (Pattern (VariablePattern n)) [Named.var w]; e]
+      using Named.bind_inversion[OF bound]
+      by blast
+    have written: ys = [w]
+      using single swapped moved
+      by simp
+    have ∀z ∈ Named.free e. z ≠ w ⇒
+        z ∈ Named.free (clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e)
+      using written
+      by (simp add: scope.def free_node)
+    then have ∀z ∈ Named.free e. z ≠ w ⇒
+        z ∈ Named.free (clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c)
+      by (simp only: same)
+    then show ?thesis
+      using written fresh
+      by blast
+  qed
+end

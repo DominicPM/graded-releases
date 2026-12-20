@@ -1,0 +1,270 @@
+/// The reference blaster of a telescope of blasted terms: the blocks, gates
+/// and fresh wires of every entry of a
+/// [certificate][`Logic.SMT.BitVector.Theory.Blast.Certificate.blast_certificate`],
+/// the clause each bit-blasting leaf justifies, and the value of every entry.
+///
+/// Entries are blasted in order. Each allocates its fresh wires from its
+/// first wire, which must not lie below the wires of earlier entries, so the
+/// fresh wires of distinct entries are disjoint and the wires named by a gate
+/// belong to its entry or to earlier ones. An opaque term and an abstracted
+/// application get fresh blocks without gates; an application gets the
+/// circuit of [`blast_known`] over its arguments' blocks, given the
+/// bitvectors of the arguments that are literals ([`entry_literal`]), so
+/// that a power of two or a shift amount among them rewires an operand and a
+/// literal multiplier or divisor gets its own circuit; a remainder by a
+/// nonzero literal whose quotient an earlier entry already gives
+/// ([`shared_remainder`]) gets the dividend less the product of that
+/// quotient's block and the literal, so the quotient and the remainder of
+/// one division share one divider; an
+/// equality gets the one-wire circuit of [`equal_wire`]; and a refinement
+/// gets the circuit of the abstracted application with the equation of its
+/// output and the abstracted block, stated as the conjunction of the output
+/// with itself.
+/// The gate clauses of a telescope are the clauses of its entries' gates in
+/// allocation order, entry by entry; `Gate k` justifies the `k`-th of them.
+///
+/// The value of an entry is that of its node for an opaque term, the
+/// reference semantics [`apply`] of the operator for an application, abstracted
+/// or not, the truth of the equation as a width-one bitvector for an
+/// equality, and the abstracted value for a refinement. The soundness of the
+/// telescope relates the two: under some assignment of the wires every gate
+/// holds and every block spells its entry's value.
+///
+/// The earlier entries, their blocks and their values are kept in vectors, so
+/// each entry reads the ones it names in constant time, and the gate clauses
+/// and links are vectors too, so a checker reads the clause of each leaf in
+/// constant time: blasting, evaluating and reading leaves take time linear in
+/// the size of the telescope and its circuits.
+theory Logic.SMT.BitVector.Theory.Blast.Telescope where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+open import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Data.Word.Binary
+open import Data.Word.Bitvector.Basic
+open import Data.Word.Bitvector.Blocks
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+import Logic.SMT.BitVector.Basic as Wire
+open import Logic.SMT.BitVector.Compilation.Basic
+open import Logic.SMT.BitVector.Theory.Blast.Certificate
+open import Logic.SMT.BitVector.Theory.Blast.Comparison
+open import Logic.SMT.BitVector.Theory.Blast.Literal
+open import Logic.SMT.BitVector.Theory.Blast.Operation
+open import Logic.SMT.BitVector.Theory.Operator
+open import Logic.SMT.BitVector.Theory.Semantics
+open import Order.Linear
+
+/// The bitvector of an entry that applies a constant, its literal.
+fun literal_of : entry → maybe bitvector where
+  literal_of (Apply _ (Constant n c) [] _) = Just (bitvector n c) |
+  literal_of _ = Nothing
+
+/// The literal of the earlier entry at an index, if it is a constant.
+def entry_literal : Vector.vector entry → ℕ → maybe bitvector where
+  entry_literal earlier i = Maybe.bind (Vector.get earlier i) literal_of
+
+/// The operator and arguments of an application entry, abstracted or not.
+fun application_of : entry → maybe (operator × list ℕ) where
+  application_of (Apply t f a s) = Just (f, a) |
+  application_of (Abstract t f a s) = Just (f, a) |
+  application_of _ = Nothing
+
+/// Whether an application is the unsigned quotient of the entries `i` and
+/// `j`.
+fun quotient_application : ℕ → ℕ → maybe (operator × list ℕ) → bool where
+  quotient_application i j (Just (UnsignedDivide, [left; right])) = left == i && right == j |
+  quotient_application i j _ = False
+
+/// The newest of the first `n` earlier entries that is the unsigned quotient
+/// of the entries `i` and `j`, abstracted or not.
+fun quotient_index : Vector.vector entry → ℕ → ℕ → ℕ → maybe ℕ where
+  quotient_index earlier i j Zero = Nothing |
+  quotient_index earlier i j (Suc k) =
+    if quotient_application i j (Maybe.bind (Vector.get earlier k) application_of) then Just k
+    else quotient_index earlier i j k
+
+/// For a remainder of the entry `i` by a nonzero literal entry `j` whose
+/// unsigned quotient an earlier entry already gives: the dividend's block,
+/// that quotient's block and the literal. The remainder is then the
+/// dividend less the product of the quotient and the literal, so no second
+/// divider is built. Finding the quotient scans the earlier entries, but
+/// only for such a remainder.
+fun shared_remainder : Vector.vector entry → Vector.vector (list ℕ) → operator → list ℕ →
+    maybe (list ℕ × list ℕ × bitvector) where
+  shared_remainder earlier known UnsignedRemainder [i; j] =
+    Maybe.bind (entry_literal earlier j) (λc.
+      if value c == 0 then Nothing
+      else
+        Maybe.bind (quotient_index earlier i j (Vector.size earlier)) (λk.
+          Maybe.bind (Vector.get known i) (λdividend.
+            Maybe.map (λratio. (dividend, ratio, c)) (Vector.get known k)))) |
+  shared_remainder earlier known _ _ = Nothing
+
+/// The first wire an entry allocates.
+fun entry_start : entry → ℕ where
+  entry_start (Input t w s) = s |
+  entry_start (Apply t f a s) = s |
+  entry_start (Equal t i j s) = s |
+  entry_start (Abstract t f a s) = s |
+  entry_start (Refine k s) = s
+
+/// Blasting.
+section Blasting
+
+/// The blasted entries of a telescope, in telescope order.
+structure blasted = Blasted
+  /// The block of each entry: its output wires, least significant first.
+  blocks : Vector.vector (list ℕ),
+  /// The gates of each entry, in allocation order.
+  gates : list (list (Wire.constraint ℕ)),
+  /// The fresh wires of each entry, from its first wire up to but excluding
+  /// the next free one.
+  allocations : list (ℕ × ℕ),
+  /// The lowest wire the next entry may allocate.
+  frontier : ℕ
+
+/// The fresh block of `w` wires from `s`, without gates, within the wire
+/// limit.
+def fresh_block : limits → ℕ → ℕ → maybe translation where
+  fresh_block bounds s w =
+    if s + w ≤? wire_limit bounds then Just (Translation [s ..< s + w] [] (s + w) 0)
+    else Nothing
+
+/// Blast one entry from the earlier entries and their blocks: its block, its
+/// gates newest first and its frontier, or nothing when the entry names a
+/// later entry, starts below the frontier, exceeds the wire limit or applies
+/// an operator to blocks of the wrong widths.
+fun blast_entry : limits → Vector.vector entry → Vector.vector (list ℕ) → ℕ → entry →
+    maybe translation where
+  blast_entry bounds earlier known low (Input t w s) =
+    if low ≤? s then fresh_block bounds s w else Nothing |
+  blast_entry bounds earlier known low (Apply t f a s) =
+    if low ≤? s then
+      (case shared_remainder earlier known f a of
+         Just (dividend, ratio, c) ⇒
+           literal_remainder bounds dividend ratio (bits (size c) (value c))
+             (Translation [] [] s 0)
+       | Nothing ⇒
+           Maybe.bind (traverse (Vector.get known) a) (λoperands.
+             blast_known bounds f operands (List.map (entry_literal earlier) a)
+               (Translation [] [] s 0)))
+    else Nothing |
+  blast_entry bounds earlier known low (Equal t i j s) =
+    if low ≤? s then
+      Maybe.bind (Vector.get known i) (λleft.
+        Maybe.bind (Vector.get known j) (λright.
+          equal_wire bounds left right (Translation [] [] s 0)))
+    else Nothing |
+  blast_entry bounds earlier known low (Abstract t f a s) =
+    if low ≤? s then
+      Maybe.bind (traverse (Vector.get known) a) (λoperands.
+        Maybe.bind (result_width f (List.map length operands)) (fresh_block bounds s))
+    else Nothing |
+  blast_entry bounds earlier known low (Refine k s) =
+    if low ≤? s then
+      (case Vector.get earlier k of
+         Just (Abstract t f a start) ⇒
+           Maybe.bind (Vector.get known k) (λabstracted.
+             Maybe.bind (traverse (Vector.get known) a) (λoperands.
+               Maybe.bind (blast_operation bounds f operands (Translation [] [] s 0))
+                 (λrefined.
+                   if length abstracted == length (wires refined) then
+                     Just (Translation (wires refined)
+                       (Wire.Conjunction abstracted (wires refined) (wires refined) #
+                        pending refined)
+                       (next_wire refined) 0)
+                   else Nothing)))
+       | other ⇒ Nothing)
+    else Nothing
+
+/// Blast the remaining entries of a telescope after the given earlier ones,
+/// accumulating the gates and allocations of the entries newest first.
+fun blast_entries : limits → Vector.vector entry → blasted → list entry →
+    maybe blasted where
+  blast_entries bounds earlier state [] = Just state |
+  blast_entries bounds earlier state (next # rest) =
+    Maybe.bind (blast_entry bounds earlier (blocks state) (frontier state) next) (λresult.
+      blast_entries bounds (Vector.push earlier next)
+        (Blasted (Vector.push (blocks state) (wires result))
+          (reverse (pending result) # gates state)
+          ((entry_start next, next_wire result) # allocations state)
+          (next_wire result))
+        rest)
+
+/// The reference blaster: blast every entry of a telescope in order.
+def blast : limits → list entry → maybe blasted where
+  blast bounds entries =
+    Maybe.map (λstate.
+        Blasted (blocks state) (reverse (gates state)) (reverse (allocations state))
+          (frontier state))
+      (blast_entries bounds Vector.empty (Blasted Vector.empty [] [] 0) entries)
+
+/// The clauses that the leaves justify.
+section Clauses
+
+/// The gate clauses of a blasted telescope, entry by entry, each entry's in
+/// allocation order: the `k`-th is the clause of `Gate k`.
+def gate_clauses : blasted → Vector.vector (CNF.clause ℕ) where
+  gate_clauses result = Vector.of_list (Wire.encode (concat (gates result)))
+
+/// The clause of a link between the one-wire block of an entry and an atom
+/// variable `a`: $[\neg a;\ w]$ forwards and $[a;\ \neg w]$ backwards, for
+/// the block $[w]$. Other blocks have no link clause.
+fun link_clause : list ℕ → ℕ → bool → maybe (CNF.clause ℕ) where
+  link_clause [] atom forward = Nothing |
+  link_clause (w # rest) atom forward =
+    if length rest == 0 then
+      Just (if forward then [CNF.Negative atom; CNF.Positive w]
+        else [CNF.Positive atom; CNF.Negative w])
+    else Nothing
+
+/// The clause a bit-blasting leaf justifies, given the links of its
+/// certificate, the blasted telescope and its [gate clauses][`gate_clauses`],
+/// or nothing when the leaf names a missing gate clause or link.
+fun leaf_clause : Vector.vector (ℕ × ℕ) → blasted → Vector.vector (CNF.clause ℕ) →
+    blast_lemma → maybe (CNF.clause ℕ) where
+  leaf_clause joined result clauses (Gate k) = Vector.get clauses k |
+  leaf_clause joined result clauses (Link k forward) =
+    Maybe.bind (Vector.get joined k) (λlink.
+      let (i, atom) = link in
+      Maybe.bind (Vector.get (blocks result) i) (λblock. link_clause block atom forward))
+
+/// The values of the entries.
+section Values
+
+/// The value of one entry from the values of the earlier entries, given the
+/// value of every opaque node. An equality of two entries of one width is
+/// the truth of the equation of their values.
+fun evaluate_entry : (ℕ → bitvector) → Vector.vector bitvector → entry →
+    maybe bitvector where
+  evaluate_entry input values (Input t w s) = Just (input t) |
+  evaluate_entry input values (Apply t f a s) = Maybe.bind (traverse (Vector.get values) a) (apply f) |
+  evaluate_entry input values (Equal t i j s) =
+    Maybe.bind (Vector.get values i) (λleft.
+      Maybe.map (λright. of_bool (value left == value right)) (Vector.get values j)) |
+  evaluate_entry input values (Abstract t f a s) =
+    Maybe.bind (traverse (Vector.get values) a) (apply f) |
+  evaluate_entry input values (Refine k s) = Vector.get values k
+
+/// The values of the remaining entries of a telescope after the given
+/// earlier values.
+fun evaluate_entries : (ℕ → bitvector) → Vector.vector bitvector → list entry →
+    maybe (Vector.vector bitvector) where
+  evaluate_entries input values [] = Just values |
+  evaluate_entries input values (next # rest) =
+    Maybe.bind (evaluate_entry input values next) (λx.
+      evaluate_entries input (Vector.push values x) rest)
+
+/// The value of every entry of a telescope, given the value of every opaque
+/// node.
+def evaluate : (ℕ → bitvector) → list entry → maybe (list bitvector) where
+  evaluate input entries =
+    Maybe.map Vector.to_list (evaluate_entries input Vector.empty entries)

@@ -1,0 +1,345 @@
+/// Training decision trees for any number of classes.
+///
+/// The trainer grows a tree greedily from the root, as the CART method does
+/// ([`grow_classes`]). A node becomes a leaf when its samples all have one class, when
+/// no candidate test divides them, or at the depth limit. The leaf answers with a class
+/// that is most common there. Any other node takes a dividing test that leaves the least
+/// impurity on its two sides.
+///
+/// The impurity of $n$ labels is $n$ times their Gini impurity. With $n_x$ labels equal
+/// to $x$ it is
+/// $$n\sum_x\frac{n_x}{n}\Bigl(1-\frac{n_x}{n}\Bigr)
+///   =\frac{\sum_i(n-n_{x_i})}{n}$$
+/// where the second sum runs over the labels $x_1,\dots,x_n$ themselves
+/// ([`label_impurity`]). The numerator counts the ordered pairs of unequal labels. For two
+/// classes the value is $2tf/(t+f)$ ([`label_impurity_boolean`]), twice the summand that
+/// [`theory@MachineLearning.DecisionTree.Batch`] minimises.
+///
+/// On the training samples the tree makes at most as many mistakes as any constant answer
+/// ([`grow_classes_mistakes`]), and none if the candidate tests tell apart every two
+/// samples of different classes and the depth limit is at least the number of samples
+/// ([`grow_classes_consistent`]). Neither says anything about unseen inputs.
+///
+/// At a node with positive impurity and depth remaining, the trainer tries
+/// every candidate test. Computing impurity for $n$ labels compares all
+/// $n^2$ ordered pairs.
+theory MachineLearning.DecisionTree.Classes where
+
+open import Algebra.BigOperators.List as ListOperators
+open import Algebra.BigOperators.Ordered.Basic as Ordered
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Cast as NaturalCast
+open import Arithmetic.Natural.Cast.Order
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Order
+open import Data.Boolean.Basic
+open import Data.Boolean.Equality
+open import Data.List.Basic as List
+open import Data.List.Count
+open import Data.Maybe.Basic
+open import Data.Tree.Decision
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import MachineLearning.DecisionTree.Growth
+open import MachineLearning.Ensemble.Plurality
+open import Order.Linear
+open import Statistics.Classification.Majority
+open import Statistics.Classification.Mistakes
+
+/// The impurity of a list of labels.
+section Impurity
+
+context includes NaturalCast.Notation where
+  /// The number of ordered pairs of unequal labels, divided by the number of labels. An
+  /// empty list has impurity zero.
+  def label_impurity : (eq κ, field γ) ⇒ list κ → γ where
+    label_impurity labels =
+      let size = length labels in ↑(Σlabel ← labels. size - count label labels) / ↑size
+
+  /// An impurity is not negative.
+  lemma label_impurity_nonnegative:
+    fixes κ : {eq}
+      and γ : {linear_ordered_field}
+      and labels : list κ
+    shows 0 ≤ (label_impurity labels : γ)
+  by (simp only: label_impurity.def let_in.def fraction.def; rule mul_nonneg;
+    auto intro: inverse_nonneg cast_nonnegative)
+
+  /// The impurity is zero exactly when all the labels are equal.
+  theorem label_impurity_zero:
+    fixes κ : {eq}
+      and γ : {linear_ordered_field}
+      and labels : list κ
+    shows (label_impurity labels : γ) = 0 ⇔ ∀first second. first ∈ labels ⇒ second ∈ labels ⇒ first = second
+  proof
+    assume zero: (label_impurity labels : γ) = 0
+    show ∀first second. first ∈ labels ⇒ second ∈ labels ⇒ first = second
+    proof (cases labels)
+      case Nil
+      show ?thesis
+        by (simp add: Nil)
+    next
+      case (Cons head rest)
+      let ?pairs = Σlabel ← labels. length labels - count label labels
+      have inhabited: 0 < length labels
+        by (simp add: Cons)
+      have nonzero: (↑length labels : γ) ≠ 0
+        using cast_positive[OF inhabited, where α = γ]
+        by (auto simp: less.def)
+      have quotient: (↑?pairs / ↑length labels : γ) = 0
+        using zero
+        by (simp only: label_impurity.def let_in.def)
+      have cast: (↑?pairs : γ) = 0
+        using quotient nonzero
+        by (simp add: fraction.def)
+      have none: ?pairs = 0
+      proof (cases ?pairs)
+        case Zero
+        then show ?thesis
+          by simp
+      next
+        case (Suc others)
+        have positive: 0 < ?pairs
+          by (simp add: Suc)
+        show ?thesis
+          using cast_positive[OF positive, where α = γ] cast
+          by simp
+      qed
+      have every: length labels ≤ count label labels if member: label ∈ labels for label
+      proof -
+        have nonnegative: ∀x. x ∈ labels ⇒ 0 ≤ length labels - count x labels
+          by simp
+        have term: length labels - count label labels = 0
+          by (rule Ordered.sum_zero_terms[OF nonnegative none member])
+        show ?thesis
+          using term
+          by arith
+      qed
+      show ?thesis
+      proof intro
+           fix first second
+        assume first_member: first ∈ labels
+           and second_member: second ∈ labels
+        show first = second
+        proof (cases (first == second))
+          case True
+          then show ?thesis
+            by simp
+        next
+          case False
+          have different: first ≠ second
+            using False
+            by auto
+          have occurs: 0 < count second labels
+            using second_member
+            by (simp add: member_count; arith)
+          show ?thesis
+            using count_two_le[OF different, of labels] every[OF first_member] occurs
+            by arith
+        qed
+      qed
+    qed
+  next
+    assume equal: ∀first second. first ∈ labels ⇒ second ∈ labels ⇒ first = second
+    have every: length labels - count label labels = 0 if member: label ∈ labels for label
+    proof -
+      have term: (if vote == label then (0 : ℕ) else 1) = 0 if listed: vote ∈ labels for vote
+      proof -
+        have same: vote = label
+          by (rule equal[OF listed member])
+        show ?thesis
+          by (simp add: same)
+      qed
+      have none: (Σvote ← labels. if vote == label then (0 : ℕ) else 1) = (Σvote ← labels. 0)
+        by (rule ListOperators.sum_congruence[OF term])
+      show ?thesis
+        using count_against[of label labels]
+        by (simp add: none)
+    qed
+    have pairs: (Σlabel ← labels. length labels - count label labels) = (Σlabel ← labels. 0)
+      by (rule ListOperators.sum_congruence[OF every])
+    show (label_impurity labels : γ) = 0
+      by (simp add: label_impurity.def pairs fraction.def)
+  qed
+
+  /// A sum over Boolean labels groups by the label.
+  lemma sum_boolean_labels:
+    fixes labels : list bool
+      and f : bool → ℕ
+    shows (Σlabel ← labels. f label) = count True labels ⋅ f True + count False labels ⋅ f False
+  proof (induct labels)
+    case Nil
+    show ?case
+      by simp
+  next
+    case (Cons label rest)
+    show ?case
+      using Cons.IH
+      by (cases label; simp; arith)
+  qed
+
+  /// With $t$ true and $f$ false labels the impurity is $2tf/(t+f)$.
+  theorem label_impurity_boolean:
+    fixes γ : {linear_ordered_field}
+      and labels : list bool
+    shows (label_impurity labels : γ) =
+      ↑(2 ⋅ (count True labels ⋅ count False labels)) / ↑(count True labels + count False labels)
+  proof -
+    have size: length labels = count True labels + count False labels
+      using binary_vote_count_partition[of labels True]
+      by simp
+    have others: count True labels + count False labels - count True labels = count False labels
+      by arith
+    have rest: count True labels + count False labels - count False labels = count True labels
+      by arith
+    have pairs: (Σlabel ← labels. length labels - count label labels) =
+        2 ⋅ (count True labels ⋅ count False labels)
+      by (simp only: sum_boolean_labels size others rest; ring)
+    show ?thesis
+      by (simp only: label_impurity.def let_in.def pairs; simp only: size)
+  qed
+end
+
+/// Growing a tree.
+section Training
+
+/// Grow a tree of at most the given depth on the samples. A leaf answers with a most
+/// common class of its samples, and with `fallback` if it has none.
+def grow_classes : eq μ ⇒ (κ → σ → bool) → (σ → μ) → μ → list κ → ℕ → list σ → decision_tree κ μ where
+  grow_classes test class_of fallback candidates depth samples =
+    grow_tree
+      (least_cost_split (λpart. (label_impurity [class_of sample | sample ← part] : ℚ)) test candidates)
+      (λpart. plurality fallback [class_of sample | sample ← part]) test depth samples
+
+/// A most common class makes at most as many mistakes as any other constant answer.
+lemma plurality_constant_least:
+  fixes μ : {eq}
+    and class_of : σ → μ
+    and fallback answer : μ
+    and samples : list σ
+  shows (Σsample ← samples. if plurality fallback [class_of s | s ← samples] == class_of sample then (0 : ℕ) else 1) ≤
+    (Σsample ← samples. if answer == class_of sample then 0 else 1)
+proof -
+  let ?labels = [class_of sample | sample ← samples]
+  have against: count label ?labels + (Σsample ← samples. if label == class_of sample then (0 : ℕ) else 1) =
+      length ?labels for label
+  proof -
+    have turned: (label == class_of sample) = (class_of sample == label) for sample
+      by (rule equal_symmetric)
+    have votes: (Σsample ← samples. if label == class_of sample then (0 : ℕ) else 1) =
+        (Σvote ← ?labels. if vote == label then 0 else 1)
+      by (simp only: turned sum_map; rule ListOperators.sum_congruence; simp)
+    show ?thesis
+      by (simp only: votes count_against)
+  qed
+  show ?thesis
+    using against[of answer] against[of (plurality fallback ?labels)] plurality_most[of fallback answer ?labels]
+    by arith
+qed
+
+/// A grown tree makes at most as many training mistakes as any constant answer, at
+/// every depth limit.
+theorem grow_classes_mistakes:
+  fixes μ : {eq}
+    and test : κ → σ → bool
+    and class_of : σ → μ
+    and fallback answer : μ
+    and candidates : list κ
+    and depth : ℕ
+    and samples : list σ
+  shows mistakes (decision_evaluate test (grow_classes test class_of fallback candidates depth samples)) class_of
+      samples ≤
+    mistakes (constant answer) class_of samples
+proof -
+  let ?loss = λguess sample. if guess == class_of sample then (0 : ℕ) else 1
+  have best: (Σs ← part. ?loss (plurality fallback [class_of sample | sample ← part]) s) ≤
+      (Σs ← part. ?loss other s) for part other
+    by (rule plurality_constant_least)
+  show ?thesis
+    by (simp only: grow_classes.def mistakes_sum constant.def;
+      rule grow_tree_loss_le_constant[where loss = ?loss, OF best])
+qed
+
+/// A tree grown to a depth of at least the number of samples classifies every sample
+/// correctly, when some candidate test tells apart each two samples of different
+/// classes. Repeated samples are allowed.
+theorem grow_classes_consistent:
+    fixes μ : {eq}
+      and test : κ → σ → bool
+      and class_of : σ → μ
+      and fallback : μ
+      and candidates : list κ
+      and depth : ℕ
+      and samples : list σ
+  assumes separated: ∀first second. first ∈ samples ⇒ second ∈ samples ⇒ class_of first ≠ class_of second ⇒
+        ∃split. split ∈ candidates ∧ test split first ≠ test split second
+      and enough: length samples ≤ depth
+    shows ∀sample. sample ∈ samples ⇒
+      decision_evaluate test (grow_classes test class_of fallback candidates depth samples) sample = class_of sample
+proof -
+  let ?cost = λpart. (label_impurity [class_of sample | sample ← part] : ℚ)
+  have same: class_of first = class_of second
+      if within: ∀s. s ∈ part ⇒ s ∈ samples
+     and stopped: least_cost_split ?cost test candidates part = Nothing
+     and first_member: first ∈ part
+     and second_member: second ∈ part for part first second
+  proof (cases (class_of first == class_of second))
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    have different: class_of first ≠ class_of second
+      using False
+      by auto
+    obtain split where candidate: split ∈ candidates
+                   and differs: test split first ≠ test split second
+      using separated within first_member second_member different
+      by blast
+    have small: ?cost part ≤ 0
+      by (rule least_cost_split_stopped[OF stopped candidate first_member second_member differs])
+    have zero: ?cost part = 0
+      by (rule le_antisym[OF small label_impurity_nonnegative])
+    have equal: ∀first second. first ∈ [class_of sample | sample ← part] ⇒
+        second ∈ [class_of sample | sample ← part] ⇒ first = second
+      using zero
+      by (simp only: label_impurity_zero)
+    show ?thesis
+      using equal first_member second_member
+      by (auto simp: list.member_map)
+  qed
+  have leaves: ∀s. s ∈ part ⇒ plurality fallback [class_of sample | sample ← part] = class_of s
+      if within: ∀s. s ∈ part ⇒ s ∈ samples
+     and stopped: least_cost_split ?cost test candidates part = Nothing for part
+  proof intro
+       fix s
+    assume member: s ∈ part
+    have inhabited: [class_of sample | sample ← part] ≠ []
+      using member
+      by (cases part) auto
+    obtain other where other_member: other ∈ part
+                   and answer: plurality fallback [class_of sample | sample ← part] = class_of other
+      using plurality_member[OF inhabited, of fallback]
+      by (auto simp: list.member_map)
+    show plurality fallback [class_of sample | sample ← part] = class_of s
+      by (simp only: answer; rule same[OF within stopped other_member member])
+  qed
+  have divided: lift (divides (test split) part)
+      if least_cost_split ?cost test candidates part = Just split for part split
+    using least_cost_split_divides[OF that]
+    by simp
+  show ?thesis
+    by (simp only: grow_classes.def;
+      rule grow_tree_consistent[where correct = λguess s. guess = class_of s, OF leaves divided enough])
+qed

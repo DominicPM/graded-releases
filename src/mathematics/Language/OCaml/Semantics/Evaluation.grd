@@ -1,0 +1,251 @@
+/// Evaluation of strict operands under a lawful choice of order.
+theory Language.OCaml.Semantics.Evaluation where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.Char.Basic
+open import Data.Char.Equality
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Language.Memory.Basic
+open import Language.Memory.Sequential
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Language
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Policy
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Step.Machine
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Notation
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.Terms
+open import Language.OCaml.Syntax.Types
+import Logic.Binding.Term as Named
+open import Logic.Separation.Language.Basic
+open import Relation.Basic
+
+context includes MachineNotation where
+  /// Strict evaluation starts with the first selected operand, saving the
+  /// complete order in the gather frame so the results can be reassembled.
+  lemma begin_strict_evaluation:
+      fixes α : {eq}
+        and ts : list (term α)
+    assumes ordered: permutation (evaluation_order p (node sym ts) positions) positions
+        and strict: strict_order sym ts positions
+        and order: evaluation_order p (node sym ts) positions = i # rest
+        and selected: nth ts i = Just e
+      shows ⟨Evaluating (node sym ts) env; K⟩ ⟶[head_step p]
+        ⟨Evaluating e env; Gather (node sym ts) env [] (i # rest) # K⟩
+  proof -
+    have permuted: permutation (i # rest) positions
+      using ordered order
+      by simp
+    show ?thesis
+      by (rule head_step.intros(13)[OF strict order permuted selected])
+  qed
+
+  /// Left-to-right evaluation of a two-operand node evaluates the first expression.
+  lemma first_operand_left_to_right:
+      fixes α : {eq}
+        and x y : term α
+    assumes strict: strict_order sym [x; y] [0; 1]
+      shows ⟨Evaluating (node sym [x; y]) env; K⟩ ⟶[head_step (left_to_right_policy racy layout)]
+        ⟨Evaluating x env; Gather (node sym [x; y]) env [] [0; 1] # K⟩
+  by (rule begin_strict_evaluation[OF left_to_right_permutation strict]; simp add: left_to_right_policy.def)
+
+  /// Right-to-left evaluation of the same node evaluates the second expression.
+  lemma first_operand_right_to_left:
+      fixes α : {eq}
+        and x y : term α
+    assumes strict: strict_order sym [x; y] [0; 1]
+      shows ⟨Evaluating (node sym [x; y]) env; K⟩ ⟶[head_step (right_to_left_policy racy layout)]
+        ⟨Evaluating y env; Gather (node sym [x; y]) env [] [1; 0] # K⟩
+  by (rule begin_strict_evaluation[OF right_to_left_permutation strict]; simp add: right_to_left_policy.def)
+end
+
+context includes MachineNotation where
+  /// A core head step is a step of the thread language. It changes neither
+  /// the shared state nor the thread's view, domain or local storage.
+  lemma head_thread_step:
+      fixes α : {eq}
+    assumes head: ⟨c; K⟩ ⟶[head_step p] ⟨c'; K'⟩
+      shows thread_step (ocaml_language p M) (mk_thread c K V domain storage, s)
+        (mk_thread c' K' V domain storage, s)
+    using core_step.intros(1)[OF head]
+    by (simp add: thread_step.simps ocaml_moves step.def)
+
+  /// An inspection step reads the shared machine state and leaves the
+  /// thread's view, its domain and its local storage unchanged.
+  lemma inspecting_thread_step:
+      fixes α : {eq}
+    assumes checked: ⟨c; K⟩ ⟶[inspecting_step M (state_memory s) (predefined_slots s) (linked_units s)] ⟨d; L⟩
+      shows thread_step (ocaml_language p M) (mk_thread c K V domain storage, s)
+        (mk_thread d L V domain storage, s)
+  using core_step.intros(2)[OF checked]
+  by (simp add: thread_step.simps ocaml_moves step.def)
+
+  /// A sequence of head steps runs under any continuation in the thread
+  /// machine while keeping its view, domain, storage and shared state.
+  lemma head_path_under_frames:
+      fixes α : {eq}
+    assumes path: (head_step p)∗ x y
+      shows (thread_step (ocaml_language p M))∗
+        (mk_thread (configuration_control x) (configuration_frames x ++ below) V domain storage, s)
+        (mk_thread (configuration_control y) (configuration_frames y ++ below) V domain storage, s)
+  proof -
+    have single: thread_step (ocaml_language p M)
+        (mk_thread (configuration_control a) (configuration_frames a ++ below) V domain storage, s)
+        (mk_thread (configuration_control b) (configuration_frames b ++ below) V domain storage, s)
+        if move: head_step p a b for a b
+    proof -
+      have append_frames a below ⟶[head_step p] append_frames b below
+        by (rule head_step_append[OF move])
+      then show ?thesis
+        by (cases a; cases b; simp only: append_frames.simps configuration_control.simps configuration_frames.simps;
+          rule head_thread_step)
+    qed
+    show ?thesis
+      using path by (induct rule: closure.induct) (iprover only: closure_refl closure_step single)
+  qed
+
+  /// Applying the closure of a source variable parameter evaluates its
+  /// continuation with the argument bound and the remaining arguments pending.
+  lemma source_parameter_run:
+    fixes env : environment name
+      and c : term name
+      and f : name
+    shows (thread_step (ocaml_language p M))∗
+      (mk_thread (Applying (Closure env (function_expression (pattern_parameter label loc (variable_pattern f) c)))
+        (v # vs)) K V domain storage, s)
+      (mk_thread (Evaluating c (env ++ [(f, v)])) (remaining vs K) V domain storage, s)
+  proof -
+    let ?pt = node (Pattern (VariablePattern f)) [Named.var f]
+    let ?search = mk_case_search (Component (Parameter label loc False)) ValueCases (Normal v)
+      [clause [f] ?pt Nothing c] env
+    have start: ⟨Applying (Closure env (function_expression (pattern_parameter label loc (variable_pattern f) c)))
+          (v # vs); K⟩ ⟶[head_step p] ⟨Matching ?search []; remaining vs K⟩
+      by (simp only: pattern_parameter.def variable_pattern_atoms variable_pattern.def pattern_atoms.simps pattern_term.simps;
+        rule head_step.intros(69))
+    have selected: ⟨Matching ?search []; remaining vs K⟩ ⟶[inspecting_step M (state_memory s) (predefined_slots s) (linked_units s)]
+        ⟨Evaluating c (search_environment ?search ++ [(f, v)]); remaining vs K⟩
+      by (rule variable_inspecting[where ys = [f] and xs = [f] and n = f and z = f and c = c]; simp)
+    show ?thesis
+      using closure_step[OF head_thread_step[OF start] closure_single[OF inspecting_thread_step[OF selected]]]
+      by (simp only: search_environment.simps)
+  qed
+
+  /// A curried variable parameter with a pending argument closes over the
+  /// current bindings and applies the closure to those remaining arguments.
+  lemma curried_parameter_run:
+    fixes env : environment name
+      and c : term name
+      and f : name
+    shows (thread_step (ocaml_language p M))∗
+      (mk_thread (Evaluating (pattern_parameter label loc (variable_pattern f) c) env)
+        (ApplyRest vs # K) V domain storage, s)
+      (mk_thread (Applying (function_closure env (pattern_parameter label loc (variable_pattern f) c)) vs)
+        K V domain storage, s)
+  proof -
+    let ?part = pattern_parameter label loc (variable_pattern f) c
+    have close: ⟨Evaluating ?part env; ApplyRest vs # K⟩ ⟶[head_step p]
+        ⟨Return (function_closure env ?part); ApplyRest vs # K⟩
+      by (simp only: pattern_parameter.def; rule head_step.intros(66))
+    have resume: ⟨Return (function_closure env ?part); ApplyRest vs # K⟩ ⟶[head_step p]
+        ⟨Applying (function_closure env ?part) vs; K⟩
+      by (rule head_step.intros(52))
+    show ?thesis
+      by (rule closure_step[OF head_thread_step[OF close] closure_single[OF head_thread_step[OF resume]]])
+  qed
+
+  /// A resolved local variable expression evaluates to its bound value
+  /// under any continuation, without changing the machine state.
+  lemma local_value_run:
+      fixes α : {eq}
+    assumes found: atom_value env x = Just v
+      shows (thread_step (ocaml_language p M))∗
+        (mk_thread (Evaluating (local_value x) env) K V domain storage, s)
+        (mk_thread (Return v) K V domain storage, s)
+  proof -
+    have path: ⟨Evaluating (local_value x) env; K⟩ ⟶[head_step p] ⟨Evaluating (Named.var x) env; K⟩
+      by (simp only: local_value.def head_step.intros(2))
+    have value: ⟨Evaluating (Named.var x) env; K⟩ ⟶[head_step p] ⟨Return v; K⟩
+      by (rule head_step.intros(1)[OF found])
+    show ?thesis
+      by (rule closure_step[OF head_thread_step[OF path] closure_single[OF head_thread_step[OF value]]])
+  qed
+
+  /// The result of reference allocation needs no primitive conversion.
+  lemma allocation_result_kind:
+    shows result_kind (reference_type : term α) OtherKind
+  proof -
+    have allocated: result_kind (constructed_type (standard_type "ref") [type_variable "a"] : term α) OtherKind
+      by (rule result_kind.intros(4); auto simp: arrow_type.def constructed_type.def)
+
+    show ?thesis
+      using result_kind.intros(1)[OF allocated]
+      by (simp add: reference_type.def)
+  qed
+
+  /// The polymorphic result of dereference has no character or integer
+  /// representation conversion.
+  lemma dereference_result_kind:
+    shows result_kind (dereference_type : term α) OtherKind
+  proof -
+    have base: result_kind (type_variable "a" : term α) OtherKind
+      by (rule result_kind.intros(4); auto simp: type_variable.def arrow_type.def constructed_type.def)
+    show ?thesis
+      using result_kind.intros(1)[OF base]
+      by (simp add: dereference_type.def)
+  qed
+
+  /// The unit result of `incr` and `decr` has no character or integer
+  /// representation conversion.
+  lemma increment_result_kind:
+    shows result_kind (increment_type : term α) OtherKind
+  proof -
+    have base: result_kind (constructed_type unit_path [] : term α) OtherKind
+      by (rule result_kind.intros(4); auto simp: arrow_type.def constructed_type.def unit_path.def char_path.def
+        int_path.def predefined.def)
+    show ?thesis
+      using result_kind.intros(1)[OF base]
+      by (simp add: increment_type.def)
+  qed
+
+  /// Loading a reference returns its current value through the primitive's
+  /// declaration frame. The read preserves the heap and caller's stack.
+  lemma reference_load_run:
+      fixes α : {eq}
+        and p : policy α
+    assumes held: cell_at (state_memory s) (mk_location b 0) = Just (mk_cell Ordinary (Just v) False)
+      shows (thread_step (ocaml_language p sequential_model))∗
+        (mk_thread (Calling "%field0" [Reference b]) (Declaring OtherKind # K) () domain storage, s)
+        (mk_thread (Return v) K () domain storage, s)
+  proof -
+    let ?frames = Declaring OtherKind # K
+    have read: memory_step sequential_model (state_memory s) () (Load Nonatomic (mk_location b 0))
+        (state_memory s) () (Loaded v)
+      using sequential_step.intros(3)[OF held]
+      by (simp add: sequential_model.def)
+    have access: ⟨Calling "%field0" [Reference b]; ?frames; state_memory s; ()⟩
+        ⟶[access_step p sequential_model (predefined_slots s) (linked_units s)]
+        ⟨Return v; ?frames; state_memory s; ()⟩
+      by (rule access_step.intros(11)[OF read])
+    have same: with_state_memory (state_memory s) s = s
+      by (cases s) simp
+    have loaded: thread_step (ocaml_language p sequential_model)
+        (mk_thread (Calling "%field0" [Reference b]) ?frames () domain storage, s)
+        (mk_thread (Return v) ?frames () domain storage, s)
+      using core_step.intros(3)[OF access]
+      by (simp add: thread_step.simps ocaml_moves step.def same)
+    have declared: ⟨Return v; ?frames⟩ ⟶[head_step p] ⟨Return v; K⟩
+      by (auto intro: head_step.intros)
+    show ?thesis
+      by (rule closure_step[OF loaded closure_single[OF head_thread_step[OF declared]]])
+  qed
+end

@@ -1,0 +1,295 @@
+/// The generic memory interface of programming languages: allocated blocks
+/// of cells, the accesses a thread makes to them, and the laws every memory
+/// model satisfies.
+///
+/// A memory consists of blocks. A block has an allocation identity, an
+/// immutable *header*, which records what the block represents in the
+/// language, and a sequence of *cells*, each holding a stored value. The
+/// identity says *which* allocation a location belongs to and nothing about
+/// where a target machine places it: placement, layout and address
+/// arithmetic belong to the languages and targets that need them. The
+/// identities are inexhaustible ([`blocks_inexhaustible`]), so a memory
+/// holding finitely many blocks always has an unused one. A
+/// [`location`] is one cell of one block. An OCaml heap block, a C object
+/// and a Rust allocation are blocks; their cells are fields, bytes or
+/// elements, and the header and stored-value types are parameters.
+///
+/// Every cell has a [`discipline`] fixed when its block is allocated:
+///
+/// | Discipline | Writes | Races |
+/// | --- | --- | --- |
+/// | [`Fixed`] | one initialisation | none possible |
+/// | [`Ordinary`] | nonatomic or atomic | a data race is an error |
+/// | [`Racy`] | nonatomic or atomic | deliberate and permitted |
+///
+/// An access is atomic or not, so the three modes of access are an atomic
+/// access, a nonatomic access to an ordinary cell and a nonatomic access to
+/// a racy cell; racy cells are explicit in the memory rather than inferred.
+///
+/// A [`memory_model`] says how a thread's [`access`] changes the memory and
+/// what it answers. An access the model refuses has no step: a language's
+/// semantics is stuck there, and its program logic proves that it never is,
+/// so errors such as data races, uninitialised reads and accesses outside a
+/// block are not given invented results. A thread carries a *view* of the
+/// memory, which a relaxed model uses to record what the thread has
+/// observed; sequential consistency needs none. A nonatomic store is two
+/// accesses, a [`Claim`] of the cell and the [`Store`] itself, so that a
+/// model can detect a store that overlaps another access to the cell.
+/// Immutable data, the headers and initialised fixed cells, is read directly
+/// from the memory state, since no access can change it; the laws
+/// [`lawful`] collects make this precise. A memory [`reads_as`] a snapshot
+/// from some states when every load from them answers the snapshot's value,
+/// as immutable data does in every lawful memory ([`fixed_reads_as`]); a
+/// statement about a run that reads mutable data, such as a comparison or a
+/// hash of it, assumes this of the mutable data it reads.
+theory Language.Memory.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Sets.Finite.Finiteness
+open import Sets.Finite.Natural
+open import Sets.Set.Basic
+
+/// An allocation identity: which block a location belongs to.
+///
+/// A memory state determines which identities are allocated; the identity
+/// itself provides no storage and no placement at a target address, so a
+/// memory model may choose any unused identity for a new block.
+data block = Block ℕ
+  deriving eq
+
+/// Block identities are inexhaustible: every list of blocks misses one, as
+/// the numbers of the listed blocks are bounded.
+lemma blocks_inexhaustible:
+  shows list_inexhaustible (univ : set block)
+proof (rule unbounded_measure_list_inexhaustible[where f = λb. case b of Block n ⇒ n])
+  show ∀n. ∃b ∈ (univ : set block). n < (case b of Block k ⇒ k)
+  proof
+    fix n : ℕ
+    have n < (case Block (Suc n) of Block k ⇒ k)
+      by simp
+    then show ∃b ∈ (univ : set block). n < (case b of Block k ⇒ k)
+      by auto
+  qed
+qed
+
+/// Whether an access is atomic, synchronising with other atomic accesses,
+/// or nonatomic.
+data atomicity
+  /// A plain access, such as a load or store of an ordinary variable or
+  /// field.
+  = Nonatomic
+  /// An atomic access, sequentially consistent with the other atomic
+  /// accesses to its location.
+  | Atomic
+
+/// A memory location: one cell of a block.
+structure location =
+  /// The block.
+  location_block : block,
+  /// The position of the cell in the block, counted from zero.
+  location_index : ℕ
+  deriving eq
+
+/// How the program may access a cell, fixed when its block is allocated.
+data discipline
+  /// A cell written once, when it is initialised, and only read afterwards,
+  /// as the fields of tuples, constructors and immutable records are.
+  = Fixed
+  /// A mutable cell on which a data race, two unordered accesses at least
+  /// one of which is a nonatomic store, is an error.
+  | Ordinary
+  /// A mutable cell on which the program races deliberately, such as a
+  /// memoised field that every racing writer sets to an equivalent value.
+  | Racy
+
+/// An access a thread makes to the memory, for headers `η` and stored values
+/// `α`.
+data access η α
+  /// Allocate a block with a header and cells, each with its discipline and
+  /// its initial value; a fixed cell may be left uninitialised, to be
+  /// initialised later, as a recursive definition requires.
+  = Allocate η (list (discipline × maybe α))
+  /// Initialise an uninitialised fixed cell.
+  | Initialise location α
+  /// Load a cell's value, atomically or not.
+  | Load atomicity location
+  /// Begin a nonatomic store to a mutable cell.
+  | Claim location
+  /// Store a value in a mutable cell, atomically or, after a claim, not.
+  | Store atomicity location α
+  /// Atomically read a mutable cell's value and, related to it by the given
+  /// relation, either keep it or replace it, as exchange, compare-and-set and
+  /// fetch-and-add do.
+  | Update location (α → maybe α → prop)
+
+/// The answer of the memory to an access.
+data response α
+  /// The identity of a newly allocated block.
+  = Allocated block
+  /// The value a load read.
+  | Loaded α
+  /// The value an update read, and the value it stored, if any.
+  | Updated α (maybe α)
+  /// An initialisation, claim or store completed.
+  | Done
+
+/// The response each kind of access receives.
+fun answers : access η α → response α → prop where
+  answers (Allocate h cells) r = ∃b. r = Allocated b |
+  answers (Initialise l v) r = r = Done |
+  answers (Load k l) r = ∃v. r = Loaded v |
+  answers (Claim l) r = r = Done |
+  answers (Store k l v) r = r = Done |
+  answers (Update l change) r = ∃v w. r = Updated v w ∧ change v w
+
+/// A memory model: memory states `σ`, thread views `ν`, headers `η` and
+/// stored values `α`.
+structure memory_model σ ν η α =
+  /// The empty memory in which a program starts.
+  initial_memory : σ,
+  /// One access by a thread with a view, changing the memory and the view
+  /// and answering. An access with no step is stuck, as a race on an
+  /// ordinary cell is.
+  memory_step : σ → ν → access η α → σ → ν → response α → prop,
+  /// The header and number of cells of a block, when it is allocated.
+  header : σ → block → maybe (η × ℕ),
+  /// The value of a fixed cell, once it is initialised.
+  fixed_content : σ → location → maybe α,
+  /// The views of a thread and of the thread it spawns.
+  spawn_views : ν → ν × ν,
+  /// The view of a thread after it joins a thread with the second view.
+  join_view : ν → ν → ν
+
+/// The laws of a memory model.
+///
+/// Every step answers its access; immutable data never changes once it
+/// exists; an allocation picks an unused identity and records its header,
+/// its size and its initialised fixed cells; and a load of an initialised
+/// fixed cell reads its value. The empty memory has no blocks.
+def lawful : memory_model σ ν η α → prop where
+  lawful M =
+    (∀b. header M (initial_memory M) b = Nothing) ∧
+     (∀s V a s' V' r. memory_step M s V a s' V' r ⇒ answers a r) ∧
+     (∀s V a s' V' r b h. memory_step M s V a s' V' r ⇒ header M s b = Just h ⇒
+        header M s' b = Just h) ∧
+     (∀s V a s' V' r l v. memory_step M s V a s' V' r ⇒ fixed_content M s l = Just v ⇒
+        fixed_content M s' l = Just v) ∧
+     (∀s V h cells s' V' b. memory_step M s V (Allocate h cells) s' V' (Allocated b) ⇒
+        header M s b = Nothing ∧ header M s' b = Just (h, length cells) ∧
+        ∀i v. nth cells i = Just (Fixed, Just v) ⇒
+          fixed_content M s' (mk_location b i) = Just v) ∧
+     ∀s V k l s' V' v w. memory_step M s V (Load k l) s' V' (Loaded v) ⇒
+        fixed_content M s l = Just w ⇒ v = w
+
+section Consequences of the laws
+
+/// A lawful memory starts with no blocks.
+lemma lawful_initial:
+  assumes lawful M
+    shows header M (initial_memory M) b = Nothing
+using assms
+by (auto simp: lawful.def)
+
+/// Every step of a lawful memory answers its access.
+lemma lawful_answers:
+  assumes lawful M
+      and memory_step M s V a s' V' r
+    shows answers a r
+using assms
+by (auto simp: lawful.def)
+
+/// No step of a lawful memory changes the header or size of a block.
+lemma lawful_header:
+  assumes lawful M
+      and memory_step M s V a s' V' r
+      and header M s b = Just h
+    shows header M s' b = Just h
+using assms
+by (auto simp: lawful.def)
+
+/// No step of a lawful memory changes an initialised fixed cell.
+lemma lawful_fixed:
+  assumes lawful M
+      and memory_step M s V a s' V' r
+      and fixed_content M s l = Just v
+    shows fixed_content M s' l = Just v
+using assms
+by (auto simp: lawful.def)
+
+/// An allocation in a lawful memory picks an unused identity and records the
+/// header, size and initialised fixed cells of the new block.
+lemma lawful_allocate:
+  assumes lawful M
+      and memory_step M s V (Allocate h cells) s' V' (Allocated b)
+    shows header M s b = Nothing ∧ header M s' b = Just (h, length cells) ∧
+      ∀i v. nth cells i = Just (Fixed, Just v) ⇒ fixed_content M s' (mk_location b i) = Just v
+using assms
+by (auto simp: lawful.def)
+
+/// A load of an initialised fixed cell in a lawful memory reads its value.
+lemma lawful_load_fixed:
+  assumes lawful M
+      and memory_step M s V (Load k l) s' V' (Loaded v)
+      and fixed_content M s l = Just w
+    shows v = w
+using assms
+by (auto simp: lawful.def)
+
+section Snapshots
+
+/// `reads_as M states contents`: the memory `M` reads as the snapshot
+/// `contents` from the memory states `states`. A load from one of them
+/// leaves the memory in one of them and, at a location the snapshot holds,
+/// answers the snapshot's value, whatever the thread's view. A run of loads
+/// from such a state therefore reads each location of the snapshot alike
+/// every time, as a statement about a run that reads mutable data, such as
+/// a comparison or a hash, needs of the data it reads; a location the
+/// snapshot does not hold may answer anything.
+def reads_as : memory_model σ ν η α → set σ → (location → maybe α) → prop where
+  reads_as M states contents =
+    ∀s V k l s' V' v. s ∈ states ⇒ memory_step M s V (Load k l) s' V' (Loaded v) ⇒
+      s' ∈ states ∧ ∀w. contents l = Just w ⇒ v = w
+
+/// The memory states that keep every initialised fixed cell of the state `s`
+/// with its value, which every step from `s` in a lawful memory reaches
+/// ([`lawful_fixed`]).
+def keeps_fixed : memory_model σ ν η α → σ → set σ where
+  keeps_fixed M s = {s' | ∀l v. fixed_content M s l = Just v ⇒ fixed_content M s' l = Just v}
+
+/// A lawful memory reads as its initialised fixed cells: from the states
+/// that keep those of `s`, a load of one answers its value.
+lemma fixed_reads_as:
+  assumes lawful: lawful M
+    shows reads_as M (keeps_fixed M s) (fixed_content M s)
+using lawful
+by (auto simp: reads_as.def keeps_fixed.def dest: lawful_fixed lawful_load_fixed)
+
+/// `reads_fully_as M states contents`: the memory `M` reads wholly as the
+/// snapshot `contents` from the memory states `states`. A load from one of
+/// them leaves the memory in one of them and answers the value the snapshot
+/// holds for its location, so that every load of a run from such a state is
+/// determined by the snapshot, as a statement that a run reads memory
+/// deterministically needs. Quiescent sequential memory reads so; a run
+/// that makes no load needs no such snapshot.
+def reads_fully_as : memory_model σ ν η α → set σ → (location → maybe α) → prop where
+  reads_fully_as M states contents =
+    ∀s V k l s' V' v. s ∈ states ⇒ memory_step M s V (Load k l) s' V' (Loaded v) ⇒
+      s' ∈ states ∧ contents l = Just v
+
+/// The memory states that agree with the state `s` on its immutable data,
+/// the headers and the initialised fixed cells, which a semantics reads
+/// directly from the state.
+def immutably_agreeing : memory_model σ ν η α → σ → set σ where
+  immutably_agreeing M s = {s' | header M s' = header M s ∧ fixed_content M s' = fixed_content M s}
+
+/// A memory that reads wholly as a snapshot reads as it.
+lemma fully_reads_as:
+  assumes full: reads_fully_as M states contents
+    shows reads_as M states contents
+using full
+by (auto simp: reads_fully_as.def reads_as.def)

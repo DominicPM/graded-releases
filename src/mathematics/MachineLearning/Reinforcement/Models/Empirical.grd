@@ -1,0 +1,966 @@
+/// The decision process estimated from recorded experience.
+///
+/// Q-learning learns from each experience and forgets it. A learner can keep what it
+/// saw instead: how often each action was tried in each state, what it earned and
+/// where it led. The averages are again a decision process (the *empirical model* or
+/// *certainty-equivalent* model), and can be solved by value iteration or policy
+/// iteration. This is the model-based branch of reinforcement learning (Sutton and
+/// Barto, *Reinforcement Learning*, chapter 8).
+///
+/// [`tally_steps`] counts a record of experiences, and [`tally_steps_seen`] says
+/// that the counts are those of the record. [`estimated_reward`] and
+/// [`estimated_transition`] read the model off the counts. They form a decision
+/// process whatever was recorded ([`estimated_transition_total`]). One state,
+/// `final`, stands for the end of an episode. An action that was never tried is
+/// supposed to earn a chosen reward `guess` and to end the episode.
+///
+/// The empirical transition probabilities can differ from the true ones.
+/// [`theory@MachineLearning.Reinforcement.Models.Accuracy`] bounds the effect
+/// of given errors. Estimating those errors from the sample size is a
+/// separate statistical question.
+///
+/// When each action has one certain outcome, more is true. The model is exact for
+/// what was tried ([`RecordedProcess.estimated_exact`]). If `guess` is high enough,
+/// the model puts no state too low ([`RecordedProcess.optimistic_estimate`]), so
+/// that a policy which is greedy in the model either earns what the model says or
+/// tries something new. And if the policy, followed from a start through what was
+/// recorded, never needs an action that was not tried, then it is already optimal
+/// there ([`RecordedProcess.path_recorded_optimal`]), though other actions and
+/// other states may never have been seen. The test [`path_recorded`] decides this
+/// by following the one path. This is the idea of R-MAX (Brafman and Tennenholtz,
+/// *Journal of Machine Learning Research* 3, 2002) for certain outcomes. It is not
+/// proved here that exploring in this way comes to an end.
+///
+/// Everything can be computed. Counting a record updates two hash tables for each
+/// experience. Estimating every transition takes $|S|^2 |A|$ look-ups, so the model
+/// suits small sets of states. The test makes at most the given number of moves,
+/// and searches a list of the states met at each. To compute with rational numbers
+/// import [`theory@Arithmetic.Rational.Order`] as well, which puts fractions in
+/// lowest terms.
+theory MachineLearning.Reinforcement.Models.Empirical where
+
+open import Algebra.BigOperators.FiniteSet as FiniteOperators
+open import Algebra.BigOperators.List as ListOperators
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Analysis.Probability.Finite.Empirical
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Cast
+open import Arithmetic.Natural.Cast.Order
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+import Data.Hash.Entries as Entries
+open import Data.Hash.Map as Map
+open import Data.Hash.Probing.Basic
+import Data.Hash.Probing.Insertion as Insertion
+open import Data.List.Basic
+open import Data.List.Deduplicate as Deduplicate
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Product.Basic as Product
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import MachineLearning.Reinforcement.Basic
+open import MachineLearning.Reinforcement.Greedy
+import MachineLearning.Reinforcement.Models.Accuracy
+open import MachineLearning.Reinforcement.Returns.MonteCarlo as MonteCarlo
+open import MachineLearning.Reinforcement.TemporalDifference.Basic
+open import MachineLearning.Reinforcement.TemporalDifference.Convergence
+open import Order.Linear
+open import Sets.Finite.Index
+open import Sets.Finite.Set
+open import Sets.Set.Basic
+
+/// Counting what was recorded.
+section Counts
+
+/// What a record says about each action in each state, and about each state that
+/// it led to. Every entry holds the number of times and the total reward.
+structure tally σ τ β = Tally
+  /// For each state and action, how often it was tried and what it earned.
+  outcomes : hash_map (σ × τ) (observed β),
+  /// For each state, action and next state, how often this was seen and what it
+  /// earned.
+  arrivals : hash_map ((σ × τ) × σ) (observed β)
+
+/// The state in which an experience ends: its arrival, or `final` when the episode
+/// ended.
+def landing : σ → experience κ σ β → σ where
+  landing final step = default final (arrival step)
+
+/// The counts of a record. The end of an episode counts as an arrival in `final`.
+def tally_steps : (eq σ, eq τ, hashable σ, hashable τ, additive_monoid β) ⇒
+    σ → list (experience (σ × τ) σ β) → tally σ τ β where
+  tally_steps final steps =
+    Tally (foldl observe Map.empty [(key step, gain step) | step ← steps])
+      (foldl observe Map.empty [((key step, landing final step), gain step) | step ← steps])
+
+/// How often a table has seen a key.
+def attempts : (eq κ, hashable κ, zero β) ⇒ hash_map κ (observed β) → κ → ℕ where
+  attempts table k = MonteCarlo.count (seen table k)
+
+/// The experiences of a record with a given key.
+def taken : eq κ ⇒ list (experience κ ν β) → κ → list (experience κ ν β) where
+  taken steps k = [step | step ← steps, key step == k]
+
+/// The worths listed for a key, when the keys and worths are read from a list.
+lemma worths_read:
+  fixes κ : {eq}
+    and read : α → κ
+    and worth : α → β
+  shows worths [(read x, worth x) | x ← xs] k = [worth x | x ← xs, read x == k]
+proof (induct xs)
+  case Nil
+  show ?case
+    by (simp add: worths.def)
+next
+  case (Cons first rest)
+  then show ?case
+    by (cases (read first = k)) (auto simp: worths.def)
+qed
+
+/// What a table filled from a list holds.
+lemma seen_filled:
+  fixes κ : {eq, hashable}
+    and β : {additive_monoid}
+    and read : α → κ
+    and worth : α → β
+  shows seen (foldl observe Map.empty [(read x, worth x) | x ← xs]) k =
+    Observed (length [x | x ← xs, read x == k]) (Σx ← [x | x ← xs, read x == k]. worth x)
+proof -
+  have start: seen (Map.empty : hash_map κ (observed β)) k = Observed 0 0
+    by (simp add: seen.def Entries.lookup_empty)
+  have list: [worth x | x ← xs, read x == k] = [worth x | x ← [x | x ← xs, read x == k]]
+    by (induct xs) auto
+  have totals: (Σw ← [worth x | x ← chosen]. w) = (Σx ← chosen. worth x) for chosen
+    by (induct chosen) auto
+  show ?thesis
+    using seen_foldl[where pairs = [(read x, worth x) | x ← xs] and state = k, OF well_formed_empty]
+    by (simp add: start additive_monoid.left_zero worths_read list totals)
+qed
+
+/// The experiences with one key that end in one state.
+lemma taken_landing:
+  fixes σ τ : {eq}
+    and steps : list (experience (σ × τ) σ β)
+  shows [step | step ← steps, (key step, landing final step) == (k, next_state)] =
+    [step | step ← taken steps k, landing final step == next_state]
+proof (induct steps)
+  case Nil
+  show ?case
+    by (simp add: taken.def)
+next
+  case (Cons first rest)
+  then show ?case
+    by (cases (key first = k); cases (landing final first = next_state)) (auto simp: taken.def)
+qed
+
+/// **The counts are those of the record**: how often a state and action were
+/// tried, what they earned in total, and how often they led to each state.
+theorem tally_steps_seen:
+  fixes σ τ : {eq, hashable}
+    and β : {additive_monoid}
+    and steps : list (experience (σ × τ) σ β)
+  shows attempts (outcomes (tally_steps final steps)) k = length (taken steps k) ∧
+    total (seen (outcomes (tally_steps final steps)) k) = (Σstep ← taken steps k. gain step) ∧
+    attempts (arrivals (tally_steps final steps)) (k, next_state) =
+      length [step | step ← taken steps k, landing final step == next_state]
+by (simp add: tally_steps.def attempts.def seen_filled taken_landing; simp add: taken.def)
+
+/// How often a state and action were tried, and what they earned.
+lemma tally_steps_outcomes:
+  fixes σ τ : {eq, hashable}
+    and β : {additive_monoid}
+    and steps : list (experience (σ × τ) σ β)
+  shows attempts (outcomes (tally_steps final steps)) k = length (taken steps k) ∧
+    total (seen (outcomes (tally_steps final steps)) k) = (Σstep ← taken steps k. gain step)
+using tally_steps_seen[where next_state = final]
+by blast
+
+/// How often a state and action led to a state.
+lemma tally_steps_arrivals:
+  fixes σ τ : {eq, hashable}
+    and β : {additive_monoid}
+    and steps : list (experience (σ × τ) σ β)
+  shows attempts (arrivals (tally_steps final steps)) (k, next_state) =
+    length [step | step ← taken steps k, landing final step == next_state]
+using tally_steps_seen
+by blast
+
+/// A key was tried exactly when the record has an experience with it.
+lemma taken_nothing:
+  fixes κ : {eq}
+    and steps : list (experience κ ν β)
+  shows taken steps k = [] ⇔ ∀step. step ∈ steps ⇒ key step ≠ k
+proof (induct steps)
+  case Nil
+  show ?case
+    by (simp add: taken.def)
+next
+  case (Cons first rest)
+  then show ?case
+    by (cases (key first = k)) (auto simp: taken.def)
+qed
+
+/// Whether a state and action were tried.
+def recorded : (eq σ, eq τ, hashable σ, hashable τ, zero β) ⇒ tally σ τ β → σ → τ → bool where
+  recorded counts state action = attempts (outcomes counts) (state, action) ≠? 0
+
+/// A state and action were tried exactly when the record has an experience with
+/// them.
+lemma recorded_step:
+  fixes σ τ : {eq, hashable}
+    and β : {additive_monoid}
+    and steps : list (experience (σ × τ) σ β)
+  shows recorded (tally_steps final steps) state action = True ⇔ ∃step. step ∈ steps ∧ key step = (state, action)
+proof (cases (taken steps (state, action)))
+  case Nil
+  have none: ∀step. step ∈ steps ⇒ key step ≠ (state, action)
+    using Nil
+    by (simp only: taken_nothing)
+  show ?thesis
+    using none
+    by (auto simp: recorded.def tally_steps_outcomes Nil)
+next
+  case (Cons first rest)
+  have first ∈ taken steps (state, action)
+    by (simp add: Cons)
+  then have first ∈ steps ∧ key first = (state, action)
+    by (auto simp: taken.def)
+  then show ?thesis
+    by (auto simp: recorded.def tally_steps_outcomes Cons)
+qed
+
+/// The estimates.
+section Estimates
+
+context includes Notation where
+  /// The reward is zero in `final`. Elsewhere it is the mean recorded reward
+  /// for this state and action, or `guess` if the action has never been tried.
+  def estimated_reward : (eq σ, eq τ, hashable σ, hashable τ, field β) ⇒
+      σ → β → tally σ τ β → σ → τ → β where
+    estimated_reward final guess counts state action =
+      let tries = attempts (outcomes counts) (state, action) in
+      if state == final then 0
+      else if tries == 0 then guess
+      else total (seen (outcomes counts) (state, action)) / ↑tries
+
+  /// The frequency with which an action led from one state to another. From
+  /// `final`, and for an action that was never tried, the next state is `final`.
+  ///
+  /// The frequencies form a probability distribution in the estimated model.
+  /// They need not equal the transition probabilities of the original process.
+  def estimated_transition : (eq σ, eq τ, hashable σ, hashable τ, field β) ⇒
+      σ → tally σ τ β → σ → τ → σ → β where
+    estimated_transition final counts state action next_state =
+      let tries = attempts (outcomes counts) (state, action) in
+      if state == final || tries == 0 then (if next_state == final then 1 else 0)
+      else ↑attempts (arrivals counts) ((state, action), next_state) / ↑tries
+
+  /// The estimated probabilities are not negative.
+  theorem estimated_transition_nonnegative:
+    fixes σ τ : {eq, hashable}
+      and β : {linear_ordered_field}
+      and counts : tally σ τ β
+    shows 0 ≤ (estimated_transition final counts state action next_state : β)
+  proof -
+    let ?tries = attempts (outcomes counts) (state, action)
+    have 0 ≤ (↑attempts (arrivals counts) ((state, action), next_state) / ↑?tries : β)
+      by (rule divide_nonneg; rule cast_nonnegative)
+    then show ?thesis
+      by (cases (state == final || ?tries == 0); cases (next_state = final))
+        (auto simp: estimated_transition.def let_in.def zero_le_one)
+  qed
+
+  /// The estimated probabilities of each action in each state add up to one,
+  /// whatever was recorded. So the estimates form a decision process for any
+  /// discount that is at least 0 and below 1, and every algorithm for decision
+  /// processes applies to it.
+  theorem estimated_transition_total:
+    fixes σ : {finite_index, eq, hashable}
+      and τ : {eq, hashable}
+      and β : {linear_ordered_field}
+      and steps : list (experience (σ × τ) σ β)
+    shows (Σnext_state ∈ indices.
+        (estimated_transition final (tally_steps final steps) state action next_state : β)) = 1
+  proof (cases (state == final || length (taken steps (state, action)) == 0))
+    case True
+    have certain: estimated_transition final (tally_steps final steps) state action next_state =
+        (if next_state == final then 1 else 0 : β)
+        for next_state
+      by (simp only: estimated_transition.def let_in.def tally_steps_outcomes tally_steps_arrivals True bool.case.simps)
+    have others: ∀next_state ∈ elements indices. next_state ≠ final ⇒ (if next_state == final then 1 else 0 : β) = 0
+      by auto
+    show ?thesis
+      using FiniteOperators.sum_at_member[OF index_member others]
+      by (simp only: certain; simp)
+  next
+    case False
+    let ?taken = taken steps (state, action)
+    have tried: 0 < length ?taken
+      using False
+      by (cases (length ?taken)) auto
+    have nonzero: (↑length ?taken : β) ≠ 0
+      by (rule cast_nonzero[OF tried])
+    have each: estimated_transition final (tally_steps final steps) state action next_state =
+        (↑length [step | step ← ?taken, landing final step == next_state] / ↑length ?taken : β)
+        for next_state
+      by (simp only: estimated_transition.def let_in.def tally_steps_outcomes tally_steps_arrivals False
+        bool.case.simps)
+    have covered: ∀step. step ∈ ?taken ⇒ landing final step ∈ elements (indices : finite_set σ)
+      by (blast intro: index_member)
+    have reflects: ∀step. step ∈ ?taken ⇒ ∀next_state ∈ elements indices.
+        lift (landing final step == next_state) ⇔ landing final step = next_state
+      by auto
+    have parts: (Σnext_state ∈ indices. (↑length [step | step ← ?taken, landing final step == next_state] : β)) =
+        ↑length ?taken
+      using empirical_count_partition[where samples = ?taken and carrier = (indices : finite_set σ)
+        and observe = landing final and same = (λstep next_state. landing final step == next_state),
+        OF covered reflects]
+      by simp
+    show ?thesis
+      by (simp only: each fraction.def FiniteOperators.sum_mul[symmetric] parts;
+        rule mul_inverse_cancel[OF nonzero])
+  qed
+end
+
+/// What the estimates are worth when outcomes are certain.
+section Certain outcomes
+
+context TabularDecisionProcess where
+  /// An experience reports the process when it gives the reward of its action and
+  /// the state that the action certainly leads to, `final` at the end of an
+  /// episode. This is a certain outcome ([`DecisionProcess.certain_outcome`]) when
+  /// `final` is the terminal state in which every episode ends.
+  def reported : σ → experience (σ × τ) σ β → prop where
+    reported final step = let (state, action) = key step in
+      gain step = reward state action ∧ transition state action (landing final step) = 1
+end
+
+/// A decision process together with a record of certain outcomes in it. In the
+/// state `final` nothing more happens, and `guess` is the reward that the model
+/// supposes for an action that was never tried.
+locale RecordedProcess = TabularDecisionProcess transition reward discount fallback +
+    fixes σ τ : {finite_index, eq, hashable}
+      and β : {linear_ordered_field}
+      and transition : σ → τ → σ → β
+      and reward : σ → τ → β
+      and discount : β
+      and fallback : τ
+      and final : σ
+      and guess : β
+      and steps : list (experience (σ × τ) σ β)
+  assumes ended: terminal final
+      and certain: ∀step. step ∈ steps ⇒ reported final step
+
+context RecordedProcess where
+  include Notation
+
+  /// The process estimated from the record.
+  sublocale Model: DecisionProcess (estimated_transition final (tally_steps final steps))
+      (estimated_reward final guess (tally_steps final steps)) discount fallback
+    by (blast intro: estimated_transition_nonnegative estimated_transition_total
+      TabularDecisionProcess.DecisionProcess.discount_nonnegative TabularDecisionProcess.DecisionProcess.discount_below)
+
+  /// Experiences with the same state and action report the same reward and the same
+  /// next state.
+  lemma recorded_alike:
+    assumes recorded: step ∈ steps
+        and place: key step = (state, action)
+        and other_taken: other ∈ taken steps (state, action)
+      shows gain other = reward state action ∧ landing final other = landing final step
+  proof -
+    have other_recorded: other ∈ steps
+     and other_place: key other = (state, action)
+      using other_taken
+      by (auto simp: taken.def)
+    have here: transition state action (landing final step) = 1
+      using certain recorded
+      by (auto simp: reported.def place)
+    have there: gain other = reward state action ∧ transition state action (landing final other) = 1
+      using certain other_recorded
+      by (auto simp: reported.def other_place)
+    have landing final other = landing final step
+    proof (cases (landing final other = landing final step))
+      case True
+      then show ?thesis
+        by (exact this)
+    next
+      case False
+      show ?thesis
+        using certain_transition_other[OF here False] there
+        by simp
+    qed
+    then show ?thesis
+      using there
+      by blast
+  qed
+
+  /// **The estimates are exact where something was recorded.**
+  theorem estimated_exact:
+    assumes recorded: step ∈ steps
+        and place: key step = (state, action)
+        and continuing: state ≠ final
+      shows estimated_reward final guess (tally_steps final steps) state action = reward state action ∧
+        estimated_transition final (tally_steps final steps) state action next_state =
+          transition state action next_state
+  proof -
+    let ?taken = taken steps (state, action)
+    have alike: gain other = reward state action ∧ landing final other = landing final step
+        if other ∈ ?taken for other
+      by (rule recorded_alike[OF recorded place that])
+    have tried: 0 < length ?taken
+    proof -
+      have ?taken ≠ []
+        using recorded place
+        by (simp only: taken_nothing; blast)
+      then show ?thesis
+        by (cases ?taken) auto
+    qed
+    have some: (length ?taken == 0) = False
+      using tried
+      by (cases (length ?taken)) auto
+    have elsewhere: (state == final) = False
+      using continuing
+      by simp
+    have nonzero: (↑length ?taken : β) ≠ 0
+      by (rule cast_nonzero[OF tried])
+    have reward_exact: estimated_reward final guess (tally_steps final steps) state action = reward state action
+    proof -
+      have (Σother ← ?taken. gain other) = (Σother ← ?taken. reward state action)
+        by (rule ListOperators.sum_congruence) (blast dest: alike)
+      then have earned: (Σother ← ?taken. gain other) = ↑length ?taken ⋅ reward state action
+        by (simp only: ListOperators.sum_constant multiply_by_cast)
+      show ?thesis
+        using nonzero
+        by (simp only: estimated_reward.def let_in.def tally_steps_outcomes some elsewhere bool.case.simps earned;
+          field)
+    qed
+    have reached: transition state action (landing final step) = 1
+      using certain recorded
+      by (auto simp: reported.def place)
+    have transition_exact: estimated_transition final (tally_steps final steps) state action next_state =
+        transition state action next_state
+    proof -
+      have all: [other | other ← chosen, landing final other == landing final step] = chosen
+          if ∀other. other ∈ chosen ⇒ landing final other = landing final step
+          for chosen : list (experience (σ × τ) σ β)
+        using that
+        by (induct chosen) auto
+      have none: [other | other ← chosen, landing final other == next_state] = []
+          if ∀other. other ∈ chosen ⇒ landing final other = landing final step
+         and next_state ≠ landing final step
+          for chosen : list (experience (σ × τ) σ β)
+        using that
+        by (induct chosen) auto
+      have same: ∀other. other ∈ ?taken ⇒ landing final other = landing final step
+        by (blast dest: alike)
+      show ?thesis
+      proof (cases (next_state = landing final step))
+        case True
+        show ?thesis
+          by (simp only: estimated_transition.def let_in.def tally_steps_outcomes
+            tally_steps_arrivals some elsewhere True all[OF same] reached; simp add: fraction.def nonzero)
+      next
+        case False
+        show ?thesis
+          by (simp only: estimated_transition.def let_in.def tally_steps_outcomes
+            tally_steps_arrivals some elsewhere none[OF same False] certain_transition_other[OF reached False];
+            simp add: fraction.def)
+      qed
+    qed
+    show ?thesis
+      using reward_exact transition_exact
+      by blast
+  qed
+
+  /// The action values of the model are the true ones for what was recorded.
+  lemma recorded_action_value:
+      fixes V : σ → β
+    assumes tried: recorded (tally_steps final steps) state action = True
+        and continuing: state ≠ final
+      shows Model.action_value V state action = action_value V state action
+  proof -
+    obtain step where present: step ∈ steps
+                  and place: key step = (state, action)
+      using tried
+      by (simp only: recorded_step; blast)
+    have same: estimated_reward final guess (tally_steps final steps) state action = reward state action ∧
+        estimated_transition final (tally_steps final steps) state action next_state =
+          transition state action next_state
+        for next_state
+      by (rule estimated_exact[OF present place continuing])
+    have earned: estimated_reward final guess (tally_steps final steps) state action = reward state action
+      using same
+      by blast
+    have moved: estimated_transition final (tally_steps final steps) state action next_state =
+        transition state action next_state
+        for next_state
+      using same
+      by blast
+    show ?thesis
+      by (simp only: Model.action_value.def action_value.def earned moved)
+  qed
+
+  /// An action that was never tried is worth `guess` in the model, and then the
+  /// discounted value of `final`.
+  lemma unrecorded_action_value:
+      fixes V : σ → β
+    assumes untried: recorded (tally_steps final steps) state action = False
+        and continuing: state ≠ final
+      shows Model.action_value V state action = guess + discount ⋅ V final
+  proof -
+    have zero: (attempts (outcomes (tally_steps final steps)) (state, action) == 0) = True
+      using untried
+      by (cases (attempts (outcomes (tally_steps final steps)) (state, action) == 0)) (auto simp: recorded.def)
+    have elsewhere: (state == final) = False
+      using continuing
+      by simp
+    have moved: estimated_transition final (tally_steps final steps) state action final = 1
+      by (simp add: estimated_transition.def let_in.def zero)
+    have supposed: estimated_reward final guess (tally_steps final steps) state action = guess
+      by (simp only: estimated_reward.def let_in.def zero elsewhere bool.case.simps)
+    show ?thesis
+      by (simp only: Model.certain_action_value[OF moved] supposed)
+  qed
+
+  /// The model also ends in `final`.
+  lemma model_ended:
+    shows Model.terminal final
+  by (simp add: Model.terminal.def estimated_reward.def estimated_transition.def let_in.def)
+end
+
+/// Optimism: what was never tried is supposed to be good.
+section Optimism
+
+context RecordedProcess where
+  /// **The optimistic model puts no state too low.** If `guess` is at least the optimal
+  /// value of every action that was never tried, then no state is worth more than
+  /// the model says. So acting greedily in the model either earns what the model
+  /// says or tries something new. This is the principle of the algorithm R-MAX
+  /// (Brafman and Tennenholtz 2002), for certain outcomes.
+  theorem optimistic_estimate:
+      fixes optimal estimate : σ → β
+    assumes fixed: bellman optimal = optimal
+        and model_fixed: Model.bellman estimate = estimate
+        and hopeful: ∀state action. state ≠ final ⇒ recorded (tally_steps final steps) state action = False ⇒
+              action_value optimal state action ≤ guess
+      shows ∀state. optimal state ≤ estimate state
+  proof (rule Model.bellman_subsolution[OF model_fixed]; intro)
+    fix state : σ
+    have finished: optimal final = 0
+      by (rule terminal_value[OF fixed ended])
+    show optimal state ≤ Model.bellman optimal state
+    proof (cases (state = final))
+      case True
+      have Model.action_value optimal final fallback = 0
+        by (simp add: Model.terminal_action_value[OF model_ended] finished)
+      then show ?thesis
+        using Model.fallback_le_bellman[of optimal final]
+        by (simp add: True finished)
+    next
+      case False
+      note continuing = False
+      have bellman optimal state ≤ Model.bellman optimal state
+      proof (rule bellman_le; intro)
+        fix action : τ
+        show action_value optimal state action ≤ Model.bellman optimal state
+        proof (cases (recorded (tally_steps final steps) state action))
+          case True
+          show ?thesis
+            using Model.action_le_bellman[of optimal state action]
+            by (simp only: recorded_action_value[OF True continuing])
+        next
+          case False
+          have untried: recorded (tally_steps final steps) state action = False
+            using False
+            by blast
+          have action_value optimal state action ≤ guess
+            using hopeful continuing untried
+            by blast
+          moreover have Model.action_value optimal state action = guess
+            by (simp add: unrecorded_action_value[OF untried continuing] finished)
+          ultimately show ?thesis
+            using Model.action_le_bellman[of optimal state action]
+            by arith
+        qed
+      qed
+      then show ?thesis
+        by (simp only: fixed)
+    qed
+  qed
+
+  /// A guess that is always high enough: the largest reward, earned for ever.
+  lemma hopeful_guess:
+      fixes optimal : σ → β
+        and largest : β
+    assumes fixed: bellman optimal = optimal
+        and bounded: ∀state action. reward state action ≤ largest
+      shows action_value optimal state action ≤ largest / (1 - discount)
+  proof -
+    let ?total = largest / (1 - discount)
+    have shift_law: ∀U W shift state. (∀next_state. U next_state ≤ W next_state + shift) ⇒
+        bellman U state ≤ bellman W state + discount ⋅ shift
+      by (auto intro: bellman_shift)
+    have constant: action_value (λother. ?total) place choice = reward place choice + discount ⋅ ?total
+        for place choice
+      by (simp only: action_value.def FiniteOperators.sum_mul[symmetric] transition_total
+        multiplicative_monoid.left_one)
+    have above: ∀place. bellman (λother. ?total) place ≤ ?total
+    proof
+      fix place : σ
+      show bellman (λother. ?total) place ≤ ?total
+      proof (rule bellman_le; intro)
+        fix choice : τ
+        show action_value (λother. ?total) place choice ≤ ?total
+          using bounded[of place choice] discounted_shift[of largest]
+          by (simp only: constant; arith)
+      qed
+    qed
+    have upper: ∀place. optimal place ≤ ?total
+      by (rule supersolution_above_fixed_point[OF shift_law fixed above])
+    have action_value optimal state action ≤ optimal state
+      using action_le_bellman[of optimal state action]
+      by (simp only: fixed)
+    then show ?thesis
+      using upper[of state]
+      by arith
+  qed
+
+  /// A set of states that a policy does not leave, as far as the record shows: in
+  /// each of them, apart from `final`, the action of the policy was tried, and led
+  /// to `final` or back into the set. The set is given by a Boolean test.
+  def recorded_region : (σ → τ) → (σ → bool) → prop where
+    recorded_region policy region = ∀state. region state = True ⇒ state ≠ final ⇒
+      ∃step. step ∈ steps ∧ key step = (state, policy state) ∧
+        (landing final step = final ∨ region (landing final step) = True)
+
+  /// **When to stop exploring.** Suppose that `guess` is high enough for
+  /// [`optimistic_estimate`], that the policy is greedy in the model, and that it
+  /// does not leave a set of states as far as the record shows. Then the policy has
+  /// the optimal value at every state of that set, and the model says exactly what
+  /// that value is, although other actions, and other states, may never have been
+  /// tried. Nothing is said about the value of the policy at other states.
+  theorem recorded_region_optimal:
+      fixes optimal estimate value : σ → β
+        and policy : σ → τ
+        and region : σ → bool
+    assumes fixed: bellman optimal = optimal
+        and model_fixed: Model.bellman estimate = estimate
+        and hopeful: ∀state action. state ≠ final ⇒ recorded (tally_steps final steps) state action = False ⇒
+              action_value optimal state action ≤ guess
+        and chosen: Model.greedy policy estimate
+        and evaluated: policy_bellman policy value = value
+        and kept: recorded_region policy region
+        and inside: region state = True
+      shows value state = optimal state ∧ estimate state = optimal state
+  proof -
+    let ?mixed = λplace. if region place then estimate place else value place
+    have high: ∀place. optimal place ≤ estimate place
+      by (rule optimistic_estimate[OF fixed model_fixed hopeful])
+    have low: ∀place. value place ≤ optimal place
+      by (rule policy_value_le_optimal[OF evaluated fixed])
+    have finished: value final = 0
+      by (rule terminal_policy_value[OF evaluated ended])
+    have model_finished: estimate final = 0
+      by (rule Model.terminal_value[OF model_fixed model_ended])
+    have dominates: ∀place. value place ≤ ?mixed place + 0
+    proof
+      fix place : σ
+      show value place ≤ ?mixed place + 0
+        using high[of place] low[of place]
+        by (cases (region place)) (simp; arith)
+    qed
+    have shift_law: ∀U W shift state. (∀next_state. U next_state ≤ W next_state + shift) ⇒
+        policy_bellman policy U state ≤ policy_bellman policy W state + discount ⋅ shift
+      by (simp only: policy_bellman.def; auto intro: action_value_shift)
+    have below: ∀place. ?mixed place ≤ policy_bellman policy ?mixed place
+    proof
+      fix place : σ
+      show ?mixed place ≤ policy_bellman policy ?mixed place
+      proof (cases (region place))
+        case False
+        have policy_bellman policy value place ≤ policy_bellman policy ?mixed place + discount ⋅ 0
+          using shift_law dominates
+          by blast
+        then show ?thesis
+          by (simp add: evaluated False)
+      next
+        case True
+        note within = True
+        show ?thesis
+        proof (cases (place = final))
+          case True
+          have nothing: ?mixed final = 0
+            by (cases (region final)) (auto simp: finished model_finished)
+          show ?thesis
+            by (simp only: True policy_bellman.def terminal_action_value[OF ended] nothing; simp)
+        next
+          case False
+          obtain step where present: step ∈ steps
+                        and taken_there: key step = (place, policy place)
+                        and stays: landing final step = final ∨ region (landing final step) = True
+            using kept within False
+            by (simp only: recorded_region.def; blast)
+          have tried: recorded (tally_steps final steps) place (policy place) = True
+            using present taken_there
+            by (simp only: recorded_step; blast)
+          have reached: transition place (policy place) (landing final step) = 1
+            using certain present
+            by (auto simp: reported.def taken_there)
+          have agrees: ?mixed (landing final step) = estimate (landing final step)
+            using stays
+            by (cases (region (landing final step))) (auto simp: finished model_finished)
+          have Model.action_value estimate place (policy place) = estimate place
+            using chosen
+            by (simp only: Model.greedy.def model_fixed)
+          then have action_value estimate place (policy place) = estimate place
+            by (simp only: recorded_action_value[OF tried False])
+          then have action_value ?mixed place (policy place) = estimate place
+            by (simp only: certain_action_value[OF reached] agrees)
+          then show ?thesis
+            by (simp add: policy_bellman.def within)
+        qed
+      qed
+    qed
+    have above: ∀place. ?mixed place ≤ value place
+      by (rule subsolution_below_fixed_point[OF shift_law evaluated below])
+    have estimate state ≤ value state
+      using above[of state]
+      by (simp only: inside bool.case.simps)
+    then have optimal state ≤ value state ∧ estimate state ≤ optimal state
+      using high[of state] low[of state]
+      by arith
+    then show ?thesis
+      using high[of state] low[of state]
+      by (auto intro: order.antisym)
+  qed
+
+  /// A greedy policy in the optimistic model is optimal everywhere if its
+  /// chosen action has been tried in every state other than `final`.
+  theorem recorded_policy_optimal:
+      fixes optimal estimate value : σ → β
+        and policy : σ → τ
+    assumes fixed: bellman optimal = optimal
+        and model_fixed: Model.bellman estimate = estimate
+        and hopeful: ∀state action. state ≠ final ⇒ recorded (tally_steps final steps) state action = False ⇒
+              action_value optimal state action ≤ guess
+        and chosen: Model.greedy policy estimate
+        and evaluated: policy_bellman policy value = value
+        and tried: ∀state. state ≠ final ⇒ recorded (tally_steps final steps) state (policy state) = True
+      shows value = optimal ∧ estimate = optimal
+  proof -
+    have kept: recorded_region policy (λstate. True)
+      using tried
+      by (simp add: recorded_region.def recorded_step)
+    have each: value state = optimal state ∧ estimate state = optimal state for state
+      by (rule recorded_region_optimal[OF fixed model_fixed hopeful chosen evaluated kept]) simp
+    have value = optimal
+      using each
+      by (ext; blast)
+    moreover have estimate = optimal
+      using each
+      by (ext; blast)
+    ultimately show ?thesis
+      by blast
+  qed
+end
+
+/// Deciding when to stop.
+section Stopping
+
+/// Where each action was last seen to lead from each state.
+def last_landings : (eq σ, eq τ, hashable σ, hashable τ) ⇒
+    σ → list (experience (σ × τ) σ β) → hash_map (σ × τ) σ where
+  last_landings final steps = foldl (λtable step. Map.insert table (key step) (landing final step)) Map.empty steps
+
+/// Follow a policy through what was recorded, for at most the given number of
+/// moves. The answer is `True` when it comes to `final` or to a state that it has
+/// already met, and `False` when its action was never tried in a state that it
+/// comes to, or when the moves run out. With as many moves as there are states
+/// they cannot run out, for then some state is met twice.
+fun path_recorded : (eq σ, eq τ, hashable σ, hashable τ) ⇒
+    σ → hash_map (σ × τ) σ → (σ → τ) → ℕ → list σ → σ → bool where
+  path_recorded final landings policy Zero met state = state == final || Deduplicate.contains state met |
+  path_recorded final landings policy (Suc moves) met state =
+    (if state == final || Deduplicate.contains state met then True
+     else case lookup landings (state, policy state) of
+       Nothing ⇒ False
+     | Just next_state ⇒ path_recorded final landings policy moves (state # met) next_state)
+
+/// A table filled with landings holds what it held before or what was recorded.
+lemma landings_recorded:
+    fixes σ τ : {eq, hashable}
+      and steps : list (experience (σ × τ) σ β)
+      and start : hash_map (σ × τ) σ
+  assumes formed: well_formed start
+      and found: lookup (foldl (λtable step. Map.insert table (key step) (landing final step)) start steps) k =
+            Just next_state
+    shows (∃step. step ∈ steps ∧ key step = k ∧ landing final step = next_state) ∨ lookup start k = Just next_state
+using formed found
+proof (induct steps arbitrary: start)
+  case (Nil held)
+  then show ?case
+    by simp
+next
+  case (Cons first rest held)
+  have kept: well_formed (Map.insert held (key first) (landing final first))
+    by (rule Insertion.well_formed_insert[OF Cons.prems(1)])
+  have later: (∃step. step ∈ rest ∧ key step = k ∧ landing final step = next_state) ∨
+      lookup (Map.insert held (key first) (landing final first)) k = Just next_state
+    using Cons.IH[OF kept] Cons.prems
+    by simp
+  show ?case
+  proof (cases (k = key first))
+    case True
+    then show ?thesis
+      using later
+      by (auto simp: Insertion.lookup_insert_same[OF Cons.prems(1)])
+  next
+    case False
+    show ?thesis
+      using later
+      by (auto simp: Insertion.lookup_insert_other[OF Cons.prems(1) False])
+  qed
+qed
+
+/// The table of the last landings holds only what was recorded.
+lemma last_landings_recorded:
+    fixes σ τ : {eq, hashable}
+      and steps : list (experience (σ × τ) σ β)
+  assumes found: lookup (last_landings final steps) k = Just next_state
+    shows ∃step. step ∈ steps ∧ key step = k ∧ landing final step = next_state
+using landings_recorded[where steps = steps and k = k and next_state = next_state, OF well_formed_empty] found
+by (simp add: last_landings.def Entries.lookup_empty)
+
+context RecordedProcess where
+  /// The states of a path that was followed to its end, with those met before it.
+  lemma path_recorded_states:
+      fixes met : list σ
+        and policy : σ → τ
+    assumes followed: path_recorded final (last_landings final steps) policy moves met state = True
+      shows ∃path : list σ. (∀place. place ∈ met ⇒ place ∈ path) ∧ (state = final ∨ state ∈ path) ∧
+        ∀place. place ∈ path ⇒ place ∈ met ∨ place = final ∨
+          ∃step. step ∈ steps ∧ key step = (place, policy place) ∧
+            (landing final step = final ∨ landing final step ∈ path)
+  using followed
+  proof (induct moves arbitrary: met state)
+    case (Zero behind now)
+    then have now = final ∨ now ∈ behind
+      by (cases (now = final)) auto
+    then show ?case
+      by blast
+  next
+    case (Suc left behind now)
+    show ?case
+    proof (cases (now == final || Deduplicate.contains now behind))
+      case True
+      then have now = final ∨ now ∈ behind
+        by (cases (now = final)) auto
+      then show ?thesis
+        by blast
+    next
+      case False
+      show ?thesis
+      proof (cases (lookup (last_landings final steps) (now, policy now)))
+        case Nothing
+        then show ?thesis
+          using Suc.prems
+          by (simp add: False)
+      next
+        case (Just next_state)
+        have further: path_recorded final (last_landings final steps) policy left (now # behind) next_state = True
+          using Suc.prems
+          by (simp add: False Just)
+        obtain path : list σ where earlier: ∀place. place ∈ now # behind ⇒ place ∈ path
+                               and arrived: next_state = final ∨ next_state ∈ path
+                               and explained: ∀place. place ∈ path ⇒ place ∈ now # behind ∨ place = final ∨
+                                     (∃step. step ∈ steps ∧ key step = (place, policy place) ∧
+                                       (landing final step = final ∨ landing final step ∈ path))
+          using Suc.IH[OF further]
+          by blast
+        obtain step where present: step ∈ steps
+                      and taken_here: key step = (now, policy now)
+                      and landed: landing final step = next_state
+          using last_landings_recorded[OF Just]
+          by blast
+        have here: ∃step. step ∈ steps ∧ key step = (now, policy now) ∧
+            (landing final step = final ∨ landing final step ∈ path)
+          using present taken_here landed arrived
+          by blast
+        have member: now ∈ path
+          using earlier
+          by auto
+        have old: ∀place. place ∈ behind ⇒ place ∈ path
+          using earlier
+          by auto
+        have new: ∀place. place ∈ path ⇒ place ∈ behind ∨ place = final ∨
+            (∃step. step ∈ steps ∧ key step = (place, policy place) ∧
+              (landing final step = final ∨ landing final step ∈ path))
+        proof intro
+             fix place : σ
+          assume on_path: place ∈ path
+          show place ∈ behind ∨ place = final ∨
+              (∃step. step ∈ steps ∧ key step = (place, policy place) ∧
+                (landing final step = final ∨ landing final step ∈ path))
+          proof (cases (place = now))
+            case True
+            show ?thesis
+              using here
+              by (simp only: True; blast)
+          next
+            case False
+            show ?thesis
+              using explained on_path False
+              by auto
+          qed
+        qed
+        show ?thesis
+          using old member new
+          by blast
+      qed
+    qed
+  qed
+
+  /// **The test is right.** If it says yes for the start, with a policy that is
+  /// greedy in the optimistic model, then the policy has the optimal value there,
+  /// and it is the value in the model. So a caller can stop exploring. If it says
+  /// no, nothing follows: the policy may still be optimal.
+  theorem path_recorded_optimal:
+      fixes optimal estimate value : σ → β
+        and policy : σ → τ
+    assumes fixed: bellman optimal = optimal
+        and model_fixed: Model.bellman estimate = estimate
+        and hopeful: ∀state action. state ≠ final ⇒ recorded (tally_steps final steps) state action = False ⇒
+              action_value optimal state action ≤ guess
+        and chosen: Model.greedy policy estimate
+        and evaluated: policy_bellman policy value = value
+        and followed: path_recorded final (last_landings final steps) policy moves [] start = True
+      shows value start = optimal start ∧ estimate start = optimal start
+  proof -
+    obtain path : list σ where begins: start = final ∨ start ∈ path
+                           and explained: ∀place. place ∈ path ⇒ place = final ∨
+                                 (∃step. step ∈ steps ∧ key step = (place, policy place) ∧
+                                   (landing final step = final ∨ landing final step ∈ path))
+      using path_recorded_states[OF followed]
+      by auto
+    have tested: (place == final || Deduplicate.contains place path) = True ⇔ place = final ∨ place ∈ path for place
+      by (cases (place = final)) auto
+    have kept: recorded_region policy (λplace. place == final || Deduplicate.contains place path)
+      using explained
+      by (simp only: recorded_region.def tested; blast)
+    have inside: (start == final || Deduplicate.contains start path) = True
+      using begins
+      by (simp only: tested)
+    show ?thesis
+      by (rule recorded_region_optimal[OF fixed model_fixed hopeful chosen evaluated kept inside])
+  qed
+end

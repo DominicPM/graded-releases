@@ -1,0 +1,1038 @@
+/// The core's handling of the propositional search's reports: assigned
+/// literals, decision levels, propagation and explanations.
+///
+/// A literal over an atom goes to the E-graph, which merges an equation's
+/// sides or the atom with $\top$ or $\bot$ ([`assigned_literal`]), and to
+/// the family that reasons about the atom; a literal over a private
+/// variable goes to the variable's owner. At a fixpoint of the search,
+/// [`settle`] closes the E-graph's merges and hands on their events: an
+/// observed atom reaching $\top$ or $\bot$, or an equation whose sides meet,
+/// becomes an implied literal, and equal or separated slot terms are
+/// reported to their family, equal ones with the cause of their merge, so
+/// that a family can keep each registered term of a class joined to the
+/// class's slot term by its own reasoning and request an equation only
+/// where that reasoning does not join them; an equation $a = a$ goes to
+/// the search as a
+/// unit clause instead ([`imply_node`]). The theories then propagate, and
+/// their requests are served ([`serve`]): clauses and observations go to the
+/// search, implied literals to the queue of implications, and equations
+/// the E-graph has made true are put on the trail as implied literals, so
+/// that a theory's clause may cite them. Nodes interned by a theory are
+/// internalised first, and receive their definitional clauses, since
+/// their polarities are unknown. The nodes that those clauses cite are
+/// internalised and defined in turn ([`internalise_defined`]), so that the
+/// theories register every node a definitional clause cites, even one
+/// interned before and not yet internalised.
+///
+/// The E-graph explains what it implied by congruence proofs over the
+/// literals justifying its merges ([`explain_graph`]): the clause is the
+/// implied literal and the negations of the cited literals, and its
+/// certificate concludes $0 = 1$, or $a = b$ against the hypothesis
+/// $a \ne b$, from the negations of the clause's literals, as
+/// `Logic.SMT.Certificate.Basic` reads `Congruence` leaves. An equation
+/// that the E-graph denies, because a false equation joins the classes of
+/// its sides, is explained by a proof of that equation's sides through the
+/// two classes and the denied equation ([`explain_denial`]). Merging $\top$
+/// with $\bot$ is a conflict, explained the same way ([`conflict_graph`]).
+/// Each such explanation is given only when the core's test of congruence
+/// clauses accepts it (`Logic.SMT.Core.Workspace.congruence_test`), as is
+/// the unit clause of an equation $a = a$; a refused one is counted
+/// ([`checked_reason`]). The congruences and literal transitivities of each
+/// explanation given count towards their dynamic Ackermann lemmas
+/// ([`counted`], `Logic.SMT.Core.Ackermann`). A theory explains what it implied itself;
+/// the families are asked in turn, from the owner of the literal's variable
+/// ([`explain_theory`]).
+///
+/// [`client`] assembles these answers into the propagator by which the
+/// search drives the core: a propagation gives the next implied literal,
+/// settling the core when none waits, and a final check accepts a complete
+/// assignment when the theories ask for nothing more. Every clause it hands
+/// to the search, as a lemma or as a reason, has no repeated literal
+/// ([`distinct_lemma`]), whichever family or the E-graph produced it: it
+/// loses its repeats when its leaf allows, and is refused otherwise.
+theory Logic.SMT.Core.Dispatch where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.List.Enumeration
+open import Data.List.Find
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Congruence.Proof as Congruence
+import Logic.Propositional.CNF.Basic as CNF
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Propagator
+import Logic.SMT.BitVector.Theory.Blast.Certificate as Blast
+import Logic.SMT.Certificate.Basic as Certificate
+import Logic.SMT.Core.Ackermann as Ackermann
+open import Logic.SMT.Core.Internalise
+open import Logic.SMT.Core.State
+open import Logic.SMT.Core.Theory
+open import Logic.SMT.Core.Workspace
+import Logic.SMT.EGraph.Backtrack as Backtrack
+open import Logic.SMT.EGraph.Basic
+import Logic.SMT.EGraph.Explain as Explain
+import Logic.SMT.EGraph.Merge as Merge
+open import Logic.SMT.EGraph.Query
+import Logic.SMT.Preprocess.Certificate as Preprocess
+import Logic.SMT.Preprocess.Equations as Equations
+import Logic.SMT.Preprocess.Tseitin as Tseitin
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Explanations.
+section Explanations
+
+/// The sides of an equation node applying the operator `o` to `xs`.
+fun equation_sides : operator → list ℕ → maybe (ℕ × ℕ) where
+  equation_sides Equal [a; b] = Just (a, b) |
+  equation_sides _ _ = Nothing
+
+/// The equation a literal asserts, for congruence explanations: $a = b$ for
+/// a true equation between `a` and `b`, and $t = \top$ or $t = \bot$ for a
+/// true or false atom `t`. A literal over a private variable asserts no
+/// equation; it gives $\top = \bot$, which no explanation cites.
+def hypothesis : workspace → ℕ → ℕ × ℕ where
+  hypothesis ws l =
+    (let negative = Literal.is_negative l in
+     case node_of_literal ws l of
+       Zero ⇒ (truth, falsity)
+     | Suc t ⇒
+         (case equation_sides (operator_of (terms ws) t) (arguments_of (terms ws) t) of
+            Just (a, b) ⇒ (if negative then (t, falsity) else (a, b))
+          | Nothing ⇒ (t, if negative then falsity else truth)))
+
+/// A bound on the explanation steps of a table's E-graph.
+def explanation_bound : table → ℕ where
+  explanation_bound terms = 4 ⋅ size terms + 4
+
+/// The clause of the literal `l` and the negations of the literals cited,
+/// with the congruence certificate whose steps are given.
+def implied_clause : ℕ → list ℕ → list Congruence.step → list ℕ × Certificate.leaf where
+  implied_clause l cited steps =
+    (l # List.map Literal.complement cited, Certificate.Congruence steps)
+
+/// Close a proof of $t = c$, the last of `n` steps, for a constant `c`,
+/// against the hypothesis $t = c'$ for the other constant: the closing
+/// steps conclude $0 = 1$.
+def close_constant : list Congruence.step → bool → list Congruence.step where
+  close_constant steps positive =
+    let n = length steps in
+    let closing =
+      (if positive then [Congruence.Symmetric (n - 1); Congruence.Transitive (Suc n) n]
+       else [Congruence.Symmetric n; Congruence.Transitive (Suc n) (n - 1)]) in
+    steps ++ (Congruence.Given Zero # closing)
+
+/// The reason for the literal `l` that the E-graph implied: the clause of
+/// `l` and the negations of the literals justifying it, with its
+/// congruence certificate, or `Nothing` when the explanation fails. A true
+/// equation is explained by the equation of its sides: the E-graph implies
+/// an equation atom true only when its sides join, and false only by a
+/// denial, which has its own reason ([`denial_reason`])
+/// (`Logic.SMT.EGraph.Basic.event`). Any other atom is explained by the
+/// equation of its class with $\top$ or $\bot$.
+def explain_graph : engine θ → ℕ → maybe (list ℕ × Certificate.leaf) where
+  explain_graph e l =
+    (let ws = work e in
+     let current = terms ws in
+     let positive = notb (Literal.is_negative l) in
+     let fuel = explanation_bound current in
+     case node_of_literal ws l of
+       Zero ⇒ Nothing
+     | Suc t ⇒
+         (case equation_sides (operator_of current t) (arguments_of current t) of
+            Just (a, b) ⇒
+              (if positive then
+                 case Explain.explain (graph e) current (hypothesis ws) a b 1 fuel of
+                   Nothing ⇒ Nothing
+                 | Just (cited, steps) ⇒ Just (implied_clause l cited steps)
+               else Nothing)
+          | Nothing ⇒
+              (let c = (if positive then truth else falsity) in
+               case Explain.explain (graph e) current (hypothesis ws) t c 1 fuel of
+                 Nothing ⇒ Nothing
+               | Just (cited, steps) ⇒
+                   Just (implied_clause l cited (close_constant steps positive)))))
+
+/// The reason code of the E-graph denying an equation $x = y$ because the
+/// false equation `f`, $a = b$, joins the classes of its sides: $2f + 3$
+/// when $x$ lies in the class of $a$, and $2f + 4$ when the sides are
+/// `crossed`, $x$ lying in the class of $b$.
+def denial_reason : ℕ → bool → ℕ where
+  denial_reason f crossed = 2 ⋅ f + (if crossed then 4 else 3)
+
+/// The reason for the literal `l` denying an equation $x = y$ that the
+/// E-graph implied because the false equation `f`, $a = b$, joins the
+/// classes of its sides, `crossed` or not as [`denial_reason`] records: the
+/// clause of `l`, of the equation `f` and of the negations of the literals
+/// cited, whose congruence certificate proves $a = b$ from the hypothesis
+/// $x = y$ through the two classes, against the hypothesis $a \ne b$.
+/// `Nothing` when the explanation fails. The orientation is the one
+/// recorded at the implication, since the two classes may have been
+/// merged since, so that the paths cite literals assigned before `l`.
+def explain_denial : engine θ → ℕ → ℕ → bool → maybe (list ℕ × Certificate.leaf) where
+  explain_denial e l f crossed =
+    (let ws = work e in
+     let current = terms ws in
+     let fuel = explanation_bound current in
+     case node_of_literal ws l of
+       Zero ⇒ Nothing
+     | Suc p ⇒
+         (case equation_sides (operator_of current p) (arguments_of current p) of
+            Nothing ⇒ Nothing
+          | Just (x, y) ⇒
+              (case equation_sides (operator_of current f) (arguments_of current f) of
+                 Nothing ⇒ Nothing
+               | Just (a, b) ⇒
+                   (let (c, d) = (if crossed then (y, x) else (x, y)) in
+                    case atom_code ws f of
+                      Zero ⇒ Nothing
+                    | Suc v ⇒
+                        (case Explain.explain_across (graph e) current (hypothesis ws) a c d b
+                                Zero crossed 2 fuel of
+                           Nothing ⇒ Nothing
+                         | Just (cited, steps) ⇒
+                             Just
+                               (l # Literal.positive v # List.map Literal.complement cited,
+                                Certificate.Congruence steps))))))
+
+/// The conflict of an E-graph that has merged $\top$ with $\bot$: the
+/// negations of the literals justifying the merge, with the congruence
+/// certificate concluding $0 = 1$.
+def conflict_graph : engine θ → maybe (list ℕ × Certificate.leaf) where
+  conflict_graph e =
+    (let ws = work e in
+     let current = terms ws in
+     case Explain.explain (graph e) current (hypothesis ws) truth falsity Zero
+            (explanation_bound current) of
+       Nothing ⇒ Nothing
+     | Just (cited, steps) ⇒
+         Just (List.map Literal.complement cited, Certificate.Congruence steps))
+
+/// Ask the theory solver for the family `f` for the reason of the literal
+/// `l`.
+fun explain_by : solver θ → engine θ → family → ℕ →
+    engine θ × maybe (list ℕ × Certificate.leaf) where
+  explain_by s (Engine work graph theories records queues view) f l =
+    let e = explain s theories graph f l work in
+    (Engine (explained_workspace e) graph (explained_state e) records queues view,
+     explained_reason e)
+
+/// Ask the families with indices from `i`, `remaining` of them, in turn,
+/// for the reason of the literal `l`, until one gives it.
+fun explain_from :
+    solver θ → engine θ → ℕ → ℕ → ℕ → engine θ × maybe (list ℕ × Certificate.leaf) where
+  explain_from s e l i Zero = (e, Nothing) |
+  explain_from s e l i (Suc remaining) =
+    (let (e', r) = explain_by s e (family_at i) l in
+     case r of
+       Nothing ⇒ explain_from s e' l (Suc i) remaining
+     | Just reason ⇒ (e', Just reason))
+
+/// The reason for the literal `l` that a theory implied, asking the owner
+/// of its variable first and then every family.
+def explain_theory : solver θ → engine θ → ℕ → engine θ × maybe (list ℕ × Certificate.leaf) where
+  explain_theory s e l =
+    (let f = owner_of (work e) (Literal.variable l) in
+     let (e', r) = explain_by s e f l in
+     case r of
+       Nothing ⇒ explain_from s e' l Zero family_count
+     | Just reason ⇒ (e', Just reason))
+
+/// The engine after counting the derivations of the E-graph's explanation
+/// `r`, if it has one, towards their Ackermann lemmas
+/// (`Logic.SMT.Core.State.record_derivations`), with the explanation. The
+/// hypothesis at each position of a congruence certificate is the equation
+/// of the negation of the clause's literal there.
+def counted : engine θ → maybe (list ℕ × Certificate.leaf) →
+    engine θ × maybe (list ℕ × Certificate.leaf) where
+  counted e r =
+    (case r of
+       Just (lits, Certificate.Congruence steps) ⇒
+         (let ws = work e in
+          let hypotheses = [hypothesis ws (Literal.complement c) | c ← lits] in
+          (record_derivations e (Ackermann.derivations hypotheses steps), r))
+     | _ ⇒ (e, r))
+
+/// The E-graph's explanation `r`, given only when the core's test of
+/// congruence clauses (`Logic.SMT.Core.Workspace.congruence_test`) accepts
+/// it in the engine's workspace; otherwise none, the refusal counted
+/// ([`refuse`]).
+def checked_reason : engine θ → maybe (list ℕ × Certificate.leaf) →
+    engine θ × maybe (list ℕ × Certificate.leaf) where
+  checked_reason e r =
+    (case r of
+       Nothing ⇒ (e, Nothing)
+     | Just (lits, leaf) ⇒
+         if passes congruence_test (work e) lits leaf then (e, r) else (refuse e, Nothing))
+
+/// The E-graph's explanation `r` as the core gives it: counted towards the
+/// Ackermann lemmas of its derivations ([`counted`]), and checked by the
+/// core's test in the workspace that the counting leaves
+/// ([`checked_reason`]), the one it is given with.
+def graph_reason : engine θ → maybe (list ℕ × Certificate.leaf) →
+    engine θ × maybe (list ℕ × Certificate.leaf) where
+  graph_reason e r = let (e1, r1) = counted e r in checked_reason e1 r1
+
+/// The reason for an implied literal, as it was implied: the E-graph's for
+/// a merge or a denial ([`denial_reason`]), checked and counted
+/// ([`graph_reason`]), and otherwise a theory's.
+def explain_literal : solver θ → engine θ → ℕ → engine θ × maybe (list ℕ × Certificate.leaf) where
+  explain_literal s e l =
+    (case reason_of e l of
+       Suc Zero ⇒ graph_reason e (explain_graph e l)
+     | Suc (Suc (Suc k)) ⇒ graph_reason e (explain_denial e l (k div 2) (k mod 2 == 1))
+     | _ ⇒ explain_theory s e l)
+
+/// Notifications.
+section Notifications
+
+/// Tell the theory solver for the family `f` that the literal `l` became
+/// true.
+fun notify_assigned : solver θ → engine θ → family → ℕ → engine θ where
+  notify_assigned s (Engine work graph theories records queues view) f l =
+    let (theories', work') = assigned s theories graph f l work in
+    Engine work' graph theories' records queues view
+
+/// Tell the theory solver for the family `f` that its slot terms `u` and
+/// `v` became equal, for the cause `c`.
+fun notify_merged : solver θ → engine θ → family → ℕ → ℕ → merge_cause → engine θ where
+  notify_merged s (Engine work graph theories records queues view) f u v c =
+    let (theories', work') = merged s theories graph f u v c work in
+    Engine work' graph theories' records queues view
+
+/// Tell the theory solver for the family `f` that the false equation `t`
+/// separates its slot terms `u` and `v`.
+fun notify_separated : solver θ → engine θ → family → ℕ → ℕ → ℕ → engine θ where
+  notify_separated s (Engine work graph theories records queues view) f u v t =
+    let (theories', work') = separated s theories graph f u v t work in
+    Engine work' graph theories' records queues view
+
+/// Let the theory solvers propagate.
+fun notify_propagate : solver θ → engine θ → engine θ where
+  notify_propagate s (Engine work graph theories records queues view) =
+    let (theories', work') = propagate s theories graph work in
+    Engine work' graph theories' records queues view
+
+/// Let the theory solvers check a complete assignment.
+fun notify_check : solver θ → engine θ → engine θ where
+  notify_check s (Engine work graph theories records queues view) =
+    let (theories', work') = check s theories graph work in
+    Engine work' graph theories' records queues view
+
+/// Assignments.
+section Assignments
+
+/// Assert the atom `t` with the truth value `positive` in the E-graph,
+/// justified by the literal `l`.
+fun assign_graph : engine θ → ℕ → bool → ℕ → engine θ where
+  assign_graph (Engine work graph theories records queues view) t positive l =
+    let graph' = Merge.assign graph (terms work) t positive l in
+    Engine work graph' theories records queues view
+
+/// Whether the atom `t` lies outside the core: it is not a formula that
+/// the search alone decides, and it has not entered the E-graph, as an
+/// assertion that preprocessing rewrote has not.
+def outside : engine θ → ℕ → bool where
+  outside e t = notb (flag (active (graph e)) t) && notb (propositional (terms (work e)) t)
+
+/// The literal `l` became true: an atom's literal is asserted in the
+/// E-graph and reported to the atom's family, and a private variable's
+/// literal to its owner. The core's family hears nothing; the E-graph
+/// decides it. An atom outside the core is decided by its clauses alone.
+def assigned_literal : solver θ → engine θ → ℕ → engine θ where
+  assigned_literal s e l =
+    let ws = work e in
+    let v = Literal.variable l in
+    let positive = notb (Literal.is_negative l) in
+    let code = node_of_variable ws v in
+    let apart = (case code of Zero ⇒ False | Suc t ⇒ outside e t) in
+    let f =
+      (case code of
+         Zero ⇒ owner_of ws v
+       | Suc t ⇒ if apart then Core else node_family (terms ws) t) in
+    let e1 =
+      (case code of Zero ⇒ e | Suc t ⇒ if apart then e else assign_graph e t positive l) in
+    let e2 = report e1 l in
+    if f == Core then e2 else notify_assigned s e2 f l
+
+/// Levels.
+section Levels
+
+/// Open a decision level in the E-graph and the theory solvers.
+fun open_engine : solver θ → engine θ → engine θ where
+  open_engine s (Engine work graph theories records queues view) =
+    open_view (Engine work (Backtrack.open_level graph) (opened s theories) records queues view)
+
+/// Return the E-graph and the theory solvers to the decision level `k`,
+/// forgetting the implications and hints of the levels left.
+fun backtrack_engine : solver θ → engine θ → ℕ → engine θ where
+  backtrack_engine s (Engine work graph theories records queues view) k =
+    let graph' = Backtrack.backtrack graph (terms work) k in
+    let e = Engine work graph' (backtracked s theories k) records queues view in
+    return_view (forget_implied e) k
+
+/// Propagation.
+section Propagation
+
+/// The side of the equation node `t` when its two sides are one node.
+def reflexive_side : table → ℕ → maybe ℕ where
+  reflexive_side terms t =
+    (case equation_sides (operator_of terms t) (arguments_of terms t) of
+       Just (a, b) ⇒ (if a == b then Just a else Nothing)
+     | Nothing ⇒ Nothing)
+
+/// Queue the literal asserting the node `t` with the truth value
+/// `positive`, implied by the E-graph. An equation $a = a$ holds at every
+/// level, and the search takes a reason of its literal alone only at the
+/// root level, so it goes to the search instead as a unit clause with the
+/// E-graph's explanation, one reflexivity step, which the search places at
+/// the root level. The clause is sent only when the core's test of
+/// congruence clauses accepts it, and its refusal is counted otherwise.
+fun imply_node : engine θ → ℕ → bool → engine θ where
+  imply_node (Engine work graph theories records queues view) t positive =
+    (let (work', l) = literal work t positive in
+     let e = Engine work' graph theories records queues view in
+     case (if positive then reflexive_side (terms work) t else Nothing) of
+       Just a ⇒
+         (if reported_true e l then e
+          else
+            let (c, leaf) = implied_clause l [] [Congruence.Reflexive a] in
+            if passes congruence_test work' c leaf then send e (Propagator.Clause c leaf False)
+            else refuse e)
+     | Nothing ⇒ imply e l 1)
+
+/// Imply that the equation `p` is false, as the false equation `f` joins
+/// the classes of its sides, recording whether they are crossed
+/// ([`denial_reason`]).
+fun deny_node : engine θ → ℕ → ℕ → engine θ where
+  deny_node (Engine work graph theories records queues view) p f =
+    let current = terms work in
+    let crossed =
+      (case (equation_sides (operator_of current p) (arguments_of current p),
+             equation_sides (operator_of current f) (arguments_of current f)) of
+         (Just (x, _), Just (a, _)) ⇒ notb (same graph a x)
+       | _ ⇒ False) in
+    let (work', l) = literal work p False in
+    imply (Engine work' graph theories records queues view) l (denial_reason f crossed)
+
+/// Hand on the E-graph's events: implications become implied literals,
+/// and equal or separated slot terms are reported to their family.
+fun handle_events : solver θ → engine θ → list event → engine θ where
+  handle_events s e [] = e |
+  handle_events s e (Implied t positive # rest) = handle_events s (imply_node e t positive) rest |
+  handle_events s e (EqualArguments t # rest) = handle_events s (imply_node e t True) rest |
+  handle_events s e (Clash t # rest) = handle_events s (imply_node e t True) rest |
+  handle_events s e (Merged f u v c # rest) = handle_events s (notify_merged s e f u v c) rest |
+  handle_events s e (Separated f u v t # rest) =
+    handle_events s (notify_separated s e f u v t) rest |
+  handle_events s e (Disequal p f # rest) = handle_events s (deny_node e p f) rest
+
+/// Close the E-graph's queued merges, at most `fuel` of them, and take the
+/// events they caused.
+fun close_graph : engine θ → ℕ → engine θ × list event where
+  close_graph (Engine work graph theories records queues view) fuel =
+    let (graph', events) = Merge.take_events (Merge.propagate graph (terms work) fuel) in
+    (Engine work graph' theories records queues view, events)
+
+/// The node of the equation between `x` and `y`, interned in the
+/// workspace.
+fun intern_equality : engine θ → ℕ → ℕ → engine θ × ℕ where
+  intern_equality (Engine work graph theories records queues view) x y =
+    let (work', eq) = equality work x y in
+    (Engine work' graph theories records queues view, eq)
+
+/// The literal codes of the clause `c` over nodes, giving atoms to the
+/// nodes that have none.
+fun clause_codes : workspace → CNF.clause ℕ → workspace × list ℕ where
+  clause_codes ws [] = (ws, []) |
+  clause_codes ws (CNF.Positive a # c) =
+    let (ws1, l) = literal ws a True in
+    let (ws2, ls) = clause_codes ws1 c in
+    (ws2, l # ls) |
+  clause_codes ws (CNF.Negative a # c) =
+    let (ws1, l) = literal ws a False in
+    let (ws2, ls) = clause_codes ws1 c in
+    (ws2, l # ls)
+
+/// Intern the equations that the definitional clauses of the node `t`
+/// cite, when it is a conditional term of a sort other than the Booleans
+/// or a distinctness.
+fun intern_cited_equations : engine θ → ℕ → engine θ where
+  intern_cited_equations (Engine (Workspace terms atoms requests generation) graph theories
+                            records queues view) t =
+    Engine (Workspace (Equations.intern_equations terms t) atoms requests generation) graph
+      theories records queues view
+
+/// Send the clause `c` over nodes to the search, certified by `lemma`, to be
+/// kept for the whole search.
+fun send_definition : engine θ → CNF.clause ℕ × Preprocess.rewrite_lemma → engine θ where
+  send_definition (Engine work graph theories records queues view) (c, justification) =
+    let (work', codes) = clause_codes work c in
+    send (Engine work' graph theories records queues view)
+      (Propagator.Clause codes (Certificate.Rewrite justification) False)
+
+/// Send all the definitional clauses of the node `t` to the search, those
+/// of both polarities, with their certificates, and give the nodes they
+/// cite before `cited`.
+fun define_citing : engine θ × list ℕ → ℕ → engine θ × list ℕ where
+  define_citing (e, cited) t =
+    let clauses = Tseitin.definitions (terms (work e)) t in
+    (foldl send_definition e (Tseitin.numbered t Zero clauses),
+     concat (List.map (List.map CNF.literal_index) clauses) ++ cited)
+
+/// Send all the definitional clauses of the node `t` to the search, those
+/// of both polarities, with their certificates.
+def define_node : engine θ → ℕ → engine θ where
+  define_node e t = let (e', _) = define_citing (e, []) t in e'
+
+/// Internalise the nodes `ts` and every node they contain, and send the
+/// definitional clauses of both polarities of each node internalised, once
+/// the theories have registered it; then the same for the nodes those
+/// clauses cite, at most `rounds` times over.
+fun internalise_cited : solver θ → engine θ → list ℕ → ℕ → engine θ where
+  internalise_cited _ e _ Zero = e |
+  internalise_cited s e ts (Suc rounds) =
+    (let (e1, added) = internalise_listed s e ts in
+     let (e2, cited) = foldl define_citing (e1, []) added in
+     case cited of
+       [] ⇒ e2
+     | _ # _ ⇒ internalise_cited s e2 cited rounds)
+
+/// Internalise the nodes `ts` and every node they contain, and send the
+/// definitional clauses of both polarities of each node internalised, once
+/// the theories have registered it, and so on for the nodes those clauses
+/// cite. Every round but the last internalises a node, so one round more
+/// than the nodes of the table reaches every node of the table that the
+/// clauses cite; a node that the theories intern meanwhile is internalised
+/// when it is served ([`serve`]).
+def internalise_defined : solver θ → engine θ → list ℕ → engine θ where
+  internalise_defined s e ts = internalise_cited s e ts (Suc (size (terms (work e))))
+
+/// Send the definitions of the internalised equation `eq` again, with the
+/// comparisons of its split (`Logic.SMT.Preprocess.Tseitin.equation_split`)
+/// internalised first, so that its split reaches the search even when the
+/// equation was internalised before its comparisons existed.
+def redefine_equation : solver θ → engine θ → ℕ → engine θ where
+  redefine_equation s e eq =
+    let sides =
+      (case Tseitin.equation_split (terms (work e)) eq of
+         Nothing ⇒ []
+       | Just (below, above) ⇒ [below; above]) in
+    define_node (internalise_defined s e sides) eq
+
+/// The nodes of the literal codes `lits` that the engine `e` has not
+/// internalised, in order, found in one pass; a literal over a private
+/// variable names none.
+fun fresh_nodes : engine θ → list ℕ → list ℕ where
+  fresh_nodes _ [] = [] |
+  fresh_nodes e (l # ls) =
+    (case node_of_literal (work e) l of
+       Zero ⇒ fresh_nodes e ls
+     | Suc t ⇒ if is_internalised e t then fresh_nodes e ls else t # fresh_nodes e ls)
+
+/// Serve one request of a theory: send clauses and observations to the
+/// search, queue implied literals and hints, queue a split as a hint and ask
+/// the search to put its variable first, record an inconclusive final
+/// check, count a lemma that a theory withheld as refused ([`refuse`]), and
+/// put on the trail an equation between two terms the E-graph
+/// has made equal or separated, internalising and defining its node first;
+/// an equation already internalised between separated terms has its
+/// definitions sent again ([`redefine_equation`]), so that a theory whose
+/// model gives the terms one value obtains its split. The nodes of
+/// a clause's literals that are not internalised yet are internalised and
+/// defined before the clause is sent: a theory may cite any node of the
+/// table, such as an asserted equation that preprocessing replaced by its
+/// ordered node, which the instance of a quantified fact can name again.
+def serve_request : solver θ → engine θ → request → engine θ where
+  serve_request s e r =
+    (case r of
+       Clause lits leaf forgettable ⇒
+         (let fresh = fresh_nodes e lits in
+          let e1 = case fresh of [] ⇒ e | _ # _ ⇒ internalise_defined s e fresh in
+          send e1 (Propagator.Clause lits leaf forgettable))
+     | Imply l ⇒ imply e l 2
+     | Equality x y ⇒
+         (let equal = same (graph e) x y in
+          let (e1, eq) = intern_equality e x y in
+          let e2 =
+            (if notb equal && is_internalised e1 eq then redefine_equation s e1 eq
+             else internalise_defined s e1 [eq]) in
+          if equal then imply_node e2 eq True else e2)
+     | Observe v ⇒ send e (Propagator.Observe v)
+     | Hint l ⇒ hint e l
+     | Split l ⇒ hint (send e (Propagator.Prefer (Literal.variable l))) l
+     | Inconclusive ⇒ give_up e
+     | Refused ⇒ refuse e)
+
+/// The theories' requests, taken from the workspace.
+fun take_requests : engine θ → engine θ × list request where
+  take_requests (Engine work graph theories records queues view) =
+    let (work', rs) = drain work in
+    (Engine work' graph theories records queues view, rs)
+
+/// Internalise the nodes interned since the table had `before` nodes, then
+/// serve the theories' requests, at most `rounds` times over while the
+/// requests or the theories intern more nodes or make more requests. When
+/// nothing is left to serve, every node of the table has been served
+/// (`Logic.SMT.Core.State.mark_served`).
+///
+/// The polarities of a node interned during the search, such as the
+/// instance of a quantified fact, are unknown, and so are those of the
+/// nodes it contains that were not internalised before. Each such node
+/// internalised receives its definitional clauses of both polarities, and
+/// a new conditional term or distinctness first has the equations its
+/// clauses cite interned and internalised.
+fun serve : solver θ → engine θ → ℕ → ℕ → engine θ where
+  serve _ e _ Zero = e |
+  serve s e before (Suc rounds) =
+    (let now = size (terms (work e)) in
+     let e1 = foldl intern_cited_equations e [before ..< now] in
+     let next = size (terms (work e1)) in
+     let e2 = internalise_defined s e1 [before ..< next] in
+     let (e3, rs) = take_requests e2 in
+     let grown = notb (size (terms (work e3)) == next) in
+     case rs of
+       [] ⇒ (if grown then serve s e3 next rounds else mark_served e3)
+     | _ # _ ⇒ serve s (foldl (serve_request s) e3 rs) next rounds)
+
+/// The bound on the rounds of [`serve`] after the table had `n` nodes.
+def serve_bound : ℕ → ℕ where
+  serve_bound n = 16 ⋅ n + 16
+
+/// A bound on the merges the E-graph `g` performs before its queue is
+/// empty: each queued merge is taken once, and each union queues at most
+/// one merge for each use of an absorbed member, so the queued merges and
+/// the number of nodes times one more than the number of uses bound them.
+def merge_bound : egraph → table → ℕ where
+  merge_bound g terms =
+    let queued = Vector.size (pending (congruence g)) in
+    queued + size terms ⋅ (Vector.size (users (uses g)) + 1) + 1
+
+/// Whether the E-graph has no merge and no event waiting.
+def graph_settled : egraph → bool where
+  graph_settled g =
+    Vector.is_empty (pending (congruence g)) &&
+    (case events g of
+       [] ⇒ True
+     | _ # _ ⇒ False)
+
+/// Close the E-graph's queued merges ([`merge_bound`]), hand on the events
+/// they caused and let the theories propagate; the flag tells whether the
+/// E-graph is consistent. A merge of $\top$ with $\bot$ is sent as a
+/// conflict instead, checked and its derivations counted
+/// ([`graph_reason`]), or makes the final check inconclusive when it cannot
+/// be explained or the explanation is refused.
+def close_core : solver θ → engine θ → engine θ × bool where
+  close_core s e =
+    let (e1, events) = close_graph e (merge_bound (graph e) (terms (work e))) in
+    if inconsistent (graph e1) then
+      (case graph_reason e1 (conflict_graph e1) of
+         (e2, Nothing) ⇒ (give_up e2, False)
+       | (e2, Just (lits, leaf)) ⇒
+           (send (forget_implied e2) (Propagator.Clause lits leaf True), False))
+    else (notify_propagate s (handle_events s e1 events), True)
+
+/// Settle the core, serving at most `rounds` times: close the E-graph
+/// ([`close_core`]), serve the theories' requests from the first node not
+/// yet served ([`serve`]), and settle again while serving left merges or
+/// events waiting in the E-graph ([`graph_settled`]). When the rounds run
+/// out, the E-graph is closed without serving.
+fun settle_rounds : solver θ → engine θ → ℕ → engine θ where
+  settle_rounds s e Zero = let (e1, _) = close_core s e in e1 |
+  settle_rounds s e (Suc rounds) =
+    (let before = served (records e) in
+     case close_core s e of
+       (e1, False) ⇒ e1
+     | (e1, True) ⇒
+         let e2 = serve s e1 before (serve_bound before) in
+         if graph_settled (graph e2) then e2 else settle_rounds s e2 rounds)
+
+/// Settle the core at a fixpoint of the search ([`settle_rounds`]), so that
+/// the nodes a theory interned when it heard of an assigned literal are
+/// internalised, and the merges and events that internalising them queued
+/// in the E-graph are handled before the search decides. Left to the next
+/// level, such a merge would be undone by backtracking while the node it
+/// joins keeps its entry in the congruence table, made at this level, so
+/// congruence would not find the merge again.
+///
+/// The bound is `n + 1` serving rounds, `n` the size of the table. After
+/// the E-graph is closed, only serving queues work in it, by internalising
+/// nodes: handing on its events and the theories leave it unchanged.
+/// A node is internalised once, so every round after the first follows a
+/// round that internalised a node not internalised before, and `n + 1`
+/// rounds suffice whenever the settling internalises at most `n` nodes.
+/// Whatever the theories intern, the last round closes the E-graph, so no
+/// merge or event waits past the settling.
+def settle : solver θ → engine θ → engine θ where
+  settle s e = settle_rounds s e (Suc (size (terms (work e))))
+
+/// Model-based theory combination.
+section Combination
+
+/// The terms `ts`, the first of each class of the E-graph that `seen` does
+/// not mark, onto `acc`.
+fun shared_terms_from : engine θ → Array.array bool → list ℕ → list ℕ → list ℕ where
+  shared_terms_from _ _ [] acc = acc |
+  shared_terms_from e seen (t # ts) acc =
+    let r = default t (Array.get (root (classes (graph e))) t) in
+    if flag seen r then shared_terms_from e seen ts acc
+    else shared_terms_from e (Array.set seen r True) ts (t # acc)
+
+/// The interface terms registered with the family `f`, one for each class:
+/// the first to have become an interface term. Only the interface terms
+/// are visited, not the whole table, and the classes are marked only when
+/// at least two terms are registered with `f`.
+def shared_terms : engine θ → family → list ℕ where
+  shared_terms e f =
+    (let ts = filter (registered_with e f) (Vector.to_list (interface_terms (records e))) in
+     case ts of
+       _ # _ # _ ⇒ shared_terms_from e (Array.make (size (terms (work e))) False) ts []
+     | _ ⇒ ts)
+
+/// Suggest deciding the node `t` true.
+fun hint_node : engine θ → ℕ → engine θ where
+  hint_node (Engine work graph theories records queues view) t =
+    let (work', l) = literal work t True in
+    hint (Engine work' graph theories records queues view) l
+
+/// Intern the node `n` in the workspace.
+fun intern_engine_node : engine θ → node → engine θ × ℕ where
+  intern_engine_node (Engine work graph theories records queues view) n =
+    let (work', t) = intern_node work n in (Engine work' graph theories records queues view, t)
+
+/// Split the arithmetic equation `eq` into its comparisons
+/// (`Logic.SMT.Preprocess.Tseitin.equation_split`): intern the comparison
+/// nodes of its sides, internalise them and send the equation's
+/// definitional clauses again, which now include the split, so that the
+/// search makes one comparison false while the equation is false. The flag
+/// tells whether a comparison was new; otherwise the split is already
+/// there and nothing new reaches the search.
+def split_equation : solver θ → engine θ → ℕ → engine θ × bool where
+  split_equation s e eq =
+    (let current = terms (work e) in
+     case arguments_of current eq of
+       [a; b] ⇒
+         (let before = size current in
+          let (e1, below) = intern_engine_node e (Node LessEqual [a; b] Boolean) in
+          let (e2, above) = intern_engine_node e1 (Node GreaterEqual [a; b] Boolean) in
+          if size (terms (work e2)) == before then (e2, False)
+          else (define_node (internalise_defined s e2 [below; above]) eq, True))
+     | _ ⇒ (e, False))
+
+/// Tell the family `f` again that the false equation `eq` separates the
+/// classes of `x` and `y`, which it names by their slot terms. The flag
+/// tells whether the family answered with a request.
+def reseparate : solver θ → engine θ → family → ℕ → ℕ → ℕ → engine θ × bool where
+  reseparate s e f x y eq =
+    let g = graph e in
+    let pending = length (requests (work e)) in
+    let e1 = notify_separated s e f (slot_term g f x) (slot_term g f y) eq in
+    (e1, notb (length (requests (work e1)) == pending))
+
+/// Ask the family `f` to separate its shared terms `x` and `y`, whose
+/// values coincide in its model although their equation `eq` is false:
+/// arithmetic by the split of the equation ([`split_equation`]), and any
+/// other family by hearing the separation again ([`reseparate`]). The flag
+/// tells whether something new reached the search or the family.
+def separate_shared : solver θ → engine θ → family → ℕ → ℕ → ℕ → engine θ × bool where
+  separate_shared s e f x y eq =
+    if f == Arithmetic then split_equation s e eq else reseparate s e f x y eq
+
+/// Guess the equations of the given pairs of shared terms of the family
+/// `f` in different classes: each equation is interned, internalised and
+/// defined, and when its atom is new to the search, deciding it true is
+/// suggested. When the search has already made the equation false, the
+/// family's model contradicts it, and the family is asked to separate the
+/// pair ([`separate_shared`]); a family that cannot makes the check
+/// inconclusive. The flag tells whether a guess or a separation was made.
+fun guess : solver θ → engine θ → family → list (ℕ × ℕ) → bool → engine θ × bool where
+  guess _ e _ [] guessed = (e, guessed) |
+  guess s e f ((x, y) # rest) guessed =
+    if same (graph e) x y then guess s e f rest guessed
+    else
+      (let (e1, eq) = intern_equality e x y in
+       let e2 = internalise_defined s e1 [eq] in
+       case atom_code (work e2) eq of
+         Zero ⇒ guess s e2 f rest guessed
+       | Suc v ⇒
+           let current = value_of e2 v in
+           if current == Zero then guess s (hint_node e2 eq) f rest True
+           else if current == 2 then
+             (let (e3, separated) = separate_shared s e2 f x y eq in
+              if separated then guess s e3 f rest True else guess s (give_up e3) f rest guessed)
+           else guess s e2 f rest guessed)
+
+/// Combine the theories' models, family by family from the index `i`,
+/// `remaining` of them: the shared terms whose values coincide in a
+/// family's model but lie in different classes have their equations
+/// guessed. A family with fewer than two shared terms has no pair to
+/// compare, so its model is not consulted.
+fun combine_from : solver θ → engine θ → ℕ → ℕ → bool → engine θ × bool where
+  combine_from _ e _ Zero guessed = (e, guessed) |
+  combine_from s e i (Suc remaining) guessed =
+    (let f = family_at i in
+     let ts = shared_terms e f in
+     case ts of
+       _ # _ # _ ⇒
+         (let pairs = coincident s (theories e) (graph e) (terms (work e)) f ts in
+          let (e1, guessed') = guess s e f pairs guessed in
+          combine_from s e1 (Suc i) remaining guessed')
+     | _ ⇒ combine_from s e (Suc i) remaining guessed)
+
+/// The core as a propagator.
+section Client
+
+/// The core's answer when the search asks for a propagation: the next
+/// implied literal, settling the core first when none waits.
+def propagate_step : solver θ → engine θ → engine θ × maybe ℕ where
+  propagate_step s e =
+    (let (e1, queued) = next_implied e in
+     case queued of
+       Just l ⇒ (e1, Just l)
+     | Nothing ⇒ next_implied (settle s e1))
+
+/// Turn the implied literals still queued at a final check into requests,
+/// at most `remaining` of them: a literal already true is skipped, and a
+/// false one is sent with its reason, a conflict; one without a reason
+/// makes the check inconclusive.
+fun flush_implied : solver θ → engine θ → ℕ → engine θ where
+  flush_implied s e Zero = e |
+  flush_implied s e (Suc remaining) =
+    (case Vector.get (implied (queues e)) (proposed (queues e)) of
+       Nothing ⇒ e
+     | Just l ⇒
+         let e1 = skip_implied e in
+         if reported_true e1 l then flush_implied s e1 remaining
+         else
+           (let (e2, reason) = explain_literal s e1 l in
+            case reason of
+              Nothing ⇒ flush_implied s (give_up e2) remaining
+            | Just (lits, leaf) ⇒
+                flush_implied s (send e2 (Propagator.Clause lits leaf True)) remaining))
+
+/// Whether the core would accept a final check as it stands: the E-graph is
+/// consistent, no check was inconclusive and nothing was requested in
+/// answer.
+def accepting : engine θ → bool where
+  accepting e =
+    notb (inconsistent (graph e)) && notb (is_inconclusive e) && notb (has_requests e)
+
+/// The core's verdict on a final check, accepting only by a closed E-graph.
+/// Serving may internalise nodes whose merges or events then wait in the
+/// E-graph; when the core would accept ([`accepting`]) with such work
+/// waiting, it is settled first ([`settle`]), the literals the settling
+/// implies are turned into requests ([`flush_implied`]), and it accepts
+/// only if it still would. A core that would not accept is left as it is,
+/// for the search to take its requests.
+def verdict : solver θ → engine θ → engine θ × bool where
+  verdict s e =
+    if notb (accepting e) then (e, False)
+    else if graph_settled (graph e) then (e, True)
+    else
+      let e1 = settle s e in
+      let e2 = flush_implied s e1 (Vector.size (implied (queues e1)) + 1) in
+      (e2, accepting e2)
+
+/// Record again that a final check could not conclude, when `undecided`.
+def restore_inconclusive : bool → engine θ → engine θ where
+  restore_inconclusive undecided e = if undecided then give_up e else e
+
+/// The final check of a complete assignment: the theories check it, and it
+/// is accepted when the E-graph is consistent, no check was inconclusive,
+/// nothing was requested in answer and the theories' models agree on the
+/// equalities of their shared terms. Literals implied in answer are
+/// already true, or are conflicts and sent as requests. Combination runs
+/// when the theories accept, and also when a check was inconclusive but
+/// nothing else stands against the assignment: the inconclusive check is
+/// set aside while combination runs and recorded again after it
+/// ([`restore_inconclusive`]), since the equalities of shared terms that
+/// combination guesses can still refute the assignment, as when the
+/// instances of a quantified fact read arrays at indices that only
+/// combination equates with the indices of other reads. Each equation it
+/// guesses is a new atom, whose observation is requested; the nodes that
+/// the theories intern while registering the guesses are served in turn. A
+/// model that gives equal values to the sides of a false equation is
+/// answered by asking its family to separate them, and makes the check
+/// inconclusive only when the family cannot ([`guess`]). Each check starts
+/// afresh: what an earlier check could not conclude is forgotten, since
+/// every theory reports again what it still cannot conclude, and an E-graph
+/// conflict left unexplained keeps the E-graph inconsistent until
+/// backtracking undoes it. Before and after combination the core accepts
+/// only by a closed E-graph ([`verdict`]).
+def final_check : solver θ → engine θ → engine θ × bool where
+  final_check s e =
+    (let before = served (records e) in
+     let e1 = serve s (notify_check s (clear_inconclusive e)) before (serve_bound before) in
+     let e2 = flush_implied s e1 (Vector.size (implied (queues e1)) + 1) in
+     let undecided = is_inconclusive e2 in
+     case verdict s (clear_inconclusive e2) of
+       (e3, False) ⇒ (restore_inconclusive undecided e3, False)
+     | (e3, True) ⇒
+         let combined = served (records e3) in
+         let (e4, guessed) = combine_from s e3 Zero family_count False in
+         let e5 = restore_inconclusive undecided (serve s e4 combined (serve_bound combined)) in
+         if guessed then (e5, False) else verdict s e5)
+
+/// The congruence step `s` citing each hypothesis `k` as `cite k`.
+fun cite_by : (ℕ → ℕ) → Congruence.step → Congruence.step where
+  cite_by cite (Congruence.Given k) = Congruence.Given (cite k) |
+  cite_by _ s = s
+
+/// The literal codes of the clause `c`, each kept at its first occurrence.
+def first_occurrences : list ℕ → list ℕ where
+  first_occurrences c = reverse (deduplicate (reverse c))
+
+/// Whether no code of `c` lies in the set `seen` of codes passed, nor occurs
+/// twice in `c`: one pass that adds each code to `seen` as it goes.
+fun distinct_beyond : HashMap.hash_map ℕ bool → list ℕ → bool where
+  distinct_beyond _ [] = True |
+  distinct_beyond seen (x # xs) =
+    notb (HashMap.contains seen x) && distinct_beyond (HashMap.insert seen x True) xs
+
+/// The length up to which a clause's codes are compared pairwise, which
+/// allocates nothing; a longer clause is checked against a hash set.
+def pairwise_limit : ℕ where
+  pairwise_limit = 32
+
+/// Whether the literal codes of the clause `c` are pairwise distinct:
+/// compared pairwise ([`distinct_test`]) in a clause of at most
+/// [`pairwise_limit`] literals, and otherwise in one pass against a hash set
+/// of the codes seen ([`distinct_beyond`]), so that a long explanation costs
+/// linear rather than quadratic time.
+def distinct_codes : list ℕ → bool where
+  distinct_codes c =
+    if length c ≤? pairwise_limit then distinct_test c else distinct_beyond HashMap.empty c
+
+/// The clause `c` of a lemma certified by the leaf `l` with no literal
+/// repeated, or nothing when it repeats one that its leaf cannot drop. A
+/// repeated literal stops the clause from propagating as a hint of an LRAT
+/// step (`Logic.Propositional.CNF.Partial.status` counts it twice), and
+/// from serving as a reason. Two leaves keep each literal at its first
+/// occurrence ([`first_occurrences`]):
+/// - a congruence leaf, which then cites the hypothesis of a repeat at that
+///   occurrence, the same equation, so it proves what it proved. The
+///   rewritten clause is kept only when `accept` accepts it, as the core
+///   asks of every congruence clause it sends
+///   (`Logic.SMT.Core.Workspace.congruence_test`);
+/// - a bit-blasting leaf, whose validator
+///   (`Logic.SMT.BitVector.Theory.Blast.Check.blast_valid`) asks only that
+///   the clause contain every literal of the gate or link clause it names.
+///   The gate of an exclusive disjunction of a wire with itself repeats the
+///   wire.
+///
+/// Every other leaf has a validator that reads its clause exactly: by the
+/// positions of its literals, as the hypotheses that its certificate cites,
+/// or by its shape, as the unit clause of a decided word equation. Such a
+/// clause with a repeated literal is a defect of the theory that sent it,
+/// and the core refuses it ([`take_distinct`], [`distinct_explanation`]).
+def distinct_lemma : (list ℕ → Certificate.leaf → bool) → list ℕ → Certificate.leaf →
+    maybe (list ℕ × Certificate.leaf) where
+  distinct_lemma accept c l =
+    if distinct_codes c then Just (c, l)
+    else
+      (case l of
+         Certificate.Congruence steps ⇒
+           (let ds = first_occurrences c in
+            let cite = (λk. case nth c k of Just x ⇒ position ds x | Nothing ⇒ k) in
+            let g = Certificate.Congruence (List.map (cite_by cite) steps) in
+            if accept ds g then Just (ds, g) else Nothing)
+       | Certificate.Blast _ ⇒ Just (first_occurrences c, l)
+       | _ ⇒ Nothing)
+
+/// A clause repeating the literal `4` keeps its first occurrence, and the
+/// hypotheses after the repeat move up by one.
+example distinct_lemma_repeat:
+  shows distinct_lemma (λ_ _. True) [4; 7; 4; 9]
+          (Certificate.Congruence
+             [Congruence.Given 2; Congruence.Given 3; Congruence.Transitive 0 1])
+        = Just ([4; 7; 9],
+                Certificate.Congruence
+                  [Congruence.Given 0; Congruence.Given 2; Congruence.Transitive 0 1])
+by compute
+
+/// A gate clause repeating the wire `5` keeps its first occurrence.
+example distinct_lemma_gate_repeat:
+  shows distinct_lemma (λ_ _. True) [3; 5; 5] (Certificate.Blast (Blast.Gate 0)) =
+    Just ([3; 5], Certificate.Blast (Blast.Gate 0))
+by compute
+
+/// A clause of a word equation repeating its literal has no clause without
+/// the repeat that its validator reads: it is refused.
+example distinct_lemma_word_equation_refused:
+  shows distinct_lemma (λ_ _. True) [3; 3] Certificate.WordEquation = Nothing
+by compute
+
+/// The reason for the literal `l` ([`explain_literal`]), without repeated
+/// literals ([`distinct_lemma`]), a rewritten congruence clause checked by
+/// the core's test. A reason that repeats a literal its leaf cannot drop,
+/// or whose rewritten clause the test refuses, is refused: it is counted
+/// ([`refuse`]), and the literal has no reason.
+def distinct_explanation :
+    solver θ → engine θ → ℕ → engine θ × maybe (list ℕ × Certificate.leaf) where
+  distinct_explanation s e l =
+    (let (e', r) = explain_literal s e l in
+     case r of
+       Nothing ⇒ (e', Nothing)
+     | Just (c, g) ⇒
+         (case distinct_lemma (passes congruence_test (work e')) c g of
+            Nothing ⇒ (refuse e', Nothing)
+          | Just d ⇒ (e', Just d)))
+
+/// The number of requests of the core waiting to be taken.
+def waiting_requests : engine θ → ℕ where
+  waiting_requests e = length (arriving (queues e)) + length (ready (queues e))
+
+/// The next request of the core, taking at most `fuel` of them, with its
+/// clause's repeated literals removed ([`distinct_lemma`]), a rewritten
+/// congruence clause checked by the core's test. A requested clause that
+/// repeats a literal its leaf cannot drop, or whose rewritten clause the
+/// test refuses, is refused: it is counted ([`refuse`]), and the next
+/// request is taken in its place.
+fun take_distinct : ℕ → engine θ → engine θ × maybe (Propagator.request Certificate.leaf) where
+  take_distinct Zero e = (e, Nothing) |
+  take_distinct (Suc fuel) e =
+    (let (e', r) = next_request e in
+     case r of
+       Just (Propagator.Clause c g f) ⇒
+         (case distinct_lemma (passes congruence_test (work e')) c g of
+            Nothing ⇒ take_distinct fuel (refuse e')
+          | Just (c', g') ⇒ (e', Just (Propagator.Clause c' g' f)))
+     | _ ⇒ (e', r))
+
+/// The next request of the core whose clause, if any, has no repeated
+/// literal ([`take_distinct`]): each request waiting may be refused in turn
+/// before one is taken, so every waiting request is examined. The waiting
+/// requests are counted only once the first is refused, so that taking a
+/// request costs no more than the request itself.
+def distinct_next : engine θ → engine θ × maybe (Propagator.request Certificate.leaf) where
+  distinct_next e =
+    (let (e', r) = next_request e in
+     case r of
+       Just (Propagator.Clause c g f) ⇒
+         (case distinct_lemma (passes congruence_test (work e')) c g of
+            Nothing ⇒ take_distinct (waiting_requests e') (refuse e')
+          | Just (c', g') ⇒ (e', Just (Propagator.Clause c' g' f)))
+     | _ ⇒ (e', r))
+
+/// The propagator by which the propositional search drives the core, with
+/// the theory solver `s`. Every lemma and reason reaches the search through
+/// it without repeated literals ([`distinct_explanation`],
+/// [`distinct_next`]).
+def client : solver θ → Propagator.propagator (engine θ) Certificate.leaf where
+  client s =
+    Propagator.Propagator (assigned_literal s) (open_engine s) (backtrack_engine s)
+      (propagate_step s) (distinct_explanation s) distinct_next next_hint (final_check s)

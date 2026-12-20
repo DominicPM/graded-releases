@@ -1,0 +1,318 @@
+/// Learning the value of a policy from the experience it produces.
+///
+/// The simplest temporal-difference method reads the table's own entry for what
+/// came next: each experience moves $V(x)$ towards $r + \gamma V(y)$
+/// ([`temporal_difference`]). What the table learns depends on its keys.
+///
+/// - With *states* as keys this is TD(0): the table learns the value of each
+///   state under the policy that chose the actions (Sutton, *Learning to predict
+///   by the methods of temporal differences*, 1988).
+/// - With *pairs* of a state and an action as keys it is SARSA: what came next is
+///   the next state together with the action taken there, and the table learns
+///   the value of taking an action once and then following the policy (Rummery
+///   and Niranjan, *On-line Q-learning using connectionist systems*, 1994).
+///
+/// For a fixed policy and certain transitions, assume a rate in $(0,1]$ and
+/// a well-formed initial table that is zero at terminal states. Sweeps of
+/// every non-terminal state give a geometric error bound for TD(0)
+/// ([`TabularDecisionProcess.temporal_difference_convergence`]). For SARSA,
+/// each sweep must cover every action in every non-terminal state and
+/// continue with the policy’s action ([`TabularDecisionProcess.sarsa_convergence`]).
+theory MachineLearning.Reinforcement.TemporalDifference.Sarsa where
+
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Absolute
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Data.Hash.Basic
+open import Data.Hash.Map
+open import Data.Hash.Probing.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+open import Data.Product.Basic
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import MachineLearning.Reinforcement.Basic
+open import MachineLearning.Reinforcement.TemporalDifference.Basic
+open import MachineLearning.Reinforcement.TemporalDifference.Convergence
+open import Order.Linear
+open import Sets.Finite.Index
+import Sets.Finite.IndexInstances
+open import Topology.Metric.Coordinate
+
+/// Learn from a list of experiences, each moving the entry of its key towards the
+/// reward plus the discounted entry of the key that came next. It is TD(0) when
+/// the keys are states, and SARSA when they are pairs of a state and an action.
+def temporal_difference :
+    (eq κ, hashable κ, ring β) ⇒ β → β → hash_map κ β → list (experience κ κ β) → hash_map κ β where
+  temporal_difference rate discount table steps = learn_all rate discount identity table steps
+
+/// Reading an entry is nonexpansive.
+lemma identity_nonexpansive:
+  fixes β : {linear_ordered_comm_ring}
+    and optimal : κ → β
+  shows ∀V error following. (∀k. |V k - optimal k| ≤ error) ⇒ 0 ≤ error ⇒
+    |identity V following - identity optimal following| ≤ error
+by (simp add: identity_apply)
+
+context TabularDecisionProcess where
+  /// An experience of a state follows a policy when it reports a
+  /// [certain outcome][`certain_outcome`] of the policy's action there.
+  def follows : (σ → τ) → experience σ σ β → prop where
+    follows policy step = certain_outcome (key step) (policy (key step)) (gain step) (arrival step)
+
+  /// An experience of a state and an action is continued by a policy when it
+  /// reports a [certain outcome][`certain_outcome`] of the action, paired with
+  /// the policy's action in the next state. The first action is free, so that
+  /// every pair can be visited.
+  def continues : (σ → τ) → experience (σ × τ) (σ × τ) β → prop where
+    continues policy step =
+      let (state, action) = key step in
+        certain_outcome state action (gain step) (Maybe.map fst (arrival step)) ∧
+          ∀next_state next_action. arrival step = Just (next_state, next_action) ⇒
+            next_action = policy next_state
+
+  /// An experience that follows a policy has the value of the policy's action as
+  /// its target, under values that are zero at every terminal state.
+  lemma followed_target:
+      fixes policy : σ → τ
+        and V : σ → β
+        and step : experience σ σ β
+    assumes agrees: follows policy step
+        and zero: ∀state. terminal state ⇒ V state = 0
+      shows target discount identity V step = policy_bellman policy V (key step)
+  proof -
+    have certain: certain_outcome (key step) (policy (key step)) (gain step) (arrival step)
+      using agrees
+      by (simp only: follows.def)
+    show ?thesis
+      by (simp only: target.def identity_apply policy_bellman.def certain_outcome_value[OF certain zero])
+  qed
+
+  /// An experience continued by a policy has as its target the value of its
+  /// action when every later state is worth the entry of the policy's action
+  /// there, provided those entries are zero at every terminal state.
+  lemma continued_target:
+      fixes policy : σ → τ
+        and V : σ × τ → β
+        and step : experience (σ × τ) (σ × τ) β
+    assumes agrees: continues policy step
+        and place: key step = (state, action)
+        and zero: ∀other. terminal other ⇒ V (other, policy other) = 0
+      shows target discount identity V step = action_value (λother. V (other, policy other)) state action
+  proof -
+    have certain: certain_outcome state action (gain step) (Maybe.map fst (arrival step))
+     and chosen: ∀next_state next_action. arrival step = Just (next_state, next_action) ⇒
+        next_action = policy next_state
+      using agrees
+      by (auto simp: continues.def place)
+    have read: (case arrival step of Nothing ⇒ 0 | Just following ⇒ V following) =
+        (case Maybe.map fst (arrival step) of Nothing ⇒ 0 | Just other ⇒ V (other, policy other))
+    proof (cases (arrival step))
+      case Nothing
+      show ?thesis
+        by (simp add: Nothing)
+    next
+      case (Just following)
+      obtain next_state next_action where pair: following = (next_state, next_action)
+        by (cases following) auto
+      have next_action = policy next_state
+        using chosen
+        by (simp add: Just pair)
+      then show ?thesis
+        by (simp add: Just pair)
+    qed
+    show ?thesis
+      by (simp only: target.def identity_apply read certain_outcome_value[OF certain zero])
+  qed
+
+  /// **Policy evaluation by TD(0).** Let a table of state values be zero at every
+  /// terminal state, and let every sweep of experiences follow the policy and
+  /// visit every state that is not terminal. Then $n$ sweeps bring the table
+  /// within $(1 - \alpha(1 - \gamma))^n$ times its initial distance of the value of
+  /// the policy.
+  ///
+  /// The value is any fixed point of the policy's Bellman operator; there is
+  /// exactly one ([`theory@MachineLearning.Reinforcement.Evaluation`]).
+  theorem temporal_difference_convergence:
+      fixes rate : β
+        and policy : σ → τ
+        and table : hash_map σ β
+        and sweeps : list (list (experience σ σ β))
+        and value : σ → β
+    assumes formed: well_formed table
+        and rate_nonnegative: 0 ≤ rate
+        and rate_at_most: rate ≤ 1
+        and evaluated: policy_bellman policy value = value
+        and settled: ∀state. terminal state ⇒ entry table state = 0
+        and agree: ∀sweep step. sweep ∈ sweeps ⇒ step ∈ sweep ⇒ follows policy step
+        and covered: ∀sweep state. sweep ∈ sweeps ⇒
+          (∃step. step ∈ sweep ∧ key step = state) ∨ terminal state
+      shows coordinate_distance (entry (temporal_difference rate discount table (concat sweeps))) value ≤
+        (1 - rate ⋅ (1 - discount)) ^ length sweeps ⋅ coordinate_distance (entry table) value
+  proof -
+    have value_zero: ∀state. terminal state ⇒ value state = 0
+      by (blast intro: terminal_policy_value[OF evaluated])
+    have solved: ∀sweep step. sweep ∈ sweeps ⇒ step ∈ sweep ⇒
+        target discount identity value step = value (key step)
+    proof intro
+         fix sweep : list (experience σ σ β)
+         and step : experience σ σ β
+      assume sweep_member: sweep ∈ sweeps
+         and step_member: step ∈ sweep
+      have agrees: follows policy step
+        using agree sweep_member step_member
+        by blast
+      show target discount identity value step = value (key step)
+        by (simp only: followed_target[OF agrees value_zero] evaluated)
+    qed
+    have closed: ∀V sweep step. sweep ∈ sweeps ⇒ step ∈ sweep ⇒ terminal (key step) ⇒
+        (∀state. terminal state ⇒ V state = value state) ⇒
+        target discount identity V step = value (key step)
+    proof intro
+         fix V : σ → β
+         and sweep : list (experience σ σ β)
+         and step : experience σ σ β
+      assume sweep_member: sweep ∈ sweeps
+         and step_member: step ∈ sweep
+         and ended: terminal (key step)
+         and correct: ∀state. terminal state ⇒ V state = value state
+      have agrees: follows policy step
+        using agree sweep_member step_member
+        by blast
+      have zero: ∀state. terminal state ⇒ V state = 0
+        using correct value_zero
+        by simp
+      have here: V (key step) = 0
+       and there: value (key step) = 0
+        using zero value_zero ended
+        by auto
+      show target discount identity V step = value (key step)
+        by (simp add: followed_target[OF agrees zero] policy_bellman.def terminal_action_value[OF ended] here there)
+    qed
+    have start: ∀state. terminal state ⇒ entry table state = value state
+      using settled value_zero
+      by simp
+    show ?thesis
+      by (simp only: temporal_difference.def; rule learn_all_convergence[where settled = terminal, OF formed
+        rate_nonnegative rate_at_most discount_nonnegative less_le[OF discount_below] identity_nonexpansive
+        solved closed start covered])
+  qed
+
+  /// **Policy evaluation by SARSA.** The same holds for a table of action values,
+  /// when every experience is continued by the policy and every sweep visits
+  /// every action in every state that is not terminal. The limit is the value of
+  /// taking the action once and following the policy from then on.
+  theorem sarsa_convergence:
+      fixes rate : β
+        and policy : σ → τ
+        and table : hash_map (σ × τ) β
+        and sweeps : list (list (experience (σ × τ) (σ × τ) β))
+        and value : σ → β
+    assumes formed: well_formed table
+        and rate_nonnegative: 0 ≤ rate
+        and rate_at_most: rate ≤ 1
+        and evaluated: policy_bellman policy value = value
+        and settled: ∀state action. terminal state ⇒ entry table (state, action) = 0
+        and agree: ∀sweep step. sweep ∈ sweeps ⇒ step ∈ sweep ⇒ continues policy step
+        and covered: ∀sweep state action. sweep ∈ sweeps ⇒
+          (∃step. step ∈ sweep ∧ key step = (state, action)) ∨ terminal state
+      shows coordinate_distance (entry (temporal_difference rate discount table (concat sweeps)))
+          (uncurry (action_value value)) ≤
+        (1 - rate ⋅ (1 - discount)) ^ length sweeps ⋅
+          coordinate_distance (entry table) (uncurry (action_value value))
+  proof -
+    let ?limit = uncurry (action_value value)
+    let ?settled = λk : σ × τ. terminal (fst k)
+    have value_zero: value state = 0 if terminal state for state
+      by (rule terminal_policy_value[OF evaluated that])
+    have limit_zero: ?limit (state, action) = 0 if terminal state for state action
+      by (simp add: terminal_action_value[OF that] value_zero[OF that])
+    have followed: (λstate. ?limit (state, policy state)) = value
+    proof ext
+      fix state : σ
+      have policy_bellman policy value state = value state
+        by (simp only: evaluated)
+      then show ?limit (state, policy state) = value state
+        by (simp only: uncurry_pair policy_bellman.def)
+    qed
+    have limit_ends: ∀state. terminal state ⇒ ?limit (state, policy state) = 0
+      by (blast intro: limit_zero)
+    have solved: ∀sweep step. sweep ∈ sweeps ⇒ step ∈ sweep ⇒
+        target discount identity ?limit step = ?limit (key step)
+    proof intro
+         fix sweep : list (experience (σ × τ) (σ × τ) β)
+         and step : experience (σ × τ) (σ × τ) β
+      assume sweep_member: sweep ∈ sweeps
+         and step_member: step ∈ sweep
+      have agrees: continues policy step
+        using agree sweep_member step_member
+        by blast
+      obtain state action where place: key step = (state, action)
+        by (cases (key step)) auto
+      show target discount identity ?limit step = ?limit (key step)
+        by (simp only: continued_target[OF agrees place limit_ends] followed; simp only: place uncurry_pair)
+    qed
+    have closed: ∀V sweep step. sweep ∈ sweeps ⇒ step ∈ sweep ⇒ ?settled (key step) ⇒
+        (∀k. ?settled k ⇒ V k = ?limit k) ⇒ target discount identity V step = ?limit (key step)
+    proof intro
+         fix V : σ × τ → β
+         and sweep : list (experience (σ × τ) (σ × τ) β)
+         and step : experience (σ × τ) (σ × τ) β
+      assume sweep_member: sweep ∈ sweeps
+         and step_member: step ∈ sweep
+         and ended: terminal (fst (key step))
+         and correct: ∀k. terminal (fst k) ⇒ V k = ?limit k
+      have agrees: continues policy step
+        using agree sweep_member step_member
+        by blast
+      obtain state action where place: key step = (state, action)
+        by (cases (key step)) auto
+      have here: terminal state
+        using ended
+        by (simp add: place)
+      have zero: V (other, choice) = 0 if final: terminal other for other choice
+        using correct[of (other, choice)] limit_zero[OF final, of choice] final
+        by simp
+      have ends: ∀other. terminal other ⇒ V (other, policy other) = 0
+        by (blast intro: zero)
+      show target discount identity V step = ?limit (key step)
+        by (simp only: continued_target[OF agrees place ends] terminal_action_value[OF here] zero[OF here] place
+          limit_zero[OF here] semiring.mul_zero)
+    qed
+    have start: ∀k. ?settled k ⇒ entry table k = ?limit k
+    proof intro
+         fix k : σ × τ
+      assume ended: terminal (fst k)
+      obtain state action where place: k = (state, action)
+        by (cases k) auto
+      have here: terminal state
+        using ended
+        by (simp add: place)
+      have entry table (state, action) = 0
+        using settled here
+        by blast
+      then show entry table k = ?limit k
+        by (simp only: place limit_zero[OF here])
+    qed
+    have visits: ∀sweep k. sweep ∈ sweeps ⇒ (∃step. step ∈ sweep ∧ key step = k) ∨ ?settled k
+    proof intro
+         fix sweep : list (experience (σ × τ) (σ × τ) β)
+         and k : σ × τ
+      assume member: sweep ∈ sweeps
+      show (∃step. step ∈ sweep ∧ key step = k) ∨ ?settled k
+        using covered[of sweep (fst k) (snd k)] member
+        by simp
+    qed
+    show ?thesis
+      by (simp only: temporal_difference.def; rule learn_all_convergence[where settled = ?settled, OF formed
+        rate_nonnegative rate_at_most discount_nonnegative less_le[OF discount_below] identity_nonexpansive
+        solved closed start visits])
+  qed
+end

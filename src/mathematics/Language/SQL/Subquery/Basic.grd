@@ -1,0 +1,345 @@
+/// Decorrelation of the conditions of correlated subqueries.
+///
+/// A condition `c` inside a subquery `EXISTS (SELECT … FROM b WHERE c)`,
+/// evaluated on a left row `r`, reads the inner row at depth zero, the left
+/// row `r` at depth one, and the rows enclosing the outer query further out.
+/// [`decorrelate`] `width c` rewrites it to read the concatenation `r ++ s`
+/// of a left row of `width` columns and an inner row `s` at depth zero, as
+/// the condition of a semi-join or anti-join does: inner column `j` becomes
+/// column `width + j`, and the rows further out move in by one. A column of
+/// the left row beyond its width reads as NULL, as it does on the left row.
+///
+/// For a condition without subqueries, evaluation of the decorrelated
+/// condition on `r ++ s` is evaluation of the original one on `s` with `r`
+/// entered ([`evaluate_decorrelate`]). Hence the truths of a decorrelated
+/// condition with the partners of a left row are those of the original
+/// condition in the subquery ([`partner_truths_decorrelate`]), and a semi-
+/// or anti-join on such a condition with a single value keeps the left rows
+/// that its test accepts of those truths ([`filter_join_decorrelate`]).
+/// The matches of a left row in a left join on such a condition are its
+/// concatenations with the partners on which the original condition is
+/// true ([`matching_rows_decorrelate`]).
+///
+/// [`shift`] moves an expression evaluated on a row into a subquery entered
+/// at that row: every column moves one row further out
+/// ([`evaluate_shift`]). The comparison `shift e op $0` of `e IN (q)`
+/// unnested, decorrelated, compares the value of `e` on a left row with
+/// the first column of each partner, as `e op ANY (q)` does
+/// ([`partner_truths_compare`]). Everything holds at grade `I`.
+theory Language.SQL.Subquery.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.List.Index
+open import Data.Maybe.Basic as Maybe
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Bind as Bind
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// The condition of a correlated subquery as a condition on the
+/// concatenation of the outer and inner rows, and its evaluation.
+section Decorrelation
+
+/// The condition `c` of a subquery entered at a left row of `width`
+/// columns, read instead on the concatenation of that row and the inner
+/// row: inner column `j` becomes column `width + j`, a column of the left
+/// row stays where it is, or becomes NULL beyond the width, and the rows
+/// further out move in by one. Subqueries are left unchanged, so the
+/// rewriting is meant for conditions without them.
+fun decorrelate : ℕ → scalar σ → scalar σ where
+  decorrelate width (Constant d) = Constant d |
+  decorrelate width (Column Zero j) = Column Zero (width + j) |
+  decorrelate width (Column (Suc Zero) i) = (if i <? width then Column Zero i else Constant Nothing) |
+  decorrelate width (Column (Suc (Suc k)) i) = Column (Suc k) i |
+  decorrelate width (Call name arguments) = Call name (List.map (decorrelate width) arguments) |
+  decorrelate width (Operator name operands) = Operator name (List.map (decorrelate width) operands) |
+  decorrelate width (Not e) = Not (decorrelate width e) |
+  decorrelate width (And a b) = And (decorrelate width a) (decorrelate width b) |
+  decorrelate width (Or a b) = Or (decorrelate width a) (decorrelate width b) |
+  decorrelate width (IsNull e) = IsNull (decorrelate width e) |
+  decorrelate width (If c a b) = If (decorrelate width c) (decorrelate width a) (decorrelate width b) |
+  decorrelate width (Subquery q) = Subquery q |
+  decorrelate width (Exists q) = Exists q |
+  decorrelate width (CompareAny name e q) = CompareAny name (decorrelate width e) q |
+  decorrelate width (CompareAll name e q) = CompareAll name (decorrelate width e) q
+
+/// Decorrelation commutes with giving the subqueries their meanings.
+lemma map_decorrelate:
+  shows scalar.map f (decorrelate width c) = decorrelate width (scalar.map f c)
+by (induct width c rule: decorrelate.induct) (auto simp add: list.map_compose map_eq_iff_pointwise compose_eq)
+
+/// A decorrelated condition without subqueries reads on the concatenation
+/// of a left row of its width and an inner row what the original reads on
+/// the inner row with the left row entered.
+lemma evaluate_decorrelate:
+    fixes c : scalar meaning
+  assumes flat: scalar.every (λq. ⊥) c
+      and width: length r = width
+    shows evaluate dialect env (r ++ s) (decorrelate width c) = evaluate dialect (enter r env) s c
+proof -
+  have columns: evaluate dialect env (r ++ s) (decorrelate width (Column k i)) =
+      evaluate dialect (enter r env) s (Column k i) for k i
+  proof (cases k)
+    case Zero
+    then show ?thesis
+      using width column_value_append_right[of r s i]
+      by simp
+  next
+    case (Suc j)
+    then show ?thesis
+    proof (cases j)
+      case Zero
+      show ?thesis
+      proof (cases i < width)
+        case True
+        then show ?thesis
+          using width Suc Zero
+          by (auto simp add: column_at.def enter.def column_value.def nth_append_left)
+      next
+        case False
+        then show ?thesis
+          using width Suc Zero column_value_beyond[of r i]
+          by (auto simp add: column_at.def enter.def)
+      qed
+    next
+      case (Suc l)
+      show ?thesis
+        using Suc
+        by (simp add: column_at.def enter.def)
+    qed
+  qed
+  have lists: List.map (evaluate dialect env (r ++ s)) (List.map (decorrelate width) es) =
+      List.map (evaluate dialect (enter r env) s) es
+    if each: ∀e ← es. scalar.every (λq. ⊥) e ⇒
+        evaluate dialect env (r ++ s) (decorrelate width e) = evaluate dialect (enter r env) s e
+   and flat_each: List.all (scalar.every (λq. ⊥)) es
+    for es
+    using each flat_each
+    by (induct es) auto
+  show ?thesis
+    using flat
+    by (induct c) (simp add: lists columns)
+qed
+
+/// Expressions of a row read inside a subquery entered at that row.
+section Shifting
+
+/// An expression evaluated on a row `r`, read instead inside a subquery
+/// entered at `r`: every column moves one row further out, so that the
+/// row `r` is read at depth one. Subqueries are left unchanged, so the
+/// rewriting is meant for expressions without them.
+fun shift : scalar σ → scalar σ where
+  shift (Constant d) = Constant d |
+  shift (Column k i) = Column (Suc k) i |
+  shift (Call name arguments) = Call name (List.map shift arguments) |
+  shift (Operator name operands) = Operator name (List.map shift operands) |
+  shift (Not e) = Not (shift e) |
+  shift (And a b) = And (shift a) (shift b) |
+  shift (Or a b) = Or (shift a) (shift b) |
+  shift (IsNull e) = IsNull (shift e) |
+  shift (If c a b) = If (shift c) (shift a) (shift b) |
+  shift (Subquery q) = Subquery q |
+  shift (Exists q) = Exists q |
+  shift (CompareAny name e q) = CompareAny name (shift e) q |
+  shift (CompareAll name e q) = CompareAll name (shift e) q
+
+/// Shifting commutes with giving the subqueries their meanings.
+lemma map_shift:
+  shows scalar.map f (shift e) = shift (scalar.map f e)
+by (induct e rule: shift.induct) (auto simp add: list.map_compose map_eq_iff_pointwise compose_eq)
+
+/// Shifting keeps the subqueries of an expression.
+lemma every_shift:
+  shows scalar.every P (shift e) ⇔ scalar.every P e
+by (induct e rule: shift.induct) (auto simp add: scalar.every_member scalar.member_map)
+
+/// A shifted expression without subqueries reads inside a subquery entered
+/// at `r` what the original reads on `r`.
+lemma evaluate_shift:
+    fixes e : scalar meaning
+  assumes flat: scalar.every (λq. ⊥) e
+    shows evaluate dialect (enter r env) s (shift e) = evaluate dialect env r e
+proof -
+  have columns: column_at (enter r env) s (Suc k) i = column_at env r k i for k i
+    by (cases k) (auto simp add: column_at.def enter.def)
+  have lists: List.map (evaluate dialect (enter r env) s) (List.map shift es) = List.map (evaluate dialect env r) es
+    if each: ∀e ← es. scalar.every (λq. ⊥) e ⇒ evaluate dialect (enter r env) s (shift e) = evaluate dialect env r e
+   and flat_each: List.all (scalar.every (λq. ⊥)) es
+    for es
+    using each flat_each
+    by (induct es) auto
+  show ?thesis
+    using flat
+    by (induct e) (simp add: lists columns)
+qed
+
+/// Semi-joins, anti-joins and left joins on a decorrelated condition.
+section Joins
+
+/// The truths of a decorrelated condition without subqueries with the
+/// partners of a left row of its width are those of the original condition
+/// in the subquery, when that has a single value `value s` on each partner
+/// `s`.
+lemma partner_truths_decorrelate:
+    fixes c : scalar (query τ)
+      and value : row → datum
+  assumes flat: scalar.every (λq. ⊥) c
+      and width: length r = width
+      and determined: ∀s ∈# B. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value s)
+    shows partner_truths decides dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B =
+      decide_any decides (λs. pure (truth (value s))) B
+proof -
+  have flat_meaning: scalar.every (λq. ⊥) (scalar.map (outcomes dialect D) c)
+    using flat
+    by (auto simp add: scalar.every_member scalar.member_map)
+  have value: ∀s ∈# B.
+      map_result truth (evaluate dialect env (r ++ s) (scalar.map (outcomes dialect D) (decorrelate width c))) =
+        pure (truth (value s))
+    using determined evaluate_decorrelate[OF flat_meaning width]
+    by (simp add: map_decorrelate)
+  show ?thesis
+    using decide_any_congruence[OF value]
+    by (simp add: partner_truths.def)
+qed
+
+/// The matches of a left row of its width on a decorrelated condition
+/// without subqueries are its concatenations with the partners on which
+/// the original condition in the subquery is true, when that has a single
+/// value `value s` on each partner `s`.
+lemma matching_rows_decorrelate:
+    fixes c : scalar (query τ)
+      and value : row → datum
+  assumes flat: scalar.every (λq. ⊥) c
+      and width: length r = width
+      and determined: ∀s ∈# B. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value s)
+    shows matching_rows dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B =
+      pure (Multiset.map (List.append r) (Multiset.filter (λs. truth (value s) == Truth) B))
+proof -
+  have flat_meaning: scalar.every (λq. ⊥) (scalar.map (outcomes dialect D) c)
+    using flat
+    by (auto simp add: scalar.every_member scalar.member_map)
+  have values: ∀s ∈# B.
+      evaluate dialect env (r ++ s) (scalar.map (outcomes dialect D) (decorrelate width c)) = pure (value s)
+    using determined evaluate_decorrelate[OF flat_meaning width]
+    by (simp add: map_decorrelate)
+  show ?thesis
+    by (rule matching_rows_pure[OF values])
+qed
+
+/// A semi- or anti-join on a decorrelated condition without subqueries,
+/// over left rows of its width, keeps the left rows whose truths with all
+/// partners `keep` accepts, when the original condition has a single value
+/// `value r s` on each left row `r` and partner `s` and a deciding truth
+/// fixes the test: stopping early changes nothing.
+lemma filter_join_decorrelate:
+    fixes c : scalar (query τ)
+      and value : row → row → datum
+  assumes flat: scalar.every (λq. ⊥) c
+      and decisive: ∀y N. decides y ⇒ y ∈# N ⇒ keep N = keep {#y#}
+      and widths: ∀r ∈# A. length r = width
+      and determined: ∀r ∈# A. ∀s ∈# B.
+        evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value r s)
+    shows flat_each (λr. map_result (λT. keep_if (keep T) r)
+        (partner_truths decides dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B)) A =
+      pure (Multiset.filter (λr. keep (Multiset.map (λs. truth (value r s)) B)) A)
+proof -
+  have kept: map_result (λT. keep_if (keep T) r)
+      (partner_truths decides dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B) =
+      pure (keep_if (keep (Multiset.map (λs. truth (value r s)) B)) r)
+    if member: r ∈# A for r
+  proof -
+    have row_width: length r = width
+      using widths member
+      by blast
+    have row_values: ∀s ∈# B. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value r s)
+      using determined member
+      by blast
+    have decided_keep: keep_if (keep N) r = keep_if (keep {#y#}) r if decided: decides y and present: y ∈# N for y N
+    proof -
+      have keep N = keep {#y#}
+        using decisive decided present
+        by blast
+      then show ?thesis
+        by simp
+    qed
+    have finished: ∀y N. decides y ⇒ y ∈# N ⇒ keep_if (keep N) r = keep_if (keep {#y#}) r
+      using decided_keep
+      by blast
+    show ?thesis
+      using decide_any_pure[OF finished] partner_truths_decorrelate[OF flat row_width row_values]
+      by simp
+  qed
+  have pointwise: ∀r ∈# A. map_result (λT. keep_if (keep T) r)
+      (partner_truths decides dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B) =
+      pure (keep_if (keep (Multiset.map (λs. truth (value r s)) B)) r)
+    using kept
+    by blast
+  show ?thesis
+    using flat_each_pure[OF pointwise]
+    by (simp add: keep_if.def Bind.bind_guarded_singleton)
+qed
+
+/// The comparison `shift e op $0` of a subquery entered at a row of its
+/// width, decorrelated, compares on the concatenation of that row and an
+/// inner row the value of `e` on the row with the inner row's first
+/// column.
+lemma evaluate_compare_decorrelate:
+    fixes e : scalar (query τ)
+  assumes flat: scalar.every (λq. ⊥) e
+      and width: length r = width
+      and value: evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+    shows evaluate dialect env (r ++ s) (scalar.map (outcomes dialect D) (decorrelate width (Operator name [shift e; Column Zero Zero]))) =
+      invoke name (operators dialect name) [v; column_value s Zero]
+proof -
+  have flat_meaning: scalar.every (λq. ⊥) (scalar.map (outcomes dialect D) e)
+    using flat
+    by (auto simp add: scalar.every_member scalar.member_map)
+  have flat_comparison: scalar.every (λq. ⊥) (Operator name [shift (scalar.map (outcomes dialect D) e); Column Zero Zero])
+    using flat_meaning
+    by (simp add: every_shift)
+  show ?thesis
+    using evaluate_decorrelate[OF flat_comparison width] evaluate_shift[OF flat_meaning] value
+    by (simp add: map_decorrelate map_shift column_at.def)
+qed
+
+/// The truths of the decorrelated comparison `shift e op $0` with the
+/// partners of a left row of its width are those of comparing the value
+/// of `e` on the row with the partners' first columns, as `e op ANY` and
+/// `e op ALL` compare them.
+lemma partner_truths_compare:
+    fixes e : scalar (query τ)
+  assumes flat: scalar.every (λq. ⊥) e
+      and width: length r = width
+      and value: evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+    shows partner_truths decides dialect env
+        (scalar.map (outcomes dialect D) (decorrelate width (Operator name [shift e; Column Zero Zero]))) r B =
+      compare_rows decides dialect name v B
+proof -
+  have pointwise: ∀s ∈# B.
+      map_result truth (evaluate dialect env (r ++ s)
+        (scalar.map (outcomes dialect D) (decorrelate width (Operator name [shift e; Column Zero Zero])))) =
+      map_result truth (invoke name (operators dialect name) [v; column_value s Zero])
+    using evaluate_compare_decorrelate[OF flat width value]
+    by simp
+  show ?thesis
+    using decide_any_congruence[OF pointwise]
+    by (simp add: partner_truths.def compare_rows.def)
+qed

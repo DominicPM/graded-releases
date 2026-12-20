@@ -1,0 +1,549 @@
+/// Checked straight-line certificates for integer linear infeasibility.
+///
+/// A certificate is a topologically ordered list of derivations over sparse
+/// integer constraints. Each derivation names only rows already present,
+/// takes a nonnegative integer combination, adds a nonnegative slack to its
+/// upper bound, and divides every coefficient by a checked positive common
+/// divisor. The bound is divided with [`floored_quotient`]. This is sound
+/// because the divided form is integer-valued and the floored quotient is the
+/// greatest integer whose positive multiple stays below the old bound.
+///
+/// [`check`] is a pure executable verifier. It performs no search: malformed
+/// references, negative weights or slack, nonpositive divisors, and inexact
+/// coefficient divisions are rejected. [`check_sound`] proves that an
+/// accepted final false constant excludes every integer assignment satisfying
+/// the original rows. Search is intentionally a separate, generated layer.
+theory Algebra.LinearInequalities.Integer.Certificate where
+
+open import Algebra.BigOperators.List
+import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Pointwise.Basic
+import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Discrete
+import Arithmetic.Integer.Equality
+open import Arithmetic.Integer.Floored
+open import Arithmetic.Integer.Order
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Index
+import Data.Maybe.Basic as Maybe
+import Data.Product.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Linear
+
+context includes FormNotation where
+
+  /// One nonnegative contribution to a derived row, identified by the
+  /// absolute zero-based position of an input or earlier derived row.
+  structure weighted_reference = WeightedReference
+    /// The integer multiplier, which replay requires to be nonnegative.
+    weight : ℤ,
+    /// The referenced position in the rows available before this step.
+    reference : ℕ
+
+  /// A combination-and-division instruction in a straight-line certificate.
+  structure certificate_step = CertificateStep
+    /// The weighted references whose constraints are combined.
+    parts : list weighted_reference,
+    /// A nonnegative amount added to the combined upper bound.
+    slack : ℤ,
+    /// The positive common divisor of every combined coefficient.
+    divisor : ℤ
+
+  /// A topologically ordered integer certificate; every step can refer only
+  /// to inputs and rows produced by preceding steps.
+  alias certificate = list certificate_step
+
+  /// Weaken a constraint by adding slack to its upper bound while preserving
+  /// its strictness flag.
+  def relax : constraint κ ℤ → ℤ → constraint κ ℤ where
+    relax c k = Constraint (form c) (strict c) (bound c + k)
+
+  /// Divide every listed coefficient using floored integer division.
+  def divide_form : ℤ → sparse_form κ ℤ → sparse_form κ ℤ where
+    divide_form d p = [(i, floored_quotient a d) | (i, a) ← p]
+
+  /// Test whether the divisor divides every listed coefficient exactly.
+  def divisible_form : ℤ → sparse_form κ ℤ → bool where
+    divisible_form d p = allb (λ(i, a). floored_remainder a d == 0) p
+
+  /// Divide a constraint's coefficients exactly and floor its upper bound.
+  /// The derived constraint is non-strict; discarding strictness is sound.
+  def divide_constraint : ℤ → constraint κ ℤ → constraint κ ℤ where
+    divide_constraint d c =
+      Constraint (divide_form d (form c)) False (floored_quotient (bound c) d)
+
+  /// Resolve weighted absolute row references, rejecting a negative weight
+  /// or a reference outside the currently available prefix.
+  fun resolve : list (constraint κ ℤ) → list weighted_reference →
+      Maybe.maybe (list (ℤ × constraint κ ℤ)) where
+    resolve rows [] = Maybe.Just [] |
+    resolve rows (part # rest) =
+      (if weight part <? 0 then Maybe.Nothing else
+       case nth rows (reference part) of
+         Maybe.Nothing ⇒ Maybe.Nothing
+       | Maybe.Just c ⇒
+           (case resolve rows rest of
+              Maybe.Nothing ⇒ Maybe.Nothing
+            | Maybe.Just selected ⇒
+                Maybe.Just ((weight part, c) # selected)))
+
+  /// Replay one certificate instruction over the currently available rows.
+  /// Besides reference and sign checks, replay requires positive exact
+  /// division; divisor one represents a pure combination step.
+  def derive : decidable_order κ ⇒
+      list (constraint κ ℤ) → certificate_step → Maybe.maybe (constraint κ ℤ) where
+    derive rows step =
+      Maybe.bind (resolve rows (parts step)) (λselected.
+        let total = relax (combine selected) (slack step) in
+        if 0 ≤? slack step && 0 <? divisor step &&
+            divisible_form (divisor step) (form total)
+        then Maybe.Just (divide_constraint (divisor step) total)
+        else Maybe.Nothing)
+
+  /// Advance replay by one certificate instruction. A rejected step keeps the
+  /// state rejected; a successful step appends its row and remembers it as the
+  /// current result. The optional remembered row rejects an empty trace without
+  /// requiring an arbitrary constraint value.
+  def replay_step : decidable_order κ ⇒
+      Maybe.maybe
+        (list (constraint κ ℤ) × Maybe.maybe (constraint κ ℤ)) →
+      certificate_step →
+      Maybe.maybe
+        (list (constraint κ ℤ) × Maybe.maybe (constraint κ ℤ)) where
+    replay_step state step =
+      (case state of
+         Maybe.Nothing ⇒ Maybe.Nothing
+       | Maybe.Just (rows, previous) ⇒
+           (case derive rows step of
+              Maybe.Nothing ⇒ Maybe.Nothing
+            | Maybe.Just c ⇒
+                Maybe.Just (rows ++ [c], Maybe.Just c)))
+
+  /// Replay a finite certificate by the library's checked list fold. Every
+  /// successful row is appended before the next instruction, and the absence
+  /// of a remembered row rejects the empty certificate.
+  def replay : decidable_order κ ⇒
+      certificate → list (constraint κ ℤ) → Maybe.maybe (constraint κ ℤ) where
+    replay trace rows =
+      (case foldl replay_step
+          (Maybe.Just (rows, Maybe.Nothing)) trace of
+         Maybe.Nothing ⇒ Maybe.Nothing
+       | Maybe.Just (current, last) ⇒ last)
+
+  /// Test whether a row is a false non-strict constant constraint. Collection
+  /// makes the zero-form test independent of term order and cancellation.
+  def contradiction : decidable_order κ ⇒ constraint κ ℤ → bool where
+    contradiction c = vanishes (collect (form c)) && bound c <? 0
+
+  /// Accept exactly when replay succeeds and its final row is a false
+  /// constant. The empty certificate is rejected.
+  def check : decidable_order κ ⇒
+      list (constraint κ ℤ) → certificate → bool where
+    check rows trace =
+      Maybe.default False (Maybe.map contradiction (replay trace rows))
+
+end
+
+/// Adding nonnegative slack to a satisfied constraint preserves satisfaction.
+lemma relax_holds:
+  assumes satisfied: holds c x
+      and nonnegative: 0 ≤ k
+    shows holds (relax c k) x
+proof -
+  have bounded: evaluate (form c) x ≤ bound c
+    by (rule holds_le[OF satisfied])
+  have strict_bound: strict c = True ⇒ evaluate (form c) x < bound c
+    using satisfied
+    by (rule holds_less)
+  show ?thesis
+    using bounded strict_bound nonnegative
+    by (cases strict c) (auto simp: holds.def relax.def; arith)
+qed
+
+/// A successful divisibility test makes every listed remainder zero.
+lemma divisible_form_member:
+  assumes divisible: divisible_form d p = True
+      and member: (i, a) ∈ p
+    shows floored_remainder a d = 0
+proof -
+  have reflected:
+      lift (allb (λ(j, b). floored_remainder b d == 0) p)
+    using divisible
+    by (simp add: divisible_form.def)
+  have universal:
+      all (lift ∘ λ(j, b). floored_remainder b d == 0) p
+    using reflected
+    by simp
+  have every:
+      ∀t. t ∈ p ⇒ lift ((λ(j, b). floored_remainder b d == 0) t)
+    using universal
+    by (simp add: list.every_member)
+  have tested: lift (floored_remainder a d == 0)
+    using every[of (i, a)] member
+    by simp
+  show ?thesis
+    using tested
+    by simp
+qed
+
+/// Exact coefficient division factors evaluation by the common divisor.
+lemma evaluate_divide_form:
+  assumes divisible: divisible_form d p = True
+    shows d ⋅ evaluate (divide_form d p) x = evaluate p x
+using assms
+proof (induct p x rule: evaluate.induct)
+  case eq1
+  show ?case
+    by (simp add: divide_form.def)
+next
+  case (eq2 i a rest y)
+  have remainder: floored_remainder a d = 0
+    using eq2.prems
+    by (rule divisible_form_member; simp)
+  have coefficient: d ⋅ floored_quotient a d = a
+    using floored_reconstruction[of a d] remainder
+    by arith
+  have reflected:
+      lift (divisible_form d ((i, a) # rest))
+    using eq2.prems
+    by simp
+  have tail_reflected:
+      lift (allb (λ(j, b). floored_remainder b d == 0) rest)
+    using reflected
+    by (simp add: divisible_form.def)
+  have tail_test:
+      allb (λ(j, b). floored_remainder b d == 0) rest = True
+    using tail_reflected
+    by (simp only: true_iff)
+  have tail: divisible_form d rest = True
+    using tail_test
+    by (simp only: divisible_form.def)
+  have rest_value:
+      d ⋅ evaluate (divide_form d rest) y = evaluate rest y
+    using tail
+    by (rule eq2.IH)
+  show ?case
+    using coefficient rest_value
+    by (simp add: divide_form.def; ring)
+qed
+
+/// Exact positive division of a satisfied integer constraint preserves
+/// satisfaction when the upper bound is rounded down.
+lemma divide_constraint_holds:
+  assumes positive: 0 < d
+      and divisible: divisible_form d (form c) = True
+      and satisfied: holds c x
+    shows holds (divide_constraint d c) x
+proof -
+  have factor:
+      d ⋅ evaluate (divide_form d (form c)) x = evaluate (form c) x
+    using divisible
+    by (rule evaluate_divide_form)
+  have bounded: evaluate (form c) x ≤ bound c
+    using satisfied
+    by (rule holds_le)
+  have quotient_bounds:
+      d ⋅ floored_quotient (bound c) d ≤ bound c ∧
+      bound c < d ⋅ (floored_quotient (bound c) d + 1)
+    using positive
+    by (rule floored_quotient_positive_bounds)
+  have desired:
+      evaluate (divide_form d (form c)) x ≤ floored_quotient (bound c) d
+  proof (cases
+      evaluate (divide_form d (form c)) x ≤? floored_quotient (bound c) d)
+    case True
+    show ?case
+      using True
+      by simp
+  next
+    case False
+    have right:
+        floored_quotient (bound c) d < evaluate (divide_form d (form c)) x
+      using False
+      by (simp add: not_le_iff)
+    have successor:
+        floored_quotient (bound c) d + 1 ≤
+        evaluate (divide_form d (form c)) x
+      using right
+      by (simp only: less_iff_add_one_le)
+    have nonnegative: 0 ≤ d
+      using positive
+      by arith
+    have scaled:
+        d ⋅ (floored_quotient (bound c) d + 1) ≤
+        d ⋅ evaluate (divide_form d (form c)) x
+      using successor nonnegative
+      by (rule mul_left_mono)
+    have impossible: bound c < bound c
+      using quotient_bounds scaled factor bounded
+      by (auto intro: less_le_trans le_trans)
+    then show ?case
+      by simp
+  qed
+  show ?thesis
+    using desired
+    by (simp add: divide_constraint.def holds.def)
+qed
+
+/// On a non-strict row, exact division of the coefficients and
+/// rounding down the bound preserve the integer solutions in both
+/// directions. A strict row would first need normalising.
+lemma divide_constraint_iff:
+  assumes positive: 0 < d
+      and divisible: divisible_form d (form c) = True
+      and closed: strict c = False
+    shows holds (divide_constraint d c) x ⇔ holds c x
+proof
+  assume holds (divide_constraint d c) x
+  then have bounded: evaluate (divide_form d (form c)) x ≤ floored_quotient (bound c) d
+    by (simp add: divide_constraint.def holds.def)
+  have nonnegative: 0 ≤ d
+    using positive
+    by arith
+  have evaluate (form c) x = d ⋅ evaluate (divide_form d (form c)) x
+    by (rule evaluate_divide_form[OF divisible, symmetric])
+  also have ... ≤ d ⋅ floored_quotient (bound c) d
+    by (rule mul_left_mono[OF bounded nonnegative])
+  also have ... ≤ bound c
+    using floored_quotient_positive_bounds[OF positive, where a = bound c]
+    by auto
+  finally show holds c x
+    by (simp add: closed holds.def)
+next
+  assume holds c x
+  then show holds (divide_constraint d c) x
+    by (rule divide_constraint_holds[OF positive divisible])
+qed
+
+/// Successful reference resolution supplies nonnegative weights and rows
+/// satisfied by every assignment satisfying the available prefix.
+lemma resolve_sound:
+  assumes resolved:
+      resolve rows references = Maybe.Just selected
+      and rows_satisfied:
+      ∀c. c ∈ rows ⇒ holds c x
+    shows ∀w c. (w, c) ∈ selected ⇒ 0 ≤ w ∧ holds c x
+using resolved
+proof (induct references arbitrary: selected)
+  case (Nil out w0 c0)
+  show ?case
+    using Nil.prems
+    by simp
+next
+  case (Cons part rest out w0 c0)
+  obtain chosen remaining where
+      lookup: nth rows (reference part) = Maybe.Just chosen
+      and tail:
+        resolve rows rest = Maybe.Just remaining
+      and result: out = (weight part, chosen) # remaining
+      and nonnegative: 0 ≤ weight part
+    using Cons.prems
+    by (auto simp: resolve.simps not_le_iff)
+  have member: chosen ∈ rows
+    using nth_member_bound[OF lookup]
+    by auto
+  have head_satisfied: holds chosen x
+    using rows_satisfied member
+    by auto
+  show ?case
+    using result nonnegative head_satisfied Cons.IH tail Cons.prems
+    by auto
+qed
+
+/// Every successfully derived row is satisfied when all rows available to
+/// its instruction are satisfied.
+lemma derive_sound:
+    fixes κ : {decidable_order}
+      and rows : list (constraint κ ℤ)
+      and c : constraint κ ℤ
+      and x : κ → ℤ
+  assumes derived: derive rows step = Maybe.Just c
+      and rows_satisfied: ∀r. r ∈ rows ⇒ holds r x
+    shows holds c x
+proof -
+  obtain selected where
+      resolved: resolve rows (parts step) = Maybe.Just selected
+      and accepted:
+        (0 ≤? slack step && 0 <? divisor step &&
+          divisible_form (divisor step)
+            (form (relax (combine selected) (slack step)))) = True
+      and result:
+        c = divide_constraint (divisor step)
+          (relax (combine selected) (slack step))
+    using derived
+    by (auto simp: derive.def)
+  have selection:
+      ∀w r. (w, r) ∈ selected ⇒ 0 ≤ w ∧ holds r x
+    using resolved rows_satisfied
+    by (rule resolve_sound)
+  have weights: ∀w r. (w, r) ∈ selected ⇒ 0 ≤ w
+      and selected_satisfied:
+        ∀w r. (w, r) ∈ selected ⇒ holds r x
+    using selection
+    by auto
+  have combined: holds (combine selected) x
+    using weights selected_satisfied
+    by (rule combine_holds)
+  have slack_nonnegative: 0 ≤ slack step
+      and divisor_positive: 0 < divisor step
+      and divisible:
+        divisible_form (divisor step)
+          (form (relax (combine selected) (slack step))) = True
+    using accepted
+    by auto
+  have relaxed: holds (relax (combine selected) (slack step)) x
+    using combined slack_nonnegative
+    by (rule relax_holds)
+  have holds
+      (divide_constraint (divisor step)
+        (relax (combine selected) (slack step))) x
+    using divisor_positive divisible relaxed
+    by (rule divide_constraint_holds)
+  then show ?thesis
+    using result
+    by simp
+qed
+
+/// A successful replay fold preserves satisfaction of every accumulated row
+/// and of its remembered final row.
+lemma replay_fold_sound:
+    fixes κ : {decidable_order}
+      and current final : list (constraint κ ℤ)
+      and previous last : Maybe.maybe (constraint κ ℤ)
+      and x : κ → ℤ
+  assumes folded:
+      foldl replay_step (Maybe.Just (current, previous)) trace =
+        Maybe.Just (final, last)
+      and current_satisfied: ∀r. r ∈ current ⇒ holds r x
+      and previous_satisfied:
+        ∀c. previous = Maybe.Just c ⇒ holds c x
+    shows (∀r. r ∈ final ⇒ holds r x) ∧
+      ∀c. last = Maybe.Just c ⇒ holds c x
+using assms
+proof (induct trace arbitrary: current previous)
+  case Nil
+  show ?case
+    using Nil.prems
+    by auto
+next
+  case (Cons step rest)
+  show ?case
+  proof
+    fix active remembered
+    assume folded:
+        foldl replay_step (Maybe.Just (active, remembered)) (step # rest) =
+          Maybe.Just (final, last)
+      and current_satisfied: ∀r. r ∈ active ⇒ holds r x
+      and previous_satisfied:
+        ∀c. remembered = Maybe.Just c ⇒ holds c x
+    have rejected:
+        foldl replay_step Maybe.Nothing rest = Maybe.Nothing
+      by (induct rest) (auto simp: replay_step.def)
+    obtain derived where
+        first: derive active step = Maybe.Just derived
+        and remaining:
+          foldl replay_step
+            (Maybe.Just (active ++ [derived], Maybe.Just derived)) rest =
+              Maybe.Just (final, last)
+      using folded rejected
+      by (cases derive active step) (auto simp: replay_step.def)
+    have derived_satisfied: holds derived x
+      using first current_satisfied
+      by (auto intro: derive_sound)
+    have extended:
+        ∀r. r ∈ active ++ [derived] ⇒ holds r x
+      using current_satisfied derived_satisfied
+      by auto
+    show (∀r. r ∈ final ⇒ holds r x) ∧
+        (∀c. last = Maybe.Just c ⇒ holds c x)
+      using Cons.IH[of (active ++ [derived]) (Maybe.Just derived)]
+        remaining extended derived_satisfied
+      by auto
+  qed
+qed
+
+/// The final row of a successful topological replay is satisfied whenever
+/// all input rows are satisfied.
+lemma replay_sound:
+    fixes κ : {decidable_order}
+      and rows : list (constraint κ ℤ)
+      and c : constraint κ ℤ
+      and x : κ → ℤ
+  assumes replayed: replay trace rows = Maybe.Just c
+      and rows_satisfied: ∀r. r ∈ rows ⇒ holds r x
+    shows holds c x
+using replayed rows_satisfied
+proof -
+  obtain current where folded:
+      foldl replay_step (Maybe.Just (rows, Maybe.Nothing)) trace =
+        Maybe.Just (current, Maybe.Just c)
+    using replayed
+    by (cases foldl replay_step
+        (Maybe.Just (rows, Maybe.Nothing)) trace)
+      (auto simp: replay.def)
+  show ?thesis
+    using replay_fold_sound[OF folded rows_satisfied]
+    by auto
+qed
+
+/// A row accepted as a contradiction cannot be satisfied by any assignment.
+lemma contradiction_sound:
+    fixes κ : {decidable_order}
+      and c : constraint κ ℤ
+      and x : κ → ℤ
+  assumes absurd: contradiction c = True
+    shows ¬holds c x
+proof
+  assume satisfied: holds c x
+  have vanished: vanishes (collect (form c)) = True
+      and negative: bound c < 0
+    using absurd
+    by (auto simp: contradiction.def)
+  have collected_zero: evaluate (collect (form c)) x = 0
+    using vanished
+    by (rule vanishes_evaluate)
+  have value_zero: evaluate (form c) x = 0
+    using collected_zero
+    by simp
+  have bounded: evaluate (form c) x ≤ bound c
+    using satisfied
+    by (rule holds_le)
+  show ⊥
+    using value_zero bounded negative
+    by arith
+qed
+
+/// An accepted integer certificate proves that the input rows have no common
+/// integer assignment. The theorem is constructive and the checker itself is
+/// the only computation trusted by the replay theorem.
+theorem check_sound:
+    fixes κ : {decidable_order}
+      and rows : list (constraint κ ℤ)
+  assumes accepted: check rows trace = True
+    shows ¬ ∃x. ∀r. r ∈ rows ⇒ holds r x
+proof
+  assume satisfiable: ∃x. ∀r. r ∈ rows ⇒ holds r x
+  obtain x where rows_satisfied: ∀r. r ∈ rows ⇒ holds r x
+    using satisfiable
+    by auto
+  obtain c where
+      replayed: replay trace rows = Maybe.Just c
+      and absurd: contradiction c = True
+    using accepted
+    by (cases replay trace rows) (auto simp: check.def)
+  have satisfied: holds c x
+    using replayed rows_satisfied
+    by (rule replay_sound)
+  show ⊥
+    using absurd satisfied
+    by (auto dest: contradiction_sound)
+qed

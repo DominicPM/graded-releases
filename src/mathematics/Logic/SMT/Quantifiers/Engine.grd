@@ -1,0 +1,444 @@
+/// The theory solver of quantified facts: instantiation by E-matching
+/// rounds at the final check.
+///
+/// The solver is built from the cited facts of a problem, the fact
+/// numbered $k$ at position $k$ ([`quantifier_solver`]). When the core
+/// registers the atom `Quantifier k` of a fact, the triggers of its matrix
+/// are compiled into the solver's code trees ([`register_fact`]). At each
+/// final check the trees are matched against the E-graph, and against the
+/// ground applications that take no part in it, such as those that
+/// preprocessing rewrote (`Logic.SMT.Quantifiers.Matching`); when some of
+/// the instantiations found are conflicting, made false by the E-graph
+/// already (`Logic.SMT.Quantifiers.Conflict`), only those are kept. Every
+/// instantiation kept and not met before, up to the E-graph's equalities,
+/// is offered to the instance table (`Logic.SMT.Quantifiers.Instances`).
+/// The clause of each one emitted is sent: the atom of its fact false or
+/// its instantiated matrix true, certified by the leaf
+/// `Instance k nodes witnesses`, which the replay checks by
+/// $\forall$-elimination of the cited fact at the nodes ([`emit`]). Every
+/// clause is sent only when the checker's test of its leaf accepts it in
+/// the workspace's table, and its refusal is submitted otherwise
+/// ([`quantifier_test`], [`send_lemma`]). A fact
+/// $\forall \bar x.\, \exists \bar y.\, \varphi$ with witness variables is
+/// instantiated at fresh constants for them, the witnesses, which the
+/// replay eliminates by $\exists$-elimination; a fact without them takes
+/// none. The clauses are kept for the whole search, as
+/// the table that refuses their repeats is.
+///
+/// A round that emits nothing raises the generation bound to the least
+/// generation deferred and emits what that releases; when nothing is
+/// released either, the matching has saturated within its budget and the
+/// solver cannot accept the assignment, since E-matching is incomplete: it
+/// reports the final check inconclusive ([`instantiation_round`]). The nodes an
+/// instance interns receive the largest generation emitted in their round,
+/// which only orders later instantiations.
+///
+/// A fact's atom may be false, as when it stands for a quantified formula
+/// in negative or mixed polarity. When the E-graph has made it false, the
+/// final check first submits the fact's Skolem clause, once: the atom
+/// true, or the matrix false at fresh constants of the binders' sorts,
+/// certified by the leaf `Skolem k witnesses`
+/// (`Logic.SMT.Quantifiers.Certificate.validate_skolem`), so that the
+/// counterexample the false atom asserts has terms that the other facts'
+/// triggers can meet ([`emit_skolem`], [`check_round`]). Only the facts
+/// whose leaves the checker accepts at grade $I$ are so treated
+/// (`Logic.SMT.Quantifiers.Certificate.skolem_ready`).
+theory Logic.SMT.Quantifiers.Engine where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Extremum
+import Arithmetic.Natural.Modulus
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic
+import Data.Array.Growth
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural
+import Data.Hash.Basic
+import Data.Hash.Map
+import Data.Linked.Basic
+open import Data.List.Basic as List
+import Data.List.Container
+import Data.List.Deduplicate
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Combination
+open import Data.Nat.Equality
+import Data.Vector.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+import Logic.Propositional.SAT.CDCL.Literal
+import Logic.SMT.BitVector.Theory.Blast.Certificate as Blast
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Theory
+import Logic.SMT.Core.Workspace as Core
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Insert
+import Logic.SMT.EGraph.Merge as Merge
+open import Logic.SMT.EGraph.Query as Query
+open import Logic.SMT.Quantifiers.Certificate
+open import Logic.SMT.Quantifiers.CodeTree
+open import Logic.SMT.Quantifiers.Conflict
+open import Logic.SMT.Quantifiers.Fact
+open import Logic.SMT.Quantifiers.Instances
+open import Logic.SMT.Quantifiers.Matching
+import Logic.SMT.Quantifiers.Pattern
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// The state of the solver.
+section State
+
+/// The state of the quantifier solver.
+structure quantifier_state = QuantifierState
+  /// The number of facts whose atoms are registered.
+  registered : ℕ,
+  /// The code trees of the triggers of the registered facts.
+  trees : list code_tree,
+  /// The instances generated so far.
+  instances : instance_table,
+  /// The number of instances the search may emit.
+  budget : ℕ,
+  /// The generation bound: instantiations of greater generation wait.
+  generation_bound : ℕ,
+  /// The facts whose Skolem clauses have been submitted.
+  skolemised : list ℕ
+
+/// The state before any registration, with the instance budget and the
+/// initial generation bound.
+def initial_state : ℕ → ℕ → quantifier_state where
+  initial_state budget bound = QuantifierState Zero [] empty_table budget bound []
+
+/// Registration.
+section Registration
+
+/// Register the node `t` under the cited facts: the atom `Quantifier k` of
+/// a cited fact adds the code of each trigger of the fact to the code trees;
+/// other nodes change nothing.
+fun register_fact : list fact → quantifier_state → Core.workspace → ℕ → quantifier_state where
+  register_fact facts (QuantifierState registered trees instances budget bound skolemised) ws t =
+    (let current = Core.terms ws in
+     let unchanged = QuantifierState registered trees instances budget bound skolemised in
+     case operator_of current t of
+       Quantifier k ⇒
+         (case nth facts k of
+            Nothing ⇒ unchanged
+          | Just q ⇒
+              let programs =
+                List.map (compile (number q) (length (sorts q))) (triggers_of current q) in
+              QuantifierState (Suc registered)
+                (foldl (λforest is. insert is forest) trees programs) instances budget bound
+                skolemised)
+     | _ ⇒ unchanged)
+
+/// Checking.
+section Checking
+
+/// Whether the matrix of the fact numbered `k` among the cited facts is a
+/// node of the table.
+def matrix_in_table : list fact → table → ℕ → bool where
+  matrix_in_table facts t k = (case nth facts k of Nothing ⇒ False | Just q ⇒ matrix q <? size t)
+
+/// **The checker's test of the quantifier lemmas** under the cited facts,
+/// as the certificate check validates a lemma by its leaf
+/// (`Logic.SMT.Certificate.Check.check_with`): an instance without
+/// witnesses by [`validate_instance`], one with witnesses by
+/// [`validate_witnessed`], and a Skolem leaf, which needs witnesses, by
+/// [`validate_skolem`]. The matrix of the fact must also be a node of the
+/// table ([`matrix_in_table`]): the validators read a node beyond the table
+/// as a default, which a larger table may replace. The certificate check
+/// asks the same of every cited fact in the problem's table
+/// (`Logic.SMT.Certificate.Check.facts_inside`). Every other leaf passes
+/// the test.
+def quantifier_test : list fact → table → CNF.clause ℕ → Certificate.leaf → bool where
+  quantifier_test facts t c g =
+    (case g of
+       Certificate.Instance k ts ws ⇒
+         matrix_in_table facts t k &&
+           (case ws of
+              [] ⇒ validate_instance facts t c k ts
+            | _ # _ ⇒ validate_witnessed facts t c k ts ws)
+     | Certificate.Skolem k ws ⇒
+         matrix_in_table facts t k &&
+           (case ws of
+              [] ⇒ False
+            | _ # _ ⇒ validate_skolem facts t c k ws)
+     | _ ⇒ True)
+
+/// Send the clause of the literal codes `cs`, certified by the quantifier
+/// leaf `g` and kept for the whole search, when the checker's test under the
+/// cited facts ([`quantifier_test`]) accepts it in the workspace's table,
+/// and its refusal otherwise (`Logic.SMT.Core.Workspace.submit_checked`).
+def send_lemma : list fact → Core.workspace → list ℕ → Certificate.leaf → Core.workspace where
+  send_lemma facts ws cs g = Core.submit_checked (quantifier_test facts) ws cs g False
+
+/// Instances.
+section Instances
+
+/// Fresh constants of the given sorts, in order.
+fun fresh_constants : Core.workspace → list sort → Core.workspace × list ℕ where
+  fresh_constants ws [] = (ws, []) |
+  fresh_constants ws (s # ss) =
+    let (ws1, c) = Core.new_constant ws s in
+    let (ws2, cs) = fresh_constants ws1 ss in
+    (ws2, c # cs)
+
+/// Send the clause of an instantiation ([`send_lemma`]): the atom of its
+/// fact false, or its matrix true at the instantiating nodes and at fresh
+/// constants of the sorts of its witness variables, certified by the leaf
+/// naming the fact, the nodes and the constants. A fact
+/// without witness variables takes no constants. An instantiation of a fact
+/// not cited, or at nodes that do not fit its binders, submits nothing.
+fun emit : list fact → Core.workspace → instantiation → Core.workspace where
+  emit facts ws (Instantiation k ts n) =
+    (case nth facts k of
+       Nothing ⇒ ws
+     | Just q ⇒
+         (let (ws1, cs) = fresh_constants ws (witness_sorts q) in
+          case instantiate (Core.terms ws1) q (ts ++ cs) of
+            Nothing ⇒ ws
+          | Just (t, body) ⇒
+              let (ws2, atom) =
+                Core.intern_node (Core.with_terms t ws1) (Node (Quantifier k) [] Boolean) in
+              let (ws3, negated) = Core.literal ws2 atom False in
+              let (ws4, asserted) = Core.literal ws3 body True in
+              send_lemma facts ws4 [negated; asserted] (Certificate.Instance k ts cs)))
+
+/// Offer an instantiation found by matching, keyed by the roots of its
+/// nodes, and emit its clause when the table emits it, tracking the largest
+/// generation emitted.
+fun offer_found : list fact → ℕ → ℕ → egraph →
+    instance_table × Core.workspace × ℕ → instantiation → instance_table × Core.workspace × ℕ where
+  offer_found facts budget bound g (recorded, ws, highest) (Instantiation k ts n) =
+    let i = Instantiation k ts n in
+    let (recorded', outcome) = offer recorded budget bound i (List.map (Query.find g) ts) in
+    if outcome == Emitted then (recorded', emit facts ws i, maximum highest n)
+    else (recorded', ws, highest)
+
+/// The least generation of the deferred instantiations, or the given bound
+/// when none is deferred.
+def least_deferred : instance_table → ℕ → ℕ where
+  least_deferred recorded bound =
+    (case deferred recorded of
+       [] ⇒ bound
+     | i # rest ⇒ foldl (λm j. minimum m (generation j)) (generation i) rest)
+
+/// Skolem witnesses.
+section Skolem witnesses
+
+/// Send the Skolem clause of the fact numbered `k` ([`send_lemma`]): its
+/// atom true, or its matrix false at fresh constants of the sorts of its
+/// binders, certified by the leaf naming the fact and the constants. A fact not cited submits nothing.
+fun emit_skolem : list fact → Core.workspace → ℕ → Core.workspace where
+  emit_skolem facts ws k =
+    (case nth facts k of
+       Nothing ⇒ ws
+     | Just q ⇒
+         (let (ws1, witnesses) = fresh_constants ws (sorts q) in
+          case instantiate (Core.terms ws1) q witnesses of
+            Nothing ⇒ ws
+          | Just (t, body) ⇒
+              let (ws2, atom) =
+                Core.intern_node (Core.with_terms t ws1) (Node (Quantifier k) [] Boolean) in
+              let (ws3, held) = Core.literal ws2 atom True in
+              let (ws4, refuted) = Core.literal ws3 body False in
+              send_lemma facts ws4 [held; refuted] (Certificate.Skolem k witnesses)))
+
+/// Whether the E-graph has made the atom of the fact numbered `k` false.
+def atom_false : egraph → table → ℕ → bool where
+  atom_false g t k =
+    (case lookup t (Node (Quantifier k) [] Boolean) of
+       Nothing ⇒ False
+     | Just a ⇒ same g a falsity)
+
+/// The facts whose Skolem clauses are due: those not yet skolemised whose
+/// atoms the E-graph has made false and whose leaves the checker accepts
+/// over the table (`Logic.SMT.Quantifiers.Certificate.skolem_ready`).
+def skolem_due : list fact → list ℕ → egraph → table → list ℕ where
+  skolem_due facts skolemised g t =
+    filter
+      (λk. notb (anyb (· == k) skolemised) && atom_false g t k &&
+         case nth facts k of Nothing ⇒ False | Just q ⇒ skolem_ready t q)
+      [0 ..< length facts]
+
+/// The final check.
+section Final check
+
+/// An instantiation round: emit the new instantiations that matching finds
+/// within the generation bound, only the conflicting ones when there are
+/// any; failing that, raise the bound to the least deferred generation and
+/// emit what it releases; failing that too, report the check inconclusive
+/// when any fact is registered.
+fun instantiation_round : list fact → quantifier_state → egraph → Core.workspace →
+    quantifier_state × Core.workspace where
+  instantiation_round facts (QuantifierState registered trees instances budget bound skolemised)
+      g ws =
+    let current = Core.terms ws in
+    let found = match_all trees g current ++ match_rewritten trees g current in
+    let candidates =
+      (case conflicting facts g current found of [] ⇒ found | conflicts ⇒ conflicts) in
+    let (recorded, ws1, highest) =
+      foldl (offer_found facts budget bound g) (instances, ws, Zero) candidates in
+    if Zero <? highest then
+      (QuantifierState registered trees recorded budget bound skolemised,
+       Core.with_generation highest ws1)
+    else
+      (let raised = least_deferred recorded bound in
+       let (recorded', ready) = release recorded budget raised in
+       let raised_state =
+         QuantifierState registered trees recorded' budget raised skolemised in
+       case ready of
+         [] ⇒ (raised_state, if registered == Zero then ws1 else Core.submit ws1 Core.Inconclusive)
+       | _ ⇒
+           (raised_state,
+            Core.with_generation (foldl (λm i. maximum m (generation i)) Zero ready)
+              (foldl (emit facts) ws1 ready)))
+
+/// The final check: submit the Skolem clauses that are due
+/// ([`skolem_due`]), which ends the round, and otherwise instantiate
+/// ([`instantiation_round`]).
+fun check_round : list fact → quantifier_state → egraph → Core.workspace →
+    quantifier_state × Core.workspace where
+  check_round facts (QuantifierState registered trees instances budget bound skolemised) g ws =
+    (case skolem_due facts skolemised g (Core.terms ws) of
+       [] ⇒
+         instantiation_round facts
+           (QuantifierState registered trees instances budget bound skolemised) g ws
+     | k # rest ⇒
+         (QuantifierState registered trees instances budget bound (k # rest ++ skolemised),
+          foldl (emit_skolem facts) ws (k # rest)))
+
+/// The solver.
+section Solver
+
+/// The theory solver of the cited facts, the fact numbered `k` at position
+/// `k`. It serves the family of quantifier atoms, compiles a fact's
+/// triggers when its atom is registered and instantiates at the final
+/// check; it implies nothing, keeps no state that backtracking changes and
+/// gives no model values.
+def quantifier_solver : list fact → solver quantifier_state where
+  quantifier_solver facts =
+    Solver (· == Quantifiers) (λs g f t ws. (register_fact facts s ws t, ws))
+      (λs g f t ws. (s, ws)) (λs g f l ws. (s, ws)) (λs g f x y c ws. (s, ws))
+      (λs g f x y e ws. (s, ws)) identity constant (λs g ws. (s, ws))
+      (λs g f l ws. Explained s ws Nothing) (check_round facts) (λs g current f ts. [])
+      (λs g current valued fresh f t. Nothing) (λ_. Blast.empty_certificate)
+
+/// Examples.
+section Examples
+
+/// The table of the fact $\forall x.\, f(g(x)) = x$, with its matrix at
+/// position 5 and its atom at 6, and of the term $g(a)$ at 8, for a constant
+/// $a$ at 7 of one uninterpreted sort.
+def engine_table : table where
+  engine_table =
+    foldl (λt n. fst (intern t n)) empty
+      [Node (Bound 0) [] (Uninterpreted 0); Node (Function 1) [2] (Uninterpreted 0);
+       Node (Function 0) [3] (Uninterpreted 0); Node Equal [4; 2] Boolean;
+       Node (Quantifier 0) [] Boolean; Node (Constant 0) [] (Uninterpreted 0);
+       Node (Function 1) [7] (Uninterpreted 0)]
+
+/// The E-graph in which the atom of the fact, $a$ and $g(a)$ are active.
+def engine_graph : egraph where
+  engine_graph = foldl (λg k. activate g engine_table k) empty_graph [0; 1; 6; 7; 8]
+
+/// The fact, its matrix at position 5.
+def engine_facts : list fact where
+  engine_facts = [Fact 0 [Uninterpreted 0] 5 []]
+
+/// The solver with the fact registered, a budget of ten instances and the
+/// given generation bound.
+def engine_state : ℕ → quantifier_state where
+  engine_state bound =
+    register_fact engine_facts (initial_state 10 bound) (Core.initial engine_table) 6
+
+/// The first final check under generation bound one.
+def first_round : quantifier_state × Core.workspace where
+  first_round = check_round engine_facts (engine_state 1) engine_graph (Core.initial engine_table)
+
+/// The trigger of the fact is $g(x)$, its smallest candidate, so $g(a)$
+/// instantiates it at $a$. The clause submitted is $\lnot q_0 \lor
+/// f(g(a)) = a$, over variable 0 for the atom and variable 1 for the new
+/// equation at position 10, whose nodes are interned at generation one.
+example instance_emitted:
+  shows Core.requests (snd first_round) =
+      [Core.Clause [1; 2] (Certificate.Instance 0 [7] []) False] ∧
+    node_at (Core.terms (snd first_round)) 10 = Node Equal [9; 7] Boolean ∧
+    Core.generation (snd first_round) = 1
+by compute
+
+/// A second round finds only the same instance, so the check is reported
+/// inconclusive.
+example saturated_round:
+  shows Core.requests (snd (check_round engine_facts (fst first_round) engine_graph (snd first_round))) =
+    [Core.Inconclusive; Core.Clause [1; 2] (Certificate.Instance 0 [7] []) False]
+by compute
+
+/// Under generation bound zero the instance, of generation one, is
+/// deferred; the same round raises the bound to one and emits it.
+example deferred_release:
+  shows Core.requests
+      (snd (check_round engine_facts (engine_state 0) engine_graph (Core.initial engine_table))) =
+    [Core.Clause [1; 2] (Certificate.Instance 0 [7] []) False]
+by compute
+
+/// The table of the fact $\forall x.\, \exists y.\, g(x) = y$, with its
+/// matrix at position 5 and its atom at 6, and of the term $g(a)$ at 8, for
+/// a constant $a$ at 7 of one uninterpreted sort.
+def witnessed_engine_table : table where
+  witnessed_engine_table =
+    foldl (λt n. fst (intern t n)) empty
+      [Node (Bound 0) [] (Uninterpreted 0); Node (Bound 1) [] (Uninterpreted 0);
+       Node (Function 1) [2] (Uninterpreted 0); Node Equal [4; 3] Boolean;
+       Node (Quantifier 0) [] Boolean; Node (Constant 0) [] (Uninterpreted 0);
+       Node (Function 1) [7] (Uninterpreted 0)]
+
+/// The first final check of the solver with that fact registered, under
+/// generation bound one, with the atom, $a$ and $g(a)$ active.
+def witnessed_round : quantifier_state × Core.workspace where
+  witnessed_round =
+    let facts = [Fact 0 [Uninterpreted 0] 5 [Uninterpreted 0]] in
+    check_round facts
+      (register_fact facts (initial_state 10 1) (Core.initial witnessed_engine_table) 6)
+      (foldl (λg k. activate g witnessed_engine_table k) empty_graph [0; 1; 6; 7; 8])
+      (Core.initial witnessed_engine_table)
+
+/// The trigger of the fact is $g(x)$, over its universal variable alone,
+/// so $g(a)$ instantiates it at $a$, with a fresh constant $w$ at 9 for its
+/// witness variable: the clause $\lnot q_0 \lor g(a) = w$, whose equation
+/// is at position 10.
+example witnessed_instance_emitted:
+  shows Core.requests (snd witnessed_round) =
+      [Core.Clause [1; 2] (Certificate.Instance 0 [7] [9]) False] ∧
+    node_at (Core.terms (snd witnessed_round)) 10 = Node Equal [8; 9] Boolean
+by compute
+
+/// The table of the fact $\forall x : \mathrm{bv}_8.\, x = x$, with its
+/// matrix at position 3 and its atom at 4.
+def skolem_engine_table : table where
+  skolem_engine_table =
+    foldl (λt n. fst (intern t n)) empty
+      [Node (Bound 0) [] (BitVector 8); Node Equal [2; 2] Boolean; Node (Quantifier 0) [] Boolean]
+
+/// The E-graph in which the atom of the fact is false.
+def false_atom_graph : egraph where
+  false_atom_graph =
+    Merge.propagate
+      (Merge.queue (foldl (λg k. activate g skolem_engine_table k) empty_graph [0; 1; 4]) 4 1 0)
+      skolem_engine_table 10
+
+/// With the atom false, the final check submits the Skolem clause
+/// $q_0 \lor w \ne w$, over variable 0 for the atom and variable 1 for the
+/// instance $w = w$ at position 6 of the fresh constant $w$ at 5.
+example skolem_emitted:
+  shows Core.requests
+      (snd (check_round [Fact 0 [BitVector 8] 3 []] (initial_state 10 1) false_atom_graph
+        (Core.initial skolem_engine_table))) =
+    [Core.Clause [0; 3] (Certificate.Skolem 0 [5]) False]
+by compute

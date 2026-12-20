@@ -1,0 +1,328 @@
+/// Model recovery at the end of a round of variable elimination.
+///
+/// Purging removes learned clauses only. Rebuilding the watches
+/// restores the search invariants, and placing the short resolvents
+/// turns the remaining model obligations into true root literals.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Cleanup where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Models
+open import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Retention
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Placement
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Recovery
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Scan
+open import Logic.Propositional.SAT.CDCL.Inprocess.Subsume.Models
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Model
+open import Logic.Propositional.SAT.CDCL.Propagate.Saturation
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Explanations
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Propagation
+open import Logic.Propositional.SAT.CDCL.Search.Recovery
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+section Purging
+
+/// Only the clauses and the trail matter for support until the
+/// watches have been rebuilt. Purging keeps this support, the input
+/// witnesses and the reconstruction data.
+def purge_frame : solver τ γ → solver τ γ → prop where
+  purge_frame s t =
+    model_data t = model_data s ∧ preserves_input s t ∧
+    propagated t ≤ assigned t ∧ supported t (propagated t) (assigned t)
+
+/// A learned clause cannot witness an irredundant subclause.
+/// Removing it leaves every surviving clause and its watches intact.
+lemma purge_delete:
+  assumes formed: Layout.well_formed (arena t)
+      and prior: purge_frame s t
+      and listed: r ∈ Layout.references (arena t)
+      and learned: Arena.redundant (arena t) r = True
+    shows purge_frame s (delete_clause t r)
+proof -
+  have previous: preserves_input s t
+   and before: supported t (propagated t) (assigned t)
+    using prior
+    by (simp add: purge_frame.def)
+  have covered: ∀ls. covered t ls ⇒ covered (delete_clause t r) ls
+    using represented_mark_garbage[OF formed listed learned]
+    by (auto simp: delete_clause.def covered.def value.def level_of.def)
+  have kept: preserves_input t (delete_clause t r)
+    using covered irredundant_mark_garbage[OF formed listed]
+    by (auto simp: preserves_input.def delete_clause.def)
+  have initial: supported (with_arena (arena t) t) (propagated t) (assigned t)
+    by (rule supported_same[OF before]) simp
+  have after: supported (delete_clause t r) (propagated t) (assigned t)
+    by (rule supported_same[OF support_mark_garbage[OF formed listed initial]]) (simp add: delete_clause.def)
+  show ?thesis
+    using prior preserves_input_transitive[OF previous kept] after
+    by (simp add: purge_frame.def delete_clause.def model_data.def)
+qed
+
+/// The same witnesses survive the entire purge and the watch
+/// rebuild. The new watch lists account for every live clause.
+lemma purge_rebuild:
+  assumes state: eliminating s0 s lists ms short
+      and cursor: propagated s ≤ assigned s
+      and before: supported s (propagated s) (assigned s)
+      and purged: purge_from (Arena.limit (arena s)) s Arena.first = t
+    shows eliminating s0 t lists ms short ∧
+      purge_frame s (with_watches (Watch.rebuild (variables s0) (arena t)) t)
+proof -
+  let ?r = Layout.references (arena s)
+  have tiled: Layout.tiles (arena s) Arena.first ?r (Arena.limit (arena s))
+    using state
+    by (simp add: eliminating.def grows_fitting.def Layout.well_formed.def)
+  have listed: ∀d. d ∈ ?r ⇒ d ∈ Layout.references (arena s)
+    by simp
+  have start: purge_frame s s
+    using before cursor preserves_input_reflexive[of s]
+    by (simp add: purge_frame.def)
+  have step: ∀u d. eliminating s0 u lists ms short ⇒ purge_frame s u ⇒ d ∈ Layout.references (arena u) ⇒
+      ¬lift (Arena.garbage (arena u) d) ⇒ Arena.redundant (arena u) d = True ⇒ purge_frame s (delete_clause u d)
+    by (auto simp: eliminating.def grows_fitting.def intro: purge_delete)
+  have result: eliminating s0 t lists ms short ∧ purge_frame s t
+    using purge_from_preserves[where P = purge_frame s and k = Arena.limit (arena s),
+      OF state start tiled listed step] purged
+    by simp
+  let ?w = with_watches (Watch.rebuild (variables s0) (arena t)) t
+  have same: preserves_input t ?w
+    by (simp add: preserves_input.def covered.def value.def level_of.def)
+  have previous: preserves_input s t
+   and support: supported t (propagated t) (assigned t)
+    using result
+    by (simp add: purge_frame.def)
+  have after: supported ?w (propagated t) (assigned t)
+    by (rule supported_same[OF support]) simp
+  show ?thesis
+    using result preserves_input_transitive[OF previous same] after
+    by (simp add: purge_frame.def model_data.def)
+qed
+
+section Short resolvents
+
+/// After placing the short resolvents, all previous root witnesses
+/// survive and every pending clause has a true literal at level zero.
+lemma placed_input:
+  assumes ready: search_invariant w
+      and root: level w = 0
+      and bounded: ∀ls j m. (ls, j) ∈ reverse short ⇒ m ∈ ls ⇒ m < variables w + variables w
+      and placed: place_short (reverse short) w = u
+      and ok: inconsistent u = False
+    shows model_data u = model_data w ∧ preserves_input w u ∧
+      ∀ls j. (ls, j) ∈ short ⇒ covered u ls
+proof -
+  have valid: search_invariant u
+   and root_u: level u = 0
+    using place_short_search[OF ready root bounded] placed root
+    by (auto simp: pass_result.def)
+  have arena: arena u = arena w
+   and metadata: model_data u = model_data w
+   and previous: ∀l. value w l = Holds ⇒ value u l = Holds
+   and units: ∀ls j. (ls, j) ∈ reverse short ⇒ ∃l ← ls. value u l = Holds
+    using place_short_models[OF ready root bounded placed ok]
+    by auto
+  have lifted: covered u ls
+      if member: l ∈ ls
+     and holds: value u l = Holds for l ls
+    by (rule covered_superset[OF covered_unit[OF valid root_u holds]]) (simp add: member)
+  have old: ∀ls. covered w ls ⇒ covered u ls
+    using previous lifted arena
+    by (auto simp: covered.def)
+  have after: covered u ls if listed: (ls, j) ∈ short for ls j
+  proof -
+    have entry: (ls, j) ∈ reverse short
+      using listed member_reverse
+      by simp
+    obtain l where member: l ∈ ls
+               and held: value u l = Holds
+      using units[OF entry]
+      by (auto simp: any_member)
+    show ?thesis
+      by (rule lifted[OF member held])
+  qed
+  show ?thesis
+    using arena metadata old after
+    by (auto simp: preserves_input.def)
+qed
+
+/// An assignment satisfying the final residual formula satisfies
+/// every short resolvent and the previous residual formula as well.
+lemma recovers_short:
+  assumes prior: recovers (extension s) cs
+        (λvs. residual s vs ∧ ∀ls j. (ls, j) ∈ short ⇒ clause_holds vs ls)
+      and metadata: model_data u = model_data s
+      and kept: preserves_input s u
+      and bounded: ∀ls j m. (ls, j) ∈ short ⇒ m ∈ ls ⇒ m < variables u + variables u
+      and covered: ∀ls j. (ls, j) ∈ short ⇒ covered u ls
+    shows recovers (extension u) cs (residual u)
+proof -
+  have same: variables u = variables s
+   and stack: extension u = extension s
+    using metadata
+    by (simp add: model_data.def)
+  have stronger: ∀vs. residual u vs ⇒ residual s vs
+    using kept same
+    by (auto simp: preserves_input.def residual.def)
+  have each: clause_holds vs ls
+      if model: residual u vs
+     and listed: (ls, j) ∈ short for vs ls j
+  proof -
+    have small: ∀m ← ls. m < variables u + variables u
+      using listed bounded
+      by (auto simp: all_member)
+    show ?thesis
+      using model covered[OF listed] small
+      by (auto simp: residual.def)
+  qed
+  have satisfied: ∀vs. residual u vs ⇒ residual s vs ∧
+      ∀ls j. (ls, j) ∈ short ⇒ clause_holds vs ls
+    using stronger each
+    by blast
+  show ?thesis
+    using recovers_strengthen[OF prior satisfied] stack
+    by simp
+qed
+
+/// Purging and rebuilding the watches have left all original
+/// witnesses intact. The units can now extend the propagated prefix.
+lemma rebuilt_models:
+  assumes ready: search_invariant w
+      and root: level w = 0
+      and watches: watches w = Watch.rebuild (variables w) (arena w)
+      and size: variables w = variable_count p
+      and prior: purge_frame s w
+      and active: active_clauses s
+      and recovery: recovers (extension s) (codes (clause_list p))
+        (λvs. residual s vs ∧ ∀ls j. (ls, j) ∈ short ⇒ clause_holds vs ls)
+      and bounded: ∀ls j m. (ls, j) ∈ reverse short ⇒ m ∈ ls ⇒ m < variables w + variables w
+      and placed: place_short (reverse short) w = u
+      and ok: inconsistent u = False
+    shows model_ready p u
+proof -
+  have previous: model_data w = model_data s
+   and old: preserves_input s w
+   and cursor: propagated w ≤ assigned w
+   and before: supported w (propagated w) (assigned w)
+    using prior
+    by (simp add: purge_frame.def)
+  have formed: Layout.well_formed (arena w)
+   and fit: clauses_fit (arena w) (variables w)
+    using ready
+    by (simp add: search_invariant.def idle_invariant.def engine_invariant.def)
+  have appended: appends_units w u
+    using place_short_appends[of w (reverse short)] placed
+    by simp
+  have scan: scan_bounds u ∧ propagation_ready u
+    by (rule rebuilt_scan[OF formed fit watches appended root cursor before])
+  have same: model_data u = model_data w
+   and installed: preserves_input w u
+   and pending: ∀ls j. (ls, j) ∈ short ⇒ covered u ls
+    using placed_input[OF ready root bounded placed ok]
+    by auto
+  have metadata: model_data u = model_data s
+   and count: variables u = variable_count p
+   and flags: active u = active s
+    using previous same size
+    by (simp add: model_data.def)
+  have kept: preserves_input s u
+    by (rule preserves_input_transitive[OF old installed])
+  have codes: ∀ls j m. (ls, j) ∈ short ⇒ m ∈ ls ⇒ m < variables u + variables u
+    using bounded appended
+    by (auto simp: member_reverse appends_units.def)
+  show ?thesis
+    using count scan active_clauses_transfer[OF active flags kept]
+      recovers_short[OF recovery metadata kept codes pending]
+    by (simp add: model_ready.def)
+qed
+
+/// Once elimination has finished, purge the redundant clauses,
+/// rebuild the watches and place the short resolvents. Propagating
+/// those units either detects a conflict or restores model recovery
+/// for the search.
+theorem eliminated_model_ready:
+  assumes ready: search_invariant s0
+      and boolean: boolean_reasons s0
+      and root: level s0 = 0
+      and settled: assigned s0 ≤ fixed s0
+      and size: variables s0 = variable_count p
+      and state: eliminating s0 s1 lists ms short
+      and cursor: propagated s1 ≤ assigned s1
+      and before: supported s1 (propagated s1) (assigned s1)
+      and active: active_clauses s1
+      and recovery: recovers (extension s1) (codes (clause_list p))
+        (λvs. residual s1 vs ∧ ∀ls j. (ls, j) ∈ short ⇒ clause_holds vs ls)
+      and purged: purge_from (Arena.limit (arena s1)) s1 Arena.first = s2
+      and placed: place_short (reverse short) (with_watches (Watch.rebuild (variables s0) (arena s2)) s2) = u
+      and ok: inconsistent u = False
+    shows inconsistent (settle_root u) = True ∨ model_ready p (settle_root u)
+proof -
+  let ?w = with_watches (Watch.rebuild (variables s0) (arena s2)) s2
+  have state_2: eliminating s0 s2 lists ms short
+   and prior: purge_frame s1 ?w
+    using purge_rebuild[OF state cursor before purged]
+    by simp
+  have valid: search_invariant ?w
+    by (rule rebuilt_search[OF ready settled state_2])
+  have kept: keeps_trail ?w s0
+   and bounds: ∀ls j m. (ls, j) ∈ short ⇒ m ∈ ls ⇒ m < variables s0 + variables s0
+    using state_2
+    by (auto simp: eliminating.def keeps_trail.def)
+  have base: level ?w = 0
+   and same: variables ?w = variables s0
+   and reasons: boolean_reasons ?w
+    using kept root boolean
+    by (simp add: keeps_trail.def boolean_reasons.def reason_of.def trail_at.def)
+  have watches: watches ?w = Watch.rebuild (variables ?w) (arena ?w)
+   and count: variables ?w = variable_count p
+    using same size
+    by simp
+  have bounded: ∀ls j m. (ls, j) ∈ reverse short ⇒ m ∈ ls ⇒ m < variables ?w + variables ?w
+    using bounds same
+    by (auto simp: member_reverse)
+  have model: model_ready p u
+    by (rule rebuilt_models[OF valid base watches count prior active recovery bounded placed ok])
+  have checked: search_invariant u
+   and explained: boolean_reasons u
+   and root_u: level u = 0
+    using place_short_search[OF valid base bounded] placed reasons base
+    by (auto simp: pass_result.def)
+  have scan: scan_bounds u
+   and prepared: propagation_ready u
+    using model
+    by (simp add: model_ready.def)
+  show ?thesis
+    using retained_settle_root[OF checked explained root_u scan prepared]
+      model_ready_retained[OF model, where t = settle_root u]
+    by blast
+qed

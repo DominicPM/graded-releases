@@ -1,0 +1,944 @@
+/// Source-level rules for calls of primitives.
+///
+/// Each deterministic step of a call or of its declared result costs one
+/// later ([`OCamlProgramLogic.weakest_call_transition`]). Applying a
+/// primitive declared by `external` has the specification of calling it,
+/// followed by the conversion of its result to the declared kind
+/// ([`OCamlProgramLogic.contextual_external`]). Assigning to an owned
+/// reference claims its cell and stores the new value
+/// ([`OCamlProgramLogic.weakest_reference_assign`]); `incr` first loads the
+/// integer the reference holds and then assigns its successor
+/// ([`OCamlProgramLogic.weakest_reference_increment`],
+/// [`OCamlProgramLogic.contextual_reference_increment`]). `ref v` needs no
+/// ownership and gives the ownership of a fresh reference holding `v`
+/// ([`OCamlProgramLogic.weakest_make_reference`],
+/// [`OCamlProgramLogic.source_wp_make_reference`]), and `!r` returns the
+/// value an owned reference holds
+/// ([`OCamlProgramLogic.weakest_dereference`],
+/// [`OCamlProgramLogic.source_wp_dereference`]). Applying a standard
+/// primitive to all its arguments evaluates them in the policy's order and
+/// then calls it ([`OCamlProgramLogic.contextual_primitive_application`]).
+/// A call of a pure primitive goes on to what it answers, a value or a
+/// predefined exception, at the cost of one later
+/// ([`OCamlProgramLogic.contextual_pure_call`]).
+theory Language.OCaml.ProgramLogic.Calls where
+
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.List.Index
+open import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Data.Word.Ring
+open import Data.Word.Signed
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Memory.Basic
+open import Language.Memory.Ownership
+open import Language.Memory.Sequential
+open import Language.OCaml.ProgramLogic.Basic
+open import Language.OCaml.ProgramLogic.Context
+open import Language.OCaml.ProgramLogic.Lifting
+open import Language.OCaml.ProgramLogic.Memory
+open import Language.OCaml.ProgramLogic.Operands
+open import Language.OCaml.ProgramLogic.References
+open import Language.OCaml.Semantics.Calls
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Gather
+open import Language.OCaml.Semantics.Language
+open import Language.OCaml.Semantics.Policy
+open import Language.OCaml.Semantics.Primitives
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Step.Machine
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Derived
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Notation
+open import Language.OCaml.Syntax.References
+open import Language.OCaml.Syntax.Terms
+import Language.Outcome.Basic as Outcome
+open import Logic.Separation.Basic
+open import Logic.Separation.Discrete
+open import Logic.Separation.Ghost
+open import Logic.Separation.Iteration
+open import Logic.Separation.Later
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+context includes MachineNotation where
+  /// A call transition preserves the state, starts no thread and is the
+  /// only step available to its source thread.
+  lemma call_pure_step:
+      fixes α : {eq}
+    assumes transition: call_transition ⟨c; K⟩ ⟨c'; K'⟩
+      shows pure_step p M (mk_thread c K V domain storage) (mk_thread c' K' V domain storage)
+  using call_only_step[OF transition] head_step_unfinished[OF call_transition_head[OF transition]]
+  by (auto simp: pure_step.def thread_result.def)
+end
+
+context OCamlProgramLogic where
+  include MachineNotation
+
+  include OCamlMemory.MemoryOwnership.ResourceLogic.Notation
+
+  include OCamlMemory.MemoryOwnership.ResourceLogic.UpdateNotation
+
+  include Logic.Program.Notation
+
+  include OCamlMemory.DataNotation
+
+  include StepNotation
+
+  include Indexed.IterationNotation
+
+  include SourceWPNotation
+
+  /// Every deterministic step of a call or of its declared result costs
+  /// one later.
+  lemma weakest_call_transition:
+    assumes transition: call_transition ⟨c; K⟩ ⟨c'; K'⟩
+        and successor: P ⊢ 𝒲𝒫 mk_thread c' K' () domain storage {Q}
+      shows ▷P ⊢ 𝒲𝒫 mk_thread c K () domain storage {Q}
+  by (rule subset_trans[OF later_monotone[OF successor] wp_thread_pure_step[OF call_pure_step[OF transition]]])
+
+  /// Assigning `w` to an owned reference claims its cell, stores `w` and
+  /// returns the unit value, giving back the reference holding `w`.
+  theorem weakest_reference_assign:
+    assumes continues: discrete (b ↦ w) ⋆ W ⊢ 𝒲𝒫 mk_thread (Return unit_value) K () domain storage {Q}
+      shows discrete (b ↦ v) ⋆ ▷▷W ⊢ 𝒲𝒫 mk_thread (Calling "%setfield0" [Reference b; w]) K () domain storage {Q}
+  proof -
+    have steps: (mk_thread (Calling "%setfield0" [Reference b; w]) K () domain storage, s)
+          ⟶[step policy sequential_model] (t', s') ⊳ forks ⇔
+        ∃m'. sequential_step (state_memory s) (Claim (mk_location b 0)) m' Done ∧
+          t' = mk_thread (Storing (mk_location b 0) w) K () domain storage ∧ s' = with_state_memory m' s ∧ forks = []
+        for s t' s' forks
+      by (rule assign_only_step)
+    have accesses: accessing policy (mk_thread (Calling "%setfield0" [Reference b; w]) K () domain storage) (λm. ⊤)
+        (Claim (mk_location b 0)) (λr. mk_thread (Storing (mk_location b 0) w) K () domain storage)
+      using steps
+      by (auto simp: accessing.def thread_result.def finished.simps dest: sequential_step_answers)
+    have knows: ∀m x. x ⊨ memory_interp m ⋆ b ↦ v ⇒ ⊤
+      by simp
+    have closed: resource_closed join units (b ↦∗[reference_header] [v] claimed 0)
+      by (simp add: claimed_points_to.def block_header.def closed_separating Ghost.own_closed)
+    have stored: discrete (b ↦∗[reference_header] [v] claimed 0) ⋆ ▷W ⊢
+        𝒲𝒫 mk_thread (Storing (mk_location b 0) w) K () domain storage {Q}
+      by (rule weakest_reference_store[OF continues])
+    show ?thesis
+      by (rule wp_thread_answered_access[OF accesses knows reference_claim_rule closed stored])
+  qed
+
+  /// A load from a reference whose cell holds `v` reads `v`.
+  lemma reference_loaded:
+    assumes held: cell_at m (mk_location b 0) = Just (mutable_cell v)
+        and load: sequential_step m (Load Nonatomic (mk_location b 0)) m' r
+      shows r = Loaded v
+  proof -
+    obtain w where answered: r = Loaded w
+      using sequential_step_answers[OF load]
+      by (auto simp: answers.simps)
+    obtain d where cell_at m (mk_location b 0) = Just (mk_cell d (Just w) False)
+      using sequential_load[of m Nonatomic (mk_location b 0) m' w] load answered
+      by auto
+    then show ?thesis
+      using held answered
+      by (auto simp: mutable_cell.def)
+  qed
+
+  /// `incr` on an owned reference holding the integer `x` loads it, assigns
+  /// its successor and returns the unit value, giving back the reference
+  /// holding `x + 1`. The successor wraps around at the bounds of `int`, as
+  /// OCaml's `incr` does.
+  theorem weakest_reference_increment:
+    assumes continues: discrete (b ↦ int_value (x + 1)) ⋆ W ⊢
+          𝒲𝒫 mk_thread (Return unit_value) K () domain storage {Q}
+      shows discrete (b ↦ int_value x) ⋆ ▷▷▷W ⊢ 𝒲𝒫 mk_thread (Calling "%incr" [Reference b]) K () domain storage {Q}
+  proof -
+    let ?l = mk_location b 0
+    let ?holds = λm : sequential_memory (block_header α) (value α). cell_at m ?l = Just (mutable_cell (int_value x))
+    let ?t = mk_thread (Calling "%incr" [Reference b]) K () domain storage
+    let ?u = mk_thread (Calling "%setfield0" [Reference b; int_value (x + 1)]) K () domain storage
+    have stepping: (?t, s) ⟶[step policy sequential_model] (t', s') ⊳ forks ⇔
+        ∃m' r. sequential_step (state_memory s) (Load Nonatomic ?l) m' r ∧ t' = ?u ∧
+          s' = with_state_memory m' s ∧ forks = []
+      if held: ?holds (state_memory s) for s t' s' forks
+    proof -
+      have only: (?t, s) ⟶[step policy sequential_model] (t', s') ⊳ forks ⇔
+          ∃m' n. sequential_step (state_memory s) (Load Nonatomic ?l) m' (Loaded (int_value n)) ∧
+            t' = mk_thread (Calling "%setfield0" [Reference b; int_value (n + 1)]) K () domain storage ∧
+            s' = with_state_memory m' s ∧ forks = []
+        by (rule increment_only_step)
+      show ?thesis
+      proof
+        assume (?t, s) ⟶[step policy sequential_model] (t', s') ⊳ forks
+        then obtain m' n where load: sequential_step (state_memory s) (Load Nonatomic ?l) m' (Loaded (int_value n))
+            and moved: t' = mk_thread (Calling "%setfield0" [Reference b; int_value (n + 1)]) K () domain storage ∧
+              s' = with_state_memory m' s ∧ forks = []
+          using only
+          by blast
+        have int_value n = (int_value x : value α)
+          using reference_loaded[OF held load]
+          by simp
+        then have n = x
+          by (simp add: int_value.def signed_eq_iff)
+        then show ∃m' r. sequential_step (state_memory s) (Load Nonatomic ?l) m' r ∧ t' = ?u ∧
+            s' = with_state_memory m' s ∧ forks = []
+          using load moved
+          by blast
+      next
+        assume ∃m' r. sequential_step (state_memory s) (Load Nonatomic ?l) m' r ∧ t' = ?u ∧
+            s' = with_state_memory m' s ∧ forks = []
+        then obtain m' r where load: sequential_step (state_memory s) (Load Nonatomic ?l) m' r
+            and moved: t' = ?u ∧ s' = with_state_memory m' s ∧ forks = []
+          by blast
+        have r = Loaded (int_value x)
+          by (rule reference_loaded[OF held load])
+        then have sequential_step (state_memory s) (Load Nonatomic ?l) m' (Loaded (int_value x))
+          using load
+          by simp
+        then show (?t, s) ⟶[step policy sequential_model] (t', s') ⊳ forks
+          using only moved
+          by blast
+      qed
+    qed
+    have accesses: accessing policy ?t ?holds (Load Nonatomic ?l) (λr. ?u)
+      using stepping
+      by (simp add: accessing.def thread_result.def finished.simps)
+    have knows: ∀m y. y ⊨ memory_interp m ⋆ b ↦ int_value x ⇒ ?holds m
+      by (auto intro!: mutable_known_cell[where k = 0])
+    have closed: resource_closed join units (b ↦ int_value x)
+      by (simp add: mutable_points_to.def block_header.def closed_separating Ghost.own_closed)
+    have assigned: discrete (b ↦ int_value x) ⋆ ▷▷W ⊢ 𝒲𝒫 ?u {Q}
+      by (rule weakest_reference_assign[OF continues])
+    show ?thesis
+      by (rule wp_thread_answered_access[OF accesses knows reference_load_rule closed assigned])
+  qed
+
+  /// `!r` on an owned reference holding `v` loads its cell and returns `v`,
+  /// giving back the reference.
+  theorem weakest_dereference:
+    assumes continues: discrete (b ↦ v) ⋆ W ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+      shows discrete (b ↦ v) ⋆ ▷W ⊢ 𝒲𝒫 mk_thread (Calling "%field0" [Reference b]) K () domain storage {Q}
+  proof -
+    let ?l = mk_location b 0
+    let ?holds = λm : sequential_memory (block_header α) (value α). cell_at m ?l = Just (mutable_cell v)
+    let ?t = mk_thread (Calling "%field0" [Reference b]) K () domain storage
+    let ?u = mk_thread (Return v) K () domain storage
+    have stepping: (?t, s) ⟶[step policy sequential_model] (t', s') ⊳ forks ⇔
+        ∃m' r. sequential_step (state_memory s) (Load Nonatomic ?l) m' r ∧ t' = ?u ∧
+          s' = with_state_memory m' s ∧ forks = []
+      if held: ?holds (state_memory s) for s t' s' forks
+    proof -
+      have only: (?t, s) ⟶[step policy sequential_model] (t', s') ⊳ forks ⇔
+          ∃m' w. sequential_step (state_memory s) (Load Nonatomic ?l) m' (Loaded w) ∧
+            t' = mk_thread (Return w) K () domain storage ∧ s' = with_state_memory m' s ∧ forks = []
+        by (rule dereference_only_step)
+      have answered: r = Loaded v if load: sequential_step (state_memory s) (Load Nonatomic ?l) m' r for m' r
+        by (rule reference_loaded[OF held load])
+      show ?thesis
+      proof
+        assume (?t, s) ⟶[step policy sequential_model] (t', s') ⊳ forks
+        then obtain m' w where load: sequential_step (state_memory s) (Load Nonatomic ?l) m' (Loaded w)
+            and moved: t' = mk_thread (Return w) K () domain storage ∧ s' = with_state_memory m' s ∧ forks = []
+          using only
+          by blast
+        have w = v
+          using answered[OF load]
+          by simp
+        then show ∃m' r. sequential_step (state_memory s) (Load Nonatomic ?l) m' r ∧ t' = ?u ∧
+            s' = with_state_memory m' s ∧ forks = []
+          using load moved
+          by blast
+      next
+        assume ∃m' r. sequential_step (state_memory s) (Load Nonatomic ?l) m' r ∧ t' = ?u ∧
+            s' = with_state_memory m' s ∧ forks = []
+        then obtain m' r where load: sequential_step (state_memory s) (Load Nonatomic ?l) m' r
+            and moved: t' = ?u ∧ s' = with_state_memory m' s ∧ forks = []
+          by blast
+        have sequential_step (state_memory s) (Load Nonatomic ?l) m' (Loaded v)
+          using load answered[OF load]
+          by simp
+        then show (?t, s) ⟶[step policy sequential_model] (t', s') ⊳ forks
+          using only moved
+          by blast
+      qed
+    qed
+    have accesses: accessing policy ?t ?holds (Load Nonatomic ?l) (λr. ?u)
+      using stepping
+      by (simp add: accessing.def thread_result.def finished.simps)
+    have knows: ∀m y. y ⊨ memory_interp m ⋆ b ↦ v ⇒ ?holds m
+      by (auto intro!: mutable_known_cell[where k = 0])
+    have closed: resource_closed join units (b ↦ v)
+      by (simp add: mutable_points_to.def block_header.def closed_separating Ghost.own_closed)
+    show ?thesis
+      by (rule wp_thread_answered_access[OF accesses knows reference_load_rule closed continues])
+  qed
+
+  /// `ref v` allocates a fresh reference holding `v` and returns it,
+  /// giving the ownership of the new reference. It needs no ownership.
+  theorem weakest_make_reference:
+    assumes continues: ∀b. discrete (b ↦ v) ⋆ W ⊢ 𝒲𝒫 mk_thread (Return (Reference b)) K () domain storage {Q}
+      shows ▷W ⊢ 𝒲𝒫 mk_thread (Calling "%makemutable" [v]) K () domain storage {Q}
+  proof -
+    let ?t = mk_thread (Calling "%makemutable" [v]) K () domain storage
+    let ?continued = λ(r : response (value α)).
+      case r of Allocated b ⇒ mk_thread (Return (Reference b)) K () domain storage | r' ⇒ ?t
+    let ?a = (Allocate reference_header [mutable_initial v] : access (block_header α) (value α))
+    let ?R = λ(r : response (value α)). ∃ₐb. ⌜r = Allocated b⌝ ⋆ b ↦ v
+    have only: (?t, s) ⟶[step policy sequential_model] (t', s') ⊳ forks ⇔
+        ∃b m'. sequential_step (state_memory s) ?a m' (Allocated b) ∧
+          t' = mk_thread (Return (Reference b)) K () domain storage ∧ s' = with_state_memory m' s ∧ forks = []
+      for s t' s' forks
+      by (simp only: mutable_initial.def; rule make_reference_only_step)
+    have allocated: ∃b. r = Allocated b if sequential_step m ?a m' r for m m' r
+      using sequential_step_answers[OF that]
+      by (simp add: answers.simps)
+    have accesses: accessing policy ?t (λm. ⊤) ?a ?continued
+      using only allocated
+      by (auto simp: accessing.def thread_result.def finished.simps)
+    have knows: ∀m x. x ⊨ memory_interp m ⋆ emp ⇒ ⊤
+      by simp
+    have closed: ∀r. resource_closed join units (?R r)
+      by (simp add: closed_existential closed_separating_right mutable_points_to.def block_header.def
+        closed_separating Ghost.own_closed)
+    have answered: ∀r. discrete (?R r) ⋆ W ⊢ 𝒲𝒫 ?continued r {Q}
+    proof intro
+      fix r
+      have each: ⌜r = Allocated b⌝ ⋆ discrete (b ↦ v) ⋆ W ⊢ 𝒲𝒫 ?continued r {Q} for b
+      proof -
+        have cell: indexed_closed join units (discrete (b ↦ v))
+          by (simp add: closed_discrete mutable_points_to.def block_header.def closed_separating Ghost.own_closed)
+        have framed: indexed_closed join units (discrete (b ↦ v) ⋆ W)
+          using cell
+          by (simp add: indexed_closed.def Indexed.closed_separating)
+        show ?thesis
+          using continues framed
+          by (auto simp: indexed_closed.def Indexed.pure_entailment_left)
+      qed
+      have spread: discrete (?R r) ⋆ W = ∃ₐb. ⌜r = Allocated b⌝ ⋆ discrete (b ↦ v) ⋆ W
+        by (simp only: discrete_existential discrete_separating discrete_pure Indexed.separating_existential
+          Indexed.separating_associative)
+      show discrete (?R r) ⋆ W ⊢ 𝒲𝒫 ?continued r {Q}
+        using each
+        by (auto simp: spread subset.def)
+    qed
+    have allocating: emp ⋆ ▷W ⊢ 𝒲𝒫 ?t {Q}
+      using wp_thread_access[OF accesses knows reference_allocate_rule closed answered]
+      by (simp only: discrete_emp)
+    show ?thesis
+      by (rule subset_trans[OF Indexed.separating_unit_intro allocating])
+  qed
+
+  /// Applying a primitive declared by `external` to as many arguments as
+  /// it takes has the specification of calling it by name: what the call
+  /// returns is converted to the declared kind, which `R` must accept, and
+  /// what it raises unwinds the conversion frame. The application costs one
+  /// later.
+  theorem contextual_external:
+    assumes arity: length vs = primitive_arity primitive
+        and call: contextual (Calling (primitive_name primitive) vs) domain storage P (λv. ▷A v) (λx. ▷X x)
+        and declared: ∀v. ∃w. (∀K. call_transition ⟨Return v; Declaring kind # K⟩ ⟨Return w; K⟩) ∧ A v ⊢ R w
+      shows contextual (Applying (External primitive kind) vs) domain storage (▷P) R X
+  proof -
+    have pushed: ∀K. pure_step policy sequential_model
+        (mk_thread (Applying (External primitive kind) vs) K () domain storage)
+        (mk_thread (Calling (primitive_name primitive) vs) (Declaring kind # K) () domain storage)
+      using arity
+      by (auto intro: call_pure_step call_transition.intros(1))
+    have returning: ▷A v ⋆ continuation K domain storage Q R X ⊢
+        𝒲𝒫 mk_thread (Return v) (Declaring kind # K) () domain storage {Q} for v K Q
+    proof -
+      obtain w where converts: ∀K. call_transition ⟨Return v; Declaring kind # K⟩ ⟨Return w; K⟩
+          and entails: A v ⊢ R w
+        using declared
+        by blast
+      have returned: contextual (Return w) domain storage (A v) R X
+        using contextual_consequence[OF contextual_return[where v = w and R = R and X = X] entails]
+        by blast
+      have transition: call_transition ⟨Return v; Declaring kind # K⟩ ⟨Return w; K⟩
+        using converts
+        by blast
+      show ?thesis
+        by (rule weakest_contextual_step[OF call_pure_step[OF transition] returned])
+    qed
+    have raising: ▷X x ⋆ continuation K domain storage Q R X ⊢
+        𝒲𝒫 mk_thread (Raise x) (Declaring kind # K) () domain storage {Q} for x K Q
+    proof -
+      have unwinding: unwinds (Declaring kind : frame α)
+        by simp
+      show ?thesis
+        by (rule weakest_contextual_step[OF unwind_pure_step[OF unwinding] contextual_raise])
+    qed
+    have continuing: ∀K Q. continuation K domain storage Q R X ⊢
+        continuation (Declaring kind # K) domain storage Q (λv. ▷A v) (λx. ▷X x)
+      using returning raising
+      by (blast intro: continuation_intro)
+    show ?thesis
+      by (rule contextual_bind[OF pushed call continuing])
+  qed
+
+  /// A call of a pure primitive satisfies its caller from `W` when `W`
+  /// gives `P` one step later, `P` gives `R v` for every value `v` the
+  /// primitive answers, and `X x` for every predefined exception `x` it
+  /// answers, whatever extension slot builds that exception. The call must
+  /// answer some value `u`, which guarantees that it steps: the state
+  /// interpretation does not yet record that the predefined exceptions have
+  /// slots, so a call that can only raise, such as a division by zero, has
+  /// no rule yet.
+  theorem contextual_pure_call:
+    assumes answers: pure_call text vs (Outcome.Done u)
+        and later: W ⊢ ▷P
+        and returned: ∀v. pure_call text vs (Outcome.Done v) ⇒ P ⊢ R v
+        and raised: ∀e arguments slot. pure_call text vs (Outcome.Fail (e, arguments)) ⇒
+          P ⊢ X (Structured (ExtensionShape slot) arguments)
+      shows W ⊢ contextual_assertion (Calling text vs) domain storage R X
+  proof -
+    let ?answered = λK (s : sequential_state α) t'.
+      ∃c. pure_answer text vs (predefined_slots s) c ∧ t' = mk_thread c K () domain storage
+    have inspects: inspecting policy (mk_thread (Calling text vs) K () domain storage) (λm. ⊤) (?answered K) identity
+        for K
+      using pure_only_step[OF answers] answers
+      by (auto simp: inspecting.def thread_result.def finished.simps pure_answer.def)
+    have normal: pure_call text vs (Outcome.Done v) ⇒
+        P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q} for K Q v
+    proof intro
+      assume answered: pure_call text vs (Outcome.Done v)
+      have entails: P ⊢ R v
+        using returned answered
+        by blast
+      show P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+        by (rule subset_trans[OF Indexed.separating_monotone[OF entails subset_refl] continuation_return])
+    qed
+    have exceptional: pure_call text vs (Outcome.Fail (e, arguments)) ⇒
+        P ⋆ continuation K domain storage Q R X ⊢
+          𝒲𝒫 mk_thread (Raise (Structured (ExtensionShape slot) arguments)) K () domain storage {Q}
+        for K Q e arguments slot
+    proof intro
+      assume answered: pure_call text vs (Outcome.Fail (e, arguments))
+      have entails: P ⊢ X (Structured (ExtensionShape slot) arguments)
+        using raised answered
+        by blast
+      show P ⋆ continuation K domain storage Q R X ⊢
+          𝒲𝒫 mk_thread (Raise (Structured (ExtensionShape slot) arguments)) K () domain storage {Q}
+        by (rule subset_trans[OF Indexed.separating_monotone[OF entails subset_refl] continuation_raise])
+    qed
+    have ▷P ⋆ continuation K domain storage Q R X ⊢ 𝒲𝒫 mk_thread (Calling text vs) K () domain storage {Q} for K Q
+      using normal exceptional
+      by (auto simp: pure_answer.def intro: weakest_continued_inspecting[OF inspects])
+    then have ▷P ⊢ contextual_assertion (Calling text vs) domain storage R X
+      by (auto simp: contextual_assertion.def universal.def subset.def Indexed.separating_adjunction)
+    then show ?thesis
+      by (rule subset_trans[OF later])
+  qed
+
+  /// Applying a standard primitive to as many arguments as it takes, all
+  /// supplied, evaluates the primitive and its arguments in the order the
+  /// lawful policy chooses and then has the specification of calling the
+  /// primitive on their values ([`OCamlProgramLogic.contextual_external`]).
+  /// The argument at position `i` needs `A i` and leaves `B i v` for its
+  /// value `v`; an exception `x` it raises leaves `Z i x`, which with what
+  /// each other argument needs or left must give `X x`. The short-circuit
+  /// operators `&&` and `||` are excluded. The rule is an instance of
+  /// [`OCamlProgramLogic.contextual_strict`] with the primitive itself as the
+  /// operand at position `0`.
+  theorem contextual_primitive_application:
+      fixes arguments : list (argument_label × term α)
+    assumes lawful: lawful_policy policy
+        and kind: result_kind value_type kind
+        and arity: primitive_arity primitive = length arguments
+        and nonempty: arguments ≠ []
+        and conjunction: primitive_name primitive ≠ "%sequand"
+        and disjunction: primitive_name primitive ≠ "%sequor"
+        and operands: ∀i label a. nth arguments i = Just (label, a) ⇒
+          contextual (Evaluating a env) domain storage (A i) (λv. ▷▷B i v) (λx. ▷Z i x)
+        and closed: ∀i. indexed_closed join units (A i)
+        and results: ∀i v. indexed_closed join units (B i v)
+        and raising: ∀i x others. permutation (i # others) [0 ..< length arguments] ⇒
+          Z i x ⋆ (⋆j ← others. ▷A j ∪ ∃ₐu. ▷B j u) ⊢ X x
+        and call: ∀w. contextual (Calling (primitive_name primitive) [w i | i ← [0 ..< length arguments]])
+          domain storage (⋆i ← [0 ..< length arguments]. B i (w i)) (λv. ▷C v) (λx. ▷X x)
+        and declared: ∀v. ∃u. (∀K. call_transition ⟨Return v; Declaring kind # K⟩ ⟨Return u; K⟩) ∧ C v ⊢ R u
+      shows contextual (Evaluating (application (primitive_expression primitive path value_type)
+        [supplied_argument label a | (label, a) ← arguments]) env) domain storage
+        (▷⋆i ← [0 ..< length arguments]. ▷A i) R X
+  proof -
+    let ?n = length arguments
+    let ?F = (External primitive kind : value α)
+    let ?e = primitive_expression primitive path value_type
+    let ?supplied = [supplied_argument label a | (label, a) ← arguments]
+    let ?ts = ?e # ?supplied
+    let ?P = λi : ℕ. case i of Zero ⇒ emp | Suc j ⇒ ▷A j
+    let ?S = λ(i : ℕ) (v : value α). case i of Zero ⇒ ⌜v = ?F⌝ | Suc j ⇒ ▷B j v
+    let ?Y = λ(i : ℕ) (x : value α). case i of Zero ⇒ ∅ | Suc j ⇒ Z j x
+    have strengthened: contextual c domain storage Q R' X'
+      if computation: contextual c domain storage P' R' X' and input: Q ⊢ P' for c P' Q R' X'
+      by (rule contextual_consequence[OF computation input]; simp)
+    have shifting: (⋆j ← [Suc i | i ← xs]. G j) = ⋆j ← xs. G (Suc j) for G xs
+      by (induct xs; simp add: Indexed.separating_list_nil Indexed.separating_list_cons)
+    have started: [0 ..< Suc ?n] = 0 # [Suc 0 ..< Suc ?n]
+      by (rule interval_list_cons; simp add: zero_less_iff)
+    have counted: length ?ts = Suc ?n
+      by simp
+    have positions: [0 ..< length ?ts] = 0 # [Suc i | i ← [0 ..< ?n]]
+      by (simp only: counted started interval_list_shift)
+    have gathering: gather_symbol (Expression Apply)
+      by (simp add: gather_symbol.def)
+    have ordinary: ¬short_circuit (Expression Apply) ?ts
+      using conjunction disjunction
+      by (auto simp: short_circuit.def primitive_expression.def)
+    have supplied: ¬partial_application (Expression Apply) ?ts
+      by (auto simp: partial_application.def supplied_argument.def omitted_argument.def)
+    have nonempty_operands: ?ts ≠ []
+      by simp
+    have closed_operands: ∀i. indexed_closed join units (?P i)
+    proof intro
+      fix i
+      show indexed_closed join units (?P i)
+        using closed closed_later Indexed.closed_emp
+        by (cases i) (auto simp: indexed_closed.def)
+    qed
+    have closed_results: ∀i v. indexed_closed join units (?S i v)
+    proof intro
+      fix i v
+      show indexed_closed join units (?S i v)
+        using results closed_later Indexed.closed_pure
+        by (cases i) (auto simp: indexed_closed.def)
+    qed
+    have primitive_step: immediate_step env ?e (Return ?F)
+      using arity nonempty kind
+      by (auto intro: immediate_step.intros(3))
+    have delayed: emp ⊢ ▷▷emp
+      by (rule subset_trans[OF later_emp later_monotone[OF later_emp]])
+    have returned: contextual (Evaluating ?e env) domain storage (▷▷⌜?F = ?F⌝) (λv. ▷⌜v = ?F⌝) (λx. ▷∅)
+      by (rule contextual_immediate[OF primitive_step contextual_return])
+    have immediate: contextual (Evaluating ?e env) domain storage emp (λv. ▷⌜v = ?F⌝) (λx. ▷∅)
+      by (rule strengthened[OF returned]; simp add: Indexed.pure_true delayed)
+    have operands_specified: ∀i d. nth ?ts i = Just d ⇒
+        contextual (Evaluating d env) domain storage (?P i) (λv. ▷?S i v) (λx. ▷?Y i x)
+    proof intro
+      fix i d
+      assume located: nth ?ts i = Just d
+      show contextual (Evaluating d env) domain storage (?P i) (λv. ▷?S i v) (λx. ▷?Y i x)
+      proof (cases i)
+        case Zero
+        then show ?thesis
+          using located immediate
+          by simp
+      next
+        case (Suc j)
+        obtain label a where found: nth arguments j = Just (label, a)
+            and shaped: d = supplied_argument label a
+          using located Suc
+          by (cases nth arguments j) auto
+        have argument: contextual (Evaluating a env) domain storage (A j) (λv. ▷▷B j v) (λx. ▷Z j x)
+          using operands found
+          by blast
+        have contextual (Evaluating d env) domain storage (▷A j) (λv. ▷▷B j v) (λx. ▷Z j x)
+          by (simp only: shaped; rule contextual_immediate[OF immediate_step.intros(6) argument])
+        then show ?thesis
+          using Suc
+          by simp
+      qed
+    qed
+    have pieces_closed: ∀j. indexed_closed join units (?P j ∪ ∃ₐu. ?S j u)
+      using closed_operands closed_results
+      by (auto simp: indexed_closed.def intro: Indexed.closed_union Indexed.closed_existential)
+    have later_pieces: ∀j. indexed_closed join units (▷A j ∪ ∃ₐu. ▷B j u)
+    proof intro
+      fix j
+      have indexed_closed join units (?P (Suc j) ∪ ∃ₐu. ?S (Suc j) u)
+        using pieces_closed
+        by blast
+      then show indexed_closed join units (▷A j ∪ ∃ₐu. ▷B j u)
+        by simp
+    qed
+    have initial_piece: ?P 0 ∪ (∃ₐu. ?S 0 u) ⊢ emp
+      by (auto simp: subset.def unit_pure.def)
+    have raising_specified: ∀i x others. permutation (i # others) [0 ..< length ?ts] ⇒
+        ?Y i x ⋆ (⋆j ← others. ?P j ∪ ∃ₐu. ?S j u) ⊢ X x
+    proof intro
+      fix i x others
+      assume arranged: permutation (i # others) [0 ..< length ?ts]
+      show ?Y i x ⋆ (⋆j ← others. ?P j ∪ ∃ₐu. ?S j u) ⊢ X x
+      proof (cases i)
+        case Zero
+        then show ?thesis
+          by (simp add: Indexed.separating_empty_left)
+      next
+        case (Suc k)
+        have permutation (Suc k # others) (0 # [Suc j | j ← [0 ..< ?n]])
+          using arranged
+          by (simp only: Suc positions)
+        then obtain rest where spread: permutation others (0 # [Suc j | j ← rest])
+            and reduced: permutation (k # rest) [0 ..< ?n]
+          using Permutation.successor_head
+          by blast
+        let ?rest = ⋆j ← rest. ▷A j ∪ ∃ₐu. ▷B j u
+        have rest_closed: indexed_closed join units ?rest
+          using later_pieces
+          by (simp add: indexed_closed.def Indexed.closed_separating_list)
+        have tail: (⋆j ← [Suc i | i ← rest]. ?P j ∪ ∃ₐu. ?S j u) = ?rest
+          by (simp only: shifting; simp)
+        have reordered: (⋆j ← others. ?P j ∪ ∃ₐu. ?S j u) = (?P 0 ∪ ∃ₐu. ?S 0 u) ⋆ ?rest
+          using Indexed.separating_list_permutation[OF spread, where P = λj. ?P j ∪ ∃ₐu. ?S j u] tail
+          by (simp only: Indexed.separating_list_cons)
+        have unit: emp ⋆ ?rest = ?rest
+          using rest_closed
+          by (simp add: indexed_closed.def Indexed.separating_left_unit)
+        have bounded: (?P 0 ∪ ∃ₐu. ?S 0 u) ⋆ ?rest ⊢ ?rest
+          using Indexed.separating_monotone[OF initial_piece subset_refl[of ?rest]]
+          by (simp only: unit)
+        have target: Z k x ⋆ ?rest ⊢ X x
+          using raising reduced
+          by blast
+        have Z k x ⋆ (⋆j ← others. ?P j ∪ ∃ₐu. ?S j u) ⊢ X x
+          by (simp only: reordered; rule subset_trans[OF Indexed.separating_monotone[OF subset_refl bounded] target])
+        then show ?thesis
+          using Suc
+          by simp
+      qed
+    qed
+    have combining: ∀w. contextual (Combining (node (Expression Apply) ?ts) env [w i | i ← [0 ..< length ?ts]])
+        domain storage (⋆i ← [0 ..< length ?ts]. ?S i (w i)) R X
+    proof intro
+      fix w
+      let ?vs = [w (Suc i) | i ← [0 ..< ?n]]
+      let ?D = ⋆i ← [0 ..< ?n]. B i (w (Suc i))
+      have fused: [w i | i ← [Suc j | j ← xs]] = [w (Suc j) | j ← xs] for xs
+        by (induct xs) auto
+      have values: [w i | i ← [0 ..< length ?ts]] = w 0 # ?vs
+        by (simp only: positions; simp add: fused)
+      have resources: (⋆i ← [0 ..< length ?ts]. ?S i (w i)) = ⌜w 0 = ?F⌝ ⋆ ⋆i ← [0 ..< ?n]. ▷B i (w (Suc i))
+        by (simp only: positions Indexed.separating_list_cons shifting; simp)
+      have closed_call: indexed_closed join units ?D
+        using results
+        by (simp add: indexed_closed.def Indexed.closed_separating_list)
+      have pure_closed: indexed_closed join units ⌜w 0 = ?F⌝
+        by (simp add: indexed_closed.def Indexed.closed_pure)
+      have sized: length ?vs = primitive_arity primitive
+        using arity
+        by simp
+      have instantiated: contextual (Calling (primitive_name primitive) ?vs) domain storage ?D (λv. ▷C v) (λx. ▷X x)
+        using call[of (λi. w (Suc i))]
+        by simp
+      have external: contextual (Applying ?F ?vs) domain storage (▷?D) R X
+        by (rule contextual_external[OF sized instantiated declared])
+      have applied: contextual (Applying (w 0) ?vs) domain storage (⌜w 0 = ?F⌝ ⋆ ?D) R X
+        using strengthened[OF external later_intro[OF closed_call]] closed_call
+        by (auto simp: contextual.def indexed_closed.def Indexed.pure_entailment_left)
+      have finish: ∀K. gather_transition policy ⟨Combining (application ?e ?supplied) env (w 0 # ?vs); K⟩
+          ⟨Applying (w 0) ?vs; K⟩
+        by (auto intro: gather_transition.intros(4))
+      have applying: contextual (Combining (application ?e ?supplied) env (w 0 # ?vs)) domain storage
+          (▷(⌜w 0 = ?F⌝ ⋆ ?D)) R X
+        using finish applied
+        by (blast intro: contextual_pure gather_pure_step)
+      have delayed_call: ⌜w 0 = ?F⌝ ⋆ (⋆i ← [0 ..< ?n]. ▷B i (w (Suc i))) ⊢ ▷(⌜w 0 = ?F⌝ ⋆ ?D)
+        using Indexed.separating_monotone[OF later_intro[OF pure_closed] later_separating_list]
+        by (simp only: later_separating)
+      show contextual (Combining (node (Expression Apply) ?ts) env [w i | i ← [0 ..< length ?ts]])
+          domain storage (⋆i ← [0 ..< length ?ts]. ?S i (w i)) R X
+        using strengthened[OF applying delayed_call]
+        by (simp only: values resources application.def)
+    qed
+    have strict: contextual (Evaluating (node (Expression Apply) ?ts) env) domain storage
+        (▷⋆i ← [0 ..< length ?ts]. ?P i) R X
+      by (rule contextual_strict[OF lawful gathering ordinary supplied nonempty_operands operands_specified
+        closed_operands closed_results raising_specified combining])
+    have arguments_closed: indexed_closed join units (⋆i ← [0 ..< ?n]. ▷A i)
+      using closed closed_later
+      by (auto simp: indexed_closed.def intro: Indexed.closed_separating_list)
+    have unit_arguments: emp ⋆ (⋆i ← [0 ..< ?n]. ▷A i) = ⋆i ← [0 ..< ?n]. ▷A i
+      using arguments_closed
+      by (simp add: indexed_closed.def Indexed.separating_left_unit)
+    have initial: ?P 0 = emp
+      by simp
+    have preconditions: (⋆i ← [0 ..< length ?ts]. ?P i) = ⋆i ← [0 ..< ?n]. ▷A i
+      by (simp only: positions Indexed.separating_list_cons shifting initial nat.case.simps unit_arguments)
+    show ?thesis
+      using strict
+      by (simp only: application.def preconditions)
+  qed
+
+  /// `incr` on an owned reference holding the integer `x` returns the unit
+  /// value and gives back the reference holding `x + 1`, wrapping around at
+  /// the bounds of `int`. The closed continuation absorbs the call's laters.
+  theorem contextual_reference_increment:
+    fixes b : block
+      and x : word 63
+    shows contextual (Calling "%incr" [Reference b]) domain storage (discrete (b ↦ int_value x))
+      (λr. ⌜r = unit_value⌝ ⋆ discrete (b ↦ int_value (x + 1))) X
+  proof -
+    let ?R = λ(r : value α). ⌜r = unit_value⌝ ⋆ discrete (b ↦ int_value (x + 1))
+    have closed_cell: indexed_closed join units (discrete (b ↦ int_value (x + 1)))
+      by (simp add: closed_discrete mutable_points_to.def block_header.def closed_separating Ghost.own_closed)
+    have unguarded: ⌜⊤⌝ ⋆ discrete (b ↦ int_value (x + 1)) = discrete (b ↦ int_value (x + 1))
+      using closed_cell
+      by (simp add: indexed_closed.def Indexed.separating_pure)
+    have usable: discrete (b ↦ int_value x) ⋆ continuation K domain storage Q ?R X ⊢
+        𝒲𝒫 mk_thread (Calling "%incr" [Reference b]) K () domain storage {Q} for K Q
+    proof -
+      let ?C = continuation K domain storage Q ?R X
+      have returned: discrete (b ↦ int_value (x + 1)) ⋆ ?C ⊢ 𝒲𝒫 mk_thread (Return unit_value) K () domain storage {Q}
+        using continuation_return[where v = unit_value and R = ?R and X = X and K = K and Q = Q and domain = domain
+          and storage = storage]
+        by (simp only: unguarded)
+      have once: ?C ⊢ ▷?C
+        by (rule later_intro[OF closed_continuation])
+      have absorbed: ?C ⊢ ▷▷▷?C
+        by (rule subset_trans[OF once later_monotone[OF subset_trans[OF once later_monotone[OF once]]]])
+      show ?thesis
+        by (rule subset_trans[OF Indexed.separating_monotone[OF subset_refl absorbed]
+          weakest_reference_increment[OF returned]])
+    qed
+    show ?thesis
+      using usable
+      by (simp only: contextual_iff; iprover)
+  qed
+
+  /// A unary primitive evaluates its argument before calling the primitive on
+  /// the resulting value. The argument keeps its resources on exception;
+  /// the declared result kind converts each ordinary answer before return.
+  theorem source_wp_unary_primitive:
+    assumes lawful: lawful_policy policy
+        and kind: result_kind value_type kind
+        and arity: primitive_arity primitive = 1
+        and conjunction: primitive_name primitive ≠ "%sequand"
+        and disjunction: primitive_name primitive ≠ "%sequor"
+        and argument: P ⊢ 𝒲𝒫[domain, storage] Evaluating e env {λv. ▷▷B v, λx. ▷Z x}
+        and input_closed: indexed_closed join units P
+        and result_closed: ∀v. indexed_closed join units (B v)
+        and raising: ∀x. Z x ⋆ emp ⊢ X x
+        and call: ∀v. B v ⊢ 𝒲𝒫[domain, storage] Calling (primitive_name primitive) [v] {λu. ▷C u, λx. ▷X x}
+        and declared: ∀v. ∃u. (∀K. call_transition ⟨Return v; Declaring kind # K⟩ ⟨Return u; K⟩) ∧ C v ⊢ R u
+      shows ▷▷P ⊢ 𝒲𝒫[domain, storage] Evaluating (application (primitive_expression primitive path value_type)
+        [supplied_argument label e]) env {R, X}
+  proof -
+    let ?args = [(label, e)]
+    have positions: [0 ..< length ?args] = [0]
+      by (simp add: interval_list_suc)
+    have operands: ∀i l a. nth ?args i = Just (l, a) ⇒
+        contextual (Evaluating a env) domain storage P (λv. ▷▷B v) (λx. ▷Z x)
+    proof intro
+      fix i l a
+      assume located: nth ?args i = Just (l, a)
+      have a = e
+        using located
+        by (cases i) auto
+      then show contextual (Evaluating a env) domain storage P (λv. ▷▷B v) (λx. ▷Z x)
+        using argument
+        by (simp add: contextual.def)
+    qed
+    have raised: ∀i x others. permutation (i # others) [0 ..< length ?args] ⇒
+        Z x ⋆ (⋆j ← others. ▷P ∪ ∃ₐu. ▷B u) ⊢ X x
+    proof intro
+      fix i x others
+      assume permuted: permutation (i # others) [0 ..< length ?args]
+      have reversed: permutation [0] (i # others)
+        using Permutation.sym[OF permuted]
+        by (simp only: positions)
+      have i # others = [0]
+        by (rule singleton_permutation[OF reversed])
+      then show Z x ⋆ (⋆j ← others. ▷P ∪ ∃ₐu. ▷B u) ⊢ X x
+        using raising
+        by (auto simp: Indexed.separating_list_nil)
+    qed
+    have called: ∀w. contextual (Calling (primitive_name primitive) [w i | i ← [0 ..< length ?args]])
+        domain storage (⋆i ← [0 ..< length ?args]. B (w i)) (λu. ▷C u) (λx. ▷X x)
+      using call result_closed
+      by (simp add: contextual.def positions Indexed.separating_list_cons Indexed.separating_list_nil
+        indexed_closed.def Indexed.separating_right_unit)
+    have length: primitive_arity primitive = length ?args
+      using arity
+      by simp
+    have nonempty: ?args ≠ []
+      by simp
+    have inputs: ∀i : ℕ. indexed_closed join units P
+      using input_closed
+      by simp
+    have results: ∀(i : ℕ) v. indexed_closed join units (B v)
+      using result_closed
+      by simp
+    have later: indexed_closed join units (▷P)
+      by (rule closed_later[OF input_closed])
+    have unit: ▷P ⋆ emp = ▷P
+      using later
+      by (simp add: indexed_closed.def Indexed.separating_right_unit)
+    show ?thesis
+      using contextual_primitive_application[OF lawful kind length nonempty conjunction disjunction operands inputs
+        results raised called declared, where path = path]
+      by (simp add: contextual.def positions Indexed.separating_list_cons Indexed.separating_list_nil unit)
+  qed
+
+  /// A unary primitive returning an ordinary value passes the value of its
+  /// argument to the call. The argument's normal continuation is the call's
+  /// weakest precondition. Either computation may raise to the same caller.
+  theorem source_wp_unary_ordinary [wp]:
+    assumes lawful: lawful_policy policy
+        and kind: result_kind value_type OtherKind
+        and arity: primitive_arity primitive = 1
+        and conjunction: primitive_name primitive ≠ "%sequand"
+        and disjunction: primitive_name primitive ≠ "%sequor"
+        and returned: ∀v. indexed_closed join units (R v)
+        and raised: ∀x. indexed_closed join units (X x)
+        and argument: W ⊢ 𝒲𝒫[domain, storage] Evaluating e env
+          {λv. 𝒲𝒫[domain, storage] Calling (primitive_name primitive) [v] {R, X}, X}
+      shows W ⊢ 𝒲𝒫[domain, storage] Evaluating (application (primitive_expression primitive path value_type)
+        [supplied_argument label e]) env {R, X}
+  proof -
+    let ?B = λv. 𝒲𝒫[domain, storage] Calling (primitive_name primitive) [v] {R, X}
+    let ?A = 𝒲𝒫[domain, storage] Evaluating e env {?B, X}
+    have twice: S ⊢ ▷▷S if closed: indexed_closed join units S for S
+    proof -
+      have once: S ⊢ ▷S
+        by (rule later_intro[OF closed])
+      show ?thesis
+        by (rule subset_trans[OF once later_monotone[OF once]])
+    qed
+    have guarded: ∀v. ?B v ⊢ ▷▷?B v
+      using twice closed_contextual_assertion
+      by blast
+    have throwing: ∀x. X x ⊢ ▷X x
+      using raised later_intro
+      by blast
+    have source: contextual (Evaluating e env) domain storage ?A ?B X
+      by (simp add: contextual.def)
+    have operand: ?A ⊢ 𝒲𝒫[domain, storage] Evaluating e env {λv. ▷▷?B v, λx. ▷X x}
+      using contextual_consequence[OF source subset_refl guarded throwing]
+      by (simp only: contextual.def)
+    have returns: ∀v. R v ⊢ ▷R v
+      using returned later_intro
+      by blast
+    have call: ∀v. ?B v ⊢ 𝒲𝒫[domain, storage] Calling (primitive_name primitive) [v] {λu. ▷R u, λx. ▷X x}
+    proof intro
+      fix v
+      have runs: contextual (Calling (primitive_name primitive) [v]) domain storage (?B v) R X
+        by (simp add: contextual.def)
+      show ?thesis
+        using contextual_consequence[OF runs subset_refl returns throwing]
+        by (simp only: contextual.def)
+    qed
+    have identity: ∀v. ∃u. (∀K. call_transition ⟨Return v; Declaring OtherKind # K⟩ ⟨Return u; K⟩) ∧ R v ⊢ R u
+      by (blast intro: call_transition.intros(6) subset_refl)
+    have retained: ∀x. X x ⋆ emp ⊢ X x
+      using raised
+      by (simp add: indexed_closed.def Indexed.separating_right_unit)
+    have values: ∀v. indexed_closed join units (?B v)
+      by (intro; rule closed_contextual_assertion)
+    have delayed: ?A ⊢ ▷▷?A
+      by (rule twice[OF closed_contextual_assertion])
+    have applied: ▷▷?A ⊢ 𝒲𝒫[domain, storage] Evaluating (application (primitive_expression primitive path value_type)
+        [supplied_argument label e]) env {R, X}
+      by (rule source_wp_unary_primitive[OF lawful kind arity conjunction disjunction operand closed_contextual_assertion
+        values retained call identity])
+    show ?thesis
+      by (rule subset_trans[OF argument subset_trans[OF delayed applied]])
+  qed
+
+  /// A unary standard-library primitive passes its operand to the named
+  /// operation using the ordinary result convention.
+  theorem source_wp_standard_unary [wp]:
+    assumes lawful: lawful_policy policy
+        and kind: result_kind value_type OtherKind
+        and conjunction: operation ≠ "%sequand"
+        and disjunction: operation ≠ "%sequor"
+        and normal: ∀v. indexed_closed join units (R v)
+        and exceptional: ∀x. indexed_closed join units (X x)
+        and argument: W ⊢ 𝒲𝒫[domain, storage] Evaluating e env
+          {λv. 𝒲𝒫[domain, storage] Calling operation [v] {R, X}, X}
+      shows W ⊢ 𝒲𝒫[domain, storage] Evaluating (unary_primitive name operation value_type e) env {R, X}
+  using source_wp_unary_ordinary[OF lawful kind, where primitive = (compiler_primitive operation 1)
+    and path = (standard_value name) and label = Unlabelled and e = e and env = env and W = W and R = R and X = X]
+    conjunction disjunction normal exceptional argument
+  by (simp add: unary_primitive.def standard_primitive.def compiler_primitive.def unlabelled_argument.def
+    supplied_argument.def)
+
+  /// `!r` on an owned reference holding `v` returns `v` and gives back the
+  /// reference. The closed continuation absorbs the call's later.
+  theorem source_wp_dereference [wp]:
+    assumes read: discrete (b ↦ v) ⊢ R v
+      shows discrete (b ↦ v) ⊢ 𝒲𝒫[domain, storage] Calling "%field0" [Reference b] {R, X}
+  proof -
+    let ?R = λ(r : value α). ⌜r = v⌝ ⋆ discrete (b ↦ v)
+    have closed_cell: indexed_closed join units (discrete (b ↦ v))
+      by (simp add: closed_discrete mutable_points_to.def block_header.def closed_separating Ghost.own_closed)
+    have unguarded: ⌜⊤⌝ ⋆ discrete (b ↦ v) = discrete (b ↦ v)
+      using closed_cell
+      by (simp add: indexed_closed.def Indexed.separating_pure)
+    have usable: discrete (b ↦ v) ⋆ continuation K domain storage Q ?R X ⊢
+        𝒲𝒫 mk_thread (Calling "%field0" [Reference b]) K () domain storage {Q} for K Q
+    proof -
+      let ?C = continuation K domain storage Q ?R X
+      have returned: discrete (b ↦ v) ⋆ ?C ⊢ 𝒲𝒫 mk_thread (Return v) K () domain storage {Q}
+        using continuation_return[where v = v and R = ?R and X = X and K = K and Q = Q and domain = domain
+          and storage = storage]
+        by (simp only: unguarded)
+      have once: ?C ⊢ ▷?C
+        by (rule later_intro[OF closed_continuation])
+      show ?thesis
+        by (rule subset_trans[OF Indexed.separating_monotone[OF subset_refl once] weakest_dereference[OF returned]])
+    qed
+    have loaded: contextual (Calling "%field0" [Reference b]) domain storage (discrete (b ↦ v)) ?R X
+      using usable
+      by (simp only: contextual_iff; iprover)
+    have normal: ∀u. ?R u ⊢ R u
+      using read closed_cell
+      by (auto simp: indexed_closed.def Indexed.pure_entailment_left)
+    show ?thesis
+      using contextual_consequence[OF loaded subset_refl normal, where X' = X]
+      by (simp add: contextual.def)
+  qed
+
+  /// `ref v` needs no ownership: it returns a fresh reference and gives the
+  /// ownership of the reference holding `v`. The closed continuation
+  /// absorbs the call's later.
+  theorem source_wp_make_reference [wp]:
+    assumes allocated: ∀b. discrete (b ↦ v) ⊢ R (Reference b)
+      shows emp ⊢ 𝒲𝒫[domain, storage] Calling "%makemutable" [v] {R, X}
+  proof -
+    let ?R = λ(r : value α). ∃ₐb. ⌜r = Reference b⌝ ⋆ discrete (b ↦ v)
+    have usable: emp ⋆ continuation K domain storage Q ?R X ⊢
+        𝒲𝒫 mk_thread (Calling "%makemutable" [v]) K () domain storage {Q} for K Q
+    proof -
+      let ?C = continuation K domain storage Q ?R X
+      have returned: ∀b. discrete (b ↦ v) ⋆ ?C ⊢ 𝒲𝒫 mk_thread (Return (Reference b)) K () domain storage {Q}
+      proof intro
+        fix b
+        have closed_cell: indexed_closed join units (discrete (b ↦ v))
+          by (simp add: closed_discrete mutable_points_to.def block_header.def closed_separating Ghost.own_closed)
+        have unguarded: ⌜⊤⌝ ⋆ discrete (b ↦ v) = discrete (b ↦ v)
+          using closed_cell
+          by (simp add: indexed_closed.def Indexed.separating_pure)
+        have witnessed: discrete (b ↦ v) ⊢ ?R (Reference b)
+          using existential_intro[where P = λb'. ⌜Reference b = Reference b'⌝ ⋆ discrete (b' ↦ v) and i = b]
+          by (simp only: unguarded)
+        have continued: ?R (Reference b) ⋆ ?C ⊢ 𝒲𝒫 mk_thread (Return (Reference b)) K () domain storage {Q}
+          by (rule continuation_return[where v = Reference b and R = ?R and X = X and K = K and Q = Q
+            and domain = domain and storage = storage])
+        show discrete (b ↦ v) ⋆ ?C ⊢ 𝒲𝒫 mk_thread (Return (Reference b)) K () domain storage {Q}
+          by (rule subset_trans[OF Indexed.separating_monotone[OF witnessed subset_refl] continued])
+      qed
+      have unit: emp ⋆ ?C = ?C
+        using closed_continuation
+        by (simp add: indexed_closed.def Indexed.separating_left_unit)
+      have once: ?C ⊢ ▷?C
+        by (rule later_intro[OF closed_continuation])
+      show ?thesis
+        by (simp only: unit; rule subset_trans[OF once weakest_make_reference[OF returned]])
+    qed
+    have fresh: contextual (Calling "%makemutable" [v]) domain storage emp ?R X
+      using usable
+      by (simp only: contextual_iff; iprover)
+    have cell: indexed_closed join units (discrete (b ↦ v)) for b
+      by (simp add: closed_discrete mutable_points_to.def block_header.def closed_separating Ghost.own_closed)
+    have normal: ∀u. ?R u ⊢ R u
+      using allocated cell
+      by (intro; rule existential_elim; auto simp: indexed_closed.def Indexed.pure_entailment_left)
+    show ?thesis
+      using contextual_consequence[OF fresh subset_refl normal, where X' = X]
+      by (simp add: contextual.def)
+  qed
+end

@@ -1,0 +1,335 @@
+/// How the runtime of OCaml 5.5.1 represents the machine's values: as
+/// immediate integers, or as blocks with a tag and fields, which
+/// polymorphic comparison and polymorphic hashing read.
+///
+/// `caml_compare` (`do_compare_val` in `runtime/compare.c`) and `caml_hash`
+/// (`runtime/hash.c`) never see the machine's values, only the runtime's
+/// words: an immediate integer, or a block whose header gives a tag and a
+/// size. [`represented`] gives the representation of each value the
+/// machine compares or hashes, and both
+/// [`theory@Language.OCaml.Semantics.Step.Compare`] and
+/// [`theory@Language.OCaml.Semantics.Step.Hash`] read values through it, so
+/// that the two see the same tags and fields:
+/// - integers, characters, constant constructors and polymorphic variants
+///   without argument are immediates, the last by the hash of their label
+///   ([`variant_hash`]);
+/// - constructors with arguments, polymorphic variants with an argument,
+///   tuples, records, modules, extension constructors with arguments and
+///   atomic locations are blocks of their tags with their fields
+///   ([`record_tag`]); records of floats and arrays of floats are blocks of
+///   `Double_array_tag` ([`double_array_tag`]), the floats being their
+///   fields;
+/// - strings and byte sequences are blocks of `String_tag`, floats of
+///   `Double_tag`, boxed integers custom blocks ([`custom_kind`]), objects
+///   and extension constructors' slots blocks of `Object_tag` with their
+///   identities, functions closures and continuations blocks of `Cont_tag`;
+/// - the state of a lazy value is its block: one not forced, or whose
+///   forcing raised, a block of `Lazy_tag` whose one field is a function of
+///   the runtime ([`HiddenClosure`]), and one being forced a block of
+///   `Forcing_tag` holding `()`, as `CamlinternalLazy.do_force_block` leaves
+///   it.
+///
+/// Some values are represented as other values ([`transparent`]): an
+/// unboxed constructor or record as its argument, a constructor as its
+/// inline record, a lazy value forced as its value, which the runtime
+/// reaches through a block of `Forward_tag`, and a recursive value as its
+/// unfolding. The blocks the runtime owns, stacks and the blocks of
+/// recursive modules and classes have no representation here.
+theory Language.OCaml.Semantics.Representation where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Division
+open import Data.Bytes.Basic
+open import Data.Float.Format
+open import Data.Float.Type
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.References
+open import Sets.Finite.Dimension
+
+section Tags and fields
+
+/// The accumulator of `caml_hash_variant` over the bytes of a label,
+/// reduced modulo `2 ^ 31` at each step, which keeps its low bits exactly.
+fun variant_accumulate : ℕ → list ℕ → ℕ where
+  variant_accumulate h [] = h |
+  variant_accumulate h (c # cs) = variant_accumulate ((223 * h + c) mod 2 ^ 31) cs
+
+/// The hash of a polymorphic variant's label, as `caml_hash_variant`
+/// computes it and the compiler uses it for the variant: the accumulator
+/// read as a signed 31-bit integer.
+def variant_hash : string → ℤ where
+  variant_hash label = of_nat ((variant_accumulate 0 (encode label) + 2 ^ 30) mod 2 ^ 31) - 2 ^ 30
+
+/// The tag of the block of a record of the given representation, when the
+/// record is a block of its fields: `0` for a regular record, and the
+/// constructor's tag for an inline record.
+fun record_tag : record_representation → maybe ℕ where
+  record_tag RegularRecord = Just 0 |
+  record_tag (InlineRecord t) = Just t |
+  record_tag representation = Nothing
+
+/// `Forcing_tag`, the tag of a lazy value being forced.
+def forcing_tag : ℕ where
+  forcing_tag = 244
+
+/// `Lazy_tag`, the tag of a lazy value not forced.
+def lazy_tag : ℕ where
+  lazy_tag = 246
+
+/// `Double_array_tag`, the tag of a block of unboxed floats: a record of
+/// floats or an array of floats.
+def double_array_tag : ℕ where
+  double_array_tag = 254
+
+/// The tag of a nonempty array whose first element is `v`: an array of
+/// floats is a block of unboxed floats, as every array of floats is in
+/// OCaml, and any other array a block of tag `0`.
+fun array_tag : value α → ℕ where
+  array_tag (Floating x) = double_array_tag |
+  array_tag v = 0
+
+/// The cells of a block of `n` cells, to be read when they are visited.
+def block_cells : block → ℕ → list (visited α) where
+  block_cells b n = [InCell (mk_location b i) | i ← [0 ..< n]]
+
+/// The array of the block `b` of `n + 1` cells once its first element, `v`,
+/// has been read: the block of its tag ([`array_tag`]) whose fields are that
+/// element and the cells left.
+def read_array : block → ℕ → value α → visited α where
+  read_array b n v = ReadBlock (array_tag v) (Known v # [InCell (mk_location b i) | i ← [1 ..< Suc n]])
+
+/// The characters of a string, as the fields of its block.
+def characters : bytes → list (visited α) where
+  characters a = [Known (Char c) | c ← to_list a]
+
+/// Functions, partial applications, functors, classes and primitives:
+/// closures of the runtime.
+///
+/// A class is, in the runtime, a block whose first field is a function; it
+/// is confronted only with classes at the same position of modules of one
+/// signature, where those first fields decide alike.
+fun functional : value α → prop where
+  functional (Closure env t) = ⊤ |
+  functional (RecursiveClosure env t i) = ⊤ |
+  functional (FunctorClosure env t) = ⊤ |
+  functional (ClassClosure env t) = ⊤ |
+  functional (ObjectConstructor constructor) = ⊤ |
+  functional (Partial f slots) = ⊤ |
+  functional (External primitive kind) = ⊤ |
+  functional v = ⊥
+
+/// `inline_record M m v`: in the memory `m` of the model `M`, `v` is the
+/// inline record of a constructor with a block of its own, which the
+/// runtime represents by that block.
+inductive inline_record (M : machine_memory σ ν α) (m : σ) : value α → prop where
+  inline_record (Structured (RecordShape (InlineRecord t) names) vs) |
+  inline_record (Structured (RecordShape ExtensionInlineRecord names) vs) |
+  header M m b = Just (MutableBlock (RecordShape (InlineRecord t) names), n) ⇒ inline_record (Reference b) |
+  header M m b = Just (MutableBlock (RecordShape ExtensionInlineRecord names), n) ⇒ inline_record (Reference b)
+
+section Representations
+
+/// The custom operations of a boxed integer, named in the runtime `"_i"`,
+/// `"_j"` and `"_n"`.
+data custom_kind
+  /// The operations of `int32`.
+  = Int32Custom
+  /// The operations of `int64`.
+  | Int64Custom
+  /// The operations of `nativeint`.
+  | NativeIntegerCustom
+
+/// The position of a boxed integer's custom operations in the order of
+/// their identifiers, `"_i" < "_j" < "_n"`, by which `caml_compare` orders
+/// custom blocks of different operations.
+fun custom_rank : custom_kind → ℕ where
+  custom_rank Int32Custom = 0 |
+  custom_rank Int64Custom = 1 |
+  custom_rank NativeIntegerCustom = 2
+
+/// The representation of a value in the runtime: an immediate integer, or
+/// a block, by its tag and what the runtime reads of it.
+data representation α
+  /// An immediate integer.
+  = Immediate ℤ
+  /// A block of the tag with its fields, in order: a structured value, a
+  /// block of unboxed floats, or a lazy value's state.
+  | Tagged ℕ (list (visited α))
+  /// A block of `String_tag`, with its bytes as characters.
+  | StringTagged (list (visited α))
+  /// A block of `Double_tag`, holding the float.
+  | DoubleTagged (float 64)
+  /// A custom block of the operations, holding the integer.
+  | CustomTagged custom_kind ℤ
+  /// A block of `Object_tag`, with the identity: an object, or an
+  /// extension constructor's slot.
+  | ObjectTagged ℕ
+  /// A block of `Closure_tag`: a function.
+  | ClosureTagged
+  /// A block of `Cont_tag`: a continuation.
+  | ContinuationTagged
+
+/// The tag of a block's representation; an immediate has none, and is
+/// given `0`.
+fun block_tag : representation α → ℕ where
+  block_tag (Immediate i) = 0 |
+  block_tag (Tagged t fields) = t |
+  block_tag (StringTagged fields) = 252 |
+  block_tag (DoubleTagged x) = 253 |
+  block_tag (CustomTagged kind i) = 255 |
+  block_tag (ObjectTagged i) = 248 |
+  block_tag ClosureTagged = 247 |
+  block_tag ContinuationTagged = 245
+
+/// `transparent M m v w`: in the memory `m` of the model `M`, the runtime
+/// represents `v` as it represents `w`.
+///
+/// An unboxed constructor or record is its argument, a constructor with an
+/// inline record of its own block is the record, a lazy value forced is its
+/// value, which the runtime reaches through a block of `Forward_tag` that
+/// comparison and hashing follow, and a recursive value is its unfolding.
+inductive transparent (M : machine_memory σ ν α) (m : σ) : value α → value α → prop where
+  constructor_tag c = UnboxedConstructor ⇒ transparent (Structured (ConstructorShape c) [v]) v |
+  representation = UnboxedRecord ∨ representation = UnboxedInlineRecord ⇒
+    transparent (Structured (RecordShape representation names) [v]) v |
+  constructor_tag c = BoxedConstructor t ⇒ inline_record M m v ⇒ transparent (Structured (ConstructorShape c) [v]) v |
+  transparent (Forced v) v |
+  unfolds header_shape M m b v ⇒ transparent (Stored b) v
+
+/// `represented M m x r`: in the memory `m` of the model `M`, the runtime
+/// represents what is visited, `x`, by `r`.
+///
+/// The rules give, in turn, the immediates; the boxed integers, floats and
+/// strings; the blocks of structured values, modules and atomic locations;
+/// extension constructors and their slots; the states of lazy values;
+/// functions; the mutable blocks, read cell by cell; an array whose first
+/// cell has been read; objects; and continuations.
+inductive represented (M : machine_memory σ ν α) (m : σ) : visited α → representation α → prop where
+  represented (Known (Integer i)) (Immediate i) |
+  represented (Known (Char c)) (Immediate (of_nat c)) |
+  constructor_tag c = ConstantConstructor i ⇒
+    represented (Known (Structured (ConstructorShape c) [])) (Immediate (of_nat i)) |
+  represented (Known (Structured (VariantShape label) [])) (Immediate (variant_hash label)) |
+  represented (Known (Integer32 i)) (CustomTagged Int32Custom i) |
+  represented (Known (Integer64 i)) (CustomTagged Int64Custom i) |
+  represented (Known (NativeInteger i)) (CustomTagged NativeIntegerCustom i) |
+  represented (Known (Floating x)) (DoubleTagged x) |
+  represented (Known (Text a)) (StringTagged (characters a)) |
+  constructor_tag c = BoxedConstructor t ⇒ (∀w. vs = [w] ⇒ ¬inline_record M m w) ⇒
+    represented (Known (Structured (ConstructorShape c) vs)) (Tagged t [Known v | v ← vs]) |
+  represented (Known (Structured (VariantShape label) [v]))
+    (Tagged 0 [Known (Integer (variant_hash label)); Known v]) |
+  represented (Known (Structured TupleShape vs)) (Tagged 0 [Known v | v ← vs]) |
+  record_tag representation = Just t ⇒
+    represented (Known (Structured (RecordShape representation names) vs)) (Tagged t [Known v | v ← vs]) |
+  represented (Known (Structured (RecordShape FloatRecord names) vs)) (Tagged double_array_tag [Known v | v ← vs]) |
+  represented (Known (ModuleComponents fields)) (Tagged 0 [Known v | (x, v) ← fields]) |
+  represented (Known (AtomicCell (mk_location b k))) (Tagged 0 [Known (Reference b); Known (Integer (of_nat k))]) |
+  header M m b = Just (SlotBlock name i, n) ⇒ represented (Known (ExtensionSlot b)) (ObjectTagged i) |
+  header M m b = Just (SlotBlock name i, n) ⇒ represented (Known (Structured (ExtensionShape b) [])) (ObjectTagged i) |
+  (vs = [] ⇒ ¬inline_record M m v) ⇒
+    represented (Known (Structured (ExtensionShape b) (v # vs))) (Tagged 0 [Known w | w ← ExtensionSlot b # v # vs]) |
+  represented (Known (Structured (ExtensionShape b) [Structured (RecordShape ExtensionInlineRecord names) vs]))
+    (Tagged 0 [Known w | w ← ExtensionSlot b # vs]) |
+  header M m b' = Just (MutableBlock (RecordShape ExtensionInlineRecord names), n) ⇒
+    represented (Known (Structured (ExtensionShape b) [Reference b']))
+      (Tagged 0 (Known (ExtensionSlot b) # block_cells b' n)) |
+  represented (Known BeingForced) (Tagged forcing_tag [Known unit_value]) |
+  represented (Known (Suspended env e)) (Tagged lazy_tag [HiddenClosure]) |
+  represented (Known (Failed x)) (Tagged lazy_tag [HiddenClosure]) |
+  functional v ⇒ represented (Known v) ClosureTagged |
+  represented HiddenClosure ClosureTagged |
+  header M m b = Just (ByteBlock, n) ⇒ represented (Known (Reference b)) (StringTagged (block_cells b n)) |
+  header M m b = Just (MutableBlock (RecordShape representation names), n) ⇒ record_tag representation = Just t ⇒
+    represented (Known (Reference b)) (Tagged t (block_cells b n)) |
+  header M m b = Just (MutableBlock (RecordShape FloatRecord names), n) ⇒
+    represented (Known (Reference b)) (Tagged double_array_tag (block_cells b n)) |
+  header M m b = Just (AtomicBlock, n) ⇒ represented (Known (Reference b)) (Tagged 0 (block_cells b n)) |
+  header M m b = Just (ArrayBlock, 0) ⇒ represented (Known (Reference b)) (Tagged 0 []) |
+  represented (ReadBlock t fields) (Tagged t fields) |
+  header M m b = Just (ObjectBlock i variables methods, n) ⇒ represented (Known (Reference b)) (ObjectTagged i) |
+  header M m b = Just (ContinuationBlock, n) ⇒ represented (Known (Reference b)) ContinuationTagged
+
+section Uniqueness
+
+/// The runtime represents what is visited in at most one way, so that
+/// comparison and hashing read the same representation of it.
+lemma represented_unique:
+  assumes first: represented M m x r
+      and second: represented M m x r'
+    shows r = r'
+using first second
+by (induct rule: represented.induct) (auto simp: represented.cases inline_record.cases)
+
+/// A value is transparent to at most one value: an unboxed or inline
+/// constructor to its argument, a forced lazy value to its result, and a
+/// stored block to its unfolding ([`unfolds_unique`]).
+lemma transparent_unique:
+  assumes first: transparent M m v w
+      and second: transparent M m v w'
+    shows w = w'
+using first second
+by (induct rule: transparent.induct) (auto simp: transparent.cases dest: unfolds_unique)
+
+/// A transparent value has no representation of its own: comparison and
+/// hashing read it only through the value it is transparent to.
+lemma transparent_unrepresented:
+  assumes unfolding: transparent M m v w
+      and representation: represented M m (Known v) r
+    shows ⊥
+using unfolding representation
+by (induct rule: transparent.induct) (auto simp: represented.cases inline_record.cases)
+
+section Memories that agree
+
+/// The representation of an extension constructor applied to arguments,
+/// with its fields written out: its slot, and then its arguments.
+lemma represented_extension:
+  assumes unboxed: vs = [] ⇒ ¬inline_record M m v
+    shows represented M m (Known (Structured (ExtensionShape b) (v # vs)))
+      (Tagged 0 (Known (ExtensionSlot b) # Known v # [Known w | w ← vs]))
+proof -
+  have represented M m (Known (Structured (ExtensionShape b) (v # vs)))
+      (Tagged 0 [Known w | w ← ExtensionSlot b # v # vs])
+    using unboxed by (rule represented.intros(19))
+  then show ?thesis
+    by simp
+qed
+
+/// Whether a value is an inline record depends on the memory only through
+/// its headers.
+lemma inline_record_agreeing:
+  assumes headers: header M s = header M m
+    shows inline_record M s v ⇔ inline_record M m v
+using headers
+by (auto simp: inline_record.cases intro: inline_record.intros)
+
+/// A representation in one memory is one in every memory with the same
+/// headers: the runtime reads a value's representation from its immutable
+/// data alone.
+lemma represented_agreeing:
+  assumes headers: header M s = header M m
+      and representation: represented M s x r
+    shows represented M m x r
+using representation headers
+by (induct rule: represented.induct)
+  (auto intro: represented.intros represented_extension simp: inline_record_agreeing[OF headers])
+
+/// A value transparent to another in one memory is so in every memory with
+/// the same headers and fixed cells, which [`unfolds`] reads.
+lemma transparent_agreeing:
+  assumes headers: header M s = header M m
+      and fixed: fixed_content M s = fixed_content M m
+      and unfolding: transparent M s v w
+    shows transparent M m v w
+using unfolding headers fixed
+by (induct rule: transparent.induct)
+  (auto intro: transparent.intros simp: inline_record_agreeing[OF headers] unfolds.def)

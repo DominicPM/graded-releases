@@ -1,0 +1,241 @@
+/// The largest-cube test of Bromberger and Weidenbach: an integer point from
+/// a point of a system whose bounds are tightened.
+///
+/// Rounding each integer leaf variable to its nearest integer moves it by at
+/// most a half, so a variable with the definition $\sum_t c_t t$ over leaf
+/// nodes moves by at most its margin $\frac12 \sum_t |c_t|$, the sum over
+/// its integer leaves ([`margin`]). A point of the system whose bounds on
+/// the variables other than the leaves' are tightened by their margins
+/// ([`tighten`]) therefore rounds to a point of the original system at
+/// which every integer variable is an integer, when the coefficients of
+/// the integer variables are integers. [`cube_point`] tightens the bounds
+/// of a simplex state, repairs, rounds the integer leaf variables and
+/// reads every variable from its definition at the rounded leaves
+/// ([`rounded_values`]). It keeps the rounded assignment only when it
+/// keeps every bound of the state and gives every integer variable an
+/// integer ([`admits`]), which it checks rather than assumes.
+///
+/// The test is a trial on a state whose repair was feasible, and a failed
+/// trial leaves the search where it was. When two tightened bounds would
+/// cross, the cube is empty and the state is not touched
+/// ([`empty_cube`]). Otherwise the trial opens a level, tightens and
+/// repairs, and returns the bounds to the level through their trail. When
+/// it fails, the values from before it return ([`copied_values`]): they
+/// satisfy every row of whatever basis the trial leaves, since pivots keep
+/// the solutions of the rows, and every variable lies within its restored
+/// bounds again. No certificate is involved, and a model is checked as
+/// before.
+theory Logic.SMT.Integer.Cube where
+
+open import Algebra.LinearInequalities.Infinitesimal
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Floor
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Integer.Basic
+open import Logic.SMT.Integer.Check
+import Logic.SMT.Integer.Diophantine as Diophantine
+open import Logic.SMT.Linear.Basic
+open import Logic.SMT.Linear.Bounds
+open import Logic.SMT.Linear.Simplex
+open import Logic.SMT.Linear.Tableau
+
+/// Margins.
+section Margins
+
+/// The variable of the leaf node `t` by the variable codes `nodes`, which
+/// hold $v + 1$ at a node with the variable $v$ and zero at a node without
+/// one.
+def leaf_variable_of : array ℕ → ℕ → maybe ℕ where
+  leaf_variable_of nodes t = Code.decode (default 0 (get nodes t))
+
+/// Whether the leaf node `t` has a variable that is integral by the flags
+/// `integral`.
+def integral_leaf_of : array bool → array ℕ → ℕ → bool where
+  integral_leaf_of integral nodes t =
+    (case leaf_variable_of nodes t of
+       Nothing ⇒ False
+     | Just u ⇒ default False (get integral u))
+
+/// The leaf of a definition that is a single term.
+fun single_leaf : sparse_form ℕ ℚ → maybe ℕ where
+  single_leaf [(t, _)] = Just t |
+  single_leaf _ = Nothing
+
+/// Whether the variable `v`, with the definitions `defs` over leaf nodes,
+/// is the variable of a leaf: its definition is a single leaf whose
+/// variable it is.
+def leaf_owned : array (sparse_form ℕ ℚ) → array ℕ → ℕ → bool where
+  leaf_owned defs nodes v =
+    (case single_leaf (default [] (get defs v)) of
+       Nothing ⇒ False
+     | Just t ⇒ (case leaf_variable_of nodes t of Nothing ⇒ False | Just u ⇒ u == v))
+
+/// The margin of a definition `p` over leaf nodes: half the sum of the
+/// magnitudes of the coefficients of its integer leaves. Rounding the
+/// integer leaves moves the value of `p` by at most its margin.
+def margin : array bool → array ℕ → sparse_form ℕ ℚ → ℚ where
+  margin integral nodes p =
+    foldl
+      (λm (t, c).
+         if integral_leaf_of integral nodes t then m + Diophantine.magnitude c ⋅ 2⁻¹ else m)
+      0 p
+
+/// Tightening.
+section Tightening
+
+/// Whether the cube is empty: some variable from `v` on, `count` of them,
+/// with the definitions `defs`, that is not a leaf's has a lower bound
+/// $s + d\delta$ and an upper bound $u + w\delta$ that its [`margin`] $m$
+/// moves across each other, $u - m + w\delta < s + m + d\delta$, by the
+/// bounds `b`. These are the crossings that [`tighten`] would meet, so an
+/// empty cube is found without touching the state.
+fun empty_cube : array bool → array (sparse_form ℕ ℚ) → array ℕ → bounds → ℕ → ℕ → bool where
+  empty_cube _ _ _ _ _ Zero = False |
+  empty_cube integral defs nodes b v (Suc count) =
+    (let m = margin integral nodes (default [] (get defs v)) in
+     let crossed =
+       (if leaf_owned defs nodes v || m == 0 then False
+        else
+          (case lower_bound b v of
+             Nothing ⇒ False
+           | Just (Delta s d) ⇒
+               (case upper_bound b v of
+                  Nothing ⇒ False
+                | Just (Delta u w) ⇒ below (u - m) w (s + m) d))) in
+     crossed || empty_cube integral defs nodes b (Suc v) count)
+
+/// Raise the lower bound of the variable `v` of the state `e` by `m`, when
+/// it has one. The new bound cites the literal zero, since the test returns
+/// the bounds to their level ([`cube_point`]).
+def raise_lower : simplex → ℕ → ℚ → simplex where
+  raise_lower e v m =
+    (case lower_bound (limits e) v of
+       Nothing ⇒ e
+     | Just (Delta s d) ⇒ (let (e1, _) = assert_lower_bound e v (s + m) d 0 in e1))
+
+/// Lower the upper bound of the variable `v` of the state `e` by `m`, when
+/// it has one.
+def lower_upper : simplex → ℕ → ℚ → simplex where
+  lower_upper e v m =
+    (case upper_bound (limits e) v of
+       Nothing ⇒ e
+     | Just (Delta s d) ⇒ (let (e1, _) = assert_upper_bound e v (s - m) d 0 in e1))
+
+/// Tighten the bounds of the variables from `v` on, `count` of them, with
+/// the definitions `defs`: each variable that is not a leaf's has its
+/// bounds moved inwards by the [`margin`] of its definition. On a cube that
+/// is not empty ([`empty_cube`]) no two tightened bounds cross.
+fun tighten : array bool → array (sparse_form ℕ ℚ) → array ℕ → simplex → ℕ → ℕ → simplex where
+  tighten _ _ _ e _ Zero = e |
+  tighten integral defs nodes e v (Suc count) =
+    (let m = margin integral nodes (default [] (get defs v)) in
+     if leaf_owned defs nodes v || m == 0 then tighten integral defs nodes e (Suc v) count
+     else tighten integral defs nodes (lower_upper (raise_lower e v m) v m) (Suc v) count)
+
+/// Rounding.
+section Rounding
+
+/// The integer nearest the rational `s`, a half rounding up.
+def nearest : ℚ → ℚ where
+  nearest s = rational (floor_by_division (s + 2⁻¹))
+
+/// The value at the rounded point of the leaf node `t`, from the
+/// assignment `x`: the integer nearest the standard part of the value of
+/// its variable when the variable is integral, and that value otherwise.
+def rounded_leaf : array bool → array ℕ → assignment → ℕ → ℚ × ℚ where
+  rounded_leaf integral nodes x t =
+    (case leaf_variable_of nodes t of
+       Nothing ⇒ (0, 0)
+     | Just u ⇒
+         (let s = default 0 (get (standard_parts x) u) in
+          if default False (get integral u) then (nearest s, 0)
+          else (s, default 0 (get (infinitesimal_parts x) u))))
+
+/// The value at the rounded point of a variable with the definition `p`
+/// over leaf nodes: its terms summed at the rounded leaves.
+def rounded_form : array bool → array ℕ → assignment → sparse_form ℕ ℚ → ℚ × ℚ where
+  rounded_form integral nodes x p =
+    foldl
+      (λ(s, d) (t, c). (let (u, w) = rounded_leaf integral nodes x t in (s + c ⋅ u, d + c ⋅ w)))
+      (0, 0) p
+
+/// The assignment `y` extended with the values at the rounded point of the
+/// variables from `v` on, `count` of them, each read from its definition
+/// in `defs` at the rounded leaves of the assignment `x`.
+fun rounded_values :
+    array bool → array (sparse_form ℕ ℚ) → array ℕ → assignment → assignment → ℕ → ℕ →
+      assignment where
+  rounded_values _ _ _ _ y _ Zero = y |
+  rounded_values integral defs nodes x (Assignment ss ds) v (Suc count) =
+    (let (s, d) = rounded_form integral nodes x (default [] (get defs v)) in
+     rounded_values integral defs nodes x (Assignment (push ss s) (push ds d)) (Suc v) count)
+
+/// Whether the value of `v` at the assignment `y` is an integer.
+def integral_at : assignment → ℕ → bool where
+  integral_at y v =
+    integral_value (default 0 (get (standard_parts y) v))
+      (default 0 (get (infinitesimal_parts y) v))
+
+/// Whether the assignment `y` keeps the bounds `b` of the variables from
+/// `v` on, `count` of them, and gives each that is integral by the flags
+/// `integral` an integer.
+fun admits : bounds → array bool → assignment → ℕ → ℕ → bool where
+  admits _ _ _ _ Zero = True |
+  admits b integral y v (Suc count) =
+    notb (below_lower b y v) && notb (above_upper b y v) &&
+    (notb (default False (get integral v)) || integral_at y v) && admits b integral y (Suc v) count
+
+/// The test.
+section Test
+
+/// The assignment `y` extended with the values of the variables from `v`
+/// on, `count` of them, at the assignment `x`: a copy in arrays of its own,
+/// which keeps the values of `x` while a trial moves them.
+fun copied_values : assignment → assignment → ℕ → ℕ → assignment where
+  copied_values _ y _ Zero = y |
+  copied_values x (Assignment ss ds) v (Suc count) =
+    copied_values x
+      (Assignment (push ss (default 0 (get (standard_parts x) v)))
+         (push ds (default 0 (get (infinitesimal_parts x) v))))
+      (Suc v) count
+
+/// The largest-cube test on the simplex state `e`, whose repair was
+/// feasible and whose variables have the definitions `defs` over leaf
+/// nodes, the variable codes `nodes` of those nodes and the flags
+/// `integral`, with at most `fuel` pivots. The state after the test and
+/// whether it passes. An empty cube ([`empty_cube`]) fails at once and
+/// leaves `e`. Otherwise the test is a trial on the bounds: open a level,
+/// tighten the bounds ([`tighten`]), repair and round
+/// ([`rounded_values`]), then return the bounds to the level. The test
+/// passes when the repair is feasible and the rounded assignment keeps
+/// every bound and gives every integer variable an integer ([`admits`]),
+/// and the state then has that assignment; when it fails, the state has
+/// the values of `e` again ([`copied_values`]).
+def cube_point :
+    simplex → array bool → array (sparse_form ℕ ℚ) → array ℕ → ℕ → simplex × bool where
+  cube_point e integral defs nodes fuel =
+    (let n = variable_count (table e) in
+     if empty_cube integral defs nodes (limits e) 0 n then (e, False)
+     else
+       (let saved = copied_values (values e) empty_assignment 0 n in
+        let depth = level (limits e) in
+        let (e1, verdict) =
+          repair fuel (tighten integral defs nodes (with_limits (opened (limits e)) e) 0 n) in
+        let e2 = with_limits (backtracked (limits e1) depth) e1 in
+        case verdict of
+          Feasible ⇒
+            (let y = rounded_values integral defs nodes (values e2) empty_assignment 0 n in
+             if admits (limits e2) integral y 0 n then (with_values y e2, True)
+             else (with_values saved e2, False))
+        | Conflict _ _ ⇒ (with_values saved e2, False)
+        | Unfinished ⇒ (with_values saved e2, False)))

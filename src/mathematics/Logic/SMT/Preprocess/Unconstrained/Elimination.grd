@@ -1,0 +1,242 @@
+/// Unconstrained-term elimination: replacing the subterms that the
+/// assertions of an SMT problem leave free by fresh constants, so that a
+/// model is sought for a smaller problem.
+///
+/// A node of the asserted formulas is unconstrained when it occurs once
+/// among them ([`occurrences`]) and is an uninterpreted constant, or a
+/// fresh constant standing for a node eliminated before. Some applications
+/// take every value of their sort as their unconstrained arguments vary,
+/// whatever their other arguments are ([`rule`]):
+///
+/// - a read $a[i]$ of an unconstrained array $a$;
+/// - a write $a[i \mapsto e]$ of an unconstrained element $e$ to an
+///   unconstrained array $a$;
+/// - a conditional $\mathrm{ite}(c, x, z)$ between unconstrained branches;
+/// - an equation $u = s$ or $s = u$ whose side $u$ is unconstrained and of a
+///   sort in which a value other than any given one can be built
+///   ([`separable`]).
+///
+/// [`eliminate`] replaces each such application, from the arguments up, by
+/// a fresh constant of its sort (`Logic.SMT.Terms.Table.fresh_constant`),
+/// which is unconstrained in turn when the application occurs once, and
+/// rebuilds every node above it over the replaced arguments, with its
+/// operator, argument order and sort. The application itself may occur any
+/// number of times: each occurrence now reads the constant. Each
+/// elimination is recorded ([`elimination`]) with the inversion of the
+/// application and its arguments in the reduced problem.
+///
+/// The reduced problem serves only to find a model. A model of it gives a
+/// candidate model of the original problem: the unconstrained arguments of
+/// each eliminated application, from the last elimination back, are given
+/// values by its inversion, chosen to give the application its constant's
+/// value, and every original node is then evaluated
+/// (`Logic.SMT.Preprocess.Unconstrained.Reconstruction`).
+/// The candidate is checked by evaluating the original assertions in it. A
+/// refutation is always sought on the original problem, never on the
+/// reduced one. The rules are chosen because each eliminated application
+/// takes every value of its sort, which would make the reduced problem
+/// satisfiable exactly when the original is; that is not proved here, and
+/// nothing relies on it.
+///
+/// Fresh constants and rebuilt nodes are appended to the table
+/// (`Logic.SMT.Terms.Table.intern`), so every original node keeps its
+/// position.
+theory Logic.SMT.Preprocess.Unconstrained.Elimination where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+import Data.Array.Growth as Growth
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.Certificate.Check as Check
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Occurrences.
+section Occurrences
+
+/// The count at a position of a natural array, zero outside it.
+def count_at : Array.array ℕ → ℕ → ℕ where
+  count_at counts k = default Zero (Array.get counts k)
+
+/// The counts with one more occurrence of each of the nodes `xs`.
+def count_all : Array.array ℕ → list ℕ → Array.array ℕ where
+  count_all counts xs = foldl (λc x. Array.set c x (Suc (count_at c x))) counts xs
+
+/// The counts with the argument occurrences of every node below position
+/// `k` of the table `t` that already occurs added, from the last node down.
+/// Arguments precede their nodes, so a node's count is complete before its
+/// arguments are counted.
+fun count_below : table → Array.array ℕ → ℕ → Array.array ℕ where
+  count_below _ counts Zero = counts |
+  count_below t counts (Suc k) =
+    count_below t
+      (if count_at counts k == Zero then counts else count_all counts (arguments_of t k)) k
+
+/// The occurrences of the nodes of the table `t` in the asserted nodes
+/// `rs`: one for each assertion, and one for each place as an argument of a
+/// node they reach, so a node used twice by one node counts twice. A node
+/// that no assertion reaches has none.
+def occurrences : table → list ℕ → Array.array ℕ where
+  occurrences t rs = count_below t (count_all (Array.make (size t) Zero) rs) (size t)
+
+/// Eliminations.
+section Eliminations
+
+/// The inversion of an eliminated application: how its unconstrained
+/// arguments give it any value of its sort.
+data inversion
+  /// A read of an unconstrained array.
+  = Read
+  /// A write of an unconstrained element to an unconstrained array.
+  | Write
+  /// A conditional between unconstrained branches.
+  | Choice
+  /// An equation whose first side, when the flag is true, or second side,
+  /// when it is false, is unconstrained.
+  | Comparison bool
+
+/// An eliminated application.
+structure elimination = Elimination
+  /// The fresh constant that stands for the application.
+  fresh : ℕ,
+  /// How its unconstrained arguments give it its value.
+  inversion : inversion,
+  /// Its arguments, as nodes of the reduced problem.
+  arguments : list ℕ
+
+/// Whether a value of the sort other than any given value can be built: a
+/// truth value, a number, an element of an uninterpreted sort, a bit-vector
+/// of positive width, or an array of such elements.
+fun separable : sort → bool where
+  separable Boolean = True |
+  separable Integer = True |
+  separable Real = True |
+  separable (Uninterpreted _) = True |
+  separable (BitVector w) = (Zero <? w) |
+  separable (ArraySort _ e) = separable e |
+  separable _ = False
+
+/// Whether the node `x` of the reduced problem is unconstrained, by the
+/// marks `free` of the constants that occur once.
+def unconstrained : Array.array bool → ℕ → bool where
+  unconstrained free x = default False (Array.get free x)
+
+/// The inversion by which the application of the operator `o` to the nodes
+/// `xs` of the reduced problem over the table `t` takes every value of its
+/// sort as its unconstrained arguments vary, if there is one. An equation
+/// is inverted through its first side when that side is unconstrained and
+/// separable (`Comparison True`), and otherwise through its second side
+/// when that one is (`Comparison False`).
+fun rule : table → Array.array bool → operator → list ℕ → maybe inversion where
+  rule _ free Select [a; _] when unconstrained free a = Just Read |
+  rule _ free Store [a; _; e] when unconstrained free a && unconstrained free e = Just Write |
+  rule _ free IfThenElse [_; x; z] when unconstrained free x && unconstrained free z = Just Choice |
+  rule t free Equal [u; _] when unconstrained free u && separable (sort_of t u) = Just (Comparison True) |
+  rule t free Equal [_; s] when unconstrained free s && separable (sort_of t s) = Just (Comparison False) |
+  rule _ _ _ _ = Nothing
+
+/// The pass.
+section Pass
+
+/// The state of an elimination pass over the nodes of a table.
+structure pass = Pass
+  /// The table, extended with the fresh constants and the rebuilt nodes.
+  extended : table,
+  /// The node of the reduced problem standing for each original node seen.
+  standing : Array.array ℕ,
+  /// Whether each node of the extended table is a constant occurring once.
+  free : Array.array bool,
+  /// The eliminations made, the latest first.
+  made : list elimination
+
+/// The marks `free` with the node `x` marked as a constant occurring once,
+/// or not.
+def mark : Array.array bool → ℕ → bool → Array.array bool where
+  mark free x once = Array.set (Growth.cover free x False) x once
+
+/// The pass after the original node `k`, whose occurrences `counts` gives:
+/// an application that a rule matches over its reduced arguments is
+/// replaced by a fresh constant of its sort, occurring once when the
+/// application does; an uninterpreted constant stands for itself and is
+/// marked when it occurs once; any other node is rebuilt over its reduced
+/// arguments, or stands for itself when none changed.
+fun step : Array.array ℕ → pass → ℕ → pass where
+  step counts (Pass t standing free made) k =
+    (let o = operator_of t k in
+     let xs = arguments_of t k in
+     let s = sort_of t k in
+     let ys = List.map (λx. default x (Array.get standing x)) xs in
+     let once = (count_at counts k == 1) in
+     case rule t free o ys of
+       Just c ⇒
+         (let (t1, y) = fresh_constant t s in
+          Pass t1 (Array.set standing k y) (mark free y once) (Elimination y c ys # made))
+     | Nothing ⇒
+         (case (o, xs) of
+            (Constant _, []) ⇒ Pass t (Array.set standing k k) (mark free k once) made
+          | _ ⇒
+              (if ys == xs then Pass t (Array.set standing k k) free made
+               else
+                 (let (t1, r) = intern t (Node o ys s) in
+                  Pass t1 (Array.set standing k r) free made))))
+
+/// The pass after the original nodes from `k`, `remaining` of them: those
+/// that the assertions reach take their step ([`step`]), and the others
+/// stand for themselves.
+fun pass_from : Array.array ℕ → pass → ℕ → ℕ → pass where
+  pass_from _ p _ Zero = p |
+  pass_from counts (Pass t standing free made) k (Suc remaining) =
+    pass_from counts
+      (if count_at counts k == Zero then Pass t (Array.set standing k k) free made
+       else step counts (Pass t standing free made) k)
+      (Suc k) remaining
+
+/// The nodes `xs` without repeats, in order of first occurrence, given the
+/// marks `seen` of those already kept.
+fun distinct_nodes : Array.array bool → list ℕ → list ℕ where
+  distinct_nodes _ [] = [] |
+  distinct_nodes seen (x # xs) =
+    (let covered = Growth.cover seen x False in
+     if default False (Array.get covered x) then distinct_nodes covered xs
+     else x # distinct_nodes (Array.set covered x True) xs)
+
+/// Reductions.
+section Reductions
+
+/// A reduced problem, with the eliminations that make its models models of
+/// the original problem, the latest first.
+structure reduction = Reduction
+  /// The reduced problem, over the extended table.
+  reduced : Check.problem,
+  /// The eliminations, the latest first.
+  eliminations : list elimination
+
+/// The problem `p` with its unconstrained applications eliminated, and the
+/// eliminations made; nothing when no application is eliminated. The
+/// assertions are the nodes standing for the original ones, without
+/// repeats; the facts and datatypes are kept.
+def eliminate : Check.problem → maybe reduction where
+  eliminate p =
+    (let t = Check.terms p in
+     let n = size t in
+     let counts = occurrences t (Check.assertions p) in
+     case pass_from counts (Pass t (Array.make n Zero) (Array.make n False) []) Zero n of
+       Pass t' standing _ made ⇒
+         (case made of
+            [] ⇒ Nothing
+          | _ ⇒
+              (let roots = List.map (λr. default r (Array.get standing r)) (Check.assertions p) in
+               Just
+                 (Reduction
+                    (Check.Problem t' (distinct_nodes (Array.make (size t') False) roots)
+                       (Check.facts p) (Check.datatypes p))
+                    made))))

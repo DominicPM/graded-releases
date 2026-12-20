@@ -1,0 +1,375 @@
+/// The steps of OCaml's domains and of their synchronisation: spawning a
+/// domain, its identity and local storage, mutexes and condition variables.
+///
+/// `Domain.spawn`, `Domain.join`, `Domain.DLS`, `Mutex.protect` and the
+/// rest of the modules `Domain`, `Mutex` and `Condition` are OCaml source in
+/// the standard library of OCaml 5.5.1, over the primitives that this theory
+/// gives meaning to:
+///
+/// | Primitive | Meaning |
+/// | --- | --- |
+/// | `caml_domain_spawn` | start a domain running a body, with a termination record |
+/// | `caml_ml_domain_id` | the domain's identity |
+/// | `caml_ml_domain_index` | an index of the domain among those running |
+/// | `caml_ml_domain_cpu_relax` | nothing |
+/// | `caml_domain_count`, `caml_recommended_domain_count` | a positive count |
+/// | `%dls_get`, `caml_domain_dls_set`, `caml_domain_dls_compare_and_set` | the root of the domain's local storage |
+/// | `caml_ml_mutex_new`, `caml_ml_mutex_lock`, `caml_ml_mutex_try_lock`, `caml_ml_mutex_unlock` | mutexes |
+/// | `caml_ml_condition_new`, `caml_ml_condition_wait`, `caml_ml_condition_signal`, `caml_ml_condition_broadcast` | condition variables |
+///
+/// `Domain.spawn f` allocates a termination record
+/// `{state = Running; mut; cond}` and calls `caml_domain_spawn` with a body
+/// running `f`. The machine starts a thread for the new domain that applies
+/// the body to `()` above a [`JoinWrite`] frame, which records the body's
+/// value as `Finished (Ok v)` or its exception as `Finished (Error (e, bt))`
+/// in the record's `state` field, so that every spawned thread ends by
+/// returning `()`. `Domain.join` waits for that field under the mutex with
+/// `Condition.wait`, and is source too.
+///
+/// The machine's blocking is a retry. A thread locking a mutex that another
+/// domain holds takes a step that reads the mutex and leaves everything as
+/// it was, so a waiting thread is never stuck and a deadlock is a run that
+/// does not end. Condition variables have spurious wakeups, which the manual
+/// allows at any time: `Condition.wait c m` unlocks `m` and locks it again,
+/// and `Condition.signal` and `Condition.broadcast` do nothing. These are
+/// exactly the behaviours the manual permits, apart from how long a waiter
+/// sleeps. The runtime writes a domain's outcome holding the termination
+/// record's mutex and then broadcasts its condition; the machine writes it
+/// with one atomic store. A joiner reads the field holding the mutex, and
+/// every way the store falls inside or outside the joiner's critical section
+/// is one that the locked write also allows.
+///
+/// Mutexes are error checking, as in OCaml 5: locking a mutex that the
+/// calling domain holds, or unlocking one it does not hold, raises
+/// `Sys_error` with a message that the platform's `strerror` gives, which
+/// the machine leaves open. A mutex is a runtime block whose one cell holds
+/// `None` when it is unlocked and `Some d` when the domain `d` holds it,
+/// accessed by atomic updates. A domain's local storage is the root held by
+/// its thread, which only that thread reads and writes, so it needs no
+/// memory access. Spawning may fail with `Failure "failed to allocate
+/// domain"` when the runtime's limit on domains is reached, which the
+/// machine allows at any spawn. The counts and the index of a domain are any
+/// that the runtime could give: the machine does not bound the number of
+/// domains. `Atomic` is the core's atomic memory access.
+///
+/// The steps come in the layers of
+/// [`theory@Language.OCaml.Semantics.Step.Core`]: head steps
+/// [`domain_head_step`] change only the control and the frames, access
+/// steps [`domain_access_step`] make exactly one memory access as a domain,
+/// and [`domain_step`] lifts them to threads and gives the steps that start
+/// a thread or use its domain's identity and local storage. The bundle
+/// [`DomainStepNotation`] prints them in the forms of [`MachineNotation`].
+///
+/// Domains claim the configurations their steps start from
+/// ([`domain_claims`], [`domain_step_claimed`]): calls of the primitives
+/// that [`domain_primitives`] names, and returns and raises into the frames
+/// that record a domain's outcome.
+theory Language.OCaml.Semantics.Step.Domains where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Cast
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+open import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Equality
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.References
+
+section Termination records and mutexes
+
+/// The value `Finished r` of the `state` field of a domain's termination
+/// record.
+def domain_finished : value α → value α where
+  domain_finished r = Structured (ConstructorShape (mk_constructor_reference "Finished" (BoxedConstructor 0) 1)) [r]
+
+/// The result `Ok v`.
+def result_ok : value α → value α where
+  result_ok v = Structured (ConstructorShape (mk_constructor_reference "Ok" (BoxedConstructor 0) 1)) [v]
+
+/// The result `Error e`.
+def result_error : value α → value α where
+  result_error e = Structured (ConstructorShape (mk_constructor_reference "Error" (BoxedConstructor 1) 1)) [e]
+
+/// The content `None` of an unlocked mutex's cell.
+def unlocked : value α where
+  unlocked = none_value
+
+/// The content `Some d` of the cell of a mutex that the domain `d` holds.
+def held_by : ℕ → value α where
+  held_by domain = some_value (Integer (of_nat domain))
+
+/// Locking a mutex for the domain `d`: an unlocked mutex becomes held by
+/// `d`, and a held one stays as it is.
+def locking : ℕ → value α → maybe (value α) → prop where
+  locking domain v w = v = unlocked ∧ w = Just (held_by domain) ∨ v ≠ unlocked ∧ w = Nothing
+
+/// Unlocking a mutex for the domain `d`: a mutex that `d` holds becomes
+/// unlocked, and any other stays as it is.
+def unlocking : ℕ → value α → maybe (value α) → prop where
+  unlocking domain v w = v = held_by domain ∧ w = Just unlocked ∨ v ≠ held_by domain ∧ w = Nothing
+
+/// The cells of a new mutex: one, unlocked.
+def mutex_cells : list (discipline × maybe (value α)) where
+  mutex_cells = [(Ordinary, Just unlocked)]
+
+/// The exception `Sys_error message`, with some message, the predefined
+/// exceptions having their slots among `slots`.
+def system_error : exception_slots → value α → prop where
+  system_error slots e = ∃b message. lookup "Sys_error" slots = Just b ∧ e = Structured (ExtensionShape b) [Text message]
+
+context includes MachineNotation where
+
+  section Head steps
+
+  /// `⟨c; K⟩ ⟶[domain_head_step] ⟨c'; K'⟩`: the control `c` with the frames
+  /// `K` may take a step of a domain primitive to `c'` with `K'`, whatever
+  /// the memory, the state and the rest of the thread.
+  ///
+  /// The rules are:
+  /// - a [`JoinWrite`] frame passes on `Ok v` for a value returned to a
+  ///   [`JoinStore`] frame;
+  /// - `caml_ml_domain_cpu_relax` returns `()`, `caml_domain_count` and
+  ///   `caml_recommended_domain_count` return some positive count, and
+  ///   `caml_ml_domain_index` some index;
+  /// - `caml_ml_condition_signal` and `caml_ml_condition_broadcast` return
+  ///   `()`.
+  inductive domain_head_step : configuration_step α where
+    ⟨Return v; JoinWrite record # K⟩ ⟶[domain_head_step] ⟨Return (result_ok v); JoinStore record # K⟩ |
+    ⟨Calling "caml_ml_domain_cpu_relax" [v]; K⟩ ⟶[domain_head_step] ⟨Return unit_value; K⟩ |
+    text = "caml_domain_count" ∨ text = "caml_recommended_domain_count" ⇒
+      ⟨Calling text [v]; K⟩ ⟶[domain_head_step] ⟨Return (Integer (of_nat (Suc n))); K⟩ |
+    ⟨Calling "caml_ml_domain_index" [v]; K⟩ ⟶[domain_head_step] ⟨Return (Integer (of_nat n)); K⟩ |
+    text = "caml_ml_condition_signal" ∨ text = "caml_ml_condition_broadcast" ⇒
+      ⟨Calling text [condition]; K⟩ ⟶[domain_head_step] ⟨Return unit_value; K⟩
+
+  section Access steps
+
+  /// `⟨c; K; m; V⟩ ⟶[domain_access_step M slots domain] ⟨c'; K'; m'; V'⟩`:
+  /// the control `c` with the frames `K` of a thread of the domain `domain`
+  /// may step to `c'` with `K'` by exactly one access of the memory model
+  /// `M`, from the memory `m` and the thread's view `V` to `m'` and `V'`,
+  /// the predefined exceptions having their slots among `slots`.
+  ///
+  /// The rules are:
+  /// - a [`JoinWrite`] frame passes on `Error (e, bt)` for an exception
+  ///   raised, with a new empty backtrace `bt`, to a [`JoinStore`] frame,
+  ///   which stores `Finished` of the result atomically in the termination
+  ///   record and returns `()`;
+  /// - `caml_ml_mutex_new` allocates an unlocked mutex; `caml_ml_mutex_lock`
+  ///   takes it if it is unlocked, raises `Sys_error` if the domain holds it
+  ///   and otherwise tries again; `caml_ml_mutex_try_lock` answers whether
+  ///   it took it; `caml_ml_mutex_unlock` releases a mutex the domain holds
+  ///   and raises `Sys_error` for any other;
+  /// - `caml_ml_condition_new` allocates a condition, and
+  ///   `caml_ml_condition_wait` unlocks the mutex as `caml_ml_mutex_unlock`
+  ///   does and then locks it again.
+  inductive domain_access_step (M : machine_memory σ ν α) (slots : exception_slots) (domain : ℕ) :
+      access_relation α σ ν where
+    memory_step M m V (Allocate ArrayBlock []) m' V' (Allocated backtrace) ⇒
+      ⟨Raise e; JoinWrite record # K; m; V⟩ ⟶[domain_access_step]
+        ⟨Return (result_error (Structured TupleShape [e; Reference backtrace])); JoinStore record # K; m'; V'⟩ |
+    memory_step M m V (Store Atomic (mk_location record 0) (domain_finished r)) m' V' Done ⇒
+      ⟨Return r; JoinStore record # K; m; V⟩ ⟶[domain_access_step] ⟨Return unit_value; K; m'; V'⟩ |
+    memory_step M m V (Allocate (RuntimeBlock "mutex") mutex_cells) m' V' (Allocated b) ⇒
+      ⟨Calling "caml_ml_mutex_new" [v]; K; m; V⟩ ⟶[domain_access_step] ⟨Return (Reference b); K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) (locking domain)) m' V' (Updated unlocked w) ⇒
+      ⟨Calling "caml_ml_mutex_lock" [Reference b]; K; m; V⟩ ⟶[domain_access_step]
+        ⟨Return unit_value; K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) (locking domain)) m' V' (Updated (held_by domain) w) ⇒
+      system_error slots e ⇒
+      ⟨Calling "caml_ml_mutex_lock" [Reference b]; K; m; V⟩ ⟶[domain_access_step] ⟨Raise e; K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) (locking domain)) m' V' (Updated u w) ⇒
+      u ≠ unlocked ⇒
+      u ≠ held_by domain ⇒
+      ⟨Calling "caml_ml_mutex_lock" [Reference b]; K; m; V⟩ ⟶[domain_access_step]
+        ⟨Calling "caml_ml_mutex_lock" [Reference b]; K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) (locking domain)) m' V' (Updated unlocked w) ⇒
+      ⟨Calling "caml_ml_mutex_try_lock" [Reference b]; K; m; V⟩ ⟶[domain_access_step]
+        ⟨Return (boolean_value True); K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) (locking domain)) m' V' (Updated u w) ⇒
+      u ≠ unlocked ⇒
+      ⟨Calling "caml_ml_mutex_try_lock" [Reference b]; K; m; V⟩ ⟶[domain_access_step]
+        ⟨Return (boolean_value False); K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) (unlocking domain)) m' V' (Updated (held_by domain) w) ⇒
+      ⟨Calling "caml_ml_mutex_unlock" [Reference b]; K; m; V⟩ ⟶[domain_access_step]
+        ⟨Return unit_value; K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) (unlocking domain)) m' V' (Updated u w) ⇒
+      u ≠ held_by domain ⇒
+      system_error slots e ⇒
+      ⟨Calling "caml_ml_mutex_unlock" [Reference b]; K; m; V⟩ ⟶[domain_access_step] ⟨Raise e; K; m'; V'⟩ |
+    memory_step M m V (Allocate (RuntimeBlock "condition") []) m' V' (Allocated b) ⇒
+      ⟨Calling "caml_ml_condition_new" [v]; K; m; V⟩ ⟶[domain_access_step] ⟨Return (Reference b); K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) (unlocking domain)) m' V' (Updated (held_by domain) w) ⇒
+      ⟨Calling "caml_ml_condition_wait" [condition; Reference b]; K; m; V⟩ ⟶[domain_access_step]
+        ⟨Calling "caml_ml_mutex_lock" [Reference b]; K; m'; V'⟩ |
+    memory_step M m V (Update (mk_location b 0) (unlocking domain)) m' V' (Updated u w) ⇒
+      u ≠ held_by domain ⇒
+      system_error slots e ⇒
+      ⟨Calling "caml_ml_condition_wait" [condition; Reference b]; K; m; V⟩ ⟶[domain_access_step]
+        ⟨Raise e; K; m'; V'⟩
+
+  section Domain steps
+
+  /// `(t, s) ⟶[domain_step p M] (t', s') ⊳ forks`: under the policy `p` and
+  /// the memory model `M`, the thread `t` in the state `s` may take a step
+  /// of a domain primitive to the thread `t'` in the state `s'`, starting
+  /// the threads `forks`.
+  ///
+  /// A head step changes only the control and the frames of the thread, and
+  /// an access step, made as the thread's domain, also its view and the
+  /// memory of the state. The other rules are:
+  /// - `caml_domain_spawn` starts a thread for a new domain, with the next
+  ///   identity, the second of the views the memory model gives, and no local
+  ///   storage, that applies the body to `()` above a [`JoinWrite`] frame,
+  ///   and returns the identity, the spawning thread taking the first view;
+  ///   or it raises `Failure "failed to allocate domain"`;
+  /// - `caml_ml_domain_id` returns the identity of the thread's domain;
+  /// - `%dls_get` returns the root of the domain's local storage,
+  ///   `caml_domain_dls_set` sets it, and `caml_domain_dls_compare_and_set`
+  ///   sets it when it is physically equal to the value expected, answering
+  ///   whether it did.
+  inductive domain_step (p : policy α) (M : machine_memory σ ν α) : thread_relation α σ ν where
+    ⟨c; K⟩ ⟶[domain_head_step] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[domain_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K; state_memory s; V⟩ ⟶[domain_access_step M (predefined_slots s) domain] ⟨c'; K'; m'; V'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[domain_step]
+        (mk_thread c' K' V' domain storage, with_state_memory m' s) ⊳ [] |
+    spawn_views M V = (parent, child) ⇒
+      (mk_thread (Calling "caml_domain_spawn" [body; Reference record]) K V domain storage, s) ⟶[domain_step]
+        (mk_thread (Return (Integer (of_nat (next_domain s)))) K parent domain storage,
+          with_next_domain (Suc (next_domain s)) s) ⊳
+        [mk_thread (Applying body [unit_value]) [JoinWrite record] child (next_domain s) unit_value] |
+    predefined_exception s "Failure" [Text (of_string "failed to allocate domain")] = Just e ⇒
+      (mk_thread (Calling "caml_domain_spawn" [body; record]) K V domain storage, s) ⟶[domain_step]
+        (mk_thread (Raise e) K V domain storage, s) ⊳ [] |
+    (mk_thread (Calling "caml_ml_domain_id" [v]) K V domain storage, s) ⟶[domain_step]
+      (mk_thread (Return (Integer (of_nat domain))) K V domain storage, s) ⊳ [] |
+    (mk_thread (Calling "%dls_get" [v]) K V domain storage, s) ⟶[domain_step]
+      (mk_thread (Return storage) K V domain storage, s) ⊳ [] |
+    (mk_thread (Calling "caml_domain_dls_set" [root]) K V domain storage, s) ⟶[domain_step]
+      (mk_thread (Return unit_value) K V domain root, s) ⊳ [] |
+    physically_equal header_shape M (state_memory s) storage expected True ⇒
+      (mk_thread (Calling "caml_domain_dls_compare_and_set" [expected; root]) K V domain storage, s) ⟶[domain_step]
+        (mk_thread (Return (boolean_value True)) K V domain root, s) ⊳ [] |
+    physically_equal header_shape M (state_memory s) storage expected False ⇒
+      (mk_thread (Calling "caml_domain_dls_compare_and_set" [expected; root]) K V domain storage, s) ⟶[domain_step]
+        (mk_thread (Return (boolean_value False)) K V domain storage, s) ⊳ []
+
+  section Properties
+
+  /// A step of a domain primitive starts at most one thread, the spawned
+  /// domain's, which runs a body above a [`JoinWrite`] frame.
+  lemma domain_step_forks:
+    assumes (t, s) ⟶[domain_step p M] (t', s') ⊳ forks
+      shows forks = [] ∨
+              ∃body record V domain. forks = [mk_thread (Applying body [unit_value]) [JoinWrite record] V domain unit_value]
+  using assms
+  by (auto simp: domain_step.cases)
+
+  /// A nonempty fork list identifies the unique spawning rule, including
+  /// the split views, the fresh domain identity and the termination record.
+  lemma domain_spawn_elim:
+    assumes step: (t, s) ⟶[domain_step p M] (t', s') ⊳ forks
+        and started: forks ≠ []
+    obtains body record K V domain storage parent child where
+      t = mk_thread (Calling "caml_domain_spawn" [body; Reference record]) K V domain storage
+        and spawn_views M V = (parent, child)
+        and t' = mk_thread (Return (Integer (of_nat (next_domain s)))) K parent domain storage
+        and s' = with_next_domain (Suc (next_domain s)) s
+        and forks = [mk_thread (Applying body [unit_value]) [JoinWrite record] child (next_domain s) unit_value]
+  using assms that
+  by (auto simp: domain_step.cases)
+
+  /// A head step of a domain primitive starts from no finished control.
+  lemma domain_head_step_unfinished:
+    assumes ⟨c; K⟩ ⟶[domain_head_step] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: domain_head_step.cases finished.simps)
+
+  /// An access step of a domain primitive starts from no finished control.
+  lemma domain_access_step_unfinished:
+    assumes ⟨c; K; m; V⟩ ⟶[domain_access_step M slots domain] ⟨c'; K'; m'; V'⟩
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: domain_access_step.cases finished.simps)
+
+  /// A finished thread takes no step of a domain primitive.
+  lemma domain_step_unfinished:
+    assumes (t, s) ⟶[domain_step p M] (t', s') ⊳ forks
+      shows finished (thread_control t) (thread_frames t) = Nothing
+  using assms
+  by (auto simp: domain_step.cases finished.simps dest: domain_head_step_unfinished domain_access_step_unfinished)
+
+  section Claims
+
+  /// The names of the domain primitives: those that [`domain_head_step`],
+  /// [`domain_access_step`] and [`domain_step`] call.
+  def domain_primitives : list string where
+    domain_primitives =
+      ["caml_ml_domain_cpu_relax"; "caml_domain_count"; "caml_recommended_domain_count"; "caml_ml_domain_index";
+        "caml_ml_condition_signal"; "caml_ml_condition_broadcast"; "caml_ml_mutex_new"; "caml_ml_mutex_lock";
+        "caml_ml_mutex_try_lock"; "caml_ml_mutex_unlock"; "caml_ml_condition_new"; "caml_ml_condition_wait";
+        "caml_domain_spawn"; "caml_ml_domain_id"; "%dls_get"; "caml_domain_dls_set";
+        "caml_domain_dls_compare_and_set"]
+
+  /// `domain_claims x`: the configuration `x` calls a domain primitive,
+  /// returns or raises into a [`JoinWrite`] frame, or returns into a
+  /// [`JoinStore`] frame. These are the configurations that domains claim:
+  /// their steps start from no other ([`domain_step_claimed`]).
+  def domain_claims : configuration α → prop where
+    domain_claims x =
+      (∃text vs. configuration_control x = Calling text vs ∧ text ∈ domain_primitives) ∨
+        ∃v record K. x = ⟨Return v; JoinWrite record # K⟩ ∨ x = ⟨Raise v; JoinWrite record # K⟩ ∨
+          x = ⟨Return v; JoinStore record # K⟩
+
+  /// Every head step of domains starts from a configuration that they
+  /// claim.
+  lemma domain_head_claimed:
+    assumes domain_head_step x y
+      shows domain_claims x
+  using assms
+  by (induct rule: domain_head_step.induct; safe; simp add: domain_claims.def; compute add: domain_primitives.def)
+
+  /// Every access step of domains starts from a configuration that they
+  /// claim.
+  lemma domain_access_claimed:
+    assumes domain_access_step M slots d x m V y m' V'
+      shows domain_claims x
+  using assms
+  by (induct rule: domain_access_step.induct; safe; simp add: domain_claims.def; compute add: domain_primitives.def)
+
+  /// The primitives that only [`domain_step`] calls are domain primitives.
+  lemma thread_domain_primitives:
+    shows "caml_domain_spawn" ∈ domain_primitives ∧ "caml_ml_domain_id" ∈ domain_primitives ∧
+      "%dls_get" ∈ domain_primitives ∧ "caml_domain_dls_set" ∈ domain_primitives ∧
+      "caml_domain_dls_compare_and_set" ∈ domain_primitives
+  by (compute add: domain_primitives.def)
+
+  /// Every step of domains starts from a configuration that they claim.
+  lemma domain_step_claimed:
+    assumes (t, s) ⟶[domain_step p M] (t', s') ⊳ forks
+      shows domain_claims ⟨thread_control t; thread_frames t⟩
+  using assms
+  by (induct rule: domain_step.induct)
+    (auto dest: domain_head_claimed domain_access_claimed simp: domain_claims.def thread_domain_primitives)
+end
+
+/// The notation that prints the steps of this theory in the forms of
+/// [`MachineNotation`], with which it is read.
+bundle DomainStepNotation where
+  notation (output) domain_head_transition :
+      x:7 "⟶[" "domain_head_step" "]" y:7 at 6 = domain_head_step x y
+  notation (output) domain_access_transition :
+      "⟨" c:0 ";" K:0 ";" m:0 ";" V:0 "⟩" "⟶[" "domain_access_step" M:1001 slots:1001 domain:1001 "]"
+        "⟨" c':0 ";" K':0 ";" m':0 ";" V':0 "⟩" at 6 =
+    domain_access_step M slots domain (mk_configuration c K) m V (mk_configuration c' K') m' V'
+  notation (output) domain_transition :
+      "(" t:0 "," s:0 ")" "⟶[" "domain_step" p:1001 M:1001 "]" "(" t':0 "," s':0 ")" "⊳" forks:7 at 6 =
+    domain_step p M t s t' s' forks
+end

@@ -1,0 +1,914 @@
+/// Compaction of the clause arena: the live clauses are copied, in order,
+/// into a fresh arena, and each old clause records where its copy went.
+///
+/// [`relocate`] appends the [words][`clause_words`] of a clause with its
+/// capacity cut to its size ([`relocate_words`]), so the copy keeps the
+/// clause's identifier, literals, glue and flags ([`relocate_copies`]) and
+/// the laws of appended clauses apply to it. Compacting a well-formed arena
+/// gives a well-formed arena whose references are the forwarded references
+/// of the [live][`live`] clauses, in their original order
+/// ([`well_formed_compact`]); the clause at each forwarded reference is a
+/// [copy][`copied`] of the live clause it came from ([`forwarded_live`]),
+/// and a garbage clause is forwarded to `0` ([`forwarded_garbage`]). Every
+/// copy has its search position reset to `2` ([`position_compact`]), so
+/// compacting keeps the clauses fitting ([`clauses_fit_compact`]). The old
+/// arena returned by compaction still holds its clauses
+/// ([`same_clauses_compact`]): only the position words, which carry the
+/// forwarding references, change. Everything holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Arena.Compaction where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Enumeration
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Arena.Allocation
+open import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+open import Logic.Propositional.SAT.CDCL.Arena.Headers
+open import Logic.Propositional.SAT.CDCL.Arena.Layout
+open import Order.Linear
+
+/// Copies of clauses.
+section Copies
+
+/// The clause at `t` of the arena `y` is a copy of the clause at `s` of
+/// `x`: it has the same identifier, literals, glue and flags, so the same
+/// redundancy, garbage flag and use count.
+def copied : arena → ℕ → arena → ℕ → prop where
+  copied x s y t =
+    (identifier y t = identifier x s ∧ literals y t = literals x s ∧ glue y t = glue x s ∧
+     flags y t = flags x s)
+
+/// Every clause is a copy of itself.
+lemma copied_self:
+  shows copied x s x s
+by (simp add: copied.def)
+
+/// A copy of a copy is a copy.
+lemma copied_transitive:
+  assumes first: copied x s y t
+      and second: copied y t z u
+    shows copied x s z u
+using first second
+by (simp add: copied.def)
+
+/// Copying a clause.
+section Relocation
+
+/// Copying words from the old arena appends literal slots of one of its
+/// clauses, in order.
+lemma copy_words_literals:
+  fixes k r j : ℕ
+    and old c : arena
+  shows copy_words k old (r + header_words + j) c =
+    push_words c (map (literal old r) [j ..< j + k])
+proof (induct k arbitrary: j c)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc fewer start into)
+  have shift: Suc (r + header_words + start) = r + header_words + Suc start
+    by omega
+  have interval: [start ..< start + Suc fewer] = start # [Suc start ..< Suc start + fewer]
+  proof -
+    have start < start + Suc fewer
+      by omega
+    then have [start ..< start + Suc fewer] = start # [Suc start ..< start + Suc fewer]
+      by (rule interval_list_cons)
+    moreover have start + Suc fewer = Suc start + fewer
+      by omega
+    ultimately show ?thesis
+      by simp
+  qed
+  have unfolded: copy_words (Suc fewer) old (r + header_words + start) into =
+      copy_words fewer old (r + header_words + Suc start)
+        (Array.push into (word old (r + header_words + start)))
+    by (simp only: copy_words.simps let_apply shift)
+  have listed: push_words into (map (literal old r) [start ..< start + Suc fewer]) =
+      push_words (Array.push into (word old (r + header_words + start)))
+        (map (literal old r) [Suc start ..< Suc start + fewer])
+    by (simp only: interval map.simps push_words.simps literal.def)
+  show ?case
+    by (simp only: unfolded listed
+          Suc.IH[of (Suc start) (Array.push into (word old (r + header_words + start)))])
+qed
+
+/// Relocating a clause appends its words with its identifier, glue, flags
+/// and literals, its capacity cut to its size and its search position reset
+/// to `2`.
+lemma relocate_words:
+  fixes old a : arena
+    and r : ℕ
+  shows relocate old r a =
+    push_words a (clause_words (identifier old r) (glue old r) (flags old r) 2 (literals old r))
+proof -
+  have copied_slots: copy_words (size old r) old (r + header_words) b =
+      push_words b (literals old r) for b
+    using copy_words_literals[of (size old r) r 0 old b] literals_tabulate[of old r]
+    by (simp add: tabulate.def)
+  show ?thesis
+    using copied_slots push_words_append
+    by (simp add: relocate.def push_header.def clause_words.def)
+qed
+
+/// The relocated clause is a copy of the old one, stored at the old end of
+/// the arena.
+lemma relocate_copies:
+  fixes old a : arena
+    and r : ℕ
+  shows copied old r (relocate old r a) (limit a)
+proof -
+  have appended: relocate old r a =
+      push_words a (clause_words (identifier old r) (glue old r) (flags old r) 2 (literals old r)) ∧
+      limit a = limit a
+    using relocate_words
+    by simp
+  show ?thesis
+    using header_appended[OF appended] literals_appended[OF appended]
+    by (simp add: copied.def)
+qed
+
+/// Relocating a clause into a well-formed arena keeps it well formed and adds
+/// the copy after its clauses, each of which is kept.
+lemma relocate_keeps:
+  assumes formed: well_formed a
+    shows well_formed (relocate old r a) ∧
+      references (relocate old r a) = references a ++ [limit a] ∧
+      (∀s. s ∈ references a ⇒ copied a s (relocate old r a) s)
+proof -
+  have appended: relocate old r a =
+      push_words a (clause_words (identifier old r) (glue old r) (flags old r) 2 (literals old r)) ∧
+      limit a = limit a
+    using relocate_words
+    by simp
+  have kept: copied a s (relocate old r a) s if member: s ∈ references a for s
+    using header_appended_old[OF formed appended member]
+      literals_appended_old[OF formed appended member]
+    by (simp add: copied.def)
+  show ?thesis
+    using well_formed_appended[OF formed appended] kept
+    by simp
+qed
+
+/// Compacting the clauses one after another.
+section Compaction
+
+/// Recording a search position changes no word but the position word.
+lemma word_set_position:
+  assumes apart: j ≠ r + 5
+    shows word (set_position a r t) j = word a j
+proof -
+  have r + 5 ≠ j
+    using apart
+    by auto
+  then show ?thesis
+    by (simp add: set_position.def word_set_other)
+qed
+
+/// Recording the search position of a clause keeps every later clause.
+lemma set_position_later:
+  assumes later: r + header_words ≤ s
+    shows copied a s (set_position a r t) s ∧ size (set_position a r t) s = size a s ∧
+      capacity (set_position a r t) s = capacity a s ∧
+      garbage (set_position a r t) s = garbage a s
+proof -
+  have kept: word (set_position a r t) (s + j) = word a (s + j) for j
+  proof -
+    have s + j ≠ r + 5
+      using later
+      by (simp add: header_words.def; omega)
+    then show ?thesis
+      by (rule word_set_position)
+  qed
+  have sized: size (set_position a r t) s = size a s
+    using kept[of 1]
+    by (simp add: size.def)
+  have slots: literal (set_position a r t) s k = literal a s k for k
+    using kept[of (header_words + k)]
+    by (simp add: literal.def add_assoc)
+  have listed: literals (set_position a r t) s = literals a s
+    using sized slots
+    by (auto intro: literals_agree)
+  show ?thesis
+    using kept[of 0] kept[of 2] kept[of 3] kept[of 4] sized listed
+    by (simp add: copied.def identifier.def capacity.def glue.def flags.def garbage.def)
+qed
+
+/// Recording the search position of a clause tiling the arena from `r`
+/// keeps the clauses after it, their garbage flags and the end of the
+/// arena.
+lemma set_position_tiles:
+  assumes tiled: tiles a (next a r) rest (limit a)
+    shows tiles (set_position a r t) (next a r) rest (limit (set_position a r t)) ∧
+      (∀s. s ∈ rest ⇒ copied a s (set_position a r t) s ∧
+         garbage (set_position a r t) s = garbage a s)
+proof -
+  have later: r + header_words ≤ s if member: s ∈ rest for s
+    using tiles_member[OF tiled member] next_above[of a r]
+    by auto
+  have kept: ∀s. s ∈ rest ⇒ capacity (set_position a r t) s = capacity a s ∧
+      size (set_position a r t) s ≤ capacity (set_position a r t) s
+    using set_position_later later tiles_member[OF tiled]
+    by auto
+  have moved: tiles (set_position a r t) (next a r) rest (limit a)
+    by (rule tiles_transfer[OF tiled kept])
+  show ?thesis
+    using moved set_position_later later
+    by (auto simp: set_position.def)
+qed
+
+/// The position word of a clause tiling the arena from `r` lies inside the
+/// arena and is the position word of no later clause.
+lemma position_word_apart:
+  assumes tiled: tiles a (next a r) rest (limit a)
+    shows r + 5 < limit a ∧ (∀s. s ∈ rest ⇒ r + 5 ≠ s + 5)
+proof -
+  have above: r + header_words ≤ next a r
+    by (rule next_above)
+  have covered: next a r + length rest ≤ limit a
+    by (rule tiles_bound[OF tiled])
+  have inside: r + 5 < limit a
+    using above covered
+    by (simp add: header_words.def; omega)
+  have apart: r + 5 ≠ s + 5 if member: s ∈ rest for s
+    using tiles_member[OF tiled member] above
+    by (simp add: header_words.def; omega)
+  show ?thesis
+    using inside apart
+    by auto
+qed
+
+/// Compacting the clauses at the references `rs` of the arena `old` into the
+/// arena `b` gave the old arena `marked` and the arena `packed`: `marked`
+/// differs from `old` only in the position words of `rs`; `packed` is well
+/// formed and holds copies of the clauses of `b` followed by a copy of each
+/// live clause of `rs`, in order, at the reference recorded in its position
+/// word; and each garbage clause records `0`.
+def compacts : arena → list ℕ → arena → arena → arena → prop where
+  compacts old rs b marked packed =
+    (limit marked = limit old ∧
+     (∀j. (∀s. s ∈ rs ⇒ j ≠ s + 5) ⇒ word marked j = word old j) ∧
+     well_formed packed ∧
+     references packed =
+       references b ++ map (position marked) (filter (λs. notb (garbage old s)) rs) ∧
+     (∀s. s ∈ rs ⇒ lift (garbage old s) ⇒ position marked s = 0) ∧
+     (∀s. s ∈ rs ⇒ ¬lift (garbage old s) ⇒ copied old s packed (position marked s)) ∧
+     (∀t. t ∈ references b ⇒ copied b t packed t))
+
+/// Compacting no clauses changes nothing.
+lemma compacts_nil:
+  assumes formed: well_formed b
+    shows compacts old [] b old b
+using formed copied_self
+by (simp add: compacts.def)
+
+/// Recording the search position `x` of a clause tiling the arena from `r`
+/// and then compacting the later clauses `rest` keeps that position in the
+/// old arena that compaction returns.
+lemma compacts_recorded:
+  assumes tiled: tiles old (next old r) rest (limit old)
+      and tail: compacts (set_position old r x) rest c marked packed
+    shows position marked r = x
+proof -
+  have placed: r + 5 < limit old ∧ (∀s. s ∈ rest ⇒ r + 5 ≠ s + 5)
+    by (rule position_word_apart[OF tiled])
+  have word marked (r + 5) = word (set_position old r x) (r + 5)
+    using tail placed
+    by (auto simp: compacts.def)
+  then show ?thesis
+    using placed
+    by (simp add: position.def set_position.def word_set)
+qed
+
+/// Recording the search position of the clause at `r` and then compacting
+/// the clauses `rest` keeps every word of the old arena that is the
+/// position word of none of the clauses `r # rest`.
+lemma compacts_words:
+  assumes tail: compacts (set_position old r x) rest c marked packed
+      and apart: ∀s. s ∈ r # rest ⇒ j ≠ s + 5
+    shows word marked j = word old j
+proof -
+  have own: j ≠ r + 5
+    using apart
+    by auto
+  have word marked j = word (set_position old r x) j
+    using tail apart
+    by (auto simp: compacts.def)
+  then show ?thesis
+    using word_set_position[OF own]
+    by simp
+qed
+
+/// Recording the search position of a clause tiling the arena from `r` and
+/// then compacting the later clauses `rest` into `c` lists the references
+/// of `c` followed by the recorded positions of the live clauses of `rest`.
+lemma compacts_listed:
+  assumes tiled: tiles old (next old r) rest (limit old)
+      and tail: compacts (set_position old r x) rest c marked packed
+    shows references packed =
+      references c ++ map (position marked) (filter (λs. notb (garbage old s)) rest)
+proof -
+  have agree: ∀s. s ∈ rest ⇒
+      (notb (garbage (set_position old r x) s)) = (notb (garbage old s))
+    using set_position_tiles[OF tiled]
+    by auto
+  show ?thesis
+    using tail filter_congruence[OF agree]
+    by (simp add: compacts.def)
+qed
+
+/// Recording the search position of a clause tiling the arena from `r` and
+/// then compacting the later clauses `rest` records `0` for each garbage
+/// clause of `rest`.
+lemma compacts_later_garbage:
+  assumes tiled: tiles old (next old r) rest (limit old)
+      and tail: compacts (set_position old r x) rest c marked packed
+      and member: s ∈ rest
+      and dead: lift (garbage old s)
+    shows position marked s = 0
+proof -
+  have flag: garbage (set_position old r x) s = garbage old s
+    using set_position_tiles[OF tiled] member
+    by simp
+  show ?thesis
+    using tail member dead flag
+    by (auto simp: compacts.def)
+qed
+
+/// Recording the search position of a clause tiling the arena from `r` and
+/// then compacting the later clauses `rest` copies each live clause of
+/// `rest` to its recorded position.
+lemma compacts_later_live:
+  assumes tiled: tiles old (next old r) rest (limit old)
+      and tail: compacts (set_position old r x) rest c marked packed
+      and member: s ∈ rest
+      and alive: ¬lift (garbage old s)
+    shows copied old s packed (position marked s)
+proof -
+  have moved: copied old s (set_position old r x) s ∧
+      garbage (set_position old r x) s = garbage old s
+    using set_position_tiles[OF tiled] member
+    by simp
+  have moved_copy: copied old s (set_position old r x) s
+    using moved
+    by simp
+  have copied (set_position old r x) s packed (position marked s)
+    using tail moved member alive
+    by (auto simp: compacts.def)
+  then show ?thesis
+    by (rule copied_transitive[OF moved_copy])
+qed
+
+/// Compacting a garbage clause records `0` in its position word and copies
+/// nothing.
+lemma compacts_garbage:
+  assumes tiled: tiles old (next old r) rest (limit old)
+      and waste: lift (garbage old r)
+      and tail: compacts (set_position old r 0) rest b marked packed
+    shows compacts old (r # rest) b marked packed
+proof -
+  have flagged: garbage old r = True
+    using waste
+    by (simp add: true_iff)
+  have ends: limit marked = limit old
+      and formed: well_formed packed
+      and kept: ∀t. t ∈ references b ⇒ copied b t packed t
+    using tail
+    by (auto simp: compacts.def set_position.def)
+  have words: ∀j. (∀s. s ∈ r # rest ⇒ j ≠ s + 5) ⇒ word marked j = word old j
+    using compacts_words[OF tail]
+    by blast
+  have listed: references packed =
+      references b ++ map (position marked) (filter (λs. notb (garbage old s)) (r # rest))
+    using compacts_listed[OF tiled tail] flagged
+    by simp
+  have zeros: ∀s. s ∈ r # rest ⇒ lift (garbage old s) ⇒ position marked s = 0
+    using compacts_recorded[OF tiled tail] compacts_later_garbage[OF tiled tail]
+    by auto
+  have live: ∀s. s ∈ r # rest ⇒ ¬lift (garbage old s) ⇒ copied old s packed (position marked s)
+    using compacts_later_live[OF tiled tail] flagged
+    by auto
+  show ?thesis
+    by (simp only: compacts.def; iprover only: ends words formed listed zeros live kept)
+qed
+
+/// Compacting a live clause copies it to the end of the arena being built
+/// and records the copy's reference in its position word.
+lemma compacts_live:
+  assumes tiled: tiles old (next old r) rest (limit old)
+      and alive: ¬lift (garbage old r)
+      and formed: well_formed b
+      and tail: compacts (set_position old r (limit b)) rest (relocate old r b) marked packed
+    shows compacts old (r # rest) b marked packed
+proof -
+  let ?c = relocate old r b
+  have moved: well_formed ?c ∧ references ?c = references b ++ [limit b] ∧
+      (∀s. s ∈ references b ⇒ copied b s ?c s)
+    by (rule relocate_keeps[OF formed])
+  have flagged: garbage old r = False
+    using alive
+    by (simp add: false_iff)
+  have recorded: position marked r = limit b
+    by (rule compacts_recorded[OF tiled tail])
+  have ends: limit marked = limit old
+      and packed_formed: well_formed packed
+      and inner: ∀t. t ∈ references ?c ⇒ copied ?c t packed t
+    using tail
+    by (auto simp: compacts.def set_position.def)
+  have words: ∀j. (∀s. s ∈ r # rest ⇒ j ≠ s + 5) ⇒ word marked j = word old j
+    using compacts_words[OF tail]
+    by blast
+  have listed: references packed =
+      references b ++ map (position marked) (filter (λs. notb (garbage old s)) (r # rest))
+    using compacts_listed[OF tiled tail] moved flagged recorded
+    by simp
+  have zeros: ∀s. s ∈ r # rest ⇒ lift (garbage old s) ⇒ position marked s = 0
+    using compacts_later_garbage[OF tiled tail] flagged
+    by auto
+  have head_copy: copied old r packed (limit b)
+  proof -
+    have copied ?c (limit b) packed (limit b)
+      using inner moved
+      by simp
+    then show ?thesis
+      by (rule copied_transitive[OF relocate_copies])
+  qed
+  have live: ∀s. s ∈ r # rest ⇒ ¬lift (garbage old s) ⇒ copied old s packed (position marked s)
+    using head_copy recorded compacts_later_live[OF tiled tail]
+    by auto
+  have kept: copied b t packed t if member: t ∈ references b for t
+  proof -
+    have first_copy: copied b t ?c t
+      using moved member
+      by simp
+    have copied ?c t packed t
+      using inner moved member
+      by simp
+    then show ?thesis
+      by (rule copied_transitive[OF first_copy])
+  qed
+  show ?thesis
+    by (simp only: compacts.def; iprover only: ends words packed_formed listed zeros live kept)
+qed
+
+/// Compacting the clauses that tile an arena from `r`, with fuel for each of
+/// them, compacts them.
+lemma compact_from_compacts:
+  assumes tiled: tiles old r rest (limit old)
+      and fuel: length rest ≤ remaining
+      and formed: well_formed b
+      and run: compact_from remaining old r b = (marked, packed)
+    shows compacts old rest b marked packed
+using tiled fuel formed run
+proof (induct rest arbitrary: old r b remaining marked packed)
+  case (Nil arena start into fuel_left result built)
+  have ended: start = limit arena
+    using Nil.prems
+    by simp
+  have formed: well_formed into
+    by (iprover only: Nil.prems)
+  have stopped: compact_from fuel_left arena start into = (arena, into)
+    using ended
+    by (cases fuel_left; auto)
+  have same: result = arena ∧ built = into
+    using stopped Nil.prems
+    by simp
+  show ?case
+    using same compacts_nil[OF formed]
+    by simp
+next
+  case (Cons head others arena start into fuel_left result built)
+  have tiled: head = start ∧ size arena start ≤ capacity arena start ∧
+      tiles arena (next arena start) others (limit arena)
+    using Cons.prems
+    by simp
+  have tail_tiled: tiles arena (next arena start) others (limit arena)
+    using tiled
+    by simp
+  have head_member: head = start
+    using tiled
+    by simp
+  have formed: well_formed into
+    by (iprover only: Cons.prems)
+  have run: compact_from fuel_left arena start into = (result, built)
+    by (iprover only: Cons.prems)
+  obtain fewer where spare: fuel_left = Suc fewer
+    using Cons.prems
+    by (cases fuel_left; auto)
+  have fuel: length others ≤ fewer
+    using Cons.prems spare
+    by simp
+  have placed: start + 5 < limit arena ∧ (∀s. s ∈ others ⇒ start + 5 ≠ s + 5)
+    by (rule position_word_apart[OF tail_tiled])
+  have open_end: ¬(limit arena ≤ start)
+    using placed
+    by omega
+  have marks: tiles (set_position arena start t) (next arena start) others
+      (limit (set_position arena start t)) for t
+    using set_position_tiles[OF tail_tiled]
+    by simp
+  have whole: compacts arena (start # others) into result built
+  proof (cases (garbage arena start))
+    case True
+    have step: compact_from fuel_left arena start into =
+        compact_from fewer (set_position arena start 0) (next arena start) into
+      using spare open_end True
+      by simp
+    have tail_run: compact_from fewer (set_position arena start 0) (next arena start) into =
+        (result, built)
+      using step run
+      by simp
+    have tail: compacts (set_position arena start 0) others into result built
+      by (rule Cons.IH[OF marks[of 0] fuel formed tail_run])
+    have waste: lift (garbage arena start)
+      using True
+      by simp
+    show ?thesis
+      by (rule compacts_garbage[OF tail_tiled waste tail])
+  next
+    case False
+    have step: compact_from fuel_left arena start into =
+        compact_from fewer (set_position arena start (limit into)) (next arena start)
+          (relocate arena start into)
+      using spare open_end False
+      by simp
+    have tail_run: compact_from fewer (set_position arena start (limit into)) (next arena start)
+        (relocate arena start into) = (result, built)
+      using step run
+      by simp
+    have moved_formed: well_formed (relocate arena start into)
+      using relocate_keeps[OF formed]
+      by simp
+    have tail: compacts (set_position arena start (limit into)) others
+        (relocate arena start into) result built
+      by (rule Cons.IH[OF marks[of (limit into)] fuel moved_formed tail_run])
+    have alive: ¬lift (garbage arena start)
+      using False
+      by simp
+    show ?thesis
+      by (rule compacts_live[OF tail_tiled alive formed tail])
+  qed
+  show ?case
+    using whole head_member
+    by simp
+qed
+
+/// The live clauses of an arena, in order.
+def live : arena → list ℕ where
+  live a = filter (λr. notb (garbage a r)) (references a)
+
+/// Compacting a well-formed arena changes only the position words of the
+/// old arena, and builds a well-formed arena holding a copy of each live
+/// clause at its forwarded reference, in order; garbage clauses are
+/// forwarded to `0`.
+lemma compact_facts:
+  assumes formed: well_formed a
+      and run: compact a = (old, b)
+    shows limit old = limit a ∧
+      (∀j. (∀s. s ∈ references a ⇒ j ≠ s + 5) ⇒ word old j = word a j) ∧
+      well_formed b ∧ references b = map (forwarded old) (live a) ∧
+      (∀r. r ∈ references a ⇒ lift (garbage a r) ⇒ forwarded old r = 0) ∧
+      (∀r. r ∈ references a ⇒ ¬lift (garbage a r) ⇒ copied a r b (forwarded old r))
+proof -
+  have tiled: tiles a first (references a) (limit a)
+    using formed
+    by (simp add: well_formed.def)
+  have fuel: length (references a) ≤ limit a
+    using tiles_bound[OF tiled]
+    by omega
+  have started: compact_from (limit a) a first empty = (old, b)
+    using run
+    by (simp add: compact.def)
+  have facts: limit old = limit a ∧
+      (∀j. (∀s. s ∈ references a ⇒ j ≠ s + 5) ⇒ word old j = word a j) ∧
+      well_formed b ∧
+      references b = references empty ++
+        map (position old) (filter (λs. notb (garbage a s)) (references a)) ∧
+      (∀s. s ∈ references a ⇒ lift (garbage a s) ⇒ position old s = 0) ∧
+      (∀s. s ∈ references a ⇒ ¬lift (garbage a s) ⇒ copied a s b (position old s)) ∧
+      (∀t. t ∈ references empty ⇒ copied empty t b t)
+    using compact_from_compacts[OF tiled fuel well_formed_empty started]
+    by (simp only: compacts.def)
+  have ends: limit empty = first
+    by (simp add: limit.def empty.def first.def)
+  have bare: tiles empty first [] (limit empty)
+    using ends
+    by simp
+  have no_clauses: references empty = []
+    by (rule references_tiles[OF bare])
+  have forwarding: map (forwarded old) (live a) =
+      map (position old) (filter (λs. notb (garbage a s)) (references a))
+    by (simp add: map_eq_iff_pointwise forwarded.def live.def)
+  show ?thesis
+    using facts no_clauses forwarding
+    by (simp add: forwarded.def)
+qed
+
+/// Compacting a well-formed arena gives a well-formed arena whose clauses
+/// are at the forwarded references of the live clauses, in their order.
+theorem well_formed_compact:
+  assumes formed: well_formed a
+      and run: compact a = (old, b)
+    shows well_formed b ∧ references b = map (forwarded old) (live a)
+using compact_facts[OF formed run]
+by simp
+
+/// Compaction forwards every live clause to a copy of it.
+theorem forwarded_live:
+  assumes formed: well_formed a
+      and run: compact a = (old, b)
+      and member: r ∈ references a
+      and alive: ¬lift (garbage a r)
+    shows copied a r b (forwarded old r)
+using compact_facts[OF formed run] member alive
+by simp
+
+/// Compaction forwards every garbage clause to `0`.
+theorem forwarded_garbage:
+  assumes formed: well_formed a
+      and run: compact a = (old, b)
+      and member: r ∈ references a
+      and waste: lift (garbage a r)
+    shows forwarded old r = 0
+using compact_facts[OF formed run] member waste
+by simp
+
+/// The old arena returned by compaction holds the clauses it held before:
+/// only position words changed.
+theorem same_clauses_compact:
+  assumes formed: well_formed a
+      and run: compact a = (old, b)
+    shows same_clauses a old
+proof -
+  have facts: limit old = limit a ∧
+      (∀j. (∀s. s ∈ references a ⇒ j ≠ s + 5) ⇒ word old j = word a j)
+    using compact_facts[OF formed run]
+    by simp
+  have ends: limit old = limit a
+    using facts
+    by simp
+  have kept: word old (r + i) = word a (r + i)
+      if member: r ∈ references a and offset: i < footprint a r and apart: i ≠ 5 for r i
+  proof -
+    have elsewhere: r + i ≠ s + 5 if other: s ∈ references a for s
+    proof
+      assume meet: r + i = s + 5
+      have inner: 5 < footprint a s
+        by (simp add: footprint.def header_words.def; omega)
+      have r = s
+        by (rule references_disjoint[OF formed member other offset inner meet])
+      then show ⊥
+        using meet apart
+        by omega
+    qed
+    show ?thesis
+      using facts elsewhere
+      by auto
+  qed
+  have header: identifier old r = identifier a r ∧ size old r = size a r ∧
+      capacity old r = capacity a r ∧ flags old r = flags a r
+      if member: r ∈ references a for r
+  proof -
+    have header_kept: word old (r + i) = word a (r + i) if small: i < 5 for i
+    proof -
+      have offset: i < footprint a r
+        using small
+        by (simp add: footprint.def header_words.def; omega)
+      have apart: i ≠ 5
+        using small
+        by omega
+      show ?thesis
+        by (rule kept[OF member offset apart])
+    qed
+    show ?thesis
+      using header_kept[of 0] header_kept[of 1] header_kept[of 2] header_kept[of 4]
+      by (simp add: identifier.def size.def capacity.def flags.def)
+  qed
+  have listed: literals old r = literals a r if member: r ∈ references a for r
+  proof (rule literals_agree)
+    show size old r = size a r
+      using header[OF member]
+      by simp
+    show ∀k. k < size a r ⇒ literal old r k = literal a r k
+    proof
+      fix k : ℕ
+      show k < size a r ⇒ literal old r k = literal a r k
+      proof
+        assume live_slot: k < size a r
+        have fits: size a r ≤ capacity a r
+          using reference_inside[OF formed member]
+          by auto
+        have offset: header_words + k < footprint a r
+          using live_slot fits
+          by (simp add: footprint.def; omega)
+        have apart: header_words + k ≠ 5
+          by (simp add: header_words.def; omega)
+        have word old (r + (header_words + k)) = word a (r + (header_words + k))
+          by (rule kept[OF member offset apart])
+        then show literal old r k = literal a r k
+          by (simp add: literal.def add_assoc)
+      qed
+    qed
+  qed
+  have framed: ∀r. r ∈ references a ⇒ capacity old r = capacity a r ∧ size old r ≤ capacity old r
+    using header reference_inside[OF formed]
+    by auto
+  have shape: well_formed old ∧ references old = references a
+    by (rule well_formed_frame[OF formed ends framed])
+  show ?thesis
+    using shape header listed
+    by (auto simp: same_clauses.def redundant.def garbage.def)
+qed
+
+/// Search positions of compacted clauses.
+section Search positions
+
+/// Relocating a clause into a well-formed arena whose clauses have the
+/// search position `2` gives an arena whose clauses all have it: the copy
+/// is written with the position `2`, and the earlier clauses keep their
+/// headers.
+lemma relocate_positions:
+  assumes formed: well_formed a
+      and positioned: ∀t. t ∈ references a ⇒ position a t = 2
+    shows ∀t. t ∈ references (relocate old r a) ⇒ position (relocate old r a) t = 2
+proof -
+  let ?w = clause_words (identifier old r) (glue old r) (flags old r) 2 (literals old r)
+  have appended: relocate old r a = push_words a ?w ∧ limit a = limit a
+    using relocate_words
+    by simp
+  have listed: references (relocate old r a) = references a ++ [limit a]
+    using relocate_keeps[OF formed]
+    by simp
+  have fresh: position (relocate old r a) (limit a) = 2
+    using header_appended[OF appended]
+    by simp
+  have kept: position (relocate old r a) t = 2 if member: t ∈ references a for t
+    using header_appended_old[OF formed appended member] positioned member
+    by simp
+  show ?thesis
+    using listed fresh kept
+    by auto
+qed
+
+/// Compacting the clauses that tile an arena from `r` into a well-formed
+/// arena whose clauses have the search position `2` builds an arena whose
+/// clauses all have it.
+lemma compact_from_positions:
+  assumes tiled: tiles old r rest (limit old)
+      and formed: well_formed b
+      and positioned: ∀t. t ∈ references b ⇒ position b t = 2
+      and run: compact_from remaining old r b = (marked, packed)
+      and member: t ∈ references packed
+    shows position packed t = 2
+using tiled formed positioned run member
+proof (induct remaining arbitrary: old r rest b marked packed)
+  case (Zero old1 r1 rest1 b1 marked1 packed1)
+  have same: packed1 = b1
+    using Zero.prems
+    by simp
+  show ?case
+    using same Zero.prems
+    by simp
+next
+  case (Suc fewer old1 r1 rest1 b1 marked1 packed1)
+  have tiled_1: tiles old1 r1 rest1 (limit old1)
+      and formed_1: well_formed b1
+      and positioned_1: ∀t. t ∈ references b1 ⇒ position b1 t = 2
+      and run_1: compact_from (Suc fewer) old1 r1 b1 = (marked1, packed1)
+      and member_1: t ∈ references packed1
+    using Suc.prems
+    by auto
+  show ?case
+  proof (cases (limit old1 ≤ r1))
+    case True
+    have same: packed1 = b1
+      using True run_1
+      by simp
+    show ?thesis
+      using same positioned_1 member_1
+      by simp
+  next
+    case False
+    have open_end: ¬(limit old1 ≤ r1)
+      using False
+      by simp
+    obtain head others where shaped: rest1 = head # others
+      using tiled_1 False
+      by (cases rest1; auto)
+    have tail_tiled: tiles old1 (next old1 r1) others (limit old1)
+      using tiled_1 shaped
+      by simp
+    have marks: tiles (set_position old1 r1 x) (next old1 r1) others
+        (limit (set_position old1 r1 x)) for x
+      using set_position_tiles[OF tail_tiled]
+      by simp
+    show ?thesis
+    proof (cases (garbage old1 r1))
+      case True
+      have tail_run: compact_from fewer (set_position old1 r1 0) (next old1 r1) b1 =
+          (marked1, packed1)
+        using run_1 open_end True
+        by simp
+      show ?thesis
+        by (rule Suc.IH[OF marks[of 0] formed_1 positioned_1 tail_run member_1])
+    next
+      case False
+      have tail_run: compact_from fewer (set_position old1 r1 (limit b1)) (next old1 r1)
+          (relocate old1 r1 b1) = (marked1, packed1)
+        using run_1 open_end False
+        by simp
+      have moved_formed: well_formed (relocate old1 r1 b1)
+        using relocate_keeps[OF formed_1]
+        by simp
+      have moved_positioned: ∀t. t ∈ references (relocate old1 r1 b1) ⇒
+          position (relocate old1 r1 b1) t = 2
+        by (rule relocate_positions[OF formed_1 positioned_1])
+      show ?thesis
+        by (rule Suc.IH[OF marks[of (limit b1)] moved_formed moved_positioned tail_run member_1])
+    qed
+  qed
+qed
+
+/// Every clause of the arena that compacting a well-formed arena builds has
+/// the search position `2`.
+theorem position_compact:
+  assumes formed: well_formed a
+      and run: compact a = (old, b)
+      and member: t ∈ references b
+    shows position b t = 2
+proof -
+  have tiled: tiles a first (references a) (limit a)
+    using formed
+    by (simp add: well_formed.def)
+  have started: compact_from (limit a) a first empty = (old, b)
+    using run
+    by (simp add: compact.def)
+  have ends: limit empty = first
+    by (simp add: limit.def empty.def first.def)
+  have bare: tiles empty first [] (limit empty)
+    using ends
+    by simp
+  have no_clauses: references empty = []
+    by (rule references_tiles[OF bare])
+  have positioned: ∀t. t ∈ references empty ⇒ position empty t = 2
+    using no_clauses
+    by simp
+  show ?thesis
+    by (rule compact_from_positions[OF tiled well_formed_empty positioned started member])
+qed
+
+/// Compaction keeps the clauses fitting.
+section Fitting clauses
+
+/// Compacting a well-formed arena whose clauses fit gives an arena whose
+/// clauses fit: each of its clauses is a copy of a live clause of the old
+/// arena, with the same literals and flags, and has the search position `2`.
+theorem clauses_fit_compact:
+  assumes formed: well_formed a
+      and fit: clauses_fit a n
+      and run: compact a = (old, b)
+    shows clauses_fit b n
+proof -
+  have listed_b: references b = map (forwarded old) (live a)
+    using well_formed_compact[OF formed run]
+    by simp
+  have fits: 2 ≤ size b t ∧ distinct (literals b t) ∧ (∀m. m ∈ literals b t ⇒ m < n + n) ∧
+      2 ≤ position b t
+      if listed: t ∈ references b for t
+  proof -
+    obtain r where living: r ∈ live a
+        and named: t = forwarded old r
+      using listed listed_b list.member_map
+      by auto
+    have member: r ∈ references a
+        and alive: ¬lift (garbage a r)
+      using living
+      by (auto simp: live.def)
+    have copy: copied a r b t
+      using forwarded_live[OF formed run member alive] named
+      by simp
+    have same: literals b t = literals a r
+      using copy
+      by (simp add: copied.def)
+    then have length (literals b t) = length (literals a r)
+      by simp
+    then have sized: size b t = size a r
+      by simp
+    have placed: position b t = 2
+      by (rule position_compact[OF formed run listed])
+    show ?thesis
+      using clauses_fit_clause[OF fit member alive] same sized placed
+      by simp
+  qed
+  show ?thesis
+    using fits
+    by (auto simp: clauses_fit.def)
+qed

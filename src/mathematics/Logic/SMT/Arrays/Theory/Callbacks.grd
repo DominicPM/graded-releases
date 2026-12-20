@@ -1,0 +1,744 @@
+/// The callbacks of the array theory solver make checked steps for its
+/// leaves, the array lemmas, under the checker's test of them.
+///
+/// The array theory solver acts on the workspace of the engine only through
+/// its primitive operations: it interns reads and equations, takes their
+/// literals and new index constants, submits decisions and admissions that
+/// it cannot conclude, and sends each clause certified by an array lemma
+/// ([`array_leaf`]) through the checker's test of the array lemmas
+/// (`Logic.SMT.Arrays.Theory.Lemmas.array_test`), which submits the clause
+/// only when the test accepts it in the current table. Each of them is a
+/// checked step for the array lemmas and that test
+/// (`Logic.SMT.Core.Validity.checked_step`), and so is every step of the
+/// solver built from them. Sending a lemma and discharging the obligations
+/// owed are checked steps ([`discharge_all_step`]), and so are placing the
+/// pending registrations ([`settle_step`]), registering a node
+/// ([`register_node_step`]), merging two classes ([`merge_classes_step`]),
+/// separating them by a false equation ([`separate_classes_step`]) and the
+/// final check ([`check_arrays_step`]). **The callbacks of the array theory
+/// solver therefore make checked steps for the array lemmas**
+/// ([`array_solver_steps`]), in the sense of
+/// `Logic.SMT.Core.Invariants.keeps_workspace`. So they extend the atoms of
+/// every workspace ([`array_solver_keeps_atoms`]), and keep workspaces valid
+/// for every monotone property of requests that accepts the array lemmas
+/// ([`array_solver_keeps_valid`]). The test is stable: a clause that it
+/// accepts in a table it accepts in every table that extends it
+/// ([`array_test_stable`], from
+/// `Logic.SMT.Arrays.Theory.Soundness.validate_array_extends` and
+/// `Logic.SMT.Arrays.Theory.Soundness.validate_array_witness_extends`). So
+/// the callbacks keep workspaces valid for the requests that the test
+/// checks ([`array_solver_keeps_checked`]): every array lemma that the
+/// solver sends reads as a clause that the checker accepts in every acyclic
+/// table extending the workspace's. Every result holds at grade $I$.
+theory Logic.SMT.Arrays.Theory.Callbacks where
+
+open import Data.Boolean.Basic
+import Data.Linked.Registry as Registry
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Arrays.Theory.Certificate
+open import Logic.SMT.Arrays.Theory.Final
+open import Logic.SMT.Arrays.Theory.Lemmas
+open import Logic.SMT.Arrays.Theory.Merge
+open import Logic.SMT.Arrays.Theory.Model
+open import Logic.SMT.Arrays.Theory.Propagate
+open import Logic.SMT.Arrays.Theory.Solver
+open import Logic.SMT.Arrays.Theory.Soundness
+open import Logic.SMT.Arrays.Theory.State
+import Logic.SMT.Arrays.Theory.Weak as Weak
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Invariants
+import Logic.SMT.Core.Theory as Theory
+open import Logic.SMT.Core.Validity
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Query
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Interning
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Reading arrays and sending lemmas.
+section Lemmas
+
+/// **The leaves of the array theory solver's clauses**: the array lemmas of
+/// reads over writes, of reads of constant arrays and of extensionality.
+def array_leaf : Certificate.leaf → prop where
+  array_leaf g = (∃l. g = Certificate.Array l)
+
+/// **The checker's test of the array lemmas is stable**: a clause that it
+/// accepts in a table it accepts in every table that extends it.
+theorem array_test_stable:
+  shows stable_test array_test
+proof -
+  have certified: array_test t' c (Certificate.Array a) = True
+      if extended: extends t t'
+     and accepted: array_test t c (Certificate.Array a) = True
+      for t t' c a
+    using accepted validate_array_extends[OF extended] validate_array_witness_extends[OF extended]
+    by (cases (witnesses a)) (auto simp: array_test.def)
+  have kept: array_test t' c g = True
+      if extended: extends t t'
+     and accepted: array_test t c g = True
+      for t t' c g
+    using accepted certified[OF extended]
+    by (cases g) (auto simp: array_test.def)
+  show ?thesis
+    using kept
+    by (auto simp: stable_test.def)
+qed
+
+/// Sending an array lemma through the test is a checked step.
+lemma send_lemma_step:
+  shows checked_step (λg. ⊥) array_leaf array_test ws (send_lemma ws cs a)
+proof -
+  have leaf: array_leaf (Certificate.Array a)
+    by (auto simp: array_leaf.def)
+  show ?thesis
+    using submit_checked_step[OF leaf]
+    by (simp add: send_lemma.def)
+qed
+
+/// A solver step that submits no clause, followed by sending an array
+/// lemma, is a checked step.
+lemma solver_lemma_step:
+  assumes stepped: solver_step (λg. ⊥) ws w1
+    shows checked_step (λg. ⊥) array_leaf array_test ws (send_lemma w1 cs a)
+by (rule checked_step_trans[OF solver_checked_step[OF stepped] send_lemma_step])
+
+/// Interning the read of an array is a solver step: a read is no numeral.
+lemma read_step:
+  assumes result: read ws a j = (ws', r)
+    shows solver_step K ws ws'
+proof -
+  have selected: internable (Node Select [a; j] (element_sort (sort_of (terms ws) a)))
+    by (simp add: internable.def)
+  have intern_node ws (Node Select [a; j] (element_sort (sort_of (terms ws) a))) = (ws', r)
+    using result
+    by (simp add: read.def let_in.def)
+  then show ?thesis
+    by (rule intern_node_solver_step[OF selected])
+qed
+
+/// Interning the equation of two nodes and taking its literal is a solver
+/// step.
+lemma equation_step:
+  assumes result: equation ws x y b = (ws', l)
+    shows solver_step K ws ws'
+proof -
+  obtain w1 e where equated: equality ws x y = (w1, e)
+    by (cases (equality ws x y)) auto
+  have coded: literal w1 e b = (ws', l)
+    using result equated
+    by (simp add: equation.def let_in.def)
+  show ?thesis
+    by (rule solver_step_trans[OF equality_solver_step[OF equated] literal_solver_step[OF coded]])
+qed
+
+/// Interning the equation of two nodes is a checked step.
+lemma equality_checked_step:
+  assumes result: equality ws x y = (ws', e)
+    shows checked_step K0 K V ws ws'
+by (rule solver_checked_step[OF equality_solver_step[OF result]])
+
+/// Sending the read of a store at its own index is a checked step.
+lemma send_read_same_step:
+  fixes ws : workspace
+    and s : ℕ
+  shows checked_step (λg. ⊥) array_leaf array_test ws (send_read_same ws s)
+proof -
+  obtain a i v where parts: store_parts (arguments_of (terms ws) s) = (a, i, v)
+    by (cases (store_parts (arguments_of (terms ws) s))) auto
+  obtain w1 r where reading: read ws s i = (w1, r)
+    by (cases (read ws s i)) auto
+  obtain w2 l where equated: equation w1 r v True = (w2, l)
+    by (cases (equation w1 r v True)) auto
+  have solver_step (λg. ⊥) ws w2
+    by (rule solver_step_trans[OF read_step[OF reading] equation_step[OF equated]])
+  then show ?thesis
+    using solver_lemma_step[OF this] parts reading equated
+    by (simp add: send_read_same.def let_in.def)
+qed
+
+/// Sending the read of a store at another index is a checked step.
+lemma send_read_other_step:
+  fixes ws : workspace
+    and s j : ℕ
+  shows checked_step (λg. ⊥) array_leaf array_test ws (send_read_other ws s j)
+proof -
+  obtain a i v where parts: store_parts (arguments_of (terms ws) s) = (a, i, v)
+    by (cases (store_parts (arguments_of (terms ws) s))) auto
+  obtain w1 sj where stored: read ws s j = (w1, sj)
+    by (cases (read ws s j)) auto
+  obtain w2 aj where based: read w1 a j = (w2, aj)
+    by (cases (read w1 a j)) auto
+  obtain w3 same where indexed: equation w2 i j True = (w3, same)
+    by (cases (equation w2 i j True)) auto
+  obtain w4 kept where unchanged: equation w3 sj aj True = (w4, kept)
+    by (cases (equation w3 sj aj True)) auto
+  have reads: solver_step (λg. ⊥) ws w2
+    by (rule solver_step_trans[OF read_step[OF stored] read_step[OF based]])
+  have equations: solver_step (λg. ⊥) w2 w4
+    by (rule solver_step_trans[OF equation_step[OF indexed] equation_step[OF unchanged]])
+  have solver_step (λg. ⊥) ws w4
+    by (rule solver_step_trans[OF reads equations])
+  then show ?thesis
+    using solver_lemma_step[OF this] parts stored based indexed unchanged
+    by (simp add: send_read_other.def let_in.def)
+qed
+
+/// Sending the read of a constant array is a checked step.
+lemma send_read_constant_step:
+  fixes ws : workspace
+    and c j : ℕ
+  shows checked_step (λg. ⊥) array_leaf array_test ws (send_read_constant ws c j)
+proof -
+  obtain w1 cj where reading: read ws c j = (w1, cj)
+    by (cases (read ws c j)) auto
+  obtain w2 l where equated: equation w1 cj (constant_value (arguments_of (terms ws) c)) True =
+      (w2, l)
+    by (cases (equation w1 cj (constant_value (arguments_of (terms ws) c)) True)) auto
+  have solver_step (λg. ⊥) ws w2
+    by (rule solver_step_trans[OF read_step[OF reading] equation_step[OF equated]])
+  then show ?thesis
+    using solver_lemma_step[OF this] reading equated
+    by (simp add: send_read_constant.def let_in.def)
+qed
+
+/// Sending the extensionality lemma of two arrays is a checked step.
+lemma send_extensional_step:
+  fixes ws : workspace
+    and a b w : ℕ
+  shows checked_step (λg. ⊥) array_leaf array_test ws (send_extensional ws a b w)
+proof -
+  obtain w1 k where fresh: new_constant ws (index_sort (sort_of (terms ws) a)) = (w1, k)
+    by (cases (new_constant ws (index_sort (sort_of (terms ws) a)))) auto
+  obtain w2 ak where first: read w1 a k = (w2, ak)
+    by (cases (read w1 a k)) auto
+  obtain w3 bk where second: read w2 b k = (w3, bk)
+    by (cases (read w2 b k)) auto
+  obtain w4 equal where equated: equation w3 a b True = (w4, equal)
+    by (cases (equation w3 a b True)) auto
+  obtain w5 differ where separated: equation w4 ak bk False = (w5, differ)
+    by (cases (equation w4 ak bk False)) auto
+  have reads: solver_step (λg. ⊥) ws w3
+    by (rule solver_step_trans[OF new_constant_solver_step[OF fresh]
+      solver_step_trans[OF read_step[OF first] read_step[OF second]]])
+  have equations: solver_step (λg. ⊥) w3 w5
+    by (rule solver_step_trans[OF equation_step[OF equated] equation_step[OF separated]])
+  have solver_step (λg. ⊥) ws w5
+    by (rule solver_step_trans[OF reads equations])
+  then show ?thesis
+    using solver_lemma_step[OF this] fresh first second equated separated
+    by (simp add: send_extensional.def let_in.def)
+qed
+
+/// Discharging an obligation is a checked step.
+lemma discharge_step:
+  fixes state : array_state
+    and ws : workspace
+    and o : obligation
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (discharge state ws o))
+proof (cases o)
+  case (OverStore s j)
+  obtain a i v where parts: store_parts (arguments_of (terms ws) s) = (a, i, v)
+    by (cases (store_parts (arguments_of (terms ws) s))) auto
+  show ?thesis
+    using OverStore parts checked_step_refl[of (λg. ⊥) array_leaf array_test ws] send_read_other_step[of ws s j]
+    by (auto simp: discharge.def let_in.def)
+next
+  case (OfConstant c j)
+  show ?thesis
+    using OfConstant checked_step_refl[of (λg. ⊥) array_leaf array_test ws] send_read_constant_step[of ws c j]
+    by (auto simp: discharge.def)
+qed
+
+/// Discharging the extensionality lemma of two arrays is a checked step.
+lemma discharge_extensional_step:
+  fixes state : array_state
+    and ws : workspace
+    and a b w : ℕ
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (discharge_extensional state ws a b w))
+proof -
+  obtain w1 e where equated: equality ws a b = (w1, e)
+    by (cases (equality ws a b)) auto
+  have first: checked_step (λg. ⊥) array_leaf array_test ws w1
+    by (rule equality_checked_step[OF equated])
+  show ?thesis
+    using equated first checked_step_trans[OF first send_extensional_step]
+    by (auto simp: discharge_extensional.def let_in.def)
+qed
+
+/// **Discharging obligations is a checked step.**
+lemma discharge_all_step:
+  fixes state : array_state
+    and ws : workspace
+    and owing : list obligation
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (discharge_all state ws owing))
+proof (induct owing arbitrary: state ws)
+  case Nil
+  then show ?case
+    by (simp add: checked_step_refl)
+next
+  case (Cons o rest)
+  fix u w
+  obtain u1 w1 where discharged: discharge u w o = (u1, w1)
+    by (cases (discharge u w o)) auto
+  have first: checked_step (λg. ⊥) array_leaf array_test w w1
+    using discharge_step[of u w o] discharged
+    by simp
+  have second: checked_step (λg. ⊥) array_leaf array_test w1 (snd (discharge_all u1 w1 rest))
+    using Cons.IH
+    by blast
+  show checked_step (λg. ⊥) array_leaf array_test w (snd (discharge_all u w (o # rest)))
+    using checked_step_trans[OF first second] discharged
+    by (simp add: let_in.def)
+qed
+
+/// Following the E-graph.
+section Propagation
+
+/// Placing a registration is a checked step.
+lemma place_step:
+  fixes state : array_state
+    and g : egraph
+    and ws : workspace
+    and i : ℕ
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (place state g ws i))
+proof -
+  let ?owing = insertion_obligations (terms ws) state i
+    (slot_term g Arrays (Registry.owner_of (lists state) i))
+  obtain u1 w1 where discharged: discharge_all state ws ?owing = (u1, w1)
+    by (cases (discharge_all state ws ?owing)) auto
+  show ?thesis
+    using discharge_all_step[of state ws ?owing] discharged
+    by (simp add: place.def let_in.def)
+qed
+
+/// Placing pending registrations is a checked step.
+lemma place_pending_step:
+  fixes state : array_state
+    and g : egraph
+    and ws : workspace
+    and j n : ℕ
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (place_pending state g ws j n))
+proof (induct n arbitrary: state ws j)
+  case Zero
+  then show ?case
+    by (simp add: checked_step_refl)
+next
+  case (Suc m)
+  fix u w k
+  obtain u1 w1 where placed: place u g w (Registry.pending_at (lists u) k) = (u1, w1)
+    by (cases (place u g w (Registry.pending_at (lists u) k))) auto
+  have first: checked_step (λg. ⊥) array_leaf array_test w w1
+    using place_step[of u g w (Registry.pending_at (lists u) k)] placed
+    by simp
+  have second: checked_step (λg. ⊥) array_leaf array_test w1 (snd (place_pending u1 g w1 (Suc k) m))
+    using Suc.IH
+    by blast
+  show checked_step (λg. ⊥) array_leaf array_test w (snd (place_pending u g w k (Suc m)))
+    using checked_step_trans[OF first second] placed
+    by (simp add: let_in.def)
+qed
+
+/// **Placing every pending registration is a checked step.**
+lemma settle_step:
+  fixes state : array_state
+    and g : egraph
+    and ws : workspace
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (settle state g ws))
+proof -
+  obtain u1 w1 where placed:
+      place_pending state g ws Zero (Registry.pending_count (lists state)) = (u1, w1)
+    by (cases (place_pending state g ws Zero (Registry.pending_count (lists state)))) auto
+  show ?thesis
+    using place_pending_step[of state g ws Zero (Registry.pending_count (lists state))]
+      placed checked_step_refl[of (λg. ⊥) array_leaf array_test ws]
+    by (cases (Registry.pending_count (lists state) == Zero)) (auto simp: settle.def let_in.def)
+qed
+
+/// Registering a node that is no read, store or constant array keeps the
+/// workspace in which the pending registrations were placed.
+lemma register_node_kept:
+  assumes settled: settle state g ws = (u1, w1)
+      and read: operator_of (terms w1) t ≠ Select
+      and store: operator_of (terms w1) t ≠ Store
+      and constant: ∀s. operator_of (terms w1) t ≠ ConstantArray s
+    shows snd (register_node state g t ws) = w1
+using settled read store constant
+by (cases (operator_of (terms w1) t);
+    cases (is_array (sort_of (terms w1) (read_array (arguments_of (terms w1) t)))))
+  (simp add: register_node.def let_in.def)
+
+/// **Registering a node is a checked step**: the pending registrations are
+/// placed, a read, store or constant array is placed on its lists, a store
+/// sends the read at its own index, and a constant array may send its read
+/// at an inhabitant of its index sort.
+theorem register_node_step:
+  fixes state : array_state
+    and g : egraph
+    and t : ℕ
+    and ws : workspace
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (register_node state g t ws))
+proof -
+  obtain u1 w1 where settled: settle state g ws = (u1, w1)
+    by (cases (settle state g ws)) auto
+  have first: checked_step (λg. ⊥) array_leaf array_test ws w1
+    using settle_step[of state g ws] settled
+    by simp
+  let ?o = operator_of (terms w1) t
+  let ?n = Registry.item_count (lists u1)
+  let ?arguments = arguments_of (terms w1) t
+  have select: checked_step (λg. ⊥) array_leaf array_test ws (snd (register_node state g t ws))
+      if read: ?o = Select
+    using checked_step_trans[OF first place_step] settled read
+    by (simp add: register_node.def let_in.def)
+  have store: checked_step (λg. ⊥) array_leaf array_test ws (snd (register_node state g t ws))
+      if stored: ?o = Store
+  proof -
+    obtain a i v where parts: store_parts ?arguments = (a, i, v)
+      by (cases (store_parts ?arguments)) auto
+    let ?registered = register (register u1 Stores t t) Bases t a
+    obtain u2 w2 where own: place ?registered g w1 ?n = (u2, w2)
+      by (cases (place ?registered g w1 ?n)) auto
+    obtain u3 w3 where base: place u2 g w2 (Suc ?n) = (u3, w3)
+      by (cases (place u2 g w2 (Suc ?n))) auto
+    have placed: checked_step (λg. ⊥) array_leaf array_test w1 w3
+      using checked_step_trans place_step[of ?registered g w1 ?n]
+        place_step[of u2 g w2 (Suc ?n)] own base
+      by fastforce
+    show ?thesis
+      using checked_step_trans[OF checked_step_trans[OF first placed]
+        send_read_same_step] settled stored parts own base
+      by (simp add: register_node.def let_in.def)
+  qed
+  have constant: checked_step (λg. ⊥) array_leaf array_test ws (snd (register_node state g t ws))
+      if constant_array: ?o = ConstantArray s for s
+  proof -
+    obtain u2 w2 where placed: place (register u1 Constants t t) g w1 ?n = (u2, w2)
+      by (cases (place (register u1 Constants t t) g w1 ?n)) auto
+    have second: checked_step (λg. ⊥) array_leaf array_test ws w2
+      using checked_step_trans[OF first
+        place_step[of (register u1 Constants t t) g w1 ?n]] placed
+      by simp
+    show ?thesis
+      using second checked_step_trans[OF second discharge_step] settled constant_array
+        placed
+      by (cases (witness (terms w2) (index_sort (sort_of (terms w2) t))))
+        (auto simp: register_node.def let_in.def)
+  qed
+  show ?thesis
+    using select store constant first register_node_kept[OF settled]
+    by (cases ?o) auto
+qed
+
+/// **Merging two classes is a checked step**: the pending registrations are
+/// placed and the instances owed between the classes' lists are sent.
+theorem merge_classes_step:
+  fixes state : array_state
+    and g : egraph
+    and x y : ℕ
+    and ws : workspace
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (merge_classes state g x y ws))
+proof -
+  obtain u1 w1 where settled: settle state g ws = (u1, w1)
+    by (cases (settle state g ws)) auto
+  have first: checked_step (λg. ⊥) array_leaf array_test ws w1
+    using settle_step[of state g ws] settled
+    by simp
+  let ?owing = merge_obligations (terms w1) u1 x y
+  obtain u2 w2 where discharged: discharge_all u1 w1 ?owing = (u2, w2)
+    by (cases (discharge_all u1 w1 ?owing)) auto
+  show ?thesis
+    using checked_step_trans[OF first discharge_all_step[of u1 w1 ?owing]] settled
+      discharged
+    by (simp add: merge_classes.def let_in.def)
+qed
+
+/// Sending the extensionality lemma of a false equation between arrays is a
+/// solver step.
+lemma extend_step:
+  fixes state : array_state
+    and ws : workspace
+    and e : ℕ
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (extend state ws e))
+proof -
+  obtain a b where sides: equation_sides (arguments_of (terms ws) e) = (a, b)
+    by (cases (equation_sides (arguments_of (terms ws) e))) auto
+  have array: checked_step (λg. ⊥) array_leaf array_test ws (snd (extend state ws e))
+      if sorted: sort_of (terms ws) a = ArraySort i v for i v
+    using sorted sides checked_step_refl[of (λg. ⊥) array_leaf array_test ws] discharge_extensional_step
+    by (cases (witness (terms ws) i)) (auto simp: extend.def let_in.def)
+  have other: snd (extend state ws e) = ws
+      if unsorted: ∀i v. sort_of (terms ws) a ≠ ArraySort i v
+    using unsorted sides
+    by (cases (sort_of (terms ws) a)) (auto simp: extend.def let_in.def)
+  show ?thesis
+    using array other checked_step_refl[of (λg. ⊥) array_leaf array_test ws]
+    by (cases (sort_of (terms ws) a)) auto
+qed
+
+/// **Separating two classes by a false equation is a checked step**: the
+/// pending registrations are placed and the extensionality lemma of an
+/// equation between arrays is sent.
+theorem separate_classes_step:
+  fixes state : array_state
+    and g : egraph
+    and e : ℕ
+    and ws : workspace
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (separate_classes state g e ws))
+proof -
+  obtain u1 w1 where settled: settle state g ws = (u1, w1)
+    by (cases (settle state g ws)) auto
+  have first: checked_step (λg. ⊥) array_leaf array_test ws w1
+    using settle_step[of state g ws] settled
+    by simp
+  show ?thesis
+    using checked_step_trans[OF first extend_step] settled
+    by (simp add: separate_classes.def let_in.def)
+qed
+
+/// The final check.
+section Final check
+
+/// Sending the extensionality lemmas still owed is a checked step.
+lemma catch_up_step:
+  fixes state : array_state
+    and g : egraph
+    and ws : workspace
+    and sent missing j n : ℕ
+  shows checked_step (λg. ⊥) array_leaf array_test ws (fst (snd (catch_up state g ws sent missing j n)))
+proof (induct n arbitrary: state ws sent missing j)
+  case Zero
+  then show ?case
+    by (simp add: checked_step_refl)
+next
+  case (Suc m)
+  fix u w s r k
+  let ?e = default Zero (Vector.get (equations u) k)
+  obtain a b where sides: equation_sides (arguments_of (terms w) ?e) = (a, b)
+    by (cases (equation_sides (arguments_of (terms w) ?e))) auto
+  obtain w1 canonical where equated: equality w a b = (w1, canonical)
+    by (cases (equality w a b)) auto
+  have first: checked_step (λg. ⊥) array_leaf array_test w w1
+    by (rule equality_checked_step[OF equated])
+  obtain u2 w2 where extended: extend u w1 ?e = (u2, w2)
+    by (cases (extend u w1 ?e)) auto
+  have second: checked_step (λg. ⊥) array_leaf array_test w w2
+    using checked_step_trans[OF first extend_step[of u w1 ?e]] extended
+    by simp
+  have later: checked_step (λg. ⊥) array_leaf array_test v (fst (snd (catch_up t g v p q (Suc k) m)))
+      for t v p q
+    using Suc.IH
+    by blast
+  show checked_step (λg. ⊥) array_leaf array_test w (fst (snd (catch_up u g w s r k (Suc m))))
+    using checked_step_trans[OF first later] checked_step_trans[OF second later] sides equated
+      extended
+    by (auto simp: let_in.def)
+qed
+
+/// Settling the disagreements of weakly equivalent classes is a solver
+/// step: it sends the instances not sent before, or admits that the check
+/// cannot conclude.
+lemma settle_weak_step:
+  fixes state : array_state
+    and ws : workspace
+    and conflicts : list (ℕ × ℕ)
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (settle_weak state ws conflicts))
+proof -
+  let ?owe = λowing (s, j). if was_sent state s j then owing else OverStore s j # owing
+  have given_up: checked_step (λg. ⊥) array_leaf array_test ws (submit ws Inconclusive)
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  show ?thesis
+  proof (cases (foldl ?owe [] conflicts))
+    case Nil
+    then show ?thesis
+      using given_up
+      by (simp add: settle_weak.def let_in.def)
+  next
+    case (Cons o rest)
+    have unfolded: settle_weak state ws conflicts = discharge_all state ws (o # rest)
+      using Cons
+      by (simp add: settle_weak.def let_in.def)
+    show ?thesis
+      using discharge_all_step[of state ws (o # rest)] unfolded
+      by simp
+  qed
+qed
+
+/// Resolving a conflict between the defaults of two constant arrays is a
+/// solver step.
+lemma resolve_step:
+  fixes state : array_state
+    and g : egraph
+    and ws : workspace
+    and x y : ℕ
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (resolve state g ws x y))
+proof -
+  have given_up: checked_step (λg. ⊥) array_leaf array_test w (submit w Inconclusive) for w
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  have hinted: checked_step (λg. ⊥) array_leaf array_test w (submit w (Hint l)) for w l
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  show ?thesis
+  proof (cases (same g x y))
+    case True
+    show ?thesis
+    proof (cases (witness (terms ws) (index_sort (sort_of (terms ws) x))))
+      case Zero
+      then show ?thesis
+        using True given_up
+        by (simp add: resolve.def let_in.def)
+    next
+      case (Suc j)
+      have owed:
+          checked_step (λg. ⊥) array_leaf array_test ws
+            (snd (discharge_all state ws [OfConstant x j; OfConstant y j]))
+        by (rule discharge_all_step)
+      show ?thesis
+        using True Suc owed given_up
+        by (cases (was_sent state x j && was_sent state y j)) (simp add: resolve.def let_in.def)
+    qed
+  next
+    case False
+    obtain w1 e where equated:
+        equality ws (element (terms ws) x) (element (terms ws) y) = (w1, e)
+      by (cases (equality ws (element (terms ws) x) (element (terms ws) y))) auto
+    have first: checked_step (λg. ⊥) array_leaf array_test ws w1
+      by (rule equality_checked_step[OF equated])
+    obtain w2 l where coded: literal w1 e True = (w2, l)
+      by (cases (literal w1 e True)) auto
+    have literal: checked_step (λg. ⊥) array_leaf array_test w1 w2
+      by (rule solver_checked_step[OF literal_solver_step[OF coded]])
+    have second: checked_step (λg. ⊥) array_leaf array_test ws w2
+      by (rule checked_step_trans[OF first literal])
+    show ?thesis
+      using False equated coded checked_step_trans[OF first given_up]
+        checked_step_trans[OF second hinted]
+      by (auto simp: resolve.def let_in.def)
+  qed
+qed
+
+/// Sending what a complete assignment owes is a checked step.
+lemma conclude_step:
+  fixes state : array_state
+    and g : egraph
+    and ws : workspace
+    and conflicts : list (ℕ × ℕ)
+    and conflict : maybe (ℕ × ℕ)
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (conclude state g ws conflicts conflict))
+proof -
+  let ?n = Vector.size (equations state)
+  obtain u1 w1 s1 m1 where caught: catch_up state g ws Zero Zero Zero ?n = (u1, w1, s1, m1)
+    by (cases (catch_up state g ws Zero Zero Zero ?n)) auto
+  have first: checked_step (λg. ⊥) array_leaf array_test ws w1
+    using catch_up_step[of state g ws Zero Zero Zero ?n] caught
+    by simp
+  have resolved: checked_step (λg. ⊥) array_leaf array_test ws (snd (resolve u1 g w1 x y)) for x y
+    by (rule checked_step_trans[OF first resolve_step])
+  have weak: checked_step (λg. ⊥) array_leaf array_test ws (snd (settle_weak u1 w1 conflicts))
+    by (rule checked_step_trans[OF first settle_weak_step])
+  have given_up: checked_step (λg. ⊥) array_leaf array_test w1 (submit w1 Inconclusive)
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  show ?thesis
+    using first resolved weak checked_step_trans[OF first given_up] caught
+    by (cases conflicts; cases conflict) (auto simp: conclude.def let_in.def)
+qed
+
+/// **The final check is a checked step**: it places the pending
+/// registrations and sends what the assignment owes.
+theorem check_arrays_step:
+  fixes state : array_state
+    and g : egraph
+    and ws : workspace
+  shows checked_step (λg. ⊥) array_leaf array_test ws (fst (snd (check_arrays state g ws)))
+proof -
+  obtain u1 w1 where settled: settle state g ws = (u1, w1)
+    by (cases (settle state g ws)) auto
+  have first: checked_step (λg. ⊥) array_leaf array_test ws w1
+    using settle_step[of state g ws] settled
+    by simp
+  obtain c conflict where components: settle_components u1 g (terms w1) = (c, conflict)
+    by (cases (settle_components u1 g (terms w1))) auto
+  let ?conflicts = Weak.conflicts (Weak.weak_check u1 g (terms w1))
+  obtain u2 w2 where concluded: conclude u1 g w1 ?conflicts conflict = (u2, w2)
+    by (cases (conclude u1 g w1 ?conflicts conflict)) auto
+  show ?thesis
+    using checked_step_trans[OF first conclude_step[of u1 g w1 ?conflicts conflict]]
+      settled components concluded
+    by (simp add: check_arrays.def let_in.def)
+qed
+
+/// The solver.
+section Solver
+
+/// Applying a callback to the bookkeeping gives the callback's workspace.
+lemma on_bookkeeping_workspace:
+  fixes s : solver_state
+    and h : array_state → array_state × workspace
+  shows snd (on_bookkeeping s h) = snd (h (bookkeeping s))
+proof (cases s)
+  case (SolverState state c)
+  obtain u w where applied: h state = (u, w)
+    by (cases (h state)) auto
+  show ?thesis
+    using SolverState applied
+    by (simp add: let_in.def)
+qed
+
+/// The final check of the solver is a checked step.
+lemma check_solver_step:
+  fixes s : solver_state
+    and g : egraph
+    and ws : workspace
+  shows checked_step (λg. ⊥) array_leaf array_test ws (snd (check_solver s g ws))
+proof (cases s)
+  case (SolverState state m)
+  obtain u w c where checked: check_arrays state g ws = (u, w, c)
+    by (cases (check_arrays state g ws)) auto
+  show ?thesis
+    using check_arrays_step[of state g ws] SolverState checked
+    by (simp add: let_in.def)
+qed
+
+/// **The callbacks of the array theory solver make checked steps for its
+/// leaves**: registering a node, merging and separating classes, placing
+/// the pending registrations and the final check are checked steps, and
+/// every other callback returns the workspace it was given.
+theorem array_solver_steps:
+  shows keeps_workspace (checked_step (λg. ⊥) array_leaf array_test) array_solver
+by (simp add: keeps_workspace.def array_solver.def on_bookkeeping_workspace register_node_step
+  merge_classes_step separate_classes_step settle_step check_solver_step checked_step_refl)
+
+/// **The callbacks of the array theory solver extend the atoms of every
+/// workspace.**
+theorem array_solver_keeps_atoms:
+  shows keeps_workspace extends_atoms array_solver
+by (rule checked_steps_keep_atoms[OF array_solver_steps])
+
+/// **The callbacks of the array theory solver keep workspaces valid** for a
+/// monotone property of requests that accepts its leaves: they make checked
+/// steps for them, and the solver gives no explanations.
+theorem array_solver_keeps_valid:
+  assumes monotone: monotone_requests Q
+      and others: accepts array_leaf Q
+    shows keeps_valid Q array_solver
+by (rule checked_steps_keep_valid[OF monotone others accepts_none[OF others] array_solver_steps])
+  (simp add: array_solver.def)
+
+/// **The callbacks of the array theory solver keep workspaces valid for the
+/// requests that the checker's test of the array lemmas checks**: they make
+/// checked steps for that test, which is stable, and the solver gives no
+/// explanations. So every array lemma that the solver sends reads as a
+/// clause that the checker accepts in every acyclic table that extends the
+/// workspace's.
+theorem array_solver_keeps_checked:
+  shows keeps_valid (checked_request array_leaf array_test) array_solver
+by (rule checked_steps_keep_checked[OF array_test_stable accepts_none[OF checked_request_others]
+  array_solver_steps])
+  (simp add: array_solver.def)

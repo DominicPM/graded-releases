@@ -1,0 +1,1493 @@
+/// Backtracking the bounds of the simplex solver restores the bounds of the
+/// level it returns to.
+///
+/// [`theory@Logic.SMT.Linear.Bounds`] keeps the bounds of the simplex
+/// variables in six arrays and saves every bound that a tighter assertion
+/// replaces on an undo trail; [`backtracked`] undoes the records of the
+/// abandoned levels, latest first. Undoing depends only on the records undone
+/// ([`restore_reads`]), splits at any intermediate length
+/// ([`restore_split`]), and commutes with adding variables, whose bounds a
+/// record of a variable beyond the arrays leaves zero ([`restore_push`]).
+///
+/// The trail of bounds `b` [restores][`restores`] the bounds of `c` from
+/// length `L` when undoing its records above `L` gives the bounds `c`
+/// holds ([`same_bounds`]: every variable stores the same bound parts and
+/// reasons). Opening a level makes the trail restore the present bounds from
+/// its present length ([`opened_restores`]); asserting bounds, adding
+/// variables, opening levels and backtracking to deeper levels keep every
+/// such restoration ([`restores_assert_lower`], [`restores_assert_upper`],
+/// [`restores_add_variable`], [`restores_opened`], [`restores_backtracked`]);
+/// and backtracking to a level gives the bounds its restoration names
+/// ([`backtracked_restores`]). These hold for [well-formed][`well_formed`]
+/// bounds, whose trail and levels have the shapes the operations build,
+/// which every operation keeps ([`well_formed_assert_lower`],
+/// [`well_formed_opened`], [`well_formed_backtracked`] and the like).
+///
+/// [`backtrackable`] gathers the restorations of all open levels: the bounds
+/// `saved j` held when level `j + 1` opened. It holds of the empty bounds,
+/// asserting bounds and adding variables keep it, opening a level saves the
+/// present bounds, and backtracking to level `n` gives the bounds `saved n`
+/// and keeps those below ([`backtracked_saved`]). Every result holds at
+/// grade $I$.
+theory Logic.SMT.Linear.Backtracking where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Induction
+import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Logic.SMT.Linear.Bounds
+open import Order.Linear
+
+/// Undoing the records of the trail.
+section Undoing records
+
+/// The six arrays of the bounds: the reason codes and the standard and
+/// infinitesimal parts of the lower bounds and of the upper bounds.
+def bound_arrays : bounds → (array ℕ × array ℚ × array ℚ) × (array ℕ × array ℚ × array ℚ) where
+  bound_arrays b =
+    ((lower_reason b, lower_standard b, lower_infinitesimal b),
+     (upper_reason b, upper_standard b, upper_infinitesimal b))
+
+/// The bound arrays that undoing gives depend only on the records undone,
+/// not on the rest of the trail or on the open levels.
+lemma restore_reads:
+  assumes ∀j. j < k ⇒
+      Vector.get variables (target + j) = Vector.get variables' (target + j) ∧
+      Vector.get sides (target + j) = Vector.get sides' (target + j) ∧
+      Vector.get reasons (target + j) = Vector.get reasons' (target + j) ∧
+      Vector.get standards (target + j) = Vector.get standards' (target + j) ∧
+      Vector.get infinitesimals (target + j) = Vector.get infinitesimals' (target + j)
+    shows bound_arrays
+        (restore k target n lowers lower_standards lower_infinitesimals uppers upper_standards
+           upper_infinitesimals variables sides reasons standards infinitesimals starts) =
+      bound_arrays
+        (restore k target n' lowers lower_standards lower_infinitesimals uppers upper_standards
+           upper_infinitesimals variables' sides' reasons' standards' infinitesimals' starts')
+using assms
+proof (induct k arbitrary: lowers lower_standards lower_infinitesimals uppers upper_standards
+    upper_infinitesimals)
+  case Zero
+  show ?case
+    by (simp add: bound_arrays.def)
+next
+  case (Suc m l ls li u us ui)
+  have earlier: ∀j. j < m ⇒
+      Vector.get variables (target + j) = Vector.get variables' (target + j) ∧
+      Vector.get sides (target + j) = Vector.get sides' (target + j) ∧
+      Vector.get reasons (target + j) = Vector.get reasons' (target + j) ∧
+      Vector.get standards (target + j) = Vector.get standards' (target + j) ∧
+      Vector.get infinitesimals (target + j) = Vector.get infinitesimals' (target + j)
+    using Suc.prems
+    by auto
+  have top: Vector.get variables (target + m) = Vector.get variables' (target + m) ∧
+      Vector.get sides (target + m) = Vector.get sides' (target + m) ∧
+      Vector.get reasons (target + m) = Vector.get reasons' (target + m) ∧
+      Vector.get standards (target + m) = Vector.get standards' (target + m) ∧
+      Vector.get infinitesimals (target + m) = Vector.get infinitesimals' (target + m)
+    using Suc.prems
+    by auto
+  have step: ∀a b c d e f.
+      bound_arrays
+        (restore m target n a b c d e f variables sides reasons standards infinitesimals starts) =
+      bound_arrays
+        (restore m target n' a b c d e f variables' sides' reasons' standards' infinitesimals'
+           starts')
+    using Suc.hyps earlier
+    by blast
+  show ?case
+    using step top
+    by (cases (default False (Vector.get sides' (target + m)))) auto
+qed
+
+/// Undoing `j + k` records undoes the `k` latest of them and then the `j`
+/// below.
+lemma restore_split:
+  shows bound_arrays
+      (restore (j + k) target n lowers lower_standards lower_infinitesimals uppers upper_standards
+         upper_infinitesimals variables sides reasons standards infinitesimals starts) =
+    (let r =
+       restore k (target + j) n lowers lower_standards lower_infinitesimals uppers upper_standards
+         upper_infinitesimals variables sides reasons standards infinitesimals starts in
+     bound_arrays
+       (restore j target n (lower_reason r) (lower_standard r) (lower_infinitesimal r)
+          (upper_reason r) (upper_standard r) (upper_infinitesimal r) variables sides reasons
+          standards infinitesimals starts))
+proof (induct k arbitrary: lowers lower_standards lower_infinitesimals uppers upper_standards
+    upper_infinitesimals)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc m l ls li u us ui)
+  have index: target + j + m = target + (j + m)
+    by (rule Arithmetic.Natural.Basic.add_assoc)
+  show ?case
+    using Suc.hyps index
+    by (cases (default False (Vector.get sides (target + (j + m))))) auto
+qed
+
+/// Undoing keeps the lengths of the bound arrays.
+lemma restore_lengths:
+  shows (let r =
+       restore k target n lowers lower_standards lower_infinitesimals uppers upper_standards
+         upper_infinitesimals variables sides reasons standards infinitesimals starts in
+     length (lower_reason r) = length lowers ∧ length (lower_standard r) = length lower_standards ∧
+       length (lower_infinitesimal r) = length lower_infinitesimals ∧
+       length (upper_reason r) = length uppers ∧
+       length (upper_standard r) = length upper_standards ∧
+       length (upper_infinitesimal r) = length upper_infinitesimals)
+proof (induct k arbitrary: lowers lower_standards lower_infinitesimals uppers upper_standards
+    upper_infinitesimals)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc m l ls li u us ui)
+  show ?case
+    using Suc.hyps
+    by (cases (default False (Vector.get sides (target + m)))) auto
+qed
+
+/// Undoing records after pushing a zero entry onto every bound array is
+/// pushing after undoing, provided each record of a variable beyond the
+/// arrays saves zeros.
+lemma restore_push:
+  assumes lengths: length lowers = c ∧ length lower_standards = c ∧
+        length lower_infinitesimals = c ∧ length uppers = c ∧ length upper_standards = c ∧
+        length upper_infinitesimals = c
+      and zeros: ∀j. j < k ⇒ c ≤ default 0 (Vector.get variables (target + j)) ⇒
+        default 0 (Vector.get reasons (target + j)) = 0 ∧
+        default 0 (Vector.get standards (target + j)) = 0 ∧
+        default 0 (Vector.get infinitesimals (target + j)) = 0
+    shows bound_arrays
+        (restore k target n (push lowers 0) (push lower_standards 0) (push lower_infinitesimals 0)
+           (push uppers 0) (push upper_standards 0) (push upper_infinitesimals 0) variables sides
+           reasons standards infinitesimals starts) =
+      (let r =
+         restore k target n lowers lower_standards lower_infinitesimals uppers upper_standards
+           upper_infinitesimals variables sides reasons standards infinitesimals starts in
+       ((push (lower_reason r) 0, push (lower_standard r) 0, push (lower_infinitesimal r) 0),
+        (push (upper_reason r) 0, push (upper_standard r) 0, push (upper_infinitesimal r) 0)))
+using lengths zeros
+proof (induct k arbitrary: lowers lower_standards lower_infinitesimals uppers upper_standards
+    upper_infinitesimals)
+  case Zero
+  show ?case
+    by (simp add: bound_arrays.def)
+next
+  case (Suc m l ls li u us ui)
+  define v where v = default 0 (Vector.get variables (target + m))
+  define old where old = default 0 (Vector.get reasons (target + m))
+  define a where a = default 0 (Vector.get standards (target + m))
+  define e where e = default 0 (Vector.get infinitesimals (target + m))
+  have saved: c ≤ v ⇒ old = 0 ∧ a = 0 ∧ e = 0
+    using Suc.prems
+    by (auto simp: v_def old_def a_def e_def)
+  have pushed: set (push l 0) v old = push (set l v old) 0 ∧
+      set (push ls 0) v a = push (set ls v a) 0 ∧ set (push li 0) v e = push (set li v e) 0 ∧
+      set (push u 0) v old = push (set u v old) 0 ∧ set (push us 0) v a = push (set us v a) 0 ∧
+      set (push ui 0) v e = push (set ui v e) 0
+    using Suc.prems saved
+    by (auto intro!: get_extensionality simp: get_set get_push)
+  have earlier: ∀j. j < m ⇒ c ≤ default 0 (Vector.get variables (target + j)) ⇒
+      default 0 (Vector.get reasons (target + j)) = 0 ∧
+      default 0 (Vector.get standards (target + j)) = 0 ∧
+      default 0 (Vector.get infinitesimals (target + j)) = 0
+    using Suc.prems
+    by auto
+  show ?case
+    using Suc.hyps Suc.prems earlier pushed
+    by (cases (default False (Vector.get sides (target + m))))
+      (auto simp: v_def old_def a_def e_def)
+qed
+
+/// Undoing the records above `L` after pushing one more undoes the pushed
+/// record first and then those below it.
+lemma restore_pushed:
+  assumes shapes: VectorLaws.well_formed variables ∧ VectorLaws.well_formed sides ∧
+        VectorLaws.well_formed reasons ∧ VectorLaws.well_formed standards ∧
+        VectorLaws.well_formed infinitesimals
+      and sizes: Vector.size sides = Vector.size variables ∧
+        Vector.size reasons = Vector.size variables ∧
+        Vector.size standards = Vector.size variables ∧
+        Vector.size infinitesimals = Vector.size variables
+      and bound: L ≤ Vector.size variables
+    shows bound_arrays
+        (restore (Suc (Vector.size variables - L)) L m lowers lower_standards lower_infinitesimals
+           uppers upper_standards upper_infinitesimals (Vector.push variables v)
+           (Vector.push sides upper) (Vector.push reasons old) (Vector.push standards a)
+           (Vector.push infinitesimals e) starts) =
+      bound_arrays
+        (if upper then
+           restore (Vector.size variables - L) L m lowers lower_standards lower_infinitesimals
+             (set uppers v old) (set upper_standards v a) (set upper_infinitesimals v e) variables
+             sides reasons standards infinitesimals starts
+         else
+           restore (Vector.size variables - L) L m (set lowers v old) (set lower_standards v a)
+             (set lower_infinitesimals v e) uppers upper_standards upper_infinitesimals variables
+             sides reasons standards infinitesimals starts)
+proof -
+  define n where n = Vector.size variables
+  have split: L + (n - L) = n
+    using bound n_def
+    by omega
+  have top: Vector.get (Vector.push variables v) n = Just v ∧
+      Vector.get (Vector.push sides upper) n = Just upper ∧
+      Vector.get (Vector.push reasons old) n = Just old ∧
+      Vector.get (Vector.push standards a) n = Just a ∧
+      Vector.get (Vector.push infinitesimals e) n = Just e
+    using shapes sizes
+    by (simp add: VectorLaws.get_push n_def)
+  have below: ∀j. j < n - L ⇒
+      Vector.get (Vector.push variables v) (L + j) = Vector.get variables (L + j) ∧
+      Vector.get (Vector.push sides upper) (L + j) = Vector.get sides (L + j) ∧
+      Vector.get (Vector.push reasons old) (L + j) = Vector.get reasons (L + j) ∧
+      Vector.get (Vector.push standards a) (L + j) = Vector.get standards (L + j) ∧
+      Vector.get (Vector.push infinitesimals e) (L + j) = Vector.get infinitesimals (L + j)
+  proof -
+    have L + j ≠ n if j < n - L for j
+      using that bound n_def
+      by omega
+    then show ?thesis
+      using shapes sizes
+      by (auto simp: VectorLaws.get_push n_def)
+  qed
+  show ?thesis
+  proof (cases upper)
+    case True
+    have bound_arrays
+          (restore (n - L) L m lowers lower_standards lower_infinitesimals (set uppers v old)
+             (set upper_standards v a) (set upper_infinitesimals v e) (Vector.push variables v)
+             (Vector.push sides upper) (Vector.push reasons old) (Vector.push standards a)
+             (Vector.push infinitesimals e) starts) =
+        bound_arrays
+          (restore (n - L) L m lowers lower_standards lower_infinitesimals (set uppers v old)
+             (set upper_standards v a) (set upper_infinitesimals v e) variables sides reasons
+             standards infinitesimals starts)
+      using below
+      by (rule restore_reads)
+    then show ?thesis
+      using True split top
+      by (simp add: n_def)
+  next
+    case False
+    have bound_arrays
+          (restore (n - L) L m (set lowers v old) (set lower_standards v a)
+             (set lower_infinitesimals v e) uppers upper_standards upper_infinitesimals
+             (Vector.push variables v) (Vector.push sides upper) (Vector.push reasons old)
+             (Vector.push standards a) (Vector.push infinitesimals e) starts) =
+        bound_arrays
+          (restore (n - L) L m (set lowers v old) (set lower_standards v a)
+             (set lower_infinitesimals v e) uppers upper_standards upper_infinitesimals variables
+             sides reasons standards infinitesimals starts)
+      using below
+      by (rule restore_reads)
+    then show ?thesis
+      using False split top
+      by (simp add: n_def)
+  qed
+qed
+
+/// Restorations by the trail.
+section Restorations
+
+/// The number of records on the undo trail.
+def trail_length : bounds → ℕ where
+  trail_length b = Vector.size (undo_variable b)
+
+/// The length of the trail when level `j + 1` opened, to which backtracking
+/// to level `j` cuts the trail.
+def level_start : bounds → ℕ → ℕ where
+  level_start b j = default 0 (Vector.get (levels b) j)
+
+/// What the bounds store for variable `v`: the reason code and the standard
+/// and infinitesimal parts of its lower bound and of its upper bound, with
+/// zeros beyond the arrays, as every reading of the bounds takes them.
+def stored : bounds → ℕ → (ℕ × ℚ × ℚ) × (ℕ × ℚ × ℚ) where
+  stored b v =
+    ((default 0 (get (lower_reason b) v), default 0 (get (lower_standard b) v),
+      default 0 (get (lower_infinitesimal b) v)),
+     (default 0 (get (upper_reason b) v), default 0 (get (upper_standard b) v),
+      default 0 (get (upper_infinitesimal b) v)))
+
+/// Two bounds values hold the same bounds when they store the same bounds
+/// for every variable; their trails and levels may differ.
+def same_bounds : bounds → bounds → prop where
+  same_bounds b c = (∀v. stored b v = stored c v)
+
+/// The bounds that undoing the records of the trail of `b` above length `L`
+/// gives, latest first.
+def rewound : bounds → ℕ → bounds where
+  rewound b L =
+    restore (trail_length b - L) L (level b) (lower_reason b) (lower_standard b)
+      (lower_infinitesimal b) (upper_reason b) (upper_standard b) (upper_infinitesimal b)
+      (undo_variable b) (undo_upper b) (undo_reason b) (undo_standard b) (undo_infinitesimal b)
+      (levels b)
+
+/// The trail of `b` restores the bounds of `c` from length `L` when it is at
+/// least that long and undoing its records above `L` gives the bounds `c`
+/// holds.
+def restores : bounds → ℕ → bounds → prop where
+  restores b L c = (L ≤ trail_length b ∧ same_bounds (rewound b L) c)
+
+/// The bounds are well formed when their arrays and trail have the shapes
+/// that the operations build: the six bound arrays share one length and the
+/// five vectors of the trail one size, the open levels start at
+/// nondecreasing lengths of the trail no greater than its length, and each
+/// record of a variable beyond the arrays saves zeros.
+def well_formed : bounds → prop where
+  well_formed b =
+    (let c = length (lower_reason b) in
+     let n = trail_length b in
+     (length (lower_standard b) = c ∧ length (lower_infinitesimal b) = c ∧
+        length (upper_reason b) = c ∧ length (upper_standard b) = c ∧
+        length (upper_infinitesimal b) = c) ∧
+     (VectorLaws.well_formed (undo_variable b) ∧ VectorLaws.well_formed (undo_upper b) ∧
+        VectorLaws.well_formed (undo_reason b) ∧ VectorLaws.well_formed (undo_standard b) ∧
+        VectorLaws.well_formed (undo_infinitesimal b) ∧ VectorLaws.well_formed (levels b)) ∧
+     (Vector.size (undo_upper b) = n ∧ Vector.size (undo_reason b) = n ∧
+        Vector.size (undo_standard b) = n ∧ Vector.size (undo_infinitesimal b) = n) ∧
+     (∀j k. j ≤ k ⇒ k < level b ⇒ level_start b j ≤ level_start b k) ∧
+     (∀j. j < level b ⇒ level_start b j ≤ n) ∧
+     (∀i. i < n ⇒ c ≤ default 0 (Vector.get (undo_variable b) i) ⇒
+        default 0 (Vector.get (undo_reason b) i) = 0 ∧
+        default 0 (Vector.get (undo_standard b) i) = 0 ∧
+        default 0 (Vector.get (undo_infinitesimal b) i) = 0))
+
+/// The shape of the trail of well-formed bounds: its five vectors are
+/// well formed and share the trail's length.
+lemma well_formed_trail:
+  assumes well_formed b
+    shows (VectorLaws.well_formed (undo_variable b) ∧ VectorLaws.well_formed (undo_upper b) ∧
+        VectorLaws.well_formed (undo_reason b) ∧ VectorLaws.well_formed (undo_standard b) ∧
+        VectorLaws.well_formed (undo_infinitesimal b)) ∧
+      (Vector.size (undo_upper b) = Vector.size (undo_variable b) ∧
+        Vector.size (undo_reason b) = Vector.size (undo_variable b) ∧
+        Vector.size (undo_standard b) = Vector.size (undo_variable b) ∧
+        Vector.size (undo_infinitesimal b) = Vector.size (undo_variable b))
+using assms
+by (simp add: well_formed.def trail_length.def)
+
+/// Bounds with equal arrays hold the same bounds.
+lemma same_bounds_arrays:
+  assumes bound_arrays b = bound_arrays c
+    shows same_bounds b c
+using assms
+by (simp add: bound_arrays.def same_bounds.def stored.def)
+
+/// The trail restores the present bounds from its present length.
+lemma restores_trail:
+  shows restores b (trail_length b) b
+by (simp add: restores.def rewound.def same_bounds.def stored.def)
+
+/// Assertions.
+section Assertions
+
+/// Asserting a lower bound either changes nothing or writes the new bound
+/// and pushes a record of the bound it replaces.
+lemma assert_lower_cases:
+  shows fst (assert_lower b v s d l) = b ∨
+    fst (assert_lower b v s d l) =
+      Bounds (set (lower_reason b) v (Suc l)) (set (lower_standard b) v s)
+        (set (lower_infinitesimal b) v d) (upper_reason b) (upper_standard b)
+        (upper_infinitesimal b) (Vector.push (undo_variable b) v) (Vector.push (undo_upper b) False)
+        (Vector.push (undo_reason b) (default 0 (get (lower_reason b) v)))
+        (Vector.push (undo_standard b) (default 0 (get (lower_standard b) v)))
+        (Vector.push (undo_infinitesimal b) (default 0 (get (lower_infinitesimal b) v))) (levels b)
+by (cases b) auto
+
+/// Asserting an upper bound either changes nothing or writes the new bound
+/// and pushes a record of the bound it replaces.
+lemma assert_upper_cases:
+  shows fst (assert_upper b v s d l) = b ∨
+    fst (assert_upper b v s d l) =
+      Bounds (lower_reason b) (lower_standard b) (lower_infinitesimal b)
+        (set (upper_reason b) v (Suc l)) (set (upper_standard b) v s)
+        (set (upper_infinitesimal b) v d) (Vector.push (undo_variable b) v)
+        (Vector.push (undo_upper b) True)
+        (Vector.push (undo_reason b) (default 0 (get (upper_reason b) v)))
+        (Vector.push (undo_standard b) (default 0 (get (upper_standard b) v)))
+        (Vector.push (undo_infinitesimal b) (default 0 (get (upper_infinitesimal b) v))) (levels b)
+by (cases b) auto
+
+/// Pushing a record onto the trail keeps every restoration the trail
+/// provides, when undoing the record turns the new bound arrays back into
+/// the old.
+lemma restores_record:
+  assumes formed: well_formed b
+      and restoring: restores b L c
+      and trail: undo_variable b' = Vector.push (undo_variable b) v ∧
+        undo_upper b' = Vector.push (undo_upper b) upper ∧
+        undo_reason b' = Vector.push (undo_reason b) old ∧
+        undo_standard b' = Vector.push (undo_standard b) a ∧
+        undo_infinitesimal b' = Vector.push (undo_infinitesimal b) e ∧ levels b' = levels b
+      and undone: (if upper then
+          ((lower_reason b', lower_standard b', lower_infinitesimal b'),
+           (set (upper_reason b') v old, set (upper_standard b') v a,
+            set (upper_infinitesimal b') v e))
+        else
+          ((set (lower_reason b') v old, set (lower_standard b') v a,
+            set (lower_infinitesimal b') v e),
+           (upper_reason b', upper_standard b', upper_infinitesimal b'))) =
+        bound_arrays b
+    shows restores b' L c
+proof -
+  have bound: L ≤ Vector.size (undo_variable b)
+    using restoring
+    by (simp add: restores.def trail_length.def)
+  have shapes: (VectorLaws.well_formed (undo_variable b) ∧ VectorLaws.well_formed (undo_upper b) ∧
+        VectorLaws.well_formed (undo_reason b) ∧ VectorLaws.well_formed (undo_standard b) ∧
+        VectorLaws.well_formed (undo_infinitesimal b)) ∧
+      (Vector.size (undo_upper b) = Vector.size (undo_variable b) ∧
+        Vector.size (undo_reason b) = Vector.size (undo_variable b) ∧
+        Vector.size (undo_standard b) = Vector.size (undo_variable b) ∧
+        Vector.size (undo_infinitesimal b) = Vector.size (undo_variable b))
+    using formed
+    by (rule well_formed_trail)
+  have count: Suc (Vector.size (undo_variable b)) - L = Suc (Vector.size (undo_variable b) - L)
+    using bound
+    by omega
+  have same_bounds (rewound b' L) (rewound b L)
+  proof (rule same_bounds_arrays)
+    show bound_arrays (rewound b' L) = bound_arrays (rewound b L)
+      using restore_pushed[of (undo_variable b) (undo_upper b) (undo_reason b) (undo_standard b)
+          (undo_infinitesimal b) L] shapes bound count trail undone
+      by (cases upper) (auto simp: rewound.def trail_length.def level.def bound_arrays.def)
+  qed
+  then show ?thesis
+    using restoring bound shapes trail
+    by (auto simp: restores.def same_bounds.def trail_length.def intro: le_trans)
+qed
+
+/// Asserting a lower bound keeps every restoration the trail provides: a
+/// tighter bound pushes the record that undoes its write.
+lemma restores_assert_lower:
+  assumes formed: well_formed b
+      and restoring: restores b L c
+    shows restores (fst (assert_lower b v s d l)) L c
+proof -
+  define old where old = default 0 (get (lower_reason b) v)
+  define a where a = default 0 (get (lower_standard b) v)
+  define e where e = default 0 (get (lower_infinitesimal b) v)
+  define b' where b' =
+    Bounds (set (lower_reason b) v (Suc l)) (set (lower_standard b) v s)
+      (set (lower_infinitesimal b) v d) (upper_reason b) (upper_standard b) (upper_infinitesimal b)
+      (Vector.push (undo_variable b) v) (Vector.push (undo_upper b) False)
+      (Vector.push (undo_reason b) old) (Vector.push (undo_standard b) a)
+      (Vector.push (undo_infinitesimal b) e) (levels b)
+  have trail: undo_variable b' = Vector.push (undo_variable b) v ∧
+      undo_upper b' = Vector.push (undo_upper b) False ∧
+      undo_reason b' = Vector.push (undo_reason b) old ∧
+      undo_standard b' = Vector.push (undo_standard b) a ∧
+      undo_infinitesimal b' = Vector.push (undo_infinitesimal b) e ∧ levels b' = levels b
+    by (simp add: b'_def)
+  have set (lower_reason b) v old = lower_reason b
+    by (cases (get (lower_reason b) v)) (auto simp: old_def set_get set_outside get_none_iff)
+  moreover have set (lower_standard b) v a = lower_standard b
+    by (cases (get (lower_standard b) v)) (auto simp: a_def set_get set_outside get_none_iff)
+  moreover have set (lower_infinitesimal b) v e = lower_infinitesimal b
+    by (cases (get (lower_infinitesimal b) v)) (auto simp: e_def set_get set_outside get_none_iff)
+  ultimately have undone: (if False then
+        ((lower_reason b', lower_standard b', lower_infinitesimal b'),
+         (set (upper_reason b') v old, set (upper_standard b') v a,
+          set (upper_infinitesimal b') v e))
+      else
+        ((set (lower_reason b') v old, set (lower_standard b') v a,
+          set (lower_infinitesimal b') v e),
+         (upper_reason b', upper_standard b', upper_infinitesimal b'))) =
+      bound_arrays b
+    by (simp add: b'_def bound_arrays.def)
+  have restores b' L c
+    using formed restoring trail undone
+    by (rule restores_record)
+  then show ?thesis
+    using assert_lower_cases[of b v s d l] restoring
+    by (auto simp: b'_def old_def a_def e_def)
+qed
+
+/// Asserting an upper bound keeps every restoration the trail provides: a
+/// tighter bound pushes the record that undoes its write.
+lemma restores_assert_upper:
+  assumes formed: well_formed b
+      and restoring: restores b L c
+    shows restores (fst (assert_upper b v s d l)) L c
+proof -
+  define old where old = default 0 (get (upper_reason b) v)
+  define a where a = default 0 (get (upper_standard b) v)
+  define e where e = default 0 (get (upper_infinitesimal b) v)
+  define b' where b' =
+    Bounds (lower_reason b) (lower_standard b) (lower_infinitesimal b)
+      (set (upper_reason b) v (Suc l)) (set (upper_standard b) v s)
+      (set (upper_infinitesimal b) v d)
+      (Vector.push (undo_variable b) v) (Vector.push (undo_upper b) True)
+      (Vector.push (undo_reason b) old) (Vector.push (undo_standard b) a)
+      (Vector.push (undo_infinitesimal b) e) (levels b)
+  have trail: undo_variable b' = Vector.push (undo_variable b) v ∧
+      undo_upper b' = Vector.push (undo_upper b) True ∧
+      undo_reason b' = Vector.push (undo_reason b) old ∧
+      undo_standard b' = Vector.push (undo_standard b) a ∧
+      undo_infinitesimal b' = Vector.push (undo_infinitesimal b) e ∧ levels b' = levels b
+    by (simp add: b'_def)
+  have set (upper_reason b) v old = upper_reason b
+    by (cases (get (upper_reason b) v)) (auto simp: old_def set_get set_outside get_none_iff)
+  moreover have set (upper_standard b) v a = upper_standard b
+    by (cases (get (upper_standard b) v)) (auto simp: a_def set_get set_outside get_none_iff)
+  moreover have set (upper_infinitesimal b) v e = upper_infinitesimal b
+    by (cases (get (upper_infinitesimal b) v)) (auto simp: e_def set_get set_outside get_none_iff)
+  ultimately have undone: (if True then
+        ((lower_reason b', lower_standard b', lower_infinitesimal b'),
+         (set (upper_reason b') v old, set (upper_standard b') v a,
+          set (upper_infinitesimal b') v e))
+      else
+        ((set (lower_reason b') v old, set (lower_standard b') v a,
+          set (lower_infinitesimal b') v e),
+         (upper_reason b', upper_standard b', upper_infinitesimal b'))) =
+      bound_arrays b
+    by (simp add: b'_def bound_arrays.def)
+  have restores b' L c
+    using formed restoring trail undone
+    by (rule restores_record)
+  then show ?thesis
+    using assert_upper_cases[of b v s d l] restoring
+    by (auto simp: b'_def old_def a_def e_def)
+qed
+
+/// Opening levels and adding variables.
+section Levels and variables
+
+/// Undoing the same records into the same arrays restores the same bounds.
+lemma restores_rewound:
+  assumes restoring: restores b L c
+      and long: L ≤ trail_length b'
+      and same: bound_arrays (rewound b' L) = bound_arrays (rewound b L)
+    shows restores b' L c
+using assms
+by (simp add: restores.def same_bounds.def stored.def bound_arrays.def)
+
+/// Opening a level keeps every restoration the trail provides.
+lemma restores_opened:
+  assumes restoring: restores b L c
+    shows restores (opened b) L c
+using restoring
+proof (rule restores_rewound)
+  show L ≤ trail_length (opened b)
+    using restoring
+    by (simp add: restores.def trail_length.def opened.def)
+  show bound_arrays (rewound (opened b) L) = bound_arrays (rewound b L)
+    by (cases b) (auto simp: rewound.def trail_length.def level.def opened.def intro: restore_reads)
+qed
+
+/// Opening a level makes the trail restore the present bounds from its
+/// present length, which the new level records.
+lemma opened_restores:
+  assumes formed: well_formed b
+    shows restores (opened b) (trail_length b) b ∧ level (opened b) = Suc (level b) ∧
+      level_start (opened b) (level b) = trail_length b ∧
+      (∀j. j < level b ⇒ level_start (opened b) j = level_start b j)
+proof -
+  have VectorLaws.well_formed (levels b)
+    using formed
+    by (simp add: well_formed.def)
+  then show ?thesis
+    using restores_opened[OF restores_trail[of b]]
+    by (auto simp: opened.def level.def level_start.def trail_length.def VectorLaws.get_push)
+qed
+
+/// The records above `L` lie below the length of the trail.
+lemma above_below:
+    fixes L n j : ℕ
+  assumes bound: L ≤ n
+      and above: j < n - L
+    shows L + j < n
+using bound above
+by omega
+
+/// Reading with a default after pushing that default reads as before.
+lemma default_get_push:
+  shows default x (get (push a x) v) = default x (get a v)
+proof (cases v = length a)
+  case True
+  have get a (length a) = Nothing
+    by (simp add: get_none_iff)
+  then show ?thesis
+    using True
+    by (simp add: get_push)
+next
+  case False
+  then show ?thesis
+    by (simp add: get_push)
+qed
+
+/// Adding a variable keeps every restoration the trail provides: undoing
+/// leaves the new variable without bounds.
+lemma restores_add_variable:
+  assumes formed: well_formed b
+      and restoring: restores b L c
+    shows restores (add_bound_variable b) L c
+proof -
+  define r where r = rewound b L
+  have bound: L ≤ trail_length b
+    using restoring
+    by (simp add: restores.def)
+  have lengths: length (lower_reason b) = length (lower_reason b) ∧
+      length (lower_standard b) = length (lower_reason b) ∧
+      length (lower_infinitesimal b) = length (lower_reason b) ∧
+      length (upper_reason b) = length (lower_reason b) ∧
+      length (upper_standard b) = length (lower_reason b) ∧
+      length (upper_infinitesimal b) = length (lower_reason b)
+    using formed
+    by (simp add: well_formed.def)
+  have zeros: ∀j. j < trail_length b - L ⇒
+      length (lower_reason b) ≤ default 0 (Vector.get (undo_variable b) (L + j)) ⇒
+      default 0 (Vector.get (undo_reason b) (L + j)) = 0 ∧
+      default 0 (Vector.get (undo_standard b) (L + j)) = 0 ∧
+      default 0 (Vector.get (undo_infinitesimal b) (L + j)) = 0
+    using formed bound above_below
+    by (auto simp: well_formed.def)
+  have pushed: bound_arrays (rewound (add_bound_variable b) L) =
+      ((push (lower_reason r) 0, push (lower_standard r) 0, push (lower_infinitesimal r) 0),
+       (push (upper_reason r) 0, push (upper_standard r) 0, push (upper_infinitesimal r) 0))
+    using restore_push[OF lengths zeros]
+    by (cases b) (simp add: rewound.def r_def trail_length.def level.def)
+  have same_bounds (rewound (add_bound_variable b) L) r
+  proof -
+    have lower_reason (rewound (add_bound_variable b) L) = push (lower_reason r) 0 ∧
+        lower_standard (rewound (add_bound_variable b) L) = push (lower_standard r) 0 ∧
+        lower_infinitesimal (rewound (add_bound_variable b) L) = push (lower_infinitesimal r) 0 ∧
+        upper_reason (rewound (add_bound_variable b) L) = push (upper_reason r) 0 ∧
+        upper_standard (rewound (add_bound_variable b) L) = push (upper_standard r) 0 ∧
+        upper_infinitesimal (rewound (add_bound_variable b) L) = push (upper_infinitesimal r) 0
+      using pushed
+      by (simp add: bound_arrays.def)
+    then show ?thesis
+      by (simp add: same_bounds.def stored.def default_get_push)
+  qed
+  moreover have L ≤ trail_length (add_bound_variable b)
+    using bound
+    by (cases b) (simp add: trail_length.def)
+  ultimately show ?thesis
+    using restoring
+    by (simp add: restores.def same_bounds.def r_def)
+qed
+
+/// Backtracking.
+section Backtracking
+
+/// Undoing cuts the trail at the target and the open levels at `n`.
+lemma restore_trail:
+  shows (let r =
+       restore k target n lowers lower_standards lower_infinitesimals uppers upper_standards
+         upper_infinitesimals variables sides reasons standards infinitesimals starts in
+     undo_variable r = Vector.truncate variables target ∧
+       undo_upper r = Vector.truncate sides target ∧
+       undo_reason r = Vector.truncate reasons target ∧
+       undo_standard r = Vector.truncate standards target ∧
+       undo_infinitesimal r = Vector.truncate infinitesimals target ∧
+       levels r = Vector.truncate starts n)
+proof (induct k arbitrary: lowers lower_standards lower_infinitesimals uppers upper_standards
+    upper_infinitesimals)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc m l ls li u us ui)
+  show ?case
+    using Suc.hyps
+    by (cases (default False (Vector.get sides (target + m)))) auto
+qed
+
+/// Backtracking to an open level undoes the records above the length of the
+/// trail when the next level opened.
+lemma backtracked_open:
+  assumes open_level: n < level b
+    shows backtracked b n =
+      restore (trail_length b - level_start b n) (level_start b n) n (lower_reason b)
+        (lower_standard b) (lower_infinitesimal b) (upper_reason b) (upper_standard b)
+        (upper_infinitesimal b) (undo_variable b) (undo_upper b) (undo_reason b) (undo_standard b)
+        (undo_infinitesimal b) (levels b)
+proof (cases b)
+  case (Bounds lowers lower_standards lower_infinitesimals uppers upper_standards
+      upper_infinitesimals variables sides reasons standards infinitesimals starts)
+  have (n <? Vector.size starts) = True
+    using open_level Bounds
+    by (simp add: level.def compare_less_true)
+  then show ?thesis
+    using Bounds
+    by (simp add: trail_length.def level_start.def)
+qed
+
+/// Backtracking to a level that is not open changes nothing.
+lemma backtracked_closed:
+  assumes closed: level b ≤ n
+    shows backtracked b n = b
+proof (cases b)
+  case (Bounds lowers lower_standards lower_infinitesimals uppers upper_standards
+      upper_infinitesimals variables sides reasons standards infinitesimals starts)
+  have (n <? Vector.size starts) = False
+    using closed Bounds
+    by (auto simp: level.def compare_less_true not_le_iff)
+  then show ?thesis
+    using Bounds
+    by simp
+qed
+
+/// Backtracking to an open level gives the bounds that the trail restores
+/// from the length it had when the next level opened.
+lemma backtracked_restores:
+  assumes open_level: n < level b
+      and restoring: restores b (level_start b n) c
+    shows same_bounds (backtracked b n) c
+proof -
+  have bound_arrays (backtracked b n) = bound_arrays (rewound b (level_start b n))
+    using open_level
+    by (auto simp: backtracked_open rewound.def level.def intro: restore_reads)
+  then have same_bounds (backtracked b n) (rewound b (level_start b n))
+    by (rule same_bounds_arrays)
+  then show ?thesis
+    using restoring
+    by (simp add: restores.def same_bounds.def)
+qed
+
+/// A truncated vector reads as before below the cut.
+lemma truncate_reads:
+  assumes below: i < k
+    shows Vector.get (Vector.truncate v k) i = Vector.get v i
+proof -
+  have (i <? k) = True
+    using below
+    by (simp add: compare_less_true)
+  then show ?thesis
+    by (simp add: VectorLaws.get_truncate)
+qed
+
+/// Truncating a vector at most to its size leaves that many entries.
+lemma truncate_size:
+  assumes short: k ≤ Vector.size v
+    shows Vector.size (Vector.truncate v k) = k
+proof (cases k < Vector.size v)
+  case True
+  then have (k <? Vector.size v) = True
+    by (simp add: compare_less_true)
+  then show ?thesis
+    by (simp add: VectorLaws.size_truncate)
+next
+  case False
+  then have k = Vector.size v
+    using short
+    by omega
+  then show ?thesis
+    by (simp add: VectorLaws.size_truncate compare_less_irreflexive)
+qed
+
+/// Backtracking keeps every restoration from a length no greater than the
+/// start of the level it returns to: the records it undoes lie above the
+/// records the restoration undoes after them.
+lemma restores_backtracked:
+  assumes formed: well_formed b
+      and restoring: restores b L c
+      and deeper: L ≤ level_start b m
+    shows restores (backtracked b m) L c
+proof (cases level b ≤ m)
+  case True
+  then show ?thesis
+    using restoring
+    by (simp add: backtracked_closed)
+next
+  case False
+  then have open_level: m < level b
+    by (simp add: not_le_less)
+  define t where t = level_start b m
+  define B where B = backtracked b m
+  have below: t ≤ trail_length b
+    using formed open_level
+    by (simp add: well_formed.def t_def)
+  have split: t - L + (trail_length b - t) = trail_length b - L
+    using deeper below t_def
+    by omega
+  have rejoin: L + (t - L) = t
+    using deeper t_def
+    by omega
+  have shape: B =
+      restore (trail_length b - t) t m (lower_reason b) (lower_standard b) (lower_infinitesimal b)
+        (upper_reason b) (upper_standard b) (upper_infinitesimal b) (undo_variable b)
+        (undo_upper b) (undo_reason b) (undo_standard b) (undo_infinitesimal b) (levels b)
+    using open_level
+    by (simp add: B_def t_def backtracked_open)
+  have cut: undo_variable B = Vector.truncate (undo_variable b) t ∧
+      undo_upper B = Vector.truncate (undo_upper b) t ∧
+      undo_reason B = Vector.truncate (undo_reason b) t ∧
+      undo_standard B = Vector.truncate (undo_standard b) t ∧
+      undo_infinitesimal B = Vector.truncate (undo_infinitesimal b) t
+    using restore_trail
+    by (simp add: shape)
+  have long: trail_length B = t
+    using cut below
+    by (simp add: trail_length.def truncate_size)
+  have early: ∀j. j < t - L ⇒ L + j < t
+    using deeper t_def
+    by omega
+  have kept: ∀j. j < t - L ⇒
+      Vector.get (undo_variable B) (L + j) = Vector.get (undo_variable b) (L + j) ∧
+      Vector.get (undo_upper B) (L + j) = Vector.get (undo_upper b) (L + j) ∧
+      Vector.get (undo_reason B) (L + j) = Vector.get (undo_reason b) (L + j) ∧
+      Vector.get (undo_standard B) (L + j) = Vector.get (undo_standard b) (L + j) ∧
+      Vector.get (undo_infinitesimal B) (L + j) = Vector.get (undo_infinitesimal b) (L + j)
+    using cut early
+    by (auto simp: truncate_reads)
+  have bound_arrays (rewound B L) =
+      bound_arrays
+        (restore (t - L) L m (lower_reason B) (lower_standard B) (lower_infinitesimal B)
+           (upper_reason B) (upper_standard B) (upper_infinitesimal B) (undo_variable b)
+           (undo_upper b) (undo_reason b) (undo_standard b) (undo_infinitesimal b) (levels b))
+    using kept long
+    by (auto simp: rewound.def intro: restore_reads)
+  also have ... =
+      bound_arrays
+        (restore (t - L + (trail_length b - t)) L m (lower_reason b) (lower_standard b)
+           (lower_infinitesimal b) (upper_reason b) (upper_standard b) (upper_infinitesimal b)
+           (undo_variable b) (undo_upper b) (undo_reason b) (undo_standard b)
+           (undo_infinitesimal b) (levels b))
+    using rejoin
+    by (simp add: restore_split shape)
+  also have ... = bound_arrays (rewound b L)
+    using split
+    by (auto simp: rewound.def intro: restore_reads)
+  finally have same: bound_arrays (rewound B L) = bound_arrays (rewound b L)
+    by (exact this)
+  have reach: L ≤ trail_length B
+    using deeper long t_def
+    by simp
+  have restores B L c
+    using restoring reach same
+    by (rule restores_rewound)
+  then show ?thesis
+    by (simp add: B_def)
+qed
+
+/// Shapes.
+section Shapes
+
+/// The empty bounds are well formed.
+lemma well_formed_empty_bounds:
+  shows well_formed empty_bounds
+by (simp add: well_formed.def empty_bounds.def trail_length.def level.def Vector.empty.def
+    VectorLaws.well_formed.def Vector.capacity.def)
+
+/// Adding a variable keeps the bounds well formed: the new variable lies
+/// beyond every record.
+lemma well_formed_add_variable:
+  assumes formed: well_formed b
+    shows well_formed (add_bound_variable b)
+proof -
+  define c where c = length (lower_reason b)
+  have fields: lower_reason (add_bound_variable b) = push (lower_reason b) 0 ∧
+      lower_standard (add_bound_variable b) = push (lower_standard b) 0 ∧
+      lower_infinitesimal (add_bound_variable b) = push (lower_infinitesimal b) 0 ∧
+      upper_reason (add_bound_variable b) = push (upper_reason b) 0 ∧
+      upper_standard (add_bound_variable b) = push (upper_standard b) 0 ∧
+      upper_infinitesimal (add_bound_variable b) = push (upper_infinitesimal b) 0 ∧
+      undo_variable (add_bound_variable b) = undo_variable b ∧
+      undo_upper (add_bound_variable b) = undo_upper b ∧
+      undo_reason (add_bound_variable b) = undo_reason b ∧
+      undo_standard (add_bound_variable b) = undo_standard b ∧
+      undo_infinitesimal (add_bound_variable b) = undo_infinitesimal b ∧
+      levels (add_bound_variable b) = levels b
+    by (cases b) simp
+  have zeros: ∀i. i < trail_length b ⇒ c ≤ default 0 (Vector.get (undo_variable b) i) ⇒
+      default 0 (Vector.get (undo_reason b) i) = 0 ∧
+      default 0 (Vector.get (undo_standard b) i) = 0 ∧
+      default 0 (Vector.get (undo_infinitesimal b) i) = 0
+    using formed
+    by (simp add: well_formed.def c_def)
+  have widen: ∀x : ℕ. Suc c ≤ x ⇒ c ≤ x
+    by omega
+  have ∀i. i < trail_length b ⇒ Suc c ≤ default 0 (Vector.get (undo_variable b) i) ⇒
+      default 0 (Vector.get (undo_reason b) i) = 0 ∧
+      default 0 (Vector.get (undo_standard b) i) = 0 ∧
+      default 0 (Vector.get (undo_infinitesimal b) i) = 0
+    using zeros widen
+    by blast
+  then show ?thesis
+    using formed fields
+    by (simp add: well_formed.def trail_length.def level.def level_start.def c_def)
+qed
+
+/// Pushing a record onto the trail of well-formed bounds, with bound arrays
+/// of the same lengths, keeps the bounds well formed when a record of a
+/// variable beyond the arrays saves zeros.
+lemma well_formed_record:
+  assumes formed: well_formed b
+      and lengths: length (lower_reason b') = length (lower_reason b) ∧
+        length (lower_standard b') = length (lower_reason b) ∧
+        length (lower_infinitesimal b') = length (lower_reason b) ∧
+        length (upper_reason b') = length (lower_reason b) ∧
+        length (upper_standard b') = length (lower_reason b) ∧
+        length (upper_infinitesimal b') = length (lower_reason b)
+      and trail: undo_variable b' = Vector.push (undo_variable b) v ∧
+        undo_upper b' = Vector.push (undo_upper b) upper ∧
+        undo_reason b' = Vector.push (undo_reason b) old ∧
+        undo_standard b' = Vector.push (undo_standard b) a ∧
+        undo_infinitesimal b' = Vector.push (undo_infinitesimal b) e ∧ levels b' = levels b
+      and fresh: length (lower_reason b) ≤ v ⇒ old = 0 ∧ a = 0 ∧ e = 0
+    shows well_formed b'
+proof -
+  define c where c = length (lower_reason b)
+  define n where n = trail_length b
+  have shapes: VectorLaws.well_formed (undo_variable b) ∧ VectorLaws.well_formed (undo_reason b) ∧
+      VectorLaws.well_formed (undo_standard b) ∧ VectorLaws.well_formed (undo_infinitesimal b) ∧
+      Vector.size (undo_variable b) = n ∧ Vector.size (undo_reason b) = n ∧
+      Vector.size (undo_standard b) = n ∧ Vector.size (undo_infinitesimal b) = n
+    using formed
+    by (simp add: well_formed.def n_def trail_length.def)
+  have zeros: ∀i. i < n ⇒ c ≤ default 0 (Vector.get (undo_variable b) i) ⇒
+      default 0 (Vector.get (undo_reason b) i) = 0 ∧
+      default 0 (Vector.get (undo_standard b) i) = 0 ∧
+      default 0 (Vector.get (undo_infinitesimal b) i) = 0
+    using formed
+    by (simp add: well_formed.def c_def n_def)
+  have below: ∀i. i < n ⇒
+      Vector.get (Vector.push (undo_variable b) v) i = Vector.get (undo_variable b) i ∧
+      Vector.get (Vector.push (undo_reason b) old) i = Vector.get (undo_reason b) i ∧
+      Vector.get (Vector.push (undo_standard b) a) i = Vector.get (undo_standard b) i ∧
+      Vector.get (Vector.push (undo_infinitesimal b) e) i = Vector.get (undo_infinitesimal b) i
+  proof -
+    have i ≠ n if i < n for i
+      using that
+      by omega
+    then show ?thesis
+      using shapes
+      by (auto simp: VectorLaws.get_push)
+  qed
+  have top: Vector.get (Vector.push (undo_variable b) v) n = Just v ∧
+      Vector.get (Vector.push (undo_reason b) old) n = Just old ∧
+      Vector.get (Vector.push (undo_standard b) a) n = Just a ∧
+      Vector.get (Vector.push (undo_infinitesimal b) e) n = Just e
+    using shapes
+    by (simp add: VectorLaws.get_push)
+  have ∀i. i < n ⇒
+      c ≤ default 0 (Vector.get (Vector.push (undo_variable b) v) i) ⇒
+      default 0 (Vector.get (Vector.push (undo_reason b) old) i) = 0 ∧
+      default 0 (Vector.get (Vector.push (undo_standard b) a) i) = 0 ∧
+      default 0 (Vector.get (Vector.push (undo_infinitesimal b) e) i) = 0
+    using zeros below
+    by auto
+  moreover have c ≤ default 0 (Vector.get (Vector.push (undo_variable b) v) n) ⇒
+      default 0 (Vector.get (Vector.push (undo_reason b) old) n) = 0 ∧
+      default 0 (Vector.get (Vector.push (undo_standard b) a) n) = 0 ∧
+      default 0 (Vector.get (Vector.push (undo_infinitesimal b) e) n) = 0
+  proof (cases c ≤ v)
+    case True
+    then have old = 0 ∧ a = 0 ∧ e = 0
+      using fresh
+      by (simp add: c_def)
+    then show ?thesis
+      using top
+      by simp
+  next
+    case False
+    then show ?thesis
+      using top
+      by simp
+  qed
+  ultimately have records: ∀i. i < Suc n ⇒
+      c ≤ default 0 (Vector.get (Vector.push (undo_variable b) v) i) ⇒
+      default 0 (Vector.get (Vector.push (undo_reason b) old) i) = 0 ∧
+      default 0 (Vector.get (Vector.push (undo_standard b) a) i) = 0 ∧
+      default 0 (Vector.get (Vector.push (undo_infinitesimal b) e) i) = 0
+    by (simp only: all_less_suc)
+  have ∀j. j < level b ⇒ level_start b j ≤ Suc n
+    using formed
+    by (simp add: well_formed.def n_def le_suc_iff)
+  then show ?thesis
+    using formed lengths trail records
+    by (auto simp: well_formed.def trail_length.def level.def level_start.def c_def n_def
+      intro: VectorLaws.well_formed_push)
+qed
+
+/// Asserting a lower bound keeps the bounds well formed: a record of a
+/// variable beyond the arrays saves the zeros read there.
+lemma well_formed_assert_lower:
+  assumes formed: well_formed b
+    shows well_formed (fst (assert_lower b v s d l))
+proof -
+  define old where old = default 0 (get (lower_reason b) v)
+  define a where a = default 0 (get (lower_standard b) v)
+  define e where e = default 0 (get (lower_infinitesimal b) v)
+  define b' where b' =
+    Bounds (set (lower_reason b) v (Suc l)) (set (lower_standard b) v s)
+      (set (lower_infinitesimal b) v d) (upper_reason b) (upper_standard b) (upper_infinitesimal b)
+      (Vector.push (undo_variable b) v) (Vector.push (undo_upper b) False)
+      (Vector.push (undo_reason b) old) (Vector.push (undo_standard b) a)
+      (Vector.push (undo_infinitesimal b) e) (levels b)
+  have lengths: length (lower_reason b') = length (lower_reason b) ∧
+      length (lower_standard b') = length (lower_reason b) ∧
+      length (lower_infinitesimal b') = length (lower_reason b) ∧
+      length (upper_reason b') = length (lower_reason b) ∧
+      length (upper_standard b') = length (lower_reason b) ∧
+      length (upper_infinitesimal b') = length (lower_reason b)
+    using formed
+    by (simp add: b'_def well_formed.def)
+  have trail: undo_variable b' = Vector.push (undo_variable b) v ∧
+      undo_upper b' = Vector.push (undo_upper b) False ∧
+      undo_reason b' = Vector.push (undo_reason b) old ∧
+      undo_standard b' = Vector.push (undo_standard b) a ∧
+      undo_infinitesimal b' = Vector.push (undo_infinitesimal b) e ∧ levels b' = levels b
+    by (simp add: b'_def)
+  have fresh: length (lower_reason b) ≤ v ⇒ old = 0 ∧ a = 0 ∧ e = 0
+  proof
+    assume beyond: length (lower_reason b) ≤ v
+    have get (lower_reason b) v = Nothing ∧ get (lower_standard b) v = Nothing ∧
+        get (lower_infinitesimal b) v = Nothing
+      using beyond formed
+      by (simp add: get_none_iff well_formed.def)
+    then show old = 0 ∧ a = 0 ∧ e = 0
+      by (simp add: old_def a_def e_def)
+  qed
+  have well_formed b'
+    using formed lengths trail fresh
+    by (rule well_formed_record)
+  then show ?thesis
+    using assert_lower_cases[of b v s d l] formed
+    by (auto simp: b'_def old_def a_def e_def)
+qed
+
+/// Asserting an upper bound keeps the bounds well formed: a record of a
+/// variable beyond the arrays saves the zeros read there.
+lemma well_formed_assert_upper:
+  assumes formed: well_formed b
+    shows well_formed (fst (assert_upper b v s d l))
+proof -
+  define old where old = default 0 (get (upper_reason b) v)
+  define a where a = default 0 (get (upper_standard b) v)
+  define e where e = default 0 (get (upper_infinitesimal b) v)
+  define b' where b' =
+    Bounds (lower_reason b) (lower_standard b) (lower_infinitesimal b)
+      (set (upper_reason b) v (Suc l)) (set (upper_standard b) v s)
+      (set (upper_infinitesimal b) v d)
+      (Vector.push (undo_variable b) v) (Vector.push (undo_upper b) True)
+      (Vector.push (undo_reason b) old) (Vector.push (undo_standard b) a)
+      (Vector.push (undo_infinitesimal b) e) (levels b)
+  have lengths: length (lower_reason b') = length (lower_reason b) ∧
+      length (lower_standard b') = length (lower_reason b) ∧
+      length (lower_infinitesimal b') = length (lower_reason b) ∧
+      length (upper_reason b') = length (lower_reason b) ∧
+      length (upper_standard b') = length (lower_reason b) ∧
+      length (upper_infinitesimal b') = length (lower_reason b)
+    using formed
+    by (simp add: b'_def well_formed.def)
+  have trail: undo_variable b' = Vector.push (undo_variable b) v ∧
+      undo_upper b' = Vector.push (undo_upper b) True ∧
+      undo_reason b' = Vector.push (undo_reason b) old ∧
+      undo_standard b' = Vector.push (undo_standard b) a ∧
+      undo_infinitesimal b' = Vector.push (undo_infinitesimal b) e ∧ levels b' = levels b
+    by (simp add: b'_def)
+  have fresh: length (lower_reason b) ≤ v ⇒ old = 0 ∧ a = 0 ∧ e = 0
+  proof
+    assume beyond: length (lower_reason b) ≤ v
+    have get (upper_reason b) v = Nothing ∧ get (upper_standard b) v = Nothing ∧
+        get (upper_infinitesimal b) v = Nothing
+      using beyond formed
+      by (simp add: get_none_iff well_formed.def)
+    then show old = 0 ∧ a = 0 ∧ e = 0
+      by (simp add: old_def a_def e_def)
+  qed
+  have well_formed b'
+    using formed lengths trail fresh
+    by (rule well_formed_record)
+  then show ?thesis
+    using assert_upper_cases[of b v s d l] formed
+    by (auto simp: b'_def old_def a_def e_def)
+qed
+
+/// Opening a level keeps the bounds well formed: the new level starts at
+/// the length of the trail, after every open level.
+lemma well_formed_opened:
+  assumes formed: well_formed b
+    shows well_formed (opened b)
+proof -
+  define n where n = trail_length b
+  define L where L = level b
+  have rising: ∀j k. j ≤ k ⇒ k < L ⇒ level_start b j ≤ level_start b k
+    using formed
+    by (simp add: well_formed.def L_def)
+  have starts: ∀j. j < L ⇒ level_start b j ≤ n
+    using formed
+    by (simp add: well_formed.def L_def n_def)
+  have shift: level (opened b) = Suc L ∧ level_start (opened b) L = n ∧
+      (∀j. j < L ⇒ level_start (opened b) j = level_start b j)
+    using opened_restores[OF formed]
+    by (simp add: L_def n_def)
+  have rising': ∀j k. j ≤ k ⇒ k < Suc L ⇒ level_start (opened b) j ≤ level_start (opened b) k
+  proof -
+    have level_start (opened b) j ≤ level_start (opened b) k if order: j ≤ k and bound: k < Suc L
+        for j k
+    proof (cases k = L)
+      case True
+      then have j = L ∨ j < L
+        using order
+        by omega
+      then show ?thesis
+        using True starts shift
+        by auto
+    next
+      case False
+      then have k < L ∧ j < L
+        using order bound
+        by omega
+      then show ?thesis
+        using order rising shift
+        by auto
+    qed
+    then show ?thesis
+      by blast
+  qed
+  have ∀j. j < L ⇒ level_start (opened b) j ≤ n
+    using starts shift
+    by auto
+  moreover have level_start (opened b) L ≤ n
+    using shift
+    by simp
+  ultimately have starts': ∀j. j < Suc L ⇒ level_start (opened b) j ≤ n
+    by (simp only: all_less_suc)
+  have fields: lower_reason (opened b) = lower_reason b ∧
+      lower_standard (opened b) = lower_standard b ∧
+      lower_infinitesimal (opened b) = lower_infinitesimal b ∧
+      upper_reason (opened b) = upper_reason b ∧ upper_standard (opened b) = upper_standard b ∧
+      upper_infinitesimal (opened b) = upper_infinitesimal b ∧
+      undo_variable (opened b) = undo_variable b ∧ undo_upper (opened b) = undo_upper b ∧
+      undo_reason (opened b) = undo_reason b ∧ undo_standard (opened b) = undo_standard b ∧
+      undo_infinitesimal (opened b) = undo_infinitesimal b ∧
+      levels (opened b) = Vector.push (levels b) n
+    by (simp add: opened.def n_def trail_length.def)
+  then show ?thesis
+    using formed rising' starts' shift
+    by (simp add: well_formed.def trail_length.def n_def L_def VectorLaws.well_formed_push)
+qed
+
+/// Backtracking to an open level cuts the trail at the start of that level
+/// and closes the levels above it.
+lemma backtracked_levels:
+  assumes formed: well_formed b
+      and open_level: n < level b
+    shows trail_length (backtracked b n) = level_start b n ∧ level (backtracked b n) = n ∧
+      (∀j. j < n ⇒ level_start (backtracked b n) j = level_start b j)
+proof -
+  have cut: levels (backtracked b n) = Vector.truncate (levels b) n ∧
+      undo_variable (backtracked b n) = Vector.truncate (undo_variable b) (level_start b n)
+    using open_level restore_trail
+    by (simp add: backtracked_open)
+  have level_start b n ≤ trail_length b
+    using formed open_level
+    by (simp add: well_formed.def)
+  moreover have n ≤ level b
+    using open_level
+    by omega
+  ultimately show ?thesis
+    using cut
+    by (simp add: trail_length.def level.def level_start.def truncate_size truncate_reads)
+qed
+
+/// Backtracking keeps the bounds well formed: undoing keeps the lengths of
+/// the arrays, and the records and levels that remain keep their shapes.
+lemma well_formed_backtracked:
+  assumes formed: well_formed b
+    shows well_formed (backtracked b n)
+proof (cases level b ≤ n)
+  case True
+  then show ?thesis
+    using formed
+    by (simp add: backtracked_closed)
+next
+  case False
+  then have open_level: n < level b
+    by (simp add: not_le_less)
+  define t where t = level_start b n
+  define B where B = backtracked b n
+  define c where c = length (lower_reason b)
+  have shape: B =
+      restore (trail_length b - t) t n (lower_reason b) (lower_standard b) (lower_infinitesimal b)
+        (upper_reason b) (upper_standard b) (upper_infinitesimal b) (undo_variable b)
+        (undo_upper b) (undo_reason b) (undo_standard b) (undo_infinitesimal b) (levels b)
+    using open_level
+    by (simp add: B_def t_def backtracked_open)
+  have lengths: length (lower_reason B) = c ∧ length (lower_standard B) = c ∧
+      length (lower_infinitesimal B) = c ∧ length (upper_reason B) = c ∧
+      length (upper_standard B) = c ∧ length (upper_infinitesimal B) = c
+    using formed restore_lengths
+    by (simp add: shape well_formed.def c_def)
+  have cut: undo_variable B = Vector.truncate (undo_variable b) t ∧
+      undo_upper B = Vector.truncate (undo_upper b) t ∧
+      undo_reason B = Vector.truncate (undo_reason b) t ∧
+      undo_standard B = Vector.truncate (undo_standard b) t ∧
+      undo_infinitesimal B = Vector.truncate (undo_infinitesimal b) t ∧
+      levels B = Vector.truncate (levels b) n
+    using restore_trail
+    by (simp add: shape)
+  have below: t ≤ trail_length b
+    using formed open_level
+    by (simp add: well_formed.def t_def)
+  have sizes: Vector.size (undo_upper B) = t ∧ Vector.size (undo_reason B) = t ∧
+      Vector.size (undo_standard B) = t ∧ Vector.size (undo_infinitesimal B) = t
+    using cut below formed
+    by (simp add: well_formed.def truncate_size)
+  have shapes: VectorLaws.well_formed (undo_variable B) ∧ VectorLaws.well_formed (undo_upper B) ∧
+      VectorLaws.well_formed (undo_reason B) ∧ VectorLaws.well_formed (undo_standard B) ∧
+      VectorLaws.well_formed (undo_infinitesimal B) ∧ VectorLaws.well_formed (levels B)
+    using cut formed
+    by (simp add: well_formed.def VectorLaws.well_formed_truncate)
+  have closed: trail_length B = t ∧ level B = n ∧
+      (∀j. j < n ⇒ level_start B j = level_start b j)
+    using formed open_level
+    by (simp add: B_def t_def backtracked_levels)
+  have rising: ∀j k. j ≤ k ⇒ k < level b ⇒ level_start b j ≤ level_start b k
+    using formed
+    by (simp add: well_formed.def)
+  have rising': ∀j k. j ≤ k ⇒ k < n ⇒ level_start B j ≤ level_start B k
+  proof -
+    have level_start B j ≤ level_start B k if order: j ≤ k and bound: k < n for j k
+    proof -
+      have j < n ∧ k < level b
+        using order bound open_level
+        by omega
+      then show ?thesis
+        using order bound rising closed
+        by simp
+    qed
+    then show ?thesis
+      by blast
+  qed
+  have starts: ∀j. j < n ⇒ level_start B j ≤ t
+  proof -
+    have level_start B j ≤ t if bound: j < n for j
+    proof -
+      have j ≤ n
+        using bound
+        by omega
+      then show ?thesis
+        using bound open_level rising closed
+        by (simp add: t_def)
+    qed
+    then show ?thesis
+      by blast
+  qed
+  have zeros: ∀i. i < t ⇒ c ≤ default 0 (Vector.get (undo_variable B) i) ⇒
+      default 0 (Vector.get (undo_reason B) i) = 0 ∧
+      default 0 (Vector.get (undo_standard B) i) = 0 ∧
+      default 0 (Vector.get (undo_infinitesimal B) i) = 0
+  proof -
+    have default 0 (Vector.get (undo_reason B) i) = 0 ∧
+        default 0 (Vector.get (undo_standard B) i) = 0 ∧
+        default 0 (Vector.get (undo_infinitesimal B) i) = 0
+      if bound: i < t and big: c ≤ default 0 (Vector.get (undo_variable B) i) for i
+    proof -
+      have i < trail_length b
+        using bound below
+        by omega
+      then show ?thesis
+        using bound big formed cut
+        by (simp add: well_formed.def truncate_reads c_def)
+    qed
+    then show ?thesis
+      by blast
+  qed
+  have well_formed B
+    using lengths sizes shapes closed rising' starts zeros
+    by (simp add: well_formed.def c_def)
+  then show ?thesis
+    by (simp add: B_def)
+qed
+
+/// Saved bounds.
+section Saved bounds
+
+/// Bounds that hold the same bounds read the same bounds and reason codes.
+lemma same_bounds_reads:
+  assumes same: same_bounds b c
+    shows lower_code b v = lower_code c v ∧ upper_code b v = upper_code c v ∧
+      lower_bound b v = lower_bound c v ∧ upper_bound b v = upper_bound c v
+proof -
+  have stored b v = stored c v
+    using same
+    by (simp add: same_bounds.def)
+  then show ?thesis
+    by (simp add: stored.def lower_code.def upper_code.def lower_bound.def upper_bound.def)
+qed
+
+/// The bounds `b` can backtrack to the bounds `saved j` of each open level
+/// `j`, those held when level `j + 1` opened: they are well formed, and the
+/// trail restores `saved j` from the length it had then.
+def backtrackable : bounds → (ℕ → bounds) → prop where
+  backtrackable b saved =
+    (well_formed b ∧ (∀j. j < level b ⇒ restores b (level_start b j) (saved j)))
+
+/// The empty bounds have no open level to backtrack to.
+lemma backtrackable_empty_bounds:
+  shows backtrackable empty_bounds saved
+proof -
+  have level empty_bounds = 0
+    by (simp add: empty_bounds.def level.def Vector.empty.def)
+  then show ?thesis
+    by (simp add: backtrackable.def well_formed_empty_bounds)
+qed
+
+/// Adding a variable keeps the bounds each open level backtracks to.
+lemma backtrackable_add_variable:
+  assumes able: backtrackable b saved
+    shows backtrackable (add_bound_variable b) saved
+proof -
+  have level (add_bound_variable b) = level b ∧
+      (∀j. level_start (add_bound_variable b) j = level_start b j)
+    by (cases b) (simp add: level.def level_start.def)
+  then show ?thesis
+    using able
+    by (simp add: backtrackable.def well_formed_add_variable restores_add_variable)
+qed
+
+/// Asserting a lower bound keeps the bounds each open level backtracks to.
+lemma backtrackable_assert_lower:
+  assumes able: backtrackable b saved
+    shows backtrackable (fst (assert_lower b v s d l)) saved
+proof -
+  have levels (fst (assert_lower b v s d l)) = levels b
+    using assert_lower_cases[of b v s d l]
+    by auto
+  then show ?thesis
+    using able
+    by (simp add: backtrackable.def level.def level_start.def well_formed_assert_lower
+      restores_assert_lower)
+qed
+
+/// Asserting an upper bound keeps the bounds each open level backtracks to.
+lemma backtrackable_assert_upper:
+  assumes able: backtrackable b saved
+    shows backtrackable (fst (assert_upper b v s d l)) saved
+proof -
+  have levels (fst (assert_upper b v s d l)) = levels b
+    using assert_upper_cases[of b v s d l]
+    by auto
+  then show ?thesis
+    using able
+    by (simp add: backtrackable.def level.def level_start.def well_formed_assert_upper
+      restores_assert_upper)
+qed
+
+/// Opening a level saves the present bounds as those the new level
+/// backtracks to.
+lemma backtrackable_opened:
+  assumes able: backtrackable b saved
+    shows backtrackable (opened b) saved(level b := b)
+proof -
+  have formed: well_formed b
+    using able
+    by (simp add: backtrackable.def)
+  have shift: restores (opened b) (trail_length b) b ∧ level (opened b) = Suc (level b) ∧
+      level_start (opened b) (level b) = trail_length b ∧
+      (∀j. j < level b ⇒ level_start (opened b) j = level_start b j)
+    using formed
+    by (rule opened_restores)
+  have ∀j. j < level b ⇒ restores (opened b) (level_start (opened b) j) (saved(level b := b) j)
+  proof -
+    have restores (opened b) (level_start (opened b) j) (saved(level b := b) j)
+      if below: j < level b for j
+    proof -
+      have restores b (level_start b j) (saved j)
+        using able below
+        by (simp add: backtrackable.def)
+      then have restores (opened b) (level_start b j) (saved j)
+        by (rule restores_opened)
+      moreover have j ≠ level b
+        using below
+        by omega
+      ultimately show ?thesis
+        using below shift
+        by simp
+    qed
+    then show ?thesis
+      by blast
+  qed
+  moreover have restores (opened b) (level_start (opened b) (level b))
+      (saved(level b := b) (level b))
+    using shift
+    by simp
+  ultimately have ∀j. j < Suc (level b) ⇒
+      restores (opened b) (level_start (opened b) j) (saved(level b := b) j)
+    by (simp only: all_less_suc)
+  then show ?thesis
+    using formed shift
+    by (simp add: backtrackable.def well_formed_opened)
+qed
+
+/// Backtracking keeps the bounds each remaining open level backtracks to.
+lemma backtrackable_backtracked:
+  assumes able: backtrackable b saved
+    shows backtrackable (backtracked b n) saved
+proof (cases level b ≤ n)
+  case True
+  then show ?thesis
+    using able
+    by (simp add: backtracked_closed)
+next
+  case False
+  then have open_level: n < level b
+    by (simp add: not_le_less)
+  have formed: well_formed b
+    using able
+    by (simp add: backtrackable.def)
+  have closed: trail_length (backtracked b n) = level_start b n ∧ level (backtracked b n) = n ∧
+      (∀j. j < n ⇒ level_start (backtracked b n) j = level_start b j)
+    using formed open_level
+    by (rule backtracked_levels)
+  have ∀j. j < n ⇒ restores (backtracked b n) (level_start (backtracked b n) j) (saved j)
+  proof -
+    have restores (backtracked b n) (level_start (backtracked b n) j) (saved j)
+      if below: j < n for j
+    proof -
+      have j ≤ n ∧ n < level b ∧ j < level b
+        using below open_level
+        by omega
+      then have restores b (level_start b j) (saved j) ∧ level_start b j ≤ level_start b n
+        using able formed
+        by (simp add: backtrackable.def well_formed.def)
+      then have restores (backtracked b n) (level_start b j) (saved j)
+        using formed
+        by (simp add: restores_backtracked)
+      then show ?thesis
+        using below closed
+        by simp
+    qed
+    then show ?thesis
+      by blast
+  qed
+  then show ?thesis
+    using formed closed
+    by (simp add: backtrackable.def well_formed_backtracked)
+qed
+
+/// Backtracking to an open level gives the bounds saved when the next level
+/// opened, and the bounds can still backtrack to every lower level.
+theorem backtracked_saved:
+  assumes able: backtrackable b saved
+      and open_level: n < level b
+    shows same_bounds (backtracked b n) (saved n) ∧ backtrackable (backtracked b n) saved
+proof -
+  have restores b (level_start b n) (saved n)
+    using able open_level
+    by (simp add: backtrackable.def)
+  then have same_bounds (backtracked b n) (saved n)
+    using open_level
+    by (simp add: backtracked_restores)
+  then show ?thesis
+    using able
+    by (simp add: backtrackable_backtracked)
+qed

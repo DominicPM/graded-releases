@@ -1,0 +1,441 @@
+/// Minimisation of learned clauses: dropping the literals that the others
+/// imply.
+///
+/// A literal of a first-UIP clause is redundant when the reason of its
+/// variable consists, apart from that variable's own literal, of literals
+/// that are implied by the clause: of the root level, in the clause, or
+/// redundant themselves (Sörensson and Biere, *Minimizing learned clauses*,
+/// 2009). The redundant literals can all be dropped at once. Reasons only
+/// mention variables assigned earlier, so each dropped literal follows, in
+/// trail order, from the literals that remain and the unit clauses of the
+/// root level, and the hint chain of the minimised clause
+/// ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Chain`]) walks through the
+/// reasons of the dropped variables.
+///
+/// The search for an implication is depth first and iterative ([`explore`]):
+/// it keeps the reason it is reading as arguments and pushes a frame only
+/// when it enters a reason. A variable whose reason is shown implied is
+/// marked [`removable`][`Logic.Propositional.SAT.CDCL.Analyse.Basic.removable`];
+/// when an exploration fails, the variable and every variable waiting for it
+/// are marked [`poison`][`Logic.Propositional.SAT.CDCL.Analyse.Basic.poison`].
+/// Each variable is thus explored once per conflict. The search gives up on
+/// a variable without exploring it ([`standing`]) when it is decided,
+/// assigned by an unexplained theory reason or at the conflict level, when
+/// no literal of the clause has its level, or when it was assigned before
+/// every literal of the clause at its level, since its reasons then lead
+/// back to the decision of its level. For the same reason the earliest
+/// literal of the clause at each level is kept, so minimisation keeps every
+/// level of the clause and its glue. The depth of the search is bounded by
+/// the option `minimise_depth`. Giving up only keeps a literal, so these
+/// tests never leave a dropped literal unjustified.
+theory Logic.Propositional.SAT.CDCL.Analyse.Minimise where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Sublists
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Order.Linear
+
+/// Marking the explored variables.
+section Marks
+
+/// Add the flag `f` to the marks of variable `v`, recording it as touched
+/// when it had none.
+def note : Array.array ℕ → Vector.vector ℕ → ℕ → ℕ → Array.array ℕ × Vector.vector ℕ where
+  note marks touched v f =
+    (let m = mark_of marks v in
+     let t = (if m == 0 then Vector.push touched v else touched) in
+     (Array.set marks v (flag m f), t))
+
+/// Mark the variables of the frames as poison.
+fun poison_frames : list (ℕ × ℕ × ℕ) → Array.array ℕ → Vector.vector ℕ →
+    Array.array ℕ × Vector.vector ℕ where
+  poison_frames [] marks touched = (marks, touched) |
+  poison_frames (frame # rest) marks touched =
+    (let (v, r, k) = frame in
+     let (m, t) = note marks touched v poison in
+     poison_frames rest m t)
+
+/// Searching for implications.
+section Exploration
+
+/// How variable `u`, met at depth `e` of a minimisation of a clause learned
+/// at level `d` by the analysis stamped `stamp`, stands: `1` when its literal
+/// is implied without exploring its reason, being of the root level, in the
+/// clause or known removable; `2` when the search gives up on it, being of
+/// level `d`, known poison, decided or assigned by an unexplained theory
+/// reason, of a level without literals in the clause, assigned before every
+/// literal of the clause at its level, or deeper than `limit`; and `0` when
+/// its reason must be explored.
+def standing : ℕ → ℕ → ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ →
+    Array.array ℕ → Array.array ℕ → ℕ → ℕ → ℕ where
+  standing d stamp limit levels reasons positions stamps firsts marks u e =
+    (let lv = Maybe.default 0 (Array.get levels u) in
+     let m = mark_of marks u in
+     if lv == 0 then 1
+     else if lv == d then 2
+     else if has m seen || has m removable then 1
+     else if has m poison then 2
+     else
+       (let r = Maybe.default 0 (Array.get reasons u) in
+        let p = Maybe.default 0 (Array.get positions u) in
+        let present = (Maybe.default 0 (Array.get stamps lv) == stamp) in
+        let first = Maybe.default 0 (Array.get firsts lv) in
+        if (r ≤? 1) || notb present || (p ≤? first) || (limit <? e) then 2 else 0))
+
+/// The minimisation walk, with fuel, reading literal `k` of the reason `r`
+/// of variable `v` at depth `e`; the frames hold the variables whose
+/// exploration waits for it, with their reasons and the literals to resume
+/// at. A variable whose reason is implied is marked removable and its
+/// parent resumes; when a literal is not, the variable and the waiting ones
+/// are marked poison. The result is the marks, the touched variables and
+/// whether the variable explored first is removable.
+fun explore : ℕ → ℕ → ℕ → ℕ → Arena.arena → Array.array ℕ → Array.array ℕ → Array.array ℕ →
+    Array.array ℕ → Array.array ℕ → ℕ → ℕ → ℕ → ℕ → list (ℕ × ℕ × ℕ) → Array.array ℕ →
+    Vector.vector ℕ → Array.array ℕ × Vector.vector ℕ × bool where
+  explore Zero d stamp limit a levels reasons positions stamps firsts v r k e frames marks touched =
+    (marks, touched, False) |
+  explore (Suc fuel) d stamp limit a levels reasons positions stamps firsts v r k e frames marks
+      touched =
+    (if k <? Arena.size a r then
+       (let u = variable (Arena.literal a r k) in
+        if u == v then
+          explore fuel d stamp limit a levels reasons positions stamps firsts v r (Suc k) e frames
+            marks touched
+        else
+          (let j = standing d stamp limit levels reasons positions stamps firsts marks u (Suc e) in
+           if j == 1 then
+             explore fuel d stamp limit a levels reasons positions stamps firsts v r (Suc k) e
+               frames marks touched
+           else if j == 2 then
+             (let (m, t) = poison_frames ((v, r, k) # frames) marks touched in (m, t, False))
+           else
+             (let reason = Maybe.default 0 (Array.get reasons u) in
+              explore fuel d stamp limit a levels reasons positions stamps firsts u reason 0
+                (Suc e) ((v, r, Suc k) # frames) marks touched)))
+     else
+       (let (m, t) = note marks touched v removable in
+        case frames of
+          [] ⇒ (m, t, True)
+        | frame # rest ⇒
+            (let (w, q, i) = frame in
+             explore fuel d stamp limit a levels reasons positions stamps firsts w q i (e - 1)
+               rest m t)))
+
+/// Noting a flag of the analysis keeps the seen variables.
+lemma note_keeps_seen:
+  assumes named: f = seen ∨ f = kept ∨ f = removable ∨ f = poison
+      and noted: note ms t v f = (ms', t')
+    shows keeps_seen ms ms'
+using noted keeps_seen_flag[OF named, of ms v]
+by (simp add: note.def)
+
+/// Marking the variables of frames poison keeps the seen variables.
+lemma poison_frames_keeps_seen:
+  assumes poisoned: poison_frames frames ms t = (ms', t')
+    shows keeps_seen ms ms'
+using poisoned
+proof (induct frames arbitrary: ms t)
+  case (Nil ms1 t1)
+  then show ?case
+    by (auto simp: keeps_seen_reflexive)
+next
+  case (Cons frame rest ms1 t1)
+  obtain v r k where split: frame = (v, r, k)
+    by (cases frame; auto)
+  obtain m t2 where noted: note ms1 t1 v poison = (m, t2)
+    by (cases (note ms1 t1 v poison); auto)
+  have named: poison = seen ∨ poison = kept ∨ poison = removable ∨ poison = poison
+    by simp
+  have onward: poison_frames rest m t2 = (ms', t')
+    using Cons.prems split noted
+    by simp
+  show ?case
+    using keeps_seen_transitive[OF note_keeps_seen[OF named noted]] Cons.IH onward
+    by blast
+qed
+
+/// A step of the minimisation walk at literal `k` of the clause at `r`,
+/// before its end, keeps the seen variables: it skips the literal, marks
+/// the frames poison or enters the reason of its variable.
+lemma explore_read_keeps_seen:
+  assumes test: (k <? Arena.size a r) = True
+      and later: ∀v1 r1 k1 e1 fr1 ms1 t1.
+        explore fuel d stamp limit a lvs rs ps sts fs v1 r1 k1 e1 fr1 ms1 t1 = (ms', t', found) ⇒
+        keeps_seen ms1 ms'
+      and result: explore (Suc fuel) d stamp limit a lvs rs ps sts fs v r k e frames ms t =
+        (ms', t', found)
+    shows keeps_seen ms ms'
+proof -
+  let ?u = variable (Arena.literal a r k)
+  let ?j = standing d stamp limit lvs rs ps sts fs ms ?u (Suc e)
+  show ?thesis
+  proof (cases (?u = v))
+    case True
+    have onward: explore fuel d stamp limit a lvs rs ps sts fs v r (Suc k) e frames ms t =
+        (ms', t', found)
+      using test True result
+      by simp
+    show ?thesis
+      using later onward
+      by blast
+  next
+    case False
+    have other: (?u == v) = False
+      using False
+      by simp
+    show ?thesis
+    proof (cases (?j = 1))
+      case True
+      have onward: explore fuel d stamp limit a lvs rs ps sts fs v r (Suc k) e frames ms t =
+          (ms', t', found)
+        using test other True result
+        by simp
+      show ?thesis
+        using later onward
+        by blast
+    next
+      case False
+      have unimplied: (?j == 1) = False
+        using False
+        by simp
+      show ?thesis
+      proof (cases (?j = 2))
+        case True
+        obtain m t2 where poisoned: poison_frames ((v, r, k) # frames) ms t = (m, t2)
+          by (cases (poison_frames ((v, r, k) # frames) ms t); auto)
+        have ended: (m, t2, False) = (ms', t', found)
+          using test other unimplied True poisoned result
+          by simp
+        show ?thesis
+          using ended poison_frames_keeps_seen[OF poisoned]
+          by simp
+      next
+        case False
+        have deeper: (?j == 2) = False
+          using False
+          by simp
+        have onward: explore fuel d stamp limit a lvs rs ps sts fs ?u
+            (Maybe.default 0 (Array.get rs ?u)) 0 (Suc e) ((v, r, Suc k) # frames) ms t =
+            (ms', t', found)
+          using test other unimplied deeper result
+          by simp
+        show ?thesis
+          using later onward
+          by blast
+      qed
+    qed
+  qed
+qed
+
+/// The minimisation walk keeps the seen variables: it only notes the flags
+/// removable and poison.
+lemma explore_keeps_seen:
+  assumes explored: explore fuel d stamp limit a lvs rs ps sts fs v r k e frames ms t =
+      (ms', t', found)
+    shows keeps_seen ms ms'
+using explored
+proof (induct fuel arbitrary: v r k e frames ms t)
+  case (Zero v1 r1 k1 e1 fr1 ms1 t1)
+  then show ?case
+    by (auto simp: keeps_seen_reflexive)
+next
+  case (Suc fuel1 v1 r1 k1 e1 fr1 ms1 t1)
+  have later: ∀v2 r2 k2 e2 fr2 ms2 t2.
+      explore fuel1 d stamp limit a lvs rs ps sts fs v2 r2 k2 e2 fr2 ms2 t2 = (ms', t', found) ⇒
+      keeps_seen ms2 ms'
+    using Suc.IH
+    by blast
+  show ?case
+  proof (cases (k1 <? Arena.size a r1))
+    case True
+    have test: (k1 <? Arena.size a r1) = True
+      using True
+      by simp
+    show ?thesis
+      by (rule explore_read_keeps_seen[OF test later Suc.prems])
+  next
+    case False
+    have test: (k1 <? Arena.size a r1) = False
+      using False
+      by simp
+    obtain m t2 where noted: note ms1 t1 v1 removable = (m, t2)
+      by (cases (note ms1 t1 v1 removable); auto)
+    have named: removable = seen ∨ removable = kept ∨ removable = removable ∨
+        removable = poison
+      by simp
+    have first: keeps_seen ms1 m
+      by (rule note_keeps_seen[OF named noted])
+    show ?thesis
+    proof (cases fr1)
+      case Nil
+      have ended: (m, t2, True) = (ms', t', found)
+        using test noted Nil Suc.prems
+        by simp
+      show ?thesis
+        using ended first
+        by simp
+    next
+      case (Cons frame rest)
+      obtain w q j where split: frame = (w, q, j)
+        by (cases frame; auto)
+      have onward: explore fuel1 d stamp limit a lvs rs ps sts fs w q j (e1 - 1) rest m t2 =
+          (ms', t', found)
+        using test noted Cons split Suc.prems
+        by simp
+      show ?thesis
+        using keeps_seen_transitive[OF first] later onward
+        by blast
+    qed
+  qed
+qed
+
+/// Minimising the learned clause.
+section Minimisation
+
+/// Whether the literal of variable `v` in a clause learned at level `d` is
+/// implied by the other literals: its level has another literal in the
+/// clause, assigned earlier, and the exploration of its reason, with fuel,
+/// succeeds.
+def redundant : ℕ → ℕ → ℕ → ℕ → Arena.arena → Array.array ℕ → Array.array ℕ → Array.array ℕ →
+    Array.array ℕ → Array.array ℕ → Array.array ℕ → ℕ → Array.array ℕ → Vector.vector ℕ →
+    Array.array ℕ × Vector.vector ℕ × bool where
+  redundant fuel d stamp limit a levels reasons positions stamps counts firsts v marks touched =
+    (let lv = Maybe.default 0 (Array.get levels v) in
+     let r = Maybe.default 0 (Array.get reasons v) in
+     let p = Maybe.default 0 (Array.get positions v) in
+     let c = Maybe.default 0 (Array.get counts lv) in
+     let first = Maybe.default 0 (Array.get firsts lv) in
+     if (r ≤? 1) || (c <? 2) || (p ≤? first) then (marks, touched, False)
+     else
+       explore fuel d stamp limit a levels reasons positions stamps firsts v r 0 0 [] marks touched)
+
+/// Drop the redundant literals of a clause learned at level `d`, keeping the
+/// order of the others, which are added to `kept` in reverse.
+fun drop_redundant : list ℕ → ℕ → ℕ → ℕ → ℕ → Arena.arena → Array.array ℕ → Array.array ℕ →
+    Array.array ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ →
+    Vector.vector ℕ → list ℕ → Array.array ℕ × Vector.vector ℕ × list ℕ where
+  drop_redundant [] fuel d stamp limit a levels reasons positions stamps counts firsts marks
+      touched kept =
+    (marks, touched, reverse kept) |
+  drop_redundant (l # ls) fuel d stamp limit a levels reasons positions stamps counts firsts marks
+      touched kept =
+    (let (m, t, implied) =
+       redundant fuel d stamp limit a levels reasons positions stamps counts firsts (variable l)
+         marks touched in
+     if implied then
+       drop_redundant ls fuel d stamp limit a levels reasons positions stamps counts firsts m t kept
+     else
+       drop_redundant ls fuel d stamp limit a levels reasons positions stamps counts firsts m t
+         (l # kept))
+
+/// Minimise a clause just learned by
+/// [`analyse`][`Logic.Propositional.SAT.CDCL.Analyse.Basic.analyse`], whose
+/// first literal is the complement of the unique implication point, by
+/// dropping the literals that the others imply. The result is the engine
+/// with the minimisation marks and the minimised clause.
+def minimise : solver τ γ → list ℕ → solver τ γ × list ℕ where
+  minimise s clause =
+    (case clause of
+       [] ⇒ (s, [])
+     | uip # rest ⇒
+         (let a = arena s in
+          let fuel = Arena.limit a + 2 ⋅ variables s + 2 in
+          let d = level s in
+          let stamp = Suc (conflicts (counts s)) in
+          let limit = minimise_depth (parameters s) in
+          let (m, t, kept) =
+            drop_redundant rest fuel d stamp limit a (levels s) (reasons s) (positions s)
+              (level_stamps s) (level_counts s) (level_firsts s) (marks s) (touched s) [] in
+          (with_analysis m t (level_stamps s) (level_counts s) (level_firsts s) s, uip # kept)))
+
+/// Dropping the redundant literals keeps the others in order: the result is
+/// the literals kept before, in order, followed by a sublist of the rest.
+lemma drop_redundant_sublist:
+  assumes dropped: drop_redundant ls fuel d stamp limit a lvs rs ps sts cns fs ms ts acc =
+      (ms', ts', out)
+    shows ∃ks. ks ∈ sublists ls ∧ out = reverse acc ++ ks
+using dropped
+proof (induct ls arbitrary: ms ts acc)
+  case (Nil ms1 ts1 acc1)
+  then show ?case
+    by (witness ([]); auto)
+next
+  case (Cons l rest ms1 ts1 acc1)
+  obtain m t implied where
+      tested: redundant fuel d stamp limit a lvs rs ps sts cns fs (variable l) ms1 ts1 =
+        (m, t, implied)
+    by (cases (redundant fuel d stamp limit a lvs rs ps sts cns fs (variable l) ms1 ts1); auto)
+  show ?case
+  proof (cases implied)
+    case True
+    have onward: drop_redundant rest fuel d stamp limit a lvs rs ps sts cns fs m t acc1 =
+        (ms', ts', out)
+      using tested True Cons.prems
+      by simp
+    obtain ks where sub: ks ∈ sublists rest
+        and named: out = reverse acc1 ++ ks
+      using Cons.IH onward
+      by blast
+    have ks ∈ sublists (l # rest)
+      using sub
+      by (simp add: member_append)
+    then show ?thesis
+      using named
+      by blast
+  next
+    case False
+    have onward: drop_redundant rest fuel d stamp limit a lvs rs ps sts cns fs m t (l # acc1) =
+        (ms', ts', out)
+      using tested False Cons.prems
+      by simp
+    obtain ks where sub: ks ∈ sublists rest
+        and named: out = reverse (l # acc1) ++ ks
+      using Cons.IH onward
+      by blast
+    have chosen: l # ks ∈ sublists (l # rest)
+      using sub
+      by (simp only: sublists.simps member_append list.member_map; blast)
+    have out = reverse acc1 ++ l # ks
+      using named
+      by simp
+    then show ?thesis
+      using chosen
+      by blast
+  qed
+qed
+
+/// Minimising a clause keeps its first literal and a sublist of the others.
+lemma minimise_sublist:
+  assumes minimised: minimise s (uip # ls) = (u, clause)
+    shows ∃ks. ks ∈ sublists ls ∧ clause = uip # ks
+proof -
+  let ?fuel = Arena.limit (arena s) + 2 ⋅ variables s + 2
+  let ?stamp = Suc (conflicts (counts s))
+  let ?limit = minimise_depth (parameters s)
+  obtain m t ks where
+      dropped: drop_redundant ls ?fuel (level s) ?stamp ?limit (arena s) (levels s) (reasons s)
+        (positions s) (level_stamps s) (level_counts s) (level_firsts s) (marks s) (touched s) [] =
+        (m, t, ks)
+    by (cases (drop_redundant ls ?fuel (level s) ?stamp ?limit (arena s) (levels s) (reasons s)
+        (positions s) (level_stamps s) (level_counts s) (level_firsts s) (marks s) (touched s) []);
+        auto)
+  have named: clause = uip # ks
+    using dropped minimised
+    by (simp add: minimise.def)
+  show ?thesis
+    using named drop_redundant_sublist[OF dropped]
+    by auto
+qed

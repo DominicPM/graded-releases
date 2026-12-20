@@ -1,0 +1,705 @@
+/// Big-number multiplication by a limb on the Sail-generated Arm specification.
+///
+/// [`mul_chain`] is a straight-line sequence of limb steps, one per limb of the
+/// multiplicand and low limb first. A step ([`mul_limb_code`]) runs four decoded
+/// instructions of the specification: MUL for the low product of the limb and
+/// the multiplier, ADDS to add the carry limb of the step below to it and set the
+/// flags, UMULH for their high product, and ADC with the zero register to add
+/// the carry out of that sum to the high product. The sum is a result limb, and
+/// the high product with the carry out is the carry limb of the next step. It
+/// describes the sequence without instruction fetch or the program counter, as
+/// [Addition][`theory@Language.AArch64.Examples.Bignum.Addition`] does.
+///
+/// [`mul_limbs`] computes the same limbs as pure words ([`mul_limb_step`]), and
+/// their value is the product of the multiplicand and the multiplier plus the
+/// incoming carry limb ([`mul_limbs_value`]). The carry out of the sum cannot
+/// overflow the high product, which is at most $2^{64} - 2$
+/// ([`mul_limb_step_value`]). The contract of one step
+/// ([`ResourceHeap.wp_multiply_limb_code`]) is composed from those of its
+/// instructions by sequencing and the frame rule, and the chain meets one on
+/// limbs by induction on their number ([`ResourceHeap.mul_chain_limbs`]).
+///
+/// The chain multiplies a natural number held in registers
+/// ([`ResourceHeap.mul_chain_product`]): from destinations, sources holding $a$,
+/// a multiplier $b$ and a carry limb $c$, it ends with the destinations holding
+/// $(ab + c) \bmod 2^{64k}$ and the carry register holding
+/// $\lfloor (ab + c) / 2^{64k} \rfloor$, the sources and multiplier unchanged
+/// and the scratch register and flags overwritten. Execution requires a choice
+/// handler that answers every choice, as the specification's unspecified values
+/// need ([`answers_choices`]).
+theory Language.AArch64.Examples.Bignum.ScalarMultiplication where
+
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.Numeral
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Semiring
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Computability.Imperative.Basic as Expression
+open import Data.List.Basic
+open import Data.Product.Basic
+open import Data.Word.Automation
+open import Data.Word.Bit
+open import Data.Word.Bytes
+open import Data.Word.Limbs
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.Assembly.Shift.Operand
+open import Language.AArch64.Examples.Bignum.Multiplication
+open import Language.AArch64.Examples.Bignum.Number
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Carry
+open import Language.AArch64.ProgramLogic.Instructions.AddSubtract.Carry
+open import Language.AArch64.ProgramLogic.Instructions.AddSubtract.ShiftedRegister
+open import Language.AArch64.ProgramLogic.Instructions.Multiply.Basic
+open import Language.AArch64.ProgramLogic.Instructions.Multiply.High
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Core
+open import Language.Sail.Basic
+open import Language.Sail.Sequential
+open import Language.Sail.Weakest
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// One limb of a multiplication by a limb: the limb times the multiplier has a
+/// low and a high word. The sum of the low word and the carry limb in is the
+/// result limb, and the carry limb out is the high word plus the carry out of
+/// that sum.
+def mul_limb_step : word 64 → word 64 → word 64 → word 64 × word 64 where
+  mul_limb_step x b h =
+    let (sum, flags) = add_with_carry (x ⋅ b) h 0 in
+     let high = (slice 64 ((resize x : word 128) ⋅ resize b) : word 64) in
+     (sum, fst (add_with_carry high 0 flags[1 : 1]))
+
+/// Multiply limbs, least significant first, by a limb from a carry limb: the
+/// result limbs and the last carry limb.
+fun mul_limbs : list (word 64) → word 64 → word 64 → list (word 64) × word 64 where
+  mul_limbs (x # xs) b h =
+    let (sum, carry) = mul_limb_step x b h in
+     let (sums, last) = mul_limbs xs b carry in
+     (sum # sums, last) |
+  mul_limbs xs b h = ([], h)
+
+/// A limb step computes the low word's sum and the carry limb from the adder,
+/// as the instructions do.
+lemma mul_limb_step_pair:
+  fixes x b h : word 64
+  shows mul_limb_step x b h =
+    (fst (add_with_carry (x ⋅ b) h 0),
+      fst (add_with_carry (slice 64 ((resize x : word 128) ⋅ resize b) : word 64) 0
+        (snd (add_with_carry (x ⋅ b) h 0))[1 : 1]))
+by (simp add: mul_limb_step.def let_in.def uncurry.def)
+
+/// The result limb and the carry limb out of a step hold the product of the
+/// limb and the multiplier plus the carry limb in: the high word is at most
+/// $2^{64} - 2$, so adding the carry out of the low sum to it does not wrap.
+lemma mul_limb_step_value:
+  fixes x b h : word 64
+  shows unsigned (fst (mul_limb_step x b h)) + 2 ^ 64 ⋅ unsigned (snd (mul_limb_step x b h)) =
+    unsigned x ⋅ unsigned b + unsigned h
+proof -
+  obtain sum flags where added: add_with_carry (x ⋅ b) h 0 = (sum, flags)
+    by (cases add_with_carry (x ⋅ b) h 0; auto)
+  let ?high = (slice 64 ((resize x : word 128) ⋅ resize b) : word 64)
+  have size: dimension_of (univ : set 64) = 64
+    by simp
+  have wd: width (x ⋅ b) = 64
+    by (simp add: width.def)
+  have wh: width ?high = 64
+    by (simp add: width.def)
+  have zero_bit: unsigned (0 : word 1) = 0
+    by simp
+  have zero_word: unsigned (0 : word 64) = 0
+    by simp
+  have modulus: (2 : ℕ) ^ 64 = 18446744073709551616
+    by evaluate
+  have first: unsigned sum + 2 ^ 64 ⋅ unsigned (flags[1 : 1] : word 1) =
+      unsigned (x ⋅ b) + unsigned h
+    using add_with_carry_carry_out[of (x ⋅ b) h 0]
+    by (simp only: added fst_pair snd_pair wd zero_bit; omega)
+  have low: unsigned (x ⋅ b) = unsigned x ⋅ unsigned b mod 2 ^ 64
+    by (simp only: unsigned_mul size)
+  have high: unsigned ?high = unsigned x ⋅ unsigned b div 2 ^ 64
+    by (rule unsigned_multiply_high)
+  have x_bound: unsigned x ≤ 18446744073709551615
+    using unsigned_less_modulus[of x]
+    by (simp only: width.def size modulus; omega)
+  have b_bound: unsigned b ≤ 18446744073709551615
+    using unsigned_less_modulus[of b]
+    by (simp only: width.def size modulus; omega)
+  have times_x: unsigned x ⋅ unsigned b ≤ unsigned x ⋅ 18446744073709551615
+    by (rule mul_le_mono_left[OF b_bound])
+  have times_b: 18446744073709551615 ⋅ unsigned x ≤
+      18446744073709551615 ⋅ 18446744073709551615
+    by (rule mul_le_mono_left[OF x_bound])
+  have carry_bit: unsigned (flags[1 : 1] : word 1) < 2
+    using one_bit_unsigned_cases[of (flags[1 : 1] : word 1)]
+    by omega
+  have second: unsigned (fst (add_with_carry ?high 0 flags[1 : 1])) +
+      2 ^ 64 ⋅ unsigned ((snd (add_with_carry ?high 0 flags[1 : 1]))[1 : 1] : word 1) =
+      unsigned ?high + unsigned (flags[1 : 1] : word 1)
+    using add_with_carry_carry_out[of ?high 0 (flags[1 : 1])]
+    by (simp only: wh zero_word; omega)
+  show ?thesis
+    using first second low high times_x times_b carry_bit
+    by (simp only: mul_limb_step.def added let_in.def uncurry_eq fst_pair snd_pair modulus; omega)
+qed
+
+/// The first limb's result leads the result limbs, and the rest multiply from
+/// its carry limb.
+lemma mul_limbs_cons:
+  fixes x b h : word 64
+  shows mul_limbs (x # xs) b h =
+    (fst (mul_limb_step x b h) # fst (mul_limbs xs b (snd (mul_limb_step x b h))),
+      snd (mul_limbs xs b (snd (mul_limb_step x b h))))
+by (simp add: mul_limbs.simps let_in.def uncurry.def)
+
+/// The result limbs are as many as the limbs multiplied.
+lemma mul_limbs_length:
+  fixes xs : list (word 64)
+    and b h : word 64
+  shows length (fst (mul_limbs xs b h)) = length xs
+proof (induct xs arbitrary: h)
+  case Nil
+  show ?case
+    by (simp add: mul_limbs.simps)
+next
+  case (Cons x rest)
+     fix incoming : word 64
+  show ?case
+    by (simp add: mul_limbs_cons Cons.IH)
+qed
+
+/// The result limbs and the last carry limb hold the product of the limbs and
+/// the multiplier plus the carry limb in:
+/// $\mathrm{value}(r) + 2^{64k} c' = \mathrm{value}(x)\,b + c$ for $k$ limbs.
+theorem mul_limbs_value:
+  fixes xs : list (word 64)
+    and b h : word 64
+  shows limbs_value (fst (mul_limbs xs b h)) +
+      2 ^ (64 ⋅ length xs) ⋅ unsigned (snd (mul_limbs xs b h)) =
+    limbs_value xs ⋅ unsigned b + unsigned h
+proof (induct xs arbitrary: h)
+  case Nil
+  show ?case
+    by (simp add: mul_limbs.simps)
+next
+  case (Cons x rest)
+     fix incoming : word 64
+  let ?step = mul_limb_step x b incoming
+  let ?tail = mul_limbs rest b (snd ?step)
+  have size: dimension_of (univ : set 64) = 64
+    by simp
+  have power: (2 : ℕ) ^ (64 ⋅ length (x # rest)) = 2 ^ 64 ⋅ 2 ^ (64 ⋅ length rest)
+    by (simp only: length.simps mul_suc power_add)
+  have step: unsigned (fst ?step) + 2 ^ 64 ⋅ unsigned (snd ?step) =
+      unsigned x ⋅ unsigned b + unsigned incoming
+    by (rule mul_limb_step_value)
+  have tail: limbs_value (fst ?tail) + 2 ^ (64 ⋅ length rest) ⋅ unsigned (snd ?tail) =
+      limbs_value rest ⋅ unsigned b + unsigned (snd ?step)
+    by (rule Cons.IH)
+  show ?case
+    using step tail
+    by (simp only: mul_limbs_cons fst_pair snd_pair limbs_value_cons size dimension_size.def
+      power; ring)
+qed
+
+/// The logical-shift-left encoding of the shift field is not the reserved
+/// encoding.
+lemma shift_left_defined:
+  shows (0 : word 2) ≠ 0b11
+proof -
+  have separated: x ≠ y if below: x < y for x y : word 2
+    using below
+    by auto
+  show ?thesis
+    by (rule separated; word)
+qed
+
+/// One limb step as decoded instructions: MUL into the scratch register `t`
+/// for the low word of the limb in `n` and the multiplier in `m`, ADDS into the
+/// destination `d` of that word and the carry limb in `h`, UMULH into `h` for
+/// the high word, and ADC of the zero register into `h` for the carry out of
+/// the sum.
+def mul_limb_code : word 5 → word 5 → word 5 → word 5 → word 5 → machine unit where
+  mul_limb_code d n m t h =
+    decode_madd t n 31 0 m 1 ≫
+      (decode_adds_shifted_register d t 0 h 0 1 0 1 ≫
+        (decode_umulh h n 31 m 1 ≫ decode_adc h h 31 0 0 1))
+
+/// A straight-line sequence of limb steps: the limbs in the registers `ns`,
+/// least significant first, are multiplied by the multiplier in `m` into the
+/// registers `ds`, with the scratch register `t` and the carry register `h`
+/// shared by all steps.
+fun mul_chain :
+    word 5 → word 5 → word 5 → list (word 5) → list (word 5) → machine unit where
+  mul_chain m t h (d # ds) (n # ns) = mul_limb_code d n m t h ≫ mul_chain m t h ds ns |
+  mul_chain m t h ds ns = pure ()
+
+context ResourceHeap where
+  include NumberNotation
+
+  /// Rewriting with these brings every product of the same assertions to one
+  /// normal form.
+  lemmas rearrangement =
+    Logic.separating_commutative Logic.separating_associative
+    Logic.separating_left_commutative
+
+  /// ADDS Xd, Xn, Xm, with no shift, adds two registers and sets the flags, and
+  /// the source registers are retained.
+  lemma wp_add_registers_flags:
+      fixes H : relation machine_request machine_response
+        and full q r : π
+        and d n m : word 5
+        and old x y : word 64
+        and nzcv : word 4
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: d ≠ 31
+        and left: n ≠ 31
+        and right: m ≠ 31
+      shows X d ↦[full] old ⋆ (X n ↦[q] x ⋆ X m ↦[r] y) ⋆ NZCV ↦[full] nzcv ⊢
+        𝒲𝒫[H, machine_interp full] sequential (decode_adds_shifted_register d n 0 m 0 1 0 1)
+          {λ_. X d ↦[full] fst (add_with_carry x y 0) ⋆ (X n ↦[q] x ⋆ X m ↦[r] y) ⋆
+            NZCV ↦[full] snd (add_with_carry x y 0)}
+  proof -
+    let ?sum = fst (add_with_carry x y 0)
+    let ?flags = snd (add_with_carry x y 0)
+    let ?sources = X n ↦[q] x ⋆ X m ↦[r] y
+    let ?pre = X d ↦[full] old ⋆ ?sources ⋆ NZCV ↦[full] nzcv
+    let ?post = X d ↦[full] ?sum ⋆ ?sources ⋆ NZCV ↦[full] ?flags
+    have enabled: ∃digits. H Choose (Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have first: ?pre ⊩[machine_interp full]
+        (x_operand (unsigned n) ∘ fst : configuration → word 64) = x
+      by (rule Logic.forces_right[OF Logic.forces_left[OF Logic.forces_left[OF
+        register_reads[OF left]]]])
+    have second: ?pre ⊩[machine_interp full]
+        (x_operand (unsigned m) ∘ fst : configuration → word 64) = y
+      by (rule Logic.forces_right[OF Logic.forces_left[OF Logic.forces_right[OF
+        register_reads[OF right]]]])
+    have unshifted: shifted_register 0 0 y = y
+      by (simp add: shifted_register.def)
+    have added: add_with_carry x (shifted_register 0 0 y) 0 = (?sum, ?flags)
+      by (simp only: unshifted; simp)
+    have continue: ?sources ⊢ X d ↦[full] ?sum ⋆ NZCV ↦[full] ?flags −∗ ?post
+      by (simp only: Logic.separating_adjunction[symmetric] rearrangement subset_refl)
+    have regrouped: ?pre = X d ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆ ?sources
+      by (simp only: rearrangement)
+    have consumed: ?pre ⊢ X d ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+        (X d ↦[full] ?sum ⋆ NZCV ↦[full] ?flags −∗ ?post)
+      by (simp only: regrouped;
+        rule Logic.separating_monotone[OF subset_refl
+          Logic.separating_monotone[OF subset_refl continue]])
+    show ?thesis
+      by (simp only: decode_adds_shifted_register_add;
+        rule wp_add_shifted_register_flags[where old = old and nzcv = nzcv,
+          OF enabled valid exclusive destination shift_left_defined first second added];
+        rule consumed)
+  qed
+
+  /// ADC Xd, Xd, XZR adds the carry flag to a register and leaves the flags.
+  lemma wp_add_carry_zero:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and d : word 5
+        and x : word 64
+        and nzcv : word 4
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: d ≠ 31
+      shows X d ↦[full] x ⋆ NZCV ↦[full] nzcv ⊢
+        𝒲𝒫[H, machine_interp full] sequential (decode_adc d d 31 0 0 1)
+          {λ_. X d ↦[full] fst (add_with_carry x 0 nzcv[1 : 1]) ⋆ NZCV ↦[full] nzcv}
+  proof -
+    let ?sum = fst (add_with_carry x 0 nzcv[1 : 1])
+    let ?pre = X d ↦[full] x ⋆ NZCV ↦[full] nzcv
+    let ?post = X d ↦[full] ?sum ⋆ NZCV ↦[full] nzcv
+    have enabled: ∃digits. H Choose (Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have first: ?pre ⊩[machine_interp full]
+        (x_operand (unsigned d) ∘ fst : configuration → word 64) = x
+      by (rule Logic.forces_left[OF register_reads[OF destination]])
+    have carried: ?pre ⊩[machine_interp full] (carry_bit ∘ fst) = nzcv[1 : 1]
+      by (rule Logic.forces_right[OF carry_reads])
+    have added: ?sum = ?sum
+      by refl
+    have continue: NZCV ↦[full] nzcv ⊢ X d ↦[full] ?sum −∗ ?post
+      by (simp only: Logic.separating_adjunction[symmetric]
+        Logic.separating_commutative subset_refl)
+    have consumed: ?pre ⊢ X d ↦[full] x ⋆ (X d ↦[full] ?sum −∗ ?post)
+      by (rule Logic.separating_monotone[OF subset_refl continue])
+    show ?thesis
+      by (rule wp_add_carry[where old = x and carry_in = nzcv[1 : 1],
+        OF enabled valid exclusive destination first zero_register_field_reads carried added];
+        rule consumed)
+  qed
+
+  /// One limb step: the destination takes the result limb, the scratch
+  /// register the low word and the carry register the carry limb out, while
+  /// the source limb and the multiplier are retained and the flags are those of
+  /// the sum of the low word and the carry limb in.
+  theorem wp_multiply_limb_code:
+      fixes H : relation machine_request machine_response
+        and full q r : π
+        and d n m t h : word 5
+        and old_destination x b old_scratch carry : word 64
+        and nzcv : word 4
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: d ≠ 31
+        and limb: n ≠ 31
+        and multiplier: m ≠ 31
+        and scratch: t ≠ 31
+        and carrying: h ≠ 31
+      shows X d ↦[full] old_destination ⋆ (X n ↦[q] x ⋆ X m ↦[r] b) ⋆
+          X t ↦[full] old_scratch ⋆ X h ↦[full] carry ⋆ NZCV ↦[full] nzcv ⊢
+        𝒲𝒫[H, machine_interp full] sequential (mul_limb_code d n m t h)
+          {λ_. X d ↦[full] fst (mul_limb_step x b carry) ⋆ (X n ↦[q] x ⋆ X m ↦[r] b) ⋆
+            X t ↦[full] (x ⋅ b) ⋆ X h ↦[full] snd (mul_limb_step x b carry) ⋆
+            NZCV ↦[full] snd (add_with_carry (x ⋅ b) carry 0)}
+  proof -
+    let ?S = X n ↦[q] x ⋆ X m ↦[r] b
+    let ?low = x ⋅ b
+    let ?high = (slice 64 ((resize x : word 128) ⋅ resize b) : word 64)
+    let ?sum = fst (add_with_carry ?low carry 0)
+    let ?flags = snd (add_with_carry ?low carry 0)
+    let ?upper = fst (add_with_carry ?high 0 ?flags[1 : 1])
+    let ?D = X d ↦[full] old_destination
+    let ?T = X t ↦[full] old_scratch
+    let ?H = X h ↦[full] carry
+    let ?N = NZCV ↦[full] nzcv
+    let ?A0 = ?D ⋆ ?S ⋆ ?T ⋆ ?H ⋆ ?N
+    let ?A1 = ?D ⋆ ?S ⋆ X t ↦[full] ?low ⋆ ?H ⋆ ?N
+    let ?A2 = X d ↦[full] ?sum ⋆ ?S ⋆ X t ↦[full] ?low ⋆ ?H ⋆ NZCV ↦[full] ?flags
+    let ?A3 = X d ↦[full] ?sum ⋆ ?S ⋆ X t ↦[full] ?low ⋆ X h ↦[full] ?high ⋆
+      NZCV ↦[full] ?flags
+    let ?A4 = X d ↦[full] ?sum ⋆ ?S ⋆ X t ↦[full] ?low ⋆ X h ↦[full] ?upper ⋆
+      NZCV ↦[full] ?flags
+    have low_step: ?A0 ⊢
+        𝒲𝒫[H, machine_interp full] sequential (decode_madd t n 31 0 m 1) {λ_. ?A1}
+      using Logic.program_weakest_framed[
+        OF wp_multiply_low[OF answers exclusive scratch limb multiplier,
+          where q = q and r = r and old = old_scratch and x = x and y = b],
+        where R = (?D ⋆ ?H ⋆ ?N)]
+      by (simp only: rearrangement)
+    have add_step: ?A1 ⊢
+        𝒲𝒫[H, machine_interp full] sequential (decode_adds_shifted_register d t 0 h 0 1 0 1) {λ_. ?A2}
+      using Logic.program_weakest_framed[
+        OF wp_add_registers_flags[OF answers exclusive destination scratch carrying,
+          where q = full and r = full and old = old_destination and x = ?low and y = carry and
+            nzcv = nzcv],
+        where R = ?S]
+      by (simp only: rearrangement)
+    have high_step: ?A2 ⊢
+        𝒲𝒫[H, machine_interp full] sequential (decode_umulh h n 31 m 1) {λ_. ?A3}
+      using Logic.program_weakest_framed[
+        OF wp_multiply_high[OF exclusive carrying limb multiplier,
+          where q = q and r = r and old = carry and x = x and y = b],
+        where R = (X d ↦[full] ?sum ⋆ X t ↦[full] ?low ⋆ NZCV ↦[full] ?flags)]
+      by (simp only: rearrangement)
+    have carry_step: ?A3 ⊢
+        𝒲𝒫[H, machine_interp full] sequential (decode_adc h h 31 0 0 1) {λ_. ?A4}
+      using Logic.program_weakest_framed[
+        OF wp_add_carry_zero[OF answers exclusive carrying, where x = ?high and nzcv = ?flags],
+        where R = (X d ↦[full] ?sum ⋆ ?S ⋆ X t ↦[full] ?low)]
+      by (simp only: rearrangement)
+    have composed: ?A0 ⊢
+        𝒲𝒫[H, machine_interp full] sequential (mul_limb_code d n m t h) {λ_. ?A4}
+      by (simp only: mul_limb_code.def;
+        rule Logic.weakest_sequential_sequence[OF low_step
+          Logic.weakest_sequential_sequence[OF add_step Logic.weakest_sequential_sequence[OF high_step carry_step]]])
+    show ?thesis
+      by (simp only: mul_limb_step_pair fst_pair snd_pair; rule composed)
+  qed
+
+  /// The chain of limb steps multiplies limbs: from destinations holding any
+  /// limbs, sources holding limbs `xs`, a multiplier `b` and a carry limb, the
+  /// destinations hold the result limbs of [`mul_limbs`], the carry register its
+  /// last carry limb, and the sources and multiplier are unchanged. The scratch
+  /// register and the flags hold some values.
+  lemma mul_chain_limbs:
+      fixes H : relation machine_request machine_response
+        and full q r : π
+        and m t h : word 5
+        and destinations sources : list (word 5)
+        and olds xs : list (word 64)
+        and b old_scratch carry : word 64
+        and nzcv : word 4
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and lengths: length sources = length destinations ∧ length olds = length destinations ∧
+          length xs = length destinations
+        and general_destinations: 31 ∉ destinations
+        and general_sources: 31 ∉ sources
+        and multiplier: m ≠ 31
+        and scratch: t ≠ 31
+        and carrying: h ≠ 31
+      shows limb_registers full destinations olds ⋆ limb_registers q sources xs ⋆
+          X m ↦[r] b ⋆ X t ↦[full] old_scratch ⋆ X h ↦[full] carry ⋆
+          NZCV ↦[full] nzcv ⊢
+        𝒲𝒫[H, machine_interp full] sequential (mul_chain m t h destinations sources)
+          {λ_. limb_registers full destinations (fst (mul_limbs xs b carry)) ⋆
+            limb_registers q sources xs ⋆ X m ↦[r] b ⋆ (∃ₐ result. X t ↦[full] result) ⋆
+            X h ↦[full] snd (mul_limbs xs b carry) ⋆ (∃ₐ flags. NZCV ↦[full] flags)}
+  using lengths general_destinations general_sources
+  proof (induct destinations arbitrary: sources olds xs old_scratch carry nzcv)
+    case (Nil no_sources no_olds no_xs ot incoming flags)
+    have empty: no_sources = [] ∧ no_olds = [] ∧ no_xs = []
+      using Nil.prems
+      by simp
+    have scratch_exists: X t ↦[full] ot ⊢ (∃ₐ result. X t ↦[full] result)
+      by (auto simp: subset.def)
+    have flags_exists: NZCV ↦[full] flags ⊢ (∃ₐ result. NZCV ↦[full] result)
+      by (auto simp: subset.def)
+    have returned: X m ↦[r] b ⋆ X t ↦[full] ot ⋆ X h ↦[full] incoming ⋆
+        NZCV ↦[full] flags ⊢
+        X m ↦[r] b ⋆ (∃ₐ result. X t ↦[full] result) ⋆ X h ↦[full] incoming ⋆
+          (∃ₐ result. NZCV ↦[full] result)
+      by (rule Logic.separating_monotone[OF subset_refl
+        Logic.separating_monotone[OF scratch_exists
+          Logic.separating_monotone[OF subset_refl flags_exists]]])
+    have waiting: limb_registers full [] [] ⋆ limb_registers q [] [] ⋆
+        X m ↦[r] b ⋆ X t ↦[full] ot ⋆ X h ↦[full] incoming ⋆ NZCV ↦[full] flags ⊢
+        𝒲𝒫[H, machine_interp full] sequential (pure ())
+          {λ_. limb_registers full [] (fst (mul_limbs [] b incoming)) ⋆
+            limb_registers q [] [] ⋆ X m ↦[r] b ⋆ (∃ₐ result. X t ↦[full] result) ⋆
+            X h ↦[full] snd (mul_limbs [] b incoming) ⋆ (∃ₐ result. NZCV ↦[full] result)}
+      by (simp only: sequential_pure mul_limbs.simps fst_pair snd_pair limb_registers_nil
+          Logic.separating_left_unit;
+        rule Logic.program_weakest_pure; rule returned)
+    show ?case
+      using waiting
+      by (simp only: empty mul_chain.simps)
+  next
+    case (Cons d rest)
+       fix all_sources : list (word 5)
+       and all_olds all_xs : list (word 64)
+       and ot incoming : word 64
+       and flags : word 4
+    assume all_lengths: length all_sources = length (d # rest) ∧
+          length all_olds = length (d # rest) ∧ length all_xs = length (d # rest)
+       and all_destinations: 31 ∉ d # rest
+       and all_sources_general: 31 ∉ all_sources
+    obtain n ns where sources_shape: all_sources = n # ns
+      using all_lengths
+      by (cases all_sources; auto)
+    obtain od os where olds_shape: all_olds = od # os
+      using all_lengths
+      by (cases all_olds; auto)
+    obtain x rest_xs where xs_shape: all_xs = x # rest_xs
+      using all_lengths
+      by (cases all_xs; auto)
+    have tail_lengths: length ns = length rest ∧ length os = length rest ∧
+        length rest_xs = length rest
+      using all_lengths sources_shape olds_shape xs_shape
+      by simp
+    have destination: d ≠ 31 and destinations_tail: 31 ∉ rest
+      using all_destinations
+      by auto
+    have limb: n ≠ 31 and limbs_tail: 31 ∉ ns
+      using all_sources_general sources_shape
+      by auto
+    let ?step = mul_limb_step x b incoming
+    let ?low = x ⋅ b
+    let ?flags = snd (add_with_carry ?low incoming 0)
+    let ?D = limb_registers full rest os
+    let ?L = limb_registers q ns rest_xs
+    let ?A0 = (X d ↦[full] od ⋆ ?D) ⋆ (X n ↦[q] x ⋆ ?L) ⋆ X m ↦[r] b ⋆
+      X t ↦[full] ot ⋆ X h ↦[full] incoming ⋆ NZCV ↦[full] flags
+    let ?A1 = ?D ⋆ ?L ⋆ X m ↦[r] b ⋆ X t ↦[full] ?low ⋆ X h ↦[full] snd ?step ⋆
+      NZCV ↦[full] ?flags ⋆ X d ↦[full] fst ?step ⋆ X n ↦[q] x
+    let ?Q = limb_registers full rest (fst (mul_limbs rest_xs b (snd ?step))) ⋆ ?L ⋆
+      X m ↦[r] b ⋆ (∃ₐ result. X t ↦[full] result) ⋆
+      X h ↦[full] snd (mul_limbs rest_xs b (snd ?step)) ⋆ (∃ₐ result. NZCV ↦[full] result) ⋆
+      X d ↦[full] fst ?step ⋆ X n ↦[q] x
+    have head: ?A0 ⊢
+        𝒲𝒫[H, machine_interp full] sequential (mul_limb_code d n m t h) {λ_. ?A1}
+      using Logic.program_weakest_framed[
+        OF wp_multiply_limb_code[OF answers exclusive destination limb multiplier scratch carrying,
+          where q = q and r = r and old_destination = od and x = x and b = b and
+            old_scratch = ot and carry = incoming and nzcv = flags],
+        where R = (?D ⋆ ?L)]
+      by (simp only: rearrangement)
+    have tail: ?A1 ⊢
+        𝒲𝒫[H, machine_interp full] sequential (mul_chain m t h rest ns) {λ_. ?Q}
+      using Logic.program_weakest_framed[
+        OF Cons.IH[of ns os rest_xs (x ⋅ b) (snd (mul_limb_step x b incoming))
+          (snd (add_with_carry (x ⋅ b) incoming 0)), OF tail_lengths destinations_tail limbs_tail],
+        where R = (X d ↦[full] fst ?step ⋆ X n ↦[q] x)]
+      by (simp only: rearrangement)
+    have composed: ?A0 ⊢
+        𝒲𝒫[H, machine_interp full] sequential (mul_limb_code d n m t h ≫ mul_chain m t h rest ns) {λ_. ?Q}
+      by (rule Logic.weakest_sequential_sequence[OF head tail])
+    show ?case
+      using composed
+      by (simp only: sources_shape olds_shape xs_shape mul_chain.simps limb_registers_cons
+        mul_limbs_cons fst_pair snd_pair rearrangement)
+  qed
+
+  /// An entailment from a destination and a source holding numbers, beside a
+  /// frame, follows from the entailment from their registers holding limbs, for
+  /// all limbs, as many as the registers, that denote the numbers.
+  lemma numbers_entailment_pair:
+    assumes limbs: ∀olds xs. length olds = length destinations ⇒ limbs_value olds = old ⇒
+          length xs = length sources ⇒ limbs_value xs = a ⇒
+          limb_registers p destinations olds ⋆ limb_registers q sources xs ⋆ R ⊢ S
+      shows X[destinations] ↦[p] old ⋆ X[sources] ↦[q] a ⋆ R ⊢ S
+  using limbs
+  by (auto simp: subset.def number_registers.def)
+
+  /// A destination and a source holding limbs, as many as their registers, hold
+  /// the numbers the limbs denote, beside a frame that entails another.
+  lemma limbs_numbers_pair:
+    assumes destination_count: length ns = length destinations
+        and destination_value: limbs_value ns = n
+        and source_count: length xs = length sources
+        and source_value: limbs_value xs = a
+        and rest: R ⊢ S
+      shows limb_registers p destinations ns ⋆ limb_registers q sources xs ⋆ R ⊢
+        X[destinations] ↦[p] n ⋆ X[sources] ↦[q] a ⋆ S
+  by (rule Logic.separating_monotone[OF limbs_number[OF destination_count destination_value]
+    Logic.separating_monotone[OF limbs_number[OF source_count source_value] rest]])
+
+  /// The chain multiplies a natural number held in registers by a limb: from
+  /// destinations holding any number, sources holding $a$, a multiplier $b$ and a
+  /// carry limb $c$, the destinations end holding $(ab + c) \bmod 2^{64k}$ and
+  /// the carry register $\lfloor (ab + c) / 2^{64k} \rfloor$, the sources and
+  /// the multiplier unchanged. The scratch register and the flags end holding
+  /// some values.
+  theorem mul_chain_product:
+      fixes H : relation machine_request machine_response
+        and full q r : π
+        and m t h : word 5
+        and destinations sources : list (word 5)
+        and old a k : ℕ
+        and b old_scratch carry : word 64
+        and nzcv : word 4
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination_count: length destinations = k
+        and source_count: length sources = k
+        and general_destinations: 31 ∉ destinations
+        and general_sources: 31 ∉ sources
+        and multiplier: m ≠ 31
+        and scratch: t ≠ 31
+        and carrying: h ≠ 31
+      shows X[destinations] ↦[full] old ⋆ X[sources] ↦[q] a ⋆ X m ↦[r] b ⋆
+          X t ↦[full] old_scratch ⋆ X h ↦[full] carry ⋆ NZCV ↦[full] nzcv ⊢
+        𝒲𝒫[H, machine_interp full] sequential (mul_chain m t h destinations sources)
+          {λ_. X[destinations] ↦[full] ((a ⋅ unsigned b + unsigned carry) mod 2 ^ (64 ⋅ k)) ⋆
+            X[sources] ↦[q] a ⋆ X m ↦[r] b ⋆ (∃ₐ result. X t ↦[full] result) ⋆
+            (∃ₐ carry_out.
+                  ⌜unsigned carry_out = (a ⋅ unsigned b + unsigned carry) div 2 ^ (64 ⋅ k)⌝ ⋆
+              X h ↦[full] carry_out) ⋆
+            (∃ₐ flags. NZCV ↦[full] flags)}
+  proof -
+    let ?total = a ⋅ unsigned b + unsigned carry
+    let ?modulus = (2 : ℕ) ^ (64 ⋅ k)
+    let ?carry_out = ∃ₐ carry_out. ⌜unsigned carry_out = ?total div ?modulus⌝ ⋆
+      X h ↦[full] carry_out
+    let ?post = X[destinations] ↦[full] (?total mod ?modulus) ⋆ X[sources] ↦[q] a ⋆
+      X m ↦[r] b ⋆ (∃ₐ result. X t ↦[full] result) ⋆ ?carry_out ⋆
+      (∃ₐ flags. NZCV ↦[full] flags)
+    let ?rest = X m ↦[r] b ⋆ X t ↦[full] old_scratch ⋆ X h ↦[full] carry ⋆
+      NZCV ↦[full] nzcv
+    let ?wp = 𝒲𝒫[H, machine_interp full]
+      sequential (mul_chain m t h destinations sources) {λ_. ?post}
+    have limbs: limb_registers full destinations olds ⋆ limb_registers q sources xs ⋆
+        ?rest ⊢ ?wp
+      if old_count: length olds = length destinations
+        and x_count: length xs = length sources
+        and x_value: limbs_value xs = a
+      for olds xs : list (word 64)
+    proof -
+      let ?results = fst (mul_limbs xs b carry)
+      let ?out = snd (mul_limbs xs b carry)
+      have lengths: length sources = length destinations ∧ length olds = length destinations ∧
+          length xs = length destinations
+        using old_count x_count destination_count source_count
+        by simp
+      have limb_count: length xs = k
+        using x_count source_count
+        by simp
+      have results_count: length ?results = k
+        using mul_limbs_length[of xs b carry] limb_count
+        by simp
+      have results_places: length ?results = length destinations
+        using results_count destination_count
+        by simp
+      have value: limbs_value ?results + ?modulus ⋅ unsigned ?out = ?total
+        using mul_limbs_value[of xs b carry] x_value limb_count
+        by (simp only: mul_comm)
+      have below: limbs_value ?results < ?modulus
+        using limbs_bound[of ?results]
+        by (simp only: results_count)
+      have euclid: ?modulus ⋅ unsigned ?out + limbs_value ?results = ?total
+        using value
+        by omega
+      have divided: ?total div ?modulus = unsigned ?out ∧
+          ?total mod ?modulus = limbs_value ?results
+        by (rule divide_characterisation[OF euclid below])
+      have results_value: limbs_value ?results = ?total mod ?modulus
+        using divided
+        by simp
+      have carry_out: X h ↦[full] ?out ⊢ ?carry_out
+        using divided
+        by (auto simp: subset.def Logic.separating_pure)
+      have rest_out: X m ↦[r] b ⋆ (∃ₐ result. X t ↦[full] result) ⋆ X h ↦[full] ?out ⋆
+          (∃ₐ flags. NZCV ↦[full] flags) ⊢
+          X m ↦[r] b ⋆ (∃ₐ result. X t ↦[full] result) ⋆ ?carry_out ⋆
+            (∃ₐ flags. NZCV ↦[full] flags)
+        by (rule Logic.separating_monotone[OF subset_refl
+          Logic.separating_monotone[OF subset_refl
+            Logic.separating_monotone[OF carry_out subset_refl]]])
+      have finished: limb_registers full destinations ?results ⋆
+          limb_registers q sources xs ⋆ X m ↦[r] b ⋆ (∃ₐ result. X t ↦[full] result) ⋆
+          X h ↦[full] ?out ⋆ (∃ₐ flags. NZCV ↦[full] flags) ⊢ ?post
+        by (rule limbs_numbers_pair[OF results_places results_value x_count x_value rest_out])
+      have executed: limb_registers full destinations olds ⋆ limb_registers q sources xs ⋆
+           ?rest ⊢
+          𝒲𝒫[H, machine_interp full] sequential (mul_chain m t h destinations sources)
+            {λ_. limb_registers full destinations ?results ⋆
+              limb_registers q sources xs ⋆ X m ↦[r] b ⋆
+              (∃ₐ result. X t ↦[full] result) ⋆ X h ↦[full] ?out ⋆
+              (∃ₐ flags. NZCV ↦[full] flags)}
+        by (rule mul_chain_limbs[OF answers exclusive lengths general_destinations
+          general_sources multiplier scratch carrying])
+      show ?thesis
+        by (rule Logic.program_weakest_consequence[OF executed]; intro; rule finished)
+    qed
+    have numbers: X[destinations] ↦[full] old ⋆ X[sources] ↦[q] a ⋆ ?rest ⊢ ?wp
+      by (rule numbers_entailment_pair; intro; rule limbs; assumption)
+    show ?thesis
+      by (rule numbers)
+  qed
+end

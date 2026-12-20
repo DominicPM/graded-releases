@@ -1,0 +1,179 @@
+/// Fetching an instruction word of the Arm specification from owned code.
+///
+/// The specification translated from Sail has the decoder and executor of each
+/// instruction ([`theory@Language.AArch64.Specification.Functions.Functions`]) but not the
+/// fetch that precedes them. [`fetch_word`] is that fetch for the flat memory
+/// machine ([`theory@Language.AArch64.ProgramLogic.Machine`]), in the profile
+/// that the owned code fixes ([`theory@Language.AArch64.ProgramLogic.Ownership`]):
+///
+/// - the program counter is four-byte aligned, as `AArch64_CheckPCAlignment`
+///   requires, and an unaligned counter has no successful fetch;
+/// - the four bytes are read from the 56-bit physical address that is the low
+///   bits of the program counter, by an instruction-fetch access ([`fetch_access`]),
+///   so address translation is the identity, as the program logic leaves it to
+///   its users; the flat memory wraps round the physical address space;
+/// - the bytes make the word least significant byte first, and a fault answer
+///   has no successful fetch.
+///
+/// The fetch requests no permission check beyond what the environment adds: the
+/// machine's memory answers every read. Owned code forces the bytes that a
+/// fetch finds ([`ResourceHeap.code_bytes_forced`]), so a fetch from an aligned
+/// counter returns the first owned word ([`ResourceHeap.wp_fetch_word`]).
+theory Language.AArch64.ProgramLogic.Fetch.Word where
+
+open import Algebra.Numeral
+open import Algebra.Separation.Basic
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Division
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.Lens.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.Product.Basic
+open import Data.Sum.Basic
+open import Data.Word.Bytes
+open import Data.Word.Field
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Direct
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.Memory
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The read that fetches the four bytes of an instruction from the address of
+/// the program counter: an instruction-fetch access at the physical address
+/// that is the low 56 bits of the virtual address, with no translation summary
+/// and no allocation tag.
+def fetch_access : word 64 →
+    memory_access 64 56 (maybe Types.translation_info) Types.arm_access_type where
+  fetch_access address =
+    mk_memory_access InstructionFetch (Just address) (resize address) Nothing 4 False
+
+/// The result of the read that fetches an instruction word: the word and the
+/// absent allocation tag, or the fault that aborted the read.
+alias fetch_result = word 32 × maybe bool + Types.fault
+
+/// Fetch the instruction word at the program counter. An unaligned counter and
+/// a fault have no successful fetch.
+def fetch_word : machine (word 32) where
+  fetch_word =
+    let address ← pc_read in
+     if address[1 : 0] == (0 : word 2) then
+       (let result ← (read_memory (fetch_access address) : machine fetch_result) in
+        case result of
+          Inl (w, tag) ⇒ pure w |
+          Inr failure ⇒ fail ())
+     else fail ()
+
+/// An instruction word has four bytes.
+lemma instruction_word_bytes:
+  fixes w : word 32
+  shows length (word_bytes w) = 4
+proof -
+  have width: width w = 32
+    by (simp add: width.def)
+  have parts: (8 : ℕ) ⋅ 4 + 0 = 32
+    by simp
+  have small: (0 : ℕ) < 8
+    by simp
+  show ?thesis
+    by (simp only: length_word_bytes width quotient_of_parts[OF parts small])
+qed
+
+context ResourceHeap where
+  include Notation
+
+  /// Owned code forces the four bytes of its first instruction word.
+  lemma code_bytes_forced:
+    fixes full p : π
+      and address : word 56
+      and w : word 32
+      and ws : list (word 32)
+    shows Code[address] ↦[p] (w # ws) ⊩[machine_interp full]
+      (λ(s, contents). read_bytes contents address 4) = word_bytes w
+  proof -
+    have inner: Mem[address] ↦[p] word_bytes w ⊩[machine_interp full]
+        (λ(s, contents). read_bytes contents address 4) = word_bytes w
+      using memory_reads[of full p address (word_bytes w)] instruction_word_bytes[of w]
+      by simp
+    show ?thesis
+      by (simp only: code_cons; rule Logic.forces_left; rule inner)
+  qed
+
+  /// Fetching at an aligned program counter returns the word that the four
+  /// bytes at the counter make, from a precondition that forces the counter and
+  /// those bytes and entails the postcondition at that word.
+  lemma wp_fetch_word:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and address : word 64
+        and w : word 32
+        and Q : word 32 → set (machine_resource π)
+    assumes aligned: address[1 : 0] = (0 : word 2)
+        and counter: P ⊩[machine_interp full]
+          (read pc ∘ fst : configuration → word 64) = address
+        and bytes: P ⊩[machine_interp full]
+          (λ(s, contents). read_bytes contents (resize address) 4) = word_bytes w
+        and returned: P ⊢ Q w
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential fetch_word {Q}
+  proof -
+    have forced: P ⊩[machine_interp full]
+        (λ(s, contents). read_bytes contents (physical_address (fetch_access address))
+          (size (fetch_access address))) = word_bytes w
+      using bytes
+      by (simp only: fetch_access.def memory_access.simps)
+    have untagged: tag (fetch_access address) = False
+      by (simp add: fetch_access.def)
+    have aligned_test: (address[1 : 0] == (0 : word 2)) = True
+      using aligned
+      by simp
+    have width: width w = 32
+      by (simp add: width.def)
+    have parts: (8 : ℕ) ⋅ 4 + 0 = 32
+      by simp
+    have small: (0 : ℕ) < 8
+      by simp
+    have whole: width w mod 8 = 0
+      by (simp only: width remainder_of_parts[OF parts small])
+    have fetched: P ⊢ 𝒲𝒫[H, machine_interp full] sequential
+        (let result ← (read_memory (fetch_access address) : machine fetch_result) in
+         case result of Inl (x, tag) ⇒ pure x | Inr failure ⇒ fail ()) {Q}
+      using returned
+      by (simp only: sequential_bind; rule Logic.program_weakest_bind;
+        rule wp_read_memory[OF untagged forced];
+        simp only: word_from_bytes_word_bytes[OF whole]; simp; rule Logic.program_weakest_pure; simp)
+    have chosen: (address[1 : 0] == (0 : word 2)) = True ⇒
+        P ⊢ 𝒲𝒫[H, machine_interp full] sequential
+          (let result ← (read_memory (fetch_access address) : machine fetch_result) in
+           case result of Inl (x, tag) ⇒ pure x | Inr failure ⇒ fail ()) {Q}
+      by (intro; rule fetched)
+    have otherwise: (address[1 : 0] == (0 : word 2)) = False ⇒
+        P ⊢ 𝒲𝒫[H, machine_interp full] sequential (fail () : machine (word 32)) {Q}
+      by (intro; simp add: aligned_test)
+    show ?thesis
+      by (simp only: fetch_word.def sequential_bind; rule Logic.program_weakest_bind;
+        rule wp_pc_read[OF counter]; simp only: sequential_if;
+        rule Logic.program_weakest_if[OF chosen otherwise])
+  qed
+end

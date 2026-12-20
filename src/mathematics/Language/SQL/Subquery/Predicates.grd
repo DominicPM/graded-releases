@@ -1,0 +1,931 @@
+/// Unnesting `EXISTS` and `NOT EXISTS` subqueries into semi-joins and
+/// anti-joins.
+///
+/// A query `a WHERE EXISTS (b WHERE c)` keeps the rows `r` of `a` for which
+/// some row `s` of `b` makes `c` true, `c` reading `s` at depth zero and `r`
+/// at depth one. It agrees with the semi-join of `a` and `b` on the
+/// decorrelated condition [`decorrelate`] `width c` ([`exists_semi_join`]),
+/// and `NOT EXISTS` agrees with the anti-join ([`not_exists_anti_join`]),
+/// under three hypotheses:
+///
+/// - the rows of `a` have `width` columns, so that the decorrelated
+///   condition finds the inner row after them;
+/// - `b` is uncorrelated with a single outcome `B` in every environment, so
+///   that evaluating it once for the join, rather than once for each row of
+///   `a`, changes nothing;
+/// - `c` has no subqueries and a single value on each pair of a left row
+///   and a row of `B`, so that a semi-join stopping at the first true
+///   partner cannot skip a failure or a choice that the subquery meets.
+///
+/// `a WHERE e IN (b)` is likewise the semi-join on the decorrelated
+/// comparison [`decorrelate`] `width (shift e = $0)` ([`in_semi_join`]),
+/// when `e` has no subqueries and a single value on each row of `a`. A
+/// `WHERE` clause drops a row whose condition is unknown as it drops a
+/// false one, so NULLs and failing comparisons need not be excluded.
+/// `a WHERE e NOT IN (b)` is the null-aware anti-join on the same
+/// comparison, when moreover each comparison has a single value
+/// ([`not_in_null_aware_anti_join`]), and the plain anti-join when each is
+/// a Boolean, never NULL ([`not_in_anti_join`]). Without that hypothesis
+/// the plain anti-join is wrong: a NULL in the subquery makes `NOT IN`
+/// unknown, dropping every row (`not_in_counterexample` in
+/// [`theory@Language.SQL.Subquery.Examples`]).
+///
+/// The same laws hold as equivalences under a catalog when the hypotheses
+/// hold on every legal instance ([`exists_semi_join_equivalent`],
+/// [`not_exists_anti_join_equivalent`]).
+///
+/// When `b` is a base table the hypotheses follow from checks on the
+/// query: in a well-typed, deterministic dialect, a typed, error-free query
+/// `a WHERE EXISTS (t WHERE c)` with `c` free of subqueries is the
+/// semi-join on every instance of the schema, in every environment fitting
+/// the scope where it is typed ([`exists_table_semi_join`],
+/// [`not_exists_table_anti_join`]), and a typed, error-free query
+/// `a WHERE e IN (TABLE u)` is the semi-join ([`in_table_semi_join`]). The
+/// rows of `a` have the width of its type, a table has its stored rows as
+/// its single outcome wherever it is read, and a typed expression or
+/// condition cannot fail and finishes, so it has a single value
+/// ([`expression_single_value`], [`condition_single_value`]). Another
+/// subquery may diverge or read the environment, so for it the hypothesis
+/// on `b` remains.
+///
+/// Not proved here: typed corollaries of the `NOT IN` laws, which would
+/// need single values of the comparisons from the dialect's typing of `=`;
+/// the `IN` and `NOT IN` laws as equivalences under a catalog; and the
+/// laws for a subquery other than a base table without the hypothesis
+/// that it has a single outcome. Everything holds at grade `I`: the values
+/// of the condition are selected by finite choice over the rows
+/// ([`pair_values`]).
+theory Language.SQL.Subquery.Predicates where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.List.Relation
+open import Data.Maybe.Basic
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+import Data.Multiset.Map as MultisetMap
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Syntax as Algebra
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Constraint.Basic
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Determinism
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Embedding
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Safety.Expressions
+open import Language.SQL.Core.Safety.Queries
+open import Language.SQL.Core.Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Core.Typing.Expressions
+open import Language.SQL.Core.Typing.Queries
+open import Language.SQL.Equivalence.Basic
+open import Language.SQL.Subquery.Basic
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// `EXISTS` and `NOT EXISTS` over an uncorrelated subquery with a
+/// determined condition as semi-joins and anti-joins on one instance.
+section Outcomes
+
+/// A condition with a single value on each pair of a row of `A` and a row
+/// of `B` has those values given by a function, selected by finite choice
+/// over the rows ([`Data.Multiset.Basic.finite_choice_function`]).
+lemma pair_values:
+    fixes c : scalar (query τ)
+  assumes determined: ∀r ∈# A. ∀s ∈# B. ∃v.
+                        evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+  obtains value where ∀r ∈# A. ∀s ∈# B.
+                        evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value r s)
+proof -
+  have row_function: ∃g : row → datum. ∀s ∈# B.
+      evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (g s)
+      if member: r ∈# A for r
+  proof -
+    have ∀s ∈# B. ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+      using determined member
+      by blast
+    then show ?thesis
+      by (rule Multiset.finite_choice_function[where default = Nothing])
+  qed
+  have rows: ∀r ∈# A. ∃g : row → datum. ∀s ∈# B.
+      evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (g s)
+    using row_function
+    by blast
+  have ∃value : row → row → datum. ∀r ∈# A. ∀s ∈# B.
+      evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value r s)
+    by (rule Multiset.finite_choice_function[where default = λs. Nothing, OF rows])
+  then show thesis
+    using that
+    by blast
+qed
+
+context includes CoreNotation where
+  /// On a row `r`, `EXISTS (b WHERE c)` over a subquery `b` with the single
+  /// outcome `B` is true exactly when the condition, with a single value
+  /// `value s` on each row `s` of `B`, is true on some row.
+  lemma evaluate_exists_where:
+      fixes b : query τ
+        and c : scalar (query τ)
+        and value : row → datum
+    assumes fixed: outcomes dialect D b (enter r env) = pure B
+        and determined: ∀s ∈# B. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value s)
+      shows evaluate dialect env r (scalar.map (outcomes dialect D) (EXISTS (SELECT * FROM b WHERE c))) =
+        pure (Just (BooleanValue (notb (Multiset.every (λs. notb (truth (value s) == Truth)) B))))
+  using where_rows_pure[OF determined] fixed
+  by (simp add: where_query.def Multiset.every.def)
+
+  /// `a WHERE EXISTS (b WHERE c)` is the semi-join of `a` and `b` on the
+  /// decorrelated condition, when the rows of `a` have `width` columns, `b`
+  /// has the single outcome `B` in every environment, and the condition
+  /// without subqueries has a single value on each pair of a row of `a` and a
+  /// row of `B`.
+  theorem exists_semi_join:
+      fixes a b : query τ
+        and c : scalar (query τ)
+    assumes flat: scalar.every (λq. ⊥) c
+        and widths: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = width
+        and fixed: ∀env'. outcomes dialect D b env' = pure B
+        and determined: ∀A r s. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ s ∈# B ⇒
+          ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+      shows outcomes dialect D (SELECT * FROM a WHERE EXISTS (SELECT * FROM b WHERE c)) env =
+        outcomes dialect D (a LEFT SEMI JOIN b ON decorrelate width c) env
+  proof -
+    have same: where_rows dialect env (scalar.map (outcomes dialect D) (EXISTS (SELECT * FROM b WHERE c))) A =
+        flat_each (λr. map_result (λT. keep_if (notb (Multiset.every (λt. notb (t == Truth)) T)) r)
+          (partner_truths (· = Truth) dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B)) A
+      if result: Done A ∈ outcomes dialect D a env for A
+    proof -
+      have row_widths: ∀r ∈# A. length r = width
+        using widths result
+        by blast
+      have single: ∀r ∈# A. ∀s ∈# B. ∃v.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+        using determined result
+        by blast
+      obtain value where row_values: ∀r ∈# A. ∀s ∈# B.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value r s)
+        using pair_values[OF single]
+        by blast
+      have true_of_bool: (of_bool x == Truth) = x for x
+        by (cases x) auto
+      have exists: ∀r ∈# A. evaluate dialect env r (scalar.map (outcomes dialect D) (EXISTS (SELECT * FROM b WHERE c))) =
+          pure (Just (BooleanValue (notb (Multiset.every (λs. notb (truth (value r s) == Truth)) B))))
+        using evaluate_exists_where fixed row_values
+        by blast
+      have left: where_rows dialect env (scalar.map (outcomes dialect D) (EXISTS (SELECT * FROM b WHERE c))) A =
+          pure (Multiset.filter (λr. notb (Multiset.every (λs. notb (truth (value r s) == Truth)) B)) A)
+        using where_rows_pure[OF exists]
+        by (simp add: true_of_bool)
+      have right: flat_each (λr. map_result (λT. keep_if (notb (Multiset.every (λt. notb (t == Truth)) T)) r)
+          (partner_truths (· = Truth) dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B)) A =
+          pure (Multiset.filter (λr. notb (Multiset.every (λs. notb (truth (value r s) == Truth)) B)) A)
+        using filter_join_decorrelate[OF flat semi_join_decisive row_widths row_values]
+        by (simp add: Multiset.every.def MultisetMap.filter_map compose_eq)
+      show ?thesis
+        using left right
+        by simp
+    qed
+    have paired: both (outcomes dialect D a env) (pure B) = map_result (λA. (A, B)) (outcomes dialect D a env)
+      by (auto simp add: both.def map_result.def)
+    show ?thesis
+      using same fixed paired
+      by (auto simp add: where_query.def filter_join_query.def map_result.def Outcome.bind_assoc)
+  qed
+
+  /// `a WHERE NOT EXISTS (b WHERE c)` is the anti-join of `a` and `b` on the
+  /// decorrelated condition, under the hypotheses of [`exists_semi_join`].
+  theorem not_exists_anti_join:
+      fixes a b : query τ
+        and c : scalar (query τ)
+    assumes flat: scalar.every (λq. ⊥) c
+        and widths: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = width
+        and fixed: ∀env'. outcomes dialect D b env' = pure B
+        and determined: ∀A r s. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ s ∈# B ⇒
+          ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+      shows outcomes dialect D (SELECT * FROM a WHERE NOT EXISTS (SELECT * FROM b WHERE c)) env =
+        outcomes dialect D (a LEFT ANTI JOIN b ON decorrelate width c) env
+  proof -
+    have same: where_rows dialect env (scalar.map (outcomes dialect D) (NOT EXISTS (SELECT * FROM b WHERE c))) A =
+        flat_each (λr. map_result (λT. keep_if (Multiset.every (λt. notb (t == Truth)) T) r)
+          (partner_truths (· = Truth) dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B)) A
+      if result: Done A ∈ outcomes dialect D a env for A
+    proof -
+      have row_widths: ∀r ∈# A. length r = width
+        using widths result
+        by blast
+      have single: ∀r ∈# A. ∀s ∈# B. ∃v.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+        using determined result
+        by blast
+      obtain value where row_values: ∀r ∈# A. ∀s ∈# B.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure (value r s)
+        using pair_values[OF single]
+        by blast
+      have true_of_bool: (of_bool x == Truth) = x for x
+        by (cases x) auto
+      have exists: ∀r ∈# A. evaluate dialect env r (scalar.map (outcomes dialect D) (EXISTS (SELECT * FROM b WHERE c))) =
+          pure (Just (BooleanValue (notb (Multiset.every (λs. notb (truth (value r s) == Truth)) B))))
+        using evaluate_exists_where fixed row_values
+        by blast
+      have negated: ∀r ∈# A. evaluate dialect env r (scalar.map (outcomes dialect D) (NOT EXISTS (SELECT * FROM b WHERE c))) =
+          pure (Just (BooleanValue (Multiset.every (λs. notb (truth (value r s) == Truth)) B)))
+        using exists
+        by (simp add: of_bool_negate)
+      have left: where_rows dialect env (scalar.map (outcomes dialect D) (NOT EXISTS (SELECT * FROM b WHERE c))) A =
+          pure (Multiset.filter (λr. Multiset.every (λs. notb (truth (value r s) == Truth)) B) A)
+        using where_rows_pure[OF negated]
+        by (simp add: true_of_bool)
+      have right: flat_each (λr. map_result (λT. keep_if (Multiset.every (λt. notb (t == Truth)) T) r)
+          (partner_truths (· = Truth) dialect env (scalar.map (outcomes dialect D) (decorrelate width c)) r B)) A =
+          pure (Multiset.filter (λr. Multiset.every (λs. notb (truth (value r s) == Truth)) B) A)
+        using filter_join_decorrelate[OF flat anti_join_decisive row_widths row_values]
+        by (simp add: Multiset.every.def MultisetMap.filter_map compose_eq)
+      show ?thesis
+        using left right
+        by simp
+    qed
+    have paired: both (outcomes dialect D a env) (pure B) = map_result (λA. (A, B)) (outcomes dialect D a env)
+      by (auto simp add: both.def map_result.def)
+    show ?thesis
+      using same fixed paired
+      by (auto simp add: where_query.def filter_join_query.def map_result.def Outcome.bind_assoc)
+  qed
+end
+
+/// `IN` and `NOT IN` over an uncorrelated subquery as a semi-join and a
+/// null-aware anti-join on one instance, and as a plain anti-join when no
+/// comparison is NULL.
+section Membership
+
+/// The disjunction of comparisons is true exactly when a semi-join on
+/// their truths keeps the row.
+lemma some_true_semi_join:
+  shows (some_true N == Truth) = (notb (Multiset.every (λt. notb (t == Truth)) N))
+proof (cases some_true N == Truth)
+  case True
+  then show ?thesis
+    using some_true_truth[of N] every_false[of Truth N (λt. notb (t == Truth))]
+    by simp
+next
+  case False
+  have absent: ¬ Truth ∈# N
+    using False some_true_truth[of N]
+    by simp
+  have Multiset.every (λt. notb (t == Truth)) N = True
+    using absent every_reflects[of (λt. notb (t == Truth)) N]
+    by (cases Multiset.every (λt. notb (t == Truth)) N) auto
+  then show ?thesis
+    using False
+    by simp
+qed
+
+/// Keeping a row where `ANY` is true is keeping it as a semi-join does on
+/// the truths of the comparisons, whatever outcomes they have.
+lemma keep_some_true:
+  fixes P : possible failure (multiset truth_value)
+  shows map_result (λx. if truth x == Truth then {#r#} else Multiset.empty) (map_result (λN. of_truth (some_true N)) P) =
+    map_result (λN. keep_if (notb (Multiset.every (λt. notb (t == Truth)) N)) r) P
+by (auto simp add: map_result.def keep_if.def some_true_semi_join)
+
+/// The negated disjunction of comparisons is true exactly when every
+/// comparison is false, as a null-aware anti-join keeps a row.
+lemma negation_some_true:
+  shows (negation (some_true N) == Truth) = Multiset.every (· == Falsehood) N
+proof (cases Multiset.every (· == Falsehood) N)
+  case True
+  have ∀t ∈# N. t = Falsehood
+    using True every_reflects[of (· == Falsehood) N]
+    by auto
+  then show ?thesis
+    using True some_true_falsehood[of N]
+    by simp
+next
+  case False
+  have some_true N ≠ Falsehood
+    using False some_true_falsehood[of N] every_reflects[of (· == Falsehood) N]
+    by auto
+  then show ?thesis
+    using False
+    by (cases some_true N) auto
+qed
+
+/// On truths none of which is unknown, the anti-join's test and the
+/// null-aware anti-join's agree.
+lemma anti_join_known:
+  assumes known: ∀t ∈# N. t ≠ Undefined
+    shows Multiset.every (λt. notb (t == Truth)) N = Multiset.every (· == Falsehood) N
+proof -
+  have same: (notb (t == Truth)) = (t == Falsehood) if member: t ∈# N for t
+    using known member
+    by (cases t) auto
+  show ?thesis
+    using same every_reflects[of (λt. notb (t == Truth)) N] every_reflects[of (· == Falsehood) N]
+    by (cases Multiset.every (λt. notb (t == Truth)) N; cases Multiset.every (· == Falsehood) N) auto
+qed
+
+context includes CoreNotation where
+  /// `a WHERE e IN (b)` is the semi-join of `a` and `b` on the
+  /// decorrelated comparison of `e` with the first column, when the rows
+  /// of `a` have `width` columns, `b` has the single outcome `B` in every
+  /// environment, and `e` without subqueries has a single value on each row
+  /// of `a`. In a `WHERE` clause an unknown comparison drops the row as a
+  /// false one does, so neither NULLs nor failing comparisons need be
+  /// excluded: both sides stop at the first true comparison.
+  theorem in_semi_join:
+      fixes a b : query τ
+        and e : scalar (query τ)
+    assumes flat: scalar.every (λq. ⊥) e
+        and widths: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = width
+        and fixed: ∀env'. outcomes dialect D b env' = pure B
+        and determined: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒
+          ∃v. evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+      shows outcomes dialect D (SELECT * FROM a WHERE e IN (b)) env =
+        outcomes dialect D (a LEFT SEMI JOIN b ON decorrelate width (shift e = $0)) env
+  proof -
+    have row: map_result (λx. if truth x == Truth then {#r#} else Multiset.empty)
+          (evaluate dialect env r (scalar.map (outcomes dialect D) (e IN (b)))) =
+        map_result (λN. keep_if (notb (Multiset.every (λt. notb (t == Truth)) N)) r)
+          (partner_truths (· = Truth) dialect env (scalar.map (outcomes dialect D) (decorrelate width (shift e = $0)))
+            r B)
+      if result: Done A ∈ outcomes dialect D a env and member: r ∈# A for A r
+    proof -
+      obtain v where value: evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+        using determined result member
+        by blast
+      have row_width: length r = width
+        using widths result member
+        by blast
+      show ?thesis
+        using partner_truths_compare[OF flat row_width value] fixed value keep_some_true
+        by (simp add: in_query.def)
+    qed
+    have same: where_rows dialect env (scalar.map (outcomes dialect D) (e IN (b))) A =
+        flat_each (λr. map_result (λN. keep_if (notb (Multiset.every (λt. notb (t == Truth)) N)) r)
+          (partner_truths (· = Truth) dialect env (scalar.map (outcomes dialect D) (decorrelate width (shift e = $0)))
+            r B)) A
+      if result: Done A ∈ outcomes dialect D a env for A
+    proof -
+      have pointwise: ∀r ∈# A. map_result (λx. if truth x == Truth then {#r#} else Multiset.empty)
+            (evaluate dialect env r (scalar.map (outcomes dialect D) (e IN (b)))) =
+          map_result (λN. keep_if (notb (Multiset.every (λt. notb (t == Truth)) N)) r)
+            (partner_truths (· = Truth) dialect env
+              (scalar.map (outcomes dialect D) (decorrelate width (shift e = $0))) r B)
+        using row result
+        by blast
+      show ?thesis
+        using each_congruence[OF pointwise]
+        by (simp add: where_rows.def flat_each.def)
+    qed
+    have paired: both (outcomes dialect D a env) (pure B) = map_result (λA. (A, B)) (outcomes dialect D a env)
+      by (auto simp add: both.def map_result.def)
+    show ?thesis
+      using same fixed paired
+      by (auto simp add: where_query.def filter_join_query.def map_result.def Outcome.bind_assoc)
+  qed
+
+  /// On a row `r` at which `e` without subqueries has the single value
+  /// `v`, `e IN (b)` over a subquery with the single outcome `B` is the
+  /// disjunction of the comparisons `shift e = $0` of the subquery, when
+  /// each has a single value `value s` on its row `s` of `B`.
+  lemma evaluate_in_query:
+      fixes b : query τ
+        and e : scalar (query τ)
+        and value : row → datum
+    assumes flat: scalar.every (λq. ⊥) e
+        and fixed: outcomes dialect D b (enter r env) = pure B
+        and single: evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+        and determined: ∀s ∈# B. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) (shift e = $0)) =
+          pure (value s)
+      shows evaluate dialect env r (scalar.map (outcomes dialect D) (e IN (b))) =
+        pure (of_truth (some_true (Multiset.map (λs. truth (value s)) B)))
+  proof -
+    have flat_meaning: scalar.every (λq. ⊥) (scalar.map (outcomes dialect D) e)
+      using flat
+      by (auto simp add: scalar.every_member scalar.member_map)
+    have compared: ∀s ∈# B. map_result truth (invoke "=" (operators dialect "=") [v; column_value s Zero]) =
+        pure (truth (value s))
+      using determined evaluate_shift[OF flat_meaning] single
+      by (simp add: map_shift column_at.def)
+    show ?thesis
+      using decide_any_congruence[OF compared] decide_any_pure[OF some_true_decisive] fixed single
+      by (simp add: in_query.def compare_rows.def)
+  qed
+
+  /// `e NOT IN (b)` keeps the rows of `A` on which every comparison
+  /// `shift e = $0` with a row of `B` is false, when `b` has the single
+  /// outcome `B` in every environment, `e` has a single value on each row
+  /// of `A`, and each comparison has the single value `value r s`.
+  lemma where_not_in_rows:
+      fixes b : query τ
+        and e : scalar (query τ)
+        and value : row → row → datum
+    assumes flat: scalar.every (λq. ⊥) e
+        and fixed: ∀env'. outcomes dialect D b env' = pure B
+        and single: ∀r ∈# A. ∃v. evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+        and values: ∀r ∈# A. ∀s ∈# B.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) (shift e = $0)) = pure (value r s)
+      shows where_rows dialect env (scalar.map (outcomes dialect D) (e NOT IN (b))) A =
+        pure (Multiset.filter (λr. Multiset.every (· == Falsehood) (Multiset.map (λs. truth (value r s)) B)) A)
+  proof -
+    have negated: evaluate dialect env r (scalar.map (outcomes dialect D) (e NOT IN (b))) =
+        pure (apply_unary Algebra.Not (of_truth (some_true (Multiset.map (λs. truth (value r s)) B))))
+      if member: r ∈# A for r
+    proof -
+      obtain v where value: evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+        using single member
+        by blast
+      have inner: outcomes dialect D b (enter r env) = pure B
+        using fixed
+        by blast
+      have row_values: ∀s ∈# B.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) (shift e = $0)) = pure (value r s)
+        using values member
+        by blast
+      show ?thesis
+        using evaluate_in_query[OF flat inner value row_values]
+        by simp
+    qed
+    have rows: ∀r ∈# A. evaluate dialect env r (scalar.map (outcomes dialect D) (e NOT IN (b))) =
+        pure (apply_unary Algebra.Not (of_truth (some_true (Multiset.map (λs. truth (value r s)) B))))
+      using negated
+      by blast
+    show ?thesis
+      using where_rows_pure[OF rows]
+      by (simp add: negation_some_true)
+  qed
+
+  /// `a WHERE e NOT IN (b)` is the null-aware anti-join of `a` and `b` on
+  /// the decorrelated comparison of `e` with the first column, when the
+  /// rows of `a` have `width` columns, `b` has the single outcome `B` in
+  /// every environment, `e` without subqueries has a single value on each
+  /// row of `a`, and the comparison `shift e = $0` of the subquery has a
+  /// single value on each pair of a row of `a` and a row of `B`. A NULL
+  /// comparison makes `NOT IN` unknown and drops the row, as the null-aware
+  /// anti-join does; the plain anti-join would keep it
+  /// ([`not_in_anti_join`]).
+  theorem not_in_null_aware_anti_join:
+      fixes a b : query τ
+        and e : scalar (query τ)
+    assumes flat: scalar.every (λq. ⊥) e
+        and widths: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = width
+        and fixed: ∀env'. outcomes dialect D b env' = pure B
+        and single: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒
+          ∃v. evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+        and determined: ∀A r s. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ s ∈# B ⇒
+          ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) (shift e = $0)) = pure v
+      shows outcomes dialect D (SELECT * FROM a WHERE e NOT IN (b)) env =
+        outcomes dialect D (a NULL AWARE ANTI JOIN b ON decorrelate width (shift e = $0)) env
+  proof -
+    have flat_comparison: scalar.every (λq. ⊥) (shift e = $0)
+      using flat
+      by (simp add: every_shift)
+    have same: where_rows dialect env (scalar.map (outcomes dialect D) (e NOT IN (b))) A =
+        flat_each (λr. map_result (λN. keep_if (Multiset.every (· == Falsehood) N) r)
+          (partner_truths (· ≠ Falsehood) dialect env
+            (scalar.map (outcomes dialect D) (decorrelate width (shift e = $0))) r B)) A
+      if result: Done A ∈ outcomes dialect D a env for A
+    proof -
+      have row_widths: ∀r ∈# A. length r = width
+        using widths result
+        by blast
+      have row_single: ∀r ∈# A. ∃v. evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+        using single result
+        by blast
+      have pairs: ∀r ∈# A. ∀s ∈# B. ∃v.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) (shift e = $0)) = pure v
+        using determined result
+        by blast
+      obtain value where row_values: ∀r ∈# A. ∀s ∈# B.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) (shift e = $0)) = pure (value r s)
+        using pair_values[OF pairs]
+        by blast
+      show ?thesis
+        using where_not_in_rows[OF flat fixed row_single row_values]
+          filter_join_decorrelate[OF flat_comparison null_aware_anti_join_decisive row_widths row_values]
+        by simp
+    qed
+    have paired: both (outcomes dialect D a env) (pure B) = map_result (λA. (A, B)) (outcomes dialect D a env)
+      by (auto simp add: both.def map_result.def)
+    show ?thesis
+      using same fixed paired
+      by (auto simp add: where_query.def filter_join_query.def map_result.def Outcome.bind_assoc)
+  qed
+
+  /// `a WHERE e NOT IN (b)` is the anti-join of `a` and `b` on the
+  /// decorrelated comparison of `e` with the first column when no
+  /// comparison can be NULL: under the hypotheses of
+  /// [`not_in_null_aware_anti_join`], with each comparison a Boolean, the
+  /// null-aware and plain anti-joins keep the same rows.
+  theorem not_in_anti_join:
+      fixes a b : query τ
+        and e : scalar (query τ)
+    assumes flat: scalar.every (λq. ⊥) e
+        and widths: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = width
+        and fixed: ∀env'. outcomes dialect D b env' = pure B
+        and single: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒
+          ∃v. evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+        and known: ∀A r s. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ s ∈# B ⇒
+          ∃x. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) (shift e = $0)) =
+            pure (Just (BooleanValue x))
+      shows outcomes dialect D (SELECT * FROM a WHERE e NOT IN (b)) env =
+        outcomes dialect D (a LEFT ANTI JOIN b ON decorrelate width (shift e = $0)) env
+  proof -
+    have flat_comparison: scalar.every (λq. ⊥) (shift e = $0)
+      using flat
+      by (simp add: every_shift)
+    have same: where_rows dialect env (scalar.map (outcomes dialect D) (e NOT IN (b))) A =
+        flat_each (λr. map_result (λN. keep_if (Multiset.every (λt. notb (t == Truth)) N) r)
+          (partner_truths (· = Truth) dialect env
+            (scalar.map (outcomes dialect D) (decorrelate width (shift e = $0))) r B)) A
+      if result: Done A ∈ outcomes dialect D a env for A
+    proof -
+      have row_widths: ∀r ∈# A. length r = width
+        using widths result
+        by blast
+      have row_single: ∀r ∈# A. ∃v. evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+        using single result
+        by blast
+      have pairs: ∀r ∈# A. ∀s ∈# B. ∃v.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) (shift e = $0)) = pure v
+        using known result
+        by blast
+      obtain value where row_values: ∀r ∈# A. ∀s ∈# B.
+          evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) (shift e = $0)) = pure (value r s)
+        using pair_values[OF pairs]
+        by blast
+      have boolean: truth (value r s) ≠ Undefined if member: r ∈# A and inner: s ∈# B for r s
+      proof -
+        obtain x where compared: evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) (shift e = $0)) =
+            pure (Just (BooleanValue x))
+          using known result member inner
+          by blast
+        have Done (value r s) ∈ evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) (shift e = $0))
+          using row_values member inner
+          by simp
+        then have value r s = Just (BooleanValue x)
+          using compared
+          by simp
+        then show ?thesis
+          by (cases x) simp
+      qed
+      have tests: ∀r ∈# A. Multiset.every (λt. notb (t == Truth)) (Multiset.map (λs. truth (value r s)) B) =
+          Multiset.every (· == Falsehood) (Multiset.map (λs. truth (value r s)) B)
+        using anti_join_known boolean
+        by (auto simp add: MultisetMap.member_map)
+      show ?thesis
+        using where_not_in_rows[OF flat fixed row_single row_values]
+          filter_join_decorrelate[OF flat_comparison anti_join_decisive row_widths row_values]
+          MultisetMap.filter_congruence[OF tests]
+        by simp
+    qed
+    have paired: both (outcomes dialect D a env) (pure B) = map_result (λA. (A, B)) (outcomes dialect D a env)
+      by (auto simp add: both.def map_result.def)
+    show ?thesis
+      using same fixed paired
+      by (auto simp add: where_query.def filter_join_query.def map_result.def Outcome.bind_assoc)
+  qed
+end
+
+/// The unnesting laws as equivalences under a catalog, when their
+/// hypotheses hold on every legal instance.
+section Equivalences
+
+context includes CoreEquivalence CoreNotation where
+  /// `a WHERE EXISTS (b WHERE c)` is equivalent under `K` to the semi-join
+  /// on the decorrelated condition, when on every legal instance `D` the
+  /// rows of `a` have `width` columns, `b` has the single outcome
+  /// `contents D` in every environment, and the condition without
+  /// subqueries has a single value on each pair of a row of `a` and a row
+  /// of `contents D`.
+  corollary exists_semi_join_equivalent:
+      fixes K : catalog τ
+        and a b : query τ
+        and c : scalar (query τ)
+        and contents : (τ → multiset row) → multiset row
+    assumes flat: scalar.every (λq. ⊥) c
+        and widths: ∀D env A r. legal K D ⇒ Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = width
+        and fixed: ∀D env. legal K D ⇒ outcomes dialect D b env = pure (contents D)
+        and determined: ∀D env A r s. legal K D ⇒ Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒
+          s ∈# contents D ⇒ ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+      shows SELECT * FROM a WHERE EXISTS (SELECT * FROM b WHERE c) ≃[dialect, K] a LEFT SEMI JOIN b ON decorrelate width c
+  proof -
+    have same: outcomes dialect D (SELECT * FROM a WHERE EXISTS (SELECT * FROM b WHERE c)) env =
+        outcomes dialect D (a LEFT SEMI JOIN b ON decorrelate width c) env
+      if legal_instance: legal K D for D env
+    proof -
+      have row_widths: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = width
+        using widths legal_instance
+        by blast
+      have inner: ∀env'. outcomes dialect D b env' = pure (contents D)
+        using fixed legal_instance
+        by blast
+      have values: ∀A r s. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ s ∈# contents D ⇒
+          ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+        using determined legal_instance
+        by blast
+      show ?thesis
+        by (rule exists_semi_join[OF flat row_widths inner values])
+    qed
+    show ?thesis
+      using same
+      by (auto simp add: equivalent.def)
+  qed
+
+  /// `a WHERE NOT EXISTS (b WHERE c)` is equivalent under `K` to the
+  /// anti-join on the decorrelated condition, under the hypotheses of
+  /// [`exists_semi_join_equivalent`].
+  corollary not_exists_anti_join_equivalent:
+      fixes K : catalog τ
+        and a b : query τ
+        and c : scalar (query τ)
+        and contents : (τ → multiset row) → multiset row
+    assumes flat: scalar.every (λq. ⊥) c
+        and widths: ∀D env A r. legal K D ⇒ Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = width
+        and fixed: ∀D env. legal K D ⇒ outcomes dialect D b env = pure (contents D)
+        and determined: ∀D env A r s. legal K D ⇒ Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒
+          s ∈# contents D ⇒ ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+      shows SELECT * FROM a WHERE NOT EXISTS (SELECT * FROM b WHERE c) ≃[dialect, K] a LEFT ANTI JOIN b ON decorrelate width c
+  proof -
+    have same: outcomes dialect D (SELECT * FROM a WHERE NOT EXISTS (SELECT * FROM b WHERE c)) env =
+        outcomes dialect D (a LEFT ANTI JOIN b ON decorrelate width c) env
+      if legal_instance: legal K D for D env
+    proof -
+      have row_widths: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = width
+        using widths legal_instance
+        by blast
+      have inner: ∀env'. outcomes dialect D b env' = pure (contents D)
+        using fixed legal_instance
+        by blast
+      have values: ∀A r s. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ s ∈# contents D ⇒
+          ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+        using determined legal_instance
+        by blast
+      show ?thesis
+        by (rule not_exists_anti_join[OF flat row_widths inner values])
+    qed
+    show ?thesis
+      using same
+      by (auto simp add: equivalent.def)
+  qed
+end
+
+/// The unnesting laws for a subquery over a base table, with every
+/// hypothesis discharged by typing and the check on queries.
+section Typed queries
+
+/// A typed expression without subqueries that passes the check on
+/// expressions has a single value in a well-typed, deterministic dialect,
+/// on a typed row, in an environment fitting the scope: it cannot fail
+/// ([`expression_failure_free`]) and finishes with at most one value
+/// ([`evaluate_single_value`]).
+lemma expression_single_value:
+    fixes S : schema τ
+      and D : τ → multiset row
+      and e : scalar (query τ)
+  assumes typed_dialect: well_typed_dialect dialect
+      and deterministic: deterministic_dialect dialect
+      and flat: scalar.every (λq. ⊥) e
+      and scope: fits sc env
+      and row: related datum_has_type cs r
+      and typed: expression_type dialect sc cs (scalar.map (query_type dialect S) e) = Just t
+      and checked: safe_expression dialect (scalar.map at_most_one_row e)
+    shows ∃v. evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+proof -
+  have subqueries:
+      scalar.every (λx. safe_subquery (query_type dialect S x) (outcomes dialect D x) (at_most_one_row x)) e
+    using flat
+    by (auto simp add: scalar.every_member)
+  have free: failure_free (evaluate dialect env r (scalar.map (outcomes dialect D) e))
+    by (rule expression_failure_free[OF typed_dialect subqueries checked scope row typed])
+  have flat_meaning: scalar.every (λq. ⊥) (scalar.map (outcomes dialect D) e)
+    using flat
+    by (auto simp add: scalar.every_member scalar.member_map)
+  show ?thesis
+    by (rule evaluate_single_value[OF deterministic flat_meaning free])
+qed
+
+/// A typed condition without subqueries that passes the check on
+/// expressions has a single value in a well-typed, deterministic dialect,
+/// on a typed inner row entered at a typed outer row, in an environment
+/// fitting the scope ([`expression_single_value`]).
+lemma condition_single_value:
+    fixes S : schema τ
+      and D : τ → multiset row
+      and c : scalar (query τ)
+  assumes typed_dialect: well_typed_dialect dialect
+      and deterministic: deterministic_dialect dialect
+      and flat: scalar.every (λq. ⊥) c
+      and scope: fits sc env
+      and outer_row: related datum_has_type cs r
+      and inner_row: related datum_has_type ds s
+      and typed: expression_type dialect (enter_scope cs sc) ds (scalar.map (query_type dialect S) c) = Just t
+      and checked: safe_expression dialect (scalar.map at_most_one_row c)
+    shows ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+by (rule expression_single_value[OF typed_dialect deterministic flat fits_enter[OF scope outer_row] inner_row typed
+  checked])
+
+/// The rows of a typed query have as many columns as its type, on an
+/// instance of the schema, in an environment fitting the scope where it is
+/// typed ([`query_type_sound`]).
+lemma typed_row_widths:
+    fixes S : schema τ
+      and D : τ → multiset row
+      and a : query τ
+  assumes typed_dialect: well_typed_dialect dialect
+      and stored: instance_of S D
+      and scope: fits sc env
+      and typed: query_type dialect S a sc = Just cs
+    shows ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = length cs
+proof -
+  have rows: related datum_has_type cs r if result: Done A ∈ outcomes dialect D a env and member: r ∈# A for A r
+    using query_type_sound[OF typed_dialect stored] scope typed result member
+    by (auto simp add: respects.def rows_have_type.def)
+  have row_width: length r = length cs if result: Done A ∈ outcomes dialect D a env and member: r ∈# A for A r
+    using Data.List.Relation.length[OF rows[OF result member]]
+    by simp
+  show ?thesis
+    using row_width
+    by blast
+qed
+
+/// A typed, checked condition without subqueries on the rows of a base
+/// table `u`, read at the rows of a query `a` typed with columns `cs`, has
+/// a single value on each pair of rows, in a well-typed, deterministic
+/// dialect and on an instance of the schema ([`condition_single_value`]).
+lemma table_condition_values:
+    fixes S : schema τ
+      and D : τ → multiset row
+      and a : query τ
+      and c : scalar (query τ)
+  assumes typed_dialect: well_typed_dialect dialect
+      and deterministic: deterministic_dialect dialect
+      and stored: instance_of S D
+      and flat: scalar.every (λq. ⊥) c
+      and scope: fits sc env
+      and left_typed: query_type dialect S a sc = Just cs
+      and condition_typed: expression_type dialect (enter_scope cs sc) (S u)
+                             (scalar.map (query_type dialect S) c) = Just t
+      and checked: safe_expression dialect (scalar.map at_most_one_row c)
+    shows ∀A r s. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ s ∈# D u ⇒
+      ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+proof -
+  have rows: related datum_has_type cs r if result: Done A ∈ outcomes dialect D a env and member: r ∈# A for A r
+    using query_type_sound[OF typed_dialect stored] scope left_typed result member
+    by (auto simp add: respects.def rows_have_type.def)
+  have stored_rows: related datum_has_type (S u) s if member: s ∈# D u for s
+    using stored member
+    by (auto simp add: instance_of.def)
+  have value: ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+      if result: Done A ∈ outcomes dialect D a env and member: r ∈# A and inner: s ∈# D u for A r s
+    by (rule condition_single_value[OF typed_dialect deterministic flat scope rows[OF result member]
+      stored_rows[OF inner] condition_typed checked])
+  show ?thesis
+    using value
+    by blast
+qed
+
+context includes CoreNotation where
+  /// A typed, error-free query `a WHERE EXISTS (u WHERE c)` over a base
+  /// table `u`, with `c` free of subqueries, is the semi-join of `a` and `u`
+  /// on the decorrelated condition, in a well-typed, deterministic dialect,
+  /// on every instance of the schema and in every environment fitting the
+  /// scope where the query is typed. The query `a` need not be deterministic:
+  /// each of its results is filtered alike.
+  theorem exists_table_semi_join:
+      fixes S : schema τ
+        and D : τ → multiset row
+        and a : query τ
+        and c : scalar (query τ)
+    assumes typed_dialect: well_typed_dialect dialect
+        and deterministic: deterministic_dialect dialect
+        and stored: instance_of S D
+        and flat: scalar.every (λq. ⊥) c
+        and scope: fits sc env
+        and typed: query_type dialect S (SELECT * FROM a WHERE EXISTS (SELECT * FROM TABLE u WHERE c)) sc = Just cs
+        and checked: error_free dialect (SELECT * FROM a WHERE EXISTS (SELECT * FROM TABLE u WHERE c))
+      shows outcomes dialect D (SELECT * FROM a WHERE EXISTS (SELECT * FROM TABLE u WHERE c)) env =
+        outcomes dialect D (a LEFT SEMI JOIN TABLE u ON decorrelate (length cs) c) env
+  proof -
+    obtain t where left_typed: query_type dialect S a sc = Just cs
+               and condition_typed: expression_type dialect (enter_scope cs sc) (S u)
+                                      (scalar.map (query_type dialect S) c) = Just t
+      using typed
+      by (cases query_type dialect S a sc;
+          cases expression_type dialect (enter_scope cs sc) (S u) (scalar.map (query_type dialect S) c))
+        (auto simp add: where_shape.def)
+    have condition_checked: safe_expression dialect (scalar.map at_most_one_row c)
+      using checked
+      by simp
+    have fixed: ∀env'. outcomes dialect D (TABLE u) env' = pure (D u)
+      by simp
+    have widths: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = length cs
+      by (rule typed_row_widths[OF typed_dialect stored scope left_typed])
+    have determined: ∀A r s. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ s ∈# D u ⇒
+        ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+      by (rule table_condition_values[OF typed_dialect deterministic stored flat scope left_typed condition_typed
+        condition_checked])
+    show ?thesis
+      by (rule exists_semi_join[OF flat widths fixed determined])
+  qed
+
+  /// A typed, error-free query `a WHERE NOT EXISTS (u WHERE c)` over a base
+  /// table `u`, with `c` free of subqueries, is the anti-join of `a` and `u`
+  /// on the decorrelated condition, under the hypotheses of
+  /// [`exists_table_semi_join`].
+  theorem not_exists_table_anti_join:
+      fixes S : schema τ
+        and D : τ → multiset row
+        and a : query τ
+        and c : scalar (query τ)
+    assumes typed_dialect: well_typed_dialect dialect
+        and deterministic: deterministic_dialect dialect
+        and stored: instance_of S D
+        and flat: scalar.every (λq. ⊥) c
+        and scope: fits sc env
+        and typed: query_type dialect S (SELECT * FROM a WHERE NOT EXISTS (SELECT * FROM TABLE u WHERE c)) sc = Just cs
+        and checked: error_free dialect (SELECT * FROM a WHERE NOT EXISTS (SELECT * FROM TABLE u WHERE c))
+      shows outcomes dialect D (SELECT * FROM a WHERE NOT EXISTS (SELECT * FROM TABLE u WHERE c)) env =
+        outcomes dialect D (a LEFT ANTI JOIN TABLE u ON decorrelate (length cs) c) env
+  proof -
+    obtain t where left_typed: query_type dialect S a sc = Just cs
+               and condition_typed: expression_type dialect (enter_scope cs sc) (S u)
+                                      (scalar.map (query_type dialect S) c) = Just t
+      using typed
+      by (cases query_type dialect S a sc;
+          cases expression_type dialect (enter_scope cs sc) (S u) (scalar.map (query_type dialect S) c))
+        (auto simp add: where_shape.def)
+    have condition_checked: safe_expression dialect (scalar.map at_most_one_row c)
+      using checked
+      by simp
+    have fixed: ∀env'. outcomes dialect D (TABLE u) env' = pure (D u)
+      by simp
+    have widths: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = length cs
+      by (rule typed_row_widths[OF typed_dialect stored scope left_typed])
+    have determined: ∀A r s. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ s ∈# D u ⇒
+        ∃v. evaluate dialect (enter r env) s (scalar.map (outcomes dialect D) c) = pure v
+      by (rule table_condition_values[OF typed_dialect deterministic stored flat scope left_typed condition_typed
+        condition_checked])
+    show ?thesis
+      by (rule not_exists_anti_join[OF flat widths fixed determined])
+  qed
+
+  /// A typed, error-free query `a WHERE e IN (TABLE u)` with `e` free of
+  /// subqueries is the semi-join of `a` and `u` on the decorrelated
+  /// comparison, in a well-typed, deterministic dialect, on every instance
+  /// of the schema and in every environment fitting the scope where the
+  /// query is typed: `e` has a single value on each typed row
+  /// ([`expression_single_value`]).
+  theorem in_table_semi_join:
+      fixes S : schema τ
+        and D : τ → multiset row
+        and a : query τ
+        and e : scalar (query τ)
+    assumes typed_dialect: well_typed_dialect dialect
+        and deterministic: deterministic_dialect dialect
+        and stored: instance_of S D
+        and flat: scalar.every (λq. ⊥) e
+        and scope: fits sc env
+        and typed: query_type dialect S (SELECT * FROM a WHERE e IN (TABLE u)) sc = Just cs
+        and checked: error_free dialect (SELECT * FROM a WHERE e IN (TABLE u))
+      shows outcomes dialect D (SELECT * FROM a WHERE e IN (TABLE u)) env =
+        outcomes dialect D (a LEFT SEMI JOIN TABLE u ON decorrelate (length cs) (shift e = $0)) env
+  proof -
+    obtain t where left_typed: query_type dialect S a sc = Just cs
+               and operand_typed: expression_type dialect sc cs (scalar.map (query_type dialect S) e) = Just t
+      using typed
+      by (cases query_type dialect S a sc; cases expression_type dialect sc cs (scalar.map (query_type dialect S) e))
+        (auto simp add: where_shape.def in_query.def)
+    have operand_checked: safe_expression dialect (scalar.map at_most_one_row e)
+      using checked
+      by (simp add: in_query.def)
+    have fixed: ∀env'. outcomes dialect D (TABLE u) env' = pure (D u)
+      by simp
+    have widths: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒ length r = length cs
+      by (rule typed_row_widths[OF typed_dialect stored scope left_typed])
+    have single: ∃v. evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+        if result: Done A ∈ outcomes dialect D a env and member: r ∈# A for A r
+    proof -
+      have row_typed: related datum_has_type cs r
+        using query_type_sound[OF typed_dialect stored] scope left_typed result member
+        by (auto simp add: respects.def rows_have_type.def)
+      show ?thesis
+        by (rule expression_single_value[OF typed_dialect deterministic flat scope row_typed operand_typed
+          operand_checked])
+    qed
+    have values: ∀A r. Done A ∈ outcomes dialect D a env ⇒ r ∈# A ⇒
+        ∃v. evaluate dialect env r (scalar.map (outcomes dialect D) e) = pure v
+      using single
+      by blast
+    show ?thesis
+      by (rule in_semi_join[OF flat widths fixed values])
+  qed
+end

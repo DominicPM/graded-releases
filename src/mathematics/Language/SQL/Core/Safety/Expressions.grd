@@ -1,0 +1,591 @@
+/// Expressions that cannot fail.
+///
+/// Evaluating an expression fails when a function or operator fails on its
+/// arguments, names nothing in the dialect, or when a scalar subquery gives
+/// several rows (`Cardinality`). A function is total ([`total_function`])
+/// when it never fails on arguments of the types it accepts.
+/// [`safe_expression`] is a check on an expression whose subqueries are
+/// flagged by whether they are known to give at most one row: every
+/// function and operator it names is total, and every scalar subquery is
+/// flagged. `EXISTS` and the quantified comparisons read any number of
+/// rows.
+///
+/// [`expression_failure_free`] shows that a typed expression passing the
+/// check cannot fail on a typed row, in an environment fitting the scope,
+/// under a well-typed dialect, when each subquery respects its shape,
+/// cannot fail where it is typed ([`safe_meaning`]), and gives at most one
+/// row ([`at_most_one`]) when flagged. Failure freedom does not exclude
+/// divergence: an expression whose subquery diverges has no outcome.
+/// Everything holds at grade `I`.
+theory Language.SQL.Core.Safety.Expressions where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.List.Relation
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+open import Data.Multiset.Basic as Multiset
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Scalar as Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Core.Typing.Expressions
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// Total functions and safe subqueries.
+section Totality
+
+/// The meaning a dialect gives a name, when it gives one, is total.
+def total_entry : maybe function_spec → prop where
+  total_entry entry = (∀f. entry = Just f ⇒ total_function f)
+
+/// A meaning is safe for a shape when it cannot fail in any environment
+/// fitting a scope where the shape gives column types.
+def safe_meaning : shape → meaning → prop where
+  safe_meaning s m = (∀sc env cs. fits sc env ⇒ s sc = Just cs ⇒ failure_free (m env))
+
+/// A meaning gives at most one row in every environment.
+def at_most_one : meaning → prop where
+  at_most_one m = (∀env M. Done M ∈ m env ⇒ size M ≤ Suc Zero)
+
+/// What an expression needs of a subquery: it respects its shape, cannot
+/// fail where it is typed, and, when flagged as `single`, gives at most one
+/// row.
+def safe_subquery : shape → meaning → bool → prop where
+  safe_subquery s m single = (respects s m ∧ safe_meaning s m ∧ (lift single ⇒ at_most_one m))
+
+/// A safe subquery respects its shape.
+lemma subqueries_respect:
+    fixes e : scalar σ
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and singles : σ → bool
+  assumes safe: scalar.every (λx. safe_subquery (shapes x) (meanings x) (singles x)) e
+    shows scalar.every (λx. respects (shapes x) (meanings x)) e
+using safe
+by (auto simp add: scalar.every_member safe_subquery.def)
+
+/// The check on expressions.
+section Expressions
+
+/// An expression is safe when every function and operator it names is
+/// total and every scalar subquery is flagged as giving at most one row.
+fun safe_expression : dialect → scalar bool → prop where
+  safe_expression dialect (Constant d) = ⊤ |
+  safe_expression dialect (Column k i) = ⊤ |
+  safe_expression dialect (Call name arguments) =
+    (total_entry (functions dialect name) ∧ List.all (λp. p) (List.map (safe_expression dialect) arguments)) |
+  safe_expression dialect (Operator name operands) =
+    (total_entry (operators dialect name) ∧ List.all (λp. p) (List.map (safe_expression dialect) operands)) |
+  safe_expression dialect (Not e) = safe_expression dialect e |
+  safe_expression dialect (And a b) = (safe_expression dialect a ∧ safe_expression dialect b) |
+  safe_expression dialect (Or a b) = (safe_expression dialect a ∧ safe_expression dialect b) |
+  safe_expression dialect (IsNull e) = safe_expression dialect e |
+  safe_expression dialect (If c a b) =
+    (safe_expression dialect c ∧ safe_expression dialect a ∧ safe_expression dialect b) |
+  safe_expression dialect (Subquery single) = lift single |
+  safe_expression dialect (Exists single) = ⊤ |
+  safe_expression dialect (CompareAny name e single) =
+    (total_entry (operators dialect name) ∧ safe_expression dialect e) |
+  safe_expression dialect (CompareAll name e single) =
+    (total_entry (operators dialect name) ∧ safe_expression dialect e)
+
+/// Failure freedom of the pieces.
+section Pieces
+
+/// A conjunction of operands that cannot fail cannot fail.
+lemma conjunction_failure_free:
+    fixes m n : possible failure datum
+  assumes left: failure_free m
+      and right: failure_free n
+    shows failure_free (Scalar.conjunction m n)
+using left right
+by (auto simp add: failure_free.def Scalar.conjunction.def conjoin_first.def)
+
+/// A disjunction of operands that cannot fail cannot fail.
+lemma disjunction_failure_free:
+    fixes m n : possible failure datum
+  assumes left: failure_free m
+      and right: failure_free n
+    shows failure_free (Scalar.disjunction m n)
+using left right
+by (auto simp add: failure_free.def Scalar.disjunction.def disjoin_first.def)
+
+/// The datum of a bag of at most one row is never a failure.
+lemma single_datum_failure_free:
+  assumes single: size M ≤ Suc Zero
+    shows failure_free (single_datum M)
+proof -
+  have ¬(Suc (Suc Zero) ≤ size M)
+    using single
+    by omega
+  then show ?thesis
+    by (auto simp add: failure_free.def single_datum.def)
+qed
+
+/// Evaluating a list of typed computations in any order cannot fail when
+/// each cannot fail where it is typed.
+lemma typed_values_failure_free:
+    fixes f : α → maybe column_type
+      and g : α → possible failure β
+  assumes pointwise: List.all (λx. ∀c. f x = Just c ⇒ failure_free (g x)) xs
+      and types: all_present (List.map f xs) = Just ts
+    shows failure_free (any_order (List.map g xs))
+using pointwise types
+by (induct xs arbitrary: ts) (auto simp add: failure_free.def all_present_eq_just)
+
+/// A call of a total function on typed arguments, which cannot fail
+/// themselves, cannot fail.
+lemma invoke_failure_free:
+    fixes f : α → maybe column_type
+      and g : α → possible failure datum
+  assumes total: total_entry lookup
+      and pointwise: List.all (λx. ∀c d. f x = Just c ⇒ Done d ∈ g x ⇒ datum_has_type c d) xs
+      and arguments_free: List.all (λx. ∀c. f x = Just c ⇒ failure_free (g x)) xs
+      and typed: Maybe.bind (all_present (List.map f xs)) (λts. Maybe.bind lookup (λspec. call_type spec ts)) = Just c
+    shows failure_free (Outcome.bind (any_order (List.map g xs)) (invoke name lookup))
+proof -
+  obtain ts spec where types: all_present (List.map f xs) = Just ts
+                    and named: lookup = Just spec
+                    and result: call_type spec ts = Just c
+    using typed
+    by (auto simp add: Maybe.bind_eq_just)
+  have values_free: failure_free (any_order (List.map g xs))
+    by (rule typed_values_failure_free[OF arguments_free types])
+  have calls_free: ∀ds. Done ds ∈ any_order (List.map g xs) ⇒ failure_free (invoke name lookup ds)
+  proof intro
+    assume values: Done ds ∈ any_order (List.map g xs)
+    have related datum_has_type ts ds
+      using pointwise types values
+      by (rule results_typed)
+    then show failure_free (invoke name lookup ds)
+      using total named result
+      by (auto simp add: total_entry.def total_function.def)
+  qed
+  show ?thesis
+    using values_free calls_free
+    by (rule failure_free_bind)
+qed
+
+/// Comparing a typed datum with the first column of typed rows by a total
+/// operator cannot fail, whether or not it stops early.
+lemma compare_rows_failure_free:
+  assumes total: total_entry (operators dialect name)
+      and typed: comparison_type dialect name t (Just d) = Just c
+      and datum: datum_has_type t z
+      and rows: ∀s ∈# M. datum_has_type d (column_value s Zero)
+    shows failure_free (compare_rows decides dialect name z M)
+proof -
+  obtain f result where named: operators dialect name = Just f
+                    and called: call_type f [t; d] = Just result
+    using typed
+    by (auto simp add: comparison_type.def Maybe.bind_eq_just)
+  have operator_total: total_function f
+    using total named
+    by (simp add: total_entry.def)
+  have compared: failure_free (call f [z; column_value s Zero]) if member: s ∈# M for s
+  proof -
+    have related datum_has_type [t; d] [z; column_value s Zero]
+      using datum rows member
+      by (simp add: cons_iff)
+    then show ?thesis
+      using operator_total called
+      by (auto simp add: total_function.def)
+  qed
+  show ?thesis
+    using compared named
+    by (auto simp add: compare_rows.def failure_free.def)
+qed
+
+/// A quantified comparison of an operand that cannot fail with a safe
+/// subquery of one column, by a total operator accepting their types,
+/// cannot fail.
+lemma quantified_failure_free:
+    fixes operand : scalar σ
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and finish : multiset truth_value → truth_value
+  assumes typed_dialect: well_typed_dialect dialect
+      and operand_free: failure_free (evaluate dialect env r (scalar.map meanings operand))
+      and respecting: scalar.every (λx. respects (shapes x) (meanings x)) operand
+      and safe: safe_subquery (shapes x) (meanings x) single
+      and total: total_entry (operators dialect name)
+      and scope: fits sc env
+      and row: related datum_has_type cs r
+      and operand_typed: expression_type dialect sc cs (scalar.map shapes operand) = Just t
+      and compared: comparison_type dialect name t (single_column_type (shapes x (enter_scope cs sc))) = Just c
+    shows failure_free (Outcome.bind (both (evaluate dialect env r (scalar.map meanings operand)) (meanings x (enter r env)))
+                          (λ(z, M). map_result (λN. of_truth (finish N)) (compare_rows decides dialect name z M)))
+proof -
+  obtain nullable where single_typed: single_column_type (shapes x (enter_scope cs sc)) = Just nullable
+    using compared
+    by (cases single_column_type (shapes x (enter_scope cs sc))) (auto simp add: comparison_type.def)
+  obtain column where shaped: shapes x (enter_scope cs sc) = Just [column]
+                  and made_nullable: nullable = nullable_column column
+    using single_typed
+    by (auto simp add: single_column_type_eq_just)
+  have typed_column: comparison_type dialect name t (Just (nullable_column column)) = Just c
+    using compared single_typed made_nullable
+    by simp
+  have entered: fits (enter_scope cs sc) (enter r env)
+    by (rule fits_enter[OF scope row])
+  have rows_free: failure_free (meanings x (enter r env))
+    using safe entered shaped
+    by (auto simp add: safe_subquery.def safe_meaning.def)
+  have pairs_free: failure_free (both (evaluate dialect env r (scalar.map meanings operand)) (meanings x (enter r env)))
+    using operand_free rows_free
+    by (auto simp add: failure_free.def)
+  have compared_free: ∀p. Done p ∈ both (evaluate dialect env r (scalar.map meanings operand)) (meanings x (enter r env)) ⇒
+      failure_free ((λ(z, M). map_result (λN. of_truth (finish N)) (compare_rows decides dialect name z M)) p)
+  proof intro
+    assume reached: Done p ∈ both (evaluate dialect env r (scalar.map meanings operand)) (meanings x (enter r env))
+    obtain z M where pair: p = (z, M)
+      by (cases p) blast
+    have value: Done z ∈ evaluate dialect env r (scalar.map meanings operand)
+     and rows: Done M ∈ meanings x (enter r env)
+      using reached pair
+      by auto
+    have datum: datum_has_type t z
+      by (rule expression_type_sound[OF typed_dialect respecting scope row operand_typed value])
+    have shaped_rows: rows_have_type [column] M
+      using safe entered shaped rows
+      by (auto simp add: safe_subquery.def respects.def)
+    have column_rows: ∀s ∈# M. datum_has_type (nullable_column column) (column_value s Zero)
+    proof intro
+      assume member: s ∈# M
+      have related datum_has_type [column] s
+        using shaped_rows member
+        by (simp add: rows_have_type.def)
+      then have datum_has_type column (column_value s Zero)
+        by (rule column_value_typed) simp
+      then show datum_has_type (nullable_column column) (column_value s Zero)
+        by (rule datum_has_type_nullable)
+    qed
+    have failure_free (compare_rows decides dialect name z M)
+      by (rule compare_rows_failure_free[OF total typed_column datum column_rows])
+    then show failure_free ((λ(z, M). map_result (λN. of_truth (finish N)) (compare_rows decides dialect name z M)) p)
+      using pair
+      by (auto simp add: failure_free.def)
+  qed
+  show ?thesis
+    using pairs_free compared_free
+    by (rule failure_free_bind)
+qed
+
+/// Failure freedom of expressions.
+section Failure freedom
+
+/// A typed expression that passes the check cannot fail: on a row of its
+/// column types, in an environment fitting the scope, under a well-typed
+/// dialect, when its subqueries are safe and the flagged ones give at most
+/// one row, no failure is a possible outcome.
+///
+/// **Proof idea.** By induction on the expression. A failure comes from an
+/// operand, from a function or operator on its arguments, which are typed
+/// by [`expression_type_sound`] and so accepted by a total function, or
+/// from a scalar subquery of several rows, which the flag excludes.
+theorem expression_failure_free:
+    fixes e : scalar σ
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and singles : σ → bool
+  assumes typed_dialect: well_typed_dialect dialect
+      and subqueries: scalar.every (λx. safe_subquery (shapes x) (meanings x) (singles x)) e
+      and checked: safe_expression dialect (scalar.map singles e)
+      and scope: fits sc env
+      and row: related datum_has_type cs r
+      and typed: expression_type dialect sc cs (scalar.map shapes e) = Just c
+    shows failure_free (evaluate dialect env r (scalar.map meanings e))
+using subqueries checked typed
+proof (induct e arbitrary: c)
+  case (Constant d)
+  then show ?case
+    by (simp add: failure_free.def)
+next
+  case (Column k i)
+  then show ?case
+    by (simp add: failure_free.def)
+next
+  case (Call name arguments result)
+  have every_argument: List.all (scalar.every (λx. safe_subquery (shapes x) (meanings x) (singles x))) arguments
+    using Call.prems
+    by simp
+  have checked_arguments: List.all (λa. safe_expression dialect (scalar.map singles a)) arguments
+    using Call.prems
+    by (simp add: compose_eq)
+  have total: total_entry (functions dialect name)
+    using Call.prems
+    by simp
+  have respecting: List.all (scalar.every (λx. respects (shapes x) (meanings x))) arguments
+    using every_argument
+    by (induct arguments) (auto intro: subqueries_respect)
+  have pointwise: List.all (λe. ∀c z. expression_type dialect sc cs (scalar.map shapes e) = Just c ⇒
+      Done z ∈ evaluate dialect env r (scalar.map meanings e) ⇒ datum_has_type c z) arguments
+    using respecting scope row
+    by (induct arguments) (auto intro: expression_type_sound[OF typed_dialect])
+  have arguments_free: List.all (λe. ∀c. expression_type dialect sc cs (scalar.map shapes e) = Just c ⇒
+      failure_free (evaluate dialect env r (scalar.map meanings e))) arguments
+    using Call.IH every_argument checked_arguments
+    by (induct arguments) auto
+  show ?case
+    using invoke_failure_free[OF total pointwise arguments_free] Call.prems
+    by (simp add: list.map_compose compose_eq) blast
+next
+  case (Operator name operands result)
+  have every_operand: List.all (scalar.every (λx. safe_subquery (shapes x) (meanings x) (singles x))) operands
+    using Operator.prems
+    by simp
+  have checked_operands: List.all (λa. safe_expression dialect (scalar.map singles a)) operands
+    using Operator.prems
+    by (simp add: compose_eq)
+  have total: total_entry (operators dialect name)
+    using Operator.prems
+    by simp
+  have respecting: List.all (scalar.every (λx. respects (shapes x) (meanings x))) operands
+    using every_operand
+    by (induct operands) (auto intro: subqueries_respect)
+  have pointwise: List.all (λe. ∀c z. expression_type dialect sc cs (scalar.map shapes e) = Just c ⇒
+      Done z ∈ evaluate dialect env r (scalar.map meanings e) ⇒ datum_has_type c z) operands
+    using respecting scope row
+    by (induct operands) (auto intro: expression_type_sound[OF typed_dialect])
+  have operands_free: List.all (λe. ∀c. expression_type dialect sc cs (scalar.map shapes e) = Just c ⇒
+      failure_free (evaluate dialect env r (scalar.map meanings e))) operands
+    using Operator.IH every_operand checked_operands
+    by (induct operands) auto
+  show ?case
+    using invoke_failure_free[OF total pointwise operands_free] Operator.prems
+    by (simp add: list.map_compose compose_eq) blast
+next
+  case (Not operand result)
+  then show ?case
+    by (auto simp add: failure_free.def Maybe.bind_eq_just)
+next
+  case (And a b result)
+  then show ?case
+    by (auto simp add: join_map2_eq_just intro: conjunction_failure_free)
+next
+  case (Or a b result)
+  then show ?case
+    by (auto simp add: join_map2_eq_just intro: disjunction_failure_free)
+next
+  case (IsNull operand result)
+  then show ?case
+    by (auto simp add: failure_free.def Maybe.bind_eq_just)
+next
+  case (If condition a b result)
+  obtain t ta tb where condition_typed: expression_type dialect sc cs (scalar.map shapes condition) = Just t
+                   and left_typed: expression_type dialect sc cs (scalar.map shapes a) = Just ta
+                   and right_typed: expression_type dialect sc cs (scalar.map shapes b) = Just tb
+    using If.prems
+    by (auto simp add: Maybe.bind_eq_just join_map2_eq_just)
+  have condition_free: failure_free (evaluate dialect env r (scalar.map meanings condition))
+    using If.IH If.prems condition_typed
+    by auto
+  have left_free: failure_free (evaluate dialect env r (scalar.map meanings a))
+    using If.IH If.prems left_typed
+    by auto
+  have right_free: failure_free (evaluate dialect env r (scalar.map meanings b))
+    using If.IH If.prems right_typed
+    by auto
+  have branches: ∀x. Done x ∈ evaluate dialect env r (scalar.map meanings condition) ⇒
+      failure_free (if truth x == Truth then evaluate dialect env r (scalar.map meanings a)
+                    else evaluate dialect env r (scalar.map meanings b))
+  proof intro
+    assume Done x ∈ evaluate dialect env r (scalar.map meanings condition)
+    show failure_free (if truth x == Truth then evaluate dialect env r (scalar.map meanings a)
+                       else evaluate dialect env r (scalar.map meanings b))
+      using left_free right_free
+      by (cases truth x == Truth) auto
+  qed
+  have failure_free (Outcome.bind (evaluate dialect env r (scalar.map meanings condition))
+      (λx. if truth x == Truth then evaluate dialect env r (scalar.map meanings a)
+           else evaluate dialect env r (scalar.map meanings b)))
+    using condition_free branches
+    by (rule failure_free_bind)
+  then show ?case
+    by simp
+next
+  case (Subquery x result)
+  have safe: safe_subquery (shapes x) (meanings x) (singles x)
+    using Subquery.prems
+    by simp
+  have single: lift (singles x)
+    using Subquery.prems
+    by simp
+  obtain column where shaped: shapes x (enter_scope cs sc) = Just [column]
+    using Subquery.prems
+    by (auto simp add: single_column_type_eq_just)
+  have rows_free: failure_free (meanings x (enter r env))
+    using safe fits_enter[OF scope row] shaped
+    by (auto simp add: safe_subquery.def safe_meaning.def)
+  have data_free: ∀M. Done M ∈ meanings x (enter r env) ⇒ failure_free (single_datum M)
+    using safe single
+    by (auto simp add: safe_subquery.def at_most_one.def intro: single_datum_failure_free)
+  have failure_free (Outcome.bind (meanings x (enter r env)) single_datum)
+    using rows_free data_free
+    by (rule failure_free_bind)
+  then show ?case
+    by simp
+next
+  case (Exists x result)
+  have safe: safe_subquery (shapes x) (meanings x) (singles x)
+    using Exists.prems
+    by simp
+  obtain ds where shaped: shapes x (enter_scope cs sc) = Just ds
+    using Exists.prems
+    by (cases shapes x (enter_scope cs sc)) auto
+  have failure_free (meanings x (enter r env))
+    using safe fits_enter[OF scope row] shaped
+    by (auto simp add: safe_subquery.def safe_meaning.def)
+  then show ?case
+    by (auto simp add: failure_free.def)
+next
+  case (CompareAny name operand x result)
+  obtain t where operand_typed: expression_type dialect sc cs (scalar.map shapes operand) = Just t
+             and compared: comparison_type dialect name t (single_column_type (shapes x (enter_scope cs sc))) = Just result
+    using CompareAny.prems
+    by (auto simp add: Maybe.bind_eq_just)
+  have operand_free: failure_free (evaluate dialect env r (scalar.map meanings operand))
+    using CompareAny.IH CompareAny.prems operand_typed
+    by auto
+  have respecting: scalar.every (λx. respects (shapes x) (meanings x)) operand
+    using CompareAny.prems
+    by (auto intro: subqueries_respect)
+  have safe: safe_subquery (shapes x) (meanings x) (singles x)
+    using CompareAny.prems
+    by simp
+  have total: total_entry (operators dialect name)
+    using CompareAny.prems
+    by simp
+  have failure_free (Outcome.bind (both (evaluate dialect env r (scalar.map meanings operand)) (meanings x (enter r env)))
+      (λ(z, M). map_result (λN. of_truth (some_true N)) (compare_rows (· = Truth) dialect name z M)))
+    by (rule quantified_failure_free[OF typed_dialect operand_free respecting safe total scope row operand_typed compared])
+  then show ?case
+    by simp
+next
+  case (CompareAll name operand x result)
+  obtain t where operand_typed: expression_type dialect sc cs (scalar.map shapes operand) = Just t
+             and compared: comparison_type dialect name t (single_column_type (shapes x (enter_scope cs sc))) = Just result
+    using CompareAll.prems
+    by (auto simp add: Maybe.bind_eq_just)
+  have operand_free: failure_free (evaluate dialect env r (scalar.map meanings operand))
+    using CompareAll.IH CompareAll.prems operand_typed
+    by auto
+  have respecting: scalar.every (λx. respects (shapes x) (meanings x)) operand
+    using CompareAll.prems
+    by (auto intro: subqueries_respect)
+  have safe: safe_subquery (shapes x) (meanings x) (singles x)
+    using CompareAll.prems
+    by simp
+  have total: total_entry (operators dialect name)
+    using CompareAll.prems
+    by simp
+  have failure_free (Outcome.bind (both (evaluate dialect env r (scalar.map meanings operand)) (meanings x (enter r env)))
+      (λ(z, M). map_result (λN. of_truth (all_true N)) (compare_rows (· = Falsehood) dialect name z M)))
+    by (rule quantified_failure_free[OF typed_dialect operand_free respecting safe total scope row operand_typed compared])
+  then show ?case
+    by simp
+qed
+
+/// Safe operands.
+section Operands
+
+/// An operand of a query is safe when it passes the check and its
+/// subqueries are safe.
+def safe_operand : dialect → (σ → shape) → (σ → meaning) → (σ → bool) → scalar σ → prop where
+  safe_operand dialect shapes meanings singles e =
+    (scalar.every (λx. safe_subquery (shapes x) (meanings x) (singles x)) e ∧
+     safe_expression dialect (scalar.map singles e))
+
+/// A typed safe operand cannot fail on a typed row.
+lemma operand_failure_free:
+    fixes e : scalar σ
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and singles : σ → bool
+  assumes typed_dialect: well_typed_dialect dialect
+      and safe: safe_operand dialect shapes meanings singles e
+      and scope: fits sc env
+      and row: related datum_has_type cs r
+      and typed: expression_type dialect sc cs (scalar.map shapes e) = Just c
+    shows failure_free (evaluate dialect env r (scalar.map meanings e))
+proof -
+  have subqueries: scalar.every (λx. safe_subquery (shapes x) (meanings x) (singles x)) e
+    using safe
+    by (simp add: safe_operand.def)
+  have checked: safe_expression dialect (scalar.map singles e)
+    using safe
+    by (simp add: safe_operand.def)
+  show ?thesis
+    by (rule expression_failure_free[OF typed_dialect subqueries checked scope row typed])
+qed
+
+/// A safe condition with a Boolean type cannot fail on a typed row.
+lemma condition_failure_free:
+    fixes c : scalar σ
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and singles : σ → bool
+  assumes typed_dialect: well_typed_dialect dialect
+      and safe: safe_operand dialect shapes meanings singles c
+      and scope: fits sc env
+      and row: related datum_has_type cs r
+      and boolean: lift (boolean_type (expression_type dialect sc cs (scalar.map shapes c)))
+    shows failure_free (evaluate dialect env r (scalar.map meanings c))
+proof -
+  obtain t where typed: expression_type dialect sc cs (scalar.map shapes c) = Just t
+    using boolean
+    by (cases expression_type dialect sc cs (scalar.map shapes c)) auto
+  show ?thesis
+    by (rule operand_failure_free[OF typed_dialect safe scope row typed])
+qed
+
+/// Typed safe operands cannot fail on a typed row, evaluated in any order.
+lemma operands_failure_free:
+    fixes es : list (scalar σ)
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and singles : σ → bool
+  assumes typed_dialect: well_typed_dialect dialect
+      and safe: List.all (safe_operand dialect shapes meanings singles) es
+      and scope: fits sc env
+      and row: related datum_has_type cs r
+      and types: all_present (List.map (expression_type dialect sc cs) (List.map (scalar.map shapes) es)) = Just ts
+    shows failure_free (any_order (List.map (evaluate dialect env r) (List.map (scalar.map meanings) es)))
+proof -
+  have pointwise: List.all (λe. ∀c. expression_type dialect sc cs (scalar.map shapes e) = Just c ⇒
+      failure_free (evaluate dialect env r (scalar.map meanings e))) es
+    using safe scope row
+    by (induct es) (auto intro: operand_failure_free[OF typed_dialect])
+  have composed: all_present (List.map (λe. expression_type dialect sc cs (scalar.map shapes e)) es) = Just ts
+    using types
+    by (simp add: list.map_compose compose_eq)
+  have failure_free (any_order (List.map (λe. evaluate dialect env r (scalar.map meanings e)) es))
+    by (rule typed_values_failure_free[OF pointwise composed])
+  then show ?thesis
+    by (simp add: list.map_compose compose_eq)
+qed
+
+/// The subqueries of safe operands respect their shapes.
+lemma operands_respect:
+    fixes es : list (scalar σ)
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and singles : σ → bool
+  assumes safe: List.all (safe_operand dialect shapes meanings singles) es
+    shows List.all (scalar.every (λx. respects (shapes x) (meanings x))) es
+using safe
+by (induct es) (auto simp add: safe_operand.def intro: subqueries_respect)

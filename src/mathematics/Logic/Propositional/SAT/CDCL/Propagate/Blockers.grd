@@ -1,0 +1,377 @@
+/// A successful pass over a watch list leaves a true blocking literal
+/// in every retained entry. For a binary clause this is the other
+/// literal, which propagation assigns if necessary. For a long clause
+/// propagation may replace the blocker or move the watch elsewhere.
+///
+/// If both lists of a false literal have been scanned, the entries
+/// guaranteed by [`watches_complete`] supply witnesses for advancing
+/// the propagated prefix of the trail.
+theory Logic.Propositional.SAT.CDCL.Propagate.Blockers where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Parity
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Vector.Pool.Basic
+open import Data.Vector.Pool.Laws
+open import Data.Vector.Pool.Pushing
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Long
+open import Logic.Propositional.SAT.CDCL.Propagate.Scan
+open import Logic.Propositional.SAT.CDCL.Propagate.Watching
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Coverage
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+section Visiting entries
+
+/// Each complete watch in vector `v` starting before offset `j` has a
+/// true blocker. During compaction `j` is the write offset.
+def blockers_before : Array.array truth → watches → ℕ → ℕ → prop where
+  blockers_before vs w v j =
+    ∀i. Suc (i + i) < size_of w v ⇒ start_of w v + (i + i) < j ⇒
+      truth_at vs (blocker_at w v i) = Holds
+
+/// No watch precedes the start of the vector.
+lemma blockers_start:
+  shows blockers_before vs w v (start_of w v)
+by (simp add: blockers_before.def; intro; omega)
+
+/// Preserving all true literal values keeps each earlier blocker true.
+lemma blockers_preserved:
+  assumes before: blockers_before vs w v j
+      and kept: ∀l. truth_at vs l = Holds ⇒ truth_at us l = Holds
+    shows blockers_before us w v j
+using before kept
+by (auto simp: blockers_before.def)
+
+/// Moving the write offset over one entry with a true blocker extends
+/// the processed prefix. Earlier entries retain their blockers.
+lemma blockers_advance:
+  assumes before: blockers_before vs w v (start_of w v + (q + q))
+      and same: start_of u v = start_of w v
+      and size: size_of u v = size_of w v
+      and earlier: ∀i < q. blocker_at u v i = blocker_at w v i
+      and current: truth_at vs (blocker_at u v q) = Holds
+    shows blockers_before vs u v (start_of w v + (q + q) + 2)
+proof -
+  have checked: truth_at vs (blocker_at u v i) = Holds
+      if entry: Suc (i + i) < size_of u v
+     and seen: start_of u v + (i + i) < start_of w v + (q + q) + 2 for i
+  proof (cases (i = q))
+    case True
+    then show ?thesis
+      using current
+      by simp
+  next
+    case False
+    have prior: i < q
+        and old: start_of w v + (i + i) < start_of w v + (q + q)
+      using seen same False
+      by omega
+    have fits: Suc (i + i) < size_of w v
+      using entry size
+      by simp
+    show ?thesis
+      using before fits old earlier prior
+      by (auto simp: blockers_before.def)
+  qed
+  show ?thesis
+    using checked
+    by (simp add: blockers_before.def)
+qed
+
+/// A true blocking word lets a binary scan pass the current entry.
+lemma blockers_pass:
+  assumes before: blockers_before vs w v j
+      and whole: even (size_of w v)
+      and aligned: even (j - start_of w v)
+      and lower: start_of w v ≤ j
+      and upper: j < start_of w v + size_of w v
+      and held: truth_at vs (watch_word w j) = Holds
+    shows blockers_before vs w v (j + 2)
+proof -
+  obtain q where placed: j = start_of w v + (q + q)
+             and within: Suc (q + q) < size_of w v
+    by (rule offset_watch[OF aligned lower upper whole])
+  have current: truth_at vs (blocker_at w v q) = Holds
+    using held placed watch_words[OF within]
+    by simp
+  have old: blockers_before vs w v (start_of w v + (q + q))
+    using before placed
+    by simp
+  have passed: blockers_before vs w v (start_of w v + (q + q) + 2)
+    by (rule blockers_advance[OF old]) (simp add: current)
+  show ?thesis
+    using passed placed
+    by simp
+qed
+
+/// Keeping a long watch writes a true blocker at the end of the
+/// compacted prefix.
+lemma blockers_keep:
+  assumes before: blockers_before vs w v j
+      and pool: well_formed w
+      and whole: even (size_of w v)
+      and aligned: even (j - start_of w v)
+      and lower: start_of w v ≤ j
+      and upper: j < start_of w v + size_of w v
+      and held: truth_at vs b = Holds
+    shows blockers_before vs (keep w j b r) v (j + 2)
+proof -
+  obtain q where placed: j = start_of w v + (q + q)
+             and within: Suc (q + q) < size_of w v
+    by (rule offset_watch[OF aligned lower upper whole])
+  let ?u = keep w j b r
+  have current: truth_at vs (blocker_at ?u v q) = Holds
+    using held keep_watch_same[OF pool within, of b r] placed
+    by simp
+  have earlier: blocker_at ?u v i = blocker_at w v i if prior: i < q for i
+  proof -
+    have apart: v ≠ v ∨ i ≠ q
+      using prior
+      by omega
+    show ?thesis
+      using keep_watch_other[OF pool within apart, of b r] placed
+      by simp
+  qed
+  have old: blockers_before vs w v (start_of w v + (q + q))
+    using before placed
+    by simp
+  have same: start_of ?u v = start_of w v
+      and size: size_of ?u v = size_of w v
+    by (simp add: keep.def)
+  have retained: ∀i < q. blocker_at ?u v i = blocker_at w v i
+    using earlier
+    by simp
+  show ?thesis
+    using blockers_advance[OF old same size retained current] placed
+    by simp
+qed
+
+section Changes to the watch pool
+
+/// A scan of one vector is unaffected by a change that preserves its
+/// offsets, length and blockers.
+lemma blockers_same:
+  assumes before: blockers_before vs w v j
+      and start: start_of u v = start_of w v
+      and size: size_of u v = size_of w v
+      and same: ∀i. blocker_at u v i = blocker_at w v i
+    shows blockers_before vs u v j
+using before start size same
+by (simp add: blockers_before.def)
+
+/// Appending a watch elsewhere preserves the true blockers of this
+/// scan, even if the destination vector moves to a new block.
+lemma blockers_add_other:
+  assumes before: blockers_before vs w u j
+      and pool: well_formed w
+      and other: u ≠ v
+    shows blockers_before vs (add w v b r) u j
+proof -
+  have start: start_of (add w v b r) u = start_of w u
+    using push_to_others[OF other, of w b] push_to_others[OF other, of (push_to w v b) r]
+    by (simp add: Watch.add.def)
+  have same: ∀i. blocker_at (add w v b r) u i = blocker_at w u i
+    by (simp add: blocker_at.def add_entries_other[OF pool other])
+  show ?thesis
+    by (rule blockers_same[OF before start add_size_other[OF other] same])
+qed
+
+/// Compaction of a long vector leaves the processed binary vector
+/// unchanged.
+lemma blockers_keep_other:
+  assumes before: blockers_before vs w u j
+      and pool: well_formed w
+      and placed: i = start_of w v + (q + q)
+      and within: Suc (q + q) < size_of w v
+      and other: u ≠ v
+    shows blockers_before vs (keep w i b r) u j
+proof -
+  have start: start_of (keep w i b r) u = start_of w u
+      and size: size_of (keep w i b r) u = size_of w u
+    by (simp add: keep.def)
+  have same: ∀m. blocker_at (keep w i b r) u m = blocker_at w u m
+    using keep_words[OF pool placed within, of b r] other
+    by (auto simp: blocker_at.def)
+  show ?thesis
+    by (rule blockers_same[OF before start size same])
+qed
+
+/// Truncating another vector preserves every blocker in this one.
+lemma blockers_truncate_other:
+  assumes before: blockers_before vs w u j
+      and other: u ≠ v
+    shows blockers_before vs (truncate_to w v k) u j
+proof -
+  have start: start_of (truncate_to w v k) u = start_of w u
+      and size: size_of (truncate_to w v k) u = size_of w u
+      and same: ∀i. blocker_at (truncate_to w v k) u i = blocker_at w u i
+    using other
+    by (simp add: blocker_at.def get_at_truncate_to size_of_truncate_to)
+  show ?thesis
+    by (rule blockers_same[OF before start size same])
+qed
+
+/// After the scan, truncation removes the gap. All blockers left in
+/// the vector belong to the processed prefix.
+lemma blockers_truncate:
+  assumes before: blockers_before vs w v j
+      and lower: start_of w v ≤ j
+      and upper: j ≤ start_of w v + size_of w v
+    shows blockers_before vs (truncate_to w v (j - start_of w v)) v j ∧
+      start_of (truncate_to w v (j - start_of w v)) v +
+        size_of (truncate_to w v (j - start_of w v)) v = j
+proof -
+  let ?k = j - start_of w v
+  let ?u = truncate_to w v ?k
+  have size: size_of ?u v = ?k
+    using upper
+    by (cases (?k <? size_of w v)) (simp add: size_of_truncate_to; omega)
+  have end_at: start_of ?u v + size_of ?u v = j
+    using lower size
+    by (simp; omega)
+  have checked: truth_at vs (blocker_at ?u v i) = Holds
+      if within: Suc (i + i) < size_of ?u v
+     and seen: start_of ?u v + (i + i) < j for i
+  proof -
+    have old: Suc (i + i) < size_of w v
+        and prior: i + i < ?k
+      using within size upper
+      by omega
+    have test: (?k ≤? i + i) = False
+      using prior
+      by simp
+    have same: blocker_at ?u v i = blocker_at w v i
+      by (simp add: blocker_at.def get_at_truncate_to test)
+    have early: start_of w v + (i + i) < j
+      using seen
+      by simp
+    show ?thesis
+      using before old early same
+      by (auto simp: blockers_before.def)
+  qed
+  show ?thesis
+    using checked end_at
+    by (simp add: blockers_before.def)
+qed
+
+section Completing a scan
+
+/// At the end of a vector the blocker of every recorded entry holds.
+lemma recorded_holds:
+  assumes before: blockers_before vs w v j
+      and done: start_of w v + size_of w v ≤ j
+      and recorded: recorded w v b r
+    shows truth_at vs b = Holds
+proof -
+  obtain i where within: Suc (i + i) < size_of w v
+             and blocker: blocker_at w v i = b
+    using recorded
+    by (auto simp: recorded.def)
+  have seen: start_of w v + (i + i) < j
+    using within done
+    by omega
+  show ?thesis
+    using before within seen blocker
+    by (auto simp: blockers_before.def)
+qed
+
+/// A completed scan of both vectors of `l` has a true blocker for
+/// each of its watches.
+def scanned_literal : Array.array truth → watches → ℕ → prop where
+  scanned_literal vs w l =
+    ∀b r. recorded w (binaries l) b r ∨ recorded w (longs l) b r ⇒ truth_at vs b = Holds
+
+/// Scanning both vectors to their ends covers every entry.
+lemma scanned_literal_end:
+  assumes binary: blockers_before vs w (binaries l) i
+      and binary_end: start_of w (binaries l) + size_of w (binaries l) ≤ i
+      and long: blockers_before vs w (longs l) j
+      and long_end: start_of w (longs l) + size_of w (longs l) ≤ j
+    shows scanned_literal vs w l
+using recorded_holds[OF binary binary_end] recorded_holds[OF long long_end]
+by (auto simp: scanned_literal.def)
+
+/// A live clause watching the scanned literal has a witness on a
+/// consistent trail. The witness may be a former watch of the clause.
+theorem scanned_witness:
+  assumes consistent: trail_consistent s
+      and complete: watches_complete (arena s) (watches s)
+      and scanned: scanned_literal (values s) (watches s) l
+      and watch: long_watch (arena s) l r
+    shows ∃i < assigned s. trail_at s i ∈ Arena.literals (arena s) r
+proof -
+  have covered: covered_watch (arena s) (watches s) l r
+    using complete watch
+    by (auto simp: watches_complete.def)
+  obtain b where member: b ∈ Arena.literals (arena s) r
+             and entry: recorded (watches s) (binaries l) b r ∨ recorded (watches s) (longs l) b r
+    using covered
+    by (auto simp: covered_watch.def any_member)
+  have true: truth_at (values s) b = Holds
+    using scanned entry
+    by (auto simp: scanned_literal.def)
+  have held: value s b = Holds
+    using true
+    by (simp add: value.def truth_at.def)
+  show ?thesis
+    using holds_on_trail[OF consistent held] member
+    by auto
+qed
+
+/// A complete scan of the complement of trail entry `p` provides a
+/// true literal for every live clause still watching that complement.
+theorem scanned_discharge:
+  assumes consistent: trail_consistent s
+      and complete: watches_complete (arena s) (watches s)
+      and fit: clauses_fit (arena s) n
+      and scanned: scanned_literal (values s) (watches s) (complement (trail_at s p))
+    shows ∀r. r ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) r) ⇒
+      (∃l ← take 2 (Arena.literals (arena s) r). trail_at s p = complement l) ⇒
+      ∃i < assigned s. trail_at s i ∈ Arena.literals (arena s) r
+proof -
+  have witness: ∃i < assigned s. trail_at s i ∈ Arena.literals (arena s) r
+      if listed: r ∈ Layout.references (arena s)
+     and live: ¬lift (Arena.garbage (arena s) r)
+     and seen: ∃l ← take 2 (Arena.literals (arena s) r). trail_at s p = complement l for r
+  proof -
+    obtain l where member: l ∈ take 2 (Arena.literals (arena s) r)
+               and entry: trail_at s p = complement l
+      using seen
+      by (auto simp: any_member)
+    have long: 2 ≤ Arena.size (arena s) r
+      using clauses_fit_clause[OF fit listed live]
+      by simp
+    have watch: long_watch (arena s) l r
+      using listed live long member
+      by (simp add: long_watch.def first_two_literals[OF long])
+    have done: scanned_literal (values s) (watches s) l
+      using scanned entry
+      by simp
+    show ?thesis
+      by (rule scanned_witness[OF consistent complete done watch])
+  qed
+  show ?thesis
+    using witness
+    by (simp add: all_member)
+qed

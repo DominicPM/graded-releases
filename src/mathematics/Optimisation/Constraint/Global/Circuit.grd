@@ -1,0 +1,342 @@
+/// Explanations of circuit constraints by subtours and successor ranges.
+///
+/// A circuit over successor variables $s_0, \dots, s_{n-1}$ requires the
+/// arcs $u \to s_u$ to form one cycle through all $n$ nodes. Propagation
+/// for the constraint rules out subtours: when the current bounds fix the
+/// successors along a cycle of fewer than $n$ nodes, or along a path whose
+/// closing arc would make one, the clause of the negated bounds explains
+/// the conflict or the pruned arc. [`explains_subtour`] accepts such a
+/// clause given the cycle: the negation of the clause must force every arc
+/// of the cycle ([`forces_arc`]), and the cycle must be nonempty and miss
+/// some node. [`explains_successor_range`] accepts a clause whose negation
+/// bounds a successor variable outside the nodes $[0, n)$.
+///
+/// Both checkers are sound ([`explains_subtour_sound`],
+/// [`explains_successor_range_sound`]). The subtour argument is a closure
+/// property of the Hamiltonian cycle: a list of nodes containing one node
+/// and the successor of each of its nodes contains every node
+/// ([`circuit_closed`]), whereas the cycle of an accepted clause has fewer
+/// than $n$ nodes. Everything holds at grade $I$.
+theory Optimisation.Constraint.Global.Circuit where
+
+import Algebra.Group.Basic
+import Algebra.Monoid
+import Algebra.OrderedSemiring
+import Algebra.Ring.Basic
+import Algebra.Ring.Ordered
+import Algebra.Semiring
+open import Arithmetic.Integer.Basic
+import Arithmetic.Integer.Discrete
+import Arithmetic.Integer.Order as Integer
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Cyclic
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Index
+import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic
+open import Logic.Propositional.CNF.Basic
+open import Optimisation.Constraint.Model
+open import Optimisation.Constraint.Propagator
+open import Order.Linear
+
+/// Satisfied circuits.
+section Circuits
+
+/// A satisfied circuit has a tour through exactly its nodes whose
+/// cyclically consecutive nodes are joined by successor arcs.
+lemma circuit_tour:
+  assumes satisfied: a ⊨ Circuit xs
+  obtains tour where ∀u. u ∈ tour ⇔ u < length xs
+      and cyclically_related (leads_to a xs) tour
+proof -
+  obtain tour where permuted: Permutation.permutation tour [0 ..< length xs]
+                and related: cyclically_related (leads_to a xs) tour
+    using satisfied
+    by auto
+  have ∀u. u ∈ tour ⇔ u ∈ [0 ..< length xs]
+    using Permutation.member permuted
+    by blast
+  then have ∀u. u ∈ tour ⇔ u < length xs
+    by simp
+  then show thesis
+    using related
+    by (rule that)
+qed
+
+/// A node leads to at most one node.
+lemma leads_to_unique:
+  assumes first: leads_to a xs u v
+      and second: leads_to a xs u w
+    shows v = w
+using first second
+by (auto simp: leads_to.def)
+
+/// In a satisfied circuit, a list of nodes containing one node and the
+/// successor of each of its nodes contains every node: the successor arcs
+/// form a single cycle through all of them.
+lemma circuit_closed:
+  assumes satisfied: a ⊨ Circuit xs
+      and closed: ∀u v. u ∈ nodes ⇒ leads_to a xs u v ⇒ v ∈ nodes
+      and member: w ∈ nodes
+      and node: w < length xs
+    shows ∀u. u < length xs ⇒ u ∈ nodes
+proof -
+  obtain tour where members: ∀u. u ∈ tour ⇔ u < length xs
+                and related: cyclically_related (leads_to a xs) tour
+    using satisfied
+    by (rule circuit_tour)
+  have along: ∀u v. (u, v) ∈ cyclic_edges tour ⇒ u ∈ nodes ⇒ v ∈ nodes
+    using related closed
+    by (auto simp: cyclically_related.def)
+  have visited: w ∈ tour
+    using members node
+    by auto
+  have ∀u. u ∈ tour ⇒ u ∈ nodes
+    using along visited member
+    by (rule cyclic_edges_closed)
+  then show ?thesis
+    using members
+    by auto
+qed
+
+/// In a satisfied circuit, every successor variable takes the value of a
+/// node: an integer in $[0, n)$.
+lemma circuit_successor_range:
+  assumes satisfied: a ⊨ Circuit xs
+      and member: x ∈ xs
+    shows 0 ≤ a x ∧ a x < Integer.of_nat (length xs)
+proof -
+  obtain tour where members: ∀u. u ∈ tour ⇔ u < length xs
+                and related: cyclically_related (leads_to a xs) tour
+    using satisfied
+    by (rule circuit_tour)
+  obtain u where position: nth xs u = Just x
+    using member_nth[OF member]
+    by blast
+  have u ∈ tour
+    using members nth_member_bound[OF position]
+    by auto
+  then obtain v where edge: (u, v) ∈ cyclic_edges tour
+    by (rule cyclic_edges_origin)
+  have leads_to a xs u v
+    using related edge
+    by (auto simp: cyclically_related.def)
+  then have value: a x = Integer.of_nat v
+    using position
+    by (auto simp: leads_to.def)
+  have v < length xs
+    using edge cyclic_edges_endpoints members
+    by auto
+  then show ?thesis
+    using value
+    by simp
+qed
+
+/// Subtour explanations.
+section Subtours
+
+/// The negation of the clause forces the arc from node $u$ to node $v$ of
+/// a circuit over the successor variables $xs$: it fixes $s_u$ to $v$.
+def forces_arc : list ℕ → clause atom → ℕ → ℕ → bool where
+  forces_arc xs c u v =
+    (case nth xs u of
+       Nothing ⇒ False
+     | Just x ⇒ forces c x (Integer.of_nat v))
+
+/// Accept a clause as an explanation of a circuit over the successor
+/// variables $xs$ by a subtour: the cycle is nonempty, has fewer nodes than
+/// the circuit, and the negation of the clause forces each of its arcs,
+/// the last node's back to the first.
+def explains_subtour : list ℕ → list ℕ → clause atom → bool where
+  explains_subtour xs cycle c =
+    ((0 <? length cycle) && (length cycle <? length xs) &&
+       allb (λ(u, v). forces_arc xs c u v) (cyclic_edges cycle))
+
+/// Every assignment falsifying the clause takes each forced arc.
+lemma forces_arc_sound:
+  assumes falsified: evaluate_clause (atom_holds a) c = False
+      and forced: forces_arc xs c u v = True
+    shows leads_to a xs u v
+proof -
+  obtain x where position: nth xs u = Just x
+             and fixed: forces c x (Integer.of_nat v) = True
+    using forced
+    by (cases nth xs u; auto simp: forces_arc.def)
+  have a x = Integer.of_nat v
+    using falsified fixed
+    by (rule forces_sound)
+  then show ?thesis
+    using position
+    by (auto simp: leads_to.def)
+qed
+
+/// If the clause were false, the subtour would contain the successor of
+/// each of its nodes. By [`circuit_closed`] it would have to contain every
+/// node of the circuit, contradicting its length.
+theorem explains_subtour_sound:
+  assumes accepted: explains_subtour xs cycle c = True
+    shows explains (Circuit xs) c
+proof -
+  have evaluate_clause (atom_holds a) c = True if satisfied: a ⊨ Circuit xs for a
+  proof (cases evaluate_clause (atom_holds a) c)
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    have nonempty: 0 < length cycle
+     and shorter: length cycle < length xs
+     and forced: ∀e. e ∈ cyclic_edges cycle ⇒ forces_arc xs c (fst e) (snd e) = True
+      using accepted
+      by (auto simp: explains_subtour.def true_iff allb_member)
+    have arcs: leads_to a xs u v if edge: (u, v) ∈ cyclic_edges cycle for u v
+      using False forced[of (u, v)] edge
+      by (auto intro: forces_arc_sound)
+    have successor: v ∈ cycle if member: u ∈ cycle and leads: leads_to a xs u v for u v
+    proof -
+      obtain w where edge: (u, w) ∈ cyclic_edges cycle
+        using member
+        by (rule cyclic_edges_origin)
+      have w = v
+        using arcs[OF edge] leads
+        by (rule leads_to_unique)
+      then show ?thesis
+        using edge cyclic_edges_endpoints
+        by auto
+    qed
+    obtain w rest where shape: cycle = w # rest
+      using nonempty
+      by (cases cycle) auto
+    have first: w ∈ cycle
+      using shape
+      by simp
+    obtain v where (w, v) ∈ cyclic_edges cycle
+      using first
+      by (rule cyclic_edges_origin)
+    then have leads_to a xs w v
+      by (rule arcs)
+    then have node: w < length xs
+      using nth_member_bound
+      by (auto simp: leads_to.def)
+    have closed: ∀u v. u ∈ cycle ⇒ leads_to a xs u v ⇒ v ∈ cycle
+      using successor
+      by auto
+    have ∀u. u < length xs ⇒ u ∈ cycle
+      using satisfied closed first node
+      by (rule circuit_closed)
+    then have ∀u. u ∈ [0 ..< length xs] ⇒ u ∈ cycle
+      by simp
+    then have length [0 ..< length xs] ≤ length cycle
+      using distinct_length_le distinct_interval_list
+      by blast
+    then have length xs ≤ length cycle
+      by simp
+    then show ?thesis
+      using shorter
+      by omega
+  qed
+  then show ?thesis
+    by (simp add: explains.def)
+qed
+
+/// Successor ranges.
+section Ranges
+
+/// The negation of the clause bounds $x$ outside the nodes $[0, n)$: below
+/// $0$ or at least $n$.
+def outside_nodes : clause atom → ℕ → ℕ → bool where
+  outside_nodes c n x =
+    ((case lower_bound x c of
+        Nothing ⇒ False
+      | Just l ⇒ Integer.of_nat n ≤? l) ||
+     (case upper_bound x c of
+        Nothing ⇒ False
+      | Just u ⇒ u <? 0))
+
+/// Accept a clause as an explanation of a circuit over the successor
+/// variables $xs$ when its negation bounds one of them outside the nodes.
+def explains_successor_range : list ℕ → clause atom → bool where
+  explains_successor_range xs c = anyb (outside_nodes c (length xs)) xs
+
+/// Every accepted clause explains the circuit, whose successor variables
+/// take values among the nodes.
+theorem explains_successor_range_sound:
+  assumes accepted: explains_successor_range xs c = True
+    shows explains (Circuit xs) c
+proof -
+  have evaluate_clause (atom_holds a) c = True if satisfied: a ⊨ Circuit xs for a
+  proof (cases evaluate_clause (atom_holds a) c)
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    obtain x where member: x ∈ xs
+               and outside: outside_nodes c (length xs) x = True
+      using accepted
+      by (auto simp: explains_successor_range.def true_iff anyb_member)
+    have range: 0 ≤ a x ∧ a x < Integer.of_nat (length xs)
+      using satisfied member
+      by (rule circuit_successor_range)
+    have below: (case lower_bound x c of Nothing ⇒ False | Just l ⇒ Integer.of_nat (length xs) ≤? l) = False
+    proof (cases lower_bound x c)
+      case Nothing
+      then show ?thesis
+        by simp
+    next
+      case (Just l)
+      have l ≤ a x
+        using False Just
+        by (rule lower_bound_sound)
+      then show ?thesis
+        using Just range
+        by (cases Integer.of_nat (length xs) ≤ l; auto; omega)
+    qed
+    have above: (case upper_bound x c of Nothing ⇒ False | Just u ⇒ u <? 0) = False
+    proof (cases upper_bound x c)
+      case Nothing
+      then show ?thesis
+        by simp
+    next
+      case (Just u)
+      have a x ≤ u
+        using False Just
+        by (rule upper_bound_sound)
+      then show ?thesis
+        using Just range
+        by (cases u < 0; auto; omega)
+    qed
+    show ?thesis
+      using outside below above
+      by (simp add: outside_nodes.def)
+  qed
+  then show ?thesis
+    by (simp add: explains.def)
+qed
+
+/// Examples.
+section Examples
+
+/// In a circuit over the successors $s_0, s_1, s_2$ of three nodes, fixing
+/// $s_0 = 1$ and $s_1 = 0$ closes the subtour $0 \to 1 \to 0$, so the
+/// clause of the negated bounds explains the circuit; the cycle through all
+/// three nodes is no subtour and explains nothing.
+example subtour_compute:
+  shows explains_subtour [0; 1; 2] [0; 1]
+      [at_most 0 0; at_least 0 2; at_most 1 (-1); at_least 1 1] = True ∧
+    explains_subtour [0; 1; 2] [0; 1; 2]
+      [at_most 0 0; at_least 0 2; at_most 1 (-1); at_least 1 1] = False
+by compute
+
+/// A successor of one of three nodes is at most $2$: the negation
+/// $s_2 \ge 3$ of the clause $s_2 \le 2$ leaves the nodes, while that of
+/// $s_2 \le 1$ does not.
+example successor_range_compute:
+  shows explains_successor_range [0; 1; 2] [at_most 2 2] = True ∧
+    explains_successor_range [0; 1; 2] [at_most 2 1] = False
+by compute

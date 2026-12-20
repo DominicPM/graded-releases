@@ -1,0 +1,256 @@
+/// Evaluation order and failures: which rewrites of conditions survive a
+/// division by zero.
+///
+/// The core semantics leaves the order of evaluation open. The operands of
+/// `AND` are evaluated in either order, so `WHERE a AND b` and
+/// `WHERE b AND a` have the same results and the same failures in every
+/// dialect ([`where_and_commute`]). Fusing two selections into one is
+/// another matter. `SELECT * FROM (SELECT * FROM q WHERE a) WHERE b`
+/// evaluates `b` only on the rows that pass `a`, while `WHERE a AND b` may
+/// evaluate `b` first, or must when `a` is unknown, since `NULL AND b`
+/// depends on `b`. In the standard dialect, over a table `Readings` of an
+/// integer column and a nullable one ([`readings`]), the instance with the
+/// single row `(0, NULL)` ([`zero_reading`]) separates the two forms both
+/// ways. Guarding a division by `$0 <> 0` in an inner selection, the fused
+/// query may fail with a division by zero where the nested one gives no row
+/// ([`fusion_may_fail`]); filtering first on the NULL column, the nested
+/// query gives no row where the fused one can only fail
+/// ([`fusion_loses_unknown`]). So fusion is not even a refinement in either
+/// direction once conditions can fail.
+///
+/// A `CASE` guard makes the division safe on that row: `CASE WHEN $0 = 0
+/// THEN NULL ELSE 10 / $0 END = 5` is NULL there ([`guarded_value`]), and
+/// the fused query with the guarded test gives no row, as the nested one
+/// does ([`guarded_fusion`]). The syntactic check
+/// [`Language.SQL.Core.Safety.Queries.error_free`] does not see the guard:
+/// it rejects any query naming the division ([`guarded_not_error_free`]).
+/// Conditions the algebra expresses, comparisons and arithmetic on columns,
+/// `IS NULL` and the connectives, cannot fail, and for them fusion is exact:
+/// the algebra's law
+/// [`Language.SQL.Algebra.Equivalence.Selection.where_fusion`] transfers to
+/// the core queries through
+/// [`Language.SQL.Equivalence.Transfer.transfer_fragment`]
+/// ([`fragment_fusion`]). Everything holds at grade `I`.
+theory Language.SQL.Equivalence.Examples where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.Char.Basic
+import Data.Char.Equality
+open import Data.List.Basic
+import Data.List.Equality
+open import Data.List.Relation
+open import Data.Maybe.Basic
+open import Data.Maybe.Combination
+import Data.Maybe.Equality
+open import Data.Maybe.Lists
+open import Data.Multiset.Basic as Multiset
+import Data.Multiset.Bind
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Language.Outcome.Basic
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Equivalence.Basic as AlgebraEquivalence
+open import Language.SQL.Algebra.Equivalence.Selection
+open import Language.SQL.Algebra.Typing as AlgebraTyping
+open import Language.SQL.Constraint.Basic
+open import Language.SQL.Constraint.Equivalence
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Fragment
+open import Language.SQL.Core.Safety.Expressions
+open import Language.SQL.Core.Safety.Queries
+open import Language.SQL.Core.Scalar as Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Dialect.Basic
+open import Language.SQL.Dialect.Numeric
+open import Language.SQL.Dialect.Standard
+open import Language.SQL.Equivalence.Basic
+open import Language.SQL.Equivalence.Transfer
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Numeric
+open import Language.SQL.Value.Temporal
+open import Language.SQL.Value.Text
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// The order of the operands of `AND`.
+section Commuting conjuncts
+
+context includes CoreEquivalence CoreNotation where
+  /// Exchanging the conjuncts of a `WHERE` condition changes neither the
+  /// results nor the failures, in every dialect under every catalog: either
+  /// conjunct may be evaluated first in both.
+  example where_and_commute:
+    shows SELECT * FROM q WHERE a AND b ≃[dialect, K] SELECT * FROM q WHERE b AND a
+  by (auto intro: where_congruence and_commute)
+end
+
+/// A table of readings and the instance holding a zero reading.
+section Readings
+
+/// The tables: one, of readings.
+data table = Readings deriving eq
+
+/// Readings, `($0, $1)`: an integer and a nullable integer.
+fun readings : schema table where
+  readings Readings = [ColumnType IntegerType False; ColumnType IntegerType True]
+
+/// The schema of readings as a catalog without constraints.
+def readings_catalog : catalog table where
+  readings_catalog = Catalog readings []
+
+/// The instance with the single reading `(0, NULL)`.
+def zero_reading : table → multiset row where
+  zero_reading t = {#[Just (IntegerValue 0); Nothing]#}
+
+/// The zero reading is a legal instance.
+lemma zero_reading_legal:
+  shows legal readings_catalog zero_reading
+proof -
+  have typed: related datum_has_type (readings t) [Just (IntegerValue 0); Nothing] for t
+    by (cases t) simp
+  show ?thesis
+    using typed
+    by (simp add: legal.def instance_of.def readings_catalog.def zero_reading.def)
+qed
+
+/// Fusing two selections whose conditions can fail.
+section Fusing selections
+
+context includes CoreEquivalence CoreNotation where
+  /// The test that the reading is not zero, `NOT ($0 = 0)`.
+  def nonzero : expression table where
+    nonzero = NOT ($0 = 0)
+
+  /// A test of a ratio, `10 / $0 = 5`, which divides by the reading.
+  def ratio_test : expression table where
+    ratio_test = 10 / $0 = 5
+
+  /// A test of the nullable column, `$1 = 1`.
+  def second_test : expression table where
+    second_test = $1 = 1
+
+  /// The ratio test guarded against a zero divisor:
+  /// `CASE WHEN $0 = 0 THEN NULL ELSE 10 / $0 END = 5`.
+  def guarded_ratio_test : expression table where
+    guarded_ratio_test = CASE WHEN $0 = 0 THEN NULL ELSE 10 / $0 END = 5
+
+  /// On the zero reading, the reading is zero.
+  lemma nonzero_value:
+    fixes env : environment
+    shows evaluate standard env [Just (IntegerValue 0); Nothing] (scalar.map (outcomes standard D) nonzero) =
+      pure (Just (BooleanValue False))
+  by (simp add: nonzero.def standard_equal column_at.def column_value.def overloaded_comparison.def
+    strict_function.def strict_call.def comparison_call.def numeric_comparison.def)
+
+  /// On the zero reading, the test of the NULL column is unknown.
+  lemma second_value:
+    fixes env : environment
+    shows evaluate standard env [Just (IntegerValue 0); Nothing] (scalar.map (outcomes standard D) second_test) =
+      pure Nothing
+  by (simp add: second_test.def standard_equal column_at.def column_value.def overloaded_comparison.def
+    strict_function.def strict_call.def)
+
+  /// On the zero reading, the ratio test can only fail with a division by
+  /// zero.
+  lemma ratio_test_fails:
+    fixes env : environment
+    shows evaluate standard env [Just (IntegerValue 0); Nothing] (scalar.map (outcomes standard D) ratio_test) =
+      fail DivisionByZero
+  proof (rule extensionality)
+    fix o : outcome failure datum
+    show o ∈ evaluate standard env [Just (IntegerValue 0); Nothing] (scalar.map (outcomes standard D) ratio_test) ⇔
+        o ∈ fail DivisionByZero
+      by (cases o) (auto simp add: ratio_test.def standard_divide divide_operator_zero column_at.def column_value.def)
+  qed
+
+  /// Fusing a selection guarding a division with the selection dividing
+  /// does not refine the nested form: on the zero reading the fused query
+  /// may evaluate the division first and fail, while the nested query
+  /// evaluates it on no row.
+  example fusion_may_fail:
+    shows ¬(SELECT * FROM TABLE Readings WHERE nonzero AND ratio_test) ≼[standard, readings_catalog]
+      (SELECT * FROM (SELECT * FROM TABLE Readings WHERE nonzero) WHERE ratio_test)
+  proof
+    assume refined: (SELECT * FROM TABLE Readings WHERE nonzero AND ratio_test) ≼[standard, readings_catalog]
+      (SELECT * FROM (SELECT * FROM TABLE Readings WHERE nonzero) WHERE ratio_test)
+    have Fail DivisionByZero ∈ Scalar.conjunction (pure (Just (BooleanValue False))) (fail DivisionByZero)
+      by (auto simp add: Scalar.conjunction.def conjoin_first.def)
+    then have Fail DivisionByZero ∈
+        outcomes standard zero_reading (SELECT * FROM TABLE Readings WHERE nonzero AND ratio_test) empty_environment
+      by (simp add: where_query.def where_rows.def flat_each.def zero_reading.def nonzero_value ratio_test_fails)
+    then have Fail DivisionByZero ∈
+        outcomes standard zero_reading (SELECT * FROM (SELECT * FROM TABLE Readings WHERE nonzero) WHERE ratio_test)
+          empty_environment
+      using refined zero_reading_legal
+      by (auto simp add: refines.def subset.def)
+    then show ⊥
+      by (simp add: where_query.def where_rows.def flat_each.def zero_reading.def nonzero_value)
+  qed
+
+  /// Nor does the nested form refine the fused one: when the first
+  /// condition is unknown, the nested query drops the row without
+  /// evaluating the division, while the fused query must evaluate it to
+  /// decide `NULL AND …`, and fails.
+  example fusion_loses_unknown:
+    shows ¬(SELECT * FROM (SELECT * FROM TABLE Readings WHERE second_test) WHERE ratio_test) ≼[standard, readings_catalog]
+      (SELECT * FROM TABLE Readings WHERE second_test AND ratio_test)
+  proof
+    assume refined: (SELECT * FROM (SELECT * FROM TABLE Readings WHERE second_test) WHERE ratio_test)
+      ≼[standard, readings_catalog] (SELECT * FROM TABLE Readings WHERE second_test AND ratio_test)
+    have Done Multiset.empty ∈
+        outcomes standard zero_reading (SELECT * FROM (SELECT * FROM TABLE Readings WHERE second_test) WHERE ratio_test)
+          empty_environment
+      by (simp add: where_query.def where_rows.def flat_each.def zero_reading.def second_value)
+    then have Done Multiset.empty ∈
+        outcomes standard zero_reading (SELECT * FROM TABLE Readings WHERE second_test AND ratio_test) empty_environment
+      using refined zero_reading_legal
+      by (auto simp add: refines.def subset.def)
+    then show ⊥
+      by (auto simp add: where_query.def where_rows.def flat_each.def zero_reading.def second_value ratio_test_fails
+        Scalar.conjunction.def conjoin_first.def)
+  qed
+end
+
+/// Guarding the division, and conditions that cannot fail.
+section Guards and exact fusion
+
+context includes CoreEquivalence CoreNotation where
+  /// On the zero reading, the guarded ratio test takes the `THEN` branch
+  /// and is NULL, where the unguarded test fails.
+  lemma guarded_value:
+    fixes env : environment
+    shows evaluate standard env [Just (IntegerValue 0); Nothing] (scalar.map (outcomes standard D) guarded_ratio_test) =
+      pure Nothing
+  by (simp add: guarded_ratio_test.def standard_equal column_at.def column_value.def overloaded_comparison.def
+    strict_function.def strict_call.def comparison_call.def numeric_comparison.def)
+
+  /// With the guard, the fused query cannot fail on the zero reading: it
+  /// gives no row, as the nested query does.
+  example guarded_fusion:
+    shows outcomes standard zero_reading (SELECT * FROM TABLE Readings WHERE nonzero AND guarded_ratio_test)
+      empty_environment = pure Multiset.empty
+  by (simp add: where_query.def where_rows.def flat_each.def zero_reading.def nonzero_value guarded_value)
+
+  /// The check on queries does not see the guard: it requires every
+  /// operator to be total, and the division is not.
+  example guarded_not_error_free:
+    shows ¬error_free standard (SELECT * FROM TABLE Readings WHERE nonzero AND guarded_ratio_test)
+  using divide_operator_not_total
+  by (auto simp add: nonzero.def guarded_ratio_test.def standard_divide total_entry.def)
+
+  /// Conditions the algebra expresses cannot fail, and for them fusion is
+  /// exact: keeping the readings whose second column is present and then
+  /// those whose columns are equal is one selection by the conjunction.
+  example fragment_fusion:
+    shows (SELECT * FROM (SELECT * FROM TABLE Readings WHERE $1 IS NOT NULL) WHERE $0 = $1) ≃[standard, readings_catalog]
+      (SELECT * FROM TABLE Readings WHERE $1 IS NOT NULL AND $0 = $1)
+  by (rule transfer_fragment[OF standard_agrees_with_algebra])
+    (simp add: query_equivalent_catalog[OF AlgebraEquivalence.bag_equal_query_equivalent[OF where_fusion]] named_operator.def
+      readings_catalog.def condition_typed.def AlgebraTyping.strict_type.def)
+end

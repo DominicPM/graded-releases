@@ -1,0 +1,364 @@
+/// The bit-vector theory solver of the SMT engine: the callbacks of
+/// [`theory@Logic.SMT.Core.Theory`] over the state of
+/// [`theory@Logic.SMT.BitVector.Theory.State`].
+///
+/// Registration reads a term's operator, arguments and sort from the term
+/// table. The term is an application of a bit-vector operator, an equation
+/// between bit-vectors, or an opaque term whose bits are free, such as a
+/// variable or an uninterpreted application. A node is an application or
+/// an equation only when its sort and its arguments' sorts type it as one
+/// ([`node_shape`]); an ill-sorted one is opaque, and an opaque Boolean
+/// node is no atom of the theory. An opaque node has no argument nodes, so
+/// blasting its cone blasts only its own fresh block, and an ill-sorted
+/// argument never enters the telescope as an input. The core registers a node
+/// before the arguments that another family owns, such as variables, so
+/// such arguments are registered first as opaque terms and the application
+/// keeps its shape. The variable of a comparison or of an equation between
+/// bit-vectors is the atom linked to its output wire, except that an
+/// equation that linear forms decide gets the unit clause of its truth
+/// instead (`Logic.SMT.BitVector.Theory.Rewrite.Table.equation_truth`), so its
+/// atom is never linked or blasted. That clause is sent only once the
+/// checker's test of the equation leaves accepts it ([`word_test`]).
+///
+/// Assignments are recorded. At each propagation fixpoint and at the final
+/// check, the scheduled cones are blasted from the workspace's next
+/// variable: the cones of atoms assigned so far, or under eager blasting of
+/// atoms registered so far. Their wires are claimed as private variables
+/// of the family, and the queued observations and gate and link clauses
+/// are submitted, observations first so that no wire is assigned
+/// unobserved. A gate clause naming a variable that is not a wire is
+/// refused rather than sent ([`blast_request`]), and so is a circuit that
+/// does not keep to its fresh wires
+/// (`Logic.SMT.BitVector.Theory.State.wired`); the engine counts the
+/// refusals. Neither test refuses a circuit that the compiler builds. The
+/// clauses are valid at every level, so backtracking keeps the state.
+/// Nothing is implied or explained by the theory: the SAT engine
+/// propagates the clauses itself. The final check accepts an assignment
+/// whose node values, by
+/// [`theory@Logic.SMT.BitVector.Theory.Model`], are a model of the theory's
+/// atoms, and otherwise refines abstractions that the assignment violates,
+/// as [`theory@Logic.SMT.BitVector.Theory.Refine`] does; it gives up once
+/// the wire budget is exhausted. The node values of an accepted assignment
+/// are kept as the model for combination and for the values of terms.
+///
+/// The solver keeps every registered term of a class of bit-vectors joined
+/// to the class's slot term by a chain of true equations, between
+/// registered terms, and of congruences between interpreted applications,
+/// whose arguments are joined so in turn. In an assignment that the final
+/// check accepts, a true equation's atom agrees with the values of its
+/// sides (`Logic.SMT.BitVector.Theory.Model.agrees`), or linear forms decide
+/// it valid, and an interpreted application's value is its operator's on
+/// its arguments' values (`Logic.SMT.BitVector.Theory.Model`), so the
+/// registered terms of a class have one value.
+/// When the E-graph merges two classes of bit-vectors with slot terms, the
+/// solver requests the equation that the chain needs, if any
+/// ([`merge_equation`]), on the trail, where the E-graph has made it true.
+/// A merge by a true equation between registered terms, or by the
+/// congruence of two interpreted applications, extends the chain without
+/// one. A congruence of any other applications, opaque or abstracted, and
+/// a true equation whose sides are not registered, request the equation of
+/// the two nodes, which registers them; a term registered in a class with
+/// a slot term requests its equation with the slot term. An abstracted
+/// application's bits are free until it is refined, so its congruences are
+/// never left to its circuit. The equations named are those of the merge's
+/// own nodes rather than of its slot terms, so that a backtracked merge
+/// made again requests the same equation, whose node, atom and circuit the
+/// engine already has. A class of comparisons or equations is a class of
+/// formulas, which the search values, and requests nothing.
+theory Logic.SMT.BitVector.Theory.Solver where
+
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+import Data.Hash.Map as Hash
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Word.Bitvector.Basic as Bitvector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+open import Logic.Propositional.CNF.Encoding
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+import Logic.SMT.BitVector.Theory.Blast.Certificate as Blast
+import Logic.SMT.BitVector.Theory.Model as Model
+import Logic.SMT.BitVector.Theory.Operator as Bv
+import Logic.SMT.BitVector.Theory.Refine as Refine
+import Logic.SMT.BitVector.Theory.Rewrite.Table as Words
+import Logic.SMT.BitVector.Theory.State as State
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Theory
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+open import Order.Linear
+
+/// The solver state.
+section States
+
+/// The state of the bit-vector solver: the theory's state, and the values
+/// of its nodes at the last accepted final check.
+structure solver_state = SolverState
+  /// The theory's state.
+  bits : State.state,
+  /// The value of each node at the last accepted final check.
+  model : Vector.vector Bitvector.bitvector
+
+/// The solver state with nothing registered, given the wire budget, the
+/// abstraction width and whether blasting is eager.
+def initial_state : ℕ → ℕ → bool → solver_state where
+  initial_state budget width eagerly =
+    SolverState (State.initial budget width eagerly) Vector.empty
+
+/// Registration.
+section Registration
+
+/// Whether a sort is a bit-vector sort.
+fun bit_vector_sort : sort → bool where
+  bit_vector_sort (BitVector w) = True |
+  bit_vector_sort other = False
+
+/// The number of bits of a term of a sort: the width of a bit-vector sort,
+/// and one for the Boolean result of a comparison or an equation.
+fun sort_width : sort → ℕ where
+  sort_width (BitVector w) = w |
+  sort_width other = 1
+
+/// The width of a bit-vector sort, or `Nothing` for another sort.
+fun word_width : sort → maybe ℕ where
+  word_width (BitVector w) = Just w |
+  word_width other = Nothing
+
+/// Whether the node `t` of a term table applies the operator `f` at the
+/// sort that the widths of its arguments give: its arguments are
+/// bit-vector terms whose widths the width rule admits, and the node has
+/// the Boolean sort for a comparison and the resulting bit-vector sort
+/// otherwise.
+def typed_application : table → ℕ → Bv.operator → bool where
+  typed_application nodes t f =
+    (case traverse (λa. word_width (sort_of nodes a)) (arguments_of nodes t) of
+       Just widths ⇒
+         (case Bv.result_width f widths of
+            Just w ⇒ sort_of nodes t == (if Bv.comparison f then Boolean else BitVector w)
+          | Nothing ⇒ False)
+     | Nothing ⇒ False)
+
+/// Whether the node `t` of a term table is a Boolean equation between two
+/// bit-vector terms of one width.
+def typed_equation : table → ℕ → bool where
+  typed_equation nodes t =
+    (case arguments_of nodes t of
+       [a; b] ⇒
+         (case word_width (sort_of nodes a) of
+            Just w ⇒ sort_of nodes b == BitVector w && sort_of nodes t == Boolean
+          | Nothing ⇒ False)
+     | other ⇒ False)
+
+/// The shape of the node `t` of a term table for the theory: an
+/// application of a bit-vector operator or an equation only when the node
+/// is [typed][`typed_application`] as one ([`typed_equation`]), so that
+/// its entry fits the table; any other node is opaque.
+def node_shape : table → ℕ → State.shape where
+  node_shape nodes t =
+    (case operator_of nodes t of
+       Bits f ⇒ (if typed_application nodes t f then State.Application f else State.Opaque)
+     | Equal ⇒ (if typed_equation nodes t then State.Equality else State.Opaque)
+     | other ⇒ State.Opaque)
+
+/// Whether a shape is opaque.
+fun opaque_shape : State.shape → bool where
+  opaque_shape State.Opaque = True |
+  opaque_shape other = False
+
+/// Register as opaque the bit-vector terms of a list that are not
+/// registered yet.
+fun register_opaque : State.state → table → list ℕ → State.state where
+  register_opaque s nodes [] = s |
+  register_opaque s nodes (a # rest) =
+    let kind = sort_of nodes a in
+    let s1 = (if bit_vector_sort kind then State.register s a State.Opaque [] (sort_width kind)
+              else s) in
+    register_opaque s1 nodes rest
+
+/// **The checker's test of the equation leaves**, as the certificate check
+/// validates them (`Logic.SMT.Certificate.Check.validate`): the unit clause
+/// of an equation node that linear forms decide, by
+/// `Logic.SMT.BitVector.Theory.Rewrite.Table.validate_equation`. Every other
+/// leaf passes it.
+def word_test : table → CNF.clause ℕ → Certificate.leaf → bool where
+  word_test t c g =
+    (case g of
+       Certificate.WordEquation ⇒ Words.validate_equation t c
+     | _ ⇒ True)
+
+/// Register the node `t`: its bit-vector arguments not registered yet as
+/// opaque terms, then the node with its shape, its argument nodes unless
+/// it is opaque, and the variable of a Boolean node that is not opaque as
+/// its atom. The variable of an equation that linear forms decide is not
+/// an atom of the theory: the unit clause of its truth is sent through the
+/// checker's test ([`word_test`]), with the equation leaf, as a clause that
+/// is never forgotten. An opaque Boolean node, such as an ill-sorted application,
+/// is no atom of the theory either, so that no circuit is blasted for it.
+def register_term : solver_state → ℕ → workspace → solver_state × workspace where
+  register_term s t ws =
+    let nodes = terms ws in
+    let arguments = arguments_of nodes t in
+    let kind = sort_of nodes t in
+    let shape = node_shape nodes t in
+    let s1 = register_opaque (bits s) nodes arguments in
+    let s2 = State.register s1 t shape (if opaque_shape shape then [] else arguments) (sort_width kind) in
+    if kind == Boolean then
+      (let (ws1, v) = atom ws t in
+       case Words.equation_truth nodes t of
+         Just p ⇒
+           (with_bits s2 s,
+            submit_checked word_test ws1 [literal_code (if p then CNF.Positive v else CNF.Negative v)]
+              Certificate.WordEquation False)
+       | Nothing ⇒
+           if opaque_shape shape then (with_bits s2 s, ws1)
+           else (with_bits (State.register_atom s2 t v) s, ws1))
+    else (with_bits s2 s, ws)
+
+/// Blasting and requests.
+section Requests
+
+/// Submit the observation of each variable of a list, in order.
+fun submit_observations : workspace → list ℕ → workspace where
+  submit_observations ws [] = ws |
+  submit_observations ws (v # rest) = submit_observations (submit ws (Observe v)) rest
+
+/// Whether a literal code names a wire of the workspace: a variable that
+/// is allocated and is not the atom of a node.
+def wire_code : workspace → ℕ → bool where
+  wire_code ws c = Literal.variable c <? next_variable ws && node_of_literal ws c == 0
+
+/// The request of a queued clause with its blast leaf: the clause, as one
+/// that is never forgotten, except that a gate clause naming a variable
+/// that is not a wire of the workspace ([`wire_code`]) is refused. The
+/// circuits that the compiler builds name only the wires that the solver
+/// claims, so the test never refuses one of their clauses; it exists so
+/// that the correctness of the gate leaves needs no induction over the
+/// circuits.
+fun blast_request : workspace → list ℕ → Blast.blast_lemma → request where
+  blast_request ws codes (Blast.Gate k) =
+    if allb (wire_code ws) codes then Clause codes (Certificate.Blast (Blast.Gate k)) False
+    else Refused |
+  blast_request ws codes leaf = Clause codes (Certificate.Blast leaf) False
+
+/// Submit the request of each clause of a list with its blast leaf
+/// ([`blast_request`]).
+fun submit_clauses : workspace → list (list ℕ × Blast.blast_lemma) → workspace where
+  submit_clauses ws [] = ws |
+  submit_clauses ws ((codes, leaf) # rest) = submit_clauses (submit ws (blast_request ws codes leaf)) rest
+
+/// Submit a refusal for each of `n` refused circuits.
+fun submit_refusals : workspace → ℕ → workspace where
+  submit_refusals ws Zero = ws |
+  submit_refusals ws (Suc n) = submit_refusals (submit ws Refused) n
+
+/// Claim the wires from `start` below `after` as private variables of the
+/// family, then submit the queued observations and clauses, and a refusal
+/// for each refused circuit.
+def flush : State.state → ℕ → ℕ → workspace → State.state × workspace where
+  flush s start after ws =
+    let ws1 = (if start <? after then fst (fresh ws BitVectors (after - start)) else ws) in
+    let (s1, observed) = State.take_observations s in
+    let (s2, queued) = State.take_clauses s1 in
+    let (s3, refused) = State.take_refusals s2 in
+    (s3, submit_refusals (submit_clauses (submit_observations ws1 observed) queued) refused)
+
+/// Blast the scheduled cones from the workspace's next variable and submit
+/// their requests.
+def propagate_bits : solver_state → workspace → solver_state × workspace where
+  propagate_bits s ws =
+    let start = next_variable ws in
+    let (s1, after) = State.blast_roots (bits s) start in
+    let (s2, ws1) = flush s1 start after ws in
+    (with_bits s2 s, ws1)
+
+/// The final check: blast the scheduled cones, accept an assignment whose
+/// node values are a model of the atoms, or refine violated abstractions
+/// and submit their requests, giving up when the wire budget is exhausted,
+/// and keep the node values of an accepted assignment.
+def check_bits : solver_state → workspace → solver_state × workspace where
+  check_bits s ws =
+    let start = next_variable ws in
+    let (s1, middle) = State.blast_roots (bits s) start in
+    let (s2, after, accepted) = Refine.final_check s1 middle in
+    let (s3, ws1) = flush s2 start after ws in
+    let ws2 = (if State.exhausted s3 then submit ws1 Inconclusive else ws1) in
+    let computed = (if accepted then Model.node_values s3 else model s) in
+    (SolverState s3 computed, ws2)
+
+/// Merges.
+section Merges
+
+/// Whether the term `t` is registered.
+def registered_term : State.state → ℕ → bool where
+  registered_term s t =
+    (case State.read (State.node_of_term s) t of
+       Zero ⇒ False
+     | Suc n ⇒ True)
+
+/// Whether the term `t` is registered as an application of a bit-vector
+/// operator that is not abstracted, whose value is its operator's on its
+/// arguments' values.
+def interpreted_term : State.state → ℕ → bool where
+  interpreted_term s t =
+    (case State.read (State.node_of_term s) t of
+       Zero ⇒ False
+     | Suc n ⇒
+         (case Vector.get (State.shapes s) n of
+            Just (State.Application f) ⇒ notb (State.abstract_node s f n)
+          | other ⇒ False))
+
+/// The equation, if any, that joins the terms of two classes of
+/// bit-vectors merged for a cause, kept slot term `x` first and absorbed
+/// slot term `y` second: none for a merge by the congruence of two
+/// interpreted applications or by a true equation between registered
+/// terms, the equation of the merged nodes for any other union, and the
+/// equation of the slot terms for a registration.
+fun merge_equation : State.state → ℕ → ℕ → merge_cause → maybe (ℕ × ℕ) where
+  merge_equation s x y Registered = Just (x, y) |
+  merge_equation s x y (United a b Zero) =
+    if interpreted_term s a && interpreted_term s b then Nothing else Just (a, b) |
+  merge_equation s x y (United a b (Suc l)) =
+    if registered_term s a && registered_term s b then Nothing else Just (a, b)
+
+/// Take the merge of two classes with slot terms `x` and `y` for the cause
+/// `c`: request the equation that [`merge_equation`] names, for classes of
+/// bit-vectors, and nothing for classes of formulas.
+def merge_bits : solver_state → ℕ → ℕ → merge_cause → workspace → solver_state × workspace where
+  merge_bits s x y c ws =
+    if notb (bit_vector_sort (sort_of (terms ws) x)) then (s, ws)
+    else
+      (case merge_equation (bits s) x y c of
+         Nothing ⇒ (s, ws)
+       | Just (a, b) ⇒ (s, submit ws (Equality a b)))
+
+/// The value of a bit-vector term in the model; `Nothing` for a term of
+/// another sort or one that is not registered.
+def term_value : solver_state → table → ℕ → maybe value where
+  term_value s nodes t =
+    if bit_vector_sort (sort_of nodes t) then
+      Maybe.map (λp. Word (fst p) (snd p)) (Model.term_value (bits s) (model s) t)
+    else Nothing
+
+/// The solver.
+section Solver
+
+/// The bit-vector theory solver.
+def bit_vectors : solver solver_state where
+  bit_vectors =
+    Solver (· == BitVectors) (λs g f t ws. register_term s t ws) (λs g f t ws. (s, ws))
+      (λs g f l ws. (with_bits (State.assign (bits s) l) s, ws))
+      (λs g f x y c ws. merge_bits s x y c ws) (λs g f x y e ws. (s, ws)) identity
+      constant (λs g ws. propagate_bits s ws) (λs g f l ws. Explained s ws Nothing)
+      (λs g ws. check_bits s ws)
+      (λs g nodes f ts. Model.pair_coincident (bits s) (model s) Hash.empty ts [])
+      (λs g nodes valued fresh f t. term_value s nodes t) (λs. State.certificate (bits s))

@@ -1,0 +1,297 @@
+/// Decision levels and backtracking of the E-graph.
+///
+/// Above decision level zero, every change to the E-graph is recorded on its
+/// trail as four naturals: the code of a
+/// [change][`type@Logic.SMT.EGraph.Insert.trail_change`] and three
+/// operands. [`backtrack`] undoes the entries above the mark of a level,
+/// newest first ([`undo`]):
+///
+/// - `Joined`, a union of the kept root, the absorbed root and the node
+///   whose forest edge it added: the class rings are separated again by the
+///   same exchange that joined them, the absorbed members return to their
+///   root, the kept size shrinks back and the forest edge between the two
+///   classes is removed, however later rerooting has turned it
+///   ([`cut_between`]);
+/// - `SlotMoved`, a slot term moved by a union: the slot is restored;
+/// - `Assigned`, the truth value of an equation: it is forgotten;
+/// - `Entered`, an activation or a later entry of a node in the congruence
+///   table: the node is taken out of the table;
+/// - `Attached`, an attachment of a node to a family: the slot is emptied;
+/// - `Collapsed`, the edge that merged $\top$ with $\bot$: it is removed
+///   and the E-graph is consistent again.
+///
+/// Nodes and their activation persist across backtracking, but what was
+/// derived from them at the levels undone does not. Undoing a union takes
+/// every application using an absorbed member out of the congruence table
+/// under the joined roots and puts it back under the restored roots, as it
+/// was before the union: congruent with the same application when their
+/// restored signatures agree, and otherwise the entry for its own. Undoing
+/// an `Entered` or an `Attached` change takes the node out or empties the
+/// slot, and lists the node for [`repeat`], which, once the trail is
+/// undone, enters it again under the restored classes, checks it when it
+/// is an equation, or attaches it again. Repeating above level zero is
+/// itself recorded, so every entry in the table made above level zero is
+/// undone with its level, and the table always holds an entry for each
+/// signature of its active applications.
+theory Logic.SMT.EGraph.Backtrack where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+import Data.Linked.Basic as Linked
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Insert
+open import Logic.SMT.EGraph.Merge
+open import Logic.SMT.EGraph.Query
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Levels.
+section Levels
+
+/// The natural at an index of a vector, zero beyond it.
+def word : Vector.vector ℕ → ℕ → ℕ where
+  word v i = default Zero (Vector.get v i)
+
+/// Open a decision level, marking the size of the trail.
+fun open_level : egraph → egraph where
+  open_level (EGraph classes forest uses congruence slots assignment observed active generations
+                applications trail levels redo events inconsistent) =
+    (let n = Vector.size trail in
+     EGraph classes forest uses congruence slots assignment observed active generations applications
+       trail (Vector.push levels n) redo events inconsistent)
+
+/// Undoing.
+section Undoing
+
+/// The node on the forest path up from `t`, at most `remaining` edges,
+/// whose parent lies in the class of the root `other` under the roots
+/// `root`, if the path reaches that class.
+fun crossing_from : Array.array ℕ → Array.array ℕ → ℕ → ℕ → ℕ → maybe ℕ where
+  crossing_from _ _ _ _ Zero = Nothing |
+  crossing_from parent root other t (Suc remaining) =
+    Maybe.bind (Code.decode (entry parent t))
+      (λu. if default u (Array.get root u) == other then Just t
+           else crossing_from parent root other u remaining)
+
+/// Remove the forest edge between the classes of the roots `r` and `s`
+/// under the roots `root`, the only edge between them, given the node `x`
+/// of the class of `s` that the union linked. A later union rerooting the
+/// tree may have reversed the edge, so it is found on the path up from `x`,
+/// or, when that path stays in its class, on the path up from `r`.
+fun cut_between : proof_forest → Array.array ℕ → ℕ → ℕ → ℕ → proof_forest where
+  cut_between (Forest parent justification) root r s x =
+    (let n = Array.length parent in
+     let t =
+       (case crossing_from parent root r x n of
+          Just t ⇒ t
+        | Nothing ⇒ default x (crossing_from parent root s r n)) in
+     Forest (Array.set parent t Zero) (Array.set justification t Zero))
+
+/// Take the application `p` out of the congruence table `c` under the
+/// roots `root` ([`detach`]), adding it to `taken` with the code it had in
+/// the table, unless it is already outside the table.
+def take_out :
+    Array.array ℕ → table → congruence_table × list (ℕ × ℕ) → ℕ →
+    congruence_table × list (ℕ × ℕ) where
+  take_out root terms acc p =
+    (let (c, taken) = acc in
+     let code = entry (congruent c) p in
+     if code == Zero then acc else (detach c root terms True p, (p, code) # taken))
+
+/// Put the application `p` back in the congruence table `c` under the
+/// roots `root`, given the code `code` it had there before [`take_out`]:
+/// congruent again with the application that the code names when their
+/// signatures under `root` agree, and otherwise entered under its own
+/// signature ([`enter`]).
+def put_back : Array.array ℕ → table → congruence_table → ℕ × ℕ → congruence_table where
+  put_back root terms c taken =
+    (let (p, code) = taken in
+     let r = find_in root in
+     let s = signature_in r terms p in
+     if notb (code == Suc p) && s == signature_in r terms (code - 1) then
+       Congruence (signatures c) (Array.set (congruent c) p code) (pending c)
+     else enter c r s p)
+
+/// Undo the union that kept the root `kept`, absorbed the root `absorbed`
+/// and added a forest edge from the node `z` of the absorbed class: the
+/// edge between the two classes is cut ([`cut_between`]), and the
+/// applications using absorbed members are taken out of the congruence
+/// table under the joined roots ([`take_out`]) and put back under the
+/// restored roots ([`put_back`]). An application already outside the table
+/// is left there, as a newer undo has listed it for [`repeat`].
+fun split : egraph → table → ℕ → ℕ → ℕ → egraph where
+  split (EGraph (Classes root members sizes falsehoods) forest (Uses cells users) congruence slots
+           assignment observed active generations applications trail levels redo events
+           inconsistent)
+        terms kept absorbed z =
+    (let members' = Linked.join_raw members kept absorbed in
+     let m = Linked.size members' in
+     let (detached, taken) =
+       fold_class_uses (take_out root terms) (congruence, []) members' cells users absorbed in
+     let root' = Linked.fold (λr t. Array.set r t absorbed) root members' absorbed m in
+     let restored = foldl (put_back root' terms) detached taken in
+     let sk = entry sizes kept in
+     let sx = entry sizes absorbed in
+     let fk = entry falsehoods kept in
+     let fx = entry falsehoods absorbed in
+     EGraph
+       (Classes root' members' (Array.set sizes kept (sk - sx))
+          (Array.set falsehoods kept (fk - fx)))
+       (cut_between forest root' kept absorbed z) (Uses cells users) restored slots assignment
+       observed active generations applications trail levels redo events inconsistent)
+
+/// Restore the slot at index `k` to the code `s`, undoing a slot term moved
+/// by a union.
+fun restore_slot : egraph → ℕ → ℕ → egraph where
+  restore_slot (EGraph classes forest uses congruence slots assignment observed active generations
+                  applications trail levels redo events inconsistent) k s =
+    EGraph classes forest uses congruence (Array.set slots k s) assignment observed active
+      generations applications trail levels redo events inconsistent
+
+/// Forget the truth value of the equation `e`, and the counts of its sides
+/// when it was false ([`recount`]). Undoing goes newest first, so the roots
+/// of its sides are those it was assigned under.
+fun forget_assignment : egraph → table → ℕ → egraph where
+  forget_assignment (EGraph (Classes root members sizes falsehoods) forest uses congruence slots
+                       assignment observed active generations applications trail levels redo events
+                       inconsistent) terms e =
+    (let falsehoods' = recount falsehoods root terms e (entry assignment e) Zero in
+     EGraph (Classes root members sizes falsehoods') forest uses congruence slots
+       (Array.set assignment e Zero) observed active generations applications trail levels redo
+       events inconsistent)
+
+/// Undo the entry of the node `t` in the congruence table, listing it for
+/// [`repeat`].
+fun withdraw : egraph → table → ℕ → egraph where
+  withdraw (EGraph (Classes root members sizes falsehoods) forest uses congruence slots assignment
+              observed active generations applications trail levels redo events inconsistent)
+           terms t =
+    (let detached = detach congruence root terms True t in
+     EGraph (Classes root members sizes falsehoods) forest uses detached slots assignment observed
+       active generations applications trail levels (Vector.push (Vector.push redo t) Zero) events
+       inconsistent)
+
+/// Empty the slot at index `k`, which the node `t` filled for the family
+/// with index `i`, listing `t` to be attached again by [`repeat`].
+fun vacate : egraph → ℕ → ℕ → ℕ → egraph where
+  vacate (EGraph classes forest uses congruence slots assignment observed active generations
+            applications trail levels redo events inconsistent) k t i =
+    EGraph classes forest uses congruence (Array.set slots k Zero) assignment observed active
+      generations applications trail levels (Vector.push (Vector.push redo t) (Suc i)) events
+      inconsistent
+
+/// Remove the forest edge of `x` that merged $\top$ with $\bot$, making the
+/// E-graph consistent again.
+fun reconcile : egraph → ℕ → egraph where
+  reconcile (EGraph classes (Forest parent justification) uses congruence slots assignment observed
+               active generations applications trail levels redo events _) x =
+    EGraph classes (Forest (Array.set parent x Zero) (Array.set justification x Zero)) uses
+      congruence slots assignment observed active generations applications trail levels redo events
+      False
+
+/// Undo one trail entry of the given change with the operands `x`, `y`
+/// and `z`; an entry with no change changes nothing.
+fun revert : egraph → table → maybe trail_change → ℕ → ℕ → ℕ → egraph where
+  revert g terms (Just Joined) x y z = split g terms x y z |
+  revert g _ (Just SlotMoved) x y _ = restore_slot g x y |
+  revert g terms (Just Assigned) x _ _ = forget_assignment g terms x |
+  revert g terms (Just Entered) x _ _ = withdraw g terms x |
+  revert g _ (Just Attached) x y z = vacate g x y z |
+  revert g _ (Just Collapsed) x _ _ = reconcile g x |
+  revert g _ Nothing _ _ _ = g
+
+/// Remove the newest trail entry from a trail of `n` naturals.
+fun drop_entry : egraph → ℕ → egraph where
+  drop_entry (EGraph classes forest uses congruence slots assignment observed active generations
+                applications trail levels redo events inconsistent) n =
+    EGraph classes forest uses congruence slots assignment observed active generations applications
+      (Vector.truncate trail (n - 4)) levels redo events inconsistent
+
+/// Undo the trail entries above the size `mark`, newest first, at most
+/// `remaining` of them.
+fun undo : egraph → table → ℕ → ℕ → egraph where
+  undo g _ _ Zero = g |
+  undo g terms mark (Suc remaining) =
+    (let entries = trail g in
+     let n = Vector.size entries in
+     let change = decode_change (word entries (n - 4)) in
+     let x = word entries (n - 3) in
+     let y = word entries (n - 2) in
+     let z = word entries (n - 1) in
+     if n ≤? mark then g
+     else undo (revert (drop_entry g n) terms change x y z) terms mark remaining)
+
+/// Repeating.
+section Repeating
+
+/// Record a repeated entry of the node `t` on the trail, above level zero.
+fun note_entry : egraph → ℕ → egraph where
+  note_entry (EGraph classes forest uses congruence slots assignment observed active generations
+                applications trail levels redo events inconsistent) t =
+    (let opened = notb (Vector.is_empty levels) in
+     EGraph classes forest uses congruence slots assignment observed active generations applications
+       (if opened then record trail Entered t Zero Zero else trail) levels redo events inconsistent)
+
+/// Repeat the listed work from the `i`-th item, at most `remaining` items:
+/// enter a node in the congruence table again and check it, or attach it
+/// again to a family.
+fun repeat_from : egraph → table → ℕ → ℕ → egraph where
+  repeat_from g _ _ Zero = g |
+  repeat_from g terms i (Suc remaining) =
+    (let listed = redo g in
+     let t = word listed (2 ⋅ i) in
+     let code = word listed (2 ⋅ i + 1) in
+     let c = entry (congruent (congruence g)) t in
+     case code of
+       Zero ⇒
+         (if c == Zero then repeat_from (note_entry (derive g terms t) t) terms (Suc i) remaining
+          else repeat_from g terms (Suc i) remaining)
+     | Suc f ⇒ repeat_from (attach g (family_at f) t) terms (Suc i) remaining)
+
+/// Forget the listed work.
+fun clear_redo : egraph → egraph where
+  clear_redo (EGraph classes forest uses congruence slots assignment observed active generations
+                applications trail levels redo events inconsistent) =
+    EGraph classes forest uses congruence slots assignment observed active generations applications
+      trail levels (Vector.clear redo) events inconsistent
+
+/// Repeat all the listed work, then forget it.
+def repeat : egraph → table → egraph where
+  repeat g terms = (let n = Vector.size (redo g) in clear_redo (repeat_from g terms Zero (n div 2)))
+
+/// Backtracking.
+section Backtracking
+
+/// Close the levels above `target` and forget the queued merges and the
+/// events, before undoing.
+fun close_levels : egraph → ℕ → egraph where
+  close_levels (EGraph classes forest uses (Congruence signatures congruent pending) slots
+                  assignment observed active generations applications trail levels redo _
+                  inconsistent) target =
+    EGraph classes forest uses (Congruence signatures congruent (Vector.clear pending)) slots
+      assignment observed active generations applications trail (Vector.truncate levels target) redo
+      [] inconsistent
+
+/// Return to the decision level `target`: undo the changes made since the
+/// level above it was opened, close the levels above it, and repeat the
+/// derived work the classes restored still support. A target at or above
+/// the current level changes nothing.
+def backtrack : egraph → table → ℕ → egraph where
+  backtrack g terms target =
+    (let ls = levels g in
+     let mark = word ls target in
+     let n = Vector.size (trail g) in
+     if Vector.size ls ≤? target then g
+     else repeat (undo (close_levels g target) terms mark (n div 4 + 1)) terms)

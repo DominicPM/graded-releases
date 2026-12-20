@@ -1,0 +1,287 @@
+/// Commands: what each SMT-LIB command does to the problem a script states.
+///
+/// A script is elaborated command by command over a [`script_state`]: the
+/// setting of its terms, the term table, the scope, with the datatypes
+/// declared, the asserted formulas, the names of the named ones, the facts
+/// cited so far, the open assertion levels ([`assertion_level`]), the names
+/// of the declared constants and functions, what the script says about
+/// itself, the queries of its `check-sat` and `check-sat-assuming`
+/// commands, and the commands that ask for a response. Each command is
+/// given by the s-expressions after its command word. A declared constant
+/// is a fresh constant of the table, numbered as the table numbers
+/// constants, and a declared function is numbered in the order of the
+/// declarations ([`declare_symbol`]). A declared sort is the next
+/// uninterpreted sort, or with a positive arity a sort constructor, and a
+/// defined sort names the sort it abbreviates, or with parameters the
+/// template of that sort over them. A definition without parameters names
+/// the node of its body, which is shared wherever the name occurs. A
+/// definition with parameters is elaborated anew at each application; its
+/// body is checked once, when it is defined, over fresh constants for its
+/// parameters in a table and scope that are then discarded
+/// ([`definition_error`]). The names a definition's body can mention are
+/// bound before it and are never bound again while it is in force, so each
+/// application resolves them as the check did. Assertions, and the facts
+/// they cite, are elaborated by `Logic.SMT.SMTLIB.Elaboration.Assertions`.
+theory Logic.SMT.SMTLIB.Elaboration.Commands where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Sum.Basic as Sum
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.Quantifiers.Fact as Facts
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Datatypes
+open import Logic.SMT.SMTLIB.Elaboration.Scope
+open import Logic.SMT.SMTLIB.Elaboration.Sorts
+open import Logic.SMT.SMTLIB.Elaboration.Terms.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Terms.Machine
+open import Logic.SMT.SMTLIB.SExpression
+import Logic.SMT.SMTLIB.Token as Token
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table as Table
+
+/// States.
+section States
+
+/// An assertion level that `push` opens: the numbers of the global names
+/// of the scope, of the assertions and of the named assertions when it is
+/// opened, to which `pop` returns.
+structure assertion_level = AssertionLevel
+  /// The number of global names of the scope.
+  level_globals : ℕ,
+  /// The number of assertions.
+  level_assertions : ℕ,
+  /// The number of named assertions.
+  level_names : ℕ
+
+/// The state of the elaboration of a script.
+structure script_state = ScriptState
+  /// The setting of the script's terms.
+  script_setting : setting,
+  /// The term table.
+  script_table : table,
+  /// The scope.
+  script_scope : scope,
+  /// The nodes of the asserted formulas, in order.
+  script_assertions : Vector.vector ℕ,
+  /// The asserted formulas that `:named` names, each node with its name,
+  /// in order.
+  script_names : Vector.vector (ℕ × list ℕ),
+  /// The quantified facts cited so far, the fact numbered `k` at position
+  /// `k`, which closing a level keeps.
+  script_facts : Vector.vector Facts.fact,
+  /// The asserted formulas whose quantifiers were weakened, each node with
+  /// the offsets of those quantifiers, the latest first, which closing a
+  /// level keeps.
+  script_weakened : list (ℕ × list ℕ),
+  /// The open assertion levels, innermost first.
+  script_levels : list assertion_level,
+  /// Whether declarations and definitions outlive the levels they are
+  /// made in, as the option `:global-declarations` asks.
+  script_global_declarations : bool,
+  /// The value of each option set, as written, the latest first.
+  script_options : list (list ℕ × sexpr),
+  /// The name of each declared constant, by its number.
+  script_constants : Vector.vector (list ℕ),
+  /// The name of each declared function, by its number.
+  script_functions : Vector.vector (list ℕ),
+  /// The name of the logic set, or the empty name.
+  script_logic : list ℕ,
+  /// The status declared for the next `check-sat` command.
+  script_status : status,
+  /// The queries of the `check-sat` commands, in order.
+  script_queries : Vector.vector check_query,
+  /// The commands that ask for a response, in order.
+  script_requests : Vector.vector script_request
+
+/// The state of a script under a setting before its first command.
+def initial_script_state : setting → script_state where
+  initial_script_state g =
+    ScriptState g Table.empty initial_scope Vector.empty Vector.empty Vector.empty [] []
+      False [] Vector.empty Vector.empty [] Unstated Vector.empty Vector.empty
+
+/// The problem a script states once its commands are elaborated.
+def script_problem : script_state → problem where
+  script_problem st =
+    (let s = script_scope st in
+     let ds = datatype_declarations s in
+     Problem (script_table st) (Vector.to_list (script_queries st))
+       (Vector.to_list (script_requests st)) (datatype_signature ds) (script_constants st)
+       (script_functions st) (uninterpreted_sorts s) (declared_datatype_names ds)
+       (declared_constructor_names ds) (script_logic st))
+
+/// The most tasks one term may take. Each s-expression of a term takes at
+/// most four tasks, so no script writes a term near the limit, but the
+/// applications of definitions within definitions may take exponentially
+/// many; a term that needs more is unsupported.
+def term_task_limit : ℕ where
+  term_task_limit = 2 ^ 40
+
+/// The node of a term in the global frame of a state, with the table and
+/// scope after it.
+def script_term : script_state → sexpr → elaboration_error + (table × scope × ℕ) where
+  script_term st e =
+    elaborate_term (script_setting st) term_task_limit (script_table st) (script_scope st) e
+
+/// Declarations.
+section Declarations
+
+/// The sorts that a list of sort expressions denote, elaborated in order
+/// from the scope `s`, with the scope after them.
+fun elaborate_sorts : Bytes.bytes → scope → list sexpr →
+    elaboration_error + (scope × list sort) where
+  elaborate_sorts _ s [] = Inr (s, []) |
+  elaborate_sorts b s (e # es) =
+    Sum.bind (instantiate_sort b s e)
+      (λ(s', a). Sum.map identity (λ(s'', rest). (s'', a # rest)) (elaborate_sorts b s' es))
+
+/// Declare the symbol `l` with arguments of the sorts `ss` and a result of
+/// the sort `r`: a fresh constant of the table when it has no arguments,
+/// and otherwise the next uninterpreted function.
+def declare_symbol : script_state → Token.lexeme → list sort → sort →
+    elaboration_error + script_state where
+  declare_symbol st l ss r =
+    (let s = script_scope st in
+     Sum.map identity
+       (λx.
+          (case ss of
+             [] ⇒
+               (let (t, v) = fresh_constant (script_table st) r in
+                with_script_constants (Vector.push (script_constants st) x)
+                  (with_script_scope (bind_symbol s x (Term v)) (with_script_table t st)))
+           | _ ⇒
+               (let k = Vector.size (script_functions st) in
+                with_script_functions (Vector.push (script_functions st) x)
+                  (with_script_scope (bind_symbol s x (Declared (Function k) ss r)) st))))
+       (fresh_symbol (script (script_setting st)) s l))
+
+/// The state after `(declare-fun f (S…) R)` at offset `o`, given the
+/// s-expressions after its command word.
+def declare_fun : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  declare_fun st o args =
+    (let b = script (script_setting st) in
+     let s = script_scope st in
+     case args of
+       [Atom l; Compound _ arguments; result] ⇒
+         Sum.bind (elaborate_sorts b s arguments)
+           (λ(s', ss).
+              Sum.bind (instantiate_sort b s' result)
+                (λ(s'', r). declare_symbol (with_script_scope s'' st) l ss r))
+     | _ ⇒ Inl (Malformed o))
+
+/// The state after `(declare-const c S)` at offset `o`, given the
+/// s-expressions after its command word.
+def declare_const : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  declare_const st o args =
+    (case args of
+       [Atom l; result] ⇒
+         Sum.bind (instantiate_sort (script (script_setting st)) (script_scope st) result)
+           (λ(s, r). declare_symbol (with_script_scope s st) l [] r)
+     | _ ⇒ Inl (Malformed o))
+
+/// The state after `(declare-sort S n)` at offset `o`, given the
+/// s-expressions after its command word: `S` names the next uninterpreted
+/// sort when the arity `n` is zero, and a sort constructor of the arity
+/// `n` otherwise.
+def declare_sort : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  declare_sort st o args =
+    (let s = script_scope st in
+     case args of
+       [Atom l; Atom a] ⇒
+         Sum.bind (fresh_sort_name (script (script_setting st)) s l)
+           (λx.
+              (case Token.token a of
+                 Token.Numeral Zero ⇒ Inr (with_script_scope (declare_uninterpreted_sort s x) st)
+               | Token.Numeral n ⇒ Inr (with_script_scope (declare_sort_constructor s x n) st)
+               | _ ⇒ Inl (Malformed o)))
+     | _ ⇒ Inl (Malformed o))
+
+/// The state after `(define-sort S () T)` at offset `o`, given the
+/// s-expressions after its command word: `S` names the sort `T` denotes.
+/// With parameters, `(define-sort S (X…) T)` gives `S` the template of
+/// `T` over the parameters `X…`, which must be distinct.
+def define_sort : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  define_sort st o args =
+    (let b = script (script_setting st) in
+     let s = script_scope st in
+     case args of
+       [Atom l; Compound _ []; u] ⇒
+         Sum.bind (fresh_sort_name b s l)
+           (λx.
+              Sum.map identity (λ(s', a). with_script_scope (name_sort s' x a) st)
+                (instantiate_sort b s u))
+     | [Atom l; Compound p parameters; u] ⇒
+         Sum.bind (fresh_sort_name b s l)
+           (λx.
+              (case parameter_names b parameters of
+                 Just ps ⇒
+                   (if distinct_names ps then
+                      Sum.map identity
+                        (λt. with_script_scope (define_sort_name s x (List.length ps) t) st)
+                        (elaborate_template b s ps u)
+                    else Inl (Malformed p))
+               | Nothing ⇒ Inl (Malformed p)))
+     | _ ⇒ Inl (Malformed o))
+
+/// Definitions.
+section Definitions
+
+/// The table and scope with each parameter bound to a fresh constant of
+/// its sort.
+fun bind_parameters : table → scope → list (list ℕ × sort) → table × scope where
+  bind_parameters t s [] = (t, s) |
+  bind_parameters t s ((x, a) # ps) =
+    (let (t', v) = fresh_constant t a in bind_parameters t' (bind_symbol s x (Term v)) ps)
+
+/// Why the body of a definition with the parameters `ps` and the result
+/// sort `r` is ill-formed or ill-sorted, if it is, elaborated over fresh
+/// constants for its parameters.
+def definition_error : script_state → list (list ℕ × sort) → sort → sexpr →
+    maybe elaboration_error where
+  definition_error st ps r body =
+    (let (t, s) = bind_parameters (script_table st) (script_scope st) ps in
+     case elaborate_term (script_setting st) term_task_limit t s body of
+       Inr (t', _, v) ⇒ (if sort_of t' v == r then Nothing else Just (IllSorted (offset_of body)))
+     | Inl err ⇒ Just err)
+
+/// The state after the definition `x`, with the parameters `ps`, the
+/// result sort `r` and the body `body`.
+def define_symbol : script_state → list ℕ → list (list ℕ × sort) → sort → sexpr →
+    elaboration_error + script_state where
+  define_symbol st x ps r body =
+    (case ps of
+       [] ⇒
+         Sum.bind (script_term st body)
+           (λ(t, s, v).
+              (if sort_of t v == r then
+                 Inr (with_script_scope (bind_symbol s x (Term v)) (with_script_table t st))
+               else Inl (IllSorted (offset_of body))))
+     | _ ⇒
+         (case definition_error st ps r body of
+            Just err ⇒ Inl err
+          | Nothing ⇒
+              Inr (with_script_scope (bind_symbol (script_scope st) x (Defined ps r body)) st)))
+
+/// The state after `(define-fun f ((x S)…) R body)` at offset `o`, given
+/// the s-expressions after its command word.
+def define_fun : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  define_fun st o args =
+    (let b = script (script_setting st) in
+     let s = script_scope st in
+     case args of
+       [Atom l; Compound _ parameters; result; body] ⇒
+         Sum.bind (fresh_symbol b s l)
+           (λx.
+              Sum.bind (sorted_variables b s parameters)
+                (λ(s', ps).
+                   Sum.bind (instantiate_sort b s' result)
+                     (λ(s'', r). define_symbol (with_script_scope s'' st) x ps r body)))
+     | _ ⇒ Inl (Malformed o))

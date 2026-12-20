@@ -1,0 +1,903 @@
+/// Genetic algorithms: Holland's schema theorem.
+///
+/// A genetic algorithm evolves a population of bit strings of length $\ell$.
+/// A *schema* $H$ is a word over $\{0, 1, \ast\}$, written here as a list of
+/// optional bits with `Nothing` for a wildcard. A string matches $H$ if it has
+/// the same length and agrees at every fixed position ([`matches`]).
+/// The *order* $o(H)$ counts the fixed positions ([`schema_order`]), and the
+/// *defining length* $\delta(H)$ counts the cut points $1 \le c < \ell$ with
+/// fixed positions on both sides ([`defining_length`]), which are exactly the
+/// cut points between the outermost fixed positions.
+///
+/// To produce one offspring, draw two parents independently with probability
+/// proportional to fitness ([`selection`]). For distinct population members with
+/// natural number fitness, [`select_weighted`] implements this distribution
+/// ([`select_weighted_selection`]). With probability $p_c$, recombine the parents
+/// at a uniformly chosen cut ([`crossover`]). Otherwise take the first parent.
+/// Flip each resulting bit independently with probability $p_m$
+/// ([`mutation`]). [`offspring`] is the resulting distribution on strings,
+/// and [`schema_mass`] the probability it gives to the instances of a schema.
+///
+/// [`schema_theorem`] is Holland's schema theorem: the offspring is an
+/// instance of $H$ with probability at least
+/// $$\frac{\sum_{x \in H} f(x)}{\sum_x f(x)}
+///   \left(1 - p_c \frac{\delta(H)}{\ell - 1} - o(H)\, p_m\right),$$
+/// so that the expected number of instances among $N$ independent offspring
+/// is at least $m(H)\, \frac{f(H)}{\bar f}\,
+/// \bigl(1 - p_c \frac{\delta(H)}{\ell - 1} - o(H)\, p_m\bigr)$, where $m(H)$
+/// counts the instances in the current population, $f(H)$ is their mean
+/// fitness and $\bar f$ the mean fitness of the population.
+/// [`schema_survival`] is the sharper product form with the exact mutation
+/// survival probability $(1 - p_m)^{o(H)}$ ([`mutation_survival`]).
+///
+/// Crossover is the only delicate step. A cut that does not separate fixed
+/// positions keeps every fixed position of $H$ on one side, so of the two
+/// children $x_{<c}\,y_{\ge c}$ and $y_{<c}\,x_{\ge c}$ of an ordered pair
+/// at least as many are instances as among the parents themselves
+/// ([`crossover_preserves`]). Summing over both orders of each pair of
+/// parents ([`symmetric_pair_bound`]) turns this into the factor
+/// $1 - \delta(H)/(\ell - 1)$ for the surviving proportion.
+theory Optimisation.Genetic where
+
+open import Algebra.BigOperators.List
+open import Algebra.BigOperators.NaturalCast
+open import Algebra.BigOperators.Ordered.Basic
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Indicator
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Ring.Power
+open import Algebra.Semiring
+open import Analysis.Probability.Finite.Randomised
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Cast as NaturalCast
+open import Arithmetic.Natural.Cast.Order
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Boolean.Equality
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Tuples
+open import Data.Maybe.Basic
+open import Data.Maybe.Equality
+open import Data.Random.Selection
+open import Foundations.DecidableEquality
+open import Function.Basic
+
+/// Schemata as words over fixed bits and wildcards.
+section Schemata
+
+/// A schema position admits a bit: a wildcard admits both, a fixed bit only
+/// itself.
+fun fits : maybe bool → bool → bool where
+  fits Nothing b = True |
+  fits (Just c) b = (b == c)
+
+/// A string is an instance of a schema when they have the same length and
+/// the string fits the schema at every position.
+fun matches : list (maybe bool) → list bool → bool where
+  matches [] [] = True |
+  matches (h # hs) (b # bs) = (fits h b && matches hs bs) |
+  matches hs bs = False
+
+/// The order $o(H)$ of a schema: the number of its fixed positions.
+fun schema_order : list (maybe bool) → ℕ where
+  schema_order [] = Zero |
+  schema_order (Nothing # hs) = schema_order hs |
+  schema_order (Just b # hs) = Suc (schema_order hs)
+
+/// Whether a schema has a fixed position at all.
+fun has_fixed : list (maybe bool) → bool where
+  has_fixed [] = False |
+  has_fixed (Nothing # hs) = has_fixed hs |
+  has_fixed (Just b # hs) = True
+
+/// A cut point $c$ splits a schema when fixed positions lie both before and
+/// after it.
+def splits : list (maybe bool) → ℕ → bool where
+  splits H c = (has_fixed (take c H) && has_fixed (drop c H))
+
+/// The defining length $\delta(H)$ of a schema of length $\ell$: the number of
+/// cut points $1 \le c < \ell$ that split it, which is the distance between
+/// its first and last fixed positions, or zero if no position is fixed.
+def defining_length : list (maybe bool) → ℕ where
+  defining_length H = length (filter (splits H) [1 ..< length H])
+
+/// A schema without fixed positions admits every string of its length.
+lemma matches_free:
+  assumes free: has_fixed H = False
+      and length u = length H
+    shows matches H u = True
+using assms
+proof (induct H arbitrary: u)
+  case (Nil v)
+  show ?case
+    using Nil.prems
+    by (cases v; simp)
+next
+  case (Cons h hs v)
+  show ?case
+    using Cons.prems Cons.IH
+    by (cases h; cases v; auto)
+qed
+
+/// Matching a concatenation splits at the end of a prefix of the schema's
+/// length.
+lemma matches_append:
+  assumes length a = length H
+    shows matches (H ++ K) (a ++ b) = (matches H a && matches K b)
+using assms
+proof (induct H arbitrary: a)
+  case (Nil v)
+  show ?case
+    using Nil.prems
+    by (cases v; simp)
+next
+  case (Cons h hs v)
+  show ?case
+    using Cons.prems Cons.IH
+    by (cases v; auto simp: conjunction.def)
+qed
+
+/// Matching a string of the schema's length splits at any cut point.
+lemma matches_take_drop:
+  assumes same: length u = length H
+    shows matches H u = (matches (take c H) (take c u) && matches (drop c H) (drop c u))
+proof -
+  have lengths: length (take c u) = length (take c H)
+    using same
+    by (simp only: length_take_min)
+  have matches H u = matches (take c H ++ drop c H) (take c u ++ drop c u)
+    by simp
+  also have ... = (matches (take c H) (take c u) && matches (drop c H) (drop c u))
+    by (rule matches_append[OF lengths])
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// There are at most $\ell - 1$ splitting cut points.
+lemma defining_length_bound:
+  shows defining_length H ≤ length H - 1
+proof -
+  have length (filter (splits H) [1 ..< length H]) ≤ length [1 ..< length H]
+    by (rule length_filter_le)
+  then show ?thesis
+    by (simp only: defining_length.def length_interval_list)
+qed
+
+/// Bitwise mutation and the probability a distribution gives to a schema.
+section Mutation
+
+/// The probability that bitwise mutation with rate $p$ turns $w$ into $z$:
+/// each bit is kept with probability $1 - p$ and flipped with probability
+/// $p$, independently; strings of different lengths are never related.
+fun mutation : ring γ ⇒ γ → list bool → list bool → γ where
+  mutation p [] [] = 1 |
+  mutation p (a # as) (b # bs) = (if a == b then 1 - p else p) ⋅ mutation p as bs |
+  mutation p as bs = 0
+
+/// The probability that a distribution $q$ on strings of length $\ell$ gives
+/// to the instances of a schema.
+def schema_mass : semiring γ ⇒ ℕ → (list bool → γ) → list (maybe bool) → γ where
+  schema_mass l q H = (Σz ← tuples l [False; True]. q z ⋅ indicator (matches H z))
+
+/// Strings of length $n + 1$ split by their first bit.
+lemma sum_tuples_successor:
+  fixes γ : {additive_monoid}
+    and g : list bool → γ
+  shows (Σz ← tuples (Suc n) [False; True]. g z)
+    = (Σt ← tuples n [False; True]. g (False # t)) + (Σt ← tuples n [False; True]. g (True # t))
+by (simp add: sum_bind sum_map compose_eq)
+
+/// Mutation keeps an instance of $H$ inside $H$ with probability exactly
+/// $(1 - p)^{o(H)}$: the fixed positions must all survive, and the wildcard
+/// positions are free.
+///
+/// The induction peels off the first position; the two possible first bits
+/// of the mutant contribute $1$ at a wildcard and $1 - p$ at a fixed bit.
+lemma mutation_survival:
+    fixes γ : {comm_ring}
+      and p : γ
+  assumes member: matches H w = True
+    shows schema_mass (length H) (mutation p w) H = (1 - p) ^ schema_order H
+using member
+proof (induct H arbitrary: w)
+  case (Nil v)
+  show ?case
+    using Nil.prems
+    by (cases v; simp add: schema_mass.def indicator.def)
+next
+  case (Cons h hs v)
+  obtain a as where shape: v = a # as
+    using Cons.prems
+    by (cases v; auto)
+  have head: fits h a = True and tail: matches hs as = True
+    using Cons.prems shape
+    by auto
+  have rest: (Σt ← tuples (length hs) [False; True]. mutation p as t ⋅ indicator (matches hs t))
+      = (1 - p) ^ schema_order hs
+    using Cons.IH[OF tail]
+    by (simp only: schema_mass.def)
+  have factor: mutation p (a # as) (b # t) ⋅ indicator (matches (h # hs) (b # t))
+      = ((if a == b then 1 - p else p) ⋅ indicator (fits h b))
+        ⋅ (mutation p as t ⋅ indicator (matches hs t))
+      for b t
+    by (simp add: indicator_conjunction; ring)
+  have column: (if a == False then 1 - p else p) ⋅ indicator (fits h False) ⋅ (1 - p) ^ schema_order hs
+      + (if a == True then 1 - p else p) ⋅ indicator (fits h True) ⋅ (1 - p) ^ schema_order hs
+      = (1 - p) ^ schema_order (h # hs)
+  proof (cases h)
+    case Nothing
+    show ?thesis
+      by (cases a; simp add: Nothing indicator.def; ring)
+  next
+    case (Just c)
+    have c = a
+      using head Just
+      by (cases a; cases c; simp)
+    then show ?thesis
+      by (cases a; simp add: Just indicator.def; ring)
+  qed
+  show ?case
+    by (simp only: schema_mass.def shape length.simps sum_tuples_successor factor flip: mul_sum;
+      simp only: rest column)
+qed
+
+/// Mutation probabilities are nonnegative when the rate is a probability.
+lemma mutation_nonnegative:
+    fixes γ : {linear_ordered_comm_ring}
+      and p : γ
+  assumes lower: 0 ≤ p
+      and upper: p ≤ 1
+    shows 0 ≤ mutation p w z
+proof (induct w arbitrary: z)
+  case (Nil v)
+  show ?case
+    by (cases v; simp)
+next
+  case (Cons a as v)
+  have factor: 0 ≤ (if a == b then 1 - p else p) for b
+    using lower upper
+    by (cases (a == b); simp; arith)
+  show ?case
+    using factor Cons.IH
+    by (cases v; simp add: mul_nonneg)
+qed
+
+/// After mutation a string lies in $H$ with probability at least
+/// $(1 - p)^{o(H)}$ if it was an instance of $H$, and at least $0$ otherwise.
+lemma mutation_bound:
+    fixes γ : {linear_ordered_comm_ring}
+      and p : γ
+  assumes lower: 0 ≤ p
+      and upper: p ≤ 1
+    shows (1 - p) ^ schema_order H ⋅ indicator (matches H w) ≤ schema_mass (length H) (mutation p w) H
+proof (cases (matches H w))
+  case True
+  show ?thesis
+    using mutation_survival[OF True, of p]
+    by (simp add: indicator.def True)
+next
+  case False
+  have term: 0 ≤ mutation p w z ⋅ indicator (matches H z) for z
+    using mutation_nonnegative[OF lower upper, of w z]
+    by (cases matches H z; simp add: indicator.def)
+  have 0 ≤ schema_mass (length H) (mutation p w) H
+    using term
+    by (simp only: schema_mass.def; rule sum_nonneg; auto)
+  then show ?thesis
+    by (simp add: False indicator.def)
+qed
+
+/// The schema probability is additive in the distribution.
+lemma schema_mass_add:
+  fixes γ : {semiring}
+    and q r : list bool → γ
+  shows schema_mass l (λz. q z + r z) H = schema_mass l q H + schema_mass l r H
+by (simp only: schema_mass.def semiring.right_distrib semiring.left_distrib sum_add)
+
+/// The schema probability commutes with scaling the distribution.
+lemma schema_mass_scale:
+  fixes γ : {semiring}
+    and q : list bool → γ
+  shows schema_mass l (λz. a ⋅ q z) H = a ⋅ schema_mass l q H
+by (simp only: schema_mass.def multiplicative_monoid.assoc mul_sum)
+
+/// The schema probability of a mixture is the mixture of the schema
+/// probabilities.
+lemma schema_mass_sum:
+  fixes γ : {semiring}
+    and g : ι → list bool → γ
+  shows schema_mass l (λz. Σx ← xs. g x z) H = (Σx ← xs. schema_mass l (g x) H)
+by (simp only: schema_mass.def sum_mul; rule sum_swap)
+
+/// One-point crossover and its disruption of schemata.
+section Crossover
+
+/// One-point crossover at cut $c$: the first $c$ bits of $x$ followed by the
+/// rest of $y$.
+def crossover : ℕ → list bool → list bool → list bool where
+  crossover c x y = take c x ++ drop c y
+
+/// A cut that does not split $H$ preserves the number of instances of $H$
+/// among a pair of parents and their two children.
+lemma crossover_preserves:
+    fixes γ : {semiring}
+  assumes intact: splits H c = False
+      and left: length u = length H
+      and right: length v = length H
+    shows (indicator (matches H (crossover c u v)) : γ) + indicator (matches H (crossover c v u))
+      = indicator (matches H u) + indicator (matches H v)
+proof -
+  have crossed: matches H (take c x ++ drop c y)
+      = (matches (take c H) (take c x) && matches (drop c H) (drop c y))
+      if x_length: length x = length H for x y
+  proof -
+    have lengths: length (take c x) = length (take c H)
+      using x_length
+      by (simp only: length_take_min)
+    have matches H (take c x ++ drop c y) = matches (take c H ++ drop c H) (take c x ++ drop c y)
+      by simp
+    also have ... = (matches (take c H) (take c x) && matches (drop c H) (drop c y))
+      by (rule matches_append[OF lengths])
+    finally show ?thesis
+      by (exact this)
+  qed
+  have prefix_free: matches (take c H) (take c x) = True
+      if free: has_fixed (take c H) = False and x_length: length x = length H for x
+  proof -
+    have length (take c x) = length (take c H)
+      using x_length
+      by (simp only: length_take_min)
+    then show ?thesis
+      by (rule matches_free[OF free])
+  qed
+  have suffix_free: matches (drop c H) (drop c x) = True
+      if free: has_fixed (drop c H) = False and x_length: length x = length H for x
+  proof -
+    have length (drop c x) = length (drop c H)
+      using x_length
+      by simp
+    then show ?thesis
+      by (rule matches_free[OF free])
+  qed
+  have has_fixed (take c H) = False ∨ has_fixed (drop c H) = False
+    using intact
+    by (cases has_fixed (take c H); simp add: splits.def)
+  then show ?thesis
+  proof
+    assume free: has_fixed (take c H) = False
+    show ?thesis
+      using left right
+      by (simp add: crossover.def crossed matches_take_drop[of u H c] matches_take_drop[of v H c]
+        prefix_free[OF free]; ring)
+  next
+    assume free: has_fixed (drop c H) = False
+    show ?thesis
+      using left right
+      by (simp add: crossover.def crossed matches_take_drop[of u H c] matches_take_drop[of v H c]
+        suffix_free[OF free])
+  qed
+qed
+
+context includes NaturalCast.Notation where
+  /// Over all $\ell - 1$ cut points, the two children of a pair of parents
+  /// of length $\ell$ contain at least $\ell - 1 - \delta(H)$ times as many
+  /// instances of $H$ as the parents.
+  lemma crossover_bound:
+      fixes γ : {linear_ordered_comm_ring}
+    assumes left: length x = length H
+        and right: length y = length H
+      shows (↑(length H - 1) - ↑(defining_length H))
+          ⋅ (indicator (matches H x) + indicator (matches H y))
+        ≤ (Σc ← [1 ..< length H]. (indicator (matches H (crossover c x y)) : γ)
+            + indicator (matches H (crossover c y x)))
+  proof -
+    have cut: (1 - indicator (splits H c)) ⋅ (indicator (matches H x) + indicator (matches H y))
+        ≤ (indicator (matches H (crossover c x y)) : γ) + indicator (matches H (crossover c y x))
+        for c
+    proof (cases (splits H c))
+      case True
+      have 0 ≤ (indicator (matches H (crossover c x y)) : γ) + indicator (matches H (crossover c y x))
+        by (cases matches H (crossover c x y); cases matches H (crossover c y x);
+          simp add: indicator.def; arith)
+      then show ?thesis
+        by (simp add: True indicator.def)
+    next
+      case False
+      show ?thesis
+        using crossover_preserves[OF False left right]
+        by (simp add: False indicator.def)
+    qed
+    have count: (Σc ← [1 ..< length H]. 1 - indicator (splits H c))
+        = (↑(length H - 1) - ↑(defining_length H) : γ)
+      by (simp only: sum_subtract sum_constant sum_indicator length_interval_list
+        defining_length.def NaturalCast.of_nat.def)
+    have (↑(length H - 1) - ↑(defining_length H)) ⋅ (indicator (matches H x) + indicator (matches H y))
+        = (Σc ← [1 ..< length H]. (1 - indicator (splits H c))
+            ⋅ ((indicator (matches H x) : γ) + indicator (matches H y)))
+      by (simp only: sum_mul flip: count)
+    also have ... ≤ (Σc ← [1 ..< length H]. (indicator (matches H (crossover c x y)) : γ)
+            + indicator (matches H (crossover c y x)))
+      by (rule sum_mono; auto intro: cut)
+    finally show ?thesis
+      by (exact this)
+  qed
+end
+
+/// A pairwise bound $k(a_x + a_y) \le C(x, y) + C(y, x)$ gives
+/// $k \sum_x w_x a_x \sum_y w_y \le \sum_{x, y} w_x w_y C(x, y)$ for
+/// nonnegative weights: the double sum is unchanged when the roles of $x$
+/// and $y$ are exchanged, so the symmetrised sum is twice the original sum.
+lemma symmetric_pair_bound:
+    fixes γ : {linear_ordered_field}
+      and w a : ι → γ
+      and C : ι → ι → γ
+  assumes weights: ∀x. x ∈ xs ⇒ 0 ≤ w x
+      and pairs: ∀x y. x ∈ xs ⇒ y ∈ xs ⇒ k ⋅ (a x + a y) ≤ C x y + C y x
+    shows k ⋅ (Σx ← xs. w x ⋅ a x) ⋅ (Σy ← xs. w y) ≤ (Σx ← xs. Σy ← xs. w x ⋅ (w y ⋅ C x y))
+proof -
+  let ?T = (Σx ← xs. Σy ← xs. w x ⋅ (w y ⋅ C x y))
+  have swapped: (Σx ← xs. Σy ← xs. w x ⋅ (w y ⋅ C y x)) = ?T
+  proof -
+    have (Σx ← xs. Σy ← xs. w x ⋅ (w y ⋅ C y x)) = (Σy ← xs. Σx ← xs. w x ⋅ (w y ⋅ C y x))
+      by (rule sum_swap)
+    also have ... = ?T
+      by (rule sum_congruence; intro; rule sum_congruence; intro; rule mul_left_comm)
+    finally show ?thesis
+      by (exact this)
+  qed
+  have term: w x ⋅ (w y ⋅ (k ⋅ (a x + a y))) ≤ w x ⋅ (w y ⋅ (C x y + C y x))
+      if x_member: x ∈ xs and y_member: y ∈ xs for x y
+  proof -
+    have w y ⋅ (k ⋅ (a x + a y)) ≤ w y ⋅ (C x y + C y x)
+      using pairs x_member y_member weights
+      by (auto intro: mul_left_mono)
+    then show ?thesis
+      using weights x_member
+      by (auto intro: mul_left_mono)
+  qed
+  have lower: (Σx ← xs. Σy ← xs. w x ⋅ (w y ⋅ (k ⋅ (a x + a y))))
+      ≤ (Σx ← xs. Σy ← xs. w x ⋅ (w y ⋅ (C x y + C y x)))
+    by (rule sum_mono; intro; rule sum_mono; auto intro: term)
+  have pointwise: w x ⋅ (w y ⋅ (k ⋅ (a x + a y)))
+      = (k ⋅ (w x ⋅ a x)) ⋅ w y + w x ⋅ (k ⋅ (w y ⋅ a y))
+      for x y
+    by ring
+  have scaled: (Σx ← xs. k ⋅ (w x ⋅ a x)) = k ⋅ (Σx ← xs. w x ⋅ a x)
+    by (rule mul_sum[symmetric])
+  have (Σx ← xs. Σy ← xs. w x ⋅ (w y ⋅ (k ⋅ (a x + a y))))
+      = (Σx ← xs. Σy ← xs. (k ⋅ (w x ⋅ a x)) ⋅ w y)
+        + (Σx ← xs. Σy ← xs. w x ⋅ (k ⋅ (w y ⋅ a y)))
+    by (simp only: pointwise sum_add)
+  also have ... = (Σx ← xs. k ⋅ (w x ⋅ a x)) ⋅ (Σy ← xs. w y)
+      + (Σx ← xs. w x) ⋅ (Σy ← xs. k ⋅ (w y ⋅ a y))
+    by (simp only: sum_product)
+  also have ... = k ⋅ (Σx ← xs. w x ⋅ a x) ⋅ (Σy ← xs. w y)
+      + k ⋅ (Σx ← xs. w x ⋅ a x) ⋅ (Σy ← xs. w y)
+    by (simp only: scaled; ring)
+  finally have left: (Σx ← xs. Σy ← xs. w x ⋅ (w y ⋅ (k ⋅ (a x + a y))))
+      = k ⋅ (Σx ← xs. w x ⋅ a x) ⋅ (Σy ← xs. w y) + k ⋅ (Σx ← xs. w x ⋅ a x) ⋅ (Σy ← xs. w y)
+    by (exact this)
+  have right: (Σx ← xs. Σy ← xs. w x ⋅ (w y ⋅ (C x y + C y x))) = ?T + ?T
+    by (simp only: semiring.left_distrib sum_add swapped)
+  show ?thesis
+    using lower
+    by (simp only: left right; rule double_le_cancel)
+qed
+
+/// Selection, the offspring distribution and the schema theorem.
+section Schema theorem
+
+/// Fitness-proportionate (roulette-wheel) selection. For nonnegative fitness
+/// with positive total, each occurrence has probability equal to its fitness
+/// divided by the total. Repeated members contribute once per occurrence.
+def selection : field γ ⇒ (ι → γ) → list ι → ι → γ where
+  selection fitness population x = fitness x / (Σy ← population. fitness y)
+
+/// Selection probabilities are nonnegative for nonnegative fitness.
+lemma selection_nonnegative:
+    fixes γ : {linear_ordered_field}
+      and fitness : ι → γ
+  assumes member: 0 ≤ fitness x
+      and total: 0 ≤ (Σy ← population. fitness y)
+    shows 0 ≤ selection fitness population x
+by (simp only: selection.def; rule divide_nonneg[OF member total])
+
+/// Selection probabilities sum to one when the total fitness is nonzero.
+lemma selection_sum:
+    fixes γ : {field}
+      and fitness : ι → γ
+  assumes total: (Σy ← population. fitness y) ≠ 0
+    shows (Σx ← population. selection fitness population x) = 1
+by (simp only: selection.def fraction.def flip: sum_mul; rule mul_inverse_cancel[OF total])
+
+context includes NaturalCast.Notation where
+  /// **The weighted choice of the library selects by fitness:** a uniform level below the
+  /// total fitness leads to a member with its selection probability. The population has
+  /// no repetitions.
+  theorem select_weighted_selection:
+      fixes γ : {linear_ordered_field}
+        and ι : {eq}
+        and fitness : ι → ℕ
+    assumes distinct: distinct population
+        and member: x ∈ population
+      shows word_probability (Σy ← population. fitness y)
+          (λlevel. select_weighted fitness population level == Just x) =
+        (selection (λy. ↑fitness y) population x : γ)
+  by (simp only: word_probability.def select_weighted_count[OF distinct member] selection.def cast_sum_list)
+
+  /// The distribution of one offspring of strings of length $\ell$: parents
+  /// $x$ and $y$ are selected independently, crossed over at a uniform cut
+  /// $1 \le c < \ell$ with probability $p_c$, and the result is mutated with
+  /// rate $p_m$.
+  def offspring : linear_ordered_field γ ⇒ ℕ → γ → γ → (list bool → γ) → list (list bool) → list bool → γ where
+    offspring l p_c p_m fitness population =
+      (λz. Σx ← population. Σy ← population.
+        selection fitness population x ⋅ (selection fitness population y
+          ⋅ ((1 - p_c) ⋅ mutation p_m x z
+            + p_c / ↑(l - 1) ⋅ (Σc ← [1 ..< l]. mutation p_m (crossover c x y) z))))
+
+  /// The offspring lies in $H$ with the selection-weighted probability that a
+  /// mutated parent or crossed child does.
+  lemma offspring_schema:
+    fixes γ : {linear_ordered_field}
+      and fitness : list bool → γ
+    shows schema_mass l (offspring l p_c p_m fitness population) H
+      = (Σx ← population. Σy ← population.
+          selection fitness population x ⋅ (selection fitness population y
+            ⋅ ((1 - p_c) ⋅ schema_mass l (mutation p_m x) H
+              + p_c / ↑(l - 1) ⋅ (Σc ← [1 ..< l]. schema_mass l (mutation p_m (crossover c x y)) H))))
+  by (simp only: offspring.def schema_mass_sum schema_mass_scale schema_mass_add)
+
+  /// Replacing each mutation probability by its lower bound from
+  /// [`mutation_bound`] bounds the offspring's schema probability below.
+  lemma offspring_lower:
+      fixes γ : {linear_ordered_field}
+        and fitness : list bool → γ
+    assumes crossover_lower: 0 ≤ p_c
+        and crossover_upper: p_c ≤ 1
+        and mutation_lower: 0 ≤ p_m
+        and mutation_upper: p_m ≤ 1
+        and weights: ∀x. x ∈ population ⇒ 0 ≤ selection fitness population x
+      shows (Σx ← population. Σy ← population.
+              selection fitness population x ⋅ (selection fitness population y
+                ⋅ ((1 - p_c) ⋅ ((1 - p_m) ^ schema_order H ⋅ indicator (matches H x))
+                  + p_c / ↑(length H - 1) ⋅ (Σc ← [1 ..< length H].
+                      (1 - p_m) ^ schema_order H ⋅ indicator (matches H (crossover c x y))))))
+        ≤ schema_mass (length H) (offspring (length H) p_c p_m fitness population) H
+  proof -
+    have rate: 0 ≤ p_c / ↑(length H - 1)
+      by (rule divide_nonneg[OF crossover_lower cast_nonnegative])
+    have keep: 0 ≤ 1 - p_c
+      using crossover_upper
+      by arith
+    have inner: (1 - p_c) ⋅ ((1 - p_m) ^ schema_order H ⋅ indicator (matches H x))
+          + p_c / ↑(length H - 1) ⋅ (Σc ← [1 ..< length H].
+              (1 - p_m) ^ schema_order H ⋅ indicator (matches H (crossover c x y)))
+        ≤ (1 - p_c) ⋅ schema_mass (length H) (mutation p_m x) H
+          + p_c / ↑(length H - 1) ⋅ (Σc ← [1 ..< length H].
+              schema_mass (length H) (mutation p_m (crossover c x y)) H)
+        for x y
+    proof (rule add_mono)
+      show (1 - p_c) ⋅ ((1 - p_m) ^ schema_order H ⋅ indicator (matches H x))
+          ≤ (1 - p_c) ⋅ schema_mass (length H) (mutation p_m x) H
+        by (rule mul_left_mono[OF mutation_bound[OF mutation_lower mutation_upper] keep])
+      have (Σc ← [1 ..< length H].
+              (1 - p_m) ^ schema_order H ⋅ indicator (matches H (crossover c x y)))
+          ≤ (Σc ← [1 ..< length H]. schema_mass (length H) (mutation p_m (crossover c x y)) H)
+        by (rule sum_mono; auto intro: mutation_bound[OF mutation_lower mutation_upper])
+      then show p_c / ↑(length H - 1) ⋅ (Σc ← [1 ..< length H].
+              (1 - p_m) ^ schema_order H ⋅ indicator (matches H (crossover c x y)))
+          ≤ p_c / ↑(length H - 1) ⋅ (Σc ← [1 ..< length H].
+              schema_mass (length H) (mutation p_m (crossover c x y)) H)
+        using rate
+        by (rule mul_left_mono)
+    qed
+    have term: selection fitness population x ⋅ (selection fitness population y
+            ⋅ ((1 - p_c) ⋅ ((1 - p_m) ^ schema_order H ⋅ indicator (matches H x))
+              + p_c / ↑(length H - 1) ⋅ (Σc ← [1 ..< length H].
+                  (1 - p_m) ^ schema_order H ⋅ indicator (matches H (crossover c x y)))))
+        ≤ selection fitness population x ⋅ (selection fitness population y
+            ⋅ ((1 - p_c) ⋅ schema_mass (length H) (mutation p_m x) H
+              + p_c / ↑(length H - 1) ⋅ (Σc ← [1 ..< length H].
+                  schema_mass (length H) (mutation p_m (crossover c x y)) H)))
+        if x_member: x ∈ population and y_member: y ∈ population for x y
+      using weights x_member y_member inner
+      by (auto intro: mul_left_mono)
+    show ?thesis
+      by (simp only: offspring_schema; rule sum_mono; intro; rule sum_mono; auto intro: term)
+  qed
+
+  /// Holland's schema theorem in product form: the offspring is an instance
+  /// of $H$ with probability at least the selected proportion of $H$, times
+  /// the crossover survival $1 - p_c\,\delta(H)/(\ell - 1)$, times the
+  /// mutation survival $(1 - p_m)^{o(H)}$.
+  theorem schema_survival:
+      fixes γ : {linear_ordered_field}
+        and fitness : list bool → γ
+    assumes strings: ∀x. x ∈ population ⇒ length x = length H
+        and nonnegative: ∀x. x ∈ population ⇒ 0 ≤ fitness x
+        and total: 0 < (Σx ← population. fitness x)
+        and long: 2 ≤ length H
+        and crossover_lower: 0 ≤ p_c
+        and crossover_upper: p_c ≤ 1
+        and mutation_lower: 0 ≤ p_m
+        and mutation_upper: p_m ≤ 1
+      shows (Σx ← population. selection fitness population x ⋅ indicator (matches H x))
+          ⋅ (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1)) ⋅ (1 - p_m) ^ schema_order H
+        ≤ schema_mass (length H) (offspring (length H) p_c p_m fitness population) H
+  proof -
+    have total_nonnegative: 0 ≤ (Σx ← population. fitness x)
+      using total
+      by (auto simp: less.def)
+    have total_nonzero: (Σx ← population. fitness x) ≠ 0
+      using total
+      by (auto simp: less.def)
+    have weights: ∀x. x ∈ population ⇒ 0 ≤ selection fitness population x
+      using nonnegative total_nonnegative
+      by (auto intro: selection_nonnegative)
+    have unit: (Σx ← population. selection fitness population x) = 1
+      by (rule selection_sum[OF total_nonzero])
+    have 0 < length H - 1
+      using long
+      by arith
+    then have cuts: (↑(length H - 1) : γ) ≠ 0
+      by (rule cast_nonzero)
+    have kept_bit: 0 ≤ 1 - p_m
+      using mutation_upper
+      by arith
+    have survival: 0 ≤ (1 - p_m) ^ schema_order H
+      by (rule power_nonneg[OF kept_bit])
+    have rate: 0 ≤ p_c / ↑(length H - 1)
+      by (rule divide_nonneg[OF crossover_lower cast_nonnegative])
+    have factor: (Σc ← [1 ..< length H].
+          (1 - p_m) ^ schema_order H ⋅ indicator (matches H (crossover c x y)))
+        = (1 - p_m) ^ schema_order H
+          ⋅ (Σc ← [1 ..< length H]. indicator (matches H (crossover c x y)))
+        for x y
+      by (rule mul_sum[symmetric])
+    have pointwise: selection fitness population x ⋅ (selection fitness population y
+          ⋅ ((1 - p_c) ⋅ ((1 - p_m) ^ schema_order H ⋅ indicator (matches H x))
+            + p_c / ↑(length H - 1) ⋅ (Σc ← [1 ..< length H].
+                (1 - p_m) ^ schema_order H ⋅ indicator (matches H (crossover c x y)))))
+        = ((1 - p_m) ^ schema_order H ⋅ (1 - p_c))
+            ⋅ ((selection fitness population x ⋅ indicator (matches H x))
+              ⋅ selection fitness population y)
+          + ((1 - p_m) ^ schema_order H ⋅ (p_c / ↑(length H - 1)))
+            ⋅ (selection fitness population x ⋅ (selection fitness population y
+              ⋅ (Σc ← [1 ..< length H]. indicator (matches H (crossover c x y)))))
+        for x y
+      by (simp only: factor; ring)
+    have distributed: (Σx ← population. Σy ← population.
+          selection fitness population x ⋅ (selection fitness population y
+            ⋅ ((1 - p_c) ⋅ ((1 - p_m) ^ schema_order H ⋅ indicator (matches H x))
+              + p_c / ↑(length H - 1) ⋅ (Σc ← [1 ..< length H].
+                  (1 - p_m) ^ schema_order H ⋅ indicator (matches H (crossover c x y))))))
+        = ((1 - p_m) ^ schema_order H ⋅ (1 - p_c))
+            ⋅ ((Σx ← population. selection fitness population x ⋅ indicator (matches H x))
+              ⋅ (Σy ← population. selection fitness population y))
+          + ((1 - p_m) ^ schema_order H ⋅ (p_c / ↑(length H - 1)))
+            ⋅ (Σx ← population. Σy ← population. selection fitness population x
+              ⋅ (selection fitness population y
+                ⋅ (Σc ← [1 ..< length H]. indicator (matches H (crossover c x y)))))
+    proof -
+      have (Σx ← population. Σy ← population.
+          selection fitness population x ⋅ (selection fitness population y
+            ⋅ ((1 - p_c) ⋅ ((1 - p_m) ^ schema_order H ⋅ indicator (matches H x))
+              + p_c / ↑(length H - 1) ⋅ (Σc ← [1 ..< length H].
+                  (1 - p_m) ^ schema_order H ⋅ indicator (matches H (crossover c x y))))))
+          = (Σx ← population. Σy ← population. ((1 - p_m) ^ schema_order H ⋅ (1 - p_c)) ⋅ ((selection fitness population x ⋅ indicator (matches H x)) ⋅ selection fitness population y)
+            + ((1 - p_m) ^ schema_order H ⋅ (p_c / ↑(length H - 1)))
+              ⋅ (selection fitness population x ⋅ (selection fitness population y
+              ⋅ (Σc ← [1 ..< length H]. indicator (matches H (crossover c x y))))))
+        by (simp only: pointwise)
+      also have ... = (Σx ← population. Σy ← population. ((1 - p_m) ^ schema_order H ⋅ (1 - p_c)) ⋅ ((selection fitness population x ⋅ indicator (matches H x)) ⋅ selection fitness population y))
+          + (Σx ← population. Σy ← population. ((1 - p_m) ^ schema_order H ⋅ (p_c / ↑(length H - 1)))
+              ⋅ (selection fitness population x ⋅ (selection fitness population y
+              ⋅ (Σc ← [1 ..< length H]. indicator (matches H (crossover c x y))))))
+        by (simp only: sum_add)
+      also have ... = ((1 - p_m) ^ schema_order H ⋅ (1 - p_c)) ⋅ (Σx ← population. Σy ← population. (selection fitness population x ⋅ indicator (matches H x)) ⋅ selection fitness population y)
+          + ((1 - p_m) ^ schema_order H ⋅ (p_c / ↑(length H - 1)))
+            ⋅ (Σx ← population. Σy ← population. (selection fitness population x ⋅ (selection fitness population y
+              ⋅ (Σc ← [1 ..< length H]. indicator (matches H (crossover c x y))))))
+        by (simp only: mul_sum)
+      also have ... = ((1 - p_m) ^ schema_order H ⋅ (1 - p_c))
+            ⋅ ((Σx ← population. selection fitness population x ⋅ indicator (matches H x))
+              ⋅ (Σy ← population. selection fitness population y))
+          + ((1 - p_m) ^ schema_order H ⋅ (p_c / ↑(length H - 1)))
+            ⋅ (Σx ← population. Σy ← population. selection fitness population x
+              ⋅ (selection fitness population y
+                ⋅ (Σc ← [1 ..< length H]. indicator (matches H (crossover c x y)))))
+        by (simp only: sum_product)
+      finally show ?thesis
+        by (exact this)
+    qed
+    have pairs: ∀x y. x ∈ population ⇒ y ∈ population ⇒
+        (↑(length H - 1) - ↑(defining_length H))
+          ⋅ (indicator (matches H x) + indicator (matches H y))
+        ≤ (Σc ← [1 ..< length H]. (indicator (matches H (crossover c x y)) : γ))
+          + (Σc ← [1 ..< length H]. indicator (matches H (crossover c y x)))
+      using strings
+      by (auto intro: crossover_bound simp flip: sum_add)
+    have crossing: (↑(length H - 1) - ↑(defining_length H))
+          ⋅ (Σx ← population. selection fitness population x ⋅ indicator (matches H x))
+          ⋅ (Σy ← population. selection fitness population y)
+        ≤ (Σx ← population. Σy ← population. selection fitness population x
+            ⋅ (selection fitness population y
+              ⋅ (Σc ← [1 ..< length H]. indicator (matches H (crossover c x y)))))
+      by (rule symmetric_pair_bound[OF weights pairs])
+    have cancel: (↑(length H - 1) : γ) ⋅ (↑(length H - 1))⁻¹ = 1
+      by (rule mul_inverse_cancel[OF cuts])
+    have rearrange: a ⋅ (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1)) ⋅ m
+        = m ⋅ (1 - p_c) ⋅ a + m ⋅ (p_c / ↑(length H - 1)) ⋅ ((↑(length H - 1) - ↑(defining_length H)) ⋅ a)
+        for a m
+    proof -
+      have m ⋅ (p_c / ↑(length H - 1)) ⋅ ((↑(length H - 1) - ↑(defining_length H)) ⋅ a)
+          = m ⋅ p_c ⋅ a ⋅ (↑(length H - 1) ⋅ (↑(length H - 1))⁻¹)
+            - m ⋅ p_c ⋅ ↑(defining_length H) ⋅ (↑(length H - 1))⁻¹ ⋅ a
+        by (simp only: fraction.def; ring)
+      then show ?thesis
+        by (simp only: this; simp only: cancel fraction.def; ring)
+    qed
+    have (Σx ← population. selection fitness population x ⋅ indicator (matches H x))
+          ⋅ (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1)) ⋅ (1 - p_m) ^ schema_order H
+        = ((1 - p_m) ^ schema_order H ⋅ (1 - p_c))
+            ⋅ (Σx ← population. selection fitness population x ⋅ indicator (matches H x))
+          + ((1 - p_m) ^ schema_order H ⋅ (p_c / ↑(length H - 1)))
+            ⋅ ((↑(length H - 1) - ↑(defining_length H))
+              ⋅ (Σx ← population. selection fitness population x ⋅ indicator (matches H x)))
+      by (rule rearrange)
+    also have ... ≤ ((1 - p_m) ^ schema_order H ⋅ (1 - p_c))
+            ⋅ ((Σx ← population. selection fitness population x ⋅ indicator (matches H x))
+              ⋅ (Σy ← population. selection fitness population y))
+          + ((1 - p_m) ^ schema_order H ⋅ (p_c / ↑(length H - 1)))
+            ⋅ (Σx ← population. Σy ← population. selection fitness population x
+              ⋅ (selection fitness population y
+                ⋅ (Σc ← [1 ..< length H]. indicator (matches H (crossover c x y)))))
+      using crossing unit mul_nonneg[OF survival rate]
+      by (simp only: unit multiplicative_monoid.right_one; auto intro: add_left_mono mul_left_mono)
+    also have ... = (Σx ← population. Σy ← population.
+          selection fitness population x ⋅ (selection fitness population y
+            ⋅ ((1 - p_c) ⋅ ((1 - p_m) ^ schema_order H ⋅ indicator (matches H x))
+              + p_c / ↑(length H - 1) ⋅ (Σc ← [1 ..< length H].
+                  (1 - p_m) ^ schema_order H ⋅ indicator (matches H (crossover c x y))))))
+      by (rule distributed[symmetric])
+    also have ... ≤ schema_mass (length H) (offspring (length H) p_c p_m fitness population) H
+      by (rule offspring_lower[OF crossover_lower crossover_upper mutation_lower mutation_upper weights])
+    finally show ?thesis
+      by (exact this)
+  qed
+
+  /// Holland's schema theorem: the expected share of a schema's instances
+  /// among offspring is bounded below by its fitness share and its disruption.
+  ///
+  /// In a population of bit strings of length $\ell \ge 2$ with nonnegative
+  /// fitness $f$ and positive total fitness, one offspring of
+  /// fitness-proportionate selection, one-point crossover with probability
+  /// $p_c$ and bitwise mutation with rate $p_m$ is an instance of the schema
+  /// $H$ with probability at least
+  /// $$\frac{\sum_{x \in H} f(x)}{\sum_x f(x)}
+  ///   \left(1 - p_c \frac{\delta(H)}{\ell - 1} - o(H)\, p_m\right).$$
+  /// The selected proportion is $m(H) f(H) / (N \bar f)$ for a population of
+  /// $N$ strings with $m(H)$ instances of mean fitness $f(H)$ and overall mean
+  /// fitness $\bar f$, so the expected number of instances among $N$
+  /// independent offspring is at least
+  /// $m(H)\,\frac{f(H)}{\bar f}\bigl(1 - p_c \frac{\delta(H)}{\ell - 1} - o(H)\, p_m\bigr)$.
+  ///
+  /// The proof weakens [`schema_survival`] with Bernoulli's inequality
+  /// $(1 - p_m)^{o(H)} \ge 1 - o(H)\, p_m$.
+  ///
+  /// #1000theorems:Q357192
+  theorem schema_theorem:
+      fixes γ : {linear_ordered_field}
+        and fitness : list bool → γ
+    assumes strings: ∀x. x ∈ population ⇒ length x = length H
+        and nonnegative: ∀x. x ∈ population ⇒ 0 ≤ fitness x
+        and total: 0 < (Σx ← population. fitness x)
+        and long: 2 ≤ length H
+        and crossover_lower: 0 ≤ p_c
+        and crossover_upper: p_c ≤ 1
+        and mutation_lower: 0 ≤ p_m
+        and mutation_upper: p_m ≤ 1
+      shows (Σx ← population. fitness x ⋅ indicator (matches H x)) / (Σx ← population. fitness x)
+          ⋅ (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1) - ↑(schema_order H) ⋅ p_m)
+        ≤ schema_mass (length H) (offspring (length H) p_c p_m fitness population) H
+  proof -
+    have total_nonnegative: 0 ≤ (Σx ← population. fitness x)
+      using total
+      by (auto simp: less.def)
+    have proportion: (Σx ← population. fitness x ⋅ indicator (matches H x)) / (Σx ← population. fitness x)
+        = (Σx ← population. selection fitness population x ⋅ indicator (matches H x))
+      by (simp only: selection.def fraction.def sum_mul; rule sum_congruence; intro; ring)
+    have selected_term: 0 ≤ selection fitness population x ⋅ indicator (matches H x)
+        if member: x ∈ population for x
+    proof -
+      have 0 ≤ selection fitness population x
+        using nonnegative member total_nonnegative
+        by (auto intro: selection_nonnegative)
+      then show ?thesis
+        by (cases matches H x; simp add: indicator.def)
+    qed
+    have selected: 0 ≤ (Σx ← population. selection fitness population x ⋅ indicator (matches H x))
+      by (rule sum_nonneg; auto intro: selected_term)
+    have 0 < length H - 1
+      using long
+      by arith
+    then have cuts: 0 < (↑(length H - 1) : γ)
+      by (rule cast_positive)
+    have disrupted: 0 ≤ p_c ⋅ ↑(defining_length H) / ↑(length H - 1)
+      by (rule divide_nonneg[OF mul_nonneg[OF crossover_lower cast_nonnegative] cast_nonnegative])
+    have (↑(defining_length H) : γ) ≤ ↑(length H - 1)
+      by (rule cast_monotone[OF defining_length_bound])
+    then have p_c ⋅ ↑(defining_length H) ≤ 1 ⋅ ↑(length H - 1)
+      by (rule mul_mono[OF crossover_lower crossover_upper cast_nonnegative])
+    then have bounded: p_c ⋅ ↑(defining_length H) / ↑(length H - 1) ≤ 1
+      by (simp only: fraction_le_iff[OF cuts])
+    have mutated: 0 ≤ ↑(schema_order H) ⋅ p_m
+      by (rule mul_nonneg[OF cast_nonnegative mutation_lower])
+    have flip_bound: -1 ≤ -p_m
+      using mutation_upper
+      by arith
+    have raw: 1 + schema_order H • -p_m ≤ (1 + -p_m) ^ schema_order H
+      by (rule bernoulli[OF flip_bound])
+    have left_form: 1 + schema_order H • -p_m = 1 - ↑(schema_order H) ⋅ p_m
+      by (simp only: multiply_by_cast[symmetric]; ring)
+    have right_form: 1 + -p_m = 1 - p_m
+      by ring
+    have bernoulli_bound: 1 - ↑(schema_order H) ⋅ p_m ≤ (1 - p_m) ^ schema_order H
+      using raw
+      by (simp only: left_form right_form)
+    have kept: (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1)) ⋅ (1 - ↑(schema_order H) ⋅ p_m)
+        ≤ (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1)) ⋅ (1 - p_m) ^ schema_order H
+    proof -
+      have 0 ≤ 1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1)
+        using bounded
+        by arith
+      then show ?thesis
+        by (rule mul_left_mono[OF bernoulli_bound])
+    qed
+    have small: (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1)) ⋅ (↑(schema_order H) ⋅ p_m)
+        ≤ 1 ⋅ (↑(schema_order H) ⋅ p_m)
+    proof -
+      have 1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1) ≤ 1
+        using disrupted
+        by arith
+      then show ?thesis
+        using mutated
+        by (rule mul_right_mono)
+    qed
+    have 1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1) - ↑(schema_order H) ⋅ p_m
+        ≤ (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1)) ⋅ (1 - p_m) ^ schema_order H
+    proof -
+      have expand: (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1)) ⋅ (1 - ↑(schema_order H) ⋅ p_m)
+          = (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1))
+            - (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1)) ⋅ (↑(schema_order H) ⋅ p_m)
+        by ring
+      have once: 1 ⋅ (↑(schema_order H) ⋅ p_m) = ↑(schema_order H) ⋅ p_m
+        by ring
+      show ?thesis
+        using kept small expand once
+        by arith
+    qed
+    then have (Σx ← population. selection fitness population x ⋅ indicator (matches H x))
+          ⋅ (1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1) - ↑(schema_order H) ⋅ p_m)
+        ≤ (Σx ← population. selection fitness population x ⋅ indicator (matches H x))
+          ⋅ ((1 - p_c ⋅ ↑(defining_length H) / ↑(length H - 1)) ⋅ (1 - p_m) ^ schema_order H)
+      using selected
+      by (rule mul_left_mono)
+    also have ... ≤ schema_mass (length H) (offspring (length H) p_c p_m fitness population) H
+      using schema_survival[OF strings nonnegative total long crossover_lower crossover_upper
+        mutation_lower mutation_upper]
+      by (simp only: multiplicative_monoid.assoc)
+    finally show ?thesis
+      by (simp only: proportion)
+  qed
+end

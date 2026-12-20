@@ -1,0 +1,243 @@
+/// Gathering the operands of ordinary applications and constructor expressions,
+/// and applying a function once every argument of its application is gathered.
+theory Language.OCaml.Semantics.Gather where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Container
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.List.Permutation
+import Data.List.Relation as Relation
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Step.Channels
+open import Language.OCaml.Semantics.Step.Compare
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Step.Domains
+open import Language.OCaml.Semantics.Step.Effects
+open import Language.OCaml.Semantics.Step.Floats
+open import Language.OCaml.Semantics.Step.Hash
+open import Language.OCaml.Semantics.Step.Machine
+open import Language.OCaml.Semantics.Step.Modules
+open import Language.OCaml.Semantics.Step.Objects
+open import Language.OCaml.Semantics.Step.System
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Flags
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.References
+open import Language.OCaml.Syntax.Terms
+import Logic.Binding.Term as Named
+
+context includes MachineNotation CoreStepNotation StepNotation where
+
+  /// Ordinary function applications and constructors use the core gatherer
+  /// to evaluate their strict operands before combining their values.
+  def gather_symbol : symbol → prop where
+    gather_symbol sym = sym = Expression Apply ∨ (∃c. sym = Expression (Construct c)) ∨
+      ∃labels. sym = Expression (Tuple labels)
+
+  /// Outside short-circuit and partial application, the syntactic strict
+  /// positions determine the order in which values must be reassembled.
+  lemma regular_positions:
+    assumes gathered: strict_order sym ts indices
+        and ordinary: ¬short_circuit sym ts
+        and supplied: ¬partial_application sym ts
+      shows strict_positions sym (length ts) = Just indices
+  using gathered ordinary supplied
+  by (induct rule: strict_order.induct) auto
+
+  /// Two reconstructions from the same association list agree, since the
+  /// lookup of each original operand position has at most one answer.
+  lemma gathered_values_unique:
+      fixes entries : list (ℕ × α)
+    assumes first: Relation.related (λj w. lookup j entries = Just w) indices vs
+        and second: Relation.related (λj w. lookup j entries = Just w) indices ws
+      shows vs = ws
+  proof -
+    have functional: ∀j u v. lookup j entries = Just u ⇒ lookup j entries = Just v ⇒ u = v
+      by auto
+    show ?thesis
+      by (rule Relation.related_unique[OF functional first second])
+  qed
+
+  /// A nonempty schedule cannot evaluate an ordinary node with no strict operands.
+  lemma gather_nonempty:
+    assumes empty: strict_order sym ts []
+        and ordinary: ¬short_circuit sym ts
+        and supplied: ¬partial_application sym ts
+        and listed: strict_positions sym (length ts) = Just strict
+        and permuted: permutation (i # order) strict
+      shows ⊥
+  proof -
+    have strict = []
+      using listed regular_positions[OF empty ordinary supplied] by simp
+    then show ?thesis
+      using Data.List.Permutation.length[of (i # order) strict] permuted by simp
+  qed
+
+  /// The final gather frame can produce only one list of operand values.
+  lemma gather_finished:
+      fixes entries : list (ℕ × α)
+    assumes actual: strict_order sym ts indices
+        and ordinary: ¬short_circuit sym ts
+        and supplied: ¬partial_application sym ts
+        and listed: strict_positions sym (length ts) = Just strict
+        and first: Relation.related (λj w. lookup j entries = Just w) indices vs
+        and second: Relation.related (λj w. lookup j entries = Just w) strict ws
+      shows vs = ws
+  proof -
+    have indices = strict
+      using regular_positions[OF actual ordinary supplied] listed by simp
+    then have matching: Relation.related (λj w. lookup j entries = Just w) indices ws
+      using second by simp
+    show ?thesis
+      by (rule gathered_values_unique[OF first matching])
+  qed
+
+  /// An application whose gathered values are as many as its arguments
+  /// omits none of them, so that none awaits a value.
+  lemma supplied_slots:
+    assumes slots: argument_slots arguments vs slots
+      shows length vs ≤ length arguments ∧ (length vs = length arguments ⇒ awaited_arguments slots = [])
+  using slots
+  by (induct rule: argument_slots.induct) (auto simp: awaited_arguments.simps)
+
+  /// Entry follows the policy's chosen permutation. A returning operand
+  /// either starts the next operand or supplies the values in syntax order.
+  /// An application with a value for every argument applies the function to
+  /// them. A raising operand discards the pending gather frame.
+  inductive gather_transition (p : policy α) : configuration α → configuration α → prop where
+    gather_symbol sym ⇒ ¬short_circuit sym ts ⇒ ¬partial_application sym ts ⇒
+    strict_positions sym (length ts) = Just strict ⇒ evaluation_order p (node sym ts) strict = i # order ⇒
+    permutation (i # order) strict ⇒ nth ts i = Just e ⇒
+      gather_transition ⟨Evaluating (node sym ts) env; K⟩ ⟨Evaluating e env; Gather (node sym ts) env [] (i # order) # K⟩ |
+    nth ts j = Just e ⇒
+      gather_transition ⟨Return v; Gather (node sym ts) env done (i # j # order) # K⟩
+        ⟨Evaluating e env; Gather (node sym ts) env ((i, v) # done) (j # order) # K⟩ |
+    ¬short_circuit sym ts ⇒ ¬partial_application sym ts ⇒ strict_positions sym (length ts) = Just strict ⇒
+    Relation.related (λj w. lookup j ((i, v) # done) = Just w) strict vs ⇒
+      gather_transition ⟨Return v; Gather (node sym ts) env done [i] # K⟩ ⟨Combining (node sym ts) env vs; K⟩ |
+    length vs = length arguments ⇒
+      gather_transition ⟨Combining (application function arguments) env (f # vs); K⟩ ⟨Applying f vs; K⟩ |
+    gather_transition ⟨Raise x; Gather t env done order # K⟩ ⟨Raise x; K⟩ |
+    gather_transition ⟨Combining (tuple_expression labels ts) env vs; K⟩ ⟨Return (Structured TupleShape vs); K⟩ |
+    gather_transition ⟨Evaluating (construct_expression c []) env; K⟩ ⟨Combining (construct_expression c []) env []; K⟩ |
+    ¬extension_tag (constructor_tag c) ⇒
+      gather_transition ⟨Combining (construct_expression c ts) env vs; K⟩ ⟨Return (Structured (ConstructorShape c) vs); K⟩
+
+  /// An empty constructor has no operands to schedule.
+  lemma empty_constructor_enters:
+    fixes α : {eq}
+    shows head_step p ⟨Evaluating (construct_expression c []) env; K⟩ ⟨Combining (construct_expression c []) env []; K⟩
+    by (simp only: construct_expression.def; rule head_step.intros(14); rule strict_order.intros(1);
+      simp add: short_circuit.def partial_application.def)
+
+  /// Gathering an operand takes a head step.
+  lemma gather_transition_head:
+      fixes α : {eq}
+    assumes gather_transition p x y
+      shows head_step p x y
+  using assms
+  by (induct rule: gather_transition.induct) (auto intro: head_step.intros(13) head_step.intros(15)
+    head_step.intros(16) head_step.intros(17) head_step.intros(20) head_step.intros(51) head_step.intros(97) empty_constructor_enters strict_order.intros(1))
+
+  /// Each gather transition determines its head successor.
+  lemma gather_head_only:
+      fixes α : {eq}
+    assumes control: gather_transition p x y
+        and stepped: head_step p x z
+      shows z = y
+  proof -
+    note value_forms = constant_expression.def variable_expression.def primitive_expression.def
+      function_expression.def tuple_expression.def construct_expression.def record_expression.def
+      extension_constructor_expression.def
+    note wrapped_forms = supplied_argument.def attributed.def type_constraint.def new_type.def
+      function_body.def parameter.def optional_parameter.def function_cases.def
+    note scope_forms = recursive_let.def nonrecursive_let.def nonrecursive_definition.def
+      match_expression.def try_expression.def application.def
+    note control_forms = if_then_else.def if_then.def sequence.def while_loop.def for_loop.def
+      assertion.def
+    note access_forms = record_update.def field_access.def atomic_location.def
+    note gather_forms = gather_transition.cases gather_symbol.def
+    note gather_inversions = coercion_expression_node polymorphic_annotation_node regular_positions
+      gather_nonempty supplied_slots
+    note selection_rules = lookup.simps strict_positions.simps
+    show ?thesis
+      using stepped control
+      by (induct rule: head_step.induct;
+        auto simp: gather_forms value_forms wrapped_forms scope_forms control_forms access_forms
+          dest: gather_inversions intro: gather_finished simp del: selection_rules)
+  qed
+
+  /// These gather transitions never inspect the global state.
+  lemma gather_no_inspection:
+      fixes α : {eq}
+    assumes control: gather_transition p x y
+        and stepped: inspecting_step M m slots units x z
+      shows ⊥
+  using stepped control
+  by (induct rule: inspecting_step.induct; safe; auto simp: gather_transition.cases gather_symbol.def try_expression.def sequence.def
+    assertion.def field_access.def record_update.def exception_slot.def predefined.def application.def tuple_expression.def construct_expression.def)
+
+  /// These gather transitions never access memory.
+  lemma gather_no_access:
+      fixes α : {eq}
+    assumes control: gather_transition p x y
+        and stepped: access_step p M slots units x m V z m' V'
+      shows ⊥
+  using stepped control
+  by (induct rule: access_step.induct; safe; auto simp: gather_transition.cases gather_symbol.def try_expression.def sequence.def
+    lazy_expression.def construct_expression.def record_expression.def record_update.def array_expression.def field_access.def
+    field_assignment.def application.def tuple_expression.def)
+
+  /// A gather transition determines the core step, including its state and forks.
+  lemma gather_core_only:
+      fixes α : {eq}
+    assumes control: gather_transition p ⟨c; K⟩ ⟨c'; K'⟩
+        and stepped: (mk_thread c K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks
+      shows t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+  using stepped
+  by (auto simp: core_step.cases dest: gather_head_only[OF control] gather_no_inspection[OF control]
+    gather_no_access[OF control])
+
+  section Whole-machine steps
+
+  /// Each deterministic gather transition performs exactly the
+  /// prescribed step of the whole machine, preserving state and view.
+  theorem gather_only_step:
+      fixes α : {eq}
+    assumes transition: gather_transition p ⟨c; K⟩ ⟨c'; K'⟩
+      shows (mk_thread c K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks ⇔
+        t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+  proof
+    assume moved: (mk_thread c K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks
+    have core: (mk_thread c K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks
+      using moved transition
+      by (auto simp: step.def gather_transition.cases gather_symbol.def try_expression.def sequence.def application.def construct_expression.def tuple_expression.def
+        module_claims.def object_claims.def effect_claims.def domain_claims.def compare_claims.def hash_claims.def
+        channel_claims.def float_claims.def system_claims.def dest: module_step_claimed object_step_claimed effect_step_claimed
+        domain_step_claimed compare_step_claimed hash_step_claimed channel_step_claimed float_step_claimed
+        system_step_claimed)
+    show t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+      by (rule gather_core_only[OF transition core])
+  next
+    assume moved: t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+    have head: ⟨c; K⟩ ⟶[head_step p] ⟨c'; K'⟩
+      by (rule gather_transition_head[OF transition])
+    then have (mk_thread c K V domain storage, s) ⟶[core_step p M] (mk_thread c' K' V domain storage, s) ⊳ []
+      by (rule core_step.intros(1))
+    then show (mk_thread c K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks
+      using moved by (simp add: step.def)
+  qed
+
+end

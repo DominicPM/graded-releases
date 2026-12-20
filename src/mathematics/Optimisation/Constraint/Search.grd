@@ -1,0 +1,1655 @@
+/// An untrusted search for solutions of constraint models that learns from
+/// its conflicts and records its reasoning as a certificate.
+///
+/// At each node [`propagate`] sweeps the constraints and learnt clauses until
+/// a conflict occurs, no bound changes or the sweep limit is reached.
+///
+/// - Linear inequalities use lower bounds on the other terms.
+/// - For all-different constraints [`filter_lower`] finds Hall intervals using
+///   the algorithm of López-Ortiz, Quimper, Tromp and van Beek.
+/// - Element constraints restrict the index to the range of possible positions
+///   ([`element_steps`]). Tables discard rows incompatible with the bounds.
+/// - Circuits rule out subtours along fixed successors ([`close_paths`]).
+/// - For tasks that must run separately, [`narrow_no_overlap`] checks for
+///   overload and uses edge finding and detectable precedences. For tasks
+///   sharing a resource, [`narrow_cumulative`] uses timetabling.
+///
+/// The [`ledger`] records each propagated bound as a literal. Its explanation
+/// either comes from a constraint ([`tighten_lower`], [`tighten_upper`]) or
+/// from a learnt clause whose other literals are false ([`narrow_learnt`]).
+/// Crossing bounds produce a conflict. Once all variables are fixed, the
+/// search checks the candidate against the whole model. For a violation,
+/// [`leaf_hint`] supplies a hint for the explanation.
+///
+/// The path to a node records decisions and propagated bounds. An atom’s
+/// level counts decisions up to that point. After a conflict [`conclude`]
+/// compares two clauses. One comes from tracing the conflict back to the
+/// first unique implication point ([`analyse`]). The other negates the
+/// decisions on which the conflict depends ([`trace`]). The search learns
+/// the shorter clause, preferring the first on a tie. For a nonempty clause
+/// [`explore`] jumps back to its second highest level, or to the root if
+/// there is only one literal.
+///
+/// [`choose`] favours the variable with the most occurrences in learnt clauses,
+/// breaking ties in favour of narrower domains. It tries the smallest value
+/// first. [`next_choice`] defers objective variables until the rest are fixed.
+/// On a restart [`run`] retains the learnt clauses and doubles the allowance
+/// for the next run, subject to the overall node limit.
+/// [`certificate_of`] numbers the learnt clauses after the justified ones
+/// as the proof log of `Optimisation.PseudoBoolean.Log` numbers them.
+///
+/// [`optimise`] repeatedly searches for a strictly better solution. A refutation
+/// of the tighter bound proves optimality. If the search runs out of nodes or
+/// rounds it may return no proof. [`solve`] checks the proposed answer using
+/// [`certify`][`Optimisation.Constraint.Problem.certify`]. Its soundness follows from
+/// [`certify_reports`][`Optimisation.Constraint.Problem.certify_reports`]
+/// ([`solve_reports`]). Everything holds at grade $I$.
+theory Optimisation.Constraint.Search where
+
+import Algebra.Group.Basic
+import Algebra.Monoid
+import Algebra.Ring.Basic
+import Algebra.Semiring
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Equality
+import Arithmetic.Integer.Floored as Floored
+import Arithmetic.Integer.Order as Integer
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Deduplicate
+open import Data.List.Enumeration
+open import Data.List.Sort.By
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Optimisation.Basic
+open import Optimisation.Constraint.Certificate
+open import Optimisation.Constraint.Explanation
+open import Optimisation.Constraint.Model
+open import Optimisation.Constraint.Problem
+import Optimisation.PseudoBoolean.Constraint as Pseudo
+import Optimisation.PseudoBoolean.Log as Log
+import Optimisation.Scheduling.Basic as Scheduling
+open import Order.Linear
+
+/// The state of the search.
+section State
+
+/// The bounds known on a variable at a node of the search.
+structure domain = Domain
+  /// The greatest known lower bound $\ell$, with the number of the atom
+  /// $x \ge \ell$, true at the node.
+  lower_limit : maybe (ℤ × ℕ),
+  /// The least known upper bound $u$, with the number of the atom
+  /// $x \ge u + 1$, false at the node.
+  upper_limit : maybe (ℤ × ℕ)
+
+/// A clause of the draft proof log: a justified clause by its position
+/// among the reasons, or a learnt clause by its position among the drafts,
+/// both counted from $0$.
+data reference
+  = Given ℕ
+  | Derived ℕ
+
+/// A clause to derive by unit propagation, starting from its negation and
+/// following the hinted clauses in order.
+structure draft = Draft
+  /// The clause.
+  claimed : clause ℕ,
+  /// The hinted clauses.
+  hints : list reference
+
+/// A step on the path to a node: a bound narrowed by clauses, which unit
+/// propagation follows in order to make the literal true, with the other
+/// atoms the clauses use; or a decided literal.
+data entry
+  = Assigned (list reference) (literal ℕ) (list ℕ)
+  | Decision (literal ℕ)
+
+/// Everything the search records across its nodes.
+structure ledger = Ledger
+  /// The atoms numbered so far.
+  table : Array.array atom,
+  /// For each variable, the bounds of its numbered atoms with their
+  /// numbers.
+  numbering : Array.array (list (ℤ × ℕ)),
+  /// The reasons for the justified clauses, newest first.
+  justified : list reason,
+  /// The number of justified clauses.
+  justified_count : ℕ,
+  /// The drafts of learnt clauses, newest first.
+  derived : list draft,
+  /// The number of drafts.
+  derived_count : ℕ,
+  /// The learnt clauses, with the positions of their drafts.
+  learnt : list (clause ℕ × ℕ),
+  /// For each variable, the number of literal occurrences in learnt clauses that refer to it.
+  activity : Array.array ℕ,
+  /// The number of nodes the search may still visit.
+  budget : ℕ,
+  /// The number of nodes it may visit before restarting.
+  quota : ℕ
+
+/// The bounds at a node after narrowing: the bounds reached, the path
+/// extended by the narrowing, newest first, and whether anything changed;
+/// or a conflict, with the path reaching it, the clauses unit propagation
+/// follows in order to reach it, and the atoms they use.
+data progress
+  = Settled (Array.array domain) (list entry) bool
+  | Clash (list entry) (list reference) (list ℕ)
+
+/// The result of searching below a node: a solution as a list of values;
+/// a learnt clause false at the node, with the position of its draft and
+/// the level to which the search jumps back to use it; an allowance of
+/// nodes used up, or a variable missing at least one bound.
+data outcome
+  = Found (list ℤ)
+  | Refuted ℕ (clause ℕ) ℕ
+  | Exhausted
+  | Unlimited
+
+/// The variable to branch on: none when every variable is fixed, the
+/// variable with its least value, width and activity, or none because a
+/// variable lacks a lower or upper bound.
+data choice
+  = Fixed
+  | Branch ℕ ℤ ℤ ℕ
+  | Stuck
+
+/// Whether a literal over atoms is true, false by the bound with the given
+/// atom, or open at a node.
+data standing
+  = Satisfied
+  | Falsified ℕ
+  | Undecided
+
+/// The bounds of a variable at a node; a variable beyond the domains has
+/// none.
+def limits : Array.array domain → ℕ → domain where
+  limits domains x = default (Domain Nothing Nothing) (Array.get domains x)
+
+/// The value of a fixed variable with the numbers of its two atoms.
+def fixed_value : domain → maybe (ℤ × ℕ × ℕ) where
+  fixed_value d =
+    (case (lower_limit d, upper_limit d) of
+       (Just (l, j), Just (u, k)) ⇒ (if l == u then Just (l, j, k) else Nothing)
+     | _ ⇒ Nothing)
+
+/// The value a variable takes in a candidate: its lower bound, or $0$.
+def settled_value : domain → ℤ where
+  settled_value d =
+    (case lower_limit d of
+       Nothing ⇒ 0
+     | Just (l, j) ⇒ l)
+
+/// Recording atoms and clauses.
+section Ledger
+
+/// The number of an atom with the given bound among the numbered atoms of
+/// a variable.
+fun find_atom : list (ℤ × ℕ) → ℤ → maybe ℕ where
+  find_atom [] k = Nothing
+| find_atom ((l, j) # rest) k = (if l == k then Just j else find_atom rest k)
+
+/// The number of the atom $x \ge k$, numbering it when it is new.
+def atom_number : ledger → ℕ → ℤ → ledger × ℕ where
+  atom_number led x k =
+    (let known = default [] (Array.get (numbering led) x) in
+     case find_atom known k of
+       Just j ⇒ (led, j)
+     | Nothing ⇒
+         (let j = Array.length (table led) in
+          (with_table (Array.push (table led) (AtLeast x k))
+             (with_numbering (Array.set (numbering led) x ((k, j) # known)) led), j)))
+
+/// Record a reason, returning the position of its clause.
+def justify : ledger → reason → ledger × ℕ where
+  justify led r =
+    (with_justified (r # justified led) (with_justified_count (Suc (justified_count led)) led),
+     justified_count led)
+
+/// Record a draft, returning its position.
+def derive : ledger → draft → ledger × ℕ where
+  derive led d = (with_derived (d # derived led) (with_derived_count (Suc (derived_count led)) led), derived_count led)
+
+/// Narrowing bounds.
+section Narrowing
+
+/// Record a conflict explained by a clause of the constraint at position
+/// $i$.
+fun clash : ℕ → hint → clause ℕ → ledger × progress → ledger × progress where
+  clash i h c (led, Clash path refs atoms) = (led, Clash path refs atoms)
+| clash i h c (led, Settled domains path changed) =
+    (let (explained, r) = justify led (Explained i h c) in
+     (explained, Clash path [Given r] [literal_index l | l ← c]))
+
+/// Make the atom $p$, $x \ge \ell$, true by the given clauses, whose other
+/// atoms are listed; when $\ell$ crosses the upper bound, the order clause
+/// between the two atoms is a conflict.
+fun settle_lower : ℕ → ℤ → ℕ → list reference → list ℕ → ledger × progress → ledger × progress where
+  settle_lower x l p refs antecedents (led, Clash path used atoms) = (led, Clash path used atoms)
+| settle_lower x l p refs antecedents (led, Settled domains path changed) =
+    (let d = limits domains x in
+     let raised = Array.set domains x (with_lower_limit (Just (l, p)) d) in
+     case upper_limit d of
+       Nothing ⇒ (led, Settled raised (Assigned refs (Positive p) antecedents # path) True)
+     | Just (u, k) ⇒
+         (if u <? l then
+            (let (ordered, s) = justify led (Ordered k p) in
+             (ordered, Clash path (refs ++ [Given s]) (k # antecedents)))
+          else (led, Settled raised (Assigned refs (Positive p) antecedents # path) True)))
+
+/// Make the atom $p$, $x \ge u + 1$, false by the given clauses, whose
+/// other atoms are listed; when $u$ crosses the lower bound, the order clause
+/// between the two atoms is a conflict.
+fun settle_upper : ℕ → ℤ → ℕ → list reference → list ℕ → ledger × progress → ledger × progress where
+  settle_upper x u p refs antecedents (led, Clash path used atoms) = (led, Clash path used atoms)
+| settle_upper x u p refs antecedents (led, Settled domains path changed) =
+    (let d = limits domains x in
+     let lowered = Array.set domains x (with_upper_limit (Just (u, p)) d) in
+     case lower_limit d of
+       Nothing ⇒ (led, Settled lowered (Assigned refs (Negative p) antecedents # path) True)
+     | Just (l, j) ⇒
+         (if u <? l then
+            (let (ordered, s) = justify led (Ordered p j) in
+             (ordered, Clash path (refs ++ [Given s]) (j # antecedents)))
+          else (led, Settled lowered (Assigned refs (Negative p) antecedents # path) True)))
+
+/// Raise the lower bound of $x$ to $\ell$, as the constraint at position
+/// $i$ implies given the bounds its antecedent literals deny, justified by
+/// the clause $x \ge \ell \lor \text{antecedents}$.
+fun tighten_lower : ℕ → hint → ℕ → ℤ → clause ℕ → ledger × progress → ledger × progress where
+  tighten_lower i h x l antecedents (led, Clash path refs atoms) = (led, Clash path refs atoms)
+| tighten_lower i h x l antecedents (led, Settled domains path changed) =
+    (if (case lower_limit (limits domains x) of Nothing ⇒ False | Just (known, j) ⇒ l ≤? known) then
+       (led, Settled domains path changed)
+     else
+       (let (numbered, p) = atom_number led x l in
+        let (explained, r) = justify numbered (Explained i h (Positive p # antecedents)) in
+        settle_lower x l p [Given r] [literal_index a | a ← antecedents] (explained, Settled domains path changed)))
+
+/// Lower the upper bound of $x$ to $u$, justified by the clause
+/// $x \le u \lor \text{antecedents}$.
+fun tighten_upper : ℕ → hint → ℕ → ℤ → clause ℕ → ledger × progress → ledger × progress where
+  tighten_upper i h x u antecedents (led, Clash path refs atoms) = (led, Clash path refs atoms)
+| tighten_upper i h x u antecedents (led, Settled domains path changed) =
+    (if (case upper_limit (limits domains x) of Nothing ⇒ False | Just (known, k) ⇒ known ≤? u) then
+       (led, Settled domains path changed)
+     else
+       (let (numbered, p) = atom_number led x (u + 1) in
+        let (explained, r) = justify numbered (Explained i h (Negative p # antecedents)) in
+        settle_upper x u p [Given r] [literal_index a | a ← antecedents] (explained, Settled domains path changed)))
+
+/// The smallest value of the term $c x$ at a node, with the literal denying
+/// the bound it uses: the lower bound when $c \ge 0$, the upper bound when
+/// $c < 0$.
+fun term_floor : Array.array domain → ℤ × ℕ → maybe (ℤ × literal ℕ) where
+  term_floor domains (c, x) =
+    (if 0 ≤? c then
+       (case lower_limit (limits domains x) of
+          Nothing ⇒ Nothing
+        | Just (l, j) ⇒ Just (c ⋅ l, Negative j))
+     else
+       (case upper_limit (limits domains x) of
+          Nothing ⇒ Nothing
+        | Just (u, k) ⇒ Just (c ⋅ u, Positive k)))
+
+/// The sum of the known smallest values of terms, the literals denying their
+/// bounds, and the number of terms without one.
+fun summarise : list ((ℤ × ℕ) × maybe (ℤ × literal ℕ)) → ℤ × clause ℕ × ℕ where
+  summarise [] = (0, [], 0)
+| summarise ((t, f) # rest) =
+    (let (total, antecedents, unknown) = summarise rest in
+     case f of
+       Nothing ⇒ (total, antecedents, Suc unknown)
+     | Just (m, l) ⇒ (m + total, l # antecedents, unknown))
+
+/// Bound the variable of the term $c x$ so that $c x + r \le b$, where $r$
+/// is a lower bound on the sum of the remaining terms. Use $x \le \lfloor (b-r)/c
+/// \rfloor$ when $c > 0$, and $x \ge \lceil (r - b) / {-c} \rceil$ when
+/// $c < 0$.
+def bound_term : ℕ → ℤ → ℤ → ℤ → ℕ → clause ℕ → ledger × progress → ledger × progress where
+  bound_term i b rest c x antecedents state =
+    (if 0 <? c then tighten_upper i Direct x (Floored.floored_quotient (b - rest) c) antecedents state
+     else if c <? 0 then tighten_lower i Direct x (- Floored.floored_quotient (b - rest) (- c)) antecedents state
+     else state)
+
+/// Bound a variable whenever the other terms all have known lower bounds.
+fun linear_steps : ℕ → ℤ → ℤ → ℕ → clause ℕ → list ((ℤ × ℕ) × maybe (ℤ × literal ℕ)) →
+    ledger × progress → ledger × progress where
+  linear_steps i b total unknown antecedents [] state = state
+| linear_steps i b total unknown antecedents (((c, x), f) # rest) state =
+    (let next =
+       (case f of
+          Nothing ⇒ (if unknown == 1 then bound_term i b total c x antecedents state else state)
+        | Just (m, l) ⇒ (if unknown == 0 then bound_term i b (total - m) c x antecedents state else state)) in
+     linear_steps i b total unknown antecedents rest next)
+
+/// Narrow the bounds of the variables of $\sum_i c_i x_i \le b$ at
+/// position $i$. Report a conflict if the sum of the termwise lower bounds
+/// exceeds $b$. Otherwise try to tighten individual bounds.
+fun narrow_linear : ℕ → list (ℤ × ℕ) → ℤ → ledger × progress → ledger × progress where
+  narrow_linear i terms b (led, Clash path refs atoms) = (led, Clash path refs atoms)
+| narrow_linear i terms b (led, Settled domains path changed) =
+    (let floors = [(t, term_floor domains t) | t ← terms] in
+     let (total, antecedents, unknown) = summarise floors in
+     if (unknown == 0) && (b <? total) then clash i Direct antecedents (led, Settled domains path changed)
+     else linear_steps i b total unknown antecedents floors (led, Settled domains path changed))
+
+/// The listed variables bounded on both sides at a node, each with its
+/// lower bound and atom and its upper bound and atom.
+fun spans : Array.array domain → list ℕ → list (ℕ × ℤ × ℕ × ℤ × ℕ) where
+  spans domains [] = []
+| spans domains (x # xs) =
+    (case (lower_limit (limits domains x), upper_limit (limits domains x)) of
+       (Just (l, j), Just (u, k)) ⇒ (x, l, j, u, k) # spans domains xs
+     | _ ⇒ spans domains xs)
+
+/// The variables whose spans lie inside the interval $[a, b]$, with the
+/// clause denying their bounds.
+fun inside_interval : ℤ → ℤ → list (ℕ × ℤ × ℕ × ℤ × ℕ) → list ℕ × clause ℕ where
+  inside_interval a b [] = ([], [])
+| inside_interval a b ((x, l, j, u, k) # rest) =
+    (let (insiders, c) = inside_interval a b rest in
+     if (a ≤? l) && (u ≤? b) then (x # insiders, Negative j # Positive k # c) else (insiders, c))
+
+/// The outcome of filtering the lower bounds of pairwise different
+/// integers taking values in given intervals: an interval $[a, b]$ holding
+/// more of the given intervals than it has values, or the lower bounds to
+/// raise, each as the position of its interval and a Hall interval
+/// $[a, b]$ holding its lower bound, which it rises past.
+data hall_filter
+  = Overfull ℤ ℤ
+  | Raised (list (ℕ × ℤ × ℤ))
+
+/// The entry of an array of naturals at an index, or $0$ beyond it.
+def read_natural : Array.array ℕ → ℕ → ℕ where
+  read_natural t i = default 0 (Array.get t i)
+
+/// The entry of an array of integers at an index, or $0$ beyond it.
+def read_integer : Array.array ℤ → ℕ → ℤ where
+  read_integer t i = default 0 (Array.get t i)
+
+/// Follow the pointers of a forest from $i$ to the right, to an index whose
+/// pointer does not lead further right, in at most the given number of
+/// steps.
+fun rightmost : ℕ → Array.array ℕ → ℕ → ℕ where
+  rightmost Zero t i = i
+| rightmost (Suc fuel) t i =
+    (if i <? read_natural t i then rightmost fuel t (read_natural t i) else i)
+
+/// Point every index on the path of pointers from $k$ up to, but not
+/// including, $stop$ at $target$, in at most the given number of steps:
+/// the path compression of a union-find structure.
+fun compress : ℕ → Array.array ℕ → ℕ → ℕ → ℕ → Array.array ℕ where
+  compress Zero t k stop target = t
+| compress (Suc fuel) t k stop target =
+    (if k == stop then t else compress fuel (Array.set t k target) (read_natural t k) stop target)
+
+/// Rank the bounds of intervals, given the events of their lower bounds
+/// $\ell$ and of one more than their upper bounds $u + 1$ in increasing
+/// order, the lower bounds first among equals: the distinct values in
+/// increasing order after the given ones, closed by a sentinel two above
+/// the last, and the ranks of each interval's two bounds among them.
+fun rank_bounds : list (ℤ × bool × ℕ) → ℤ → ℕ → Array.array ℤ → Array.array ℕ → Array.array ℕ →
+    Array.array ℤ × Array.array ℕ × Array.array ℕ where
+  rank_bounds [] last count bounds lows highs = (Array.push bounds (last + 2), lows, highs)
+| rank_bounds ((v, high, p) # events) last count bounds lows highs =
+    (let fresh = notb (v == last) in
+     let rank = (if fresh then Suc count else count) in
+     let extended = (if fresh then Array.push bounds v else bounds) in
+     if high then rank_bounds events v rank extended lows (Array.set highs p rank)
+     else rank_bounds events v rank extended (Array.set lows p rank) highs)
+
+/// Visit the intervals at the listed positions in increasing order of
+/// their upper bounds, matching each to the least free value at least its
+/// lower bound. The ranked bounds cut the values into blocks: $t$ points
+/// from each full block to the next block with a free value, and from that
+/// block to the left end of the run of blocks it closes; $d$ counts the
+/// free values of each block; and $h$ points from each rank inside a Hall
+/// interval to its right end, and from that end to the left of the
+/// interval. An interval matched beyond its upper bound closes an interval
+/// with more intervals inside it than values; an interval whose lower bound
+/// lies inside a Hall interval found so far is raised past it; and an
+/// interval matched to the last value its upper bound allows closes a new
+/// Hall interval.
+fun match_intervals : ℕ → Array.array ℤ → Array.array ℕ → Array.array ℕ → list ℕ → Array.array ℕ →
+    Array.array ℕ → Array.array ℤ → list (ℕ × ℤ × ℤ) → hall_filter where
+  match_intervals fuel bounds lows highs [] t h d raised = Raised raised
+| match_intervals fuel bounds lows highs (p # rest) t h d raised =
+    (let x = read_natural lows p in
+     let y = read_natural highs p in
+     let z = rightmost fuel t (Suc x) in
+     let j = read_natural t z in
+     let free = read_integer d z - 1 in
+     let taken = Array.set d z free in
+     let (merged, root) =
+       (if free == 0 then
+          (let pointed = Array.set t z (Suc z) in
+           let next = rightmost fuel pointed (Suc z) in
+           (Array.set pointed next j, next))
+        else (t, z)) in
+     let compressed = compress fuel merged (Suc x) root root in
+     let room = read_integer taken root in
+     let span = read_integer bounds root - read_integer bounds y in
+     if room <? span then Overfull (read_integer bounds j) (read_integer bounds y - 1)
+     else
+       (let (jumped, found) =
+          (if x <? read_natural h x then
+             (let w = rightmost fuel h (read_natural h x) in
+              let start = read_integer bounds (Suc (read_natural h w)) in
+              (compress fuel h x w w, (p, start, read_integer bounds w - 1) # raised))
+           else (h, raised)) in
+        let marked =
+          (if room == span then
+             Array.set (compress fuel jumped (read_natural jumped y) (j - 1) y) y (j - 1)
+           else jumped) in
+        match_intervals fuel bounds lows highs rest compressed marked taken found))
+
+/// The interval positions and bound events of intervals, ordered by a
+/// bound.
+def bound_order : list (ℤ × bool × ℕ) → list (ℤ × bool × ℕ) where
+  bound_order events = sort_by (λ(a, s, p) (b, r, q). a ≤? b) events
+
+/// Filter the lower bounds of pairwise different integers taking values in
+/// the listed intervals $[\ell, u]$, by the algorithm of López-Ortiz,
+/// Quimper, Tromp and van Beek (2003): sort the bounds, then match the
+/// intervals greedily in increasing order of their upper bounds, finding
+/// the Hall intervals by union-find with path compression.
+def filter_lower : list (ℤ × ℤ) → hall_filter where
+  filter_lower intervals =
+    (case intervals of
+       [] ⇒ Raised []
+     | (first, top) # others ⇒
+         (let numbered = zip [0 ..< length intervals] intervals in
+          let lows = bound_order [(l, False, p) | (p, (l, u)) ← numbered] in
+          let highs = bound_order [(u + 1, True, p) | (p, (l, u)) ← numbered] in
+          let start = (case lows of [] ⇒ first | (l, s, p) # more ⇒ l) - 2 in
+          let (bounds, low_ranks, high_ranks) =
+            rank_bounds (merge_by (λ(a, s, p) (b, r, q). a ≤? b) lows highs) start 0
+              (Array.Array [start]) (Array.make (length intervals) 0)
+              (Array.make (length intervals) 0) in
+          let size = Array.length bounds in
+          let blocks = Array.Array [i - 1 | i ← [0 ..< size]] in
+          let halls = Array.Array [i - 1 | i ← [0 ..< size]] in
+          let widths = [read_integer bounds i - read_integer bounds (i - 1) | i ← [1 ..< size]] in
+          let order = [p | (u, s, p) ← highs] in
+          let free = Array.Array (0 # widths) in
+          match_intervals (Suc size) bounds low_ranks high_ranks order blocks halls free []))
+
+/// Record a conflict of the all-different constraint at position $i$ in
+/// the interval $[a, b]$, when more spans lie inside it than it has
+/// values, explained by the Hall interval $[a, a + m)$ for one fewer than
+/// their number $m + 1$.
+def overfull : ℕ → ℤ → ℤ → list (ℕ × ℤ × ℕ × ℤ × ℕ) → ledger × progress → ledger × progress where
+  overfull i a b given state =
+    (let (insiders, c) = inside_interval a b given in
+     case length insiders of
+       Zero ⇒ state
+     | Suc m ⇒ (if b - a + 1 <? Integer.of_nat (Suc m) then clash i (Hall a m) c state else state))
+
+/// Move a bound of the span of $y$ out of the interval $[a, b]$, which $n$
+/// spans whose bounds the clause $c$ denies fill, as the all-different
+/// constraint at position $i$ requires: a lower bound inside it rises past
+/// $b$, or, for an upper bound, an upper bound inside it falls below $a$.
+fun evict : ℕ → bool → ℤ → ℤ → ℕ → clause ℕ → ℕ × ℤ × ℕ × ℤ × ℕ → ledger × progress →
+    ledger × progress where
+  evict i upper a b n c (y, l, j, u, k) state =
+    (if upper then
+       (if (a ≤? u) && (u ≤? b) && (l <? a) then
+          tighten_upper i (Hall a n) y (a - 1) (Positive k # c) state
+        else state)
+     else if (a ≤? l) && (l ≤? b) && (b <? u) then
+       tighten_lower i (Hall a n) y (b + 1) (Negative j # c) state
+     else state)
+
+/// The number of spans inside the interval $[a, b]$ and the clause denying
+/// their bounds, reusing those of the last interval when it is the same.
+def fill : ℤ → ℤ → list (ℕ × ℤ × ℕ × ℤ × ℕ) → maybe (ℤ × ℤ × ℕ × clause ℕ) → ℕ × clause ℕ where
+  fill a b given last =
+    (case last of
+       Just (low, high, n, c) ⇒
+         (if (low == a) && (high == b) then (n, c)
+          else (let (insiders, d) = inside_interval a b given in (length insiders, d)))
+     | Nothing ⇒ (let (insiders, d) = inside_interval a b given in (length insiders, d)))
+
+/// Move the bounds of the spans at the listed positions out of their Hall
+/// intervals $[a, b]$, listed in order of their intervals, so that each is
+/// counted and explained once by the spans inside it; an interval those
+/// spans do not fill moves nothing.
+fun evict_all : ℕ → bool → list (ℕ × ℤ × ℕ × ℤ × ℕ) → Array.array (ℕ × ℤ × ℕ × ℤ × ℕ) →
+    list (ℕ × ℤ × ℤ) → maybe (ℤ × ℤ × ℕ × clause ℕ) → ledger × progress → ledger × progress where
+  evict_all i upper given indexed [] last state = state
+| evict_all i upper given indexed ((p, a, b) # rest) last state =
+    (let (n, c) = fill a b given last in
+     let next =
+       (case Array.get indexed p of
+          Nothing ⇒ state
+        | Just s ⇒
+            (if Integer.of_nat n == b - a + 1 then evict i upper a b n c s state else state)) in
+     evict_all i upper given indexed rest (Just (a, b, n, c)) next)
+
+/// Order moves of bounds by their intervals.
+def interval_order : list (ℕ × ℤ × ℤ) → list (ℕ × ℤ × ℤ) where
+  interval_order moves = sort_by (λ(p, a, b) (q, c, d). (a <? c) || ((a == c) && (b ≤? d))) moves
+
+/// Narrow the bounds of the all-different constraint over $xs$ at position
+/// $i$ by its Hall intervals, which [`filter_lower`] finds for the lower
+/// bounds from the spans of the variables and for the upper bounds from
+/// their negations: a conflict, or the lower and then the upper bounds
+/// moved out of Hall intervals.
+fun narrow_all_different : ℕ → list ℕ → ledger × progress → ledger × progress where
+  narrow_all_different i xs (led, Clash path refs atoms) = (led, Clash path refs atoms)
+| narrow_all_different i xs (led, Settled domains path changed) =
+    (let given = spans domains xs in
+     let state = (led, Settled domains path changed) in
+     case filter_lower [(l, u) | (x, l, j, u, k) ← given] of
+       Overfull a b ⇒ overfull i a b given state
+     | Raised lowers ⇒
+         (case filter_lower [(- u, - l) | (x, l, j, u, k) ← given] of
+            Overfull a b ⇒ overfull i (- b) (- a) given state
+          | Raised uppers ⇒
+              (let indexed = Array.Array given in
+               let raised = evict_all i False given indexed (interval_order lowers) Nothing state in
+               let lowered = interval_order [(p, - b, - a) | (p, a, b) ← uppers] in
+               evict_all i True given indexed lowered Nothing raised)))
+
+/// Bound each listed variable between $0$ and $m$, as the constraint at
+/// position $i$ requires.
+fun narrow_range : ℕ → ℤ → list ℕ → ledger × progress → ledger × progress where
+  narrow_range i m [] state = state
+| narrow_range i m (x # xs) state = narrow_range i m xs (tighten_upper i Direct x m [] (tighten_lower i Direct x 0 [] state))
+
+/// The values at a position of the rows of a table that reach it.
+fun column : ℕ → list (list ℤ) → list ℤ where
+  column p [] = []
+| column p (row # rows) =
+    (case nth row p of
+       Nothing ⇒ column p rows
+     | Just v ⇒ v # column p rows)
+
+/// The smallest of a value and a list of values.
+fun smallest : ℤ → list ℤ → ℤ where
+  smallest m [] = m
+| smallest m (v # vs) = smallest (if v <? m then v else m) vs
+
+/// The largest of a value and a list of values.
+fun largest : ℤ → list ℤ → ℤ where
+  largest m [] = m
+| largest m (v # vs) = largest (if m <? v then v else m) vs
+
+/// The literal denying the bound of $x$ that excludes the value $v$ at a
+/// node, if a bound does.
+def exclusion : Array.array domain → ℕ → ℤ → maybe (literal ℕ) where
+  exclusion domains x v =
+    (let d = limits domains x in
+     let above =
+       (case upper_limit d of
+          Just (u, k) ⇒ (if u <? v then Just (Positive k) else Nothing)
+        | Nothing ⇒ Nothing) in
+     case lower_limit d of
+       Just (l, j) ⇒ (if v <? l then Just (Negative j) else above)
+     | Nothing ⇒ above)
+
+/// Return `Nothing` if the row has the right length and all entries satisfy
+/// their bounds. Otherwise report the first excluded entry by negating its
+/// bound, or return an empty clause if a length mismatch is detected first.
+fun row_exclusion : Array.array domain → list ℕ → list ℤ → maybe (clause ℕ) where
+  row_exclusion domains [] [] = Nothing
+| row_exclusion domains [] (v # values) = Just []
+| row_exclusion domains (x # xs) [] = Just []
+| row_exclusion domains (x # xs) (v # values) =
+    (case exclusion domains x v of
+       Just l ⇒ Just [l]
+     | Nothing ⇒ row_exclusion domains xs values)
+
+/// The rows of a table that the bounds of its variables allow, with the
+/// clause denying the bounds that exclude the others.
+fun supported_rows : Array.array domain → list ℕ → list (list ℤ) → list (list ℤ) × clause ℕ where
+  supported_rows domains xs [] = ([], [])
+| supported_rows domains xs (row # rows) =
+    (let (supported, c) = supported_rows domains xs rows in
+     case row_exclusion domains xs row of
+       Nothing ⇒ (row # supported, c)
+     | Just denied ⇒ (supported, denied ++ c))
+
+/// Bound each variable of a table at position $i$, from column $p$ on, by
+/// the smallest and largest values of its column among the allowed rows,
+/// given the clause excluding the other rows.
+fun narrow_columns : ℕ → list (list ℤ) → clause ℕ → ℕ → list ℕ → ledger × progress → ledger × progress where
+  narrow_columns i rows c p [] state = state
+| narrow_columns i rows c p (x # xs) state =
+    (case column p rows of
+       [] ⇒ state
+     | v # vs ⇒
+         narrow_columns i rows c (Suc p) xs (tighten_upper i Direct x (largest v vs) c (tighten_lower i Direct x (smallest v vs) c state)))
+
+/// Narrow the bounds of the variables $xs$ of the table at position $i$ to
+/// the rows their bounds allow: no allowed row is a conflict.
+fun narrow_table : ℕ → list ℕ → list (list ℤ) → ledger × progress → ledger × progress where
+  narrow_table i xs rows (led, Clash path refs atoms) = (led, Clash path refs atoms)
+| narrow_table i xs rows (led, Settled domains path changed) =
+    (let (supported, c) = supported_rows domains xs rows in
+     case supported of
+       [] ⇒ clash i Direct (deduplicate c) (led, Settled domains path changed)
+     | _ ⇒ narrow_columns i supported (deduplicate c) 0 xs (led, Settled domains path changed))
+
+/// The positions from $p$ on of a list of variables, with the variables,
+/// that lie between $\ell$ and $u$.
+fun positions : ℤ → ℤ → ℕ → list ℕ → list (ℕ × ℕ) where
+  positions l u p [] = []
+| positions l u p (z # zs) =
+    (if (l ≤? Integer.of_nat p) && (Integer.of_nat p ≤? u) then (p, z) # positions l u (Suc p) zs
+     else positions l u (Suc p) zs)
+
+/// The clause denying the bounds that separate $y$ and $z$ at a node, one
+/// entirely below the other, if they do.
+def separation : Array.array domain → ℕ → ℕ → maybe (clause ℕ) where
+  separation domains y z =
+    (let dy = limits domains y in
+     let dz = limits domains z in
+     let above =
+       (case (upper_limit dy, lower_limit dz) of
+          (Just (u, k), Just (l, j)) ⇒ (if u <? l then Just [Positive k; Negative j] else Nothing)
+        | _ ⇒ Nothing) in
+     case (upper_limit dz, lower_limit dy) of
+       (Just (u, k), Just (l, j)) ⇒ (if u <? l then Just [Positive k; Negative j] else above)
+     | _ ⇒ above)
+
+/// The first of the listed positions whose variable the bounds of $y$ do
+/// not separate from $y$, with the clause denying the bounds that separate
+/// the positions before it.
+fun first_open : Array.array domain → ℕ → list (ℕ × ℕ) → maybe ℕ × clause ℕ where
+  first_open domains y [] = (Nothing, [])
+| first_open domains y ((p, z) # rest) =
+    (case separation domains y z of
+       Nothing ⇒ (Just p, [])
+     | Just c ⇒
+         (let (found, more) = first_open domains y rest in
+          (found, c ++ more)))
+
+/// The least lower bound of the listed variables at a node, with the
+/// clause denying their lower bounds, if each has one.
+fun least_lower : Array.array domain → list (ℕ × ℕ) → maybe (ℤ × clause ℕ) where
+  least_lower domains [] = Nothing
+| least_lower domains ((p, z) # rest) =
+    (case lower_limit (limits domains z) of
+       Nothing ⇒ Nothing
+     | Just (l, j) ⇒
+         (case rest of
+            [] ⇒ Just (l, [Negative j])
+          | _ ⇒
+              (case least_lower domains rest of
+                 Nothing ⇒ Nothing
+               | Just (m, c) ⇒ Just ((if l <? m then l else m), Negative j # c))))
+
+/// The greatest upper bound of the listed variables at a node, with the
+/// clause denying their upper bounds, if each has one.
+fun greatest_upper : Array.array domain → list (ℕ × ℕ) → maybe (ℤ × clause ℕ) where
+  greatest_upper domains [] = Nothing
+| greatest_upper domains ((p, z) # rest) =
+    (case upper_limit (limits domains z) of
+       Nothing ⇒ Nothing
+     | Just (u, k) ⇒
+         (case rest of
+            [] ⇒ Just (u, [Positive k])
+          | _ ⇒
+              (case greatest_upper domains rest of
+                 Nothing ⇒ Nothing
+               | Just (m, c) ⇒ Just ((if m <? u then u else m), Positive k # c))))
+
+/// Narrow the element constraint $y = z_k$ at position $i$, whose index
+/// lies between $\ell$ and $u$ by the atoms numbered $j$ and $h$, with the
+/// given positions in that range. The index rises to the first position
+/// whose variable the bounds of $y$ do not separate from $y$ and falls to
+/// the last; no such position is a conflict. The bounds of $y$ widen no
+/// further than those of the variables at the positions, and a single
+/// position bounds its variable by those of $y$.
+def element_steps : ℕ → ℕ → ℕ → ℤ → ℕ → ℤ → ℕ → list (ℕ × ℕ) → ledger × progress → ledger × progress where
+  element_steps i k y l j u h candidates state =
+    (case state of
+       (led, Clash path refs atoms) ⇒ state
+     | (led, Settled domains path changed) ⇒
+         (let index = [Negative j; Positive h] in
+          let (first, before) = first_open domains y candidates in
+          let (last, after) = first_open domains y (reverse candidates) in
+          case (first, last) of
+            (Just p, Just q) ⇒
+              (let indexed =
+                 tighten_upper i Direct k (Integer.of_nat q) (Positive h # deduplicate after)
+                   (tighten_lower i Direct k (Integer.of_nat p) (Negative j # deduplicate before) state) in
+               let from_below =
+                 (case least_lower domains candidates of
+                    Nothing ⇒ indexed
+                  | Just (m, c) ⇒ tighten_lower i Direct y m (index ++ c) indexed) in
+               let from_above =
+                 (case greatest_upper domains candidates of
+                    Nothing ⇒ from_below
+                  | Just (m, c) ⇒ tighten_upper i Direct y m (index ++ c) from_below) in
+               case candidates of
+                 [(r, z)] ⇒
+                   (let dy = limits domains y in
+                    let raised =
+                      (case lower_limit dy of
+                         Nothing ⇒ from_above
+                       | Just (ly, jy) ⇒ tighten_lower i Direct z ly (index ++ [Negative jy]) from_above) in
+                    case upper_limit dy of
+                      Nothing ⇒ raised
+                    | Just (uy, ky) ⇒ tighten_upper i Direct z uy (index ++ [Positive ky]) raised)
+               | _ ⇒ from_above)
+          | _ ⇒ clash i Direct (index ++ deduplicate before) state))
+
+/// Narrow the element constraint $y = z_k$ at position $i$ once its index
+/// is bounded on both sides, when the index, $y$ and the listed variables
+/// are distinct.
+fun narrow_element : ℕ → ℕ → list ℕ → ℕ → ledger × progress → ledger × progress where
+  narrow_element i k zs y (led, Clash path refs atoms) = (led, Clash path refs atoms)
+| narrow_element i k zs y (led, Settled domains path changed) =
+    (let state = (led, Settled domains path changed) in
+     let d = limits domains k in
+     case (lower_limit d, upper_limit d) of
+       (Just (l, j), Just (u, h)) ⇒
+         (if length (deduplicate (k # y # zs)) == Suc (Suc (length zs)) then
+            element_steps i k y l j u h (positions l u 0 zs) state
+          else state)
+     | _ ⇒ state)
+
+/// Following fixed successors can close a cycle or reach a node with an
+/// undetermined successor. Both results include the clause negating the
+/// bounds used. Other outcomes give `Astray` without a clause.
+data route
+  = Closed (list ℕ) (clause ℕ)
+  | Open (list ℕ) (clause ℕ) ℕ
+  | Astray
+
+/// Follow fixed successors of the circuit over $xs$ from node $s$, at most
+/// the given number of steps, having visited the listed nodes, newest
+/// first, and reached the current node.
+fun follow : Array.array domain → list ℕ → ℕ → ℕ → ℕ → list ℕ → clause ℕ → route where
+  follow domains xs s Zero current visited c = Astray
+| follow domains xs s (Suc steps) current visited c =
+    (case nth xs current of
+       Nothing ⇒ Astray
+     | Just x ⇒
+         (case fixed_value (limits domains x) of
+            Nothing ⇒ Open (reverse visited) c current
+          | Just (t, j, k) ⇒
+              (let fixed = Negative j # Positive k # c in
+               let next = natural_part t in
+               if t == Integer.of_nat s then Closed (reverse visited) fixed
+               else if (t <? 0) || (Integer.of_nat (length xs) ≤? t) || contains next visited then Astray
+               else follow domains xs s steps next (next # visited) fixed)))
+
+/// Rule out subtours of the circuit over $xs$ at position $i$ from each
+/// listed node: a cycle of fixed successors through fewer than all nodes
+/// is a conflict, and a path of fixed successors through fewer than all
+/// nodes cannot close, so the successor of its last node moves off its
+/// first node where that is a bound.
+fun close_paths : ℕ → list ℕ → list ℕ → ledger × progress → ledger × progress where
+  close_paths i xs [] state = state
+| close_paths i xs (s # starts) state =
+    (case state of
+       (led, Clash path refs atoms) ⇒ state
+     | (led, Settled domains path changed) ⇒
+         (let n = length xs in
+          let next =
+            (case follow domains xs s n s [s] [] of
+               Closed cycle c ⇒ (if length cycle <? n then clash i (Subtour cycle) c state else state)
+             | Open nodes c w ⇒
+                 (if length nodes <? n then
+                    (case nth xs w of
+                       Nothing ⇒ state
+                     | Just x ⇒
+                         (let d = limits domains x in
+                          let v = Integer.of_nat s in
+                          let at_upper =
+                            (case upper_limit d of
+                               Just (u, k) ⇒ (if u == v then tighten_upper i (Subtour nodes) x (v - 1) (Positive k # c) state else state)
+                             | Nothing ⇒ state) in
+                          case lower_limit d of
+                            Just (l, j) ⇒ (if l == v then tighten_lower i (Subtour nodes) x (v + 1) (Negative j # c) state else at_upper)
+                          | Nothing ⇒ at_upper))
+                  else state)
+             | Astray ⇒ state) in
+          close_paths i xs starts next))
+
+/// A task of a scheduling constraint at a node, its start variable bounded
+/// on both sides.
+structure bounded_task = BoundedTask
+  /// Its position in the constraint.
+  position : ℕ,
+  /// The task, starting at its variable.
+  item : Scheduling.task ℕ,
+  /// The lower bound $\ell$ of its start.
+  earliest : ℤ,
+  /// The number of the atom $x \ge \ell$.
+  earliest_atom : ℕ,
+  /// The upper bound $u$ of its start.
+  latest : ℤ,
+  /// The number of the atom $x \ge u + 1$.
+  latest_atom : ℕ
+
+/// The tasks of a list, the first at position $k$, whose start variables
+/// are bounded on both sides at a node.
+fun bounded_tasks : Array.array domain → ℕ → list (Scheduling.task ℕ) → list bounded_task where
+  bounded_tasks domains k [] = []
+| bounded_tasks domains k (w # rest) =
+    (let d = limits domains (Scheduling.start w) in
+     case (lower_limit d, upper_limit d) of
+       (Just (l, j), Just (u, m)) ⇒ BoundedTask k w l j u m # bounded_tasks domains (Suc k) rest
+     | _ ⇒ bounded_tasks domains (Suc k) rest)
+
+/// The time at which a task completes when it starts as early as its
+/// bounds allow.
+def earliest_completion : bounded_task → ℤ where
+  earliest_completion b = earliest b + Integer.of_nat (Scheduling.duration (item b))
+
+/// The time at which a task completes when it starts as late as its bounds
+/// allow.
+def latest_completion : bounded_task → ℤ where
+  latest_completion b = latest b + Integer.of_nat (Scheduling.duration (item b))
+
+/// The total duration of tasks.
+fun total_duration : list bounded_task → ℕ where
+  total_duration [] = 0
+| total_duration (b # rest) = Scheduling.duration (item b) + total_duration rest
+
+/// The clause denying the bounds of the starts of tasks.
+fun denial : list bounded_task → clause ℕ where
+  denial [] = []
+| denial (b # rest) = Negative (earliest_atom b) # Positive (latest_atom b) # denial rest
+
+/// The tasks whose bounds make them start at or after $\ell$ and complete
+/// by $h$.
+def within : ℤ → ℤ → list bounded_task → list bounded_task where
+  within low high bs = filter (λb. (low ≤? earliest b) && (latest_completion b ≤? high)) bs
+
+/// Edge finding with the tasks inside the window $[\ell, h]$, of $n$ units,
+/// which last $e$ units and whose bounds the clause $c$ denies: a task that
+/// does not fit beside them must complete after $h$ when it starts no
+/// earlier than $\ell$, and start before $\ell$ when it completes by $h$,
+/// each explained by the window.
+def edge_step : ℕ → ℤ → ℤ → ℕ → ℕ → clause ℕ → ledger × progress → bounded_task → ledger × progress where
+  edge_step i low high n e c state b =
+    (let p = Scheduling.duration (item b) in
+     let x = Scheduling.start (item b) in
+     let crowded = n <? e + p in
+     let raised =
+       (if crowded && (low ≤? earliest b) && (high <? latest_completion b) then
+          tighten_lower i (Window low n) x (high - Integer.of_nat p + 1) (Negative (earliest_atom b) # c) state
+        else state) in
+     if crowded && (earliest b <? low) && (latest_completion b ≤? high) then
+       tighten_upper i (Window low n) x (low - 1) (Positive (latest_atom b) # c) raised
+     else raised)
+
+/// Overload checking and edge finding in the window $[\ell, h]$ for the
+/// tasks without overlap at position $i$: a conflict when the tasks placed
+/// inside it last longer than it, and otherwise [`edge_step`] for each
+/// task.
+fun window_steps : ℕ → list bounded_task → ledger × progress → ℤ × ℤ → ledger × progress where
+  window_steps i bs state (low, high) =
+    (let insiders = within low high bs in
+     let e = total_duration insiders in
+     let c = denial insiders in
+     let n = natural_part (high - low) in
+     if n <? e then clash i (Window low n) c state
+     else foldl (edge_step i low high n e c) state bs)
+
+/// Raise the start of a task past the other tasks that start no earlier
+/// than $\ell$ and complete, at the latest, no later than it completes at
+/// the earliest: they run before it starts, so it starts no earlier than
+/// $\ell$ plus their total duration.
+def before_step : ℕ → list bounded_task → bounded_task → ledger × progress → ℤ → ledger × progress where
+  before_step i bs b state low =
+    (let preceding =
+       filter (λk. notb (position k == position b) && (low ≤? earliest k) &&
+                     (latest_completion k ≤? earliest_completion b)) bs in
+     let e = Integer.of_nat (total_duration preceding) in
+     if (0 <? e) && (earliest b <? low + e) then
+       tighten_lower i (Before (position b) low) (Scheduling.start (item b)) (low + e)
+         (Negative (earliest_atom b) # denial preceding) state
+     else state)
+
+/// Lower the start of a task before the other tasks that start no earlier
+/// than it can at the latest and complete by $h$: they run after it
+/// completes, so it completes no later than $h$ less their total duration.
+def after_step : ℕ → list bounded_task → bounded_task → ledger × progress → ℤ → ledger × progress where
+  after_step i bs b state high =
+    (let following =
+       filter (λk. notb (position k == position b) && (latest b ≤? earliest k) && (latest_completion k ≤? high)) bs in
+     let e = Integer.of_nat (total_duration following) in
+     let bound = high - Integer.of_nat (Scheduling.duration (item b)) - e in
+     if (0 <? e) && (bound <? latest b) then
+       tighten_upper i (After (position b) high) (Scheduling.start (item b)) bound
+         (Positive (latest_atom b) # denial following) state
+     else state)
+
+/// Narrow the starts of the tasks without overlap at position $i$: overload
+/// checking and edge finding in each window from an earliest start to a
+/// later latest completion of the tasks ([`window_steps`]), then detectable
+/// precedences from each earliest start ([`before_step`]) and to each
+/// latest completion ([`after_step`]).
+fun narrow_no_overlap : ℕ → list (Scheduling.task ℕ) → ledger × progress → ledger × progress where
+  narrow_no_overlap i tasks (led, Clash path refs atoms) = (led, Clash path refs atoms)
+| narrow_no_overlap i tasks (led, Settled domains path changed) =
+    (let bs = bounded_tasks domains 0 tasks in
+     let lows = deduplicate [earliest b | b ← bs] in
+     let highs = deduplicate [latest_completion b | b ← bs] in
+     let windows = filter (λ(low, high). low <? high) (concat [[(low, high) | high ← highs] | low ← lows]) in
+     let edged = foldl (window_steps i bs) (led, Settled domains path changed) windows in
+     let raised = foldl (λstate b. foldl (before_step i bs b) state lows) edged bs in
+     foldl (λstate b. foldl (after_step i bs b) state highs) raised bs)
+
+/// Whether a task runs at time $t$ whatever start its bounds allow: $t$
+/// lies in its compulsory part, from its latest start to its earliest
+/// completion.
+def compulsory_at : ℤ → bounded_task → bool where
+  compulsory_at t b = (latest b ≤? t) && (t <? earliest_completion b)
+
+/// The total demand of tasks.
+fun total_demand : list bounded_task → ℕ where
+  total_demand [] = 0
+| total_demand (b # rest) = Scheduling.demand (item b) + total_demand rest
+
+/// Time tabling of a task at time $t$: when its demand added to those of
+/// the other tasks that must run at $t$ exceeds the capacity, it cannot
+/// run at $t$, so it starts after $t$ if it would run then at its earliest
+/// start, and completes by $t$ if it would run then at its latest start,
+/// each explained by the instant $t$.
+def instant_step : ℕ → ℕ → list bounded_task → ℤ → ledger × progress → bounded_task → ledger × progress where
+  instant_step i capacity bs t state b =
+    (let others = filter (λk. notb (position k == position b) && compulsory_at t k) bs in
+     if capacity <? total_demand others + Scheduling.demand (item b) then
+       (let x = Scheduling.start (item b) in
+        let raised =
+          (if (earliest b ≤? t) && (t <? earliest_completion b) then
+             tighten_lower i (Instant t) x (t + 1) (Negative (earliest_atom b) # denial others) state
+           else state) in
+        if (latest b ≤? t) && (t <? latest_completion b) then
+          tighten_upper i (Instant t) x (t - Integer.of_nat (Scheduling.duration (item b)))
+            (Positive (latest_atom b) # denial others) raised
+        else raised)
+     else state)
+
+/// Time tabling at time $t$ for the tasks at position $i$ on a resource of
+/// the given capacity: a conflict when the tasks that must run at $t$
+/// overload it, and otherwise [`instant_step`] for each task.
+def instant_steps : ℕ → ℕ → list bounded_task → ledger × progress → ℤ → ledger × progress where
+  instant_steps i capacity bs state t =
+    (let forced = filter (compulsory_at t) bs in
+     if capacity <? total_demand forced then clash i (Instant t) (denial forced) state
+     else foldl (instant_step i capacity bs t) state bs)
+
+/// Check the capacity constraint at position $i$ at every earliest and latest
+/// start in decreasing time order. Compulsory demand can increase at a latest
+/// start and decrease at an earliest completion. To detect an overload during
+/// a proposed run, check its start and each subsequent increase during the run.
+fun narrow_cumulative : ℕ → list (Scheduling.task ℕ) → ℕ → ledger × progress → ledger × progress where
+  narrow_cumulative i tasks capacity (led, Clash path refs atoms) = (led, Clash path refs atoms)
+| narrow_cumulative i tasks capacity (led, Settled domains path changed) =
+    (let bs = bounded_tasks domains 0 tasks in
+     let times = sort_by (λs t. t ≤? s) (deduplicate ([latest b | b ← bs] ++ [earliest b | b ← bs])) in
+     foldl (instant_steps i capacity bs) (led, Settled domains path changed) times)
+
+/// Narrow the bounds of the variables of the constraint at position $i$.
+fun narrow : ℕ → constraint → ledger × progress → ledger × progress where
+  narrow i (Linear terms b) state = narrow_linear i terms b state
+| narrow i (AllDifferent xs) state = narrow_all_different i xs state
+| narrow i (Element k zs y) state = narrow_element i k zs y (narrow_range i (Integer.of_nat (length zs) - 1) [k] state)
+| narrow i (Table xs rows) state = narrow_table i xs rows state
+| narrow i (Circuit xs) state = close_paths i xs [0 ..< length xs] (narrow_range i (Integer.of_nat (length xs) - 1) xs state)
+| narrow i (NoOverlap tasks) state = narrow_no_overlap i tasks state
+| narrow i (Cumulative tasks capacity) state = narrow_cumulative i tasks capacity state
+
+/// Learnt clauses.
+section Learning
+
+/// Whether a literal over atoms holds at a node, reading its atom
+/// $x \ge k$ against the bounds of $x$: a false literal comes with the atom
+/// of the bound that falsifies it.
+fun literal_standing : Array.array atom → Array.array domain → literal ℕ → standing where
+  literal_standing atoms domains (Positive j) =
+    (case Array.get atoms j of
+       Nothing ⇒ Undecided
+     | Just (AtLeast x k) ⇒
+         (let d = limits domains x in
+          case (lower_limit d, upper_limit d) of
+            (Just (l, jl), _) ⇒
+              (if k ≤? l then Satisfied
+               else (case upper_limit d of
+                       Just (u, ku) ⇒ (if u <? k then Falsified ku else Undecided)
+                     | Nothing ⇒ Undecided))
+          | (Nothing, Just (u, ku)) ⇒ (if u <? k then Falsified ku else Undecided)
+          | (Nothing, Nothing) ⇒ Undecided))
+| literal_standing atoms domains (Negative j) =
+    (case Array.get atoms j of
+       Nothing ⇒ Undecided
+     | Just (AtLeast x k) ⇒
+         (let d = limits domains x in
+          case (upper_limit d, lower_limit d) of
+            (Just (u, ku), _) ⇒
+              (if u <? k then Satisfied
+               else (case lower_limit d of
+                       Just (l, jl) ⇒ (if k ≤? l then Falsified jl else Undecided)
+                     | Nothing ⇒ Undecided))
+          | (Nothing, Just (l, jl)) ⇒ (if k ≤? l then Falsified jl else Undecided)
+          | (Nothing, Nothing) ⇒ Undecided))
+
+/// The order clause showing a literal false from the bound with the given
+/// atom, unless the bound is the literal's own atom: $x \ge k$ false by
+/// $x \ge u + 1$ false needs $\lnot(x \ge k) \lor (x \ge u + 1)$, and
+/// $\lnot(x \ge k)$ false by $x \ge \ell$ true needs
+/// $\lnot(x \ge \ell) \lor (x \ge k)$.
+fun order_reason : literal ℕ → ℕ → maybe reason where
+  order_reason (Positive j) w = (if j == w then Nothing else Just (Ordered w j))
+| order_reason (Negative j) w = (if j == w then Nothing else Just (Ordered j w))
+
+/// Read a learnt clause at a node: whether a literal is true, the false
+/// literals with the atoms of the bounds falsifying them, and the open
+/// literals.
+fun read_clause : Array.array atom → Array.array domain → clause ℕ →
+    bool × list (literal ℕ × ℕ) × clause ℕ where
+  read_clause atoms domains [] = (False, [], [])
+| read_clause atoms domains (l # rest) =
+    (let (satisfied, falsified, open) = read_clause atoms domains rest in
+     case literal_standing atoms domains l of
+       Satisfied ⇒ (True, falsified, open)
+     | Falsified w ⇒ (satisfied, (l, w) # falsified, open)
+     | Undecided ⇒ (satisfied, falsified, l # open))
+
+/// Append the order clauses needed to explain why the listed literals are false.
+fun order_all : list (literal ℕ × ℕ) → ledger → list reference → ledger × list reference where
+  order_all [] led refs = (led, refs)
+| order_all ((l, w) # rest) led refs =
+    (case order_reason l w of
+       Nothing ⇒ order_all rest led refs
+     | Just r ⇒
+         (let (ordered, s) = justify led r in
+          order_all rest ordered (refs ++ [Given s])))
+
+/// Use a learnt clause, with the position of its draft, at a node: a
+/// conflict when every literal is false, and its last open literal made
+/// true when every other is false.
+fun narrow_clause : clause ℕ → ℕ → ledger × progress → ledger × progress where
+  narrow_clause c s (led, Clash path refs atoms) = (led, Clash path refs atoms)
+| narrow_clause c s (led, Settled domains path changed) =
+    (let (satisfied, falsified, open) = read_clause (table led) domains c in
+     let witnesses = [snd f | f ← falsified] in
+     if satisfied then (led, Settled domains path changed)
+     else
+       (case open of
+          [] ⇒
+            (let (ordered, refs) = order_all falsified led [] in
+             (ordered, Clash path (refs ++ [Derived s]) witnesses))
+        | [m] ⇒
+            (let (ordered, refs) = order_all falsified led [] in
+             case (m, Array.get (table led) (literal_index m)) of
+               (Positive j, Just (AtLeast x k)) ⇒
+                 settle_lower x k j (refs ++ [Derived s]) witnesses (ordered, Settled domains path changed)
+             | (Negative j, Just (AtLeast x k)) ⇒
+                 settle_upper x (k - 1) j (refs ++ [Derived s]) witnesses (ordered, Settled domains path changed)
+             | _ ⇒ (led, Settled domains path changed))
+        | _ ⇒ (led, Settled domains path changed)))
+
+/// Use each learnt clause in turn.
+fun narrow_learnt : list (clause ℕ × ℕ) → ledger × progress → ledger × progress where
+  narrow_learnt [] state = state
+| narrow_learnt ((c, s) # rest) state = narrow_learnt rest (narrow_clause c s state)
+
+/// Narrow by each constraint of a model in turn, the first at position $i$.
+fun sweep : list constraint → ℕ → ledger × progress → ledger × progress where
+  sweep [] i state = state
+| sweep (C # rest) i state = sweep rest (Suc i) (narrow i C state)
+
+/// Sweep the model and the learnt clauses until nothing changes, at most
+/// the given number of times.
+fun propagate : ℕ → list constraint → ledger → Array.array domain → list entry → ledger × progress where
+  propagate Zero model led domains path = (led, Settled domains path False)
+| propagate (Suc rounds) model led domains path =
+    (case narrow_learnt (learnt led) (sweep model 0 (led, Settled domains path False)) of
+       (swept, Clash reached refs atoms) ⇒ (swept, Clash reached refs atoms)
+     | (swept, Settled reached extended changed) ⇒
+         (if changed then propagate rounds model swept reached extended else (swept, Settled reached extended False)))
+
+/// The maximum number of propagation sweeps at each node.
+def propagation_rounds : ℕ where
+  propagation_rounds = 64
+
+/// Conflict analysis.
+section Analysis
+
+/// The state of the analysis of a conflict: the atoms met so far, the
+/// number of them narrowed at the level of the conflict and not yet
+/// passed, the literals of the learnt clause so far, and the clauses unit
+/// propagation follows to derive the conflict from its negation, oldest
+/// first.
+structure analysis = Analysis
+  /// The atoms met.
+  met : Array.array bool,
+  /// The number of met atoms of the level of the conflict still ahead.
+  pending : ℕ,
+  /// The literals of the learnt clause.
+  collected : clause ℕ,
+  /// The clauses deriving the conflict.
+  support : list reference
+
+/// For each atom on a path, the level at which it was decided or narrowed,
+/// the number of decisions up to it, with the literal it made true; and
+/// the number of decisions on the path.
+fun level_table : list entry → Array.array (ℕ × literal ℕ) → Array.array (ℕ × literal ℕ) × ℕ where
+  level_table [] levels = (levels, 0)
+| level_table (Assigned refs l atoms # rest) levels =
+    (let (earlier, k) = level_table rest levels in
+     (Array.set earlier (literal_index l) (k, l), k))
+| level_table (Decision l # rest) levels =
+    (let (earlier, k) = level_table rest levels in
+     (Array.set earlier (literal_index l) (Suc k, l), Suc k))
+
+/// The level of an atom, $0$ for an atom off the path.
+def level_of : Array.array (ℕ × literal ℕ) → ℕ → ℕ where
+  level_of levels j = fst (default (0, Positive j) (Array.get levels j))
+
+/// Meet the listed atoms in the analysis of a conflict at the given level:
+/// an atom of that level waits to be passed, an atom of a level between
+/// puts the literal denying its value into the learnt clause, and an atom
+/// of level $0$ waits to be derived.
+fun meet : Array.array (ℕ × literal ℕ) → ℕ → list ℕ → analysis → analysis where
+  meet levels current [] state = state
+| meet levels current (j # rest) state =
+    (if default False (Array.get (met state) j) then meet levels current rest state
+     else
+       (let (k, l) = default (0, Positive j) (Array.get levels j) in
+        let marked = with_met (Array.set (met state) j True) state in
+        meet levels current rest
+          (if k == 0 then marked
+           else if k == current then with_pending (Suc (pending marked)) marked
+           else with_collected (negate_literal l # collected marked) marked)))
+
+/// Analyse a conflict at the given level back along the path to it,
+/// newest step first. A met atom of level $0$ is derived by its clauses
+/// from the atoms they use, which are met in turn. A met atom of the level
+/// of the conflict is derived in the same way while others of that level
+/// remain ahead; the last of them, the first unique implication point,
+/// puts the literal denying its value into the learnt clause instead. A
+/// met atom of a level between, whose clauses use only met atoms and atoms
+/// of level $0$, is derived in the same way, and its literal leaves the
+/// learnt clause.
+fun analyse : Array.array (ℕ × literal ℕ) → ℕ → list entry → analysis → analysis where
+  analyse levels current [] state = state
+| analyse levels current (Assigned refs l atoms # rest) state =
+    (let j = literal_index l in
+     let k = level_of levels j in
+     if notb (default False (Array.get (met state) j)) then analyse levels current rest state
+     else if k == 0 then analyse levels current rest (meet levels current atoms (with_support (refs ++ support state) state))
+     else if k == current then
+       (case pending state of
+          Zero ⇒ analyse levels current rest state
+        | Suc remaining ⇒
+            (if remaining == 0 then
+               analyse levels current rest (with_pending 0 (with_collected (negate_literal l # collected state) state))
+             else
+               analyse levels current rest
+                 (meet levels current atoms (with_pending remaining (with_support (refs ++ support state) state)))))
+     else if allb (λb. default False (Array.get (met state) b) || (level_of levels b == 0)) atoms then
+       analyse levels current rest
+         (meet levels current atoms
+            (with_collected (filter (λm. notb (literal_index m == j)) (collected state))
+               (with_support (refs ++ support state) state)))
+     else analyse levels current rest state)
+| analyse levels current (Decision l # rest) state =
+    (if default False (Array.get (met state) (literal_index l)) && (level_of levels (literal_index l) == current) then
+       analyse levels current rest (with_pending 0 (with_collected (negate_literal l # collected state) state))
+     else analyse levels current rest state)
+
+/// The greatest and second greatest levels of the atoms of a clause, equal
+/// when two atoms share the greatest.
+fun assertion_levels : Array.array (ℕ × literal ℕ) → clause ℕ → ℕ × ℕ where
+  assertion_levels levels [] = (0, 0)
+| assertion_levels levels (l # rest) =
+    (let (highest, second) = assertion_levels levels rest in
+     let k = level_of levels (literal_index l) in
+     if highest ≤? k then (k, highest) else if second ≤? k then (highest, k) else (highest, second))
+
+/// One more activity for the variable of each atom of a clause.
+fun bump : Array.array atom → clause ℕ → Array.array ℕ → Array.array ℕ where
+  bump atoms [] activities = activities
+| bump atoms (l # rest) activities =
+    (case Array.get atoms (literal_index l) of
+       Nothing ⇒ bump atoms rest activities
+     | Just (AtLeast x k) ⇒ bump atoms rest (Array.set activities x (Suc (default 0 (Array.get activities x)))))
+
+/// Learn a clause from its draft, returning the refutation it records with
+/// the level to jump back to.
+def learn : ledger → draft → ℕ → ledger × outcome where
+  learn led d level =
+    (let (recorded, s) = derive led d in
+     (with_learnt ((claimed d, s) # learnt recorded) (with_activity (bump (table recorded) (claimed d) (activity recorded)) recorded),
+      Refuted s (claimed d) level))
+
+/// Mark the listed atoms as met.
+fun mark : Array.array bool → list ℕ → Array.array bool where
+  mark met [] = met
+| mark met (j # rest) = mark (Array.set met j True) rest
+
+/// Trace a conflict back along the path to the decisions it rests on,
+/// newest step first: every met atom is derived by its clauses from the
+/// atoms they use, which are met in turn, and every met decision is
+/// negated into the learnt clause.
+fun trace : list entry → Array.array bool → analysis → analysis where
+  trace [] met state = state
+| trace (Assigned refs l atoms # rest) met state =
+    (if default False (Array.get met (literal_index l)) then trace rest (mark met atoms) (with_support (refs ++ support state) state)
+     else trace rest met state)
+| trace (Decision l # rest) met state =
+    (if default False (Array.get met (literal_index l)) then trace rest met (with_collected (negate_literal l # collected state) state)
+     else trace rest met state)
+
+/// Learn a clause from a conflict, reached by the path, the clauses unit
+/// propagation follows to it and the atoms they use: the clause of the
+/// first unique implication point, or the negation of the decisions the
+/// conflict rests on when that is shorter. The search jumps back to the
+/// second greatest level of the clause's atoms, where it narrows a bound.
+def conclude : ledger → list entry → list reference → list ℕ → ledger × outcome where
+  conclude led path refs atoms =
+    (let (levels, current) = level_table path (Array.make (Array.length (table led)) (0, Positive 0)) in
+     let unmet = Array.make (Array.length (table led)) False in
+     let implied = analyse levels current path (meet levels current atoms (Analysis unmet 0 [] refs)) in
+     let decided = trace path (mark unmet atoms) (Analysis unmet 0 [] refs) in
+     let chosen = (if length (collected decided) <? length (collected implied) then decided else implied) in
+     learn led (Draft (collected chosen) (support chosen)) (snd (assertion_levels levels (collected chosen))))
+
+/// Candidates.
+section Candidates
+
+/// The variables a constraint mentions.
+fun constraint_variables : constraint → list ℕ where
+  constraint_variables (Linear terms b) = [snd t | t ← terms]
+| constraint_variables (AllDifferent xs) = xs
+| constraint_variables (Element i zs y) = i # y # zs
+| constraint_variables (Table xs rows) = xs
+| constraint_variables (Circuit xs) = xs
+| constraint_variables (NoOverlap tasks) = [Scheduling.start w | w ← tasks]
+| constraint_variables (Cumulative tasks capacity) = [Scheduling.start w | w ← tasks]
+
+/// The variables a model mentions, each once.
+def model_variables : list constraint → list ℕ where
+  model_variables model = deduplicate (concat [constraint_variables C | C ← model])
+
+/// One more than the greatest listed variable, or $0$.
+fun variable_count : list ℕ → ℕ where
+  variable_count [] = 0
+| variable_count (x # xs) = (let n = variable_count xs in if n ≤? x then Suc x else n)
+
+/// The first constraint of a model, with its position, that an assignment
+/// violates.
+fun violated : (ℕ → ℤ) → list constraint → ℕ → maybe (ℕ × constraint) where
+  violated a [] i = Nothing
+| violated a (C # rest) i = (if holds_test a C then violated a rest (Suc i) else Just (i, C))
+
+/// The clause denying the fixed values of the listed variables.
+fun fixed_clause : Array.array domain → list ℕ → clause ℕ where
+  fixed_clause domains [] = []
+| fixed_clause domains (x # xs) =
+    (case fixed_value (limits domains x) of
+       Nothing ⇒ fixed_clause domains xs
+     | Just (v, j, k) ⇒ Negative j # Positive k # fixed_clause domains xs)
+
+/// A value occurring twice in a list, or $0$.
+fun repeated : list ℤ → ℤ where
+  repeated [] = 0
+| repeated (v # vs) = (if contains v vs then v else repeated vs)
+
+/// For a nonempty circuit with all successors in range, follow successors
+/// from node $0$ for as many steps as there are nodes. The walk must then
+/// be on a cycle. List its nodes up to the first return.
+def subtour : (ℕ → ℤ) → list ℕ → list ℕ where
+  subtour a xs =
+    (let n = length xs in
+     let w = default 0 (nth (walk a xs 0 (Suc n)) n) in
+     w # take_while (λu. notb (u == w)) (walk a xs (successor_node a xs w) n))
+
+/// Whether every successor of a circuit takes a value among its nodes.
+def successors_in_range : (ℕ → ℤ) → list ℕ → bool where
+  successors_in_range a xs = allb (λx. (0 ≤? a x) && (a x <? Integer.of_nat (length xs))) xs
+
+/// The window from the earlier start to the later completion of two
+/// overlapping tasks of a list, which they fill beyond its length.
+fun overlap_window : list (Scheduling.task ℤ) → maybe (ℤ × ℕ) where
+  overlap_window [] = Nothing
+| overlap_window (w # rest) =
+    (case find (λv. notb (Scheduling.disjoint_test w v)) rest of
+       Nothing ⇒ overlap_window rest
+     | Just v ⇒
+         (let low = (if Scheduling.start w ≤? Scheduling.start v then Scheduling.start w else Scheduling.start v) in
+          let high =
+            (if Scheduling.completion w ≤? Scheduling.completion v then Scheduling.completion v
+             else Scheduling.completion w) in
+          Just (low, natural_part (high - low))))
+
+/// The window of two overlapping placed tasks, or nothing.
+def window_hint : list (Scheduling.task ℤ) → hint where
+  window_hint placed =
+    (case overlap_window placed of
+       Nothing ⇒ Direct
+     | Just (low, n) ⇒ Window low n)
+
+/// The start of a placed task at which the load exceeds the capacity, or
+/// nothing.
+def instant_hint : list (Scheduling.task ℤ) → ℕ → hint where
+  instant_hint placed capacity =
+    (case find (λw. capacity <? Scheduling.load placed (Scheduling.start w)) placed of
+       Nothing ⇒ Direct
+     | Just w ⇒ Instant (Scheduling.start w))
+
+/// The hint explaining a violated constraint by the fixed values of its
+/// variables: the repeated value of an all-different constraint, the
+/// subtour of a circuit whose successors are nodes, the window of two
+/// overlapping tasks, the time at which tasks overload a resource, and
+/// nothing otherwise.
+fun leaf_hint : (ℕ → ℤ) → constraint → hint where
+  leaf_hint a (AllDifferent xs) = Hall (repeated [a x | x ← xs]) 1
+| leaf_hint a (Circuit xs) = (if successors_in_range a xs then Subtour (subtour a xs) else Direct)
+| leaf_hint a (NoOverlap tasks) = window_hint [Scheduling.place a w | w ← tasks]
+| leaf_hint a (Cumulative tasks capacity) = instant_hint [Scheduling.place a w | w ← tasks] capacity
+| leaf_hint a C = Direct
+
+/// The search.
+section Search
+
+/// The variable to branch on among the listed ones, compared with the best
+/// so far: the greatest activity, and the least positive width among
+/// equals; none when a variable lacks a bound.
+fun choose : Array.array domain → Array.array ℕ → list ℕ → choice → choice where
+  choose domains activities [] best = best
+| choose domains activities (x # xs) best =
+    (let d = limits domains x in
+     let score = default 0 (Array.get activities x) in
+     case (lower_limit d, upper_limit d) of
+       (Just (l, j), Just (u, k)) ⇒
+         (if u ≤? l then choose domains activities xs best
+          else
+            (case best of
+               Branch y m w s ⇒
+                 (if (score <? s) || ((score == s) && (w ≤? u - l)) then choose domains activities xs best
+                  else choose domains activities xs (Branch x l (u - l) score))
+             | Fixed ⇒ choose domains activities xs (Branch x l (u - l) score)
+             | Stuck ⇒ Stuck))
+     | _ ⇒ Stuck)
+
+/// Choose a variable from the first list. Only when all its variables are
+/// fixed does the search consider the deferred list, which can contain
+/// variables from the objective.
+fun next_choice : Array.array domain → Array.array ℕ → list ℕ × list ℕ → choice where
+  next_choice domains activities (decided, deferred) =
+    (case choose domains activities decided Fixed of
+       Fixed ⇒ choose domains activities deferred Fixed
+     | other ⇒ other)
+
+/// Whether a learnt clause refutes the node above one at the given level:
+/// the empty clause refutes every node, and another clause the nodes above
+/// the level it jumps back to.
+fun escapes : clause ℕ → ℕ → ℕ → bool where
+  escapes [] target level = True
+| escapes (l # rest) target level = target <? level
+
+/// Search below a node at a level, the number of decisions on the path to
+/// it, given its bounds and the path, newest step first, within a depth.
+/// The model mentions the variables of the two lists, all below $n$, and
+/// those of the second are decided last ([`next_choice`]). The search
+/// decides the smallest value of the chosen variable; when that is refuted
+/// by a clause jumping back to this level, the node is searched again,
+/// where the clause narrows a bound, and otherwise the refutation passes
+/// up.
+fun explore : ℕ → list constraint → list ℕ × list ℕ → ℕ → ℕ → ledger → Array.array domain → list entry →
+    ledger × outcome where
+  explore Zero model variables n level led domains path = (led, Exhausted)
+| explore (Suc depth) model variables n level led domains path =
+    (case (budget led, quota led) of
+       (Suc remaining, Suc allowed) ⇒
+         (case propagate propagation_rounds model (with_budget remaining (with_quota allowed led)) domains path of
+            (propagated, Clash reached refs atoms) ⇒ conclude propagated reached refs atoms
+          | (propagated, Settled settled reached changed) ⇒
+              (case next_choice settled (activity propagated) variables of
+                 Stuck ⇒ (propagated, Unlimited)
+               | Fixed ⇒
+                   (let values = [settled_value (limits settled x) | x ← [0 ..< n]] in
+                    let a = reading values in
+                    case violated a model 0 of
+                      Nothing ⇒ (propagated, Found values)
+                    | Just (i, C) ⇒
+                        (let c = fixed_clause settled (constraint_variables C) in
+                         let (explained, r) = justify propagated (Explained i (leaf_hint a C) c) in
+                         conclude explained reached [Given r] [literal_index l | l ← c]))
+               | Branch x m width score ⇒
+                   (let (numbered, p) = atom_number propagated x (m + 1) in
+                    case explore depth model variables n (Suc level) numbered
+                           (Array.set settled x (with_upper_limit (Just (m, p)) (limits settled x)))
+                           (Decision (Negative p) # reached) of
+                      (after, Refuted s c target) ⇒
+                        (if escapes c target level then (after, Refuted s c target)
+                         else explore depth model variables n level after domains path)
+                    | other ⇒ other)))
+     | _ ⇒ (led, Exhausted))
+
+/// Search from the root again and again, doubling the allowance of nodes
+/// before each restart, for at most the given number of runs, keeping the
+/// learnt clauses.
+fun run : ℕ → ℕ → list constraint → list ℕ × list ℕ → ℕ → ledger → ledger × outcome where
+  run Zero allowance model variables n led = (led, Exhausted)
+| run (Suc runs) allowance model variables n led =
+    (case explore (budget led) model variables n 0 (with_quota allowance led) (Array.make n (Domain Nothing Nothing)) [] of
+       (after, Exhausted) ⇒ run runs (2 ⋅ allowance) model variables n after
+     | other ⇒ other)
+
+/// The identifier of a clause in the proof log, after the $R$ justified
+/// clauses.
+fun resolve : ℕ → reference → ℕ where
+  resolve R (Given i) = i
+| resolve R (Derived s) = R + s
+
+/// The propagation steps deriving the drafts from position $s$ on, after
+/// the $R$ justified clauses: the negation of the draft at position $s$ is
+/// the constraint numbered $R + s$.
+fun finish : ℕ → ℕ → list draft → list Log.step where
+  finish R s [] = []
+| finish R s (Draft c refs # rest) =
+    Log.Rup (Pseudo.of_clause c) ((R + s) # [resolve R r | r ← refs]) # finish R (Suc s) rest
+
+/// The certificate the ledger records.
+def certificate_of : ledger → certificate where
+  certificate_of led =
+    Certificate (table led) (reverse (justified led)) (finish (justified_count led) 0 (reverse (derived led)))
+
+/// The certificate with nothing in it, which refutes nothing.
+def empty_certificate : certificate where
+  empty_certificate = Certificate Array.empty [] []
+
+/// The number of nodes before the first restart.
+def first_allowance : ℕ where
+  first_allowance = 64
+
+/// The maximum number of runs, including the initial search.
+def restart_limit : ℕ where
+  restart_limit = 32
+
+/// Search a model within a number of nodes, deciding the listed variables
+/// last, returning the outcome and the certificate recorded.
+def attempt : ℕ → list ℕ → list constraint → outcome × certificate where
+  attempt nodes deferred model =
+    (let variables = model_variables model in
+     let n = variable_count variables in
+     let order = partition (λx. notb (contains x deferred)) variables in
+     let start = Ledger Array.empty (Array.make n []) [] 0 [] 0 [] (Array.make n 0) nodes 0 in
+     let (finished, found) = run restart_limit first_allowance model order n start in
+     (found, certificate_of finished))
+
+/// Look for solutions better than the best one so far, for at most the
+/// given number of rounds, returning the best solution and the certificate
+/// that nothing is better, if a search refuted that. Each search decides
+/// the variables of the objective last.
+fun improve : ℕ → ℕ → list constraint → list (ℤ × ℕ) → list ℤ → list ℤ × certificate where
+  improve nodes Zero model terms best = (best, empty_certificate)
+| improve nodes (Suc rounds) model terms best =
+    (case attempt nodes [snd t | t ← terms] (model ++ [Linear terms (linear_value (reading best) terms - 1)]) of
+       (Found better, cert) ⇒ improve nodes rounds model terms better
+     | (Refuted s c level, cert) ⇒ (best, cert)
+     | (_, cert) ⇒ (best, empty_certificate))
+
+/// Search for a minimum within the node and round limits. Return the best
+/// solution found, if any, with a proposed proof of optimality or infeasibility.
+/// If the search stops without a proof, return [`empty_certificate`].
+def optimise : ℕ → ℕ → list constraint → list (ℤ × ℕ) → maybe (list ℤ) × certificate where
+  optimise nodes rounds model terms =
+    (case attempt nodes [snd t | t ← terms] model of
+       (Found values, cert) ⇒
+         (let (best, proof) = improve nodes rounds model terms values in
+          (Just best, proof))
+     | (Refuted s c level, cert) ⇒ (Nothing, cert)
+     | (_, cert) ⇒ (Nothing, empty_certificate))
+
+/// Minimise a linear objective over the solutions of a model and check the
+/// answer.
+def solve : ℕ → ℕ → list constraint → list (ℤ × ℕ) → status (ℕ → ℤ) ℤ where
+  solve nodes rounds model terms =
+    (let answer = optimise nodes rounds model terms in
+     certify model terms (fst answer) (snd answer))
+
+/// Every status the search reports holds of the problem.
+theorem solve_reports:
+  shows reports (minimisation model terms) (solve nodes rounds model terms)
+by (simp add: solve.def let_in.def certify_reports)
+
+/// Examples.
+section Examples
+
+/// The search refutes the model $x_0 + x_1 \le 1$, $x_0 \ge 1$,
+/// $x_1 \ge 1$.
+example crowded_searched:
+  shows refutes crowded (snd (optimise 10 0 crowded [])) = True
+by compute
+
+/// The model $0 \le x_0, x_1 \le 5$, $x_0 + x_1 \ge 3$, $x_0 \ne x_1$.
+def apart : list constraint where
+  apart =
+    [Linear [(-1, 0)] 0; Linear [(1, 0)] 5; Linear [(-1, 1)] 0; Linear [(1, 1)] 5;
+     Linear [(-1, 0); (-1, 1)] (-3); AllDifferent [0; 1]]
+
+/// The search finds $x_0 = 0$, $x_1 = 3$ and refutes any smaller sum.
+example apart_optimised:
+  shows fst (optimise 100 10 apart [(1, 0); (1, 1)]) = Just [0; 3] ∧
+    bounds apart [(1, 0); (1, 1)] 2 (snd (optimise 100 10 apart [(1, 0); (1, 1)])) = True
+by compute
+
+/// The checked answer: $x_0 = 0$, $x_1 = 3$ minimises $x_0 + x_1$.
+example apart_solved:
+  shows solve 100 10 apart [(1, 0); (1, 1)] = Optimal (reading [0; 3])
+by compute
+
+/// Hence $(0, 3)$ minimises $x_0 + x_1$ subject to [`apart`].
+corollary apart_optimal:
+  shows optimal (minimisation apart [(1, 0); (1, 1)]) (reading [0; 3])
+proof -
+  have reports (minimisation apart [(1, 0); (1, 1)]) (solve 100 10 apart [(1, 0); (1, 1)])
+    by (rule solve_reports)
+  then show ?thesis
+    using apart_solved
+    by simp
+qed
+
+/// The search finds a circuit through three nodes, ruling out the subtours
+/// it meets, and refutes a circuit of two nodes whose first node leads to
+/// itself.
+example circuits_searched:
+  shows (case fst (optimise 100 0 [Circuit [0; 1; 2]] []) of
+           Nothing ⇒ False
+         | Just values ⇒ holds_test (reading values) (Circuit [0; 1; 2])) = True ∧
+    refutes [Circuit [0; 1]; Linear [(1, 0)] 0] (snd (optimise 100 0 [Circuit [0; 1]; Linear [(1, 0)] 0] [])) = True
+by compute
+
+/// Hall intervals of López-Ortiz et al.'s example $[3, 4]$, $[2, 4]$,
+/// $[3, 4]$, $[2, 5]$, $[3, 6]$, $[1, 6]$: $[2, 4]$ raises the lower bound
+/// of the fourth interval to $5$, and $[2, 5]$ that of the fifth to $6$;
+/// three intervals inside $[1, 2]$ overfill it.
+example filter_lower_compute:
+  shows filter_lower [(3, 4); (2, 4); (3, 4); (2, 5); (3, 6); (1, 6)] = Raised [(4, 2, 5); (3, 2, 4)] ∧
+    filter_lower [(1, 2); (1, 2); (2, 2)] = Overfull 1 2
+by compute
+
+/// Four pairwise different variables between $0$ and $2$.
+def pigeons : list constraint where
+  pigeons =
+    [Linear [(-1, 0)] 0; Linear [(1, 0)] 2; Linear [(-1, 1)] 0; Linear [(1, 1)] 2; Linear [(-1, 2)] 0;
+     Linear [(1, 2)] 2; Linear [(-1, 3)] 0; Linear [(1, 3)] 2; AllDifferent [0; 1; 2; 3]]
+
+/// The four variables of [`pigeons`] overfill the Hall interval $[0, 2]$,
+/// a conflict the search refutes.
+example pigeons_searched:
+  shows refutes pigeons (snd (optimise 10 0 pigeons [])) = True
+by compute
+
+/// Propagation alone refutes, at the root, the element constraint
+/// $x_3 = (x_1, x_2)_{x_0}$ with $x_1 \in [0, 1]$, $x_2 \in [5, 6]$ and
+/// $x_3 \in [3, 4]$, and the table of rows $(0, 1)$ and $(1, 0)$ under
+/// $x_0 + x_1 \ge 2$.
+example propagators_refute:
+  shows refutes
+      [Linear [(-1, 1)] 0; Linear [(1, 1)] 1; Linear [(-1, 2)] (-5); Linear [(1, 2)] 6;
+       Linear [(-1, 3)] (-3); Linear [(1, 3)] 4; Element 0 [1; 2] 3]
+      (snd (attempt 1 []
+         [Linear [(-1, 1)] 0; Linear [(1, 1)] 1; Linear [(-1, 2)] (-5); Linear [(1, 2)] 6;
+          Linear [(-1, 3)] (-3); Linear [(1, 3)] 4; Element 0 [1; 2] 3])) = True ∧
+    refutes [Table [0; 1] [[0; 1]; [1; 0]]; Linear [(-1, 0); (-1, 1)] (-2)]
+      (snd (attempt 1 [] [Table [0; 1] [[0; 1]; [1; 0]]; Linear [(-1, 0); (-1, 1)] (-2)])) = True
+by compute
+
+/// Three tasks lasting $2$ units each, starting in $[0, 3]$, overload the
+/// window $[0, 5]$: propagation alone refutes them.
+def crowded_tasks : list constraint where
+  crowded_tasks =
+    [Linear [(-1, 0)] 0; Linear [(1, 0)] 3; Linear [(-1, 1)] 0; Linear [(1, 1)] 3; Linear [(-1, 2)] 0;
+     Linear [(1, 2)] 3; NoOverlap [Scheduling.Task 0 2 0; Scheduling.Task 1 2 0; Scheduling.Task 2 2 0]]
+
+/// Tasks of $3$ and $2$ units on one machine, starting at $x_0$ and $x_1$
+/// in $[0, 10]$, with the makespan $x_2 \le 10$ completing both.
+def two_tasks : list constraint where
+  two_tasks =
+    [Linear [(-1, 0)] 0; Linear [(1, 0)] 10; Linear [(-1, 1)] 0; Linear [(1, 1)] 10; Linear [(1, 2)] 10;
+     Linear [(1, 0); (-1, 2)] (-3); Linear [(1, 1); (-1, 2)] (-2);
+     NoOverlap [Scheduling.Task 0 3 0; Scheduling.Task 1 2 0]]
+
+/// Propagation refutes [`crowded_tasks`] at the root, and the search
+/// finds a schedule of [`two_tasks`] with makespan $5$, refuting $4$.
+example tasks_searched:
+  shows refutes crowded_tasks (snd (attempt 1 [] crowded_tasks)) = True ∧
+    (case optimise 100 10 two_tasks [(1, 2)] of
+       (Nothing, cert) ⇒ False
+     | (Just values, cert) ⇒
+         solves (reading values) two_tasks && (reading values 2 == 5) && bounds two_tasks [(1, 2)] 4 cert) = True
+by compute
+
+/// Three tasks of $2$ units demanding $2$, $2$ and $1$ of a resource of
+/// capacity $3$, starting at $x_0, x_1, x_2 \in [0, 10]$, with the makespan
+/// $x_3 \le 10$ completing them.
+def shared_tasks : list constraint where
+  shared_tasks =
+    [Linear [(-1, 0)] 0; Linear [(1, 0)] 10; Linear [(-1, 1)] 0; Linear [(1, 1)] 10; Linear [(-1, 2)] 0;
+     Linear [(1, 2)] 10; Linear [(1, 3)] 10; Linear [(1, 0); (-1, 3)] (-2); Linear [(1, 1); (-1, 3)] (-2);
+     Linear [(1, 2); (-1, 3)] (-2);
+     Cumulative [Scheduling.Task 0 2 2; Scheduling.Task 1 2 2; Scheduling.Task 2 2 1] 3]
+
+/// The two tasks demanding $2$ cannot run together, so the search finds a
+/// schedule of [`shared_tasks`] with makespan $4$ and refutes $3$.
+example shared_searched:
+  shows (case optimise 100 10 shared_tasks [(1, 3)] of
+           (Nothing, cert) ⇒ False
+         | (Just values, cert) ⇒
+             solves (reading values) shared_tasks && (reading values 3 == 4) &&
+               bounds shared_tasks [(1, 3)] 3 cert) = True
+by compute

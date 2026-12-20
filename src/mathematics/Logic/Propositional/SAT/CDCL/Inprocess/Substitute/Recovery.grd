@@ -1,0 +1,682 @@
+/// Recovering models after substitution.
+///
+/// Each original clause has a translated image. The image contains
+/// complementary literals, holds at the root, or contains every literal
+/// of a surviving clause. Surviving literals still belong to active
+/// variables because a substitution never eliminates a representative.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Recovery where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Equivalent
+open import Logic.Propositional.SAT.CDCL.Inprocess.Models
+open import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Retention
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Coverage
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Derivation
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Marks
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Models
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Placement
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Projection
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Scan
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Model
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Marks
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Explanations
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Propagation
+open import Logic.Propositional.SAT.CDCL.Search.Recovery
+open import Logic.Propositional.SAT.CDCL.Search.Retention
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+/// Each true literal after placing the units covers its singleton clause.
+lemma covered_unit:
+  assumes ready: search_invariant u
+      and root: level u = 0
+      and held: value u l = Holds
+    shows covered u [l]
+proof -
+  have recorded: levels_recorded u
+      and consistent: trail_consistent u
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  have set: value u l ≠ Unassigned
+    using held
+    by simp
+  have fixed: level_of u (variable l) = 0
+    using root level_assigned[OF recorded consistent set]
+    by simp
+  show ?thesis
+    using held fixed
+    by (auto simp: covered.def)
+qed
+
+/// A deleted clause is covered by the reason for deleting it. A surviving
+/// clause still occupies the original slot, with only target literals.
+lemma image_covered:
+  assumes image: clause_image vs (arena u) short r False ys
+      and listed: r ∈ Layout.references (arena u)
+      and earlier: ∀l. truth_at vs l = Holds ⇒ covered u [l]
+      and placed: ∀xs i. (xs, i) ∈ short ⇒ ∃l ← xs. covered u [l]
+    shows covered u ys
+proof (cases (Arena.garbage (arena u) r))
+  case False
+  have stored: represented (arena u) ys
+    using image False listed
+    by (auto simp: represented.def clause_image.def all_member)
+  show ?thesis
+    using stored
+    by (simp add: covered.def)
+next
+  case True
+  have deleted: satisfied_targets vs ys ∨ ∃xs i. (xs, i) ∈ short ∧ ∀l ← xs. l ∈ ys
+    using image True
+    by (simp add: clause_image.def)
+  have satisfied: covered u ys if sat: satisfied_targets vs ys
+  proof -
+    obtain l where named: l ∈ ys
+               and reason: truth_at vs l = Holds ∨ complement l ∈ ys
+      using sat
+      by (auto simp: satisfied_targets.def any_member)
+    have subset: ∀m ← [l]. m ∈ ys
+      using named
+      by simp
+    have unit: covered u ys if holds: truth_at vs l = Holds
+    proof -
+      have singleton: covered u [l]
+        using earlier holds
+        by auto
+      show ?thesis
+        by (rule covered_superset[OF singleton subset])
+    qed
+    show ?thesis
+      using reason named unit
+      by (auto simp: covered.def)
+  qed
+  have shortened: covered u ys
+      if member: (xs, i) ∈ short
+     and subset: ∀l ← xs. l ∈ ys for xs i
+  proof -
+    obtain l where named: l ∈ xs
+               and unit: covered u [l]
+      using placed member
+      by (auto simp: any_member)
+    have contained: ∀m ← [l]. m ∈ ys
+      using named subset
+      by (auto simp: all_member)
+    show ?thesis
+      by (rule covered_superset[OF unit contained])
+  qed
+  show ?thesis
+    using deleted satisfied shortened
+    by blast
+qed
+
+/// The elimination stack depends only on the initial extension, the
+/// chosen representatives and the recorded implications.
+lemma extension_eliminate_from:
+  assumes stack: extension s = extension t
+    shows extension (eliminate_from k component implications s v) =
+      extension (eliminate_from k component implications t v)
+using stack
+proof (induct k arbitrary: s t v)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc j a b w)
+  let ?x = positive w
+  let ?r = representative component ?x
+  show ?case
+  proof (cases (?r == ?x || notb (substituted implications ?x)))
+    case True
+    show ?thesis
+      using True Suc.IH[OF Suc.prems, of (Suc w)]
+      by simp
+  next
+    case False
+    have step: extension (eliminate_from j component implications (deactivate (with_extension e a) w)
+        (Suc w)) = extension (eliminate_from j component implications
+          (deactivate (with_extension e b) w) (Suc w)) for e
+      by (rule Suc.IH) (simp add: deactivate.def)
+    show ?thesis
+      using False step Suc.prems
+      by simp
+  qed
+qed
+
+/// Eliminating substituted variables leaves the variable of a target
+/// active. Idempotence prevents the target itself being substituted.
+lemma active_target:
+  assumes signed: signed_projection n (target component implications)
+      and bound: v + k ≤ n
+      and code: l < n + n
+      and enabled: is_active s (variable (target component implications l)) = True
+    shows is_active (eliminate_from k component implications s v)
+      (variable (target component implications l)) = True
+using bound enabled
+proof (induct k arbitrary: s v)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc j t w)
+  let ?f = target component implications
+  let ?x = positive w
+  let ?r = representative component ?x
+  have below: w < n
+      and remaining: Suc w + j ≤ n
+    using Suc.prems
+    by omega
+  show ?case
+  proof (cases (?r == ?x || notb (substituted implications ?x)))
+    case True
+    show ?thesis
+      using True Suc.IH[OF remaining Suc.prems(2)]
+      by simp
+  next
+    case False
+    have changed: ?f ?x ≠ ?x
+      using False
+      by (auto simp: target.def)
+    have apart: w ≠ variable (?f l)
+      using projection_avoids[OF signed below changed code]
+      by auto
+    have keep: is_active (deactivate (with_extension e t) w) (variable (?f l)) = True for e
+      using Suc.prems(2) apart
+      by (simp add: is_active.def deactivate.def Array.get_set_other)
+    show ?thesis
+      using False Suc.IH[OF remaining keep]
+      by simp
+  qed
+qed
+
+/// Each retained literal is a target of an original literal. If the
+/// original clause was irredundant, that literal was active.
+lemma active_images:
+  assumes fit: clauses_fit (arena s) (variables s)
+      and previous: active_clauses s
+      and fitting: keeps_fitting (variables s) (arena s) (arena u)
+      and targets: ∀l < variables s + variables s. is_active s (variable l) = True ⇒
+        is_active u (variable (f l)) = True
+      and images: ∀r. r ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) r) ⇒
+        clause_image vs (arena u) short r (Arena.redundant (arena s) r)
+          [f l | l ← Arena.literals (arena s) r]
+    shows active_clauses u
+proof -
+  have live: is_active u (variable m) = True
+      if listed: r ∈ Layout.references (arena u)
+     and kept: ¬lift (Arena.garbage (arena u) r)
+     and original: Arena.redundant (arena u) r = False
+     and member: m ∈ Arena.literals (arena u) r for r m
+  proof -
+    have before: r ∈ Layout.references (arena s)
+        and used: ¬lift (Arena.garbage (arena s) r)
+      using fitting listed kept
+      by (auto simp: keeps_fitting.def)
+    have image: clause_image vs (arena u) short r (Arena.redundant (arena s) r)
+        [f l | l ← Arena.literals (arena s) r]
+      using images before used
+      by auto
+    have plain: Arena.redundant (arena s) r = False
+        and named: m ∈ [f l | l ← Arena.literals (arena s) r]
+      using image kept original member
+      by (auto simp: clause_image.def all_member)
+    obtain l where source: l ∈ Arena.literals (arena s) r
+               and target: m = f l
+      using named
+      by (auto simp: list.member_map)
+    have code: l < variables s + variables s
+      using fit before used source
+      by (auto simp: clauses_fit.def)
+    have active: is_active s (variable l) = True
+      using previous before used plain source
+      by (auto simp: active_clauses.def all_member)
+    show ?thesis
+      using active code targets target
+      by auto
+  qed
+  show ?thesis
+    using live
+    by (auto simp: active_clauses.def all_member)
+qed
+
+/// The original model can be recovered once each irredundant clause has
+/// a covered image and the extension contains the substitution witnesses.
+lemma recovers_images:
+  assumes before: recovers (extension s) cs (residual s)
+      and same: variables u = variables s
+      and stack: extension u = extension (eliminate_from (variables s) component implications s 0)
+      and signed: signed_projection (variables s) (target component implications)
+      and codes: ∀l < variables s + variables s.
+        target component implications l < variables s + variables s
+      and fixed: ∀l. value s l = Holds ⇒ target component implications l = l
+      and earlier: ∀l. value s l = Holds ⇒ covered u [l]
+      and placed: ∀xs i. (xs, i) ∈ short ⇒ ∃l ← xs. covered u [l]
+      and refs: Layout.references (arena u) = Layout.references (arena s)
+      and images: ∀r. r ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) r) ⇒
+        clause_image (values s) (arena u) short r (Arena.redundant (arena s) r)
+          [target component implications l | l ← Arena.literals (arena s) r]
+    shows recovers (extension u) cs (residual u)
+proof -
+  let ?f = target component implications
+  have root: covered u [?f l] if held: value s l = Holds for l
+  proof -
+    have unchanged: ?f l = l
+      using fixed held
+      by blast
+    have prior: covered u [l]
+      using earlier held
+      by blast
+    show ?thesis
+      using unchanged prior
+      by simp
+  qed
+  have roots: ∀l. value s l = Holds ⇒ level_of s (variable l) = 0 ⇒ covered u [?f l]
+    using root
+    by simp
+  have kept: ∀l. truth_at (values s) l = Holds ⇒ covered u [l]
+    using earlier
+    by (simp add: truth_at.def value.def)
+  have live: covered u [?f l | l ← Arena.literals (arena s) r]
+      if listed: r ∈ Layout.references (arena s)
+     and present: ¬lift (Arena.garbage (arena s) r)
+     and plain: Arena.redundant (arena s) r = False for r
+  proof -
+    have retained: r ∈ Layout.references (arena u)
+      using refs listed
+      by simp
+    have translated: clause_image (values s) (arena u) short r (Arena.redundant (arena s) r)
+        [?f l | l ← Arena.literals (arena s) r]
+      using images listed present
+      by blast
+    have image: clause_image (values s) (arena u) short r False
+        [?f l | l ← Arena.literals (arena s) r]
+      using translated plain
+      by simp
+    show ?thesis
+      by (rule image_covered[OF image retained kept placed])
+  qed
+  have all: ∀r ← Layout.references (arena s). ¬lift (Arena.garbage (arena s) r) ⇒
+      Arena.redundant (arena s) r = False ⇒ covered u [?f l | l ← Arena.literals (arena s) r]
+    using live
+    by (simp add: all_member)
+  have translate: covered u [?f l | l ← ls]
+      if present: covered s ls
+     and bounded: ∀l ← ls. l < variables s + variables s for ls
+    by (rule covered_translation[OF signed roots all present bounded])
+  have rewritten: ∀ls. covered s ls ⇒ (∀l ← ls. l < variables s + variables s) ⇒
+      covered u [?f l | l ← ls]
+    using translate
+    by simp
+  show ?thesis
+    by (rule recovers_rewritten[OF before same stack signed codes rewritten])
+qed
+
+/// Substituting in every live clause, removing substituted variables
+/// and placing the resulting units preserves model recovery. The
+/// representatives must be active, respect complements and keep each
+/// literal already true at the root.
+theorem substitute_rewrite_models:
+  assumes ready: search_invariant s
+      and rooted: root_fixed s
+      and root: level s = 0
+      and clear: ∀v. mark_of (marks s) v = 0
+      and before: recovers (extension s) cs (residual s)
+      and previous: active_clauses s
+      and signed: signed_projection (variables s) (target component implications)
+      and codes: ∀l < variables s + variables s.
+        target component implications l < variables s + variables s
+      and fixed: ∀l. value s l = Holds ⇒ target component implications l = l
+      and enabled: ∀l < variables s + variables s. is_active s (variable l) = True ⇒
+        is_active s (variable (target component implications l)) = True
+      and run: substitute_from (Arena.limit (arena s)) (values s) (units s) component implications
+        (arena s) (marks s) (log s) (next_id s) [] Arena.first = (a, ms, lg, i, short)
+      and removed: eliminate_from (variables s) component implications
+        (with_next_id i (with_log lg (with_marks ms (with_arena a s)))) 0 = t
+      and placed: place_short (reverse short) (with_watches (Watch.rebuild (variables s) (arena t))
+        t) = u
+      and ok: inconsistent u = False
+    shows recovers (extension u) cs (residual u) ∧ active_clauses u ∧ pass_result u s
+proof -
+  let ?f = target component implications
+  let ?v = with_next_id i (with_log lg (with_marks ms (with_arena a s)))
+  let ?w = with_watches (Watch.rebuild (variables s) (arena t)) t
+  have rewritten: rewrites_root ?w s
+    by (rule substitute_rewrites_root[OF ready rooted root codes run removed])
+  have ready_w: search_invariant ?w
+    by (rule rewrite_search[OF ready rewritten])
+  have same: variables ?w = variables s
+      and values: values ?w = values s
+      and root_w: level ?w = 0
+    using rewritten root
+    by (auto simp: rewrites_root.def keeps_trail.def)
+  have formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and room: variables s ≤ Array.length (marks s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have fits: substitutes_fitting (variables s) (arena s) (a, ms, lg, i, short)
+    using substitute_first_fits[OF formed fit room codes, of (Arena.limit (arena s))
+      (values s) (units s) (log s) (next_id s)] run
+    by simp
+  have short_codes: ∀ls j m. (ls, j) ∈ reverse short ⇒ m ∈ ls ⇒ m < variables ?w + variables ?w
+    using fits same member_reverse
+    by (auto simp: substitutes_fitting.def)
+  note units = place_short_models[OF ready_w root_w short_codes placed ok]
+  have assigned: search_invariant u
+      and root_u: level u = 0
+    using place_short_search[OF ready_w root_w short_codes] placed root_w
+    by (auto simp: pass_result.def)
+  have earlier: covered u [l] if held: value s l = Holds for l
+  proof -
+    have prior: value ?w l = Holds
+      using values held
+      by (simp add: value.def)
+    have holds: value u l = Holds
+      using units prior
+      by auto
+    show ?thesis
+      by (rule covered_unit[OF assigned root_u holds])
+  qed
+  have old: ∀l. value s l = Holds ⇒ covered u [l]
+    using earlier
+    by simp
+  have satisfied: ∃l ← xs. covered u [l] if member: (xs, j) ∈ short for xs j
+  proof -
+    have listed: (xs, j) ∈ reverse short
+      using member member_reverse
+      by simp
+    obtain l where present: l ∈ xs
+               and held: value u l = Holds
+      using units listed
+      by (auto simp: any_member)
+    show ?thesis
+      using present covered_unit[OF assigned root_u held]
+      by (auto simp: any_member)
+  qed
+  have all: ∀xs j. (xs, j) ∈ short ⇒ ∃l ← xs. covered u [l]
+    using satisfied
+    by simp
+  have arena_t: arena t = a
+    using eliminate_from_frame[of ?v (variables s) component implications 0] removed
+    by (simp add: keeps_engine.def)
+  have arena_u: arena u = a
+      and size: variables u = variables s
+      and saved: extension u = extension t
+      and flags: active u = active t
+    using units arena_t same
+    by (auto simp: model_data.def)
+  have fitting: keeps_fitting (variables s) (arena s) (arena u)
+    using fits arena_u
+    by (simp add: substitutes_fitting.def)
+  have refs: Layout.references (arena u) = Layout.references (arena s)
+    using fitting
+    by (simp add: keeps_fitting.def)
+  have image: clause_image (values s) (arena u) short r (Arena.redundant (arena s) r)
+      [?f l | l ← Arena.literals (arena s) r]
+      if listed: r ∈ Layout.references (arena s)
+     and live: ¬lift (Arena.garbage (arena s) r) for r
+    using substitute_from_images[OF formed fit room clear codes run listed live] arena_u
+    by simp
+  have images: ∀r. r ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) r) ⇒
+      clause_image (values s) (arena u) short r (Arena.redundant (arena s) r)
+        [?f l | l ← Arena.literals (arena s) r]
+    using image
+    by simp
+  have initial: extension ?v = extension s
+    by simp
+  have stack: extension u = extension (eliminate_from (variables s) component implications s 0)
+    using extension_eliminate_from[OF initial, of (variables s) component implications 0]
+      saved removed
+    by simp
+  have recovered: recovers (extension u) cs (residual u)
+    by (rule recovers_images[OF before size stack signed codes fixed old all refs images])
+  have preserve: is_active u (variable (?f l)) = True
+      if code: l < variables s + variables s
+     and chosen: is_active s (variable l) = True for l
+  proof -
+    have first: is_active ?v (variable (?f l)) = True
+      using enabled code chosen
+      by (auto simp: is_active.def)
+    have bound: 0 + variables s ≤ variables s
+      by simp
+    show ?thesis
+      using active_target[OF signed bound code first] flags removed
+      by (simp add: is_active.def)
+  qed
+  have targets: ∀l < variables s + variables s. is_active s (variable l) = True ⇒
+      is_active u (variable (?f l)) = True
+    using preserve
+    by simp
+  have first: pass_result ?w s
+    using ready_w rewritten
+    by (simp add: pass_result.def dimensions.def rewrites_root.def keeps_trail.def
+      boolean_reasons.def reason_of.def trail_at.def)
+  have second: pass_result u ?w
+    using place_short_search[OF ready_w root_w short_codes] placed
+    by simp
+  show ?thesis
+    using recovered active_images[OF fit previous fitting targets images]
+      pass_result_transitive[OF first second]
+    by simp
+qed
+
+section Substitution and propagation
+
+/// Placing the units gives a model-ready state. Root propagation
+/// preserves this property unless it discovers a contradiction.
+lemma rewrite_model_ready:
+  assumes ready: search_invariant s
+      and explained: boolean_reasons s
+      and previous: model_ready p s
+      and derived: derived_pairs s (components s) t ids
+      and clear: ∀v. mark_of (marks t) v = 0
+      and selected: table = clear_fixed (variables s) (values t) (components s) ids
+      and run: substitute_from (Arena.limit (arena t)) (values t) (units t) (components s) table
+        (arena t) (marks t) (log t) (next_id t) [] Arena.first = (a, ms, lg, i, short)
+      and removed: eliminate_from (variables t) (components s) table
+        (with_next_id i (with_log lg (with_marks ms (with_arena a t)))) 0 = v
+      and placed: place_short (reverse short) (with_watches (Watch.rebuild (variables t) (arena v))
+        v) = u
+      and ok: inconsistent u = False
+    shows inconsistent (settle_root u) = True ∨ model_ready p (settle_root u)
+proof -
+  let ?f = target (components s) table
+  have kept: round_keeps t s
+      and root: level t = 0
+      and prior: retained s t
+      and valid: valid_implications s (components s) ids
+    using derived
+    by (auto simp: derived_pairs.def)
+  have check: search_invariant t
+      and reasons: boolean_reasons t
+      and size: variables t = variables s
+      and rooted: root_fixed t
+    using kept explained
+    by (auto simp: round_keeps.def)
+  have agree: values_agree t
+      and formed: watches_formed (arena s) (watches s)
+      and fit: clauses_fit (arena s) (variables s)
+    using ready check
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def
+      trail_invariant.def trail_consistent.def)
+  have certified: valid_implications s (components s) table
+    using selected cleared_implications[OF valid, where k = variables s and vs = values t]
+    by simp
+  have signed: signed_projection (variables t) ?f
+    by (rule target_signed[OF certified])
+  have codes: ∀l < variables t + variables t. ?f l < variables t + variables t
+    using size target_code[OF formed fit, where implications = table]
+    by auto
+  have kept_literal: ?f l = l if held: value t l = Holds for l
+    using selected size target_fixed[OF agree held, where component = components s and ids = ids]
+    by simp
+  have fixed: ∀l. value t l = Holds ⇒ ?f l = l
+    using kept_literal
+    by blast
+  have flags: active t = active s
+    using prior
+    by (simp add: retained.def keeps_variables.def)
+  have enabled: ∀l < variables t + variables t. is_active t (variable l) = True ⇒
+      is_active t (variable (?f l)) = True
+    using flags target_active[OF certified]
+    by (simp add: is_active.def)
+  let ?cs = codes (clause_list p)
+  have before: variables t = variable_count p
+      and recovery: recovers (extension t) ?cs (residual t)
+      and active: active_clauses t
+      and scan: propagation_ready t
+    using model_ready_retained[OF previous prior]
+    by (auto simp: model_ready.def)
+  note start = check rooted root clear recovery active
+  note projection = signed codes fixed enabled
+  have recovered: recovers (extension u) ?cs (residual u)
+      and clauses: active_clauses u
+      and result: pass_result u t
+    using substitute_rewrite_models[OF start projection run removed placed ok]
+    by auto
+  have checked: search_invariant u
+      and explained_u: boolean_reasons u
+      and root_u: level u = 0
+      and same: variables u = variable_count p
+    using result before reasons root
+    by (auto simp: pass_result.def dimensions.def)
+  have bounds: scan_bounds u
+      and restored: propagation_ready u
+    using substitute_rewrite_scan[OF check rooted root scan clear codes run removed placed]
+    by auto
+  have renewed: model_ready p u
+    using same recovered clauses bounds restored
+    by (simp add: model_ready.def)
+  show ?thesis
+    using retained_settle_root[OF checked explained_u root_u bounds restored]
+      model_ready_retained[OF renewed, where t = settle_root u]
+    by blast
+qed
+
+/// Equivalent-literal substitution either detects a contradiction or
+/// leaves every model of the residual clauses recoverable. The proof
+/// uses only the compatibility tests on the chosen representatives.
+theorem substitute_model_ready:
+  assumes ready: search_invariant s
+      and explained: boolean_reasons s
+      and marked: marks_clear s
+      and previous: model_ready p s
+    shows inconsistent (substitute s effort) = True ∨ model_ready p (substitute s effort)
+proof (cases (notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+    fixed s == assigned s && explained_from (assigned s) s 0))
+  case False
+  show ?thesis
+    using False previous
+    by (simp add: substitute.def)
+next
+  case True
+  note going = True
+  have root: level s = 0
+      and fixed: fixed s = assigned s
+      and clear: inconsistent s = False
+      and done: propagated s = assigned s
+    using going
+    by auto
+  have bounds: scan_bounds s
+      and scan: propagation_ready s
+    using previous
+    by (auto simp: model_ready.def)
+  let ?n = variables s
+  let ?component = components s
+  let ?nontrivial = mark_classes (?n + ?n) ?component (Array.make (?n + ?n) False) 0
+  let ?limit = ticks (counts s) + effort
+  let ?initial = Array.make (?n + ?n) (0 : ℕ)
+  let ?d = derive_all ?n ?component ?nontrivial s ?initial 0 ?limit
+  obtain t ids where derived: ?d = (t, ids)
+    by (cases ?d; auto)
+  show ?thesis
+  proof (cases (inconsistent t))
+    case True
+    show ?thesis
+      using going derived True
+      by (simp add: substitute.def)
+  next
+    case False
+    note consistent = False
+    have initial: derived_pairs s ?component s ?initial
+      by (rule initial_pairs[OF ready root fixed clear bounds scan done])
+    have pairs: derived_pairs s ?component t ids
+      by (rule derive_all_pairs[OF ready explained initial derived consistent])
+    have same: variables t = variables s
+      using pairs
+      by (simp add: derived_pairs.def round_keeps.def)
+    have idle: idle_marks s
+      by (rule search_idle_marks[OF ready marked])
+    have clean: ∀v. mark_of (marks t) v = 0
+      using derive_all_idle_marks[OF idle, of ?n ?component ?nontrivial ?initial 0 ?limit] derived
+      by (simp add: idle_marks.def marks_clear.def mark_of.def)
+    obtain table where selected: table = clear_fixed (variables s) (values t) (components s) ids
+      by simp
+    let ?run = substitute_from (Arena.limit (arena t)) (values t) (units t) ?component
+      table (arena t) (marks t) (log t) (next_id t) [] Arena.first
+    obtain a ms lg i short where run: ?run = (a, ms, lg, i, short)
+      by (cases ?run; auto)
+    let ?v = eliminate_from ?n ?component table
+      (with_next_id i (with_log lg (with_marks ms (with_arena a t)))) 0
+    let ?u = place_short (reverse short) (with_watches (Watch.rebuild ?n (arena ?v)) ?v)
+    have removed: eliminate_from (variables t) ?component table
+        (with_next_id i (with_log lg (with_marks ms (with_arena a t)))) 0 = ?v
+      using same
+      by simp
+    have placed: place_short (reverse short) (with_watches (Watch.rebuild (variables t) (arena ?v))
+        ?v) = ?u
+      using same
+      by simp
+    show ?thesis
+    proof (cases (inconsistent ?u))
+      case True
+      show ?thesis
+        using going derived consistent selected run True
+        by (simp add: substitute.def)
+    next
+      case False
+      have ok: inconsistent ?u = False
+        using False
+        by simp
+      have after: inconsistent (settle_root ?u) = True ∨ model_ready p (settle_root ?u)
+        by (rule rewrite_model_ready[OF ready explained previous pairs clean selected run removed
+          placed ok])
+      show ?thesis
+        using going derived consistent selected run False after
+        by (simp add: substitute.def)
+    qed
+  qed
+qed

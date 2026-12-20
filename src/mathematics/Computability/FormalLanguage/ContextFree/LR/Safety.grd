@@ -1,0 +1,644 @@
+/// A Boolean safety check for LR(1) automata: a parse it admits never gets
+/// stuck.
+///
+/// Following Jourdan, Pottier and Leroy, *Validating LR(1) parsers*, ESOP 2012,
+/// the automaton is accompanied by an [`annotation`]: for every non-initial
+/// state, numbered sets of the states that may lie below it on the stack,
+/// nearest first, and for every initial state the code of the nonterminal it
+/// accepts. [`safe`] checks, entry by entry, that
+///
+/// - every state entered by a shift or a goto has an action, is not initial,
+///   and its sets hold the state it is entered from and then cover, depth by
+///   depth, the sets of that state;
+/// - every reduction's production exists, the reducing state lists a set at
+///   the depth of the production's body, and every state in that set has a
+///   goto on the production's nonterminal or is an initial state accepting it;
+/// - the parser's initial state has an action and no sets, and accepts the
+///   parser's start nonterminal.
+///
+/// The check is a structural computation over the tries, executable by
+/// `compute`. Sets are lists of state keys; inclusion is tested as
+/// [`sublist_test`], which is sound for any lists and recognises inclusion
+/// exactly when the sets are listed in one common order, such as strictly
+/// ascending.
+///
+/// The safety theorem [`parse_safe`] states that when the check accepts, the
+/// interpreter never ends [`Stuck`]: every parse is accepted, rejected or runs
+/// out of fuel. The proof maintains the invariant [`stack_safe`] that each
+/// state on the stack has an action, is not initial, and that the states
+/// beneath it lie in its sets. Safety needs neither the validator of
+/// [`theory@Computability.FormalLanguage.ContextFree.LR.Validation`] nor
+/// injective codes, and it says nothing about the trees; together with
+/// that theory's `parse_sound` it describes every outcome of a validated parse.
+/// Everything is intuitionistic.
+theory Computability.FormalLanguage.ContextFree.LR.Safety where
+
+open import Computability.FormalLanguage.ContextFree.Grammar
+open import Computability.FormalLanguage.ContextFree.LR.Automaton
+open import Computability.FormalLanguage.ContextFree.ParseTree
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.List.Sublists
+open import Data.Maybe.Basic
+open import Data.Nat.Binary
+open import Data.Tree.Trie
+open import Foundations.DecidableEquality
+
+/// The annotation and its check.
+section Check
+
+/// The past states of an automaton, the certificate of its safety.
+///
+/// A set of states is a list of state keys, numbered by a positive binary
+/// number. For a state with `n` past symbols, its entry in
+/// [`past_states`] lists `n + 1` set numbers, nearest first: set `i` holds
+/// the states that may lie `i + 1` entries below the top of the stack when the
+/// automaton is in the state, the last being the state below the deepest past
+/// symbol. Initial states carry no past states; instead [`start_codes`] gives
+/// the code of the nonterminal each one accepts.
+structure annotation = Annotation
+  /// The set numbers below each non-initial state, nearest first; an absent
+  /// entry claims nothing.
+  past_states : trie (list num),
+  /// The numbered sets of states.
+  state_sets : trie (list num),
+  /// The code of the nonterminal accepted in each initial state.
+  start_codes : trie num
+
+/// The set numbers below a state, nearest first; none when the annotation
+/// claims nothing.
+def past_ids : annotation → num → list num where
+  past_ids certificate state = default [] (lookup state (past_states certificate))
+
+/// A numbered set of states, empty when the number is not listed.
+def state_set : annotation → num → list num where
+  state_set certificate number = default [] (lookup number (state_sets certificate))
+
+/// Whether each of the later sets includes the earlier set at the same depth,
+/// with no more later sets than earlier ones.
+fun covers : annotation → list num → list num → bool where
+  covers certificate [] earlier = True |
+  covers certificate (later # laters) [] = False |
+  covers certificate (later # laters) (earlier # earliers) =
+    sublist_test (state_set certificate earlier) (state_set certificate later) &&
+      covers certificate laters earliers
+
+/// Whether the sets of a state entered from `source` hold `source` nearest and
+/// then cover the sets of `source`.
+fun follows : annotation → num → list num → bool where
+  follows certificate source [] = True |
+  follows certificate source (nearest # deeper) =
+    contains source (state_set certificate nearest) &&
+      covers certificate deeper (past_ids certificate source)
+
+/// Whether entering a state from `source` keeps the stack safe: the entered
+/// state has an action, is not initial, and its past states follow `source`.
+def enters_safely : automaton terminal nonterminal → annotation → num → num → bool where
+  enters_safely automaton certificate source entered =
+    is_justb (lookup entered (actions automaton)) &&
+      is_nothingb (lookup entered (start_codes certificate)) &&
+      follows certificate source (past_ids certificate entered)
+
+/// Whether an optional start code is the given code.
+fun starts_with : maybe num → num → bool where
+  starts_with Nothing key = False |
+  starts_with (Just accepted) key = accepted == key
+
+/// Whether a reduction to the nonterminal with code `key` may land on a state:
+/// the state has a goto on it, or is an initial state accepting it.
+def lands : automaton terminal nonterminal → annotation → num → num → bool where
+  lands automaton certificate key state =
+    is_justb (target (lookup state (gotos automaton)) key) ||
+      starts_with (lookup state (start_codes certificate)) key
+
+/// Whether a reduction may land on every state of a list.
+fun lands_all : automaton terminal nonterminal → annotation → num → list num → bool where
+  lands_all automaton certificate key [] = True |
+  lands_all automaton certificate key (state # states) =
+    lands automaton certificate key state && lands_all automaton certificate key states
+
+/// Whether, one entry having been popped into the set `nearest`, popping one
+/// more entry for each remaining symbol lands safely.
+fun pops_safely : automaton terminal nonterminal → annotation → num → list α → num → list num →
+    bool where
+  pops_safely automaton certificate key [] nearest deeper =
+    lands_all automaton certificate key (state_set certificate nearest) |
+  pops_safely automaton certificate key (x # xs) nearest [] = False |
+  pops_safely automaton certificate key (x # xs) nearest (following # deeper) =
+    pops_safely automaton certificate key xs following deeper
+
+/// Whether popping one entry per symbol from a state with the given sets lands
+/// safely.
+fun reduction_safe : automaton terminal nonterminal → annotation → num → num → list α →
+    list num → bool where
+  reduction_safe automaton certificate state key [] numbers = lands automaton certificate key state |
+  reduction_safe automaton certificate state key (x # xs) [] = False |
+  reduction_safe automaton certificate state key (x # xs) (nearest # deeper) =
+    pops_safely automaton certificate key xs nearest deeper
+
+/// Whether a production exists and reducing by it in a state lands safely.
+fun production_safe : automaton terminal nonterminal → annotation → num →
+    maybe (nonterminal × list (symbol terminal nonterminal)) → bool where
+  production_safe automaton certificate state Nothing = False |
+  production_safe automaton certificate state (Just (name, body)) =
+    reduction_safe automaton certificate state (nonterminal_code automaton name) (reverse body)
+      (past_ids certificate state)
+
+/// Whether reducing by a numbered production in a state is safe.
+def reduces_safely : automaton terminal nonterminal → annotation → num → num → bool where
+  reduces_safely automaton certificate state production =
+    production_safe automaton certificate state (lookup production (productions automaton))
+
+/// Whether an entry of a lookahead row is safe.
+fun lookahead_safe : automaton terminal nonterminal → annotation → num → num → lookahead_action →
+    bool where
+  lookahead_safe automaton certificate state key (Shift entered) =
+    enters_safely automaton certificate state entered |
+  lookahead_safe automaton certificate state key (Reduce production) =
+    reduces_safely automaton certificate state production
+
+/// Whether a state's action is safe.
+fun action_safe : automaton terminal nonterminal → annotation → num → action → bool where
+  action_safe automaton certificate state (Default production) =
+    reduces_safely automaton certificate state production |
+  action_safe automaton certificate state (Lookahead row) =
+    every (lookahead_safe automaton certificate state) row
+
+/// Whether an entry of a goto row is safe.
+def goto_safe : automaton terminal nonterminal → annotation → num → num → num → bool where
+  goto_safe automaton certificate state key entered = enters_safely automaton certificate state entered
+
+/// Whether a state's goto row is safe.
+def goto_row_safe : automaton terminal nonterminal → annotation → num → trie num → bool where
+  goto_row_safe automaton certificate state row = every (goto_safe automaton certificate state) row
+
+/// Whether every action and goto of the tables is safe.
+def safe_tables : automaton terminal nonterminal → annotation → bool where
+  safe_tables automaton certificate =
+    every (action_safe automaton certificate) (actions automaton) &&
+      every (goto_row_safe automaton certificate) (gotos automaton)
+
+/// The safety check of a parser: safe tables, and an initial state with an
+/// action and no past states that accepts the start nonterminal.
+def safe : parser token terminal nonterminal → annotation → bool where
+  safe p certificate =
+    safe_tables (tables p) certificate &&
+      is_justb (lookup (initial p) (actions (tables p))) &&
+      is_nothingb (lookup (initial p) (past_states certificate)) &&
+      starts_with (lookup (initial p) (start_codes certificate))
+        (nonterminal_code (tables p) (start p))
+
+/// The meaning of the checks.
+section Reflection
+
+/// The conjuncts of the safety check.
+lemma safe_parts:
+  assumes safe p certificate = True
+    shows every (action_safe (tables p) certificate) (actions (tables p)) = True ∧
+      every (goto_row_safe (tables p) certificate) (gotos (tables p)) = True ∧
+      lookup (initial p) (actions (tables p)) ≠ Nothing ∧
+      past_ids certificate (initial p) = [] ∧
+      starts_with (lookup (initial p) (start_codes certificate))
+        (nonterminal_code (tables p) (start p)) = True
+using assms
+by (cases lookup (initial p) (past_states certificate))
+  (auto simp: safe.def safe_tables.def past_ids.def true_iff)
+
+/// A start code that passes the test is that code.
+lemma starts_with_true:
+  assumes starts_with code key = True
+    shows code = Just key
+using assms
+by (cases code) (auto simp: true_iff)
+
+/// The states listed in sets, depth by depth, from the nearest.
+fun fits_below : annotation → list num → list num → prop where
+  fits_below certificate [] states = ⊤ |
+  fits_below certificate (number # numbers) [] = ⊥ |
+  fits_below certificate (number # numbers) (state # states) =
+    state ∈ state_set certificate number ∧ fits_below certificate numbers states
+
+/// Sets that cover others hold every state those hold.
+lemma covers_fits:
+  assumes covers certificate later earlier = True
+      and fits_below certificate earlier states
+    shows fits_below certificate later states
+using assms
+proof (induct later arbitrary: earlier states)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons number numbers previous below)
+  obtain first rest where split: previous = first # rest
+    using Cons.prems(1)
+    by (cases previous) auto
+  obtain state others where states: below = state # others
+    using Cons.prems(2) split
+    by (cases below) auto
+  have included: lift (sublist_test (state_set certificate first) (state_set certificate number))
+    using Cons.prems(1) split
+    by (simp add: true_iff)
+  have held: state ∈ state_set certificate first
+    using Cons.prems(2) split states
+    by simp
+  have member: state ∈ state_set certificate number
+    using member_sublists_member sublist_test_sound[OF included] held
+    by blast
+  have rest_covered: covers certificate numbers rest = True
+    using Cons.prems(1) split
+    by (simp add: true_iff)
+  have rest_fit: fits_below certificate rest others
+    using Cons.prems(2) split states
+    by simp
+  show ?case
+    using Cons.IH[OF rest_covered rest_fit] member states
+    by simp
+qed
+
+/// A reduction landing on every state of a list lands on each of them.
+lemma lands_all_member:
+  assumes lands_all automaton certificate key states = True
+      and state ∈ states
+    shows lands automaton certificate key state = True
+using assms
+by (induct states) (auto simp: true_iff)
+
+/// The invariant.
+section Invariant
+
+/// The states beneath the top of the stack, nearest first, down to the
+/// initial state.
+fun below : num → stack token nonterminal → list num where
+  below initial [] = [] |
+  below initial ((state, tree) # entries) = current initial entries # below initial entries
+
+/// Every state on the stack has an action and is not initial, and the states
+/// beneath it lie in its sets.
+fun stack_safe : parser token terminal nonterminal → annotation → stack token nonterminal → prop where
+  stack_safe p certificate [] = ⊤ |
+  stack_safe p certificate ((state, tree) # entries) =
+    lookup state (actions (tables p)) ≠ Nothing ∧
+      lookup state (start_codes certificate) = Nothing ∧
+      fits_below certificate (past_ids certificate state) (below (initial p) ((state, tree) # entries)) ∧
+      stack_safe p certificate entries
+
+/// A step result is safe when it continues with a safe stack or finishes
+/// otherwise than stuck.
+fun result_safe : parser token terminal nonterminal → annotation → step_result token nonterminal →
+    prop where
+  result_safe p certificate (Continue entries input) = stack_safe p certificate entries |
+  result_safe p certificate (Finished result) = result ≠ Stuck
+
+/// The current state of a safe stack has an action, the states beneath it lie
+/// in its sets, and it is initial only on the empty stack.
+lemma current_safe:
+  assumes safe p certificate = True
+      and stack_safe p certificate entries
+    shows lookup (current (initial p) entries) (actions (tables p)) ≠ Nothing ∧
+      fits_below certificate (past_ids certificate (current (initial p) entries))
+        (below (initial p) entries) ∧
+      (lookup (current (initial p) entries) (start_codes certificate) ≠ Nothing ⇒ entries = [])
+proof (cases entries)
+  case Nil
+  then show ?thesis
+    using safe_parts[OF assms(1)]
+    by simp
+next
+  case (Cons entry rest)
+  obtain state tree where pair: entry = (state, tree)
+    by (cases entry) auto
+  then show ?thesis
+    using assms(2) Cons
+    by simp
+qed
+
+/// Entering a state checked from the current one keeps the stack safe.
+lemma enter_safe:
+  assumes safe p certificate = True
+      and stack_safe p certificate entries
+      and enters_safely (tables p) certificate (current (initial p) entries) entered = True
+    shows stack_safe p certificate ((entered, tree) # entries)
+proof -
+  have parts: lookup entered (actions (tables p)) ≠ Nothing ∧
+      lookup entered (start_codes certificate) = Nothing ∧
+      follows certificate (current (initial p) entries) (past_ids certificate entered) = True
+    using assms(3)
+    by (simp add: enters_safely.def true_iff)
+  have beneath: fits_below certificate (past_ids certificate (current (initial p) entries))
+      (below (initial p) entries)
+    using current_safe[OF assms(1) assms(2)]
+    by simp
+  have fits_below certificate (past_ids certificate entered)
+      (current (initial p) entries # below (initial p) entries)
+  proof (cases past_ids certificate entered)
+    case Nil
+    then show ?thesis
+      by simp
+  next
+    case (Cons nearest deeper)
+    have current (initial p) entries ∈ state_set certificate nearest ∧
+        covers certificate deeper (past_ids certificate (current (initial p) entries)) = True
+      using parts Cons
+      by (simp add: true_iff)
+    then show ?thesis
+      using covers_fits beneath Cons
+      by auto
+  qed
+  then show ?thesis
+    using parts assms(2)
+    by simp
+qed
+
+/// Popping one entry per remaining symbol from a stack whose current state
+/// lies in the set `nearest` succeeds, keeps the stack safe, and lands safely.
+lemma pops_safe:
+  assumes pops_safely (tables p) certificate key symbols nearest deeper = True
+      and current (initial p) entries ∈ state_set certificate nearest
+      and fits_below certificate deeper (below (initial p) entries)
+      and stack_safe p certificate entries
+    shows ∃popped rest. pop symbols children entries = Just (popped, rest) ∧
+      lands (tables p) certificate key (current (initial p) rest) = True ∧
+      stack_safe p certificate rest
+using assms
+proof (induct symbols arbitrary: nearest deeper children entries)
+  case (Nil top numbers trees stacked)
+  have lands_all (tables p) certificate key (state_set certificate top) = True
+    using Nil.prems(1)
+    by simp
+  then show ?case
+    using lands_all_member[OF this Nil.prems(2)] Nil.prems(4)
+    by simp
+next
+  case (Cons x xs top numbers trees stacked)
+  obtain following others where listed: numbers = following # others
+    using Cons.prems(1)
+    by (cases numbers) auto
+  obtain entry more where split: stacked = entry # more
+    using Cons.prems(3) listed
+    by (cases stacked) auto
+  obtain state tree where pair: entry = (state, tree)
+    by (cases entry) auto
+  have popping: pops_safely (tables p) certificate key xs following others = True
+    using Cons.prems(1) listed
+    by simp
+  have nearer: current (initial p) more ∈ state_set certificate following
+    using Cons.prems(3) listed split pair
+    by simp
+  have deeper_fit: fits_below certificate others (below (initial p) more)
+    using Cons.prems(3) listed split pair
+    by simp
+  have safe_below: stack_safe p certificate more
+    using Cons.prems(4) split pair
+    by simp
+  show ?case
+    using Cons.IH[OF popping nearer deeper_fit safe_below] split pair
+    by simp
+qed
+
+/// The interpreter's steps.
+section Steps
+
+/// Finishing a reduction that lands safely is safe.
+lemma finish_safe:
+  assumes safe p certificate = True
+      and stack_safe p certificate rest
+      and lands (tables p) certificate (nonterminal_code (tables p) name) (current (initial p) rest) =
+        True
+    shows result_safe p certificate (finish p (accepting p name rest) name tree rest input)
+proof (cases accepting p name rest)
+  case True
+  then show ?thesis
+    by (cases input) auto
+next
+  case False
+  show ?thesis
+  proof (cases target (lookup (current (initial p) rest) (gotos (tables p)))
+      (nonterminal_code (tables p) name))
+    case Nothing
+    have starts_with (lookup (current (initial p) rest) (start_codes certificate))
+        (nonterminal_code (tables p) name) = True
+      using assms(3) Nothing
+      by (simp add: lands.def true_iff)
+    then have starting: lookup (current (initial p) rest) (start_codes certificate) =
+        Just (nonterminal_code (tables p) name)
+      by (rule starts_with_true)
+    have empty: rest = []
+      using current_safe[OF assms(1) assms(2)] starting
+      by simp
+    have lookup (initial p) (start_codes certificate) = Just (nonterminal_code (tables p) (start p))
+      using safe_parts[OF assms(1)] starts_with_true
+      by blast
+    then have accepting p name rest = True
+      using starting empty
+      by (simp add: accepting.def)
+    then show ?thesis
+      using False
+      by simp
+  next
+    case (Just entered)
+    obtain row where row: lookup (current (initial p) rest) (gotos (tables p)) = Just row
+      using Just
+      by (cases lookup (current (initial p) rest) (gotos (tables p))) auto
+    have entry: lookup (nonterminal_code (tables p) name) row = Just entered
+      using Just row
+      by simp
+    have goto_row_safe (tables p) certificate (current (initial p) rest) row = True
+      using safe_parts[OF assms(1)] row
+      by (auto intro: every_lookup)
+    then have goto_safe (tables p) certificate (current (initial p) rest)
+        (nonterminal_code (tables p) name) entered = True
+      using entry
+      by (auto simp: goto_row_safe.def intro: every_lookup)
+    then have stack_safe p certificate ((entered, tree) # rest)
+      using enter_safe[OF assms(1) assms(2)]
+      by (simp add: goto_safe.def)
+    then show ?thesis
+      using False Just
+      by (simp add: goto.def)
+  qed
+qed
+
+/// A reduction checked from the current state is safe.
+lemma reduce_safe:
+  assumes safe p certificate = True
+      and stack_safe p certificate entries
+      and reduces_safely (tables p) certificate (current (initial p) entries) production = True
+    shows result_safe p certificate (reduce p production entries input)
+proof (cases lookup production (productions (tables p)))
+  case Nothing
+  then show ?thesis
+    using assms(3)
+    by (simp add: reduces_safely.def)
+next
+  case (Just rule)
+  obtain name body where named: rule = (name, body)
+    by (cases rule) auto
+  have checked: reduction_safe (tables p) certificate (current (initial p) entries)
+      (nonterminal_code (tables p) name) (reverse body) (past_ids certificate (current (initial p) entries)) =
+      True
+    using assms(3) Just named
+    by (simp add: reduces_safely.def)
+  have result: reduce p production entries input =
+      resume p name (pop (reverse body) [] entries) input
+    using Just named
+    by (simp add: reduce.def)
+  have ∃popped rest. pop (reverse body) [] entries = Just (popped, rest) ∧
+      lands (tables p) certificate (nonterminal_code (tables p) name) (current (initial p) rest) = True ∧
+      stack_safe p certificate rest
+  proof (cases reverse body)
+    case Nil
+    then show ?thesis
+      using checked assms(2)
+      by simp
+  next
+    case (Cons x xs)
+    obtain nearest deeper where numbers: past_ids certificate (current (initial p) entries) = nearest # deeper
+      using checked Cons
+      by (cases past_ids certificate (current (initial p) entries)) auto
+    have fitting: fits_below certificate (nearest # deeper) (below (initial p) entries)
+      using current_safe[OF assms(1) assms(2)] numbers
+      by simp
+    obtain entry more where split: entries = entry # more
+      using fitting
+      by (cases entries) auto
+    obtain state tree where pair: entry = (state, tree)
+      by (cases entry) auto
+    have popping: pops_safely (tables p) certificate (nonterminal_code (tables p) name) xs nearest deeper =
+        True
+      using checked Cons numbers
+      by simp
+    have nearer: current (initial p) more ∈ state_set certificate nearest
+      using fitting split pair
+      by simp
+    have deeper_fit: fits_below certificate deeper (below (initial p) more)
+      using fitting split pair
+      by simp
+    have safe_below: stack_safe p certificate more
+      using assms(2) split pair
+      by simp
+    show ?thesis
+      using pops_safe[OF popping nearer deeper_fit safe_below, of ([tree])] Cons split pair
+      by simp
+  qed
+  then obtain popped rest where popped: pop (reverse body) [] entries = Just (popped, rest)
+      and landing: lands (tables p) certificate (nonterminal_code (tables p) name) (current (initial p) rest) =
+        True
+      and safe_rest: stack_safe p certificate rest
+    by blast
+  show ?thesis
+    using finish_safe[OF assms(1) safe_rest landing] result popped
+    by simp
+qed
+
+/// A step from a safe stack is safe.
+lemma step_safe:
+  assumes safe p certificate = True
+      and stack_safe p certificate entries
+    shows result_safe p certificate (step p entries input)
+proof -
+  obtain action where found: lookup (current (initial p) entries) (actions (tables p)) = Just action
+    using current_safe[OF assms(1) assms(2)]
+    by (cases lookup (current (initial p) entries) (actions (tables p))) auto
+  have checked: action_safe (tables p) certificate (current (initial p) entries) action = True
+    using safe_parts[OF assms(1)] found
+    by (auto intro: every_lookup)
+  show ?thesis
+  proof (cases action)
+    case (Default production)
+    then show ?thesis
+      using found checked reduce_safe[OF assms(1) assms(2)]
+      by (simp add: step.def)
+  next
+    case (Lookahead row)
+    show ?thesis
+    proof (cases input)
+      case Nil
+      then show ?thesis
+        using found Lookahead
+        by (simp add: step.def)
+    next
+      case (Cons token tokens)
+      show ?thesis
+      proof (cases lookup (terminal_code (tables p) (classify p token)) row)
+        case Nothing
+        then show ?thesis
+          using found Lookahead Cons
+          by (simp add: step.def)
+      next
+        case (Just choice)
+        have chosen: lookahead_safe (tables p) certificate (current (initial p) entries)
+            (terminal_code (tables p) (classify p token)) choice = True
+          using checked Lookahead Just
+          by (auto intro: every_lookup)
+        show ?thesis
+        proof (cases choice)
+          case (Shift entered)
+          have entering: enters_safely (tables p) certificate (current (initial p) entries) entered = True
+            using chosen Shift
+            by simp
+          have stack_safe p certificate ((entered, Leaf token) # entries)
+            by (rule enter_safe[OF assms(1) assms(2) entering])
+          then show ?thesis
+            using found Lookahead Cons Just Shift
+            by (simp add: step.def)
+        next
+          case (Reduce production)
+          then show ?thesis
+            using found Lookahead Cons Just chosen reduce_safe[OF assms(1) assms(2)]
+            by (simp add: step.def)
+        qed
+      qed
+    qed
+  qed
+qed
+
+/// Running from a safe result is safe, for any fuel.
+lemma run_safe:
+  assumes safe p certificate = True
+      and result_safe p certificate reached
+    shows result_safe p certificate (run fuel p reached)
+using assms(2)
+proof (induct fuel arbitrary: reached)
+  case (Zero progress)
+  show ?case
+  proof (cases progress)
+    case (Continue entries input)
+    have stack_safe p certificate entries
+      using Zero.prems Continue
+      by simp
+    then show ?thesis
+      using step_safe[OF assms(1)] Continue
+      by simp
+  next
+    case (Finished ended)
+    then show ?thesis
+      using Zero.prems
+      by simp
+  qed
+next
+  case (Suc remaining progress)
+  have once: result_safe p certificate (run remaining p progress)
+    using Suc.IH Suc.prems
+    by blast
+  have twice: result_safe p certificate (run remaining p (run remaining p progress))
+    using Suc.IH once
+    by blast
+  show ?case
+    using Suc.prems twice
+    by (cases progress) auto
+qed
+
+/// Safety: a parser passing the check never gets stuck, so every parse is
+/// accepted, rejected or runs out of fuel.
+theorem parse_safe:
+  assumes safe p certificate = True
+    shows parse fuel p input ≠ Stuck
+proof -
+  have result_safe p certificate (run fuel p (Continue [] input))
+    using run_safe[OF assms]
+    by simp
+  then show ?thesis
+    by (cases run fuel p (Continue [] input)) (auto simp: parse.def)
+qed

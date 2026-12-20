@@ -1,0 +1,337 @@
+/// Constructive frontier expansion for breadth-first graph search.
+///
+/// A frontier stores actual edge paths with their final vertices. Extension
+/// scans the existing frontier and the graph's edge listing; discovery then
+/// scans candidate vertices and omits previously visited ones. All choices
+/// are computed by existing first-match operations. Equality reflection is
+/// required only between members of the supplied vertex carrier.
+///
+/// This layer interface proves path soundness and exactly which new vertices
+/// it discovers. Exhaustion and shortest-path guarantees belong to the
+/// breadth-first iteration built over these operations.
+theory Combinatorics.Graph.Algorithms.Frontier where
+
+open import Combinatorics.Graph.Algorithms.VertexElimination
+open import Combinatorics.Graph.Basic
+open import Combinatorics.Graph.Connectivity.Basic
+open import Combinatorics.Graph.Relation
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Distinct
+open import Data.List.Find
+open import Data.Maybe.Basic as Maybe
+open import Function.Basic
+open import Relation.FinitePath
+open import Sets.Finite.Finiteness
+open import Sets.Set.Basic
+
+/// Visited membership is tested with the supplied vertex comparison.
+section Visited vertices
+
+/// Decide whether a vertex equals any previously visited vertex.
+def visited_test : (ν → ν → bool) → list ν → ν → bool where
+  visited_test same visited v = maybe.case False (constant True) (List.find (same v) visited)
+
+/// Reflected comparison on the carrier reflects membership in its visited list.
+lemma visited_test_correct:
+    fixes V : set ν
+      and visited : list ν
+  assumes source: v ∈ V
+      and members: ∀u. u ∈ visited ⇒ u ∈ V
+      and equality: ∀u w ∈ V. lift (same u w) ⇔ u = w
+    shows lift (visited_test same visited v) ⇔ v ∈ visited
+proof -
+  have present: Maybe.is_just (List.find (same v) visited) ⇔
+      (∃u. u ∈ visited ∧ lift (same v u))
+    by (rule find_present)
+  show ?thesis
+    using present source members equality
+    by (cases (List.find (same v) visited)) (auto simp: visited_test.def)
+qed
+
+/// Existing paths extend by a computed direct edge.
+section Extending frontier paths
+
+/// Return the first frontier path that extends by one actual edge to `v`.
+def extend_frontier : (ν → ν → bool) → endpoint_map ε ν → list ε →
+    list (ν × list ε) → ν → maybe (list ε) where
+  extend_frontier same ends edges routes v =
+    find_goal_word (λp. Maybe.map (λsuffix. snd p ++ suffix)
+      (find_edge_path same ends edges (fst p) v)) (constant True) routes
+
+/// Extending sound stored paths produces another sound walk from their
+/// common source. The new edge is found by scanning the actual edge listing.
+theorem extend_frontier_sound:
+    fixes V : set ν
+      and E : set ε
+      and ends : endpoint_map ε ν
+      and routes : list (ν × list ε)
+      and source v : ν
+  assumes shaped: graph_on V E ends
+      and listed: E = of_list edges
+      and target: v ∈ V
+      and equality: ∀u w ∈ V. lift (same u w) ⇔ u = w
+      and prefixes: ∀p. p ∈ routes ⇒ walk V E ends source (snd p) (fst p)
+      and found: extend_frontier same ends edges routes v = Just labels
+    shows walk V E ends source labels v
+proof -
+  have search: find_goal_word (λp. Maybe.map (λsuffix. snd p ++ suffix)
+      (find_edge_path same ends edges (fst p) v)) (constant True) routes = Just labels
+    using found
+    by (simp only: extend_frontier.def)
+  obtain p where member: p ∈ routes
+      and mapped: Maybe.map (λsuffix. snd p ++ suffix)
+        (find_edge_path same ends edges (fst p) v) = Just labels
+    using find_goal_word_sound[OF search]
+    by auto
+  obtain suffix where step: find_edge_path same ends edges (fst p) v = Just suffix
+      and result: labels = snd p ++ suffix
+    using mapped
+    by auto
+  have prefix: walk V E ends source (snd p) (fst p)
+    using prefixes member
+    by iprover
+  have current: fst p ∈ V
+    using prefix
+    by (auto dest: walk_endpoints)
+  have last: walk V E ends (fst p) suffix v
+    by (rule find_edge_path_sound[OF shaped listed current target equality step])
+  have walk V E ends source (snd p ++ suffix) v
+    by (rule walk_append[OF prefix last])
+  then show ?thesis
+    by (simp only: result)
+qed
+
+/// A frontier extension succeeds exactly when some stored endpoint takes an
+/// actual graph step to the queried target. Stored paths need not be unique.
+theorem extend_frontier_present:
+    fixes V : set ν
+      and E : set ε
+      and ends : endpoint_map ε ν
+      and routes : list (ν × list ε)
+  assumes shaped: graph_on V E ends
+      and listed: E = of_list edges
+      and target: v ∈ V
+      and equality: ∀u w ∈ V. lift (same u w) ⇔ u = w
+      and members: ∀p. p ∈ routes ⇒ fst p ∈ V
+    shows Maybe.is_just (extend_frontier same ends edges routes v) ⇔
+      (∃p. p ∈ routes ∧ edge_relation V E ends (fst p) v)
+proof -
+  have postprocess: Maybe.is_just (Maybe.map (λsuffix. snd p ++ suffix) option) ⇔
+      Maybe.is_just option for p : ν × list ε and option : maybe (list ε)
+    by (cases option) auto
+  have direct: Maybe.is_just (find_edge_path same ends edges (fst p) v) ⇔
+      edge_relation V E ends (fst p) v if member: p ∈ routes for p
+  proof -
+    have current: fst p ∈ V
+      using members member
+      by iprover
+    show ?thesis
+      by (rule find_edge_path_present[OF shaped listed current target equality])
+  qed
+  show ?thesis
+    using direct
+    by (simp add: extend_frontier.def find_goal_word_present postprocess)
+qed
+
+/// A new layer scans candidate vertices, retaining one path per discovered
+/// occurrence and omitting visited candidates before extending paths.
+section Discovering new vertices
+
+/// Compute the next layer by scanning the supplied candidate list. A distinct
+/// candidate list yields one entry per newly discovered vertex.
+fun next_frontier : (ν → ν → bool) → endpoint_map ε ν → list ε → list ν →
+    list (ν × list ε) → list ν → list (ν × list ε) where
+  next_frontier same ends edges visited routes [] = [] |
+  next_frontier same ends edges visited routes (v # vertices) =
+    (let rest = next_frontier same ends edges visited routes vertices in
+      if visited_test same visited v then rest
+      else maybe.case rest (λpath. (v, path) # rest)
+        (extend_frontier same ends edges routes v))
+
+/// A returned entry is exactly an unvisited listed candidate with a computed
+/// extension. No global membership decision or path-result oracle is assumed.
+lemma next_frontier_member:
+    fixes V : set ν
+      and vertices visited : list ν
+      and routes : list (ν × list ε)
+      and ends : endpoint_map ε ν
+      and v : ν
+      and path : list ε
+  assumes candidates: ∀u. u ∈ vertices ⇒ u ∈ V
+      and previous: ∀u. u ∈ visited ⇒ u ∈ V
+      and equality: ∀u w ∈ V. lift (same u w) ⇔ u = w
+    shows (v, path) ∈ next_frontier same ends edges visited routes vertices ⇔
+      v ∈ vertices ∧ v ∉ visited ∧ extend_frontier same ends edges routes v = Just path
+proof -
+  have correct: lift (visited_test same visited u) ⇔ u ∈ visited if u ∈ V for u
+    by (rule visited_test_correct[OF that previous equality])
+  show ?thesis
+    using candidates
+  proof (induct vertices)
+    case Nil
+    show ?case
+      by simp
+  next
+    case (Cons u rest)
+    have head: u ∈ V and remaining: ∀x. x ∈ rest ⇒ x ∈ V
+      using Cons.prems
+      by auto
+    have tail: (v, path) ∈ next_frontier same ends edges visited routes rest ⇔
+        v ∈ rest ∧ v ∉ visited ∧ extend_frontier same ends edges routes v = Just path
+      by (rule Cons.IH[OF remaining])
+    have test: lift (visited_test same visited u) ⇔ u ∈ visited
+      by (rule correct[OF head])
+    show ?case
+      using tail test
+      by (cases (visited_test same visited u);
+        cases (extend_frontier same ends edges routes u)) (auto simp: true_iff false_iff)
+  qed
+qed
+
+/// Every returned entry comes from a candidate and a computed extension,
+/// independently of whether the visited test reflects mathematical membership.
+lemma next_frontier_returned:
+    fixes vertices : list ν
+      and routes : list (ν × list ε)
+      and ends : endpoint_map ε ν
+      and v : ν
+      and path : list ε
+  assumes member: (v, path) ∈ next_frontier same ends edges visited routes vertices
+    shows v ∈ vertices ∧ extend_frontier same ends edges routes v = Just path
+using member
+proof (induct vertices)
+  case Nil
+  show ?case
+    using Nil
+    by simp
+next
+  case (Cons u rest)
+  show ?case
+    using Cons.IH Cons.prems
+    by (cases (visited_test same visited u);
+      cases (extend_frontier same ends edges routes u)) (auto simp: true_iff false_iff)
+qed
+
+/// Newly discovered paths are sound even if the visited test discards
+/// extra vertices: filtering cannot introduce an unsound extension.
+theorem next_frontier_sound:
+    fixes V : set ν
+      and E : set ε
+      and ends : endpoint_map ε ν
+      and routes : list (ν × list ε)
+      and vertices visited : list ν
+      and source v : ν
+  assumes shaped: graph_on V E ends
+      and listed: E = of_list edges
+      and candidates: ∀u. u ∈ vertices ⇒ u ∈ V
+      and equality: ∀u w ∈ V. lift (same u w) ⇔ u = w
+      and prefixes: ∀p. p ∈ routes ⇒ walk V E ends source (snd p) (fst p)
+      and member: (v, path) ∈ next_frontier same ends edges visited routes vertices
+    shows walk V E ends source path v
+proof -
+  have candidate: v ∈ vertices
+      and returned: extend_frontier same ends edges routes v = Just path
+    using next_frontier_returned[OF member]
+    by auto
+  have target: v ∈ V
+    using candidates candidate
+    by iprover
+  show ?thesis
+    by (rule extend_frontier_sound[OF shaped listed target equality prefixes returned])
+qed
+
+/// A new vertex is discovered exactly when it is an unvisited candidate
+/// adjacent to a stored frontier endpoint. Every successful test returns
+/// an actual path, rather than only a Boolean existence certificate.
+theorem next_frontier_present:
+    fixes V : set ν
+      and E : set ε
+      and ends : endpoint_map ε ν
+      and routes : list (ν × list ε)
+      and vertices visited : list ν
+      and v : ν
+  assumes shaped: graph_on V E ends
+      and listed: E = of_list edges
+      and candidates: ∀u. u ∈ vertices ⇒ u ∈ V
+      and previous: ∀u. u ∈ visited ⇒ u ∈ V
+      and equality: ∀u w ∈ V. lift (same u w) ⇔ u = w
+      and members: ∀p. p ∈ routes ⇒ fst p ∈ V
+    shows (∃path. (v, path) ∈ next_frontier same ends edges visited routes vertices) ⇔
+      v ∈ vertices ∧ v ∉ visited ∧ (∃p. p ∈ routes ∧ edge_relation V E ends (fst p) v)
+proof -
+  have membership: (v, path) ∈ next_frontier same ends edges visited routes vertices ⇔
+      v ∈ vertices ∧ v ∉ visited ∧ extend_frontier same ends edges routes v = Just path for path
+    by (rule next_frontier_member[OF candidates previous equality])
+  have outputs: (∃path. (v, path) ∈ next_frontier same ends edges visited routes vertices) ⇔
+      v ∈ vertices ∧ v ∉ visited ∧ Maybe.is_just (extend_frontier same ends edges routes v)
+    using membership
+    by (cases (extend_frontier same ends edges routes v)) auto
+  have extension: Maybe.is_just (extend_frontier same ends edges routes v) ⇔
+      (∃p. p ∈ routes ∧ edge_relation V E ends (fst p) v) if candidate: v ∈ vertices
+  proof -
+    have target: v ∈ V
+      using candidates candidate
+      by iprover
+    show ?thesis
+      by (rule extend_frontier_present[OF shaped listed target equality members])
+  qed
+  show ?thesis
+    using outputs extension
+    by auto
+qed
+
+/// Output vertex keys remain within the candidate list, independently of
+/// all graph and equality assumptions.
+lemma next_frontier_keys:
+    fixes vertices : list ν
+      and routes : list (ν × list ε)
+      and ends : endpoint_map ε ν
+      and v : ν
+  assumes member: v ∈ List.map fst (next_frontier same ends edges visited routes vertices)
+    shows v ∈ vertices
+proof -
+  obtain p where entry: p ∈ next_frontier same ends edges visited routes vertices
+      and key: fst p = v
+    using member
+    by (auto simp: list.member_map)
+  have pair_member: (fst p, snd p) ∈ next_frontier same ends edges visited routes vertices
+    using entry
+    by simp
+  have fst p ∈ vertices
+    using next_frontier_returned[OF pair_member]
+    by auto
+  then show ?thesis
+    by (simp only: key)
+qed
+
+/// Distinct candidate vertices give distinct output keys. This structural
+/// guarantee uses neither graph well-formedness nor equality reflection.
+theorem next_frontier_distinct:
+    fixes vertices : list ν
+      and routes : list (ν × list ε)
+      and ends : endpoint_map ε ν
+  assumes unique: distinct vertices
+    shows distinct (List.map fst (next_frontier same ends edges visited routes vertices))
+using unique
+proof (induct vertices)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons u rest)
+  have tail_unique: distinct rest and absent: u ∉ rest
+    using Cons.prems
+    by simp
+  have tail_distinct: distinct (List.map fst (next_frontier same ends edges visited routes rest))
+    by (rule Cons.IH[OF tail_unique])
+  have bounded: ∀v. v ∈ List.map fst (next_frontier same ends edges visited routes rest) ⇒ v ∈ rest
+    by (iprover only: next_frontier_keys)
+  have fresh: u ∉ List.map fst (next_frontier same ends edges visited routes rest)
+    using bounded absent
+    by auto
+  show ?case
+    using tail_distinct fresh Cons.prems
+    by (cases (visited_test same visited u);
+      cases (extend_frontier same ends edges routes u)) (auto simp: distinct.simps)
+qed

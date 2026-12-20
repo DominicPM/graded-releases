@@ -1,0 +1,835 @@
+/// The sweep's changes to the clause arena: recording a saved search
+/// position and moving a watch to a replacement literal.
+///
+/// When the long watch of a false literal `k` finds a replacement at position
+/// `q` of its clause `r`, the sweep records `q` as the clause's saved search
+/// position, and unless the replacement holds it [moves][`moved`] the watch:
+/// it writes the other watched literal at position `0`, the replacement at
+/// position `1` and `k` at position `q`. These writes exchange literals of
+/// the clause ([`move_swaps`]), so they keep the arena well formed with the
+/// same references, every header and every other clause ([`move_keeps`]),
+/// make the other watched literal and the replacement the first two
+/// literals ([`move_watched`]) and keep the clauses fitting
+/// ([`clauses_fit_move`]), after the saved search position is recorded too
+/// ([`move_placed`]).
+///
+/// A move [keeps the other clauses][`keeps_others`], and so their watches
+/// ([`watch_keeps_others`]); it [reorders][`reorders`] the moved clause,
+/// keeping its identifier and garbage flag and permuting its literals. A clause with an unassigned literal is the
+/// reason of no trail literal ([`unreasoned`]), so moving its watch keeps the
+/// invariants of the trail ([`trail_invariant_keeps_others`]); recording a
+/// search position keeps every clause, and so the invariants too
+/// ([`trail_invariant_place`]). Neither change touches what a saved trail
+/// needs of the arena ([`saved_fits_place`], [`saved_fits_keeps_others`]),
+/// and the invariants of the trail do not depend on the number of
+/// propagated literals, the watch lists or the saved trail
+/// ([`trail_invariant_frame`]). Everything holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Propagate.Moving where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Vector.Pool.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+import Logic.Propositional.SAT.CDCL.Arena.Slots as Slots
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+import Logic.Propositional.SAT.CDCL.Propagate.Saved as Saved
+open import Logic.Propositional.SAT.CDCL.Propagate.Watching
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.State.Watched
+open import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+/// The fields of the written-back engine that the invariants read.
+section Frame
+
+/// Writing another arena into an engine written back by propagation is
+/// writing that arena back.
+lemma with_arena_propagation [simp]:
+  shows with_arena b (with_propagation vs ls rs ps ts n p a w t s) =
+    with_propagation vs ls rs ps ts n p b w t s
+by (simp add: with_propagation.def)
+
+/// The invariants of the trail of an engine into which the arrays of
+/// propagation are written back hold for another arena when its reasons are
+/// causal, watched and levelled there, whatever the number of propagated
+/// literals, the watch lists and the saved trail.
+lemma trail_invariant_arena:
+  assumes kept: trail_invariant (with_propagation vs ls rs ps ts n p a w t s)
+      and causal: reasons_causal (with_propagation vs ls rs ps ts n p' b w' t' s)
+      and watched: reasons_watched (with_propagation vs ls rs ps ts n p' b w' t' s)
+      and levelled: reasons_levelled (with_propagation vs ls rs ps ts n p' b w' t' s)
+    shows trail_invariant (with_propagation vs ls rs ps ts n p' b w' t' s)
+proof -
+  let ?s = with_propagation vs ls rs ps ts n p a w t s
+  let ?t = with_propagation vs ls rs ps ts n p' b w' t' s
+  have fields: values ?t = values ?s ∧ levels ?t = levels ?s ∧ reasons ?t = reasons ?s ∧
+      positions ?t = positions ?s ∧ trail ?t = trail ?s ∧ assigned ?t = assigned ?s ∧
+      variables ?t = variables ?s ∧ control ?t = control ?s ∧ level ?t = level ?s
+    by (simp add: with_propagation.def)
+  show ?thesis
+    using kept causal watched levelled views_same[of ?t ?s] levels_recorded_same[of ?t ?s]
+      levels_ordered_same[of ?t ?s] decisions_first_same[of ?t ?s] fields
+    by (simp add: trail_invariant.def)
+qed
+
+/// The invariants of the trail of an engine into which the arrays of
+/// propagation are written back do not depend on the number of propagated
+/// literals, the watch lists or the saved trail.
+lemma trail_invariant_frame:
+  assumes kept: trail_invariant (with_propagation vs ls rs ps ts n p a w t s)
+    shows trail_invariant (with_propagation vs ls rs ps ts n p' a w' t' s)
+using kept trail_invariant_same[of (with_propagation vs ls rs ps ts n p' a w' t' s)
+  (with_propagation vs ls rs ps ts n p a w t s)]
+by (simp add: with_propagation.def)
+
+/// Recording a saved search position.
+section Placing
+
+/// Recording the saved search position of a clause keeps its literals.
+lemma literal_set_position:
+  shows Arena.literal (Arena.set_position a r q) r i = Arena.literal a r i
+proof -
+  have r + 5 ≠ r + Arena.header_words + i
+    by (simp add: Arena.header_words.def; omega)
+  then show ?thesis
+    by (simp add: Arena.literal.def Arena.set_position.def Layout.word_set_other)
+qed
+
+/// Recording the saved search position of a clause of a well-formed arena
+/// keeps the invariants of the trail.
+theorem trail_invariant_place:
+  assumes kept: trail_invariant (with_propagation vs ls rs ps ts n p a w t s)
+      and formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+    shows trail_invariant (with_propagation vs ls rs ps ts n p (Arena.set_position a r q) w t s)
+proof -
+  let ?s = with_propagation vs ls rs ps ts n p a w t s
+  have same: Headers.same_clauses (arena ?s) (Arena.set_position a r q)
+    using Headers.same_clauses_set_position[OF formed member]
+    by simp
+  have causal: reasons_causal ?s
+      and watched: reasons_watched ?s
+      and levelled: reasons_levelled ?s
+    using kept
+    by (auto simp: trail_invariant.def)
+  show ?thesis
+    using trail_invariant_arena[OF kept] reasons_causal_same_clauses[OF causal same]
+      reasons_watched_same_clauses[OF watched causal same]
+      reasons_levelled_same_clauses[OF levelled causal same]
+    by simp
+qed
+
+/// Recording the saved search position of a clause of a well-formed arena
+/// keeps a saved trail fitting it.
+lemma saved_fits_place:
+  assumes fits: saved_fits a m st
+      and formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+    shows saved_fits (Arena.set_position a r q) m st
+proof -
+  have same: Headers.same_clauses a (Arena.set_position a r q)
+    by (rule Headers.same_clauses_set_position[OF formed member])
+  have kept: Arena.size (Arena.set_position a r q) c = Arena.size a c ∧
+      Arena.garbage (Arena.set_position a r q) c = Arena.garbage a c
+      if listed: c ∈ Layout.references a for c
+  proof -
+    have Arena.literals (Arena.set_position a r q) c = Arena.literals a c ∧
+        Arena.garbage (Arena.set_position a r q) c = Arena.garbage a c
+      using same listed
+      by (simp add: Headers.same_clauses.def)
+    then show ?thesis
+      using Layout.length_literals[of (Arena.set_position a r q) c]
+      by simp
+  qed
+  have refs: Layout.references (Arena.set_position a r q) = Layout.references a
+    using same
+    by (simp add: Headers.same_clauses.def)
+  show ?thesis
+    using fits refs kept
+    by (auto simp: saved_fits.def)
+qed
+
+/// Moving a watch.
+section Moving
+
+/// The clause at `r` after its watch of `k` moves to its literal `f` at
+/// position `q`: the other watched literal `o` at position `0`, `f` at
+/// position `1` and `k` at position `q`, as the sweep writes them.
+def moved : Arena.arena → ℕ → ℕ → ℕ → ℕ → ℕ → Arena.arena where
+  moved b r q k o f = Arena.set_literal (Arena.set_literal (Arena.set_literal b r 0 o) r 1 f) r q k
+
+/// A literal slot of a clause of a well-formed arena below its size holds
+/// the clause's literal there.
+lemma literal_slot:
+  assumes formed: Layout.well_formed b
+      and member: r ∈ Layout.references b
+      and below: i < Arena.size b r
+    shows r + Arena.header_words + i < Array.length b ∧
+      Array.get b (r + Arena.header_words + i) = Just (Arena.literal b r i)
+proof -
+  have fits: Arena.size b r ≤ Arena.capacity b r
+    using Layout.reference_inside[OF formed member]
+    by simp
+  have offset: Arena.header_words + i < Arena.footprint b r
+    using below fits
+    by (simp add: Arena.footprint.def; omega)
+  have inside: r + Arena.header_words + i < Array.length b
+    using Layout.reference_word_inside[OF formed member offset]
+    by (simp add: Arena.limit.def; omega)
+  obtain y where Array.get b (r + Arena.header_words + i) = Just y
+    using Array.get_exists inside
+    by blast
+  then show ?thesis
+    using inside
+    by (simp add: Arena.literal.def Arena.word.def)
+qed
+
+/// Moving the watch of `k` of the clause at `r` to the literal at position
+/// `q` exchanges literals: when `k` is first, the first two, so that the
+/// other watched literal comes first, and then the second with the one at
+/// `q`; otherwise the second with the one at `q`.
+lemma move_swaps:
+  assumes formed: Layout.well_formed b
+      and member: r ∈ Layout.references b
+      and watching: Arena.literal b r 0 = k ∨ Arena.literal b r 1 = k
+      and past: 2 ≤ q
+      and below: q < Arena.size b r
+    shows moved b r q k (other_watched b r k) (Arena.literal b r q) =
+      (if Arena.literal b r 0 == k then Arena.swap (Arena.swap b r 0 1) r 1 q
+       else Arena.swap b r 1 q)
+proof -
+  let ?i = r + Arena.header_words
+  have positive: 0 < Arena.size b r
+      and second: 1 < Arena.size b r
+    using past below
+    by omega
+  have zero: Array.get b (?i + 0) = Just (Arena.literal b r 0)
+    using literal_slot[OF formed member positive]
+    by simp
+  have one: ?i + 1 < Array.length b
+    using literal_slot[OF formed member second]
+    by simp
+  have apart_zero: ?i + 0 ≠ ?i + q
+      and apart_one: ?i + 1 ≠ ?i + q
+    using past
+    by omega
+  show ?thesis
+  proof (cases (Arena.literal b r 0 == k))
+    case True
+    let ?x = Arena.set_literal (Arena.set_literal b r 0 (Arena.literal b r 1)) r 1 k
+    have inner: Arena.swap b r 0 1 = ?x
+      using True
+      by (simp add: Arena.swap.def)
+    have written: Arena.literal ?x r 1 = k
+      using one
+      by (simp add: Arena.literal.def Arena.set_literal.def Arena.word.def)
+    have kept: Arena.literal ?x r q = Arena.literal b r q
+      using apart_zero apart_one
+      by (simp add: Arena.literal.def Arena.set_literal.def Layout.word_set_other)
+    have outer: Arena.swap ?x r 1 q =
+        Arena.set_literal (Arena.set_literal ?x r 1 (Arena.literal b r q)) r q k
+      using written kept
+      by (simp add: Arena.swap.def)
+    show ?thesis
+      using True inner outer
+      by (simp add: moved.def other_watched.def Arena.set_literal.def)
+  next
+    case False
+    have second_k: Arena.literal b r 1 = k
+      using watching False
+      by auto
+    have same: Arena.set_literal b r 0 (Arena.literal b r 0) = b
+      using Array.set_get[OF zero]
+      by (simp add: Arena.set_literal.def)
+    show ?thesis
+      using False same second_k
+      by (simp add: moved.def other_watched.def Arena.swap.def)
+  qed
+qed
+
+/// Reordering the literals of a clause preserves its identifier and
+/// its garbage and redundancy flags. Propagation may exchange literals
+/// to move a watch, but cannot change which clauses are redundant.
+def reorders : Arena.arena → Arena.arena → prop where
+  reorders a b =
+    ∀c. c ∈ Layout.references a ⇒
+      Arena.identifier b c = Arena.identifier a c ∧ Arena.garbage b c = Arena.garbage a c ∧
+      Arena.redundant b c = Arena.redundant a c ∧
+      Permutation.permutation (Arena.literals a c) (Arena.literals b c)
+
+/// Every arena reorders its own clauses.
+lemma reorders_reflexive:
+  shows reorders a a
+by (simp add: reorders.def)
+
+/// A second reordering preserves all clauses of the original arena
+/// provided none of their references has disappeared. New clauses
+/// may have been added between the two reorderings.
+lemma reorders_inclusion:
+  assumes first: reorders a b
+      and second: reorders b c
+      and references: ∀r. r ∈ Layout.references a ⇒ r ∈ Layout.references b
+    shows reorders a c
+proof -
+  have step: Arena.identifier c x = Arena.identifier a x ∧ Arena.garbage c x = Arena.garbage a x ∧
+      Arena.redundant c x = Arena.redundant a x ∧
+      Permutation.permutation (Arena.literals a x) (Arena.literals c x)
+      if listed: x ∈ Layout.references a for x
+  proof -
+    have inner: Arena.identifier b x = Arena.identifier a x ∧
+        Arena.garbage b x = Arena.garbage a x ∧
+        Arena.redundant b x = Arena.redundant a x ∧
+        Permutation.permutation (Arena.literals a x) (Arena.literals b x)
+      using first listed
+      by (simp add: reorders.def)
+    have middle: x ∈ Layout.references b
+      using listed references
+      by simp
+    have outer: Arena.identifier c x = Arena.identifier b x ∧
+        Arena.garbage c x = Arena.garbage b x ∧
+        Arena.redundant c x = Arena.redundant b x ∧
+        Permutation.permutation (Arena.literals b x) (Arena.literals c x)
+      using second middle
+      by (simp add: reorders.def)
+    show ?thesis
+      using inner outer Permutation.trans[of (Arena.literals a x) (Arena.literals b x)
+          (Arena.literals c x)]
+      by simp
+  qed
+  show ?thesis
+    using step
+    by (simp add: reorders.def)
+qed
+
+/// Reordering the clauses composes when the intermediate arena has the
+/// references of the first.
+lemma reorders_transitive:
+  assumes first: reorders a b
+      and second: reorders b c
+      and references: Layout.references b = Layout.references a
+    shows reorders a c
+proof -
+  have kept: ∀r. r ∈ Layout.references a ⇒ r ∈ Layout.references b
+    using references
+    by simp
+  show ?thesis
+    by (rule reorders_inclusion[OF first second kept])
+qed
+
+/// An arena with the same clauses reorders them.
+lemma same_clauses_reorders:
+  assumes same: Headers.same_clauses a b
+    shows reorders a b
+using same
+by (auto simp: reorders.def Headers.same_clauses.def)
+
+/// The arena `b` keeps the clauses of the arena `a` other than the one at
+/// `r`: it is well formed with the same references, [reorders][`reorders`]
+/// the clauses of `a`, gives every clause the same size, and every other
+/// clause the same literals.
+def keeps_others : Arena.arena → Arena.arena → ℕ → prop where
+  keeps_others a b r =
+    Layout.well_formed b ∧ Layout.references b = Layout.references a ∧ reorders a b ∧
+      ∀c. c ∈ Layout.references a ⇒
+        Arena.size b c = Arena.size a c ∧ (c ≠ r ⇒ Arena.literals b c = Arena.literals a c)
+
+/// An arena that keeps the clauses other than `r` gives every clause the
+/// same size, garbage flag and identifier, and every other clause the same
+/// literals.
+lemma keeps_others_clause:
+  assumes others: keeps_others a b r
+      and listed: c ∈ Layout.references a
+    shows c ∈ Layout.references b ∧ Arena.size b c = Arena.size a c ∧
+      Arena.garbage b c = Arena.garbage a c ∧ Arena.identifier b c = Arena.identifier a c ∧
+      (c ≠ r ⇒ Arena.literals b c = Arena.literals a c)
+using others listed
+by (auto simp: keeps_others.def reorders.def)
+
+/// Exchanging two live literals of the clause at `r` of a well-formed arena
+/// keeps the other clauses.
+lemma keeps_others_swap:
+  assumes formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+      and left: i < Arena.size a r
+      and right: j < Arena.size a r
+    shows keeps_others a (Arena.swap a r i j) r
+proof -
+  have permuted: Permutation.permutation (Arena.literals a c) (Arena.literals (Arena.swap a r i j) c)
+      if listed: c ∈ Layout.references a for c
+  proof (cases c = r)
+    case True
+    show ?thesis
+      using Permutation.sym Slots.permutation_literals_swap[OF formed member left right] True
+      by blast
+  next
+    case False
+    show ?thesis
+      using Slots.swap_keeps[OF formed member left right listed] False
+      by simp
+  qed
+  show ?thesis
+    using Slots.swap_keeps[OF formed member left right]
+      Slots.swap_keeps[OF formed member left right member] permuted
+    by (auto simp: keeps_others.def reorders.def Arena.garbage.def Arena.redundant.def)
+qed
+
+/// An arena with the same clauses keeps the clauses other than any one.
+lemma keeps_others_same_clauses:
+  assumes same: Headers.same_clauses a b
+    shows keeps_others a b r
+proof -
+  have sized: Arena.size b c = Arena.size a c if listed: c ∈ Layout.references a for c
+    using same listed Layout.length_literals[of b c] Layout.length_literals[of a c]
+    by (auto simp: Headers.same_clauses.def)
+  show ?thesis
+    using same sized same_clauses_reorders[OF same]
+    by (auto simp: keeps_others.def Headers.same_clauses.def)
+qed
+
+/// Keeping the clauses other than `r` composes.
+lemma keeps_others_transitive:
+  assumes first: keeps_others a b r
+      and second: keeps_others b c r
+    shows keeps_others a c r
+proof -
+  have references: Layout.references b = Layout.references a
+      and reordered: reorders a b
+      and reordered_c: reorders b c
+    using first second
+    by (auto simp: keeps_others.def)
+  show ?thesis
+    using first second reorders_transitive[OF reordered reordered_c references]
+    by (auto simp: keeps_others.def)
+qed
+
+/// Moving a watch of the clause at `r` of a well-formed arena keeps the
+/// other clauses.
+lemma move_keeps:
+  assumes formed: Layout.well_formed b
+      and member: r ∈ Layout.references b
+      and watching: Arena.literal b r 0 = k ∨ Arena.literal b r 1 = k
+      and past: 2 ≤ q
+      and below: q < Arena.size b r
+    shows keeps_others b (moved b r q k (other_watched b r k) (Arena.literal b r q)) r
+proof -
+  have second: 1 < Arena.size b r
+    using past below
+    by omega
+  have positive: 0 < Arena.size b r
+    using past below
+    by omega
+  show ?thesis
+  proof (cases (Arena.literal b r 0 == k))
+    case True
+    let ?x = Arena.swap b r 0 1
+    have once: keeps_others b ?x r
+      by (rule keeps_others_swap[OF formed member positive second])
+    have formed_x: Layout.well_formed ?x
+        and member_x: r ∈ Layout.references ?x
+        and second_x: 1 < Arena.size ?x r
+        and below_x: q < Arena.size ?x r
+      using once member second below
+      by (auto simp: keeps_others.def)
+    have keeps_others ?x (Arena.swap ?x r 1 q) r
+      by (rule keeps_others_swap[OF formed_x member_x second_x below_x])
+    then show ?thesis
+      using move_swaps[OF formed member watching past below] True
+        keeps_others_transitive[OF once]
+      by simp
+  next
+    case False
+    show ?thesis
+      using move_swaps[OF formed member watching past below] False
+        keeps_others_swap[OF formed member second below]
+      by simp
+  qed
+qed
+
+/// Moving a watch of the clause at `r` of a well-formed arena keeps the
+/// clauses fitting.
+lemma clauses_fit_move:
+  assumes fit: clauses_fit b m
+      and formed: Layout.well_formed b
+      and member: r ∈ Layout.references b
+      and watching: Arena.literal b r 0 = k ∨ Arena.literal b r 1 = k
+      and past: 2 ≤ q
+      and below: q < Arena.size b r
+    shows clauses_fit (moved b r q k (other_watched b r k) (Arena.literal b r q)) m
+proof -
+  have second: 1 < Arena.size b r
+    using past below
+    by omega
+  have positive: 0 < Arena.size b r
+    using past below
+    by omega
+  show ?thesis
+  proof (cases (Arena.literal b r 0 == k))
+    case True
+    let ?x = Arena.swap b r 0 1
+    have once: keeps_others b ?x r
+      by (rule keeps_others_swap[OF formed member positive second])
+    have formed_x: Layout.well_formed ?x
+        and member_x: r ∈ Layout.references ?x
+        and second_x: 1 < Arena.size ?x r
+        and below_x: q < Arena.size ?x r
+      using once member second below
+      by (auto simp: keeps_others.def)
+    have fit_x: clauses_fit ?x m
+      by (rule clauses_fit_swap[OF fit formed member positive second])
+    show ?thesis
+      using move_swaps[OF formed member watching past below] True
+        clauses_fit_swap[OF fit_x formed_x member_x second_x below_x]
+      by simp
+  next
+    case False
+    show ?thesis
+      using move_swaps[OF formed member watching past below] False
+        clauses_fit_swap[OF fit formed member second below]
+      by simp
+  qed
+qed
+
+/// Moving the watch of `k` of the clause at `r` makes the other watched
+/// literal its first and the replacement its second.
+lemma move_watched:
+  assumes formed: Layout.well_formed b
+      and member: r ∈ Layout.references b
+      and past: 2 ≤ q
+      and below: q < Arena.size b r
+    shows Arena.literal (moved b r q k o f) r 0 = o ∧ Arena.literal (moved b r q k o f) r 1 = f
+proof -
+  let ?i = r + Arena.header_words
+  have positive: 0 < Arena.size b r
+      and second: 1 < Arena.size b r
+    using past below
+    by omega
+  have zero: ?i + 0 < Array.length b
+    using literal_slot[OF formed member positive]
+    by simp
+  have one: ?i + 1 < Array.length b
+    using literal_slot[OF formed member second]
+    by simp
+  have apart: ?i + q ≠ ?i ∧ ?i + q ≠ Suc ?i ∧ Suc ?i ≠ ?i
+    using past
+    by omega
+  show ?thesis
+    using zero one apart
+    by (simp add: moved.def Arena.literal.def Arena.set_literal.def Arena.word.def)
+qed
+
+/// Recording the saved search position `q` of the clause at `r` of a
+/// well-formed arena and moving its watch of `k` to its literal at `q`, as
+/// the sweep does, keeps the other clauses and the clauses fitting, and
+/// makes the other watched literal and the replacement its first two
+/// literals.
+lemma move_placed:
+  assumes formed: Layout.well_formed a
+      and fit: clauses_fit a m
+      and member: r ∈ Layout.references a
+      and watching: Arena.literal a r 0 = k ∨ Arena.literal a r 1 = k
+      and past: 2 ≤ q
+      and below: q < Arena.size a r
+    shows keeps_others a (moved (Arena.set_position a r q) r q k (other_watched a r k)
+        (Arena.literal a r q)) r ∧
+      clauses_fit (moved (Arena.set_position a r q) r q k (other_watched a r k)
+        (Arena.literal a r q)) m ∧
+      Arena.literal (moved (Arena.set_position a r q) r q k (other_watched a r k)
+        (Arena.literal a r q)) r 0 = other_watched a r k ∧
+      Arena.literal (moved (Arena.set_position a r q) r q k (other_watched a r k)
+        (Arena.literal a r q)) r 1 = Arena.literal a r q
+proof -
+  let ?b = Arena.set_position a r q
+  let ?x = moved ?b r q k (other_watched a r k) (Arena.literal a r q)
+  have same: Headers.same_clauses a ?b
+    by (rule Headers.same_clauses_set_position[OF formed member])
+  have kept: keeps_others a ?b r
+    by (rule keeps_others_same_clauses[OF same])
+  have formed_b: Layout.well_formed ?b
+      and member_b: r ∈ Layout.references ?b
+      and below_b: q < Arena.size ?b r
+    using kept member below
+    by (auto simp: keeps_others.def)
+  have watching_b: Arena.literal ?b r 0 = k ∨ Arena.literal ?b r 1 = k
+    using watching
+    by (simp add: literal_set_position)
+  have other: other_watched ?b r k = other_watched a r k ∧
+      Arena.literal ?b r q = Arena.literal a r q
+    by (simp add: other_watched.def literal_set_position)
+  have fit_b: clauses_fit ?b m
+    by (rule clauses_fit_set_position[OF fit formed member past])
+  have keeps_others a ?x r
+    using keeps_others_transitive[OF kept] move_keeps[OF formed_b member_b watching_b past below_b]
+      other
+    by simp
+  moreover have clauses_fit ?x m
+    using clauses_fit_move[OF fit_b formed_b member_b watching_b past below_b] other
+    by simp
+  moreover have Arena.literal ?x r 0 = other_watched a r k ∧
+      Arena.literal ?x r 1 = Arena.literal a r q
+    by (rule move_watched[OF formed_b member_b past below_b])
+  ultimately show ?thesis
+    by simp
+qed
+
+/// Clauses kept from one arena by another.
+section Keeping the other clauses
+
+/// A clause with the same literals in two arenas has the same literal at
+/// every position below its size.
+lemma literal_same_literals:
+  assumes same: Arena.literals b c = Arena.literals a c
+      and below: i < Arena.size a c
+    shows Arena.literal b c i = Arena.literal a c i
+proof -
+  have sized: Arena.size b c = Arena.size a c
+    using Layout.length_literals[of b c] Layout.length_literals[of a c] same
+    by simp
+  have (i <? Arena.size a c) = True
+    using below
+    by simp
+  then show ?thesis
+    using Layout.nth_literals[of b c i] Layout.nth_literals[of a c i] same sized
+    by simp
+qed
+
+/// The watches of a clause stay watches in an arena that keeps the clause
+/// with its size, garbage flag and literals.
+lemma watch_kept:
+  assumes kept: c ∈ Layout.references a ⇒ c ∈ Layout.references b ∧
+        Arena.size b c = Arena.size a c ∧ Arena.garbage b c = Arena.garbage a c ∧
+        Arena.literals b c = Arena.literals a c
+    shows (binary_watch a m x c ⇒ binary_watch b m x c) ∧ (long_watch a m c ⇒ long_watch b m c)
+proof -
+  have firsts: Arena.literal b c 0 = Arena.literal a c 0 ∧
+      Arena.literal b c 1 = Arena.literal a c 1
+      if listed: c ∈ Layout.references a and long: 2 ≤ Arena.size a c
+  proof -
+    have literals_same: Arena.literals b c = Arena.literals a c
+      using kept listed
+      by simp
+    have zero: 0 < Arena.size a c
+        and one: 1 < Arena.size a c
+      using long
+      by omega
+    show ?thesis
+      using literal_same_literals[OF literals_same zero]
+        literal_same_literals[OF literals_same one]
+      by simp
+  qed
+  show ?thesis
+    using kept firsts
+    by (auto simp: binary_watch.def long_watch.def)
+qed
+
+/// The watches of a clause other than `r` stay watches in an arena that
+/// keeps the clauses other than `r`.
+lemma watch_keeps_others:
+  assumes others: keeps_others a b r
+      and other: c ≠ r
+    shows (binary_watch a m x c ⇒ binary_watch b m x c) ∧ (long_watch a m c ⇒ long_watch b m c)
+proof -
+  have c ∈ Layout.references a ⇒ c ∈ Layout.references b ∧
+      Arena.size b c = Arena.size a c ∧ Arena.garbage b c = Arena.garbage a c ∧
+      Arena.literals b c = Arena.literals a c
+    using keeps_others_clause[OF others, of c] other
+    by simp
+  then show ?thesis
+    by (rule watch_kept)
+qed
+
+/// Formed watch lists stay formed in an arena that keeps the clauses other
+/// than `r`, when their watches of `r` stay watches there.
+lemma watches_formed_keeps_others:
+  assumes formed: watches_formed a w
+      and others: keeps_others a b r
+      and binary: ∀m i. Suc (i + i) < size_of w (binaries m) ⇒ clause_at w (binaries m) i = r ⇒
+        binary_watch b m (blocker_at w (binaries m) i) r
+      and long: ∀m i. Suc (i + i) < size_of w (longs m) ⇒ clause_at w (longs m) i = r ⇒
+        long_watch b m r
+    shows watches_formed b w
+proof -
+  have binaries: binary_watch b m (blocker_at w (binaries m) i) (clause_at w (binaries m) i)
+      if within: Suc (i + i) < size_of w (binaries m) for m i
+  proof (cases (clause_at w (binaries m) i = r))
+    case True
+    then show ?thesis
+      using binary within
+      by blast
+  next
+    case False
+    then show ?thesis
+      using formed_binary[OF formed within] watch_keeps_others[OF others False]
+      by blast
+  qed
+  have longs: long_watch b m (clause_at w (longs m) i)
+      if within: Suc (i + i) < size_of w (longs m) for m i
+  proof (cases (clause_at w (longs m) i = r))
+    case True
+    then show ?thesis
+      using long within
+      by blast
+  next
+    case False
+    then show ?thesis
+      using formed_long[OF formed within] watch_keeps_others[OF others False]
+      by blast
+  qed
+  show ?thesis
+    using formed binaries longs
+    by (simp add: watches_formed.def)
+qed
+
+/// The watches of every clause stay watches in an arena with the same
+/// clauses.
+lemma watch_same_clauses:
+  assumes same: Headers.same_clauses a b
+    shows (binary_watch a m x c ⇒ binary_watch b m x c) ∧ (long_watch a m c ⇒ long_watch b m c)
+proof -
+  have c ∈ Layout.references a ⇒ c ∈ Layout.references b ∧
+      Arena.size b c = Arena.size a c ∧ Arena.garbage b c = Arena.garbage a c ∧
+      Arena.literals b c = Arena.literals a c
+    using keeps_others_same_clauses[OF same, of c] same
+    by (auto simp: keeps_others.def Headers.same_clauses.def)
+  then show ?thesis
+    by (rule watch_kept)
+qed
+
+/// Formed watch lists stay formed in an arena with the same clauses.
+lemma watches_formed_same_clauses:
+  assumes formed: watches_formed a w
+      and same: Headers.same_clauses a b
+    shows watches_formed b w
+proof -
+  have binaries: binary_watch b m (blocker_at w (binaries m) i) (clause_at w (binaries m) i)
+      if within: Suc (i + i) < size_of w (binaries m) for m i
+    using formed_binary[OF formed within] watch_same_clauses[OF same]
+    by blast
+  have longs: long_watch b m (clause_at w (longs m) i)
+      if within: Suc (i + i) < size_of w (longs m) for m i
+    using formed_long[OF formed within] watch_same_clauses[OF same]
+    by blast
+  show ?thesis
+    using formed binaries longs
+    by (simp add: watches_formed.def)
+qed
+
+/// An arena that keeps the clauses other than `r` keeps a saved trail
+/// fitting.
+lemma saved_fits_keeps_others:
+  assumes fits: saved_fits a m st
+      and others: keeps_others a b r
+    shows saved_fits b m st
+using fits others
+by (auto simp: saved_fits.def keeps_others.def reorders.def)
+
+/// A clause with an unassigned literal is the reason of no trail literal of
+/// an engine with the invariants of the trail.
+lemma unreasoned:
+  assumes kept: trail_invariant s
+      and clause: 2 ≤ r
+      and member: m ∈ Arena.literals (arena s) r
+      and unset: value s m = Unassigned
+      and position: q < assigned s
+    shows reason_of s (variable (trail_at s q)) ≠ r
+proof -
+  have consistent: trail_consistent s
+      and causal: reasons_causal s
+    using kept
+    by (auto simp: trail_invariant.def)
+  have holds: value s (trail_at s q) = Holds
+    using trail_at_holds[OF consistent position]
+    by simp
+  have contradiction: ⊥ if named: reason_of s (variable (trail_at s q)) = r
+  proof -
+    have explains s r q
+      using causal position clause named
+      by (auto simp: reasons_causal.def)
+    then have reason_propagates s r (trail_at s q)
+      by (simp add: explains.def)
+    then have others: ∀x. x ∈ Arena.literals (arena s) r ⇒ x ≠ trail_at s q ⇒ value s x = Fails
+      by (simp add: reason_propagates.def)
+    have apart: m ≠ trail_at s q
+      using unset holds
+      by auto
+    have value s m = Fails
+      using others member apart
+      by blast
+    then show ⊥
+      using unset
+      by simp
+  qed
+  show ?thesis
+    using contradiction
+    by blast
+qed
+
+/// An arena that keeps the clauses other than `r`, the reason of no trail
+/// literal since one of its literals is unassigned, keeps the invariants of
+/// the trail.
+theorem trail_invariant_keeps_others:
+  assumes kept: trail_invariant (with_propagation vs ls rs ps ts n p a w t s)
+      and others: keeps_others a b r
+      and clause: 2 ≤ r
+      and member: m ∈ Arena.literals a r
+      and unset: truth_at vs m = Unassigned
+    shows trail_invariant (with_propagation vs ls rs ps ts n p b w t s)
+proof -
+  let ?s = with_propagation vs ls rs ps ts n p a w t s
+  have causal: reasons_causal ?s
+      and watched: reasons_watched ?s
+      and levelled: reasons_levelled ?s
+    using kept
+    by (auto simp: trail_invariant.def)
+  have same: reason_kept a b c (trail_at ?s q) ∧
+      take 2 (Arena.literals b c) = take 2 (Arena.literals a c)
+      if below: q < assigned ?s and caused: 2 ≤ c
+      and named: reason_of ?s (variable (trail_at ?s q)) = c for q c
+  proof -
+    have live: c ∈ Layout.references a ∧ ¬lift (Arena.garbage a c) ∧
+        trail_at ?s q ∈ Arena.literals a c
+      using reason_clause_live[OF causal below] caused named
+      by simp
+    have apart: c ≠ r
+      using unreasoned[OF kept clause, of m q] member unset below named
+      by simp
+    have Arena.literals b c = Arena.literals a c ∧ Arena.garbage b c = Arena.garbage a c ∧
+        c ∈ Layout.references b
+      using keeps_others_clause[OF others, of c] live apart
+      by simp
+    then show ?thesis
+      using live
+      by (simp add: reason_kept.def)
+  qed
+  have reasons: ∀q < assigned ?s. 2 ≤ reason_of ?s (variable (trail_at ?s q)) ⇒
+      reason_kept (arena ?s) b (reason_of ?s (variable (trail_at ?s q))) (trail_at ?s q)
+    using same
+    by auto
+  have firsts: ∀q < assigned ?s. 2 ≤ reason_of ?s (variable (trail_at ?s q)) ⇒
+      take 2 (Arena.literals b (reason_of ?s (variable (trail_at ?s q)))) =
+        take 2 (Arena.literals (arena ?s) (reason_of ?s (variable (trail_at ?s q))))
+    using same
+    by auto
+  show ?thesis
+    using trail_invariant_arena[OF kept] reasons_causal_with_arena[OF causal reasons]
+      reasons_watched_with_arena[OF watched firsts] reasons_levelled_with_arena[OF levelled reasons]
+    by simp
+qed

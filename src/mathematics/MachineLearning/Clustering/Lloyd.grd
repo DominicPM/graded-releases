@@ -1,0 +1,493 @@
+/// Lloyd's alternating minimisation.
+///
+/// One round assigns every sample to its nearest centre and moves every centre
+/// to the mean of its cluster ([`round`]). The score and the mean are supplied by
+/// the caller. The only assumption is that the mean of a nonempty list costs no
+/// more than any other centre does for that list. Then a round never increases
+/// the cost ([`round_cost_nonincreasing`]): moving the centres does not increase
+/// the cost of the old assignment, and reassigning the samples does not increase
+/// it either.
+///
+/// [`lloyd`] repeats rounds while the cost falls, up to a limit. Every centre
+/// that occurs is an original centre or the mean of a sublist of the samples, so
+/// with $k$ centres and $n$ samples some round among the first $(k+2^n)^k$ leaves
+/// the cost unchanged ([`cost_stops`]), and with that limit the result is a point
+/// where the cost has stopped falling ([`lloyd_finished`]). The number is a bound
+/// that proves termination, not an estimate of the running time. Nothing is
+/// claimed about how far the final cost is from the least possible one.
+theory MachineLearning.Clustering.Lloyd where
+
+open import Algebra.BigOperators.List as ListOperators
+open import Algebra.BigOperators.Ordered.Basic as Ordered
+open import Algebra.BigOperators.Ordered.Grouping
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Sublists
+open import Data.List.Tuples
+open import Data.Maybe.Basic
+open import Data.Maybe.Equality
+open import Foundations.Decidability
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Iteration
+open import MachineLearning.Clustering.Basic
+open import MachineLearning.Clustering.Objective
+open import MachineLearning.Clustering.Update
+open import Order.Descent
+open import Order.Linear
+
+/// Rounds.
+section Rounds
+
+/// One round: assign every sample to its nearest centre, then move every centre
+/// to the mean of its cluster. A centre with an empty cluster stays.
+def round : (eq ι, decidable_order γ) ⇒ (α → ι → γ) → (list α → ι) → list α → list ι → list ι where
+  round score mean samples centres =
+    let assigned = assign score centres samples in
+      [move_centre mean centre (cluster assigned centre) | centre ← centres]
+
+/// A round keeps the number of centres.
+lemma length_round [simp]:
+  fixes γ : {decidable_order}
+    and ι : {eq}
+    and score : α → ι → γ
+  shows length (round score mean samples centres) = length centres
+by (simp add: round.def let_in.def)
+
+/// Moving the centres does not increase the cost of a cluster.
+lemma moved_cluster_le:
+    fixes γ : {ordered_additive_comm_monoid}
+      and score : α → ι → γ
+  assumes best: ∀points centre. points ≠ [] ⇒
+        (Σpoint ← points. score point (mean points)) ≤ (Σpoint ← points. score point centre)
+    shows (Σpoint ← points. score point (move_centre mean centre points)) ≤ (Σpoint ← points. score point centre)
+proof (cases points)
+  case Nil
+  show ?thesis
+    by (simp add: Nil)
+next
+  case (Cons point rest)
+  have nonempty: points ≠ []
+    by (simp add: Cons)
+  show ?thesis
+    using best nonempty
+    by (simp only: move_centre_nonempty[OF nonempty]; blast)
+qed
+
+/// For some total assignment of the samples to their nearest centres, the old
+/// cost is the cost of that assignment, the centres moved by a round cost no
+/// more on each cluster, and the new cost is no more than the total at the moved
+/// centres.
+lemma round_assignment:
+    fixes γ : {ordered_additive_comm_monoid, decidable_order}
+      and ι : {eq}
+      and score : α → ι → γ
+      and centres : list ι
+  assumes inhabited: centres ≠ []
+  obtains old : α → ι where ∀point. nearest_centre score centres point = Just (old point)
+      and clustering_cost score centres samples = (Σpoint ← samples. score point (old point))
+      and clustering_cost score (round score mean samples centres) samples ≤
+        (Σpoint ← samples. score point
+          (move_centre mean (old point) (cluster (assign score centres samples) (old point))))
+proof -
+  obtain first rest where centres = first # rest
+    using inhabited
+    by (cases centres) auto
+  let ?old = λpoint. default first (nearest_centre score centres point)
+  let ?move = λcentre. move_centre mean centre (cluster (assign score centres samples) centre)
+  have nearest: nearest_centre score centres point = Just (?old point) for point
+    using nearest_centre_nothing[where score = score and centres = centres and point = point] inhabited
+    by (cases (nearest_centre score centres point)) auto
+  have charged: (case nearest_centre score centres point of Nothing ⇒ 0 | Just centre ⇒ score point centre) =
+      score point (?old point) for point
+    using nearest[of point] inhabited
+    by (cases (nearest_centre score centres point)) auto
+  have before: clustering_cost score centres samples = (Σpoint ← samples. score point (?old point))
+    using charged
+    by (simp only: clustering_cost.def; rule ListOperators.sum_congruence; blast)
+  have listed: ?move (?old point) ∈ round score mean samples centres for point
+    using nearest_centre_member[OF nearest]
+    by (auto simp: round.def let_in.def list.member_map)
+  have after: clustering_cost score (round score mean samples centres) samples ≤
+      (Σpoint ← samples. score point (?move (?old point)))
+    using clustering_cost_least[where assign = (λpoint. ?move (?old point))] listed
+    by (simp only: assignment_cost.def; blast)
+  show thesis
+    by (rule that[where old = ?old, OF nearest before after])
+qed
+
+/// The samples whose nearest centre is the given one, read off any total
+/// assignment to nearest centres.
+lemma cluster_of_assignment:
+    fixes γ : {decidable_order}
+      and ι : {eq}
+      and score : α → ι → γ
+  assumes nearest: ∀point. nearest_centre score centres point = Just (old point)
+    shows cluster (assign score centres samples) centre = filter (λpoint. old point == centre) samples
+proof -
+  have same: (nearest_centre score centres point == Just centre) = (old point == centre) for point
+    using nearest
+    by simp
+  show ?thesis
+    by (simp only: cluster_filter same)
+qed
+
+/// On the cluster of one centre, the moved centre costs no more than the old.
+lemma moved_group_le:
+    fixes γ : {ordered_additive_comm_monoid, decidable_order}
+      and ι : {eq}
+      and score : α → ι → γ
+  assumes best: ∀points centre. points ≠ [] ⇒
+        (Σpoint ← points. score point (mean points)) ≤ (Σpoint ← points. score point centre)
+      and nearest: ∀point. nearest_centre score centres point = Just (old point)
+    shows (Σpoint ← filter (λpoint. old point == centre) samples. score point
+        (move_centre mean (old point) (cluster (assign score centres samples) (old point)))) ≤
+      (Σpoint ← filter (λpoint. old point == centre) samples. score point (old point))
+proof -
+  let ?points = filter (λpoint. old point == centre) samples
+  have group: cluster (assign score centres samples) centre = ?points
+    by (rule cluster_of_assignment[OF nearest])
+  have moved: (Σpoint ← ?points. score point
+        (move_centre mean (old point) (cluster (assign score centres samples) (old point)))) =
+      (Σpoint ← ?points. score point (move_centre mean centre ?points))
+    by (rule ListOperators.sum_congruence; auto simp: member_filter group)
+  have unmoved: (Σpoint ← ?points. score point (old point)) = (Σpoint ← ?points. score point centre)
+    by (rule ListOperators.sum_congruence; auto simp: member_filter)
+  show ?thesis
+    by (simp only: moved unmoved; rule moved_cluster_le[OF best])
+qed
+
+/// **A round never increases the cost.**
+theorem round_cost_nonincreasing:
+    fixes γ : {ordered_additive_comm_monoid, decidable_order}
+      and ι : {eq}
+      and score : α → ι → γ
+      and mean : list α → ι
+      and samples : list α
+      and centres : list ι
+  assumes best: ∀points centre. points ≠ [] ⇒
+        (Σpoint ← points. score point (mean points)) ≤ (Σpoint ← points. score point centre)
+    shows clustering_cost score (round score mean samples centres) samples ≤ clustering_cost score centres samples
+proof (cases centres)
+  case Nil
+  show ?thesis
+    by (simp add: Nil round.def let_in.def)
+next
+  case (Cons first rest)
+  have inhabited: centres ≠ []
+    by (simp add: Cons)
+  obtain old where nearest: ∀point. nearest_centre score centres point = Just (old point)
+               and before: clustering_cost score centres samples = (Σpoint ← samples. score point (old point))
+               and after: clustering_cost score (round score mean samples centres) samples ≤
+                 (Σpoint ← samples. score point
+                   (move_centre mean (old point) (cluster (assign score centres samples) (old point))))
+    by (rule round_assignment[OF inhabited])
+  have covered: ∀point. point ∈ samples ⇒ old point ∈ centres
+    using nearest nearest_centre_member
+    by blast
+  have moved: (Σpoint ← samples. score point
+        (move_centre mean (old point) (cluster (assign score centres samples) (old point)))) ≤
+      (Σpoint ← samples. score point (old point))
+    by (rule sum_groups_le[where key = old, OF covered]; intro; rule moved_group_le[OF best nearest])
+  show ?thesis
+    using after moved
+    by (simp only: before; rule le_trans)
+qed
+
+/// When a round leaves the cost unchanged, moving a centre has not lowered the
+/// cost of its cluster.
+theorem stalled_cluster_cost:
+    fixes γ : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and ι : {eq}
+      and score : α → ι → γ
+      and mean : list α → ι
+      and samples : list α
+      and centres : list ι
+      and centre : ι
+  assumes best: ∀points centre. points ≠ [] ⇒
+        (Σpoint ← points. score point (mean points)) ≤ (Σpoint ← points. score point centre)
+      and stalled: clustering_cost score (round score mean samples centres) samples =
+        clustering_cost score centres samples
+      and listed: centre ∈ centres
+      and used: cluster (assign score centres samples) centre ≠ []
+    shows (Σpoint ← cluster (assign score centres samples) centre.
+        score point (mean (cluster (assign score centres samples) centre))) =
+      (Σpoint ← cluster (assign score centres samples) centre. score point centre)
+proof -
+  let ?points = cluster (assign score centres samples) centre
+  have inhabited: centres ≠ []
+    using listed
+    by auto
+  obtain old where nearest: ∀point. nearest_centre score centres point = Just (old point)
+               and before: clustering_cost score centres samples = (Σpoint ← samples. score point (old point))
+               and after: clustering_cost score (round score mean samples centres) samples ≤
+                 (Σpoint ← samples. score point
+                   (move_centre mean (old point) (cluster (assign score centres samples) (old point))))
+    by (rule round_assignment[OF inhabited])
+  let ?moved = λpoint. score point
+    (move_centre mean (old point) (cluster (assign score centres samples) (old point)))
+  have covered: ∀point. point ∈ samples ⇒ old point ∈ centres
+    using nearest nearest_centre_member
+    by blast
+  have groups: ∀k. k ∈ centres ⇒ (Σpoint ← filter (λpoint. old point == k) samples. ?moved point) ≤
+      (Σpoint ← filter (λpoint. old point == k) samples. score point (old point))
+    by (intro; rule moved_group_le[OF best nearest])
+  have totals: (Σpoint ← samples. ?moved point) = (Σpoint ← samples. score point (old point))
+    using sum_groups_le[where key = old, OF covered groups] after stalled
+    by (simp only: before; auto intro: order.antisym)
+  have group: ?points = filter (λpoint. old point == centre) samples
+    by (rule cluster_of_assignment[OF nearest])
+  have equal: (Σpoint ← ?points. ?moved point) = (Σpoint ← ?points. score point (old point))
+    by (simp only: group; rule sum_groups_equality[where key = old, OF covered groups totals listed])
+  have moved: (Σpoint ← ?points. ?moved point) = (Σpoint ← ?points. score point (mean ?points))
+  proof (rule ListOperators.sum_congruence; intro)
+       fix point : α
+    assume point ∈ ?points
+    then have old point = centre
+      by (simp add: group member_filter)
+    then show ?moved point = score point (mean ?points)
+      by (simp only: move_centre_nonempty[OF used])
+  qed
+  have unmoved: (Σpoint ← ?points. score point (old point)) = (Σpoint ← ?points. score point centre)
+    by (rule ListOperators.sum_congruence; auto simp: group member_filter)
+  show ?thesis
+    using equal
+    by (simp only: moved unmoved)
+qed
+
+/// Stopping.
+section Stopping
+
+/// The centres that a round can reach: lists of the original number of centres,
+/// each an original centre or the mean of a sublist of the samples.
+def reachable_centres : (list α → ι) → list α → list ι → list (list ι) where
+  reachable_centres mean samples centres =
+    tuples (length centres) (centres ++ [mean points | points ← sublists samples])
+
+/// The enumeration has $(k+2^n)^k$ entries, counting repetitions.
+lemma length_reachable_centres:
+  shows length (reachable_centres mean samples centres) = (length centres + 2 ^ length samples) ^ length centres
+by (simp add: reachable_centres.def length_tuples)
+
+/// A round leads from reachable centres to reachable centres.
+lemma round_reachable:
+    fixes γ : {decidable_order}
+      and ι : {eq}
+      and score : α → ι → γ
+  assumes reached: state ∈ reachable_centres mean samples centres
+    shows round score mean samples state ∈ reachable_centres mean samples centres
+proof -
+  let ?available = centres ++ [mean points | points ← sublists samples]
+  have size: length state = length centres
+   and entries: ∀centre. centre ∈ state ⇒ centre ∈ ?available
+    using reached
+    by (auto simp: reachable_centres.def)
+  have moved: move_centre mean centre (cluster (assign score state samples) centre) ∈ ?available
+      if centre ∈ state for centre
+  proof (cases (cluster (assign score state samples) centre))
+    case Nil
+    show ?thesis
+      using entries that
+      by (simp add: Nil)
+  next
+    case (Cons point rest)
+    have nonempty: cluster (assign score state samples) centre ≠ []
+      by (simp add: Cons)
+    show ?thesis
+      using cluster_sublist[of score state samples centre]
+      by (simp only: move_centre_nonempty[OF nonempty]; auto simp: member_append list.member_map)
+  qed
+  show ?thesis
+    using moved size
+    by (auto simp: reachable_centres.def round.def let_in.def list.member_map)
+qed
+
+context includes IterationNotation where
+  /// The cost stops falling: with $k$ centres and $n$ samples, some round among the
+  /// first $(k+2^n)^k$ leaves it unchanged.
+  theorem cost_stops:
+      fixes γ : {ordered_additive_comm_monoid, decidable_order}
+        and ι : {eq}
+        and score : α → ι → γ
+        and mean : list α → ι
+        and samples : list α
+        and centres : list ι
+    assumes best: ∀points centre. points ≠ [] ⇒
+          (Σpoint ← points. score point (mean points)) ≤ (Σpoint ← points. score point centre)
+      shows ∃t < (length centres + 2 ^ length samples) ^ length centres.
+        clustering_cost score ((round score mean samples)^[Suc t](centres)) samples =
+          clustering_cost score ((round score mean samples)^[t](centres)) samples
+  proof -
+    let ?states = reachable_centres mean samples centres
+    have closed: ∀state. state ∈ ?states ⇒ round score mean samples state ∈ ?states
+      by (intro; rule round_reachable)
+    have start: centres ∈ ?states
+      by (simp add: reachable_centres.def member_append)
+    have falling: ∀state. state ∈ ?states ⇒
+        clustering_cost score (round score mean samples state) samples ≤ clustering_cost score state samples
+      by (intro; rule round_cost_nonincreasing[OF best])
+    have decisions: ∀x y : γ. decidable (x = y)
+      by (intro; rule order_equality_decidable)
+    show ?thesis
+      using decidable_descent_stops[where value = (λstate. clustering_cost score state samples),
+        OF closed start falling decisions]
+      by (simp only: length_reachable_centres)
+  qed
+end
+
+/// Repeating rounds.
+section Iteration
+
+/// Repeat rounds while the cost falls, given the cost of the current centres, so
+/// that each cost is computed once.
+fun lloyd_from : (eq ι, zero γ, plus γ, decidable_order γ) ⇒
+    (α → ι → γ) → (list α → ι) → list α → ℕ → γ → list ι → list ι where
+  lloyd_from score mean samples Zero cost centres = centres |
+  lloyd_from score mean samples (Suc limit) cost centres =
+    let following = round score mean samples centres in
+      let following_cost = clustering_cost score following samples in
+        if following_cost <? cost then lloyd_from score mean samples limit following_cost following else centres
+
+/// Lloyd's algorithm: repeat rounds while the cost falls, at most `limit` times.
+def lloyd : (eq ι, zero γ, plus γ, decidable_order γ) ⇒
+    (α → ι → γ) → (list α → ι) → list α → ℕ → list ι → list ι where
+  lloyd score mean samples limit centres =
+    lloyd_from score mean samples limit (clustering_cost score centres samples) centres
+
+/// With no rounds allowed the centres are unchanged.
+lemma lloyd_zero [simp]:
+  fixes γ : {zero, plus, decidable_order}
+    and ι : {eq}
+    and score : α → ι → γ
+  shows lloyd score mean samples Zero centres = centres
+by (simp add: lloyd.def)
+
+/// One more round is taken exactly when it lowers the cost.
+lemma lloyd_suc:
+  fixes γ : {zero, plus, decidable_order}
+    and ι : {eq}
+    and score : α → ι → γ
+  shows lloyd score mean samples (Suc limit) centres =
+    (if clustering_cost score (round score mean samples centres) samples <? clustering_cost score centres samples
+      then lloyd score mean samples limit (round score mean samples centres) else centres)
+by (simp add: lloyd.def let_in.def)
+
+/// The result costs no more than the centres given, at every limit.
+theorem lloyd_cost_le:
+    fixes γ : {ordered_additive_comm_monoid, decidable_order}
+      and ι : {eq}
+      and score : α → ι → γ
+      and mean : list α → ι
+      and samples : list α
+      and centres : list ι
+  assumes best: ∀points centre. points ≠ [] ⇒
+        (Σpoint ← points. score point (mean points)) ≤ (Σpoint ← points. score point centre)
+    shows clustering_cost score (lloyd score mean samples limit centres) samples ≤
+      clustering_cost score centres samples
+proof (induct limit arbitrary: centres)
+  case (Zero current)
+  show ?case
+    by simp
+next
+  case (Suc n current)
+  show ?case
+    using Suc.IH[of (round score mean samples current)] round_cost_nonincreasing[OF best, of samples current]
+    by (cases (clustering_cost score (round score mean samples current) samples <?
+      clustering_cost score current samples)) (auto simp: lloyd_suc intro: le_trans)
+qed
+
+context includes IterationNotation where
+  /// If some round within the limit leaves the cost unchanged, then one more
+  /// round does not change the cost of the result.
+  lemma lloyd_stalled:
+      fixes γ : {ordered_additive_comm_monoid, decidable_order}
+        and ι : {eq}
+        and score : α → ι → γ
+        and mean : list α → ι
+        and samples : list α
+        and centres : list ι
+        and limit t : ℕ
+    assumes best: ∀points centre. points ≠ [] ⇒
+          (Σpoint ← points. score point (mean points)) ≤ (Σpoint ← points. score point centre)
+        and within: t < limit
+        and unchanged: clustering_cost score ((round score mean samples)^[Suc t](centres)) samples =
+          clustering_cost score ((round score mean samples)^[t](centres)) samples
+      shows clustering_cost score (round score mean samples (lloyd score mean samples limit centres)) samples =
+        clustering_cost score (lloyd score mean samples limit centres) samples
+  using within unchanged
+  proof (induct limit arbitrary: t centres)
+    case (Zero step current)
+    then show ?case
+      by simp
+  next
+    case (Suc n step current)
+    let ?following = round score mean samples current
+    show ?case
+    proof (cases (clustering_cost score ?following samples <? clustering_cost score current samples))
+      case False
+      have clustering_cost score ?following samples = clustering_cost score current samples
+        using False round_cost_nonincreasing[OF best, of samples current]
+        by (auto intro: order.antisym)
+      then show ?thesis
+        using False
+        by (simp add: lloyd_suc)
+    next
+      case True
+      show ?thesis
+      proof (cases step)
+        case Zero
+        have equal: clustering_cost score ?following samples = clustering_cost score current samples
+          using Suc.prems
+          by (simp add: Zero)
+        have clustering_cost score ?following samples < clustering_cost score current samples
+          using True
+          by simp
+        then show ?thesis
+          by (simp add: equal)
+      next
+        case (Suc earlier)
+        have bounded: earlier < n
+          using Suc.prems
+          by (simp add: Suc; arith)
+        have later: clustering_cost score ((round score mean samples)^[Suc earlier](?following)) samples =
+            clustering_cost score ((round score mean samples)^[earlier](?following)) samples
+          using Suc.prems
+          by (simp add: Suc iterate_suc_right)
+        show ?thesis
+          using Suc.IH[OF bounded later] True
+          by (simp add: lloyd_suc)
+      qed
+    qed
+  qed
+end
+
+/// **With enough rounds the cost has stopped falling.** For $k$ centres and $n$
+/// samples, a limit of $(k+2^n)^k$ rounds always suffices.
+theorem lloyd_finished:
+    fixes γ : {ordered_additive_comm_monoid, decidable_order}
+      and ι : {eq}
+      and score : α → ι → γ
+      and mean : list α → ι
+      and samples : list α
+      and centres : list ι
+  assumes best: ∀points centre. points ≠ [] ⇒
+        (Σpoint ← points. score point (mean points)) ≤ (Σpoint ← points. score point centre)
+      and enough: (length centres + 2 ^ length samples) ^ length centres ≤ limit
+    shows clustering_cost score (round score mean samples (lloyd score mean samples limit centres)) samples =
+      clustering_cost score (lloyd score mean samples limit centres) samples
+proof -
+  obtain t where early: t < (length centres + 2 ^ length samples) ^ length centres
+             and unchanged: clustering_cost score (iterate (Suc t) (round score mean samples) centres) samples =
+               clustering_cost score (iterate t (round score mean samples) centres) samples
+    using cost_stops[OF best]
+    by blast
+  have within: t < limit
+    using early enough
+    by (rule less_le_trans)
+  show ?thesis
+    by (rule lloyd_stalled[OF best within unchanged])
+qed

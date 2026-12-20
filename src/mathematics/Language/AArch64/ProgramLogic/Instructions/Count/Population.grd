@@ -1,0 +1,244 @@
+/// CNT on the Sail-generated Arm specification.
+///
+/// CNT reads `X[n]` and writes to `X[d]` the number of set digits of the register-width word
+/// ([`population_count`]). The specification counts them by a loop over the digit positions
+/// ([`bit_count_population_count`]).
+///
+/// Each rule is a weakest-precondition entailment of
+/// [`theory@Logic.Separation.Language.Program`], composed from the accessor rules of
+/// [`theory@Language.AArch64.ProgramLogic.Accessors`]: from a precondition that forces the source
+/// register, an instruction with destination `rd ≠ 31` needs the exclusively owned destination and
+/// the postcondition once it holds the count. The execute function requests no unspecified value,
+/// so the rules need no choice handler. They do not model the decoder's CSSC feature check.
+///
+/// The `wp_decode_*` rules add the decoder: the precondition forces the feature vector
+/// ([`ResourceHeap.wp_feature_probe`]) with a true `Cssc` entry, and `sf` selects the width.
+theory Language.AArch64.ProgramLogic.Instructions.Count.Population where
+
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.Ring.Basic
+open import Algebra.Semiring
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bit
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+import Arithmetic.Natural.Population as Natural
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.Nat.Equality
+open import Data.Word.Count
+open import Data.Word.Digits
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Signed
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Instructions.Decoder
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Features
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Core
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.IntegerSlice
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The digits of a natural below a position, and one more, are the digits below it and the digit
+/// at it.
+lemma set_bits_below_suc:
+  fixes n k : ℕ
+  shows Natural.set_bits_below n (Suc k) =
+    Natural.set_bits_below n k + (if bit n k then 1 else 0)
+proof -
+  have general: ∀m. Natural.set_bits_below m (Suc j) =
+      Natural.set_bits_below m j + (if bit m j then 1 else 0) for j
+  proof (induct j)
+    case (Zero m)
+    show ?case
+      by simp
+  next
+    case (Suc t)
+    show ?case
+    proof
+      fix m : ℕ
+      have Natural.set_bits_below (m div 2) (Suc t) =
+          Natural.set_bits_below (m div 2) t + (if bit (m div 2) t then 1 else 0)
+        using Suc.hyps
+        by iprover
+      then show Natural.set_bits_below m (Suc (Suc t)) =
+          Natural.set_bits_below m (Suc t) + (if bit m (Suc t) then 1 else 0)
+        by (simp add: Natural.bit_half; arith)
+    qed
+  qed
+  show ?thesis
+    by (rule general)
+qed
+
+/// The loop of the specification adds one to its accumulator for each set digit below its bound.
+lemma bit_count_fold:
+  fixes x : word α
+    and acc : ℤ
+    and α : {dimension}
+  shows foldl (λresult i. if bit (unsigned x) i then result + 1 else result) acc [0 ..< k] =
+    acc + of_nat (Natural.set_bits_below (unsigned x) k)
+proof (induct k)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc n)
+  show ?case
+  proof (cases (bit (unsigned x) n))
+    case True
+    show ?thesis
+      by (simp add: interval_list_suc set_bits_below_suc Suc.IH True of_nat_suc; ring)
+  next
+    case False
+    show ?thesis
+      by (simp add: interval_list_suc set_bits_below_suc Suc.IH False)
+  qed
+qed
+
+/// The pseudocode's `BitCount` is the population count.
+lemma bit_count_population_count:
+  fixes x : word α
+    and α : {dimension}
+  shows bit_count x = of_nat (population_count x)
+by (simp add: bit_count.def subrange_equal_one bit_count_fold population_count_eq)
+
+context ResourceHeap where
+  include Notation
+
+  /// CNT on 64-bit registers: from a precondition that forces the source to `operand`, the
+  /// instruction needs the exclusively owned destination and the postcondition once it holds the
+  /// number of set digits of `operand`.
+  lemma wp_execute_cnt_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old operand : word 64
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] from_natural (population_count operand) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_cnt (unsigned rd) 64 (unsigned rn)) {Q}
+  proof -
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (of_int (bit_count operand) : word 64) −∗ Q ())
+      by (simp only: resize_self bit_count_population_count of_int_of_nat_word; rule consumed)
+    show ?thesis
+      by (simp only: execute_cnt.def integer_subrange.def integer_slice_full_width
+        of_int_of_nat_word data_size_sixty_four bool.case.simps let_in.def
+          sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four source];
+        rule wp_write_x[OF exclusive destination register_write_width_sixty_four replaced])
+  qed
+
+  /// CNT on 32-bit registers: as on 64-bit registers, with the low word of the source, and the
+  /// destination receiving the count zero-extended.
+  lemma wp_execute_cnt_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and operand : word 32
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (from_natural (population_count operand) : word 32) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_cnt (unsigned rd) 32 (unsigned rn)) {Q}
+  by (simp only: execute_cnt.def integer_subrange.def integer_slice_full_width
+        of_int_of_nat_word equal_refl bool.case.simps let_in.def sequential_bind
+      bit_count_population_count of_int_of_nat_word;
+    rule Logic.program_weakest_bind;
+    rule wp_read_x[OF register_field_bound register_read_width_thirty_two source];
+    rule wp_write_x[OF exclusive destination register_write_width_thirty_two consumed])
+
+  /// Decoded CNT on 64-bit registers with CSSC implemented and `sf` set:
+  /// [`ResourceHeap.wp_execute_cnt_x`] at its register fields.
+  lemma wp_decode_cnt_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and sf : word 1
+        and rd rn : word 5
+        and old operand : word 64
+        and Q : unit → set (machine_resource π)
+    assumes forced: P ⊩[machine_interp full] (State.feature_impl ∘ fst) = features
+        and present: feature_present features Types.Cssc
+        and wide: sf = 1
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] from_natural (population_count operand) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_cnt rd rn sf) {Q}
+  proof -
+    show ?thesis
+      by (simp only: decode_cnt.def have_cssc.def;
+        rule wp_feature_gate[OF forced present];
+        simp only: let_in.def data_size_wide[OF wide];
+        rule wp_execute_cnt_x[OF exclusive destination source consumed])
+  qed
+
+  /// Decoded CNT on 32-bit registers with CSSC implemented and `sf` clear:
+  /// [`ResourceHeap.wp_execute_cnt_w`] at its register fields.
+  lemma wp_decode_cnt_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and sf : word 1
+        and rd rn : word 5
+        and old : word 64
+        and operand : word 32
+        and Q : unit → set (machine_resource π)
+    assumes forced: P ⊩[machine_interp full] (State.feature_impl ∘ fst) = features
+        and present: feature_present features Types.Cssc
+        and narrow: sf = 0
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (from_natural (population_count operand) : word 32) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_cnt rd rn sf) {Q}
+  proof -
+    show ?thesis
+      by (simp only: decode_cnt.def have_cssc.def;
+        rule wp_feature_gate[OF forced present];
+        simp only: let_in.def data_size_narrow[OF narrow];
+        rule wp_execute_cnt_w[OF exclusive destination source consumed])
+  qed
+end

@@ -1,0 +1,682 @@
+/// A native verifier round through a stored finite valuation array.
+/// The fixed controller reads the runtime coordinate, evaluates one complete
+/// unary polynomial commitment, checks its endpoint identity and updates
+/// that coordinate only after acceptance. This is a single closed round.
+theory Complexity.Interactive.Residue.Valuation where
+
+open import Algebra.Polynomial.CarrierEvaluation
+open import Algebra.Polynomial.CoefficientList.Operations
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Residue as Residue
+import Complexity.Interactive.Residue.Native as Native
+import Computability.Counter.Copy as Copy
+import Computability.Counter.CopyTime as CopyTime
+import Computability.Counter.Time as CounterTime
+import Computability.CounterQueue.Branch as Branch
+import Computability.CounterQueue.ControlTime as Control
+import Computability.CounterQueue.Fields as Fields
+import Computability.CounterQueue.Horner as Horner
+import Computability.CounterQueue.Relocation as Relocation
+import Computability.CounterQueue.Step as Step
+import Computability.CounterQueue.Syntax as Queue
+import Computability.CounterQueue.Time as Time
+import Computability.Turing.Control.Tagged as Tagged
+import Computability.Turing.CounterQueue.Basic as Compiled
+import Computability.Turing.CounterQueue.Semantics as Simulation
+import Computability.Turing.Machine as Machine
+import Computability.Turing.Space as Space
+open import Computability.Turing.Tape.Basic
+import Computability.Turing.Time as NativeTime
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Codec.Unary as Unary
+open import Data.List.Basic as Lists
+open import Data.List.Distinct
+open import Data.List.Index
+open import Data.List.Update
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Product.Basic
+open import Foundations.DecidableEquality
+
+section Register boundary
+
+/// Five metadata registers follow the eighteen-register round core: active
+/// index/count, saved index/count, and a consumed replacement workspace.
+def registers : list ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → list ℕ where
+  registers core active_index active_count position count replacement =
+    core ++ [active_index; active_count; position; count; replacement]
+
+/// The reusable boundary has idle navigation and replacement registers.
+def idle_registers : list ℕ → ℕ → ℕ → list ℕ where
+  idle_registers core position count = registers core Zero Zero position count Zero
+
+/// Prepending core registers leaves the same passive idle metadata.
+lemma idle_registers_append:
+  fixes left right : list ℕ
+    and position count : ℕ
+  shows idle_registers (left ++ right) position count = left ++ idle_registers right position count
+by (simp only: idle_registers.def registers.def append_assoc)
+
+/// An eighteen-register core gives the complete twenty-three-register boundary.
+lemma length_registers:
+  assumes size: length core = 18
+    shows length (registers core index count position total replacement) = 23
+by (simp only: registers.def length_append length.simps size; simp)
+
+/// Every core access remains an access to the same round register.
+lemma nth_core:
+    fixes core tail : list ℕ
+      and index count position total replacement address : ℕ
+  assumes present: address < length core
+    shows nth (registers core index count position total replacement ++ tail) address = nth core address
+using nth_append_left[OF present, where ys = ([index; count; position; total; replacement] ++ tail)]
+by (simp only: registers.def append_assoc)
+
+/// Metadata indices start after the eighteen core registers.
+lemma nth_metadata:
+    fixes core tail : list ℕ
+      and index count position total replacement offset : ℕ
+  assumes size: length core = 18
+    shows nth (registers core index count position total replacement ++ tail) (18 + offset) =
+      nth ([index; count; position; total; replacement] ++ tail) offset
+using nth_append_right[where xs = core and ys = ([index; count; position; total; replacement] ++ tail) and i = offset]
+by (simp only: registers.def append_assoc size)
+
+/// Core writes leave every metadata register and exterior register untouched.
+lemma replace_core:
+    fixes core tail : list ℕ
+      and index count position total replacement address value : ℕ
+  assumes present: address < length core
+    shows replace (registers core index count position total replacement ++ tail) address value =
+      registers (replace core address value) index count position total replacement ++ tail
+using replace_append_left[OF present, where ys = ([index; count; position; total; replacement] ++ tail) and value = value]
+by (simp only: registers.def append_assoc)
+
+/// Metadata slots are real registers following the complete round core.
+lemma metadata_slots:
+    fixes core tail : list ℕ
+      and index count position total replacement : ℕ
+  assumes size: length core = 18
+    shows nth (registers core index count position total replacement ++ tail) 18 = Just index ∧
+      nth (registers core index count position total replacement ++ tail) 19 = Just count ∧
+      nth (registers core index count position total replacement ++ tail) 20 = Just position ∧
+      nth (registers core index count position total replacement ++ tail) 21 = Just total ∧
+      nth (registers core index count position total replacement ++ tail) 22 = Just replacement
+using nth_metadata[OF size, where offset = Zero]
+  nth_metadata[OF size, where offset = 1]
+  nth_metadata[OF size, where offset = 2]
+  nth_metadata[OF size, where offset = 3]
+  nth_metadata[OF size, where offset = 4]
+by (simp; iprover)
+
+/// Writing the active index keeps the saved index and all other registers.
+lemma replace_index:
+    fixes core tail : list ℕ
+      and index count position total replacement value : ℕ
+  assumes size: length core = 18
+    shows replace (registers core index count position total replacement ++ tail) 18 value =
+      registers core value count position total replacement ++ tail
+using replace_append_length[where xs = core and x = index
+  and ys = ([count; position; total; replacement] ++ tail) and value = value]
+by (simp only: registers.def append_assoc append.simps size)
+
+/// Writing the active count keeps its saved total and the entire round core.
+lemma replace_count:
+    fixes core tail : list ℕ
+      and index count position total replacement value : ℕ
+  assumes size: length core = 18
+    shows replace (registers core index count position total replacement ++ tail) 19 value =
+      registers core index value position total replacement ++ tail
+using replace_append_right[where xs = core and ys = ([index; count; position; total; replacement] ++ tail)
+  and i = 1 and value = value]
+by (simp only: registers.def append_assoc size; simp)
+
+/// The replacement workspace is a separate metadata register.
+lemma replace_replacement:
+    fixes core tail : list ℕ
+      and index count position total replacement value : ℕ
+  assumes size: length core = 18
+    shows replace (registers core index count position total replacement ++ tail) 22 value =
+      registers core index count position total value ++ tail
+using replace_append_right[where xs = core and ys = ([index; count; position; total; replacement] ++ tail)
+  and i = 4 and value = value]
+by (simp only: registers.def append_assoc size; simp)
+
+section Runtime valuation access
+
+/// Populate the navigation registers from the retained runtime index and size.
+def prepare_indices : Queue.program where
+  prepare_indices = Relocation.prepend (Step.embed_program (Copy.copy 20 18 4))
+    (Step.embed_program (Copy.copy 21 19 5))
+
+/// Copying the index and size preserves the saved values, the core, all
+/// exterior registers and the queue.
+theorem evaluates_prepare_indices:
+    fixes core tail : list ℕ
+      and bits : list bool
+      and position count : ℕ
+  assumes size: length core = 18
+      and workspace: nth core 4 = Just Zero
+      and auxiliary: nth core 5 = Just Zero
+    shows Time.evaluates_in prepare_indices (5 ⋅ position + 5 ⋅ count + 8)
+      (Queue.mk_configuration Zero (idle_registers core position count ++ tail) bits)
+      (Queue.mk_configuration (length prepare_indices)
+        (registers core position count position count Zero ++ tail) bits)
+proof -
+  let ?start = idle_registers core position count ++ tail
+  let ?middle = registers core position Zero position count Zero ++ tail
+  let ?finish = registers core position count position count Zero ++ tail
+  let ?copy_index = Copy.copy 20 18 4
+  let ?copy_count = Copy.copy 21 19 5
+  let ?first = Step.embed_program ?copy_index
+  let ?second = Step.embed_program ?copy_count
+  have start_index: nth ?start 20 = Just position
+      and start_target: nth ?start 18 = Just Zero
+    by (simp add: idle_registers.def metadata_slots[OF size])
+  have first_workspace: nth ?start 4 = Just Zero
+    using workspace by (simp add: idle_registers.def nth_core size)
+  have first_written: replace ?start 18 position = ?middle
+    by (simp only: idle_registers.def; rule replace_index[OF size])
+  have first_kept: nth (replace ?start 18 position) 4 = Just Zero
+    using first_workspace by (simp add: nth_replace_other)
+  have first_restored: replace (replace ?start 18 position) 4 Zero = ?middle
+    using replace_lookup[OF first_kept]
+    by (simp only: first_written)
+  have index_distinct: (20 : ℕ) ≠ 18 ∧ (20 : ℕ) ≠ 4 ∧ (18 : ℕ) ≠ 4
+    by omega
+  have first_source: CounterTime.evaluates_in ?copy_index (5 ⋅ position + 4)
+      (Zero, ?start) (length ?copy_index, ?middle)
+    using CopyTime.evaluates_copy_in[where source = 20 and target = 18 and workspace = 4
+      and xs = ?start and n = position and m = Zero and w = Zero]
+      start_index start_target first_workspace index_distinct
+    by (simp only: first_restored add_right_zero; iprover only: this)
+  have first: Time.evaluates_in ?first (5 ⋅ position + 4)
+      (Queue.mk_configuration Zero ?start bits)
+      (Queue.mk_configuration (length ?first) ?middle bits)
+    using Time.evaluates_in_embed[where source = ?copy_index and word = bits
+      and count = (5 ⋅ position + 4) and state = (Zero, ?start) and successor = (length ?copy_index, ?middle)] first_source
+    by (simp add: Step.embed_program.def Step.embed_configuration.simps; iprover only: this)
+  have middle_count: nth ?middle 21 = Just count
+      and middle_target: nth ?middle 19 = Just Zero
+    by (simp add: metadata_slots[OF size])
+  have second_workspace: nth ?middle 5 = Just Zero
+    using auxiliary by (simp add: nth_core size)
+  have second_written: replace ?middle 19 count = ?finish
+    by (rule replace_count[OF size])
+  have second_kept: nth (replace ?middle 19 count) 5 = Just Zero
+    using second_workspace by (simp add: nth_replace_other)
+  have second_restored: replace (replace ?middle 19 count) 5 Zero = ?finish
+    using replace_lookup[OF second_kept]
+    by (simp only: second_written)
+  have count_distinct: (21 : ℕ) ≠ 19 ∧ (21 : ℕ) ≠ 5 ∧ (19 : ℕ) ≠ 5
+    by omega
+  have second_source: CounterTime.evaluates_in ?copy_count (5 ⋅ count + 4)
+      (Zero, ?middle) (length ?copy_count, ?finish)
+    using CopyTime.evaluates_copy_in[where source = 21 and target = 19 and workspace = 5
+      and xs = ?middle and n = count and m = Zero and w = Zero]
+      middle_count middle_target second_workspace count_distinct
+    by (simp only: second_restored add_right_zero; iprover only: this)
+  have second: Time.evaluates_in ?second (5 ⋅ count + 4)
+      (Queue.mk_configuration Zero ?middle bits)
+      (Queue.mk_configuration (length ?second) ?finish bits)
+    using Time.evaluates_in_embed[where source = ?copy_count and word = bits
+      and count = (5 ⋅ count + 4) and state = (Zero, ?middle) and successor = (length ?copy_count, ?finish)] second_source
+    by (simp add: Step.embed_program.def Step.embed_configuration.simps; iprover only: this)
+  have cost: (5 ⋅ position + 4) + (5 ⋅ count + 4) = 5 ⋅ position + 5 ⋅ count + 8
+    by omega
+  show ?thesis
+    using Control.evaluates_in_sequence_exit[OF first second]
+    by (simp only: prepare_indices.def cost)
+qed
+
+/// Read the current coordinate value from the retained runtime valuation array.
+def lookup : Queue.program where
+  lookup = Relocation.prepend prepare_indices (Fields.lookup_fields 18 19 4 15 5)
+
+/// Actual lookup prepares its counters from saved metadata, reads the selected
+/// value into the canonical coordinate register, and preserves the entire array.
+theorem evaluates_lookup:
+    fixes core tail prefix remaining : list ℕ
+      and bits : list bool
+      and value previous : ℕ
+  assumes size: length core = 18
+      and workspace: nth core 4 = Just Zero
+      and auxiliary: nth core 5 = Just Zero
+      and coordinate: nth core 15 = Just previous
+    shows Time.evaluates_within lookup
+      (24 ⋅ length (Unary.encode (prefix ++ value # remaining)) + previous + 12)
+      (Queue.mk_configuration Zero
+        (idle_registers core (length prefix) (length (prefix ++ value # remaining)) ++ tail)
+        (Unary.encode (prefix ++ value # remaining) ++ bits))
+      (Queue.mk_configuration (length lookup)
+        (idle_registers (replace core 15 value) (length prefix) (length (prefix ++ value # remaining)) ++ tail)
+        (bits ++ Unary.encode (prefix ++ value # remaining)))
+proof -
+  let ?position = length prefix
+  let ?total = length (prefix ++ value # remaining)
+  let ?array = Unary.encode (prefix ++ value # remaining)
+  let ?ready = registers core ?position ?total ?position ?total Zero ++ tail
+  let ?source = Fields.lookup_fields 18 19 4 15 5
+  let ?cost = 9 ⋅ ?position + Fields.rotation_count prefix + Fields.rotation_count remaining +
+    9 ⋅ value + previous + 16
+  have prepared: Time.evaluates_in prepare_indices (5 ⋅ ?position + 5 ⋅ ?total + 8)
+      (Queue.mk_configuration Zero (idle_registers core ?position ?total ++ tail) (?array ++ bits))
+      (Queue.mk_configuration (length prepare_indices) ?ready (?array ++ bits))
+    by (rule evaluates_prepare_indices[OF size workspace auxiliary])
+  have index: nth ?ready 18 = Just ?position
+      and count: nth ?ready 19 = Just ?total
+    by (simp add: metadata_slots[OF size])
+  have ready_workspace: nth ?ready 4 = Just Zero
+    using workspace by (simp add: nth_core size)
+  have ready_auxiliary: nth ?ready 5 = Just Zero
+    using auxiliary by (simp add: nth_core size)
+  have ready_coordinate: nth ?ready 15 = Just previous
+    using coordinate by (simp add: nth_core size)
+  have separate: distinct [(18 : ℕ); 19; 4; 15; 5]
+    by (simp; omega)
+  have run: Time.evaluates_in ?source ?cost
+      (Queue.mk_configuration Zero ?ready (?array ++ bits))
+      (Queue.mk_configuration (length ?source) (replace (replace (replace ?ready 18 Zero) 19 Zero) 15 value)
+        (bits ++ ?array))
+    by (rule Fields.evaluates_lookup_fields[OF separate index count ready_workspace ready_coordinate ready_auxiliary])
+  have cleaned: replace (replace ?ready 18 Zero) 19 Zero = idle_registers core ?position ?total ++ tail
+    by (simp only: replace_index[OF size] replace_count[OF size] idle_registers.def)
+  have address: 15 < length core
+    using size by omega
+  have updated: replace (replace (replace ?ready 18 Zero) 19 Zero) 15 value =
+      idle_registers (replace core 15 value) ?position ?total ++ tail
+    by (simp only: cleaned idle_registers.def replace_core[OF address])
+  have actual: Time.evaluates_in lookup ((5 ⋅ ?position + 5 ⋅ ?total + 8) + ?cost)
+      (Queue.mk_configuration Zero (idle_registers core ?position ?total ++ tail) (?array ++ bits))
+      (Queue.mk_configuration (length lookup)
+        (idle_registers (replace core 15 value) ?position ?total ++ tail) (bits ++ ?array))
+    using Control.evaluates_in_sequence_exit[OF prepared run]
+    by (simp only: lookup.def updated)
+  have prefix: ?position ≤ length ?array
+    using Unary.length_encode_lower_bound[where ns = (prefix ++ value # remaining)]
+    by (simp only: length_append length.simps; omega)
+  have total: ?total ≤ length ?array
+    by (rule Unary.length_encode_lower_bound)
+  have bound: (5 ⋅ ?position + 5 ⋅ ?total + 8) + ?cost ≤ 24 ⋅ length ?array + previous + 12
+    using Fields.lookup_fields_count_bound[where prefix = prefix and remaining = remaining and value = value and previous = previous]
+      prefix total
+    by omega
+  show ?thesis
+    by (rule Control.evaluates_in_within[OF actual bound])
+qed
+
+/// Copy the retained challenge into a separate metadata workspace before the
+/// actual indexed field update. Runtime index and length are prepared internally.
+def update : Queue.program where
+  update = Relocation.prepend prepare_indices
+    (Relocation.prepend (Step.embed_program (Copy.copy 14 22 5))
+      (Fields.update_fields 18 19 4 22 5))
+
+/// The accepted-round update writes the retained challenge at the runtime
+/// coordinate and restores the idle boundary without changing the round core.
+theorem evaluates_update:
+    fixes core tail prefix remaining : list ℕ
+      and bits : list bool
+      and old challenge : ℕ
+  assumes size: length core = 18
+      and workspace: nth core 4 = Just Zero
+      and auxiliary: nth core 5 = Just Zero
+      and challenge: nth core 14 = Just challenge
+    shows Time.evaluates_within update
+      (24 ⋅ length (Unary.encode (prefix ++ old # remaining)) + 7 ⋅ challenge + 13)
+      (Queue.mk_configuration Zero
+        (idle_registers core (length prefix) (length (prefix ++ old # remaining)) ++ tail)
+        (Unary.encode (prefix ++ old # remaining) ++ bits))
+      (Queue.mk_configuration (length update)
+        (idle_registers core (length prefix) (length (prefix ++ old # remaining)) ++ tail)
+        (bits ++ Unary.encode (prefix ++ challenge # remaining)))
+proof -
+  let ?position = length prefix
+  let ?total = length (prefix ++ old # remaining)
+  let ?array = Unary.encode (prefix ++ old # remaining)
+  let ?ready = registers core ?position ?total ?position ?total Zero ++ tail
+  let ?loaded = registers core ?position ?total ?position ?total challenge ++ tail
+  let ?idle = idle_registers core ?position ?total ++ tail
+  let ?copy = Copy.copy 14 22 5
+  let ?embedded = Step.embed_program ?copy
+  let ?update = Fields.update_fields 18 19 4 22 5
+  let ?tail = Relocation.prepend ?embedded ?update
+  let ?cost = 9 ⋅ ?position + Fields.rotation_count prefix + Fields.rotation_count remaining +
+    3 ⋅ old + 2 ⋅ challenge + 13
+  have prepared: Time.evaluates_in prepare_indices (5 ⋅ ?position + 5 ⋅ ?total + 8)
+      (Queue.mk_configuration Zero ?idle (?array ++ bits))
+      (Queue.mk_configuration (length prepare_indices) ?ready (?array ++ bits))
+    by (rule evaluates_prepare_indices[OF size workspace auxiliary])
+  have source: nth ?ready 14 = Just challenge
+    using challenge by (simp add: nth_core size)
+  have target: nth ?ready 22 = Just Zero
+    by (simp add: metadata_slots[OF size])
+  have temporary: nth ?ready 5 = Just Zero
+    using auxiliary by (simp add: nth_core size)
+  have written: replace ?ready 22 challenge = ?loaded
+    by (rule replace_replacement[OF size])
+  have kept: nth (replace ?ready 22 challenge) 5 = Just Zero
+    using temporary by (simp add: nth_replace_other)
+  have restored: replace (replace ?ready 22 challenge) 5 Zero = ?loaded
+    using replace_lookup[OF kept]
+    by (simp only: written)
+  have distinct: (14 : ℕ) ≠ 22 ∧ (14 : ℕ) ≠ 5 ∧ (22 : ℕ) ≠ 5
+    by omega
+  have copy_source: CounterTime.evaluates_in ?copy (5 ⋅ challenge + 4)
+      (Zero, ?ready) (length ?copy, ?loaded)
+    using CopyTime.evaluates_copy_in[where source = 14 and target = 22 and workspace = 5
+      and xs = ?ready and n = challenge and m = Zero and w = Zero] source target temporary distinct
+    by (simp only: restored add_right_zero; iprover only: this)
+  have copy: Time.evaluates_in ?embedded (5 ⋅ challenge + 4)
+      (Queue.mk_configuration Zero ?ready (?array ++ bits))
+      (Queue.mk_configuration (length ?embedded) ?loaded (?array ++ bits))
+    using Time.evaluates_in_embed[where source = ?copy and word = (?array ++ bits)
+      and count = (5 ⋅ challenge + 4) and state = (Zero, ?ready) and successor = (length ?copy, ?loaded)] copy_source
+    by (simp add: Step.embed_program.def Step.embed_configuration.simps; iprover only: this)
+  have index: nth ?loaded 18 = Just ?position
+      and count: nth ?loaded 19 = Just ?total
+      and replacement: nth ?loaded 22 = Just challenge
+    by (simp add: metadata_slots[OF size])
+  have loaded_workspace: nth ?loaded 4 = Just Zero
+    using workspace by (simp add: nth_core size)
+  have loaded_auxiliary: nth ?loaded 5 = Just Zero
+    using auxiliary by (simp add: nth_core size)
+  have separate: distinct [(18 : ℕ); 19; 4; 22; 5]
+    by (simp; omega)
+  have update: Time.evaluates_in ?update ?cost
+      (Queue.mk_configuration Zero ?loaded (?array ++ bits))
+      (Queue.mk_configuration (length ?update) (replace (replace (replace ?loaded 18 Zero) 19 Zero) 22 Zero)
+        (bits ++ Unary.encode (prefix ++ challenge # remaining)))
+    by (rule Fields.evaluates_update_fields[OF separate index count loaded_workspace replacement loaded_auxiliary])
+  have cleared: replace (replace (replace ?loaded 18 Zero) 19 Zero) 22 Zero = ?idle
+    by (simp only: replace_index[OF size] replace_count[OF size]
+      replace_replacement[OF size] idle_registers.def)
+  have tail: Time.evaluates_in ?tail ((5 ⋅ challenge + 4) + ?cost)
+      (Queue.mk_configuration Zero ?ready (?array ++ bits))
+      (Queue.mk_configuration (length ?tail) ?idle (bits ++ Unary.encode (prefix ++ challenge # remaining)))
+    using Control.evaluates_in_sequence_exit[OF copy update]
+    by (simp only: cleared)
+  have actual: Time.evaluates_in update
+      ((5 ⋅ ?position + 5 ⋅ ?total + 8) + ((5 ⋅ challenge + 4) + ?cost))
+      (Queue.mk_configuration Zero ?idle (?array ++ bits))
+      (Queue.mk_configuration (length update) ?idle (bits ++ Unary.encode (prefix ++ challenge # remaining)))
+    using Control.evaluates_in_sequence_exit[OF prepared tail]
+    by (simp only: update.def)
+  have prefix: ?position ≤ length ?array
+    using Unary.length_encode_lower_bound[where ns = (prefix ++ old # remaining)]
+    by (simp only: length_append length.simps; omega)
+  have total: ?total ≤ length ?array
+    by (rule Unary.length_encode_lower_bound)
+  have bound: (5 ⋅ ?position + 5 ⋅ ?total + 8) + ((5 ⋅ challenge + 4) + ?cost) ≤
+      24 ⋅ length ?array + 7 ⋅ challenge + 13
+    using Fields.update_fields_count_bound[where prefix = prefix and remaining = remaining and old = old and updated = challenge]
+      prefix total
+    by omega
+  show ?thesis
+    by (rule Control.evaluates_in_within[OF actual bound])
+qed
+
+/// Failed rounds retain their old valuation; a successful round writes the
+/// retained challenge at the runtime coordinate.
+def guarded_update : Queue.program where
+  guarded_update = Branch.branch 2 (Branch.record_failure 2) update
+
+/// Both actual guard routes preserve the round core, register exterior and
+/// saved metadata. Only the accepted route changes the selected array field.
+theorem evaluates_guarded_update:
+    fixes core tail prefix remaining : list ℕ
+      and old challenge : ℕ
+      and accepted : bool
+  assumes size: length core = 18
+      and workspace: nth core 4 = Just Zero
+      and auxiliary: nth core 5 = Just Zero
+      and challenge: nth core 14 = Just challenge
+      and failure: nth core 2 = Just (if accepted then Zero else 1)
+    shows Time.evaluates_within guarded_update
+      (24 ⋅ length (Unary.encode (prefix ++ old # remaining)) + 7 ⋅ challenge + 14)
+      (Queue.mk_configuration Zero
+        (idle_registers core (length prefix) (length (prefix ++ old # remaining)) ++ tail)
+        (Unary.encode (prefix ++ old # remaining)))
+      (Queue.mk_configuration (length guarded_update)
+        (idle_registers core (length prefix) (length (prefix ++ old # remaining)) ++ tail)
+        (if accepted then Unary.encode (prefix ++ challenge # remaining) else Unary.encode (prefix ++ old # remaining)))
+proof (cases accepted)
+  case True
+  let ?store = idle_registers core (length prefix) (length (prefix ++ old # remaining)) ++ tail
+  have flag: nth ?store 2 = Just Zero
+    using failure by (simp add: nth_core idle_registers.def size True)
+  have update: Time.evaluates_within update
+      (24 ⋅ length (Unary.encode (prefix ++ old # remaining)) + 7 ⋅ challenge + 13)
+      (Queue.mk_configuration Zero ?store (Unary.encode (prefix ++ old # remaining)))
+      (Queue.mk_configuration (length update) ?store (Unary.encode (prefix ++ challenge # remaining)))
+    using evaluates_update[OF size workspace auxiliary challenge, where prefix = prefix and remaining = remaining
+      and old = old and tail = tail and bits = []]
+    by simp
+  show ?thesis
+    using Branch.evaluates_branch_zero_within[OF flag update, where positive = (Branch.record_failure 2)]
+    by (simp only: guarded_update.def True; simp)
+next
+  case False
+  let ?store = idle_registers core (length prefix) (length (prefix ++ old # remaining)) ++ tail
+  let ?word = Unary.encode (prefix ++ old # remaining)
+  have flag: nth ?store 2 = Just (Suc Zero)
+    using failure by (simp add: nth_core idle_registers.def size False)
+  have actual: Time.evaluates_in guarded_update 3
+      (Queue.mk_configuration Zero ?store ?word)
+      (Queue.mk_configuration (length guarded_update) ?store ?word)
+    using Branch.evaluates_recorded_failure_guard[OF flag, where zero = update and bits = ?word]
+    by (simp only: guarded_update.def)
+  have bound: 3 ≤ 24 ⋅ length ?word + 7 ⋅ challenge + 14
+    by omega
+  show ?thesis
+    using Control.evaluates_in_within[OF actual bound]
+    by (simp only: False bool.case.simps)
+qed
+
+section Closed rounds
+
+/// One closed valuation round reads its runtime coordinate, checks one shared
+/// polynomial message, then updates that coordinate only after acceptance.
+def round_controller : Queue.program where
+  round_controller = Relocation.prepend lookup
+    (Relocation.prepend Native.round_controller guarded_update)
+
+/// The time bound covers both array traversals, message evaluation and
+/// the endpoint check.
+def round_time : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ where
+  round_time count width p array_size challenge =
+    (24 ⋅ array_size + 12) + Native.round_time count width p + (24 ⋅ array_size + 7 ⋅ challenge + 14)
+
+/// The controller reads the old coordinate. If the endpoint check succeeds,
+/// the next claim is the polynomial’s value at the challenge and the selected
+/// coordinate takes the challenge itself.
+theorem evaluates_polynomial_fields:
+    fixes coefficients prefix remaining tail : list ℕ
+      and padding : list bool
+      and width p mode old claim challenge endpoint : ℕ
+      and evaluate : ℕ → ℕ
+  assumes evaluation: evaluate = horner (Residue.add p) Zero (Residue.multiply p) coefficients
+      and framed: width = length (Unary.encode (reverse coefficients)) + length padding
+      and endpoint: endpoint = Native.endpoint_value p mode (evaluate Zero) (evaluate 1) old
+      and modulus: 1 < p
+      and coefficients: ∀coefficient ← coefficients. coefficient < p
+      and challenge: challenge < p
+      and valid: mode < 3
+      and claim: claim ≤ p
+      and coordinate: mode = 2 ⇒ old < p
+    shows Time.evaluates_within round_controller
+      (round_time (length coefficients) width p (length (Unary.encode (prefix ++ old # remaining))) challenge)
+      (Queue.mk_configuration Zero
+        (idle_registers (Native.initial_round_registers (length coefficients) width p challenge Zero claim mode)
+          (length prefix) (length (prefix ++ old # remaining)) ++ tail)
+        (Unary.encode (prefix ++ old # remaining) ++ Unary.encode (reverse coefficients) ++ padding))
+      (Queue.mk_configuration (length round_controller)
+        (idle_registers (Native.confirmed_registers Zero p endpoint (evaluate challenge) challenge old claim)
+          (length prefix) (length (prefix ++ old # remaining)) ++ tail)
+        (if endpoint == claim then Unary.encode (prefix ++ challenge # remaining) else Unary.encode (prefix ++ old # remaining)))
+proof -
+  let ?position = length prefix
+  let ?total = length (prefix ++ old # remaining)
+  let ?array = Unary.encode (prefix ++ old # remaining)
+  let ?wire = Unary.encode (reverse coefficients) ++ padding
+  let ?initial = Native.initial_round_registers (length coefficients) width p challenge Zero claim mode
+  let ?loaded = Native.initial_round_registers (length coefficients) width p challenge old claim mode
+  let ?checked = Native.confirmed_registers Zero p endpoint (evaluate challenge) challenge old claim
+  let ?start = idle_registers ?initial ?position ?total ++ tail
+  let ?middle = idle_registers ?loaded ?position ?total ++ tail
+  let ?finish = idle_registers ?checked ?position ?total ++ tail
+  let ?tail = Relocation.prepend Native.round_controller guarded_update
+  have initial_size: length ?initial = 18
+    by (rule Native.length_initial_round_registers)
+  have initial_workspace: nth ?initial 4 = Just Zero
+      and initial_auxiliary: nth ?initial 5 = Just Zero
+    using Native.initial_round_workspaces[where count = (length coefficients) and width = width and p = p
+      and challenge = challenge and coordinate = Zero and claim = claim and mode = mode]
+    by iprover
+  have first: Time.evaluates_within lookup (24 ⋅ length ?array + 12)
+      (Queue.mk_configuration Zero ?start (?array ++ ?wire))
+      (Queue.mk_configuration (length lookup) ?middle (?wire ++ ?array))
+    using evaluates_lookup[OF initial_size initial_workspace initial_auxiliary Native.initial_round_coordinate_value,
+      where prefix = prefix and remaining = remaining and value = old and tail = tail and bits = ?wire]
+    by (simp only: Native.initial_round_coordinate; simp)
+  have round: Time.evaluates_within Native.round_controller (Native.round_time (length coefficients) width p)
+      (Queue.mk_configuration Zero ?middle (?wire ++ ?array))
+      (Queue.mk_configuration (length Native.round_controller) ?finish ?array)
+    using Native.evaluates_polynomial_round[OF evaluation framed modulus coefficients challenge valid claim coordinate,
+      where tail = ([Zero; Zero; ?position; ?total; Zero] ++ tail) and suffix = ?array]
+    by (simp only: idle_registers.def registers.def endpoint append_assoc)
+  have checked_size: length ?checked = 18
+    by simp
+  have checked_workspace: nth ?checked 4 = Just Zero
+      and checked_auxiliary: nth ?checked 5 = Just Zero
+    using Native.confirmed_round_workspaces[where budget = Zero and p = p and endpoint = endpoint
+      and value = (evaluate challenge) and challenge = challenge and coordinate = old and claim = claim]
+    by iprover
+  have checked_challenge: nth ?checked 14 = Just challenge
+    by (rule Native.confirmed_round_challenge)
+  have checked_failure: nth ?checked 2 = Just (if endpoint == claim then Zero else 1)
+    by (rule Native.confirmed_round_failure)
+  have update: Time.evaluates_within guarded_update
+      (24 ⋅ length ?array + 7 ⋅ challenge + 14)
+      (Queue.mk_configuration Zero ?finish ?array)
+      (Queue.mk_configuration (length guarded_update) ?finish
+        (if endpoint == claim then Unary.encode (prefix ++ challenge # remaining) else ?array))
+    by (rule evaluates_guarded_update[OF checked_size checked_workspace checked_auxiliary
+      checked_challenge checked_failure])
+  have tail: Time.evaluates_within ?tail
+      (Native.round_time (length coefficients) width p + (24 ⋅ length ?array + 7 ⋅ challenge + 14))
+      (Queue.mk_configuration Zero ?middle (?wire ++ ?array))
+      (Queue.mk_configuration (length ?tail) ?finish
+        (if endpoint == claim then Unary.encode (prefix ++ challenge # remaining) else ?array))
+    by (rule Control.evaluates_within_sequence_exit[OF round update])
+  show ?thesis
+    using Control.evaluates_within_sequence_exit[OF first tail]
+    by (simp only: round_controller.def round_time.def append_assoc add_assoc)
+qed
+
+/// A canonical finite array is the public valuation representation. The
+/// runtime lookup supplies its selected old value, and acceptance performs
+/// the ordinary array update at exactly that index.
+theorem evaluates_polynomial_round:
+    fixes coefficients tail : list ℕ
+      and padding : list bool
+      and values : Array.array ℕ
+      and position width p mode old claim challenge endpoint : ℕ
+      and evaluate : ℕ → ℕ
+  assumes entry: Array.get values position = Just old
+      and evaluation: evaluate = horner (Residue.add p) Zero (Residue.multiply p) coefficients
+      and framed: width = length (Unary.encode (reverse coefficients)) + length padding
+      and endpoint: endpoint = Native.endpoint_value p mode (evaluate Zero) (evaluate 1) old
+      and modulus: 1 < p
+      and coefficients: ∀coefficient ← coefficients. coefficient < p
+      and challenge: challenge < p
+      and valid: mode < 3
+      and claim: claim ≤ p
+      and coordinate: mode = 2 ⇒ old < p
+    shows Time.evaluates_within round_controller
+      (round_time (length coefficients) width p (length (Unary.encode (Array.to_list values))) challenge)
+      (Queue.mk_configuration Zero
+        (idle_registers (Native.initial_round_registers (length coefficients) width p challenge Zero claim mode)
+          position (Array.length values) ++ tail)
+        (Unary.encode (Array.to_list values) ++ Unary.encode (reverse coefficients) ++ padding))
+      (Queue.mk_configuration (length round_controller)
+        (idle_registers (Native.confirmed_registers Zero p endpoint (evaluate challenge) challenge old claim)
+          position (Array.length values) ++ tail)
+        (if endpoint == claim then Unary.encode (Array.to_list (Array.set values position challenge))
+          else Unary.encode (Array.to_list values)))
+proof -
+  obtain prefix remaining where entries: Array.to_list values = prefix ++ old # remaining
+      and position: length prefix = position
+    using Array.get_decomposition[OF entry]
+    by iprover
+  have updated: Array.to_list (Array.set values position challenge) = prefix ++ challenge # remaining
+    by (simp only: Array.to_list_set entries position[symmetric] replace_append_length)
+  show ?thesis
+    using evaluates_polynomial_fields[OF evaluation framed endpoint modulus coefficients challenge valid claim coordinate,
+      where prefix = prefix and remaining = remaining and tail = tail]
+    by (simp only: entries[symmetric] position Array.length_to_list updated)
+qed
+
+/// Compile the complete valuation round once; coordinates, array sizes,
+/// coefficients, challenges and operation tags remain encoded runtime data.
+def round_machine : Machine.natural_machine where
+  round_machine = Compiled.compile round_controller
+
+/// The same fixed native controller implements the canonical finite-array
+/// read and accepted update with the actual compiler time and window bounds.
+theorem evaluates_native_round:
+    fixes coefficients tail : list ℕ
+      and padding : list bool
+      and values : Array.array ℕ
+      and position width p mode old claim challenge endpoint : ℕ
+      and evaluate : ℕ → ℕ
+      and initial : tape ℕ
+  assumes entry: Array.get values position = Just old
+      and evaluation: evaluate = horner (Residue.add p) Zero (Residue.multiply p) coefficients
+      and framed: width = length (Unary.encode (reverse coefficients)) + length padding
+      and endpoint: endpoint = Native.endpoint_value p mode (evaluate Zero) (evaluate 1) old
+      and modulus: 1 < p
+      and coefficients: ∀coefficient ← coefficients. coefficient < p
+      and challenge: challenge < p
+      and valid: mode < 3
+      and claim: claim ≤ p
+      and coordinate: mode = 2 ⇒ old < p
+      and stored: initial = Compiled.store
+        (idle_registers (Native.initial_round_registers (length coefficients) width p challenge Zero claim mode)
+          position (Array.length values) ++ tail)
+        (Unary.encode (Array.to_list values) ++ Unary.encode (reverse coefficients) ++ padding)
+        used queue_padding register_padding
+  obtains used' queue_padding' register_padding' final where
+      final = Compiled.store
+        (idle_registers (Native.confirmed_registers Zero p endpoint (evaluate challenge) challenge old claim)
+          position (Array.length values) ++ tail)
+        (if endpoint == claim then Unary.encode (Array.to_list (Array.set values position challenge)) else Unary.encode (Array.to_list values))
+        used' queue_padding' register_padding'
+      and NativeTime.evaluates_within round_machine
+        (Simulation.time_allowance (Space.window_size initial)
+          (round_time (length coefficients) width p (length (Unary.encode (Array.to_list values))) challenge))
+        (Machine.start round_machine initial)
+        (Compiled.entry round_controller (length round_controller), final)
+      and Space.window_size final ≤ Space.window_size initial +
+        round_time (length coefficients) width p (length (Unary.encode (Array.to_list values))) challenge
+proof -
+  have source: Time.evaluates_within round_controller
+      (round_time (length coefficients) width p (length (Unary.encode (Array.to_list values))) challenge)
+      (Queue.mk_configuration Zero
+        (idle_registers (Native.initial_round_registers (length coefficients) width p challenge Zero claim mode)
+          position (Array.length values) ++ tail)
+        (Unary.encode (Array.to_list values) ++ Unary.encode (reverse coefficients) ++ padding))
+      (Queue.mk_configuration (length round_controller)
+        (idle_registers (Native.confirmed_registers Zero p endpoint (evaluate challenge) challenge old claim)
+          position (Array.length values) ++ tail)
+        (if endpoint == claim then Unary.encode (Array.to_list (Array.set values position challenge)) else Unary.encode (Array.to_list values)))
+    by (rule evaluates_polynomial_round[OF entry evaluation framed endpoint modulus coefficients challenge valid claim coordinate])
+  show ?thesis
+    using Simulation.evaluates_within_simulation[OF source, where used = used and queue_padding = queue_padding
+      and register_padding = register_padding] that
+    by (simp only: Simulation.native_configuration.def Queue.configuration.simps Compiled.compile.def Machine.start.def
+      Tagged.assemble.def Machine.machine.simps snd_pair round_machine.def stored; iprover)
+qed

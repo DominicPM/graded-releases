@@ -1,0 +1,426 @@
+/// The external world of an OCaml program: the files and streams that its
+/// file descriptors refer to, the output it has produced, the channels
+/// that the runtime has opened on them, and the environment and command
+/// line it was started with.
+///
+/// The world is idealised to what a run of a program needs. A descriptor
+/// refers to an [`endpoint`]: a stream that the program reads, such as
+/// standard input, holding the bytes still to come ([`Incoming`]); a stream
+/// that the program writes, such as standard output or standard error,
+/// whose writes the world's trace records in order ([`Outgoing`]); or a
+/// regular file, by its identity, with the descriptor's offset and the
+/// access it was opened with ([`OpenFile`]). The world's one directory
+/// maps paths to the identities of files, as a file system maps names to
+/// inodes, and each file has its contents: a descriptor keeps referring to
+/// the file it was opened on when the file is removed or renamed, and two
+/// paths may name one file. There are no subdirectories or permissions,
+/// and no device fails, so a system call fails only on a bad descriptor, a
+/// missing file, a file to be created exclusively that is present, or a
+/// path holding the byte `0`, which no system call accepts. Paths and
+/// contents are [`octets`], bytes as their codes.
+///
+/// A read from a stream may give fewer bytes than there are, as a read from
+/// a pipe may, but at least one unless the stream has ended, and a write to
+/// a stream may accept fewer bytes than it is given, but at least one; a
+/// regular file gives and accepts every byte asked for ([`reads`],
+/// [`writes`]). Opening a file takes the lowest descriptor not in use, as
+/// POSIX requires ([`opens`]). A descriptor on a regular file can be moved
+/// to any offset, past the end of the file too, and gives the file's
+/// length; a stream refuses both, as `lseek` does with `ESPIPE`
+/// ([`seeks`], [`seek_refused`], [`file_length`]). Removing a path takes
+/// it out of the directory, and renaming moves its file to the new path,
+/// replacing any file there ([`removes`], [`renames`]).
+///
+/// The runtime's channels ([`channel`]) are part of the world, by the blocks
+/// that are their values: a channel records its descriptor until it is
+/// closed, the descriptor's offset as the runtime last knew it, and its
+/// buffer, of at most [`io_buffer_size`] bytes, with the bytes an input
+/// channel has already consumed from it. The runtime keeps the channels in
+/// a list, the latest opened first.
+///
+/// The world also holds what the program was started with: its environment
+/// variables, the name of its executable, and the block of the array of its
+/// arguments, which the runtime allocates at start and which
+/// `Sys.argv` answers. It holds the processor time that the program last
+/// read, in seconds: the time the process has used is not modelled, only
+/// that each reading is at least the last. Once the program has ended by
+/// `exit`, the world records the status it ended with.
+///
+/// The initial world ([`initial_world`]) has standard input, output and
+/// error on the descriptors `0`, `1` and `2`, the given directory, files,
+/// environment and command line, no channel, an empty trace, a processor
+/// time of zero, and no exit. What a run observably does is the trace it
+/// leaves, with the input it consumed and the files it changed.
+theory Language.OCaml.Semantics.World where
+
+open import Arithmetic.Integer.Basic
+import Arithmetic.Integer.Order as IntegerOrder
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Cast
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+open import Data.List.Basic
+open import Data.List.Equality
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Function.Update
+open import Language.Memory.Basic
+
+section Descriptors and files
+
+/// Bytes as their codes, naturals below `256`, in order: the contents of
+/// files and streams.
+alias octets = list ℕ
+
+/// The path of a file, as its bytes.
+alias file_path = octets
+
+/// A file descriptor, by its number.
+alias descriptor = ℕ
+
+/// The identity of a file, as an inode number identifies it, independent of
+/// the paths that name it.
+alias file_identity = ℕ
+
+/// How a regular file was opened.
+structure file_access =
+  /// Whether the descriptor may be read.
+  readable : bool,
+  /// Whether it may be written.
+  writable : bool,
+  /// Whether every write goes to the end of the file, as `Open_append`
+  /// asks.
+  appending : bool
+
+/// What a file descriptor refers to.
+data endpoint
+  /// A stream that the program reads, with the bytes still to come.
+  = Incoming octets
+  /// A stream that the program writes, whose writes the trace records.
+  | Outgoing
+  /// A regular file: its identity, the descriptor's offset and the access
+  /// the descriptor was opened with.
+  | OpenFile file_identity ℕ file_access
+
+/// What a call of `open` asks for, from the flags of `Stdlib.open_flag`.
+structure open_request =
+  /// The access asked for: writing alone with `Open_wronly` or
+  /// `Open_append`, and reading alone otherwise, `O_RDONLY` being zero.
+  requested_access : file_access,
+  /// Whether a missing file is created, as `Open_creat` asks.
+  creating : bool,
+  /// Whether the file is emptied, as `Open_trunc` asks.
+  truncating : bool,
+  /// Whether opening fails on a file that exists, as `Open_excl` asks
+  /// with `Open_creat`.
+  exclusive : bool
+
+section Channels and the world
+
+/// The size of a channel's buffer in bytes, which `Sys.io_buffer_size`
+/// reports and `input_scan_line` reveals.
+def io_buffer_size : ℕ where
+  io_buffer_size = 65536
+
+/// A channel of the runtime, as its `struct channel` records it.
+structure channel =
+  /// The descriptor, until the channel is closed.
+  channel_descriptor : maybe descriptor,
+  /// Whether it is an output channel.
+  channel_output : bool,
+  /// The descriptor's offset when the runtime last read, wrote or sought
+  /// it, and `-1` on a stream, whose offset `lseek` cannot give.
+  channel_offset : ℤ,
+  /// For an input channel, the bytes read and not yet consumed; for an
+  /// output channel, the bytes written and not yet flushed.
+  channel_buffer : octets,
+  /// For an input channel, the bytes of the buffer already consumed since
+  /// it was last filled, to which a seek within the buffer may return;
+  /// empty for an output channel.
+  channel_consumed : octets,
+  /// Whether every output is flushed at once, as
+  /// `Out_channel.set_buffered` chooses.
+  channel_unbuffered : bool
+
+/// The external world of a program.
+structure world =
+  /// What each descriptor in use refers to.
+  world_descriptors : descriptor → maybe endpoint,
+  /// The directory: the file that each path names.
+  world_names : file_path → maybe file_identity,
+  /// The contents of each file, by its identity.
+  world_files : file_identity → maybe octets,
+  /// Every write to a stream, by its descriptor, in order.
+  world_trace : list (descriptor × octets),
+  /// The channels that the runtime has opened, by their blocks.
+  world_channels : block → maybe channel,
+  /// The blocks of the channels that the runtime has opened, the latest
+  /// first, as its list of channels keeps them.
+  world_opened : list block,
+  /// The environment variables, by name, with their values.
+  world_environment : octets → maybe octets,
+  /// The name of the program's executable.
+  world_executable : octets,
+  /// The block of the array of the program's arguments, its executable's
+  /// name first, which `Sys.argv` answers.
+  world_arguments : block,
+  /// The processor time in seconds that the program last read, as
+  /// `Sys.time` answers it, and zero before the first reading.
+  world_processor_time : ℚ,
+  /// The status that the program ended with by `exit`, until when it is
+  /// `Nothing`; once it is set, no thread of the program acts again.
+  world_exit : maybe ℤ
+
+/// The world in which a program starts, with `input` to come on standard
+/// input, the directory `names` naming the files `files`, the environment
+/// `environment`, the executable `executable` and the array of arguments
+/// `arguments`, allocated by the runtime.
+def initial_world :
+    octets → (file_path → maybe file_identity) → (file_identity → maybe octets) → (octets → maybe octets) →
+      octets → block → world where
+  initial_world input names files environment executable arguments =
+    mk_world (λd. Nothing)(0 := Just (Incoming input))(1 := Just Outgoing)(2 := Just Outgoing) names files []
+      (λb. Nothing) [] environment executable arguments 0 Nothing
+
+section System calls
+
+/// The offset that `lseek` gives a descriptor referring to an endpoint:
+/// that of a regular file, and `-1` for a stream or a descriptor not in
+/// use.
+fun endpoint_offset : maybe endpoint → ℤ where
+  endpoint_offset (Just (OpenFile file offset access)) = of_nat offset |
+  endpoint_offset e = -1
+
+/// Whether a descriptor referring to an endpoint can be read: a stream that
+/// the program reads, or a file opened for reading.
+fun readable_endpoint : maybe endpoint → bool where
+  readable_endpoint (Just (Incoming input)) = True |
+  readable_endpoint (Just (OpenFile file offset access)) = readable access |
+  readable_endpoint e = False
+
+/// Whether a descriptor referring to an endpoint can be written: a stream
+/// that the program writes, or a file opened for writing.
+fun writable_endpoint : maybe endpoint → bool where
+  writable_endpoint (Just Outgoing) = True |
+  writable_endpoint (Just (OpenFile file offset access)) = writable access |
+  writable_endpoint e = False
+
+/// `reads w d room bytes w'`: a read of at most `room` bytes from the
+/// descriptor `d` of the world `w` may give `bytes`, leaving the world
+/// `w'`. A stream gives some of the bytes still to come, at least one,
+/// unless it has ended, when it gives none; a regular file gives every
+/// byte asked for from the offset, up to its end.
+inductive reads : world → descriptor → ℕ → octets → world → prop where
+  world_descriptors w d = Just (Incoming (bytes ++ rest)) ⇒
+    bytes ≠ [] ⇒
+    length bytes ≤ room ⇒
+    reads w d room bytes (with_world_descriptors (world_descriptors w)(d := Just (Incoming rest)) w) |
+  world_descriptors w d = Just (Incoming []) ⇒
+    reads w d room [] w |
+  world_descriptors w d = Just (OpenFile file offset access) ⇒
+    readable access = True ⇒
+    world_files w file = Just contents ⇒
+    bytes = take room (drop offset contents) ⇒
+    reads w d room bytes
+      (with_world_descriptors (world_descriptors w)(d := Just (OpenFile file (offset + length bytes) access)) w)
+
+/// The contents of a file after writing `bytes` at `position`: they
+/// replace the bytes there and extend the file past its end, a gap before
+/// them reading as zeros.
+def overwrite : octets → ℕ → octets → octets where
+  overwrite contents position bytes =
+    take position contents ++ replicate (position - length contents) 0 ++ bytes ++
+      drop (position + length bytes) contents
+
+/// `writes w d bytes n w'`: a write of `bytes` to the descriptor `d` of the
+/// world `w` may accept the first `n` of them, leaving the world `w'`. A
+/// stream accepts some of them, at least one, and the trace records them;
+/// a regular file accepts them all, at its end when it was opened to
+/// append and at the offset otherwise.
+inductive writes : world → descriptor → octets → ℕ → world → prop where
+  world_descriptors w d = Just Outgoing ⇒
+    0 < n ⇒
+    n ≤ length bytes ⇒
+    writes w d bytes n (with_world_trace (world_trace w ++ [(d, take n bytes)]) w) |
+  world_descriptors w d = Just (OpenFile file offset access) ⇒
+    writable access = True ⇒
+    world_files w file = Just contents ⇒
+    position = (if appending access then length contents else offset) ⇒
+    writes w d bytes (length bytes)
+      (with_world_files (world_files w)(file := Just (overwrite contents position bytes))
+        (with_world_descriptors
+          (world_descriptors w)(d := Just (OpenFile file (position + length bytes) access)) w))
+
+/// A write to an outgoing stream records precisely a nonempty accepted
+/// prefix. Each admissible prefix is possible; a regular-file update is
+/// excluded by the descriptor's endpoint.
+lemma writes_outgoing_iff:
+  assumes stream: world_descriptors w d = Just Outgoing
+    shows writes w d bytes n w' ⇔
+      0 < n ∧ n ≤ length bytes ∧ w' = with_world_trace (world_trace w ++ [(d, take n bytes)]) w
+using stream
+by (auto simp: writes.cases intro: writes.intros)
+
+/// `seeks w d position w'`: moving the descriptor `d` of the world `w` to
+/// the offset `position`, as `lseek` with `SEEK_SET` does, leaves the
+/// world `w'`. Only a descriptor on a regular file has an offset, which
+/// may lie past the end of the file.
+inductive seeks : world → descriptor → ℕ → world → prop where
+  world_descriptors w d = Just (OpenFile file offset access) ⇒
+    seeks w d position (with_world_descriptors (world_descriptors w)(d := Just (OpenFile file position access)) w)
+
+/// `seek_refused w d position message`: moving the descriptor `d` of the
+/// world `w` to the offset `position` fails with the system's description
+/// `message` of the error: `EBADF` for a descriptor not in use, `ESPIPE`
+/// for a stream, and `EINVAL` for a negative offset in a regular file.
+inductive seek_refused : world → descriptor → ℤ → octets → prop where
+  world_descriptors w d = Nothing ⇒
+    seek_refused w d position (encode "Bad file descriptor") |
+  world_descriptors w d = Just (Incoming input) ⇒
+    seek_refused w d position (encode "Illegal seek") |
+  world_descriptors w d = Just Outgoing ⇒
+    seek_refused w d position (encode "Illegal seek") |
+  world_descriptors w d = Just (OpenFile file offset access) ⇒
+    position < 0 ⇒
+    seek_refused w d position (encode "Invalid argument")
+
+/// `file_length w d n`: the descriptor `d` of the world `w` refers to a
+/// regular file of `n` bytes, the offset that `lseek` with `SEEK_END`
+/// gives it.
+inductive file_length : world → descriptor → ℕ → prop where
+  world_descriptors w d = Just (OpenFile file offset access) ⇒
+    world_files w file = Just contents ⇒
+    file_length w d (length contents)
+
+/// The descriptor `d` is the lowest not in use in the world `w`.
+def lowest_free : world → descriptor → prop where
+  lowest_free w d = world_descriptors w d = Nothing ∧ ∀k. k < d ⇒ world_descriptors w k ≠ Nothing
+
+/// The message of `Sys_error` for a path that names no file, as the
+/// runtime writes it: the path and the system's description of `ENOENT`.
+def missing_file : file_path → octets where
+  missing_file path = path ++ encode ": No such file or directory"
+
+/// The world `w` with `path` naming the file `file`, which holds
+/// `contents`, and the descriptor `d` opened on it at offset zero as
+/// `request` asks.
+def opened : world → file_path → file_identity → open_request → descriptor → octets → world where
+  opened w path file request d contents =
+    with_world_names (world_names w)(path := Just file)
+      (with_world_files (world_files w)(file := Just contents)
+        (with_world_descriptors (world_descriptors w)(d := Just (OpenFile file 0 (requested_access request))) w))
+
+/// `opens w path request d w'`: opening the file at `path` of the world
+/// `w` as `request` asks may give the descriptor `d`, the lowest not in
+/// use, leaving the world `w'`. A file that exists is opened, and emptied
+/// when truncation is asked for, unless it is to be created exclusively; a
+/// missing file is created empty when creation is asked for, as a file of
+/// an identity that no file has. A path holding the byte `0` opens
+/// nothing.
+inductive opens : world → file_path → open_request → descriptor → world → prop where
+  0 ∉ path ⇒
+    lowest_free w d ⇒
+    world_names w path = Just file ⇒
+    world_files w file = Just contents ⇒
+    (creating request && exclusive request) = False ⇒
+    opens w path request d (opened w path file request d (if truncating request then [] else contents)) |
+  0 ∉ path ⇒
+    lowest_free w d ⇒
+    world_names w path = Nothing ⇒
+    world_files w file = Nothing ⇒
+    creating request = True ⇒
+    opens w path request d (opened w path file request d [])
+
+/// `open_refused w path request message`: opening the file at `path` of the
+/// world `w` as `request` asks fails with the message `message` of
+/// `Sys_error`, the path and the system's description of the error: a path
+/// holding the byte `0`, which the runtime refuses with `ENOENT`, a missing
+/// file that is not to be created, or an existing file to be created
+/// exclusively.
+inductive open_refused : world → file_path → open_request → octets → prop where
+  0 ∈ path ⇒
+    open_refused w path request (missing_file path) |
+  0 ∉ path ⇒
+    world_names w path = Nothing ⇒
+    creating request = False ⇒
+    open_refused w path request (missing_file path) |
+  0 ∉ path ⇒
+    world_names w path = Just file ⇒
+    (creating request && exclusive request) = True ⇒
+    open_refused w path request (path ++ encode ": File exists")
+
+/// The world `w` with the descriptor `d` closed.
+def without_descriptor : world → descriptor → world where
+  without_descriptor w d = with_world_descriptors (world_descriptors w)(d := Nothing) w
+
+/// A channel opened on the descriptor `d` of the world `w`, for output or
+/// input: buffered, with an empty buffer and the descriptor's offset.
+def new_channel : world → bool → descriptor → channel where
+  new_channel w output d = mk_channel (Just d) output (endpoint_offset (world_descriptors w d)) [] [] False
+
+/// The world `w` with the channel of the block `b` changed to `c`.
+def with_channel : world → block → channel → world where
+  with_channel w b c = with_world_channels (world_channels w)(b := Just c) w
+
+/// The world `w` with the channel `c` opened on the block `b`, the latest
+/// of the channels that the runtime has opened.
+def with_registered_channel : world → block → channel → world where
+  with_registered_channel w b c = with_world_opened (b # world_opened w) (with_channel w b c)
+
+section The directory
+
+/// `names_file w path`: the path `path` names a file of the world `w`, as
+/// `Sys.file_exists` asks. A path holding the byte `0` names none.
+def names_file : world → file_path → prop where
+  names_file w path = 0 ∉ path ∧ world_names w path ≠ Nothing
+
+/// `removes w path w'`: removing the path `path` from the directory of the
+/// world `w`, as `unlink` does, leaves the world `w'`. The file keeps its
+/// contents for the descriptors open on it.
+inductive removes : world → file_path → world → prop where
+  names_file w path ⇒
+    removes w path (with_world_names (world_names w)(path := Nothing) w)
+
+/// `remove_refused w path message`: removing the path `path` from the
+/// directory of the world `w` fails with the message `message` of
+/// `Sys_error`, when the path names no file.
+inductive remove_refused : world → file_path → octets → prop where
+  ¬names_file w path ⇒
+    remove_refused w path (missing_file path)
+
+/// `renames w source target w'`: renaming the path `source` of the world
+/// `w` to `target`, as `rename` does, leaves the world `w'`. The file that
+/// `source` names moves to `target`, replacing any file named there, and
+/// nothing changes when both paths name the same file.
+inductive renames : world → file_path → file_path → world → prop where
+  names_file w source ⇒
+    0 ∉ target ⇒
+    world_names w target = world_names w source ⇒
+    renames w source target w |
+  names_file w source ⇒
+    0 ∉ target ⇒
+    world_names w target ≠ world_names w source ⇒
+    renames w source target
+      (with_world_names (world_names w)(source := Nothing)(target := world_names w source) w)
+
+/// `rename_refused w source target message`: renaming the path `source` of
+/// the world `w` to `target` fails with the message `message` of
+/// `Sys_error`. A path holding the byte `0` is refused by its name, the
+/// source first, as the runtime checks them; a source that names no file
+/// is refused with the system's description of `ENOENT` alone, since the
+/// runtime names neither path then.
+inductive rename_refused : world → file_path → file_path → octets → prop where
+  0 ∈ source ⇒
+    rename_refused w source target (missing_file source) |
+  0 ∉ source ⇒
+    0 ∈ target ⇒
+    rename_refused w source target (missing_file target) |
+  0 ∉ source ⇒
+    0 ∉ target ⇒
+    world_names w source = Nothing ⇒
+    rename_refused w source target (encode "No such file or directory")

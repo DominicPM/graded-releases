@@ -1,0 +1,277 @@
+/// Reading the abstract syntax of an SMT-LIB script from its bytes.
+///
+/// [`read`] lexes and parses the bytes of a script as s-expressions
+/// (`Logic.SMT.SMTLIB.SExpression.read_script`) and reads each as a command
+/// of `Logic.SMT.SMTLIB.Syntax`: `set-logic`, `declare-sort`, `declare-fun`,
+/// `declare-const`, `define-fun`, `assert` and `check-sat`. A script must
+/// ask `check-sat` exactly once, since its meaning is the answer to that
+/// question. Commands with no bearing on that answer, `set-info`,
+/// `set-option`, `echo`, `exit` and the `get-…` commands, are passed over.
+/// Every other command, such as `push`, `pop`, `reset`, `define-sort`,
+/// `declare-datatypes` or `check-sat-assuming`, stops the reading with an
+/// [`reading_error`] at its offset, as does a term outside the
+/// quantifier-free syntax, such as a quantifier, a `match`, or a
+/// hexadecimal, binary or string literal.
+///
+/// A symbol is the text of a simple or quoted symbol, decoded as UTF-8, so
+/// `x` and `|x|` are the same symbol; a simple symbol spelling one of the
+/// reserved words of terms ([`reserved_names`]), such as `let` or `_`, is
+/// not a symbol. Annotations `(! t :named n …)` are read as `t`: their
+/// attributes are passed over, so a later use of a name `n` given by
+/// `:named` is an undeclared symbol, and the script is ill-formed. The reader
+/// is lenient in one respect: it does not refuse a command name, such as
+/// `assert`, used as a symbol.
+theory Logic.SMT.SMTLIB.Reading where
+
+import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.Bytes.Decode
+import Data.Char.Equality
+open import Data.List.Basic as List
+open import Data.List.Container
+open import Data.List.Deduplicate
+open import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.Sum.Basic as Sum
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.SMTLIB.SExpression
+open import Logic.SMT.SMTLIB.Syntax
+import Logic.SMT.SMTLIB.Token as Token
+
+/// Symbols.
+section Symbols
+
+/// The reserved words of SMT-LIB terms and sorts, which no simple symbol
+/// may spell.
+def reserved_names : list string where
+  reserved_names =
+    ["!"; "_"; "as"; "BINARY"; "DECIMAL"; "exists"; "forall"; "HEXADECIMAL"; "let"; "match"; "NUMERAL";
+     "par"; "STRING"]
+
+/// The text of an s-expression that is a simple symbol, reserved or not,
+/// decoded from the codes its lexeme carries.
+fun simple_symbol : sexpr → maybe string where
+  simple_symbol (Atom l) = (case Token.token l of Token.Symbol _ _ ⇒ decode (Token.text l) | _ ⇒ Nothing) |
+  simple_symbol (Compound _ _) = Nothing
+
+/// Whether the text of a simple symbol, if any, is `word`.
+def is_named : maybe string → string → bool where
+  is_named x word = (case x of Just y ⇒ y == word | Nothing ⇒ False)
+
+/// The symbol that an s-expression is: a simple symbol other than a
+/// reserved word, or a quoted symbol.
+fun symbol : sexpr → maybe string where
+  symbol (Atom l) =
+    (case Token.token l of
+       Token.Symbol _ _ ⇒
+         (case decode (Token.text l) of
+            Just x ⇒ if contains x reserved_names then Nothing else Just x
+          | Nothing ⇒ Nothing)
+     | Token.QuotedSymbol _ _ ⇒ decode (Token.text l)
+     | _ ⇒ Nothing) |
+  symbol (Compound _ _) = Nothing
+
+/// The natural number that an s-expression is, if it is a numeral.
+fun numeral : sexpr → maybe ℕ where
+  numeral (Atom l) = (case Token.token l of Token.Numeral n ⇒ Just n | _ ⇒ Nothing) |
+  numeral (Compound _ _) = Nothing
+
+/// The offset of the first byte of an s-expression.
+fun start_of : sexpr → ℕ where
+  start_of (Atom l) = Token.offset l |
+  start_of (Compound o _) = o
+
+/// Identifiers, sorts and terms.
+section Terms
+
+/// The identifier that an s-expression writes: a symbol, or
+/// `(_ f i₁ … iₖ)` with numeral indices.
+fun read_identifier : sexpr → maybe identifier where
+  read_identifier (Compound _ (u # f # i # is)) =
+    if is_named (simple_symbol u) "_" then
+      Maybe.bind (symbol f) (λx. Maybe.map (Identifier x) (traverse numeral (i # is)))
+    else Nothing |
+  read_identifier e = Maybe.map (λx. Identifier x []) (symbol e)
+
+/// The sort of a compound sort expression with the elements `es`, given
+/// the sorts `ss` that the elements write themselves: an indexed
+/// identifier, or an identifier applied to the sorts of the other elements.
+def compound_sort : ℕ → list sexpr → list (maybe sort_expression) → maybe sort_expression where
+  compound_sort o es ss =
+    (case (es, ss) of
+       (f # _ # _, _ # s # rest) ⇒
+         if is_named (simple_symbol f) "_" then
+           Maybe.map (λi. SortExpression i []) (read_identifier (Compound o es))
+         else Maybe.bind (read_identifier f) (λi. Maybe.map (SortExpression i) (all_present (s # rest)))
+     | _ ⇒ Nothing)
+
+/// The sort that an s-expression writes: an identifier, or an identifier
+/// applied to one or more sorts. The elements of a compound expression are
+/// read first, so that the recursion follows the nesting of the expression.
+fun read_sort : sexpr → maybe sort_expression where
+  read_sort (Atom l) = Maybe.map (λi. SortExpression i []) (read_identifier (Atom l)) |
+  read_sort (Compound o es) = compound_sort o es (List.map read_sort es)
+
+/// The identifier, possibly ascribed a sort with `(as f S)`, that an
+/// s-expression writes.
+fun read_qualified : sexpr → maybe qualified where
+  read_qualified (Compound o [a; f; s]) =
+    if is_named (simple_symbol a) "as" then
+      Maybe.bind (read_identifier f) (λi. Maybe.map (Ascribed i) (read_sort s))
+    else Maybe.map Plain (read_identifier (Compound o [a; f; s])) |
+  read_qualified e = Maybe.map Plain (read_identifier e)
+
+/// What an s-expression writes in each of the roles it may have in a term:
+/// a term, a binding `(x t)` of a `let`, or the nonempty list of bindings
+/// of a `let`.
+structure expression_reading = ExpressionReading
+  /// The term it writes.
+  as_term : maybe term,
+  /// The variable and term of the binding it writes.
+  as_binding : maybe (string × term),
+  /// The bindings it writes, in order.
+  as_bindings : maybe (list (string × term))
+
+/// The term that an atom writes: a numeral, a decimal, a binary or
+/// hexadecimal bit-vector literal, of one bit for each binary digit and
+/// four for each hexadecimal one, or a symbol.
+def atom_term : Token.lexeme → maybe term where
+  atom_term l =
+    (case Token.token l of
+       Token.Numeral n ⇒ Just (Constant (Numeral n))
+     | Token.Decimal m k ⇒ Just (Constant (Decimal m k))
+     | Token.Binary v d ⇒ Just (Constant (BitLiteral d v))
+     | Token.Hexadecimal v d ⇒ Just (Constant (BitLiteral (4 ⋅ d) v))
+     | _ ⇒ Maybe.map (λx. Apply (Plain (Identifier x [])) []) (symbol (Atom l)))
+
+/// The term of a compound expression with the elements `es`, given what
+/// the elements write themselves, `rs`: a `let`, an annotation
+/// `(! t :a …)` read as `t`, an indexed or ascribed identifier applied to
+/// no arguments, or an application to one or more arguments, whose head is
+/// never a reserved word. The head's text is decoded once, and compared
+/// with each reserved word that may head a term.
+def compound_term : ℕ → list sexpr → list expression_reading → maybe term where
+  compound_term o es rs =
+    (case (es, rs) of
+       (f # _, _ # arguments) ⇒
+         (let head = simple_symbol f in
+          if is_named head "let" then
+            case arguments of
+              [bindings; body] ⇒ Maybe.bind (as_bindings bindings) (λbs. Maybe.map (Let bs) (as_term body))
+            | _ ⇒ Nothing
+          else if is_named head "!" then case arguments of t # _ # _ ⇒ as_term t | _ ⇒ Nothing
+          else if is_named head "_" || is_named head "as" then
+            Maybe.map (λq. Apply q []) (read_qualified (Compound o es))
+          else
+            case arguments of
+              [] ⇒ Nothing
+            | _ ⇒
+                Maybe.bind (read_qualified f) (λq. Maybe.map (Apply q) (all_present [as_term r | r ← arguments])))
+     | _ ⇒ Nothing)
+
+/// What a compound expression with the elements `es` writes, given what the
+/// elements write themselves, `rs`.
+def compound_reading : ℕ → list sexpr → list expression_reading → expression_reading where
+  compound_reading o es rs =
+    let binding =
+      (case (es, rs) of
+         ([v; _], [_; r]) ⇒ Maybe.bind (symbol v) (λx. Maybe.map (λt. (x, t)) (as_term r))
+       | _ ⇒ Nothing) in
+    let bindings = (case rs of [] ⇒ Nothing | _ ⇒ all_present [as_binding r | r ← rs]) in
+    ExpressionReading (compound_term o es rs) binding bindings
+
+/// What an s-expression writes in each role. The elements of a compound
+/// expression are read first, once each, so that the recursion follows the
+/// nesting of the expression.
+fun read_expression : sexpr → expression_reading where
+  read_expression (Atom l) = ExpressionReading (atom_term l) Nothing Nothing |
+  read_expression (Compound o es) = compound_reading o es (List.map read_expression es)
+
+/// The term that an s-expression writes.
+def read_term : sexpr → maybe term where
+  read_term e = as_term (read_expression e)
+
+/// Commands and scripts.
+section Commands
+
+/// The names of the commands passed over, which have no bearing on whether
+/// the assertions of a script are satisfiable.
+def inert_commands : list string where
+  inert_commands =
+    ["echo"; "exit"; "get-assertions"; "get-assignment"; "get-info"; "get-model"; "get-option"; "get-proof";
+     "get-unsat-assumptions"; "get-unsat-core"; "get-value"; "set-info"; "set-option"]
+
+/// The sorted parameter `(x S)` of a definition that an s-expression writes.
+fun read_parameter : sexpr → maybe (string × sort_expression) where
+  read_parameter (Compound _ [v; s]) = Maybe.bind (symbol v) (λx. Maybe.map (λt. (x, t)) (read_sort s)) |
+  read_parameter e = Nothing
+
+/// The commands of the syntax that an s-expression writes: one command, or
+/// none for a command passed over; nothing for any other s-expression.
+fun read_command : sexpr → maybe (list command) where
+  read_command (Compound _ (f # arguments)) =
+    (case simple_symbol f of
+       Nothing ⇒ Nothing
+     | Just name ⇒
+         if contains name inert_commands then Just []
+         else
+           (case arguments of
+              [l] when name == "set-logic" ⇒ Maybe.map (λx. [SetLogic x]) (symbol l)
+            | [g; n] when name == "declare-sort" ⇒
+                Maybe.bind (symbol g) (λx. Maybe.map (λk. [DeclareSort x k]) (numeral n))
+            | [g; Compound _ ss; r] when name == "declare-fun" ⇒
+                Maybe.bind (symbol g)
+                  (λx.
+                     Maybe.bind (traverse read_sort ss)
+                       (λds. Maybe.map (λd. [DeclareFunction x ds d]) (read_sort r)))
+            | [g; r] when name == "declare-const" ⇒
+                Maybe.bind (symbol g) (λx. Maybe.map (λd. [DeclareFunction x [] d]) (read_sort r))
+            | [g; Compound _ ps; r; t] when name == "define-fun" ⇒
+                Maybe.bind (symbol g)
+                  (λx.
+                     Maybe.bind (traverse read_parameter ps)
+                       (λqs.
+                          Maybe.bind (read_sort r)
+                            (λd. Maybe.map (λu. [DefineFunction x qs d u]) (read_term t))))
+            | [t] when name == "assert" ⇒ Maybe.map (λu. [Assert u]) (read_term t)
+            | [] when name == "check-sat" ⇒ Just [CheckSat]
+            | _ ⇒ Nothing)) |
+  read_command e = Nothing
+
+/// Why the bytes of a script are not read as a script of the syntax.
+data reading_error
+  /// The bytes are not a sequence of s-expressions.
+  = Unparsed syntax_error
+  /// The s-expression at the offset is not a command that the syntax reads.
+  | Unread ℕ
+  /// The script asks `check-sat` the given number of times, not once.
+  | CheckSatCount ℕ
+
+/// The commands that a sequence of s-expressions writes, in order.
+fun read_commands : list sexpr → reading_error + script where
+  read_commands [] = Inr [] |
+  read_commands (e # es) =
+    (case read_command e of
+       Nothing ⇒ Inl (Unread (start_of e))
+     | Just cs ⇒ Sum.map identity (cs ++ ·) (read_commands es))
+
+/// The number of `check-sat` commands of a script.
+fun check_sat_count : script → ℕ where
+  check_sat_count [] = 0 |
+  check_sat_count (CheckSat # cs) = Suc (check_sat_count cs) |
+  check_sat_count (_ # cs) = check_sat_count cs
+
+/// The script that the bytes of an SMT-LIB script write, which asks
+/// `check-sat` exactly once.
+def read : Bytes.bytes → reading_error + script where
+  read b =
+    (case read_script b of
+       Inl e ⇒ Inl (Unparsed e)
+     | Inr es ⇒
+         Sum.bind (read_commands es)
+           (λs. let n = check_sat_count s in if n == 1 then Inr s else Inl (CheckSatCount n)))

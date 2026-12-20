@@ -1,0 +1,545 @@
+/// Reverse unit propagation and its soundness.
+///
+/// A clause $c$ has the reverse unit propagation property with respect to a
+/// set of clauses when assuming every literal of $c$ false and propagating
+/// units reaches a conflict. Every valuation satisfying the clauses then
+/// satisfies $c$, so $c$ may be added without losing models. This is the
+/// inference rule of the RUP and LRAT proof formats, which solvers emit for
+/// the clauses they learn. Here propagation is guided by hints
+/// ([`propagate`]), so checking ([`rup`]) involves no search. The check
+/// takes an open assignment array and leaves it open again
+/// ([`rup_unassigned`]), touching only the variables it assigns, so a checker
+/// allocates one array and threads it through every check.
+/// A check that succeeds succeeds along renamed hints in a store that
+/// holds the hinted clauses under the new names ([`rup_rename`]).
+///
+/// Soundness ([`rup_sound`]) holds at grade $I$: satisfaction of a clause is
+/// decided by evaluation, so the argument by contradiction needs no excluded
+/// middle.
+theory Logic.Propositional.CNF.Proof.RUP where
+
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Map as Map
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.Propagation
+open import Logic.Propositional.CNF.Semantics
+open import Order.Linear
+
+/// Assign the complement of every literal of a clause, so that the clause is
+/// falsified wherever its variables lie in the array.
+fun falsify : assignment_array → clause ℕ → assignment_array where
+  falsify assignment [] = assignment |
+  falsify assignment (l # literals) = falsify (set_literal assignment (negate_literal l)) literals
+
+/// Check reverse unit propagation of a clause from a clause store, given an
+/// open assignment array: falsify the clause, propagate the hints to a
+/// conflict, and reopen every variable assigned on the way. The result is
+/// the verdict together with the array, open again for the next check.
+def rup : clause_store → assignment_array → clause ℕ → list ℕ → bool × assignment_array where
+  rup store assignment c hints =
+    case propagate store (falsify assignment c) c hints of
+      (conflict, reached, assigned) ⇒ (conflict, unassign reached assigned)
+
+/// Falsifying a clause assigns only the variables of the clause.
+lemma falsify_value:
+  fixes c : clause ℕ
+    and x : ℕ
+  shows value (falsify assignment c) x = value assignment x ∨ ∃l ← c. literal_index l = x
+proof (induct c arbitrary: assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l literals current)
+  show ?case
+    using Cons.IH[of (set_literal current (negate_literal l))]
+      value_set_literal[of current (negate_literal l) x]
+    by auto
+qed
+
+/// Clause falsification preserves agreement with a reference partial
+/// valuation that already falsifies that clause. No total model or variable
+/// bound is required: out-of-range writes preserve the same refinement.
+lemma refines_falsify:
+    fixes reference : partial_assignment ℕ
+      and assignment : assignment_array
+      and c : clause ℕ
+  assumes refined: value assignment ⊆ₘ reference
+      and false_clause: status reference c = Falsified
+    shows value (falsify assignment c) ⊆ₘ reference
+using refined false_clause
+proof (induct c arbitrary: assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest current)
+  have lower_refined: value current ⊆ₘ reference
+      and false_head: literal_value reference l = Just False
+      and false_rest: status reference rest = Falsified
+    using Cons.prems
+    by (auto simp: status_falsified_iff)
+  have true_complement: literal_value reference (negate_literal l) = Just True
+    using false_head
+    by simp
+  have assigned: value (set_literal current (negate_literal l)) ⊆ₘ reference
+    using lower_refined true_complement
+    by (rule refines_set_literal)
+  have value (falsify (set_literal current (negate_literal l)) rest) ⊆ₘ
+      reference
+    using assigned false_rest
+    by (rule Cons.IH)
+  then show ?case
+    by simp
+qed
+
+/// Falsification keeps the assignment-array allocation size unchanged.
+lemma falsify_length [simp]:
+  shows Array.length (falsify assignment c) = Array.length assignment
+by (induct c arbitrary: assignment) auto
+
+/// Falsifying further literals never reopens a variable already assigned.
+lemma falsify_preserves_defined:
+    fixes assignment : assignment_array
+      and c : clause ℕ
+      and x : ℕ
+  assumes value assignment x ≠ Nothing
+    shows value (falsify assignment c) x ≠ Nothing
+using assms
+proof (induct c arbitrary: assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest current)
+  have value (set_literal current (negate_literal l)) x ≠ Nothing
+    using Cons.prems
+    by (rule set_literal_preserves_defined)
+  then have value (falsify (set_literal current (negate_literal l)) rest) x ≠ Nothing
+    by (rule Cons.IH)
+  then show ?case
+    by simp
+qed
+
+/// Every in-range variable occurring in the falsified clause becomes
+/// assigned, independently of repeated or conflicting literal occurrences.
+lemma falsify_index_assigned:
+    fixes assignment : assignment_array
+      and c : clause ℕ
+      and x : ℕ
+  assumes bound: x < Array.length assignment
+      and member: x ∈ [literal_index l | l ← c]
+    shows value (falsify assignment c) x ≠ Nothing
+using bound member
+proof (induct c arbitrary: assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest current)
+  have current_bound: x < Array.length current
+      and current_member: x ∈ [literal_index k | k ← l # rest]
+    using Cons.prems
+    by auto
+  let ?updated = set_literal current (negate_literal l)
+  show ?case
+  proof (cases (literal_index l == x))
+    case True
+    have same: literal_index l = x
+      using True
+      by simp
+    have literal_bound: literal_index (negate_literal l) < Array.length current
+      using same current_bound
+      by simp
+    have true_complement: literal_value (value ?updated) (negate_literal l) = Just True
+      using literal_bound
+      by (rule literal_value_set_self)
+    have written: value ?updated x ≠ Nothing
+      using true_complement same
+      by (cases (value ?updated x); cases l) auto
+    have value (falsify ?updated rest) x ≠ Nothing
+      using written
+      by (rule falsify_preserves_defined)
+    then show ?thesis
+      by simp
+  next
+    case False
+    have rest_member: x ∈ [literal_index k | k ← rest]
+      using current_member False
+      by auto
+    have updated_bound: x < Array.length ?updated
+      using current_bound
+      by simp
+    have value (falsify ?updated rest) x ≠ Nothing
+      using updated_bound rest_member
+      by (rule Cons.IH)
+    then show ?thesis
+      by simp
+  qed
+qed
+
+/// Falsifying a bounded clause really makes every one of its literals
+/// false when a compatible reference partial valuation already falsifies it.
+lemma falsify_falsified:
+    fixes reference : partial_assignment ℕ
+      and assignment : assignment_array
+      and c : clause ℕ
+  assumes refined: value assignment ⊆ₘ reference
+      and false_reference: status reference c = Falsified
+      and bounded: ∀l. l ∈ c ⇒ literal_index l < Array.length assignment
+    shows status (value (falsify assignment c)) c = Falsified
+proof -
+  have agreement: value (falsify assignment c) ⊆ₘ reference
+    using refined false_reference
+    by (rule refines_falsify)
+  have false_literal: literal_value (value (falsify assignment c)) l = Just False
+      if member: l ∈ c for l
+  proof -
+    have bound: literal_index l < Array.length assignment
+      using bounded member
+      by auto
+    have variable_member: literal_index l ∈ [literal_index k | k ← c]
+      using member
+      by auto
+    have assigned: value (falsify assignment c) (literal_index l) ≠ Nothing
+      using bound variable_member
+      by (rule falsify_index_assigned)
+    have known: literal_value (value (falsify assignment c)) l ≠ Nothing
+      using assigned
+      by simp
+    obtain b where actual: literal_value (value (falsify assignment c)) l = Just b
+      using known
+      by (cases (literal_value (value (falsify assignment c)) l)) auto
+    have reference: literal_value reference l = Just b
+      using agreement actual
+      by (rule refines_literal_value)
+    have literal_value reference l = Just False
+      using false_reference member
+      by (auto simp: status_falsified_iff)
+    then show ?thesis
+      using reference actual
+      by simp
+  qed
+  show ?thesis
+    using false_literal
+    by (simp add: status_falsified_iff)
+qed
+
+/// **Falsifying a clause without complementary literals makes each of its
+/// literals false**, from an array that covers their variables and in
+/// which none of them is true: a literal of the clause is reassigned later
+/// only by itself.
+lemma falsify_consistent:
+    fixes assignment : assignment_array
+      and c : clause ℕ
+  assumes consistent: ∀l. l ∈ c ⇒ negate_literal l ∉ c
+      and bounded: ∀l. l ∈ c ⇒ literal_index l < Array.length assignment
+      and unsatisfied: ∀l. l ∈ c ⇒ literal_value (value assignment) l ≠ Just True
+    shows status (value (falsify assignment c)) c = Falsified
+using consistent bounded unsatisfied
+proof (induct c arbitrary: assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons x rest start)
+  let ?b = set_literal start (negate_literal x)
+  have bound_x: literal_index x < Array.length start
+    using Cons.prems(2)
+    by simp
+  have true_negated: literal_value (value ?b) (negate_literal x) = Just True
+    using literal_value_set_self[of (negate_literal x) start] bound_x
+    by simp
+  have false_x: literal_value (value ?b) x = Just False
+    using true_negated
+    by (cases x) auto
+  have apart: negate_literal x ∉ rest
+    using Cons.prems(1)
+    by auto
+  have consistent_rest: ∀l. l ∈ rest ⇒ negate_literal l ∉ rest
+    using Cons.prems(1)
+    by auto
+  have bounded_rest: ∀l. l ∈ rest ⇒ literal_index l < Array.length ?b
+    using Cons.prems(2)
+    by auto
+  have each_open: literal_value (value ?b) k ≠ Just True
+      if member: k ∈ rest for k
+  proof (cases (literal_index k = literal_index x))
+    case True
+    have k = x
+      using literal_index_same[OF True] apart member
+      by auto
+    then show ?thesis
+      using false_x
+      by simp
+  next
+    case False
+    have different: literal_index (negate_literal x) ≠ literal_index k
+      using False
+      by auto
+    have literal_value (value ?b) k = literal_value (value start) k
+      using literal_value_set_other[OF different]
+      by simp
+    then show ?thesis
+      using Cons.prems(3) member
+      by auto
+  qed
+  have open_rest: ∀l. l ∈ rest ⇒ literal_value (value ?b) l ≠ Just True
+    using each_open
+    by blast
+  have rest_false: status (value (falsify ?b rest)) rest = Falsified
+    using Cons.IH consistent_rest bounded_rest open_rest
+    by blast
+  have later: ∀l. l ∈ rest ⇒ literal_value (value (falsify ?b rest)) l = Just False
+    using rest_false
+    by (simp add: status_falsified_iff)
+  have same_variable: k = x
+      if member: k ∈ rest
+     and same: literal_index k = literal_index x for k
+    using literal_index_same[OF same] member apart
+    by auto
+  have unmoved: literal_value (value (falsify ?b rest)) x = literal_value (value ?b) x
+      if kept: value (falsify ?b rest) (literal_index x) = value ?b (literal_index x)
+    using kept
+    by (cases x) auto
+  have repeated: x ∈ rest
+      if found: ∃l ← rest. literal_index l = literal_index x
+  proof -
+    obtain k where member: k ∈ rest
+               and same: literal_index k = literal_index x
+      using found
+      by (auto simp: any_member)
+    show ?thesis
+      using same_variable[OF member same] member
+      by simp
+  qed
+  have head: literal_value (value (falsify ?b rest)) x = Just False
+    using falsify_value[of rest (literal_index x) ?b] unmoved false_x repeated later
+    by auto
+  show ?case
+    using later head
+    by (simp add: status_falsified_iff)
+qed
+
+/// From the canonical open array, a clause already false in the reference
+/// array is fully falsified and the resulting partial valuation agrees with
+/// that reference. Its own false values establish all required index bounds.
+lemma canonical_falsification:
+    fixes original : assignment_array
+      and c : clause ℕ
+  assumes false_reference: status (value original) c = Falsified
+    shows value (falsify (Array.make (Array.length original) Nothing) c) ⊆ₘ
+      value original
+      ∧ status (value (falsify (Array.make (Array.length original) Nothing) c)) c = Falsified
+proof -
+  let ?initial = (Array.make (Array.length original) Nothing : assignment_array)
+  have initial_agreement: value ?initial ⊆ₘ value original
+    by simp
+  have bounds: ∀l. l ∈ c ⇒ literal_index l < Array.length ?initial
+  proof -
+    have literal_index l < Array.length ?initial if member: l ∈ c for l
+    proof -
+      have false_literal: literal_value (value original) l = Just False
+        using false_reference member
+        by (simp add: status_falsified_iff)
+      have literal_index l < Array.length original
+        using false_literal
+        by (rule literal_value_bound)
+      then show ?thesis
+        by simp
+    qed
+    then show ?thesis
+      by auto
+  qed
+  have compatible: value (falsify ?initial c) ⊆ₘ value original
+    using initial_agreement false_reference
+    by (rule refines_falsify)
+  have falsified: status (value (falsify ?initial c)) c = Falsified
+    using initial_agreement false_reference bounds
+    by (rule falsify_falsified)
+  show value (falsify (Array.make (Array.length original) Nothing) c) ⊆ₘ
+      value original
+      ∧ status (value (falsify (Array.make (Array.length original) Nothing) c)) c = Falsified
+    using compatible falsified
+    by auto
+qed
+
+/// The actual RUP initialiser leaves every variable outside its clause
+/// open, including variables beyond the array's allocated range.
+lemma canonical_falsify_open_outside:
+    fixes assignment : assignment_array
+      and c : clause ℕ
+      and l : literal ℕ
+  assumes literal_index l ∉ [literal_index k | k ← c]
+    shows literal_value
+      (value (falsify
+        (Array.make (Array.length assignment) Nothing) c)) l = Nothing
+proof -
+  let ?initial = (Array.make (Array.length assignment) Nothing : assignment_array)
+  have choices: value (falsify ?initial c) (literal_index l) =
+      value ?initial (literal_index l) ∨ (∃k ← c. literal_index k = literal_index l)
+    by (rule falsify_value)
+  have absent: ¬(∃k ← c. literal_index k = literal_index l)
+    using assms
+    by (auto simp: any_member true_iff)
+  have open_variable: value (falsify ?initial c) (literal_index l) = Nothing
+    using choices absent
+    by (simp add: Map.empty.def)
+  show ?thesis
+    using open_variable
+    by simp
+qed
+
+/// From an open array, the falsified clause covers every variable assigned.
+lemma covers_falsify:
+  assumes value assignment = ∅
+    shows covers c (falsify assignment c)
+proof -
+  have value (falsify assignment c) x = Nothing ∨ (∃l ← c. literal_index l = x) for x
+    using falsify_value[of c x assignment] assms
+    by (auto simp: Map.empty.def)
+  then show ?thesis
+    by (simp add: covers.def)
+qed
+
+/// A valuation falsifying a clause extends the assignment that falsifies it,
+/// given that it extends the starting assignment.
+lemma extends_falsify:
+    fixes v : ℕ → bool
+      and c : clause ℕ
+  assumes extends v (value assignment)
+      and ¬v ⊨ c
+    shows extends v (value (falsify assignment c))
+using assms
+proof (induct c arbitrary: assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l literals current)
+  have evaluate_literal v (negate_literal l) = True
+    using Cons.prems(2)
+    by (cases (evaluate_literal v l)) auto
+  then have extends v (value (set_literal current (negate_literal l)))
+    using Cons.prems(1)
+    by (auto intro: extends_set_literal)
+  then show ?case
+    using Cons.prems(2) Cons.IH
+    by auto
+qed
+
+/// Checking reverse unit propagation leaves the array open again.
+lemma rup_unassigned:
+  assumes open_array: value assignment = ∅
+      and checked: rup store assignment c hints = (verdict, reopened)
+    shows value reopened = ∅
+proof -
+  obtain conflict reached assigned
+      where outcome: propagate store (falsify assignment c) c hints = (conflict, reached, assigned)
+    by (cases (propagate store (falsify assignment c) c hints)) auto
+  have covers assigned reached
+    using outcome covers_falsify[OF open_array]
+    by (rule propagate_covers)
+  moreover have reopened = unassign reached assigned
+    using checked outcome
+    by (simp add: rup.def)
+  ultimately show ?thesis
+    by (simp add: unassign_covers)
+qed
+
+/// **Reverse unit propagation survives adding a clause to the store**: the
+/// hints that refute the negation of a clause name stored clauses, which
+/// adding a clause keeps.
+lemma rup_push:
+  assumes checked: rup store assignment c hints = (True, result)
+    shows rup (Array.push store (Just d)) assignment c hints = (True, result)
+proof -
+  obtain reached assigned where
+      propagated: propagate store (falsify assignment c) c hints = (True, reached, assigned)
+                            and named: result = unassign reached assigned
+    using checked
+    by (cases (propagate store (falsify assignment c) c hints); auto simp: rup.def)
+  show ?thesis
+    using propagate_push_conflict[OF propagated, of d] named
+    by (simp add: rup.def)
+qed
+
+/// RUP depends on each stored clause's literal occurrences, not their order.
+lemma rup_permuted_store:
+    fixes first second : clause_store
+      and assignment : assignment_array
+      and c : clause ℕ
+      and identifiers : list ℕ
+  assumes related: permuted_store first second
+    shows rup first assignment c identifiers = rup second assignment c identifiers
+using propagate_permuted_store[OF related, of (falsify assignment c) c identifiers]
+by (simp add: Logic.Propositional.CNF.Proof.RUP.rup.def)
+
+/// **Reverse unit propagation succeeds along renamed hints**, with the same
+/// reopened array, in a store that holds, under the renamed identifier of
+/// each hint, every clause the first store holds under it
+/// ([`propagate_rename`][`Logic.Propositional.CNF.Proof.Propagation.propagate_rename`]).
+lemma rup_rename:
+  assumes renamed: ∀h d. h ∈ hints ⇒ lookup_clause second h = Just d ⇒
+        lookup_clause first (relabel h) = Just d
+      and justified: rup second assignment c hints = (True, reopened)
+    shows rup first assignment c [relabel h | h ← hints] = (True, reopened)
+proof -
+  obtain conflict reached assigned
+      where outcome: propagate second (falsify assignment c) c hints = (conflict, reached, assigned)
+    by (cases (propagate second (falsify assignment c) c hints)) auto
+  have found: conflict = True
+   and reset: reopened = unassign reached assigned
+    using justified outcome
+    by (auto simp: rup.def)
+  have propagate second (falsify assignment c) c hints = (True, reached, assigned)
+    using outcome found
+    by simp
+  then have propagate first (falsify assignment c) c [relabel h | h ← hints] = (True, reached, assigned)
+    by (rule propagate_rename[OF renamed])
+  then show ?thesis
+    using reset
+    by (simp add: rup.def)
+qed
+
+/// Reverse unit propagation is sound: from an open array, every valuation
+/// satisfying the stored clauses satisfies a clause that passes the check.
+proposition rup_sound:
+    fixes v : ℕ → bool
+  assumes open_array: value assignment = ∅
+      and checked: rup store assignment c hints = (True, reopened)
+      and model: v ⊨ store
+    shows v ⊨ c
+proof (cases (evaluate_clause v c))
+  case True
+  then show ?thesis
+    by (simp add: satisfies_clause.def)
+next
+  case False
+  then have ¬v ⊨ c
+    by (simp add: satisfies_clause.def)
+  then have extended: extends v (value (falsify assignment c))
+    using open_array
+    by (auto intro: extends_falsify)
+  obtain conflict reached assigned
+      where outcome: propagate store (falsify assignment c) c hints = (conflict, reached, assigned)
+    by (cases (propagate store (falsify assignment c) c hints)) auto
+  have conflict = True
+    using checked outcome
+    by (simp add: rup.def)
+  then have propagate store (falsify assignment c) c hints = (True, reached, assigned)
+    using outcome
+    by simp
+  then show ?thesis
+    using extended model
+    by (auto dest: propagate_sound)
+qed

@@ -1,0 +1,768 @@
+/// Bounding the work of the proof-chain walk.
+///
+/// The walk reads a reason clause at most once. Charge its literal slots
+/// and one word of its header for returning to the suspended clause.
+/// The other header words need no charge. Pending frames account for the
+/// parts of clauses that the walk has already entered but not finished.
+theory Logic.Propositional.SAT.CDCL.Proof.Walk where
+
+open import Algebra.BigOperators.List
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Asserting
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Budget
+import Logic.Propositional.SAT.CDCL.Analyse.Chain as Chain
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Marks
+open import Logic.Propositional.SAT.CDCL.Analyse.Minimise
+open import Logic.Propositional.SAT.CDCL.Analyse.Reachability as Reach
+open import Logic.Propositional.SAT.CDCL.Analyse.Reduction
+open import Logic.Propositional.SAT.CDCL.Analyse.Shrink
+import Logic.Propositional.SAT.CDCL.Analyse.Touched as Touched
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Proof.Hints
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+section The cost of the remaining walk
+
+/// Each frame needs one step per unread literal and one to return.
+def frame_cost : Arena.arena → list (ℕ × ℕ) → ℕ where
+  frame_cost a fs = Σp ← fs. Suc (Arena.size a (fst p) - snd p)
+
+/// A frame contributes its own cost in addition to the suspended ones.
+lemma frame_cost_cons [simp]:
+  shows frame_cost a ((r, k) # fs) = Suc (Arena.size a r - k) + frame_cost a fs
+by (simp add: frame_cost.def)
+
+/// The reserve contains the reason of every as yet unvisited variable
+/// on the trail which has a clause reason.
+def reserved : solver τ γ → Array.array ℕ → list ℕ → prop where
+  reserved s ms rs =
+    ∀i < assigned s.
+      let v = variable (trail_at s i) in
+      has (mark_of ms v) visited = False ⇒ 2 ≤ reason_of s v ⇒ reason_of s v ∈ rs
+
+/// The budget covers the clauses already entered and all possible
+/// later calls to the reasons of unvisited variables.
+def walk_budget : solver τ γ → Array.array ℕ → list (ℕ × ℕ) → ℕ → prop where
+  walk_budget s ms fs fuel =
+    ∃rs. reserved s ms rs ∧
+      frame_cost (arena s) fs + (Σr ← rs. Suc (Arena.size (arena s) r)) ≤ fuel
+
+/// The conflicting clause is the first open frame. It cannot also
+/// be a reason, so the remaining arena covers the reserve.
+lemma initial_walk_budget:
+  assumes valid: trail_invariant s
+      and formed: Layout.well_formed (arena s)
+      and conflict: conflicting (values s) (arena s) c
+    shows walk_budget s ms [(c, 0)] (Arena.limit (arena s) + assigned s + 2)
+proof -
+  let ?a = arena s
+  let ?rs = Layout.references ?a
+  let ?cost = λr. Suc (Arena.size ?a r)
+  have fits: ?cost r ≤ Arena.header_words + Arena.size ?a r for r
+    by (simp add: Arena.header_words.def; omega)
+  have charged: ∀r. ?cost r ≤ Arena.header_words + Arena.size ?a r
+    using fits
+    by blast
+  have tiles: Layout.tiles ?a Arena.first ?rs (Arena.limit ?a)
+    using formed
+    by (simp add: Layout.well_formed.def)
+  have listed: c ∈ ?rs
+    using conflict
+    by (simp add: conflicting.def)
+  obtain rest where bound: ?cost c + (Σr ← rest. ?cost r) ≤ (Σr ← ?rs. ?cost r)
+                and others: ∀r. r ∈ ?rs ⇒ r ≠ c ⇒ r ∈ rest
+    by (rule spend_clause[OF listed, where cost = ?cost])
+  have enough: frame_cost ?a [(c, 0)] + (Σr ← rest. ?cost r) ≤ Arena.limit ?a + assigned s + 2
+    using bound tiled_cost[OF tiles charged]
+    by (simp add: frame_cost.def; omega)
+  have available: reason_of s (variable (trail_at s p)) ∈ rest
+      if position: p < assigned s
+     and clause: 2 ≤ reason_of s (variable (trail_at s p)) for p
+  proof -
+    let ?r = reason_of s (variable (trail_at s p))
+    have named: reason_of s (variable (trail_at s p)) = ?r
+      by simp
+    show ?thesis
+      using reason_not_conflict[OF valid conflict position named clause] others
+      by auto
+  qed
+  have reserve: reserved s ms rest
+    using available
+    by (auto simp: reserved.def let_in.def)
+  show ?thesis
+    using enough reserve
+    by (simp only: walk_budget.def; witness rest; simp)
+qed
+
+/// Reading a literal or returning to a suspended clause pays for one
+/// step whenever no new reason has to be entered.
+lemma walk_budget_step:
+  assumes before: walk_budget s ms fs (Suc fuel)
+      and smaller: Suc (frame_cost (arena s) gs) ≤ frame_cost (arena s) fs
+      and retained: ∀v. has (mark_of ns v) visited = False ⇒ has (mark_of ms v) visited = False
+    shows walk_budget s ns gs fuel
+proof -
+  obtain rs where reserve: reserved s ms rs
+              and enough: frame_cost (arena s) fs + (Σr ← rs. Suc (Arena.size (arena s) r)) ≤ Suc fuel
+    using before
+    by (auto simp: walk_budget.def)
+  have reserve_after: reserved s ns rs
+    using reserve retained
+    by (auto simp: reserved.def let_in.def)
+  have bound: frame_cost (arena s) gs + (Σr ← rs. Suc (Arena.size (arena s) r)) ≤ fuel
+    using enough smaller
+    by omega
+  show ?thesis
+    using reserve_after bound
+    by (simp only: walk_budget.def; witness rs; simp)
+qed
+
+/// Once the walk visits a variable, it need not reserve any more
+/// space for that variable's reason.
+lemma walk_budget_reason:
+  assumes valid: trail_invariant s
+      and before: walk_budget s ms fs (Suc fuel)
+      and smaller: Suc (frame_cost (arena s) gs) ≤ frame_cost (arena s) fs
+      and inside: i < assigned s
+      and fresh: has (mark_of ms (variable (trail_at s i))) visited = False
+      and named: reason_of s (variable (trail_at s i)) = r
+      and clause: 2 ≤ r
+      and marked: has (mark_of ns (variable (trail_at s i))) visited = True
+      and retained: ∀v. has (mark_of ns v) visited = False ⇒ has (mark_of ms v) visited = False
+    shows walk_budget s ns ((r, 0) # gs) fuel
+proof -
+  let ?a = arena s
+  let ?cost = λq. Suc (Arena.size ?a q)
+  obtain rs where reserve: reserved s ms rs
+              and enough: frame_cost ?a fs + (Σq ← rs. ?cost q) ≤ Suc fuel
+    using before
+    by (auto simp: walk_budget.def)
+  have listed: r ∈ rs
+    using reserve inside fresh named clause
+    by (auto simp: reserved.def let_in.def)
+  obtain rest where bound: ?cost r + (Σq ← rest. ?cost q) ≤ (Σq ← rs. ?cost q)
+                and others: ∀q. q ∈ rs ⇒ q ≠ r ⇒ q ∈ rest
+    by (rule spend_clause[OF listed, where cost = ?cost])
+  have cost: frame_cost ?a ((r, 0) # gs) + (Σq ← rest. ?cost q) ≤ fuel
+    using enough smaller bound
+    by (simp; omega)
+  have available: reason_of s (variable (trail_at s p)) ∈ rest
+      if position: p < assigned s
+     and pending: has (mark_of ns (variable (trail_at s p))) visited = False
+     and reason: 2 ≤ reason_of s (variable (trail_at s p)) for p
+  proof -
+    have different: i ≠ p
+      using pending marked
+      by auto
+    have prior: has (mark_of ms (variable (trail_at s p))) visited = False
+      using retained pending
+      by simp
+    have present: reason_of s (variable (trail_at s p)) ∈ rs
+      using reserve position prior reason
+      by (simp add: reserved.def let_in.def)
+    show ?thesis
+      using reasons_different[OF valid inside position different named clause] present others
+      by simp
+  qed
+  have reserve_after: reserved s ns rest
+    using available
+    by (simp add: reserved.def let_in.def)
+  show ?thesis
+    using reserve_after cost
+    by (simp only: walk_budget.def; witness rest; simp)
+qed
+
+section Reachable clauses
+
+/// All the variables in this clause are assigned. Each can be derived
+/// from the root assignments and the learned clause.
+def reachable_clause : solver τ γ → list ℕ → ℕ → prop where
+  reachable_clause s ls r =
+    ∀x. x ∈ Arena.literals (arena s) r ⇒ value s x ≠ Unassigned ∧ Reach.reachable s ls (variable x)
+
+/// A conflict cut off by the learned clause starts the walk.
+lemma reachable_start:
+  assumes cut: cuts_conflict s c ls
+      and conflict: conflicting (values s) (arena s) c
+    shows reachable_clause s ls c
+using cut conflict
+by (auto simp: reachable_clause.def conflicting.def value.def truth_at.def
+  Reach.reachable.def cuts_conflict.def)
+
+/// A variable in a reachable clause has an assigned trail position.
+lemma reachable_position:
+  assumes valid: trail_invariant s
+      and reached: reachable_clause s ls r
+      and inside: k < Arena.size (arena s) r
+      and named: variable (Arena.literal (arena s) r k) = v
+  obtains i where i < assigned s
+      and variable (trail_at s i) = v
+      and v < variables s
+      and Reach.reachable s ls v
+proof -
+  let ?x = Arena.literal (arena s) r k
+  have member: ?x ∈ Arena.literals (arena s) r
+    using inside
+    by (auto simp: member_literals)
+  have set: value s ?x ≠ Unassigned
+      and available: Reach.reachable s ls v
+    using member reached named
+    by (auto simp: reachable_clause.def)
+  have consistent: trail_consistent s
+    using valid
+    by (simp add: trail_invariant.def)
+  obtain i where position: i < assigned s
+             and same: variable (trail_at s i) = v
+    using assigned_on_trail[OF consistent set] named
+    by auto
+  have bounded: v < variables s
+    using trail_at_holds[OF consistent position] same
+    by (simp add: code_below_iff)
+  show thesis
+    by (rule that[OF position same bounded available])
+qed
+
+/// The reason for a reachable variable is itself a reachable clause
+/// whenever the walk has to descend into it.
+lemma reachable_descent:
+  assumes valid: trail_invariant s
+      and given: Reach.reachable s ls v
+      and position: i < assigned s
+      and same: variable (trail_at s i) = v
+      and above: level_of s v ≠ 0
+      and outside: ∀l. l ∈ ls ⇒ variable l ≠ v
+    shows 2 ≤ reason_of s v ∧ reachable_clause s ls (reason_of s v)
+proof -
+  let ?r = reason_of s v
+  have clause: 2 ≤ ?r
+    by (rule reachable_reason[OF given above outside])
+  have named: reason_of s (variable (trail_at s i)) = ?r
+    using same
+    by simp
+  have explained: reason_propagates s ?r (trail_at s i)
+    by (rule trail_reason[OF valid position named clause])
+  have consistent: trail_consistent s
+    using valid
+    by (simp add: trail_invariant.def)
+  have available: value s m ≠ Unassigned ∧ Reach.reachable s ls (variable m)
+      if member: m ∈ Arena.literals (arena s) ?r for m
+  proof -
+    have assigned_m: value s m ≠ Unassigned
+      using explained member trail_at_holds[OF consistent position]
+      by (cases (m = trail_at s i)) (auto simp: reason_propagates.def)
+    show ?thesis
+      using assigned_m reachable_dependency[OF given above outside member]
+      by simp
+  qed
+  show ?thesis
+    using clause available
+    by (simp add: reachable_clause.def)
+qed
+
+/// The walk stops at learned literals. Elsewhere it may have to read
+/// a unit identifier or descend to a reason.
+def stops_at : list ℕ → Array.array ℕ → prop where
+  stops_at ls ms = ∀l. l ∈ ls ⇒ has (mark_of ms (variable l)) kept = True
+
+/// Every clause still on the stack is reachable, the marks still
+/// cover the learned literals and the remaining work fits the budget.
+def walk_ready : solver τ γ → list ℕ → Array.array ℕ → list (ℕ × ℕ) → ℕ → prop where
+  walk_ready s ls ms fs fuel =
+    walk_budget s ms fs fuel ∧ variables s ≤ Array.length ms ∧ stops_at ls ms ∧
+    ∀p. p ∈ fs ⇒ reachable_clause s ls (fst p)
+
+/// A state with a clause to read has fuel for at least one more step.
+lemma walk_positive:
+  assumes ready: walk_ready s ls ms ((r, k) # fs) fuel
+    shows 0 < fuel
+proof -
+  obtain rs where enough: frame_cost (arena s) ((r, k) # fs) +
+      (Σq ← rs. Suc (Arena.size (arena s) q)) ≤ fuel
+    using ready
+    by (auto simp: walk_ready.def walk_budget.def)
+  show ?thesis
+    using enough
+    by (simp; omega)
+qed
+
+/// A step that changes no marks or clauses only needs to reduce the
+/// remaining work.
+lemma walk_shorter:
+  assumes ready: walk_ready s ls ms fs (Suc fuel)
+      and smaller: Suc (frame_cost (arena s) gs) ≤ frame_cost (arena s) fs
+      and remaining: ∀p. p ∈ gs ⇒ reachable_clause s ls (fst p)
+    shows walk_ready s ls ms gs fuel
+proof -
+  have prior: walk_budget s ms fs (Suc fuel)
+    using ready
+    by (simp add: walk_ready.def)
+  have fits: walk_budget s ms gs fuel
+    by (rule walk_budget_step[OF prior smaller]) simp
+  show ?thesis
+    using fits ready remaining
+    by (simp add: walk_ready.def)
+qed
+
+/// Visiting a variable preserves the marks on learned literals and
+/// makes that variable unavailable for a second descent.
+lemma visited_marks:
+  assumes stops: stops_at ls ms
+      and room: v < Array.length ms
+      and fresh: has (mark_of ms v) visited = False
+      and named: ns = Array.set ms v (mark_of ms v + visited)
+    shows stops_at ls ns ∧ Array.length ns = Array.length ms ∧
+      has (mark_of ns v) visited = True ∧
+      ∀u. has (mark_of ns u) visited = False ⇒ has (mark_of ms u) visited = False
+proof -
+  have same: has (mark_of ns u) kept = has (mark_of ms u) kept for u
+    using mark_of_visit[OF room, of u] has_add_visited[of (mark_of ms v)] named
+    by (cases (u = v)) simp
+  have updated: has (mark_of ns u) visited = True ⇔ u = v ∨ has (mark_of ms u) visited = True for u
+    using mark_of_visit[OF room, of u] has_add_visited_self[OF fresh] named
+    by (cases (u = v)) simp
+  have retained: has (mark_of ms u) visited = False
+      if absent: has (mark_of ns u) visited = False for u
+    using updated[of u] absent
+    by (cases (has (mark_of ms u) visited)) auto
+  show ?thesis
+    using stops same updated[of v] retained named
+    by (auto simp: stops_at.def)
+qed
+
+/// At an unvisited variable the walk either cites a root unit or
+/// enters the variable's reason. In both cases it still has enough
+/// fuel and the remaining clauses are reachable.
+lemma walk_fresh:
+  assumes valid: trail_invariant s
+      and units: ∀i < assigned s. level_of s (variable (trail_at s i)) = 0 ⇒
+        reason_of s (variable (trail_at s i)) = 0
+      and ready: walk_ready s ls ms ((r, k) # fs) (Suc fuel)
+      and inside: k < Arena.size (arena s) r
+      and named: variable (Arena.literal (arena s) r k) = v
+      and fresh: has (mark_of ms v) visited = False
+      and absent: has (mark_of ms v) kept = False
+      and updated: ns = Array.set ms v (mark_of ms v + visited)
+    shows level_of s v = 0 ∧ reason_of s v = 0 ∧ walk_ready s ls ns ((r, Suc k) # fs) fuel ∨
+      level_of s v ≠ 0 ∧ 2 ≤ reason_of s v ∧
+      walk_ready s ls ns ((reason_of s v, 0) # (r, Suc k) # fs) fuel
+proof -
+  let ?gs = (r, Suc k) # fs
+  have budget: walk_budget s ms ((r, k) # fs) (Suc fuel)
+      and room: variables s ≤ Array.length ms
+      and stops: stops_at ls ms
+      and reached: reachable_clause s ls r
+      and later: ∀p. p ∈ ?gs ⇒ reachable_clause s ls (fst p)
+    using ready
+    by (auto simp: walk_ready.def)
+  have smaller: Suc (frame_cost (arena s) ?gs) ≤ frame_cost (arena s) ((r, k) # fs)
+    using inside
+    by (simp; omega)
+  obtain i where position: i < assigned s
+             and same: variable (trail_at s i) = v
+             and bounded: v < variables s
+             and given: Reach.reachable s ls v
+    by (rule reachable_position[OF valid reached inside named])
+  have slot: v < Array.length ms
+    using bounded room
+    by omega
+  have kept_after: stops_at ls ns
+      and length: Array.length ns = Array.length ms
+      and marked: has (mark_of ns v) visited = True
+      and retained: ∀u. has (mark_of ns u) visited = False ⇒ has (mark_of ms u) visited = False
+    using visited_marks[OF stops slot fresh updated]
+    by auto
+  show ?thesis
+  proof (cases (level_of s v = 0))
+    case True
+    have root: level_of s (variable (trail_at s i)) = 0
+      using True same
+      by simp
+    have reason_of s (variable (trail_at s i)) = 0
+      using units position root
+      by simp
+    then have unit: reason_of s v = 0
+      using same
+      by simp
+    have enough: walk_budget s ns ?gs fuel
+      by (rule walk_budget_step[OF budget smaller retained])
+    show ?thesis
+      using True unit enough kept_after length room later
+      by (simp add: walk_ready.def)
+  next
+    case False
+    have outside: ∀l. l ∈ ls ⇒ variable l ≠ v
+      using stops absent
+      by (auto simp: stops_at.def)
+    let ?q = reason_of s v
+    have clause: 2 ≤ ?q
+        and reached_q: reachable_clause s ls ?q
+      using reachable_descent[OF valid given position same False outside]
+      by auto
+    have new: has (mark_of ms (variable (trail_at s i))) visited = False
+        and reason: reason_of s (variable (trail_at s i)) = ?q
+        and used: has (mark_of ns (variable (trail_at s i))) visited = True
+      using same fresh marked
+      by simp
+    have enough: walk_budget s ns ((?q, 0) # ?gs) fuel
+      by (rule walk_budget_reason[OF valid budget smaller position new reason clause used retained])
+    have continuing: walk_ready s ls ns ((?q, 0) # ?gs) fuel
+      using enough kept_after length room later reached_q
+      by (auto simp: walk_ready.def)
+    show ?thesis
+      using False clause continuing
+      by simp
+  qed
+qed
+
+/// Progress of the walk at an unread literal.
+lemma walk_read:
+  assumes valid: trail_invariant s
+      and units: ∀i < assigned s. level_of s (variable (trail_at s i)) = 0 ⇒
+        reason_of s (variable (trail_at s i)) = 0
+      and ready: walk_ready s ls ms ((r, k) # fs) (Suc fuel)
+      and inside: k < Arena.size (arena s) r
+      and later: ∀q j gs hs1 ms1 ts1. walk_ready s ls ms1 ((q, j) # gs) fuel ⇒
+        Chain.walk fuel (arena s) (levels s) (reasons s) (units s) q j gs hs1 ms1 ts1 =
+          (ms', ts', hs', found) ⇒ found = True
+      and walked: Chain.walk (Suc fuel) (arena s) (levels s) (reasons s) (units s)
+        r k fs hs ms ts = (ms', ts', hs', found)
+    shows found = True
+proof -
+  let ?a = arena s
+  let ?v = variable (Arena.literal ?a r k)
+  let ?m = mark_of ms ?v
+  let ?walk = Chain.walk fuel ?a (levels s) (reasons s) (units s)
+  let ?gs = (r, Suc k) # fs
+  have reading: (k <? Arena.size ?a r) = True
+    using inside
+    by simp
+  show ?thesis
+  proof (cases (has ?m kept || has ?m visited))
+    case True
+    have smaller: Suc (frame_cost ?a ?gs) ≤ frame_cost ?a ((r, k) # fs)
+      using inside
+      by (simp; omega)
+    have remaining: ∀p. p ∈ ?gs ⇒ reachable_clause s ls (fst p)
+      using ready
+      by (auto simp: walk_ready.def)
+    have enough: walk_ready s ls ms ?gs fuel
+      by (rule walk_shorter[OF ready smaller remaining])
+    have onward: ?walk r (Suc k) fs hs ms ts = (ms', ts', hs', found)
+      using walked reading True
+      by (simp add: let_in.def)
+    show ?thesis
+      using later enough onward
+      by blast
+  next
+    case False
+    have fresh: has ?m visited = False
+        and absent: has ?m kept = False
+      using False
+      by auto
+    let ?ns = Array.set ms ?v (?m + visited)
+    let ?us = if ?m == 0 then Vector.push ts ?v else ts
+    let ?q = reason_of s ?v
+    have named: variable (Arena.literal ?a r k) = ?v
+        and updated: ?ns = Array.set ms ?v (?m + visited)
+      by simp
+    note choice = walk_fresh[OF valid units ready inside named fresh absent updated]
+    show ?thesis
+    proof (cases (level_of s ?v = 0))
+      case True
+      have root: ?q = 0
+          and enough: walk_ready s ls ?ns ?gs fuel
+        using choice True
+        by auto
+      let ?id = default 0 (Array.get (units s) ?v)
+      have onward: ?walk r (Suc k) fs (?id # hs) ?ns ?us = (ms', ts', hs', found)
+        using reading False True root walked
+        by (simp add: level_of.def reason_of.def let_in.def)
+      show ?thesis
+        using later enough onward
+        by blast
+    next
+      case False
+      have clause: 2 ≤ ?q
+          and enough: walk_ready s ls ?ns ((?q, 0) # ?gs) fuel
+        using choice False
+        by auto
+      have descend: (default 0 (Array.get (reasons s) ?v) ≤? 1) = False
+        using clause
+        by (simp add: reason_of.def; omega)
+      have onward: ?walk ?q 0 ?gs hs ?ns ?us = (ms', ts', hs', found)
+        using reading fresh absent False walked
+        by (simp add: level_of.def reason_of.def let_in.def descend)
+      show ?thesis
+        using later enough onward
+        by blast
+    qed
+  qed
+qed
+
+/// The chain walk finishes successfully once the root units are
+/// recorded and the learned clause cuts off the conflict.
+theorem walk_succeeds:
+  assumes valid: trail_invariant s
+      and units: ∀i < assigned s. level_of s (variable (trail_at s i)) = 0 ⇒
+        reason_of s (variable (trail_at s i)) = 0
+      and ready: walk_ready s ls ms ((r, k) # fs) fuel
+      and walked: Chain.walk fuel (arena s) (levels s) (reasons s) (units s)
+        r k fs hs ms ts = (ms', ts', hs', found)
+    shows found = True
+using ready walked
+proof (induct fuel arbitrary: r k fs hs ms ts)
+  case (Zero r1 k1 fs1 hs1 ms1 ts1)
+  have first: walk_ready s ls ms1 ((r1, k1) # fs1) Zero
+    using Zero.prems
+    by blast
+  show ?case
+    using walk_positive[OF first]
+    by simp
+next
+  case (Suc n q j gs hs1 ms1 ts1)
+  let ?a = arena s
+  let ?walk = Chain.walk n ?a (levels s) (reasons s) (units s)
+  have first: walk_ready s ls ms1 ((q, j) # gs) (Suc n)
+      and current: Chain.walk (Suc n) ?a (levels s) (reasons s) (units s)
+        q j gs hs1 ms1 ts1 = (ms', ts', hs', found)
+    using Suc.prems
+    by auto
+  have later: ∀p i rest hs2 ms2 ts2. walk_ready s ls ms2 ((p, i) # rest) n ⇒
+      ?walk p i rest hs2 ms2 ts2 = (ms', ts', hs', found) ⇒ found = True
+    using Suc.IH
+    by blast
+  show ?case
+  proof (cases (j <? Arena.size ?a q))
+    case True
+    have inside: j < Arena.size ?a q
+      using True
+      by simp
+    show ?thesis
+      by (rule walk_read[OF valid units first inside later current])
+  next
+    case False
+    show ?thesis
+    proof (cases gs)
+      case Nil
+      show ?thesis
+        using current False Nil
+        by (simp add: let_in.def)
+    next
+      case (Cons p rest)
+      let ?tail = (fst p, snd p) # rest
+      have smaller: Suc (frame_cost ?a ?tail) ≤ frame_cost ?a ((q, j) # gs)
+        using Cons
+        by (cases p) simp
+      have remaining: ∀x. x ∈ ?tail ⇒ reachable_clause s ls (fst x)
+        using first Cons
+        by (cases p) (auto simp: walk_ready.def)
+      have enough: walk_ready s ls ms1 ?tail n
+        by (rule walk_shorter[OF first smaller remaining])
+      have onward: ?walk (fst p) (snd p) rest (Arena.identifier ?a q # hs1) ms1 ts1 =
+          (ms', ts', hs', found)
+        using current False Cons
+        by (simp add: let_in.def)
+      show ?thesis
+        using later enough onward
+        by blast
+    qed
+  qed
+qed
+
+/// The engine's own fuel suffices to produce the chain from any
+/// initial marks which keep the learned variables.
+theorem chain_succeeds:
+  assumes valid: trail_invariant s
+      and formed: Layout.well_formed (arena s)
+      and zero: ∀i < assigned s. level_of s (variable (trail_at s i)) = 0 ⇒
+        reason_of s (variable (trail_at s i)) = 0
+      and conflict: conflicting (values s) (arena s) c
+      and cut: cuts_conflict s c ls
+      and stops: stops_at ls (marks s)
+      and room: variables s ≤ Array.length (marks s)
+  obtains u hints where Chain.chain s c = (u, hints, True)
+proof -
+  let ?a = arena s
+  let ?fuel = Arena.limit ?a + assigned s + 2
+  have budget: walk_budget s (marks s) [(c, 0)] ?fuel
+    by (rule initial_walk_budget[OF valid formed conflict])
+  have ready: walk_ready s ls (marks s) [(c, 0)] ?fuel
+    using budget room stops reachable_start[OF cut conflict]
+    by (auto simp: walk_ready.def)
+  obtain ms ts hs found where walked: Chain.walk ?fuel ?a (levels s) (reasons s) (units s)
+      c 0 [] [] (marks s) (touched s) = (ms, ts, hs, found)
+    by (rule Touched.walk_outcome)
+  have succeeded: found = True
+    by (rule walk_succeeds[OF valid zero ready walked])
+  let ?u = with_analysis ms ts (level_stamps s) (level_counts s) (level_firsts s) s
+  have chained: Chain.chain s c = (?u, hs, True)
+    by (simp only: Chain.chain.def let_in.def walked; simp add: succeeded)
+  show thesis
+    by (rule that[OF chained])
+qed
+
+/// Marking the final clause supplies all stopping points needed to
+/// extract its proof chain.
+theorem marked_chain:
+  assumes valid: trail_invariant s
+      and formed: Layout.well_formed (arena s)
+      and zero: ∀i < assigned s. level_of s (variable (trail_at s i)) = 0 ⇒
+        reason_of s (variable (trail_at s i)) = 0
+      and conflict: conflicting (values s) (arena s) c
+      and cut: cuts_conflict s c ls
+      and tracked: marks_tracked [] (marks s)
+      and room: variables s ≤ Array.length (marks s)
+      and bounded: ∀l. l ∈ ls ⇒ variable l < variables s
+  obtains u hints where Chain.chain (Chain.keep_clause s ls) c = (u, hints, True)
+proof -
+  let ?t = Chain.keep_clause s ls
+  have within: variable l < Array.length (marks s) if member: l ∈ ls for l
+  proof -
+    have below: variable l < variables s
+      using bounded member
+      by simp
+    show ?thesis
+      using below room
+      by omega
+  qed
+  have fits: ∀l. l ∈ ls ⇒ variable l < Array.length (marks s)
+    using within
+    by blast
+  have stops: stops_at ls (marks ?t)
+    using keep_clause_keep[OF tracked fits]
+    by (auto simp: stops_at.def)
+  have same: keeps_engine ?t s
+    by (rule keep_clause_keeps)
+  have valid_t: trail_invariant ?t
+    using valid same trail_invariant_same[of ?t s]
+    by (simp add: keeps_engine.def)
+  have formed_t: Layout.well_formed (arena ?t)
+      and conflict_t: conflicting (values ?t) (arena ?t) c
+      and room_t: variables ?t ≤ Array.length (marks ?t)
+    using formed conflict room same keep_clause_length[of s ls]
+    by (simp add: keeps_engine.def)
+  have zero_t: ∀i < assigned ?t. level_of ?t (variable (trail_at ?t i)) = 0 ⇒
+      reason_of ?t (variable (trail_at ?t i)) = 0
+    using same zero
+    by (simp add: keeps_engine.def trail_at.def level_of.def reason_of.def)
+  obtain u hints where done: Chain.chain ?t c = (u, hints, True)
+    by (rule chain_succeeds[OF valid_t formed_t zero_t conflict_t cut_kept[OF same cut] stops room_t])
+  show thesis
+    by (rule that[OF done])
+qed
+
+/// The proof chain of a minimised clause succeeds provided the clause
+/// still cuts off the conflict. The result applies whether or not the
+/// engine tried to shrink the clause first.
+theorem final_clause_chain:
+  assumes facts: concluding s c uip ls x
+      and marked: all_seen (marks s) ls
+      and room: variables s ≤ Array.length (marks s)
+      and touched: Touched.touched_assigned s (touched s)
+      and tracked: marks_tracked [] (marks s)
+      and zero: ∀i < assigned s. level_of s (variable (trail_at s i)) = 0 ⇒
+        reason_of s (variable (trail_at s i)) = 0
+      and shrunk: (if e then shrink_clause s (uip # ls) else (s, uip # ls)) = (s0, shrunk)
+      and minimised: minimise s0 shrunk = (s1, minimised)
+      and cut: cuts_conflict s c minimised
+      and chained: Chain.chain (Chain.keep_clause s1 minimised) c = (s2, hints, found)
+    shows found = True
+proof -
+  have same_0: keeps_engine s0 s
+      and tracked_0: marks_tracked [] (marks s0)
+  proof (cases e)
+    case True
+    have reduced: shrink_clause s (uip # ls) = (s0, shrunk)
+      using shrunk True
+      by simp
+    show keeps_engine s0 s
+      by (rule shrink_clause_keeps[OF reduced])
+    show marks_tracked [] (marks s0)
+      by (rule shrink_clause_tracked[OF tracked reduced])
+  next
+    case False
+    have same: s0 = s
+      using shrunk False
+      by simp
+    show keeps_engine s0 s
+      by (simp add: same keeps_engine.def)
+    show marks_tracked [] (marks s0)
+      using same tracked
+      by simp
+  qed
+  have same_1: keeps_engine s1 s
+    by (rule keeps_engine_transitive[OF same_0 minimise_keeps[OF minimised]])
+  have tracked_1: marks_tracked [] (marks s1)
+    by (rule minimise_tracked[OF tracked_0 minimised])
+  have same_2: keeps_engine s2 s1
+    by (rule keeps_engine_transitive[OF keep_clause_keeps chain_keeps[OF chained]])
+  have lower: ∀l. l ∈ tail (uip # ls) ⇒ level_of s (variable l) < level s
+      and valid: trail_invariant s
+    using facts
+    by (auto simp: concluding.def asserting.def engine_invariant.def)
+  have room_2: variables s2 ≤ Array.length (marks s2)
+    by (rule conclude_chain_room[OF valid lower room shrunk minimised chained])
+  have room_1: variables s1 ≤ Array.length (marks s1)
+    using same_2 room_2 keep_clause_length[of s1 minimised] chain_length[OF chained]
+    by (simp add: keeps_engine.def)
+  obtain ks where named: minimised = uip # ks
+              and facts_2: concluding s2 c uip ks x
+    using conclude_chain_concluding[OF facts marked room touched shrunk minimised chained]
+    by blast
+  have valid_1: trail_invariant s1
+      and formed_1: Layout.well_formed (arena s1)
+      and conflict_1: conflicting (values s1) (arena s1) c
+      and failing_1: ∀l. l ∈ minimised ⇒ value s1 l = Fails
+    using facts_2 named same_2 trail_invariant_same[of s2 s1]
+    by (auto simp: concluding.def engine_invariant.def asserting.def keeps_engine.def value.def)
+  have agree: values_agree s1
+    using valid_1
+    by (simp add: trail_invariant.def trail_consistent.def)
+  have within: variable l < variables s1 if listed: l ∈ minimised for l
+  proof -
+    have code: l < variables s1 + variables s1
+      using value_code[OF agree] failing_1 listed
+      by simp
+    show ?thesis
+      using code
+      by (simp add: code_below_iff)
+  qed
+  have bounded_1: ∀l. l ∈ minimised ⇒ variable l < variables s1
+    using within
+    by blast
+  have zero_1: ∀i < assigned s1. level_of s1 (variable (trail_at s1 i)) = 0 ⇒
+      reason_of s1 (variable (trail_at s1 i)) = 0
+    using same_1 zero
+    by (simp add: keeps_engine.def trail_at.def level_of.def reason_of.def)
+  have cut_1: cuts_conflict s1 c minimised
+    by (rule cut_kept[OF same_1 cut])
+  obtain t hs where done: Chain.chain (Chain.keep_clause s1 minimised) c = (t, hs, True)
+    by (rule marked_chain[OF valid_1 formed_1 zero_1 conflict_1 cut_1 tracked_1 room_1 bounded_1])
+  show ?thesis
+    using chained done
+    by simp
+qed

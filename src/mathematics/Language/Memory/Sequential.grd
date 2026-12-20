@@ -1,0 +1,436 @@
+/// Sequentially consistent memory, in which data races on ordinary cells are
+/// stuck.
+///
+/// The memory is a partial map from allocation identities to the contents of
+/// blocks, and every access takes effect at once on the single shared copy,
+/// so threads need no views. Each cell records whether a nonatomic store to
+/// it has been claimed and not yet completed. A claimed cell refuses every
+/// other access, and a second claim ([`claimed_refuses`]), so two unordered
+/// conflicting accesses to an ordinary cell, at least one of them a
+/// nonatomic store, have an interleaving that is stuck: the other access
+/// between the claim and the store. A racy cell is never claimed
+/// ([`sequential_step_racy_unclaimed`]) and never stuck
+/// ([`racy_progress`]). A fixed cell is initialised once and only read
+/// afterwards.
+///
+/// Allocation may choose any unused identity. [`sequential_lawful`] proves
+/// that this memory satisfies the laws of the interface, the witness that
+/// those laws are consistent. A load changes nothing, so the memory reads as
+/// the contents of its cells while no other access is made
+/// ([`sequential_reads_fully_as`]).
+theory Language.Memory.Sequential where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Index
+open import Data.List.Update
+open import Data.Map as Map
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Update
+open import Language.Memory.Basic
+open import Sets.Set.Basic
+
+/// A cell of sequential memory.
+structure cell α =
+  /// The discipline it was allocated with.
+  cell_discipline : discipline,
+  /// Its value, absent only for a fixed cell not yet initialised.
+  cell_content : maybe α,
+  /// Whether a nonatomic store to it has been claimed and not completed.
+  cell_claimed : bool
+
+/// The contents of an allocated block: its header and its cells.
+structure allocation η α =
+  /// The header.
+  allocation_header : η,
+  /// The cells, in order.
+  allocation_cells : list (cell α)
+
+/// A sequentially consistent memory: the contents of the allocated blocks.
+alias sequential_memory η α = block ⇀ allocation η α
+
+/// The cell at a location, when its block is allocated and has the cell.
+def cell_at : sequential_memory η α → location → maybe (cell α) where
+  cell_at m l =
+    Maybe.bind (m (location_block l)) (λb. nth (allocation_cells b) (location_index l))
+
+/// Replace the cell at a location; a memory without the location is
+/// unchanged.
+def write_cell : sequential_memory η α → location → cell α → sequential_memory η α where
+  write_cell m l c =
+    maybe.case m
+      (λb. m(location_block l ↦
+        with_allocation_cells (replace (allocation_cells b) (location_index l) c) b))
+      (m (location_block l))
+
+/// The new cell for an allocated discipline and initial value; a cell is
+/// never claimed when it is allocated.
+fun new_cell : discipline × maybe α → cell α where
+  new_cell (d, x) = mk_cell d x False
+
+/// An allocation is valid when every mutable cell is initialised.
+def initialised_mutable : list (discipline × maybe α) → prop where
+  initialised_mutable cells = ∀d x. (d, x) ∈ cells ⇒ d = Fixed ∨ is_just x
+
+/// One access to sequential memory.
+///
+/// A load reads an initialised, unclaimed cell. A claim marks an unclaimed
+/// ordinary cell, and does nothing to a racy one. A nonatomic store
+/// completes a claim of an ordinary cell, or writes a racy one; an atomic
+/// store writes an unclaimed mutable cell. An update reads an unclaimed
+/// mutable cell and stores what the relation chooses, if anything.
+/// Everything else, including any access to a cell that is not allocated,
+/// is stuck.
+inductive sequential_step : sequential_memory η α → access η α → sequential_memory η α →
+    response α → prop where
+  m b = Nothing ∧ initialised_mutable cells ⇒
+    sequential_step m (Allocate h cells) m(b ↦ mk_allocation h [new_cell c | c ← cells])
+      (Allocated b) |
+  cell_at m l = Just (mk_cell Fixed Nothing False) ⇒
+    sequential_step m (Initialise l v) (write_cell m l (mk_cell Fixed (Just v) False)) Done |
+  cell_at m l = Just (mk_cell d (Just v) False) ⇒
+    sequential_step m (Load k l) m (Loaded v) |
+  cell_at m l = Just (mk_cell Ordinary (Just v) False) ⇒
+    sequential_step m (Claim l) (write_cell m l (mk_cell Ordinary (Just v) True)) Done |
+  cell_at m l = Just (mk_cell Racy x False) ⇒
+    sequential_step m (Claim l) m Done |
+  cell_at m l = Just (mk_cell Ordinary x True) ⇒
+    sequential_step m (Store Nonatomic l v) (write_cell m l (mk_cell Ordinary (Just v) False))
+      Done |
+  cell_at m l = Just (mk_cell Racy x False) ⇒
+    sequential_step m (Store k l v) (write_cell m l (mk_cell Racy (Just v) False)) Done |
+  cell_at m l = Just (mk_cell Ordinary x False) ⇒
+    sequential_step m (Store Atomic l v) (write_cell m l (mk_cell Ordinary (Just v) False)) Done |
+  cell_at m l = Just (mk_cell d (Just v) False) ∧ d ≠ Fixed ∧ change v w ⇒
+    sequential_step m (Update l change) (write_cell m l (mk_cell d (Just (default v w)) False))
+      (Updated v w)
+
+/// The header and size of an allocated block.
+def sequential_header : sequential_memory η α → block → maybe (η × ℕ) where
+  sequential_header m b =
+    Maybe.map (λstored. (allocation_header stored, length (allocation_cells stored))) (m b)
+
+/// The value of a fixed cell, once it is initialised; nothing for a mutable
+/// cell.
+fun fixed_value : cell α → maybe α where
+  fixed_value (mk_cell Fixed x claimed) = x |
+  fixed_value c = Nothing
+
+/// The value of an initialised fixed cell.
+def sequential_fixed : sequential_memory η α → location → maybe α where
+  sequential_fixed m l = Maybe.bind (cell_at m l) fixed_value
+
+/// Sequentially consistent memory as a memory model with trivial views:
+/// spawning and joining threads changes no view.
+def sequential_model : memory_model (sequential_memory η α) unit η α where
+  sequential_model =
+    mk_memory_model Map.empty (λm u a m' u' r. sequential_step m a m' r) sequential_header
+      sequential_fixed (λu. ((), ())) (λu u'. ())
+
+section Laws
+
+/// A mutable cell has no fixed value.
+lemma fixed_value_mutable:
+  assumes d ≠ Fixed
+    shows fixed_value (mk_cell d x claimed) = Nothing
+using assms
+by (cases d) (auto simp: fixed_value.simps)
+
+/// Writing a cell keeps every block's header and size.
+lemma header_write_cell [simp]:
+  fixes m : sequential_memory η α
+  shows sequential_header (write_cell m l c) b = sequential_header m b
+by (cases m (location_block l); cases b = location_block l)
+  (auto simp: write_cell.def sequential_header.def)
+
+/// A block holds no cell at or beyond its length.
+lemma header_bounds:
+    fixes m : sequential_memory η α
+  assumes header: sequential_header m b = Just (h, n)
+      and beyond: n ≤ i
+    shows cell_at m (mk_location b i) = Nothing
+proof -
+  obtain stored where allocated: m b = Just stored
+      and size: length (allocation_cells stored) = n
+    using header
+    by (cases m b) (auto simp: sequential_header.def)
+  have nth (allocation_cells stored) i = Nothing
+    using size beyond
+    by (simp add: nth_none_iff)
+  then show ?thesis
+    using allocated
+    by (simp add: cell_at.def)
+qed
+
+/// Writing a present cell stores the new cell at its location.
+lemma cell_at_write_same:
+    fixes m : sequential_memory η α
+  assumes cell_at m l = Just c
+    shows cell_at (write_cell m l c') l = Just c'
+proof -
+  obtain b where allocated: m (location_block l) = Just b
+      and stored: nth (allocation_cells b) (location_index l) = Just c
+    using assms
+    by (cases m (location_block l)) (auto simp: cell_at.def)
+  show ?thesis
+    using allocated stored
+    by (simp add: write_cell.def cell_at.def nth_replace)
+qed
+
+/// Writing a cell leaves every other cell unchanged.
+lemma cell_at_write_other:
+    fixes m : sequential_memory η α
+  assumes l' ≠ l
+    shows cell_at (write_cell m l c) l' = cell_at m l'
+proof (cases location_block l' = location_block l)
+  case True
+  have location_index l ≠ location_index l'
+    using assms True location.eta[of l] location.eta[of l'] by auto
+  with True show ?thesis
+    by (cases m (location_block l)) (auto simp: write_cell.def cell_at.def nth_replace_other)
+next
+  case False
+  then show ?thesis
+    by (cases m (location_block l)) (auto simp: write_cell.def cell_at.def)
+qed
+
+/// After a write, a cell is either the written cell or unchanged.
+lemma cell_at_write:
+  fixes m : sequential_memory η α
+  shows cell_at (write_cell m l c) l' = cell_at m l' ∨ cell_at (write_cell m l c) l' = Just c
+proof (cases location_block l' = location_block l ∧ location_index l' = location_index l)
+  case True
+  then have same: l' = l
+    using location.eta[of l] location.eta[of l'] by auto
+  show ?thesis
+  proof (cases m (location_block l))
+    case Nothing
+    then show ?thesis
+      by (simp add: write_cell.def)
+  next
+    case (Just b)
+    then show ?thesis
+      using same
+      by (cases nth (allocation_cells b) (location_index l))
+        (auto simp: write_cell.def cell_at.def nth_replace)
+  qed
+next
+  case False
+  then have l' ≠ l
+    by auto
+  then show ?thesis
+    by (simp add: cell_at_write_other)
+qed
+
+/// Writing a mutable or uninitialised cell keeps every initialised fixed
+/// cell.
+lemma fixed_write_cell:
+    fixes m : sequential_memory η α
+  assumes old: cell_at m l = Just c₀
+      and mutable: fixed_value c₀ = Nothing
+      and fixed: sequential_fixed m l' = Just v
+    shows sequential_fixed (write_cell m l c) l' = Just v
+proof -
+  have l' ≠ l
+    using old mutable fixed by (auto simp: sequential_fixed.def)
+  then show ?thesis
+    using fixed by (simp add: sequential_fixed.def cell_at_write_other)
+qed
+
+/// No step changes the header or size of an allocated block.
+lemma sequential_step_header:
+    fixes m : sequential_memory η α
+  assumes step: sequential_step m a m' r
+      and allocated: sequential_header m b = Just h
+    shows sequential_header m' b = Just h
+using step allocated
+proof (induct rule: sequential_step.induct)
+  case (case1 memory b' cells h')
+  then have b ≠ b'
+    by (auto simp: sequential_header.def)
+  with case1 show ?case
+    by (simp add: sequential_header.def)
+qed auto
+
+/// No step changes an initialised fixed cell.
+lemma sequential_step_fixed:
+    fixes m : sequential_memory η α
+  assumes step: sequential_step m a m' r
+      and fixed: sequential_fixed m l = Just v
+    shows sequential_fixed m' l = Just v
+using step fixed
+proof (induct rule: sequential_step.induct)
+  case (case1 memory b cells h)
+  then have location_block l ≠ b
+    by (auto simp: sequential_fixed.def cell_at.def)
+  with case1 show ?case
+    by (simp add: sequential_fixed.def cell_at.def)
+qed (auto intro: fixed_write_cell simp: fixed_value.simps fixed_value_mutable)
+
+/// Every step answers its access.
+lemma sequential_step_answers:
+  assumes sequential_step m a m' r
+    shows answers a r
+using assms
+by (induct rule: sequential_step.induct) (auto simp: answers.simps)
+
+/// An allocation picks an unused identity and records the header, size and
+/// initialised fixed cells of the new block.
+lemma sequential_allocate:
+    fixes m : sequential_memory η α
+  assumes sequential_step m (Allocate h cells) m' (Allocated b)
+    shows sequential_header m b = Nothing ∧ sequential_header m' b = Just (h, length cells) ∧
+      ∀i v. nth cells i = Just (Fixed, Just v) ⇒
+        sequential_fixed m' (mk_location b i) = Just v
+proof -
+  have m b = Nothing ∧ m' = m(b ↦ mk_allocation h [new_cell c | c ← cells])
+    using sequential_step.cases[of m (Allocate h cells) m' (Allocated b)] assms by simp
+  then show ?thesis
+    by (auto simp: sequential_header.def sequential_fixed.def cell_at.def new_cell.simps
+      fixed_value.simps)
+qed
+
+/// A load from sequential memory leaves it unchanged and reads the value of
+/// an initialised, unclaimed cell.
+lemma sequential_load:
+    fixes m : sequential_memory η α
+  assumes load: sequential_step m (Load k l) m' (Loaded v)
+    shows m' = m ∧ ∃d. cell_at m l = Just (mk_cell d (Just v) False)
+using sequential_step.cases[of m (Load k l) m' (Loaded v)] load
+by auto
+
+/// A load of an initialised fixed cell reads its value.
+lemma sequential_load_fixed:
+    fixes m : sequential_memory η α
+  assumes load: sequential_step m (Load k l) m' (Loaded v)
+      and fixed: sequential_fixed m l = Just w
+    shows v = w
+proof -
+  obtain d where cell_at m l = Just (mk_cell d (Just v) False)
+    using sequential_step.cases[of m (Load k l) m' (Loaded v)] load by auto
+  then show ?thesis
+    using fixed by (cases d) (auto simp: sequential_fixed.def fixed_value.simps)
+qed
+
+/// Sequentially consistent memory satisfies the laws of a memory model:
+/// they are consistent, and every assumption of them has this witness.
+theorem sequential_lawful:
+  shows lawful (sequential_model : memory_model (sequential_memory η α) unit η α)
+proof -
+  have sequential_header (Map.empty : sequential_memory η α) b = Nothing for b
+    by (simp add: sequential_header.def)
+  then show ?thesis
+    by (auto simp: lawful.def sequential_model.def
+      intro: sequential_step_answers sequential_step_header sequential_step_fixed
+        sequential_load_fixed dest: sequential_allocate)
+qed
+
+/// The value held by the cell at a location, when its block is allocated,
+/// has the cell, and the cell is initialised.
+def content_at : sequential_memory η α → location → maybe α where
+  content_at m l = Maybe.bind (cell_at m l) cell_content
+
+/// Sequential memory reads wholly as the contents of its cells in the
+/// memory `m` while only loads are made, since a load changes nothing and
+/// reads an initialised cell.
+lemma sequential_reads_fully_as:
+  shows reads_fully_as sequential_model {m} (content_at m)
+by (auto simp: reads_fully_as.def sequential_model.def content_at.def dest: sequential_load)
+
+/// Sequential memory reads as the contents of its cells in the memory `m`
+/// while only loads are made.
+lemma sequential_reads_as:
+  shows reads_as sequential_model {m} (content_at m)
+using sequential_reads_fully_as
+by (rule fully_reads_as)
+
+section Races
+
+/// A claimed cell refuses every access but the store completing the claim:
+/// a load, another claim, an atomic store, an update and an initialisation
+/// are all stuck. This is how a data race on an ordinary cell gets stuck.
+lemma claimed_refuses:
+    fixes m : sequential_memory η α
+  assumes cell_at m l = Just (mk_cell d x True)
+    shows ¬sequential_step m (Load k l) m' r ∧ ¬sequential_step m (Claim l) m' r ∧
+      ¬sequential_step m (Store Atomic l v) m' r ∧ ¬sequential_step m (Update l change) m' r ∧
+      ¬sequential_step m (Initialise l v) m' r
+proof -
+  have ¬sequential_step m (Load k l) m' r
+    using sequential_step.cases[of m (Load k l) m' r] assms by auto
+  moreover have ¬sequential_step m (Claim l) m' r
+    using sequential_step.cases[of m (Claim l) m' r] assms by auto
+  moreover have ¬sequential_step m (Store Atomic l v) m' r
+    using sequential_step.cases[of m (Store Atomic l v) m' r] assms by auto
+  moreover have ¬sequential_step m (Update l change) m' r
+    using sequential_step.cases[of m (Update l change) m' r] assms by auto
+  moreover have ¬sequential_step m (Initialise l v) m' r
+    using sequential_step.cases[of m (Initialise l v) m' r] assms by auto
+  ultimately show ?thesis
+    by simp
+qed
+
+/// No racy cell is claimed: the invariant under which racy cells never get
+/// stuck.
+def racy_unclaimed : sequential_memory η α → prop where
+  racy_unclaimed m = ∀l x. cell_at m l ≠ Just (mk_cell Racy x True)
+
+/// The empty memory has no claimed racy cell.
+lemma racy_unclaimed_empty:
+  shows racy_unclaimed (Map.empty : sequential_memory η α)
+by (simp add: racy_unclaimed.def cell_at.def)
+
+/// Writing any cell other than a claimed racy one keeps racy cells
+/// unclaimed.
+lemma racy_unclaimed_write:
+    fixes m : sequential_memory η α
+  assumes unclaimed: racy_unclaimed m
+      and written: ∀x. c ≠ mk_cell Racy x True
+    shows racy_unclaimed (write_cell m l c)
+proof -
+  have cell_at (write_cell m l c) l' ≠ Just (mk_cell Racy x True) for l' x
+    using unclaimed written cell_at_write[of m l c l'] by (auto simp: racy_unclaimed.def)
+  then show ?thesis
+    by (simp add: racy_unclaimed.def)
+qed
+
+/// Every step keeps racy cells unclaimed.
+lemma sequential_step_racy_unclaimed:
+    fixes m : sequential_memory η α
+  assumes step: sequential_step m a m' r
+      and unclaimed: racy_unclaimed m
+    shows racy_unclaimed m'
+using step unclaimed
+proof (induct rule: sequential_step.induct)
+  case (case1 memory b cells h)
+  have cell_at memory(b ↦ mk_allocation h [new_cell c | c ← cells]) l ≠
+      Just (mk_cell Racy x True)
+    for l x
+    using case1
+    by (cases location_block l = b) (auto simp: racy_unclaimed.def cell_at.def new_cell.simps)
+  then show ?case
+    by (simp add: racy_unclaimed.def)
+qed (auto intro: racy_unclaimed_write)
+
+/// A racy cell is never stuck: it can be loaded, claimed, stored to and
+/// updated at any time, whatever other threads are doing to it.
+theorem racy_progress:
+    fixes m : sequential_memory η α
+  assumes unclaimed: racy_unclaimed m
+      and racy: cell_at m l = Just (mk_cell Racy (Just v) claimed)
+    shows sequential_step m (Load k l) m (Loaded v) ∧ sequential_step m (Claim l) m Done ∧
+      sequential_step m (Store k l w) (write_cell m l (mk_cell Racy (Just w) False)) Done ∧
+      (change v u ⇒
+        sequential_step m (Update l change)
+          (write_cell m l (mk_cell Racy (Just (default v u)) False)) (Updated v u))
+proof -
+  have cell: cell_at m l = Just (mk_cell Racy (Just v) False)
+    using unclaimed racy by (cases claimed) (auto simp: racy_unclaimed.def)
+  have Racy ≠ Fixed
+    by simp
+  with cell show ?thesis
+    by (auto intro: sequential_step.intros)
+qed

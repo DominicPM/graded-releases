@@ -1,0 +1,934 @@
+/// Reading and writing LP files with named variables and decimal coefficients.
+///
+/// The format is the row-oriented LP format of CPLEX, of which the reader
+/// accepts a line-oriented subset. Tokens are separated by blanks, so
+/// `x+y` is not read as `x + y`, and a comment runs from a token starting
+/// with a backslash to the end of its line. A programme is a line
+/// `Minimize` or `Maximize` (also `Minimise`, `Minimum`, `Min` and their
+/// maximising forms, in any case), its objective on the following lines up
+/// to a line `Subject To` (or `Such That`, `st`, `s.t.`), one row per line,
+/// optionally `Bounds` or `Bound` with one bound per line, and a final line
+/// `End`. The objective and each row may start with a label, which the reader
+/// ignores. A label must be a valid name followed immediately by a colon.
+///
+/// An expression is a sequence of terms, each an optional sign, an
+/// optional decimal coefficient and a variable, with a sign before every
+/// term but the first ([`read_terms`]); a variable is an ASCII letter
+/// followed by letters, digits and underscores
+/// ([`is_name`][`Optimisation.Linear.Format.Names.is_name`]). A row is an
+/// expression, a relation and a decimal bound. As in CPLEX, `<` reads as
+/// `<=`, so a row is never strict: `<=`, `=<` and `<` give
+/// [`at_most`][`Optimisation.Linear.Model.at_most`], `>=`, `=>` and `>`
+/// give [`at_least`][`Optimisation.Linear.Model.at_least`], and `=` gives
+/// both ([`relate`]). A bound line is `v free`, `v r b` for a relation `r`,
+/// or `a <= v <= b` ([`parse_bound`]); every variable without a line giving
+/// it a lower bound or freeing it has the lower bound zero
+/// ([`with_defaults`][`Optimisation.Linear.Format.Basic.with_defaults`]).
+/// A negative upper bound on its own is ambiguous and the reader rejects it.
+/// [`parse_lp`] also rejects repeated bound lines for one variable. This subset
+/// excludes infinite bounds, objective constants and declarations of integer,
+/// binary or semi-continuous variables.
+///
+/// [`show_lp`] writes the objective, every constraint as a row at most its
+/// bound, and every variable free, each token followed by a space and each
+/// line by a line feed. Reading a written programme gives it back when its
+/// constraints are not strict and its variables are names
+/// ([`parse_show_lp`]): every token written is nonempty and holds no blank
+/// and no line end, so splitting the text finds the lines of tokens again
+/// ([`lines_show_lp`]); the keyword lines separate the sections
+/// ([`parse_lp_lines`]); and every expression, row and bound reads back as
+/// what was written ([`assemble_lp`]). Everything holds at grade `I`.
+theory Optimisation.Linear.Format.LP where
+
+open import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate as Inequalities
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.Bytes.Scan
+open import Data.Char.Basic
+open import Data.Char.Case
+import Data.Char.Equality
+open import Data.Decimal.Basic
+open import Data.Decimal.Order
+open import Data.Decimal.Ring
+open import Data.Decimal.Text
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.List.Equality
+open import Data.List.Prefix
+open import Data.List.TakeWhile
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.String.Numeral as Numeral
+open import Data.String.Tokens
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Optimisation.Basic
+open import Optimisation.Linear.Format.Basic
+open import Optimisation.Linear.Format.Names
+open import Optimisation.Linear.Model
+open import Order.Linear
+
+/// Tokens and lines.
+section Tokens
+
+/// Whether a token starts a comment, which runs to the end of its line: it
+/// starts with a backslash (character 92).
+fun comment_token : string → bool where
+  comment_token [] = False
+| comment_token (c # cs) = (code c == 92)
+
+/// Whether a token can be written and found again: it is nonempty, starts
+/// no comment, and holds no blank and no line end.
+def plain_token : string → bool where
+  plain_token w = (is_token w && notb (comment_token w))
+
+/// The lines of tokens of a text: its lines split at blanks, each cut at
+/// its first comment, without the lines left empty.
+def lines : string → list (list string) where
+  lines text =
+    [l | l ← [take_while (λw. notb (comment_token w)) line | line ← token_lines text], l ≠? []]
+
+/// Whether a line of tokens is one of `keywords`, ignoring the case of
+/// ASCII letters.
+def keyword_line : list (list string) → list string → bool where
+  keyword_line keywords line = contains [List.map to_ascii_lower w | w ← line] keywords
+
+/// The lines that start a minimised objective.
+def minimise_keywords : list (list string) where
+  minimise_keywords = [["minimize"]; ["minimise"]; ["minimum"]; ["min"]]
+
+/// The lines that start a maximised objective.
+def maximise_keywords : list (list string) where
+  maximise_keywords = [["maximize"]; ["maximise"]; ["maximum"]; ["max"]]
+
+/// The lines that start the rows.
+def subject_keywords : list (list string) where
+  subject_keywords = [["subject"; "to"]; ["such"; "that"]; ["st"]; ["s.t."]]
+
+/// The lines that start the bounds.
+def bounds_keywords : list (list string) where
+  bounds_keywords = [["bounds"]; ["bound"]]
+
+/// The line that ends a programme.
+def end_keywords : list (list string) where
+  end_keywords = [["end"]]
+
+/// Whether a line starts the rows.
+def subject_line : list string → bool where
+  subject_line l = keyword_line subject_keywords l
+
+/// Whether a line ends a programme.
+def end_line : list string → bool where
+  end_line l = keyword_line end_keywords l
+
+/// Whether a line ends the rows: it starts the bounds or ends the
+/// programme.
+def closing_line : list string → bool where
+  closing_line l = (keyword_line bounds_keywords l || end_line l)
+
+/// Whether a token labels an objective or a row: a name followed by a colon
+/// (character 58).
+def is_label : string → bool where
+  is_label w = (case reverse w of [] ⇒ False | c # rest ⇒ code c == 58 && is_name (reverse rest))
+
+/// A line without its leading label, if it has one.
+fun strip_label : list string → list string where
+  strip_label [] = []
+| strip_label (w # ws) = (if is_label w then ws else w # ws)
+
+/// Linear expressions.
+section Expressions
+
+/// Read a sign token: `Just True` for `-` and `Just False` for `+`.
+def parse_sign : string → maybe bool where
+  parse_sign w = (if w == "-" then Just True else if w == "+" then Just False else Nothing)
+
+/// A decimal, negated when `negative`.
+def signed : bool → decimal → decimal where
+  signed negative a = (if negative then -a else a)
+
+/// Where a reader of a linear expression stands.
+data phase
+  = /// At the start of the expression.
+    Start
+  | /// After a term.
+    Between
+  | /// After the sign of a term, `True` for a minus sign.
+    Signed bool
+  | /// After the coefficient of a term.
+    Scaled decimal
+
+/// Whether a sign may come next: at the start or after a term.
+fun sign_allowed : phase → bool where
+  sign_allowed Start = True
+| sign_allowed Between = True
+| sign_allowed (Signed negative) = False
+| sign_allowed (Scaled a) = False
+
+/// Whether a coefficient may come next, and if so whether it is negated: at
+/// the start or after a sign.
+fun numeral_sign : phase → maybe bool where
+  numeral_sign Start = Just False
+| numeral_sign Between = Nothing
+| numeral_sign (Signed negative) = Just negative
+| numeral_sign (Scaled a) = Nothing
+
+/// Whether a variable may come next, and if so its coefficient: at the
+/// start, after a sign or after a coefficient.
+fun term_coefficient : phase → maybe decimal where
+  term_coefficient Start = Just 1
+| term_coefficient Between = Nothing
+| term_coefficient (Signed negative) = Just (signed negative 1)
+| term_coefficient (Scaled a) = Just a
+
+/// Whether the expression may end: at the start or after a term.
+fun complete : phase → bool where
+  complete Start = True
+| complete Between = True
+| complete (Signed negative) = False
+| complete (Scaled a) = False
+
+/// Read the terms of a linear expression, each an optional sign, an
+/// optional coefficient and a variable, with a sign before every term but
+/// the first. A term's coefficient defaults to one.
+fun read_terms : phase → list string → maybe (sparse_form string decimal) where
+  read_terms p [] = (if complete p then Just [] else Nothing)
+| read_terms p (w # ws) =
+    (case parse_sign w of
+       Just negative ⇒ (if sign_allowed p then read_terms (Signed negative) ws else Nothing)
+     | Nothing ⇒
+         (case parse_decimal w of
+            Just a ⇒ (case numeral_sign p of Just negative ⇒ read_terms (Scaled (signed negative a)) ws | Nothing ⇒ Nothing)
+          | Nothing ⇒
+              (case term_coefficient p of
+                 Just a ⇒ (if is_name w then Maybe.map (Cons (w, a)) (read_terms Between ws) else Nothing)
+               | Nothing ⇒ Nothing)))
+
+/// The tokens of a term: its sign, the magnitude of its coefficient and its
+/// variable.
+fun show_term : string × decimal → list string where
+  show_term (v, a) = (if a <? 0 then ["-"; show_decimal (-a); v] else ["+"; show_decimal a; v])
+
+/// The tokens of a linear expression.
+def show_form : sparse_form string decimal → list string where
+  show_form p = List.concat [show_term t | t ← p]
+
+/// Rows and bounds.
+section Rows
+
+/// The relations `<=`, `=<` and `<`, all read as at most.
+def at_most_relation : string → bool where
+  at_most_relation r = (r == "<=" || r == "=<" || r == "<")
+
+/// The relations `>=`, `=>` and `>`, all read as at least.
+def at_least_relation : string → bool where
+  at_least_relation r = (r == ">=" || r == "=>" || r == ">")
+
+/// The constraints a relation states between a form and a bound: at most,
+/// at least, or both for `=`.
+def relate : string → sparse_form string decimal → decimal → maybe (list (constraint string decimal)) where
+  relate r p b =
+    (if at_most_relation r then Just [at_most p b]
+     else if at_least_relation r then Just [at_least p b]
+     else if r == "=" then Just [at_most p b; at_least p b]
+     else Nothing)
+
+/// Read a row from its tokens in reverse: the bound, the relation and the
+/// expression.
+fun parse_reversed_row : list string → maybe (list (constraint string decimal)) where
+  parse_reversed_row [] = Nothing
+| parse_reversed_row [w] = Nothing
+| parse_reversed_row (right # r # left) =
+    Maybe.bind (read_terms Start (reverse left)) (λp. Maybe.bind (parse_decimal right) (λb. relate r p b))
+
+/// Read a row, after an optional label.
+def parse_row : list string → maybe (list (constraint string decimal)) where
+  parse_row line = parse_reversed_row (reverse (strip_label line))
+
+/// The tokens of a row: its form, at most its bound.
+def show_row : constraint string decimal → list string where
+  show_row c = show_form (form c) ++ ["<="; show_decimal (Inequalities.bound c)]
+
+/// Read a line of the bounds: its variable, whether the line gives the
+/// variable a lower bound or frees it, and the constraints it states. A
+/// line is `v free`, `v r b` for a relation `r`, or `a <= v <= b`. A lone
+/// negative upper bound is refused, since readers differ on the lower bound
+/// it leaves.
+fun parse_bound : list string → maybe (string × bool × list (constraint string decimal)) where
+  parse_bound [] = Nothing
+| parse_bound [a] = Nothing
+| parse_bound [v; w] = (if is_name v && List.map to_ascii_lower w == "free" then Just (v, True, []) else Nothing)
+| parse_bound [v; r; x] =
+    (if is_name v then
+       Maybe.bind (parse_decimal x) (λb.
+         if at_most_relation r && b <? 0 then Nothing
+         else Maybe.map (λcs. (v, notb (at_most_relation r), cs)) (relate r [(v, 1)] b))
+     else Nothing)
+| parse_bound [x; r; v; s; y] =
+    (if is_name v && at_most_relation r && at_most_relation s then
+       Maybe.bind (parse_decimal x) (λa. Maybe.map (λb. (v, True, [at_least [(v, 1)] a; at_most [(v, 1)] b])) (parse_decimal y))
+     else Nothing)
+| parse_bound [a; b; c; d] = Nothing
+| parse_bound (a # b # c # d # e # f # rest) = Nothing
+
+/// Programmes.
+section Programmes
+
+/// Read the objective line of a programme: its direction.
+def parse_sense : list string → maybe sense where
+  parse_sense line =
+    (if keyword_line minimise_keywords line then Just Minimise
+     else if keyword_line maximise_keywords line then Just Maximise
+     else Nothing)
+
+/// The lines of the bounds, from the line that ends the rows: none when it
+/// ends the programme, and otherwise the lines up to the end of the
+/// programme. Nothing may follow the end.
+fun bound_lines : list (list string) → maybe (list (list string)) where
+  bound_lines [] = Nothing
+| bound_lines (l # rest) =
+    (if end_line l then (case rest of [] ⇒ Just [] | m # ms ⇒ Nothing)
+     else
+       (case drop_while (λm. notb (end_line m)) rest of
+          [] ⇒ Nothing
+        | e # after ⇒ (case after of [] ⇒ Just (take_while (λm. notb (end_line m)) rest) | m # ms ⇒ Nothing)))
+
+/// Assemble a programme from its direction and the lines of its objective,
+/// its rows and its bounds. No variable may have two lines of bounds.
+def assemble : sense → list (list string) → list (list string) → list (list string) → maybe (programme string decimal) where
+  assemble direction objective rows bounds =
+    Maybe.bind (read_terms Start (strip_label (List.concat objective))) (λcosts.
+      Maybe.bind (all_present [parse_row r | r ← rows]) (λstated.
+        Maybe.bind (all_present [parse_bound b | b ← bounds]) (λentries.
+          (if distinct_test (List.map (λ(v, lowered, cs). v) entries) then
+             Just (with_defaults [v | (v, lowered, cs) ← entries, lowered]
+               (Programme (List.concat stated ++ List.concat (List.map (λ(v, lowered, cs). cs) entries)) costs direction))
+           else Nothing))))
+
+/// Read a programme from its lines of tokens: the objective line, the
+/// objective, the line starting the rows and the rows, and optionally the
+/// line starting the bounds and the bounds, up to the end line.
+def parse_lines : list (list string) → maybe (programme string decimal) where
+  parse_lines ls =
+    (case ls of
+       [] ⇒ Nothing
+     | header # rest ⇒
+         (case drop_while (λl. notb (subject_line l)) rest of
+            [] ⇒ Nothing
+          | s # after ⇒
+              Maybe.bind (parse_sense header) (λdirection.
+                Maybe.bind (bound_lines (drop_while (λl. notb (closing_line l)) after)) (λbounds.
+                  assemble direction (take_while (λl. notb (subject_line l)) rest)
+                    (take_while (λl. notb (closing_line l)) after) bounds))))
+
+/// Read a programme from its text.
+def parse_lp : string → maybe (programme string decimal) where
+  parse_lp text = parse_lines (lines text)
+
+/// The objective line of a direction.
+fun sense_keyword : sense → string where
+  sense_keyword Minimise = "Minimize"
+| sense_keyword Maximise = "Maximize"
+
+/// Write a nonempty cost as one line. Omit the line for an empty cost.
+fun objective_lines : sparse_form string decimal → list (list string) where
+  objective_lines [] = []
+| objective_lines (t # ts) = [show_form (t # ts)]
+
+/// The lines of tokens of a programme: the objective, every constraint as
+/// a row at most its bound, and every variable free.
+def lp_lines : programme string decimal → list (list string) where
+  lp_lines P =
+    [[sense_keyword (direction P)]] ++ objective_lines (cost P) ++ [["Subject"; "To"]] ++
+      [show_row c | c ← constraints P] ++ [["Bounds"]] ++ [[v; "free"] | v ← names P] ++ [["End"]]
+
+/// The text of a programme: each token followed by a space, and each line by
+/// a line feed.
+def show_lp : programme string decimal → string where
+  show_lp P = write_lines (lp_lines P)
+
+/// Written tokens.
+section Written tokens
+
+/// The codes of the signs and the decimal point.
+lemma code_signs:
+  shows code '+' = 43 ∧ code '-' = 45 ∧ code '.' = 46
+by compute
+
+/// The fixed tokens the printer writes and the reader meets.
+lemma literal_tokens:
+  shows parse_sign "+" = Just False ∧ parse_sign "-" = Just True ∧ is_label "+" = False ∧ is_label "-" = False ∧
+    is_label "<=" = False ∧ at_most_relation "<=" = True ∧ List.map to_ascii_lower "+" = "+" ∧
+    List.map to_ascii_lower "-" = "-" ∧ (List.map to_ascii_lower "free" == "free") = True
+by compute
+
+/// The fixed tokens the printer writes are plain.
+lemma plain_keywords:
+  shows lift (plain_token "+") ∧ lift (plain_token "-") ∧ lift (plain_token "<=") ∧ lift (plain_token "Subject") ∧
+    lift (plain_token "To") ∧ lift (plain_token "Bounds") ∧ lift (plain_token "free") ∧ lift (plain_token "End") ∧
+    lift (plain_token "Minimize") ∧ lift (plain_token "Maximize")
+by compute
+
+/// A plain token is nonempty, starts no comment, and holds no blank and no
+/// line end.
+lemma plain_token_iff:
+  shows lift (plain_token w) ⇔
+    w ≠ [] ∧ ¬lift (comment_token w) ∧ (∀c. c ∈ w ⇒ ¬lift (is_blank (code c)) ∧ ¬lift (is_newline (code c)))
+by (auto simp add: plain_token.def is_token_iff)
+
+/// The numeral of a decimal is plain: it is a token starting with a minus
+/// sign or a digit.
+lemma plain_show_decimal:
+  shows lift (plain_token (show_decimal d))
+proof -
+  obtain c rest where numeral: show_decimal d = c # rest
+                  and first: c = '-' ∨ (∃k. k < 10 ∧ c = digit_char k)
+    by (rule show_decimal_head)
+  have code c = 45 ∨ (48 ≤ code c ∧ code c < 58)
+    using first code_signs code_digit_char
+    by auto
+  then have code c ≠ 92
+    by omega
+  then have ¬lift (comment_token (c # rest))
+    by simp
+  then have ¬lift (comment_token (show_decimal d))
+    by (simp only: numeral)
+  then show ?thesis
+    using token_show_decimal
+    by (simp add: plain_token.def)
+qed
+
+/// A name is plain: it is a token starting with a letter.
+lemma plain_name:
+  assumes name: lift (is_name v)
+    shows lift (plain_token v)
+proof -
+  obtain c cs where shape: v = c # cs
+                and first: (65 ≤ code c ∧ code c ≤ 90) ∨ (97 ≤ code c ∧ code c ≤ 122)
+    using name_codes[OF name]
+    by blast
+  have code c ≠ 92
+    using first
+    by omega
+  then have ¬lift (comment_token (c # cs))
+    by simp
+  then have ¬lift (comment_token v)
+    by (simp only: shape)
+  then show ?thesis
+    using token_name[OF name]
+    by (simp add: plain_token.def)
+qed
+
+/// A variable name cannot be a sign token.
+lemma parse_sign_name:
+  assumes name: lift (is_name v)
+    shows parse_sign v = Nothing
+proof -
+  obtain c cs where shape: v = c # cs
+                and first: (65 ≤ code c ∧ code c ≤ 90) ∨ (97 ≤ code c ∧ code c ≤ 122)
+    using name_codes[OF name]
+    by blast
+  have code c ≠ 43 ∧ code c ≠ 45
+    using first
+    by omega
+  then have c ≠ '+' ∧ c ≠ '-'
+    using code_signs
+    by auto
+  then have v ≠ "+" ∧ v ≠ "-"
+    using shape
+    by auto
+  then show ?thesis
+    by (simp add: parse_sign.def)
+qed
+
+/// A variable name starts with a letter, so it cannot be a numeral.
+lemma parse_decimal_name:
+  assumes name: lift (is_name v)
+    shows parse_decimal v = Nothing
+proof -
+  obtain c cs where shape: v = c # cs
+                and first: (65 ≤ code c ∧ code c ≤ 90) ∨ (97 ≤ code c ∧ code c ≤ 122)
+    using name_codes[OF name]
+    by blast
+  have codes: code c ≠ 43 ∧ code c ≠ 45 ∧ code c ≠ 46
+    using first
+    by omega
+  then have signs: c ≠ '+' ∧ c ≠ '-' ∧ c ≠ '.'
+    using code_signs
+    by auto
+  have digit: Numeral.digit_value c = Nothing
+  proof (cases Numeral.digit_value c)
+    case Nothing
+    then show ?thesis
+      by (exact Nothing)
+  next
+    case (Just k)
+    have k < 10 ∧ digit_char k = c
+      using Just
+      by (rule digit_value_just)
+    then have code c = 48 + k ∧ k < 10
+      using code_digit_char
+      by auto
+    then show ?thesis
+      using first
+      by omega
+  qed
+  have whole: parse_natural (c # xs) = Nothing for xs
+    using digit
+    by simp
+  have parts: parse_parts (c # xs) m = Nothing for xs m
+    using whole
+    by (cases m) simp
+  obtain before after where rest: split_point cs = (before, after)
+    by (cases split_point cs) auto
+  have split_point (c # cs) = (c # before, after)
+    using signs rest
+    by (simp add: split_point.simps)
+  then have parse_unsigned (c # cs) = Nothing
+    using parts
+    by (simp add: parse_unsigned.def)
+  then show ?thesis
+    using signs shape
+    by simp
+qed
+
+/// A printed decimal ends with a digit, so it cannot be a sign token.
+lemma parse_sign_decimal:
+  shows parse_sign (show_decimal d) = Nothing
+proof -
+  obtain xs k where digit: k < 10
+                and numeral: show_decimal d = xs ++ [digit_char k]
+    by (rule show_decimal_last)
+  have digit_code: code (digit_char k) = 48 + k
+    by (rule code_digit_char[OF digit])
+  have not_sign: show_decimal d ≠ [c] if sign_code: code c < 48 for c
+  proof
+    assume sign: show_decimal d = [c]
+    have xs ++ [digit_char k] = [] ++ [c]
+      using numeral sign
+      by (simp only: append.simps)
+    then have digit_character: digit_char k = c
+      by (simp only: snoc_injective)
+    have code (digit_char k) < 48
+      by (simp only: digit_character sign_code)
+    then show ⊥
+      using digit_code
+      by omega
+  qed
+  have code '+' < 48 ∧ code '-' < 48
+    by compute
+  then have show_decimal d ≠ "+" ∧ show_decimal d ≠ "-"
+    by (iprover only: not_sign)
+  then show ?thesis
+    by (simp add: parse_sign.def)
+qed
+
+/// The tokens of an expression are plain when its variables are names.
+lemma plain_show_form:
+  assumes names: ∀v a. (v, a) ∈ p ⇒ lift (is_name v)
+      and token: w ∈ show_form p
+    shows lift (plain_token w)
+proof -
+  obtain term where term: term ∈ p
+                and member: w ∈ show_term term
+    using token
+    by (auto simp add: show_form.def member_concat list.member_map)
+  obtain v a where pair: term = (v, a)
+    by (cases term) auto
+  have lift (plain_token v)
+    using names term pair plain_name
+    by auto
+  then show ?thesis
+    using member pair plain_keywords plain_show_decimal
+    by (cases a <? 0) auto
+qed
+
+/// Reading written tokens.
+section Round trip
+
+/// Reading the tokens of an expression, at the start or after a term, gives
+/// the expression back when its variables are names.
+lemma read_terms_show_form:
+  assumes names: ∀v a. (v, a) ∈ p ⇒ lift (is_name v)
+      and opening: s = Start ∨ s = Between
+    shows read_terms s (show_form p) = Just p
+using names opening
+proof (induct p arbitrary: s)
+  case Nil
+  then show ?case
+    by (auto simp add: show_form.def)
+next
+  case (Cons term rest place)
+  obtain v a where term: term = (v, a)
+    by (cases term) auto
+  have name: lift (is_name v)
+    using Cons.prems term
+    by auto
+  then have named: is_name v = True
+    by (simp add: true_iff)
+  have later: read_terms Between (show_form rest) = Just rest
+    using Cons.prems Cons.IH
+    by auto
+  have allowed: sign_allowed place = True
+    using Cons.prems
+    by auto
+  have variable: read_terms (Scaled a) (v # show_form rest) = Just ((v, a) # rest)
+    using name named later
+    by (simp add: parse_sign_name parse_decimal_name)
+  show ?case
+  proof (cases a <? 0)
+    case True
+    have read_terms (Signed True) (show_decimal (-a) # v # show_form rest) = Just ((v, a) # rest)
+      using variable
+      by (simp add: parse_sign_decimal parse_show_decimal signed.def)
+    then show ?thesis
+      using allowed term True literal_tokens
+      by (simp add: show_form.def)
+  next
+    case False
+    have read_terms (Signed False) (show_decimal a # v # show_form rest) = Just ((v, a) # rest)
+      using variable
+      by (simp add: parse_sign_decimal parse_show_decimal signed.def)
+    then show ?thesis
+      using allowed term False literal_tokens
+      by (simp add: show_form.def)
+  qed
+qed
+
+/// A printed expression is empty or begins with a sign.
+lemma show_form_head:
+  shows show_form p = [] ∨ (∃ws. show_form p = "+" # ws ∨ show_form p = "-" # ws)
+proof (cases p)
+  case Nil
+  then show ?thesis
+    by (simp add: show_form.def)
+next
+  case (Cons term rest)
+  obtain v a where term = (v, a)
+    by (cases term) auto
+  then show ?thesis
+    using Cons
+    by (cases a <? 0) (auto simp add: show_form.def)
+qed
+
+/// A line beginning with `+`, `-` or `<=` has no label.
+lemma strip_label_signed:
+  assumes head: w = "+" ∨ w = "-" ∨ w = "<="
+    shows strip_label (w # ws) = w # ws
+using head literal_tokens
+by auto
+
+/// Reading the row of a constraint that is not strict gives the constraint
+/// back when its variables are names.
+lemma parse_show_row:
+  assumes names: ∀v a. (v, a) ∈ form c ⇒ lift (is_name v)
+      and nonstrict: strict c = False
+    shows parse_row (show_row c) = Just [c]
+proof -
+  have unlabelled: strip_label (show_row c) = show_row c
+    using show_form_head[of (form c)] strip_label_signed
+    by (auto simp add: show_row.def)
+  have terms: read_terms Start (show_form (form c)) = Just (form c)
+    using names
+    by (simp add: read_terms_show_form)
+  have constraint: at_most (form c) (Inequalities.bound c) = c
+    using nonstrict
+    by (cases c) (simp add: at_most.def)
+  have reverse (show_row c) = show_decimal (Inequalities.bound c) # "<=" # reverse (show_form (form c))
+    by (simp add: show_row.def)
+  then show ?thesis
+    using unlabelled terms constraint literal_tokens
+    by (simp add: parse_row.def parse_show_decimal relate.def)
+qed
+
+/// The row of a constraint has at least two tokens.
+lemma show_row_long:
+  obtains x y rest where show_row c = x # y # rest
+proof (cases show_form (form c))
+  case Nil
+  then show ?thesis
+    using that
+    by (simp add: show_row.def)
+next
+  case (Cons x xs)
+  then show ?thesis
+    using that
+    by (cases xs) (auto simp add: show_row.def)
+qed
+
+/// Reading the free line of a name.
+lemma parse_bound_free:
+  assumes name: lift (is_name v)
+    shows parse_bound [v; "free"] = Just (v, True, [])
+proof -
+  have named: is_name v = True
+    using name
+    by (simp add: true_iff)
+  show ?thesis
+    using literal_tokens
+    by (simp only: parse_bound.simps named; simp)
+qed
+
+/// Splitting the printed text recovers the original nonempty lines of
+/// plain tokens. The printer adds a space after each token and a line feed after each line.
+lemma lines_terminated:
+  assumes plain: ∀l w. l ∈ L ⇒ w ∈ l ⇒ lift (plain_token w)
+      and occupied: ∀l. l ∈ L ⇒ l ≠ []
+    shows lines (write_lines L) = L
+proof -
+  have tokens: ∀l w. l ∈ L ⇒ w ∈ l ⇒ lift (is_token w)
+    using plain
+    by (auto simp add: plain_token.def)
+  have uncommented: take_while (λw. notb (comment_token w)) l = l if line: l ∈ L for l
+  proof -
+    have ∀w ← l. lift (notb (comment_token w))
+      using plain line
+      by (auto simp add: all_member plain_token.def)
+    then show ?thesis
+      by (rule take_while_passing)
+  qed
+  have [take_while (λw. notb (comment_token w)) l | l ← L] = L
+    using uncommented
+    by (induct L) auto
+  then show ?thesis
+    using occupied
+    by (simp add: lines.def token_lines_write[OF tokens occupied] filter_all)
+qed
+
+/// The objective line of a direction is plain and reads back as the
+/// direction.
+lemma sense_keyword_facts:
+  shows lift (plain_token (sense_keyword s)) ∧ parse_sense [sense_keyword s] = Just s
+proof -
+  have parse_sense ["Minimize"] = Just Minimise ∧ parse_sense ["Maximize"] = Just Maximise
+    by compute
+  then show ?thesis
+    using plain_keywords
+    by (cases s) auto
+qed
+
+/// The line of an objective is its nonempty expression.
+lemma objective_line:
+  assumes line: l ∈ objective_lines p
+    shows l = show_form p ∧ l ≠ []
+proof (cases p)
+  case Nil
+  then show ?thesis
+    using line
+    by simp
+next
+  case (Cons term rest)
+  obtain v a where term = (v, a)
+    by (cases term) auto
+  then show ?thesis
+    using line Cons
+    by (cases a <? 0) (auto simp add: show_form.def)
+qed
+
+/// Splitting the text of a programme whose variables are names gives its
+/// lines of tokens back.
+lemma lines_show_lp:
+  assumes names: ∀v. v ∈ names P ⇒ lift (is_name v)
+    shows lines (show_lp P) = lp_lines P
+proof -
+  have cost_names: ∀v a. (v, a) ∈ cost P ⇒ lift (is_name v)
+    using names member_names_cost
+    by auto
+  have row_names: ∀v a. (v, a) ∈ form c ⇒ lift (is_name v) if constraint: c ∈ constraints P for c
+    using names member_names_constraint[OF constraint]
+    by auto
+  have row: lift (plain_token w) if constraint: c ∈ constraints P and token: w ∈ show_row c for c w
+  proof -
+    have w ∈ show_form (form c) ∨ w = "<=" ∨ w = show_decimal (Inequalities.bound c)
+      using token
+      by (simp add: show_row.def)
+    then show ?thesis
+      using plain_show_form[OF row_names[OF constraint]] plain_keywords plain_show_decimal
+      by auto
+  qed
+  have plain: ∀l w. l ∈ lp_lines P ⇒ w ∈ l ⇒ lift (plain_token w)
+    using sense_keyword_facts objective_line plain_show_form[OF cost_names] plain_keywords row plain_name names
+    by (auto simp only: lp_lines.def member_append member_cons member_nil list.member_map)
+  have row_occupied: show_row c ≠ [] for c
+  proof -
+    obtain x y rest where shape: show_row c = x # y # rest
+      by (rule show_row_long)
+    show ?thesis
+      by (simp only: shape list.distinct)
+  qed
+  have occupied: ∀l. l ∈ lp_lines P ⇒ l ≠ []
+    using objective_line row_occupied
+    by (auto simp only: lp_lines.def member_append member_cons member_nil list.member_map list.distinct)
+  show ?thesis
+    using lines_terminated[OF plain occupied]
+    by (simp only: show_lp.def)
+qed
+
+/// The keyword lines of a written programme separate its objective, rows
+/// and bounds.
+lemma parse_lp_lines:
+  fixes P : programme string decimal
+  shows parse_lines (lp_lines P) =
+    assemble (direction P) (objective_lines (cost P)) [show_row c | c ← constraints P] [[v; "free"] | v ← names P]
+proof -
+  define objective where objective = objective_lines (cost P)
+  define rows where rows = [show_row c | c ← constraints P]
+  define bounds where bounds = [[v; "free"] | v ← names P]
+  have shape: lp_lines P =
+      [sense_keyword (direction P)] # (objective ++ ["Subject"; "To"] # (rows ++ ["Bounds"] # (bounds ++ [["End"]])))
+    by (simp add: lp_lines.def objective_def rows_def bounds_def)
+  have subject_stop: (notb (subject_line ["Subject"; "To"])) = False
+    by compute
+  have closing_stop: (notb (closing_line ["Bounds"])) = False
+    by compute
+  have end_stop: (notb (end_line ["End"])) = False
+    by compute
+  have bounds_continue: end_line ["Bounds"] = False
+    by compute
+  have objective_passes: ∀l ← objective. lift (notb (subject_line l))
+  proof -
+    have subject_line l = False if line: l ∈ objective for l
+    proof -
+      have l = show_form (cost P) ∧ l ≠ []
+        using line objective_line
+        by (auto simp add: objective_def)
+      then obtain ws where l = "+" # ws ∨ l = "-" # ws
+        using show_form_head[of (cost P)]
+        by auto
+      then show ?thesis
+        using literal_tokens
+        by (auto simp add: subject_line.def keyword_line.def subject_keywords.def)
+    qed
+    then show ?thesis
+      by (simp add: all_member)
+  qed
+  have rows_pass: ∀l ← rows. lift (notb (closing_line l))
+  proof -
+    have closing_line l = False if line: l ∈ rows for l
+    proof -
+      obtain c where row: l = show_row c
+        using line
+        by (auto simp add: rows_def list.member_map)
+      obtain x y rest where l = x # y # rest
+        using row show_row_long[of c]
+        by blast
+      then show ?thesis
+        by (simp add: closing_line.def end_line.def keyword_line.def end_keywords.def bounds_keywords.def)
+    qed
+    then show ?thesis
+      by (simp add: all_member)
+  qed
+  have bounds_pass: ∀l ← bounds. lift (notb (end_line l))
+    by (auto simp add: all_member bounds_def list.member_map end_line.def keyword_line.def end_keywords.def)
+  have subject: take_while (λl. notb (subject_line l)) (objective ++ ["Subject"; "To"] # (rows ++ ["Bounds"] # (bounds ++ [["End"]]))) =
+      objective ∧
+      drop_while (λl. notb (subject_line l)) (objective ++ ["Subject"; "To"] # (rows ++ ["Bounds"] # (bounds ++ [["End"]]))) =
+      ["Subject"; "To"] # (rows ++ ["Bounds"] # (bounds ++ [["End"]]))
+    by (rule take_drop_while_failing[OF objective_passes subject_stop])
+  have closing: take_while (λl. notb (closing_line l)) (rows ++ ["Bounds"] # (bounds ++ [["End"]])) = rows ∧
+      drop_while (λl. notb (closing_line l)) (rows ++ ["Bounds"] # (bounds ++ [["End"]])) =
+      ["Bounds"] # (bounds ++ [["End"]])
+    by (rule take_drop_while_failing[OF rows_pass closing_stop])
+  have ending: take_while (λl. notb (end_line l)) (bounds ++ [["End"]]) = bounds ∧
+      drop_while (λl. notb (end_line l)) (bounds ++ [["End"]]) = [["End"]]
+    by (rule take_drop_while_failing[OF bounds_pass end_stop])
+  have bound_lines (["Bounds"] # (bounds ++ [["End"]])) = Just bounds
+    using ending bounds_continue
+    by simp
+  then show ?thesis
+    using shape subject closing sense_keyword_facts
+    by (simp add: parse_lines.def objective_def[symmetric] rows_def[symmetric] bounds_def[symmetric])
+qed
+
+/// Reading the line of an objective whose variables are names gives the
+/// objective back.
+lemma read_objective:
+  assumes names: ∀v a. (v, a) ∈ p ⇒ lift (is_name v)
+    shows read_terms Start (strip_label (List.concat (objective_lines p))) = Just p
+proof -
+  have concat: List.concat (objective_lines p) = show_form p
+    by (cases p) (auto simp add: show_form.def)
+  have strip_label (show_form p) = show_form p
+    using show_form_head[of p] strip_label_signed
+    by auto
+  then show ?thesis
+    using concat names
+    by (simp add: read_terms_show_form)
+qed
+
+/// Reading rows that each read back as their constraint gives the
+/// constraints back.
+lemma read_rows:
+  assumes rows: ∀c. c ∈ cs ⇒ parse_row (show_row c) = Just [c]
+    shows all_present [parse_row r | r ← [show_row c | c ← cs]] = Just [[c] | c ← cs]
+using rows
+by (induct cs) auto
+
+/// Reading the free lines of names.
+lemma read_free_bounds:
+  assumes names: ∀v. v ∈ N ⇒ lift (is_name v)
+    shows all_present [parse_bound b | b ← [[v; "free"] | v ← N]] = Just [(v, True, []) | v ← N]
+using names
+by (induct N) (auto simp add: parse_bound_free)
+
+/// Free lines name their variables, free each one, and state nothing.
+lemma free_entries:
+  fixes N : list string
+  shows List.map (λ(v, lowered, cs). v) [(v, True, ([] : list (constraint string decimal))) | v ← N] = N ∧
+    [v | (v, lowered, cs) ← [(v, True, ([] : list (constraint string decimal))) | v ← N], lowered] = N ∧
+    List.concat (List.map (λ(v, lowered, cs). cs) [(v, True, ([] : list (constraint string decimal))) | v ← N]) = []
+by (induct N) auto
+
+/// Assembling the sections of a written programme whose constraints are not
+/// strict and whose variables are names gives the programme back.
+lemma assemble_lp:
+  assumes names: ∀v. v ∈ names P ⇒ lift (is_name v)
+      and nonstrict: ∀c. c ∈ constraints P ⇒ strict c = False
+    shows assemble (direction P) (objective_lines (cost P)) [show_row c | c ← constraints P]
+      [[v; "free"] | v ← names P] = Just P
+proof -
+  obtain cs p d where programme: P = Programme cs p d
+    by (cases P) auto
+  have cost_names: ∀v a. (v, a) ∈ p ⇒ lift (is_name v)
+    using names member_names_cost programme
+    by auto
+  have rows: ∀c. c ∈ cs ⇒ parse_row (show_row c) = Just [c]
+  proof -
+    have parse_row (show_row c) = Just [c] if constraint: c ∈ cs for c
+    proof -
+      have member: c ∈ constraints P
+        using constraint programme
+        by simp
+      have ∀v a. (v, a) ∈ form c ⇒ lift (is_name v)
+        using names member_names_constraint[OF member]
+        by auto
+      then show ?thesis
+        using nonstrict member
+        by (simp add: parse_show_row)
+    qed
+    then show ?thesis
+      by auto
+  qed
+  have distinct: distinct_test (names P) = True
+    by (simp add: names.def true_iff)
+  have concat_rows: List.concat [[c] | c ← cs] = cs
+    by (induct cs) auto
+  show ?thesis
+    using read_objective[OF cost_names] read_rows[OF rows] read_free_bounds[OF names] distinct concat_rows
+      no_defaults[of (names P) (names P)] free_entries[of (names P)]
+    by (simp add: assemble.def with_defaults.def programme)
+qed
+
+/// Reading the text of a programme whose constraints are not strict and
+/// whose variables are names gives the programme back.
+theorem parse_show_lp:
+  assumes names: ∀v. v ∈ names P ⇒ lift (is_name v)
+      and nonstrict: ∀c. c ∈ constraints P ⇒ strict c = False
+    shows parse_lp (show_lp P) = Just P
+by (simp add: parse_lp.def lines_show_lp[OF names] parse_lp_lines assemble_lp[OF names nonstrict])

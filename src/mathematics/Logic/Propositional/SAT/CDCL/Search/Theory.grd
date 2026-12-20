@@ -1,0 +1,119 @@
+/// The search loop with a theory solver: CDCL(T) over the propagator
+/// protocol.
+///
+/// The loop is that of [`theory@Logic.Propositional.SAT.CDCL.Search.Basic`],
+/// with the theory consulted at the points the protocol fixes
+/// ([`theory@Logic.Propositional.SAT.CDCL.Propagator.External`]). Each step
+/// ([`advance`]) first propagates the trail. A conflict refutes the problem
+/// at the root level and is learned from above it
+/// ([`resolve`][`Logic.Propositional.SAT.CDCL.Search.Basic.resolve`]). At the
+/// propagation fixpoint, the unit clauses of new root-level literals are
+/// derived, and the theory takes one step: it assigns a literal it implies,
+/// explains a false one, or drains its requests. While the theory makes
+/// progress the loop propagates again. A quiet theory lets the work that is
+/// due go first, and then a decision: the next assumption of an incremental
+/// call, the theory's suggestion when it gives an open literal, and
+/// otherwise the engine's own. A false assumption ends the search. A
+/// decision that would open a level without an entry on the control stack
+/// fails the search, as in the loop without a theory. When no active
+/// variable is open, the final check decides: an accepted assignment
+/// satisfies the problem, and a refusal adds the theory's requests and the
+/// loop goes on.
+///
+/// Theory literals keep reason `1` until conflict analysis or the unit
+/// clauses at the root level need their reasons. Each of these asks the
+/// theory to explain the literal, through the hook
+/// [`materialise`][`Logic.Propositional.SAT.CDCL.Propagator.External.materialise`].
+/// A theory that breaks its contract makes the step give up. The search
+/// then ends as [`Failed`][`type@Logic.Propositional.SAT.CDCL.Search.Basic.outcome`],
+/// and its answer is unknown. The loop only reaches an outcome, from which
+/// a caller reads the proposed answer and certifies it. The loop runs for a
+/// given number of steps, and the theory may queue at most `budget`
+/// requests at each consultation; the rest wait for the next one.
+///
+/// Backtracking is chronological under the engine's option `chrono`, as in
+/// the loop without a theory. The theory files each literal under the level
+/// whose part of the trail holds it
+/// ([`theory@Logic.Propositional.SAT.CDCL.Propagator.Notify`]), so a literal
+/// assigned out of order, below the current level, leaves its view in step
+/// with the trail. A literal the theory implies is assigned at the current
+/// level, which is at least the level of each literal of its explanation.
+theory Logic.Propositional.SAT.CDCL.Search.Theory where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.Maybe.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+import Logic.Propositional.SAT.CDCL.Incremental.Assumptions as Assumptions
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Propagator
+import Logic.Propositional.SAT.CDCL.Propagator.External as External
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+/// One step of the loop.
+section Steps
+
+/// Follow the theory's step: progress continues the search; a conflict is
+/// resolved; a refutation and an accepted model end it; a breach of the
+/// contract ends it as failed.
+def follow : (solver τ γ → ℕ → solver τ γ) → solver τ γ → External.step → turn τ γ where
+  follow explain s t =
+    (case t of
+       External.Quiet ⇒ Next s
+     | External.Progress ⇒ Next s
+     | External.Conflict c ⇒ resolve explain s c
+     | External.Refuted ⇒ Done (Refuted s)
+     | External.Accepted ⇒ Done (Satisfied s)
+     | External.GiveUp ⇒ Done (Failed s))
+
+/// One step of the search with the theory `p`, which may queue at most
+/// `budget` requests at each consultation. A decision without room on the
+/// control stack fails the step.
+def advance : Propagator.propagator τ γ → ℕ → solver τ γ → turn τ γ where
+  advance p budget s =
+    let explain = External.materialise p in
+    let (s1, c) = propagate s 0 in
+    if 0 <? c then resolve explain s1 c
+    else
+      let s2 = derive_units explain s1 in
+      let (s3, t) = External.theory_step p budget s2 in
+      if notb (t == External.Quiet) then follow explain s3 t
+      else
+        let (s4, busy) = maintain s3 in
+        if busy then Next s4
+        else
+          (let room = Suc (level s4) <? Array.length (control s4) in
+           case Assumptions.next_assumption explain s4 of
+             Assumptions.Assumed s5 ⇒ (if room then Next s5 else Done (Failed s5))
+           | Assumptions.Contradicted s5 ⇒ Done (FalseAssumption s5)
+           | Assumptions.AllHold s5 ⇒
+               (let (s6, hint) = External.decision_hint p s5 in
+                case hint of
+                  Just l ⇒ (if room then Next (decide_literal s6 l) else Done (Failed s6))
+                | Nothing ⇒
+                    let (s7, decided) = decide s6 in
+                    if decided then (if room then Next s7 else Done (Failed s7))
+                    else
+                      let (s8, verdict) = External.final_check p budget s7 in
+                      follow explain s8 verdict))
+
+/// The loop.
+section Loop
+
+/// Search with the theory `p` for at most `k` steps, the theory queuing at
+/// most `budget` requests at each consultation.
+fun run : ℕ → Propagator.propagator τ γ → ℕ → solver τ γ → outcome τ γ where
+  run Zero _ _ s = Exhausted s |
+  run (Suc k) p budget s =
+    if inconsistent s then Refuted s
+    else
+      (case advance p budget s of
+         Next s1 ⇒ run k p budget s1
+       | Done o ⇒ o)

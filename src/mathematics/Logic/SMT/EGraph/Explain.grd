@@ -1,0 +1,324 @@
+/// Explaining the equations of the E-graph as checkable congruence proofs.
+///
+/// Every merge adds an edge to the proof forest of the E-graph, justified by
+/// an assigned literal or by the congruence of its two ends. Two nodes of
+/// one class lie in one tree, and the path between them through their
+/// nearest common ancestor explains their equation (Nieuwenhuis and
+/// Oliveras): a literal edge cites the literal's equation as a hypothesis,
+/// reversed if need be, and a congruence edge applies congruence to proofs
+/// of its argument equations. [`explain`] writes the explanation as a proof
+/// of `Logic.Congruence.Proof`, the leaf of the `Congruence` lemmas of SMT
+/// certificates, whose last step concludes the equation asked for.
+///
+/// A literal is cited once, as the hypothesis `Given (offset + i)` for the
+/// `i`-th literal of the explanation, which is the position of its negation
+/// in the clause the core builds; the core supplies the equation each
+/// literal asserts (`hypothesis`): an equation atom its two sides, and a
+/// Boolean atom its node with $\top$ (node 0) when true and $\bot$ (node 1)
+/// when false. Proofs of equations already proved are cited again rather
+/// than repeated. The argument equations of a congruence edge were proved
+/// before the edge was added, so explaining them first is well founded; the
+/// explanation runs on an explicit stack, each equation being visited once
+/// to schedule its argument equations and once to prove it, within an
+/// explicit fuel. Nothing here is proved: a proof the checker rejects is
+/// merely useless, and one built from a missing argument proof is marked
+/// unsound and not returned.
+theory Logic.SMT.EGraph.Explain where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Product.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Congruence.Proof
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Query
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Explanations under construction.
+section Explanations
+
+/// A proof under construction, with the literals it cites.
+structure explanation = Explanation
+  /// The steps so far.
+  steps : Vector.vector step,
+  /// The literals cited, in order of first citation; the `i`-th is cited
+  /// as `Given (offset + i)`.
+  literals : HashMap.hash_map ℕ ℕ,
+  /// The step concluding each ordered pair of nodes proved equal.
+  proved : HashMap.hash_map (ℕ × ℕ) ℕ,
+  /// The position of the first literal's hypothesis.
+  offset : ℕ,
+  /// Whether every congruence step found the proofs of its arguments.
+  sound : bool
+
+/// Add a step, giving its position.
+fun add_step : explanation → step → explanation × ℕ where
+  add_step (Explanation steps literals proved offset sound) s =
+    (let k = Vector.size steps in
+     (Explanation (Vector.push steps s) literals proved offset sound, k))
+
+/// The step concluding the hypothesis of the literal `l`, citing it.
+fun cite : explanation → ℕ → explanation × ℕ where
+  cite (Explanation steps literals proved offset sound) l =
+    (let (i, literals') = HashMap.find_or_insert literals l Zero in
+     add_step (Explanation steps literals' proved offset sound) (Given (offset + i)))
+
+/// The position of a step concluding `x = y`, if one has been recorded for
+/// the pair.
+def proof_of : explanation → ℕ → ℕ → maybe ℕ where
+  proof_of ex x y = HashMap.lookup (proved ex) (x, y)
+
+/// Record that the step `k` concludes `x = y`.
+fun remember : explanation → ℕ → ℕ → ℕ → explanation where
+  remember (Explanation steps literals proved offset sound) x y k =
+    Explanation steps literals (HashMap.insert proved (x, y) k) offset sound
+
+/// Mark the explanation unsound.
+fun spoil : explanation → explanation where
+  spoil (Explanation steps literals proved offset _) =
+    Explanation steps literals proved offset False
+
+/// Edges and paths.
+section Paths
+
+/// The forest parent of a node, as a code.
+def parent_code : egraph → ℕ → ℕ where
+  parent_code g x = entry (parent (forest g)) x
+
+/// The number `d` plus the number of edges from `x` to the root of its
+/// tree, counting at most `remaining` edges.
+fun depth_from : egraph → ℕ → ℕ → ℕ → ℕ where
+  depth_from _ _ d Zero = d |
+  depth_from g x d (Suc remaining) =
+    (case parent_code g x of Zero ⇒ d | Suc p ⇒ depth_from g p (Suc d) remaining)
+
+/// The number of edges from `x` to the root of its tree, at most
+/// `remaining`.
+def depth : egraph → ℕ → ℕ → ℕ where
+  depth g x remaining = depth_from g x Zero remaining
+
+/// The ancestor `k` edges above `x`, or the root on the way.
+fun climb : egraph → ℕ → ℕ → ℕ where
+  climb _ x Zero = x |
+  climb g x (Suc k) = (case parent_code g x of Zero ⇒ x | Suc p ⇒ climb g p k)
+
+/// The number `c` plus the number of edges `x` and `y`, at equal depths
+/// in one tree, climb together before they meet, counting at most
+/// `remaining` of them.
+fun meet_from : egraph → ℕ → ℕ → ℕ → ℕ → ℕ where
+  meet_from _ _ _ c Zero = c |
+  meet_from g x y c (Suc remaining) =
+    (if x == y then c
+     else
+       (case parent_code g x of
+          Zero ⇒ c
+        | Suc p ⇒
+            (case parent_code g y of
+               Zero ⇒ c
+             | Suc q ⇒ meet_from g p q (Suc c) remaining)))
+
+/// The number of edges `x` and `y`, at equal depths in one tree, climb
+/// together before they meet, at most `remaining`.
+def meet : egraph → ℕ → ℕ → ℕ → ℕ where
+  meet g x y remaining = meet_from g x y Zero remaining
+
+/// The `k` edges above `x`, each with its two ends and its justification.
+fun edges : egraph → ℕ → ℕ → list (ℕ × ℕ × ℕ) where
+  edges _ _ Zero = [] |
+  edges g x (Suc k) =
+    (case parent_code g x of
+       Zero ⇒ []
+     | Suc p ⇒ (x, p, entry (justification (forest g)) x) # edges g p k)
+
+/// The edges from `u` and from `v` up to their nearest common ancestor.
+def paths : egraph → ℕ → ℕ → list (ℕ × ℕ × ℕ) × list (ℕ × ℕ × ℕ) where
+  paths g u v =
+    (let n = Array.length (root (classes g)) in
+     let du = depth g u n in
+     let dv = depth g v n in
+     let u' = climb g u (du - dv) in
+     let v' = climb g v (dv - du) in
+     let c = meet g u' v' n in
+     (edges g u (du - dv + c), edges g v (dv - du + c)))
+
+/// The argument equations a list of edges calls for: the pairs of
+/// different corresponding arguments of the ends of its congruence edges.
+fun obligations : table → list (ℕ × ℕ × ℕ) → list (ℕ × ℕ) where
+  obligations _ [] = [] |
+  obligations terms ((x, p, j) # rest) =
+    (if j == Zero then
+       filter (λ(a, b). notb (a == b)) (zip (arguments_of terms x) (arguments_of terms p))
+         ++ obligations terms rest
+     else obligations terms rest)
+
+/// Steps.
+section Steps
+
+/// The steps concluding the argument equations `xs = ys`, position by
+/// position: a reflexivity for equal arguments, and otherwise a recorded
+/// proof, reversed if it was recorded the other way round.
+fun argument_steps : explanation → list ℕ → list ℕ → explanation × list ℕ where
+  argument_steps ex [] _ = (ex, []) |
+  argument_steps ex (_ # _) [] = (spoil ex, []) |
+  argument_steps ex (x # xs) (y # ys) =
+    (let (ex1, k) =
+       (if x == y then add_step ex (Reflexive x)
+        else
+          (case proof_of ex x y of
+             Just k ⇒ (ex, k)
+           | Nothing ⇒
+               (case proof_of ex y x of
+                  Just k ⇒ add_step ex (Symmetric k)
+                | Nothing ⇒ add_step (spoil ex) (Reflexive x)))) in
+     let (ex2, ks) = argument_steps ex1 xs ys in
+     (ex2, k # ks))
+
+/// The step concluding `x = p` for the forest edge from `x` to `p` with the
+/// justification `j`: congruence over the argument equations, or the
+/// hypothesis of the literal `j - 1`, reversed when it asserts `p = x`.
+def edge_step : explanation → table → (ℕ → ℕ × ℕ) → ℕ → ℕ → ℕ → explanation × ℕ where
+  edge_step ex terms hypothesis x p j =
+    (case j of
+       Zero ⇒
+         (let (ex1, ks) = argument_steps ex (arguments_of terms x) (arguments_of terms p) in
+          add_step ex1 (Congruent x p ks))
+     | Suc l ⇒
+         (let (ex1, k) = cite ex l in
+          if hypothesis l == (x, p) then (ex1, k) else add_step ex1 (Symmetric k)))
+
+/// The step concluding the equation from the start of a path to its end,
+/// chaining the edge steps to the step `previous` concluding the equation
+/// up to the path's start, if any.
+fun chain_steps :
+    explanation → table → (ℕ → ℕ × ℕ) → maybe ℕ → list (ℕ × ℕ × ℕ) → explanation × maybe ℕ where
+  chain_steps ex _ _ previous [] = (ex, previous) |
+  chain_steps ex terms hypothesis previous ((x, p, j) # rest) =
+    (let (ex1, k) = edge_step ex terms hypothesis x p j in
+     let (ex2, c) =
+       (case previous of Nothing ⇒ (ex1, k) | Just c ⇒ add_step ex1 (Transitive c k)) in
+     chain_steps ex2 terms hypothesis (Just c) rest)
+
+/// Prove `u = v` from the two paths to their nearest common ancestor,
+/// whose argument equations are proved, and record the proof.
+def prove_pair : explanation → egraph → table → (ℕ → ℕ × ℕ) → ℕ → ℕ → explanation where
+  prove_pair ex g terms hypothesis u v =
+    (let (up, down) = paths g u v in
+     let (ex1, cu) = chain_steps ex terms hypothesis Nothing up in
+     let (ex2, cv) = chain_steps ex1 terms hypothesis Nothing down in
+     let (ex3, k) =
+       (case cu of
+          Nothing ⇒
+            (case cv of
+               Nothing ⇒ add_step ex2 (Reflexive u)
+             | Just b ⇒ add_step ex2 (Symmetric b))
+        | Just a ⇒
+            (case cv of
+               Nothing ⇒ (ex2, a)
+             | Just b ⇒
+                 (let (ex4, r) = add_step ex2 (Symmetric b) in add_step ex4 (Transitive a r)))) in
+     remember ex3 u v k)
+
+/// The driver.
+section Driver
+
+/// Whether `x = y` or `y = x` has a recorded proof.
+def known : explanation → ℕ → ℕ → bool where
+  known ex x y = (is_justb (proof_of ex x y) || is_justb (proof_of ex y x))
+
+/// Push the equations `x = y` not yet proved onto the stack, to be
+/// scheduled.
+fun schedule : explanation → Vector.vector ℕ → list (ℕ × ℕ) → Vector.vector ℕ where
+  schedule _ stack [] = stack |
+  schedule ex stack ((x, y) # rest) =
+    (if known ex x y then schedule ex stack rest
+     else schedule ex (Vector.push (Vector.push (Vector.push stack x) y) Zero) rest)
+
+/// Run the stack, at most `remaining` visits: an equation visited the first
+/// time is pushed back to be proved, above the argument equations its
+/// paths call for; visited the second time, it is proved.
+fun run : explanation → egraph → table → (ℕ → ℕ × ℕ) → Vector.vector ℕ → ℕ → maybe explanation where
+  run _ _ _ _ _ Zero = Nothing |
+  run ex g terms hypothesis stack (Suc remaining) =
+    (let n = Vector.size stack in
+     let u = default Zero (Vector.get stack (n - 3)) in
+     let v = default Zero (Vector.get stack (n - 2)) in
+     let phase = default Zero (Vector.get stack (n - 1)) in
+     if n <? 3 then Just ex
+     else
+       (let rest = Vector.truncate stack (n - 3) in
+        if known ex u v then run ex g terms hypothesis rest remaining
+        else if phase == Zero then
+          (let (up, down) = paths g u v in
+           let calls = obligations terms up ++ obligations terms down in
+           let again = Vector.push (Vector.push (Vector.push rest u) v) 1 in
+           run ex g terms hypothesis (schedule ex again calls) remaining)
+        else run (prove_pair ex g terms hypothesis u v) g terms hypothesis rest remaining))
+
+/// Explain the equation `a = b` of two nodes of one class: the literals
+/// cited, in order, and the proof, whose last step concludes `a = b` from
+/// the hypotheses `Given (offset + i)` for the `i`-th literal, each
+/// asserting the equation `hypothesis` gives it. `Nothing` when the fuel
+/// runs out or an argument equation has no proof.
+def explain : egraph → table → (ℕ → ℕ × ℕ) → ℕ → ℕ → ℕ → ℕ → maybe (list ℕ × list step) where
+  explain g terms hypothesis a b offset fuel =
+    (let start = Explanation Vector.empty HashMap.empty HashMap.empty offset True in
+     let stack = Vector.push (Vector.push (Vector.push Vector.empty a) b) Zero in
+     case run start g terms hypothesis stack fuel of
+       Nothing ⇒ Nothing
+     | Just (Explanation steps literals _ _ sound) ⇒
+         (let cited = List.map (λ(l, _). l) (HashMap.entries literals) in
+          if sound then Just (cited, Vector.to_list steps) else Nothing))
+
+/// A step concluding `x = y`: its recorded proof, or the reverse of a
+/// recorded proof of `y = x`.
+def proof_either : explanation → ℕ → ℕ → explanation × maybe ℕ where
+  proof_either ex x y =
+    (case proof_of ex x y of
+       Just k ⇒ (ex, Just k)
+     | Nothing ⇒
+         (case proof_of ex y x of
+            Nothing ⇒ (ex, Nothing)
+          | Just k ⇒ (let (ex1, r) = add_step ex (Symmetric k) in (ex1, Just r))))
+
+/// Explain the equation `a = b` of two nodes of different classes through
+/// the hypothesis at the position `h`, for `a` and `c` of one class and `d`
+/// and `b` of the other: the literals cited and the proof, which chains
+/// `a = c`, the hypothesis `c = d`, or `d = c` reversed when `reversed`,
+/// and `d = b`. The `i`-th literal cited is the hypothesis
+/// `Given (offset + i)`, as for [`explain`].
+def explain_across :
+    egraph → table → (ℕ → ℕ × ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → bool → ℕ → ℕ →
+    maybe (list ℕ × list step) where
+  explain_across g terms hypothesis a c d b h reversed offset fuel =
+    (let start = Explanation Vector.empty HashMap.empty HashMap.empty offset True in
+     let pairs = Vector.push (Vector.push (Vector.push Vector.empty a) c) Zero in
+     let stack = Vector.push (Vector.push (Vector.push pairs d) b) Zero in
+     case run start g terms hypothesis stack fuel of
+       Nothing ⇒ Nothing
+     | Just ex ⇒
+         (let (ex1, first) = proof_either ex a c in
+          let (ex2, second) = proof_either ex1 d b in
+          case first of
+            Nothing ⇒ Nothing
+          | Just i ⇒
+              (case second of
+                 Nothing ⇒ Nothing
+               | Just j ⇒
+                   (let (ex3, given) = add_step ex2 (Given h) in
+                    let (ex4, bridge) =
+                      (if reversed then add_step ex3 (Symmetric given) else (ex3, given)) in
+                    let (ex5, left) = add_step ex4 (Transitive i bridge) in
+                    let (ex6, _) = add_step ex5 (Transitive left j) in
+                    let cited = List.map (λ(l, _). l) (HashMap.entries (literals ex6)) in
+                    if sound ex6 then Just (cited, Vector.to_list (steps ex6)) else Nothing))))

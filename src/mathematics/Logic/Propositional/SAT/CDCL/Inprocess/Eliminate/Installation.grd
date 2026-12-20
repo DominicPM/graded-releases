@@ -1,0 +1,494 @@
+/// Installing resolvents and removing the clauses of a pivot.
+///
+/// The arena keeps the literals of deleted clauses for model
+/// reconstruction. A resolvent either occupies its own slot
+/// or awaits propagation as a unit or empty clause.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Installation where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Prefix
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Allocation as Allocation
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Basic
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+import Logic.Propositional.SAT.CDCL.Inprocess.Reconstruct as Reconstruct
+open import Logic.Propositional.SAT.CDCL.Inprocess.Subsume.Models
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Propagate.Saturation
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+section Removing the parents
+
+/// Weakening marks exactly the specified slots as garbage.
+/// Reconstruction can still read all their original literals.
+theorem weaken_frame:
+  assumes formed: Layout.well_formed a
+      and listed: ∀r. r ∈ rs ⇒ r ∈ Layout.references a
+      and run: weaken rs x a e = (b, f)
+    shows Layout.well_formed b ∧ Layout.references b = Layout.references a ∧
+      (∀r. r ∈ Layout.references a ⇒ Arena.literals b r = Arena.literals a r ∧
+        Arena.redundant b r = Arena.redundant a r ∧
+        (¬lift (Arena.garbage b r) ⇔ ¬lift (Arena.garbage a r) ∧ r ∉ rs)) ∧
+      (supported (with_arena a s) (assigned s) (assigned s) ⇒
+        supported (with_arena b s) (assigned s) (assigned s))
+using formed listed run
+proof (induct rs arbitrary: a e)
+  case Nil
+  then show ?case
+    by auto
+next
+  case (Cons r rest a0 e0)
+  note formed_0 = Cons.prems(1)
+  let ?u = Arena.mark_garbage a0 r
+  let ?e = Reconstruct.push e0 x (Arena.literals a0 r) (Arena.identifier a0 r)
+  have member: r ∈ Layout.references a0
+    using Cons.prems(2)
+    by simp
+  have formed_u: Layout.well_formed ?u
+      and refs: Layout.references ?u = Layout.references a0
+    using Headers.mark_garbage_keeps[OF formed_0 member member]
+    by simp
+  have later: ∀q. q ∈ rest ⇒ q ∈ Layout.references ?u
+    using Cons.prems(2) refs
+    by auto
+  have step: weaken rest x ?u ?e = (b, f)
+    using Cons.prems(3)
+    by simp
+  note tail = Cons.IH[OF formed_u later step]
+  have preserved: Arena.literals b q = Arena.literals a0 q ∧
+      Arena.redundant b q = Arena.redundant a0 q ∧
+      (¬lift (Arena.garbage b q) ⇔ ¬lift (Arena.garbage a0 q) ∧ q ∉ r # rest)
+      if listed_q: q ∈ Layout.references a0 for q
+  proof -
+    have kept: Arena.literals b q = Arena.literals ?u q ∧
+        Arena.redundant b q = Arena.redundant ?u q ∧
+        (¬lift (Arena.garbage b q) ⇔ ¬lift (Arena.garbage ?u q) ∧ q ∉ rest)
+      using tail listed_q refs
+      by auto
+    show ?thesis
+      using kept Headers.mark_garbage_keeps[OF formed_0 member listed_q]
+        Headers.garbage_mark_garbage[OF formed_0 member listed_q]
+      by (cases (q == r); auto)
+  qed
+  have retained: supported (with_arena b s) (assigned s) (assigned s)
+      if before: supported (with_arena a0 s) (assigned s) (assigned s)
+    using support_mark_garbage[OF formed_0 member before] tail
+    by blast
+  show ?case
+    using tail refs preserved retained
+    by auto
+qed
+
+section Installing the resolvents
+
+/// The old slots, including garbage, retain their original
+/// contents. Every new slot holds a live irredundant clause.
+def installed : Arena.arena → Arena.arena → list (list ℕ × ℕ × ℕ) →
+    list (list ℕ × ℕ) → list ℕ → prop where
+  installed a b found short added =
+    Layout.well_formed b ∧
+    (∀r. r ∈ Layout.references b ⇔ r ∈ Layout.references a ∨ r ∈ added) ∧
+    (∀r. r ∈ Layout.references a ⇒ Arena.literals b r = Arena.literals a r ∧
+      Arena.redundant b r = Arena.redundant a r ∧ Arena.garbage b r = Arena.garbage a r) ∧
+    (∀r. r ∈ added ⇒ r ∉ Layout.references a ∧ Arena.redundant b r = False ∧
+      ¬lift (Arena.garbage b r) ∧ 2 ≤ length (Arena.literals b r) ∧
+      ∃c d. (Arena.literals b r, c, d) ∈ found) ∧
+    (∀ls i. (ls, i) ∈ short ⇒ length ls ≤ 1 ∧ ∃c d. (ls, c, d) ∈ found) ∧
+    ∀ls c d. (ls, c, d) ∈ found ⇒
+      (∃r. r ∈ added ∧ Arena.literals b r = ls) ∨ ∃i. (ls, i) ∈ short
+
+/// Every earlier reference and its clause data are unchanged.
+lemma installed_old:
+  assumes stored: installed a b found short added
+      and listed: r ∈ Layout.references a
+    shows r ∈ Layout.references b ∧ Arena.literals b r = Arena.literals a r ∧
+      Arena.redundant b r = Arena.redundant a r ∧ Arena.garbage b r = Arena.garbage a r
+using stored listed
+by (simp add: installed.def)
+
+/// Every new slot holds one of the computed resolvents.
+lemma installed_new:
+  assumes stored: installed a b found short added
+      and listed: r ∈ added
+    shows r ∈ Layout.references b ∧ r ∉ Layout.references a ∧ Arena.redundant b r = False ∧
+      ¬lift (Arena.garbage b r) ∧ 2 ≤ length (Arena.literals b r) ∧
+      ∃c d. (Arena.literals b r, c, d) ∈ found
+using stored listed
+by (simp add: installed.def)
+
+/// A resolvent is either stored in a new slot or set aside.
+lemma installed_resolvent:
+  assumes stored: installed a b found short added
+      and member: (ls, c, d) ∈ found
+    shows (∃r. r ∈ added ∧ Arena.literals b r = ls) ∨ ∃i. (ls, i) ∈ short
+using stored member
+by (auto simp: installed.def)
+
+/// A short resolvent needs an identifier but no arena slot.
+lemma install_short:
+  assumes before: installed a b found short added
+      and small: length ls ≤ 1
+    shows installed a b ((ls, c, d) # found) ((ls, i) # short) added
+using before small
+by (auto simp: installed.def)
+
+/// The new slot begins at the old arena limit, beyond every
+/// earlier reference.
+lemma allocated_fresh:
+  assumes formed: Layout.well_formed a
+      and allocated: Arena.allocate a i flag g ls = (b, r)
+    shows r ∉ Layout.references a
+proof
+  assume member: r ∈ Layout.references a
+  have ends: Arena.next a r ≤ Arena.limit a
+    using Layout.reference_inside[OF formed member]
+    by simp
+  show ⊥
+    using ends Layout.next_above[of a r] Allocation.allocate_reference[OF allocated]
+    by (simp add: Arena.header_words.def; omega)
+qed
+
+/// A long resolvent occupies a fresh irredundant slot.
+lemma install_long:
+  assumes before: installed a b found short added
+      and long: 2 ≤ length ls
+      and allocated: Arena.allocate b i False 0 ls = (u, r)
+    shows installed a u ((ls, c, d) # found) short (r # added)
+proof -
+  have formed: Layout.well_formed b
+      and refs: ∀q. q ∈ Layout.references b ⇔ q ∈ Layout.references a ∨ q ∈ added
+    using before
+    by (simp add: installed.def)
+  have formed_u: Layout.well_formed u
+      and slots: Layout.references u = Layout.references b ++ [r]
+    using Allocation.well_formed_allocate[OF formed allocated]
+    by simp
+  have fresh: r ∉ Layout.references a
+    using refs allocated_fresh[OF formed allocated]
+    by auto
+  have current: ∀q. q ∈ Layout.references u ⇔ q ∈ Layout.references a ∨ q ∈ r # added
+    using slots refs
+    by auto
+  have same: Arena.literals u q = Arena.literals b q ∧ Arena.redundant u q = Arena.redundant b q ∧
+      Arena.garbage u q = Arena.garbage b q if listed: q ∈ Layout.references b for q
+    using Allocation.allocate_old[OF formed allocated listed]
+    by (simp add: Arena.garbage.def Arena.redundant.def)
+  have old: Arena.literals u q = Arena.literals a q ∧ Arena.redundant u q = Arena.redundant a q ∧
+      Arena.garbage u q = Arena.garbage a q if listed: q ∈ Layout.references a for q
+  proof -
+    have prior: q ∈ Layout.references b
+      using listed refs
+      by simp
+    show ?thesis
+      using installed_old[OF before listed] same[OF prior]
+      by simp
+  qed
+  have live: ¬lift (Arena.garbage u r) ∧ Arena.redundant u r = False ∧ Arena.literals u r = ls
+    using Allocation.header_allocate[OF allocated] Allocation.literals_allocate[OF allocated]
+    by (simp add: Arena.garbage.def Arena.redundant.def)
+  let ?all = (ls, c, d) # found
+  have new: q ∉ Layout.references a ∧ Arena.redundant u q = False ∧ ¬lift (Arena.garbage u q) ∧
+      2 ≤ length (Arena.literals u q) ∧ ∃x y. (Arena.literals u q, x, y) ∈ ?all
+      if listed: q ∈ r # added for q
+  proof (cases (q = r))
+    case True
+    show ?thesis
+      using True live fresh long
+      by auto
+  next
+    case False
+    have previous: q ∈ added
+      using listed False
+      by simp
+    have prior: q ∈ Layout.references b
+      using previous refs
+      by simp
+    show ?thesis
+      using installed_new[OF before previous] same[OF prior]
+      by auto
+  qed
+  have pending: ∀ks j. (ks, j) ∈ short ⇒ length ks ≤ 1 ∧ ∃x y. (ks, x, y) ∈ ?all
+    using before
+    by (auto simp: installed.def)
+  have carried: (∃q. q ∈ r # added ∧ Arena.literals u q = ks) ∨ ∃j. (ks, j) ∈ short
+      if result: (ks, x, y) ∈ found for ks x y
+  proof -
+    have kept: Arena.literals u q = Arena.literals b q if earlier: q ∈ added for q
+    proof -
+      have prior: q ∈ Layout.references b
+        using earlier refs
+        by simp
+      show ?thesis
+        using same[OF prior]
+        by simp
+    qed
+    show ?thesis
+      using installed_resolvent[OF before result] kept
+      by auto
+  qed
+  have complete: ∀ks x y. (ks, x, y) ∈ ?all ⇒
+      (∃q. q ∈ r # added ∧ Arena.literals u q = ks) ∨ ∃j. (ks, j) ∈ short
+    using carried live
+    by auto
+  show ?thesis
+    using formed_u current old new pending complete
+    by (simp add: installed.def)
+qed
+
+/// The pending and installed lists grow together as the solver
+/// processes the resolvents in reverse order.
+lemma add_resolvents_installed:
+  assumes before: installed a (arena s) previous short added
+      and run: add_resolvents found s lists short added = (t, lists1, short1, added1)
+    shows installed a (arena t) (reverse found ++ previous) short1 added1 ∧
+      active t = active s ∧ extension t = extension s
+using before run
+proof (induct found arbitrary: s lists short added previous)
+  case Nil
+  then show ?case
+    by auto
+next
+  case (Cons entry rest s0 lists0 short0 added0 prior)
+  obtain ls c d where split: entry = (ls, c, d)
+    by (cases entry; auto)
+  let ?i = next_id s0
+  let ?u = with_next_id (Suc ?i) (with_log (Proof.add_derived (log s0) ?i ls [c; d]) s0)
+  have current: installed a (arena ?u) prior short0 added0
+    using Cons.prems(1)
+    by simp
+  let ?all = (ls, c, d) # prior
+  show ?case
+  proof (cases (length ls ≤? 1))
+    case True
+    have small: length ls ≤ 1
+      using True
+      by simp
+    have updated: installed a (arena ?u) ?all ((ls, ?i) # short0) added0
+      by (rule install_short[OF current small])
+    have later: add_resolvents rest ?u lists0 ((ls, ?i) # short0) added0 =
+        (t, lists1, short1, added1)
+      using Cons.prems(2) split True
+      by simp
+    show ?thesis
+      using Cons.IH[OF updated later] split
+      by simp
+  next
+    case False
+    have long: 2 ≤ length ls
+      using False
+      by (simp; omega)
+    obtain b r where allocated: Arena.allocate (arena ?u) ?i False 0 ls = (b, r)
+      by (cases (Arena.allocate (arena ?u) ?i False 0 ls); auto)
+    let ?v = with_arena b ?u
+    have updated: installed a (arena ?v) ?all short0 (r # added0)
+      using install_long[OF current long allocated, where c = c and d = d]
+      by simp
+    have later: add_resolvents rest ?v (Occurrence.connect lists0 b r) short0 (r # added0) =
+        (t, lists1, short1, added1)
+      using allocated split False Cons.prems(2)
+      by simp
+    show ?thesis
+      using Cons.IH[OF updated later] split
+      by simp
+  qed
+qed
+
+/// The solver installs exactly the computed resolvents, leaving
+/// the active variables and the reconstruction stack alone.
+theorem add_resolvents_frame:
+  assumes formed: Layout.well_formed (arena s)
+      and run: add_resolvents (reverse found) s lists [] [] = (t, lists1, short, added)
+    shows installed (arena s) (arena t) found short added ∧
+      active t = active s ∧ extension t = extension s
+proof -
+  have empty: installed (arena s) (arena s) [] [] []
+    using formed
+    by (simp add: installed.def)
+  show ?thesis
+    using add_resolvents_installed[OF empty run]
+    by simp
+qed
+
+/// The list for backward subsumption contains only irredundant
+/// references. Reversing it restores the order of allocation.
+lemma installed_candidates:
+  assumes stored: installed a b found short added
+    shows ∀r. r ∈ reverse added ⇒ r ∈ Layout.references b ∧ Arena.redundant b r = False
+using stored member_reverse
+by (auto simp: installed.def)
+
+/// A restriction on live irredundant literals survives installation
+/// when it also holds for every computed resolvent.
+lemma installed_literals:
+  assumes stored: installed a b found short added
+      and prior: irredundant_literals a P
+      and allowed: ∀ls c d. (ls, c, d) ∈ found ⇒ ∀l. l ∈ ls ⇒ P l
+    shows irredundant_literals b P
+proof -
+  have kept: ∀l. l ∈ Arena.literals b r ⇒ P l
+      if listed: r ∈ Layout.references b
+     and live: ¬lift (Arena.garbage b r)
+     and original: Arena.redundant b r = False for r
+  proof (cases (r ∈ Layout.references a))
+    case True
+    have same: Arena.literals b r = Arena.literals a r ∧
+        Arena.redundant b r = Arena.redundant a r ∧ Arena.garbage b r = Arena.garbage a r
+      using stored True
+      by (simp add: installed.def)
+    show ?thesis
+      using prior True live original same
+      by (auto simp: irredundant_literals.def)
+  next
+    case False
+    have fresh: r ∈ added
+      using stored listed False
+      by (auto simp: installed.def)
+    obtain c d where source: (Arena.literals b r, c, d) ∈ found
+      using installed_new[OF stored fresh]
+      by blast
+    show ?thesis
+      using allowed source
+      by blast
+  qed
+  show ?thesis
+    using kept
+    by (auto simp: irredundant_literals.def)
+qed
+
+section Watch support
+
+/// A pair of false watches would fail the installation guard.
+lemma watchable_member:
+  assumes safe: watchable vs found = True
+      and listed: (x # y # xs, i, j) ∈ found
+    shows ¬(default Unassigned (Array.get vs x) = Fails ∧ default Unassigned (Array.get vs y) = Fails)
+using safe listed
+proof (induct found)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons entry rest)
+  note input = Cons.prems(1)
+  obtain ls c d where shape: entry = (ls, c, d)
+    by (cases entry; auto)
+  have later: watchable vs rest = True
+  proof (cases ls)
+    case Nil
+    show ?thesis
+      using input shape Nil
+      by simp
+  next
+    case (Cons a more)
+    have ok: watchable vs ((a # more, c, d) # rest) = True
+      using input shape Cons
+      by simp
+    show ?thesis
+    proof (cases more)
+      case Nil
+      show ?thesis
+        using ok Nil
+        by simp
+    next
+      case (Cons b ys)
+      show ?thesis
+        using ok Cons
+        by (cases (default Unassigned (Array.get vs a) == Fails &&
+          default Unassigned (Array.get vs b) == Fails); simp)
+    qed
+  qed
+  have current: ¬(default Unassigned (Array.get vs x) = Fails ∧ default Unassigned (Array.get vs y) = Fails)
+      if head: entry = (x # y # xs, i, j)
+    using Cons.prems(1) head
+    by (cases (default Unassigned (Array.get vs x) == Fails &&
+      default Unassigned (Array.get vs y) == Fails); auto)
+  show ?case
+    using current Cons.prems(2) Cons.IH[OF later]
+    by auto
+qed
+
+/// At the end of the root trail a newly installed clause cannot
+/// already have both watches false.
+lemma installed_open:
+  assumes stored: installed a b found short added
+      and consistent: trail_consistent s
+      and safe: watchable (values s) found = True
+      and listed: r ∈ added
+    shows ¬∀l ← take 2 (Arena.literals b r). false_before s (assigned s) l
+proof -
+  have long: 2 ≤ length (Arena.literals b r)
+    using installed_new[OF stored listed]
+    by simp
+  obtain i j where source: (Arena.literals b r, i, j) ∈ found
+    using installed_new[OF stored listed]
+    by blast
+  obtain x rest where first: Arena.literals b r = x # rest
+    using long
+    by (cases (Arena.literals b r); auto)
+  obtain y xs where second: rest = y # xs
+    using long first
+    by (cases rest; auto)
+  have member: (x # y # xs, i, j) ∈ found
+    using source first second
+    by simp
+  show ?thesis
+  proof
+    assume bad: ∀l ← take 2 (Arena.literals b r). false_before s (assigned s) l
+    have left: false_before s (assigned s) x
+        and right: false_before s (assigned s) y
+      using bad first second
+      by simp
+    show ⊥
+      using watchable_member[OF safe member] false_before_value[OF consistent left]
+        false_before_value[OF consistent right]
+      by (auto simp: value.def)
+  qed
+qed
+
+/// Earlier clauses retain their trail witnesses. Newly installed
+/// clauses pass the guard on their first two literals.
+theorem installed_support:
+  assumes stored: installed (arena s) b found short added
+      and consistent: trail_consistent s
+      and before: supported s (assigned s) (assigned s)
+      and safe: watchable (values s) found = True
+    shows supported (with_arena b s) (assigned s) (assigned s)
+proof -
+  have kept: ∃i < assigned s. trail_at s i ∈ Arena.literals b r
+      if listed: r ∈ Layout.references b
+     and live: ¬lift (Arena.garbage b r)
+     and failed: ∀l ← take 2 (Arena.literals b r). false_before s (assigned s) l for r
+  proof -
+    have absent: r ∉ added
+      using installed_open[OF stored consistent safe, where r = r] failed
+      by blast
+    have earlier: r ∈ Layout.references (arena s)
+      using listed absent stored
+      by (auto simp: installed.def)
+    show ?thesis
+      using before earlier installed_old[OF stored earlier] live failed
+      by (auto simp: supported.def)
+  qed
+  show ?thesis
+    using kept
+    by (simp add: supported.def false_before.def trail_at.def)
+qed

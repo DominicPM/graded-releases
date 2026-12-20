@@ -1,0 +1,495 @@
+/// The trail of the CDCL engine: reading and making assignments, decision
+/// levels, backtracking and the unit clauses of root-level literals.
+///
+/// An assignment makes a literal true and its complement false and appends
+/// the literal to the trail at the current decision level ([`assign`]), or
+/// at a lower one ([`assign_at`]); a decision first opens a new level
+/// ([`decide_literal`]). Backtracking to level `k` unassigns every literal
+/// of a higher level, saving its phase, restoring the cursor of the
+/// decision queue and, in stable mode, letting its variable wait again in
+/// the activity heap ([`backtrack`]). Each of these passes runs over the
+/// unassigned part of the trail with the one structure it changes as an
+/// argument, so an implementation updates that structure in place. Focused
+/// mode leaves the heap alone; entering stable mode refills it.
+///
+/// Chronological backtracking (Nadel and Ryvchin, *Chronological
+/// backtracking*, 2018) assigns literals of a lower level above those of
+/// the current one. Conflict analysis returns to a level `k` keeping such
+/// literals of level at most `k` ([`backtrack_keeping`]): they are gathered
+/// ([`out_of_order`]) and assigned again at the end of the shortened trail,
+/// with their levels and reasons, where they are propagated again
+/// ([`reassign`]). Their reasons still precede them on the trail, since a
+/// reason's other literals are at most as high and were assigned first.
+/// Other returns, such as restarts, unassign them with the rest, which
+/// loses implications but no conflict.
+///
+/// Root-level literals need unit clauses in the log, because the hints of
+/// later derivations cite them. After propagation at level `0`,
+/// [`derive_units`] derives, in trail order, the unit clause of every
+/// root-level literal propagated by a clause: reverse unit propagation from
+/// the units of the other variables of its reason, each once, then the
+/// reason itself ([`unit_hints_cited`]). The variables cited are marked in
+/// the analysis marks while the reason is read, which takes time linear in
+/// the reason and leaves the marks as they were ([`unit_hints_marks`]); they
+/// are clear between analyses, where units are derived.
+/// The literal's reason becomes `0`, so it no longer depends on a clause
+/// that reduction may delete. A literal assigned by a theory solver and not
+/// yet explained (reason `1`) is first explained by the supplied hook; one
+/// that stays unexplained keeps the reason `1` and gets no unit clause. A
+/// root-level literal whose reason has another such literal cannot be
+/// derived either, and gets the reason `1` too ([`justify_unit`]): only a
+/// literal of reason `0` has a recorded unit clause
+/// ([`units_recorded`]), and the chain walk of a derivation fails rather
+/// than cite any other.
+theory Logic.Propositional.SAT.CDCL.State.Trail where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Decide.Activity as Activity
+import Logic.Propositional.SAT.CDCL.Decide.Phase as Phase
+import Logic.Propositional.SAT.CDCL.Decide.Queue as Queue
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Order.Linear
+
+/// Reading the assignment and the trail.
+section Reading
+
+/// The value of literal `l`; `Unassigned` outside the literals.
+def value : solver τ γ → ℕ → truth where
+  value s l = default Unassigned (Array.get (values s) l)
+
+/// The decision level of variable `v`.
+def level_of : solver τ γ → ℕ → ℕ where
+  level_of s v = default 0 (Array.get (levels s) v)
+
+/// The reason of variable `v`.
+def reason_of : solver τ γ → ℕ → ℕ where
+  reason_of s v = default 0 (Array.get (reasons s) v)
+
+/// The trail position of variable `v`.
+def position_of : solver τ γ → ℕ → ℕ where
+  position_of s v = default 0 (Array.get (positions s) v)
+
+/// The literal at trail position `p`.
+def trail_at : solver τ γ → ℕ → ℕ where
+  trail_at s p = default 0 (Array.get (trail s) p)
+
+/// The trail position at which decision level `k` begins.
+def level_start : solver τ γ → ℕ → ℕ where
+  level_start s k = default 0 (Array.get (control s) k)
+
+/// The identifier of the unit clause of a root-level variable `v` below
+/// [`fixed`].
+def unit_of : solver τ γ → ℕ → ℕ where
+  unit_of s v = default 0 (Array.get (units s) v)
+
+/// Whether variable `v` takes part in the search.
+def is_active : solver τ γ → ℕ → bool where
+  is_active s v = default False (Array.get (active s) v)
+
+/// Setting the reason entry of variable `v` to `x` changes the reason of
+/// at most `v`, which becomes `x`; the reason of a variable without an
+/// entry stays `0`.
+lemma reason_of_set_cases:
+  shows reason_of (with_reasons (Array.set (reasons s) v x) s) u = reason_of s u ∨
+    u = v ∧ reason_of (with_reasons (Array.set (reasons s) v x) s) u = x
+proof (cases (u = v))
+  case True
+  show ?thesis
+    using True
+    by (cases (Array.get (reasons s) v); simp add: reason_of.def Array.get_set)
+next
+  case False
+  have v ≠ u
+    using False
+    by auto
+  then show ?thesis
+    by (simp add: reason_of.def)
+qed
+
+/// Making assignments and opening decision levels.
+section Assigning
+
+/// Make literal `l` true at level `d` with reason `r`, appending it to the
+/// trail.
+def assign_at : solver τ γ → ℕ → ℕ → ℕ → solver τ γ where
+  assign_at s l r d =
+    let v = variable l in
+    let p = assigned s in
+    let k = complement l in
+    let s1 = with_values (Array.set (Array.set (values s) l Holds) k Fails) s in
+    let s2 = with_levels (Array.set (levels s1) v d) s1 in
+    let s3 = with_reasons (Array.set (reasons s2) v r) s2 in
+    let s4 = with_positions (Array.set (positions s3) v p) s3 in
+    let s5 = with_trail (Array.set (trail s4) p l) s4 in
+    with_assigned (Suc p) s5
+
+/// Make literal `l` true at the current level with reason `r`, appending it
+/// to the trail.
+def assign : solver τ γ → ℕ → ℕ → solver τ γ where
+  assign s l r = assign_at s l r (level s)
+
+/// Open a new decision level, beginning at the end of the trail.
+def open_level : solver τ γ → solver τ γ where
+  open_level s =
+    let k = Suc (level s) in
+    let p = assigned s in
+    let s1 = with_control (Array.set (control s) k p) s in
+    with_level k s1
+
+/// Decide literal `l`: open a level and make `l` true there.
+def decide_literal : solver τ γ → ℕ → solver τ γ where
+  decide_literal s l =
+    let s1 = assign (open_level s) l 0 in
+    let c = counts s1 in
+    with_counts (with_decisions (Suc (decisions c)) c) s1
+
+/// Take variable `v` out of the search.
+def deactivate : solver τ γ → ℕ → solver τ γ where
+  deactivate s v = with_active (Array.set (active s) v False) s
+
+/// Return variable `v` to the search.
+def activate : solver τ γ → ℕ → solver τ γ where
+  activate s v = with_active (Array.set (active s) v True) s
+
+/// Undoing the assignments above a decision level.
+section Backtracking
+
+/// Unassign the `k` trail literals from position `p` on.
+fun clear_values : ℕ → Array.array ℕ → Array.array truth → ℕ → Array.array truth where
+  clear_values Zero trail values p = values |
+  clear_values (Suc k) trail values p =
+    let l = default 0 (Array.get trail p) in
+    let c = complement l in
+    clear_values k trail (Array.set (Array.set values l Unassigned) c Unassigned) (Suc p)
+
+/// Save the phases of the `k` trail literals from position `p` on.
+fun save_phases : ℕ → Array.array ℕ → Phase.phases → ℕ → Phase.phases where
+  save_phases Zero trail phases p = phases |
+  save_phases (Suc k) trail phases p =
+    let l = default 0 (Array.get trail p) in
+    save_phases k trail (Phase.save phases (variable l) (notb is_negative l)) (Suc p)
+
+/// Restore the decision queue's cursor for the `k` trail literals from
+/// position `p` on, which become unassigned.
+fun requeue : ℕ → Array.array ℕ → Queue.queue → ℕ → Queue.queue where
+  requeue Zero trail queue p = queue |
+  requeue (Suc k) trail queue p =
+    let l = default 0 (Array.get trail p) in
+    requeue k trail (Queue.unassigned queue (variable l)) (Suc p)
+
+/// Let the variables of the `k` trail literals from position `p` on wait
+/// again for a decision by activity.
+fun rewait : ℕ → Array.array ℕ → Activity.activity → ℕ → Activity.activity where
+  rewait Zero trail activity p = activity |
+  rewait (Suc k) trail activity p =
+    let l = default 0 (Array.get trail p) in
+    rewait k trail (Activity.reinsert activity (variable l)) (Suc p)
+
+/// Return to decision level `k`, unassigning every literal of a higher
+/// level. A level at or above the current one changes nothing.
+def backtrack : solver τ γ → ℕ → solver τ γ where
+  backtrack s k =
+    if level s ≤? k then s
+    else
+      let start = level_start s (Suc k) in
+      let n = assigned s - start in
+      let s1 = with_values (clear_values n (trail s) (values s) start) s in
+      let s2 = with_phases (save_phases n (trail s1) (phases s1) start) s1 in
+      let s3 = with_queue (requeue n (trail s2) (queue s2) start) s2 in
+      let s4 =
+        (if Mode.stable (mode s3) then with_activity (rewait n (trail s3) (activity s3) start) s3
+         else s3) in
+      let s5 = with_assigned start s4 in
+      let s6 = with_propagated (minimum (propagated s5) start) s5 in
+      let s7 = with_level k s6 in
+      let s8 = with_notified (minimum (notified s7) start) s7 in
+      with_lowest_level (minimum (lowest_level s8) k) s8
+
+/// The literals of level at most `d` among the `k` trail literals from
+/// position `p` on, in trail order, after the reversed `kept`.
+fun out_of_order : ℕ → Array.array ℕ → Array.array ℕ → ℕ → ℕ → list ℕ → list ℕ where
+  out_of_order Zero _ _ _ _ kept = reverse kept |
+  out_of_order (Suc k) trail levels d p kept =
+    let l = default 0 (Array.get trail p) in
+    let lv = default 0 (Array.get levels (variable l)) in
+    out_of_order k trail levels d (Suc p) (if lv ≤? d then l # kept else kept)
+
+/// Assign the literals again, in order, at the levels and with the reasons
+/// they had.
+fun reassign : list ℕ → solver τ γ → solver τ γ where
+  reassign [] s = s |
+  reassign (l # ls) s =
+    let v = variable l in
+    let d = level_of s v in
+    let r = reason_of s v in
+    reassign ls (assign_at s l r d)
+
+/// Return to decision level `k` as [`backtrack`] does, keeping the literals
+/// of level at most `k` that chronological backtracking assigned above the
+/// start of level `k + 1`. They are searched for in the part of the trail
+/// that is dropped, which [`backtrack`] walks in any case, so the result
+/// does not depend on the option `chrono`.
+def backtrack_keeping : solver τ γ → ℕ → solver τ γ where
+  backtrack_keeping s k =
+    if level s ≤? k then backtrack s k
+    else
+      let start = level_start s (Suc k) in
+      let kept = out_of_order (assigned s - start) (trail s) (levels s) k start [] in
+      reassign kept (backtrack s k)
+
+/// Record the first `size` literals of the trail, which are free of
+/// conflict, as target and best phases when they are larger than the
+/// recorded ones.
+def record_phases : solver τ γ → ℕ → solver τ γ where
+  record_phases s size = with_phases (Phase.record (phases s) (values s) size) s
+
+/// The unit clauses of root-level literals.
+section Root units
+
+/// The unit-clause identifiers, read from `units`, of the variables of the
+/// literals other than variable `v`'s that `marks` leaves unmarked, in order
+/// and each once, before `rest`; with the marks. A variable cited is marked
+/// while the literals after it are read, so that a repetition of it is
+/// passed over in constant time, and unmarked again afterwards. A theory's
+/// clause may repeat a literal, and the checker stops at a hint whose unit
+/// clause an earlier hint has already made true.
+fun unit_hints : Array.array ℕ → ℕ → Array.array ℕ → list ℕ → list ℕ → Array.array ℕ × list ℕ where
+  unit_hints units v marks [] rest = (marks, rest) |
+  unit_hints units v marks (l # ls) rest =
+    let u = variable l in
+    if u == v || notb (default 0 (Array.get marks u) == 0) then
+      unit_hints units v marks ls rest
+    else
+      let (marks1, hints) = unit_hints units v (Array.set marks u 1) ls rest in
+      (Array.set marks1 u 0, default 0 (Array.get units u) # hints)
+
+/// Citing unit clauses leaves the marks as they were: it marks only
+/// unmarked variables, and unmarks each of them again.
+lemma unit_hints_marks:
+  shows fst (unit_hints us v ms ls rest) = ms
+proof (induct ls arbitrary: ms)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons k ls1 ms1)
+  let ?u = variable k
+  show ?case
+  proof (cases (?u == v || notb (default 0 (Array.get ms1 ?u) == 0)))
+    case True
+    then show ?thesis
+      using Cons.IH[of ms1 us v rest]
+      by simp
+  next
+    case False
+    have clear: default 0 (Array.get ms1 ?u) = 0
+      using False
+      by (cases (default 0 (Array.get ms1 ?u) == 0); auto)
+    have restored: Array.set ms1 ?u 0 = ms1
+    proof (cases (Array.get ms1 ?u))
+      case Nothing
+      then show ?thesis
+        using Array.set_outside[of ms1 ?u 0] Array.get_none_iff[of ms1 ?u]
+        by simp
+    next
+      case (Just x)
+      then show ?thesis
+        using clear Array.set_get[of ms1 ?u 0]
+        by simp
+    qed
+    obtain ms2 hs where walked: unit_hints us v (Array.set ms1 ?u 1) ls1 rest = (ms2, hs)
+      by (cases (unit_hints us v (Array.set ms1 ?u 1) ls1 rest)) auto
+    have ms2 = Array.set ms1 ?u 1
+      using Cons.IH[of (Array.set ms1 ?u 1) us v rest] walked
+      by simp
+    then show ?thesis
+      using False walked restored
+      by simp
+  qed
+qed
+
+/// With room in the marks for the variables of the literals, the hints
+/// before `rest` are the unit-clause identifiers of distinct variables,
+/// exactly those of the literals other than `v` that the marks leave
+/// unmarked. With clear marks every variable of the literals other than `v`
+/// is cited once.
+lemma unit_hints_cited:
+  assumes inside: ∀k. k ∈ ls ⇒ variable k < Array.length ms
+  obtains vs where distinct vs
+      and ∀w. w ∈ vs ⇔ w ≠ v ∧ default 0 (Array.get ms w) = 0 ∧ ∃k. k ∈ ls ∧ variable k = w
+      and snd (unit_hints us v ms ls rest) = [default 0 (Array.get us w) | w ← vs] ++ rest
+proof -
+  have ∃vs. distinct vs ∧
+      (∀w. w ∈ vs ⇔ w ≠ v ∧ default 0 (Array.get ms w) = 0 ∧ ∃k. k ∈ ls ∧ variable k = w) ∧
+      snd (unit_hints us v ms ls rest) = [default 0 (Array.get us w) | w ← vs] ++ rest
+    using inside
+  proof (induct ls arbitrary: ms)
+    case Nil
+    show ?case
+      by (witness ([]); simp)
+  next
+    case (Cons k ls1 ms1)
+    let ?u = variable k
+    let ?unit = λw. default 0 (Array.get us w)
+    show ?case
+    proof (cases (?u == v || notb (default 0 (Array.get ms1 ?u) == 0)))
+      case True
+      have passed: ?u = v ∨ default 0 (Array.get ms1 ?u) ≠ 0
+        using True
+        by (cases (default 0 (Array.get ms1 ?u) == 0); auto)
+      obtain vs where distinct vs
+          and members: ∀w. w ∈ vs ⇔
+            w ≠ v ∧ default 0 (Array.get ms1 w) = 0 ∧ (∃j. j ∈ ls1 ∧ variable j = w)
+          and cited: snd (unit_hints us v ms1 ls1 rest) = [?unit w | w ← vs] ++ rest
+        using Cons.IH[of ms1] Cons.prems
+        by auto
+      then show ?thesis
+        using True passed
+        by (witness (vs); auto)
+    next
+      case False
+      have clear: ?u ≠ v ∧ default 0 (Array.get ms1 ?u) = 0
+        using False
+        by (cases (default 0 (Array.get ms1 ?u) == 0); auto)
+      let ?ms = Array.set ms1 ?u 1
+      have marked: default 0 (Array.get ?ms ?u) = 1
+        using Cons.prems
+        by simp
+      have kept: Array.get ?ms w = Array.get ms1 w if apart: w ≠ ?u for w
+      proof -
+        have ?u ≠ w
+          using apart
+          by auto
+        then show ?thesis
+          by simp
+      qed
+      obtain vs where distinct vs
+          and members: ∀w. w ∈ vs ⇔
+            w ≠ v ∧ default 0 (Array.get ?ms w) = 0 ∧ (∃j. j ∈ ls1 ∧ variable j = w)
+          and cited: snd (unit_hints us v ?ms ls1 rest) = [?unit w | w ← vs] ++ rest
+        using Cons.IH[of ?ms] Cons.prems
+        by auto
+      obtain ms2 hs where walked: unit_hints us v ?ms ls1 rest = (ms2, hs)
+        by (cases (unit_hints us v ?ms ls1 rest)) auto
+      have fresh: ?u ∉ vs
+        using members marked
+        by auto
+      have all: w ∈ ?u # vs ⇔
+          w ≠ v ∧ default 0 (Array.get ms1 w) = 0 ∧ (∃j. j ∈ k # ls1 ∧ variable j = w) for w
+        using members clear kept[of w]
+        by (cases (w = ?u); auto)
+      have snd (unit_hints us v ms1 (k # ls1) rest) = [?unit w | w ← ?u # vs] ++ rest
+        using False walked cited
+        by simp
+      then show ?thesis
+        using ‹distinct vs› fresh all
+        by (witness (?u # vs); auto)
+    qed
+  qed
+  then show ?thesis
+    using that
+    by auto
+qed
+
+/// Derive the unit clause of the root-level literal `l`, propagated by the
+/// clause at `r`, citing the unit clause of each other variable of `r` once,
+/// and make its reason `0`. The marks record the variables cited and come
+/// back as they were.
+def derive_unit : solver τ γ → ℕ → ℕ → solver τ γ where
+  derive_unit s l r =
+    let v = variable l in
+    let i = next_id s in
+    let a = arena s in
+    let (marks1, hints) =
+      unit_hints (units s) v (marks s) (Arena.literals a r) [Arena.identifier a r] in
+    let s0 = with_marks marks1 s in
+    let s1 = with_log (Proof.add_derived (log s0) i [l] hints) s0 in
+    let s2 = with_units (Array.set (units s1) v i) s1 in
+    let s3 = with_reasons (Array.set (reasons s2) v 0) s2 in
+    with_next_id (Suc i) s3
+
+/// Deriving the unit clause of a root-level literal logs its derivation from
+/// the hints, records its unit, makes its reason `0` and advances the next
+/// identifier; the marks are as they were.
+lemma derive_unit_updates:
+  fixes s : solver τ γ
+    and l r : ℕ
+  shows derive_unit s l r =
+    with_next_id (Suc (next_id s))
+      (with_reasons (Array.set (reasons s) (variable l) 0)
+         (with_units (Array.set (units s) (variable l) (next_id s))
+            (with_log (Proof.add_derived (log s) (next_id s) [l]
+               (snd (unit_hints (units s) (variable l) (marks s) (Arena.literals (arena s) r)
+                  [Arena.identifier (arena s) r]))) s)))
+proof -
+  let ?walk = unit_hints (units s) (variable l) (marks s) (Arena.literals (arena s) r)
+    [Arena.identifier (arena s) r]
+  obtain ms hs where walked: ?walk = (ms, hs)
+    by (cases ?walk) auto
+  have fst ?walk = marks s
+    by (rule unit_hints_marks)
+  then show ?thesis
+    using walked
+    by (simp add: derive_unit.def)
+qed
+
+/// Whether every variable of the literals other than `v` has the reason `0`,
+/// of a root-level literal whose unit clause is recorded in `units`. A
+/// root-level literal with the reason `1`, which its theory did not explain,
+/// has no unit clause to cite.
+fun units_recorded : Array.array ℕ → ℕ → list ℕ → bool where
+  units_recorded reasons v [] = True |
+  units_recorded reasons v (l # ls) =
+    (variable l == v || default 0 (Array.get reasons (variable l)) == 0) &&
+      units_recorded reasons v ls
+
+/// Derive the unit clause of the root-level literal `l`, propagated by the
+/// clause at `r`, when the unit clause of every other variable of `r` is
+/// recorded. Otherwise the literal cannot be justified: it gets the reason
+/// `1` of an unexplained literal, so that no derivation cites it.
+def justify_unit : solver τ γ → ℕ → ℕ → solver τ γ where
+  justify_unit s l r =
+    if units_recorded (reasons s) (variable l) (Arena.literals (arena s) r) then
+      derive_unit s l r
+    else with_reasons (Array.set (reasons s) (variable l) 1) s
+
+/// Derive the unit clauses of the `k` root-level literals from trail position
+/// `p` on, explaining theory assignments by `explain`.
+fun derive_from : ℕ → (solver τ γ → ℕ → solver τ γ) → solver τ γ → ℕ → solver τ γ where
+  derive_from Zero explain s p = s |
+  derive_from (Suc k) explain s p =
+    let l = trail_at s p in
+    let v = variable l in
+    let r = reason_of s v in
+    if r == 0 then derive_from k explain s (Suc p)
+    else if r == 1 then
+      (let s1 = explain s v in
+       let r1 = reason_of s1 v in
+       if r1 ≤? 1 then derive_from k explain s1 (Suc p)
+       else derive_from k explain (justify_unit s1 l r1) (Suc p))
+    else derive_from k explain (justify_unit s l r) (Suc p)
+
+/// At level `0`, derive the unit clauses of the root-level literals assigned
+/// since the last call; at higher levels nothing changes.
+def derive_units : (solver τ γ → ℕ → solver τ γ) → solver τ γ → solver τ γ where
+  derive_units explain s =
+    if level s == 0 then
+      (let f = fixed s in
+       let a = assigned s in
+       with_fixed a (derive_from (a - f) explain s f))
+    else s

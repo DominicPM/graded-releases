@@ -1,0 +1,193 @@
+/// Sensitivity of numeric answers to SQL queries.
+///
+/// A query judged `c`-stable at the private table `t` under the constraint
+/// `C` ([`has_stability`]) has a row count of sensitivity `c` for neighbours
+/// at `t` satisfying `C` ([`count_sensitivity`]), and `COUNT(*)` answers that
+/// count ([`Language.SQL.Algebra.Equivalence.Aggregate.count_rows_value`]).
+///
+/// `SUM` is NULL on an operand without integers, so the numeric answer is
+/// `COALESCE(SUM(e), 0)`, the sum of the integer values of `e`
+/// ([`sum_answer`]). When every integer value of `e` lies within `bound` in
+/// absolute value, that sum has sensitivity `c ⋅ bound`
+/// ([`sum_sensitivity`]). Values of `e` that are NULL or not integers do not
+/// contribute. [`clamp`] `lower upper e` forces integer values into the
+/// interval from `lower` to `upper` and leaves other values alone, so a
+/// clamped sum has sensitivity `c ⋅ max |lower| |upper|`
+/// ([`clamped_sum_sensitivity`]). [`clamped_selection_sum_sensitivity`] is an
+/// instance.
+///
+/// `MIN`, `MAX` and averages get no bound here. All bounds hold only for
+/// neighbours satisfying `C`, and are statements about exact integers.
+theory Language.SQL.Privacy.Sensitivity where
+
+open import Algebra.BigOperators.Multiset
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Absolute
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Integer.Basic
+import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Cast
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Bind as Bind
+open import Data.Multiset.Map as MultisetMap
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Equivalence.Aggregate
+open import Language.SQL.Algebra.Syntax
+open import Language.SQL.Privacy.Stability
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Order.Linear
+open import Privacy.Adjacency
+open import Privacy.Differential.Sensitivity
+open import Privacy.Differential.Stability
+open import Privacy.Relational.Basic
+open import Privacy.Relational.Operators
+
+section Counts
+
+context includes QueryDenotation SQLNotation Multiset.SizeNotation where
+  /// The row count of a query judged `c`-stable has sensitivity `c` for
+  /// constrained neighbours.
+  theorem count_sensitivity:
+      fixes γ : {linear_ordered_comm_ring}
+    assumes derivation: has_stability t C q c
+      shows sensitivity_le (constrained C (table_adjacent t)) (λD. (of_nat |⟦q⟧[D]| : γ)) (of_nat c)
+  proof -
+    have one_sign: (0 : γ) ≤ 1
+      by simp
+    have sensitivity_le (constrained C (table_adjacent t))
+        ((λM. (of_nat |M| : γ)) ∘ (λD. ⟦q⟧[D])) (of_nat c ⋅ 1)
+      by (rule sensitivity_le_stable[OF sensitivity_le_size has_stability_sound[OF derivation] one_sign])
+    then show ?thesis
+      by (simp add: compose_eq)
+  qed
+end
+
+section Sums
+
+context includes QueryDenotation SQLNotation Multiset.SizeNotation where
+  /// `COALESCE(SUM(e), 0)` answers one row holding the sum of the integer
+  /// values of `e`, which is `0` when there are none.
+  lemma sum_answer:
+    shows ⟦SELECT COALESCE($0, 0) FROM (SELECT SUM(e) FROM q)⟧[D] =
+      {#[Just (IntegerValue (Σn ∈# integers e ⟦q⟧[D]. n))]#}
+  by (cases (|integers e ⟦q⟧[D]| == Zero))
+    (auto simp: aggregate_row.def sum_datum.def coalesce.def project_row.def column_value.def)
+
+  /// A sum of integer values each within `bound` in absolute value, over a
+  /// query judged `c`-stable, has sensitivity `c ⋅ bound` for constrained
+  /// neighbours: each row contributes its integer value, or nothing.
+  theorem sum_sensitivity:
+      fixes e : scalar
+        and bound : ℤ
+    assumes derivation: has_stability t C q c
+        and bounded: ∀r n. eval_scalar e r = Just (IntegerValue n) ⇒ |n| ≤ bound
+        and bound_sign: 0 ≤ bound
+      shows sensitivity_le (constrained C (table_adjacent t)) (λD. Σn ∈# integers e ⟦q⟧[D]. n)
+        (of_nat c ⋅ bound)
+  proof -
+    have row_bound: |Σn ∈# integer_part (eval_scalar e r). n| ≤ bound
+      for r
+    proof (cases (eval_scalar e r))
+      case Nothing
+      then show ?thesis
+        using bound_sign
+        by simp
+    next
+      case (Just v)
+      then show ?thesis
+        using bounded bound_sign
+        by (cases v) auto
+    qed
+    have rows: sensitivity_le add_remove_adjacent (λM. Σr ∈# M. Σn ∈# integer_part (eval_scalar e r). n) bound
+      using row_bound
+      by (auto intro: sensitivity_le_sum)
+    have sensitivity_le (constrained C (table_adjacent t))
+        ((λM. Σr ∈# M. Σn ∈# integer_part (eval_scalar e r). n) ∘ (λD. ⟦q⟧[D])) (of_nat c ⋅ bound)
+      by (rule sensitivity_le_stable[OF rows has_stability_sound[OF derivation] bound_sign])
+    then show ?thesis
+      by (simp add: compose_eq integers.def Bind.sum_bind)
+  qed
+end
+
+section Clamping
+
+/// `clamp lower upper e` is `lower` where the integer value of `e` is below
+/// `lower`, `upper` where it is above `upper`, and the value of `e`
+/// otherwise, including where that value is NULL or not an integer.
+def clamp : ℤ → ℤ → scalar → scalar where
+  clamp lower upper e =
+    (let low = Constant (Just (IntegerValue lower)) in
+     let high = Constant (Just (IntegerValue upper)) in
+     If (Binary Less e low) low (If (Binary Less high e) high e))
+
+/// Every integer value of a clamped expression lies within the larger of
+/// the absolute values of its bounds.
+lemma clamp_bounded:
+  assumes value: eval_scalar (clamp lower upper e) r = Just (IntegerValue n)
+    shows |n| ≤ max |lower| |upper|
+proof (cases (eval_scalar e r))
+  case Nothing
+  then show ?thesis
+    using value
+    by (auto simp: clamp.def)
+next
+  case (Just v)
+  then obtain m where e_value: eval_scalar e r = Just (IntegerValue m)
+    using value
+    by (cases v) (auto simp: clamp.def)
+  have kept: n = lower ∨ n = upper ∨ (n = m ∧ lower ≤ m ∧ m ≤ upper)
+    using value e_value
+    by (cases (m <? lower); cases (upper <? m)) (auto simp: clamp.def)
+  have endpoints: |lower| ≤ max |lower| |upper| ∧ |upper| ≤ max |lower| |upper|
+    by (simp add: max_ge_left max_ge_right)
+  show ?thesis
+    using kept endpoints abs_le_max_endpoints[of lower upper m]
+    by auto
+qed
+
+context includes QueryDenotation SQLNotation where
+  /// The clamped sum over a query judged `c`-stable has sensitivity
+  /// `c ⋅ max |lower| |upper|` for constrained neighbours.
+  corollary clamped_sum_sensitivity:
+    assumes derivation: has_stability t C q c
+      shows sensitivity_le (constrained C (table_adjacent t))
+        (λD. Σn ∈# integers (clamp lower upper e) ⟦q⟧[D]. n) (of_nat c ⋅ max |lower| |upper|)
+  proof -
+    have bounded: ∀r n. eval_scalar (clamp lower upper e) r = Just (IntegerValue n) ⇒ |n| ≤ max |lower| |upper|
+      by (auto intro: clamp_bounded)
+    have bound_sign: 0 ≤ max |lower| |upper|
+      using abs_nonneg[of lower] max_ge_left[of |lower| |upper|]
+      by arith
+    show ?thesis
+      by (rule sum_sensitivity[OF derivation bounded bound_sign])
+  qed
+
+  /// The sum of a column clamped to the interval from `0` to `1`, over the
+  /// rows of the private table passing a condition, has sensitivity `1`.
+  corollary clamped_selection_sum_sensitivity:
+    fixes t : τ
+      and C : (τ → multiset row) → prop
+    shows sensitivity_le (constrained C (table_adjacent t))
+      (λD. Σn ∈# integers (clamp 0 1 $i) ⟦SELECT * FROM TABLE t WHERE p⟧[D]. n) 1
+  proof -
+    have sensitivity_le (constrained C (table_adjacent t))
+        (λD. Σn ∈# integers (clamp 0 1 $i) ⟦SELECT * FROM TABLE t WHERE p⟧[D]. n)
+        (of_nat (Suc Zero) ⋅ max |0| |1|)
+      by (rule clamped_sum_sensitivity[OF where_table_stability])
+    then show ?thesis
+      by simp
+  qed
+end

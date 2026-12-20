@@ -1,0 +1,705 @@
+/// Presolving a linear programme by fixing pinned variables, with the
+/// postsolve map that recovers answers to the original programme.
+///
+/// A variable $x_j$ is pinned at $v$ when two constraints of a single
+/// variable, $a x_j\le b$ with $a>0$ and $b\le av$, and $a' x_j\le b'$ with
+/// $a'<0$ and $b'\le a'v$, force $x_j\le v$ and $x_j\ge v$ at every
+/// feasible point ([`pinned_test_sound`]). Fixing it ([`fix`]) moves the
+/// term of $x_j$ into the bound of every constraint and drops it from the
+/// cost, which changes by the constant $c_j v$ ([`cost_fix`]). The postsolve
+/// map puts $v$ back: $x\mapsto x(j:=v)$ sends the feasible points of the
+/// fixed programme onto those of the original ([`feasible_fix`]), so an
+/// optimum of the fixed programme gives an optimum of the original
+/// ([`optimal_fix`]), and infeasibility and unboundedness carry over
+/// ([`infeasible_fix`], [`unbounded_fix`]).
+///
+/// [`presolve`] fixes each proposed variable whose pin it can check, and
+/// [`postsolve`] undoes the fixings in reverse order. The proposals, found
+/// by [`fixings`] from the single-variable constraints, are not trusted:
+/// a proposal that fails [`pinned_test`] is skipped. [`optimal_presolve`],
+/// [`infeasible_presolve`] and [`unbounded_presolve`] therefore hold for
+/// every list of proposals, and [`optimum_presolve`] shifts an optimum value
+/// by the [`offset`] of the fixed costs. Everything holds at grade $I$ over
+/// linearly ordered integral domains with decidable comparisons; proposing
+/// values divides by coefficients and needs a field.
+///
+/// [`presolved`] first checks for a false constant constraint ([`contradiction`]).
+/// Otherwise it removes the remaining constant constraints ([`prune`]) and runs
+/// the supplied solver. [`restore`] reinstates fixed coordinates in points and
+/// sets the corresponding ray components to zero.
+///
+/// Restoring a variable can leave a nonzero coefficient in the weighted sum
+/// ([`residual`]). For residual $r$, [`unfix_weights`] adds weight $-r/a$ to
+/// a constraint $a x_j\le b$ with the appropriate sign. [`unfix_numerators`]
+/// rescales the numerators and denominator to avoid division. The caller
+/// must check the reconstructed certificate against the original programme
+/// using [`theory@Optimisation.Linear.Certificate`].
+theory Optimisation.Linear.Presolve where
+
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate as Inequalities
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Optimisation.Basic as Optimisation
+open import Optimisation.Linear.Certificate
+open import Optimisation.Linear.Duality
+open import Optimisation.Linear.Model
+open import Order.Linear
+open import Sets.Set.Basic
+
+context includes FormNotation where
+
+  /// Fixing one variable.
+  section Fixing a variable
+
+  /// Adding a constant to two values keeps the preference between them.
+  lemma prefers_shift:
+    fixes β : {ordered_comm_ring}
+    shows prefers s (a + k) (b + k) ⇔ prefers s a b
+  by (cases s) (auto; arith)
+
+  /// A constraint with the variable `j` fixed at `v`: the term of `j` moves
+  /// into the bound.
+  def fix_constraint : (eq κ, ring α) ⇒ κ → α → constraint κ α → constraint κ α where
+    fix_constraint j v c =
+      Constraint (without j (form c)) (strict c) (Inequalities.bound c - coefficient (form c) j ⋅ v)
+
+  /// A fixed constraint holds exactly where the original holds once `j`
+  /// takes the value `v`.
+  lemma holds_fix_constraint:
+    fixes α : {ordered_comm_ring}
+      and κ : {eq}
+    shows holds (fix_constraint j v c) x ⇔ holds c (x(j := v))
+  proof -
+    have ⟦form c⟧ (x(j := v)) = ⟦without j (form c)⟧ x + coefficient (form c) j ⋅ v
+      by (rule evaluate_update)
+    then show ?thesis
+      by (cases strict c) (auto simp add: holds.def fix_constraint.def; arith)
+  qed
+
+  /// A programme with the variable `j` fixed at `v`: every constraint is
+  /// fixed, and the term of `j` leaves the cost.
+  def fix : (eq κ, ring α) ⇒ programme κ α → κ → α → programme κ α where
+    fix L j v =
+      Programme (List.map (fix_constraint j v) (constraints L)) (without j (cost L)) (direction L)
+
+  /// The feasible points of a fixed programme are those that become
+  /// feasible for the original once `j` takes the value `v`.
+  lemma feasible_fix:
+    fixes α : {ordered_comm_ring}
+      and κ : {eq}
+    shows x ∈ feasible (problem (fix L j v)) ⇔ x(j := v) ∈ feasible (problem L)
+  by (auto simp add: fix.def holds_fix_constraint)
+
+  /// Putting `v` back for `j` adds the fixed cost $c_j v$.
+  lemma cost_fix:
+    fixes α : {ordered_comm_ring}
+      and κ : {eq}
+    shows ⟦cost L⟧ (x(j := v)) = ⟦cost (fix L j v)⟧ x + coefficient (cost L) j ⋅ v
+  by (simp add: fix.def evaluate_update)
+
+  /// A feasible point of a programme in which `j` is pinned at `v` is
+  /// feasible for the fixed programme.
+  lemma feasible_fix_pinned:
+      fixes α : {ordered_comm_ring}
+        and κ : {eq}
+    assumes pinned: ∀y. y ∈ feasible (problem L) ⇒ y j = v
+        and member: y ∈ feasible (problem L)
+      shows y ∈ feasible (problem (fix L j v))
+  proof -
+    have y(j := v) = y
+      using pinned member
+      by auto
+    then show ?thesis
+      using member
+      by (simp add: feasible_fix)
+  qed
+
+  /// An optimum of the fixed programme, with `v` put back for a pinned `j`,
+  /// is an optimum of the original.
+  theorem optimal_fix:
+      fixes α : {ordered_comm_ring}
+        and κ : {eq}
+    assumes pinned: ∀y. y ∈ feasible (problem L) ⇒ y j = v
+        and optimal: optimal (problem (fix L j v)) x
+      shows optimal (problem L) (x(j := v))
+  proof -
+    let ?k = coefficient (cost L) j ⋅ v
+    have start: x(j := v) ∈ feasible (problem L)
+      using optimal
+      by (simp add: optimal.def feasible_fix)
+    have better: prefers (direction L) (⟦cost L⟧ (x(j := v))) (⟦cost L⟧ y)
+      if member: y ∈ feasible (problem L) for y
+    proof -
+      have same: y(j := v) = y
+        using pinned member
+        by auto
+      have y ∈ feasible (problem (fix L j v))
+        using pinned member
+        by (rule feasible_fix_pinned)
+      then have prefers (direction L) (⟦cost (fix L j v)⟧ x) (⟦cost (fix L j v)⟧ y)
+        using optimal
+        by (auto simp add: optimal.def fix.def)
+      moreover have ⟦cost L⟧ (x(j := v)) = ⟦cost (fix L j v)⟧ x + ?k
+        by (rule cost_fix)
+      moreover have ⟦cost L⟧ (y(j := v)) = ⟦cost (fix L j v)⟧ y + ?k
+        by (rule cost_fix)
+      ultimately show ?thesis
+        using same
+        by (simp add: prefers_shift)
+    qed
+    show ?thesis
+      using start better
+      by (simp add: optimal.def)
+  qed
+
+  /// A programme whose fixed version is infeasible is infeasible when `j`
+  /// is pinned.
+  theorem infeasible_fix:
+      fixes α : {ordered_comm_ring}
+        and κ : {eq}
+    assumes pinned: ∀y. y ∈ feasible (problem L) ⇒ y j = v
+        and none: infeasible (problem (fix L j v))
+      shows infeasible (problem L)
+  using pinned none feasible_fix_pinned
+  by (auto simp add: infeasible.def)
+
+  /// A programme whose fixed version is unbounded is unbounded, whether or
+  /// not `j` is pinned: putting `v` back keeps feasibility and shifts every
+  /// cost by the same constant.
+  theorem unbounded_fix:
+      fixes α : {ordered_comm_ring}
+        and κ : {eq}
+    assumes unlimited: unbounded (problem (fix L j v))
+      shows unbounded (problem L)
+  proof -
+    let ?k = coefficient (cost L) j ⋅ v
+    have ∃y ∈ feasible (problem L). ¬prefers (direction L) w (⟦cost L⟧ y) for w
+    proof -
+      obtain y where member: y ∈ feasible (problem (fix L j v))
+          and passing: ¬prefers (direction L) (w - ?k) (⟦cost (fix L j v)⟧ y)
+        using unlimited
+        by (auto simp add: unbounded.def fix.def)
+      have y(j := v) ∈ feasible (problem L)
+        using member
+        by (simp add: feasible_fix)
+      moreover have ⟦cost L⟧ (y(j := v)) = ⟦cost (fix L j v)⟧ y + ?k
+        by (rule cost_fix)
+      moreover have prefers (direction L) (w - ?k + ?k) (⟦cost (fix L j v)⟧ y + ?k) ⇔
+          prefers (direction L) (w - ?k) (⟦cost (fix L j v)⟧ y)
+        by (rule prefers_shift)
+      ultimately show ?thesis
+        using passing
+        by auto
+    qed
+    then show ?thesis
+      by (simp add: unbounded.def)
+  qed
+
+  /// Recognising pinned variables.
+  section Pinned variables
+
+  /// The only term of a form with exactly one term.
+  fun sole_term : sparse_form κ α → maybe (κ × α) where
+    sole_term [] = Nothing
+  | sole_term [t] = Just t
+  | sole_term (t # s # p) = Nothing
+
+  /// A form with one term $(i, a)$ denotes $a x_i$.
+  lemma evaluate_sole_term:
+      fixes α : {semiring}
+    assumes found: sole_term p = Just (i, a)
+      shows ⟦p⟧ x = a ⋅ x i
+  using found
+  by (induct p rule: sole_term.induct) auto
+
+  /// Whether a constraint $a x_j\le b$ with $a>0$ and $b\le av$ bounds
+  /// `j` above by `v`.
+  def caps : (eq κ, zero α, times α, decidable_order α) ⇒ κ → α → constraint κ α → bool where
+    caps j v c =
+      (case sole_term (form c) of
+         Just (i, a) ⇒ i == j && 0 <? a && (Inequalities.bound c ≤? a ⋅ v)
+       | Nothing ⇒ False)
+
+  /// Whether a constraint $a x_j\le b$ with $a<0$ and $b\le av$ bounds
+  /// `j` below by `v`.
+  def floors : (eq κ, zero α, times α, decidable_order α) ⇒ κ → α → constraint κ α → bool where
+    floors j v c =
+      (case sole_term (form c) of
+         Just (i, a) ⇒ i == j && a <? 0 && (Inequalities.bound c ≤? a ⋅ v)
+       | Nothing ⇒ False)
+
+  /// A capping constraint bounds its variable above wherever it holds.
+  lemma caps_sound:
+      fixes α : {linear_ordered_domain, decidable_order}
+        and κ : {eq}
+    assumes capped: caps j v c = True
+        and holding: holds c x
+      shows x j ≤ v
+  proof (cases sole_term (form c))
+    case Nothing
+    then show ?thesis
+      using capped
+      by (simp add: caps.def)
+  next
+    case (Just term)
+    obtain i a where term: term = (i, a)
+      by (cases term) auto
+    have same: i = j
+      and positive: 0 < a
+      and tight: Inequalities.bound c ≤ a ⋅ v
+      using capped Just term
+      by (auto simp add: caps.def)
+    have sole_term (form c) = Just (i, a)
+      using Just term
+      by simp
+    then have value: ⟦form c⟧ x = a ⋅ x i
+      by (rule evaluate_sole_term)
+    have ⟦form c⟧ x ≤ Inequalities.bound c
+      using holding
+      by (rule holds_le)
+    then have a ⋅ x j ≤ a ⋅ v
+      using value same tight
+      by (auto intro: le_trans)
+    then show ?thesis
+      using positive
+      by simp
+  qed
+
+  /// A flooring constraint bounds its variable below wherever it holds.
+  lemma floors_sound:
+      fixes α : {linear_ordered_domain, decidable_order}
+        and κ : {eq}
+    assumes floored: floors j v c = True
+        and holding: holds c x
+      shows v ≤ x j
+  proof (cases sole_term (form c))
+    case Nothing
+    then show ?thesis
+      using floored
+      by (simp add: floors.def)
+  next
+    case (Just term)
+    obtain i a where term: term = (i, a)
+      by (cases term) auto
+    have same: i = j
+      and negative: a < 0
+      and tight: Inequalities.bound c ≤ a ⋅ v
+      using floored Just term
+      by (auto simp add: floors.def)
+    have sole_term (form c) = Just (i, a)
+      using Just term
+      by simp
+    then have value: ⟦form c⟧ x = a ⋅ x i
+      by (rule evaluate_sole_term)
+    have ⟦form c⟧ x ≤ Inequalities.bound c
+      using holding
+      by (rule holds_le)
+    then have products: a ⋅ x j ≤ a ⋅ v
+      using value same tight
+      by (auto intro: le_trans)
+    have positive: 0 < -a
+      using negative
+      by arith
+    have (-a) ⋅ v ≤ (-a) ⋅ x j
+      using products
+      by arith
+    then show ?thesis
+      using positive
+      by simp
+  qed
+
+  /// Whether a programme has a capping and a flooring constraint pinning
+  /// `j` at `v`.
+  def pinned_test : (eq κ, zero α, times α, decidable_order α) ⇒ programme κ α → κ → α → bool where
+    pinned_test L j v = (anyb (caps j v) (constraints L) && anyb (floors j v) (constraints L))
+
+  /// A capping constraint among those an assignment satisfies bounds the
+  /// variable above.
+  lemma capped_member:
+      fixes α : {linear_ordered_domain, decidable_order}
+        and κ : {eq}
+    assumes found: anyb (caps j v) C = True
+        and holding: ∀c. c ∈ C ⇒ holds c y
+      shows y j ≤ v
+  using found holding
+  by (induct C) (auto intro: caps_sound)
+
+  /// A flooring constraint among those an assignment satisfies bounds the
+  /// variable below.
+  lemma floored_member:
+      fixes α : {linear_ordered_domain, decidable_order}
+        and κ : {eq}
+    assumes found: anyb (floors j v) C = True
+        and holding: ∀c. c ∈ C ⇒ holds c y
+      shows v ≤ y j
+  using found holding
+  by (induct C) (auto intro: floors_sound)
+
+  /// A pin that passes the test holds at every feasible point.
+  lemma pinned_test_sound:
+      fixes α : {linear_ordered_domain, decidable_order}
+        and κ : {eq}
+    assumes pinned: pinned_test L j v = True
+      shows ∀y. y ∈ feasible (problem L) ⇒ y j = v
+  proof -
+    have y j = v if member: y ∈ feasible (problem L) for y
+    proof -
+      have holding: ∀c. c ∈ constraints L ⇒ holds c y
+        using member
+        by simp
+      have y j ≤ v
+        using pinned holding
+        by (auto simp add: pinned_test.def intro: capped_member)
+      moreover have v ≤ y j
+        using pinned holding
+        by (auto simp add: pinned_test.def intro: floored_member)
+      ultimately show ?thesis
+        by (rule le_antisym)
+    qed
+    then show ?thesis
+      by auto
+  qed
+
+  /// Presolving and postsolving.
+  section Presolve
+
+  /// Fix each proposed variable whose pin passes the test, in order.
+  fun presolve : (eq κ, linear_ordered_domain α, decidable_order α) ⇒
+      programme κ α → list (κ × α) → programme κ α where
+    presolve L [] = L
+  | presolve L ((j, v) # proposals) =
+      (if pinned_test L j v then presolve (fix L j v) proposals else presolve L proposals)
+
+  /// Put back the values of the variables [`presolve`] fixed, the last
+  /// fixed first.
+  fun postsolve : (eq κ, linear_ordered_domain α, decidable_order α) ⇒
+      programme κ α → list (κ × α) → (κ → α) → κ → α where
+    postsolve L [] x = x
+  | postsolve L ((j, v) # proposals) x =
+      (if pinned_test L j v then (postsolve (fix L j v) proposals x)(j := v) else postsolve L proposals x)
+
+  /// The fixed costs [`presolve`] removes from the cost.
+  fun offset : (eq κ, linear_ordered_domain α, decidable_order α) ⇒
+      programme κ α → list (κ × α) → α where
+    offset L [] = 0
+  | offset L ((j, v) # proposals) =
+      (if pinned_test L j v then offset (fix L j v) proposals + coefficient (cost L) j ⋅ v
+       else offset L proposals)
+
+  /// Postsolving an optimum of the presolved programme gives an optimum of
+  /// the original, for every list of proposals.
+  theorem optimal_presolve:
+      fixes α : {linear_ordered_domain, decidable_order}
+        and κ : {eq}
+    assumes found: optimal (problem (presolve L proposals)) x
+      shows optimal (problem L) (postsolve L proposals x)
+  using found
+  proof (induct L proposals rule: presolve.induct)
+    case (eq1 M)
+    then show ?case
+      by simp
+  next
+    case (eq2 M j v rest)
+    show ?case
+    proof (cases pinned_test M j v)
+      case True
+      have pinned: ∀y. y ∈ feasible (problem M) ⇒ y j = v
+        using True
+        by (rule pinned_test_sound)
+      have optimal (problem (presolve (fix M j v) rest)) x
+        using eq2.prems True
+        by simp
+      then have optimal (problem (fix M j v)) (postsolve (fix M j v) rest x)
+        using eq2.IH True
+        by auto
+      then have optimal (problem M) ((postsolve (fix M j v) rest x)(j := v))
+        using pinned
+        by (auto intro: optimal_fix)
+      then show ?thesis
+        using True
+        by simp
+    next
+      case False
+      then show ?thesis
+        using eq2.IH eq2.prems
+        by simp
+    qed
+  qed
+
+  /// A programme whose presolved version is infeasible is infeasible.
+  theorem infeasible_presolve:
+      fixes α : {linear_ordered_domain, decidable_order}
+        and κ : {eq}
+    assumes none: infeasible (problem (presolve L proposals))
+      shows infeasible (problem L)
+  using none
+  proof (induct L proposals rule: presolve.induct)
+    case (eq1 M)
+    then show ?case
+      by simp
+  next
+    case (eq2 M j v rest)
+    show ?case
+    proof (cases pinned_test M j v)
+      case True
+      have infeasible (problem (fix M j v))
+        using eq2.IH eq2.prems True
+        by auto
+      moreover have ∀y. y ∈ feasible (problem M) ⇒ y j = v
+        using True
+        by (rule pinned_test_sound)
+      ultimately show ?thesis
+        by (auto intro: infeasible_fix)
+    next
+      case False
+      then show ?thesis
+        using eq2.IH eq2.prems
+        by simp
+    qed
+  qed
+
+  /// A programme whose presolved version is unbounded is unbounded.
+  theorem unbounded_presolve:
+      fixes α : {linear_ordered_domain, decidable_order}
+        and κ : {eq}
+    assumes unlimited: unbounded (problem (presolve L proposals))
+      shows unbounded (problem L)
+  using unlimited
+  proof (induct L proposals rule: presolve.induct)
+    case (eq1 M)
+    then show ?case
+      by simp
+  next
+    case (eq2 M j v rest)
+    show ?case
+    proof (cases pinned_test M j v)
+      case True
+      have unbounded (problem (fix M j v))
+        using eq2.IH eq2.prems True
+        by auto
+      then show ?thesis
+        by (rule unbounded_fix)
+    next
+      case False
+      then show ?thesis
+        using eq2.IH eq2.prems
+        by simp
+    qed
+  qed
+
+  /// Postsolving adds the offset to the cost.
+  lemma cost_postsolve:
+    fixes α : {linear_ordered_domain, decidable_order}
+      and κ : {eq}
+    shows ∀x. ⟦cost L⟧ (postsolve L proposals x) = ⟦cost (presolve L proposals)⟧ x + offset L proposals
+  proof (induct L proposals rule: presolve.induct)
+    case (eq1 M)
+    show ?case
+      by simp
+  next
+    case (eq2 M j v rest)
+    show ?case
+    proof (cases pinned_test M j v)
+      case True
+      have ⟦cost M⟧ ((postsolve (fix M j v) rest x)(j := v)) =
+          ⟦cost (fix M j v)⟧ (postsolve (fix M j v) rest x) + coefficient (cost M) j ⋅ v
+        by (rule cost_fix)
+      then show ?thesis
+        using eq2.IH True
+        by (simp add: additive_monoid.assoc)
+    next
+      case False
+      then show ?thesis
+        using eq2.IH
+        by simp
+    qed
+  qed
+
+  /// The optimum value of a presolved programme, shifted by the offset, is
+  /// the optimum value of the original.
+  corollary optimum_presolve:
+      fixes α : {linear_ordered_domain, decidable_order}
+        and κ : {eq}
+    assumes value: optimum (problem (presolve L proposals)) w
+      shows optimum (problem L) (w + offset L proposals)
+  proof -
+    obtain x where found: optimal (problem (presolve L proposals)) x
+        and attained: ⟦cost (presolve L proposals)⟧ x = w
+      using value
+      by (auto simp add: optimum.def)
+    have optimal (problem L) (postsolve L proposals x)
+      using found
+      by (rule optimal_presolve)
+    moreover have ⟦cost L⟧ (postsolve L proposals x) = w + offset L proposals
+      using cost_postsolve attained
+      by auto
+    ultimately show ?thesis
+      by (auto simp add: optimum.def)
+  qed
+
+  /// The pin a constraint proposes: $a x_j\le b$ with $a>0$ proposes
+  /// $x_j = b/a$, and other constraints propose nothing.
+  def proposal : (field α, decidable_order α) ⇒ constraint κ α → list (κ × α) where
+    proposal c =
+      (case sole_term (form c) of
+         Just (i, a) ⇒ (if 0 <? a then [(i, Inequalities.bound c / a)] else [])
+       | Nothing ⇒ [])
+
+  /// The pins the constraints of a programme propose, which [`presolve`]
+  /// checks before it uses them.
+  def fixings : (field α, decidable_order α) ⇒ programme κ α → list (κ × α) where
+    fixings L = concat (List.map proposal (constraints L))
+
+  /// Postsolving answers with their certificates.
+  section Postsolving answers
+
+  /// What weights `y` on the constraints, with `k` times the signed cost,
+  /// leave of the variable `j`: its coefficient in the weighted sum of the
+  /// constraint forms plus `k` times its signed cost coefficient. Weights
+  /// for a programme with `j` fixed cancel every other variable, and this
+  /// is what remains once the constraints regain their terms of `j`.
+  def residual : (eq κ, ring α) ⇒ programme κ α → κ → α → list α → α where
+    residual L j k y =
+      List.foldr (λ(w, c) total. w ⋅ coefficient (form c) j + total)
+        (signed (direction L) k ⋅ coefficient (cost L) j) (zip y (constraints L))
+
+  /// Test for a constraint that can cancel the residual of `j` at `v`. A negative
+  /// residual calls for an upper bound and a positive one for a lower bound.
+  /// For zero the test also looks for a lower bound.
+  def carries : (eq κ, ring α, decidable_order α) ⇒ κ → α → α → constraint κ α → bool where
+    carries j v r c = (if r <? 0 then caps j v c else floors j v c)
+
+  /// Add `extra` to the weight of the first constraint that passes `p`, the
+  /// missing weights counting as 0.
+  fun reweigh : (zero α, plus α) ⇒ (constraint κ α → bool) → α → list α → list (constraint κ α) → list α where
+    reweigh p extra [] [] = []
+  | reweigh p extra [] (c # cs) = (if p c then [extra] else 0 # reweigh p extra [] cs)
+  | reweigh p extra (w # ws) [] = w # ws
+  | reweigh p extra (w # ws) (c # cs) = (if p c then (w + extra) # ws else w # reweigh p extra ws cs)
+
+  /// Weights for the programme with `j` fixed at `v`, as weights for the
+  /// original: the first constraint $a x_j\le b$ that carries the residual
+  /// $r$ takes the extra weight $-r/a\ge0$, so that the terms of `j` cancel
+  /// too. Since the pin makes $b=av$ at every feasible point, the dual
+  /// value moves by exactly the fixed cost.
+  def unfix_weights : (eq κ, linear_ordered_field α, decidable_order α) ⇒
+      programme κ α → κ → α → α → list α → list α where
+    unfix_weights L j v k y =
+      (let r = residual L j k y in
+       case find (carries j v r) (constraints L) of
+         Nothing ⇒ y
+       | Just c ⇒ reweigh (carries j v r) (-r / coefficient (form c) j) y (constraints L))
+
+  /// Numerators over the denominator `d` for the programme with `j` fixed
+  /// at `v`, as numerators for the original: when the carrying constraint
+  /// has the coefficient $a$, every numerator and the denominator are
+  /// multiplied by $|a|$ and that constraint's numerator gains $|r|$,
+  /// which preserves integrality when $a$, $r$ and the original weights’
+  /// numerators and denominator are integral.
+  def unfix_numerators : (eq κ, linear_ordered_field α, decidable_order α) ⇒
+      programme κ α → κ → α → list α → α → list α × α where
+    unfix_numerators L j v w d =
+      (let r = residual L j d w in
+       case find (carries j v r) (constraints L) of
+         Nothing ⇒ (w, d)
+       | Just c ⇒
+           (if r <? 0 || 0 <? r then
+              (let a = coefficient (form c) j in
+               let m = (if 0 <? a then a else -a) in
+               (reweigh (carries j v r) (if 0 <? r then r else -r) (List.map (λu. m ⋅ u) w) (constraints L),
+                m ⋅ d))
+            else (w, d)))
+
+  /// An answer for the programme with `j` fixed at `v`, with its
+  /// certificate, as an answer for the original: points and rays take the
+  /// value `v` and the direction 0 at `j`, a reported bound gains the
+  /// fixed cost, and weights cancel the terms of `j`, with the cost for a
+  /// bound and without it for infeasibility.
+  def unfix : (eq κ, linear_ordered_field α, decidable_order α) ⇒
+      programme κ α → κ → α → status (κ → α) α × certificate κ α → status (κ → α) α × certificate κ α where
+    unfix L j v a =
+      (let (s, e) = a in
+       let k = (case s of Infeasible ⇒ 0 | _ ⇒ 1) in
+       ((case s of
+           Optimal x ⇒ Optimal (x(j := v))
+         | Feasible x b ⇒ Feasible (x(j := v)) (b + coefficient (cost L) j ⋅ v)
+         | _ ⇒ s),
+        (case e of
+           Weights y ⇒ Weights (unfix_weights L j v k y)
+         | Scaled w d ⇒ (let (u, m) = unfix_numerators L j v w d in Scaled u m)
+         | Ray x d ⇒ Ray (x(j := v)) (d(j := 0)))))
+
+  /// An answer for the programme [`presolve`] makes, as an answer for the
+  /// original: each fixing is undone, the last first, as in [`postsolve`].
+  fun restore : (eq κ, linear_ordered_field α, decidable_order α) ⇒
+      programme κ α → list (κ × α) → status (κ → α) α × certificate κ α → status (κ → α) α × certificate κ α where
+    restore L [] a = a
+  | restore L ((j, v) # proposals) a =
+      (if pinned_test L j v then unfix L j v (restore (fix L j v) proposals a) else restore L proposals a)
+
+  /// Whether a constraint has no terms, as the constraints of a fixed
+  /// variable become.
+  def blank : constraint κ α → bool where
+    blank c = (case form c of [] ⇒ True | t # p ⇒ False)
+
+  /// A programme without its constraints that have no terms.
+  def prune : programme κ α → programme κ α where
+    prune L = Programme (filter (λc. notb (blank c)) (constraints L)) (cost L) (direction L)
+
+  /// Weights on the constraints a pruned programme keeps, spread over all
+  /// the constraints, with weight 0 on each constraint without terms.
+  fun spread : zero α ⇒ list (constraint κ α) → list α → list α where
+    spread [] y = []
+  | spread (c # cs) [] = 0 # spread cs []
+  | spread (c # cs) (w # y) = (if blank c then 0 # spread cs (w # y) else w # spread cs y)
+
+  /// An answer for the pruned programme as an answer for the original: the
+  /// status is the same and weights are spread.
+  def unprune : zero α ⇒
+      programme κ α → status (κ → α) α × certificate κ α → status (κ → α) α × certificate κ α where
+    unprune L a =
+      (let (s, e) = a in
+       (s,
+        case e of
+          Weights y ⇒ Weights (spread (constraints L) y)
+        | Scaled w d ⇒ Scaled (spread (constraints L) w) d
+        | Ray x d ⇒ Ray x d))
+
+  /// Farkas weights for a constraint without terms that fails, $0\le b$
+  /// with $b<0$ or $0<b$ with $b\le0$: weight 1 on the first such
+  /// constraint and 0 on the others.
+  fun contradiction : (zero α, one α, decidable_order α) ⇒ list (constraint κ α) → maybe (list α) where
+    contradiction [] = Nothing
+  | contradiction (c # cs) =
+      (if blank c && (if strict c then Inequalities.bound c ≤? 0 else Inequalities.bound c <? 0) then
+         Just (1 # replicate (length cs) 0)
+       else (case contradiction cs of Nothing ⇒ Nothing | Just y ⇒ Just (0 # y)))
+
+  /// Fix variables confirmed by [`pinned_test`]. If no constant constraint fails,
+  /// remove constant constraints and call `solver`. Reconstruct an answer and
+  /// certificate for the original programme. The caller must check them.
+  def presolved : (eq κ, linear_ordered_field α, decidable_order α) ⇒
+      (programme κ α → status (κ → α) α × certificate κ α) →
+      programme κ α → status (κ → α) α × certificate κ α where
+    presolved solver L =
+      (let proposals = fixings L in
+       let M = presolve L proposals in
+       restore L proposals
+         (case contradiction (constraints M) of
+            Just y ⇒ (Infeasible, Weights y)
+          | Nothing ⇒ unprune M (solver (prune M))))
+
+end

@@ -1,0 +1,1577 @@
+/// Interning a node into a table finds the node or appends it.
+///
+/// A table is [indexed][`indexed`] in order when its node vector is well
+/// formed, its hash index is aligned, every entry of the index and of the maps
+/// of integer and real numerals names a position below the size that holds its
+/// node ([`held`]), and every node's arguments are earlier nodes
+/// ([acyclic][`acyclic`]). An [internable][`internable`] node is one that is
+/// not a numeral, or a numeral without arguments at the sort of the integers or
+/// of the reals. Interning refuses a node with an argument outside the table,
+/// leaving the table unchanged ([`intern_refused`]). Interning an internable
+/// node over nodes of an indexed table either finds a position that already
+/// holds the node or appends the node at the end ([`intern_finds_or_appends`]),
+/// and the returned position holds the node ([`intern_below`],
+/// [`intern_node`]). Either way the result extends the table
+/// ([`intern_extends`]) and is again indexed ([`intern_indexed`]), and the
+/// table holding only $\top$ and $\bot$ is indexed ([`indexed_empty`]). Neither
+/// the probing invariant of the hash index nor the order of the numeral maps is
+/// needed, since their lookups always answer one of their entries.
+///
+/// Interning a shape (`Logic.SMT.Terms.Shape.shape_node`) interns the nodes of
+/// its argument shapes first. When every numeral the shape applies is
+/// [internable][`internable_shape`], interning it into an indexed table extends
+/// the table and keeps it indexed ([`shape_node_extends`],
+/// [`shape_node_indexed`]), and when its [named nodes][`shape_names`] lie
+/// within the table it gives a node of the shape below the size of the result
+/// ([`shape_node_shape`], [`shape_node_below`]). A fold each of whose steps
+/// extends an indexed table and keeps it indexed does so too
+/// ([`foldl_extends`], [`foldl_indexed`]). The interned equation of nodes of
+/// two shapes equates a node of each, in either order
+/// ([`intern_equation_equates`]), so the atom of a literal shape whose named
+/// nodes lie within the table has the shape of its atom or equates its two
+/// shapes ([`atomic_node_shape`], [`equated_node_equates`]). The definitions
+/// here serve the proofs only, and no extracted code reads them. Every result
+/// holds at grade $I$.
+theory Logic.SMT.Terms.Interning where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.Order
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+open import Data.Hash.Entries
+import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Tree.Basic as Tree
+import Data.Tree.Search.AVL as AVL
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Terms.Clauses
+open import Logic.SMT.Terms.Congruence
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Shape
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// The soundness of the indices of a table.
+section Indices
+
+/// A node that interning hash-conses by itself: a numeral, which interning
+/// finds by its rational alone, has no arguments and the sort of the
+/// integers or of the reals. Every other node is internable.
+def internable : node → prop where
+  internable n =
+    (∀q. operator n = Numeral q ⇒ arguments n = [] ∧ (sort n = Integer ∨ sort n = Real))
+
+/// Every pair of an association, read through `node_of`, names a position
+/// below the size of the table that holds the node of its key.
+def held : table → list (α × ℕ) → (α → node) → prop where
+  held t pairs node_of = (∀x j. (x, j) ∈ pairs ⇒ j < size t ∧ node_at t j = node_of x)
+
+/// **A table is indexed in order**: its indices are sound, and every node's
+/// arguments are earlier nodes. The node vector is well formed, the hash
+/// index is aligned, the index and the maps of integer and of real numerals
+/// [hold][`held`] their nodes at the positions they give, and the table is
+/// [acyclic][`acyclic`].
+def indexed : table → prop where
+  indexed t =
+    (VectorLaws.well_formed (nodes t) ∧ entries_aligned (index t) ∧
+     held t (HashMap.entries (index t)) (λn. n) ∧
+     held t (Tree.inorder (AVL.entries (integers t))) (λq. Node (Numeral q) [] Integer) ∧
+     held t (Tree.inorder (AVL.entries (reals t))) (λq. Node (Numeral q) [] Real) ∧
+     acyclic t)
+
+/// An extension holds every node at the positions the table holds it.
+lemma held_extends:
+  assumes extended: extends t t'
+      and positions: held t pairs node_of
+    shows held t' pairs node_of
+using extended positions
+by (auto simp: held.def extends.def intro: less_le_trans)
+
+/// Extensions of a table: itself, an extension of an extension, a table
+/// with the same nodes, and one with a node appended.
+section Nodes
+
+/// A table extends itself.
+lemma extends_refl:
+  shows extends t t
+by (simp add: extends.def)
+
+/// An extension of an extension of a table extends it.
+lemma extends_trans:
+  assumes first: extends t t'
+      and second: extends t' t''
+    shows extends t t''
+proof -
+  have sizes: size t ≤ size t' ∧ size t' ≤ size t''
+    using first second
+    by (simp add: extends.def)
+  have below: ∀k. k < size t ⇒ k < size t'
+    using sizes
+    by (auto intro: less_le_trans)
+  show ?thesis
+    using first second sizes below
+    by (auto simp: extends.def intro: le_trans)
+qed
+
+/// A table with the same nodes extends it.
+lemma same_nodes_extends:
+  assumes same: nodes t' = nodes t
+    shows extends t t'
+using same
+by (simp add: extends.def size.def node_at.def)
+
+/// Tables with the same nodes have the same node at every position.
+lemma same_nodes_node:
+  assumes same: nodes t' = nodes t
+    shows node_at t' k = node_at t k
+using same
+by (simp add: node_at.def)
+
+/// Appending a node to well-formed nodes extends the table.
+lemma push_extends:
+  assumes formed: VectorLaws.well_formed (nodes t)
+      and pushed: nodes t' = Vector.push (nodes t) n
+    shows extends t t'
+using formed pushed VectorLaws.get_push[OF formed]
+by (auto simp: extends.def size.def node_at.def dest: less_not_le)
+
+/// Appending a node to well-formed nodes puts it at the old size.
+lemma push_node:
+  assumes formed: VectorLaws.well_formed (nodes t)
+      and pushed: nodes t' = Vector.push (nodes t) n
+    shows node_at t' (size t) = n
+using pushed VectorLaws.get_push[OF formed]
+by (simp add: size.def node_at.def)
+
+/// Appending a node puts the old size below the new one.
+lemma push_below:
+  assumes pushed: nodes t' = Vector.push (nodes t) n
+    shows size t < size t'
+using pushed
+by (simp add: size.def)
+
+/// A table with the nodes of an acyclic table is acyclic.
+lemma same_nodes_acyclic:
+  assumes same: nodes t' = nodes t
+      and ordered: acyclic t
+    shows acyclic t'
+using same ordered
+by (simp add: acyclic.def size.def arguments_of.def node_at.def)
+
+/// Appending a node whose arguments precede the old size to the well-formed
+/// nodes of an acyclic table keeps it acyclic: the old nodes keep their
+/// arguments, and the new node comes last.
+lemma push_acyclic:
+  assumes formed: VectorLaws.well_formed (nodes t)
+      and pushed: nodes t' = Vector.push (nodes t) n
+      and earlier: within t (arguments n)
+      and ordered: acyclic t
+    shows acyclic t'
+proof -
+  have extended: extends t t'
+    by (rule push_extends[OF formed pushed])
+  have last: node_at t' (size t) = n
+    by (rule push_node[OF formed pushed])
+  have grown: size t' = Suc (size t)
+    using pushed
+    by (simp add: size.def)
+  have every: ∀k a. k < size t' ⇒ a ∈ arguments_of t' k ⇒ a < k
+  proof
+       fix k a
+    assume inside: k < size t'
+       and member: a ∈ arguments_of t' k
+    consider (old) k < size t
+           | (new) size t ≤ k
+      using Arithmetic.Natural.Comparison.less_total[of k (size t)]
+      by blast
+    then show a < k
+    proof cases
+      case old
+      have same: arguments_of t' k = arguments_of t k
+        using extends_reads[OF extended old]
+        by blast
+      show ?thesis
+        using ordered old member same
+        by (auto simp: acyclic.def)
+    next
+      case new
+      have at_end: k = size t
+        using inside grown new
+        by (auto intro: le_antisym)
+      show ?thesis
+        using earlier member last at_end
+        by (simp add: arguments_of.def within.def)
+    qed
+  qed
+  show ?thesis
+    using every
+    by (simp add: acyclic.def)
+qed
+
+/// The indices that interning reads and writes.
+section Lookups
+
+/// A numeral map that the table holds answers lookups with positions that
+/// hold their numerals: a lookup answers an entry of the map, whatever its
+/// order.
+lemma lookup_held:
+    fixes tree : AVL.avl_tree ℚ ℕ
+  assumes positions: held t (Tree.inorder (AVL.entries tree)) node_of
+      and found: AVL.lookup q tree = Just j
+    shows j < size t ∧ node_at t j = node_of q
+using positions AVL.lookup_member[OF found]
+by (auto simp: held.def)
+
+/// Updating a numeral map that the table holds with a position that the
+/// extension holds the new numeral at gives a map that the extension holds.
+lemma update_held:
+    fixes tree : AVL.avl_tree ℚ ℕ
+  assumes positions: held t (Tree.inorder (AVL.entries tree)) node_of
+      and extended: extends t t'
+      and below: k < size t'
+      and node: node_at t' k = node_of q
+    shows held t' (Tree.inorder (AVL.entries (AVL.update q k tree))) node_of
+proof -
+  have old: held t' (Tree.inorder (AVL.entries tree)) node_of
+    by (rule held_extends[OF extended positions])
+  show ?thesis
+    using old below node
+    by (auto simp: held.def dest: AVL.inorder_update_member)
+qed
+
+/// A hash index that the table holds answers a key it already has with a
+/// position that holds the key's node: the entries are unchanged, so the
+/// value of the key's entry is one the table holds.
+lemma found_held:
+  assumes aligned: entries_aligned m
+      and positions: held t (HashMap.entries m) (λn. n)
+      and result: HashMap.find_or_insert m n k = (e, m')
+      and old: e ≠ HashMap.count m
+    shows default k (HashMap.value_at m' e) < size t ∧
+      node_at t (default k (HashMap.value_at m' e)) = n
+proof -
+  have keyed: HashMap.key_at m' e = Just n ∧ entries_aligned m'
+    using find_or_insert_entries[OF aligned result]
+    by blast
+  obtain y where value: HashMap.value_at m' e = Just y
+    using keyed value_at_key
+    by blast
+  have (n, y) ∈ HashMap.entries m'
+    using keyed value
+    by (auto simp: member_entries)
+  then have (n, y) ∈ HashMap.entries m
+    using find_or_insert_found_entries[OF result old]
+    by simp
+  then show ?thesis
+    using positions value
+    by (auto simp: held.def)
+qed
+
+/// Finding or inserting a node in a hash index that the table holds, with a
+/// position that the extension holds the node at, gives an index that the
+/// extension holds: the new entry is that pair, and the others are old.
+lemma inserted_held:
+  assumes aligned: entries_aligned m
+      and positions: held t (HashMap.entries m) (λn. n)
+      and extended: extends t t'
+      and below: k < size t'
+      and node: node_at t' k = n
+      and result: HashMap.find_or_insert m n k = (e, m')
+    shows held t' (HashMap.entries m') (λn. n)
+proof -
+  have old: held t' (HashMap.entries m) (λn. n)
+    by (rule held_extends[OF extended positions])
+  have ∀x y. (x, y) ∈ HashMap.entries m' ⇒ (x, y) = (n, k) ∨ (x, y) ∈ HashMap.entries m
+    using find_or_insert_entries[OF aligned result]
+    by blast
+  then show ?thesis
+    using old below node
+    by (auto simp: held.def)
+qed
+
+/// Interning.
+section Interning
+
+/// A selection of numerals passes an operator that is not a numeral to its
+/// default.
+lemma other_operator_case:
+  assumes other: ∀q. p ≠ Numeral q
+    shows (case p of Numeral q ⇒ f q | _ ⇒ g) = g
+using other
+by (cases p) auto
+
+/// A property holds of a selection of bound variables and numerals when it
+/// holds of each of its branches, the default one for an operator that is
+/// neither. This splits the selection intuitionistically, by the cases of
+/// the operator, where asking whether the operator is some bound variable
+/// or some numeral would need the excluded middle.
+lemma bound_numeral_cases:
+  assumes bound: ∀i. P (f i)
+      and numeral: ∀q. P (g q)
+      and other: (∀i. p ≠ Bound i) ⇒ (∀q. p ≠ Numeral q) ⇒ P h
+    shows P (case p of Bound i ⇒ f i | Numeral q ⇒ g q | _ ⇒ h)
+using bound numeral other
+by (cases p) auto
+
+/// The arguments of a node within a table pass the test that interning
+/// makes of them.
+lemma intern_guard:
+  assumes table: t = Table v m zs rs hs c
+      and earlier: within t (arguments n)
+    shows allb (· <? Vector.size v) (arguments n) = True
+using within_test[OF earlier] table
+by (simp add: size.def)
+
+/// **Interning refuses a node outside the table**: a node with an argument
+/// at or beyond the size leaves the table unchanged, at the position of
+/// $\top$.
+lemma intern_refused:
+  assumes refused: allb (· <? size t) (arguments n) = False
+    shows intern t n = (t, truth)
+proof (cases t)
+  case (Table v m zs rs hs c)
+  then show ?thesis
+    using refused
+    by (simp add: size.def Function.Basic.let_in.def)
+qed
+
+/// Interning a node that is not a numeral, over nodes of the table, finds or
+/// inserts it in the hash index, appending it when the index had no entry
+/// for it.
+lemma intern_hashed:
+  assumes table: t = Table v m zs rs hs c
+      and earlier: within t (arguments n)
+      and other: ∀q. operator n ≠ Numeral q
+      and inserted: HashMap.find_or_insert m n (Vector.size v) = (e, m')
+    shows intern t n =
+      (if e == HashMap.count m then
+         (Table (Vector.push v n) m' zs rs (inhabit hs n (Vector.size v)) (raise c n),
+          Vector.size v)
+       else (Table v m' zs rs hs c, default (Vector.size v) (HashMap.value_at m' e)))
+using table inserted intern_guard[OF table earlier]
+by (simp add: other_operator_case[OF other] Function.Basic.let_in.def)
+
+/// Interning an integer numeral over nodes of the table looks it up in the
+/// map of integer numerals, appending it when the map has no entry for its
+/// value.
+lemma intern_integer:
+  assumes table: t = Table v m zs rs hs c
+      and earlier: within t (arguments n)
+      and numeral: operator n = Numeral q
+      and integer: sort n = Integer
+    shows intern t n =
+      (case AVL.lookup q zs of
+         Just j ⇒ (Table v m zs rs hs c, j)
+       | Nothing ⇒
+           (Table (Vector.push v n) m (AVL.update q (Vector.size v) zs) rs
+              (inhabit hs n (Vector.size v)) c, Vector.size v))
+using table numeral integer intern_guard[OF table earlier]
+by (cases (AVL.lookup q zs)) (auto simp: intern_numeral.def Function.Basic.let_in.def)
+
+/// Interning a numeral of another sort over nodes of the table looks it up
+/// in the map of real numerals, appending it when the map has no entry for
+/// its value.
+lemma intern_real:
+  assumes table: t = Table v m zs rs hs c
+      and earlier: within t (arguments n)
+      and numeral: operator n = Numeral q
+      and real: sort n ≠ Integer
+    shows intern t n =
+      (case AVL.lookup q rs of
+         Just j ⇒ (Table v m zs rs hs c, j)
+       | Nothing ⇒
+           (Table (Vector.push v n) m zs (AVL.update q (Vector.size v) rs)
+              (inhabit hs n (Vector.size v)) c, Vector.size v))
+using table numeral real intern_guard[OF table earlier]
+by (cases (AVL.lookup q rs)) (auto simp: intern_numeral.def Function.Basic.let_in.def)
+
+/// **Interning finds the node or appends it**: interning an internable node
+/// over nodes of an indexed table either keeps the nodes and returns a
+/// position below the size that holds the node, or appends the node and
+/// returns the old size.
+lemma intern_finds_or_appends:
+  assumes sound: indexed t
+      and admitted: internable n
+      and earlier: within t (arguments n)
+      and result: intern t n = (t', k)
+    shows (nodes t' = nodes t ∧ k < size t ∧ node_at t k = n) ∨
+      (nodes t' = Vector.push (nodes t) n ∧ k = size t)
+proof (cases t)
+  case (Table v m zs rs hs c)
+  have aligned: entries_aligned m
+    using sound Table
+    by (simp add: indexed.def)
+  have hashed: held t (HashMap.entries m) (λn. n)
+    using sound Table
+    by (simp add: indexed.def)
+  have integers: held t (Tree.inorder (AVL.entries zs)) (λq. Node (Numeral q) [] Integer)
+    using sound Table
+    by (simp add: indexed.def)
+  have reals: held t (Tree.inorder (AVL.entries rs)) (λq. Node (Numeral q) [] Real)
+    using sound Table
+    by (simp add: indexed.def)
+  have sized: size t = Vector.size v ∧ nodes t = v
+    using Table
+    by (simp add: size.def)
+  consider (numeral) q where operator n = Numeral q
+         | (other) ∀q. operator n ≠ Numeral q
+    by (cases (operator n)) auto
+  then show ?thesis
+  proof cases
+    case (numeral q)
+    show ?thesis
+    proof (cases (sort n == Integer))
+      case True
+      have integer: sort n = Integer
+        using True
+        by (auto simp: true_iff)
+      have exact: n = Node (Numeral q) [] Integer
+        using admitted numeral integer
+        by (cases n) (auto simp: internable.def)
+      have unfolded: intern t n =
+          (case AVL.lookup q zs of
+             Just j ⇒ (Table v m zs rs hs c, j)
+           | Nothing ⇒
+               (Table (Vector.push v n) m (AVL.update q (Vector.size v) zs) rs
+                  (inhabit hs n (Vector.size v)) c, Vector.size v))
+        by (rule intern_integer[OF Table earlier numeral integer])
+      show ?thesis
+      proof (cases (AVL.lookup q zs))
+        case Nothing
+        have nodes t' = Vector.push (nodes t) n ∧ k = size t
+          using result unfolded Nothing sized
+          by auto
+        then show ?thesis
+          by blast
+      next
+        case (Just j)
+        have found: j < size t ∧ node_at t j = Node (Numeral q) [] Integer
+          using lookup_held[OF integers Just]
+          by simp
+        have nodes t' = nodes t ∧ k < size t ∧ node_at t k = n
+          using result unfolded Just sized found exact
+          by auto
+        then show ?thesis
+          by blast
+      qed
+    next
+      case False
+      have real: sort n ≠ Integer
+        using False
+        by auto
+      have exact: n = Node (Numeral q) [] Real
+        using admitted numeral real
+        by (cases n) (auto simp: internable.def)
+      have unfolded: intern t n =
+          (case AVL.lookup q rs of
+             Just j ⇒ (Table v m zs rs hs c, j)
+           | Nothing ⇒
+               (Table (Vector.push v n) m zs (AVL.update q (Vector.size v) rs)
+                  (inhabit hs n (Vector.size v)) c, Vector.size v))
+        by (rule intern_real[OF Table earlier numeral real])
+      show ?thesis
+      proof (cases (AVL.lookup q rs))
+        case Nothing
+        have nodes t' = Vector.push (nodes t) n ∧ k = size t
+          using result unfolded Nothing sized
+          by auto
+        then show ?thesis
+          by blast
+      next
+        case (Just j)
+        have found: j < size t ∧ node_at t j = Node (Numeral q) [] Real
+          using lookup_held[OF reals Just]
+          by simp
+        have nodes t' = nodes t ∧ k < size t ∧ node_at t k = n
+          using result unfolded Just sized found exact
+          by auto
+        then show ?thesis
+          by blast
+      qed
+    qed
+  next
+    case other
+    obtain e m' where inserted: HashMap.find_or_insert m n (Vector.size v) = (e, m')
+      by (cases (HashMap.find_or_insert m n (Vector.size v))) auto
+    have unfolded: intern t n =
+        (if e == HashMap.count m then
+           (Table (Vector.push v n) m' zs rs (inhabit hs n (Vector.size v)) (raise c n),
+            Vector.size v)
+         else (Table v m' zs rs hs c, default (Vector.size v) (HashMap.value_at m' e)))
+      by (rule intern_hashed[OF Table earlier other inserted])
+    show ?thesis
+    proof (cases (e == HashMap.count m))
+      case True
+      have nodes t' = Vector.push (nodes t) n ∧ k = size t
+        using result unfolded True sized
+        by auto
+      then show ?thesis
+        by blast
+    next
+      case False
+      have old: e ≠ HashMap.count m
+        using False
+        by auto
+      have found: default (Vector.size v) (HashMap.value_at m' e) < size t ∧
+          node_at t (default (Vector.size v) (HashMap.value_at m' e)) = n
+        by (rule found_held[OF aligned hashed inserted old])
+      have nodes t' = nodes t ∧ k < size t ∧ node_at t k = n
+        using result unfolded False sized found
+        by auto
+      then show ?thesis
+        by blast
+    qed
+  qed
+qed
+
+/// Interning an internable node into an indexed table extends the table, a
+/// refused node leaving it unchanged.
+theorem intern_extends:
+  assumes sound: indexed t
+      and admitted: internable n
+      and result: intern t n = (t', k)
+    shows extends t t'
+proof (cases (allb (· <? size t) (arguments n)))
+  case True
+  have earlier: within t (arguments n)
+    by (rule test_within[OF True])
+  have formed: VectorLaws.well_formed (nodes t)
+    using sound
+    by (simp add: indexed.def)
+  consider (found) nodes t' = nodes t
+         | (appended) nodes t' = Vector.push (nodes t) n
+    using intern_finds_or_appends[OF sound admitted earlier result]
+    by blast
+  then show ?thesis
+  proof cases
+    case found
+    then show ?thesis
+      by (rule same_nodes_extends)
+  next
+    case appended
+    then show ?thesis
+      by (rule push_extends[OF formed])
+  qed
+next
+  case False
+  have t' = t
+    using intern_refused[OF False] result
+    by simp
+  then show ?thesis
+    by (simp add: extends_refl)
+qed
+
+/// Interning an internable node over nodes of an indexed table returns a
+/// position below the size of the result.
+theorem intern_below:
+  assumes sound: indexed t
+      and admitted: internable n
+      and earlier: within t (arguments n)
+      and result: intern t n = (t', k)
+    shows k < size t'
+proof -
+  consider (found) nodes t' = nodes t ∧ k < size t
+         | (appended) nodes t' = Vector.push (nodes t) n ∧ k = size t
+    using intern_finds_or_appends[OF sound admitted earlier result]
+    by blast
+  then show ?thesis
+  proof cases
+    case found
+    then show ?thesis
+      by (simp add: size.def)
+  next
+    case appended
+    have pushed: nodes t' = Vector.push (nodes t) n
+      using appended
+      by blast
+    show ?thesis
+      using appended push_below[OF pushed]
+      by simp
+  qed
+qed
+
+/// Interning an internable node over nodes of an indexed table returns a
+/// position that holds the node.
+theorem intern_node:
+  assumes sound: indexed t
+      and admitted: internable n
+      and earlier: within t (arguments n)
+      and result: intern t n = (t', k)
+    shows node_at t' k = n
+proof -
+  have formed: VectorLaws.well_formed (nodes t)
+    using sound
+    by (simp add: indexed.def)
+  consider (found) nodes t' = nodes t ∧ node_at t k = n
+         | (appended) nodes t' = Vector.push (nodes t) n ∧ k = size t
+    using intern_finds_or_appends[OF sound admitted earlier result]
+    by blast
+  then show ?thesis
+  proof cases
+    case found
+    have same: nodes t' = nodes t
+      using found
+      by blast
+    show ?thesis
+      using found same_nodes_node[OF same]
+      by simp
+  next
+    case appended
+    have pushed: nodes t' = Vector.push (nodes t) n
+      using appended
+      by blast
+    show ?thesis
+      using appended push_node[OF formed pushed]
+      by simp
+  qed
+qed
+
+/// Interning an internable node over nodes of an indexed table keeps it
+/// indexed: a found node changes no index or node, and an appended one adds
+/// only its own entry at its new position, after its arguments.
+lemma intern_within_indexed:
+  assumes sound: indexed t
+      and admitted: internable n
+      and earlier: within t (arguments n)
+      and result: intern t n = (t', k)
+    shows indexed t'
+proof (cases t)
+  case (Table v m zs rs hs c)
+  have formed: VectorLaws.well_formed v
+    using sound Table
+    by (simp add: indexed.def)
+  have aligned: entries_aligned m
+    using sound Table
+    by (simp add: indexed.def)
+  have hashed: held t (HashMap.entries m) (λn. n)
+    using sound Table
+    by (simp add: indexed.def)
+  have integers: held t (Tree.inorder (AVL.entries zs)) (λq. Node (Numeral q) [] Integer)
+    using sound Table
+    by (simp add: indexed.def)
+  have reals: held t (Tree.inorder (AVL.entries rs)) (λq. Node (Numeral q) [] Real)
+    using sound Table
+    by (simp add: indexed.def)
+  have extended: extends t t'
+    by (rule intern_extends[OF sound admitted result])
+  have below: k < size t'
+    by (rule intern_below[OF sound admitted earlier result])
+  have node: node_at t' k = n
+    by (rule intern_node[OF sound admitted earlier result])
+  have ordered: acyclic t'
+  proof -
+    have vector: VectorLaws.well_formed (nodes t)
+      using sound
+      by (simp add: indexed.def)
+    have old: acyclic t
+      using sound
+      by (simp add: indexed.def)
+    consider (found) nodes t' = nodes t
+           | (appended) nodes t' = Vector.push (nodes t) n
+      using intern_finds_or_appends[OF sound admitted earlier result]
+      by blast
+    then show ?thesis
+    proof cases
+      case found
+      show ?thesis
+        by (rule same_nodes_acyclic[OF found old])
+    next
+      case appended
+      show ?thesis
+        by (rule push_acyclic[OF vector appended earlier old])
+    qed
+  qed
+  have hashed': held t' (HashMap.entries m) (λn. n)
+    by (rule held_extends[OF extended hashed])
+  have integers': held t' (Tree.inorder (AVL.entries zs)) (λq. Node (Numeral q) [] Integer)
+    by (rule held_extends[OF extended integers])
+  have reals': held t' (Tree.inorder (AVL.entries rs)) (λq. Node (Numeral q) [] Real)
+    by (rule held_extends[OF extended reals])
+  consider (numeral) q where operator n = Numeral q
+         | (other) ∀q. operator n ≠ Numeral q
+    by (cases (operator n)) auto
+  then show ?thesis
+  proof cases
+    case (numeral q)
+    show ?thesis
+    proof (cases (sort n == Integer))
+      case True
+      have integer: sort n = Integer
+        using True
+        by (auto simp: true_iff)
+      have exact: n = Node (Numeral q) [] Integer
+        using admitted numeral integer
+        by (cases n) (auto simp: internable.def)
+      have unfolded: intern t n =
+          (case AVL.lookup q zs of
+             Just j ⇒ (Table v m zs rs hs c, j)
+           | Nothing ⇒
+               (Table (Vector.push v n) m (AVL.update q (Vector.size v) zs) rs
+                  (inhabit hs n (Vector.size v)) c, Vector.size v))
+        by (rule intern_integer[OF Table earlier numeral integer])
+      show ?thesis
+      proof (cases (AVL.lookup q zs))
+        case Nothing
+        have fields: nodes t' = Vector.push v n ∧ index t' = m ∧
+            integers t' = AVL.update q (Vector.size v) zs ∧ reals t' = rs ∧ k = Vector.size v
+          using result unfolded Nothing
+          by auto
+        have added: Vector.size v < size t'
+          using below fields
+          by simp
+        have numeral_node: node_at t' (Vector.size v) = Node (Numeral q) [] Integer
+          using node fields exact
+          by simp
+        have updated: held t' (Tree.inorder (AVL.entries (AVL.update q (Vector.size v) zs)))
+            (λq. Node (Numeral q) [] Integer)
+          by (rule update_held[OF integers extended added numeral_node])
+        show ?thesis
+          using formed aligned hashed' updated reals' ordered fields
+          by (simp add: indexed.def VectorLaws.well_formed_push)
+      next
+        case (Just j)
+        have t' = t
+          using result unfolded Just Table
+          by auto
+        then show ?thesis
+          using sound
+          by simp
+      qed
+    next
+      case False
+      have real: sort n ≠ Integer
+        using False
+        by auto
+      have exact: n = Node (Numeral q) [] Real
+        using admitted numeral real
+        by (cases n) (auto simp: internable.def)
+      have unfolded: intern t n =
+          (case AVL.lookup q rs of
+             Just j ⇒ (Table v m zs rs hs c, j)
+           | Nothing ⇒
+               (Table (Vector.push v n) m zs (AVL.update q (Vector.size v) rs)
+                  (inhabit hs n (Vector.size v)) c, Vector.size v))
+        by (rule intern_real[OF Table earlier numeral real])
+      show ?thesis
+      proof (cases (AVL.lookup q rs))
+        case Nothing
+        have fields: nodes t' = Vector.push v n ∧ index t' = m ∧ integers t' = zs ∧
+            reals t' = AVL.update q (Vector.size v) rs ∧ k = Vector.size v
+          using result unfolded Nothing
+          by auto
+        have added: Vector.size v < size t'
+          using below fields
+          by simp
+        have numeral_node: node_at t' (Vector.size v) = Node (Numeral q) [] Real
+          using node fields exact
+          by simp
+        have updated: held t' (Tree.inorder (AVL.entries (AVL.update q (Vector.size v) rs)))
+            (λq. Node (Numeral q) [] Real)
+          by (rule update_held[OF reals extended added numeral_node])
+        show ?thesis
+          using formed aligned hashed' integers' updated ordered fields
+          by (simp add: indexed.def VectorLaws.well_formed_push)
+      next
+        case (Just j)
+        have t' = t
+          using result unfolded Just Table
+          by auto
+        then show ?thesis
+          using sound
+          by simp
+      qed
+    qed
+  next
+    case other
+    obtain e m' where inserted: HashMap.find_or_insert m n (Vector.size v) = (e, m')
+      by (cases (HashMap.find_or_insert m n (Vector.size v))) auto
+    have unfolded: intern t n =
+        (if e == HashMap.count m then
+           (Table (Vector.push v n) m' zs rs (inhabit hs n (Vector.size v)) (raise c n),
+            Vector.size v)
+         else (Table v m' zs rs hs c, default (Vector.size v) (HashMap.value_at m' e)))
+      by (rule intern_hashed[OF Table earlier other inserted])
+    have aligned': entries_aligned m'
+      using find_or_insert_entries[OF aligned inserted]
+      by blast
+    show ?thesis
+    proof (cases (e == HashMap.count m))
+      case True
+      have fields: nodes t' = Vector.push v n ∧ index t' = m' ∧ integers t' = zs ∧
+          reals t' = rs ∧ k = Vector.size v
+        using result unfolded True
+        by auto
+      have added: Vector.size v < size t'
+        using below fields
+        by simp
+      have hashed_node: node_at t' (Vector.size v) = n
+        using node fields
+        by simp
+      have hashed'': held t' (HashMap.entries m') (λn. n)
+        by (rule inserted_held[OF aligned hashed extended added hashed_node inserted])
+      show ?thesis
+        using formed aligned' hashed'' integers' reals' ordered fields
+        by (simp add: indexed.def VectorLaws.well_formed_push)
+    next
+      case False
+      have old: e ≠ HashMap.count m
+        using False
+        by auto
+      have fields: nodes t' = v ∧ index t' = m' ∧ integers t' = zs ∧ reals t' = rs
+        using result unfolded False
+        by auto
+      have same: HashMap.entries m' = HashMap.entries m
+        by (rule find_or_insert_found_entries[OF inserted old])
+      show ?thesis
+        using formed aligned' hashed' same integers' reals' ordered fields
+        by (simp add: indexed.def)
+    qed
+  qed
+qed
+
+/// **Interning keeps a table indexed in order**: interning an internable
+/// node into an indexed table gives an indexed table, refusing a node with
+/// an argument outside it.
+theorem intern_indexed:
+  assumes sound: indexed t
+      and admitted: internable n
+      and result: intern t n = (t', k)
+    shows indexed t'
+proof (cases (allb (· <? size t) (arguments n)))
+  case True
+  show ?thesis
+    by (rule intern_within_indexed[OF sound admitted test_within[OF True] result])
+next
+  case False
+  have t' = t
+    using intern_refused[OF False] result
+    by simp
+  then show ?thesis
+    using sound
+    by simp
+qed
+
+/// The table holding only $\top$ and $\bot$ is indexed, since the table
+/// without nodes is and interning keeps it so.
+theorem indexed_empty:
+  shows indexed empty
+proof -
+  let ?start = Table Vector.empty HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty Zero
+  have aligned: entries_aligned (HashMap.empty : HashMap.hash_map node ℕ)
+    by (rule aligned_empty)
+  have unfilled: HashMap.entries (HashMap.empty : HashMap.hash_map node ℕ) = []
+    by (simp add: HashMap.entries.def HashMap.empty.def)
+  have ordered: acyclic ?start
+    by (simp add: acyclic.def size.def Vector.empty.def)
+  have start: indexed ?start
+    using aligned unfilled ordered
+    by (simp add: indexed.def held.def)
+  have truth: internable (Node Truth [] Boolean)
+    by (simp add: internable.def)
+  have falsity: internable (Node Falsity [] Boolean)
+    by (simp add: internable.def)
+  obtain t1 k1 where first: intern ?start (Node Truth [] Boolean) = (t1, k1)
+    by (cases (intern ?start (Node Truth [] Boolean))) auto
+  have one: indexed t1
+    by (rule intern_indexed[OF start truth first])
+  obtain t2 k2 where second: intern t1 (Node Falsity [] Boolean) = (t2, k2)
+    by (cases (intern t1 (Node Falsity [] Boolean))) auto
+  have two: indexed t2
+    by (rule intern_indexed[OF one falsity second])
+  have empty = t2
+    by (simp only: empty.def Function.Basic.let_in.def first second uncurry_pair)
+  then show ?thesis
+    using two
+    by simp
+qed
+
+/// Taking a fresh constant interns the constant node numbered by the
+/// constants of the table.
+lemma fresh_constant_intern:
+  assumes result: fresh_constant t s = (t', k)
+    shows intern t (Node (Constant (constants t)) [] s) = (t', k)
+using result
+by (simp add: fresh_constant.def let_in.def)
+
+/// A constant node is internable, being no numeral.
+lemma constant_internable:
+  shows internable (Node (Constant c) [] s)
+by (simp add: internable.def)
+
+/// Taking a fresh constant in an indexed table extends it.
+theorem fresh_constant_extends:
+  assumes sound: indexed t
+      and result: fresh_constant t s = (t', k)
+    shows extends t t'
+by (rule intern_extends[OF sound constant_internable fresh_constant_intern[OF result]])
+
+/// Taking a fresh constant in an indexed table keeps it indexed.
+theorem fresh_constant_indexed:
+  assumes sound: indexed t
+      and result: fresh_constant t s = (t', k)
+    shows indexed t'
+by (rule intern_indexed[OF sound constant_internable fresh_constant_intern[OF result]])
+
+/// Interning the node of a shape, the nodes of its arguments first.
+section Shapes
+
+/// A shape whose nodes interning hash-conses by themselves: every numeral it
+/// applies has no argument shapes and the sort of the integers or of the
+/// reals. A named node is internable, whatever node it names.
+fun internable_shape : term_shape → bool where
+  internable_shape (Named _) = True |
+  internable_shape (Applied o ss s) =
+    ((case o of
+        Numeral _ ⇒ (case ss of [] ⇒ s == Integer || s == Real | _ # _ ⇒ False)
+      | _ ⇒ True) &&
+       allb (λb. b) (List.map internable_shape ss))
+
+/// The nodes that a shape names, in order and with repetitions.
+fun shape_names : term_shape → list ℕ where
+  shape_names (Named n) = [n] |
+  shape_names (Applied _ ss _) = concat (List.map shape_names ss)
+
+/// The names of a list of shapes pass a test, together, exactly when those
+/// of each shape do.
+lemma concat_names:
+  shows allb P (concat (List.map shape_names ss)) = allb (allb P ∘ shape_names) ss
+by (induct ss) (auto simp: allb_append compose.def)
+
+/// The truths of the shapes being internable are all `True` exactly when
+/// every shape is internable.
+lemma truths_internable:
+  shows allb ((λb. b) ∘ internable_shape) ss = allb internable_shape ss
+by (induct ss) auto
+
+/// A test passes on every member of a list with a head when it passes on
+/// the head and on every member of the tail.
+lemma allb_cons_parts:
+  assumes all: allb P (x # xs) = True
+    shows P x = True ∧ allb P xs = True
+using all
+by (cases (P x)) auto
+
+/// The argument shapes of an internable application are internable.
+lemma internable_arguments:
+  assumes admitted: internable_shape (Applied o ss s) = True
+    shows allb internable_shape ss = True
+using admitted truths_internable[of ss]
+by (cases (allb internable_shape ss)) auto
+
+/// The node that applies an internable application's operator at its sort
+/// to the nodes of its argument shapes is internable: a numeral has no
+/// argument shapes, and so no arguments.
+lemma internable_application:
+  assumes admitted: internable_shape (Applied o ss s) = True
+      and arguments: shape_nodes t ss [] = (t', args)
+    shows internable (Node o args s)
+proof -
+  have numerals: ∀q. o = Numeral q ⇒ ss = [] ∧ (s = Integer ∨ s = Real)
+    using admitted
+    by (cases ss) (auto simp: true_iff)
+  show ?thesis
+    using numerals arguments
+    by (cases ss) (auto simp: internable.def)
+qed
+
+/// Interning the node of an internable application, to argument nodes of
+/// its argument shapes within the table, gives a node of the application's
+/// shape in every extension of the result.
+lemma application_shape:
+  assumes sound: indexed t
+      and admitted: internable (Node o args s)
+      and shaped: pointwise_tests (List.map (has_shape t) ss) args = True
+      and earlier: within t args
+      and interned: intern t (Node o args s) = (t', k)
+      and extended: extends t' t''
+    shows has_shape t'' (Applied o ss s) k = True
+proof -
+  have operands: within t (arguments (Node o args s))
+    using earlier
+    by simp
+  have first: extends t t'
+    by (rule intern_extends[OF sound admitted interned])
+  have below: k < size t'
+    by (rule intern_below[OF sound admitted operands interned])
+  have node: node_at t' k = Node o args s
+    by (rule intern_node[OF sound admitted operands interned])
+  have through: extends t t''
+    by (rule extends_trans[OF first extended])
+  have reads: operator_of t'' k = o ∧ arguments_of t'' k = args ∧ sort_of t'' k = s
+    using extends_reads[OF extended below] node
+    by (simp add: operator_of.def arguments_of.def sort_of.def)
+  have stays: k < size t''
+    using extended below
+    by (auto simp: extends.def intro: less_le_trans)
+  have guard: (k <? size t'') = True
+    using stays
+    by (simp add: true_iff)
+  have each: ∀sh ← ss. ∀p. has_shape t sh p = True ⇒ has_shape t'' sh p = True
+    using has_shape_extends[OF through]
+    by (simp add: list.every_member)
+  have nested: pointwise_tests (List.map (has_shape t'') ss) args = True
+    by (rule pointwise_tests_extend[OF each shaped])
+  show ?thesis
+    using reads guard nested
+    by simp
+qed
+
+/// Interning the nodes of internable shapes into an indexed table, after
+/// the reversed nodes `done`, extends the table and keeps it indexed. The
+/// induction follows the recursion of `shape_nodes`.
+lemma shape_nodes_grows:
+  shows indexed terms ⇒ allb internable_shape ss = True ⇒ shape_nodes terms ss done = (t', ns) ⇒
+    extends terms t' ∧ indexed t'
+proof (induct terms ss done arbitrary: t' ns rule: shape_nodes.induct)
+  case eq1
+  then show ?case
+    using extends_refl[of t']
+    by auto
+next
+  case (eq2 u n rest d)
+  then show ?case
+    by auto
+next
+  case (eq3 u o ss s rest d t'' ms)
+  have sound: indexed u
+      and listed: allb internable_shape (Applied o ss s # rest) = True
+      and whole: shape_nodes u (Applied o ss s # rest) d = (t'', ms)
+    using eq3.prems
+    by blast
+  have head: internable_shape (Applied o ss s) = True
+      and tail: allb internable_shape rest = True
+    using allb_cons_parts[OF listed]
+    by blast
+  have inner_admitted: allb internable_shape ss = True
+    by (rule internable_arguments[OF head])
+  obtain u1 args where arguments: shape_nodes u ss [] = (u1, args)
+    by (cases (shape_nodes u ss [])) auto
+  obtain u2 k where interned: intern u1 (Node o args s) = (u2, k)
+    by (cases (intern u1 (Node o args s))) auto
+  have outer: shape_nodes u2 rest (k # d) = (t'', ms)
+    using whole arguments interned
+    by simp
+  have grown1: extends u u1
+      and indexed1: indexed u1
+    using eq3.IH sound inner_admitted arguments
+    by auto
+  have node_admitted: internable (Node o args s)
+    by (rule internable_application[OF head arguments])
+  have middle: extends u1 u2 ∧ indexed u2
+    using intern_extends[OF indexed1 node_admitted interned]
+      intern_indexed[OF indexed1 node_admitted interned]
+    by blast
+  have last: extends u2 t'' ∧ indexed t''
+    using eq3.IH middle tail outer
+    by auto
+  show ?case
+    using grown1 middle last extends_trans
+    by blast
+qed
+
+/// Interning the nodes of internable shapes whose named nodes lie within an
+/// indexed table, after reversed nodes `done` within it too, gives nodes
+/// within the result: after the nodes `done` in order, a node of each shape.
+/// The induction follows the recursion of `shape_nodes`.
+lemma shape_nodes_shapes:
+  shows indexed terms ⇒ allb internable_shape ss = True ⇒
+    within terms (concat (List.map shape_names ss)) ⇒ within terms done ⇒
+    shape_nodes terms ss done = (t', ns) ⇒
+    within t' ns ∧
+      (∃xs. ns = reverse done ++ xs ∧ pointwise_tests (List.map (has_shape t') ss) xs = True)
+proof (induct terms ss done arbitrary: t' ns rule: shape_nodes.induct)
+  case (eq1 u d w ms)
+  have finished: w = u ∧ ms = reverse d
+    using eq1.prems
+    by auto
+  have tested: ms = reverse d ++ [] ∧ pointwise_tests [] [] = True
+    using finished
+    by simp
+  then show ?case
+    using eq1.prems finished
+    by (auto simp: member_reverse within.def)
+next
+  case (eq2 u n rest d w ms)
+  have named: n < size u
+    using eq2.prems
+    by (simp add: within.def)
+  have done: within u (n # d)
+    using eq2.prems named
+    by (auto simp: within.def)
+  show ?case
+    using eq2.IH eq2.prems done
+    by (auto simp: within.def)
+next
+  case (eq3 u o ss s rest d w ms)
+  have sound: indexed u
+      and listed: allb internable_shape (Applied o ss s # rest) = True
+      and done: within u d
+      and whole: shape_nodes u (Applied o ss s # rest) d = (w, ms)
+    using eq3.prems
+    by blast
+  have head: internable_shape (Applied o ss s) = True
+      and tail: allb internable_shape rest = True
+    using allb_cons_parts[OF listed]
+    by blast
+  have inner_admitted: allb internable_shape ss = True
+    by (rule internable_arguments[OF head])
+  have names: within u (concat (List.map shape_names ss))
+      and rest_names: within u (concat (List.map shape_names rest))
+    using eq3.prems
+    by (simp add: within.def)
+  obtain u1 args where arguments: shape_nodes u ss [] = (u1, args)
+    by (cases (shape_nodes u ss [])) auto
+  obtain u2 k where interned: intern u1 (Node o args s) = (u2, k)
+    by (cases (intern u1 (Node o args s))) auto
+  have outer: shape_nodes u2 rest (k # d) = (w, ms)
+    using whole arguments interned
+    by simp
+  have extended1: extends u u1
+      and indexed1: indexed u1
+    using shape_nodes_grows[OF sound inner_admitted arguments]
+    by auto
+  have earlier: within u1 args
+      and shaped1: pointwise_tests (List.map (has_shape u1) ss) args = True
+    using eq3.IH sound inner_admitted names arguments
+    by (auto simp: within.def)
+  have node_admitted: internable (Node o args s)
+    by (rule internable_application[OF head arguments])
+  have operands: within u1 (arguments (Node o args s))
+    using earlier
+    by simp
+  have extended2: extends u1 u2
+    by (rule intern_extends[OF indexed1 node_admitted interned])
+  have indexed2: indexed u2
+    by (rule intern_indexed[OF indexed1 node_admitted interned])
+  have below: k < size u2
+    by (rule intern_below[OF indexed1 node_admitted operands interned])
+  have grown: size u ≤ size u2
+    using extended1 extended2
+    by (auto simp: extends.def intro: le_trans)
+  have later_names: within u2 (concat (List.map shape_names rest))
+    by (rule within_mono[OF grown rest_names])
+  have later_done: within u2 (k # d)
+    using done grown below
+    by (auto simp: within.def intro: less_le_trans)
+  have last: within w ms
+      and found: ∃xs. ms = reverse d ++ k # xs ∧
+        pointwise_tests (List.map (has_shape w) rest) xs = True
+    using eq3.IH indexed2 tail later_names later_done outer
+    by auto
+  obtain xs where rested: ms = reverse d ++ k # xs
+              and tested: pointwise_tests (List.map (has_shape w) rest) xs = True
+    using found
+    by blast
+  have extended3: extends u2 w
+    using shape_nodes_grows[OF indexed2 tail outer]
+    by blast
+  have applied: has_shape w (Applied o ss s) k = True
+    by (rule application_shape[OF indexed1 node_admitted shaped1 earlier interned extended3])
+  have ms = reverse d ++ (k # xs) ∧
+      pointwise_tests (List.map (has_shape w) (Applied o ss s # rest)) (k # xs) = True
+    using rested tested applied
+    by simp
+  then show ?case
+    using last
+    by blast
+qed
+
+/// Interning the node of an internable shape into an indexed table extends
+/// the table and keeps it indexed; the conjunction serves the corollaries
+/// below.
+lemma shape_node_grows:
+  assumes sound: indexed t
+      and admitted: internable_shape a = True
+      and result: shape_node t a = (t', n)
+    shows extends t t' ∧ indexed t'
+proof (cases a)
+  case (Named m)
+  then show ?thesis
+    using result sound extends_refl[of t]
+    by auto
+next
+  case (Applied o ss s)
+  have head: internable_shape (Applied o ss s) = True
+    using admitted Applied
+    by simp
+  obtain t1 args where arguments: shape_nodes t ss [] = (t1, args)
+    by (cases (shape_nodes t ss [])) auto
+  have interned: intern t1 (Node o args s) = (t', n)
+    using result Applied arguments
+    by simp
+  have grown1: extends t t1
+      and indexed1: indexed t1
+    using shape_nodes_grows[OF sound internable_arguments[OF head] arguments]
+    by auto
+  have node_admitted: internable (Node o args s)
+    by (rule internable_application[OF head arguments])
+  show ?thesis
+    using grown1 intern_extends[OF indexed1 node_admitted interned]
+      intern_indexed[OF indexed1 node_admitted interned] extends_trans
+    by blast
+qed
+
+/// Interning the node of an internable shape whose named nodes lie within an
+/// indexed table gives a node of the shape below the size of the result;
+/// the conjunction serves the corollaries below.
+lemma shape_node_shapes:
+  assumes sound: indexed t
+      and admitted: internable_shape a = True
+      and named: within t (shape_names a)
+      and result: shape_node t a = (t', n)
+    shows n < size t' ∧ has_shape t' a n = True
+proof (cases a)
+  case (Named m)
+  then show ?thesis
+    using result named
+    by (auto simp: within.def)
+next
+  case (Applied o ss s)
+  have head: internable_shape (Applied o ss s) = True
+      and names: within t (concat (List.map shape_names ss))
+    using admitted named Applied
+    by simp
+  have inner_admitted: allb internable_shape ss = True
+    by (rule internable_arguments[OF head])
+  obtain t1 args where arguments: shape_nodes t ss [] = (t1, args)
+    by (cases (shape_nodes t ss [])) auto
+  have interned: intern t1 (Node o args s) = (t', n)
+    using result Applied arguments
+    by simp
+  have indexed1: indexed t1
+    using shape_nodes_grows[OF sound inner_admitted arguments]
+    by blast
+  have earlier: within t1 args
+      and shaped1: pointwise_tests (List.map (has_shape t1) ss) args = True
+    using shape_nodes_shapes[of t ss ([] : list ℕ) t1 args] sound inner_admitted names arguments
+    by (auto simp: within.def)
+  have node_admitted: internable (Node o args s)
+    by (rule internable_application[OF head arguments])
+  have operands: within t1 (arguments (Node o args s))
+    using earlier
+    by simp
+  have below: n < size t'
+    by (rule intern_below[OF indexed1 node_admitted operands interned])
+  have applied: has_shape t' (Applied o ss s) n = True
+    by (rule application_shape[OF indexed1 node_admitted shaped1 earlier interned extends_refl])
+  show ?thesis
+    using below applied Applied
+    by simp
+qed
+
+/// Interning the node of an internable shape into an indexed table extends
+/// the table.
+theorem shape_node_extends:
+  assumes sound: indexed t
+      and admitted: internable_shape a = True
+      and result: shape_node t a = (t', n)
+    shows extends t t'
+using shape_node_grows[OF sound admitted result]
+by blast
+
+/// Interning the node of an internable shape into an indexed table keeps it
+/// indexed.
+theorem shape_node_indexed:
+  assumes sound: indexed t
+      and admitted: internable_shape a = True
+      and result: shape_node t a = (t', n)
+    shows indexed t'
+using shape_node_grows[OF sound admitted result]
+by blast
+
+/// **Interned shapes have their shapes**: interning the node of an
+/// internable shape whose named nodes lie within an indexed table gives a
+/// node of the shape.
+theorem shape_node_shape:
+  assumes sound: indexed t
+      and admitted: internable_shape a = True
+      and named: within t (shape_names a)
+      and result: shape_node t a = (t', n)
+    shows has_shape t' a n = True
+using shape_node_shapes[OF sound admitted named result]
+by blast
+
+/// The node of an internable shape whose named nodes lie within an indexed
+/// table lies below the size of the result.
+theorem shape_node_below:
+  assumes sound: indexed t
+      and admitted: internable_shape a = True
+      and named: within t (shape_names a)
+      and result: shape_node t a = (t', n)
+    shows n < size t'
+using shape_node_shapes[OF sound admitted named result]
+by blast
+
+/// Interning the atom of a literal shape.
+section Literals
+
+/// A literal shape whose shapes are [internable][`internable_shape`]: the
+/// shape of an atom, or both shapes of an equation.
+fun internable_literal : literal_shape → bool where
+  internable_literal (Atomic a _) = internable_shape a |
+  internable_literal (Equated a b _) = (internable_shape a && internable_shape b)
+
+/// The nodes that a literal shape names: those of its atom's shape, or of
+/// both shapes of its equation.
+fun literal_names : literal_shape → list ℕ where
+  literal_names (Atomic a _) = shape_names a |
+  literal_names (Equated a b _) = shape_names a ++ shape_names b
+
+/// The node of an equation is internable, being no numeral.
+lemma equation_internable:
+  shows internable (equation_node x y)
+by (cases (x ≤? y)) (auto simp: internable.def equation_node.def)
+
+/// The arguments of the equation of two nodes of a table lie within it.
+lemma equation_arguments_below:
+  assumes left: x < size t
+      and right: y < size t
+    shows within t (arguments (equation_node x y))
+using left right
+by (cases (x ≤? y)) (auto simp: equation_node.def within.def)
+
+/// **The interned equation of two nodes equates their shapes**: interning
+/// the equation (`Logic.SMT.Terms.Table.equation_node`) of nodes of the
+/// shapes `a` and `b` within an indexed table gives a node that equates a
+/// node of each, in either order.
+theorem intern_equation_equates:
+  assumes sound: indexed t
+      and left: has_shape t a x = True
+      and right: has_shape t b y = True
+      and left_below: x < size t
+      and right_below: y < size t
+      and interned: intern t (equation_node x y) = (t', e)
+    shows equates_by t' e (has_shape t' a) (has_shape t' b) = True
+proof -
+  have operands: within t (arguments (equation_node x y))
+    by (rule equation_arguments_below[OF left_below right_below])
+  have extended: extends t t'
+    by (rule intern_extends[OF sound equation_internable interned])
+  have below: e < size t'
+    by (rule intern_below[OF sound equation_internable operands interned])
+  have node: node_at t' e = equation_node x y
+    by (rule intern_node[OF sound equation_internable operands interned])
+  have earlier: has_shape t' a x = True
+      and later: has_shape t' b y = True
+    using has_shape_extends[OF extended] left right
+    by blast
+  have guard: (e <? size t') = True
+    using below
+    by (simp add: true_iff)
+  have arguments: equality_arguments t' e = Just (x, y) ∨ equality_arguments t' e = Just (y, x)
+    using below node guard
+    by (cases (x ≤? y))
+      (auto simp: equality_arguments.def equation_node.def operator_of.def arguments_of.def
+        dest: less_not_le)
+  show ?thesis
+    using arguments earlier later
+    by (auto simp: equates_by.def)
+qed
+
+/// Both shapes of an internable equation are internable.
+lemma internable_sides:
+  assumes admitted: internable_literal (Equated a b asserted) = True
+    shows internable_shape a = True ∧ internable_shape b = True
+using admitted
+by (cases (internable_shape a)) auto
+
+/// Interning the atom of an internable literal shape into an indexed table
+/// extends the table and keeps it indexed; the conjunction serves the
+/// corollaries below.
+lemma literal_node_grows:
+  assumes sound: indexed t
+      and admitted: internable_literal l = True
+      and result: literal_node t l = (t', e)
+    shows extends t t' ∧ indexed t'
+proof (cases l)
+  case (Atomic a asserted)
+  have shaped: internable_shape a = True
+    using admitted Atomic
+    by simp
+  have interned: shape_node t a = (t', e)
+    using result Atomic
+    by simp
+  show ?thesis
+    by (rule shape_node_grows[OF sound shaped interned])
+next
+  case (Equated a b asserted)
+  have left: internable_shape a = True
+      and right: internable_shape b = True
+    using internable_sides[of a b asserted] admitted Equated
+    by blast
+  obtain t1 x where first: shape_node t a = (t1, x)
+    by (cases (shape_node t a)) auto
+  obtain t2 y where second: shape_node t1 b = (t2, y)
+    by (cases (shape_node t1 b)) auto
+  have interned: intern t2 (equation_node x y) = (t', e)
+    using result Equated first second
+    by simp
+  have grown1: extends t t1
+      and indexed1: indexed t1
+    using shape_node_grows[OF sound left first]
+    by blast
+  have grown2: extends t1 t2
+      and indexed2: indexed t2
+    using shape_node_grows[OF indexed1 right second]
+    by blast
+  have three: extends t2 t' ∧ indexed t'
+    using intern_extends[OF indexed2 equation_internable interned]
+      intern_indexed[OF indexed2 equation_internable interned]
+    by blast
+  show ?thesis
+    using grown1 grown2 three extends_trans
+    by blast
+qed
+
+/// Interning the atom of an internable literal shape into an indexed table
+/// extends the table.
+theorem literal_node_extends:
+  assumes sound: indexed t
+      and admitted: internable_literal l = True
+      and result: literal_node t l = (t', e)
+    shows extends t t'
+using literal_node_grows[OF sound admitted result]
+by blast
+
+/// Interning the atom of an internable literal shape into an indexed table
+/// keeps it indexed.
+theorem literal_node_indexed:
+  assumes sound: indexed t
+      and admitted: internable_literal l = True
+      and result: literal_node t l = (t', e)
+    shows indexed t'
+using literal_node_grows[OF sound admitted result]
+by blast
+
+/// **The interned atom of a Boolean shape has the shape**, whether the
+/// literal asserts or denies it, when its named nodes lie within the table.
+theorem atomic_node_shape:
+  assumes sound: indexed t
+      and admitted: internable_literal (Atomic a asserted) = True
+      and named: within t (shape_names a)
+      and result: literal_node t (Atomic a asserted) = (t', e)
+    shows has_shape t' a e = True
+proof -
+  have shaped: internable_shape a = True
+    using admitted
+    by simp
+  have interned: shape_node t a = (t', e)
+    using result
+    by simp
+  show ?thesis
+    by (rule shape_node_shape[OF sound shaped named interned])
+qed
+
+/// **The interned atom of an equation equates its shapes**: it equates a
+/// node of each, in either order, whether the literal asserts or denies it,
+/// when the named nodes of both shapes lie within the table.
+theorem equated_node_equates:
+  assumes sound: indexed t
+      and admitted: internable_literal (Equated a b asserted) = True
+      and left_named: within t (shape_names a)
+      and right_named: within t (shape_names b)
+      and result: literal_node t (Equated a b asserted) = (t', e)
+    shows equates_by t' e (has_shape t' a) (has_shape t' b) = True
+proof -
+  have left: internable_shape a = True
+      and right: internable_shape b = True
+    using internable_sides[OF admitted]
+    by blast
+  obtain t1 x where first: shape_node t a = (t1, x)
+    by (cases (shape_node t a)) auto
+  obtain t2 y where second: shape_node t1 b = (t2, y)
+    by (cases (shape_node t1 b)) auto
+  have interned: intern t2 (equation_node x y) = (t', e)
+    using result first second
+    by simp
+  have grown1: extends t t1
+      and indexed1: indexed t1
+    using shape_node_grows[OF sound left first]
+    by blast
+  have grown2: extends t1 t2
+      and indexed2: indexed t2
+    using shape_node_grows[OF indexed1 right second]
+    by blast
+  have sized1: size t ≤ size t1
+      and sized2: size t1 ≤ size t2
+    using grown1 grown2
+    by (simp add: extends.def)
+  have later_named: within t1 (shape_names b)
+    by (rule within_mono[OF sized1 right_named])
+  have shaped1: x < size t1 ∧ has_shape t1 a x = True
+    by (rule shape_node_shapes[OF sound left left_named first])
+  have shaped2: y < size t2 ∧ has_shape t2 b y = True
+    by (rule shape_node_shapes[OF indexed1 right later_named second])
+  have earlier: has_shape t2 a x = True
+    using grown2 shaped1 has_shape_extends
+    by blast
+  have later: has_shape t2 b y = True
+    using shaped2
+    by blast
+  have below_x: x < size t2
+    using shaped1 sized2
+    by (auto intro: less_le_trans)
+  have below_y: y < size t2
+    using shaped2
+    by blast
+  show ?thesis
+    by (rule intern_equation_equates[OF indexed2 earlier later below_x below_y interned])
+qed
+
+/// Folds of table operations.
+section Folds
+
+/// A fold each of whose steps extends an indexed table and keeps it indexed
+/// extends it.
+theorem foldl_extends:
+  assumes steps: ∀u x. x ∈ xs ⇒ indexed u ⇒ indexed (f u x)
+      and grows: ∀u x. x ∈ xs ⇒ indexed u ⇒ extends u (f u x)
+      and sound: indexed t
+    shows extends t (foldl f t xs)
+using steps grows sound
+proof (induct xs arbitrary: t)
+  case (Nil u)
+  then show ?case
+    by (simp add: extends_refl)
+next
+  case (Cons x rest u)
+  have first: extends u (f u x)
+      and indexed1: indexed (f u x)
+    using Cons.prems
+    by auto
+  have later: extends (f u x) (foldl f (f u x) rest)
+    using Cons.IH Cons.prems indexed1
+    by simp
+  show ?case
+    using extends_trans[OF first later]
+    by simp
+qed
+
+/// A fold each of whose steps keeps an indexed table indexed keeps it
+/// indexed.
+theorem foldl_indexed:
+  assumes steps: ∀u x. x ∈ xs ⇒ indexed u ⇒ indexed (f u x)
+      and sound: indexed t
+    shows indexed (foldl f t xs)
+using steps sound
+proof (induct xs arbitrary: t)
+  case (Nil u)
+  then show ?case
+    by simp
+next
+  case (Cons x rest u)
+  show ?case
+    using Cons.IH Cons.prems
+    by simp
+qed

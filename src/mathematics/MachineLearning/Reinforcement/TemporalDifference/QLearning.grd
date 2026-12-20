@@ -1,0 +1,635 @@
+/// Q-learning on a table of action values.
+///
+/// Q-learning (Watkins, *Learning from delayed rewards*, 1989) estimates the
+/// value $Q(s, a)$ of taking action $a$ in state $s$ from experiences: the state,
+/// the action, the reward received and the next state. Each one moves $Q(s, a)$
+/// towards $r + \gamma \max_b Q(s', b)$, or towards $r$ alone when the episode
+/// ended, by the fraction $\alpha$, the *rate*. It is the temporal-difference
+/// step of [`theory@MachineLearning.Reinforcement.TemporalDifference.Basic`] that
+/// reads the [greatest value][`best_value`] of the next state over a supplied
+/// list of actions ([`q_learning`]). It never consults the rewards and
+/// transitions of the process, and the order of the experiences is the caller's
+/// choice.
+///
+/// For rate $\alpha\in[0,1]$, discount $\gamma\in[0,1)$ and absolute rewards
+/// bounded by $M$, values learned from an empty table stay within
+/// $M/(1-\gamma)$ of zero ([`q_learning_bounded`]). With all actions listed
+/// and experiences reporting certain outcomes ([`TabularDecisionProcess.observed`]),
+/// the optimal values are unchanged ([`DecidableTabularDecisionProcess.q_learning_optimal`]).
+/// Each sweep visiting every state and action multiplies the maximum error
+/// by at most $1-\alpha(1-\gamma)$ ([`DecidableTabularDecisionProcess.q_learning_contraction`]).
+/// For $\alpha>0$, the resulting error bound decreases geometrically
+/// ([`DecidableTabularDecisionProcess.q_learning_convergence`]).
+///
+/// The convergence theorems are about certain transitions only: an observed next
+/// state must have probability one. Nothing is claimed for random transitions,
+/// where a fixed rate does not converge in general. Pairs whose state is
+/// [terminal][`DecisionProcess.terminal`] need not be visited, provided the table
+/// is zero there, as the empty table is. An experience without a next state
+/// means a move to a terminal state, whose optimal value is zero
+/// ([`DecisionProcess.terminal_value`]); that is why its target may leave the next
+/// state's value out. Everything here is constructive.
+theory MachineLearning.Reinforcement.TemporalDifference.QLearning where
+
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Absolute
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+open import Data.Hash.Map
+open import Data.Hash.Probing.Basic
+open import Data.List.Basic
+open import Data.List.Extremum
+open import Data.Maybe.Basic
+open import Data.Product.Basic
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import MachineLearning.Reinforcement.Basic
+open import MachineLearning.Reinforcement.TemporalDifference.Basic
+open import MachineLearning.Reinforcement.TemporalDifference.Convergence
+open import Order.Linear
+open import Sets.Finite.Index
+import Sets.Finite.IndexInstances
+open import Topology.Metric.Coordinate
+
+/// Choosing an action by its value.
+section Best actions
+
+/// A listed action of greatest value in a state, or `Nothing` when no action is
+/// listed.
+def best_action : decidable_order β ⇒ list τ → (σ × τ → β) → σ → maybe τ where
+  best_action actions Q state = select_greatest (λaction. Q (state, action)) actions
+
+/// The greatest value of a listed action in a state, zero when no action is
+/// listed.
+def best_value : (zero β, decidable_order β) ⇒ list τ → (σ × τ → β) → σ → β where
+  best_value actions Q state =
+    (case best_action actions Q state of Nothing ⇒ 0 | Just action ⇒ Q (state, action))
+
+/// With no action listed, the best value is zero.
+lemma best_value_empty [simp]:
+  fixes β : {zero, decidable_order}
+    and Q : σ × τ → β
+    and state : σ
+  shows best_value [] Q state = 0
+proof -
+  have nothing: best_action [] Q state = Nothing
+    by (simp only: best_action.def select_greatest_nothing)
+  show ?thesis
+    by (simp add: best_value.def nothing)
+qed
+
+/// The best value is the value of a listed action and bounds that of every
+/// listed action.
+lemma best_value_greatest:
+    fixes β : {zero, decidable_order}
+      and actions : list τ
+      and Q : σ × τ → β
+      and state : σ
+  assumes nonempty: actions ≠ []
+    shows (∃action. action ∈ actions ∧ best_value actions Q state = Q (state, action)) ∧
+      ∀other. other ∈ actions ⇒ Q (state, other) ≤ best_value actions Q state
+proof (cases (best_action actions Q state))
+  case Nothing
+  then show ?thesis
+    using nonempty
+    by (simp add: best_action.def)
+next
+  case (Just action)
+  have selected: select_greatest (λaction. Q (state, action)) actions = Just action
+    using Just
+    by (simp only: best_action.def)
+  have value: best_value actions Q state = Q (state, action)
+    by (simp add: best_value.def Just)
+  show ?thesis
+    using select_greatest_member[OF selected] select_greatest_ge[OF selected]
+    by (simp only: value; blast)
+qed
+
+/// Values that differ by at most `error` everywhere have best values that differ
+/// by at most `error`.
+lemma best_value_difference:
+    fixes β : {linear_ordered_comm_ring, decidable_order}
+      and actions : list τ
+      and Q P : σ × τ → β
+      and state : σ
+      and error : β
+  assumes nonnegative: 0 ≤ error
+      and close: ∀k. |Q k - P k| ≤ error
+    shows |best_value actions Q state - best_value actions P state| ≤ error
+proof (cases actions)
+  case Nil
+  show ?thesis
+    using nonnegative
+    by (simp add: Nil)
+next
+  case (Cons first rest)
+  have nonempty: actions ≠ []
+    by (simp add: Cons)
+  have bounds: -error ≤ Q k - P k ∧ Q k - P k ≤ error for k
+    using close
+    by (simp only: abs_le_iff; blast)
+  obtain a where a_listed: a ∈ actions
+             and a_value: best_value actions Q state = Q (state, a)
+    using best_value_greatest[OF nonempty, of Q state]
+    by blast
+  obtain b where b_listed: b ∈ actions
+             and b_value: best_value actions P state = P (state, b)
+    using best_value_greatest[OF nonempty, of P state]
+    by blast
+  have a_best: Q (state, b) ≤ Q (state, a)
+    using best_value_greatest[OF nonempty, of Q state] b_listed
+    by (simp only: a_value; blast)
+  have b_best: P (state, a) ≤ P (state, b)
+    using best_value_greatest[OF nonempty, of P state] a_listed
+    by (simp only: b_value; blast)
+  show ?thesis
+    using a_best b_best bounds[of (state, a)] bounds[of (state, b)]
+    by (simp only: a_value b_value abs_le_iff; arith)
+qed
+
+/// Reading the best value is nonexpansive, as temporal-difference learning needs
+/// of its `bootstrap`.
+corollary best_value_nonexpansive:
+  fixes β : {linear_ordered_comm_ring, decidable_order}
+    and actions : list τ
+    and P : σ × τ → β
+  shows ∀Q error following. (∀k. |Q k - P k| ≤ error) ⇒ 0 ≤ error ⇒
+    |best_value actions Q following - best_value actions P following| ≤ error
+by (blast intro: best_value_difference)
+
+/// **A large enough gap makes the estimated best action optimal.** Suppose the
+/// estimates `Q` are within `error` of the values `P`, and every listed action
+/// that falls short of the best value of `P` in a state does so by more than
+/// twice `error`. Then the best action of `Q` there has the best value of `P`.
+theorem best_action_optimal:
+    fixes β : {linear_ordered_comm_ring, decidable_order}
+      and actions : list τ
+      and Q P : σ × τ → β
+      and state : σ
+      and action : τ
+      and error : β
+  assumes close: ∀k. |Q k - P k| ≤ error
+      and gap: ∀other. other ∈ actions ⇒ P (state, other) < best_value actions P state ⇒
+        P (state, other) + (error + error) < best_value actions P state
+      and chosen: best_action actions Q state = Just action
+    shows P (state, action) = best_value actions P state
+proof -
+  have selected: select_greatest (λaction. Q (state, action)) actions = Just action
+    using chosen
+    by (simp only: best_action.def)
+  have listed: action ∈ actions
+    by (rule select_greatest_member[OF selected])
+  have nonempty: actions ≠ []
+    using listed
+    by auto
+  have bounds: -error ≤ Q k - P k ∧ Q k - P k ≤ error for k
+    using close
+    by (simp only: abs_le_iff; blast)
+  obtain best where best_listed: best ∈ actions
+                and best_is: best_value actions P state = P (state, best)
+    using best_value_greatest[OF nonempty, of P state]
+    by blast
+  have upper: P (state, action) ≤ P (state, best)
+    using best_value_greatest[OF nonempty, of P state] listed
+    by (simp only: best_is; blast)
+  have preferred: Q (state, best) ≤ Q (state, action)
+    using select_greatest_ge[OF selected] best_listed
+    by blast
+  have near: P (state, best) ≤ P (state, action) + (error + error)
+    using preferred bounds[of (state, best)] bounds[of (state, action)]
+    by arith
+  show ?thesis
+  proof (cases (P (state, best) ≤? P (state, action)))
+    case True
+    have lower: P (state, best) ≤ P (state, action)
+      using True
+      by simp
+    show ?thesis
+      by (simp only: best_is; rule order.antisym[OF upper lower])
+  next
+    case False
+    have short: P (state, action) < P (state, best)
+      using False
+      by (simp add: compare_false)
+    have P (state, action) + (error + error) < P (state, best)
+      using gap listed short
+      by (simp only: best_is; blast)
+    then show ?thesis
+      using near
+      by arith
+  qed
+qed
+
+/// The algorithm.
+section Q-learning
+
+/// Learn action values from experiences, each moving the value of its state and
+/// action towards the reward plus the discounted best value of the next state.
+def q_learning :
+    (eq σ, eq τ, hashable σ, hashable τ, ring β, decidable_order β) ⇒
+      β → β → list τ → hash_map (σ × τ) β → list (experience (σ × τ) σ β) → hash_map (σ × τ) β where
+  q_learning rate discount actions table steps = learn_all rate discount (best_value actions) table steps
+
+/// Q-learning keeps a table well formed.
+lemma q_learning_well_formed:
+    fixes σ τ : {eq, hashable}
+      and β : {ring, decidable_order}
+      and rate discount : β
+      and actions : list τ
+      and table : hash_map (σ × τ) β
+      and steps : list (experience (σ × τ) σ β)
+  assumes formed: well_formed table
+    shows well_formed (q_learning rate discount actions table steps)
+by (simp only: q_learning.def; rule learn_all_well_formed[OF formed])
+
+/// The bound $M/(1 - \gamma)$ on discounted rewards of size at most $M$ is
+/// nonnegative and leaves room for one more reward and the discounted bound.
+lemma discounted_total_bound:
+    fixes β : {linear_ordered_field}
+      and discount largest : β
+  assumes discount_below: discount < 1
+      and largest_nonnegative: 0 ≤ largest
+    shows 0 ≤ largest / (1 - discount) ∧
+      largest + discount ⋅ (largest / (1 - discount)) ≤ largest / (1 - discount)
+proof -
+  let ?bound = largest / (1 - discount)
+  have positive: 0 < 1 - discount
+    using discount_below
+    by arith
+  have bound_nonnegative: 0 ≤ ?bound
+    by (rule divide_nonneg[OF largest_nonnegative less_le[OF positive]])
+  have room: largest + discount ⋅ ?bound ≤ ?bound
+  proof -
+    have nonzero: 1 - discount ≠ 0
+      using positive
+      by (auto simp: less.def)
+    have ?bound ⋅ (1 - discount) = largest
+      by (simp only: fraction.def divide_mul_cancel[OF nonzero])
+    moreover have ?bound = ?bound ⋅ (1 - discount) + discount ⋅ ?bound
+      by ring
+    ultimately show ?thesis
+      by simp
+  qed
+  show ?thesis
+    using bound_nonnegative room
+    by blast
+qed
+
+/// **Learnt values are bounded.** From the empty table, with rewards of size at
+/// most `largest` and a discount $\gamma < 1$, no value exceeds
+/// $\mathsf{largest} / (1 - \gamma)$ in size.
+theorem q_learning_bounded:
+    fixes σ τ : {eq, hashable}
+      and β : {linear_ordered_field, decidable_order}
+      and rate discount largest : β
+      and actions : list τ
+      and steps : list (experience (σ × τ) σ β)
+      and k : σ × τ
+  assumes rate_nonnegative: 0 ≤ rate
+      and rate_at_most: rate ≤ 1
+      and discount_nonnegative: 0 ≤ discount
+      and discount_below: discount < 1
+      and largest_nonnegative: 0 ≤ largest
+      and rewards: ∀step. step ∈ steps ⇒ |gain step| ≤ largest
+    shows |entry (q_learning rate discount actions empty steps) k| ≤ largest / (1 - discount)
+proof -
+  let ?bound = largest / (1 - discount)
+  have bound_nonnegative: 0 ≤ ?bound
+   and room: largest + discount ⋅ ?bound ≤ ?bound
+    using discounted_total_bound[OF discount_below largest_nonnegative]
+    by auto
+  have bounded: ∀(V : σ × τ → β) following. (∀k. |V k| ≤ ?bound) ⇒ |best_value actions V following| ≤ ?bound
+  proof intro
+       fix V : σ × τ → β
+       and following : σ
+    assume within: ∀k. |V k| ≤ ?bound
+    show |best_value actions V following| ≤ ?bound
+      using within bound_nonnegative
+      by (cases (best_action actions V following)) (auto simp: best_value.def)
+  qed
+  have start: ∀k. |entry (empty : hash_map (σ × τ) β) k| ≤ ?bound
+    using bound_nonnegative
+    by simp
+  show ?thesis
+    using learn_all_bounded[OF well_formed_empty rate_nonnegative rate_at_most discount_nonnegative rewards room
+      bounded start]
+    by (simp only: q_learning.def; blast)
+qed
+
+/// Convergence for certain transitions.
+section Convergence
+
+/// A decision process whose states and actions can be the keys of a table, and
+/// whose values carry a Boolean comparison, as over $\mathbb Q$.
+locale DecidableTabularDecisionProcess = TabularDecisionProcess transition reward discount fallback +
+  fixes σ τ : {finite_index, eq, hashable}
+    and β : {linear_ordered_field, decidable_order}
+    and transition : σ → τ → σ → β
+    and reward : σ → τ → β
+    and discount : β
+    and fallback : τ
+
+context DecidableTabularDecisionProcess where
+  /// Over all actions, the best action value is the Bellman value.
+  lemma best_value_bellman:
+      fixes actions : list τ
+        and V : σ → β
+        and state : σ
+    assumes complete: ∀action. action ∈ actions
+      shows best_value actions (uncurry (action_value V)) state = bellman V state
+  proof -
+    have nonempty: actions ≠ []
+      using complete[of fallback]
+      by auto
+    have greatest: (∃action. action ∈ actions ∧
+          best_value actions (uncurry (action_value V)) state = action_value V state action) ∧
+        ∀other. other ∈ actions ⇒ action_value V state other ≤ best_value actions (uncurry (action_value V)) state
+      using best_value_greatest[OF nonempty, of (uncurry (action_value V)) state]
+      by (simp only: uncurry_pair)
+    obtain action where value: best_value actions (uncurry (action_value V)) state = action_value V state action
+      using greatest
+      by blast
+    have lower: best_value actions (uncurry (action_value V)) state ≤ bellman V state
+      by (simp only: value; rule action_le_bellman)
+    have every: ∀other. action_value V state other ≤ best_value actions (uncurry (action_value V)) state
+      using greatest complete
+      by blast
+    show ?thesis
+      by (rule order.antisym[OF lower bellman_le[OF every]])
+  qed
+
+  /// The optimal action values solve every observed experience: its target under
+  /// them is the optimal value of its state and action.
+  lemma observed_target:
+      fixes actions : list τ
+        and optimal : σ → β
+        and step : experience (σ × τ) σ β
+    assumes complete: ∀action. action ∈ actions
+        and fixed: bellman optimal = optimal
+        and agrees: observed step
+      shows target discount (best_value actions) (uncurry (action_value optimal)) step =
+        uncurry (action_value optimal) (key step)
+  proof -
+    obtain state action where place: key step = (state, action)
+      by (cases (key step)) auto
+    have best: best_value actions (uncurry (action_value optimal)) = optimal
+      by (ext; simp only: best_value_bellman[OF complete] fixed)
+    have ended: ∀state. terminal state ⇒ best_value actions (uncurry (action_value optimal)) state = 0
+      by (simp only: best; blast intro: terminal_value[OF fixed])
+    show ?thesis
+      by (simp only: observed_target_value[OF agrees place ended] best place uncurry_pair)
+  qed
+
+  /// **The optimal action values are unchanged** by learning from observed
+  /// experiences, at any rate.
+  theorem q_learning_optimal:
+      fixes rate : β
+        and actions : list τ
+        and table : hash_map (σ × τ) β
+        and steps : list (experience (σ × τ) σ β)
+        and optimal : σ → β
+    assumes formed: well_formed table
+        and complete: ∀action. action ∈ actions
+        and fixed: bellman optimal = optimal
+        and agree: ∀step. step ∈ steps ⇒ observed step
+        and start: entry table = uncurry (action_value optimal)
+      shows entry (q_learning rate discount actions table steps) = uncurry (action_value optimal)
+  proof -
+    have solved: ∀step. step ∈ steps ⇒
+        target discount (best_value actions) (uncurry (action_value optimal)) step =
+          uncurry (action_value optimal) (key step)
+      using agree
+      by (blast intro: observed_target[OF complete fixed])
+    show ?thesis
+      by (simp only: q_learning.def; rule learn_all_optimal[OF formed solved start])
+  qed
+
+  /// **Learning from observed experiences never increases the largest error** from
+  /// the optimal action values, at any rate from 0 to 1, whichever experiences they
+  /// are and in whatever order. [`q_learning_contraction`] says when it falls.
+  theorem q_learning_error:
+      fixes rate : β
+        and actions : list τ
+        and table : hash_map (σ × τ) β
+        and steps : list (experience (σ × τ) σ β)
+        and optimal : σ → β
+    assumes formed: well_formed table
+        and rate_nonnegative: 0 ≤ rate
+        and rate_at_most: rate ≤ 1
+        and complete: ∀action. action ∈ actions
+        and fixed: bellman optimal = optimal
+        and agree: ∀step. step ∈ steps ⇒ observed step
+      shows coordinate_distance (entry (q_learning rate discount actions table steps))
+          (uncurry (action_value optimal)) ≤
+        coordinate_distance (entry table) (uncurry (action_value optimal))
+  proof -
+    let ?optimal = uncurry (action_value optimal)
+    let ?error = coordinate_distance (entry table) ?optimal
+    have error_nonnegative: 0 ≤ ?error
+      by (rule distance_nonnegative)
+    have solved: ∀step. step ∈ steps ⇒ target discount (best_value actions) ?optimal step = ?optimal (key step)
+      using agree
+      by (blast intro: observed_target[OF complete fixed])
+    have nonexpansive: ∀V following. (∀k. |V k - ?optimal k| ≤ ?error) ⇒
+        |best_value actions V following - best_value actions ?optimal following| ≤ ?error
+      using best_value_nonexpansive[of actions ?optimal] error_nonnegative
+      by blast
+    have start: ∀k. |entry table k - ?optimal k| ≤ ?error
+      by (intro; rule coordinate_le_distance)
+    have ∀k. |entry (learn_all rate discount (best_value actions) table steps) k - ?optimal k| ≤ ?error
+      by (rule learn_all_error[OF formed rate_nonnegative rate_at_most discount_nonnegative
+        less_le[OF discount_below] nonexpansive solved start])
+    then show ?thesis
+      using error_nonnegative
+      by (simp only: q_learning.def distance_le_iff; blast)
+  qed
+
+  /// The optimal values of the actions of a terminal state are zero.
+  lemma terminal_action_optimal:
+      fixes optimal : σ → β
+    assumes fixed: bellman optimal = optimal
+        and ended: terminal state
+      shows action_value optimal state action = 0
+  by (simp add: terminal_action_value[OF ended] terminal_value[OF fixed ended])
+
+  /// **A sweep contracts the error.** Let every experience agree with the
+  /// process, and let every pair of a state and an action be visited at least
+  /// once, in any order, unless its state is terminal and its entry zero. Then the
+  /// largest error is multiplied by at most $1 - \alpha(1 - \gamma)$.
+  ///
+  /// Since $\gamma < 1$, the factor is below one exactly when $0 < \alpha$, and it
+  /// is $\gamma$ for $\alpha = 1$, as for value iteration
+  /// ([`bellman_contraction`]). Evaluation on small random processes found cases
+  /// that attain the bound; that is an observation, not a theorem.
+  theorem q_learning_contraction:
+      fixes rate : β
+        and actions : list τ
+        and table : hash_map (σ × τ) β
+        and steps : list (experience (σ × τ) σ β)
+        and optimal : σ → β
+    assumes formed: well_formed table
+        and rate_nonnegative: 0 ≤ rate
+        and rate_at_most: rate ≤ 1
+        and complete: ∀action. action ∈ actions
+        and fixed: bellman optimal = optimal
+        and agree: ∀step. step ∈ steps ⇒ observed step
+        and covered: ∀state action. (∃step. step ∈ steps ∧ key step = (state, action)) ∨
+          terminal state ∧ entry table (state, action) = 0
+      shows coordinate_distance (entry (q_learning rate discount actions table steps))
+          (uncurry (action_value optimal)) ≤
+        (1 - rate ⋅ (1 - discount)) ⋅ coordinate_distance (entry table) (uncurry (action_value optimal))
+  proof -
+    let ?optimal = uncurry (action_value optimal)
+    have solved: ∀step. step ∈ steps ⇒ target discount (best_value actions) ?optimal step = ?optimal (key step)
+      using agree
+      by (blast intro: observed_target[OF complete fixed])
+    have visits: (∃step. step ∈ steps ∧ key step = k) ∨ entry table k = ?optimal k for k
+    proof -
+      obtain state action where place: k = (state, action)
+        by (cases k) auto
+      show ?thesis
+        using covered[of state action]
+        by (auto simp: place terminal_action_optimal[OF fixed])
+    qed
+    show ?thesis
+      by (simp only: q_learning.def; rule learn_all_contraction[OF formed rate_nonnegative rate_at_most
+        discount_nonnegative less_le[OF discount_below] best_value_nonexpansive solved visits])
+  qed
+
+  /// An observed experience at a terminal state has target zero under values that
+  /// are zero at every terminal state: the state certainly stays the same.
+  lemma terminal_target:
+      fixes actions : list τ
+        and V : σ × τ → β
+        and step : experience (σ × τ) σ β
+    assumes complete: ∀action. action ∈ actions
+        and agrees: observed step
+        and place: key step = (state, action)
+        and ended: terminal state
+        and zero: ∀other. V (state, other) = 0
+      shows target discount (best_value actions) V step = 0
+  proof -
+    have certain: certain_outcome state action (gain step) (arrival step)
+      using agrees
+      by (simp add: observed.def place)
+    have free: gain step = 0
+     and same: ∀next_state. arrival step = Just next_state ⇒ next_state = state
+      using terminal_outcome[OF certain ended]
+      by auto
+    have nonempty: actions ≠ []
+      using complete[of fallback]
+      by auto
+    have best: best_value actions V state = 0
+      using best_value_greatest[OF nonempty, of V state] zero
+      by auto
+    show ?thesis
+    proof (cases (arrival step))
+      case Nothing
+      show ?thesis
+        by (simp add: target.def Nothing free)
+    next
+      case (Just next_state)
+      have next_state = state
+        using same Just
+        by blast
+      then show ?thesis
+        by (simp add: target.def Just free best)
+    qed
+  qed
+
+  /// **Deterministic Q-learning.** Assume every action is listed, the rate
+  /// lies in $[0,1]$ and the initial table is well formed and zero at terminal
+  /// states. Each sweep must agree with the process and visit every action
+  /// at every non-terminal state. After $n$ sweeps the maximum error is at
+  /// most $(1-\alpha(1-\gamma))^n$ times the initial error.
+  ///
+  /// The sweeps may differ, and each may visit its pairs in any order and
+  /// repeatedly.
+  theorem q_learning_convergence:
+      fixes rate : β
+        and actions : list τ
+        and table : hash_map (σ × τ) β
+        and sweeps : list (list (experience (σ × τ) σ β))
+        and optimal : σ → β
+    assumes formed: well_formed table
+        and rate_nonnegative: 0 ≤ rate
+        and rate_at_most: rate ≤ 1
+        and complete: ∀action. action ∈ actions
+        and fixed: bellman optimal = optimal
+        and settled: ∀state action. terminal state ⇒ entry table (state, action) = 0
+        and agree: ∀sweep step. sweep ∈ sweeps ⇒ step ∈ sweep ⇒ observed step
+        and covered: ∀sweep state action. sweep ∈ sweeps ⇒
+          (∃step. step ∈ sweep ∧ key step = (state, action)) ∨ terminal state
+      shows coordinate_distance (entry (q_learning rate discount actions table (concat sweeps)))
+          (uncurry (action_value optimal)) ≤
+        (1 - rate ⋅ (1 - discount)) ^ length sweeps ⋅
+          coordinate_distance (entry table) (uncurry (action_value optimal))
+  proof -
+    let ?optimal = uncurry (action_value optimal)
+    let ?settled = λk : σ × τ. terminal (fst k)
+    have solved: ∀sweep step. sweep ∈ sweeps ⇒ step ∈ sweep ⇒
+        target discount (best_value actions) ?optimal step = ?optimal (key step)
+      using agree
+      by (blast intro: observed_target[OF complete fixed])
+    have optimal_zero: ?optimal k = 0 if terminal (fst k) for k
+      using terminal_action_optimal[OF fixed that]
+      by (cases k) simp
+    have closed: ∀V sweep step. sweep ∈ sweeps ⇒ step ∈ sweep ⇒ ?settled (key step) ⇒
+        (∀k. ?settled k ⇒ V k = ?optimal k) ⇒
+        target discount (best_value actions) V step = ?optimal (key step)
+    proof intro
+         fix V : σ × τ → β
+         and sweep : list (experience (σ × τ) σ β)
+         and step : experience (σ × τ) σ β
+      assume sweep_member: sweep ∈ sweeps
+         and step_member: step ∈ sweep
+         and ended: terminal (fst (key step))
+         and correct: ∀k. terminal (fst k) ⇒ V k = ?optimal k
+      have agrees: observed step
+        using agree sweep_member step_member
+        by blast
+      obtain state action where place: key step = (state, action)
+        by (cases (key step)) auto
+      have here: terminal state
+        using ended
+        by (simp add: place)
+      have zero: V (state, other) = 0 for other
+        using correct[of (state, other)] optimal_zero[of (state, other)] here
+        by simp
+      show target discount (best_value actions) V step = ?optimal (key step)
+        by (simp only: terminal_target[OF complete agrees place here zero] optimal_zero[OF ended])
+    qed
+    have start: ∀k. ?settled k ⇒ entry table k = ?optimal k
+    proof intro
+         fix k : σ × τ
+      assume ended: terminal (fst k)
+      have entry table k = 0
+        using settled ended
+        by (cases k) simp
+      then show entry table k = ?optimal k
+        by (simp only: optimal_zero[OF ended])
+    qed
+    have visits: ∀sweep k. sweep ∈ sweeps ⇒ (∃step. step ∈ sweep ∧ key step = k) ∨ ?settled k
+    proof intro
+         fix sweep : list (experience (σ × τ) σ β)
+         and k : σ × τ
+      assume member: sweep ∈ sweeps
+      show (∃step. step ∈ sweep ∧ key step = k) ∨ ?settled k
+        using covered[of sweep (fst k) (snd k)] member
+        by simp
+    qed
+    show ?thesis
+      by (simp only: q_learning.def; rule learn_all_convergence[where settled = ?settled, OF formed rate_nonnegative
+        rate_at_most discount_nonnegative less_le[OF discount_below] best_value_nonexpansive solved closed start
+        visits])
+  qed
+end

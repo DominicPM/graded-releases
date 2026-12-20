@@ -1,0 +1,446 @@
+/// The DIMACS CNF format: reading a conjunctive normal form from the bytes
+/// of a file.
+///
+/// A DIMACS file declares `p cnf V C`, with $V$ variables and $C$ clauses,
+/// and then lists the clauses as decimal literals separated by white space,
+/// each clause closed by `0`: the literal $k$ is the variable $k$ and $-k$
+/// its negation, for $1 \le k \le V$. Lines starting with `c` are comments,
+/// before the header and between the clauses, and a `%` ends the clauses, as
+/// in the SATLIB benchmarks. [`read`] examines every byte once and gives a
+/// [`dimacs`] value, or a [`dimacs_error`] with the byte offset where
+/// reading stopped, which `Data.Bytes.Scan.position` turns into a line and
+/// column.
+///
+/// The variables are numbered from zero, so the DIMACS variable $k$ is the
+/// variable $k - 1$, as in `Logic.Propositional.SAT.Problem`. The clauses
+/// are kept in compressed rows of literal codes, the codes of
+/// `Logic.Propositional.CNF.Encoding.literal_code`: $2v$ for the positive
+/// and $2v + 1$ for the negative literal of the variable $v$, so that a
+/// solver loads them from two vectors of naturals. [`to_cnf`] gives the
+/// clauses as a normal form over the naturals, for the certificate checkers.
+theory Logic.Propositional.CNF.DIMACS where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.Bytes.Scan
+import Data.Codec.NaturalBit as NaturalBit
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Sum.Basic
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Order.Linear
+
+/// Problems and errors.
+section Problems
+
+/// A DIMACS problem as read: the declared number of variables and the
+/// clauses in compressed rows.
+structure dimacs = Dimacs
+  /// The number of variables declared by the header: the variables are `0`,
+  /// …, `variables - 1`.
+  variables : ℕ,
+  /// The codes of the literals of all the clauses, clause after clause, in
+  /// file order.
+  literals : Vector.vector ℕ,
+  /// For each clause, in order, the offset in `literals` just after its last
+  /// literal.
+  ends : Vector.vector ℕ
+
+/// Why an input is not a DIMACS problem, with the byte offset where reading
+/// stopped.
+data dimacs_error
+  /// No header line precedes the clauses; the offset is that of the first
+  /// byte that is neither white space nor in a comment line.
+  = MissingHeader ℕ
+  /// The header line whose `p` is at the offset is not `p cnf V C` with
+  /// decimal numerals `V` and `C`.
+  | BadHeader ℕ
+  /// The byte at the offset starts no literal, comment or end marker, or
+  /// follows the digits of a literal without white space between them.
+  | UnexpectedByte ℕ
+  /// The literal at the offset names a variable beyond the declared number.
+  | VariableOutOfRange ℕ
+  /// The clauses end at the offset inside a clause that no `0` closes.
+  | UnterminatedClause ℕ
+  /// The number of clauses read, given, is not the number the header
+  /// declares.
+  | ClauseCount ℕ
+  deriving eq
+
+/// The number of clauses.
+def clause_count : dimacs → ℕ where
+  clause_count d = Vector.size (ends d)
+
+/// The offset in `literals` of the first literal of clause `k`.
+def clause_start : dimacs → ℕ → ℕ where
+  clause_start d k = if k == Zero then Zero else default Zero (Vector.get (ends d) (k - 1))
+
+/// The offset in `literals` just after the last literal of clause `k`, or
+/// zero beyond the last clause.
+def clause_stop : dimacs → ℕ → ℕ where
+  clause_stop d k = default Zero (Vector.get (ends d) k)
+
+/// The literal code at an offset of `literals`, or zero beyond them.
+def literal_at : dimacs → ℕ → ℕ where
+  literal_at d j = default Zero (Vector.get (literals d) j)
+
+/// Lines and the header.
+section Header
+
+/// The offset of the `p` (byte 112) of the header line, after the white
+/// space and the comment lines, starting with `c` (byte 99), from offset
+/// `i`, examining at most `remaining` lines.
+fun find_header : Bytes.bytes → ℕ → ℕ → dimacs_error + ℕ where
+  find_header b i Zero = Inl (MissingHeader i) |
+  find_header b i (Suc remaining) =
+    let j = skip_while is_space b i in
+    if notb (j <? Bytes.size b) then Inl (MissingHeader j)
+    else
+      let c = Bytes.code_at b j in
+      if c == 99 then find_header b (next_line b j) remaining
+      else if c == 112 then Inr j
+      else Inl (MissingHeader j)
+
+/// The declared numbers of variables and clauses of the header line whose
+/// `p` is at offset `p`, with the offset of the line after it. The word
+/// `cnf` is the bytes 99, 110 and 102.
+def read_header : Bytes.bytes → ℕ → dimacs_error + ℕ × ℕ × ℕ where
+  read_header b p =
+    let k = skip_while is_blank b (Suc p) in
+    if Suc p <? k && k + 3 <? Bytes.size b && Bytes.code_at b k == 99 &&
+       Bytes.code_at b (Suc k) == 110 && Bytes.code_at b (k + 2) == 102 &&
+       is_blank (Bytes.code_at b (k + 3))
+    then
+      (case blank_numeral b (k + 3) of
+         Nothing ⇒ Inl (BadHeader p)
+       | Just (n, i) ⇒
+           (case blank_numeral b i of
+              Nothing ⇒ Inl (BadHeader p)
+            | Just (m, j) ⇒
+                let e = skip_while is_blank b j in
+                if e <? Bytes.size b && notb (is_newline (Bytes.code_at b e)) then
+                  Inl (BadHeader p)
+                else Inr (n, m, next_line b e)))
+    else Inl (BadHeader p)
+
+/// The clauses.
+section Clauses
+
+/// The problem read once the clauses end at offset `i`, with `n` declared
+/// variables and `m` declared clauses: rejected when the last clause is not
+/// closed or the number of clauses is not `m`.
+def finish : Vector.vector ℕ → Vector.vector ℕ → ℕ → ℕ → ℕ → dimacs_error + dimacs where
+  finish codes closes n m i =
+    let count = Vector.size closes in
+    let closed = default Zero (Vector.last closes) in
+    if notb (Vector.size codes == closed) then Inl (UnterminatedClause i)
+    else if notb (count == m) then Inl (ClauseCount count)
+    else Inr (Dimacs n codes closes)
+
+/// Read the clauses from offset `i` onto the literal codes `codes` and the
+/// clause ends `closes` read so far, with `n` declared variables and `m`
+/// declared clauses, examining at most `remaining` tokens. Each token is a
+/// literal, `0`, a comment line (byte 99, `c`) or the end marker (byte 37,
+/// `%`); a minus sign is byte 45. Every token consumes at least one byte, so
+/// one more token than bytes suffices, and running out reports the offset
+/// reached.
+fun read_clauses : Vector.vector ℕ → Vector.vector ℕ → Bytes.bytes → ℕ → ℕ → ℕ → ℕ →
+    dimacs_error + dimacs where
+  read_clauses codes closes b n m i Zero = Inl (UnexpectedByte i) |
+  read_clauses codes closes b n m i (Suc remaining) =
+    let j = skip_while is_space b i in
+    if notb (j <? Bytes.size b) then finish codes closes n m j
+    else
+      let c = Bytes.code_at b j in
+      if c == 99 then read_clauses codes closes b n m (next_line b j) remaining
+      else if c == 37 then finish codes closes n m j
+      else
+        let negative = c == 45 in
+        let start = (if negative then Suc j else j) in
+        let (value, stop) = natural_at 10 b start in
+        if notb (start <? stop) then Inl (UnexpectedByte start)
+        else if stop <? Bytes.size b && notb (is_space (Bytes.code_at b stop)) then
+          Inl (UnexpectedByte stop)
+        else if value == Zero then
+          (if negative then Inl (UnexpectedByte j)
+           else
+             let k = Vector.size codes in
+             read_clauses codes (Vector.push closes k) b n m stop remaining)
+        else if n <? value then Inl (VariableOutOfRange j)
+        else
+          let v = value - 1 in
+          let code = (if negative then Suc (v + v) else v + v) in
+          read_clauses (Vector.push codes code) closes b n m stop remaining
+
+/// Read a DIMACS problem from the bytes of a file.
+def read : Bytes.bytes → dimacs_error + dimacs where
+  read b =
+    (let total = Bytes.size b in
+     case find_header b Zero (Suc total) of
+       Inl e ⇒ Inl e
+     | Inr p ⇒
+         (case read_header b p of
+            Inl e ⇒ Inl e
+          | Inr (n, m, i) ⇒ read_clauses Vector.empty Vector.empty b n m i (Suc (total - i))))
+
+/// The clauses as a normal form.
+section Clausal
+
+/// The literals with the codes at the `n` offsets from `start` of `codes`, in
+/// order, in front of `rest`.
+fun literals_onto : Vector.vector ℕ → ℕ → ℕ → clause ℕ → clause ℕ where
+  literals_onto codes start Zero rest = rest |
+  literals_onto codes start (Suc n) rest =
+    literals_onto codes start n (read_literal (default Zero (Vector.get codes (start + n))) # rest)
+
+/// The first `k` clauses, in order, in front of `rest`.
+fun clauses_onto : dimacs → ℕ → cnf ℕ → cnf ℕ where
+  clauses_onto d Zero rest = rest |
+  clauses_onto d (Suc k) rest =
+    let start = clause_start d k in
+    clauses_onto d k (literals_onto (literals d) start (clause_stop d k - start) [] # rest)
+
+/// The clauses as a normal form over the variables `0`, …,
+/// `variables d - 1`, in file order.
+def to_cnf : dimacs → cnf ℕ where
+  to_cnf d = clauses_onto d (clause_count d) []
+
+section Variable bounds
+
+/// A clause end may point just past the last literal. Every stored
+/// literal must name a variable declared in the header.
+def rows_bounded : ℕ → Vector.vector ℕ → Vector.vector ℕ → prop where
+  rows_bounded n codes closes =
+    VectorLaws.well_formed codes ∧ VectorLaws.well_formed closes ∧
+    (∀j < Vector.size codes. literal_index (read_literal (default Zero (Vector.get codes j))) < n) ∧
+    ∀k. default Zero (Vector.get closes k) ≤ Vector.size codes
+
+/// An empty table meets the bounds even when the header declares
+/// no variables.
+lemma rows_bounded_empty:
+  shows rows_bounded n Vector.empty Vector.empty
+proof -
+  have size: Vector.size (Vector.empty : Vector.vector ℕ) = Zero
+    by (simp add: Vector.empty.def)
+  have absent: Vector.get (Vector.empty : Vector.vector ℕ) k = Nothing for k
+    by (simp add: VectorLaws.get_none_iff[OF VectorLaws.well_formed_empty] size)
+  show ?thesis
+    by (simp add: rows_bounded.def absent size)
+qed
+
+/// Closing a clause records the current end of the literal vector.
+lemma rows_bounded_close:
+  assumes bounded: rows_bounded n codes closes
+    shows rows_bounded n codes (Vector.push closes (Vector.size codes))
+proof -
+  have formed: VectorLaws.well_formed closes
+   and ends: ∀k. default Zero (Vector.get closes k) ≤ Vector.size codes
+    using bounded
+    by (auto simp only: rows_bounded.def)
+  have offset: default Zero (Vector.get (Vector.push closes (Vector.size codes)) k) ≤ Vector.size codes for k
+    using ends[of k]
+    by (cases (k == Vector.size closes)) (simp add: VectorLaws.get_push[OF formed])
+  show ?thesis
+    using bounded offset VectorLaws.well_formed_push[OF formed, where x = Vector.size codes]
+    by (auto simp only: rows_bounded.def)
+qed
+
+/// A new literal occupies the old end of the vector and leaves all
+/// previously recorded clause ends in range.
+lemma rows_bounded_push:
+  assumes bounded: rows_bounded n codes closes
+      and fresh: literal_index (read_literal code) < n
+    shows rows_bounded n (Vector.push codes code) closes
+proof -
+  have formed: VectorLaws.well_formed codes
+   and literals: ∀j < Vector.size codes. literal_index (read_literal (default Zero (Vector.get codes j))) < n
+   and ends: ∀k. default Zero (Vector.get closes k) ≤ Vector.size codes
+    using bounded
+    by (auto simp only: rows_bounded.def)
+  have offset: default Zero (Vector.get closes k) ≤ Vector.size (Vector.push codes code) for k
+    using ends[of k]
+    by (simp; omega)
+  have index: literal_index (read_literal (default Zero (Vector.get (Vector.push codes code) j))) < n
+      if below: j < Vector.size (Vector.push codes code) for j
+  proof (cases (j == Vector.size codes))
+    case True
+    then show ?thesis
+      using fresh
+      by (simp add: VectorLaws.get_push[OF formed])
+  next
+    case False
+    have old: j < Vector.size codes
+      using below False
+      by (simp; omega)
+    show ?thesis
+      using False literals[of j, OF old]
+      by (simp add: VectorLaws.get_push[OF formed])
+  qed
+  show ?thesis
+    using bounded offset index VectorLaws.well_formed_push[OF formed, where x = code]
+    by (auto simp only: rows_bounded.def)
+qed
+
+/// Both literal codes for variable `v` decode to literals with index `v`.
+lemma signed_literal_index:
+  fixes v : ℕ
+    and negative : bool
+  shows literal_index (read_literal (if negative then Suc (v + v) else v + v)) = v
+proof -
+  have positive: read_literal (v + v) = Positive v
+    using read_literal_code[of (Positive v)]
+    by (simp add: literal_code.def NaturalBit.encode.simps)
+  have negated: read_literal (Suc (v + v)) = Negative v
+    using read_literal_code[of (Negative v)]
+    by (simp add: literal_code.def NaturalBit.encode.simps)
+  show ?thesis
+    by (cases negative) (simp add: positive negated)
+qed
+
+/// A successful end-of-file check passes both vectors through unchanged.
+lemma finish_bounded:
+  assumes bounded: rows_bounded n codes closes
+      and parsed: finish codes closes n m i = Inr d
+    shows rows_bounded (variables d) (literals d) (ends d)
+proof -
+  have d = Dimacs n codes closes
+    using parsed
+    by (cases (Vector.size codes == default Zero (Vector.last closes)); cases (Vector.size closes == m))
+      (auto simp: finish.def let_in.def)
+  then show ?thesis
+    using bounded
+    by simp
+qed
+
+/// Every successful parse preserves the bounds on the rows. The
+/// reader checks the unsigned numeral before subtracting one.
+lemma read_clauses_bounded:
+  assumes bounded: rows_bounded n codes closes
+      and parsed: read_clauses codes closes b n m i remaining = Inr d
+    shows rows_bounded (variables d) (literals d) (ends d)
+using bounded parsed
+proof (induct remaining arbitrary: codes closes i)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc k cs es pos)
+  let ?j = skip_while is_space b pos
+  let ?c = Bytes.code_at b ?j
+  let ?negative = ?c == 45
+  let ?start = if ?negative then Suc ?j else ?j
+  obtain value stop where token: natural_at 10 b ?start = (value, stop)
+    by (cases (natural_at 10 b ?start)) auto
+  let ?v = value - 1
+  let ?code = if ?negative then Suc (?v + ?v) else ?v + ?v
+  have step: finish cs es n m ?j = Inr d ∨
+      read_clauses cs es b n m (next_line b ?j) k = Inr d ∨
+      read_clauses cs (Vector.push es (Vector.size cs)) b n m stop k = Inr d ∨
+      (value ≠ Zero ∧ value ≤ n ∧ read_clauses (Vector.push cs ?code) es b n m stop k = Inr d)
+    using Suc.prems(2) token
+    by (auto simp: let_in.def)
+  have append: rows_bounded (variables d) (literals d) (ends d)
+      if positive: value ≠ Zero
+     and legal: value ≤ n
+     and pushed: read_clauses (Vector.push cs ?code) es b n m stop k = Inr d
+  proof -
+    have fresh: literal_index (read_literal ?code) < n
+      using positive legal
+      by (simp only: signed_literal_index; omega)
+    show ?thesis
+      by (rule Suc.IH[OF rows_bounded_push[OF Suc.prems(1) fresh] pushed])
+  qed
+  show ?case
+    using step finish_bounded[OF Suc.prems(1)] Suc.IH[OF Suc.prems(1)]
+      Suc.IH[OF rows_bounded_close[OF Suc.prems(1)]] append
+    by blast
+qed
+
+/// Only the last offset of a non-empty slice needs a bound. Empty
+/// slices contribute no literals.
+lemma literals_onto_bounded:
+  assumes bounded: rows_bounded n codes closes
+      and inside: count ≤ stop - start
+      and end_bound: stop ≤ Vector.size codes
+      and tail: ∀l ← rest. literal_index l < n
+    shows ∀l ← literals_onto codes start count rest. literal_index l < n
+using inside tail
+proof (induct count arbitrary: rest)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc k xs)
+  have smaller: k ≤ stop - start and index: start + k < Vector.size codes
+    using Suc.prems(1) end_bound
+    by omega
+  let ?lit = read_literal (default Zero (Vector.get codes (start + k)))
+  have literal: literal_index ?lit < n
+    using bounded index
+    by (auto simp only: rows_bounded.def)
+  have added: ∀l ← ?lit # xs. literal_index l < n
+    using literal Suc.prems(2)
+    by simp
+  show ?case
+    using Suc.IH[OF smaller added]
+    by simp
+qed
+
+/// Expanding the compressed rows preserves the declared variable bound.
+lemma clauses_onto_bounded:
+  assumes bounded: rows_bounded (variables d) (literals d) (ends d)
+      and tail: bounded_variables (variables d) rest
+    shows bounded_variables (variables d) (clauses_onto d k rest)
+using tail
+proof (induct k arbitrary: rest)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc j xs)
+  let ?start = clause_start d j
+  let ?stop = clause_stop d j
+  let ?clause = literals_onto (literals d) ?start (?stop - ?start) []
+  have inside: clause_stop d j ≤ Vector.size (literals d)
+    using bounded
+    by (auto simp only: rows_bounded.def clause_stop.def)
+  have row: ∀l ← ?clause. literal_index l < variables d
+    by (rule literals_onto_bounded[OF bounded le_refl inside]) simp
+  have added: bounded_variables (variables d) (?clause # xs)
+    using row Suc.prems
+    by (simp add: bounded_variables.def)
+  show ?case
+    using Suc.IH[OF added]
+    by (simp add: let_in.def)
+qed
+
+/// Every literal read from a DIMACS file names a declared variable.
+theorem read_bounded:
+  assumes parsed: read b = Inr d
+    shows bounded_variables (variables d) (to_cnf d)
+proof -
+  let ?p = find_header b Zero (Suc (Bytes.size b))
+  obtain offset where header: ?p = Inr offset
+    using parsed
+    by (cases ?p; simp only: read.def let_in.def; auto)
+  obtain n m i where numbers: read_header b offset = Inr (n, m, i)
+    using parsed header
+    by (cases (read_header b offset); simp only: read.def let_in.def; auto)
+  have clauses: read_clauses Vector.empty Vector.empty b n m i (Suc (Bytes.size b - i)) = Inr d
+    using parsed header numbers
+    by (simp only: read.def let_in.def; simp)
+  have bounded: rows_bounded (variables d) (literals d) (ends d)
+    by (rule read_clauses_bounded[OF rows_bounded_empty clauses])
+  show ?thesis
+    by (simp only: to_cnf.def; rule clauses_onto_bounded[OF bounded]; simp add: bounded_variables.def)
+qed

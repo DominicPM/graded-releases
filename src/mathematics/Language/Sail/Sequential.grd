@@ -1,0 +1,725 @@
+/// The sequential semantics of Sail memory.
+///
+/// A Sail computation asks its environment to read and write memory through
+/// the accesses of Sail's concurrency interface
+/// ([`theory@Language.Sail.Basic`], [`theory@Language.Sail.Memory`]). Under
+/// the sequential semantics those requests are answered by a single flat
+/// memory of bytes, one at each physical address ([`memory`]), carried beside
+/// the computation's own state: [`sequential`] threads the memory through
+/// every request, answering reads from it and applying writes to it, and
+/// passes choices and other events on unchanged.
+///
+/// An access reads or writes the bytes at consecutive physical addresses
+/// upwards from its own ([`read_bytes`], [`write_bytes`]). The addresses are
+/// words of the access's physical-address width, so the memory has exactly
+/// one byte at each address an access can reach, and a multi-byte access at
+/// the top of the physical address space wraps round to its bottom. This is
+/// a modelling choice: Sail's prover libraries leave such an access
+/// unspecified. A write leaves every byte outside its addresses as it was
+/// ([`write_bytes_outside`]), and reading back a write of at most the whole
+/// address space gives the bytes written ([`read_bytes_write_bytes`]).
+///
+/// The result is again a Sail computation, over the state paired with the
+/// memory, and the translation respects every construct of the language: it
+/// commutes with sequencing, exception handling, function boundaries,
+/// unknown values, events and loops ([`sequential_bind`],
+/// [`sequential_handle`], [`sequential_for_each`]). Reading and writing
+/// memory become reads and updates of the memory component
+/// ([`sequential_read`], [`sequential_write`]), so a sequential program is
+/// verified with the Hoare rules of the imperative language alone
+/// ([`wp_sequential_read`], [`wp_sequential_write`]). Registers, which live
+/// in the state, are read, written and modified as they are without memory
+/// ([`wp_sequential_read_register`], [`wp_sequential_write_register`],
+/// [`wp_sequential_modify_register`]).
+theory Language.Sail.Sequential where
+
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Rational.Basic
+open import Computability.Imperative.Basic as Expression
+import Computability.Imperative.Completion
+open import Computability.Imperative.Hoare
+open import Data.Boolean.Basic
+open import Data.Lens.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Product.Basic
+import Data.Prompt.Basic as Prompt
+open import Data.Prompt.Stateful
+open import Data.Sum.Basic
+open import Data.Word.Bytes
+open import Data.Word.Order
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Function.Basic
+open import Function.Update
+open import Language.Sail.Basic
+open import Language.Sail.Memory
+open import Language.Sail.Register
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+section Memory
+
+/// A flat memory: the byte at each physical address of the width of `π`.
+alias memory π = word π → byte
+
+/// The bytes at consecutive addresses, from the first upwards, wrapping
+/// round from the top address to zero.
+fun read_bytes : dimension π ⇒ memory π → word π → ℕ → list byte where
+  read_bytes contents address Zero = [] |
+  read_bytes contents address (Suc size) = contents address # read_bytes contents (address + 1) size
+
+/// Store bytes at consecutive addresses, from the first upwards, wrapping
+/// round from the top address to zero.
+fun write_bytes : dimension π ⇒ memory π → word π → list byte → memory π where
+  write_bytes contents address [] = contents |
+  write_bytes contents address (value # values) =
+    write_bytes (contents(address := value)) (address + 1) values
+
+/// The address `i + 1` bytes above another is the address `i` bytes above
+/// its successor.
+lemma byte_offset_successor:
+  fixes π : {dimension}
+    and address : word π
+  shows address + from_natural (Suc i) = (address + 1) + from_natural i
+proof -
+  have (from_natural i : word π) + from_natural (Suc Zero) = from_natural (i + Suc Zero)
+    by (rule from_natural_add)
+  then have successor: from_natural (Suc i) = (from_natural i : word π) + 1
+    by simp
+  show ?thesis
+    by (simp only: successor; ring)
+qed
+
+/// Writing leaves every address outside the written range unchanged.
+lemma write_bytes_outside:
+    fixes π : {dimension}
+      and contents : memory π
+      and address other : word π
+  assumes outside: ∀i. i < length values ⇒ other ≠ address + from_natural i
+    shows write_bytes contents address values other = contents other
+proof -
+  have ∀initial start. (∀i. i < length values ⇒ other ≠ start + from_natural i) ⇒
+      write_bytes initial start values other = initial other
+  proof (induct values)
+    case Nil
+    show ?case
+      by simp
+  next
+    case (Cons value rest)
+    {
+         fix initial : memory π
+         and start : word π
+      assume apart: ∀i. i < length (value # rest) ⇒ other ≠ start + from_natural i
+      have here: other ≠ start
+        using apart[of Zero]
+        by simp
+      {
+           fix i : ℕ
+        assume below: i < length rest
+        have reach: Suc i < length (value # rest)
+          using below
+          by (simp; arith)
+        have other ≠ start + from_natural (Suc i)
+          using apart reach
+          by blast
+        then have other ≠ (start + 1) + from_natural i
+          by (simp only: byte_offset_successor)
+      }
+      then have later: ∀i. i < length rest ⇒ other ≠ (start + 1) + from_natural i
+        by blast
+      have write_bytes (initial(start := value)) (start + 1) rest other = initial(start := value) other
+        using Cons.hyps later
+        by blast
+      then have write_bytes initial start (value # rest) other = initial other
+        using here
+        by simp
+    }
+    then show ?case
+      by blast
+  qed
+  then show ?thesis
+    using outside
+    by blast
+qed
+
+/// Reading a byte range disjoint from a written range gives the same bytes as
+/// before the write. Disjointness is expressed using the actual word
+/// addresses, so it remains valid when either range wraps around.
+lemma read_bytes_write_bytes_disjoint:
+    fixes π : {dimension}
+      and contents : memory π
+      and read_start write_start : word π
+  assumes disjoint: ∀i j. i < count ⇒ j < length values ⇒
+      read_start + from_natural i ≠ write_start + from_natural j
+    shows read_bytes (write_bytes contents write_start values) read_start count = read_bytes contents read_start count
+proof -
+  have ∀read_start. (∀i j. i < count ⇒ j < length values ⇒
+        read_start + from_natural i ≠ write_start + from_natural j) ⇒
+      read_bytes (write_bytes contents write_start values) read_start count = read_bytes contents read_start count
+  proof (induct count)
+    case Zero
+    show ?case
+      by simp
+  next
+    case (Suc n)
+    {
+         fix start : word π
+      assume apart: ∀i j. i < Suc n ⇒ j < length values ⇒
+        start + from_natural i ≠ write_start + from_natural j
+      have first: ∀j. j < length values ⇒ start ≠ write_start + from_natural j
+        using apart[of Zero] by simp
+      have unchanged: write_bytes contents write_start values start = contents start
+        by (rule write_bytes_outside[OF first])
+      {
+           fix i j : ℕ
+        assume below: i < n
+           and written: j < length values
+        have bound_suc: Suc i < Suc n
+          using below by arith
+        have (start + 1) + from_natural i ≠ write_start + from_natural j
+          using apart[of (Suc i) j] bound_suc written by (simp only: byte_offset_successor)
+      }
+      then have later: ∀i j. i < n ⇒ j < length values ⇒
+          (start + 1) + from_natural i ≠ write_start + from_natural j
+        by blast
+      have tail: read_bytes (write_bytes contents write_start values) (start + 1) n =
+          read_bytes contents (start + 1) n
+        using Suc.hyps later by blast
+      have read_bytes (write_bytes contents write_start values) start (Suc n) =
+          read_bytes contents start (Suc n)
+        by (simp only: read_bytes.simps unchanged tail)
+    }
+    then show ?case
+      by blast
+  qed
+  then show ?thesis
+    using disjoint by blast
+qed
+
+/// Reading back a written range of at most the whole address space gives
+/// the written bytes.
+lemma read_bytes_write_bytes:
+    fixes π : {dimension}
+      and contents : memory π
+      and address : word π
+  assumes fits: length values ≤ 2 ^ dimension_of (univ : set π)
+    shows read_bytes (write_bytes contents address values) address (length values) = values
+proof -
+  have ∀initial start. length values ≤ 2 ^ dimension_of (univ : set π) ⇒
+      read_bytes (write_bytes initial start values) start (length values) = values
+  proof (induct values)
+    case Nil
+    show ?case
+      by simp
+  next
+    case (Cons value rest)
+    {
+         fix initial : memory π
+         and start : word π
+      assume fitting: length (value # rest) ≤ 2 ^ dimension_of (univ : set π)
+      have rest_fits: length rest ≤ 2 ^ dimension_of (univ : set π)
+        using fitting
+        by (simp; arith)
+      {
+           fix i : ℕ
+        assume below: i < length rest
+        have bound: Suc i < 2 ^ dimension_of (univ : set π)
+          using below fitting
+          by (simp; arith)
+        have zero_bound: Zero < 2 ^ dimension_of (univ : set π)
+          using bound
+          by arith
+        have start ≠ start + from_natural (Suc i)
+        proof
+          assume same: start = start + from_natural (Suc i)
+          have (from_natural (Suc i) : word π) = (start + from_natural (Suc i)) - start
+            by ring
+          also have ... = from_natural Zero
+            by (simp only: same[symmetric]; simp)
+          finally have Suc i = Zero
+            by (rule from_natural_injective_below_modulus[OF bound zero_bound])
+          then show ⊥
+            by simp
+        qed
+        then have start ≠ (start + 1) + from_natural i
+          by (simp only: byte_offset_successor)
+      }
+      then have apart: ∀i. i < length rest ⇒ start ≠ (start + 1) + from_natural i
+        by blast
+      have first: write_bytes (initial(start := value)) (start + 1) rest start = value
+        by (simp add: write_bytes_outside[OF apart])
+      have read_bytes (write_bytes initial start (value # rest)) start (length (value # rest)) = value # rest
+        using Cons.hyps rest_fits first
+        by simp
+    }
+    then show ?case
+      by blast
+  qed
+  then show ?thesis
+    using fits
+    by blast
+qed
+
+section Sequential computations
+
+/// The requests of a Sail computation whose memory accesses have virtual
+/// and physical addresses of the widths of `ν` and `π`, translation summary
+/// `τ` and architectural kinds `κ`.
+alias memory_request ν π τ κ ε = request (memory_access ν π τ κ) ε
+
+/// A Sail computation over state `σ` whose memory accesses are those of
+/// [`memory_request`].
+alias memory_sail σ ν π τ κ ε φ ξ α = sail σ (memory_access ν π τ κ) ε φ ξ α
+
+/// Answer one request from a memory: a read or write of an access is served
+/// by the memory at the access's physical address, and every other request
+/// is passed on.
+fun memory_step : dimension π ⇒ memory π → memory_request ν π τ κ ε →
+    Prompt.prompt (memory_request ν π τ κ ε) (response φ) (response φ × memory π) where
+  memory_step contents (ReadMemory access) =
+    Prompt.pure (Bytes (read_bytes contents (physical_address access) (size access)), contents) |
+  memory_step contents (WriteMemory access values) =
+    Prompt.pure (Acknowledged, write_bytes contents (physical_address access) values) |
+  memory_step contents Choose = Prompt.map (λanswer. (answer, contents)) (Prompt.request Choose) |
+  memory_step contents ChooseReal = Prompt.map (λanswer. (answer, contents)) (Prompt.request ChooseReal) |
+  memory_step contents (QueryBoolean operation) =
+    Prompt.map (λanswer. (answer, contents)) (Prompt.request (QueryBoolean operation)) |
+  memory_step contents (QueryChoice operation) =
+    Prompt.map (λanswer. (answer, contents)) (Prompt.request (QueryChoice operation)) |
+  memory_step contents (Signal event) =
+    Prompt.map (λanswer. (answer, contents)) (Prompt.request (Signal event))
+
+/// Run a computation against a flat memory kept beside its state.
+fun sequential : dimension π ⇒
+    memory_sail σ ν π τ κ ε φ ξ α → memory_sail (σ × memory π) ν π τ κ ε φ ξ α where
+  sequential p (s, contents) =
+    Prompt.bind (thread memory_step (p s) contents)
+      (λ((outcome, t), final). Prompt.pure (outcome, t, final))
+
+/// The memory reaches a continuation along with the state.
+lemma sequential_resume:
+  fixes π : {dimension}
+    and f : α → memory_sail σ ν π τ κ ε φ ξ β
+  shows Prompt.bind (thread memory_step (resume f c s) contents)
+      (λ((outcome, t), final). Prompt.pure (outcome, t, final)) =
+    resume (sequential ∘ f) c (s, contents)
+by (cases c) auto
+
+/// The memory reaches an exception handler along with the state.
+lemma sequential_resume_handler:
+  fixes π : {dimension}
+    and h : ξ → memory_sail σ ν π τ κ ε φ υ α
+  shows Prompt.bind (thread memory_step (resume_handler h c s) contents)
+      (λ((outcome, t), final). Prompt.pure (outcome, t, final)) =
+    resume_handler (sequential ∘ h) c (s, contents)
+by (cases c) auto
+
+/// Running a sequence against memory runs each part against it in turn.
+lemma sequential_bind:
+  fixes π : {dimension}
+    and p : memory_sail σ ν π τ κ ε φ ξ α
+    and f : α → memory_sail σ ν π τ κ ε φ ξ β
+  shows sequential (p ≫= f) = (let x ← sequential p in sequential (f x))
+proof -
+  have pointwise: sequential (p ≫= f) (s, contents) =
+      (let x ← sequential p in sequential (f x)) (s, contents) for s contents
+    by (simp add: Expression.bind.def thread_bind Prompt.bind_associative uncurry_eq
+      sequential_resume[simplified uncurry_eq] compose_eq)
+  show ?thesis
+    using pointwise
+    by (ext; auto)
+qed
+
+/// A value needs no memory.
+lemma sequential_pure [simp]:
+  fixes π : {dimension}
+  shows sequential (pure x : memory_sail σ ν π τ κ ε φ ξ α) = pure x
+by (ext; auto simp: pure.def)
+
+/// An exception needs no memory.
+lemma sequential_transfer [simp]:
+  fixes π : {dimension}
+  shows sequential (transfer r : memory_sail σ ν π τ κ ε φ ξ α) = transfer r
+by (ext; auto simp: transfer.def)
+
+/// A fault needs no memory.
+lemma sequential_fail [simp]:
+  fixes π : {dimension}
+  shows sequential (fail e : memory_sail σ ν π τ κ ε φ ξ α) = fail e
+by (ext; auto simp: fail.def)
+
+/// Reading the state reads the state beside the memory.
+lemma sequential_get:
+  fixes π : {dimension}
+  shows sequential (get : memory_sail σ ν π τ κ ε φ ξ σ) = (let (s, contents) ← get in pure s)
+by (ext; auto simp: get.def pure.def Expression.bind.def)
+
+/// Replacing the state keeps the memory.
+lemma sequential_put:
+  fixes π : {dimension}
+  shows sequential (put t : memory_sail σ ν π τ κ ε φ ξ unit) =
+    modify (λ(s, contents). (t, contents))
+by (ext; auto simp: put.def modify.def)
+
+/// Transforming the state keeps the memory.
+lemma sequential_modify:
+  fixes π : {dimension}
+  shows sequential (modify f : memory_sail σ ν π τ κ ε φ ξ unit) =
+    modify (λ(s, contents). (f s, contents))
+by (ext; auto simp: modify.def)
+
+/// A choice is passed on to the environment.
+lemma sequential_choose_request:
+  fixes π : {dimension}
+  shows sequential (perform Choose : memory_sail σ ν π τ κ ε φ ξ (response φ)) = perform Choose
+by (ext; auto simp: perform.def Prompt.map.def)
+
+/// A real choice is passed on to the environment.
+lemma sequential_choose_real_request:
+  fixes π : {dimension}
+  shows sequential (perform ChooseReal : memory_sail σ ν π τ κ ε φ ξ (response φ)) =
+    perform ChooseReal
+by (ext; auto simp: perform.def Prompt.map.def)
+
+/// A Boolean query is passed on to the environment.
+lemma sequential_boolean_query_request:
+  fixes π : {dimension}
+  shows sequential (perform (QueryBoolean operation) : memory_sail σ ν π τ κ ε φ ξ (response φ)) =
+    perform (QueryBoolean operation)
+by (ext; auto simp: perform.def Prompt.map.def)
+
+/// A named choice is passed on to the environment.
+lemma sequential_named_choice_request:
+  fixes π : {dimension}
+  shows sequential (perform (QueryChoice operation) : memory_sail σ ν π τ κ ε φ ξ (response φ)) =
+    perform (QueryChoice operation)
+by (ext; auto simp: perform.def Prompt.map.def)
+
+/// An event is passed on to the environment.
+lemma sequential_signal_request:
+  fixes π : {dimension}
+  shows sequential (perform (Signal event) : memory_sail σ ν π τ κ ε φ ξ (response φ)) =
+    perform (Signal event)
+by (ext; auto simp: perform.def Prompt.map.def)
+
+/// A read is answered with the bytes in memory.
+lemma sequential_read:
+  fixes π : {dimension}
+    and access : memory_access ν π τ κ
+  shows sequential (perform (ReadMemory access) : memory_sail σ ν π τ κ ε φ ξ (response φ)) =
+    (let (s, contents) ← get in
+      pure (Bytes (read_bytes contents (physical_address access) (size access))))
+by (ext; auto simp: perform.def get.def pure.def Expression.bind.def)
+
+/// A write stores its bytes in memory and is acknowledged.
+lemma sequential_write:
+  fixes π : {dimension}
+    and access : memory_access ν π τ κ
+  shows sequential (perform (WriteMemory access values) : memory_sail σ ν π τ κ ε φ ξ (response φ)) =
+    (modify (λ(s, contents). (s, write_bytes contents (physical_address access) values)) ≫
+      pure Acknowledged)
+by (ext; auto simp: perform.def modify.def pure.def Expression.followed_by.def Expression.bind.def)
+
+/// Running a handled computation against memory handles the run.
+lemma sequential_handle:
+  fixes π : {dimension}
+    and p : memory_sail σ ν π τ κ ε φ ξ α
+    and h : ξ → memory_sail σ ν π τ κ ε φ υ α
+  shows sequential (handle p h) = handle (sequential p) (sequential ∘ h)
+proof -
+  have pointwise: sequential (handle p h) (s, contents) =
+      handle (sequential p) (sequential ∘ h) (s, contents) for s contents
+    by (simp add: handle.def thread_bind Prompt.bind_associative uncurry_eq
+      sequential_resume_handler[simplified uncurry_eq] compose_eq)
+  show ?thesis
+    using pointwise
+    by (ext; auto)
+qed
+
+/// Changing an abrupt payload commutes with running against memory. Normal
+/// values and faults keep their channels, and all state and memory changes
+/// performed before the transfer remain visible.
+lemma sequential_map_abrupt:
+  fixes π : {dimension}
+    and p : memory_sail σ ν π τ κ ε φ ξ α
+    and f : ξ → υ
+  shows sequential (map_abrupt f p) = map_abrupt f (sequential p)
+by (simp add: Expression.map_abrupt.def sequential_handle compose_eq)
+
+/// Running a function call against memory calls the run.
+lemma sequential_call:
+  fixes π : {dimension}
+    and p : memory_sail σ ν π τ κ ε φ α α
+  shows sequential (call p : memory_sail σ ν π τ κ ε φ ξ α) = call (sequential p)
+proof -
+  have pointwise: sequential (call p : memory_sail σ ν π τ κ ε φ ξ α) (s, contents) =
+      call (sequential p) (s, contents) for s contents
+    by (simp add: call.def Prompt.map.def thread_bind Prompt.bind_associative uncurry_eq)
+  show ?thesis
+    using pointwise
+    by (ext; auto)
+qed
+
+/// A choice of digits is passed on to the environment.
+lemma sequential_choose [simp]:
+  fixes π : {dimension}
+  shows sequential (choose : memory_sail σ ν π τ κ ε φ ξ (list bool)) = choose
+proof -
+  have sequential (chosen_digits answer : memory_sail σ ν π τ κ ε φ ξ (list bool)) = chosen_digits answer
+      for answer
+    by (cases answer) auto
+  then show ?thesis
+    by (simp add: choose.def sequential_bind sequential_choose_request)
+qed
+
+/// An unknown value is chosen by the environment.
+lemma sequential_unknown [simp]:
+  fixes π : {dimension}
+    and α : {unspecified}
+  shows sequential (unknown : memory_sail σ ν π τ κ ε φ ξ α) = unknown
+by (simp add: unknown.def sequential_bind)
+
+/// An unknown real is chosen by the environment.
+lemma sequential_unknown_real [simp]:
+  fixes π : {dimension}
+  shows sequential (unknown_real : memory_sail σ ν π τ κ ε φ ξ ℚ) = unknown_real
+proof -
+  have sequential (chosen_real answer : memory_sail σ ν π τ κ ε φ ξ ℚ) = chosen_real answer
+      for answer
+    by (cases answer) auto
+  then show ?thesis
+    by (simp add: unknown_real.def sequential_bind sequential_choose_real_request)
+qed
+
+/// An event is passed on to the environment.
+lemma sequential_signal [simp]:
+  fixes π : {dimension}
+  shows sequential (signal event : memory_sail σ ν π τ κ ε φ ξ unit) = signal event
+by (simp add: signal.def Expression.followed_by.def sequential_bind sequential_signal_request)
+
+/// An exception needs no memory.
+lemma sequential_throw [simp]:
+  fixes π : {dimension}
+  shows sequential (throw e : memory_sail σ ν π τ κ ε φ ξ α) = throw e
+by (simp add: throw.def)
+
+/// An assertion needs no memory.
+lemma sequential_assert [simp]:
+  fixes π : {dimension}
+  shows sequential (assert condition : memory_sail σ ν π τ κ ε φ ξ unit) = assert condition
+by (cases condition) auto
+
+/// A conditional runs the branch it takes against memory.
+lemma sequential_if:
+  fixes π : {dimension}
+    and p q : memory_sail σ ν π τ κ ε φ ξ α
+  shows sequential (if condition then p else q) = (if condition then sequential p else sequential q)
+by (cases condition) auto
+
+/// A computation run only when a condition holds runs against memory when it
+/// does.
+lemma sequential_when:
+  fixes π : {dimension}
+    and p : memory_sail σ ν π τ κ ε φ ξ unit
+  shows sequential (when condition p) = when condition (sequential p)
+by (cases condition) (auto simp: Expression.when.def)
+
+/// Running a loop against memory runs each iteration against it in turn.
+lemma sequential_for_each:
+  fixes π : {dimension}
+    and body : α → β → memory_sail σ ν π τ κ ε φ ξ β
+  shows sequential (for_each xs carried body) = for_each xs carried (λx c. sequential (body x c))
+proof -
+  have ∀carried. sequential (for_each xs carried body) =
+      for_each xs carried (λx c. sequential (body x c))
+    by (induct xs) (auto simp: sequential_bind)
+  then show ?thesis
+    by auto
+qed
+
+/// A read satisfies a postcondition when the bytes in memory do.
+lemma wp_sequential_read:
+  fixes π : {dimension}
+    and access : memory_access ν π τ κ
+    and H : relation (memory_request ν π τ κ ε) (response φ)
+    and Q : response φ → set (σ × memory π)
+  shows (s, contents) ∈
+      wp H (sequential (perform (ReadMemory access) : memory_sail σ ν π τ κ ε φ ξ (response φ))) Q R E ⇔
+    (s, contents) ∈ Q (Bytes (read_bytes contents (physical_address access) (size access)))
+by (simp add: sequential_read wp_bind wp_get wp_pure)
+
+/// A write satisfies a postcondition when the updated memory does.
+lemma wp_sequential_write:
+  fixes π : {dimension}
+    and access : memory_access ν π τ κ
+    and H : relation (memory_request ν π τ κ ε) (response φ)
+    and Q : response φ → set (σ × memory π)
+  shows (s, contents) ∈
+      wp H (sequential (perform (WriteMemory access values) : memory_sail σ ν π τ κ ε φ ξ (response φ)))
+        Q R E ⇔
+    (s, write_bytes contents (physical_address access) values) ∈ Q Acknowledged
+by (simp add: sequential_write Expression.followed_by.def wp_bind wp_modify wp_pure)
+
+/// A tagged read faults before issuing a memory request: allocation tags are
+/// outside the sequential memory model.
+lemma sequential_read_memory_tagged:
+    fixes π α : {dimension}
+      and access : memory_access ν π τ κ
+  assumes tagged: tag access = True
+    shows sequential (read_memory access : memory_sail σ ν π τ κ ε φ ξ (word α × maybe bool + φ)) = fail ()
+by (simp only: read_memory.def tagged; simp)
+
+/// A tagged write faults before issuing a memory request, whether or not it
+/// carries a value.
+lemma sequential_write_memory_tagged:
+    fixes π α : {dimension}
+      and access : memory_access ν π τ κ
+      and value : maybe (word α)
+  assumes tagged: tag access = True
+    shows sequential (write_memory (access, value) : memory_sail σ ν π τ κ ε φ ξ (maybe bool + φ)) = fail ()
+using tagged by (cases value) auto
+
+/// An untagged write without a value succeeds without modifying memory.
+lemma sequential_write_memory_absent:
+    fixes π α : {dimension}
+      and access : memory_access ν π τ κ
+  assumes untagged: tag access = False
+    shows sequential (write_memory (access, (Nothing : maybe (word α))) :
+        memory_sail σ ν π τ κ ε φ ξ (maybe bool + φ)) = pure (Inl (Just True))
+using untagged by simp
+
+/// The exact weakest precondition of a tagged read is its fault postcondition
+/// at unit, on the unchanged configuration.
+lemma wp_sequential_read_memory_tagged:
+    fixes π α : {dimension}
+      and access : memory_access ν π τ κ
+      and H : relation (memory_request ν π τ κ ε) (response φ)
+      and Q : word α × maybe bool + φ → set (σ × memory π)
+      and R : ξ → set (σ × memory π)
+  assumes tagged: tag access = True
+    shows wp H (sequential (read_memory access)) Q R E = E ()
+by (simp only: sequential_read_memory_tagged[OF tagged] wp_fail)
+
+/// The exact weakest precondition of a tagged write is its fault
+/// postcondition at unit, on the unchanged configuration.
+lemma wp_sequential_write_memory_tagged:
+    fixes π α : {dimension}
+      and access : memory_access ν π τ κ
+      and value : maybe (word α)
+      and H : relation (memory_request ν π τ κ ε) (response φ)
+      and Q : maybe bool + φ → set (σ × memory π)
+      and R : ξ → set (σ × memory π)
+  assumes tagged: tag access = True
+    shows wp H (sequential (write_memory (access, value))) Q R E = E ()
+by (simp only: sequential_write_memory_tagged[OF tagged] wp_fail)
+
+/// An untagged write without a value needs the successful postcondition on
+/// the unchanged configuration; no exception or fault postcondition is used.
+lemma wp_sequential_write_memory_absent:
+    fixes π α : {dimension}
+      and access : memory_access ν π τ κ
+      and H : relation (memory_request ν π τ κ ε) (response φ)
+      and Q : maybe bool + φ → set (σ × memory π)
+      and R : ξ → set (σ × memory π)
+  assumes untagged: tag access = False
+    shows wp H (sequential (write_memory (access, (Nothing : maybe (word α))))) Q R E = Q (Inl (Just True))
+by (simp only: sequential_write_memory_absent[OF untagged] wp_pure)
+
+/// An untagged read of memory answers with the bytes at its physical address,
+/// as a word.
+lemma sequential_read_memory:
+    fixes π α : {dimension}
+      and access : memory_access ν π τ κ
+  assumes untagged: tag access = False
+    shows sequential
+        (read_memory access : memory_sail σ ν π τ κ ε φ ξ (word α × maybe bool + φ)) =
+      (let (s, contents) ← get in
+        pure (Inl (word_from_bytes (read_bytes contents (physical_address access) (size access)),
+          Nothing)))
+by (ext; auto simp: read_memory.def untagged sequential_bind sequential_read get.def pure.def
+  Expression.bind.def)
+
+/// An untagged write of a value to memory stores its bytes at the access's
+/// physical address and succeeds.
+lemma sequential_write_memory:
+    fixes π α : {dimension}
+      and access : memory_access ν π τ κ
+      and value : word α
+  assumes untagged: tag access = False
+    shows sequential (write_memory (access, Just value)) =
+      (modify (λ(s, contents).
+          (s, write_bytes contents (physical_address access) (word_bytes value))) ≫
+        pure (Inl (Just True)))
+by (ext; auto simp: untagged sequential_bind sequential_write modify.def pure.def
+  Expression.followed_by.def Expression.bind.def)
+
+/// An untagged read of memory satisfies a postcondition when the word of the
+/// bytes at its physical address does.
+lemma read_memory_step:
+    fixes π α : {dimension}
+      and access : memory_access ν π τ κ
+      and H : relation (memory_request ν π τ κ ε) (response φ)
+      and Q : word α × maybe bool + φ → set (σ × memory π)
+      and R : ξ → set (σ × memory π)
+  assumes untagged: tag access = False
+    shows (s, contents) ∈ wp H (sequential (read_memory access)) Q R E ⇔
+      (s, contents) ∈
+        Q (Inl (word_from_bytes (read_bytes contents (physical_address access) (size access)),
+          Nothing))
+by (simp add: sequential_read_memory[OF untagged] wp_bind wp_get wp_pure)
+
+/// An untagged write of a value to memory satisfies a postcondition when the
+/// memory holding its bytes does.
+lemma write_memory_step:
+    fixes π α : {dimension}
+      and access : memory_access ν π τ κ
+      and value : word α
+      and H : relation (memory_request ν π τ κ ε) (response φ)
+      and Q : maybe bool + φ → set (σ × memory π)
+      and R : ξ → set (σ × memory π)
+  assumes untagged: tag access = False
+    shows (s, contents) ∈ wp H (sequential (write_memory (access, Just value))) Q R E ⇔
+      (s, write_bytes contents (physical_address access) (word_bytes value)) ∈ Q (Inl (Just True))
+by (simp only: sequential_write_memory[OF untagged];
+  simp add: Expression.followed_by.def wp_bind wp_modify wp_pure)
+
+/// Reading a register against memory satisfies a postcondition when its value
+/// does, with the memory unchanged.
+lemma wp_sequential_read_register:
+  fixes π : {dimension}
+    and H : relation (memory_request ν π τ κ ε) (response φ)
+    and Q : α → set (σ × memory π)
+  shows (s, contents) ∈ wp H (sequential (read_register r : memory_sail σ ν π τ κ ε φ ξ α)) Q R E ⇔
+    (s, contents) ∈ Q (read r s)
+by (simp add: read_register.def sequential_bind sequential_get wp_bind wp_get wp_pure)
+
+/// Writing a register against memory satisfies a postcondition when the
+/// updated state does, beside the unchanged memory.
+lemma wp_sequential_write_register:
+  fixes π : {dimension}
+    and H : relation (memory_request ν π τ κ ε) (response φ)
+    and Q : unit → set (σ × memory π)
+  shows (s, contents) ∈
+      wp H (sequential (write_register r x : memory_sail σ ν π τ κ ε φ ξ unit)) Q R E ⇔
+    (write r x s, contents) ∈ Q ()
+by (simp add: write_register.def sequential_modify wp_modify)
+
+/// Modifying a register against memory satisfies a postcondition when the
+/// state with the register updated by the function does, beside the unchanged
+/// memory.
+lemma wp_sequential_modify_register:
+  fixes π : {dimension}
+    and H : relation (memory_request ν π τ κ ε) (response φ)
+    and Q : unit → set (σ × memory π)
+  shows (s, contents) ∈
+      wp H (sequential (modify_register r f : memory_sail σ ν π τ κ ε φ ξ unit)) Q R E ⇔
+    (write r (f (read r s)) s, contents) ∈ Q ()
+by (simp add: modify_register.def sequential_bind wp_bind wp_sequential_read_register
+  wp_sequential_write_register)

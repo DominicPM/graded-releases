@@ -1,0 +1,137 @@
+/// Counting the set bits of a word by SIMD within a register, as a nine-instruction listing.
+///
+/// The classic bit-twiddling routine sums the bits of a 64-bit word in parallel. Subtracting every
+/// other bit shifted down leaves the number of set bits in each two-bit field ([`pair_counts`]);
+/// adding the even and odd two-bit fields gives the counts of the four-bit fields
+/// ([`nibble_counts`]); adding each four-bit field to its neighbour and masking gives the counts of
+/// the bytes ([`byte_counts`]); and multiplying by `0x0101010101010101` collects the byte counts in
+/// the top byte, which a shift brings down ([`swar`]). The listing [`bit_count`] keeps the four
+/// constants in X3 to X6, registers it only reads, and uses AND, SUB, ADD, MUL and ORR, with
+/// shifted register operands for the shifts; the last instruction is the exclusive shifted-register
+/// form `ORR X7, XZR, X0, LSR #56`. Its words are those that an independent assembler (clang)
+/// produces for the same text ([`bit_count_words`]).
+///
+/// [`ResourceHeap.bit_count_runs`] is the run contract of the listing placed at an aligned address,
+/// for any dispatcher of words that dispatches its instructions: the output register X7 ends
+/// holding [`swar`] of the word in X0, the scratch registers X0 to X2 hold the intermediate counts,
+/// and the constants are untouched under any share. It does not prove that [`swar`] is the
+/// population count of the word. The proof is the rewriting of the listing to the generated
+/// decoders and one call of `backchain` with the rules of
+/// [`theory@Language.AArch64.ProgramLogic.Listing.Rules`].
+theory Language.AArch64.Examples.Swar where
+
+open import Algebra.Monoid
+open import Algebra.Numeral
+open import Algebra.Ring.Basic
+open import Algebra.Semiring
+open import Algebra.Separation.Basic
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Division
+open import Data.List.Basic
+open import Data.Word.Bitwise
+open import Data.Word.Field
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Shift
+open import Data.Word.Type
+open import Language.AArch64.Assembly.Evaluation
+open import Language.AArch64.Assembly.Instruction
+open import Language.AArch64.Assembly.Syntax.Instruction
+open import Language.AArch64.Assembly.Syntax.Operands
+open import Language.AArch64.ProgramLogic.Fetch.Execute
+open import Language.AArch64.ProgramLogic.Fetch.Program
+open import Language.AArch64.ProgramLogic.Instructions.Routine
+open import Language.AArch64.ProgramLogic.Listing.Fields
+open import Language.AArch64.ProgramLogic.Listing.Rules
+open import Language.AArch64.ProgramLogic.Listing.Run
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.ShiftedOperands
+open import Language.AArch64.ProgramLogic.Symbolic
+open import Language.AArch64.Specification.State.Core
+open import Language.Sail.Basic
+open import Relation.Type
+open import Sets.Finite.Dimension
+
+/// The number of set bits in each two-bit field of `x`.
+def pair_counts : word 64 → word 64 where
+  pair_counts x = x - (0x5555555555555555 AND (x >> unsigned (1 : word 6)))
+
+/// The even two-bit fields of `y`.
+def even_pairs : word 64 → word 64 where
+  even_pairs y = y AND 0x3333333333333333
+
+/// The odd two-bit fields of `y`, moved down.
+def odd_pairs : word 64 → word 64 where
+  odd_pairs y = 0x3333333333333333 AND (y >> unsigned (2 : word 6))
+
+/// The number of set bits in each four-bit field, from the counts of the two-bit fields.
+def nibble_counts : word 64 → word 64 where
+  nibble_counts y = even_pairs y + odd_pairs y
+
+/// The number of set bits in each byte, from the counts of the four-bit fields.
+def byte_counts : word 64 → word 64 where
+  byte_counts z = (z + (z >> unsigned (4 : word 6))) AND 0x0f0f0f0f0f0f0f0f
+
+/// The SWAR bit count of a word, which sums the byte counts in its top byte.
+def swar : word 64 → word 64 where
+  swar x =
+    (byte_counts (nibble_counts (pair_counts x)) ⋅ 0x0101010101010101) >> unsigned (56 : word 6)
+
+context includes InstructionSyntax where
+
+  /// The population count of X0 into X7 by SWAR, with the masks `0x5555555555555555`,
+  /// `0x3333333333333333` and `0x0f0f0f0f0f0f0f0f` in X3, X4 and X5 and the byte multiplier
+  /// `0x0101010101010101` in X6; X1 and X2 are scratch.
+  def bit_count : list instruction where
+    bit_count = [AND X1, X3, X0, LSR #1; SUB X0, X0, X1; AND X1, X0, X4; AND X2, X4, X0, LSR #2;
+      ADD X0, X1, X2; ADD X0, X0, X0, LSR #4; AND X0, X0, X5; MUL X0, X0, X6;
+      ORR X7, XZR, X0, LSR #56]
+end
+
+/// The words of the listing, as assembled by clang.
+lemma bit_count_words:
+  shows map unsigned (encode_instructions bit_count) =
+    [2319451233; 3405840384; 2315517953; 2319452290; 2332164128; 2336231424; 2315583488;
+      2600893440; 2856379367]
+by (simp only: unsigned_encode_instructions bit_count.def map.simps
+  instruction_encoding_values list.injective; omega)
+
+context ResourceHeap where
+  include Notation
+
+  /// Nine instructions leave the SWAR bit count of the word in X7, and the counts of the two-bit
+  /// fields in the scratch registers.
+  theorem bit_count_runs:
+      fixes H : relation machine_request machine_response
+        and full p : π
+        and dispatch : word 32 → machine unit
+        and address : word 64
+        and v a b c : word 64
+    assumes answers: answers_choices H
+        and aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and dispatched: all (dispatches dispatch) bit_count
+      shows runs_listing H full p dispatch address bit_count
+        ((X 0 ↦[full] v) ⋆ (X 1 ↦[full] a) ⋆ (X 2 ↦[full] b) ⋆ (X 7 ↦[full] c) ⋆
+          (X 3 ↦[p] 0x5555555555555555) ⋆ (X 4 ↦[p] 0x3333333333333333) ⋆
+          (X 5 ↦[p] 0x0f0f0f0f0f0f0f0f) ⋆ (X 6 ↦[p] 0x0101010101010101))
+        ((X 0 ↦[full] (byte_counts (nibble_counts (pair_counts v)) ⋅ 0x0101010101010101)) ⋆
+          (X 1 ↦[full] even_pairs (pair_counts v)) ⋆ (X 2 ↦[full] odd_pairs (pair_counts v)) ⋆
+          (X 7 ↦[full] swar v) ⋆
+          (X 3 ↦[p] 0x5555555555555555) ⋆ (X 4 ↦[p] 0x3333333333333333) ⋆
+          (X 5 ↦[p] 0x0f0f0f0f0f0f0f0f) ⋆ (X 6 ↦[p] 0x0101010101010101))
+  proof -
+    have nonempty: bit_count ≠ []
+      by (simp only: bit_count.def; simp)
+    show ?thesis
+      by (rule runs_listing_of_chain[OF aligned exclusive nonempty dispatched];
+        simp only: bit_count.def instruction_chain.simps decoded_instructions;
+        backchain intro: listing answers_enabled[OF answers] answers exclusive;
+        simp only: general_register_fields answers_valid[OF answers] shifted_register_left
+          shifted_register_right shifted_register_zero zero_or pair_counts.def even_pairs.def
+          odd_pairs.def nibble_counts.def byte_counts.def swar.def)
+  qed
+end

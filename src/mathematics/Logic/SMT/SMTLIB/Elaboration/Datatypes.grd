@@ -1,0 +1,465 @@
+/// Datatypes: the algebraic datatypes that SMT-LIB scripts declare.
+///
+/// `(declare-datatypes ((D₁ 0) … (Dₙ 0)) (body₁ … bodyₙ))` declares the
+/// datatypes `D₁`, …, `Dₙ` together, so that the fields of their
+/// constructors may have any of their sorts, and `(declare-datatype D body)`
+/// declares one ([`declare_datatypes`], [`declare_datatype`]). A body lists
+/// the constructors `(C (s S)…)` of its datatype, each field with its
+/// selector `s` and its sort `S`. A constructor of `D` with fields of sorts
+/// `S…` is the declared symbol `Constructor c : S… → D`, the selector of a
+/// field of sort `S` is `Selector f : D → S`, and the tester `(_ is C)` is
+/// `Tester c : D → Bool`
+/// (`Logic.SMT.SMTLIB.Elaboration.Terms.Basic.resolve_head`). A selector
+/// names a field of one constructor, and its value on the others is
+/// unspecified, as SMT-LIB leaves it.
+///
+/// The datatypes of a script are numbered in the order of their
+/// declaration, as `Datatype d`, and their constructors and selectors
+/// consecutively in that order and then in the order of their declaration,
+/// as `Logic.SMT.Datatypes.Signature.build` numbers constructors, so that a
+/// later command never renumbers an earlier one. The scope keeps them
+/// (`Logic.SMT.SMTLIB.Elaboration.Scope.declared_datatypes`), with how each
+/// datatype is written and the name of each constructor, by number, as
+/// responses print sorts and values.
+/// SMT-LIB requires each datatype to have a value that a constructor builds
+/// from values of the sorts of its fields. The datatypes of one command may
+/// refer to one another, so they are checked together, by a least fixed
+/// point ([`uninhabited_datatype`]).
+///
+/// A group of parametric datatypes `((D n)…)`, each body
+/// `(par (X…) (constructor…))` with `n` parameters, is recorded as
+/// templates over the parameters ([`declare_templates`]); its constructors
+/// and selectors are overloaded names, which gain a signature with each
+/// instance (`Logic.SMT.SMTLIB.Elaboration.Sorts.instantiate_group`).
+/// Every SMT-LIB sort has values, so the group has values when it does
+/// with each parameter taken to have values ([`check_sort`]). The datatypes
+/// of a group have one arity, and a body may apply them only to its
+/// parameters in order, and may apply no other sort constructor to a sort
+/// that mentions them ([`regular_template`]): an instance of the group then
+/// consists of an instance of each datatype at the same arguments, and
+/// needs no instance nested in another sort, which is unsupported.
+///
+/// The instances that the fields of a declaration need are created before
+/// its datatypes are numbered ([`instantiate_fields`]), so that each
+/// datatype's number is the position of its description. An instance whose
+/// arguments mention the datatypes being declared, such as `(List Tree)`
+/// in a field of `Tree`, has no number of its own, and is unsupported.
+theory Logic.SMT.SMTLIB.Elaboration.Datatypes where
+
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.Sum.Basic as Sum
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Datatypes.Signature
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Scope
+open import Logic.SMT.SMTLIB.Elaboration.Sorts
+open import Logic.SMT.SMTLIB.SExpression
+import Logic.SMT.SMTLIB.Token as Token
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Order.Linear
+
+/// Declared datatypes.
+section Declared
+
+/// The signature of the datatypes declared.
+def datatype_signature : declared_datatypes → signature where
+  datatype_signature ds = build (Vector.to_list (datatype_descriptions ds))
+
+/// Constructors.
+section Constructors
+
+/// Declare the fields `(s S)…` of a constructor of the datatype `d`: bind
+/// each selector, numbered from the selectors declared, giving the scope
+/// after them, the descriptions of the fields and their sorts.
+fun declare_fields : Bytes.bytes → ℕ → scope → list sexpr →
+    elaboration_error + (scope × list field_description × list sort) where
+  declare_fields _ _ s [] = Inr (s, [], []) |
+  declare_fields b d s (e # es) =
+    (case e of
+       Compound o [Atom l; u] ⇒
+         (case symbol_name_of b (Token.token l) of
+            Just x ⇒
+              Sum.bind (instantiate_sort b s u)
+                (λ(sorted, a).
+                   (if is_bound sorted x then Inl (Redeclared (Token.offset l))
+                    else
+                      (let f = selectors_declared (datatype_declarations sorted) in
+                       let bound = bind_symbol sorted x (Declared (Selector f) [Datatype d] a) in
+                       let s' = update_datatypes bound (with_selectors_declared (Suc f)) in
+                       Sum.map identity
+                         (λ(t, fs, ss). (t, FieldDescription a (Suc f) # fs, a # ss))
+                         (declare_fields b d s' es))))
+          | Nothing ⇒ Inl (Malformed o))
+     | _ ⇒ Inl (Malformed (offset_of e)))
+
+/// Declare the constructors `(C (s S)…)…` of the datatype `d`: bind each
+/// constructor, numbered from the constructors declared, and its
+/// selectors, giving the scope after them and the description of the
+/// datatype.
+fun declare_constructors : Bytes.bytes → ℕ → scope → list sexpr →
+    elaboration_error + (scope × datatype_description) where
+  declare_constructors _ _ s [] = Inr (s, []) |
+  declare_constructors b d s (e # es) =
+    (case e of
+       Compound o (Atom l # fields) ⇒
+         (let c = constructors_declared (datatype_declarations s) in
+          let counted = update_datatypes s (with_constructors_declared (Suc c)) in
+          case symbol_name_of b (Token.token l) of
+            Just x ⇒
+              Sum.bind (declare_fields b d counted fields)
+                (λ(s', fs, ss).
+                   (if is_bound s' x then Inl (Redeclared (Token.offset l))
+                    else
+                      (let bound = bind_symbol s' x (Declared (Constructor c) ss (Datatype d)) in
+                       let named = update_datatypes bound (record_constructor_name x) in
+                       Sum.map identity (λ(t, cs). (t, fs # cs))
+                         (declare_constructors b d named es))))
+          | Nothing ⇒ Inl (Malformed o))
+     | _ ⇒ Inl (Malformed (offset_of e)))
+
+/// Datatypes.
+section Datatypes
+
+/// Give the sort name `x` the datatype numbered `d`, recording the name.
+def name_datatype_sort : scope → list ℕ → ℕ → scope where
+  name_datatype_sort s x d =
+    update_datatypes (name_sort s x (Datatype d)) (record_datatype_name (WrittenSymbol x))
+
+/// Give the datatype name `l`, of arity `a`, the datatype sort numbered
+/// `d`, at offset `o`; a positive arity declares a parametric datatype.
+def name_datatype : Bytes.bytes → ℕ → scope → ℕ → Token.lexeme → Token.lexeme →
+    elaboration_error + scope where
+  name_datatype b d s o l a =
+    Sum.bind (fresh_sort_name b s l)
+      (λx.
+         (case Token.token a of
+            Token.Numeral Zero ⇒ Inr (name_datatype_sort s x d)
+          | Token.Numeral _ ⇒ Inl (Unsupported o)
+          | _ ⇒ Inl (Malformed o)))
+
+/// Name the datatypes `(D 0)…` of a `declare-datatypes`, numbering them
+/// from `d`.
+fun name_datatypes : Bytes.bytes → ℕ → scope → list sexpr → elaboration_error + scope where
+  name_datatypes _ _ s [] = Inr s |
+  name_datatypes b d s (e # es) =
+    (case e of
+       Compound o [Atom l; Atom a] ⇒
+         Sum.bind (name_datatype b d s o l a) (λs'. name_datatypes b (Suc d) s' es)
+     | _ ⇒ Inl (Malformed (offset_of e)))
+
+/// Declare the constructors that a body lists for the next datatype, which
+/// must have one; a body `(par (…) …)` is parametric.
+def declare_body : Bytes.bytes → scope → sexpr →
+    elaboration_error + (scope × datatype_description) where
+  declare_body b s e =
+    (case e of
+       Compound o (Atom l # _) ⇒
+         (if Token.is_word b (Token.token l) (word "par") then Inl (Unsupported o)
+          else Inl (Malformed o))
+     | Compound o cs ⇒
+         Sum.bind (declare_constructors b (next_datatype s) s cs)
+           (λ(s', description).
+              (case description of
+                 [] ⇒ Inl (Malformed o)
+               | _ # _ ⇒
+                   (let c = constructors_declared (datatype_declarations s) in
+                    let selectors = List.map (List.map (λf. field_selector f - 1)) description in
+                    let shape = zip [c ..< c + List.length description] selectors in
+                    Inr (update_datatypes (record_constructors s' shape)
+                           (record_description description),
+                         description))))
+     | Atom l ⇒ Inl (Malformed (Token.offset l)))
+
+/// Declare the bodies of the datatypes of a command in order, giving the
+/// scope after them and the descriptions of the datatypes.
+fun declare_bodies : Bytes.bytes → scope → list sexpr →
+    elaboration_error + (scope × list datatype_description) where
+  declare_bodies _ s [] = Inr (s, []) |
+  declare_bodies b s (e # es) =
+    Sum.bind (declare_body b s e)
+      (λ(s', cs). Sum.map identity (λ(t, css). (t, cs # css)) (declare_bodies b s' es))
+
+/// Inhabitation.
+section Inhabitation
+
+/// Whether a sort has values, given which of the datatypes numbered from
+/// `d` are known to have; every datatype before `d` has values, and so
+/// does every sort of a theory and every uninterpreted sort.
+fun inhabited_sort : ℕ → Array.array bool → sort → bool where
+  inhabited_sort d marks (Datatype e) =
+    (if e <? d then True else default False (Array.get marks (e - d))) |
+  inhabited_sort d marks (ArraySort i v) = inhabited_sort d marks v |
+  inhabited_sort d marks _ = True
+
+/// Whether a constructor of a datatype has fields whose sorts all have
+/// values under the marks.
+def has_base_constructor : ℕ → Array.array bool → datatype_description → bool where
+  has_base_constructor d marks cs =
+    anyb (λfs. allb (λf. inhabited_sort d marks (field_sort f)) fs) cs
+
+/// Mark each of the datatypes from the `k`-th of a command that has a base
+/// constructor under the marks.
+fun mark_inhabited : ℕ → ℕ → list datatype_description → Array.array bool → Array.array bool where
+  mark_inhabited d k [] marks = marks |
+  mark_inhabited d k (cs # css) marks =
+    mark_inhabited d (Suc k) css
+      (if has_base_constructor d marks cs then Array.set marks k True else marks)
+
+/// Sweep the datatypes of a command `n` times. Marks only ever become
+/// true, and a datatype with values has one built within as many steps as
+/// there are datatypes, so that many sweeps from no marks reach the least
+/// fixed point.
+fun inhabited_sweeps : ℕ → ℕ → list datatype_description → Array.array bool →
+    Array.array bool where
+  inhabited_sweeps d Zero css marks = marks |
+  inhabited_sweeps d (Suc n) css marks = inhabited_sweeps d n css (mark_inhabited d 0 css marks)
+
+/// The position of the first unmarked entry among the `n` from the `k`-th.
+fun first_unmarked : Array.array bool → ℕ → ℕ → maybe ℕ where
+  first_unmarked marks k Zero = Nothing |
+  first_unmarked marks k (Suc n) =
+    (if default False (Array.get marks k) then first_unmarked marks (Suc k) n else Just k)
+
+/// The position of the first datatype of a command, numbered from `d`,
+/// that has no value, if any.
+def uninhabited_datatype : ℕ → list datatype_description → maybe ℕ where
+  uninhabited_datatype d css =
+    (let n = List.length css in
+     first_unmarked (inhabited_sweeps d n css (Array.make n False)) 0 n)
+
+/// The scope `s`, once each datatype of a command, numbered from `d` and
+/// named by the s-expressions `names`, is known to have values.
+def check_inhabited : ℕ → list sexpr → list datatype_description → scope →
+    elaboration_error + scope where
+  check_inhabited d names css s =
+    (case uninhabited_datatype d css of
+       Just k ⇒ Inl (Uninhabited (default 0 (Maybe.map offset_of (nth names k))))
+     | Nothing ⇒ Inr s)
+
+/// Parametric datatypes.
+section Parametric
+
+/// Whether a template mentions none of the datatypes of the group `group`.
+def group_free : list (list ℕ) → sort_template → bool where
+  group_free group t = notb (anyb (λ(x, _). anyb (λy. y == x) group) (applications t))
+
+/// Whether templates are the parameters numbered from `i`, in order.
+fun parameters_from : ℕ → list sort_template → bool where
+  parameters_from _ [] = True |
+  parameters_from i (Parameter j # ts) = i == j && parameters_from (Suc i) ts |
+  parameters_from _ (_ # _) = False
+
+/// Whether a template applies the datatypes of the group `group` only to
+/// the parameters in order, and applies no other sort constructor to a
+/// sort that mentions them.
+def regular_template : list (list ℕ) → sort_template → bool where
+  regular_template group t =
+    allb
+      (λ(x, ts).
+         if anyb (λy. y == x) group then parameters_from 0 ts else allb (group_free group) ts)
+      (applications t)
+
+/// The sort that stands for a template in the check that a group of
+/// parametric datatypes, numbered from `d`, has values: a datatype of the
+/// group is its number, and a parameter or another sort constructor's
+/// application, which has values, is the Booleans.
+fun check_sort : list (list ℕ) → ℕ → sort_template → sort where
+  check_sort _ _ (Parameter _) = Boolean |
+  check_sort _ _ (Fixed t) = t |
+  check_sort group d (ArrayTemplate i e) = ArraySort (check_sort group d i) (check_sort group d e) |
+  check_sort group d (Applied x _) =
+    default Boolean (Maybe.map (λi. Datatype (d + i)) (name_position group x))
+
+/// Give the names `(D n)…` of a group of parametric datatypes of the
+/// arity `n` sort constructors of that arity, giving the scope after them
+/// and the names; another arity is unsupported.
+fun name_templates : Bytes.bytes → ℕ → scope → list sexpr →
+    elaboration_error + (scope × list (list ℕ)) where
+  name_templates _ _ s [] = Inr (s, []) |
+  name_templates b n s (e # es) =
+    (case e of
+       Compound o [Atom l; Atom a] ⇒
+         Sum.bind (fresh_sort_name b s l)
+           (λx.
+              (case Token.token a of
+                 Token.Numeral m ⇒
+                   (if m == n then
+                      Sum.map identity (λ(t, xs). (t, x # xs))
+                        (name_templates b n (declare_sort_constructor s x n) es)
+                    else Inl (Unsupported o))
+               | _ ⇒ Inl (Malformed o)))
+     | _ ⇒ Inl (Malformed (offset_of e)))
+
+/// The fields `(s S)…` of a constructor of a datatype of the group
+/// `group` with the parameters `ps`: each selector, bound as an overloaded
+/// name, with the template of its sort.
+fun field_templates : Bytes.bytes → scope → list (list ℕ) → list (list ℕ) → list sexpr →
+    elaboration_error + (scope × list (list ℕ × sort_template)) where
+  field_templates _ s _ _ [] = Inr (s, []) |
+  field_templates b s group ps (e # es) =
+    (case e of
+       Compound _ [Atom l; u] ⇒
+         Sum.bind (fresh_symbol b s l)
+           (λx.
+              Sum.bind (elaborate_template b s ps u)
+                (λt.
+                   (if regular_template group t then
+                      Sum.map identity (λ(s', fs). (s', (x, t) # fs))
+                        (field_templates b (bind_symbol s x (Overloaded [])) group ps es)
+                    else Inl (Unsupported (offset_of u)))))
+     | _ ⇒ Inl (Malformed (offset_of e)))
+
+/// The constructors `(C (s S)…)…` of a datatype of the group `group` with
+/// the parameters `ps`, each bound as an overloaded name.
+fun constructor_templates : Bytes.bytes → scope → list (list ℕ) → list (list ℕ) → list sexpr →
+    elaboration_error + (scope × list constructor_template) where
+  constructor_templates _ s _ _ [] = Inr (s, []) |
+  constructor_templates b s group ps (e # es) =
+    (case e of
+       Compound _ (Atom l # fields) ⇒
+         Sum.bind (fresh_symbol b s l)
+           (λx.
+              Sum.bind (field_templates b (bind_symbol s x (Overloaded [])) group ps fields)
+                (λ(s', fs).
+                   Sum.map identity (λ(t, cs). (t, ConstructorTemplate x fs # cs))
+                     (constructor_templates b s' group ps es)))
+     | _ ⇒ Inl (Malformed (offset_of e)))
+
+/// The constructors of the body `(par (X…) (constructor…))` of a datatype
+/// of the arity `n` in the group `group`: the `n` parameters are distinct
+/// symbols, and there is a constructor.
+def body_templates : Bytes.bytes → scope → list (list ℕ) → ℕ → sexpr →
+    elaboration_error + (scope × list constructor_template) where
+  body_templates b s group n e =
+    (case e of
+       Compound o [Atom p; Compound q parameters; Compound _ (c # cs)] ⇒
+         (if Token.is_word b (Token.token p) (word "par") then
+            (case parameter_names b parameters of
+               Just ps ⇒
+                 (if distinct_names ps && List.length ps == n then
+                    constructor_templates b s group ps (c # cs)
+                  else Inl (Malformed q))
+             | Nothing ⇒ Inl (Malformed q))
+          else Inl (Malformed o))
+     | _ ⇒ Inl (Malformed (offset_of e)))
+
+/// The constructors of the bodies of a group `group` of parametric
+/// datatypes of the arity `n`, in order.
+fun bodies_templates : Bytes.bytes → scope → list (list ℕ) → ℕ → list sexpr →
+    elaboration_error + (scope × list (list constructor_template)) where
+  bodies_templates _ s _ _ [] = Inr (s, []) |
+  bodies_templates b s group n (e # es) =
+    Sum.bind (body_templates b s group n e)
+      (λ(s', cs). Sum.map identity (λ(t, css). (t, cs # css)) (bodies_templates b s' group n es))
+
+/// The scope after the bodies of a group `group` of parametric datatypes
+/// of the arity `n`, named by the s-expressions `names`: their templates
+/// are recorded once the group is known to have values.
+def declare_templates : Bytes.bytes → ℕ → scope → list sexpr → list (list ℕ) → list sexpr →
+    elaboration_error + scope where
+  declare_templates b n s names group bodies =
+    Sum.bind (bodies_templates b s group n bodies)
+      (λ(s', css).
+         (let d = next_datatype s' in
+          let field = (λ(_, t). FieldDescription (check_sort group d t) 0) in
+          let descriptions = List.map (List.map (λc. List.map field (constructor_fields c))) css in
+          let record = (λs'' (x, cs). record_template s'' x (DatatypeTemplate group cs)) in
+          check_inhabited d names descriptions (foldl record s' (zip group css))))
+
+/// The arity of the body `(par (X…) …)` of a parametric datatype, its
+/// number of parameters, if it is one with parameters.
+def par_arity : Bytes.bytes → sexpr → maybe ℕ where
+  par_arity b e =
+    (case e of
+       Compound _ [Atom p; Compound _ (x # xs); _] ⇒
+         (if Token.is_word b (Token.token p) (word "par") then Just (List.length (x # xs))
+          else Nothing)
+     | _ ⇒ Nothing)
+
+/// The arity of the first of the names `((D n)…)` of a
+/// `declare-datatypes`, if it is positive, which declares parametric
+/// datatypes.
+def group_arity : list sexpr → maybe ℕ where
+  group_arity names =
+    (case names of
+       Compound _ [_; Atom a] # _ ⇒
+         (case Token.token a of Token.Numeral (Suc n) ⇒ Just (Suc n) | _ ⇒ Nothing)
+     | _ ⇒ Nothing)
+
+/// The sort expressions `S` of the fields `(s S)` of the constructors of
+/// the bodies of a declaration, as far as the bodies have that shape.
+def field_sorts : list sexpr → list sexpr where
+  field_sorts bodies =
+    (let field = (λf. (case f of Compound _ [_; u] ⇒ [u] | _ ⇒ [])) in
+     let fields = (λc. (case c of Compound _ (_ # fs) ⇒ concat (List.map field fs) | _ ⇒ [])) in
+     let constructors = (λe. (case e of Compound _ cs ⇒ concat (List.map fields cs) | _ ⇒ [])) in
+     concat (List.map constructors bodies))
+
+/// The scope in which each sort expression of a field of the bodies that
+/// denotes a template, before the datatypes of the bodies are named, has
+/// its applications given sorts: the instances the declaration needs.
+def instantiate_fields : Bytes.bytes → scope → list sexpr → scope where
+  instantiate_fields b s bodies =
+    foldl
+      (λs' u. (case elaborate_template b s' [] u of Inr t ⇒ instantiate_template s' t | Inl _ ⇒ s'))
+      s (field_sorts bodies)
+
+/// Commands.
+section Commands
+
+/// The scope after the bodies of the datatypes of a command, named by the
+/// s-expressions `names` and numbered from `d`, once each is known to have
+/// values.
+def declare_group : Bytes.bytes → ℕ → scope → list sexpr → list sexpr →
+    elaboration_error + scope where
+  declare_group b d s names bodies =
+    Sum.bind (declare_bodies b s bodies) (λ(s', css). check_inhabited d names css s')
+
+/// The scope after `(declare-datatypes ((D n)…) (body…))` at offset `o`,
+/// given the s-expressions after its command name: one body for each
+/// datatype, which is parametric when its arity `n` is positive.
+def declare_datatypes : Bytes.bytes → ℕ → scope → list sexpr → elaboration_error + scope where
+  declare_datatypes b o s args =
+    (case args of
+       [Compound _ names; Compound _ bodies] ⇒
+         (if List.length names == List.length bodies then
+            (case group_arity names of
+               Just n ⇒
+                 Sum.bind (name_templates b n s names)
+                   (λ(s', group). declare_templates b n s' names group bodies)
+             | Nothing ⇒
+                 (let s' = instantiate_fields b s bodies in
+                  let d = next_datatype s' in
+                  Sum.bind (name_datatypes b d s' names) (λt. declare_group b d t names bodies)))
+          else Inl (Malformed o))
+     | _ ⇒ Inl (Malformed o))
+
+/// The scope after `(declare-datatype D body)` at offset `o`, given the
+/// s-expressions after its command name; a body `(par (X…) …)` declares a
+/// parametric datatype.
+def declare_datatype : Bytes.bytes → ℕ → scope → list sexpr → elaboration_error + scope where
+  declare_datatype b o s args =
+    (case args of
+       [Atom l; body] ⇒
+         Sum.bind (fresh_sort_name b s l)
+           (λx.
+              (case par_arity b body of
+                 Just n ⇒ declare_templates b n (declare_sort_constructor s x n) [Atom l] [x] [body]
+               | Nothing ⇒
+                   (let s' = instantiate_fields b s [body] in
+                    let d = next_datatype s' in
+                    declare_group b d (name_datatype_sort s' x d) [Atom l] [body])))
+     | _ ⇒ Inl (Malformed o))

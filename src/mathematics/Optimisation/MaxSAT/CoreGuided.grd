@@ -1,0 +1,1428 @@
+/// Weighted maximum satisfiability by core-guided search over the
+/// certifying incremental CDCL solver.
+///
+/// The search keeps a [`reformulation`] of the problem: a normal form over
+/// the relaxed variables of [`theory@Optimisation.MaxSAT.Basic`] and the
+/// totaliser outputs introduced so far, weighted penalty literals, and a
+/// lower bound. It starts from the relaxed clauses with the blocking terms as
+/// penalties ([`initial`]). Each round asks the solver for a model of the
+/// normal form under the assumption that every penalty of positive weight is
+/// false. A refutation comes with the assumptions it is relative to: a core.
+/// Every model of the normal form makes some penalty of the core true
+/// ([`core_found`]), so the least weight $w$ in the core can be added to the
+/// lower bound. [`absorb`] does so, subtracts $w$ from every penalty of the
+/// core, and adds a totaliser over the core's literals, with the penalties
+/// "at least $j$ of them hold" of weight $w$ for $j \ge 2$; an empty core
+/// shows the problem infeasible.
+///
+/// The invariant [`faithful`] requires fresh variables for the next totaliser.
+/// For each model of the hard clauses, some model of the current formula
+/// must have lower bound plus penalties no greater than the original cost.
+/// This holds initially ([`initial_faithful`]) and survives each absorption
+/// ([`absorb_faithful`]). The lower bound therefore applies to every feasible
+/// valuation. The search checks any proposed solution against the hard
+/// clauses and reports it as optimal when its cost meets the lower bound.
+/// [`core_guided_reports`] proves soundness. The search can return `Unknown`
+/// when it reaches the round limit.
+///
+/// [`logged_core_guided`] also constructs a pseudo-Boolean proof log.
+/// [`translate_refutation`] turns LRAT additions into propagation steps by
+/// adding the core’s penalty literals to each learnt clause. [`absorb_log`]
+/// defines the totaliser outputs by counting leaves and derives the first
+/// output at the root, since at least one core literal holds. On finding a
+/// model, [`bound_step`] combines the objective bound with the counting
+/// constraint and first output of each root, weighted by its core’s minimum
+/// weight. [`refutes_within`] checks the proposed log. Acceptance proves the
+/// lower bound ([`refutation_bound`]). Everything holds at grade $I$.
+theory Optimisation.MaxSAT.CoreGuided where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.List.Find
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Tree.LeafLabelled
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Numbering
+import Logic.Propositional.CNF.Proof.LRAT as LRAT
+open import Logic.Propositional.CNF.Semantics
+import Logic.Propositional.CNF.Verification as Verification
+open import Logic.Propositional.SAT.CDCL.Incremental.Solve
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+import Logic.Propositional.SAT.CDCL.Solver as CDCL
+import Logic.Propositional.SAT.CDCL.State.Basic as State
+import Logic.Propositional.SAT.Certify as Certify
+open import Logic.Propositional.SAT.Problem as Clausal
+open import Optimisation.Basic
+open import Optimisation.MaxSAT.Basic
+open import Optimisation.MaxSAT.LinearSearch
+open import Optimisation.PseudoBoolean.Constraint
+open import Optimisation.PseudoBoolean.Encoding
+import Optimisation.PseudoBoolean.Log as Log
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// Variables, and the totalisers added for cores.
+section Variables
+
+/// The variables of a reformulation: the relaxed variables, and the output
+/// `Reached k p j` at position `p` of the totaliser added for the core
+/// numbered $k$, true when at least $j$ of the leaves below it hold.
+data core_variable α
+  = /// A relaxed variable of the original problem.
+    Base (relaxed α)
+  | /// A totaliser output of the core numbered by the first argument.
+    Reached ℕ (list bool) ℕ
+  deriving eq
+
+/// Whether a variable is a relaxed one or belongs to a core numbered below
+/// $k$.
+fun below : ℕ → core_variable α → bool where
+    below k (Base x) = True
+  | below k (Reached i p j) = (i <? k)
+
+/// The variables of a totaliser over core variables, as variables of the
+/// core numbered $k$: inputs keep their names and outputs become
+/// `Reached k`.
+fun embed : ℕ → totaliser_variable (core_variable α) → core_variable α where
+    embed k (Input x) = x
+  | embed k (Output p j) = Reached k p j
+
+/// Extend a valuation to the totaliser over `t` added for the core numbered
+/// $k$: its outputs count the true leaves of `t`, and every other variable
+/// keeps its value.
+fun extend_by : ℕ → leaf_tree (literal (core_variable α)) → (core_variable α → bool) → core_variable α → bool where
+    extend_by k t u (Base x) = u (Base x)
+  | extend_by k t u (Reached i p j) = if i == k then j ≤? count_at u t p else u (Reached i p j)
+
+/// The extension leaves the variables of earlier cores unchanged.
+lemma extend_by_below:
+  assumes below k x = True
+    shows extend_by k t u x = u x
+using assms
+by (cases x) auto
+
+/// Over leaves of earlier cores, the extension read through [`embed`] is
+/// the totaliser's intended valuation [`tally`].
+lemma extend_by_embed:
+  assumes leaves_below: ∀l. l ∈ leaves t ⇒ below k (literal_index l) = True
+    shows extend_by k t u (embed k y) = tally (extend_by k t u) t y
+proof (cases y)
+  case (Input x)
+  then show ?thesis
+    by simp
+next
+  case (Output p j)
+  have agree: ∀l. l ∈ leaves t ⇒ u (literal_index l) = extend_by k t u (literal_index l)
+    using leaves_below
+    by (auto simp: extend_by_below)
+  have count_at u t p = count_at (extend_by k t u) t p
+    using agree
+    by (rule count_at_agree)
+  then show ?thesis
+    using Output
+    by simp
+qed
+
+/// [`extend_by_embed`] as an equation of valuations.
+lemma extend_by_compose_embed:
+  assumes leaves_below: ∀l. l ∈ leaves t ⇒ below k (literal_index l) = True
+    shows extend_by k t u ∘ embed k = tally (extend_by k t u) t
+using extend_by_embed[OF leaves_below]
+by auto
+
+/// A variable below $k$ is below $k + 1$.
+lemma below_succ:
+  assumes below k x = True
+    shows below (Suc k) x = True
+using assms
+by (cases x) (auto; omega)
+
+/// The penalties on totaliser outputs.
+section Penalties
+
+/// If `f j` holds exactly for $j\le c$, its penalties of weight $w$ for
+/// $m<j\le n$ total $w\max(0,\min(c,n)-m)$.
+lemma total_thresholds:
+  assumes threshold: ∀j. u (f j) = (j ≤? c)
+    shows total u [(w, Positive (f j)) | j ← [Suc m .. n]] = w ⋅ (if c ≤? n then c - m else n - m)
+proof (induct n)
+  case Zero
+  then show ?case
+    by (cases c) auto
+next
+  case (Suc k)
+  show ?case
+  proof (cases m ≤ k)
+    case True
+    have split: [Suc m .. Suc k] = [Suc m .. k] ++ [Suc k]
+      using True
+      by (simp add: interval_list_suc)
+    have step: w ⋅ (Suc k - m) = w + w ⋅ (k - m)
+      using True mul_suc[of w (k - m)]
+      by (simp add: suc_sub)
+    show ?thesis
+    proof (cases c ≤ k)
+      case True
+      have bounds: ¬Suc k ≤ c ∧ c ≤ Suc k
+        using True
+        by omega
+      then show ?thesis
+        using Suc.IH split threshold True
+        by simp
+    next
+      case False
+      show ?thesis
+      proof (cases c = Suc k)
+        case True
+        then show ?thesis
+          using Suc.IH split threshold step False
+          by (simp; omega)
+      next
+        case False
+        have bounds: Suc k ≤ c ∧ ¬c ≤ Suc k ∧ ¬c ≤ k
+          using False ‹¬c ≤ k›
+          by omega
+        then show ?thesis
+          using Suc.IH split threshold step
+          by (simp; omega)
+      qed
+    qed
+  next
+    case False
+    have Suc (Suc k) ≤ Suc m
+      using False
+      by omega
+    then have empty: [Suc m .. Suc k] = []
+      by (rule interval_list_empty)
+    have Suc k - m = 0 ∧ (c ≤ Suc k ⇒ c - m = 0)
+      using False
+      by omega
+    then show ?thesis
+      using empty
+      by (cases c ≤ Suc k) auto
+  qed
+qed
+
+/// When $c \ge 1$ of $n + 1$ literals hold, the penalties "at least $j$
+/// hold" of weight $w$ for $2 \le j \le n + 1$ total $w (c - 1)$: with $w$
+/// moved into the lower bound, they pay $w c$.
+lemma outputs_total:
+  assumes threshold: ∀j. u (f j) = (j ≤? c)
+      and occupied: 1 ≤ c
+      and at_most: c ≤ Suc n
+    shows w + total u [(w, Positive (f j)) | j ← [2 .. Suc n]] = w ⋅ c
+proof -
+  have total u [(w, Positive (f j)) | j ← [Suc 1 .. Suc n]] =
+      w ⋅ (if c ≤? Suc n then c - 1 else Suc n - 1)
+    using threshold
+    by (rule total_thresholds)
+  then have outputs: total u [(w, Positive (f j)) | j ← [2 .. Suc n]] = w ⋅ (c - 1)
+    using at_most
+    by simp
+  have successor: Suc (c - 1) = c
+    using occupied
+    by omega
+  have w ⋅ Suc (c - 1) = w + w ⋅ (c - 1)
+    by (rule mul_suc)
+  then have w ⋅ c = w + w ⋅ (c - 1)
+    by (simp only: successor)
+  then show ?thesis
+    using outputs
+    by simp
+qed
+
+/// Reformulations and their invariant.
+section Reformulations
+
+/// The state of the search: a normal form, weighted penalty literals, a
+/// lower bound on the optimum, and the number of cores absorbed so far.
+structure reformulation α = Reformulation
+  /// The clauses of the current reformulation.
+  formula : cnf (core_variable α),
+  /// The penalties: a literal costs its weight when it holds.
+  penalties : list (ℕ × literal (core_variable α)),
+  /// The lower bound gathered from the cores so far.
+  lower : ℕ,
+  /// The number of cores absorbed, which numbers the next totaliser.
+  cores : ℕ
+
+/// Every variable of the clauses and penalties is relaxed or belongs to a
+/// core numbered below $k$.
+def fresh : ℕ → cnf (core_variable α) → list (ℕ × literal (core_variable α)) → prop where
+  fresh k C terms =
+    (∀c l. c ∈ C ⇒ l ∈ c ⇒ below k (literal_index l) = True) ∧
+      ∀t. t ∈ terms ⇒ below k (literal_index (snd t)) = True
+
+/// The next totaliser uses fresh variables. For every model of the hard
+/// clauses there exists a model of the current formula whose lower bound
+/// plus penalties does not exceed the original model’s cost.
+def faithful : wcnf α → reformulation α → prop where
+  faithful W S =
+    fresh (cores S) (formula S) (penalties S) ∧
+      ∀v. v ⊨ hard W ⇒ ∃u. u ⊨ formula S ∧ lower S + total u (penalties S) ≤ cost W v
+
+/// The valuation of the reformulation's variables that follows a valuation
+/// of the relaxed variables and makes every totaliser output false.
+fun only_base : (relaxed α → bool) → core_variable α → bool where
+    only_base u (Base x) = u x
+  | only_base u (Reached i p j) = False
+
+/// The starting reformulation: the relaxed clauses, with the blocking terms
+/// as penalties, the trivial lower bound and no cores.
+def initial : wcnf α → reformulation α where
+  initial W = Reformulation (rename Base (relaxed_clauses W)) (rename_terms Base (blocking_terms W)) 0 0
+
+/// The starting reformulation is faithful: a model of the hard clauses
+/// relaxes to a model of the relaxed clauses whose blocking terms total its
+/// cost.
+lemma initial_faithful:
+  fixes W : wcnf α
+  shows faithful W (initial W)
+proof -
+  have formula_below: below 0 (literal_index l) = True if c ∈ rename Base (relaxed_clauses W)
+                                                      and l ∈ c for c l
+  proof -
+    obtain c' l' where c' ∈ relaxed_clauses W
+                   and l' ∈ c'
+                   and literal_index l = Base (literal_index l')
+      using member_rename that
+      by blast
+    then show ?thesis
+      by simp
+  qed
+  have penalties_below: below 0 (literal_index (snd t)) = True if t ∈ rename_terms Base (blocking_terms W) for t
+    using that
+    by (auto simp: rename_terms.def list.member_map)
+  have bounded: ∃u. u ⊨ rename Base (relaxed_clauses W) ∧ 0 + total u (rename_terms Base (blocking_terms W)) ≤ cost W v
+    if model: v ⊨ hard W for v
+  proof -
+    let ?u = only_base (relax v (soft W))
+    have restricted: ?u ∘ Base = relax v (soft W)
+      by auto
+    have relax v (soft W) ⊨ relaxed_clauses W
+      using relax_satisfies[OF model]
+      by (simp add: relaxation_clauses satisfies_of_clauses)
+    then have ?u ⊨ rename Base (relaxed_clauses W)
+      using restricted
+      by (simp add: satisfies_rename)
+    moreover have total ?u (rename_terms Base (blocking_terms W)) = cost W v
+      using restricted
+      by (simp add: total_rename_terms total_blocking)
+    ultimately show ?thesis
+      by auto
+  qed
+  show ?thesis
+    using formula_below penalties_below bounded
+    by (simp add: faithful.def fresh.def initial.def)
+qed
+
+/// Absorbing a core.
+section Absorption
+
+/// Absorb the chosen penalties as a core: with $w$ their least weight,
+/// subtract $w$ from each, add $w$ to the lower bound, and add a totaliser
+/// over their literals with the penalties "at least $j$ hold" of weight $w$
+/// for $2 \le j$. An empty choice changes nothing.
+def absorb : (ℕ × literal (core_variable α) → bool) → reformulation α → reformulation α where
+  absorb chosen S =
+    (case filter chosen (penalties S) of
+       [] ⇒ S
+     | first # rest ⇒
+         let k = cores S in
+         let amount = least_weight (fst first) rest in
+         let tree = spine (snd first) [snd t | t ← rest] in
+         Reformulation (formula S ++ rename (embed k) (totaliser_clauses [] tree))
+           ([reduce_weight amount chosen t | t ← penalties S] ++
+            [(amount, Positive (Reached k [] j)) | j ← [2 .. Suc (length rest)]])
+           (lower S + amount) (Suc k))
+
+/// Extending a model of clauses over earlier cores by the totaliser of the
+/// next core satisfies the clauses and the totaliser.
+lemma extend_by_satisfies:
+    fixes C : cnf (core_variable α)
+  assumes old: ∀c l. c ∈ C ⇒ l ∈ c ⇒ below k (literal_index l) = True
+      and leaves_below: ∀l. l ∈ leaves t ⇒ below k (literal_index l) = True
+      and model: u ⊨ C
+    shows extend_by k t u ⊨ C ++ rename (embed k) (totaliser_clauses [] t)
+proof -
+  have agree: ∀c l. c ∈ C ⇒ l ∈ c ⇒ u (literal_index l) = extend_by k t u (literal_index l)
+    using old
+    by (auto simp: extend_by_below)
+  have kept: extend_by k t u ⊨ C
+    using satisfies_agree[OF agree] model
+    by simp
+  have located: ∀q. count_at (extend_by k t u) t ([] ++ q) = count_at (extend_by k t u) t q
+    by simp
+  have tally (extend_by k t u) t ⊨ totaliser_clauses [] t
+    using located
+    by (rule totaliser_complete)
+  then have extend_by k t u ∘ embed k ⊨ totaliser_clauses [] t
+    using extend_by_compose_embed[OF leaves_below]
+    by simp
+  then show ?thesis
+    using kept
+    by simp
+qed
+
+/// The totaliser of the core numbered $k$ over earlier variables uses only
+/// variables below $k + 1$.
+lemma fresh_totaliser:
+  assumes leaves_below: ∀l. l ∈ leaves t ⇒ below k (literal_index l) = True
+      and c ∈ rename (embed k) (totaliser_clauses [] t)
+      and l ∈ c
+    shows below (Suc k) (literal_index l) = True
+proof -
+  obtain c' l' where clause: c' ∈ totaliser_clauses [] t
+                 and literal: l' ∈ c'
+                 and renamed: literal_index l = embed k (literal_index l')
+    using member_rename assms
+    by blast
+  have (∃m. m ∈ leaves t ∧ literal_index l' = Input (literal_index m)) ∨ (∃q j. literal_index l' = Output q j)
+    using clause literal
+    by (rule totaliser_clauses_variables)
+  then show ?thesis
+  proof
+    assume ∃m. m ∈ leaves t ∧ literal_index l' = Input (literal_index m)
+    then obtain m where m ∈ leaves t
+                    and literal_index l' = Input (literal_index m)
+      by blast
+    then show ?thesis
+      using renamed leaves_below below_succ
+      by auto
+  next
+    assume ∃q j. literal_index l' = Output q j
+    then show ?thesis
+      using renamed
+      by auto
+  qed
+qed
+
+/// Absorbing a nonempty choice, written out.
+lemma absorb_cons:
+  assumes filter chosen (penalties S) = first # rest
+    shows absorb chosen S =
+      Reformulation (formula S ++ rename (embed (cores S)) (totaliser_clauses [] (spine (snd first) [snd t | t ← rest])))
+        ([reduce_weight (least_weight (fst first) rest) chosen t | t ← penalties S] ++
+         [(least_weight (fst first) rest, Positive (Reached (cores S) [] j)) | j ← [2 .. Suc (length rest)]])
+        (lower S + least_weight (fst first) rest) (Suc (cores S))
+using assms
+by (simp add: absorb.def)
+
+/// Every entry of the filtered list belongs to the original list and passes the filter.
+lemma chosen_members:
+    fixes terms : list β
+  assumes filter chosen terms = first # rest
+    shows ∀t. t ∈ first # rest ⇒ t ∈ terms ∧ lift (chosen t)
+proof -
+  have ∀t. t ∈ filter chosen terms ⇒ t ∈ terms ∧ lift (chosen t)
+    by (auto simp: member_filter)
+  then show ?thesis
+    using assms
+    by simp
+qed
+
+/// The spine over chosen penalties has leaves over earlier variables.
+lemma spine_leaves_below:
+    fixes terms : list (ℕ × literal (core_variable α))
+  assumes members: ∀t. t ∈ first # rest ⇒ t ∈ terms ∧ lift (chosen t)
+      and old: ∀t. t ∈ terms ⇒ below k (literal_index (snd t)) = True
+    shows ∀l. l ∈ leaves (spine (snd first) [snd t | t ← rest]) ⇒ below k (literal_index l) = True
+using members old
+by (auto simp: list.member_map)
+
+/// Absorbing a core keeps the variables of the next core fresh.
+lemma absorb_fresh:
+  assumes fresh_before: fresh (cores S) (formula S) (penalties S)
+      and chosen_list: filter chosen (penalties S) = first # rest
+    shows fresh (cores (absorb chosen S)) (formula (absorb chosen S)) (penalties (absorb chosen S))
+proof -
+  have old_formula: ∀c l. c ∈ formula S ⇒ l ∈ c ⇒ below (cores S) (literal_index l) = True
+    and old_penalties: ∀t. t ∈ penalties S ⇒ below (cores S) (literal_index (snd t)) = True
+    using fresh_before
+    by (auto simp: fresh.def)
+  have leaves_below: ∀l. l ∈ leaves (spine (snd first) [snd t | t ← rest]) ⇒ below (cores S) (literal_index l) = True
+    using chosen_members[OF chosen_list] old_penalties
+    by (rule spine_leaves_below)
+  have formula_below: ∀c l. c ∈ formula (absorb chosen S) ⇒ l ∈ c ⇒ below (Suc (cores S)) (literal_index l) = True
+    using old_formula fresh_totaliser[OF leaves_below] below_succ
+    by (auto simp: absorb_cons[OF chosen_list])
+  have penalties_below: ∀t. t ∈ penalties (absorb chosen S) ⇒ below (Suc (cores S)) (literal_index (snd t)) = True
+    using old_penalties below_succ
+    by (auto simp: absorb_cons[OF chosen_list] list.member_map)
+  show ?thesis
+    using formula_below penalties_below
+    by (simp add: fresh.def absorb_cons[OF chosen_list])
+qed
+
+/// The leaves of the spine over the chosen penalties counted as terms of
+/// weight one.
+lemma count_spine:
+  shows count u (spine (snd first) [snd t | t ← rest]) = total u [(1, snd t) | t ← first # rest]
+by (induct rest arbitrary: first) auto
+
+/// Some chosen term whose literal holds makes the number of true chosen
+/// literals positive.
+lemma chosen_count_positive:
+    fixes terms : list (ℕ × literal α)
+  assumes core: ∃t. t ∈ terms ∧ lift (chosen t) ∧ lift (evaluate_literal u (snd t))
+    shows 1 ≤ total u [(1, snd t) | t ← filter chosen terms]
+proof -
+  obtain t where member: t ∈ terms
+             and selected: lift (chosen t)
+             and holds: lift (evaluate_literal u (snd t))
+    using core
+    by blast
+  have ((1 : ℕ), snd t) ∈ [(1, snd t) | t ← filter chosen terms]
+    using member selected
+    by (auto simp: list.member_map member_filter)
+  then have contribution u (1, snd t) ≤ total u [(1, snd t) | t ← filter chosen terms]
+    by (rule contribution_le_total)
+  moreover have contribution u (1, snd t) = 1
+    using holds
+    by auto
+  ultimately show ?thesis
+    by omega
+qed
+
+/// When a model of the normal form makes some chosen penalty true,
+/// extending it by the new totaliser gives a model of the absorbed normal
+/// form with the same lower bound plus penalties: the weight moved into the
+/// lower bound is paid by the first true chosen literal, and each further
+/// one is paid by an output of the totaliser.
+lemma absorb_bound:
+    fixes u : core_variable α → bool
+  assumes fresh_before: fresh (cores S) (formula S) (penalties S)
+      and chosen_list: filter chosen (penalties S) = first # rest
+      and core: ∃t. t ∈ penalties S ∧ lift (chosen t) ∧ lift (evaluate_literal u (snd t))
+      and model: u ⊨ formula S
+    shows ∃w. w ⊨ formula (absorb chosen S) ∧
+      lower (absorb chosen S) + total w (penalties (absorb chosen S)) = lower S + total u (penalties S)
+proof -
+  let ?k = cores S
+  let ?amount = least_weight (fst first) rest
+  let ?tree = spine (snd first) [snd t | t ← rest]
+  let ?w = extend_by ?k ?tree u
+  let ?reduced = [reduce_weight ?amount chosen t | t ← penalties S]
+  have old_formula: ∀c l. c ∈ formula S ⇒ l ∈ c ⇒ below ?k (literal_index l) = True
+    and old_penalties: ∀t. t ∈ penalties S ⇒ below ?k (literal_index (snd t)) = True
+    using fresh_before
+    by (auto simp: fresh.def)
+  have members: ∀t. t ∈ first # rest ⇒ t ∈ penalties S ∧ lift (chosen t)
+    using chosen_list
+    by (rule chosen_members)
+  have leaves_below: ∀l. l ∈ leaves ?tree ⇒ below ?k (literal_index l) = True
+    using members old_penalties
+    by (rule spine_leaves_below)
+  have satisfied: ?w ⊨ formula S ++ rename (embed ?k) (totaliser_clauses [] ?tree)
+    using old_formula leaves_below model
+    by (rule extend_by_satisfies)
+  have counted: count u ?tree = total u [(1, snd t) | t ← filter chosen (penalties S)]
+    using chosen_list
+    by (simp add: count_spine)
+  have some_true: 1 ≤ count u ?tree
+    using chosen_count_positive[OF core] counted
+    by simp
+  have at_most: count u ?tree ≤ Suc (length rest)
+    using count_le_leaf_count[of u ?tree]
+    by simp
+  have heavy: ∀t. t ∈ penalties S ⇒ chosen t = True ⇒ ?amount ≤ fst t
+  proof -
+    have ∀t. t ∈ first # rest ⇒ ?amount ≤ fst t
+      using least_weight_le[of (fst first) rest]
+      by auto
+    then show ?thesis
+      using chosen_list
+      by (auto simp: member_filter flip: chosen_list)
+  qed
+  have split: total u (penalties S) =
+      total u ?reduced + ?amount ⋅ total u [(1, snd t) | t ← filter chosen (penalties S)]
+    using heavy
+    by (rule total_reduce_weight)
+  have reduced_below: ∀t. t ∈ ?reduced ⇒ u (literal_index (snd t)) = ?w (literal_index (snd t))
+    using old_penalties
+    by (auto simp: list.member_map extend_by_below)
+  have same: total u ?reduced = total ?w ?reduced
+    using reduced_below
+    by (rule total_agree)
+  have threshold: ∀j. ?w (Reached ?k [] j) = (j ≤? count u ?tree)
+    by simp
+  have outputs: ?amount + total ?w [(?amount, Positive (Reached ?k [] j)) | j ← [2 .. Suc (length rest)]] =
+      ?amount ⋅ count u ?tree
+    using threshold some_true at_most
+    by (rule outputs_total)
+  have lower S + ?amount + total ?w (?reduced ++
+      [(?amount, Positive (Reached ?k [] j)) | j ← [2 .. Suc (length rest)]]) = lower S + total u (penalties S)
+    using split same outputs counted
+    by (simp; omega)
+  then show ?thesis
+    using satisfied
+    by (auto simp: absorb_cons[OF chosen_list])
+qed
+
+/// Absorbing a choice that every model of the normal form makes partly
+/// true keeps the reformulation faithful.
+lemma absorb_faithful:
+    fixes W : wcnf α
+  assumes faithful: faithful W S
+      and core: ∀u. u ⊨ formula S ⇒ ∃t. t ∈ penalties S ∧ lift (chosen t) ∧ lift (evaluate_literal u (snd t))
+    shows faithful W (absorb chosen S)
+proof (cases filter chosen (penalties S))
+  case Nil
+  then show ?thesis
+    using faithful
+    by (simp add: absorb.def)
+next
+  case (Cons first rest)
+  have fresh_before: fresh (cores S) (formula S) (penalties S)
+    using faithful
+    by (simp add: faithful.def)
+  have bounded: ∃w. w ⊨ formula (absorb chosen S) ∧ lower (absorb chosen S) + total w (penalties (absorb chosen S)) ≤ cost W v
+    if model: v ⊨ hard W for v
+  proof -
+    obtain u where satisfied: u ⊨ formula S
+               and within: lower S + total u (penalties S) ≤ cost W v
+      using faithful model
+      by (auto simp: faithful.def)
+    have witness: ∃t. t ∈ penalties S ∧ lift (chosen t) ∧ lift (evaluate_literal u (snd t))
+      using core satisfied
+      by blast
+    obtain w where extended: w ⊨ formula (absorb chosen S)
+               and kept: lower (absorb chosen S) + total w (penalties (absorb chosen S)) = lower S + total u (penalties S)
+      using absorb_bound[OF fresh_before Cons witness satisfied]
+      by blast
+    show ?thesis
+      using extended kept within
+      by auto
+  qed
+  show ?thesis
+    using absorb_fresh[OF fresh_before Cons] bounded
+    by (simp add: faithful.def)
+qed
+
+/// When the normal form of a faithful reformulation has no model, the hard
+/// clauses have none.
+lemma faithful_infeasible:
+    fixes W : wcnf α
+  assumes faithful: faithful W S
+      and refuted: ∀u. u ⊨ formula S ⇒ ⊥
+    shows infeasible (maxsat W)
+proof -
+  have v ∉ feasible (maxsat W) for v
+  proof
+    assume v ∈ feasible (maxsat W)
+    then have v ⊨ hard W
+      by (simp add: maxsat.def)
+    then obtain u where u ⊨ formula S
+      using faithful
+      by (auto simp: faithful.def)
+    then show ⊥
+      using refuted
+      by blast
+  qed
+  then show ?thesis
+    by (simp add: infeasible.def)
+qed
+
+/// Asking the solver for a core.
+section Cores
+
+/// The clauses whose variables the solver's numbering lists: the normal
+/// form, then a clause of the penalty literals.
+def numbering : reformulation α → cnf (core_variable α) where
+  numbering S = formula S ++ [[snd t | t ← penalties S]]
+
+/// The variables of a round's problem in the order that numbers them: each
+/// variable's number is its position here. The forms below ending in `_in`
+/// take this order as computed once for the round, since computing it
+/// removes duplicates from the whole normal form.
+def round_order : eq α ⇒ reformulation α → list (core_variable α) where
+  round_order S = variables (numbering S)
+
+/// Numbering by position in a round's order is the numbering of its
+/// variables.
+lemma position_round_order:
+  fixes α : {eq}
+    and S : reformulation α
+  shows position (round_order S) = number (numbering S)
+by (ext; simp add: round_order.def number.def)
+
+/// The normal form with its variables numbered by their positions in
+/// `order`, as the solver's problem.
+def posed_in : eq α ⇒ list (core_variable α) → reformulation α → Clausal.problem where
+  posed_in order S = mk_problem (length order) (rename (position order) (formula S))
+
+/// The normal form with its variables numbered, as the solver's problem.
+def posed : eq α ⇒ reformulation α → Clausal.problem where
+  posed S = posed_in (round_order S) S
+
+/// The solver's code of the assumption that a penalty literal is false,
+/// with the variables numbered by their positions in `order`.
+def assumption_in : eq α ⇒ list (core_variable α) → ℕ × literal (core_variable α) → ℕ where
+  assumption_in order t = literal_code (rename_literal (position order) (negate_literal (snd t)))
+
+/// The solver's code of the assumption that a penalty literal is false.
+def assumption : eq α ⇒ reformulation α → ℕ × literal (core_variable α) → ℕ where
+  assumption S t = assumption_in (round_order S) t
+
+/// The assumptions of a round, numbered by `order`: every penalty of
+/// positive weight is false.
+def assumptions_in : eq α ⇒ list (core_variable α) → reformulation α → list ℕ where
+  assumptions_in order S = [assumption_in order t | t ← filter positive (penalties S)]
+
+/// The assumptions of a round: every penalty of positive weight is false.
+def assumptions : eq α ⇒ reformulation α → list ℕ where
+  assumptions S = assumptions_in (round_order S) S
+
+/// Whether a penalty of positive weight is among the assumptions, numbered
+/// by `order`, that a refutation is relative to.
+def selected_in : eq α ⇒ list (core_variable α) → list ℕ → ℕ × literal (core_variable α) → bool where
+  selected_in order relative t = positive t && contains (assumption_in order t) relative
+
+/// Whether a penalty of positive weight is among the assumptions a
+/// refutation is relative to.
+def selected : eq α ⇒ reformulation α → list ℕ → ℕ × literal (core_variable α) → bool where
+  selected S relative t = selected_in (round_order S) relative t
+
+/// Whether every assumption a refutation is relative to is one the round
+/// made, numbered by `order`.
+def covered_in : eq α ⇒ list (core_variable α) → reformulation α → list ℕ → bool where
+  covered_in order S relative = let made = assumptions_in order S in allb (λc. contains c made) relative
+
+/// Whether every assumption a refutation is relative to is one the round
+/// made.
+def covered : eq α ⇒ reformulation α → list ℕ → bool where
+  covered S relative = covered_in (round_order S) S relative
+
+/// The valuation of the solver's variables that a valuation of the
+/// reformulation's variables gives through the numbering; a number the
+/// numbering does not use is false.
+def recover : eq α ⇒ reformulation α → (core_variable α → bool) → ℕ → bool where
+  recover S u n = (case nth (variables (numbering S)) n of Nothing ⇒ False | Just x ⇒ u x)
+
+/// The recovered valuation gives a listed variable's number its value.
+lemma recover_number:
+    fixes α : {eq}
+      and S : reformulation α
+  assumes listed: x ∈ variables (numbering S)
+    shows recover S u (number (numbering S) x) = u x
+using nth_number[OF listed]
+by (simp add: recover.def)
+
+/// A model of the normal form, recovered, is a model of the posed problem.
+lemma recover_formula:
+    fixes α : {eq}
+      and S : reformulation α
+  assumes model: u ⊨ formula S
+    shows recover S u ⊨ rename (number (numbering S)) (formula S)
+proof -
+  have listed: literal_index l ∈ variables (numbering S) if c ∈ formula S
+                                                        and l ∈ c for c l
+    using that
+    by (auto intro: member_variables simp: numbering.def)
+  have agree: ∀c l. c ∈ formula S ⇒ l ∈ c ⇒
+      u (literal_index l) = (recover S u ∘ number (numbering S)) (literal_index l)
+    using listed recover_number
+    by auto
+  show ?thesis
+    using satisfies_agree[OF agree] model
+    by simp
+qed
+
+/// A valuation making a penalty literal false, recovered, satisfies the
+/// assumption that it is false.
+lemma recover_assumption:
+    fixes α : {eq}
+      and S : reformulation α
+  assumes member: t ∈ penalties S
+      and unset: evaluate_literal u (snd t) = False
+    shows recover S u ⊨ Proof.decode [assumption S t]
+proof -
+  have [snd t | t ← penalties S] ∈ numbering S
+    by (simp add: numbering.def)
+  moreover have snd t ∈ [snd t | t ← penalties S]
+    using member
+    by (auto simp: list.member_map)
+  ultimately have literal_index (snd t) ∈ variables (numbering S)
+    by (rule member_variables)
+  then have recover S u (number (numbering S) (literal_index (snd t))) = u (literal_index (snd t))
+    by (rule recover_number)
+  then show ?thesis
+    using unset
+    by (cases snd t; cases u (literal_index (snd t)))
+      (auto simp: assumption.def assumption_in.def position_round_order Proof.decode.def)
+qed
+
+/// A refutation of the posed problem under assumptions the round made is a
+/// core: every model of the normal form makes some selected penalty true.
+/// Otherwise the model, recovered, would satisfy the refuted clauses.
+lemma core_found:
+    fixes α : {eq}
+      and S : reformulation α
+      and u : core_variable α → bool
+  assumes refuted: unsatisfiable (clause_list (assuming (posed S) relative))
+      and covers: covered S relative = True
+      and model: u ⊨ formula S
+    shows ∃t. t ∈ penalties S ∧ lift (selected S relative t) ∧ lift (evaluate_literal u (snd t))
+proof -
+  let ?found = anyb (λt. selected S relative t && evaluate_literal u (snd t)) (penalties S)
+  show ?thesis
+  proof (cases ?found)
+    case True
+    then have lift ?found
+      by simp
+    then show ?thesis
+      by (auto simp: anyb_member)
+  next
+    case False
+    then have ¬lift ?found
+      by simp
+    then have unselected: ¬lift (evaluate_literal u (snd t)) if t ∈ penalties S
+                                                            and lift (selected S relative t) for t
+      using that
+      by (auto simp: anyb_member)
+    have lift (allb (λc. contains c (assumptions S)) relative)
+      using covers
+      by (simp add: covered.def covered_in.def assumptions.def)
+    then have made: ∀c. c ∈ relative ⇒ lift (contains c (assumptions S))
+      by (simp only: allb_member)
+    have unit: recover S u ⊨ Proof.decode [c] if relative_member: c ∈ relative for c
+    proof -
+      have c ∈ assumptions S
+        using made relative_member
+        by simp
+      then obtain t where member: t ∈ penalties S
+                      and weighted: lift (positive t)
+                      and code: c = assumption S t
+        by (auto simp: assumptions.def assumptions_in.def assumption.def list.member_map member_filter)
+      have lift (selected S relative t)
+        using weighted code relative_member
+        by (simp add: selected.def selected_in.def assumption.def)
+      then have evaluate_literal u (snd t) = False
+        using unselected[OF member]
+        by (cases evaluate_literal u (snd t)) auto
+      then show ?thesis
+        using code recover_assumption[OF member]
+        by simp
+    qed
+    have recover S u ⊨ clause_list (assuming (posed S) relative)
+      using recover_formula[OF model] unit
+      by (auto simp: assuming.def posed.def posed_in.def position_round_order satisfies_comprehension)
+    then show ?thesis
+      using refuted
+      by (auto simp: unsatisfiable.def)
+  qed
+qed
+
+/// A covered refutation that selects no penalty shows the problem
+/// infeasible: by [`core_found`] the normal form has no model.
+lemma empty_core_infeasible:
+    fixes α : {eq}
+      and W : wcnf α
+  assumes faithful: faithful W S
+      and refuted: unsatisfiable (clause_list (assuming (posed S) relative))
+      and covers: covered S relative = True
+      and empty: filter (selected S relative) (penalties S) = []
+    shows infeasible (maxsat W)
+proof -
+  have contradiction: ⊥ if satisfied: u ⊨ formula S for u
+  proof -
+    obtain t where t ∈ penalties S
+               and lift (selected S relative t)
+      using core_found[OF refuted covers satisfied]
+      by blast
+    then have t ∈ filter (selected S relative) (penalties S)
+      by (simp add: member_filter)
+    then show ⊥
+      using empty
+      by simp
+  qed
+  have unsatisfied: ∀u. u ⊨ formula S ⇒ ⊥
+    using contradiction
+    by blast
+  show ?thesis
+    using faithful unsatisfied
+    by (rule faithful_infeasible)
+qed
+
+/// Absorbing the penalties a covered refutation selects keeps the
+/// reformulation faithful.
+lemma refuted_absorb_faithful:
+    fixes α : {eq}
+      and W : wcnf α
+  assumes faithful: faithful W S
+      and refuted: unsatisfiable (clause_list (assuming (posed S) relative))
+      and covers: covered S relative = True
+    shows faithful W (absorb (selected S relative) S)
+proof -
+  have core: ∀u. u ⊨ formula S ⇒
+      ∃t. t ∈ penalties S ∧ lift (selected S relative t) ∧ lift (evaluate_literal u (snd t))
+    using core_found[OF refuted covers]
+    by blast
+  show ?thesis
+    using faithful core
+    by (rule absorb_faithful)
+qed
+
+/// One round's call of a fresh solver, giving `fuel` steps, with the
+/// variables numbered by `order`: the certified answer, and the assumptions
+/// it is relative to.
+def ask_in : eq α ⇒ ℕ → list (core_variable α) → reformulation α → Certify.answer (list bool) unit × list ℕ where
+  ask_in fuel order S =
+    let p = posed_in order S in
+    let (s, found, relative, ended) =
+      solve_assuming fuel (λt v. t) p (CDCL.load State.defaults () p [] : State.solver unit unit)
+        (assumptions_in order S) in
+    (found, relative)
+
+/// One round's call of a fresh solver, giving `fuel` steps: the certified
+/// answer, and the assumptions it is relative to.
+def ask : eq α ⇒ ℕ → reformulation α → Certify.answer (list bool) unit × list ℕ where
+  ask fuel S = ask_in fuel (round_order S) S
+
+/// A refutation the call returns refutes the posed problem with its
+/// relative assumptions.
+lemma ask_unsat:
+    fixes α : {eq}
+      and S : reformulation α
+  assumes ask fuel S = (Certify.Unsat steps, relative)
+    shows unsatisfiable (clause_list (assuming (posed S) relative))
+using assms
+by (cases (solve_assuming fuel (λt v. t) (posed S) (CDCL.load State.defaults () (posed S) [] : State.solver unit unit)
+    (assumptions S)))
+  (auto simp: ask.def ask_in.def posed.def assumptions.def intro: solve_assuming_unsat)
+
+/// The search.
+section Search
+
+/// The lower bound of a faithful reformulation bounds the optimum.
+lemma faithful_bound:
+    fixes W : wcnf α
+  assumes faithful: faithful W S
+    shows bound (maxsat W) (lower S)
+proof -
+  have lower S ≤ cost W v if model: v ⊨ hard W for v
+  proof -
+    obtain u where lower S + total u (penalties S) ≤ cost W v
+      using faithful model
+      by (auto simp: faithful.def)
+    then show ?thesis
+      by omega
+  qed
+  then show ?thesis
+    by (simp add: bound.def maxsat.def)
+qed
+
+/// Read a model of the problem posed with the variables numbered by `order`
+/// back as a valuation of the original variables.
+def read_back_in : eq α ⇒ list (core_variable α) → list bool → α → bool where
+  read_back_in order assignment x = Verification.valuation assignment (position order (Base (Variable x)))
+
+/// Read a model of the posed problem back as a valuation of the original
+/// variables.
+def read_back : eq α ⇒ reformulation α → list bool → α → bool where
+  read_back S assignment x = read_back_in (round_order S) assignment x
+
+/// Check a proposed solution against the lower bound: optimal when it
+/// satisfies the hard clauses and costs at most the bound, feasible with the
+/// bound when it costs more, and unknown when it is not a solution.
+def settle : wcnf α → reformulation α → (α → bool) → status (α → bool) ℕ where
+  settle W S v =
+    if evaluate v (hard W) then (if cost W v ≤? lower S then Optimal v else Feasible v (lower S))
+    else Unknown
+
+/// Every status the check reports holds, given a faithful reformulation.
+lemma settle_reports:
+    fixes W : wcnf α
+  assumes faithful: faithful W S
+    shows reports (maxsat W) (settle W S v)
+proof (cases evaluate v (hard W))
+  case False
+  then show ?thesis
+    by (simp add: settle.def)
+next
+  case True
+  have evaluated: evaluate v (hard W) = True
+    using True
+    by simp
+  have feasible: v ∈ feasible (maxsat W)
+    using evaluated
+    by (simp add: maxsat.def satisfies_evaluate)
+  have lower: bound (maxsat W) (lower S)
+    using faithful
+    by (rule faithful_bound)
+  show ?thesis
+  proof (cases cost W v ≤ lower S)
+    case True
+    have bound (maxsat W) (cost W v)
+      using lower True
+      by (auto simp: bound.def maxsat.def intro: le_trans)
+    then have optimal (maxsat W) v
+      using feasible
+      by (simp add: optimal_bound maxsat.def)
+    then show ?thesis
+      using evaluated True
+      by (simp add: settle.def)
+  next
+    case False
+    then show ?thesis
+      using evaluated feasible lower
+      by (simp add: settle.def)
+  qed
+qed
+
+/// Core-guided search for at most the given number of rounds, giving the
+/// solver `fuel` steps per call: settle a model the solver finds, report
+/// infeasibility for an empty core, absorb a nonempty core and continue, and
+/// otherwise report nothing.
+fun search : eq α ⇒ ℕ → ℕ → wcnf α → reformulation α → status (α → bool) ℕ where
+    search fuel Zero W S = Unknown
+  | search fuel (Suc rounds) W S =
+      (let (found, relative) = ask fuel S in
+       case found of
+         Certify.Sat assignment ⇒ settle W S (read_back S assignment)
+       | Certify.Unsat steps ⇒
+           (if covered S relative then
+              case filter (selected S relative) (penalties S) of
+                [] ⇒ Infeasible
+              | first # rest ⇒ search fuel rounds W (absorb (selected S relative) S)
+            else Unknown)
+       | Certify.Unknown ⇒ Unknown)
+
+/// Core-guided search from the starting reformulation.
+def core_guided : eq α ⇒ ℕ → ℕ → wcnf α → status (α → bool) ℕ where
+  core_guided fuel rounds W = search fuel rounds W (initial W)
+
+/// Every status the search reports holds, from a faithful reformulation.
+lemma search_reports:
+    fixes α : {eq}
+      and W : wcnf α
+  assumes faithful W S
+    shows reports (maxsat W) (search fuel rounds W S)
+using assms
+proof (induct rounds arbitrary: S)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc remaining current)
+  obtain found relative where asked: ask fuel current = (found, relative)
+    by (cases ask fuel current) auto
+  show ?case
+  proof (cases found)
+    case (Sat assignment)
+    have reports (maxsat W) (settle W current (read_back current assignment))
+      using Suc.prems
+      by (rule settle_reports)
+    then show ?thesis
+      using asked Sat
+      by simp
+  next
+    case (Unsat steps)
+    have refuted: unsatisfiable (clause_list (assuming (posed current) relative))
+      using asked Unsat ask_unsat
+      by blast
+    show ?thesis
+    proof (cases covered current relative)
+      case False
+      then show ?thesis
+        using asked Unsat
+        by simp
+    next
+      case True
+      have covers: covered current relative = True
+        using True
+        by simp
+      show ?thesis
+      proof (cases filter (selected current relative) (penalties current))
+        case Nil
+        have infeasible (maxsat W)
+          using Suc.prems refuted covers Nil
+          by (rule empty_core_infeasible)
+        then show ?thesis
+          using asked Unsat covers Nil
+          by simp
+      next
+        case (Cons first rest)
+        have faithful W (absorb (selected current relative) current)
+          using Suc.prems refuted covers
+          by (rule refuted_absorb_faithful)
+        then have reports (maxsat W) (search fuel remaining W (absorb (selected current relative) current))
+          by (rule Suc.IH)
+        then show ?thesis
+          using asked Unsat covers Cons
+          by simp
+      qed
+    qed
+  next
+    case Unknown
+    then show ?thesis
+      using asked
+      by simp
+  qed
+qed
+
+/// Every status core-guided search reports holds of the problem.
+theorem core_guided_reports:
+  fixes α : {eq}
+    and W : wcnf α
+  shows reports (maxsat W) (core_guided fuel rounds W)
+proof -
+  have faithful W (initial W)
+    by (rule initial_faithful)
+  then show ?thesis
+    by (simp add: core_guided.def search_reports)
+qed
+
+/// Proof logs of the lower bound.
+section Proof logs
+
+/// A node of a core's totaliser in a proof log, whose outputs are defined
+/// by counting its leaves.
+structure log_node = LogNode
+  /// The first output means that at least one leaf holds. Subsequent outputs
+  /// represent successively higher thresholds.
+  first_output : ℕ,
+  /// The identifier of the node's cover constraint; its within constraint
+  /// and its ordering clauses follow it.
+  first_constraint : ℕ,
+  /// The number of leaves.
+  node_size : ℕ
+
+/// The identifier of the within constraint of a node.
+def within_of : log_node → ℕ where
+  within_of node = Suc (first_constraint node)
+
+/// The identifier of the ordering clause $\bar o_{t+1} \lor o_t$ of a node.
+def ordering_of : log_node → ℕ → ℕ where
+  ordering_of node t = first_constraint node + 2 + t
+
+/// A proof log under construction beside the search.
+structure log_state = LogState
+  /// The steps so far, the latest first.
+  written : list Log.step,
+  /// The identifier the next stored constraint receives.
+  next_identifier : ℕ,
+  /// The first variable not yet used.
+  next_variable : ℕ,
+  /// The identifiers of the reformulation's clauses, in order.
+  clause_identifiers : Array.array ℕ,
+  /// The totalisers of the absorbed cores, in order: the nodes of their
+  /// left leaves and of their spines, from the root.
+  totalisers : list (list log_node × list log_node),
+  /// The absorbed cores: their weight, and the identifiers of their root's
+  /// within constraint and of the unit clause of its first output.
+  absorbed : list (ℕ × ℕ × ℕ)
+
+/// Store one more constraint by a step.
+def write_step : Log.step → log_state → log_state where
+  write_step step L =
+    with_next_identifier (Suc (next_identifier L)) (with_written (step # written L) L)
+
+/// Define outputs counting the literals, storing their counting
+/// constraints: a cover and a within constraint, and an ordering clause
+/// for each output after the first.
+def define_counts : list (literal ℕ) → log_state → log_state where
+  define_counts literals L =
+    with_next_variable (next_variable L + length literals)
+      (with_next_identifier (next_identifier L + Suc (length literals))
+         (with_written (Log.Define literals # written L) L))
+
+/// The node of a spine totaliser at a path: the spine node after as many
+/// right branches, or the left leaf below it.
+fun node_at : list log_node → list log_node → list bool → maybe log_node where
+    node_at lefts (node # spine) [] = Just node
+  | node_at (leaf # lefts) spine [False] = Just leaf
+  | node_at (leaf # lefts) (node # spine) (True # path) = node_at lefts spine path
+  | node_at lefts spine path = Nothing
+
+/// The proof log's variable for a variable of the reformulation: an
+/// original variable keeps its number, the blocking variable at position
+/// $i$ follows the $n$ original ones, and the output "at least $j$ leaves
+/// hold" of a totaliser node is the node's output $j - 1$.
+fun log_variable : ℕ → list (list log_node × list log_node) → core_variable ℕ → ℕ where
+    log_variable n trees (Base (Variable x)) = x
+  | log_variable n trees (Base (Blocking i)) = n + i
+  | log_variable n trees (Reached k path j) =
+      (case nth trees k of
+         Nothing ⇒ 0
+       | Just (lefts, spine) ⇒
+           (case node_at lefts spine path of
+              Nothing ⇒ 0
+            | Just node ⇒ first_output node + j - 1))
+
+/// The proof log's identifiers for an LRAT hint of a round refuted under
+/// assumptions: a clause of the reformulation has its identifier, the unit
+/// clause of an assumption needs none, since the negated claim assigns it,
+/// and a learnt clause has the identifier recorded for it.
+def hint_identifiers : Array.array ℕ → ℕ → Array.array ℕ → ℕ → list ℕ where
+  hint_identifiers formula units learnt h =
+    (let given = Array.length formula in
+     let found =
+       (if h <? given then Array.get formula h
+        else if h <? given + units then Nothing
+        else Array.get learnt (h - given - units)) in
+     case found of
+       Nothing ⇒ []
+     | Just i ⇒ [i])
+
+/// Translate a round's LRAT refutation under assumptions into the proof
+/// log. Each learnt clause, widened by the penalties of the core, is a
+/// propagation step whose hints start with its negation, which assigns the
+/// assumptions; the empty clause becomes the core, "some penalty holds".
+/// The result is the log and the identifier of the core, or nothing for a
+/// step without a translation.
+fun translate_refutation : Array.array ℕ → Array.array ℕ → ℕ → list (literal ℕ) → Array.array ℕ →
+      log_state → list (LRAT.step unit) → maybe (log_state × ℕ) where
+    translate_refutation table formula units core learnt L [] = Nothing
+  | translate_refutation table formula units core learnt L (LRAT.Add i c hints # steps) =
+      (let named = [rename_literal (λx. default 0 (Array.get table x)) l | l ← c] in
+       let claim = of_clause (named ++ core) in
+       let hinted = next_identifier L # List.bind hints (hint_identifiers formula units learnt) in
+       let added = write_step (Log.Rup claim hinted) L in
+       case c of
+         [] ⇒ Just (added, next_identifier L)
+       | l # rest ⇒
+           let recorded = Array.push learnt (next_identifier L) in
+           translate_refutation table formula units core recorded added steps)
+  | translate_refutation table formula units core learnt L (LRAT.Lemma i c certificate # steps) =
+      Nothing
+  | translate_refutation table formula units core learnt L (LRAT.Delete identifiers # steps) =
+      translate_refutation table formula units core learnt L steps
+
+/// Define the nodes of the spine totaliser over the literals: the left
+/// leaf and the node of every depth but the last, which has only a node.
+/// The result is the left leaves and the spine nodes, from the root.
+fun define_spine : list (literal ℕ) → log_state →
+      list log_node × list log_node × log_state where
+    define_spine [] L = ([], [], L)
+  | define_spine [l] L = ([], [LogNode (next_variable L) (next_identifier L) 1], define_counts [l] L)
+  | define_spine (l # rest) L =
+      let leaf = LogNode (next_variable L) (next_identifier L) 1 in
+      let defined = define_counts [l] L in
+      let node = LogNode (next_variable defined) (next_identifier defined) (Suc (length rest)) in
+      let (lefts, spine, later) = define_spine rest (define_counts (l # rest) defined) in
+      (leaf # lefts, node # spine, later)
+
+/// For each fork of the spine, add the within constraints of its two
+/// children to its own cover constraint: the fork has at least as many
+/// true outputs as its children together. The result is the identifiers
+/// of the sums, from the root.
+fun sum_forks : list log_node → list log_node → log_state → list ℕ × log_state where
+    sum_forks [] spine L = ([], L)
+  | sum_forks (leaf # lefts) [] L = ([], L)
+  | sum_forks (leaf # lefts) (node # rest) L =
+      (case rest of
+         [] ⇒ ([], L)
+       | child # more ⇒
+           let added = [(1, within_of leaf); (1, within_of child); (1, first_constraint node)] in
+           let summed = Log.Combine added 1 False in
+           let (sums, later) = sum_forks lefts rest (write_step summed L) in
+           (next_identifier L # sums, later))
+
+/// The clause of a leaf node, its literal implying its output, with the
+/// hint deriving it from the node's cover constraint.
+def leaf_clause : literal ℕ → log_node → maybe (constraint ℕ × list ℕ) where
+  leaf_clause l node =
+    Just (of_clause [negate_literal l; Positive (first_output node)], [first_constraint node])
+
+/// The clause of a fork reached by $i$ leaves of its left child and $j$ of
+/// its right child, with the hints deriving it after its negation: the
+/// ordering clauses that extend the reached outputs of the right child
+/// downwards and the unreached outputs of the fork upwards, then the sum
+/// of the fork. Nothing for $i = j = 0$, whose clause names no output.
+def fork_clause : log_node → log_node → log_node → ℕ → ℕ → ℕ →
+    maybe (constraint ℕ × list ℕ) where
+  fork_clause leaf child node sum i j =
+    if i == 0 && j == 0 then Nothing
+    else
+      Just (of_clause ((if i == 0 then [] else [Negative (first_output leaf)]) ++
+                       (if j == 0 then [] else [Negative (first_output child + j - 1)]) ++
+                       [Positive (first_output node + i + j - 1)]),
+            [ordering_of child t | t ← reverse [0 ..< j - 1]] ++
+              [ordering_of node t | t ← [i + j - 1 ..< node_size node - 1]] ++ [sum])
+
+/// The clauses of the spine totaliser over the literals, in the order of
+/// [`totaliser_clauses`]: the clause of the left leaf, the clauses below
+/// the right child, and the clauses of the fork.
+fun spine_clauses : list (literal ℕ) → list log_node → list log_node → list ℕ →
+      list (maybe (constraint ℕ × list ℕ)) where
+    spine_clauses [l] lefts (node # spine) sums = [leaf_clause l node]
+  | spine_clauses (l # literals) (leaf # lefts) (node # child # spine) (sum # sums) =
+      (leaf_clause l leaf # spine_clauses literals lefts (child # spine) sums) ++
+        concat [[fork_clause leaf child node sum i j | j ← [0 .. node_size child]]
+                | i ← [0 ..< 2]]
+  | spine_clauses literals lefts spine sums = []
+
+/// Write the clauses as propagation steps whose hints start with their
+/// negation, giving the identifier of each, or $0$ for a missing clause.
+fun write_clauses : list (maybe (constraint ℕ × list ℕ)) → log_state →
+      list ℕ × log_state where
+    write_clauses [] L = ([], L)
+  | write_clauses (Nothing # clauses) L =
+      let (found, later) = write_clauses clauses L in
+      (0 # found, later)
+  | write_clauses (Just (C, hints) # clauses) L =
+      let derived = write_step (Log.Rup C (next_identifier L # hints)) L in
+      let (found, later) = write_clauses clauses derived in
+      (next_identifier L # found, later)
+
+/// Absorb a core with the given weight into the proof log, given the
+/// identifier of the core: define the nodes of its totaliser, derive the
+/// totaliser's clauses, and derive that the root's first output holds,
+/// since some literal of the core does.
+def absorb_log : list (literal ℕ) → ℕ → ℕ → log_state → log_state where
+  absorb_log core amount found L =
+    (let (lefts, spine, defined) = define_spine core L in
+     let (sums, summed) = sum_forks lefts spine defined in
+     let (clauses, derived) = write_clauses (spine_clauses core lefts spine sums) summed in
+     case spine of
+       [] ⇒ derived
+     | root # nodes ⇒
+         let unit = next_identifier derived in
+         let ordered = [ordering_of root t | t ← [0 ..< node_size root - 1]] in
+         let hints = (unit # ordered) ++ [first_constraint root; found] in
+         let reached = Log.Rup (of_clause [Positive (first_output root)]) hints in
+         with_absorbed (absorbed derived ++ [(amount, within_of root, unit)])
+           (with_totalisers (totalisers derived ++ [(lefts, spine)])
+              (with_clause_identifiers
+                 (Array.Array (Array.to_list (clause_identifiers derived) ++ clauses))
+                 (write_step reached derived))))
+
+/// The closing step, given the identifier of the objective bound: the
+/// bound plus, for each core times its weight, its root's within
+/// constraint and the unit clause of its root's first output. The sum
+/// leaves the reformulated penalties against the bound less the lower
+/// bound, contradictory when the lower bound exceeds the bounded cost.
+def bound_step : ℕ → list (ℕ × ℕ × ℕ) → Log.step where
+  bound_step objective cores =
+    Log.Combine ((1, objective) # List.bind cores (λ(w, within, unit). [(w, within); (w, unit)]))
+      1 False
+
+/// The proof log starting a search over $n$ original variables: the
+/// relaxed clauses are the first hypotheses, the objective bound follows
+/// them, and the blocking variables follow the original ones, as in
+/// [`numbered_within`].
+def start_log : ℕ → wcnf ℕ → log_state where
+  start_log n W =
+    let given = length (hard W) + length (soft W) in
+    LogState [] (Suc given) (n + length (soft W)) (Array.Array [0 ..< given]) [] []
+
+/// One more than the largest variable index, or zero if the clauses contain
+/// no variables.
+def variable_span : wcnf ℕ → ℕ where
+  variable_span W =
+    foldl (λspan l. if literal_index l <? span then span else Suc (literal_index l)) 0
+      (concat (hard W ++ List.map snd (soft W)))
+
+/// Core-guided search over $n$ original variables for at most the given
+/// number of rounds, writing a proof log of its lower bound. A model the
+/// solver finds is returned, read on the original variables, with the log
+/// closed by [`bound_step`]; an empty core gives no valuation and a log
+/// ending in the empty clause; a nonempty core is translated, absorbed
+/// into the log as into the reformulation, and the search continues.
+/// Nothing otherwise.
+fun logged : ℕ → ℕ → ℕ → wcnf ℕ → reformulation ℕ → log_state →
+      maybe (maybe (list bool) × list Log.step) where
+    logged fuel n Zero W S L = Nothing
+  | logged fuel n (Suc rounds) W S L =
+      (let order = round_order S in
+       let (answer, relative) = ask_in fuel order S in
+       case answer of
+         Certify.Sat assignment ⇒
+           (let closed = bound_step (length (hard W) + length (soft W)) (absorbed L) # written L in
+            let value = read_back_in order assignment in
+            Just (Just [value x | x ← [0 ..< n]], reverse closed))
+       | Certify.Unsat steps ⇒
+           (if covered_in order S relative then
+              (let chosen = filter (selected_in order relative) (penalties S) in
+               let rename_core = log_variable n (totalisers L) in
+               let table = Array.Array [rename_core x | x ← order] in
+               let core = [rename_literal rename_core (snd t) | t ← chosen] in
+               let formula = clause_identifiers L in
+               let translation =
+                 translate_refutation table formula (length relative) core Array.empty L steps in
+               case translation of
+                 Nothing ⇒ Nothing
+               | Just (translated, found) ⇒
+                   (case chosen of
+                      [] ⇒ Just (Nothing, reverse (written translated))
+                    | t # rest ⇒
+                        logged fuel n rounds W (absorb (selected_in order relative) S)
+                          (absorb_log core (least_weight (fst t) rest) found translated)))
+            else Nothing)
+       | Certify.Unknown ⇒ Nothing)
+
+/// Start a core-guided search with the original variables below [`variable_span`].
+/// The proof log also uses blocking variables and fresh totaliser outputs.
+def logged_core_guided : ℕ → ℕ → wcnf ℕ →
+    maybe (maybe (list bool) × list Log.step) where
+  logged_core_guided fuel rounds W =
+    logged fuel (variable_span W) rounds W (initial W) (start_log (variable_span W) W)
+
+/// Examples.
+section Examples
+
+/// The hard clause $x_0 \lor x_1$ with the soft clauses $\lnot x_0$ of
+/// weight two and $\lnot x_1$ of weight three. The first core holds both
+/// blocking variables; absorbing it raises the lower bound by two and
+/// leaves weight one on the second.
+def staggered : wcnf ℕ where
+  staggered = WCNF [[Positive 0; Positive 1]] [(2, [Negative 0]); (3, [Negative 1])]
+
+/// The hard clauses $x_0$ and $\lnot x_0$, with no solution.
+def contradictory : wcnf ℕ where
+  contradictory = WCNF [[Positive 0]; [Negative 0]] [(1, [Positive 1])]
+
+/// Core-guided search finds a solution of [`either`] costing one, the
+/// optimum.
+example either_core_guided:
+  shows (case core_guided 1000 4 either of Optimal v ⇒ cost either v == 1 | _ ⇒ False) = True
+by compute
+
+/// After absorbing one core, the solver finds a solution of [`staggered`]
+/// costing two, which meets the lower bound.
+example staggered_core_guided:
+  shows (case core_guided 1000 4 staggered of Optimal v ⇒ cost staggered v == 2 | _ ⇒ False) = True
+by compute
+
+/// The solver refutes the hard clauses of [`contradictory`] under no
+/// assumptions, an empty core.
+example contradictory_core_guided:
+  shows core_guided 1000 2 contradictory = Infeasible
+by compute
+
+/// With a single round the search absorbs the first core of [`staggered`]
+/// and stops without a solution.
+example staggered_stopped:
+  shows core_guided 1000 1 staggered = Unknown
+by compute
+
+/// Making every variable true costs five, more than the starting lower
+/// bound, so the check reports it only feasible.
+example staggered_costlier_refused:
+  shows settle staggered (initial staggered) (λx. True) = Feasible (λx. True) 0
+by compute
+
+/// The proof log of the search on [`staggered`] refutes every solution
+/// costing at most one, so the solution it finds, costing two, is optimal;
+/// it does not refute a cost of two.
+example staggered_logged:
+  shows (case logged_core_guided 1000 4 staggered of
+           Just (Just values, steps) ⇒
+             refutes_within staggered (variable_span staggered) 1 steps &&
+               notb (refutes_within staggered (variable_span staggered) 2 steps)
+         | _ ⇒ False) = True
+by compute

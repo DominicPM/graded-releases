@@ -1,0 +1,155 @@
+/// Reconstruction: a candidate model of a problem from a model of its
+/// reduction by unconstrained-term elimination
+/// ([`theory@Logic.SMT.Preprocess.Unconstrained.Elimination`]).
+///
+/// The variables are the uninterpreted constants of the extended table,
+/// original or fresh. Each starts from its value in the model of the reduced
+/// problem, or the default of its sort where that model gives none
+/// ([`sort_default`]). The eliminations are then taken from the last back,
+/// and each gives its unconstrained arguments the values chosen to make the
+/// application take the current value $v$ of its constant ([`inverse`]):
+///
+/// - a read of an array gets the constant array of $v$;
+/// - a write gets $v$ for its array, and for its element the entry of $v$
+///   at the value of its index;
+/// - a conditional gets $v$ for both branches;
+/// - an equation $u = s$ gets the value of $s$ for $u$ when $v$ is true,
+///   and when $v$ is false a value other than that of $s$
+///   ([`other_value`]).
+///
+/// The values of the other arguments, the index of a write and the side
+/// $s$ of an equation, are read from the nodes of the extended table
+/// evaluated once from the starting values
+/// (`Logic.SMT.Core.Evaluation.evaluate`). Every node is then evaluated from
+/// the final values of the variables, giving the candidate model of
+/// [`reconstruct`]. An elimination whose values cannot be formed, such as
+/// one whose constant has no value, gives its arguments nothing.
+///
+/// Nothing here proves that the candidate satisfies the original problem.
+/// It is used only once every original assertion evaluates to true in it
+/// (`Logic.SMT.Core.Evaluation.satisfies`). The order is chosen because an
+/// argument given a value occurs once in the original problem, in its
+/// eliminated application alone, so that no node read for another
+/// elimination contains it; that is not proved here either, and the check
+/// of the candidate covers it.
+theory Logic.SMT.Preprocess.Unconstrained.Reconstruction where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Rational.Basic
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+open import Data.Maybe.Combination
+open import Function.Basic
+import Logic.SMT.Certificate.Check as Check
+import Logic.SMT.Core.Evaluation as Evaluation
+import Logic.SMT.Core.Model as Model
+open import Logic.SMT.Preprocess.Unconstrained.Elimination
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+open import Order.Linear
+
+/// Values of sorts.
+section Sorts
+
+/// The default value of the sort `s`, where the core can build one: false,
+/// zero, the element numbered zero, the word zero, the empty string, or
+/// the constant array of the default of its elements
+/// (`Logic.SMT.Core.Model.fresh_value` before any value is given out).
+def sort_default : sort → maybe value where
+  sort_default s = Model.fresh_value Model.empty_stock s
+
+/// A value of the sort `s` other than the value `v` of that sort, where
+/// one can be built: the other truth value, the next number or element, the
+/// next word of a positive width, wrapping to zero, or for an array the
+/// array `v` written with another element at the default index.
+fun other_value : sort → value → maybe value where
+  other_value _ (Logical b) = Just (Logical (notb b)) |
+  other_value _ (Number q) = Just (Number (q + 1)) |
+  other_value _ (Element k) = Just (Element (Suc k)) |
+  other_value _ (Word w x) when Zero <? w = Just (Word w (if Suc x <? 2 ^ w then Suc x else Zero)) |
+  other_value (ArraySort index element) v =
+    (case sort_default index of
+       Nothing ⇒ Nothing
+     | Just i ⇒
+         (case read_by same_value v i of
+            Nothing ⇒ Nothing
+          | Just e ⇒
+              (case other_value element e of
+                 Nothing ⇒ Nothing
+               | Just e' ⇒ Just (Update v i e')))) |
+  other_value _ _ = Nothing
+
+/// Inversion.
+section Inversion
+
+/// The values that an eliminated application with the inversion `c` and
+/// the arguments `xs` gives its unconstrained arguments so that it takes
+/// the value `v`, reading its other arguments in the model `values` of the
+/// extended table `t`; none where they cannot be formed.
+def inverse_arguments : table → Model.model → value → inversion → list ℕ → list (ℕ × value) where
+  inverse_arguments t values v c xs =
+    (case (c, xs) of
+       (Read, [a; _]) ⇒ [(a, Uniform v)]
+     | (Write, [a; i; e]) ⇒
+         (case Model.value_at values i of
+            Nothing ⇒ []
+          | Just j ⇒ (case read_by same_value v j of Nothing ⇒ [] | Just x ⇒ [(a, v); (e, x)]))
+     | (Choice, [_; x; z]) ⇒ [(x, v); (z, v)]
+     | (Comparison first, [l; r]) ⇒
+         (let (u, s) = (if first then (l, r) else (r, l)) in
+          case (v, Model.value_at values s) of
+            (Logical True, Just w) ⇒ [(u, w)]
+          | (Logical False, Just w) ⇒
+              (case other_value (sort_of t u) w of Nothing ⇒ [] | Just w' ⇒ [(u, w')])
+          | _ ⇒ [])
+     | _ ⇒ [])
+
+/// The values that the elimination `d` gives its unconstrained arguments
+/// so that its application takes the value `v` ([`inverse_arguments`]).
+def inverse : table → Model.model → value → elimination → list (ℕ × value) where
+  inverse t values v d = (case d of Elimination _ c xs ⇒ inverse_arguments t values v c xs)
+
+/// The value of the variable `x`: the value given to it, or its starting
+/// value `start`.
+def current : (ℕ → maybe value) → Array.array (maybe value) → ℕ → maybe value where
+  current start given x = (case Array.get given x of Just (Just v) ⇒ Just v | _ ⇒ start x)
+
+/// The values `given` with each variable of `xs` given its value.
+fun give_all : Array.array (maybe value) → list (ℕ × value) → Array.array (maybe value) where
+  give_all given [] = given |
+  give_all given ((x, v) # xs) = give_all (Array.set given x (Just v)) xs
+
+/// The values `given` once the eliminations `ds`, the latest first, have
+/// given their unconstrained arguments values ([`inverse`]).
+fun invert_all :
+    table → (ℕ → maybe value) → Model.model → Array.array (maybe value) → list elimination →
+    Array.array (maybe value) where
+  invert_all _ _ _ given [] = given |
+  invert_all t start values given (d # ds) =
+    invert_all t start values
+      (case current start given (fresh d) of
+         Nothing ⇒ given
+       | Just v ⇒ give_all given (inverse t values v d))
+      ds
+
+/// Reconstruction.
+section Reconstruction
+
+/// The candidate model of the original problem from the model `m` of the
+/// reduced problem of the reduction `r`, over its extended table, whose
+/// first nodes are the original ones: the variables start from their values
+/// in `m`, or their sorts' defaults, the eliminations give their
+/// unconstrained arguments values from the last back ([`invert_all`]), and
+/// every node is evaluated from the final values.
+def reconstruct : reduction → Model.model → Model.model where
+  reconstruct r m =
+    (let t = Check.terms (reduced r) in
+     let start =
+       (λx. or_else (Model.value_at m x) (sort_default (sort_of t x))) in
+     let values = Evaluation.evaluate t start in
+     let given = invert_all t start values (Array.make (size t) Nothing) (eliminations r) in
+     Evaluation.evaluate t (current start given))

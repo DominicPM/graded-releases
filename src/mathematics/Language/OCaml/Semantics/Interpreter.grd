@@ -1,0 +1,1984 @@
+/// An executable interpreter for the head steps of the OCaml machine.
+///
+/// The step relations of [`theory@Language.OCaml.Semantics.Step.Core`] say
+/// which configurations a configuration may step to; [`head_next`] computes
+/// one of them for the head steps [`head_step`], so that a closed program
+/// runs by computation. It takes terms apart with the views of
+/// [`theory@Logic.Binding.Views`]: a variable by its name, a node by its
+/// symbol and subterms, and a binder by opening it at a name that a
+/// supplied choice `avoid` picks for the term's free names. The
+/// interpreter covers a fragment of the head steps and grows: a
+/// configuration outside it, like a stuck one, gives `Nothing`. Its claim
+/// is soundness only ([`head_next_sound`]): every configuration it computes
+/// is one that the machine may step to under the same evaluation policy,
+/// and a run of it, [`head_run`], is a sequence of head steps
+/// ([`head_run_sound`]). The runs at the end evaluate closed programs to
+/// the integers that OCaml 5.5.1 prints for them.
+/// The fragment has no short-circuit `&&` and `||`, partial applications,
+/// `for` loops, `let rec` of values, lazy values or copies of blocks, and
+/// of the pure primitives it computes the arithmetic of `int`.
+theory Language.OCaml.Semantics.Interpreter where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Integer.Equality
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.Char.Equality
+open import Data.List.Basic as List
+open import Data.List.Count
+open import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.List.Permutation
+import Data.List.Relation as Relation
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+open import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.Word.Ring
+open import Data.Word.Signed
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Constants
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Policy
+open import Language.OCaml.Semantics.Primitives
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Flags
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Notation
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.References
+open import Language.OCaml.Syntax.Terms
+open import Language.OCaml.Syntax.Types
+import Language.Outcome.Basic as Outcome
+import Logic.Binding.Nameless as Nameless
+import Logic.Binding.Term as Named
+open import Logic.Binding.Views
+open import Relation.Basic
+open import Sets.Finite.Dimension
+
+/// Optional pairs and lists of given shapes.
+section Shapes
+
+/// Sequencing an optional pair into a computation of its two components.
+fun bind_pair : maybe (β × γ) → (β → γ → maybe δ) → maybe δ where
+  bind_pair (Just (x, y)) f = f x y |
+  bind_pair Nothing f = Nothing
+
+/// A sequenced pair is present exactly when the pair is and the
+/// computation of its components gives the result.
+lemma bind_pair_eq_just [simp]:
+  shows bind_pair paired f = Just z ⇔ ∃x y. paired = Just (x, y) ∧ f x y = Just z
+by (induct paired f rule: bind_pair.induct) auto
+
+/// The entry `x` put in front of the first component of an optional pair.
+fun prepend_first : β → maybe (list β × γ) → maybe (list β × γ) where
+  prepend_first x (Just (xs, ys)) = Just (x # xs, ys) |
+  prepend_first x Nothing = Nothing
+
+/// A pair with an entry in front comes from one without it.
+lemma prepend_first_eq_just:
+  shows prepend_first x paired = Just (zs, ys) ⇔ ∃xs. paired = Just (xs, ys) ∧ zs = x # xs
+by (induct x paired rule: prepend_first.induct) auto
+
+/// The entry of a list of one entry.
+fun single_entry : list β → maybe β where
+  single_entry [x] = Just x |
+  single_entry xs = Nothing
+
+/// A list has the single entry `x` exactly when it is `[x]`.
+lemma single_entry_eq_just [simp]:
+  shows single_entry xs = Just x ⇔ xs = [x]
+by (induct xs rule: single_entry.induct) auto
+
+/// The entries of a list of two entries.
+fun pair_entries : list β → maybe (β × β) where
+  pair_entries [x; y] = Just (x, y) |
+  pair_entries xs = Nothing
+
+/// A list has the two entries `x` and `y` exactly when it is `[x; y]`.
+lemma pair_entries_eq_just [simp]:
+  shows pair_entries xs = Just (x, y) ⇔ xs = [x; y]
+by (induct xs rule: pair_entries.induct) auto
+
+/// The first `n` entries of a list and the rest, if it has `n` entries.
+fun take_exactly : ℕ → list β → maybe (list β × list β) where
+  take_exactly Zero xs = Just ([], xs) |
+  take_exactly (Suc n) [] = Nothing |
+  take_exactly (Suc n) (x # xs) = prepend_first x (take_exactly n xs)
+
+/// A list taken apart after `n` entries is the first part and the rest.
+lemma take_exactly_sound:
+  assumes take_exactly n xs = Just (ys, zs)
+    shows xs = ys ++ zs
+using assms
+by (induct n xs arbitrary: ys rule: take_exactly.induct) (auto simp: prepend_first_eq_just)
+
+/// The entries of a non-empty list before its last, and its last.
+fun split_last : list β → maybe (list β × β) where
+  split_last [] = Nothing |
+  split_last [x] = Just ([], x) |
+  split_last (x # y # ys) = prepend_first x (split_last (y # ys))
+
+/// A list split at its last entry is the entries before it and the last.
+lemma split_last_sound:
+  assumes split_last xs = Just (ys, z)
+    shows xs = ys ++ [z]
+using assms
+by (induct xs arbitrary: ys rule: split_last.induct) (auto simp: prepend_first_eq_just)
+
+/// A traversal of positions looked up in a list relates each position to
+/// its entry there.
+lemma traverse_lookup_related:
+    fixes α : {eq}
+      and positions : list α
+  assumes traverse (λj. lookup j entries) positions = Just vs
+    shows Relation.related (λj w. lookup j entries = Just w) positions vs
+using assms
+proof (induct positions arbitrary: vs)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons j rest)
+  then show ?case
+    using Cons.IH by (auto simp: traverse_cons_eq_just)
+qed
+
+/// The atoms bound around a node of [`Scope`], opened one binder at a time.
+section Scopes
+
+/// The subterms of a node of `Scope`, from the term's view.
+fun scope_arguments : maybe (symbol × list (term α)) → maybe (list (term α)) where
+  scope_arguments (Just (Scope, ts)) = Just ts |
+  scope_arguments view = Nothing
+
+/// A view gives subterms of a scope exactly when it is that of a node of
+/// `Scope`.
+lemma scope_arguments_eq_just:
+  shows scope_arguments view = Just ts ⇔ view = Just (Scope, ts)
+by (induct view rule: scope_arguments.induct) auto
+
+/// The atoms bound around a node of `Scope` and its subterms, opening at
+/// most `n` binders, each at the name that `avoid` chooses for the free
+/// names of the term opened.
+fun opened_scope_within : eq α ⇒ (list α → α) → ℕ → term α → maybe (list α × list (term α)) where
+  opened_scope_within avoid Zero t = Maybe.map (λts. ([], ts)) (scope_arguments (spine t)) |
+  opened_scope_within avoid (Suc n) t =
+    or_else (Maybe.map (λts. ([], ts)) (scope_arguments (spine t)))
+      (let x = avoid (Nameless.free_names (Nameless.nameless_form t)) in
+        Maybe.bind (opened_at x t) (λu. prepend_first x (opened_scope_within avoid n u)))
+
+/// An opened scope is the scope of its atoms around its subterms.
+lemma opened_scope_within_sound:
+    fixes α : {eq}
+      and t : term α
+  assumes opened_scope_within avoid n t = Just (xs, ts)
+    shows t = scope xs ts
+using assms
+proof (induct n arbitrary: t xs ts)
+  case Zero
+  then show ?case
+    by (auto simp: scope_arguments_eq_just spine_eq_iff scope.def node.def)
+next
+  case (Suc m)
+  then show ?case
+    using Suc.IH
+    by (auto simp: or_else_eq_just scope_arguments_eq_just prepend_first_eq_just spine_eq_iff scope.def
+      node.def dest: opened_at_bind)
+qed
+
+/// The atoms bound around a node of `Scope` and its subterms, opening as
+/// many binders as the term has constructors.
+def opened_scope : eq α ⇒ (list α → α) → term α → maybe (list α × list (term α)) where
+  opened_scope avoid t = opened_scope_within avoid (Nameless.nameless.size (Nameless.nameless_form t)) t
+
+/// An opened scope is the scope of its atoms around its subterms.
+lemma opened_scope_sound:
+    fixes α : {eq}
+      and t : term α
+  assumes opened_scope avoid t = Just (xs, ts)
+    shows t = scope xs ts
+proof -
+  have opened_scope_within avoid (Nameless.nameless.size (Nameless.nameless_form t)) t = Just (xs, ts)
+    using assms by (simp add: opened_scope.def)
+  then show ?thesis
+    by (rule opened_scope_within_sound)
+qed
+
+/// A term has the view of a node exactly when it is that node.
+lemma spine_node:
+  fixes t : term α
+  shows spine t = Just (sym, ts) ⇔ t = node sym ts
+by (simp add: spine_eq_iff node.def)
+
+/// Values read back as Booleans, options and machine integers.
+section Values read back
+
+/// The Boolean that a value is, if it is `false` or `true`.
+fun truth_value : value α → maybe bool where
+  truth_value (Structured (ConstructorShape c) []) =
+    if c == true_constructor then Just True else if c == false_constructor then Just False else Nothing |
+  truth_value v = Nothing
+
+/// A value read as a Boolean is that Boolean's value.
+lemma truth_value_sound:
+  assumes truth_value v = Just b
+    shows v = boolean_value b
+using assms
+proof (induct v rule: truth_value.induct)
+  case (eq1 c)
+  then show ?case
+    by (cases c == true_constructor; cases c == false_constructor) auto
+qed auto
+
+/// The Boolean that the only value of a list is.
+def single_truth : list (value α) → maybe bool where
+  single_truth vs = Maybe.bind (single_entry vs) truth_value
+
+/// A list whose only value is read as a Boolean is that Boolean's value.
+lemma single_truth_sound:
+  assumes single_truth vs = Just b
+    shows vs = [boolean_value b]
+using assms
+by (auto simp: single_truth.def dest: truth_value_sound)
+
+/// The argument that a value gives an optional parameter: `Just w` for
+/// `Some w` and `Nothing` for `None`.
+fun optional_argument : value α → maybe (maybe (value α)) where
+  optional_argument (Structured (ConstructorShape c) [w]) =
+    if c == some_constructor then Just (Just w) else Nothing |
+  optional_argument (Structured (ConstructorShape c) []) = if c == none_constructor then Just Nothing else Nothing |
+  optional_argument v = Nothing
+
+/// A value read as `Some w` is that value.
+lemma optional_argument_some:
+  assumes optional_argument v = Just (Just w)
+    shows v = Structured (ConstructorShape some_constructor) [w]
+using assms
+proof (induct v rule: optional_argument.induct)
+  case (eq1 c w')
+  then show ?case
+    by (cases c == some_constructor) auto
+next
+  case (eq2 c)
+  then show ?case
+    by (cases c == none_constructor) auto
+qed auto
+
+/// A value read as `None` is that value.
+lemma optional_argument_none:
+  assumes optional_argument v = Just Nothing
+    shows v = Structured (ConstructorShape none_constructor) []
+using assms
+proof (induct v rule: optional_argument.induct)
+  case (eq1 c w')
+  then show ?case
+    by (cases c == some_constructor) auto
+next
+  case (eq2 c)
+  then show ?case
+    by (cases c == none_constructor) auto
+qed auto
+
+/// The word of an `int` that an integer value is, if the integer lies in
+/// the range of `int`, so that the word's signed value is the integer.
+fun int_word : value α → maybe (word 63) where
+  int_word (Integer n) = if signed (of_int n : word 63) == n then Just (of_int n) else Nothing |
+  int_word v = Nothing
+
+/// An integer value read as a word is that word's value.
+lemma int_word_sound:
+  assumes int_word v = Just x
+    shows v = int_value x
+using assms
+proof (induct v rule: int_word.induct)
+  case (eq1 n)
+  then show ?case
+    by (cases signed (of_int n : word 63) == n) (auto simp: int_value.def)
+qed auto
+
+/// Integer values read as words are those words' values.
+lemma traverse_int_word_sound:
+  assumes traverse int_word vs = Just xs
+    shows vs = [int_value x | x ← xs]
+using assms
+proof (induct vs arbitrary: xs)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons v rest)
+  then show ?case
+    using Cons.IH by (auto simp: traverse_cons_eq_just dest: int_word_sound)
+qed
+
+/// The kinds of the results of primitives and the strict subterms of
+/// nodes.
+section Kinds and strict subterms
+
+/// The kind of the result that a predefined type path gives, from the
+/// path's view.
+fun path_kind : maybe (symbol × list (term α)) → declared_kind where
+  path_kind (Just (Path (Predefined TypeNamespace text), [])) =
+    if text == "char" then CharacterKind else if text == "int" then IntegerKind else OtherKind |
+  path_kind view = OtherKind
+
+/// A path whose view gives the kind of `char` or `int` is that type's path,
+/// and one whose view gives another kind is neither.
+lemma path_kind_sound:
+    fixes path : term α
+  assumes spine path = view
+    shows (path_kind view = CharacterKind ⇒ path = char_path) ∧ (path_kind view = IntegerKind ⇒ path = int_path) ∧
+      (path_kind view = OtherKind ⇒ path ≠ char_path ∧ path ≠ int_path)
+using assms
+proof (induct view arbitrary: path rule: path_kind.induct)
+  case (eq1 text)
+  then show ?case
+    by (cases text == "char"; cases text == "int") (auto simp: spine_node char_path.def int_path.def predefined.def)
+qed (auto simp: char_path.def int_path.def predefined.def node.def)
+
+/// The kind of the result of a type written in an `external` declaration,
+/// looking through at most `n` arrows, from the type's view.
+fun kind_within : ℕ → maybe (symbol × list (term α)) → maybe declared_kind where
+  kind_within (Suc n) (Just (Type (Arrow label), [parameter_type; result_type])) =
+    kind_within n (spine result_type) |
+  kind_within Zero (Just (Type (Arrow label), [parameter_type; result_type])) = Nothing |
+  kind_within n (Just (Type TypeConstructor, [path])) = Just (path_kind (spine path)) |
+  kind_within n view = Just OtherKind
+
+/// A type of none of the forms that declare `char` or `int` declares
+/// another kind.
+lemma other_kind:
+    fixes value_type : term α
+  assumes ∀label parameter_type result_type.
+            spine value_type ≠ Just (Type (Arrow label), [parameter_type; result_type])
+      and spine value_type ≠ Just (Type TypeConstructor, [char_path])
+      and spine value_type ≠ Just (Type TypeConstructor, [int_path])
+    shows result_kind value_type OtherKind
+proof -
+  have ∀label parameter_type result_type. value_type ≠ arrow_type label parameter_type result_type
+    using assms(1) by (auto simp: arrow_type.def node.def)
+  moreover have value_type ≠ constructed_type char_path []
+    using assms(2) by (auto simp: constructed_type.def node.def)
+  moreover have value_type ≠ constructed_type int_path []
+    using assms(3) by (auto simp: constructed_type.def node.def)
+  ultimately show ?thesis
+    by (rule result_kind.intros(4))
+qed
+
+/// A type whose arrows lead to a result of some kind has that kind.
+lemma result_kind_arrow:
+    fixes result_type : term α
+  assumes result_kind result_type kind
+    shows result_kind (node (Type (Arrow label)) [parameter_type; result_type]) kind
+using result_kind.intros(1)[OF assms]
+by (simp add: arrow_type.def)
+
+/// A type constructed from a path alone has the kind that the path's view
+/// gives.
+lemma constructed_kind:
+    fixes value_type path : term α
+  assumes spine value_type = Just (Type TypeConstructor, [path])
+    shows result_kind value_type (path_kind (spine path))
+proof -
+  have value_type: value_type = constructed_type path []
+    using assms by (simp add: spine_node constructed_type.def)
+  have path: (path_kind (spine path) = CharacterKind ⇒ path = char_path) ∧
+      (path_kind (spine path) = IntegerKind ⇒ path = int_path) ∧
+      (path_kind (spine path) = OtherKind ⇒ path ≠ char_path ∧ path ≠ int_path)
+    by (rule path_kind_sound) simp
+  show ?thesis
+  proof (cases path_kind (spine path))
+    case CharacterKind
+    then show ?thesis
+      using value_type path result_kind.intros(2) by simp
+  next
+    case IntegerKind
+    then show ?thesis
+      using value_type path result_kind.intros(3) by simp
+  next
+    case OtherKind
+    then have path ≠ char_path ∧ path ≠ int_path
+      using path by simp
+    then show ?thesis
+      using OtherKind assms by (auto intro: other_kind)
+  qed
+qed
+
+/// The kind computed for a type is the kind of its result.
+lemma kind_within_sound:
+  shows ∀value_type kind. spine value_type = view ⇒ kind_within n view = Just kind ⇒ result_kind value_type kind
+proof (induct n view rule: kind_within.induct)
+  case (eq1 m label parameter_type result_type)
+  have result_kind result_type kind if kind_within m (spine result_type) = Just kind for kind
+    using eq1 that by blast
+  then show ?case
+    using result_kind_arrow by (auto simp: spine_node)
+qed (auto intro: other_kind constructed_kind)
+
+/// The kind of the result of a type written in an `external` declaration.
+def declared_kind_of : eq α ⇒ term α → maybe declared_kind where
+  declared_kind_of value_type =
+    kind_within (Nameless.nameless.size (Nameless.nameless_form value_type)) (spine value_type)
+
+/// Whether the view is that of the primitive `&&` or `||`.
+fun short_circuit_view : maybe (symbol × list (term α)) → bool where
+  short_circuit_view (Just (Expression (Primitive primitive), [path; value_type])) =
+    primitive_name primitive == "%sequand" || primitive_name primitive == "%sequor" |
+  short_circuit_view view = False
+
+/// Whether subterms are the primitive `&&` or `||` and two arguments.
+fun short_circuit_test : list (term α) → bool where
+  short_circuit_test [f; first; second] = short_circuit_view (spine f) |
+  short_circuit_test ts = False
+
+/// A short-circuit application passes the test.
+lemma short_circuit_test_complete:
+  assumes short_circuit sym ts
+    shows short_circuit_test ts = True
+using assms
+by (auto simp: short_circuit.def primitive_expression.def node.def)
+
+/// Whether the view is that of an omitted argument.
+fun omitted_view : maybe (symbol × list (term α)) → bool where
+  omitted_view (Just (Component (Argument label), [])) = True |
+  omitted_view view = False
+
+/// Whether arguments omit one.
+fun omits_argument : list (term α) → bool where
+  omits_argument [] = False |
+  omits_argument (t # ts) = omitted_view (spine t) || omits_argument ts
+
+/// Arguments that omit one pass the test.
+lemma omits_argument_complete:
+  assumes omitted_argument label ∈ arguments
+    shows omits_argument arguments = True
+using assms
+by (induct arguments) (auto simp: omitted_argument.def node.def)
+
+/// The positions of the strict subterms of a node, for the nodes that are
+/// neither a short-circuit application nor a partial one.
+def strict_subterms : symbol → list (term α) → maybe (list ℕ) where
+  strict_subterms sym ts =
+    if short_circuit_test ts || omits_argument (List.drop 1 ts) then Nothing else strict_positions sym (length ts)
+
+/// The strict subterms computed are those of [`strict_order`].
+lemma strict_subterms_sound:
+  assumes strict_subterms sym ts = Just strict
+    shows strict_order sym ts strict
+proof -
+  have tests: short_circuit_test ts = False ∧ omits_argument (List.drop 1 ts) = False
+    using assms
+    by (cases short_circuit_test ts; cases omits_argument (List.drop 1 ts)) (auto simp: strict_subterms.def)
+  have no_short_circuit: ¬short_circuit sym ts
+    using tests short_circuit_test_complete by force
+  have no_partial: ¬partial_application sym ts
+  proof
+    assume partial_application sym ts
+    then obtain f arguments label where whole: ts = f # arguments
+                                    and omitted: omitted_argument label ∈ arguments
+      by (auto simp: partial_application.def)
+    have omits_argument (List.drop 1 ts) = True
+      using omits_argument_complete[OF omitted] whole by simp
+    then show ⊥
+      using tests by simp
+  qed
+  have strict_positions sym (length ts) = Just strict
+    using assms tests by (simp add: strict_subterms.def)
+  then show ?thesis
+    using no_short_circuit no_partial by (rule strict_order.intros(1))
+qed
+
+/// The integer arithmetic of the pure primitives.
+section Integer arithmetic
+
+/// The binary arithmetic primitives of `int`.
+def binary_integer : string → word 63 → word 63 → maybe (word 63) where
+  binary_integer text x y =
+    if text == "%addint" then Just (x + y)
+    else if text == "%subint" then Just (x - y) else if text == "%mulint" then Just (x * y) else Nothing
+
+/// The unary arithmetic primitives of `int`.
+def unary_integer : string → word 63 → maybe (word 63) where
+  unary_integer text x =
+    if text == "%negint" then Just (-x)
+    else if text == "%succint" then Just (x + 1) else if text == "%predint" then Just (x - 1) else Nothing
+
+/// The arithmetic primitive of `int` of the name given, applied to words.
+fun integer_answer : string → list (word 63) → maybe (word 63) where
+  integer_answer text [x] = unary_integer text x |
+  integer_answer text [x; y] = binary_integer text x y |
+  integer_answer text xs = Nothing
+
+/// The value that an arithmetic primitive of `int` returns.
+def pure_answer : string → list (value α) → maybe (value α) where
+  pure_answer text vs = Maybe.bind (traverse int_word vs) (λxs. Maybe.map int_value (integer_answer text xs))
+
+/// A unary arithmetic primitive computes what [`pure_call`] answers. Each
+/// name is compared in turn, as the definition compares it.
+lemma unary_integer_sound:
+  assumes unary_integer text x = Just z
+    shows pure_call text [int_value x] (Outcome.Done (int_value z))
+proof (cases text == "%negint")
+  case True
+  have text = "%negint"
+    using True by (simp only: equal_true)
+  moreover have z = -x
+    using assms True by (simp only: unary_integer.def bool.case.simps maybe.injective)
+  ultimately show ?thesis
+    by (simp only: pure_call.intros(7))
+next
+  case False
+  then have first: (text == "%negint") = False
+    by simp
+  show ?thesis
+  proof (cases text == "%succint")
+    case True
+    have text = "%succint"
+      using True by (simp only: equal_true)
+    moreover have z = x + 1
+      using assms first True by (simp only: unary_integer.def bool.case.simps maybe.injective)
+    ultimately show ?thesis
+      by (simp only: pure_call.intros(8))
+  next
+    case False
+    then have second: (text == "%succint") = False
+      by simp
+    have third: (text == "%predint") = True
+      using assms first second by (cases text == "%predint") (simp add: unary_integer.def)
+    have text = "%predint"
+      using third by (simp only: equal_true)
+    moreover have z = x - 1
+      using assms first second third by (simp only: unary_integer.def bool.case.simps maybe.injective)
+    ultimately show ?thesis
+      by (simp only: pure_call.intros(9))
+  qed
+qed
+
+/// A binary arithmetic primitive computes what [`pure_call`] answers.
+lemma binary_integer_sound:
+  assumes binary_integer text x y = Just z
+    shows pure_call text [int_value x; int_value y] (Outcome.Done (int_value z))
+proof (cases text == "%addint")
+  case True
+  have text = "%addint"
+    using True by (simp only: equal_true)
+  moreover have z = x + y
+    using assms True by (simp only: binary_integer.def bool.case.simps maybe.injective)
+  ultimately show ?thesis
+    by (simp only: pure_call.intros(1))
+next
+  case False
+  then have first: (text == "%addint") = False
+    by simp
+  show ?thesis
+  proof (cases text == "%subint")
+    case True
+    have text = "%subint"
+      using True by (simp only: equal_true)
+    moreover have z = x - y
+      using assms first True by (simp only: binary_integer.def bool.case.simps maybe.injective)
+    ultimately show ?thesis
+      by (simp only: pure_call.intros(2))
+  next
+    case False
+    then have second: (text == "%subint") = False
+      by simp
+    have third: (text == "%mulint") = True
+      using assms first second by (cases text == "%mulint") (simp add: binary_integer.def)
+    have text = "%mulint"
+      using third by (simp only: equal_true)
+    moreover have z = x * y
+      using assms first second third by (simp only: binary_integer.def bool.case.simps maybe.injective)
+    ultimately show ?thesis
+      by (simp only: pure_call.intros(3))
+  qed
+qed
+
+/// The word computed by an arithmetic primitive is one that [`pure_call`]
+/// answers on the words' values.
+lemma integer_answer_sound:
+  assumes integer_answer text xs = Just z
+    shows pure_call text [int_value x | x ← xs] (Outcome.Done (int_value z))
+using assms
+by (induct text xs rule: integer_answer.induct) (auto intro: unary_integer_sound binary_integer_sound)
+
+/// The value computed is one that [`pure_call`] answers.
+lemma pure_answer_sound:
+  assumes pure_answer text vs = Just v
+    shows pure_call text vs (Outcome.Done v)
+proof -
+  obtain xs z where words: traverse int_word vs = Just xs
+                and answer: integer_answer text xs = Just z
+                and result: v = int_value z
+    using assms by (auto simp: pure_answer.def)
+  have vs = [int_value x | x ← xs]
+    using words by (rule traverse_int_word_sound)
+  then show ?thesis
+    using integer_answer_sound[OF answer] result by simp
+qed
+
+context includes MachineNotation where
+
+  /// The head steps that evaluate an expression.
+  section Evaluation
+
+  /// The first strict subterm of a node to evaluate, in the order the
+  /// policy gives, if that order is a permutation of the strict positions.
+  fun first_gathered :
+      term α → environment α → list (term α) → list ℕ → list ℕ → stack α → maybe (configuration α) where
+    first_gathered t env ts strict [] K = Nothing |
+    first_gathered t env ts strict (i # order) K =
+      if permutation_test (i # order) strict then
+        Maybe.map (λu. ⟨Evaluating u env; Gather t env [] (i # order) # K⟩) (nth ts i)
+      else Nothing
+
+  /// A node with the strict positions given: combined at once without
+  /// any, or its first strict subterm evaluated.
+  fun gathering :
+      policy α → term α → environment α → list (term α) → list ℕ → stack α → maybe (configuration α) where
+    gathering p t env ts [] K = Just ⟨Combining t env []; K⟩ |
+    gathering p t env ts (j # strict) K = first_gathered t env ts (j # strict) (evaluation_order p t (j # strict)) K
+
+  /// The evaluation of a node's strict subterms begins by a head step.
+  lemma gathering_sound:
+      fixes α : {eq}
+    assumes order: strict_order sym ts strict
+        and stepped: gathering p (node sym ts) env ts strict K = Just y
+      shows ⟨Evaluating (node sym ts) env; K⟩ ⟶[head_step p] y
+  proof (cases strict)
+    case Nil
+    then show ?thesis
+      using order stepped by (auto intro: head_step.intros)
+  next
+    case (Cons j rest)
+    then have first: first_gathered (node sym ts) env ts strict (evaluation_order p (node sym ts) strict) K = Just y
+      using stepped by simp
+    show ?thesis
+    proof (cases evaluation_order p (node sym ts) strict)
+      case Nil
+      then show ?thesis
+        using first by simp
+    next
+      case (Cons i order')
+      then have tested: permutation_test (i # order') strict = True
+        using first by (cases permutation_test (i # order') strict) auto
+      then have permutation (i # order') strict
+        by (simp add: permutation_test_reflects[symmetric])
+      then show ?thesis
+        using order first Cons tested by (auto intro: head_step.intros)
+    qed
+  qed
+
+  /// The value of a variable in the environment.
+  def variable_next : eq α ⇒ term α → environment α → stack α → maybe (configuration α) where
+    variable_next t env K = Maybe.bind (variable_name t) (λx. Maybe.map (λv. ⟨Return v; K⟩) (atom_value env x))
+
+  /// A variable steps to its value.
+  lemma variable_next_sound:
+      fixes α : {eq}
+    assumes variable_next t env K = Just y
+      shows ⟨Evaluating t env; K⟩ ⟶[head_step p] y
+  using assms
+  by (auto simp: variable_next.def variable_name_eq_iff intro: head_step.intros)
+
+  /// The atom of a variable pattern, from the pattern's view.
+  fun pattern_atom : maybe (symbol × list (term α)) → maybe α where
+    pattern_atom (Just (Pattern (VariablePattern text), [v])) = variable_name v |
+    pattern_atom view = Nothing
+
+  /// A pattern whose atom is read is a variable pattern.
+  lemma pattern_atom_sound:
+      fixes p : term α
+    assumes spine p = view
+        and pattern_atom view = Just x
+      shows ∃text. pattern_variable p x text
+  using assms
+  proof (induct view rule: pattern_atom.induct)
+    case (eq1 text v)
+    then show ?case
+      by (auto simp: spine_node variable_name_eq_iff intro: pattern_variable.intros)
+  qed auto
+
+  /// The chain of parameters of a function, from its view.
+  fun function_chain : maybe (symbol × list (term α)) → maybe (term α) where
+    function_chain (Just (Expression Function, [chain])) = Just chain |
+    function_chain view = Nothing
+
+  /// A term whose chain is read is the function of that chain.
+  lemma function_chain_sound:
+      fixes e : term α
+    assumes spine e = view
+        and function_chain view = Just chain
+      shows e = function_expression chain
+  using assms
+  by (induct view rule: function_chain.induct) (auto simp: spine_node function_expression.def)
+
+  /// The functions of a `let rec` whose definitions are all functions, each
+  /// with the atom of its variable pattern.
+  fun function_group : list (term α) → list (term α) → maybe (recursive_definitions α) where
+    function_group [] [] = Just [] |
+    function_group (p # ps) (e # es) =
+      Maybe.bind (pattern_atom (spine p)) (λx. Maybe.bind (function_chain (spine e)) (λchain.
+        Maybe.map ((x, function_expression chain) # ·) (function_group ps es))) |
+    function_group ps es = Nothing
+
+  /// A function bound to an atom extends a recursive group of functions.
+  lemma function_group_cons:
+      fixes α : {eq}
+    assumes pattern_atom (spine q) = Just x
+        and function_chain (spine d) = Just chain
+        and recursive_group xs qs ds rest [] []
+      shows recursive_group xs (q # qs) (d # ds) ((x, function_expression chain) # rest) [] []
+  proof -
+    obtain text where variable: pattern_variable q x text
+      using pattern_atom_sound[of q (spine q) x] assms(1) by blast
+    have d = function_expression chain
+      using function_chain_sound[of d (spine d) chain] assms(2) by blast
+    then show ?thesis
+      using variable assms(3) by (auto intro: recursive_group.intros(2))
+  qed
+
+  /// A group of functions read is a recursive group with no values and no
+  /// other definitions.
+  lemma function_group_sound:
+      fixes α : {eq}
+        and ps es : list (term α)
+    assumes function_group ps es = Just functions
+      shows recursive_group xs ps es functions [] []
+  using assms
+  by (induct ps es arbitrary: functions rule: function_group.induct)
+    (auto intro: recursive_group.intros(1) function_group_cons)
+
+  /// A `let rec` whose definitions are all functions binds them to their
+  /// recursive closures and evaluates its body.
+  def recursive_let_next : eq α ⇒ (list α → α) → environment α → stack α → term α → maybe (configuration α) where
+    recursive_let_next avoid env K group =
+      bind_pair (opened_scope avoid group) (λxs ts.
+        bind_pair (take_exactly (length xs) ts) (λps rest.
+          bind_pair (take_exactly (length ps) rest) (λes last.
+            Maybe.bind (single_entry last) (λbody.
+              Maybe.map (λfunctions. ⟨Evaluating body (env ++ recursive_environment env functions [] [] [] []); K⟩)
+                (function_group ps es)))))
+
+  /// A `let rec` of functions steps to its body.
+  lemma recursive_let_next_sound:
+      fixes α : {eq}
+    assumes recursive_let_next avoid env K group = Just y
+      shows ⟨Evaluating (recursive_let locations group) env; K⟩ ⟶[head_step p] y
+  proof -
+    obtain xs ts ps rest es last body functions where opened: opened_scope avoid group = Just (xs, ts)
+                                                  and first: take_exactly (length xs) ts = Just (ps, rest)
+                                                  and second: take_exactly (length ps) rest = Just (es, last)
+                                                  and body: last = [body]
+                                                  and group: function_group ps es = Just functions
+                                                  and result:
+                                                    y = ⟨Evaluating body (env ++ recursive_environment env functions [] [] [] []); K⟩
+      using assms by (simp add: recursive_let_next.def; blast)
+    have scoped: group = scope xs (ps ++ es ++ [body])
+      using opened_scope_sound[OF opened] take_exactly_sound[OF first] take_exactly_sound[OF second] body
+      by simp
+    have ⟨Evaluating (recursive_let locations (scope xs (ps ++ es ++ [body]))) env; K⟩ ⟶[head_step p]
+        ⟨Evaluating body (env ++ recursive_environment env functions [] [] [] []); K⟩
+      using function_group_sound[OF group] by (rule head_step.intros(77))
+    then show ?thesis
+      using scoped result by simp
+  qed
+
+  /// The first binding of a group of simultaneous bindings to evaluate, in
+  /// the order the policy gives, if that order is a permutation of the
+  /// bindings.
+  fun binding_start : binding_group α → environment α → stack α → list ℕ → maybe (configuration α) where
+    binding_start group env K [] = Nothing |
+    binding_start group env K (i # order) =
+      if permutation_test (i # order) [0 ..< length (group_expressions group)] then
+        Maybe.map (λe. ⟨Evaluating e env; Binding group env [] (i # order) # K⟩) (nth (group_expressions group) i)
+      else Nothing
+
+  /// A `let` without `rec`, its scope opened once, evaluates its first
+  /// binding by a head step, keeping the opened group in its frame.
+  lemma binding_start_sound:
+      fixes α : {eq}
+    assumes binding_start (mk_binding_group (Expression (Let Nonrecursive locations)) bound ps body) env K
+              (evaluation_order p (nonrecursive_let locations bound (scope xs (ps ++ [body]))) [0 ..< length bound]) =
+                Just y
+      shows ⟨Evaluating (nonrecursive_let locations bound (scope xs (ps ++ [body]))) env; K⟩ ⟶[head_step p] y
+  proof (cases evaluation_order p (nonrecursive_let locations bound (scope xs (ps ++ [body]))) [0 ..< length bound])
+    case Nil
+    then show ?thesis
+      using assms by simp
+  next
+    case (Cons i order)
+    then have tested: permutation_test (i # order) [0 ..< length bound] = True
+      using assms by (cases permutation_test (i # order) [0 ..< length bound]) auto
+    then have permuted: permutation (i # order) [0 ..< length bound]
+      by (simp add: permutation_test_reflects[symmetric])
+    obtain e where nth: nth bound i = Just e
+               and result:
+                 y = ⟨Evaluating e env;
+                   Binding (mk_binding_group (Expression (Let Nonrecursive locations)) bound ps body) env [] (i # order) # K⟩
+      using assms Cons tested by auto
+    have ⟨Evaluating (nonrecursive_let locations bound (scope xs (ps ++ [body]))) env; K⟩ ⟶[head_step p]
+        ⟨Evaluating e env;
+          Binding (mk_binding_group (Expression (Let Nonrecursive locations)) bound ps body) env [] (i # order) # K⟩
+      using Cons permuted nth by (simp only: zero_nat.unfoldings; blast intro: head_step.intros(75))
+    then show ?thesis
+      using result by simp
+  qed
+
+  /// A primitive referenced: itself as a function, or called at once if it
+  /// takes no arguments.
+  def primitive_reference : primitive_description → stack α → declared_kind → configuration α where
+    primitive_reference primitive K kind =
+      if primitive_arity primitive == 0 then ⟨Calling (primitive_name primitive) []; Declaring kind # K⟩
+      else ⟨Return (External primitive kind); K⟩
+
+  /// The head steps of the special forms among the expressions, from the
+  /// symbol and subterms of the node evaluated.
+  fun evaluate_node :
+      eq α ⇒ policy α → (list α → α) → term α → environment α → stack α → symbol → list (term α) →
+        maybe (configuration α) where
+    evaluate_node p avoid t env K (Expression (Constant c)) [] = Just ⟨Return (constant_value c); K⟩ |
+    evaluate_node p avoid t env K (Expression Variable) [path] = Just ⟨Evaluating path env; K⟩ |
+    evaluate_node p avoid t env K (Expression (Primitive primitive)) [path; value_type] =
+      Maybe.map (primitive_reference primitive K) (declared_kind_of value_type) |
+    evaluate_node p avoid t env K (Expression Function) [chain] = Just ⟨Return (function_closure env chain); K⟩ |
+    evaluate_node p avoid t env K (Expression TypeConstraint) [e; annotation] = Just ⟨Evaluating e env; K⟩ |
+    evaluate_node p avoid t env K (Expression (Coercion False)) [e; target] = Just ⟨Evaluating e env; K⟩ |
+    evaluate_node p avoid t env K (Expression (Coercion True)) [e; source; target] = Just ⟨Evaluating e env; K⟩ |
+    evaluate_node p avoid t env K (Expression (PolymorphicAnnotation False)) [e] = Just ⟨Evaluating e env; K⟩ |
+    evaluate_node p avoid t env K (Expression (PolymorphicAnnotation True)) [e; annotation] =
+      Just ⟨Evaluating e env; K⟩ |
+    evaluate_node p avoid t env K (Expression (Match location)) (e # cases) =
+      Just ⟨Evaluating e env; Handler (Expression (Match location)) cases env # K⟩ |
+    evaluate_node p avoid t env K (Expression Try) (e # cases) =
+      Just ⟨Evaluating e env; Handler (Expression Try) cases env # K⟩ |
+    evaluate_node p avoid t env K (Expression (Let Recursive locations)) [group] = recursive_let_next avoid env K group |
+    evaluate_node p avoid t env K (Expression (Let Nonrecursive locations)) ts =
+      bind_pair (split_last ts) (λbound scoped.
+        bind_pair (opened_scope avoid scoped) (λxs us.
+          bind_pair (split_last us) (λps body.
+            binding_start (mk_binding_group (Expression (Let Nonrecursive locations)) bound ps body) env K
+              (evaluation_order p t [0 ..< length bound])))) |
+    evaluate_node p avoid t env K (Component (Argument label)) [e] = Just ⟨Evaluating e env; K⟩ |
+    evaluate_node p avoid t env K (Component FunctionBody) [e] = Just ⟨Evaluating e env; K⟩ |
+    evaluate_node p avoid t env K (Component (Parameter label location False)) [body] =
+      Just ⟨Return (function_closure env t); K⟩ |
+    evaluate_node p avoid t env K (Component (Parameter label location True)) [default_value; body] =
+      Just ⟨Return (function_closure env t); K⟩ |
+    evaluate_node p avoid t env K (Component (FunctionCases location)) cases = Just ⟨Return (function_closure env t); K⟩ |
+    evaluate_node p avoid t env K (Attributed attributes) [e] = Just ⟨Evaluating e env; K⟩ |
+    evaluate_node p avoid t env K sym ts = Nothing
+
+  /// The special forms take head steps.
+  lemma evaluate_node_sound:
+      fixes α : {eq}
+    assumes t = node sym ts
+        and evaluate_node p avoid t env K sym ts = Just y
+      shows ⟨Evaluating t env; K⟩ ⟶[head_step p] y
+  using assms
+  proof (induct p avoid t env K sym ts rule: evaluate_node.induct)
+    case (eq1 q choose u env' K' c)
+    then have u = constant_expression c
+      by (simp add: constant_expression.def)
+    then show ?case
+      using eq1 by (auto intro: head_step.intros)
+  next
+    case (eq2 q choose u env' K' path)
+    then have u = variable_expression path
+      by (simp add: variable_expression.def)
+    then show ?case
+      using eq2 by (auto intro: head_step.intros)
+  next
+    case (eq3 q choose u env' K' primitive path value_type)
+    then obtain kind where kind: declared_kind_of value_type = Just kind
+                       and result: y = primitive_reference primitive K' kind
+      by auto
+    have result_kind value_type kind
+      using kind kind_within_sound by (auto simp: declared_kind_of.def)
+    moreover have u = primitive_expression primitive path value_type
+      using eq3 by (simp add: primitive_expression.def)
+    ultimately show ?case
+      using result
+      by (cases primitive_arity primitive == 0) (auto simp: primitive_reference.def intro: head_step.intros)
+  next
+    case (eq4 q choose u env' K' chain)
+    then have u = function_expression chain
+      by (simp add: function_expression.def)
+    then show ?case
+      using eq4 by (auto intro: head_step.intros)
+  next
+    case (eq5 q choose u env' K' e annotation)
+    then have u = type_constraint e annotation
+      by (simp add: type_constraint.def)
+    then show ?case
+      using eq5 by (auto intro: head_step.intros)
+  next
+    case (eq6 q choose u env' K' e target)
+    have ⟨Evaluating (coercion_expression e Nothing target) env'; K'⟩ ⟶[head_step q] ⟨Evaluating e env'; K'⟩
+      by (rule head_step.intros(10))
+    then show ?case
+      using eq6 by simp
+  next
+    case (eq7 q choose u env' K' e source target)
+    have ⟨Evaluating (coercion_expression e (Just source) target) env'; K'⟩ ⟶[head_step q] ⟨Evaluating e env'; K'⟩
+      by (rule head_step.intros(10))
+    then show ?case
+      using eq7 by simp
+  next
+    case (eq8 q choose u env' K' e)
+    have ⟨Evaluating (polymorphic_annotation e Nothing) env'; K'⟩ ⟶[head_step q] ⟨Evaluating e env'; K'⟩
+      by (rule head_step.intros(12))
+    then show ?case
+      using eq8 by simp
+  next
+    case (eq9 q choose u env' K' e annotation)
+    have ⟨Evaluating (polymorphic_annotation e (Just annotation)) env'; K'⟩ ⟶[head_step q] ⟨Evaluating e env'; K'⟩
+      by (rule head_step.intros(12))
+    then show ?case
+      using eq9 by simp
+  next
+    case (eq10 q choose u env' K' location e cases)
+    then have u = match_expression location e cases
+      by (simp add: match_expression.def)
+    then show ?case
+      using eq10 by (auto intro: head_step.intros)
+  next
+    case (eq11 q choose u env' K' e cases)
+    then have u = try_expression e cases
+      by (simp add: try_expression.def)
+    then show ?case
+      using eq11 by (auto intro: head_step.intros)
+  next
+    case (eq12 q choose u env' K' locations group)
+    then have computed: recursive_let_next choose env' K' group = Just y
+      by simp
+    have u = recursive_let locations group
+      using eq12 by (simp add: recursive_let.def)
+    then show ?case
+      using recursive_let_next_sound[OF computed] by simp
+  next
+    case (eq13 q choose u env' K' locations ts')
+    then obtain bound scoped xs us ps body where outer: split_last ts' = Just (bound, scoped)
+                                            and opened: opened_scope choose scoped = Just (xs, us)
+                                            and inner: split_last us = Just (ps, body)
+                                            and first:
+                                              binding_start
+                                                (mk_binding_group (Expression (Let Nonrecursive locations)) bound ps body)
+                                                env' K' (evaluation_order q u [0 ..< length bound]) = Just y
+      by auto
+    have whole: u = nonrecursive_let locations bound (scope xs (ps ++ [body]))
+      using eq13 split_last_sound[OF outer] opened_scope_sound[OF opened] split_last_sound[OF inner]
+      by (simp add: nonrecursive_let.def)
+    then have binding_start (mk_binding_group (Expression (Let Nonrecursive locations)) bound ps body) env' K'
+        (evaluation_order q (nonrecursive_let locations bound (scope xs (ps ++ [body]))) [0 ..< length bound]) = Just y
+      using first by simp
+    then have ⟨Evaluating (nonrecursive_let locations bound (scope xs (ps ++ [body]))) env'; K'⟩ ⟶[head_step q] y
+      by (rule binding_start_sound)
+    then show ?case
+      using whole by simp
+  next
+    case (eq14 q choose u env' K' label e)
+    then have u = supplied_argument label e
+      by (simp add: supplied_argument.def)
+    then show ?case
+      using eq14 by (auto intro: head_step.intros)
+  next
+    case (eq15 q choose u env' K' e)
+    then have u = function_body e
+      by (simp add: function_body.def)
+    then show ?case
+      using eq15 by (auto intro: head_step.intros)
+  next
+    case (eq16 q choose u env' K' label location body)
+    then have u = parameter label location body
+      by (simp add: parameter.def)
+    then show ?case
+      using eq16 by (auto intro: head_step.intros)
+  next
+    case (eq17 q choose u env' K' label location default_value body)
+    then have u = optional_parameter label location default_value body
+      by (simp add: optional_parameter.def)
+    then show ?case
+      using eq17 by (auto intro: head_step.intros)
+  next
+    case (eq18 q choose u env' K' location cases)
+    then have u = function_cases location cases
+      by (simp add: function_cases.def)
+    then show ?case
+      using eq18 by (auto intro: head_step.intros)
+  next
+    case (eq19 q choose u env' K' attributes e)
+    then have u = attributed attributes e
+      by (simp add: attributed.def)
+    then show ?case
+      using eq19 by (auto intro: head_step.intros)
+  qed auto
+
+  /// The head steps of an expression: a variable's value, a special form,
+  /// or the evaluation of a node's strict subterms.
+  def evaluate_next : eq α ⇒ policy α → (list α → α) → term α → environment α → stack α → maybe (configuration α) where
+    evaluate_next p avoid t env K =
+      or_else (variable_next t env K)
+        (bind_pair (spine t) (λsym ts.
+          or_else (evaluate_node p avoid t env K sym ts)
+            (Maybe.bind (strict_subterms sym ts) (λstrict. gathering p t env ts strict K))))
+
+  /// An expression evaluated steps by a head step.
+  lemma evaluate_next_sound:
+      fixes α : {eq}
+    assumes evaluate_next p avoid t env K = Just y
+      shows ⟨Evaluating t env; K⟩ ⟶[head_step p] y
+  proof (cases variable_next t env K)
+    case (Just z)
+    then have variable_next t env K = Just y
+      using assms by (simp add: evaluate_next.def)
+    then show ?thesis
+      by (rule variable_next_sound)
+  next
+    case Nothing
+    then obtain sym ts where view: spine t = Just (sym, ts)
+                         and stepped: or_else (evaluate_node p avoid t env K sym ts)
+                                        (Maybe.bind (strict_subterms sym ts) (λstrict. gathering p t env ts strict K)) =
+                                        Just y
+      using assms by (auto simp: evaluate_next.def)
+    have whole: t = node sym ts
+      using view by (simp add: spine_node)
+    show ?thesis
+    proof (cases evaluate_node p avoid t env K sym ts)
+      case (Just z)
+      then have evaluate_node p avoid t env K sym ts = Just y
+        using stepped by simp
+      then show ?thesis
+        using whole evaluate_node_sound by blast
+    next
+      case Nothing
+      then obtain strict where positions: strict_subterms sym ts = Just strict
+                           and gathered: gathering p t env ts strict K = Just y
+        using stepped by auto
+      have strict_order sym ts strict
+        using positions by (rule strict_subterms_sound)
+      then show ?thesis
+        using gathered whole gathering_sound by blast
+    qed
+  qed
+
+  /// The head steps of a value returned or an exception raised to a frame.
+  section Frames
+
+  /// A value returned to the frame gathering the strict subterms of a
+  /// node: the next subterm evaluated, or the values combined.
+  fun gathered :
+      value α → term α → environment α → list (ℕ × value α) → list ℕ → stack α → symbol → list (term α) →
+        maybe (configuration α) where
+    gathered v t env done [i] K sym ts =
+      Maybe.bind (strict_subterms sym ts) (λstrict.
+        Maybe.map (λvs. ⟨Combining t env vs; K⟩) (traverse (λj. lookup j ((i, v) # done)) strict)) |
+    gathered v t env done (i # j # order) K sym ts =
+      Maybe.map (λu. ⟨Evaluating u env; Gather t env ((i, v) # done) (j # order) # K⟩) (nth ts j) |
+    gathered v t env done [] K sym ts = Nothing
+
+  /// A value returned to a gathering frame takes a head step.
+  lemma gathered_sound:
+      fixes α : {eq}
+    assumes t = node sym ts
+        and gathered v t env done order K sym ts = Just y
+      shows ⟨Return v; Gather t env done order # K⟩ ⟶[head_step p] y
+  using assms
+  proof (induct v t env done order K sym ts rule: gathered.induct)
+    case (eq1 w u env' done' i K' sym' ts')
+    then obtain strict vs where positions: strict_subterms sym' ts' = Just strict
+                            and looked: traverse (λj. lookup j ((i, w) # done')) strict = Just vs
+                            and result: y = ⟨Combining u env' vs; K'⟩
+      by auto
+    have strict_order sym' ts' strict
+      using positions by (rule strict_subterms_sound)
+    then show ?case
+      using eq1 traverse_lookup_related[OF looked] result by (auto intro: head_step.intros)
+  next
+    case (eq2 w u env' done' i j order' K' sym' ts')
+    then show ?case
+      by (auto intro: head_step.intros)
+  qed auto
+
+  /// A value returned to the frame of a match or a `try`.
+  fun handler_return : value α → symbol → cases α → environment α → stack α → maybe (configuration α) where
+    handler_return v (Expression (Match location)) cases env K =
+      Just ⟨Matching (mk_case_search (Expression (Match location)) ValueCases (Normal v) cases env) []; K⟩ |
+    handler_return v (Expression Try) cases env K = Just ⟨Return v; K⟩ |
+    handler_return v sym cases env K = Nothing
+
+  /// A value returned to a handler takes a head step.
+  lemma handler_return_sound:
+      fixes α : {eq}
+    assumes handler_return v sym cases env K = Just y
+      shows ⟨Return v; Handler sym cases env # K⟩ ⟶[head_step p] y
+  using assms
+  by (induct v sym cases env K rule: handler_return.induct) (auto intro: head_step.intros)
+
+  /// The case search a guard resumes or the expression of the case it
+  /// admits, by the guard's value.
+  fun guarded : term α → environment α → case_search α → stack α → bool → configuration α where
+    guarded e env search K True = ⟨Evaluating e env; K⟩ |
+    guarded e env search K False = ⟨Matching search []; K⟩
+
+  /// The value of a declared primitive's result as its declared kind reads
+  /// it: a character as an `int` its code.
+  fun declared_value : declared_kind → value α → maybe (value α) where
+    declared_value IntegerKind (Char c) = Just (Integer (of_nat c)) |
+    declared_value IntegerKind v = Just v |
+    declared_value CharacterKind (Integer n) = Nothing |
+    declared_value CharacterKind v = Just v |
+    declared_value OtherKind v = Just v
+
+  /// A value returned to a declaring frame takes a head step.
+  lemma declared_value_sound:
+      fixes α : {eq}
+    assumes declared_value kind v = Just w
+      shows ⟨Return v; Declaring kind # K⟩ ⟶[head_step p] ⟨Return w; K⟩
+  using assms
+  by (induct kind v rule: declared_value.induct) (auto intro: head_step.intros)
+
+  /// The head step of a value returned to the frame of a group of
+  /// bindings: a match of the value against the pattern of the binding
+  /// evaluated, in the scope opened when the group began.
+  fun binding_view :
+      value α → binding_group α → environment α → environment α → list ℕ → stack α → symbol →
+        maybe (configuration α) where
+    binding_view v group env binds (i # order) K (Expression (Let Nonrecursive locations)) =
+      Maybe.bind (nth (group_patterns group) i) (λbound_pattern.
+        Maybe.map (λlocation.
+          ⟨Matching
+              (mk_case_search (Expression (Let Nonrecursive [location])) ValueCases (Normal v)
+                [clause [] bound_pattern Nothing (group_body group)] env) [];
+            Binding group env binds (i # order) # K⟩)
+          (nth locations i)) |
+    binding_view v group env binds order K sym = Nothing
+
+  /// A value returned to a binding frame takes a head step.
+  lemma binding_view_sound:
+      fixes α : {eq}
+    assumes group_symbol group = sym
+        and binding_view v group env binds order K sym = Just y
+      shows ⟨Return v; Binding group env binds order # K⟩ ⟶[head_step p] y
+  using assms
+  proof (induct v group env binds order K sym rule: binding_view.induct)
+    case (eq1 w group' env' binds' i order' K' locations)
+    then obtain bound_pattern location where selected: nth (group_patterns group') i = Just bound_pattern
+                                         and located: nth locations i = Just location
+                                         and result:
+                                           y = ⟨Matching
+                                                 (mk_case_search (Expression (Let Nonrecursive [location])) ValueCases
+                                                   (Normal w) [clause [] bound_pattern Nothing (group_body group')]
+                                                   env') [];
+                                               Binding group' env' binds' (i # order') # K'⟩
+      by auto
+    have ⟨Return w; Binding group' env' binds' (i # order') # K'⟩ ⟶[head_step p]
+        ⟨Matching
+            (mk_case_search (Expression (Let Nonrecursive [location])) ValueCases (Normal w)
+              [clause [] bound_pattern Nothing (group_body group')] env') [];
+          Binding group' env' binds' (i # order') # K'⟩
+      using eq1 selected located by (blast intro: head_step.intros(76))
+    then show ?case
+      using result by simp
+  qed auto
+
+  /// The head steps of a value returned to a frame.
+  fun return_frame : value α → frame α → stack α → maybe (configuration α) where
+    return_frame v (Gather t env done order) K = bind_pair (spine t) (gathered v t env done order K) |
+    return_frame v (ApplyRest vs) K = Just ⟨Applying v vs; K⟩ |
+    return_frame v (Defaulting f vs) K = Just ⟨Applying f (v # vs); K⟩ |
+    return_frame v (Omitting slots) K = Just ⟨Return (Partial v slots); K⟩ |
+    return_frame v (Declaring kind) K = Maybe.map (λw. ⟨Return w; K⟩) (declared_value kind v) |
+    return_frame v (Handler sym cases env) K = handler_return v sym cases env K |
+    return_frame v (Guard e env search) K = Maybe.map (guarded e env search K) (truth_value v) |
+    return_frame v (Binding group env binds order) K = binding_view v group env binds order K (group_symbol group) |
+    return_frame v f K = Nothing
+
+  /// A value returned to a frame takes a head step.
+  lemma return_frame_sound:
+      fixes α : {eq}
+    assumes return_frame v f K = Just y
+      shows ⟨Return v; f # K⟩ ⟶[head_step p] y
+  using assms
+  proof (induct v f K rule: return_frame.induct)
+    case (eq1 w u env' done' order' K')
+    then show ?case
+      using gathered_sound by (auto simp: spine_node)
+  next
+    case (eq2 w vs K')
+    have ⟨Return w; ApplyRest vs # K'⟩ ⟶[head_step p] ⟨Applying w vs; K'⟩
+      by (rule head_step.intros(52))
+    then show ?case
+      using eq2 by simp
+  next
+    case (eq3 w g vs K')
+    have ⟨Return w; Defaulting g vs # K'⟩ ⟶[head_step p] ⟨Applying g (w # vs); K'⟩
+      by (rule head_step.intros(72))
+    then show ?case
+      using eq3 by simp
+  next
+    case (eq4 w slots K')
+    have ⟨Return w; Omitting slots # K'⟩ ⟶[head_step p] ⟨Return (Partial w slots); K'⟩
+      by (rule head_step.intros(58))
+    then show ?case
+      using eq4 by simp
+  next
+    case (eq5 w kind K')
+    then show ?case
+      using declared_value_sound by auto
+  next
+    case (eq6 w sym cases env' K')
+    then show ?case
+      using handler_return_sound by simp
+  next
+    case (eq7 w e env' search K')
+    then obtain b where truth: truth_value w = Just b
+                    and result: y = guarded e env' search K' b
+      by auto
+    have value: w = boolean_value b
+      using truth by (rule truth_value_sound)
+    have ⟨Return (boolean_value True); Guard e env' search # K'⟩ ⟶[head_step p] ⟨Evaluating e env'; K'⟩
+      by (rule head_step.intros(93))
+    moreover have ⟨Return (boolean_value False); Guard e env' search # K'⟩ ⟶[head_step p] ⟨Matching search []; K'⟩
+      by (rule head_step.intros(94))
+    ultimately show ?case
+      using value result by (cases b) simp
+  next
+    case (eq8 w group env' binds' order' K')
+    have symbol: group_symbol group = group_symbol group
+      by simp
+    show ?case
+      using binding_view_sound[OF symbol] eq8 by simp
+  qed auto
+
+  /// An exception raised to the frame of a match or a `try`.
+  fun raise_handler : value α → symbol → cases α → environment α → stack α → maybe (configuration α) where
+    raise_handler v (Expression (Match location)) cases env K =
+      Just ⟨Matching (mk_case_search (Expression (Match location)) ValueCases (Exception v) cases env) []; K⟩ |
+    raise_handler v (Expression Try) cases env K =
+      Just ⟨Matching (mk_case_search (Expression Try) ExceptionCases (Normal v) cases env) []; K⟩ |
+    raise_handler v sym cases env K = Nothing
+
+  /// The head steps of an exception raised to a frame: a handler's cases
+  /// searched, or the frame unwound.
+  fun raise_frame : value α → frame α → stack α → maybe (configuration α) where
+    raise_frame v (Handler sym cases env) K = raise_handler v sym cases env K |
+    raise_frame v (Forcing b) K = Nothing |
+    raise_frame v (JoinWrite b) K = Nothing |
+    raise_frame v (DeepHandler value exception effect) K = Nothing |
+    raise_frame v (JoinStore b) K = Nothing |
+    raise_frame v f K = Just ⟨Raise v; K⟩
+
+  /// An exception raised to a frame takes a head step.
+  lemma raise_frame_sound:
+      fixes α : {eq}
+    assumes raise_frame v f K = Just y
+      shows ⟨Raise v; f # K⟩ ⟶[head_step p] y
+  using assms
+  proof (induct v f K rule: raise_frame.induct)
+    case (eq1 w sym cases env K')
+    then show ?case
+      by (induct w sym cases env K' rule: raise_handler.induct) (auto intro: head_step.intros)
+  qed (auto intro: head_step.intros)
+
+  /// The head steps that combine the values of a node's strict subterms.
+  section Combination
+
+  /// Whether a tag is that of an extension constructor.
+  fun extension_test : constructor_tag → bool where
+    extension_test ConstantExtension = True |
+    extension_test BoxedExtension = True |
+    extension_test tag = False
+
+  /// The test of a tag holds exactly of the tags of extension
+  /// constructors.
+  lemma extension_test_iff:
+    shows extension_test tag = True ⇔ extension_tag tag
+  by (cases tag) auto
+
+  /// Whether a field is immutable.
+  fun immutable_flag : mutability → bool where
+    immutable_flag Immutable = True |
+    immutable_flag Mutable = False
+
+  /// The test of a field holds exactly of the immutable fields.
+  lemma immutable_flag_iff:
+    shows lift (immutable_flag m) ⇔ m = Immutable
+  by (cases m) auto
+
+  /// The value of an extension constructor from its slot and arguments.
+  fun extension_constructed : list (value α) → stack α → maybe (configuration α) where
+    extension_constructed (ExtensionSlot b # vs) K = Just ⟨Return (Structured (ExtensionShape b) vs); K⟩ |
+    extension_constructed vs K = Nothing
+
+  /// An extension constructor applied is built on the slot computed first.
+  lemma extension_constructed_eq_just:
+    shows extension_constructed vs K = Just y ⇔
+      ∃b ws. vs = ExtensionSlot b # ws ∧ y = ⟨Return (Structured (ExtensionShape b) ws); K⟩
+  by (induct vs K rule: extension_constructed.induct) auto
+
+  /// The field of a record read.
+  fun field_value : label_reference → stack α → list (value α) → maybe (configuration α) where
+    field_value label K [Structured form ws] = Maybe.map (λw. ⟨Return w; K⟩) (nth ws (label_position label)) |
+    field_value label K vs = Nothing
+
+  /// The copy of an immutable record with fields replaced.
+  fun record_updated : list label_reference → stack α → list (value α) → maybe (configuration α) where
+    record_updated labels K (Structured (RecordShape representation names) ws # us) =
+      Just ⟨Return (Structured (RecordShape representation names) (replace_fields ws labels us)); K⟩ |
+    record_updated labels K vs = Nothing
+
+  /// A total application: the function applied to the values of its
+  /// arguments.
+  fun applied : list (term α) → stack α → list (value α) → maybe (configuration α) where
+    applied arguments K (f # vs) = if length vs == length arguments then Just ⟨Applying f vs; K⟩ else Nothing |
+    applied arguments K [] = Nothing
+
+  /// The slot of `[%extension_constructor C]`.
+  fun slot_returned : stack α → list (value α) → maybe (configuration α) where
+    slot_returned K [ExtensionSlot b] = Just ⟨Return (ExtensionSlot b); K⟩ |
+    slot_returned K vs = Nothing
+
+  /// The slot of an extension constructor is the one value gathered.
+  lemma slot_returned_eq_just:
+    shows slot_returned K vs = Just y ⇔ ∃b. vs = [ExtensionSlot b] ∧ y = ⟨Return (ExtensionSlot b); K⟩
+  by (induct K vs rule: slot_returned.induct) auto
+
+  /// The branch of a conditional that a Boolean selects.
+  fun branch : bool → term α → term α → term α where
+    branch True first second = first |
+    branch False first second = second
+
+  /// The step of `if c then e` by the condition's value.
+  fun one_armed : bool → term α → environment α → stack α → configuration α where
+    one_armed True e env K = ⟨Evaluating e env; K⟩ |
+    one_armed False e env K = ⟨Return unit_value; K⟩
+
+  /// The step of `while c do e done` by the condition's value.
+  fun loop_next : bool → term α → term α → environment α → stack α → configuration α where
+    loop_next True c e env K = ⟨Evaluating (sequence e (while_loop c e)) env; K⟩ |
+    loop_next False c e env K = ⟨Return unit_value; K⟩
+
+  /// The step of `assert` by the condition's value.
+  fun assertion_next : stack α → bool → maybe (configuration α) where
+    assertion_next K True = Just ⟨Return unit_value; K⟩ |
+    assertion_next K False = Nothing
+
+  /// The head steps that combine the values of the strict subterms of a
+  /// node, from its symbol and subterms.
+  fun combine_node : term α → environment α → list (value α) → stack α → symbol → list (term α) → maybe (configuration α) where
+    combine_node t env vs K (Expression (Tuple labels)) ts = Just ⟨Return (Structured TupleShape vs); K⟩ |
+    combine_node t env vs K (Expression (Construct c)) ts =
+      if extension_test (constructor_tag c) then extension_constructed vs K
+      else Just ⟨Return (Structured (ConstructorShape c) vs); K⟩ |
+    combine_node t env vs K (Expression (Variant tag False)) [] = Just ⟨Return (Structured (VariantShape tag) vs); K⟩ |
+    combine_node t env vs K (Expression (Variant tag True)) [e] = Just ⟨Return (Structured (VariantShape tag) vs); K⟩ |
+    combine_node t env vs K (Expression (Record labels)) ts =
+      if allb (λlabel. immutable_flag (label_mutability label)) labels then
+        Just ⟨Return (Structured (RecordShape (labels_representation labels) [label_name label | label ← labels]) vs); K⟩
+      else Nothing |
+    combine_node t env vs K (Expression IfThenElse) [c; e₁; e₂] =
+      Maybe.map (λb. ⟨Evaluating (branch b e₁ e₂) env; K⟩) (single_truth vs) |
+    combine_node t env vs K (Expression IfThenElse) [c; e] = Maybe.map (λb. one_armed b e env K) (single_truth vs) |
+    combine_node t env vs K (Expression Sequence) [e₁; e₂] = Maybe.map (λv. ⟨Evaluating e₂ env; K⟩) (single_entry vs) |
+    combine_node t env vs K (Expression While) [c; e] = Maybe.map (λb. loop_next b c e env K) (single_truth vs) |
+    combine_node t env vs K (Expression (Assert location)) [e] = Maybe.bind (single_truth vs) (assertion_next K) |
+    combine_node t env vs K (Expression (Field label)) [e] = field_value label K vs |
+    combine_node t env vs K (Expression (RecordUpdate all_labels labels)) (r # fields) = record_updated labels K vs |
+    combine_node t env vs K (Expression Apply) (f # arguments) = applied arguments K vs |
+    combine_node t env vs K (Expression ExtensionConstructor) [path] = slot_returned K vs |
+    combine_node t env vs K sym ts = Nothing
+
+  /// Combining the values of a node's strict subterms takes a head step.
+  lemma combine_node_sound:
+      fixes α : {eq}
+    assumes t = node sym ts
+        and combine_node t env vs K sym ts = Just y
+      shows ⟨Combining t env vs; K⟩ ⟶[head_step p] y
+  using assms
+  proof (induct t env vs K sym ts rule: combine_node.induct)
+    case (eq1 u env' ws K' labels ts')
+    then have u = tuple_expression labels ts'
+      by (simp add: tuple_expression.def)
+    then show ?case
+      using eq1 by (auto intro: head_step.intros)
+  next
+    case (eq2 u env' ws K' c ts')
+    then have whole: u = construct_expression c ts'
+      by (simp add: construct_expression.def)
+    show ?case
+    proof (cases extension_test (constructor_tag c))
+      case True
+      then have extension: extension_tag (constructor_tag c)
+        by (simp add: extension_test_iff)
+      obtain b vs' where slots: ws = ExtensionSlot b # vs'
+                     and result: y = ⟨Return (Structured (ExtensionShape b) vs'); K'⟩
+        using eq2 True by (auto simp: extension_constructed_eq_just)
+      have ⟨Combining (construct_expression c ts') env' (ExtensionSlot b # vs'); K'⟩ ⟶[head_step p]
+          ⟨Return (Structured (ExtensionShape b) vs'); K'⟩
+        using extension by (rule head_step.intros(21))
+      then show ?thesis
+        using whole slots result by simp
+    next
+      case False
+      then have ¬extension_tag (constructor_tag c)
+        using extension_test_iff[of (constructor_tag c)] by auto
+      then show ?thesis
+        using eq2 whole False by (auto intro: head_step.intros)
+    qed
+  next
+    case (eq3 u env' ws K' tag)
+    have ⟨Combining (variant_expression tag Nothing) env' ws; K'⟩ ⟶[head_step p] ⟨Return (Structured (VariantShape tag) ws); K'⟩
+      by (rule head_step.intros(22))
+    then show ?case
+      using eq3 by simp
+  next
+    case (eq4 u env' ws K' tag e)
+    have ⟨Combining (variant_expression tag (Just e)) env' ws; K'⟩ ⟶[head_step p] ⟨Return (Structured (VariantShape tag) ws); K'⟩
+      by (rule head_step.intros(22))
+    then show ?case
+      using eq4 by simp
+  next
+    case (eq5 u env' ws K' labels ts')
+    then have whole: u = record_expression labels ts'
+      by (simp add: record_expression.def)
+    have tested: allb (λlabel. immutable_flag (label_mutability label)) labels = True
+      using eq5 by (cases allb (λlabel. immutable_flag (label_mutability label)) labels) auto
+    have every: ∀label. label ∈ labels ⇒ lift (immutable_flag (label_mutability label))
+      using tested by (simp only: true_iff allb_member)
+    have ∀label ← labels. label_mutability label = Immutable
+      using every by (simp add: all_member immutable_flag_iff)
+    then show ?case
+      using eq5 whole tested by (auto intro: head_step.intros)
+  next
+    case (eq6 u env' ws K' c e₁ e₂)
+    then obtain b where truth: single_truth ws = Just b
+                    and result: y = ⟨Evaluating (branch b e₁ e₂) env'; K'⟩
+      by auto
+    have whole: u = if_then_else c e₁ e₂
+      using eq6 by (simp add: if_then_else.def)
+    have ⟨Combining (if_then_else c e₁ e₂) env' [boolean_value True]; K'⟩ ⟶[head_step p] ⟨Evaluating e₁ env'; K'⟩
+      by (rule head_step.intros(24))
+    moreover have ⟨Combining (if_then_else c e₁ e₂) env' [boolean_value False]; K'⟩ ⟶[head_step p] ⟨Evaluating e₂ env'; K'⟩
+      by (rule head_step.intros(25))
+    ultimately show ?case
+      using whole single_truth_sound[OF truth] result by (cases b) simp
+  next
+    case (eq7 u env' ws K' c e)
+    then obtain b where truth: single_truth ws = Just b
+                    and result: y = one_armed b e env' K'
+      by auto
+    have whole: u = if_then c e
+      using eq7 by (simp add: if_then.def)
+    have ⟨Combining (if_then c e) env' [boolean_value True]; K'⟩ ⟶[head_step p] ⟨Evaluating e env'; K'⟩
+      by (rule head_step.intros(30))
+    moreover have ⟨Combining (if_then c e) env' [boolean_value False]; K'⟩ ⟶[head_step p] ⟨Return unit_value; K'⟩
+      by (rule head_step.intros(31))
+    ultimately show ?case
+      using whole single_truth_sound[OF truth] result by (cases b) simp
+  next
+    case (eq8 u env' ws K' e₁ e₂)
+    then have u = sequence e₁ e₂
+      by (simp add: sequence.def)
+    then show ?case
+      using eq8 by (auto intro: head_step.intros)
+  next
+    case (eq9 u env' ws K' c e)
+    then obtain b where truth: single_truth ws = Just b
+                    and result: y = loop_next b c e env' K'
+      by auto
+    have whole: u = while_loop c e
+      using eq9 by (simp add: while_loop.def)
+    have ⟨Combining (while_loop c e) env' [boolean_value True]; K'⟩ ⟶[head_step p] ⟨Evaluating (sequence e (while_loop c e)) env'; K'⟩
+      by (rule head_step.intros(33))
+    moreover have ⟨Combining (while_loop c e) env' [boolean_value False]; K'⟩ ⟶[head_step p] ⟨Return unit_value; K'⟩
+      by (rule head_step.intros(34))
+    ultimately show ?case
+      using whole single_truth_sound[OF truth] result by (cases b) simp
+  next
+    case (eq10 u env' ws K' location e)
+    then obtain b where truth: single_truth ws = Just b
+                    and result: assertion_next K' b = Just y
+      by auto
+    have whole: u = assertion location e
+      using eq10 by (simp add: assertion.def)
+    have ⟨Combining (assertion location e) env' [boolean_value True]; K'⟩ ⟶[head_step p] ⟨Return unit_value; K'⟩
+      by (rule head_step.intros(18))
+    then show ?case
+      using whole single_truth_sound[OF truth] result by (cases b) simp
+  next
+    case (eq11 u env' ws K' label e)
+    then have u = field_access label e
+      by (simp add: field_access.def)
+    then show ?case
+      using eq11 by (induct label K' ws rule: field_value.induct) (auto intro: head_step.intros)
+  next
+    case (eq12 u env' ws K' all_labels labels r fields)
+    then have u = record_update all_labels labels r fields
+      by (simp add: record_update.def)
+    then show ?case
+      using eq12 by (induct labels K' ws rule: record_updated.induct) (auto intro: head_step.intros)
+  next
+    case (eq13 u env' ws K' f arguments)
+    then have whole: u = application f arguments
+      by (simp add: application.def)
+    show ?case
+      using eq13 whole
+    proof (induct arguments K' ws rule: applied.induct)
+      case (eq1 arguments' K'' g vs')
+      then show ?case
+        by (cases length vs' == length arguments') (auto intro: head_step.intros)
+    qed auto
+  next
+    case (eq14 u env' ws K' path)
+    then have whole: u = extension_constructor_expression path
+      by (simp add: extension_constructor_expression.def)
+    obtain b where slot: ws = [ExtensionSlot b]
+               and result: y = ⟨Return (ExtensionSlot b); K'⟩
+      using eq14 by (auto simp: slot_returned_eq_just)
+    have ⟨Combining (extension_constructor_expression path) env' [ExtensionSlot b]; K'⟩ ⟶[head_step p]
+        ⟨Return (ExtensionSlot b); K'⟩
+      by (rule head_step.intros(19))
+    then show ?case
+      using whole slot result by simp
+  qed auto
+
+  /// The head steps that apply a function and call a primitive.
+  section Application
+
+  /// An optional parameter applied to `Some w`, which it takes as `w`, or to
+  /// `None`, for which it evaluates its default.
+  fun optional_next :
+      environment α → list (value α) → stack α → argument_label → source_location → term α → term α →
+        maybe (maybe (value α)) → maybe (configuration α) where
+    optional_next env vs K label location default_value body (Just (Just w)) =
+      Just ⟨Applying (Closure env (function_expression (parameter label location body))) (w # vs); K⟩ |
+    optional_next env vs K label location default_value body (Just Nothing) =
+      Just ⟨Evaluating default_value env; Defaulting (Closure env (function_expression (parameter label location body))) vs # K⟩ |
+    optional_next env vs K label location default_value body Nothing = Nothing
+
+  /// A closure applied to a first argument, from the view of its chain of
+  /// parameters: the parameter's pattern or the function's cases matched
+  /// against the argument.
+  fun parameter_application :
+      eq α ⇒ (list α → α) → environment α → value α → list (value α) → stack α → symbol → list (term α) →
+        maybe (configuration α) where
+    parameter_application avoid env v vs K (Component (Parameter label location False)) [body] =
+      bind_pair (opened_scope avoid body) (λxs ts.
+        bind_pair (pair_entries ts) (λcase_pattern c.
+          Just ⟨Matching
+              (mk_case_search (Component (Parameter label location False)) ValueCases (Normal v)
+                [clause xs case_pattern Nothing c] env) [];
+            remaining vs K⟩)) |
+    parameter_application avoid env v vs K (Component (Parameter label location True)) [default_value; body] =
+      optional_next env vs K label location default_value body (optional_argument v) |
+    parameter_application avoid env v vs K (Component (FunctionCases location)) cases =
+      Just ⟨Matching (mk_case_search (Component (FunctionCases location)) ValueCases (Normal v) cases env) [];
+        remaining vs K⟩ |
+    parameter_application avoid env v vs K sym ts = Nothing
+
+  /// A closure applied to a first argument takes a head step.
+  lemma parameter_application_sound:
+      fixes α : {eq}
+    assumes chain = node sym ts
+        and parameter_application avoid env v vs K sym ts = Just y
+      shows ⟨Applying (Closure env (function_expression chain)) (v # vs); K⟩ ⟶[head_step p] y
+  using assms
+  proof (induct avoid env v vs K sym ts rule: parameter_application.induct)
+    case (eq1 choose env' w ws K' label location body)
+    then obtain xs case_pattern c where opened: opened_scope choose body = Just (xs, [case_pattern; c])
+                               and result:
+                                 y = ⟨Matching
+                                       (mk_case_search (Component (Parameter label location False)) ValueCases
+                                         (Normal w) [clause xs case_pattern Nothing c] env') [];
+                                     remaining ws K'⟩
+      by auto
+    have chain = parameter label location (scope xs [case_pattern; c])
+      using eq1 opened_scope_sound[OF opened] by (simp add: parameter.def)
+    then show ?case
+      using result by (auto intro: head_step.intros)
+  next
+    case (eq2 choose env' w ws K' label location default_value body)
+    then have whole: chain = optional_parameter label location default_value body
+      by (simp add: optional_parameter.def)
+    show ?case
+    proof (cases optional_argument w)
+      case Nothing
+      then show ?thesis
+        using eq2 by simp
+    next
+      case (Just argument)
+      then show ?thesis
+      proof (cases argument)
+        case Nothing
+        then have optional_argument w = Just Nothing
+          using ‹optional_argument w = Just argument› by simp
+        then have value: w = Structured (ConstructorShape none_constructor) []
+          by (rule optional_argument_none)
+        have ⟨Applying (Closure env' (function_expression (optional_parameter label location default_value body)))
+            (none_value # ws); K'⟩ ⟶[head_step p]
+              ⟨Evaluating default_value env';
+                Defaulting (Closure env' (function_expression (parameter label location body))) ws # K'⟩
+          by (rule head_step.intros(71))
+        then show ?thesis
+          using eq2 whole ‹optional_argument w = Just argument› Nothing value by (simp add: none_value.def)
+      next
+        case (Just w')
+        then have optional_argument w = Just (Just w')
+          using ‹optional_argument w = Just argument› by simp
+        then have value: w = Structured (ConstructorShape some_constructor) [w']
+          by (rule optional_argument_some)
+        have ⟨Applying (Closure env' (function_expression (optional_parameter label location default_value body)))
+            (some_value w' # ws); K'⟩ ⟶[head_step p]
+              ⟨Applying (Closure env' (function_expression (parameter label location body))) (w' # ws); K'⟩
+          by (rule head_step.intros(70))
+        then show ?thesis
+          using eq2 whole ‹optional_argument w = Just argument› Just value by (simp add: some_value.def)
+      qed
+    qed
+  next
+    case (eq3 choose env' w ws K' location cases)
+    then have chain = function_cases location cases
+      by (simp add: function_cases.def)
+    then show ?case
+      using eq3 by (auto intro: head_step.intros)
+  qed auto
+
+  /// A closure applied to a first argument, from the view of its function.
+  fun closure_application :
+      eq α ⇒ (list α → α) → environment α → value α → list (value α) → stack α → symbol → list (term α) →
+        maybe (configuration α) where
+    closure_application avoid env v vs K (Expression Function) [chain] =
+      bind_pair (spine chain) (parameter_application avoid env v vs K) |
+    closure_application avoid env v vs K sym ts = Nothing
+
+  /// The head steps that apply a value to arguments.
+  fun apply_value : eq α ⇒ (list α → α) → value α → list (value α) → stack α → maybe (configuration α) where
+    apply_value avoid (External primitive kind) vs K =
+      if length vs == primitive_arity primitive then Just ⟨Calling (primitive_name primitive) vs; Declaring kind # K⟩
+      else Nothing |
+    apply_value avoid (Closure env lambda) (v # vs) K = bind_pair (spine lambda) (closure_application avoid env v vs K) |
+    apply_value avoid (RecursiveClosure env group i) vs K =
+      bind_pair (opened_scope avoid group) (λnames definitions.
+        Maybe.map (λd. ⟨Applying (Closure (env ++ recursive_bindings env group 0 names) d) vs; K⟩) (nth definitions i)) |
+    apply_value avoid f vs K = Nothing
+
+  /// A value applied to arguments takes a head step.
+  lemma apply_value_sound:
+      fixes α : {eq}
+    assumes apply_value avoid f vs K = Just y
+      shows ⟨Applying f vs; K⟩ ⟶[head_step p] y
+  using assms
+  proof (induct avoid f vs K rule: apply_value.induct)
+    case (eq1 choose primitive kind ws K')
+    then have arity: length ws = primitive_arity primitive
+      by (cases length ws == primitive_arity primitive) auto
+    then have result: y = ⟨Calling (primitive_name primitive) ws; Declaring kind # K'⟩
+      using eq1 by simp
+    have ⟨Applying (External primitive kind) ws; K'⟩ ⟶[head_step p]
+        ⟨Calling (primitive_name primitive) ws; Declaring kind # K'⟩
+      using arity by (rule head_step.intros(59))
+    then show ?case
+      using result by simp
+  next
+    case (eq2 choose env lambda w ws K')
+    then obtain sym ts where view: spine lambda = Just (sym, ts)
+                         and stepped: closure_application choose env w ws K' sym ts = Just y
+      by auto
+    have lambda = node sym ts
+      using view by (simp add: spine_node)
+    then show ?case
+      using stepped
+    proof (induct choose env w ws K' sym ts rule: closure_application.induct)
+      case (eq1 choose' env' w' ws' K'' chain)
+      then obtain sym' ts' where chain_view: spine chain = Just (sym', ts')
+                             and applied: parameter_application choose' env' w' ws' K'' sym' ts' = Just y
+        by auto
+      have lambda: lambda = function_expression chain
+        using eq1 by (simp add: function_expression.def)
+      have chain = node sym' ts'
+        using chain_view by (simp add: spine_node)
+      then show ?case
+        using parameter_application_sound[OF this applied] lambda by simp
+    qed auto
+  next
+    case (eq3 choose env group i ws K')
+    then obtain names definitions d where opened: opened_scope choose group = Just (names, definitions)
+                                      and definition: nth definitions i = Just d
+                                      and result:
+                                        y = ⟨Applying (Closure (env ++ recursive_bindings env group 0 names) d) ws; K'⟩
+      by auto
+    have scoped: group = scope names definitions
+      using opened by (rule opened_scope_sound)
+    have ⟨Applying (RecursiveClosure env (scope names definitions) i) ws; K'⟩ ⟶[head_step p]
+        ⟨Applying (Closure (env ++ recursive_bindings env (scope names definitions) 0 names) d) ws; K'⟩
+      using definition by (rule head_step.intros(74))
+    then show ?case
+      using scoped result by simp
+  qed auto
+
+  /// The head steps that call a primitive: `%raise` and its kin raise their
+  /// argument, and the arithmetic of `int` returns its value.
+  def call_next : string → list (value α) → stack α → maybe (configuration α) where
+    call_next text vs K =
+      if text == "%raise" || text == "%reraise" || text == "%raise_notrace" then
+        Maybe.map (λv. ⟨Raise v; K⟩) (single_entry vs)
+      else Maybe.map (λv. ⟨Return v; K⟩) (pure_answer text vs)
+
+  /// A primitive called takes a head step.
+  lemma call_next_sound:
+      fixes α : {eq}
+    assumes call_next text vs K = Just y
+      shows ⟨Calling text vs; K⟩ ⟶[head_step p] y
+  proof (cases (text == "%raise" || text == "%reraise" || text == "%raise_notrace"))
+    case True
+    then have raising: text = "%raise" ∨ text = "%reraise" ∨ text = "%raise_notrace"
+      by (simp only: true_iff lift_disjunction lift_equal)
+    obtain v where single: vs = [v]
+               and result: y = ⟨Raise v; K⟩
+      using assms True by (auto simp: call_next.def)
+    have ⟨Calling text [v]; K⟩ ⟶[head_step p] ⟨Raise v; K⟩
+      using raising by (rule head_step.intros(96))
+    then show ?thesis
+      using single result by simp
+  next
+    case False
+    then obtain v where answer: pure_answer text vs = Just v
+                    and result: y = ⟨Return v; K⟩
+      using assms by (auto simp: call_next.def)
+    have ⟨Calling text vs; K⟩ ⟶[head_step p] ⟨Return v; K⟩
+      using pure_answer_sound[OF answer] by (rule head_step.intros(49))
+    then show ?thesis
+      using result by simp
+  qed
+
+  /// The interpreter of head steps.
+  section Head steps
+
+  /// One head step of a configuration, under the evaluation policy `p`,
+  /// opening binders at the names that `avoid` chooses for the free names
+  /// of the term opened; `Nothing` for a configuration outside the fragment
+  /// interpreted, or stuck.
+  fun head_next : eq α ⇒ policy α → (list α → α) → configuration α → maybe (configuration α) where
+    head_next p avoid ⟨Evaluating t env; K⟩ = evaluate_next p avoid t env K |
+    head_next p avoid ⟨Return v; f # K⟩ = return_frame v f K |
+    head_next p avoid ⟨Raise v; f # K⟩ = raise_frame v f K |
+    head_next p avoid ⟨Combining t env vs; K⟩ = bind_pair (spine t) (combine_node t env vs K) |
+    head_next p avoid ⟨Applying f vs; K⟩ = apply_value avoid f vs K |
+    head_next p avoid ⟨Calling text vs; K⟩ = call_next text vs K |
+    head_next p avoid c = Nothing
+
+  /// The interpreter is sound: a configuration it computes is a head step
+  /// of the configuration given, under the same policy.
+  theorem head_next_sound:
+      fixes α : {eq}
+    assumes head_next p avoid c = Just c'
+      shows c ⟶[head_step p] c'
+  using assms
+  proof (induct p avoid c rule: head_next.induct)
+    case (eq1 q choose t env K)
+    then have evaluate_next q choose t env K = Just c'
+      by simp
+    then show ?case
+      by (rule evaluate_next_sound)
+  next
+    case (eq2 q choose v f K)
+    then have return_frame v f K = Just c'
+      by simp
+    then show ?case
+      by (rule return_frame_sound)
+  next
+    case (eq3 q choose v f K)
+    then have raise_frame v f K = Just c'
+      by simp
+    then show ?case
+      by (rule raise_frame_sound)
+  next
+    case (eq4 q choose t env vs K)
+    then obtain sym ts where view: spine t = Just (sym, ts)
+                         and combined: combine_node t env vs K sym ts = Just c'
+      by auto
+    then show ?case
+      using combine_node_sound by (simp add: spine_node)
+  next
+    case (eq5 q choose f vs K)
+    then have apply_value choose f vs K = Just c'
+      by simp
+    then show ?case
+      by (rule apply_value_sound)
+  next
+    case (eq6 q choose text vs K)
+    then have call_next text vs K = Just c'
+      by simp
+    then show ?case
+      by (rule call_next_sound)
+  qed auto
+
+  /// At most `n` head steps of a configuration, stopping early at one that
+  /// the interpreter leaves.
+  fun head_run : eq α ⇒ policy α → (list α → α) → ℕ → configuration α → configuration α where
+    head_run p avoid Zero c = c |
+    head_run p avoid (Suc n) c = (case head_next p avoid c of Nothing ⇒ c | Just c' ⇒ head_run p avoid n c')
+
+  /// A run of the interpreter is a sequence of head steps.
+  theorem head_run_sound:
+    fixes α : {eq}
+    shows (head_step p)∗ c (head_run p avoid n c)
+  proof (induct n arbitrary: c)
+    case Zero
+    show ?case
+      by simp
+  next
+    case (Suc m)
+    show ?case
+    proof
+      fix d
+      show (head_step p)∗ d (head_run p avoid (Suc m) d)
+      proof (cases head_next p avoid d)
+        case Nothing
+        then show ?thesis
+          by simp
+      next
+        case (Just d')
+        then have step: d ⟶[head_step p] d'
+          by (rule head_next_sound)
+        have rest: (head_step p)∗ d' (head_run p avoid m d')
+          using Suc by blast
+        show ?thesis
+          using closure_step[OF step rest] Just by simp
+      qed
+    qed
+  qed
+
+  /// At most `n` head steps of a closed expression, from the empty
+  /// environment and the empty stack.
+  def closed_run : eq α ⇒ policy α → (list α → α) → ℕ → term α → configuration α where
+    closed_run p avoid n e = head_run p avoid n ⟨Evaluating e []; []⟩
+
+  /// The integer that a configuration returns with no frame left, if any.
+  fun returned_integer : configuration α → maybe ℤ where
+    returned_integer ⟨Return (Integer n); []⟩ = Just n |
+    returned_integer c = Nothing
+end
+
+/// Closed programs run by the interpreter, with the results that OCaml
+/// 5.5.1 prints for them.
+section Runs
+
+/// A name longer than each of the names given, and so none of them: the
+/// choice of bound names for the runs.
+def longer_name : list name → name where
+  longer_name names = "_" ++ List.concat names
+
+/// Left-to-right evaluation, with no racy fields, the order in which the
+/// runs are traced.
+def run_policy : policy name where
+  run_policy = left_to_right_policy (λlabel. False) (λv. mk_closure_block [] [] [])
+
+/// The policy of the runs is lawful: it lays every functional value out as
+/// an empty block.
+lemma lawful_run_policy:
+  shows lawful_policy run_policy
+by (simp add: run_policy.def faithful_empty_layout)
+
+context includes MachineNotation where
+  /// A pair of local expressions evaluates to the tuple of their two environment bindings.
+  lemma tuple_variables_ready:
+      fixes env : environment name
+        and a b : name
+    assumes left: atom_value env a = Just x
+        and right: atom_value env b = Just y
+      shows (head_step run_policy)∗ ⟨Evaluating (unlabelled_tuple [local_value a; local_value b]) env; K⟩
+        ⟨Return (Structured TupleShape [x; y]); K⟩
+  proof -
+    let ?e = unlabelled_tuple [local_value a; local_value b]
+    let ?first = Gather ?e env [] [0; 1] # K
+    let ?second = Gather ?e env [(0, x)] [1] # K
+    have start: head_run run_policy longer_name 2 ⟨Evaluating ?e env; K⟩ = ⟨Evaluating (Named.var a) env; ?first⟩
+      by compute
+    have next_operand: head_run run_policy longer_name 2 ⟨Return x; ?first⟩ = ⟨Evaluating (Named.var b) env; ?second⟩
+      by compute
+    have call: head_run run_policy longer_name 2 ⟨Return y; ?second⟩ = ⟨Return (Structured TupleShape [x; y]); K⟩
+      by compute
+    have first: (head_step run_policy)∗ ⟨Evaluating ?e env; K⟩ ⟨Evaluating (Named.var a) env; ?first⟩
+      using head_run_sound[where p = run_policy and avoid = longer_name and n = 2 and c = ⟨Evaluating ?e env; K⟩]
+      by (simp only: start)
+    have second: (head_step run_policy)∗ ⟨Return x; ?first⟩ ⟨Evaluating (Named.var b) env; ?second⟩
+      using head_run_sound[where p = run_policy and avoid = longer_name and n = 2 and c = ⟨Return x; ?first⟩]
+      by (simp only: next_operand)
+    have third: (head_step run_policy)∗ ⟨Return y; ?second⟩ ⟨Return (Structured TupleShape [x; y]); K⟩
+      using head_run_sound[where p = run_policy and avoid = longer_name and n = 2 and c = ⟨Return y; ?second⟩]
+      by (simp only: call)
+    have read_left: head_step run_policy ⟨Evaluating (Named.var a) env; ?first⟩ ⟨Return x; ?first⟩
+      by (rule head_step.intros(1)[OF left])
+    have read_right: head_step run_policy ⟨Evaluating (Named.var b) env; ?second⟩ ⟨Return y; ?second⟩
+      by (rule head_step.intros(1)[OF right])
+    show ?thesis
+      by (rule closure_trans[OF first]; rule closure_step[OF read_left]; rule closure_trans[OF second];
+        rule closure_step[OF read_right third])
+  qed
+
+  /// A ready physical-equality call receives the values bound to its two local
+  /// operands and preserves the caller's continuation and environment.
+  lemma physical_variables_ready:
+      fixes env : environment name
+        and a b : name
+    assumes left: atom_value env a = Just x
+        and right: atom_value env b = Just y
+      shows (head_step run_policy)∗ ⟨Evaluating (physical_equal (local_value a) (local_value b)) env; K⟩
+        ⟨Calling "%eq" [x; y]; Declaring OtherKind # K⟩
+  proof -
+    let ?e = physical_equal (local_value a) (local_value b)
+    let ?external = External (compiler_primitive "%eq" 2) OtherKind
+    let ?first = Gather ?e env [(0, ?external)] [1; 2] # K
+    let ?second = Gather ?e env [(1, x); (0, ?external)] [2] # K
+    have start: head_run run_policy longer_name 5 ⟨Evaluating ?e env; K⟩ = ⟨Evaluating (Named.var a) env; ?first⟩
+      by compute
+    have next_operand: head_run run_policy longer_name 3 ⟨Return x; ?first⟩ = ⟨Evaluating (Named.var b) env; ?second⟩
+      by compute
+    have call: head_run run_policy longer_name 3 ⟨Return y; ?second⟩ = ⟨Calling "%eq" [x; y]; Declaring OtherKind # K⟩
+      by compute
+    have first: (head_step run_policy)∗ ⟨Evaluating ?e env; K⟩ ⟨Evaluating (Named.var a) env; ?first⟩
+      using head_run_sound[where p = run_policy and avoid = longer_name and n = 5 and c = ⟨Evaluating ?e env; K⟩]
+      by (simp only: start)
+    have second: (head_step run_policy)∗ ⟨Return x; ?first⟩ ⟨Evaluating (Named.var b) env; ?second⟩
+      using head_run_sound[where p = run_policy and avoid = longer_name and n = 3 and c = ⟨Return x; ?first⟩]
+      by (simp only: next_operand)
+    have third: (head_step run_policy)∗ ⟨Return y; ?second⟩ ⟨Calling "%eq" [x; y]; Declaring OtherKind # K⟩
+      using head_run_sound[where p = run_policy and avoid = longer_name and n = 3 and c = ⟨Return y; ?second⟩]
+      by (simp only: call)
+    have read_left: head_step run_policy ⟨Evaluating (Named.var a) env; ?first⟩ ⟨Return x; ?first⟩
+      by (rule head_step.intros(1)[OF left])
+    have read_right: head_step run_policy ⟨Evaluating (Named.var b) env; ?second⟩ ⟨Return y; ?second⟩
+      by (rule head_step.intros(1)[OF right])
+    show ?thesis
+      by (rule closure_trans[OF first]; rule closure_step[OF read_left]; rule closure_trans[OF second];
+        rule closure_step[OF read_right third])
+  qed
+end
+
+context includes OCamlNotation where
+  /// `(1 + 2) * 3 - 4` evaluates to `5`.
+  example arithmetic_run:
+    shows returned_integer (closed_run run_policy longer_name 40 ((1 + 2) * 3 - 4)) = Just 5
+  by compute
+
+  /// `if true then 6 * 7 else 0` evaluates to `42`.
+  example conditional_run:
+    shows returned_integer (closed_run run_policy longer_name 40 (if true then 6 * 7 else 0)) = Just 42
+  by compute
+
+  /// Arithmetic on `int` wraps around: `max_int + 1` is `min_int`.
+  example overflow_run:
+    shows returned_integer (closed_run run_policy longer_name 40 (4611686018427387903 + 1)) = Just (-4611686018427387904)
+  by compute
+end

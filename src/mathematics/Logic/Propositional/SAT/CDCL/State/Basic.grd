@@ -1,0 +1,446 @@
+/// The state of the CDCL engine: the assignment and its trail, the clauses,
+/// the heuristics and the proof log, in one record threaded linearly.
+///
+/// The variables are `0`, …, `n - 1` and literals are their codes
+/// ([`theory@Logic.Propositional.SAT.CDCL.Literal`]). Arrays indexed by
+/// literal have `2n` entries, arrays indexed by variable have `n`, and arrays
+/// indexed by decision level have `n + 1`, since at most `n` levels are open.
+/// Every entry is a natural, a Boolean or a `truth`, so the arrays hold
+/// immediates.
+///
+/// The *trail* lists the true literals in the order in which they were
+/// assigned: they are the first [`assigned`] entries of [`trail`], whose
+/// length is `n`. Decision level `k` begins at trail position `control[k]`.
+/// An assigned variable has a level, a trail position and a *reason*:
+///
+/// | Reason | Meaning |
+/// | --- | --- |
+/// | `0` | a decision, or a root-level literal with a unit clause in the log |
+/// | `1` | assigned by a theory that has not explained it yet |
+/// | `r ≥ 2` | propagated by the clause at arena reference `r` |
+///
+/// The watches of the literals below [`propagated`] on the trail have been
+/// visited, and [`saved`] keeps the literals that the last backjump after a
+/// conflict unassigned, with their reasons, for propagation to replay. The
+/// literals below [`fixed`] are root-level literals whose unit
+/// clauses are in the log, with the identifiers in [`units`]; their reasons
+/// are `0`, so no root-level literal depends on a clause that reduction may
+/// delete.
+///
+/// Clause identifiers are those of the LRAT checker
+/// (`Logic.Propositional.CNF.Proof.LRAT`): the input clauses are `0`, …,
+/// `m - 1`, and [`next_id`] identifies the next clause added. Conflict
+/// analysis keeps its marks on the variables and per-level stamps, so that
+/// clearing them costs time in the number of variables it marked
+/// ([`touched`]) rather than in `n`. The fields from [`mode`] to
+/// [`failed`] serve inprocessing, theory propagation and incremental
+/// solving, and [`theory`] is the state of an attached theory solver.
+///
+/// The propagation and analysis loops hold the fields they change as
+/// separate arguments, so that each array has one owner and is updated in
+/// place. A chain of single-field updates cannot return them: each update
+/// keeps every other field of the record, including those the loop has
+/// taken. [`with_propagation`], [`with_analysis`] and [`with_use`]
+/// therefore replace each loop's fields in one step.
+theory Logic.Propositional.SAT.CDCL.State.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Vector.Basic as Vector
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Decide.Activity as Activity
+import Logic.Propositional.SAT.CDCL.Decide.Phase as Phase
+import Logic.Propositional.SAT.CDCL.Decide.Queue as Queue
+import Logic.Propositional.SAT.CDCL.Inprocess.Reconstruct as Reconstruct
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+import Logic.Propositional.SAT.CDCL.Propagate.Saved as Saved
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+import Statistics.Online.Average as Average
+
+/// The parameters of the search, its counts and its schedule.
+section Parameters
+
+/// When decisions follow the target phases rather than the saved ones.
+data targeting
+  /// Decisions never follow the target phases.
+  = Never
+  /// Decisions follow the target phases in stable mode.
+  | Stable
+  /// Decisions always follow the target phases.
+  | Always
+
+/// The parameters of the search, fixed when the engine is created.
+structure options = Options
+  /// The least number of conflicts between two restarts of focused mode.
+  restart_interval : ℕ,
+  /// Focused mode restarts when the fast glue average exceeds the slow one
+  /// by this percentage of it, so `110` means by a tenth.
+  restart_margin : ℕ,
+  /// Whether a restart keeps the decisions that it would take again.
+  reuse_trail : bool,
+  /// Whether the search alternates between focused and stable mode.
+  stable : bool,
+  /// Whether the search stays in stable mode from the start and never
+  /// switches, whatever `stable` says. A theory search wants this: each of
+  /// its conflicts costs a round of theory reasoning, so a first focused
+  /// phase of `mode_conflicts` conflicts, CaDiCaL's 1000 calibrated for
+  /// propositional search, can outlast its whole budget.
+  stable_only : bool,
+  /// The number of conflicts that ends the first focused phase.
+  mode_conflicts : ℕ,
+  /// The number of conflicts in one unit of the restart schedule of stable
+  /// mode.
+  stable_restart_base : ℕ,
+  /// When decisions follow target phases.
+  target_phases : targeting,
+  /// The number of conflicts before the first reduction of the learned
+  /// clauses, which later intervals grow from.
+  reduce_interval : ℕ,
+  /// The percentage of the deletable learned clauses that a reduction
+  /// deletes.
+  reduce_fraction : ℕ,
+  /// Learned clauses whose glue is at most this are kept.
+  core_glue : ℕ,
+  /// Learned clauses whose glue is at most this are kept while they are
+  /// used.
+  tier_glue : ℕ,
+  /// The number of conflicts between rephasings, which later intervals grow
+  /// from.
+  rephase_interval : ℕ,
+  /// The budget of a rephasing by local search, in thousandths of the
+  /// propagation ticks since the previous one; `0` disables walking.
+  walk_effort : ℕ,
+  /// Whether the search runs inprocessing rounds.
+  inprocessing : bool,
+  /// The number of conflicts before the first inprocessing round, which later
+  /// intervals grow from.
+  inprocess_interval : ℕ,
+  /// The budget of an inprocessing round, in thousandths of the propagation
+  /// ticks since the previous round.
+  inprocess_effort : ℕ,
+  /// The share of the budget of vivification spent on the learned clauses,
+  /// in thousandths; the irredundant clauses have the rest.
+  vivify_learned : ℕ,
+  /// The greatest number of resolvents beyond the clauses they replace that
+  /// variable elimination allows, a bound that grows from `0` to this over
+  /// the rounds that try every candidate, as CaDiCaL's `elimboundmax`.
+  elimination_bound : ℕ,
+  /// Variable elimination leaves a variable alone when one of its
+  /// resolvents has more literals than this, as CaDiCaL's `elimclslim`.
+  elimination_resolvent_size : ℕ,
+  /// Variable elimination leaves a variable alone when one of its literals
+  /// has more clauses than this and the other has any, as CaDiCaL's
+  /// `elimocclim`.
+  elimination_occurrences : ℕ,
+  /// The rounds of expansion through the occurrence lists that the
+  /// environment of a variable takes in sweeping, as CaDiCaL's `sweepdepth`.
+  sweep_depth : ℕ,
+  /// The most clauses of an environment of sweeping, as CaDiCaL's
+  /// `sweepclauses`; `0` disables sweeping.
+  sweep_clauses : ℕ,
+  /// The most variables of an environment of sweeping, as CaDiCaL's
+  /// `sweepvars`.
+  sweep_variables : ℕ,
+  /// The budget of sweeping in an inprocessing round, in thousandths of the
+  /// round's budget, which is itself a share of the search's ticks
+  /// ([`inprocess_effort`]): `1000` under the default `100` gives sweeping a
+  /// tenth of the search's ticks, as CaDiCaL's `sweepeffort` does.
+  sweep_effort : ℕ,
+  /// The depth bound of recursive minimisation.
+  minimise_depth : ℕ,
+  /// Whether learned clauses are shrunk.
+  shrink : bool,
+  /// Whether conflict analysis strengthens a reason on the fly, replacing it
+  /// by a resolvent that subsumes it.
+  strengthen_reasons : bool,
+  /// The most reason-side variables bumped for each literal of a learned
+  /// clause; `0` disables bumping them.
+  bump_reasons : ℕ,
+  /// The number of the clauses learned last that a new learned clause is
+  /// checked against for subsumption; `0` disables eager subsumption.
+  eager_subsume : ℕ,
+  /// Chronological backtracking: when the level a learned clause jumps back
+  /// to lies more than this many levels below the conflict, the engine
+  /// backtracks one level only and asserts the clause's literal out of
+  /// order; `0` disables it.
+  chrono : ℕ,
+  /// Whether the literals that a backjump after a conflict unassigns are
+  /// saved with their reasons, for propagation to replay them.
+  trail_saving : bool,
+  /// The window of the fast glue average, a power of two.
+  fast_window : ℕ,
+  /// The window of the slow glue average, a power of two.
+  slow_window : ℕ,
+  /// Whether refutations are trimmed.
+  trim : bool
+
+/// The default parameters, those of CaDiCaL where it has the same one,
+/// except that sweeping is off (`sweep_clauses` is `0`) until its
+/// parameters are tuned.
+def defaults : options where
+  defaults =
+    Options 2 110 True True False 1000 1024 Stable 300 75 2 6 1000 20 True 2000 100 750 16 100 2000 2 0
+      256 1000 1000 True True 10 20 100 True 32 131072 True
+
+/// The counts of the search.
+structure statistics = Statistics
+  /// Conflicts met.
+  conflicts : ℕ,
+  /// Decisions taken.
+  decisions : ℕ,
+  /// Literals propagated.
+  propagations : ℕ,
+  /// Units of propagation work: visited watches and clauses.
+  ticks : ℕ,
+  /// Restarts.
+  restarts : ℕ,
+  /// Decision levels kept by restarts reusing the trail.
+  reused : ℕ,
+  /// Reductions of the learned clauses.
+  reductions : ℕ,
+  /// Compactions of the arena.
+  collections : ℕ,
+  /// Rephasings.
+  rephases : ℕ,
+  /// Rephasings by local search.
+  walks : ℕ,
+  /// The propagation ticks when the last walk ended.
+  walk_ticks : ℕ,
+  /// Inprocessing rounds.
+  inprocessings : ℕ,
+  /// The propagation ticks when the last inprocessing round ended.
+  inprocess_ticks : ℕ,
+  /// Rounds of variable elimination that tried every candidate, each of
+  /// which raises the bound of the next up to [`elimination_bound`].
+  completed_eliminations : ℕ,
+  /// Learned clauses.
+  learned : ℕ,
+  /// Explanations of theory literals that could not become their reasons
+  /// because they were not causal: a literal of the explanation was
+  /// assigned after the literal it explains, or that literal is fixed
+  /// (`Logic.Propositional.SAT.CDCL.Propagator.External.materialise`).
+  unexplained : ℕ
+
+/// No search yet.
+def initial_statistics : statistics where
+  initial_statistics = Statistics 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+
+/// The conflict counts at which scheduled work is next due, and where
+/// sweeping resumes.
+structure limits = Limits
+  /// No maintenance may interrupt search before this conflict count.
+  maintenance_at : ℕ,
+  /// Focused mode does not restart before this conflict count.
+  restart_at : ℕ,
+  /// The next reduction of the learned clauses is due at this conflict
+  /// count.
+  reduce_at : ℕ,
+  /// The next rephasing is due at this conflict count.
+  rephase_at : ℕ,
+  /// The next inprocessing round is due at this conflict count.
+  inprocess_at : ℕ,
+  /// The variable that the next round of sweeping starts from.
+  sweep_next : ℕ
+
+/// The first limits under the given parameters.
+def initial_limits : options → limits where
+  initial_limits o =
+    Limits 0 (restart_interval o) (reduce_interval o) (rephase_interval o) (inprocess_interval o) 0
+
+/// The state record and the engine without clauses.
+section State
+
+/// The state of the engine, attached to a theory solver with state `τ`, whose
+/// lemmas carry certificates of type `γ`.
+structure solver τ γ = Solver
+  /// The number of variables.
+  variables : ℕ,
+  /// The value of each literal.
+  values : Array.array truth,
+  /// The decision level of each assigned variable.
+  levels : Array.array ℕ,
+  /// The reason of each assigned variable.
+  reasons : Array.array ℕ,
+  /// The trail position of each assigned variable.
+  positions : Array.array ℕ,
+  /// Whether each variable takes part in the search; eliminated and
+  /// substituted variables do not.
+  active : Array.array bool,
+  /// The assigned literals in order, in the first [`assigned`] entries.
+  trail : Array.array ℕ,
+  /// The number of assigned literals.
+  assigned : ℕ,
+  /// The number of trail literals whose watches have been visited.
+  propagated : ℕ,
+  /// The literals that the last backjump after a conflict unassigned, with
+  /// their reasons, for propagation to replay.
+  saved : Saved.saved,
+  /// The number of trail literals that are root-level units in the log.
+  fixed : ℕ,
+  /// The current decision level.
+  level : ℕ,
+  /// The trail position at which each open decision level begins.
+  control : Array.array ℕ,
+  /// The identifier of the unit clause of each variable assigned below
+  /// [`fixed`].
+  units : Array.array ℕ,
+  /// The clauses of at least two literals.
+  arena : Arena.arena,
+  /// The watch lists of the literals.
+  watches : Watch.watches,
+  /// The decision queue of focused mode.
+  queue : Queue.queue,
+  /// The variable activities and their heap, which decide in stable mode.
+  activity : Activity.activity,
+  /// The decision phases.
+  phases : Phase.phases,
+  /// The analysis marks of each variable, `0` for an unmarked one.
+  marks : Array.array ℕ,
+  /// The variables marked since the marks were last cleared.
+  touched : Vector.vector ℕ,
+  /// The stamp of the last analysis that met each decision level.
+  level_stamps : Array.array ℕ,
+  /// The number of literals of the learned clause on each decision level met
+  /// by the last analysis.
+  level_counts : Array.array ℕ,
+  /// The least trail position of a literal of the learned clause on each
+  /// decision level met by the last analysis.
+  level_firsts : Array.array ℕ,
+  /// The references of the clauses of at least two literals learned last, in
+  /// a ring of `eager_subsume` slots indexed by the count of learned clauses;
+  /// `0` in an empty slot.
+  recent : Array.array ℕ,
+  /// The proof log.
+  log : Proof.log γ,
+  /// The identifier of the next clause added.
+  next_id : ℕ,
+  /// The fast moving average of the glue of learned clauses.
+  fast_glue : Average.average,
+  /// The slow moving average of the glue of learned clauses.
+  slow_glue : Average.average,
+  /// The search mode and its schedule.
+  mode : Mode.mode,
+  /// The elimination stack of inprocessing.
+  extension : Reconstruct.extension,
+  /// The number of times each variable is frozen against elimination.
+  frozen : Array.array ℕ,
+  /// Whether each variable is observed by the theory solver.
+  observed : Array.array bool,
+  /// The number of trail literals the theory solver has been told of.
+  notified : ℕ,
+  /// The decision level the theory solver has been told of.
+  theory_level : ℕ,
+  /// The least decision level backtracked to since the theory solver was
+  /// last told.
+  lowest_level : ℕ,
+  /// The assumption literals of the current incremental call.
+  assumptions : Array.array ℕ,
+  /// Whether each literal is a failed assumption of the last incremental
+  /// call.
+  failed : Array.array bool,
+  /// Whether the empty clause has been derived.
+  inconsistent : bool,
+  /// The parameters of the search.
+  parameters : options,
+  /// The counts of the search.
+  counts : statistics,
+  /// The conflict counts at which scheduled work is next due.
+  schedule : limits,
+  /// The state of the theory solver.
+  theory : τ
+
+/// The engine with `n` unassigned variables and no clauses, whose first
+/// clause will have identifier `i`, under the given parameters and theory
+/// state. Every variable is active, every saved phase is true, and the queue
+/// decides the last variable first. The search starts focused, or stable
+/// when it is to stay stable throughout (`stable_only`).
+def initial : options → ℕ → ℕ → τ → solver τ γ where
+  initial o n i t =
+    Solver n (Array.make (n + n) Unassigned) (Array.make n 0) (Array.make n 0) (Array.make n 0)
+      (Array.make n True) (Array.make n 0) 0 0 Saved.empty 0 0 (Array.make (Suc n) 0)
+      (Array.make n 0) Arena.empty (Watch.make n) (Queue.make n) (Activity.initial n)
+      (Phase.make n) (Array.make n 0)
+      Vector.empty (Array.make (Suc n) 0) (Array.make (Suc n) 0) (Array.make (Suc n) 0)
+      (Array.make (eager_subsume o) 0) Proof.empty i
+      (Average.make (fast_window o)) (Average.make (slow_window o))
+      (Mode.start (stable_only o) (mode_conflicts o) (stable_restart_base o) (fast_window o)
+        (slow_window o))
+      Reconstruct.empty (Array.make n 0) (Array.make n False) 0 0 0 Array.empty
+      (Array.make (n + n) False) False o initial_statistics (initial_limits o) t
+
+/// Adding variables.
+section Growth
+
+/// Add one variable, numbered by the current count: unassigned, active,
+/// unfrozen, unobserved and first in the queue.
+def add_variable : solver τ γ → solver τ γ where
+  add_variable s =
+    Solver (Suc (variables s)) (Array.push (Array.push (values s) Unassigned) Unassigned)
+      (Array.push (levels s) 0) (Array.push (reasons s) 0) (Array.push (positions s) 0)
+      (Array.push (active s) True) (Array.push (trail s) 0) (assigned s) (propagated s) (saved s)
+      (fixed s) (level s) (Array.push (control s) 0) (Array.push (units s) 0) (arena s)
+      (Watch.extend (watches s)) (Queue.extend (queue s)) (Activity.add_variable (activity s))
+      (Phase.extend (phases s))
+      (Array.push (marks s) 0) (touched s) (Array.push (level_stamps s) 0)
+      (Array.push (level_counts s) 0) (Array.push (level_firsts s) 0) (recent s) (log s) (next_id s)
+      (fast_glue s) (slow_glue s) (mode s) (extension s) (Array.push (frozen s) 0)
+      (Array.push (observed s) False) (notified s) (theory_level s) (lowest_level s)
+      (assumptions s) (Array.push (Array.push (failed s) False) False) (inconsistent s)
+      (parameters s) (counts s) (schedule s) (theory s)
+
+/// Add `k` variables.
+fun add_variables : ℕ → solver τ γ → solver τ γ where
+  add_variables Zero s = s |
+  add_variables (Suc k) s = add_variables k (add_variable s)
+
+/// Grow the engine to at least `n` variables.
+def ensure_variables : solver τ γ → ℕ → solver τ γ where
+  ensure_variables s n = let m = variables s in add_variables (n - m) s
+
+/// Writing back the fields that the inner loops own.
+section Writing back
+
+/// Replace the fields that propagation changes: the literal values, the
+/// levels, reasons and trail positions of the variables, the trail, the
+/// numbers of assigned and propagated literals, the arena, the watches and
+/// the saved trail, whose replay advances.
+def with_propagation : Array.array truth → Array.array ℕ → Array.array ℕ → Array.array ℕ →
+    Array.array ℕ → ℕ → ℕ → Arena.arena → Watch.watches → Saved.saved → solver τ γ →
+    solver τ γ where
+  with_propagation vs ls rs ps ts n p a w t s =
+    Solver (variables s) vs ls rs ps (active s) ts n p t (fixed s) (level s) (control s) (units s)
+      a w (queue s) (activity s) (phases s) (marks s) (touched s) (level_stamps s)
+      (level_counts s) (level_firsts s) (recent s) (log s) (next_id s) (fast_glue s)
+      (slow_glue s) (mode s) (extension s) (frozen s) (observed s) (notified s) (theory_level s)
+      (lowest_level s) (assumptions s) (failed s) (inconsistent s) (parameters s) (counts s)
+      (schedule s) (theory s)
+
+/// Replace the fields that conflict analysis changes: the marks, the marked
+/// variables and the per-level stamps, counts and least trail positions.
+def with_analysis : Array.array ℕ → Vector.vector ℕ → Array.array ℕ → Array.array ℕ →
+    Array.array ℕ → solver τ γ → solver τ γ where
+  with_analysis m t st c f s =
+    Solver (variables s) (values s) (levels s) (reasons s) (positions s) (active s) (trail s)
+      (assigned s) (propagated s) (saved s) (fixed s) (level s) (control s) (units s) (arena s)
+      (watches s) (queue s) (activity s) (phases s) m t st c f (recent s) (log s) (next_id s)
+      (fast_glue s) (slow_glue s) (mode s) (extension s) (frozen s) (observed s) (notified s)
+      (theory_level s) (lowest_level s) (assumptions s) (failed s) (inconsistent s)
+      (parameters s) (counts s) (schedule s) (theory s)
+
+/// Replace the fields that marking the clauses used by an analysis changes:
+/// the arena, which records their recent use and lowered glues, and the
+/// per-level stamps, by which the glues are recomputed.
+def with_use : Arena.arena → Array.array ℕ → solver τ γ → solver τ γ where
+  with_use a st s =
+    Solver (variables s) (values s) (levels s) (reasons s) (positions s) (active s) (trail s)
+      (assigned s) (propagated s) (saved s) (fixed s) (level s) (control s) (units s) a
+      (watches s) (queue s) (activity s) (phases s) (marks s) (touched s) st (level_counts s)
+      (level_firsts s) (recent s) (log s) (next_id s) (fast_glue s) (slow_glue s) (mode s)
+      (extension s) (frozen s) (observed s) (notified s) (theory_level s) (lowest_level s)
+      (assumptions s) (failed s) (inconsistent s) (parameters s) (counts s) (schedule s)
+      (theory s)

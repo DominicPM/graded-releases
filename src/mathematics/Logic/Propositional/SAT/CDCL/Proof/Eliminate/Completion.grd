@@ -1,0 +1,277 @@
+/// Completing a round of bounded variable elimination.
+///
+/// Once every new clause is logged, the solver rebuilds the watches
+/// and places the pending units. Their identifiers are still present
+/// in the proof store, even after the purge of stale learned clauses.
+theory Logic.Propositional.SAT.CDCL.Proof.Eliminate.Completion where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Heap.Keyed.Basic as Keyed
+import Data.IndexSet.Laws as Laws
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Frame
+open import Logic.Propositional.SAT.CDCL.Inprocess.Index
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic as Probe
+import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic as Simplify
+import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Invariants as SimplifyInvariants
+import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic as Substitute
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Eliminate.Addition
+open import Logic.Propositional.SAT.CDCL.Proof.Eliminate.Round
+open import Logic.Propositional.SAT.CDCL.Proof.Eliminate.Variable
+open import Logic.Propositional.SAT.CDCL.Proof.Execution
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Learn
+open import Logic.Propositional.SAT.CDCL.Proof.Lucky
+open import Logic.Propositional.SAT.CDCL.Proof.Records
+open import Logic.Propositional.SAT.CDCL.Proof.Root
+open import Logic.Propositional.SAT.CDCL.Proof.Short
+open import Logic.Propositional.SAT.CDCL.Proof.Simplify
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Frame
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+/// At the root every fixed literal already has a recorded unit.
+/// Simplification retains those units and removes satisfied clauses.
+lemma simplify_ready:
+  assumes ready: ready_to_search n clauses s
+    shows ready_to_search n clauses (Simplify.simplify s)
+proof -
+  let ?t = Simplify.simplify s
+  obtain store where checked: checked_log n clauses store s
+                 and valid: search_invariant s
+                 and room: variables s ≤ n
+                 and plain: propositional_log s
+                 and ongoing: inconsistent s = False
+                 and clear: marks_clear s
+    using ready
+    by (auto simp: ready_to_search.def checked_state.def)
+  have consistent: trail_consistent s
+   and recorded: levels_recorded s
+   and formed: Layout.well_formed (arena s)
+   and fit: clauses_fit (arena s) (variables s)
+    using valid
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  obtain store1 where next_log: checked_log n clauses store1 ?t
+    using simplify_checked[OF checked consistent recorded formed fit room]
+    by blast
+  have valid_t: search_invariant ?t
+    by (rule simplify_search[OF valid])
+  have kept: keeps_lemmas (log s) (log ?t)
+    by (rule simplify_keeps_log[OF keeps_lemmas_refl])
+  have plain_t: propositional_log ?t
+    using plain kept
+    by (auto simp: propositional_log.def logged.def keeps_lemmas.def)
+  have clear_t: marks_clear ?t
+   and room_t: variables ?t ≤ n
+   and ongoing_t: inconsistent ?t = False
+    using SimplifyInvariants.simplify_cases[of s] clear room ongoing
+    by (auto simp: marks_clear.def)
+  show ?thesis
+    using valid_t clear_t room_t next_log plain_t ongoing_t
+    by (auto simp: ready_to_search.def checked_state.def)
+qed
+
+/// Rebuilding watches restores the search invariants. No new trail
+/// entries have appeared since the round started, so all assigned
+/// variables still have unit identifiers.
+lemma rebuilt_checked:
+  assumes ready: ready_to_search n clauses s0
+      and root: level s0 = 0
+      and settled: assigned s0 ≤ fixed s0
+      and units: ∀l. value s0 l ≠ Unassigned ⇒ reason_of s0 (variable l) = 0
+      and state: eliminating s0 s lists ms short
+      and logged_round: elimination_log n clauses s0 s lists short
+      and placed: Substitute.place_short (reverse short)
+        (with_watches (Watch.rebuild (variables s0) (arena s)) s) = u
+    shows round_checked n clauses (if inconsistent u then u else Probe.settle_root u)
+proof -
+  let ?m = variables s0
+  let ?t = with_watches (Watch.rebuild ?m (arena s)) s
+  have valid: search_invariant s0
+   and clear: marks_clear s0
+   and room: variables s0 ≤ n
+   and plain: propositional_log s0
+   and ongoing: inconsistent s0 = False
+    using ready
+    by (auto simp: ready_to_search.def checked_state.def)
+  obtain store where checked: checked_log n clauses store s
+                 and pending: pending_units store short
+                 and preserved: keeps_lemmas (log s0) (log s)
+                 and flag: inconsistent s = inconsistent s0
+    using logged_round
+    by (auto simp: elimination_log.def)
+  have kept: keeps_trail ?t s0
+   and codes: ∀ls j l. (ls, j) ∈ short ⇒ l ∈ ls ⇒ l < ?m + ?m
+   and same: marks ?t = marks s0
+    using state
+    by (auto simp: eliminating.def keeps_trail.def)
+  have valid_t: search_invariant ?t
+    by (rule rebuilt_search[OF valid settled state])
+  have root_t: level ?t = 0
+   and room_t: variables ?t ≤ n
+   and same_size: variables ?t = ?m
+   and unreasoned: ∀l. value ?t l ≠ Unassigned ⇒ reason_of ?t (variable l) = 0
+    using kept room root units
+    by (auto simp: keeps_trail.def value.def reason_of.def)
+  have checked_t: checked_log n clauses store ?t
+    using checked
+    by (simp add: checked_log.def arena_stored.def units_stored.def trail_at.def level_of.def
+      reason_of.def unit_of.def)
+  have clear_t: marks_clear ?t
+   and plain_t: propositional_log ?t
+    using clear same plain preserved
+    by (auto simp: marks_clear.def propositional_log.def logged.def keeps_lemmas.def)
+  have ready_t: ready_to_search n clauses ?t
+    using valid_t clear_t room_t checked_t plain_t ongoing flag
+    by (auto simp: ready_to_search.def checked_state.def)
+  have stored: short_stored (variables ?t) store (reverse short)
+    using pending codes same_size
+    by (auto simp: short_stored.def pending_units.def member_reverse)
+  have empty: ∀i. ([], i) ∈ reverse short ⇒ refuted_log n clauses ?t
+    using pending
+    by (auto simp: pending_units.def member_reverse)
+  show ?thesis
+    using settle_short_checked[OF ready_t checked_t root_t unreasoned stored empty] placed
+    by simp
+qed
+
+/// A round runs only at a settled root with an explanation for
+/// every assigned literal. Otherwise the solver returns unchanged.
+theorem eliminate_round_checked:
+  assumes ready: round_checked n clauses s
+    shows round_checked n clauses (fst (eliminate_round s effort bound widest busiest))
+proof (cases (notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+    fixed s == assigned s && Substitute.explained_from (assigned s) s 0))
+  case False
+  show ?thesis
+    using False ready
+    by (simp add: eliminate_round.def)
+next
+  case True
+  note going = True
+  let ?s0 = Simplify.simplify s
+  let ?m = variables ?s0
+  let ?lists = Occurrence.build (arena ?s0) ?m
+  let ?ms = Stamp.make_stamps (?m + ?m)
+  let ?occ = occurrences_from ?m ?lists (Array.make ?m 0) 0
+  let ?run = eliminate_from (?m + effort) ?s0 ?lists ?ms ?occ (Keyed.full fewer ?occ ?m) bound
+    widest busiest 0 effort
+  have initial: ready_to_search n clauses s
+   and explained: Substitute.explained_from (assigned s) s 0 = True
+    using going ready
+    by (auto simp: round_checked.def)
+  have consistent: trail_consistent s
+    using initial
+    by (simp add: ready_to_search.def checked_state.def search_invariant.def idle_invariant.def
+      engine_invariant.def trail_invariant.def)
+  have baseline: ready_to_search n clauses ?s0
+    by (rule simplify_ready[OF initial])
+  have root: level ?s0 = 0
+   and settled: assigned ?s0 ≤ fixed ?s0
+   and units: ∀l. value ?s0 l ≠ Unassigned ⇒ reason_of ?s0 (variable l) = 0
+    using going SimplifyInvariants.simplify_cases[of s] explained_unreasoned[OF consistent explained]
+    by (auto simp: value.def reason_of.def)
+  obtain store where checked: checked_log n clauses store ?s0
+                 and room: ?m ≤ n
+                 and valid: search_invariant ?s0
+    using baseline
+    by (auto simp: ready_to_search.def checked_state.def)
+  have formed: Layout.well_formed (arena ?s0)
+   and fit: clauses_fit (arena ?s0) ?m
+    using valid
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have start: eliminating ?s0 ?s0 ?lists ?ms []
+    using keeps_fitting_grows[OF keeps_fitting_reflexive[OF formed fit]]
+      Occurrence.names_clauses_build[OF formed, of ?m]
+    by (simp add: eliminating.def keeps_trail.def)
+  have first_log: elimination_log n clauses ?s0 ?s0 ?lists []
+    using checked indexed_build[of (arena ?s0) ?m]
+    by (auto simp: elimination_log.def pending_units.def)
+  obtain s1 short completed where run: ?run = (s1, short, completed)
+    by (cases ?run; auto)
+  obtain lists1 ms1 where state: eliminating ?s0 s1 lists1 ms1 short
+                      and logged_1: elimination_log n clauses ?s0 s1 lists1 short
+    using eliminate_from_checked[OF start first_log room run]
+    by blast
+  let ?k = Arena.limit (arena s1)
+  let ?s2 = purge_from ?k s1 Arena.first
+  let ?u = Substitute.place_short (reverse short) (with_watches (Watch.rebuild ?m (arena ?s2)) ?s2)
+  have tiled: Layout.tiles (arena s1) Arena.first (Layout.references (arena s1)) ?k
+    using state
+    by (simp add: eliminating.def grows_fitting.def Layout.well_formed.def)
+  have listed: ∀t. t ∈ Layout.references (arena s1) ⇒ t ∈ Layout.references (arena s1)
+    by simp
+  have state_2: eliminating ?s0 ?s2 lists1 ms1 short
+    by (rule purge_from_eliminating[OF state tiled listed])
+  have logged_2: elimination_log n clauses ?s0 ?s2 lists1 short
+    by (rule purge_from_checked[OF state logged_1 tiled listed])
+  have result: round_checked n clauses (if inconsistent ?u then ?u else Probe.settle_root ?u)
+    by (rule rebuilt_checked[OF baseline root settled units state_2 logged_2]; simp)
+  show ?thesis
+    using going run result
+    by (simp add: eliminate_round.def)
+qed
+
+/// Counting a completed round changes only the statistics.
+lemma counted_round_checked:
+  assumes ready: round_checked n clauses s
+    shows round_checked n clauses (with_counts c s)
+proof -
+  have kept: keeps_checked (with_counts c s) s
+   and marked: marks (with_counts c s) = marks s
+   and untouched: touched (with_counts c s) = touched s
+    by (simp add: keeps_checked.def keeps_engine.def)
+  have checked: checked_state n clauses (with_counts c s) if first: checked_state n clauses s
+    using keeps_checked_state[OF kept marked untouched first]
+    by blast
+  show ?thesis
+    using ready checked
+    by (auto simp: round_checked.def ready_to_search.def propositional_log.def logged.def refuted_log.def)
+qed
+
+/// Bounded variable elimination preserves a replayable proof log.
+theorem eliminate_checked:
+  assumes ready: round_checked n clauses s
+    shows round_checked n clauses (eliminate s effort)
+proof -
+  let ?o = parameters s
+  let ?bound = grown_bound (completed_eliminations (counts s)) (elimination_bound ?o) 0
+  let ?round = eliminate_round s effort ?bound (elimination_resolvent_size ?o)
+    (elimination_occurrences ?o)
+  obtain s1 completed where run: ?round = (s1, completed)
+    by (cases ?round; auto)
+  have checked: round_checked n clauses s1
+    using eliminate_round_checked[OF ready, of effort ?bound (elimination_resolvent_size ?o)
+      (elimination_occurrences ?o)] run
+    by simp
+  show ?thesis
+    using run checked counted_round_checked[OF checked]
+    by (cases completed; simp add: eliminate.def)
+qed

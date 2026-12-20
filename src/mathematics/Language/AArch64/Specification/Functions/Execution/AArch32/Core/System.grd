@@ -1,0 +1,1507 @@
+// Translated from the Arm architecture specification in Sail (sail-arm 7d058164),
+// which is derived from the Arm Exploration Tools and released under the
+// BSD-3-Clause-Clear licence: Copyright (c) 2024 Arm Limited and Contributors.
+// Tracked source matches repaired FloorPow2 measure digest: fd9cf31abf42fffbb175bf2f885a4adb.
+// Source tracking does not establish which measure declarations were active.
+// Named implementation integers: getNumBreakpoints, getNumCtxBreakpoints, getNumWatchpoints.
+// Finite width specialization selects execute_aarch32_instrs_VMOVL_Op_A_txt.
+// Diagnostic contract: sequential Lem no-op externals; OCaml output is not represented.
+// Square-root contract: Sail OCaml rational iteration on nonnegative arguments.
+// Signed integer slice contract: Sail Lem machine-word slices.
+
+/// The functions of the Arm architecture specification:
+/// Execution.AArch32.Core.System.
+theory Language.AArch64.Specification.Functions.Execution.AArch32.Core.System where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Integer.Equality
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Addition
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Computability.Imperative.Basic
+open import Data.Boolean.Basic
+open import Data.List.Enumeration
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Word.Bit
+open import Data.Word.Bitwise
+open import Data.Word.Field
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.Specification.Functions.AArch32
+open import Language.AArch64.Specification.Functions.AdvSIMD
+open import Language.AArch64.Specification.Functions.Branch
+open import Language.AArch64.Specification.Functions.Exceptions
+open import Language.AArch64.Specification.Functions.Execution.AArch32.Core.Ordinary
+open import Language.AArch64.Specification.Functions.Execution.AArch32.FloatingPointAndSIMD.Operations
+open import Language.AArch64.Specification.Functions.Execution.AArch32.Shared.Effects
+open import Language.AArch64.Specification.Functions.Execution.AArch32.Shared.Operations
+open import Language.AArch64.Specification.Functions.Features
+open import Language.AArch64.Specification.Functions.LoadStore
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.Functions.SVE
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.Functions.System.RegisterAccess.AArch32.Write
+open import Language.AArch64.Specification.Functions.Translation
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Direct
+open import Language.AArch64.Specification.State.Lenses.Groups.Control
+open import Language.AArch64.Specification.State.Lenses.Groups.Debug
+open import Language.AArch64.Specification.State.Lenses.Groups.Process
+open import Language.AArch64.Specification.Types
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Order.Linear
+open import Sets.Finite.Dimension
+
+/// Advance the AArch32 IT state: clear it after the final conditional
+/// instruction, or shift its low five bits while preserving its high bits.
+def aarch32_it_advance : machine unit where
+  aarch32_it_advance =
+    (let process_state ← read_register pstate in
+     if ((if_then_state process_state)[2 : 0] : word 3) == 0b000 then
+       modify_register pstate (with_if_then_state 0b00000000)
+     else
+       modify_register pstate
+         (λprocess_state.
+            with_if_then_state
+              (if_then_state process_state)[4 : 0 :=
+                ((if_then_state process_state)[4 : 0] << 1 : word 5)] process_state))
+
+#[allow(missing_documentation)]
+def ss_advance : machine unit where
+  ss_advance =
+    (let target ← debug_target in
+     let step_enabled ←
+       (let aarch32 ← el_using_aarch32 target in
+        if notb aarch32 then
+          let mdscr ← read_register mdscr_el1 in pure (mdscr_el1_ss mdscr)
+        else
+          pure False) in
+     let active_not_pending ←
+       (if step_enabled then
+          let process_state ← read_register pstate in pure (software_step process_state)
+        else
+          pure False) in
+     when active_not_pending (modify_register pstate (with_software_step False)))
+
+#[allow(missing_documentation)]
+def call_secure_monitor : word 16 → machine unit where
+  call_secure_monitor immediate =
+    (assert (have_el el3) ≫
+     let aarch32 ← el_using_aarch32 el3 in
+     assert (notb aarch32) ≫
+     let aarch32 ← using_aarch32 in
+     when aarch32 aarch32_it_advance ≫
+     ss_advance ≫
+     let preferred_exception_return ← (next_instr_addr : machine (word 64)) in
+     let vect_offset = unsigned (0x0 : word 4) in
+     let except ← exception_syndrome ExceptionCauseMonitorCall in
+     let except = with_syndrome (syndrome except)[15 : 0 := immediate] except in
+     aarch64_take_exception el3 except preferred_exception_return (of_nat vect_offset))
+
+#[allow(missing_documentation)]
+def call_hypervisor : word 16 → machine unit where
+  call_hypervisor immediate =
+    (assert (have_el el2) ≫
+     let aarch32 ← using_aarch32 in
+     when aarch32 aarch32_it_advance ≫
+     ss_advance ≫
+     let preferred_exception_return ← (next_instr_addr : machine (word 64)) in
+     let vect_offset = unsigned (0x0 : word 4) in
+     let except ← exception_syndrome ExceptionCauseHypervisorCall in
+     let except = with_syndrome (syndrome except)[15 : 0 := immediate] except in
+     let process_state ← read_register pstate in
+     if exception_level process_state == el3 then
+       aarch64_take_exception el3 except preferred_exception_return (of_nat vect_offset)
+     else
+       aarch64_take_exception el2 except preferred_exception_return (of_nat vect_offset))
+
+#[allow(missing_documentation)]
+def call_supervisor : word 16 → machine unit where
+  call_supervisor immediate_in =
+    (let aarch32 ← using_aarch32 in
+     when aarch32 aarch32_it_advance ≫
+     ss_advance ≫
+     let route_to_el2 ←
+       (let process_state ← read_register pstate in
+        if exception_level process_state == el0 then
+          let enabled ← el2_enabled in
+          if enabled then let hcr ← read_register hcr_el2 in pure (hcr_el2_tge hcr) else pure False
+        else
+          pure False) in
+     let preferred_exception_return ← (next_instr_addr : machine (word 64)) in
+     let vect_offset = unsigned (0x0 : word 4) in
+     let except ← exception_syndrome ExceptionCauseSupervisorCall in
+     let except = with_syndrome (syndrome except)[15 : 0 := immediate_in] except in
+     let process_state ← read_register pstate in
+     if unsigned el1 <? unsigned (exception_level process_state) then
+       let process_state ← read_register pstate in
+       aarch64_take_exception (exception_level process_state) except preferred_exception_return
+         (of_nat vect_offset)
+     else if route_to_el2 then
+       aarch64_take_exception el2 except preferred_exception_return (of_nat vect_offset)
+     else
+       aarch64_take_exception el1 except preferred_exception_return (of_nat vect_offset))
+
+#[allow(missing_documentation)]
+def check_for_smc_undef_or_trap : word 16 → machine unit where
+  check_for_smc_undef_or_trap imm =
+    (let except ← undefined_exception_record in
+     let vect_offset ← (unknown : machine ℤ) in
+     let process_state ← read_register pstate in
+     when (exception_level process_state == el0) (throw ErrorUndefined) ≫
+     let condition ←
+       (let process_state ← read_register pstate in
+        if exception_level process_state == el1 then
+          let enabled ← el2_enabled in
+          if enabled then let hcr ← read_register hcr_el2 in pure (hcr_el2_tsc hcr) else pure False
+        else
+          pure False) in
+     when (notb condition && have_el el3)
+       (let scr ← read_register scr_el3 in when (scr_el3_smd scr) (throw ErrorUndefined)) ≫
+     let route_to_el2 ←
+       (if notb (have_el el3) then
+          let process_state ← read_register pstate in
+          let condition ←
+            (if exception_level process_state == el1 then el2_enabled else pure False) in
+          if condition then
+            let ext ← have_nv_ext in
+            let condition ←
+              (if ext then
+                 let hcr ← read_register hcr_el2 in
+                 if hcr_el2_nv hcr then
+                   let hcr ← read_register hcr_el2 in pure (hcr_el2_tsc hcr)
+                 else
+                   pure False
+               else
+                 pure False) in
+            if condition then pure True else throw ErrorUndefined
+          else
+            throw ErrorUndefined
+        else
+          let process_state ← read_register pstate in
+          if exception_level process_state == el1 then
+            let enabled ← el2_enabled in
+            if enabled then
+              let hcr ← read_register hcr_el2 in pure (hcr_el2_tsc hcr)
+            else
+              pure False
+          else
+            pure False) in
+     when route_to_el2
+       (let preferred_exception_return ← (this_instruction_address : machine (word 64)) in
+        let vect_offset = of_nat (unsigned (0x0 : word 4)) in
+        let exception_syndrome ← exception_syndrome ExceptionCauseMonitorCall in
+        let except = with_syndrome (syndrome exception_syndrome)[15 : 0 := imm]
+                       exception_syndrome in
+        let except = with_trapped_system_call True except in
+        aarch64_take_exception el2 except preferred_exception_return vect_offset))
+
+#[allow(missing_documentation)]
+def debug_restore_psr : machine unit where
+  debug_restore_psr =
+    (let aarch32 ← using_aarch32 in
+     (if aarch32 then
+        let spsr ← (spsr_read : machine (word 32)) in
+        set_pstate_from_psr spsr ≫
+        let split_vec ← (unknown_bits : machine (word 13)) in
+        modify_register pstate
+          (with_thumb True ∘
+             with_if_then_state 0b00000000 ∘
+             with_fiq_mask split_vec[0] ∘
+             with_irq_mask split_vec[1] ∘
+             with_serror_mask split_vec[2] ∘
+             with_software_step split_vec[3] ∘
+             with_greater_or_equal split_vec[7 : 4] ∘
+             with_saturation split_vec[8] ∘
+             with_overflow split_vec[9] ∘
+             with_carry split_vec[10] ∘
+             with_zero split_vec[11] ∘
+             with_negative split_vec[12]) ≫
+        let unknown_bits_value ← (unknown_bits : machine (word 32)) in
+        dlr_write unknown_bits_value ≫
+        let unknown_bits ← (unknown_bits : machine (word 32)) in dspsr_write unknown_bits
+      else
+        let spsr ← (spsr_read : machine (word 64)) in
+        set_pstate_from_psr spsr ≫
+        let split_vec ← (unknown_bits : machine (word 9)) in
+        modify_register pstate
+          (with_fiq_mask split_vec[0] ∘
+             with_irq_mask split_vec[1] ∘
+             with_serror_mask split_vec[2] ∘
+             with_debug_mask split_vec[3] ∘
+             with_software_step split_vec[4] ∘
+             with_overflow split_vec[5] ∘
+             with_carry split_vec[6] ∘
+             with_zero split_vec[7] ∘
+             with_negative split_vec[8]) ≫
+        let unknown_bits_value ← (unknown_bits : machine (word 64)) in
+        write_register dlr_el0 unknown_bits_value ≫
+        let unknown_bits ← (unknown_bits : machine (word 64)) in
+        write_register dspsr_el0 unknown_bits) ≫
+     update_edscr_fields)
+
+#[allow(missing_documentation)]
+def mem_o_read : dimension α ⇒ word 32 → machine (word (8 × α)) where
+  mem_o_read address =
+    (let accdesc ← create_acc_desc_acq_rel MemLoad False in
+     (mem_with_type_read address accdesc : machine (word (8 × α))))
+
+#[allow(missing_documentation)]
+def mem_o_set : dimension α ⇒ word 32 → word (8 × α) → machine unit where
+  mem_o_set address value =
+    (let accdesc ← create_acc_desc_acq_rel MemStore False in
+     mem_with_type_set address accdesc value)
+
+#[allow(missing_documentation)]
+def alu_exception_return : word 32 → machine unit where
+  alu_exception_return address =
+    (let process_state ← read_register pstate in
+     if exception_level process_state == el2 then
+       throw ErrorUndefined
+     else
+       let condition ←
+         (let process_state ← read_register pstate in
+          if mode process_state == m32_user then
+            pure True
+          else
+            let process_state ← read_register pstate in pure (mode process_state == m32_system)) in
+       if condition then
+         let c ← constrain_unpredictable UnpredictableAluExceptionReturn in
+         assert (c == ConstraintUndef || c == ConstraintNop) ≫
+         case c of
+           ConstraintUndef ⇒ throw ErrorUndefined |
+           ConstraintNop ⇒ end_of_instruction |
+           _ ⇒ pure ()
+       else
+         let spsr ← (spsr_read : machine (word 32)) in aarch32_exception_return address spsr)
+
+#[allow(missing_documentation)]
+def aarch32_take_smc_exception : machine unit where
+  aarch32_take_smc_exception =
+    (assert (have_el el3) ≫
+     let aarch32 ← el_using_aarch32 el3 in
+     assert aarch32 ≫
+     aarch32_it_advance ≫
+     ss_advance ≫
+     let preferred_exception_return ← (next_instr_addr : machine (word 32)) in
+     let vect_offset = unsigned (0x08 : word 8) in
+     aarch32_enter_monitor_mode preferred_exception_return 0 (of_nat vect_offset))
+
+#[allow(missing_documentation)]
+def aarch32_take_hvc_exception : word 16 → machine unit where
+  aarch32_take_hvc_exception immediate =
+    (assert (have_el el2) ≫
+     let aarch32 ← el_using_aarch32 el2 in
+     assert aarch32 ≫
+     aarch32_it_advance ≫
+     ss_advance ≫
+     let preferred_exception_return ← (next_instr_addr : machine (word 32)) in
+     let vect_offset = unsigned (0x08 : word 8) in
+     let except ← exception_syndrome ExceptionCauseHypervisorCall in
+     let except = with_syndrome (syndrome except)[15 : 0 := immediate] except in
+     let process_state ← read_register pstate in
+     if exception_level process_state == el2 then
+       aarch32_enter_hyp_mode except preferred_exception_return (of_nat vect_offset)
+     else
+       aarch32_enter_hyp_mode except preferred_exception_return (of_nat (unsigned (0x14 : word 8))))
+
+#[allow(missing_documentation)]
+def aarch32_call_hypervisor : word 16 → machine unit where
+  aarch32_call_hypervisor immediate =
+    (assert (have_el el2) ≫
+     let aarch32 ← el_using_aarch32 el2 in
+     if notb aarch32 then call_hypervisor immediate else aarch32_take_hvc_exception immediate)
+
+#[allow(missing_documentation)]
+def aarch32_take_svc_exception : word 16 → machine unit where
+  aarch32_take_svc_exception immediate =
+    (let except ← undefined_exception_record in
+     aarch32_it_advance ≫
+     ss_advance ≫
+     let route_to_hyp ←
+       (let process_state ← read_register pstate in
+        if exception_level process_state == el0 then
+          let enabled ← el2_enabled in
+          if enabled then let hcr ← hcr_read in pure (hcr_tge hcr) else pure False
+        else
+          pure False) in
+     let preferred_exception_return ← (next_instr_addr : machine (word 32)) in
+     let vect_offset = unsigned (0x08 : word 8) in
+     let condition ←
+       (let process_state ← read_register pstate in
+        if exception_level process_state == el2 then pure True else pure route_to_hyp) in
+     if condition then
+       let exception_syndrome ← exception_syndrome ExceptionCauseSupervisorCall in
+       let except = with_syndrome (syndrome exception_syndrome)[15 : 0 := immediate]
+                      exception_syndrome in
+       let process_state ← read_register pstate in
+       if exception_level process_state == el2 then
+         aarch32_enter_hyp_mode except preferred_exception_return (of_nat vect_offset)
+       else
+         aarch32_enter_hyp_mode except preferred_exception_return
+           (of_nat (unsigned (0x14 : word 8)))
+     else
+       aarch32_enter_mode m32_svc preferred_exception_return 0 (of_nat vect_offset))
+
+#[allow(missing_documentation)]
+def aarch32_call_supervisor : word 16 → machine unit where
+  aarch32_call_supervisor immediate_in =
+    (let aarch32_current_cond ← aarch32_current_cond in
+     let immediate ← (if aarch32_current_cond ≠? 0b1110 then
+                        (unknown_bits : machine (word 16))
+                      else
+                        pure immediate_in : machine (word 16)) in
+     let to_aarch64 ← aarch32_general_exceptions_to_aarch64 in
+     if to_aarch64 then call_supervisor immediate else aarch32_take_svc_exception immediate)
+
+#[allow(missing_documentation)]
+def aarch32_check_for_svc_trap : word 16 → machine unit where
+  aarch32_check_for_svc_trap immediate =
+    (let except ← undefined_exception_record in
+     let route_to_el2 ← (unknown : machine bool) in
+     let vect_offset ← (unknown : machine ℤ) in
+     let ext ← have_fgt_ext in
+     let route_to_el2 ←
+       (if ext then
+          let process_state ← read_register pstate in
+          let route_to_el2 ←
+            (if exception_level process_state == el0 then
+               let aarch32 ← el_using_aarch32 el1 in
+               if notb aarch32 then
+                 let enabled ← el2_enabled in
+                 if enabled then
+                   let hfgitr ← read_register hfgitr_el2 in
+                   if hfgitr_el2_svc_el0 hfgitr then
+                     let hcr ← read_register hcr_el2 in
+                     if notb (hcr_el2_e2h hcr && hcr_el2_tge hcr) then
+                       if notb (have_el el3) then
+                         pure True
+                       else
+                         let scr ← read_register scr_el3 in pure (scr_el3_fgt_en scr)
+                     else
+                       pure False
+                   else
+                     pure False
+                 else
+                   pure False
+               else
+                 pure False
+             else
+               pure False) in
+          when route_to_el2
+            (let exception_syndrome ← exception_syndrome ExceptionCauseSupervisorCall in
+             let except = with_syndrome (syndrome exception_syndrome)[15 : 0 := immediate]
+                            exception_syndrome in
+             let except = with_trapped_system_call True except in
+             let preferred_exception_return ← (this_instruction_address : machine (word 64)) in
+             let vect_offset = of_nat (unsigned (0x0 : word 4)) in
+             aarch64_take_exception el2 except preferred_exception_return vect_offset) ≫
+          pure route_to_el2
+        else
+          pure route_to_el2) in
+     pure ())
+
+#[allow(missing_documentation)]
+def aarch32_check_for_smc_undef_or_trap : machine unit where
+  aarch32_check_for_smc_undef_or_trap =
+    (let except ← undefined_exception_record in
+     let route_to_hyp ← (unknown : machine bool) in
+     let condition ←
+       (if notb (have_el el3) then
+          pure True
+        else
+          let process_state ← read_register pstate in
+          pure (exception_level process_state == el0)) in
+     when condition (throw ErrorUndefined) ≫
+     let enabled ← el2_enabled in
+     let condition ←
+       (if enabled then
+          let aarch32 ← el_using_aarch32 el2 in pure (notb aarch32)
+        else
+          pure False) in
+     if condition then
+       check_for_smc_undef_or_trap (zeros : word 16)
+     else
+       let route_to_hyp ←
+         (let enabled ← el2_enabled in
+          if enabled then
+            let process_state ← read_register pstate in
+            if exception_level process_state == el1 then
+              let hcr ← hcr_read in pure (hcr_tsc hcr)
+            else
+              pure False
+          else
+            pure False) in
+       when route_to_hyp
+         (let except ← exception_syndrome ExceptionCauseMonitorCall in
+          aarch32_take_hyp_trap_exception_exception_record except))
+
+#[allow(missing_documentation)]
+def aarch32_check_it_enabled : word 4 → machine unit where
+  aarch32_check_it_enabled mask =
+    (let accdesc ← undefined_access_descriptor in
+     let aligned ← (unknown : machine bool) in
+     let next_instr ← (unknown : machine (word 16)) in
+     let it_disabled ← (unknown : machine (word 1)) in
+     let process_state ← read_register pstate in
+     let it_disabled ← (if exception_level process_state == el2 then
+                          let hsctlr ← hsctlr_read in pure (boolean_word (hsctlr_itd hsctlr))
+                        else
+                          let aarch32 ← el_using_aarch32 el1 in
+                          if aarch32 then
+                            let sctlr_without_regime ← read_sctlr_without_regime in
+                            pure (boolean_word (aarch32_sctlr_itd sctlr_without_regime))
+                          else
+                            let current_sctlr ← read_current_sctlr in
+                            pure (boolean_word (sctlr_itd current_sctlr)) : machine (word 1)) in
+     when (it_disabled == 1)
+       (when (mask ≠? 0b1000) (throw ErrorUndefined) ≫
+        let accdesc ← create_acc_desc_i_fetch in
+        let next_instr_addr ← (next_instr_addr : machine (word 32)) in
+        let next_instr ←
+          (let result_word ← (aarch32_mem_single_read next_instr_addr
+                                accdesc True : machine (word (8 × 2))) in
+           pure (resize result_word : word 16)) in
+        when
+          (if (next_instr[15 : 14] : word 2) == 0b11 then
+             True
+           else if (next_instr[15 : 12] : word 4) == 0xB then
+             True
+           else if (next_instr[15 : 11] : word 5) == 0b10100 then
+             True
+           else if (next_instr[15 : 11] : word 5) == 0b01001 then
+             True
+           else if (next_instr[15 : 10] : word 6) == 0b010001 &&
+                     (next_instr[6 : 3] : word 4) == 0xF then
+             True
+           else
+             (next_instr[15 : 10] : word 6) == 0b010001 &&
+               next_instr[7] &&
+               (next_instr[2 : 0] : word 3) == 0b111) (throw ErrorUndefined)))
+
+#[allow(missing_documentation)]
+def lr_read : machine (word 32) where
+  lr_read = r_read 14
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_adc_i_op_a_txt : ℕ → word 32 → ℕ → bool → machine unit where
+  execute_aarch32_instrs_adc_i_op_a_txt d imm32 n set_flags =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat n) in
+     let process_state ← read_register pstate in
+     let (result, nzcv) = add_with_carry r imm32 (boolean_word (carry process_state)) in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_adc_r_op_a_txt : ℕ → ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_adc_r_op_a_txt d m n set_flags shift_n shift_t =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shifted ← shift r shift_t shift_n (boolean_word (carry process_state)) in
+     let r ← r_read (of_nat n) in
+     let process_state ← read_register pstate in
+     let (result, nzcv) = add_with_carry r shifted (boolean_word (carry process_state)) in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_add_i_op_a_a_txt : ℕ → word 32 → ℕ → bool → machine unit where
+  execute_aarch32_instrs_add_i_op_a_a_txt d imm32 n set_flags =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat n) in
+     let (result, nzcv) = add_with_carry r imm32 0 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_add_i_op_t_a_txt : ℕ → word 32 → ℕ → bool → machine unit where
+  execute_aarch32_instrs_add_i_op_t_a_txt d imm32 n set_flags =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat n) in
+     let (result, nzcv) = add_with_carry r imm32 0 in
+     r_set (of_nat d) result ≫
+     when set_flags
+       (modify_register pstate
+          (with_overflow nzcv[0] ∘ with_carry nzcv[1] ∘ with_zero nzcv[2] ∘ with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_add_r_op_a_txt : ℕ → ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_add_r_op_a_txt d m n set_flags shift_n shift_t =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shifted ← shift r shift_t shift_n (boolean_word (carry process_state)) in
+     let r ← r_read (of_nat n) in
+     let (result, nzcv) = add_with_carry r shifted 0 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_add_sp_i_op_a_txt : ℕ → word 32 → bool → machine unit where
+  execute_aarch32_instrs_add_sp_i_op_a_txt d imm32 set_flags =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read 13 in
+     let (result, nzcv) = add_with_carry r imm32 0 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_add_sp_r_op_a_txt : ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_add_sp_r_op_a_txt d m set_flags shift_n shift_t =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shifted ← shift r shift_t shift_n (boolean_word (carry process_state)) in
+     let r ← r_read 13 in
+     let (result, nzcv) = add_with_carry r shifted 0 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_and_i_op_a_txt : word 1 → ℕ → word 32 → ℕ → bool → machine unit where
+  execute_aarch32_instrs_and_i_op_a_txt carry d imm32 n set_flags =
+    (let r ← r_read (of_nat n) in
+     let result = r AND imm32 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_carry (word_boolean carry) ∘
+               with_zero (word_boolean (is_zero_bit result)) ∘
+               with_negative result[31])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_and_r_op_a_txt : ℕ → ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_and_r_op_a_txt d m n set_flags shift_n shift_t =
+    (let carry_value ← (unknown : machine (word 1)) in
+     let shifted ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shift_c ← shift_c r shift_t shift_n (boolean_word (carry process_state)) in
+     let (shifted, carry) = shift_c in
+     let r ← r_read (of_nat n) in
+     let result = r AND shifted in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_carry (word_boolean carry) ∘
+               with_zero (word_boolean (is_zero_bit result)) ∘
+               with_negative result[31])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_bic_i_op_a_txt : word 1 → ℕ → word 32 → ℕ → bool → machine unit where
+  execute_aarch32_instrs_bic_i_op_a_txt carry d imm32 n set_flags =
+    (let r ← r_read (of_nat n) in
+     let result = r AND NOT imm32 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_carry (word_boolean carry) ∘
+               with_zero (word_boolean (is_zero_bit result)) ∘
+               with_negative result[31])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_bic_r_op_a_txt : ℕ → ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_bic_r_op_a_txt d m n set_flags shift_n shift_t =
+    (let carry_value ← (unknown : machine (word 1)) in
+     let shifted ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shift_c ← shift_c r shift_t shift_n (boolean_word (carry process_state)) in
+     let (shifted, carry) = shift_c in
+     let r ← r_read (of_nat n) in
+     let result = r AND NOT shifted in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_carry (word_boolean carry) ∘
+               with_zero (word_boolean (is_zero_bit result)) ∘
+               with_negative result[31])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_eor_i_op_a_txt : word 1 → ℕ → word 32 → ℕ → bool → machine unit where
+  execute_aarch32_instrs_eor_i_op_a_txt carry d imm32 n set_flags =
+    (let r ← r_read (of_nat n) in
+     let result = r XOR imm32 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_carry (word_boolean carry) ∘
+               with_zero (word_boolean (is_zero_bit result)) ∘
+               with_negative result[31])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_eor_r_op_a_txt : ℕ → ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_eor_r_op_a_txt d m n set_flags shift_n shift_t =
+    (let carry_value ← (unknown : machine (word 1)) in
+     let shifted ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shift_c ← shift_c r shift_t shift_n (boolean_word (carry process_state)) in
+     let (shifted, carry) = shift_c in
+     let r ← r_read (of_nat n) in
+     let result = r XOR shifted in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_carry (word_boolean carry) ∘
+               with_zero (word_boolean (is_zero_bit result)) ∘
+               with_negative result[31])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_it_op_a_txt : word 4 → word 4 → machine unit where
+  execute_aarch32_instrs_it_op_a_txt firstcond mask =
+    (aarch32_check_it_enabled mask ≫
+     modify_register pstate
+       (λprocess_state.
+          with_if_then_state
+            (if_then_state process_state)[7 : 0 := (resize (firstcond ∥ mask) : word 8)]
+            process_state) ≫
+     write_register should_advance_it False)
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_mov_i_op_a_txt : word 1 → ℕ → word 32 → bool → machine unit where
+  execute_aarch32_instrs_mov_i_op_a_txt carry d imm32 set_flags =
+    if d == 15 then
+      if set_flags then alu_exception_return imm32 else alu_write_pc imm32
+    else
+      r_set (of_nat d) imm32 ≫
+      when set_flags
+        (modify_register pstate
+           (with_carry (word_boolean carry) ∘
+              with_zero (word_boolean (is_zero_bit imm32)) ∘
+              with_negative imm32[31]))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_mov_r_op_a_txt : ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_mov_r_op_a_txt d m set_flags shift_n shift_t =
+    (let carry_value ← (unknown : machine (word 1)) in
+     let shifted ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shift_c ← shift_c r shift_t shift_n (boolean_word (carry process_state)) in
+     let (shifted, carry) = shift_c in
+     if d == 15 then
+       if set_flags then alu_exception_return shifted else alu_write_pc shifted
+     else
+       r_set (of_nat d) shifted ≫
+       when set_flags
+         (modify_register pstate
+            (with_carry (word_boolean carry) ∘
+               with_zero (word_boolean (is_zero_bit shifted)) ∘
+               with_negative shifted[31])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_mvn_i_op_a_txt : word 1 → ℕ → word 32 → bool → machine unit where
+  execute_aarch32_instrs_mvn_i_op_a_txt carry d imm32 set_flags =
+    (let result = NOT imm32 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_carry (word_boolean carry) ∘
+               with_zero (word_boolean (is_zero_bit result)) ∘
+               with_negative result[31])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_mvn_r_op_a_txt : ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_mvn_r_op_a_txt d m set_flags shift_n shift_t =
+    (let carry_value ← (unknown : machine (word 1)) in
+     let shifted ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shift_c ← shift_c r shift_t shift_n (boolean_word (carry process_state)) in
+     let (shifted, carry) = shift_c in
+     let result = NOT shifted in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_carry (word_boolean carry) ∘
+               with_zero (word_boolean (is_zero_bit result)) ∘
+               with_negative result[31])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_orr_i_op_a_txt : word 1 → ℕ → word 32 → ℕ → bool → machine unit where
+  execute_aarch32_instrs_orr_i_op_a_txt carry d imm32 n set_flags =
+    (let r ← r_read (of_nat n) in
+     let result = r OR imm32 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_carry (word_boolean carry) ∘
+               with_zero (word_boolean (is_zero_bit result)) ∘
+               with_negative result[31])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_orr_r_op_a_txt : ℕ → ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_orr_r_op_a_txt d m n set_flags shift_n shift_t =
+    (let carry_value ← (unknown : machine (word 1)) in
+     let shifted ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shift_c ← shift_c r shift_t shift_n (boolean_word (carry process_state)) in
+     let (shifted, carry) = shift_c in
+     let r ← r_read (of_nat n) in
+     let result = r OR shifted in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_carry (word_boolean carry) ∘
+               with_zero (word_boolean (is_zero_bit result)) ∘
+               with_negative result[31])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_pop_op_a_txt : bool → word 16 → machine unit where
+  execute_aarch32_instrs_pop_op_a_txt unaligned_allowed registers =
+    (let address ← r_read 13 in
+     let address ← for_each [0 .. 14] address
+                     (λi address.
+                        if registers[i] then
+                          let condition ←
+                            (if unaligned_allowed then
+                               let result_word ← (mem_u_read address : machine (word (8 × 4))) in
+                               pure (resize result_word : word 32)
+                             else
+                               let result_word ← (mem_a_read address : machine (word (8 × 4))) in
+                               pure (resize result_word : word 32) : machine (word 32)) in
+                          r_set (of_nat i) condition ≫ pure (address + 4)
+                        else
+                          pure address) in
+     when registers[15]
+       (if unaligned_allowed then
+          if (address[1 : 0] : word 2) == 0b00 then
+            let mem_u ←
+              (let result_word ← (mem_u_read address : machine (word (8 × 4))) in
+               pure (resize result_word : word 32)) in
+            load_write_pc mem_u
+          else
+            throw ErrorUnpredictable
+        else
+          let mem_a ←
+            (let result_word ← (mem_a_read address : machine (word (8 × 4))) in
+             pure (resize result_word : word 32)) in
+          load_write_pc mem_a) ≫
+     when (notb registers[13])
+       (let r ← r_read 13 in r_set 13 (r + of_int (4 ⋅ bit_count registers))) ≫
+     when registers[13]
+       (let unknown_bits ← (unknown_bits : machine (word 32)) in r_set 13 unknown_bits))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_push_op_a_txt : bool → word 16 → machine unit where
+  execute_aarch32_instrs_push_op_a_txt unaligned_allowed registers =
+    (let r ← r_read 13 in
+     let address = r - of_int (4 ⋅ bit_count registers) in
+     let address ← for_each [0 .. 14] address
+                     (λi address.
+                        if registers[i] then
+                          (if i == 13 && of_nat i ≠? lowest_set_bit registers then
+                             let unknown_bits ← (unknown_bits : machine (word 32)) in
+                             mem_a_set address (resize unknown_bits : word (8 × 4))
+                           else if unaligned_allowed then
+                             let r ← r_read (of_nat i) in
+                             mem_u_set address (resize r : word (8 × 4))
+                           else
+                             let r ← r_read (of_nat i) in
+                             mem_a_set address (resize r : word (8 × 4))) ≫
+                          pure (address + 4)
+                        else
+                          pure address) in
+     when registers[15]
+       (if unaligned_allowed then
+          let pc_store_value ← pc_store_value in
+          mem_u_set address (resize pc_store_value : word (8 × 4))
+        else
+          let pc_store_value ← pc_store_value in
+          mem_a_set address (resize pc_store_value : word (8 × 4))) ≫
+     let r ← r_read 13 in r_set 13 (r - of_int (4 ⋅ bit_count registers)))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_rsb_i_op_a_txt : ℕ → word 32 → ℕ → bool → machine unit where
+  execute_aarch32_instrs_rsb_i_op_a_txt d imm32 n set_flags =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat n) in
+     let (result, nzcv) = add_with_carry (NOT r) imm32 1 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_rsb_r_op_a_txt : ℕ → ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_rsb_r_op_a_txt d m n set_flags shift_n shift_t =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shifted ← shift r shift_t shift_n (boolean_word (carry process_state)) in
+     let r ← r_read (of_nat n) in
+     let (result, nzcv) = add_with_carry (NOT r) shifted 1 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_rsc_i_op_a_txt : ℕ → word 32 → ℕ → bool → machine unit where
+  execute_aarch32_instrs_rsc_i_op_a_txt d imm32 n set_flags =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat n) in
+     let process_state ← read_register pstate in
+     let (result, nzcv) = add_with_carry (NOT r) imm32 (boolean_word (carry process_state)) in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_rsc_r_op_a_txt : ℕ → ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_rsc_r_op_a_txt d m n set_flags shift_n shift_t =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shifted ← shift r shift_t shift_n (boolean_word (carry process_state)) in
+     let r ← r_read (of_nat n) in
+     let process_state ← read_register pstate in
+     let (result, nzcv) = add_with_carry (NOT r) shifted (boolean_word (carry process_state)) in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_sbc_i_op_a_txt : ℕ → word 32 → ℕ → bool → machine unit where
+  execute_aarch32_instrs_sbc_i_op_a_txt d imm32 n set_flags =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat n) in
+     let process_state ← read_register pstate in
+     let (result, nzcv) = add_with_carry r (NOT imm32) (boolean_word (carry process_state)) in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_sbc_r_op_a_txt : ℕ → ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_sbc_r_op_a_txt d m n set_flags shift_n shift_t =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shifted ← shift r shift_t shift_n (boolean_word (carry process_state)) in
+     let r ← r_read (of_nat n) in
+     let process_state ← read_register pstate in
+     let (result, nzcv) = add_with_carry r (NOT shifted) (boolean_word (carry process_state)) in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_sub_i_op_a_txt : ℕ → word 32 → ℕ → bool → machine unit where
+  execute_aarch32_instrs_sub_i_op_a_txt d imm32 n set_flags =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat n) in
+     let (result, nzcv) = add_with_carry r (NOT imm32) 1 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_sub_r_op_a_txt : ℕ → ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_sub_r_op_a_txt d m n set_flags shift_n shift_t =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shifted ← shift r shift_t shift_n (boolean_word (carry process_state)) in
+     let r ← r_read (of_nat n) in
+     let (result, nzcv) = add_with_carry r (NOT shifted) 1 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_sub_sp_i_op_a_txt : ℕ → word 32 → bool → machine unit where
+  execute_aarch32_instrs_sub_sp_i_op_a_txt d imm32 set_flags =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read 13 in
+     let (result, nzcv) = add_with_carry r (NOT imm32) 1 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_sub_sp_r_op_a_txt : ℕ → ℕ → bool → ℤ → sr_type → machine unit where
+  execute_aarch32_instrs_sub_sp_r_op_a_txt d m set_flags shift_n shift_t =
+    (let nzcv ← (unknown : machine (word 4)) in
+     let result ← (unknown : machine (word 32)) in
+     let r ← r_read (of_nat m) in
+     let process_state ← read_register pstate in
+     let shifted ← shift r shift_t shift_n (boolean_word (carry process_state)) in
+     let r ← r_read 13 in
+     let (result, nzcv) = add_with_carry r (NOT shifted) 1 in
+     if d == 15 then
+       if set_flags then alu_exception_return result else alu_write_pc result
+     else
+       r_set (of_nat d) result ≫
+       when set_flags
+         (modify_register pstate
+            (with_overflow nzcv[0] ∘
+               with_carry nzcv[1] ∘
+               with_zero nzcv[2] ∘
+               with_negative nzcv[3])))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_svc_op_a_txt : word 32 → machine unit where
+  execute_aarch32_instrs_svc_op_a_txt imm32 =
+    (aarch32_check_for_svc_trap imm32[15 : 0] ≫ aarch32_call_supervisor imm32[15 : 0])
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_tbb_op_a_txt : bool → ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_tbb_op_a_txt is_tbh m n =
+    (let halfwords ← (unknown : machine ℕ) in
+     let halfwords ←
+       (if is_tbh then
+          let n_r ← r_read (of_nat n) in
+          let m_r ← r_read (of_nat m) in
+          let mem_u ←
+            (let result_word ← (mem_u_read (n_r + m_r << 1) : machine (word (8 × 2))) in
+             pure (resize result_word : word 16)) in
+          pure (unsigned mem_u)
+        else
+          let n_r ← r_read (of_nat n) in
+          let m_r ← r_read (of_nat m) in
+          let mem_u ←
+            (let result_word ← (mem_u_read (n_r + m_r) : machine (word (8 × 1))) in
+             pure (resize result_word : word 8)) in
+          pure (unsigned mem_u)) in
+     let pc_read_word ← pc_read_word in
+     branch_write_pc (pc_read_word + from_natural (2 ⋅ halfwords)) BranchIndirect)
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_cps_op_t_as_txt :
+    bool → bool → bool → bool → bool → bool → word 5 → machine unit where
+  execute_aarch32_instrs_cps_op_t_as_txt affect_a affect_f affect_i changemode disable enable mode =
+    (let process_state ← read_register pstate in
+     when (exception_level process_state ≠? el0)
+       (when enable
+          (when affect_a (modify_register pstate (with_serror_mask False)) ≫
+           when affect_i (modify_register pstate (with_irq_mask False)) ≫
+           when affect_f (modify_register pstate (with_fiq_mask False))) ≫
+        when disable
+          (when affect_a (modify_register pstate (with_serror_mask True)) ≫
+           when affect_i (modify_register pstate (with_irq_mask True)) ≫
+           when affect_f (modify_register pstate (with_fiq_mask True))) ≫
+        when changemode (aarch32_write_mode_by_instr mode)))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_eret_op_as_txt : machine unit where
+  execute_aarch32_instrs_eret_op_as_txt =
+    (let new_pc_value ← (unknown : machine (word 32)) in
+     let condition ← halted in
+     if notb condition then
+       let condition ←
+         (let process_state ← read_register pstate in
+          if mode process_state == m32_user then
+            pure True
+          else
+            let process_state ← read_register pstate in pure (mode process_state == m32_system)) in
+       if condition then
+         throw ErrorUnpredictable
+       else
+         let process_state ← read_register pstate in
+         let new_pc_value ← (if exception_level process_state == el2 then
+                               elr_hyp_read
+                             else
+                               r_read 14 : machine (word 32)) in
+         let spsr ← (spsr_read : machine (word 32)) in aarch32_exception_return new_pc_value spsr
+     else
+       let process_state ← read_register pstate in
+       if mode process_state == m32_user then
+         throw ErrorUndefined
+       else
+         let process_state ← read_register pstate in
+         if mode process_state == m32_system then
+           throw ErrorUnpredictable
+         else
+           let _ = synchronize_context in debug_restore_psr)
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_hvc_op_as_txt : word 16 → machine unit where
+  execute_aarch32_instrs_hvc_op_as_txt imm16 =
+    (let condition ←
+       (let process_state ← read_register pstate in
+        if exception_level process_state == el0 then
+          pure True
+        else
+          let process_state ← read_register pstate in
+          if exception_level process_state == el3 then
+            pure True
+          else
+            let enabled ← el2_enabled in pure (notb enabled)) in
+     when condition (throw ErrorUndefined) ≫
+     let hvc_enable ← (unknown : machine (word 1)) in
+     let hvc_enable ← (if have_el el3 then
+                         let aarch32 ← el_using_aarch32 el3 in
+                         let condition ←
+                           (if aarch32 then
+                              let scr ← read_register scr in
+                              if notb (aarch32_scr_hce scr) then
+                                let process_state ← read_register pstate in
+                                pure (exception_level process_state == el2)
+                              else
+                                pure False
+                            else
+                              pure False) in
+                         if condition then
+                           throw ErrorUnpredictable
+                         else
+                           let scr_gen ← scr_gen_read in pure (boolean_word (scr_hce scr_gen))
+                       else
+                         let aarch32 ← el_using_aarch32 el2 in
+                         if aarch32 then
+                           let hcr ← hcr_read in pure (NOT boolean_word (hcr_hcd hcr))
+                         else
+                           let hcr ← read_register hcr_el2 in
+                           pure (NOT boolean_word (hcr_el2_hcd hcr)) : machine (word 1)) in
+     if hvc_enable == 0 then throw ErrorUndefined else aarch32_call_hypervisor imm16)
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_rfe_op_as_txt : bool → ℕ → bool → bool → machine unit where
+  execute_aarch32_instrs_rfe_op_as_txt increment_name n wback wordhigher =
+    (let address ← (unknown : machine (word 32)) in
+     let new_pc_value ← (unknown : machine (word 32)) in
+     let spsr ← (unknown : machine (word 32)) in
+     let process_state ← read_register pstate in
+     if exception_level process_state == el2 then
+       throw ErrorUndefined
+     else
+       let process_state ← read_register pstate in
+       if exception_level process_state == el0 then
+         throw ErrorUnpredictable
+       else
+         let condition ← (if increment_name then
+                            r_read (of_nat n)
+                          else
+                            let r ← r_read (of_nat n) in pure (r - 8) : machine (word 32)) in
+         let address = (if wordhigher then condition + 4 else condition) in
+         let new_pc_value ←
+           (let result_word ← (mem_a_read address : machine (word (8 × 4))) in
+            pure (resize result_word : word 32)) in
+         let spsr ←
+           (let result_word ← (mem_a_read (address + 4) : machine (word (8 × 4))) in
+            pure (resize result_word : word 32)) in
+         when wback
+           (let condition ← (if increment_name then
+                               let r ← r_read (of_nat n) in pure (r + 8)
+                             else
+                               let r ← r_read (of_nat n) in pure (r - 8) : machine (word 32)) in
+            r_set (of_nat n) condition) ≫
+         aarch32_exception_return new_pc_value spsr)
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_smc_op_as_txt : machine unit where
+  execute_aarch32_instrs_smc_op_as_txt =
+    (let c ← (unknown : machine constraint) in
+     aarch32_check_for_smc_undef_or_trap ≫
+     let aarch32 ← el_using_aarch32 el3 in
+     (if notb aarch32 then
+        let scr ← read_register scr_el3 in when (scr_el3_smd scr) (throw ErrorUndefined)
+      else
+        let scr ← read_register scr in
+        when (aarch32_scr_scd scr)
+          (let current_security_state ← current_security_state in
+           when (current_security_state == SecurityStateSecure)
+             (let c ← constrain_unpredictable UnpredictableSmcDisabled in
+              assert (c == ConstraintNop || c == ConstraintUndef) ≫
+              when (c == ConstraintNop) end_of_instruction) ≫
+           throw ErrorUndefined)) ≫
+     let aarch32 ← el_using_aarch32 el3 in
+     if notb aarch32 then call_secure_monitor (zeros : word 16) else aarch32_take_smc_exception)
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_srs_op_a_as_txt : bool → word 5 → bool → bool → machine unit where
+  execute_aarch32_instrs_srs_op_a_as_txt increment_name mode_value wback wordhigher =
+    (let process_state ← read_register pstate in
+     when (exception_level process_state == el2) (throw ErrorUndefined) ≫
+     let condition ←
+       (let process_state ← read_register pstate in
+        if mode process_state == m32_user then
+          pure True
+        else
+          let process_state ← read_register pstate in pure (mode process_state == m32_system)) in
+     (if condition then
+        throw ErrorUnpredictable
+      else if mode_value == m32_hyp then
+        throw ErrorUnpredictable
+      else if mode_value == m32_monitor then
+        let condition ←
+          (if notb (have_el el3) then
+             pure True
+           else
+             let current_security_state ← current_security_state in
+             pure (neq_any current_security_state SecurityStateSecure)) in
+        if condition then
+          throw ErrorUnpredictable
+        else
+          let aarch32 ← el_using_aarch32 el3 in when (notb aarch32) monitor_mode_trap
+      else
+        let condition ← bad_mode mode_value in when condition (throw ErrorUnpredictable)) ≫
+     let base ← rmode_read 13 mode_value in
+     let address = (if increment_name then base else base - 8) in
+     let address = (if wordhigher then address + 4 else address) in
+     let lr ← lr_read in
+     mem_a_set address (resize lr : word (8 × 4)) ≫
+     let spsr ← (spsr_read : machine (word 32)) in
+     mem_a_set (address + 4) (resize spsr : word (8 × 4)) ≫
+     when wback (rmode_set 13 mode_value (if increment_name then base + 8 else base - 8)))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_srs_op_t_as_txt : bool → word 5 → bool → bool → machine unit where
+  execute_aarch32_instrs_srs_op_t_as_txt increment_name mode_value wback wordhigher =
+    (let process_state ← read_register pstate in
+     when (exception_level process_state == el2) (throw ErrorUndefined) ≫
+     let condition ←
+       (let process_state ← read_register pstate in
+        if mode process_state == m32_user then
+          pure True
+        else
+          let process_state ← read_register pstate in pure (mode process_state == m32_system)) in
+     (if condition then
+        throw ErrorUnpredictable
+      else if mode_value == m32_hyp then
+        throw ErrorUnpredictable
+      else if mode_value == m32_monitor then
+        let condition ←
+          (if notb (have_el el3) then
+             pure True
+           else
+             let current_security_state ← current_security_state in
+             pure (neq_any current_security_state SecurityStateSecure)) in
+        if condition then
+          throw ErrorUnpredictable
+        else
+          let aarch32 ← el_using_aarch32 el3 in when (notb aarch32) monitor_mode_trap
+      else
+        let condition ← bad_mode mode_value in when condition (throw ErrorUnpredictable)) ≫
+     let base ← rmode_read 13 mode_value in
+     let address = (if increment_name then base else base - 8) in
+     let address = (if wordhigher then address + 4 else address) in
+     let lr ← lr_read in
+     mem_a_set address (resize lr : word (8 × 4)) ≫
+     let spsr ← (spsr_read : machine (word 32)) in
+     mem_a_set (address + 4) (resize spsr : word (8 × 4)) ≫
+     when wback (rmode_set 13 mode_value (if increment_name then base + 8 else base - 8)))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_lda_op_a_txt : ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_lda_op_a_txt n t =
+    (let address ← r_read (of_nat n) in
+     let _ = aarch32_set_ls_instruction_syndrome 4 False (of_nat t) True in
+     let mem_o ←
+       (let result_word ← (mem_o_read address : machine (word (8 × 4))) in
+        pure (resize result_word : word 32)) in
+     r_set (of_nat t) mem_o)
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_ldab_op_a_txt : ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_ldab_op_a_txt n t =
+    (let address ← r_read (of_nat n) in
+     let _ = aarch32_set_ls_instruction_syndrome 1 False (of_nat t) True in
+     let mem_o ←
+       (let result_word ← (mem_o_read address : machine (word (8 × 1))) in
+        pure (resize result_word : word 8)) in
+     r_set (of_nat t) (resize mem_o))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_ldaex_op_a_txt : ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_ldaex_op_a_txt n t =
+    (let address ← r_read (of_nat n) in
+     aarch32_set_exclusive_monitors address 4 ≫
+     let _ = aarch32_set_ls_instruction_syndrome 4 False (of_nat t) True in
+     let mem_o ←
+       (let result_word ← (mem_o_read address : machine (word (8 × 4))) in
+        pure (resize result_word : word 32)) in
+     r_set (of_nat t) mem_o)
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_ldaexb_op_a_txt : ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_ldaexb_op_a_txt n t =
+    (let address ← r_read (of_nat n) in
+     aarch32_set_exclusive_monitors address 1 ≫
+     let _ = aarch32_set_ls_instruction_syndrome 1 False (of_nat t) True in
+     let mem_o ←
+       (let result_word ← (mem_o_read address : machine (word (8 × 1))) in
+        pure (resize result_word : word 8)) in
+     r_set (of_nat t) (resize mem_o))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_ldaexd_op_a_txt : ℕ → ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_ldaexd_op_a_txt n t t2 =
+    (let address ← r_read (of_nat n) in
+     aarch32_set_exclusive_monitors address 8 ≫
+     let _ = aarch32_set_ls_instruction_syndrome 8 False (of_nat t) True in
+     let value ←
+       (let result_word ← (mem_o_read address : machine (word (8 × 8))) in
+        pure (resize result_word : word 64)) in
+     let endian ← big_endian AccessGpr in
+     r_set (of_nat t) (if endian then value[63 : 32] else value[31 : 0]) ≫
+     let endian ← big_endian AccessGpr in
+     r_set (of_nat t2) (if endian then value[31 : 0] else value[63 : 32]))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_ldaexh_op_a_txt : ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_ldaexh_op_a_txt n t =
+    (let address ← r_read (of_nat n) in
+     aarch32_set_exclusive_monitors address 2 ≫
+     let _ = aarch32_set_ls_instruction_syndrome 2 False (of_nat t) True in
+     let mem_o ←
+       (let result_word ← (mem_o_read address : machine (word (8 × 2))) in
+        pure (resize result_word : word 16)) in
+     r_set (of_nat t) (resize mem_o))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_ldah_op_a_txt : ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_ldah_op_a_txt n t =
+    (let address ← r_read (of_nat n) in
+     let _ = aarch32_set_ls_instruction_syndrome 2 False (of_nat t) True in
+     let mem_o ←
+       (let result_word ← (mem_o_read address : machine (word (8 × 2))) in
+        pure (resize result_word : word 16)) in
+     r_set (of_nat t) (resize mem_o))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_stl_op_a_txt : ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_stl_op_a_txt n t =
+    (let address ← r_read (of_nat n) in
+     let _ = aarch32_set_ls_instruction_syndrome 4 False (of_nat t) True in
+     let r ← r_read (of_nat t) in mem_o_set address (resize r : word (8 × 4)))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_stlb_op_a_txt : ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_stlb_op_a_txt n t =
+    (let address ← r_read (of_nat n) in
+     let _ = aarch32_set_ls_instruction_syndrome 1 False (of_nat t) True in
+     let r ← r_read (of_nat t) in mem_o_set address (resize (r[7 : 0] : word 8) : word (8 × 1)))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_stlex_op_a_txt : ℕ → ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_stlex_op_a_txt d n t =
+    (let address ← r_read (of_nat n) in
+     let pass ← aarch32_exclusive_monitors_pass address 4 in
+     if pass then
+       let _ = aarch32_set_ls_instruction_syndrome 4 False (of_nat t) True in
+       let r ← r_read (of_nat t) in
+       mem_o_set address (resize r : word (8 × 4)) ≫ r_set (of_nat d) (resize (0 : word 1))
+     else
+       r_set (of_nat d) (resize (1 : word 1)))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_stlexb_op_a_txt : ℕ → ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_stlexb_op_a_txt d n t =
+    (let address ← r_read (of_nat n) in
+     let pass ← aarch32_exclusive_monitors_pass address 1 in
+     if pass then
+       let _ = aarch32_set_ls_instruction_syndrome 1 False (of_nat t) True in
+       let r ← r_read (of_nat t) in
+       mem_o_set address (resize (r[7 : 0] : word 8) : word (8 × 1)) ≫
+       r_set (of_nat d) (resize (0 : word 1))
+     else
+       r_set (of_nat d) (resize (1 : word 1)))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_stlexd_op_a_txt : ℕ → ℕ → ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_stlexd_op_a_txt d n t t2 =
+    (let address ← r_read (of_nat n) in
+     let endian ← big_endian AccessGpr in
+     let value ← (if endian then
+                    let t_r ← r_read (of_nat t) in
+                    let t2_r ← r_read (of_nat t2) in
+                    pure (resize (t_r ∥ t2_r))
+                  else
+                    let t2_r ← r_read (of_nat t2) in
+                    let t_r ← r_read (of_nat t) in
+                    pure (resize (t2_r ∥ t_r)) : machine (word 64)) in
+     let pass ← aarch32_exclusive_monitors_pass address 8 in
+     if pass then
+       let _ = aarch32_set_ls_instruction_syndrome 8 False (of_nat t) True in
+       mem_o_set address (resize value : word (8 × 8)) ≫ r_set (of_nat d) (resize (0 : word 1))
+     else
+       r_set (of_nat d) (resize (1 : word 1)))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_stlexh_op_a_txt : ℕ → ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_stlexh_op_a_txt d n t =
+    (let address ← r_read (of_nat n) in
+     let pass ← aarch32_exclusive_monitors_pass address 2 in
+     if pass then
+       let _ = aarch32_set_ls_instruction_syndrome 2 False (of_nat t) True in
+       let r ← r_read (of_nat t) in
+       mem_o_set address (resize (r[15 : 0] : word 16) : word (8 × 2)) ≫
+       r_set (of_nat d) (resize (0 : word 1))
+     else
+       r_set (of_nat d) (resize (1 : word 1)))
+
+#[allow(missing_documentation)]
+def execute_aarch32_instrs_stlh_op_a_txt : ℕ → ℕ → machine unit where
+  execute_aarch32_instrs_stlh_op_a_txt n t =
+    (let address ← r_read (of_nat n) in
+     let _ = aarch32_set_ls_instruction_syndrome 2 False (of_nat t) True in
+     let r ← r_read (of_nat t) in mem_o_set address (resize (r[15 : 0] : word 16) : word (8 × 2)))

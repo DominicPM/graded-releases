@@ -1,0 +1,659 @@
+/// AND, ORR, EOR and ANDS (immediate) on the Sail-generated Arm
+/// specification, at the execute function.
+///
+/// The specification's execute function for the family
+/// ([`execute_logical_immediate`]) reads `X[n]`, in which register 31 is the
+/// zero register, combines it with the decoded bitmask immediate by the
+/// operation that `op` names ([`logical_operation`]), sets `N` and `Z` from
+/// the result and clears `C` and `V` for ANDS ([`condition_flags_clear`]),
+/// and writes the result to `X[d]`, or to the selected stack pointer when `d`
+/// is 31 and the flags are not set. The decoders form their immediates with
+/// [`decode_bit_masks`]; the rules here describe the execute function at either
+/// register width.
+///
+/// Each rule is a weakest-precondition entailment of
+/// [`theory@Logic.Separation.Language.Program`], composed from the accessor
+/// rules of [`theory@Language.AArch64.ProgramLogic.Accessors`]: from a
+/// precondition that forces the source, AND, ORR and EOR with destination
+/// `d ≠ 31` need the exclusively owned destination and the postcondition once
+/// it holds the result ([`ResourceHeap.wp_execute_logical_immediate`]); ANDS
+/// also needs the exclusively owned flags
+/// ([`ResourceHeap.wp_execute_logical_immediate_flags`]); and TST, ANDS with
+/// the zero register as destination, discards the result and needs only the
+/// flags ([`ResourceHeap.wp_execute_logical_immediate_test`]). The source
+/// initializes the result with an UNKNOWN before overwriting it, so the rules
+/// require a handler that supplies at least one choice answer and no other
+/// kind of answer to the choice request.
+theory Language.AArch64.ProgramLogic.Instructions.Logical.Immediate where
+
+open import Algebra.Ring.Basic
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+import Data.List.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Word.Bitwise
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Instructions.Logical.Basic
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Direct
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Language.Sail.Weakest
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// ORR (immediate) decodes as AND does: the encodings differ only in the fields that the decoder
+/// examines.
+lemma decode_orr_immediate_and:
+  shows decode_orr_immediate rd rn imms immr n_field opc sf =
+    decode_and_immediate rd rn imms immr n_field opc sf
+by (simp only: decode_orr_immediate.def decode_and_immediate.def)
+
+/// EOR (immediate) decodes as AND does.
+lemma decode_eor_immediate_and:
+  shows decode_eor_immediate rd rn imms immr n_field opc sf =
+    decode_and_immediate rd rn imms immr n_field opc sf
+by (simp only: decode_eor_immediate.def decode_and_immediate.def)
+
+/// ANDS (immediate) decodes as AND does.
+lemma decode_ands_immediate_and:
+  shows decode_ands_immediate rd rn imms immr n_field opc sf =
+    decode_and_immediate rd rn imms immr n_field opc sf
+by (simp only: decode_ands_immediate.def decode_and_immediate.def)
+
+/// The operation and flag choice that the decoder makes from the field `opc`: AND, ORR and EOR
+/// leave the flags alone, and ANDS (`0b11`) sets them.
+def immediate_operation : word 2 → Types.logical_op × bool where
+  immediate_operation opc =
+    if opc == 0b00 then
+       (Types.LogicalAnd, False)
+     else if opc == 0b01 then
+       (Types.LogicalOrr, False)
+     else if opc == 0b10 then
+       (Types.LogicalEor, False)
+     else
+       (Types.LogicalAnd, True)
+
+/// The field `0b00` selects AND without flags.
+lemma immediate_operation_and:
+  shows immediate_operation 0b00 = (Types.LogicalAnd, False)
+by (simp add: immediate_operation.def)
+
+/// The field `0b01` selects ORR without flags.
+lemma immediate_operation_orr:
+  shows immediate_operation 0b01 = (Types.LogicalOrr, False)
+by (simp add: immediate_operation.def eq_word.unfoldings)
+
+/// The field `0b10` selects EOR without flags.
+lemma immediate_operation_eor:
+  shows immediate_operation 0b10 = (Types.LogicalEor, False)
+by (simp add: immediate_operation.def eq_word.unfoldings)
+
+/// The field `0b11` selects AND with flags, which is ANDS.
+lemma immediate_operation_ands:
+  shows immediate_operation 0b11 = (Types.LogicalAnd, True)
+by (simp add: immediate_operation.def eq_word.unfoldings)
+
+context ResourceHeap where
+  include Notation
+
+  /// AND, ORR and EOR (immediate) at a supported width: from a precondition
+  /// that forces the source to `first`, the execute function without the
+  /// flags needs the exclusively owned destination and the postcondition
+  /// once it holds, zero-extended, [`logical_operation`] of `first` and the
+  /// immediate.
+  lemma wp_execute_logical_immediate:
+      fixes α : {dimension}
+        and H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and imm first : word α
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and width_supported: register_write_width (width imm)
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word α) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize (logical_operation op False first imm) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_logical_immediate (unsigned rd) imm (unsigned rn) op False) {Q}
+  proof -
+    have general: unsigned rd ≠ 31
+      using register_field_below[OF destination]
+      by omega
+    have target: (unsigned rd == 31 && notb False) = False
+      by (simp only: equal_other[OF general] false_conjunction)
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full] sequential (write_x (of_nat (unsigned rd)) result) {Q}
+        if selected: result = logical_operation op False first imm
+        for result : word α
+      using consumed
+      by (simp only: selected[symmetric];
+        rule wp_write_x[OF exclusive destination register_write_width_word[OF width_supported]])
+    show ?thesis
+      by (simp only: execute_logical_immediate.def let_in.def followed_by.def sequential_bind sequential_if
+          sequential_when when_false target bool.case.simps;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_word[OF width_supported] read_first];
+        simp only: sequential_pure Expression.bind_pure;
+        rule writing; simp add: logical_operation.def let_in.def)
+  qed
+
+  /// ANDS (immediate) at a supported width, and the flag-setting execute
+  /// function for any operation: from a precondition that forces the source
+  /// to `first`, it needs the exclusively owned destination and flags and the
+  /// postcondition once they hold the result and the flags with `N` from its
+  /// top bit, `Z` from its being zero, and `C` and `V` clear.
+  lemma wp_execute_logical_immediate_flags:
+      fixes α : {dimension}
+        and H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and imm first : word α
+        and nzcv : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and width_supported: register_write_width (width imm)
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word α) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (let result = logical_operation op False first imm in
+           X rd ↦[full] resize result ⋆
+             NZCV ↦[full] condition_flags result[width result - 1 : width result - 1] (is_zero_bit result) 0 0 −∗
+             Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_logical_immediate (unsigned rd) imm (unsigned rn) op True) {Q}
+  proof -
+    have general: unsigned rd ≠ 31
+      using register_field_below[OF destination]
+      by omega
+    have target: (unsigned rd == 31 && notb True) = False
+      by (simp only: equal_other[OF general] false_conjunction)
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential
+            (modify_register pstate
+                (with_condition_flags
+                  (condition_flags result[width imm - 1 : width imm - 1] (is_zero_bit result) 0 0)) ≫
+              write_x (of_nat (unsigned rd)) result) {Q}
+        if selected: result = logical_operation op False first imm
+        for result : word α
+    proof -
+      have replaced: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] resize result ⋆
+            NZCV ↦[full] condition_flags result[width imm - 1 : width imm - 1] (is_zero_bit result) 0 0 −∗ Q ())
+        using consumed
+        by (simp only: selected[symmetric] let_in.def width.def)
+      show ?thesis
+        by (simp only: followed_by.def sequential_bind; rule Logic.program_weakest_bind;
+          rule wp_write_flags_x[OF exclusive destination register_write_width_word[OF width_supported] replaced])
+    qed
+    show ?thesis
+      by (simp only: execute_logical_immediate.def sequential_bind sequential_if sequential_when target bool.case.simps;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_word[OF width_supported] read_first];
+        simp only: let_in.def when_true bool.case.simps condition_flags_clear
+          with_condition_flags_bits[symmetric];
+        rule writing; simp add: logical_operation.def let_in.def)
+  qed
+
+  /// TST (immediate) at a supported width, the flag-setting execute function
+  /// with the zero register as destination: from a precondition that forces
+  /// the source to `first`, it needs only the exclusively owned flags and the
+  /// postcondition once they hold the flags of the result, which is
+  /// discarded.
+  lemma wp_execute_logical_immediate_test:
+      fixes α : {dimension}
+        and H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and imm first : word α
+        and nzcv : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and width_supported: register_write_width (width imm)
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word α) = first
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆
+          (let result = logical_operation op False first imm in
+           NZCV ↦[full] condition_flags result[width result - 1 : width result - 1] (is_zero_bit result) 0 0 −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (execute_logical_immediate 31 imm (unsigned rn) op True) {Q}
+  proof -
+    have target: ((31 : ℕ) == 31 && notb True) = False
+      by (simp only: equal_refl true_conjunction negate_true)
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+          sequential
+            (modify_register pstate
+                (with_condition_flags
+                  (condition_flags result[width imm - 1 : width imm - 1] (is_zero_bit result) 0 0)) ≫
+              write_x (of_nat 31) result) {Q}
+        if selected: result = logical_operation op False first imm
+        for result : word α
+    proof -
+      have flagged: P ⊢ NZCV ↦[full] nzcv ⋆
+          (NZCV ↦[full] condition_flags result[width imm - 1 : width imm - 1] (is_zero_bit result) 0 0 −∗ Q ())
+        using consumed
+        by (simp only: selected[symmetric] let_in.def width.def)
+      show ?thesis
+        by (simp only: followed_by.def sequential_bind; rule Logic.program_weakest_bind;
+          rule wp_write_flags_zero[OF exclusive register_write_width_word[OF width_supported] flagged])
+    qed
+    show ?thesis
+      by (simp only: execute_logical_immediate.def sequential_bind sequential_if sequential_when target bool.case.simps;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_word[OF width_supported] read_first];
+        simp only: let_in.def when_true bool.case.simps condition_flags_clear
+          with_condition_flags_bits[symmetric];
+        rule writing; simp add: logical_operation.def let_in.def)
+  qed
+
+  /// Decoded AND, ORR and EOR (immediate) on 64-bit registers, `sf` set: the operation is the
+  /// one that `opc` selects ([`immediate_operation`]), and the immediate is the one that
+  /// `decode_bit_masks` yields. [`ResourceHeap.wp_execute_logical_immediate`]
+  /// at the immediate.
+  lemma wp_decode_logical_immediate_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and op : Types.logical_op
+        and old : word 64
+        and first imm tmask : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and wide: sf = 1
+        and operation: immediate_operation opc = (op, False)
+        and masks: (decode_bit_masks n_field imms immr True : machine (word 64 × word 64)) =
+          pure (imm, tmask)
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (logical_operation op False first imm) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_and_immediate rd rn imms immr n_field opc sf) {Q}
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    show ?thesis
+      by (simp only: decode_and_immediate.def let_in.def wide equal_refl bool.case.simps
+          sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: immediate_operation.def[symmetric] operation uncurry_eq fst_pair snd_pair
+          sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: masks sequential_bind sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair;
+        rule
+          wp_execute_logical_immediate[OF enabled valid exclusive destination
+            register_write_width_sixty_four read_first consumed])
+  qed
+
+  /// Decoded AND, ORR and EOR (immediate) on 32-bit registers, `sf` clear: the operation is the
+  /// one that `opc` selects ([`immediate_operation`]), and the immediate is the one that
+  /// `decode_bit_masks` yields. [`ResourceHeap.wp_execute_logical_immediate`]
+  /// at the immediate.
+  lemma wp_decode_logical_immediate_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and op : Types.logical_op
+        and old : word 64
+        and first imm tmask : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and narrow: sf = 0
+        and field: n_field = 0
+        and operation: immediate_operation opc = (op, False)
+        and masks: (decode_bit_masks n_field imms immr True : machine (word 32 × word 32)) =
+          pure (imm, tmask)
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (logical_operation op False first imm) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_and_immediate rd rn imms immr n_field opc sf) {Q}
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have field_clear: (n_field ≠? 0) = False
+      by (simp add: field eq_word.unfoldings)
+    show ?thesis
+      by (simp only: decode_and_immediate.def let_in.def narrow equal_other[OF zero_ne_one]
+          bool.case.simps sequential_bind field_clear;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: immediate_operation.def[symmetric] operation uncurry_eq fst_pair snd_pair
+          sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: masks when.def followed_by.def bool.case.simps sequential_bind sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair;
+        rule
+          wp_execute_logical_immediate[OF enabled valid exclusive destination
+            register_write_width_thirty_two read_first consumed])
+  qed
+
+  /// Decoded ANDS (immediate) on 64-bit registers, `sf` set: the operation is the
+  /// one that `opc` selects ([`immediate_operation`]), and the immediate is the one that
+  /// `decode_bit_masks` yields. [`ResourceHeap.wp_execute_logical_immediate_flags`]
+  /// at the immediate.
+  lemma wp_decode_logical_immediate_flags_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and op : Types.logical_op
+        and old : word 64
+        and first imm tmask : word 64
+        and nzcv : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and wide: sf = 1
+        and operation: immediate_operation opc = (op, True)
+        and masks: (decode_bit_masks n_field imms immr True : machine (word 64 × word 64)) =
+          pure (imm, tmask)
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (let result = logical_operation op False first imm in
+           X rd ↦[full] resize result ⋆
+             NZCV ↦[full] condition_flags result[width result - 1 : width result - 1]
+               (is_zero_bit result) 0 0
+             −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_and_immediate rd rn imms immr n_field opc sf) {Q}
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    show ?thesis
+      by (simp only: decode_and_immediate.def let_in.def wide equal_refl bool.case.simps
+          sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: immediate_operation.def[symmetric] operation uncurry_eq fst_pair snd_pair
+          sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: masks sequential_bind sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair;
+        rule
+          wp_execute_logical_immediate_flags[OF enabled valid exclusive destination
+            register_write_width_sixty_four read_first consumed])
+  qed
+
+  /// Decoded ANDS (immediate) on 32-bit registers, `sf` clear: the operation is the
+  /// one that `opc` selects ([`immediate_operation`]), and the immediate is the one that
+  /// `decode_bit_masks` yields. [`ResourceHeap.wp_execute_logical_immediate_flags`]
+  /// at the immediate.
+  lemma wp_decode_logical_immediate_flags_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and op : Types.logical_op
+        and old : word 64
+        and first imm tmask : word 32
+        and nzcv : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and narrow: sf = 0
+        and field: n_field = 0
+        and operation: immediate_operation opc = (op, True)
+        and masks: (decode_bit_masks n_field imms immr True : machine (word 32 × word 32)) =
+          pure (imm, tmask)
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (let result = logical_operation op False first imm in
+           X rd ↦[full] resize result ⋆
+             NZCV ↦[full] condition_flags result[width result - 1 : width result - 1]
+               (is_zero_bit result) 0 0
+             −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_and_immediate rd rn imms immr n_field opc sf) {Q}
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have field_clear: (n_field ≠? 0) = False
+      by (simp add: field eq_word.unfoldings)
+    show ?thesis
+      by (simp only: decode_and_immediate.def let_in.def narrow equal_other[OF zero_ne_one]
+          bool.case.simps sequential_bind field_clear;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: immediate_operation.def[symmetric] operation uncurry_eq fst_pair snd_pair
+          sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: masks when.def followed_by.def bool.case.simps sequential_bind sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair;
+        rule
+          wp_execute_logical_immediate_flags[OF enabled valid exclusive destination
+            register_write_width_thirty_two read_first consumed])
+  qed
+
+  /// Decoded TST (immediate) on 64-bit registers, `sf` set: the operation is the
+  /// one that `opc` selects ([`immediate_operation`]), and the immediate is the one that
+  /// `decode_bit_masks` yields. [`ResourceHeap.wp_execute_logical_immediate_test`]
+  /// at the immediate.
+  lemma wp_decode_logical_immediate_test_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and op : Types.logical_op
+        and first imm tmask : word 64
+        and nzcv : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and wide: sf = 1
+        and operation: immediate_operation opc = (op, True)
+        and masks: (decode_bit_masks n_field imms immr True : machine (word 64 × word 64)) =
+          pure (imm, tmask)
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆
+          (let result = logical_operation op False first imm in
+           NZCV ↦[full] condition_flags result[width result - 1 : width result - 1]
+             (is_zero_bit result) 0 0
+             −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_and_immediate 31 rn imms immr n_field opc sf) {Q}
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    show ?thesis
+      by (simp only: decode_and_immediate.def let_in.def wide equal_refl bool.case.simps
+          sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: immediate_operation.def[symmetric] operation uncurry_eq fst_pair snd_pair
+          sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: masks sequential_bind sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair register_field_thirty_one;
+        rule
+          wp_execute_logical_immediate_test[OF enabled valid exclusive
+            register_write_width_sixty_four read_first consumed])
+  qed
+
+  /// Decoded TST (immediate) on 32-bit registers, `sf` clear: the operation is the
+  /// one that `opc` selects ([`immediate_operation`]), and the immediate is the one that
+  /// `decode_bit_masks` yields. [`ResourceHeap.wp_execute_logical_immediate_test`]
+  /// at the immediate.
+  lemma wp_decode_logical_immediate_test_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and op : Types.logical_op
+        and first imm tmask : word 32
+        and nzcv : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and narrow: sf = 0
+        and field: n_field = 0
+        and operation: immediate_operation opc = (op, True)
+        and masks: (decode_bit_masks n_field imms immr True : machine (word 32 × word 32)) =
+          pure (imm, tmask)
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆
+          (let result = logical_operation op False first imm in
+           NZCV ↦[full] condition_flags result[width result - 1 : width result - 1]
+             (is_zero_bit result) 0 0
+             −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_and_immediate 31 rn imms immr n_field opc sf) {Q}
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have field_clear: (n_field ≠? 0) = False
+      by (simp add: field eq_word.unfoldings)
+    show ?thesis
+      by (simp only: decode_and_immediate.def let_in.def narrow equal_other[OF zero_ne_one]
+          bool.case.simps sequential_bind field_clear;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: immediate_operation.def[symmetric] operation uncurry_eq fst_pair snd_pair
+          sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: masks when.def followed_by.def bool.case.simps sequential_bind sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair register_field_thirty_one;
+        rule
+          wp_execute_logical_immediate_test[OF enabled valid exclusive
+            register_write_width_thirty_two read_first consumed])
+  qed
+end

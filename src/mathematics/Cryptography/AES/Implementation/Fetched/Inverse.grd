@@ -1,0 +1,817 @@
+/// AES polynomial-byte inversion as a fetched leaf routine on the Sail-generated specification.
+///
+/// X0 carries a zero-extended byte, and the routine, 1312 instructions in Arm assembly syntax
+/// followed by `RET X30`, leaves in X0 the specified 254th power
+/// ([`AESSpec.inverse_byte`]), including zero. It composes thirteen copies of
+/// [`multiply_listing`] from [`theory@Cryptography.AES.Implementation.Fetched.Multiply`], each
+/// preceded by a move of X0 to X1: seven squarings ([`inverse_powers`]) keep the powers 2, 4, 8,
+/// 16, 32 and 64 in X4 to X8 and X11 and end with the power 128 in X0, and six products
+/// ([`inverse_products`]) multiply the saved powers into it, from the largest to the smallest, in
+/// the right-nested order of the specification.
+///
+/// [`inverse_state`] names the registers beside the link register. Each move and each
+/// multiplication is a chain of contracts of the generated executions, with the multiplication
+/// carried over the saved powers by the frame rule ([`inverse_multiply_chain`]). The squarings and
+/// the saves are composed in [`inverse_powers_chain`], the products in [`inverse_products_chain`],
+/// and [`inverse_chain`] is the chain of the whole listing: from X0 holding the byte and any other
+/// values it leaves the zero-extended inverse in X0, the scratch registers of the last
+/// multiplication in X1 and X2 ([`inverse_result`]), and the link register untouched. For a
+/// dispatcher that dispatches the instructions and returns through the link register,
+/// [`inverse_fetched_leaf`] is the run of the placed leaf routine, 1312 steps and its return, and
+/// [`inverse_fetched_call`] the run of a call of it.
+theory Cryptography.AES.Implementation.Fetched.Inverse where
+
+open import Algebra.Numeral
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Computability.Imperative.Basic as Expression
+import Cryptography.AES.Byte as AESByte
+open import Cryptography.AES.Implementation.Decoded.Xtime
+open import Cryptography.AES.Implementation.Fetched.Fields
+open import Cryptography.AES.Implementation.Fetched.Multiply
+open import Cryptography.AES.Implementation.Fetched.Xtime
+open import Cryptography.AES.Implementation.Registers.Extension
+open import Cryptography.AES.Implementation.Registers.Xtime
+import Cryptography.AES.Specification as AESSpec
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Nat.Equality
+open import Data.Word.Automation
+open import Data.Word.Bitwise
+open import Data.Word.Bytes
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Shift
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.Assembly.Instruction
+open import Language.AArch64.Assembly.Logical.Sail
+open import Language.AArch64.Assembly.MoveWide.Sail
+open import Language.AArch64.Assembly.Multiply.Sail
+open import Language.AArch64.Assembly.Register.Encoding
+open import Language.AArch64.Assembly.Register.Operands
+open import Language.AArch64.Assembly.Shift.Operand
+open import Language.AArch64.Assembly.Syntax.Instruction
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Fetch.Call
+open import Language.AArch64.ProgramLogic.Fetch.Execute
+open import Language.AArch64.ProgramLogic.Fetch.Leaf
+open import Language.AArch64.ProgramLogic.Fetch.Program
+open import Language.AArch64.ProgramLogic.Fetch.Return
+open import Language.AArch64.ProgramLogic.Instructions.Logical.ShiftedRegister
+open import Language.AArch64.ProgramLogic.Instructions.MoveWide.Basic
+open import Language.AArch64.ProgramLogic.Instructions.Multiply.Basic
+open import Language.AArch64.ProgramLogic.Instructions.Routine
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.ProgramLogic.Symbolic
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.State.Core
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The registers X4 to X8 and X11 encode as the numbers 4 to 8 and 11.
+lemma inverse_operand_fields:
+  shows encode_zr (GPR (register_of 4)) = (4 : word 5) ∧
+    encode_zr (GPR (register_of 5)) = (5 : word 5) ∧
+    encode_zr (GPR (register_of 6)) = (6 : word 5) ∧
+    encode_zr (GPR (register_of 7)) = (7 : word 5) ∧
+    encode_zr (GPR (register_of 8)) = (8 : word 5) ∧
+    encode_zr (GPR (register_of 11)) = (11 : word 5)
+by (repeat split; rule encode_zr_numeral; simp)
+
+/// The registers X4 to X8 and X11 are general registers, not the zero register.
+lemma inverse_registers_general:
+  shows (4 : word 5) ≠ 31 ∧ (5 : word 5) ≠ 31 ∧ (6 : word 5) ≠ 31 ∧ (7 : word 5) ≠ 31 ∧
+    (8 : word 5) ≠ 31 ∧ (11 : word 5) ≠ 31
+proof -
+  have separated: x ≠ y if below: x < y for x y : word 5
+    using below
+    by auto
+  show ?thesis
+    by (repeat split; rule separated; word)
+qed
+
+context includes InstructionSyntax where
+
+  /// The multiplicand is copied to X1, so that the multiplication squares it or multiplies it
+  /// into the product.
+  def inverse_copy : list instruction where
+    inverse_copy = [MOV X1, X0]
+
+  /// Copy X0 to X4, saving the power in X0.
+  def inverse_save_four : list instruction where
+    inverse_save_four = [MOV X4, X0]
+
+  /// Copy X0 to X5, saving the power in X0.
+  def inverse_save_five : list instruction where
+    inverse_save_five = [MOV X5, X0]
+
+  /// Copy X0 to X6, saving the power in X0.
+  def inverse_save_six : list instruction where
+    inverse_save_six = [MOV X6, X0]
+
+  /// Copy X0 to X7, saving the power in X0.
+  def inverse_save_seven : list instruction where
+    inverse_save_seven = [MOV X7, X0]
+
+  /// Copy X0 to X8, saving the power in X0.
+  def inverse_save_eight : list instruction where
+    inverse_save_eight = [MOV X8, X0]
+
+  /// Copy X0 to X11, saving the power in X0.
+  def inverse_save_eleven : list instruction where
+    inverse_save_eleven = [MOV X11, X0]
+
+  /// Load the saved power in X4 into X0.
+  def inverse_load_four : list instruction where
+    inverse_load_four = [MOV X0, X4]
+
+  /// Load the saved power in X5 into X0.
+  def inverse_load_five : list instruction where
+    inverse_load_five = [MOV X0, X5]
+
+  /// Load the saved power in X6 into X0.
+  def inverse_load_six : list instruction where
+    inverse_load_six = [MOV X0, X6]
+
+  /// Load the saved power in X7 into X0.
+  def inverse_load_seven : list instruction where
+    inverse_load_seven = [MOV X0, X7]
+
+  /// Load the saved power in X8 into X0.
+  def inverse_load_eight : list instruction where
+    inverse_load_eight = [MOV X0, X8]
+
+  /// Load the saved power in X11 into X0.
+  def inverse_load_eleven : list instruction where
+    inverse_load_eleven = [MOV X0, X11]
+
+  /// Squaring: the value in X0 is copied to X1 and multiplied by itself.
+  def inverse_square : list instruction where
+    inverse_square = inverse_copy ++ multiply_listing
+
+  /// The powers 2, 4, 8, 16, 32 and 64 of the input are each saved after their squaring, and the
+  /// power 128 stays in X0.
+  def inverse_powers : list instruction where
+    inverse_powers =
+      inverse_square ++ inverse_save_four ++
+      inverse_square ++ inverse_save_five ++
+      inverse_square ++ inverse_save_six ++
+      inverse_square ++ inverse_save_seven ++
+      inverse_square ++ inverse_save_eight ++
+      inverse_square ++ inverse_save_eleven ++
+      inverse_square
+
+  /// The saved powers are multiplied into X0 from the largest to the smallest: X1 receives the
+  /// product so far and X0 the saved power, and their multiplication leaves the new product.
+  def inverse_products : list instruction where
+    inverse_products =
+      inverse_copy ++ inverse_load_eleven ++ multiply_listing ++
+      inverse_copy ++ inverse_load_eight ++ multiply_listing ++
+      inverse_copy ++ inverse_load_seven ++ multiply_listing ++
+      inverse_copy ++ inverse_load_six ++ multiply_listing ++
+      inverse_copy ++ inverse_load_five ++ multiply_listing ++
+      inverse_copy ++ inverse_load_four ++ multiply_listing
+
+  /// The routine before its return.
+  def inverse_listing : list instruction where
+    inverse_listing = inverse_powers ++ inverse_products
+
+  /// The copy executes as the generated ORR decoder with the zero register first.
+  lemma inverse_copy_execution:
+    shows sail_execute (MOV X1, X0) = decode_orr_shifted_register 1 31 0 0 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields logical_fields)
+
+  /// Saving to X4 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_save_four_execution:
+    shows sail_execute (MOV X4, X0) = decode_orr_shifted_register 4 31 0 0 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+
+  /// Saving to X5 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_save_five_execution:
+    shows sail_execute (MOV X5, X0) = decode_orr_shifted_register 5 31 0 0 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+
+  /// Saving to X6 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_save_six_execution:
+    shows sail_execute (MOV X6, X0) = decode_orr_shifted_register 6 31 0 0 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+
+  /// Saving to X7 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_save_seven_execution:
+    shows sail_execute (MOV X7, X0) = decode_orr_shifted_register 7 31 0 0 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+
+  /// Saving to X8 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_save_eight_execution:
+    shows sail_execute (MOV X8, X0) = decode_orr_shifted_register 8 31 0 0 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+
+  /// Saving to X11 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_save_eleven_execution:
+    shows sail_execute (MOV X11, X0) = decode_orr_shifted_register 11 31 0 0 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+
+  /// Loading from X4 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_load_four_execution:
+    shows sail_execute (MOV X0, X4) = decode_orr_shifted_register 0 31 0 4 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+
+  /// Loading from X5 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_load_five_execution:
+    shows sail_execute (MOV X0, X5) = decode_orr_shifted_register 0 31 0 5 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+
+  /// Loading from X6 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_load_six_execution:
+    shows sail_execute (MOV X0, X6) = decode_orr_shifted_register 0 31 0 6 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+
+  /// Loading from X7 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_load_seven_execution:
+    shows sail_execute (MOV X0, X7) = decode_orr_shifted_register 0 31 0 7 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+
+  /// Loading from X8 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_load_eight_execution:
+    shows sail_execute (MOV X0, X8) = decode_orr_shifted_register 0 31 0 8 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+
+  /// Loading from X11 executes as the generated ORR decoder with the zero register first.
+  lemma inverse_load_eleven_execution:
+    shows sail_execute (MOV X0, X11) = decode_orr_shifted_register 0 31 0 11 0 0b00 0b01 1
+  by (simp only: sail_execute_logical_x logical_sail_run.simps logical_sail_of_x.def
+    logical_sail_decoder.simps operand_fields inverse_operand_fields logical_fields)
+end
+
+/// The listing has 1312 instructions: seven squarings and six products of 99 instructions
+/// each, with one copy before each, six saves and six loads.
+lemma inverse_listing_length:
+  shows length inverse_listing = 1312
+by (simp only: inverse_listing.def inverse_powers.def inverse_products.def inverse_square.def
+  inverse_copy.def inverse_save_four.def inverse_save_five.def inverse_save_six.def
+  inverse_save_seven.def inverse_save_eight.def inverse_save_eleven.def inverse_load_four.def
+  inverse_load_five.def inverse_load_six.def inverse_load_seven.def inverse_load_eight.def
+  inverse_load_eleven.def length_append length.simps multiply_listing_length; arith)
+
+/// The scratch X1 that the last multiplication, of the square of the input, leaves.
+def inverse_first : byte → word 64 where
+  inverse_first value = multiply_first (AESByte.multiply value value)
+
+/// The scratch X2 that the last multiplication, of the square of the input, leaves.
+def inverse_second : byte → word 64 where
+  inverse_second value = multiply_second (AESByte.multiply value value)
+
+context ResourceHeap where
+  include Notation
+
+  /// The link register holds a return target, X0 the current value, X1 to X3, X9 and X10 the
+  /// scratch registers of the multiplication ([`multiply_state`]), and X4 to X8 and X11 the
+  /// retained powers.
+  def inverse_state : π → π → word 64 → word 64 → word 64 → word 64 → word 64 → word 64 →
+      word 64 → word 64 → word 64 → word 64 → word 64 → word 64 → word 64 →
+      set (machine_resource π) where
+    inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11 =
+      multiply_state full q target x b c d e f ⋆
+        X 4 ↦[full] s4 ⋆ X 5 ↦[full] s5 ⋆ X 6 ↦[full] s6 ⋆ X 7 ↦[full] s7 ⋆
+        X 8 ↦[full] s8 ⋆ X 11 ↦[full] s11
+
+  /// The copy writes X0 to X1 and leaves every other register as it was.
+  lemma inverse_copy_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_copy
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target x x c d e f s4 s5 s6 s7 s8 s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_copy.def instruction_chain.simps inverse_copy_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Saving writes the power in X0 to X4 and leaves every other register as it was.
+  lemma inverse_save_four_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_save_four
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target x b c d e f x s5 s6 s7 s8 s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_save_four.def instruction_chain.simps inverse_save_four_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Saving writes the power in X0 to X5 and leaves every other register as it was.
+  lemma inverse_save_five_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_save_five
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target x b c d e f s4 x s6 s7 s8 s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_save_five.def instruction_chain.simps inverse_save_five_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Saving writes the power in X0 to X6 and leaves every other register as it was.
+  lemma inverse_save_six_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_save_six
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target x b c d e f s4 s5 x s7 s8 s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_save_six.def instruction_chain.simps inverse_save_six_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Saving writes the power in X0 to X7 and leaves every other register as it was.
+  lemma inverse_save_seven_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_save_seven
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target x b c d e f s4 s5 s6 x s8 s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_save_seven.def instruction_chain.simps inverse_save_seven_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Saving writes the power in X0 to X8 and leaves every other register as it was.
+  lemma inverse_save_eight_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_save_eight
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 x s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_save_eight.def instruction_chain.simps inverse_save_eight_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Saving writes the power in X0 to X11 and leaves every other register as it was.
+  lemma inverse_save_eleven_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_save_eleven
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 x)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_save_eleven.def instruction_chain.simps inverse_save_eleven_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Loading writes the saved power in X4 to X0 and leaves every other register as it was.
+  lemma inverse_load_four_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_load_four
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target s4 b c d e f s4 s5 s6 s7 s8 s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_load_four.def instruction_chain.simps inverse_load_four_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Loading writes the saved power in X5 to X0 and leaves every other register as it was.
+  lemma inverse_load_five_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_load_five
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target s5 b c d e f s4 s5 s6 s7 s8 s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_load_five.def instruction_chain.simps inverse_load_five_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Loading writes the saved power in X6 to X0 and leaves every other register as it was.
+  lemma inverse_load_six_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_load_six
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target s6 b c d e f s4 s5 s6 s7 s8 s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_load_six.def instruction_chain.simps inverse_load_six_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Loading writes the saved power in X7 to X0 and leaves every other register as it was.
+  lemma inverse_load_seven_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_load_seven
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target s7 b c d e f s4 s5 s6 s7 s8 s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_load_seven.def instruction_chain.simps inverse_load_seven_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Loading writes the saved power in X8 to X0 and leaves every other register as it was.
+  lemma inverse_load_eight_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_load_eight
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target s8 b c d e f s4 s5 s6 s7 s8 s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_load_eight.def instruction_chain.simps inverse_load_eight_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// Loading writes the saved power in X11 to X0 and leaves every other register as it was.
+  lemma inverse_load_eleven_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and target x b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_load_eleven
+        (inverse_state full q target x b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target s11 b c d e f s4 s5 s6 s7 s8 s11)
+  using answers_enabled[OF answers] answers_valid[OF answers] answers exclusive
+    low_registers_general inverse_registers_general
+  by (simp only: inverse_load_eleven.def instruction_chain.simps inverse_load_eleven_execution
+    inverse_state.def multiply_state.def xtime_state.def;
+    backchain intro: symbolic wp_decode_orr_shifted_move_x subset_refl;
+    simp only: shifted_register_zero)
+
+  /// A multiplication of the bytes in X0 and X1 leaves the retained powers as they were.
+  lemma inverse_multiply_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and left right : byte
+        and target c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full multiply_listing
+        (inverse_state full q target (resize left) (resize right) c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target (resize (AESByte.multiply left right))
+          (multiply_first left) (multiply_second left) 255
+          (resize (AESByte.multiply left right)) (multiply_later right) s4 s5 s6 s7 s8 s11)
+  using instruction_chain_frame[OF multiply_chain[OF answers exclusive]]
+  by (simp only: inverse_state.def)
+
+  /// A squaring leaves the square of the byte in X0, beside the retained powers.
+  lemma inverse_square_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and value : byte
+        and target b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_square
+        (inverse_state full q target (resize value) b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target (resize (AESByte.multiply value value))
+          (multiply_first value) (multiply_second value) 255
+          (resize (AESByte.multiply value value)) (multiply_later value) s4 s5 s6 s7 s8 s11)
+  proof -
+    have copied: instruction_chain H full inverse_copy
+        (inverse_state full q target (resize value) b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target (resize value) (resize value) c d e f s4 s5 s6 s7 s8 s11)
+      by (rule inverse_copy_chain[OF answers exclusive])
+    show ?thesis
+      by (simp only: inverse_square.def;
+        rule instruction_chain_append[OF copied inverse_multiply_chain[OF answers exclusive]])
+  qed
+
+  /// The squarings and saves leave the power 128 of the byte in X0 and the powers 2, 4, 8, 16, 32
+  /// and 64 in X4 to X8 and X11, where `p2` to `p128` are the successive squares.
+  lemma inverse_powers_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and value p2 p4 p8 p16 p32 p64 p128 : byte
+        and target b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and square_2: p2 = AESByte.multiply value value
+        and square_4: p4 = AESByte.multiply p2 p2
+        and square_8: p8 = AESByte.multiply p4 p4
+        and square_16: p16 = AESByte.multiply p8 p8
+        and square_32: p32 = AESByte.multiply p16 p16
+        and square_64: p64 = AESByte.multiply p32 p32
+        and square_128: p128 = AESByte.multiply p64 p64
+      shows instruction_chain H full inverse_powers
+        (inverse_state full q target (resize value) b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_state full q target (resize p128) (multiply_first p64) (multiply_second p64) 255
+          (resize p128) (multiply_later p64) (resize p2) (resize p4) (resize p8) (resize p16)
+          (resize p32) (resize p64))
+  proof -
+    note square = inverse_square_chain[OF answers exclusive]
+    note from_eleven = instruction_chain_append[OF square
+      instruction_chain_append[OF inverse_save_eleven_chain[OF answers exclusive] square]]
+    note from_eight = instruction_chain_append[OF square
+      instruction_chain_append[OF inverse_save_eight_chain[OF answers exclusive] from_eleven]]
+    note from_seven = instruction_chain_append[OF square
+      instruction_chain_append[OF inverse_save_seven_chain[OF answers exclusive] from_eight]]
+    note from_six = instruction_chain_append[OF square
+      instruction_chain_append[OF inverse_save_six_chain[OF answers exclusive] from_seven]]
+    note from_five = instruction_chain_append[OF square
+      instruction_chain_append[OF inverse_save_five_chain[OF answers exclusive] from_six]]
+    note from_four = instruction_chain_append[OF square
+      instruction_chain_append[OF inverse_save_four_chain[OF answers exclusive] from_five]]
+    show ?thesis
+      by (simp only: square_128 square_64 square_32 square_16 square_8 square_4 square_2
+        inverse_powers.def;
+        rule from_four)
+  qed
+
+  /// The products leave the specified inverse of the byte in X0, where `v64` to `v2` are the
+  /// successive products of the saved powers with the product so far, starting from the power 128.
+  lemma inverse_products_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and p2 p4 p8 p16 p32 p64 p128 v64 v32 v16 v8 v4 v2 : byte
+        and target b c d e f : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and product_64: v64 = AESByte.multiply p64 p128
+        and product_32: v32 = AESByte.multiply p32 v64
+        and product_16: v16 = AESByte.multiply p16 v32
+        and product_8: v8 = AESByte.multiply p8 v16
+        and product_4: v4 = AESByte.multiply p4 v8
+        and product_2: v2 = AESByte.multiply p2 v4
+      shows instruction_chain H full inverse_products
+        (inverse_state full q target (resize p128) b c d e f (resize p2) (resize p4) (resize p8)
+          (resize p16) (resize p32) (resize p64))
+        (inverse_state full q target (resize v2) (multiply_first p2) (multiply_second p2) 255
+          (resize v2) (multiply_later v4) (resize p2) (resize p4) (resize p8) (resize p16)
+          (resize p32) (resize p64))
+  proof -
+    note copy = inverse_copy_chain[OF answers exclusive]
+    note multiply = inverse_multiply_chain[OF answers exclusive]
+    note by_four = instruction_chain_append[OF copy
+      instruction_chain_append[OF inverse_load_four_chain[OF answers exclusive] multiply]]
+    note by_five = instruction_chain_append[OF copy
+      instruction_chain_append[OF inverse_load_five_chain[OF answers exclusive]
+        instruction_chain_append[OF multiply by_four]]]
+    note by_six = instruction_chain_append[OF copy
+      instruction_chain_append[OF inverse_load_six_chain[OF answers exclusive]
+        instruction_chain_append[OF multiply by_five]]]
+    note by_seven = instruction_chain_append[OF copy
+      instruction_chain_append[OF inverse_load_seven_chain[OF answers exclusive]
+        instruction_chain_append[OF multiply by_six]]]
+    note by_eight = instruction_chain_append[OF copy
+      instruction_chain_append[OF inverse_load_eight_chain[OF answers exclusive]
+        instruction_chain_append[OF multiply by_seven]]]
+    note by_eleven = instruction_chain_append[OF copy
+      instruction_chain_append[OF inverse_load_eleven_chain[OF answers exclusive]
+        instruction_chain_append[OF multiply by_eight]]]
+    show ?thesis
+      by (simp only: product_2 product_4 product_8 product_16 product_32 product_64
+        inverse_products.def;
+        rule by_eleven)
+  qed
+
+  /// The registers of the inverse after its last multiplication: the product in X0 and the scratch
+  /// X3, X9 and X10 of that multiplication, with the retained powers, beside the link register.
+  def inverse_residue : π → word 64 → set (machine_resource π) where
+    inverse_residue full product =
+      ∃ₐ later s4 s5 s6 s7 s8 s11.
+        X 3 ↦[full] 255 ⋆ X 9 ↦[full] product ⋆ X 10 ↦[full] later ⋆ X 4 ↦[full] s4 ⋆
+          X 5 ↦[full] s5 ⋆ X 6 ↦[full] s6 ⋆ X 7 ↦[full] s7 ⋆ X 8 ↦[full] s8 ⋆
+          (X 11 ↦[full] s11)
+
+  /// After the routine the link register holds its target, X0 the product, X1 and X2 the given
+  /// scratch values, and the other registers it uses unspecified values.
+  def inverse_result : π → π → word 64 → word 64 → word 64 → word 64 →
+      set (machine_resource π) where
+    inverse_result full q target product first second =
+      X 30 ↦[q] target ⋆
+        (X 0 ↦[full] product ⋆ X 1 ↦[full] first ⋆ X 2 ↦[full] second) ⋆
+        inverse_residue full product
+
+  /// The registers after the last multiplication satisfy the result, forgetting the values of the
+  /// retained powers and of the scratch registers X3, X9 and X10.
+  lemma inverse_final_entailment:
+    fixes full q : π
+      and target r first second later s4 s5 s6 s7 s8 s11 : word 64
+    shows inverse_state full q target r first second 255 r later s4 s5 s6 s7 s8 s11 ⊢
+      inverse_result full q target r first second
+  proof -
+    have witnessed: X 3 ↦[full] 255 ⋆ X 9 ↦[full] r ⋆ X 10 ↦[full] later ⋆
+          X 4 ↦[full] s4 ⋆ X 5 ↦[full] s5 ⋆ X 6 ↦[full] s6 ⋆ X 7 ↦[full] s7 ⋆
+          X 8 ↦[full] s8 ⋆ X 11 ↦[full] s11 ⊢ inverse_residue full r
+      by (simp only: inverse_residue.def; auto simp: subset.def)
+    show ?thesis
+      by (simp only: inverse_result.def inverse_state.def multiply_state.def xtime_state.def
+        Logic.separating_associative;
+        rule Logic.separating_monotone[OF subset_refl
+          Logic.separating_monotone[OF subset_refl
+            Logic.separating_monotone[OF subset_refl
+              Logic.separating_monotone[OF subset_refl witnessed]]]])
+  qed
+
+  /// The chain of the whole listing: from the byte in X0 and any other values it leaves the
+  /// zero-extended inverse of the byte in X0, including zero, and the scratch values of the last
+  /// multiplication in X1 and X2.
+  lemma inverse_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and value : byte
+        and target b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full inverse_listing
+        (inverse_state full q target (resize value) b c d e f s4 s5 s6 s7 s8 s11)
+        (inverse_result full q target (resize (AESSpec.inverse_byte value))
+          (inverse_first value) (inverse_second value))
+  proof -
+    have identity: ∀x : byte. x = x
+      by simp
+    show ?thesis
+      by (simp only: inverse_listing.def AESSpec.inverse_byte.def let_apply inverse_first.def
+        inverse_second.def;
+        rule instruction_chain_weaken[OF
+          instruction_chain_append[OF
+            inverse_powers_chain[OF answers exclusive identity identity identity identity identity
+              identity identity]
+            inverse_products_chain[OF answers exclusive identity identity identity identity identity
+              identity]]
+          inverse_final_entailment])
+  qed
+
+  /// The inversion routine placed at an aligned address, with the flag and its code owned, for a
+  /// dispatcher that dispatches its instructions and returns through the link register: the run of
+  /// its 1312 instructions and its return ends at the target in X30 with the code still owned and
+  /// the zero-extended inverse of the byte in X0, beside the same frame.
+  theorem inverse_fetched_leaf:
+      fixes H : relation machine_request machine_response
+        and full p q : π
+        and dispatch : word 32 → machine unit
+        and value : byte
+        and address target b c d e f s4 s5 s6 s7 s8 s11 : word 64
+        and old : bool
+        and rest : set (machine_resource π)
+    assumes answers: answers_choices H
+        and aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and dispatched: all (dispatches dispatch) inverse_listing
+        and returning: returns_through H full dispatch
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] leaf_code inverse_listing ⋆
+          inverse_state full q target (resize value) b c d e f s4 s5 s6 s7 s8 s11 ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 1312)
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] leaf_code inverse_listing ⋆
+            inverse_result full q target (resize (AESSpec.inverse_byte value))
+                (inverse_first value) (inverse_second value) ⋆ rest}
+  proof -
+    have chain: instruction_chain H full inverse_listing
+        (inverse_state full q target (resize value) b c d e f s4 s5 s6 s7 s8 s11)
+        (X 30 ↦[q] target ⋆
+          (X 0 ↦[full] resize (AESSpec.inverse_byte value) ⋆
+            X 1 ↦[full] inverse_first value ⋆ X 2 ↦[full] inverse_second value) ⋆
+            inverse_residue full (resize (AESSpec.inverse_byte value)))
+      using inverse_chain[OF answers exclusive]
+      by (simp only: inverse_result.def)
+    show ?thesis
+      using wp_a64_leaf_program[OF aligned exclusive dispatched chain returning]
+      by (simp only: inverse_listing_length inverse_result.def)
+  qed
+
+  /// A call of the inversion routine: the linking branch to the aligned start of the routine
+  /// writes the return address in X30 and enters with the byte in X0, the routine runs, and the
+  /// return goes back with its inverse in X0. Both code regions stay owned, beside the same
+  /// frame.
+  theorem inverse_fetched_call:
+      fixes H : relation machine_request machine_response
+        and full p q : π
+        and dispatch : word 32 → machine unit
+        and value : byte
+        and address start back b c d e f s4 s5 s6 s7 s8 s11 : word 64
+        and call : word 32
+        and later : list (word 32)
+        and old : bool
+        and pre rest : set (machine_resource π)
+    assumes answers: answers_choices H
+        and aligned: address[1 : 0] = (0 : word 2)
+        and start_aligned: start[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and linking: BranchTaken ↦[full] False ⋆ PC ↦[full] address ⋆ pre ⊢
+          𝒲𝒫[H, machine_interp full] sequential (dispatch call)
+            {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] start ⋆
+              inverse_state full q back (resize value) b c d e f s4 s5 s6 s7 s8 s11}
+        and dispatched: all (dispatches dispatch) inverse_listing
+        and returning: returns_through H full dispatch
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] (call # later) ⋆
+          Code[resize start] ↦[p] leaf_code inverse_listing ⋆ pre ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_call dispatch 1312)
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] back ⋆
+            Code[resize address] ↦[p] (call # later) ⋆
+            Code[resize start] ↦[p] leaf_code inverse_listing ⋆
+            inverse_result full q back (resize (AESSpec.inverse_byte value))
+                (inverse_first value) (inverse_second value) ⋆ rest}
+  proof -
+    have chain: instruction_chain H full inverse_listing
+        (inverse_state full q back (resize value) b c d e f s4 s5 s6 s7 s8 s11)
+        (X 30 ↦[q] back ⋆
+          (X 0 ↦[full] resize (AESSpec.inverse_byte value) ⋆
+            X 1 ↦[full] inverse_first value ⋆ X 2 ↦[full] inverse_second value) ⋆
+            inverse_residue full (resize (AESSpec.inverse_byte value)))
+      using inverse_chain[OF answers exclusive]
+      by (simp only: inverse_result.def)
+    show ?thesis
+      using wp_a64_call_program[OF aligned start_aligned exclusive linking dispatched chain
+        returning]
+      by (simp only: inverse_listing_length inverse_result.def)
+  qed
+end

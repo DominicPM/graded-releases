@@ -1,0 +1,570 @@
+/// UBFM, SBFM and BFM on the Sail-generated Arm specification.
+///
+/// The bitfield moves share one execute function, `execute_bitfield`, and
+/// with it the aliases LSL, LSR and ASR (immediate), UBFX, SBFX, UBFIZ,
+/// SBFIZ, BFI, BFXIL and the sign and zero extensions. It rotates `X[n]`
+/// right by `R` and keeps the bits that the mask `wmask` selects, over a
+/// background of zero (UBFM and SBFM) or of the destination's old value
+/// (BFM). Outside the bits that the mask `tmask` selects it fills with copies
+/// of bit `S` of the source (SBFM), or keeps that background (UBFM and BFM)
+/// ([`bitfield_value`]). The masks come from the immediate fields through the
+/// specification's `DecodeBitMasks`.
+///
+/// The rule is a weakest-precondition entailment of
+/// [`theory@Logic.Separation.Language.Program`], composed from the accessor
+/// rules of [`theory@Language.AArch64.ProgramLogic.Accessors`]: from a
+/// precondition that forces the source register, an instruction with
+/// destination `rd ≠ 31` needs the exclusively owned destination and the
+/// postcondition once it holds the new value
+/// ([`ResourceHeap.wp_execute_bitfield`]). BFM also reads the destination,
+/// whose exclusive ownership forces its old value. The decode rules
+/// ([`ResourceHeap.wp_decode_ubfm_x`] and its siblings for SBFM and BFM, at both widths) take the
+/// masks as the pure value that `DecodeBitMasks` yields for the fields, and so also the
+/// unspecified values that the decoders request are replaced by the ones that `opc` selects.
+theory Language.AArch64.ProgramLogic.Instructions.Bitfield.Basic where
+
+open import Algebra.Numeral
+open import Algebra.Ring.Basic
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Word.Bitwise
+open import Data.Word.Digits
+open import Data.Word.Field
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Shift
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Core
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Language.Sail.Weakest
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The value that UBFM, SBFM or BFM writes to a register holding `old`, from
+/// the source `source`. Where `tmask` is set, it is the source rotated right
+/// by `r` where `wmask` is set and the background elsewhere; where `tmask` is
+/// clear, it is copies of bit `s` of the source when `extend` is set (SBFM)
+/// and the background otherwise. The background is zero when `inzero` is set
+/// (UBFM and SBFM) and `old` otherwise (BFM).
+def bitfield_value : dimension α ⇒ bool → bool → ℕ → ℕ → word α → word α → word α → word α → word α where
+  bitfield_value extend inzero r s tmask wmask old source =
+    let background = (if inzero then 0 else old) in
+     let bottom = background AND NOT wmask OR ror source r AND wmask in
+     let top = (if extend then repeat_digits (source[s : s] : word 1) else background) in
+     top AND NOT tmask OR bottom AND tmask
+
+/// A six-bit field whose top digit is clear is below 32, which is the range of a bit position in
+/// a 32-bit register.
+lemma narrow_field_below:
+    fixes field : word 6
+  assumes top_clear: field[5 : 5] = (0 : word 1)
+    shows unsigned field < dimension_of (univ : set 32)
+proof -
+  have top: unsigned (field[5 : 5] : word 1) = 0
+    by (simp add: top_clear)
+  have bounded: unsigned field < 2 ^ 6
+    using unsigned_less[of field]
+    by (simp add: width.def)
+  show ?thesis
+    using top bounded
+    by (simp add: unsigned_subrange width.def; omega)
+qed
+
+context ResourceHeap where
+  include Notation
+
+  /// UBFM, SBFM and BFM at a supported register width: from a precondition
+  /// that forces the source to `source`, with the sign bit `s` within the
+  /// width, the instruction needs the exclusively owned destination and the
+  /// postcondition once it holds [`bitfield_value`], over the low bits of its
+  /// old value, zero-extended.
+  lemma wp_execute_bitfield:
+      fixes α : {dimension}
+        and H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and source tmask wmask : word α
+        and Q : unit → set (machine_resource π)
+    assumes exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and width_supported: register_write_width (dimension_of (univ : set α))
+        and position: s < dimension_of (univ : set α)
+        and read_source: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word α) = source
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (bitfield_value extend inzero r s tmask wmask (resize old) source) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_bitfield (unsigned rd) extend inzero (unsigned rn) r s tmask wmask) {Q}
+  proof -
+    have readable: register_read_width (dimension_of (univ : set α))
+      by (rule register_read_width_write[OF width_supported])
+    have writable: register_write_width (width (x : word α)) for x
+      using width_supported
+      by (simp only: width.def)
+    have current: P ⊩[machine_interp full] (x_operand (unsigned rd) ∘ fst : configuration → word α) = resize old
+      by (rule Logic.forces_entails[OF consumed Logic.forces_left[OF register_reads_resize[OF destination]]])
+    have bounded: (0 ≤? s && s <? width tmask) = True
+      using position
+      by (simp add: width.def)
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (write_x (of_nat (unsigned rd)) (bitfield_value extend inzero r s tmask wmask (resize old) source))
+          {Q}
+      by (rule wp_write_x[OF exclusive destination writable consumed])
+    show ?thesis
+      using writing
+      by (cases inzero; cases extend;
+        simp only: execute_bitfield.def bitfield_value.def zeros.def let_in.def bool.case.simps sequential_bind
+          sequential_if sequential_pure followed_by.def sequential_assert assert.def bounded bind_pure;
+        rule Logic.program_weakest_bind; try (rule wp_read_x[OF register_field_bound readable current]);
+        try (rule Logic.program_weakest_bind); rule wp_read_x[OF register_field_bound readable read_source];
+        assumption)
+  qed
+
+  /// Decoded SBFM on 64-bit registers, `sf` set: the masks are the ones that
+  /// `decode_bit_masks` yields for the fields, and the instruction is
+  /// [`ResourceHeap.wp_execute_bitfield`] with the extension and background that SBFM selects.
+  lemma wp_decode_sbfm_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and old : word 64
+        and source wmask tmask : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and wide: sf = 1
+        and code: opc = 0b00
+        and field: n_field = 1
+        and masks: (decode_bit_masks n_field imms immr False : machine (word 64 × word 64)) =
+          pure (wmask, tmask)
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = source
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (bitfield_value True True (unsigned immr) (unsigned imms) tmask
+            wmask (resize old) source) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_sbfm rd rn imms immr n_field opc sf) {Q}
+  proof -
+    have first_test: (opc == 0b00) = True
+      by (simp add: code)
+    have field_clear: (n_field ≠? 1) = False
+      by (simp add: field)
+    have supported: register_write_width (dimension_of (univ : set 64))
+      by (simp add: register_write_width.def)
+    have position: unsigned imms < dimension_of (univ : set 64)
+      using unsigned_less[of imms]
+      by (simp add: width.def)
+    show ?thesis
+      by (simp only: decode_sbfm.def let_in.def wide equal_refl bool.case.simps sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: first_test bool.case.simps sequential_if sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair field_clear when.def bool.case.simps
+          pure_followed_by let_in.def sequential_bind;
+        rule Logic.program_weakest_bind;
+        simp only: masks sequential_pure;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair;
+        rule
+          wp_execute_bitfield[OF exclusive destination supported position read_source
+            consumed])
+  qed
+
+  /// Decoded SBFM on 32-bit registers, `sf` clear: the masks are the ones that
+  /// `decode_bit_masks` yields for the fields, and the instruction is
+  /// [`ResourceHeap.wp_execute_bitfield`] with the extension and background that SBFM selects.
+  lemma wp_decode_sbfm_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and old : word 64
+        and source wmask tmask : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and narrow: sf = 0
+        and code: opc = 0b00
+        and field: n_field = 0
+        and rotate_top: immr[5 : 5] = (0 : word 1)
+        and source_top: imms[5 : 5] = (0 : word 1)
+        and masks: (decode_bit_masks n_field imms immr False : machine (word 32 × word 32)) =
+          pure (wmask, tmask)
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = source
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (bitfield_value True True (unsigned immr) (unsigned imms) tmask
+            wmask (resize old) source) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_sbfm rd rn imms immr n_field opc sf) {Q}
+  proof -
+    have first_test: (opc == 0b00) = True
+      by (simp add: code)
+    have field_clear:
+        (n_field ≠? 0 || (immr[5 : 5] : word 1) ≠? 0 || (imms[5 : 5] : word 1) ≠? 0) = False
+      by (simp add: field rotate_top source_top eq_word.unfoldings)
+    have supported: register_write_width (dimension_of (univ : set 32))
+      by (simp add: register_write_width.def)
+    have position: unsigned imms < dimension_of (univ : set 32)
+      by (rule narrow_field_below[OF source_top])
+    show ?thesis
+      by (simp only: decode_sbfm.def let_in.def narrow equal_other[OF zero_ne_one]
+          bool.case.simps sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: first_test bool.case.simps sequential_if sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair field_clear when.def bool.case.simps
+          pure_followed_by let_in.def sequential_bind;
+        rule Logic.program_weakest_bind;
+        simp only: masks sequential_pure;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair;
+        rule
+          wp_execute_bitfield[OF exclusive destination supported position read_source
+            consumed])
+  qed
+
+  /// Decoded BFM on 64-bit registers, `sf` set: the masks are the ones that
+  /// `decode_bit_masks` yields for the fields, and the instruction is
+  /// [`ResourceHeap.wp_execute_bitfield`] with the extension and background that BFM selects.
+  lemma wp_decode_bfm_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and old : word 64
+        and source wmask tmask : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and wide: sf = 1
+        and code: opc = 0b01
+        and field: n_field = 1
+        and masks: (decode_bit_masks n_field imms immr False : machine (word 64 × word 64)) =
+          pure (wmask, tmask)
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = source
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (bitfield_value False False (unsigned immr) (unsigned imms) tmask
+            wmask (resize old) source) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_bfm rd rn imms immr n_field opc sf) {Q}
+  proof -
+    have first_test: (opc == 0b00) = False
+      by (simp add: code eq_word.unfoldings)
+    have second_test: (opc == 0b01) = True
+      by (simp add: code)
+    have field_clear: (n_field ≠? 1) = False
+      by (simp add: field)
+    have supported: register_write_width (dimension_of (univ : set 64))
+      by (simp add: register_write_width.def)
+    have position: unsigned imms < dimension_of (univ : set 64)
+      using unsigned_less[of imms]
+      by (simp add: width.def)
+    show ?thesis
+      by (simp only: decode_bfm.def let_in.def wide equal_refl bool.case.simps sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: first_test second_test bool.case.simps sequential_if sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair field_clear when.def bool.case.simps
+          pure_followed_by let_in.def sequential_bind;
+        rule Logic.program_weakest_bind;
+        simp only: masks sequential_pure;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair;
+        rule
+          wp_execute_bitfield[OF exclusive destination supported position read_source
+            consumed])
+  qed
+
+  /// Decoded BFM on 32-bit registers, `sf` clear: the masks are the ones that
+  /// `decode_bit_masks` yields for the fields, and the instruction is
+  /// [`ResourceHeap.wp_execute_bitfield`] with the extension and background that BFM selects.
+  lemma wp_decode_bfm_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and old : word 64
+        and source wmask tmask : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and narrow: sf = 0
+        and code: opc = 0b01
+        and field: n_field = 0
+        and rotate_top: immr[5 : 5] = (0 : word 1)
+        and source_top: imms[5 : 5] = (0 : word 1)
+        and masks: (decode_bit_masks n_field imms immr False : machine (word 32 × word 32)) =
+          pure (wmask, tmask)
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = source
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (bitfield_value False False (unsigned immr) (unsigned imms) tmask
+            wmask (resize old) source) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_bfm rd rn imms immr n_field opc sf) {Q}
+  proof -
+    have first_test: (opc == 0b00) = False
+      by (simp add: code eq_word.unfoldings)
+    have second_test: (opc == 0b01) = True
+      by (simp add: code)
+    have field_clear:
+        (n_field ≠? 0 || (immr[5 : 5] : word 1) ≠? 0 || (imms[5 : 5] : word 1) ≠? 0) = False
+      by (simp add: field rotate_top source_top eq_word.unfoldings)
+    have supported: register_write_width (dimension_of (univ : set 32))
+      by (simp add: register_write_width.def)
+    have position: unsigned imms < dimension_of (univ : set 32)
+      by (rule narrow_field_below[OF source_top])
+    show ?thesis
+      by (simp only: decode_bfm.def let_in.def narrow equal_other[OF zero_ne_one]
+          bool.case.simps sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: first_test second_test bool.case.simps sequential_if sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair field_clear when.def bool.case.simps
+          pure_followed_by let_in.def sequential_bind;
+        rule Logic.program_weakest_bind;
+        simp only: masks sequential_pure;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair;
+        rule
+          wp_execute_bitfield[OF exclusive destination supported position read_source
+            consumed])
+  qed
+
+  /// Decoded UBFM on 64-bit registers, `sf` set: the masks are the ones that
+  /// `decode_bit_masks` yields for the fields, and the instruction is
+  /// [`ResourceHeap.wp_execute_bitfield`] with the extension and background that UBFM selects.
+  lemma wp_decode_ubfm_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and old : word 64
+        and source wmask tmask : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and wide: sf = 1
+        and code: opc = 0b10
+        and field: n_field = 1
+        and masks: (decode_bit_masks n_field imms immr False : machine (word 64 × word 64)) =
+          pure (wmask, tmask)
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = source
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (bitfield_value False True (unsigned immr) (unsigned imms) tmask
+            wmask (resize old) source) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ubfm rd rn imms immr n_field opc sf) {Q}
+  proof -
+    have first_test: (opc == 0b00) = False
+      by (simp add: code eq_word.unfoldings)
+    have second_test: (opc == 0b01) = False
+      by (simp add: code eq_word.unfoldings)
+    have third_test: (opc == 0b10) = True
+      by (simp add: code)
+    have field_clear: (n_field ≠? 1) = False
+      by (simp add: field)
+    have supported: register_write_width (dimension_of (univ : set 64))
+      by (simp add: register_write_width.def)
+    have position: unsigned imms < dimension_of (univ : set 64)
+      using unsigned_less[of imms]
+      by (simp add: width.def)
+    show ?thesis
+      by (simp only: decode_ubfm.def let_in.def wide equal_refl bool.case.simps sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: first_test second_test third_test bool.case.simps sequential_if
+          sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair field_clear when.def bool.case.simps
+          pure_followed_by let_in.def sequential_bind;
+        rule Logic.program_weakest_bind;
+        simp only: masks sequential_pure;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair;
+        rule
+          wp_execute_bitfield[OF exclusive destination supported position read_source
+            consumed])
+  qed
+
+  /// Decoded UBFM on 32-bit registers, `sf` clear: the masks are the ones that
+  /// `decode_bit_masks` yields for the fields, and the instruction is
+  /// [`ResourceHeap.wp_execute_bitfield`] with the extension and background that UBFM selects.
+  lemma wp_decode_ubfm_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and n_field sf : word 1
+        and opc : word 2
+        and old : word 64
+        and source wmask tmask : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and narrow: sf = 0
+        and code: opc = 0b10
+        and field: n_field = 0
+        and rotate_top: immr[5 : 5] = (0 : word 1)
+        and source_top: imms[5 : 5] = (0 : word 1)
+        and masks: (decode_bit_masks n_field imms immr False : machine (word 32 × word 32)) =
+          pure (wmask, tmask)
+        and read_source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = source
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (bitfield_value False True (unsigned immr) (unsigned imms) tmask
+            wmask (resize old) source) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ubfm rd rn imms immr n_field opc sf) {Q}
+  proof -
+    have first_test: (opc == 0b00) = False
+      by (simp add: code eq_word.unfoldings)
+    have second_test: (opc == 0b01) = False
+      by (simp add: code eq_word.unfoldings)
+    have third_test: (opc == 0b10) = True
+      by (simp add: code)
+    have field_clear:
+        (n_field ≠? 0 || (immr[5 : 5] : word 1) ≠? 0 || (imms[5 : 5] : word 1) ≠? 0) = False
+      by (simp add: field rotate_top source_top eq_word.unfoldings)
+    have supported: register_write_width (dimension_of (univ : set 32))
+      by (simp add: register_write_width.def)
+    have position: unsigned imms < dimension_of (univ : set 32)
+      by (rule narrow_field_below[OF source_top])
+    show ?thesis
+      by (simp only: decode_ubfm.def let_in.def narrow equal_other[OF zero_ne_one]
+          bool.case.simps sequential_bind;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers];
+        intro;
+        simp only: first_test second_test third_test bool.case.simps sequential_if
+          sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair field_clear when.def bool.case.simps
+          pure_followed_by let_in.def sequential_bind;
+        rule Logic.program_weakest_bind;
+        simp only: masks sequential_pure;
+        rule Logic.program_weakest_pure;
+        simp only: uncurry_eq fst_pair snd_pair;
+        rule
+          wp_execute_bitfield[OF exclusive destination supported position read_source
+            consumed])
+  qed
+end

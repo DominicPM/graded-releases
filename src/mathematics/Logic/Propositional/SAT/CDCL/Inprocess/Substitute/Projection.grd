@@ -1,0 +1,464 @@
+/// The substitution map induced by the recorded implications.
+///
+/// Only pairs of active variables with compatible representatives
+/// contribute implications. These local checks ensure that the target
+/// map respects complements and fixes its image, even when a pass stops
+/// before it has visited all classes. Removing pairs with a fixed
+/// endpoint ensures that every literal already true keeps its value.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Projection where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Chain
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Equivalent
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Models
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+/// A nonzero identifier certifies a compatible pair. Its source literal
+/// did not hold at the start of the pass.
+def valid_implications : solver τ γ → Array.array ℕ → Array.array ℕ → prop where
+  valid_implications s component ids =
+    ∀l. implication ids l ≠ 0 ⇒ value s l ≠ Holds ∧
+      representative_pair s component l (representative component l) = True
+
+/// The implication table starts empty.
+lemma empty_implications:
+  shows valid_implications s component (Array.make n 0)
+proof -
+  have empty: implication (Array.make n 0) l = 0 for n l
+    by (cases (l <? n)) (simp add: implication.def Array.get_make_eq)
+  show ?thesis
+    by (simp add: valid_implications.def empty)
+qed
+
+/// The compatibility test is invariant under simultaneous negation
+/// of the source and representative.
+lemma pair_complement:
+  assumes pair: representative_pair s component m r = True
+    shows representative_pair s component (complement m) (complement r) = True
+using pair complement_code[of m] complement_code[of r]
+by (auto simp: representative_pair.def)
+
+/// Changing an identifier only requires justifying its own index.
+lemma record_implication:
+  assumes prior: valid_implications s component ids
+      and free: value s l ≠ Holds
+      and pair: representative_pair s component l r = True
+    shows valid_implications s component (Array.set ids l i)
+proof -
+  have rep: representative component l = r
+    using pair
+    by (auto simp: representative_pair.def)
+  have valid: value s k ≠ Holds ∧
+      representative_pair s component k (representative component k) = True
+      if live: implication (Array.set ids l i) k ≠ 0 for k
+  proof (cases l = k)
+    case True
+    show ?thesis
+      using True rep free pair
+      by simp
+  next
+    case False
+    have known: implication ids k ≠ 0
+      using live False
+      by (simp add: implication.def)
+    show ?thesis
+      using prior known
+      by (auto simp: valid_implications.def)
+  qed
+  show ?thesis
+    using valid
+    by (simp add: valid_implications.def)
+qed
+
+/// A true member on the temporary trail justifies recording an
+/// implication from its complement. No literal already true in the
+/// original engine can be that complement.
+lemma record_member:
+  assumes prior: valid_implications s component ids
+      and ready: trail_consistent t
+      and kept: ∀l. value s l = Holds ⇒ value t l = Holds
+      and same: active t = active s
+      and inside: p < assigned t
+      and pair: representative_pair t component (trail_at t p) r = True
+    shows valid_implications s component (Array.set ids (complement (trail_at t p)) i)
+proof -
+  let ?m = trail_at t p
+  have agree: values_agree t
+    using ready
+    by (simp add: trail_consistent.def)
+  have code: ?m < variables t + variables t
+      and assigned: value t ?m = Holds
+    using trail_at_holds[OF ready inside]
+    by auto
+  have false: value t (complement ?m) = Fails
+    using value_complement[OF agree code] assigned
+    by simp
+  have free: value s (complement ?m) ≠ Holds
+    using kept false
+    by auto
+  have signed: representative_pair s component (complement ?m) (complement r) = True
+    using pair_complement[OF pair] same
+    by (simp add: representative_pair.def is_active.def)
+  show ?thesis
+    by (rule record_implication[OF prior free signed])
+qed
+
+/// Every step in the implication scan leaves the engine's trail and
+/// activity flags unchanged. Only a successful chain records a pair.
+lemma derive_from_implications:
+  assumes prior: valid_implications s component ids
+      and ready: trail_consistent t
+      and kept: ∀l. value s l = Holds ⇒ value t l = Holds
+      and same: active t = active s
+      and bound: p + k ≤ assigned t
+    shows valid_implications s component (snd (Basic.derive_from k component r t ids p))
+using prior ready kept same bound
+proof (induct k arbitrary: ids t p)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc j table current q)
+  let ?m = trail_at current q
+  let ?pair = representative_pair current component ?m r
+  let ?reason = reason_of current (variable ?m)
+  have inside: q < assigned current
+      and rest: Suc q + j ≤ assigned current
+    using Suc.prems(5)
+    by omega
+  show ?case
+  proof (cases (?m == r || notb ?pair || ?reason ≤? 1))
+    case True
+    show ?thesis
+      using True Suc.IH[OF Suc.prems(1) Suc.prems(2) Suc.prems(3) Suc.prems(4) rest]
+      by simp
+  next
+    case False
+    note checked = False
+    let ?binary = [?m; complement r]
+    let ?v = keep_clause current ?binary
+    obtain w hs found where chained: chain ?v ?reason = (w, hs, found)
+      by (cases (chain ?v ?reason); auto)
+    have state: keeps_engine w current
+      by (rule keeps_engine_transitive[OF keep_clause_keeps chain_keeps[OF chained]])
+    have tail: valid_implications s component (snd (Basic.derive_from j component r u next_ids (Suc q)))
+        if unchanged: keeps_engine u current
+       and valid: valid_implications s component next_ids for u next_ids
+    proof -
+      have equivalent: values u = values current ∧ trail u = trail current ∧
+          assigned u = assigned current ∧ variables u = variables current
+        using unchanged
+        by (simp add: keeps_engine.def)
+      have consistent: trail_consistent u
+        using views_same[OF equivalent] Suc.prems(2)
+        by simp
+      have preserved: ∀l. value s l = Holds ⇒ value u l = Holds
+        using Suc.prems(3) equivalent
+        by (simp add: value.def)
+      have flags: active u = active s
+          and extent: Suc q + j ≤ assigned u
+        using Suc.prems(4) unchanged rest
+        by (auto simp: keeps_engine.def)
+      show ?thesis
+        by (rule Suc.IH[OF valid consistent preserved flags extent])
+    qed
+    let ?cleared = clear_analysis w
+    show ?thesis
+    proof (cases found)
+      case False
+      have unchanged: keeps_engine ?cleared current
+        using state
+        by (simp add: clear_analysis.def keeps_engine.def)
+      show ?thesis
+        using checked chained False tail[OF unchanged Suc.prems(1)]
+        by simp
+    next
+      case True
+      let ?i = next_id ?cleared
+      let ?lg = Proof.add_derived (log ?cleared) ?i ?binary hs
+      let ?u = with_next_id (Suc ?i) (with_log ?lg ?cleared)
+      have unchanged: keeps_engine ?u current
+        using state
+        by (simp add: clear_analysis.def keeps_engine.def)
+      have pair: ?pair = True
+        using checked
+        by (cases ?pair; simp)
+      have valid: valid_implications s component (Array.set table (complement ?m) (Suc ?i))
+        by (rule record_member[OF Suc.prems(1) Suc.prems(2) Suc.prems(3) Suc.prems(4) inside pair])
+      show ?thesis
+        using checked chained True tail[OF unchanged valid]
+        by simp
+    qed
+  qed
+qed
+
+/// Discarding implications can only restrict the set of eligible pairs.
+lemma cleared_implications:
+  assumes valid: valid_implications s component ids
+    shows valid_implications s component (clear_fixed k vs component ids)
+proof -
+  have prior: implication ids l ≠ 0
+      if live: implication (clear_fixed k vs component ids) l ≠ 0 for l
+    using implication_clear_fixed[OF live] live
+    by simp
+  show ?thesis
+    using prior valid
+    by (auto simp: valid_implications.def)
+qed
+
+/// A target that differs from its source has a certified representative.
+lemma target_pair:
+  assumes valid: valid_implications s component ids
+      and changed: substituted ids l = True
+    shows representative_pair s component l (representative component l) = True
+proof -
+  have recorded: implication ids l ≠ 0
+    using changed
+    by (auto simp: substituted.def)
+  show ?thesis
+    using valid recorded
+    by (auto simp: valid_implications.def)
+qed
+
+/// The representative of the opposite literal is the opposite
+/// representative, and the representative maps to itself.
+def aligned_target : Array.array ℕ → ℕ → prop where
+  aligned_target component l =
+    let r = representative component l in
+    representative component (complement l) = complement r ∧ representative component r = r
+
+/// A pair accepted by the probe has aligned representatives.
+lemma representative_aligned:
+  assumes pair: representative_pair s component l r = True
+    shows aligned_target component l
+using pair
+by (auto simp: representative_pair.def aligned_target.def)
+
+/// Both signs agree on whether to substitute. When a variable is
+/// substituted its two representatives are complementary and fixed.
+lemma aligned_projection:
+  assumes aligned: ∀l. substituted ids l = True ⇒ aligned_target component l
+    shows signed_projection n (target component ids)
+proof -
+  let ?f = target component ids
+  have paired: ?f (negative v) = complement (?f (positive v)) for v
+  proof (cases (substituted ids (positive v)))
+    case False
+    show ?thesis
+      using substituted_signs[of ids v] False
+      by (simp add: target.def)
+  next
+    case True
+    have pair: representative component (negative v) =
+        complement (representative component (positive v))
+      using aligned[of (positive v)] True
+      by (simp add: aligned_target.def)
+    show ?thesis
+      using pair True substituted_signs[of ids v]
+      by (simp add: target.def)
+  qed
+  have fixed: ?f (?f l) = ?f l for l
+  proof (cases (substituted ids l))
+    case False
+    then show ?thesis
+      by (simp add: target.def)
+  next
+    case True
+    have representative: representative component (representative component l) =
+        representative component l
+      using aligned[of l] True
+      by (simp add: aligned_target.def)
+    show ?thesis
+      using True representative
+      by (simp add: target.def)
+  qed
+  show ?thesis
+    using paired fixed
+    by (simp add: signed_projection.def)
+qed
+
+/// A valid implication table induces a signed projection.
+theorem target_signed:
+  assumes valid: valid_implications s component ids
+    shows signed_projection n (target component ids)
+proof -
+  have aligned: aligned_target component l if changed: substituted ids l = True for l
+    by (rule representative_aligned[OF target_pair[OF valid changed]])
+  show ?thesis
+    using aligned
+    by (rule aligned_projection; blast)
+qed
+
+/// Targets of active variables are active before elimination.
+theorem target_active:
+  assumes valid: valid_implications s component ids
+      and enabled: is_active s (variable l) = True
+    shows is_active s (variable (target component ids l)) = True
+proof (cases (substituted ids l))
+  case False
+  show ?thesis
+    using enabled False
+    by (simp add: target.def)
+next
+  case True
+  have active: is_active s (variable (representative component l)) = True
+    using target_pair[OF valid True]
+    by (auto simp: representative_pair.def)
+  show ?thesis
+    using True active
+    by (simp add: target.def)
+qed
+
+/// Every true literal keeps its own code. The clearing pass checks
+/// the positive sign, which is fixed whenever either sign holds.
+theorem target_fixed:
+  assumes agree: values_agree t
+      and held: value t l = Holds
+    shows target component (clear_fixed (variables t) (values t) component ids) l = l
+proof -
+  let ?table = clear_fixed (variables t) (values t) component ids
+  have code: l < variables t + variables t
+    using value_code[OF agree] held
+    by simp
+  have skipped: substituted ?table (positive v) = False
+      if small: v < variables t
+     and set: value t (positive v) = Holds ∨ value t (negative v) = Holds for v
+  proof (cases implication ?table (positive v) = 0)
+    case True
+    show ?thesis
+      using True
+      by (simp add: substituted.def)
+  next
+    case False
+    have free: value t (positive v) = Unassigned
+      using clear_fixed_open[OF small False]
+      by (simp add: value.def truth_at.def)
+    have opposite: value t (negative v) = Unassigned
+      using agree free
+      by (simp add: values_agree.def small)
+    show ?thesis
+      using free opposite set
+      by simp
+  qed
+  show ?thesis
+  proof (cases (read_literal l))
+    case (Positive v)
+    have same: l = positive v
+      by (rule code_positive[OF Positive])
+    have small: v < variables t
+      using code_below[OF code] same
+      by simp
+    show ?thesis
+      using same held skipped[OF small]
+      by (simp add: target.def)
+  next
+    case (Negative v)
+    have same: l = negative v
+      by (rule code_negative[OF Negative])
+    have small: v < variables t
+      using code_below[OF code] same
+      by simp
+    show ?thesis
+      using same held skipped[OF small] substituted_signs[of ?table v]
+      by (simp add: target.def)
+  qed
+qed
+
+/// Every substituted positive literal has an open representative.
+/// The clearing pass has tested both endpoints.
+lemma substitute_open_positive:
+  assumes small: v < variables s
+      and changed: target component (clear_fixed (variables s) (values s) component ids) (positive v) ≠
+        positive v
+    shows value s (positive v) = Unassigned ∧
+      value s (target component (clear_fixed (variables s) (values s) component ids) (positive v)) =
+        Unassigned
+proof -
+  let ?table = clear_fixed (variables s) (values s) component ids
+  have active: substituted ?table (positive v) = True
+    using changed
+    by (cases (substituted ?table (positive v)); simp add: target.def)
+  have entry: implication ?table (positive v) ≠ 0
+    using active
+    by (auto simp: substituted.def)
+  show ?thesis
+    using active clear_fixed_open[OF small entry]
+    by (simp add: target.def truth_at.def value.def)
+qed
+
+/// Substitution neither changes a fixed literal nor replaces an open
+/// literal by a fixed one. In particular two different variables mapped
+/// to the same representative cannot cite its unit clause twice.
+theorem substitute_open:
+  assumes agree: values_agree s
+      and table: pending = clear_fixed (variables s) (values s) component ids
+      and signed: signed_projection (variables s) (target component pending)
+      and codes: ∀l < variables s + variables s. target component pending l < variables s + variables s
+      and code: l < variables s + variables s
+      and changed: target component pending l ≠ l
+    shows value s l = Unassigned ∧ value s (target component pending l) = Unassigned
+proof (cases (read_literal l))
+  case (Positive v)
+  have same: l = positive v
+    by (rule code_positive[OF Positive])
+  have small: v < variables s
+    using code_below[OF code] same
+    by simp
+  show ?thesis
+    using substitute_open_positive[OF small, where component = component and ids = ids]
+      table changed same
+    by simp
+next
+  case (Negative v)
+  let ?f = target component pending
+  let ?p = positive v
+  have same: l = negative v
+    by (rule code_negative[OF Negative])
+  have small: v < variables s
+    using code_below[OF code] same
+    by simp
+  have other: ?f (negative v) = complement (?f ?p)
+    using signed small
+    by (simp add: signed_projection.def)
+  have moved: ?f ?p ≠ ?p
+  proof
+    assume fixed: ?f ?p = ?p
+    show ⊥
+      using same changed other fixed
+      by simp
+  qed
+  have first: value s ?p = Unassigned
+      and second: value s (?f ?p) = Unassigned
+    using substitute_open_positive[OF small, where component = component and ids = ids] table moved
+    by simp
+  have below: ?p < variables s + variables s
+    using small
+    by (simp add: code_below_iff)
+  have inside: ?f ?p < variables s + variables s
+    using below codes
+    by simp
+  show ?thesis
+    using value_complement[OF agree below] value_complement[OF agree inside] first second other same
+    by simp
+qed

@@ -1,0 +1,339 @@
+/// The `token` rule of the OCaml 5.5.1 lexer: what it does at the bytes
+/// where a token may start.
+///
+/// [`read_token`] reads the bytes from a position and gives an [`action`]:
+/// a token and the number of its bytes, blanks or a line end to skip, the
+/// opening of a string literal or a comment to read with the rules of
+/// [`theory@Language.OCaml.Source.Lexer.Strings`], a comment read whole,
+/// a line directive, or an error. As `parsing/lexer.mll` does, it takes
+/// the longest lexeme that a rule matches, and the earliest rule among
+/// those as long.
+///
+/// A lowercase ASCII word is a keyword or an identifier, an uppercase one
+/// an identifier, and a word with UTF-8 sequences an identifier whose
+/// normal form is uppercase when its first letter is ([`read_word`]); `let`
+/// and `and` followed by operator characters are binding operators, and
+/// `\#name` is the raw identifier `name`, which no keyword shadows. `~name:`
+/// and `?name:` are labels ([`read_label`]), refused when the name is a
+/// keyword or capitalised. A number is an integer or float literal, with
+/// its suffix letter ([`read_numeral`]). A quote starts a character
+/// literal when one follows ([`read_quote`]), and a type variable's quote
+/// otherwise. A brace may open a quoted string `{id|…|id}` or a quoted
+/// extension `{%name id|…|id}` or `{%%name id|…|id}` ([`read_brace`]); a
+/// parenthesis may open a comment ([`read_parenthesis`]). A hash at the
+/// start of a line may start a line directive `# 12 "file.ml"`, which
+/// renumbers the next line and renames the file ([`read_directive`]).
+///
+/// Documentation comments `(** … *)` are read as comments whose text starts
+/// with `*`, as `Lexer.comments` lists them; the docstrings the parser
+/// attaches to declarations as attributes are not formed here.
+theory Language.OCaml.Source.Lexer.Rules where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+import Data.Bytes.Scan as Scan
+open import Data.Char.Basic
+import Data.Char.Equality
+open import Data.List.Basic as List
+open import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.Sum.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.OCaml.Source.Lexer.Basic
+open import Language.OCaml.Source.Lexer.Characters
+open import Language.OCaml.Source.Lexer.Identifiers
+open import Language.OCaml.Source.Lexer.Literals
+open import Language.OCaml.Source.Lexer.Symbols
+open import Language.OCaml.Source.Locations
+import Language.OCaml.Source.Tokens as Token
+open import Order.Linear
+
+/// Actions.
+section Actions
+
+/// The kind of a string literal, which decides the token it gives.
+data literal_form
+  /// A string literal `"…"`.
+  = Plain
+  /// A quoted string `{id|…|id}`, with its delimiter `id`.
+  | Quoted string
+  /// A quoted extension `{%name id|…|id}`, with the extension's name, the
+  /// location of that name and the delimiter.
+  | QuotedExpression string location string
+  /// A quoted extension item `{%%name id|…|id}`, with the extension's
+  /// name, the location of that name and the delimiter.
+  | QuotedItem string location string
+
+/// What the `token` rule does at the next bytes.
+data action
+  /// Give the token of the next `n` bytes.
+  = Give ℕ Token.token
+  /// Give the token of the next `n` bytes, which end a line; the last
+  /// `chars` of them lie on the new line.
+  | GiveLine ℕ ℕ Token.token
+  /// Skip `n` blanks.
+  | Skip ℕ
+  /// Skip a line end of `n` bytes.
+  | EndLine ℕ
+  /// Stop at the error that the next `n` bytes raise.
+  | Refuse ℕ lexical_error
+  /// Stop at a line directive of `n` bytes after its hash whose line
+  /// number is out of range, with the text of the directive up to its file
+  /// name.
+  | Misdirect ℕ (list ℕ)
+  /// Read a string literal of the given kind, opened by the next `n` bytes.
+  | StartLiteral ℕ literal_form
+  /// Read a comment opened by the next `n` bytes, with the text it starts
+  /// with.
+  | StartComment ℕ (list ℕ)
+  /// Record the comment that the next `n` bytes form, with its text.
+  | Record ℕ (list ℕ)
+  /// Follow the line directive of the next `n` bytes, which sets the line
+  /// number and the file name.
+  | Direct ℕ ℤ bytes
+
+/// Words.
+section Words
+
+/// The action for a label named by the bytes `raw` after `~` or `?` and
+/// an escape `\#` when `escaped` holds, `check_label_name`, the lexeme
+/// being `n` bytes long.
+def label_action : bool → bool → ℕ → list ℕ → action where
+  label_action optional escaped n raw =
+    case identifier_name raw of
+      Inl problem ⇒ Refuse n problem
+    | Inr name ⇒
+        if is_capitalised name then Refuse n (CapitalisedLabel name)
+        else if notb escaped && is_keyword name then Refuse n (KeywordAsLabel name)
+        else Give n (if optional then Token.OptionalLabel name else Token.Label name)
+
+/// The label `~name:` or `?name:`, optional when `optional` holds, at the
+/// bytes `rest` after the tilde or question mark, or `Nothing` when none
+/// is there. The name may be escaped as `\#name`.
+///
+/// The ASCII rules for labels give the same token as the rules for names
+/// with UTF-8 sequences whenever both match, so the latter alone are read.
+def read_label : bool → list ℕ → maybe action where
+  read_label optional rest =
+    let escape = if peek rest == 92 && peek (drop 1 rest) == 35 then 2 else 0 in
+    let name = identifier_length (drop escape rest) in
+    if 0 <? name && peek (drop (escape + name) rest) == 58 then
+      Just (label_action optional (escape == 2) (escape + name + 2) (take name (drop escape rest)))
+    else Nothing
+
+/// The token of the word at the bytes `c # rest`, where `c` is an
+/// identifier start or a UTF-8 leading byte.
+///
+/// When the word is ASCII, `_` alone is the wildcard, `let` or `and`
+/// followed by an operator character and dot-operator characters is a
+/// binding operator, a lowercase word is a keyword or an identifier and an
+/// uppercase one an identifier. Otherwise the word is an identifier whose
+/// normal form decides whether it is capitalised.
+def read_word : ℕ → list ℕ → action where
+  read_word c rest =
+    let codes = c # rest in
+    let raw = identifier_length codes in
+    let ascii = if is_identifier_start c then Suc (run_length is_identifier_character rest) else 0 in
+    let name = spelling ascii codes in
+    let binding = run_length is_dot_symbol_character (drop 4 codes) + 4 in
+    if raw == ascii then
+      if is_lowercase c then
+        if ascii == 3 && is_keyword_operator_character (peek (drop 3 codes)) && name == "let" then
+          Give binding (Token.LetOperator (spelling binding codes))
+        else if ascii == 3 && is_keyword_operator_character (peek (drop 3 codes)) && name == "and"
+        then Give binding (Token.AndOperator (spelling binding codes))
+        else if ascii == 1 && c == 95 then Give 1 Token.Underscore
+        else Give ascii (word_token name)
+      else Give ascii (Token.UppercaseIdentifier name)
+    else
+      case identifier_name (take raw codes) of
+        Inl problem ⇒ Refuse raw problem
+      | Inr word ⇒
+          Give raw
+            (if is_capitalised word then Token.UppercaseIdentifier word
+             else Token.LowercaseIdentifier word)
+
+/// The action at a backslash followed by the bytes `rest`: a raw
+/// identifier `\#name`, which may not be capitalised, and otherwise an
+/// illegal character, which covers the line end after it.
+def read_backslash : list ℕ → action where
+  read_backslash rest =
+    let raw = identifier_length (drop 1 rest) in
+    if peek rest == 35 && 0 <? raw then
+      case identifier_name (take raw (drop 1 rest)) of
+        Inl problem ⇒ Refuse (raw + 2) problem
+      | Inr name ⇒
+          if is_capitalised name then Refuse (raw + 2) (CapitalisedRawIdentifier name)
+          else Give (raw + 2) (Token.LowercaseIdentifier name)
+    else Refuse (Suc (newline_length rest)) (IllegalCharacter 92)
+
+/// Literals.
+section Literals
+
+/// The token of the numeric literal at the bytes `codes`, which start with
+/// a digit, or the invalid literal they start with.
+def read_numeral : list ℕ → action where
+  read_numeral codes =
+    let text = λn. spelling n codes in
+    case read_number codes of
+      IntegerReading n Nothing ⇒ Give n (Token.IntegerLiteral (text n) Nothing)
+    | IntegerReading n (Just m) ⇒ Give (Suc n) (Token.IntegerLiteral (text n) (Just (char_of m)))
+    | FloatReading n Nothing ⇒ Give n (Token.FloatLiteral (text n) Nothing)
+    | FloatReading n (Just m) ⇒ Give (Suc n) (Token.FloatLiteral (text n) (Just (char_of m)))
+    | InvalidReading n ⇒ Refuse n (InvalidLiteral (text n))
+
+/// The action at a quote followed by the bytes `rest`: a character
+/// literal, an error for an escape that is none or out of range or for
+/// `''`, or the quote of a type variable.
+def read_quote : list ℕ → action where
+  read_quote rest =
+    let codes = 39 # rest in
+    let x = peek rest in
+    let more = drop 1 rest in
+    let line_end = newline_length rest in
+    let first = peek more in
+    let second = peek (drop 1 more) in
+    let third = peek (drop 2 more) in
+    let refuse = λn problem. Refuse n (IllegalEscape (of_list (take n codes)) problem) in
+    if 0 <? line_end && peek (drop line_end rest) == 39 then
+      GiveLine (line_end + 2) 1 (Token.CharacterLiteral 10)
+    else if 0 <? length rest && notb (x == 92 || x == 39 || x == 10 || x == 13) && first == 39 then
+      Give 3 (Token.CharacterLiteral x)
+    else if x == 92 && is_simple_escape first && second == 39 then
+      Give 4 (Token.CharacterLiteral (backslash_escape first))
+    else if x == 92 && Scan.is_digit first && Scan.is_digit second && Scan.is_digit third &&
+            peek (drop 3 more) == 39 then
+      let value = decimal_escape first second third in
+      if 255 <? value then refuse 6 (DecimalOutOfRange value) else Give 6 (Token.CharacterLiteral value)
+    else if x == 92 && first == 111 && is_octal_digit second && is_octal_digit third &&
+            is_octal_digit (peek (drop 3 more)) && peek (drop 4 more) == 39 then
+      let value = octal_escape second third (peek (drop 3 more)) in
+      if 255 <? value then refuse 7 (OctalOutOfRange value) else Give 7 (Token.CharacterLiteral value)
+    else if x == 92 && first == 120 && Scan.is_hex_digit second && Scan.is_hex_digit third &&
+            peek (drop 3 more) == 39 then
+      Give 6 (Token.CharacterLiteral (hexadecimal_escape second third))
+    else if x == 92 && 0 <? length more && first ≠? 35 then
+      Refuse 3 (IllegalEscape (of_list [92; first]) UnknownEscape)
+    else if x == 39 then Refuse 2 EmptyCharacterLiteral
+    else Give 1 Token.Quote
+
+/// The action at an opening brace followed by the bytes `rest`, from the
+/// position `start` of the brace: a quoted string `{id|`, a quoted
+/// extension `{%name|` or `{%name id|`, an item `{%%name|` or
+/// `{%%name id|`, or the symbols `{` and `{<`.
+///
+/// The delimiter must be a lowercase name and the extension's name a valid
+/// one. The location of the extension's name starts after `{%` or `{%%`
+/// and spans the bytes of its normal form.
+def read_brace : position → list ℕ → action where
+  read_brace start rest =
+    let delimiter = delimiter_length rest in
+    let percents = if peek (drop 1 rest) == 37 then 2 else 1 in
+    let extension = attribute_length (drop percents rest) in
+    let after = drop (percents + extension) rest in
+    let blanks = run_length is_blank after in
+    let named = delimiter_length (drop blanks after) in
+    let bar = if blanks == 0 then 0 else blanks + named in
+    let n = percents + extension + bar + 2 in
+    if peek (drop delimiter rest) == 124 then
+      case delimiter_name (take delimiter rest) of
+        Inl problem ⇒ Refuse (delimiter + 2) problem
+      | Inr name ⇒ StartLiteral (delimiter + 2) (Quoted name)
+    else if peek rest == 37 && 0 <? extension && peek (drop bar after) == 124 then
+      case extension_name (take extension (drop percents rest)) of
+        Inl problem ⇒ Refuse n problem
+      | Inr name ⇒
+          let name_start = forward start (Suc percents) in
+          let place = span name_start (forward name_start (length (encode name))) in
+          let closing = if blanks == 0 then Inr "" else delimiter_name (take named (drop blanks after)) in
+          case closing of
+            Inl problem ⇒ Refuse n problem
+          | Inr id ⇒
+              StartLiteral n
+                (if percents == 1 then QuotedExpression name place id else QuotedItem name place id)
+    else if peek rest == 60 then Give 2 Token.LeftBraceLess
+    else Give 1 Token.LeftBrace
+
+/// Comments and directives.
+section Comments
+
+/// The action at an opening parenthesis followed by the bytes `rest`:
+/// `(*` and `(*)` open a comment, `(**` a documentation comment whose text
+/// starts with `*`, and `(**` followed by more stars a comment whose text
+/// starts with all but one of the stars after the parenthesis; `(**)`,
+/// `(***)` and longer close at once, the first as an empty documentation
+/// comment; otherwise the parenthesis is a symbol.
+def read_parenthesis : list ℕ → action where
+  read_parenthesis rest =
+    let stars = run_length (λb. b == 42) rest in
+    let closed = peek (drop stars rest) == 41 in
+    if stars == 0 then Give 1 Token.LeftParenthesis
+    else if closed && stars == 1 then StartComment 3 []
+    else if closed && stars == 2 then Record 4 [42]
+    else if closed then Record (stars + 2) (replicate (stars - 2) 42)
+    else StartComment (Suc stars) (replicate (stars - 1) 42)
+
+/// The largest integer of OCaml on 64-bit machines, $2^{62} - 1$, the
+/// largest line number a directive may give.
+def largest_integer : ℕ where
+  largest_integer = 4611686018427387903
+
+/// The line directive `[ \t]* digits [ \t]* "name" …` at the bytes `rest`
+/// after a hash at the start of a line, the `directive` rule, or `Nothing`
+/// when there is none and the hash is a symbol.
+///
+/// The directive runs to the end of its line, and gives the number of its
+/// line minus one, since the line end after it starts the line it numbers.
+/// A number beyond OCaml's integers is an error.
+def read_directive : list ℕ → maybe action where
+  read_directive rest =
+    let spaces = run_length is_space_or_tab rest in
+    let digits = run_length Scan.is_digit (drop spaces rest) in
+    let quote = spaces + digits + run_length is_space_or_tab (drop (spaces + digits) rest) in
+    let name = run_length (λb. notb (b == 10 || b == 13 || b == 34)) (drop (Suc quote) rest) in
+    let text = quote + name + 2 in
+    let n = text + run_length (λb. notb (b == 10 || b == 13)) (drop text rest) in
+    let line = numeral_value 10 0 (take digits (drop spaces rest)) in
+    if 0 <? digits && peek (drop quote rest) == 34 && peek (drop (Suc (quote + name)) rest) == 34 then
+      if largest_integer <? line then Just (Misdirect n (take text rest))
+      else Just (Direct (Suc n) (of_nat line - 1) (of_list (take name (drop (Suc quote) rest))))
+    else Nothing
+
+/// The token rule.
+section Tokens
+
+/// The action of the symbol rules at the bytes `c # rest`, or an illegal
+/// character when `c` starts no symbol.
+def read_symbol : ℕ → list ℕ → action where
+  read_symbol c rest =
+    case symbol c rest of
+      Just (n, token) ⇒ Give n token
+    | Nothing ⇒ Refuse 1 (IllegalCharacter c)
+
+/// The action of the `token` rule at the bytes `c # rest` from the
+/// position `start`.
+def read_token : position → ℕ → list ℕ → action where
+  read_token start c rest =
+    let line_end = newline_length (c # rest) in
+    if 0 <? line_end then EndLine line_end
+    else if is_blank c then Skip (Suc (run_length is_blank rest))
+    else if c == 92 then read_backslash rest
+    else if is_identifier_start c || is_utf8_lead c then read_word c rest
+    else if Scan.is_digit c then read_numeral (c # rest)
+    else if c == 34 then StartLiteral 1 Plain
+    else if c == 39 then read_quote rest
+    else if c == 40 then read_parenthesis rest
+    else if c == 123 then read_brace start rest
+    else if c == 126 || c == 63 then Maybe.default (read_symbol c rest) (read_label (c == 63) rest)
+    else if c == 46 && peek rest == 126 then Refuse 2 ReservedSequence
+    else if c == 35 && offset start == line_start start &&
+            notb is_symbol_character_or_hash (peek rest) then
+      Maybe.default (Give 1 Token.Hash) (read_directive rest)
+    else read_symbol c rest

@@ -1,0 +1,213 @@
+/// Patterns and triggers for instantiating quantified facts.
+///
+/// The solver instantiates a cited fact $\forall x_0 \ldots x_{n-1}.\, C$
+/// only at terms its E-graph already contains. A pattern is a term over the
+/// bound variables built from ground nodes of the term table and from the
+/// heads under which the E-graph lists applications
+/// (`Logic.SMT.EGraph.Basic.head_kind_of`): uninterpreted functions and the
+/// array, datatype and bit-vector term operators. A trigger is a list of
+/// patterns that together mention every bound variable. Each simultaneous
+/// match of a trigger's patterns in the E-graph binds every variable to a
+/// node and so determines one instance of $C$.
+///
+/// Triggers are chosen among the applications of the body that mention a
+/// bound variable ([`candidates`]). A candidate mentioning every variable is a
+/// single-pattern trigger; only the minimal ones are kept, which contain no
+/// smaller such candidate, and a candidate is dropped when it matches another
+/// application of the body by binding a variable to an application over
+/// variables, the shape of a matching loop such as $f(x)$ against $f(g(x))$
+/// ([`looping`]). When no candidate mentions every variable, one
+/// multi-pattern trigger is gathered greedily ([`cover`]). Every trigger
+/// returned mentions every variable ([`triggers_bind_all`]). The choice of
+/// triggers decides only which instances are tried: each instance is checked
+/// on its own, so this heuristic carries no soundness obligation. The
+/// selection follows Simplify (Detlefs, Nelson and Saxe 2005) and Z3 (de Moura
+/// and Bjørner 2007).
+theory Logic.SMT.Quantifiers.Pattern where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Container
+open import Data.List.Deduplicate
+open import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Terms.Operator
+
+/// Patterns.
+section Patterns
+
+/// A term over the bound variables of a quantified fact.
+data term_pattern
+  /// The bound variable with the given position in the fact's prefix.
+  = Variable ℕ
+  /// A ground node of the term table, matched up to congruence.
+  | Ground ℕ
+  /// A head applied to argument patterns.
+  | Apply operator (list term_pattern)
+  deriving eq
+
+/// The variables of a pattern, from left to right with repetitions.
+fun variables : term_pattern → list ℕ where
+  variables (Variable k) = [k] |
+  variables (Ground t) = [] |
+  variables (Apply f ps) = concat (List.map variables ps)
+
+/// A pattern followed by its proper subpatterns, in preorder.
+fun subpatterns : term_pattern → list term_pattern where
+  subpatterns (Variable k) = [Variable k] |
+  subpatterns (Ground t) = [Ground t] |
+  subpatterns (Apply f ps) = Apply f ps # concat (List.map subpatterns ps)
+
+/// The variables some pattern of a list mentions, with repetitions.
+def mentioned : list term_pattern → list ℕ where
+  mentioned ps = concat (List.map variables ps)
+
+/// The patterns together mention each of the first `arity` variables.
+def binds_all : ℕ → list term_pattern → bool where
+  binds_all arity ps = (let vs = mentioned ps in allb (λk. contains k vs) [0 ..< arity])
+
+/// Matching one pattern against another.
+section Matching
+
+/// Apply a list of matchers to a list of patterns of the same length in
+/// turn, threading the substitution: an association list from variables to
+/// the patterns they match.
+fun match_each :
+    list (list (ℕ × term_pattern) → term_pattern → maybe (list (ℕ × term_pattern))) →
+    list (ℕ × term_pattern) → list term_pattern → maybe (list (ℕ × term_pattern)) where
+  match_each [] bindings [] = Just bindings |
+  match_each (m # ms) bindings (q # qs) =
+    Maybe.bind (m bindings q) (λextended. match_each ms extended qs) |
+  match_each _ bindings _ = Nothing
+
+/// Extend a substitution so that it maps the first pattern to the second,
+/// binding each variable consistently.
+fun matcher : term_pattern → list (ℕ × term_pattern) → term_pattern →
+    maybe (list (ℕ × term_pattern)) where
+  matcher (Variable k) =
+    (λbindings q. case lookup k bindings of
+      Nothing ⇒ Just ((k, q) # bindings) |
+      Just r ⇒ (if r == q then Just bindings else Nothing)) |
+  matcher (Ground t) = (λbindings q. if q == Ground t then Just bindings else Nothing) |
+  matcher (Apply f ps) =
+    (λbindings q. case q of
+      Apply g qs ⇒ (if f == g then match_each (List.map matcher ps) bindings qs else Nothing) |
+      _ ⇒ Nothing)
+
+/// The substitution matching the first pattern to the second, if any.
+def match_pattern : term_pattern → term_pattern → maybe (list (ℕ × term_pattern)) where
+  match_pattern p q = matcher p [] q
+
+/// Trigger selection.
+section Triggers
+
+/// An application mentioning a variable. Such applications are the trigger
+/// candidates, and a matching loop is a match binding a variable to one.
+fun open_application : term_pattern → bool where
+  open_application (Variable k) = False |
+  open_application (Ground t) = False |
+  open_application (Apply f ps) = notb (variables (Apply f ps) == [])
+
+/// The distinct trigger candidates among the subpatterns of a body.
+def candidates : list term_pattern → list term_pattern where
+  candidates body = deduplicate (filter open_application (concat (List.map subpatterns body)))
+
+/// The pattern matches some candidate of the body by binding a variable to
+/// an application over variables: each instance would create a larger
+/// candidate instance, so instantiation could repeat without end.
+def looping : list term_pattern → term_pattern → bool where
+  looping body p =
+    anyb (λq. case match_pattern p q of
+      Nothing ⇒ False |
+      Just bindings ⇒ anyb (λb. open_application (snd b)) bindings) (candidates body)
+
+/// The candidates of a body that do not match it in a loop.
+def usable : list term_pattern → list term_pattern where
+  usable body = filter (λp. notb (looping body p)) (candidates body)
+
+/// The usable candidates that mention every variable and contain no smaller
+/// such candidate.
+def single_triggers : ℕ → list term_pattern → list term_pattern where
+  single_triggers arity body =
+    (let full = filter (λp. binds_all arity [p]) (usable body) in
+     filter (λp. notb (anyb (λq. contains q (drop 1 (subpatterns p))) full)) full)
+
+/// Gather candidates in order, keeping each that mentions a variable not yet
+/// mentioned, until every variable is.
+def cover : ℕ → list term_pattern → list term_pattern where
+  cover arity cs =
+    foldl (λchosen p.
+      if binds_all arity chosen then chosen
+      else if anyb (λk. notb (contains k (mentioned chosen))) (variables p)
+        then chosen ++ [p]
+        else chosen) [] cs
+
+/// The triggers of a fact with `arity` bound variables and body patterns
+/// `body`: the minimal single-pattern triggers, or failing those one
+/// multi-pattern trigger, or none when the candidates cannot bind every
+/// variable.
+def triggers : ℕ → list term_pattern → list (list term_pattern) where
+  triggers arity body =
+    (case single_triggers arity body of
+      [] ⇒ (let gathered = cover arity (usable body) in
+            if binds_all arity gathered then [gathered] else []) |
+      singles ⇒ List.map (λp. [p]) singles)
+
+/// Patterns that each mention every variable give singleton triggers that
+/// mention every variable.
+lemma singletons_bind_all:
+  assumes ∀p. p ∈ ps ⇒ lift (binds_all arity [p])
+      and t ∈ List.map (λp. [p]) ps
+    shows lift (binds_all arity t)
+using assms
+by (induct ps) auto
+
+/// Every trigger chosen for a fact mentions each of its bound variables, so
+/// every match of a trigger determines a complete instance.
+theorem triggers_bind_all:
+  assumes t ∈ triggers arity body
+    shows lift (binds_all arity t)
+proof (cases single_triggers arity body)
+  case Nil
+  then show ?thesis
+    using assms
+    by (simp add: triggers.def; auto)
+next
+  case (Cons p ps)
+  have chosen: ∀q. q ∈ single_triggers arity body ⇒ lift (binds_all arity [q])
+    by (simp add: single_triggers.def let_in.def)
+  show ?thesis
+    using assms chosen Cons
+    by (simp add: triggers.def; rule singletons_bind_all; auto)
+qed
+
+/// Examples of trigger selection.
+section Examples
+
+/// For a body mentioning $f(g(x))$, the minimal trigger is $g(x)$.
+example nested_trigger:
+  shows triggers 1 [Apply (Function 0) [Apply (Function 1) [Variable 0]]] =
+    [[Apply (Function 1) [Variable 0]]]
+by compute
+
+/// The fact $\forall x.\, f(x) = f(g(x))$ does not get the trigger $f(x)$:
+/// matched against $f(g(x))$ it binds $x$ to $g(x)$, so each instance would
+/// supply a new match. Its trigger is $g(x)$.
+example looping_trigger_avoided:
+  shows triggers 1
+      [Apply (Function 0) [Variable 0]; Apply (Function 0) [Apply (Function 1) [Variable 0]]] =
+    [[Apply (Function 1) [Variable 0]]]
+by compute
+
+/// When no application mentions both variables, as in $f(x) = g(y)$, the
+/// two applications form one multi-pattern trigger.
+example multi_pattern_trigger:
+  shows triggers 2 [Apply (Function 0) [Variable 0]; Apply (Function 1) [Variable 1]] =
+    [[Apply (Function 0) [Variable 0]; Apply (Function 1) [Variable 1]]]
+by compute

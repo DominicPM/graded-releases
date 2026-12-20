@@ -1,0 +1,173 @@
+/// Recursive definitions: the facts that `define-fun-rec` and
+/// `define-funs-rec` state.
+///
+/// SMT-LIB gives `(define-fun-rec f ((x S)…) R t)` the meaning of
+/// `(declare-fun f (S…) R)` followed by
+/// `(assert (forall ((x S)…) (= (f x…) t)))`, and `define-funs-rec`
+/// declares all of its functions before it states their equations, so
+/// that they may call one another. Each function is therefore declared as
+/// an uninterpreted function ([`declare_recursive`]), and its defining
+/// equation is cited as a fact whose matrix is that equation over the
+/// bound variables of the parameters ([`define_recursive`]). The engine
+/// instantiates the fact at the applications of the function that the
+/// search meets. A definition without parameters declares a constant, and
+/// its equation is asserted as it stands.
+///
+/// Nothing here checks that a definition terminates. That is SMT-LIB's own
+/// meaning: a recursive definition is the equation it states, and a script
+/// whose equations have no solution is unsatisfiable. As in
+/// `Logic.SMT.SMTLIB.Elaboration.Assertions`, names given with `:named` in
+/// a body are not kept.
+theory Logic.SMT.SMTLIB.Elaboration.Recursion where
+
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+open import Data.Sum.Basic as Sum
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Assertions
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Commands
+open import Logic.SMT.SMTLIB.Elaboration.Scope
+open import Logic.SMT.SMTLIB.Elaboration.Sorts
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Core
+open import Logic.SMT.SMTLIB.Elaboration.Terms.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Terms.Machine
+open import Logic.SMT.SMTLIB.SExpression
+import Logic.SMT.SMTLIB.Token as Token
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Definitions.
+section Definitions
+
+/// A recursive definition, before its function is declared.
+structure recursive_definition = RecursiveDefinition
+  /// The lexeme of the name of the function.
+  defined_name : Token.lexeme,
+  /// The names and sorts of the parameters, in order.
+  defined_parameters : list (list ℕ × sort),
+  /// The sort of the result.
+  defined_result : sort,
+  /// The body.
+  defined_body : sexpr
+
+/// The recursive definition of the function named `l`, with the sorted
+/// variables `parameters`, the sort expression `result` and the body
+/// `body`, and the scope after its sorts.
+def recursive_definition_of : Bytes.bytes → scope → Token.lexeme → list sexpr → sexpr → sexpr →
+    elaboration_error + (scope × recursive_definition) where
+  recursive_definition_of b s l parameters result body =
+    Sum.bind (sorted_variables b s parameters)
+      (λ(s', ps).
+         Sum.map identity (λ(s'', r). (s'', RecursiveDefinition l ps r body))
+           (instantiate_sort b s' result))
+
+/// The recursive definitions of the declarations `(f ((x S)…) R)` and the
+/// bodies of a `define-funs-rec` at offset `o`, one body for each
+/// declaration, elaborated in order from the scope `s`, with the scope
+/// after them.
+fun recursive_definitions : Bytes.bytes → scope → ℕ → list sexpr → list sexpr →
+    elaboration_error + (scope × list recursive_definition) where
+  recursive_definitions _ s _ [] [] = Inr (s, []) |
+  recursive_definitions b s o (e # es) (body # bodies) =
+    (case e of
+       Compound _ [Atom l; Compound _ parameters; result] ⇒
+         Sum.bind (recursive_definition_of b s l parameters result body)
+           (λ(s', d).
+              Sum.map identity (λ(s'', ds). (s'', d # ds)) (recursive_definitions b s' o es bodies))
+     | _ ⇒ Inl (Malformed (offset_of e))) |
+  recursive_definitions _ _ o _ _ = Inl (Malformed o)
+
+/// Equations.
+section Equations
+
+/// Declare the function of each recursive definition, in order.
+fun declare_recursive : script_state → list recursive_definition →
+    elaboration_error + script_state where
+  declare_recursive st [] = Inr st |
+  declare_recursive st (d # ds) =
+    (let ss = List.map snd (defined_parameters d) in
+     Sum.bind (declare_symbol st (defined_name d) ss (defined_result d))
+       (λst'. declare_recursive st' ds))
+
+/// The node of the declared function of a recursive definition applied to
+/// the nodes `vs` of its parameters.
+def defined_application : script_state → table → recursive_definition → list ℕ →
+    elaboration_error + (table × ℕ) where
+  defined_application st t d vs =
+    (let l = defined_name d in
+     case symbol_name_of (script (script_setting st)) (Token.token l) of
+       Just x ⇒
+         (case resolve (script_scope st) x of
+            Just (Term v) ⇒ Inr (t, v)
+          | Just (Declared f _ r) ⇒ Inr (make_node t f vs r)
+          | _ ⇒ Inl (Malformed (Token.offset l)))
+     | Nothing ⇒ Inl (Malformed (Token.offset l)))
+
+/// The state after the defining equation of a recursive definition at
+/// offset `o`, whose function is declared: with parameters, the fact that
+/// the equation holds for all of them is cited, and without, the equation
+/// is asserted.
+def define_recursive : script_state → ℕ → recursive_definition →
+    elaboration_error + script_state where
+  define_recursive st o d =
+    (let ps = defined_parameters d in
+     let body = defined_body d in
+     let (t1, s1, vs) = bind_universals 0 0 (script_table st) (script_scope st) ps in
+     Sum.bind (defined_application st t1 d vs)
+       (λ(t2, f).
+          Sum.bind (elaborate_term (script_setting st) term_task_limit t2 s1 body)
+            (λ(t3, _, v).
+               (if sort_of t3 v == defined_result d then
+                  Sum.map identity
+                    (λ(t4, m).
+                       (case ps of
+                          [] ⇒ assert_node st t4 m
+                        | _ ⇒ cite_fact st t4 (List.map (λ(_, a). a) ps) m []))
+                    (apply_core t3 o Equal [f; v])
+                else Inl (IllSorted (offset_of body))))))
+
+/// The state after the defining equations of recursive definitions at
+/// offset `o`, in order.
+fun define_recursives : script_state → ℕ → list recursive_definition →
+    elaboration_error + script_state where
+  define_recursives st _ [] = Inr st |
+  define_recursives st o (d # ds) =
+    Sum.bind (define_recursive st o d) (λst'. define_recursives st' o ds)
+
+/// Commands.
+section Commands
+
+/// The state after the recursive definitions of a command at offset `o`:
+/// every function is declared before any equation is stated.
+def define_recursive_group : script_state → ℕ → list recursive_definition →
+    elaboration_error + script_state where
+  define_recursive_group st o ds =
+    Sum.bind (declare_recursive st ds) (λst'. define_recursives st' o ds)
+
+/// The state after `(define-fun-rec f ((x S)…) R body)` at offset `o`,
+/// given the s-expressions after its command word.
+def define_fun_rec : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  define_fun_rec st o args =
+    (let b = script (script_setting st) in
+     case args of
+       [Atom l; Compound _ parameters; result; body] ⇒
+         Sum.bind (recursive_definition_of b (script_scope st) l parameters result body)
+           (λ(s, d). define_recursive_group (with_script_scope s st) o [d])
+     | _ ⇒ Inl (Malformed o))
+
+/// The state after `(define-funs-rec ((f ((x S)…) R)…) (body…))` at offset
+/// `o`, given the s-expressions after its command word.
+def define_funs_rec : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  define_funs_rec st o args =
+    (let b = script (script_setting st) in
+     case args of
+       [Compound _ declarations; Compound _ bodies] ⇒
+         Sum.bind (recursive_definitions b (script_scope st) o declarations bodies)
+           (λ(s, ds). define_recursive_group (with_script_scope s st) o ds)
+     | _ ⇒ Inl (Malformed o))

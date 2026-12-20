@@ -1,0 +1,751 @@
+/// Reading and updating unary fields in a queue.
+///
+/// Each field ends with a separator. To reach a field, rotate the preceding
+/// fields to the back of the queue. A replacement appends the new field and
+/// leaves the old value in the workspace. A lookup rotates the whole array
+/// behind the unprocessed suffix.
+theory Computability.CounterQueue.Fields where
+
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Computability.Counter.Clear as Clear
+import Computability.Counter.ClearTime as ClearTime
+import Computability.Counter.Copy as Copy
+import Computability.Counter.CopyTime as CopyTime
+import Computability.Counter.Subtract as Subtract
+import Computability.Counter.Time as CounterTime
+import Computability.CounterQueue.Branch as Branch
+open import Computability.CounterQueue.ControlTime
+open import Computability.CounterQueue.Relocation
+open import Computability.CounterQueue.Repeat
+open import Computability.CounterQueue.Step
+open import Computability.CounterQueue.Syntax
+open import Computability.CounterQueue.Time
+import Computability.CounterQueue.Unary as Fields
+open import Data.Boolean.Basic
+import Data.Codec.Unary as Unary
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Index
+open import Data.List.Update
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+
+/// Append a runtime number of zero-valued unary fields to the FIFO.
+/// The count register is consumed; every other register and input bit remains.
+def zero_fields : ℕ → program where
+  zero_fields counter = repeat counter [Emit False 1]
+
+/// Each zero-valued field costs one write and two loop instructions.
+/// The final test costs one more instruction, even for an empty list.
+theorem evaluates_zero_fields:
+  assumes cap: nth store counter = Just width
+    shows evaluates_in (zero_fields counter) (3 ⋅ width + 1)
+      (mk_configuration Zero store word)
+      (mk_configuration (length (zero_fields counter))
+        (replace store counter Zero) (word ++ Unary.encode (replicate width Zero)))
+using cap
+proof (induct width arbitrary: store word)
+  case (Zero xs bits)
+  have same: replace xs counter Zero = xs
+    by (rule replace_lookup[OF Zero.prems])
+  show ?case
+    using evaluates_repeat_zero[OF Zero.prems,
+      where body = [Emit False 1] and word = bits]
+    by (simp add: zero_fields.def same Unary.encode.simps)
+next
+  case (Suc more xs bits)
+  let ?updated = replace xs counter more
+  have present: nth ?updated counter = Just more
+    using Suc.prems
+    by (simp add: nth_replace)
+  have body: evaluates_in [Emit False 1] 1
+      (mk_configuration Zero ?updated bits)
+      (mk_configuration (length [Emit False 1]) ?updated (bits ++ [False]))
+    by (simp add: evaluates_in_successor_iff evaluates_in_zero)
+  have later: evaluates_in (repeat counter [Emit False 1]) (3 ⋅ more + 1)
+      (mk_configuration Zero ?updated (bits ++ [False]))
+      (mk_configuration (length (zero_fields counter))
+        (replace ?updated counter Zero)
+        ((bits ++ [False]) ++ Unary.encode (replicate more Zero)))
+    using Suc.IH[OF present, where word = bits ++ [False]]
+    by (simp only: zero_fields.def)
+  have run: evaluates_in (repeat counter [Emit False 1])
+      (1 + (3 ⋅ more + 1) + 2)
+      (mk_configuration Zero xs bits)
+      (mk_configuration (length (zero_fields counter))
+        (replace ?updated counter Zero)
+        ((bits ++ [False]) ++ Unary.encode (replicate more Zero)))
+    by (rule evaluates_repeat_step[OF Suc.prems body later])
+  have count: 1 + (3 ⋅ more + 1) + 2 = 3 ⋅ Suc more + 1
+    by omega
+  show ?case
+    using run
+    by (simp only: count; simp add: zero_fields.def replace_replace
+      replicate.simps Unary.encode.simps Unary.ones.simps append_assoc)
+qed
+
+/// Move the first complete field to the back of the queue using a workspace
+/// that starts and ends at zero.
+def rotate_field : ℕ → program where
+  rotate_field workspace = prepend (Fields.reader workspace) (Fields.emitter workspace)
+
+/// Rotating a field representing $n$ takes $4n+3$ instructions. The register
+/// store is unchanged.
+theorem evaluates_rotate_field:
+  assumes zero: nth store workspace = Just Zero
+    shows evaluates_in (rotate_field workspace) (4 ⋅ value + 3)
+      (mk_configuration Zero store (Unary.encode [value] ++ suffix))
+      (mk_configuration (length (rotate_field workspace)) store (suffix ++ Unary.encode [value]))
+proof -
+  let ?loaded = replace store workspace value
+  have read: evaluates_in (Fields.reader workspace) (2 ⋅ value + 1)
+      (mk_configuration Zero store (Unary.encode [value] ++ suffix))
+      (mk_configuration (length (Fields.reader workspace)) ?loaded suffix)
+    using Fields.evaluates_reader[OF zero, where n = value and suffix = suffix]
+    by (simp add: Fields.reader.def Unary.encode.simps)
+  have present: nth ?loaded workspace = Just value
+    using zero
+    by (simp add: nth_replace)
+  have write: evaluates_in (Fields.emitter workspace) (2 ⋅ value + 2)
+      (mk_configuration Zero ?loaded suffix)
+      (mk_configuration (length (Fields.emitter workspace))
+        (replace ?loaded workspace Zero) (suffix ++ Unary.encode [value]))
+    using Fields.evaluates_emitter[OF present, where word = suffix]
+    by (simp add: Fields.emitter.def)
+  have restored: replace ?loaded workspace Zero = store
+    by (simp only: replace_replace; rule replace_lookup[OF zero])
+  have count: (2 ⋅ value + 1) + (2 ⋅ value + 2) = 4 ⋅ value + 3
+    by omega
+  show ?thesis
+    using evaluates_in_sequence[OF read write]
+    by (simp only: count shift.simps restored; simp add: rotate_field.def)
+qed
+
+/// Replace a terminated front field with the value in another present register.
+/// The old value is retained in the supplied zero workspace for the caller.
+def replace_field : ℕ → ℕ → program where
+  replace_field workspace source = prepend (Fields.reader workspace) (Fields.emitter source)
+
+/// Read the old value into the workspace, leave the suffix at the front
+/// and append the replacement. The source register ends at zero.
+theorem evaluates_replace_field:
+  assumes distinct: workspace ≠ source
+      and zero: nth store workspace = Just Zero
+      and present: nth store source = Just updated
+    shows evaluates_in (replace_field workspace source) (2 ⋅ old + 2 ⋅ updated + 3)
+      (mk_configuration Zero store (Unary.encode [old] ++ suffix))
+      (mk_configuration (length (replace_field workspace source))
+        (replace (replace store workspace old) source Zero) (suffix ++ Unary.encode [updated]))
+proof -
+  let ?loaded = replace store workspace old
+  have read: evaluates_in (Fields.reader workspace) (2 ⋅ old + 1)
+      (mk_configuration Zero store (Unary.encode [old] ++ suffix))
+      (mk_configuration (length (Fields.reader workspace)) ?loaded suffix)
+    using Fields.evaluates_reader[OF zero, where n = old and suffix = suffix]
+    by (simp add: Fields.reader.def Unary.encode.simps)
+  have retained: nth ?loaded source = Just updated
+    using present
+    by (simp only: nth_replace_other[OF distinct])
+  have write: evaluates_in (Fields.emitter source) (2 ⋅ updated + 2)
+      (mk_configuration Zero ?loaded suffix)
+      (mk_configuration (length (Fields.emitter source))
+        (replace ?loaded source Zero) (suffix ++ Unary.encode [updated]))
+    using Fields.evaluates_emitter[OF retained, where word = suffix]
+    by (simp add: Fields.emitter.def)
+  have count: (2 ⋅ old + 1) + (2 ⋅ updated + 2) = 2 ⋅ old + 2 ⋅ updated + 3
+    by omega
+  show ?thesis
+    using evaluates_in_sequence[OF read write]
+    by (simp only: count shift.simps; simp add: replace_field.def)
+qed
+
+/// A present counter caps the number of complete unary fields to rotate.
+def rotate_fields : ℕ → ℕ → program where
+  rotate_fields counter workspace = repeat counter (rotate_field workspace)
+
+/// Every field charges its read and re-emission plus two loop-control
+/// instructions. The empty prefix still charges the final zero guard.
+fun rotation_count : list ℕ → ℕ where
+  rotation_count [] = 1
+| rotation_count (value # values) = 4 ⋅ value + rotation_count values + 5
+
+/// Rotate a specified original field prefix without revisiting any appended
+/// field. The workspace returns to zero and the cap is consumed.
+theorem evaluates_rotate_fields:
+  assumes distinct: counter ≠ workspace
+      and cap: nth store counter = Just (length values)
+      and zero: nth store workspace = Just Zero
+    shows evaluates_in (rotate_fields counter workspace) (rotation_count values)
+      (mk_configuration Zero store (Unary.encode values ++ suffix))
+      (mk_configuration (length (rotate_fields counter workspace))
+        (replace store counter Zero) (suffix ++ Unary.encode values))
+using cap zero
+proof (induct values arbitrary: store suffix)
+  case (Nil xs tail)
+  have stopped: nth xs counter = Just Zero
+    using Nil.prems
+    by simp
+  have same: replace xs counter Zero = xs
+    by (rule replace_lookup[OF stopped])
+  show ?case
+    using evaluates_repeat_zero[OF stopped, where body = (rotate_field workspace) and word = tail]
+    by (simp add: rotate_fields.def rotation_count.simps same Unary.encode.simps)
+next
+  case (Cons value rest xs tail)
+  let ?updated = replace xs counter (length rest)
+  have positive: nth xs counter = Just (Suc (length rest))
+    using Cons.prems
+    by simp
+  have present: nth ?updated counter = Just (length rest)
+    using positive
+    by (simp add: nth_replace)
+  have clear: nth ?updated workspace = Just Zero
+    using Cons.prems
+    by (simp only: nth_replace_other[OF distinct])
+  have body: evaluates_in (rotate_field workspace) (4 ⋅ value + 3)
+      (mk_configuration Zero ?updated (Unary.encode [value] ++ (Unary.encode rest ++ tail)))
+      (mk_configuration (length (rotate_field workspace)) ?updated
+        ((Unary.encode rest ++ tail) ++ Unary.encode [value]))
+    by (rule evaluates_rotate_field[OF clear])
+  have later: evaluates_in (rotate_fields counter workspace) (rotation_count rest)
+      (mk_configuration Zero ?updated (Unary.encode rest ++ (tail ++ Unary.encode [value])))
+      (mk_configuration (length (rotate_fields counter workspace))
+        (replace ?updated counter Zero) ((tail ++ Unary.encode [value]) ++ Unary.encode rest))
+    by (rule Cons.IH[OF present clear])
+  have count: (4 ⋅ value + 3) + rotation_count rest + 2 =
+      4 ⋅ value + rotation_count rest + 5
+    by omega
+  have run: evaluates_in (repeat counter (rotate_field workspace))
+      ((4 ⋅ value + 3) + rotation_count rest + 2)
+      (mk_configuration Zero xs (Unary.encode [value] ++ (Unary.encode rest ++ tail)))
+      (mk_configuration (length (rotate_fields counter workspace))
+        (replace ?updated counter Zero) ((tail ++ Unary.encode [value]) ++ Unary.encode rest))
+    using evaluates_repeat_step[OF positive body, where cost = (rotation_count rest)] later
+    by (simp only: rotate_fields.def append_assoc; iprover only: this)
+  show ?case
+    using run
+    by (simp only: count; simp add: rotate_fields.def rotation_count.simps Unary.encode.simps
+      append_assoc replace_replace)
+qed
+
+/// The exact field-rotation count is linear in the stored unary word length.
+lemma rotation_count_size:
+  shows rotation_count values = 4 ⋅ length (Unary.encode values) + length values + 1
+by (induct values)
+  (simp add: rotation_count.simps Unary.encode.simps Unary.length_ones mul_add; omega)
+
+/// Navigate a data-dependent number of fields and replace the next field
+/// using three explicitly allocated, pairwise distinct registers.
+def replace_after : ℕ → ℕ → ℕ → program where
+  replace_after counter workspace source =
+    prepend (rotate_fields counter workspace) (replace_field workspace source)
+
+/// The navigation count is read from a real register. The chosen old field
+/// is returned, the replacement is consumed, and the original prefix remains
+/// in its original order behind the untouched suffix.
+theorem evaluates_replace_after:
+  assumes counter_workspace: counter ≠ workspace
+      and counter_source: counter ≠ source
+      and workspace_source: workspace ≠ source
+      and cap: nth store counter = Just (length prefix)
+      and zero: nth store workspace = Just Zero
+      and present: nth store source = Just updated
+    shows evaluates_in (replace_after counter workspace source)
+      (rotation_count prefix + (2 ⋅ old + 2 ⋅ updated + 3))
+      (mk_configuration Zero store (Unary.encode (prefix ++ [old]) ++ suffix))
+      (mk_configuration (length (replace_after counter workspace source))
+        (replace (replace (replace store counter Zero) workspace old) source Zero)
+        (suffix ++ Unary.encode (prefix ++ [updated])))
+proof -
+  let ?rotated = replace store counter Zero
+  let ?tail = Unary.encode [old] ++ suffix
+  have rotation: evaluates_in (rotate_fields counter workspace) (rotation_count prefix)
+      (mk_configuration Zero store (Unary.encode prefix ++ ?tail))
+      (mk_configuration (length (rotate_fields counter workspace)) ?rotated
+        (?tail ++ Unary.encode prefix))
+    by (rule evaluates_rotate_fields[OF counter_workspace cap zero])
+  have clear: nth ?rotated workspace = Just Zero
+    using zero
+    by (simp only: nth_replace_other[OF counter_workspace])
+  have retained: nth ?rotated source = Just updated
+    using present
+    by (simp only: nth_replace_other[OF counter_source])
+  have update: evaluates_in (replace_field workspace source) (2 ⋅ old + 2 ⋅ updated + 3)
+      (mk_configuration Zero ?rotated (Unary.encode [old] ++ (suffix ++ Unary.encode prefix)))
+      (mk_configuration (length (replace_field workspace source))
+        (replace (replace ?rotated workspace old) source Zero)
+        ((suffix ++ Unary.encode prefix) ++ Unary.encode [updated]))
+    by (rule evaluates_replace_field[OF workspace_source clear retained])
+  have first: evaluates_in (rotate_fields counter workspace) (rotation_count prefix)
+      (mk_configuration Zero store (Unary.encode (prefix ++ [old]) ++ suffix))
+      (mk_configuration (length (rotate_fields counter workspace)) ?rotated
+        (Unary.encode [old] ++ (suffix ++ Unary.encode prefix)))
+    using rotation
+    by (simp only: Unary.encode_append append_assoc)
+  show ?thesis
+    using evaluates_in_sequence[OF first update]
+    by (simp add: replace_after.def shift.simps Unary.encode_append append_assoc)
+qed
+
+/// Rotate the first field to the back and copy its value to the target.
+/// The workspace and auxiliary register must both start at zero.
+def capture_field : ℕ → ℕ → ℕ → program where
+  capture_field workspace target auxiliary =
+    prepend (Fields.reader workspace)
+      (prepend (embed_program (Copy.copy workspace target auxiliary)) (Fields.emitter workspace))
+
+/// The field moves behind the suffix. Only the target register can change.
+theorem evaluates_capture_field:
+  assumes workspace_target: workspace ≠ target
+      and workspace_auxiliary: workspace ≠ auxiliary
+      and target_auxiliary: target ≠ auxiliary
+      and zero: nth store workspace = Just Zero
+      and target: nth store target = Just previous
+      and auxiliary: nth store auxiliary = Just Zero
+    shows evaluates_in (capture_field workspace target auxiliary) (9 ⋅ value + previous + 7)
+      (mk_configuration Zero store (Unary.encode [value] ++ suffix))
+      (mk_configuration (length (capture_field workspace target auxiliary))
+        (replace store target value) (suffix ++ Unary.encode [value]))
+proof -
+  let ?loaded = replace store workspace value
+  let ?copied = replace ?loaded target value
+  let ?copy = Copy.copy workspace target auxiliary
+  let ?embedded = embed_program ?copy
+  let ?tail = prepend ?embedded (Fields.emitter workspace)
+  have read: evaluates_in (Fields.reader workspace) (2 ⋅ value + 1)
+      (mk_configuration Zero store (Unary.encode [value] ++ suffix))
+      (mk_configuration (length (Fields.reader workspace)) ?loaded suffix)
+    using Fields.evaluates_reader[OF zero, where n = value and suffix = suffix]
+    by (simp add: Fields.reader.def Unary.encode.simps)
+  have value: nth ?loaded workspace = Just value
+    using zero
+    by (simp add: nth_replace)
+  have previous: nth ?loaded target = Just previous
+    using target
+    by (simp only: nth_replace_other[OF workspace_target])
+  have clear: nth ?loaded auxiliary = Just Zero
+    using auxiliary
+    by (simp only: nth_replace_other[OF workspace_auxiliary])
+  have copied_clear: nth ?copied auxiliary = Just Zero
+    using clear
+    by (simp only: nth_replace_other[OF target_auxiliary])
+  have copied_store: replace ?copied auxiliary Zero = ?copied
+    by (rule replace_lookup[OF copied_clear])
+  have copied_run: CounterTime.evaluates_in ?copy (5 ⋅ value + previous + 4)
+      (Zero, ?loaded) (length ?copy, ?copied)
+    using CopyTime.evaluates_copy_in[OF workspace_target workspace_auxiliary target_auxiliary
+      value previous clear]
+    by (simp only: add_right_zero copied_store)
+  have copy_run: evaluates_in ?embedded (5 ⋅ value + previous + 4)
+      (mk_configuration Zero ?loaded suffix)
+      (mk_configuration (length ?embedded) ?copied suffix)
+    using evaluates_in_embed[where source = ?copy and word = suffix and count = (5 ⋅ value + previous + 4)
+      and state = (Zero, ?loaded) and successor = (length ?copy, ?copied)] copied_run
+    by (simp add: embed_configuration.simps embed_program.def; iprover only: this)
+  have target_workspace: target ≠ workspace
+    using workspace_target
+    by auto
+  have workspace_value: nth ?copied workspace = Just value
+    using value
+    by (simp only: nth_replace_other[OF target_workspace])
+  have restored: replace ?copied workspace Zero = replace store target value
+    by (simp only: replace_commute[OF target_workspace] replace_replace replace_lookup[OF zero])
+  have write: evaluates_in (Fields.emitter workspace) (2 ⋅ value + 2)
+      (mk_configuration Zero ?copied suffix)
+      (mk_configuration (length (Fields.emitter workspace)) (replace store target value)
+        (suffix ++ Unary.encode [value]))
+    using Fields.evaluates_emitter[OF workspace_value, where word = suffix]
+    by (simp add: Fields.emitter.def restored)
+  have tail: evaluates_in ?tail ((5 ⋅ value + previous + 4) + (2 ⋅ value + 2))
+      (mk_configuration Zero ?loaded suffix)
+      (mk_configuration (length ?tail) (replace store target value) (suffix ++ Unary.encode [value]))
+    using evaluates_in_sequence[OF copy_run write]
+    by (simp add: shift.simps)
+  have count: (2 ⋅ value + 1) + ((5 ⋅ value + previous + 4) + (2 ⋅ value + 2)) =
+      9 ⋅ value + previous + 7
+    by omega
+  show ?thesis
+    using evaluates_in_sequence[OF read tail]
+    by (simp only: count shift.simps; simp add: capture_field.def)
+qed
+
+section Indexed arrays
+
+/// Capture a field selected by a runtime prefix count, without changing
+/// any field value. The consumed prefix is rotated behind the remaining FIFO.
+def capture_after : ℕ → ℕ → ℕ → ℕ → program where
+  capture_after counter workspace target auxiliary =
+    prepend (rotate_fields counter workspace) (capture_field workspace target auxiliary)
+
+/// Move the prefix and selected field behind the suffix, clear the prefix
+/// counter and copy the selected value into the target.
+theorem evaluates_capture_after:
+  assumes counter_workspace: counter ≠ workspace
+      and counter_target: counter ≠ target
+      and counter_auxiliary: counter ≠ auxiliary
+      and workspace_target: workspace ≠ target
+      and workspace_auxiliary: workspace ≠ auxiliary
+      and target_auxiliary: target ≠ auxiliary
+      and cap: nth store counter = Just (length prefix)
+      and zero: nth store workspace = Just Zero
+      and target: nth store target = Just previous
+      and auxiliary: nth store auxiliary = Just Zero
+    shows evaluates_in (capture_after counter workspace target auxiliary)
+      (rotation_count prefix + (9 ⋅ value + previous + 7))
+      (mk_configuration Zero store (Unary.encode (prefix ++ [value]) ++ suffix))
+      (mk_configuration (length (capture_after counter workspace target auxiliary))
+        (replace (replace store counter Zero) target value)
+        (suffix ++ Unary.encode (prefix ++ [value])))
+proof -
+  let ?rotated = replace store counter Zero
+  let ?tail = Unary.encode [value] ++ suffix
+  have rotation: evaluates_in (rotate_fields counter workspace) (rotation_count prefix)
+      (mk_configuration Zero store (Unary.encode prefix ++ ?tail))
+      (mk_configuration (length (rotate_fields counter workspace)) ?rotated
+        (?tail ++ Unary.encode prefix))
+    by (rule evaluates_rotate_fields[OF counter_workspace cap zero])
+  have clear: nth ?rotated workspace = Just Zero
+    using zero by (simp only: nth_replace_other[OF counter_workspace])
+  have retained: nth ?rotated target = Just previous
+    using target by (simp only: nth_replace_other[OF counter_target])
+  have available: nth ?rotated auxiliary = Just Zero
+    using auxiliary by (simp only: nth_replace_other[OF counter_auxiliary])
+  have capture: evaluates_in (capture_field workspace target auxiliary) (9 ⋅ value + previous + 7)
+      (mk_configuration Zero ?rotated (Unary.encode [value] ++ (suffix ++ Unary.encode prefix)))
+      (mk_configuration (length (capture_field workspace target auxiliary))
+        (replace ?rotated target value)
+        ((suffix ++ Unary.encode prefix) ++ Unary.encode [value]))
+    by (rule evaluates_capture_field[OF workspace_target workspace_auxiliary target_auxiliary clear retained available])
+  have first: evaluates_in (rotate_fields counter workspace) (rotation_count prefix)
+      (mk_configuration Zero store (Unary.encode (prefix ++ [value]) ++ suffix))
+      (mk_configuration (length (rotate_fields counter workspace)) ?rotated
+        (Unary.encode [value] ++ (suffix ++ Unary.encode prefix)))
+    using rotation by (simp only: Unary.encode_append append_assoc)
+  show ?thesis
+    using evaluates_in_sequence[OF first capture]
+    by (simp add: capture_after.def shift.simps Unary.encode_append append_assoc)
+qed
+
+/// For a valid index, subtract the index from the length and decrement
+/// once more before entering the body with the number of following fields.
+def at_field : ℕ → ℕ → ℕ → ℕ → program → program where
+  at_field index count auxiliary workspace body =
+    prepend (embed_program (Subtract.subtract_preserving count index auxiliary workspace))
+      (Branch.branch count body [])
+
+/// A valid index enters the body with the exact suffix count. The original
+/// index and both workspaces are retained until the supplied body uses them.
+lemma evaluates_at_field:
+    fixes index count auxiliary workspace position remaining cost : ℕ
+      and store result : list ℕ
+      and input output : list bool
+      and body : program
+  assumes separate: distinct [count; index; auxiliary; workspace]
+      and index: nth store index = Just position
+      and count: nth store count = Just (position + Suc remaining)
+      and auxiliary: nth store auxiliary = Just Zero
+      and workspace: nth store workspace = Just Zero
+      and body: evaluates_in body cost
+        (mk_configuration Zero (replace store count remaining) input)
+        (mk_configuration (length body) result output)
+    shows evaluates_in (at_field index count auxiliary workspace body)
+      (9 ⋅ position + cost + 9)
+      (mk_configuration Zero store input)
+      (mk_configuration (length (at_field index count auxiliary workspace body)) result output)
+proof -
+  let ?prepared = replace store count (Suc remaining)
+  let ?subtract = Subtract.subtract_preserving count index auxiliary workspace
+  let ?guard = Branch.branch count body []
+  have subtraction: CounterTime.evaluates_in ?subtract (9 ⋅ position + 7)
+      (Zero, store) (length ?subtract, ?prepared)
+    by (rule Subtract.evaluates_subtract_preserving[OF separate count index auxiliary workspace])
+  have first: evaluates_in (embed_program ?subtract) (9 ⋅ position + 7)
+      (mk_configuration Zero store input)
+      (mk_configuration (length (embed_program ?subtract)) ?prepared input)
+    using evaluates_in_embed[where source = ?subtract and word = input
+      and count = (9 ⋅ position + 7) and state = (Zero, store)
+      and successor = (length ?subtract, ?prepared)] subtraction
+    by (simp add: embed_configuration.simps embed_program.def; iprover only: this)
+  have positive: nth ?prepared count = Just (Suc remaining)
+    using nth_member_bound[OF count] by simp
+  have guard: evaluates_in ?guard (Suc (Suc cost))
+      (mk_configuration Zero ?prepared input)
+      (mk_configuration (length ?guard) result output)
+    using Branch.evaluates_branch_positive[OF positive, where positive = body and zero = ([] : program)] body
+    by (simp only: replace_replace; iprover)
+  have total: (9 ⋅ position + 7) + Suc (Suc cost) = 9 ⋅ position + cost + 9
+    by omega
+  show ?thesis
+    using evaluates_in_sequence_exit[OF first guard]
+    by (simp only: at_field.def total)
+qed
+
+/// For a valid index, compute the number of following fields, capture the
+/// selected value and rotate the remaining fields to restore the array order.
+def lookup_fields : ℕ → ℕ → ℕ → ℕ → ℕ → program where
+  lookup_fields index count workspace target auxiliary =
+    at_field index count auxiliary workspace
+      (prepend (capture_after index workspace target auxiliary)
+        (rotate_fields count workspace))
+
+/// Lookup places the selected value in the target and clears the index and
+/// length registers. The unchanged array moves behind the suffix.
+theorem evaluates_lookup_fields:
+    fixes index count workspace target auxiliary value previous : ℕ
+      and store prefix remaining : list ℕ
+      and suffix : list bool
+  assumes separate: distinct [index; count; workspace; target; auxiliary]
+      and index: nth store index = Just (length prefix)
+      and count: nth store count = Just (length (prefix ++ value # remaining))
+      and zero: nth store workspace = Just Zero
+      and target: nth store target = Just previous
+      and auxiliary: nth store auxiliary = Just Zero
+    shows evaluates_in (lookup_fields index count workspace target auxiliary)
+      (9 ⋅ length prefix + rotation_count prefix + rotation_count remaining +
+        9 ⋅ value + previous + 16)
+      (mk_configuration Zero store (Unary.encode (prefix ++ value # remaining) ++ suffix))
+      (mk_configuration (length (lookup_fields index count workspace target auxiliary))
+        (replace (replace (replace store index Zero) count Zero) target value)
+        (suffix ++ Unary.encode (prefix ++ value # remaining)))
+proof -
+  have index_count: index ≠ count
+      and index_workspace: index ≠ workspace
+      and index_target: index ≠ target
+      and index_auxiliary: index ≠ auxiliary
+      and count_workspace: count ≠ workspace
+      and count_target: count ≠ target
+      and count_auxiliary: count ≠ auxiliary
+      and workspace_target: workspace ≠ target
+      and workspace_auxiliary: workspace ≠ auxiliary
+      and target_auxiliary: target ≠ auxiliary
+    using separate by (simp; iprover)
+  have target_count: target ≠ count
+      and count_index: count ≠ index
+      and target_workspace: target ≠ workspace
+    using count_target index_count workspace_target by auto
+  have subtraction_separate: distinct [count; index; auxiliary; workspace]
+    using separate by (simp; iprover)
+  let ?input = Unary.encode (prefix ++ value # remaining) ++ suffix
+  let ?entered = replace store count (length remaining)
+  let ?captured = replace (replace ?entered index Zero) target value
+  let ?final = replace (replace (replace store index Zero) count Zero) target value
+  let ?capture = capture_after index workspace target auxiliary
+  let ?rotation = rotate_fields count workspace
+  let ?body = prepend ?capture ?rotation
+  have cap: nth store count = Just (length prefix + Suc (length remaining))
+    using count by simp
+  have entered_index: nth ?entered index = Just (length prefix)
+    using index by (simp only: nth_replace_other[OF count_index])
+  have entered_workspace: nth ?entered workspace = Just Zero
+    using zero by (simp only: nth_replace_other[OF count_workspace])
+  have entered_target: nth ?entered target = Just previous
+    using target by (simp only: nth_replace_other[OF count_target])
+  have entered_auxiliary: nth ?entered auxiliary = Just Zero
+    using auxiliary by (simp only: nth_replace_other[OF count_auxiliary])
+  have capture: evaluates_in ?capture
+      (rotation_count prefix + (9 ⋅ value + previous + 7))
+      (mk_configuration Zero ?entered
+        (Unary.encode (prefix ++ [value]) ++ (Unary.encode remaining ++ suffix)))
+      (mk_configuration (length ?capture) ?captured
+        ((Unary.encode remaining ++ suffix) ++ Unary.encode (prefix ++ [value])))
+    by (rule evaluates_capture_after[OF index_workspace index_target index_auxiliary workspace_target
+      workspace_auxiliary target_auxiliary entered_index entered_workspace entered_target entered_auxiliary])
+  have remaining_count: nth ?captured count = Just (length remaining)
+    using nth_member_bound[OF count]
+    by (simp add: nth_replace_other[OF target_count] nth_replace_other[OF index_count])
+  have remaining_workspace: nth ?captured workspace = Just Zero
+    using entered_workspace
+    by (simp only: nth_replace_other[OF target_workspace] nth_replace_other[OF index_workspace])
+  have rotation: evaluates_in ?rotation (rotation_count remaining)
+      (mk_configuration Zero ?captured
+        ((Unary.encode remaining ++ suffix) ++ Unary.encode (prefix ++ [value])))
+      (mk_configuration (length ?rotation) (replace ?captured count Zero)
+        ((suffix ++ Unary.encode (prefix ++ [value])) ++ Unary.encode remaining))
+    using evaluates_rotate_fields[OF count_workspace remaining_count remaining_workspace,
+      where suffix = (suffix ++ Unary.encode (prefix ++ [value]))]
+    by (simp only: append_assoc)
+  have restored: replace ?captured count Zero = ?final
+    by (simp only: replace_commute[OF target_count] replace_commute[OF index_count] replace_replace)
+  have body: evaluates_in ?body
+      ((rotation_count prefix + (9 ⋅ value + previous + 7)) + rotation_count remaining)
+      (mk_configuration Zero ?entered ?input)
+      (mk_configuration (length ?body) ?final (suffix ++ Unary.encode (prefix ++ value # remaining)))
+    using evaluates_in_sequence_exit[OF capture rotation]
+    by (simp add: restored Unary.encode_append Unary.encode.simps append_assoc)
+  have cost: 9 ⋅ length prefix +
+      ((rotation_count prefix + (9 ⋅ value + previous + 7)) +
+        rotation_count remaining) + 9 =
+      9 ⋅ length prefix + rotation_count prefix + rotation_count remaining +
+        9 ⋅ value + previous + 16
+    by omega
+  show ?thesis
+    using evaluates_at_field[OF subtraction_separate index cap auxiliary zero body]
+    by (simp only: lookup_fields.def cost)
+qed
+
+/// For an encoded array of length $L$ and initial target value $v$, the
+/// lookup takes at most $14L+v+4$ instructions.
+lemma lookup_fields_count_bound:
+  fixes prefix remaining : list ℕ
+    and value previous : ℕ
+  shows 9 ⋅ length prefix + rotation_count prefix + rotation_count remaining +
+      9 ⋅ value + previous + 16 ≤
+    14 ⋅ length (Unary.encode (prefix ++ value # remaining)) + previous + 4
+proof -
+  have prefix: length prefix ≤ length (Unary.encode prefix)
+    by (rule Unary.length_encode_lower_bound)
+  have remaining: length remaining ≤ length (Unary.encode remaining)
+    by (rule Unary.length_encode_lower_bound)
+  show ?thesis
+    using prefix remaining
+    by (simp only: rotation_count_size Unary.encode_append length_append
+      Unary.encode.simps Unary.length_ones length.simps; omega)
+qed
+
+/// Replace the entry at a runtime index, deriving the remaining array length
+/// internally. The replacement register is consumed and the old-value scratch
+/// is cleared before the unchanged suffix fields are restored.
+def update_fields : ℕ → ℕ → ℕ → ℕ → ℕ → program where
+  update_fields index count workspace source auxiliary =
+    at_field index count auxiliary workspace
+      (prepend (replace_after index workspace source)
+        (prepend (embed_program (Clear.clear workspace))
+          (rotate_fields count workspace)))
+
+/// The updated array moves behind the suffix. The index, length and source
+/// registers end at zero. The workspace and auxiliary register return to zero.
+theorem evaluates_update_fields:
+    fixes index count workspace source auxiliary old updated : ℕ
+      and store prefix remaining : list ℕ
+      and suffix : list bool
+  assumes separate: distinct [index; count; workspace; source; auxiliary]
+      and index: nth store index = Just (length prefix)
+      and count: nth store count = Just (length (prefix ++ old # remaining))
+      and zero: nth store workspace = Just Zero
+      and source: nth store source = Just updated
+      and auxiliary: nth store auxiliary = Just Zero
+    shows evaluates_in (update_fields index count workspace source auxiliary)
+      (9 ⋅ length prefix + rotation_count prefix + rotation_count remaining +
+        3 ⋅ old + 2 ⋅ updated + 13)
+      (mk_configuration Zero store (Unary.encode (prefix ++ old # remaining) ++ suffix))
+      (mk_configuration (length (update_fields index count workspace source auxiliary))
+        (replace (replace (replace store index Zero) count Zero) source Zero)
+        (suffix ++ Unary.encode (prefix ++ updated # remaining)))
+proof -
+  have index_count: index ≠ count
+      and index_workspace: index ≠ workspace
+      and index_source: index ≠ source
+      and count_workspace: count ≠ workspace
+      and count_source: count ≠ source
+      and workspace_source: workspace ≠ source
+      and source_workspace: source ≠ workspace
+      and count_index: count ≠ index
+      and source_count: source ≠ count
+    using separate by (simp; iprover)
+  have metadata: distinct [count; index; auxiliary; workspace]
+    using separate by (simp; iprover)
+  let ?entered = replace store count (length remaining)
+  let ?replaced = replace (replace (replace ?entered index Zero) workspace old) source Zero
+  let ?cleared = replace (replace ?entered index Zero) source Zero
+  let ?final = replace (replace (replace store index Zero) count Zero) source Zero
+  let ?replace = replace_after index workspace source
+  let ?clear = embed_program (Clear.clear workspace)
+  let ?rotation = rotate_fields count workspace
+  let ?tail = prepend ?clear ?rotation
+  let ?body = prepend ?replace ?tail
+  let ?input = Unary.encode (prefix ++ old # remaining) ++ suffix
+  let ?middle = (Unary.encode remaining ++ suffix) ++ Unary.encode (prefix ++ [updated])
+  have cap: nth store count = Just (length prefix + Suc (length remaining))
+    using count by simp
+  have entered_index: nth ?entered index = Just (length prefix)
+    using index by (simp only: nth_replace_other[OF count_index])
+  have entered_workspace: nth ?entered workspace = Just Zero
+    using zero by (simp only: nth_replace_other[OF count_workspace])
+  have entered_source: nth ?entered source = Just updated
+    using source by (simp only: nth_replace_other[OF count_source])
+  have replacement: evaluates_in ?replace
+      (rotation_count prefix + (2 ⋅ old + 2 ⋅ updated + 3))
+      (mk_configuration Zero ?entered
+        (Unary.encode (prefix ++ [old]) ++ (Unary.encode remaining ++ suffix)))
+      (mk_configuration (length ?replace) ?replaced ?middle)
+    by (rule evaluates_replace_after[OF index_workspace index_source workspace_source
+      entered_index entered_workspace entered_source])
+  have scratch: nth ?replaced workspace = Just old
+    using nth_member_bound[OF zero]
+    by (simp add: nth_replace_other[OF source_workspace])
+  have cleared_workspace: nth ?cleared workspace = Just Zero
+    using entered_workspace
+    by (simp only: nth_replace_other[OF source_workspace] nth_replace_other[OF index_workspace])
+  have base_workspace: nth (replace ?entered index Zero) workspace = Just Zero
+    using entered_workspace by (simp only: nth_replace_other[OF index_workspace])
+  have restored: replace ?replaced workspace Zero = ?cleared
+    by (simp only: replace_commute[OF source_workspace] replace_replace replace_lookup[OF base_workspace])
+  have clear_source: CounterTime.evaluates_in (Clear.clear workspace) (Suc old) (Zero, ?replaced)
+      (length (Clear.clear workspace), ?cleared)
+    using ClearTime.evaluates_clear_in[OF scratch]
+    by (simp only: ClearTime.length_clear restored)
+  have clearing: evaluates_in ?clear (Suc old)
+      (mk_configuration Zero ?replaced ?middle)
+      (mk_configuration (length ?clear) ?cleared ?middle)
+    using evaluates_in_embed[where source = (Clear.clear workspace) and word = ?middle
+      and count = Suc old and state = (Zero, ?replaced)
+      and successor = (length (Clear.clear workspace), ?cleared)] clear_source
+    by (simp add: embed_configuration.simps embed_program.def; iprover only: this)
+  have remaining_count: nth ?cleared count = Just (length remaining)
+    using nth_member_bound[OF count]
+    by (simp add: nth_replace_other[OF source_count] nth_replace_other[OF index_count])
+  have rotation: evaluates_in ?rotation (rotation_count remaining)
+      (mk_configuration Zero ?cleared ?middle)
+      (mk_configuration (length ?rotation) (replace ?cleared count Zero)
+        ((suffix ++ Unary.encode (prefix ++ [updated])) ++ Unary.encode remaining))
+    using evaluates_rotate_fields[OF count_workspace remaining_count cleared_workspace,
+      where suffix = (suffix ++ Unary.encode (prefix ++ [updated]))]
+    by (simp only: append_assoc)
+  have final: replace ?cleared count Zero = ?final
+    by (simp only: replace_commute[OF source_count] replace_commute[OF index_count] replace_replace)
+  have tail: evaluates_in ?tail (Suc old + rotation_count remaining)
+      (mk_configuration Zero ?replaced ?middle)
+      (mk_configuration (length ?tail) ?final
+        (suffix ++ Unary.encode (prefix ++ updated # remaining)))
+    using evaluates_in_sequence_exit[OF clearing rotation]
+    by (simp add: final Unary.encode_append Unary.encode.simps append_assoc)
+  have body: evaluates_in ?body
+      ((rotation_count prefix + (2 ⋅ old + 2 ⋅ updated + 3)) +
+        (Suc old + rotation_count remaining))
+      (mk_configuration Zero ?entered ?input)
+      (mk_configuration (length ?body) ?final
+        (suffix ++ Unary.encode (prefix ++ updated # remaining)))
+    using evaluates_in_sequence_exit[OF replacement tail]
+    by (simp add: Unary.encode_append Unary.encode.simps append_assoc)
+  have cost: 9 ⋅ length prefix +
+      ((rotation_count prefix + (2 ⋅ old + 2 ⋅ updated + 3)) +
+        (Suc old + rotation_count remaining)) + 9 =
+      9 ⋅ length prefix + rotation_count prefix + rotation_count remaining +
+        3 ⋅ old + 2 ⋅ updated + 13
+    by omega
+  show ?thesis
+    using evaluates_at_field[OF metadata index cap auxiliary zero body]
+    by (simp only: update_fields.def cost)
+qed
+
+/// Indexed replacement has a linear allowance in the old unary array size
+/// plus twice the supplied new field value.
+lemma update_fields_count_bound:
+  fixes prefix remaining : list ℕ
+    and old updated : ℕ
+  shows 9 ⋅ length prefix + rotation_count prefix + rotation_count remaining +
+      3 ⋅ old + 2 ⋅ updated + 13 ≤
+    14 ⋅ length (Unary.encode (prefix ++ old # remaining)) + 2 ⋅ updated + 1
+proof -
+  have prefix: length prefix ≤ length (Unary.encode prefix)
+    by (rule Unary.length_encode_lower_bound)
+  have remaining: length remaining ≤ length (Unary.encode remaining)
+    by (rule Unary.length_encode_lower_bound)
+  show ?thesis
+    using prefix remaining
+    by (simp only: rotation_count_size Unary.encode_append length_append
+      Unary.encode.simps Unary.length_ones length.simps; omega)
+qed

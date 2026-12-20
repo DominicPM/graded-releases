@@ -1,0 +1,640 @@
+/// Certified satisfiability modulo a theory.
+///
+/// A refutation includes each theory lemma and its certificate as a
+/// step of the LRAT proof (`Logic.Propositional.CNF.Proof.LRAT`). If the
+/// [validator is sound][`sound_validator`], no model of the theory can
+/// satisfy all the input clauses ([`refutes_modulo_theory_sound`]).
+/// It suffices to prove the validity of the individual theory lemmas
+/// in the refutation ([`refutes_modulo_lemmas_sound`]).
+///
+/// Truth in the theory need not be decidable. The proof uses double
+/// negation to obtain a Boolean valuation agreeing with the model on
+/// the finitely many atoms of the input and the lemmas
+/// ([`agreeing_valuation`]). This valuation would satisfy the input
+/// and every accepted lemma ([`satisfies_theory_lemma`]), contrary to
+/// the propositional refutation.
+///
+/// [`solve_modulo`] asks CDCL for a Boolean model and the theory solver
+/// for a model of its literals. A conflict adds a theory lemma to the next
+/// Boolean search ([`Logic.SMT.Search.search_modulo`]). The solver keeps a
+/// refutation only if the LRAT checker accepts it, and a model only if it
+/// passes admission and the literal tests for every clause ([`certify_modulo`]).
+///
+/// Sound validators and model tests justify the returned answers
+/// ([`solve_modulo_unsat`], [`solve_modulo_sat`]). These results require
+/// no assumption about termination. If the theory solver answers every
+/// complete assignment with a checked conflict or a model that passes
+/// the tests, [`solve_modulo_complete`] guarantees an answer on every
+/// well-formed input with sufficient fuel.
+theory Logic.SMT.Combination where
+
+import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Semantics
+open import Logic.Propositional.CNF.Verdict
+open import Logic.Propositional.SAT.Certify as Certify
+open import Logic.Propositional.SAT.Problem
+open import Logic.SMT.Search
+open import Logic.SMT.Theory as Theory
+
+section Satisfaction of clauses in a model
+
+/// A model of a theory satisfies a normal form over its atoms when each
+/// clause has a literal true in the model. No model satisfies the empty
+/// clause.
+def satisfies_clauses : semantics μ α → μ → cnf α → prop where
+  satisfies_clauses theory_semantics M clauses =
+    ∀c ← clauses. ∃l ← c. literal_holds (holds theory_semantics M) l
+
+/// Satisfaction of clauses in a model of the theory `T` is written
+/// $M \models_T F$.
+notation theory_satisfaction : M:7 "⊨" "[" theory_semantics:0 "]" clauses:7 at 6 = satisfies_clauses theory_semantics M clauses
+
+section Soundness modulo a theory
+
+/// A valuation agreeing with the truth of a literal's atom evaluates the
+/// literal to its truth.
+lemma evaluate_literal_agrees:
+  assumes v (literal_index l) = True ⇔ truth (literal_index l)
+    shows lift (evaluate_literal v l) ⇔ literal_holds truth l
+using assms
+by (cases l) (auto simp: true_iff)
+
+/// A valuation agreeing with a model of a theory on the atoms of a theory
+/// lemma satisfies the lemma.
+lemma satisfies_theory_lemma:
+    fixes v : α → bool
+  assumes valid: theory_lemma theory_semantics c
+      and model: models theory_semantics M
+      and agrees: ∀l ← c. v (literal_index l) = True ⇔ holds theory_semantics M (literal_index l)
+    shows v ⊨ c
+proof (cases (evaluate_clause v c))
+  case True
+  then show ?thesis
+    by (simp add: satisfies_clause.def)
+next
+  case False
+  have literal_holds (holds theory_semantics M) (negate_literal l) if member: l ∈ c for l
+  proof -
+    have ¬lift (evaluate_clause v c)
+      using False
+      by simp
+    then have ¬lift (evaluate_literal v l)
+      using member
+      by (auto simp: lift_evaluate_clause any_member)
+    then have negated: lift (evaluate_literal v (negate_literal l))
+      by (cases (evaluate_literal v l)) auto
+    have v (literal_index (negate_literal l)) = True ⇔ holds theory_semantics M (literal_index (negate_literal l))
+      using agrees member
+      by (simp add: list.every_member)
+    then have lift (evaluate_literal v (negate_literal l)) ⇔ literal_holds (holds theory_semantics M) (negate_literal l)
+      by (rule evaluate_literal_agrees)
+    then show ?thesis
+      using negated
+      by blast
+  qed
+  then show ?thesis
+    using valid model
+    by (auto simp: theory_lemma.def consistent.def conjunction_holds_iff list.member_map)
+qed
+
+/// LRAT checking modulo a theory is sound when the lemmas that the validator
+/// accepts in the refutation's own lemma steps are theory lemmas: no model
+/// of the theory then satisfies the input clauses. A validator may thus
+/// accept clauses that are lemmas only of a narrower semantics, such as
+/// clauses over witnesses in one chosen model.
+theorem refutes_modulo_lemmas_sound:
+  assumes valid: ∀i c certificate. Lemma i c certificate ∈ steps ⇒
+          validate c certificate = True ⇒ theory_lemma theory_semantics c
+      and accepted: refutes_modulo validate count clauses steps = True
+    shows ¬∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clauses
+proof
+  assume ∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clauses
+  then obtain M where model: models theory_semantics M
+                  and satisfied: ∀c ← clauses. ∃l ← c. literal_holds (holds theory_semantics M) l
+    by (auto simp: satisfies_clauses.def)
+  have ¬(∃v. ∀l ← concat (clauses ++ lemma_clauses steps).
+      v (literal_index l) = True ⇔ holds theory_semantics M (literal_index l))
+  proof
+    assume ∃v. ∀l ← concat (clauses ++ lemma_clauses steps).
+      v (literal_index l) = True ⇔ holds theory_semantics M (literal_index l)
+    then obtain v where agrees: ∀l ← concat (clauses ++ lemma_clauses steps).
+                            v (literal_index l) = True ⇔ holds theory_semantics M (literal_index l)
+      by blast
+    have agrees_on: ∀l ← c. v (literal_index l) = True ⇔ holds theory_semantics M (literal_index l)
+      if c ∈ clauses ++ lemma_clauses steps for c
+      using agrees that
+      by (auto simp: list.every_member member_concat)
+    have v ⊨ c if input: c ∈ clauses for c
+    proof -
+      obtain l where member: l ∈ c
+                 and true_literal: literal_holds (holds theory_semantics M) l
+        using satisfied input
+        by (auto simp: list.every_member any_member)
+      have v (literal_index l) = True ⇔ holds theory_semantics M (literal_index l)
+        using agrees_on[of c] input member
+        by (auto simp: list.every_member)
+      then have lift (evaluate_literal v l) ⇔ literal_holds (holds theory_semantics M) l
+        by (rule evaluate_literal_agrees)
+      then have lift (evaluate_literal v l)
+        using true_literal
+        by blast
+      then show ?thesis
+        using member
+        by (auto simp: satisfies_clause_iff any_member)
+    qed
+    then have input_model: v ⊨ clauses
+      by (simp add: satisfies_iff list.every_member)
+    have v ⊨ c
+      if step: Lemma i c certificate ∈ steps
+      and validated: validate c certificate = True
+      for i c certificate
+    proof -
+      have theory_lemma theory_semantics c
+        using valid step validated
+        by blast
+      moreover have c ∈ clauses ++ lemma_clauses steps
+        using step
+        by (auto intro: member_lemma_clauses)
+      ultimately show ?thesis
+        using model agrees_on
+        by (auto intro: satisfies_theory_lemma)
+    qed
+    then show ⊥
+      using accepted input_model
+      by (auto intro: refutes_modulo_sound)
+  qed
+  then show ⊥
+    using agreeing_valuation
+    by blast
+qed
+
+/// LRAT checking modulo a theory is sound: when a validator sound for the
+/// theory accepts the lemmas of a refutation, no model of the theory
+/// satisfies the input clauses.
+corollary refutes_modulo_theory_sound:
+  assumes sound: sound_validator theory_semantics validate
+      and accepted: refutes_modulo validate count clauses steps = True
+    shows ¬∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clauses
+proof -
+  have ∀i c certificate. Lemma i c certificate ∈ steps ⇒ validate c certificate = True ⇒
+      theory_lemma theory_semantics c
+    using sound
+    by (auto simp: sound_validator.def)
+  then show ?thesis
+    using accepted
+    by (rule refutes_modulo_lemmas_sound)
+qed
+
+section Certified solving modulo a theory
+
+/// Keep an answer only when it checks modulo a theory: a refutation when
+/// the LRAT checker accepts it with the validator `validate`, a model when
+/// `admit` accepts it and `test` accepts some literal of every clause.
+fun certify_modulo : (clause ℕ → γ → bool) → (ν → bool) → (ν → literal ℕ → bool) → problem → answer ν γ → answer ν γ where
+  certify_modulo validate admit test p (Sat m) =
+    if admit m && allb (anyb (test m)) (clause_list p) then Sat m else Certify.Unknown |
+  certify_modulo validate admit test p (Unsat steps) =
+    if refutes_modulo validate (variable_count p) (clause_list p) steps then Unsat steps else Certify.Unknown |
+  certify_modulo validate admit test p Certify.Unknown = Certify.Unknown
+
+/// Search with the given fuel, consulting the theory solver `decide`, and
+/// certify the answer with the theory's validator and model tests.
+def solve_modulo : (list (literal ℕ) → verdict ν ℕ γ) → (clause ℕ → γ → bool) → (ν → bool) → (ν → literal ℕ → bool) → ℕ → problem → answer ν γ where
+  solve_modulo decide validate admit test fuel p =
+    certify_modulo validate admit test p (search_modulo decide fuel p)
+
+/// Increasing the fuel preserves the exact model or refutation returned.
+theorem solve_modulo_add_fuel:
+    fixes decide : list (literal ℕ) → verdict ν ℕ γ
+      and validate : clause ℕ → γ → bool
+      and admit : ν → bool
+      and test : ν → literal ℕ → bool
+      and fuel extra : ℕ
+      and p : problem
+      and answer : answer ν γ
+  assumes returned: solve_modulo decide validate admit test fuel p = answer
+      and decisive: answer ≠ Certify.Unknown
+    shows solve_modulo decide validate admit test (fuel + extra) p = answer
+proof -
+  have raw_decisive: search_modulo decide fuel p ≠ Certify.Unknown
+    using returned decisive
+    by (auto simp: solve_modulo.def)
+  have preserved: search_modulo decide (fuel + extra) p =
+      search_modulo decide fuel p
+    by (rule search_modulo_add_fuel[OF raw_decisive])
+  show ?thesis
+    using returned preserved
+    by (simp only: solve_modulo.def)
+qed
+
+/// The certifier accepts every refutation when each theory conflict has
+/// a valid certificate and contradicts the supplied assignment.
+theorem solve_modulo_raw_unsat:
+    fixes decide : list (literal ℕ) → verdict ν ℕ γ
+      and validate : clause ℕ → γ → bool
+      and admit : ν → bool
+      and test : ν → literal ℕ → bool
+      and p : problem
+      and fuel : ℕ
+      and steps : list (step γ)
+  assumes checked: checked_conflicts (variable_count p) validate decide
+      and returned: search_modulo decide fuel p = Unsat steps
+    shows solve_modulo decide validate admit test fuel p = Unsat steps
+proof -
+  have accepted: refutes_modulo validate (variable_count p) (clause_list p) steps = True
+    by (rule search_modulo_unsat_checked[OF checked returned])
+  show ?thesis
+    using returned accepted
+    by (simp add: solve_modulo.def)
+qed
+
+/// If the validator is sound, a refutation rules out every theory model
+/// even before the final certification step.
+theorem search_modulo_unsat_sound:
+    fixes decide : list (literal ℕ) → verdict ν ℕ γ
+      and validate : clause ℕ → γ → bool
+      and theory_semantics : semantics μ ℕ
+      and p : problem
+      and fuel : ℕ
+      and steps : list (step γ)
+  assumes checked: checked_conflicts (variable_count p) validate decide
+      and sound: sound_validator theory_semantics validate
+      and returned: search_modulo decide fuel p = Unsat steps
+    shows ¬∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clause_list p
+proof -
+  have accepted: refutes_modulo validate (variable_count p) (clause_list p) steps = True
+    by (rule search_modulo_unsat_checked[OF checked returned])
+  show ?thesis
+    by (rule refutes_modulo_theory_sound[OF sound accepted])
+qed
+
+/// A certified refutation modulo a theory excludes every model of the
+/// theory satisfying the clauses.
+theorem certify_modulo_unsat:
+    fixes result : answer ν γ
+  assumes sound: sound_validator theory_semantics validate
+      and certified: certify_modulo validate admit test p result = Unsat steps
+    shows ¬∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clause_list p
+proof -
+  have refutes_modulo validate (variable_count p) (clause_list p) steps = True
+  proof (cases result)
+    case (Sat m)
+    then show ?thesis
+      using certified
+      by (cases (admit m && allb (anyb (test m)) (clause_list p))) auto
+  next
+    case (Unsat candidate)
+    then show ?thesis
+      using certified
+      by (cases (refutes_modulo validate (variable_count p) (clause_list p) candidate)) auto
+  next
+    case Unknown
+    then show ?thesis
+      using certified
+      by simp
+  qed
+  then show ?thesis
+    using sound
+    by (auto dest: refutes_modulo_theory_sound)
+qed
+
+/// A certified model modulo sound tests embeds as a model of the theory
+/// satisfying the clauses.
+theorem certify_modulo_sat:
+    fixes result : answer ν γ
+  assumes sound: sound_model_test theory_semantics embed admit test
+      and certified: certify_modulo validate admit test p result = Sat m
+    shows models theory_semantics (embed m) ∧ embed m ⊨[theory_semantics] clause_list p
+proof -
+  have checked: (admit m && allb (anyb (test m)) (clause_list p)) = True
+  proof (cases result)
+    case (Sat candidate)
+    then show ?thesis
+      using certified
+      by (cases (admit candidate && allb (anyb (test candidate)) (clause_list p))) auto
+  next
+    case (Unsat steps)
+    then show ?thesis
+      using certified
+      by (cases (refutes_modulo validate (variable_count p) (clause_list p) steps)) auto
+  next
+    case Unknown
+    then show ?thesis
+      using certified
+      by simp
+  qed
+  then show ?thesis
+    using sound
+    by (auto simp: sound_model_test.def satisfies_clauses.def list.every_member any_member true_iff)
+qed
+
+/// When the solver returns a refutation, no model of the theory
+/// satisfies the clauses.
+corollary solve_modulo_unsat:
+  assumes sound: sound_validator theory_semantics validate
+      and solved: solve_modulo decide validate admit test fuel p = Unsat steps
+    shows ¬∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clause_list p
+proof -
+  have certify_modulo validate admit test p (search_modulo decide fuel p) = Unsat steps
+    using solved
+    by (simp add: solve_modulo.def)
+  then show ?thesis
+    by (rule certify_modulo_unsat[OF sound])
+qed
+
+/// Under sound tests, a returned model embeds as a model
+/// of the theory satisfying the clauses.
+corollary solve_modulo_sat:
+  assumes sound: sound_model_test theory_semantics embed admit test
+      and solved: solve_modulo decide validate admit test fuel p = Sat m
+    shows models theory_semantics (embed m) ∧ embed m ⊨[theory_semantics] clause_list p
+proof -
+  have certify_modulo validate admit test p (search_modulo decide fuel p) = Sat m
+    using solved
+    by (simp add: solve_modulo.def)
+  then show ?thesis
+    by (rule certify_modulo_sat[OF sound])
+qed
+
+section Certified answer retention and completeness
+
+/// With checked conflicts and models, certification preserves the answer.
+theorem search_modulo_certify:
+    fixes check : list (literal ℕ) → response ν γ
+      and validate : clause ℕ → γ → bool
+      and admit : ν → bool
+      and test : ν → literal ℕ → bool
+      and p : problem
+      and fuel : ℕ
+  assumes conflicts: checked_conflicts (variable_count p) validate check
+      and responses: checked_models (variable_count p) admit test check
+    shows certify_modulo validate admit test p (search_modulo check fuel p) = search_modulo check fuel p
+proof (cases (search_modulo check fuel p))
+  case (Sat model)
+  have accepted: admit model = True ∧ allb (anyb (test model)) (clause_list p) = True
+    by (rule search_modulo_sat_checked[OF responses Sat])
+  show ?thesis
+    using Sat accepted
+    by simp
+next
+  case (Unsat steps)
+  have accepted: refutes_modulo validate (variable_count p) (clause_list p) steps = True
+    by (rule search_modulo_unsat_checked[OF conflicts Unsat])
+  show ?thesis
+    using Unsat accepted
+    by simp
+next
+  case Unknown
+  then show ?thesis
+    by simp
+qed
+
+/// The certified solver agrees with the search when the theory solver
+/// meets its contracts, including when the search runs out of fuel.
+lemma solve_modulo_search:
+    fixes decide : list (literal ℕ) → verdict ν ℕ γ
+      and validate : clause ℕ → γ → bool
+      and admit : ν → bool
+      and test : ν → literal ℕ → bool
+      and p : problem
+      and fuel : ℕ
+  assumes conflicts: checked_conflicts (variable_count p) validate decide
+      and responses: checked_models (variable_count p) admit test decide
+    shows solve_modulo decide validate admit test fuel p = search_modulo decide fuel p
+using search_modulo_certify[OF conflicts responses, of fuel]
+by (simp only: solve_modulo.def)
+
+/// The certifier retains every model returned by the search.
+lemma solve_modulo_raw_sat:
+    fixes decide : list (literal ℕ) → verdict ν ℕ γ
+      and validate : clause ℕ → γ → bool
+      and admit : ν → bool
+      and test : ν → literal ℕ → bool
+      and p : problem
+      and fuel : ℕ
+      and model : ν
+  assumes responses: checked_models (variable_count p) admit test decide
+      and returned: search_modulo decide fuel p = Sat model
+    shows solve_modulo decide validate admit test fuel p = Sat model
+using search_modulo_sat_checked[OF responses returned] returned
+by (simp add: solve_modulo.def)
+
+/// Once the search budget covers the possible Boolean models, a
+/// productive theory solver guarantees a certified answer.
+theorem solve_modulo_limit:
+    fixes decide : list (literal ℕ) → verdict ν ℕ γ
+      and validate : clause ℕ → γ → bool
+      and admit : ν → bool
+      and test : ν → literal ℕ → bool
+      and p : problem
+  assumes well_formed: well_formed p
+      and conflicts: checked_conflicts (variable_count p) validate decide
+      and responses: checked_models (variable_count p) admit test decide
+      and productive: productive_check (variable_count p) decide
+      and enough: modulo_limit p ≤ fuel
+    shows solve_modulo decide validate admit test fuel p ≠ Certify.Unknown
+using search_modulo_limit[OF well_formed conflicts productive enough]
+by (simp only: solve_modulo_search[OF conflicts responses])
+
+/// Every well-formed input has a sufficient fuel threshold.
+theorem solve_modulo_sufficient_fuel:
+    fixes decide : list (literal ℕ) → verdict ν ℕ γ
+      and validate : clause ℕ → γ → bool
+      and admit : ν → bool
+      and test : ν → literal ℕ → bool
+      and p : problem
+  assumes well_formed: well_formed p
+      and conflicts: checked_conflicts (variable_count p) validate decide
+      and responses: checked_models (variable_count p) admit test decide
+      and productive: productive_check (variable_count p) decide
+    shows ∃bound. ∀fuel ≥ bound. solve_modulo decide validate admit test fuel p ≠ Certify.Unknown
+using solve_modulo_limit[OF well_formed conflicts responses productive]
+by (witness (modulo_limit p); auto)
+
+section Semantic completeness
+
+/// Given sufficient fuel, the solver returns a model or a checked
+/// refutation if the theory solver is productive and the validator
+/// and model tests are sound.
+theorem solve_modulo_complete:
+    fixes decide : list (literal ℕ) → verdict ν ℕ γ
+      and validate : clause ℕ → γ → bool
+      and admit : ν → bool
+      and test : ν → literal ℕ → bool
+      and embed : ν → μ
+      and theory_semantics : semantics μ ℕ
+      and p : problem
+  assumes well_formed: well_formed p
+      and conflicts: checked_conflicts (variable_count p) validate decide
+      and responses: checked_models (variable_count p) admit test decide
+      and productive: productive_check (variable_count p) decide
+      and validator: sound_validator theory_semantics validate
+      and tests: sound_model_test theory_semantics embed admit test
+    shows ∃bound. ∀fuel ≥ bound.
+      (∃model. solve_modulo decide validate admit test fuel p = Sat model ∧
+        models theory_semantics (embed model) ∧ embed model ⊨[theory_semantics] clause_list p) ∨
+      ∃steps. solve_modulo decide validate admit test fuel p = Unsat steps ∧
+        refutes_modulo validate (variable_count p) (clause_list p) steps = True ∧
+        ¬∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clause_list p
+proof -
+  obtain bound where complete: ∀fuel ≥ bound.
+      solve_modulo decide validate admit test fuel p ≠ Certify.Unknown
+    using solve_modulo_sufficient_fuel[OF well_formed conflicts responses productive]
+    by blast
+  have semantic: (∃model. solve_modulo decide validate admit test fuel p = Sat model ∧
+        models theory_semantics (embed model) ∧ embed model ⊨[theory_semantics] clause_list p) ∨
+      (∃steps. solve_modulo decide validate admit test fuel p = Unsat steps ∧
+        refutes_modulo validate (variable_count p) (clause_list p) steps = True ∧
+        ¬∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clause_list p)
+      if enough: bound ≤ fuel for fuel : ℕ
+  proof -
+    have decisive: solve_modulo decide validate admit test fuel p ≠ Certify.Unknown
+      using complete[of fuel] enough
+      by auto
+    show ?thesis
+    proof (cases (solve_modulo decide validate admit test fuel p))
+      case (Sat model)
+      have meaning: models theory_semantics (embed model) ∧ embed model ⊨[theory_semantics] clause_list p
+        by (rule solve_modulo_sat[OF tests Sat])
+      show ?thesis
+        using Sat meaning
+        by auto
+    next
+      case (Unsat steps)
+      have impossible: ¬∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clause_list p
+        by (rule solve_modulo_unsat[OF validator Unsat])
+      have raw: search_modulo decide fuel p = Unsat steps
+        using solve_modulo_search[OF conflicts responses, of fuel] Unsat
+        by simp
+      have accepted: refutes_modulo validate (variable_count p) (clause_list p) steps = True
+        by (rule search_modulo_unsat_checked[OF conflicts raw])
+      show ?thesis
+        using Unsat accepted impossible
+        by auto
+    next
+      case Unknown
+      then show ?thesis
+        using decisive
+        by auto
+    qed
+  qed
+  have threshold: ∀fuel ≥ bound.
+      (∃model. solve_modulo decide validate admit test fuel p = Sat model ∧
+        models theory_semantics (embed model) ∧ embed model ⊨[theory_semantics] clause_list p) ∨
+      (∃steps. solve_modulo decide validate admit test fuel p = Unsat steps ∧
+        refutes_modulo validate (variable_count p) (clause_list p) steps = True ∧
+        ¬∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clause_list p)
+    using semantic
+    by auto
+  show ?thesis
+    by (witness bound; exact threshold)
+qed
+
+/// A sound validator rules out a refutation of a satisfiable input, so
+/// a sufficiently long run must return a model.
+theorem solve_modulo_model_complete:
+    fixes decide : list (literal ℕ) → verdict ν ℕ γ
+      and validate : clause ℕ → γ → bool
+      and admit : ν → bool
+      and test : ν → literal ℕ → bool
+      and embed : ν → μ
+      and theory_semantics : semantics μ ℕ
+      and p : problem
+  assumes well_formed: well_formed p
+      and conflicts: checked_conflicts (variable_count p) validate decide
+      and responses: checked_models (variable_count p) admit test decide
+      and productive: productive_check (variable_count p) decide
+      and validator: sound_validator theory_semantics validate
+      and tests: sound_model_test theory_semantics embed admit test
+      and possible: ∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clause_list p
+    shows ∃bound. ∀fuel ≥ bound.
+      ∃model. solve_modulo decide validate admit test fuel p = Sat model ∧
+        models theory_semantics (embed model) ∧ embed model ⊨[theory_semantics] clause_list p
+proof -
+  obtain bound where complete: ∀fuel ≥ bound.
+      (∃model. solve_modulo decide validate admit test fuel p = Sat model ∧
+        models theory_semantics (embed model) ∧ embed model ⊨[theory_semantics] clause_list p) ∨
+      (∃steps. solve_modulo decide validate admit test fuel p = Unsat steps ∧
+        refutes_modulo validate (variable_count p) (clause_list p) steps = True ∧
+        ¬∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clause_list p)
+    using solve_modulo_complete[OF well_formed conflicts responses productive validator tests]
+    by blast
+  have models: ∀fuel ≥ bound.
+      (∃model. solve_modulo decide validate admit test fuel p = Sat model ∧
+        models theory_semantics (embed model) ∧ embed model ⊨[theory_semantics] clause_list p)
+    using complete possible
+    by auto
+  show ?thesis
+    by (witness bound; exact models)
+qed
+
+/// Sound model tests rule out an answer of satisfiable when the input
+/// has no model. A sufficiently long run must return a checked refutation.
+theorem solve_modulo_refutation_complete:
+    fixes decide : list (literal ℕ) → verdict ν ℕ γ
+      and validate : clause ℕ → γ → bool
+      and admit : ν → bool
+      and test : ν → literal ℕ → bool
+      and embed : ν → μ
+      and theory_semantics : semantics μ ℕ
+      and p : problem
+  assumes well_formed: well_formed p
+      and conflicts: checked_conflicts (variable_count p) validate decide
+      and responses: checked_models (variable_count p) admit test decide
+      and productive: productive_check (variable_count p) decide
+      and tests: sound_model_test theory_semantics embed admit test
+      and impossible: ¬∃M. models theory_semantics M ∧ M ⊨[theory_semantics] clause_list p
+    shows ∃bound. ∀fuel ≥ bound.
+      ∃steps. solve_modulo decide validate admit test fuel p = Unsat steps ∧
+        refutes_modulo validate (variable_count p) (clause_list p) steps = True
+proof -
+  obtain bound where complete: ∀fuel ≥ bound.
+      solve_modulo decide validate admit test fuel p ≠ Certify.Unknown
+    using solve_modulo_sufficient_fuel[OF well_formed conflicts responses productive]
+    by blast
+  have refuted: ∃steps. solve_modulo decide validate admit test fuel p = Unsat steps ∧
+        refutes_modulo validate (variable_count p) (clause_list p) steps = True
+      if enough: bound ≤ fuel for fuel : ℕ
+  proof -
+    have decisive: solve_modulo decide validate admit test fuel p ≠ Certify.Unknown
+      using complete[of fuel] enough
+      by auto
+    show ?thesis
+    proof (cases (solve_modulo decide validate admit test fuel p))
+      case (Sat model)
+      have models theory_semantics (embed model) ∧ embed model ⊨[theory_semantics] clause_list p
+        by (rule solve_modulo_sat[OF tests Sat])
+      then show ?thesis
+        using impossible
+        by auto
+    next
+      case (Unsat steps)
+      have raw: search_modulo decide fuel p = Unsat steps
+        using solve_modulo_search[OF conflicts responses, of fuel] Unsat
+        by simp
+      have accepted: refutes_modulo validate (variable_count p) (clause_list p) steps = True
+        by (rule search_modulo_unsat_checked[OF conflicts raw])
+      show ?thesis
+        using Unsat accepted
+        by auto
+    next
+      case Unknown
+      then show ?thesis
+        using decisive
+        by auto
+    qed
+  qed
+  have threshold: ∀fuel ≥ bound.
+      (∃steps. solve_modulo decide validate admit test fuel p = Unsat steps ∧
+        refutes_modulo validate (variable_count p) (clause_list p) steps = True)
+    using refuted
+    by auto
+  show ?thesis
+    by (witness bound; exact threshold)
+qed

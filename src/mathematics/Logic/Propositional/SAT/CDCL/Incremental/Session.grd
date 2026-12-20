@@ -1,0 +1,170 @@
+/// Incremental sessions: an engine with the clauses given to it, against
+/// which every call is certified, and assertion scopes, opened and closed
+/// through selector variables as SMT-LIB's `push` and `pop` open and close
+/// them.
+///
+/// A session keeps, beside its engine, the client's clauses as a problem:
+/// the input followed by the clauses added between calls, in order
+/// ([`clauses_in`]). They are the clauses that the engine's log numbers, so
+/// that each call ([`check_session`]) is certified against them
+/// ([`theory@Logic.Propositional.SAT.CDCL.Incremental.Solve`]) without the
+/// client rebuilding them, and the problem counts every variable of the
+/// engine, as the model checker requires of a model.
+///
+/// A scope is opened with a selector: a variable, supplied by the client,
+/// that no clause mentions ([`open_scope`]). A clause added while scopes are
+/// open ([`admit_in_scope`]) is extended by the complement of the selector
+/// of the innermost one, and every call assumes the selectors of the open
+/// scopes before its own assumptions, so that the clause binds while its
+/// scope is open. Closing the innermost scope ([`close_scope`]) adds the
+/// unit clause of the complement of its selector, which satisfies the
+/// clauses of the scope from then on; inprocessing, when it runs, removes
+/// them as clauses satisfied at the root level. Selectors are the
+/// activation literals through which Eén and Sörensson remove clauses from
+/// an incremental solver with assumptions (*Temporal induction by
+/// incremental SAT solving*, 2003).
+///
+/// A certified answer means what [`check_session_sat`] and
+/// [`check_session_unsat`] state, at grade $I$, of the session's clauses,
+/// selector literals and closing units included: a model makes them true
+/// together with every selector and assumption of the call, and a
+/// refutation refutes them together with the unit clauses of the selectors
+/// and assumptions that it is relative to. With a theory attached
+/// ([`propose_session`]) the answer is only proposed, as for single calls.
+theory Logic.Propositional.SAT.CDCL.Incremental.Session where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Function.Basic
+open import Logic.Propositional.CNF.Semantics
+import Logic.Propositional.CNF.Verification as Verification
+open import Logic.Propositional.SAT.CDCL.Incremental.Clauses
+open import Logic.Propositional.SAT.CDCL.Incremental.Solve
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Propagator
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.Certify
+open import Logic.Propositional.SAT.Problem
+
+/// Sessions.
+section Sessions
+
+/// An incremental session: an engine, the client's clauses given to it, and
+/// the selectors of the open scopes.
+structure session τ γ = Session
+  /// The engine.
+  solver_in : solver τ γ,
+  /// The input clauses followed by the clauses added, in order, over every
+  /// variable of the engine.
+  clauses_in : problem,
+  /// The selectors of the open scopes, innermost first.
+  selectors : list ℕ
+
+/// The session of a fresh engine for the clauses `p`, under the parameters
+/// `o` and with the theory state `t`, with no scope open.
+def begin_session : options → τ → problem → session τ γ where
+  begin_session o t p = Session (load o t p []) p []
+
+/// The clauses `p` followed by the clause with the literal codes `literals`,
+/// over enough variables for it.
+def extend_problem : problem → list ℕ → problem where
+  extend_problem p literals =
+    mk_problem (bound_of literals (variable_count p)) (clause_list p ++ [Proof.decode literals])
+
+/// Scopes.
+section Scopes
+
+/// Open a scope with the selector `a`, a variable that no clause mentions:
+/// it is admitted to the engine and becomes the innermost selector.
+def open_scope : session τ γ → ℕ → session τ γ where
+  open_scope u a =
+    (let s = solver_in u in
+     let p = clauses_in u in
+     let selected = selectors u in
+     let grown = mk_problem (bound_of [positive a] (variable_count p)) (clause_list p) in
+     Session (admit_literals s [positive a]) grown (a # selected))
+
+/// Add the clause with the literal codes `literals` between calls, within
+/// the open scopes: extended by the complement of the innermost selector
+/// when a scope is open, it is given to the engine and to the clauses.
+def admit_in_scope : session τ γ → list ℕ → session τ γ where
+  admit_in_scope u literals =
+    (let s = solver_in u in
+     let p = clauses_in u in
+     let selected = selectors u in
+     let clause =
+       (case selected of
+          [] ⇒ literals
+        | a # _ ⇒ literals ++ [negative a]) in
+     Session (admit_clause s clause) (extend_problem p clause) selected)
+
+/// Close the innermost scope, if any: the unit clause of the complement of
+/// its selector is added, which satisfies every clause of the scope from
+/// then on.
+def close_scope : session τ γ → session τ γ where
+  close_scope u =
+    (let s = solver_in u in
+     let p = clauses_in u in
+     case selectors u of
+       [] ⇒ Session s p []
+     | a # rest ⇒
+         (let closing = [negative a] in
+          Session (admit_clause s closing) (extend_problem p closing) rest))
+
+/// Calls.
+section Calls
+
+/// A call of a session under the assumptions `literals`, after at most
+/// `fuel` steps of search explaining theory reasons by `explain`, the
+/// selectors of the open scopes assumed first: the session after the call,
+/// the answer certified against the session's clauses followed by the unit
+/// clauses of the assumptions that it is relative to, those assumptions,
+/// and how the search ended.
+def check_session : ℕ → (solver τ γ → ℕ → solver τ γ) → session τ γ → list ℕ →
+    session τ γ × answer (list bool) γ × list ℕ × ending where
+  check_session fuel explain u literals =
+    (let s = solver_in u in
+     let p = clauses_in u in
+     let selected = selectors u in
+     let (s1, found, relative, ended) =
+       solve_assuming fuel explain p s (map positive selected ++ literals) in
+     (Session s1 p selected, found, relative, ended))
+
+/// A call of a session with the theory `t` under the assumptions
+/// `literals`, after at most `fuel` steps of the theory's search loop, the
+/// theory queuing at most `budget` requests at each consultation, and the
+/// selectors of the open scopes assumed first: the session after the call,
+/// the proposed answer, the assumptions that it is relative to, and how the
+/// search ended.
+def propose_session : ℕ → Propagator.propagator τ γ → ℕ → session τ γ → list ℕ →
+    session τ γ × answer (list bool) γ × list ℕ × ending where
+  propose_session fuel t budget u literals =
+    (let s = solver_in u in
+     let p = clauses_in u in
+     let selected = selectors u in
+     let (s1, proposed, relative, ended) =
+       propose_with fuel t budget p s (map positive selected ++ literals) in
+     (Session s1 p selected, proposed, relative, ended))
+
+/// A model that a call returns makes the session's clauses true together
+/// with every assumption that it is relative to: the selectors of the open
+/// scopes and the call's assumptions.
+theorem check_session_sat:
+  assumes check_session fuel explain u literals = (u', Sat m, relative, ended)
+    shows Verification.valuation m ⊨ clause_list (assuming (clauses_in u) relative)
+using assms
+by (cases (solve_assuming fuel explain (clauses_in u) (solver_in u)
+    (map positive (selectors u) ++ literals)))
+  (auto simp: check_session.def intro: solve_assuming_sat)
+
+/// A refutation that a call returns refutes the session's clauses together
+/// with the unit clauses of the assumptions that it is relative to.
+theorem check_session_unsat:
+  assumes check_session fuel explain u literals = (u', Unsat steps, relative, ended)
+    shows unsatisfiable (clause_list (assuming (clauses_in u) relative))
+using assms
+by (cases (solve_assuming fuel explain (clauses_in u) (solver_in u)
+    (map positive (selectors u) ++ literals)))
+  (auto simp: check_session.def intro: solve_assuming_unsat)

@@ -1,0 +1,559 @@
+/// Proof entries retained across the rewriting of a clause.
+/// Neither a substitution implication nor a pending short clause
+/// can have the identifier of a live clause in the arena.
+theory Logic.Propositional.SAT.CDCL.Proof.Substitute.Entries where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Proof.Propagation as Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Equivalent
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Projection
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Delete
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Learn
+open import Logic.Propositional.SAT.CDCL.Proof.Lucky
+open import Logic.Propositional.SAT.CDCL.Proof.Records
+open import Logic.Propositional.SAT.CDCL.Proof.Replay
+open import Logic.Propositional.SAT.CDCL.Proof.Root
+open import Logic.Propositional.SAT.CDCL.Proof.Short
+open import Logic.Propositional.SAT.CDCL.Proof.Simplify
+open import Logic.Propositional.SAT.CDCL.Proof.Substitute.Implications
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Frame
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+section Entries of the proof store
+
+/// Each pending short clause has already been derived. In particular
+/// any pending empty clause already has a refutation in the log.
+def recorded : ℕ → cnf ℕ → Array.array ℕ → Array.array ℕ → solver τ γ → clause_store →
+    list (list ℕ × ℕ) → prop where
+  recorded n clauses component ids s database short =
+    checked_log n clauses database s ∧ propositional_log s ∧
+      stored_implications component ids (arena s) database ∧
+      short_stored (variables s) database short ∧
+      ∀i. ([], i) ∈ short ⇒ refuted_log n clauses s
+
+/// Every live clause has at least two literals. Removing its identifier
+/// from the store cannot remove a pending unit or empty clause.
+lemma short_separate:
+  assumes pending: short_stored m database short
+      and fit: clauses_fit (arena s) m
+      and stored: arena_stored database s
+      and listed: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and member: (ls, i) ∈ short
+    shows i ≠ Arena.identifier (arena s) r
+proof
+  assume same: i = Arena.identifier (arena s) r
+  have small: length ls ≤ 1
+      and found: lookup_clause database i = Just (Proof.decode ls)
+    using pending member
+    by (auto simp: short_stored.def)
+  obtain cs where entry: lookup_clause database (Arena.identifier (arena s) r) = Just cs
+              and size: length cs = length (Proof.decode (Arena.literals (arena s) r))
+    using arena_stored_members[OF stored listed live]
+    by auto
+  have long: 2 ≤ length (Arena.literals (arena s) r)
+    using clauses_fit_clause[OF fit listed live]
+    by simp
+  have equal: length (Proof.decode ls) = length (Proof.decode (Arena.literals (arena s) r))
+    using same found entry size
+    by simp
+  show ⊥
+    using equal long small
+    by (simp add: Proof.decode.def; omega)
+qed
+
+/// A new arena identifier is fresh. A retained identifier still names
+/// an old live clause. Neither can name one of the recorded implications.
+lemma transfer_implications:
+  assumes stored: stored_implications component ids a database
+      and listed: r ∈ Layout.references a
+      and live: ¬lift (Arena.garbage a r)
+      and earlier: ∀i c. lookup_clause database i = Just c ⇒ i ≠ Arena.identifier a r ⇒
+        lookup_clause db i = Just c
+      and names: ∀q. q ∈ Layout.references b ⇒ ¬lift (Arena.garbage b q) ⇒
+        Array.length database ≤ Arena.identifier b q ∨
+          q ∈ Layout.references a ∧ ¬lift (Arena.garbage a q) ∧ Arena.identifier b q = Arena.identifier a q
+    shows stored_implications component ids b db
+proof -
+  have kept_entry: aligned_target component l ∧ variable l ≠ variable (representative component l) ∧
+      lookup_clause db (implication ids l - 1) =
+        Just (Proof.decode [complement l; representative component l]) ∧
+      ∀q. q ∈ Layout.references b ⇒ ¬lift (Arena.garbage b q) ⇒
+        Arena.identifier b q ≠ implication ids l - 1
+      if used: implication ids l ≠ 0 for l
+  proof -
+    let ?i = implication ids l - 1
+    let ?t = representative component l
+    let ?cs = Proof.decode [complement l; ?t]
+    have aligned: aligned_target component l
+        and distinct: variable l ≠ variable ?t
+        and found: lookup_clause database ?i = Just ?cs
+        and reserved: ∀q. q ∈ Layout.references a ⇒ ¬lift (Arena.garbage a q) ⇒
+          Arena.identifier a q ≠ ?i
+      using stored used
+      by (auto simp: stored_implications.def)
+    have apart: ?i ≠ Arena.identifier a r
+      using reserved listed live
+      by auto
+    have kept: lookup_clause db ?i = Just ?cs
+      using earlier found apart
+      by blast
+    have below: ?i < Array.length database
+      by (rule lookup_clause_present_bound[OF found])
+    have free: Arena.identifier b q ≠ ?i
+        if present: q ∈ Layout.references b
+       and active: ¬lift (Arena.garbage b q) for q
+    proof
+      assume equal: Arena.identifier b q = ?i
+      have prior: q ∈ Layout.references a ∧ ¬lift (Arena.garbage a q) ∧
+          Arena.identifier b q = Arena.identifier a q
+        using names[of q] present active below equal
+        by auto
+      show ⊥
+        using reserved[of q] prior equal
+        by auto
+    qed
+    show ?thesis
+      using aligned distinct kept free
+      by blast
+  qed
+  show ?thesis
+    using kept_entry
+    by (simp add: stored_implications.def)
+qed
+
+/// Every earlier derivation of the empty clause survives appending
+/// further checked steps, including deletions.
+lemma refuted_after:
+    fixes s t : solver τ γ
+  assumes refuted: refuted_log n clauses s
+      and checked: checked_log n clauses db t
+      and append: ∀ss. Proof.steps (log s) = Just ss ⇒ ∃extra. Proof.steps (log t) = Just (ss ++ extra)
+    shows refuted_log n clauses t
+proof -
+  obtain ss event where steps: Proof.steps (log s) = Just ss
+                    and member: event ∈ ss
+                    and empty: adds_empty event
+    using refuted
+    by (auto simp: refuted_log.def)
+  obtain extra where later: Proof.steps (log t) = Just (ss ++ extra)
+    using append steps
+    by blast
+  have replay: replays n clauses (log t) db
+      and bound: Array.length db ≤ next_id t
+    using checked
+    by (auto simp: checked_log.def)
+  have listed: event ∈ ss ++ extra
+    using member
+    by simp
+  show ?thesis
+    using replay bound later listed empty
+    by (auto simp: refuted_log.def)
+qed
+
+/// Replacing or deleting one clause preserves all previous obligations.
+lemma recorded_after:
+    fixes s t : solver τ γ
+  assumes before: recorded n clauses component ids s database short
+      and fit: clauses_fit (arena s) (variables s)
+      and listed: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and checked: checked_log n clauses db t
+      and variables: variables t = variables s
+      and preserved: keeps_lemmas (log s) (log t)
+      and append: ∀ss. Proof.steps (log s) = Just ss ⇒ ∃extra. Proof.steps (log t) = Just (ss ++ extra)
+      and earlier: ∀i c. lookup_clause database i = Just c ⇒ i ≠ Arena.identifier (arena s) r ⇒
+        lookup_clause db i = Just c
+      and names: ∀q. q ∈ Layout.references (arena t) ⇒ ¬lift (Arena.garbage (arena t) q) ⇒
+        Array.length database ≤ Arena.identifier (arena t) q ∨
+          q ∈ Layout.references (arena s) ∧ ¬lift (Arena.garbage (arena s) q) ∧
+            Arena.identifier (arena t) q = Arena.identifier (arena s) q
+    shows recorded n clauses component ids t db short
+proof -
+  have pending: short_stored (variables s) database short
+      and stored: stored_implications component ids (arena s) database
+      and plain: propositional_log s
+      and arena: arena_stored database s
+      and empty: ∀i. ([], i) ∈ short ⇒ refuted_log n clauses s
+    using before
+    by (auto simp: recorded.def checked_log.def)
+  have plain_t: propositional_log t
+    using plain preserved
+    by (auto simp: propositional_log.def logged.def keeps_lemmas.def)
+  have stored_t: stored_implications component ids (arena t) db
+    by (rule transfer_implications[OF stored listed live earlier names])
+  have found: lookup_clause db i = Just (Proof.decode ls) if member: (ls, i) ∈ short for ls i
+  proof -
+    have old: lookup_clause database i = Just (Proof.decode ls)
+      using pending member
+      by (auto simp: short_stored.def)
+    have apart: i ≠ Arena.identifier (arena s) r
+      by (rule short_separate[OF pending fit arena listed live member])
+    show ?thesis
+      using earlier old apart
+      by blast
+  qed
+  have pending_t: short_stored (variables t) db short
+    using variables pending found
+    by (auto simp: short_stored.def)
+  have empty_t: refuted_log n clauses t if member: ([], i) ∈ short for i
+  proof -
+    have prior: refuted_log n clauses s
+      using empty member
+      by blast
+    show ?thesis
+      by (rule refuted_after[OF prior checked append])
+  qed
+  show ?thesis
+    using checked plain_t stored_t pending_t empty_t
+    by (auto simp: recorded.def)
+qed
+
+section Removing an old clause
+
+/// Once a rewritten clause is marked as garbage, its literal slots
+/// need no longer agree with the literals stored under the old name.
+lemma rewritten_garbage:
+  assumes formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+      and rewrite: rewrites_literals r a b
+      and listed: q ∈ Layout.references (Arena.mark_garbage b r)
+      and live: ¬lift (Arena.garbage (Arena.mark_garbage b r) q)
+    shows q ∈ Layout.references a ∧ ¬lift (Arena.garbage a q) ∧
+      Arena.identifier (Arena.mark_garbage b r) q = Arena.identifier a q ∧
+      q ∈ Layout.references (Arena.mark_garbage a r) ∧
+      ¬lift (Arena.garbage (Arena.mark_garbage a r) q) ∧
+      Arena.identifier (Arena.mark_garbage b r) q = Arena.identifier (Arena.mark_garbage a r) q ∧
+      Arena.literals (Arena.mark_garbage b r) q = Arena.literals (Arena.mark_garbage a r) q
+proof -
+  have formed_b: Layout.well_formed b
+      and refs: Layout.references b = Layout.references a
+      and member_b: r ∈ Layout.references b
+    using rewrite member
+    by (auto simp: rewrites_literals.def replaces_clause.def)
+  have old: q ∈ Layout.references a
+      and current: q ∈ Layout.references b
+    using Headers.mark_garbage_keeps[OF formed_b member_b member_b] listed refs
+    by simp
+  have apart: q ≠ r
+      and old_live: ¬lift (Arena.garbage b q)
+    using Headers.garbage_mark_garbage[OF formed_b member_b current] live
+    by (cases (q == r); auto)
+  have same: Arena.identifier b q = Arena.identifier a q ∧
+      Arena.literals b q = Arena.literals a q ∧ Arena.garbage b q = Arena.garbage a q
+    using rewrite old apart
+    by (auto simp: rewrites_literals.def replaces_clause.def Arena.garbage.def)
+  show ?thesis
+    using Headers.mark_garbage_keeps[OF formed member old]
+      Headers.mark_garbage_keeps[OF formed_b member_b current]
+      Headers.garbage_mark_garbage[OF formed member old] old same old_live apart
+    by simp
+qed
+
+/// Deleting the old clause is valid even after its literal slots have
+/// been used as working space. Every other live clause is unchanged.
+lemma delete_rewritten_checked:
+  assumes checked: checked_log n clauses database s
+      and formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and listed: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and rewrite: rewrites_literals r (arena s) b
+    shows checked_log n clauses (delete_clauses database [Arena.identifier (arena s) r])
+      (with_log (Proof.add_deletion (log s) [Arena.identifier (arena s) r])
+        (with_arena (Arena.mark_garbage b r) s))
+proof -
+  let ?a = arena s
+  let ?old = Arena.identifier ?a r
+  let ?db = delete_clauses database [?old]
+  let ?c = Arena.mark_garbage b r
+  let ?t = with_log (Proof.add_deletion (log s) [?old]) (with_arena (Arena.mark_garbage ?a r) s)
+  have long: 2 ≤ Arena.size ?a r
+    using clauses_fit_clause[OF fit listed live]
+    by simp
+  have prior: checked_log n clauses ?db ?t
+    by (rule forget_checked[OF checked forgets_mark_garbage[OF formed listed live long]])
+  have stored: arena_stored ?db ?t
+      and apart: identifiers_apart (arena ?t)
+    using prior
+    by (auto simp: checked_log.def)
+  note kept = rewritten_garbage[OF formed listed rewrite]
+  have available: arena_stored ?db (with_arena ?c ?t)
+    using stored kept
+    by (auto simp: arena_stored.def)
+  have separate: identifiers_apart ?c
+    using apart kept
+    by (auto simp: identifiers_apart.def)
+  have same: keeps_checked (with_log (Proof.add_deletion (log s) [?old]) (with_arena ?c s))
+      (with_arena ?c ?t)
+    by (simp add: keeps_checked.def keeps_engine.def)
+  show ?thesis
+    by (rule checked_log_keeps[OF same checked_log_arena[OF prior available separate]])
+qed
+
+/// A discarded clause may have been satisfied or reduced to fewer
+/// than two literals. Its old identifier is the only entry removed.
+theorem discard_rewritten:
+  assumes before: recorded n clauses component ids s database short
+      and formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and listed: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and rewrite: rewrites_literals r (arena s) b
+    shows recorded n clauses component ids
+      (with_log (Proof.add_deletion (log s) [Arena.identifier (arena s) r])
+        (with_arena (Arena.mark_garbage b r) s))
+      (delete_clauses database [Arena.identifier (arena s) r]) short
+proof -
+  let ?old = Arena.identifier (arena s) r
+  let ?db = delete_clauses database [?old]
+  let ?t = with_log (Proof.add_deletion (log s) [?old]) (with_arena (Arena.mark_garbage b r) s)
+  have checked: checked_log n clauses database s
+      and settled: settled (log s)
+    using before
+    by (auto simp: recorded.def checked_log.def replays.def)
+  have checked_t: checked_log n clauses ?db ?t
+    by (rule delete_rewritten_checked[OF checked formed fit listed live rewrite])
+  have appended: Proof.steps (log ?t) = Just (ss ++ [Delete [?old]])
+      if prior: Proof.steps (log s) = Just ss for ss
+    using add_deletion_steps[OF settled prior, where k = ?old and rest = []]
+    by simp
+  have append: ∀ss. Proof.steps (log s) = Just ss ⇒ ∃extra. Proof.steps (log ?t) = Just (ss ++ extra)
+    using appended
+    by blast
+  have earlier: ∀i c. lookup_clause database i = Just c ⇒ i ≠ ?old ⇒ lookup_clause ?db i = Just c
+    using lookup_clause_delete_other[where identifiers = [?old] and store = database]
+    by auto
+  have names: ∀q. q ∈ Layout.references (arena ?t) ⇒ ¬lift (Arena.garbage (arena ?t) q) ⇒
+        Array.length database ≤ Arena.identifier (arena ?t) q ∨
+          q ∈ Layout.references (arena s) ∧ ¬lift (Arena.garbage (arena s) q) ∧
+            Arena.identifier (arena ?t) q = Arena.identifier (arena s) q
+    using rewritten_garbage[OF formed listed rewrite]
+    by auto
+  have same: variables ?t = variables s
+      and kept: keeps_lemmas (log s) (log ?t)
+    by simp
+  show ?thesis
+    by (rule recorded_after[OF before fit listed live checked_t same kept append earlier names])
+qed
+
+section Derived entries
+
+/// A derived empty clause witnesses a refutation as soon as it
+/// enters a replayable log.
+lemma empty_refutes:
+    fixes s t : solver τ γ
+  assumes prior: checked_log n clauses database s
+      and checked: checked_log n clauses db t
+      and added: log t = Proof.add_derived (log s) i [] hs
+    shows refuted_log n clauses t
+proof -
+  obtain ss where settled: settled (log s)
+              and listed: Proof.steps (log s) = Just ss
+    using prior
+    by (auto simp: checked_log.def replays.def)
+  have replay: replays n clauses (log t) db
+      and bound: Array.length db ≤ next_id t
+    using checked
+    by (auto simp: checked_log.def)
+  have steps: Proof.steps (log t) = Just (ss ++ [Add i [] hs])
+    using added add_derived_steps[OF settled listed, where i = i and ls = [] and hs = hs]
+    by (simp add: Proof.decode.def)
+  have member: Add i [] hs ∈ ss ++ [Add i [] hs]
+    by simp
+  have empty: adds_empty (Add i [] hs)
+    by simp
+  show ?thesis
+    using replay bound steps member empty
+    by (auto simp: refuted_log.def)
+qed
+
+/// A unit or empty clause goes into the pending list before the old
+/// clause is deleted. Its identifier is the previous store length.
+theorem record_short:
+  assumes before: recorded n clauses component ids s database short
+      and fit: clauses_fit (arena s) (variables s)
+      and listed: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and length: length ls ≤ 1
+      and codes: ∀l. l ∈ ls ⇒ l < variables s + variables s
+      and justified: rup database (Array.make n Nothing) (Proof.decode ls) hs = (True, Array.make n Nothing)
+      and step: t = with_next_id (Suc (next_id s))
+        (with_log (Proof.add_derived (log s) (next_id s) ls hs) s)
+    shows recorded n clauses component ids t (Array.push database (Just (Proof.decode ls)))
+      ((ls, next_id s) # short)
+proof -
+  let ?i = next_id s
+  let ?cs = Proof.decode ls
+  let ?db = Array.push database (Just ?cs)
+  have checked: checked_log n clauses database s
+      and settled: settled (log s)
+      and fresh: ?i = Array.length database
+    using before
+    by (auto simp: recorded.def checked_log.def replays.def)
+  have checked_t: checked_log n clauses ?db t
+    using step derive_checked[OF checked justified]
+    by simp
+  have same: variables t = variables s
+      and kept: keeps_lemmas (log s) (log t)
+    using step
+    by simp
+  have appended: Proof.steps (log t) = Just (ss ++ [Add ?i ?cs hs])
+      if prior: Proof.steps (log s) = Just ss for ss
+    using add_derived_steps[OF settled prior, where i = ?i and ls = ls and hs = hs] step
+    by simp
+  have append: ∀ss. Proof.steps (log s) = Just ss ⇒ ∃extra. Proof.steps (log t) = Just (ss ++ extra)
+    using appended
+    by blast
+  have previous: lookup_clause ?db i = Just c if old: lookup_clause database i = Just c for i c
+    using lookup_clause_push_below[OF lookup_clause_present_bound[OF old], of ?cs] old
+    by simp
+  have earlier: ∀i c. lookup_clause database i = Just c ⇒ i ≠ Arena.identifier (arena s) r ⇒
+      lookup_clause ?db i = Just c
+    using previous
+    by blast
+  have names: ∀q. q ∈ Layout.references (arena t) ⇒ ¬lift (Arena.garbage (arena t) q) ⇒
+        Array.length database ≤ Arena.identifier (arena t) q ∨
+          q ∈ Layout.references (arena s) ∧ ¬lift (Arena.garbage (arena s) q) ∧
+            Arena.identifier (arena t) q = Arena.identifier (arena s) q
+    using step
+    by simp
+  have prior: recorded n clauses component ids t ?db short
+    by (rule recorded_after[OF before fit listed live checked_t same kept append earlier names])
+  have found: lookup_clause ?db ?i = Just ?cs
+    using fresh
+    by (simp add: lookup_clause_push)
+  have refuted: refuted_log n clauses t if empty: ls = []
+  proof -
+    have added: log t = Proof.add_derived (log s) ?i [] hs
+      using step empty
+      by simp
+    show ?thesis
+      by (rule empty_refutes[OF checked checked_t added])
+  qed
+  show ?thesis
+    using prior found same length codes refuted
+    by (auto simp: recorded.def short_stored.def)
+qed
+
+/// A clause retained in the arena takes the next identifier. Logging
+/// its derivation and deleting the old name leaves every pending
+/// clause and implication available.
+theorem record_replacement:
+  assumes before: recorded n clauses component ids s database short
+      and fit: clauses_fit (arena s) (variables s)
+      and listed: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and rewrite: rewrites_literals r (arena s) b
+      and width: w ≤ Arena.size b r
+      and justified: rup database (Array.make n Nothing) (Proof.decode (take w (Arena.literals b r))) hs =
+        (True, Array.make n Nothing)
+      and renamed: a = Arena.set_identifier (Arena.shrink b r w) r (next_id s)
+    shows recorded n clauses component ids
+      (with_log (Proof.add_deletion
+        (Proof.add_derived (log s) (next_id s) (Arena.literals a r) hs) [Arena.identifier (arena s) r])
+        (with_arena a (with_next_id (Suc (next_id s)) s)))
+      (delete_clauses (Array.push database (Just (Proof.decode (Arena.literals a r))))
+        [Arena.identifier (arena s) r]) short
+proof -
+  let ?old = Arena.identifier (arena s) r
+  let ?i = next_id s
+  let ?cs = Arena.literals a r
+  let ?lg = Proof.add_derived (log s) ?i ?cs hs
+  let ?t = with_log (Proof.add_deletion ?lg [?old]) (with_arena a (with_next_id (Suc ?i) s))
+  let ?db = delete_clauses (Array.push database (Just (Proof.decode ?cs))) [?old]
+  have checked: checked_log n clauses database s
+      and settled: settled (log s)
+      and fresh: ?i = Array.length database
+    using before
+    by (auto simp: recorded.def checked_log.def replays.def)
+  have replaced: replaces_clause r (arena s) a
+      and literals: ?cs = take w (Arena.literals b r)
+      and identifier: ∀q. q ∈ Layout.references (arena s) ⇒
+        Arena.identifier a q = (if q == r then ?i else Arena.identifier (arena s) q)
+    using replaces_shrink_rename[OF rewrite listed width, where i = ?i] renamed
+    by simp
+  have named: ∀q. q ∈ Layout.references (arena s) ⇒ q ≠ r ⇒
+      Arena.identifier a q = Arena.identifier (arena s) q
+      and new: Arena.identifier a r = ?i
+    using identifier listed
+    by auto
+  have checked_t: checked_log n clauses ?db ?t
+    using strengthen_in_place_checked[OF checked fit listed live justified replaced named new literals] literals
+    by simp
+  have appended: Proof.steps (log ?t) = Just (ss ++ [Add ?i (Proof.decode ?cs) hs; Delete [?old]])
+      if prior: Proof.steps (log s) = Just ss for ss
+  proof -
+    have ready: settled ?lg
+        and added: Proof.steps ?lg = Just (ss ++ [Add ?i (Proof.decode ?cs) hs])
+      using add_derived_steps[OF settled prior]
+      by simp
+    show ?thesis
+      using add_deletion_steps[OF ready added, where k = ?old and rest = []]
+      by simp
+  qed
+  have append: ∀ss. Proof.steps (log s) = Just ss ⇒ ∃extra. Proof.steps (log ?t) = Just (ss ++ extra)
+    using appended
+    by blast
+  have previous: lookup_clause ?db i = Just c
+      if old: lookup_clause database i = Just c
+     and separate: i ≠ ?old for i c
+  proof -
+    have outside: i ∉ [?old]
+      using separate
+      by simp
+    show ?thesis
+      using lookup_clause_push_below[OF lookup_clause_present_bound[OF old], of (Proof.decode ?cs)] old
+        lookup_clause_delete_other[OF outside, where store = Array.push database (Just (Proof.decode ?cs))]
+      by simp
+  qed
+  have earlier: ∀i c. lookup_clause database i = Just c ⇒ i ≠ ?old ⇒ lookup_clause ?db i = Just c
+    using previous
+    by blast
+  have current: Array.length database ≤ Arena.identifier a q ∨
+      Arena.identifier a q = Arena.identifier (arena s) q
+      if present: q ∈ Layout.references (arena s) for q
+    using named new fresh present
+    by (cases (q = r); auto)
+  have names: ∀q. q ∈ Layout.references (arena ?t) ⇒ ¬lift (Arena.garbage (arena ?t) q) ⇒
+        Array.length database ≤ Arena.identifier (arena ?t) q ∨
+          q ∈ Layout.references (arena s) ∧ ¬lift (Arena.garbage (arena s) q) ∧
+            Arena.identifier (arena ?t) q = Arena.identifier (arena s) q
+    using replaced current
+    by (auto simp: replaces_clause.def Arena.garbage.def)
+  have same: variables ?t = variables s
+      and kept: keeps_lemmas (log s) (log ?t)
+    using keeps_lemmas_trans[where lg = log s and lg' = ?lg and lg'' = Proof.add_deletion ?lg [?old]]
+    by simp
+  show ?thesis
+    by (rule recorded_after[OF before fit listed live checked_t same kept append earlier names])
+qed

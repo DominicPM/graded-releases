@@ -1,0 +1,425 @@
+/// The arena after a gate pass.
+///
+/// Original clauses retain their literals and flags. Every additional
+/// clause joins two active variables and its first variable is unassigned.
+/// These facts suffice to reuse the original trail when rebuilding watches.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Extension where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Allocation as Allocation
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Activity
+open import Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Basic
+import Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Closure as Closure
+open import Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Conjunction
+open import Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Frame
+open import Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Table
+open import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Eliminate.Invariants
+import Logic.Propositional.SAT.CDCL.Inprocess.Gates as Gates
+open import Logic.Propositional.SAT.CDCL.Inprocess.Membership
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Model
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+/// The pass appends binary clauses without altering any old clause.
+def linked_arena : solver τ γ → Arena.arena → prop where
+  linked_arena s a =
+    Layout.well_formed a ∧
+    (∀r. r ∈ Layout.references (arena s) ⇒ r ∈ Layout.references a ∧
+      Arena.literals a r = Arena.literals (arena s) r ∧ Arena.flags a r = Arena.flags (arena s) r) ∧
+    ∀r. r ∈ Layout.references a ⇒ r ∈ Layout.references (arena s) ∨
+      ∃x y. Arena.literals a r = [x; y] ∧ open_output s x ∧ is_active s (variable y) = True
+
+/// Initially all references belong to the original arena.
+lemma linked_arena_start:
+  assumes formed: Layout.well_formed (arena s)
+    shows linked_arena s (arena s)
+using formed
+by (simp add: linked_arena.def)
+
+/// Allocation appends the new link and preserves every earlier reference.
+lemma linked_arena_allocate:
+  assumes before: linked_arena s a
+      and first: open_output s x
+      and second: is_active s (variable y) = True
+      and added: Arena.allocate a i False 0 [x; y] = (b, d)
+    shows linked_arena s b
+proof -
+  have formed: Layout.well_formed a
+    using before
+    by (simp add: linked_arena.def)
+  have layout: Layout.well_formed b
+      and refs: Layout.references b = Layout.references a ++ [d]
+    using Allocation.well_formed_allocate[OF formed added]
+    by auto
+  have same: Arena.literals b r = Arena.literals a r ∧ Arena.flags b r = Arena.flags a r
+      if old: r ∈ Layout.references a for r
+    using Allocation.allocate_old[OF formed added old]
+    by simp
+  have kept: r ∈ Layout.references b ∧ Arena.literals b r = Arena.literals (arena s) r ∧
+        Arena.flags b r = Arena.flags (arena s) r
+      if old: r ∈ Layout.references (arena s) for r
+    using before refs same old
+    by (auto simp: linked_arena.def)
+  have links: r ∈ Layout.references (arena s) ∨
+        ∃u v. Arena.literals b r = [u; v] ∧ open_output s u ∧ is_active s (variable v) = True
+      if current: r ∈ Layout.references b for r
+  proof (cases (r = d))
+    case True
+    show ?thesis
+      using True first second Allocation.literals_allocate[OF added]
+      by auto
+  next
+    case False
+    have earlier: r ∈ Layout.references a
+      using False refs current
+      by auto
+    show ?thesis
+      using before earlier same[OF earlier]
+      by (auto simp: linked_arena.def)
+  qed
+  show ?thesis
+    using layout kept links
+    by (simp add: linked_arena.def)
+qed
+
+/// The hints affect the log, but only the final binary clause of a
+/// derivation by cases enters the arena.
+lemma linked_by_cases:
+  assumes before: linked_arena s (arena u)
+      and first: open_output s x
+      and second: is_active s (variable y) = True
+    shows linked_arena s (arena (derive_by_cases u [x; y] c i j k m))
+proof -
+  let ?add = Arena.allocate (arena u) (Suc (Suc (next_id u))) False 0 [x; y]
+  obtain b d where added: ?add = (b, d)
+    by (cases ?add) auto
+  show ?thesis
+    using added linked_arena_allocate[OF before first second added]
+    by (simp add: derive_by_cases.def)
+qed
+
+/// The old and new outputs of a conditional gate are both open. Either
+/// there is no update, or both implications join the same two variables.
+lemma linked_equate:
+  assumes before: linked_arena s (arena u)
+      and first: open_output s (default 0 (Vector.get (outputs t) g))
+      and second: open_output s x
+    shows linked_arena s (arena (equate_ite u t g x c ids))
+proof -
+  let ?y = default 0 (Vector.get (outputs t) g)
+  have a: open_output s (complement ?y)
+      and b: is_active s (variable x) = True
+      and d: is_active s (variable (complement x)) = True
+    using first second
+    by (auto simp: open_output.def complement_code)
+  have one: linked_arena s (arena (derive_by_cases u [complement ?y; x] c i j k m))
+      for i j k m
+    by (rule linked_by_cases[OF before a b])
+  have both: linked_arena s (arena (derive_by_cases (derive_by_cases u [complement ?y; x] c i j k m)
+      [?y; complement x] c i1 j1 k1 m1)) for i j k m i1 j1 k1 m1
+    by (rule linked_by_cases[OF one first d])
+  have branches: linked_arena s (arena (list.case v h hl))
+      if nil: linked_arena s (arena v)
+     and cons: ∀a l. linked_arena s (arena (h a l)) for v h hl
+    using nil cons
+    by (cases hl) simp
+  show ?thesis
+  proof (cases (variable ?y == variable x))
+    case True
+    show ?thesis
+      using True before
+      by (simp add: equate_ite.def)
+  next
+    case False
+    show ?thesis
+      using False before both
+      by (auto simp: equate_ite.def intro: branches)
+  qed
+qed
+
+/// Appending a direct implication uses the same allocation as the
+/// final step of a derivation by cases.
+lemma linked_binary:
+  assumes before: linked_arena s (arena u)
+      and first: open_output s x
+      and second: is_active s (variable y) = True
+    shows linked_arena s (arena (derive_binary u [x; y] hs))
+proof -
+  let ?add = Arena.allocate (arena u) (next_id u) False 0 [x; y]
+  obtain b d where added: ?add = (b, d)
+    by (cases ?add) auto
+  show ?thesis
+    using added linked_arena_allocate[OF before first second added]
+    by (simp add: derive_binary.def)
+qed
+
+/// Recording a list of implications preserves the same arena property.
+theorem derive_links_active:
+  assumes before: linked_arena s (arena u)
+      and links: active_links s ds
+      and run: derive_links u n ds found = (v, total)
+    shows linked_arena s (arena v)
+using before links run
+proof (induct ds arbitrary: u found)
+  case Nil
+  then show ?case
+    by auto
+next
+  case (Cons d rest t k)
+  obtain x y hs where pair: d = ((x, y), hs)
+    by (cases d) auto
+  have first: open_output s x
+      and second: is_active s (variable y) = True
+      and tail: active_links s rest
+    using Cons.prems(2) pair
+    by (auto simp: active_links.def)
+  show ?case
+  proof (cases (notb (variable x == variable y) && x <? n + n && y <? n + n))
+    case True
+    show ?thesis
+      using Cons.IH[OF linked_binary[OF Cons.prems(1) first second, where hs = hs] tail,
+        where found = Suc k] Cons.prems(3) pair True
+      by simp
+  next
+    case False
+    show ?thesis
+      using Cons.IH[OF Cons.prems(1) tail, where found = k] Cons.prems(3) pair False
+      by simp
+  qed
+qed
+
+/// Every input of a new gate comes from the base clause in the original
+/// occurrence list. That clause was live and irredundant at the start.
+lemma gate_inputs_active:
+  assumes before: linked_arena s a
+      and enabled: active_clauses s
+      and fitting: clauses_fit (arena s) (variables s)
+      and member: r ∈ clauses_of a (Occurrence.build (arena s) (variables s)) x
+    shows ∀l. l ∈ gate_inputs a x r ⇒
+      l < variables s + variables s ∧ is_active s (variable l) = True
+proof -
+  have listed: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and original: Arena.redundant (arena s) r = False
+    using member
+    by (cases (Arena.garbage (arena s) r); cases (Arena.redundant (arena s) r);
+      auto simp: clauses_of_recorded recorded_build Occurrence.irredundant.def)
+  have same: Arena.literals a r = Arena.literals (arena s) r
+    using before listed
+    by (auto simp: linked_arena.def)
+  have active: ∀l. l ∈ Arena.literals (arena s) r ⇒ is_active s (variable l) = True
+    using enabled listed live original
+    by (auto simp: active_clauses.def all_member)
+  have bound: ∀l. l ∈ Arena.literals (arena s) r ⇒ l < variables s + variables s
+    using clauses_fit_clause[OF fitting listed live]
+    by simp
+  have safe: l < variables s + variables s ∧ is_active s (variable l) = True
+      if input: l ∈ gate_inputs a x r for l
+  proof -
+    have present: complement l ∈ Arena.literals (arena s) r
+      using input gate_input_member[of l a x r] same
+      by simp
+    show ?thesis
+      using active[OF present] bound[OF present]
+      by (simp add: code_below_iff complement_code)
+  qed
+  show ?thesis
+    using safe
+    by simp
+qed
+
+/// The conjunction scan either adds a gate whose base clause supplies
+/// active inputs or leaves the table unchanged.
+lemma visit_and_active:
+  assumes before: linked_arena s a
+      and enabled: active_clauses s
+      and fitting: clauses_fit (arena s) (variables s)
+      and gates: active_gates s gs
+      and output: open_output s x
+      and run: visit_and a (Occurrence.build (arena s) (variables s)) ms ids gs x =
+        (ms1, ids1, gs1, read)
+    shows active_gates s gs1
+proof -
+  let ?lists = Occurrence.build (arena s) (variables s)
+  let ?ps = wide_clauses (clauses_of a ?lists x) a
+  let ?ns = clauses_of a ?lists (complement x)
+  let ?detect = Gates.gate_of a ms x ?ps ?ns
+  obtain u result where step: ?detect = (u, result)
+    by (cases ?detect) auto
+  show ?thesis
+  proof (cases result)
+    case Nothing
+    show ?thesis
+      using run step Nothing gates
+      by (simp add: visit_and.def)
+  next
+    case (Just parts)
+    obtain gp rp gn rn where shape: parts = (gp, rp, gn, rn)
+      by (cases parts) auto
+    have found: ?detect = (u, Just (gp, rp, gn, rn))
+      using step Just shape
+      by simp
+    show ?thesis
+    proof (cases gp)
+      case Nil
+      show ?thesis
+        using run found Nil gates
+        by (simp add: visit_and.def)
+    next
+      case (Cons r rest)
+      have wide: r ∈ ?ps
+        using Cons gate_of_sides[OF found]
+        by auto
+      have member: r ∈ clauses_of a ?lists x
+        by (rule wide_clauses_member[OF wide])
+      have inputs: ∀l. l ∈ gate_inputs a x r ⇒
+          l < variables s + variables s ∧ is_active s (variable l) = True
+        by (rule gate_inputs_active[OF before enabled fitting member])
+      have same: gs1 = Closure.add_gate gs x (gate_inputs a x r)
+          (Arena.identifier a r # hints_of (gate_inputs a x r) ids1)
+        using run found Cons
+        by (auto simp: visit_and.def)
+      show ?thesis
+        using same active_gates_add[OF gates output inputs]
+        by simp
+    qed
+  qed
+qed
+
+/// The conditional table records open outputs. A matching entry
+/// therefore gives two open endpoints for the new implications.
+lemma visit_ite_active:
+  assumes before: linked_arena s (arena u)
+      and recorded: table_records (λx key ids. open_output s x) t
+      and output: open_output s l
+      and run: visit_ite_within limit work u lists t l = (v, t1, read, found)
+    shows linked_arena s (arena v) ∧ table_records (λx key ids. open_output s x) t1
+proof (cases (limit ≤? work))
+  case True
+  show ?thesis
+    using True run before recorded
+    by (simp add: visit_ite_within.def)
+next
+  case False
+  have visited: visit_ite u lists t l = (v, t1, read, found)
+    using run False
+    by (simp add: visit_ite_within.def)
+  have eligible: open_output s y if y = l ∨ y = complement l for y
+    using output that
+    by auto
+  have linked: linked_arena s (arena (equate_ite u t g y c ids))
+      if sign: y = l ∨ y = complement l
+     and hit: lookup_gate t key = Just g for g y c ids key
+    by (rule linked_equate[OF before table_records_lookup[OF recorded hit] eligible[OF sign]])
+  have entered: table_records (λx k js. open_output s x) (enter_gate t y key ids)
+      if sign: y = l ∨ y = complement l for y key ids
+    by (rule table_records_enter[OF recorded]) (rule eligible[OF sign])
+  show ?thesis
+    using visit_ite_lookup_cases[OF visited] before recorded linked entered
+    by blast
+qed
+
+/// During the scan both gate collections use the same activity flags
+/// and the same assignment as the original solver.
+def active_scan : solver τ γ → solver τ γ → Closure.gates → gate_table → prop where
+  active_scan s u gs t =
+    linked_arena s (arena u) ∧ active u = active s ∧ active_gates s gs ∧
+    table_records (λx key ids. open_output s x) t
+
+/// The assignment is read from the current solver but the activity
+/// invariant refers to the solver at the start of the scan.
+lemma scan_open_output:
+  assumes valid: equating s u f
+      and available: is_active u (variable l) = True ∧
+        value u (positive (variable l)) = Unassigned
+      and before: active_scan s u gs t
+    shows open_output s l
+proof -
+  have flags: active u = active s
+      and assigned: values u = values s
+    using valid before
+    by (auto simp: active_scan.def equating.def keeps_trail.def)
+  show ?thesis
+    using available flags assigned
+    by (simp add: open_output.def is_active.def value.def)
+qed
+
+/// Every link installed during the scan has an open first variable.
+/// The conjunctions supplied to the closure satisfy the same condition
+/// on their outputs, and all their inputs are active.
+theorem congruence_from_active:
+  assumes laid: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and enabled: active_clauses s
+      and run: congruence_from (variables s) s (Occurrence.build (arena s) (variables s))
+        ms noted (Closure.no_gates (variables s)) (empty_gates (variables s)) 0 0 limit ite_limit 0 =
+        (s1, ands1, found)
+    shows equating s s1 found ∧ linked_arena s (arena s1) ∧ active_gates s ands1
+proof -
+  let ?n = variables s
+  let ?lists = Occurrence.build (arena s) ?n
+  have bounded: 0 + ?n ≤ ?n
+    by simp
+  have initial: active_scan s s (Closure.no_gates ?n) (empty_gates ?n)
+    by (simp add: active_scan.def linked_arena_start[OF laid] active_gates_empty table_records_empty)
+  have conjunction: active_scan s u gs1 t
+      if state: equating s u f
+     and eligible: is_active u (variable l) = True ∧ value u (positive (variable l)) = Unassigned
+     and before: active_scan s u gs t
+     and visited: visit_and (arena u) ?lists m a gs l = (m1, a1, gs1, read)
+      for u f m a m1 a1 gs gs1 t l read
+  proof -
+    have linked: linked_arena s (arena u)
+        and gates: active_gates s gs
+      using before
+      by (auto simp: active_scan.def)
+    have output: open_output s l
+      by (rule scan_open_output[OF state eligible before])
+    show ?thesis
+      using visit_and_active[OF linked enabled fit gates output visited] before
+      by (simp add: active_scan.def)
+  qed
+  have conditional: active_scan s v gs t1
+      if state: equating s u f
+     and eligible: is_active u (variable l) = True ∧ value u (positive (variable l)) = Unassigned
+     and before: active_scan s u gs t
+     and visited: visit_ite_within ite_limit w u ?lists t l = (v, t1, read, d)
+      for u f gs t l w v t1 read d
+  proof -
+    have linked: linked_arena s (arena u)
+        and recorded: table_records (λx key ids. open_output s x) t
+      using before
+      by (auto simp: active_scan.def)
+    have output: open_output s l
+      by (rule scan_open_output[OF state eligible before])
+    show ?thesis
+      using visit_ite_active[OF linked recorded output visited] visit_ite_frame[OF visited] before
+      by (simp add: active_scan.def gate_frame.def)
+  qed
+  have result: equating s s1 found ∧ ∃t. active_scan s s1 ands1 t
+    using congruence_from_open[OF equating_start[OF laid fit] table_fits_empty bounded run,
+      where P = (λu m a gs t. active_scan s u gs t)] initial conjunction conditional
+    by auto
+  show ?thesis
+    using result
+    by (auto simp: active_scan.def)
+qed

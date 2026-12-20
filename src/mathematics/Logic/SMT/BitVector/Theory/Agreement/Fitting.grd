@@ -1,0 +1,2117 @@
+/// The nodes and the telescope of the bit-vector solver's state fit the
+/// term table: every telescope entry the solver blasts is one that the
+/// checker accepts against the table ([`telescope_fits`]).
+///
+/// The invariant [`fitting`] relates a state to a table that its terms
+/// are nodes of. Every registered node [fits][`node_fits`] the table: its
+/// width is that of its term's sort, and its shape is the one the table
+/// gives the term (`Logic.SMT.BitVector.Theory.Solver.node_shape`), or
+/// opaque for a bit-vector term, an opaque node having no argument nodes
+/// and any other node the nodes of its term's arguments. The entry of every
+/// blasted node is an entry of the telescope for the node's term, the
+/// telescope fits the table, every abstracted node is blasted, and every
+/// root and every atom node is [blastable][`blastable`]: opaque only when
+/// it is a bit-vector term. Registration lays out the per-node vectors as
+/// [`laid_out`] describes.
+///
+/// The entry of a fitting node whose arguments are blasted fits the table
+/// ([`node_entry_fits`]): the arguments of an application or an equation
+/// that the table types are bit-vector terms, and an opaque node has none.
+/// Committing that entry keeps the invariant ([`commit_fitting`]), and so
+/// do registering a term with the shape that the table gives it
+/// ([`register_fitting`]), registering an atom
+/// ([`register_atom_fitting`]), scheduling a blastable node
+/// ([`schedule_fitting`]) and recording a reported literal
+/// ([`assign_fitting`]).
+///
+/// Blasting keeps the invariant: a node is blasted only once its arguments
+/// are, every node on the stack of a cone may be blasted, since the
+/// arguments of a node are bit-vector terms ([`argument_blastable`]), and a
+/// refused or failed circuit only stops blasting ([`blast_node_fitting`],
+/// [`blast_cone_fitting`], [`blast_roots_fitting`]). Refining a blasted
+/// node pushes a refinement entry naming the node's entry, so lazy
+/// refinement and the final check keep it too ([`refine_all_fitting`],
+/// [`final_check_fitting`]).
+theory Logic.SMT.BitVector.Theory.Agreement.Fitting where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.List.Padding
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+open import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Growth as Growth
+import Data.Vector.Laws as VectorLaws
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.BitVector.Basic as Wire
+open import Logic.SMT.BitVector.Compilation.Basic
+import Logic.SMT.BitVector.Theory.Blast.Certificate as Blast
+open import Logic.SMT.BitVector.Theory.Blast.Telescope
+open import Logic.SMT.BitVector.Theory.Meaning
+open import Logic.SMT.BitVector.Theory.Model
+import Logic.SMT.BitVector.Theory.Operator as Bv
+open import Logic.SMT.BitVector.Theory.Refine
+open import Logic.SMT.BitVector.Theory.Solver
+open import Logic.SMT.BitVector.Theory.State
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Reading codes.
+section Reads
+
+/// Reading a code after a push gives the pushed code at the old size and
+/// the old code elsewhere.
+lemma read_push:
+  assumes formed: VectorLaws.well_formed codes
+    shows read (Vector.push codes x) i = (if i == Vector.size codes then x else read codes i)
+using VectorLaws.get_push[OF formed, of x i]
+by (cases (i == Vector.size codes)) (auto simp: read.def)
+
+/// Pushing a code keeps the codes below the old size.
+lemma read_push_below:
+  assumes formed: VectorLaws.well_formed codes
+      and inside: i < Vector.size codes
+    shows read (Vector.push codes x) i = read codes i
+proof -
+  have other: i ≠ Vector.size codes
+    using inside
+    by omega
+  show ?thesis
+    using read_push[OF formed, of x i] equal_other[OF other]
+    by simp
+qed
+
+/// The pushed code sits at the old size.
+lemma read_push_size:
+  assumes formed: VectorLaws.well_formed codes
+    shows read (Vector.push codes x) (Vector.size codes) = x
+using read_push[OF formed, of x (Vector.size codes)]
+by simp
+
+/// Reading a code after a write inside the vector gives the written code at
+/// its index and the old code elsewhere.
+lemma read_set:
+  assumes formed: VectorLaws.well_formed codes
+      and inside: i < Vector.size codes
+    shows read (Vector.set codes i x) j = (if i == j then x else read codes j)
+proof -
+  obtain y where found: Vector.get codes i = Just y
+    using VectorLaws.get_below[OF formed inside]
+    by blast
+  show ?thesis
+    using found VectorLaws.get_set[of codes i x j]
+    by (cases (i == j)) (auto simp: read.def)
+qed
+
+/// Covering an index with zeros keeps every code.
+lemma read_cover:
+  assumes formed: VectorLaws.well_formed codes
+    shows read (Growth.cover codes i 0) j = read codes j
+proof (cases (j < Vector.size codes))
+  case True
+  then show ?thesis
+    using Growth.get_cover_below[OF formed True]
+    by (simp add: read.def)
+next
+  case False
+  have beyond: Vector.size codes ≤ j
+    using False
+    by omega
+  have missing: Vector.get codes j = Nothing
+    using VectorLaws.get_none_iff[OF formed, of j] beyond
+    by simp
+  let ?k = j - Vector.size codes
+  have offset: j = Vector.size codes + ?k
+    using beyond
+    by omega
+  have read (Growth.cover codes i 0) j = 0
+    using Growth.get_pad_added[OF formed, of (Suc i - Vector.size codes) 0 ?k] offset
+    by (cases (?k <? Suc i - Vector.size codes)) (auto simp: read.def Growth.cover.def)
+  then show ?thesis
+    using missing
+    by (simp add: read.def)
+qed
+
+/// Writing a code at an index after covering it gives the written code
+/// there and keeps every other code.
+lemma read_cover_set:
+  assumes formed: VectorLaws.well_formed codes
+    shows read (Vector.set (Growth.cover codes i 0) i x) j = (if i == j then x else read codes j)
+using read_set[OF Growth.well_formed_cover[OF formed] Growth.size_cover_greater, of x j] read_cover[OF formed]
+by simp
+
+/// Reading a code after a list is pushed reads the listed codes followed
+/// by the list, and zero beyond them.
+lemma read_push_list:
+  assumes formed: VectorLaws.well_formed codes
+    shows read (Vector.push_list codes xs) i = padded_nth 0 (Vector.to_list codes ++ xs) i
+using VectorLaws.to_list_push_list[OF formed, of xs] VectorLaws.nth_to_list[of (Vector.push_list codes xs) i]
+by (simp add: read.def padded_nth.def)
+
+/// Pushing a list keeps the codes below the old size.
+lemma read_push_list_below:
+  assumes formed: VectorLaws.well_formed codes
+      and inside: i < Vector.size codes
+    shows read (Vector.push_list codes xs) i = read codes i
+proof -
+  have listed: i < length (Vector.to_list codes)
+    using inside VectorLaws.length_to_list[OF formed]
+    by simp
+  show ?thesis
+    using read_push_list[OF formed, of xs i] padded_nth_append_left[OF listed, of 0 xs]
+    by (simp add: padded_nth.def read.def)
+qed
+
+/// The codes pushed from the old size on are the pushed list.
+lemma read_push_list_interval:
+  assumes formed: VectorLaws.well_formed codes
+    shows List.map (read (Vector.push_list codes xs)) [Vector.size codes ..< Vector.size codes + length xs] = xs
+proof -
+  have sized: length (Vector.to_list codes) = Vector.size codes
+    by (rule VectorLaws.length_to_list[OF formed])
+  have offset: [Vector.size codes + i | i ← [0 ..< length xs]] = [Vector.size codes ..< Vector.size codes + length xs]
+    using interval_list_offset[of (Vector.size codes) 0 (length xs)]
+    by simp
+  have shifted: read (Vector.push_list codes xs) (Vector.size codes + i) = padded_nth 0 xs i for i
+    using read_push_list[OF formed, of xs (Vector.size codes + i)]
+      padded_nth_append_right[of 0 (Vector.to_list codes) xs i] sized
+    by simp
+  have List.map (read (Vector.push_list codes xs)) [Vector.size codes + i | i ← [0 ..< length xs]] = xs
+    using shifted
+    by (simp add: list.map_compose compose_eq padded_nth_initial_segment)
+  then show ?thesis
+    using offset
+    by simp
+qed
+
+/// A code beyond the end of a vector reads as zero.
+lemma read_beyond:
+  assumes formed: VectorLaws.well_formed codes
+      and beyond: Vector.size codes ≤ i
+    shows read codes i = 0
+using VectorLaws.get_none_iff[OF formed, of i] beyond
+by (simp add: read.def)
+
+/// Pushing a zero code changes no read.
+lemma read_push_zero:
+  assumes formed: VectorLaws.well_formed codes
+    shows read (Vector.push codes 0) i = read codes i
+using read_push[OF formed, of 0 i] read_beyond[OF formed, of i]
+by (cases (i == Vector.size codes)) auto
+
+/// Pushing a list adds its length to the size.
+lemma size_push_list:
+  assumes formed: VectorLaws.well_formed codes
+    shows Vector.size (Vector.push_list codes xs) = Vector.size codes + length xs
+using VectorLaws.length_to_list[OF VectorLaws.well_formed_push_list[OF formed, of xs]]
+  VectorLaws.to_list_push_list[OF formed, of xs] VectorLaws.length_to_list[OF formed]
+by simp
+
+/// The layout of the nodes.
+section Layout
+
+/// Whether the vectors of a state are well formed, each per-node vector
+/// having one entry for each node.
+def vectors_formed : state → prop where
+  vectors_formed s =
+    (VectorLaws.well_formed (terms s) ∧ VectorLaws.well_formed (shapes s) ∧
+     VectorLaws.well_formed (first_operands s) ∧ VectorLaws.well_formed (operand_counts s) ∧
+     VectorLaws.well_formed (operands s) ∧ VectorLaws.well_formed (widths s) ∧
+     VectorLaws.well_formed (node_entries s) ∧ VectorLaws.well_formed (atoms s) ∧
+     VectorLaws.well_formed (node_of_term s) ∧ VectorLaws.well_formed (node_of_atom s)) ∧
+    Vector.size (shapes s) = Vector.size (terms s) ∧ Vector.size (first_operands s) = Vector.size (terms s) ∧
+    Vector.size (operand_counts s) = Vector.size (terms s) ∧ Vector.size (widths s) = Vector.size (terms s) ∧
+    Vector.size (node_entries s) = Vector.size (terms s) ∧ Vector.size (atoms s) = Vector.size (terms s)
+
+/// Whether the per-node data of a state are laid out as registration lays
+/// them out: its vectors are [formed][`vectors_formed`], the arguments of
+/// each node lie among the operands and are nodes, and the node recorded
+/// for a term is a node of that term.
+def laid_out : state → prop where
+  laid_out s =
+    vectors_formed s ∧
+    (∀n < Vector.size (terms s).
+       read (first_operands s) n + read (operand_counts s) n ≤ Vector.size (operands s) ∧
+       ∀m. m ∈ argument_nodes s n ⇒ m < Vector.size (terms s)) ∧
+    ∀u n. read (node_of_term s) u = Suc n ⇒ n < Vector.size (terms s) ∧ read (terms s) n = u
+
+/// The fields of a state after a node is added.
+lemma add_node_fields:
+  shows terms (add_node s t form operand_nodes width) = Vector.push (terms s) t ∧
+    shapes (add_node s t form operand_nodes width) = Vector.push (shapes s) form ∧
+    first_operands (add_node s t form operand_nodes width) = Vector.push (first_operands s) (Vector.size (operands s)) ∧
+    operand_counts (add_node s t form operand_nodes width) = Vector.push (operand_counts s) (length operand_nodes) ∧
+    operands (add_node s t form operand_nodes width) = Vector.push_list (operands s) operand_nodes ∧
+    widths (add_node s t form operand_nodes width) = Vector.push (widths s) width ∧
+    node_entries (add_node s t form operand_nodes width) = Vector.push (node_entries s) 0 ∧
+    atoms (add_node s t form operand_nodes width) = Vector.push (atoms s) 0 ∧
+    node_of_term (add_node s t form operand_nodes width) =
+      Vector.set (Growth.cover (node_of_term s) t 0) t (Suc (Vector.size (terms s))) ∧
+    node_of_atom (add_node s t form operand_nodes width) = node_of_atom s ∧
+    earlier (add_node s t form operand_nodes width) = earlier s ∧
+    roots (add_node s t form operand_nodes width) = roots s ∧
+    abstracted (add_node s t form operand_nodes width) = abstracted s
+by (simp add: add_node.def)
+
+/// Adding a node keeps the arguments of the nodes before it.
+lemma add_node_arguments_kept:
+  assumes laid: laid_out s
+      and node: n < Vector.size (terms s)
+    shows argument_nodes (add_node s t form operand_nodes width) n = argument_nodes s n
+proof -
+  have formed: vectors_formed s
+    using laid
+    by (simp add: laid_out.def)
+  have bounded: read (first_operands s) n + read (operand_counts s) n ≤ Vector.size (operands s)
+    using laid node
+    by (simp add: laid_out.def)
+  have first: read (first_operands (add_node s t form operand_nodes width)) n = read (first_operands s) n
+    using read_push_below[of (first_operands s) n (Vector.size (operands s))] formed node add_node_fields
+    by (simp add: vectors_formed.def)
+  have counted: read (operand_counts (add_node s t form operand_nodes width)) n = read (operand_counts s) n
+    using read_push_below[of (operand_counts s) n (length operand_nodes)] formed node add_node_fields
+    by (simp add: vectors_formed.def)
+  have kept: read (operands (add_node s t form operand_nodes width)) i = read (operands s) i
+      if inside: i ∈ [read (first_operands s) n ..< read (first_operands s) n + read (operand_counts s) n]
+      for i
+  proof -
+    have i < Vector.size (operands s)
+      using inside bounded member_interval_list
+      by auto
+    then show ?thesis
+      using read_push_list_below[of (operands s) i operand_nodes] formed add_node_fields
+      by (simp add: vectors_formed.def)
+  qed
+  show ?thesis
+    using first counted kept
+    by (simp add: argument_nodes.def; rule list.map_congruence; simp)
+qed
+
+/// The arguments of an added node are the given nodes.
+lemma add_node_arguments_added:
+  assumes laid: laid_out s
+    shows argument_nodes (add_node s t form operand_nodes width) (Vector.size (terms s)) = operand_nodes
+proof -
+  have formed: VectorLaws.well_formed (first_operands s) ∧ VectorLaws.well_formed (operand_counts s) ∧
+      VectorLaws.well_formed (operands s)
+    using laid
+    by (simp add: laid_out.def vectors_formed.def)
+  have firsts: Vector.size (terms s) = Vector.size (first_operands s)
+    using laid
+    by (simp add: laid_out.def vectors_formed.def)
+  have counts: Vector.size (terms s) = Vector.size (operand_counts s)
+    using laid
+    by (simp add: laid_out.def vectors_formed.def)
+  have first: read (first_operands (add_node s t form operand_nodes width)) (Vector.size (terms s)) =
+      Vector.size (operands s)
+    using read_push_size[of (first_operands s) (Vector.size (operands s))] formed add_node_fields
+    by (simp add: firsts)
+  have counted: read (operand_counts (add_node s t form operand_nodes width)) (Vector.size (terms s)) =
+      length operand_nodes
+    using read_push_size[of (operand_counts s) (length operand_nodes)] formed add_node_fields
+    by (simp add: counts)
+  show ?thesis
+    using first counted read_push_list_interval[of (operands s) operand_nodes] formed add_node_fields
+    by (simp add: argument_nodes.def)
+qed
+
+/// Adding a node keeps the vectors formed.
+lemma add_node_formed:
+  assumes formed: vectors_formed s
+    shows vectors_formed (add_node s u form operand_nodes width)
+using formed add_node_fields VectorLaws.well_formed_push VectorLaws.well_formed_push_list
+  VectorLaws.well_formed_set Growth.well_formed_cover
+by (simp add: vectors_formed.def)
+
+/// After a node whose arguments are nodes is added, the arguments of every
+/// node lie among the operands and are nodes.
+lemma add_node_operands:
+  assumes laid: laid_out s
+      and listed: ∀m. m ∈ operand_nodes ⇒ m < Vector.size (terms s)
+      and node: n < Vector.size (terms (add_node s u form operand_nodes width))
+    shows read (first_operands (add_node s u form operand_nodes width)) n +
+        read (operand_counts (add_node s u form operand_nodes width)) n ≤
+        Vector.size (operands (add_node s u form operand_nodes width)) ∧
+      ∀m. m ∈ argument_nodes (add_node s u form operand_nodes width) n ⇒
+        m < Vector.size (terms (add_node s u form operand_nodes width))
+proof -
+  let ?s' = add_node s u form operand_nodes width
+  let ?count = Vector.size (terms s)
+  have formed: vectors_formed s
+    using laid
+    by (simp add: laid_out.def)
+  have fields: terms ?s' = Vector.push (terms s) u ∧
+      first_operands ?s' = Vector.push (first_operands s) (Vector.size (operands s)) ∧
+      operand_counts ?s' = Vector.push (operand_counts s) (length operand_nodes) ∧
+      operands ?s' = Vector.push_list (operands s) operand_nodes
+    using add_node_fields
+    by blast
+  have operands_size: Vector.size (operands ?s') = Vector.size (operands s) + length operand_nodes
+    using fields size_push_list[of (operands s) operand_nodes] formed
+    by (simp add: vectors_formed.def)
+  show ?thesis
+  proof (cases (n < ?count))
+    case True
+    have kept: read (first_operands ?s') n = read (first_operands s) n ∧
+        read (operand_counts ?s') n = read (operand_counts s) n
+      using fields True formed read_push_below[of (first_operands s) n] read_push_below[of (operand_counts s) n]
+      by (simp add: vectors_formed.def)
+    have before_sum: read (first_operands s) n + read (operand_counts s) n ≤ Vector.size (operands s)
+      using laid True
+      by (simp add: laid_out.def)
+    have before_arguments: ∀m. m ∈ argument_nodes s n ⇒ m < ?count
+      using laid True
+      by (simp add: laid_out.def; blast)
+    have sum: read (first_operands s) n + read (operand_counts s) n ≤ Vector.size (operands s) + length operand_nodes
+      using before_sum
+      by omega
+    have members: m < Suc ?count if member: m ∈ argument_nodes s n for m
+    proof -
+      have m < ?count
+        using before_arguments member
+        by blast
+      then show ?thesis
+        by omega
+    qed
+    show ?thesis
+      using kept sum operands_size fields members add_node_arguments_kept[OF laid True]
+      by simp
+  next
+    case False
+    have bound: n < Suc ?count
+      using node fields
+      by simp
+    have last: n = ?count
+      using bound False
+      by omega
+    have added: read (first_operands ?s') n = Vector.size (operands s) ∧
+        read (operand_counts ?s') n = length operand_nodes
+      using fields last formed read_push_size[of (first_operands s)] read_push_size[of (operand_counts s)]
+      by (simp add: vectors_formed.def)
+    have members: m < Suc ?count if member: m ∈ operand_nodes for m
+    proof -
+      have m < ?count
+        using listed member
+        by blast
+      then show ?thesis
+        by omega
+    qed
+    show ?thesis
+      using added last operands_size fields members add_node_arguments_added[OF laid]
+      by simp
+  qed
+qed
+
+/// After a node is added, the node recorded for a term is a node of that
+/// term.
+lemma add_node_recorded:
+  assumes laid: laid_out s
+      and found: read (node_of_term (add_node s u form operand_nodes width)) w = Suc n
+    shows n < Vector.size (terms (add_node s u form operand_nodes width)) ∧
+      read (terms (add_node s u form operand_nodes width)) n = w
+proof -
+  let ?s' = add_node s u form operand_nodes width
+  let ?count = Vector.size (terms s)
+  have formed: vectors_formed s
+    using laid
+    by (simp add: laid_out.def)
+  have fields: terms ?s' = Vector.push (terms s) u ∧
+      node_of_term ?s' = Vector.set (Growth.cover (node_of_term s) u 0) u (Suc ?count)
+    using add_node_fields
+    by blast
+  have well_term: VectorLaws.well_formed (node_of_term s)
+    using formed
+    by (simp add: vectors_formed.def)
+  show ?thesis
+  proof (cases (u == w))
+    case True
+    have same: w = u
+      using True
+      by simp
+    have code: read (Vector.set (Growth.cover (node_of_term s) u 0) u (Suc ?count)) u = Suc ?count
+      using read_cover_set[OF well_term, of u (Suc ?count) u]
+      by simp
+    have last: n = ?count
+      using found fields code same
+      by simp
+    show ?thesis
+      using last fields same read_push_size[of (terms s) u] formed
+      by (simp add: vectors_formed.def)
+  next
+    case False
+    have code: read (Vector.set (Growth.cover (node_of_term s) u 0) u (Suc ?count)) w = read (node_of_term s) w
+      using read_cover_set[OF well_term, of u (Suc ?count) w] False
+      by simp
+    have before: n < ?count ∧ read (terms s) n = w
+      using found fields code laid
+      by (simp add: laid_out.def; blast)
+    have below: n < ?count
+      using before
+      by blast
+    have bound: n < Suc ?count
+      using below
+      by omega
+    show ?thesis
+      using before bound fields read_push_below[of (terms s) n u] formed
+      by (simp add: vectors_formed.def)
+  qed
+qed
+
+/// Adding a node whose arguments are nodes keeps the nodes laid out.
+lemma add_node_laid_out:
+  assumes laid: laid_out s
+      and listed: ∀m. m ∈ operand_nodes ⇒ m < Vector.size (terms s)
+    shows laid_out (add_node s u form operand_nodes width)
+using add_node_formed add_node_operands[OF laid listed] add_node_recorded[OF laid] laid
+by (simp add: laid_out.def; blast)
+
+/// Adding a node keeps the shape, term, width and argument terms of every
+/// node before it.
+lemma add_node_kept:
+  assumes laid: laid_out s
+      and node: n < Vector.size (terms s)
+    shows Vector.get (shapes (add_node s u form operand_nodes width)) n = Vector.get (shapes s) n ∧
+      read (terms (add_node s u form operand_nodes width)) n = read (terms s) n ∧
+      read (widths (add_node s u form operand_nodes width)) n = read (widths s) n ∧
+      [read (terms (add_node s u form operand_nodes width)) m |
+          m ← argument_nodes (add_node s u form operand_nodes width) n] =
+        [read (terms s) m | m ← argument_nodes s n]
+proof -
+  let ?s' = add_node s u form operand_nodes width
+  have formed: vectors_formed s
+    using laid
+    by (simp add: laid_out.def)
+  have other: n ≠ Vector.size (terms s)
+    using node
+    by omega
+  have shape: Vector.get (shapes ?s') n = Vector.get (shapes s) n
+    using add_node_fields VectorLaws.get_push[of (shapes s) form n] formed other equal_other[OF other]
+    by (simp add: vectors_formed.def)
+  have term: read (terms ?s') m = read (terms s) m if below: m < Vector.size (terms s) for m
+    using add_node_fields read_push_below[of (terms s) m u] formed below
+    by (simp add: vectors_formed.def)
+  have sized: read (widths ?s') n = read (widths s) n
+    using add_node_fields read_push_below[of (widths s) n width] formed node
+    by (simp add: vectors_formed.def)
+  have members: ∀m. m ∈ argument_nodes s n ⇒ m < Vector.size (terms s)
+    using laid node
+    by (simp add: laid_out.def; blast)
+  have listed: [read (terms ?s') m | m ← argument_nodes s n] = [read (terms s) m | m ← argument_nodes s n]
+    by (rule list.map_congruence; simp add: term members)
+  show ?thesis
+    using shape term[OF node] sized listed add_node_arguments_kept[OF laid node]
+    by simp
+qed
+
+/// The added node has the given shape, term and width, and the terms of
+/// the given argument nodes.
+lemma add_node_added:
+  assumes laid: laid_out s
+      and listed: ∀m. m ∈ operand_nodes ⇒ m < Vector.size (terms s)
+    shows Vector.get (shapes (add_node s u form operand_nodes width)) (Vector.size (terms s)) = Just form ∧
+      read (terms (add_node s u form operand_nodes width)) (Vector.size (terms s)) = u ∧
+      read (widths (add_node s u form operand_nodes width)) (Vector.size (terms s)) = width ∧
+      [read (terms (add_node s u form operand_nodes width)) m |
+          m ← argument_nodes (add_node s u form operand_nodes width) (Vector.size (terms s))] =
+        [read (terms s) m | m ← operand_nodes]
+proof -
+  let ?s' = add_node s u form operand_nodes width
+  have formed: vectors_formed s
+    using laid
+    by (simp add: laid_out.def)
+  have shape: Vector.get (shapes ?s') (Vector.size (terms s)) = Just form
+    using add_node_fields VectorLaws.get_push[of (shapes s) form (Vector.size (terms s))] formed
+    by (simp add: vectors_formed.def)
+  have term: read (terms ?s') m = read (terms s) m if below: m < Vector.size (terms s) for m
+    using add_node_fields read_push_below[of (terms s) m u] formed below
+    by (simp add: vectors_formed.def)
+  have named: read (terms ?s') (Vector.size (terms s)) = u
+    using add_node_fields read_push_size[of (terms s) u] formed
+    by (simp add: vectors_formed.def)
+  have well_widths: VectorLaws.well_formed (widths s) ∧ Vector.size (widths s) = Vector.size (terms s)
+    using formed
+    by (simp add: vectors_formed.def)
+  have pushed: read (Vector.push (widths s) width) (Vector.size (widths s)) = width
+    using read_push_size[of (widths s) width] well_widths
+    by blast
+  have sized: read (widths ?s') (Vector.size (terms s)) = width
+    using add_node_fields pushed well_widths
+    by simp
+  have arguments: [read (terms ?s') m | m ← operand_nodes] = [read (terms s) m | m ← operand_nodes]
+    by (rule list.map_congruence; simp add: term listed)
+  show ?thesis
+    using shape named sized arguments add_node_arguments_added[OF laid]
+    by simp
+qed
+
+/// The entries that the checker reads.
+section Entries
+
+/// The width that the checker reads off a node is the width of its sort.
+lemma node_width_word_width:
+  shows node_width t k = word_width (sort_of t k)
+by (cases (sort_of t k); simp add: node_width.def)
+
+/// A bit-vector sort is the sort of its width.
+lemma bit_vector_sort_width:
+  assumes vector: bit_vector_sort kind = True
+    shows kind = BitVector (sort_width kind)
+using vector
+by (cases kind; simp)
+
+/// An earlier entry naming a bit-vector node gives the checker the node and
+/// its width.
+lemma word_entry_named:
+  assumes named: Maybe.bind (Vector.get entries i) entry_node = Just k
+      and typed: word_width (sort_of t k) = Just w
+    shows word_entry t entries i = Just (k, w)
+proof (cases (Vector.get entries i))
+  case Nothing
+  then show ?thesis
+    using named
+    by simp
+next
+  case (Just e)
+  then show ?thesis
+    using named typed
+    by (simp add: word_entry.def node_width_word_width)
+qed
+
+/// Earlier entries naming bit-vector nodes give the checker those nodes and
+/// their widths, in order.
+lemma traverse_word_entry:
+  assumes named: [Maybe.bind (Vector.get entries i) entry_node | i ← xs] = List.map Just ks
+      and typed: traverse (λa. word_width (sort_of t a)) ks = Just word_sizes
+    shows ∃ps. traverse (word_entry t entries) xs = Just ps ∧ List.map fst ps = ks ∧ List.map snd ps = word_sizes
+using named typed
+proof (induct xs arbitrary: ks word_sizes)
+  case (Nil ks' word_sizes')
+  then show ?case
+    by (cases ks'; simp)
+next
+  case (Cons i rest ks' word_sizes')
+  obtain k later_nodes where split: ks' = k # later_nodes
+                         and first: Maybe.bind (Vector.get entries i) entry_node = Just k
+                         and later: [Maybe.bind (Vector.get entries i) entry_node | i ← rest] =
+                             List.map Just later_nodes
+    using Cons.prems(1)
+    by (cases ks') auto
+  obtain w later_sizes where width: word_width (sort_of t k) = Just w
+                         and rest_typed: traverse (λa. word_width (sort_of t a)) later_nodes = Just later_sizes
+                         and listed: word_sizes' = w # later_sizes
+    using Cons.prems(2) traverse_cons_eq_just split
+    by blast
+  obtain ps where found: traverse (word_entry t entries) rest = Just ps
+              and operand_nodes: List.map fst ps = later_nodes
+              and sizes: List.map snd ps = later_sizes
+    using Cons.IH[OF later rest_typed]
+    by blast
+  show ?case
+    using word_entry_named[OF first width] found operand_nodes sizes split listed
+    by (witness ((k, w) # ps)) simp
+qed
+
+/// An application node's shape is the table's operator, typed as an
+/// application.
+lemma node_shape_application:
+  assumes shaped: node_shape t u = Application f
+    shows operator_of t u = Bits f ∧ typed_application t u f = True
+using shaped
+by (cases (operator_of t u)) (auto simp: node_shape.def)
+
+/// An equality node's shape is the table's equation, typed as an equation
+/// between bit-vectors.
+lemma node_shape_equality:
+  assumes shaped: node_shape t u = Equality
+    shows operator_of t u = Equal ∧ typed_equation t u = True
+using shaped
+by (cases (operator_of t u)) (auto simp: node_shape.def)
+
+/// A typed application's arguments have bit-vector sorts whose widths the
+/// width rule admits, at the node's sort.
+lemma typed_application_parts:
+  assumes typed: typed_application t u f = True
+    shows ∃word_sizes w. traverse (λa. word_width (sort_of t a)) (arguments_of t u) = Just word_sizes ∧
+      Bv.result_width f word_sizes = Just w ∧ sort_of t u = (if Bv.comparison f then Boolean else BitVector w)
+proof (cases (traverse (λa. word_width (sort_of t a)) (arguments_of t u)))
+  case Nothing
+  then show ?thesis
+    using typed
+    by (simp add: typed_application.def)
+next
+  case (Just word_sizes)
+  show ?thesis
+  proof (cases (Bv.result_width f word_sizes))
+    case Nothing
+    then show ?thesis
+      using typed Just
+      by (simp add: typed_application.def)
+  next
+    case (Just w)
+    then show ?thesis
+      using typed ‹traverse (λa. word_width (sort_of t a)) (arguments_of t u) = Just word_sizes›
+      by (simp add: typed_application.def)
+  qed
+qed
+
+/// A typed equation has two arguments of one bit-vector sort, and the
+/// Boolean sort.
+lemma typed_equation_parts:
+  assumes typed: typed_equation t u = True
+    shows ∃a b w. arguments_of t u = [a; b] ∧ sort_of t a = BitVector w ∧ sort_of t b = BitVector w ∧
+      sort_of t u = Boolean
+proof (cases (arguments_of t u))
+  case Nil
+  then show ?thesis
+    using typed
+    by (simp add: typed_equation.def)
+next
+  case (Cons a rest)
+  show ?thesis
+  proof (cases rest)
+    case Nil
+    then show ?thesis
+      using typed Cons
+      by (simp add: typed_equation.def)
+  next
+    case (Cons b others)
+    have listed: arguments_of t u = a # b # others
+      using ‹arguments_of t u = a # rest› Cons
+      by simp
+    show ?thesis
+    proof (cases others)
+      case Nil
+      then show ?thesis
+        using typed listed
+        by (cases (sort_of t a)) (auto simp: typed_equation.def)
+    next
+      case (Cons c more)
+      then show ?thesis
+        using typed listed
+        by (simp add: typed_equation.def)
+    qed
+  qed
+qed
+
+/// The invariant.
+section Invariant
+
+/// Whether a node may be blasted against a table: an opaque node only when
+/// its term has a bit-vector sort, so that its input entry fits.
+def blastable : table → state → ℕ → prop where
+  blastable t s n =
+    Vector.get (shapes s) n = Just Opaque ⇒ bit_vector_sort (sort_of t (read (terms s) n)) = True
+
+/// Whether a node fits a table: its term is a node of the table, its width
+/// is that of its term's sort, its shape is the one that the table gives
+/// its term or opaque for a bit-vector term, and its argument nodes are
+/// nodes of its term's arguments, none for an opaque node.
+def node_fits : table → state → ℕ → prop where
+  node_fits t s n =
+    (let u = read (terms s) n in
+     ∃form.
+       Vector.get (shapes s) n = Just form ∧ u < size t ∧ read (widths s) n = sort_width (sort_of t u) ∧
+       (form = node_shape t u ∨ form = Opaque ∧ bit_vector_sort (sort_of t u) = True) ∧
+       [read (terms s) m | m ← argument_nodes s n] = (if opaque_shape form then [] else arguments_of t u))
+
+/// Whether the entry of every blasted node is a telescope entry for the
+/// node's term.
+def entries_named : state → prop where
+  entries_named s =
+    ∀n i. read (node_entries s) n = Suc i ⇒ Maybe.bind (Vector.get (earlier s) i) entry_node = Just (read (terms s) n)
+
+/// The entries of blasted nodes name the nodes' terms.
+lemma children_named:
+  assumes named: entries_named s
+      and ready: ∀m. m ∈ operand_nodes ⇒ read (node_entries s) m ≠ 0
+    shows [Maybe.bind (Vector.get (earlier s) i) entry_node | i ← [read (node_entries s) m - 1 | m ← operand_nodes]] =
+      List.map Just [read (terms s) m | m ← operand_nodes]
+proof -
+  have each: Maybe.bind (Vector.get (earlier s) (read (node_entries s) m - 1)) entry_node = Just (read (terms s) m)
+      if member: m ∈ operand_nodes for m
+  proof (cases (read (node_entries s) m))
+    case Zero
+    then show ?thesis
+      using ready member
+      by auto
+  next
+    case (Suc i)
+    then show ?thesis
+      using named
+      by (simp add: entries_named.def)
+  qed
+  show ?thesis
+    by (simp add: list.map_compose compose_eq; rule list.map_congruence; simp add: each)
+qed
+
+/// A list that a map sends to a pair is a pair.
+lemma map_eq_pair:
+  assumes mapped: List.map f xs = [x; y]
+    shows ∃i j. xs = [i; j] ∧ f i = x ∧ f j = y
+proof (cases xs)
+  case Nil
+  then show ?thesis
+    using mapped
+    by simp
+next
+  case (Cons i rest)
+  show ?thesis
+  proof (cases rest)
+    case Nil
+    then show ?thesis
+      using mapped Cons
+      by simp
+  next
+    case (Cons j more)
+    then show ?thesis
+      using mapped ‹xs = i # rest›
+      by (cases more; simp)
+  qed
+qed
+
+/// The entry of an application node that the table types as an
+/// application, over the entries of its arguments, fits the table.
+lemma application_entry_fits:
+  assumes shaped: node_shape t u = Application f
+      and inside: u < size t
+      and listed: [Maybe.bind (Vector.get entries i) entry_node | i ← children] = List.map Just (arguments_of t u)
+    shows application_fits t entries u f children = True
+proof -
+  have operator: operator_of t u = Bits f
+    using node_shape_application[OF shaped]
+    by blast
+  obtain word_sizes w where typed: traverse (λa. word_width (sort_of t a)) (arguments_of t u) = Just word_sizes
+                        and result: Bv.result_width f word_sizes = Just w
+                        and sorted: sort_of t u = (if Bv.comparison f then Boolean else BitVector w)
+    using typed_application_parts node_shape_application[OF shaped]
+    by blast
+  obtain ps where found: traverse (word_entry t entries) children = Just ps
+              and nodes_of: List.map fst ps = arguments_of t u
+              and sizes_of: List.map snd ps = word_sizes
+    using traverse_word_entry[OF listed typed]
+    by blast
+  show ?thesis
+    using found nodes_of sizes_of inside operator result sorted
+    by (simp add: application_fits.def)
+qed
+
+/// The entry of an equality node that the table types as an equation, over
+/// the entries of its two arguments, fits the table.
+lemma equation_entry_fits:
+  assumes shaped: node_shape t u = Equality
+      and inside: u < size t
+      and listed: [Maybe.bind (Vector.get entries i) entry_node | i ← children] = List.map Just (arguments_of t u)
+    shows ∃i j. children = [i; j] ∧ equation_fits t entries u i j = True
+proof -
+  have operator: operator_of t u = Equal
+    using node_shape_equality[OF shaped]
+    by blast
+  obtain a b w where pair: arguments_of t u = [a; b]
+                 and left: sort_of t a = BitVector w
+                 and right: sort_of t b = BitVector w
+                 and boolean: sort_of t u = Boolean
+    using typed_equation_parts node_shape_equality[OF shaped]
+    by blast
+  have paired: [Maybe.bind (Vector.get entries i) entry_node | i ← children] = [Just a; Just b]
+    using listed pair
+    by simp
+  obtain i j where split: children = [i; j]
+               and first: Maybe.bind (Vector.get entries i) entry_node = Just a
+               and second: Maybe.bind (Vector.get entries j) entry_node = Just b
+    using map_eq_pair[OF paired]
+    by blast
+  have fitted: equation_fits t entries u i j = True
+    using word_entry_named[OF first, of t w] word_entry_named[OF second, of t w] left right inside operator pair boolean
+    by (simp add: equation_fits.def)
+  show ?thesis
+    using split fitted
+    by blast
+qed
+
+/// **The entry of a fitting node fits the table**, once its argument nodes
+/// are blasted: an opaque node gives an input of its bit-vector sort's
+/// width, an application node an application or an abstraction of the
+/// table's operator to the entries of its arguments, and an equality node
+/// an equation between them. The entry names the node's term.
+lemma node_entry_fits:
+  assumes fits: node_fits t s n
+      and able: blastable t s n
+      and named: entries_named s
+      and ready: ∀m. m ∈ argument_nodes s n ⇒ read (node_entries s) m ≠ 0
+      and entry: node_entry s n start = Just e
+    shows entry_fits t (earlier s) e = True ∧ entry_node e = Just (read (terms s) n)
+proof -
+  let ?u = read (terms s) n
+  let ?children = [read (node_entries s) m - 1 | m ← argument_nodes s n]
+  obtain form where shape: Vector.get (shapes s) n = Just form
+                and inside: ?u < size t
+                and width: read (widths s) n = sort_width (sort_of t ?u)
+                and kind: form = node_shape t ?u ∨ form = Opaque ∧ bit_vector_sort (sort_of t ?u) = True
+                and arguments: [read (terms s) m | m ← argument_nodes s n] =
+                    (if opaque_shape form then [] else arguments_of t ?u)
+    using fits
+    by (simp add: node_fits.def; blast)
+  have children: [Maybe.bind (Vector.get (earlier s) i) entry_node | i ← ?children] =
+      List.map Just [read (terms s) m | m ← argument_nodes s n]
+    by (rule children_named[OF named ready])
+  show ?thesis
+  proof (cases form)
+    case Opaque
+    have vector: bit_vector_sort (sort_of t ?u) = True
+      using able shape Opaque
+      by (simp add: blastable.def)
+    have e = Blast.Input ?u (read (widths s) n) start
+      using entry shape Opaque
+      by (simp add: node_entry.def)
+    then show ?thesis
+      using inside width bit_vector_sort_width[OF vector]
+      by simp
+  next
+    case (Application f)
+    have shaped: node_shape t ?u = Application f
+      using kind Application
+      by auto
+    have listed: [Maybe.bind (Vector.get (earlier s) i) entry_node | i ← ?children] = List.map Just (arguments_of t ?u)
+      using children arguments Application
+      by simp
+    have fitted: application_fits t (earlier s) ?u f ?children = True
+      by (rule application_entry_fits[OF shaped inside listed])
+    have e = (if abstract_node s f n then Blast.Abstract ?u f ?children start else Blast.Apply ?u f ?children start)
+      using entry shape Application
+      by (simp add: node_entry.def)
+    then show ?thesis
+      using fitted
+      by (cases (abstract_node s f n); simp)
+  next
+    case Equality
+    have shaped: node_shape t ?u = Equality
+      using kind Equality
+      by auto
+    have listed: [Maybe.bind (Vector.get (earlier s) i) entry_node | i ← ?children] = List.map Just (arguments_of t ?u)
+      using children arguments Equality
+      by simp
+    obtain i j where split: ?children = [i; j]
+                 and fitted: equation_fits t (earlier s) ?u i j = True
+      using equation_entry_fits[OF shaped inside listed]
+      by blast
+    have e = Blast.Equal ?u i j start
+      using entry shape Equality split
+      by (simp add: node_entry.def)
+    then show ?thesis
+      using fitted
+      by simp
+  qed
+qed
+
+/// Whether the state fits a table: its nodes are [laid out][`laid_out`]
+/// and [fit][`node_fits`] the table, the entry of every blasted node
+/// [names][`entries_named`] its term, the telescope fits the table, every
+/// abstracted node is blasted, and every root and every atom node is a
+/// [blastable][`blastable`] node.
+def fitting : table → state → prop where
+  fitting t s =
+    laid_out s ∧ (∀n < Vector.size (terms s). node_fits t s n) ∧ entries_named s ∧
+    (∃telescope. earlier s = Vector.push_list Vector.empty telescope ∧ telescope_fits t telescope = True) ∧
+    (∀n. n ∈ abstracted s ⇒ read (node_entries s) n ≠ 0) ∧
+    (∀n. n ∈ roots s ⇒ n < Vector.size (terms s) ∧ blastable t s n) ∧
+    ∀v n. read (node_of_atom s) v = Suc n ⇒ n < Vector.size (terms s) ∧ blastable t s n
+
+/// Whether a later state has the nodes of a state: their terms, shapes,
+/// arguments, widths and atoms, and the nodes of terms and of atoms.
+def keeps_nodes : state → state → prop where
+  keeps_nodes s s' =
+    terms s' = terms s ∧ shapes s' = shapes s ∧ first_operands s' = first_operands s ∧
+    operand_counts s' = operand_counts s ∧ operands s' = operands s ∧ widths s' = widths s ∧
+    atoms s' = atoms s ∧ node_of_term s' = node_of_term s ∧ node_of_atom s' = node_of_atom s
+
+/// A state that keeps the nodes, the blasted entries and the telescope of a
+/// fitting state, and abstracts and schedules only nodes that the state
+/// abstracts and schedules, fits.
+lemma fitting_keeps:
+  assumes fit: fitting t s
+      and kept: keeps_nodes s s'
+      and entries: node_entries s' = node_entries s
+      and telescope: earlier s' = earlier s
+      and abstracting: ∀n. n ∈ abstracted s' ⇒ n ∈ abstracted s
+      and scheduling: ∀n. n ∈ roots s' ⇒ n ∈ roots s
+    shows fitting t s'
+proof -
+  have arguments: argument_nodes s' n = argument_nodes s n for n
+    using kept
+    by (simp add: keeps_nodes.def argument_nodes.def)
+  have laid: laid_out s'
+    using fit kept entries arguments
+    by (simp add: fitting.def laid_out.def vectors_formed.def keeps_nodes.def; blast)
+  have fits: node_fits t s' n = node_fits t s n for n
+    using kept arguments
+    by (simp add: node_fits.def keeps_nodes.def)
+  have able: blastable t s' n = blastable t s n for n
+    using kept
+    by (simp add: blastable.def keeps_nodes.def)
+  have named: entries_named s'
+    using fit kept entries telescope
+    by (simp add: fitting.def entries_named.def keeps_nodes.def)
+  have marked: (∀n. n ∈ abstracted s' ⇒ read (node_entries s') n ≠ 0) ∧
+      (∀n. n ∈ roots s' ⇒ n < Vector.size (terms s') ∧ blastable t s' n) ∧
+      (∀v n. read (node_of_atom s') v = Suc n ⇒ n < Vector.size (terms s') ∧ blastable t s' n)
+    using fit kept entries abstracting scheduling able
+    by (simp add: fitting.def keeps_nodes.def; blast)
+  show ?thesis
+    using fit kept telescope laid fits named marked
+    by (simp add: fitting.def keeps_nodes.def; blast)
+qed
+
+/// Appending an entry to a telescope appends its fit after the telescope.
+lemma fits_after_snoc:
+  shows fits_after t entries (xs ++ [e]) = (fits_after t entries xs && entry_fits t (Vector.push_list entries xs) e)
+proof (induct xs arbitrary: entries)
+  case (Nil entries')
+  show ?case
+    by simp
+next
+  case (Cons x rest entries')
+  show ?case
+    by (simp add: Cons.IH conjunction_assoc)
+qed
+
+/// Pushing an entry that fits after a fitting telescope continues it.
+lemma telescope_push:
+  assumes listed: entries = Vector.push_list Vector.empty telescope
+      and fitted: telescope_fits t telescope = True
+      and entry: entry_fits t entries e = True
+    shows Vector.push entries e = Vector.push_list Vector.empty (telescope ++ [e]) ∧
+      telescope_fits t (telescope ++ [e]) = True
+using listed fitted entry fits_after_snoc[of t Vector.empty telescope e]
+by (simp add: telescope_fits.def VectorLaws.push_list_append)
+
+/// Keeping the nodes is transitive.
+lemma keeps_nodes_trans:
+  assumes first: keeps_nodes s s1
+      and second: keeps_nodes s1 s2
+    shows keeps_nodes s s2
+using first second
+by (simp add: keeps_nodes.def)
+
+/// The fields of a state after its entry is recorded for a node: the nodes
+/// are kept, the entry is pushed onto the telescope and recorded as the
+/// node's, the roots are kept, and the node may join the abstracted nodes.
+lemma commit_fields:
+  fixes s : state
+    and n : ℕ
+    and e : Blast.entry
+    and result : translation
+  shows keeps_nodes s (commit s n e result) ∧ earlier (commit s n e result) = Vector.push (earlier s) e ∧
+    node_entries (commit s n e result) = Vector.set (node_entries s) n (Suc (Vector.size (earlier s))) ∧
+    roots (commit s n e result) = roots s ∧
+    ∀m. m ∈ abstracted (commit s n e result) ⇒ m ∈ abstracted s ∨ m = n
+proof -
+  let ?s1 = push_entry s e result
+  let ?s2 = with_node_entries (Vector.set (node_entries ?s1) n (Suc (Vector.size (earlier s)))) ?s1
+  let ?s3 = observe_entry ?s2 n e (wires result)
+  have pushed: keeps_nodes s ?s1 ∧ earlier ?s1 = Vector.push (earlier s) e ∧ node_entries ?s1 = node_entries s ∧
+      roots ?s1 = roots s ∧ abstracted ?s1 = abstracted s
+    by (cases (queue_gates (gate_count s) (Wire.encode (reverse (pending result))) (clauses s)))
+      (simp add: push_entry.def keeps_nodes.def)
+  have observed: keeps_nodes ?s2 ?s3 ∧ earlier ?s3 = earlier ?s2 ∧ node_entries ?s3 = node_entries ?s2 ∧
+      roots ?s3 = roots ?s2 ∧ (∀m. m ∈ abstracted ?s3 ⇒ m ∈ abstracted ?s2 ∨ m = n)
+    by (cases e) (auto simp: observe_entry.def keeps_nodes.def)
+  have linked: keeps_nodes ?s3 (link_node ?s3 n (Vector.size (earlier s)) (wires result)) ∧
+      earlier (link_node ?s3 n (Vector.size (earlier s)) (wires result)) = earlier ?s3 ∧
+      node_entries (link_node ?s3 n (Vector.size (earlier s)) (wires result)) = node_entries ?s3 ∧
+      roots (link_node ?s3 n (Vector.size (earlier s)) (wires result)) = roots ?s3 ∧
+      abstracted (link_node ?s3 n (Vector.size (earlier s)) (wires result)) = abstracted ?s3
+    by (cases (read (atoms ?s3) n == 0); simp add: link_node.def keeps_nodes.def)
+  show ?thesis
+    using pushed observed linked
+    by (simp add: commit.def keeps_nodes.def)
+qed
+
+/// Recording an entry naming a node's term as the node's keeps the entry
+/// of every blasted node naming its term.
+lemma commit_entries_named:
+  assumes named: entries_named s
+      and formed: VectorLaws.well_formed (earlier s)
+      and entries_formed: VectorLaws.well_formed (node_entries s)
+      and node: n < Vector.size (node_entries s)
+      and names: entry_node e = Just (read (terms s) n)
+    shows entries_named (commit s n e result)
+proof -
+  let ?s' = commit s n e result
+  let ?k = Vector.size (earlier s)
+  have fields: keeps_nodes s ?s' ∧ earlier ?s' = Vector.push (earlier s) e ∧
+      node_entries ?s' = Vector.set (node_entries s) n (Suc ?k)
+    using commit_fields
+    by blast
+  have entry_read: read (node_entries ?s') m = (if n == m then Suc ?k else read (node_entries s) m) for m
+    using fields read_set[OF entries_formed node, of (Suc ?k) m]
+    by simp
+  have Maybe.bind (Vector.get (earlier ?s') i) entry_node = Just (read (terms s) m)
+      if recorded: read (node_entries ?s') m = Suc i for m i
+  proof (cases (n == m))
+    case True
+    have index: i = ?k
+      using recorded entry_read[of m] True
+      by simp
+    have pushed: Vector.get (earlier ?s') i = Just e
+      using fields index VectorLaws.get_push[OF formed, of e i]
+      by simp
+    have same: read (terms s) m = read (terms s) n
+      using True
+      by simp
+    show ?thesis
+      using pushed names same
+      by simp
+  next
+    case False
+    have before: Maybe.bind (Vector.get (earlier s) i) entry_node = Just (read (terms s) m)
+      using recorded entry_read[of m] False named
+      by (simp add: entries_named.def)
+    obtain old where found: Vector.get (earlier s) i = Just old
+      using before
+      by (cases (Vector.get (earlier s) i)) auto
+    show ?thesis
+      using before found VectorLaws.get_push_kept[OF formed found, of e] fields
+      by simp
+  qed
+  then show ?thesis
+    using fields
+    by (simp add: entries_named.def keeps_nodes.def)
+qed
+
+/// **Recording a fitting entry for a node keeps the state fitting.**
+lemma commit_fitting:
+  assumes fit: fitting t s
+      and node: n < Vector.size (terms s)
+      and fitted: entry_fits t (earlier s) e = True
+      and names: entry_node e = Just (read (terms s) n)
+    shows fitting t (commit s n e result)
+proof -
+  let ?s' = commit s n e result
+  let ?k = Vector.size (earlier s)
+  have fields: keeps_nodes s ?s' ∧ earlier ?s' = Vector.push (earlier s) e ∧
+      node_entries ?s' = Vector.set (node_entries s) n (Suc ?k) ∧ roots ?s' = roots s ∧
+      (∀m. m ∈ abstracted ?s' ⇒ m ∈ abstracted s ∨ m = n)
+    by (rule commit_fields)
+  obtain telescope where listed: earlier s = Vector.push_list Vector.empty telescope
+                     and fitting_telescope: telescope_fits t telescope = True
+    using fit
+    by (simp add: fitting.def; blast)
+  have formed: VectorLaws.well_formed (earlier s)
+    using listed VectorLaws.well_formed_push_list[OF VectorLaws.well_formed_empty]
+    by simp
+  have entries_formed: VectorLaws.well_formed (node_entries s) ∧ Vector.size (node_entries s) = Vector.size (terms s)
+    using fit
+    by (simp add: fitting.def laid_out.def vectors_formed.def)
+  have entry_read: read (node_entries ?s') m = (if n == m then Suc ?k else read (node_entries s) m) for m
+    using fields read_set[of (node_entries s) n (Suc ?k) m] entries_formed node
+    by simp
+  have arguments: argument_nodes ?s' m = argument_nodes s m for m
+    using fields
+    by (simp add: keeps_nodes.def argument_nodes.def)
+  have laid: laid_out ?s'
+    using fit fields arguments entries_formed VectorLaws.well_formed_set
+    by (simp add: fitting.def laid_out.def vectors_formed.def keeps_nodes.def; blast)
+  have fits: node_fits t ?s' m = node_fits t s m for m
+    using fields arguments
+    by (simp add: node_fits.def keeps_nodes.def)
+  have able: blastable t ?s' m = blastable t s m for m
+    using fields
+    by (simp add: blastable.def keeps_nodes.def)
+  have named: entries_named ?s'
+    using commit_entries_named[of s n e result] fit formed entries_formed node names
+    by (simp add: fitting.def)
+  have grown: earlier ?s' = Vector.push_list Vector.empty (telescope ++ [e]) ∧
+      telescope_fits t (telescope ++ [e]) = True
+    using telescope_push[OF listed fitting_telescope] fitted listed fields
+    by simp
+  have abstracting: read (node_entries ?s') m ≠ 0 if member: m ∈ abstracted ?s' for m
+    using member fields entry_read[of m] fit
+    by (cases (n == m)) (auto simp: fitting.def)
+  show ?thesis
+    using fit fields laid fits able named grown abstracting
+    by (simp add: fitting.def keeps_nodes.def; blast)
+qed
+
+/// Registration keeps the state fitting.
+section Registration
+
+/// A node added for a term of the table, with the width of its sort, a
+/// shape that fits it and the nodes of its arguments, fits the table, and
+/// so does every node before it.
+lemma add_node_fits:
+  assumes fit: fitting t s
+      and inside: u < size t
+      and sized: width = sort_width (sort_of t u)
+      and kind: form = node_shape t u ∨ form = Opaque ∧ bit_vector_sort (sort_of t u) = True
+      and arguments: [read (terms s) m | m ← operand_nodes] = (if opaque_shape form then [] else arguments_of t u)
+      and listed: ∀m. m ∈ operand_nodes ⇒ m < Vector.size (terms s)
+      and node: n < Suc (Vector.size (terms s))
+    shows node_fits t (add_node s u form operand_nodes width) n
+proof -
+  have laid: laid_out s
+    using fit
+    by (simp add: fitting.def)
+  show ?thesis
+  proof (cases (n < Vector.size (terms s)))
+    case True
+    have before: node_fits t s n
+      using fit True
+      by (simp add: fitting.def)
+    show ?thesis
+      using before add_node_kept[OF laid True, of u form operand_nodes width]
+      by (simp add: node_fits.def)
+  next
+    case False
+    have last: n = Vector.size (terms s)
+      using node False
+      by omega
+    obtain grown where grown: grown = add_node s u form operand_nodes width
+      by blast
+    have added: Vector.get (shapes grown) n = Just form ∧ read (terms grown) n = u ∧ read (widths grown) n = width ∧
+        [read (terms grown) m | m ← argument_nodes grown n] = (if opaque_shape form then [] else arguments_of t u)
+      using last grown add_node_added[OF laid listed, of u form width] arguments
+      by simp
+    have fits: node_fits t grown n
+      using added inside sized kind
+      by (simp add: node_fits.def; blast)
+    show ?thesis
+      using fits grown
+      by simp
+  qed
+qed
+
+/// Adding a node that fits the table, as in [`add_node_fits`], keeps the
+/// state fitting: the new node has no entry and is neither abstracted,
+/// scheduled nor the node of an atom.
+lemma add_node_fitting:
+  assumes fit: fitting t s
+      and inside: u < size t
+      and sized: width = sort_width (sort_of t u)
+      and kind: form = node_shape t u ∨ form = Opaque ∧ bit_vector_sort (sort_of t u) = True
+      and arguments: [read (terms s) m | m ← operand_nodes] = (if opaque_shape form then [] else arguments_of t u)
+      and listed: ∀m. m ∈ operand_nodes ⇒ m < Vector.size (terms s)
+    shows fitting t (add_node s u form operand_nodes width)
+proof -
+  let ?s' = add_node s u form operand_nodes width
+  have laid: laid_out s
+    using fit
+    by (simp add: fitting.def)
+  have formed: vectors_formed s
+    using laid
+    by (simp add: laid_out.def)
+  have count: Vector.size (terms ?s') = Suc (Vector.size (terms s))
+    using add_node_fields
+    by simp
+  have fits: ∀n < Vector.size (terms ?s'). node_fits t ?s' n
+    using add_node_fits[OF fit inside sized kind arguments listed] count
+    by simp
+  have well_entries: VectorLaws.well_formed (node_entries s) ∧ Vector.size (node_entries s) = Vector.size (terms s)
+    using formed
+    by (simp add: vectors_formed.def)
+  have entry: read (node_entries ?s') n = read (node_entries s) n for n
+    using add_node_fields read_push_zero[of (node_entries s) n] well_entries
+    by simp
+  have entered: n < Vector.size (terms s) if code: read (node_entries s) n ≠ 0 for n
+  proof (cases (n < Vector.size (terms s)))
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    have beyond: Vector.size (node_entries s) ≤ n
+      using False well_entries
+      by omega
+    show ?thesis
+      using read_beyond[of (node_entries s) n] beyond well_entries code
+      by simp
+  qed
+  have kept: n < Vector.size (terms s) ⇒ read (terms ?s') n = read (terms s) n ∧
+      blastable t ?s' n = blastable t s n for n
+    using add_node_kept[OF laid, of n u form operand_nodes width]
+    by (simp add: blastable.def)
+  have named: entries_named ?s'
+    using fit entry entered kept add_node_fields
+    by (simp add: fitting.def entries_named.def; fastforce)
+  have grown: n < Vector.size (terms ?s') ∧ blastable t ?s' n
+      if before: n < Vector.size (terms s) ∧ blastable t s n for n
+  proof -
+    have below: n < Vector.size (terms s)
+      using before
+      by blast
+    have bound: n < Vector.size (terms ?s')
+      using below count
+      by omega
+    show ?thesis
+      using bound before kept[of n]
+      by simp
+  qed
+  have scheduled: ∀n. n ∈ roots ?s' ⇒ n < Vector.size (terms ?s') ∧ blastable t ?s' n
+    using fit grown add_node_fields
+    by (simp add: fitting.def)
+  have atomic: ∀v n. read (node_of_atom ?s') v = Suc n ⇒ n < Vector.size (terms ?s') ∧ blastable t ?s' n
+    using fit grown add_node_fields
+    by (simp add: fitting.def; blast)
+  show ?thesis
+    using fit add_node_laid_out[OF laid listed] fits named entry scheduled atomic add_node_fields
+    by (simp add: fitting.def)
+qed
+
+/// The nodes of registered terms are nodes whose terms are those terms.
+lemma registered_nodes:
+  assumes laid: laid_out s
+    shows (∀a. a ∈ xs ⇒ read (node_of_term s) a ≠ 0) ⇒
+      [read (terms s) m | m ← [read (node_of_term s) a - 1 | a ← xs]] = xs ∧
+      (∀m. m ∈ [read (node_of_term s) a - 1 | a ← xs] ⇒ m < Vector.size (terms s))
+proof (induct xs)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons a rest)
+  show ?case
+  proof
+    assume registered: ∀b. b ∈ a # rest ⇒ read (node_of_term s) b ≠ 0
+    have code: read (node_of_term s) a ≠ 0
+      using registered
+      by simp
+    have found: read (node_of_term s) a = Suc (read (node_of_term s) a - 1)
+      using code
+      by omega
+    have recording: ∀w k. read (node_of_term s) w = Suc k ⇒ k < Vector.size (terms s) ∧ read (terms s) k = w
+      using laid
+      by (simp add: laid_out.def)
+    have recorded: read (node_of_term s) a - 1 < Vector.size (terms s) ∧
+        read (terms s) (read (node_of_term s) a - 1) = a
+      using recording found
+      by blast
+    have later: ∀b. b ∈ rest ⇒ read (node_of_term s) b ≠ 0
+      using registered
+      by simp
+    show [read (terms s) m | m ← [read (node_of_term s) b - 1 | b ← a # rest]] = a # rest ∧
+        (∀m. m ∈ [read (node_of_term s) b - 1 | b ← a # rest] ⇒ m < Vector.size (terms s))
+      using Cons.hyps later recorded
+      by simp
+  qed
+qed
+
+/// The codes of registered terms are all nonzero.
+lemma registered_codes:
+  shows (∀a. a ∈ xs ⇒ read codes a ≠ 0) ⇒ allb (λcode. notb (code == 0)) [read codes a | a ← xs] = True
+by (induct xs) auto
+
+/// Registering a term of the table whose arguments are registered, with
+/// the width of its sort, a shape that fits it and its arguments unless the
+/// shape is opaque, keeps the state fitting. A term registered before
+/// leaves the state unchanged.
+lemma register_fitting:
+  assumes fit: fitting t s
+      and inside: u < size t
+      and sized: width = sort_width (sort_of t u)
+      and kind: form = node_shape t u ∨ form = Opaque ∧ bit_vector_sort (sort_of t u) = True
+      and arguments: argument_terms = (if opaque_shape form then [] else arguments_of t u)
+      and registered: ∀a. a ∈ argument_terms ⇒ read (node_of_term s) a ≠ 0
+    shows fitting t (register s u form argument_terms width)
+proof (cases (read (node_of_term s) u == 0))
+  case False
+  show ?thesis
+    using fit False
+    by (simp add: register.def)
+next
+  case True
+  have laid: laid_out s
+    using fit
+    by (simp add: fitting.def)
+  have nodes: [read (terms s) m | m ← [read (node_of_term s) a - 1 | a ← argument_terms]] = argument_terms ∧
+      (∀m. m ∈ [read (node_of_term s) a - 1 | a ← argument_terms] ⇒ m < Vector.size (terms s))
+    using registered_nodes[OF laid, of argument_terms] registered
+    by blast
+  have all: allb (λcode. notb (code == 0)) [read (node_of_term s) a | a ← argument_terms] = True
+    using registered_codes[of argument_terms (node_of_term s)] registered
+    by blast
+  have added: fitting t (add_node s u form [read (node_of_term s) a - 1 | a ← argument_terms] width)
+    using add_node_fitting[OF fit inside sized kind] nodes arguments
+    by simp
+  show ?thesis
+    using added all True
+    by (simp add: register.def list.map_compose compose_eq)
+qed
+
+/// The node recorded for a term of a fitting state is a node of that term,
+/// and it may be blasted when the table gives the term a shape that is not
+/// opaque.
+lemma recorded_blastable:
+  assumes fit: fitting t s
+      and found: read (node_of_term s) u = Suc n
+      and shaped: opaque_shape (node_shape t u) = False
+    shows n < Vector.size (terms s) ∧ read (terms s) n = u ∧ blastable t s n
+proof -
+  have recorded: n < Vector.size (terms s) ∧ read (terms s) n = u
+    using fit found
+    by (simp add: fitting.def laid_out.def; blast)
+  have fits: node_fits t s n
+    using fit recorded
+    by (simp add: fitting.def)
+  have able: blastable t s n
+    using fits recorded shaped
+    by (simp add: node_fits.def blastable.def; auto)
+  show ?thesis
+    using recorded able
+    by blast
+qed
+
+/// Recording the atom of the node `n` sets the node's atom and the node of
+/// the atom's variable, keeping the nodes' terms, shapes, arguments, widths
+/// and entries, and the telescope; it may schedule only the node.
+lemma register_atom_fields:
+  assumes found: read (node_of_term s) u = Suc n
+    shows terms (register_atom s u variable) = terms s ∧ shapes (register_atom s u variable) = shapes s ∧
+      first_operands (register_atom s u variable) = first_operands s ∧
+      operand_counts (register_atom s u variable) = operand_counts s ∧
+      operands (register_atom s u variable) = operands s ∧ widths (register_atom s u variable) = widths s ∧
+      node_entries (register_atom s u variable) = node_entries s ∧
+      node_of_term (register_atom s u variable) = node_of_term s ∧
+      earlier (register_atom s u variable) = earlier s ∧
+      abstracted (register_atom s u variable) = abstracted s ∧
+      atoms (register_atom s u variable) = Vector.set (atoms s) n (Suc variable) ∧
+      node_of_atom (register_atom s u variable) =
+        Vector.set (Growth.cover (node_of_atom s) variable 0) variable (Suc n) ∧
+      ∀m. m ∈ roots (register_atom s u variable) ⇒ m ∈ roots s ∨ m = n
+using found
+by (simp add: register_atom.def; auto)
+
+/// Recording the atom of a term that the table gives a shape that is not
+/// opaque keeps the state fitting; an unregistered term is ignored.
+lemma register_atom_fitting:
+  assumes fit: fitting t s
+      and shaped: opaque_shape (node_shape t u) = False
+    shows fitting t (register_atom s u variable)
+proof (cases (read (node_of_term s) u == 0))
+  case True
+  show ?thesis
+    using fit True
+    by (simp add: register_atom.def)
+next
+  case False
+  obtain n where found: read (node_of_term s) u = Suc n
+    using False
+    by (cases (read (node_of_term s) u)) auto
+  let ?s' = register_atom s u variable
+  have node: n < Vector.size (terms s) ∧ read (terms s) n = u ∧ blastable t s n
+    using recorded_blastable[OF fit found shaped]
+    by blast
+  have fields: terms ?s' = terms s ∧ shapes ?s' = shapes s ∧ first_operands ?s' = first_operands s ∧
+      operand_counts ?s' = operand_counts s ∧ operands ?s' = operands s ∧ widths ?s' = widths s ∧
+      node_entries ?s' = node_entries s ∧ node_of_term ?s' = node_of_term s ∧ earlier ?s' = earlier s ∧
+      abstracted ?s' = abstracted s ∧ atoms ?s' = Vector.set (atoms s) n (Suc variable) ∧
+      node_of_atom ?s' = Vector.set (Growth.cover (node_of_atom s) variable 0) variable (Suc n) ∧
+      ∀m. m ∈ roots ?s' ⇒ m ∈ roots s ∨ m = n
+    using register_atom_fields[OF found, of variable]
+    by blast
+  have formed: vectors_formed s
+    using fit
+    by (simp add: fitting.def laid_out.def)
+  have well_atoms: VectorLaws.well_formed (atoms s) ∧ VectorLaws.well_formed (node_of_atom s)
+    using formed
+    by (simp add: vectors_formed.def)
+  have formed': vectors_formed ?s'
+    using formed fields VectorLaws.well_formed_set Growth.well_formed_cover
+    by (simp add: vectors_formed.def)
+  have arguments: argument_nodes ?s' m = argument_nodes s m for m
+    using fields
+    by (simp add: argument_nodes.def)
+  have able: blastable t ?s' m = blastable t s m for m
+    using fields
+    by (simp add: blastable.def)
+  have atomic: m < Vector.size (terms s) ∧ blastable t s m if code: read (node_of_atom ?s') v = Suc m for v m
+  proof (cases (variable == v))
+    case True
+    have last: m = n
+      using code fields read_cover_set[of (node_of_atom s) variable (Suc n) v] well_atoms True
+      by simp
+    show ?thesis
+      using last node
+      by simp
+  next
+    case False
+    have before: read (node_of_atom s) v = Suc m
+      using code fields read_cover_set[of (node_of_atom s) variable (Suc n) v] well_atoms False
+      by simp
+    show ?thesis
+      using fit before
+      by (simp add: fitting.def; blast)
+  qed
+  have scheduled: m < Vector.size (terms s) ∧ blastable t s m if member: m ∈ roots ?s' for m
+    using fit fields node member
+    by (simp add: fitting.def; blast)
+  have fits: node_fits t ?s' m = node_fits t s m for m
+    using fields arguments
+    by (simp add: node_fits.def)
+  have laid: laid_out ?s'
+    using fit fields formed' arguments
+    by (simp add: fitting.def laid_out.def; blast)
+  have named: entries_named ?s'
+    using fit fields
+    by (simp add: fitting.def entries_named.def)
+  show ?thesis
+    using fit fields laid fits named able atomic scheduled
+    by (simp add: fitting.def; blast)
+qed
+
+/// Scheduling and reports keep the state fitting.
+section Scheduling
+
+/// Scheduling a node that may be blasted keeps the state fitting.
+lemma schedule_fitting:
+  assumes fit: fitting t s
+      and node: n < Vector.size (terms s)
+      and able: blastable t s n
+    shows fitting t (with_roots (n # roots s) s)
+proof -
+  let ?s' = with_roots (n # roots s) s
+  have arguments: argument_nodes ?s' m = argument_nodes s m for m
+    by (simp add: argument_nodes.def)
+  have laid: laid_out ?s'
+    using fit arguments
+    by (simp add: fitting.def laid_out.def vectors_formed.def; blast)
+  have fits: node_fits t ?s' m = node_fits t s m for m
+    using arguments
+    by (simp add: node_fits.def)
+  have kept: blastable t ?s' m = blastable t s m for m
+    by (simp add: blastable.def)
+  have named: entries_named ?s'
+    using fit
+    by (simp add: fitting.def entries_named.def)
+  show ?thesis
+    using fit laid fits kept named node able
+    by (simp add: fitting.def; blast)
+qed
+
+/// Recording the value of a reported literal keeps the state fitting: the
+/// node it may schedule is the node of an atom, which may be blasted.
+lemma assign_fitting:
+  assumes fit: fitting t s
+    shows fitting t (assign s literal)
+proof -
+  have valued: fitting t (with_values x s) for x
+    using fitting_keeps[OF fit, of (with_values x s)]
+    by (simp add: keeps_nodes.def)
+  have recording: ∀v k. read (node_of_atom s) v = Suc k ⇒ k < Vector.size (terms s) ∧ blastable t s k
+    using fit
+    by (simp add: fitting.def)
+  have scheduled: fitting t (with_roots (read (node_of_atom s) v - 1 # roots (with_values x s)) (with_values x s))
+      if code: read (node_of_atom s) v ≠ 0 for x v
+  proof -
+    have found: read (node_of_atom s) v = Suc (read (node_of_atom s) v - 1)
+      using code
+      by omega
+    have node: read (node_of_atom s) v - 1 < Vector.size (terms s) ∧ blastable t s (read (node_of_atom s) v - 1)
+      using recording found
+      by blast
+    show ?thesis
+      using schedule_fitting[OF valued[of x]] node
+      by (simp add: blastable.def)
+  qed
+  show ?thesis
+    using valued scheduled
+    by (simp add: assign.def; auto)
+qed
+
+/// Blasting keeps the state fitting.
+section Blasting
+
+/// The arguments of a node are all blasted when none is the first
+/// unblasted one.
+lemma first_unblasted_none:
+  shows first_unblasted s xs = Nothing ⇒ ∀m. m ∈ xs ⇒ read (node_entries s) m ≠ 0
+by (induct xs) (auto simp: blasted_node.def)
+
+/// The first unblasted node of a list is a member of it.
+lemma first_unblasted_member:
+  assumes first: first_unblasted s xs = Just m
+    shows m ∈ xs
+using first
+by (induct xs) auto
+
+/// A node that has a telescope entry is a node of the state.
+lemma node_entry_node:
+  assumes laid: laid_out s
+      and entry: node_entry s n start = Just e
+    shows n < Vector.size (terms s)
+proof (cases (n < Vector.size (terms s)))
+  case True
+  then show ?thesis
+    by simp
+next
+  case False
+  have shapes_formed: VectorLaws.well_formed (shapes s) ∧ Vector.size (shapes s) = Vector.size (terms s)
+    using laid
+    by (simp add: laid_out.def vectors_formed.def)
+  have beyond: Vector.size (terms s) ≤ n
+    using False
+    by omega
+  have missing: Vector.get (shapes s) n = Nothing
+    using VectorLaws.get_none_iff[of (shapes s) n] shapes_formed beyond
+    by simp
+  show ?thesis
+    using entry missing
+    by (simp add: node_entry.def)
+qed
+
+/// Refusing a circuit and stopping keep the nodes, entries and telescope.
+lemma halt_keeps:
+  shows keeps_nodes s (with_exhausted True s) ∧ keeps_nodes s (refuse s) ∧
+    node_entries (refuse s) = node_entries s ∧ earlier (refuse s) = earlier s ∧
+    abstracted (refuse s) = abstracted s ∧ roots (refuse s) = roots s
+by (simp add: refuse.def keeps_nodes.def)
+
+/// A property of a state that holds once blasting stops, once a circuit
+/// is refused, and once any entry of the node is committed holds after the
+/// node is blasted.
+lemma blast_node_preserves:
+  assumes stopped: P (with_exhausted True s)
+      and refused: P (refuse s)
+      and committed: ∀e result. node_entry s n start = Just e ⇒ P (commit s n e result)
+    shows P (fst (blast_node s n start))
+proof (cases (node_entry s n start))
+  case Nothing
+  then show ?thesis
+    using stopped
+    by (simp add: blast_node.def)
+next
+  case (Just e)
+  have entry: node_entry s n start = Just e
+    using Just
+    by simp
+  show ?thesis
+  proof (cases (blast_entry (Limits (wire_budget s) 0) (earlier s) (known s) (frontier_wire s) e))
+    case Nothing
+    then show ?thesis
+      using entry stopped
+      by (simp add: blast_node.def)
+  next
+    case (Just result)
+    have blasted: blast_entry (Limits (wire_budget s) 0) (earlier s) (known s) (frontier_wire s) e = Just result
+      using Just
+      by simp
+    have done: P (commit s n e result)
+      using committed entry
+      by blast
+    show ?thesis
+    proof (cases (wired s n start result))
+      case True
+      then show ?thesis
+        using entry blasted done
+        by (simp add: blast_node.def)
+    next
+      case False
+      then show ?thesis
+        using entry blasted refused
+        by (simp add: blast_node.def)
+    qed
+  qed
+qed
+
+/// Blasting a node keeps the nodes.
+lemma blast_node_keeps:
+  fixes s : state
+    and n start : ℕ
+  shows keeps_nodes s (fst (blast_node s n start))
+proof -
+  have committed: keeps_nodes s (commit s n e result) for e result
+    using commit_fields[of s n e result]
+    by blast
+  show ?thesis
+    using blast_node_preserves[of (keeps_nodes s) s n start] halt_keeps[of s] committed
+    by blast
+qed
+
+/// Blasting a blastable node whose arguments are blasted keeps the state
+/// fitting: its entry fits the table, and a refused or failed circuit only
+/// stops blasting.
+lemma blast_node_fitting:
+  assumes fit: fitting t s
+      and able: blastable t s n
+      and ready: first_unblasted s (argument_nodes s n) = Nothing
+    shows fitting t (fst (blast_node s n start))
+proof -
+  have halted: fitting t (with_exhausted True s) ∧ fitting t (refuse s)
+    using fitting_keeps[OF fit, of (with_exhausted True s)] fitting_keeps[OF fit, of (refuse s)] halt_keeps[of s]
+    by (simp add: keeps_nodes.def)
+  have committed: fitting t (commit s n e result) if entry: node_entry s n start = Just e for e result
+  proof -
+    have laid: laid_out s
+      using fit
+      by (simp add: fitting.def)
+    have node: n < Vector.size (terms s)
+      by (rule node_entry_node[OF laid entry])
+    have fits: node_fits t s n ∧ entries_named s
+      using fit node
+      by (simp add: fitting.def)
+    have entered: entry_fits t (earlier s) e = True ∧ entry_node e = Just (read (terms s) n)
+      using node_entry_fits[of t s n start e] fits able first_unblasted_none[of s (argument_nodes s n)] ready entry
+      by blast
+    show ?thesis
+      using commit_fitting[OF fit node] entered
+      by blast
+  qed
+  show ?thesis
+    using blast_node_preserves[of (fitting t) s n start] halted committed
+    by blast
+qed
+
+/// The arguments of a node that the table gives a shape that is not opaque
+/// are bit-vector terms.
+lemma shaped_argument_sorted:
+  assumes shaped: opaque_shape (node_shape t u) = False
+      and member: a ∈ arguments_of t u
+    shows bit_vector_sort (sort_of t a) = True
+proof (cases (node_shape t u))
+  case Opaque
+  then show ?thesis
+    using shaped
+    by simp
+next
+  case (Application f)
+  obtain word_sizes where typed: traverse (λb. word_width (sort_of t b)) (arguments_of t u) = Just word_sizes
+    using typed_application_parts node_shape_application[OF Application]
+    by blast
+  have present: word_width (sort_of t a) ≠ Nothing
+    using traverse_eq_nothing[of (λb. word_width (sort_of t b)) (arguments_of t u)] typed member
+    by auto
+  show ?thesis
+    using present
+    by (cases (sort_of t a)) auto
+next
+  case Equality
+  obtain b c w where pair: arguments_of t u = [b; c]
+                 and left: sort_of t b = BitVector w
+                 and right: sort_of t c = BitVector w
+    using typed_equation_parts node_shape_equality[OF Equality]
+    by blast
+  show ?thesis
+    using member pair left right
+    by auto
+qed
+
+/// Every argument node of a node of a fitting state is a node that may be
+/// blasted: an opaque node has no argument nodes, and the arguments of any
+/// other node are bit-vector terms.
+lemma argument_blastable:
+  assumes fit: fitting t s
+      and node: n < Vector.size (terms s)
+      and member: m ∈ argument_nodes s n
+    shows m < Vector.size (terms s) ∧ blastable t s m
+proof -
+  let ?u = read (terms s) n
+  have bound: m < Vector.size (terms s)
+    using fit node member
+    by (simp add: fitting.def laid_out.def; blast)
+  obtain form where kind: form = node_shape t ?u ∨ form = Opaque ∧ bit_vector_sort (sort_of t ?u) = True
+                and arguments: [read (terms s) k | k ← argument_nodes s n] =
+                    (if opaque_shape form then [] else arguments_of t ?u)
+    using fit node
+    by (simp add: fitting.def node_fits.def; blast)
+  have listed: read (terms s) m ∈ [read (terms s) k | k ← argument_nodes s n]
+    using member
+    by auto
+  have shaped: opaque_shape form = False ∧ read (terms s) m ∈ arguments_of t ?u
+    using listed arguments
+    by (cases (opaque_shape form)) auto
+  have typed: opaque_shape (node_shape t ?u) = False
+    using kind shaped
+    by auto
+  have sorted: bit_vector_sort (sort_of t (read (terms s) m)) = True
+    using shaped_argument_sorted[OF typed] shaped
+    by blast
+  show ?thesis
+    using bound sorted
+    by (simp add: blastable.def)
+qed
+
+/// Blasting the cones of a stack of nodes that may be blasted keeps the
+/// state fitting: the argument pushed before a node is a node that may be
+/// blasted, and a node is blasted only once its arguments are.
+lemma blast_cone_fitting:
+  assumes fit: fitting t s
+      and stacked: ∀n. n ∈ stack ⇒ n < Vector.size (terms s) ∧ blastable t s n
+    shows fitting t (fst (blast_cone fuel stack s next))
+using fit stacked
+proof (induct fuel arbitrary: stack s next)
+  case (Zero stack' current next')
+  have fitted: fitting t current
+    using Zero.prems
+    by blast
+  show ?case
+    using fitting_keeps[OF fitted, of (with_exhausted True current)] halt_keeps[of current]
+    by (simp add: keeps_nodes.def)
+next
+  case (Suc spent stack' current next')
+  have fitted: fitting t current
+    using Suc.prems
+    by blast
+  have later: fitting t (fst (blast_cone spent stack'' state next''))
+      if fitted': fitting t state
+     and stacked'': ∀k. k ∈ stack'' ⇒ k < Vector.size (terms state) ∧ blastable t state k
+     for stack'' state next''
+    using Suc.IH fitted' stacked''
+    by blast
+  show ?case
+  proof (cases stack')
+    case Nil
+    then show ?thesis
+      using fitted
+      by simp
+  next
+    case (Cons n rest)
+    have top: n < Vector.size (terms current) ∧ blastable t current n ∧
+        ∀k. k ∈ rest ⇒ k < Vector.size (terms current) ∧ blastable t current k
+      using Suc.prems Cons
+      by simp
+    obtain state after where blasted: blast_node current n next' = (state, after)
+      by (cases (blast_node current n next')) simp
+    have stepped: fitting t (fst (blast_cone spent rest state after))
+        if ready: first_unblasted current (argument_nodes current n) = Nothing
+    proof -
+      have advanced: fitting t state
+        using blast_node_fitting[OF fitted, of n next'] top ready blasted
+        by simp
+      have kept: keeps_nodes current state
+        using blast_node_keeps[of current n next'] blasted
+        by simp
+      have rest_kept: ∀k. k ∈ rest ⇒ k < Vector.size (terms state) ∧ blastable t state k
+        using top kept
+        by (simp add: keeps_nodes.def blastable.def)
+      show ?thesis
+        by (rule later[OF advanced rest_kept])
+    qed
+    have pushed: fitting t (fst (blast_cone spent (m # n # rest) current next'))
+        if first: first_unblasted current (argument_nodes current n) = Just m for m
+    proof -
+      have argument: m < Vector.size (terms current) ∧ blastable t current m
+        using argument_blastable[OF fitted] top first_unblasted_member[OF first]
+        by blast
+      have stack_fits: ∀k. k ∈ m # n # rest ⇒ k < Vector.size (terms current) ∧ blastable t current k
+        using argument top
+        by simp
+      show ?thesis
+        by (rule later[OF fitted stack_fits])
+    qed
+    have skipped: fitting t (fst (blast_cone spent rest current next'))
+      using later[OF fitted] top
+      by blast
+    show ?thesis
+    proof (cases (first_unblasted current (argument_nodes current n)))
+      case Nothing
+      then show ?thesis
+        using Cons fitted skipped stepped blasted
+        by auto
+    next
+      case (Just m)
+      then show ?thesis
+        using Cons fitted skipped pushed
+        by auto
+    qed
+  qed
+qed
+
+/// Blasting the cones of the scheduled roots keeps the state fitting.
+lemma blast_roots_fitting:
+  assumes fit: fitting t s
+    shows fitting t (fst (blast_roots s start))
+proof -
+  have cleared: fitting t (with_roots [] s)
+    using fitting_keeps[OF fit, of (with_roots [] s)]
+    by (simp add: keeps_nodes.def)
+  have scheduled: ∀n. n ∈ roots s ⇒ n < Vector.size (terms (with_roots [] s)) ∧ blastable t (with_roots [] s) n
+    using fit
+    by (simp add: fitting.def blastable.def)
+  show ?thesis
+    using blast_cone_fitting[of t (with_roots [] s)] cleared scheduled
+    by (simp add: blast_roots.def)
+qed
+
+/// Refinement and the final check keep the state fitting.
+section Refinement
+
+/// Pushing an entry that fits the table onto the telescope keeps the state
+/// fitting.
+lemma push_entry_fitting:
+  assumes fit: fitting t s
+      and fitted: entry_fits t (earlier s) e = True
+    shows fitting t (push_entry s e result)
+proof -
+  let ?s' = push_entry s e result
+  have fields: keeps_nodes s ?s' ∧ earlier ?s' = Vector.push (earlier s) e ∧ node_entries ?s' = node_entries s ∧
+      roots ?s' = roots s ∧ abstracted ?s' = abstracted s
+    by (cases (queue_gates (gate_count s) (Wire.encode (reverse (pending result))) (clauses s)))
+      (simp add: push_entry.def keeps_nodes.def)
+  obtain telescope where listed: earlier s = Vector.push_list Vector.empty telescope
+                     and fitting_telescope: telescope_fits t telescope = True
+    using fit
+    by (simp add: fitting.def; blast)
+  have formed: VectorLaws.well_formed (earlier s)
+    using listed VectorLaws.well_formed_push_list[OF VectorLaws.well_formed_empty]
+    by simp
+  have kept_entry: Maybe.bind (Vector.get (earlier ?s') i) entry_node = Just u
+      if before: Maybe.bind (Vector.get (earlier s) i) entry_node = Just u for i u
+  proof -
+    obtain old where found: Vector.get (earlier s) i = Just old
+      using before
+      by (cases (Vector.get (earlier s) i)) auto
+    show ?thesis
+      using before found VectorLaws.get_push_kept[OF formed found, of e] fields
+      by simp
+  qed
+  have named: entries_named ?s'
+    using fit fields kept_entry
+    by (simp add: fitting.def entries_named.def keeps_nodes.def; blast)
+  have grown: earlier ?s' = Vector.push_list Vector.empty (telescope ++ [e]) ∧
+      telescope_fits t (telescope ++ [e]) = True
+    using telescope_push[OF listed fitting_telescope] fitted listed fields
+    by simp
+  have arguments: argument_nodes ?s' m = argument_nodes s m for m
+    using fields
+    by (simp add: keeps_nodes.def argument_nodes.def)
+  have laid: laid_out ?s'
+    using fit fields arguments
+    by (simp add: fitting.def laid_out.def vectors_formed.def keeps_nodes.def; blast)
+  have fits: node_fits t ?s' m = node_fits t s m for m
+    using fields arguments
+    by (simp add: node_fits.def keeps_nodes.def)
+  have able: blastable t ?s' m = blastable t s m for m
+    using fields
+    by (simp add: blastable.def keeps_nodes.def)
+  show ?thesis
+    using fit fields laid fits able named grown
+    by (simp add: fitting.def keeps_nodes.def; blast)
+qed
+
+/// A property of a state that holds once refinement stops, once a circuit
+/// is refused, and once the node's refinement entry is pushed holds after
+/// the node is refined.
+lemma refine_node_preserves:
+  assumes stopped: P (with_exhausted True s)
+      and refused: P (refuse s)
+      and pushed: ∀result. P (push_entry s (Blast.Refine (read (node_entries s) n - 1) start) result)
+    shows P (fst (refine_node s n start))
+proof (cases (blast_entry (Limits (wire_budget s) 0) (earlier s) (known s) (frontier_wire s)
+    (Blast.Refine (read (node_entries s) n - 1) start)))
+  case Nothing
+  then show ?thesis
+    using stopped
+    by (simp add: refine_node.def)
+next
+  case (Just result)
+  have done: P (push_entry s (Blast.Refine (read (node_entries s) n - 1) start) result)
+    using pushed
+    by blast
+  show ?thesis
+  proof (cases (start ≤? next_wire result))
+    case True
+    then show ?thesis
+      using Just done
+      by (simp add: refine_node.def)
+  next
+    case False
+    then show ?thesis
+      using Just refused
+      by (simp add: refine_node.def)
+  qed
+qed
+
+/// Refining a node keeps the nodes and their entries.
+lemma refine_node_keeps:
+  fixes s : state
+    and n start : ℕ
+  shows keeps_nodes s (fst (refine_node s n start)) ∧ node_entries (fst (refine_node s n start)) = node_entries s
+proof -
+  have pushed: keeps_nodes s (push_entry s e result) ∧ node_entries (push_entry s e result) = node_entries s
+      for e result
+    by (cases (queue_gates (gate_count s) (Wire.encode (reverse (pending result))) (clauses s)))
+      (simp add: push_entry.def keeps_nodes.def)
+  have halted: keeps_nodes s (with_exhausted True s) ∧ keeps_nodes s (refuse s) ∧
+      node_entries (refuse s) = node_entries s
+    using halt_keeps[of s]
+    by blast
+  show ?thesis
+    using refine_node_preserves[of (λstate. keeps_nodes s state ∧ node_entries state = node_entries s) s n start]
+      pushed halted
+    by simp
+qed
+
+/// Refining a blasted node keeps the state fitting: its refinement entry
+/// names the node's entry, which is in the telescope.
+lemma refine_node_fitting:
+  assumes fit: fitting t s
+      and blasted: read (node_entries s) n ≠ 0
+    shows fitting t (fst (refine_node s n start))
+proof -
+  let ?k = read (node_entries s) n - 1
+  have halted: fitting t (with_exhausted True s) ∧ fitting t (refuse s)
+    using fitting_keeps[OF fit, of (with_exhausted True s)] fitting_keeps[OF fit, of (refuse s)] halt_keeps[of s]
+    by (simp add: keeps_nodes.def)
+  have found: read (node_entries s) n = Suc ?k
+    using blasted
+    by omega
+  have naming: ∀m i. read (node_entries s) m = Suc i ⇒
+      Maybe.bind (Vector.get (earlier s) i) entry_node = Just (read (terms s) m)
+    using fit
+    by (simp add: fitting.def entries_named.def)
+  have named: Maybe.bind (Vector.get (earlier s) ?k) entry_node = Just (read (terms s) n)
+    using naming found
+    by blast
+  obtain old where present: Vector.get (earlier s) ?k = Just old
+    using named
+    by (cases (Vector.get (earlier s) ?k)) auto
+  obtain telescope where listed: earlier s = Vector.push_list Vector.empty telescope
+    using fit
+    by (simp add: fitting.def; blast)
+  have formed: VectorLaws.well_formed (earlier s)
+    using listed VectorLaws.well_formed_push_list[OF VectorLaws.well_formed_empty]
+    by simp
+  have not_beyond: ¬ Vector.size (earlier s) ≤ ?k
+    using VectorLaws.get_none_iff[OF formed, of ?k] present
+    by simp
+  have index: ?k < Vector.size (earlier s)
+    using not_beyond
+    by omega
+  have fitted: entry_fits t (earlier s) (Blast.Refine ?k start) = True
+    using index
+    by simp
+  have pushed: fitting t (push_entry s (Blast.Refine ?k start) result) for result
+    by (rule push_entry_fitting[OF fit fitted])
+  show ?thesis
+    using refine_node_preserves[of (fitting t) s n start] halted pushed
+    by blast
+qed
+
+/// Abstracting only blasted nodes keeps the state fitting.
+lemma abstract_fitting:
+  assumes fit: fitting t s
+      and blasted: ∀m. m ∈ abstracting ⇒ read (node_entries s) m ≠ 0
+    shows fitting t (with_abstracted abstracting s)
+proof -
+  have arguments: argument_nodes (with_abstracted abstracting s) m = argument_nodes s m for m
+    by (simp add: argument_nodes.def)
+  have laid: laid_out (with_abstracted abstracting s)
+    using fit arguments
+    by (simp add: fitting.def laid_out.def vectors_formed.def; blast)
+  have fits: node_fits t (with_abstracted abstracting s) m = node_fits t s m for m
+    using arguments
+    by (simp add: node_fits.def)
+  have able: blastable t (with_abstracted abstracting s) m = blastable t s m for m
+    by (simp add: blastable.def)
+  have named: entries_named (with_abstracted abstracting s)
+    using fit
+    by (simp add: fitting.def entries_named.def)
+  show ?thesis
+    using fit laid fits able named blasted
+    by (simp add: fitting.def; blast)
+qed
+
+/// Refining the violated nodes of a list keeps the state fitting when the
+/// listed nodes and the nodes kept so far are blasted: refinement keeps
+/// the nodes' entries, and the nodes that stay abstracted are among them.
+lemma refine_violated_fitting:
+  assumes fit: fitting t s
+      and blasted: ∀m. m ∈ kept ++ waiting ⇒ read (node_entries s) m ≠ 0
+    shows fitting t (fst (refine_violated chosen kept waiting s next))
+using fit blasted
+proof (induct waiting arbitrary: kept s next)
+  case (Nil kept' current next')
+  have fitted: fitting t current
+    using Nil.prems
+    by blast
+  have marked: ∀m. m ∈ reverse kept' ⇒ read (node_entries current) m ≠ 0
+    using Nil.prems
+    by (simp add: member_reverse)
+  show ?case
+    using abstract_fitting[OF fitted marked]
+    by simp
+next
+  case (Cons n rest kept' current next')
+  have fitted: fitting t current
+    using Cons.prems
+    by blast
+  have marks: read (node_entries current) n ≠ 0 ∧ ∀m. m ∈ kept' ++ rest ⇒ read (node_entries current) m ≠ 0
+    using Cons.prems
+    by auto
+  have later: fitting t (fst (refine_violated chosen kept'' rest state next''))
+      if fitted': fitting t state
+     and marked: ∀m. m ∈ kept'' ++ rest ⇒ read (node_entries state) m ≠ 0
+     for kept'' state next''
+    using Cons.IH fitted' marked
+    by blast
+  obtain state after where refined: refine_node current n next' = (state, after)
+    by (cases (refine_node current n next')) simp
+  have advanced: fitting t state
+    using refine_node_fitting[OF fitted, of n next'] marks refined
+    by simp
+  have same: node_entries state = node_entries current
+    using refine_node_keeps[of current n next'] refined
+    by simp
+  have skipped: fitting t (fst (refine_violated chosen (n # kept') rest current next'))
+    using later[OF fitted] marks
+    by simp
+  have stepped: fitting t (fst (refine_violated chosen (if exhausted state then n # kept' else kept') rest state after))
+    using later[OF advanced] marks same
+    by (cases (exhausted state)) auto
+  show ?case
+    using skipped stepped refined
+    by auto
+qed
+
+/// Refining every violated abstracted node keeps the state fitting.
+lemma refine_all_fitting:
+  assumes fit: fitting t s
+    shows fitting t (fst (refine_all s start))
+proof -
+  have marked: ∀m. m ∈ [] ++ abstracted s ⇒ read (node_entries s) m ≠ 0
+    using fit
+    by (simp add: fitting.def)
+  have violated: fitting t (fst (refine_violated (constant True) [] (abstracted s) s start))
+    using refine_violated_fitting[OF fit marked]
+    by blast
+  obtain later after where pair: refine_violated (constant True) [] (abstracted s) s start = (later, after)
+    by (cases (refine_violated (constant True) [] (abstracted s) s start)) simp
+  have advanced: fitting t later
+    using violated pair
+    by simp
+  show ?thesis
+    using advanced pair
+    by (simp add: refine_all.def)
+qed
+
+/// The final check keeps the state fitting.
+lemma final_check_fitting:
+  assumes fit: fitting t s
+    shows fitting t (fst (final_check s start))
+proof -
+  let ?chosen = λn. default False (Vector.get (cones s (disagreeing s (node_values s))) n)
+  have marked: ∀m. m ∈ [] ++ abstracted s ⇒ read (node_entries s) m ≠ 0
+    using fit
+    by (simp add: fitting.def)
+  have violated: fitting t (fst (refine_violated ?chosen [] (abstracted s) s start))
+    using refine_violated_fitting[OF fit marked]
+    by blast
+  obtain later after where pair: refine_violated ?chosen [] (abstracted s) s start = (later, after)
+    by (cases (refine_violated ?chosen [] (abstracted s) s start)) simp
+  have advanced: fitting t later
+    using violated pair
+    by simp
+  have all: fitting t (fst (refine_all s start))
+    by (rule refine_all_fitting[OF fit])
+  show ?thesis
+    using fit advanced all pair
+    by (cases (abstracted s)) (auto simp: final_check.def)
+qed

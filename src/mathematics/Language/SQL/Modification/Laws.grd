@@ -1,0 +1,296 @@
+/// Laws of data modification over the core language, and one pitfall.
+///
+/// Sequencing is associative ([`sequence_associative`]), and a sequence
+/// fails exactly when one of its statements fails on an instance reached so
+/// far ([`fail_in_sequence`]); no failure carries an instance, so a failing
+/// sequence leaves no partial change.
+///
+/// A `DELETE` from a table that no foreign key references, by a condition
+/// with a single value on every row, removes exactly the rows on which that
+/// value is true ([`delete_determined`]), and one whose condition is true on
+/// no row changes nothing ([`delete_never_true`]). Two deletions from such a
+/// table by conditions of the relational algebra delete together the rows
+/// on which either condition is true ([`delete_twice`]), in a dialect that
+/// agrees with the algebra. A foreign key into the table is excluded since
+/// deleting a referenced row can break it.
+///
+/// Inserting a query without rows changes nothing ([`insert_nothing`]), and
+/// a typed query that cannot raise an error can make an insertion fail only
+/// by violating a constraint ([`insert_failure`]). A `MERGE` whose source has
+/// no rows changes nothing ([`merge_nothing`]).
+///
+/// The assignments of an `UPDATE` are simultaneous, and splitting them into
+/// a sequence of updates changes the result ([`update_not_sequential`]).
+/// Everything holds at grade `I`.
+theory Language.SQL.Modification.Laws where
+
+open import Algebra.Monoid
+open import Arithmetic.Integer.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Relation as ListRelation
+open import Data.Maybe.Basic as Maybe
+open import Data.Multiset.Basic as Multiset
+import Data.Multiset.Bind as Bind
+open import Data.Multiset.Difference
+open import Data.Multiset.Map as MultisetMap
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Syntax as Algebra
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Constraint.Basic
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Embedding
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Safety.Queries
+open import Language.SQL.Core.Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Core.Typing.Expressions
+open import Language.SQL.Core.Typing.Queries
+open import Language.SQL.Modification.Assignment
+open import Language.SQL.Modification.Basic
+open import Language.SQL.Modification.Merge
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// Associativity of sequencing and the failures of a sequence.
+section Sequences
+
+/// Sequencing is associative.
+theorem sequence_associative:
+  fixes τ : {eq}
+  shows execute dialect K D (Sequence (Sequence first second) third) =
+    execute dialect K D (Sequence first (Sequence second third))
+by (simp add: Outcome.bind_assoc)
+
+/// A sequence fails when its first statement fails, or when its second
+/// fails on an instance the first can leave; a failure carries no instance.
+lemma fail_in_sequence:
+  fixes τ : {eq}
+  shows Fail e ∈ execute dialect K D (Sequence first second) ⇔
+    Fail e ∈ execute dialect K D first ∨ (∃E. Done E ∈ execute dialect K D first ∧ Fail e ∈ execute dialect K E second)
+by auto
+
+/// Deletions by determinate conditions, and two deletions in sequence.
+section Deletion
+
+/// A `DELETE` from a table no foreign key references, whose condition has a
+/// single value on every row, leaves a legal instance with exactly the rows
+/// on which that value is not true.
+theorem delete_determined:
+    fixes τ : {eq}
+      and t : τ
+  assumes legal_instance: legal K D
+      and unreferenced: ∀table columns target_columns. ForeignKey table columns t target_columns ∉ constraints K
+      and determined: ∀r ∈# D t. evaluate dialect empty_environment r (scalar.map (outcomes dialect D) c) = pure (value r)
+    shows execute dialect K D (Delete t c) = pure (D(t := Multiset.filter (λr. notb (truth (value r) == Truth)) (D t)))
+proof -
+  have legal K (D(t := Multiset.filter (λr. notb (truth (value r) == Truth)) (D t)))
+    using legal_instance filter_submultiset unreferenced
+    by (rule legal_submultiset)
+  then show ?thesis
+    using kept_rows_pure[OF determined]
+    by (simp add: commit_legal)
+qed
+
+/// A `DELETE` whose condition is true on no row of a legal instance leaves
+/// the instance unchanged.
+theorem delete_never_true:
+    fixes τ : {eq}
+      and t : τ
+  assumes legal_instance: legal K D
+      and determined: ∀r ∈# D t. evaluate dialect empty_environment r (scalar.map (outcomes dialect D) c) = pure (value r)
+      and never: ∀r ∈# D t. truth (value r) ≠ Truth
+    shows execute dialect K D (Delete t c) = pure D
+proof -
+  have Multiset.filter (λr. notb (truth (value r) == Truth)) (D t) = D t
+    using never
+    by (auto intro: MultisetMap.filter_all)
+  then show ?thesis
+    using kept_rows_pure[OF determined] legal_instance
+    by (simp add: commit_legal)
+qed
+
+/// A condition of the relational algebra typed over the columns of a table
+/// of a legal instance has its algebraic value on each row, in a dialect
+/// agreeing with the algebra.
+lemma embedded_condition_determined:
+    fixes τ : {eq}
+      and t : τ
+      and E : τ → multiset row
+  assumes agrees: agrees_with_algebra dialect
+      and legal_instance: legal K D
+      and typed: scalar_type (tables K t) p = Just u
+    shows ∀r ∈# D t. evaluate dialect empty_environment r (scalar.map (outcomes dialect E) (embed_scalar p)) =
+      pure (eval_scalar p r)
+proof -
+  have evaluate dialect empty_environment r (embed_scalar p) = pure (eval_scalar p r) if stored: r ∈# D t for r
+  proof -
+    have row: related datum_has_type (tables K t) r
+      using legal_instance stored
+      by (auto simp add: legal.def instance_of.def)
+    show ?thesis
+      using agrees row typed
+      by (rule evaluate_embed_scalar)
+  qed
+  then show ?thesis
+    by simp
+qed
+
+/// Two deletions from a table no foreign key references, by conditions of
+/// the relational algebra typed over its columns, delete together the rows
+/// on which either condition is true, in a dialect agreeing with the
+/// algebra.
+theorem delete_twice:
+    fixes τ : {eq}
+      and t : τ
+  assumes agrees: agrees_with_algebra dialect
+      and legal_instance: legal K D
+      and unreferenced: ∀table columns target_columns. ForeignKey table columns t target_columns ∉ constraints K
+      and first_typed: scalar_type (tables K t) p = Just u
+      and second_typed: scalar_type (tables K t) q = Just v
+    shows execute dialect K D (Sequence (Delete t (embed_scalar p)) (Delete t (embed_scalar q))) =
+      execute dialect K D (Delete t (Or (embed_scalar p) (embed_scalar q)))
+proof -
+  have first: execute dialect K D (Delete t (embed_scalar p)) =
+      pure (D(t := Multiset.filter (λr. notb (truth (eval_scalar p r) == Truth)) (D t)))
+    using legal_instance unreferenced embedded_condition_determined[OF agrees legal_instance first_typed]
+    by (rule delete_determined)
+  have kept: legal K (D(t := Multiset.filter (λr. notb (truth (eval_scalar p r) == Truth)) (D t)))
+    using legal_instance filter_submultiset unreferenced
+    by (rule legal_submultiset)
+  have second: execute dialect K (D(t := Multiset.filter (λr. notb (truth (eval_scalar p r) == Truth)) (D t)))
+      (Delete t (embed_scalar q)) =
+      pure (D(t := Multiset.filter (λr. notb (truth (eval_scalar q r) == Truth))
+        (Multiset.filter (λr. notb (truth (eval_scalar p r) == Truth)) (D t))))
+    using delete_determined[OF kept unreferenced embedded_condition_determined[OF agrees kept second_typed]]
+    by simp
+  have both: ∀r ∈# D t. evaluate dialect empty_environment r
+      (scalar.map (outcomes dialect D) (Or (embed_scalar p) (embed_scalar q))) =
+      pure (eval_scalar (Algebra.Binary Algebra.Or p q) r)
+    using embedded_condition_determined[OF agrees legal_instance first_typed]
+          embedded_condition_determined[OF agrees legal_instance second_typed]
+    by simp
+  have Multiset.filter (λr. notb (truth (eval_scalar q r) == Truth))
+      (Multiset.filter (λr. notb (truth (eval_scalar p r) == Truth)) (D t)) =
+      Multiset.filter (λr. notb (truth (eval_scalar (Algebra.Binary Algebra.Or p q) r) == Truth)) (D t)
+    using holds_or[of p q]
+    by (simp add: MultisetMap.filter_filter holds.def negate_disjunction)
+  then show ?thesis
+    using first second delete_determined[OF legal_instance unreferenced both]
+    by simp
+qed
+
+/// Insertions without rows, failures of insertions, and merges without
+/// source rows.
+section Insertion
+
+/// Inserting a query with no rows leaves a legal instance unchanged.
+theorem insert_nothing:
+    fixes τ : {eq}
+      and t : τ
+  assumes legal_instance: legal K D
+      and nothing: outcomes dialect D q empty_environment = pure Multiset.empty
+    shows execute dialect K D (Insert t q) = pure D
+using legal_instance nothing
+by (simp add: commit_legal flip: zero_eq_empty)
+
+/// A typed error-free query inserted into a legal instance, in a well-typed
+/// dialect, can fail only by violating a constraint.
+theorem insert_failure:
+    fixes τ : {eq}
+      and t : τ
+  assumes typed_dialect: well_typed_dialect dialect
+      and legal_instance: legal K D
+      and typed: query_type dialect (tables K) q empty_scope = Just cs
+      and checked: error_free dialect q
+      and failed: Fail e ∈ execute dialect K D (Insert t q)
+    shows e = ConstraintViolation
+proof -
+  have stored: instance_of (tables K) D
+    using legal_instance
+    by (simp add: legal.def)
+  have scope: fits empty_scope empty_environment
+    by (simp add: fits.def empty_scope.def empty_environment.def)
+  have failure_free (outcomes dialect D q empty_environment)
+    using typed_dialect stored scope typed checked
+    by (rule query_failure_free)
+  then show ?thesis
+    using failed
+    by (auto simp add: fail_in_store failure_free.def)
+qed
+
+/// A `MERGE` whose source has no rows leaves a legal instance unchanged,
+/// whatever its condition and actions.
+theorem merge_nothing:
+    fixes τ : {eq}
+      and t : τ
+  assumes legal_instance: legal K D
+      and nothing: outcomes dialect D q empty_environment = pure Multiset.empty
+    shows execute dialect K D (Merge t q c action insertion) = pure D
+proof -
+  have unmatched: matching_rows dialect empty_environment condition r Multiset.empty = pure Multiset.empty
+      for condition r
+    by (simp add: matching_rows.def where_rows.def flat_each.def)
+  have inserted: inserted_rows dialect insertion' Multiset.empty = pure Multiset.empty for insertion'
+    by (cases insertion') simp
+  have kept: D t + Multiset.empty = D t
+    by (simp flip: zero_eq_empty)
+  show ?thesis
+    using legal_instance nothing
+    by (simp add: store.def merged_rows.def unmatched inserted kept each_pure Bind.bind_map compose_eq commit_legal)
+qed
+
+/// Simultaneous assignment.
+section Update
+
+context includes CoreNotation ModificationNotation where
+  /// Simultaneous assignment is not a sequence of assignments: on the row
+  /// `(1, NULL)` the statement `UPDATE t SET $0 = $1, $1 = $0` swaps the two
+  /// columns, while `UPDATE t SET $0 = $1` followed by `UPDATE t SET $1 = $0`
+  /// leaves NULL in both.
+  theorem update_not_sequential:
+      fixes τ : {eq}
+        and t : τ
+    assumes catalog: K = Catalog (λu. [ColumnType IntegerType True; ColumnType IntegerType True]) []
+        and legal_instance: legal K D
+        and stored: D t = {#[Just (IntegerValue 1); Nothing]#}
+      shows execute dialect K D (UPDATE t SET $0 = $1, $1 = $0) ≠
+        execute dialect K D (Sequence (UPDATE t SET $0 = $1) (UPDATE t SET $1 = $0))
+  proof
+    assume same: execute dialect K D (UPDATE t SET $0 = $1, $1 = $0) =
+      execute dialect K D (Sequence (UPDATE t SET $0 = $1) (UPDATE t SET $1 = $0))
+    have swapped: legal K (D(t := {#[Nothing; Just (IntegerValue 1)]#}))
+      using catalog legal_instance
+      by (auto simp add: legal.def instance_of.def update.def)
+    have cleared: legal K (D(t := {#[Nothing; Nothing]#}))
+      using catalog legal_instance
+      by (auto simp add: legal.def instance_of.def update.def)
+    have simultaneous: execute dialect K D (UPDATE t SET $0 = $1, $1 = $0) =
+        pure (D(t := {#[Nothing; Just (IntegerValue 1)]#}))
+      using swapped
+      by (simp add: stored updated_row.def assignment_values.def commit_legal column_value.def)
+    have sequential: execute dialect K D (Sequence (UPDATE t SET $0 = $1) (UPDATE t SET $1 = $0)) =
+        pure (D(t := {#[Nothing; Nothing]#}))
+      using cleared
+      by (simp add: stored updated_row.def assignment_values.def commit_legal column_value.def)
+    have Done (D(t := {#[Nothing; Just (IntegerValue 1)]#})) ∈
+        execute dialect K D (Sequence (UPDATE t SET $0 = $1) (UPDATE t SET $1 = $0))
+      using simultaneous
+      by (simp flip: same)
+    then have D(t := {#[Nothing; Just (IntegerValue 1)]#}) = D(t := {#[Nothing; Nothing]#})
+      using sequential
+      by simp
+    then have [Nothing; Just (IntegerValue 1)] ∈# {#[Nothing; Nothing]#}
+      by (simp add: update_eq_iff)
+    then show ⊥
+      by simp
+  qed
+end

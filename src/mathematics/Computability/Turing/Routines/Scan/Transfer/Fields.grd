@@ -1,0 +1,1786 @@
+/// Finite-table transfer of a data field into reserved destination cells.
+theory Computability.Turing.Routines.Scan.Transfer.Fields where
+
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Pairing as Pairing
+open import Arithmetic.Natural.Subtraction
+import Computability.Turing.Control.Basic as Control
+import Computability.Turing.Control.Calls as Calls
+import Computability.Turing.Control.Tagged as Tagged
+open import Computability.Turing.Machine as Machine
+import Computability.Turing.Routines.Scan.Left as ScanLeft
+import Computability.Turing.Routines.Scan.Right as ScanRight
+import Computability.Turing.Routines.Scan.Transfer.Correctness as Adjacent
+import Computability.Turing.Space as Space
+open import Computability.Turing.Tape.Basic as Tape
+import Computability.Turing.Time as Time
+open import Data.Boolean.Basic
+open import Data.List.Basic as Lists
+open import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.List.Snoc
+open import Data.Maybe.Basic
+import Data.Maybe.Lists as Options
+import Data.Nat.Equality
+open import Data.Product.Basic
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Function.PartialIteration as PartialIteration
+open import Order.Linear
+
+/// Field roles remain distinct even when their payload types coincide.
+data field_cell α β γ
+  /// Delimit the source and separate the two sides of the transfer.
+  = Boundary
+  /// Keep an untouched source value.
+  | Source α
+  /// Remember that this source value has been transferred.
+  | Marked α
+  /// Reserve a destination position with an initial payload.
+  | Vacant β
+  /// Keep the result of merging a transferred value with the initial payload.
+  | Filled β
+  /// Preserve an arbitrary cell of the stored interval between the two fields.
+  | Span γ
+  deriving eq
+
+/// Observe a transferred value in either an active destination or a sealed
+/// optional span. Fresh vacancies and source bookkeeping carry no output.
+fun output_value : field_cell α β (maybe β) → maybe β where
+  output_value Boundary = Nothing |
+  output_value (Source a) = Nothing |
+  output_value (Marked a) = Nothing |
+  output_value (Vacant b) = Nothing |
+  output_value (Filled b) = Just b |
+  output_value (Span value) = value
+
+/// Filled values followed by unused reserved cells expose their complete
+/// padded value word, including every unused position.
+lemma output_values_reserved:
+  shows Lists.map output_value
+      (Lists.map Filled xs ++ replicate (capacity - length xs) (Vacant vacancy)) =
+    Options.padded_values capacity xs
+by (simp only: Lists.map_append list.map_compose compose_eq output_value.simps map_replicate Options.padded_values.def)
+
+/// A sealed optional field exposes exactly the same value word.
+lemma output_values_span:
+  shows Lists.map output_value (Lists.map Span values) = values
+by (simp add: list.map_compose compose_eq output_value.simps)
+
+/// Encode the six field roles with separate natural tags and the supplied
+/// payload codes. The delimiter uses tag zero and needs no payload witness.
+fun field_code : (α → ℕ) → (β → ℕ) → (γ → ℕ) → field_cell α β γ → ℕ where
+  field_code source target span Boundary = Pairing.pair (0, 0) |
+  field_code source target span (Source a) = Pairing.pair (1, source a) |
+  field_code source target span (Marked a) = Pairing.pair (2, source a) |
+  field_code source target span (Vacant b) = Pairing.pair (3, target b) |
+  field_code source target span (Filled b) = Pairing.pair (4, target b) |
+  field_code source target span (Span c) = Pairing.pair (5, span c)
+
+/// Injective component codes distinguish both the role and its exact payload.
+lemma field_code_injective:
+  assumes source: injective source
+      and target: injective target
+      and span: injective span
+    shows injective (field_code source target span)
+proof (rule injective_intro)
+     fix a b
+  assume same: field_code source target span a = field_code source target span b
+  show a = b
+    using same
+    by (cases a; cases b)
+      (simp add: field_code.simps injective_eq[OF source] injective_eq[OF target] injective_eq[OF span])
+qed
+
+/// The finite control carries one source symbol at a time across the span.
+data transfer_state α
+  /// Inspect the middle separator before searching for a fresh source.
+  = Ready
+  /// Find the next unmarked source cell to the left.
+  | Seek
+  /// Carry a value back to the middle separator.
+  | Carry α
+  /// Carry a value right to the next vacant destination cell.
+  | Insert α
+  /// After writing the destination, move left to the middle separator.
+  | Return
+  /// Strip the marks from the source, returning to the middle separator.
+  | Restore
+  /// Halt at the middle separator after successful restoration.
+  | Done
+  /// Halt at the far delimiter when no reserved output position remains.
+  | Overflow
+  deriving eq
+
+/// Interpret one key. A malformed pair of field roles stops without moving,
+/// while the prescribed framed layout permits all source and target phases.
+fun transfer_instruction : (α → bool) → (α → β → β) → transfer_state α × field_cell α β γ →
+    instruction (transfer_state α) (field_cell α β γ) where
+  transfer_instruction keep merge (Ready, Boundary) = Instruction Seek Boundary Left |
+  transfer_instruction keep merge (Seek, Marked x) = Instruction Seek (Marked x) Left |
+  transfer_instruction keep merge (Seek, Source x) = Instruction (Carry x) (Marked x) Right |
+  transfer_instruction keep merge (Seek, Boundary) = Instruction Restore Boundary Right |
+  transfer_instruction keep merge (Carry x, Marked y) = Instruction (Carry x) (Marked y) Right |
+  transfer_instruction keep merge (Carry x, Boundary) =
+    (if keep x then Instruction (Insert x) Boundary Right else Instruction Ready Boundary Stay) |
+  transfer_instruction keep merge (Insert x, Boundary) = Instruction Overflow Boundary Stay |
+  transfer_instruction keep merge (Insert x, Span z) = Instruction (Insert x) (Span z) Right |
+  transfer_instruction keep merge (Insert x, Filled y) = Instruction (Insert x) (Filled y) Right |
+  transfer_instruction keep merge (Insert x, Vacant y) = Instruction Return (Filled (merge x y)) Left |
+  transfer_instruction keep merge (Return, Span z) = Instruction Return (Span z) Left |
+  transfer_instruction keep merge (Return, Filled y) = Instruction Return (Filled y) Left |
+  transfer_instruction keep merge (Return, Boundary) = Instruction Ready Boundary Stay |
+  transfer_instruction keep merge (Restore, Marked x) = Instruction Restore (Source x) Right |
+  transfer_instruction keep merge (Restore, Boundary) = Instruction Done Boundary Stay |
+  transfer_instruction keep merge (p, cell) = Instruction Done cell Stay
+
+/// Include exactly the payloads needed to carry supported source values.
+def transfer_states : list α → list (transfer_state α) where
+  transfer_states sources = [Ready; Seek; Return; Restore] ++
+    Lists.map Carry sources ++ Lists.map Insert sources
+
+/// Enumerate the distinct cell roles over the supplied payload lists.
+def field_alphabet : list α → list β → list γ → list (field_cell α β γ) where
+  field_alphabet sources targets span = Boundary # (Lists.map Source sources ++
+    Lists.map Marked sources ++ Lists.map Vacant targets ++ Lists.map Filled targets ++ Lists.map Span span)
+
+/// Compile the stable selected transfer into an ordinary finite native transition table.
+def selected_transfer : list α → list β → list γ → (α → bool) → (α → β → β) →
+    machine (transfer_state α) (field_cell α β γ) where
+  selected_transfer sources targets span keep merge = mk_machine Boundary Ready
+    [(key, transfer_instruction keep merge key)
+    | key ← cartesian_pairs (transfer_states sources) (field_alphabet sources targets span)]
+
+/// The native table uses the separator as exterior blank.
+lemma blank_transfer:
+  shows Machine.blank (selected_transfer sources targets span keep merge) = Boundary
+by (simp only: selected_transfer.def Machine.blank.simps)
+
+/// A supported control and cell use the corresponding compiled instruction.
+lemma step_transfer:
+    fixes α β γ : {eq}
+      and sources : list α
+      and targets : list β
+      and span : list γ
+      and p : transfer_state α
+      and a : field_cell α β γ
+      and ls rs : list (field_cell α β γ)
+  assumes state: p ∈ transfer_states sources
+      and cell: a ∈ field_alphabet sources targets span
+    shows step (selected_transfer sources targets span keep merge) (p, mk_tape ls a rs) =
+      Just (execute Boundary (transfer_instruction keep merge (p, a)) (mk_tape ls a rs))
+proof -
+  have key: (p, a) ∈ cartesian_pairs (transfer_states sources) (field_alphabet sources targets span)
+    using state cell
+    by (simp only: member_cartesian_pairs)
+  have row: lookup (p, a) (table (selected_transfer sources targets span keep merge)) =
+      Just (transfer_instruction keep merge (p, a))
+    by (simp only: selected_transfer.def table.simps; rule lookup_tabulate[OF key])
+  show ?thesis
+    by (simp only: step.def fst_pair snd_pair Tape.read.simps row maybe.case.simps blank_transfer)
+qed
+
+/// The table has no outgoing row after completion.
+lemma transfer_done:
+  fixes α β γ : {eq}
+    and t : tape (field_cell α β γ)
+  shows step (selected_transfer sources targets span keep merge) (Done, t) = Nothing
+proof -
+  have absent: ((Done, read t), action) ∉ table (selected_transfer sources targets span keep merge) for action
+    by (auto simp: selected_transfer.def transfer_states.def member_cartesian_pairs list.member_map)
+  show ?thesis
+    using absent
+    by (simp only: step_eq_nothing fst_pair snd_pair lookup_absent)
+qed
+
+/// No compiled row leaves an exhausted reservation.
+lemma transfer_overflow:
+  fixes α β γ : {eq}
+    and t : tape (field_cell α β γ)
+  shows step (selected_transfer sources targets span keep merge) (Overflow, t) = Nothing
+proof -
+  have absent: ((Overflow, read t), action) ∉ table (selected_transfer sources targets span keep merge) for action
+    by (auto simp: selected_transfer.def transfer_states.def member_cartesian_pairs list.member_map)
+  show ?thesis
+    using absent
+    by (simp only: step_eq_nothing fst_pair snd_pair lookup_absent)
+qed
+
+/// A carried selected value crosses a completely filled reservation and
+/// reaches its distinct terminal overflow control at the far delimiter.
+/// The stored source and destination are retained at their exact positions.
+theorem evaluates_insert_overflow:
+    fixes α β γ : {eq}
+      and sources : list α
+      and targets filled : list β
+      and span bridge : list γ
+  assumes source: x ∈ sources
+      and retained: keep x = True
+      and written: ∀b. b ∈ filled ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+    shows Time.evaluates_in (selected_transfer sources targets span keep merge)
+      (Suc (Suc (length bridge + length filled)))
+      (Carry x, mk_tape ls Boundary (Lists.map Span bridge ++ Lists.map Filled filled ++ Boundary # rs))
+      (Overflow, mk_tape (reverse (Lists.map Span bridge ++ Lists.map Filled filled) ++ Boundary # ls) Boundary rs)
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?prefix = (Lists.map Span bridge ++ Lists.map Filled filled : list (field_cell α β γ))
+  let ?width = length bridge + length filled
+  let ?before = mk_tape ls Boundary (?prefix ++ Boundary # rs)
+  let ?after = mk_tape (reverse ?prefix ++ Boundary # ls) Boundary rs
+  have enter: step ?machine (Carry x, ?before) =
+      Just (Insert x, load_at Boundary (Boundary # ls) (?prefix ++ Boundary # rs))
+    using step_transfer[where p = Carry x and a = (Boundary : field_cell α β γ) and ls = ls
+      and rs = (?prefix ++ Boundary # rs) and keep = keep and merge = merge and sources = sources
+      and targets = targets and span = span] source retained
+    by (auto simp: transfer_states.def field_alphabet.def list.member_map transfer_instruction.simps
+      execute.simps move.simps write.def move_right_mk_tape)
+  have roles: a ∈ ?prefix ⇒ (∃z. z ∈ span ∧ a = Span z) ∨ (∃b. b ∈ targets ∧ a = Filled b) for a
+    by (simp only: member_append list.member_map; iprover only: written supported)
+  have symbols: a ∈ ?prefix ⇒ a ∈ field_alphabet sources targets span for a
+    using roles[of a]
+    by (auto simp: field_alphabet.def list.member_map)
+  have right_step: step ?machine (Insert x, mk_tape l a r) =
+      Just (Insert x, move_right Boundary (mk_tape l a r))
+      if within: a ∈ ?prefix for a l r
+  proof -
+    have compiled: step ?machine (Insert x, mk_tape l a r) =
+        Just (execute Boundary (transfer_instruction keep merge (Insert x, a)) (mk_tape l a r))
+      using step_transfer[where p = Insert x and a = a and ls = l and rs = r and keep = keep and merge = merge
+        and sources = sources and targets = targets and span = span] source symbols[OF within]
+      by (auto simp: transfer_states.def list.member_map)
+    have instruction: transfer_instruction keep merge (Insert x, a) = Instruction (Insert x) a Right
+      using roles[OF within]
+      by (auto simp: transfer_instruction.simps)
+    show ?thesis
+      by (simp only: compiled instruction execute.simps move.simps; simp add: write.def)
+  qed
+  have right_moves: ∀a l r. a ∈ ?prefix ⇒ step ?machine (Insert x, mk_tape l a r) =
+      Just (Insert x, move_right (Machine.blank ?machine) (mk_tape l a r))
+    by (simp only: blank_transfer; iprover only: right_step)
+  have approach: PartialIteration.iterate ?width (step ?machine)
+      (Insert x, load_at Boundary (Boundary # ls) (?prefix ++ Boundary # rs)) = Just (Insert x, ?after)
+    using ScanRight.iterate_scan_right[OF right_moves, where ls = Boundary # ls and suffix = Boundary # rs]
+    by (simp only: blank_transfer length_append length_map load_at.simps)
+  have stop: step ?machine (Insert x, ?after) = Just (Overflow, ?after)
+    using step_transfer[where p = Insert x and a = (Boundary : field_cell α β γ)
+      and ls = reverse ?prefix ++ Boundary # ls and rs = rs and keep = keep and merge = merge
+      and sources = sources and targets = targets and span = span] source
+    by (auto simp: transfer_states.def field_alphabet.def list.member_map transfer_instruction.simps
+      execute.simps move.simps write.def)
+  have traverse: PartialIteration.iterate (Suc ?width) (step ?machine) (Carry x, ?before) =
+      Just (Insert x, ?after)
+    by (simp only: PartialIteration.iterate.simps enter Data.Maybe.Basic.bind_left approach)
+  have complete: PartialIteration.iterate (Suc (Suc ?width)) (step ?machine) (Carry x, ?before) =
+      Just (Overflow, ?after)
+    by (simp only: PartialIteration.iterate_suc_right traverse Data.Maybe.Basic.bind_left stop)
+  show ?thesis
+    using Time.evaluates_in_intro[OF complete transfer_overflow]
+    by (simp only: append_assoc)
+qed
+
+/// Mark the next source value and carry it back to the middle separator.
+lemma iterate_mark_source:
+    fixes α β γ : {eq}
+      and sources : list α
+      and targets : list β
+      and span : list γ
+      and copied : list α
+  assumes marks: ∀a. a ∈ copied ⇒ a ∈ sources
+      and fresh: x ∈ sources
+    shows PartialIteration.iterate (Suc (length copied) + Suc (length copied))
+      (step (selected_transfer sources targets span keep merge))
+      (Ready, mk_tape (Lists.map Marked copied ++ Source x # ls) Boundary rs) =
+      Just (Carry x, mk_tape (Lists.map Marked (copied ++ [x]) ++ ls) Boundary rs)
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?marks = Lists.map (Marked : α → field_cell α β γ) copied
+  let ?before = mk_tape (?marks ++ Source x # ls) Boundary rs
+  let ?boundary = mk_tape ls (Source x) (reverse ?marks ++ Boundary # rs)
+  let ?marked = load_at Boundary (Marked x # ls) (reverse ?marks ++ Boundary # rs)
+  let ?after = mk_tape (Lists.map Marked (copied ++ [x]) ++ ls) Boundary rs
+  have enter: step ?machine (Ready, ?before) = Just (Seek, move_left Boundary ?before)
+    using step_transfer[where p = Ready and a = Boundary and ls = (?marks ++ Source x # ls) and rs = rs
+      and keep = keep and merge = merge and sources = sources and targets = targets and span = span]
+    by (simp add: transfer_states.def field_alphabet.def transfer_instruction.simps execute.simps move.simps write.def)
+  have left_step: step ?machine (Seek, mk_tape l (Marked a) r) =
+      Just (Seek, move_left Boundary (write (identity (Marked a)) (mk_tape l (Marked a) r)))
+    if a ∈ copied for a l r
+    using step_transfer[where p = Seek and a = (Marked a : field_cell α β γ) and ls = l and rs = r
+      and keep = keep and merge = merge and sources = sources and targets = targets and span = span] marks[OF that]
+    by (auto simp: transfer_states.def field_alphabet.def list.member_map transfer_instruction.simps
+      execute.simps move.simps identity_apply)
+  have left_moves: ∀a l r. a ∈ ?marks ⇒ step ?machine (Seek, mk_tape l a r) =
+      Just (Seek, move_left (Machine.blank ?machine) (write (identity a) (mk_tape l a r)))
+    by (simp only: blank_transfer list.member_map; iprover only: left_step)
+  have left_scan: PartialIteration.iterate (length copied) (step ?machine) (Seek, move_left Boundary ?before) =
+      Just (Seek, ?boundary)
+    using ScanLeft.iterate_scan_left_write[OF left_moves, where boundary = (Source x) and ls = ls
+      and head = Boundary and rs = rs]
+    by (simp add: blank_transfer length_map)
+  have seek: PartialIteration.iterate (Suc (length copied)) (step ?machine) (Ready, ?before) =
+      Just (Seek, ?boundary)
+    by (simp only: PartialIteration.iterate.simps enter Data.Maybe.Basic.bind_left left_scan)
+  have mark: step ?machine (Seek, ?boundary) = Just (Carry x, ?marked)
+    using step_transfer[where p = Seek and a = (Source x : field_cell α β γ) and ls = ls
+      and rs = (reverse ?marks ++ Boundary # rs) and keep = keep and merge = merge and sources = sources and targets = targets
+      and span = span] fresh
+    by (auto simp: transfer_states.def field_alphabet.def list.member_map transfer_instruction.simps
+      execute.simps move.simps write.def move_right_mk_tape)
+  have right_step: step ?machine (Carry x, mk_tape l (Marked a) r) =
+      Just (Carry x, move_right Boundary (mk_tape l (Marked a) r))
+    if a ∈ copied for a l r
+    using step_transfer[where p = (Carry x) and a = (Marked a : field_cell α β γ) and ls = l and rs = r
+      and keep = keep and merge = merge and sources = sources and targets = targets and span = span] fresh marks[OF that]
+    by (auto simp: transfer_states.def field_alphabet.def list.member_map transfer_instruction.simps
+      execute.simps move.simps write.def)
+  have right_moves: ∀a l r. a ∈ reverse ?marks ⇒ step ?machine (Carry x, mk_tape l a r) =
+      Just (Carry x, move_right (Machine.blank ?machine) (mk_tape l a r))
+    by (simp only: blank_transfer member_reverse list.member_map; iprover only: right_step)
+  have right_scan: PartialIteration.iterate (length copied) (step ?machine) (Carry x, ?marked) =
+      Just (Carry x, ?after)
+    using ScanRight.iterate_scan_right[OF right_moves, where ls = (Marked x # ls) and suffix = (Boundary # rs)]
+    by (simp only: blank_transfer length_reverse length_map reverse_reverse map_append Lists.map.simps
+      append_assoc append.simps load_at.simps)
+  have carry: PartialIteration.iterate (Suc (length copied)) (step ?machine) (Seek, ?boundary) =
+      Just (Carry x, ?after)
+    by (simp only: PartialIteration.iterate.simps mark Data.Maybe.Basic.bind_left right_scan)
+  show ?thesis
+    by (rule PartialIteration.iterate_compose[OF seek carry])
+qed
+
+/// Cross the stored span and the filled prefix, merge into the next
+/// reserved cell, and return to the middle separator.
+lemma iterate_insert_field:
+    fixes α β γ : {eq}
+      and sources : list α
+      and targets filled : list β
+      and span bridge : list γ
+  assumes source: x ∈ sources
+      and target: y ∈ targets
+      and retained: keep x = True
+      and written: ∀b. b ∈ filled ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+    shows PartialIteration.iterate (Suc (length bridge + length filled + Suc (Suc (length bridge + length filled))))
+      (step (selected_transfer sources targets span keep merge))
+      (Carry x, mk_tape ls Boundary (Lists.map Span bridge ++ Lists.map Filled filled ++ Vacant y # rs)) =
+      Just (Ready, mk_tape ls Boundary (Lists.map Span bridge ++ Lists.map Filled (filled ++ [merge x y]) ++ rs))
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?prefix = (Lists.map Span bridge ++ Lists.map Filled filled : list (field_cell α β γ))
+  let ?width = length bridge + length filled
+  let ?before = mk_tape ls Boundary (?prefix ++ Vacant y # rs)
+  let ?edge = mk_tape (reverse ?prefix ++ Boundary # ls) (Vacant y) rs
+  let ?written = mk_tape (reverse ?prefix ++ Boundary # ls) (Filled (merge x y)) rs
+  let ?after = mk_tape ls Boundary (Lists.map Span bridge ++ Lists.map Filled (filled ++ [merge x y]) ++ rs)
+  have enter: step ?machine (Carry x, ?before) =
+      Just (Insert x, load_at Boundary (Boundary # ls) (?prefix ++ Vacant y # rs))
+    using step_transfer[where p = (Carry x) and a = (Boundary : field_cell α β γ) and ls = ls
+      and rs = (?prefix ++ Vacant y # rs) and keep = keep and merge = merge and sources = sources and targets = targets
+      and span = span] source retained
+    by (auto simp: transfer_states.def field_alphabet.def list.member_map transfer_instruction.simps
+      execute.simps move.simps write.def move_right_mk_tape)
+  have roles: a ∈ ?prefix ⇒ (∃z. z ∈ span ∧ a = Span z) ∨ (∃b. b ∈ targets ∧ a = Filled b) for a
+    by (simp only: member_append list.member_map; iprover only: written supported)
+  have symbols: a ∈ ?prefix ⇒ a ∈ field_alphabet sources targets span for a
+    using roles[of a]
+    by (auto simp: field_alphabet.def list.member_map)
+  have right_step: step ?machine (Insert x, mk_tape l a r) =
+      Just (Insert x, move_right Boundary (mk_tape l a r))
+    if within: a ∈ ?prefix for a l r
+  proof -
+    have compiled: step ?machine (Insert x, mk_tape l a r) =
+        Just (execute Boundary (transfer_instruction keep merge (Insert x, a)) (mk_tape l a r))
+      using step_transfer[where p = (Insert x) and a = a and ls = l and rs = r
+        and keep = keep and merge = merge and sources = sources and targets = targets and span = span]
+        source symbols[OF within]
+      by (auto simp: transfer_states.def list.member_map)
+    have instruction: transfer_instruction keep merge (Insert x, a) = Instruction (Insert x) a Right
+      using roles[OF within]
+      by (auto simp: transfer_instruction.simps)
+    show ?thesis
+      by (simp only: compiled instruction execute.simps move.simps; simp add: write.def)
+  qed
+  have right_moves: ∀a l r. a ∈ ?prefix ⇒ step ?machine (Insert x, mk_tape l a r) =
+      Just (Insert x, move_right (Machine.blank ?machine) (mk_tape l a r))
+    by (simp only: blank_transfer; iprover only: right_step)
+  have approach: PartialIteration.iterate ?width (step ?machine)
+      (Insert x, load_at Boundary (Boundary # ls) (?prefix ++ Vacant y # rs)) = Just (Insert x, ?edge)
+    using ScanRight.iterate_scan_right[OF right_moves, where ls = (Boundary # ls) and suffix = (Vacant y # rs)]
+    by (simp only: blank_transfer length_append length_map load_at.simps)
+  have write_cell: step ?machine (Insert x, ?edge) = Just (Return, move_left Boundary ?written)
+    using step_transfer[where p = (Insert x) and a = (Vacant y : field_cell α β γ)
+      and ls = (reverse ?prefix ++ Boundary # ls) and rs = rs and keep = keep and merge = merge and sources = sources
+      and targets = targets and span = span] source target
+    by (auto simp: transfer_states.def field_alphabet.def list.member_map transfer_instruction.simps
+      execute.simps move.simps write.def)
+  have left_step: step ?machine (Return, mk_tape l a r) =
+      Just (Return, move_left Boundary (write (identity a) (mk_tape l a r)))
+    if within: a ∈ ?prefix for a l r
+  proof -
+    have compiled: step ?machine (Return, mk_tape l a r) =
+        Just (execute Boundary (transfer_instruction keep merge (Return, a)) (mk_tape l a r))
+      using step_transfer[where p = Return and a = a and ls = l and rs = r
+        and keep = keep and merge = merge and sources = sources and targets = targets and span = span] symbols[OF within]
+      by (simp add: transfer_states.def)
+    have instruction: transfer_instruction keep merge (Return, a) = Instruction Return a Left
+      using roles[OF within]
+      by (auto simp: transfer_instruction.simps)
+    show ?thesis
+      by (simp only: compiled instruction execute.simps move.simps identity_apply)
+  qed
+  have left_moves: ∀a l r. a ∈ reverse ?prefix ⇒ step ?machine (Return, mk_tape l a r) =
+      Just (Return, move_left (Machine.blank ?machine) (write (identity a) (mk_tape l a r)))
+    by (simp only: blank_transfer member_reverse; iprover only: left_step)
+  have rewind: PartialIteration.iterate ?width (step ?machine) (Return, move_left Boundary ?written) =
+      Just (Return, ?after)
+    using ScanLeft.iterate_scan_left_write[OF left_moves, where boundary = Boundary and ls = ls
+      and head = (Filled (merge x y)) and rs = rs]
+    by (simp only: blank_transfer length_reverse length_append length_map list.map_identity reverse_reverse
+      map_append Lists.map.simps append_assoc append.simps)
+  have reset: step ?machine (Return, ?after) = Just (Ready, ?after)
+    using step_transfer[where p = Return and a = (Boundary : field_cell α β γ) and ls = ls
+      and rs = (Lists.map Span bridge ++ Lists.map Filled (filled ++ [merge x y]) ++ rs)
+      and keep = keep and merge = merge and sources = sources and targets = targets and span = span]
+    by (simp add: transfer_states.def field_alphabet.def transfer_instruction.simps execute.simps move.simps write.def)
+  have written_back: PartialIteration.iterate (Suc ?width) (step ?machine) (Insert x, ?edge) =
+      Just (Return, ?after)
+    by (simp only: PartialIteration.iterate.simps write_cell Data.Maybe.Basic.bind_left rewind)
+  have inserted: PartialIteration.iterate (Suc (Suc ?width)) (step ?machine) (Insert x, ?edge) =
+      Just (Ready, ?after)
+    by (simp only: PartialIteration.iterate_suc_right[of (Suc ?width)]
+      written_back Data.Maybe.Basic.bind_left reset)
+  have ready: step ?machine
+      (Carry x, mk_tape ls Boundary (Lists.map Span bridge ++ Lists.map Filled filled ++ Vacant y # rs)) =
+      Just (Insert x, load_at Boundary (Boundary # ls) (Lists.map Span bridge ++ Lists.map Filled filled ++ Vacant y # rs))
+    using enter
+    by (simp only: append_assoc)
+  show ?thesis
+    using PartialIteration.iterate_compose[OF approach inserted]
+    by (simp add: PartialIteration.iterate.simps ready append_assoc)
+qed
+
+/// Source restoration strips temporary marks from a completed prefix.
+fun restore_source_cell : field_cell α β γ → field_cell α β γ where
+  restore_source_cell (Marked x) = Source x |
+  restore_source_cell cell = cell
+
+/// Once the source has been transferred, restore it and halt at the center.
+lemma iterate_restore_field:
+    fixes α β γ : {eq}
+      and sources copied : list α
+      and targets : list β
+      and span : list γ
+  assumes supported: ∀x. x ∈ copied ⇒ x ∈ sources
+    shows PartialIteration.iterate (3 + 2 ⋅ length copied) (step (selected_transfer sources targets span keep merge))
+      (Ready, mk_tape (Lists.map Marked copied ++ Boundary # ls) Boundary rs) =
+      Just (Done, mk_tape (Lists.map Source copied ++ Boundary # ls) Boundary rs)
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?marks = Lists.map (Marked : α → field_cell α β γ) copied
+  let ?before = mk_tape (?marks ++ Boundary # ls) Boundary rs
+  let ?edge = mk_tape ls Boundary (reverse ?marks ++ Boundary # rs)
+  let ?back = load_at Boundary (Boundary # ls) (reverse ?marks ++ Boundary # rs)
+  let ?after = mk_tape (Lists.map Source copied ++ Boundary # ls) Boundary rs
+  have enter: step ?machine (Ready, ?before) = Just (Seek, move_left Boundary ?before)
+    using step_transfer[where p = Ready and a = (Boundary : field_cell α β γ)
+      and ls = (?marks ++ Boundary # ls) and rs = rs and keep = keep and merge = merge and sources = sources
+      and targets = targets and span = span]
+    by (simp add: transfer_states.def field_alphabet.def transfer_instruction.simps execute.simps move.simps write.def)
+  have left_step: step ?machine (Seek, mk_tape l (Marked x) r) =
+      Just (Seek, move_left Boundary (write (identity (Marked x)) (mk_tape l (Marked x) r)))
+    if x ∈ copied for x l r
+    using step_transfer[where p = Seek and a = (Marked x : field_cell α β γ) and ls = l and rs = r
+      and keep = keep and merge = merge and sources = sources and targets = targets and span = span] supported[OF that]
+    by (auto simp: transfer_states.def field_alphabet.def list.member_map transfer_instruction.simps
+      execute.simps move.simps identity_apply)
+  have left_moves: ∀a l r. a ∈ ?marks ⇒ step ?machine (Seek, mk_tape l a r) =
+      Just (Seek, move_left (Machine.blank ?machine) (write (identity a) (mk_tape l a r)))
+    by (simp only: blank_transfer list.member_map; iprover only: left_step)
+  have left_scan: PartialIteration.iterate (length copied) (step ?machine) (Seek, move_left Boundary ?before) =
+      Just (Seek, ?edge)
+    using ScanLeft.iterate_scan_left_write[OF left_moves, where boundary = Boundary and ls = ls
+      and head = Boundary and rs = rs]
+    by (simp add: blank_transfer length_map)
+  have seek: PartialIteration.iterate (Suc (length copied)) (step ?machine) (Ready, ?before) =
+      Just (Seek, ?edge)
+    by (simp only: PartialIteration.iterate.simps enter Data.Maybe.Basic.bind_left left_scan)
+  have turn: step ?machine (Seek, ?edge) = Just (Restore, ?back)
+    using step_transfer[where p = Seek and a = (Boundary : field_cell α β γ) and ls = ls
+      and rs = (reverse ?marks ++ Boundary # rs) and keep = keep and merge = merge and sources = sources and targets = targets
+      and span = span]
+    by (simp add: transfer_states.def field_alphabet.def transfer_instruction.simps execute.simps move.simps
+      write.def move_right_mk_tape)
+  have right_step: step ?machine (Restore, mk_tape l (Marked x) r) =
+      Just (Restore, move_right Boundary (write (restore_source_cell (Marked x)) (mk_tape l (Marked x) r)))
+    if x ∈ copied for x l r
+    using step_transfer[where p = Restore and a = (Marked x : field_cell α β γ) and ls = l and rs = r
+      and keep = keep and merge = merge and sources = sources and targets = targets and span = span] supported[OF that]
+    by (auto simp: transfer_states.def field_alphabet.def list.member_map transfer_instruction.simps
+      restore_source_cell.simps execute.simps move.simps)
+  have right_moves: ∀a l r. a ∈ reverse ?marks ⇒ step ?machine (Restore, mk_tape l a r) =
+      Just (Restore, move_right (Machine.blank ?machine) (write (restore_source_cell a) (mk_tape l a r)))
+    by (simp only: blank_transfer member_reverse list.member_map; iprover only: right_step)
+  have restore_map: restore_source_cell ∘ (Marked : α → field_cell α β γ) = Source
+    by (ext; simp add: compose_apply restore_source_cell.simps)
+  have rewrite: Lists.map restore_source_cell ?marks = (Lists.map Source copied : list (field_cell α β γ))
+    by (simp only: list.map_compose restore_map)
+  have right_scan: PartialIteration.iterate (length copied) (step ?machine) (Restore, ?back) =
+      Just (Restore, ?after)
+    using ScanRight.iterate_scan_right_write[OF right_moves, where ls = (Boundary # ls) and suffix = (Boundary # rs)]
+    by (simp only: blank_transfer length_reverse length_map reverse_map reverse_reverse rewrite load_at.simps)
+  have restore: PartialIteration.iterate (Suc (length copied)) (step ?machine) (Seek, ?edge) =
+      Just (Restore, ?after)
+    by (simp only: PartialIteration.iterate.simps turn Data.Maybe.Basic.bind_left right_scan)
+  have finish: step ?machine (Restore, ?after) = Just (Done, ?after)
+    using step_transfer[where p = Restore and a = (Boundary : field_cell α β γ)
+      and ls = (Lists.map Source copied ++ Boundary # ls) and rs = rs and keep = keep and merge = merge and sources = sources
+      and targets = targets and span = span]
+    by (simp add: transfer_states.def field_alphabet.def transfer_instruction.simps execute.simps move.simps write.def)
+  have count: 3 + 2 ⋅ length copied = Suc (Suc (length copied) + Suc (length copied))
+    by omega
+  show ?thesis
+    using PartialIteration.iterate_compose[OF seek restore]
+    by (simp only: count PartialIteration.iterate_suc_right[of (Suc (length copied) + Suc (length copied))]
+      Data.Maybe.Basic.bind_left finish)
+qed
+
+/// The middle separator lies between the nearest-first source and
+/// destination. A source prefix may already have been merged into the
+/// destination prefix. The recorded span and both exterior frames are passive.
+def transfer_tape : list α → list α → list β → list β → list γ →
+    list (field_cell α β γ) → list (field_cell α β γ) → tape (field_cell α β γ) where
+  transfer_tape copied pending filled vacant bridge ls rs =
+    mk_tape (Lists.map Marked copied ++ Lists.map Source pending ++ Boundary # ls) Boundary
+      (Lists.map Span bridge ++ Lists.map Filled filled ++ Lists.map Vacant vacant ++ Boundary # rs)
+
+/// The terminal overflow cursor is at the destination's right boundary.
+/// The destination prefix lies nearest-first to its left, followed by the
+/// central separator and the marked and unread parts of the source word.
+def overflow_tape : list α → list α → list β → list γ →
+    list (field_cell α β γ) → list (field_cell α β γ) → tape (field_cell α β γ) where
+  overflow_tape copied pending filled bridge ls rs =
+    mk_tape (reverse (Lists.map Span bridge ++ Lists.map Filled filled) ++
+      Boundary # (Lists.map Marked copied ++ Lists.map Source pending ++ Boundary # ls)) Boundary rs
+
+/// Each cycle transfers exactly one pair of source and vacant destination values.
+lemma iterate_transfer_pair:
+    fixes α β γ : {eq}
+      and sources copied : list α
+      and targets filled : list β
+      and span bridge : list γ
+  assumes marks: ∀a. a ∈ copied ⇒ a ∈ sources
+      and written: ∀b. b ∈ filled ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and source: x ∈ sources
+      and target: y ∈ targets
+      and retained: keep x = True
+    shows PartialIteration.iterate (5 + 2 ⋅ length copied + 2 ⋅ length filled + 2 ⋅ length bridge)
+      (step (selected_transfer sources targets span keep merge))
+      (Ready, transfer_tape copied (x # pending) filled (y # vacant) bridge ls rs) =
+      Just (Ready, transfer_tape (copied ++ [x]) pending (filled ++ [merge x y]) vacant bridge ls rs)
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?left = (Lists.map Source pending ++ Boundary # ls : list (field_cell α β γ))
+  let ?right = (Lists.map Vacant vacant ++ Boundary # rs : list (field_cell α β γ))
+  let ?side = Lists.map Span bridge ++ Lists.map Filled filled ++ Vacant y # ?right
+  let ?middle = mk_tape (Lists.map Marked (copied ++ [x]) ++ ?left) Boundary ?side
+  let ?across = length bridge + length filled
+  have mark: PartialIteration.iterate (Suc (length copied) + Suc (length copied)) (step ?machine)
+      (Ready, transfer_tape copied (x # pending) filled (y # vacant) bridge ls rs) =
+      Just (Carry x, ?middle)
+    using iterate_mark_source[OF marks source, where ls = ?left and rs = ?side
+      and keep = keep and merge = merge and targets = targets and span = span]
+    by (simp only: transfer_tape.def Lists.map.simps append.simps)
+  have insert: PartialIteration.iterate (Suc (?across + Suc (Suc ?across))) (step ?machine) (Carry x, ?middle) =
+      Just (Ready, transfer_tape (copied ++ [x]) pending (filled ++ [merge x y]) vacant bridge ls rs)
+    using iterate_insert_field[OF source target retained written supported,
+      where ls = (Lists.map Marked (copied ++ [x]) ++ ?left) and rs = ?right and merge = merge]
+    by (simp only: transfer_tape.def)
+  have count: Suc (length copied) + Suc (length copied) + Suc (?across + Suc (Suc ?across)) =
+      5 + 2 ⋅ length copied + 2 ⋅ length filled + 2 ⋅ length bridge
+    by omega
+  show ?thesis
+    using PartialIteration.iterate_compose[OF mark insert]
+    by (simp only: count)
+qed
+
+/// A discarded source is marked and restored like any other source, but
+/// its carried state returns directly to the center without writing a target cell.
+lemma iterate_skip_source:
+    fixes α β γ : {eq}
+      and sources copied : list α
+      and targets filled : list β
+      and span bridge : list γ
+      and keep : α → bool
+  assumes supported: ∀a. a ∈ copied ⇒ a ∈ sources
+      and source: x ∈ sources
+      and skipped: keep x = False
+    shows PartialIteration.iterate (3 + 2 ⋅ length copied)
+      (step (selected_transfer sources targets span keep merge))
+      (Ready, transfer_tape copied (x # pending) filled vacant bridge ls rs) =
+      Just (Ready, transfer_tape (copied ++ [x]) pending filled vacant bridge ls rs)
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?left = (Lists.map Source pending ++ Boundary # ls : list (field_cell α β γ))
+  let ?right = Lists.map Span bridge ++ Lists.map Filled filled ++ Lists.map Vacant vacant ++ Boundary # rs
+  let ?marks = Lists.map Marked (copied ++ [x]) ++ ?left
+  let ?after = transfer_tape (copied ++ [x]) pending filled vacant bridge ls rs
+  let ?count = Suc (length copied) + Suc (length copied)
+  have mark: PartialIteration.iterate ?count (step ?machine)
+      (Ready, transfer_tape copied (x # pending) filled vacant bridge ls rs) = Just (Carry x, ?after)
+    using iterate_mark_source[OF supported source, where ls = ?left and rs = ?right and keep = keep
+      and merge = merge and targets = targets and span = span]
+    by (simp only: transfer_tape.def Lists.map.simps append.simps)
+  have skip: step ?machine (Carry x, ?after) = Just (Ready, ?after)
+    using step_transfer[where p = (Carry x) and a = (Boundary : field_cell α β γ) and ls = ?marks and rs = ?right
+      and keep = keep and merge = merge and sources = sources and targets = targets and span = span]
+      source skipped
+    by (auto simp: transfer_tape.def transfer_states.def field_alphabet.def list.member_map
+      transfer_instruction.simps execute.simps move.simps write.def)
+  have count: 3 + 2 ⋅ length copied = Suc ?count
+    by omega
+  show ?thesis
+    by (simp only: count PartialIteration.iterate_suc_right[of ?count] mark Data.Maybe.Basic.bind_left skip)
+qed
+
+/// Count the actual transferred and skipped cells, including restoration.
+/// A skipped source never makes the journey across the span.
+fun selected_transfer_count : (α → bool) → ℕ → ℕ → ℕ → list α → ℕ where
+  selected_transfer_count keep span copied filled [] = 3 + 2 ⋅ copied |
+  selected_transfer_count keep span copied filled (a # rest) =
+    (if keep a then (5 + 2 ⋅ copied + 2 ⋅ filled + 2 ⋅ span) +
+        selected_transfer_count keep span (Suc copied) (Suc filled) rest
+     else (3 + 2 ⋅ copied) + selected_transfer_count keep span (Suc copied) filled rest)
+
+/// Transferring every source is the constant-true selection.
+def transfer : list α → list β → list γ → (α → β → β) →
+    machine (transfer_state α) (field_cell α β γ) where
+  transfer sources targets span merge = selected_transfer sources targets span (constant True) merge
+
+/// Continue a partially completed framed transfer, preserving the
+/// preallocated space and merging paired cells in their field order.
+lemma iterate_transfer_fields:
+    fixes α β γ : {eq}
+      and pairs : list (α × β)
+      and sources copied : list α
+      and targets filled : list β
+      and span bridge : list γ
+  assumes marks: ∀a. a ∈ copied ⇒ a ∈ sources
+      and written: ∀b. b ∈ filled ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and inputs: ∀ab. ab ∈ pairs ⇒ fst ab ∈ sources ∧ snd ab ∈ targets
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+      and aligned: length copied = length filled
+    shows PartialIteration.iterate
+      (Adjacent.instruction_count (length copied) (length pairs) + 2 ⋅ length bridge ⋅ length pairs)
+      (step (transfer sources targets span merge))
+      (Ready, transfer_tape copied (Lists.map fst pairs) filled (Lists.map snd pairs ++ extra) bridge ls rs) =
+      Just (Done, mk_tape (Lists.map Source (copied ++ Lists.map fst pairs) ++ Boundary # ls) Boundary
+        (Lists.map Span bridge ++ Lists.map Filled (filled ++ [merge a b | (a, b) ← pairs]) ++
+          Lists.map Vacant extra ++ Boundary # rs))
+using marks written inputs aligned
+proof (induct pairs arbitrary: copied filled)
+  case (Nil prefix output)
+  show ?case
+    using iterate_restore_field[OF Nil.prems(1), where keep = (constant True) and targets = targets and span = span and merge = merge
+      and ls = ls and rs = (Lists.map Span bridge ++ Lists.map Filled output ++ Lists.map Vacant extra ++ Boundary # rs)]
+    by (simp only: transfer.def transfer_tape.def Lists.map.simps length.simps append.simps append_nil
+      Adjacent.instruction_count.simps mul_zero add_right_zero)
+next
+  case (Cons pair rest prefix output)
+  let ?source = fst pair
+  let ?target = snd pair
+  let ?updated_source = prefix ++ [?source]
+  let ?merged = merge ?source ?target
+  let ?updated_destination = output ++ [?merged]
+  let ?vacant = Lists.map snd rest ++ extra
+  let ?middle = transfer_tape ?updated_source (Lists.map fst rest) ?updated_destination ?vacant bridge ls rs
+  let ?machine = transfer sources targets span merge
+  let ?first = 5 + 2 ⋅ length prefix + 2 ⋅ length output + 2 ⋅ length bridge
+  let ?remaining = Adjacent.instruction_count (Suc (length prefix)) (length rest) + 2 ⋅ length bridge ⋅ length rest
+  have values: ?source ∈ sources ∧ ?target ∈ targets
+    using Cons.prems(3)
+    by simp
+  have a: ?source ∈ sources
+    using values
+    by iprover
+  have b: ?target ∈ targets
+    using values
+    by iprover
+  have retained: (constant True) ?source = True
+    by (simp only: constant_apply)
+  have first: PartialIteration.iterate ?first (step ?machine)
+      (Ready, transfer_tape prefix (Lists.map fst (pair # rest)) output
+        (Lists.map snd (pair # rest) ++ extra) bridge ls rs) = Just (Ready, ?middle)
+    using iterate_transfer_pair[OF Cons.prems(1) Cons.prems(2) supported a b retained, where merge = merge
+      and pending = (Lists.map fst rest) and vacant = ?vacant and ls = ls and rs = rs]
+    by (simp only: transfer.def Lists.map.simps append.simps)
+  have more_marks: ∀a. a ∈ ?updated_source ⇒ a ∈ sources
+    using Cons.prems(1) a
+    by (auto simp: member_append)
+  have more_written: ∀b. b ∈ ?updated_destination ⇒ b ∈ targets
+    using Cons.prems(2) closed[OF a b]
+    by (auto simp: member_append)
+  have more_inputs: ∀ab. ab ∈ rest ⇒ fst ab ∈ sources ∧ snd ab ∈ targets
+    using Cons.prems(3)
+    by (simp only: member_cons; iprover)
+  have lengths: length ?updated_source = length ?updated_destination
+    by (simp only: length_append length.simps Cons.prems(4))
+  have merged_head: (λ(a, b). merge a b) pair = ?merged
+    by (cases pair) simp
+  have remaining: PartialIteration.iterate ?remaining (step ?machine) (Ready, ?middle) =
+      Just (Done, mk_tape (Lists.map Source (prefix ++ Lists.map fst (pair # rest)) ++ Boundary # ls) Boundary
+        (Lists.map Span bridge ++ Lists.map Filled (output ++ [merge a b | (a, b) ← pair # rest]) ++
+          Lists.map Vacant extra ++ Boundary # rs))
+    using Cons.IH[OF more_marks more_written more_inputs lengths]
+    by (simp only: length_append length.simps add_right_suc add_right_zero Lists.map.simps
+      merged_head append_assoc append.simps)
+  have count: ?first + ?remaining =
+      Adjacent.instruction_count (length prefix) (length (pair # rest)) +
+        2 ⋅ length bridge ⋅ length (pair # rest)
+    by (simp only: length.simps Adjacent.instruction_count.simps Cons.prems(4)[symmetric]; ring)
+  show ?case
+    using PartialIteration.iterate_compose[OF first remaining]
+    by (simp only: count)
+qed
+
+/// Merge the entire source into preallocated destination cells, with
+/// one carried value at a time. Both exterior frames and the middle span
+/// are preserved and the native head returns to the starting separator.
+theorem evaluates_transfer:
+    fixes α β γ : {eq}
+      and pairs : list (α × β)
+      and sources : list α
+      and targets : list β
+      and span bridge : list γ
+  assumes supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and inputs: ∀ab. ab ∈ pairs ⇒ fst ab ∈ sources ∧ snd ab ∈ targets
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+    shows Time.evaluates_in (transfer sources targets span merge)
+      (Adjacent.instruction_count Zero (length pairs) + 2 ⋅ length bridge ⋅ length pairs)
+      (start (transfer sources targets span merge)
+        (transfer_tape [] (Lists.map fst pairs) [] (Lists.map snd pairs ++ extra) bridge ls rs))
+      (Done, mk_tape (Lists.map Source (Lists.map fst pairs) ++ Boundary # ls) Boundary
+        (Lists.map Span bridge ++ Lists.map Filled [merge a b | (a, b) ← pairs] ++
+          Lists.map Vacant extra ++ Boundary # rs))
+proof -
+  let ?machine = transfer sources targets span merge
+  let ?source = transfer_tape [] (Lists.map fst pairs) [] (Lists.map snd pairs ++ extra) bridge ls rs
+  let ?target = mk_tape (Lists.map Source (Lists.map fst pairs) ++ Boundary # ls) Boundary
+    (Lists.map Span bridge ++ Lists.map Filled [merge a b | (a, b) ← pairs] ++
+      Lists.map Vacant extra ++ Boundary # rs)
+  have run: PartialIteration.iterate
+      (Adjacent.instruction_count Zero (length pairs) + 2 ⋅ length bridge ⋅ length pairs)
+      (step ?machine) (start ?machine ?source) = Just (Done, ?target)
+    using iterate_transfer_fields[where pairs = pairs and copied = ([] : list α) and filled = ([] : list β)
+      and sources = sources and targets = targets and bridge = bridge and span = span and merge = merge
+      and extra = extra and ls = ls and rs = rs] supported inputs closed
+    by (simp add: transfer.def selected_transfer.def start.def)
+  have terminal: step ?machine (Done, ?target) = Nothing
+    by (simp only: transfer.def transfer_done)
+  show ?thesis
+    by (rule Time.evaluates_in_intro[OF run terminal])
+qed
+
+/// Every prefix of the native transfer stays within the original stored
+/// window, including both arbitrary exterior frames.
+theorem space_within_transfer:
+    fixes α β γ : {eq}
+      and pairs : list (α × β)
+      and sources : list α
+      and targets : list β
+      and span bridge : list γ
+  assumes supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and inputs: ∀ab. ab ∈ pairs ⇒ fst ab ∈ sources ∧ snd ab ∈ targets
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+    shows Space.space_within (transfer sources targets span merge)
+      (Space.window_size
+        (transfer_tape [] (Lists.map fst pairs) [] (Lists.map snd pairs ++ extra) bridge ls rs))
+      (start (transfer sources targets span merge)
+        (transfer_tape [] (Lists.map fst pairs) [] (Lists.map snd pairs ++ extra) bridge ls rs))
+proof -
+  let ?source = transfer_tape [] (Lists.map fst pairs) [] (Lists.map snd pairs ++ extra) bridge ls rs
+  let ?target = mk_tape (Lists.map Source (Lists.map fst pairs) ++ Boundary # ls) Boundary
+    (Lists.map Span bridge ++ Lists.map Filled [merge a b | (a, b) ← pairs] ++
+      Lists.map Vacant extra ++ Boundary # rs)
+  have size: Space.window_size ?target = Space.window_size ?source
+    by (simp only: transfer_tape.def Space.window_size_mk length_append length_map
+      length.simps Lists.map.simps append.simps; omega)
+  show ?thesis
+    using Space.space_within_evaluates_in_final[OF evaluates_transfer[OF supported inputs closed,
+      where extra = extra and ls = ls and rs = rs]]
+    by (simp only: snd_pair size)
+qed
+
+/// If the next selected value has no remaining destination slot, one
+/// complete source-selection cycle terminates at the overflow delimiter.
+theorem evaluates_transfer_pair_overflow:
+    fixes α β γ : {eq}
+      and sources copied : list α
+      and targets filled : list β
+      and span bridge : list γ
+  assumes marks: ∀a. a ∈ copied ⇒ a ∈ sources
+      and written: ∀b. b ∈ filled ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and source: x ∈ sources
+      and retained: keep x = True
+    shows Time.evaluates_in (selected_transfer sources targets span keep merge)
+      (Suc (length copied) + Suc (length copied) + Suc (Suc (length bridge + length filled)))
+      (Ready, transfer_tape copied (x # pending) filled [] bridge ls rs)
+      (Overflow, overflow_tape (copied ++ [x]) pending filled bridge ls rs)
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?left = (Lists.map Source pending ++ Boundary # ls : list (field_cell α β γ))
+  let ?prefix = (Lists.map Span bridge ++ Lists.map Filled filled : list (field_cell α β γ))
+  let ?middle = mk_tape (Lists.map Marked (copied ++ [x]) ++ ?left) Boundary (?prefix ++ Boundary # rs)
+  have marked: PartialIteration.iterate (Suc (length copied) + Suc (length copied)) (step ?machine)
+      (Ready, transfer_tape copied (x # pending) filled [] bridge ls rs) = Just (Carry x, ?middle)
+    using iterate_mark_source[OF marks source, where ls = ?left and rs = ?prefix ++ Boundary # rs
+      and keep = keep and merge = merge and targets = targets and span = span]
+    by (simp only: transfer_tape.def Lists.map.simps append.simps append_assoc)
+  have rejected: Time.evaluates_in ?machine (Suc (Suc (length bridge + length filled))) (Carry x, ?middle)
+      (Overflow, mk_tape
+        (reverse ?prefix ++ Boundary # (Lists.map Marked (copied ++ [x]) ++ ?left)) Boundary rs)
+    using evaluates_insert_overflow[where ls = Lists.map Marked (copied ++ [x]) ++ ?left and rs = rs,
+      OF source retained written supported]
+    by (simp only: append_assoc)
+  show ?thesis
+    using Time.evaluates_in_prefix[OF marked rejected]
+    by (simp only: overflow_tape.def append_assoc)
+qed
+
+/// A rejecting native transfer exposes its complete terminal frame. The
+/// source is partitioned into a marked prefix and an unread suffix, every
+/// original reserve cell has been filled, and both exterior frames and the
+/// exact charged window are retained. The layout identifies the actual
+/// cursor needed by a subsequent rewind and cleanup programme.
+theorem evaluates_selected_transfer_overflow_frame:
+    fixes α β γ : {eq}
+      and sources copied pending : list α
+      and targets filled reserves : list β
+      and span bridge : list γ
+  assumes marks: ∀a. a ∈ copied ⇒ a ∈ sources
+      and source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and written: ∀b. b ∈ filled ⇒ b ∈ targets
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+      and overflow: length reserves < length (filter keep pending)
+    shows ∃ticks processed remaining values.
+      Time.evaluates_in (selected_transfer sources targets span keep merge) ticks
+        (Ready, transfer_tape copied pending filled reserves bridge ls rs)
+        (Overflow, overflow_tape processed remaining values bridge ls rs)
+      ∧ processed ++ remaining = copied ++ pending
+      ∧ length values = length filled + length reserves
+      ∧ (∀value. value ∈ values ⇒ value ∈ targets)
+      ∧ Space.window_size (overflow_tape processed remaining values bridge ls rs) =
+        Space.window_size (transfer_tape copied pending filled reserves bridge ls rs)
+using marks source written reserved overflow
+proof (induct pending arbitrary: copied filled reserves)
+  case (Nil marked output slots)
+  show ?case
+    using Nil.prems(5)
+    by simp
+next
+  case (Cons a rest marked output slots)
+  note source_marks = Cons.prems(1)
+  note source_pending = Cons.prems(2)
+  note target_written = Cons.prems(3)
+  note target_reserved = Cons.prems(4)
+  note over_capacity = Cons.prems(5)
+  note induction = Cons.IH
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?marked = marked ++ [a]
+  have a: a ∈ sources
+    using source_pending
+    by (simp only: member_cons; iprover)
+  have marks: ∀x. x ∈ ?marked ⇒ x ∈ sources
+    using source_marks a
+    by (auto simp: member_append)
+  have pending: ∀x. x ∈ rest ⇒ x ∈ sources
+    using source_pending
+    by (simp only: member_cons; iprover)
+  show ?case
+  proof (cases (keep a))
+    case True
+    show ?thesis
+    proof (cases slots)
+      case Nil
+      let ?count = Suc (length marked) + Suc (length marked) + Suc (Suc (length bridge + length output))
+      let ?final = overflow_tape ?marked rest output bridge ls rs
+      have rejected: Time.evaluates_in ?machine ?count
+          (Ready, transfer_tape marked (a # rest) output slots bridge ls rs) (Overflow, ?final)
+        using evaluates_transfer_pair_overflow[OF source_marks target_written supported a True,
+          where pending = rest and ls = ls and rs = rs]
+        by (simp only: Nil overflow_tape.def)
+      have partition: ?marked ++ rest = marked ++ (a # rest)
+        by (simp only: append_assoc append.simps)
+      have length: length output = length output + length slots
+        by (simp only: Nil length.simps; arith)
+      have size: Space.window_size ?final = Space.window_size (transfer_tape marked (a # rest) output slots bridge ls rs)
+        by (simp only: Nil overflow_tape.def transfer_tape.def Space.window_size_mk
+          length_append length_map length_reverse length.simps; arith)
+      show ?thesis
+        by (witness (?count); witness (?marked); witness rest; witness output;
+          iprover only: rejected partition length target_written size)
+    next
+      case (Cons b more)
+      have b: b ∈ targets
+        using target_reserved
+        by (simp only: Cons member_cons; iprover)
+      have reserves: ∀x. x ∈ more ⇒ x ∈ targets
+        using target_reserved
+        by (simp only: Cons member_cons; iprover)
+      have overflow: length more < length (filter keep rest)
+        using over_capacity
+        by (simp add: Cons filter.simps True less_iff_suc_le)
+      let ?output = output ++ [merge a b]
+      let ?middle = transfer_tape ?marked rest ?output more bridge ls rs
+      let ?first = 5 + 2 ⋅ length marked + 2 ⋅ length output + 2 ⋅ length bridge
+      have written: ∀x. x ∈ ?output ⇒ x ∈ targets
+        using target_written closed[OF a b]
+        by (auto simp: member_append)
+      obtain ticks processed remaining values where
+          rest_run: Time.evaluates_in ?machine ticks (Ready, ?middle)
+            (Overflow, overflow_tape processed remaining values bridge ls rs)
+          and rest_partition: processed ++ remaining = ?marked ++ rest
+          and rest_length: length values = length ?output + length more
+          and values: ∀value. value ∈ values ⇒ value ∈ targets
+          and rest_size: Space.window_size (overflow_tape processed remaining values bridge ls rs) = Space.window_size ?middle
+        using induction[OF marks pending written reserves overflow]
+        by iprover
+      have first: PartialIteration.iterate ?first (step ?machine)
+          (Ready, transfer_tape marked (a # rest) output slots bridge ls rs) = Just (Ready, ?middle)
+        using iterate_transfer_pair[OF source_marks target_written supported a b True,
+          where pending = rest and vacant = more and ls = ls and rs = rs and merge = merge]
+        by (simp only: Cons)
+      have complete: Time.evaluates_in ?machine (?first + ticks)
+          (Ready, transfer_tape marked (a # rest) output slots bridge ls rs)
+          (Overflow, overflow_tape processed remaining values bridge ls rs)
+        by (rule Time.evaluates_in_prefix[OF first rest_run])
+      have partition: processed ++ remaining = marked ++ (a # rest)
+        by (simp only: rest_partition append_assoc append.simps)
+      have length: length values = length output + length slots
+        using rest_length
+        by (simp only: Cons length_append length.simps; arith)
+      have size: Space.window_size (overflow_tape processed remaining values bridge ls rs) =
+          Space.window_size (transfer_tape marked (a # rest) output slots bridge ls rs)
+        using rest_size
+        by (simp only: Cons transfer_tape.def Space.window_size_mk length_append length_map length.simps; arith)
+      show ?thesis
+        by (witness (?first + ticks); witness processed; witness remaining; witness values;
+          iprover only: complete partition length values size)
+    qed
+  next
+    case False
+    let ?middle = transfer_tape ?marked rest output slots bridge ls rs
+    let ?first = 3 + 2 ⋅ length marked
+    have overflow: length slots < length (filter keep rest)
+      using over_capacity
+      by (simp only: filter.simps False bool.case.simps)
+    obtain ticks processed remaining values where
+        rest_run: Time.evaluates_in ?machine ticks (Ready, ?middle)
+          (Overflow, overflow_tape processed remaining values bridge ls rs)
+        and rest_partition: processed ++ remaining = ?marked ++ rest
+        and length: length values = length output + length slots
+        and values: ∀value. value ∈ values ⇒ value ∈ targets
+        and rest_size: Space.window_size (overflow_tape processed remaining values bridge ls rs) = Space.window_size ?middle
+      using induction[OF marks pending target_written target_reserved overflow]
+      by iprover
+    have first: PartialIteration.iterate ?first (step ?machine)
+        (Ready, transfer_tape marked (a # rest) output slots bridge ls rs) = Just (Ready, ?middle)
+      by (rule iterate_skip_source[OF source_marks a False])
+    have complete: Time.evaluates_in ?machine (?first + ticks)
+        (Ready, transfer_tape marked (a # rest) output slots bridge ls rs)
+        (Overflow, overflow_tape processed remaining values bridge ls rs)
+      by (rule Time.evaluates_in_prefix[OF first rest_run])
+    have partition: processed ++ remaining = marked ++ (a # rest)
+      by (simp only: rest_partition append_assoc append.simps)
+    have size: Space.window_size (overflow_tape processed remaining values bridge ls rs) =
+        Space.window_size (transfer_tape marked (a # rest) output slots bridge ls rs)
+      using rest_size
+      by (simp only: transfer_tape.def Space.window_size_mk length_append length_map length.simps; arith)
+    show ?thesis
+      by (witness (?first + ticks); witness processed; witness remaining; witness values;
+        iprover only: complete partition length values size)
+  qed
+qed
+
+/// Rewind from the overflow boundary to the central source anchor. Only
+/// filled destination cells and passive span cells are crossed; both frames
+/// and every source mark remain unchanged.
+def rewind_overflow : (eq α, eq β, eq γ) ⇒ list β → list γ → machine ℕ (field_cell α β γ) where
+  rewind_overflow targets span =
+    Calls.enter_by_move Left [Boundary]
+      (ScanRight.rewind_letters Boundary (Lists.map Span span ++ Lists.map Filled targets))
+
+/// The native overflow rewind retains the field boundary as its exterior.
+lemma blank_rewind_overflow:
+  fixes α β γ : {eq}
+    and targets : list β
+    and span : list γ
+  shows Machine.blank (rewind_overflow targets span) = (Boundary : field_cell α β γ)
+by (simp only: rewind_overflow.def Calls.blank_enter_by_move ScanRight.blank_rewind_letters)
+
+/// An actual overflow cursor returns to the central separator in one
+/// instruction per filled or span cell and its initial left move. The
+/// marked source prefix and unread source suffix retain their exact order,
+/// and every execution prefix fits the initial physical window.
+theorem evaluates_rewind_overflow:
+    fixes α β γ : {eq}
+      and copied pending : list α
+      and targets values : list β
+      and span bridge : list γ
+  assumes written: ∀value. value ∈ values ⇒ value ∈ targets
+      and supported: ∀value. value ∈ bridge ⇒ value ∈ span
+    shows Time.evaluates_in (rewind_overflow targets span) (Suc (length bridge + length values))
+      (start (rewind_overflow targets span) (overflow_tape copied pending values bridge ls rs))
+      (Tagged.state (Suc Zero) Zero, transfer_tape copied pending values [] bridge ls rs) ∧
+      Space.space_within (rewind_overflow targets span)
+        (Space.window_size (overflow_tape copied pending values bridge ls rs))
+        (start (rewind_overflow targets span) (overflow_tape copied pending values bridge ls rs))
+proof -
+  let ?alphabet = (Lists.map Span span ++ Lists.map Filled targets : list (field_cell α β γ))
+  let ?prefix = (Lists.map Span bridge ++ Lists.map Filled values : list (field_cell α β γ))
+  let ?left = Lists.map Marked copied ++ Lists.map Source pending ++ Boundary # ls
+  let ?scan = ScanRight.rewind_letters (Boundary : field_cell α β γ) ?alphabet
+  let ?source = overflow_tape copied pending values bridge ls rs
+  let ?target = transfer_tape copied pending values [] bridge ls rs
+  let ?program = (rewind_overflow targets span : machine ℕ (field_cell α β γ))
+  have word: ∀cell. cell ∈ reverse ?prefix ⇒ cell ∈ ?alphabet
+    using written supported
+    by (auto simp: member_reverse member_append list.member_map)
+  have boundary: (Boundary : field_cell α β γ) ∉ ?alphabet
+    by (auto simp: member_append list.member_map)
+  have body: Time.evaluates_in ?scan (length bridge + length values)
+      (start ?scan (move (Machine.blank ?scan) Left ?source)) (Zero, ?target)
+    using ScanRight.evaluates_in_rewind_letters_boundary[OF word boundary,
+      where exterior = Boundary and ls = ?left and anchor = Boundary and rs = rs]
+    by (simp only: ScanRight.blank_rewind_letters move.simps overflow_tape.def transfer_tape.def
+      Lists.map.simps append.simps append_nil append_assoc reverse_reverse length_reverse length_append length_map)
+  have listed: read ?source ∈ [Boundary]
+    by (simp only: overflow_tape.def tape.simps member_cons member_nil; iprover)
+  have run: Time.evaluates_in ?program (Suc (length bridge + length values)) (start ?program ?source)
+      (Tagged.state (Suc Zero) Zero, ?target)
+    using Calls.evaluates_enter_by_move[OF listed body]
+    by (simp only: rewind_overflow.def Tagged.tag_configuration_pair)
+  have size: Space.window_size ?target = Space.window_size ?source
+    by (simp only: transfer_tape.def overflow_tape.def Space.window_size_mk
+      length_append length_map length_reverse length.simps Lists.map.simps append.simps; arith)
+  have space: Space.space_within ?program (Space.window_size ?source) (start ?program ?source)
+    using Space.space_within_evaluates_in_final[OF run]
+    by (simp only: snd_pair size)
+  show ?thesis
+    by (iprover only: run space)
+qed
+
+/// An overfull selected field reaches the actual rejecting control in
+/// finitely many native instructions. Its exact stored window is preserved,
+/// including the rejected source cell, all remaining source cells and padding.
+theorem evaluates_selected_transfer_overflow:
+    fixes α β γ : {eq}
+      and sources copied pending : list α
+      and targets filled reserves : list β
+      and span bridge : list γ
+  assumes marks: ∀a. a ∈ copied ⇒ a ∈ sources
+      and source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and written: ∀b. b ∈ filled ⇒ b ∈ targets
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+      and overflow: length reserves < length (filter keep pending)
+    shows ∃ticks output. Time.evaluates_in (selected_transfer sources targets span keep merge) ticks
+        (Ready, transfer_tape copied pending filled reserves bridge ls rs) (Overflow, output)
+      ∧ Space.window_size output = Space.window_size (transfer_tape copied pending filled reserves bridge ls rs)
+using evaluates_selected_transfer_overflow_frame[OF marks source written reserved supported closed overflow,
+  where ls = ls and rs = rs]
+by iprover
+
+/// Transfer exactly the selected source values to the same number of
+/// reserve cells, in source order, preserving unused reserves and the span.
+lemma iterate_selected_transfer:
+    fixes α β γ : {eq}
+      and sources copied pending : list α
+      and targets filled vacant extra : list β
+      and span bridge : list γ
+      and keep : α → bool
+  assumes marks: ∀a. a ∈ copied ⇒ a ∈ sources
+      and source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and written: ∀b. b ∈ filled ⇒ b ∈ targets
+      and reserved: ∀b. b ∈ vacant ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+      and enough: length (filter keep pending) = length vacant
+    shows PartialIteration.iterate (selected_transfer_count keep (length bridge) (length copied) (length filled) pending)
+      (step (selected_transfer sources targets span keep merge))
+      (Ready, transfer_tape copied pending filled (vacant ++ extra) bridge ls rs) =
+      Just (Done, mk_tape (Lists.map Source (copied ++ pending) ++ Boundary # ls) Boundary
+        (Lists.map Span bridge ++ Lists.map Filled (filled ++ zip_with merge (filter keep pending) vacant) ++
+          Lists.map Vacant extra ++ Boundary # rs))
+using marks source written reserved enough
+proof (induct pending arbitrary: copied filled vacant)
+  case (Nil marked output slots)
+  have empty: slots = []
+    using Nil.prems(5)
+    by (cases slots) simp
+  show ?case
+    using iterate_restore_field[OF Nil.prems(1), where targets = targets and span = span and keep = keep
+      and merge = merge and ls = ls and rs = (Lists.map Span bridge ++ Lists.map Filled output ++
+        Lists.map Vacant extra ++ Boundary # rs)]
+    by (simp only: empty transfer_tape.def Lists.map.simps append.simps append_nil filter.simps
+      zip_with.simps selected_transfer_count.simps)
+next
+  case (Cons a rest marked output slots)
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?marked = marked ++ [a]
+  have a: a ∈ sources
+    using Cons.prems(2)
+    by simp
+  have marks: ∀x. x ∈ ?marked ⇒ x ∈ sources
+    using Cons.prems(1) a
+    by (auto simp: member_append)
+  have pending: ∀x. x ∈ rest ⇒ x ∈ sources
+    using Cons.prems(2)
+    by (simp only: member_cons; iprover)
+  have source_size: length ?marked = Suc (length marked)
+    by (simp only: length_append length.simps add_right_suc add_right_zero)
+  show ?case
+  proof (cases (keep a))
+    case True
+    obtain b more where slots: slots = b # more
+      using Cons.prems(5) True
+      by (cases slots) (auto simp: filter.simps)
+    have b: b ∈ targets
+      using Cons.prems(4)
+      by (simp only: slots member_cons; iprover)
+    have reserves: ∀x. x ∈ more ⇒ x ∈ targets
+      using Cons.prems(4)
+      by (simp only: slots member_cons; iprover)
+    have enough: length (filter keep rest) = length more
+      using Cons.prems(5)
+      by (simp add: slots filter.simps True)
+    let ?output = output ++ [merge a b]
+    let ?middle = transfer_tape ?marked rest ?output (more ++ extra) bridge ls rs
+    let ?first = 5 + 2 ⋅ length marked + 2 ⋅ length output + 2 ⋅ length bridge
+    let ?time = selected_transfer_count keep (length bridge) (Suc (length marked)) (Suc (length output)) rest
+    have written: ∀x. x ∈ ?output ⇒ x ∈ targets
+      using Cons.prems(3) closed[OF a b]
+      by (auto simp: member_append)
+    have target_size: length ?output = Suc (length output)
+      by (simp only: length_append length.simps add_right_suc add_right_zero)
+    have first: PartialIteration.iterate ?first (step ?machine)
+        (Ready, transfer_tape marked (a # rest) output (slots ++ extra) bridge ls rs) = Just (Ready, ?middle)
+      using iterate_transfer_pair[OF Cons.prems(1) Cons.prems(3) supported a b True, where merge = merge
+        and pending = rest and vacant = (more ++ extra) and ls = ls and rs = rs]
+      by (simp only: slots append.simps)
+    have tail: PartialIteration.iterate ?time (step ?machine) (Ready, ?middle) =
+        Just (Done, mk_tape (Lists.map Source (marked ++ a # rest) ++ Boundary # ls) Boundary
+          (Lists.map Span bridge ++ Lists.map Filled (output ++ zip_with merge (filter keep (a # rest)) slots) ++
+            Lists.map Vacant extra ++ Boundary # rs))
+      using Cons.IH[OF marks pending written reserves enough]
+      by (simp only: source_size target_size filter.simps True bool.case.simps slots zip_with.simps append_assoc append.simps)
+    show ?thesis
+      using PartialIteration.iterate_compose[OF first tail]
+      by (simp only: selected_transfer_count.simps True bool.case.simps)
+  next
+    case False
+    let ?middle = transfer_tape ?marked rest output (slots ++ extra) bridge ls rs
+    let ?first = 3 + 2 ⋅ length marked
+    let ?time = selected_transfer_count keep (length bridge) (Suc (length marked)) (length output) rest
+    have enough: length (filter keep rest) = length slots
+      using Cons.prems(5)
+      by (simp only: filter.simps False bool.case.simps)
+    have first: PartialIteration.iterate ?first (step ?machine)
+        (Ready, transfer_tape marked (a # rest) output (slots ++ extra) bridge ls rs) = Just (Ready, ?middle)
+      by (rule iterate_skip_source[OF Cons.prems(1) a False])
+    have tail: PartialIteration.iterate ?time (step ?machine) (Ready, ?middle) =
+        Just (Done, mk_tape (Lists.map Source (marked ++ a # rest) ++ Boundary # ls) Boundary
+          (Lists.map Span bridge ++ Lists.map Filled (output ++ zip_with merge (filter keep (a # rest)) slots) ++
+            Lists.map Vacant extra ++ Boundary # rs))
+      using Cons.IH[OF marks pending Cons.prems(3) Cons.prems(4) enough]
+      by (simp only: source_size filter.simps False bool.case.simps append_assoc append.simps)
+    show ?thesis
+      using PartialIteration.iterate_compose[OF first tail]
+      by (simp only: selected_transfer_count.simps False bool.case.simps)
+  qed
+qed
+
+/// Continue selected transfer from a supported marked source prefix and
+/// an already filled destination prefix. A fitting remaining word restores
+/// the whole source and retains every unused reserve position.
+theorem evaluates_selected_transfer_from:
+    fixes α β γ : {eq}
+      and sources copied pending : list α
+      and targets filled reserves : list β
+      and span bridge : list γ
+  assumes marks: ∀a. a ∈ copied ⇒ a ∈ sources
+      and source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and written: ∀b. b ∈ filled ⇒ b ∈ targets
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+      and enough: length (filter keep pending) ≤ length reserves
+    shows Time.evaluates_in (selected_transfer sources targets span keep merge)
+      (selected_transfer_count keep (length bridge) (length copied) (length filled) pending)
+      (Ready, transfer_tape copied pending filled reserves bridge ls rs)
+      (Done, mk_tape (Lists.map Source (copied ++ pending) ++ Boundary # ls) Boundary
+        (Lists.map Span bridge ++ Lists.map Filled
+          (filled ++ zip_with merge (filter keep pending) (take (length (filter keep pending)) reserves)) ++
+          Lists.map Vacant (drop (length (filter keep pending)) reserves) ++ Boundary # rs))
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?selected = filter keep pending
+  let ?count = length ?selected
+  let ?vacant = take ?count reserves
+  let ?extra = drop ?count reserves
+  have sized: length ?vacant = length ?selected
+    by (rule length_take[OF enough])
+  have supported_vacancies: ∀b. b ∈ ?vacant ⇒ b ∈ targets
+    by (iprover only: reserved member_take)
+  have run: PartialIteration.iterate
+      (selected_transfer_count keep (length bridge) (length copied) (length filled) pending)
+      (step ?machine) (Ready, transfer_tape copied pending filled reserves bridge ls rs) =
+      Just (Done, mk_tape (Lists.map Source (copied ++ pending) ++ Boundary # ls) Boundary
+        (Lists.map Span bridge ++ Lists.map Filled (filled ++ zip_with merge ?selected ?vacant) ++
+          Lists.map Vacant ?extra ++ Boundary # rs))
+    using iterate_selected_transfer[OF marks source written supported_vacancies supported closed sized[symmetric],
+      where extra = ?extra and ls = ls and rs = rs]
+    by (simp only: take_drop)
+  show ?thesis
+    by (rule Time.evaluates_in_intro[OF run transfer_done])
+qed
+
+/// A fitting continuation preserves the exact charged window, including
+/// both already processed prefixes and every unused destination cell.
+lemma window_size_selected_transfer_result:
+  assumes enough: length (filter keep pending) ≤ length reserves
+    shows Space.window_size
+      (mk_tape (Lists.map Source (copied ++ pending) ++ Boundary # ls) Boundary
+        (Lists.map Span bridge ++ Lists.map Filled
+          (filled ++ zip_with merge (filter keep pending) (take (length (filter keep pending)) reserves)) ++
+          Lists.map Vacant (drop (length (filter keep pending)) reserves) ++ Boundary # rs)) =
+      Space.window_size (transfer_tape copied pending filled reserves bridge ls rs)
+proof -
+  let ?count = length (filter keep pending)
+  have reserved: length (take ?count reserves) = ?count
+    by (rule length_take[OF enough])
+  have merged: length (zip_with merge (filter keep pending) (take ?count reserves)) = ?count
+    by (rule length_zip_with[OF reserved[symmetric]])
+  have combined: ?count + length (drop ?count reserves) = length reserves
+  proof -
+    have length (take ?count reserves ++ drop ?count reserves) = length reserves
+      by (simp only: take_drop)
+    then show ?thesis
+      by (simp only: length_append reserved)
+  qed
+  show ?thesis
+    using combined
+    by (simp only: transfer_tape.def Space.window_size_mk length_append length_map length.simps merged; arith)
+qed
+
+/// Compact the selected values into the beginning of the reserved
+/// destination field, preserving their order, the original source, and
+/// all destination cells after the compacted prefix.
+theorem evaluates_selected_transfer:
+    fixes α β γ : {eq}
+      and sources pending : list α
+      and targets reserves : list β
+      and span bridge : list γ
+      and keep : α → bool
+  assumes source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+      and enough: length (filter keep pending) ≤ length reserves
+    shows Time.evaluates_in (selected_transfer sources targets span keep merge)
+      (selected_transfer_count keep (length bridge) Zero Zero pending)
+      (start (selected_transfer sources targets span keep merge) (transfer_tape [] pending [] reserves bridge ls rs))
+      (Done, mk_tape (Lists.map Source pending ++ Boundary # ls) Boundary
+        (Lists.map Span bridge ++ Lists.map Filled (zip_with merge (filter keep pending) (take (length (filter keep pending)) reserves)) ++
+          Lists.map Vacant (drop (length (filter keep pending)) reserves) ++ Boundary # rs))
+proof -
+  have no_marks: ∀a. a ∈ ([] : list α) ⇒ a ∈ sources
+   and no_output: ∀b. b ∈ ([] : list β) ⇒ b ∈ targets
+    by simp
+  show ?thesis
+    using evaluates_selected_transfer_from[where sources = sources and targets = targets and span = span
+      and copied = [] and filled = [],
+      OF no_marks source no_output reserved supported closed enough]
+    by (simp only: start.def selected_transfer.def Machine.initial.simps length.simps append.simps)
+qed
+
+/// Even when all source values are discarded, the same native selection
+/// routine charges exactly the original stored allowance.
+theorem space_within_selected_transfer:
+    fixes α β γ : {eq}
+      and sources pending : list α
+      and targets reserves : list β
+      and span bridge : list γ
+      and keep : α → bool
+  assumes source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+      and enough: length (filter keep pending) ≤ length reserves
+    shows Space.space_within (selected_transfer sources targets span keep merge)
+      (Space.window_size (transfer_tape [] pending [] reserves bridge ls rs))
+      (start (selected_transfer sources targets span keep merge) (transfer_tape [] pending [] reserves bridge ls rs))
+proof -
+  let ?source = transfer_tape [] pending [] reserves bridge ls rs
+  let ?target = mk_tape (Lists.map Source pending ++ Boundary # ls) Boundary
+    (Lists.map Span bridge ++
+      Lists.map Filled (zip_with merge (filter keep pending) (take (length (filter keep pending)) reserves)) ++
+      Lists.map Vacant (drop (length (filter keep pending)) reserves) ++ Boundary # rs)
+  have size: Space.window_size ?target = Space.window_size ?source
+    using window_size_selected_transfer_result[where pending = pending and reserves = reserves and keep = keep
+      and copied = [] and filled = [] and merge = merge and bridge = bridge and ls = ls and rs = rs, OF enough]
+    by (simp only: append.simps)
+  show ?thesis
+    using Space.space_within_evaluates_in_final[OF evaluates_selected_transfer[OF source reserved supported closed enough,
+      where ls = ls and rs = rs]]
+    by (simp only: snd_pair size)
+qed
+
+/// Every supported carried transfer exposes its exact successful or
+/// rejecting terminal frame. The carried value is charged before the source;
+/// both terminal controls retain the original window and exterior frames.
+theorem decides_selected_transfer_with_carry_frame:
+    fixes α β γ : {eq}
+      and sources pending : list α
+      and targets reserves : list β
+      and span bridge : list γ
+  assumes carried: sentinel ∈ sources
+      and selected: keep sentinel = True
+      and source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+    shows ∃ticks state output.
+      Time.evaluates_in (selected_transfer sources targets span keep merge) ticks
+        (Carry sentinel, transfer_tape [] pending [] reserves bridge ls rs) (state, output)
+      ∧ (state = Done ⇔ Suc (length (filter keep pending)) ≤ length reserves)
+      ∧ (state = Overflow ⇔ length reserves < Suc (length (filter keep pending)))
+      ∧ Space.space_within (selected_transfer sources targets span keep merge)
+        (Space.window_size (transfer_tape [] pending [] reserves bridge ls rs))
+        (Carry sentinel, transfer_tape [] pending [] reserves bridge ls rs)
+      ∧ Space.window_size output = Space.window_size (transfer_tape [] pending [] reserves bridge ls rs)
+      ∧ (state = Done ⇒ output = transfer_tape [] pending
+          (zip_with merge (sentinel # filter keep pending) (take (Suc (length (filter keep pending))) reserves))
+          (drop (Suc (length (filter keep pending))) reserves) bridge ls rs)
+      ∧ (state = Overflow ⇒ ∃processed remaining values.
+          output = overflow_tape processed remaining values bridge ls rs
+          ∧ processed ++ remaining = pending
+          ∧ length values = length reserves
+          ∧ (∀value. value ∈ values ⇒ value ∈ targets))
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?input = transfer_tape [] pending [] reserves bridge ls rs
+  have no_marks: ∀a. a ∈ ([] : list α) ⇒ a ∈ sources
+   and no_output: ∀b. b ∈ ([] : list β) ⇒ b ∈ targets
+    by simp
+  show ?thesis
+  proof (cases reserves)
+    case Nil
+    let ?final = mk_tape
+      (reverse (Lists.map Span bridge) ++ Boundary # (Lists.map Source pending ++ Boundary # ls)) Boundary rs
+    have run: Time.evaluates_in ?machine (Suc (Suc (length bridge))) (Carry sentinel, ?input) (Overflow, ?final)
+      using evaluates_insert_overflow[where ls = Lists.map Source pending ++ Boundary # ls and rs = rs,
+        OF carried selected no_output supported]
+      by (simp only: Nil transfer_tape.def Lists.map.simps append.simps append_nil length.simps
+        add_right_zero append_assoc)
+    have size: Space.window_size ?final = Space.window_size ?input
+      by (simp only: Nil transfer_tape.def Space.window_size_mk length_append length_map length_reverse length.simps; arith)
+    have space: Space.space_within ?machine (Space.window_size ?input) (Carry sentinel, ?input)
+      using Space.space_within_evaluates_in_final[OF run]
+      by (simp only: snd_pair size)
+    have frame: ∃processed remaining values.
+        ?final = overflow_tape processed remaining values bridge ls rs
+        ∧ processed ++ remaining = pending
+        ∧ length values = length reserves
+        ∧ (∀value. value ∈ values ⇒ value ∈ targets)
+      by (witness ([] : list α); witness pending; witness ([] : list β);
+        simp only: Nil overflow_tape.def Lists.map.simps append.simps append_nil length.simps; iprover only: no_output)
+    show ?thesis
+      using run space size frame
+      by (witness (Suc (Suc (length bridge))); witness Overflow; witness (?final); auto simp: Nil)
+  next
+    case (Cons b more)
+    have b: b ∈ targets
+      using reserved
+      by (simp only: Cons member_cons; iprover)
+    have reserves: ∀x. x ∈ more ⇒ x ∈ targets
+      using reserved
+      by (simp only: Cons member_cons; iprover)
+    have written: ∀x. x ∈ [merge sentinel b] ⇒ x ∈ targets
+      using closed[OF carried b]
+      by simp
+    let ?middle = transfer_tape [] pending [merge sentinel b] more bridge ls rs
+    let ?first = Suc (length bridge + Suc (Suc (length bridge)))
+    have first: PartialIteration.iterate ?first (step ?machine) (Carry sentinel, ?input) = Just (Ready, ?middle)
+      using iterate_insert_field[where filled = [] and ls = Lists.map Source pending ++ Boundary # ls
+        and rs = Lists.map Vacant more ++ Boundary # rs and merge = merge,
+        OF carried b selected no_output supported]
+      by (simp only: Cons transfer_tape.def Lists.map.simps append.simps append_nil length.simps
+        add_right_zero append_assoc)
+    have middle_size: Space.window_size ?middle = Space.window_size ?input
+      by (simp only: Cons transfer_tape.def Space.window_size_mk length_append length_map length.simps; arith)
+    consider (fits) length (filter keep pending) ≤ length more
+      | (overflow) length more < length (filter keep pending)
+      by (cases (length (filter keep pending) ≤? length more))
+        (auto simp: true_iff false_iff not_le_iff)
+    then show ?thesis
+    proof cases
+      case fits
+      let ?final = mk_tape (Lists.map Source pending ++ Boundary # ls) Boundary
+        (Lists.map Span bridge ++ Lists.map Filled
+          ([merge sentinel b] ++ zip_with merge (filter keep pending) (take (length (filter keep pending)) more)) ++
+          Lists.map Vacant (drop (length (filter keep pending)) more) ++ Boundary # rs)
+      let ?ticks = selected_transfer_count keep (length bridge) Zero (Suc Zero) pending
+      have finish: Time.evaluates_in ?machine ?ticks (Ready, ?middle) (Done, ?final)
+        using evaluates_selected_transfer_from[OF no_marks source written reserves supported closed fits,
+          where ls = ls and rs = rs]
+        by (simp only: length.simps append.simps)
+      have complete: Time.evaluates_in ?machine (?first + ?ticks) (Carry sentinel, ?input) (Done, ?final)
+        by (rule Time.evaluates_in_prefix[OF first finish])
+      have size: Space.window_size ?final = Space.window_size ?input
+        using window_size_selected_transfer_result[OF fits, where copied = [] and filled = [merge sentinel b]
+          and bridge = bridge and ls = ls and rs = rs and merge = merge] middle_size
+        by (simp only: append.simps; iprover)
+      have space: Space.space_within ?machine (Space.window_size ?input) (Carry sentinel, ?input)
+        using Space.space_within_evaluates_in_final[OF complete]
+        by (simp only: snd_pair size)
+      have fits_all: Suc (length (filter keep pending)) ≤ length reserves
+        using fits
+        by (simp add: Cons)
+      have no_overflow: ¬length reserves < Suc (length (filter keep pending))
+        using fits_all
+        by arith
+      have frame: ?final = transfer_tape [] pending
+          (zip_with merge (sentinel # filter keep pending) (take (Suc (length (filter keep pending))) reserves))
+          (drop (Suc (length (filter keep pending))) reserves) bridge ls rs
+        by (simp only: Cons transfer_tape.def Lists.map.simps append.simps take.simps drop.simps zip_with.simps)
+      show ?thesis
+        by (witness (?first + ?ticks); witness Done; witness (?final);
+          simp only: complete space fits_all no_overflow transfer_state.distinct size; iprover only: frame)
+    next
+      case overflow
+      obtain ticks processed remaining values where
+          finish: Time.evaluates_in ?machine ticks (Ready, ?middle)
+            (Overflow, overflow_tape processed remaining values bridge ls rs)
+          and partition: processed ++ remaining = pending
+          and count: length values = length [merge sentinel b] + length more
+          and values: ∀value. value ∈ values ⇒ value ∈ targets
+          and size: Space.window_size (overflow_tape processed remaining values bridge ls rs) = Space.window_size ?middle
+        using evaluates_selected_transfer_overflow_frame[OF no_marks source written reserves supported closed overflow,
+          where ls = ls and rs = rs]
+        by (simp only: append.simps; iprover)
+      let ?final = overflow_tape processed remaining values bridge ls rs
+      have complete: Time.evaluates_in ?machine (?first + ticks) (Carry sentinel, ?input) (Overflow, ?final)
+        by (rule Time.evaluates_in_prefix[OF first finish])
+      have space: Space.space_within ?machine (Space.window_size ?input) (Carry sentinel, ?input)
+        using Space.space_within_evaluates_in_final[OF complete]
+        by (simp only: snd_pair size middle_size)
+      have overflow_all: length reserves < Suc (length (filter keep pending))
+        using overflow
+        by (simp add: Cons less_iff_suc_le)
+      have no_fit: ¬Suc (length (filter keep pending)) ≤ length reserves
+        using overflow_all
+        by arith
+      have full_size: Space.window_size ?final = Space.window_size ?input
+        by (simp only: size middle_size)
+      have count_all: length values = length reserves
+        using count
+        by (simp only: Cons length.simps; arith)
+      have frame: ∃processed' remaining' values'.
+          ?final = overflow_tape processed' remaining' values' bridge ls rs
+          ∧ processed' ++ remaining' = pending
+          ∧ length values' = length reserves
+          ∧ (∀value. value ∈ values' ⇒ value ∈ targets)
+        by (witness processed; witness remaining; witness values; iprover only: partition count_all values)
+      show ?thesis
+        by (witness (?first + ticks); witness Overflow; witness (?final);
+          simp only: complete space overflow_all no_fit transfer_state.distinct full_size; iprover only: frame)
+    qed
+  qed
+qed
+
+/// Charge one distinguished carried value before traversing the source.
+/// The same native table decides whether that value and all selected source
+/// values fit. An empty reservation is rejected, so the distinguished value
+/// is counted even when no ordinary source value is selected.
+theorem decides_selected_transfer_with_carry:
+    fixes α β γ : {eq}
+      and sources pending : list α
+      and targets reserves : list β
+      and span bridge : list γ
+  assumes carried: sentinel ∈ sources
+      and selected: keep sentinel = True
+      and source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+    shows ∃ticks state output.
+      Time.evaluates_in (selected_transfer sources targets span keep merge) ticks
+        (Carry sentinel, transfer_tape [] pending [] reserves bridge ls rs) (state, output)
+      ∧ (state = Done ⇔ Suc (length (filter keep pending)) ≤ length reserves)
+      ∧ (state = Overflow ⇔ length reserves < Suc (length (filter keep pending)))
+      ∧ Space.space_within (selected_transfer sources targets span keep merge)
+        (Space.window_size (transfer_tape [] pending [] reserves bridge ls rs))
+        (Carry sentinel, transfer_tape [] pending [] reserves bridge ls rs)
+using decides_selected_transfer_with_carry_frame[OF carried selected source reserved supported closed,
+  where ls = ls and rs = rs]
+by iprover
+
+/// Begin by inserting one distinguished selected value before scanning
+/// the ordinary source. Only the entry metadata changes; the compiled finite
+/// transition table is exactly the canonical selected-transfer table.
+def primed_selected_transfer : list α → list β → list γ → (α → bool) → (α → β → β) → α →
+    machine (transfer_state α) (field_cell α β γ) where
+  primed_selected_transfer sources targets span keep merge sentinel =
+    Machine.with_initial (Carry sentinel) (selected_transfer sources targets span keep merge)
+
+/// The actual primed native programme decides capacity and exposes the
+/// complete terminal frame for either result. Both original exterior
+/// frames and the exact charged window are retained throughout the run.
+theorem decides_primed_transfer_frame:
+    fixes α β γ : {eq}
+      and sources pending : list α
+      and targets reserves : list β
+      and span bridge : list γ
+  assumes carried: sentinel ∈ sources
+      and selected: keep sentinel = True
+      and source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+    shows ∃ticks state output.
+      Time.evaluates_in (primed_selected_transfer sources targets span keep merge sentinel) ticks
+        (start (primed_selected_transfer sources targets span keep merge sentinel)
+          (transfer_tape [] pending [] reserves bridge ls rs)) (state, output)
+      ∧ (state = Done ⇔ Suc (length (filter keep pending)) ≤ length reserves)
+      ∧ (state = Overflow ⇔ length reserves < Suc (length (filter keep pending)))
+      ∧ Space.space_within (primed_selected_transfer sources targets span keep merge sentinel)
+        (Space.window_size (transfer_tape [] pending [] reserves bridge ls rs))
+        (start (primed_selected_transfer sources targets span keep merge sentinel)
+          (transfer_tape [] pending [] reserves bridge ls rs))
+      ∧ Space.window_size output = Space.window_size (transfer_tape [] pending [] reserves bridge ls rs)
+      ∧ (state = Done ⇒ output = transfer_tape [] pending
+          (zip_with merge (sentinel # filter keep pending) (take (Suc (length (filter keep pending))) reserves))
+          (drop (Suc (length (filter keep pending))) reserves) bridge ls rs)
+      ∧ (state = Overflow ⇒ ∃processed remaining values.
+          output = overflow_tape processed remaining values bridge ls rs
+          ∧ processed ++ remaining = pending
+          ∧ length values = length reserves
+          ∧ (∀value. value ∈ values ⇒ value ∈ targets))
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?primed = primed_selected_transfer sources targets span keep merge sentinel
+  let ?input = transfer_tape [] pending [] reserves bridge ls rs
+  have instructions: step ?primed = step ?machine
+    by (ext; simp only: primed_selected_transfer.def Control.step_with_initial)
+  have entry: start ?primed ?input = (Carry sentinel, ?input)
+    by (simp only: primed_selected_transfer.def Control.start_with_initial)
+  show ?thesis
+    using decides_selected_transfer_with_carry_frame[OF carried selected source reserved supported closed,
+      where ls = ls and rs = rs]
+    by (simp only: Time.evaluates_in.def Space.space_within.def entry instructions)
+qed
+
+/// A rejecting primed transfer exposes the same terminal frame after
+/// charging its carried value. The source partition contains only actual
+/// source cells; the distinguished carry contributes to the filled reserve.
+/// The zero-capacity case also returns the exact destination-boundary cursor.
+theorem evaluates_primed_transfer_overflow_frame:
+    fixes α β γ : {eq}
+      and sources pending : list α
+      and targets reserves : list β
+      and span bridge : list γ
+  assumes carried: sentinel ∈ sources
+      and selected: keep sentinel = True
+      and source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+      and overflow: length reserves < Suc (length (filter keep pending))
+    shows ∃ticks processed remaining values.
+      Time.evaluates_in (primed_selected_transfer sources targets span keep merge sentinel) ticks
+        (start (primed_selected_transfer sources targets span keep merge sentinel)
+          (transfer_tape [] pending [] reserves bridge ls rs))
+        (Overflow, overflow_tape processed remaining values bridge ls rs)
+      ∧ processed ++ remaining = pending
+      ∧ length values = length reserves
+      ∧ (∀value. value ∈ values ⇒ value ∈ targets)
+      ∧ Space.window_size (overflow_tape processed remaining values bridge ls rs) =
+        Space.window_size (transfer_tape [] pending [] reserves bridge ls rs)
+      ∧ Space.space_within (primed_selected_transfer sources targets span keep merge sentinel)
+        (Space.window_size (transfer_tape [] pending [] reserves bridge ls rs))
+        (start (primed_selected_transfer sources targets span keep merge sentinel)
+          (transfer_tape [] pending [] reserves bridge ls rs))
+proof -
+  let ?machine = primed_selected_transfer sources targets span keep merge sentinel
+  let ?input = transfer_tape [] pending [] reserves bridge ls rs
+  obtain ticks state output where
+      actual: Time.evaluates_in ?machine ticks (start ?machine ?input) (state, output)
+      and rejected: state = Overflow ⇔ length reserves < Suc (length (filter keep pending))
+      and bounded: Space.space_within ?machine (Space.window_size ?input) (start ?machine ?input)
+      and width: Space.window_size output = Space.window_size ?input
+      and frame: state = Overflow ⇒ ∃processed remaining values.
+        output = overflow_tape processed remaining values bridge ls rs
+        ∧ processed ++ remaining = pending
+        ∧ length values = length reserves
+        ∧ (∀value. value ∈ values ⇒ value ∈ targets)
+    using decides_primed_transfer_frame[OF carried selected source reserved supported closed,
+      where ls = ls and rs = rs]
+    by iprover
+  have flag: state = Overflow
+    by (iprover only: rejected overflow)
+  obtain processed remaining values where layout: output = overflow_tape processed remaining values bridge ls rs
+      and partition: processed ++ remaining = pending
+      and count: length values = length reserves
+      and values: ∀value. value ∈ values ⇒ value ∈ targets
+    using frame flag
+    by iprover
+  have run: Time.evaluates_in ?machine ticks (start ?machine ?input)
+      (Overflow, overflow_tape processed remaining values bridge ls rs)
+    using actual
+    by (simp only: flag layout)
+  have size: Space.window_size (overflow_tape processed remaining values bridge ls rs) = Space.window_size ?input
+    using width
+    by (simp only: layout)
+  show ?thesis
+    by (witness ticks; witness processed; witness remaining; witness values;
+      iprover only: run partition count values size bounded)
+qed
+
+/// The distinguished carried value and every selected source value are
+/// charged by the actual primed native machine, including on a zero-capacity
+/// reserve. Its terminal label decides the complete capacity test.
+theorem decides_primed_transfer_capacity:
+    fixes α β γ : {eq}
+      and sources pending : list α
+      and targets reserves : list β
+      and span bridge : list γ
+  assumes carried: sentinel ∈ sources
+      and selected: keep sentinel = True
+      and source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+    shows ∃ticks state output.
+      Time.evaluates_in (primed_selected_transfer sources targets span keep merge sentinel) ticks
+        (start (primed_selected_transfer sources targets span keep merge sentinel)
+          (transfer_tape [] pending [] reserves bridge ls rs)) (state, output)
+      ∧ (state = Done ⇔ Suc (length (filter keep pending)) ≤ length reserves)
+      ∧ (state = Overflow ⇔ length reserves < Suc (length (filter keep pending)))
+      ∧ Space.space_within (primed_selected_transfer sources targets span keep merge sentinel)
+        (Space.window_size (transfer_tape [] pending [] reserves bridge ls rs))
+        (start (primed_selected_transfer sources targets span keep merge sentinel)
+          (transfer_tape [] pending [] reserves bridge ls rs))
+using decides_primed_transfer_frame[OF carried selected source reserved supported closed,
+  where ls = ls and rs = rs]
+by iprover
+
+/// Starting from a fresh source and reserve, genuine overflow terminates
+/// at the rejecting native control and charges only the original window.
+theorem rejects_selected_transfer:
+    fixes α β γ : {eq}
+      and sources pending : list α
+      and targets reserves : list β
+      and span bridge : list γ
+  assumes source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+      and overflow: length reserves < length (filter keep pending)
+  obtains ticks output where
+      Time.evaluates_in (selected_transfer sources targets span keep merge) ticks
+        (start (selected_transfer sources targets span keep merge) (transfer_tape [] pending [] reserves bridge ls rs))
+        (Overflow, output)
+      and Space.space_within (selected_transfer sources targets span keep merge)
+        (Space.window_size (transfer_tape [] pending [] reserves bridge ls rs))
+        (start (selected_transfer sources targets span keep merge) (transfer_tape [] pending [] reserves bridge ls rs))
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?input = transfer_tape [] pending [] reserves bridge ls rs
+  have no_marks: ∀a. a ∈ ([] : list α) ⇒ a ∈ sources
+   and no_output: ∀b. b ∈ ([] : list β) ⇒ b ∈ targets
+    by simp
+  obtain ticks output where
+       evaluated: Time.evaluates_in ?machine ticks (Ready, ?input) (Overflow, output)
+   and size: Space.window_size output = Space.window_size ?input
+    using evaluates_selected_transfer_overflow[OF no_marks source no_output reserved supported closed overflow,
+      where ls = ls and rs = rs]
+    by iprover
+  have run: Time.evaluates_in ?machine ticks (start ?machine ?input) (Overflow, output)
+    using evaluated
+    by (simp only: start.def selected_transfer.def Machine.initial.simps)
+  have space: Space.space_within ?machine (Space.window_size ?input) (start ?machine ?input)
+    using Space.space_within_evaluates_in_final[OF run]
+    by (simp only: snd_pair size)
+  show thesis
+    by (rule that[OF run space])
+qed
+
+/// The same finite native table always finishes on supported framed input.
+/// Its exact terminal control decides whether the complete selected word
+/// fits the reserve. Success and rejection both retain the original window.
+theorem decides_selected_transfer_capacity:
+    fixes α β γ : {eq}
+      and sources pending : list α
+      and targets reserves : list β
+      and span bridge : list γ
+  assumes source: ∀a. a ∈ pending ⇒ a ∈ sources
+      and reserved: ∀b. b ∈ reserves ⇒ b ∈ targets
+      and supported: ∀z. z ∈ bridge ⇒ z ∈ span
+      and closed: ∀a b. a ∈ sources ⇒ b ∈ targets ⇒ merge a b ∈ targets
+    shows ∃ticks state output.
+      Time.evaluates_in (selected_transfer sources targets span keep merge) ticks
+        (start (selected_transfer sources targets span keep merge) (transfer_tape [] pending [] reserves bridge ls rs))
+        (state, output)
+      ∧ (state = Done ⇔ length (filter keep pending) ≤ length reserves)
+      ∧ (state = Overflow ⇔ length reserves < length (filter keep pending))
+      ∧ Space.space_within (selected_transfer sources targets span keep merge)
+        (Space.window_size (transfer_tape [] pending [] reserves bridge ls rs))
+        (start (selected_transfer sources targets span keep merge) (transfer_tape [] pending [] reserves bridge ls rs))
+proof -
+  let ?machine = selected_transfer sources targets span keep merge
+  let ?input = transfer_tape [] pending [] reserves bridge ls rs
+  consider (fits) length (filter keep pending) ≤ length reserves
+    | (overflow) length reserves < length (filter keep pending)
+    by (cases (length (filter keep pending) ≤? length reserves))
+      (auto simp: true_iff false_iff not_le_iff)
+  then show ?thesis
+  proof cases
+    case fits
+    let ?output = mk_tape (Lists.map Source pending ++ Boundary # ls) Boundary
+      (Lists.map Span bridge ++
+        Lists.map Filled (zip_with merge (filter keep pending) (take (length (filter keep pending)) reserves)) ++
+        Lists.map Vacant (drop (length (filter keep pending)) reserves) ++ Boundary # rs)
+    let ?ticks = selected_transfer_count keep (length bridge) Zero Zero pending
+    have run: Time.evaluates_in ?machine ?ticks (start ?machine ?input) (Done, ?output)
+      by (rule evaluates_selected_transfer[OF source reserved supported closed fits])
+    have space: Space.space_within ?machine (Space.window_size ?input) (start ?machine ?input)
+      by (rule space_within_selected_transfer[OF source reserved supported closed fits])
+    have no_overflow: ¬length reserves < length (filter keep pending)
+      using fits
+      by arith
+    show ?thesis
+      by (witness (?ticks); witness Done; witness (?output); simp only: run space no_overflow fits transfer_state.distinct; iprover)
+  next
+    case overflow
+    obtain ticks output where
+         run: Time.evaluates_in ?machine ticks (start ?machine ?input) (Overflow, output)
+     and space: Space.space_within ?machine (Space.window_size ?input) (start ?machine ?input)
+      by (rule rejects_selected_transfer[OF source reserved supported closed overflow])
+    have no_fit: ¬length (filter keep pending) ≤ length reserves
+      using overflow
+      by arith
+    show ?thesis
+      by (witness ticks; witness Overflow; witness output; simp only: run space no_fit overflow transfer_state.distinct; iprover)
+  qed
+qed

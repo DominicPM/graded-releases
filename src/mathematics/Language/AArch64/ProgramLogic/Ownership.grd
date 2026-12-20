@@ -1,0 +1,1114 @@
+/// Ownership assertions for the registers, flags, stack pointers and memory
+/// of the Sail-generated Arm specification.
+///
+/// Every assertion owns whole locations of the resource heap
+/// ([`theory@Language.AArch64.ProgramLogic.Locations`]). Narrower
+/// architectural views are derived assertions over the location that holds
+/// them, so two assertions can never split one register:
+///
+/// - `X r ↦[p] v` owns general-purpose register `r` with 64-bit value `v`;
+/// - `W r ↦[p] v` owns the same register when its low 32 bits are `v` and its
+///   upper half is arbitrary. This is the form a read needs. A 32-bit write
+///   zero-extends, so its postcondition is `X r ↦[p] resize v`, which implies
+///   the read form ([`ResourceHeap.zero_extended_low_word`]);
+/// - `PC ↦[p] v` owns the current program counter, and `InstrEnc ↦[p] e` the
+///   encoding of the current instruction;
+/// - `Features ↦[p] fs` owns the vector `fs` of implemented features, on which
+///   the decoder of a feature-gated instruction depends
+///   ([`ResourceHeap.feature_vector_reads`]);
+/// - `NZCV ↦[p] nzcv` owns the condition flags, as the bits of the word
+///   `nzcv` from the most significant down, the form in which an instruction
+///   sets them;
+/// - `SP_EL l ↦[p] v` owns the stack-pointer bank of exception level `l`;
+/// - `SP ↦[q, p] v` owns the selected stack pointer: shares `q` of the
+///   current exception level and of the stack-pointer selection, and the bank
+///   they select at share `p`. An encoding's register field names either a
+///   general-purpose register or, as 31, the stack pointer
+///   ([`operand_points_to`]);
+/// - `Mem[a] ↦[p] bytes` owns the bytes `bytes` of memory from physical
+///   address `a`, in increasing address order. Addresses wrap round the
+///   56-bit physical address space as the memory does
+///   ([`theory@Language.Sail.Sequential`]);
+/// - `Code[a] ↦[p] ws` owns the instruction words `ws` from physical address
+///   `a`, one every four bytes, each as its four bytes least significant
+///   first ([`instruction_points_to`]). The virtual address from which the
+///   program counter fetches is mapped to `a` by translation, which the
+///   program logic leaves to its users.
+///
+/// Owned bytes are the bytes the memory holds. A read of their number from
+/// their address finds them ([`ResourceHeap.memory_read`]), so owned bytes
+/// force what that read finds ([`ResourceHeap.memory_reads`]), and overwriting
+/// exclusively owned bytes with as many new ones leaves the new bytes owned
+/// beside the same frame ([`ResourceHeap.memory_write`]). Both follow byte by
+/// byte from [`ResourceHeap.byte_read`] and [`ResourceHeap.byte_write`].
+/// Owned code splits into its first instruction word and the rest four bytes
+/// on ([`ResourceHeap.code_cons`]), and forces the word that a fetch from its
+/// address finds ([`ResourceHeap.code_reads`], [`fetched_word`]).
+///
+/// The assertions are fragments of the resource heap of a configuration,
+/// owned in the separation logic of the machine as parts of a heap over which
+/// an authority is held ([`theory@Logic.Separation.Authority`]). The
+/// interpretation of a configuration owns the authority over its heap
+/// ([`ResourceHeap.machine_interp`]). So fragments that determine an
+/// observation of every configuration whose heap holds them beside a frame
+/// force that observation when owned ([`ResourceHeap.machine_forces`]), and a
+/// change of configuration that keeps every frame of old fragments beside new
+/// ones is a basic update of the interpretation beside them
+/// ([`ResourceHeap.machine_update`]).
+///
+/// Owned registers and flags force the values that instructions read from
+/// them: a general-purpose register its value `X[r]`
+/// ([`ResourceHeap.register_reads`]), and that value resized at any other
+/// width ([`ResourceHeap.register_reads_resize`]), the selected stack pointer its value
+/// ([`ResourceHeap.stack_reads`]), the condition flags their carry bit
+/// ([`ResourceHeap.carry_reads`]), and every assertion the zero of the zero
+/// register ([`ResourceHeap.zero_register_reads`]). Writing an exclusively
+/// owned register, the flags or the selected stack pointer, beside any frame,
+/// leaves the new value owned beside the same frame
+/// ([`ResourceHeap.register_write`], [`ResourceHeap.flags_write`],
+/// [`ResourceHeap.stack_write`]). The selected stack pointer is owned through
+/// the controls that select it and the bank they select
+/// ([`ResourceHeap.stack_existential`]).
+///
+/// The register views follow the Arm Architecture Reference Manual
+/// (DDI 0487), section B1.2, on the general-purpose registers.
+theory Language.AArch64.ProgramLogic.Ownership where
+
+open import Algebra.Monoid
+open import Algebra.Separation.Agreement
+open import Algebra.Separation.Authority.Basic
+open import Algebra.Separation.Authority.Views
+open import Algebra.Separation.Basic
+open import Algebra.Separation.FiniteMaps
+open import Algebra.Separation.Monoid
+open import Algebra.Separation.Updates
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Division
+open import Data.Boolean.Basic
+open import Data.Lens.Basic
+open import Data.List.Basic
+open import Data.Map
+import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Word.Bit
+open import Data.Word.Bytes
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Direct
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Sequential
+open import Logic.Separation.Authority
+open import Logic.Separation.Basic
+open import Logic.Separation.Ghost
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Logic.Separation.Updates
+open import Order.Linear
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+section Assertions
+
+/// Ownership of a general-purpose register with a 64-bit value.
+def register_points_to : π → word 5 → word 64 → set (permissioned_heap location cell π) where
+  register_points_to p r v = permission_points_to (GeneralRegister r) p (Doubleword v)
+
+/// Ownership of a general-purpose register whose low 32 bits are given, its
+/// upper half arbitrary.
+def low_word_points_to : π → word 5 → word 32 → set (permissioned_heap location cell π) where
+  low_word_points_to p r v = {heap | ∃whole. resize whole = v ∧ heap ∈ register_points_to p r whole}
+
+/// Ownership of the current program counter.
+def counter_points_to : π → word 64 → set (permissioned_heap location cell π) where
+  counter_points_to p value = permission_points_to ProgramCounter p (Doubleword value)
+
+/// Ownership of the branch-taken flag of the current instruction.
+def branch_taken_points_to : π → bool → set (permissioned_heap location cell π) where
+  branch_taken_points_to p value = permission_points_to BranchTakenFlag p (Switch value)
+
+/// Ownership of the current instruction encoding.
+def instruction_encoding_points_to : π → Types.instr_enc → set (permissioned_heap location cell π) where
+  instruction_encoding_points_to p value = permission_points_to InstructionEncoding p (Encoding value)
+
+/// The condition-flag cell holding the bits of a word `nzcv`, from the most
+/// significant down, as an instruction that sets the flags writes them.
+def flags_cell : word 4 → cell where
+  flags_cell nzcv =
+    Flags (word_boolean nzcv[3 : 3]) (word_boolean nzcv[2 : 2]) (word_boolean nzcv[1 : 1])
+      (word_boolean nzcv[0 : 0])
+
+/// Ownership of the implementation's complete feature vector.
+def feature_vector_points_to : π → list bool → set (permissioned_heap location cell π) where
+  feature_vector_points_to p features = permission_points_to FeatureImplementation p (FeatureBits features)
+
+/// Ownership of the condition flags, as the bits of a word.
+def flags_points_to : π → word 4 → set (permissioned_heap location cell π) where
+  flags_points_to p nzcv = permission_points_to ConditionFlags p (flags_cell nzcv)
+
+/// Ownership of the stack-pointer bank of one exception level.
+def bank_points_to : π → word 2 → word 64 → set (permissioned_heap location cell π) where
+  bank_points_to p level v = permission_points_to (StackPointer level) p (Doubleword v)
+
+/// Ownership of the selected stack pointer: shares `selector` of the current
+/// exception level and of the stack-pointer selection, and share `p` of the
+/// bank they select.
+def stack_points_to : resource_join π → π → π → word 64 → set (permissioned_heap location cell π) where
+  stack_points_to join selector p v =
+    {heap | ∃level selection. heap ∈ separating_conjunction (finite_map_join (agreement_join join))
+      (permission_points_to CurrentLevel selector (Level level))
+      (separating_conjunction (finite_map_join (agreement_join join))
+        (permission_points_to StackSelection selector (Switch selection))
+        (permission_points_to (StackPointer (selected_stack_level selection level)) p (Doubleword v)))}
+
+/// Ownership of a 64-bit operand that an encoding names by a register field:
+/// the selected stack pointer for 31, with shares `selector` of its selecting
+/// controls, and general-purpose register `r` otherwise.
+def operand_points_to : resource_join π → π → word 5 → π → word 64 → set (permissioned_heap location cell π) where
+  operand_points_to join selector r p v =
+    if r == 31 then stack_points_to join selector p v else register_points_to p r v
+
+/// Ownership of one byte of memory.
+def byte_points_to : π → word 56 → byte → set (permissioned_heap location cell π) where
+  byte_points_to p address value = permission_points_to (MemoryByte address) p (Byte value)
+
+/// Ownership of consecutive bytes of memory from a displacement of an
+/// address, in increasing address order.
+fun memory_bytes_from : resource_join π → π → word 56 → ℕ → list byte →
+    set (permissioned_heap location cell π) where
+  memory_bytes_from join p address i [] = {finite_empty} |
+  memory_bytes_from join p address i (value # rest) =
+    separating_conjunction (finite_map_join (agreement_join join))
+      (byte_points_to p (address + from_natural i) value) (memory_bytes_from join p address (Suc i) rest)
+
+/// Ownership of bytes from displacement `i + 1` of an address is ownership
+/// of them from displacement `i` of the next address.
+lemma memory_bytes_from_successor:
+  fixes address : word 56
+  shows memory_bytes_from join p address (Suc i) values = memory_bytes_from join p (address + 1) i values
+proof -
+  have ∀i. memory_bytes_from join p address (Suc i) values = memory_bytes_from join p (address + 1) i values
+    by (induct values) (auto simp: byte_offset_successor)
+  then show ?thesis
+    by blast
+qed
+
+/// Ownership of consecutive bytes of memory from an address.
+def memory_points_to : resource_join π → π → word 56 → list byte → set (permissioned_heap location cell π) where
+  memory_points_to join p address bytes = memory_bytes_from join p address 0 bytes
+
+/// Ownership of an instruction word in memory from a physical address: its
+/// four bytes, least significant first, the order in which instruction fetch
+/// assembles them.
+def instruction_points_to : resource_join π → π → word 56 → word 32 → set (permissioned_heap location cell π) where
+  instruction_points_to join p address w = memory_points_to join p address (word_bytes w)
+
+/// Ownership of consecutive instruction words of code from a physical
+/// address, one every four bytes.
+fun code_points_to : resource_join π → π → word 56 → list (word 32) → set (permissioned_heap location cell π) where
+  code_points_to join p address [] = {finite_empty} |
+  code_points_to join p address (w # rest) =
+    separating_conjunction (finite_map_join (agreement_join join))
+      (instruction_points_to join p address w) (code_points_to join p (address + 4) rest)
+
+/// The instruction word that a fetch from a physical address finds: the four
+/// bytes of memory from there, least significant first.
+def fetched_word : word 56 → configuration → word 32 where
+  fetched_word address configuration =
+    let (s, contents) = configuration in word_from_bytes (read_bytes contents address 4)
+
+/// Resources of the separation logic of the machine: the authority over the
+/// resource heap of a configuration, and fragments of the heap.
+alias machine_resource π = authoritative (permissioned_heap location cell π)
+
+section Resource heap
+
+/// The resource heap of the locations of a configuration over a permission
+/// algebra, and the separation logic of the machine over it.
+locale ResourceHeap = RelationalCommutativeSemigroup join +
+  fixes join : resource_join π
+where
+  /// Permissioned heaps over the locations of a configuration.
+  interpretation Cells: PermissionedHeap [types κ = location] join
+    by (rule RelationalCommutativeSemigroup.structure)
+
+  /// The separation logic of the machine: the authority over the resource
+  /// heap of a configuration, and fragments of it.
+  interpretation Logic: SeparationLogic (authority_join (finite_map_join (agreement_join join)))
+      (fragment (finite_empty : permissioned_heap location cell π))
+    by (rule Cells.Heap.authority_separation_algebra)
+
+  /// Fragments of the resource heap, owned in the separation logic of the
+  /// machine as parts of the heap over which the authority is held.
+  interpretation Owned: ViewOwnership (authority_join (finite_map_join (agreement_join join)))
+      ({fragment (finite_empty : permissioned_heap location cell π)})
+      (parts_view (finite_map_join (agreement_join join))) (finite_map_join (agreement_join join))
+      (finite_empty : permissioned_heap location cell π) identity
+  proof -
+    have heaps: separation_algebra (finite_map_join (agreement_join join))
+        (finite_empty : permissioned_heap location cell π)
+      by (rule finite_map_separation_algebra;
+        rule RelationalCommutativeSemigroup.agreement_separation_algebra;
+        rule RelationalCommutativeSemigroup.structure)
+    have authorities: separation_algebra (authority_join (finite_map_join (agreement_join join)))
+        (fragment (finite_empty : permissioned_heap location cell π))
+      by (rule Cells.Heap.authority_separation_algebra)
+    have monoid: resource_monoid (authority_join (finite_map_join (agreement_join join)))
+        {fragment (finite_empty : permissioned_heap location cell π)}
+      using authorities
+      by (rule resource_monoid_exact)
+    have ghost_embedding (view_join (parts_view (finite_map_join (agreement_join join)))
+        (finite_map_join (agreement_join join))) (authority_join (finite_map_join (agreement_join join)))
+        {fragment (finite_empty : permissioned_heap location cell π)} identity
+      using ghost_embedding_identity[OF authorities]
+      by (simp add: authority_join.def)
+    then show ?thesis
+      using monoid heaps
+      by simp
+  qed
+
+  /// Register, flag, stack and memory ownership in the separation logic of
+  /// the machine, beside its weakest preconditions.
+  bundle Notation where
+    include Logic.Notation
+    include Logic.ProgramNotation
+
+    // A whole general-purpose register.
+    notation general_register_points_to : "X" r:1000 "↦" "[" p:0 "]" v:10 at 9 =
+      Owned.owned_fragments (register_points_to p r v)
+
+    // Whether the current instruction has taken a branch.
+    notation branch_taken_flag_points_to :
+      "BranchTaken" "↦" "[" p:0 "]" v:10 at 9 = Owned.owned_fragments (branch_taken_points_to p v)
+
+    // The low word of a general-purpose register, the upper half arbitrary.
+    notation low_word_register_points_to : "W" r:1000 "↦" "[" p:0 "]" v:10 at 9 =
+      Owned.owned_fragments (low_word_points_to p r v)
+
+    // The current program counter.
+    notation program_counter_points_to : "PC" "↦" "[" p:0 "]" v:10 at 9 =
+      Owned.owned_fragments (counter_points_to p v)
+
+    // The encoding of the current instruction.
+    notation current_encoding_points_to : "InstrEnc" "↦" "[" p:0 "]" encoding:10 at 9 =
+      Owned.owned_fragments (instruction_encoding_points_to p encoding)
+
+    // The vector of implemented features.
+    notation implemented_features_points_to : "Features" "↦" "[" p:0 "]" features:10 at 9 =
+      Owned.owned_fragments (feature_vector_points_to p features)
+
+    // The condition flags, as the bits of a word.
+    notation condition_flags_points_to : "NZCV" "↦" "[" p:0 "]" nzcv:10 at 9 =
+      Owned.owned_fragments (flags_points_to p nzcv)
+
+    // The stack-pointer bank SP_ELx of one exception level.
+    notation stack_bank_points_to : "SP_EL" level:1000 "↦" "[" p:0 "]" v:10 at 9 =
+      Owned.owned_fragments (bank_points_to p level v)
+
+    // The selected stack pointer, with a share of its selecting controls.
+    notation stack_pointer_points_to : "SP" "↦" "[" selector:0 "," p:0 "]" v:10 at 9 =
+      Owned.owned_fragments (stack_points_to join selector p v)
+
+    // Bytes of memory from a physical address.
+    notation memory_span_points_to : "Mem" "[" address:0 "]" "↦" "[" p:0 "]" bytes:10 at 9 =
+      Owned.owned_fragments (memory_points_to join p address bytes)
+
+    // Instruction words of code from a physical address.
+    notation code_words_points_to : "Code" "[" address:0 "]" "↦" "[" p:0 "]" words:10 at 9 =
+      Owned.owned_fragments (code_points_to join p address words)
+  end
+
+  /// The interpretation of a configuration in the separation logic of the
+  /// machine: the authority over its resource heap, which holds every
+  /// location of the configuration at the permission `full`.
+  def machine_interp : π → configuration → set (machine_resource π) where
+    machine_interp full = Owned.authority_interp (constant ⊤) (configuration_view full)
+
+  context includes Cells.Notation where
+    /// Ownership of one location by an exclusive share admits no other owner.
+    lemma exclusive_location:
+        fixes location : location
+          and v w : cell
+          and full q : π
+      assumes exclusive: exclusive join full
+        shows (location ↦[full] v) ⋆ (location ↦[q] w) = ∅
+    using exclusive
+    by (auto simp: set_eq Cells.satisfaction_points_to_product exclusive.def)
+
+    /// A general-purpose operand owns its register.
+    lemma register_operand:
+      assumes register: r ≠ 31
+        shows operand_points_to join selector r p v = register_points_to p r v
+    using register
+    by (simp add: operand_points_to.def)
+
+    /// The stack-pointer operand owns the selected stack pointer.
+    lemma stack_operand:
+      shows operand_points_to join selector 31 p v = stack_points_to join selector p v
+    by (simp add: operand_points_to.def)
+
+    /// The selected stack pointer is owned through shares of the current
+    /// exception level and of the stack-pointer selection, and the bank of the
+    /// level that they select.
+    lemma stack_existential:
+      shows stack_points_to join q p v =
+        (∃ₐ level. ∃ₐ selection. (CurrentLevel ↦[q] Level level) ⋆ (StackSelection ↦[q] Switch selection) ⋆
+          (StackPointer (selected_stack_level selection level) ↦[p] Doubleword v))
+    by (auto simp: set_eq stack_points_to.def)
+
+    /// An owned selected stack pointer is the bank of the level that its owned
+    /// controls select, and that bank is owned beside the controls.
+    lemma stack_selected:
+        fixes full q p : π
+          and v : word 64
+          and s : State.state
+      assumes owned: configuration_view full (s, contents) ⊨ stack_points_to join q p v ⋆ rest
+      obtains level selection
+        where selected_stack_pointer (read pstate s) = stack_pointer_bank (selected_stack_level selection level)
+          and configuration_view full (s, contents) ⊨
+            (StackPointer (selected_stack_level selection level) ↦[p] Doubleword v) ⋆
+            CurrentLevel ↦[q] Level level ⋆ StackSelection ↦[q] Switch selection ⋆ rest
+    proof -
+      obtain level selection where held: configuration_view full (s, contents) ⊨
+          (CurrentLevel ↦[q] Level level ⋆ (StackSelection ↦[q] Switch selection) ⋆
+            (StackPointer (selected_stack_level selection level) ↦[p] Doubleword v)) ⋆ rest
+        using owned
+        by (auto simp: stack_existential Cells.Heap.separating_existential)
+      let ?level = CurrentLevel ↦[q] Level level
+      let ?selection = StackSelection ↦[q] Switch selection
+      let ?bank = StackPointer (selected_stack_level selection level) ↦[p] Doubleword v
+      have level_first: configuration_view full (s, contents) ⊨ ?level ⋆ ?selection ⋆ ?bank ⋆ rest
+        using held
+        by (simp only: Cells.Heap.separating_associative)
+      have selection_first: configuration_view full (s, contents) ⊨ ?selection ⋆ ?level ⋆ ?bank ⋆ rest
+        using held
+        by (simp only: Cells.Heap.separating_associative Cells.Heap.separating_commutative
+          Cells.Heap.separating_left_commutative)
+      have bank_first: configuration_view full (s, contents) ⊨ ?bank ⋆ ?level ⋆ ?selection ⋆ rest
+        using held
+        by (simp only: Cells.Heap.separating_associative Cells.Heap.separating_commutative
+          Cells.Heap.separating_left_commutative)
+      have current: Types.exception_level (read pstate s) = level
+        using Cells.points_to_framed_value[OF level_first]
+        by (auto simp: configuration_view.def let_in.def uncurry_eq)
+      have selected: Types.stack_pointer_select (read pstate s) = selection
+        using Cells.points_to_framed_value[OF selection_first]
+        by (auto simp: configuration_view.def let_in.def uncurry_eq)
+      have selected_stack_pointer (read pstate s) = stack_pointer_bank (selected_stack_level selection level)
+        using current selected
+        by (simp add: selected_stack_pointer_bank)
+      then show ?thesis
+        using that bank_first
+        by blast
+    qed
+
+    /// An owned instruction encoding, beside any frame, is the encoding in the
+    /// generated state.
+    lemma instruction_encoding_viewed:
+      assumes owned: configuration_view full (s, contents) ⊨ instruction_encoding_points_to p value ⋆ rest
+        shows State.this_instr_enc s = value
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (InstructionEncoding ↦[p] Encoding value) ⋆ rest
+        using owned
+        by (simp only: instruction_encoding_points_to.def)
+      show ?thesis
+        using Cells.points_to_framed_value[OF held]
+        by (auto simp: configuration_view_encoding)
+    qed
+
+    /// An owned feature vector, beside any frame, is the feature state of the
+    /// generated state.
+    lemma feature_vector_viewed:
+      assumes owned: configuration_view full (s, contents) ⊨ feature_vector_points_to p features ⋆ rest
+        shows State.feature_impl s = features
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (FeatureImplementation ↦[p] FeatureBits features) ⋆ rest
+        using owned
+        by (simp only: feature_vector_points_to.def)
+      show ?thesis
+        using Cells.points_to_framed_value[OF held]
+        by (auto simp: configuration_view_features)
+    qed
+
+    /// An owned program counter, beside any frame, is the address in the
+    /// generated state.
+    lemma counter_viewed:
+      assumes owned: configuration_view full (s, contents) ⊨ counter_points_to p value ⋆ rest
+        shows read pc s = value
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (ProgramCounter ↦[p] Doubleword value) ⋆ rest
+        using owned
+        by (simp only: counter_points_to.def)
+      show ?thesis
+        using Cells.points_to_framed_value[OF held]
+        by (auto simp: configuration_view_pc)
+    qed
+
+    /// An owned branch-taken flag, beside any frame, is the flag in the
+    /// generated state.
+    lemma branch_taken_viewed:
+      assumes owned: configuration_view full (s, contents) ⊨ branch_taken_points_to p value ⋆ rest
+        shows read branch_taken s = value
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (BranchTakenFlag ↦[p] Switch value) ⋆ rest
+        using owned
+        by (simp only: branch_taken_points_to.def)
+      show ?thesis
+        using Cells.points_to_framed_value[OF held]
+        by (auto simp: configuration_view_branch_taken)
+    qed
+
+    /// An owned general-purpose register, beside any frame, is the register in
+    /// the generated state.
+    lemma register_viewed:
+      assumes owned: configuration_view full (s, contents) ⊨ register_points_to p r v ⋆ rest
+        shows read (general_register (unsigned r)) s = v
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (GeneralRegister r ↦[p] Doubleword v) ⋆ rest
+        using owned
+        by (simp only: register_points_to.def)
+      show ?thesis
+        using Cells.points_to_framed_value[OF held]
+        by (auto simp: configuration_view_register)
+    qed
+
+    /// Owned condition flags, beside any frame, are the flags of the generated
+    /// process state.
+    lemma flags_viewed:
+      assumes owned: configuration_view full (s, contents) ⊨ flags_points_to p nzcv ⋆ rest
+        shows Flags (Types.negative (read pstate s)) (Types.zero (read pstate s)) (Types.carry (read pstate s))
+          (Types.overflow (read pstate s)) = flags_cell nzcv
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (ConditionFlags ↦[p] flags_cell nzcv) ⋆ rest
+        using owned
+        by (simp only: flags_points_to.def)
+      show ?thesis
+        using Cells.points_to_framed_value[OF held]
+        by (auto simp: configuration_view_flags)
+    qed
+
+    /// Owned condition flags, beside any frame, have the carry bit of the
+    /// generated state.
+    lemma carry_viewed:
+      assumes owned: configuration_view full (s, contents) ⊨ flags_points_to p nzcv ⋆ rest
+        shows carry_bit s = nzcv[1 : 1]
+    using flags_viewed[OF owned]
+    by (auto simp: flags_cell.def carry_bit.def)
+
+    /// An owned selected stack pointer, beside any frame, is the value that
+    /// `SP` reads.
+    lemma stack_viewed:
+      assumes owned: configuration_view full (s, contents) ⊨ stack_points_to join q p v ⋆ rest
+        shows sp_operand s = v
+    proof -
+      obtain level selection
+          where lens: selected_stack_pointer (read pstate s) = stack_pointer_bank (selected_stack_level selection level)
+          and bank_first: configuration_view full (s, contents) ⊨
+            (StackPointer (selected_stack_level selection level) ↦[p] Doubleword v) ⋆
+              ((CurrentLevel ↦[q] Level level) ⋆ ((StackSelection ↦[q] Switch selection) ⋆ rest))
+        by (rule stack_selected[OF owned])
+      have read (stack_pointer_bank (selected_stack_level selection level)) s = v
+        using Cells.points_to_framed_value[OF bank_first]
+        by (auto simp: configuration_view_stack_pointer)
+      then show ?thesis
+        by (simp add: sp_operand.def lens)
+    qed
+
+    /// Writing the exclusively owned counter preserves the frame.
+    lemma counter_write:
+        fixes full : π
+          and old value : word 64
+          and s : State.state
+      assumes exclusive: exclusive join full
+          and owned: configuration_view full (s, contents) ⊨ counter_points_to full old ⋆ rest
+        shows configuration_view full (write pc value s, contents) ⊨ counter_points_to full value ⋆ rest
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (ProgramCounter ↦[full] Doubleword old) ⋆ rest
+        using owned
+        by (simp only: counter_points_to.def)
+      have configuration_view full (write pc value s, contents) ⊨
+          (ProgramCounter ↦[full] Doubleword value) ⋆ rest
+        by (rule Cells.points_to_update[OF exclusive held]; auto simp: configuration_view_write_pc)
+      then show ?thesis
+        by (simp only: counter_points_to.def)
+    qed
+
+    /// Writing an exclusively owned branch-taken flag, beside any frame, leaves
+    /// the new value owned beside the same frame.
+    lemma branch_taken_write:
+        fixes full : π
+          and old value : bool
+          and s : State.state
+      assumes exclusive: exclusive join full
+          and owned: configuration_view full (s, contents) ⊨ branch_taken_points_to full old ⋆ rest
+        shows configuration_view full (write branch_taken value s, contents) ⊨
+          branch_taken_points_to full value ⋆ rest
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (BranchTakenFlag ↦[full] Switch old) ⋆ rest
+        using owned
+        by (simp only: branch_taken_points_to.def)
+      have configuration_view full (write branch_taken value s, contents) ⊨
+          (BranchTakenFlag ↦[full] Switch value) ⋆ rest
+        by (rule Cells.points_to_update[OF exclusive held];
+          auto simp: configuration_view_write_branch_taken)
+      then show ?thesis
+        by (simp only: branch_taken_points_to.def)
+    qed
+
+    /// Writing an exclusively owned general-purpose register, beside any frame,
+    /// leaves the new value owned beside the same frame.
+    lemma register_write:
+        fixes full : π
+          and old v : word 64
+          and s : State.state
+      assumes exclusive: exclusive join full
+          and register: r ≠ 31
+          and owned: configuration_view full (s, contents) ⊨ register_points_to full r old ⋆ rest
+        shows configuration_view full (write (general_register (unsigned r)) v s, contents) ⊨
+          register_points_to full r v ⋆ rest
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (GeneralRegister r ↦[full] Doubleword old) ⋆ rest
+        using owned
+        by (simp only: register_points_to.def)
+      have configuration_view full (write (general_register (unsigned r)) v s, contents) ⊨
+          (GeneralRegister r ↦[full] Doubleword v) ⋆ rest
+        by (rule Cells.points_to_update[OF exclusive held]; auto simp: configuration_view_write_register[OF register])
+      then show ?thesis
+        by (simp only: register_points_to.def)
+    qed
+
+    /// Setting exclusively owned condition flags from a word, beside any frame,
+    /// leaves the new flags owned beside the same frame.
+    lemma flags_write:
+        fixes full : π
+          and old nzcv : word 4
+          and s : State.state
+      assumes exclusive: exclusive join full
+          and owned: configuration_view full (s, contents) ⊨ flags_points_to full old ⋆ rest
+        shows configuration_view full (write pstate (with_condition_flags nzcv (read pstate s)) s, contents) ⊨
+          flags_points_to full nzcv ⋆ rest
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (ConditionFlags ↦[full] flags_cell old) ⋆ rest
+        using owned
+        by (simp only: flags_points_to.def)
+      have configuration_view full (write pstate (with_condition_flags nzcv (read pstate s)) s, contents) ⊨
+          (ConditionFlags ↦[full] flags_cell nzcv) ⋆ rest
+        by (rule Cells.points_to_update[OF exclusive held];
+          auto simp: configuration_view_write_flags with_condition_flags_fields flags_cell.def)
+      then show ?thesis
+        by (simp only: flags_points_to.def)
+    qed
+
+    /// A modification `f` of the process state that sets the flags `new` on
+    /// every process state whose flags are `old` replaces the exclusively owned
+    /// flags and keeps every frame.
+    lemma flags_modify:
+        fixes full : π
+          and old new : word 4
+          and f : Types.process_state → Types.process_state
+      assumes exclusive: exclusive join full
+          and agrees: ∀processor. Types.negative processor = word_boolean old[3 : 3] ⇒
+            Types.zero processor = word_boolean old[2 : 2] ⇒
+            Types.carry processor = word_boolean old[1 : 1] ⇒
+            Types.overflow processor = word_boolean old[0 : 0] ⇒
+            f processor = with_condition_flags new processor
+          and owned: configuration_view full (s, contents) ⊨ flags_points_to full old ⋆ rest
+        shows configuration_view full (write pstate (f (read pstate s)) s, contents) ⊨
+          flags_points_to full new ⋆ rest
+    proof -
+      have same: f (read pstate s) = with_condition_flags new (read pstate s)
+        using flags_viewed[OF owned]
+        by (auto simp: flags_cell.def intro: agrees)
+      show ?thesis
+        by (simp only: same; rule flags_write[OF exclusive owned])
+    qed
+
+    /// Writing the selected stack pointer, whose bank is exclusively owned
+    /// beside any frame, leaves the new value owned beside the same frame.
+    lemma stack_write:
+        fixes full q : π
+          and old v : word 64
+          and s : State.state
+      assumes exclusive: exclusive join full
+          and owned: configuration_view full (s, contents) ⊨ stack_points_to join q full old ⋆ rest
+        shows configuration_view full (write (selected_stack_pointer (read pstate s)) v s, contents) ⊨
+          stack_points_to join q full v ⋆ rest
+    proof -
+      obtain level selection
+          where lens: selected_stack_pointer (read pstate s) = stack_pointer_bank (selected_stack_level selection level)
+          and bank_first: configuration_view full (s, contents) ⊨
+            (StackPointer (selected_stack_level selection level) ↦[full] Doubleword old) ⋆
+              ((CurrentLevel ↦[q] Level level) ⋆ ((StackSelection ↦[q] Switch selection) ⋆ rest))
+        by (rule stack_selected[OF owned])
+      have configuration_view full (write (stack_pointer_bank (selected_stack_level selection level)) v s, contents) ⊨
+          (StackPointer (selected_stack_level selection level) ↦[full] Doubleword v) ⋆
+            CurrentLevel ↦[q] Level level ⋆ StackSelection ↦[q] Switch selection ⋆ rest
+        by (rule Cells.points_to_update[OF exclusive bank_first];
+          simp add: configuration_view_write_stack_pointer)
+      then have configuration_view full (write (selected_stack_pointer (read pstate s)) v s, contents) ⊨
+          (CurrentLevel ↦[q] Level level ⋆ (StackSelection ↦[q] Switch selection) ⋆
+            (StackPointer (selected_stack_level selection level) ↦[full] Doubleword v)) ⋆ rest
+        by (simp only: lens Cells.Heap.separating_associative Cells.Heap.separating_commutative
+          Cells.Heap.separating_left_commutative)
+      then show ?thesis
+        by (auto simp: stack_existential Cells.Heap.separating_existential)
+    qed
+
+    /// Ownership of bytes of memory from an address is ownership of the first
+    /// byte beside the rest from the next address.
+    lemma memory_bytes_cons:
+      shows memory_points_to join p address (value # rest) =
+        byte_points_to p address value ⋆ memory_points_to join p (address + 1) rest
+    by (simp add: memory_points_to.def memory_bytes_from_successor)
+
+    /// An owned byte of memory, beside any frame, is the byte the memory holds
+    /// at its address.
+    lemma byte_read:
+      assumes owned: configuration_view full (s, contents) ⊨ byte_points_to p address value ⋆ rest
+        shows contents address = value
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (MemoryByte address ↦[p] Byte value) ⋆ rest
+        using owned
+        by (simp only: byte_points_to.def)
+      show ?thesis
+        using Cells.points_to_framed_value[OF held]
+        by (auto simp: configuration_view_memory)
+    qed
+
+    /// Owned bytes of memory, beside any frame, are what a read of their number
+    /// finds from their address.
+    lemma memory_read:
+      assumes owned: configuration_view full (s, contents) ⊨ memory_points_to join p address values ⋆ rest
+        shows read_bytes contents address (length values) = values
+    proof -
+      have ∀start frame. configuration_view full (s, contents) ⊨ memory_points_to join p start values ⋆ frame ⇒
+          read_bytes contents start (length values) = values
+      proof (induct values)
+        case Nil
+        show ?case
+          by simp
+      next
+        case (Cons value later)
+        {
+             fix start : word 56
+             and frame : set (permissioned_heap location cell π)
+          assume held: configuration_view full (s, contents) ⊨ memory_points_to join p start (value # later) ⋆ frame
+          let ?first = byte_points_to p start value
+          let ?others = (memory_points_to join p (start + 1) later)
+          have first: configuration_view full (s, contents) ⊨ ?first ⋆ ?others ⋆ frame
+            using held
+            by (simp only: memory_bytes_cons Cells.Heap.separating_associative)
+          have others: configuration_view full (s, contents) ⊨ ?others ⋆ ?first ⋆ frame
+            using held
+            by (simp only: memory_bytes_cons Cells.Heap.separating_associative[symmetric]
+              Cells.Heap.separating_commutative[of ?others ?first])
+          have here: contents start = value
+            by (rule byte_read[OF first])
+          have beyond: read_bytes contents (start + 1) (length later) = later
+            using Cons.hyps others
+            by blast
+          have read_bytes contents start (length (value # later)) = value # later
+            using here beyond
+            by simp
+        }
+        then show ?case
+          by blast
+      qed
+      then show ?thesis
+        using owned
+        by blast
+    qed
+
+    /// Overwriting an exclusively owned byte of memory, beside any frame, leaves
+    /// the new byte owned beside the same frame.
+    lemma byte_write:
+        fixes full : π
+      assumes exclusive: exclusive join full
+          and owned: configuration_view full (s, contents) ⊨ byte_points_to full address old ⋆ rest
+        shows configuration_view full (s, contents(address := value)) ⊨ byte_points_to full address value ⋆ rest
+    proof -
+      have held: configuration_view full (s, contents) ⊨ (MemoryByte address ↦[full] Byte old) ⋆ rest
+        using owned
+        by (simp only: byte_points_to.def)
+      have configuration_view full (s, contents(address := value)) ⊨
+          (MemoryByte address ↦[full] Byte value) ⋆ rest
+        by (rule Cells.points_to_update[OF exclusive held]; auto simp: configuration_view_write_byte)
+      then show ?thesis
+        by (simp only: byte_points_to.def)
+    qed
+
+    /// Overwriting exclusively owned bytes of memory with as many new ones,
+    /// beside any frame, leaves the new bytes owned beside the same frame.
+    lemma memory_write:
+        fixes full : π
+      assumes exclusive: exclusive join full
+          and owned: configuration_view full (s, contents) ⊨ memory_points_to join full address old ⋆ rest
+          and lengths: length new = length old
+        shows configuration_view full (s, write_bytes contents address new) ⊨
+          memory_points_to join full address new ⋆ rest
+    proof -
+      have ∀previous start initial frame. length new = length previous ⇒
+          configuration_view full (s, initial) ⊨ memory_points_to join full start previous ⋆ frame ⇒
+          configuration_view full (s, write_bytes initial start new) ⊨ memory_points_to join full start new ⋆ frame
+      proof (induct new)
+        case Nil
+        have empty: previous = []
+          using Nil.prems
+          by (cases previous; simp)
+        show ?case
+          using Nil.prems empty
+          by simp
+      next
+        case (Cons value later)
+        {
+             fix previous : list byte
+             and start : word 56
+             and initial : memory 56
+             and frame : set (permissioned_heap location cell π)
+          assume lengths: length (value # later) = length previous
+             and held: configuration_view full (s, initial) ⊨ memory_points_to join full start previous ⋆ frame
+          obtain first others where shape: previous = first # others
+            using lengths
+            by (cases previous; auto)
+          let ?written = byte_points_to full start value
+          let ?remaining = (memory_points_to join full (start + 1) others)
+          let ?updated = (memory_points_to join full (start + 1) later)
+          have before: configuration_view full (s, initial) ⊨ byte_points_to full start first ⋆ ?remaining ⋆ frame
+            using held
+            by (simp only: shape memory_bytes_cons Cells.Heap.separating_associative)
+          have head: configuration_view full (s, initial(start := value)) ⊨ ?written ⋆ ?remaining ⋆ frame
+            by (rule byte_write[OF exclusive before])
+          have rest_first: configuration_view full (s, initial(start := value)) ⊨ ?remaining ⋆ ?written ⋆ frame
+            using head
+            by (simp only: Cells.Heap.separating_associative[symmetric]
+              Cells.Heap.separating_commutative[of ?remaining ?written])
+          have rest_lengths: length later = length others
+            using lengths
+            by (simp add: shape)
+          have tail: configuration_view full (s, write_bytes initial(start := value) (start + 1) later) ⊨
+              ?updated ⋆ ?written ⋆ frame
+            using Cons.hyps rest_lengths rest_first
+            by blast
+          have unfolded: write_bytes initial start (value # later) =
+              write_bytes initial(start := value) (start + 1) later
+            by simp
+          have configuration_view full (s, write_bytes initial start (value # later)) ⊨
+              memory_points_to join full start (value # later) ⋆ frame
+            using tail
+            by (simp only: unfolded memory_bytes_cons Cells.Heap.separating_associative[symmetric]
+              Cells.Heap.separating_commutative[of ?updated ?written])
+        }
+        then show ?case
+          by blast
+      qed
+      then show ?thesis
+        using lengths owned
+        by blast
+    qed
+  end
+
+  context includes Notation where
+    include Logic.UpdateNotation
+
+    /// Fragments owned beside the interpretation of a configuration are part
+    /// of its resource heap: the heap holds them beside a frame.
+    lemma machine_holds:
+      assumes owned: a ⊨ machine_interp full c ⋆ Owned.owned_fragments P
+        shows ∃rest. configuration_view full c ∈ separating_conjunction (finite_map_join (agreement_join join)) P rest
+    proof -
+      have authorised: a ⊨ Owned.authority_interp (constant ⊤) (configuration_view full) c ⋆ Owned.owned_fragments P
+        using owned
+        by (simp only: machine_interp.def)
+      obtain b where member: b ∈ P
+                 and part: parts_view (finite_map_join (agreement_join join)) (configuration_view full c) b
+        using Owned.authority_interp_view[OF authorised] Cells.Heap.empty_extends
+        by (auto simp: parts_view.def)
+      obtain f where composed: finite_map_join (agreement_join join) b f (configuration_view full c)
+        using part
+        by (auto simp: parts_view.def resource_extension.def)
+      have configuration_view full c ∈ separating_conjunction (finite_map_join (agreement_join join)) P {f}
+        using member composed
+        by (auto simp: separating_conjunction.def)
+      then show ?thesis
+        by blast
+    qed
+
+    /// Fragments that determine an observation of every configuration whose
+    /// heap holds them beside a frame force that observation.
+    lemma machine_forces:
+        fixes P : set (permissioned_heap location cell π)
+          and observe : configuration → β
+      assumes viewed: ∀s contents rest. configuration_view full (s, contents) ∈
+            separating_conjunction (finite_map_join (agreement_join join)) P rest ⇒ observe (s, contents) = v
+        shows Owned.owned_fragments P ⊩[machine_interp full] observe = v
+    proof -
+      have observe c = v if owned: a ⊨ machine_interp full c ⋆ Owned.owned_fragments P for a c
+      proof -
+        obtain s contents where shape: c = (s, contents)
+          by (cases c; simp)
+        obtain rest where held: configuration_view full (s, contents) ∈
+            separating_conjunction (finite_map_join (agreement_join join)) P rest
+          using machine_holds[OF owned]
+          by (auto simp: shape)
+        show ?thesis
+          using viewed held
+          by (simp only: shape; blast)
+      qed
+      then show ?thesis
+        by (auto simp: forces.def)
+    qed
+
+    /// A change of configuration that takes every heap holding the fragments
+    /// `old` beside a frame to one holding fragments `new` beside the same
+    /// frame is a basic update of the interpretation beside the owned
+    /// fragments.
+    lemma machine_update:
+        fixes old new : set (permissioned_heap location cell π)
+          and f : configuration → configuration
+      assumes preserved: ∀s contents rest. configuration_view full (s, contents) ∈
+            separating_conjunction (finite_map_join (agreement_join join)) old rest ⇒
+            configuration_view full (f (s, contents)) ∈
+              separating_conjunction (finite_map_join (agreement_join join)) new rest
+        shows machine_interp full c ⋆ Owned.owned_fragments old ⊢
+          ⇛(machine_interp full (f c) ⋆ Owned.owned_fragments new)
+    proof -
+      obtain s contents where shape: c = (s, contents)
+        by (cases c; simp)
+      have kept: ∃b' ∈ new. finite_map_join (agreement_join join) b' d (configuration_view full (f c))
+          if member: b ∈ old
+         and joined: finite_map_join (agreement_join join) b d (configuration_view full c) for b d
+      proof -
+        have configuration_view full (s, contents) ∈
+            separating_conjunction (finite_map_join (agreement_join join)) old {d}
+          using member joined
+          by (auto simp: shape separating_conjunction.def)
+        then have configuration_view full (f (s, contents)) ∈
+            separating_conjunction (finite_map_join (agreement_join join)) new {d}
+          using preserved
+          by blast
+        then show ?thesis
+          by (auto simp: shape separating_conjunction.def)
+      qed
+      have local: ∀d. finite_map_join (agreement_join join) b d (configuration_view full c) ⇒
+            ∃b' ∈ new. finite_map_join (agreement_join join) b' d (configuration_view full (f c))
+          if member: b ∈ old for b
+        using kept member
+        by blast
+      have admits: constant ⊤ c ⇒ constant ⊤ (f c)
+        by (simp add: constant.def)
+      have updated: frame_preserving_update
+            (view_join (parts_view (finite_map_join (agreement_join join))) (finite_map_join (agreement_join join))) z
+            (separating_conjunction
+              (view_join (parts_view (finite_map_join (agreement_join join))) (finite_map_join (agreement_join join)))
+              (state_authority finite_empty (constant ⊤) (configuration_view full) (f c)) fragment[new])
+          if owned: g ∈ state_authority finite_empty (constant ⊤) (configuration_view full) c
+         and member: b ∈ old
+         and composed: view_join (parts_view (finite_map_join (agreement_join join)))
+               (finite_map_join (agreement_join join)) g (fragment b) z for g b z
+        using Cells.Heap.state_authority_update[OF local[OF member] admits owned] composed
+        by (simp add: authority_join.def)
+      show ?thesis
+        using updated
+        by (simp only: machine_interp.def; rule Owned.authority_interp_update; blast)
+    qed
+
+    /// A full 64-bit register determines its low word.
+    lemma register_low_word:
+      shows X r ↦[p] v ⊢ W r ↦[p] resize v
+    by (rule Owned.owned_fragments_monotone; auto simp: subset.def low_word_points_to.def)
+
+    /// After a 32-bit write, which zero-extends, the register holds the written
+    /// low word.
+    lemma zero_extended_low_word:
+      fixes v : word 32
+      shows X r ↦[p] resize v ⊢ W r ↦[p] v
+    proof -
+      have (resize (resize v : word 64) : word 32) = v
+        by (rule resize_resize; simp)
+      then have register_points_to p r (resize v) ⊆ low_word_points_to p r v
+        by (auto simp: subset.def low_word_points_to.def)
+      then show ?thesis
+        by (rule Owned.owned_fragments_monotone)
+    qed
+
+    /// An exclusively owned register cannot be owned a second time.
+    lemma exclusive_register:
+        fixes full q : π
+      assumes exclusive: exclusive join full
+        shows X r ↦[full] v ⋆ X r ↦[q] w = ∅
+    proof -
+      have none: separating_conjunction (finite_map_join (agreement_join join)) (register_points_to full r v)
+          (register_points_to q r w) = ∅
+        using exclusive_location[OF exclusive]
+        by (simp add: register_points_to.def)
+      show ?thesis
+        by (simp only: Owned.owned_fragments_separating[symmetric] none;
+          simp add: Owned.owned_fragments.def identity.def)
+    qed
+
+    /// Every assertion forces the zero register to read as zero.
+    lemma zero_register_reads:
+      fixes α : {dimension}
+      shows P ⊩[machine_interp full] (x_operand 31 ∘ fst : configuration → word α) = 0
+    by (auto simp: forces.def x_operand.def)
+
+    /// Every assertion forces the register field 31, as an instruction reads
+    /// it, to the zero register's value zero.
+    lemma zero_register_field_reads:
+      fixes α : {dimension}
+      shows P ⊩[machine_interp full] (x_operand (unsigned (31 : word 5)) ∘ fst : configuration → word α) = 0
+    by (simp only: register_field_thirty_one; rule zero_register_reads)
+
+    /// The owned instruction encoding forces the generated state field.
+    lemma instruction_encoding_reads:
+      fixes full p : π
+        and value : Types.instr_enc
+      shows InstrEnc ↦[p] value ⊩[machine_interp full]
+        (State.this_instr_enc ∘ fst : configuration → Types.instr_enc) = value
+    by (rule machine_forces; auto intro: instruction_encoding_viewed)
+
+    /// The owned feature vector forces the feature state that the model reads,
+    /// the premise of the rules for feature-gated instructions.
+    lemma feature_vector_reads:
+      fixes full p : π
+        and features : list bool
+      shows Features ↦[p] features ⊩[machine_interp full]
+        (State.feature_impl ∘ fst : configuration → list bool) = features
+    by (rule machine_forces; auto intro: feature_vector_viewed)
+
+    /// An owned program counter forces the address in the generated state.
+    lemma counter_reads:
+      fixes full p : π
+        and value : word 64
+      shows PC ↦[p] value ⊩[machine_interp full] (read pc ∘ fst : configuration → word 64) = value
+    by (rule machine_forces; auto intro: counter_viewed)
+
+    /// An owned branch-taken flag forces the flag in the generated state.
+    lemma branch_taken_reads:
+      fixes full p : π
+        and value : bool
+      shows BranchTaken ↦[p] value ⊩[machine_interp full] (read branch_taken ∘ fst : configuration → bool) = value
+    by (rule machine_forces; auto intro: branch_taken_viewed)
+
+    /// An owned general-purpose register forces the value that an instruction
+    /// reads from it at 64 bits.
+    lemma register_reads:
+        fixes full p : π
+          and v : word 64
+      assumes register: r ≠ 31
+        shows X r ↦[p] v ⊩[machine_interp full] (x_operand (unsigned r) ∘ fst : configuration → word 64) = v
+    proof -
+      have different: unsigned r ≠ 31
+        using register_field_below[OF register]
+        by omega
+      show ?thesis
+        by (rule machine_forces; auto simp: x_operand.def different intro: register_viewed)
+    qed
+
+    /// An owned general-purpose register forces the value that an instruction
+    /// reads from it at any width: its value resized, the low bits at a
+    /// narrower width such as that of `W[r]`.
+    lemma register_reads_resize:
+        fixes α : {dimension}
+          and full p : π
+          and v : word 64
+      assumes register: r ≠ 31
+        shows X r ↦[p] v ⊩[machine_interp full] (x_operand (unsigned r) ∘ fst : configuration → word α) = resize v
+    proof -
+      have narrowed: (resize ∘ (x_operand (unsigned r) ∘ fst : configuration → word 64) : configuration → word α) =
+          x_operand (unsigned r) ∘ fst
+        by (ext; simp only: x_operand.def Function.Basic.compose.def resize_self
+          if_distrib[of (resize : word 64 → word α)] resize_zero)
+      have X r ↦[p] v ⊩[machine_interp full]
+          (resize ∘ (x_operand (unsigned r) ∘ fst : configuration → word 64) : configuration → word α) = resize v
+        by (rule Logic.forces_compose[OF register_reads[OF register]])
+      then show ?thesis
+        by (simp only: narrowed)
+    qed
+
+    /// Owned condition flags force the carry flag to their carry bit.
+    lemma carry_reads:
+      fixes full p : π
+        and nzcv : word 4
+      shows NZCV ↦[p] nzcv ⊩[machine_interp full] (carry_bit ∘ fst) = nzcv[1 : 1]
+    by (rule machine_forces; auto intro: carry_viewed)
+
+    /// An owned selected stack pointer forces the value that `SP` reads.
+    lemma stack_reads:
+      fixes full q p : π
+        and v : word 64
+      shows SP ↦[q, p] v ⊩[machine_interp full] (sp_operand ∘ fst) = v
+    by (rule machine_forces; auto intro: stack_viewed)
+
+    /// Owning the empty fragment of the resource heap owns nothing.
+    lemma owned_empty:
+      shows Owned.owned_fragments {finite_empty} = emp
+    by (simp add: Owned.owned_fragments.def identity.def)
+
+    /// Ownership of no bytes of memory owns nothing.
+    lemma memory_points_to_empty:
+      shows Mem[address] ↦[p] [] = emp
+    by (simp add: memory_points_to.def owned_empty)
+
+    /// Ownership of bytes of memory from an address is ownership of the first
+    /// byte beside the rest from the next address.
+    lemma memory_points_to_cons:
+      shows Mem[address] ↦[p] (value # rest) =
+        Owned.owned_fragments (byte_points_to p address value) ⋆ Mem[address + 1] ↦[p] rest
+    by (simp only: memory_bytes_cons Owned.owned_fragments_separating)
+
+    /// Owned bytes of memory force what a read of their number from their
+    /// address finds.
+    lemma memory_reads:
+      fixes full p : π
+        and address : word 56
+      shows Mem[address] ↦[p] values ⊩[machine_interp full]
+        (λ(s, contents). read_bytes contents address (length values)) = values
+    by (rule machine_forces; auto intro: memory_read)
+
+    /// Owned code is the four bytes of its first instruction word beside the
+    /// rest of the code four bytes on.
+    lemma code_cons:
+      shows Code[address] ↦[p] (w # rest) =
+        Mem[address] ↦[p] word_bytes w ⋆ Code[address + 4] ↦[p] rest
+    by (simp only: code_points_to.simps instruction_points_to.def Owned.owned_fragments_separating)
+
+    /// Owned code forces the instruction word that a fetch from its address
+    /// finds: its first word.
+    lemma code_reads:
+      fixes full p : π
+        and address : word 56
+        and w : word 32
+      shows Code[address] ↦[p] (w # rest) ⊩[machine_interp full] fetched_word address = w
+    proof -
+      have bytes: Mem[address] ↦[p] word_bytes w ⊩[machine_interp full]
+          (λ(s, contents). read_bytes contents address (length (word_bytes w))) = word_bytes w
+        by (rule memory_reads)
+      have width: width w = 32
+        by (simp add: width.def)
+      have four: length (word_bytes w) = 4
+        by (simp add: length_word_bytes width)
+      have whole: width w mod 8 = 0
+        by (simp add: width)
+      have observed: (word_from_bytes : list byte → word 32) ∘ (λ(s, contents). read_bytes contents address 4) =
+          fetched_word address
+        by (ext; intro; simp add: fetched_word.def let_in.def uncurry_eq)
+      have Mem[address] ↦[p] word_bytes w ⊩[machine_interp full] fetched_word address = w
+        using Logic.forces_compose[OF bytes, of (word_from_bytes : list byte → word 32)]
+        by (simp only: four observed word_from_bytes_word_bytes[OF whole])
+      then show ?thesis
+        by (simp only: code_cons; rule Logic.forces_left)
+    qed
+
+  end
+end

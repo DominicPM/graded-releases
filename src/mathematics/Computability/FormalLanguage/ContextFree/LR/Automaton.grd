@@ -1,0 +1,247 @@
+/// LR(1) automata given by tables, and an interpreter that builds parse trees.
+///
+/// An [`automaton`] lists numbered productions, the [`action`] of each state and
+/// its goto row, all as binary tries keyed by positive binary numbers. A state
+/// either reduces by a default production whatever the lookahead, or consults a
+/// row keyed by the code of the next token's terminal, which shifts to a state or
+/// reduces by a production. A [`parser`] is an entry point: a token classifier,
+/// the tables, an initial state and the start nonterminal.
+///
+/// The interpreter keeps a stack of states paired with the parse trees read since
+/// the state below. A shift pushes a leaf holding the actual token, payload
+/// included; a reduction pops one entry for each symbol of the production body,
+/// builds the node of its nonterminal from the popped trees, and pushes it with
+/// the state that the uncovered state's goto row gives. Reducing the start
+/// nonterminal to an empty stack accepts at the end of the input. [`parse`] runs
+/// at most $2^n$ steps from fuel $n$ and returns a [`parse_result`]: an accepted
+/// tree, a rejection at the remaining input, exhausted fuel, or a stuck state
+/// when the tables are inconsistent with the stack.
+///
+/// The interpreter performs no checks beyond its table lookups: it trusts the
+/// tables. What they must satisfy for an accepted tree to be correct is checked
+/// separately, following Jourdan, Pottier and Leroy, *Validating LR(1) parsers*,
+/// ESOP 2012.
+/// Every definition is λ-free structural recursion, so that parsing computes by
+/// `compute`. Everything is intuitionistic.
+theory Computability.FormalLanguage.ContextFree.LR.Automaton where
+
+open import Computability.FormalLanguage.ContextFree.Grammar
+open import Computability.FormalLanguage.ContextFree.ParseTree
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.Nat.Binary
+open import Data.Tree.Trie
+open import Foundations.DecidableEquality
+
+/// The tables of an automaton.
+section Tables
+
+/// What a state does when its action depends on the lookahead terminal.
+data lookahead_action
+  /// Read the lookahead token and push the numbered state above it.
+  = Shift num
+  /// Reduce by the numbered production, leaving the lookahead unread.
+  | Reduce num
+
+/// The action of a state.
+data action
+  /// Reduce by the numbered production without consulting the lookahead, even
+  /// at the end of the input.
+  = Default num
+  /// Consult the row keyed by the code of the lookahead token's terminal. An
+  /// absent entry, or the end of the input, rejects.
+  | Lookahead (trie lookahead_action)
+
+/// The tables of an LR(1) automaton over a grammar's terminals and nonterminals.
+///
+/// States, productions and the codes of grammar symbols are positive binary
+/// numbers, so that every table is a [`trie`] and every lookup follows the
+/// digits of its key. The two annotations [`incoming`] and [`past_symbols`] are
+/// what Jourdan, Pottier and Leroy's validator checks: they describe, for each
+/// state, the symbols known to be on the stack whenever the automaton is in it.
+/// The interpreter itself never reads them.
+structure automaton terminal nonterminal = Automaton
+  /// The code of each terminal, the key of the lookahead rows.
+  terminal_code : terminal → num,
+  /// The code of each nonterminal, the key of the goto rows.
+  nonterminal_code : nonterminal → num,
+  /// The numbered productions, each a nonterminal and its body.
+  productions : trie (nonterminal × list (symbol terminal nonterminal)),
+  /// The action of each state.
+  actions : trie action,
+  /// The goto row of each state, keyed by nonterminal code.
+  gotos : trie (trie num),
+  /// The symbol on top of the stack in each state, absent for the states that
+  /// begin a parse.
+  incoming : trie (symbol terminal nonterminal),
+  /// The symbols known to lie below the incoming one in each state, nearest
+  /// first; an absent entry claims nothing.
+  past_symbols : trie (list (symbol terminal nonterminal))
+
+/// An entry point of an automaton: how tokens are classified, the state in
+/// which a parse begins and the nonterminal it recognises.
+///
+/// Several entry points can share one automaton. The start nonterminal should
+/// be that of an augmented grammar, occurring in no production body, as it is
+/// in the automata that Menhir constructs: reducing it to an empty stack ends
+/// the parse.
+structure parser token terminal nonterminal = Parser
+  /// The terminal class of each token.
+  classify : token → terminal,
+  /// The tables.
+  tables : automaton terminal nonterminal,
+  /// The state in which a parse begins.
+  initial : num,
+  /// The nonterminal whose reduction to an empty stack accepts.
+  start : nonterminal
+
+/// Running an automaton.
+section Interpreter
+
+/// A parser stack, top first: each entry pairs a state with the parse tree of
+/// the symbols read since the state below it.
+alias stack token nonterminal = list (num × parse_tree token nonterminal)
+
+/// The outcome of a parse.
+data parse_result token nonterminal
+  /// The whole input has been read as this tree of the start nonterminal.
+  = Accepted (parse_tree token nonterminal)
+  /// No action applies to the remaining input, which starts with the offending
+  /// token or is empty at an unexpected end of input.
+  | Rejected (list token)
+  /// The fuel ran out before the parse ended.
+  | OutOfFuel
+  /// The tables are inconsistent with the stack: a missing state, production or
+  /// goto, or a production longer than the stack.
+  | Stuck
+
+/// The result of one or more steps: a configuration to continue from, or an
+/// outcome.
+data step_result token nonterminal
+  /// Continue with this stack and remaining input.
+  = Continue (stack token nonterminal) (list token)
+  /// The parse has ended.
+  | Finished (parse_result token nonterminal)
+
+/// The current state: that of the top entry, or the initial state for an empty
+/// stack.
+fun current : num → stack token nonterminal → num where
+  current initial [] = initial |
+  current initial ((state, tree) # entries) = state
+
+/// Pop one entry for each listed symbol, prepending each popped tree to the
+/// accumulated children, so that the trees come out in reading order. Nothing
+/// is returned when the stack is too short.
+fun pop : list α → list (parse_tree token nonterminal) → stack token nonterminal →
+    maybe (list (parse_tree token nonterminal) × stack token nonterminal) where
+  pop [] children entries = Just (children, entries) |
+  pop (x # xs) children [] = Nothing |
+  pop (x # xs) children ((state, tree) # entries) = pop xs (tree # children) entries
+
+/// Whether a stack is empty.
+fun empty_stack : stack token nonterminal → bool where
+  empty_stack [] = True |
+  empty_stack (entry # entries) = False
+
+/// A reduction accepts when it reduces the start nonterminal, compared by code,
+/// to an empty stack.
+def accepting : parser token terminal nonterminal → nonterminal → stack token nonterminal → bool where
+  accepting p name entries =
+    nonterminal_code (tables p) name == nonterminal_code (tables p) (start p) &&
+      empty_stack entries
+
+/// The target of a goto row on a key, if both exist.
+fun target : maybe (trie num) → num → maybe num where
+  target Nothing key = Nothing |
+  target (Just row) key = lookup key row
+
+/// Push a tree with its state, or get stuck without a state.
+fun push : maybe num → parse_tree token nonterminal → stack token nonterminal → list token →
+    step_result token nonterminal where
+  push Nothing tree entries input = Finished Stuck |
+  push (Just state) tree entries input = Continue ((state, tree) # entries) input
+
+/// Push the tree of a reduced nonterminal with the state that the current state's
+/// goto row gives for it.
+def goto : parser token terminal nonterminal → nonterminal → parse_tree token nonterminal →
+    stack token nonterminal → list token → step_result token nonterminal where
+  goto p name tree entries input =
+    push (target (lookup (current (initial p) entries) (gotos (tables p)))
+        (nonterminal_code (tables p) name))
+      tree entries input
+
+/// After a reduction: accept at the end of the input or reject trailing input
+/// when the reduction accepts, and take the goto otherwise.
+fun finish : parser token terminal nonterminal → bool → nonterminal → parse_tree token nonterminal →
+    stack token nonterminal → list token → step_result token nonterminal where
+  finish p True name tree entries [] = Finished (Accepted tree) |
+  finish p True name tree entries (token # tokens) = Finished (Rejected (token # tokens)) |
+  finish p False name tree entries input = goto p name tree entries input
+
+/// Build the node of a reduced nonterminal from the popped children.
+fun resume : parser token terminal nonterminal → nonterminal →
+    maybe (list (parse_tree token nonterminal) × stack token nonterminal) → list token →
+    step_result token nonterminal where
+  resume p name Nothing input = Finished Stuck |
+  resume p name (Just (children, entries)) input =
+    finish p (accepting p name entries) name (Node name children) entries input
+
+/// Reduce by a production, if it exists, popping one entry per body symbol.
+fun reduce_by : parser token terminal nonterminal →
+    maybe (nonterminal × list (symbol terminal nonterminal)) → stack token nonterminal →
+    list token → step_result token nonterminal where
+  reduce_by p Nothing entries input = Finished Stuck |
+  reduce_by p (Just (name, body)) entries input =
+    resume p name (pop (reverse body) [] entries) input
+
+/// Reduce by the numbered production.
+def reduce : parser token terminal nonterminal → num → stack token nonterminal → list token →
+    step_result token nonterminal where
+  reduce p production entries input =
+    reduce_by p (lookup production (productions (tables p))) entries input
+
+/// Carry out the entry of a lookahead row for the next token.
+fun consult : parser token terminal nonterminal → maybe lookahead_action →
+    stack token nonterminal → token → list token → step_result token nonterminal where
+  consult p Nothing entries token tokens = Finished (Rejected (token # tokens)) |
+  consult p (Just (Shift state)) entries token tokens =
+    Continue ((state, Leaf token) # entries) tokens |
+  consult p (Just (Reduce production)) entries token tokens =
+    reduce p production entries (token # tokens)
+
+/// Carry out the action of the current state.
+fun act : parser token terminal nonterminal → maybe action → stack token nonterminal →
+    list token → step_result token nonterminal where
+  act p Nothing entries input = Finished Stuck |
+  act p (Just (Default production)) entries input = reduce p production entries input |
+  act p (Just (Lookahead row)) entries [] = Finished (Rejected []) |
+  act p (Just (Lookahead row)) entries (token # tokens) =
+    consult p (lookup (terminal_code (tables p) (classify p token)) row) entries token tokens
+
+/// One step of the automaton: a shift, or a reduction followed by its goto.
+def step : parser token terminal nonterminal → stack token nonterminal → list token →
+    step_result token nonterminal where
+  step p entries input =
+    act p (lookup (current (initial p) entries) (actions (tables p))) entries input
+
+/// Run at most $2^n$ steps from fuel $n$, stopping as soon as the parse
+/// ends. Doubling the steps with each unit of fuel keeps the fuel a small
+/// numeral: counting it down costs one numeral operation for each step that
+/// is not the last of its run.
+fun run : ℕ → parser token terminal nonterminal → step_result token nonterminal →
+    step_result token nonterminal where
+  run fuel p (Finished result) = Finished result |
+  run Zero p (Continue entries input) = step p entries input |
+  run (Suc fuel) p (Continue entries input) =
+    run fuel p (run fuel p (Continue entries input))
+
+/// The outcome of a run: running out of fuel unless it has ended.
+fun outcome : step_result token nonterminal → parse_result token nonterminal where
+  outcome (Continue entries input) = OutOfFuel |
+  outcome (Finished result) = result
+
+/// Parse a list of tokens from the initial state with an empty stack, with fuel
+/// $n$ for at most $2^n$ steps.
+def parse : ℕ → parser token terminal nonterminal → list token → parse_result token nonterminal where
+  parse fuel p input = outcome (run fuel p (Continue [] input))

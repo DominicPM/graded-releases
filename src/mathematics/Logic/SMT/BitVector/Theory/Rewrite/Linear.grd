@@ -1,0 +1,914 @@
+/// Linear forms over the nodes of a term graph modulo two to a width: the
+/// arithmetic of the values of bit-vector sums, negations and multiples by
+/// constants, and the equations between nodes that it decides.
+///
+/// A [`word_form`] $\sum_i a_i x_i + c$ is a sparse linear form over nodes,
+/// with a constant, read modulo a modulus $m$: its [value][`form_value`] at
+/// an assignment $x$ of naturals to nodes is
+/// $(\sum_i a_i x_i + c) \bmod m$. At width $w$ the modulus is $2^w$, since
+/// the bit-vector operations add, negate and multiply values modulo $2^w$.
+/// The sum, the multiple by a constant and the negation of forms
+/// ([`plus_word_form`], [`scale_word_form`], [`negate_word_form`]) are
+/// computed on the terms of `Algebra.LinearInequalities.Sparse.Basic`. They
+/// reduce every coefficient and the constant modulo $m$, dropping the terms
+/// whose coefficient becomes zero ([`reduce_form`], [`member_reduce_form`]),
+/// and each has the sum, the multiple or the negation of the values
+/// ([`form_value_plus`] and its companions). Negation multiplies by $m - 1$,
+/// which is minus one modulo $m$ ([`negate_mod`]), so the coefficients stay
+/// natural numbers, and two values below $m$ are equal exactly when the
+/// first plus $m - 1$ times the second is a multiple of $m$
+/// ([`difference_zero`]).
+///
+/// The [form of a node][`node_form`] of width $w$ reads the term graph
+/// through a [`node_view`]. A literal is a constant; sums, differences,
+/// negations, complements, multiples by a literal and shifts left by a
+/// literal are read through their arguments, to a bounded depth; and every
+/// other node is an atom of the form. Under every assignment that
+/// [agrees][`agrees`] with the view, the form of each node has the node's
+/// value modulo $2^w$ ([`node_form_value`]). [`decide_equation`] decides an
+/// equation of two nodes of one width when the form of their difference is
+/// a constant: true when the constant is zero and false otherwise
+/// ([`decide_equation_sound`]). So $9x = 8x + x$ and $(a + b) - b = a$ are
+/// decided true without bit-blasting, and an equation whose difference
+/// still has terms is left undecided.
+///
+/// The form of an application reads the view only at its arguments
+/// ([`operation_form_agree`]). So two views that agree on the nodes below a
+/// bound, when the applications there have their arguments below it, give
+/// those nodes the same forms ([`node_form_agree`]) and decide the same
+/// equations between them ([`decide_equation_agree`]). Everything here
+/// holds at grade $I$.
+theory Logic.SMT.BitVector.Theory.Rewrite.Linear where
+
+open import Algebra.LinearInequalities.Sparse.Basic
+import Algebra.Pointwise.Basic
+import Algebra.Repetition as Repetition
+import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Word.Bitvector.Arithmetic
+open import Data.Word.Bitvector.Basic
+open import Data.Word.Bitvector.Bitwise
+open import Data.Word.Bitvector.Shift
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.BitVector.Theory.Operator
+open import Logic.SMT.BitVector.Theory.Rewrite.Basic
+open import Logic.SMT.BitVector.Theory.Semantics
+open import Order.Linear
+
+/// Forms.
+section Forms
+
+/// A linear form over the nodes of a term graph, read modulo a modulus `m`:
+/// the value $\sum_i a_i x_i + c$ reduced modulo `m`, at an assignment `x` of
+/// naturals to nodes. The operations below reduce every coefficient and the
+/// constant modulo `m` and drop the terms whose coefficient becomes zero.
+structure word_form = WordForm
+  /// The terms $a_i x_i$, as a sparse form over nodes.
+  linear_part : sparse_form ℕ ℕ,
+  /// The constant $c$.
+  constant_part : ℕ
+
+/// A sparse form with every coefficient reduced modulo `m`, and the terms
+/// whose coefficient reduces to zero dropped.
+fun reduce_form : ℕ → sparse_form ℕ ℕ → sparse_form ℕ ℕ where
+  reduce_form _ [] = [] |
+  reduce_form m ((i, a) # p) =
+    (if a mod m == 0 then reduce_form m p else (i, a mod m) # reduce_form m p)
+
+/// The form of the constant `c` modulo `m`.
+def constant_form : ℕ → ℕ → word_form where
+  constant_form m c = WordForm [] (c mod m)
+
+/// The form of the node `k` standing for itself, modulo `m`.
+def atom_form : ℕ → ℕ → word_form where
+  atom_form m k = WordForm (reduce_form m [(k, 1)]) 0
+
+/// The sum of two forms modulo `m`.
+fun plus_word_form : ℕ → word_form → word_form → word_form where
+  plus_word_form m (WordForm p c) (WordForm q d) =
+    WordForm (reduce_form m (plus_form p q)) ((c + d) mod m)
+
+/// The multiple of a form by `a` modulo `m`.
+fun scale_word_form : ℕ → ℕ → word_form → word_form where
+  scale_word_form m a (WordForm p c) =
+    WordForm (reduce_form m (scale_form a p)) ((a ⋅ c) mod m)
+
+/// The negation of a form modulo `m`: its multiple by `m - 1`, which is
+/// minus one modulo `m`.
+def negate_word_form : ℕ → word_form → word_form where
+  negate_word_form m f = scale_word_form m (m - 1) f
+
+/// The value of a form modulo `m` at an assignment `x` of naturals to
+/// nodes.
+fun form_value : ℕ → (ℕ → ℕ) → word_form → ℕ where
+  form_value m x (WordForm p c) = (evaluate p x + c) mod m
+
+/// The values of forms.
+section Values
+
+/// Reducing the coefficients of a sparse form modulo `m` keeps its value
+/// modulo `m`.
+lemma evaluate_reduce_form:
+  fixes p : sparse_form ℕ ℕ
+  shows evaluate (reduce_form m p) x mod m = evaluate p x mod m
+proof (induct p)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons t rest)
+  obtain i a where pair: t = (i, a)
+    by (cases t) auto
+  have later:
+      (a ⋅ x i + evaluate (reduce_form m rest) x) mod m = (a ⋅ x i + evaluate rest x) mod m
+    by (simp only: add_mod_right[symmetric, of (a ⋅ x i) (evaluate (reduce_form m rest) x)]
+      Cons.IH add_mod_right)
+  have reduced:
+      ((a mod m) ⋅ x i + evaluate (reduce_form m rest) x) mod m =
+        (a ⋅ x i + evaluate rest x) mod m
+    by (simp only: add_mod_left[symmetric, of ((a mod m) ⋅ x i) (evaluate (reduce_form m rest) x)]
+      mul_mod_left add_mod_left later)
+  show ?case
+  proof (cases (a mod m == 0))
+    case True
+    have zero: a mod m = 0
+      using True
+      by simp
+    have (a ⋅ x i + evaluate rest x) mod m = evaluate rest x mod m
+      by (simp only: add_mod_left[symmetric, of (a ⋅ x i) (evaluate rest x)]
+        mul_mod_left[symmetric, of a (x i) m] zero; simp)
+    then show ?thesis
+      using pair True Cons.IH
+      by simp
+  next
+    case False
+    show ?thesis
+      using pair False reduced
+      by simp
+  qed
+qed
+
+/// Reducing the coefficients modulo `m` keeps the value of a sum modulo `m`.
+lemma evaluate_reduce_form_add:
+  fixes p : sparse_form ℕ ℕ
+  shows (evaluate (reduce_form m p) x + e) mod m = (evaluate p x + e) mod m
+by (simp only: add_mod_left[symmetric, of (evaluate (reduce_form m p) x) e]
+  evaluate_reduce_form add_mod_left)
+
+/// The coefficients of a reduced form are nonzero and below a positive
+/// modulus.
+lemma member_reduce_form:
+    fixes p : sparse_form ℕ ℕ
+  assumes positive: 0 < m
+      and member: (i, a) ∈ reduce_form m p
+    shows 0 < a ∧ a < m
+using member
+proof (induct p)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons t rest)
+  obtain j b where pair: t = (j, b)
+    by (cases t) auto
+  have nonzero: m ≠ Zero
+    using positive
+    by simp
+  have below: b mod m < m
+    by (rule remainder_less[OF nonzero])
+  show ?case
+    using Cons.prems Cons.IH pair below
+    by (cases (b mod m == 0)) auto
+qed
+
+/// A constant form has its constant as its value.
+lemma form_value_constant [simp]:
+  shows form_value m x (constant_form m c) = c mod m
+by (simp add: constant_form.def)
+
+/// The form of a node has the node's value.
+lemma form_value_atom [simp]:
+  shows form_value m x (atom_form m k) = x k mod m
+proof -
+  have (evaluate (reduce_form m [(k, 1)]) x + 0) mod m = (evaluate [(k, 1)] x + 0) mod m
+    by (rule evaluate_reduce_form_add)
+  then show ?thesis
+    by (simp add: atom_form.def)
+qed
+
+/// A sum of forms has the sum of their values.
+lemma form_value_plus [simp]:
+  shows form_value m x (plus_word_form m f g) = (form_value m x f + form_value m x g) mod m
+proof -
+  obtain p c where left: f = WordForm p c
+    by (cases f) auto
+  obtain q d where right: g = WordForm q d
+    by (cases g) auto
+  have sum: evaluate (plus_form p q) x = evaluate p x + evaluate q x
+    by simp
+  have regroup: evaluate p x + evaluate q x + (c + d) = (evaluate p x + c) + (evaluate q x + d)
+    by omega
+  have form_value m x (plus_word_form m f g) =
+      (evaluate (reduce_form m (plus_form p q)) x + (c + d) mod m) mod m
+    by (simp only: left right plus_word_form.simps form_value.simps)
+  also have ... = (evaluate p x + evaluate q x + (c + d)) mod m
+    by (simp only: add_mod_right evaluate_reduce_form_add sum)
+  also have ... = ((evaluate p x + c) + (evaluate q x + d)) mod m
+    by (simp only: regroup)
+  also have ... = (form_value m x f + form_value m x g) mod m
+    by (simp only: left right form_value.simps
+      add_mod[of (evaluate p x + c) (evaluate q x + d) m])
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// A multiple of a form has the multiple of its value.
+lemma form_value_scale [simp]:
+  shows form_value m x (scale_word_form m a f) = (a ⋅ form_value m x f) mod m
+proof -
+  obtain p c where form: f = WordForm p c
+    by (cases f) auto
+  have scaled: evaluate (scale_form a p) x = a ⋅ evaluate p x
+    by simp
+  have form_value m x (scale_word_form m a f) =
+      (evaluate (reduce_form m (scale_form a p)) x + (a ⋅ c) mod m) mod m
+    by (simp only: form scale_word_form.simps form_value.simps)
+  also have ... = (a ⋅ (evaluate p x + c)) mod m
+    by (simp only: add_mod_right evaluate_reduce_form_add scaled mul_add)
+  also have ... = (a ⋅ form_value m x f) mod m
+    by (simp only: form form_value.simps mul_mod_right)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// The negation of a form has its value times `m - 1`.
+lemma form_value_negate [simp]:
+  shows form_value m x (negate_word_form m f) = ((m - 1) ⋅ form_value m x f) mod m
+by (simp add: negate_word_form.def)
+
+/// Arithmetic modulo the modulus.
+section Residues
+
+/// The complement of `y` to `m` is `y` times `m - 1`, modulo `m`.
+lemma negate_mod:
+    fixes m y : ℕ
+  assumes bounded: y ≤ m
+    shows (m - y) mod m = ((m - 1) ⋅ y) mod m
+proof (cases y)
+  case Zero
+  then show ?thesis
+    by simp
+next
+  case (Suc z)
+  obtain n where modulus: m = Suc n
+    using bounded Suc
+    by (cases m) auto
+  have one: m - 1 = n
+    using modulus
+    by omega
+  have product: (m - 1) ⋅ y = n + n ⋅ z
+    by (simp only: one Suc mul_suc)
+  have multiple: m ⋅ z = z + n ⋅ z
+    by (simp only: modulus suc_mul)
+  have decomposition: (m - 1) ⋅ y = m ⋅ z + (m - y)
+    using product multiple bounded Suc modulus
+    by omega
+  show ?thesis
+    by (simp only: decomposition add_multiple_mod)
+qed
+
+/// Two naturals below `m` are equal exactly when the first plus `m - 1`
+/// times the second is a multiple of `m`.
+lemma difference_zero:
+    fixes m y z : ℕ
+  assumes first: y < m
+      and second: z < m
+    shows (y + (m - 1) ⋅ z) mod m = 0 ⇔ y = z
+proof -
+  have bounded: z ≤ m
+    using second
+    by omega
+  have negated: ((m - 1) ⋅ z) mod m = (m - z) mod m
+    by (rule negate_mod[OF bounded, symmetric])
+  have reduced: (y + (m - 1) ⋅ z) mod m = (y + (m - z)) mod m
+    by (simp only: add_mod_right[symmetric, of y ((m - 1) ⋅ z)] negated add_mod_right)
+  show ?thesis
+  proof (cases (y < z))
+    case True
+    have inside: y + (m - z) < m
+      using True second
+      by omega
+    have (y + (m - z)) mod m = y + (m - z)
+      by (rule mod_less[OF inside])
+    then show ?thesis
+      using reduced True second
+      by omega
+  next
+    case False
+    show ?thesis
+    proof (cases (y = z))
+      case True
+      have whole: y + (m - z) = m
+        using True second
+        by omega
+      have (y + (m - z)) mod m = 0
+        by (simp add: whole)
+      then show ?thesis
+        using reduced True
+        by simp
+    next
+      case False
+      have whole: y + (m - z) = m ⋅ 1 + (y - z)
+        using False ‹¬y < z› second
+        by omega
+      have inside: y - z < m
+        using first
+        by omega
+      have (y + (m - z)) mod m = y - z
+        by (simp only: whole add_multiple_mod mod_less[OF inside])
+      then show ?thesis
+        using reduced False ‹¬y < z›
+        by omega
+    qed
+  qed
+qed
+
+/// The complement of `y` below `m` to `m - 1` is `y` times `m - 1` plus
+/// `m - 1`, modulo `m`.
+lemma complement_mod:
+    fixes m y : ℕ
+  assumes below: y < m
+    shows ((m - 1) ⋅ y + (m - 1)) mod m = (m - 1 - y) mod m
+proof -
+  have bounded: y ≤ m
+    using below
+    by omega
+  have negated: ((m - 1) ⋅ y) mod m = (m - y) mod m
+    by (rule negate_mod[OF bounded, symmetric])
+  have whole: (m - y) + (m - 1) = m ⋅ 1 + (m - 1 - y)
+    using below
+    by omega
+  have ((m - 1) ⋅ y + (m - 1)) mod m = ((m - y) + (m - 1)) mod m
+    by (simp only: add_mod_left[symmetric, of ((m - 1) ⋅ y) (m - 1)] negated add_mod_left)
+  also have ... = (m - 1 - y) mod m
+    by (simp only: whole add_multiple_mod)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// The forms of nodes.
+section Nodes
+
+/// The multiplier of a shift left by `s` places modulo `2 ^ w`: `2 ^ s`
+/// below the width, and zero from the width on, where the shift moves every
+/// bit out. It stays below `2 ^ w` however large `s` is.
+def shift_factor : ℕ → ℕ → ℕ where
+  shift_factor w s = (if s <? w then 2 ^ s else 0)
+
+/// Multiplying by `2 ^ s` multiplies by the shift factor, modulo `2 ^ w`.
+lemma shift_factor_mod:
+  shows (y ⋅ 2 ^ s) mod 2 ^ w = (shift_factor w s ⋅ y) mod 2 ^ w
+proof (cases (s <? w))
+  case True
+  then show ?thesis
+    by (simp add: shift_factor.def mul_comm)
+next
+  case False
+  have above: w ≤ s
+    using False
+    by simp
+  have power: (2 : ℕ) ^ (w + (s - w)) = 2 ^ w ⋅ 2 ^ (s - w)
+    by (rule Repetition.power_add)
+  have restored: w + (s - w) = s
+    using above
+    by omega
+  have powered: (2 : ℕ) ^ s = 2 ^ w ⋅ 2 ^ (s - w)
+    by (simp only: power[symmetric] restored)
+  have product: y ⋅ (2 ^ w ⋅ 2 ^ (s - w)) = 2 ^ w ⋅ (2 ^ (s - w) ⋅ y)
+    by ring
+  have (y ⋅ 2 ^ s) mod 2 ^ w = (2 ^ w ⋅ (2 ^ (s - w) ⋅ y)) mod 2 ^ w
+    by (simp only: powered product)
+  then show ?thesis
+    using False
+    by (simp add: shift_factor.def)
+qed
+
+/// The form modulo `2 ^ w` of the node `k`, read as the application
+/// `application`, given the forms `forms` of the nodes: a literal, a sum, a
+/// difference of two nodes of the width, a negation, a complement, a
+/// multiple by a literal on either side and a shift left by a literal are
+/// read through the forms of their arguments, and any other node is an
+/// atom. A complement is minus one minus its argument.
+fun operation_form : node_view → ℕ → ℕ → (ℕ → word_form) →
+    maybe (operator × list ℕ) → word_form where
+  operation_form _ w _ _ (Just (Constant _ c, [])) = constant_form (2 ^ w) c |
+  operation_form _ w _ forms (Just (Add, [a; b])) = plus_word_form (2 ^ w) (forms a) (forms b) |
+  operation_form view w k forms (Just (Subtract, [a; b])) =
+    (if width_is view b w
+     then plus_word_form (2 ^ w) (forms a) (negate_word_form (2 ^ w) (forms b))
+     else atom_form (2 ^ w) k) |
+  operation_form _ w _ forms (Just (Negate, [a])) = negate_word_form (2 ^ w) (forms a) |
+  operation_form _ w _ forms (Just (Not, [a])) =
+    plus_word_form (2 ^ w) (negate_word_form (2 ^ w) (forms a))
+      (constant_form (2 ^ w) (2 ^ w - 1)) |
+  operation_form view w k forms (Just (Multiply, [a; b])) =
+    (case literal_parts (application_of view b) of
+       Just (n, c) ⇒ scale_word_form (2 ^ w) (c mod 2 ^ n) (forms a)
+     | Nothing ⇒
+         (case literal_parts (application_of view a) of
+            Just (n, c) ⇒ scale_word_form (2 ^ w) (c mod 2 ^ n) (forms b)
+          | Nothing ⇒ atom_form (2 ^ w) k)) |
+  operation_form view w k forms (Just (ShiftLeft, [a; b])) =
+    (case literal_parts (application_of view b) of
+       Just (n, c) ⇒ scale_word_form (2 ^ w) (shift_factor w (c mod 2 ^ n)) (forms a)
+     | Nothing ⇒ atom_form (2 ^ w) k) |
+  operation_form _ w k _ _ = atom_form (2 ^ w) k
+
+/// The form modulo `2 ^ w` of the node `k` given the forms of the nodes: the
+/// form of its application when the view gives it width `w`, and the atom
+/// of the node otherwise.
+def application_form : node_view → ℕ → ℕ → (ℕ → word_form) → word_form where
+  application_form view w k forms =
+    (if width_is view k w then operation_form view w k forms (application_of view k)
+     else atom_form (2 ^ w) k)
+
+/// The form modulo `2 ^ w` of a node, reading its applications to a depth of
+/// `fuel`; below that depth a node is an atom. The depth bounds the work on
+/// shared subterms, which are read once for each path to them.
+fun node_form : node_view → ℕ → ℕ → ℕ → word_form where
+  node_form _ w Zero k = atom_form (2 ^ w) k |
+  node_form view w (Suc fuel) k = application_form view w k (λa. node_form view w fuel a)
+
+/// Forms that agree with an assignment of bitvectors to nodes at width
+/// `w`: the form of each node has the node's value modulo `2 ^ w`.
+def forms_agree : ℕ → (ℕ → bitvector) → (ℕ → word_form) → prop where
+  forms_agree w v forms = (∀z. form_value (2 ^ w) (value ∘ v) (forms z) = value (v z) mod 2 ^ w)
+
+/// Agreeing forms give each node its value.
+lemma forms_agree_value:
+  assumes forming: forms_agree w v forms
+    shows form_value (2 ^ w) (value ∘ v) (forms z) = value (v z) mod 2 ^ w
+using forming
+by (simp add: forms_agree.def)
+
+/// The form of a literal of the width has its value.
+lemma constant_form_value:
+  assumes agreement: agrees view v
+      and sized: size (v k) = w
+      and applied: application_of view k = Just (Constant n c, [])
+    shows form_value (2 ^ w) (value ∘ v)
+        (operation_form view w k forms (Just (Constant n c, []))) =
+      value (v k) mod 2 ^ w
+proof -
+  have node: v k = bitvector n c
+    using application_value[OF agreement applied]
+    by simp
+  have width: n = w
+    using node sized
+    by simp
+  show ?thesis
+    using node width
+    by simp
+qed
+
+/// The form of a sum has its value.
+lemma sum_form_value:
+  assumes agreement: agrees view v
+      and sized: size (v k) = w
+      and applied: application_of view k = Just (Add, [a; b])
+      and forming: forms_agree w v forms
+    shows form_value (2 ^ w) (value ∘ v) (operation_form view w k forms (Just (Add, [a; b]))) =
+      value (v k) mod 2 ^ w
+proof -
+  have node: v k = v a + v b
+    using application_value[OF agreement applied]
+    by simp
+  have first: size (v a) = w
+    using node sized
+    by simp
+  show ?thesis
+    using node first forms_agree_value[OF forming]
+    by (simp add: add_mod[symmetric])
+qed
+
+/// The form of a difference has its value; the subtrahend must have the
+/// width, since its complement to `2 ^ w` is read modulo `2 ^ w`.
+lemma difference_form_value:
+  assumes agreement: agrees view v
+      and sized: size (v k) = w
+      and applied: application_of view k = Just (Subtract, [a; b])
+      and forming: forms_agree w v forms
+    shows form_value (2 ^ w) (value ∘ v)
+        (operation_form view w k forms (Just (Subtract, [a; b]))) =
+      value (v k) mod 2 ^ w
+proof (cases (width_is view b w))
+  case False
+  then show ?thesis
+    by simp
+next
+  case True
+  have node: v k = v a - v b
+    using application_value[OF agreement applied]
+    by simp
+  have first: size (v a) = w
+    using node sized
+    by simp
+  have second: size (v b) = w
+    by (rule width_is_size[OF agreement True])
+  have below: value (v b) < 2 ^ w
+    using value_less[of (v b)] second
+    by simp
+  have bounded: value (v b) ≤ 2 ^ w
+    using below
+    by omega
+  have negated: ((2 ^ w - 1) ⋅ value (v b)) mod 2 ^ w = (2 ^ w - value (v b)) mod 2 ^ w
+    by (rule negate_mod[OF bounded, symmetric])
+  show ?thesis
+    using True node first negated forms_agree_value[OF forming]
+    by (simp add: mul_mod_right add_mod[symmetric])
+qed
+
+/// The form of a negation has its value.
+lemma negation_form_value:
+  assumes agreement: agrees view v
+      and sized: size (v k) = w
+      and applied: application_of view k = Just (Negate, [a])
+      and forming: forms_agree w v forms
+    shows form_value (2 ^ w) (value ∘ v) (operation_form view w k forms (Just (Negate, [a]))) =
+      value (v k) mod 2 ^ w
+proof -
+  have node: v k = -(v a)
+    using application_value[OF agreement applied]
+    by simp
+  have first: size (v a) = w
+    using node sized
+    by simp
+  have below: value (v a) < 2 ^ w
+    using value_less[of (v a)] first
+    by simp
+  have bounded: value (v a) ≤ 2 ^ w
+    using below
+    by omega
+  have negated: ((2 ^ w - 1) ⋅ value (v a)) mod 2 ^ w = (2 ^ w - value (v a)) mod 2 ^ w
+    by (rule negate_mod[OF bounded, symmetric])
+  show ?thesis
+    using node first negated forms_agree_value[OF forming]
+    by (simp add: mul_mod_right)
+qed
+
+/// The form of a complement has its value.
+lemma complement_form_value:
+  assumes agreement: agrees view v
+      and sized: size (v k) = w
+      and applied: application_of view k = Just (Not, [a])
+      and forming: forms_agree w v forms
+    shows form_value (2 ^ w) (value ∘ v) (operation_form view w k forms (Just (Not, [a]))) =
+      value (v k) mod 2 ^ w
+proof -
+  have node: v k = NOT (v a)
+    using application_value[OF agreement applied]
+    by simp
+  have first: size (v a) = w
+    using node sized
+    by simp
+  have below: value (v a) < 2 ^ w
+    using value_less[of (v a)] first
+    by simp
+  have complemented:
+      ((2 ^ w - 1) ⋅ value (v a) + (2 ^ w - 1)) mod 2 ^ w = (2 ^ w - 1 - value (v a)) mod 2 ^ w
+    by (rule complement_mod[OF below])
+  show ?thesis
+    using node first complemented forms_agree_value[OF forming]
+    by (simp add: mul_mod_right add_mod[symmetric] value_bitwise_not)
+qed
+
+/// The form of a product has its value: a multiple of the other factor by
+/// a literal factor, and an atom when neither factor is a literal.
+lemma multiple_form_value:
+  assumes agreement: agrees view v
+      and sized: size (v k) = w
+      and applied: application_of view k = Just (Multiply, [a; b])
+      and forming: forms_agree w v forms
+    shows form_value (2 ^ w) (value ∘ v)
+        (operation_form view w k forms (Just (Multiply, [a; b]))) =
+      value (v k) mod 2 ^ w
+proof -
+  have node: v k = v a ⋅ v b
+    using application_value[OF agreement applied]
+    by simp
+  have first: size (v a) = w
+    using node sized
+    by simp
+  show ?thesis
+  proof (cases (literal_parts (application_of view b)))
+    case (Just parts)
+    obtain n c where read: literal_parts (application_of view b) = Just (n, c)
+      using Just
+      by (cases parts) auto
+    have literal: v b = bitvector n c
+      by (rule literal_parts_value[OF agreement read])
+    have commuted: value (v a) ⋅ (c mod 2 ^ n) = (c mod 2 ^ n) ⋅ value (v a)
+      by (rule mul_comm)
+    show ?thesis
+      using read node first literal commuted forms_agree_value[OF forming]
+      by (simp add: mul_mod_right)
+  next
+    case Nothing
+    show ?thesis
+    proof (cases (literal_parts (application_of view a)))
+      case (Just parts)
+      obtain n c where read: literal_parts (application_of view a) = Just (n, c)
+        using Just
+        by (cases parts) auto
+      have literal: v a = bitvector n c
+        by (rule literal_parts_value[OF agreement read])
+      show ?thesis
+        using Nothing read node first literal forms_agree_value[OF forming]
+        by (simp add: mul_mod_right)
+    next
+      case Nothing
+      then show ?thesis
+        using ‹literal_parts (application_of view b) = Nothing›
+        by simp
+    qed
+  qed
+qed
+
+/// The form of a shift left by a literal has its value.
+lemma shift_form_value:
+  assumes agreement: agrees view v
+      and sized: size (v k) = w
+      and applied: application_of view k = Just (ShiftLeft, [a; b])
+      and forming: forms_agree w v forms
+    shows form_value (2 ^ w) (value ∘ v)
+        (operation_form view w k forms (Just (ShiftLeft, [a; b]))) =
+      value (v k) mod 2 ^ w
+proof (cases (literal_parts (application_of view b)))
+  case Nothing
+  then show ?thesis
+    by simp
+next
+  case (Just parts)
+  obtain n c where read: literal_parts (application_of view b) = Just (n, c)
+    using Just
+    by (cases parts) auto
+  have node: v k = v a << value (v b)
+    using application_value[OF agreement applied]
+    by simp
+  have first: size (v a) = w
+    using node sized
+    by simp
+  have literal: v b = bitvector n c
+    by (rule literal_parts_value[OF agreement read])
+  have shifted: (value (v a) ⋅ 2 ^ (c mod 2 ^ n)) mod 2 ^ w =
+      (shift_factor w (c mod 2 ^ n) ⋅ value (v a)) mod 2 ^ w
+    by (rule shift_factor_mod)
+  show ?thesis
+    using read node first literal shifted forms_agree_value[OF forming]
+    by (simp add: mul_mod_right)
+qed
+
+/// The form of an application of width `w`, from agreeing forms of the
+/// nodes, has its value.
+lemma operation_form_value:
+  assumes agreement: agrees view v
+      and sized: size (v k) = w
+      and applied: application_of view k = application
+      and forming: forms_agree w v forms
+    shows form_value (2 ^ w) (value ∘ v) (operation_form view w k forms application) =
+      value (v k) mod 2 ^ w
+using agreement sized applied forming
+proof (induct view w k forms application rule: operation_form.induct)
+  case (eq1 reader width node supply n c)
+  show ?case
+    by (rule constant_form_value[OF eq1.prems(1) eq1.prems(2) eq1.prems(3)])
+next
+  case (eq2 reader width node supply a b)
+  show ?case
+    by (rule sum_form_value[OF eq2.prems])
+next
+  case (eq3 reader width node supply a b)
+  show ?case
+    by (rule difference_form_value[OF eq3.prems])
+next
+  case (eq4 reader width node supply a)
+  show ?case
+    by (rule negation_form_value[OF eq4.prems])
+next
+  case (eq5 reader width node supply a)
+  show ?case
+    by (rule complement_form_value[OF eq5.prems])
+next
+  case (eq6 reader width node supply a b)
+  show ?case
+    by (rule multiple_form_value[OF eq6.prems])
+next
+  case (eq7 reader width node supply a b)
+  show ?case
+    by (rule shift_form_value[OF eq7.prems])
+qed auto
+
+/// The form of a node from agreeing forms of the nodes has its value.
+lemma application_form_value:
+  assumes agreement: agrees view v
+      and forming: forms_agree w v forms
+    shows form_value (2 ^ w) (value ∘ v) (application_form view w k forms) = value (v k) mod 2 ^ w
+proof (cases (width_is view k w))
+  case False
+  then show ?thesis
+    by (simp add: application_form.def)
+next
+  case True
+  have sized: size (v k) = w
+    by (rule width_is_size[OF agreement True])
+  have read: application_of view k = application_of view k
+    by simp
+  show ?thesis
+    using True operation_form_value[OF agreement sized read forming]
+    by (simp add: application_form.def)
+qed
+
+/// The forms of the nodes agree with every assignment that agrees with the
+/// view, at every depth.
+lemma node_form_value:
+  assumes agreement: agrees view v
+    shows forms_agree w v (node_form view w fuel)
+proof (induct fuel)
+  case Zero
+  show ?case
+    by (simp add: forms_agree.def)
+next
+  case (Suc depth)
+  show ?case
+    using application_form_value[OF agreement Suc.IH]
+    by (simp add: forms_agree.def)
+qed
+
+/// Equations decided by forms.
+section Equations
+
+/// The depth to which an equation reads the forms of its sides. Reading a
+/// side visits fewer than `2 ^ 13` nodes, a bound approached only when its
+/// sums share their subterms.
+def equation_depth : ℕ where
+  equation_depth = 12
+
+/// The form of the difference of two nodes of width `w`: the form of the
+/// first plus `2 ^ w - 1` times the form of the second.
+def equation_form : node_view → ℕ → ℕ → ℕ → word_form where
+  equation_form view w x y =
+    plus_word_form (2 ^ w) (node_form view w equation_depth x)
+      (negate_word_form (2 ^ w) (node_form view w equation_depth y))
+
+/// The truth of the equation of two nodes of one width, when the forms of
+/// its sides decide it: true when they have the same terms and constant,
+/// false when they have the same terms and different constants, and
+/// `Nothing` when their terms differ or the nodes do not share a width.
+def decide_equation : node_view → ℕ → ℕ → maybe bool where
+  decide_equation view x y =
+    Maybe.bind (common_width view x y)
+      (λw. (case equation_form view w x y of WordForm [] c ⇒ Just (c == 0) | _ ⇒ Nothing))
+
+/// The constant of a sum of forms is the sum of their constants.
+lemma constant_part_plus [simp]:
+  shows constant_part (plus_word_form m f g) = (constant_part f + constant_part g) mod m
+by (cases f; cases g) simp
+
+/// The form of the difference of two nodes has the value of the first plus
+/// `2 ^ w - 1` times the value of the second.
+lemma equation_form_value:
+  assumes agreement: agrees view v
+    shows form_value (2 ^ w) (value ∘ v) (equation_form view w x y) =
+      (value (v x) + (2 ^ w - 1) ⋅ value (v y)) mod 2 ^ w
+using forms_agree_value[OF node_form_value[OF agreement]]
+by (simp add: equation_form.def mul_mod_right add_mod[symmetric])
+
+/// A decided equation has the decided truth under every assignment that
+/// agrees with the view.
+theorem decide_equation_sound:
+  assumes decided: decide_equation view x y = Just p
+      and agreement: agrees view v
+    shows v x = v y ⇔ p = True
+proof (cases (common_width view x y))
+  case Nothing
+  then show ?thesis
+    using decided
+    by (simp add: decide_equation.def)
+next
+  case (Just w)
+  have sizes: size (v x) = w ∧ size (v y) = w
+    by (rule common_width_size[OF agreement Just])
+  have constant: ∃c. equation_form view w x y = WordForm [] c ∧ p = (c == 0)
+  proof (cases (equation_form view w x y))
+    case (WordForm terms c)
+    show ?thesis
+      using decided Just WordForm
+      by (cases terms) (auto simp: decide_equation.def)
+  qed
+  obtain c where form: equation_form view w x y = WordForm [] c
+             and truth: p = (c == 0)
+    using constant
+    by blast
+  have read: c = constant_part (equation_form view w x y)
+    using form
+    by simp
+  have below: c < 2 ^ w
+    by (simp add: read equation_form.def)
+  have valued: c = (value (v x) + (2 ^ w - 1) ⋅ value (v y)) mod 2 ^ w
+    using equation_form_value[OF agreement, of w x y] form below
+    by simp
+  have first: value (v x) < 2 ^ w
+    using value_less[of (v x)] sizes
+    by simp
+  have second: value (v y) < 2 ^ w
+    using value_less[of (v y)] sizes
+    by simp
+  have same: v x = v y ⇔ value (v x) = value (v y)
+    using sizes extensionality[of (v x) (v y)]
+    by auto
+  show ?thesis
+    using difference_zero[OF first second] valued truth same
+    by simp
+qed
+
+/// Agreeing views.
+section Agreement
+
+/// **The form of an application reads the view and the forms only at its
+/// arguments**: two views and two assignments of forms that agree at the
+/// arguments give it the same form.
+lemma operation_form_agree:
+  assumes reads: ∀f xs a. application = Just (f, xs) ⇒ a ∈ xs ⇒
+      application_of view' a = application_of view a ∧ width_of view' a = width_of view a ∧ forms' a = forms a
+    shows operation_form view' w k forms' application = operation_form view w k forms application
+using reads
+proof (induct view w k forms application rule: operation_form.induct)
+qed (auto simp: width_is.def)
+
+/// **Two views that agree on the nodes below a bound give those nodes the
+/// same forms at every depth**, when each application that the view gives
+/// a node below the bound has its arguments below it.
+lemma node_form_agree:
+  assumes agree: ∀j < n. application_of view' j = application_of view j ∧ width_of view' j = width_of view j
+      and closed: ∀j f xs a. j < n ⇒ application_of view j = Just (f, xs) ⇒ a ∈ xs ⇒ a < n
+      and below: k < n
+    shows node_form view' w fuel k = node_form view w fuel k
+proof -
+  have general: ∀j < n. node_form view' w fuel j = node_form view w fuel j
+  proof (induct fuel)
+    case Zero
+    show ?case
+      by simp
+  next
+    case (Suc depth)
+    have step: node_form view' w (Suc depth) j = node_form view w (Suc depth) j
+        if inside: j < n
+        for j
+    proof -
+      have same: application_of view' j = application_of view j ∧ width_of view' j = width_of view j
+        using agree inside
+        by blast
+      have reads: ∀f xs a. application_of view j = Just (f, xs) ⇒ a ∈ xs ⇒
+          application_of view' a = application_of view a ∧ width_of view' a = width_of view a ∧
+            node_form view' w depth a = node_form view w depth a
+        using agree closed inside Suc.IH
+        by blast
+      show ?thesis
+        using same operation_form_agree[OF reads]
+        by (simp add: application_form.def width_is.def)
+    qed
+    show ?case
+      using step
+      by blast
+  qed
+  show ?thesis
+    using general below
+    by blast
+qed
+
+/// **Two views that agree on the nodes below a bound decide the same
+/// equations between them**, when each application that the view gives a
+/// node below the bound has its arguments below it.
+lemma decide_equation_agree:
+  assumes agree: ∀j < n. application_of view' j = application_of view j ∧ width_of view' j = width_of view j
+      and closed: ∀j f xs a. j < n ⇒ application_of view j = Just (f, xs) ⇒ a ∈ xs ⇒ a < n
+      and left: x < n
+      and right: y < n
+    shows decide_equation view' x y = decide_equation view x y
+proof -
+  have widths: width_of view' x = width_of view x ∧ width_of view' y = width_of view y
+    using agree left right
+    by blast
+  show ?thesis
+    using widths node_form_agree[OF agree closed left] node_form_agree[OF agree closed right]
+    by (simp add: decide_equation.def common_width.def width_is.def equation_form.def)
+qed

@@ -1,0 +1,1458 @@
+/// Chronological backtracking keeps the invariants of the trail.
+///
+/// The trail view of `Logic.Propositional.SAT.CDCL.State.Views` records no
+/// levels, so assigning at any level has the views of assigning at the
+/// current one and keeps a consistent trail consistent
+/// ([`trail_consistent_assign_at`]). Assigning again, in order, unassigned
+/// literals of distinct variables keeps the trail consistent and puts them
+/// at its front, the last first ([`trail_consistent_reassign`]), and keeps
+/// the levels ordered ([`levels_ordered_reassign`]). The literals that
+/// backtracking keeps are those of level at most the target read from the
+/// start of the next level on, in trail order ([`out_of_order_trail`]);
+/// they are codes of distinct variables, and backtracking unassigns them
+/// ([`kept_reassignable`], [`backtrack_keeping_reassigns`]), so returning to a lower level while
+/// keeping them keeps the trail consistent and the levels ordered
+/// ([`backtrack_keeping_consistent`]). Each literal assigned again keeps the
+/// values of the other variables ([`reassign_step`]).
+///
+/// Backtracking keeps the other invariants of the trail as well: the levels
+/// recorded, decisions first in their levels, and the reasons causal,
+/// watched and levelled ([`backtrack_keeping_invariants`]). The kept
+/// literals are assigned again one at a time, in trail order, and
+/// [`reassigning`] describes the engine once the first trail positions from
+/// the start of the next level have been scanned. The reason clause of each
+/// kept literal propagates it again, since its other literals are the
+/// complements of earlier trail literals of no higher level, which hold
+/// again ([`reassigning_propagates`]); and each kept literal follows every
+/// literal then assigned, so it begins its level unless it has a reason
+/// ([`reassigning_next_invariants`]). Neither backtracking nor assigning
+/// again changes the arena, the watch lists, the saved trail, the number of
+/// variables, the assumptions, the marks or the activity flags
+/// ([`backtrack_keeping_frame`]), the next identifier or the unit records
+/// ([`reassign_units`], [`backtrack_keeping_units`]). A literal that holds
+/// after assigning `l` is `l` or held before ([`value_assign_holds`]), so
+/// one that holds after assigning again or backtracking held before
+/// ([`value_reassign_holds`], [`backtrack_keeping_holds`]). Everything
+/// holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.State.Chronological where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+import Logic.Propositional.CNF.Proof.Propagation as Propagation
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.State.Watched
+open import Order.Linear
+
+/// Assigning at a level other than the current one.
+section Assigning
+
+/// Assigning at any level changes the values, the trail, the number of
+/// assigned literals and the number of variables as assigning at the current
+/// level does.
+lemma assign_at_fields:
+  shows values (assign_at s l r d) = values (assign s l r) ∧
+    trail (assign_at s l r d) = trail (assign s l r) ∧
+    assigned (assign_at s l r d) = assigned (assign s l r) ∧
+    variables (assign_at s l r d) = variables (assign s l r)
+by (simp add: assign.def assign_at.def)
+
+/// Assigning at any level has the views of assigning at the current one.
+lemma views_assign_at:
+  fixes s : solver τ γ
+  shows assignment (assign_at s l r d) = assignment (assign s l r) ∧
+    trail_literals (assign_at s l r d) = trail_literals (assign s l r) ∧
+    (trail_consistent (assign_at s l r d) ⇔ trail_consistent (assign s l r))
+by (rule views_same) (simp add: assign_at_fields)
+
+/// Assigning at any level gives every literal the value that assigning at
+/// the current level gives it.
+lemma value_assign_at:
+  shows value (assign_at s l r d) k = value (assign s l r) k
+by (simp add: value.def assign_at_fields)
+
+/// A literal that holds after assigning `l` at any level is `l` itself or
+/// held before: assigning writes only `l` and its complement, which fails.
+lemma value_assign_holds:
+  assumes holding: value (assign_at s l r d) m = Holds
+    shows value s m = Holds ∨ m = l
+proof -
+  let ?vs = Array.set (values s) l Holds
+  have read: value (assign s l r) m = Holds
+    using holding value_assign_at[of s l r d m]
+    by simp
+  have written: default Unassigned (Array.get (Array.set ?vs (complement l) Fails) m) = Holds
+    using read assign_fields[of s l r]
+    by (simp add: value.def)
+  show ?thesis
+  proof (cases (m = l))
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    have other: l ≠ m
+      using False
+      by auto
+    have kept: Array.get ?vs m = Array.get (values s) m
+      using other
+      by simp
+    show ?thesis
+    proof (cases (m = complement l))
+      case True
+      show ?thesis
+      proof (cases (complement l < Array.length (values s)))
+        case True
+        have Array.get (Array.set ?vs (complement l) Fails) m = Just Fails
+          using True ‹m = complement l›
+          by simp
+        then show ?thesis
+          using written
+          by simp
+      next
+        case False
+        have Array.length ?vs ≤ complement l
+          using False
+          by (simp; omega)
+        then have Array.set ?vs (complement l) Fails = ?vs
+          by (rule Array.set_outside)
+        then show ?thesis
+          using written kept
+          by (simp add: value.def)
+      qed
+    next
+      case False
+      have complement l ≠ m
+        using False
+        by auto
+      then have Array.get (Array.set ?vs (complement l) Fails) m = Array.get ?vs m
+        by simp
+      then show ?thesis
+        using written kept
+        by (simp add: value.def)
+    qed
+  qed
+qed
+
+/// Assigning an unassigned literal at any level keeps the trail consistent,
+/// sets the literal in the assignment array and puts it at the front of the
+/// trail.
+theorem trail_consistent_assign_at:
+  assumes consistent: trail_consistent s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+    shows trail_consistent (assign_at s l r d) ∧
+      assignment (assign_at s l r d) = Propagation.set_literal (assignment s) (read_literal l) ∧
+      trail_literals (assign_at s l r d) = read_literal l # trail_literals s
+using trail_consistent_assign[OF consistent code unset, of r] views_assign_at[of s l r d]
+by simp
+
+/// Assigning literals again at their levels.
+section Reassigning
+
+/// Assigning literals again keeps the levels ordered.
+lemma levels_ordered_reassign:
+  assumes ordered: levels_ordered s
+    shows levels_ordered (reassign ls s)
+using ordered
+proof (induct ls arbitrary: s)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest t)
+  show ?case
+    using Cons.IH[OF levels_ordered_assign_at[OF Cons.prems]]
+    by simp
+qed
+
+/// Assigning an unassigned code of a consistent trail, at any level and
+/// with any reason, keeps the trail consistent, puts its literal at the
+/// front of the trail and keeps the number of variables and the value of
+/// every code of another variable.
+lemma reassign_step:
+  assumes consistent: trail_consistent t
+      and code: l < variables t + variables t
+      and unset: value t l = Unassigned
+    shows trail_consistent (assign_at t l r d) ∧
+      trail_literals (assign_at t l r d) = read_literal l # trail_literals t ∧
+      variables (assign_at t l r d) = variables t ∧
+      ∀k. variable k ≠ variable l ⇒ value (assign_at t l r d) k = value t k
+proof -
+  have assigned: trail_consistent (assign_at t l r d) ∧
+      trail_literals (assign_at t l r d) = read_literal l # trail_literals t
+    using trail_consistent_assign_at[OF consistent code unset]
+    by simp
+  have count: variables (assign_at t l r d) = variables t
+    using assign_at_fields assign_fields
+    by simp
+  have sized: Array.length (values t) = variables t + variables t
+    using consistent
+    by (simp add: trail_consistent.def values_agree.def)
+  have bounds: l < Array.length (values t) ∧ complement l < Array.length (values t)
+    using code code_below[OF code] sized
+    by simp
+  have kept: value (assign_at t l r d) k = value t k if fresh: variable k ≠ variable l for k
+  proof -
+    have apart_codes: k ≠ l ∧ k ≠ complement l
+      using fresh complement_code[of l]
+      by auto
+    show ?thesis
+      using apart_codes value_assign_at value_assign[of l t] bounds
+      by simp
+  qed
+  show ?thesis
+    using assigned count kept
+    by blast
+qed
+
+/// Assigning a code again at the level and with the reason its variable
+/// records keeps the arrays of levels and reasons.
+lemma reassign_records:
+  assumes sized: Array.length (levels t) = variables t ∧ Array.length (reasons t) = variables t
+      and code: l < variables t + variables t
+    shows levels (assign_at t l (reason_of t (variable l)) (level_of t (variable l))) = levels t ∧
+      reasons (assign_at t l (reason_of t (variable l)) (level_of t (variable l))) = reasons t
+proof -
+  let ?v = variable l
+  have small: ?v < variables t
+    using code_below[OF code]
+    by simp
+  obtain x : ℕ where level_entry: Array.get (levels t) ?v = Just x
+    using Array.get_exists[of ?v (levels t)] small sized
+    by auto
+  obtain y : ℕ where reason_entry: Array.get (reasons t) ?v = Just y
+    using Array.get_exists[of ?v (reasons t)] small sized
+    by auto
+  have levels_back: Array.set (levels t) ?v (level_of t ?v) = levels t
+    using Array.set_get[OF level_entry] level_entry
+    by (simp add: level_of.def)
+  have reasons_back: Array.set (reasons t) ?v (reason_of t ?v) = reasons t
+    using Array.set_get[OF reason_entry] reason_entry
+    by (simp add: reason_of.def)
+  show ?thesis
+    using assign_at_records[of t l (reason_of t ?v) (level_of t ?v)] levels_back reasons_back
+    by simp
+qed
+
+/// Assigning an unassigned code of a consistent trail with recorded levels
+/// again, at the level and with the reason its variable records, keeps the
+/// trail consistent, the arrays of levels and reasons, the control stack,
+/// the level, the arena and the number of variables, assigns one more
+/// literal, which holds, and keeps the value of every code of another
+/// variable.
+lemma reassign_single:
+  assumes consistent: trail_consistent t
+      and recorded: levels_recorded t
+      and code: l < variables t + variables t
+      and unset: value t l = Unassigned
+    shows trail_consistent (reassign [l] t) ∧ levels (reassign [l] t) = levels t ∧
+      reasons (reassign [l] t) = reasons t ∧ control (reassign [l] t) = control t ∧
+      level (reassign [l] t) = level t ∧ arena (reassign [l] t) = arena t ∧
+      variables (reassign [l] t) = variables t ∧ assigned (reassign [l] t) = Suc (assigned t) ∧
+      value (reassign [l] t) l = Holds ∧
+      ∀c. variable c ≠ variable l ⇒ value (reassign [l] t) c = value t c
+proof -
+  let ?w = reassign [l] t
+  have step: trail_consistent ?w ∧ variables ?w = variables t ∧
+      (∀c. variable c ≠ variable l ⇒ value ?w c = value t c)
+    using reassign_step[OF consistent code unset]
+    by simp
+  have sized: Array.length (levels t) = variables t ∧ Array.length (reasons t) = variables t
+    using recorded
+    by (simp add: levels_recorded.def)
+  have records: levels ?w = levels t ∧ reasons ?w = reasons t
+    using reassign_records[OF sized code]
+    by simp
+  have shape: control ?w = control t ∧ level ?w = level t ∧ assigned ?w = Suc (assigned t) ∧
+      arena ?w = arena t
+    using assign_at_levels[of t l] assign_at_arena[of t l]
+    by simp
+  have room: assigned t < Array.length (trail t)
+    by (rule trail_room[OF consistent code unset])
+  have at_end: trail_at ?w (assigned t) = l
+    using room
+    by (simp add: assign_at.def trail_at.def)
+  have holds: value ?w l = Holds
+  proof -
+    have consistent_after: trail_consistent ?w
+      using step
+      by simp
+    have assigned t < assigned ?w
+      using shape
+      by simp
+    then show ?thesis
+      using trail_at_holds[OF consistent_after] at_end
+      by auto
+  qed
+  show ?thesis
+    using step records shape holds
+    by simp
+qed
+
+/// Assigning again, in order, unassigned codes of distinct variables keeps
+/// the trail consistent and puts their literals at the front of the trail,
+/// the last first.
+theorem trail_consistent_reassign:
+  assumes consistent: trail_consistent s
+      and codes: ∀l. l ∈ ls ⇒ l < variables s + variables s
+      and unset: ∀l. l ∈ ls ⇒ value s l = Unassigned
+      and apart: distinct [variable l | l ← ls]
+    shows trail_consistent (reassign ls s) ∧
+      trail_literals (reassign ls s) = reverse [read_literal l | l ← ls] ++ trail_literals s
+using consistent codes unset apart
+proof (induct ls arbitrary: s)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest t)
+  let ?u = assign_at t l (reason_of t (variable l)) (level_of t (variable l))
+  have code: l < variables t + variables t
+    using Cons.prems(2)
+    by simp
+  have unset_here: value t l = Unassigned
+    using Cons.prems(3)
+    by simp
+  have step: trail_consistent ?u ∧ trail_literals ?u = read_literal l # trail_literals t ∧
+      variables ?u = variables t ∧ (∀k. variable k ≠ variable l ⇒ value ?u k = value t k)
+    by (rule reassign_step[OF Cons.prems(1) code unset_here])
+  have fresh: variable k ≠ variable l if member: k ∈ rest for k
+    using Cons.prems(4) member
+    by (auto simp: list.member_map)
+  have kept: value ?u k = value t k if member: k ∈ rest for k
+    using step fresh[OF member]
+    by blast
+  have later: trail_consistent (reassign rest ?u) ∧
+      trail_literals (reassign rest ?u) = reverse [read_literal k | k ← rest] ++ trail_literals ?u
+  proof (rule Cons.IH)
+    show trail_consistent ?u
+      using step
+      by simp
+    show ∀k. k ∈ rest ⇒ k < variables ?u + variables ?u
+      using Cons.prems(2) step
+      by simp
+    show ∀k. k ∈ rest ⇒ value ?u k = Unassigned
+      using Cons.prems(3) kept
+      by simp
+    show distinct [variable k | k ← rest]
+      using Cons.prems(4)
+      by simp
+  qed
+  show ?case
+    using later step
+    by simp
+qed
+
+/// Assigning again the literals of two lists assigns those of the first,
+/// then those of the second.
+lemma reassign_append:
+  shows reassign (xs ++ ys) t = reassign ys (reassign xs t)
+proof (induct xs arbitrary: t)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons l rest u)
+  show ?case
+    using Cons.IH
+    by simp
+qed
+
+/// Assigning literals again keeps the arena, the watch lists, the saved
+/// trail, the number of variables, the assumptions, the marks and the
+/// activity flags.
+lemma reassign_frame:
+  shows arena (reassign ls t) = arena t ∧ watches (reassign ls t) = watches t ∧
+    saved (reassign ls t) = saved t ∧ variables (reassign ls t) = variables t ∧
+    assumptions (reassign ls t) = assumptions t ∧ marks (reassign ls t) = marks t ∧
+    active (reassign ls t) = active t
+proof (induct ls arbitrary: t)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons l rest u)
+  show ?case
+    using Cons.IH
+    by (simp add: assign_at.def)
+qed
+
+/// A literal that holds after assigning literals again is one of them or
+/// held before.
+lemma value_reassign_holds:
+  assumes holding: value (reassign ls s) m = Holds
+    shows value s m = Holds ∨ m ∈ ls
+using holding
+proof (induct ls arbitrary: s)
+  case (Nil t)
+  then show ?case
+    by simp
+next
+  case (Cons l rest t)
+  let ?r = reason_of t (variable l)
+  let ?d = level_of t (variable l)
+  have later: value (assign_at t l ?r ?d) m = Holds ∨ m ∈ rest
+    using Cons.IH Cons.prems
+    by (simp add: let_in.def)
+  show ?case
+    using later value_assign_holds[of t l ?r ?d m]
+    by auto
+qed
+
+/// Assigning literals again keeps the next identifier and the unit records.
+lemma reassign_units:
+  shows next_id (reassign ls s) = next_id s ∧ units (reassign ls s) = units s
+by (induct ls arbitrary: s) (simp add: let_in.def assign_at.def)
+
+/// Gathering the literals that backtracking keeps.
+section Gathering
+
+/// The literals gathered for chronological backtracking from the `n` trail
+/// positions from `p` on are those of level at most `d`, in trail order,
+/// after the reversed `kept`.
+lemma out_of_order_trail:
+  shows out_of_order n (trail s) (levels s) d p kept =
+    reverse kept ++ [trail_at s q | q ← [p ..< p + n], level_of s (variable (trail_at s q)) ≤? d]
+proof (induct n arbitrary: p kept)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc m q acc)
+  let ?low = level_of s (variable (trail_at s q)) ≤? d
+  let ?rest =
+    [trail_at s i | i ← [Suc q ..< Suc q + m], level_of s (variable (trail_at s i)) ≤? d]
+  have bound: Suc q + m = q + Suc m ∧ q < q + Suc m
+    by omega
+  have front: [q ..< q + Suc m] = q # [Suc q ..< Suc q + m]
+    using interval_list_cons[of q (q + Suc m)] bound
+    by simp
+  have step: out_of_order (Suc m) (trail s) (levels s) d q acc =
+      out_of_order m (trail s) (levels s) d (Suc q) (if ?low then trail_at s q # acc else acc)
+    by (simp add: trail_at.def level_of.def)
+  have pushed: [f y | y ← (if b then x # xs else xs)] =
+      (if b then f x # [f y | y ← xs] else [f y | y ← xs])
+      for b : bool
+      and f : ℕ → ℕ
+      and x : ℕ
+      and xs : list ℕ
+    by (cases b) simp
+  have scanned:
+      [trail_at s i | i ← [q ..< q + Suc m], level_of s (variable (trail_at s i)) ≤? d] =
+        (if ?low then trail_at s q # ?rest else ?rest)
+    using front
+    by (simp add: pushed)
+  have either:
+      reverse (if b then l # acc else acc) ++ xs = reverse acc ++ (if b then l # xs else xs)
+      for b : bool
+      and l : ℕ
+      and xs : list ℕ
+    by (cases b) simp
+  show ?case
+    by (simp only: step Suc.IH scanned either)
+qed
+
+/// Gathering one more trail literal appends it when its level is at most
+/// the target.
+lemma out_of_order_snoc:
+  fixes s : solver τ γ
+    and j d p : ℕ
+  shows out_of_order (Suc j) (trail s) (levels s) d p [] =
+    out_of_order j (trail s) (levels s) d p [] ++
+      (if level_of s (variable (trail_at s (p + j))) ≤? d then [trail_at s (p + j)] else [])
+proof -
+  have below: p ≤ p + j
+    by omega
+  have interval: [p ..< p + Suc j] = [p ..< p + j] ++ [p + j]
+    using interval_list_suc[OF below]
+    by simp
+  show ?thesis
+    using out_of_order_trail[of (Suc j) s d p ([])] out_of_order_trail[of j s d p ([])] interval
+    by (cases (level_of s (variable (trail_at s (p + j))) ≤? d); simp)
+qed
+
+/// A gathered literal is read at one of the scanned trail positions.
+lemma member_out_of_order:
+  assumes member: l ∈ out_of_order n (trail s) (levels s) d p []
+    shows ∃q ≥ p. q < p + n ∧ l = trail_at s q
+using member out_of_order_trail[of n s d p ([])]
+by (auto simp: list.member_map member_interval_list)
+
+/// Literals gathered from trail positions of distinct variables have
+/// distinct variables.
+lemma distinct_out_of_order:
+  assumes apart: ∀q1 q2. p ≤ q1 ⇒ q1 < p + n ⇒ p ≤ q2 ⇒ q2 < p + n ⇒ q1 ≠ q2 ⇒
+        variable (trail_at s q1) ≠ variable (trail_at s q2)
+    shows distinct [variable l | l ← out_of_order n (trail s) (levels s) d p []]
+proof -
+  let ?positions = [q | q ← [p ..< p + n], level_of s (variable (trail_at s q)) ≤? d]
+  have gathered: [variable l | l ← out_of_order n (trail s) (levels s) d p []] =
+      [variable (trail_at s q) | q ← ?positions]
+    using out_of_order_trail[of n s d p ([])]
+    by (simp add: list.map_compose compose_eq)
+  have inside: p ≤ q ∧ q < p + n if member: q ∈ ?positions for q
+    using member
+    by (simp add: member_interval_list)
+  have same: q1 = q2 if first: q1 ∈ ?positions
+                    and second: q2 ∈ ?positions
+                    and meet: variable (trail_at s q1) = variable (trail_at s q2) for q1 q2
+  proof (cases (q1 = q2))
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    then show ?thesis
+      using apart inside[OF first] inside[OF second] meet
+      by auto
+  qed
+  have distinct ?positions
+    by simp
+  then have distinct [variable (trail_at s q) | q ← ?positions]
+    using same
+    by (rule distinct_map)
+  then show ?thesis
+    using gathered
+    by simp
+qed
+
+/// Backtracking while keeping the literals of lower levels.
+section Backtracking
+
+/// The literals of level at most the target found from the start of the
+/// next level on are codes of distinct variables that backtracking to the
+/// target unassigns.
+lemma kept_reassignable:
+  assumes consistent: trail_consistent s
+      and ordered: levels_ordered s
+      and above: k < level s
+    shows (∀l. l ∈ out_of_order (assigned s - level_start s (Suc k)) (trail s) (levels s) k
+          (level_start s (Suc k)) [] ⇒
+        l < variables (backtrack s k) + variables (backtrack s k) ∧
+        value (backtrack s k) l = Unassigned) ∧
+      distinct [variable l | l ← out_of_order (assigned s - level_start s (Suc k)) (trail s)
+        (levels s) k (level_start s (Suc k)) []]
+proof -
+  let ?start = level_start s (Suc k)
+  let ?kept = out_of_order (assigned s - ?start) (trail s) (levels s) k ?start []
+  have next_level: Suc k ≤ level s
+    using above
+    by omega
+  have started: ?start ≤ assigned s
+    by (rule level_start_assigned[OF ordered next_level])
+  have count: ?start + (assigned s - ?start) = assigned s
+    using started
+    by omega
+  have fields: variables (backtrack s k) = variables s
+    using backtrack_fields[OF above]
+    by simp
+  have distinct_trail: distinct [literal_index l | l ← trail_prefix s (assigned s)]
+    using consistent
+    by (simp add: trail_consistent.def trail_literals.def Propagation.consistent_trail.def)
+  have positions: ∀q1 q2. ?start ≤ q1 ⇒ q1 < ?start + (assigned s - ?start) ⇒ ?start ≤ q2 ⇒
+      q2 < ?start + (assigned s - ?start) ⇒ q1 ≠ q2 ⇒
+      variable (trail_at s q1) ≠ variable (trail_at s q2)
+    using trail_prefix_positions[OF distinct_trail] count
+    by auto
+  have apart: distinct [variable l | l ← ?kept]
+    by (rule distinct_out_of_order[OF positions])
+  have each: l < variables (backtrack s k) + variables (backtrack s k) ∧
+      value (backtrack s k) l = Unassigned
+      if member: l ∈ ?kept
+      for l
+  proof -
+    obtain q where after: ?start ≤ q
+               and position: q < assigned s
+               and reading: l = trail_at s q
+      using member_out_of_order[OF member] count
+      by auto
+    have same: variable l = variable (trail_at s q)
+      using reading
+      by simp
+    show ?thesis
+      using trail_at_holds[OF consistent position] reading fields
+        value_backtrack_cleared[OF above after position same]
+      by simp
+  qed
+  show ?thesis
+    using each apart
+    by blast
+qed
+
+/// Backtracking below the current level while keeping the literals of
+/// lower levels assigns again, after backtracking, the literals of level at
+/// most the target found above the start of the next level, which are
+/// unassigned codes of distinct variables.
+lemma backtrack_keeping_reassigns:
+  assumes consistent: trail_consistent s
+      and ordered: levels_ordered s
+      and above: k < level s
+  obtains ls where backtrack_keeping s k = reassign ls (backtrack s k)
+      and ∀l. l ∈ ls ⇒ l < variables (backtrack s k) + variables (backtrack s k)
+      and ∀l. l ∈ ls ⇒ value (backtrack s k) l = Unassigned
+      and distinct [variable l | l ← ls]
+proof -
+  let ?start = level_start s (Suc k)
+  let ?kept = out_of_order (assigned s - ?start) (trail s) (levels s) k ?start []
+  have descends: ¬(level s ≤ k)
+    using above
+    by omega
+  have keeping: backtrack_keeping s k = reassign ?kept (backtrack s k)
+    using descends
+    by (simp add: backtrack_keeping.def)
+  have reassignable: (∀l. l ∈ ?kept ⇒ l < variables (backtrack s k) + variables (backtrack s k) ∧
+        value (backtrack s k) l = Unassigned) ∧
+      distinct [variable l | l ← ?kept]
+    by (rule kept_reassignable[OF consistent ordered above])
+  have codes: ∀l. l ∈ ?kept ⇒ l < variables (backtrack s k) + variables (backtrack s k)
+    using reassignable
+    by blast
+  have unset: ∀l. l ∈ ?kept ⇒ value (backtrack s k) l = Unassigned
+    using reassignable
+    by blast
+  have apart: distinct [variable l | l ← ?kept]
+    using reassignable
+    by blast
+  show thesis
+    by (rule that[OF keeping codes unset apart])
+qed
+
+/// Backtracking while keeping the literals of lower levels keeps the arena,
+/// the watch lists, the saved trail, the number of variables, the
+/// assumptions, the marks and the activity flags.
+lemma backtrack_keeping_frame:
+  fixes s : solver τ γ
+    and k : ℕ
+  shows arena (backtrack_keeping s k) = arena s ∧ watches (backtrack_keeping s k) = watches s ∧
+    saved (backtrack_keeping s k) = saved s ∧ variables (backtrack_keeping s k) = variables s ∧
+    assumptions (backtrack_keeping s k) = assumptions s ∧
+    marks (backtrack_keeping s k) = marks s ∧ active (backtrack_keeping s k) = active s
+proof -
+  let ?kept = out_of_order (assigned s - level_start s (Suc k)) (trail s) (levels s) k
+    (level_start s (Suc k)) []
+  have cut: arena (backtrack s k) = arena s ∧ watches (backtrack s k) = watches s ∧
+      saved (backtrack s k) = saved s ∧ variables (backtrack s k) = variables s ∧
+      assumptions (backtrack s k) = assumptions s ∧ marks (backtrack s k) = marks s ∧
+      active (backtrack s k) = active s
+    by (cases (Mode.stable (mode s))) (auto simp: backtrack.def)
+  show ?thesis
+  proof (cases (level s ≤ k))
+    case True
+    then show ?thesis
+      using cut
+      by (auto simp: backtrack_keeping.def)
+  next
+    case False
+    have backtrack_keeping s k = reassign ?kept (backtrack s k)
+      using False
+      by (simp add: backtrack_keeping.def)
+    then show ?thesis
+      using cut reassign_frame[of ?kept (backtrack s k)]
+      by simp
+  qed
+qed
+
+/// Backtracking to a level at least the current one changes nothing.
+lemma backtrack_keeping_settled:
+  assumes low: level s ≤ k
+    shows backtrack_keeping s k = s
+using low
+by (simp add: backtrack_keeping.def backtrack.def)
+
+/// Backtracking, chronologically or not, keeps the next identifier and the
+/// unit records.
+lemma backtrack_keeping_units:
+  shows next_id (backtrack_keeping s k) = next_id s ∧ units (backtrack_keeping s k) = units s
+proof -
+  have cut: next_id (backtrack s k) = next_id s ∧ units (backtrack s k) = units s
+    by (simp add: backtrack.def let_in.def if_distrib[of next_id] if_distrib[of units])
+  show ?thesis
+    using cut reassign_units
+    by (simp add: backtrack_keeping.def let_in.def if_distrib[of next_id] if_distrib[of units])
+qed
+
+/// A literal that holds after backtracking, chronologically or not, held
+/// before: backtracking unassigns literals and assigns again only literals
+/// of the trail.
+lemma backtrack_keeping_holds:
+  assumes consistent: trail_consistent s
+      and ordered: levels_ordered s
+      and holding: value (backtrack_keeping s k) m = Holds
+    shows value s m = Holds
+proof (cases (k < level s))
+  case False
+  have level s ≤ k
+    using False
+    by omega
+  then show ?thesis
+    using holding backtrack_keeping_settled
+    by simp
+next
+  case True
+  have above: k < level s
+    using True
+    by simp
+  let ?start = level_start s (Suc k)
+  let ?kept = out_of_order (assigned s - ?start) (trail s) (levels s) k ?start []
+  have descends: ¬(level s ≤ k)
+    using above
+    by omega
+  have keeping: backtrack_keeping s k = reassign ?kept (backtrack s k)
+    using descends
+    by (simp add: backtrack_keeping.def)
+  have started: ?start ≤ assigned s
+    using level_start_assigned[OF ordered] above
+    by auto
+  have either: value (backtrack s k) m = Holds ∨ m ∈ ?kept
+    using value_reassign_holds[of ?kept (backtrack s k) m] holding keeping
+    by simp
+  show ?thesis
+  proof (cases (m ∈ ?kept))
+    case True
+    have member: m ∈ ?kept
+      using True
+      by simp
+    obtain q where ?start ≤ q
+               and before: q < ?start + (assigned s - ?start)
+               and placed: m = trail_at s q
+      using member_out_of_order[OF member]
+      by blast
+    have q < assigned s
+      using before started
+      by omega
+    then show ?thesis
+      using trail_at_holds[OF consistent] placed
+      by auto
+  next
+    case False
+    have value (backtrack s k) m = Holds
+      using either False
+      by blast
+    then show ?thesis
+      using value_backtrack_cases[OF above, of m]
+      by auto
+  qed
+qed
+
+/// Backtracking keeps a consistent trail with ordered levels: returning to
+/// a lower level and assigning again the literals of level at most the
+/// target found above the start of the next level keeps both.
+theorem backtrack_keeping_consistent:
+  assumes consistent: trail_consistent s
+      and ordered: levels_ordered s
+    shows trail_consistent (backtrack_keeping s k) ∧ levels_ordered (backtrack_keeping s k)
+proof (cases (k < level s))
+  case False
+  have stays: level s ≤ k
+    using False
+    by omega
+  have backtrack_keeping s k = s
+    using stays backtrack_above[OF stays]
+    by (simp add: backtrack_keeping.def)
+  then show ?thesis
+    using consistent ordered
+    by simp
+next
+  case True
+  have above: k < level s
+    using True
+    by simp
+  have cut_consistent: trail_consistent (backtrack s k) ∧ levels_ordered (backtrack s k)
+    using backtrack_consistent[OF consistent ordered above]
+    by simp
+  obtain ls where keeping: backtrack_keeping s k = reassign ls (backtrack s k)
+              and codes: ∀l. l ∈ ls ⇒ l < variables (backtrack s k) + variables (backtrack s k)
+              and unset: ∀l. l ∈ ls ⇒ value (backtrack s k) l = Unassigned
+              and apart: distinct [variable l | l ← ls]
+    by (rule backtrack_keeping_reassigns[OF consistent ordered above])
+  have cut: trail_consistent (backtrack s k)
+    using cut_consistent
+    by simp
+  have cut_ordered: levels_ordered (backtrack s k)
+    using cut_consistent
+    by simp
+  have reassigned: trail_consistent (reassign ls (backtrack s k))
+    using trail_consistent_reassign[OF cut codes unset apart]
+    by simp
+  have levels: levels_ordered (reassign ls (backtrack s k))
+    by (rule levels_ordered_reassign[OF cut_ordered])
+  show ?thesis
+    using keeping reassigned levels
+    by simp
+qed
+
+/// Keeping the invariants of the trail.
+section Invariants
+
+/// The engine `u` is `s` backtracked to level `k` with the literals of
+/// level at most `k` among the first `j` trail literals of `s` from the
+/// start of level `k + 1` on assigned again: it has level `k` and the
+/// control stack, levels, reasons, arena and variables of `s`, and assigns
+/// at most `j` literals beyond that start. The trail literals of `s` before
+/// the start and those assigned again hold; the others from the start on,
+/// not yet reached or of a higher level, are unassigned.
+def reassigning : solver τ γ → ℕ → ℕ → solver τ γ → prop where
+  reassigning s k j u =
+    level u = k ∧ control u = control s ∧ levels u = levels s ∧ reasons u = reasons s ∧
+    arena u = arena s ∧ variables u = variables s ∧ assigned u ≤ level_start s (Suc k) + j ∧
+    (∀q < assigned s.
+       q < level_start s (Suc k) ∨ q < level_start s (Suc k) + j ∧ level_of s (variable (trail_at s q)) ≤ k ⇒
+         value u (trail_at s q) = Holds) ∧
+    ∀q ≥ level_start s (Suc k). q < assigned s ⇒
+      level_start s (Suc k) + j ≤ q ∨ k < level_of s (variable (trail_at s q)) ⇒
+        value u (trail_at s q) = Unassigned
+
+/// The literals of a consistent trail at distinct positions have distinct
+/// variables.
+lemma consistent_variables_apart:
+  assumes consistent: trail_consistent s
+      and first: q1 < assigned s
+      and second: q2 < assigned s
+      and apart: q1 ≠ q2
+    shows variable (trail_at s q1) ≠ variable (trail_at s q2)
+proof -
+  have distinct_trail: distinct [literal_index l | l ← trail_prefix s (assigned s)]
+    using consistent
+    by (simp add: trail_consistent.def trail_literals.def Propagation.consistent_trail.def)
+  show ?thesis
+    by (rule trail_prefix_positions[OF distinct_trail first second apart])
+qed
+
+/// Backtracking to a lower level starts reassigning, with no literal
+/// gathered yet.
+lemma reassigning_start:
+  assumes consistent: trail_consistent s
+      and ordered: levels_ordered s
+      and above: k < level s
+    shows reassigning s k 0 (backtrack s k)
+proof -
+  let ?start = level_start s (Suc k)
+  have started: ?start ≤ assigned s
+  proof -
+    have Suc k ≤ level s
+      using above
+      by omega
+    then show ?thesis
+      by (rule level_start_assigned[OF ordered])
+  qed
+  have kept: value (backtrack s k) (trail_at s q) = Holds
+      if position: q < assigned s
+     and before: q < ?start for q
+  proof -
+    have other: variable (trail_at s q) ≠ variable (trail_at s p)
+        if after: ?start ≤ p
+       and inside: p < assigned s for p
+    proof -
+      have q ≠ p
+        using before after
+        by omega
+      then show ?thesis
+        by (rule consistent_variables_apart[OF consistent position inside])
+    qed
+    have others: ∀p ≥ ?start. p < assigned s ⇒ variable (trail_at s q) ≠ variable (trail_at s p)
+      using other
+      by auto
+    have value (backtrack s k) (trail_at s q) = value s (trail_at s q)
+      by (rule value_backtrack_kept[OF above started others])
+    then show ?thesis
+      using trail_at_holds[OF consistent position]
+      by simp
+  qed
+  have cleared: value (backtrack s k) (trail_at s q) = Unassigned
+      if after: ?start ≤ q
+     and position: q < assigned s for q
+    using value_backtrack_cleared[OF above after position, of (trail_at s q)]
+    by simp
+  show ?thesis
+    using backtrack_levels[OF above] backtrack_records[OF above] backtrack_fields[OF above]
+      backtrack_arena[of s k] kept cleared
+    by (auto simp: reassigning.def)
+qed
+
+/// While reassigning, a trail literal of `s` before the start of level
+/// `k + 1`, or gathered and assigned again, holds.
+lemma reassigning_holds:
+  assumes reassigned: reassigning s k j u
+      and inside: q < assigned s
+      and reached: q < level_start s (Suc k) ∨
+        q < level_start s (Suc k) + j ∧ level_of s (variable (trail_at s q)) ≤ k
+    shows value u (trail_at s q) = Holds
+proof -
+  have clause: ∀q < assigned s.
+      q < level_start s (Suc k) ∨ q < level_start s (Suc k) + j ∧ level_of s (variable (trail_at s q)) ≤ k ⇒
+        value u (trail_at s q) = Holds
+    using reassigned
+    by (simp add: reassigning.def)
+  show ?thesis
+    using clause inside reached
+    by blast
+qed
+
+/// While reassigning, a trail literal of `s` from the start of level `k + 1`
+/// on, not yet reached or of a higher level, is unassigned.
+lemma reassigning_pending:
+  assumes reassigned: reassigning s k j u
+      and after: level_start s (Suc k) ≤ q
+      and inside: q < assigned s
+      and later: level_start s (Suc k) + j ≤ q ∨ k < level_of s (variable (trail_at s q))
+    shows value u (trail_at s q) = Unassigned
+proof -
+  have clause: ∀q ≥ level_start s (Suc k). q < assigned s ⇒
+      level_start s (Suc k) + j ≤ q ∨ k < level_of s (variable (trail_at s q)) ⇒
+        value u (trail_at s q) = Unassigned
+    using reassigned
+    by (simp add: reassigning.def)
+  show ?thesis
+    using clause after inside later
+    by blast
+qed
+
+/// Reassigning advances by one trail position to an engine `w` with the
+/// level, control stack, levels, reasons, arena and variables of `u` and at
+/// most one more literal assigned, which gives every other trail literal of
+/// `s` its value in `u` and the next one the value its level calls for: it
+/// holds when its level is at most `k`, and is unassigned otherwise.
+lemma reassigning_advance:
+  assumes reassigned: reassigning s k j u
+      and fields: level w = level u ∧ control w = control u ∧ levels w = levels u ∧
+        reasons w = reasons u ∧ arena w = arena u ∧ variables w = variables u
+      and bound: assigned w ≤ Suc (assigned u)
+      and low: level_of s (variable (trail_at s (level_start s (Suc k) + j))) ≤ k ⇒
+        value w (trail_at s (level_start s (Suc k) + j)) = Holds
+      and high: k < level_of s (variable (trail_at s (level_start s (Suc k) + j))) ⇒
+        value w (trail_at s (level_start s (Suc k) + j)) = Unassigned
+      and others: ∀q < assigned s. q ≠ level_start s (Suc k) + j ⇒
+        value w (trail_at s q) = value u (trail_at s q)
+    shows reassigning s k (Suc j) w
+proof -
+  let ?start = level_start s (Suc k)
+  let ?p = ?start + j
+  have shape: level u = k ∧ control u = control s ∧ levels u = levels s ∧ reasons u = reasons s ∧
+      arena u = arena s ∧ variables u = variables s
+    using reassigned
+    by (simp add: reassigning.def)
+  have counted: assigned u ≤ ?p
+    using reassigned
+    by (simp add: reassigning.def)
+  have wider: assigned w ≤ ?start + Suc j
+    using bound counted
+    by omega
+  have gathered: value w (trail_at s q) = Holds
+      if inside: q < assigned s
+     and reached: q < ?start ∨ q < ?start + Suc j ∧ level_of s (variable (trail_at s q)) ≤ k
+      for q
+  proof (cases (q = ?p))
+    case True
+    have level_of s (variable (trail_at s q)) ≤ k
+      using reached True
+      by omega
+    then show ?thesis
+      using low
+      by (simp add: True)
+  next
+    case False
+    have before: q < ?start ∨ q < ?start + j ∧ level_of s (variable (trail_at s q)) ≤ k
+      using reached False
+      by omega
+    have kept: value w (trail_at s q) = value u (trail_at s q)
+      using others inside False
+      by blast
+    show ?thesis
+      using reassigning_holds[OF reassigned inside before] kept
+      by simp
+  qed
+  have pending: value w (trail_at s q) = Unassigned
+      if after: ?start ≤ q
+     and inside: q < assigned s
+     and later: ?start + Suc j ≤ q ∨ k < level_of s (variable (trail_at s q))
+      for q
+  proof (cases (q = ?p))
+    case True
+    have k < level_of s (variable (trail_at s q))
+      using later True
+      by omega
+    then show ?thesis
+      using high
+      by (simp add: True)
+  next
+    case False
+    have before: ?start + j ≤ q ∨ k < level_of s (variable (trail_at s q))
+      using later
+      by omega
+    have kept: value w (trail_at s q) = value u (trail_at s q)
+      using others inside False
+      by blast
+    show ?thesis
+      using reassigning_pending[OF reassigned after inside before] kept
+      by simp
+  qed
+  show ?thesis
+    using fields shape wider gathered pending
+    by (simp add: reassigning.def)
+qed
+
+/// Assigning again the next trail literal of `s`, of level at most `k`,
+/// keeps reassigning, with one more literal gathered.
+lemma reassigning_extend:
+  assumes reassigned: reassigning s k j u
+      and consistent_now: trail_consistent u
+      and recorded_now: levels_recorded u
+      and consistent: trail_consistent s
+      and position: level_start s (Suc k) + j < assigned s
+      and low: level_of s (variable (trail_at s (level_start s (Suc k) + j))) ≤ k
+    shows reassigning s k (Suc j) (reassign [trail_at s (level_start s (Suc k) + j)] u)
+proof -
+  let ?p = level_start s (Suc k) + j
+  let ?x = trail_at s ?p
+  let ?w = reassign [?x] u
+  have code: ?x < variables u + variables u
+    using trail_at_holds[OF consistent position] reassigned
+    by (simp add: reassigning.def)
+  have started: level_start s (Suc k) ≤ ?p
+    by omega
+  have unset: value u ?x = Unassigned
+    using reassigning_pending[OF reassigned started position]
+    by simp
+  have fields: level ?w = level u ∧ control ?w = control u ∧ levels ?w = levels u ∧
+      reasons ?w = reasons u ∧ arena ?w = arena u ∧ variables ?w = variables u
+    using reassign_single[OF consistent_now recorded_now code unset]
+    by simp
+  have bound: assigned ?w ≤ Suc (assigned u)
+    using reassign_single[OF consistent_now recorded_now code unset]
+    by simp
+  have holds: level_of s (variable ?x) ≤ k ⇒ value ?w ?x = Holds
+    using reassign_single[OF consistent_now recorded_now code unset]
+    by simp
+  have unassigned: k < level_of s (variable ?x) ⇒ value ?w ?x = Unassigned
+    using low
+    by omega
+  have kept: value ?w (trail_at s q) = value u (trail_at s q)
+      if inside: q < assigned s
+     and apart: q ≠ ?p for q
+    using reassign_single[OF consistent_now recorded_now code unset]
+      consistent_variables_apart[OF consistent inside position apart]
+    by simp
+  have others: ∀q < assigned s. q ≠ ?p ⇒ value ?w (trail_at s q) = value u (trail_at s q)
+    using kept
+    by blast
+  show ?thesis
+    by (rule reassigning_advance[OF reassigned fields bound holds unassigned others])
+qed
+
+/// Passing over the next trail literal of `s`, of level above `k`, keeps
+/// reassigning, with one more position scanned.
+lemma reassigning_skip:
+  assumes reassigned: reassigning s k j u
+      and position: level_start s (Suc k) + j < assigned s
+      and high: k < level_of s (variable (trail_at s (level_start s (Suc k) + j)))
+    shows reassigning s k (Suc j) u
+proof -
+  let ?p = level_start s (Suc k) + j
+  let ?x = trail_at s ?p
+  have started: level_start s (Suc k) ≤ ?p
+    by omega
+  have fields: level u = level u ∧ control u = control u ∧ levels u = levels u ∧
+      reasons u = reasons u ∧ arena u = arena u ∧ variables u = variables u
+    by simp
+  have bound: assigned u ≤ Suc (assigned u)
+    by omega
+  have holds: level_of s (variable ?x) ≤ k ⇒ value u ?x = Holds
+    using high
+    by omega
+  have unassigned: k < level_of s (variable ?x) ⇒ value u ?x = Unassigned
+    using reassigning_pending[OF reassigned started position]
+    by simp
+  have others: ∀q < assigned s. q ≠ ?p ⇒ value u (trail_at s q) = value u (trail_at s q)
+    by simp
+  show ?thesis
+    by (rule reassigning_advance[OF reassigned fields bound holds unassigned others])
+qed
+
+/// While reassigning, the reason clause of the next trail literal of `s`,
+/// of level at most `k`, propagates it in `u`: every other literal of the
+/// clause is the complement of an earlier trail literal of no higher level,
+/// which holds again.
+lemma reassigning_propagates:
+  assumes reassigned: reassigning s k j u
+      and consistent_now: trail_consistent u
+      and consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and causal: reasons_causal s
+      and levelled: reasons_levelled s
+      and position: level_start s (Suc k) + j < assigned s
+      and low: level_of s (variable (trail_at s (level_start s (Suc k) + j))) ≤ k
+      and clause: 2 ≤ reason_of s (variable (trail_at s (level_start s (Suc k) + j)))
+    shows reason_propagates u (reason_of s (variable (trail_at s (level_start s (Suc k) + j))))
+      (trail_at s (level_start s (Suc k) + j))
+proof -
+  let ?p = level_start s (Suc k) + j
+  let ?x = trail_at s ?p
+  let ?r = reason_of s (variable ?x)
+  have explained: explains s ?r ?p
+    using causal position clause
+    by (simp add: reasons_causal.def)
+  have propagating: reason_propagates s ?r ?x
+    using explained
+    by (simp add: explains.def)
+  have shape: arena u = arena s ∧ variables u = variables s
+    using reassigned
+    by (simp add: reassigning.def)
+  have agree: values_agree u
+    using consistent_now
+    by (simp add: trail_consistent.def)
+  have fails: value u m = Fails
+      if member: m ∈ Arena.literals (arena s) ?r
+     and other: m ≠ ?x for m
+  proof -
+    let ?q = position_of s (variable m)
+    let ?y = trail_at s ?q
+    have failing: value s m = Fails
+      using propagating member other
+      by (simp add: reason_propagates.def)
+    have set: value s m ≠ Unassigned
+      using failing
+      by simp
+    have placed: ?q < assigned s ∧ variable ?y = variable m
+      by (rule position_assigned[OF recorded consistent set])
+    have inside: ?q < assigned s
+      using placed
+      by simp
+    have earlier: ?q < ?p
+      using explained member other
+      by (simp add: explains.def)
+    have holding: ?y < variables s + variables s ∧ value s ?y = Holds
+      by (rule trail_at_holds[OF consistent inside])
+    have opposite_code: m = complement ?y
+    proof -
+      have m = ?y ∨ m = complement ?y
+        using same_variable_code[of m ?y] placed
+        by simp
+      then show ?thesis
+        using failing holding
+        by auto
+    qed
+    have below: level_of s (variable m) ≤ level_of s (variable ?x)
+      by (rule reason_levels[OF levelled position clause member other])
+    have same_level: level_of s (variable ?y) = level_of s (variable m)
+      using placed
+      by simp
+    have reached: ?q < level_start s (Suc k) ∨
+        ?q < level_start s (Suc k) + j ∧ level_of s (variable ?y) ≤ k
+      using earlier below low same_level
+      by omega
+    have again: value u ?y = Holds
+      by (rule reassigning_holds[OF reassigned inside reached])
+    have code: ?y < variables u + variables u
+      using holding shape
+      by simp
+    show ?thesis
+      using value_complement[OF agree code] again opposite_code
+      by simp
+  qed
+  show ?thesis
+    using propagating fails shape
+    by (auto simp: reason_propagates.def)
+qed
+
+/// While reassigning, the reason clause of a trail literal of `s` holds it
+/// among its first two literals in `u`, and no other literal of the clause
+/// has a higher level there.
+lemma reassigning_reason_levels:
+  assumes reassigned: reassigning s k j u
+      and watched: reasons_watched s
+      and levelled: reasons_levelled s
+      and position: p < assigned s
+      and clause: 2 ≤ reason_of s (variable (trail_at s p))
+    shows trail_at s p ∈ take 2 (Arena.literals (arena u) (reason_of s (variable (trail_at s p)))) ∧
+      ∀m. m ∈ Arena.literals (arena u) (reason_of s (variable (trail_at s p))) ⇒
+        m ≠ trail_at s p ⇒ level_of u (variable m) ≤ level_of s (variable (trail_at s p))
+proof -
+  let ?x = trail_at s p
+  let ?r = reason_of s (variable ?x)
+  have fields: levels u = levels s ∧ arena u = arena s
+    using reassigned
+    by (simp add: reassigning.def)
+  have listed: ?x ∈ take 2 (Arena.literals (arena s) ?r)
+    using watched position clause
+    by (simp add: reasons_watched.def)
+  have below: level_of u (variable m) ≤ level_of s (variable ?x)
+      if member: m ∈ Arena.literals (arena u) ?r
+     and other: m ≠ ?x for m
+  proof -
+    have inside: m ∈ Arena.literals (arena s) ?r
+      using member fields
+      by simp
+    show ?thesis
+      using reason_levels[OF levelled position clause inside other] fields
+      by (simp add: level_of.def)
+  qed
+  show ?thesis
+    using listed below fields
+    by auto
+qed
+
+/// Assigning again the next trail literal of `s`, of level at most `k`,
+/// keeps the invariants of the trail of `u` while reassigning: as in `s`,
+/// its reason clause holds it among its first two literals and has no other
+/// literal of a higher level, and it propagates it in `u`; and since it
+/// follows every literal of `u`, it begins its level unless it has a reason.
+lemma reassigning_next_invariants:
+  assumes reassigned: reassigning s k j u
+      and consistent_now: trail_consistent u
+      and recorded_now: levels_recorded u
+      and ordered_now: levels_ordered u
+      and first_now: decisions_first u
+      and causal_now: reasons_causal u
+      and watched_now: reasons_watched u
+      and levelled_now: reasons_levelled u
+      and consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and first: decisions_first s
+      and causal: reasons_causal s
+      and watched: reasons_watched s
+      and levelled: reasons_levelled s
+      and position: level_start s (Suc k) + j < assigned s
+      and low: level_of s (variable (trail_at s (level_start s (Suc k) + j))) ≤ k
+    shows trail_consistent (reassign [trail_at s (level_start s (Suc k) + j)] u) ∧
+      levels_recorded (reassign [trail_at s (level_start s (Suc k) + j)] u) ∧
+      levels_ordered (reassign [trail_at s (level_start s (Suc k) + j)] u) ∧
+      decisions_first (reassign [trail_at s (level_start s (Suc k) + j)] u) ∧
+      reasons_causal (reassign [trail_at s (level_start s (Suc k) + j)] u) ∧
+      reasons_watched (reassign [trail_at s (level_start s (Suc k) + j)] u) ∧
+      reasons_levelled (reassign [trail_at s (level_start s (Suc k) + j)] u)
+proof -
+  let ?p = level_start s (Suc k) + j
+  let ?x = trail_at s ?p
+  let ?r = reason_of s (variable ?x)
+  let ?d = level_of s (variable ?x)
+  have fields: level u = k ∧ control u = control s ∧ levels u = levels s ∧ reasons u = reasons s ∧
+      arena u = arena s ∧ variables u = variables s
+    using reassigned
+    by (simp add: reassigning.def)
+  have bound: assigned u ≤ ?p
+    using reassigned
+    by (simp add: reassigning.def)
+  have unfold: reassign [?x] u = assign_at u ?x ?r ?d
+    using fields
+    by (simp add: reason_of.def level_of.def)
+  have code: ?x < variables u + variables u
+    using trail_at_holds[OF consistent position] fields
+    by simp
+  have started: level_start s (Suc k) ≤ ?p
+    by omega
+  have unset: value u ?x = Unassigned
+    using reassigning_pending[OF reassigned started position]
+    by simp
+  have below_level: ?d ≤ level u
+    using low fields
+    by simp
+  have first_here: 0 < ?d ⇒ level_start s ?d < ?p ⇒ ?r ≠ 0
+    using first position
+    by (auto simp: decisions_first.def)
+  have decision: 0 < ?d ⇒ level_start u ?d < assigned u ⇒ ?r ≠ 0
+    using first_here fields bound
+    by (simp add: level_start.def; omega)
+  have reason: 2 ≤ ?r ⇒ reason_propagates u ?r ?x
+    using reassigning_propagates[OF reassigned consistent_now consistent recorded causal levelled
+        position low]
+    by simp
+  have listed: 2 ≤ ?r ⇒ ?x ∈ take 2 (Arena.literals (arena u) ?r)
+    using reassigning_reason_levels[OF reassigned watched levelled position]
+    by simp
+  have below: 2 ≤ ?r ⇒
+      ∀m. m ∈ Arena.literals (arena u) ?r ⇒ m ≠ ?x ⇒ level_of u (variable m) ≤ ?d
+    using reassigning_reason_levels[OF reassigned watched levelled position]
+    by simp
+  show ?thesis
+    using trail_consistent_assign_at[OF consistent_now code unset, of ?r ?d]
+      levels_recorded_assign_at[OF recorded_now ordered_now consistent_now code unset below_level,
+        of ?r]
+      levels_ordered_assign_at[OF ordered_now, of ?x ?r ?d]
+      decisions_first_assign_at[OF first_now recorded_now ordered_now consistent_now code unset
+        below_level decision]
+      reasons_causal_assign_at[OF causal_now recorded_now consistent_now code unset reason, of ?d]
+      reasons_watched_assign_at[OF watched_now recorded_now consistent_now code unset listed, of ?d]
+      reasons_levelled_assign_at[OF levelled_now causal_now recorded_now consistent_now code unset
+        reason below]
+    by (simp only: unfold; simp)
+qed
+
+/// Backtracking below the current level keeps the invariants of the trail.
+lemma backtrack_invariants:
+  assumes consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and first: decisions_first s
+      and causal: reasons_causal s
+      and watched: reasons_watched s
+      and levelled: reasons_levelled s
+      and above: k < level s
+    shows trail_consistent (backtrack s k) ∧ levels_recorded (backtrack s k) ∧
+      levels_ordered (backtrack s k) ∧ decisions_first (backtrack s k) ∧
+      reasons_causal (backtrack s k) ∧ reasons_watched (backtrack s k) ∧
+      reasons_levelled (backtrack s k)
+using backtrack_consistent[OF consistent ordered above]
+  levels_recorded_backtrack[OF recorded ordered, of k]
+  decisions_first_backtrack[OF first ordered, of k]
+  reasons_causal_backtrack[OF causal recorded ordered, of k]
+  reasons_watched_backtrack[OF watched ordered, of k]
+  reasons_levelled_backtrack[OF levelled ordered, of k]
+by simp
+
+/// Assigning again, after backtracking to a lower level `k`, the literals of
+/// level at most `k` gathered from the first `j` trail positions of `s` from
+/// the start of level `k + 1` on keeps the invariants of the trail and
+/// reassigns.
+lemma reassigning_gathered:
+  assumes consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and first: decisions_first s
+      and causal: reasons_causal s
+      and watched: reasons_watched s
+      and levelled: reasons_levelled s
+      and above: k < level s
+      and scanned: level_start s (Suc k) + j ≤ assigned s
+      and gathered: u = reassign (out_of_order j (trail s) (levels s) k (level_start s (Suc k)) [])
+        (backtrack s k)
+    shows reassigning s k j u ∧ trail_consistent u ∧ levels_recorded u ∧ levels_ordered u ∧
+      decisions_first u ∧ reasons_causal u ∧ reasons_watched u ∧ reasons_levelled u
+using scanned gathered
+proof (induct j arbitrary: u)
+  case (Zero t)
+  have t = backtrack s k
+    using Zero.prems(2)
+    by simp
+  then show ?case
+    using reassigning_start[OF consistent ordered above]
+      backtrack_invariants[OF consistent recorded ordered first causal watched levelled above]
+    by simp
+next
+  case (Suc m t)
+  let ?start = level_start s (Suc k)
+  let ?x = trail_at s (?start + m)
+  let ?v = reassign (out_of_order m (trail s) (levels s) k ?start []) (backtrack s k)
+  have position: ?start + m < assigned s
+    using Suc.prems(1)
+    by omega
+  have below: ?start + m ≤ assigned s
+    using position
+    by omega
+  have reassigned: reassigning s k m ?v
+      and consistent_now: trail_consistent ?v
+      and recorded_now: levels_recorded ?v
+      and ordered_now: levels_ordered ?v
+      and first_now: decisions_first ?v
+      and causal_now: reasons_causal ?v
+      and watched_now: reasons_watched ?v
+      and levelled_now: reasons_levelled ?v
+    using Suc.IH[of ?v] below
+    by auto
+  have snoc: out_of_order (Suc m) (trail s) (levels s) k ?start [] =
+      out_of_order m (trail s) (levels s) k ?start [] ++
+        (if level_of s (variable ?x) ≤? k then [?x] else [])
+    by (rule out_of_order_snoc)
+  have split: t = reassign (if level_of s (variable ?x) ≤? k then [?x] else []) ?v
+    using Suc.prems(2)
+    by (simp only: snoc reassign_append)
+  show ?case
+  proof (cases (level_of s (variable ?x) ≤ k))
+    case True
+    have t = reassign [?x] ?v
+      using split True
+      by simp
+    then show ?thesis
+      using reassigning_extend[OF reassigned consistent_now recorded_now consistent position True]
+        reassigning_next_invariants[OF reassigned consistent_now recorded_now ordered_now first_now
+          causal_now watched_now levelled_now consistent recorded first causal watched levelled
+          position True]
+      by simp
+  next
+    case False
+    have high: k < level_of s (variable ?x)
+      using False
+      by omega
+    have t = ?v
+      using split False
+      by simp
+    then show ?thesis
+      using reassigning_skip[OF reassigned position high] consistent_now recorded_now ordered_now
+        first_now causal_now watched_now levelled_now
+      by simp
+  qed
+qed
+
+/// Backtracking while keeping the literals of lower levels keeps the
+/// invariants of the trail: below the current level, the literals of level
+/// at most the target found above the start of the next level are assigned
+/// again in trail order, each after the earlier literals its reason clause
+/// needs.
+theorem backtrack_keeping_invariants:
+  assumes consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and first: decisions_first s
+      and causal: reasons_causal s
+      and watched: reasons_watched s
+      and levelled: reasons_levelled s
+    shows trail_consistent (backtrack_keeping s k) ∧ levels_recorded (backtrack_keeping s k) ∧
+      levels_ordered (backtrack_keeping s k) ∧ decisions_first (backtrack_keeping s k) ∧
+      reasons_causal (backtrack_keeping s k) ∧ reasons_watched (backtrack_keeping s k) ∧
+      reasons_levelled (backtrack_keeping s k)
+proof (cases (k < level s))
+  case False
+  have stays: level s ≤ k
+    using False
+    by omega
+  have backtrack_keeping s k = s
+    using stays backtrack_above[OF stays]
+    by (simp add: backtrack_keeping.def)
+  then show ?thesis
+    using consistent recorded ordered first causal watched levelled
+    by simp
+next
+  case True
+  let ?start = level_start s (Suc k)
+  let ?kept = out_of_order (assigned s - ?start) (trail s) (levels s) k ?start []
+  have above: k < level s
+    using True
+    by simp
+  have descends: ¬(level s ≤ k)
+    using above
+    by omega
+  have keeping: backtrack_keeping s k = reassign ?kept (backtrack s k)
+    using descends
+    by (simp add: backtrack_keeping.def)
+  have next_level: Suc k ≤ level s
+    using above
+    by omega
+  have started: ?start ≤ assigned s
+    by (rule level_start_assigned[OF ordered next_level])
+  have scanned: ?start + (assigned s - ?start) ≤ assigned s
+    using started
+    by omega
+  show ?thesis
+    using reassigning_gathered[OF consistent recorded ordered first causal watched levelled above
+        scanned keeping]
+    by simp
+qed

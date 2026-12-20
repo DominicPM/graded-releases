@@ -1,0 +1,170 @@
+/// Root-level simplification: removing the clauses that the root-level
+/// assignment satisfies and the literals that it falsifies.
+///
+/// A literal assigned at decision level `0` keeps its value for the rest of
+/// the search, so a clause containing a root-level true literal can go, and
+/// a root-level false literal can leave its clause. [`simplify`] does both
+/// for every clause of the arena, learned or not, once propagation at the
+/// root level has reached its fixpoint and every root-level literal has its
+/// unit clause in the log
+/// ([`theory@Logic.Propositional.SAT.CDCL.State.Trail`]). Then no clause is
+/// the reason of an assigned literal, and every clause that is not satisfied
+/// keeps at least two literals that are not false, since it would otherwise
+/// have propagated. A literal assigned by a theory and not yet explained has
+/// no unit clause, so it is never removed.
+///
+/// In the LRAT log a satisfied clause is deleted. A strengthened clause gets
+/// a new identifier and is derived by reverse unit propagation: the unit
+/// clauses of the removed literals' complements make those literals false,
+/// and the old clause, whose remaining literals the checker assumes false,
+/// is then falsified. The old clause is deleted. The clause is shrunk in
+/// place, keeping the order of its remaining literals, so its first two
+/// literals are not false, and the watch lists are rebuilt from the arena.
+///
+/// A tautology that would be strengthened is deleted instead: its shrunk
+/// form is a tautology too, and reverse unit propagation cannot derive a
+/// tautology, since no assignment falsifies a literal and its complement.
+/// Theory lemmas enter the arena as given, so the arena may hold
+/// tautologies. The pass visits every literal of the arena a bounded number
+/// of times, apart from the tautology test of a clause about to be
+/// strengthened, which is quadratic in its size, and threads the arena and
+/// the log through its loop as separate arguments.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Deduplicate
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.State.Basic
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// Root-level values of the literals of a clause.
+section Root values
+
+/// Whether literal `l` is false with a unit clause in the log for its
+/// complement: its variable is assigned with reason `0`, which at the root
+/// level means a logged unit.
+def removable : Array.array truth → Array.array ℕ → ℕ → bool where
+  removable values reasons l =
+    default Unassigned (Array.get values l) == Fails &&
+    default 1 (Array.get reasons (variable l)) == 0
+
+/// Whether one of the `count` literals of the clause at `r` from position `k`
+/// on is true.
+fun satisfied_from : ℕ → Arena.arena → Array.array truth → ℕ → ℕ → bool where
+  satisfied_from Zero a values r k = False |
+  satisfied_from (Suc count) a values r k =
+    if default Unassigned (Array.get values (Arena.literal a r k)) == Holds then True
+    else satisfied_from count a values r (Suc k)
+
+/// The number of the `count` literals of the clause at `r` from position `k`
+/// on that are not removable, added to `kept`.
+fun kept_from : ℕ → Arena.arena → Array.array truth → Array.array ℕ → ℕ → ℕ → ℕ → ℕ where
+  kept_from Zero a values reasons r k kept = kept |
+  kept_from (Suc count) a values reasons r k kept =
+    let l = Arena.literal a r k in
+    if removable values reasons l then kept_from count a values reasons r (Suc k) kept
+    else kept_from count a values reasons r (Suc k) (Suc kept)
+
+/// Whether a list of literal codes contains a literal together with its
+/// complement.
+fun tautological : list ℕ → bool where
+  tautological [] = False |
+  tautological (l # ls) = contains (complement l) ls || tautological ls
+
+/// Rewriting one clause.
+section Clauses
+
+/// Move the literals that are not removable among the `count` literals of
+/// the clause at `r` from position `k` on to the positions from `j` on, in
+/// order, and put the unit identifier of each removed literal's variable in
+/// front of `hints`. The result is the arena, the number of literals kept,
+/// and the hints.
+fun strip_from : ℕ → Arena.arena → Array.array truth → Array.array ℕ → Array.array ℕ → ℕ → ℕ →
+    ℕ → list ℕ → Arena.arena × ℕ × list ℕ where
+  strip_from Zero a values reasons units r k j hints = (a, j, hints) |
+  strip_from (Suc count) a values reasons units r k j hints =
+    let l = Arena.literal a r k in
+    if removable values reasons l then
+      (let u = default 0 (Array.get units (variable l)) in
+       strip_from count a values reasons units r (Suc k) j (u # hints))
+    else
+      let moved = Arena.set_literal a r j l in
+      strip_from count moved values reasons units r (Suc k) (Suc j) hints
+
+/// Simplify the clause at `r`, logging with `i` as the next identifier. A
+/// satisfied clause is marked garbage and deleted. A clause keeping at least
+/// two literals but not all of them is shrunk, renamed `i` and derived from
+/// the units of its removed literals and its old self, which is deleted,
+/// unless it is a tautology: its shrunk form would then be a tautology too,
+/// which reverse unit propagation cannot derive, so it is deleted instead.
+/// Any other clause is unchanged. The result is the arena, the log and the
+/// next identifier.
+def simplify_clause : Arena.arena → Array.array truth → Array.array ℕ → Array.array ℕ →
+    Proof.log γ → ℕ → ℕ → Arena.arena × Proof.log γ × ℕ where
+  simplify_clause a values reasons units lg i r =
+    let n = Arena.size a r in
+    let old = Arena.identifier a r in
+    if satisfied_from n a values r 0 then
+      (let dropped = Arena.mark_garbage a r in
+       (dropped, Proof.add_deletion lg [old], i))
+    else
+      let kept = kept_from n a values reasons r 0 0 in
+      if kept == n || kept <? 2 then (a, lg, i)
+      else if tautological (Arena.literals a r) then
+        (Arena.mark_garbage a r, Proof.add_deletion lg [old], i)
+      else
+        let (stripped, width, hints) = strip_from n a values reasons units r 0 0 [old] in
+        let shrunk = Arena.set_identifier (Arena.shrink stripped r width) r i in
+        let literals = Arena.literals shrunk r in
+        let derived = Proof.add_derived lg i literals hints in
+        (shrunk, Proof.add_deletion derived [old], Suc i)
+
+/// Simplifying every clause.
+section Simplification
+
+/// Simplify every live clause from the reference `r` on, visiting at most
+/// `remaining` clauses.
+fun simplify_from : ℕ → Arena.arena → Array.array truth → Array.array ℕ → Array.array ℕ →
+    Proof.log γ → ℕ → ℕ → Arena.arena × Proof.log γ × ℕ where
+  simplify_from Zero a values reasons units lg i r = (a, lg, i) |
+  simplify_from (Suc remaining) a values reasons units lg i r =
+    if Arena.limit a ≤? r then (a, lg, i)
+    else
+      let following = Arena.next a r in
+      if Arena.garbage a r then simplify_from remaining a values reasons units lg i following
+      else
+        let (a1, lg1, i1) = simplify_clause a values reasons units lg i r in
+        simplify_from remaining a1 values reasons units lg1 i1 following
+
+/// Remove the root-level satisfied clauses and the root-level false literals
+/// of every clause, and rebuild the watch lists. Nothing changes unless the
+/// engine is consistent, at the root level, at the propagation fixpoint, and
+/// every root-level literal has its unit clause in the log.
+def simplify : solver τ γ → solver τ γ where
+  simplify s =
+    let ready =
+      notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+        fixed s == assigned s in
+    if notb ready then s
+    else
+      let n = variables s in
+      let m = Arena.limit (arena s) in
+      let (a, lg, i) =
+        simplify_from m (arena s) (values s) (reasons s) (units s) (log s) (next_id s)
+          Arena.first in
+      let s1 = with_arena a s in
+      let s2 = with_log lg s1 in
+      let s3 = with_next_id i s2 in
+      let w = Watch.rebuild n (arena s3) in
+      with_watches w s3

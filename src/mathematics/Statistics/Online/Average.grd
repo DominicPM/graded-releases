@@ -1,0 +1,732 @@
+/// Exponential moving averages in exact fixed-point arithmetic.
+///
+/// An exponential moving average with smoothing $\alpha$ follows observations
+/// $y_1, y_2, \ldots$ by $m \leftarrow m + \alpha\,(y - m)$, weighting recent
+/// observations most. Search procedures steer their heuristic decisions by
+/// such averages: a CDCL solver averages the glue of its learned clauses over a
+/// short and a long horizon and restarts when the short average rises above
+/// the long one (Biere and Fröhlich, *Evaluating CDCL restart schemes*, 2015).
+///
+/// The stored natural number represents the average times [`scale`]. The smoothing
+/// factor is the reciprocal of the current divisor. It starts at one so that
+/// the first observation replaces the initial zero. The divisor doubles after
+/// updates $1, 3, 7, 15, \ldots$ until it meets or exceeds the target $d$.
+///
+/// The average of a nonempty sequence of observations in $[a,b]$ stays in $[a,b]$
+/// ([`value_bounds`], [`mean_bounds`]). After $n$ updates the smoothing is
+/// $2^{-\min(\lceil\log_2 d\rceil,\ \lfloor\log_2(n+1)\rfloor)}$
+/// ([`divisor_schedule`]). The test [`exceeds`] compares the ratio of two
+/// averages with a rational threshold when the denominators are positive
+/// ([`exceeds_ratio`]). In every linearly ordered field the rounding error stays within
+/// $2^{\lceil\log_2 d\rceil}/\mathrm{scale}$ of the [`exact`] moving average
+/// with the same schedule ([`drift`]).
+theory Statistics.Online.Average where
+
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Absolute
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Cast
+open import Arithmetic.Natural.Cast.Fraction
+open import Arithmetic.Natural.Cast.Order
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Logarithm
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Linear
+
+/// The averages and their updates.
+section Fixed-point averages
+
+/// The fixed-point scale of averages: $2^{32}$.
+def scale : ℕ where
+  scale = 4294967296
+
+/// An exponential moving average whose smoothing is approaching its target.
+structure average = Average
+  /// The average, multiplied by [`scale`].
+  value : ℕ,
+  /// The reciprocal of the current smoothing, a power of two.
+  divisor : ℕ,
+  /// The target divisor. Doubling stops as soon as the divisor reaches or
+  /// exceeds this value.
+  target : ℕ,
+  /// During warm-up, the number of updates before the one that doubles the divisor.
+  wait : ℕ,
+  /// During warm-up, the length of the current period minus one.
+  period : ℕ
+
+/// The average of no observations, with target smoothing $1/d$. The smoothing
+/// settles at $1/2^{\lceil\log_2 d\rceil}$, which is $1/d$ when $d$ is a power
+/// of two.
+def make : ℕ → average where
+  make d = Average 0 1 d 0 0
+
+/// Move a scaled value `v` by the fraction `1/d` of the way to `x`, rounding
+/// the step down.
+def approach : ℕ → ℕ → ℕ → ℕ where
+  approach v x d = if v ≤? x then v + (x - v) div d else v - (v - x) div d
+
+/// Include one observation. While the smoothing is above its target it halves
+/// at the end of each period, and each period is twice as long as the last.
+def update : average → ℕ → average where
+  update m y =
+    let v = approach (value m) (scale ⋅ y) (divisor m) in
+    if target m ≤? divisor m then with_value v m
+    else if wait m == 0 then
+      (let p = Suc (period m + period m) in
+       Average v (divisor m + divisor m) (target m) p p)
+    else Average v (divisor m) (target m) (wait m - 1) (period m)
+
+/// Test $q \cdot m > p \cdot n$ by comparing the scaled values. For positive
+/// $q$ and $n$ this tests whether $m/n$ exceeds $p/q$.
+def exceeds : average → average → ℕ → ℕ → bool where
+  exceeds m n p q = (p ⋅ value n <? q ⋅ value m)
+
+/// The average rounded down to a natural.
+def mean : average → ℕ where
+  mean m = value m div scale
+
+/// Bounds by the observations.
+section Bounds
+
+/// A step towards an observation stays above any common lower bound of the
+/// value and the observation.
+lemma approach_lower:
+  assumes value: low ≤ v
+      and observation: low ≤ x
+    shows low ≤ approach v x d
+using value observation div_le_self[of (v - x) d]
+by (cases v ≤ x) (auto simp: approach.def)
+
+/// A step towards an observation stays below any common upper bound of the
+/// value and the observation.
+lemma approach_upper:
+  assumes value: v ≤ high
+      and observation: x ≤ high
+    shows approach v x d ≤ high
+using value observation div_le_self[of (x - v) d]
+by (cases v ≤ x) (auto simp: approach.def)
+
+/// With smoothing $1$ a step reaches the observation.
+lemma approach_one:
+  shows approach v x 1 = x
+by (cases v ≤ x) (auto simp: approach.def)
+
+/// Every update moves the value by [`approach`] with the current divisor.
+lemma value_update [simp]:
+  shows value (update m y) = approach (value m) (scale ⋅ y) (divisor m)
+by (simp add: update.def if_distrib[of value])
+
+/// Updates keep the target smoothing.
+lemma target_update [simp]:
+  shows target (update m y) = target m
+by (simp add: update.def if_distrib[of target])
+
+/// The fields of a fresh average.
+lemma make_fields [simp]:
+  shows value (make d) = 0 ∧ divisor (make d) = 1 ∧ target (make d) = d ∧ wait (make d) = 0 ∧ period (make d) = 0
+by (simp add: make.def)
+
+/// The scale is positive.
+lemma scale_nonzero [simp]:
+  shows scale ≠ 0
+by (simp only: scale.def; evaluate)
+
+/// The first observation replaces the empty average: the warm-up starts with
+/// smoothing $1$.
+lemma value_first:
+  shows value (update (make d) y) = scale ⋅ y
+by (simp add: make.def approach_one)
+
+/// Observations between `low` and `high` keep a value between
+/// `scale ⋅ low` and `scale ⋅ high` there.
+lemma value_between:
+    fixes ys : list ℕ
+  assumes low: scale ⋅ low ≤ value m
+      and high: value m ≤ scale ⋅ high
+      and observations: ∀y. y ∈ ys ⇒ low ≤ y ∧ y ≤ high
+    shows scale ⋅ low ≤ value (foldl update m ys) ∧ value (foldl update m ys) ≤ scale ⋅ high
+using low high observations
+proof (induct ys arbitrary: m)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons y rest state)
+  have bounded: low ≤ y ∧ y ≤ high
+    using Cons.prems
+    by simp
+  have scale ⋅ low ≤ value (update state y)
+    using Cons.prems bounded mul_le_mono_left[of scale low y] approach_lower
+    by simp
+  moreover have value (update state y) ≤ scale ⋅ high
+    using Cons.prems bounded mul_le_mono_left[of scale y high] approach_upper
+    by simp
+  ultimately show ?case
+    using Cons.IH Cons.prems
+    by simp
+qed
+
+/// **The average of observations between `low` and `high` lies between them.**
+/// Since the warm-up starts with smoothing $1$, the empty average does not bias
+/// the result towards $0$.
+theorem value_bounds:
+  assumes observations: ∀y. y ∈ ys ⇒ low ≤ y ∧ y ≤ high
+      and nonempty: ys ≠ []
+    shows scale ⋅ low ≤ value (foldl update (make d) ys) ∧ value (foldl update (make d) ys) ≤ scale ⋅ high
+proof (cases ys)
+  case Nil
+  then show ?thesis
+    using nonempty
+    by simp
+next
+  case (Cons y rest)
+  have bounded: low ≤ y ∧ y ≤ high
+    using observations Cons
+    by simp
+  have scale ⋅ low ≤ value (update (make d) y) ∧ value (update (make d) y) ≤ scale ⋅ high
+    using bounded mul_le_mono_left[of scale low y] mul_le_mono_left[of scale y high]
+    by (simp add: value_first)
+  then show ?thesis
+    using observations Cons value_between[of rest low (update (make d) y) high]
+    by simp
+qed
+
+/// The rounded average of observations between `low` and `high` lies between
+/// them.
+corollary mean_bounds:
+  assumes observations: ∀y. y ∈ ys ⇒ low ≤ y ∧ y ≤ high
+      and nonempty: ys ≠ []
+    shows low ≤ mean (foldl update (make d) ys) ∧ mean (foldl update (make d) ys) ≤ high
+proof -
+  let ?v = value (foldl update (make d) ys)
+  have bounds: scale ⋅ low ≤ ?v ∧ ?v ≤ scale ⋅ high
+    using observations nonempty
+    by (rule value_bounds)
+  have lower: low ≤ ?v div scale
+    using bounds le_div_iff[of ?v scale low]
+    by simp
+  have ?v < scale ⋅ Suc high
+    using bounds scale_nonzero mul_suc[of scale high]
+    by arith
+  then have ?v div scale < Suc high
+    using div_less_iff[of ?v scale (Suc high)]
+    by simp
+  with lower show ?thesis
+    by (simp add: mean.def; arith)
+qed
+
+/// The warm-up of the smoothing.
+section Warm-up
+
+/// Once the divisor reaches its target an update only moves the value.
+lemma update_capped:
+  assumes capped: target m ≤ divisor m
+    shows update m y = with_value (approach (value m) (scale ⋅ y) (divisor m)) m
+using capped
+by (simp add: update.def)
+
+/// At the end of a period of warm-up an update doubles the divisor and starts
+/// a period twice as long.
+lemma update_halving:
+  assumes warming: ¬(target m ≤ divisor m)
+      and due: wait m = 0
+    shows update m y = Average (approach (value m) (scale ⋅ y) (divisor m)) (divisor m + divisor m) (target m)
+                         (Suc (period m + period m)) (Suc (period m + period m))
+using warming due
+by (simp add: update.def)
+
+/// Within a period of warm-up an update counts down the wait.
+lemma update_waiting:
+  assumes warming: ¬(target m ≤ divisor m)
+      and pending: wait m ≠ 0
+    shows update m y = Average (approach (value m) (scale ⋅ y) (divisor m)) (divisor m) (target m) (wait m - 1)
+                         (period m)
+using warming pending
+by (simp add: update.def)
+
+/// A sequence of updates keeps the target smoothing.
+lemma target_fold [simp]:
+  fixes ys : list ℕ
+  shows target (foldl update m ys) = target m
+by (induct ys arbitrary: m) auto
+
+/// The warm-up invariant after `n` updates: the divisor is a power of two
+/// $2^j$ with $j \le \lceil\log_2 \mathrm{target}\rceil$ and at most $n + 1$,
+/// and until it reaches the target the current period is one shorter than the
+/// divisor and `wait` counts the updates left in it.
+def on_schedule : average → ℕ → prop where
+  on_schedule m n =
+    (∃j. divisor m = 2 ^ j ∧ j ≤ ⌈log₂ target m⌉) ∧ divisor m ≤ Suc n ∧
+    (target m ≤ divisor m ∨ Suc (period m) = divisor m ∧ wait m + n + 2 = divisor m + divisor m)
+
+/// A fresh average is on schedule.
+lemma on_schedule_make:
+  fixes d
+  shows on_schedule (make d) 0
+by (simp add: on_schedule.def; witness (0 : ℕ); simp)
+
+/// An update of a capped average stays on schedule.
+lemma on_schedule_capped:
+  assumes scheduled: on_schedule m n
+      and capped: target m ≤ divisor m
+    shows on_schedule (update m y) (Suc n)
+proof -
+  have divisor m ≤ Suc n
+    using scheduled
+    by (simp add: on_schedule.def)
+  then have divisor m ≤ Suc (Suc n)
+    by arith
+  then show ?thesis
+    using capped scheduled update_capped[of m y]
+    by (simp add: on_schedule.def)
+qed
+
+/// An update that doubles the divisor stays on schedule: the divisor was
+/// below its target, so the new exponent is still at most
+/// $\lceil\log_2 \mathrm{target}\rceil$.
+lemma on_schedule_halving:
+  assumes power: divisor m = 2 ^ j
+      and warming: ¬(target m ≤ divisor m)
+      and period: Suc (period m) = divisor m
+      and pending: wait m + n + 2 = divisor m + divisor m
+      and due: wait m = 0
+    shows on_schedule (update m y) (Suc n)
+proof -
+  have ¬(⌈log₂ target m⌉ ≤ j)
+    using warming power ceiling_log_le_iff[of 2 (target m) j]
+    by simp
+  then have exponent: Suc j ≤ ⌈log₂ target m⌉
+    by arith
+  have doubled: divisor (update m y) = 2 ^ Suc j
+    using warming due power update_halving[of m y]
+    by (simp add: pow.simps)
+  have divisor (update m y) ≤ Suc (Suc n) ∧ Suc (period (update m y)) = divisor (update m y) ∧
+       wait (update m y) + Suc n + 2 = divisor (update m y) + divisor (update m y)
+    using warming due period pending update_halving[of m y]
+    by (simp; arith)
+  then show ?thesis
+    using exponent doubled
+    by (simp add: on_schedule.def; witness (Suc j); simp)
+qed
+
+/// An update within a period of warm-up stays on schedule.
+lemma on_schedule_waiting:
+  assumes scheduled: on_schedule m n
+      and warming: ¬(target m ≤ divisor m)
+      and pending: wait m ≠ 0
+    shows on_schedule (update m y) (Suc n)
+proof -
+  have counted: divisor m ≤ Suc n ∧ Suc (period m) = divisor m ∧ wait m + n + 2 = divisor m + divisor m
+    using scheduled warming
+    by (simp add: on_schedule.def)
+  have divisor (update m y) = divisor m ∧ divisor m ≤ Suc (Suc n) ∧ Suc (period (update m y)) = divisor (update m y) ∧
+       wait (update m y) + Suc n + 2 = divisor (update m y) + divisor (update m y)
+    using warming pending counted update_waiting[of m y]
+    by (simp; arith)
+  then show ?thesis
+    using scheduled
+    by (simp add: on_schedule.def)
+qed
+
+/// Every update keeps an average on schedule.
+lemma on_schedule_update:
+  assumes scheduled: on_schedule m n
+    shows on_schedule (update m y) (Suc n)
+proof (cases target m ≤ divisor m)
+  case True
+  with scheduled show ?thesis
+    by (rule on_schedule_capped)
+next
+  case False
+  show ?thesis
+  proof (cases wait m = 0)
+    case True
+    obtain j where power: divisor m = 2 ^ j
+      using scheduled
+      by (simp add: on_schedule.def; blast)
+    have Suc (period m) = divisor m ∧ wait m + n + 2 = divisor m + divisor m
+      using scheduled False
+      by (simp add: on_schedule.def)
+    then show ?thesis
+      using power False True on_schedule_halving[of m j n y]
+      by simp
+  next
+    case False
+    with scheduled ‹¬(target m ≤ divisor m)› show ?thesis
+      by (rule on_schedule_waiting)
+  qed
+qed
+
+/// A sequence of updates keeps an average on schedule.
+lemma on_schedule_fold:
+    fixes ys : list ℕ
+  assumes scheduled: on_schedule m n
+    shows on_schedule (foldl update m ys) (n + length ys)
+using scheduled
+proof (induct ys arbitrary: m n)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons y rest state count)
+  have on_schedule (update state y) (Suc count)
+    using Cons.prems
+    by (rule on_schedule_update)
+  then show ?case
+    using Cons.IH[of (update state y) (Suc count)]
+    by simp
+qed
+
+/// **The warm-up schedule.** After $n$ updates the divisor is
+/// $2^{\min(\lceil\log_2 d\rceil,\ \lfloor\log_2(n+1)\rfloor)}$: it doubles
+/// after the updates numbered $1, 3, 7, 15, \ldots$ until it reaches the least
+/// power of two at least $d$.
+theorem divisor_schedule:
+  fixes d ys
+  shows divisor (foldl update (make d) ys) = 2 ^ min ⌈log₂ d⌉ (log 2 (Suc (length ys)))
+proof -
+  let ?m = foldl update (make d) ys
+  have on_schedule ?m (0 + length ys)
+    using on_schedule_make[of d]
+    by (rule on_schedule_fold)
+  then have facts: (∃i. divisor ?m = 2 ^ i ∧ i ≤ ⌈log₂ d⌉) ∧ divisor ?m ≤ Suc (length ys) ∧
+                   (d ≤ divisor ?m ∨ Suc (period ?m) = divisor ?m ∧ wait ?m + length ys + 2 = divisor ?m + divisor ?m)
+    by (simp add: on_schedule.def)
+  then obtain i where power: divisor ?m = 2 ^ i
+                  and capped: i ≤ ⌈log₂ d⌉
+    by blast
+  have counted: divisor ?m ≤ Suc (length ys)
+    using facts
+    by simp
+  show ?thesis
+  proof (cases d ≤ divisor ?m)
+    case True
+    have ⌈log₂ d⌉ ≤ i
+      using True power ceiling_log_le_iff[of 2 d i]
+      by simp
+    then have exponent: i = ⌈log₂ d⌉
+      using capped
+      by arith
+    have i ≤ log 2 (Suc (length ys))
+      using power counted log_lower_iff[of (2 : ℕ) (Suc (length ys)) i]
+      by simp
+    then show ?thesis
+      using power exponent min_eq_left
+      by simp
+  next
+    case False
+    have pending: wait ?m + length ys + 2 = divisor ?m + divisor ?m
+      using False facts
+      by simp
+    have log 2 (Suc (length ys)) = i
+    proof (rule log_eq)
+      show 2 ^ i ≤ Suc (length ys)
+        using power counted
+        by simp
+      show Suc (length ys) < 2 ^ Suc i
+        using pending power
+        by (simp add: pow.simps; arith)
+    qed simp
+    then show ?thesis
+      using power capped min_eq_right
+      by simp
+  qed
+qed
+
+/// Updates never decrease the divisor.
+lemma divisor_update_mono:
+  fixes m y
+  shows divisor m ≤ divisor (update m y)
+proof (cases target m ≤ divisor m)
+  case True
+  then show ?thesis
+    using update_capped[of m y]
+    by simp
+next
+  case False
+  then show ?thesis
+    using update_halving[of m y] update_waiting[of m y]
+    by (cases wait m = 0) auto
+qed
+
+/// Comparing averages.
+section Comparison
+
+/// [`exceeds`] compares cross products.
+lemma exceeds_iff:
+  shows exceeds m n p q = True ⇔ p ⋅ value n < q ⋅ value m
+by (simp add: exceeds.def compare_less_true)
+
+context includes Notation where
+  /// **[`exceeds`] compares the ratio of two averages with `p / q`.**
+  lemma exceeds_ratio:
+      fixes α : {linear_ordered_field}
+    assumes denominator: q ≠ 0
+        and positive: value n ≠ 0
+      shows exceeds m n p q = True ⇔ (↑p / ↑q : α) < ↑value m / ↑value n
+  proof -
+    have below: 0 < q
+      using denominator
+      by arith
+    have above: 0 < value n
+      using positive
+      by arith
+    have swap: q ⋅ value m = value m ⋅ q
+      by (rule mul_comm)
+    show ?thesis
+    proof (cases p ⋅ value n < q ⋅ value m)
+      case True
+      have p ⋅ value n < value m ⋅ q
+        using True swap
+        by arith
+      with below above have (↑p / ↑q : α) < ↑value m / ↑value n
+        by (rule cast_fraction_less_of_cross)
+      then show ?thesis
+        using True exceeds_iff
+        by simp
+    next
+      case False
+      have value m ⋅ q ≤ p ⋅ value n
+        using False swap
+        by arith
+      with above below have (↑value m / ↑value n : α) ≤ ↑p / ↑q
+        by (rule cast_fraction_le_of_cross)
+      then have ¬((↑p / ↑q : α) < ↑value m / ↑value n)
+        by arith
+      then show ?thesis
+        using False exceeds_iff
+        by simp
+    qed
+  qed
+end
+
+/// The distance from the exact moving average.
+section Drift
+
+/// A rounded step lands within one unit of the exact step: $d \cdot a$ is
+/// within $d$ of $(d - 1)\,v + x$.
+lemma approach_rounding:
+  assumes positive: d ≠ 0
+    shows d ⋅ approach v x d + v < d ⋅ v + x + d ∧ d ⋅ v + x < d ⋅ approach v x d + v + d
+proof (cases v ≤ x)
+  case True
+  let ?q = (x - v) div d
+  have split: d ⋅ ?q + (x - v) mod d = x - v
+    by (rule reconstruction)
+  have small: (x - v) mod d < d
+    using positive
+    by simp
+  have step: approach v x d = v + ?q
+    using True
+    by (simp add: approach.def)
+  have d ⋅ (v + ?q) = d ⋅ v + d ⋅ ?q
+    by ring
+  then show ?thesis
+    using True split small
+    by (simp only: step; arith)
+next
+  case False
+  let ?q = (v - x) div d
+  have split: d ⋅ ?q + (v - x) mod d = v - x
+    by (rule reconstruction)
+  have small: (v - x) mod d < d
+    using positive
+    by simp
+  have restore: v - ?q + ?q = v
+    using div_le_self[of (v - x) d]
+    by arith
+  have step: approach v x d = v - ?q
+    using False
+    by (simp add: approach.def)
+  have d ⋅ (v - ?q) + d ⋅ ?q = d ⋅ (v - ?q + ?q)
+    by ring
+  also have ... = d ⋅ v
+    by (simp only: restore)
+  finally show ?thesis
+    using False split small
+    by (simp only: step; arith)
+qed
+
+context includes Notation where
+  /// The exact moving average of the observations `ys` from `e`, with the
+  /// smoothing schedule of `m`: the reference that [`update`] rounds.
+  fun exact : field α ⇒ average → α → list ℕ → α where
+    exact m e [] = e |
+    exact m e (y # ys) = exact (update m y) (e + (↑y - e) / ↑divisor m) ys
+
+  /// [`approach_rounding`] in a linear ordered field.
+  lemma approach_cast:
+      fixes α : {linear_ordered_field}
+    assumes positive: d ≠ 0
+      shows (↑d : α) ⋅ ↑approach v x d + ↑v < ↑d ⋅ ↑v + ↑x + ↑d ∧
+            (↑d : α) ⋅ ↑v + ↑x < ↑d ⋅ ↑approach v x d + ↑v + ↑d
+  proof -
+    have d ⋅ approach v x d + v < d ⋅ v + x + d ∧ d ⋅ v + x < d ⋅ approach v x d + v + d
+      using positive
+      by (rule approach_rounding)
+    then have (↑(d ⋅ approach v x d + v) : α) < ↑(d ⋅ v + x + d) ∧
+              (↑(d ⋅ v + x) : α) < ↑(d ⋅ approach v x d + v + d)
+      by simp
+    then show ?thesis
+      by (simp only: cast_add cast_multiply)
+  qed
+
+  /// One update keeps the scaled value within the divisor of the scaled exact
+  /// average. The new error is the rounding of the step, less than the divisor
+  /// $d$, plus $(d - 1)/d$ of the old error.
+  lemma exact_step:
+      fixes α : {linear_ordered_field}
+    assumes positive: divisor m ≠ 0
+        and close: |↑value m - ↑scale ⋅ e| ≤ (↑divisor m : α)
+      shows |↑value (update m y) - ↑scale ⋅ (e + (↑y - e) / ↑divisor m)| ≤ (↑divisor m : α)
+  proof -
+    let ?d = (↑divisor m : α)
+    let ?a = (↑approach (value m) (scale ⋅ y) (divisor m) : α)
+    let ?v = (↑value m : α)
+    let ?error = ?v - ↑scale ⋅ e
+    let ?rounding = ?d ⋅ ?a + ?v - ?d ⋅ ?v - ↑scale ⋅ ↑y
+    let ?drift = ?a - ↑scale ⋅ (e + (↑y - e) / ?d)
+    have 1 ≤ divisor m
+      using positive
+      by arith
+    then have one_cast: 1 ≤ ?d
+      using cast_le[of 1 (divisor m)]
+      by simp
+    then have margin: 0 ≤ ?d - 1
+      by arith
+    from one_cast have positive_cast: 0 < ?d
+      by arith
+    from one_cast have nonzero: ?d ≠ 0
+      by arith
+    have rounding: -?d < ?rounding ∧ ?rounding < ?d
+      using approach_cast[of (divisor m) (value m) (scale ⋅ y)] positive
+      by (simp add: cast_multiply; arith)
+    have bounds: -?d ≤ ?error ∧ ?error ≤ ?d
+      using close abs_le_iff[of ?error ?d]
+      by simp
+    then have below: -?error ≤ ?d
+      by arith
+    from bounds have above: ?error ≤ ?d
+      by simp
+    have upper: (?d - 1) ⋅ ?error ≤ (?d - 1) ⋅ ?d
+      using above margin
+      by (rule mul_left_mono)
+    have lower: (?d - 1) ⋅ -?error ≤ (?d - 1) ⋅ ?d
+      using below margin
+      by (rule mul_left_mono)
+    have identity: ?d ⋅ ?drift = ?rounding + (?d - 1) ⋅ ?error
+      using nonzero
+      by field
+    have negation: (?d - 1) ⋅ -?error = -((?d - 1) ⋅ ?error)
+      by ring
+    have square: ?d + (?d - 1) ⋅ ?d = ?d ⋅ ?d
+      by ring
+    have ?d ⋅ ?drift < ?d ⋅ ?d ∧ ?d ⋅ -?d < ?d ⋅ ?drift
+      using identity rounding upper lower negation square
+      by arith
+    then have -?d < ?drift ∧ ?drift < ?d
+      using mul_less_cancel_left[OF positive_cast]
+      by simp
+    then show ?thesis
+      by (simp only: value_update abs_le_iff; arith)
+  qed
+
+  /// A sequence of updates keeps the scaled value within the divisor of the
+  /// scaled exact average.
+  lemma exact_fold:
+      fixes α : {linear_ordered_field}
+        and ys : list ℕ
+    assumes positive: divisor m ≠ 0
+        and close: |↑value m - ↑scale ⋅ e| ≤ (↑divisor m : α)
+      shows |↑value (foldl update m ys) - ↑scale ⋅ exact m e ys| ≤ (↑divisor (foldl update m ys) : α)
+  using positive close
+  proof (induct ys arbitrary: m e)
+    case (Nil state average)
+    then show ?case
+      by simp
+  next
+    case (Cons y rest state average)
+    have step: |↑value (update state y) - ↑scale ⋅ (average + (↑y - average) / ↑divisor state)|
+                 ≤ (↑divisor (update state y) : α)
+    proof -
+      have |↑value (update state y) - ↑scale ⋅ (average + (↑y - average) / ↑divisor state)|
+             ≤ (↑divisor state : α)
+        using Cons.prems
+        by (rule exact_step)
+      moreover have (↑divisor state : α) ≤ ↑divisor (update state y)
+        using divisor_update_mono[of state y]
+        by simp
+      ultimately show ?thesis
+        by arith
+    qed
+    have divisor (update state y) ≠ 0
+      using Cons.prems divisor_update_mono[of state y]
+      by arith
+    then show ?case
+      using step Cons.IH[of (update state y) (average + (↑y - average) / ↑divisor state)]
+      by simp
+  qed
+
+  /// **The rounding error has a uniform bound.** In every linearly ordered field, such as
+  /// $\mathbb{Q}$ or $\mathbb{R}$, the fixed-point average differs from the
+  /// exact moving average with the same schedule by at most
+  /// $2^{\lceil\log_2 d\rceil}/\mathrm{scale}$, however many observations it
+  /// has seen.
+  theorem drift:
+    fixes α : {linear_ordered_field}
+      and d ys
+    shows |↑value (foldl update (make d) ys) / ↑scale - exact (make d) 0 ys| ≤ (↑(2 ^ ⌈log₂ d⌉) / ↑scale : α)
+  proof -
+    let ?m = foldl update (make d) ys
+    let ?s = (↑scale : α)
+    let ?error = ↑value ?m - ?s ⋅ exact (make d) 0 ys
+    let ?window = (↑(2 ^ ⌈log₂ d⌉) : α)
+    have scaled: |?error| ≤ (↑divisor ?m : α)
+      by (rule exact_fold) auto
+    have min ⌈log₂ d⌉ (log 2 (Suc (length ys))) ≤ ⌈log₂ d⌉
+      by (rule min_le_left)
+    then have divisor ?m ≤ 2 ^ ⌈log₂ d⌉
+      using divisor_schedule[of d ys] power_le_power[of 2 (min ⌈log₂ d⌉ (log 2 (Suc (length ys)))) (⌈log₂ d⌉)]
+      by simp
+    then have (↑divisor ?m : α) ≤ ?window
+      by (rule cast_monotone)
+    then have bound: |?error| ≤ ?window
+      using scaled
+      by arith
+    have positive: 0 < ?s
+      using cast_positive[of scale]
+      by simp
+    then have nonzero: ?s ≠ 0
+      by arith
+    have ↑value ?m / ?s - exact (make d) 0 ys = ?error / ?s
+      using nonzero
+      by field
+    moreover have |?error / ?s| = |?error| / ?s
+      using positive
+      by (rule abs_fraction_positive)
+    moreover have cancel: ?window / ?s ⋅ ?s = ?window
+      using nonzero
+      by field
+    moreover have |?error| / ?s ≤ ?window / ?s
+      using bound
+      by (simp only: fraction_le_iff[OF positive] cancel)
+    ultimately show ?thesis
+      by simp
+  qed
+end

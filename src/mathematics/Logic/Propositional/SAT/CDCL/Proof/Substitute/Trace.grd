@@ -1,0 +1,495 @@
+/// Reading back the proof hints written by the in-place clause
+/// rewrite. A changed literal cites its binary implication. A false
+/// literal that did not change cites its root unit.
+theory Logic.Propositional.SAT.CDCL.Proof.Substitute.Trace where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Update
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Proof.Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Marks
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+import Logic.Propositional.SAT.CDCL.Arena.Slots as Slots
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Coverage
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Models
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Load.Normalise
+open import Logic.Propositional.SAT.CDCL.Proof.Substitute.Implications
+open import Logic.Propositional.SAT.CDCL.Proof.Substitute.Reasons
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+section One step
+
+/// A mark with the target's own sign means that this exact target
+/// already occurs in the written prefix.
+lemma target_written:
+  assumes ready: rewrite_invariant n a r j k c ms
+      and listed: prefix_marks a r j ms
+      and same: default 0 (Array.get ms (variable t)) = sign_mark t
+    shows t ∈ take j (Arena.literals a r)
+proof -
+  have nonzero: mark_of ms (variable t) ≠ 0
+    using same sign_mark_nonzero[of t]
+    by (simp add: mark_of.def)
+  obtain l where present: l ∈ take j (Arena.literals a r)
+             and equal: variable l = variable t
+    using nonzero listed
+    by (auto simp: prefix_marks.def)
+  have signed: sign_mark l = sign_mark t
+    using ready present equal same
+    by (auto simp: rewrite_invariant.def)
+  show ?thesis
+    using sign_mark_same[OF equal signed] present
+    by simp
+qed
+
+/// Hints are accumulated in reverse order. An open target needs
+/// only its implication when changed, even if it is a duplicate.
+def push_hint : (ℕ → ℕ) → Array.array truth → Array.array ℕ → Array.array ℕ →
+    ℕ → list ℕ → list ℕ where
+  push_hint f vs us ids l hs =
+    if needs_hint f vs l then rewrite_hint f us ids l # hs else hs
+
+/// A replaced literal has an open target, so the rewriting pass
+/// cannot append both kinds of hint for that literal.
+lemma push_hint_step:
+  assumes open_target: f l ≠ l ⇒ truth_at vs (f l) = Unassigned
+      and more: rest = (if f l == l then hs else (implication ids l - 1) # hs)
+    shows push_hint f vs us ids l hs =
+      (if truth_at vs (f l) == Fails then default 0 (Array.get us (variable (f l))) # rest else rest)
+proof (cases f l = l)
+  case True
+  show ?thesis
+    using True more
+    by (simp add: push_hint.def needs_hint.def rewrite_hint.def)
+next
+  case False
+  show ?thesis
+    using False open_target[OF False] more
+    by (simp add: push_hint.def needs_hint.def rewrite_hint.def)
+qed
+
+/// After reading one literal the pass either sets the satisfaction
+/// flag, explains a false or previously written target, or appends a
+/// new target. The last two cases use the same rule for hints.
+lemma trace_step:
+  assumes ready: rewrite_invariant n a r j k (Suc c) ms
+      and marked: prefix_marks a r j ms
+      and read: l = Arena.literal a r k
+      and image: t = target component ids l
+      and open_target: t ≠ l ⇒ truth_at vs t = Unassigned
+      and pushed_hint: hints = push_hint (target component ids) vs us ids l hs
+    shows (∃hs1 found1.
+        (found1 = True ∨ found1 = found ∧ hs1 = hints ∧
+          (truth_at vs t = Fails ∨ t ∈ take j (Arena.literals a r))) ∧
+        rewrite_from (Suc c) a vs us component ids ms r k j hs found =
+          rewrite_from c a vs us component ids ms r (Suc k) j hs1 found1) ∨
+      default 0 (Array.get ms (variable t)) = 0 ∧
+        rewrite_from (Suc c) a vs us component ids ms r k j hs found =
+          rewrite_from c (Arena.set_literal a r j t) vs us component ids
+            (Array.set ms (variable t) (sign_mark t)) r (Suc k) (Suc j) hints found
+proof -
+  let ?m = default 0 (Array.get ms (variable t))
+  let ?more = if t == l then hs else (implication ids l - 1) # hs
+  let ?unit = default 0 (Array.get us (variable t))
+  have free: target component ids l ≠ l ⇒ truth_at vs (target component ids l) = Unassigned
+    using image open_target
+    by simp
+  have pushed: hints = (if truth_at vs t == Fails then ?unit # ?more else ?more)
+    using push_hint_step[OF free, where hs = hs and ids = ids and us = us and rest = ?more]
+      image pushed_hint
+    by simp
+  show ?thesis
+  proof (cases (truth_at vs t == Holds || notb (?m == 0 || ?m == sign_mark t)))
+    case True
+    have run: rewrite_from (Suc c) a vs us component ids ms r k j hs found =
+        rewrite_from c a vs us component ids ms r (Suc k) j ?more True
+      using True read image
+      by simp
+    show ?thesis
+      using run
+      by blast
+  next
+    case False
+    have unmarked: (?m == 0 || ?m == sign_mark t) = True
+      using False
+      by (cases (?m == 0 || ?m == sign_mark t); simp)
+    have unheld: (truth_at vs t == Holds) = False
+      using False
+      by (cases (truth_at vs t == Holds); simp)
+    show ?thesis
+    proof (cases (truth_at vs t == Fails))
+      case True
+      have run: rewrite_from (Suc c) a vs us component ids ms r k j hs found =
+          rewrite_from c a vs us component ids ms r (Suc k) j hints found
+        using unheld unmarked True read image pushed
+        by simp
+      have failed: truth_at vs t = Fails
+        using True
+        by simp
+      show ?thesis
+        using run failed
+        by blast
+    next
+      case False
+      note unfailed = False
+      show ?thesis
+      proof (cases (?m == sign_mark t))
+        case True
+        have run: rewrite_from (Suc c) a vs us component ids ms r k j hs found =
+            rewrite_from c a vs us component ids ms r (Suc k) j hints found
+          using unheld unmarked unfailed True read image pushed
+          by simp
+        have same: ?m = sign_mark t
+          using True
+          by simp
+        show ?thesis
+          using run target_written[OF ready marked same]
+          by blast
+      next
+        case False
+        have clear: ?m = 0
+          using unmarked False
+          by (cases (?m == 0); simp)
+        have run: rewrite_from (Suc c) a vs us component ids ms r k j hs found =
+            rewrite_from c (Arena.set_literal a r j t) vs us component ids
+              (Array.set ms (variable t) (sign_mark t)) r (Suc k) (Suc j) hints found
+          using unheld clear unfailed False read image pushed
+          by simp
+        show ?thesis
+          using clear run
+          by blast
+      qed
+    qed
+  qed
+qed
+
+section Reading the whole trace
+
+/// The written prefix survives. Every unread literal contributes
+/// either a false target or a literal of the final clause. The
+/// remaining hints precede the ones already recorded.
+def traced : (ℕ → ℕ) → Array.array truth → Array.array ℕ → Array.array ℕ →
+    list ℕ → list ℕ → list ℕ → list ℕ → list ℕ → bool → prop where
+  traced f vs us ids prefix unread ks hs hints found =
+    found = False ∧ (∀x. x ∈ prefix ⇒ x ∈ ks) ∧
+    (∀x. x ∈ unread ⇒ truth_at vs (f x) = Fails ∨ f x ∈ ks) ∧
+    hints = reverse [rewrite_hint f us ids x | x ← filter (needs_hint f vs) unread] ++ hs
+
+/// Moving the first unread literal into the processed part puts
+/// its explanation before the earlier hints.
+lemma traced_cons:
+  assumes tail: traced f vs us ids next_prefix ls ks (push_hint f vs us ids l hs) hints found
+      and retained: ∀x. x ∈ prefix ⇒ x ∈ next_prefix
+      and covers: truth_at vs (f l) = Fails ∨ f l ∈ next_prefix
+    shows traced f vs us ids prefix (l # ls) ks hs hints found
+using tail retained covers
+by (cases (needs_hint f vs l); auto simp: traced.def push_hint.def)
+
+/// Writing one new literal does not touch the unread suffix.
+lemma trace_write:
+  assumes ready: rewrite_invariant n a r j k (Suc c) ms
+      and written: b = Arena.set_literal a r j t
+    shows take (Suc j) (Arena.literals b r) = take j (Arena.literals a r) ++ [t] ∧
+      drop (Suc k) (Arena.literals b r) = drop (Suc k) (Arena.literals a r) ∧
+      Arena.size b r = Arena.size a r
+proof -
+  let ?xs = Arena.literals a r
+  have formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+      and below_size: j < Arena.size a r
+      and order: j ≤ k
+    using ready
+    by (auto simp: rewrite_invariant.def)
+  have slot: j < Arena.capacity a r
+    by (rule Layout.slot_below_size[OF formed member below_size])
+  have moved: Arena.literals b r = replace ?xs j t
+    using written Slots.literals_set_literal[OF formed member slot]
+    by simp
+  have below: j < Suc k
+    using order
+    by omega
+  have same: Arena.size b r = Arena.size a r
+    using member written rewrites_set_literal[OF formed member slot, where l = t]
+    by (simp add: rewrites_literals.def)
+  show ?thesis
+    using same moved take_replace_successor[of ?xs j t] below_size drop_replace_below[OF below]
+    by simp
+qed
+
+/// The trace of a rewrite that retains the clause accounts for every
+/// remaining input literal and every hint emitted on its behalf.
+lemma trace_rewrite_from:
+  assumes ready: rewrite_invariant n a r j k c ms
+      and marked: prefix_marks a r j ms
+      and length: k + c = Arena.size a r
+      and codes: ∀l < n + n. target component ids l < n + n
+      and free: ∀l < n + n. target component ids l ≠ l ⇒ truth_at vs (target component ids l) = Unassigned
+      and run: rewrite_from c a vs us component ids ms r k j hs found =
+        (b, marks1, width, hints, False)
+    shows traced (target component ids) vs us ids (take j (Arena.literals a r))
+      (drop k (Arena.literals a r)) (take width (Arena.literals b r)) hs hints found
+using ready marked length run
+proof (induct c arbitrary: a ms k j hs found)
+  case (Zero a1 marks0 k1 j1 hs0 found0)
+  have last: k1 = Arena.size a1 r
+    using Zero.prems(3)
+    by simp
+  have done: drop k1 (Arena.literals a1 r) = []
+    using last drop_length[of (Arena.literals a1 r)]
+    by simp
+  show ?case
+    using done Zero.prems(4)
+    by (auto simp: traced.def)
+next
+  case (Suc c1 a1 marks0 k1 j1 hs0 found0)
+  note valid = Suc.prems(1)
+  note present = Suc.prems(2)
+  note size = Suc.prems(3)
+  note scan = Suc.prems(4)
+  let ?xs = Arena.literals a1 r
+  let ?ys = drop (Suc k1) ?xs
+  let ?front = take j1 ?xs
+  let ?kept = take width (Arena.literals b r)
+  let ?f = target component ids
+  let ?l = Arena.literal a1 r k1
+  let ?t = ?f ?l
+  let ?hs = push_hint ?f vs us ids ?l hs0
+  have code: ?l < n + n
+    by (rule rewrite_invariant_read[OF valid])
+  have code_t: ?t < n + n
+    using codes code
+    by simp
+  have unset: ?t ≠ ?l ⇒ truth_at vs ?t = Unassigned
+    using free code
+    by blast
+  have length: Suc k1 + c1 = Arena.size a1 r
+      and reading: k1 < Arena.size a1 r
+    using size
+    by omega
+  have head: drop k1 ?xs = ?l # ?ys
+    by (rule Layout.drop_literals[OF reading])
+  let ?a = Arena.set_literal a1 r j1 ?t
+  let ?ms = Array.set marks0 (variable ?t) (sign_mark ?t)
+  let ?run = rewrite_from (Suc c1) a1 vs us component ids marks0 r k1 j1 hs0 found0
+  have read: ?l = Arena.literal a1 r k1
+      and target: ?t = target component ids ?l
+      and pushed: ?hs = push_hint ?f vs us ids ?l hs0
+    by simp
+  consider (skip) hs2 found2 where
+      (found2 = True ∨ found2 = found0 ∧ hs2 = ?hs ∧
+        (truth_at vs ?t = Fails ∨ ?t ∈ ?front)) ∧
+      ?run = rewrite_from c1 a1 vs us component ids marks0 r (Suc k1) j1 hs2 found2
+    | (write) default 0 (Array.get marks0 (variable ?t)) = 0 ∧
+      ?run = rewrite_from c1 ?a vs us component ids ?ms r (Suc k1) (Suc j1) ?hs found0
+    using trace_step[OF valid present read target unset pushed, where found = found0]
+    by blast
+  then show ?case
+  proof cases
+    case skip
+    have smaller: rewrite_invariant n a1 r j1 (Suc k1) c1 marks0
+      by (rule rewrite_invariant_skip[OF valid])
+    have continued: rewrite_from c1 a1 vs us component ids marks0 r (Suc k1) j1 hs2 found2 =
+        (b, marks1, width, hints, False)
+      using skip scan
+      by simp
+    have rest: traced ?f vs us ids ?front ?ys ?kept hs2 hints found2
+      by (rule Suc.IH[OF smaller present length continued])
+    have unchanged: found2 = False
+      using rest
+      by (simp add: traced.def)
+    have tail: traced ?f vs us ids ?front ?ys ?kept ?hs hints found0
+        and covers: truth_at vs ?t = Fails ∨ ?t ∈ ?front
+      using unchanged skip rest
+      by auto
+    show ?thesis
+      using traced_cons[OF tail, where prefix = ?front] covers head
+      by simp
+  next
+    case write
+    have clear: default 0 (Array.get marks0 (variable ?t)) = 0
+      using write
+      by simp
+    have smaller: rewrite_invariant n ?a r (Suc j1) (Suc k1) c1 ?ms
+      by (rule rewrite_invariant_write[OF valid code_t clear])
+    have updated: prefix_marks ?a r (Suc j1) ?ms
+      by (rule prefix_marks_write[OF valid present])
+    have prefix: take (Suc j1) (Arena.literals ?a r) = ?front ++ [?t]
+        and suffix: drop (Suc k1) (Arena.literals ?a r) = ?ys
+        and frame: Arena.size ?a r = Arena.size a1 r
+      using trace_write[OF valid, where b = ?a and t = ?t]
+      by simp
+    have rest: Suc k1 + c1 = Arena.size ?a r
+      using frame length
+      by simp
+    have continued: rewrite_from c1 ?a vs us component ids ?ms r (Suc k1) (Suc j1) ?hs found0 =
+        (b, marks1, width, hints, False)
+      using write scan
+      by simp
+    have tail: traced ?f vs us ids (?front ++ [?t]) ?ys ?kept ?hs hints found0
+      using Suc.IH[OF smaller updated rest continued] prefix suffix
+      by simp
+    show ?thesis
+      using traced_cons[OF tail, where prefix = ?front] head
+      by simp
+  qed
+qed
+
+/// Two signs of one variable cannot both have been written since
+/// the final mark would have to record both signs.
+lemma written_consistent:
+  assumes ready: rewrite_invariant n a r j k c ms
+      and listed: l ∈ take j (Arena.literals a r)
+    shows complement l ∉ take j (Arena.literals a r)
+proof
+  assume opposite: complement l ∈ take j (Arena.literals a r)
+  have same: variable (complement l) = variable l
+      and apart: complement l ≠ l
+    using complement_code[of l]
+    by auto
+  have signed: sign_mark (complement l) = sign_mark l
+    using ready listed opposite same
+    by (auto simp: rewrite_invariant.def)
+  show ⊥
+    using sign_mark_same[OF same signed] apart
+    by simp
+qed
+
+/// A retained clause contains precisely the open targets. The marks
+/// certify that it includes no complementary pair.
+lemma written_targets:
+  assumes signed: signed_projection (variables s) f
+      and fits: ∀l. l ∈ ls ⇒ l < variables s + variables s
+      and ready: rewrite_invariant (variables s) b r width k c ms
+      and written: ks = take width (Arena.literals b r)
+      and images: ∀l ← ks. l ∈ [f x | x ← ls]
+      and free: ∀l ← ks. truth_at (values s) l = Unassigned
+      and recorded: ∀l. l ∈ ls ⇒ truth_at (values s) (f l) = Fails ∨ f l ∈ ks
+    shows rewritten_clause s f ls ks
+proof -
+  have kept: f l = l ∧ Trail.value s l = Unassigned ∧ complement l ∉ ks if present: l ∈ ks for l
+  proof -
+    obtain x where listed: x ∈ ls
+               and target: f x = l
+      using images present
+      by (auto simp: all_member list.member_map)
+    have code: x < variables s + variables s
+      using fits listed
+      by simp
+    have fixed: f (f x) = f x
+      using signed code
+      by (simp add: signed_projection.def)
+    have consistent: complement l ∉ ks
+      using written_consistent[OF ready, where l = l] written present
+      by simp
+    show ?thesis
+      using fixed target free present consistent
+      by (auto simp: all_member Trail.value.def truth_at.def)
+  qed
+  show ?thesis
+    using kept recorded
+    by (auto simp: rewritten_clause.def Trail.value.def truth_at.def)
+qed
+
+/// The exact hints written by the substitution pass justify the
+/// prefix retained in the clause's arena slots. The suffix of the
+/// old allocation need not yet have been removed.
+theorem rewrite_from_rup:
+  assumes formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and agree: values_agree s
+      and listed: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and room: variables s ≤ Array.length ms
+      and clear: ∀v. mark_of ms v = 0
+      and signed: signed_projection (variables s) (target component ids)
+      and codes: ∀l < variables s + variables s. target component ids l < variables s + variables s
+      and free: ∀l < variables s + variables s. target component ids l ≠ l ⇒
+        Trail.value s (target component ids l) = Unassigned
+      and stored: stored_implications component ids (arena s) database
+      and explained: ∀l. Trail.value s l = Fails ⇒
+        lookup_clause database (unit_of s (variable l)) = Just [negate_literal (read_literal l)]
+      and available: arena_stored database s
+      and bound: variables s ≤ n
+      and run: rewrite_from (Arena.size (arena s) r) (arena s) (values s) (units s) component ids
+        ms r 0 0 [Arena.identifier (arena s) r] False = (b, marks1, width, hints, False)
+    shows rup database (Array.make n Nothing) (Proof.decode (take width (Arena.literals b r))) hints =
+      (True, Array.make n Nothing)
+proof -
+  let ?a = arena s
+  let ?ls = Arena.literals ?a r
+  let ?ks = take width (Arena.literals b r)
+  let ?f = target component ids
+  let ?n = variables s
+  let ?i = Arena.identifier ?a r
+  have unique: distinct ?ls
+      and fits: ∀l. l ∈ ?ls ⇒ l < ?n + ?n
+    using clauses_fit_clause[OF fit listed live]
+    by auto
+  have ready: rewrite_invariant ?n ?a r 0 0 (Arena.size ?a r) ms
+    by (rule rewrite_invariant_start[OF formed listed room fits])
+  have marked: prefix_marks ?a r 0 ms
+    using clear
+    by (simp add: prefix_marks.def)
+  have unset: ∀l < ?n + ?n. ?f l ≠ l ⇒ truth_at (values s) (?f l) = Unassigned
+    using free
+    by (simp add: Trail.value.def truth_at.def)
+  have length: 0 + Arena.size ?a r = Arena.size ?a r
+    by simp
+  have records: ∀l. l ∈ ?ls ⇒ truth_at (values s) (?f l) = Fails ∨ ?f l ∈ ?ks
+      and order: hints = reverse [rewrite_hint ?f (units s) ids l |
+        l ← filter (needs_hint ?f (values s)) ?ls] ++ [?i]
+    using trace_rewrite_from[OF ready marked length codes unset run]
+    by (simp add: traced.def)
+  have images: ∀l ← ?ks. l ∈ [?f x | x ← ?ls]
+      and unassigned: ∀l ← ?ks. truth_at (values s) l = Unassigned
+    using rewrite_clause_targets[OF formed listed room clear fits codes run]
+    by auto
+  have final: rewrite_invariant ?n b r width (0 + Arena.size ?a r) 0 marks1
+    using rewrite_from_invariant[OF ready codes run]
+    by simp
+  have written: ?ks = take width (Arena.literals b r)
+    by simp
+  have result: rewritten_clause s ?f ?ls ?ks
+    by (rule written_targets[OF signed fits final written images unassigned records])
+  have remaining: ∀k. k ∈ ?ks ⇒ k < ?n + ?n
+    using final
+    by (simp add: rewrite_invariant.def)
+  have replaced: ∀l. l ∈ ?ls ⇒ ?f l ≠ l ⇒ Trail.value s (?f l) = Unassigned
+    using free fits
+    by blast
+  obtain cs where found: lookup_clause database ?i = Just cs
+              and members: ∀x. x ∈ cs ⇔ x ∈ Proof.decode ?ls
+    using arena_stored_members[OF available listed live]
+    by auto
+  show ?thesis
+    using rewritten_rup[OF agree signed codes replaced stored explained found members unique fits
+      remaining bound result] order
+    by simp
+qed

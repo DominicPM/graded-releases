@@ -1,0 +1,1282 @@
+/// Loading a clause keeps the engine checked.
+///
+/// Loading a clause
+/// ([`load_clause`][`Logic.Propositional.SAT.CDCL.State.Clauses.load_clause`])
+/// at the root level normalises it
+/// ([`theory@Logic.Propositional.SAT.CDCL.Proof.Load.Normalise`]) and then
+/// deletes it when it is satisfied, derives the empty clause when every
+/// literal is false, derives and places its kept literals in its place when
+/// it changed, and places it as it is otherwise. The store holds the clause
+/// under its identifier `i`, which no live clause and no unit of an assigned
+/// variable carries ([`identifiers_outside`]): deleting it keeps the live
+/// clauses and the root units stored ([`delete_input_checked`]), and placing
+/// a clause under an identifier the store holds it under keeps the log
+/// checked ([`place_checked`]). So loading keeps the log checked, with a store
+/// that agrees on every other identifier it held ([`load_clause_checked`]),
+/// and keeps the invariants of the search, the root level, clear marks and
+/// assigned variables without reasons ([`load_clause_search`]).
+///
+/// Every result holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Proof.Load.Clause where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Proof.Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Marks
+import Logic.Propositional.SAT.CDCL.Arena.Allocation as Allocation
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Delete
+open import Logic.Propositional.SAT.CDCL.Proof.Learn
+open import Logic.Propositional.SAT.CDCL.Proof.Load.Normalise
+open import Logic.Propositional.SAT.CDCL.Proof.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses as Clauses
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+
+/// Identifiers.
+section Identifiers
+
+/// The identifiers of the live clauses of the arena and the unit
+/// identifiers of the assigned variables lie outside the range from `lo`
+/// below `hi`. While the input clauses are loaded, the range is that of the
+/// input clauses still to be loaded, which the store holds.
+def identifiers_outside : ℕ → ℕ → solver τ γ → prop where
+  identifiers_outside lo hi s =
+    (∀c. c ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) c) ⇒
+        Arena.identifier (arena s) c < lo ∨ hi ≤ Arena.identifier (arena s) c) ∧
+    ∀k. Trail.value s k ≠ Unassigned ⇒ unit_of s (variable k) < lo ∨ hi ≤ unit_of s (variable k)
+
+/// **Logging the deletion of an identifier that no live clause and no root
+/// unit carries keeps the log checked**, with the store that has forgotten
+/// it: the live clauses and the root units stay stored. Unlike
+/// [`delete_checked`][`Logic.Propositional.SAT.CDCL.Proof.Delete.delete_checked`],
+/// the store may hold a unit clause under the identifier, as it does for a
+/// satisfied unit input clause.
+lemma delete_input_checked:
+  assumes checked: checked_log n clauses database s
+      and unused: ∀c. c ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) c) ⇒
+        Arena.identifier (arena s) c ≠ k
+      and no_unit: ∀q < assigned s. unit_of s (variable (trail_at s q)) ≠ k
+    shows checked_log n clauses (delete_clauses database [k]) (with_log (Proof.add_deletion (log s) [k]) s)
+proof -
+  let ?a = arena s
+  let ?t = with_log (Proof.add_deletion (log s) [k]) s
+  let ?database = delete_clauses database [k]
+  have replayed: replays n clauses (log s) database
+   and fresh: next_id s = Array.length database
+   and entries: variables s ≤ Array.length (units s)
+   and stored: units_stored database s
+   and listed: arena_stored database s
+   and apart: identifiers_apart ?a
+    using checked
+    by (auto simp: checked_log.def)
+  have listed_t: arena_stored ?database ?t
+  proof -
+    have each: stores_clause ?database (Arena.identifier ?a c) (Proof.decode (Arena.literals ?a c))
+        if listed_c: c ∈ Layout.references ?a
+       and live_c: ¬lift (Arena.garbage ?a c) for c
+    proof -
+      have outside: Arena.identifier ?a c ∉ [k]
+        using unused listed_c live_c
+        by auto
+      have held: stores_clause database (Arena.identifier ?a c) (Proof.decode (Arena.literals ?a c))
+        using listed listed_c live_c
+        by (simp add: arena_stored.def)
+      show ?thesis
+        by (rule stores_clause_delete[OF held outside])
+    qed
+    show ?thesis
+      using each
+      by (simp add: arena_stored.def)
+  qed
+  have retained: lookup_clause ?database (unit_of s (variable (trail_at s q))) =
+      lookup_clause database (unit_of s (variable (trail_at s q)))
+      if position: q < assigned s for q
+  proof -
+    have unit_of s (variable (trail_at s q)) ∉ [k]
+      using no_unit position
+      by auto
+    then show ?thesis
+      by (rule lookup_clause_delete_other)
+  qed
+  have stored_t: units_stored ?database ?t
+    using stored retained
+    by (simp add: units_stored.def let_in.def trail_at.def level_of.def reason_of.def unit_of.def)
+  have replayed_t: replays n clauses (Proof.add_deletion (log s) [k]) ?database
+    by (rule add_deletion_replays[OF replayed])
+  show ?thesis
+    using replayed_t fresh entries stored_t listed_t apart
+    by (simp add: checked_log.def)
+qed
+
+/// Placing.
+section Placing
+
+/// **Placing distinct unassigned codes of the variables under an identifier
+/// that the store holds them under and that no live clause carries keeps the
+/// log checked**: the empty clause changes nothing the log reads, a unit
+/// clause is asserted with its identifier as its unit
+/// ([`assert_unit_checked`][`Logic.Propositional.SAT.CDCL.Proof.Learn.assert_unit_checked`]),
+/// and a longer clause is stored
+/// ([`store_checked`][`Logic.Propositional.SAT.CDCL.Proof.Learn.store_checked`]).
+lemma place_checked:
+  assumes checked: checked_log n clauses database s
+      and invariant: engine_invariant s
+      and codes: ∀m. m ∈ ls ⇒ m < variables s + variables s
+      and unset: ∀m. m ∈ ls ⇒ Trail.value s m = Unassigned
+      and held: lookup_clause database k = Just (Proof.decode ls)
+      and unused: ∀c. c ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) c) ⇒
+        Arena.identifier (arena s) c ≠ k
+    shows checked_log n clauses database (place s k ls)
+proof (cases ls)
+  case Nil
+  show ?thesis
+    using Nil checked
+    by (simp add: place.def checked_log.def units_stored.def arena_stored.def trail_at.def level_of.def
+      reason_of.def unit_of.def)
+next
+  case (Cons l rest)
+  note shape = Cons
+  have code: l < variables s + variables s
+      and free: Trail.value s l = Unassigned
+    using shape codes unset
+    by auto
+  have consistent: trail_consistent s
+      and laid: Layout.well_formed (arena s)
+    using invariant
+    by (auto simp: engine_invariant.def trail_invariant.def)
+  show ?thesis
+  proof (cases rest)
+    case Nil
+    have recorded: lookup_clause database k = Just [read_literal l]
+      using held shape Nil
+      by (simp add: Proof.decode.def)
+    show ?thesis
+      using shape Nil assert_unit_checked[OF checked consistent code free recorded]
+      by (simp add: place.def let_in.def)
+  next
+    case (Cons m more)
+    obtain t r where stored: store s k False 0 ls = (t, r)
+      by (cases (store s k False 0 ls); auto)
+    have checked_t: checked_log n clauses database t
+      by (rule store_checked[OF checked laid stores_clause_lookup[OF held] unused stored])
+    show ?thesis
+      using shape Cons stored checked_t
+      by (simp add: place.def)
+  qed
+qed
+
+/// Loading.
+section Loading
+
+/// Loading a clause at the root level of an engine with the invariants of
+/// the search, clear marks and no reasons for its assigned variables
+/// unfolds to one of four outcomes, after clearing the marks normalising
+/// set: the clause is satisfied and deleted, every literal is false and the
+/// empty clause is derived, the clause changed and its kept literals are
+/// derived and placed in its place, or it is placed as it is. In each the
+/// kept literals are distinct unassigned codes of the clause
+/// ([`normalise_kept`]), justified by reverse unit propagation along the
+/// hints ([`normalise_rup`]).
+lemma load_clause_cases:
+  assumes ready: search_invariant s
+      and clear: marks_clear s
+      and codes: ∀x. x ∈ ls ⇒ x < variables s + variables s
+      and consistent_engine: inconsistent s = False
+  obtains ms retained hints changed satisfied
+    where normalise ls (values s) (units s) (marks s) [] [] False False = (ms, retained, hints, changed, satisfied)
+      and satisfied = True ⇒
+        load_clause s i ls = with_log (Proof.add_deletion (log s) [i]) (with_marks (clear_marks ls ms) s)
+      and satisfied = False ⇒ distinct retained ∧ ∀y. y ∈ retained ⇒ y ∈ ls ∧ Trail.value s y = Unassigned
+      and satisfied = False ⇒ retained = [] ⇒
+        load_clause s i ls = with_inconsistent True (with_next_id (Suc (next_id s))
+          (with_log (Proof.add_derived (log s) (next_id s) [] (hints ++ [i])) (with_marks (clear_marks ls ms) s)))
+      and satisfied = False ⇒ retained ≠ [] ⇒ changed = True ⇒
+        load_clause s i ls = place (with_next_id (Suc (next_id s))
+          (with_log (Proof.add_deletion (Proof.add_derived (log s) (next_id s) retained (hints ++ [i])) [i])
+            (with_marks (clear_marks ls ms) s))) (next_id s) retained
+      and satisfied = False ⇒ retained ≠ [] ⇒ changed = False ⇒
+        retained = ls ∧ load_clause s i ls = place (with_marks (clear_marks ls ms) s) i ls
+proof -
+  obtain ms retained hints changed satisfied
+    where normalised: normalise ls (values s) (units s) (marks s) [] [] False False =
+      (ms, retained, hints, changed, satisfied)
+    by (cases (normalise ls (values s) (units s) (marks s) [] [] False False)) auto
+  have idle: idle_invariant s
+    using ready
+    by (simp add: search_invariant.def)
+  have room: variables s ≤ Array.length (marks s)
+    using idle
+    by (simp add: idle_invariant.def)
+  have sized_each: variable x < Array.length (marks s)
+      if listed: x ∈ ls for x
+  proof -
+    have below: variable x < variables s
+      using code_below[of x (variables s)] codes listed
+      by simp
+    show variable x < Array.length (marks s)
+      by (rule less_le_trans[OF below room])
+  qed
+  have sized: ∀x. x ∈ ls ⇒ variable x < Array.length (marks s)
+    using sized_each
+    by blast
+  have marks_zero: ∀v. mark_of (marks s) v = 0
+    using clear
+    by (simp add: marks_clear.def mark_of.def)
+  have deleted: satisfied = True ⇒
+      load_clause s i ls = with_log (Proof.add_deletion (log s) [i]) (with_marks (clear_marks ls ms) s)
+  proof
+    assume closed: satisfied = True
+    have run_closed: normalise ls (values s) (units s) (marks s) [] [] False False =
+        (ms, retained, hints, changed, True)
+      using normalised closed
+      by simp
+    show load_clause s i ls = with_log (Proof.add_deletion (log s) [i]) (with_marks (clear_marks ls ms) s)
+      using consistent_engine run_closed
+      by (simp add: load_clause.def let_in.def)
+  qed
+  have run_open: normalise ls (values s) (units s) (marks s) [] [] False False =
+      (ms, retained, hints, changed, False)
+      if open_clause: satisfied = False
+    using normalised open_clause
+    by simp
+  have kept_codes: satisfied = False ⇒
+      distinct retained ∧ (∀y. y ∈ retained ⇒ y ∈ ls ∧ Trail.value s y = Unassigned)
+  proof
+    assume open_clause: satisfied = False
+    show distinct retained ∧ (∀y. y ∈ retained ⇒ y ∈ ls ∧ Trail.value s y = Unassigned)
+      using normalise_kept[OF run_open[OF open_clause] sized marks_zero]
+      by (simp add: Trail.value.def)
+  qed
+  have refuted: satisfied = False ⇒ retained = [] ⇒
+      load_clause s i ls = with_inconsistent True (with_next_id (Suc (next_id s))
+        (with_log (Proof.add_derived (log s) (next_id s) [] (hints ++ [i])) (with_marks (clear_marks ls ms) s)))
+  proof intro
+    assume open_clause: satisfied = False
+       and empty: retained = []
+    show load_clause s i ls = with_inconsistent True (with_next_id (Suc (next_id s))
+        (with_log (Proof.add_derived (log s) (next_id s) [] (hints ++ [i])) (with_marks (clear_marks ls ms) s)))
+      using consistent_engine run_open[OF open_clause] empty
+      by (simp add: load_clause.def let_in.def)
+  qed
+  have strengthened: satisfied = False ⇒ retained ≠ [] ⇒ changed = True ⇒
+      load_clause s i ls = place (with_next_id (Suc (next_id s))
+        (with_log (Proof.add_deletion (Proof.add_derived (log s) (next_id s) retained (hints ++ [i])) [i])
+          (with_marks (clear_marks ls ms) s))) (next_id s) retained
+  proof intro
+    assume open_clause: satisfied = False
+       and nonempty: retained ≠ []
+       and differs: changed = True
+    obtain l rest where shaped: retained = l # rest
+      using nonempty
+      by (cases retained) auto
+    show load_clause s i ls = place (with_next_id (Suc (next_id s))
+        (with_log (Proof.add_deletion (Proof.add_derived (log s) (next_id s) retained (hints ++ [i])) [i])
+          (with_marks (clear_marks ls ms) s))) (next_id s) retained
+      using consistent_engine run_open[OF open_clause] differs
+      by (simp add: shaped load_clause.def let_in.def)
+  qed
+  have unchanged: retained = ls ∧ load_clause s i ls = place (with_marks (clear_marks ls ms) s) i ls
+      if open_clause: satisfied = False
+     and nonempty: retained ≠ []
+     and same: changed = False
+  proof -
+    have run_same: normalise ls (values s) (units s) (marks s) [] [] False False = (ms, retained, hints, False, False)
+      using run_open[OF open_clause] same
+      by simp
+    have whole: retained = ls
+      using normalise_unchanged[OF run_same]
+      by simp
+    obtain l rest where shaped: retained = l # rest
+      using nonempty
+      by (cases retained) auto
+    have listed: ls = l # rest
+      using whole shaped
+      by simp
+    show retained = ls ∧ load_clause s i ls = place (with_marks (clear_marks ls ms) s) i ls
+      using consistent_engine run_same whole
+      by (simp add: listed load_clause.def let_in.def)
+  qed
+  show thesis
+    by (rule that[OF normalised deleted kept_codes refuted strengthened unchanged])
+qed
+
+/// No live clause carries the identifier `i` when the identifiers of the
+/// live clauses lie outside the range of `i` alone.
+lemma identifiers_outside_unused:
+  assumes outside: identifiers_outside i (Suc i) s
+    shows ∀c. c ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) c) ⇒
+      Arena.identifier (arena s) c ≠ i
+proof -
+  have each: Arena.identifier (arena s) c ≠ i
+      if listed: c ∈ Layout.references (arena s)
+     and live: ¬lift (Arena.garbage (arena s) c) for c
+  proof -
+    have Arena.identifier (arena s) c < i ∨ Suc i ≤ Arena.identifier (arena s) c
+      using outside listed live
+      by (simp add: identifiers_outside.def)
+    then show ?thesis
+      by omega
+  qed
+  show ?thesis
+    using each
+    by blast
+qed
+
+/// No assigned variable of a consistent trail has the identifier `i` as its
+/// unit when the unit identifiers lie outside the range of `i` alone.
+lemma identifiers_outside_no_unit:
+  assumes consistent: trail_consistent s
+      and outside: identifiers_outside i (Suc i) s
+    shows ∀q < assigned s. unit_of s (variable (trail_at s q)) ≠ i
+proof -
+  have each: unit_of s (variable (trail_at s q)) ≠ i
+      if position: q < assigned s for q
+  proof -
+    have Trail.value s (trail_at s q) ≠ Unassigned
+      using trail_at_holds[OF consistent position]
+      by simp
+    then have unit_of s (variable (trail_at s q)) < i ∨ Suc i ≤ unit_of s (variable (trail_at s q))
+      using outside
+      by (simp add: identifiers_outside.def)
+    then show ?thesis
+      by omega
+  qed
+  show ?thesis
+    using each
+    by blast
+qed
+
+/// Deleting the clause with identifier `i`, after pushing a clause, leaves
+/// every other identifier the store held as it was.
+lemma lookup_clause_delete_push:
+  assumes apart: k ≠ i
+      and inside: k < Array.length database
+    shows lookup_clause (delete_clauses (Array.push database (Just c)) [i]) k = lookup_clause database k
+proof -
+  have absent: k ∉ [i]
+    using apart
+    by simp
+  have lookup_clause (delete_clauses (Array.push database (Just c)) [i]) k =
+      lookup_clause (Array.push database (Just c)) k
+    by (rule lookup_clause_delete_other[OF absent])
+  also have ... = lookup_clause database k
+    by (rule lookup_clause_push_below[OF inside])
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// **Deleting the clause with identifier `i` keeps the log checked** when
+/// no live clause and no unit of an assigned variable carries `i`
+/// ([`delete_input_checked`]); the new store agrees with the old one on
+/// every other identifier.
+lemma delete_input_agreed:
+  assumes checked: checked_log n clauses database s
+      and unused: ∀c. c ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) c) ⇒
+        Arena.identifier (arena s) c ≠ i
+      and no_unit: ∀q < assigned s. unit_of s (variable (trail_at s q)) ≠ i
+    shows ∃store1. checked_log n clauses store1 (with_log (Proof.add_deletion (log s) [i]) s) ∧
+      ∀k. k ≠ i ⇒ k < Array.length database ⇒ lookup_clause store1 k = lookup_clause database k
+proof -
+  have agreed_each: lookup_clause (delete_clauses database [i]) k = lookup_clause database k
+      if apart: k ≠ i for k
+  proof -
+    have absent: k ∉ [i]
+      using apart
+      by simp
+    show ?thesis
+      by (rule lookup_clause_delete_other[OF absent])
+  qed
+  show ?thesis
+    using delete_input_checked[OF checked unused no_unit] agreed_each
+    by blast
+qed
+
+/// **Replacing the clause with identifier `i` by a justified clause keeps
+/// the log checked**: the clause `ls`, justified by reverse unit propagation
+/// along the hints, is derived under the next identifier, `i` is deleted,
+/// and `ls` is placed under the next identifier, when no live clause and no
+/// unit of an assigned variable carries `i` and the literals of `ls` are
+/// unassigned.
+lemma replace_input_checked:
+  assumes checked: checked_log n clauses database s
+      and invariant: engine_invariant s
+      and justified: rup database (Array.make n Nothing) (Proof.decode ls) hints = (True, Array.make n Nothing)
+      and codes: ∀m. m ∈ ls ⇒ m < variables s + variables s
+      and unset: ∀m. m ∈ ls ⇒ Trail.value s m = Unassigned
+      and unused: ∀c. c ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) c) ⇒
+        Arena.identifier (arena s) c ≠ i
+      and no_unit: ∀q < assigned s. unit_of s (variable (trail_at s q)) ≠ i
+      and present: i < Array.length database
+    shows checked_log n clauses (delete_clauses (Array.push database (Just (Proof.decode ls))) [i])
+      (place (with_next_id (Suc (next_id s))
+        (with_log (Proof.add_deletion (Proof.add_derived (log s) (next_id s) ls hints) [i]) s)) (next_id s) ls)
+proof -
+  let ?j = next_id s
+  let ?database = delete_clauses (Array.push database (Just (Proof.decode ls))) [i]
+  let ?d = with_next_id (Suc ?j) (with_log (Proof.add_derived (log s) ?j ls hints) s)
+  let ?t = with_next_id (Suc ?j) (with_log (Proof.add_deletion (Proof.add_derived (log s) ?j ls hints) [i]) s)
+  have listed: arena_stored database s
+   and numbered: next_id s = Array.length database
+    using checked
+    by (auto simp: checked_log.def)
+  have derived: checked_log n clauses (Array.push database (Just (Proof.decode ls))) ?d
+    by (rule derive_checked[OF checked justified])
+  have unused_d: ∀c. c ∈ Layout.references (arena ?d) ⇒ ¬lift (Arena.garbage (arena ?d) c) ⇒
+      Arena.identifier (arena ?d) c ≠ i
+    using unused
+    by simp
+  have no_unit_d: ∀q < assigned ?d. unit_of ?d (variable (trail_at ?d q)) ≠ i
+    using no_unit
+    by (simp add: trail_at.def unit_of.def)
+  have forgotten: checked_log n clauses ?database ?t
+    using delete_input_checked[OF derived unused_d no_unit_d]
+    by (simp add: numbered checked_log.def units_stored.def arena_stored.def trail_at.def
+      level_of.def reason_of.def unit_of.def)
+  have invariant_t: engine_invariant ?t
+    using keeps_engine_invariants[of ?t s] invariant
+    by (simp add: keeps_engine.def)
+  have codes_t: ∀m. m ∈ ls ⇒ m < variables ?t + variables ?t
+    using codes
+    by simp
+  have unset_t: ∀m. m ∈ ls ⇒ Trail.value ?t m = Unassigned
+    using unset
+    by (simp add: Trail.value.def)
+  have fresh: Arena.identifier (arena s) c ≠ ?j
+      if listed_c: c ∈ Layout.references (arena s)
+     and live_c: ¬lift (Arena.garbage (arena s) c) for c
+    using arena_stored_below[OF listed listed_c live_c] numbered
+    by omega
+  have unused_t: ∀c. c ∈ Layout.references (arena ?t) ⇒ ¬lift (Arena.garbage (arena ?t) c) ⇒
+      Arena.identifier (arena ?t) c ≠ ?j
+    using fresh
+    by simp
+  have apart: ?j ≠ i
+    using present numbered
+    by omega
+  have outside_i: ?j ∉ [i]
+    using apart
+    by simp
+  have held_t: lookup_clause ?database ?j = Just (Proof.decode ls)
+    using lookup_clause_delete_other[OF outside_i] numbered
+    by simp
+  show ?thesis
+    by (rule place_checked[OF forgotten invariant_t codes_t unset_t held_t unused_t])
+qed
+
+/// **Placing the literals kept from an open clause keeps the log
+/// checked**: a strengthened clause replaces the clause with identifier `i`
+/// under the next identifier ([`replace_input_checked`]), and an unchanged
+/// one is placed under `i` ([`place_checked`]). The new store agrees with
+/// the old one on every other identifier the old one held.
+lemma place_normalised_checked:
+  assumes checked: checked_log n clauses database s
+      and invariant: engine_invariant s
+      and justified: rup database (Array.make n Nothing) (Proof.decode retained) hints = (True, Array.make n Nothing)
+      and codes: ∀m. m ∈ retained ⇒ m < variables s + variables s
+      and unset: ∀m. m ∈ retained ⇒ Trail.value s m = Unassigned
+      and unused: ∀c. c ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) c) ⇒
+        Arena.identifier (arena s) c ≠ i
+      and no_unit: ∀q < assigned s. unit_of s (variable (trail_at s q)) ≠ i
+      and held: lookup_clause database i = Just (Proof.decode ls)
+      and logged: log s = previous
+      and numbered: next_id s = j
+      and strengthened: changed = True ⇒
+        u = place (with_next_id (Suc j)
+          (with_log (Proof.add_deletion (Proof.add_derived previous j retained hints) [i]) s)) j retained
+      and unchanged: changed = False ⇒ retained = ls ∧ u = place s i ls
+    shows ∃store1. checked_log n clauses store1 u ∧
+      ∀k. k ≠ i ⇒ k < Array.length database ⇒ lookup_clause store1 k = lookup_clause database k
+proof (cases changed)
+  case True
+  let ?database = delete_clauses (Array.push database (Just (Proof.decode retained))) [i]
+  have present: i < Array.length database
+    by (rule lookup_clause_present_bound[OF held])
+  have placed: checked_log n clauses ?database u
+    using replace_input_checked[OF checked invariant justified codes unset unused no_unit present]
+      strengthened[OF True] logged numbered
+    by simp
+  have agreed: ∀k. k ≠ i ⇒ k < Array.length database ⇒ lookup_clause ?database k = lookup_clause database k
+    using lookup_clause_delete_push
+    by blast
+  show ?thesis
+    using placed agreed
+    by blast
+next
+  case False
+  have kept_whole: changed = False
+    using False
+    by simp
+  have whole: retained = ls
+   and named: u = place s i ls
+    using unchanged[OF kept_whole]
+    by auto
+  have held_r: lookup_clause database i = Just (Proof.decode retained)
+    using held whole
+    by simp
+  have placed: checked_log n clauses database (place s i retained)
+    by (rule place_checked[OF checked invariant codes unset held_r unused])
+  show ?thesis
+    using placed named whole
+    by auto
+qed
+
+/// **Loading a clause keeps the log checked**, at the root level of an
+/// engine with the invariants of the search, clear marks and no reasons for
+/// its assigned variables, when the store holds the clause under its
+/// identifier `i`, which no live clause and no unit of an assigned variable
+/// carries ([`identifiers_outside`]): deleting a satisfied clause forgets
+/// `i` ([`delete_input_checked`]), deriving the empty clause pushes it on
+/// the store, and the literals kept from an open clause are placed
+/// ([`place_normalised_checked`]). The new store agrees with the old one on every
+/// other identifier the old one held.
+theorem load_clause_checked:
+  assumes checked: checked_log n clauses database s
+      and ready: search_invariant s
+      and root: level s = 0
+      and unreasoned: ∀k. Trail.value s k ≠ Unassigned ⇒ reason_of s (variable k) = 0
+      and clear: marks_clear s
+      and bound: variables s ≤ n
+      and codes: ∀x. x ∈ ls ⇒ x < variables s + variables s
+      and held: lookup_clause database i = Just (Proof.decode ls)
+      and outside: identifiers_outside i (Suc i) s
+    shows ∃store1. checked_log n clauses store1 (load_clause s i ls) ∧
+      ∀k. k ≠ i ⇒ k < Array.length database ⇒ lookup_clause store1 k = lookup_clause database k
+proof (cases (inconsistent s))
+  case True
+  have loaded: checked_log n clauses database (load_clause s i ls)
+    using True checked
+    by (simp add: load_clause.def)
+  show ?thesis
+    using loaded
+    by blast
+next
+  case False
+  note consistent_engine = False
+  obtain ms retained hints changed satisfied
+    where normalised: normalise ls (values s) (units s) (marks s) [] [] False False =
+        (ms, retained, hints, changed, satisfied)
+      and deleted: satisfied = True ⇒
+        load_clause s i ls = with_log (Proof.add_deletion (log s) [i]) (with_marks (clear_marks ls ms) s)
+      and kept_codes: satisfied = False ⇒ distinct retained ∧ (∀y. y ∈ retained ⇒ y ∈ ls ∧ Trail.value s y = Unassigned)
+      and refuted: satisfied = False ⇒ retained = [] ⇒
+        load_clause s i ls = with_inconsistent True (with_next_id (Suc (next_id s))
+          (with_log (Proof.add_derived (log s) (next_id s) [] (hints ++ [i])) (with_marks (clear_marks ls ms) s)))
+      and strengthened: satisfied = False ⇒ retained ≠ [] ⇒ changed = True ⇒
+        load_clause s i ls = place (with_next_id (Suc (next_id s))
+          (with_log (Proof.add_deletion (Proof.add_derived (log s) (next_id s) retained (hints ++ [i])) [i])
+            (with_marks (clear_marks ls ms) s))) (next_id s) retained
+      and unchanged: satisfied = False ⇒ retained ≠ [] ⇒ changed = False ⇒
+        retained = ls ∧ load_clause s i ls = place (with_marks (clear_marks ls ms) s) i ls
+    by (rule load_clause_cases[OF ready clear codes consistent_engine])
+  let ?s1 = with_marks (clear_marks ls ms) s
+  have invariant: engine_invariant s
+    using ready
+    by (simp add: search_invariant.def idle_invariant.def)
+  have consistent: trail_consistent s
+      and recorded: levels_recorded s
+    using invariant
+    by (auto simp: engine_invariant.def trail_invariant.def)
+  have stored: units_stored database s
+      and numbered: next_id s = Array.length database
+    using checked
+    by (auto simp: checked_log.def)
+  have room: variables s ≤ Array.length (marks s)
+    using ready
+    by (simp add: search_invariant.def idle_invariant.def)
+  have small: variable x < variables s
+      if listed_x: x ∈ ls for x
+    using code_below[of x (variables s)] codes listed_x
+    by simp
+  have sized: ∀x. x ∈ ls ⇒ variable x < Array.length (marks s)
+    using small room
+    by (blast intro: less_le_trans)
+  have below: ∀x. x ∈ ls ⇒ variable x < n
+    using small bound
+    by (blast intro: less_le_trans)
+  have checked_1: checked_log n clauses database ?s1
+    using checked
+    by (simp add: checked_log.def units_stored.def arena_stored.def trail_at.def level_of.def reason_of.def
+      unit_of.def)
+  have invariant_1: engine_invariant ?s1
+    using keeps_engine_invariants[of ?s1 s] invariant
+    by (simp add: keeps_engine.def)
+  have unused_1: ∀c. c ∈ Layout.references (arena ?s1) ⇒ ¬lift (Arena.garbage (arena ?s1) c) ⇒
+      Arena.identifier (arena ?s1) c ≠ i
+    using identifiers_outside_unused[OF outside]
+    by simp
+  have no_unit_1: ∀q < assigned ?s1. unit_of ?s1 (variable (trail_at ?s1 q)) ≠ i
+    using identifiers_outside_no_unit[OF consistent outside]
+    by (simp add: trail_at.def unit_of.def)
+  show ?thesis
+  proof (cases satisfied)
+    case True
+    show ?thesis
+      using delete_input_agreed[OF checked_1 unused_1 no_unit_1] deleted[OF True]
+      by simp
+  next
+    case False
+    have open_clause: satisfied = False
+      using False
+      by simp
+    have kept_listed: ∀y. y ∈ retained ⇒ y ∈ ls ∧ Trail.value s y = Unassigned
+      using kept_codes[OF open_clause]
+      by auto
+    have run_open: normalise ls (values s) (units s) (marks s) [] [] False False =
+        (ms, retained, hints, changed, False)
+      using normalised open_clause
+      by simp
+    have rupped: rup database (Array.make n Nothing) (Proof.decode retained) (hints ++ [i]) =
+        (True, Array.make n Nothing)
+      by (rule normalise_rup[OF consistent recorded root stored unreasoned clear sized below held run_open])
+    show ?thesis
+    proof (cases retained)
+      case Nil
+      have checked_d: checked_log n clauses (Array.push database (Just (Proof.decode retained)))
+          (load_clause s i ls)
+        using refuted[OF open_clause Nil] derive_checked[OF checked_1 rupped] Nil
+        by (simp add: numbered checked_log.def units_stored.def arena_stored.def trail_at.def
+          level_of.def reason_of.def unit_of.def)
+      have agreed: ∀k. k ≠ i ⇒ k < Array.length database ⇒
+          lookup_clause (Array.push database (Just (Proof.decode retained))) k = lookup_clause database k
+        using lookup_clause_push_below
+        by blast
+      show ?thesis
+        using checked_d agreed
+        by blast
+    next
+      case (Cons l rest)
+      have nonempty: retained ≠ []
+        using Cons
+        by simp
+      have codes_r: ∀m. m ∈ retained ⇒ m < variables ?s1 + variables ?s1
+        using kept_listed codes
+        by simp
+      have unset_r: ∀m. m ∈ retained ⇒ Trail.value ?s1 m = Unassigned
+        using kept_listed
+        by (simp add: Trail.value.def)
+      have logged_1: log ?s1 = log s
+        by simp
+      have numbered_1: next_id ?s1 = next_id s
+        by simp
+      show ?thesis
+        by (rule place_normalised_checked[OF checked_1 invariant_1 rupped codes_r unset_r unused_1 no_unit_1 held
+          logged_1 numbered_1 strengthened[OF open_clause nonempty] unchanged[OF open_clause nonempty]])
+    qed
+  qed
+qed
+
+/// The invariants of loading.
+section Loading invariants
+
+/// Placing a clause keeps the marks, the touched variables, the number of
+/// variables, the activity flags, the level and the next identifier.
+lemma place_frame:
+  shows marks (place s k ls) = marks s ∧ touched (place s k ls) = touched s ∧
+    variables (place s k ls) = variables s ∧ active (place s k ls) = active s ∧
+    level (place s k ls) = level s ∧ next_id (place s k ls) = next_id s
+proof (cases ls)
+  case Nil
+  then show ?thesis
+    by (simp add: place.def)
+next
+  case (Cons l rest)
+  obtain b r where allocated: Arena.allocate (arena s) k False 0 ls = (b, r)
+    by (cases (Arena.allocate (arena s) k False 0 ls)) auto
+  show ?thesis
+    using Cons allocated
+    by (cases rest; simp add: place.def assign.def assign_at.def Clauses.store.def let_in.def)
+qed
+
+/// Assigning a literal keeps the value of every literal of another
+/// variable.
+lemma value_assign_other:
+  assumes other: variable k ≠ variable l
+    shows Trail.value (assign_at s l r d) k = Trail.value s k
+proof -
+  have apart: l ≠ k ∧ complement l ≠ k
+    using other complement_code[of l]
+    by auto
+  show ?thesis
+    using apart
+    by (simp add: Trail.value.def assign_at.def let_in.def Array.get_set_other)
+qed
+
+/// Placing a clause of unassigned codes keeps every assigned variable
+/// without a reason: a unit clause assigns its literal with reason `0`.
+lemma place_unreasoned:
+  assumes unreasoned: ∀k. Trail.value s k ≠ Unassigned ⇒ reason_of s (variable k) = 0
+    shows ∀k. Trail.value (place s i ls) k ≠ Unassigned ⇒ reason_of (place s i ls) (variable k) = 0
+proof (cases ls)
+  case Nil
+  then show ?thesis
+    using unreasoned
+    by (simp add: place.def Trail.value.def reason_of.def)
+next
+  case (Cons l rest)
+  note shape = Cons
+  show ?thesis
+  proof (cases rest)
+    case Nil
+    let ?t = assign_at s l 0 (level s)
+    have own: reason_of ?t (variable l) = 0
+    proof (cases (variable l < Array.length (reasons s)))
+      case True
+      then show ?thesis
+        by (simp add: reason_of.def assign_at.def let_in.def)
+    next
+      case False
+      have outside: Array.length (reasons s) ≤ variable l
+        using False
+        by omega
+      have Array.get (Array.set (reasons s) (variable l) 0) (variable l) = Nothing
+        using outside Array.get_none_iff[of (Array.set (reasons s) (variable l) 0) (variable l)]
+        by simp
+      then show ?thesis
+        by (simp add: reason_of.def assign_at.def let_in.def)
+    qed
+    have others: reason_of ?t v = reason_of s v
+        if apart: v ≠ variable l for v
+    proof -
+      have flipped: variable l ≠ v
+      proof
+        assume equal: variable l = v
+        show ⊥
+          using apart equal
+          by blast
+      qed
+      show reason_of ?t v = reason_of s v
+        by (simp add: flipped reason_of.def assign_at.def let_in.def Array.get_set_other)
+    qed
+    have each: reason_of ?t (variable k) = 0
+        if assigned_k: Trail.value ?t k ≠ Unassigned for k
+    proof (cases (variable k = variable l))
+      case True
+      then show ?thesis
+        using own
+        by simp
+    next
+      case False
+      have same_value: Trail.value ?t k = Trail.value s k
+        by (rule value_assign_other[OF False])
+      have Trail.value s k ≠ Unassigned
+      proof
+        assume unset: Trail.value s k = Unassigned
+        have Trail.value ?t k = Unassigned
+          using unset
+          by (simp add: same_value)
+        then show ⊥
+          using assigned_k
+          by blast
+      qed
+      then show ?thesis
+        using unreasoned others[OF False]
+        by simp
+    qed
+    show ?thesis
+      using shape Nil each
+      by (simp add: place.def assign.def let_in.def Trail.value.def reason_of.def)
+  next
+    case (Cons m more)
+    obtain t r where stored: store s i False 0 ls = (t, r)
+      by (cases (store s i False 0 ls); auto)
+    have same: values t = values s ∧ reasons t = reasons s
+      using store_fields[OF stored]
+      by simp
+    show ?thesis
+      using shape Cons stored same unreasoned
+      by (simp add: place.def Trail.value.def reason_of.def)
+  qed
+qed
+
+/// **Loading a clause keeps the invariants of the search**, at the root
+/// level of an engine with clear marks and no reasons for its assigned
+/// variables, together with the root level, the clear marks, the assigned
+/// variables without reasons, the number of variables and the activity
+/// flags: normalising clears the marks it set ([`normalise_marks`]), and the
+/// clause placed is of distinct unassigned codes
+/// ([`place_search`][`Logic.Propositional.SAT.CDCL.Search.Invariants.place_search`]).
+theorem load_clause_search:
+  assumes ready: search_invariant s
+      and root: level s = 0
+      and unreasoned: ∀k. Trail.value s k ≠ Unassigned ⇒ reason_of s (variable k) = 0
+      and clear: marks_clear s
+      and codes: ∀x. x ∈ ls ⇒ x < variables s + variables s
+    shows search_invariant (load_clause s i ls) ∧ level (load_clause s i ls) = 0 ∧
+      marks_clear (load_clause s i ls) ∧
+      (∀k. Trail.value (load_clause s i ls) k ≠ Unassigned ⇒ reason_of (load_clause s i ls) (variable k) = 0) ∧
+      variables (load_clause s i ls) = variables s ∧ active (load_clause s i ls) = active s
+proof (cases (inconsistent s))
+  case True
+  show ?thesis
+    using True ready root unreasoned clear
+    by (simp add: load_clause.def)
+next
+  case False
+  obtain ms retained hints changed satisfied
+    where normalised: normalise ls (values s) (units s) (marks s) [] [] False False =
+        (ms, retained, hints, changed, satisfied)
+      and deleted: satisfied = True ⇒
+        load_clause s i ls = with_log (Proof.add_deletion (log s) [i]) (with_marks (clear_marks ls ms) s)
+      and kept_codes: satisfied = False ⇒ distinct retained ∧ (∀y. y ∈ retained ⇒ y ∈ ls ∧ Trail.value s y = Unassigned)
+      and refuted: satisfied = False ⇒ retained = [] ⇒
+        load_clause s i ls = with_inconsistent True (with_next_id (Suc (next_id s))
+          (with_log (Proof.add_derived (log s) (next_id s) [] (hints ++ [i])) (with_marks (clear_marks ls ms) s)))
+      and strengthened: satisfied = False ⇒ retained ≠ [] ⇒ changed = True ⇒
+        load_clause s i ls = place (with_next_id (Suc (next_id s))
+          (with_log (Proof.add_deletion (Proof.add_derived (log s) (next_id s) retained (hints ++ [i])) [i])
+            (with_marks (clear_marks ls ms) s))) (next_id s) retained
+      and unchanged: satisfied = False ⇒ retained ≠ [] ⇒ changed = False ⇒
+        retained = ls ∧ load_clause s i ls = place (with_marks (clear_marks ls ms) s) i ls
+    by (rule load_clause_cases[OF ready clear codes False])
+  let ?s1 = with_marks (clear_marks ls ms) s
+  have cleared: marks_clear ?s1
+  proof -
+    have each: mark_of (clear_marks ls ms) v = 0
+        for v
+    proof -
+      have mark_of ms v = mark_of (marks s) v ∨ ∃l. l ∈ ls ∧ variable l = v
+        by (rule normalise_marks[OF normalised])
+      then have mark_of ms v = 0 ∨ ∃l. l ∈ ls ∧ variable l = v
+        using clear
+        by (auto simp: marks_clear.def mark_of.def)
+      then show ?thesis
+        by (rule mark_of_clear_marks)
+    qed
+    show ?thesis
+      using each
+      by (simp add: marks_clear.def mark_of.def)
+  qed
+  have sized: Array.length (clear_marks ls ms) = Array.length (marks s)
+    using clear_marks_length[of ls ms] normalise_marks_length[OF normalised]
+    by simp
+  have engine: search_invariant t ∧ level t = 0 ∧ marks_clear t ∧
+      (∀k. Trail.value t k ≠ Unassigned ⇒ reason_of t (variable k) = 0) ∧ variables t = variables s ∧
+      active t = active s
+      if same: keeps_engine t s
+     and marked: marks t = clear_marks ls ms
+     and untouched: touched t = touched s for t
+  proof -
+    have long: Array.length (marks t) = Array.length (marks s)
+      using marked sized
+      by simp
+    have ready_t: search_invariant t
+      by (rule keeps_engine_search[OF same long untouched ready])
+    show ?thesis
+      using ready_t same marked cleared root unreasoned
+      by (simp add: keeps_engine.def marks_clear.def Trail.value.def reason_of.def)
+  qed
+  have placed: search_invariant (place t k retained) ∧ level (place t k retained) = 0 ∧
+      marks_clear (place t k retained) ∧
+      (∀m. Trail.value (place t k retained) m ≠ Unassigned ⇒ reason_of (place t k retained) (variable m) = 0) ∧
+      variables (place t k retained) = variables s ∧ active (place t k retained) = active s
+      if same: keeps_engine t s
+     and marked: marks t = clear_marks ls ms
+     and untouched: touched t = touched s
+     and open_clause: satisfied = False for t k
+  proof -
+    have ready_t: search_invariant t
+      and level_t: level t = 0
+      and clear_t: marks_clear t
+      and unreasoned_t: ∀m. Trail.value t m ≠ Unassigned ⇒ reason_of t (variable m) = 0
+      and counted_t: variables t = variables s
+      and active_t: active t = active s
+      using engine[OF same marked untouched]
+      by auto
+    have unique: distinct retained
+      and kept_listed: ∀y. y ∈ retained ⇒ y ∈ ls ∧ Trail.value s y = Unassigned
+      using kept_codes[OF open_clause]
+      by auto
+    have codes_t: ∀m. m ∈ retained ⇒ m < variables t + variables t
+      using kept_listed codes counted_t
+      by auto
+    have unset_t: ∀m. m ∈ retained ⇒ Trail.value t m = Unassigned
+      using kept_listed same
+      by (auto simp: keeps_engine.def Trail.value.def)
+    show ?thesis
+      using place_search[OF ready_t level_t unique codes_t unset_t, of k] place_frame[of t k retained]
+        place_unreasoned[OF unreasoned_t, of k retained] level_t clear_t counted_t active_t
+      by (simp add: marks_clear.def)
+  qed
+  show ?thesis
+  proof (cases satisfied)
+    case True
+    show ?thesis
+      using deleted[OF True] engine[of (with_log (Proof.add_deletion (log s) [i]) ?s1)]
+      by (simp add: keeps_engine.def)
+  next
+    case False
+    have open_clause: satisfied = False
+      using False
+      by simp
+    show ?thesis
+    proof (cases retained)
+      case Nil
+      let ?t = with_inconsistent True (with_next_id (Suc (next_id s))
+        (with_log (Proof.add_derived (log s) (next_id s) [] (hints ++ [i])) ?s1))
+      show ?thesis
+        using refuted[OF open_clause Nil] engine[of ?t]
+        by (simp add: keeps_engine.def)
+    next
+      case (Cons l rest)
+      have nonempty: retained ≠ []
+        using Cons
+        by simp
+      show ?thesis
+      proof (cases changed)
+        case True
+        let ?t = with_next_id (Suc (next_id s))
+          (with_log (Proof.add_deletion (Proof.add_derived (log s) (next_id s) retained (hints ++ [i])) [i]) ?s1)
+        have named: load_clause s i ls = place ?t (next_id s) retained
+          using strengthened[OF open_clause nonempty True]
+          by simp
+        show ?thesis
+          using named placed[of ?t (next_id s)] open_clause
+          by (simp add: keeps_engine.def)
+      next
+        case False
+        have kept_whole: changed = False
+          using False
+          by simp
+        have named: load_clause s i ls = place ?s1 i retained
+          using unchanged[OF open_clause nonempty kept_whole]
+          by simp
+        show ?thesis
+          using named placed[of ?s1 i] open_clause
+          by (simp add: keeps_engine.def)
+      qed
+    qed
+  qed
+qed
+
+/// Identifiers outside a range lie outside every range within it.
+lemma identifiers_outside_narrow:
+  assumes outside: identifiers_outside lo hi s
+      and narrower: lo ≤ lo'
+      and shorter: hi' ≤ hi
+    shows identifiers_outside lo' hi' s
+proof -
+  have live: Arena.identifier (arena s) c < lo' ∨ hi' ≤ Arena.identifier (arena s) c
+      if listed_c: c ∈ Layout.references (arena s)
+     and live_c: ¬lift (Arena.garbage (arena s) c) for c
+  proof -
+    have Arena.identifier (arena s) c < lo ∨ hi ≤ Arena.identifier (arena s) c
+      using outside listed_c live_c
+      by (simp add: identifiers_outside.def)
+    then show ?thesis
+      using narrower shorter
+      by omega
+  qed
+  have unit: unit_of s (variable k) < lo' ∨ hi' ≤ unit_of s (variable k)
+      if assigned_k: Trail.value s k ≠ Unassigned for k
+  proof -
+    have unit_of s (variable k) < lo ∨ hi ≤ unit_of s (variable k)
+      using outside assigned_k
+      by (simp add: identifiers_outside.def)
+    then show ?thesis
+      using narrower shorter
+      by omega
+  qed
+  show ?thesis
+    using live unit
+    by (simp add: identifiers_outside.def)
+qed
+
+/// Engines with the same values, units and arena have the same identifiers
+/// outside a range.
+lemma identifiers_outside_same:
+  assumes outside: identifiers_outside lo hi s
+      and valued: values t = values s
+      and united: units t = units s
+      and arranged: arena t = arena s
+    shows identifiers_outside lo hi t
+using outside valued united arranged
+by (simp add: identifiers_outside.def Trail.value.def unit_of.def)
+
+/// **Placing a clause under an identifier outside a range keeps the
+/// identifiers outside it**, together with the length of the units: a unit
+/// clause records its identifier as the unit of its variable, and a longer
+/// one is allocated under it.
+lemma place_outside:
+  assumes laid: Layout.well_formed (arena s)
+      and room: variables s ≤ Array.length (units s)
+      and codes: ∀m. m ∈ ls ⇒ m < variables s + variables s
+      and outside: identifiers_outside lo hi s
+      and away: k < lo ∨ hi ≤ k
+    shows identifiers_outside lo hi (place s k ls) ∧ Array.length (units (place s k ls)) = Array.length (units s)
+proof (cases ls)
+  case Nil
+  show ?thesis
+    using Nil outside
+    by (simp add: place.def identifiers_outside.def Trail.value.def unit_of.def)
+next
+  case (Cons l rest)
+  note shape = Cons
+  show ?thesis
+  proof (cases rest)
+    case Nil
+    let ?a = assign s l 0
+    let ?t = with_units (Array.set (units ?a) (variable l) k) ?a
+    have small: variable l < Array.length (units s)
+      using code_below[of l (variables s)] codes shape room
+      by auto
+    have named: place s k ls = ?t
+      using shape Nil
+      by (simp add: place.def let_in.def)
+    have arranged: arena ?t = arena s ∧ units ?a = units s
+      by (simp add: assign.def assign_at.def let_in.def)
+    have own: unit_of ?t (variable l) = k
+      using small arranged
+      by (simp add: unit_of.def)
+    have each: unit_of ?t (variable m) < lo ∨ hi ≤ unit_of ?t (variable m)
+        if assigned_m: Trail.value ?t m ≠ Unassigned for m
+    proof (cases (variable m = variable l))
+      case True
+      then show ?thesis
+        using own away
+        by simp
+    next
+      case False
+      have Trail.value ?t m = Trail.value (assign_at s l 0 (level s)) m
+        by (simp add: assign.def Trail.value.def)
+      also have ... = Trail.value s m
+        by (rule value_assign_other[OF False])
+      finally have same_value: Trail.value ?t m = Trail.value s m
+        by (exact this)
+      have Trail.value s m ≠ Unassigned
+      proof
+        assume unset: Trail.value s m = Unassigned
+        have Trail.value ?t m = Unassigned
+          using unset
+          by (simp add: same_value)
+        then show ⊥
+          using assigned_m
+          by blast
+      qed
+      then have unit_of s (variable m) < lo ∨ hi ≤ unit_of s (variable m)
+        using outside
+        by (simp add: identifiers_outside.def)
+      have flipped: variable l ≠ variable m
+      proof
+        assume equal: variable l = variable m
+        show ⊥
+          using False equal
+          by blast
+      qed
+      show ?thesis
+        using ‹unit_of s (variable m) < lo ∨ hi ≤ unit_of s (variable m)› arranged
+        by (simp add: flipped unit_of.def Array.get_set_other)
+    qed
+    have unfolded: (∀c. c ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) c) ⇒
+          Arena.identifier (arena s) c < lo ∨ hi ≤ Arena.identifier (arena s) c) ∧
+        ∀m. Trail.value s m ≠ Unassigned ⇒ unit_of s (variable m) < lo ∨ hi ≤ unit_of s (variable m)
+      using outside
+      by (simp only: identifiers_outside.def)
+    show ?thesis
+      using named each unfolded arranged
+      by (simp add: identifiers_outside.def)
+  next
+    case (Cons m more)
+    obtain b r where allocated: Arena.allocate (arena s) k False 0 ls = (b, r)
+      by (cases (Arena.allocate (arena s) k False 0 ls)) auto
+    let ?t = with_watches (Watch.connect (watches s) b r) (with_arena b s)
+    have named: place s k ls = ?t
+      using shape Cons allocated
+      by (simp add: place.def Clauses.store.def let_in.def)
+    have references: Layout.references b = Layout.references (arena s) ++ [r]
+      using Allocation.well_formed_allocate[OF laid allocated]
+      by simp
+    have fresh: Arena.identifier b r = k
+      using Allocation.header_allocate[OF allocated]
+      by simp
+    have live: Arena.identifier b c < lo ∨ hi ≤ Arena.identifier b c
+        if listed_c: c ∈ Layout.references b
+       and live_c: ¬lift (Arena.garbage b c) for c
+    proof (cases (c = r))
+      case True
+      then show ?thesis
+        using fresh away
+        by simp
+    next
+      case False
+      have old: c ∈ Layout.references (arena s)
+        using listed_c False references
+        by simp
+      have same: Arena.identifier b c = Arena.identifier (arena s) c ∧
+          Arena.garbage b c = Arena.garbage (arena s) c
+        using Allocation.allocate_old[OF laid allocated old]
+        by (simp add: Arena.garbage.def)
+      show ?thesis
+        using outside old live_c same
+        by (simp add: identifiers_outside.def)
+    qed
+    show ?thesis
+      using named live outside
+      by (simp add: identifiers_outside.def Trail.value.def unit_of.def)
+  qed
+qed
+
+/// **Loading the clause with identifier `i` moves the start of the range
+/// of identifiers outside which the live clauses and units lie past `i`**,
+/// when it ends at or below the next identifier: the clause is placed under
+/// `i` itself or under the next identifier. Loading keeps the end at or
+/// below the next identifier.
+lemma load_clause_outside:
+  assumes ready: search_invariant s
+      and clear: marks_clear s
+      and codes: ∀x. x ∈ ls ⇒ x < variables s + variables s
+      and room: variables s ≤ Array.length (units s)
+      and outside: identifiers_outside i hi s
+      and numbered: hi ≤ next_id s
+    shows identifiers_outside (Suc i) hi (load_clause s i ls) ∧ hi ≤ next_id (load_clause s i ls)
+proof -
+  have narrowed: identifiers_outside (Suc i) hi s
+    by (rule identifiers_outside_narrow[OF outside]; simp)
+  have later: hi ≤ Suc (next_id s)
+    using numbered
+    by omega
+  show ?thesis
+  proof (cases (inconsistent s))
+    case True
+    show ?thesis
+      using True narrowed numbered
+      by (simp add: load_clause.def)
+  next
+    case False
+    obtain ms retained hints changed satisfied
+      where normalise ls (values s) (units s) (marks s) [] [] False False =
+          (ms, retained, hints, changed, satisfied)
+        and deleted: satisfied = True ⇒
+          load_clause s i ls = with_log (Proof.add_deletion (log s) [i]) (with_marks (clear_marks ls ms) s)
+        and kept_codes: satisfied = False ⇒
+          distinct retained ∧ (∀y. y ∈ retained ⇒ y ∈ ls ∧ Trail.value s y = Unassigned)
+        and refuted: satisfied = False ⇒ retained = [] ⇒
+          load_clause s i ls = with_inconsistent True (with_next_id (Suc (next_id s))
+            (with_log (Proof.add_derived (log s) (next_id s) [] (hints ++ [i])) (with_marks (clear_marks ls ms) s)))
+        and strengthened: satisfied = False ⇒ retained ≠ [] ⇒ changed = True ⇒
+          load_clause s i ls = place (with_next_id (Suc (next_id s))
+            (with_log (Proof.add_deletion (Proof.add_derived (log s) (next_id s) retained (hints ++ [i])) [i])
+              (with_marks (clear_marks ls ms) s))) (next_id s) retained
+        and unchanged: satisfied = False ⇒ retained ≠ [] ⇒ changed = False ⇒
+          retained = ls ∧ load_clause s i ls = place (with_marks (clear_marks ls ms) s) i ls
+      by (rule load_clause_cases[OF ready clear codes False])
+    let ?s1 = with_marks (clear_marks ls ms) s
+    have laid: Layout.well_formed (arena s)
+      using ready
+      by (simp add: search_invariant.def idle_invariant.def engine_invariant.def)
+    have placed: identifiers_outside (Suc i) hi (place t k retained) ∧ hi ≤ next_id (place t k retained)
+        if open_clause: satisfied = False
+       and valued: values t = values s
+       and united: units t = units s
+       and arranged: arena t = arena s
+       and counted: variables t = variables s
+       and away: k < Suc i ∨ hi ≤ k
+       and numbered_t: hi ≤ next_id t for t k
+    proof -
+      have codes_t: ∀m. m ∈ retained ⇒ m < variables t + variables t
+        using kept_codes[OF open_clause] codes counted
+        by auto
+      have outside_t: identifiers_outside (Suc i) hi t
+        by (rule identifiers_outside_same[OF narrowed valued united arranged])
+      have room_t: variables t ≤ Array.length (units t)
+        using room counted united
+        by simp
+      have laid_t: Layout.well_formed (arena t)
+        using laid arranged
+        by simp
+      show ?thesis
+        using place_outside[OF laid_t room_t codes_t outside_t away] place_frame[of t k retained] numbered_t
+        by simp
+    qed
+    show ?thesis
+    proof (cases satisfied)
+      case True
+      show ?thesis
+        using deleted[OF True] identifiers_outside_same[OF narrowed] numbered
+        by simp
+    next
+      case False
+      have open_clause: satisfied = False
+        using False
+        by simp
+      show ?thesis
+      proof (cases retained)
+        case Nil
+        show ?thesis
+          using refuted[OF open_clause Nil] identifiers_outside_same[OF narrowed] later
+          by simp
+      next
+        case (Cons l rest)
+        have nonempty: retained ≠ []
+          using Cons
+          by simp
+        show ?thesis
+        proof (cases changed)
+          case True
+          let ?t = with_next_id (Suc (next_id s))
+            (with_log (Proof.add_deletion (Proof.add_derived (log s) (next_id s) retained (hints ++ [i])) [i]) ?s1)
+          have named: load_clause s i ls = place ?t (next_id s) retained
+            using strengthened[OF open_clause nonempty True]
+            by simp
+          have away: next_id s < Suc i ∨ hi ≤ next_id s
+            using numbered
+            by simp
+          have numbered_t: hi ≤ next_id ?t
+            using later
+            by simp
+          have valued_t: values ?t = values s
+            and united_t: units ?t = units s
+            and arranged_t: arena ?t = arena s
+            and counted_t: variables ?t = variables s
+            by auto
+          show ?thesis
+            using named placed[OF open_clause valued_t united_t arranged_t counted_t away numbered_t]
+            by simp
+        next
+          case False
+          have kept_whole: changed = False
+            using False
+            by simp
+          have named: load_clause s i ls = place ?s1 i retained
+            using unchanged[OF open_clause nonempty kept_whole]
+            by simp
+          have away: i < Suc i ∨ hi ≤ i
+            by simp
+          have numbered_1: hi ≤ next_id ?s1
+            using numbered
+            by simp
+          have valued_1: values ?s1 = values s
+            and united_1: units ?s1 = units s
+            and arranged_1: arena ?s1 = arena s
+            and counted_1: variables ?s1 = variables s
+            by auto
+          show ?thesis
+            using named placed[OF open_clause valued_1 united_1 arranged_1 counted_1 away numbered_1]
+            by simp
+        qed
+      qed
+    qed
+  qed
+qed

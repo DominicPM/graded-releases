@@ -1,0 +1,329 @@
+/// Vivification: shortening clauses by propagating the complements of their
+/// literals.
+///
+/// A clause `l₁ ∨ … ∨ lₙ` is vivified (Piette, Hamadi and Saïs, 2008; Luo, Li,
+/// Xiao, Manyà and Lü, 2017) by assuming its literals false one at a time, each
+/// at a new decision level above the root, and propagating every other clause
+/// ([`assume_from`]). Its literals are taken in decreasing order of their
+/// occurrences in the irredundant clauses, ties broken by code
+/// ([`assumed_before`]), and the candidates are vivified in the
+/// lexicographic order of those sequences ([`candidate_schedule`]), as in
+/// CaDiCaL, so that clauses vivified in turn share their first assumptions.
+/// A clause keeps the decision levels of the previous one whose decisions
+/// are the complements of its own first literals ([`reused_levels`]), below
+/// any level at which it is itself the reason of a literal, instead of
+/// assuming them again. Three events shorten it. A
+/// conflict after assuming `l₁, …, lⱼ` false shows the clause `l₁ ∨ … ∨ lⱼ`. A
+/// later literal `lₖ` propagated true shows `l₁ ∨ … ∨ lⱼ ∨ lₖ`. A literal
+/// propagated false is left out, because the propagation that made it false
+/// needs only the literals assumed before it. When the literals kept are fewer
+/// than the clause's, the shorter clause is derived by reverse unit
+/// propagation, from the conflicting clause, from the reason of the true
+/// literal, or from the clause itself when it ends false, along the chain of
+/// the propagation ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Chain`]).
+///
+/// The shorter clause is stored with the original's redundancy and glue, or,
+/// when it has one literal, assigned at the root level as a unit clause and
+/// propagated there ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic`],
+/// [`use_shortened`]).
+/// When the chain cites a single clause, that clause is the shorter one and
+/// already subsumes the original, so nothing new is stored. The original stays
+/// in the arena and the log until the end of the round, so that propagation
+/// never meets a deleted clause. The engine returns to the root level after
+/// a clause that shortens, so that the shorter clause is stored there, and
+/// leaves the level of a conflict after one that does not. A round
+/// ([`vivify`]) visits the clauses present at its start in two passes: first
+/// the learned ones of glue at most the option `tier_glue`, then the
+/// irredundant ones, all of at least three literals. The learned clauses take the share
+/// `vivify_learned`, in thousandths, of the propagation ticks the round may
+/// spend, as CaDiCaL and Kissat favour them, and the irredundant ones the
+/// rest. A pass ([`vivify_pass`]) visits the clauses of its kind that it has
+/// not tried since their marks were last cleared. It marks each clause it
+/// tries, as Kissat does, and a pass that finds every candidate of its kind
+/// marked clears their marks and starts again, so that successive rounds
+/// cycle through the clauses of each kind rather than trying the first ones
+/// each time. A pass stops when its ticks are used up. The round then
+/// deletes the clauses it shortened and rebuilds the watch lists.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Sort.By
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Chain
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+open import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// The order of assumptions.
+section Order
+
+/// Whether literal `x` is assumed before literal `y`: it occurs in more
+/// irredundant clauses, or as many and has the smaller code.
+def assumed_before : Occurrence.occurrences → ℕ → ℕ → bool where
+  assumed_before lists x y =
+    (let p = Occurrence.count lists x in
+     let q = Occurrence.count lists y in
+     q <? p || (p == q && x ≤? y))
+
+/// Whether the sequence of literals `xs` comes before `ys` in the
+/// lexicographic order of [`assumed_before`].
+fun sequence_before : Occurrence.occurrences → list ℕ → list ℕ → bool where
+  sequence_before _ [] _ = True |
+  sequence_before _ (_ # _) [] = False |
+  sequence_before lists (x # xs) (y # ys) =
+    (if x == y then sequence_before lists xs ys else assumed_before lists x y)
+
+/// Whether one candidate comes before another: its literals, in the order
+/// of assumptions, do.
+fun candidate_before : Occurrence.occurrences → ℕ × list ℕ → ℕ × list ℕ → bool where
+  candidate_before lists (_, xs) (_, ys) = sequence_before lists xs ys
+
+/// Vivifying one clause.
+section Clauses
+
+/// The first literal of the list that is true above the root level, plus
+/// one; `0` when there is none.
+fun implied_in : list ℕ → Array.array truth → Array.array ℕ → ℕ where
+  implied_in [] values levels = 0 |
+  implied_in (l # ls) values levels =
+    (let above = notb (default 0 (Array.get levels (variable l)) == 0) in
+     if truth_at values l == Holds && above then Suc l else implied_in ls values levels)
+
+/// Assume false the remaining literals of the clause at `r`, in order, each
+/// at a new level, and propagate without the clause. The literals kept so
+/// far are listed latest first, and `dropped` says whether one was left out
+/// as false. A remaining literal propagated true ends the assumptions. The
+/// result is the engine, the literals of the shorter clause, latest first,
+/// the clause to start its chain from: the conflicting clause, the reason
+/// of the true literal, or the clause itself when a literal was left out;
+/// `0` when the clause is satisfied at the root level or nothing was left
+/// out; and whether propagation ended in a conflict. Without room on the
+/// control stack for another level the assumptions stop, without a
+/// conflict and without shortening the clause. The check never fires while
+/// the control stack has a level for every variable, as the engine's does,
+/// since each assumption opens a level for a variable not yet assigned. The
+/// invariants of opening a level ask for such room
+/// (`Logic.Propositional.SAT.CDCL.Search.Invariants.round_keeps_open`).
+fun assume_from : list ℕ → solver τ γ → ℕ → list ℕ → bool → solver τ γ × list ℕ × ℕ × bool where
+  assume_from [] s r kept dropped = (s, kept, (if dropped then r else 0), False) |
+  assume_from (l # ls) s r kept dropped =
+    (let found = implied_in (l # ls) (values s) (levels s) in
+     if notb (found == 0) then
+       (let t = found - 1 in
+        (s, t # kept, reason_of s (variable t), False))
+     else
+       (let truth = value s l in
+        if truth == Holds then (s, kept, 0, False)
+        else if truth == Fails then assume_from ls s r kept True
+        else if notb (Suc (level s) <? Array.length (control s)) then (s, kept, 0, False)
+        else
+          (let (s1, c) = propagate (assign (open_level s) (complement l) 0) r in
+           if c == 0 then assume_from ls s1 r (l # kept) dropped
+           else (s1, l # kept, c, True))))
+
+/// The number of the first decision levels, from level `j + 1` on, whose
+/// decisions are the complements of the literals, in order, added to `j`.
+/// The decision of a level is read at its start on the trail, which
+/// assumes that every open level is nonempty.
+fun matched_levels : list ℕ → solver τ γ → ℕ → ℕ where
+  matched_levels [] _ j = j |
+  matched_levels (l # ls) s j =
+    (if level s ≤? j then j
+     else if trail_at s (level_start s (Suc j)) == complement l then matched_levels ls s (Suc j)
+     else j)
+
+/// Lower `j` below the level of each of the literals that is true with the
+/// clause at `r` as its reason at a level from `1` to `j`.
+fun below_reasons : list ℕ → solver τ γ → ℕ → ℕ → ℕ where
+  below_reasons [] _ _ j = j |
+  below_reasons (l # ls) s r j =
+    (let v = variable l in
+     let k = level_of s v in
+     let reasoned = value s l == Holds && reason_of s v == r && 0 <? k && k ≤? j in
+     below_reasons ls s r (if reasoned then k - 1 else j))
+
+/// The decision levels that vivifying the clause at `r` with its literals
+/// `ordered`, in the order of assumptions, keeps: those whose decisions are
+/// the complements of its first literals, below any level at which the
+/// clause is the reason of one of its literals.
+def reused_levels : solver τ γ → ℕ → list ℕ → ℕ where
+  reused_levels s r ordered = below_reasons ordered s r (matched_levels ordered s 0)
+
+/// Use the shortened `clause`, derived as step `i` of the log, at the root
+/// level: the empty clause makes the engine inconsistent, a unit clause is
+/// assigned and its consequences settled, and a longer clause is stored,
+/// as learned or not, with glue the lesser of `g` and its length. A unit
+/// clause is assigned only when its literal is unassigned. The check never
+/// fires while every open level is nonempty: the literal of the unit,
+/// assumed or implied above the root level, is then unassigned once the
+/// engine is back at the root level.
+def use_shortened : solver τ γ → ℕ → bool → ℕ → list ℕ → solver τ γ where
+  use_shortened s i learned g clause =
+    (case clause of
+       [] ⇒ with_inconsistent True s
+     | u # rest ⇒
+         (case rest of
+            [] ⇒
+              (if notb (value s u == Unassigned) then s
+               else
+                 (let s1 = assign s u 0 in
+                  settle_root (with_units (Array.set (units s1) (variable u) i) s1)))
+          | _ # _ ⇒ fst (store s i learned (minimum g (length clause)) clause)))
+
+/// Vivify the clause at `r`, whose literals in the order of assumptions are
+/// `ordered`, keeping the decision levels the previous clause left that
+/// [`reused_levels`] allows. When the clause shortens, the engine returns
+/// to the root level, the shorter clause is logged and stored, or assigned
+/// and propagated as a unit clause, and the result says so; the original
+/// clause is left in place. A chain citing one clause only means that this
+/// clause is the shorter one; it subsumes the clause at `r`, which is then
+/// only to be deleted, unless an irredundant clause would rest on a learned
+/// one. Otherwise the engine leaves only the level of a conflict. The
+/// shorter clause is used by [`use_shortened`].
+def vivify_clause : solver τ γ → ℕ → list ℕ → solver τ γ × bool where
+  vivify_clause s r ordered =
+    (let a = arena s in
+     let n = Arena.size a r in
+     let learned = Arena.redundant a r in
+     let g = Arena.glue a r in
+     let j = reused_levels s r ordered in
+     let s0 = backtrack s j in
+     let prefix = reverse (take j ordered) in
+     let (s1, kept, start, conflict) = assume_from (drop j ordered) s0 r prefix False in
+     let clause = reverse kept in
+     let shorter = notb (start == 0) && length clause <? n in
+     let (s2, hints, found) =
+       (if shorter then chain (keep_clause s1 clause) start else (s1, [], False)) in
+     let s3 = clear_analysis s2 in
+     let subsumed =
+       found && length hints == 1 && (learned || notb (Arena.redundant (arena s3) start)) in
+     if notb found || subsumed then
+       (let s4 = (if conflict then backtrack s3 (level s3 - 1) else s3) in
+        (s4, found))
+     else
+       (let s5 = backtrack s3 0 in
+        let i = next_id s5 in
+        let s6 = with_next_id (Suc i) (with_log (Proof.add_derived (log s5) i clause hints) s5) in
+        (use_shortened s6 i learned g clause, True)))
+
+/// A round.
+section Rounds
+
+/// The candidate clauses from the reference `r` on, below `m`, visiting at
+/// most `k` clauses, each with its literals in the order of assumptions,
+/// before `found`, latest first. When `learned` holds the candidates are the
+/// learned clauses of glue at most `tier`, and otherwise the irredundant
+/// ones; a clause marked as tried is not one.
+fun candidates_from : ℕ → Occurrence.occurrences → Arena.arena → ℕ → ℕ → ℕ → bool →
+    list (ℕ × list ℕ) → list (ℕ × list ℕ) where
+  candidates_from Zero _ _ _ _ _ _ found = found |
+  candidates_from (Suc k) lists a r m tier learned found =
+    (if m ≤? r then found
+     else
+       (let following = Arena.next a r in
+        let kind =
+          (if learned then Arena.redundant a r && Arena.glue a r ≤? tier
+           else notb (Arena.redundant a r)) in
+        let candidate =
+          notb (Arena.garbage a r) && notb (Arena.vivified a r) && 3 ≤? Arena.size a r && kind in
+        if candidate then
+          (let ordered = sort_by (assumed_before lists) (Arena.literals a r) in
+           candidates_from k lists a following m tier learned ((r, ordered) # found))
+        else candidates_from k lists a following m tier learned found))
+
+/// The candidate clauses below `m` of the kind that `learned` says, in the
+/// lexicographic order of their literals in the order of assumptions.
+def candidate_schedule : Occurrence.occurrences → Arena.arena → ℕ → ℕ → bool →
+    list (ℕ × list ℕ) where
+  candidate_schedule lists a m tier learned =
+    sort_by (candidate_before lists) (candidates_from m lists a Arena.first m tier learned [])
+
+/// Vivify the scheduled clauses in order until the engine is inconsistent
+/// or its ticks reach `limit`, marking each clause tried. The result is the
+/// engine, the references of the clauses shortened, after those in
+/// `replaced`, and whether a clause was tried or `tried` holds.
+fun vivify_from : list (ℕ × list ℕ) → solver τ γ → ℕ → Vector.vector ℕ → bool →
+    solver τ γ × Vector.vector ℕ × bool where
+  vivify_from [] s _ replaced tried = (s, replaced, tried) |
+  vivify_from ((r, ordered) # rest) s limit replaced tried =
+    (if inconsistent s || limit ≤? ticks (counts s) then (s, replaced, tried)
+     else
+       (let (s1, shortened) = vivify_clause s r ordered in
+        let s2 = with_arena (Arena.set_vivified (arena s1) r True) s1 in
+        let recorded = (if shortened then Vector.push replaced r else replaced) in
+        vivify_from rest s2 limit recorded True))
+
+/// Vivify the candidate clauses below `m` of the kind that `learned` says,
+/// learned of glue at most `tier` or irredundant, that are not yet tried,
+/// until the engine's ticks reach `limit`, and return to the root level;
+/// when every candidate of the kind has been tried, clear their marks and
+/// vivify them again. The result is the engine and the references of the
+/// clauses shortened, after those in `replaced`.
+def vivify_pass : Occurrence.occurrences → solver τ γ → ℕ → ℕ → ℕ → bool → Vector.vector ℕ →
+    solver τ γ × Vector.vector ℕ where
+  vivify_pass lists s m limit tier learned replaced =
+    (let scheduled = candidate_schedule lists (arena s) m tier learned in
+     let (s1, replaced1, tried) = vivify_from scheduled s limit replaced False in
+     let spent = inconsistent s1 || limit ≤? ticks (counts s1) in
+     if tried || spent then (backtrack s1 0, replaced1)
+     else
+       (let s2 = with_arena (Arena.unmark_vivified (arena s1) learned) s1 in
+        let scheduled = candidate_schedule lists (arena s2) m tier learned in
+        let (s3, replaced3, _) = vivify_from scheduled s2 limit replaced1 False in
+        (backtrack s3 0, replaced3)))
+
+/// Delete the `k` clauses listed in `replaced` from index `j` on.
+fun delete_from : ℕ → Vector.vector ℕ → ℕ → solver τ γ → solver τ γ where
+  delete_from Zero _ _ s = s |
+  delete_from (Suc k) replaced j s =
+    (let r = default 0 (Vector.get replaced j) in
+     delete_from k replaced (Suc j) (delete_clause s r))
+
+/// Vivify the learned candidate clauses, then the irredundant ones, each
+/// pass spending at most about its share of `effort` propagation ticks,
+/// then delete the clauses shortened and rebuild the watch lists. Nothing
+/// changes unless the engine is consistent, at the root level, at the
+/// propagation fixpoint, and every root-level literal has its unit clause in
+/// the log. Once a pass has derived the empty clause no clause is deleted,
+/// so that the empty clause stays the last record of the log.
+def vivify : solver τ γ → ℕ → solver τ γ where
+  vivify s effort =
+    (let ready =
+       notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+         fixed s == assigned s in
+     if notb ready then s
+     else
+       (let m = Arena.limit (arena s) in
+        let o = parameters s in
+        let share = effort ⋅ vivify_learned o div 1000 in
+        let tier = tier_glue o in
+        let lists = Occurrence.build (arena s) (variables s) in
+        let (s1, replaced) =
+          vivify_pass lists s m (ticks (counts s) + share) tier True Vector.empty in
+        let (s2, shortened) =
+          vivify_pass lists s1 m (ticks (counts s1) + (effort - share)) tier False replaced in
+        let s3 =
+          (if inconsistent s2 then s2
+           else delete_from (Vector.size shortened) shortened 0 s2) in
+        let w = Watch.rebuild (variables s3) (arena s3) in
+        with_watches w s3))

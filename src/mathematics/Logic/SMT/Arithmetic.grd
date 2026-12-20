@@ -1,0 +1,345 @@
+/// Linear arithmetic as a background theory for satisfiability.
+///
+/// The atoms of a problem are
+/// [linear constraints][`type@Algebra.LinearInequalities.Sparse.Certificate.constraint`]
+/// over variables numbered by the naturals, $p(x) \le b$ or $p(x) < b$,
+/// themselves numbered by their positions in an array. Every assignment of
+/// values in an ordered ring is a model, and the atom numbered $k$ holds
+/// when the assignment satisfies its constraint ([`theory_of`]). A negative
+/// literal holds exactly where the
+/// [complement][`Algebra.LinearInequalities.Sparse.Certificate.complement`]
+/// of its constraint holds.
+///
+/// A theory lemma is certified by Farkas–Motzkin weights on the negations
+/// of its literals: [`validate`] accepts a clause when the weighted
+/// constraints of those negations pass
+/// [the certificate checker][`Algebra.LinearInequalities.Sparse.Certificate.check`],
+/// so that no assignment satisfies them all. The validator is sound over
+/// every linearly ordered ring with decidable comparisons
+/// ([`validate_sound`]).
+///
+/// Over a linearly ordered field, [`solve`] uses the
+/// [simplex method][`theory@Algebra.LinearInequalities.Tableau.Tableau`].
+/// It returns an assignment for [`constant@test`] to check literal by
+/// literal ([`model_test_sound`]), a conflict clause with weights for
+/// [`validate`], or `Unknown` if an atom is missing or the search runs
+/// out of steps. The assignment test also works with values supplied
+/// by a function ([`assignment_test_sound`]).
+///
+/// Over the integers, [`validate_integer`] checks a tree of case splits
+/// and linear deductions. An accepted tree proves that every integer
+/// assignment satisfies the clause ([`validate_integer_sound`]).
+theory Logic.SMT.Arithmetic where
+
+open import Algebra.Field.Ordered
+open import Algebra.LinearInequalities.Integer.Search.RefutationTree
+open import Algebra.LinearInequalities.Sparse.Certificate as Certificate
+import Algebra.LinearInequalities.Tableau.Check as Check
+import Algebra.LinearInequalities.Tableau.Decision as Simplex
+open import Algebra.Ring.Ordered
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+import Arithmetic.Natural.Decision
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Verdict
+open import Logic.SMT.Theory
+open import Order.Linear
+
+section Semantics
+
+/// The atom numbered `k` holds when the assignment satisfies its
+/// constraint. A number outside the array names no constraint and never
+/// holds.
+def atom_holds : (zero α, plus α, times α, preorder α) ⇒
+    array (constraint ℕ α) → (ℕ → α) → ℕ → prop where
+  atom_holds atoms x k =
+    (case get atoms k of
+       Nothing ⇒ ⊥
+     | Just c ⇒ Certificate.holds c x)
+
+/// The semantics of the constraints numbered by their positions in
+/// `atoms`: every assignment is a model.
+def theory_of : (zero α, plus α, times α, preorder α) ⇒
+    array (constraint ℕ α) → semantics (ℕ → α) ℕ where
+  theory_of atoms = Semantics (constant ⊤) (atom_holds atoms)
+
+section Lemma certificates
+
+/// The constraint that a literal asserts: the constraint of a positive
+/// literal, and the complement of the constraint of a negative one.
+fun literal_constraint : (one α, times α, uminus α) ⇒
+    array (constraint ℕ α) → literal ℕ → maybe (constraint ℕ α) where
+  literal_constraint atoms (Positive k) = get atoms k |
+  literal_constraint atoms (Negative k) = Maybe.map complement (get atoms k)
+
+/// The constraint that a weighted literal asserts, with its weight, or
+/// nothing when the literal names no constraint.
+fun weighted_constraint : (one α, times α, uminus α) ⇒
+    array (constraint ℕ α) → α × literal ℕ → maybe (α × constraint ℕ α) where
+  weighted_constraint atoms (w, l) = Maybe.map (λc. (w, c)) (literal_constraint atoms l)
+
+/// Validate a clause by weights on the negations of its literals: each
+/// weighted literal negates a literal of the clause, and the weighted
+/// constraints pass the Farkas–Motzkin checker.
+def validate : (linear_ordered_domain α, decidable_order α) ⇒
+    array (constraint ℕ α) → clause ℕ → list (α × literal ℕ) → bool where
+  validate atoms c certificate =
+    allb (λ(w, l). contains (negate_literal l) c) certificate &&
+     (case traverse (weighted_constraint atoms) certificate of
+        Nothing ⇒ False
+      | Just l ⇒ check l)
+
+section Theory check
+
+/// Test a conjunction of literals on variables numbered below `n`.
+/// The simplex method examines at most `fuel` tableaux. A feasible
+/// tableau gives a solution. A conflict row gives Farkas–Motzkin
+/// weights on literals whose negations form the conflict clause.
+def solve : (linear_ordered_field α, decidable_order α) ⇒ ℕ → ℕ → array (constraint ℕ α) →
+    list (literal ℕ) → verdict (array α) ℕ (list (α × literal ℕ)) where
+  solve fuel n atoms literals =
+    (case traverse (literal_constraint atoms) literals of
+       Nothing ⇒ Unknown
+     | Just C ⇒
+         (case Check.simplex fuel (Simplex.initial n C) of
+            Check.Feasible t ⇒ Consistent (Simplex.solution n C t)
+          | Check.Conflict v ⇒
+              (let certificate = Simplex.weigh n literals (Check.conflict_form v) in
+               Conflict (List.map (negate_literal ∘ snd) certificate) certificate)
+          | Check.Exhausted ⇒ Unknown))
+
+/// Whether an assignment satisfies the constraint that a literal asserts.
+/// A literal naming no constraint fails.
+def test_assignment : (linear_ordered_domain α, decidable_order α) ⇒
+    array (constraint ℕ α) → (ℕ → α) → literal ℕ → bool where
+  test_assignment atoms x l =
+    (case literal_constraint atoms l of
+       Nothing ⇒ False
+     | Just c ⇒ holds_test c x)
+
+/// Whether the values of an array, zero beyond its end, satisfy the
+/// constraint that a literal asserts. A literal naming no constraint fails.
+def test : (linear_ordered_domain α, decidable_order α) ⇒
+    array (constraint ℕ α) → array α → literal ℕ → bool where
+  test atoms a l = test_assignment atoms (Simplex.valuation a) l
+
+section Soundness
+
+/// A literal that holds asserts a constraint that holds.
+lemma literal_constraint_holds:
+    fixes α : {linear_ordered_domain, decidable_order}
+  assumes literal_constraint atoms l = Just c
+      and literal_holds (atom_holds atoms x) l
+    shows Certificate.holds c x
+proof (cases l)
+  case (Positive k)
+  then show ?thesis
+    using assms
+    by (cases (get atoms k)) (auto simp: atom_holds.def)
+next
+  case (Negative k)
+  then show ?thesis
+    using assms
+    by (cases (get atoms k)) (auto simp: atom_holds.def holds_complement)
+qed
+
+/// An assignment that satisfies a conjunction of literals satisfies each
+/// of their translated constraints.
+lemma literal_constraints_hold:
+    fixes α : {linear_ordered_domain, decidable_order}
+  assumes quoted: traverse (literal_constraint atoms) input = Just rows
+      and held: conjunction_holds (atom_holds atoms x) input
+    shows ∀c. c ∈ rows ⇒ Certificate.holds c x
+proof -
+  have Certificate.holds c x if member: c ∈ rows for c
+  proof -
+    obtain l where listed: l ∈ input
+               and asserted: literal_constraint atoms l = Just c
+      using member_traverse[OF quoted member]
+      by blast
+    have literal_holds (atom_holds atoms x) l
+      using held listed
+      by (simp add: conjunction_holds_iff)
+    then show ?thesis
+      using asserted
+      by (auto intro: literal_constraint_holds)
+  qed
+  then show ?thesis
+    by blast
+qed
+
+/// Weighted literals that all hold give weighted constraints that all hold.
+lemma weighted_constraints_hold:
+    fixes α : {linear_ordered_domain, decidable_order}
+  assumes weighted: traverse (weighted_constraint atoms) certificate = Just l
+      and held: ∀w k. (w, k) ∈ certificate ⇒ literal_holds (atom_holds atoms x) k
+    shows ∀w c. (w, c) ∈ l ⇒ Certificate.holds c x
+proof -
+  have Certificate.holds c x if member: (w, c) ∈ l for w c
+  proof -
+    obtain v k where listed: (v, k) ∈ certificate
+                 and asserted: literal_constraint atoms k = Just c
+      using member_traverse[OF weighted member]
+      by auto
+    have literal_holds (atom_holds atoms x) k
+      using held listed
+      by blast
+    then show ?thesis
+      using asserted
+      by (auto intro: literal_constraint_holds)
+  qed
+  then show ?thesis
+    by blast
+qed
+
+/// The validator is sound in every linearly ordered ring with decidable
+/// comparisons: an accepted clause is a theory lemma, since an assignment
+/// making its literals false satisfies every weighted constraint, which the
+/// accepted certificate excludes
+/// ([`Algebra.LinearInequalities.Sparse.Certificate.check_sound`]).
+theorem validate_sound:
+  fixes α : {linear_ordered_domain, decidable_order}
+  shows sound_validator (theory_of atoms) (validate atoms)
+proof -
+  have theory_lemma (theory_of atoms) c
+    if accepted: validate atoms c certificate = True for c certificate
+  proof -
+    obtain l where weighted: traverse (weighted_constraint atoms) certificate = Just l
+               and checked: check l = True
+      using accepted
+      by (cases (traverse (weighted_constraint atoms) certificate)) (auto simp: validate.def)
+    have negated: ∀w k. (w, k) ∈ certificate ⇒ negate_literal k ∈ c
+      using accepted
+      by (auto simp: validate.def true_iff list.every_member)
+    have ¬conjunction_holds (atom_holds atoms x) (List.map negate_literal c) for x
+    proof
+      assume falsified: conjunction_holds (atom_holds atoms x) (List.map negate_literal c)
+      have ∀w k. (w, k) ∈ certificate ⇒ literal_holds (atom_holds atoms x) k
+        using falsified negated
+        by (auto simp: conjunction_holds_iff list.member_map)
+      then have ∀w d. (w, d) ∈ l ⇒ Certificate.holds d x
+        by (rule weighted_constraints_hold[OF weighted])
+      then show ⊥
+        using checked check_sound
+        by blast
+    qed
+    then show ?thesis
+      by (auto simp: theory_lemma.def consistent.def theory_of.def)
+  qed
+  then show ?thesis
+    by (auto simp: sound_validator.def)
+qed
+
+/// A literal whose asserted constraint holds holds itself.
+lemma constraint_literal_holds:
+    fixes α : {linear_ordered_domain, decidable_order}
+  assumes literal_constraint atoms l = Just c
+      and Certificate.holds c x
+    shows literal_holds (atom_holds atoms x) l
+proof (cases l)
+  case (Positive k)
+  then show ?thesis
+    using assms
+    by (cases (get atoms k)) (auto simp: atom_holds.def)
+next
+  case (Negative k)
+  then show ?thesis
+    using assms
+    by (cases (get atoms k)) (auto simp: atom_holds.def holds_complement)
+qed
+
+/// The test of assignments is sound: every assignment is a model, and a
+/// literal passing the test holds at it.
+theorem assignment_test_sound:
+  fixes α : {linear_ordered_domain, decidable_order}
+  shows sound_model_test (theory_of atoms) identity (constant True) (test_assignment atoms)
+proof -
+  have literal_holds (atom_holds atoms x) l
+    if passed: test_assignment atoms x l = True for x l
+  proof (cases (literal_constraint atoms l))
+    case Nothing
+    then show ?thesis
+      using passed
+      by (simp add: test_assignment.def)
+  next
+    case (Just c)
+    then have Certificate.holds c x
+      using passed
+      by (auto simp: test_assignment.def intro: holds_test_sound)
+    with Just show ?thesis
+      by (rule constraint_literal_holds)
+  qed
+  then show ?thesis
+    by (auto simp: sound_model_test.def theory_of.def constant.def identity.def)
+qed
+
+/// The model tests are sound: every assignment is a model, and a literal
+/// passing the test holds at the values of the array, zero beyond its end.
+theorem model_test_sound:
+  fixes α : {linear_ordered_domain, decidable_order}
+  shows sound_model_test (theory_of atoms) Simplex.valuation (constant True) (test atoms)
+  using assignment_test_sound[of atoms]
+  by (simp add: sound_model_test.def test.def identity.def constant.def)
+
+section Integer certificates
+
+/// Check a refutation tree for the constraints that would make every
+/// literal of the clause false. Reject any literal with no corresponding atom.
+fun validate_integer :
+    array (constraint ℕ ℤ) → clause ℕ → refutation_tree ℕ → bool where
+  validate_integer atoms c tree =
+    (case traverse (literal_constraint atoms) (List.map negate_literal c) of
+       Nothing ⇒ False
+     | Just rows ⇒ check_tree rows tree)
+
+/// If the checker accepts a tree, no integer assignment can falsify the
+/// clause. Such an assignment would satisfy the constraints at the root.
+theorem validate_integer_sound:
+  fixes atoms : array (constraint ℕ ℤ)
+  shows sound_validator (theory_of atoms) (validate_integer atoms)
+proof -
+  {
+    fix c : clause ℕ
+      and tree : refutation_tree ℕ
+    assume accepted: validate_integer atoms c tree = True
+    obtain rows where quoted:
+        traverse (literal_constraint atoms) (List.map negate_literal c) = Just rows
+      and checked: check_tree rows tree = True
+      using accepted
+      by (cases (traverse (literal_constraint atoms) (List.map negate_literal c)))
+        (auto simp: validate_integer.simps)
+    have impossible: ¬ ∃x. ∀d. d ∈ rows ⇒ Certificate.holds d x
+      using checked
+      by (rule check_tree_sound)
+    have theory_lemma (theory_of atoms) c
+    proof -
+      have ¬consistent (theory_of atoms) (List.map negate_literal c)
+      proof
+        assume consistent (theory_of atoms) (List.map negate_literal c)
+        then obtain x where held:
+            conjunction_holds (atom_holds atoms x)
+              (List.map negate_literal c)
+          by (auto simp: consistent.def theory_of.def)
+        have ∀d. d ∈ rows ⇒ Certificate.holds d x
+          using quoted held
+          by (rule literal_constraints_hold)
+        then show ⊥
+          using impossible
+          by auto
+      qed
+      then show ?thesis
+        by (simp add: theory_lemma.def)
+    qed
+  }
+  then show ?thesis
+    by (auto simp: sound_validator.def)
+qed

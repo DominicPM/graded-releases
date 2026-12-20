@@ -1,0 +1,263 @@
+/// The rules of the OCaml 5.5.1 lexer inside string literals, quoted
+/// strings and comments: what each does with the next bytes.
+///
+/// `parsing/lexer.mll` reads a string literal `"…"` with its `string`
+/// rule ([`read_string`]), a quoted string `{id|…|id}` with
+/// `quoted_string` ([`read_quoted`]) and a comment with `comment`
+/// ([`read_comment`]). Each step consumes some bytes and adds bytes to the
+/// text being read, or ends the literal, or raises an error; a step that
+/// consumes a line end also says how many of its bytes lie on the new line.
+///
+/// A line end `\r*\n` inside a literal or a comment is kept with its first
+/// carriage return dropped ([`normal_line_end`]), so that `\r\n` reads as
+/// `\n`. In a string literal a backslash starts an escape: `\n`, `\t`,
+/// `\b`, `\r`, a space, `\\`, `\'` or `\"`; three decimal digits, `o` and
+/// three octal digits, or `x` and two hexadecimal digits, for a byte; `u`
+/// and one to six hexadecimal digits in braces, for the UTF-8 encoding of a
+/// Unicode scalar value; or a line end and the spaces and tabs after it,
+/// which are skipped. Any other backslash is kept with the byte after it,
+/// with a warning that is not recorded here. A string literal inside a
+/// comment keeps its escapes as written, but its Unicode escapes are still
+/// checked.
+///
+/// A comment keeps its text, and reads what would end it early otherwise:
+/// nested comments, string literals, quoted strings and character literals,
+/// so that `"*)"` or `'"'` in a comment end nothing. A word is read whole,
+/// so the quote in `don't` starts no character literal.
+theory Language.OCaml.Source.Lexer.Strings where
+
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+import Data.Bytes.Scan as Scan
+open import Data.Char.Basic
+import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.OCaml.Source.Lexer.Basic
+open import Language.OCaml.Source.Lexer.Characters
+open import Language.OCaml.Source.Lexer.Identifiers
+open import Language.OCaml.Source.Lexer.Literals
+open import Order.Linear
+
+/// Line ends.
+section LineEnds
+
+/// The bytes a line end stands for in a literal or a comment,
+/// `store_normalized_newline`: a line feed alone stays, and otherwise the
+/// first carriage return is dropped.
+def normal_line_end : list ℕ → list ℕ where
+  normal_line_end line_end = if length line_end == 1 then [10] else drop 1 line_end
+
+/// String literals and quoted strings.
+section Literals
+
+/// What a rule for string literals or quoted strings does with the next
+/// bytes.
+data string_step
+  /// Consume `n` bytes and add the given bytes to the literal.
+  = Store ℕ (list ℕ)
+  /// Consume `n` bytes that end a line, the last `chars` of them on the new
+  /// line, and add the given bytes to the literal.
+  | StoreLine ℕ ℕ (list ℕ)
+  /// Consume the `n` bytes that close the literal.
+  | Close ℕ
+  /// Stop at the error that the next `n` bytes raise.
+  | Reject ℕ lexical_error
+
+/// The refusal of the escape written by the first `n` of the bytes, for
+/// the given reason.
+def refuse_escape : list ℕ → ℕ → escape_problem → string_step where
+  refuse_escape codes n problem = Reject n (IllegalEscape (of_list (take n codes)) problem)
+
+/// The step of the `string` rule at a backslash followed by the bytes
+/// `rest`, inside a comment when `in_comment` holds.
+///
+/// A decimal or octal escape above 255 is an error outside comments, and a
+/// Unicode escape with more than six digits or naming no scalar value is
+/// one everywhere.
+fun read_escape : bool → list ℕ → string_step where
+  read_escape in_comment [] = Store 1 [92] |
+  read_escape in_comment (d # more) =
+    let codes = 92 # d # more in
+    let line_end = newline_length (d # more) in
+    let first = peek more in
+    let second = peek (drop 1 more) in
+    let third = peek (drop 2 more) in
+    if 0 <? line_end then
+      let after = drop line_end (d # more) in
+      let spaces = run_length is_space_or_tab after in
+      let kept = 92 # normal_line_end (take line_end (d # more)) ++ take spaces after in
+      StoreLine (Suc (line_end + spaces)) spaces (if in_comment then kept else [])
+    else if is_simple_escape d then Store 2 (if in_comment then [92; d] else [backslash_escape d])
+    else if Scan.is_digit d && Scan.is_digit first && Scan.is_digit second then
+      let value = decimal_escape d first second in
+      if in_comment then Store 4 (take 4 codes)
+      else if 255 <? value then refuse_escape codes 4 (DecimalOutOfRange value)
+      else Store 4 [value]
+    else if d == 111 && is_octal_digit first && is_octal_digit second && is_octal_digit third then
+      let value = octal_escape first second third in
+      if in_comment then Store 5 (take 5 codes)
+      else if 255 <? value then refuse_escape codes 5 (OctalOutOfRange value)
+      else Store 5 [value]
+    else if d == 120 && Scan.is_hex_digit first && Scan.is_hex_digit second then
+      Store 4 (if in_comment then take 4 codes else [hexadecimal_escape first second])
+    else
+      let digits = run_length Scan.is_hex_digit (drop 1 more) in
+      let n = digits + 4 in
+      if d == 117 && first == 123 && 0 <? digits && peek (drop (Suc digits) more) == 125 then
+        let value = numeral_value 16 0 (take digits (drop 1 more)) in
+        if 6 <? digits then refuse_escape codes n TooManyDigits
+        else if notb scalar_value_test value then refuse_escape codes n (NotScalarValue value)
+        else Store n (if in_comment then take n codes else utf8 value)
+      else Store 2 [92; d]
+
+/// The step of the `string` rule at the bytes `c # rest`, inside a comment
+/// when `in_comment` holds: the closing quote, an escape, a line end, or a
+/// byte kept as it is.
+def read_string : bool → ℕ → list ℕ → string_step where
+  read_string in_comment c rest =
+    let line_end = newline_length (c # rest) in
+    if c == 34 then Close 1
+    else if c == 92 then read_escape in_comment rest
+    else if 0 <? line_end then StoreLine line_end 0 (normal_line_end (take line_end (c # rest)))
+    else Store 1 [c]
+
+/// The step of the `quoted_string` rule for the delimiter `delimiter` at
+/// the bytes `c # rest`.
+///
+/// A bar, a name and a closing brace close the string when the name's
+/// normal form is the delimiter, and are kept otherwise; a name whose bytes
+/// are no UTF-8 text is an error even there.
+def read_quoted : string → ℕ → list ℕ → string_step where
+  read_quoted delimiter c rest =
+    let line_end = newline_length (c # rest) in
+    let name = identifier_length rest in
+    let n = name + 2 in
+    if 0 <? line_end then StoreLine line_end 0 (normal_line_end (take line_end (c # rest)))
+    else if c == 124 && peek (drop name rest) == 125 then
+      case normalise (take name rest) of
+        Nothing ⇒ Reject n (InvalidEncoding (of_list (take name rest)))
+      | Just closing ⇒ if closing == delimiter then Close n else Store n (take n (c # rest))
+    else Store 1 [c]
+
+/// Comments.
+section Comments
+
+/// What the `comment` rule does with the next bytes.
+data comment_step
+  /// The two bytes `(*` open a nested comment.
+  = Nest
+  /// The two bytes `*)` close the innermost comment.
+  | Unnest
+  /// Consume `n` bytes and add the given bytes to the comment.
+  | Keep ℕ (list ℕ)
+  /// Consume `n` bytes that end a line, the last `chars` of them on the new
+  /// line, and add the given bytes to the comment.
+  | KeepLine ℕ ℕ (list ℕ)
+  /// The byte `"` opens a string literal.
+  | OpenString
+  /// The `n` bytes `{id|`, `{%name id|` or `{%%name id|` open a quoted
+  /// string with the delimiter `id`.
+  | OpenQuoted ℕ string
+
+/// The step of the `comment` rule at an opening brace followed by `rest`.
+///
+/// A brace, possibly `%` or `%%` and an extension name and blanks, a
+/// delimiter and a bar open a quoted string when the delimiter is a
+/// lowercase name, `lax_delim`, and are kept otherwise.
+def comment_brace : list ℕ → comment_step where
+  comment_brace rest =
+    let percents = if peek rest == 37 then if peek (drop 1 rest) == 37 then 2 else 1 else 0 in
+    let extension = attribute_length (drop percents rest) in
+    let blanks = run_length is_blank (drop (percents + extension) rest) in
+    let start = if percents == 0 then 0 else percents + extension + blanks in
+    let delimiter = delimiter_length (drop start rest) in
+    let n = start + delimiter + 2 in
+    if (percents == 0 || 0 <? extension) && peek (drop (start + delimiter) rest) == 124 then
+      case comment_delimiter (take delimiter (drop start rest)) of
+        Nothing ⇒ Keep n (take n (123 # rest))
+      | Just name ⇒ OpenQuoted n name
+    else Keep 1 [123]
+
+/// The step of the `comment` rule at a quote followed by `rest`: a
+/// character literal is kept whole, so that the quote `'"'` opens no
+/// string.
+def comment_quote : list ℕ → comment_step where
+  comment_quote rest =
+    let codes = 39 # rest in
+    let x = peek rest in
+    let more = drop 1 rest in
+    let line_end = newline_length rest in
+    let first = peek more in
+    let second = peek (drop 1 more) in
+    let third = peek (drop 2 more) in
+    if x == 39 then Keep 2 [39; 39]
+    else if 0 <? line_end && peek (drop line_end rest) == 39 then
+      KeepLine (line_end + 2) 1 (39 # normal_line_end (take line_end rest) ++ [39])
+    else if 0 <? length rest && notb (x == 92 || x == 10 || x == 13) && first == 39 then
+      Keep 3 (take 3 codes)
+    else if x == 92 && is_simple_escape first && second == 39 then Keep 4 (take 4 codes)
+    else if x == 92 && Scan.is_digit first && Scan.is_digit second && Scan.is_digit third &&
+            peek (drop 3 more) == 39 then Keep 6 (take 6 codes)
+    else if x == 92 && first == 111 && 48 ≤? second && second ≤? 51 && is_octal_digit third &&
+            is_octal_digit (peek (drop 3 more)) && peek (drop 4 more) == 39 then
+      Keep 7 (take 7 codes)
+    else if x == 92 && first == 120 && Scan.is_hex_digit second && Scan.is_hex_digit third &&
+            peek (drop 3 more) == 39 then Keep 6 (take 6 codes)
+    else Keep 1 [39]
+
+/// The step of the `comment` rule at the bytes `c # rest`.
+def read_comment : ℕ → list ℕ → comment_step where
+  read_comment c rest =
+    let line_end = newline_length (c # rest) in
+    let word = identifier_length (c # rest) in
+    if c == 40 && peek rest == 42 then Nest
+    else if c == 42 && peek rest == 41 then Unnest
+    else if c == 34 then OpenString
+    else if c == 123 then comment_brace rest
+    else if c == 39 then comment_quote rest
+    else if 0 <? line_end then KeepLine line_end 0 (normal_line_end (take line_end (c # rest)))
+    else if 0 <? word then Keep word (take word (c # rest))
+    else Keep 1 [c]
+
+/// Examples.
+section Examples
+
+/// Escapes in a string literal, and the same escapes in a comment.
+example string_escapes:
+  shows read_string False 92 (encode "n") = Store 2 [10] ∧
+        read_string False 92 (encode "065") = Store 4 [65] ∧
+        read_string False 92 (encode "300") =
+          Reject 4 (IllegalEscape (of_list [92; 51; 48; 48]) (DecimalOutOfRange 300)) ∧
+        read_string True 92 (encode "300") = Store 4 [92; 51; 48; 48] ∧
+        read_string False 92 (encode "u{E9}") = Store 6 [0xC3; 0xA9] ∧
+        read_string True 92 (encode "u{D800}") =
+          Reject 8 (IllegalEscape (of_list (92 # encode "u{D800}")) (NotScalarValue 0xD800)) ∧
+        read_string False 92 [13; 10; 32; 9; 97] = StoreLine 5 2 [] ∧
+        read_string False 13 [10] = StoreLine 2 0 [10] ∧
+        read_string False 92 (encode "q") = Store 2 [92; 113]
+by compute
+
+/// A quoted string closes only at its own delimiter.
+example quoted_closing:
+  shows read_quoted "x" 124 (encode "x}") = Close 3 ∧
+        read_quoted "x" 124 (encode "}") = Store 2 (encode "|}") ∧
+        read_quoted "" 124 (encode "}") = Close 2
+by compute
+
+/// Comments read nested comments, strings, quoted strings, character
+/// literals and words.
+example comment_steps:
+  shows read_comment 40 (encode "*") = Nest ∧ read_comment 42 (encode ")") = Unnest ∧
+        read_comment 39 [34; 39] = Keep 3 [39; 34; 39] ∧
+        read_comment 100 (encode "on't") = Keep 5 (encode "don't") ∧
+        read_comment 123 (encode "id|") = OpenQuoted 4 "id" ∧
+        read_comment 123 (encode "%ext id|") = OpenQuoted 9 "id" ∧
+        read_comment 123 (encode "Id|") = Keep 4 (encode "{Id|")
+by compute

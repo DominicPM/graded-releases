@@ -1,0 +1,1016 @@
+/// The raw first-UIP clause cuts every path from a decision to the
+/// conflict. To state this without constructing the implication graph,
+/// take any set of variables containing the root assignments and closed
+/// under the reasons on the trail. If it contains the variables of the
+/// learned clause, it must contain all the conflicting variables too.
+theory Logic.Propositional.SAT.CDCL.Analyse.Reachability where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Budget
+open import Logic.Propositional.SAT.CDCL.Analyse.Pending
+open import Logic.Propositional.SAT.CDCL.Analyse.Scan
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+section Reachable variables
+
+/// The root assignments are available. Each clause reason can be used
+/// once the variables of its other literals are available.
+def reason_closed : solver τ γ → (ℕ → prop) → prop where
+  reason_closed s X =
+    (∀v. level_of s v = 0 ⇒ X v) ∧
+    ∀j < assigned s.
+      let l = trail_at s j in
+      let r = reason_of s (variable l) in
+      2 ≤ r ⇒ (∀m. m ∈ Arena.literals (arena s) r ⇒ m ≠ l ⇒ X (variable m)) ⇒
+        X (variable l)
+
+/// The variables of `ls`, together with the root assignments, suffice
+/// to derive the variables of the conflicting clause.
+def cuts_conflict : solver τ γ → ℕ → list ℕ → prop where
+  cuts_conflict s c ls =
+    ∀X. reason_closed s X ⇒ (∀l. l ∈ ls ⇒ X (variable l)) ⇒
+      ∀m. m ∈ Arena.literals (arena s) c ⇒ X (variable m)
+
+/// Every marked variable below the current level in the trail prefix
+/// is available.
+def lower_available : solver τ γ → (ℕ → prop) → Array.array ℕ → ℕ → prop where
+  lower_available s X ms i =
+    ∀q < i. has (mark_of ms (variable (trail_at s q))) seen = True ⇒
+      level_of s (variable (trail_at s q)) ≠ level s ⇒ X (variable (trail_at s q))
+
+/// The variables the rest of the scan must justify are the marked
+/// variables in the trail prefix and the unread, unmarked variables of
+/// the current clause.
+def available : solver τ γ → (ℕ → prop) → Array.array ℕ → ℕ → ℕ → ℕ → ℕ → prop where
+  available s X ms i r k n =
+    (∀q < i. has (mark_of ms (variable (trail_at s q))) seen = True ⇒
+      X (variable (trail_at s q))) ∧
+    ∀j ≥ k. j < n ⇒
+      let v = variable (Arena.literal (arena s) r j) in
+      has (mark_of ms v) seen = False ⇒ X v
+
+/// Reading an already marked literal or a literal at the root does
+/// not leave any new variable to be justified.
+lemma available_ignore:
+  assumes closed: reason_closed s X
+      and ignored: level_of s (variable (Arena.literal (arena s) r k)) = 0 ∨
+        has (mark_of ms (variable (Arena.literal (arena s) r k))) seen = True
+      and tail: available s X ms i r (Suc k) n
+    shows available s X ms i r k n
+proof -
+  have split: j = k ∨ Suc k ≤ j if k ≤ j for j
+    using that
+    by omega
+  show ?thesis
+    using split closed ignored tail
+    by (auto simp: available.def reason_closed.def let_in.def)
+qed
+
+/// Marking a variable at the current level or recording an available
+/// lower-level literal preserves the lower-level hypotheses.
+lemma lower_mark:
+  assumes prior: lower_available s X ms i
+      and known: level_of s v = level s ∨ X v
+    shows lower_available s X (Array.set ms v seen) i
+proof -
+  have bounded: X (variable (trail_at s q))
+      if inside: q < i
+     and seen_q: has (mark_of (Array.set ms v seen) (variable (trail_at s q))) seen = True
+     and lower: level_of s (variable (trail_at s q)) ≠ level s for q
+  proof (cases (v = variable (trail_at s q)))
+    case True
+    show ?thesis
+      using True known lower
+      by auto
+  next
+    case False
+    have marked: has (mark_of ms (variable (trail_at s q))) seen = True
+      using seen_q seen_set_other[OF False, of ms]
+      by simp
+    show ?thesis
+      using prior inside marked lower
+      by (simp add: lower_available.def)
+  qed
+  show ?thesis
+    using bounded
+    by (simp add: lower_available.def)
+qed
+
+/// Marking an unread variable places it among the marked variables
+/// in the prefix. The other unread variables are unaffected.
+lemma available_mark:
+  assumes kept: trail_invariant s
+      and prior: scanning s fuel r k n i p ms
+      and inside: k < n
+      and named: variable (Arena.literal (arena s) r k) = v
+      and fresh: has (mark_of ms v) seen = False
+      and tail: available s X (Array.set ms v seen) i r (Suc k) n
+    shows available s X ms i r k n
+proof -
+  let ?j = position_of s v
+  let ?ts = Array.set ms v seen
+  have prefix: i ≤ assigned s
+      and room: variables s ≤ Array.length ms
+      and unread: unread_before s r k n i ms
+    using prior
+    by (auto simp: scanning.def)
+  have below: ?j < i
+      and placed: variable (trail_at s ?j) = v
+    using unread inside named fresh
+    by (auto simp: unread_before.def let_in.def)
+  have consistent: trail_consistent s
+    using kept
+    by (simp add: trail_invariant.def)
+  have position: ?j < assigned s
+    using below prefix
+    by omega
+  have bounded: v < variables s
+    using trail_at_holds[OF consistent position] placed
+    by (simp add: code_below_iff)
+  have valid: v < Array.length ms
+    using bounded room
+    by omega
+  have marked: has (mark_of ?ts (variable (trail_at s ?j))) seen = True
+    using placed seen_set_same[OF valid]
+    by simp
+  have pending: X (variable (trail_at s ?j))
+    using tail below marked
+    by (simp add: available.def)
+  have given: X v
+    using pending placed
+    by simp
+  have previous: X (variable (trail_at s q))
+      if here: q < i
+     and seen_q: has (mark_of ms (variable (trail_at s q))) seen = True for q
+    using tail here seen_set_keeps[OF valid seen_q]
+    by (simp add: available.def)
+  have next_literal: X (variable (Arena.literal (arena s) r j))
+      if start: k ≤ j
+     and within: j < n
+     and unmarked: has (mark_of ms (variable (Arena.literal (arena s) r j))) seen = False for j
+  proof (cases (v = variable (Arena.literal (arena s) r j)))
+    case True
+    then show ?thesis
+      using given
+      by simp
+  next
+    case False
+    have other: j ≠ k
+      using False named
+      by auto
+    have later: Suc k ≤ j
+      using other start
+      by omega
+    have unseen: has (mark_of ?ts (variable (Arena.literal (arena s) r j))) seen = False
+      using unmarked seen_set_other[OF False, of ms]
+      by simp
+    show ?thesis
+      using tail later within unseen
+      by (simp add: available.def let_in.def)
+  qed
+  show ?thesis
+    using previous next_literal
+    by (simp add: available.def let_in.def)
+qed
+
+section The trail prefix
+
+/// Passing a trail entry leaves the hypotheses for the earlier
+/// prefix intact.
+lemma lower_prefix:
+  assumes prior: lower_available s X ms (Suc i)
+    shows lower_available s X ms i
+proof -
+  have earlier: q < Suc i if q < i for q
+    using that
+    by omega
+  show ?thesis
+    using prior earlier
+    by (auto simp: lower_available.def)
+qed
+
+/// Once the clause has been read, adding the last trail entry back
+/// to a justified prefix requires only that entry when it was marked.
+lemma available_extend:
+  assumes done: n ≤ k
+      and earlier: ∀q < i. has (mark_of ms (variable (trail_at s q))) seen = True ⇒
+        X (variable (trail_at s q))
+      and last: has (mark_of ms (variable (trail_at s i))) seen = True ⇒
+        X (variable (trail_at s i))
+    shows available s X ms (Suc i) r k n
+proof -
+  have split: q = i ∨ q < i if q < Suc i for q
+    using that
+    by omega
+  have outside: ¬(j < n) if k ≤ j for j
+    using done that
+    by omega
+  show ?thesis
+    using split earlier last outside
+    by (auto simp: available.def)
+qed
+
+/// If there are no pending variables left, the lower-level
+/// hypotheses account for every marked variable.
+lemma available_last:
+  assumes prior: lower_available s X ms (Suc i)
+      and done: n ≤ k
+      and empty: pending_count s (level s) ms i = 0
+      and last: X (variable (trail_at s i))
+    shows available s X ms (Suc i) r k n
+proof -
+  have previous: X (variable (trail_at s q))
+      if inside: q < i
+     and marked: has (mark_of ms (variable (trail_at s q))) seen = True for q
+  proof -
+    have skipped: pending_at s (level s) ms q = False
+      using pending_positive[of s (level s) i ms] empty inside
+      by (cases (pending_at s (level s) ms q)) auto
+    have lower: level_of s (variable (trail_at s q)) ≠ level s
+      using skipped marked
+      by (simp add: pending_at.def let_in.def)
+    show ?thesis
+      using lower_prefix[OF prior] inside marked lower
+      by (simp add: lower_available.def)
+  qed
+  have earlier: ∀q < i. has (mark_of ms (variable (trail_at s q))) seen = True ⇒
+      X (variable (trail_at s q))
+    using previous
+    by blast
+  show ?thesis
+    using last
+    by (auto intro: available_extend[OF done earlier])
+qed
+
+/// A marked entry passed over by the scan is at a lower level.
+lemma available_skip:
+  assumes prior: lower_available s X ms (Suc i)
+      and done: n ≤ k
+      and skip: pending_at s (level s) ms i = False
+      and tail: available s X ms i r k n
+    shows available s X ms (Suc i) r k n
+proof -
+  have position: i < Suc i
+    by omega
+  have last: X (variable (trail_at s i))
+      if marked: has (mark_of ms (variable (trail_at s i))) seen = True
+  proof -
+    have lower: level_of s (variable (trail_at s i)) ≠ level s
+      using marked skip
+      by (simp add: pending_at.def let_in.def)
+    show ?thesis
+      using prior position marked lower
+      by (simp add: lower_available.def)
+  qed
+  have earlier: ∀q < i. has (mark_of ms (variable (trail_at s q))) seen = True ⇒
+      X (variable (trail_at s q))
+    using tail
+    by (simp add: available.def)
+  show ?thesis
+    by (rule available_extend[OF done earlier last])
+qed
+
+/// Resolving the pivot is justified by its reason. Each other literal
+/// of that reason was either marked at an earlier position or unread.
+lemma available_reason:
+  assumes kept: trail_invariant s
+      and closed: reason_closed s X
+      and done: n ≤ k
+      and inside: i < assigned s
+      and named: reason_of s (variable (trail_at s i)) = a
+      and clause: 2 ≤ a
+      and tail: available s X ms i a 0 (Arena.size (arena s) a)
+    shows available s X ms (Suc i) r k n
+proof -
+  have recorded: levels_recorded s
+      and consistent: trail_consistent s
+      and causal: reasons_causal s
+    using kept
+    by (auto simp: trail_invariant.def)
+  have enabled: 2 ≤ reason_of s (variable (trail_at s i))
+    using named clause
+    by simp
+  have explained: explains s (reason_of s (variable (trail_at s i))) i
+    using causal inside enabled
+    by (simp add: reasons_causal.def)
+  have explains s a i
+    using explained named
+    by simp
+  then have step: reason_propagates s a (trail_at s i)
+      and earlier: ∀m. m ∈ Arena.literals (arena s) a ⇒ m ≠ trail_at s i ⇒
+        position_of s (variable m) < i
+    by (auto simp: explains.def)
+  have others: X (variable m)
+      if member: m ∈ Arena.literals (arena s) a
+     and apart: m ≠ trail_at s i for m
+  proof (cases (has (mark_of ms (variable m)) seen))
+    case False
+    obtain j where within: j < Arena.size (arena s) a
+               and literal: m = Arena.literal (arena s) a j
+      using member member_literals
+      by blast
+    show ?thesis
+      using tail within literal False
+      by (auto simp: available.def let_in.def)
+  next
+    case True
+    let ?q = position_of s (variable m)
+    have below: ?q < i
+      using earlier member apart
+      by simp
+    have set: value s m ≠ Unassigned
+      using step member apart
+      by (simp add: reason_propagates.def)
+    have placed: variable (trail_at s ?q) = variable m
+      using position_assigned[OF recorded consistent set]
+      by simp
+    have marked: has (mark_of ms (variable (trail_at s ?q))) seen = True
+      using placed True
+      by simp
+    have X (variable (trail_at s ?q))
+      using tail below marked
+      by (simp add: available.def)
+    then show ?thesis
+      using placed
+      by simp
+  qed
+  have premise: ∀m. m ∈ Arena.literals (arena s) a ⇒ m ≠ trail_at s i ⇒ X (variable m)
+    using others
+    by blast
+  have whenever: (∀m. m ∈ Arena.literals (arena s) (reason_of s (variable (trail_at s i))) ⇒
+      m ≠ trail_at s i ⇒ X (variable m)) ⇒ X (variable (trail_at s i))
+    using closed inside enabled
+    by (simp add: reason_closed.def let_in.def)
+  have implied: X (variable (trail_at s i))
+    using whenever named premise
+    by simp
+  have prefix: ∀q < i. has (mark_of ms (variable (trail_at s q))) seen = True ⇒
+      X (variable (trail_at s q))
+    using tail
+    by (simp add: available.def)
+  show ?thesis
+    using implied
+    by (auto intro: available_extend[OF done prefix])
+qed
+
+section The conflict cut
+
+/// The result includes the literals already learned. With the marked
+/// variables from lower levels, it suffices to justify the rest of
+/// the current scan.
+def scan_cut : solver τ γ → (ℕ → prop) → Array.array ℕ → ℕ → ℕ → ℕ → ℕ → list ℕ → prop where
+  scan_cut s X ms i r k n ls =
+    (∀l. l ∈ ls ⇒ X (variable l)) ∧
+    (lower_available s X ms i ⇒ available s X ms i r k n)
+
+/// Reading a variable at the current level does not change the list
+/// of learned literals. Reading another variable adds it to the list.
+lemma scan_cut_mark:
+  assumes kept: trail_invariant s
+      and prior: scanning s fuel r k n i p ms
+      and inside: k < n
+      and named: variable (Arena.literal (arena s) r k) = v
+      and fresh: has (mark_of ms v) seen = False
+      and inserted: ts = (if level_of s v == level s then ls else Arena.literal (arena s) r k # ls)
+      and tail: scan_cut s X (Array.set ms v seen) i r (Suc k) n ts
+    shows scan_cut s X ms i r k n ls
+proof -
+  have known: level_of s v = level s ∨ X v
+      and literals: ∀l. l ∈ ls ⇒ X (variable l)
+    using tail inserted named
+    by (cases (level_of s v = level s)) (auto simp: scan_cut.def)
+  have enough: available s X ms i r k n if lower: lower_available s X ms i
+  proof -
+    have after: available s X (Array.set ms v seen) i r (Suc k) n
+      using tail lower_mark[OF lower known]
+      by (simp add: scan_cut.def)
+    show ?thesis
+      by (rule available_mark[OF kept prior inside named fresh after])
+  qed
+  show ?thesis
+    using enough literals
+    by (simp add: scan_cut.def)
+qed
+
+/// A root variable or a previously marked variable need not be
+/// justified again.
+lemma scan_cut_ignore:
+  assumes closed: reason_closed s X
+      and ignored: level_of s (variable (Arena.literal (arena s) r k)) = 0 ∨
+        has (mark_of ms (variable (Arena.literal (arena s) r k))) seen = True
+      and tail: scan_cut s X ms i r (Suc k) n ls
+    shows scan_cut s X ms i r k n ls
+using tail
+by (auto simp: scan_cut.def intro: available_ignore[OF closed ignored])
+
+/// A skipped trail entry is already accounted for at a lower level.
+lemma scan_cut_skip:
+  assumes done: n ≤ k
+      and skip: pending_at s (level s) ms i = False
+      and tail: scan_cut s X ms i r k n ls
+    shows scan_cut s X ms (Suc i) r k n ls
+proof -
+  have final: available s X ms (Suc i) r k n if lower: lower_available s X ms (Suc i)
+  proof -
+    have known: available s X ms i r k n
+      using tail lower_prefix[OF lower]
+      by (simp add: scan_cut.def)
+    show ?thesis
+      by (rule available_skip[OF lower done skip known])
+  qed
+  show ?thesis
+    using final tail
+    by (simp add: scan_cut.def)
+qed
+
+/// A resolution step replaces the last marked variable by the
+/// other variables of its reason.
+lemma scan_cut_reason:
+  assumes kept: trail_invariant s
+      and closed: reason_closed s X
+      and done: n ≤ k
+      and inside: i < assigned s
+      and named: reason_of s (variable (trail_at s i)) = a
+      and clause: 2 ≤ a
+      and tail: scan_cut s X ms i a 0 (Arena.size (arena s) a) ls
+    shows scan_cut s X ms (Suc i) r k n ls
+proof -
+  have final: available s X ms (Suc i) r k n if lower: lower_available s X ms (Suc i)
+  proof -
+    have known: available s X ms i a 0 (Arena.size (arena s) a)
+      using tail lower_prefix[OF lower]
+      by (simp add: scan_cut.def)
+    show ?thesis
+      by (rule available_reason[OF kept closed done inside named clause known])
+  qed
+  show ?thesis
+    using final tail
+    by (simp add: scan_cut.def)
+qed
+
+/// Reading the next literal preserves the cut. A new lower-level
+/// variable remains in the result and a new current-level variable
+/// becomes pending.
+lemma resolve_read_cut:
+  assumes kept: trail_invariant s
+      and raised: 0 < level s
+      and closed: reason_closed s X
+      and prior: scanning s (Suc fuel) r k n i p ms
+      and inside: k < n
+      and later: ∀r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1.
+        scanning s fuel r1 k1 n1 i1 p1 ms1 ⇒
+        resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r1 k1 n1 a1
+          i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1 =
+          (ms', t', sts', cns', fs', ls', uip, g', cand', need) ⇒
+            need = Learned ∧ scan_cut s X ms1 i1 r1 k1 n1 ls1
+      and result: resolve (Suc fuel) (level s) stamp (arena s) (levels s) (reasons s) ps (trail s)
+        r k n a i p w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', need)
+    shows need = Learned ∧ scan_cut s X ms i r k n ls
+proof -
+  let ?l = Arena.literal (arena s) r k
+  let ?v = variable ?l
+  let ?lv = default 0 (Array.get (levels s) ?v)
+  have reading: (k <? n) = True
+    using inside
+    by simp
+  have named: variable ?l = ?v
+    by simp
+  show ?thesis
+  proof (cases (?lv == 0))
+    case True
+    have zero: level_of s ?v = 0
+      using True
+      by (simp add: level_of.def)
+    have next_step: scanning s fuel r (Suc k) n i p ms
+      using raised zero
+      by (auto intro: scanning_ignore[OF prior inside])
+    have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r
+        (Suc k) n a i p w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', need)
+      using reading True result
+      by simp
+    have success: need = Learned
+        and tail: scan_cut s X ms i r (Suc k) n ls
+      using later next_step onward
+      by blast
+    have cut: scan_cut s X ms i r k n ls
+      using zero
+      by (auto intro: scan_cut_ignore[OF closed] tail)
+    show ?thesis
+      using success cut
+      by simp
+  next
+    case False
+    have nonzero: (?lv == 0) = False
+      using False
+      by simp
+    show ?thesis
+    proof (cases (has (mark_of ms ?v) seen))
+      case True
+      have next_step: scanning s fuel r (Suc k) n i p ms
+        using True
+        by (auto intro: scanning_ignore[OF prior inside])
+      have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r
+          (Suc k) n (Suc a) i p w g ls cand ms t sts cns fs =
+          (ms', t', sts', cns', fs', ls', uip, g', cand', need)
+        using reading nonzero True result
+        by simp
+      have success: need = Learned
+          and tail: scan_cut s X ms i r (Suc k) n ls
+        using later next_step onward
+        by blast
+      have cut: scan_cut s X ms i r k n ls
+        using True
+        by (auto intro: scan_cut_ignore[OF closed] tail)
+      show ?thesis
+        using success cut
+        by simp
+    next
+      case False
+      have fresh: has (mark_of ms ?v) seen = False
+        using False
+        by simp
+      let ?ts = Array.set ms ?v seen
+      let ?t = Vector.push t ?v
+      have step: scanning s fuel r (Suc k) n i (if ?lv == level s then Suc p else p) ?ts
+        using scanning_mark[OF kept prior inside named fresh]
+        by (simp add: level_of.def)
+      show ?thesis
+      proof (cases (?lv == level s))
+        case True
+        have positive: (level s == 0) = False
+          using raised
+          by simp
+        have next_step: scanning s fuel r (Suc k) n i (Suc p) ?ts
+          using step True
+          by simp
+        have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r
+            (Suc k) n (Suc a) i (Suc p) w g ls cand ?ts ?t sts cns fs =
+            (ms', t', sts', cns', fs', ls', uip, g', cand', need)
+          using reading nonzero fresh True positive result
+          by simp
+        have success: need = Learned
+            and tail: scan_cut s X ?ts i r (Suc k) n ls
+          using later next_step onward
+          by blast
+        have inserted: ls = (if level_of s ?v == level s then ls else ?l # ls)
+          using True
+          by (simp add: level_of.def)
+        show ?thesis
+          using success scan_cut_mark[OF kept prior inside named fresh inserted tail]
+          by simp
+      next
+        case False
+        have lower: (?lv == level s) = False
+            and next_step: scanning s fuel r (Suc k) n i p ?ts
+          using step False
+          by auto
+        let ?j = default 0 (Array.get ps ?v)
+        let ?c = default 0 (Array.get cns ?lv)
+        let ?f = default 0 (Array.get fs ?lv)
+        show ?thesis
+        proof (cases (default 0 (Array.get sts ?lv) == stamp))
+          case True
+          have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r
+              (Suc k) n (Suc a) i p (Suc w) g (?l # ls) cand ?ts ?t sts (Array.set cns ?lv (Suc ?c))
+              (Array.set fs ?lv (minimum ?f ?j)) =
+              (ms', t', sts', cns', fs', ls', uip, g', cand', need)
+            using reading nonzero fresh lower True result
+            by simp
+          have success: need = Learned
+              and tail: scan_cut s X ?ts i r (Suc k) n (?l # ls)
+            using later next_step onward
+            by blast
+          have inserted: ?l # ls = (if level_of s ?v == level s then ls else ?l # ls)
+            using lower
+            by (simp add: level_of.def)
+          show ?thesis
+            using success scan_cut_mark[OF kept prior inside named fresh inserted tail]
+            by simp
+        next
+          case False
+          have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r
+              (Suc k) n (Suc a) i p (Suc w) (Suc g) (?l # ls) cand ?ts ?t (Array.set sts ?lv stamp)
+              (Array.set cns ?lv 1) (Array.set fs ?lv ?j) =
+              (ms', t', sts', cns', fs', ls', uip, g', cand', need)
+            using reading nonzero fresh lower False result
+            by simp
+          have success: need = Learned
+              and tail: scan_cut s X ?ts i r (Suc k) n (?l # ls)
+            using later next_step onward
+            by blast
+          have inserted: ?l # ls = (if level_of s ?v == level s then ls else ?l # ls)
+            using lower
+            by (simp add: level_of.def)
+          show ?thesis
+            using success scan_cut_mark[OF kept prior inside named fresh inserted tail]
+            by simp
+        qed
+      qed
+    qed
+  qed
+qed
+
+/// At the end of a clause the scan passes over an unmarked entry,
+/// stops at the last pending variable or follows a clause reason.
+lemma resolve_trail_cut:
+  assumes kept: trail_invariant s
+      and explained: ∀j < assigned s. reason_of s (variable (trail_at s j)) ≠ 1
+      and raised: 0 < level s
+      and closed: reason_closed s X
+      and known: ∀l. l ∈ uip # ls' ⇒ X (variable l)
+      and prior: scanning s (Suc fuel) r k n i p ms
+      and done: n ≤ k
+      and later: ∀r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1.
+        scanning s fuel r1 k1 n1 i1 p1 ms1 ⇒
+        resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r1 k1 n1 a1
+          i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1 =
+          (ms', t', sts', cns', fs', ls', uip, g', cand', need) ⇒
+            need = Learned ∧ scan_cut s X ms1 i1 r1 k1 n1 ls1
+      and result: resolve (Suc fuel) (level s) stamp (arena s) (levels s) (reasons s) ps (trail s)
+        r k n a i p w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', need)
+    shows need = Learned ∧ scan_cut s X ms i r k n ls
+proof -
+  let ?j = i - 1
+  let ?l = default 0 (Array.get (trail s) ?j)
+  let ?v = variable ?l
+  let ?lv = default 0 (Array.get (levels s) ?v)
+  let ?q = default 0 (Array.get (reasons s) ?v)
+  have finished: (k <? n) = False
+    using done
+    by (simp add: compare_less.def)
+  have remaining: 0 < p
+      and prefix: 0 < i
+    using scanning_ready[OF prior done]
+    by auto
+  have nonzero: (i == 0) = False
+      and waiting: (p == 0) = False
+    using prefix remaining
+    by auto
+  have same: Suc ?j = i
+    using prefix
+    by omega
+  have start: scanning s (Suc fuel) r k n (Suc ?j) p ms
+    using prior same
+    by simp
+  show ?thesis
+  proof (cases (has (mark_of ms ?v) seen && ?lv == level s))
+    case False
+    have skip: pending_at s (level s) ms ?j = False
+      using False
+      by (simp add: pending_at.def let_in.def level_of.def trail_at.def)
+    have next_step: scanning s fuel r k n ?j p ms
+      by (rule scanning_skip[OF start done skip])
+    have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s)
+        r k n a ?j p w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', need)
+      using finished nonzero False result
+      by simp
+    have success: need = Learned
+        and tail: scan_cut s X ms ?j r k n ls
+      using later next_step onward
+      by blast
+    show ?thesis
+      using scan_cut_skip[OF done skip tail] same success
+      by simp
+  next
+    case True
+    have met: (has (mark_of ms ?v) seen && ?lv == level s) = True
+      using True
+      by simp
+    show ?thesis
+    proof (cases (p = 1))
+      case True
+      have current: pending_at s (level s) ms ?j = True
+        using met
+        by (simp add: pending_at.def let_in.def level_of.def trail_at.def)
+      have count: p = pending_count s (level s) ms (Suc ?j)
+        using start
+        by (simp add: scanning.def)
+      have empty: pending_count s (level s) ms ?j = 0
+        using count current True
+        by simp
+      have final: ls' = ls ∧ uip = complement ?l ∧ need = Learned
+        using finished nonzero met waiting True result
+        by simp
+      have literals: ∀l. l ∈ ls ⇒ X (variable l)
+          and last: X (variable (trail_at s ?j))
+        using final known complement_code[of ?l]
+        by (auto simp: trail_at.def)
+      have ready: available s X ms (Suc ?j) r k n if lower: lower_available s X ms (Suc ?j)
+        by (rule available_last[OF lower done empty last])
+      have cut: scan_cut s X ms (Suc ?j) r k n ls
+        using literals ready
+        by (simp add: scan_cut.def)
+      show ?thesis
+        using final cut same
+        by simp
+    next
+      case False
+      have several: (p == 1) = False
+        using False
+        by simp
+      have current: pending_at s (level s) ms ?j = True
+        using met
+        by (simp add: pending_at.def let_in.def level_of.def trail_at.def)
+      have named: reason_of s (variable (trail_at s ?j)) = ?q
+        by (simp add: reason_of.def trail_at.def)
+      have clause: 2 ≤ ?q
+          and next_step: scanning s fuel ?q 0 (Arena.size (arena s) ?q) ?j (p - 1) ms
+        using scanning_reason[OF kept explained raised start done current False named]
+        by auto
+      have position: ?j < assigned s
+        using start
+        by (simp add: scanning.def; omega)
+      have ordinary: ?q ≠ 0
+          and stated: ?q ≠ 1
+        using clause
+        by omega
+      have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s)
+          ?q 0 (Arena.size (arena s) ?q) 0 ?j (p - 1) w g ls
+          (if p + w + 1 == a then r else cand) ms t sts cns fs =
+          (ms', t', sts', cns', fs', ls', uip, g', cand', need)
+        using finished nonzero met waiting several ordinary stated result
+        by simp
+      have success: need = Learned
+          and tail: scan_cut s X ms ?j ?q 0 (Arena.size (arena s) ?q) ls
+        using later next_step onward
+        by blast
+      show ?thesis
+        using scan_cut_reason[OF kept closed done position named clause tail] same success
+        by simp
+    qed
+  qed
+qed
+
+/// The loop cannot exhaust its fuel or request a theory explanation
+/// on a Boolean trail satisfying the scan invariant.
+lemma resolve_cut:
+  assumes kept: trail_invariant s
+      and explained: ∀j < assigned s. reason_of s (variable (trail_at s j)) ≠ 1
+      and raised: 0 < level s
+      and closed: reason_closed s X
+      and known: ∀l. l ∈ uip # ls' ⇒ X (variable l)
+      and prior: scanning s fuel r k n i p ms
+      and result: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s)
+        r k n a i p w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', need)
+    shows need = Learned ∧ scan_cut s X ms i r k n ls
+using prior result
+proof (induct fuel arbitrary: r k n a i p w g ls cand ms t sts cns fs)
+  case (Zero r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1)
+  then show ?case
+    by (simp add: scanning.def analysis_budget.def)
+next
+  case (Suc fuel1 r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1)
+  have prior1: scanning s (Suc fuel1) r1 k1 n1 i1 p1 ms1
+      and result1: resolve (Suc fuel1) (level s) stamp (arena s) (levels s) (reasons s) ps
+        (trail s) r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1 =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', need)
+    using Suc.prems
+    by auto
+  have later: ∀r2 k2 n2 a2 i2 p2 w2 g2 ls2 c2 ms2 t2 sts2 cns2 fs2.
+      scanning s fuel1 r2 k2 n2 i2 p2 ms2 ⇒
+      resolve fuel1 (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r2 k2 n2 a2
+        i2 p2 w2 g2 ls2 c2 ms2 t2 sts2 cns2 fs2 =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', need) ⇒
+            need = Learned ∧ scan_cut s X ms2 i2 r2 k2 n2 ls2
+    using Suc.IH
+    by blast
+  show ?case
+  proof (cases (k1 < n1))
+    case True
+    show ?thesis
+      by (rule resolve_read_cut[OF kept raised closed prior1 True later result1])
+  next
+    case False
+    have done: n1 ≤ k1
+      using False
+      by omega
+    show ?thesis
+      by (rule resolve_trail_cut[OF kept explained raised closed known prior1 done later result1])
+  qed
+qed
+
+/// On a well-formed arena and a Boolean trail, analysis of a conflict
+/// at the current positive level always finds a unique implication point.
+theorem analyse_learns:
+  assumes kept: trail_invariant s
+      and formed: Layout.well_formed (arena s)
+      and explained: ∀j < assigned s. reason_of s (variable (trail_at s j)) ≠ 1
+      and raised: 0 < level s
+      and current: conflict_level s c = level s
+      and conflict: conflicting (values s) (arena s) c
+      and room: variables s ≤ Array.length (marks s)
+      and clear: ∀v. has (mark_of (marks s) v) seen = False
+  obtains u clause g cand where analyse s c = (u, clause, g, cand, Learned)
+      and cuts_conflict s c clause
+proof -
+  let ?n = Arena.size (arena s) c
+  let ?fuel = assigned s + Arena.limit (arena s) + 2
+  have unread: unread_before s c 0 ?n (assigned s) (marks s)
+    by (rule conflict_unread[OF kept conflict])
+  have pending: pending_or_unread s c 0 ?n 0 (marks s)
+    by (rule conflict_pending[OF raised current clear])
+  have start: scanning s ?fuel c 0 ?n (assigned s) 0 (marks s)
+    using room unread pending pending_empty[OF clear] initial_budget[OF kept formed conflict]
+    by (simp add: scanning.def)
+  obtain m t sts cns fs ls uip g cand need where
+      resolved: resolve ?fuel (level s) (Suc (conflicts (counts s))) (arena s) (levels s)
+        (reasons s) (positions s) (trail s) c 0 ?n 0 (assigned s) 0 0 1 [] 0 (marks s)
+        (touched s) (level_stamps s) (level_counts s) (level_firsts s) =
+        (m, t, sts, cns, fs, ls, uip, g, cand, need)
+    by (rule resolve_outcome)
+  have universal: reason_closed s (λv. ⊤)
+    by (simp add: reason_closed.def let_in.def)
+  have total: ∀l. l ∈ uip # ls ⇒ (λv. ⊤) (variable l)
+    by simp
+  have success: need = Learned
+    using resolve_cut[OF kept explained raised universal total start resolved]
+    by simp
+  have result: analyse s c = (with_analysis m t sts cns fs s, uip # ls, g, cand, Learned)
+    using analyse_result[OF resolved] success
+    by simp
+  have reached: X (variable l)
+      if closed: reason_closed s X
+     and known: ∀m. m ∈ uip # ls ⇒ X (variable m)
+     and member: l ∈ Arena.literals (arena s) c for X l
+  proof -
+    have cut: scan_cut s X (marks s) (assigned s) c 0 ?n []
+      using resolve_cut[OF kept explained raised closed known start resolved]
+      by simp
+    have lower: lower_available s X (marks s) (assigned s)
+      using clear
+      by (simp add: lower_available.def)
+    obtain j where inside: j < ?n
+               and named: l = Arena.literal (arena s) c j
+      using member member_literals
+      by blast
+    show ?thesis
+      using cut lower inside named clear
+      by (auto simp: scan_cut.def available.def let_in.def)
+  qed
+  have cuts: cuts_conflict s c (uip # ls)
+    using reached
+    by (simp only: cuts_conflict.def; blast)
+  show thesis
+    by (rule that[OF result cuts])
+qed
+
+section Reasons needed by a proof chain
+
+/// A variable is reachable if the root assignments and the variables
+/// in the learned clause suffice to derive it by following reasons.
+def reachable : solver τ γ → list ℕ → ℕ → prop where
+  reachable s ls v =
+    ∀X. reason_closed s X ⇒ (∀l. l ∈ ls ⇒ X (variable l)) ⇒ X v
+
+/// Any closed set containing the clause contains every reachable variable.
+lemma reachable_in:
+  assumes given: reachable s ls v
+      and closed: reason_closed s X
+      and known: ∀l. l ∈ ls ⇒ X (variable l)
+    shows X v
+using given closed known
+by (auto simp: reachable.def)
+
+/// Every variable of a conflict cut off by the learned clause is reachable.
+lemma reachable_conflict:
+  assumes cut: cuts_conflict s c ls
+      and member: l ∈ Arena.literals (arena s) c
+    shows reachable s ls (variable l)
+using cut member
+by (auto simp: reachable.def cuts_conflict.def)
+
+/// A reachable variable above the root which is absent from the learned
+/// clause must have a clause reason.
+lemma reachable_reason:
+  assumes given: reachable s ls v
+      and above: level_of s v ≠ 0
+      and outside: ∀l. l ∈ ls ⇒ variable l ≠ v
+    shows 2 ≤ reason_of s v
+proof -
+  let ?X = λw. w ≠ v ∨ 2 ≤ reason_of s w
+  have rooted: ?X w if root: level_of s w = 0 for w
+    using above root
+    by auto
+  have closed: reason_closed s ?X
+    using rooted
+    by (auto simp: reason_closed.def let_in.def)
+  have known: ∀l. l ∈ ls ⇒ ?X (variable l)
+    using outside
+    by auto
+  have available: ?X v
+    by (rule reachable_in[OF given closed known])
+  show ?thesis
+    using available
+    by simp
+qed
+
+/// For a variable outside the learned clause, any derivation must first
+/// supply all other variables of its reason. Add this requirement to
+/// an arbitrary closed set of variables.
+lemma require_reason:
+  assumes closed: reason_closed s X
+      and above: level_of s v ≠ 0
+      and member: m ∈ Arena.literals (arena s) (reason_of s v)
+      and distinct: variable m ≠ v
+    shows reason_closed s (λw. X w ∧ (w = v ⇒ X (variable m)))
+proof -
+  let ?Y = λw. X w ∧ (w = v ⇒ X (variable m))
+  have rooted: ?Y w if root: level_of s w = 0 for w
+    using above root closed
+    by (auto simp: reason_closed.def)
+  have step: ?Y (variable (trail_at s i))
+      if inside: i < assigned s
+     and clause: 2 ≤ reason_of s (variable (trail_at s i))
+     and others: ∀y. y ∈ Arena.literals (arena s) (reason_of s (variable (trail_at s i))) ⇒
+       y ≠ trail_at s i ⇒ ?Y (variable y) for i
+  proof -
+    let ?l = trail_at s i
+    have prior: ∀y. y ∈ Arena.literals (arena s) (reason_of s (variable ?l)) ⇒
+        y ≠ ?l ⇒ X (variable y)
+      using others
+      by auto
+    have derived: X (variable ?l)
+      using closed inside clause prior
+      by (simp add: reason_closed.def let_in.def)
+    have needed: X (variable m) if same: variable ?l = v
+    proof -
+      have other: m ≠ ?l
+        using same distinct
+        by auto
+      show ?thesis
+        using same member prior other
+        by simp
+    qed
+    show ?thesis
+      using derived needed
+      by blast
+  qed
+  show ?thesis
+    using rooted step
+    by (simp add: reason_closed.def let_in.def)
+qed
+
+/// The proof chain can descend from a reachable variable to every
+/// variable in its reason, including the pivot itself.
+lemma reachable_dependency:
+  assumes given: reachable s ls v
+      and above: level_of s v ≠ 0
+      and outside: ∀l. l ∈ ls ⇒ variable l ≠ v
+      and member: m ∈ Arena.literals (arena s) (reason_of s v)
+    shows reachable s ls (variable m)
+proof (cases (variable m = v))
+  case True
+  then show ?thesis
+    using given
+    by simp
+next
+  case False
+  have needed: X (variable m)
+      if closed: reason_closed s X
+     and known: ∀l. l ∈ ls ⇒ X (variable l) for X
+  proof -
+    let ?Y = λw. X w ∧ (w = v ⇒ X (variable m))
+    have strengthened: reason_closed s ?Y
+      by (rule require_reason[OF closed above member False])
+    have initial: ∀l. l ∈ ls ⇒ ?Y (variable l)
+      using known outside
+      by auto
+    have available: ?Y v
+      by (rule reachable_in[OF given strengthened initial])
+    show ?thesis
+      using available
+      by simp
+  qed
+  show ?thesis
+    using needed
+    by (simp add: reachable.def)
+qed

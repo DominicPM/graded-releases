@@ -1,0 +1,273 @@
+/// The certifying CDCL solver: loading a problem, searching, and certified
+/// answers.
+///
+/// A problem's clauses are loaded as the input clauses of the engine, with
+/// the identifiers `0`, …, `m - 1` in order, and lemmas with certificates
+/// may follow ([`load`]). A search without a theory first tries the lucky
+/// phases of [`theory@Logic.Propositional.SAT.CDCL.Decide.Lucky`], which
+/// satisfy many problems at once, and otherwise runs the search loop
+/// ([`theory@Logic.Propositional.SAT.CDCL.Search.Basic`]) for the given
+/// number of steps ([`run_lucky`]), or also until a given number of
+/// conflicts ([`run_within`]); a search with a theory solver runs the
+/// loop of [`theory@Logic.Propositional.SAT.CDCL.Search.Theory`] instead
+/// ([`search_with`]), since its theory must check every assignment. A
+/// satisfied engine proposes its assignment, extended to the variables that
+/// inprocessing removed, as a model ([`model`]); a refuted one proposes its
+/// log as an LRAT refutation, trimming it when requested and possible
+/// ([`refutation`]). Every Boolean proposal passes through
+/// [`certify`][`Logic.Propositional.SAT.Certify.certify`], so a `Sat`
+/// answer is a model of the problem ([`solve_sat`], [`solve_within_sat`])
+/// and an `Unsat` answer means it is unsatisfiable ([`solve_unsat`],
+/// [`solve_within_unsat`]) whatever the engine does.
+/// The answer of a search with a theory is proposed only, for a caller
+/// that validates the certificates of its theory lemmas.
+///
+/// The engine is sized by the problem's declared variables. A literal
+/// beyond them makes the problem ill-formed; certification then rejects
+/// every answer, so the engine need not guard against it.
+theory Logic.Propositional.SAT.CDCL.Solver where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Semantics
+import Logic.Propositional.CNF.Verification as Verification
+open import Logic.Propositional.SAT.CDCL.Decide.Lucky
+import Logic.Propositional.SAT.CDCL.Inprocess.Reconstruct as Reconstruct
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+import Logic.Propositional.SAT.CDCL.Proof.Trim as Trim
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Propagator
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+import Logic.Propositional.SAT.CDCL.Search.Theory as Theory
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.Certify
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+/// Loading a problem into the engine.
+section Loading
+
+/// The literal codes of the clauses.
+def codes : cnf ℕ → list (list ℕ) where
+  codes clauses = [[literal_code l | l ← c] | c ← clauses]
+
+/// Add the lemmas, given by their literal codes and certificates, in order.
+fun add_lemmas : solver τ γ → list (list ℕ × γ) → solver τ γ where
+  add_lemmas s [] = s |
+  add_lemmas s (item # rest) =
+    let (literals, certificate) = item in
+    add_lemmas (add_lemma s literals certificate) rest
+
+/// The engine for a problem under the given parameters and theory state,
+/// with the problem's clauses as its input clauses, followed by the
+/// `extra` lemmas.
+def load : options → τ → problem → list (list ℕ × γ) → solver τ γ where
+  load o t p extra =
+    let clauses = clause_list p in
+    let s = initial o (variable_count p) (length clauses) t in
+    add_lemmas (add_inputs s 0 (codes clauses)) extra
+
+/// Reading the answer from the engine.
+section Answers
+
+/// The model of a satisfied engine, one truth value per variable: its
+/// assignment, extended to the variables that inprocessing removed. The
+/// extension writes a copy of the assignment, `Array.Array (Array.to_list
+/// (values s))`, equal to it, so that a target updating arrays in place
+/// leaves the engine's own assignment as it is, at the cost of one pass
+/// over it per model.
+def model : solver τ γ → list bool where
+  model s =
+    (let n = variables s in
+     let full = Reconstruct.extend (extension s) n (Array.Array (Array.to_list (values s))) in
+     [Reconstruct.value_at full (positive v) == Holds | v ← [0 ..< n]])
+
+/// Read the refutation for the first `m` input clauses. Trimming works
+/// backwards from a final derivation of the empty clause. If the log
+/// ends differently, submit the full proof for checking instead.
+def refutation : solver τ γ → ℕ → maybe (list (step γ)) where
+  refutation s m =
+    if trim (parameters s) then
+      (case Trim.trim (log s) m (next_id s) of
+         Just ss ⇒ Just ss
+       | Nothing ⇒ Proof.steps (log s))
+    else Proof.steps (log s)
+
+/// Both sources of a proposed refutation use the same proof log.
+lemma refutation_cases:
+  assumes listed: refutation s m = Just ss
+    shows Trim.trim (log s) m (next_id s) = Just ss ∨ Proof.steps (log s) = Just ss
+using listed
+by (cases (trim (parameters s)); cases (Trim.trim (log s) m (next_id s)); auto simp: refutation.def)
+
+/// Trimming cannot lose a proof whose full list of steps can be read.
+lemma refutation_exists:
+  assumes full: Proof.steps (log s) = Just steps
+    shows ∃ss. refutation s m = Just ss
+using full
+by (cases (trim (parameters s)); cases (Trim.trim (log s) m (next_id s)); auto simp: refutation.def)
+
+/// The answer that the outcome of a search proposes, for a problem of `m`
+/// clauses. False assumptions say nothing about the problem itself.
+fun proposal : ℕ → outcome τ γ → answer (list bool) γ where
+  proposal m (Satisfied s) = Sat (model s) |
+  proposal m (Refuted s) =
+    (case refutation s m of
+       Nothing ⇒ Unknown
+     | Just steps ⇒ Unsat steps) |
+  proposal m (Exhausted s) = Unknown |
+  proposal m (Failed s) = Unknown |
+  proposal _ (FalseAssumption _) = Unknown
+
+/// Solving problems.
+section Solving
+
+/// Search for at most `fuel` steps of the search loop
+/// [`run`][`Logic.Propositional.SAT.CDCL.Search.Basic.run`], explaining
+/// theory reasons by `explain`, until the engine has met `limit` conflicts
+/// since loading: the loop runs one step at a time, and the search is
+/// exhausted once the count of conflicts reaches the limit. The steps also
+/// count decisions and maintenance, so the conflicts bound the work of a
+/// search as a solver's users expect, and the steps keep it total.
+fun run_within : ℕ → ℕ → (solver τ γ → ℕ → solver τ γ) → solver τ γ →
+    outcome τ γ where
+  run_within Zero limit explain s = Exhausted s |
+  run_within (Suc k) limit explain s =
+    if limit ≤? conflicts (counts s) then Exhausted s
+    else
+      (case run 1 explain s of
+         Exhausted s1 ⇒ run_within k limit explain s1
+       | Satisfied s1 ⇒ Satisfied s1
+       | Refuted s1 ⇒ Refuted s1
+       | Failed s1 ⇒ Failed s1
+       | FalseAssumption s1 ⇒ FalseAssumption s1)
+
+/// Search by the search loop `loop`, explaining theory reasons by
+/// `explain`, after the lucky phases: an engine that they satisfy is
+/// satisfied at once. They are tried only when propagation at the root
+/// level finds no conflict; a conflict there is
+/// [resolved][`Logic.Propositional.SAT.CDCL.Search.Basic.resolve`], which
+/// refutes the clauses, and when the phases fail the loop runs from the
+/// root level, as it does alone. The phases decide every variable with one
+/// polarity and need an empty list of assumptions: an incremental call
+/// decides its assumptions first, in order, so that a false one yields a
+/// core, and a phase would decide them otherwise. A search with a theory
+/// runs without them, since the theory must check every assignment. An
+/// engine that loading already made inconsistent, whose log ends with the
+/// empty clause, is refuted at once, before the loop.
+def run_lucky : (solver τ γ → outcome τ γ) → (solver τ γ → ℕ → solver τ γ) →
+    solver τ γ → outcome τ γ where
+  run_lucky loop explain s =
+    if inconsistent s then Refuted s
+    else
+      let (s1, c) = propagate s 0 in
+      if 0 <? c then
+        (case resolve explain s1 c of
+           Next s2 ⇒ loop s2
+         | Done o ⇒ o)
+      else
+        let (s2, found) = lucky (derive_units explain s1) in
+        if found then Satisfied s2 else loop s2
+
+/// Search for an answer to a problem, after the lucky phases, for at most
+/// `fuel` steps, under the default parameters and without theories.
+def search : ℕ → problem → answer (list bool) unit where
+  search fuel p =
+    let s = (load defaults () p [] : solver unit unit) in
+    let explain = (λt v. t) in
+    proposal (length (clause_list p)) (run_lucky (run fuel explain) explain s)
+
+/// Search for an answer to a problem, after the lucky phases, for at most
+/// `fuel` steps and until `limit` conflicts, under the default parameters
+/// and without theories.
+def search_within : ℕ → ℕ → problem → answer (list bool) unit where
+  search_within fuel limit p =
+    let s = (load defaults () p [] : solver unit unit) in
+    let explain = (λt v. t) in
+    proposal (length (clause_list p)) (run_lucky (run_within fuel limit explain) explain s)
+
+/// Search for an answer to a problem with the theory `p`, from the theory
+/// state `t` and under the parameters `o`, for at most `fuel` steps, the
+/// theory queuing at most `budget` requests at each consultation. The
+/// `extra` lemmas follow the problem's clauses. The answer is proposed, not
+/// certified: its theory lemmas need the theory's validator.
+def search_with : options → Propagator.propagator τ γ → τ → ℕ → ℕ → problem →
+    list (list ℕ × γ) → answer (list bool) γ where
+  search_with o p t fuel budget problem extra =
+    let s = load o t problem extra in
+    proposal (length (clause_list problem)) (Theory.run fuel p budget s)
+
+/// Search for an answer with the given fuel and certify it.
+def solve : ℕ → problem → answer (list bool) unit where
+  solve fuel p = certify p (search fuel p)
+
+/// A satisfying assignment the solver returns is a model of the problem's
+/// clauses.
+theorem solve_sat:
+  assumes solve fuel p = Sat assignment
+    shows Verification.valuation assignment ⊨ clause_list p
+proof -
+  have certify p (search fuel p) = Sat assignment
+    using assms
+    by (simp add: solve.def)
+  then show ?thesis
+    by (rule certify_sat)
+qed
+
+/// When the solver returns a refutation, the problem's clauses are
+/// unsatisfiable.
+theorem solve_unsat:
+  assumes solve fuel p = Unsat steps
+    shows unsatisfiable (clause_list p)
+proof -
+  have certify p (search fuel p) = Unsat steps
+    using assms
+    by (simp add: solve.def)
+  then show ?thesis
+    by (rule certify_unsat)
+qed
+
+/// Search for an answer for at most `fuel` steps and until `limit`
+/// conflicts, and certify it.
+def solve_within : ℕ → ℕ → problem → answer (list bool) unit where
+  solve_within fuel limit p = certify p (search_within fuel limit p)
+
+/// A satisfying assignment that the solver returns within a conflict limit
+/// is a model of the problem's clauses.
+theorem solve_within_sat:
+  assumes solve_within fuel limit p = Sat assignment
+    shows Verification.valuation assignment ⊨ clause_list p
+proof -
+  have certify p (search_within fuel limit p) = Sat assignment
+    using assms
+    by (simp add: solve_within.def)
+  then show ?thesis
+    by (rule certify_sat)
+qed
+
+/// When the solver returns a refutation within a conflict limit, the
+/// problem's clauses are unsatisfiable.
+theorem solve_within_unsat:
+  assumes solve_within fuel limit p = Unsat steps
+    shows unsatisfiable (clause_list p)
+proof -
+  have certify p (search_within fuel limit p) = Unsat steps
+    using assms
+    by (simp add: solve_within.def)
+  then show ?thesis
+    by (rule certify_unsat)
+qed

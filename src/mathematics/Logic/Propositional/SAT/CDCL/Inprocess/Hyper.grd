@@ -1,0 +1,358 @@
+/// Hyper-binary resolution and dominators in failed-literal probing.
+///
+/// Probing a literal `l` assigns it at level `1` and propagates
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic`]), so every literal
+/// assigned there is implied by `l`. This theory arranges those literals in a
+/// tree rooted at `l` in which each literal follows from its parent by a
+/// binary clause, its *edge*. When the reason for `u` is `¬p ∨ u` and `p`
+/// holds at level `1`, the tree uses `p` as the parent and the reason as
+/// the edge. Otherwise write the reason as `u ∨ ¬k₁ ∨ … ∨ ¬kₘ ∨ C`, where
+/// the `kᵢ` hold at level `1` and `C` is false at the root. The parent is
+/// the *dominator* `d` of the `kᵢ`, their nearest common ancestor. To find
+/// it, move the later literal up one edge until the paths meet
+/// ([`common_ancestor`]). If there are no `kᵢ`, use the probed literal
+/// itself. The edge is the
+/// *hyper-binary resolvent* `¬d ∨ u` (Bacchus, *Enhancing Davis Putnam with
+/// extended binary clause reasoning*, 2002; Heule, Järvisalo and Biere,
+/// *Revisiting hyper binary resolution*, 2013), derived by reverse unit
+/// propagation: with `d` true and `u` false, the edges of the tree paths from
+/// `d` to the `kᵢ`, listed top down, make the `kᵢ` true, the unit clauses of
+/// `C` make `C` false, and the reason is falsified ([`resolvent_hints`]).
+/// [`hyper_resolve`] builds the tree along the trail of level `1`, since the
+/// other literals of a reason precede its literal there.
+///
+/// A resolvent subsumes its reason when `¬d` is one of the reason's literals,
+/// that is when `d` is one of the `kᵢ`. Once a probe ends without a conflict
+/// ([`end_probe`]), each such reason is replaced by its resolvent, which is
+/// irredundant when the reason is. The other resolvents are kept as learned
+/// binary clauses marked *hyper*, as in CaDiCaL: they shortcut the long
+/// reasons in later propagation, and the next reduction deletes those that
+/// conflict analysis has not used. When the probe ends in a conflict, the
+/// dominator `d` of the conflicting clause is a failed literal
+/// ([`learn_dominator`]): `¬d` is derived from the tree paths and that clause
+/// as a resolvent is, and so is `¬p` for every ancestor `p` of `d`, from the
+/// unit clause of its child and the child's edge ([`ancestor_units`]). The
+/// probed literal is `d` or one of its ancestors, so the probe learns at least
+/// what probing without the tree learns. The resolvents are then all deleted.
+///
+/// The tree is kept in arrays indexed by variable, written for each literal
+/// in trail order before any read of it, so they need no clearing between
+/// probes; the marks of a path collection are stamps, reset in constant time.
+/// Every literal assigned at level `1` other than the probed one has a clause
+/// as its reason, as propagation by clauses gives it.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Hyper where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Inprocess.Gates as Gates
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+/// The implication tree of a probe.
+section Trees
+
+/// The implication tree of the literals assigned by probing one literal, and
+/// the resolvents logged for it.
+structure probe_tree = ProbeTree
+  /// The parent of each variable assigned at level `1`, a literal.
+  tree_parents : Array.array ℕ,
+  /// The identifier of the edge of each variable assigned at level `1`: the
+  /// binary clause of the complement of its parent and its literal.
+  tree_edges : Array.array ℕ,
+  /// The variables of the paths collected for one resolvent.
+  path_marks : Stamp.stamps,
+  /// The resolvents that do not subsume their reasons, three words each:
+  /// the resolvent's identifier and its two literals.
+  scaffolding : Vector.vector ℕ,
+  /// The resolvents that subsume their reasons, four words each: the
+  /// reason's reference, the resolvent's identifier and its two literals.
+  subsuming : Vector.vector ℕ
+
+/// The tree for an engine of `n` variables, before any probe.
+def make_probe_tree : ℕ → probe_tree where
+  make_probe_tree n =
+    ProbeTree (Array.make n 0) (Array.make n 0) (Stamp.make_stamps n) Vector.empty Vector.empty
+
+/// The nearest common ancestor of the literals `a` and `b` of the tree, with
+/// fuel: the later of the two on the trail climbs to its parent until they
+/// meet.
+fun common_ancestor : ℕ → Array.array ℕ → Array.array ℕ → ℕ → ℕ → ℕ where
+  common_ancestor Zero _ _ a _ = a |
+  common_ancestor (Suc fuel) positions parents a b =
+    if a == b then a
+    else
+      let u = variable a in
+      let v = variable b in
+      if default 0 (Array.get positions v) <? default 0 (Array.get positions u) then
+        common_ancestor fuel positions parents (default 0 (Array.get parents u)) b
+      else common_ancestor fuel positions parents a (default 0 (Array.get parents v))
+
+/// Hyper-binary resolvents.
+section Resolvents
+
+/// Whether literal `x` is false above the root level.
+def lifted_false : solver τ γ → ℕ → bool where
+  lifted_false s x = value s x == Fails && notb (level_of s (variable x) == 0)
+
+/// The dominator of the complements of the literals false above the root
+/// level among the `k` literals from index `j` on of the clause at `r`, and
+/// of `found`, the dominator of those before them, if any.
+fun dominator_from : ℕ → solver τ γ → Array.array ℕ → ℕ → ℕ → ℕ → maybe ℕ → maybe ℕ where
+  dominator_from Zero _ _ _ _ _ found = found |
+  dominator_from (Suc k) s parents fuel r j found =
+    let x = Arena.literal (arena s) r j in
+    if notb (lifted_false s x) then dominator_from k s parents fuel r (Suc j) found
+    else
+      let c = complement x in
+      let d =
+        (case found of
+           Nothing ⇒ c
+         | Just e ⇒ common_ancestor fuel (positions s) parents e c) in
+      dominator_from k s parents fuel r (Suc j) (Just d)
+
+/// The edges of the tree path from literal `c` up to its ancestor `d`, top
+/// down, before `path`, with fuel. The climb marks the variables it passes
+/// and stops early at a marked one, whose path is listed already.
+fun path_hints : ℕ → Array.array ℕ → Array.array ℕ → ℕ → ℕ → Stamp.stamps → list ℕ →
+    Stamp.stamps × list ℕ where
+  path_hints Zero _ _ _ _ marks path = (marks, path) |
+  path_hints (Suc fuel) parents edges d c marks path =
+    let v = variable c in
+    if c == d || Stamp.marked marks v then (marks, path)
+    else
+      path_hints fuel parents edges d (default 0 (Array.get parents v)) (Stamp.mark marks v)
+        (default 0 (Array.get edges v) # path)
+
+/// Collect the hints of the clause at `r` for the dominator `d`, over its `k`
+/// literals from index `j` on: the unit clauses of those false at the root
+/// level, before `units`, and the tree paths to the complements of the other
+/// false ones, latest first, before `paths`. The result is the marks, the
+/// unit clauses, the paths and whether `d` is the complement of one of the
+/// literals, or `direct`.
+fun collect_hints : ℕ → solver τ γ → probe_tree → ℕ → ℕ → ℕ → ℕ → Stamp.stamps → list ℕ →
+    list (list ℕ) → bool → Stamp.stamps × list ℕ × list (list ℕ) × bool where
+  collect_hints Zero _ _ _ _ _ _ marks units paths direct = (marks, units, paths, direct) |
+  collect_hints (Suc k) s t fuel d r j marks units paths direct =
+    let x = Arena.literal (arena s) r j in
+    let v = variable x in
+    if notb (value s x == Fails) then
+      collect_hints k s t fuel d r (Suc j) marks units paths direct
+    else if level_of s v == 0 then
+      collect_hints k s t fuel d r (Suc j) marks (unit_of s v # units) paths direct
+    else
+      let c = complement x in
+      let (marks1, path) = path_hints fuel (tree_parents t) (tree_edges t) d c marks [] in
+      collect_hints k s t fuel d r (Suc j) marks1 units (path # paths) (direct || c == d)
+
+/// The hints of a clause with the literal `¬d` derived from the clause at `r`
+/// and the tree, for the dominator `d` of the complements of the clause's
+/// literals false above the root level, in an order in which reverse unit
+/// propagation uses them, and whether `d` is one of those complements.
+def resolvent_hints : solver τ γ → probe_tree → ℕ → ℕ → probe_tree × list ℕ × bool where
+  resolvent_hints s t d r =
+    let i = Arena.identifier (arena s) r in
+    let n = Arena.size (arena s) r in
+    let (marks, units, paths, direct) =
+      collect_hints n s t (Suc (assigned s)) d r 0 (Stamp.reset (path_marks t)) [] [] False in
+    (with_path_marks marks t, units ++ concat (reverse paths) ++ [i], direct)
+
+/// Building the tree.
+section Building
+
+/// Give each of the next `k` trail literals its parent and edge.
+/// A binary reason is itself an edge only if its antecedent belongs
+/// to the probe. A root assignment has a unit clause instead of a
+/// parent pointer, so use the ordinary resolution hints in that case.
+fun hyper_resolve_from : ℕ → solver τ γ → probe_tree → ℕ → ℕ → solver τ γ × probe_tree where
+  hyper_resolve_from Zero s t _ _ = (s, t) |
+  hyper_resolve_from (Suc k) s t l p =
+    let u = trail_at s p in
+    let v = variable u in
+    let r = reason_of s v in
+    let a = arena s in
+    let other = Gates.other_literal a u r in
+    if Arena.size a r == 2 && notb (level_of s (variable other) == 0) then
+      (let t1 = with_tree_parents (Array.set (tree_parents t) v (complement other)) t in
+       let t2 = with_tree_edges (Array.set (tree_edges t1) v (Arena.identifier a r)) t1 in
+       hyper_resolve_from k s t2 l (Suc p))
+    else
+      let fuel = Suc (assigned s) in
+      let d = default l (dominator_from (Arena.size a r) s (tree_parents t) fuel r 0 Nothing) in
+      let (t1, hints, direct) = resolvent_hints s t d r in
+      let i = next_id s in
+      let x = complement d in
+      let s1 = with_next_id (Suc i) (with_log (Proof.add_derived (log s) i [x; u] hints) s) in
+      let t2 = with_tree_parents (Array.set (tree_parents t1) v d) t1 in
+      let t3 = with_tree_edges (Array.set (tree_edges t2) v i) t2 in
+      let t4 =
+        (if direct then with_subsuming (Vector.push_list (subsuming t3) [r; i; x; u]) t3
+         else with_scaffolding (Vector.push_list (scaffolding t3) [i; x; u]) t3) in
+      hyper_resolve_from k s1 t4 l (Suc p)
+
+/// Build the tree of the probe of literal `l`, assigned at level `1` and
+/// propagated, in trail order. Derive a binary resolvent for each
+/// implication whose reason cannot serve directly as its tree edge.
+def hyper_resolve : solver τ γ → probe_tree → ℕ → solver τ γ × probe_tree where
+  hyper_resolve s t l =
+    let p = level_start s 1 in
+    let t1 = with_tree_parents (Array.set (tree_parents t) (variable l) l) t in
+    hyper_resolve_from (assigned s - Suc p) s t1 l (Suc p)
+
+/// Ending a probe.
+section Ending
+
+/// Whether the resolvent of the literals `x` and `u` may be stored: they
+/// are distinct codes of the variables. The check never fires on a
+/// resolvent that a probe records while the trail holds codes of the
+/// variables: its literals are the complement of a literal true at level
+/// `1`, which is false, and a literal implied there, which is true. Storing
+/// a clause keeps the invariants of the engine for distinct codes of its
+/// variables (`Logic.Propositional.SAT.CDCL.Analyse.Invariants.store_invariants`).
+def resolvent_fits : solver τ γ → ℕ → ℕ → bool where
+  resolvent_fits s x u =
+    let n = variables s in
+    notb (x == u) && x <? n + n && u <? n + n
+
+/// The identifiers of `k` resolvents recorded in records of `w` words each,
+/// the first at word `j`, before `rest`.
+fun record_ids : ℕ → Vector.vector ℕ → ℕ → ℕ → list ℕ → list ℕ where
+  record_ids Zero _ _ _ rest = rest |
+  record_ids (Suc k) records w j rest =
+    record_ids k records w (j + w) (default 0 (Vector.get records j) # rest)
+
+/// Replace each of the `k` reasons recorded from word `j` on by the
+/// resolvent that subsumes it: the reason is deleted, unless it is garbage
+/// already, and the resolvent is stored with the reason's redundancy and
+/// glue. A record is skipped unless its reason is a clause, not a sentinel,
+/// of more than two literals, and its resolvent [fits][`resolvent_fits`].
+/// The check never fires on the records of a probe while the reasons of
+/// the trail are live clauses of the arena: each names the reason of a
+/// literal implied at level `1` that is not a binary clause
+/// (`Logic.Propositional.SAT.CDCL.Inprocess.Probe.Invariants.hyper_resolve_records`).
+/// Deleting a clause keeps the invariants of the engine for a clause of
+/// more than two literals that is the reason of no literal
+/// (`Logic.Propositional.SAT.CDCL.Propagate.Discard.discard_invariants`), so
+/// replacing the reasons keeps the start of a round at the root level
+/// (`Logic.Propositional.SAT.CDCL.Inprocess.Probe.Invariants.round_keeps_install_resolvents`).
+fun install_resolvents : ℕ → solver τ γ → Vector.vector ℕ → ℕ → solver τ γ where
+  install_resolvents Zero s _ _ = s |
+  install_resolvents (Suc k) s records j =
+    let r = default 0 (Vector.get records j) in
+    let i = default 0 (Vector.get records (j + 1)) in
+    let x = default 0 (Vector.get records (j + 2)) in
+    let u = default 0 (Vector.get records (j + 3)) in
+    let a = arena s in
+    if notb (1 <? r && 2 <? Arena.size a r && resolvent_fits s x u) then
+      install_resolvents k s records (j + 4)
+    else
+      let learned = Arena.redundant a r in
+      let g = Arena.glue a r in
+      let s1 = (if Arena.garbage a r then s else discard s r) in
+      install_resolvents k (fst (store s1 i learned g [x; u])) records (j + 4)
+
+/// Store each of the `k` resolvents recorded from word `j` on that do not
+/// subsume their reasons as a learned binary clause marked hyper. A record
+/// whose resolvent does not [fit][`resolvent_fits`] is skipped, which never
+/// happens while the trail holds codes of the variables ([`resolvent_fits`]).
+/// Storing the others keeps the start of a round
+/// (`Logic.Propositional.SAT.CDCL.Inprocess.Probe.Invariants.round_keeps_keep_resolvents`).
+fun keep_resolvents : ℕ → solver τ γ → Vector.vector ℕ → ℕ → solver τ γ where
+  keep_resolvents Zero s _ _ = s |
+  keep_resolvents (Suc k) s records j =
+    let i = default 0 (Vector.get records j) in
+    let x = default 0 (Vector.get records (j + 1)) in
+    let u = default 0 (Vector.get records (j + 2)) in
+    if notb (resolvent_fits s x u) then keep_resolvents k s records (j + 3)
+    else
+      let (s1, r) = store s i True 2 [x; u] in
+      let a = Arena.mark_hyper (arena s1) r in
+      keep_resolvents k (with_arena a s1) records (j + 3)
+
+/// End a probe without a conflict at level `1`: return to the root level,
+/// keep the resolvents that do not subsume their reasons as hyper binary
+/// clauses, and replace each reason that its resolvent subsumes by the
+/// resolvent.
+def end_probe : solver τ γ → probe_tree → solver τ γ × probe_tree where
+  end_probe s t =
+    let s1 = backtrack s 0 in
+    let kept = scaffolding t in
+    let s2 = keep_resolvents (Vector.size kept div 3) s1 kept 0 in
+    let records = subsuming t in
+    let s3 = install_resolvents (Vector.size records div 4) s2 records 0 in
+    let t1 = with_scaffolding (Vector.clear kept) t in
+    (s3, with_subsuming (Vector.clear records) t1)
+
+/// Failed dominators.
+section Failures
+
+/// Make literal `k` true at the root level as the unit clause with
+/// identifier `i`, when it is an unassigned code of the variables; the unit
+/// clause is logged by the caller either way. The check never fires while
+/// the tree links codes of distinct variables assigned at level `1`: the
+/// literals made true are the complements of the dominator of a conflict
+/// and of its ancestors in the tree, which are unassigned once the engine
+/// is back at the root level. Making it true keeps the invariants of the
+/// search (`Logic.Propositional.SAT.CDCL.Inprocess.Probe.Invariants.tree_unit_search`).
+def tree_unit : solver τ γ → ℕ → ℕ → solver τ γ where
+  tree_unit s k i =
+    if notb (value s k == Unassigned && k <? variables s + variables s) then s
+    else
+      let s1 = assign s k 0 in
+      with_units (Array.set (units s1) (variable k) i) s1
+
+/// At the root level, derive and assign the unit clause of the complement of
+/// each ancestor of literal `y` of the tree up to the probed literal `l`,
+/// with fuel: when the complement of `y` has the unit clause with identifier
+/// `j`, that clause and the edge of `y` give the unit clause of the
+/// complement of its parent.
+fun ancestor_units : ℕ → solver τ γ → probe_tree → ℕ → ℕ → ℕ → solver τ γ where
+  ancestor_units Zero s _ _ _ _ = s |
+  ancestor_units (Suc fuel) s t l y j =
+    if y == l then s
+    else
+      let v = variable y in
+      let p = default 0 (Array.get (tree_parents t) v) in
+      let e = default 0 (Array.get (tree_edges t) v) in
+      let i = next_id s in
+      let k = complement p in
+      let s1 = with_next_id (Suc i) (with_log (Proof.add_derived (log s) i [k] [j; e]) s) in
+      ancestor_units fuel (tree_unit s1 k i) t l p i
+
+/// End the probe of literal `l` in the conflict on the clause at `c`, after
+/// the tree is built: derive the unit clause of the complement of the
+/// conflict's dominator and of each of its ancestors, return to the root
+/// level, assign them there, and delete every resolvent of the probe. The
+/// root level is left to propagate.
+def learn_dominator : solver τ γ → probe_tree → ℕ → ℕ → solver τ γ × probe_tree where
+  learn_dominator s t l c =
+    let fuel = Suc (assigned s) in
+    let found = dominator_from (Arena.size (arena s) c) s (tree_parents t) fuel c 0 Nothing in
+    let d = default l found in
+    let (t1, hints, _) = resolvent_hints s t d c in
+    let i = next_id s in
+    let x = complement d in
+    let s1 = with_next_id (Suc i) (with_log (Proof.add_derived (log s) i [x] hints) s) in
+    let s2 = ancestor_units fuel (tree_unit (backtrack s1 0) x i) t1 l d i in
+    let records = subsuming t1 in
+    let kept = scaffolding t1 in
+    let ids = record_ids (Vector.size kept div 3) kept 3 0 [] in
+    let dropped = record_ids (Vector.size records div 4) records 4 1 ids in
+    let s3 = with_log (Proof.add_deletion (log s2) dropped) s2 in
+    let t2 = with_scaffolding (Vector.clear kept) t1 in
+    (s3, with_subsuming (Vector.clear records) t2)

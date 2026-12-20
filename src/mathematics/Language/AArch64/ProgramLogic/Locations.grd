@@ -1,0 +1,515 @@
+/// The locations and stored values of the resource heap of the Sail-generated
+/// Arm specification, and the view of a configuration as that heap.
+///
+/// The program logic sees a configuration of the machine
+/// ([`theory@Language.AArch64.ProgramLogic.Machine`]) as a permissioned heap
+/// from locations to values ([`configuration_view`]). Ownership is at the
+/// granule that instructions write as a whole, following the register
+/// description of the Arm Architecture Reference Manual (DDI 0487), section
+/// B1.2:
+///
+/// - each of the thirty-one general-purpose registers is one 64-bit location,
+///   named by its register number, so its 32-bit W view never splits it;
+///   number 31 names the zero register or the stack pointer in an encoding,
+///   and no location;
+/// - each exception level's stack pointer SP_ELx is one location, so the
+///   stack pointer that `PSTATE` selects is one of them;
+/// - the program counter and current instruction encoding each have a location;
+/// - the feature-implementation vector is owned as a whole;
+/// - the condition flags N, Z, C and V form one location, and the current
+///   exception level and the stack-pointer selection one each;
+/// - each byte of memory is one location, named by its 56-bit physical
+///   address. The memory has a byte at exactly those addresses
+///   ([`theory@Language.Sail.Sequential`]), so the view holds every byte an
+///   access can reach and no other ([`configuration_view_memory`]).
+///
+/// Every location is listed ([`member_all_locations`]), so any table of
+/// locations is a finite heap ([`location_heap`]). Writing a general-purpose
+/// register, a stack-pointer bank, the condition flags or a byte of memory
+/// changes the view at that location alone
+/// ([`configuration_view_write_register`],
+/// [`configuration_view_write_stack_pointer`],
+/// [`configuration_view_write_flags`], [`configuration_view_write_byte`]).
+theory Language.AArch64.ProgramLogic.Locations where
+
+open import Algebra.FiniteSupport.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.Lens.Basic
+open import Data.List.Basic as List
+open import Data.Map
+open import Data.Maybe.Basic as Maybe
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Word.Bytes
+open import Data.Word.Finite
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Direct
+open import Language.AArch64.Specification.Types
+open import Language.Sail.Sequential
+open import Logic.Separation.Heaps.Permissioned
+open import Order.Linear
+open import Sets.Finite.Dimension
+
+/// The locations of the resource heap, each owned as a whole.
+data location
+  /// A general-purpose register X0 to X30 by its number. Number 31 names no
+  /// register, so it is never present in a view.
+  = GeneralRegister (word 5)
+  /// The stack pointer SP_ELx of one exception level.
+  | StackPointer (word 2)
+  /// The current program counter.
+  | ProgramCounter
+  /// The encoding of the current instruction.
+  | InstructionEncoding
+  /// The condition flags N, Z, C and V.
+  | ConditionFlags
+  /// PSTATE.EL, the current exception level.
+  | CurrentLevel
+  /// PSTATE.SP, the stack-pointer selection.
+  | StackSelection
+  /// The implementation feature vector, owned as a whole.
+  | FeatureImplementation
+  /// Whether the current instruction has taken a branch (ASL `__BranchTaken`).
+  | BranchTakenFlag
+  /// The byte of memory at a physical address.
+  | MemoryByte (word 56)
+
+/// Location equality is decided by the constructors and their arguments.
+instance eq location where
+  /// Compare locations constructor by constructor.
+  fun equal : location → location → bool where
+    equal (GeneralRegister first) (GeneralRegister second) = (first == second) |
+    equal (StackPointer first) (StackPointer second) = (first == second) |
+    equal ProgramCounter ProgramCounter = True |
+    equal InstructionEncoding InstructionEncoding = True |
+    equal ConditionFlags ConditionFlags = True |
+    equal CurrentLevel CurrentLevel = True |
+    equal StackSelection StackSelection = True |
+    equal FeatureImplementation FeatureImplementation = True |
+    equal BranchTakenFlag BranchTakenFlag = True |
+    equal (MemoryByte first) (MemoryByte second) = (first == second) |
+    equal _ _ = False
+by (cases x; cases y; auto simp: equal.simps lift.simps)
+
+/// The values stored at locations.
+data cell
+  /// A 64-bit general-purpose register or stack pointer.
+  = Doubleword (word 64)
+  /// The encoding of the current instruction.
+  | Encoding instr_enc
+  /// The condition flags N, Z, C and V, in that order.
+  | Flags bool bool bool bool
+  /// An exception level.
+  | Level (word 2)
+  /// A single-bit control.
+  | Switch bool
+  /// The implementation feature vector.
+  | FeatureBits (list bool)
+  /// A byte of memory.
+  | Byte byte
+
+section Finite cover
+
+/// Every location, listed.
+def all_locations : list location where
+  all_locations =
+    List.map GeneralRegister all_words ++ List.map StackPointer all_words ++
+      [ProgramCounter; InstructionEncoding; ConditionFlags; CurrentLevel; StackSelection;
+       FeatureImplementation; BranchTakenFlag] ++ List.map MemoryByte all_words
+
+/// Every location is listed.
+lemma member_all_locations:
+  shows l ∈ all_locations
+by (cases l) (simp add: all_locations.def list.member_map)
+
+/// Every table of locations has finite support.
+lemma location_supported:
+  fixes table : location ⇀ β
+  shows finitely_supported table
+proof -
+  have cover: supported_by all_locations table
+    using member_all_locations
+    by (auto simp: supported_by.def)
+  show ?thesis
+    by (rule finitely_supported_intro[OF cover])
+qed
+
+/// The finite heap with a given table of entries.
+specification location_heap : (location ⇀ β) → finite_map location β where
+  lookup (location_heap table) = table
+proof -
+  {
+    fix table : location ⇀ β
+    have ∃!heap : finite_map location β. lookup heap = table
+      using location_supported[of table]
+      by (rule finite_map_represented)
+  }
+  then show ?thesis
+    by (rule unique_function[of (λtable : location ⇀ β. λheap : finite_map location β. lookup heap = table)])
+      auto
+qed
+
+declare location_heap.spec [simp]
+
+section Views
+
+/// The entries of the registers and memory of a configuration, each at share
+/// `full`. Register number 31 is absent.
+fun configuration_cells : π → State.state → memory 56 → location ⇀ cell × π where
+  configuration_cells full s contents (GeneralRegister r) =
+    if r == 31 then Nothing else Just (Doubleword (read (general_register (unsigned r)) s), full) |
+  configuration_cells full s contents (StackPointer level) =
+    Just (Doubleword (read (stack_pointer_bank level) s), full) |
+  configuration_cells full s contents ProgramCounter = Just (Doubleword (read pc s), full) |
+  configuration_cells full s contents InstructionEncoding = Just (Encoding (State.this_instr_enc s), full) |
+  configuration_cells full s contents ConditionFlags =
+    let flags = read pstate s in
+    Just (Flags (negative flags) (zero flags) (carry flags) (overflow flags), full) |
+  configuration_cells full s contents CurrentLevel = Just (Level (exception_level (read pstate s)), full) |
+  configuration_cells full s contents StackSelection =
+    Just (Switch (stack_pointer_select (read pstate s)), full) |
+  configuration_cells full s contents FeatureImplementation = Just (FeatureBits (State.feature_impl s), full) |
+  configuration_cells full s contents BranchTakenFlag = Just (Switch (read branch_taken s), full) |
+  configuration_cells full s contents (MemoryByte address) = Just (Byte (contents address), full)
+
+/// The resource view of a configuration, every present location at share
+/// `full`.
+def configuration_view : π → configuration → permissioned_heap location cell π where
+  configuration_view full configuration =
+    let (s, contents) = configuration in location_heap (configuration_cells full s contents)
+
+/// The value that a configuration has at a location: what its view holds
+/// there, whatever the share, and nothing at register number 31.
+def location_value : configuration → location → maybe cell where
+  location_value configuration location = Maybe.map fst (lookup (configuration_view () configuration) location)
+
+/// The view of a configuration holds the value at each location, every one at
+/// the same share.
+lemma configuration_view_value:
+  shows lookup (configuration_view full configuration) location =
+    Maybe.map (λvalue. (value, full)) (location_value configuration location)
+proof -
+  obtain s contents where shape: configuration = (s, contents)
+    by (cases configuration; simp)
+  show ?thesis
+    by (cases location) (simp add: shape location_value.def configuration_view.def let_in.def uncurry_eq
+      if_distrib[of (Maybe.map fst)] if_distrib[of (Maybe.map (λvalue. (value, full)))])
+qed
+
+/// The view of a configuration holds each general-purpose register's value.
+lemma configuration_view_register:
+  shows lookup (configuration_view full (s, contents)) (GeneralRegister r) =
+    (if r == 31 then Nothing else Just (Doubleword (read (general_register (unsigned r)) s), full))
+by (simp add: configuration_view.def let_in.def uncurry_eq)
+
+/// The value at the location of a general-purpose register is what an
+/// instruction reads from it at 64 bits.
+lemma location_value_register:
+    fixes r : word 5
+  assumes register: r ≠ 31
+    shows location_value (s, contents) (GeneralRegister r) = Just (Doubleword (x_operand (unsigned r) s))
+proof -
+  have different: unsigned r ≠ 31
+    using register_field_below[OF register]
+    by omega
+  show ?thesis
+    using register
+    by (simp add: location_value.def configuration_view_register x_operand.def different)
+qed
+
+/// Every location but register number 31 has a value.
+lemma location_value_absent:
+  shows location_value configuration location = Nothing ⇔ location = GeneralRegister 31
+proof -
+  obtain s contents where shape: configuration = (s, contents)
+    by (cases configuration; simp)
+  have present: (if (r : word 5) == n then Nothing else Just (c : cell)) = Nothing ⇔ r = n for r n c
+    by (cases (r == n)) (auto simp: true_iff false_iff)
+  show ?thesis
+    by (cases location) (simp add: shape location_value.def configuration_view.def let_in.def uncurry_eq
+      if_distrib[of (Maybe.map fst)] present)
+qed
+
+/// The view of a configuration holds each stack-pointer bank's value.
+lemma configuration_view_stack_pointer:
+  shows lookup (configuration_view full (s, contents)) (StackPointer level) =
+    Just (Doubleword (read (stack_pointer_bank level) s), full)
+by (simp add: configuration_view.def let_in.def uncurry_eq)
+
+/// The view of a configuration holds the current program counter.
+lemma configuration_view_pc:
+  shows lookup (configuration_view full (s, contents)) ProgramCounter = Just (Doubleword (read pc s), full)
+by (simp add: configuration_view.def let_in.def uncurry_eq)
+
+/// The view records the current instruction encoding.
+lemma configuration_view_encoding:
+  shows lookup (configuration_view full (s, contents)) InstructionEncoding =
+    Just (Encoding (State.this_instr_enc s), full)
+by (simp add: configuration_view.def let_in.def uncurry_eq)
+
+/// The view of a configuration holds the condition flags of its process
+/// state.
+lemma configuration_view_flags:
+  shows lookup (configuration_view full (s, contents)) ConditionFlags =
+    Just (Flags (negative (read pstate s)) (zero (read pstate s))
+      (carry (read pstate s)) (overflow (read pstate s)), full)
+by (simp add: configuration_view.def let_in.def uncurry_eq)
+
+/// The view of a configuration holds the byte of memory at every physical
+/// address.
+lemma configuration_view_memory:
+  shows lookup (configuration_view full (s, contents)) (MemoryByte address) = Just (Byte (contents address), full)
+by (simp add: configuration_view.def let_in.def uncurry_eq)
+
+/// The resource view contains the complete implementation feature vector.
+lemma configuration_view_features:
+  shows lookup (configuration_view full (s, contents)) FeatureImplementation =
+    Just (FeatureBits (State.feature_impl s), full)
+by (simp add: configuration_view.def let_in.def uncurry_eq)
+
+/// The view of a configuration holds the branch-taken flag.
+lemma configuration_view_branch_taken:
+  shows lookup (configuration_view full (s, contents)) BranchTakenFlag =
+    Just (Switch (read branch_taken s), full)
+by (simp add: configuration_view.def let_in.def uncurry_eq)
+
+/// Writing general-purpose register `r` changes the view of a configuration
+/// at that register alone.
+lemma configuration_view_write_register:
+    fixes r : word 5
+      and v : word 64
+      and s : State.state
+  assumes register: r ≠ 31
+    shows configuration_view full (write (general_register (unsigned r)) v s, contents) =
+      finite_update (configuration_view full (s, contents)) (GeneralRegister r) (Just (Doubleword v, full))
+proof -
+  have bound: unsigned r < 31
+    by (rule register_field_below[OF register])
+  have entries: lookup (configuration_view full (write (general_register (unsigned r)) v s, contents)) location =
+      lookup (finite_update (configuration_view full (s, contents)) (GeneralRegister r) (Just (Doubleword v, full)))
+        location for location
+  proof (cases location)
+    case (GeneralRegister other)
+    show ?thesis
+    proof (cases other == 31)
+      case True
+      have other ≠ r
+        using True register
+        by auto
+      then show ?thesis
+        using GeneralRegister True
+        by (simp add: configuration_view_register update.def eq_location.unfoldings)
+    next
+      case False
+      have other ≠ 31
+        using False
+        by simp
+      then have other_bound: unsigned other < 31
+        by (rule register_field_below)
+      have (unsigned other == unsigned r) = (other == r)
+        using unsigned_injective
+        by (cases other == r) auto
+      then show ?thesis
+        using GeneralRegister False
+        by (cases other == r)
+          (simp add: configuration_view_register update.def eq_location.unfoldings
+            read_general_register_write[OF other_bound bound] read_general_register_write_same[OF bound])
+    qed
+  next
+    case (StackPointer level)
+    then show ?thesis
+      by (simp add: configuration_view_stack_pointer update.def eq_location.unfoldings
+        read_stack_pointer_write_register)
+  next
+    case ProgramCounter
+    then show ?thesis
+      by (simp add: configuration_view_pc update.def eq_location.unfoldings read_pc_write_register)
+  next
+    case InstructionEncoding
+    then show ?thesis
+      by (simp add: configuration_view_encoding update.def eq_location.unfoldings encoding_write_general)
+  next
+    case ConditionFlags
+    then show ?thesis
+      by (simp add: configuration_view.def let_in.def uncurry_eq update.def eq_location.unfoldings
+        read_process_state_write_register)
+  next
+    case CurrentLevel
+    then show ?thesis
+      by (simp add: configuration_view.def let_in.def uncurry_eq update.def eq_location.unfoldings
+        read_process_state_write_register)
+  next
+    case StackSelection
+    then show ?thesis
+      by (simp add: configuration_view.def let_in.def uncurry_eq update.def eq_location.unfoldings
+        read_process_state_write_register)
+  next
+    case FeatureImplementation
+    then show ?thesis
+      by (simp add: configuration_view_features update.def eq_location.unfoldings
+        features_write_general)
+  next
+    case BranchTakenFlag
+    then show ?thesis
+      by (simp add: configuration_view_branch_taken update.def eq_location.unfoldings
+        branch_taken_write_general)
+  next
+    case (MemoryByte address)
+    then show ?thesis
+      by (simp add: configuration_view_memory update.def eq_location.unfoldings)
+  qed
+  have lookup (configuration_view full (write (general_register (unsigned r)) v s, contents)) =
+      lookup (finite_update (configuration_view full (s, contents)) (GeneralRegister r) (Just (Doubleword v, full)))
+    by (ext; intro; rule entries)
+  then show ?thesis
+    by (rule finite_map_extensionality)
+qed
+
+/// Writing general-purpose register `r` changes the value at that register
+/// alone.
+lemma location_value_write_register:
+    fixes r : word 5
+      and v : word 64
+      and s : State.state
+  assumes register: r ≠ 31
+    shows location_value (write (general_register (unsigned r)) v s, contents) location =
+      (if location == GeneralRegister r then Just (Doubleword v) else location_value (s, contents) location)
+by (simp add: location_value.def configuration_view_write_register[OF register] update.def
+  if_distrib[of (Maybe.map fst)])
+
+/// Writing a stack-pointer bank changes the view of a configuration at that
+/// bank alone.
+lemma configuration_view_write_stack_pointer:
+  fixes level : word 2
+    and v : word 64
+    and s : State.state
+  shows configuration_view full (write (stack_pointer_bank level) v s, contents) =
+    finite_update (configuration_view full (s, contents)) (StackPointer level) (Just (Doubleword v, full))
+proof -
+  have entries: lookup (configuration_view full (write (stack_pointer_bank level) v s, contents)) location =
+      lookup (finite_update (configuration_view full (s, contents)) (StackPointer level) (Just (Doubleword v, full)))
+        location for location
+  proof (cases location)
+    case (StackPointer other)
+    then show ?thesis
+      by (cases other == level)
+        (simp add: configuration_view_stack_pointer update.def eq_location.unfoldings read_stack_pointer_write)
+  qed (auto simp: configuration_view.def let_in.def uncurry_eq update.def eq_location.unfoldings
+    read_general_register_write_stack_pointer read_process_state_write_stack_pointer
+    features_write_stack read_pc_write_stack_pointer encoding_write_stack branch_taken_write_stack)
+  have lookup (configuration_view full (write (stack_pointer_bank level) v s, contents)) =
+      lookup (finite_update (configuration_view full (s, contents)) (StackPointer level) (Just (Doubleword v, full)))
+    by (ext; intro; rule entries)
+  then show ?thesis
+    by (rule finite_map_extensionality)
+qed
+
+/// Writing a process state with the same exception level and stack-pointer
+/// selection changes the view of a configuration at the condition flags
+/// alone.
+lemma configuration_view_write_flags:
+    fixes processor : process_state
+      and s : State.state
+  assumes level: exception_level processor = exception_level (read pstate s)
+      and selection: stack_pointer_select processor = stack_pointer_select (read pstate s)
+    shows configuration_view full (write pstate processor s, contents) =
+      finite_update (configuration_view full (s, contents)) ConditionFlags
+        (Just (Flags (negative processor) (zero processor) (carry processor) (overflow processor), full))
+proof -
+  have entries: lookup (configuration_view full (write pstate processor s, contents)) location =
+      lookup (finite_update (configuration_view full (s, contents)) ConditionFlags
+        (Just (Flags (negative processor) (zero processor) (carry processor) (overflow processor), full)))
+        location for location
+    using level selection
+    by (cases location;
+      simp add: configuration_view.def let_in.def uncurry_eq update.def eq_location.unfoldings
+        read_process_state_write read_general_register_write_process_state read_stack_pointer_write_process_state
+        features_write_process read_pc_write_process_state encoding_write_process
+        branch_taken_write_process)
+  have lookup (configuration_view full (write pstate processor s, contents)) =
+      lookup (finite_update (configuration_view full (s, contents)) ConditionFlags
+        (Just (Flags (negative processor) (zero processor) (carry processor) (overflow processor), full)))
+    by (ext; intro; rule entries)
+  then show ?thesis
+    by (rule finite_map_extensionality)
+qed
+
+/// Writing a byte of memory changes the view of a configuration at that byte
+/// alone.
+lemma configuration_view_write_byte:
+  fixes address : word 56
+    and value : byte
+  shows configuration_view full (s, contents(address := value)) =
+    finite_update (configuration_view full (s, contents)) (MemoryByte address) (Just (Byte value, full))
+proof -
+  have entries: lookup (configuration_view full (s, contents(address := value))) location =
+      lookup (finite_update (configuration_view full (s, contents)) (MemoryByte address) (Just (Byte value, full)))
+        location for location
+  proof (cases location)
+    case (MemoryByte other)
+    then show ?thesis
+      by (cases other == address) (simp add: configuration_view_memory update.def eq_location.unfoldings)
+  qed (auto simp: configuration_view.def let_in.def uncurry_eq update.def eq_location.unfoldings)
+  have lookup (configuration_view full (s, contents(address := value))) =
+      lookup (finite_update (configuration_view full (s, contents)) (MemoryByte address) (Just (Byte value, full)))
+    by (ext; intro; rule entries)
+  then show ?thesis
+    by (rule finite_map_extensionality)
+qed
+
+/// Writing the program counter changes that location alone in the view.
+lemma configuration_view_write_pc:
+  fixes v : word 64
+    and s : State.state
+  shows configuration_view full (write pc v s, contents) =
+    finite_update (configuration_view full (s, contents)) ProgramCounter (Just (Doubleword v, full))
+proof -
+  have entries: lookup (configuration_view full (write pc v s, contents)) location =
+      lookup (finite_update (configuration_view full (s, contents)) ProgramCounter (Just (Doubleword v, full)))
+        location for location
+    by (cases location;
+      simp add: configuration_view.def let_in.def uncurry_eq update.def eq_location.unfoldings
+        read_pc_write read_general_register_write_pc read_stack_pointer_write_pc read_process_state_write_pc
+        features_write_pc encoding_write_pc branch_taken_write_pc)
+  have lookup (configuration_view full (write pc v s, contents)) =
+      lookup (finite_update (configuration_view full (s, contents)) ProgramCounter (Just (Doubleword v, full)))
+    by (ext; intro; rule entries)
+  then show ?thesis
+    by (rule finite_map_extensionality)
+qed
+
+/// Writing the branch-taken flag changes that location alone in the view.
+lemma configuration_view_write_branch_taken:
+  fixes v : bool
+    and s : State.state
+  shows configuration_view full (write branch_taken v s, contents) =
+    finite_update (configuration_view full (s, contents)) BranchTakenFlag (Just (Switch v, full))
+proof -
+  have entries: lookup (configuration_view full (write branch_taken v s, contents)) location =
+      lookup (finite_update (configuration_view full (s, contents)) BranchTakenFlag
+        (Just (Switch v, full)))
+        location for location
+    by (cases location;
+      simp add: configuration_view.def let_in.def uncurry_eq update.def eq_location.unfoldings
+        read_branch_taken_write read_general_register_write_branch_taken
+        read_stack_pointer_write_branch_taken
+        read_process_state_write_branch_taken read_pc_write_branch_taken features_write_branch_taken
+        encoding_write_branch_taken)
+  have lookup (configuration_view full (write branch_taken v s, contents)) =
+      lookup (finite_update (configuration_view full (s, contents)) BranchTakenFlag
+        (Just (Switch v, full)))
+    by (ext; intro; rule entries)
+  then show ?thesis
+    by (rule finite_map_extensionality)
+qed

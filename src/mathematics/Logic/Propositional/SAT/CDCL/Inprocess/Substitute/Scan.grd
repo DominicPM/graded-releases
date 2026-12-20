@@ -1,0 +1,302 @@
+/// Propagation after substitution.
+///
+/// A clause whose literals have changed has two unassigned watches.
+/// The earlier trail cannot falsify either one. An unchanged clause
+/// keeps its former witnesses, and placing the new units only extends
+/// the trail beyond the propagation cursor.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Scan where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Nat.Equality
+open import Data.Vector.Pool.Accounting
+open import Data.Vector.Pool.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Coverage
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Invariants
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Prefixes
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Saturation
+open import Logic.Propositional.SAT.CDCL.Propagate.Watching
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Propagation
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.Watch.Accounting
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Coverage
+open import Order.Linear
+
+/// The clauses, watches and earlier trail entries have not changed.
+/// A new assignment can only extend the trail past the cursor.
+def appends_units : solver τ γ → solver τ γ → prop where
+  appends_units s t =
+    arena t = arena s ∧ watches t = watches s ∧ variables t = variables s ∧
+    propagated t = propagated s ∧ level t = level s ∧ assigned s ≤ assigned t ∧
+    ∀i < assigned s. trail_at t i = trail_at s i
+
+/// Assigning a unit appends a literal after the old trail.
+lemma appends_unit:
+  fixes s : solver τ γ
+    and j l : ℕ
+  shows appends_units s (place s j [l])
+proof -
+  have earlier: trail_at (place s j [l]) i = trail_at s i if bound: i < assigned s for i
+    using trail_at_assign_earlier[OF bound, where l = l and r = 0 and d = level s]
+    by (simp add: place.def assign.def trail_at.def)
+  show ?thesis
+    using earlier
+    by (simp add: appends_units.def place.def assign.def assign_at.def)
+qed
+
+/// Every entry in the first trail occurs in the second and hence also
+/// in the third.
+lemma appends_transitive:
+  assumes first: appends_units s t
+      and second: appends_units t u
+    shows appends_units s u
+proof -
+  have lower: assigned s ≤ assigned t
+      and upper: assigned t ≤ assigned u
+    using first second
+    by (auto simp: appends_units.def)
+  have retained: trail_at u i = trail_at s i if index: i < assigned s for i
+  proof -
+    have inside: i < assigned t
+      using lower index
+      by omega
+    show ?thesis
+      using index inside first second
+      by (simp add: appends_units.def)
+  qed
+  have larger: assigned s ≤ assigned u
+    using lower upper
+    by omega
+  show ?thesis
+    using first second retained larger
+    by (simp add: appends_units.def)
+qed
+
+/// The placement loop either stops, skips an already true unit or
+/// appends a new one. Reporting a conflict leaves the trail intact.
+theorem place_short_appends:
+  shows appends_units s (place_short short s)
+proof (induct short arbitrary: s)
+  case Nil
+  show ?case
+    by (simp add: appends_units.def)
+next
+  case (Cons entry rest t)
+  obtain ls j where split: entry = (ls, j)
+    by (cases entry; auto)
+  show ?case
+  proof (cases ls)
+    case Nil
+    show ?thesis
+      using split Nil
+      by (cases (inconsistent t)) (simp add: appends_units.def trail_at.def)
+  next
+    case (Cons l more)
+    have step: appends_units t (place_short rest (place t j [l]))
+      by (rule appends_transitive[OF appends_unit Cons.IH])
+    show ?thesis
+      using split Cons step Cons.IH[of t]
+      by (cases (inconsistent t); cases (value t l); simp add: appends_units.def trail_at.def)
+  qed
+qed
+
+/// Every falsified pair of watches in the rewritten arena was already
+/// present before the rewrite. Hence its clause still has a witness.
+lemma rewritten_supported:
+  assumes consistent: trail_consistent s
+      and before: supported s p (assigned s)
+      and bound: p ≤ assigned s
+      and same: trail w = trail s
+      and fits: keeps_fitting n (arena s) (arena w)
+      and images: ∀r. r ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) r) ⇒
+        ¬lift (Arena.garbage (arena w) r) ⇒ Arena.literals (arena w) r = Arena.literals (arena s) r ∨
+          ∀l ← Arena.literals (arena w) r. value s l = Unassigned
+    shows supported w p (assigned s)
+proof -
+  have checked: clauses_fit (arena w) n
+    using fits
+    by (simp add: keeps_fitting.def)
+  have witness: ∃i < assigned s. trail_at w i ∈ Arena.literals (arena w) r
+      if listed: r ∈ Layout.references (arena w)
+     and live: ¬lift (Arena.garbage (arena w) r)
+     and false: ∀l ← take 2 (Arena.literals (arena w) r). false_before w p l for r
+  proof -
+    have member: r ∈ Layout.references (arena s)
+        and used: ¬lift (Arena.garbage (arena s) r)
+      using fits listed live
+      by (auto simp: keeps_fitting.def)
+    have long: 2 ≤ Arena.size (arena w) r
+      using clauses_fit_clause[OF checked listed live]
+      by simp
+    let ?l = Arena.literal (arena w) r 0
+    have watched: ?l ∈ take 2 (Arena.literals (arena w) r)
+      by (simp add: first_two_literals[OF long])
+    have failed: false_before s p ?l
+      using watched false same
+      by (auto simp: false_before.def trail_at.def all_member)
+    have assigned: value s ?l ≠ Unassigned
+      using unassigned_not_false_before[OF consistent bound, where l = ?l] failed
+      by blast
+    have literal: ?l ∈ Arena.literals (arena w) r
+      using watched member_take
+      by blast
+    have unchanged: Arena.literals (arena w) r = Arena.literals (arena s) r
+      using images member used live assigned literal
+      by (auto simp: all_member)
+    have original: ∀l ← take 2 (Arena.literals (arena s) r). false_before s p l
+      using false unchanged same
+      by (simp add: false_before.def trail_at.def)
+    have found: ∃i < assigned s. trail_at s i ∈ Arena.literals (arena s) r
+      using before member used original
+      by (auto simp: supported.def)
+    show ?thesis
+      using found unchanged same
+      by (simp add: trail_at.def)
+  qed
+  show ?thesis
+    using witness
+    by (simp add: supported.def)
+qed
+
+/// Rebuilding supplies both watch entries for each live clause.
+lemma rebuilt_scan:
+  assumes formed: Layout.well_formed (arena w)
+      and fit: clauses_fit (arena w) (variables w)
+      and watches: watches w = Watch.rebuild (variables w) (arena w)
+      and placed: appends_units w u
+      and root: level w = 0
+      and bound: propagated w ≤ assigned w
+      and before: supported w (propagated w) (assigned w)
+    shows scan_bounds u ∧ propagation_ready u
+proof -
+  have counts: watch_counts w
+    using watches rebuild_accounting[of (variables w) (arena w)]
+    by (simp add: watch_counts.def)
+  have complete: watches_complete (arena w) (watches w)
+    using watches watches_complete_rebuild[OF formed fit]
+    by simp
+  have prefix: ∀i < assigned w. trail_at u i = trail_at w i
+      and same: arena u = arena w
+      and larger: assigned w ≤ assigned u
+      and cursor: propagated u = propagated w
+      and depth: level u = 0
+    using placed root
+    by (auto simp: appends_units.def)
+  have pending: propagated u ≤ assigned u
+    using larger cursor bound
+    by omega
+  have after: supported u (propagated u) (assigned u)
+    using supported_extend[OF before prefix same bound larger] cursor
+    by simp
+  have levels: supported_levels u
+    using depth
+    by (simp add: supported_levels.def)
+  show ?thesis
+    using placed counts complete pending after levels
+    by (simp add: scan_bounds.def propagation_ready.def prefixes_supported.def appends_units.def
+      watch_counts.def)
+qed
+
+/// Storing the reconstruction witnesses never advances the cursor.
+lemma eliminate_from_propagated:
+  shows propagated (eliminate_from k component implications s v) = propagated s
+by (induct k arbitrary: s v) (simp add: if_distrib[of propagated] deactivate.def)
+
+/// Rewriting only open literals and placing the new units leaves a valid
+/// starting point for root propagation.
+theorem substitute_rewrite_scan:
+  assumes ready: search_invariant s
+      and rooted: root_fixed s
+      and root: level s = 0
+      and before: propagation_ready s
+      and clear: ∀v. mark_of (marks s) v = 0
+      and codes: ∀l < variables s + variables s.
+        target component implications l < variables s + variables s
+      and run: substitute_from (Arena.limit (arena s)) (values s) (units s) component implications
+        (arena s) (marks s) (log s) (next_id s) [] Arena.first = (a, ms, lg, i, short)
+      and removed: eliminate_from (variables s) component implications
+        (with_next_id i (with_log lg (with_marks ms (with_arena a s)))) 0 = t
+      and placed: place_short (reverse short) (with_watches (Watch.rebuild (variables s) (arena t))
+        t) = u
+    shows scan_bounds u ∧ propagation_ready u
+proof -
+  let ?v = with_next_id i (with_log lg (with_marks ms (with_arena a s)))
+  let ?w = with_watches (Watch.rebuild (variables s) (arena t)) t
+  have formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and room: variables s ≤ Array.length (marks s)
+      and consistent: trail_consistent s
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  have rewritten: rewrites_root ?w s
+    by (rule substitute_rewrites_root[OF ready rooted root codes run removed])
+  have fitting: keeps_fitting (variables s) (arena s) (arena ?w)
+      and same: trail ?w = trail s
+      and length: assigned ?w = assigned s
+      and size: variables ?w = variables s
+      and root_w: level ?w = 0
+    using rewritten root
+    by (auto simp: rewrites_root.def keeps_trail.def)
+  have cursor: propagated ?w = propagated s
+    using eliminate_from_propagated[of (variables s) component implications ?v 0] removed
+    by simp
+  have arena_w: arena ?w = a
+    using eliminate_from_frame[of ?v (variables s) component implications 0] removed
+    by (simp add: keeps_engine.def)
+  have ready_w: Layout.well_formed (arena ?w)
+      and fit_w: clauses_fit (arena ?w) (variables ?w)
+    using size fitting
+    by (auto simp: keeps_fitting.def)
+  have watches: watches ?w = Watch.rebuild (variables ?w) (arena ?w)
+    using size
+    by simp
+  have prior: supported s (propagated s) (assigned s)
+      and bound: propagated s ≤ assigned s
+    using before
+    by (auto simp: propagation_ready.def prefixes_supported.def)
+  have retained: Arena.literals (arena ?w) r = Arena.literals (arena s) r ∨
+      ∀l ← Arena.literals (arena ?w) r. value s l = Unassigned
+      if listed: r ∈ Layout.references (arena s)
+     and live: ¬lift (Arena.garbage (arena s) r)
+     and kept: ¬lift (Arena.garbage (arena ?w) r) for r
+    using substitute_from_images[OF formed fit room clear codes run listed live] arena_w kept
+    by (simp add: value.def truth_at.def)
+  have images: ∀r. r ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) r) ⇒
+      ¬lift (Arena.garbage (arena ?w) r) ⇒ Arena.literals (arena ?w) r = Arena.literals (arena s) r ∨
+        ∀l ← Arena.literals (arena ?w) r. value s l = Unassigned
+    using retained
+    by simp
+  have supported: supported ?w (propagated ?w) (assigned ?w)
+    using rewritten_supported[OF consistent prior bound same fitting images] length cursor
+    by simp
+  have position: propagated ?w ≤ assigned ?w
+    using bound cursor length
+    by simp
+  have appended: appends_units ?w u
+    using place_short_appends[of ?w (reverse short)] placed
+    by simp
+  show ?thesis
+    by (rule rebuilt_scan[OF ready_w fit_w watches appended root_w position supported])
+qed

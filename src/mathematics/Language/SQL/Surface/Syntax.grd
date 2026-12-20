@@ -1,0 +1,443 @@
+/// Named syntax for SQL queries, as they are written: tables and columns
+/// are referred to by name rather than by position.
+///
+/// A column is referred to as `name` or as `qualifier.name`
+/// ([`column_reference`]), where the qualifier is the correlation name of a
+/// table in a `FROM` clause: the table's own name, or the alias it is given
+/// by `AS`. A `SELECT` list names its output columns with `AS`, and those
+/// names are the columns a derived table or a common table expression
+/// offers to the query around it ([`output_names`]).
+///
+/// The fragment is the part of SQL that the
+/// [core language][`theory@Language.SQL.Core.Syntax`] expresses:
+///
+/// - expressions: constants, column references, the dialect's functions and
+///   operators, `NOT`, `AND`, `OR`, `IS NULL`, `CASE`, scalar subqueries,
+///   `EXISTS`, `IN` and comparisons with `ANY` and `ALL`, each subquery
+///   possibly correlated with the rows of the queries around it;
+/// - `SELECT [DISTINCT] … FROM … WHERE …`, where the `FROM` clause is a
+///   left-deep chain of `CROSS JOIN`, `JOIN … ON` and `LEFT JOIN … ON` over
+///   named tables and derived tables `(q) AS x`;
+/// - `GROUP BY` over columns of the `FROM` clause, with `HAVING`, aggregates
+///   being allowed in the `SELECT` list and in `HAVING` of a grouped block;
+///   `GROUP BY ()` forms one group of all the rows;
+/// - `UNION`, `INTERSECT` and `EXCEPT`, with `ALL` or `DISTINCT`;
+/// - `WITH` and `WITH RECURSIVE`, the recursive form with `UNION ALL` or
+///   `UNION`.
+///
+/// Left out, since the core has no counterpart yet or since they need
+/// static expansion this syntax does not perform: `SELECT *`, `ORDER BY`,
+/// `LIMIT`, window functions, `VALUES`, `RIGHT` and `FULL` joins,
+/// parenthesised joins on the right of a join (written with a derived
+/// table instead), `LATERAL`, grouping by expressions other than columns
+/// (written with a derived table), the column lists `x(a, b)` of aliases,
+/// and aggregates whose arguments are expressions rather than columns.
+///
+/// Expressions, sources and queries are mutually recursive, since an
+/// expression can hold a subquery and a `FROM` clause a derived table.
+/// [`expression`] `σ` and [`source`] `σ` are the expressions and sources
+/// whose subqueries have type `σ`, and [`query`] nests them at `σ = query`,
+/// as the core nests its type of expressions. They derive `map`, `member`,
+/// `every` and `related`, so functions on queries recurse into subqueries
+/// through [`expression.map`] and [`source.map`].
+theory Language.SQL.Surface.Syntax where
+
+open import Arithmetic.Integer.Basic
+open import Data.Boolean.Basic
+open import Data.Char.Basic
+import Data.Char.Equality
+open import Data.List.Basic as List
+import Data.List.Container
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Product.Basic as Product
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic as Function
+open import Language.SQL.Value.Basic
+open import Relation.Basic
+
+/// Names, expressions and queries.
+section Syntax
+
+/// A reference to a column by its name.
+data column_reference
+  /// `name`: the column of that name in the innermost scope that has one.
+  = Unqualified string
+  /// `qualifier.name`: the column of that name of the table whose
+  /// correlation name is the qualifier.
+  | Qualified string string
+  deriving eq
+
+/// The aggregate functions, each reading columns of the rows of a group by
+/// name.
+data aggregate
+  /// `COUNT(*)`: the number of rows.
+  = CountRows
+  /// `COUNT(c)`: the number of rows where the column is not NULL.
+  | Count column_reference
+  /// `COUNT(DISTINCT c)`: the number of distinct non-NULL values of the
+  /// column.
+  | CountDistinct column_reference
+  /// An aggregate of the dialect, such as `SUM` or `STRING_AGG`, given the
+  /// columns of its arguments.
+  | Named string (list column_reference)
+  deriving eq
+
+/// Whether a block or a set operation keeps duplicate rows: SQL's
+/// `ALL` and `DISTINCT`.
+data quantifier
+  /// Every row, with its multiplicity.
+  = All
+  /// One copy of each row.
+  | Distinct
+
+/// Expressions computing one datum from a row and the rows around it,
+/// whose subqueries have type `σ`.
+data expression σ
+  /// A constant datum, possibly NULL.
+  = Constant datum
+  /// A column, by name.
+  | Reference column_reference
+  /// A scalar function of the dialect, such as `UPPER`, applied to its
+  /// arguments.
+  | Call string (list (expression σ))
+  /// An operator of the dialect, such as `+` or `=`, applied to its
+  /// operands.
+  | Operator string (list (expression σ))
+  /// Three-valued negation.
+  | Not (expression σ)
+  /// Three-valued conjunction.
+  | And (expression σ) (expression σ)
+  /// Three-valued disjunction.
+  | Or (expression σ) (expression σ)
+  /// The test `IS NULL`.
+  | IsNull (expression σ)
+  /// `CASE WHEN c THEN a ELSE b END`.
+  | If (expression σ) (expression σ) (expression σ)
+  /// The value of an aggregate over the group of a grouped block.
+  | Aggregate aggregate
+  /// A scalar subquery.
+  | Subquery σ
+  /// `EXISTS (q)`.
+  | Exists σ
+  /// `e op ANY (q)`.
+  | CompareAny string (expression σ) σ
+  /// `e op ALL (q)`.
+  | CompareAll string (expression σ) σ
+  deriving (map, member, every, related)
+
+/// The items of a `FROM` clause, whose derived tables have type `σ`.
+data source σ
+  /// A named table or common table expression, with its correlation name:
+  /// `t AS x`.
+  = Table string string
+  // PROVER-WORKAROUND(derived-columns): the old recursion checker required
+  // carrying output names separately from the subquery.
+  /// A derived table with its correlation name and the names of its
+  /// columns, which must be the names `output_names q` of the query's own
+  /// columns: `(q) AS x` supplies them, and elaboration rejects a derived
+  /// table whose stored names differ.
+  | Derived σ string (list string)
+  deriving (map, member, every, related)
+
+/// How an item joins the items of a `FROM` clause before it, with join
+/// conditions of type `ε`.
+data join ε
+  /// `CROSS JOIN`: every combination of rows.
+  = Cross
+  /// `JOIN … ON c`: the combinations on which the condition is true.
+  | Inner ε
+  /// `LEFT JOIN … ON c`: as `JOIN`, and each row of the items before with
+  /// no partner, padded with NULLs.
+  | LeftOuter ε
+  deriving (map, member, every, related)
+
+/// A `FROM` clause as a left-deep chain of joins: its items with the way
+/// each joins those before it, the last item first. The first item's join
+/// joins it to the single empty row, so it is normally [`Cross`]; the
+/// empty clause gives that single row.
+alias from_clause σ = list (source σ × join (expression σ))
+
+/// Queries.
+data query
+  /// `SELECT [DISTINCT] e₁ AS n₁, … FROM f WHERE c`.
+  = Select quantifier (list (expression query × string)) (from_clause query) (expression query)
+  /// `SELECT [DISTINCT] e₁ AS n₁, … FROM f WHERE c GROUP BY k₁, … HAVING h`:
+  /// the keys are columns of the `FROM` clause, and the items and the
+  /// condition `h` are evaluated once for each group, reading its keys and
+  /// its aggregates.
+  | Group quantifier (list (expression query × string)) (from_clause query) (expression query)
+      (list column_reference) (expression query)
+  /// `UNION [ALL]`.
+  | Union quantifier query query
+  /// `INTERSECT [ALL]`.
+  | Intersect quantifier query query
+  /// `EXCEPT [ALL]`.
+  | Except quantifier query query
+  /// `WITH x AS (a) b`.
+  | With string query query
+  /// `WITH RECURSIVE x AS (a UNION [ALL] s) b`.
+  | WithRecursive quantifier string query query query
+
+/// The names of the output columns of a query: those its `SELECT` list
+/// gives with `AS`, and for a set operation those of its first operand.
+fun output_names : query → list string where
+  output_names (Select quantifier items from condition) = List.map snd items |
+  output_names (Group quantifier items from condition keys having) = List.map snd items |
+  output_names (Union quantifier a b) = output_names a |
+  output_names (Intersect quantifier a b) = output_names a |
+  output_names (Except quantifier a b) = output_names a |
+  output_names (With name a b) = output_names b |
+  output_names (WithRecursive quantifier name a s b) = output_names b
+
+/// The aggregates an expression computes over the group of its block, in
+/// order of occurrence; those inside its subqueries belong to the
+/// subqueries.
+fun aggregate_calls : expression σ → list aggregate where
+  aggregate_calls (Constant d) = [] |
+  aggregate_calls (Reference c) = [] |
+  aggregate_calls (Call name arguments) = List.concat (List.map aggregate_calls arguments) |
+  aggregate_calls (Operator name operands) = List.concat (List.map aggregate_calls operands) |
+  aggregate_calls (Not e) = aggregate_calls e |
+  aggregate_calls (And a b) = aggregate_calls a ++ aggregate_calls b |
+  aggregate_calls (Or a b) = aggregate_calls a ++ aggregate_calls b |
+  aggregate_calls (IsNull e) = aggregate_calls e |
+  aggregate_calls (If c a b) = aggregate_calls c ++ aggregate_calls a ++ aggregate_calls b |
+  aggregate_calls (Aggregate a) = [a] |
+  aggregate_calls (Subquery q) = [] |
+  aggregate_calls (Exists q) = [] |
+  aggregate_calls (CompareAny name e q) = aggregate_calls e |
+  aggregate_calls (CompareAll name e q) = aggregate_calls e
+
+/// The items of a `SELECT` list with `f` applied to the subqueries of
+/// their expressions, each keeping its name.
+def map_items : (σ → ρ) → list (expression σ × string) → list (expression ρ × string) where
+  map_items f items = List.map (Product.map (expression.map f) Function.identity) items
+
+/// The items of a `FROM` clause with `f` applied to their subqueries.
+def map_clause : (σ → ρ) → from_clause σ → from_clause ρ where
+  map_clause f clause = List.map (Product.map (source.map f) (join.map (expression.map f))) clause
+
+/// Whether every subquery of the items of a `SELECT` list has the property
+/// `P`.
+def every_item : (σ → prop) → list (expression σ × string) → prop where
+  every_item P items = (∀item ← items. expression.every P (fst item))
+
+/// Whether every subquery of the items of a `FROM` clause has the property
+/// `P`.
+def every_clause : (σ → prop) → from_clause σ → prop where
+  every_clause P clause = (∀item ← clause. source.every P (fst item) ∧ join.every (expression.every P) (snd item))
+
+/// Mapping the items of an empty `SELECT` list.
+lemma map_items_nil [simp]:
+  shows map_items f [] = []
+by (simp add: map_items.def)
+
+/// Mapping the items of a `SELECT` list, one item at a time.
+lemma map_items_cons [simp]:
+  shows map_items f ((e, n) # items) = (expression.map f e, n) # map_items f items
+by (simp add: map_items.def)
+
+/// Mapping the items of an empty `FROM` clause.
+lemma map_clause_nil [simp]:
+  shows map_clause f [] = []
+by (simp add: map_clause.def)
+
+/// Mapping the items of a `FROM` clause, one item at a time.
+lemma map_clause_cons [simp]:
+  shows map_clause f ((s, j) # clause) = (source.map f s, join.map (expression.map f) j) # map_clause f clause
+by (simp add: map_clause.def)
+
+/// Mapping the items of a `SELECT` list keeps their names.
+lemma map_items_names [simp]:
+  shows List.map snd (map_items f items) = List.map snd items
+by (induct items) auto
+
+/// The items of a `FROM` clause, one item at a time.
+lemma every_clause_cons [simp]:
+  shows every_clause P ((s, j) # clause) ⇔
+    source.every P s ∧ join.every (expression.every P) j ∧ every_clause P clause
+by (auto simp add: every_clause.def)
+
+/// `IN` and `NOT IN` with a subquery, as ISO SQL defines them.
+section Derived expressions
+
+/// `e IN (q)`: `e = ANY (q)`.
+def in_query : expression σ → σ → expression σ where
+  in_query e q = CompareAny "=" e q
+
+/// `e NOT IN (q)`: `NOT (e IN (q))`.
+def not_in_query : expression σ → σ → expression σ where
+  not_in_query e q = Not (CompareAny "=" e q)
+
+/// Familiar SQL spelling.
+section Notation
+
+/// SQL keywords and operators for surface queries.
+///
+/// Integer literals, `NULL`, `TRUE` and `FALSE` are constants. The
+/// arithmetic operators `+`, `-`, `*` and `/`, the comparisons `=`, `<>`
+/// (or `≠`), `<`, `<=` (or `≤`), `>` and `>=` (or `≥`), and the text
+/// concatenation `||` are the dialect's operators of those names; `NOT`,
+/// `AND`, `OR`, `IS NULL`, `IS NOT NULL` and `CASE WHEN … THEN … ELSE …
+/// END` are SQL's own, and so are `EXISTS (q)`, `e IN (q)` and
+/// `e NOT IN (q)`. The aggregates are `COUNT(*)`, `COUNT(c)`,
+/// `COUNT(DISTINCT c)`, and the dialect's `SUM(c)` and `MAX(c)`, each on a
+/// column `c`. A scalar subquery is written with
+/// [`Subquery`], since a parenthesised query would read as a parenthesised
+/// expression.
+///
+/// A `SELECT` item is `e AS n`, and a `FROM` clause starts with `t AS x`
+/// or `(q) AS x`, whose columns keep the names `q` gives them, and
+/// continues with `CROSS JOIN`, `JOIN … ON c` and `LEFT JOIN … ON c`, each
+/// followed by such an item. A block may have
+/// `WHERE`, `GROUP BY` with columns or `()`, and `HAVING`; a missing
+/// condition is `TRUE`. `SELECT DISTINCT` keeps one copy of each row. The
+/// set operations are `UNION`, `INTERSECT` and `EXCEPT`, each with `ALL`
+/// for bags; `INTERSECT` binds more tightly than `UNION` and `EXCEPT`, as
+/// in SQL. `WITH x AS (a) b` binds a common table expression; a recursive
+/// one is written with the constructor `WithRecursive`.
+///
+/// Names of tables and columns are written as SQL's delimited identifiers,
+/// in double quotes, with the bundle [`bundle@SurfaceNames`]. The keywords
+/// are tokens only where the bundle is active; it is not meant to be active
+/// together with the other SQL notations.
+bundle SurfaceNotation where
+  notation surface_null : "NULL" at 1001 = Constant Nothing
+  notation surface_true : "TRUE" at 1001 = Constant (Just (BooleanValue True))
+  notation surface_false : "FALSE" at 1001 = Constant (Just (BooleanValue False))
+  notation surface_numeral : n:numeral at 1001 =
+    Constant (Just (IntegerValue (numeral (binary One Bit0 Bit1 n))))
+  notation surface_zero : "0" at 1001 = Constant (Just (IntegerValue 0))
+  notation surface_one : "1" at 1001 = Constant (Just (IntegerValue 1))
+  notation surface_add : a:8 "+" b:9 at 8 = Operator "+" [a; b]
+  notation surface_subtract : a:8 "-" b:9 at 8 = Operator "-" [a; b]
+  notation surface_multiply : a:9 "*" b:10 at 9 = Operator "*" [a; b]
+  notation surface_divide : a:9 "/" b:10 at 9 = Operator "/" [a; b]
+  notation surface_negate : "-" a:10 at 10 = Operator "-" [a]
+  notation surface_concatenate : a:8 "||" b:9 at 8 = Operator "||" [a; b]
+  notation surface_equal : a:7 "=" b:7 at 6 = Operator "=" [a; b]
+  notation surface_not_equal : a:7 "<>" | "≠" b:7 at 6 = Operator "<>" [a; b]
+  notation surface_less : a:7 "<" b:7 at 6 = Operator "<" [a; b]
+  notation surface_less_equal : a:7 "≤" | "<=" b:7 at 6 = Operator "<=" [a; b]
+  notation surface_greater : a:7 ">" b:7 at 6 = Operator ">" [a; b]
+  notation surface_greater_equal : a:7 "≥" | ">=" b:7 at 6 = Operator ">=" [a; b]
+  notation surface_is_null : e:7 "IS" "NULL" at 6 = IsNull e
+  notation surface_is_not_null : e:7 "IS" "NOT" "NULL" at 6 = Not (IsNull e)
+  notation surface_in : e:7 "IN" "(" q:0 ")" at 6 = in_query e q
+  notation surface_not_in : e:7 "NOT" "IN" "(" q:0 ")" at 6 = not_in_query e q
+  notation surface_exists : "EXISTS" / "(" q:0 ")" at 1001 = Exists q
+  notation surface_not : prefix "NOT" at 5 = Not
+  notation surface_and : infixr "AND" at 4 = And
+  notation surface_or : infixr "OR" at 3 = Or
+  notation surface_case : "CASE" "WHEN" c:0 "THEN" a:0 "ELSE" b:0 "END" at 1001 = If c a b
+  notation surface_count_rows : "COUNT" "(" "*" ")" at 1001 = Aggregate CountRows
+  notation surface_count : "COUNT" "(" c:1001 ")" at 1001 = Aggregate (Count c)
+  notation surface_count_distinct : "COUNT" "(" "DISTINCT" c:1001 ")" at 1001 = Aggregate (CountDistinct c)
+  notation surface_sum : "SUM" "(" c:1001 ")" at 1001 = Aggregate (Named "SUM" [c])
+  notation surface_max : "MAX" "(" c:1001 ")" at 1001 = Aggregate (Named "MAX" [c])
+  notation surface_item : e:2 "AS" n:1001 at 1 = (e, n)
+  notation surface_table : t:1001 "AS" x:1001 at 15 = Table t x
+  notation surface_derived : "(" q:0 ")" "AS" x:1001 at 15 = Derived q x (output_names q)
+  notation surface_from_table : t:1001 "AS" x:1001 at 14 = [(Table t x, Cross)]
+  notation surface_from_derived : "(" q:0 ")" "AS" x:1001 at 14 = [(Derived q x (output_names q), Cross)]
+  notation surface_cross_join : f:14 "CROSS" "JOIN" s:15 at 14 = (s, Cross) # f
+  notation surface_join : f:14 "JOIN" s:15 "ON" c:0 at 14 = (s, Inner c) # f
+  notation surface_left_join : f:14 "LEFT" "JOIN" s:15 "ON" c:0 at 14 = (s, LeftOuter c) # f
+  notation surface_select : "SELECT" items:0 separated by "," "FROM" f:14 at 13 =
+    Select All (fold Cons Nil items) f (Constant (Just (BooleanValue True)))
+  notation surface_select_where : "SELECT" items:0 separated by "," "FROM" f:14 "WHERE" c:0 at 13 =
+    Select All (fold Cons Nil items) f c
+  notation surface_select_distinct : "SELECT" "DISTINCT" items:0 separated by "," "FROM" f:14 at 13 =
+    Select Distinct (fold Cons Nil items) f (Constant (Just (BooleanValue True)))
+  notation surface_select_distinct_where :
+    "SELECT" "DISTINCT" items:0 separated by "," "FROM" f:14 "WHERE" c:0 at 13 =
+    Select Distinct (fold Cons Nil items) f c
+  notation surface_group : "SELECT" items:0 separated by "," "FROM" f:14
+    "GROUP" "BY" ks:0 separated by "," at 13 =
+    Group All (fold Cons Nil items) f (Constant (Just (BooleanValue True))) (fold Cons Nil ks)
+      (Constant (Just (BooleanValue True)))
+  notation surface_group_where : "SELECT" items:0 separated by "," "FROM" f:14 "WHERE" c:0
+    "GROUP" "BY" ks:0 separated by "," at 13 =
+    Group All (fold Cons Nil items) f c (fold Cons Nil ks) (Constant (Just (BooleanValue True)))
+  notation surface_group_having : "SELECT" items:0 separated by "," "FROM" f:14
+    "GROUP" "BY" ks:0 separated by "," "HAVING" h:0 at 13 =
+    Group All (fold Cons Nil items) f (Constant (Just (BooleanValue True))) (fold Cons Nil ks) h
+  notation surface_group_where_having : "SELECT" items:0 separated by "," "FROM" f:14 "WHERE" c:0
+    "GROUP" "BY" ks:0 separated by "," "HAVING" h:0 at 13 =
+    Group All (fold Cons Nil items) f c (fold Cons Nil ks) h
+  notation surface_total : "SELECT" items:0 separated by "," "FROM" f:14 "GROUP" "BY" "(" ")" at 13 =
+    Group All (fold Cons Nil items) f (Constant (Just (BooleanValue True))) [] (Constant (Just (BooleanValue True)))
+  notation surface_total_where : "SELECT" items:0 separated by "," "FROM" f:14 "WHERE" c:0
+    "GROUP" "BY" "(" ")" at 13 =
+    Group All (fold Cons Nil items) f c [] (Constant (Just (BooleanValue True)))
+  notation surface_union_all : infixl "UNION" "ALL" at 10 = Union All
+  notation surface_except_all : infixl "EXCEPT" "ALL" at 10 = Except All
+  notation surface_union : infixl "UNION" at 10 = Union Distinct
+  notation surface_except : infixl "EXCEPT" at 10 = Except Distinct
+  notation surface_intersect_all : infixl "INTERSECT" "ALL" at 11 = Intersect All
+  notation surface_intersect : infixl "INTERSECT" at 11 = Intersect Distinct
+  notation surface_with : "WITH" x:1001 "AS" "(" a:0 ")" b:12 at 12 = With x a b
+end
+
+/// SQL's delimited identifiers for names of columns: `"name"` and
+/// `"x"."name"` refer to columns, in expressions and wherever a column is
+/// expected, such as the argument of an aggregate or a grouping key.
+///
+/// The identifiers are string literals read at the type that a column is
+/// expected at, so a table name, a correlation name or an output name, all
+/// of which are strings, is written the same way. The bundle is separate
+/// from [`bundle@SurfaceNotation`], whose operators are named by string
+/// literals, and the two are activated together.
+bundle SurfaceNames where
+  notation surface_column : n:string at 1001 =
+    Reference (Unqualified (characters Cons @c("Data.List.Basic.Nil", list char) (char_of (scalar 0 1 (numeral (binary One Bit0 Bit1 n)) n)) n))
+  notation surface_qualified_column : x:string "." n:string at 1001 =
+    Reference (Qualified (characters Cons @c("Data.List.Basic.Nil", list char) (char_of (scalar 0 1 (numeral (binary One Bit0 Bit1 x)) x)) x)
+      (characters Cons @c("Data.List.Basic.Nil", list char) (char_of (scalar 0 1 (numeral (binary One Bit0 Bit1 n)) n)) n))
+  notation surface_reference : n:string at 1001 =
+    Unqualified (characters Cons @c("Data.List.Basic.Nil", list char) (char_of (scalar 0 1 (numeral (binary One Bit0 Bit1 n)) n)) n)
+  notation surface_qualified_reference : x:string "." n:string at 1001 =
+    Qualified (characters Cons @c("Data.List.Basic.Nil", list char) (char_of (scalar 0 1 (numeral (binary One Bit0 Bit1 x)) x)) x)
+      (characters Cons @c("Data.List.Basic.Nil", list char) (char_of (scalar 0 1 (numeral (binary One Bit0 Bit1 n)) n)) n)
+end
+
+/// The spelling of some queries.
+section Examples
+
+context includes SurfaceNotation SurfaceNames where
+  /// A self-join: each employee with the name of their manager, the two
+  /// copies of the table told apart by their aliases. The `FROM` clause
+  /// lists the joined copy first.
+  example self_join:
+    shows (SELECT "e"."name" AS "name", "m"."name" AS "manager"
+           FROM "employees" AS "e" JOIN "employees" AS "m" ON "e"."manager" = "m"."id") =
+      Select All [(Reference (Qualified "e" "name"), "name"); (Reference (Qualified "m" "name"), "manager")]
+        [(Table "employees" "m", Inner (Operator "=" [Reference (Qualified "e" "manager"); Reference (Qualified "m" "id")]));
+         (Table "employees" "e", Cross)]
+        (Constant (Just (BooleanValue True)))
+  by simp
+
+  /// A correlated subquery: the departments having some employee. Inside
+  /// the subquery, `"d"` is the correlation name of the enclosing block.
+  example correlated_exists:
+    shows (SELECT "d"."name" AS "name" FROM "departments" AS "d"
+           WHERE EXISTS (SELECT "e"."id" AS "id" FROM "employees" AS "e" WHERE "e"."dept" = "d"."id")) =
+      Select All [(Reference (Qualified "d" "name"), "name")] [(Table "departments" "d", Cross)]
+        (Exists (Select All [(Reference (Qualified "e" "id"), "id")] [(Table "employees" "e", Cross)]
+          (Operator "=" [Reference (Qualified "e" "dept"); Reference (Qualified "d" "id")])))
+  by simp
+
+  /// The departments with more than one employee, and their numbers of
+  /// employees: grouping by a column, with an aggregate in the `SELECT` list
+  /// and in `HAVING`. In constructors, the keys are listed after the
+  /// `WHERE` condition, which is `TRUE`.
+  example grouped_count:
+    shows (SELECT "dept" AS "dept", COUNT(*) AS "staff" FROM "employees" AS "e"
+           GROUP BY "dept" HAVING COUNT(*) > 1) =
+      Group All [(Reference (Unqualified "dept"), "dept"); (Aggregate CountRows, "staff")]
+        [(Table "employees" "e", Cross)] (Constant (Just (BooleanValue True))) [Unqualified "dept"]
+        (Operator ">" [Aggregate CountRows; Constant (Just (IntegerValue 1))])
+  by simp
+end

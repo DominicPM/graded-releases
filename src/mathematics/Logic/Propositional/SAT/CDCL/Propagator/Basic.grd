@@ -1,0 +1,278 @@
+/// The interface between the conflict-driven clause-learning engine and a
+/// theory solver, in the style of IPASIR-UP (Fazekas, Niemetz, Preiner,
+/// Kirchweger, Szeider and Biere, 2023).
+///
+/// A theory keeps its own state, of a type `τ`, and speaks to the engine in
+/// literal codes: $2v$ for the variable $v$ and $2v + 1$ for its negation
+/// ([`read_literal`]). The engine reports what happens to the variables the
+/// theory observes: each literal assigned, each decision level opened and
+/// each return to a lower level. It asks the theory for the literals it
+/// implies, for the reasons of those literals, for the clauses it wants
+/// added, for decisions it suggests, and whether a complete assignment is a
+/// model. A [`propagator`] is the record of these callbacks. Each returns the
+/// theory's next state, which the engine threads through the search as it
+/// threads its own, so an implementation can update the theory state in
+/// place.
+///
+/// The protocol is as follows. Before any callback other than [`assigned`], the
+/// engine reports, in trail order, every literal over an observed variable that
+/// is on its trail and has not yet been reported. At a propagation fixpoint it
+/// calls [`propagate`] until the answer is `Nothing`. A proposed literal that
+/// is open is assigned at the current level with an external reason, which
+/// [`explain`] supplies lazily, only when conflict analysis needs it; the
+/// reason is then stored as a forgettable clause. A proposed literal that is
+/// already false is explained at once, and its reason is a conflict. Next the
+/// engine drains [`constant@request`] until `Nothing`, adding the clauses,
+/// observing the variables asked for and putting first in its decision order
+/// the variables the theory declares case splits ([`Prefer`]). A clause may be
+/// falsified, and is then analysed as a conflict, or unit at a lower level, to
+/// which the engine returns before assigning it. Each decision first consults
+/// [`decide`], whose suggestion the engine takes once; a declared split instead
+/// stays ahead in the decision order after backtracking unassigns it. When
+/// every variable is assigned the engine calls [`check`]: `True` accepts the
+/// assignment as a model, and `False` must queue requests that rule it out.
+/// With no request queued, or with an explanation of `Nothing`, the search
+/// answers that it does not know. Under the [`silent`] propagator the engine is
+/// a pure SAT solver.
+///
+/// Theory lemmas in an LRAT refutation carry certificates. A checker
+/// must validate these certificates before accepting the refutation.
+/// The contracts below relate the theory's state to its [`view`] of the
+/// trail. They specify when an explanation is valid, which tests a
+/// model must pass and what the theory must request if it rejects a
+/// complete assignment.
+theory Logic.Propositional.SAT.CDCL.Propagator.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+
+section Requests and propagators
+
+/// A request from a theory to the engine, with clause certificates of type
+/// `γ`.
+data request γ
+  /// Add the clause with the given literal codes, justified by the
+  /// certificate. A clause flagged `True` is forgettable: it is redundant,
+  /// and clause reduction may delete it again.
+  = Clause (list ℕ) γ bool
+  /// Observe a variable, creating it and every variable below it when it is
+  /// new. An observed variable is frozen: inprocessing neither eliminates
+  /// nor substitutes it.
+  | Observe ℕ
+  /// Put a variable first in the decision order, creating it and every
+  /// variable below it when it is new: a case split that the theory
+  /// declares. The engine decides it next, and first again whenever
+  /// backtracking unassigns it, until conflicts bump other variables past
+  /// it. A suggestion of [`decide`] is taken once; this placement lasts. The
+  /// variable is not observed by this request.
+  | Prefer ℕ
+
+/// The callbacks of a theory with states `τ` and clause certificates `γ`.
+/// The search receives the propagator as an unchanging parameter, and the
+/// theory state lives in the engine's state.
+structure propagator τ γ = Propagator
+  /// Report that a literal over an observed variable became true.
+  assigned : τ → ℕ → τ,
+  /// Report that the engine opened a decision level.
+  opened : τ → τ,
+  /// Report that the engine returned to a decision level, undoing every
+  /// assignment above it.
+  backtracked : τ → ℕ → τ,
+  /// A literal over an observed variable that the theory implies under the
+  /// reported assignment, if any.
+  propagate : τ → τ × maybe ℕ,
+  /// The reason for a literal the theory implied: the literal codes of a
+  /// clause that contains it and whose other literals were false before it,
+  /// with a certificate, or `Nothing` when the theory cannot explain it.
+  explain : τ → ℕ → τ × maybe (list ℕ × γ),
+  /// The next queued request, if any.
+  request : τ → τ × maybe (request γ),
+  /// A suggested decision literal, if any; the engine ignores a literal
+  /// that is already assigned.
+  decide : τ → τ × maybe ℕ,
+  /// Whether the complete reported assignment is a model of the theory. A
+  /// refusal must queue requests that rule the assignment out.
+  check : τ → τ × bool
+
+/// The propagator of no theory, over states of any type: it ignores every
+/// report, implies nothing, requests nothing and accepts every assignment.
+def silent : propagator τ γ where
+  silent =
+    Propagator constant identity constant (λt. (t, Nothing)) (λt l. (t, Nothing))
+      (λt. (t, Nothing)) (λt. (t, Nothing)) (λt. (t, True))
+
+section Views of the trail
+
+/// What a theory knows of the engine's trail. For each decision level from
+/// zero, the codes of the observed literals assigned there in trail order,
+/// each tagged `True` when the engine assigned it because the theory
+/// proposed it; and the variables observed so far.
+structure view = View
+  /// The reported literal codes and their tags, one list per decision level
+  /// from zero.
+  levels : list (list (ℕ × bool)),
+  /// The observed variables.
+  observed : list ℕ
+
+/// The reported entries of all levels, in trail order.
+def entries : view → list (ℕ × bool) where
+  entries v = concat (levels v)
+
+/// The literals of a list of entries.
+def reported : list (ℕ × bool) → list (literal ℕ) where
+  reported es = [read_literal (fst e) | e ← es]
+
+/// Append an entry to the last level; a list without levels gains level
+/// zero.
+fun append_last : list (list (ℕ × bool)) → ℕ × bool → list (list (ℕ × bool)) where
+  append_last [] e = [[e]] |
+  append_last [level] e = [level ++ [e]] |
+  append_last (level # next # rest) e = level # append_last (next # rest) e
+
+/// Report an entry at the current level.
+def report : view → ℕ × bool → view where
+  report v e = with_levels (append_last (levels v) e) v
+
+/// Open a decision level, with no entries yet.
+def push_level : view → view where
+  push_level v = with_levels (levels v ++ [[]]) v
+
+/// Return to a decision level, keeping the levels up to it.
+def return_to : view → ℕ → view where
+  return_to v k = with_levels (take (Suc k) (levels v)) v
+
+/// Observe one more variable.
+def add_observed : view → ℕ → view where
+  add_observed v x = with_observed (x # observed v) v
+
+/// A literal is open in a view when neither it nor its complement has been
+/// reported.
+def open_in : view → ℕ → prop where
+  open_in v l =
+    read_literal l ∉ reported (entries v) ∧
+      negate_literal (read_literal l) ∉ reported (entries v)
+
+/// A view is complete when every observed variable has a reported literal.
+def complete : view → prop where
+  complete v = ∀x ← observed v. ∃k ← reported (entries v). literal_index k = x
+
+section View laws
+
+/// Appending to the last level appends to the entries in trail order.
+lemma concat_append_last [simp]:
+  shows concat (append_last ls e) = concat ls ++ [e]
+by (induct ls rule: append_last.induct) auto
+
+/// A report adds its entry at the end of the trail.
+lemma entries_report [simp]:
+  shows entries (report v e) = entries v ++ [e]
+by (simp add: entries.def report.def)
+
+/// Opening a level reports nothing.
+lemma entries_push_level [simp]:
+  shows entries (push_level v) = entries v
+by (simp add: entries.def push_level.def)
+
+/// Returning to a level keeps a prefix of the entries: those of the levels
+/// up to it, followed by the undone ones.
+lemma entries_return_to:
+  shows entries (return_to v k) ++ concat (drop (Suc k) (levels v)) = entries v
+by (simp add: entries.def return_to.def flip: concat_append)
+
+/// Observing a variable reports nothing.
+lemma entries_add_observed [simp]:
+  shows entries (add_observed v x) = entries v
+by (simp add: entries.def add_observed.def)
+
+section Contracts
+
+/// The theory's states follow the view, as the theory's own invariant
+/// `represents` relates them. Opening a level adds an empty level;
+/// returning to level `k` keeps the levels up to `k`; an open observed
+/// literal is reported untagged, except straight after the theory proposed
+/// it, when it is reported tagged; observing a variable adds it; and every
+/// other callback, including a proposal that the engine does not assign,
+/// keeps the view.
+def coherent : (view → τ → prop) → propagator τ γ → prop where
+  coherent represents p =
+    (∀v t. represents v t ⇒ represents (push_level v) (opened p t)) ∧
+    (∀v t k. represents v t ⇒ represents (return_to v k) (backtracked p t k)) ∧
+    (∀v t l. represents v t ⇒ literal_index (read_literal l) ∈ observed v ⇒ open_in v l ⇒
+       represents (report v (l, False)) (assigned p t l)) ∧
+    (∀v t t1 l. represents v t ⇒ propagate p t = (t1, Just l) ⇒
+       (open_in v l ⇒ represents (report v (l, True)) (assigned p t1 l)) ∧
+       (¬open_in v l ⇒ represents v t1)) ∧
+    (∀v t t1. represents v t ⇒ propagate p t = (t1, Nothing) ⇒ represents v t1) ∧
+    (∀v t l t1 r. represents v t ⇒ explain p t l = (t1, r) ⇒ represents v t1) ∧
+    (∀v t t1 c g f. represents v t ⇒ request p t = (t1, Just (Clause c g f)) ⇒ represents v t1) ∧
+    (∀v t t1 x. represents v t ⇒ request p t = (t1, Just (Observe x)) ⇒
+       represents (add_observed v x) t1) ∧
+    (∀v t t1 x. represents v t ⇒ request p t = (t1, Just (Prefer x)) ⇒ represents v t1) ∧
+    (∀v t t1. represents v t ⇒ request p t = (t1, Nothing) ⇒ represents v t1) ∧
+    (∀v t t1 r. represents v t ⇒ decide p t = (t1, r) ⇒ represents v t1) ∧
+    ∀v t t1 b. represents v t ⇒ check p t = (t1, b) ⇒ represents v t1
+
+/// Propagations are checked, with lazy reasons. A proposed literal is over
+/// an observed variable and is not already true; and every literal assigned
+/// on the theory's proposal is explained by a clause that the validator
+/// accepts, that contains it, and whose other literals were all false
+/// before it was assigned.
+def checked_propagations : (clause ℕ → γ → bool) → (view → τ → prop) → propagator τ γ → prop where
+  checked_propagations validate represents p =
+    (∀v t t1 l. represents v t ⇒ propagate p t = (t1, Just l) ⇒
+       literal_index (read_literal l) ∈ observed v ∧ read_literal l ∉ reported (entries v)) ∧
+    (∀v t front l back. represents v t ⇒ entries v = front ++ (l, True) # back ⇒
+       ∃t1 c g. explain p t l = (t1, Just (c, g)) ∧ validate [read_literal k | k ← c] g = True ∧
+         l ∈ c ∧ ∀k ← c. k ≠ l ⇒ negate_literal (read_literal k) ∈ reported front)
+
+/// Theory conflicts are checked: a proposed literal that is already false
+/// is explained at once by an accepted clause containing it, all of whose
+/// literals the view falsifies.
+def checked_conflicts : (clause ℕ → γ → bool) → (view → τ → prop) → propagator τ γ → prop where
+  checked_conflicts validate represents p =
+    (∀v t t1 l. represents v t ⇒ propagate p t = (t1, Just l) ⇒
+       negate_literal (read_literal l) ∈ reported (entries v) ⇒
+       ∃t2 c g. explain p t1 l = (t2, Just (c, g)) ∧ validate [read_literal k | k ← c] g = True ∧
+         l ∈ c ∧ ∀k ← c. negate_literal (read_literal k) ∈ reported (entries v))
+
+/// Requested clauses are checked: the validator accepts each with its
+/// certificate.
+def checked_clauses : (clause ℕ → γ → bool) → (view → τ → prop) → propagator τ γ → prop where
+  checked_clauses validate represents p =
+    (∀v t t1 c g f. represents v t ⇒ request p t = (t1, Just (Clause c g f)) ⇒
+       validate [read_literal k | k ← c] g = True)
+
+/// Accepted complete views have checked models: the theory's model, read
+/// from its state by `model`, passes admission and the test of every
+/// reported literal.
+def checked_models : (τ → ν) → (ν → bool) → (ν → literal ℕ → bool) → (view → τ → prop) →
+    propagator τ γ → prop where
+  checked_models model admit test represents p =
+    ∀v t t1. represents v t ⇒ complete v ⇒ check p t = (t1, True) ⇒
+       admit (model t1) = True ∧ ∀k ← reported (entries v). test (model t1) k = True
+
+/// A request makes progress on a complete view when it observes a new
+/// variable or adds a clause that the view falsifies. Placing a variable in
+/// the decision order makes none.
+fun progressing : view → request γ → prop where
+  progressing v (Clause c g f) = ∀k ← c. negate_literal (read_literal k) ∈ reported (entries v) |
+  progressing v (Observe x) = x ∉ observed v |
+  progressing v (Prefer x) = ⊥
+
+/// When the theory rejects a complete view, its first request must
+/// add a clause that the view falsifies or observe a new variable.
+/// All requests must refer to variables below `bound`.
+def productive : ℕ → (view → τ → prop) → propagator τ γ → prop where
+  productive bound represents p =
+    (∀v t t1. represents v t ⇒ complete v ⇒ check p t = (t1, False) ⇒
+       ∃t2 r. request p t1 = (t2, Just r) ∧ progressing v r) ∧
+    (∀v t t1 x. represents v t ⇒ request p t = (t1, Just (Observe x)) ⇒ x < bound) ∧
+    (∀v t t1 x. represents v t ⇒ request p t = (t1, Just (Prefer x)) ⇒ x < bound) ∧
+    ∀v t t1 c g f. represents v t ⇒ request p t = (t1, Just (Clause c g f)) ⇒
+       ∀k ← c. literal_index (read_literal k) < bound

@@ -1,0 +1,142 @@
+/// Failed-literal probing: root-level units found by assuming a literal and
+/// propagating.
+///
+/// A literal `l` is *failed* when assigning it and propagating ends in a
+/// conflict. Its complement then follows from the clauses by reverse unit
+/// propagation: assume `l` and follow the reasons the propagation used, as the
+/// chain of the conflict lists them
+/// ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Chain`]). The unit clause
+/// `¬l` is logged with those hints and assigned at the root level, and the root
+/// level is propagated again ([`learn_failed`]). Probing tries a literal at a
+/// new decision level above the root and returns to the root afterwards
+/// ([`probe_literal`]).
+///
+/// The literals a probe assigns form a tree under the probed literal, in
+/// which each follows from its parent by a binary clause: its reason, or the
+/// hyper-binary resolvent of a longer reason at the dominator of the reason's
+/// other literals ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Hyper`]).
+/// A probe without a conflict replaces each reason that its resolvent
+/// subsumes by the resolvent. A failed probe learns the complement of the
+/// dominator of its conflict, and of each ancestor of the dominator, the probed
+/// literal among them, which is at least what [`learn_failed`] learns.
+///
+/// Only the roots of the binary implication graph are probed ([`is_root`]). A
+/// binary clause `a ∨ b` gives the implications `¬a → b` and `¬b → a`. A root
+/// is a literal that no binary clause contains, so no implication leads to it,
+/// and whose complement some binary clause contains, so it implies something.
+/// Probing a root also propagates every literal it reaches through the graph. A
+/// round ([`probe`]) visits the literals in order of their codes, with one tree
+/// for all its probes, and stops when the propagation ticks it may spend are
+/// used up, or when the engine becomes inconsistent.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Nat.Equality
+import Data.Vector.Pool.Basic as Pool
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Chain
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+import Logic.Propositional.SAT.CDCL.Inprocess.Hyper as Hyper
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// The literals worth probing.
+section Roots
+
+/// Whether literal `l` is a root of the binary implication graph: no binary
+/// clause contains it, and some binary clause contains its complement.
+def is_root : Watch.watches → ℕ → bool where
+  is_root w l =
+    Pool.size_of w (Watch.binaries l) == 0 &&
+      notb (Pool.size_of w (Watch.binaries (complement l)) == 0)
+
+/// Probing one literal.
+section Probing
+
+/// At the root level, propagate and derive the unit clauses of the
+/// root-level literals propagated; a conflict refutes the clauses.
+def settle_root : solver τ γ → solver τ γ where
+  settle_root s =
+    (let (s1, c) = propagate s 0 in
+     if c == 0 then derive_units (λt v. t) s1 else fst (refute (λt v. t) s1 c))
+
+/// The engine after the conflict on the clause at `c` that assigning literal
+/// `l` at level `1` led to: back at the root level, with the unit clause of
+/// the complement of `l` logged, assigned and propagated. A conflict whose
+/// chain cannot be found changes nothing but the level.
+def learn_failed : solver τ γ → ℕ → ℕ → solver τ γ where
+  learn_failed s l c =
+    (let (s1, hints, found) = chain (keep_clause s [l]) c in
+     let s2 = backtrack (clear_analysis s1) 0 in
+     if notb found then s2
+     else
+       (let k = complement l in
+        let i = next_id s2 in
+        let s3 = with_next_id (Suc i) (with_log (Proof.add_derived (log s2) i [k] hints) s2) in
+        let s4 = assign s3 k 0 in
+        settle_root (with_units (Array.set (units s4) (variable l) i) s4)))
+
+/// Probe literal `l` at the root level with the tree `t`: assign it at level
+/// `1`, propagate and build the tree of the probe. Without a conflict the
+/// engine returns to the root level, where each reason that its hyper-binary
+/// resolvent subsumes is replaced by it; a conflict makes the complements of
+/// its dominator and of the dominator's ancestors root-level unit clauses, and
+/// the root level is propagated again.
+def probe_literal : solver τ γ → Hyper.probe_tree → ℕ → solver τ γ × Hyper.probe_tree where
+  probe_literal s t l =
+    (let (s1, c) = propagate (assign (open_level s) l 0) 0 in
+     let (s2, t1) = Hyper.hyper_resolve s1 t l in
+     if c == 0 then Hyper.end_probe s2 t1
+     else
+       (let (s3, t2) = Hyper.learn_dominator s2 t1 l c in
+        (settle_root s3, t2)))
+
+/// A round.
+section Rounds
+
+/// Probe the `k` literals from code `l` on that are roots over active open
+/// variables, with the tree `t`, until the engine is inconsistent or its
+/// ticks reach `limit`. A literal is probed only with room on the control
+/// stack for the level of its probe. The check never fires while the
+/// control stack has a level for every variable, as the engine's does. The
+/// invariants of opening a level ask for such room
+/// (`Logic.Propositional.SAT.CDCL.Search.Invariants.round_keeps_open`), and
+/// with it probing keeps the start of a round
+/// (`Logic.Propositional.SAT.CDCL.Inprocess.Probe.Invariants.round_keeps_probe_from`).
+fun probe_from : ℕ → solver τ γ → Hyper.probe_tree → ℕ → ℕ → solver τ γ where
+  probe_from Zero s _ _ _ = s |
+  probe_from (Suc k) s t l limit =
+    (if inconsistent s || limit ≤? ticks (counts s) then s
+     else
+       (let open_root =
+          is_active s (variable l) && value s l == Unassigned && is_root (watches s) l &&
+            Suc (level s) <? Array.length (control s) in
+        if open_root then
+          (let (s1, t1) = probe_literal s t l in
+           probe_from k s1 t1 (Suc l) limit)
+        else probe_from k s t (Suc l) limit))
+
+/// Probe the roots of the binary implication graph, spending at most about
+/// `effort` propagation ticks. Nothing changes unless the engine is
+/// consistent, at the root level, at the propagation fixpoint, and every
+/// root-level literal has its unit clause in the log.
+def probe : solver τ γ → ℕ → solver τ γ where
+  probe s effort =
+    (let ready =
+       notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+         fixed s == assigned s in
+     if notb ready then s
+     else
+       (let n = variables s in
+        probe_from (n + n) s (Hyper.make_probe_tree n) 0 (ticks (counts s) + effort)))

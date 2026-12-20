@@ -1,0 +1,353 @@
+/// Checking capacitated vehicle routing claims with the `vehicle_routing` method.
+///
+/// Given `n` cities, distances, demands and a capacity, [`holds`] interprets
+/// a [`request`] about [`vehicle_routing`][`Optimisation.Routing.Model.vehicle_routing`].
+/// A request can ask whether some feasible fleet meets a budget, whether
+/// every feasible fleet costs at least a given amount, or whether a
+/// [`claim`][`Optimisation.Basic.claim`] holds.
+///
+/// A certificate contains routes, capacity cuts and a branch-and-bound tree
+/// encoded as [evidence][`Optimisation.Integer.Reflection.node`]. [`serves_test`]
+/// checks the customer visits and capacity constraints
+/// ([`checked_routes_feasible`][`Optimisation.Routing.Model.checked_routes_feasible`]).
+/// [`bound_test`] uses [`covers`][`Optimisation.Integer.Certificate.covers`] to
+/// check the tree for the relaxation with the cuts
+/// ([`checked_capacity_bound`][`Optimisation.Routing.Capacity.checked_capacity_bound`]).
+/// By [`certifies_sound`], acceptance proves the claim.
+///
+/// [`search`] tries the Clarke–Wright savings method
+/// ([`savings`][`Optimisation.Routing.Construction.savings`]) followed by local
+/// moves and exchanges between routes
+/// ([`improve_fleet`][`Optimisation.Routing.LocalSearch.improve_fleet`]).
+/// For a lower bound `v`, [`capacity_search`][`Optimisation.Routing.Separation.capacity_search`]
+/// tries to exclude costs at most $v-1$. For a claimed optimum it can also
+/// search for routes of cost `v` if the initial routes miss that value.
+///
+/// [`reflection@vehicle_routings`] matches goals of the forms
+/// `∃routes ∈ feasible (vehicle_routing n dist demand capacity). fleet_cost dist routes ≤ budget`,
+/// `bound (vehicle_routing n dist demand capacity) v`,
+/// `reports (vehicle_routing n dist demand capacity) s`,
+/// `optimal (vehicle_routing n dist demand capacity) routes` and
+/// `optimum (vehicle_routing n dist demand capacity) v`. Everything holds
+/// at grade `I`.
+theory Optimisation.Routing.Reflection.VehicleRouting where
+
+import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Cast as NaturalCast
+import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.CharacteristicZero
+import Arithmetic.Rational.Order
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Count
+open import Data.List.Enumeration
+import Data.Maybe.Basic as Maybe
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Optimisation.Basic
+open import Optimisation.Integer.Certificate
+import Optimisation.Integer.Reflection as Evidence
+open import Optimisation.Routing.Capacity
+open import Optimisation.Routing.Construction
+open import Optimisation.Routing.LocalSearch
+open import Optimisation.Routing.Model
+open import Optimisation.Routing.Separation
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// Certificates for claims about vehicle routes.
+section Checking
+
+/// What a question about routing vehicles asks of the problem.
+data request
+  = /// Some feasible routes cost at most the budget.
+    Budget ℕ
+  | /// Every feasible fleet costs at least the value.
+    Bound ℕ
+  | /// A claim about the problem.
+    Claim (claim (list (list ℕ)) ℕ)
+
+/// What a question about routing vehicles of the given capacity from the
+/// depot `0` to the customers `1, …, n - 1` states.
+fun holds : ℕ × (ℕ → ℕ → ℕ) × (ℕ → ℕ) × ℕ × request → prop where
+  holds (n, dist, demand, capacity, Budget budget) =
+    (∃routes ∈ feasible (vehicle_routing n dist demand capacity). fleet_cost dist routes ≤ budget)
+| holds (n, dist, demand, capacity, Bound v) = bound (vehicle_routing n dist demand capacity) v
+| holds (n, dist, demand, capacity, Claim c) = valid (vehicle_routing n dist demand capacity) c
+
+/// Check that the concatenated routes are a permutation of the customers
+/// and that no route exceeds the vehicle capacity.
+def serves_test : ℕ → (ℕ → ℕ) → ℕ → list (list ℕ) → bool where
+  serves_test n demand capacity routes =
+    (permutation_test (concat routes) [1 ..< n] && allb (λroute. route_demand demand route ≤? capacity) routes)
+
+/// Routes passing [`serves_test`] are feasible.
+lemma serves_test_feasible:
+    fixes dist : ℕ → ℕ → ℕ
+  assumes accepted: lift (serves_test n demand capacity routes)
+    shows routes ∈ feasible (vehicle_routing n dist demand capacity)
+proof -
+  have visited: lift (permutation_test (concat routes) [1 ..< n])
+   and loaded: lift (allb (λroute. route_demand demand route ≤? capacity) routes)
+    using accepted
+    by (auto simp: serves_test.def)
+  show ?thesis
+    by (rule checked_routes_feasible[OF visited loaded])
+qed
+
+context includes NaturalCast.Notation where
+
+  /// Whether cuts and a tree of evidence show that every fleet costs at
+  /// least `v`: the tree covers the relaxation with the cuts with the
+  /// bound `v`.
+  def bound_test : ℕ → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → list (list ℕ × ℕ) → Evidence.node ℚ → ℕ → bool where
+    bound_test n dist demand capacity cuts node v =
+      covers (map slot (edges n)) (relaxation n dist demand capacity cuts) (Maybe.Just (↑v)) False
+        (Evidence.tree_of node)
+
+  /// Cuts and a tree passing [`bound_test`] bound every fleet below.
+  lemma bound_test_bound:
+    assumes accepted: lift (bound_test n dist demand capacity cuts node v)
+      shows bound (vehicle_routing n dist demand capacity) v
+  proof -
+    have covers (map slot (edges n)) (relaxation n dist demand capacity cuts) (Maybe.Just (↑v)) False
+        (Evidence.tree_of node) = True
+      using accepted
+      by (simp only: bound_test.def true_iff)
+    then show ?thesis
+      by (rule checked_capacity_bound)
+  qed
+
+end
+
+/// Whether routes, cuts and a tree certify a question. Routes within a
+/// budget must serve the customers at a cost within it; a bound needs the
+/// cuts and the tree to show it; an optimal fleet or a fleet with a bound
+/// must serve the customers with the tree showing its cost or the bound;
+/// an optimum `v` needs certificate routes of cost `v` serving the
+/// customers, with the tree showing `v`. An unknown status needs nothing,
+/// and every other claim is refused.
+fun certifies : ℕ × (ℕ → ℕ → ℕ) × (ℕ → ℕ) × ℕ × request → list (list ℕ) × list (list ℕ × ℕ) × Evidence.node ℚ →
+    prop where
+  certifies (n, dist, demand, capacity, Budget budget) (routes, cuts, node) =
+    lift (serves_test n demand capacity routes && (fleet_cost dist routes ≤? budget))
+| certifies (n, dist, demand, capacity, Bound v) (routes, cuts, node) =
+    lift (bound_test n dist demand capacity cuts node v)
+| certifies (n, dist, demand, capacity, Claim (Holds (Optimal routes))) (witness, cuts, node) =
+    lift (serves_test n demand capacity routes && bound_test n dist demand capacity cuts node (fleet_cost dist routes))
+| certifies (n, dist, demand, capacity, Claim (Holds (Feasible routes v))) (witness, cuts, node) =
+    lift (serves_test n demand capacity routes && bound_test n dist demand capacity cuts node v)
+| certifies (n, dist, demand, capacity, Claim (Holds Unknown)) e = ⊤
+| certifies (n, dist, demand, capacity, Claim (Attains v)) (routes, cuts, node) =
+    lift
+      (serves_test n demand capacity routes && (fleet_cost dist routes == v) &&
+       bound_test n dist demand capacity cuts node v)
+| certifies q e = ⊥
+
+/// An accepted certificate makes its question true: routes passing
+/// [`serves_test`] are feasible, and a tree passing [`bound_test`] bounds
+/// every fleet below, so routes whose cost it bounds are optimal.
+theorem certifies_sound:
+  assumes accepted: certifies q e
+    shows holds q
+using accepted
+proof (induct q e rule: certifies.induct)
+  case (eq1 n dist demand capacity budget routes cuts node)
+  have served: lift (serves_test n demand capacity routes)
+   and cheap: fleet_cost dist routes ≤ budget
+    using eq1
+    by auto
+  show ?case
+    using serves_test_feasible[OF served] cheap
+    by auto
+next
+  case (eq2 n dist demand capacity v routes cuts node)
+  have bounded: lift (bound_test n dist demand capacity cuts node v)
+    using eq2
+    by auto
+  show ?case
+    using bound_test_bound[OF bounded]
+    by simp
+next
+  case (eq3 n dist demand capacity routes witness cuts node)
+  have served: lift (serves_test n demand capacity routes)
+   and bounded: lift (bound_test n dist demand capacity cuts node (fleet_cost dist routes))
+    using eq3
+    by auto
+  have routes ∈ feasible (vehicle_routing n dist demand capacity)
+    by (rule serves_test_feasible[OF served])
+  moreover have bound (vehicle_routing n dist demand capacity) (objective (vehicle_routing n dist demand capacity) routes)
+    using bound_test_bound[OF bounded]
+    by (simp add: vehicle_routing.def)
+  ultimately show ?case
+    by (simp add: optimal_of_bound)
+next
+  case (eq4 n dist demand capacity routes v witness cuts node)
+  have served: lift (serves_test n demand capacity routes)
+   and bounded: lift (bound_test n dist demand capacity cuts node v)
+    using eq4
+    by auto
+  show ?case
+    using serves_test_feasible[OF served] bound_test_bound[OF bounded]
+    by simp
+next
+  case (eq6 n dist demand capacity v routes cuts node)
+  have served: lift (serves_test n demand capacity routes)
+   and cost: fleet_cost dist routes = v
+   and bounded: lift (bound_test n dist demand capacity cuts node v)
+    using eq6
+    by auto
+  have routes ∈ feasible (vehicle_routing n dist demand capacity)
+    by (rule serves_test_feasible[OF served])
+  moreover have bound (vehicle_routing n dist demand capacity) (objective (vehicle_routing n dist demand capacity) routes)
+    using bound_test_bound[OF bounded] cost
+    by (simp add: vehicle_routing.def)
+  ultimately have best: optimal (vehicle_routing n dist demand capacity) routes
+    by (simp add: optimal_of_bound)
+  have objective (vehicle_routing n dist demand capacity) routes = v
+    using cost
+    by (simp add: vehicle_routing.def)
+  then show ?case
+    using optimum_of_optimal[OF best]
+    by simp
+qed auto
+
+/// The search for certificates.
+section Search
+
+/// The number of exchanges between routes the search may make, and of
+/// 2-opt and Or-opt moves on each route after each.
+def search_moves : ℕ where
+  search_moves = 100
+
+/// Allow 100 initial rounds of at most ten cuts each. Each call to branch
+/// and cut allows up to 50 runs of branch and bound, with a limit of
+/// 1,000 nodes per run.
+def search_limits : limits where
+  search_limits = Limits 100 10 50 1000
+
+/// The routes of the savings method, polished by 2-opt and Or-opt moves
+/// and improved by exchanges between routes.
+def heuristic_routes : ℕ → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → list (list ℕ) where
+  heuristic_routes n dist demand capacity =
+    improve_fleet search_moves search_moves dist demand capacity
+      (polish_routes search_moves dist (savings n dist demand capacity))
+
+/// The certificate that [`capacity_search`] proposes for routes and a
+/// lower bound `v`, its tree written as evidence.
+def bounding : ℕ → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → list (list ℕ) →
+    list (list ℕ) × list (list ℕ × ℕ) × Evidence.node ℚ where
+  bounding n dist demand capacity v routes =
+    (let (found, cuts, tree) = capacity_search search_limits n dist demand capacity v routes in
+     (found, cuts, Evidence.node_of tree))
+
+/// A proposed certificate for a question: the heuristic routes for a
+/// budget, and [`bounding`] for a bound, an optimal fleet or a fleet with
+/// a bound, and an optimum.
+fun search : ℕ × (ℕ → ℕ → ℕ) × (ℕ → ℕ) × ℕ × request → list (list ℕ) × list (list ℕ × ℕ) × Evidence.node ℚ where
+  search (n, dist, demand, capacity, Budget budget) = (heuristic_routes n dist demand capacity, [], Evidence.Refutes [])
+| search (n, dist, demand, capacity, Bound v) = bounding n dist demand capacity v []
+| search (n, dist, demand, capacity, Claim (Holds (Optimal routes))) =
+    bounding n dist demand capacity (fleet_cost dist routes) routes
+| search (n, dist, demand, capacity, Claim (Holds (Feasible routes v))) = bounding n dist demand capacity v routes
+| search (n, dist, demand, capacity, Claim (Attains v)) =
+    bounding n dist demand capacity v (heuristic_routes n dist demand capacity)
+| search q = ([], [], Evidence.Refutes [])
+
+/// The registration.
+section Registration
+
+/// [`certifies_sound`] in the closed form a registration states.
+lemma routing_sound:
+  shows ∀(q : ℕ × (ℕ → ℕ → ℕ) × (ℕ → ℕ) × ℕ × request) e. certifies q e ⇒ holds q
+by (intro; rule certifies_sound; assumption)
+
+/// Certified routes within the budget exist.
+lemma routing_budget:
+  shows ∀n dist demand capacity budget. holds (n, dist, demand, capacity, Budget budget) ⇒
+    (∃routes ∈ feasible (vehicle_routing n dist demand capacity). fleet_cost dist routes ≤ budget)
+by auto
+
+/// A certified bound bounds every fleet below.
+lemma routing_bound:
+  shows ∀n dist demand capacity v. holds (n, dist, demand, capacity, Bound v) ⇒
+    bound (vehicle_routing n dist demand capacity) v
+by auto
+
+/// A certified status of the problem is reported.
+lemma routing_reports:
+  shows ∀n dist demand capacity s. holds (n, dist, demand, capacity, Claim (Holds s)) ⇒
+    reports (vehicle_routing n dist demand capacity) s
+by auto
+
+/// Certified optimal routes are optimal.
+lemma routing_optimal:
+  shows ∀n dist demand capacity routes. holds (n, dist, demand, capacity, Claim (Holds (Optimal routes))) ⇒
+    optimal (vehicle_routing n dist demand capacity) routes
+by auto
+
+/// A certified optimum is the optimum.
+lemma routing_optimum:
+  shows ∀n dist demand capacity v. holds (n, dist, demand, capacity, Claim (Attains v)) ⇒
+    optimum (vehicle_routing n dist demand capacity) v
+by auto
+
+/// Check proposed routes and lower bounds from a relaxation with capacity cuts.
+reflection vehicle_routings : ℕ × (ℕ → ℕ → ℕ) × (ℕ → ℕ) × ℕ × request by certify where {
+  checker = (certifies : ℕ × (ℕ → ℕ → ℕ) × (ℕ → ℕ) × ℕ × request →
+    list (list ℕ) × list (list ℕ × ℕ) × Evidence.node ℚ → prop),
+  interpretation = (holds : ℕ × (ℕ → ℕ → ℕ) × (ℕ → ℕ) × ℕ × request → prop),
+  soundness = routing_sound,
+  term search = (search : ℕ × (ℕ → ℕ → ℕ) × (ℕ → ℕ) × ℕ × request →
+    list (list ℕ) × list (list ℕ × ℕ) × Evidence.node ℚ),
+  fact claim_budget = routing_budget,
+  fact claim_bound = routing_bound,
+  fact claim_reports = routing_reports,
+  fact claim_optimal = routing_optimal,
+  fact claim_optimum = routing_optimum
+}
+
+/// Try to prove a claim about vehicle routes by certified search.
+method vehicle_routing = certify vehicle_routings
+
+/// Examples.
+section Examples
+
+/// The distances between a depot `0` and three customers at the corners
+/// of a square of side one, in order around it, measured along its sides.
+def square : list (list ℕ) where
+  square = [[0; 1; 2; 1]; [1; 0; 1; 2]; [2; 1; 0; 1]; [1; 2; 1; 0]]
+
+/// One vehicle of capacity 3 serves the three customers, each demanding
+/// one unit, by the route round the square, of length 4.
+example square_route:
+  shows ∃routes ∈ feasible (vehicle_routing 4 (table_distance square) (table_demand [0; 1; 1; 1]) 3).
+    fleet_cost (table_distance square) routes ≤ 4
+by vehicle_routing
+
+/// A smaller budget is refused for the routes the search finds.
+example square_budget_refused:
+  shows ¬certifies (4, table_distance square, table_demand [0; 1; 1; 1], 3, Budget 3)
+    (search (4, table_distance square, table_demand [0; 1; 1; 1], 3, Budget 3))
+by compute
+
+/// The route round the square is the shortest: every fleet serving the
+/// customers costs at least 4.
+example square_optimum:
+  shows optimum (vehicle_routing 4 (table_distance square) (table_demand [0; 1; 1; 1]) 3) 4
+by vehicle_routing
+
+/// At capacity 2, at least two vehicles are needed. The minimum total cost is 6.
+example square_pair_optimum:
+  shows optimum (vehicle_routing 4 (table_distance square) (table_demand [0; 1; 1; 1]) 2) 6
+by vehicle_routing
+
+/// A larger lower bound is refused: the search finds no tree for 5.
+example square_bound_refused:
+  shows ¬certifies (4, table_distance square, table_demand [0; 1; 1; 1], 3, Bound 5)
+    (search (4, table_distance square, table_demand [0; 1; 1; 1], 3, Bound 5))
+by compute

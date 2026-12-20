@@ -1,0 +1,506 @@
+/// Equivalent-literal substitution: replacing every literal of a strongly
+/// connected component of the binary implication graph by its
+/// representative.
+///
+/// The literals of one component are equivalent in every model, and the
+/// representatives ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Equivalent`])
+/// respect complements, so replacing each literal `l` by its representative
+/// `ρ(l)` keeps the formula's models up to the substituted variables. A
+/// round first derives, for every literal `l` of a substituted variable, the
+/// clause `¬l ∨ ρ(l)` of its *implication* ([`derive_class`]). It assumes a
+/// representative at level `1` and propagates; every member of its component
+/// then holds, and the chain of reasons from the representative to a member
+/// `m` is the LRAT justification of `m ∨ ¬ρ(m)`
+/// ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Chain`]). Assuming the
+/// complement of the representative gives the other direction. A
+/// representative whose propagation conflicts is a failed literal: as in
+/// probing, its complement becomes a root-level unit clause
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic`]), and its class
+/// is assigned at the root level instead. A variable is substituted only
+/// when both implications have been recorded and both endpoints
+/// remain unassigned. A later probe may have fixed a variable or
+/// its representative. In either case [`clear_fixed`] disables the
+/// substitution before rewriting begins.
+///
+/// Every clause of the arena with a substituted literal, learned or not, is
+/// then rewritten in place ([`substitute_clause`]): its literals are
+/// replaced, a repeated literal or a root-level false one is dropped, and a
+/// clause that comes to contain a root-level true literal, or a literal and
+/// its complement, is deleted. The literals kept are open, so the first two
+/// can be watched. A rewritten clause gets a new identifier and is derived
+/// by reverse unit propagation: with its literals false, the unit clauses of
+/// the dropped literals and the implication of each replaced literal make
+/// those literals false, and the old clause is falsified. The old clause is
+/// deleted. A clause rewritten to a single literal leaves the arena, and its
+/// literal is assigned at the root level ([`place_short`]).
+///
+/// The two implications of each substituted variable, `x ∨ ¬ρ(x)` with
+/// witness `x` and `¬x ∨ ρ(x)` with witness `¬x`, are pushed to the
+/// extension ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Reconstruct`]),
+/// which gives `x` the value of its representative in a model, and the
+/// variable leaves the search. They are never stored in the arena, but stay
+/// in the proof. The watch lists are rebuilt and the root level is
+/// propagated again. Frozen and observed variables represent themselves, so
+/// they are never substituted. The derivations are bounded by propagation
+/// ticks; the rewriting reads every literal of the arena at most twice.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Chain
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Inprocess.Equivalent
+import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic as Probe
+import Logic.Propositional.SAT.CDCL.Inprocess.Reconstruct as Reconstruct
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// The implications of the substituted literals.
+section Implications
+
+/// The identifier of the derived clause `¬l ∨ ρ(l)`, coded `i + 1`, or `0`
+/// before its derivation.
+def implication : Array.array ℕ → ℕ → ℕ where
+  implication implications l = default 0 (Array.get implications l)
+
+/// Whether the variable of literal `l` is substituted: the implications of
+/// both of its literals are derived.
+def substituted : Array.array ℕ → ℕ → bool where
+  substituted implications l =
+    notb (implication implications l == 0) &&
+      notb (implication implications (complement l) == 0)
+
+/// The literal that replaces `l`: its representative when its variable is
+/// substituted, and otherwise `l` itself.
+def target : Array.array ℕ → Array.array ℕ → ℕ → ℕ where
+  target component implications l =
+    if substituted implications l then representative component l else l
+
+/// Flag every representative of a literal other than itself, among the `k`
+/// literals from `l` on.
+fun mark_classes : ℕ → Array.array ℕ → Array.array bool → ℕ → Array.array bool where
+  mark_classes Zero component nontrivial l = nontrivial |
+  mark_classes (Suc k) component nontrivial l =
+    let r = representative component l in
+    let marked = (if r == l then nontrivial else Array.set nontrivial r True) in
+    mark_classes k component marked (Suc l)
+
+/// Deriving the implications.
+section Derivation
+
+/// A substitution maps both signs of an active variable to the
+/// corresponding signs of an active representative. Each of the
+/// representative's own literals must map to itself so that applying
+/// the substitution twice has the same effect as applying it once.
+def representative_pair : solver τ γ → Array.array ℕ → ℕ → ℕ → bool where
+  representative_pair s component m r =
+    representative component m == r && representative component (complement m) == complement r &&
+      representative component r == r && representative component (complement r) == complement r &&
+      is_active s (variable m) && is_active s (variable r)
+
+/// Scan `k` trail literals from position `p`. For each member `m`
+/// distinct from the assumed representative `r`, derive `m ∨ ¬r`
+/// from its reasons. Record this implication of `¬m` only when its
+/// target is indeed `¬r` and the pair passes [`representative_pair`].
+fun derive_from : ℕ → Array.array ℕ → ℕ → solver τ γ → Array.array ℕ → ℕ →
+    solver τ γ × Array.array ℕ where
+  derive_from Zero component r s implications p = (s, implications) |
+  derive_from (Suc k) component r s implications p =
+    let m = trail_at s p in
+    let reason = reason_of s (variable m) in
+    if m == r || notb (representative_pair s component m r) || reason ≤? 1 then
+      derive_from k component r s implications (Suc p)
+    else
+      let binary = [m; complement r] in
+      let (s1, hints, found) = chain (keep_clause s binary) reason in
+      let s2 = clear_analysis s1 in
+      if notb found then derive_from k component r s2 implications (Suc p)
+      else
+        let i = next_id s2 in
+        let s3 = with_log (Proof.add_derived (log s2) i binary hints) s2 in
+        let recorded = Array.set implications (complement m) (Suc i) in
+        derive_from k component r (with_next_id (Suc i) s3) recorded (Suc p)
+
+/// Assume the open representative `r` at level `1`, propagate, and derive
+/// the implications `m ∨ ¬r` of the members `m` of its component. A conflict
+/// makes `¬r` a root-level unit clause and derives nothing. The engine
+/// returns to the root level. The representative is assumed only when it
+/// is an unassigned code of the variables and the control stack has room
+/// for level `1`. The check never fires in a round of substitution, which
+/// assumes positive literals of the variables and their complements, while
+/// the control stack has a level for every variable, as the engine's does.
+/// The invariants of opening a level ask for such a code and such room
+/// (`Logic.Propositional.SAT.CDCL.Search.Invariants.round_keeps_open`), and
+/// with it deriving the implications keeps the start of a round
+/// (`Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Invariants.round_keeps_derive_pass`).
+def derive_pass : Array.array ℕ → solver τ γ → Array.array ℕ → ℕ →
+    solver τ γ × Array.array ℕ where
+  derive_pass component s implications r =
+    let n = variables s in
+    let opens =
+      value s r == Unassigned && r <? n + n && Suc (level s) <? Array.length (control s) in
+    if notb opens then (s, implications)
+    else
+      let (s1, c) = propagate (assign (open_level s) r 0) 0 in
+      if 0 <? c then (Probe.learn_failed s1 r c, implications)
+      else
+        let start = level_start s1 1 in
+        let count = assigned s1 - start in
+        let (s2, implications1) = derive_from count component r s1 implications start in
+        (backtrack s2 0, implications1)
+
+/// Derive both implications of every literal of the component of the
+/// representative `r` and of its dual.
+def derive_class : Array.array ℕ → solver τ γ → Array.array ℕ → ℕ →
+    solver τ γ × Array.array ℕ where
+  derive_class component s implications r =
+    let (s1, implications1) = derive_pass component s implications r in
+    derive_pass component s1 implications1 (complement r)
+
+/// Derive the implications of the classes of the `k` positive literals from
+/// `r` on that represent another literal, until the engine is inconsistent
+/// or the ticks reach `limit`.
+fun derive_all : ℕ → Array.array ℕ → Array.array bool → solver τ γ → Array.array ℕ → ℕ → ℕ →
+    solver τ γ × Array.array ℕ where
+  derive_all Zero component nontrivial s implications r limit = (s, implications) |
+  derive_all (Suc k) component nontrivial s implications r limit =
+    if inconsistent s || limit ≤? ticks (counts s) then (s, implications)
+    else if default False (Array.get nontrivial r) then
+      (let (s1, implications1) = derive_class component s implications r in
+       derive_all k component nontrivial s1 implications1 (r + 2) limit)
+    else derive_all k component nontrivial s implications (r + 2) limit
+
+/// Keep an implication only if neither endpoint is fixed. The scan
+/// visits the positive literal of each variable once. Clearing one
+/// direction disables substitution for both signs. An empty entry
+/// needs no further checks.
+fun clear_fixed : ℕ → Array.array truth → Array.array ℕ → Array.array ℕ → Array.array ℕ where
+  clear_fixed Zero vs component ids = ids |
+  clear_fixed (Suc k) vs component ids =
+    let l = positive k in
+    let keep = (if implication ids l == 0 then True else
+      truth_at vs l == Unassigned && truth_at vs (representative component l) == Unassigned) in
+    let rest = (if keep then ids else Array.set ids l 0) in
+    clear_fixed k vs component rest
+
+/// A cleared entry reads as zero, just as a missing entry does.
+lemma implication_reset:
+  fixes ids : Array.array ℕ
+    and l : ℕ
+  shows implication (Array.set ids l 0) l = 0
+proof (cases (Array.get (Array.set ids l 0) l))
+  case Nothing
+  then show ?thesis
+    by (simp add: implication.def)
+next
+  case (Just i)
+  show ?thesis
+    using Just Array.get_set_same_entry[OF Just]
+    by (simp add: implication.def)
+qed
+
+/// Every implication left after clearing fixed literals keeps its
+/// original identifier.
+lemma implication_clear_fixed:
+  assumes live: implication (clear_fixed k vs component ids) l ≠ 0
+    shows implication (clear_fixed k vs component ids) l = implication ids l
+using live
+proof (induct k arbitrary: ids)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc j a)
+  let ?m = positive j
+  let ?keep = if implication a ?m == 0 then True else
+    truth_at vs ?m == Unassigned && truth_at vs (representative component ?m) == Unassigned
+  let ?b = Array.set a ?m 0
+  show ?case
+  proof (cases ?keep)
+    case True
+    show ?thesis
+      using Suc.prems Suc.IH[of a] True
+      by simp
+  next
+    case False
+    have prior: implication (clear_fixed j vs component ?b) l = implication ?b l
+      using Suc.prems Suc.IH[of ?b] False
+      by simp
+    have apart: ?m ≠ l
+    proof
+      assume same: ?m = l
+      have reset: implication ?b l = 0
+        using same
+        by (simp add: implication_reset)
+      show ⊥
+        using prior reset Suc.prems False
+        by simp
+    qed
+    have other: implication ?b l = implication a l
+      using apart
+      by (simp add: implication.def)
+    show ?thesis
+      using prior other False
+      by simp
+  qed
+qed
+
+/// A positive entry that survives the scan has an unassigned
+/// source and an unassigned representative.
+lemma clear_fixed_open:
+  assumes below: v < k
+      and live: implication (clear_fixed k vs component ids) (positive v) ≠ 0
+    shows truth_at vs (positive v) = Unassigned ∧
+      truth_at vs (representative component (positive v)) = Unassigned
+using below live
+proof (induct k arbitrary: ids)
+  case Zero
+  then show ?case
+    by omega
+next
+  case (Suc j a)
+  let ?m = positive j
+  let ?keep = if implication a ?m == 0 then True else
+    truth_at vs ?m == Unassigned && truth_at vs (representative component ?m) == Unassigned
+  let ?b = if ?keep then a else Array.set a ?m 0
+  have present: implication (clear_fixed j vs component ?b) (positive v) ≠ 0
+    using Suc.prems(2)
+    by simp
+  show ?case
+  proof (cases v = j)
+    case False
+    have smaller: v < j
+      using False Suc.prems(1)
+      by omega
+    show ?thesis
+      by (rule Suc.IH[OF smaller present])
+  next
+    case True
+    have first: implication ?b (positive v) ≠ 0
+      using present implication_clear_fixed[OF present]
+      by simp
+    have entry: implication ?b ?m ≠ 0
+      using first True
+      by simp
+    have select: flag = True if valid: implication (if flag then a else Array.set a ?m 0) ?m ≠ 0 for flag
+      using valid
+      by (cases flag; simp add: implication_reset)
+    have retained: ?keep = True
+      by (rule select[OF entry])
+    have nonzero: implication a ?m ≠ 0
+      using retained entry
+      by simp
+    have both: (truth_at vs ?m == Unassigned &&
+        truth_at vs (representative component ?m) == Unassigned) = True
+      using retained nonzero
+      by (cases (implication a ?m == 0); simp)
+    show ?thesis
+      using both True
+      by auto
+  qed
+qed
+
+/// Rewriting the clauses.
+section Rewriting
+
+/// Whether one of the `count` literals of the clause at `r` from position `k`
+/// on is replaced.
+fun changes_from : ℕ → Arena.arena → Array.array ℕ → Array.array ℕ → ℕ → ℕ → bool where
+  changes_from Zero a component implications r k = False |
+  changes_from (Suc count) a component implications r k =
+    let l = Arena.literal a r k in
+    notb (target component implications l == l) ||
+      changes_from count a component implications r (Suc k)
+
+/// Replace the `count` literals of the clause at `r` from position `k` on by
+/// their targets, moving each new open one to position `j` on and marking its
+/// variable with its sign. A repeated literal is dropped, and so is a
+/// root-level false one, whose unit clause joins the hints; a root-level
+/// true literal, or one whose complement is marked, makes the clause
+/// satisfied. The implication of each replaced literal goes in front of
+/// `hints`. The result is the arena, the marks, the number of literals kept,
+/// the hints and whether the clause is satisfied.
+fun rewrite_from : ℕ → Arena.arena → Array.array truth → Array.array ℕ → Array.array ℕ →
+    Array.array ℕ → Array.array ℕ → ℕ → ℕ → ℕ → list ℕ → bool →
+    Arena.arena × Array.array ℕ × ℕ × list ℕ × bool where
+  rewrite_from Zero a values units component implications marks r k j hints satisfied =
+    (a, marks, j, hints, satisfied) |
+  rewrite_from (Suc count) a values units component implications marks r k j hints satisfied =
+    let l = Arena.literal a r k in
+    let t = target component implications l in
+    let more = (if t == l then hints else (implication implications l - 1) # hints) in
+    let v = variable t in
+    let m = default 0 (Array.get marks v) in
+    let own = sign_mark t in
+    let truth = truth_at values t in
+    if truth == Holds || notb (m == 0 || m == own) then
+      rewrite_from count a values units component implications marks r (Suc k) j more True
+    else if truth == Fails then
+      (let unit = default 0 (Array.get units v) in
+       rewrite_from count a values units component implications marks r (Suc k) j (unit # more)
+         satisfied)
+    else if m == own then
+      rewrite_from count a values units component implications marks r (Suc k) j more satisfied
+    else
+      let moved = Arena.set_literal a r j t in
+      rewrite_from count moved values units component implications (Array.set marks v own) r
+        (Suc k) (Suc j) more satisfied
+
+/// Clear the marks of the variables of the `count` literals of the clause at
+/// `r` from position `k` on.
+fun unmark_from : ℕ → Arena.arena → ℕ → ℕ → Array.array ℕ → Array.array ℕ where
+  unmark_from Zero a r k marks = marks |
+  unmark_from (Suc count) a r k marks =
+    let v = variable (Arena.literal a r k) in
+    unmark_from count a r (Suc k) (Array.set marks v 0)
+
+/// Substitute in the clause at `r`, logging with `i` as the next identifier,
+/// and collect a result of fewer than two literals with its identifier in
+/// `short`. A satisfied clause is deleted. Otherwise the rewritten clause is
+/// renamed `i` and derived from the unit clauses of its dropped false
+/// literals, the implications of its replaced literals and its old self,
+/// which is deleted; a clause of fewer than two literals leaves the arena. A
+/// clause without replaced literals is unchanged. The result is the arena,
+/// the marks, the log, the next identifier and the short clauses.
+def substitute_clause : Array.array truth → Array.array ℕ → Array.array ℕ → Array.array ℕ →
+    Arena.arena → Array.array ℕ → Proof.log γ → ℕ → list (list ℕ × ℕ) → ℕ →
+    Arena.arena × Array.array ℕ × Proof.log γ × ℕ × list (list ℕ × ℕ) where
+  substitute_clause values units component implications a marks lg i short r =
+    let n = Arena.size a r in
+    if notb (changes_from n a component implications r 0) then (a, marks, lg, i, short)
+    else
+      let old = Arena.identifier a r in
+      let (a1, marks1, width, hints, satisfied) =
+        rewrite_from n a values units component implications marks r 0 0 [old] False in
+      let cleared = unmark_from width a1 r 0 marks1 in
+      if satisfied then (Arena.mark_garbage a1 r, cleared, Proof.add_deletion lg [old], i, short)
+      else if width ≤? 1 then
+        (let literals = (if width == 0 then [] else [Arena.literal a1 r 0]) in
+         let derived = Proof.add_deletion (Proof.add_derived lg i literals hints) [old] in
+         (Arena.mark_garbage a1 r, cleared, derived, Suc i, (literals, i) # short))
+      else
+        let shrunk = Arena.set_identifier (Arena.shrink a1 r width) r i in
+        let literals = Arena.literals shrunk r in
+        let derived = Proof.add_deletion (Proof.add_derived lg i literals hints) [old] in
+        (shrunk, cleared, derived, Suc i, short)
+
+/// Substitute in every live clause from the reference `r` on, visiting at
+/// most `remaining` clauses.
+fun substitute_from : ℕ → Array.array truth → Array.array ℕ → Array.array ℕ → Array.array ℕ →
+    Arena.arena → Array.array ℕ → Proof.log γ → ℕ → list (list ℕ × ℕ) → ℕ →
+    Arena.arena × Array.array ℕ × Proof.log γ × ℕ × list (list ℕ × ℕ) where
+  substitute_from Zero values units component implications a marks lg i short r =
+    (a, marks, lg, i, short) |
+  substitute_from (Suc remaining) values units component implications a marks lg i short r =
+    if Arena.limit a ≤? r then (a, marks, lg, i, short)
+    else
+      let following = Arena.next a r in
+      if Arena.garbage a r then
+        substitute_from remaining values units component implications a marks lg i short
+          following
+      else
+        let (a1, marks1, lg1, i1, short1) =
+          substitute_clause values units component implications a marks lg i short r in
+        substitute_from remaining values units component implications a1 marks1 lg1 i1 short1
+          following
+
+/// Removing the substituted variables.
+section Removal
+
+/// Place the derived clauses of fewer than two literals, in order, each with
+/// its identifier: the empty clause makes the engine inconsistent, and a unit
+/// clause assigns its literal at the root level. A literal already true is
+/// left, and a false one derives the empty clause from its clause and the
+/// unit clause of its complement.
+fun place_short : list (list ℕ × ℕ) → solver τ γ → solver τ γ where
+  place_short [] s = s |
+  place_short ((literals, i) # rest) s =
+    if inconsistent s then s
+    else
+      (case literals of
+         [] ⇒ with_inconsistent True s
+       | l # more ⇒
+           (case value s l of
+              Holds ⇒ place_short rest s
+            | Unassigned ⇒ place_short rest (place s i [l])
+            | Fails ⇒
+                let j = next_id s in
+                let hints = [unit_of s (variable l); i] in
+                let s1 = with_log (Proof.add_derived (log s) j [] hints) s in
+                with_inconsistent True (with_next_id (Suc j) s1)))
+
+/// Push the two implications of each substituted variable among the `k`
+/// variables from `v` on to the extension, and take the variable out of the
+/// search.
+fun eliminate_from : ℕ → Array.array ℕ → Array.array ℕ → solver τ γ → ℕ → solver τ γ where
+  eliminate_from Zero component implications s v = s |
+  eliminate_from (Suc k) component implications s v =
+    let x = positive v in
+    let r = representative component x in
+    if r == x || notb (substituted implications x) then
+      eliminate_from k component implications s (Suc v)
+    else
+      let e = extension s in
+      let up = implication implications (complement x) - 1 in
+      let down = implication implications x - 1 in
+      let e1 = Reconstruct.push e x [x; complement r] up in
+      let e2 = Reconstruct.push e1 (complement x) [complement x; r] down in
+      eliminate_from k component implications (deactivate (with_extension e2 s) v) (Suc v)
+
+/// A round.
+section Rounds
+
+/// Whether the `k` trail literals from position `p` on all have reason `0`:
+/// at the root level, each has its unit clause in the log.
+fun explained_from : ℕ → solver τ γ → ℕ → bool where
+  explained_from Zero s p = True |
+  explained_from (Suc k) s p =
+    reason_of s (variable (trail_at s p)) == 0 && explained_from k s (Suc p)
+
+/// Substitute the equivalent literals of the binary implication graph by
+/// their representatives, spending at most about `effort` propagation ticks
+/// on deriving implications. Nothing changes unless the engine is
+/// consistent, at the root level, at the propagation fixpoint, and every
+/// root-level literal has its unit clause in the log, theory literals
+/// included.
+def substitute : solver τ γ → ℕ → solver τ γ where
+  substitute s effort =
+    let ready =
+      notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+        fixed s == assigned s && explained_from (assigned s) s 0 in
+    if notb ready then s
+    else
+      let n = variables s in
+      let m = n + n in
+      let component = components s in
+      let nontrivial = mark_classes m component (Array.make m False) 0 in
+      let limit = ticks (counts s) + effort in
+      let (s1, derived) = derive_all n component nontrivial s (Array.make m 0) 0 limit in
+      if inconsistent s1 then s1
+      else
+        let implications = clear_fixed n (values s1) component derived in
+        let bound = Arena.limit (arena s1) in
+        let (a, marks1, lg, i, short) =
+          substitute_from bound (values s1) (units s1) component implications (arena s1)
+            (marks s1) (log s1) (next_id s1) [] Arena.first in
+        let s2 = with_next_id i (with_log lg (with_marks marks1 (with_arena a s1))) in
+        let s3 = eliminate_from n component implications s2 0 in
+        let w = Watch.rebuild n (arena s3) in
+        let s4 = place_short (reverse short) (with_watches w s3) in
+        if inconsistent s4 then s4 else Probe.settle_root s4

@@ -1,0 +1,331 @@
+/// Resolved, positional syntax for the SQL query fragment.
+///
+/// Columns are addressed by their zero-based position in a flat row rather
+/// than by name, so a product of two queries simply concatenates their rows
+/// and no binder or renaming arises; name resolution, `*` expansion and
+/// aliases belong to a surface syntax elaborated into this one. Table names
+/// are a type parameter `τ`. The syntax is untyped: a separate typing
+/// function decides which queries are well formed against a schema.
+///
+/// [`scalar`] expressions compute one datum from a row, and [`query`]
+/// expressions compute a multiset of rows from tables. Besides selection,
+/// projection, products and the bag operations `UNION ALL`, `INTERSECT ALL`
+/// and `EXCEPT ALL`, the fragment has left outer joins, semi- and anti-joins
+/// (the decorrelated forms of `EXISTS`, `NOT EXISTS`, `IN` and `NOT IN`),
+/// `DISTINCT`, and grouped aggregation with `COUNT`, `COUNT DISTINCT`, `SUM`,
+/// `MIN` and `MAX`; a `HAVING` clause is a selection above an aggregation.
+/// Inner joins, the set-mode operations and `COALESCE` are derived forms.
+///
+/// Ordering, `LIMIT`, scalar and correlated subqueries, window functions,
+/// recursion and data modification are outside the fragment.
+theory Language.SQL.Algebra.Syntax where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Language.SQL.Value.Basic
+open import Order.Linear
+
+/// Expressions over one row.
+section Scalar expressions
+
+/// Unary operators on data.
+data unary_operator
+  /// Integer negation.
+  = Negate
+  /// Three-valued negation.
+  | Not
+  /// The test `IS NULL`, which is never NULL itself.
+  | IsNull
+
+/// Binary operators on data.
+data binary_operator
+  /// Integer addition.
+  = Add
+  /// Integer subtraction.
+  | Subtract
+  /// Integer multiplication.
+  | Multiply
+  /// Equality of two values of the same base type.
+  | Equal
+  /// Strict order of integers.
+  | Less
+  /// Weak order of integers.
+  | LessEqual
+  /// Three-valued conjunction.
+  | And
+  /// Three-valued disjunction.
+  | Or
+
+/// Expressions computing one datum from a row.
+data scalar
+  /// A constant datum, possibly NULL.
+  = Constant datum
+  /// The column at a zero-based position.
+  | Column ℕ
+  /// A unary operator applied to an expression.
+  | Unary unary_operator scalar
+  /// A binary operator applied to two expressions.
+  | Binary binary_operator scalar scalar
+  /// `CASE WHEN c THEN a ELSE b END`: the first branch is taken only when the
+  /// condition is true, so a NULL condition selects the second.
+  | If scalar scalar scalar
+
+/// `COALESCE(a, b)`: the first expression unless it is NULL.
+def coalesce : scalar → scalar → scalar where
+  coalesce a b = If (Unary IsNull a) b a
+
+/// The expression reading column `$(n + i)` wherever the original reads
+/// `$i`: the same expression applied to the right-hand part of a row that
+/// follows `n` other columns, as in a product.
+fun shift_columns : ℕ → scalar → scalar where
+  shift_columns n (Constant d) = Constant d |
+  shift_columns n (Column i) = Column (n + i) |
+  shift_columns n (Unary op e) = Unary op (shift_columns n e) |
+  shift_columns n (Binary op e f) = Binary op (shift_columns n e) (shift_columns n f) |
+  shift_columns n (If c a b) = If (shift_columns n c) (shift_columns n a) (shift_columns n b)
+
+/// Whether every column the expression reads lies below `w`, so that it reads
+/// only the first `w` columns of a row.
+fun columns_below : ℕ → scalar → prop where
+  columns_below w (Constant d) = ⊤ |
+  columns_below w (Column i) = (i < w) |
+  columns_below w (Unary op e) = columns_below w e |
+  columns_below w (Binary op e f) = (columns_below w e ∧ columns_below w f) |
+  columns_below w (If c a b) = (columns_below w c ∧ columns_below w a ∧ columns_below w b)
+
+/// One more than the largest column the expression reads, or zero when it
+/// reads none: the least `w` with `columns_below w e`.
+fun column_bound : scalar → ℕ where
+  column_bound (Constant d) = 0 |
+  column_bound (Column i) = Suc i |
+  column_bound (Unary op e) = column_bound e |
+  column_bound (Binary op e f) = max (column_bound e) (column_bound f) |
+  column_bound (If c a b) = max (column_bound c) (max (column_bound a) (column_bound b))
+
+/// An expression reads only columns below `w` exactly when its column bound
+/// is at most `w`.
+lemma columns_below_bound:
+  shows columns_below w e ⇔ column_bound e ≤ w
+by (induct e) (auto simp: max_le_iff)
+
+/// The columns `$i, …, $(i + k - 1)`, in order.
+fun column_range : ℕ → ℕ → list scalar where
+  column_range i Zero = [] |
+  column_range i (Suc k) = Column i # column_range (Suc i) k
+
+/// A range of `n` columns has `n` entries.
+lemma length_column_range [simp]:
+  shows length (column_range i n) = n
+by (induct n arbitrary: i) auto
+
+/// The range of `n + m` columns is the range of its first `n` columns
+/// followed by the range of the next `m`.
+lemma column_range_append:
+  shows column_range i (n + m) = column_range i n ++ column_range (i + n) m
+by (induct n arbitrary: i) auto
+
+/// The expression `e` read above a projection onto the expressions `es`:
+/// each column `$i` of `e` is replaced by the `i`-th expression of `es`, or
+/// by NULL beyond the end of the list.
+fun substitute : list scalar → scalar → scalar where
+  substitute es (Constant d) = Constant d |
+  substitute es (Column i) = default (Constant Nothing) (nth es i) |
+  substitute es (Unary op e) = Unary op (substitute es e) |
+  substitute es (Binary op e f) = Binary op (substitute es e) (substitute es f) |
+  substitute es (If c a b) = If (substitute es c) (substitute es a) (substitute es b)
+
+/// Aggregate functions over a group of rows.
+section Aggregates
+
+/// The aggregate functions, each computing one datum from a group of rows.
+data aggregate
+  /// `COUNT(*)`: the number of rows.
+  = CountRows
+  /// `COUNT(e)`: the number of rows where the expression is not NULL.
+  | Count scalar
+  /// `COUNT(DISTINCT e)`: the number of distinct non-NULL values.
+  | CountDistinct scalar
+  /// `SUM(e)` over the integer values of the expression.
+  | Sum scalar
+  /// `MIN(e)` over the integer values of the expression.
+  | Min scalar
+  /// `MAX(e)` over the integer values of the expression.
+  | Max scalar
+
+/// Queries over named tables.
+section Queries
+
+/// How an anti-join treats NULL comparisons.
+data anti_join_mode
+  /// `NOT EXISTS`: keep a row when no partner makes the condition true.
+  = NotExists
+  /// `NOT IN`: keep a row when every partner makes the condition false.
+  | NotIn
+
+/// Queries over tables named by `τ`.
+data query τ
+  /// The rows of a named table.
+  = Table τ
+  /// A literal list of rows, as in `VALUES`.
+  | Literal (list row)
+  /// `SELECT es`: the rows of the expressions' values on each row.
+  | Project (list scalar) (query τ)
+  /// `WHERE c`: the rows on which the condition is true.
+  | Where scalar (query τ)
+  /// The product of two queries, each row the concatenation of a pair.
+  | Cross (query τ) (query τ)
+  /// `LEFT JOIN … ON c`, given the width of the right input: unmatched left
+  /// rows are padded with that many NULLs.
+  | LeftJoin ℕ scalar (query τ) (query τ)
+  /// The left rows having a partner on the right making the condition true.
+  | SemiJoin scalar (query τ) (query τ)
+  /// The left rows without a partner on the right, in the stated mode.
+  | AntiJoin anti_join_mode scalar (query τ) (query τ)
+  /// `DISTINCT`: one copy of each row.
+  | Distinct (query τ)
+  /// `UNION ALL`: the rows of both, with multiplicities added.
+  | UnionAll (query τ) (query τ)
+  /// `INTERSECT ALL`: the common rows, with the lesser multiplicity.
+  | IntersectAll (query τ) (query τ)
+  /// `EXCEPT ALL`: the rows of the first with multiplicities reduced by the
+  /// second.
+  | ExceptAll (query τ) (query τ)
+  /// `GROUP BY ks` with the aggregates `as`: one row per group, its key
+  /// followed by the aggregates' values.
+  | Aggregate (list scalar) (list aggregate) (query τ)
+
+/// `JOIN … ON c`: the product restricted to the rows satisfying the
+/// condition.
+def inner_join : scalar → query τ → query τ → query τ where
+  inner_join condition a b = Where condition (Cross a b)
+
+/// `UNION`, the set-mode union: one copy of each row of either query.
+def union_distinct : query τ → query τ → query τ where
+  union_distinct a b = Distinct (UnionAll a b)
+
+/// `INTERSECT`, the set-mode intersection: one copy of each common row.
+def intersect_distinct : query τ → query τ → query τ where
+  intersect_distinct a b = Distinct (IntersectAll a b)
+
+/// `EXCEPT`, the set-mode difference: one copy of each row of the first query
+/// that the second lacks.
+def except_distinct : query τ → query τ → query τ where
+  except_distinct a b = ExceptAll (Distinct a) b
+
+/// Familiar SQL spelling.
+section Notation
+
+/// SQL spelling for scalar expressions, aggregates and queries.
+///
+/// Columns are written `$0`, `$1`, … by zero-based position, the spelling of
+/// input references in the relational-algebra plans of Apache Calcite; `#`
+/// is left to list construction, which rows use. Integer literals, `NULL`,
+/// `TRUE` and `FALSE` are constants; `+`, `-`, `*`, `=`, `<`, `≤`, `AND`,
+/// `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `CASE WHEN … THEN … ELSE … END` and
+/// `COALESCE` have their SQL meanings and the usual precedences. The symbols
+/// shared with arithmetic and equality are read at type `scalar` only where a
+/// scalar is expected, so `=` between two queries or two numbers keeps its
+/// ordinary meaning. The aggregates are `COUNT(*)`, `COUNT(e)`,
+/// `COUNT(DISTINCT e)`, `SUM(e)` and `MAX(e)`.
+///
+/// A query block is `SELECT e₁, …, eₖ FROM q`, optionally with `WHERE c`, or
+/// `SELECT DISTINCT …`; `SELECT * FROM q WHERE c` keeps every column and
+/// `SELECT DISTINCT * FROM q` removes duplicates. A block whose list consists
+/// of aggregates groups: `SELECT a₁, …, aₘ FROM q GROUP BY k₁, …, kₙ`,
+/// optionally with `WHERE` before the grouping and `HAVING h` after it. This
+/// departs from SQL, where the keys are repeated in the `SELECT` list: the
+/// core [`Aggregate`] emits each group's key values followed by its
+/// aggregate values, so the keys are implicitly the first output columns,
+/// and `h` refers to the columns of that grouped row by position. Without
+/// `GROUP BY` an aggregate list forms one group. `FROM` takes one query;
+/// products are written `q CROSS JOIN r`, and joins `q JOIN r ON c`. A left
+/// outer join names the number of columns it pads with NULL,
+/// `q LEFT JOIN r ON c WITH n NULLS`, since the core is untyped. Semi- and
+/// anti-joins follow the `LEFT SEMI JOIN` and `LEFT ANTI JOIN` spelling of
+/// some engines, with `NULL AWARE ANTI JOIN` for `NOT IN`. The bag operations
+/// are `UNION ALL`, `INTERSECT ALL` and `EXCEPT ALL`, and `UNION`,
+/// `INTERSECT` and `EXCEPT` are their set-mode forms. `INTERSECT` binds more
+/// tightly than `UNION` and `EXCEPT`, as in SQL, and joins more tightly
+/// still. A table is `TABLE t` and a literal is `VALUES rs`.
+///
+/// The keywords are tokens only where the bundle is active. The joins other
+/// than `CROSS JOIN` carry a condition after their right operand, so they
+/// are spelled out with explicit argument precedences rather than as
+/// infix operators.
+bundle SQLNotation where
+  notation sql_column : "$" i:1001 at 1001 = Column i
+  notation sql_null : "NULL" at 1001 = Constant Nothing
+  notation sql_true : "TRUE" at 1001 = Constant (Just (BooleanValue True))
+  notation sql_false : "FALSE" at 1001 = Constant (Just (BooleanValue False))
+  notation sql_numeral : n:numeral at 1001 =
+    Constant (Just (IntegerValue (numeral (binary One Bit0 Bit1 n))))
+  notation sql_zero : "0" at 1001 = Constant (Just (IntegerValue 0))
+  notation sql_one : "1" at 1001 = Constant (Just (IntegerValue 1))
+  notation sql_add : infixl "+" at 8 = Binary Add
+  notation sql_subtract : infixl "-" at 8 = Binary Subtract
+  notation sql_multiply : infixl "*" at 9 = Binary Multiply
+  notation sql_negate : prefix "-" at 10 = Unary Negate
+  notation sql_equal : infix "=" at 6 = Binary Equal
+  notation sql_less : infix "<" at 6 = Binary Less
+  notation sql_less_equal : infix "≤" | "<=" at 6 = Binary LessEqual
+  notation sql_is_null : e:7 "IS" "NULL" at 6 = Unary IsNull e
+  notation sql_is_not_null : e:7 "IS" "NOT" "NULL" at 6 = Unary Not (Unary IsNull e)
+  notation sql_not : prefix "NOT" at 5 = Unary Not
+  notation sql_and : infixr "AND" at 4 = Binary And
+  notation sql_or : infixr "OR" at 3 = Binary Or
+  notation sql_case : "CASE" "WHEN" c:0 "THEN" a:0 "ELSE" b:0 "END" at 1001 = If c a b
+  notation sql_coalesce : "COALESCE" "(" a:0 "," b:0 ")" at 1001 = coalesce a b
+  notation sql_count_rows : "COUNT" "(" "*" ")" at 1001 = CountRows
+  notation sql_count : "COUNT" "(" e:0 ")" at 1001 = Count e
+  notation sql_count_distinct : "COUNT" "(" "DISTINCT" e:0 ")" at 1001 = CountDistinct e
+  notation sql_sum : "SUM" "(" e:0 ")" at 1001 = Sum e
+  notation sql_max : "MAX" "(" e:0 ")" at 1001 = Max e
+  notation sql_table : "TABLE" t:1000 at 1001 = Table t
+  notation sql_values : "VALUES" rs:1000 at 1001 = Literal rs
+  notation sql_union_all : infixl "UNION" "ALL" at 10 = UnionAll
+  notation sql_except_all : infixl "EXCEPT" "ALL" at 10 = ExceptAll
+  notation sql_union : infixl "UNION" at 10 = union_distinct
+  notation sql_except : infixl "EXCEPT" at 10 = except_distinct
+  notation sql_intersect_all : infixl "INTERSECT" "ALL" at 11 = IntersectAll
+  notation sql_intersect : infixl "INTERSECT" at 11 = intersect_distinct
+  notation sql_select : "SELECT" es:0 separated by "," "FROM" q:14 at 13 =
+    Project (fold Cons Nil es) q
+  notation sql_select_where : "SELECT" es:0 separated by "," "FROM" q:14 "WHERE" c:0 at 13 =
+    Project (fold Cons Nil es) (Where c q)
+  notation sql_select_distinct : "SELECT" "DISTINCT" es:0 separated by "," "FROM" q:14 at 13 =
+    Distinct (Project (fold Cons Nil es) q)
+  notation sql_select_distinct_where :
+    "SELECT" "DISTINCT" es:0 separated by "," "FROM" q:14 "WHERE" c:0 at 13 =
+    Distinct (Project (fold Cons Nil es) (Where c q))
+  notation sql_select_all_where : "SELECT" "*" "FROM" q:14 "WHERE" c:0 at 13 = Where c q
+  notation sql_select_distinct_all : "SELECT" "DISTINCT" "*" "FROM" q:14 at 13 = Distinct q
+  notation sql_aggregate : "SELECT" as:0 separated by "," "FROM" q:14 at 13 =
+    Aggregate [] (fold Cons Nil as) q
+  notation sql_aggregate_where : "SELECT" as:0 separated by "," "FROM" q:14 "WHERE" c:0 at 13 =
+    Aggregate [] (fold Cons Nil as) (Where c q)
+  notation sql_group : "SELECT" as:0 separated by "," "FROM" q:14
+    "GROUP" "BY" ks:0 separated by "," at 13 =
+    Aggregate (fold Cons Nil ks) (fold Cons Nil as) q
+  notation sql_group_where : "SELECT" as:0 separated by "," "FROM" q:14 "WHERE" c:0
+    "GROUP" "BY" ks:0 separated by "," at 13 =
+    Aggregate (fold Cons Nil ks) (fold Cons Nil as) (Where c q)
+  notation sql_group_having : "SELECT" as:0 separated by "," "FROM" q:14
+    "GROUP" "BY" ks:0 separated by "," "HAVING" h:0 at 13 =
+    Where h (Aggregate (fold Cons Nil ks) (fold Cons Nil as) q)
+  notation sql_group_where_having : "SELECT" as:0 separated by "," "FROM" q:14 "WHERE" c:0
+    "GROUP" "BY" ks:0 separated by "," "HAVING" h:0 at 13 =
+    Where h (Aggregate (fold Cons Nil ks) (fold Cons Nil as) (Where c q))
+  notation sql_cross : infixl "CROSS" "JOIN" at 14 = Cross
+  notation sql_join : a:14 "JOIN" b:15 "ON" c:0 at 14 = inner_join c a b
+  notation sql_left_join : a:14 "LEFT" "JOIN" b:15 "ON" c:0 "WITH" n:1000 "NULLS" at 14 =
+    LeftJoin n c a b
+  notation sql_semi_join : a:14 "LEFT" "SEMI" "JOIN" b:15 "ON" c:0 at 14 = SemiJoin c a b
+  notation sql_anti_join : a:14 "LEFT" "ANTI" "JOIN" b:15 "ON" c:0 at 14 =
+    AntiJoin NotExists c a b
+  notation sql_null_aware_anti_join : a:14 "NULL" "AWARE" "ANTI" "JOIN" b:15 "ON" c:0 at 14 =
+    AntiJoin NotIn c a b
+end

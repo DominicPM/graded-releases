@@ -1,0 +1,267 @@
+/// The elaboration of surface queries into core queries: names are
+/// resolved to positions, and each construct is spelled with the core's.
+///
+/// [`elaborate`] takes a surface query and a [`scope`] to the names of its
+/// output columns and a core query, or to the first name that does not
+/// resolve. A column reference becomes `Column depth position` as
+/// [`resolve`] finds it; a table name becomes the bound common table
+/// expression or the catalog's table that [`resolve_table`] finds; an
+/// aggregate becomes the column of its value in the row of its group. The
+/// constructs map to the core's as follows:
+///
+/// - a `FROM` clause starts from the single empty row `Literal [[]]`, a
+///   `CROSS JOIN` is `Cross`, `JOIN … ON c` is `Where c` over `Cross`, and
+///   `LEFT JOIN … ON c` is `LeftJoin` with the width of the joined item;
+/// - `SELECT items … WHERE c` is `Project items (Where c from)`, and a
+///   grouped block is `Project items (Where having (Aggregate keys
+///   aggregates (Where c from)))`, its keys the columns of the `FROM`
+///   clause they name, its aggregates those of its `SELECT` list and its
+///   `HAVING` ([`block_aggregates`]);
+/// - `DISTINCT` and the set operations without `ALL` add `Distinct`, and
+///   `WITH` and `WITH RECURSIVE` bind their common table expressions in the
+///   core as in the scope.
+///
+/// Elaboration is a computable function, so a query's elaboration and each
+/// resolution error are found by evaluation.
+/// Everything holds at grade `I`.
+theory Language.SQL.Surface.Elaboration where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.Char.Basic
+import Data.Char.Equality
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Product.Basic
+open import Data.String.Basic
+open import Data.Sum.Basic as Sum
+open import Data.Sum.Lists
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Language.SQL.Core.Syntax as Core
+open import Language.SQL.Surface.Denotation
+open import Language.SQL.Surface.Scope
+open import Language.SQL.Surface.Syntax
+open import Language.SQL.Value.Basic
+
+/// The result of elaborating a query in a scope: the names of its output
+/// columns and the core query, or the first name that does not resolve.
+alias elaborated τ = resolution_error + list string × Core.query τ
+
+/// Expressions.
+section Expressions
+
+/// The core aggregate computing an aggregate over rows with the heading
+/// `h`, whose argument columns must each be named there once.
+fun elaborate_aggregate : heading → aggregate → resolution_error + Core.aggregate where
+  elaborate_aggregate h CountRows = Inr Core.CountRows |
+  elaborate_aggregate h (Count c) = Sum.map identity Core.Count (locate c h) |
+  elaborate_aggregate h (CountDistinct c) = Sum.map identity Core.CountDistinct (locate c h) |
+  elaborate_aggregate h (Named name cs) =
+    Sum.map identity (Core.Named name) (all_right (List.map (λc. locate c h) cs))
+
+/// The core expression of an expression on rows with the heading `h` in the
+/// scope `sc`, its subqueries given by their elaborations: references are
+/// resolved in `h` and then in the enclosing headings, aggregates in `h`,
+/// and subqueries in the scope entered with `h`.
+fun elaborate_expression : scope → heading → expression (scope → elaborated τ) →
+    resolution_error + Core.expression τ where
+  elaborate_expression sc h (Constant d) = Inr (Core.Constant d) |
+  elaborate_expression sc h (Reference c) =
+    Sum.map identity (λ(k, i). Core.Column k i) (resolve c (h # rows sc)) |
+  elaborate_expression sc h (Call name arguments) =
+    Sum.map identity (Core.Call name) (all_right (List.map (elaborate_expression sc h) arguments)) |
+  elaborate_expression sc h (Operator name operands) =
+    Sum.map identity (Core.Operator name) (all_right (List.map (elaborate_expression sc h) operands)) |
+  elaborate_expression sc h (Not e) = Sum.map identity Core.Not (elaborate_expression sc h e) |
+  elaborate_expression sc h (And a b) =
+    Sum.bind (elaborate_expression sc h a) (λa'. Sum.map identity (Core.And a') (elaborate_expression sc h b)) |
+  elaborate_expression sc h (Or a b) =
+    Sum.bind (elaborate_expression sc h a) (λa'. Sum.map identity (Core.Or a') (elaborate_expression sc h b)) |
+  elaborate_expression sc h (IsNull e) = Sum.map identity Core.IsNull (elaborate_expression sc h e) |
+  elaborate_expression sc h (If c a b) =
+    Sum.bind (elaborate_expression sc h c) (λc'. Sum.bind (elaborate_expression sc h a)
+      (λa'. Sum.map identity (Core.If c' a') (elaborate_expression sc h b))) |
+  elaborate_expression sc h (Aggregate a) = Sum.map identity (Core.Column Zero) (locate_summary a h) |
+  elaborate_expression sc h (Subquery q) = Sum.map identity (λ(names, cq). Core.Subquery cq) (q (enter_scope h sc)) |
+  elaborate_expression sc h (Exists q) = Sum.map identity (λ(names, cq). Core.Exists cq) (q (enter_scope h sc)) |
+  elaborate_expression sc h (CompareAny name e q) =
+    Sum.bind (elaborate_expression sc h e)
+      (λe'. Sum.map identity (λ(names, cq). Core.CompareAny name e' cq) (q (enter_scope h sc))) |
+  elaborate_expression sc h (CompareAll name e q) =
+    Sum.bind (elaborate_expression sc h e)
+      (λe'. Sum.map identity (λ(names, cq). Core.CompareAll name e' cq) (q (enter_scope h sc)))
+
+/// The core expressions of the items of a `SELECT` list on rows with the
+/// heading `h`.
+def elaborate_items : scope → heading → list (expression (scope → elaborated τ) × string) →
+    resolution_error + list (Core.expression τ) where
+  elaborate_items sc h items = all_right (List.map (λ(e, n). elaborate_expression sc h e) items)
+
+/// `FROM` clauses.
+section Sources
+
+/// The core query reading a table target.
+fun target_query : table_target τ → Core.query τ where
+  target_query (CommonTable i) = Core.Bound i |
+  target_query (BaseTable u) = Core.Table u
+
+/// The heading and core query of an item of a `FROM` clause, whose derived
+/// tables are given by their elaborations: a derived table must store the
+/// names of its query's output columns.
+fun elaborate_source : named_catalog τ → scope → source (scope → elaborated τ) →
+    resolution_error + heading × Core.query τ where
+  elaborate_source N sc (Table t x) =
+    Sum.map identity (λ(target, names). (qualify x names, target_query target)) (resolve_table N sc t) |
+  elaborate_source N sc (Derived q x names) =
+    Sum.bind (q sc) (λ(output, cq). if output == names then Inr (qualify x names, cq) else Inl (RenamedColumns x))
+
+/// The heading and core query of joining an item, on the right, to the
+/// items before it.
+fun elaborate_join : scope → heading × Core.query τ → heading × Core.query τ →
+    join (expression (scope → elaborated τ)) → resolution_error + heading × Core.query τ where
+  elaborate_join sc (hl, l) (hr, r) Cross = Inr (hl ++ hr, Core.Cross l r) |
+  elaborate_join sc (hl, l) (hr, r) (Inner c) =
+    Sum.map identity (λc'. (hl ++ hr, Core.Where c' (Core.Cross l r))) (elaborate_expression sc (hl ++ hr) c) |
+  elaborate_join sc (hl, l) (hr, r) (LeftOuter c) =
+    Sum.map identity (λc'. (hl ++ hr, Core.LeftJoin (length hr) c' l r)) (elaborate_expression sc (hl ++ hr) c)
+
+/// The heading and core query of a `FROM` clause: the single empty row when
+/// it has no items, and otherwise its last item joined to the clause before
+/// it.
+fun elaborate_from : named_catalog τ → scope → list (source (scope → elaborated τ) × join (expression (scope → elaborated τ))) →
+    resolution_error + heading × Core.query τ where
+  elaborate_from N sc [] = Inr ([], Core.Literal [[]]) |
+  elaborate_from N sc ((s, j) # rest) =
+    Sum.bind (elaborate_from N sc rest)
+      (λleft. Sum.bind (elaborate_source N sc s) (λright. elaborate_join sc left right j))
+
+/// Queries.
+section Queries
+
+/// The core query keeping all rows, or one copy of each.
+fun keep_query : quantifier → Core.query τ → Core.query τ where
+  keep_query All q = q |
+  keep_query Distinct q = Core.Distinct q
+
+/// The core `WITH RECURSIVE` whose rounds add all the rows of each round,
+/// as `UNION ALL` does, or one copy of each row not seen before, as `UNION`
+/// does.
+fun recursive_core : quantifier → Core.query τ → Core.query τ → Core.query τ → Core.query τ where
+  recursive_core All a s b = Core.WithRecursive a s b |
+  recursive_core Distinct a s b = Core.WithRecursiveDistinct a s b
+
+/// `SELECT [DISTINCT] items FROM … WHERE c`, given the heading and core
+/// query of the `FROM` clause.
+fun elaborate_select : quantifier → list (expression (scope → elaborated τ) × string) → heading × Core.query τ →
+    expression (scope → elaborated τ) → scope → elaborated τ where
+  elaborate_select quantifier items (h, from) c sc =
+    Sum.bind (elaborate_expression sc h c)
+      (λc'. Sum.map identity (λes. (List.map snd items, keep_query quantifier (Core.Project es (Core.Where c' from))))
+        (elaborate_items sc h items))
+
+/// `SELECT [DISTINCT] items FROM … WHERE c GROUP BY keys HAVING h`, given
+/// the heading and core query of the `FROM` clause: the keys are columns of
+/// the `FROM` clause, and the items and `HAVING` read the keys and the
+/// aggregates in the row of each group.
+fun elaborate_group : quantifier → list (expression (scope → elaborated τ) × string) → heading × Core.query τ →
+    expression (scope → elaborated τ) → list column_reference → expression (scope → elaborated τ) → scope →
+    elaborated τ where
+  elaborate_group quantifier items (h, from) c keys having sc =
+    let summaries = block_aggregates items having in
+    Sum.bind (elaborate_expression sc h c) (λc'.
+      Sum.bind (all_right (List.map (λk. locate k h) keys)) (λkey_positions.
+        Sum.bind (all_right (List.map (elaborate_aggregate h) summaries)) (λaggregates.
+          let grouped = grouped_heading h key_positions summaries in
+          Sum.bind (elaborate_expression sc grouped having) (λhaving'.
+            Sum.map identity
+              (λes. (List.map snd items,
+                keep_query quantifier
+                  (Core.Project es
+                    (Core.Where having' (Core.Aggregate (List.map (Core.Column Zero) key_positions) aggregates
+                      (Core.Where c' from))))))
+              (elaborate_items sc grouped items)))))
+
+/// The names of the output columns of a surface query and its core query,
+/// in a scope, over the tables of the named catalog `N`; or the first name
+/// that does not resolve.
+fun elaborate : named_catalog τ → query → scope → elaborated τ where
+  elaborate N (Select quantifier items from c) =
+    (λsc. Sum.bind
+      (elaborate_from N sc (map_clause (elaborate N) from))
+      (λsource. elaborate_select quantifier (map_items (elaborate N) items)
+        source (expression.map (elaborate N) c) sc)) |
+  elaborate N (Group quantifier items from c keys having) =
+    (λsc. Sum.bind
+      (elaborate_from N sc (map_clause (elaborate N) from))
+      (λsource. elaborate_group quantifier (map_items (elaborate N) items)
+        source (expression.map (elaborate N) c) keys (expression.map (elaborate N) having) sc)) |
+  elaborate N (Union quantifier a b) =
+    (λsc. Sum.bind (elaborate N a sc) (λ(names, ca).
+      Sum.map identity (λ(other, cb). (names, keep_query quantifier (Core.UnionAll ca cb))) (elaborate N b sc))) |
+  elaborate N (Intersect quantifier a b) =
+    (λsc. Sum.bind (elaborate N a sc) (λ(names, ca).
+      Sum.map identity (λ(other, cb). (names, keep_query quantifier (Core.IntersectAll ca cb))) (elaborate N b sc))) |
+  elaborate N (Except quantifier a b) =
+    (λsc. Sum.bind (elaborate N a sc) (λ(names, ca).
+      Sum.map identity (λ(other, cb). (names, Core.ExceptAll (keep_query quantifier ca) cb)) (elaborate N b sc))) |
+  elaborate N (With x a b) =
+    (λsc. Sum.bind (elaborate N a sc) (λ(names, ca).
+      Sum.map identity (λ(output, cb). (output, Core.With ca cb)) (elaborate N b (bind_scope x (output_names a) sc)))) |
+  elaborate N (WithRecursive quantifier x a s b) =
+    (λsc. Sum.bind (elaborate N a sc) (λ(names, ca).
+      Sum.bind (elaborate N s (bind_scope x (output_names a) sc)) (λ(step, cs).
+        Sum.map identity (λ(output, cb). (output, recursive_core quantifier ca cs cb))
+          (elaborate N b (bind_scope x (output_names a) sc)))))
+
+/// Elaboration in examples.
+section Examples
+
+context includes SurfaceNotation SurfaceNames where
+  /// A self-join: the qualified names resolve to the columns of the copy
+  /// they name, the joined copy's after the first's.
+  example self_join:
+    assumes employees: table N "employees" = Just u
+        and named: columns N u = ["id"; "name"; "manager"]
+      shows elaborate N (SELECT "e"."name" AS "name", "m"."name" AS "manager"
+                         FROM "employees" AS "e" JOIN "employees" AS "m" ON "e"."manager" = "m"."id") empty_scope =
+        Inr (["name"; "manager"],
+          Core.Project [Core.Column 0 1; Core.Column 0 4]
+            (Core.Where (Core.Constant (Just (BooleanValue True)))
+              (Core.Where (Core.Operator "=" [Core.Column 0 2; Core.Column 0 3])
+                (Core.Cross (Core.Cross (Core.Literal [[]]) (Core.Table u)) (Core.Table u)))))
+  by (simp add: employees named resolve_table.def qualify.def empty_scope.def elaborate_items.def blocked.def anyb.def)
+
+  /// A correlated subquery: inside it, the enclosing block's column is
+  /// found one level out.
+  example correlated_exists:
+    assumes departments: table N "departments" = Just d
+        and employees: table N "employees" = Just e
+        and department_columns: columns N d = ["id"; "name"]
+        and employee_columns: columns N e = ["id"; "dept"]
+      shows elaborate N (SELECT "d"."name" AS "name" FROM "departments" AS "d"
+                         WHERE EXISTS (SELECT "e"."id" AS "id" FROM "employees" AS "e" WHERE "e"."dept" = "d"."id"))
+                empty_scope =
+        Inr (["name"],
+          Core.Project [Core.Column 0 1]
+            (Core.Where
+              (Core.Exists
+                (Core.Project [Core.Column 0 0]
+                  (Core.Where (Core.Operator "=" [Core.Column 0 1; Core.Column 1 0])
+                    (Core.Cross (Core.Literal [[]]) (Core.Table e)))))
+              (Core.Cross (Core.Literal [[]]) (Core.Table d))))
+  by (simp (work 40000) add: departments employees department_columns employee_columns resolve_table.def qualify.def
+    blocked.def anyb.def enter_scope.def empty_scope.def elaborate_items.def)
+
+  /// In a self-join, an unqualified name of both copies is refused as
+  /// ambiguous.
+  example self_join_ambiguous:
+    assumes employees: table N "employees" = Just u
+        and named: columns N u = ["id"; "manager"]
+      shows elaborate N (SELECT "id" AS "id" FROM "employees" AS "e" CROSS JOIN "employees" AS "m") empty_scope =
+        Inl (AmbiguousColumn (Unqualified "id"))
+  by (simp add: employees named resolve_table.def qualify.def empty_scope.def elaborate_items.def)
+end

@@ -1,0 +1,670 @@
+/// Checking causal coefficient transcripts against a finite operation schedule.
+///
+/// Before seeing the next challenge, the prover commits to a coefficient
+/// list selected from public history. The verifier tests its length and
+/// endpoint combination, then advances to the polynomial value at the
+/// challenge. Only the terminal callback is evaluated at the final point.
+/// This executable list checker fixes the communication structure. Its
+/// arithmetic callbacks and native machine costs are separate.
+theory Complexity.Interactive.Transcript where
+
+open import Algebra.Polynomial.Agreement
+import Algebra.Polynomial.Carrier as PolyCarrier
+import Algebra.Polynomial.CoefficientList.Basic as ListPolynomial
+import Algebra.Polynomial.CoefficientList.Degree as ListDegree
+open import Algebra.Polynomial.Degree
+open import Algebra.Polynomial.Evaluation
+open import Algebra.PowerSeries.Basic
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Combinatorics.AdaptiveTrials
+open import Combinatorics.Arrangements
+open import Complexity.Interactive.PublicRun
+open import Complexity.Interactive.SumCheck
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Distinct
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.List.Index
+open import Data.List.Prefix
+import Data.List.Relation as ListRelation
+import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Order.Linear
+open import Sets.Finite.Finiteness
+open import Sets.Finite.FunctionIndex
+open import Sets.Set.Basic
+
+/// The latest challenge for a coordinate determines its current value.
+/// Reversing the paired prefixes lets the newest update take precedence.
+def transcript_point : eq ι ⇒ (operation → ι) → list operation → (ι → α) → list α → ι → α where
+  transcript_point coordinate schedule start history =
+    assign_word start (List.map coordinate (reverse (take (length history) schedule)))
+      (reverse history)
+
+/// Extending a valid history changes just the coordinate of the next operation.
+lemma transcript_point_extend:
+    fixes ι : {eq}
+      and coordinate : operation → ι
+  assumes selected: nth schedule (length history) = Maybe.Just op
+    shows transcript_point coordinate schedule start (history ++ [challenge]) =
+      (transcript_point coordinate schedule start history)(coordinate op := challenge)
+proof -
+  have extended: take (Suc (length history)) schedule = take (length history) schedule ++ [op]
+    using nth_split_take_drop[OF selected]
+    by iprover
+  have size: length (history ++ [challenge]) = Suc (length history)
+    by simp
+  show ?thesis
+    by (simp only: transcript_point.def size extended reverse_append reverse.simps
+      map.simps append.simps assign_word.simps)
+qed
+
+/// Mapping the starting valuation and the entire history commutes with
+/// replaying the coordinate assignments.
+lemma transcript_point_map:
+  fixes ι : {eq}
+    and h : α → β
+    and coordinate : operation → ι
+    and start : ι → α
+  shows transcript_point coordinate schedule (h ∘ start) (List.map h history) =
+    h ∘ transcript_point coordinate schedule start history
+by (simp only: transcript_point.def length_map reverse_map compose_assign_word)
+
+/// The current claim is the initial claim on the empty history and the
+/// previous committed message's value at the latest challenge otherwise.
+def transcript_claim_by : (list α → α → α) → (list α → list α) → α → list α → α where
+  transcript_claim_by evaluate prover initial history =
+    (case last history of Maybe.Nothing ⇒ initial
+      | Maybe.Just r ⇒ evaluate (prover (butlast history)) r)
+
+/// The empty transcript has its supplied initial claim.
+lemma transcript_claim_by_empty [simp]:
+  shows transcript_claim_by evaluate prover initial [] = initial
+by (simp only: transcript_claim_by.def last.simps Maybe.maybe.case.simps)
+
+/// Appending a challenge evaluates the message committed at the earlier history.
+lemma transcript_claim_by_extend [simp]:
+  shows transcript_claim_by evaluate prover initial (history ++ [r]) = evaluate (prover history) r
+by (simp only: transcript_claim_by.def last_append butlast_append Maybe.maybe.case.simps)
+
+/// The current transcript claim depends only on the commitment before
+/// its most recent challenge, or on the supplied initial claim when empty.
+lemma transcript_claim_by_congruence:
+  assumes agrees: ∀before r. history = before ++ [r] ⇒ prover before = other before
+    shows transcript_claim_by evaluate prover initial history =
+      transcript_claim_by evaluate other initial history
+proof -
+  have ?thesis if empty: history = []
+    by (simp only: empty transcript_claim_by_empty)
+  moreover have ?thesis if decomposition: history = before ++ [r] for before r
+    using agrees[of before r] decomposition
+    by (simp only: decomposition transcript_claim_by_extend; iprover)
+  ultimately show ?thesis
+    using snoc_cases[of history]
+    by iprover
+qed
+
+/// For ordinary ring coefficients, messages are evaluated by list Horner evaluation.
+def transcript_claim : semiring α ⇒ (list α → list α) → α → list α → α where
+  transcript_claim prover initial = transcript_claim_by ListPolynomial.eval prover initial
+
+/// The empty ring transcript begins at the supplied value.
+lemma transcript_claim_empty [simp]:
+  fixes α : {semiring}
+    and prover : list α → list α
+  shows transcript_claim prover initial [] = initial
+by (simp only: transcript_claim.def transcript_claim_by_empty)
+
+/// Appending a challenge evaluates the previous ring coefficient list.
+lemma transcript_claim_extend [simp]:
+  fixes α : {semiring}
+    and prover : list α → list α
+  shows transcript_claim prover initial (history ++ [r]) = ListPolynomial.eval (prover history) r
+by (simp only: transcript_claim.def transcript_claim_by_extend)
+
+/// Check the next message before reading the challenge. A missing operation
+/// or an overlong coefficient list makes the check fail.
+def transcript_turn : (eq ι, semiring α, eq α) ⇒
+    (operation → ι) → (operation → (ι → α) → α → α → α) →
+      (list α → list α) → ℕ → list operation → (ι → α) → α → list α → bool where
+  transcript_turn coordinate combine prover degree schedule start initial history =
+    (case nth schedule (length history) of Maybe.Nothing ⇒ False
+      | Maybe.Just op ⇒
+        (let message = prover history in
+          (length message ≤? Suc degree) &&
+            (combine op (transcript_point coordinate schedule start history)
+              (ListPolynomial.eval message 0) (ListPolynomial.eval message 1) ==
+                transcript_claim prover initial history)))
+
+/// The message may contain at most $d+1$ coefficients for degree bound $d$,
+/// and its endpoints must combine to give the current claim.
+lemma transcript_turn_iff:
+    fixes ι : {eq}
+      and α : {semiring, eq}
+      and coordinate : operation → ι
+      and combine : operation → (ι → α) → α → α → α
+      and prover : list α → list α
+  assumes selected: nth schedule (length history) = Maybe.Just op
+    shows lift (transcript_turn coordinate combine prover degree schedule start initial history) ⇔
+      length (prover history) ≤ Suc degree ∧
+        combine op (transcript_point coordinate schedule start history)
+          (ListPolynomial.eval (prover history) 0) (ListPolynomial.eval (prover history) 1) =
+            transcript_claim prover initial history
+by (simp add: transcript_turn.def selected)
+
+/// Check that the history is complete and the claimed value equals the
+/// independent final computation.
+def checks_terminal_claim : eq α ⇒ ℕ → (list α → α) → (list α → α) → list α → bool where
+  checks_terminal_claim rounds claim final history =
+    (length history == rounds) && (claim history == final history)
+
+/// The terminal test reflects length and value equality exactly.
+lemma checks_terminal_claim_iff:
+  fixes α : {eq}
+    and claim final : list α → α
+  shows lift (checks_terminal_claim rounds claim final history) ⇔
+    length history = rounds ∧ claim history = final history
+by (simp add: checks_terminal_claim.def)
+
+/// A complete transcript also tests the final polynomial claim against
+/// the terminal callback at the resulting point.
+def transcript_finish : (eq ι, semiring α, eq α) ⇒
+    (operation → ι) → (list α → list α) → ((ι → α) → α) →
+      list operation → (ι → α) → α → list α → bool where
+  transcript_finish coordinate prover terminal schedule start initial history =
+    checks_terminal_claim (length schedule) (transcript_claim prover initial)
+      (terminal ∘ transcript_point coordinate schedule start) history
+
+/// The final test certifies both the exact schedule length and the terminal value.
+lemma transcript_finish_iff:
+  fixes ι : {eq}
+    and α : {semiring, eq}
+    and coordinate : operation → ι
+    and terminal : (ι → α) → α
+    and prover : list α → list α
+  shows lift (transcript_finish coordinate prover terminal schedule start initial history) ⇔
+    length history = length schedule ∧
+      transcript_claim prover initial history =
+        terminal (transcript_point coordinate schedule start history)
+by (simp only: transcript_finish.def checks_terminal_claim_iff compose_eq)
+
+/// The finite public run uses the supplied challenge tape, beginning with
+/// empty history and requiring every scheduled operation to be checked.
+def checks_transcript : (eq ι, semiring α, eq α) ⇒
+    (operation → ι) → (operation → (ι → α) → α → α → α) →
+      (list α → list α) → ((ι → α) → α) → ℕ → list operation → (ι → α) → α → list α → bool where
+  checks_transcript coordinate combine prover terminal degree schedule start initial tape =
+    accepts_path (λhistory r. transcript_turn coordinate combine prover degree schedule start initial history)
+      (transcript_finish coordinate prover terminal schedule start initial) [] tape
+
+context includes DegreeNotation EvaluationNotation where
+
+  /// A false initial claim can pass only on the bounded set of tapes
+  /// meeting a false-to-true repair. The selected polynomial message may
+  /// be arbitrary, including an overlong list which the checker rejects.
+  theorem false_transcript_acceptance_count_le:
+      fixes ι : {eq}
+        and α : {comm_ring_without_zero_divisors, eq}
+        and coordinate : operation → ι
+        and combine : operation → (ι → α) → α → α → α
+        and schedule : list operation
+        and prover : list α → list α
+        and terminal : (ι → α) → α
+        and start : ι → α
+        and actual : list α → α
+        and alphabet : list α
+    assumes unique: distinct alphabet
+        and complete: ∀past. length past = length schedule ⇒
+          terminal (transcript_point coordinate schedule start past) = actual past
+        and endpoints: ∀past op. nth schedule (length past) = Maybe.Just op ⇒
+          actual past = combine op (transcript_point coordinate schedule start past)
+            (actual (past ++ [0])) (actual (past ++ [1]))
+        and slices: ∀past op. nth schedule (length past) = Maybe.Just op ⇒
+          (∃Q : α[[X]]. deg(Q) ≤ degree ∧ (∀r. Q(r) = actual (past ++ [r])))
+        and false_initial: initial ≠ actual []
+      shows length (filter (checks_transcript coordinate combine prover terminal degree schedule start initial)
+          (tapes alphabet (Suc n))) ≤ Suc n ⋅ degree ⋅ length alphabet ^ n
+  proof -
+    let ?point = transcript_point coordinate schedule start
+    let ?claim = transcript_claim prover initial
+    let ?legal = transcript_turn coordinate combine prover degree schedule start initial
+    let ?turn = (λpast. λr : α. ?legal past)
+    let ?finish = transcript_finish coordinate prover terminal schedule start initial
+    let ?marked = (λpast. ?legal past && notb (?claim past == actual past))
+    let ?bad = repairs_claim ?turn ?claim actual
+    have initial_wrong: ?claim [] ≠ actual []
+      using false_initial
+      by simp
+    have final_check: ∀past. lift (?finish past) ⇒ ?claim past = actual past
+      using complete
+      by (simp only: transcript_finish_iff; iprover)
+    have local_bound: ∀past. length (filter (?bad past) alphabet) ≤ degree
+    proof -
+      fix past : list α
+      show length (filter (?bad past) alphabet) ≤ degree
+      proof (cases (?marked past))
+        case False
+        have empty: ?bad past = constant False
+          by (ext; simp add: repairs_claim.def False constant_eq)
+        show ?thesis
+          by (simp only: empty filter_false length.simps; rule zero_le)
+      next
+        case True
+        let ?message = prover past
+        let ?P = PolyCarrier.of_coefficients ?message
+        have legal: lift (?legal past) and unequal: ?claim past ≠ actual past
+          using True
+          by (simp add: true_iff)
+        obtain op where selected: nth schedule (length past) = Maybe.Just op
+          using legal
+          by (cases (nth schedule (length past))) (auto simp: transcript_turn.def)
+        let ?combine = combine op (?point past)
+        obtain Q where honest_degree: deg(Q) ≤ degree
+            and honest_values: ∀r. Q(r) = actual (past ++ [r])
+          using slices[OF selected]
+          by iprover
+        have size: length ?message ≤ Suc degree
+            and accepted_endpoints: ?combine (ListPolynomial.eval ?message 0) (ListPolynomial.eval ?message 1) =
+              ?claim past
+          using legal
+          by (simp only: transcript_turn_iff[OF selected])
+        have list_degree: deg(?P) < length ?message
+          using ListDegree.degree_below_length[where p = ?message]
+          by (simp only: degree_below_of_coefficients)
+        have bound: deg(?P) < Suc degree
+          by (rule degree_below_mono[OF list_degree size])
+        have successor: degree + 1 = Suc degree
+          by arith
+        have message_degree: deg(?P) ≤ degree
+          using bound
+          by (simp only: successor)
+        have submitted: endpoint_claim ?combine ?P (?claim past)
+          using accepted_endpoints
+          by (simp only: endpoint_claim.def evaluates_of_coefficients;
+            witness (ListPolynomial.eval ?message 0); witness (ListPolynomial.eval ?message 1); iprover)
+        have expected: endpoint_claim ?combine Q (actual past)
+          using honest_values[of 0] honest_values[of 1] endpoints[OF selected]
+          by (simp only: endpoint_claim.def; witness (actual (past ++ [0]));
+            witness (actual (past ++ [1])); iprover)
+        have different: ?P ≠ Q
+          by (rule false_endpoint_message_different[OF submitted expected unequal])
+        have agreement: agrees_at ?P Q r ⇔ ListPolynomial.eval ?message r = actual (past ++ [r]) for r
+        proof
+          assume agrees_at ?P Q r
+          then obtain a where evaluated: ListPolynomial.eval ?message r = a and honest: Q(r) = a
+            by (auto simp: agrees_at.def evaluates_of_coefficients)
+          have a = actual (past ++ [r])
+            by (rule evaluation_unique[OF honest honest_values])
+          then show ListPolynomial.eval ?message r = actual (past ++ [r])
+            using evaluated
+            by iprover
+        next
+          assume same: ListPolynomial.eval ?message r = actual (past ++ [r])
+          show agrees_at ?P Q r
+            using same honest_values[of r]
+            by (simp only: agrees_at.def evaluates_of_coefficients; iprover)
+        qed
+        have recognised: ∀r. r ∈ alphabet ⇒ (lift (?bad past r) ⇔ agrees_at ?P Q r)
+          by (simp add: repairs_claim.def True agreement)
+        show ?thesis
+          by (rule polynomial_agreement_filter_length_le[
+            OF different message_degree honest_degree unique recognised])
+      qed
+    qed
+    have run: checks_transcript coordinate combine prover terminal degree schedule start initial =
+        accepts_path ?turn ?finish []
+      by (ext; intro; simp only: checks_transcript.def)
+    show ?thesis
+      by (simp only: run; rule false_claim_tape_count_le[OF initial_wrong final_check local_bound])
+  qed
+end
+
+context includes DegreeNotation EvaluationNotation where
+
+  /// A bounded univariate polynomial supplies exactly the allowed number
+  /// of coefficients, including trailing zeros, with the same Horner values.
+  lemma bounded_slice_coefficients:
+      fixes α : {semiring}
+        and Q : α[[X]]
+        and F : α → α
+    assumes degree: deg(Q) ≤ d
+        and values: ∀r. Q(r) = F r
+      shows ∃message. length message = Suc d ∧ (∀r. ListPolynomial.eval message r = F r)
+  proof -
+    let ?message = tabulate (coeff Q) (Suc d)
+    have successor: d + 1 = Suc d
+      by arith
+    have strict: deg(Q) < Suc d
+      using degree
+      by (simp only: successor)
+    have encoded: Q = PolyCarrier.of_coefficients ?message
+      by (rule degree_below_prefix[OF strict])
+    have length: length ?message = Suc d
+      by (simp only: length_tabulate)
+    have agrees: ∀r. ListPolynomial.eval ?message r = F r
+    proof -
+      fix r : α
+      have value: (PolyCarrier.of_coefficients ?message)(r) = F r
+        by (subst add: encoded[symmetric]; rule values)
+      show ListPolynomial.eval ?message r = F r
+        using value
+        by (simp only: evaluates_of_coefficients)
+    qed
+    show ?thesis
+      using length agrees
+      by (witness (?message); iprover)
+  qed
+
+  /// An honest strategy on the finite public histories passes every
+  /// complete challenge tape of the experiment. The finite selecting
+  /// function depends only on the history before each challenge.
+  theorem honest_transcript_strategy_exists:
+      fixes ι : {eq}
+        and α : {semiring, eq}
+        and coordinate : operation → ι
+        and combine : operation → (ι → α) → α → α → α
+        and schedule : list operation
+        and terminal : (ι → α) → α
+        and start : ι → α
+        and actual : list α → α
+        and alphabet : list α
+    assumes complete: ∀past. length past = length schedule ⇒
+          terminal (transcript_point coordinate schedule start past) = actual past
+        and endpoints: ∀past op. nth schedule (length past) = Maybe.Just op ⇒
+          actual past = combine op (transcript_point coordinate schedule start past)
+            (actual (past ++ [0])) (actual (past ++ [1]))
+        and slices: ∀past op. nth schedule (length past) = Maybe.Just op ⇒
+          (∃Q : α[[X]]. deg(Q) ≤ degree ∧ (∀r. Q(r) = actual (past ++ [r])))
+        and true_initial: initial = actual []
+      shows ∃prover. ∀tape. tape ∈ tapes alphabet (length schedule) ⇒
+        lift (checks_transcript coordinate combine prover terminal degree schedule start initial tape)
+  proof -
+    let ?histories = bounded_lists alphabet (length schedule)
+    let ?honest = (λpast message. length past < length schedule ⇒
+      length message = Suc degree ∧ (∀r. ListPolynomial.eval message r = actual (past ++ [r])))
+    have messages: ∀past. past ∈ ?histories ⇒ (∃message. ?honest past message)
+    proof -
+      fix past : list α
+      assume past ∈ ?histories
+      show ∃message. ?honest past message
+      proof (cases (length past <? length schedule))
+        case True
+        have before: length past < length schedule
+          using True
+          by simp
+        obtain op where selected: nth schedule (length past) = Maybe.Just op
+          using nth_exists[OF before]
+          by iprover
+        obtain Q where degree: deg(Q) ≤ degree
+            and values: ∀r. Q(r) = actual (past ++ [r])
+          using slices[OF selected]
+          by iprover
+        show ?thesis
+          using bounded_slice_coefficients[OF degree values]
+          by iprover
+      next
+        case False
+        show ?thesis
+          using False
+          by (witness ([] : list α); simp; intro; arith)
+      qed
+    qed
+    obtain prover where truthful: ∀past. past ∈ ?histories ⇒ ?honest past (prover past)
+      using ListRelation.finite_choice_function[where default = ([] : list α), OF messages]
+      by iprover
+    let ?point = transcript_point coordinate schedule start
+    let ?claim = transcript_claim prover initial
+    let ?legal = transcript_turn coordinate combine prover degree schedule start initial
+    let ?turn = (λpast. λr : α. ?legal past)
+    let ?finish = transcript_finish coordinate prover terminal schedule start initial
+    have paths: lift (accepts_path ?turn ?finish past tape)
+        if full: length past + length tape = length schedule
+        and entries: ∀r. r ∈ past ++ tape ⇒ r ∈ alphabet
+        and claim: ?claim past = actual past for past tape
+    using full entries claim
+    proof (induct tape arbitrary: past)
+      case (Nil history)
+      show ?case
+        using Nil.prems complete[of history]
+        by (auto simp: transcript_finish_iff)
+    next
+      case (Cons r suffix history)
+      have before: length history < length schedule
+        using Cons.prems(1)
+        by (simp only: length.simps; arith)
+      have listed: history ∈ ?histories
+        using before Cons.prems(2)
+        by (auto simp: member_bounded_lists member_append)
+      have size: length (prover history) = Suc degree
+          and values: ∀a. ListPolynomial.eval (prover history) a = actual (history ++ [a])
+        using truthful[OF listed before]
+        by iprover
+      obtain op where selected: nth schedule (length history) = Maybe.Just op
+        using nth_exists[OF before]
+        by iprover
+      have turn: lift (?turn history r)
+        using size Cons.prems(3) endpoints[OF selected]
+        by (simp only: transcript_turn_iff[OF selected] size values le_refl; iprover)
+      have remaining: length (history ++ [r]) + length suffix = length schedule
+        using Cons.prems(1)
+        by (simp only: length_append length.simps; arith)
+      have continued_entries: ∀a. a ∈ (history ++ [r]) ++ suffix ⇒ a ∈ alphabet
+        using Cons.prems(2)
+        by (simp only: append_assoc append.simps)
+      have next_claim: ?claim (history ++ [r]) = actual (history ++ [r])
+        by (simp only: transcript_claim_extend values)
+      have rest: lift (accepts_path ?turn ?finish (history ++ [r]) suffix)
+        by (rule Cons.IH[OF remaining continued_entries next_claim])
+      show ?case
+        by (simp only: accepts_path.simps lift_conjunction turn rest)
+    qed
+    have all_tapes: lift (checks_transcript coordinate combine prover terminal degree schedule start initial tape)
+        if listed: tape ∈ tapes alphabet (length schedule) for tape
+    proof -
+      have full: length ([] : list α) + length tape = length schedule
+        using member_tapes_length[OF listed]
+        by simp
+      have entries: ∀r. r ∈ ([] : list α) ++ tape ⇒ r ∈ alphabet
+        using listed
+        by (auto simp: tapes_enumerate_words words.def in_of_list)
+      have claim: ?claim [] = actual []
+        by (simp only: transcript_claim_empty true_initial)
+      show ?thesis
+        by (simp only: checks_transcript.def; rule paths[OF full entries claim])
+    qed
+    show ?thesis
+      by (witness prover; iprover only: all_tapes)
+  qed
+end
+
+/// Check one fixed-length message before observing the next challenge.
+/// Both the past challenges and all current coefficients must pass the
+/// supplied scalar range test.
+def fixed_message_turn : (eq ι, eq α) ⇒ (list α → α → α) → (α → bool) → α → α →
+    (operation → ι) → (operation → (ι → α) → α → α → α) → (list α → list α) →
+    ℕ → list operation → (ι → α) → α → list α → bool where
+  fixed_message_turn evaluate valid zero one coordinate combine prover count schedule start initial past =
+    (case nth schedule (length past) of Maybe.Nothing ⇒ False
+      | Maybe.Just op ⇒
+        (let message = prover past in
+          (length message == count) && allb valid message && allb valid past &&
+            (combine op (transcript_point coordinate schedule start past)
+              (evaluate message zero) (evaluate message one) ==
+                transcript_claim_by evaluate prover initial past)))
+
+/// A selected round passes exactly when the fixed-length coefficient
+/// message is in range and passes the endpoint identity.
+lemma fixed_message_turn_iff:
+    fixes ι α : {eq}
+      and coordinate : operation → ι
+      and combine : operation → (ι → α) → α → α → α
+      and evaluate : list α → α → α
+      and prover : list α → list α
+  assumes selected: nth schedule (length past) = Maybe.Just op
+    shows lift (fixed_message_turn evaluate valid zero one coordinate combine prover count schedule start initial past) ⇔
+      length (prover past) = count ∧ (∀c. c ∈ prover past ⇒ lift (valid c)) ∧
+      (∀r. r ∈ past ⇒ lift (valid r)) ∧
+      combine op (transcript_point coordinate schedule start past)
+        (evaluate (prover past) zero) (evaluate (prover past) one) =
+          transcript_claim_by evaluate prover initial past
+by (simp add: fixed_message_turn.def selected allb_member; iprover)
+
+/// Run the fixed-length transcript with supplied scalar operations.
+/// The coefficient message depends only on the challenges already read.
+def checks_fixed_message_transcript : (eq ι, eq α) ⇒ (list α → α → α) → (α → bool) → α → α →
+    (operation → ι) → (operation → (ι → α) → α → α → α) → (list α → list α) →
+    ((ι → α) → α) → ℕ → list operation → (ι → α) → α → list α → bool where
+  checks_fixed_message_transcript evaluate valid zero one coordinate combine prover terminal count
+      schedule start initial tape =
+    accepts_path (λpast r. fixed_message_turn evaluate valid zero one coordinate combine prover
+      count schedule start initial past)
+      (checks_terminal_claim (length schedule) (transcript_claim_by evaluate prover initial)
+        (terminal ∘ transcript_point coordinate schedule start)) [] tape
+
+/// A fixed-message checker uses only commitments made along the supplied
+/// public tape. Agreement on all other possible histories is unnecessary.
+lemma checks_fixed_message_transcript_congruence:
+    fixes ι α : {eq}
+      and coordinate : operation → ι
+      and prover other : list α → list α
+      and start : ι → α
+  assumes agrees: ∀before r after. tape = before ++ r # after ⇒ prover before = other before
+    shows checks_fixed_message_transcript evaluate valid zero one coordinate combine prover terminal
+        count schedule start initial tape =
+      checks_fixed_message_transcript evaluate valid zero one coordinate combine other terminal
+        count schedule start initial tape
+proof -
+  have previous: prover prior = other prior
+      if prefix: tape = before ++ after
+      and ending: before = prior ++ [r] for before after prior r
+    using agrees[of prior r after] prefix ending
+    by (simp only: append_assoc append.simps; iprover)
+  have claims: transcript_claim_by evaluate prover initial before =
+      transcript_claim_by evaluate other initial before
+      if prefix: tape = before ++ after for before after
+    by (rule transcript_claim_by_congruence; iprover only: previous prefix)
+  have turns: fixed_message_turn evaluate valid zero one coordinate combine prover count
+        schedule start initial before =
+      fixed_message_turn evaluate valid zero one coordinate combine other count
+        schedule start initial before
+      if prefix: tape = before ++ r # after for before r after
+  proof -
+    have message: prover before = other before
+      using agrees[of before r after] prefix
+      by iprover
+    have claim: transcript_claim_by evaluate prover initial before =
+        transcript_claim_by evaluate other initial before
+      by (rule claims[OF prefix])
+    show ?thesis
+      by (simp only: fixed_message_turn.def message claim)
+  qed
+  have final_claim: transcript_claim_by evaluate prover initial tape =
+      transcript_claim_by evaluate other initial tape
+    by (rule claims[where after = []]; simp)
+  have final: checks_terminal_claim (length schedule) (transcript_claim_by evaluate prover initial)
+        (terminal ∘ transcript_point coordinate schedule start) tape =
+      checks_terminal_claim (length schedule) (transcript_claim_by evaluate other initial)
+        (terminal ∘ transcript_point coordinate schedule start) tape
+    by (simp only: checks_terminal_claim.def final_claim)
+  show ?thesis
+    by (simp only: checks_fixed_message_transcript.def;
+      rule accepts_path_congruence; simp only: append.simps; iprover only: turns final)
+qed
+
+/// An honest fixed-length prover passes every full challenge tape. Its
+/// message agrees with the next claim at every valid scalar, including both
+/// endpoint values, before the next challenge is known.
+theorem true_fixed_message_transcript:
+    fixes ι α : {eq}
+      and coordinate : operation → ι
+      and combine : operation → (ι → α) → α → α → α
+      and schedule : list operation
+      and evaluate : list α → α → α
+      and valid : α → bool
+      and prover : list α → list α
+      and terminal : (ι → α) → α
+      and start : ι → α
+      and actual : list α → α
+      and alphabet tape : list α
+  assumes challenges: ∀r. r ∈ alphabet ⇒ lift (valid r)
+      and zero_valid: lift (valid zero)
+      and one_valid: lift (valid one)
+      and complete: ∀past. length past = length schedule ⇒
+        terminal (transcript_point coordinate schedule start past) = actual past
+      and endpoints: ∀past op. nth schedule (length past) = Maybe.Just op ⇒
+        actual past = combine op (transcript_point coordinate schedule start past)
+          (actual (past ++ [zero])) (actual (past ++ [one]))
+      and honest: ∀past. length past < length schedule ⇒ (∀r. r ∈ past ⇒ r ∈ alphabet) ⇒
+        length (prover past) = count ∧ (∀c. c ∈ prover past ⇒ lift (valid c)) ∧
+          (∀r. lift (valid r) ⇒ evaluate (prover past) r = actual (past ++ [r]))
+      and true_initial: initial = actual []
+      and tape: tape ∈ tapes alphabet (length schedule)
+    shows lift (checks_fixed_message_transcript evaluate valid zero one coordinate combine prover
+      terminal count schedule start initial tape)
+proof -
+  let ?point = transcript_point coordinate schedule start
+  let ?claim = transcript_claim_by evaluate prover initial
+  let ?legal = fixed_message_turn evaluate valid zero one coordinate combine prover count schedule start initial
+  let ?turn = λpast. λr : α. ?legal past
+  let ?finish = checks_terminal_claim (length schedule) ?claim (terminal ∘ ?point)
+  let ?invariant = λpast. (∀r. r ∈ past ⇒ r ∈ alphabet) ∧ ?claim past = actual past
+  have advance: lift (?turn past r) ∧ ?invariant (past ++ [r])
+    if before: length past < length schedule
+   and challenge: r ∈ alphabet
+   and invariant: ?invariant past
+    for past r
+  proof -
+    have entries: ∀v. v ∈ past ⇒ v ∈ alphabet
+     and claim: ?claim past = actual past
+      using invariant
+      by iprover
+    have size: length (prover past) = count
+     and coefficients: ∀c. c ∈ prover past ⇒ lift (valid c)
+     and values: ∀v. lift (valid v) ⇒ evaluate (prover past) v = actual (past ++ [v])
+      using honest[OF before entries]
+      by iprover
+    obtain op where selected: nth schedule (length past) = Maybe.Just op
+      using nth_exists[OF before]
+      by iprover
+    have lower: evaluate (prover past) zero = actual (past ++ [zero])
+      by (iprover only: values zero_valid)
+    have upper: evaluate (prover past) one = actual (past ++ [one])
+      by (iprover only: values one_valid)
+    have identity: combine op (?point past) (evaluate (prover past) zero) (evaluate (prover past) one) =
+        ?claim past
+      by (simp only: lower upper claim; rule endpoints[OF selected, symmetric])
+    have past_valid: ∀v. v ∈ past ⇒ lift (valid v)
+      by (iprover only: entries challenges)
+    have accepted: lift (?turn past r)
+      using size coefficients past_valid identity
+      by (simp only: fixed_message_turn_iff[OF selected])
+    have later: evaluate (prover past) r = actual (past ++ [r])
+      by (iprover only: values challenges[OF challenge])
+    show ?thesis
+      using accepted entries challenge later
+      by (simp only: transcript_claim_by_extend member_append member_cons member_nil; iprover)
+  qed
+  have final: ∀past. length past = length schedule ⇒ ?invariant past ⇒ lift (?finish past)
+    using complete
+    by (simp only: checks_terminal_claim_iff compose_eq; iprover)
+  have length: length ([] : list α) + length tape = length schedule
+    using member_tapes_length[OF tape]
+    by simp
+  have entries: ∀r. r ∈ tape ⇒ r ∈ alphabet
+    using tape
+    by (auto simp: tapes_enumerate_words words.def in_of_list)
+  have starts: ?invariant []
+    by (simp only: transcript_claim_by_empty true_initial member_nil; iprover)
+  show ?thesis
+    by (simp only: checks_fixed_message_transcript.def;
+      rule accepts_path_invariant[OF advance final entries length starts])
+qed

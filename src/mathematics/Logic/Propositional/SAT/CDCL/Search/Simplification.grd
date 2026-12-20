@@ -1,0 +1,642 @@
+/// Clause simplification at the root preserves the witnesses for
+/// covered clauses and for completed propagation. A deleted clause
+/// either holds at the root or contains a complementary pair. The
+/// remaining clauses lose only false literals, so any true witness
+/// survives even if one or both watches move.
+theory Logic.Propositional.SAT.CDCL.Search.Simplification where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.List.Prefix
+open import Data.List.Update
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Random.Basic as Random
+open import Data.Vector.Pool.Accounting
+open import Data.Vector.Pool.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Decide.Rephase
+import Logic.Propositional.SAT.CDCL.Decide.Walk as Walk
+open import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Invariants
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Propagate.Prefixes
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Saturation
+open import Logic.Propositional.SAT.CDCL.Search.Accounting
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Propagation
+open import Logic.Propositional.SAT.CDCL.Search.Retention
+open import Logic.Propositional.SAT.CDCL.Search.Roots
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.Watch.Accounting
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Coverage
+open import Order.Linear
+
+section Deleted clauses
+
+/// A positive scan identifies a true literal in the scanned part of
+/// the clause.
+lemma satisfied_witness:
+  assumes inside: k + n ≤ Arena.size a r
+      and found: satisfied_from n a (values s) r k = True
+    shows ∃l ← take n (drop k (Arena.literals a r)). value s l = Holds
+using inside found
+proof (induct n arbitrary: k)
+  case (Zero k1)
+  then show ?case
+    by simp
+next
+  case (Suc c k1)
+  let ?l = Arena.literal a r k1
+  have later: Suc k1 + c ≤ Arena.size a r
+      and inside_k: k1 < Arena.size a r
+    using Suc.prems(1)
+    by auto
+  have split: drop k1 (Arena.literals a r) = ?l # drop (Suc k1) (Arena.literals a r)
+    by (rule Layout.drop_literals[OF inside_k])
+  show ?case
+    using Suc.prems(2) split Suc.IH[OF later]
+    by (cases (default Unassigned (Array.get (values s) ?l) == Holds)) (auto simp: value.def)
+qed
+
+/// A positive tautology test exhibits a complementary pair.
+lemma tautological_witness:
+  assumes found: tautological ls = True
+    shows ∃l. l ∈ ls ∧ complement l ∈ ls
+using found
+by (induct ls) auto
+
+/// A simplification deletes a clause only if it holds at the root or
+/// contains a complementary pair. Each surviving clause is unchanged
+/// or consists of its non-removable literals in their original order.
+def root_simplifies : solver τ γ → Arena.arena → Arena.arena → prop where
+  root_simplifies s a b =
+    Layout.references b = Layout.references a ∧
+    ∀r. r ∈ Layout.references a ⇒
+      Arena.redundant b r = Arena.redundant a r ∧
+      (¬lift (Arena.garbage b r) ⇒ ¬lift (Arena.garbage a r) ∧
+        (Arena.literals b r = Arena.literals a r ∨
+         Arena.literals b r = kept_literals (values s) (reasons s) (Arena.literals a r))) ∧
+      (¬lift (Arena.garbage a r) ⇒ lift (Arena.garbage b r) ⇒
+        (∃l. l ∈ Arena.literals a r ∧ complement l ∈ Arena.literals a r) ∨
+        ∃l. l ∈ Arena.literals a r ∧ value s l = Holds ∧ level_of s (variable l) = 0)
+
+/// Deleting a satisfied clause or a tautology leaves every other
+/// reference and its contents unchanged.
+lemma root_delete:
+  assumes formed: Layout.well_formed a
+      and member: d ∈ Layout.references a
+      and justified: (∃l. l ∈ Arena.literals a d ∧ complement l ∈ Arena.literals a d) ∨
+        ∃l. l ∈ Arena.literals a d ∧ value s l = Holds ∧ level_of s (variable l) = 0
+    shows root_simplifies s a (Arena.mark_garbage a d)
+proof -
+  let ?b = Arena.mark_garbage a d
+  have refs: Layout.references ?b = Layout.references a
+      and flags: ∀r. r ∈ Layout.references a ⇒ Arena.redundant ?b r = Arena.redundant a r
+      and same: ∀r. r ∈ Layout.references a ⇒ Arena.literals ?b r = Arena.literals a r
+    using Headers.mark_garbage_keeps[OF formed member member]
+      Headers.mark_garbage_keeps[OF formed member]
+    by auto
+  have change: Arena.garbage ?b r = Arena.garbage a r ∨ r = d ∧ Arena.garbage ?b r = True
+      if listed: r ∈ Layout.references a for r
+    using Headers.garbage_mark_garbage[OF formed member listed]
+    by (cases (r == d)) auto
+  show ?thesis
+    using refs flags same change justified
+    by (auto simp: root_simplifies.def)
+qed
+
+/// Shrinking a clause to the retained literals preserves its flags.
+lemma root_shrink:
+  assumes replaced: replaces_clause d a b
+      and shrunk: Arena.literals b d = kept_literals (values s) (reasons s) (Arena.literals a d)
+    shows root_simplifies s a b
+proof -
+  have flags: Arena.garbage b r = Arena.garbage a r ∧ Arena.redundant b r = Arena.redundant a r
+      if listed: r ∈ Layout.references a for r
+    using replaced listed
+    by (simp add: replaces_clause.def Arena.garbage.def Arena.redundant.def)
+  have literals: Arena.literals b r = Arena.literals a r ∨
+        Arena.literals b r = kept_literals (values s) (reasons s) (Arena.literals a r)
+      if listed: r ∈ Layout.references a for r
+    using replaced listed shrunk
+    by (cases (r == d)) (auto simp: replaces_clause.def)
+  show ?thesis
+    using replaced flags literals
+    by (auto simp: root_simplifies.def replaces_clause.def)
+qed
+
+/// The scan can delete a satisfied clause because every true literal
+/// is fixed at the root. The strip pass leaves exactly the filtered
+/// list in the shortened block.
+lemma simplify_clause_root:
+  assumes formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+      and roots: ∀l. value s l = Holds ⇒ level_of s (variable l) = 0
+      and run: simplify_clause a (values s) (reasons s) us lg i r = (b, lg1, i1)
+    shows root_simplifies s a b
+proof -
+  let ?n = Arena.size a r
+  let ?vs = values s
+  let ?rs = reasons s
+  have order: (0 : ℕ) ≤ 0
+      and inside: 0 + ?n ≤ ?n
+    by auto
+  have whole: take ?n (Arena.literals a r) = Arena.literals a r
+    using take_length[of (Arena.literals a r)]
+    by simp
+  show ?thesis
+  proof (cases (satisfied_from ?n a ?vs r 0))
+    case True
+    have marked: b = Arena.mark_garbage a r
+      using run True
+      by (simp add: simplify_clause.def)
+    have held: ∃l ← Arena.literals a r. value s l = Holds
+      using satisfied_witness[OF inside True] whole
+      by simp
+    have reason: (∃l. l ∈ Arena.literals a r ∧ complement l ∈ Arena.literals a r) ∨
+        ∃l. l ∈ Arena.literals a r ∧ value s l = Holds ∧ level_of s (variable l) = 0
+      using held roots
+      by (auto simp: any_member)
+    show ?thesis
+      using marked root_delete[OF formed member reason]
+      by simp
+  next
+    case False
+    note unsatisfied = False
+    let ?kept = kept_from ?n a ?vs ?rs r 0 0
+    show ?thesis
+    proof (cases (?kept == ?n || ?kept <? 2))
+      case True
+      have same: b = a
+        using run unsatisfied True
+        by (simp add: simplify_clause.def)
+      show ?thesis
+        using same
+        by (auto simp: root_simplifies.def)
+    next
+      case False
+      note shrinking = False
+      show ?thesis
+      proof (cases (tautological (Arena.literals a r)))
+        case True
+        have marked: b = Arena.mark_garbage a r
+          using run unsatisfied shrinking True
+          by (simp add: simplify_clause.def)
+        have reason: (∃l. l ∈ Arena.literals a r ∧ complement l ∈ Arena.literals a r) ∨
+            ∃l. l ∈ Arena.literals a r ∧ value s l = Holds ∧ level_of s (variable l) = 0
+          using tautological_witness[OF True]
+          by blast
+        show ?thesis
+          using marked root_delete[OF formed member reason]
+          by simp
+      next
+        case False
+        let ?strip = strip_from ?n a ?vs ?rs us r 0 0 [Arena.identifier a r]
+        obtain c rest where stripping: ?strip = (c, rest)
+          by (cases ?strip) auto
+        obtain width hints where split: rest = (width, hints)
+          by (cases rest) auto
+        have run_c: ?strip = (c, width, hints)
+          using stripping split
+          by simp
+        have shrunk: b = Arena.set_identifier (Arena.shrink c r width) r i
+          using run unsatisfied shrinking False run_c
+          by (simp add: simplify_clause.def)
+        have rewritten: rewrites_literals r a c
+          by (rule strip_from_rewrites[OF formed member order inside run_c])
+        have fewer: width ≤ Arena.size c r
+          using rewritten member strip_from_bound[OF run_c]
+          by (auto simp: rewrites_literals.def)
+        have prefix: take width (Arena.literals c r) = kept_literals ?vs ?rs (Arena.literals a r)
+          using strip_from_prefix[OF formed member order inside run_c] whole
+          by simp
+        have replaced: replaces_clause r a b
+            and contents: Arena.literals b r = kept_literals ?vs ?rs (Arena.literals a r)
+          using shrunk prefix replaces_shrink_rename[OF rewritten member fewer, where i = i]
+          by auto
+        show ?thesis
+          by (rule root_shrink[OF replaced contents])
+      qed
+    qed
+  qed
+qed
+
+section Input coverage
+
+/// Every literal of a surviving clause already occurred in that
+/// clause before simplification.
+lemma root_subset:
+  assumes step: root_simplifies s a b
+      and listed: r ∈ Layout.references a
+      and live: ¬lift (Arena.garbage b r)
+    shows ∀l. l ∈ Arena.literals b r ⇒ l ∈ Arena.literals a r
+using step listed live
+by (auto simp: root_simplifies.def kept_literals.def)
+
+/// A live subclause still witnesses coverage after shrinking. If it
+/// disappears, the covering literal or complementary pair also occurs
+/// in the original clause.
+lemma root_represented:
+  assumes step: root_simplifies s a b
+      and before: represented a ls
+    shows covered (with_arena b s) ls
+proof -
+  obtain r where member: r ∈ Layout.references a
+             and live: ¬lift (Arena.garbage a r)
+             and original: Arena.redundant a r = False
+             and subset: ∀l. l ∈ Arena.literals a r ⇒ l ∈ ls
+    using before
+    by (auto simp: represented.def)
+  show ?thesis
+  proof (cases (Arena.garbage b r))
+    case True
+    have reason: (∃l. l ∈ Arena.literals a r ∧ complement l ∈ Arena.literals a r) ∨
+        ∃l. l ∈ Arena.literals a r ∧ value s l = Holds ∧ level_of s (variable l) = 0
+      using step member live True
+      by (auto simp: root_simplifies.def)
+    show ?thesis
+      using reason subset
+      by (auto simp: covered.def value.def level_of.def)
+  next
+    case False
+    have kept: ¬lift (Arena.garbage b r)
+      using False
+      by simp
+    have listed: r ∈ Layout.references b
+        and flag: Arena.redundant b r = False
+      using step member original
+      by (auto simp: root_simplifies.def)
+    have represented b ls
+      using listed kept flag subset root_subset[OF step member kept]
+      by (auto simp: represented.def)
+    then show ?thesis
+      by (simp add: covered.def)
+  qed
+qed
+
+/// Root simplification preserves covered clauses and introduces no
+/// new literal into any live irredundant clause.
+lemma root_input:
+  assumes step: root_simplifies s a b
+    shows preserves_input (with_arena a s) (with_arena b s)
+proof -
+  have coverage: ∀ls. covered (with_arena a s) ls ⇒ covered (with_arena b s) ls
+    using root_represented[OF step]
+    by (auto simp: covered.def value.def level_of.def)
+  have kept: ∀l. l ∈ Arena.literals b r ⇒ P l
+      if before: irredundant_literals a P
+     and member: r ∈ Layout.references b
+     and live: ¬lift (Arena.garbage b r)
+     and original: Arena.redundant b r = False for P r
+  proof -
+    have listed: r ∈ Layout.references a
+        and earlier: ¬lift (Arena.garbage a r)
+        and flag: Arena.redundant a r = False
+      using step member live original
+      by (auto simp: root_simplifies.def)
+    show ?thesis
+      using before listed earlier flag root_subset[OF step listed live]
+      by (auto simp: irredundant_literals.def)
+  qed
+  show ?thesis
+    using coverage kept
+    by (auto simp: preserves_input.def irredundant_literals.def)
+qed
+
+section Watches
+
+/// If the first `n` surviving literals are false, the first `n` original
+/// literals were false too. A removed literal already had its complement
+/// on the trail.
+lemma false_before_kept:
+  assumes consistent: trail_consistent s
+      and after: ∀l ← take n (kept_literals (values s) rs ls). false_before s (assigned s) l
+    shows ∀l ← take n ls. false_before s (assigned s) l
+using after
+proof (induct ls arbitrary: n)
+  case (Nil n1)
+  show ?case
+    by (cases n1) simp
+next
+  case (Cons x rest n1)
+  show ?case
+  proof (cases n1)
+    case Zero
+    then show ?thesis
+      by simp
+  next
+    case (Suc k)
+    show ?thesis
+    proof (cases (removable (values s) rs x))
+      case True
+      have failed: value s x = Fails
+        using True
+        by (auto simp: value.def removable.def)
+      have tail: ∀l ← take (Suc k) rest. false_before s (assigned s) l
+        using Cons.prems Suc True Cons.IH[of (Suc k)]
+        by (simp add: kept_literals.def)
+      have bound: k ≤ Suc k
+        by simp
+      have prior: l ∈ take (Suc k) rest if member: l ∈ take k rest for l
+      proof -
+        have l ∈ take k (take (Suc k) rest)
+          using member take_take_bounded[OF bound, of rest]
+          by simp
+        then show ?thesis
+          using member_take[of l (take (Suc k) rest)]
+          by blast
+      qed
+      have shorter: ∀l ← take k rest. false_before s (assigned s) l
+        using prior tail
+        by (auto simp: all_member)
+      show ?thesis
+        using Suc shorter fails_before_end[OF consistent failed]
+        by simp
+    next
+      case False
+      show ?thesis
+        using Cons.prems Suc False Cons.IH[of k]
+        by (simp add: kept_literals.def)
+    qed
+  qed
+qed
+
+/// A literal already on the trail is true and cannot be stripped.
+lemma kept_witness:
+  assumes consistent: trail_consistent s
+      and before: ∃i < assigned s. trail_at s i ∈ ls
+    shows ∃i < assigned s. trail_at s i ∈ kept_literals (values s) rs ls
+proof -
+  obtain i where below: i < assigned s
+             and member: trail_at s i ∈ ls
+    using before
+    by blast
+  have kept: removable (values s) rs (trail_at s i) = False
+    using trail_at_holds[OF consistent below]
+    by (simp add: removable.def value.def)
+  show ?thesis
+    using below member kept
+    by (auto simp: kept_literals.def)
+qed
+
+/// A clause with two false watches after simplification already had
+/// two false watches before it. Its previous witness remains in the
+/// shortened clause.
+lemma root_support:
+  assumes consistent: trail_consistent s
+      and step: root_simplifies s a b
+      and before: supported (with_arena a s) (assigned s) (assigned s)
+    shows supported (with_arena b s) (assigned s) (assigned s)
+proof -
+  have witness: ∃i < assigned s. trail_at s i ∈ Arena.literals b r
+      if listed: r ∈ Layout.references b
+     and live: ¬lift (Arena.garbage b r)
+     and watches: ∀l ← take 2 (Arena.literals b r). false_before s (assigned s) l for r
+  proof -
+    have member: r ∈ Layout.references a
+        and earlier: ¬lift (Arena.garbage a r)
+        and shape: Arena.literals b r = Arena.literals a r ∨
+          Arena.literals b r = kept_literals (values s) (reasons s) (Arena.literals a r)
+      using step listed live
+      by (auto simp: root_simplifies.def)
+    have previous: ∀l ← take 2 (Arena.literals a r). false_before s (assigned s) l
+      using watches shape false_before_kept[OF consistent,
+        where n = 2 and rs = reasons s and ls = Arena.literals a r]
+      by auto
+    have found: ∃i < assigned s. trail_at s i ∈ Arena.literals a r
+      using before member earlier previous
+      by (auto simp: supported.def false_before.def trail_at.def)
+    show ?thesis
+      using found shape kept_witness[OF consistent found, where rs = reasons s]
+      by auto
+  qed
+  show ?thesis
+    using witness
+    by (simp add: supported.def false_before.def trail_at.def)
+qed
+
+section Complete pass
+
+/// With every true literal fixed, each clause visited during the pass
+/// preserves input coverage and the witnesses on the propagated trail.
+lemma simplify_first_support:
+    fixes lg : Proof.log γ
+  assumes ready: search_invariant s
+      and settled: fixed s = assigned s
+      and previous: supported s (assigned s) (assigned s)
+      and result: simplify_from k (arena s) (values s) (reasons s) us lg i Arena.first = (b, rest)
+    shows preserves_input s (with_arena b s) ∧
+      supported (with_arena b s) (assigned s) (assigned s)
+proof -
+  let ?P = λa. preserves_input s (with_arena a s) ∧
+    supported (with_arena a s) (assigned s) (assigned s)
+  have formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and consistent: trail_consistent s
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  have tiled: Layout.tiles (arena s) Arena.first (Layout.references (arena s))
+      (Arena.limit (arena s))
+    using formed
+    by (simp add: Layout.well_formed.def)
+  have listed: ∀r. r ∈ Layout.references (arena s) ⇒ r ∈ Layout.references (arena s)
+    by simp
+  have roots: level_of s (variable l) = 0 if held: value s l = Holds for l
+  proof -
+    obtain q where below: q < assigned s
+               and at_q: trail_at s q = l
+      using holds_on_trail[OF consistent held]
+      by blast
+    have fixed: q < fixed s
+      using below settled
+      by simp
+    show ?thesis
+      using fixed_literal_root[OF ready fixed] at_q
+      by simp
+  qed
+  have all_roots: ∀l. value s l = Holds ⇒ level_of s (variable l) = 0
+    using roots
+    by blast
+  have initial: ?P (arena s)
+    using previous preserves_input_reflexive[of s]
+    by (simp add: preserves_input.def covered.def value.def level_of.def supported.def
+      false_before.def trail_at.def)
+  have after: ?P c
+      if layout: Layout.well_formed a
+     and member: r ∈ Layout.references a
+     and before: ?P a
+     and run: simplify_clause a (values s) (reasons s) us lg1 i1 r = (c, lg2, i2)
+     for a r c lg1 i1 lg2 i2
+  proof -
+    have step: root_simplifies s a c
+      by (rule simplify_clause_root[OF layout member all_roots run])
+    have first: preserves_input s (with_arena a s)
+        and support: supported (with_arena a s) (assigned s) (assigned s)
+      using before
+      by auto
+    show ?thesis
+      using preserves_input_transitive[OF first root_input[OF step]]
+        root_support[OF consistent step support]
+      by simp
+  qed
+  have stable: ∀a b (lg1 : Proof.log γ) i1 r lg2 i2.
+      Layout.well_formed a ⇒ clauses_fit a (variables s) ⇒ r ∈ Layout.references a ⇒
+      ¬lift (Arena.garbage a r) ⇒ ?P a ⇒
+      simplify_clause a (values s) (reasons s) us lg1 i1 r = (b, lg2, i2) ⇒ ?P b
+    using after
+    by blast
+  show ?thesis
+    using simplify_from_preserves[where P = ?P, OF formed fit tiled listed initial stable,
+      where k = k and lg = lg and i = i] result
+    by simp
+qed
+
+/// Simplification only runs at the root after propagation. There are
+/// no saved decision boundaries, and rebuilding the watch lists restores
+/// both watches of every live clause.
+theorem retained_simplify:
+  assumes ready: search_invariant s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+    shows retained s (simplify s)
+proof (cases (notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+    fixed s == assigned s))
+  case False
+  show ?thesis
+    by (rule retained_keeps[OF bounds before]) (simp add: False simplify.def keeps_engine.def)
+next
+  case True
+  have depth: level s = 0
+      and done: propagated s = assigned s
+      and settled: fixed s = assigned s
+    using True
+    by auto
+  have previous: supported s (assigned s) (assigned s)
+    using before done
+    by (simp add: propagation_ready.def prefixes_supported.def)
+  let ?k = Arena.limit (arena s)
+  let ?run = simplify_from ?k (arena s) (values s) (reasons s) (units s) (log s) (next_id s)
+    Arena.first
+  obtain b rest where result: ?run = (b, rest)
+    by (cases ?run) auto
+  obtain lg i where split: rest = (lg, i)
+    by (cases rest) auto
+  have shape: simplify s = with_watches (Watch.rebuild (variables s) b)
+      (with_next_id i (with_log lg (with_arena b s)))
+    using True result split
+    by (simp add: simplify.def)
+  have input: preserves_input s (with_arena b s)
+      and witnesses: supported (with_arena b s) (assigned s) (assigned s)
+    using simplify_first_support[OF ready settled previous result]
+    by simp
+  have coverage: preserves_input s (simplify s)
+    using input shape
+    by (simp add: preserves_input.def covered.def value.def level_of.def)
+  have prefixes: prefixes_supported (simplify s) (propagated (simplify s))
+    using witnesses shape depth done
+    by (simp add: prefixes_supported.def supported_levels.def supported.def false_before.def
+      trail_at.def)
+  have formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have layout: Layout.well_formed b
+      and fitting: clauses_fit b (variables s)
+    using simplify_first_fits[OF formed fit, where k = ?k and vs = values s and rs = reasons s
+      and us = units s and lg = log s and i = next_id s] result
+    by (simp add: keeps_fitting.def)
+  have complete: watches_complete (arena (simplify s)) (watches (simplify s))
+    using watches_complete_rebuild[OF layout fitting] shape
+    by simp
+  have scan: scan_bounds (simplify s)
+    using shape rebuild_accounting[of (variables s) b] done
+    by (simp add: scan_bounds.def watch_counts.def)
+  show ?thesis
+    using coverage scan complete prefixes shape
+    by (simp add: retained.def propagation_ready.def keeps_variables.def)
+qed
+
+section Rephasing
+
+/// Walking can return to the root, simplify the arena there and alter
+/// the saved phases. The walk itself makes no trail assignments.
+lemma retained_walk:
+  assumes ready: search_invariant s
+      and roots: roots_fixed s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+    shows retained s (walk_phases s)
+proof -
+  let ?t = backtrack s 0
+  have first: retained s ?t
+    by (rule retained_backtrack[OF ready roots bounds before])
+  have counted: scan_bounds ?t
+      and prepared: propagation_ready ?t
+    using first
+    by (auto simp: retained.def)
+  have valid: search_invariant ?t
+    by (rule backtrack_search[OF ready])
+  have simplified: retained s (simplify ?t)
+    by (rule retained_transitive[OF first retained_simplify[OF valid counted prepared]])
+  have phases: retained s (with_phases p (simplify ?t)) for p
+    by (rule retained_finish[OF simplified]) (simp add: keeps_engine.def)
+  let ?c = counts s
+  let ?seed = Random.seed (walks ?c)
+  let ?budget = (ticks ?c - walk_ticks ?c) ⋅ walk_effort (parameters s) div 1000
+  obtain u g where walked: Walk.walk ?t ?seed ?budget = (u, g)
+    by (cases (Walk.walk ?t ?seed ?budget)) auto
+  have shape: u = ?t ∨ ∃p. u = with_phases p (simplify ?t)
+    using Walk.walk_cases[of ?t ?seed ?budget]
+    by (simp only: walked Prelude.Product.fst_pair)
+  have result: retained s u
+    using shape first phases
+    by auto
+  show ?thesis
+    by (rule retained_finish[OF result])
+      (simp only: walk_phases.def let_in.def walked; simp add: keeps_engine.def)
+qed
+
+/// Only the walking strategy can change the trail or the arena.
+/// Rephasing otherwise updates the phase table, counts and schedule.
+theorem retained_rephase:
+  assumes ready: search_invariant s
+      and roots: roots_fixed s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+    shows retained s (rephase s)
+proof -
+  let ?u = case next_rephasing s of Best ⇒ s | Original ⇒ s | Inverted ⇒ s | Walking ⇒ walk_phases s
+  have idle: retained s s
+    by (rule retained_keeps[OF bounds before]) (simp add: keeps_engine.def)
+  have walked: retained s (walk_phases s)
+    by (rule retained_walk[OF ready roots bounds before])
+  have step: retained s ?u
+    using idle walked
+    by (cases (next_rephasing s)) simp
+  show ?thesis
+    by (rule retained_finish[OF step]; cases (next_rephasing s);
+      simp add: rephase.def let_in.def keeps_engine.def)
+qed

@@ -1,0 +1,425 @@
+/// Reverse unit propagation along the implications of a gate.
+///
+/// The solver marks literal codes as it builds a list of hints in
+/// reverse order. The checker follows the hints in forward order.
+/// A hint may cause a conflict before the list ends. Otherwise each
+/// mark denotes a literal the checker has made true.
+theory Logic.Propositional.SAT.CDCL.Proof.Chains where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.IndexSet.Laws as Laws
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+import Data.List.Permutation as Permutation
+open import Data.Map as Map
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+/// The marked codes denote precisely the literals true in the
+/// checker's assignment.
+def marked_values : Stamp.stamps → assignment_array → prop where
+  marked_values ms a =
+    ∀l. lift (Stamp.marked ms l) ⇔ literal_value (value a) (read_literal l) = Just True
+
+/// Read one mark in an assignment that agrees with the solver.
+lemma marked_value:
+  assumes agrees: marked_values ms a
+    shows lift (Stamp.marked ms l) ⇔ literal_value (value a) (read_literal l) = Just True
+using agrees
+by (simp add: marked_values.def)
+
+/// Resetting the marks corresponds to an empty assignment.
+lemma marked_values_reset:
+  assumes fresh: Laws.current ms
+    shows marked_values (Stamp.reset ms) (Array.make n Nothing)
+proof -
+  have unknown: literal_value (value (Array.make n Nothing)) (read_literal l) = Nothing for l
+    by simp
+  show ?thesis
+    by (simp only: marked_values.def Laws.marked_reset[OF fresh] unknown) simp
+qed
+
+/// Assigning a fresh literal makes exactly one more literal true.
+lemma true_after_setting:
+  assumes fresh: literal_value (value a) (read_literal l) = Nothing
+      and bounded: variable l < Array.length a
+    shows literal_value (value (set_literal a (read_literal l))) (read_literal k) = Just True ⇔
+      k = l ∨ literal_value (value a) (read_literal k) = Just True
+proof (cases (variable k == variable l))
+  case True
+  have same: variable k = variable l
+    using True
+    by simp
+  have bound: literal_index (read_literal l) < Array.length a
+    using bounded
+    by (simp add: literal_index_read)
+  show ?thesis
+    using same_variable_code[OF same] complement_code[of l] fresh literal_value_set_self[OF bound]
+    by (auto simp: read_literal_complement)
+next
+  case False
+  have apart: literal_index (read_literal l) ≠ literal_index (read_literal k)
+    using False
+    by (auto simp: literal_index_read)
+  show ?thesis
+    using False literal_value_set_other[OF apart, of a]
+    by auto
+qed
+
+/// The checker's assignment agrees with the marks after a unit step.
+lemma marked_values_mark:
+  assumes agrees: marked_values ms a
+      and current: Laws.current ms
+      and fits: Stamp.bound ms ≤ Array.length a + Array.length a
+      and code: l < Stamp.bound ms
+      and fresh: literal_value (value a) (read_literal l) = Nothing
+    shows marked_values (Stamp.mark ms l) (set_literal a (read_literal l))
+proof -
+  have inside: l < Array.length a + Array.length a
+    using fits code
+    by omega
+  have bounded: variable l < Array.length a
+    using code_below[OF inside]
+    by simp
+  have each: lift (Stamp.marked (Stamp.mark ms l) k) ⇔
+      literal_value (value (set_literal a (read_literal l))) (read_literal k) = Just True for k
+    using agrees code
+    by (cases (k == l); auto simp: marked_values.def Laws.marked_mark[OF current]
+      true_after_setting[OF fresh bounded])
+  show ?thesis
+    using each
+    by (simp add: marked_values.def)
+qed
+
+/// A conflict can occur at any hint, including before a later hint
+/// that would otherwise fail to propagate.
+def reaches_conflict : clause_store → assignment_array → clause ℕ → list ℕ → prop where
+  reaches_conflict store a trail hints =
+    ∃b assigned. propagate store a trail hints = (True, b, assigned)
+
+/// A conflict after falsifying the proposed clause yields a successful
+/// check. Clearing the assignments restores the original empty array.
+lemma reaches_conflict_rup:
+  assumes conflict: reaches_conflict store (falsify (Array.make n Nothing) c) c hints
+    shows rup store (Array.make n Nothing) c hints = (True, Array.make n Nothing)
+proof -
+  let ?a = falsify (Array.make n Nothing) c
+  obtain b assigned where reached: propagate store ?a c hints = (True, b, assigned)
+    using conflict
+    by (auto simp: reaches_conflict.def)
+  have covered: covers assigned b
+    by (rule propagate_covers[OF reached covers_falsify[OF value_make_nothing]])
+  have restored: unassign b assigned = Array.make n Nothing
+    using unassign_canonical[OF covered] propagate_length[OF reached]
+    by simp
+  show ?thesis
+    using reached restored
+    by (simp add: rup.def)
+qed
+
+/// A prefix of the hints suffices if every continuation that gives
+/// a conflict under the marks gives one after replay of the prefix.
+/// The checker's assignment may have more slots than the solver has
+/// variables.
+def checked_prefix : ℕ → clause_store → clause ℕ → Stamp.stamps → list ℕ → prop where
+  checked_prefix n store c ms hints =
+    Laws.current ms ∧ Stamp.bound ms = n + n ∧
+      ∀k rest. n ≤ k ⇒
+        (∀a trail. Array.length a = k ⇒ marked_values ms a ⇒ reaches_conflict store a trail rest) ⇒
+          reaches_conflict store (falsify (Array.make k Nothing) c) c (reverse hints ++ rest)
+
+/// The initial marks record that the source is true and the target
+/// false, the negation of the implication being justified.
+lemma checked_prefix_start:
+  assumes current: Laws.current ms
+      and size: Stamp.bound ms = n + n
+      and source: x < n + n
+      and target: y < n + n
+      and apart: variable x ≠ variable y
+    shows checked_prefix n store (Proof.decode [complement x; y])
+      (Stamp.mark (Stamp.mark (Stamp.reset ms) x) (complement y)) []
+proof -
+  let ?c = Proof.decode [complement x; y]
+  let ?v = complement y
+  let ?m1 = Stamp.mark (Stamp.reset ms) x
+  let ?m2 = Stamp.mark ?m1 ?v
+  have current_1: Laws.current ?m1
+    by (rule Laws.current_mark[OF Laws.current_reset[OF current]])
+  have start: marked_values ?m2 (falsify (Array.make k Nothing) ?c)
+      if room: n ≤ k for k
+  proof -
+    let ?a = (Array.make k Nothing : assignment_array)
+    let ?b = set_literal ?a (read_literal x)
+    let ?m = Stamp.reset ms
+    have current_0: Laws.current ?m
+      by (rule Laws.current_reset[OF current])
+    have size_0: Stamp.bound ?m ≤ Array.length ?a + Array.length ?a
+     and range_0: x < Stamp.bound ?m
+     and size_1: Stamp.bound ?m1 ≤ Array.length ?b + Array.length ?b
+     and range_1: complement y < Stamp.bound ?m1
+      using size source code_below[OF target] room
+      by (simp; omega)
+    have fresh_x: literal_value (value ?a) (read_literal x) = Nothing
+      by simp
+    have first: marked_values ?m1 ?b
+      by (rule marked_values_mark[OF marked_values_reset[OF current] current_0 size_0 range_0 fresh_x])
+    have different: literal_index (read_literal x) ≠ literal_index (read_literal ?v)
+      using apart complement_code[of y]
+      by (simp add: literal_index_read)
+    have fresh_y: literal_value (value ?b) (read_literal ?v) = Nothing
+      using literal_value_set_other[OF different, of ?a]
+      by simp
+    show ?thesis
+      using marked_values_mark[OF first current_1 size_1 range_1 fresh_y]
+      by (simp add: Proof.decode.def read_literal_complement)
+  qed
+  have initial: reaches_conflict store (falsify (Array.make k Nothing) ?c) ?c rest
+      if room: n ≤ k
+     and suffix: ∀a trail. Array.length a = k ⇒ marked_values ?m2 a ⇒
+       reaches_conflict store a trail rest for k rest
+    using suffix[of (falsify (Array.make k Nothing) ?c) ?c] start[OF room]
+    by simp
+  show ?thesis
+    using size Laws.current_mark[OF current_1, of ?v] initial
+    by (auto simp: checked_prefix.def)
+qed
+
+/// Reversing the order of the two marks does not change the set
+/// of assignments compatible with them.
+lemma checked_prefix_swap:
+  assumes checked: checked_prefix n store c (Stamp.mark (Stamp.mark ms x) y) hints
+      and current: Laws.current ms
+    shows checked_prefix n store c (Stamp.mark (Stamp.mark ms y) x) hints
+proof -
+  let ?p = Stamp.mark (Stamp.mark ms x) y
+  let ?q = Stamp.mark (Stamp.mark ms y) x
+  have same: Stamp.marked ?p l = Stamp.marked ?q l for l
+    using Laws.marked_mark[OF current] Laws.marked_mark[OF Laws.current_mark[OF current, of x]]
+      Laws.marked_mark[OF Laws.current_mark[OF current, of y]]
+    by (cases (l == x); cases (l == y); auto)
+  have match: marked_values ?p a ⇔ marked_values ?q a for a
+    by (simp add: marked_values.def same)
+  have fresh: Laws.current ?q
+    by (rule Laws.current_mark[OF Laws.current_mark[OF current]])
+  show ?thesis
+    using checked fresh
+    by (simp add: checked_prefix.def match)
+qed
+
+/// For the reverse implication the solver logs the two literals in
+/// the opposite order. The same initial marks justify that order.
+lemma checked_prefix_reverse:
+  assumes current: Laws.current ms
+      and size: Stamp.bound ms = n + n
+      and source: x < n + n
+      and target: y < n + n
+      and apart: variable x ≠ variable y
+    shows checked_prefix n store (Proof.decode [y; complement x])
+      (Stamp.mark (Stamp.mark (Stamp.reset ms) x) (complement y)) []
+proof -
+  have left: complement y < n + n
+   and right: complement x < n + n
+    using code_below[OF source] code_below[OF target]
+    by simp
+  have different: variable (complement y) ≠ variable (complement x)
+    using apart complement_code[of x] complement_code[of y]
+    by auto
+  have start: checked_prefix n store (Proof.decode [y; complement x])
+      (Stamp.mark (Stamp.mark (Stamp.reset ms) (complement y)) x) []
+    using checked_prefix_start[OF current size left right different, where store = store]
+    by simp
+  show ?thesis
+    by (rule checked_prefix_swap[OF start Laws.current_reset[OF current]])
+qed
+
+/// A stored implication whose premise is true and whose conclusion
+/// is unmarked either propagates that conclusion or gives a conflict.
+lemma implication_step:
+  assumes agrees: marked_values ms a
+      and current: Laws.current ms
+      and fits: Stamp.bound ms ≤ Array.length a + Array.length a
+      and code: w < Stamp.bound ms
+      and premise: Stamp.marked ms u = True
+      and absent: Stamp.marked ms w = False
+      and stored: stores_clause store i [negate_literal (read_literal u); read_literal w]
+      and suffix: ∀b trail. Array.length b = Array.length a ⇒
+        marked_values (Stamp.mark ms w) b ⇒ reaches_conflict store b trail rest
+    shows reaches_conflict store a trail (i # rest)
+proof -
+  let ?p = negate_literal (read_literal u)
+  let ?q = read_literal w
+  obtain c where lookup: lookup_clause store i = Just c
+             and same: Permutation.permutation c [?p; ?q]
+    using stored
+    by (auto simp: stores_clause.def)
+  have status: status (value a) c = status (value a) [?p; ?q]
+    using same status_permutation[of (value a) c ([?p; ?q])]
+    by simp
+  have source: literal_value (value a) (read_literal u) = Just True
+   and target: literal_value (value a) ?q ≠ Just True
+    using marked_value[OF agrees, of u] marked_value[OF agrees, of w] premise absent
+    by auto
+  show ?thesis
+  proof (cases (literal_value (value a) ?q))
+    case Nothing
+    have step: status (value a) c = Propagates ?q
+      using status source Nothing
+      by simp
+    have marked: marked_values (Stamp.mark ms w) (set_literal a ?q)
+      by (rule marked_values_mark[OF agrees current fits code Nothing])
+    show ?thesis
+      using suffix[of (set_literal a ?q) (?q # trail)] marked lookup step
+      by (simp add: reaches_conflict.def)
+  next
+    case (Just b)
+    have falsified: status (value a) c = Falsified
+      using status source target Just
+      by (cases b) auto
+    show ?thesis
+      using lookup falsified
+      by (auto simp: reaches_conflict.def)
+  qed
+qed
+
+/// Add the identifier of a binary clause to the reversed hints when
+/// the implied literal is not marked yet.
+lemma checked_prefix_step:
+  assumes checked: checked_prefix n store c ms hints
+      and code: w < n + n
+      and premise: Stamp.marked ms u = True
+      and absent: Stamp.marked ms w = False
+      and stored: stores_clause store i [negate_literal (read_literal u); read_literal w]
+    shows checked_prefix n store c (Stamp.mark ms w) (i # hints)
+proof -
+  let ?m = Stamp.mark ms w
+  have current: Laws.current ms
+   and bound: Stamp.bound ms = n + n
+   and prefix: ∀k rest. n ≤ k ⇒ (∀a trail. Array.length a = k ⇒ marked_values ms a ⇒
+      reaches_conflict store a trail rest) ⇒
+        reaches_conflict store (falsify (Array.make k Nothing) c) c (reverse hints ++ rest)
+    using checked
+    by (auto simp: checked_prefix.def)
+  have continued: reaches_conflict store (falsify (Array.make k Nothing) c) c (reverse (i # hints) ++ rest)
+      if room: n ≤ k
+     and suffix: ∀a trail. Array.length a = k ⇒ marked_values ?m a ⇒ reaches_conflict store a trail rest
+      for k rest
+  proof -
+    have advance: reaches_conflict store a trail (i # rest)
+        if size: Array.length a = k
+       and agrees: marked_values ms a for a trail
+    proof -
+      have fits: Stamp.bound ms ≤ Array.length a + Array.length a
+       and range: w < Stamp.bound ms
+        using size bound code room
+        by (simp; omega)
+      have step: ∀b trail. Array.length b = Array.length a ⇒
+          marked_values ?m b ⇒ reaches_conflict store b trail rest
+        using suffix size
+        by simp
+      show ?thesis
+        by (rule implication_step[OF agrees current fits range premise absent stored step])
+    qed
+    show ?thesis
+      using prefix[OF room, of (i # rest)] advance
+      by auto
+  qed
+  show ?thesis
+    using continued Laws.current_mark[OF current, of w] bound
+    by (auto simp: checked_prefix.def)
+qed
+
+/// If the marks contain complementary literals, replay must already
+/// have reached a conflict.
+lemma checked_prefix_clash_with_room:
+  assumes checked: checked_prefix n store c ms hints
+      and positive: Stamp.marked ms l = True
+      and negative: Stamp.marked ms (complement l) = True
+      and room: n ≤ k
+    shows rup store (Array.make k Nothing) c (reverse hints) = (True, Array.make k Nothing)
+proof -
+  have impossible: ⊥ if agrees: marked_values ms a for a
+    using marked_value[OF agrees, of l] marked_value[OF agrees, of (complement l)] positive negative
+    by (auto simp: read_literal_complement)
+  have suffix: ∀a trail. Array.length a = k ⇒ marked_values ms a ⇒
+      reaches_conflict store a trail []
+    using impossible
+    by auto
+  have conflict: reaches_conflict store (falsify (Array.make k Nothing) c) c (reverse hints ++ [])
+    using checked room suffix
+    by (auto simp: checked_prefix.def)
+  show ?thesis
+    using reaches_conflict_rup[OF conflict]
+    by simp
+qed
+
+/// When every literal of a stored clause has its complement marked,
+/// the clause supplies a final conflicting hint.
+lemma checked_prefix_close_with_room:
+  assumes checked: checked_prefix n store c ms hints
+      and stored: stores_clause store i d
+      and marked: ∀l. l ∈ d ⇒ Stamp.marked ms (literal_code (negate_literal l)) = True
+      and room: n ≤ k
+    shows rup store (Array.make k Nothing) c (reverse hints ++ [i]) = (True, Array.make k Nothing)
+proof -
+  obtain e where lookup: lookup_clause store i = Just e
+             and same: Permutation.permutation e d
+    using stored
+    by (auto simp: stores_clause.def)
+  have close: reaches_conflict store a trail [i] if agrees: marked_values ms a for a trail
+  proof -
+    have each: literal_value (value a) l = Just False if member: l ∈ d for l
+    proof -
+      have present: Stamp.marked ms (literal_code (negate_literal l)) = True
+        using marked member
+        by simp
+      have literal_value (value a) (negate_literal l) = Just True
+        using marked_value[OF agrees, of (literal_code (negate_literal l))] present
+        by (simp only: read_literal_code) simp
+      then show ?thesis
+        by (cases (literal_value (value a) l)) auto
+    qed
+    have failed: status (value a) e = Falsified
+      using status_permutation[of (value a) e d] same each
+      by (auto simp: status_falsified_iff)
+    show ?thesis
+      using lookup failed
+      by (auto simp: reaches_conflict.def)
+  qed
+  have conflict: reaches_conflict store (falsify (Array.make k Nothing) c) c (reverse hints ++ [i])
+    using checked room close
+    by (auto simp: checked_prefix.def)
+  show ?thesis
+    by (rule reaches_conflict_rup[OF conflict])
+qed
+
+/// have reached a conflict.
+lemma checked_prefix_clash:
+  assumes checked: checked_prefix n store c ms hints
+      and positive: Stamp.marked ms l = True
+      and negative: Stamp.marked ms (complement l) = True
+    shows rup store (Array.make n Nothing) c (reverse hints) = (True, Array.make n Nothing)
+by (rule checked_prefix_clash_with_room[OF checked positive negative]) simp
+
+/// the clause supplies a final conflicting hint.
+lemma checked_prefix_close:
+  assumes checked: checked_prefix n store c ms hints
+      and stored: stores_clause store i d
+      and marked: ∀l. l ∈ d ⇒ Stamp.marked ms (literal_code (negate_literal l)) = True
+    shows rup store (Array.make n Nothing) c (reverse hints ++ [i]) = (True, Array.make n Nothing)
+by (rule checked_prefix_close_with_room[OF checked stored marked]) simp

@@ -1,0 +1,1198 @@
+/// The engine's log stays checkable as the search runs.
+///
+/// Every refutation the engine proposes is read back from its log
+/// ([`theory@Logic.Propositional.SAT.CDCL.Proof.Basic`]), and the LRAT
+/// checker accepts it when the log replays to a clause store
+/// ([`replays`][`Logic.Propositional.SAT.CDCL.Proof.Replay.replays`]) and
+/// derives the empty clause. Replaying needs every derivation the engine logs
+/// to be justified by reverse unit propagation along its hints from the store
+/// the checker has rebuilt. Those hints name the unit clauses of root-level
+/// literals and the arena's clauses by their identifiers, so the store must
+/// hold the clauses the engine believes it has logged.
+///
+/// A root-level trail literal whose reason is `0` has its unit clause in the
+/// log, under the identifier the engine records for its variable
+/// ([`units_stored`]). Setting a reason to a nonzero value only removes
+/// literals from that obligation ([`reason_of_set_zero`],
+/// [`units_stored_settle_reason`]), and deriving the unit clause of a trail
+/// literal under the next identifier adds it to the store and records it
+/// ([`units_stored_derive_unit`]). Over a consistent trail the obligation
+/// concerns exactly the literals that hold ([`units_stored_holding`]), so
+/// backtracking keeps it, and so does assigning an unassigned literal whose
+/// own unit, if it lands at the root with reason `0`, is recorded
+/// ([`units_stored_backtrack_keeping`], [`units_stored_assign_at`]). Every
+/// live clause of the arena is in the store under its identifier, up to
+/// the order of its literals ([`arena_stored`], [`stores_clause`]), below
+/// the store's length ([`arena_stored_below`]),
+/// and live clauses carry distinct identifiers ([`identifiers_apart`]);
+/// between conflicts no variable carries an analysis mark
+/// ([`marks_clear`]). Adding a clause to the store keeps both
+/// obligations ([`units_stored_push`], [`arena_stored_push`]).
+///
+/// The unit clause of a false root literal of reason `0` is the complement
+/// of that literal ([`unit_of_failing`]). The other literals of the reason
+/// clause of a trail literal fail and have other variables
+/// ([`reason_other_fails`]), and at the root level they are root literals
+/// ([`root_level_of`]); when the engine has recorded all their units, which
+/// is when it derives the literal's unit clause, those units are stored
+/// ([`reason_units_stored`]). Stored unit clauses form a justified chain in
+/// any order ([`justified_chain_units`], [`units_chain`]), and with the
+/// reason clause as the conflict they justify the unit clause of the literal
+/// by reverse unit propagation, along exactly the hints the engine logs
+/// ([`reason_unit_chain`], [`derive_unit_rup`]). So deriving a root unit
+/// keeps the log [checked][`checked_log`]: it replays to a store that holds
+/// the units and the arena's live clauses, whose length is the next
+/// identifier ([`derive_unit_checked`]). Backtracking keeps the log
+/// checked, since it keeps the root units stored and changes neither the
+/// log nor the arena ([`checked_log_backtrack`],
+/// [`checked_log_backtrack_keeping`]).
+///
+/// Every result holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Proof.Correct where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.List.Count as Count
+open import Data.List.Distinct
+import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.Implication
+open import Logic.Propositional.CNF.Proof.Propagation as Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Chronological
+open import Logic.Propositional.SAT.CDCL.State.Frame
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+
+/// Root units.
+section Root units
+
+/// **The root units of an engine are stored**: every trail literal at the
+/// root level whose reason is `0` has its unit clause in the store, under the
+/// identifier the engine records for its variable. A root literal with a
+/// nonzero reason has no unit clause yet; its unit is derived later, or the
+/// engine never cites it.
+def units_stored : clause_store → solver τ γ → prop where
+  units_stored store s =
+    ∀q < assigned s.
+      let l = trail_at s q in
+      let v = variable l in
+      level_of s v = 0 ⇒ reason_of s v = 0 ⇒ lookup_clause store (unit_of s v) = Just [read_literal l]
+
+/// A variable whose reason is `0` after a reason is set to a nonzero value
+/// had reason `0` before.
+lemma reason_of_set_zero:
+  assumes positive: x ≠ 0
+      and unreasoned: reason_of (with_reasons (Array.set (reasons s) v x) s) u = 0
+    shows reason_of s u = 0
+proof (cases (u = v))
+  case True
+  show ?thesis
+    using True positive unreasoned
+    by (cases (Array.get (reasons s) v); simp add: reason_of.def Array.get_set)
+next
+  case False
+  have v ≠ u
+    using False
+    by auto
+  then show ?thesis
+    using unreasoned
+    by (simp add: reason_of.def)
+qed
+
+/// **Setting a reason to a nonzero value keeps the root units stored**: it
+/// changes neither the trail nor the recorded units, and it only removes a
+/// variable from those whose units must be stored.
+lemma units_stored_settle_reason:
+  assumes stored: units_stored store s
+      and positive: x ≠ 0
+    shows units_stored store (with_reasons (Array.set (reasons s) v x) s)
+proof -
+  let ?t = with_reasons (Array.set (reasons s) v x) s
+  have each: lookup_clause store (unit_of ?t (variable (trail_at ?t q))) =
+      Just [read_literal (trail_at ?t q)]
+      if below: q < assigned ?t
+     and root: level_of ?t (variable (trail_at ?t q)) = 0
+     and unreasoned: reason_of ?t (variable (trail_at ?t q)) = 0
+      for q
+  proof -
+    have same: trail_at ?t q = trail_at s q
+      by (simp add: trail_at.def)
+    have unreasoned_s: reason_of s (variable (trail_at s q)) = 0
+      using reason_of_set_zero[OF positive, of s v (variable (trail_at s q))] unreasoned same
+      by simp
+    show ?thesis
+      using stored below root unreasoned_s same
+      by (simp add: units_stored.def level_of.def unit_of.def let_in.def)
+  qed
+  show ?thesis
+    using each
+    by (simp add: units_stored.def let_in.def)
+qed
+
+/// **Deriving the unit clause of a trail literal keeps the root units
+/// stored, once the clause is added to the store.** The derivation records
+/// the next identifier, the store's length, as the variable's unit and sets
+/// its reason to `0`; the units of the other variables are unchanged, and
+/// appending keeps their clauses.
+lemma units_stored_derive_unit:
+  assumes stored: units_stored store s
+      and fresh: next_id s = Array.length store
+      and entry: variable l < Array.length (units s)
+      and own: ∀q < assigned s. variable (trail_at s q) = variable l ⇒ trail_at s q = l
+    shows units_stored (Array.push store (Just [read_literal l])) (derive_unit s l r)
+proof -
+  let ?t = derive_unit s l r
+  let ?store = Array.push store (Just [read_literal l])
+  have each: lookup_clause ?store (unit_of ?t (variable (trail_at ?t q))) =
+      Just [read_literal (trail_at ?t q)]
+      if below: q < assigned ?t
+     and root: level_of ?t (variable (trail_at ?t q)) = 0
+     and unreasoned: reason_of ?t (variable (trail_at ?t q)) = 0
+      for q
+  proof -
+    let ?w = variable (trail_at s q)
+    have same: trail_at ?t q = trail_at s q ∧ assigned ?t = assigned s ∧
+        level_of ?t ?w = level_of s ?w
+      by (simp add: derive_unit_updates trail_at.def level_of.def)
+    show ?thesis
+    proof (cases (?w = variable l))
+      case True
+      have literal: trail_at s q = l
+        using own below same True
+        by simp
+      have recorded: unit_of ?t ?w = Array.length store
+        using True fresh entry
+        by (simp add: derive_unit_updates unit_of.def)
+      show ?thesis
+        using same literal recorded
+        by simp
+    next
+      case False
+      have apart: variable l ≠ ?w
+        using False
+        by auto
+      have kept: unit_of ?t ?w = unit_of s ?w ∧ reason_of ?t ?w = reason_of s ?w
+        using apart
+        by (simp add: derive_unit_updates unit_of.def reason_of.def)
+      have old: lookup_clause store (unit_of s ?w) = Just [read_literal (trail_at s q)]
+        using stored below root unreasoned same kept
+        by (simp add: units_stored.def let_in.def)
+      have inside: unit_of s ?w < Array.length store
+        by (rule lookup_clause_present_bound[OF old])
+      show ?thesis
+        using old kept same lookup_clause_push_below[OF inside, of ([read_literal l])]
+        by simp
+    qed
+  qed
+  show ?thesis
+    using each
+    by (simp add: units_stored.def let_in.def)
+qed
+
+/// Over a consistent trail, the root units are stored exactly when every
+/// literal that holds at the root level with reason `0` has its unit
+/// clause in the store: the literals that hold are those of the trail.
+lemma units_stored_holding:
+  assumes consistent: trail_consistent s
+    shows units_stored store s ⇔
+      ∀l. Trail.value s l = Holds ⇒ level_of s (variable l) = 0 ⇒ reason_of s (variable l) = 0 ⇒
+        lookup_clause store (unit_of s (variable l)) = Just [read_literal l]
+proof -
+  have forward: lookup_clause store (unit_of s (variable l)) = Just [read_literal l]
+      if stored: units_stored store s
+     and holding: Trail.value s l = Holds
+     and root: level_of s (variable l) = 0
+     and unreasoned: reason_of s (variable l) = 0 for l
+  proof -
+    obtain q where position: q < assigned s
+               and placed: trail_at s q = l
+      using holds_on_trail[OF consistent holding]
+      by blast
+    show ?thesis
+      using stored position placed root unreasoned
+      by (auto simp: units_stored.def let_in.def)
+  qed
+  have backward: units_stored store s
+      if each: ∀l. Trail.value s l = Holds ⇒ level_of s (variable l) = 0 ⇒ reason_of s (variable l) = 0 ⇒
+        lookup_clause store (unit_of s (variable l)) = Just [read_literal l]
+    using each trail_at_holds[OF consistent]
+    by (simp add: units_stored.def let_in.def)
+  show ?thesis
+    using forward backward
+    by blast
+qed
+
+/// Adding a clause to the store keeps the root units stored.
+lemma units_stored_push:
+  assumes stored: units_stored store s
+    shows units_stored (Array.push store (Just c)) s
+proof -
+  have each: lookup_clause (Array.push store (Just c)) i = Just ls
+      if old: lookup_clause store i = Just ls for i ls
+    using old lookup_clause_push_below[OF lookup_clause_present_bound[OF old], of c]
+    by simp
+  show ?thesis
+    using stored each
+    by (auto simp: units_stored.def let_in.def)
+qed
+
+/// Backtracking, chronologically or not, keeps the root units stored: a
+/// literal that holds afterwards held before, with the same level, reason
+/// and unit record.
+lemma units_stored_backtrack_keeping:
+  assumes kept: trail_invariant s
+      and stored: units_stored store s
+    shows units_stored store (backtrack_keeping s k)
+proof -
+  let ?u = backtrack_keeping s k
+  have consistent: trail_consistent s
+   and ordered: levels_ordered s
+    using kept
+    by (auto simp: trail_invariant.def)
+  have consistent_u: trail_consistent ?u
+    using trail_invariant_backtrack_keeping[OF kept]
+    by (simp add: trail_invariant.def)
+  have same: levels ?u = levels s ∧ reasons ?u = reasons s ∧ units ?u = units s
+  proof (cases (k < level s))
+    case True
+    obtain j where reassigned: reassigning s k j ?u
+      using backtrack_keeping_reassigning[OF kept True]
+      by blast
+    show ?thesis
+      using reassigned backtrack_keeping_units[of s k]
+      by (simp add: reassigning.def)
+  next
+    case False
+    have level s ≤ k
+      using False
+      by omega
+    then show ?thesis
+      using backtrack_keeping_settled
+      by simp
+  qed
+  have each: lookup_clause store (unit_of ?u (variable l)) = Just [read_literal l]
+      if holding: Trail.value ?u l = Holds
+     and root: level_of ?u (variable l) = 0
+     and unreasoned: reason_of ?u (variable l) = 0 for l
+  proof -
+    have Trail.value s l = Holds
+      by (rule backtrack_keeping_holds[OF consistent ordered holding])
+    then show ?thesis
+      using units_stored_holding[OF consistent] stored same root unreasoned
+      by (simp add: level_of.def reason_of.def unit_of.def)
+  qed
+  show ?thesis
+    using units_stored_holding[OF consistent_u] each
+    by blast
+qed
+
+/// Assigning an unassigned literal `l` and replacing the unit records by
+/// `us`, which agrees with them off the variable of `l`, keeps the root
+/// units stored once the record `us` gives `l` names its unit clause, should
+/// `l` land at the root level with reason `0`: every other literal that
+/// holds afterwards held before, on another variable.
+lemma units_stored_assign_at:
+  assumes stored: units_stored store s
+      and consistent: trail_consistent s
+      and code: l < variables s + variables s
+      and unset: Trail.value s l = Unassigned
+      and others: ∀v. v ≠ variable l ⇒ default 0 (Array.get us v) = unit_of s v
+      and own: level_of (assign_at s l r d) (variable l) = 0 ⇒ reason_of (assign_at s l r d) (variable l) = 0 ⇒
+        lookup_clause store (default 0 (Array.get us (variable l))) = Just [read_literal l]
+    shows units_stored store (with_units us (assign_at s l r d))
+proof -
+  let ?t = assign_at s l r d
+  let ?x = with_units us ?t
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have consistent_t: trail_consistent ?t
+    using trail_consistent_assign_at[OF consistent code unset]
+    by simp
+  have consistent_x: trail_consistent ?x
+    using consistent_t views_same[of ?x ?t]
+    by simp
+  have each: lookup_clause store (unit_of ?x (variable m)) = Just [read_literal m]
+      if holding: Trail.value ?x m = Holds
+     and root: level_of ?x (variable m) = 0
+     and unreasoned: reason_of ?x (variable m) = 0 for m
+  proof (cases (m = l))
+    case True
+    then show ?thesis
+      using own root unreasoned
+      by (simp add: level_of.def reason_of.def unit_of.def)
+  next
+    case False
+    have held: Trail.value s m = Holds
+      using value_assign_holds[of s l r d m] holding False
+      by (simp add: Trail.value.def)
+    have set: Trail.value s m ≠ Unassigned
+      using held
+      by simp
+    have apart: variable m ≠ variable l
+      by (rule variable_apart_unassigned[OF agree code unset set])
+    have apart_flipped: variable l ≠ variable m
+      using apart
+      by auto
+    have same: level_of ?x (variable m) = level_of s (variable m) ∧
+        reason_of ?x (variable m) = reason_of s (variable m) ∧ unit_of ?x (variable m) = unit_of s (variable m)
+      using apart apart_flipped others
+      by (simp add: level_of.def reason_of.def unit_of.def assign_at.def let_in.def)
+    show ?thesis
+      using units_stored_holding[OF consistent] stored held root unreasoned same
+      by simp
+  qed
+  show ?thesis
+    using units_stored_holding[OF consistent_x] each
+    by blast
+qed
+
+/// The arena and the analysis marks.
+section The arena and the marks
+
+/// **A store holds a clause up to order** under an identifier when it
+/// holds some permutation of the clause there. Reverse unit propagation
+/// reads a stored clause only through its members and how often each
+/// occurs, which a permutation keeps ([`stores_clause_members`]).
+def stores_clause : clause_store → ℕ → clause ℕ → prop where
+  stores_clause store i c = ∃d. lookup_clause store i = Just d ∧ Permutation.permutation d c
+
+/// A store holds the clause it holds.
+lemma stores_clause_lookup:
+  assumes found: lookup_clause store i = Just c
+    shows stores_clause store i c
+using found
+by (simp add: stores_clause.def; witness c; simp)
+
+/// A clause held up to order is held up to order as any of its
+/// permutations.
+lemma stores_clause_permutation:
+  assumes held: stores_clause store i c
+      and permuted: Permutation.permutation c e
+    shows stores_clause store i e
+using held Permutation.trans permuted
+by (auto simp: stores_clause.def)
+
+/// **A clause held up to order** is held as a clause with the same
+/// members, the same counts and the same length.
+lemma stores_clause_members:
+  assumes held: stores_clause store i c
+    shows ∃d. lookup_clause store i = Just d ∧ (∀x. x ∈ d ⇔ x ∈ c) ∧
+      (∀x. Count.count x d = Count.count x c) ∧ length d = length c
+proof -
+  obtain d where found: lookup_clause store i = Just d
+             and permuted: Permutation.permutation d c
+    using held
+    by (auto simp: stores_clause.def)
+  show ?thesis
+    using found Permutation.member[of d c] permuted Count.count_permutation[OF permuted]
+      Permutation.length[OF permuted]
+    by (witness d; auto)
+qed
+
+/// The identifier of a clause held up to order is below the store's
+/// length.
+lemma stores_clause_below:
+  assumes held: stores_clause store i c
+    shows i < Array.length store
+using held lookup_clause_present_bound
+by (auto simp: stores_clause.def)
+
+/// Adding a clause to the store keeps every clause it held.
+lemma stores_clause_push:
+  assumes held: stores_clause store i c
+    shows stores_clause (Array.push store (Just e)) i c
+using held lookup_clause_push_below[OF stores_clause_below[OF held], of e]
+by (simp add: stores_clause.def)
+
+/// **The live clauses of the arena are stored**: the store holds every
+/// live clause of the arena under the identifier the arena records for
+/// it, up to order, as the clause its literal codes read as. Propagation
+/// moves the watched literals of a clause to its front, so the arena may
+/// hold a stored clause in another order.
+def arena_stored : clause_store → solver τ γ → prop where
+  arena_stored store s =
+    ∀r. r ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) r) ⇒
+      stores_clause store (Arena.identifier (arena s) r) (Proof.decode (Arena.literals (arena s) r))
+
+/// **The live clauses of an arena carry distinct identifiers**, so that
+/// deleting the identifier of one of them from the store keeps the others
+/// stored. Root units need no such condition: a unit and a live clause of
+/// fitting clauses never share an identifier, since the store would have to
+/// hold under it both a clause of one literal ([`units_stored`]) and one of
+/// at least two ([`arena_stored`],
+/// [`clauses_fit`][`Logic.Propositional.SAT.CDCL.Arena.Fitting.clauses_fit`]).
+def identifiers_apart : Arena.arena → prop where
+  identifiers_apart a =
+    ∀r1 r2. r1 ∈ Layout.references a ⇒ ¬lift (Arena.garbage a r1) ⇒ r2 ∈ Layout.references a ⇒
+      ¬lift (Arena.garbage a r2) ⇒ Arena.identifier a r1 = Arena.identifier a r2 ⇒ r1 = r2
+
+/// The identifier of a stored live clause of the arena is below the store's
+/// length.
+lemma arena_stored_below:
+  assumes listed: arena_stored store s
+      and member: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+    shows Arena.identifier (arena s) r < Array.length store
+using listed member live stores_clause_below
+by (auto simp: arena_stored.def)
+
+/// A stored live clause of the arena is held as a clause with the members,
+/// the counts and the length of the clause its literal codes read as.
+lemma arena_stored_members:
+  assumes listed: arena_stored store s
+      and member: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+    shows ∃d. lookup_clause store (Arena.identifier (arena s) r) = Just d ∧
+      (∀x. x ∈ d ⇔ x ∈ Proof.decode (Arena.literals (arena s) r)) ∧
+      (∀x. Count.count x d = Count.count x (Proof.decode (Arena.literals (arena s) r))) ∧
+      length d = length (Proof.decode (Arena.literals (arena s) r))
+proof -
+  have stores_clause store (Arena.identifier (arena s) r) (Proof.decode (Arena.literals (arena s) r))
+    using listed member live
+    by (simp add: arena_stored.def)
+  then show ?thesis
+    by (rule stores_clause_members)
+qed
+
+/// **No variable carries an analysis mark**, as between conflicts: the
+/// engine relies on clear marks to cite each root unit once.
+def marks_clear : solver τ γ → prop where
+  marks_clear s = ∀v. default 0 (Array.get (marks s) v) = 0
+
+/// Adding a clause to the store keeps the arena's live clauses stored.
+lemma arena_stored_push:
+  assumes listed: arena_stored store s
+    shows arena_stored (Array.push store (Just c)) s
+using listed stores_clause_push
+by (simp add: arena_stored.def)
+
+/// Reason clauses at the root level.
+section Reasons at the root
+
+/// The complement of a literal code reads as the negated literal.
+lemma read_literal_complement:
+  fixes k
+  shows read_literal (complement k) = negate_literal (read_literal k)
+proof -
+  have read_literal (complement k) = read_literal (literal_code (negate_literal (read_literal k)))
+    by simp
+  also have ... = negate_literal (read_literal k)
+    by (rule read_literal_code)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// **The stored unit of a false root literal of reason `0` is its
+/// complement**: the complement holds, so it is the trail literal of the
+/// variable, whose unit clause is stored.
+lemma unit_of_failing:
+  assumes consistent: trail_consistent s
+      and stored: units_stored store s
+      and failing: Trail.value s k = Fails
+      and root: level_of s (variable k) = 0
+      and unreasoned: reason_of s (variable k) = 0
+    shows lookup_clause store (unit_of s (variable k)) = Just [negate_literal (read_literal k)]
+proof -
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have code: k < variables s + variables s
+    using value_code[OF agree] failing
+    by simp
+  have flipped: Trail.value s (complement k) = Holds
+    using value_complement[OF agree code] failing
+    by simp
+  obtain p where position: p < assigned s
+             and placed: trail_at s p = complement k
+    using holds_on_trail[OF consistent flipped]
+    by auto
+  have same: variable (trail_at s p) = variable k
+    using placed complement_code[of k]
+    by simp
+  have level_of s (variable (trail_at s p)) = 0 ∧ reason_of s (variable (trail_at s p)) = 0
+    using same root unreasoned
+    by simp
+  then have lookup_clause store (unit_of s (variable (trail_at s p))) =
+      Just [read_literal (trail_at s p)]
+    using stored position
+    by (simp add: units_stored.def let_in.def)
+  then show ?thesis
+    using same placed
+    by (simp add: read_literal_complement)
+qed
+
+/// When the units of the other variables of a clause are recorded, a
+/// literal of another variable has reason `0`.
+lemma units_recorded_member:
+  assumes recorded: units_recorded rs v ls = True
+      and member: k ∈ ls
+      and apart: variable k ≠ v
+    shows default 0 (Array.get rs (variable k)) = 0
+using recorded member
+proof (induct ls)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons m rest)
+  show ?case
+    using Cons.IH Cons.prems apart
+    by (cases (k = m); auto)
+qed
+
+/// The reason clause of a trail literal explains it.
+lemma explains_reason:
+  assumes kept: trail_invariant s
+      and below: q < assigned s
+      and placed: trail_at s q = l
+      and reasoned: reason_of s (variable l) = r
+      and clause: 2 ≤ r
+    shows explains s r q
+proof -
+  have causal: reasons_causal s
+    using kept
+    by (simp add: trail_invariant.def)
+  have 2 ≤ reason_of s (variable (trail_at s q))
+    using placed reasoned clause
+    by simp
+  then have explains s (reason_of s (variable (trail_at s q))) q
+    using causal below
+    by (simp add: reasons_causal.def)
+  then show ?thesis
+    using placed reasoned
+    by simp
+qed
+
+/// **The other literals of the reason clause of a trail literal fail, and
+/// their variables differ from the literal's**: each records an earlier
+/// position than the literal's own.
+lemma reason_other_fails:
+  assumes kept: trail_invariant s
+      and below: q < assigned s
+      and placed: trail_at s q = l
+      and reasoned: reason_of s (variable l) = r
+      and clause: 2 ≤ r
+      and member: k ∈ Arena.literals (arena s) r
+      and other: k ≠ l
+    shows Trail.value s k = Fails ∧ variable k ≠ variable l
+proof -
+  have explained: explains s r q
+    by (rule explains_reason[OF kept below placed reasoned clause])
+  have failing: Trail.value s k = Fails
+    using explained member other placed
+    by (simp add: explains.def reason_propagates.def)
+  have earlier: position_of s (variable k) < q
+    using explained member other placed
+    by (simp add: explains.def)
+  have own: position_of s (variable (trail_at s q)) = q
+    using kept below
+    by (simp add: trail_invariant.def levels_recorded.def)
+  have variable k ≠ variable l
+    using earlier own placed
+    by auto
+  then show ?thesis
+    using failing
+    by simp
+qed
+
+/// At the root level every literal with a value is a root literal: its
+/// variable is on the trail, whose literals are recorded at levels up to the
+/// current one.
+lemma root_level_of:
+  assumes consistent: trail_consistent s
+      and recorded: levels_recorded s
+      and root: level s = 0
+      and set: Trail.value s k ≠ Unassigned
+    shows level_of s (variable k) = 0
+proof -
+  obtain p where position: p < assigned s
+             and same: variable (trail_at s p) = variable k
+    using assigned_on_trail[OF consistent set]
+    by auto
+  have level_of s (variable (trail_at s p)) ≤ level s
+    using recorded position
+    by (simp add: levels_recorded.def)
+  then show ?thesis
+    using same root
+    by simp
+qed
+
+/// **At the root level, once the engine has recorded the units of the other
+/// variables of the reason clause of a trail literal, the complement of each
+/// other literal is a stored unit.**
+lemma reason_units_stored:
+  assumes kept: trail_invariant s
+      and root: level s = 0
+      and stored: units_stored store s
+      and below: q < assigned s
+      and placed: trail_at s q = l
+      and reasoned: reason_of s (variable l) = r
+      and clause: 2 ≤ r
+      and recorded: units_recorded (reasons s) (variable l) (Arena.literals (arena s) r) = True
+      and member: k ∈ Arena.literals (arena s) r
+      and apart: variable k ≠ variable l
+    shows lookup_clause store (unit_of s (variable k)) = Just [negate_literal (read_literal k)]
+proof -
+  have other: k ≠ l
+    using apart
+    by auto
+  have failing: Trail.value s k = Fails
+    using reason_other_fails[OF kept below placed reasoned clause member other]
+    by simp
+  have unreasoned: reason_of s (variable k) = 0
+    using units_recorded_member[OF recorded member apart]
+    by (simp add: reason_of.def)
+  have set: Trail.value s k ≠ Unassigned
+    using failing
+    by simp
+  have consistent: trail_consistent s
+      and levelled: levels_recorded s
+    using kept
+    by (auto simp: trail_invariant.def)
+  show ?thesis
+    by (rule unit_of_failing[OF consistent stored failing root_level_of[OF consistent levelled root set]
+      unreasoned])
+qed
+
+/// Only the trail literal of a variable is on the trail with that variable.
+lemma trail_variable_own:
+  assumes kept: trail_invariant s
+      and below: q < assigned s
+      and placed: trail_at s q = l
+    shows ∀p < assigned s. variable (trail_at s p) = variable l ⇒ trail_at s p = l
+proof -
+  have recorded: ∀p < assigned s. position_of s (variable (trail_at s p)) = p
+    using kept
+    by (simp add: trail_invariant.def levels_recorded.def)
+  have each: trail_at s p = l
+      if earlier: p < assigned s
+     and same: variable (trail_at s p) = variable l for p
+  proof -
+    have position_of s (variable (trail_at s q)) = q
+      using recorded below
+      by simp
+    then have own: position_of s (variable l) = q
+      using placed
+      by simp
+    have position_of s (variable (trail_at s p)) = p
+      using recorded earlier
+      by simp
+    then have p = q
+      using own same
+      by simp
+    then show ?thesis
+      using placed
+      by simp
+  qed
+  show ?thesis
+    using each
+    by blast
+qed
+
+/// Chains of stored units.
+section Chains of units
+
+/// **Stored unit clauses justify any chain of their literals**: a unit clause
+/// contains its literal once and no other literal.
+lemma justified_chain_units:
+  assumes units: ∀p. p ∈ chain ⇒ lookup_clause store (snd p) = Just [fst p]
+    shows justified_chain store derived chain
+using units
+proof (induct chain)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons p older)
+  obtain x i where pair: p = (x, i)
+    by (cases p) auto
+  have stored: lookup_clause store i = Just [x]
+    using Cons.prems pair
+    by auto
+  have head: ∃r. lookup_clause store i = Just r ∧ Count.count x r = 1 ∧
+      ∀k. k ∈ r ⇒ k ≠ x ⇒ k ∈ derived ∨ negate_literal k ∈ [fst q | q ← older]
+    using stored
+    by (witness ([x]); simp)
+  have justified_chain store derived older
+    using Cons.IH Cons.prems
+    by auto
+  then show ?case
+    using head pair
+    by simp
+qed
+
+/// Identifiers of stored unit clauses, one for each variable of a list, are
+/// listed by a chain of the clauses' literals over those variables.
+lemma units_chain:
+  assumes units: ∀w. w ∈ vs ⇒ ∃x. lookup_clause store (f w) = Just [x] ∧ literal_index x = w
+    shows ∃chain. [snd p | p ← chain] = [f w | w ← vs] ∧ [literal_index (fst p) | p ← chain] = vs ∧
+      ∀p. p ∈ chain ⇒ lookup_clause store (snd p) = Just [fst p]
+using units
+proof (induct vs)
+  case Nil
+  show ?case
+    by (witness ([] : list (literal ℕ × ℕ)); simp)
+next
+  case (Cons w rest)
+  obtain chain where listed: [snd p | p ← chain] = [f u | u ← rest]
+                 and indexed: [literal_index (fst p) | p ← chain] = rest
+                 and stored: ∀p. p ∈ chain ⇒ lookup_clause store (snd p) = Just [fst p]
+    using Cons.IH Cons.prems
+    by auto
+  obtain x where found: lookup_clause store (f w) = Just [x]
+             and index: literal_index x = w
+    using Cons.prems
+    by auto
+  show ?case
+    using listed indexed stored found index
+    by (witness ((x, f w) # chain); auto)
+qed
+
+/// Making the complement of a literal true falsifies its unit clause.
+lemma unit_falsified:
+  assumes bound: literal_index x < n
+    shows status (Propagation.value (set_literal (Array.make n Nothing) (negate_literal x))) [x] =
+      Falsified
+proof -
+  let ?a = Propagation.value (set_literal (Array.make n Nothing) (negate_literal x))
+  have literal_value ?a (negate_literal x) = Just True
+    using bound
+    by (simp add: literal_value_set_self)
+  then have literal_value ?a x = Just False
+    by (cases (literal_value ?a x)) auto
+  then show ?thesis
+    by (simp only: status_falsified_iff; auto)
+qed
+
+/// Deriving root units.
+section Deriving root units
+
+/// **The units the engine cites for a root unit form a chain.** At the root
+/// level, with clear marks, the hints the engine logs for the unit clause of
+/// a trail literal whose reason's other variables have recorded units are
+/// the identifiers of a chain of stored unit clauses, oldest first, followed
+/// by the reason; the chain's variables are distinct variables of the engine
+/// other than the literal's, and every other literal of the reason is the
+/// complement of a literal of the chain.
+lemma reason_unit_chain:
+  assumes kept: trail_invariant s
+      and root: level s = 0
+      and clear: marks_clear s
+      and room: variables s ≤ Array.length (marks s)
+      and fit: clauses_fit (arena s) (variables s)
+      and stored: units_stored store s
+      and below: q < assigned s
+      and placed: trail_at s q = l
+      and reasoned: reason_of s (variable l) = r
+      and clause: 2 ≤ r
+      and recorded: units_recorded (reasons s) (variable l) (Arena.literals (arena s) r) = True
+  obtains chain
+    where snd (unit_hints (units s) (variable l) (marks s) (Arena.literals (arena s) r)
+        [Arena.identifier (arena s) r]) = reverse [snd p | p ← chain] ++ [Arena.identifier (arena s) r]
+      and ∀p. p ∈ chain ⇒ lookup_clause store (snd p) = Just [fst p]
+      and distinct [literal_index (fst p) | p ← chain]
+      and ∀p. p ∈ chain ⇒ literal_index (fst p) < variables s ∧ literal_index (fst p) ≠ variable l
+      and ∀x. x ∈ Proof.decode (Arena.literals (arena s) r) ⇒
+        x = read_literal l ∨ negate_literal x ∈ [fst p | p ← chain]
+proof -
+  let ?a = arena s
+  let ?ls = Arena.literals ?a r
+  have explained: explains s r q
+    by (rule explains_reason[OF kept below placed reasoned clause])
+  have live: r ∈ Layout.references ?a ∧ ¬lift (Arena.garbage ?a r)
+    using explained
+    by (simp add: explains.def reason_propagates.def)
+  have codes: ∀m. m ∈ ?ls ⇒ variable m < variables s
+    using fit live code_below
+    by (simp add: clauses_fit.def; blast)
+  have each_inside: variable m < Array.length (marks s) if member: m ∈ ?ls for m
+  proof -
+    have variable m < variables s
+      using codes member
+      by auto
+    then show ?thesis
+      using room
+      by omega
+  qed
+  have inside: ∀m. m ∈ ?ls ⇒ variable m < Array.length (marks s)
+    using each_inside
+    by blast
+  obtain vs where distinct_vs: distinct vs
+              and members: ∀w. w ∈ vs ⇔ w ≠ variable l ∧ default 0 (Array.get (marks s) w) = 0 ∧
+                (∃m. m ∈ ?ls ∧ variable m = w)
+              and hinted: snd (unit_hints (units s) (variable l) (marks s) ?ls [Arena.identifier ?a r]) =
+                [default 0 (Array.get (units s) w) | w ← vs] ++ [Arena.identifier ?a r]
+    by (rule unit_hints_cited[OF inside])
+  have unit_of_member: lookup_clause store (unit_of s (variable m)) =
+      Just [negate_literal (read_literal m)] ∧ literal_index (negate_literal (read_literal m)) = variable m
+      if member: m ∈ ?ls
+     and apart: variable m ≠ variable l for m
+    using reason_units_stored[OF kept root stored below placed reasoned clause recorded member apart]
+      literal_index_read[of m]
+    by simp
+  have witnessed: ∃x. lookup_clause store (unit_of s w) = Just [x] ∧ literal_index x = w
+      if listed_w: w ∈ vs for w
+  proof -
+    obtain m where member: m ∈ ?ls
+               and named: variable m = w
+               and apart: w ≠ variable l
+      using members listed_w
+      by blast
+    have variable m ≠ variable l
+      using named apart
+      by simp
+    then show ?thesis
+      using unit_of_member[OF member] named
+      by (witness (negate_literal (read_literal m)); simp)
+  qed
+  obtain chain where chained: [snd p | p ← chain] = [unit_of s w | w ← vs]
+                 and indexed: [literal_index (fst p) | p ← chain] = vs
+                 and units: ∀p. p ∈ chain ⇒ lookup_clause store (snd p) = Just [fst p]
+    using units_chain[of vs store (unit_of s)] witnessed
+    by blast
+  have reverse [snd p | p ← reverse chain] = [default 0 (Array.get (units s) w) | w ← vs]
+    using chained reverse_map[of snd (reverse chain)]
+    by (simp add: unit_of.def)
+  then have hints: snd (unit_hints (units s) (variable l) (marks s) ?ls [Arena.identifier ?a r]) =
+      reverse [snd p | p ← reverse chain] ++ [Arena.identifier ?a r]
+    using hinted
+    by simp
+  have reversed_units: ∀p. p ∈ reverse chain ⇒ lookup_clause store (snd p) = Just [fst p]
+    using units
+    by (simp add: member_reverse)
+  have [literal_index (fst p) | p ← reverse chain] = reverse vs
+    using indexed reverse_map[of (λp. literal_index (fst p)) chain]
+    by simp
+  then have distinct_chain: distinct [literal_index (fst p) | p ← reverse chain]
+    using permutation_distinct[OF Permutation.reverse[of vs]] distinct_vs
+    by simp
+  have each_bounded: literal_index (fst p) < variables s ∧ literal_index (fst p) ≠ variable l
+      if member: p ∈ reverse chain for p
+  proof -
+    have literal_index (fst p) ∈ vs
+      using indexed member member_reverse[of p chain]
+      by auto
+    then obtain m where clause_member: m ∈ ?ls
+                    and named: variable m = literal_index (fst p)
+                    and apart: literal_index (fst p) ≠ variable l
+      using members
+      by blast
+    have variable m < variables s
+      using codes clause_member
+      by auto
+    then show ?thesis
+      using named apart
+      by simp
+  qed
+  have bounded: ∀p. p ∈ reverse chain ⇒
+      literal_index (fst p) < variables s ∧ literal_index (fst p) ≠ variable l
+    using each_bounded
+    by blast
+  have each_closed: x = read_literal l ∨ negate_literal x ∈ [fst p | p ← reverse chain]
+      if member: x ∈ Proof.decode ?ls for x
+  proof -
+    obtain m where clause_member: m ∈ ?ls
+               and read: x = read_literal m
+      using member
+      by (auto simp: Proof.decode.def)
+    show ?thesis
+    proof (cases (m = l))
+      case True
+      then show ?thesis
+        using read
+        by simp
+    next
+      case False
+      have apart: variable m ≠ variable l
+        using reason_other_fails[OF kept below placed reasoned clause clause_member False]
+        by simp
+      have listed_m: variable m ∈ vs
+        using members clause_member apart clear
+        by (auto simp: marks_clear.def)
+      have unit_m: lookup_clause store (unit_of s (variable m)) = Just [negate_literal x]
+        using unit_of_member[OF clause_member apart] read
+        by simp
+      have unit_of s (variable m) ∈ [snd p | p ← chain]
+        using chained listed_m
+        by auto
+      then obtain p where in_chain: p ∈ chain
+                      and named: snd p = unit_of s (variable m)
+        by auto
+      have fst p = negate_literal x
+        using units in_chain named unit_m
+        by auto
+      then show ?thesis
+        using in_chain member_reverse[of p chain]
+        by auto
+    qed
+  qed
+  have closed: ∀x. x ∈ Proof.decode ?ls ⇒
+      x = read_literal l ∨ negate_literal x ∈ [fst p | p ← reverse chain]
+    using each_closed
+    by blast
+  show ?thesis
+    by (rule that[OF hints reversed_units distinct_chain bounded closed])
+qed
+
+/// **Reverse unit propagation justifies the unit clause the engine derives
+/// for a root literal, along the hints it logs**, at the root level with
+/// clear marks, from a store holding the root units and the arena's clauses,
+/// once the units of the other variables of the literal's reason are
+/// recorded. The checker's array covers the engine's variables.
+lemma derive_unit_rup:
+  assumes kept: trail_invariant s
+      and root: level s = 0
+      and clear: marks_clear s
+      and room: variables s ≤ Array.length (marks s)
+      and fit: clauses_fit (arena s) (variables s)
+      and stored: units_stored store s
+      and listed: arena_stored store s
+      and below: q < assigned s
+      and placed: trail_at s q = l
+      and reasoned: reason_of s (variable l) = r
+      and clause: 2 ≤ r
+      and recorded: units_recorded (reasons s) (variable l) (Arena.literals (arena s) r) = True
+      and bound: variables s ≤ n
+    shows rup store (Array.make n Nothing) (Proof.decode [l])
+      (snd (unit_hints (units s) (variable l) (marks s) (Arena.literals (arena s) r)
+         [Arena.identifier (arena s) r])) = (True, Array.make n Nothing)
+proof -
+  let ?a = arena s
+  let ?ls = Arena.literals ?a r
+  obtain chain
+    where hinted: snd (unit_hints (units s) (variable l) (marks s) ?ls [Arena.identifier ?a r]) =
+        reverse [snd p | p ← chain] ++ [Arena.identifier ?a r]
+      and units: ∀p. p ∈ chain ⇒ lookup_clause store (snd p) = Just [fst p]
+      and distinct_chain: distinct [literal_index (fst p) | p ← chain]
+      and limited: ∀p. p ∈ chain ⇒ literal_index (fst p) < variables s ∧ literal_index (fst p) ≠ variable l
+      and closed_reason: ∀x. x ∈ Proof.decode ?ls ⇒
+        x = read_literal l ∨ negate_literal x ∈ [fst p | p ← chain]
+    by (rule reason_unit_chain[OF kept root clear room fit stored below placed reasoned clause recorded])
+  have explained: explains s r q
+    by (rule explains_reason[OF kept below placed reasoned clause])
+  have live: r ∈ Layout.references ?a ∧ ¬lift (Arena.garbage ?a r) ∧ l ∈ ?ls
+    using explained placed
+    by (simp add: explains.def reason_propagates.def)
+  have l < variables s + variables s
+    using clauses_fit_clause[of ?a (variables s) r] fit live
+    by simp
+  then have pivot_bound: variable l < n
+    using code_below[of l (variables s)] bound
+    by (simp; omega)
+  let ?assignment = set_literal (Array.make n Nothing) (negate_literal (read_literal l))
+  have decoded: Proof.decode [l] = [read_literal l]
+    by (simp add: Proof.decode.def)
+  have falsified: status (Propagation.value ?assignment) (Proof.decode [l]) = Falsified
+    using unit_falsified[of (read_literal l) n] literal_index_read[of l] pivot_bound decoded
+    by simp
+  have justified: justified_chain store (Proof.decode [l]) chain
+    by (rule justified_chain_units[OF units])
+  have each_bounded: literal_index (fst p) < Array.length ?assignment if member: p ∈ chain for p
+  proof -
+    have literal_index (fst p) < variables s
+      using limited member
+      by auto
+    then show ?thesis
+      using bound
+      by (simp; omega)
+  qed
+  have bounded: ∀p. p ∈ chain ⇒ literal_index (fst p) < Array.length ?assignment
+    using each_bounded
+    by blast
+  have apart: ∀p. p ∈ chain ⇒ literal_index (fst p) ∉ [literal_index x | x ← Proof.decode [l]]
+    using limited decoded literal_index_read[of l]
+    by simp
+  obtain stored_clause where conflict: lookup_clause store (Arena.identifier ?a r) = Just stored_clause
+                         and same: ∀x. x ∈ stored_clause ⇔ x ∈ Proof.decode ?ls
+    using arena_stored_members[of store s r] listed live
+    by auto
+  have closed: ∀x. x ∈ stored_clause ⇒ x ∈ Proof.decode [l] ∨ negate_literal x ∈ [fst p | p ← chain]
+    using closed_reason decoded same
+    by simp
+  have rup store (Array.make (Array.length ?assignment) Nothing) (Proof.decode [l])
+      (reverse [snd p | p ← chain] ++ [Arena.identifier ?a r]) =
+      (True, Array.make (Array.length ?assignment) Nothing)
+    by (rule justified_chain_rup[OF falsified justified distinct_chain bounded apart conflict closed])
+  then show ?thesis
+    using hinted
+    by simp
+qed
+
+/// **The log of an engine is checked** against a problem's clauses over `n`
+/// variables, with the store `store`, when it replays to the store, the next
+/// identifier is the store's length, every variable has an entry for its
+/// unit, the store holds the root units and the arena's live clauses, and
+/// those clauses carry distinct identifiers.
+def checked_log : ℕ → cnf ℕ → clause_store → solver τ γ → prop where
+  checked_log n clauses store s =
+    replays n clauses (log s) store ∧ next_id s = Array.length store ∧
+      variables s ≤ Array.length (units s) ∧ units_stored store s ∧ arena_stored store s ∧
+      identifiers_apart (arena s)
+
+/// **Backtracking keeps the log checked when the levels are ordered**,
+/// with the same store: it keeps the log, the arena and the records of the
+/// trail literals it keeps, which lie before the start of the next level.
+lemma checked_log_backtrack:
+  assumes checked: checked_log n clauses store s
+      and ordered: levels_ordered s
+    shows checked_log n clauses store (backtrack s k)
+proof (cases (k < level s))
+  case True
+  let ?t = backtrack s k
+  have current: Suc k ≤ level s
+    using True
+    by omega
+  have started: level_start s (Suc k) ≤ assigned s
+    by (rule level_start_assigned[OF ordered current])
+  have identifiers: next_id ?t = next_id s ∧ units ?t = units s
+    by (simp add: backtrack.def let_in.def if_distrib[of next_id] if_distrib[of units])
+  have fields: trail ?t = trail s ∧ assigned ?t = level_start s (Suc k) ∧ variables ?t = variables s
+    using backtrack_fields[OF True]
+    by simp
+  have records: levels ?t = levels s ∧ reasons ?t = reasons s
+    using backtrack_records[OF True]
+    by simp
+  have stored: units_stored store s
+    using checked
+    by (simp add: checked_log.def)
+  have each: lookup_clause store (unit_of ?t (variable (trail_at ?t q))) = Just [read_literal (trail_at ?t q)]
+      if below: q < assigned ?t
+     and root: level_of ?t (variable (trail_at ?t q)) = 0
+     and unreasoned: reason_of ?t (variable (trail_at ?t q)) = 0 for q
+  proof -
+    have early: q < level_start s (Suc k)
+      using below fields
+      by simp
+    have inside: q < assigned s
+      using early started
+      by omega
+    show ?thesis
+      using stored inside root unreasoned identifiers fields records
+      by (simp add: units_stored.def let_in.def trail_at.def level_of.def reason_of.def unit_of.def)
+  qed
+  have stored_t: units_stored store ?t
+    using each
+    by (simp add: units_stored.def let_in.def)
+  show ?thesis
+    using checked identifiers fields stored_t backtrack_arena[of s k]
+    by (simp add: checked_log.def arena_stored.def)
+next
+  case False
+  have level s ≤ k
+    using False
+    by omega
+  then show ?thesis
+    using checked backtrack_above
+    by simp
+qed
+
+/// **Backtracking keeps the log checked**, with the same store: it keeps
+/// the root units stored ([`units_stored_backtrack_keeping`]) and keeps the
+/// log, the next identifier, the unit records, the variables and the arena.
+lemma checked_log_backtrack_keeping:
+  assumes checked: checked_log n clauses store s
+      and kept: trail_invariant s
+    shows checked_log n clauses store (backtrack_keeping s k)
+proof -
+  have stored: units_stored store (backtrack_keeping s k)
+    using units_stored_backtrack_keeping[OF kept] checked
+    by (simp add: checked_log.def)
+  show ?thesis
+    using checked stored backtrack_keeping_units[of s k] backtrack_keeping_frame[of s k]
+    by (simp add: checked_log.def arena_stored.def)
+qed
+
+/// **Deriving the unit clause of a root literal keeps the log checked**, at
+/// the root level with clear marks, once the units of the other variables of
+/// the literal's reason are recorded and the checker's array covers the
+/// engine's variables: the derivation is justified by reverse unit
+/// propagation, so the log replays to the store with the unit clause added
+/// under the next identifier, which the engine records as the literal's unit.
+theorem derive_unit_checked:
+  assumes checked: checked_log n clauses store s
+      and kept: trail_invariant s
+      and root: level s = 0
+      and clear: marks_clear s
+      and room: variables s ≤ Array.length (marks s)
+      and fit: clauses_fit (arena s) (variables s)
+      and below: q < assigned s
+      and placed: trail_at s q = l
+      and reasoned: reason_of s (variable l) = r
+      and clause: 2 ≤ r
+      and recorded: units_recorded (reasons s) (variable l) (Arena.literals (arena s) r) = True
+      and bound: variables s ≤ n
+    shows checked_log n clauses (Array.push store (Just [read_literal l])) (derive_unit s l r)
+proof -
+  let ?t = derive_unit s l r
+  let ?store = Array.push store (Just [read_literal l])
+  let ?hints = snd (unit_hints (units s) (variable l) (marks s) (Arena.literals (arena s) r)
+    [Arena.identifier (arena s) r])
+  have replayed: replays n clauses (log s) store
+   and fresh: next_id s = Array.length store
+   and entries: variables s ≤ Array.length (units s)
+   and stored: units_stored store s
+   and listed: arena_stored store s
+    using checked
+    by (auto simp: checked_log.def)
+  have justified: rup store (Array.make n Nothing) (Proof.decode [l]) ?hints = (True, Array.make n Nothing)
+    by (rule derive_unit_rup[OF kept root clear room fit stored listed below placed reasoned clause recorded
+      bound])
+  have decoded: Proof.decode [l] = [read_literal l]
+    by (simp add: Proof.decode.def)
+  have logged: log ?t = Proof.add_derived (log s) (Array.length store) [l] ?hints
+    using fresh
+    by (simp add: derive_unit_updates)
+  have replays n clauses (Proof.add_derived (log s) (Array.length store) [l] ?hints)
+      (Array.push store (Just (Proof.decode [l])))
+    by (rule add_derived_replays[OF replayed justified])
+  then have replayed_t: replays n clauses (log ?t) ?store
+    using logged decoded
+    by simp
+  have counted: next_id ?t = Array.length ?store ∧ variables ?t ≤ Array.length (units ?t)
+    using fresh entries
+    by (simp add: derive_unit_updates)
+  have explained: explains s r q
+    by (rule explains_reason[OF kept below placed reasoned clause])
+  have live: r ∈ Layout.references (arena s) ∧ ¬lift (Arena.garbage (arena s) r) ∧
+      l ∈ Arena.literals (arena s) r
+    using explained placed
+    by (simp add: explains.def reason_propagates.def)
+  have l < variables s + variables s
+    using clauses_fit_clause[of (arena s) (variables s) r] fit live
+    by simp
+  then have entry: variable l < Array.length (units s)
+    using code_below[of l (variables s)] entries
+    by (simp; omega)
+  have units_t: units_stored ?store ?t
+    by (rule units_stored_derive_unit[OF stored fresh entry trail_variable_own[OF kept below placed]])
+  have listed_t: arena_stored ?store ?t
+    using arena_stored_push[OF listed]
+    by (simp add: arena_stored.def derive_unit_updates)
+  have apart_t: identifiers_apart (arena ?t)
+    using checked
+    by (simp add: checked_log.def derive_unit_updates)
+  show ?thesis
+    using replayed_t counted units_t listed_t apart_t
+    by (simp add: checked_log.def)
+qed

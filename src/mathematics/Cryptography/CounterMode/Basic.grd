@@ -1,0 +1,356 @@
+/// Stateful counter-mode masking with explicit counter exhaustion.
+///
+/// The primitive stream maps a key and a natural counter to one Boolean block.
+/// A concrete block cipher supplies it by encrypting an injectively encoded
+/// counter. Messages are presented as full blocks followed by at most one
+/// nonempty partial block. Encryption returns the public initial counter and
+/// ciphertext blocks, and retains the next unused counter with the same key.
+/// Rejection preserves state. No primitive pseudorandomness is assumed here.
+///
+/// ## Allocation is a public state invariant
+///
+/// Suppose the block width is four bits, the counter limit is eight and the
+/// next unused counter is five. A ten-bit message has chunks of lengths
+/// $4,4,2$: even its final two-bit chunk consumes a whole counter. The request
+/// uses counters $5,6,7$ and leaves the next counter at eight. Another
+/// nonempty request must then fail; an empty request consumes no counters.
+///
+/// ```tikz A partial final chunk still consumes one counter; the next nonempty request is rejected
+/// \begin{tikzpicture}
+///   \node[graded box] (a) at (0,0) {counter $5$\\$4$ message bits};
+///   \node[graded box] (b) at (3.1,0) {counter $6$\\$4$ message bits};
+///   \node[graded box,dashed] (c) at (6.2,0) {counter $7$\\$2$ message bits};
+///   \draw[graded arrow] (a) -- (b);
+///   \draw[graded arrow] (b) -- (c);
+///   \node[graded callout] at (3.1,-1.3) {next counter $=5+3=8$; no wraparound};
+///   \node[graded callout] at (3.1,-2) {rejected allocation leaves the key and counter unchanged};
+/// \end{tikzpicture}
+/// ```
+///
+/// [`fact@counter_admitted_iff`] states the exact framing and capacity test;
+/// [`fact@counter_encrypt_success`] and [`fact@counter_encrypt_reject`] give the two
+/// state transitions. [`fact@consecutive_allocations_disjoint`] explains why
+/// retaining the next counter prevents overlap. This allocation argument is
+/// separate from pseudorandomness of the keyed stream: correct decryption
+/// alone is not a confidentiality theorem.
+theory Cryptography.CounterMode.Basic where
+
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Subtraction
+open import Cryptography.OneTimePad.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+open import Data.Nat.Nat
+open import Data.Product.Basic
+open import Foundations.DecidableEquality
+
+section Block masking
+
+/// XOR a message prefix with exactly the number of pad bits it needs.
+def mask_chunk : list bool → list bool → list bool where
+  mask_chunk pad message = xor_blocks (take (length message) pad) message
+
+/// A long enough pad gives a ciphertext of the original message length.
+lemma mask_chunk_length:
+  assumes fits: length message ≤ length pad
+    shows length (mask_chunk pad message) = length message
+proof -
+  have same: length (take (length message) pad) = length message
+    using length_take[of pad] fits
+    by auto
+  show ?thesis
+    by (simp only: mask_chunk.def; rule xor_blocks_length[OF same])
+qed
+
+/// Prefix masking decrypts by the same actual XOR operation.
+lemma mask_chunk_cancel:
+  assumes fits: length message ≤ length pad
+    shows mask_chunk pad (mask_chunk pad message) = message
+proof -
+  have same: length (take (length message) pad) = length message
+    using length_take[of pad] fits
+    by auto
+  have cipher_length: length (xor_blocks (take (length message) pad) message) = length message
+    by (rule xor_blocks_length[OF same])
+  show ?thesis
+    by (simp only: mask_chunk.def cipher_length; rule xor_blocks_cancel[OF same])
+qed
+
+/// Consume a distinct consecutive counter at each presented message block.
+fun counter_blocks : (ℕ → list bool) → ℕ → list (list bool) → list (list bool) where
+  counter_blocks stream counter [] = [] |
+  counter_blocks stream counter (message # rest) =
+    mask_chunk (stream counter) message # counter_blocks stream (Suc counter) rest
+
+/// The number of consumed counters equals the number of blocks.
+lemma counter_blocks_length [simp]:
+  shows length (counter_blocks stream counter messages) = length messages
+by (induct messages arbitrary: counter) simp
+
+/// Counter masking preserves every block's length when every stream block fits.
+lemma counter_blocks_lengths:
+  assumes blocks: ∀counter. length (stream counter) = width
+      and messages: ∀message. message ∈ chunks ⇒ length message ≤ width
+    shows List.map length (counter_blocks stream counter chunks) = List.map length chunks
+using messages
+by (induct chunks arbitrary: counter)
+  (auto simp: mask_chunk_length blocks)
+
+/// Encryption and decryption agree for every admitted full or partial block.
+theorem counter_blocks_cancel:
+  assumes blocks: ∀counter. length (stream counter) = width
+      and messages: ∀message. message ∈ chunks ⇒ length message ≤ width
+    shows counter_blocks stream counter (counter_blocks stream counter chunks) = chunks
+using messages
+by (induct chunks arbitrary: counter)
+  (auto simp: mask_chunk_length mask_chunk_cancel blocks)
+
+section Public admission and state
+
+/// Canonical block presentation: only the final nonempty chunk may be partial.
+fun valid_chunks : ℕ → list (list bool) → bool where
+  valid_chunks width [] = True |
+  valid_chunks width [message] =
+    conjunction (notb (length message == 0)) (length message - width == 0) |
+  valid_chunks width (message # next # rest) =
+    conjunction (length message == width) (valid_chunks width (next # rest))
+
+/// Every admitted chunk fits the displayed primitive block width.
+lemma valid_chunks_fit:
+  assumes valid: valid_chunks width chunks = True
+    shows ∀message. message ∈ chunks ⇒ length message ≤ width
+using valid
+by (induct width chunks rule: valid_chunks.induct)
+  (auto simp: conjunction.def sub_eq_zero)
+
+/// A fresh allocation must fit below the explicit counter limit.
+def counter_admitted : ℕ → ℕ → ℕ → list (list bool) → bool where
+  counter_admitted width limit counter chunks =
+    conjunction (valid_chunks width chunks) (counter + length chunks - limit == 0)
+
+/// Boolean admission reflects the exact public framing and exhaustion conditions.
+lemma counter_admitted_iff:
+  shows counter_admitted width limit counter chunks = True ⇔
+    valid_chunks width chunks = True ∧ counter + length chunks ≤ limit
+by (auto simp: counter_admitted.def conjunction.def sub_eq_zero)
+
+/// A successful encryption publishes its initial counter and retains the next one.
+def counter_encrypt : ℕ → ℕ → (κ → ℕ → list bool) →
+    κ × ℕ → list (list bool) → bool → maybe (ℕ × list (list bool)) × (κ × ℕ) where
+  counter_encrypt width limit stream state chunks coin =
+    (if counter_admitted width limit (snd state) chunks then
+      (Just (snd state, counter_blocks (stream (fst state)) (snd state) chunks),
+        (fst state, snd state + length chunks))
+      else (Nothing, state))
+
+/// Decryption uses the transmitted initial counter and the same keyed stream.
+def counter_decrypt : (κ → ℕ → list bool) → κ →
+    ℕ × list (list bool) → list (list bool) where
+  counter_decrypt stream key ciphertext =
+    counter_blocks (stream key) (fst ciphertext) (snd ciphertext)
+
+/// Invalid framing or exhausted counter space publicly rejects without state change.
+lemma counter_encrypt_reject:
+  assumes rejected: counter_admitted width limit (snd state) chunks = False
+    shows counter_encrypt width limit stream state chunks coin = (Nothing, state)
+by (simp only: counter_encrypt.def rejected; simp)
+
+/// Admitted inputs have a concrete ciphertext and exact next state.
+lemma counter_encrypt_success:
+  assumes admitted: counter_admitted width limit counter chunks = True
+    shows counter_encrypt width limit stream (key, counter) chunks coin =
+      (Just (counter, counter_blocks (stream key) counter chunks),
+        (key, counter + length chunks))
+by (simp add: counter_encrypt.def admitted)
+
+/// Counter-mode correctness follows from actual block-width correctness.
+theorem counter_encrypt_correct:
+  assumes blocks: ∀key counter. length (stream key counter) = width
+      and admitted: counter_admitted width limit counter chunks = True
+    shows counter_decrypt stream key (counter, counter_blocks (stream key) counter chunks) = chunks
+proof -
+  have valid: valid_chunks width chunks = True
+    using admitted
+    by (simp only: counter_admitted_iff; auto)
+  have fits: ∀message. message ∈ chunks ⇒ length message ≤ width
+    by (rule valid_chunks_fit[OF valid])
+  have stream_width: ∀counter. length (stream key counter) = width
+    using blocks
+    by auto
+  show ?thesis
+    by (simp only: counter_decrypt.def fst_pair snd_pair;
+      rule counter_blocks_cancel[OF stream_width fits])
+qed
+
+/// Every allocated counter is below the declared limit.
+lemma allocated_counter_below_limit:
+  assumes admitted: counter_admitted width limit counter chunks = True
+      and index: offset < length chunks
+    shows counter + offset < limit
+using admitted index
+by (simp only: counter_admitted_iff; arith)
+
+/// Counters from consecutive successful allocations cannot overlap.
+theorem consecutive_allocations_disjoint:
+  assumes first: offset < length chunks
+      and successor: next_counter = counter + length chunks
+    shows counter + offset ≠ next_counter + other_offset
+using first successor
+by arith
+
+/// Injective encoding turns the allocation invariant into distinct cipher inputs.
+corollary encoded_allocations_disjoint:
+  assumes first_admitted: counter_admitted width limit counter chunks = True
+      and second_admitted: counter_admitted width limit next_counter next_chunks = True
+      and first: offset < length chunks
+      and second: other_offset < length next_chunks
+      and successor: next_counter = counter + length chunks
+      and injective: ∀i j. i < limit ⇒ j < limit ⇒ encode i = encode j ⇒ i = j
+    shows encode (counter + offset) ≠ encode (next_counter + other_offset)
+proof -
+  have first_below: counter + offset < limit
+    by (rule allocated_counter_below_limit[OF first_admitted first])
+  have second_below: next_counter + other_offset < limit
+    by (rule allocated_counter_below_limit[OF second_admitted second])
+  show ?thesis
+    using consecutive_allocations_disjoint[OF first successor] injective first_below second_below
+    by iprover
+qed
+
+/// The public bit length counts actual message bits, including a final partial block.
+def counter_message_bits : list (list bool) → ℕ where
+  counter_message_bits chunks = length (concat chunks)
+
+/// A nonempty canonical message has an admitted tail, a bounded head, and
+/// a full head whenever another chunk follows.
+lemma valid_chunks_head:
+  assumes valid: valid_chunks width (message # rest) = True
+    shows valid_chunks width rest = True ∧ length message ≤ width ∧
+      (rest = [] ∨ length message = width)
+using valid
+by (cases rest) (auto simp: conjunction.def sub_eq_zero)
+
+/// With positive block width, every canonical message chunk is nonempty.
+lemma valid_chunks_head_positive:
+  assumes positive: Zero < width
+      and valid: valid_chunks width (message # rest) = True
+    shows Zero < length message
+using positive valid
+by (cases rest) (auto simp: conjunction.def sub_eq_zero; arith)
+
+/// Zero public length means the canonical message is actually empty.
+lemma valid_chunks_zero_bits:
+    fixes width : ℕ
+      and chunks : list (list bool)
+  assumes positive: Zero < width
+      and valid: valid_chunks width chunks = True
+    shows counter_message_bits chunks = Zero ⇔ chunks = []
+proof (cases chunks)
+  case Nil
+  show ?thesis
+    by (simp add: Nil counter_message_bits.def)
+next
+  case (Cons message rest)
+  have admitted: valid_chunks width (message # rest) = True
+    using valid
+    by (simp only: Cons)
+  have head: Zero < length message
+    by (rule valid_chunks_head_positive[OF positive admitted])
+  show ?thesis
+    using head
+    by (simp add: Cons counter_message_bits.def; arith)
+qed
+
+/// Equal public bit lengths determine identical chunk-length layouts.
+/// Thus canonical framing does not leak additional hidden-bit-dependent
+/// boundaries in a left-or-right experiment with this actual size function.
+theorem valid_chunks_equal_shape:
+    fixes width : ℕ
+      and first second : list (list bool)
+  assumes positive: Zero < width
+      and left: valid_chunks width first = True
+      and right: valid_chunks width second = True
+      and same: counter_message_bits first = counter_message_bits second
+    shows List.map length first = List.map length second
+using left right same
+proof (induct first arbitrary: second)
+  case (Nil target)
+  have empty_bits: counter_message_bits [] = Zero
+    by (simp only: counter_message_bits.def concat.simps length.simps)
+  have total: counter_message_bits target = Zero
+    using Nil.prems(3)[symmetric]
+    by (simp only: empty_bits)
+  have target_valid: valid_chunks width target = True
+    by (exact Nil.prems(2))
+  have empty: target = []
+    using total valid_chunks_zero_bits[OF positive target_valid]
+    by iprover
+  show ?case
+    by (simp add: empty)
+next
+  case (Cons message rest)
+  show ?case
+  proof
+       fix target : list (list bool)
+    assume first_valid: valid_chunks width (message # rest) = True
+       and second_valid: valid_chunks width target = True
+       and bit_lengths: counter_message_bits (message # rest) = counter_message_bits target
+    have induction: ∀other. valid_chunks width rest = True ⇒
+        valid_chunks width other = True ⇒ counter_message_bits rest = counter_message_bits other ⇒
+          List.map length rest = List.map length other
+      using Cons.IH
+      by auto
+    have left_head: valid_chunks width rest = True ∧ length message ≤ width ∧
+        (rest = [] ∨ length message = width)
+      by (rule valid_chunks_head[OF first_valid])
+    show List.map length (message # rest) = List.map length target
+    proof (cases target)
+      case Nil
+      have nonempty: counter_message_bits (message # rest) ≠ Zero
+        using first_valid valid_chunks_zero_bits[OF positive, of (message # rest)]
+        by auto
+      show ?thesis
+        using bit_lengths nonempty
+        by (simp add: Nil counter_message_bits.def)
+    next
+      case (Cons other tail)
+      have next_valid: valid_chunks width (other # tail) = True
+        using second_valid
+        by (simp only: Cons.prems)
+      have right_head: valid_chunks width tail = True ∧ length other ≤ width ∧
+          (tail = [] ∨ length other = width)
+        by (rule valid_chunks_head[OF next_valid])
+      have total: length message + counter_message_bits rest =
+          length other + counter_message_bits tail
+        using bit_lengths
+        by (simp only: Cons.prems counter_message_bits.def concat.simps length_append)
+      have left_full: counter_message_bits rest = Zero ∨ length message = width
+        using left_head
+        by (auto simp: counter_message_bits.def)
+      have right_full: counter_message_bits tail = Zero ∨ length other = width
+        using right_head
+        by (auto simp: counter_message_bits.def)
+      have heads: length message = length other
+        using left_head right_head left_full right_full total
+        by (auto; arith)
+      have tails: counter_message_bits rest = counter_message_bits tail
+        using total heads
+        by arith
+      have left_tail: valid_chunks width rest = True
+        using left_head
+        by iprover
+      have right_tail: valid_chunks width tail = True
+        using right_head
+        by iprover
+      have rest_shape: List.map length rest = List.map length tail
+        using induction[of tail] left_tail right_tail tails
+        by iprover
+      show ?thesis
+        using rest_shape heads
+        by (simp only: Cons.prems List.map.simps heads rest_shape)
+    qed
+  qed
+qed

@@ -1,0 +1,701 @@
+/// A 256-bit addition and subtraction routine as fetched leaf code, with its machine words.
+///
+/// [`sum_listing`] adds the 256-bit numbers in X0 to X3 and in X4 to X7 into X8 to X11 by ADDS
+/// on the lowest limbs and ADCS on the three above; [`difference_listing`] subtracts them by SUBS
+/// then SBCS. Each is written in Arm assembly syntax and checked against the 32-bit words that
+/// clang produces for the same text. The routines are run as leaves: the instructions are fetched
+/// from the code the precondition owns by `a64_leaf`, and the run ends at the return target in
+/// the link register.
+///
+/// The limbs are summed by [`add_limbs`] from the carry flag the routine starts with, which
+/// ADDS ignores and SUBS replaces by one. One call of `backchain` with the rules of
+/// [`theory@Language.AArch64.ProgramLogic.Symbolic`] and the flag-setting rules of
+/// [`theory@Language.AArch64.ProgramLogic.Instructions.AddSubtract.Fields`] proves the whole chain
+/// of four instructions. The theorems [`ResourceHeap.sum256_fetched_leaf`] and
+/// [`ResourceHeap.difference256_fetched_leaf`] state the results as numbers in registers
+/// ([`theory@Language.AArch64.Examples.Bignum.Number`]), hiding the limbs: X8 to X11 hold the sum
+/// modulo 2^256 with the carry out in the carry flag, or the difference plus 2^256 modulo 2^256
+/// with the carry flag the complement of the borrow.
+theory Language.AArch64.Examples.Bignum.Leaf where
+
+open import Algebra.Numeral
+open import Algebra.Separation.Basic
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Product.Basic
+open import Data.Word.Automation
+open import Data.Word.Bit
+open import Data.Word.Bitwise
+open import Data.Word.Field
+open import Data.Word.Limbs
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.Assembly.Arithmetic.Basic
+open import Language.AArch64.Assembly.Arithmetic.Carry.Basic
+open import Language.AArch64.Assembly.Evaluation
+open import Language.AArch64.Assembly.Instruction
+open import Language.AArch64.Assembly.Register.Encoding
+open import Language.AArch64.Assembly.Register.Operands
+open import Language.AArch64.Assembly.Syntax.Instruction
+open import Language.AArch64.Examples.Bignum.Flags
+open import Language.AArch64.Examples.Bignum.Number
+open import Language.AArch64.ProgramLogic.Carry
+open import Language.AArch64.ProgramLogic.Fetch.Execute
+open import Language.AArch64.ProgramLogic.Fetch.Leaf
+open import Language.AArch64.ProgramLogic.Fetch.Program
+open import Language.AArch64.ProgramLogic.Fetch.Return
+open import Language.AArch64.ProgramLogic.Instructions.AddSubtract.Fields
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Symbolic
+open import Language.AArch64.Specification.State.Core
+open import Language.Sail.Basic
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+context includes InstructionSyntax where
+
+  /// The sum of the 256-bit numbers in X0 to X3 and in X4 to X7, modulo 2^256, in X8 to X11: ADDS
+  /// on the lowest limbs and ADCS on the three above, each carrying into the next.
+  def sum_listing : list instruction where
+    sum_listing = [ADDS X8, X0, X4; ADCS X9, X1, X5; ADCS X10, X2, X6; ADCS X11, X3, X7]
+
+  /// The difference of the 256-bit numbers in X0 to X3 and in X4 to X7, modulo 2^256, in X8 to
+  /// X11: SUBS on the lowest limbs and SBCS on the three above, each borrowing from the next.
+  def difference_listing : list instruction where
+    difference_listing = [SUBS X8, X0, X4; SBCS X9, X1, X5; SBCS X10, X2, X6; SBCS X11, X3, X7]
+end
+
+/// The words of the sum listing, as assembled by clang.
+lemma sum_listing_words:
+  shows Data.List.Basic.map unsigned (encode_instructions sum_listing) =
+    [2869166088; 3120889897; 3120955466; 3121021035]
+by (simp only: unsigned_encode_instructions sum_listing.def Data.List.Basic.map.simps
+  instruction_encoding_values list.injective; omega)
+
+/// The words of the difference listing, as assembled by clang.
+lemma difference_listing_words:
+  shows Data.List.Basic.map unsigned (encode_instructions difference_listing) =
+    [3942907912; 4194631721; 4194697290; 4194762859]
+by (simp only: unsigned_encode_instructions difference_listing.def Data.List.Basic.map.simps
+  instruction_encoding_values list.injective; omega)
+
+/// Each listing has four instructions.
+lemma listing_lengths:
+  shows length sum_listing = 4 ∧ length difference_listing = 4
+by (simp add: sum_listing.def difference_listing.def)
+
+/// The fields 0 to 11 decode to the physical registers X0 to X11.
+lemma decode_register_fields:
+  shows decode_zr (0 : word 5) = GPR (register_of 0) ∧
+    decode_zr (1 : word 5) = GPR (register_of 1) ∧ decode_zr (2 : word 5) = GPR (register_of 2) ∧
+    decode_zr (3 : word 5) = GPR (register_of 3) ∧ decode_zr (4 : word 5) = GPR (register_of 4) ∧
+    decode_zr (5 : word 5) = GPR (register_of 5) ∧ decode_zr (6 : word 5) = GPR (register_of 6) ∧
+    decode_zr (7 : word 5) = GPR (register_of 7) ∧ decode_zr (8 : word 5) = GPR (register_of 8) ∧
+    decode_zr (9 : word 5) = GPR (register_of 9) ∧ decode_zr (10 : word 5) = GPR (register_of 10) ∧
+    decode_zr (11 : word 5) = GPR (register_of 11)
+using decode_zr_from_natural[of 0] decode_zr_from_natural[of 1]
+by (repeat split; try (rule decode_zr_numeral; simp); simp)
+
+/// The sum listing, with its operands named by their fields.
+lemma sum_listing_fields:
+  shows sum_listing =
+    [AddSub64 Addition True (decode_zr 8) (decode_zr 0) (decode_zr 4) LogicalLeft 0;
+     CarryArithmetic
+       (mk_carry_instruction True Addition True (decode_zr 9) (decode_zr 1) (decode_zr 5));
+     CarryArithmetic
+       (mk_carry_instruction True Addition True (decode_zr 10) (decode_zr 2) (decode_zr 6));
+     CarryArithmetic
+       (mk_carry_instruction True Addition True (decode_zr 11) (decode_zr 3) (decode_zr 7))]
+using decode_register_fields
+by (simp only: sum_listing.def; simp)
+
+/// The difference listing, with its operands named by their fields.
+lemma difference_listing_fields:
+  shows difference_listing =
+    [AddSub64 Subtraction True (decode_zr 8) (decode_zr 0) (decode_zr 4) LogicalLeft 0;
+     CarryArithmetic
+       (mk_carry_instruction True Subtraction True (decode_zr 9) (decode_zr 1) (decode_zr 5));
+     CarryArithmetic
+       (mk_carry_instruction True Subtraction True (decode_zr 10) (decode_zr 2) (decode_zr 6));
+     CarryArithmetic
+       (mk_carry_instruction True Subtraction True (decode_zr 11) (decode_zr 3) (decode_zr 7))]
+using decode_register_fields
+by (simp only: difference_listing.def; simp)
+
+/// The carry bit of the flags that have only the carry set is set.
+lemma set_carry:
+  shows (2 : word 4)[1 : 1] = (1 : word 1)
+by (rule unsigned_injective; simp)
+
+/// A list of four elements is written out.
+lemma four_limbs:
+    fixes xs : list α
+  assumes counted: length xs = 4
+    shows ∃x0 x1 x2 x3. xs = [x0; x1; x2; x3]
+using counted
+by (cases xs; simp; cases t1; simp; cases t1'; simp; cases t1''; simp)
+
+/// The sum limbs of two numbers given by their limbs, least significant first, added without a
+/// carry in: those that a chain of ADDS then ADCS leaves.
+def sum_limbs : list (word 64) → list (word 64) → list (word 64) × word 4 where
+  sum_limbs xs ys = add_limbs xs ys 0
+
+/// The sum limbs of the limbs of a number and the complemented limbs of another, with a carry in of
+/// one: those that a chain of SUBS then SBCS leaves.
+def difference_limbs : list (word 64) → list (word 64) → list (word 64) × word 4 where
+  difference_limbs xs ys = add_limbs xs (Data.List.Basic.map bitwise_not ys) 2
+
+/// The sum of two four-limb numbers has four limbs.
+lemma sum_limbs_count:
+  assumes x_count: length xs = 4
+      and y_count: length ys = 4
+    shows length (fst (sum_limbs xs ys)) = 4
+proof -
+  have same: length xs = length ys
+    using x_count y_count
+    by simp
+  show ?thesis
+    using add_limbs_length[OF same, of 0] x_count
+    by (simp only: sum_limbs.def)
+qed
+
+/// The difference of two four-limb numbers has four limbs.
+lemma difference_limbs_count:
+  assumes x_count: length xs = 4
+      and y_count: length ys = 4
+    shows length (fst (difference_limbs xs ys)) = 4
+proof -
+  have same: length xs = length (Data.List.Basic.map bitwise_not ys)
+    using x_count y_count
+    by simp
+  show ?thesis
+    using add_limbs_length[OF same, of 2] x_count
+    by (simp only: difference_limbs.def)
+qed
+
+/// The sum limbs of two four-limb numbers, and the carry out above them, hold the sum of the
+/// numbers.
+lemma limbs_sum_four:
+  assumes x_count: length xs = 4
+      and y_count: length ys = 4
+    shows limbs_value (fst (sum_limbs xs ys)) +
+        2 ^ 256 ⋅ unsigned ((snd (sum_limbs xs ys))[1 : 1] : word 1) =
+      limbs_value xs + limbs_value ys
+proof -
+  have same: length xs = length ys
+    using x_count y_count
+    by simp
+  have width: dimension_of (univ : set 64) = 64
+    by simp
+  have carried: unsigned ((0 : word 4)[1 : 1] : word 1) = 0
+    by (simp only: zero_flags_carry; simp)
+  have product: (64 : ℕ) ⋅ 4 = 256
+    by omega
+  have summed: limbs_value (fst (add_limbs xs ys 0)) +
+      2 ^ (64 ⋅ 4) ⋅ unsigned ((snd (add_limbs xs ys 0))[1 : 1] : word 1) =
+      limbs_value xs + limbs_value ys + 0
+    using add_limbs_value[OF same, of 0] carried x_count
+    by (simp only: dimension_size.def width x_count)
+  show ?thesis
+    using summed
+    by (simp only: sum_limbs.def product; omega)
+qed
+
+/// The difference limbs of two four-limb numbers $a$ and $b$, and the carry out above them, hold
+/// $2^{256} + a - b$, as a subtraction does: the carry out is one exactly when nothing is borrowed.
+lemma limbs_difference_four:
+  assumes x_count: length xs = 4
+      and y_count: length ys = 4
+    shows limbs_value (fst (difference_limbs xs ys)) +
+        2 ^ 256 ⋅ unsigned ((snd (difference_limbs xs ys))[1 : 1] : word 1) =
+      2 ^ 256 + limbs_value xs - limbs_value ys
+proof -
+  have same: length xs = length (Data.List.Basic.map bitwise_not ys)
+    using x_count y_count
+    by simp
+  have width: dimension_of (univ : set 64) = 64
+    by simp
+  have product: (64 : ℕ) ⋅ 4 = 256
+    by omega
+  have carried: unsigned ((2 : word 4)[1 : 1] : word 1) = 1
+    by (simp only: set_carry; simp)
+  have summed: limbs_value (fst (add_limbs xs (Data.List.Basic.map bitwise_not ys) 2)) +
+      2 ^ (64 ⋅ 4) ⋅ unsigned
+        ((snd (add_limbs xs (Data.List.Basic.map bitwise_not ys) 2))[1 : 1] : word 1) =
+      limbs_value xs + limbs_value (Data.List.Basic.map bitwise_not ys) + 1
+    using add_limbs_value[OF same, of 2] carried x_count
+    by (simp only: dimension_size.def width x_count)
+  have complement: limbs_value (Data.List.Basic.map bitwise_not ys) + limbs_value ys + 1 =
+      2 ^ (64 ⋅ 4)
+    using limbs_value_complement[where limbs = ys]
+    by (simp only: dimension_size.def width y_count)
+  show ?thesis
+    using summed complement
+    by (simp only: difference_limbs.def product; omega)
+qed
+
+/// The complemented limbs of four limbs are four complemented limbs.
+lemma complement_four:
+  fixes y0 y1 y2 y3 : word 64
+  shows Data.List.Basic.map bitwise_not [y0; y1; y2; y3] = [NOT y0; NOT y1; NOT y2; NOT y3]
+by simp
+
+context ResourceHeap where
+  include NumberNotation
+
+  /// Four sum limbs and the carry out above them that make a total, in registers beside the
+  /// limbs of the numbers that make it, are the total reduced modulo 2^256 and the carry out as
+  /// the quotient, as numbers in registers.
+  lemma limbs_carry_numbers_four:
+    assumes sum_count: length ns = 4
+        and left_count: length xs = 4
+        and left_value: limbs_value xs = a
+        and right_count: length ys = 4
+        and right_value: limbs_value ys = b
+        and carried: limbs_value ns + 2 ^ 256 ⋅ unsigned (flags[1 : 1] : word 1) = total
+      shows limb_registers p [8; 9; 10; 11] ns ⋆ limb_registers q [0; 1; 2; 3] xs ⋆
+          limb_registers r [4; 5; 6; 7] ys ⋆ NZCV ↦[p] flags ⊢
+        X[[8; 9; 10; 11]] ↦[p] (total mod 2 ^ 256) ⋆ X[[0; 1; 2; 3]] ↦[q] a ⋆
+          X[[4; 5; 6; 7]] ↦[r] b ⋆
+          (∃ₐ outgoing. ⌜unsigned (outgoing[1 : 1] : word 1) = total div 2 ^ 256⌝ ⋆
+            NZCV ↦[p] outgoing)
+  proof -
+    have product: (64 : ℕ) ⋅ 4 = 256
+      by omega
+    have places: length ([8; 9; 10; 11] : list (word 5)) = 4
+      by simp
+    have lefts: length xs = length ([0; 1; 2; 3] : list (word 5))
+      using left_count
+      by simp
+    have rights: length ys = length ([4; 5; 6; 7] : list (word 5))
+      using right_count
+      by simp
+    have carried_product: limbs_value ns + 2 ^ (64 ⋅ 4) ⋅ unsigned (flags[1 : 1] : word 1) = total
+      using carried
+      by (simp only: product)
+    show ?thesis
+      using limbs_carry_numbers[where destinations = [8; 9; 10; 11] and lefts = [0; 1; 2; 3]
+        and rights = [4; 5; 6; 7] and k = 4, OF places sum_count lefts left_value rights right_value
+        carried_product]
+      by (simp only: product)
+  qed
+
+  /// The limbs of the two numbers are in X0 to X3 and in X4 to X7, the destination limbs in X8 to
+  /// X11, and the flags are owned exclusively.
+  def wide_state : π → π → π → list (word 64) → list (word 64) → list (word 64) → word 4 →
+      set (machine_resource π) where
+    wide_state full r s xs ys ds nzcv =
+      limb_registers r [0; 1; 2; 3] xs ⋆ limb_registers s [4; 5; 6; 7] ys ⋆
+        limb_registers full [8; 9; 10; 11] ds ⋆ NZCV ↦[full] nzcv
+
+  /// From any destination limbs, ADDS and three ADCS leave the sum limbs of the two numbers in
+  /// X8 to X11, with the flags of the last, and the sources and the link register as they were.
+  lemma sum_chain:
+      fixes H : relation machine_request machine_response
+        and full q r s : π
+        and target x0 x1 x2 x3 y0 y1 y2 y3 d0 d1 d2 d3 : word 64
+        and nzcv : word 4
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full sum_listing
+        (X 30 ↦[q] target ⋆
+          wide_state full r s [x0; x1; x2; x3] [y0; y1; y2; y3] [d0; d1; d2; d3] nzcv)
+        (X 30 ↦[q] target ⋆
+          wide_state full r s [x0; x1; x2; x3] [y0; y1; y2; y3]
+            (fst (sum_limbs [x0; x1; x2; x3] [y0; y1; y2; y3]))
+            (snd (sum_limbs [x0; x1; x2; x3] [y0; y1; y2; y3])))
+    using answers exclusive
+    by (simp only: sum_listing_fields instruction_chain.simps wide_state.def sum_limbs.def
+        add_limbs.simps let_in.def uncurry_eq fst_pair snd_pair zero_flags_carry limb_registers_cons
+        limb_registers_nil;
+      backchain intro: symbolic wp_adds_fields wp_adcs_fields;
+      try (rule field_below_special; word);
+      simp only: Logic.separating_left_unit subset_refl)
+
+  /// From any destination limbs, SUBS and three SBCS leave the difference limbs of the two
+  /// numbers in X8 to X11, with the flags of the last, and the sources and the link register as
+  /// they were.
+  lemma difference_chain:
+      fixes H : relation machine_request machine_response
+        and full q r s : π
+        and target x0 x1 x2 x3 y0 y1 y2 y3 d0 d1 d2 d3 : word 64
+        and nzcv : word 4
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full difference_listing
+        (X 30 ↦[q] target ⋆
+          wide_state full r s [x0; x1; x2; x3] [y0; y1; y2; y3] [d0; d1; d2; d3] nzcv)
+        (X 30 ↦[q] target ⋆
+          wide_state full r s [x0; x1; x2; x3] [y0; y1; y2; y3]
+            (fst (difference_limbs [x0; x1; x2; x3] [y0; y1; y2; y3]))
+            (snd (difference_limbs [x0; x1; x2; x3] [y0; y1; y2; y3])))
+    using answers exclusive
+    by (simp only: difference_listing_fields instruction_chain.simps wide_state.def
+        difference_limbs.def complement_four add_limbs.simps let_in.def uncurry_eq fst_pair
+        snd_pair set_carry limb_registers_cons limb_registers_nil;
+      backchain intro: symbolic wp_subs_fields wp_sbcs_fields;
+      try (rule field_below_special; word);
+      simp only: Logic.separating_left_unit subset_refl)
+
+  /// The run of the sum routine on four-limb numbers, from its entry to the target in X30, leaves
+  /// their sum limbs in X8 to X11 and the code still owned, beside any frame.
+  lemma sum_leaf_limbs:
+      fixes H : relation machine_request machine_response
+        and full p q r s : π
+        and dispatch : word 32 → machine unit
+        and address target : word 64
+        and xs ys olds : list (word 64)
+        and nzcv : word 4
+        and old : bool
+        and rest : set (machine_resource π)
+    assumes answers: answers_choices H
+        and aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and dispatched: all (dispatches dispatch) sum_listing
+        and returning: returns_through H full dispatch
+        and x_count: length xs = 4
+        and y_count: length ys = 4
+        and old_count: length olds = 4
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] leaf_code sum_listing ⋆
+          (X 30 ↦[q] target ⋆ wide_state full r s xs ys olds nzcv) ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 4)
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] leaf_code sum_listing ⋆
+            (X 30 ↦[q] target ⋆
+              wide_state full r s xs ys (fst (sum_limbs xs ys)) (snd (sum_limbs xs ys))) ⋆
+            rest}
+  proof -
+    obtain x0 x1 x2 x3 where xs_shape: xs = [x0; x1; x2; x3]
+      using four_limbs[OF x_count]
+      by blast
+    obtain y0 y1 y2 y3 where ys_shape: ys = [y0; y1; y2; y3]
+      using four_limbs[OF y_count]
+      by blast
+    obtain d0 d1 d2 d3 where olds_shape: olds = [d0; d1; d2; d3]
+      using four_limbs[OF old_count]
+      by blast
+    have chain: instruction_chain H full sum_listing
+        (X 30 ↦[q] target ⋆ wide_state full r s xs ys olds nzcv)
+        (X 30 ↦[q] target ⋆
+          wide_state full r s xs ys (fst (sum_limbs xs ys)) (snd (sum_limbs xs ys)))
+      using sum_chain[OF answers exclusive, of q r s target x0 x1 x2 x3 y0 y1 y2 y3 d0 d1 d2 d3
+        nzcv]
+      by (simp only: xs_shape ys_shape olds_shape)
+    show ?thesis
+      using wp_a64_leaf_program[OF aligned exclusive dispatched chain returning]
+      by (simp only: listing_lengths)
+  qed
+
+  /// The run of the difference routine on four-limb numbers, from its entry to the target in X30,
+  /// leaves their difference limbs in X8 to X11 and the code still owned, beside any frame.
+  lemma difference_leaf_limbs:
+      fixes H : relation machine_request machine_response
+        and full p q r s : π
+        and dispatch : word 32 → machine unit
+        and address target : word 64
+        and xs ys olds : list (word 64)
+        and nzcv : word 4
+        and old : bool
+        and rest : set (machine_resource π)
+    assumes answers: answers_choices H
+        and aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and dispatched: all (dispatches dispatch) difference_listing
+        and returning: returns_through H full dispatch
+        and x_count: length xs = 4
+        and y_count: length ys = 4
+        and old_count: length olds = 4
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] leaf_code difference_listing ⋆
+          (X 30 ↦[q] target ⋆ wide_state full r s xs ys olds nzcv) ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 4)
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] leaf_code difference_listing ⋆
+            (X 30 ↦[q] target ⋆
+              wide_state full r s xs ys (fst (difference_limbs xs ys))
+                  (snd (difference_limbs xs ys))) ⋆
+            rest}
+  proof -
+    obtain x0 x1 x2 x3 where xs_shape: xs = [x0; x1; x2; x3]
+      using four_limbs[OF x_count]
+      by blast
+    obtain y0 y1 y2 y3 where ys_shape: ys = [y0; y1; y2; y3]
+      using four_limbs[OF y_count]
+      by blast
+    obtain d0 d1 d2 d3 where olds_shape: olds = [d0; d1; d2; d3]
+      using four_limbs[OF old_count]
+      by blast
+    have chain: instruction_chain H full difference_listing
+        (X 30 ↦[q] target ⋆ wide_state full r s xs ys olds nzcv)
+        (X 30 ↦[q] target ⋆
+          wide_state full r s xs ys (fst (difference_limbs xs ys))
+            (snd (difference_limbs xs ys)))
+      using difference_chain[OF answers exclusive, of q r s target x0 x1 x2 x3 y0 y1 y2 y3 d0 d1 d2
+        d3 nzcv]
+      by (simp only: xs_shape ys_shape olds_shape)
+    show ?thesis
+      using wp_a64_leaf_program[OF aligned exclusive dispatched chain returning]
+      by (simp only: listing_lengths)
+  qed
+
+  /// A four-limb routine run as a fetched leaf, stated for numbers. If a program takes the limbs
+  /// of two numbers, whatever the destination limbs, to the limbs `operation` computes, with the
+  /// flags it leaves, and these limbs and the carry flag above them hold a total, then run from
+  /// its entry to the target in X30 it leaves in X8 to X11 that total reduced modulo 2^256, in
+  /// the flags the quotient as the carry, and the sources, the code and the link register as they
+  /// were. The numbers in registers hide the limbs.
+  lemma wide_fetched_leaf:
+      fixes H : relation machine_request machine_response
+        and full p q r s : π
+        and dispatch : word 32 → machine unit
+        and address target : word 64
+        and program : list instruction
+        and operation : list (word 64) → list (word 64) → list (word 64) × word 4
+        and nzcv : word 4
+        and a b m total : ℕ
+        and old : bool
+        and rest : set (machine_resource π)
+    assumes leaf: ∀xs ys olds. length xs = 4 ⇒ length ys = 4 ⇒ length olds = 4 ⇒
+          PC ↦[full] address ⋆
+            BranchTaken ↦[full] old ⋆
+            Code[resize address] ↦[p] leaf_code program ⋆
+            (X 30 ↦[q] target ⋆ wide_state full r s xs ys olds nzcv) ⋆ rest ⊢
+          𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 4)
+            {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+              Code[resize address] ↦[p] leaf_code program ⋆
+              (X 30 ↦[q] target ⋆
+                wide_state full r s xs ys (fst (operation xs ys)) (snd (operation xs ys))) ⋆
+              rest}
+        and counted: ∀xs ys. length xs = 4 ⇒ length ys = 4 ⇒ length (fst (operation xs ys)) = 4
+        and valued: ∀xs ys. length xs = 4 ⇒ length ys = 4 ⇒ limbs_value xs = a ⇒
+          limbs_value ys = b ⇒
+          limbs_value (fst (operation xs ys)) +
+            2 ^ 256 ⋅ unsigned ((snd (operation xs ys))[1 : 1] : word 1) = total
+      shows X[[8; 9; 10; 11]] ↦[full] m ⋆ X[[0; 1; 2; 3]] ↦[r] a ⋆ X[[4; 5; 6; 7]] ↦[s] b ⋆
+          NZCV ↦[full] nzcv ⋆ PC ↦[full] address ⋆ BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] leaf_code program ⋆ X 30 ↦[q] target ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 4)
+          {λ_. X[[8; 9; 10; 11]] ↦[full] (total mod 2 ^ 256) ⋆ X[[0; 1; 2; 3]] ↦[r] a ⋆
+            X[[4; 5; 6; 7]] ↦[s] b ⋆
+            (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = total div 2 ^ 256⌝ ⋆
+              NZCV ↦[full] flags) ⋆
+            BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] leaf_code program ⋆ X 30 ↦[q] target ⋆ rest}
+  proof -
+    let ?others = PC ↦[full] address ⋆ BranchTaken ↦[full] old ⋆
+      Code[resize address] ↦[p] leaf_code program ⋆ X 30 ↦[q] target ⋆ rest
+    let ?finished = BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+      Code[resize address] ↦[p] leaf_code program ⋆ X 30 ↦[q] target ⋆ rest
+    have limbs: limb_registers full [8; 9; 10; 11] olds ⋆
+        limb_registers r [0; 1; 2; 3] xs ⋆ limb_registers s [4; 5; 6; 7] ys ⋆
+        NZCV ↦[full] nzcv ⋆ ?others ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 4)
+          {λ_. X[[8; 9; 10; 11]] ↦[full] (total mod 2 ^ 256) ⋆ X[[0; 1; 2; 3]] ↦[r] a ⋆
+            X[[4; 5; 6; 7]] ↦[s] b ⋆
+            (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = total div 2 ^ 256⌝ ⋆
+              NZCV ↦[full] flags) ⋆ ?finished}
+      if old_count: length olds = length ([8; 9; 10; 11] : list (word 5))
+        and old_value: limbs_value olds = m
+        and x_count: length xs = length ([0; 1; 2; 3] : list (word 5))
+        and x_value: limbs_value xs = a
+        and y_count: length ys = length ([4; 5; 6; 7] : list (word 5))
+        and y_value: limbs_value ys = b
+      for olds xs ys : list (word 64)
+    proof -
+      have old_four: length olds = 4
+        using old_count
+        by simp
+      have x_four: length xs = 4
+        using x_count
+        by simp
+      have y_four: length ys = 4
+        using y_count
+        by simp
+      let ?pre = PC ↦[full] address ⋆ BranchTaken ↦[full] old ⋆
+        Code[resize address] ↦[p] leaf_code program ⋆
+        (X 30 ↦[q] target ⋆ wide_state full r s xs ys olds nzcv) ⋆ rest
+      let ?post = BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+        Code[resize address] ↦[p] leaf_code program ⋆
+        (X 30 ↦[q] target ⋆
+            wide_state full r s xs ys (fst (operation xs ys)) (snd (operation xs ys))) ⋆ rest
+      have counted_four: length (fst (operation xs ys)) = 4
+        using counted x_four y_four
+        by blast
+      have valued_total: limbs_value (fst (operation xs ys)) +
+          2 ^ 256 ⋅ unsigned ((snd (operation xs ys))[1 : 1] : word 1) = total
+        using valued x_four y_four x_value y_value
+        by blast
+      have leaf_here: ?pre ⊢ 𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 4)
+          {λ_. ?post}
+        using leaf x_four y_four old_four
+        by blast
+      have numbers: limb_registers full [8; 9; 10; 11] (fst (operation xs ys)) ⋆
+          limb_registers r [0; 1; 2; 3] xs ⋆ limb_registers s [4; 5; 6; 7] ys ⋆
+          NZCV ↦[full] snd (operation xs ys) ⊢
+          X[[8; 9; 10; 11]] ↦[full] (total mod 2 ^ 256) ⋆ X[[0; 1; 2; 3]] ↦[r] a ⋆
+            X[[4; 5; 6; 7]] ↦[s] b ⋆
+            (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = total div 2 ^ 256⌝ ⋆
+              NZCV ↦[full] flags)
+        by (rule limbs_carry_numbers_four[OF counted_four x_four x_value y_four y_value
+          valued_total])
+      have entered: limb_registers full [8; 9; 10; 11] olds ⋆
+          limb_registers r [0; 1; 2; 3] xs ⋆ limb_registers s [4; 5; 6; 7] ys ⋆
+          NZCV ↦[full] nzcv ⋆ ?others ⊢ ?pre
+        by (simp only: wide_state.def Logic.separating_associative
+          Logic.separating_commutative Logic.separating_left_commutative subset_refl)
+      have unpacked: ?post ⊢ (limb_registers full [8; 9; 10; 11] (fst (operation xs ys)) ⋆
+          limb_registers r [0; 1; 2; 3] xs ⋆ limb_registers s [4; 5; 6; 7] ys ⋆
+          NZCV ↦[full] snd (operation xs ys)) ⋆ ?finished
+        by (simp only: wide_state.def Logic.separating_associative
+          Logic.separating_commutative Logic.separating_left_commutative subset_refl)
+      have repacked: (X[[8; 9; 10; 11]] ↦[full] (total mod 2 ^ 256) ⋆
+          X[[0; 1; 2; 3]] ↦[r] a ⋆ X[[4; 5; 6; 7]] ↦[s] b ⋆
+          (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = total div 2 ^ 256⌝ ⋆
+            NZCV ↦[full] flags)) ⋆ ?finished ⊢
+          X[[8; 9; 10; 11]] ↦[full] (total mod 2 ^ 256) ⋆ X[[0; 1; 2; 3]] ↦[r] a ⋆
+            X[[4; 5; 6; 7]] ↦[s] b ⋆
+            (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = total div 2 ^ 256⌝ ⋆
+              NZCV ↦[full] flags) ⋆ ?finished
+        by (simp only: Logic.separating_associative subset_refl)
+      have weaker: ∀u : unit. ?post ⊢ X[[8; 9; 10; 11]] ↦[full] (total mod 2 ^ 256) ⋆
+          X[[0; 1; 2; 3]] ↦[r] a ⋆ X[[4; 5; 6; 7]] ↦[s] b ⋆
+          (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = total div 2 ^ 256⌝ ⋆
+            NZCV ↦[full] flags) ⋆ ?finished
+        by (intro; rule subset_trans[OF unpacked subset_trans[
+          OF Logic.separating_monotone[OF numbers subset_refl] repacked]])
+      show ?thesis
+        by (rule subset_trans[OF entered Logic.program_weakest_consequence[OF leaf_here weaker]])
+    qed
+    show ?thesis
+      by (rule numbers_entailment; intro; rule limbs; assumption)
+  qed
+
+  /// The sum routine placed at an aligned address, with the flag and its code owned, for a
+  /// dispatcher that dispatches its instructions and returns through the link register: the run
+  /// of its four instructions and its return ends at the target in X30 with the code still owned,
+  /// the numbers in X0 to X3 and in X4 to X7 unchanged, their sum reduced modulo 2^256 in X8 to
+  /// X11 and its carry out in the carry flag, beside the same frame.
+  theorem sum256_fetched_leaf:
+      fixes H : relation machine_request machine_response
+        and full p q r s : π
+        and dispatch : word 32 → machine unit
+        and address target : word 64
+        and nzcv : word 4
+        and a b m : ℕ
+        and old : bool
+        and rest : set (machine_resource π)
+    assumes answers: answers_choices H
+        and aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and dispatched: all (dispatches dispatch) sum_listing
+        and returning: returns_through H full dispatch
+      shows X[[8; 9; 10; 11]] ↦[full] m ⋆ X[[0; 1; 2; 3]] ↦[r] a ⋆ X[[4; 5; 6; 7]] ↦[s] b ⋆
+          NZCV ↦[full] nzcv ⋆ PC ↦[full] address ⋆ BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] leaf_code sum_listing ⋆ X 30 ↦[q] target ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 4)
+          {λ_. X[[8; 9; 10; 11]] ↦[full] ((a + b) mod 2 ^ 256) ⋆
+            X[[0; 1; 2; 3]] ↦[r] a ⋆ X[[4; 5; 6; 7]] ↦[s] b ⋆
+            (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = (a + b) div 2 ^ 256⌝ ⋆
+              NZCV ↦[full] flags) ⋆
+            BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] leaf_code sum_listing ⋆ X 30 ↦[q] target ⋆ rest}
+  proof (rule wide_fetched_leaf[where operation = sum_limbs and total = a + b])
+    show ∀xs ys olds. length xs = 4 ⇒ length ys = 4 ⇒ length olds = 4 ⇒
+        PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] leaf_code sum_listing ⋆
+          (X 30 ↦[q] target ⋆ wide_state full r s xs ys olds nzcv) ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 4)
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] leaf_code sum_listing ⋆
+            (X 30 ↦[q] target ⋆
+              wide_state full r s xs ys (fst (sum_limbs xs ys))
+                  (snd (sum_limbs xs ys))) ⋆
+            rest}
+      by (intro; rule sum_leaf_limbs[OF answers aligned exclusive dispatched returning];
+        assumption)
+  next
+    show ∀xs ys. length xs = 4 ⇒ length ys = 4 ⇒ length (fst (sum_limbs xs ys)) = 4
+      by (intro; rule sum_limbs_count; assumption)
+  next
+    show ∀xs ys. length xs = 4 ⇒ length ys = 4 ⇒ limbs_value xs = a ⇒ limbs_value ys = b ⇒
+        limbs_value (fst (sum_limbs xs ys)) +
+          2 ^ 256 ⋅ unsigned ((snd (sum_limbs xs ys))[1 : 1] : word 1) = a + b
+      by (intro; simp only: limbs_sum_four[of xs ys]; omega)
+  qed
+
+  /// The difference routine placed at an aligned address, with the flag and its code owned, for a
+  /// dispatcher that dispatches its instructions and returns through the link register: the run
+  /// of its four instructions and its return ends at the target in X30 with the code still owned,
+  /// the numbers in X0 to X3 and in X4 to X7 unchanged, their difference plus 2^256, reduced
+  /// modulo 2^256, in X8 to X11 and its carry out in the carry flag, the complement of the borrow,
+  /// beside the same frame.
+  theorem difference256_fetched_leaf:
+      fixes H : relation machine_request machine_response
+        and full p q r s : π
+        and dispatch : word 32 → machine unit
+        and address target : word 64
+        and nzcv : word 4
+        and a b m : ℕ
+        and old : bool
+        and rest : set (machine_resource π)
+    assumes answers: answers_choices H
+        and aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and dispatched: all (dispatches dispatch) difference_listing
+        and returning: returns_through H full dispatch
+      shows X[[8; 9; 10; 11]] ↦[full] m ⋆ X[[0; 1; 2; 3]] ↦[r] a ⋆ X[[4; 5; 6; 7]] ↦[s] b ⋆
+          NZCV ↦[full] nzcv ⋆ PC ↦[full] address ⋆ BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] leaf_code difference_listing ⋆ X 30 ↦[q] target ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 4)
+          {λ_. X[[8; 9; 10; 11]] ↦[full] ((2 ^ 256 + a - b) mod 2 ^ 256) ⋆
+            X[[0; 1; 2; 3]] ↦[r] a ⋆ X[[4; 5; 6; 7]] ↦[s] b ⋆
+            (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = (2 ^ 256 + a - b) div 2 ^ 256⌝ ⋆
+              NZCV ↦[full] flags) ⋆
+            BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] leaf_code difference_listing ⋆ X 30 ↦[q] target ⋆ rest}
+  proof (rule wide_fetched_leaf[where operation = difference_limbs and total = 2 ^ 256 + a - b])
+    show ∀xs ys olds. length xs = 4 ⇒ length ys = 4 ⇒ length olds = 4 ⇒
+        PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] leaf_code difference_listing ⋆
+          (X 30 ↦[q] target ⋆ wide_state full r s xs ys olds nzcv) ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 4)
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] leaf_code difference_listing ⋆
+            (X 30 ↦[q] target ⋆
+              wide_state full r s xs ys (fst (difference_limbs xs ys))
+                  (snd (difference_limbs xs ys))) ⋆
+            rest}
+      by (intro; rule difference_leaf_limbs[OF answers aligned exclusive dispatched returning];
+        assumption)
+  next
+    show ∀xs ys. length xs = 4 ⇒ length ys = 4 ⇒ length (fst (difference_limbs xs ys)) = 4
+      by (intro; rule difference_limbs_count; assumption)
+  next
+    show ∀xs ys. length xs = 4 ⇒ length ys = 4 ⇒ limbs_value xs = a ⇒ limbs_value ys = b ⇒
+        limbs_value (fst (difference_limbs xs ys)) +
+          2 ^ 256 ⋅ unsigned ((snd (difference_limbs xs ys))[1 : 1] : word 1) = 2 ^ 256 + a - b
+      by (intro; simp only: limbs_difference_four[of xs ys]; omega)
+  qed
+end

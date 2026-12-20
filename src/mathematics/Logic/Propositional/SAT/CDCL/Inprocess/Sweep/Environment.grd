@@ -1,0 +1,216 @@
+/// The clause neighbourhood of a variable, renumbered as a problem of its
+/// own, for SAT sweeping.
+///
+/// Sweeping (as in CaDiCaL and Kissat) takes the irredundant clauses near a
+/// variable, its *environment*, and asks a small separate solver which
+/// literals and equivalences they imply. Whatever a subset of the
+/// irredundant clauses implies, all of them imply, so the environment may
+/// leave clauses out freely; its answers are lifted back into the engine's
+/// proof.
+///
+/// [`gather_environment`] builds the environment of a variable `v` breadth
+/// first: `v` is its first variable, and each round of expansion takes, for
+/// every variable of the previous round, the clauses listed for its two
+/// literals in the occurrence lists
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Occurrence`]), then
+/// their variables as the next round, up to a depth. A clause is taken only
+/// when it is live, has no literal assigned at the root level and its new
+/// variables keep the environment within its variable limit, and taking
+/// stops at the clause limit. The environment numbers its variables and
+/// clauses in the order taken: environment variable `i` is engine variable
+/// [`engine_variables`]`[i]`, and environment clause `j`, the input clause
+/// `j` of the small solver, is the clause at arena reference
+/// [`clause_references`]`[j]`. Literals translate both ways through these
+/// numbers ([`local_literal`], [`engine_literal`]), as do clause identifiers
+/// ([`engine_identifier`]).
+///
+/// The marks and numbers of the engine's variables and clauses live in a
+/// workspace ([`sweep_workspace`]) made once per round of sweeping and reset
+/// in constant time for each environment, and an environment's vectors are
+/// cleared and reused, so gathering costs time in the size of the
+/// environment.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Sweep.Environment where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+/// Environments and their numbering.
+section Environments
+
+/// The clauses gathered around a variable and their variables, each
+/// numbered in the order taken.
+structure environment = Environment
+  /// The engine variable of each environment variable.
+  engine_variables : Vector.vector ℕ,
+  /// The arena reference of each environment clause.
+  clause_references : Vector.vector ℕ
+
+/// No variables and no clauses.
+def empty_environment : environment where
+  empty_environment = Environment Vector.empty Vector.empty
+
+/// The marks of the engine's variables and clauses taken into the current
+/// environment, and the environment numbers of those variables.
+structure sweep_workspace = SweepWorkspace
+  /// The engine variables taken.
+  taken_variables : Stamp.stamps,
+  /// The environment number of each engine variable taken.
+  environment_numbers : Array.array ℕ,
+  /// The arena references of the clauses taken.
+  taken_clauses : Stamp.stamps
+
+/// The workspace for an engine of `n` variables whose arena ends at `m`.
+def make_sweep_workspace : ℕ → ℕ → sweep_workspace where
+  make_sweep_workspace n m =
+    SweepWorkspace (Stamp.make_stamps n) (Array.make n 0) (Stamp.make_stamps m)
+
+/// The environment literal of the engine literal `l`, whose variable is
+/// taken.
+def local_literal : sweep_workspace → ℕ → ℕ where
+  local_literal w l =
+    (let i = default 0 (Array.get (environment_numbers w) (variable l)) in
+     if is_negative l then negative i else positive i)
+
+/// The engine literal of the environment literal `l`.
+def engine_literal : environment → ℕ → ℕ where
+  engine_literal e l =
+    (let v = default 0 (Vector.get (engine_variables e) (variable l)) in
+     if is_negative l then negative v else positive v)
+
+/// The engine identifier of environment clause `j`.
+def engine_identifier : Arena.arena → environment → ℕ → ℕ where
+  engine_identifier a e j = Arena.identifier a (default 0 (Vector.get (clause_references e) j))
+
+/// Gathering.
+section Gathering
+
+/// Take variable `v` into the environment, unless it is taken already.
+def take_variable : sweep_workspace → environment → ℕ → sweep_workspace × environment where
+  take_variable w e v =
+    (if Stamp.marked (taken_variables w) v then (w, e)
+     else
+       (let k = Vector.size (engine_variables e) in
+        let w1 = with_taken_variables (Stamp.mark (taken_variables w) v) w in
+        let w2 = with_environment_numbers (Array.set (environment_numbers w1) v k) w1 in
+        (w2, with_engine_variables (Vector.push (engine_variables e) v) e)))
+
+/// Among the `count` literals of the clause at `r` from position `k` on,
+/// whether all are unassigned, and how many of their variables are not
+/// taken, added to `fresh`.
+fun survey_from : ℕ → solver τ γ → Arena.arena → Stamp.stamps → ℕ → ℕ → ℕ → bool × ℕ where
+  survey_from Zero _ _ _ _ _ fresh = (True, fresh) |
+  survey_from (Suc count) s a taken r k fresh =
+    (let l = Arena.literal a r k in
+     if notb (value s l == Unassigned) then (False, fresh)
+     else
+       (let more = (if Stamp.marked taken (variable l) then fresh else Suc fresh) in
+        survey_from count s a taken r (Suc k) more))
+
+/// Take the variables of the `count` literals of the clause at `r` from
+/// position `k` on.
+fun take_literals : ℕ → Arena.arena → ℕ → ℕ → sweep_workspace → environment →
+    sweep_workspace × environment where
+  take_literals Zero _ _ _ w e = (w, e) |
+  take_literals (Suc count) a r k w e =
+    (let (w1, e1) = take_variable w e (variable (Arena.literal a r k)) in
+     take_literals count a r (Suc k) w1 e1)
+
+/// Take, among the `count` clauses listed for literal `l` from index `j`
+/// on, each live clause not taken whose literals are unassigned and whose
+/// new variables keep the environment within `most_variables`, while it
+/// has fewer than `most_clauses` clauses.
+fun take_listed : ℕ → solver τ γ → Occurrence.occurrences → ℕ → ℕ → ℕ → ℕ →
+    sweep_workspace → environment → sweep_workspace × environment where
+  take_listed Zero _ _ _ _ _ _ w e = (w, e) |
+  take_listed (Suc count) s lists l j most_clauses most_variables w e =
+    (if most_clauses ≤? Vector.size (clause_references e) then (w, e)
+     else
+       (let a = arena s in
+        let r = Occurrence.occurrence lists l j in
+        let n = Arena.size a r in
+        let skip = Arena.garbage a r || Stamp.marked (taken_clauses w) r in
+        let (unassigned, fresh) =
+          (if skip then (False, 0) else survey_from n s a (taken_variables w) r 0 0) in
+        let fits = Vector.size (engine_variables e) + fresh ≤? most_variables in
+        if unassigned && fits then
+          (let w1 = with_taken_clauses (Stamp.mark (taken_clauses w) r) w in
+           let e1 = with_clause_references (Vector.push (clause_references e) r) e in
+           let (w2, e2) = take_literals n a r 0 w1 e1 in
+           take_listed count s lists l (Suc j) most_clauses most_variables w2 e2)
+        else take_listed count s lists l (Suc j) most_clauses most_variables w e))
+
+/// Expand the `k` environment variables from number `i` on: take the
+/// clauses listed for both literals of each.
+fun expand_from : ℕ → solver τ γ → Occurrence.occurrences → ℕ → ℕ → ℕ → sweep_workspace →
+    environment → sweep_workspace × environment where
+  expand_from Zero _ _ _ _ _ w e = (w, e) |
+  expand_from (Suc k) s lists i most_clauses most_variables w e =
+    (let v = default 0 (Vector.get (engine_variables e) i) in
+     let x = positive v in
+     let y = negative v in
+     let (w1, e1) =
+       take_listed (Occurrence.count lists x) s lists x 0 most_clauses most_variables w e in
+     let (w2, e2) =
+       take_listed (Occurrence.count lists y) s lists y 0 most_clauses most_variables w1 e1 in
+     expand_from k s lists (Suc i) most_clauses most_variables w2 e2)
+
+/// Expand the environment `depth` more rounds, the first from the variables
+/// numbered from `start` on, each round expanding the variables the
+/// previous one took.
+fun expand_rounds : ℕ → solver τ γ → Occurrence.occurrences → ℕ → ℕ → ℕ → sweep_workspace →
+    environment → sweep_workspace × environment where
+  expand_rounds Zero _ _ _ _ _ w e = (w, e) |
+  expand_rounds (Suc depth) s lists start most_clauses most_variables w e =
+    (let finish = Vector.size (engine_variables e) in
+     if finish ≤? start then (w, e)
+     else
+       (let (w1, e1) =
+          expand_from (finish - start) s lists start most_clauses most_variables w e in
+        expand_rounds depth s lists finish most_clauses most_variables w1 e1))
+
+/// The environment of variable `v` to the given depth, with at most
+/// `most_clauses` clauses and `most_variables` variables, reusing the
+/// workspace `w` and the vectors of the environment `e`.
+def gather_environment : solver τ γ → Occurrence.occurrences → sweep_workspace → environment →
+    ℕ → ℕ → ℕ → ℕ → sweep_workspace × environment where
+  gather_environment s lists w e v depth most_clauses most_variables =
+    (let variables_taken = Stamp.reset (taken_variables w) in
+     let clauses_taken = Stamp.reset (taken_clauses w) in
+     let w0 = SweepWorkspace variables_taken (environment_numbers w) clauses_taken in
+     let variables = Vector.clear (engine_variables e) in
+     let e0 = Environment variables (Vector.clear (clause_references e)) in
+     let (w1, e1) = take_variable w0 e0 v in
+     expand_rounds depth s lists 0 most_clauses most_variables w1 e1)
+
+/// The clauses of the environment.
+section Clauses
+
+/// The literal codes, over the environment's variables, of the `k`
+/// environment clauses from number `j` on.
+fun local_clauses_from : ℕ → Arena.arena → sweep_workspace → environment → ℕ →
+    list (list ℕ) where
+  local_clauses_from Zero _ _ _ _ = [] |
+  local_clauses_from (Suc k) a w e j =
+    (let r = default 0 (Vector.get (clause_references e) j) in
+     [local_literal w l | l ← Arena.literals a r] # local_clauses_from k a w e (Suc j))
+
+/// The clauses of the environment as literal codes over its own variables,
+/// in the order taken.
+def local_clauses : Arena.arena → sweep_workspace → environment → list (list ℕ) where
+  local_clauses a w e = local_clauses_from (Vector.size (clause_references e)) a w e 0

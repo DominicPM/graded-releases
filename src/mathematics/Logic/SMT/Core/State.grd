@@ -1,0 +1,418 @@
+/// The state of the core of the SMT engine during the search.
+///
+/// The propositional search drives the core through the callbacks of a
+/// propagator (`Logic.Propositional.SAT.CDCL.Propagator.Basic`), whose
+/// state is an [`engine`]: the [`workspace`] the theory solvers act
+/// through, the E-graph, the theory solvers' state, and the core's own
+/// records. For each node the core records which families it is
+/// registered with ([`registered_with`]), whether it has been
+/// internalised and whether it is an interface term. It keeps the
+/// interface terms in the order they became interface terms
+/// ([`mark_interface`]), so that combining the theories' models visits
+/// them alone, and it records how many nodes of the table it has served
+/// ([`mark_served`]): a node that a theory interns later, in whichever
+/// callback, is internalised when the core next serves the theories. It
+/// counts the equations that the E-graph's explanations derive, towards
+/// their Ackermann lemmas ([`record_derivations`]), and the lemmas that the
+/// theories withheld because the checker's test refused them ([`refuse`]).
+/// Literals that the E-graph or a theory implies wait in a queue until the
+/// search asks for them ([`next_implied`]); each records who implied it
+/// ([`reason_of`]), so that its reason can be produced when conflict
+/// analysis asks. A literal already reported true keeps the reason it has
+/// ([`imply`]).
+/// Requests for the search, clauses with their certificates and variables
+/// to observe, wait in order in a second queue ([`next_request`]), and
+/// decision hints in a third ([`next_hint`]).
+///
+/// The queues of implied literals and hints hold only what is valid at the
+/// current decision level, so backtracking empties them
+/// ([`forget_implied`]); requests are valid at every level and wait until
+/// served. The core also keeps its view of the search's assignment: the
+/// value of each variable reported to it, the variables in the order
+/// reported, the number reported before each open level, and the
+/// variables the search has been asked to observe. The search refuses a
+/// proposal of a literal that is already true or over a variable it does
+/// not observe, so the core skips the first and holds back the second
+/// until the observation has been taken ([`next_implied`]).
+theory Logic.SMT.Core.State where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+import Data.Array.Growth as Growth
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Propagator
+import Logic.SMT.Certificate.Basic as Certificate
+import Logic.SMT.Core.Ackermann as Ackermann
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Engines.
+section Engines
+
+/// The core's records of the nodes.
+structure node_records = Records
+  /// Whether each node is registered with each family, at index
+  /// `7 · t + family.index f`.
+  registrations : Array.array bool,
+  /// Whether each node has been internalised.
+  internalised : Array.array bool,
+  /// Whether each node is an interface term.
+  interface : Array.array bool,
+  /// The interface terms, in the order they became interface terms.
+  interface_terms : Vector.vector ℕ,
+  /// The number of nodes of the table that the core has served; the nodes
+  /// after them were interned since.
+  served : ℕ,
+  /// The counts of the equations that explanations derive
+  /// (`Logic.SMT.Core.Ackermann`).
+  derived : Ackermann.counters,
+  /// The number of lemmas that the theories withheld because the checker's
+  /// test refused them ([`refuse`]): each is a defect of its theory.
+  refused : ℕ
+
+/// The core's queues for the search.
+structure search_queues = Queues
+  /// The implied literals, in order, the first `proposed` of them already
+  /// given to the search.
+  implied : Vector.vector ℕ,
+  /// The number of implied literals given to the search.
+  proposed : ℕ,
+  /// Who implied each literal, by its code: zero for nobody, one for the
+  /// E-graph merging, two for a theory, and $2f + 3$ or $2f + 4$ for the
+  /// E-graph denying an equation because the false equation `f` joins the
+  /// classes of its sides, in order or crossed.
+  reasons : Array.array ℕ,
+  /// The requests for the search made since the last were taken, newest
+  /// first.
+  arriving : list (Propagator.request Certificate.leaf),
+  /// The requests for the search ready to be taken, oldest first.
+  ready : list (Propagator.request Certificate.leaf),
+  /// The decision hints, newest first.
+  hints : list ℕ,
+  /// Whether the current final check, or the propagation since the last
+  /// one, could not conclude.
+  inconclusive : bool
+
+/// The core's view of the search's assignment.
+structure search_view = View
+  /// The value of each variable reported: zero for none, one for true and
+  /// two for false.
+  values : Array.array ℕ,
+  /// The variables reported, in order.
+  reported : Vector.vector ℕ,
+  /// The number of variables reported before each open decision level.
+  marks : Vector.vector ℕ,
+  /// Whether the search has been asked to observe each variable.
+  observing : Array.array bool
+
+/// The state of the core, with theory solver states of type `θ`.
+structure engine θ = Engine
+  /// The workspace: the term table, the variables and the theories'
+  /// requests.
+  work : workspace,
+  /// The E-graph.
+  graph : egraph,
+  /// The theory solvers' state.
+  theories : θ,
+  /// The records of the nodes.
+  records : node_records,
+  /// The queues for the search.
+  queues : search_queues,
+  /// The view of the search's assignment.
+  view : search_view
+
+/// The engine over a term table, with the theory solvers in the state
+/// `s`: nothing internalised, implied, requested or reported.
+def start : table → θ → engine θ where
+  start terms s =
+    Engine (initial terms) empty_graph s
+      (Records Array.empty Array.empty Array.empty Vector.empty (size terms)
+         Ackermann.no_counts Zero)
+      (Queues Vector.empty Zero Array.empty [] [] [] False)
+      (View Array.empty Vector.empty Vector.empty Array.empty)
+
+/// Registrations.
+section Registrations
+
+/// Whether the node `t` is registered with the family `f`.
+def registered_with : engine θ → family → ℕ → bool where
+  registered_with e f t =
+    default False (Array.get (registrations (records e)) (family_count ⋅ t + family.index f))
+
+/// Whether the node `t` has been internalised.
+def is_internalised : engine θ → ℕ → bool where
+  is_internalised e t = default False (Array.get (internalised (records e)) t)
+
+/// Whether the node `t` is an interface term.
+def is_interface : engine θ → ℕ → bool where
+  is_interface e t = default False (Array.get (interface (records e)) t)
+
+/// Record that the node `t` is registered with the family `f`.
+fun register_with : engine θ → family → ℕ → engine θ where
+  register_with
+      (Engine work graph theories
+         (Records registrations internalised interface listed served derived refused) queues view)
+      f t =
+    (let k = family_count ⋅ t + family.index f in
+     let registrations' = Array.set (Growth.cover registrations k False) k True in
+     Engine work graph theories
+       (Records registrations' internalised interface listed served derived refused) queues view)
+
+/// Record that the node `t` has been internalised.
+fun mark_internalised : engine θ → ℕ → engine θ where
+  mark_internalised
+      (Engine work graph theories
+         (Records registrations internalised interface listed served derived refused) queues view)
+      t =
+    (let internalised' = Array.set (Growth.cover internalised t False) t True in
+     Engine work graph theories
+       (Records registrations internalised' interface listed served derived refused) queues view)
+
+/// Record that the node `t`, not yet an interface term, is one, after the
+/// interface terms recorded so far.
+fun mark_interface : engine θ → ℕ → engine θ where
+  mark_interface
+      (Engine work graph theories
+         (Records registrations internalised interface listed served derived refused) queues view)
+      t =
+    (let interface' = Array.set (Growth.cover interface t False) t True in
+     let listed' = Vector.push listed t in
+     Engine work graph theories
+       (Records registrations internalised interface' listed' served derived refused) queues view)
+
+/// Record that the core has served every node of the table.
+fun mark_served : engine θ → engine θ where
+  mark_served
+      (Engine work graph theories
+         (Records registrations internalised interface listed _ derived refused) queues view) =
+    Engine work graph theories
+      (Records registrations internalised interface listed (size (terms work)) derived refused) queues
+      view
+
+/// Count the derivations `ds` of an explanation towards their Ackermann
+/// lemmas under the usual threshold
+/// (`Logic.SMT.Core.Ackermann.count_explanation`): the lemmas that become
+/// due are requested through the workspace, and the core serves them with
+/// the theories' requests.
+fun record_derivations : engine θ → list Ackermann.derivation → engine θ where
+  record_derivations
+      (Engine work graph theories
+         (Records registrations internalised interface listed served derived refused) queues view)
+      ds =
+    (let limit = Ackermann.default_threshold in
+     let (derived', work') = Ackermann.count_explanation derived limit work ds in
+     Engine work' graph theories
+       (Records registrations internalised interface listed served derived' refused) queues view)
+
+/// Count a lemma that a theory withheld because the checker's test refused
+/// it (`Logic.SMT.Core.Workspace.Refused`).
+fun refuse : engine θ → engine θ where
+  refuse
+      (Engine work graph theories
+         (Records registrations internalised interface listed served derived refused) queues view) =
+    Engine work graph theories
+      (Records registrations internalised interface listed served derived (Suc refused)) queues view
+
+/// The view of the assignment.
+section Assignment
+
+/// The value of the variable `v` as reported: zero for none, one for true
+/// and two for false.
+def value_of : engine θ → ℕ → ℕ where
+  value_of e v = default Zero (Array.get (values (view e)) v)
+
+/// Whether the literal `l` has been reported true.
+def reported_true : engine θ → ℕ → bool where
+  reported_true e l = (value_of e (Literal.variable l) == (if Literal.is_negative l then 2 else 1))
+
+/// Whether the search has been asked to observe the variable `v`.
+def is_observing : engine θ → ℕ → bool where
+  is_observing e v = default False (Array.get (observing (view e)) v)
+
+/// Record that the literal `l` was reported true.
+fun report : engine θ → ℕ → engine θ where
+  report (Engine work graph theories records queues (View values reported marks observing)) l =
+    (let v = Literal.variable l in
+     let x = (if Literal.is_negative l then 2 else 1) in
+     let values' = Array.set (Growth.cover values v Zero) v x in
+     Engine work graph theories records queues
+       (View values' (Vector.push reported v) marks observing))
+
+/// Record that a decision level was opened.
+fun open_view : engine θ → engine θ where
+  open_view (Engine work graph theories records queues (View values reported marks observing)) =
+    (let n = Vector.size reported in
+     Engine work graph theories records queues
+       (View values reported (Vector.push marks n) observing))
+
+/// Forget the values of the reported variables from position `i`, at most
+/// `remaining` of them.
+fun forget_from : Array.array ℕ → Vector.vector ℕ → ℕ → ℕ → Array.array ℕ where
+  forget_from values reported i Zero = values |
+  forget_from values reported i (Suc remaining) =
+    (case Vector.get reported i of
+       Nothing ⇒ values
+     | Just v ⇒ forget_from (Array.set values v Zero) reported (Suc i) remaining)
+
+/// Record a return to the decision level `k`: the variables reported above
+/// it are unassigned again.
+fun return_view : engine θ → ℕ → engine θ where
+  return_view (Engine work graph theories records queues (View values reported marks observing)) k =
+    (case Vector.get marks k of
+       Nothing ⇒ Engine work graph theories records queues (View values reported marks observing)
+     | Just m ⇒
+         (let n = Vector.size reported in
+          let values' = forget_from values reported m (n - m) in
+          Engine work graph theories records queues
+            (View values' (Vector.truncate reported m) (Vector.truncate marks k) observing)))
+
+/// Implied literals.
+section Implications
+
+/// Who implied the literal `l`, coded as the queues' `reasons` are.
+def reason_of : engine θ → ℕ → ℕ where
+  reason_of e l = default Zero (Array.get (reasons (queues e)) l)
+
+/// Queue the literal `l`, implied by the source with code `r`, and record
+/// who implied it.
+fun queue_implied : engine θ → ℕ → ℕ → engine θ where
+  queue_implied (Engine work graph theories records
+                   (Queues implied proposed reasons arriving ready hints inconclusive) view) l r =
+    (let reasons' = Array.set (Growth.cover reasons l Zero) l r in
+     Engine work graph theories records
+       (Queues (Vector.push implied l) proposed reasons' arriving ready hints inconclusive) view)
+
+/// Queue the literal `l`, implied by the source with code `r`, unless it
+/// has been reported true. A literal already true keeps the reason it was
+/// implied with first: a later reason may cite literals assigned after it,
+/// against the order on which conflict analysis relies. The reasons of a
+/// literal and of its complement are kept apart, so a conflicting
+/// implication leaves the reason of the literal it contradicts.
+def imply : engine θ → ℕ → ℕ → engine θ where
+  imply e l r = (if reported_true e l then e else queue_implied e l r)
+
+/// Skip the next implied literal.
+fun skip_implied : engine θ → engine θ where
+  skip_implied (Engine work graph theories records
+                  (Queues implied proposed reasons arriving ready hints inconclusive) view) =
+    Engine work graph theories records
+      (Queues implied (Suc proposed) reasons arriving ready hints inconclusive) view
+
+/// The next implied literal to give to the search, if any, at most
+/// `remaining` skipped: literals already true are skipped, and a literal
+/// whose variable the search has not yet been asked to observe waits.
+fun next_implied_from : engine θ → ℕ → engine θ × maybe ℕ where
+  next_implied_from e Zero = (e, Nothing) |
+  next_implied_from e (Suc remaining) =
+    (case Vector.get (implied (queues e)) (proposed (queues e)) of
+       Nothing ⇒ (e, Nothing)
+     | Just l ⇒
+         (if reported_true e l then next_implied_from (skip_implied e) remaining
+          else if is_observing e (Literal.variable l) then (skip_implied e, Just l)
+          else (e, Nothing)))
+
+/// The next implied literal to give to the search, if any.
+def next_implied : engine θ → engine θ × maybe ℕ where
+  next_implied e = next_implied_from e (Vector.size (implied (queues e)) + 1)
+
+/// Forget the queued implied literals and hints, on backtracking.
+fun forget_implied : engine θ → engine θ where
+  forget_implied (Engine work graph theories records
+                    (Queues implied proposed reasons arriving ready hints inconclusive) view) =
+    Engine work graph theories records
+      (Queues (Vector.clear implied) Zero reasons arriving ready [] inconclusive) view
+
+/// Requests and hints.
+section Requests
+
+/// Make a request of the search.
+fun send : engine θ → Propagator.request Certificate.leaf → engine θ where
+  send (Engine work graph theories records
+          (Queues implied proposed reasons arriving ready hints inconclusive) view) r =
+    Engine work graph theories records
+      (Queues implied proposed reasons (r # arriving) ready hints inconclusive) view
+
+/// Record that the search is asked to observe the variables a request
+/// names.
+fun note_request : search_view → Propagator.request Certificate.leaf → search_view where
+  note_request (View values reported marks observing) (Propagator.Observe v) =
+    View values reported marks (Array.set (Growth.cover observing v False) v True) |
+  note_request w r = w
+
+/// Take the oldest request from the queues, if any.
+fun take_request :
+    search_queues → search_queues × maybe (Propagator.request Certificate.leaf) where
+  take_request (Queues implied proposed reasons arriving ready hints inconclusive) =
+    (case ready of
+       [] ⇒
+         (case reverse arriving of
+            [] ⇒ (Queues implied proposed reasons [] [] hints inconclusive, Nothing)
+          | r # rest ⇒ (Queues implied proposed reasons [] rest hints inconclusive, Just r))
+     | r # rest ⇒ (Queues implied proposed reasons arriving rest hints inconclusive, Just r))
+
+/// The oldest request not yet taken, if any; the variables it asks the
+/// search to observe are recorded as observed.
+fun next_request : engine θ → engine θ × maybe (Propagator.request Certificate.leaf) where
+  next_request (Engine work graph theories records queues view) =
+    (let (queues', r) = take_request queues in
+     case r of
+       Nothing ⇒ (Engine work graph theories records queues' view, Nothing)
+     | Just q ⇒ (Engine work graph theories records queues' (note_request view q), Just q))
+
+/// Whether requests wait to be taken.
+def has_requests : engine θ → bool where
+  has_requests e =
+    (case arriving (queues e) of
+       [] ⇒ (case ready (queues e) of [] ⇒ False | _ # _ ⇒ True)
+     | _ # _ ⇒ True)
+
+/// Suggest a decision.
+fun hint : engine θ → ℕ → engine θ where
+  hint (Engine work graph theories records
+          (Queues implied proposed reasons arriving ready hints inconclusive) view) l =
+    Engine work graph theories records
+      (Queues implied proposed reasons arriving ready (l # hints) inconclusive) view
+
+/// The newest decision hint not yet taken, if any.
+fun next_hint : engine θ → engine θ × maybe ℕ where
+  next_hint (Engine work graph theories records
+               (Queues implied proposed reasons arriving ready hints inconclusive) view) =
+    (case hints of
+       [] ⇒
+         (Engine work graph theories records
+            (Queues implied proposed reasons arriving ready [] inconclusive) view, Nothing)
+     | l # rest ⇒
+         (Engine work graph theories records
+            (Queues implied proposed reasons arriving ready rest inconclusive) view, Just l))
+
+/// Record that a final check could not conclude.
+fun give_up : engine θ → engine θ where
+  give_up (Engine work graph theories records
+             (Queues implied proposed reasons arriving ready hints _) view) =
+    Engine work graph theories records
+      (Queues implied proposed reasons arriving ready hints True) view
+
+/// Forget that an earlier final check could not conclude, as a new one
+/// begins: the theories judge the new assignment afresh, and each reports
+/// again what it still cannot conclude.
+fun clear_inconclusive : engine θ → engine θ where
+  clear_inconclusive (Engine work graph theories records
+                        (Queues implied proposed reasons arriving ready hints _) view) =
+    Engine work graph theories records
+      (Queues implied proposed reasons arriving ready hints False) view
+
+/// Whether the current final check could not conclude.
+def is_inconclusive : engine θ → bool where
+  is_inconclusive e = inconclusive (queues e)

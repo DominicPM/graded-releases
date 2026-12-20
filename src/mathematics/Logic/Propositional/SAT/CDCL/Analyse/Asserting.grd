@@ -1,0 +1,1114 @@
+/// The first-UIP clause that the analysis of a conflict learns is asserting.
+///
+/// A clause is asserting at a level ([`asserting`]) when its literals fail
+/// on distinct variables, its first literal is of that level and the others
+/// are of lower levels, so that its first literal is its only one of that
+/// level. While the first-UIP loop reads a clause, each of its literals
+/// whose variable is not seen fails, and the literals learned so far fail
+/// below the current level on distinct seen variables ([`learning`]). A
+/// clause conflicting with the values starts the loop
+/// ([`learning_conflict`]); marking a variable seen, and learning a failing
+/// literal of a lower level, keep these facts ([`learning_set`],
+/// [`learning_push`]), and so does moving on to the reason of a seen trail
+/// literal, whose other literals fail ([`learning_reason`]). The loop stops
+/// at the seen trail literal of the current level of its last pending
+/// variable, whose complement then heads an asserting clause on seen
+/// variables ([`uip_asserting`]). So the loop learns an asserting clause
+/// whenever it succeeds ([`resolve_asserting`]), and so does the analysis
+/// of a conflict ([`analyse_asserting`]). Shrinking keeps the literals
+/// whose variables are not removable, and replaces each block that shrinks
+/// by the complement of a trail literal of that level whose variable was
+/// not seen, so it keeps a clause on seen variables asserting
+/// ([`shrinking`], [`shrink_clause_asserting`]). Minimisation keeps the
+/// first literal and some of the others, in order, so it keeps a clause
+/// asserting ([`asserting_sublist`], [`minimise_asserting`]). Arranging
+/// an asserting clause gives a clause of distinct literals
+/// ([`arrange_asserting_distinct`]) and, above the root level, jumps back
+/// below the asserting level ([`arrange_asserting_jump`]). Marking a
+/// variable seen writes nothing beyond the marks, so they must have room
+/// for every variable. Everything holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Analyse.Asserting where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Sublists
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Minimise
+open import Logic.Propositional.SAT.CDCL.Analyse.Shrink
+open import Logic.Propositional.SAT.CDCL.Analyse.Touched
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+/// Asserting clauses, and the facts that the first-UIP loop keeps.
+section Asserting clauses
+
+/// The clause of the literal `uip` followed by the literals `ls` is
+/// asserting at level `d` in the engine `s`: its literals fail, on
+/// distinct variables, `uip` is of level `d` and the others are of lower
+/// levels, so that `uip` is its only literal of level `d`.
+def asserting : solver τ γ → ℕ → ℕ → list ℕ → prop where
+  asserting s d uip ls =
+    (value s uip = Fails ∧ level_of s (variable uip) = d ∧
+     (∀l. l ∈ ls ⇒ value s l = Fails ∧ level_of s (variable l) < d) ∧
+     distinct [variable m | m ← uip # ls])
+
+/// The variables of the literals `ls` are seen in the marks `ms`.
+def all_seen : Array.array ℕ → list ℕ → prop where
+  all_seen ms ls = (∀l. l ∈ ls ⇒ has (mark_of ms (variable l)) seen = True)
+
+/// Whether a clause is asserting depends only on the values and the levels.
+lemma asserting_same:
+  assumes same: values u = values s ∧ levels u = levels s
+    shows asserting u d uip ls ⇔ asserting s d uip ls
+using same
+by (simp add: asserting.def value.def level_of.def)
+
+/// A clause stays asserting when it keeps its first literal and some of the
+/// others, in order.
+lemma asserting_sublist:
+  assumes asserted: asserting s d uip ls
+      and sub: ks ∈ sublists ls
+    shows asserting s d uip ks
+proof -
+  have whole: uip # ks ∈ sublists (uip # ls)
+    using sub
+    by (simp only: sublists.simps member_append list.member_map; blast)
+  have mapped: [variable m | m ← uip # ks] ∈ sublists [variable m | m ← uip # ls]
+    using whole
+    by (simp only: sublists_map list.member_map; blast)
+  have spread: distinct [variable m | m ← uip # ls]
+    using asserted
+    by (simp add: asserting.def)
+  have distinct [variable m | m ← uip # ks]
+    using distinct_sublists[OF spread] mapped
+    by blast
+  then show ?thesis
+    using asserted member_sublists_member[of ls] sub
+    by (auto simp: asserting.def)
+qed
+
+/// While the first-UIP loop reads the first `n` literals of the clause at
+/// `r`, each of them whose variable is not seen in the marks `ms` fails,
+/// and the learned literals `ls` fail below level `d` on distinct seen
+/// variables.
+def learning : solver τ γ → ℕ → ℕ → ℕ → Array.array ℕ → list ℕ → prop where
+  learning s d r n ms ls =
+    ((∀j. j < n ⇒ has (mark_of ms (variable (Arena.literal (arena s) r j))) seen = False ⇒
+        value s (Arena.literal (arena s) r j) = Fails) ∧
+     (∀l. l ∈ ls ⇒ value s l = Fails ∧ level_of s (variable l) < d) ∧
+     all_seen ms ls ∧ distinct [variable m | m ← ls])
+
+/// Marking a variable seen keeps the facts of the first-UIP loop.
+lemma learning_set:
+  assumes learnt: learning s d r n ms ls
+      and room: v < Array.length ms
+    shows learning s d r n (Array.set ms v seen) ls
+proof -
+  have keeps: has (mark_of (Array.set ms v seen) w) seen = True
+      if marked: has (mark_of ms w) seen = True for w
+    by (rule seen_set_keeps[OF room marked])
+  have unseen: has (mark_of ms w) seen = False
+      if fresh: has (mark_of (Array.set ms v seen) w) seen = False for w
+  proof (cases (has (mark_of ms w) seen))
+    case True
+    show ?thesis
+      using True keeps[of w] fresh
+      by simp
+  next
+    case False
+    show ?thesis
+      using False
+      by simp
+  qed
+  show ?thesis
+    using learnt keeps unseen
+    by (auto simp: learning.def all_seen.def)
+qed
+
+/// Learning a failing literal of a lower level whose variable is not seen,
+/// and marking its variable seen, keeps the facts of the first-UIP loop.
+lemma learning_push:
+  assumes learnt: learning s d r n ms ls
+      and room: variable l < Array.length ms
+      and failing: value s l = Fails
+      and lower: level_of s (variable l) < d
+      and unseen: has (mark_of ms (variable l)) seen = False
+    shows learning s d r n (Array.set ms (variable l) seen) (l # ls)
+proof -
+  have kept: learning s d r n (Array.set ms (variable l) seen) ls
+    by (rule learning_set[OF learnt room])
+  have seen_l: has (mark_of (Array.set ms (variable l) seen) (variable l)) seen = True
+    by (rule seen_set_same[OF room])
+  have fresh: variable m ≠ variable l if member: m ∈ ls for m
+  proof -
+    have has (mark_of ms (variable m)) seen = True
+      using learnt member
+      by (simp add: learning.def all_seen.def)
+    then show ?thesis
+      using unseen
+      by auto
+  qed
+  show ?thesis
+    using kept seen_l fresh failing lower
+    by (auto simp: learning.def all_seen.def list.member_map)
+qed
+
+/// The clause conflicting with the values starts the first-UIP loop: all
+/// its literals fail, and nothing is learned.
+lemma learning_conflict:
+  assumes conflict: conflicting (values s) (arena s) c
+    shows learning s d c (Arena.size (arena s) c) ms []
+proof -
+  have each: value s (Arena.literal (arena s) c j) = Fails
+      if inside: j < Arena.size (arena s) c for j
+  proof -
+    have Arena.literal (arena s) c j ∈ Arena.literals (arena s) c
+      using inside
+      by (auto simp: member_literals)
+    then show ?thesis
+      using conflict
+      by (auto simp: conflicting.def value.def truth_at.def)
+  qed
+  show ?thesis
+    using each
+    by (simp add: learning.def all_seen.def)
+qed
+
+/// Moving on to the reason clause of a seen trail literal's variable keeps
+/// the facts of the first-UIP loop: each other literal of a reason fails.
+lemma learning_reason:
+  assumes kept: trail_invariant s
+      and position: p < assigned s
+      and caused: 2 ≤ reason_of s (variable (trail_at s p))
+      and marked: has (mark_of ms (variable (trail_at s p))) seen = True
+      and learnt: learning s d r n ms ls
+    shows learning s d (reason_of s (variable (trail_at s p)))
+      (Arena.size (arena s) (reason_of s (variable (trail_at s p)))) ms ls
+proof -
+  let ?q = reason_of s (variable (trail_at s p))
+  have causal: reasons_causal s
+    using kept
+    by (simp add: trail_invariant.def)
+  have propagates: reason_propagates s ?q (trail_at s p)
+    using causal position caused
+    by (simp add: reasons_causal.def explains.def)
+  have each: value s (Arena.literal (arena s) ?q j) = Fails
+      if inside: j < Arena.size (arena s) ?q
+      and unseen: has (mark_of ms (variable (Arena.literal (arena s) ?q j))) seen = False for j
+  proof -
+    have member: Arena.literal (arena s) ?q j ∈ Arena.literals (arena s) ?q
+      using inside
+      by (auto simp: member_literals)
+    have other: Arena.literal (arena s) ?q j ≠ trail_at s p
+      using unseen marked
+      by auto
+    show ?thesis
+      using propagates member other
+      by (simp add: reason_propagates.def)
+  qed
+  show ?thesis
+    using learnt each
+    by (simp add: learning.def)
+qed
+
+/// The first-UIP loop learns an asserting clause.
+section First unique implication point
+
+/// A step of the first-UIP loop that learns literal `k` of the clause at
+/// `r`, of a variable not seen and of a level above the root and below the
+/// current one, keeps the facts of the loop once the literal is learned and
+/// its variable marked seen.
+lemma resolve_learn_asserting:
+  assumes resolving: i ≤ assigned s
+      and room: variables s ≤ Array.length (Array.set ms (variable l) seen)
+      and learnt: learning s (level s) r n (Array.set ms (variable l) seen) (l # ls)
+      and reading: (k <? n) = True
+      and raised: (Maybe.default 0 (Array.get (levels s) (variable l)) == 0) = False
+      and unseen: has (mark_of ms (variable l)) seen = False
+      and apart: (Maybe.default 0 (Array.get (levels s) (variable l)) == level s) = False
+      and later: ∀r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1. i1 ≤ assigned s ⇒
+        variables s ≤ Array.length ms1 ⇒ learning s (level s) r1 n1 ms1 ls1 ⇒
+        resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r1 k1 n1 a1
+          i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1 =
+          (ms', t', sts', cns', fs', ls', uip, g', cand', Learned) ⇒
+        asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+      and result: resolve (Suc fuel) (level s) stamp (arena s) (levels s) (reasons s) ps (trail s)
+        r k n above i pending w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+      and named: l = Arena.literal (arena s) r k
+    shows asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+proof -
+  let ?lv = Maybe.default 0 (Array.get (levels s) (variable l))
+  let ?p = Maybe.default 0 (Array.get ps (variable l))
+  let ?c = Maybe.default 0 (Array.get cns ?lv)
+  let ?f = Maybe.default 0 (Array.get fs ?lv)
+  let ?ms = Array.set ms (variable l) seen
+  show ?thesis
+  proof (cases (Maybe.default 0 (Array.get sts ?lv) = stamp))
+    case True
+    have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r
+        (Suc k) n (Suc above) i pending (Suc w) g (l # ls) cand ?ms (Vector.push t (variable l))
+        sts (Array.set cns ?lv (Suc ?c)) (Array.set fs ?lv (minimum ?f ?p)) =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+      using named reading raised unseen apart True result
+      by simp
+    show ?thesis
+      using later resolving room learnt onward
+      by blast
+  next
+    case False
+    have fresh: (Maybe.default 0 (Array.get sts ?lv) == stamp) = False
+      using False
+      by simp
+    have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r
+        (Suc k) n (Suc above) i pending (Suc w) (Suc g) (l # ls) cand ?ms
+        (Vector.push t (variable l)) (Array.set sts ?lv stamp) (Array.set cns ?lv 1)
+        (Array.set fs ?lv ?p) = (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+      using named reading raised unseen apart fresh result
+      by simp
+    show ?thesis
+      using later resolving room learnt onward
+      by blast
+  qed
+qed
+
+/// A step of the first-UIP loop that marks literal `k` of the clause at `r`,
+/// of a variable not of the root level and not seen, keeps the facts of
+/// the loop: the literal fails, and it is pending at the current level or
+/// learned below it.
+lemma resolve_mark_asserting:
+  assumes kept: trail_invariant s
+      and resolving: i ≤ assigned s
+      and room: variables s ≤ Array.length ms
+      and learnt: learning s (level s) r n ms ls
+      and inside: k < n
+      and raised: (Maybe.default 0 (Array.get (levels s) (variable l)) == 0) = False
+      and unseen: has (mark_of ms (variable l)) seen = False
+      and later: ∀r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1. i1 ≤ assigned s ⇒
+        variables s ≤ Array.length ms1 ⇒ learning s (level s) r1 n1 ms1 ls1 ⇒
+        resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r1 k1 n1 a1
+          i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1 =
+          (ms', t', sts', cns', fs', ls', uip, g', cand', Learned) ⇒
+        asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+      and result: resolve (Suc fuel) (level s) stamp (arena s) (levels s) (reasons s) ps (trail s)
+        r k n above i pending w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+      and named: l = Arena.literal (arena s) r k
+    shows asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+proof -
+  let ?lv = Maybe.default 0 (Array.get (levels s) (variable l))
+  let ?ms = Array.set ms (variable l) seen
+  have reading: (k <? n) = True
+    using inside
+    by simp
+  have failing: value s l = Fails
+    using learnt inside unseen named
+    by (simp add: learning.def)
+  have recorded: levels_recorded s
+      and consistent: trail_consistent s
+    using kept
+    by (auto simp: trail_invariant.def)
+  have set: value s l ≠ Unassigned
+    using failing
+    by simp
+  have placed: ?lv ≤ level s
+      and small: variable l < variables s
+    using level_assigned[OF recorded consistent set]
+    by (auto simp: level_of.def)
+  have fits: variable l < Array.length ms
+      and room_1: variables s ≤ Array.length ?ms
+    using small room
+    by auto
+  show ?thesis
+  proof (cases (?lv = level s))
+    case True
+    have nonroot: (level s == 0) = False
+      using raised True
+      by simp
+    have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r
+        (Suc k) n (Suc above) i (Suc pending) w g ls cand ?ms (Vector.push t (variable l)) sts cns
+        fs = (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+      using named reading raised unseen True nonroot result
+      by simp
+    have learnt_1: learning s (level s) r n ?ms ls
+      by (rule learning_set[OF learnt fits])
+    show ?thesis
+      using later resolving room_1 learnt_1 onward
+      by blast
+  next
+    case False
+    have apart: (?lv == level s) = False
+      using False
+      by simp
+    have lower: level_of s (variable l) < level s
+      using placed False
+      by (simp add: level_of.def; omega)
+    have learnt_1: learning s (level s) r n ?ms (l # ls)
+      by (rule learning_push[OF learnt fits failing lower unseen])
+    show ?thesis
+      by (rule resolve_learn_asserting[OF resolving room_1 learnt_1 reading raised unseen apart
+          later result named])
+  qed
+qed
+
+/// A step of the first-UIP loop at literal `k` of the clause at `r`, before
+/// its end, keeps the facts of the loop: it skips a literal of the root
+/// level or of a seen variable, and otherwise marks it.
+lemma resolve_read_asserting:
+  assumes kept: trail_invariant s
+      and resolving: i ≤ assigned s
+      and room: variables s ≤ Array.length ms
+      and learnt: learning s (level s) r n ms ls
+      and inside: k < n
+      and later: ∀r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1. i1 ≤ assigned s ⇒
+        variables s ≤ Array.length ms1 ⇒ learning s (level s) r1 n1 ms1 ls1 ⇒
+        resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r1 k1 n1 a1
+          i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1 =
+          (ms', t', sts', cns', fs', ls', uip, g', cand', Learned) ⇒
+        asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+      and result: resolve (Suc fuel) (level s) stamp (arena s) (levels s) (reasons s) ps (trail s)
+        r k n above i pending w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+    shows asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+proof -
+  let ?l = Arena.literal (arena s) r k
+  let ?lv = Maybe.default 0 (Array.get (levels s) (variable ?l))
+  have reading: (k <? n) = True
+    using inside
+    by simp
+  show ?thesis
+  proof (cases (?lv = 0))
+    case True
+    have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r
+        (Suc k) n above i pending w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+      using reading True result
+      by simp
+    show ?thesis
+      using later resolving room learnt onward
+      by blast
+  next
+    case False
+    have raised: (?lv == 0) = False
+      using False
+      by simp
+    show ?thesis
+    proof (cases (has (mark_of ms (variable ?l)) seen))
+      case True
+      have marked: has (mark_of ms (variable ?l)) seen = True
+        using True
+        by simp
+      have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r
+          (Suc k) n (Suc above) i pending w g ls cand ms t sts cns fs =
+          (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+        using reading raised marked result
+        by simp
+      show ?thesis
+        using later resolving room learnt onward
+        by blast
+    next
+      case False
+      have unseen: has (mark_of ms (variable ?l)) seen = False
+        using False
+        by simp
+      show ?thesis
+        by (rule resolve_mark_asserting[OF kept resolving room learnt inside raised unseen later
+            result]; simp)
+    qed
+  qed
+qed
+
+/// The first-UIP loop stops at its last pending variable, that of a seen
+/// trail literal of the current level, with an asserting clause: the
+/// complement of that literal followed by the learned literals.
+lemma uip_asserting:
+  assumes kept: trail_invariant s
+      and position: p < assigned s
+      and marked: has (mark_of ms (variable (trail_at s p))) seen = True
+      and current: level_of s (variable (trail_at s p)) = level s
+      and learnt: learning s (level s) r n ms ls
+    shows asserting s (level s) (complement (trail_at s p)) ls ∧
+      all_seen ms (complement (trail_at s p) # ls)
+proof -
+  have consistent: trail_consistent s
+    using kept
+    by (simp add: trail_invariant.def)
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have code: trail_at s p < variables s + variables s
+      and holding: value s (trail_at s p) = Holds
+    using trail_at_holds[OF consistent position]
+    by auto
+  have failing: value s (complement (trail_at s p)) = Fails
+    using value_complement[OF agree code] holding
+    by simp
+  have same: variable (complement (trail_at s p)) = variable (trail_at s p)
+    using complement_code
+    by simp
+  have apart: variable m ≠ variable (trail_at s p) if member: m ∈ ls for m
+  proof -
+    have level_of s (variable m) < level s
+      using learnt member
+      by (simp add: learning.def)
+    then show ?thesis
+      using current
+      by auto
+  qed
+  show ?thesis
+    using failing same current learnt apart marked
+    by (auto simp: asserting.def all_seen.def learning.def list.member_map)
+qed
+
+/// A step of the first-UIP loop at the trail literal `l` below position
+/// `i`, of a seen variable of the current level that is neither the last
+/// nor the only pending one, keeps the facts of the loop: it learns a
+/// clause only by moving on to the reason of that variable, a clause whose
+/// literals other than `l` fail.
+lemma resolve_reason_asserting:
+  assumes kept: trail_invariant s
+      and position: i - 1 < assigned s
+      and room: variables s ≤ Array.length ms
+      and learnt: learning s (level s) r n ms ls
+      and finished: n ≤ k
+      and nonzero: (i == 0) = False
+      and met: (has (mark_of ms (variable l)) seen &&
+          (Maybe.default 0 (Array.get (levels s) (variable l)) == level s)) = True
+      and waiting: (pending == 0) = False
+      and several: (pending == 1) = False
+      and later: ∀r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1. i1 ≤ assigned s ⇒
+        variables s ≤ Array.length ms1 ⇒ learning s (level s) r1 n1 ms1 ls1 ⇒
+        resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r1 k1 n1 a1
+          i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1 =
+          (ms', t', sts', cns', fs', ls', uip, g', cand', Learned) ⇒
+        asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+      and result: resolve (Suc fuel) (level s) stamp (arena s) (levels s) (reasons s) ps (trail s)
+        r k n above i pending w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+      and named: l = Maybe.default 0 (Array.get (trail s) (i - 1))
+    shows asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+proof -
+  let ?q = Maybe.default 0 (Array.get (reasons s) (variable l))
+  show ?thesis
+  proof (cases (?q = 0 ∨ ?q = 1))
+    case True
+    have ⊥
+      using True named finished nonzero met waiting several result
+      by (cases (?q = 0); simp add: compare_less.def)
+    then show ?thesis
+      by blast
+  next
+    case False
+    have unknown: (?q == 0) = False
+        and unexplained: (?q == 1) = False
+      using False
+      by auto
+    have caused: 2 ≤ ?q
+      using False
+      by omega
+    have placed: trail_at s (i - 1) = l
+      using named
+      by (simp add: trail_at.def)
+    have seen_l: has (mark_of ms (variable l)) seen = True
+      using met
+      by (cases (has (mark_of ms (variable l)) seen); simp)
+    have marked: has (mark_of ms (variable (trail_at s (i - 1)))) seen = True
+      using placed seen_l
+      by simp
+    have caused_p: 2 ≤ reason_of s (variable (trail_at s (i - 1)))
+      using placed caused
+      by (simp add: reason_of.def)
+    have learnt_q: learning s (level s) ?q (Arena.size (arena s) ?q) ms ls
+      using placed learning_reason[OF kept position caused_p marked learnt]
+      by (simp add: reason_of.def)
+    have lowered: i - 1 ≤ assigned s
+      using position
+      by auto
+    have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) ?q 0
+        (Arena.size (arena s) ?q) 0 (i - 1) (pending - 1) w g ls
+        (if pending + w + 1 == above then r else cand) ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+      using named finished nonzero met waiting several unknown unexplained result
+      by (simp add: compare_less.def)
+    show ?thesis
+      using later lowered room learnt_q onward
+      by blast
+  qed
+qed
+
+/// A step of the first-UIP loop at the trail literal `l` below position
+/// `i`, of a seen variable of the current level, keeps the facts of the
+/// loop: it stops with an asserting clause when `l` is that of the last
+/// pending variable, the unique implication point, and otherwise moves on
+/// to the reason of that variable.
+lemma resolve_current_asserting:
+  assumes kept: trail_invariant s
+      and position: i - 1 < assigned s
+      and room: variables s ≤ Array.length ms
+      and learnt: learning s (level s) r n ms ls
+      and finished: n ≤ k
+      and nonzero: (i == 0) = False
+      and met: (has (mark_of ms (variable l)) seen &&
+          (Maybe.default 0 (Array.get (levels s) (variable l)) == level s)) = True
+      and later: ∀r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1. i1 ≤ assigned s ⇒
+        variables s ≤ Array.length ms1 ⇒ learning s (level s) r1 n1 ms1 ls1 ⇒
+        resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r1 k1 n1 a1
+          i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1 =
+          (ms', t', sts', cns', fs', ls', uip, g', cand', Learned) ⇒
+        asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+      and result: resolve (Suc fuel) (level s) stamp (arena s) (levels s) (reasons s) ps (trail s)
+        r k n above i pending w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+      and named: l = Maybe.default 0 (Array.get (trail s) (i - 1))
+    shows asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+proof (cases (pending = 0))
+  case True
+  have ⊥
+    using named finished nonzero met True result
+    by (simp add: compare_less.def)
+  then show ?thesis
+    by blast
+next
+  case False
+  have waiting: (pending == 0) = False
+    using False
+    by simp
+  show ?thesis
+  proof (cases (pending = 1))
+    case True
+    have ended: ms = ms' ∧ ls = ls' ∧ complement l = uip
+      using named finished nonzero met waiting True result
+      by (simp add: compare_less.def)
+    have seen_l: has (mark_of ms (variable l)) seen = True
+        and current_l: Maybe.default 0 (Array.get (levels s) (variable l)) = level s
+      using met
+      by (cases (has (mark_of ms (variable l)) seen); simp)
+    have placed: trail_at s (i - 1) = l
+      using named
+      by (simp add: trail_at.def)
+    have marked: has (mark_of ms (variable (trail_at s (i - 1)))) seen = True
+        and current: level_of s (variable (trail_at s (i - 1))) = level s
+      using placed seen_l current_l
+      by (auto simp: level_of.def)
+    show ?thesis
+      using placed ended uip_asserting[OF kept position marked current learnt]
+      by simp
+  next
+    case False
+    have several: (pending == 1) = False
+      using False
+      by simp
+    show ?thesis
+      by (rule resolve_reason_asserting[OF kept position room learnt finished nonzero met waiting
+          several later result named])
+  qed
+qed
+
+/// A step of the first-UIP loop past the end of the clause at `r` keeps the
+/// facts of the loop: from position `i` within the trail, it walks back
+/// past the trail literals that are not seen at the current level, and
+/// otherwise goes on from a seen trail literal of the current level.
+lemma resolve_trail_asserting:
+  assumes kept: trail_invariant s
+      and resolving: i ≤ assigned s
+      and room: variables s ≤ Array.length ms
+      and learnt: learning s (level s) r n ms ls
+      and finished: n ≤ k
+      and later: ∀r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1. i1 ≤ assigned s ⇒
+        variables s ≤ Array.length ms1 ⇒ learning s (level s) r1 n1 ms1 ls1 ⇒
+        resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r1 k1 n1 a1
+          i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1 =
+          (ms', t', sts', cns', fs', ls', uip, g', cand', Learned) ⇒
+        asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+      and result: resolve (Suc fuel) (level s) stamp (arena s) (levels s) (reasons s) ps (trail s)
+        r k n above i pending w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+    shows asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+proof (cases (i = 0))
+  case True
+  have ⊥
+    using finished True result
+    by (simp add: compare_less.def)
+  then show ?thesis
+    by blast
+next
+  case False
+  let ?l = Maybe.default 0 (Array.get (trail s) (i - 1))
+  let ?m = mark_of ms (variable ?l)
+  let ?lv = Maybe.default 0 (Array.get (levels s) (variable ?l))
+  have nonzero: (i == 0) = False
+    using False
+    by simp
+  have position: i - 1 < assigned s
+      and lowered: i - 1 ≤ assigned s
+    using resolving False
+    by auto
+  show ?thesis
+  proof (cases (has ?m seen && (?lv == level s)))
+    case False
+    have passed: (has ?m seen && (?lv == level s)) = False
+      using False
+      by simp
+    have onward: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r k n
+        above (i - 1) pending w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+      using finished nonzero passed result
+      by (simp add: compare_less.def)
+    show ?thesis
+      using later lowered room learnt onward
+      by blast
+  next
+    case True
+    have met: (has ?m seen && (?lv == level s)) = True
+      using True
+      by simp
+    show ?thesis
+      by (rule resolve_current_asserting[OF kept position room learnt finished nonzero met later
+          result]; simp)
+  qed
+qed
+
+/// The first-UIP loop at the current level, from a position within the
+/// trail, reading a clause whose literals of variables not seen fail,
+/// learns an asserting clause on seen variables when it succeeds, provided
+/// the marks have room for every variable.
+lemma resolve_asserting:
+  assumes kept: trail_invariant s
+      and resolving: i ≤ assigned s
+      and room: variables s ≤ Array.length ms
+      and learnt: learning s (level s) r n ms ls
+      and resolved: resolve fuel (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r k
+        n above i pending w g ls cand ms t sts cns fs =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+    shows asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+using resolving room learnt resolved
+proof (induct fuel arbitrary: r k n above i pending w g ls cand ms t sts cns fs)
+  case (Zero r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1)
+  then show ?case
+    by auto
+next
+  case (Suc fuel1 r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1)
+  have resolving_1: i1 ≤ assigned s
+      and room_1: variables s ≤ Array.length ms1
+      and learnt_1: learning s (level s) r1 n1 ms1 ls1
+      and resolved_1: resolve (Suc fuel1) (level s) stamp (arena s) (levels s) (reasons s) ps
+        (trail s) r1 k1 n1 a1 i1 p1 w1 g1 ls1 c1 ms1 t1 sts1 cns1 fs1 =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned)
+    using Suc.prems
+    by auto
+  have later: ∀r2 k2 n2 a2 i2 p2 w2 g2 ls2 c2 ms2 t2 sts2 cns2 fs2. i2 ≤ assigned s ⇒
+      variables s ≤ Array.length ms2 ⇒ learning s (level s) r2 n2 ms2 ls2 ⇒
+      resolve fuel1 (level s) stamp (arena s) (levels s) (reasons s) ps (trail s) r2 k2 n2 a2 i2
+        p2 w2 g2 ls2 c2 ms2 t2 sts2 cns2 fs2 =
+        (ms', t', sts', cns', fs', ls', uip, g', cand', Learned) ⇒
+      asserting s (level s) uip ls' ∧ all_seen ms' (uip # ls')
+    using Suc.IH
+    by blast
+  show ?case
+  proof (cases (k1 < n1))
+    case True
+    show ?thesis
+      by (rule resolve_read_asserting[OF kept resolving_1 room_1 learnt_1 True later resolved_1])
+  next
+    case False
+    have finished: n1 ≤ k1
+      using False
+      by omega
+    show ?thesis
+      by (rule resolve_trail_asserting[OF kept resolving_1 room_1 learnt_1 finished later
+          resolved_1])
+  qed
+qed
+
+/// Analysing a conflict on a clause at `c` that conflicts with the values
+/// learns, when it succeeds, an asserting clause on variables seen in the
+/// marks of the analysis: the complement of the unique implication point,
+/// the only literal of the current level, followed by failing literals of
+/// lower levels, on distinct variables. The marks must have room for every
+/// variable.
+theorem analyse_asserting:
+  assumes kept: trail_invariant s
+      and conflict: conflicting (values s) (arena s) c
+      and room: variables s ≤ Array.length (marks s)
+      and analysed: analyse s c = (u, clause, g, cand, Learned)
+    shows ∃uip ls. clause = uip # ls ∧ asserting s (level s) uip ls ∧ all_seen (marks u) clause
+proof -
+  obtain m t sts cns fs ls uip g' cand' need where
+      resolved: resolve (assigned s + Arena.limit (arena s) + 2) (level s)
+        (Suc (conflicts (counts s))) (arena s) (levels s) (reasons s) (positions s) (trail s) c 0
+        (Arena.size (arena s) c) 0 (assigned s) 0 0 1 [] 0 (marks s) (touched s) (level_stamps s)
+        (level_counts s) (level_firsts s) = (m, t, sts, cns, fs, ls, uip, g', cand', need)
+    by (rule resolve_outcome)
+  have result: u = with_analysis m t sts cns fs s ∧ clause = uip # ls ∧ need = Learned
+    using analysed analyse_result[OF resolved]
+    by simp
+  have zero: need = Learned
+    using result
+    by simp
+  have succeeded: resolve (assigned s + Arena.limit (arena s) + 2) (level s)
+      (Suc (conflicts (counts s))) (arena s) (levels s) (reasons s) (positions s) (trail s) c 0
+      (Arena.size (arena s) c) 0 (assigned s) 0 0 1 [] 0 (marks s) (touched s) (level_stamps s)
+      (level_counts s) (level_firsts s) = (m, t, sts, cns, fs, ls, uip, g', cand', Learned)
+    using resolved
+    by (simp only: zero)
+  have resolving: assigned s ≤ assigned s
+    by simp
+  have learnt: learning s (level s) c (Arena.size (arena s) c) (marks s) []
+    by (rule learning_conflict[OF conflict])
+  have learned: asserting s (level s) uip ls ∧ all_seen m (uip # ls)
+    by (rule resolve_asserting[OF kept resolving room learnt succeeded])
+  have named: clause = uip # ls ∧ marks u = m
+    using result
+    by (simp add: with_analysis.def)
+  show ?thesis
+    using named learned
+    by auto
+qed
+
+/// Shrinking the learned clause keeps it asserting.
+section Shrinking
+
+/// Dropping the literals whose variables are marked removable keeps some of
+/// the others, in order.
+lemma unremoved_sublist:
+  shows unremoved ls ms ∈ sublists ls
+proof (induct ls)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons l rest)
+  show ?case
+  proof (cases (has (mark_of ms (variable l)) removable))
+    case True
+    show ?thesis
+      using True Cons.IH
+      by (simp add: member_append)
+  next
+    case False
+    have named: unremoved (l # rest) ms = l # unremoved rest ms
+      using False
+      by simp
+    show ?thesis
+      using Cons.IH
+      by (simp only: named sublists.simps member_append list.member_map; blast)
+  qed
+qed
+
+/// While the blocks of the literals `ls` after the first of a learned
+/// clause shrink, the literals of `ls` and the new literals `fresh` are
+/// seen in the engine `s`, and the new literals fail below the current
+/// level, on distinct variables apart from those of `ls`.
+def shrinking : solver τ γ → list ℕ → list ℕ → prop where
+  shrinking s ls fresh =
+    (all_seen (marks s) ls ∧ all_seen (marks s) fresh ∧
+     (∀f. f ∈ fresh ⇒ value s f = Fails ∧ level_of s (variable f) < level s) ∧
+     distinct [variable f | f ← fresh] ∧
+     (∀f m. f ∈ fresh ⇒ m ∈ ls ⇒ variable f ≠ variable m))
+
+/// Shrinking the block of a level below the current one keeps the facts of
+/// shrinking, and the room of the marks: a new literal is the complement
+/// of a trail literal of that level, and its variable, not seen before, is
+/// seen afterwards.
+lemma shrink_block_shrinking:
+  assumes kept: trail_invariant s
+      and below: lv < level s
+      and room: variables s ≤ Array.length (marks s)
+      and before: shrinking s ls fresh
+      and shrunk: shrink_block s lv count = (u, found)
+    shows shrinking u ls (if 2 ≤? found then (found - 2) # fresh else fresh) ∧
+      variables u ≤ Array.length (marks u)
+proof -
+  have ordered: levels_ordered s
+      and consistent: trail_consistent s
+      and agree: values_agree s
+    using kept
+    by (auto simp: trail_invariant.def trail_consistent.def)
+  have opened: level_start s (Suc lv) ≤ assigned s
+    using level_start_assigned[OF ordered] below
+    by auto
+  obtain m t where
+      named: u = with_analysis m t (level_stamps s) (level_counts s) (level_firsts s) s
+    by (rule shrink_block_fields[OF shrunk])
+  have same: values u = values s ∧ levels u = levels s ∧ level u = level s ∧
+      variables u = variables s
+    using named
+    by (simp add: with_analysis.def)
+  have marks_kept: keeps_seen (marks s) (marks u)
+    by (rule shrink_block_seen[OF opened shrunk])
+  have room_u: variables u ≤ Array.length (marks u)
+    using room same marks_kept
+    by (simp add: keeps_seen.def)
+  have carried: shrinking u ls fresh
+    using before same marks_kept
+    by (auto simp: shrinking.def all_seen.def keeps_seen.def value.def level_of.def)
+  show ?thesis
+  proof (cases (2 ≤ found))
+    case False
+    show ?thesis
+      using carried room_u False
+      by simp
+  next
+    case True
+    obtain p where position: p < assigned s
+        and named_f: found = complement (trail_at s p) + 2
+        and level: level_of s (variable (trail_at s p)) = lv
+        and unseen: has (mark_of (marks s) (variable (complement (trail_at s p)))) seen = False
+        and after: variable (complement (trail_at s p)) < Array.length (marks s) ⇒
+          has (mark_of (marks u) (variable (complement (trail_at s p)))) seen = True
+      using shrink_block_fresh[OF opened shrunk True]
+      by blast
+    let ?f = complement (trail_at s p)
+    have code: trail_at s p < variables s + variables s
+        and holding: value s (trail_at s p) = Holds
+      using trail_at_holds[OF consistent position]
+      by auto
+    have variable_same: variable ?f = variable (trail_at s p)
+      using complement_code
+      by simp
+    have small: variable (trail_at s p) < variables s
+      using code_below[OF code]
+      by simp
+    have fits: variable ?f < Array.length (marks s)
+      using small room variable_same
+      by omega
+    have failing: value u ?f = Fails
+      using value_complement[OF agree code] holding same
+      by (simp add: value.def)
+    have lower: level_of u (variable ?f) < level u
+      using level below variable_same same
+      by (simp add: level_of.def)
+    have apart: variable ?f ≠ variable g if member: g ∈ fresh ∨ g ∈ ls for g
+      using before member unseen
+      by (auto simp: shrinking.def all_seen.def)
+    have grown: shrinking u ls (?f # fresh)
+      using carried failing after[OF fits] lower apart
+      by (auto simp: shrinking.def all_seen.def list.member_map)
+    show ?thesis
+      using grown room_u True named_f
+      by simp
+  qed
+qed
+
+/// Shrinking the blocks of literals below the current level keeps the facts
+/// of shrinking, the room of the marks, and the values and levels of the
+/// engine.
+lemma shrink_blocks_shrinking:
+  assumes kept: trail_invariant s
+      and lower: ∀l. l ∈ bs ⇒ level_of s (variable l) < level s
+      and room: variables s ≤ Array.length (marks s)
+      and before: shrinking s ls fresh
+      and shrunk: shrink_blocks bs s fresh = (u, fresh')
+    shows shrinking u ls fresh' ∧ values u = values s ∧ levels u = levels s ∧ level u = level s
+using kept lower room before shrunk
+proof (induct bs arbitrary: s fresh)
+  case (Nil s1 fresh1)
+  then show ?case
+    by auto
+next
+  case (Cons l rest s1 fresh1)
+  let ?lv = level_of s1 (variable l)
+  let ?c = Maybe.default 0 (Array.get (level_counts s1) ?lv)
+  let ?first = Maybe.default 0 (Array.get (level_firsts s1) ?lv)
+  let ?p = position_of s1 (variable l)
+  have kept_1: trail_invariant s1
+      and lower_1: ∀m. m ∈ rest ⇒ level_of s1 (variable m) < level s1
+      and below: ?lv < level s1
+      and room_1: variables s1 ≤ Array.length (marks s1)
+      and before_1: shrinking s1 ls fresh1
+      and shrunk_1: shrink_blocks (l # rest) s1 fresh1 = (u, fresh')
+    using Cons.prems
+    by auto
+  show ?case
+  proof (cases ((2 ≤? ?c) && (?p == ?first)))
+    case True
+    have guarded: ((2 ≤? ?c) && (?p == ?first)) = True
+      using True
+      by simp
+    obtain s2 found where block: shrink_block s1 ?lv ?c = (s2, found)
+      by (cases (shrink_block s1 ?lv ?c); auto)
+    let ?fresh = if 2 ≤? found then (found - 2) # fresh1 else fresh1
+    have grown: shrinking s2 ls ?fresh
+        and room_2: variables s2 ≤ Array.length (marks s2)
+      using shrink_block_shrinking[OF kept_1 below room_1 before_1 block]
+      by auto
+    obtain m t where
+        named: s2 = with_analysis m t (level_stamps s1) (level_counts s1) (level_firsts s1) s1
+      by (rule shrink_block_fields[OF block])
+    have kept_2: trail_invariant s2
+      using kept_1 named trail_invariant_same[of s2 s1]
+      by (simp add: with_analysis.def)
+    have lower_2: ∀m. m ∈ rest ⇒ level_of s2 (variable m) < level s2
+      using lower_1 named
+      by (simp add: with_analysis.def level_of.def)
+    have onward: shrink_blocks rest s2 ?fresh = (u, fresh')
+      using guarded block shrunk_1
+      by simp
+    have later: shrinking u ls fresh' ∧ values u = values s2 ∧ levels u = levels s2 ∧
+        level u = level s2
+      using Cons.IH kept_2 lower_2 room_2 grown onward
+      by blast
+    show ?thesis
+      using later named
+      by (simp add: with_analysis.def)
+  next
+    case False
+    have unguarded: ((2 ≤? ?c) && (?p == ?first)) = False
+      using False
+      by simp
+    have onward: shrink_blocks rest s1 fresh1 = (u, fresh')
+      using unguarded shrunk_1
+      by simp
+    show ?thesis
+      using Cons.IH kept_1 lower_1 room_1 before_1 onward
+      by blast
+  qed
+qed
+
+/// Shrinking an asserting clause whose literals after the first are seen
+/// keeps it asserting, when the marks have room for every variable: each
+/// block that shrinks gives way to the complement of a trail literal of its
+/// level whose variable was not seen.
+theorem shrink_clause_asserting:
+  assumes kept: trail_invariant s
+      and asserted: asserting s (level s) uip ls
+      and marked: all_seen (marks s) ls
+      and room: variables s ≤ Array.length (marks s)
+      and shrunk: shrink_clause s (uip # ls) = (u, clause)
+    shows ∃ks. clause = uip # ks ∧ asserting s (level s) uip ks
+proof (cases (in_order ls (levels s) (positions s) (control s)))
+  case False
+  have named: clause = uip # ls
+    using False shrunk
+    by (simp add: shrink_clause.def)
+  show ?thesis
+    using named asserted
+    by blast
+next
+  case True
+  obtain s1 fresh where blocks: shrink_blocks ls s [] = (s1, fresh)
+    by (cases (shrink_blocks ls s []); auto)
+  let ?ks = unremoved ls (marks s1)
+  have named: clause = uip # (?ks ++ fresh)
+    using True blocks shrunk
+    by (simp add: shrink_clause.def)
+  have lower: ∀l. l ∈ ls ⇒ level_of s (variable l) < level s
+    using asserted
+    by (simp add: asserting.def)
+  have start: shrinking s ls []
+    using marked
+    by (simp add: shrinking.def all_seen.def)
+  have after: shrinking s1 ls fresh ∧ values s1 = values s ∧ levels s1 = levels s ∧
+      level s1 = level s
+    by (rule shrink_blocks_shrinking[OF kept lower room start blocks])
+  have kept_part: asserting s (level s) uip ?ks
+    by (rule asserting_sublist[OF asserted unremoved_sublist])
+  have members: m ∈ ls if member: m ∈ ?ks for m
+    using member_sublists_member[of ls m] unremoved_sublist[of ls (marks s1)] member
+    by blast
+  have fresh_facts: ∀f. f ∈ fresh ⇒ value s f = Fails ∧ level_of s (variable f) < level s
+      and spread: distinct [variable f | f ← fresh]
+      and apart: ∀f m. f ∈ fresh ⇒ m ∈ ls ⇒ variable f ≠ variable m
+    using after
+    by (auto simp: shrinking.def value.def level_of.def)
+  have whole: asserting s (level s) uip (?ks ++ fresh)
+    using kept_part fresh_facts spread apart members
+    by (auto simp: asserting.def list.member_map)
+  show ?thesis
+    using named whole
+    by blast
+qed
+
+/// Minimising the learned clause keeps it asserting.
+section Minimisation
+
+/// Minimising an asserting clause keeps it asserting: it keeps the first
+/// literal and some of the others, in order. Minimisation changes only the
+/// fields of the analysis, so the clause is asserting in the resulting
+/// engine too ([`asserting_same`]).
+lemma minimise_asserting:
+  assumes asserted: asserting s d uip ls
+      and minimised: minimise s (uip # ls) = (u, clause)
+    shows ∃ks. clause = uip # ks ∧ asserting s d uip ks
+proof -
+  obtain ks where sub: ks ∈ sublists ls
+      and named: clause = uip # ks
+    using minimise_sublist[OF minimised]
+    by blast
+  show ?thesis
+    using named asserting_sublist[OF asserted sub]
+    by blast
+qed
+
+/// Arranging the learned clause for watching and backjumping.
+section Arranging
+
+/// Arranging an asserting clause gives a clause of distinct literals.
+lemma arrange_asserting_distinct:
+  assumes asserted: asserting s d u ls
+      and arranged: arrange lvs (u # ls) = (clause, jump)
+    shows distinct clause
+proof -
+  have spread: distinct [variable m | m ← u # ls]
+    using asserted
+    by (simp add: asserting.def)
+  have unique: distinct (u # ls)
+    by (rule distinct_of_distinct_map[OF spread])
+  show ?thesis
+    using permutation_distinct[of (u # ls) clause] arrange_permutation[OF arranged] unique
+    by auto
+qed
+
+/// Arranging an asserting clause at a level above the root jumps back below
+/// the asserting level.
+lemma arrange_asserting_jump:
+  assumes asserted: asserting s (level s) u ls
+      and raised: 0 < level s
+      and arranged: arrange (levels s) (u # ls) = (clause, jump)
+    shows jump < level s
+proof (cases ls)
+  case Nil
+  have jump = 0
+    using Nil arranged
+    by (simp add: arrange.def)
+  then show ?thesis
+    using raised
+    by simp
+next
+  case (Cons l more)
+  have split: arrange (levels s) (u # l # more) = (clause, jump)
+    using Cons arranged
+    by simp
+  obtain b where member: b ∈ l # more
+      and jumping: jump = Maybe.default 0 (Array.get (levels s) (variable b))
+    using arrange_highest[OF split]
+    by blast
+  have lower: level_of s (variable b) < level s
+    using asserted member Cons
+    by (auto simp: asserting.def)
+  show ?thesis
+    using lower jumping
+    by (simp add: level_of.def)
+qed

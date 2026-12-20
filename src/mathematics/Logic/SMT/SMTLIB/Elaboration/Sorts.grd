@@ -1,0 +1,384 @@
+/// Sorts: the sorts that SMT-LIB sort expressions denote.
+///
+/// A sort expression is a sort name, which the scope resolves: `Bool`,
+/// `Int`, `Real`, `String` and `RegLan` from the start, and the sorts and
+/// datatypes a script declares as it declares them
+/// (`Logic.SMT.SMTLIB.Elaboration.Scope.initial_scope`). The bit-vector
+/// sort `(_ BitVec n)` has a positive width `n`, and the array sort
+/// `(Array I E)` has the index sort `I` and the element sort `E`. Sorts
+/// nest only through arrays, and only as deeply as a script writes them.
+/// Any other indexed sort, such as a floating-point sort, is outside the
+/// fragment the engine decides.
+///
+/// A sort defined with parameters, `(define-sort S (X…) T)`, is the
+/// template of `T` over its parameters
+/// (`Logic.SMT.SMTLIB.Elaboration.Scope.sort_template`), and the sort
+/// expression `(S A…)` substitutes the templates of the arguments `A…` for
+/// the parameters ([`substitute`]). A sort expression is elaborated into a
+/// template over the parameters in force ([`elaborate_template`]),
+/// recursively on the structure of the expression, since a definition's
+/// template is already elaborated. A parameter shadows a sort name. Outside
+/// a definition there are no parameters, and the template of an
+/// expression is a sort ([`elaborate_sort`]).
+///
+/// A sort constructor `S`, which `(declare-sort S n)` declares with a
+/// positive arity `n`, makes `(S A…)` with `n` arguments the template of
+/// an application. A command gives each application in its sort
+/// expressions a sort, those within its arguments first
+/// ([`instantiate_sort`]). Before it runs, a command does the same for the
+/// sorts that its terms write in qualified identifiers `(as f S)` and in
+/// the variables `(x S)` of quantifiers
+/// (`Logic.SMT.SMTLIB.Elaboration.Terms.Basic.instantiate_qualified`), so
+/// that a term finds every sort it writes. These instances are created
+/// between commands, while no declaration of datatypes is under way, so an
+/// instance of a parametric datatype is numbered after every datatype
+/// declared before it, and no declaration's numbers move.
+theory Logic.SMT.SMTLIB.Elaboration.Sorts where
+
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.Sum.Basic as Sum
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Datatypes.Signature
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Scope
+open import Logic.SMT.SMTLIB.SExpression
+open import Logic.SMT.SMTLIB.Token
+import Logic.SMT.Terms.Operator as Operator
+open import Logic.SMT.Terms.Sort
+
+/// Templates.
+section Templates
+
+/// The template with the templates `args` substituted for its parameters,
+/// if each parameter has one.
+fun substitute : list sort_template → sort_template → maybe sort_template where
+  substitute args (Parameter i) = nth args i |
+  substitute _ (Fixed t) = Just (Fixed t) |
+  substitute args (ArrayTemplate i e) =
+    (let element = substitute args e in
+     Maybe.bind (substitute args i) (λi'. Maybe.map (ArrayTemplate i') element)) |
+  substitute args (Applied x ts) =
+    Maybe.map (Applied x) (all_present (List.map (substitute args) ts))
+
+/// The sort of a template in which no parameter occurs, if the scope has
+/// given each application of a sort constructor in it a sort.
+fun template_sort : scope → sort_template → maybe sort where
+  template_sort _ (Parameter _) = Nothing |
+  template_sort _ (Fixed t) = Just t |
+  template_sort s (ArrayTemplate i e) =
+    (let element = template_sort s e in
+     Maybe.bind (template_sort s i) (λa. Maybe.map (ArraySort a) element)) |
+  template_sort s (Applied x ts) =
+    Maybe.bind (all_present (List.map (template_sort s) ts)) (instance_of s x)
+
+/// The applications of sort constructors in a template, each with the
+/// templates of its arguments, those within its arguments first.
+fun applications : sort_template → list (list ℕ × list sort_template) where
+  applications (Parameter _) = [] |
+  applications (Fixed _) = [] |
+  applications (ArrayTemplate i e) = applications i ++ applications e |
+  applications (Applied x ts) = concat (List.map applications ts) ++ [(x, ts)]
+
+/// The position of a name in a list of names, if it occurs.
+fun name_position : list (list ℕ) → list ℕ → maybe ℕ where
+  name_position [] _ = Nothing |
+  name_position (y # ys) x =
+    (if y == x then Just Zero else Maybe.map Suc (name_position ys x))
+
+/// Instances.
+section Instances
+
+/// The scope in which `f` has given each application of a list, in order,
+/// a sort, when the templates of its arguments have sorts.
+def give_sorts : (scope → list ℕ → list sort → scope) → scope →
+    list (list ℕ × list sort_template) → scope where
+  give_sorts f s apps =
+    foldl
+      (λs' (x, ts). default s' (Maybe.map (f s' x) (all_present (List.map (template_sort s') ts))))
+      s apps
+
+/// The sort of a template with the sorts `args` for its parameters, if the
+/// scope gives one.
+def substituted_sort : scope → list sort → sort_template → maybe sort where
+  substituted_sort s args t = Maybe.bind (substitute (List.map Fixed args) t) (template_sort s)
+
+/// The scope in which `f` has given a sort to each application, in a
+/// template with the sorts `args` for its parameters, of a sort
+/// constructor outside the group `group`, those within its arguments first.
+def instantiate_outside : (scope → list ℕ → list sort → scope) → list (list ℕ) → list sort →
+    scope → sort_template → scope where
+  instantiate_outside f group args s t =
+    (let outside = (λ(x, _). notb (anyb (λy. y == x) group)) in
+     default s
+       (Maybe.map (λu. give_sorts f s (filter outside (applications u)))
+          (substitute (List.map Fixed args) t)))
+
+/// The names of the datatypes of the group of the parametric datatype `x`,
+/// in order, with their templates.
+def group_templates : scope → list ℕ → maybe (list (list ℕ) × list datatype_template) where
+  group_templates s x =
+    Maybe.bind (template_of s x)
+      (λt.
+         (let group = template_group t in
+          Maybe.map (λus. (group, us)) (all_present (List.map (template_of s) group))))
+
+/// The constructors of the datatypes of a group, with the sorts `args`
+/// for their parameters, each with the sorts of its fields, if the scope
+/// gives them all.
+def instance_fields : scope → list sort → list (list constructor_template) →
+    maybe (list (list (constructor_template × list sort))) where
+  instance_fields s args css =
+    (let field = (λ(_, u). substituted_sort s args u) in
+     let sorted =
+       (λc. Maybe.map (λss. (c, ss)) (all_present (List.map field (constructor_fields c)))) in
+     all_present (List.map (λcs. all_present (List.map sorted cs)) css))
+
+/// The scope after the constructors of the datatype numbered `e`, an
+/// instance of a parametric datatype, each with the sorts of its fields:
+/// each constructor and selector takes the next number, and its name has
+/// the signature of its operator in the instance. The shape of each
+/// constructor and the description of the datatype come with it.
+fun instance_constructors : ℕ → scope → list (constructor_template × list sort) →
+    scope × list (ℕ × list ℕ) × datatype_description where
+  instance_constructors _ s [] = (s, [], []) |
+  instance_constructors e s ((t, ss) # rest) =
+    (let ds = datatype_declarations s in
+     let c = constructors_declared ds in
+     let f = selectors_declared ds in
+     let x = constructor_name t in
+     let fs = [f ..< f + List.length ss] in
+     let select = (λs' (y, (g, a)). overload s' y (Operator.Selector g, [Datatype e], a)) in
+     let selectors = zip (List.map fst (constructor_fields t)) (zip fs ss) in
+     let bound = foldl select (overload s x (Operator.Constructor c, ss, Datatype e)) selectors in
+     let count =
+       (λds'.
+          with_selectors_declared (f + List.length ss) (with_constructors_declared (Suc c) ds')) in
+     let counted = update_datatypes bound (λds'. record_constructor_name x (count ds')) in
+     let (s', shapes, description) = instance_constructors e counted rest in
+     let fields = List.map (λ(g, a). FieldDescription a (Suc g)) (zip fs ss) in
+     (s', (c, fs) # shapes, fields # description))
+
+/// The scope in which the parametric datatype `x` and the other datatypes
+/// of its group give the argument sorts `args` their instances. First `f`
+/// gives sorts to the applications of other sort constructors in their
+/// fields; then the instances take the next datatype numbers, in the order
+/// of the group, written as their applications, and their constructors
+/// are declared in that order. The scope gains no instance if a field has
+/// no sort.
+def instantiate_group : (scope → list ℕ → list sort → scope) → scope → list ℕ → list sort →
+    scope where
+  instantiate_group f s x args =
+    (case group_templates s x of
+       Just (group, us) ⇒
+         (let css = List.map template_constructors us in
+          let templates = List.map (λc. List.map snd (constructor_fields c)) (concat css) in
+          let outside = foldl (instantiate_outside f group args) s (concat templates) in
+          let d = next_datatype outside in
+          let numbers = [d ..< d + List.length group] in
+          let give = (λs' (e, y). record_instance s' y args (Datatype e)) in
+          let given = foldl give outside (zip numbers group) in
+          case instance_fields given args css of
+            Just instances ⇒
+              (let written = (λy. WrittenApplication y (List.map (written_sort_in given) args)) in
+               let names = (λds. foldl (λds' y. record_datatype_name (written y) ds') ds group) in
+               let declare =
+                 (λs' (e, cs).
+                    (let (s'', shapes, description) = instance_constructors e s' cs in
+                     let shaped = record_constructors s'' shapes in
+                     update_datatypes shaped (record_description description))) in
+               foldl declare (update_datatypes given names) (zip numbers instances))
+          | Nothing ⇒ outside)
+     | Nothing ⇒ s)
+
+/// The scope in which the sort constructor `x` has given the argument
+/// sorts `args` a sort, within `fuel` nested instances. A parametric
+/// datatype instantiates its group ([`instantiate_group`]), except while
+/// a declaration of datatypes is under way, since that declaration has
+/// taken the next datatype numbers; any other sort constructor gives an
+/// uninterpreted sort (`Logic.SMT.SMTLIB.Elaboration.Scope.instantiate`).
+fun instantiate_within : ℕ → scope → list ℕ → list sort → scope where
+  instantiate_within Zero s _ _ = s |
+  instantiate_within (Suc fuel) s x args =
+    (case (template_of s x, instance_of s x args) of
+       (Just _, Nothing) ⇒
+         (if declaring_datatypes s then s
+          else instantiate_group (λs' y us. instantiate_within fuel s' y us) s x args)
+     | (Just _, Just _) ⇒ s
+     | (Nothing, _) ⇒ instantiate s x args)
+
+/// The scope in which each application of a sort constructor in a
+/// template without parameters has a sort, those within its arguments
+/// given theirs first, so that the template has a sort. The fields of a
+/// parametric datatype's instance mention only datatypes declared before
+/// it, so the number of global names bounds the nesting of instances.
+def instantiate_template : scope → sort_template → scope where
+  instantiate_template s t =
+    give_sorts (instantiate_within (Suc (global_count s))) s (applications t)
+
+/// Sort expressions.
+section Expressions
+
+/// The template that a sort name denotes in a scope with the parameters
+/// `ps` in force: a parameter, or a sort; a lexeme that is not a name is no
+/// sort.
+def named_template : Bytes.bytes → scope → list (list ℕ) → lexeme →
+    elaboration_error + sort_template where
+  named_template b s ps l =
+    (case symbol_name_of b (token l) of
+       Just x ⇒
+         (case (name_position ps x, sort_named s x) of
+            (Just i, _) ⇒ Inr (Parameter i)
+          | (Nothing, Just t) ⇒ Inr (Fixed t)
+          | (Nothing, Nothing) ⇒ Inl (UnknownSort (offset l)))
+     | Nothing ⇒ Inl (Malformed (offset l)))
+
+/// The name that a lexeme declares as a sort, if it names no sort yet.
+def fresh_sort_name : Bytes.bytes → scope → lexeme → elaboration_error + list ℕ where
+  fresh_sort_name b s l =
+    (case symbol_name_of b (token l) of
+       Just x ⇒ (if is_sort_name s x then Inl (Redeclared (offset l)) else Inr x)
+     | Nothing ⇒ Inl (Malformed (offset l)))
+
+/// The name a lexeme declares, if no binding is in force for it.
+def fresh_symbol : Bytes.bytes → scope → lexeme → elaboration_error + list ℕ where
+  fresh_symbol b s l =
+    (case symbol_name_of b (token l) of
+       Just x ⇒ (if is_bound s x then Inl (Redeclared (offset l)) else Inr x)
+     | Nothing ⇒ Inl (Malformed (offset l)))
+
+/// The names of the parameters `(X…)` of a sort definition or parametric
+/// datatype, if each is a symbol.
+fun parameter_names : Bytes.bytes → list sexpr → maybe (list (list ℕ)) where
+  parameter_names _ [] = Just [] |
+  parameter_names b (Atom l # rest) =
+    (let later = parameter_names b rest in
+     Maybe.bind (symbol_name_of b (token l)) (λx. Maybe.map (λxs. x # xs) later)) |
+  parameter_names _ (Compound _ _ # _) = Nothing
+
+/// Whether the names of a list are distinct.
+fun distinct_names : list (list ℕ) → bool where
+  distinct_names [] = True |
+  distinct_names (x # xs) = notb (anyb (λy. y == x) xs) && distinct_names xs
+
+/// The bit-vector sort of the width an index lexeme gives; the width must
+/// be a positive numeral.
+def bit_vector_sort : lexeme → elaboration_error + sort where
+  bit_vector_sort l =
+    (case token l of
+       Numeral n ⇒ (if n == 0 then Inl (Malformed (offset l)) else Inr (BitVector n))
+     | _ ⇒ Inl (Malformed (offset l)))
+
+/// The indexed sort `(_ w n)`, at offset `o`, with the identifier `w` and
+/// the index `n`: the bit-vector sorts are the only indexed sorts of the
+/// fragment.
+def indexed_sort : Bytes.bytes → ℕ → sexpr → sexpr → elaboration_error + sort where
+  indexed_sort b o w n =
+    (case (w, n) of
+       (Atom v, Atom m) ⇒
+         (if is_word b (token v) (word "BitVec") then bit_vector_sort m else Inl (Unsupported o))
+     | _ ⇒ Inl (Malformed o))
+
+/// The templates of the arguments of an application, if they all have
+/// one, or the first error.
+fun argument_templates : list (elaboration_error + sort_template) →
+    elaboration_error + list sort_template where
+  argument_templates [] = Inr [] |
+  argument_templates (Inl err # _) = Inl err |
+  argument_templates (Inr t # rest) = Sum.map identity (λts. t # ts) (argument_templates rest)
+
+/// The template that a compound sort expression at offset `o` denotes in
+/// the scope `s`, given its elements `es` and what each of them denotes
+/// as a template on its own, `ts`: an array sort takes the templates of
+/// its last two elements, an indexed sort reads its elements as an
+/// identifier and an index instead, the application of a sort defined
+/// with parameters substitutes the templates of its other elements, and
+/// that of a sort constructor applies it to them.
+def compound_template : Bytes.bytes → scope → ℕ → list sexpr →
+    list (elaboration_error + sort_template) → elaboration_error + sort_template where
+  compound_template b s o es ts =
+    (case (es, ts) of
+       (Atom h # rest, _ # arguments) ⇒
+         (if is_word b (token h) (word "Array") then
+            (case arguments of
+               [index; element] ⇒
+                 Sum.bind index (λti. Sum.map identity (ArrayTemplate ti) element)
+             | _ ⇒ Inl (Malformed o))
+          else if is_word b (token h) (word "_") then
+            (case rest of
+               [w; n] ⇒ Sum.map identity Fixed (indexed_sort b o w n)
+             | _ ⇒ Inl (Unsupported o))
+          else
+            (case symbol_name_of b (token h) of
+               Just x ⇒
+                 Sum.bind (argument_templates arguments)
+                   (λus.
+                      (case (sort_definition s x, sort_constructor s x) of
+                         (Just (n, t), _) ⇒
+                           (if n == List.length us then
+                              (case substitute us t of
+                                 Just u ⇒ Inr u
+                               | Nothing ⇒ Inl (Malformed o))
+                            else Inl (Malformed o))
+                       | (Nothing, Just (n, _)) ⇒
+                           (if n == List.length us then Inr (Applied x us) else Inl (Malformed o))
+                       | (Nothing, Nothing) ⇒ Inl (UnknownSort (offset h))))
+             | Nothing ⇒ Inl (Malformed (offset h))))
+     | _ ⇒ Inl (Malformed o))
+
+/// The template a sort expression denotes in a scope with the parameters
+/// `ps` in force. The elements of a compound expression are elaborated
+/// first, so that the recursion follows the nesting of the expression, and
+/// [`compound_template`] uses the results it needs.
+fun elaborate_template : Bytes.bytes → scope → list (list ℕ) → sexpr →
+    elaboration_error + sort_template where
+  elaborate_template b s ps (Atom l) = named_template b s ps l |
+  elaborate_template b s ps (Compound o es) =
+    compound_template b s o es (List.map (elaborate_template b s ps) es)
+
+/// The sort of the template of the sort expression `e` in a scope; an
+/// application of a sort constructor that has no sort yet is unsupported.
+def expression_sort : scope → sexpr → sort_template → elaboration_error + sort where
+  expression_sort s e t =
+    (case template_sort s t of Just a ⇒ Inr a | Nothing ⇒ Inl (Unsupported (offset_of e)))
+
+/// The sort a sort expression denotes in a scope, outside any definition.
+def elaborate_sort : Bytes.bytes → scope → sexpr → elaboration_error + sort where
+  elaborate_sort b s e = Sum.bind (elaborate_template b s [] e) (expression_sort s e)
+
+/// The sort a sort expression of a command denotes in a scope, outside
+/// any definition, with the scope after elaborating it, in which each
+/// application of a sort constructor in the expression has a sort. The
+/// command carries the scope on. Terms elaborate their sort expressions
+/// by [`elaborate_sort`], once their command has given those sorts.
+def instantiate_sort : Bytes.bytes → scope → sexpr → elaboration_error + (scope × sort) where
+  instantiate_sort b s e =
+    Sum.bind (elaborate_template b s [] e)
+      (λt.
+         (let s' = instantiate_template s t in
+          Sum.map identity (λa. (s', a)) (expression_sort s' e t)))
+
+/// The names and sorts of the sorted variables `(x S)…` of a definition
+/// or a quantifier, elaborated in order from the scope `s`, with the
+/// scope after them.
+fun sorted_variables : Bytes.bytes → scope → list sexpr →
+    elaboration_error + (scope × list (list ℕ × sort)) where
+  sorted_variables _ s [] = Inr (s, []) |
+  sorted_variables b s (e # es) =
+    (case e of
+       Compound o [Atom l; u] ⇒
+         (case (symbol_name_of b (token l), instantiate_sort b s u) of
+            (Just x, Inr (s', a)) ⇒
+              Sum.map identity (λ(s'', rest). (s'', (x, a) # rest)) (sorted_variables b s' es)
+          | (Nothing, _) ⇒ Inl (Malformed o)
+          | (_, Inl err) ⇒ Inl err)
+     | _ ⇒ Inl (Malformed (offset_of e)))

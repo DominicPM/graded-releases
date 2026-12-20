@@ -1,0 +1,504 @@
+/// The values of OCaml programs, and physical equality.
+///
+/// A [`value`] is what an OCaml program computes and a programmer reasons
+/// about: a constant; a [`Structured`] value, which is a constructor,
+/// extension constructor or polymorphic variant applied to values, or a
+/// tuple or immutable record of values, its [`shape`] saying which; a
+/// function, functor or class closure, which is a term of
+/// [`theory@Language.OCaml.Syntax.Terms`] with the values of its free atoms,
+/// or a primitive declared by `external`;
+/// the components of a module; or a reference to mutable data. Everything
+/// mutable, from a `ref` or an array to a record with a mutable field, a byte
+/// sequence, an `Atomic.t`, a lazy value, an object or a continuation, is a
+/// block of the generic memory of [`theory@Language.Memory.Basic`], and the
+/// value [`Reference`] refers to it, so that a modification through one
+/// reference is seen through every other. How a compiler lays these values out in machine words is not part
+/// of the semantics.
+///
+/// A recursive definition such as `let rec x = 1 :: x` builds an immutable
+/// value that contains itself. As OCaml does, it allocates a block of fixed
+/// cells and initialises them afterwards, and the value [`Stored`] refers to
+/// the block, whose header gives its shape; the block [`unfolds`] to a
+/// structured value whose components are the cells. Values
+/// thus remain finite, and structural comparison of a cyclic value walks its
+/// blocks and does not terminate, as it does not in OCaml.
+///
+/// Physical equality `v == w` is a relation, [`physically_equal`], following
+/// the guarantees of the OCaml manual. On mutable values `==` is true
+/// exactly when the two are the same block. On immutable values the result
+/// is left to the implementation, which may share equal values or copy one,
+/// except that `v == w` implies that `v` and `w` are structurally equal. The
+/// relation may therefore answer true only for [`identical`] values: those
+/// related by a sharing bisimulation, so that two cyclic values of the same
+/// shape, built twice, are identical. Identity requires floats to have the
+/// same bits, which forbids `0.0 == -0.0`, an answer the manual's guarantee
+/// alone would allow but which no implementation gives. Since immutable data
+/// never changes, identical values stay identical ([`identical_stable`]).
+theory Language.OCaml.Semantics.Values where
+
+open import Arithmetic.Integer.Basic
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+open import Data.Float.Type
+open import Data.List.Basic
+open import Data.List.Container
+open import Data.List.Index
+import Data.List.Relation as Relation
+open import Data.Maybe.Basic
+import Data.Maybe.Container
+import Data.Maybe.Equality
+import Data.Maybe.Lifting as Lifting
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Language.Memory.Basic
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.References
+open import Language.OCaml.Syntax.Terms
+open import Sets.Finite.Dimension
+
+/// The shape of a structured value: everything about it but its
+/// components.
+data shape
+  /// A variant constructor, as resolved by the compiler, including `true`,
+  /// `false`, `()`, `[]`, `::`, `None` and `Some`. Constructors of two types
+  /// with the same name and tag are not distinguished: no operation of a
+  /// well-typed program confronts them, and OCaml represents them alike.
+  = ConstructorShape constructor_reference
+  /// An exception or extensible-variant constructor, identified by the
+  /// block allocated when its definition is evaluated, since each
+  /// evaluation, as in a functor body, defines a new constructor.
+  | ExtensionShape block
+  /// A polymorphic variant, by its label, with no component or one.
+  | VariantShape string
+  /// A tuple.
+  | TupleShape
+  /// A record of the given representation with the given fields, in their
+  /// declaration order. The representation is that of the record's type,
+  /// which the program fixes; the value keeps it because polymorphic
+  /// hashing and comparison observe it, a record of floats being a block
+  /// of unboxed floats and an inline record the block of its constructor.
+  | RecordShape record_representation (list string)
+
+/// The kind of the result of a primitive in its `external` declaration, as
+/// far as the machine's values tell kinds apart: `char`, `int`, or any
+/// other type. OCaml represents a character by its code, so that one
+/// primitive may be declared to return a character in one declaration and
+/// its code in another, as `%bytes_safe_get` is in `Bytes.get` and
+/// `Bytes.get_uint8`.
+data declared_kind
+  /// The result is declared as `char`.
+  = CharacterKind
+  /// The result is declared as `int`.
+  | IntegerKind
+  /// The result is declared as another type.
+  | OtherKind
+
+/// A value of an OCaml program over the atoms `α` of its terms.
+///
+/// A closure pairs a term with an environment, which gives values to the
+/// free atoms of the term, later bindings shadowing earlier ones.
+data value α
+  /// An `int`. The primitive operations keep it in the 63-bit range.
+  = Integer ℤ
+  /// An `int32`, kept in its 32-bit range.
+  | Integer32 ℤ
+  /// An `int64`, kept in its 64-bit range.
+  | Integer64 ℤ
+  /// A `nativeint`, kept in the range of the platform's word.
+  | NativeInteger ℤ
+  /// A `char`, given by its byte code, which lies below 256.
+  | Char ℕ
+  /// A `float`: a binary64 number with every bit kept, so that `-0.0`
+  /// differs from `0.0` and each NaN keeps its payload.
+  | Floating (float 64)
+  /// A `string`: an immutable sequence of bytes.
+  | Text bytes
+  /// A value of a shape with its components, in order: the arguments of a
+  /// constructor, the argument of a polymorphic variant if it has one, or the
+  /// components of a tuple or the fields of a record.
+  | Structured shape (list (value α))
+  /// A function: a function term with its environment.
+  | Closure (list (α × value α)) (term α)
+  /// One of the functions of a `let rec`: the environment, the term
+  /// `scope fs [e₁; …; eₙ]` binding the names of the functions around their
+  /// definitions, and the position of this one. Applying it binds each name
+  /// to the closure of its function with the same environment and group.
+  | RecursiveClosure (list (α × value α)) (term α) ℕ
+  /// A functor: a functor term with its environment.
+  | FunctorClosure (list (α × value α)) (term α)
+  /// A class without parameters: its class body with its environment, from
+  /// which `new` builds objects and `inherit` takes fields. A class with
+  /// parameters is the closure of its class function, which gives a class
+  /// when applied.
+  | ClassClosure (list (α × value α)) (term α)
+  /// The function `new c` of a class `c` with parameters, the closure of its
+  /// class function: applied to them, it creates an object of the class
+  /// they give.
+  | ObjectConstructor (value α)
+  /// A partial application `f a₁ … aₙ` omitting labelled or optional
+  /// arguments, as the closure that `Translcore` builds for it: the
+  /// function still to be applied and the arguments still to be given to
+  /// it, in the order of its parameters, each with the label of its
+  /// parameter and `Just` its value if supplied or `Nothing` if omitted.
+  /// Applying it gives its argument for the first omitted one. Since
+  /// `Translcore` applies the function at once to the arguments gathered
+  /// before an omitted one unless all are for optional parameters, those
+  /// before the first omitted one are all for optional parameters.
+  | Partial (value α) (list (argument_label × maybe (value α)))
+  /// A primitive declared by `external`, as a function of as many
+  /// arguments as it takes, with the kind of the result its declaration
+  /// gives it.
+  | External primitive_description declared_kind
+  /// The value of a module, as a first-class module or a structure: its
+  /// value, module, class and extension components, by name and name
+  /// space, in order.
+  | ModuleComponents (list (component_name × value α))
+  /// The extension slot of an exception or extensible-variant constructor,
+  /// as a component of a module.
+  | ExtensionSlot block
+  /// A reference to mutable data: a block of the memory whose cells are its
+  /// fields, elements or bytes.
+  | Reference block
+  /// An immutable value built by a recursive definition: a block of fixed
+  /// cells, whose header gives its shape.
+  | Stored block
+  /// The stack of a fiber: the frames, above and including a deep handler
+  /// or a handler of effect cases, that the header of the block holds.
+  | Stack block
+  /// The absence of a stack, which a continuation already resumed answers.
+  | NoStack
+  /// The atomic location `[%atomic.loc r.l]` of an atomic field: the
+  /// field's cell in the record's block.
+  | AtomicCell location
+  /// The contents of the cell of a lazy value not yet forced: the
+  /// expression that `lazy` suspends, with the bindings of its free atoms.
+  /// This and the next three are the contents of a lazy value's cell,
+  /// never the value of an expression.
+  | Suspended (list (α × value α)) (term α)
+  /// The contents of the cell of a lazy value being forced.
+  | BeingForced
+  /// The contents of the cell of a lazy value forced: its value.
+  | Forced (value α)
+  /// The contents of the cell of a lazy value whose forcing raised the
+  /// exception, which forcing it again raises again.
+  | Failed (value α)
+
+/// An environment: the values of the atoms in scope, later bindings
+/// shadowing earlier ones.
+alias environment α = list (α × value α)
+
+/// The components of a module by name and name space, in order, as a
+/// module value holds them.
+alias components α = list (component_name × value α)
+
+/// The value `()`.
+def unit_value : value α where
+  unit_value = Structured (ConstructorShape unit_constructor) []
+
+/// The values `false` and `true` of a Boolean.
+fun boolean_value : bool → value α where
+  boolean_value False = Structured (ConstructorShape false_constructor) [] |
+  boolean_value True = Structured (ConstructorShape true_constructor) []
+
+/// The OCaml value of a list of values: `[]`, or `::` applied to the head
+/// and the value of the tail.
+fun list_value : list (value α) → value α where
+  list_value [] = Structured (ConstructorShape nil_constructor) [] |
+  list_value (x # rest) = Structured (ConstructorShape cons_constructor) [x; list_value rest]
+
+/// Different lists have different values.
+lemma list_value_injective:
+  assumes list_value xs = list_value ys
+    shows xs = ys
+using assms
+proof (induct xs arbitrary: ys)
+  case (Nil others)
+  then show ?case
+    by (cases others; simp add: list_value.simps)
+next
+  case (Cons x rest others)
+  then show ?case
+    by (cases others; auto simp: list_value.simps)
+qed
+
+/// The value `Some v` of an option.
+def some_value : value α → value α where
+  some_value v = Structured (ConstructorShape some_constructor) [v]
+
+/// The value `None` of an option.
+def none_value : value α where
+  none_value = Structured (ConstructorShape none_constructor) []
+
+/// A block unfolds to a structured value: its header has a shape, and its
+/// cells are initialised fixed cells holding the components. The header
+/// observation `shape_of` gives the shape of a header, if it is that of an
+/// immutable value.
+def unfolds : (η → maybe shape) → memory_model σ ν η (value α) → σ → block → value α → prop where
+  unfolds shape_of M s b v =
+    ∃h form components. header M s b = Just (h, length components) ∧
+      shape_of h = Just form ∧
+      (∀i x. nth components i = Just x ⇒ fixed_content M s (mk_location b i) = Just x) ∧
+      v = Structured form components
+
+/// Two lists of named values agree, with their values related by `R`: they
+/// name the same things in the same order.
+def named_related : (value α → value α → prop) → list (κ × value α) → list (κ × value α) → prop where
+  named_related R named named' = Relation.related (λ(x, v) (y, w). x = y ∧ R v w) named named'
+
+/// Two values agree at the top, with their components related by `R`: they
+/// are equal, structured values of the same shape with related components,
+/// closures of the same term with related environments, partial
+/// applications of related functions to related arguments, or modules with
+/// related components.
+def components_related : (value α → value α → prop) → value α → value α → prop where
+  components_related R v w =
+    v = w ∨
+    (∃form xs ys. v = Structured form xs ∧ w = Structured form ys ∧ Relation.related R xs ys) ∨
+    (∃env env' t. v = Closure env t ∧ w = Closure env' t ∧ named_related R env env') ∨
+    (∃env env' t i. v = RecursiveClosure env t i ∧ w = RecursiveClosure env' t i ∧
+      named_related R env env') ∨
+    (∃env env' t. v = FunctorClosure env t ∧ w = FunctorClosure env' t ∧
+      named_related R env env') ∨
+    (∃env env' t. v = ClassClosure env t ∧ w = ClassClosure env' t ∧ named_related R env env') ∨
+    (∃u u'. v = ObjectConstructor u ∧ w = ObjectConstructor u' ∧ R u u') ∨
+    (∃f f' slots slots'. v = Partial f slots ∧ w = Partial f' slots' ∧ R f f' ∧
+      Relation.related (λ(label, m) (label', m'). label = label' ∧ Lifting.related R m m') slots slots') ∨
+    ∃fields fields'. v = ModuleComponents fields ∧ w = ModuleComponents fields' ∧
+      named_related R fields fields'
+
+/// A sharing bisimulation: a relation on values whose related values agree
+/// at the top with related components, or of which one is a recursive block
+/// that unfolds to a value related to the other.
+def sharing_bisimulation :
+    (η → maybe shape) → memory_model σ ν η (value α) → σ → (value α → value α → prop) → prop where
+  sharing_bisimulation shape_of M s R =
+    ∀v w. R v w ⇒ components_related R v w ∨
+      (∃b t. v = Stored b ∧ unfolds shape_of M s b t ∧ R t w) ∨
+      ∃b t. w = Stored b ∧ unfolds shape_of M s b t ∧ R v t
+
+/// Two values are identical when a sharing bisimulation relates them: they
+/// unfold to the same possibly infinite tree, so that an implementation may
+/// share them. This is the greatest sharing bisimulation, so two cyclic
+/// values of the same shape, such as two evaluations of `let rec x = 1 :: x`,
+/// are identical though they are different blocks, while two different
+/// mutable blocks never are.
+def identical : (η → maybe shape) → memory_model σ ν η (value α) → σ → value α → value α → prop where
+  identical shape_of M s v w = ∃R. sharing_bisimulation shape_of M s R ∧ R v w
+
+/// The answers physical equality `v == w` may give: true only for identical
+/// values, and false unless the two are the same mutable block.
+fun physically_equal :
+    (η → maybe shape) → memory_model σ ν η (value α) → σ → value α → value α → bool → prop where
+  physically_equal shape_of M s v w True = identical shape_of M s v w |
+  physically_equal shape_of M s v w False = ∀b. v = Reference b ⇒ w ≠ Reference b
+
+section Unfolding
+
+/// A block unfolds to at most one value: its header fixes the shape and the
+/// number of components, and its fixed cells fix each component.
+lemma unfolds_unique:
+  assumes first: unfolds shape_of M s b v
+      and second: unfolds shape_of M s b w
+    shows v = w
+proof -
+  obtain h form cs where header: header M s b = Just (h, length cs)
+      and shape: shape_of h = Just form
+      and cells: ∀i x. nth cs i = Just x ⇒ fixed_content M s (mk_location b i) = Just x
+      and value: v = Structured form cs
+    using first by (auto simp: unfolds.def)
+  obtain h' form' cs' where header': header M s b = Just (h', length cs')
+      and shape': shape_of h' = Just form'
+      and cells': ∀i x. nth cs' i = Just x ⇒ fixed_content M s (mk_location b i) = Just x
+      and value': w = Structured form' cs'
+    using second by (auto simp: unfolds.def)
+  have length: length cs = length cs' and form: form = form'
+    using header header' shape shape' by auto
+  have nth cs i = nth cs' i for i
+  proof (cases nth cs i)
+    case Nothing
+    then show ?thesis
+      using length nth_none_iff[of cs i] nth_none_iff[of cs' i] by auto
+  next
+    case (Just x)
+    then obtain y where other: nth cs' i = Just y
+      using length nth_none_iff[of cs i] nth_none_iff[of cs' i] by (cases nth cs' i) auto
+    then show ?thesis
+      using Just cells[of i x] cells'[of i y] by auto
+  qed
+  then show ?thesis
+    using value value' form by (auto intro: nth_extensionality)
+qed
+
+section Physical equality
+
+/// Every value is identical to itself, equality being a sharing
+/// bisimulation.
+lemma identical_reflexive:
+  shows identical shape_of M s v v
+proof -
+  have sharing_bisimulation shape_of M s (λx y. x = y)
+    by (simp add: sharing_bisimulation.def components_related.def)
+  then have ∃R. sharing_bisimulation shape_of M s R ∧ R v v
+    by (witness (λx y. x = y); auto)
+  then show ?thesis
+    by (simp add: identical.def)
+qed
+
+/// Two mutable values are identical only when they are the same block.
+lemma identical_mutable:
+  assumes identical shape_of M s (Reference a) (Reference b)
+    shows a = b
+proof -
+  obtain R where bisimulation: sharing_bisimulation shape_of M s R
+      and related: R (Reference a) (Reference b)
+    using assms by (auto simp: identical.def)
+  then have components_related R (Reference a) (Reference b)
+    by (auto simp: sharing_bisimulation.def)
+  then show ?thesis
+    by (auto simp: components_related.def)
+qed
+
+/// On mutable values physical equality is exact: it answers true exactly
+/// for the same block.
+theorem physically_equal_mutable:
+  assumes physically_equal shape_of M s (Reference a) (Reference b) answer
+    shows answer = True ⇔ a = b
+using assms
+proof (cases answer)
+  case True
+  then show ?thesis
+    using assms by (auto intro: identical_mutable)
+next
+  case False
+  then show ?thesis
+    using assms by auto
+qed
+
+/// The mutable block a value refers to, if it is mutable.
+fun mutable_block : value α → maybe block where
+  mutable_block (Reference b) = Just b |
+  mutable_block v = Nothing
+
+/// A value refers to a mutable block exactly when it is that mutable value.
+lemma mutable_block_iff:
+  shows mutable_block v = Just b ⇔ v = Reference b
+by (cases v) (auto simp: mutable_block.simps)
+
+/// Physical equality always has an answer: true for the same mutable block,
+/// and false otherwise.
+theorem physically_equal_total:
+  shows ∃answer. physically_equal shape_of M s v w answer
+proof (cases mutable_block v)
+  case Nothing
+  then have physically_equal shape_of M s v w False
+    by (auto simp: mutable_block_iff[symmetric])
+  then show ?thesis
+    by blast
+next
+  case (Just b)
+  then have v: v = Reference b
+    by (simp add: mutable_block_iff)
+  show ?thesis
+  proof (cases mutable_block w = Just b)
+    case True
+    then have physically_equal shape_of M s v w True
+      using v by (simp add: mutable_block_iff identical_reflexive)
+    then show ?thesis
+      by blast
+  next
+    case False
+    then have physically_equal shape_of M s v w False
+      using v by (auto simp: mutable_block_iff)
+    then show ?thesis
+      by blast
+  qed
+qed
+
+section Stability
+
+/// A block keeps its unfolding across a step of a lawful memory, since its
+/// header and initialised fixed cells never change.
+lemma unfolds_stable:
+  assumes lawful: lawful M
+      and step: memory_step M s V acc s' V' r
+      and unfolding: unfolds shape_of M s b t
+    shows unfolds shape_of M s' b t
+proof -
+  obtain h form components where kept: header M s b = Just (h, length components)
+      and shaped: shape_of h = Just form
+      and cells: ∀i x. nth components i = Just x ⇒ fixed_content M s (mk_location b i) = Just x
+      and tree: t = Structured form components
+    using unfolding by (auto simp: unfolds.def)
+  have header M s' b = Just (h, length components)
+    using lawful step kept by (rule lawful_header)
+  moreover have fixed_content M s' (mk_location b i) = Just x
+    if nth components i = Just x for i x
+    using lawful step cells that by (auto intro: lawful_fixed)
+  ultimately show ?thesis
+    using shaped tree by (auto simp: unfolds.def)
+qed
+
+/// A sharing bisimulation before a step of a lawful memory is one after it.
+lemma sharing_bisimulation_stable:
+  assumes lawful: lawful M
+      and step: memory_step M s V acc s' V' r
+      and bisimulation: sharing_bisimulation shape_of M s R
+    shows sharing_bisimulation shape_of M s' R
+proof -
+  have unfolding: unfolds shape_of M s' b t
+    if unfolds shape_of M s b t for b t
+    using lawful step that by (rule unfolds_stable)
+  show ?thesis
+    using bisimulation unfolding by (simp add: sharing_bisimulation.def; blast)
+qed
+
+/// Values identical in a lawful memory stay identical after any step.
+theorem identical_stable:
+  assumes lawful: lawful M
+      and step: memory_step M s V acc s' V' r
+      and same: identical shape_of M s v w
+    shows identical shape_of M s' v w
+proof -
+  obtain R where bisimulation: sharing_bisimulation shape_of M s R
+      and related: R v w
+    using same by (auto simp: identical.def)
+  have sharing_bisimulation shape_of M s' R
+    using lawful step bisimulation by (rule sharing_bisimulation_stable)
+  then show ?thesis
+    using related by (auto simp: identical.def)
+qed
+
+/// Whether two values are identical depends on the memory only through its
+/// headers and fixed cells, which [`unfolds`] reads: memories that agree on
+/// them find the same values identical.
+lemma identical_agreeing:
+  assumes headers: header M s = header M m
+      and fixed: fixed_content M s = fixed_content M m
+    shows identical shape_of M s v w ⇔ identical shape_of M m v w
+by (simp add: identical.def sharing_bisimulation.def unfolds.def headers fixed)
+
+/// The kinds of the results of primitives.
+section Declared kinds
+
+/// `result_kind τ k`: the type `τ`, written in an `external` declaration,
+/// returns a result of the kind `k` after all the arrows it is written
+/// with. Only `char` and `int` written as such are told apart; an
+/// abbreviation of either is another type.
+inductive result_kind : term α → declared_kind → prop where
+  result_kind result_type kind ⇒ result_kind (arrow_type label parameter_type result_type) kind |
+  result_kind (constructed_type char_path []) CharacterKind |
+  result_kind (constructed_type int_path []) IntegerKind |
+  (∀label parameter_type result_type. value_type ≠ arrow_type label parameter_type result_type) ⇒
+    value_type ≠ constructed_type char_path [] ⇒ value_type ≠ constructed_type int_path [] ⇒
+    result_kind value_type OtherKind
+
+/// A type written in a declaration has at most one result kind.
+lemma result_kind_unique:
+    fixes value_type : term α
+  assumes first: result_kind value_type kind
+      and second: result_kind value_type kind'
+    shows kind' = kind
+using first second
+by (induct rule: result_kind.induct;
+  auto dest: result_kind.cases simp: arrow_type.def constructed_type.def char_path.def int_path.def predefined.def)

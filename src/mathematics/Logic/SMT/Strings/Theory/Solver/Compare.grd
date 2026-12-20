@@ -1,0 +1,508 @@
+/// Comparing the normal forms of equal strings: the step of the string
+/// solver that compares the flat nodes of each class and sends the lemma
+/// that their first difference calls for.
+///
+/// A node is *normal* ([`normal`]) when it is a nonempty literal, or a
+/// concatenation of at least two *final* components, no two of them adjacent
+/// literals: nonempty literals, and atoms that are the atoms of atomic
+/// classes, which have no base ([`final_component`]). Flattening
+/// (`Logic.SMT.Strings.Theory.Solver.Flatten`) leaves a normal node as it
+/// is, and its form reads each literal as its letters and each other
+/// component as an atom ([`form_of`]), equal atoms being one node, so that
+/// a word is one argument however many letters it has. The normal nodes of
+/// a class are compared with the first of them ([`compare_class`]) by
+/// `Logic.SMT.Strings.Theory.Solver.NormalForm.compare_forms`, reading
+/// what the E-graph knows of lengths and emptiness ([`inference_of`], with
+/// [`lengths_equal`], [`lengths_apart`] and [`known_nonempty`]). As in
+/// cvc5, the forms are compared from the front, and from the back, by their
+/// reversals, when the front calls for a decision or a new term: the back
+/// is taken when its inference is [direct][`direct`], and the front
+/// otherwise ([`difference_lemma`]). So $x \cdot a = y \cdot b$ for
+/// different letters `a` and `b` is a conflict at once, without splitting
+/// on the lengths of `x` and `y`. The first difference, at the position
+/// where the forms read from the side compared stop agreeing ([`agreed`]),
+/// gives the lemma of that side ([`side_lemma`]):
+///
+/// - different letters are a `LetterConflict`, and a letter left over once
+///   one form is used up an `EndpointConflict`;
+/// - an atom left over once one form is used up is empty, by
+///   `EndpointEmpty`;
+/// - two atoms are unified by `Unify`, whose clause also decides their
+///   lengths when the E-graph knows neither, and one begins, or from the
+///   back ends, the other, by `AtomSplit`, when their lengths are known
+///   different;
+/// - an atom facing a letter is empty or begins, or ends, with it, by
+///   `LetterSplit`; when the atom meets itself again in the other form after
+///   letters only, $x \cdot \alpha = w \cdot x \cdot \beta$, the lemma
+///   `Loop` that $x$ is a prefix of a power of $w$ is sent first, once, as
+///   cvc5's loop processing does ([`loop_lemma`]).
+///
+/// A lemma names components by their positions among the arguments of its
+/// nodes, where the forms count letters. Before the first difference the
+/// forms agree, and the literals of normal nodes are maximal runs of
+/// letters, so the literals there are the same in both nodes but for one
+/// that crosses the position of the difference, which a node may continue
+/// beyond it. So each node is *re-bracketed* at that position: its
+/// segments, its atoms and the runs of letters of its literals, with the run
+/// that crosses it split there ([`split_at`]), give a node with the same
+/// expansion ([`rebracket`]), and the lemma names the re-bracketed nodes at
+/// the numbers of their segments before its positions ([`aligned_lemma`]);
+/// a letter split also splits off the letter that it reads, which must be a
+/// literal of its own. The lemmas `Associate s s'` make each node equal to its
+/// re-bracketing ([`send_associations`]), as cvc5 splits a constant of a
+/// normal form only where a comparison needs it.
+///
+/// Every lemma is sent once, as the sent table of the state records.
+theory Logic.SMT.Strings.Theory.Solver.Compare where
+
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+import Data.Linked.Registry as Registry
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Query as Query
+import Logic.SMT.Strings.Theory.Certificate as Leaf
+open import Logic.SMT.Strings.Theory.Nodes
+import Logic.SMT.Strings.Theory.Operator as Str
+open import Logic.SMT.Strings.Theory.Solver.Flatten
+open import Logic.SMT.Strings.Theory.Solver.Lemmas
+open import Logic.SMT.Strings.Theory.Solver.NormalForm
+open import Logic.SMT.Strings.Theory.Solver.Propagate
+open import Logic.SMT.Strings.Theory.Solver.State
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table as Table
+open import Order.Linear
+
+/// What the E-graph knows of lengths and emptiness.
+section Knowledge
+
+/// The length node $\ell(x)$ of a string node, when the table holds it.
+def length_of : table → ℕ → maybe ℕ where
+  length_of terms x = Table.lookup terms (Node (Text Str.Length) [x] Integer)
+
+/// The equation node of two nodes ([`equation_node`]), when the table
+/// holds it.
+def equation_of : table → ℕ → ℕ → maybe ℕ where
+  equation_of terms x y = Table.lookup terms (equation_node x y)
+
+/// Whether the equation node `e` is known false: the search made it false,
+/// which the E-graph records in its assignment rather than by a merge with
+/// $\bot$, or its class is that of $\bot$.
+def equation_false : egraph → ℕ → bool where
+  equation_false g e = (assignment_code g e == 2 || known_false g e)
+
+/// Whether the equation of two nodes is [known false][`equation_false`].
+def known_apart : egraph → table → ℕ → ℕ → bool where
+  known_apart g terms x y =
+    (case equation_of terms x y of
+       Just e ⇒ equation_false g e
+     | Nothing ⇒ False)
+
+/// Whether the lengths of two string nodes are known equal.
+def lengths_equal : egraph → table → ℕ → ℕ → bool where
+  lengths_equal g terms x y =
+    (case length_of terms x of
+       Just a ⇒ (case length_of terms y of Just b ⇒ same g a b | Nothing ⇒ False)
+     | Nothing ⇒ False)
+
+/// Whether the lengths of two string nodes are known different: the
+/// equation of their length nodes is known false.
+def lengths_apart : egraph → table → ℕ → ℕ → bool where
+  lengths_apart g terms x y =
+    (case length_of terms x of
+       Just a ⇒ (case length_of terms y of Just b ⇒ known_apart g terms a b | Nothing ⇒ False)
+     | Nothing ⇒ False)
+
+/// Whether a string node is known nonempty: its equation with the empty
+/// literal is known false.
+def known_nonempty : egraph → table → ℕ → bool where
+  known_nonempty g terms x =
+    (case Table.lookup terms (Node (Text (Str.Literal [])) [] String) of
+       Just e ⇒ known_apart g terms x e
+     | Nothing ⇒ False)
+
+/// Normal nodes and their forms.
+section Forms
+
+/// Whether a component of a node is final: a nonempty literal, or an atom
+/// that is the atom of an atomic class ([`class_atom`]).
+def final_component : string_state → egraph → table → ℕ → bool where
+  final_component state g terms x =
+    (let o = operator_of terms x in
+     if is_literal o then Zero <? length (literal_codes o)
+     else
+       notb (o == Text Str.Concatenate) && class_atom g terms x == x
+         && atomic_class state g terms x)
+
+/// Whether two literals are adjacent among a list of nodes.
+fun literals_adjacent : table → list ℕ → bool where
+  literals_adjacent terms (x # y # rest) =
+    (is_literal (operator_of terms x) && is_literal (operator_of terms y))
+      || literals_adjacent terms (y # rest) |
+  literals_adjacent terms _ = False
+
+/// Whether a node is normal: a nonempty literal, or a concatenation of at
+/// least two final components, no two of them adjacent literals.
+def normal : string_state → egraph → table → ℕ → bool where
+  normal state g terms p =
+    (let o = operator_of terms p in
+     if o == Text Str.Concatenate then
+       (let xs = arguments_of terms p in
+        (Suc Zero <? length xs) && allb (final_component state g terms) xs
+          && notb (literals_adjacent terms xs))
+     else Zero <? length (literal_codes o))
+
+/// The components that an argument of a normal node stands for: the
+/// letters of a literal, and any other argument as an atom.
+def argument_form : table → ℕ → list component where
+  argument_form terms x =
+    (case literal_codes (operator_of terms x) of
+       [] ⇒ [Atom x]
+     | c # w ⇒ List.map Letter (c # w))
+
+/// The form of a normal node: the components that its arguments stand for,
+/// in order.
+def form_of : table → ℕ → list component where
+  form_of terms p = concat (List.map (argument_form terms) (components terms p))
+
+/// The first difference.
+section Differences
+
+/// The number of positions from which two forms agree, added to `n`.
+fun agreed : list component → list component → ℕ → ℕ where
+  agreed (a # xs) (b # ys) n when a == b = agreed xs ys (Suc n) |
+  agreed _ _ n = n
+
+/// The position of the first letter of a form, counting its first
+/// component as at the position `k`; its length beyond `k` without one.
+fun letter_position : list component → ℕ → ℕ where
+  letter_position [] k = k |
+  letter_position (Letter _ # _) k = k |
+  letter_position (Atom _ # rest) k = letter_position rest (Suc k)
+
+/// The conflict of the normal nodes `s` and `t` whose forms `xs` and `ys`,
+/// read from a side, first differ at the position `i`: different letters
+/// there, or else a letter of one form beyond the end of the other.
+def string_conflict_lemma :
+    Leaf.side → ℕ → ℕ → list component → list component → ℕ → Leaf.string_lemma where
+  string_conflict_lemma direction s t xs ys i =
+    (if i <? length xs && i <? length ys then Leaf.LetterConflict direction s t i
+     else if i == length xs then
+       Leaf.EndpointConflict direction s t (letter_position (drop i ys) i)
+     else Leaf.EndpointConflict direction t s (letter_position (drop i xs) i))
+
+/// The letter split of the normal nodes `s` and `t` at the position `i` of
+/// their forms read from a side, where one form has an atom and the other a
+/// letter, with the atom's node first, `xs` being the form of `s`.
+def letter_split_lemma : Leaf.side → ℕ → ℕ → list component → ℕ → Leaf.string_lemma where
+  letter_split_lemma direction s t xs i =
+    (case nth xs i of
+       Just (Atom _) ⇒ Leaf.LetterSplit direction s t i
+     | _ ⇒ Leaf.LetterSplit direction t s i)
+
+/// The lemma of the inference `found` at the first difference of the forms
+/// `xs` and `ys` of the normal nodes `s` and `t`, read from a side, or
+/// `Nothing` when the forms agree.
+def side_lemma :
+    Leaf.side → ℕ → ℕ → list component → list component → inference → maybe Leaf.string_lemma where
+  side_lemma direction s t xs ys found =
+    (let i = agreed xs ys Zero in
+     case found of
+       Consistent ⇒ Nothing
+     | Conflict ⇒ Just (string_conflict_lemma direction s t xs ys i)
+     | Empty _ ⇒
+         Just (if i == length xs then Leaf.EndpointEmpty direction s t i
+               else Leaf.EndpointEmpty direction t s i)
+     | Unify _ _ ⇒ Just (Leaf.Unify direction s t i)
+     | LengthSplit _ _ ⇒ Just (Leaf.Unify direction s t i)
+     | PrefixSplit _ _ ⇒ Just (Leaf.AtomSplit direction s t i)
+     | EmptySplit _ ⇒ Just (letter_split_lemma direction s t xs i)
+     | LetterSplit _ _ ⇒ Just (letter_split_lemma direction s t xs i))
+
+/// The sides.
+section Sides
+
+/// The inference at the first difference of the forms `xs` and `ys` of
+/// normal nodes of one class, by what the E-graph knows.
+def inference_of : egraph → table → list component → list component → inference where
+  inference_of g terms xs ys =
+    compare_forms (lengths_equal g terms) (lengths_apart g terms) (known_nonempty g terms) xs ys
+
+/// Whether an inference calls for neither a decision nor a new term: the
+/// forms agree or conflict, the atoms left over are empty, or two atoms of
+/// lengths known equal are equal.
+fun direct : inference → bool where
+  direct Consistent = True |
+  direct Conflict = True |
+  direct (Empty _) = True |
+  direct (Unify _ _) = True |
+  direct _ = False
+
+/// The lemma that the first difference of the normal nodes `s` and `t` of
+/// one class calls for, or `Nothing` when their forms agree: from the
+/// front, unless the inference there is not [direct][`direct`] and the
+/// inference from the back, of the reversed forms, is.
+def difference_lemma : egraph → table → ℕ → ℕ → maybe Leaf.string_lemma where
+  difference_lemma g terms s t =
+    (let xs = form_of terms s in
+     let ys = form_of terms t in
+     let front = inference_of g terms xs ys in
+     if direct front then side_lemma Leaf.Front s t xs ys front
+     else
+       (let rxs = reverse xs in
+        let rys = reverse ys in
+        let back = inference_of g terms rxs rys in
+        if direct back then side_lemma Leaf.Back s t rxs rys back
+        else side_lemma Leaf.Front s t xs ys front))
+
+/// Loops.
+section Loops
+
+/// The position of the next atom of a form from the position `k`, when it
+/// is the atom `x` and only letters come before it.
+fun meets_again : ℕ → list component → ℕ → maybe ℕ where
+  meets_again _ [] _ = Nothing |
+  meets_again x (Letter _ # rest) k = meets_again x rest (Suc k) |
+  meets_again x (Atom y # _) k = (if x == y then Just k else Nothing)
+
+/// A list read from a side: in order from the front and reversed from the
+/// back.
+fun side_form : Leaf.side → list α → list α where
+  side_form Leaf.Front xs = xs |
+  side_form Leaf.Back xs = reverse xs
+
+/// The loop lemma in place of the letter split `LetterSplit σ s t i`: when
+/// the atom $x^\sigma_i$ of `s` comes again in `t` at a position $j > i$
+/// after letters only, `Loop σ s t i j`.
+def loop_lemma : table → Leaf.string_lemma → maybe Leaf.string_lemma where
+  loop_lemma terms reason =
+    (case reason of
+       Leaf.LetterSplit d s t i ⇒
+         (let xs = side_form d (form_of terms s) in
+          let ys = side_form d (form_of terms t) in
+          case nth xs i of
+            Just (Atom x) ⇒
+              (case meets_again x (drop i ys) i of
+                 Just j ⇒ (if i <? j then Just (Leaf.Loop d s t i j) else Nothing)
+               | Nothing ⇒ Nothing)
+          | _ ⇒ Nothing)
+     | _ ⇒ Nothing)
+
+/// Re-bracketing.
+section Alignment
+
+/// A segment of a normal node read from a side: an argument that is not a
+/// literal, or the letters of a literal, in the order that the side reads
+/// them.
+data segment
+  /// An argument that is not a literal, by its node.
+  = Part ℕ
+  /// The letters of a literal argument.
+  | Run (list ℕ)
+
+/// The segment of an argument of a normal node read from a side.
+def segment_of : Leaf.side → table → ℕ → segment where
+  segment_of direction terms x =
+    (case literal_codes (operator_of terms x) of
+       [] ⇒ Part x
+     | c # w ⇒ Run (side_form direction (c # w)))
+
+/// The segments of the node `p` read from a side, in the order that the side
+/// reads them.
+def segments_of : Leaf.side → table → ℕ → list segment where
+  segments_of direction terms p =
+    side_form direction (List.map (segment_of direction terms) (components terms p))
+
+/// The segments with the run of letters that crosses the letter position `k`
+/// split there, into its letters before `k` and those from `k`.
+fun split_at : ℕ → list segment → list segment where
+  split_at Zero segments = segments |
+  split_at (Suc k) [] = [] |
+  split_at (Suc k) (Part x # rest) = Part x # split_at k rest |
+  split_at (Suc k) (Run w # rest) =
+    (if Suc k <? length w then Run (take (Suc k) w) # Run (drop (Suc k) w) # rest
+     else Run w # split_at (Suc k - length w) rest)
+
+/// The number of the segments that begin before the letter position `k`.
+fun segments_before : ℕ → list segment → ℕ where
+  segments_before Zero _ = Zero |
+  segments_before (Suc k) [] = Zero |
+  segments_before (Suc k) (Part _ # rest) = Suc (segments_before k rest) |
+  segments_before (Suc k) (Run w # rest) = Suc (segments_before (Suc k - length w) rest)
+
+/// The nodes of segments read from a side, put in front of the reversed list
+/// `done`, in the order that the side reads them: each part itself, and
+/// each run the literal of its letters.
+fun segment_nodes : workspace → Leaf.side → list segment → list ℕ → workspace × list ℕ where
+  segment_nodes ws direction [] done = (ws, reverse done) |
+  segment_nodes ws direction (Part x # rest) done = segment_nodes ws direction rest (x # done) |
+  segment_nodes ws direction (Run w # rest) done =
+    (let (ws, l) = literal_node ws (side_form direction w) in
+     segment_nodes ws direction rest (l # done))
+
+/// The re-bracketing of the normal node `p` read from a side at the letter
+/// positions `ks`: the node of its segments with the runs that cross those
+/// positions split there, which has the expansion of `p`, with its segments.
+/// A node that no run crosses there is its own re-bracketing.
+def rebracket : workspace → Leaf.side → ℕ → list ℕ → workspace × ℕ × list segment where
+  rebracket ws direction p ks =
+    (let segments = foldr split_at (segments_of direction (terms ws) p) ks in
+     let (ws, xs) = segment_nodes ws direction segments [] in
+     let (ws, q) = concatenation_node ws (side_form direction xs) in
+     (ws, q, segments))
+
+/// The re-bracketings of the normal nodes `s` and `t` read from a side at
+/// the letter positions `ks` ([`rebracket`]), with their segments.
+def rebracket_pair :
+    workspace → Leaf.side → ℕ → ℕ → list ℕ →
+    workspace × (ℕ × list segment) × (ℕ × list segment) where
+  rebracket_pair ws direction s t ks =
+    (let (ws, s', ps) = rebracket ws direction s ks in
+     let (ws, t', pt) = rebracket ws direction t ks in
+     (ws, (s', ps), (t', pt)))
+
+/// The side, the nodes and the letter positions at which the lemma
+/// `reason` of a first difference, whose positions count the letters of the
+/// forms of the normal nodes that it names, re-brackets those nodes: the
+/// position `i` of the difference, and for a letter split also the
+/// position after it, so that its letter is a literal of its own; and for
+/// an endpoint the position `j` that it names beyond the end of the form of
+/// `s`. `Nothing` for a lemma that names no positions.
+fun alignment_points : Leaf.string_lemma → maybe (Leaf.side × ℕ × ℕ × list ℕ) where
+  alignment_points (Leaf.Unify d s t i) = Just (d, s, t, [i]) |
+  alignment_points (Leaf.AtomSplit d s t i) = Just (d, s, t, [i]) |
+  alignment_points (Leaf.LetterConflict d s t i) = Just (d, s, t, [i]) |
+  alignment_points (Leaf.LetterSplit d s t i) = Just (d, s, t, [i; Suc i]) |
+  alignment_points (Leaf.EndpointEmpty d s t j) = Just (d, s, t, [j]) |
+  alignment_points (Leaf.EndpointConflict d s t j) = Just (d, s, t, [j]) |
+  alignment_points (Leaf.Loop d s t i j) = Just (d, s, t, [i]) |
+  alignment_points _ = Nothing
+
+/// The lemma `reason` of a first difference named against the re-bracketed
+/// nodes `s` and `t`, whose segments are `ps` and `pt`, with each letter
+/// position counted in the segments before it ([`segments_before`]): of `s`
+/// for a position that both forms read, and of `t` for one that only the
+/// form of `t` reads.
+fun rebracketed_lemma :
+    Leaf.string_lemma → ℕ → ℕ → list segment → list segment → Leaf.string_lemma where
+  rebracketed_lemma (Leaf.Unify d _ _ i) s t ps _ = Leaf.Unify d s t (segments_before i ps) |
+  rebracketed_lemma (Leaf.AtomSplit d _ _ i) s t ps _ =
+    Leaf.AtomSplit d s t (segments_before i ps) |
+  rebracketed_lemma (Leaf.LetterConflict d _ _ i) s t ps _ =
+    Leaf.LetterConflict d s t (segments_before i ps) |
+  rebracketed_lemma (Leaf.LetterSplit d _ _ i) s t ps _ =
+    Leaf.LetterSplit d s t (segments_before i ps) |
+  rebracketed_lemma (Leaf.EndpointEmpty d _ _ j) s t _ pt =
+    Leaf.EndpointEmpty d s t (segments_before j pt) |
+  rebracketed_lemma (Leaf.EndpointConflict d _ _ j) s t _ pt =
+    Leaf.EndpointConflict d s t (segments_before j pt) |
+  rebracketed_lemma (Leaf.Loop d _ _ i j) s t ps pt =
+    Leaf.Loop d s t (segments_before i ps) (segments_before j pt) |
+  rebracketed_lemma reason _ _ _ _ = reason
+
+/// The lemma `reason` of a first difference named against the
+/// re-bracketings of its nodes at its [points][`alignment_points`], with the
+/// pairs of each node and its re-bracketing; a lemma that names no positions
+/// is its own alignment.
+def aligned_lemma :
+    workspace → Leaf.string_lemma → workspace × Leaf.string_lemma × list (ℕ × ℕ) where
+  aligned_lemma ws reason =
+    (case alignment_points reason of
+       Nothing ⇒ (ws, reason, [])
+     | Just (d, s, t, ks) ⇒
+         (let (ws, (s', ps), (t', pt)) = rebracket_pair ws d s t ks in
+          (ws, rebracketed_lemma reason s' t' ps pt, [(s, s'); (t, t')])))
+
+/// The lemma to send for the lemma `found` of a first difference, aligned
+/// ([`aligned_lemma`]), with the pairs of the nodes that it names and their
+/// re-bracketings: the loop lemma of `found` when it has one whose
+/// alignment has not been sent, and `found` otherwise.
+def chosen_lemma :
+    string_state → workspace → Leaf.string_lemma →
+    workspace × Leaf.string_lemma × list (ℕ × ℕ) where
+  chosen_lemma state ws found =
+    (case loop_lemma (terms ws) found of
+       Just loop ⇒
+         (let (built, reason, pairs) = aligned_lemma ws loop in
+          if was_sent state reason then aligned_lemma ws found else (built, reason, pairs))
+     | Nothing ⇒ aligned_lemma ws found)
+
+/// Sending the lemmas.
+section Sending
+
+/// Send that the first node of each pair equals the second, its
+/// re-bracketing, by `Associate`, unless they are one node or the lemma has
+/// been sent.
+fun send_associations : string_state → workspace → list (ℕ × ℕ) → string_state × workspace where
+  send_associations state ws [] = (state, ws) |
+  send_associations state ws ((s, s') # rest) =
+    (let reason = Leaf.Associate s s' in
+     if s == s' || was_sent state reason then send_associations state ws rest
+     else send_associations (record_sent state reason) (send_lemma ws reason) rest)
+
+/// Send the lemma that the first difference of the normal nodes `s` and
+/// `t` calls for, or the loop lemma in its place, named against their
+/// re-bracketings ([`chosen_lemma`]), after the lemmas that make the nodes
+/// equal to those ([`send_associations`]), unless it has been sent. The
+/// applications of `str.prefix` and `str.suffix` that a split interns are
+/// its witnesses (`Logic.SMT.Strings.Theory.Solver.Lemmas.note_witnesses`).
+def compare_pair : string_state → egraph → workspace → ℕ → ℕ → string_state × workspace where
+  compare_pair state g ws s t =
+    (case difference_lemma g (terms ws) s t of
+       Nothing ⇒ (state, ws)
+     | Just found ⇒
+         (let (built, reason, pairs) = chosen_lemma state ws found in
+          if was_sent state reason then (state, ws)
+          else
+            (let (state, built) = send_associations state built pairs in
+             let sent = send_lemma built reason in
+             let state = record_sent state reason in
+             let before = Table.size (terms built) in
+             (if split_lemma reason
+              then note_witnesses state (terms sent) before (Table.size (terms sent) - before)
+              else state,
+              sent))))
+
+/// Compare the normal node `p` with each of the others, in order.
+fun compare_with : string_state → egraph → workspace → ℕ → list ℕ → string_state × workspace where
+  compare_with state _ ws _ [] = (state, ws) |
+  compare_with state g ws p (q # rest) =
+    (let (state, ws) = compare_pair state g ws p q in
+     compare_with state g ws p rest)
+
+/// Compare the normal nodes of the class of `x`, its concatenations before
+/// its literals, with the first of them.
+def compare_class : string_state → egraph → workspace → ℕ → string_state × workspace where
+  compare_class state g ws x =
+    (let nodes = class_listed state g Concatenations x ++ class_listed state g Literals x in
+     case filter (normal state g (terms ws)) nodes of
+       [] ⇒ (state, ws)
+     | p # rest ⇒ compare_with state g ws p rest)
+
+/// Whether the node `t` leads its class: it is the first of its class's
+/// concatenations, or, when the class has none, the first of its literals.
+def leads : string_state → egraph → ℕ → bool where
+  leads state g t =
+    (case class_first state g Concatenations t of
+       Just c ⇒ c == t
+     | Nothing ⇒ (case class_first state g Literals t of Just l ⇒ l == t | Nothing ⇒ False))
+
+/// Compare the classes led by the registered nodes from the item `i`,
+/// `remaining` of them.
+fun compare_from : string_state → egraph → workspace → ℕ → ℕ → string_state × workspace where
+  compare_from state _ ws _ Zero = (state, ws) |
+  compare_from state g ws i (Suc remaining) =
+    (let t = Registry.value_of (lists state) i in
+     let (state, ws) = (if leads state g t then compare_class state g ws t else (state, ws)) in
+     compare_from state g ws (Suc i) remaining)
+
+/// Compare the normal nodes of every class.
+def compare_all : string_state → egraph → workspace → string_state × workspace where
+  compare_all state g ws = compare_from state g ws Zero (Registry.item_count (lists state))

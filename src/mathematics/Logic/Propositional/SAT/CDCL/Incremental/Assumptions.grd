@@ -1,0 +1,203 @@
+/// Assumptions of an incremental call: literals decided first, in order, and
+/// the core of those that the clauses refute.
+///
+/// An incremental call solves the clauses under *assumptions*, literals that
+/// its model must make true. [`assume_literals`] records them for the next
+/// search, each once, first admitting their variables, created when new and
+/// restored when inprocessing removed them
+/// ([`theory@Logic.Propositional.SAT.CDCL.Incremental.Clauses`]), and freezes
+/// those variables so that inprocessing keeps them; [`release_assumptions`]
+/// melts them again after the call. The search decides the assumptions before
+/// any literal of its own, assumption `i` at decision level `i + 1`, by
+/// asking [`next_assumption`] before each decision: an open assumption is
+/// decided, one already true opens an empty level, so that levels and
+/// assumptions stay in step, and the search decides for itself once every
+/// assumption holds. Restarts and backjumps need nothing more, since the
+/// assumptions of the levels they undo are decided again. As the assumptions
+/// are distinct, those true at distinct levels are on distinct variables, so
+/// there are never more decision levels than variables.
+///
+/// A false assumption `a` ends the call ([`contradict`]). Its *core* is `a`
+/// with the assumptions decided in the reason closure of `¬a`, which together
+/// falsify the clauses, and each is flagged as failed ([`failed_literal`],
+/// [`core`]). The clause of their complements is derived by reverse unit
+/// propagation from that closure
+/// ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Chain`]) and logged, so
+/// that the core is refuted by that clause and the unit clauses of its
+/// literals. When `¬a` holds at the root level, the core is `a` alone; when
+/// `¬a` is itself an assumption, the core is the two of them. A theory
+/// literal in the closure without a reason clause is first explained by the
+/// search's hook, as conflict analysis explains one; when it stays
+/// unexplained, the walk stops there: the core is then every assumption up
+/// to `a`, and no clause is derived. The flags are read before the
+/// assumptions are released.
+theory Logic.Propositional.SAT.CDCL.Incremental.Assumptions where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Chain
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Incremental.Clauses
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+/// Setting the assumptions of a call.
+section Setting assumptions
+
+/// Change the frozen counts of the variables of the `k` literals of the
+/// array from index `i` on by `change`.
+fun refreeze : ℕ → Array.array ℕ → (ℕ → ℕ) → Array.array ℕ → ℕ → Array.array ℕ where
+  refreeze Zero literals change frozen i = frozen |
+  refreeze (Suc k) literals change frozen i =
+    (let v = variable (Maybe.default 0 (Array.get literals i)) in
+     let count = Maybe.default 0 (Array.get frozen v) in
+     refreeze k literals change (Array.set frozen v (change count)) (Suc i))
+
+/// Set the flags of the `k` literals of the array from index `i` on to `b`.
+fun flag_from : ℕ → Array.array ℕ → bool → Array.array bool → ℕ → Array.array bool where
+  flag_from Zero literals b flags i = flags |
+  flag_from (Suc k) literals b flags i =
+    (let l = Maybe.default 0 (Array.get literals i) in
+     flag_from k literals b (Array.set flags l b) (Suc i))
+
+/// Melt the variables of the assumptions, clear their failed flags and drop
+/// them. Every flag is then clear.
+def release_assumptions : solver τ γ → solver τ γ where
+  release_assumptions s =
+    (let current = assumptions s in
+     let n = Array.length current in
+     let melted = refreeze n current (λc. c - 1) (frozen s) 0 in
+     let cleared = flag_from n current False (failed s) 0 in
+     with_assumptions Array.empty (with_failed cleared (with_frozen melted s)))
+
+/// Push the literals after the entries of the array, each once, flagging
+/// each pushed; the literals already flagged are skipped.
+fun store_assumptions : list ℕ → Array.array ℕ → Array.array bool →
+    Array.array ℕ × Array.array bool where
+  store_assumptions [] stored flags = (stored, flags) |
+  store_assumptions (l # ls) stored flags =
+    (if Maybe.default False (Array.get flags l) then store_assumptions ls stored flags
+     else store_assumptions ls (Array.push stored l) (Array.set flags l True))
+
+/// Make the literals, each once, the assumptions of the next search, at the
+/// root level: the previous ones are released, and the variables mentioned
+/// are admitted and frozen. The failed flags, all clear after the release,
+/// serve to skip repeated literals and are cleared again.
+def assume_literals : solver τ γ → list ℕ → solver τ γ where
+  assume_literals s literals =
+    (let s1 = admit_literals (release_assumptions s) literals in
+     let (stored, flags) = store_assumptions literals Array.empty (failed s1) in
+     let k = Array.length stored in
+     let cleared = flag_from k stored False flags 0 in
+     let frozen1 = refreeze k stored Suc (frozen s1) 0 in
+     with_assumptions stored (with_failed cleared (with_frozen frozen1 s1)))
+
+/// Deciding the assumptions.
+section Decisions
+
+/// What the search does next about the assumptions.
+data assumption_step τ γ
+  /// The next assumption is decided, or opens an empty level when it is
+  /// already true.
+  = Assumed (solver τ γ)
+  /// Every assumption holds; the search decides for itself, with the engine
+  /// unchanged.
+  | AllHold (solver τ γ)
+  /// An assumption is false; its core is flagged.
+  | Contradicted (solver τ γ)
+
+/// Flag the literals as failed.
+fun flag_all : list ℕ → Array.array bool → Array.array bool where
+  flag_all [] failed = failed |
+  flag_all (l # ls) failed = flag_all ls (Array.set failed l True)
+
+/// The true literal of an assigned variable.
+def holding : solver τ γ → ℕ → ℕ where
+  holding s v = (if value s (positive v) == Holds then positive v else negative v)
+
+/// Walk, with fuel, the reason closure of the variables `pending` above the
+/// root level, marking each variable once, and put the true literal of each
+/// decision met in front of `core`. A theory literal without a reason clause
+/// is first explained by `explain`. The result is the engine with those
+/// explanations, the core, and whether the walk was complete: it stops at a
+/// theory literal that stays unexplained.
+fun gather_core : ℕ → (solver τ γ → ℕ → solver τ γ) → solver τ γ → list ℕ → Stamp.stamps →
+    list ℕ → solver τ γ × list ℕ × bool where
+  gather_core Zero _ s _ _ core = (s, core, False) |
+  gather_core (Suc _) _ s [] _ core = (s, core, True) |
+  gather_core (Suc fuel) explain s (v # pending) seen core =
+    (if Stamp.marked seen v || level_of s v == 0 then gather_core fuel explain s pending seen core
+     else
+       (let s1 = (if reason_of s v == 1 then explain s v else s) in
+        let marked = Stamp.mark seen v in
+        let r = reason_of s1 v in
+        if r == 0 then gather_core fuel explain s1 pending marked (holding s1 v # core)
+        else if r == 1 then (s1, core, False)
+        else
+          (let more = map variable (Arena.literals (arena s1) r) in
+           gather_core fuel explain s1 (more ++ pending) marked core)))
+
+/// Record the core of the false assumption `a`, the assumption of the
+/// current level, explaining theory reasons by `explain`: flag it and the
+/// assumptions decided in the reason closure of `¬a`, and log the clause of
+/// their complements, derived from that closure.
+def contradict : (solver τ γ → ℕ → solver τ γ) → solver τ γ → ℕ → solver τ γ where
+  contradict explain s a =
+    (let v = variable a in
+     if level_of s v == 0 then with_failed (Array.set (failed s) a True) s
+     else if reason_of s v == 0 then with_failed (flag_all [a; complement a] (failed s)) s
+     else
+       (let fuel = Arena.limit (arena s) + assigned s + 2 in
+        let seen = Stamp.make_stamps (variables s) in
+        let (s0, core, complete) = gather_core fuel explain s [v] seen [] in
+        if notb complete then
+          with_failed (flag_from (Suc (level s0)) (assumptions s0) True (failed s0) 0) s0
+        else
+          (let r = reason_of s0 v in
+           let s1 = with_failed (flag_all (a # core) (failed s0)) s0 in
+           let clause = complement a # map complement core in
+           let (s2, hints, found) = chain (keep_clause s1 clause) r in
+           let s3 = clear_analysis s2 in
+           if notb found then s3
+           else
+             (let i = next_id s3 in
+              with_next_id (Suc i) (with_log (Proof.add_derived (log s3) i clause hints) s3)))))
+
+/// The next step about the assumptions: decide the assumption of the
+/// current level, open an empty level for one already true, record the core
+/// of a false one, explaining theory reasons by `explain`, or leave the
+/// decision to the search once there are no more.
+def next_assumption : (solver τ γ → ℕ → solver τ γ) → solver τ γ → assumption_step τ γ where
+  next_assumption explain s =
+    (let k = level s in
+     if Array.length (assumptions s) ≤? k then AllHold s
+     else
+       (let a = Maybe.default 0 (Array.get (assumptions s) k) in
+        case value s a of
+          Holds ⇒ Assumed (open_level s)
+        | Unassigned ⇒ Assumed (decide_literal s a)
+        | Fails ⇒ Contradicted (contradict explain s a)))
+
+/// Reading the core.
+section Cores
+
+/// Whether literal `l` is a failed assumption of the current call.
+def failed_literal : solver τ γ → ℕ → bool where
+  failed_literal s l = Maybe.default False (Array.get (failed s) l)
+
+/// The failed assumptions of the current call, in the order assumed.
+def core : solver τ γ → list ℕ where
+  core s = filter (failed_literal s) (Array.to_list (assumptions s))

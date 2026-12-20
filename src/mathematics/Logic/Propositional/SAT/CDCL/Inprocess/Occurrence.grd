@@ -1,0 +1,370 @@
+/// Occurrence lists: for every literal, the clauses that contain it.
+///
+/// Subsumption and variable elimination compare a clause with the clauses
+/// sharing its literals, which the watch lists of propagation do not supply.
+/// Their rounds work on occurrence lists instead: for each literal code `l`,
+/// vector `l` of a [pool][`type@Data.Vector.Pool.Basic.pool`] holds the arena
+/// references of clauses containing `l`. A round builds the lists of every
+/// irredundant clause from the arena ([`build`]), or connects chosen clauses
+/// itself ([`connect`], [`connect_literal`]), and connects the clauses it adds.
+///
+/// Removing a clause only marks it garbage in the arena, which every traversal
+/// checks, so its references stay in the lists until a list is
+/// [flushed][`flush`]. Strengthening a clause in place removes one of its
+/// literals, and the round [disconnects][`disconnect`] the clause from that
+/// literal's list. The count of a list therefore bounds the number of live
+/// clauses containing its literal, and is exact after a flush. The lists hold
+/// naturals only and are threaded linearly, so an implementation updates them
+/// in place; building them visits every literal of every clause once.
+///
+/// Occurrence lists [name only clauses][`names_clauses`] of an arena when
+/// they are well formed and every reference within a list is a reference of
+/// the arena, so that a round reads only clauses of the arena
+/// ([`occurrence_member`]). Empty lists name only clauses
+/// ([`names_clauses_empty`]); connecting clauses of the arena and
+/// compacting keep the lists naming only clauses ([`names_clauses_connect`],
+/// [`names_clauses_compact`]), so the lists built from a well-formed arena
+/// do ([`names_clauses_build`]); and so do they for every arena with the
+/// same references ([`names_clauses_same`]).
+theory Logic.Propositional.SAT.CDCL.Inprocess.Occurrence where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Pool.Basic as Pool
+import Data.Vector.Pool.Compaction as Compaction
+import Data.Vector.Pool.Laws as PoolLaws
+import Data.Vector.Pool.Pushing as Pushing
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Order.Linear
+
+section Lists
+
+/// The occurrence lists: vector `l` holds the references of clauses
+/// containing the literal with code `l`.
+alias occurrences = Pool.pool ℕ
+
+/// Empty occurrence lists for the literals of `n` variables.
+def empty : ℕ → occurrences where
+  empty n = Pool.make_pool (n + n)
+
+/// The number of references in the list of a literal: an upper bound on its
+/// live occurrences, exact after a [flush][`flush`].
+def count : occurrences → ℕ → ℕ where
+  count lists l = Pool.size_of lists l
+
+/// Reference `j` of the list of literal `l`; zero beyond its end, which is no
+/// clause reference.
+def occurrence : occurrences → ℕ → ℕ → ℕ where
+  occurrence lists l j = default 0 (Pool.get_at lists l j)
+
+/// Add the clause at `r` to the list of the literal `l` only.
+def connect_literal : occurrences → ℕ → ℕ → occurrences where
+  connect_literal lists l r = Pool.push_to lists l r
+
+/// Add the clause at `r` to the lists of `count` of its literals from
+/// position `k` on.
+fun connect_from : ℕ → Arena.arena → ℕ → ℕ → occurrences → occurrences where
+  connect_from Zero a r k lists = lists |
+  connect_from (Suc count) a r k lists =
+    (let l = Arena.literal a r k in
+     connect_from count a r (Suc k) (connect_literal lists l r))
+
+/// Add the clause at `r` to the lists of all its literals.
+def connect : occurrences → Arena.arena → ℕ → occurrences where
+  connect lists a r = connect_from (Arena.size a r) a r 0 lists
+
+/// Whether the clause at `r` takes part in an occurrence round: it is live and
+/// irredundant.
+def irredundant : Arena.arena → ℕ → bool where
+  irredundant a r = notb (Arena.garbage a r) && notb (Arena.redundant a r)
+
+/// Connect every irredundant clause from the reference `r` on, visiting at
+/// most `remaining` clauses.
+fun build_from : ℕ → Arena.arena → ℕ → occurrences → occurrences where
+  build_from Zero a r lists = lists |
+  build_from (Suc remaining) a r lists =
+    (if Arena.limit a ≤? r then lists
+     else
+       (let connected = (if irredundant a r then connect lists a r else lists) in
+        build_from remaining a (Arena.next a r) connected))
+
+/// The occurrence lists of the irredundant clauses of an arena over `n`
+/// variables, in arena order. Every clause occupies at least one word, so the
+/// arena's length bounds the clauses visited.
+def build : Arena.arena → ℕ → occurrences where
+  build a n = Pool.compact (build_from (Arena.limit a) a Arena.first (empty n))
+
+section Removal
+
+/// Keep the references among `remaining` entries of the list of `l` from index
+/// `j` on that are neither `r` nor garbage, moving each to index `k`, the
+/// number kept so far.
+fun sweep_from : ℕ → Arena.arena → ℕ → ℕ → ℕ → ℕ → occurrences → occurrences where
+  sweep_from Zero a l r j k lists = Pool.truncate_to lists l k |
+  sweep_from (Suc remaining) a l r j k lists =
+    (let s = occurrence lists l j in
+     if s == r || Arena.garbage a s then
+       sweep_from remaining a l r (Suc j) k lists
+     else
+       (let kept = Pool.set_at lists l k s in
+        sweep_from remaining a l r (Suc j) (Suc k) kept))
+
+/// Remove the references of garbage clauses from the list of `l`, keeping the
+/// order of the others.
+def flush : occurrences → Arena.arena → ℕ → occurrences where
+  flush lists a l =
+    (let n = count lists l in
+     sweep_from n a l 0 0 0 lists)
+
+/// Remove the clause at `r` from the list of `l`, as strengthening does when
+/// it removes `l` from the clause; garbage references go on the way.
+def disconnect : occurrences → Arena.arena → ℕ → ℕ → occurrences where
+  disconnect lists a l r =
+    (let n = count lists l in
+     sweep_from n a l r 0 0 lists)
+
+section Named clauses
+
+/// The occurrence lists name only clauses of the arena `a`: they are well
+/// formed, and every reference within the list of a literal is a reference
+/// of `a`.
+def names_clauses : occurrences → Arena.arena → prop where
+  names_clauses lists a =
+    (PoolLaws.well_formed lists ∧
+     (∀l j. j < count lists l ⇒ occurrence lists l j ∈ Layout.references a))
+
+/// Empty occurrence lists name only clauses of every arena.
+lemma names_clauses_empty:
+  shows names_clauses (empty n) a
+by (simp add: names_clauses.def empty.def count.def)
+
+/// Adding a clause of the arena to the list of one literal keeps the lists
+/// naming only clauses of the arena: the new reference is the clause, and
+/// every other one is where it was.
+lemma names_clauses_connect_literal:
+  assumes named: names_clauses lists a
+      and member: r ∈ Layout.references a
+    shows names_clauses (connect_literal lists l r) a
+proof -
+  let ?pushed = Pool.push_to lists l r
+  have formed: PoolLaws.well_formed lists
+      and listed: ∀m j. j < count lists m ⇒ occurrence lists m j ∈ Layout.references a
+    using named
+    by (auto simp: names_clauses.def)
+  have each: occurrence ?pushed m j ∈ Layout.references a if below: j < count ?pushed m for m j
+  proof (cases ((m == l) && (l <? Pool.count lists)))
+    case True
+    have same: m = l
+        and room: (l <? Pool.count lists) = True
+      using True
+      by (cases (m == l); cases (l <? Pool.count lists); auto)
+    have sized: j < Suc (count lists l)
+      using below same room Pushing.size_of_push_to[of lists l r l]
+      by (auto simp: count.def)
+    show ?thesis
+    proof (cases (j == Pool.size_of lists l))
+      case True
+      have hit: j = Pool.size_of lists l
+        using True
+        by simp
+      have read: Pool.get_at ?pushed l (Pool.size_of lists l) = Just r
+        using Pushing.get_at_push_to[OF formed, of l r l (Pool.size_of lists l)] room
+        by simp
+      show ?thesis
+        using read hit same member
+        by (simp add: occurrence.def)
+    next
+      case False
+      have read: Pool.get_at ?pushed l j = Pool.get_at lists l j
+        using Pushing.get_at_push_to[OF formed, of l r l j] room False
+        by simp
+      have earlier: j < count lists l
+        using sized False
+        by (simp add: count.def; omega)
+      have old: occurrence lists l j ∈ Layout.references a
+        using listed earlier
+        by blast
+      show ?thesis
+        using read same False old
+        by (simp add: occurrence.def)
+    qed
+  next
+    case False
+    have read: Pool.get_at ?pushed m j = Pool.get_at lists m j
+      using Pushing.get_at_push_to[OF formed, of l r m j] False
+      by (cases (m == l); cases (l <? Pool.count lists); auto)
+    have sized: j < count lists m
+      using below False Pushing.size_of_push_to[of lists l r m]
+      by (auto simp: count.def)
+    show ?thesis
+      using read sized listed
+      by (simp add: occurrence.def)
+  qed
+  show ?thesis
+    using Pushing.well_formed_push_to[OF formed, of l r] each
+    by (simp add: names_clauses.def connect_literal.def)
+qed
+
+/// Adding a clause of the arena to the lists of some of its literals keeps
+/// the lists naming only clauses of the arena.
+lemma names_clauses_connect_from:
+  assumes named: names_clauses lists a
+      and member: r ∈ Layout.references a
+    shows names_clauses (connect_from k b r i lists) a
+using named
+proof (induct k arbitrary: i lists)
+  case (Zero i1 lists1)
+  then show ?case
+    by simp
+next
+  case (Suc k1 i1 lists1)
+  have names_clauses (connect_literal lists1 (Arena.literal b r i1) r) a
+    by (rule names_clauses_connect_literal[OF Suc.prems member])
+  then show ?case
+    using Suc.IH
+    by simp
+qed
+
+/// Adding a clause of the arena to the lists of all its literals keeps the
+/// lists naming only clauses of the arena.
+lemma names_clauses_connect:
+  assumes named: names_clauses lists a
+      and member: r ∈ Layout.references a
+    shows names_clauses (connect lists b r) a
+using names_clauses_connect_from[OF named member]
+by (simp add: connect.def)
+
+/// Compacting occurrence lists keeps them naming only clauses of the arena:
+/// compaction keeps every list and its references.
+lemma names_clauses_compact:
+  assumes named: names_clauses lists a
+    shows names_clauses (Pool.compact lists) a
+proof -
+  have formed: PoolLaws.well_formed lists
+    using named
+    by (simp add: names_clauses.def)
+  show ?thesis
+    using named Compaction.well_formed_compact[OF formed] Compaction.get_at_compact[OF formed]
+    by (simp add: names_clauses.def occurrence.def count.def)
+qed
+
+/// Occurrence lists that name only clauses of an arena name only clauses
+/// of every arena with the same references.
+lemma names_clauses_same:
+  assumes named: names_clauses lists a
+      and same: Layout.references b = Layout.references a
+    shows names_clauses lists b
+using named same
+by (simp add: names_clauses.def)
+
+/// Every reference within the list of a literal, in occurrence lists that
+/// name only clauses of an arena, is a reference of the arena.
+lemma occurrence_member:
+  assumes named: names_clauses lists a
+      and below: j < count lists l
+    shows occurrence lists l j ∈ Layout.references a
+using named below
+by (simp add: names_clauses.def)
+
+/// Connecting the clauses of a tiling of an arena that the test `p`
+/// selects, by a walk given by its equations, keeps occurrence lists naming
+/// only clauses of the arena: the walk stops after `k` clauses or at the
+/// arena's limit, and otherwise connects the clause at `r` when `p` selects
+/// it and walks on from the next one. Building the lists of the irredundant
+/// clauses ([`names_clauses_build_from`]) and connecting the candidates of a
+/// subsumption round are such walks.
+lemma names_clauses_connect_selected:
+    fixes walk : ℕ → ℕ → occurrences → occurrences
+      and p : ℕ → bool
+  assumes stop: ∀r lists. walk Zero r lists = lists
+      and step: ∀k r lists. walk (Suc k) r lists =
+                (if Arena.limit a ≤? r then lists
+                 else walk k (Arena.next a r) (if p r then connect lists a r else lists))
+      and tiled: Layout.tiles a r cs (Arena.limit a)
+      and listed: ∀t. t ∈ cs ⇒ t ∈ Layout.references a
+      and named: names_clauses lists a
+    shows names_clauses (walk k r lists) a
+using tiled listed named
+proof (induct k arbitrary: r cs lists)
+  case (Zero r1 cs1 lists1)
+  then show ?case
+    using stop
+    by simp
+next
+  case (Suc k1 r1 cs1 lists1)
+  have tiled_1: Layout.tiles a r1 cs1 (Arena.limit a)
+      and listed_1: ∀t. t ∈ cs1 ⇒ t ∈ Layout.references a
+      and named_1: names_clauses lists1 a
+    using Suc.prems
+    by auto
+  show ?case
+  proof (cases (Arena.limit a ≤ r1))
+    case True
+    have (Arena.limit a ≤? r1) = True
+      using True
+      by simp
+    then show ?thesis
+      using named_1 step
+      by simp
+  next
+    case False
+    have going: (Arena.limit a ≤? r1) = False
+      using False
+      by simp
+    have inside: r1 < Arena.limit a
+      using False
+      by omega
+    obtain rest where shape: cs1 = r1 # rest
+        and later: Layout.tiles a (Arena.next a r1) rest (Arena.limit a)
+      using tiled_1 inside
+      by (cases cs1; auto)
+    have member: r1 ∈ Layout.references a
+        and rest_listed: ∀t. t ∈ rest ⇒ t ∈ Layout.references a
+      using listed_1 shape
+      by auto
+    let ?connected = (if p r1 then connect lists1 a r1 else lists1)
+    have connected: names_clauses ?connected a
+      using names_clauses_connect[OF named_1 member, of a] named_1
+      by (cases (p r1); simp)
+    show ?thesis
+      using going step Suc.IH[OF later rest_listed connected]
+      by simp
+  qed
+qed
+
+/// Connecting the irredundant clauses of a tiling of an arena, by clauses
+/// of the arena, keeps the lists naming only clauses of the arena.
+lemma names_clauses_build_from:
+  assumes tiled: Layout.tiles a r cs (Arena.limit a)
+      and listed: ∀t. t ∈ cs ⇒ t ∈ Layout.references a
+      and named: names_clauses lists a
+    shows names_clauses (build_from k a r lists) a
+by (rule names_clauses_connect_selected[of
+        (λk r lists. build_from k a r lists) (irredundant a)];
+    auto simp: Function.Basic.let_in.def intro: tiled listed named)
+
+/// The occurrence lists of the irredundant clauses of a well-formed arena
+/// name only clauses of the arena.
+lemma names_clauses_build:
+  assumes formed: Layout.well_formed a
+    shows names_clauses (build a n) a
+proof -
+  have tiled: Layout.tiles a Arena.first (Layout.references a) (Arena.limit a)
+    using formed
+    by (simp add: Layout.well_formed.def)
+  have listed: ∀t. t ∈ Layout.references a ⇒ t ∈ Layout.references a
+    by simp
+  have built: names_clauses (build_from (Arena.limit a) a Arena.first (empty n)) a
+    by (rule names_clauses_build_from[OF tiled listed names_clauses_empty])
+  show ?thesis
+    using names_clauses_compact[OF built]
+    by (simp add: build.def)
+qed

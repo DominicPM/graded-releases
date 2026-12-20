@@ -1,0 +1,300 @@
+/// TD($\lambda$), forwards and backwards.
+///
+/// TD($\lambda$) moves the value of every visited state towards its
+/// $\lambda$-return. The *forward view* says so directly: compute the returns, then
+/// add to each state the rate times its errors ([`forward_update`]). The *backward
+/// view* ([`backward_update`]) reads the experiences in order and never looks
+/// ahead. It keeps an *eligibility* for each state, which grows by one at a visit
+/// and shrinks by the discount times the decay at every step, and spreads the error
+/// of each step over all states in proportion to it.
+///
+/// For a linked record and well-formed initial table, the two offline
+/// updates give the same entry at every state ([`forward_backward`], Sutton
+/// and Barto, *Reinforcement Learning: An Introduction*, 1998). Both compute
+/// errors against the initial table. Updating the reference values within
+/// an episode can break the equality. Van Seijen and Sutton (2014) give an
+/// online variant with an exact forward view.
+///
+/// The eligibilities are a list with one entry for each state visited so far in the
+/// episode, so a backward step costs a number of table updates that grows with
+/// them. The forward update needs one pass and one table update for each
+/// experience: use it when whole episodes are recorded. Everything here is
+/// constructive.
+theory MachineLearning.Reinforcement.Returns.Traces where
+
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.Ring.Basic
+open import Algebra.Semiring
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+open import Data.Hash.Map
+open import Data.Hash.Probing.Basic
+import Data.Hash.Probing.Insertion as Insertion
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.Product.Basic as Product
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import MachineLearning.Reinforcement.Returns.Basic
+open import MachineLearning.Reinforcement.TemporalDifference.Basic
+
+/// Adding amounts to the entries of a table.
+section Amounts
+
+/// The sum of the amounts listed for a key.
+fun amount : (eq κ, additive_monoid β) ⇒ list (κ × β) → κ → β where
+  amount [] key = 0 |
+  amount ((other, value) # rest) key = (if other == key then value else 0) + amount rest key
+
+/// Add every listed amount to the entry of its key.
+fun add_all : (eq κ, hashable κ, additive_monoid β) ⇒ hash_map κ β → list (κ × β) → hash_map κ β where
+  add_all table [] = table |
+  add_all table ((key, value) # rest) = add_all (insert table key (entry table key + value)) rest
+
+/// Adding amounts keeps a table well formed.
+lemma add_all_well_formed:
+    fixes κ : {eq, hashable}
+      and β : {additive_monoid}
+      and table : hash_map κ β
+  assumes formed: well_formed table
+    shows well_formed (add_all table amounts)
+  using formed
+proof (induct amounts arbitrary: table)
+  case (Nil start)
+  then show ?case
+    by simp
+next
+  case (Cons pair rest start)
+  obtain key value where shape: pair = (key, value)
+    by (cases pair) auto
+  show ?case
+    by (simp only: shape add_all.simps; rule Cons.IH[OF Insertion.well_formed_insert[OF Cons.prems]])
+qed
+
+/// Every entry gains the sum of the amounts listed for it.
+lemma entry_add_all:
+    fixes κ : {eq, hashable}
+      and β : {additive_monoid}
+      and table : hash_map κ β
+      and key : κ
+  assumes formed: well_formed table
+    shows entry (add_all table amounts) key = entry table key + amount amounts key
+  using formed
+proof (induct amounts arbitrary: table)
+  case (Nil start)
+  show ?case
+    by (simp add: additive_monoid.right_zero)
+next
+  case (Cons pair rest start)
+  obtain other value where shape: pair = (other, value)
+    by (cases pair) auto
+  let ?moved = insert start other (entry start other + value)
+  have later: entry (add_all ?moved rest) key = entry ?moved key + amount rest key
+    by (rule Cons.IH[OF Insertion.well_formed_insert[OF Cons.prems]])
+  have here: entry ?moved key = entry start key + (if other == key then value else 0)
+  proof (cases (key = other))
+    case True
+    then show ?thesis
+      by (simp add: entry.def Insertion.lookup_insert_same[OF Cons.prems])
+  next
+    case False
+    then have apart: other ≠ key
+      by blast
+    show ?thesis
+      using Insertion.lookup_insert_other[OF Cons.prems False]
+      by (simp add: entry.def apart additive_monoid.right_zero)
+  qed
+  show ?case
+    by (simp only: shape add_all.simps amount.simps later here additive_monoid.assoc)
+qed
+
+/// Scaling every amount scales their sum.
+lemma amount_scale:
+  fixes κ : {eq}
+    and β : {ring}
+    and factor : β
+    and key : κ
+  shows amount [(other, factor ⋅ value) | (other, value) ← amounts] key = factor ⋅ amount amounts key
+proof (induct amounts)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons pair rest)
+  obtain other value where shape: pair = (other, value)
+    by (cases pair) auto
+  show ?case
+    using Cons.IH
+    by (cases (other == key)) (auto simp: shape semiring.left_distrib)
+qed
+
+/// The two updates.
+section Updates
+
+/// The forward view: every state gains the rate times the sum of the errors of its
+/// value as an estimate of the returns from it.
+def forward_update : (eq κ, hashable κ, ring β) ⇒
+    β → β → β → hash_map κ β → list (experience κ κ β) → hash_map κ β where
+  forward_update rate discount decay table steps =
+    add_all table
+      (zip_with (λstep worth. (key step, rate ⋅ (worth - entry table (key step)))) steps
+        (returns discount decay (entry table) steps))
+
+/// Add one to the eligibility of a state.
+fun visit : (eq κ, ring β) ⇒ κ → list (κ × β) → list (κ × β) where
+  visit state [] = [(state, 1)] |
+  visit state ((other, weight) # rest) =
+    if other == state then (other, weight + 1) # rest else (other, weight) # visit state rest
+
+/// The backward pass: `V` gives the values against which errors are measured,
+/// `traces` the eligibilities so far, and the table is the one being changed.
+fun backward_from : (eq κ, hashable κ, ring β) ⇒
+    β → β → β → (κ → β) → list (κ × β) → hash_map κ β → list (experience κ κ β) → hash_map κ β where
+  backward_from rate discount decay V traces table [] = table |
+  backward_from rate discount decay V traces table (step # later) =
+    let eligible = visit (key step) [(state, discount ⋅ decay ⋅ weight) | (state, weight) ← traces] in
+    let change = rate ⋅ surprise discount V step in
+    let moved = add_all table [(state, change ⋅ weight) | (state, weight) ← eligible] in
+      backward_from rate discount decay V (case arrival step of Nothing ⇒ [] | Just _ ⇒ eligible) moved later
+
+/// The backward view, from no eligibilities and with errors measured against the
+/// table at the start.
+def backward_update : (eq κ, hashable κ, ring β) ⇒
+    β → β → β → hash_map κ β → list (experience κ κ β) → hash_map κ β where
+  backward_update rate discount decay table steps =
+    backward_from rate discount decay (entry table) [] table steps
+
+/// The two views agree.
+section Equivalence
+
+/// A visit adds one to the eligibility of its state and changes no other.
+lemma amount_visit:
+  fixes κ : {eq}
+    and β : {comm_ring}
+    and traces : list (κ × β)
+    and state key : κ
+  shows amount (visit state traces) key = amount traces key + (if state == key then 1 else 0)
+proof (induct traces)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons pair rest)
+  obtain other weight where shape: pair = (other, weight)
+    by (cases pair) auto
+  show ?case
+  proof (cases (other = state))
+    case True
+    show ?thesis
+      by (cases (state == key)) (simp add: shape True; ring)
+  next
+    case False
+    show ?thesis
+      by (simp add: shape False Cons.IH; ring)
+  qed
+qed
+
+/// The first entry of a list of advantages, zero for none.
+fun leading : zero β ⇒ list β → β where
+  leading [] = 0 |
+  leading (first # _) = first
+
+/// **What the backward pass adds.** Each state gains the rate times the sum of the
+/// advantages of its visits, and what its eligibility from before the list still
+/// collects from the first of them.
+lemma entry_backward_from:
+    fixes κ : {eq, hashable}
+      and β : {comm_ring}
+      and rate discount decay : β
+      and V : κ → β
+      and table : hash_map κ β
+      and state : κ
+  assumes formed: well_formed table
+    shows entry (backward_from rate discount decay V traces table steps) state =
+      entry table state +
+        (rate ⋅ (discount ⋅ decay ⋅ amount traces state) ⋅ leading (advantages discount decay V steps) +
+          amount (zip_with (λstep advantage. (key step, rate ⋅ advantage)) steps (advantages discount decay V steps))
+            state)
+  using formed
+proof (induct steps arbitrary: traces table)
+  case (Nil weights start)
+  show ?case
+    by simp
+next
+  case (Cons step later weights start)
+  let ?eligible = visit (key step) [(state, discount ⋅ decay ⋅ weight) | (state, weight) ← weights]
+  let ?change = rate ⋅ surprise discount V step
+  let ?moved = add_all start [(state, ?change ⋅ weight) | (state, weight) ← ?eligible]
+  let ?rest = advantages discount decay V later
+  let ?first = surprise discount V step +
+    (case arrival step of Nothing ⇒ 0 | Just _ ⇒ discount ⋅ decay ⋅ leading ?rest)
+  let ?remaining = case arrival step of Nothing ⇒ [] | Just _ ⇒ ?eligible
+  let ?gains = amount (zip_with (λstep advantage. (key step, rate ⋅ advantage)) later ?rest) state
+  let ?here = if key step == state then (1 : β) else 0
+  have formed_moved: well_formed ?moved
+    by (rule add_all_well_formed[OF Cons.prems])
+  have later_entry: entry (backward_from rate discount decay V ?remaining ?moved later) state =
+      entry ?moved state + (rate ⋅ (discount ⋅ decay ⋅ amount ?remaining state) ⋅ leading ?rest + ?gains)
+    by (rule Cons.IH[OF formed_moved])
+  have eligible: amount ?eligible state = discount ⋅ decay ⋅ amount weights state + ?here
+    by (simp only: amount_visit amount_scale)
+  have moved: entry ?moved state = entry start state + ?change ⋅ amount ?eligible state
+    by (simp only: entry_add_all[OF Cons.prems] amount_scale)
+  have first: advantages discount decay V (step # later) = ?first # ?rest
+    by (cases (arrival step); cases ?rest) (auto simp: let_in.def)
+  have start_leading: leading (advantages discount decay V (step # later)) = ?first
+    by (simp only: first leading.simps)
+  have gained: amount (zip_with (λstep advantage. (key step, rate ⋅ advantage)) (step # later)
+      (advantages discount decay V (step # later))) state = rate ⋅ ?first ⋅ ?here + ?gains
+    by (cases (key step == state)) (auto simp: first)
+  have passed: entry (backward_from rate discount decay V weights start (step # later)) state =
+      entry ?moved state + (rate ⋅ (discount ⋅ decay ⋅ amount ?remaining state) ⋅ leading ?rest + ?gains)
+    by (simp only: backward_from.simps let_in.def; rule later_entry)
+  show ?case
+  proof (cases (arrival step))
+    case Nothing
+    show ?thesis
+      by (simp only: passed start_leading gained moved eligible; simp only: Nothing maybe.case.simps amount.simps; ring)
+  next
+    case (Just arrived)
+    show ?thesis
+      by (simp only: passed start_leading gained moved eligible; simp only: Just maybe.case.simps eligible; ring)
+  qed
+qed
+
+/// **Offline TD($\lambda$).** With a linked record and well-formed table,
+/// both updates give the same value at every state for any rate, discount
+/// and decay.
+theorem forward_backward:
+    fixes κ : {eq, hashable}
+      and β : {comm_ring}
+      and rate discount decay : β
+      and table : hash_map κ β
+      and state : κ
+  assumes formed: well_formed table
+      and chained: lift (linked steps)
+    shows entry (forward_update rate discount decay table steps) state =
+      entry (backward_update rate discount decay table steps) state
+proof -
+  let ?V = entry table
+  have same: zip_with (λstep worth. (key step, rate ⋅ (worth - ?V (key step)))) others
+        (zip_with (λstep advantage. ?V (key step) + advantage) others errors) =
+      zip_with (λstep advantage. (key step, rate ⋅ advantage)) others errors
+    for others : list (experience κ κ β)
+    and errors
+  proof (induct others arbitrary: errors)
+    case (Nil amounts)
+    show ?case
+      by simp
+  next
+    case (Cons step later amounts)
+    have cancel: ?V (key step) + worth - ?V (key step) = worth for worth
+      by ring
+    show ?case
+      by (cases amounts) (auto simp: cancel Cons.IH)
+  qed
+  show ?thesis
+    by (simp only: forward_update.def backward_update.def entry_add_all[OF formed] entry_backward_from[OF formed]
+      returns_advantages[OF chained] same; simp)
+qed

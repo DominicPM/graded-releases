@@ -1,0 +1,950 @@
+/// Subsumption keeps the invariants of the search.
+///
+/// [`subsume`] changes nothing unless every trail literal is fixed, and then
+/// simplifies the engine and installs the arena, log and next identifier
+/// left by [`subsume_from`], with watch lists rebuilt from the arena
+/// ([`subsume_cases`]). The candidate lists of a well-formed arena
+/// [name only its clauses][`Logic.Propositional.SAT.CDCL.Inprocess.Occurrence.names_clauses`]
+/// ([`names_clauses_connect_candidates`], [`candidate_lists_names`]), so
+/// every clause a candidate is compared with is a clause of the arena.
+///
+/// Strengthening drops a literal by [`drop_from`], which rewrites at most
+/// the literals of that clause ([`drop_from_rewrites`]) and leaves its
+/// [other literals][`other_literals`] first ([`drop_from_prefix`]); there
+/// are all but at most one of the clause's distinct literals
+/// ([`other_literals_length`]), so shrinking the clause by one and renaming
+/// it [keeps the arena fitting][`Logic.Propositional.SAT.CDCL.Arena.Fitting.keeps_fitting`]
+/// ([`strengthen_fits`]). Each step of [`against_from`] changes nothing,
+/// marks the listed clause as garbage after perhaps making the candidate
+/// irredundant, or strengthens the listed clause ([`against_step`]), so
+/// comparing a candidate with its listed clauses keeps the arena fitting
+/// ([`against_from_fits`], [`subsume_clause_fits`]), and so does every step
+/// and run of [`subsume_from`] ([`subsume_step`], [`subsume_from_fits`]).
+///
+/// Marking the literals of a clause ([`mark_from`]) keeps stamped marks
+/// current and their bound ([`current_mark_from`], [`bound_mark_from`]),
+/// keeps every mark ([`marked_mark_from`]) and marks each literal it passes
+/// below the bound ([`mark_from_marks`]), so marking a whole clause marks
+/// each of its literals ([`mark_from_literals`]).
+///
+/// Subsumption therefore changes nothing or
+/// [rewrites the clauses][`Logic.Propositional.SAT.CDCL.Search.Invariants.rewrites_root`]
+/// at the root level ([`subsume_rewrites`]), and so keeps the invariants of
+/// the search ([`subsume_search`]). Everything holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Subsume.Invariants where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.IndexSet.Laws as IndexSet
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+open import Data.List.Count
+open import Data.List.Distinct
+open import Data.List.Index
+open import Data.List.Prefix
+open import Data.List.Update
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+import Logic.Propositional.SAT.CDCL.Arena.Slots as Slots
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic as Simplify
+import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Invariants as SimplifyInvariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Subsume.Basic
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.State.Basic
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+/// The clauses that take part in a round.
+section Candidates
+
+/// Connecting the candidates of a tiling of an arena, by clauses of the
+/// arena, keeps the occurrence lists naming only clauses of the arena.
+lemma names_clauses_connect_candidates:
+  assumes tiled: Layout.tiles a r cs (Arena.limit a)
+      and listed: ∀t. t ∈ cs ⇒ t ∈ Layout.references a
+      and named: Occurrence.names_clauses lists a
+    shows Occurrence.names_clauses (connect_candidates k a tier r lists) a
+by (rule Occurrence.names_clauses_connect_selected[of
+        (λk r lists. connect_candidates k a tier r lists) (candidate a tier)];
+    auto simp: Function.Basic.let_in.def intro: tiled listed named)
+
+/// The candidate lists of a well-formed arena name only clauses of the
+/// arena.
+lemma candidate_lists_names:
+  assumes formed: Layout.well_formed a
+    shows Occurrence.names_clauses (candidate_lists a n tier) a
+proof -
+  have tiled: Layout.tiles a Arena.first (Layout.references a) (Arena.limit a)
+    using formed
+    by (simp add: Layout.well_formed.def)
+  have listed: ∀t. t ∈ Layout.references a ⇒ t ∈ Layout.references a
+    by simp
+  have named: Occurrence.names_clauses (Occurrence.empty n) a
+    by (rule Occurrence.names_clauses_empty)
+  have connected: Occurrence.names_clauses
+      (connect_candidates (Arena.limit a) a tier Arena.first (Occurrence.empty n)) a
+    by (rule names_clauses_connect_candidates[OF tiled listed named])
+  show ?thesis
+    using Occurrence.names_clauses_compact[OF connected]
+    by (simp add: candidate_lists.def)
+qed
+
+/// Removing one literal from a clause.
+section Strengthening
+
+/// The literals of `ls` other than `l`: those that dropping `l` keeps.
+def other_literals : ℕ → list ℕ → list ℕ where
+  other_literals l ls = filter (λx. notb (x == l)) ls
+
+/// The guard checks exactly the watched prefix after removal. At most
+/// two surviving literals need inspection, regardless of the clause size.
+lemma false_watches_iff:
+  shows false_watches ls vs l k = True ⇔
+    ∀x ← take k (other_literals l ls). default Unassigned (Array.get vs x) = Fails
+proof (induct ls arbitrary: k)
+  case Nil
+  show ?case
+    by (cases k) (simp add: other_literals.def)
+next
+  case (Cons x xs n)
+  show ?case
+  proof (cases n)
+    case Zero
+    then show ?thesis
+      by simp
+  next
+    case (Suc m)
+    show ?thesis
+      using Suc Cons.IH[of (Suc m)] Cons.IH[of m]
+      by (cases (x == l); cases (default Unassigned (Array.get vs x));
+        auto simp: other_literals.def)
+  qed
+qed
+
+/// Dropping a literal from `m` literals of a clause of a well-formed arena,
+/// at positions within its size, rewrites at most that clause's literals.
+lemma drop_from_rewrites:
+  assumes formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+      and order: j ≤ k
+      and inside: k + m ≤ Arena.size a r
+    shows rewrites_literals r a (drop_from m a r l k j)
+using formed member order inside
+proof (induct m arbitrary: a k j)
+  case (Zero a1 k1 j1)
+  then show ?case
+    using rewrites_literals_reflexive[of a1 r]
+    by simp
+next
+  case (Suc c a1 k1 j1)
+  let ?x = Arena.literal a1 r k1
+  have formed_1: Layout.well_formed a1
+      and member_1: r ∈ Layout.references a1
+      and order_1: j1 ≤ k1
+      and inside_1: k1 + Suc c ≤ Arena.size a1 r
+    using Suc.prems
+    by auto
+  have later: Suc k1 + c ≤ Arena.size a1 r
+      and below_size: j1 < Arena.size a1 r
+    using order_1 inside_1
+    by auto
+  show ?case
+  proof (cases (?x == l))
+    case True
+    have order_2: j1 ≤ Suc k1
+      using order_1
+      by omega
+    show ?thesis
+      using True Suc.IH[OF formed_1 member_1 order_2 later]
+      by simp
+  next
+    case False
+    let ?a2 = Arena.set_literal a1 r j1 ?x
+    have slot: j1 < Arena.capacity a1 r
+      by (rule Layout.slot_below_size[OF formed_1 member_1 below_size])
+    have step: rewrites_literals r a1 ?a2
+      by (rule rewrites_set_literal[OF formed_1 member_1 slot])
+    have formed_2: Layout.well_formed ?a2
+        and member_2: r ∈ Layout.references ?a2
+        and sized_2: Arena.size ?a2 r = Arena.size a1 r
+      using step member_1
+      by (auto simp: rewrites_literals.def replaces_clause.def)
+    have order_2: Suc j1 ≤ Suc k1
+      using order_1
+      by omega
+    have later_2: Suc k1 + c ≤ Arena.size ?a2 r
+      using later sized_2
+      by simp
+    have rest: rewrites_literals r ?a2 (drop_from c ?a2 r l (Suc k1) (Suc j1))
+      by (rule Suc.IH[OF formed_2 member_2 order_2 later_2])
+    show ?thesis
+      using False rewrites_literals_transitive[OF step rest]
+      by simp
+  qed
+qed
+
+/// Dropping a literal `l` from `m` literals of a clause of a well-formed
+/// arena from position `k` on, within its size, and writing the others
+/// from position `j ≤ k` on leaves the first `j` literals followed by the
+/// others.
+lemma drop_from_prefix:
+  assumes formed: Layout.well_formed a
+      and member: r ∈ Layout.references a
+      and order: j ≤ k
+      and inside: k + m ≤ Arena.size a r
+    shows take (j + length (other_literals l (take m (drop k (Arena.literals a r)))))
+        (Arena.literals (drop_from m a r l k j) r) =
+      take j (Arena.literals a r) ++ other_literals l (take m (drop k (Arena.literals a r)))
+using formed member order inside
+proof (induct m arbitrary: a k j)
+  case (Zero a1 k1 j1)
+  then show ?case
+    by (simp add: other_literals.def)
+next
+  case (Suc c a1 k1 j1)
+  let ?x = Arena.literal a1 r k1
+  let ?xs = Arena.literals a1 r
+  have formed_1: Layout.well_formed a1
+      and member_1: r ∈ Layout.references a1
+      and order_1: j1 ≤ k1
+      and inside_1: k1 + Suc c ≤ Arena.size a1 r
+    using Suc.prems
+    by auto
+  have later: Suc k1 + c ≤ Arena.size a1 r
+      and below_size: j1 < Arena.size a1 r
+      and reading: k1 < Arena.size a1 r
+    using order_1 inside_1
+    by auto
+  have split: drop k1 ?xs = ?x # drop (Suc k1) ?xs
+    by (rule Layout.drop_literals[OF reading])
+  show ?case
+  proof (cases (?x == l))
+    case True
+    have order_2: j1 ≤ Suc k1
+      using order_1
+      by omega
+    show ?thesis
+      using Suc.IH[OF formed_1 member_1 order_2 later] split True
+      by (simp add: other_literals.def)
+  next
+    case False
+    let ?a2 = Arena.set_literal a1 r j1 ?x
+    have slot: j1 < Arena.capacity a1 r
+      by (rule Layout.slot_below_size[OF formed_1 member_1 below_size])
+    have step: rewrites_literals r a1 ?a2
+      by (rule rewrites_set_literal[OF formed_1 member_1 slot])
+    have formed_2: Layout.well_formed ?a2
+        and member_2: r ∈ Layout.references ?a2
+        and later_2: Suc k1 + c ≤ Arena.size ?a2 r
+      using step member_1 later
+      by (auto simp: rewrites_literals.def replaces_clause.def)
+    have written: Arena.literals ?a2 r = replace ?xs j1 ?x
+      by (rule Slots.literals_set_literal[OF formed_1 member_1 slot])
+    have below: j1 < Suc k1
+        and order_2: Suc j1 ≤ Suc k1
+      using order_1
+      by auto
+    have head: take (Suc j1) (Arena.literals ?a2 r) = take j1 ?xs ++ [?x]
+      using written take_replace_successor[of ?xs j1 ?x] below_size
+      by simp
+    have kept_tail: drop (Suc k1) (Arena.literals ?a2 r) = drop (Suc k1) ?xs
+      using written drop_replace_below[OF below]
+      by simp
+    show ?thesis
+      using Suc.IH[OF formed_2 member_2 order_2 later_2] head kept_tail split False
+      by (simp add: other_literals.def)
+  qed
+qed
+
+/// A clause of distinct literals keeps all but at most one of them when
+/// dropping any literal.
+lemma other_literals_length:
+  assumes unique: distinct ls
+    shows length ls ≤ Suc (length (other_literals l ls))
+proof (cases (l ∈ ls))
+  case True
+  show ?thesis
+    using length_filter_other[of ls] unique True
+    by (simp add: other_literals.def)
+next
+  case False
+  have filter (λx. notb (x == l)) ls = ls
+    using False filter_all[of (λx. notb (x == l)) ls]
+    by auto
+  then show ?thesis
+    by (simp add: other_literals.def)
+qed
+
+/// Strengthening preserves the arena layout and the order of the
+/// surviving literals. Only the shortened clause changes identifier.
+lemma strengthen_shape:
+  assumes formed: Layout.well_formed a
+      and fit: clauses_fit a n
+      and member: d ∈ Layout.references a
+      and live: ¬lift (Arena.garbage a d)
+      and long: 2 < Arena.size a d
+      and run: strengthen a lg i c d l = (b, lg1, i1)
+    shows keeps_fitting n a b ∧ replaces_clause d a b ∧
+      Arena.literals b d = take (Arena.size a d - 1) (other_literals l (Arena.literals a d)) ∧
+      ∀q. q ∈ Layout.references a ⇒ Arena.identifier b q = (if q == d then i else Arena.identifier a q)
+proof -
+  let ?m = Arena.size a d
+  let ?ls = Arena.literals a d
+  let ?dropped = drop_from ?m a d l 0 0
+  let ?others = other_literals l ?ls
+  have placed: b = Arena.set_identifier (Arena.shrink ?dropped d (?m - 1)) d i
+    using run
+    by (simp add: strengthen.def)
+  have order: (0 : ℕ) ≤ 0
+      and inside: 0 + ?m ≤ Arena.size a d
+    by auto
+  have rewritten: rewrites_literals d a ?dropped
+    by (rule drop_from_rewrites[OF formed member order inside])
+  have whole: take ?m ?ls = ?ls
+    using take_length[of ?ls]
+    by simp
+  have prefix: take (length ?others) (Arena.literals ?dropped d) = ?others
+    using drop_from_prefix[OF formed member order inside, of l] whole
+    by simp
+  have fitted: 2 ≤ ?m ∧ distinct ?ls ∧ (∀x. x ∈ ?ls ⇒ x < n + n) ∧ 2 ≤ Arena.position a d
+    by (rule clauses_fit_clause[OF fit member live])
+  have enough: ?m - 1 ≤ length ?others
+    using other_literals_length[of ?ls l] fitted
+    by (simp; omega)
+  have fewer: ?m - 1 ≤ Arena.size ?dropped d
+    using rewritten member
+    by (simp add: rewrites_literals.def; omega)
+  have shortened: take (?m - 1) (Arena.literals ?dropped d) = take (?m - 1) ?others
+    using take_take_bounded[OF enough, of (Arena.literals ?dropped d)] prefix
+    by simp
+  have parts: distinct (take (?m - 1) ?others ++ drop (?m - 1) ?others)
+    using fitted
+    by (simp add: other_literals.def)
+  have prefix_unique: distinct (take (?m - 1) ?others)
+    using parts
+    by (simp only: distinct_append; auto)
+  have unique: distinct (take (?m - 1) (Arena.literals ?dropped d))
+    using prefix_unique shortened
+    by simp
+  have bounded: x < n + n if taken: x ∈ take (?m - 1) ?others for x
+  proof -
+    have x ∈ ?others
+      using member_take[of x ?others] taken
+      by auto
+    then show ?thesis
+      using fitted
+      by (auto simp: other_literals.def)
+  qed
+  have codes: ∀x. x ∈ take (?m - 1) (Arena.literals ?dropped d) ⇒ x < n + n
+    using shortened bounded
+    by auto
+  have two: 2 ≤ ?m - 1
+    using long
+    by omega
+  show ?thesis
+    using placed keeps_fitting_shrink[OF rewritten fit member fewer two unique codes]
+      replaces_shrink_rename[OF rewritten member fewer, where i = i] shortened
+    by simp
+qed
+
+/// Strengthening a live clause of more than two literals in a well-formed
+/// arena whose clauses fit keeps the arena fitting: it drops one literal,
+/// shrinks the clause by one and renames it, so the clause keeps at least
+/// two of its distinct codes.
+lemma strengthen_fits:
+  assumes formed: Layout.well_formed a
+      and fit: clauses_fit a n
+      and member: d ∈ Layout.references a
+      and live: ¬lift (Arena.garbage a d)
+      and long: 2 < Arena.size a d
+      and run: strengthen a lg i c d l = (b, lg1, i1)
+    shows keeps_fitting n a b
+using strengthen_shape[OF formed fit member live long run]
+by simp
+
+/// One round over the candidates.
+section Rounds
+
+/// One step of comparing a clause of a well-formed arena whose clauses fit
+/// with a listed clause of the arena, with effort left, keeps the arena
+/// fitting and goes on with the next listed clause: it changes nothing, or
+/// deletes the listed clause after perhaps making the first irredundant,
+/// or strengthens the listed clause.
+lemma against_step:
+  assumes formed: Layout.well_formed a
+      and fit: clauses_fit a n
+      and member: c ∈ Layout.references a
+      and listed: Occurrence.occurrence lists l j ∈ Layout.references a
+      and working: (effort == 0) = False
+    shows ∃b lg1 i1 e1. keeps_fitting n a b ∧
+      against_from (Suc k) vs a lists ms lg i effort c w l j =
+        against_from k vs b lists ms lg1 i1 e1 c w l (Suc j)
+proof -
+  let ?d = Occurrence.occurrence lists l j
+  let ?m = Arena.size a ?d
+  have kept: keeps_fitting n a a
+    by (rule keeps_fitting_reflexive[OF formed fit])
+  show ?thesis
+  proof (cases (?d == c || Arena.garbage a ?d || ?m <? w))
+    case True
+    then show ?thesis
+      using working kept
+      by auto
+  next
+    case False
+    note skipped = False
+    let ?compared = compare_from ?m a ms ?d 0 0 0 0
+    obtain hits flips flipped where compared: ?compared = (hits, flips, flipped)
+      by (cases ?compared; auto)
+    have live: ¬lift (Arena.garbage a ?d)
+      using skipped
+      by (cases (Arena.garbage a ?d); auto)
+    show ?thesis
+    proof (cases (hits == w))
+      case True
+      let ?promoted = Arena.redundant a c && notb (Arena.redundant a ?d)
+      let ?kept = (if ?promoted then Arena.make_irredundant a c else a)
+      have kept_fits: keeps_fitting n a ?kept
+        using kept keeps_fitting_make_irredundant[OF formed fit member]
+        by (cases ?promoted; simp)
+      have formed_k: Layout.well_formed ?kept
+          and fit_k: clauses_fit ?kept n
+          and member_k: ?d ∈ Layout.references ?kept
+        using kept_fits listed
+        by (auto simp: keeps_fitting.def)
+      have marked: keeps_fitting n ?kept (Arena.mark_garbage ?kept ?d)
+        by (rule keeps_fitting_mark_garbage[OF formed_k fit_k member_k])
+      show ?thesis
+        using working skipped compared True keeps_fitting_transitive[OF kept_fits marked]
+        by auto
+    next
+      case False
+      note different = False
+      show ?thesis
+      proof (cases (Suc hits == w && flips == 1 && 2 <? ?m))
+        case True
+        let ?run = strengthen a lg i c ?d flipped
+        obtain a2 lg2 i2 where run: ?run = (a2, lg2, i2)
+          by (cases ?run; auto)
+        have long: 2 < ?m
+          using True
+          by auto
+        have fits: keeps_fitting n a a2
+          by (rule strengthen_fits[OF formed fit listed live long run])
+        show ?thesis
+          using working skipped compared different True run fits kept
+          by (cases (Simplify.tautological (Arena.literals a ?d) ||
+            false_watches (Arena.literals a ?d) vs flipped 2)) auto
+      next
+        case False
+        have step: against_from (Suc k) vs a lists ms lg i effort c w l j =
+            against_from k vs a lists ms lg i (effort - ?m) c w l (Suc j)
+          using working skipped compared different False
+          by simp
+        show ?thesis
+          using step kept
+          by blast
+      qed
+    qed
+  qed
+qed
+
+/// Comparing a clause of a well-formed arena whose clauses fit with clauses
+/// listed in occurrence lists that name only clauses of the arena keeps the
+/// arena fitting.
+lemma against_from_fits:
+  assumes formed: Layout.well_formed a
+      and fit: clauses_fit a n
+      and member: c ∈ Layout.references a
+      and named: Occurrence.names_clauses lists a
+      and inside: j + k ≤ Occurrence.count lists l
+    shows keeps_fitting n a (fst (against_from k vs a lists ms lg i effort c w l j))
+using formed fit member named inside
+proof (induct k arbitrary: a lg i effort j)
+  case (Zero a1 lg1 i1 effort1 j1)
+  then show ?case
+    by (simp add: keeps_fitting_reflexive)
+next
+  case (Suc k1 a1 lg1 i1 effort1 j1)
+  have formed_1: Layout.well_formed a1
+      and fit_1: clauses_fit a1 n
+      and member_1: c ∈ Layout.references a1
+      and named_1: Occurrence.names_clauses lists a1
+      and inside_1: j1 + Suc k1 ≤ Occurrence.count lists l
+    using Suc.prems
+    by auto
+  show ?case
+  proof (cases (effort1 = 0))
+    case True
+    then show ?thesis
+      using keeps_fitting_reflexive[OF formed_1 fit_1]
+      by simp
+  next
+    case False
+    have working: (effort1 == 0) = False
+      using False
+      by simp
+    have below: j1 < Occurrence.count lists l
+      using inside_1
+      by omega
+    have listed: Occurrence.occurrence lists l j1 ∈ Layout.references a1
+      by (rule Occurrence.occurrence_member[OF named_1 below])
+    obtain b lg2 i2 e2 where kept_b: keeps_fitting n a1 b
+                         and step: against_from (Suc k1) vs a1 lists ms lg1 i1 effort1 c w l j1 =
+                           against_from k1 vs b lists ms lg2 i2 e2 c w l (Suc j1)
+      using against_step[OF formed_1 fit_1 member_1 listed working]
+      by blast
+    have formed_b: Layout.well_formed b
+        and fit_b: clauses_fit b n
+        and same: Layout.references b = Layout.references a1
+      using kept_b
+      by (auto simp: keeps_fitting.def)
+    have member_b: c ∈ Layout.references b
+        and inside_b: Suc j1 + k1 ≤ Occurrence.count lists l
+      using member_1 same inside_1
+      by auto
+    have named_b: Occurrence.names_clauses lists b
+      by (rule Occurrence.names_clauses_same[OF named_1 same])
+    show ?thesis
+      using step keeps_fitting_transitive[OF kept_b
+        Suc.IH[OF formed_b fit_b member_b named_b inside_b]]
+      by simp
+  qed
+qed
+
+/// Using a candidate clause of a well-formed arena whose clauses fit, with
+/// occurrence lists naming only clauses of the arena, keeps the arena
+/// fitting: it compares the clause with the clauses listed for one literal
+/// and for its complement.
+lemma subsume_clause_fits:
+  assumes formed: Layout.well_formed a
+      and fit: clauses_fit a n
+      and member: c ∈ Layout.references a
+      and named: Occurrence.names_clauses lists a
+      and run: subsume_clause vs a lists ms lg i effort c = (b, ms1, lg1, i1, e1)
+    shows keeps_fitting n a b
+proof -
+  let ?w = Arena.size a c
+  let ?start = Arena.literal a c 0
+  let ?p = best_from (?w - 1) a lists c 1 ?start (cost lists ?start)
+  let ?q = complement ?p
+  let ?marked = mark_from ?w a (Stamp.reset ms) c 0
+  let ?first = against_from (Occurrence.count lists ?p) vs a lists ?marked lg i (effort - ?w)
+    c ?w ?p 0
+  obtain a1 lg2 i2 e2 where first: ?first = (a1, lg2, i2, e2)
+    by (cases ?first; auto)
+  have inside_p: 0 + Occurrence.count lists ?p ≤ Occurrence.count lists ?p
+    by simp
+  have keeps_fitting n a (fst ?first)
+    by (rule against_from_fits[OF formed fit member named inside_p])
+  then have kept_1: keeps_fitting n a a1
+    using first
+    by simp
+  have formed_1: Layout.well_formed a1
+      and fit_1: clauses_fit a1 n
+      and same: Layout.references a1 = Layout.references a
+    using kept_1
+    by (auto simp: keeps_fitting.def)
+  have member_1: c ∈ Layout.references a1
+    using member same
+    by simp
+  have named_1: Occurrence.names_clauses lists a1
+    by (rule Occurrence.names_clauses_same[OF named same])
+  let ?second = against_from (Occurrence.count lists ?q) vs a1 lists ?marked lg2 i2 e2 c ?w ?q 0
+  obtain a2 lg3 i3 e3 where second: ?second = (a2, lg3, i3, e3)
+    by (cases ?second; auto)
+  have inside_q: 0 + Occurrence.count lists ?q ≤ Occurrence.count lists ?q
+    by simp
+  have keeps_fitting n a1 (fst ?second)
+    by (rule against_from_fits[OF formed_1 fit_1 member_1 named_1 inside_q])
+  then have kept_2: keeps_fitting n a1 a2
+    using second
+    by simp
+  have placed: b = a2
+    using run first second
+    by (simp add: subsume_clause.def)
+  show ?thesis
+    using placed keeps_fitting_transitive[OF kept_1 kept_2]
+    by simp
+qed
+
+/// One step of subsumption at a clause of a well-formed arena whose clauses
+/// fit, inside the arena and with effort left, with occurrence lists
+/// naming only clauses of the arena, keeps the arena fitting and goes on
+/// from the next clause.
+lemma subsume_step:
+  assumes formed: Layout.well_formed a
+      and fit: clauses_fit a n
+      and member: r ∈ Layout.references a
+      and named: Occurrence.names_clauses lists a
+      and inside: r < Arena.limit a
+      and working: (effort == 0) = False
+    shows ∃b ms1 lg1 i1 e. keeps_fitting n a b ∧
+      subsume_from (Suc k) vs a lists ms lg i effort tier r =
+        subsume_from k vs b lists ms1 lg1 i1 e tier (Arena.next a r)
+proof -
+  have going: (Arena.limit a ≤? r) = False
+    using inside
+    by simp
+  have kept: keeps_fitting n a a
+    by (rule keeps_fitting_reflexive[OF formed fit])
+  show ?thesis
+  proof (cases (candidate a tier r))
+    case True
+    let ?run = subsume_clause vs a lists ms lg i effort r
+    obtain a2 ms2 lg2 i2 e2 where used: ?run = (a2, ms2, lg2, i2, e2)
+      by (cases ?run; auto)
+    have fits: keeps_fitting n a a2
+      by (rule subsume_clause_fits[OF formed fit member named used])
+    show ?thesis
+      using going working True used fits
+      by auto
+  next
+    case False
+    then show ?thesis
+      using going working kept
+      by auto
+  qed
+qed
+
+/// Subsuming with the candidates of a tiling of a well-formed arena whose
+/// clauses fit, by some of its clauses, with occurrence lists naming only
+/// clauses of the arena, keeps the arena fitting.
+lemma subsume_from_fits:
+  assumes formed: Layout.well_formed a
+      and fit: clauses_fit a n
+      and tiled: Layout.tiles a r cs (Arena.limit a)
+      and listed: ∀t. t ∈ cs ⇒ t ∈ Layout.references a
+      and named: Occurrence.names_clauses lists a
+    shows keeps_fitting n a (fst (subsume_from k vs a lists ms lg i effort tier r))
+using formed fit tiled listed named
+proof (induct k arbitrary: a r cs ms lg i effort)
+  case (Zero a1 r1 cs1 ms1 lg1 i1 effort1)
+  then show ?case
+    by (simp add: keeps_fitting_reflexive)
+next
+  case (Suc k1 a1 r1 cs1 ms1 lg1 i1 effort1)
+  have formed_1: Layout.well_formed a1
+      and fit_1: clauses_fit a1 n
+      and tiled_1: Layout.tiles a1 r1 cs1 (Arena.limit a1)
+      and listed_1: ∀t. t ∈ cs1 ⇒ t ∈ Layout.references a1
+      and named_1: Occurrence.names_clauses lists a1
+    using Suc.prems
+    by auto
+  have kept: keeps_fitting n a1 a1
+    by (rule keeps_fitting_reflexive[OF formed_1 fit_1])
+  show ?case
+  proof (cases (Arena.limit a1 ≤ r1 ∨ effort1 = 0))
+    case True
+    have (Arena.limit a1 ≤? r1 || effort1 == 0) = True
+      using True
+      by auto
+    then show ?thesis
+      using kept
+      by simp
+  next
+    case False
+    have inside: r1 < Arena.limit a1
+        and working: (effort1 == 0) = False
+      using False
+      by auto
+    obtain rest where shape: cs1 = r1 # rest
+                  and later: Layout.tiles a1 (Arena.next a1 r1) rest (Arena.limit a1)
+      using tiled_1 inside
+      by (cases cs1; auto)
+    have member: r1 ∈ Layout.references a1
+        and rest_listed: ∀t. t ∈ rest ⇒ t ∈ Layout.references a1
+      using listed_1 shape
+      by auto
+    obtain b ms2 lg2 i2 e where kept_b: keeps_fitting n a1 b
+                            and step: subsume_from (Suc k1) vs a1 lists ms1 lg1 i1 effort1 tier r1 =
+                              subsume_from k1 vs b lists ms2 lg2 i2 e tier (Arena.next a1 r1)
+      using subsume_step[OF formed_1 fit_1 member named_1 inside working]
+      by blast
+    have formed_b: Layout.well_formed b
+        and ends: Arena.limit b = Arena.limit a1
+        and same: Layout.references b = Layout.references a1
+        and fit_b: clauses_fit b n
+      using kept_b
+      by (auto simp: keeps_fitting.def)
+    have tiles_b: Layout.tiles b (Arena.next a1 r1) rest (Arena.limit b)
+      using tiles_keeps_fitting[OF kept_b later rest_listed] ends
+      by simp
+    have listed_b: ∀t. t ∈ rest ⇒ t ∈ Layout.references b
+      using rest_listed same
+      by simp
+    have named_b: Occurrence.names_clauses lists b
+      by (rule Occurrence.names_clauses_same[OF named_1 same])
+    show ?thesis
+      using step keeps_fitting_transitive[OF kept_b
+        Suc.IH[OF formed_b fit_b tiles_b listed_b named_b]]
+      by simp
+  qed
+qed
+
+/// Subsumption at the root level.
+section Subsuming
+
+/// Subsumption changes nothing, or, with every trail literal fixed,
+/// simplifies the engine and then installs a new arena, log, next
+/// identifier and watch lists rebuilt from the arena.
+lemma subsume_cases:
+  fixes s : solver τ γ
+    and effort : ℕ
+  shows subsume s effort = s ∨
+    fixed s = assigned s ∧
+     ∃a lg i. subsume s effort =
+        with_watches (Watch.rebuild (variables (Simplify.simplify s)) a)
+          (with_next_id i (with_log lg (with_arena a (Simplify.simplify s)))) ∧
+        a = fst (subsume_from (Arena.limit (arena (Simplify.simplify s)))
+          (values (Simplify.simplify s))
+          (arena (Simplify.simplify s))
+          (candidate_lists (arena (Simplify.simplify s)) (variables (Simplify.simplify s))
+            (tier_glue (parameters (Simplify.simplify s))))
+          (Stamp.make_stamps (variables (Simplify.simplify s) + variables (Simplify.simplify s)))
+          (log (Simplify.simplify s)) (next_id (Simplify.simplify s)) effort
+          (tier_glue (parameters (Simplify.simplify s))) Arena.first)
+proof (cases (notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+    fixed s == assigned s))
+  case False
+  then show ?thesis
+    by (simp add: subsume.def)
+next
+  case True
+  have settled: fixed s = assigned s
+    using True
+    by auto
+  let ?s0 = Simplify.simplify s
+  let ?run = subsume_from (Arena.limit (arena ?s0)) (values ?s0) (arena ?s0)
+    (candidate_lists (arena ?s0) (variables ?s0) (tier_glue (parameters ?s0)))
+    (Stamp.make_stamps (variables ?s0 + variables ?s0)) (log ?s0) (next_id ?s0) effort
+    (tier_glue (parameters ?s0)) Arena.first
+  obtain a1 lg1 i1 where run: ?run = (a1, lg1, i1)
+    by (cases ?run; auto)
+  have subsume s effort =
+      with_watches (Watch.rebuild (variables ?s0) a1)
+        (with_next_id i1 (with_log lg1 (with_arena a1 ?s0)))
+    using True run
+    by (simp add: subsume.def)
+  then show ?thesis
+    using settled run
+    by auto
+qed
+
+/// Subsumption keeps the arena fitting, or changes nothing: the
+/// simplified arena keeps the arena fitting, subsuming with its candidates
+/// keeps the simplified arena fitting, and the watch lists are rebuilt
+/// from the result.
+lemma subsume_rewrites:
+  assumes formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+    shows subsume s effort = s ∨ rewrites_root (subsume s effort) s
+proof -
+  let ?s0 = Simplify.simplify s
+  let ?run = subsume_from (Arena.limit (arena ?s0)) (values ?s0) (arena ?s0)
+    (candidate_lists (arena ?s0) (variables ?s0) (tier_glue (parameters ?s0)))
+    (Stamp.make_stamps (variables ?s0 + variables ?s0)) (log ?s0) (next_id ?s0) effort
+    (tier_glue (parameters ?s0)) Arena.first
+  have simplified: keeps_fitting (variables s) (arena s) (arena ?s0)
+    by (rule SimplifyInvariants.simplify_fits[OF formed fit])
+  have fields: values ?s0 = values s ∧ levels ?s0 = levels s ∧ reasons ?s0 = reasons s ∧
+      positions ?s0 = positions s ∧ trail ?s0 = trail s ∧ assigned ?s0 = assigned s ∧
+      fixed ?s0 = fixed s ∧ variables ?s0 = variables s ∧ control ?s0 = control s ∧
+      level ?s0 = level s ∧ saved ?s0 = saved s ∧ recent ?s0 = recent s ∧
+      marks ?s0 = marks s ∧ touched ?s0 = touched s ∧ assumptions ?s0 = assumptions s
+    using SimplifyInvariants.simplify_cases[of s]
+    by auto
+  have formed_0: Layout.well_formed (arena ?s0)
+      and fit_0: clauses_fit (arena ?s0) (variables s)
+    using simplified
+    by (auto simp: keeps_fitting.def)
+  have tiled: Layout.tiles (arena ?s0) Arena.first (Layout.references (arena ?s0))
+      (Arena.limit (arena ?s0))
+    using formed_0
+    by (simp add: Layout.well_formed.def)
+  have listed: ∀t. t ∈ Layout.references (arena ?s0) ⇒ t ∈ Layout.references (arena ?s0)
+    by simp
+  have named: Occurrence.names_clauses
+      (candidate_lists (arena ?s0) (variables ?s0) (tier_glue (parameters ?s0))) (arena ?s0)
+    by (rule candidate_lists_names[OF formed_0])
+  have subsumed: keeps_fitting (variables s) (arena ?s0) (fst ?run)
+    by (rule subsume_from_fits[OF formed_0 fit_0 tiled listed named])
+  have kept: keeps_fitting (variables s) (arena s) (fst ?run)
+    by (rule keeps_fitting_transitive[OF simplified subsumed])
+  have formed_a: Layout.well_formed (fst ?run)
+      and fit_a: clauses_fit (fst ?run) (variables s)
+    using kept
+    by (auto simp: keeps_fitting.def)
+  have watched: watches_formed (fst ?run) (Watch.rebuild (variables s) (fst ?run))
+    by (rule watches_formed_fit[OF formed_a fit_a])
+  show ?thesis
+    using subsume_cases[of s effort] fields kept watched
+    by (auto simp: rewrites_root.def keeps_trail.def)
+qed
+
+/// Subsumption keeps the invariants of the search.
+theorem subsume_search:
+  assumes ready: search_invariant s
+    shows pass_result (subsume s effort) s
+proof -
+  have formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  show ?thesis
+    by (rule pass_result_rewrite[OF ready subsume_rewrites[OF formed fit]])
+qed
+
+/// Marking the literals of a clause.
+section Marking
+
+/// Marking the literals of a clause keeps stamped marks current.
+lemma current_mark_from:
+  assumes fresh: IndexSet.current ms
+    shows IndexSet.current (mark_from n a ms r k)
+using fresh
+proof (induct n arbitrary: ms k)
+  case Zero
+  show ?case
+    using Zero.prems
+    by simp
+next
+  case (Suc n1 ms0 k0)
+  show ?case
+    using Suc.IH[OF IndexSet.current_mark[OF Suc.prems]]
+    by simp
+qed
+
+/// Marking the literals of a clause keeps the bound of the marks.
+lemma bound_mark_from:
+  fixes n r k : ℕ
+    and a : Arena.arena
+    and ms : Stamp.stamps
+  shows Stamp.bound (mark_from n a ms r k) = Stamp.bound ms
+proof (induct n arbitrary: ms k)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc n1 ms0 k0)
+  show ?case
+    using Suc.IH[of (Stamp.mark ms0 (Arena.literal a r k0)) (Suc k0)]
+    by simp
+qed
+
+/// Marking the literals of a clause keeps every mark of current marks.
+lemma marked_mark_from:
+  assumes fresh: IndexSet.current ms
+      and before: lift (Stamp.marked ms l)
+    shows lift (Stamp.marked (mark_from n a ms r k) l)
+using fresh before
+proof (induct n arbitrary: ms k)
+  case Zero
+  show ?case
+    using Zero.prems
+    by simp
+next
+  case (Suc n1 ms0 k0)
+  let ?m = Stamp.mark ms0 (Arena.literal a r k0)
+  have below: l < Stamp.bound ms0
+    by (rule IndexSet.marked_below[OF Suc.prems(1) Suc.prems(2)])
+  have kept: lift (Stamp.marked ?m l)
+    using IndexSet.marked_mark[OF Suc.prems(1), of (Arena.literal a r k0) l] Suc.prems(2) below
+    by (cases (l == Arena.literal a r k0); simp)
+  show ?case
+    using Suc.IH[OF IndexSet.current_mark[OF Suc.prems(1)] kept]
+    by simp
+qed
+
+/// Marking the `n` literals of a clause from position `k` on marks
+/// each of them below the bound of current marks.
+lemma mark_from_marks:
+  assumes fresh: IndexSet.current ms
+      and low: k ≤ j
+      and high: j < k + n
+      and bounded: Arena.literal a r j < Stamp.bound ms
+    shows lift (Stamp.marked (mark_from n a ms r k) (Arena.literal a r j))
+using fresh low high bounded
+proof (induct n arbitrary: ms k)
+  case Zero
+  show ?case
+    using Zero.prems
+    by omega
+next
+  case (Suc n1 ms0 k0)
+  let ?m = Stamp.mark ms0 (Arena.literal a r k0)
+  have current_m: IndexSet.current ?m
+    by (rule IndexSet.current_mark[OF Suc.prems(1)])
+  show ?case
+  proof (cases (j = k0))
+    case True
+    have marked: lift (Stamp.marked ?m (Arena.literal a r j))
+      using IndexSet.marked_mark[OF Suc.prems(1), of (Arena.literal a r k0) (Arena.literal a r j)]
+        True Suc.prems(4)
+      by simp
+    show ?thesis
+      using marked_mark_from[OF current_m marked, of n1 a r (Suc k0)]
+      by simp
+  next
+    case False
+    have later: Suc k0 ≤ j
+      using False Suc.prems(2)
+      by omega
+    have within: j < Suc k0 + n1
+      using Suc.prems(3)
+      by omega
+    have bounded_m: Arena.literal a r j < Stamp.bound ?m
+      using Suc.prems(4)
+      by simp
+    show ?thesis
+      using Suc.IH[OF current_m later within bounded_m]
+      by simp
+  qed
+qed
+
+/// Marking every literal of a clause, each below the bound of current
+/// marks, marks each of them.
+lemma mark_from_literals:
+  assumes fresh: IndexSet.current ms
+      and bounded: ∀m. m ∈ Arena.literals a r ⇒ m < Stamp.bound ms
+      and member: l ∈ Arena.literals a r
+    shows lift (Stamp.marked (mark_from (Arena.size a r) a ms r 0) l)
+proof -
+  obtain j where found: nth (Arena.literals a r) j = Just l
+    using member_nth[OF member]
+    by blast
+  have inside: j < Arena.size a r
+    using nth_member_bound[OF found]
+    by simp
+  have decided: (j <? Arena.size a r) = True
+    using inside
+    by simp
+  have same: Arena.literal a r j = l
+    using found decided Layout.nth_literals[of a r j]
+    by simp
+  have low: (0 : ℕ) ≤ j
+    by simp
+  have high: j < 0 + Arena.size a r
+    using inside
+    by simp
+  have below: Arena.literal a r j < Stamp.bound ms
+    using bounded member same
+    by simp
+  show ?thesis
+    using mark_from_marks[OF fresh low high below] same
+    by simp
+qed

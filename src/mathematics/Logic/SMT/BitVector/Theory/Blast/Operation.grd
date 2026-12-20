@@ -1,0 +1,3343 @@
+/// Bit-blasting of one application of a `QF_BV` operator to blocks of wires
+/// already allocated: the dispatch from each operator to its checked circuit.
+///
+/// A circuit allocates its fresh wires from the state's next wire within the
+/// wire limit and pushes its gates onto the state's pending constraints. The
+/// bitwise operations, addition, subtraction, multiplication, the remainders
+/// and the shifts by a block are the gadgets of
+/// [`theory@Logic.SMT.BitVector.Compilation.Basic`]; extraction,
+/// concatenation, extension, repetition and rotation only rearrange wires
+/// ([`theory@Logic.SMT.BitVector.Theory.Blast.Wiring`]); the comparisons give
+/// the one-wire circuits of
+/// [`theory@Logic.SMT.BitVector.Theory.Blast.Comparison`]. Five operations
+/// compose gadgets: negation subtracts from a zero block repeating one false
+/// wire, the arithmetic shift right is the barrel shifter filling vacated
+/// places with the sign wire, the signed modulo adds the divisor to a
+/// nonzero signed remainder when the signs of the operands differ, and the
+/// two quotients multiplex the divider's quotient, which is zero for a zero
+/// divisor, with SMT-LIB's quotient by zero when the divisor's nonzero wire
+/// fails: all ones, or one for the signed quotient of a negative dividend.
+/// Each follows the reference semantics
+/// [`theory@Logic.SMT.BitVector.Theory.Semantics`]. Applications that the
+/// [width rule][`result_width`] rejects are rejected.
+///
+/// Each composite circuit computes its operation under every assignment
+/// satisfying its gates, keeps the constraints before it, has the width of
+/// its first operand, and extends every assignment that realizes its operands
+/// to one that realizes it, as [`negate_block_sound`] to
+/// [`signed_quotient_block_realizes`] show. The arithmetic shift is the subtle
+/// one: its stages fill with the top wire of the input, and each stage keeps
+/// the input's sign bit, so every rewiring spells an arithmetic shift
+/// ([`join_barrel_stages_invariant_sound`]).
+///
+/// The dispatch inherits these laws: the circuit [`blast_operation`] builds
+/// for an operator spells the operator's [value][`apply`] on its arguments'
+/// bitvectors, keeps the constraints before it, and extends every assignment
+/// realizing its arguments ([`blast_operation_sound`],
+/// [`blast_operation_prior_holds`], [`blast_operation_realizes`]), and its
+/// gates are compatible ([`blast_operation_compatible`]). These are the facts
+/// the bit-blasting leaves of a certificate rest on.
+///
+/// An application with a literal operand often needs no general circuit
+/// ([`blast_known`]). A multiplication by two to the `k`, on either side, is
+/// a left shift by `k`; an unsigned quotient by it is a right shift; an
+/// unsigned remainder by it keeps the low `k` wires; and a logical shift by a
+/// literal amount is the rewiring of that shift. Each costs one filler wire
+/// fixed to false, where the general circuits build a multiplier, a divider
+/// or a barrel shifter. Any other multiplication by a literal is the
+/// shift-and-add circuit over the literal's digits, and an unsigned quotient
+/// or remainder by a positive literal is the literal divider over its
+/// significant digits ([`literal_circuit`], from
+/// [`theory@Logic.SMT.BitVector.Theory.Blast.Literal`]). Under every
+/// assignment that spells the literals, the circuit spells the application's
+/// value ([`blast_known_sound`]), and the dispatch keeps the other laws
+/// ([`blast_known_prior_holds`], [`blast_known_realizes`],
+/// [`blast_known_compatible`]). Realising a literal divider needs every
+/// extension of the assignment to spell the literals, since it compares the
+/// remainder with its divisor's block.
+theory Logic.SMT.BitVector.Theory.Blast.Operation where
+
+import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Boolean.Bitwise
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.List.Find
+open import Data.Maybe.Basic as Maybe
+open import Data.Nat.Equality
+open import Data.Word.Binary
+open import Data.Word.Bitvector.Arithmetic
+open import Data.Word.Bitvector.Basic
+open import Data.Word.Bitvector.Bitwise
+open import Data.Word.Bitvector.Blocks
+open import Data.Word.Bitvector.Division
+open import Data.Word.Bitvector.Resize
+open import Data.Word.Bitvector.Shift
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Partial as Partial
+open import Logic.Propositional.Circuit.Clauses.Vector
+import Logic.SMT.BitVector.Basic as Wire
+open import Logic.SMT.BitVector.Compilation.Basic as Compilation
+open import Logic.SMT.BitVector.Compilation.Models
+open import Logic.SMT.BitVector.Theory.Blast.Comparison
+open import Logic.SMT.BitVector.Theory.Blast.Literal
+open import Logic.SMT.BitVector.Theory.Blast.Wiring
+open import Logic.SMT.BitVector.Theory.Operator
+open import Logic.SMT.BitVector.Theory.Semantics
+open import Order.Linear
+
+/// Circuits composed from several gadgets.
+section Composites
+
+/// Allocate the negation `0 - b` of a block: the subtraction circuit from a
+/// zero block, which repeats one wire fixed to false.
+def negate_block : limits → list ℕ → translation → maybe translation where
+  negate_block bounds block state =
+    Maybe.bind (false_wire bounds state) (λzero.
+      join_subtraction bounds (replicate (length block) (next_wire state))
+        (with_output block zero))
+
+/// Allocate the arithmetic shift right of a block by the value of an amount
+/// block: the barrel shifter whose stages fill the vacated places with the
+/// top wire of the block, so that every one copies the sign bit. The empty
+/// block is unchanged and needs no wire.
+fun arithmetic_shift_right_block : limits → list ℕ → list ℕ → translation →
+    maybe translation where
+  arithmetic_shift_right_block bounds [] amount state = Just (with_output [] state) |
+  arithmetic_shift_right_block bounds (first # rest) amount state =
+    join_barrel_stages bounds shift_right_wiring (top_wire first (first # rest)) 1
+      (first # rest) amount state
+
+/// Allocate the signed modulo of two blocks, whose sign is the divisor's: the
+/// signed remainder, multiplexed with its sum with the divisor by a wire that
+/// holds when the remainder is nonzero and the sign wires of the operands
+/// differ. For empty blocks it is the empty signed remainder.
+fun signed_modulo_block : limits → list ℕ → list ℕ → translation →
+    maybe translation where
+  signed_modulo_block bounds [] divisor state =
+    join_signed_division bounds DivisionRemainder [] (with_output divisor state) |
+  signed_modulo_block bounds (first # rest) divisor state =
+    Maybe.bind (join_signed_division bounds DivisionRemainder (first # rest)
+        (with_output divisor state)) (λremainder.
+      Maybe.bind (nonzero_wire bounds (wires remainder) remainder) (λnonzero.
+        Maybe.bind (Compilation.join bounds Wire.ExclusiveDisjunction
+            [top_wire first (first # rest)]
+            (with_output [top_wire first divisor] nonzero)) (λdiffer.
+          // The conjunction's one output wire is the first wire after `differ`.
+          Maybe.bind (Compilation.join bounds Wire.Conjunction (wires nonzero) differ)
+            (λadjust.
+              Maybe.bind (join_addition bounds (wires remainder) (with_output divisor adjust))
+                (λsum. reserve bounds (next_wire sum) (length (wires remainder)) (pending sum)
+                  (visited_nodes sum)
+                  (λoutput. Wire.Multiplexer output (next_wire differ) (wires sum)
+                    (wires remainder)))))))
+
+/// Allocate SMT-LIB's unsigned quotient of two blocks: the unsigned divider's
+/// quotient, multiplexed with a constant block of ones by a wire that holds
+/// when the divisor is zero, the complement of its nonzero wire.
+def unsigned_quotient_block : limits → list ℕ → list ℕ → translation → maybe translation where
+  unsigned_quotient_block bounds dividend divisor state =
+    Maybe.bind (join_unsigned_division bounds DivisionQuotient dividend
+        (with_output divisor state)) (λdivided.
+      Maybe.bind (nonzero_wire bounds divisor divided) (λnonzero.
+        Maybe.bind (complement_wire bounds nonzero) (λzero.
+          Maybe.bind (reserve bounds (next_wire zero) (length dividend) (pending zero)
+              (visited_nodes zero)
+              (λoutput. Wire.Constant output (replicate (length dividend) True))) (λones.
+            reserve bounds (next_wire ones) (length dividend) (pending ones) (visited_nodes ones)
+              (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires ones)
+                (wires divided))))))
+
+/// Allocate SMT-LIB's signed quotient of two blocks: the signed divider's
+/// quotient, multiplexed by the zero wire of the divisor with the quotient by
+/// zero, which the sign wire of the dividend selects from constant blocks of
+/// one and of ones. For empty blocks it is the empty signed quotient.
+fun signed_quotient_block : limits → list ℕ → list ℕ → translation → maybe translation where
+  signed_quotient_block bounds [] divisor state =
+    join_signed_division bounds DivisionQuotient [] (with_output divisor state) |
+  signed_quotient_block bounds (first # rest) divisor state =
+    Maybe.bind (join_signed_division bounds DivisionQuotient (first # rest)
+        (with_output divisor state)) (λdivided.
+      Maybe.bind (nonzero_wire bounds divisor divided) (λnonzero.
+        Maybe.bind (complement_wire bounds nonzero) (λzero.
+          Maybe.bind (reserve bounds (next_wire zero) (length (first # rest)) (pending zero)
+              (visited_nodes zero)
+              (λoutput. Wire.Constant output (bits (length (first # rest)) 1))) (λone.
+            Maybe.bind (reserve bounds (next_wire one) (length (first # rest)) (pending one)
+                (visited_nodes one)
+                (λoutput. Wire.Constant output (replicate (length (first # rest)) True)))
+              (λones.
+                Maybe.bind (reserve bounds (next_wire ones) (length (first # rest))
+                    (pending ones) (visited_nodes ones)
+                    (λoutput. Wire.Multiplexer output (top_wire first (first # rest))
+                      (wires one) (wires ones))) (λfallback.
+                  reserve bounds (next_wire fallback) (length (first # rest))
+                    (pending fallback) (visited_nodes fallback)
+                    (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires fallback)
+                      (wires divided))))))))
+
+/// The dispatch to the circuit of each operator.
+section Dispatch
+
+/// Blast an operator applied to one block, or reject the application.
+fun blast_unary : limits → operator → list ℕ → translation → maybe translation where
+  blast_unary bounds Not block state =
+    reserve bounds (next_wire state) (length block) (pending state) (visited_nodes state)
+      (λoutput. Wire.Complement output block) |
+  blast_unary bounds Negate block state = negate_block bounds block state |
+  blast_unary bounds (Extract high low) block state =
+    Just (with_output (extract_wires high low block) state) |
+  blast_unary bounds (ZeroExtend k) block state =
+    Maybe.map (with_output (zero_extend_wires (next_wire state) k block))
+      (false_wire bounds state) |
+  blast_unary bounds (SignExtend k) [] state =
+    Maybe.map (with_output (zero_extend_wires (next_wire state) k []))
+      (false_wire bounds state) |
+  blast_unary bounds (SignExtend k) (first # rest) state =
+    Just (with_output (sign_extend_wires first k (first # rest)) state) |
+  blast_unary bounds (Repeat k) block state = Just (with_output (repeat_wires k block) state) |
+  blast_unary bounds (RotateLeft k) block state =
+    Just (with_output (rotate_left_wires k block) state) |
+  blast_unary bounds (RotateRight k) block state =
+    Just (with_output (rotate_right_wires k block) state) |
+  blast_unary bounds f block state = Nothing
+
+/// Blast an operator applied to two blocks, or reject the application.
+fun blast_binary : limits → operator → list ℕ → list ℕ → translation →
+    maybe translation where
+  blast_binary bounds And left right state =
+    Compilation.join bounds Wire.Conjunction left (with_output right state) |
+  blast_binary bounds Or left right state =
+    Compilation.join bounds Wire.Disjunction left (with_output right state) |
+  blast_binary bounds Xor left right state =
+    Compilation.join bounds Wire.ExclusiveDisjunction left (with_output right state) |
+  blast_binary bounds Add left right state = join_addition bounds left (with_output right state) |
+  blast_binary bounds Subtract left right state =
+    join_subtraction bounds left (with_output right state) |
+  blast_binary bounds Multiply left right state =
+    join_multiplication bounds left (with_output right state) |
+  blast_binary bounds UnsignedDivide left right state =
+    unsigned_quotient_block bounds left right state |
+  blast_binary bounds UnsignedRemainder left right state =
+    join_unsigned_division bounds DivisionRemainder left (with_output right state) |
+  blast_binary bounds SignedDivide left right state =
+    signed_quotient_block bounds left right state |
+  blast_binary bounds SignedRemainder left right state =
+    join_signed_division bounds DivisionRemainder left (with_output right state) |
+  blast_binary bounds SignedModulo left right state =
+    signed_modulo_block bounds left right state |
+  blast_binary bounds ShiftLeft left right state =
+    join_barrel bounds shift_left_wiring left (with_output right state) |
+  blast_binary bounds ShiftRight left right state =
+    join_barrel bounds shift_right_wiring left (with_output right state) |
+  blast_binary bounds ArithmeticShiftRight left right state =
+    arithmetic_shift_right_block bounds left right state |
+  blast_binary bounds Concatenate left right state =
+    Just (with_output (concatenate_wires left right) state) |
+  blast_binary bounds UnsignedLess left right state = less_wire bounds left right state |
+  blast_binary bounds UnsignedLessEqual left right state =
+    less_equal_wire bounds left right state |
+  blast_binary bounds SignedLess left right state = signed_less_wire bounds left right state |
+  blast_binary bounds SignedLessEqual left right state =
+    signed_less_equal_wire bounds left right state |
+  blast_binary bounds f left right state = Nothing
+
+/// Blast an operator applied to its argument blocks, once the width rule
+/// admits their widths: a constant spells its digits on fresh wires, and the
+/// other operators take one or two blocks.
+fun blast_admitted : limits → operator → list (list ℕ) → translation →
+    maybe translation where
+  blast_admitted bounds (Constant width value) [] state =
+    reserve bounds (next_wire state) width (pending state) (visited_nodes state)
+      (λoutput. Wire.Constant output (bits width value)) |
+  blast_admitted bounds f [block] state = blast_unary bounds f block state |
+  blast_admitted bounds f [left; right] state = blast_binary bounds f left right state |
+  blast_admitted bounds f blocks state = Nothing
+
+/// Blast an operator applied to argument blocks: its circuit's output is a
+/// block of the width the [width rule][`result_width`] gives, and an
+/// application the rule rejects is rejected.
+def blast_operation : limits → operator → list (list ℕ) → translation →
+    maybe translation where
+  blast_operation bounds f blocks state =
+    Maybe.bind (result_width f (List.map length blocks)) (λadmitted.
+      blast_admitted bounds f blocks state)
+
+/// What the composite circuits compute, and the assignments that satisfy them.
+section Composite laws
+
+/// The negation of a block spells the negation of its bitvector.
+lemma negate_block_sound:
+  assumes run: negate_block bounds block state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = -decode v block
+proof -
+  obtain zero where
+      fixed: false_wire bounds state = Just zero
+      and subtracted: join_subtraction bounds (replicate (length block) (next_wire state))
+        (with_output block zero) = Just result
+    using run
+    by (auto simp: negate_block.def Maybe.bind_eq_just)
+  have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+    using join_subtraction_prior_holds[OF subtracted holds]
+    by (simp add: with_output.def)
+  have clear: v (next_wire state) = False
+    by (rule false_wire_clear[OF fixed zero_holds])
+  have difference: decode v (wires result) =
+      decode v (replicate (length block) (next_wire state)) - decode v block
+    using join_subtraction_sound[OF subtracted holds]
+    by (simp add: with_output.def)
+  show ?thesis
+    using difference clear zero_subtract[of (decode v block)]
+    by (simp add: decode_replicate uniform.def)
+qed
+
+/// The negation of a block keeps the constraints before it.
+lemma negate_block_prior_holds:
+  assumes run: negate_block bounds block state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  obtain zero where
+      fixed: false_wire bounds state = Just zero
+      and subtracted: join_subtraction bounds (replicate (length block) (next_wire state))
+        (with_output block zero) = Just result
+    using run
+    by (auto simp: negate_block.def Maybe.bind_eq_just)
+  have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+    using join_subtraction_prior_holds[OF subtracted holds]
+    by (simp add: with_output.def)
+  show ?thesis
+    by (rule false_wire_prior_holds[OF fixed zero_holds])
+qed
+
+/// The negation of a block has the block's width.
+lemma negate_block_width:
+  assumes run: negate_block bounds block state = Just result
+    shows length (wires result) = length block
+proof -
+  obtain zero where
+      subtracted: join_subtraction bounds (replicate (length block) (next_wire state))
+        (with_output block zero) = Just result
+    using run
+    by (auto simp: negate_block.def Maybe.bind_eq_just)
+  show ?thesis
+    using join_subtraction_width[OF subtracted]
+    by simp
+qed
+
+/// The negation of a block extends every assignment realizing the state
+/// whose wires include the block's.
+lemma negate_block_realizes:
+  assumes run: negate_block bounds block state = Just result
+      and model: realizes prefix state
+      and inside: ∀i. i ∈ block ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  obtain zero where
+      fixed: false_wire bounds state = Just zero
+      and subtracted: join_subtraction bounds (replicate (length block) (next_wire state))
+        (with_output block zero) = Just result
+    using run
+    by (auto simp: negate_block.def Maybe.bind_eq_just)
+  obtain inner where zero_model: realizes (prefix ++ inner) zero
+    using false_wire_realizes[OF fixed model]
+    by blast
+  have right_model: realizes (prefix ++ inner) (with_output block zero)
+    by (rule with_output_realizes[OF zero_model wires_inside_append[OF inside]])
+  have frontier: next_wire state < length (prefix ++ inner)
+    using zero_model false_wire_single[OF fixed]
+    by (simp add: realizes.def)
+  have left_inside: ∀i. i ∈ replicate (length block) (next_wire state) ⇒
+      i < length (prefix ++ inner)
+    using frontier
+    by auto
+  obtain outer where realizes ((prefix ++ inner) ++ outer) result
+    using join_subtraction_realizes[OF subtracted right_model left_inside]
+    by blast
+  then show ?thesis
+    by (witness (inner ++ outer)) (simp only: append_assoc)
+qed
+
+/// The arithmetic right shift of a block by an amount block spells the
+/// arithmetic right shift of its bitvector by the amount's value. Every
+/// stage keeps the block's sign bit, which the filler carries, so each
+/// rewiring spells the arithmetic shift of its stage.
+lemma arithmetic_shift_right_block_sound:
+  assumes run: arithmetic_shift_right_block bounds block amount state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = decode v block >>> value (decode v amount)
+proof (cases block)
+  case Nil
+  have empty: wires result = []
+    using run Nil
+    by (auto simp: with_output.def)
+  have unchanged: decode v [] = decode v [] >>> value (decode v amount)
+    by (rule decode_nil_unique) simp
+  show ?thesis
+    using unchanged
+    by (simp only: empty Nil)
+next
+  case (Cons first rest)
+  let ?filler = top_wire first (first # rest)
+  have stages: join_barrel_stages bounds shift_right_wiring ?filler 1 (first # rest) amount
+      state = Just result
+    using run Cons
+    by simp
+  have clear: first # rest = [] ⇒ v first = False
+    by simp
+  have initial: v ?filler = (decode v (first # rest))[size (decode v (first # rest)) - 1]
+    using top_wire_sign_bit[OF clear]
+    by (simp add: sign_bit.def)
+  have preserved: ∀word k. v ?filler = word[size word - 1] ⇒
+      v ?filler = (word >>> k)[size (word >>> k) - 1]
+    by (simp add: top_bit_arithmetic_shift_right)
+  have wiring_shift: ∀k input. v ?filler = (decode v input)[size (decode v input) - 1] ⇒
+      decode v (shift_right_wiring ?filler k input) = decode v input >>> k
+    using decode_sign_shift_right_wiring
+    by simp
+  have unshifted: ∀word : bitvector. word >>> Zero = word
+    by simp
+  have composed: ∀(word : bitvector) i j. word >>> i >>> j = word >>> (i + j)
+    by (simp only: arithmetic_shift_right_add_bitvector)
+  have saturated: ∀(word : bitvector) i j. size word ≤ i ⇒ size word ≤ j ⇒
+      word >>> i = word >>> j
+    using arithmetic_shift_right_saturated
+    by blast
+  have shifted: decode v (wires result) =
+      decode v (first # rest) >>> (1 ⋅ value (decode v amount))
+    by (rule join_barrel_stages_invariant_sound[where invariant =
+        (λword. v ?filler = word[size word - 1]), OF stages holds initial preserved wiring_shift
+        unshifted composed saturated])
+  show ?thesis
+    using shifted Cons
+    by simp
+qed
+
+/// The arithmetic right shift of a block keeps the constraints before it.
+lemma arithmetic_shift_right_block_prior_holds:
+  assumes run: arithmetic_shift_right_block bounds block amount state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof (cases block)
+  case Nil
+  then show ?thesis
+    using run holds
+    by (auto simp: with_output.def)
+next
+  case (Cons first rest)
+  have stages: join_barrel_stages bounds shift_right_wiring (top_wire first (first # rest)) 1
+      (first # rest) amount state = Just result
+    using run Cons
+    by simp
+  show ?thesis
+    by (rule join_barrel_stages_prior_holds[OF stages holds])
+qed
+
+/// The arithmetic right shift of a block has the block's width.
+lemma arithmetic_shift_right_block_width:
+  assumes run: arithmetic_shift_right_block bounds block amount state = Just result
+    shows length (wires result) = length block
+proof (cases block)
+  case Nil
+  then show ?thesis
+    using run
+    by (auto simp: with_output.def)
+next
+  case (Cons first rest)
+  have stages: join_barrel_stages bounds shift_right_wiring (top_wire first (first # rest)) 1
+      (first # rest) amount state = Just result
+    using run Cons
+    by simp
+  show ?thesis
+    using join_barrel_stages_width[OF stages] Cons
+    by simp
+qed
+
+/// The arithmetic right shift of a block extends every assignment realizing
+/// the state whose wires include the block's and the amount's.
+lemma arithmetic_shift_right_block_realizes:
+  assumes run: arithmetic_shift_right_block bounds block amount state = Just result
+      and model: realizes prefix state
+      and block_inside: ∀i. i ∈ block ⇒ i < length prefix
+      and amount_inside: ∀i. i ∈ amount ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof (cases block)
+  case Nil
+  have unchanged: result = with_output [] state
+    using run Nil
+    by simp
+  have realizes prefix (with_output [] state)
+    by (rule with_output_realizes[OF model]) simp
+  then have realizes (prefix ++ []) result
+    using unchanged
+    by simp
+  then show ?thesis
+    by blast
+next
+  case (Cons first rest)
+  have stages: join_barrel_stages bounds shift_right_wiring (top_wire first (first # rest)) 1
+      (first # rest) amount state = Just result
+    using run Cons
+    by simp
+  have current_inside: ∀i. i ∈ first # rest ⇒ i < length prefix
+    using block_inside Cons
+    by simp
+  have filler_inside: top_wire first (first # rest) < length prefix
+    using top_wire_member[of first (first # rest)] current_inside
+    by auto
+  have wiring_members: ∀k xs i. i ∈ shift_right_wiring (top_wire first (first # rest)) k xs ⇒
+      i = top_wire first (first # rest) ∨ i ∈ xs
+    using member_shift_right_wiring
+    by blast
+  have wiring_width: ∀k xs. length (shift_right_wiring (top_wire first (first # rest)) k xs) =
+      length xs
+    by simp
+  show ?thesis
+    by (rule join_barrel_stages_realizes[OF stages model current_inside amount_inside
+      filler_inside wiring_members wiring_width])
+qed
+
+/// The signed modulo of two blocks spells the signed modulo of their
+/// bitvectors.
+lemma signed_modulo_block_sound:
+  assumes run: signed_modulo_block bounds block divisor state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = signed_modulo (decode v block) (decode v divisor)
+proof (cases block)
+  case Nil
+  have divided: join_signed_division bounds DivisionRemainder [] (with_output divisor state) =
+      Just result
+    using run Nil
+    by simp
+  have remainder: decode v (wires result) = signed_remainder (decode v []) (decode v divisor)
+    using join_signed_division_sound[OF divided holds]
+    by (simp add: with_output.def)
+  have empty: length (wires result) = 0
+    using join_signed_division_width[OF divided]
+    by simp
+  have zero: value (signed_remainder (decode v []) (decode v divisor)) = 0
+    using value_less[of (decode v (wires result))] empty remainder
+    by simp
+  show ?thesis
+    using remainder zero Nil
+    by (simp add: signed_modulo.def let_in.def)
+next
+  case (Cons first rest)
+  let ?b = decode v block
+  let ?d = decode v divisor
+  let ?r = signed_remainder ?b ?d
+  obtain remainder nonzero differ adjust sum where
+      divided: join_signed_division bounds DivisionRemainder (first # rest)
+        (with_output divisor state) = Just remainder
+      and tested: nonzero_wire bounds (wires remainder) remainder = Just nonzero
+      and compared: Compilation.join bounds Wire.ExclusiveDisjunction
+        [top_wire first (first # rest)] (with_output [top_wire first divisor] nonzero) =
+          Just differ
+      and conjoined: Compilation.join bounds Wire.Conjunction (wires nonzero) differ = Just adjust
+      and added: join_addition bounds (wires remainder) (with_output divisor adjust) = Just sum
+      and selected: reserve bounds (next_wire sum) (length (wires remainder)) (pending sum)
+        (visited_nodes sum)
+        (λoutput. Wire.Multiplexer output (next_wire differ) (wires sum) (wires remainder)) =
+          Just result
+    using run Cons
+    by (auto simp: Maybe.bind_eq_just)
+  have chosen: decode v (wires result) =
+      (if v (next_wire differ) then decode v (wires sum) else decode v (wires remainder))
+    using selected holds
+    by (auto simp: reserve.def let_in.def Wire.holds.simps)
+  have sum_holds: ∀c. c ∈ pending sum ⇒ Wire.holds v c
+    using selected holds
+    by (auto simp: reserve.def let_in.def)
+  have sum_value: decode v (wires sum) = decode v (wires remainder) + ?d
+    using join_addition_sound[OF added sum_holds]
+    by (simp add: with_output.def)
+  have adjust_holds: ∀c. c ∈ pending adjust ⇒ Wire.holds v c
+    using join_addition_prior_holds[OF added sum_holds]
+    by (simp add: with_output.def)
+  have conjunction: (∀c. c ∈ pending differ ⇒ Wire.holds v c) ∧
+      decode v (wires adjust) = decode v (wires nonzero) AND decode v (wires differ)
+    using join_sound[OF conjoined adjust_holds, where operation = (λa b. a AND b)]
+    by (simp add: Wire.holds.simps)
+  have differ_holds: ∀c. c ∈ pending differ ⇒ Wire.holds v c
+    using conjunction
+    by blast
+  have exclusive: (∀c. c ∈ pending nonzero ⇒ Wire.holds v c) ∧
+      decode v (wires differ) =
+        decode v [top_wire first (first # rest)] XOR decode v [top_wire first divisor]
+    using join_sound[OF compared differ_holds, where operation = (λa b. a XOR b)]
+    by (simp add: with_output.def Wire.holds.simps)
+  have nonzero_holds: ∀c. c ∈ pending nonzero ⇒ Wire.holds v c
+    using exclusive
+    by blast
+  have remainder_holds: ∀c. c ∈ pending remainder ⇒ Wire.holds v c
+    by (rule nonzero_wire_prior_holds[OF tested nonzero_holds])
+  have remainder_value: decode v (wires remainder) = ?r
+    using join_signed_division_sound[OF divided remainder_holds] Cons
+    by (simp add: with_output.def)
+  have tested_value: decode v (wires nonzero) = of_bool (notb value ?r == 0)
+    using nonzero_wire_sound[OF tested nonzero_holds] remainder_value
+    by simp
+  have widths: length (wires (with_output divisor state)) = length (first # rest)
+    using join_signed_division_width[OF divided]
+    by blast
+  have block_clear: first # rest = [] ⇒ v first = False
+    by simp
+  have divisor_clear: divisor = [] ⇒ v first = False
+    using widths
+    by (auto simp: with_output.def)
+  have block_sign: v (top_wire first (first # rest)) = sign_bit ?b
+    using top_wire_sign_bit[OF block_clear] Cons
+    by simp
+  have divisor_sign: v (top_wire first divisor) = sign_bit ?d
+    by (rule top_wire_sign_bit[OF divisor_clear])
+  have single: wires adjust = [next_wire differ]
+    using conjoined nonzero_wire_width[OF tested]
+    by (auto simp: Compilation.join.def reserve.def let_in.def interval_list_suc)
+  have differ_value: decode v (wires differ) =
+      of_bool (exclusive_or (sign_bit ?b) (sign_bit ?d))
+    using exclusive block_sign divisor_sign
+    by (simp add: decode_single)
+  have same: of_bool (v (next_wire differ)) =
+      of_bool (notb (value ?r == 0) && exclusive_or (sign_bit ?b) (sign_bit ?d))
+    using conjunction tested_value differ_value single
+    by (simp add: decode_single)
+  have control: v (next_wire differ) =
+      (notb (value ?r == 0) && exclusive_or (sign_bit ?b) (sign_bit ?d))
+    by (rule of_bool_injective[OF same])
+  show ?thesis
+    using chosen sum_value remainder_value control
+    by (simp add: signed_modulo.def let_in.def)
+qed
+
+/// The signed modulo of two blocks keeps the constraints before it.
+lemma signed_modulo_block_prior_holds:
+  assumes run: signed_modulo_block bounds block divisor state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof (cases block)
+  case Nil
+  have divided: join_signed_division bounds DivisionRemainder [] (with_output divisor state) =
+      Just result
+    using run Nil
+    by simp
+  show ?thesis
+    using join_signed_division_sound[OF divided holds]
+    by (simp add: with_output.def)
+next
+  case (Cons first rest)
+  obtain remainder nonzero differ adjust sum where
+      divided: join_signed_division bounds DivisionRemainder (first # rest)
+        (with_output divisor state) = Just remainder
+      and tested: nonzero_wire bounds (wires remainder) remainder = Just nonzero
+      and compared: Compilation.join bounds Wire.ExclusiveDisjunction
+        [top_wire first (first # rest)] (with_output [top_wire first divisor] nonzero) =
+          Just differ
+      and conjoined: Compilation.join bounds Wire.Conjunction (wires nonzero) differ = Just adjust
+      and added: join_addition bounds (wires remainder) (with_output divisor adjust) = Just sum
+      and selected: reserve bounds (next_wire sum) (length (wires remainder)) (pending sum)
+        (visited_nodes sum)
+        (λoutput. Wire.Multiplexer output (next_wire differ) (wires sum) (wires remainder)) =
+          Just result
+    using run Cons
+    by (auto simp: Maybe.bind_eq_just)
+  have sum_holds: ∀c. c ∈ pending sum ⇒ Wire.holds v c
+    using selected holds
+    by (auto simp: reserve.def let_in.def)
+  have adjust_holds: ∀c. c ∈ pending adjust ⇒ Wire.holds v c
+    using join_addition_prior_holds[OF added sum_holds]
+    by (simp add: with_output.def)
+  have differ_holds: ∀c. c ∈ pending differ ⇒ Wire.holds v c
+    using join_sound[OF conjoined adjust_holds, where operation = (λa b. a AND b)]
+    by (simp add: Wire.holds.simps)
+  have nonzero_holds: ∀c. c ∈ pending nonzero ⇒ Wire.holds v c
+    using join_sound[OF compared differ_holds, where operation = (λa b. a XOR b)]
+    by (simp add: with_output.def Wire.holds.simps)
+  have remainder_holds: ∀c. c ∈ pending remainder ⇒ Wire.holds v c
+    by (rule nonzero_wire_prior_holds[OF tested nonzero_holds])
+  show ?thesis
+    using join_signed_division_sound[OF divided remainder_holds]
+    by (simp add: with_output.def)
+qed
+
+/// The signed modulo of two blocks has the dividend's width.
+lemma signed_modulo_block_width:
+  assumes run: signed_modulo_block bounds block divisor state = Just result
+    shows length (wires result) = length block
+proof (cases block)
+  case Nil
+  have divided: join_signed_division bounds DivisionRemainder [] (with_output divisor state) =
+      Just result
+    using run Nil
+    by simp
+  show ?thesis
+    using join_signed_division_width[OF divided] Nil
+    by simp
+next
+  case (Cons first rest)
+  obtain remainder nonzero differ adjust sum where
+      divided: join_signed_division bounds DivisionRemainder (first # rest)
+        (with_output divisor state) = Just remainder
+      and tested: nonzero_wire bounds (wires remainder) remainder = Just nonzero
+      and compared: Compilation.join bounds Wire.ExclusiveDisjunction
+        [top_wire first (first # rest)] (with_output [top_wire first divisor] nonzero) =
+          Just differ
+      and conjoined: Compilation.join bounds Wire.Conjunction (wires nonzero) differ = Just adjust
+      and added: join_addition bounds (wires remainder) (with_output divisor adjust) = Just sum
+      and selected: reserve bounds (next_wire sum) (length (wires remainder)) (pending sum)
+        (visited_nodes sum)
+        (λoutput. Wire.Multiplexer output (next_wire differ) (wires sum) (wires remainder)) =
+          Just result
+    using run Cons
+    by (auto simp: Maybe.bind_eq_just)
+  have reserved: length (wires result) = length (wires remainder)
+    using selected
+    by (auto simp: reserve.def let_in.def length_interval_list)
+  show ?thesis
+    using join_signed_division_width[OF divided] reserved Cons
+    by simp
+qed
+
+/// The signed modulo of two blocks extends every assignment realizing the
+/// state whose wires include the blocks'.
+lemma signed_modulo_block_realizes:
+  assumes run: signed_modulo_block bounds block divisor state = Just result
+      and model: realizes prefix state
+      and block_inside: ∀i. i ∈ block ⇒ i < length prefix
+      and divisor_inside: ∀i. i ∈ divisor ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof (cases block)
+  case Nil
+  have divided: join_signed_division bounds DivisionRemainder [] (with_output divisor state) =
+      Just result
+    using run Nil
+    by simp
+  have empty_inside: ∀i. i ∈ ([] : list ℕ) ⇒ i < length prefix
+    by simp
+  show ?thesis
+    by (rule join_signed_division_realizes[OF divided
+      with_output_realizes[OF model divisor_inside] empty_inside])
+next
+  case (Cons first rest)
+  obtain remainder nonzero differ adjust sum where
+      divided: join_signed_division bounds DivisionRemainder (first # rest)
+        (with_output divisor state) = Just remainder
+      and tested: nonzero_wire bounds (wires remainder) remainder = Just nonzero
+      and compared: Compilation.join bounds Wire.ExclusiveDisjunction
+        [top_wire first (first # rest)] (with_output [top_wire first divisor] nonzero) =
+          Just differ
+      and conjoined: Compilation.join bounds Wire.Conjunction (wires nonzero) differ = Just adjust
+      and added: join_addition bounds (wires remainder) (with_output divisor adjust) = Just sum
+      and selected: reserve bounds (next_wire sum) (length (wires remainder)) (pending sum)
+        (visited_nodes sum)
+        (λoutput. Wire.Multiplexer output (next_wire differ) (wires sum) (wires remainder)) =
+          Just result
+    using run Cons
+    by (auto simp: Maybe.bind_eq_just)
+  have current_inside: ∀i. i ∈ first # rest ⇒ i < length prefix
+    using block_inside Cons
+    by simp
+  have block_top_inside: ∀i. i ∈ [top_wire first (first # rest)] ⇒ i < length prefix
+    using top_wire_member[of first (first # rest)] current_inside
+    by auto
+  have divisor_top_inside: ∀i. i ∈ [top_wire first divisor] ⇒ i < length prefix
+    using top_wire_member[of first divisor] divisor_inside current_inside
+    by auto
+  obtain inner where remainder_model: realizes (prefix ++ inner) remainder
+    using join_signed_division_realizes[OF divided with_output_realizes[OF model divisor_inside]
+      current_inside]
+    by blast
+  have remainder_inside: ∀i. i ∈ wires remainder ⇒ i < length (prefix ++ inner)
+    using remainder_model
+    by (simp only: realizes.def)
+  obtain tested_part where
+      nonzero_model: realizes ((prefix ++ inner) ++ tested_part) nonzero
+    using nonzero_wire_realizes[OF tested remainder_model remainder_inside]
+    by blast
+  let ?tested = (prefix ++ inner) ++ tested_part
+  have block_top: ∀i. i ∈ [top_wire first (first # rest)] ⇒ i < length ?tested
+    by (rule wires_inside_append[OF wires_inside_append[OF block_top_inside]])
+  have divisor_top: ∀i. i ∈ [top_wire first divisor] ⇒ i < length ?tested
+    by (rule wires_inside_append[OF wires_inside_append[OF divisor_top_inside]])
+  have sign_model: realizes ?tested (with_output [top_wire first divisor] nonzero)
+    by (rule with_output_realizes[OF nonzero_model divisor_top])
+  have xor_width: ∀a b : bitvector. size (a XOR b) = size a
+    by simp
+  have xor_equation: ∀v output.
+      Wire.holds v (Wire.ExclusiveDisjunction output [top_wire first (first # rest)]
+        (wires (with_output [top_wire first divisor] nonzero))) ⇔
+      decode v output = decode v [top_wire first (first # rest)] XOR
+        decode v (wires (with_output [top_wire first divisor] nonzero))
+    by (simp only: Wire.holds.simps)
+  obtain compared_part where differ_model: realizes (?tested ++ compared_part) differ
+    using join_realizes[OF compared sign_model block_top xor_width xor_equation]
+    by blast
+  have nonzero_early: ∀i. i ∈ wires nonzero ⇒ i < length ?tested
+    using nonzero_model
+    by (simp only: realizes.def)
+  have nonzero_inside: ∀i. i ∈ wires nonzero ⇒ i < length (?tested ++ compared_part)
+    by (rule wires_inside_append[OF nonzero_early])
+  have and_width: ∀a b : bitvector. size (a AND b) = size a
+    by simp
+  have and_equation: ∀v output.
+      Wire.holds v (Wire.Conjunction output (wires nonzero) (wires differ)) ⇔
+      decode v output = decode v (wires nonzero) AND decode v (wires differ)
+    by (simp only: Wire.holds.simps)
+  obtain conjoined_part where
+      adjust_model: realizes ((?tested ++ compared_part) ++ conjoined_part) adjust
+    using join_realizes[OF conjoined differ_model nonzero_inside and_width and_equation]
+    by blast
+  let ?adjusted = (?tested ++ compared_part) ++ conjoined_part
+  have divisor_late: ∀i. i ∈ divisor ⇒ i < length ?adjusted
+    by (rule wires_inside_append[OF wires_inside_append[OF wires_inside_append[OF
+      wires_inside_append[OF divisor_inside]]]])
+  have remainder_late: ∀i. i ∈ wires remainder ⇒ i < length ?adjusted
+    by (rule wires_inside_append[OF wires_inside_append[OF wires_inside_append[OF
+      remainder_inside]]])
+  obtain added_part where sum_model: realizes (?adjusted ++ added_part) sum
+    using join_addition_realizes[OF added with_output_realizes[OF adjust_model divisor_late]
+      remainder_late]
+    by blast
+  let ?summed = ?adjusted ++ added_part
+  have frontier: length ?summed = next_wire sum
+    using sum_model
+    by (simp only: realizes.def)
+  have prior: forces ?summed (pending sum)
+    using sum_model
+    by (simp only: realizes.def)
+  have high_inside: ∀i. i ∈ wires sum ⇒ i < length ?summed
+    using sum_model
+    by (simp only: realizes.def)
+  have adjust_frontier: next_wire adjust = Suc (next_wire differ)
+    using conjoined nonzero_wire_width[OF tested]
+    by (auto simp: Compilation.join.def reserve.def let_in.def)
+  have adjusted_length: length ?adjusted = next_wire adjust
+    using adjust_model
+    by (simp only: realizes.def)
+  have control_inside: next_wire differ < length ?summed
+    using adjust_frontier adjusted_length
+    by (simp; omega)
+  have low_inside: ∀i. i ∈ wires remainder ⇒ i < length ?summed
+    by (rule wires_inside_append[OF remainder_late])
+  have lengths: length (wires remainder) = length (wires sum)
+    using join_addition_width[OF added]
+    by simp
+  have multiplexed: reserve bounds (next_wire sum) (length (wires sum)) (pending sum)
+      (visited_nodes sum)
+      (λoutput. Wire.Multiplexer output (next_wire differ) (wires sum) (wires remainder)) =
+        Just result
+    using selected lengths
+    by simp
+  obtain outer where realizes (?summed ++ outer) result
+    using reserve_multiplexer_realizes[OF multiplexed frontier prior control_inside high_inside
+      low_inside lengths]
+    by blast
+  then show ?thesis
+    by (witness (inner ++ tested_part ++ compared_part ++ conjoined_part ++ added_part ++ outer))
+      (simp only: append_assoc)
+qed
+
+/// The gadgets of the unsigned quotient of two blocks.
+lemma unsigned_quotient_block_parts:
+  assumes run: unsigned_quotient_block bounds dividend divisor state = Just result
+    shows ∃divided nonzero zero ones.
+      join_unsigned_division bounds DivisionQuotient dividend (with_output divisor state) =
+        Just divided ∧
+      nonzero_wire bounds divisor divided = Just nonzero ∧
+      complement_wire bounds nonzero = Just zero ∧
+      reserve bounds (next_wire zero) (length dividend) (pending zero) (visited_nodes zero)
+        (λoutput. Wire.Constant output (replicate (length dividend) True)) = Just ones ∧
+      reserve bounds (next_wire ones) (length dividend) (pending ones) (visited_nodes ones)
+        (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires ones) (wires divided)) =
+          Just result
+using run
+by (auto simp: unsigned_quotient_block.def Maybe.bind_eq_just)
+
+/// The unsigned quotient of two blocks spells SMT-LIB's unsigned quotient of
+/// their bitvectors: the divider's quotient, or all ones when the divisor's
+/// zero wire holds.
+lemma unsigned_quotient_block_sound:
+  assumes run: unsigned_quotient_block bounds dividend divisor state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = unsigned_quotient (decode v dividend) (decode v divisor)
+proof -
+  obtain divided nonzero zero ones where
+      division: join_unsigned_division bounds DivisionQuotient dividend
+        (with_output divisor state) = Just divided
+      and tested: nonzero_wire bounds divisor divided = Just nonzero
+      and flagged: complement_wire bounds nonzero = Just zero
+      and constant: reserve bounds (next_wire zero) (length dividend) (pending zero)
+        (visited_nodes zero)
+        (λoutput. Wire.Constant output (replicate (length dividend) True)) = Just ones
+      and selected: reserve bounds (next_wire ones) (length dividend) (pending ones)
+        (visited_nodes ones)
+        (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires ones) (wires divided)) =
+          Just result
+    using unsigned_quotient_block_parts[OF run]
+    by blast
+  have chosen: decode v (wires result) =
+      (if v (next_wire nonzero) then decode v (wires ones) else decode v (wires divided))
+    using selected holds
+    by (auto simp: reserve.def let_in.def Wire.holds.simps)
+  have ones_holds: ∀c. c ∈ pending ones ⇒ Wire.holds v c
+    using selected holds
+    by (auto simp: reserve.def let_in.def)
+  have ones_value: decode v (wires ones) = uniform (length dividend) True
+    using constant ones_holds
+    by (auto simp: reserve.def let_in.def Wire.holds.simps decode_replicate)
+  have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+    using constant ones_holds
+    by (auto simp: reserve.def let_in.def)
+  have nonzero_holds: ∀c. c ∈ pending nonzero ⇒ Wire.holds v c
+    by (rule complement_wire_prior_holds[OF flagged zero_holds])
+  have divided_holds: ∀c. c ∈ pending divided ⇒ Wire.holds v c
+    by (rule nonzero_wire_prior_holds[OF tested nonzero_holds])
+  have divided_value: decode v (wires divided) =
+      unsigned_divide (decode v dividend) (decode v divisor)
+    using join_unsigned_division_sound[OF division divided_holds]
+    by (simp add: with_output.def)
+  have single: wires zero = [next_wire nonzero]
+    using flagged
+    by (auto simp: complement_wire.def reserve.def let_in.def interval_list_suc)
+  have same: of_bool (v (next_wire nonzero)) = of_bool (value (decode v divisor) == 0)
+    using complement_wire_sound[OF flagged zero_holds] nonzero_wire_sound[OF tested nonzero_holds]
+      single
+    by simp
+  have control: v (next_wire nonzero) = (value (decode v divisor) == 0)
+    by (rule of_bool_injective[OF same])
+  show ?thesis
+    using chosen ones_value divided_value control
+    by (cases (value (decode v divisor) == 0)) (auto simp: unsigned_quotient.def)
+qed
+
+/// The unsigned quotient of two blocks keeps the constraints before it.
+lemma unsigned_quotient_block_prior_holds:
+  assumes run: unsigned_quotient_block bounds dividend divisor state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  obtain divided nonzero zero ones where
+      division: join_unsigned_division bounds DivisionQuotient dividend
+        (with_output divisor state) = Just divided
+      and tested: nonzero_wire bounds divisor divided = Just nonzero
+      and flagged: complement_wire bounds nonzero = Just zero
+      and constant: reserve bounds (next_wire zero) (length dividend) (pending zero)
+        (visited_nodes zero)
+        (λoutput. Wire.Constant output (replicate (length dividend) True)) = Just ones
+      and selected: reserve bounds (next_wire ones) (length dividend) (pending ones)
+        (visited_nodes ones)
+        (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires ones) (wires divided)) =
+          Just result
+    using unsigned_quotient_block_parts[OF run]
+    by blast
+  have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+    using constant selected holds
+    by (auto simp: reserve.def let_in.def)
+  have divided_holds: ∀c. c ∈ pending divided ⇒ Wire.holds v c
+    by (rule nonzero_wire_prior_holds[OF tested complement_wire_prior_holds[OF flagged
+      zero_holds]])
+  show ?thesis
+    using join_unsigned_division_sound[OF division divided_holds]
+    by (simp add: with_output.def)
+qed
+
+/// The unsigned quotient of two blocks has the dividend's width.
+lemma unsigned_quotient_block_width:
+  assumes run: unsigned_quotient_block bounds dividend divisor state = Just result
+    shows length (wires result) = length dividend
+using unsigned_quotient_block_parts[OF run]
+by (auto simp: reserve.def let_in.def length_interval_list)
+
+/// The unsigned quotient of two blocks extends every assignment realizing the
+/// state whose wires include the blocks'.
+lemma unsigned_quotient_block_realizes:
+  assumes run: unsigned_quotient_block bounds dividend divisor state = Just result
+      and model: realizes prefix state
+      and dividend_inside: ∀i. i ∈ dividend ⇒ i < length prefix
+      and divisor_inside: ∀i. i ∈ divisor ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  obtain divided nonzero zero ones where
+      division: join_unsigned_division bounds DivisionQuotient dividend
+        (with_output divisor state) = Just divided
+      and tested: nonzero_wire bounds divisor divided = Just nonzero
+      and flagged: complement_wire bounds nonzero = Just zero
+      and constant: reserve bounds (next_wire zero) (length dividend) (pending zero)
+        (visited_nodes zero)
+        (λoutput. Wire.Constant output (replicate (length dividend) True)) = Just ones
+      and selected: reserve bounds (next_wire ones) (length dividend) (pending ones)
+        (visited_nodes ones)
+        (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires ones) (wires divided)) =
+          Just result
+    using unsigned_quotient_block_parts[OF run]
+    by blast
+  obtain inner where divided_model: realizes (prefix ++ inner) divided
+    using join_unsigned_division_realizes[OF division
+      with_output_realizes[OF model divisor_inside] dividend_inside]
+    by blast
+  obtain tested_part where
+      nonzero_model: realizes ((prefix ++ inner) ++ tested_part) nonzero
+    using nonzero_wire_realizes[OF tested divided_model wires_inside_append[OF divisor_inside]]
+    by blast
+  let ?tested = (prefix ++ inner) ++ tested_part
+  obtain flagged_part where zero_model: realizes (?tested ++ flagged_part) zero
+    using complement_wire_realizes[OF flagged nonzero_model nonzero_wire_width[OF tested]]
+    by blast
+  let ?flagged = ?tested ++ flagged_part
+  have digits: reserve bounds (next_wire zero) (length (replicate (length dividend) True))
+      (pending zero) (visited_nodes zero)
+      (λoutput. Wire.Constant output (replicate (length dividend) True)) = Just ones
+    using constant
+    by simp
+  obtain constant_part where ones_model: realizes (?flagged ++ constant_part) ones
+    using reserve_constant_realizes[OF digits] zero_model
+    by (auto simp only: realizes.def)
+  let ?constant = ?flagged ++ constant_part
+  have frontier: length ?constant = next_wire ones
+    using ones_model
+    by (simp only: realizes.def)
+  have prior: forces ?constant (pending ones)
+    using ones_model
+    by (simp only: realizes.def)
+  have high_inside: ∀i. i ∈ wires ones ⇒ i < length ?constant
+    using ones_model
+    by (simp only: realizes.def)
+  have divided_early: ∀i. i ∈ wires divided ⇒ i < length (prefix ++ inner)
+    using divided_model
+    by (simp only: realizes.def)
+  have divided_inside: ∀i. i ∈ wires divided ⇒ i < length ?constant
+    by (rule wires_inside_append[OF wires_inside_append[OF wires_inside_append[OF
+      divided_early]]])
+  have zero_frontier: next_wire zero = Suc (next_wire nonzero)
+    using flagged
+    by (auto simp: complement_wire.def reserve.def let_in.def)
+  have control_inside: next_wire nonzero < length ?constant
+    using zero_model ones_model zero_frontier
+    by (simp add: realizes.def; omega)
+  have ones_width: length (wires ones) = length dividend
+    using constant
+    by (auto simp: reserve.def let_in.def length_interval_list)
+  have lengths: length (wires divided) = length (wires ones)
+    using join_unsigned_division_width[OF division] ones_width
+    by simp
+  have multiplexed: reserve bounds (next_wire ones) (length (wires ones)) (pending ones)
+      (visited_nodes ones)
+      (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires ones) (wires divided)) =
+        Just result
+    using selected ones_width
+    by simp
+  obtain outer where realizes (?constant ++ outer) result
+    using reserve_multiplexer_realizes[OF multiplexed frontier prior control_inside high_inside
+      divided_inside lengths]
+    by blast
+  then show ?thesis
+    by (witness (inner ++ tested_part ++ flagged_part ++ constant_part ++ outer))
+      (simp only: append_assoc)
+qed
+
+/// The gadgets of the signed quotient of two blocks, the dividend nonempty.
+lemma signed_quotient_block_parts:
+  assumes run: signed_quotient_block bounds (first # rest) divisor state = Just result
+    shows ∃divided nonzero zero one ones fallback.
+      join_signed_division bounds DivisionQuotient (first # rest) (with_output divisor state) =
+        Just divided ∧
+      nonzero_wire bounds divisor divided = Just nonzero ∧
+      complement_wire bounds nonzero = Just zero ∧
+      reserve bounds (next_wire zero) (length (first # rest)) (pending zero) (visited_nodes zero)
+        (λoutput. Wire.Constant output (bits (length (first # rest)) 1)) = Just one ∧
+      reserve bounds (next_wire one) (length (first # rest)) (pending one) (visited_nodes one)
+        (λoutput. Wire.Constant output (replicate (length (first # rest)) True)) = Just ones ∧
+      reserve bounds (next_wire ones) (length (first # rest)) (pending ones) (visited_nodes ones)
+        (λoutput. Wire.Multiplexer output (top_wire first (first # rest)) (wires one)
+          (wires ones)) = Just fallback ∧
+      reserve bounds (next_wire fallback) (length (first # rest)) (pending fallback)
+        (visited_nodes fallback)
+        (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires fallback) (wires divided)) =
+          Just result
+using run
+by (auto simp: Maybe.bind_eq_just)
+
+/// The signed quotient of two blocks spells SMT-LIB's signed quotient of
+/// their bitvectors: the divider's quotient, or, when the divisor's zero wire
+/// holds, one for a set sign wire of the dividend and all ones otherwise.
+lemma signed_quotient_block_sound:
+  assumes run: signed_quotient_block bounds dividend divisor state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = signed_quotient (decode v dividend) (decode v divisor)
+proof (cases dividend)
+  case Nil
+  have divided: join_signed_division bounds DivisionQuotient [] (with_output divisor state) =
+      Just result
+    using run Nil
+    by simp
+  have empty: length (wires result) = 0
+    using join_signed_division_width[OF divided]
+    by simp
+  show ?thesis
+  proof (rule extensionality)
+    show size (decode v (wires result)) =
+        size (signed_quotient (decode v dividend) (decode v divisor))
+      using empty Nil
+      by simp
+  next
+    have below: value (decode v (wires result)) < 1
+      using value_less[of (decode v (wires result))] empty
+      by simp
+    have quotient_below: value (signed_quotient (decode v dividend) (decode v divisor)) < 1
+      using value_less[of (signed_quotient (decode v dividend) (decode v divisor))] Nil
+      by simp
+    show value (decode v (wires result)) =
+        value (signed_quotient (decode v dividend) (decode v divisor))
+      using below quotient_below
+      by omega
+  qed
+next
+  case (Cons first rest)
+  have unfolded: signed_quotient_block bounds (first # rest) divisor state = Just result
+    using run
+    by (simp only: Cons)
+  obtain divided nonzero zero one ones fallback where
+      division: join_signed_division bounds DivisionQuotient (first # rest)
+        (with_output divisor state) = Just divided
+      and tested: nonzero_wire bounds divisor divided = Just nonzero
+      and flagged: complement_wire bounds nonzero = Just zero
+      and unit: reserve bounds (next_wire zero) (length (first # rest)) (pending zero)
+        (visited_nodes zero)
+        (λoutput. Wire.Constant output (bits (length (first # rest)) 1)) = Just one
+      and constant: reserve bounds (next_wire one) (length (first # rest)) (pending one)
+        (visited_nodes one)
+        (λoutput. Wire.Constant output (replicate (length (first # rest)) True)) = Just ones
+      and signed: reserve bounds (next_wire ones) (length (first # rest)) (pending ones)
+        (visited_nodes ones)
+        (λoutput. Wire.Multiplexer output (top_wire first (first # rest)) (wires one)
+          (wires ones)) = Just fallback
+      and selected: reserve bounds (next_wire fallback) (length (first # rest)) (pending fallback)
+        (visited_nodes fallback)
+        (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires fallback) (wires divided)) =
+          Just result
+    using signed_quotient_block_parts[OF unfolded]
+    by blast
+  have chosen: decode v (wires result) =
+      (if v (next_wire nonzero) then decode v (wires fallback) else decode v (wires divided))
+    using selected holds
+    by (auto simp: reserve.def let_in.def Wire.holds.simps)
+  have fallback_holds: ∀c. c ∈ pending fallback ⇒ Wire.holds v c
+    using selected holds
+    by (auto simp: reserve.def let_in.def)
+  have fallback_value: decode v (wires fallback) =
+      (if v (top_wire first (first # rest)) then decode v (wires one) else decode v (wires ones))
+    using signed fallback_holds
+    by (auto simp: reserve.def let_in.def Wire.holds.simps)
+  have ones_holds: ∀c. c ∈ pending ones ⇒ Wire.holds v c
+    using signed fallback_holds
+    by (auto simp: reserve.def let_in.def)
+  have digits: decode identity (replicate (length (first # rest)) True) =
+      uniform (length (first # rest)) True
+    using decode_replicate[of identity (length (first # rest)) True]
+    by simp
+  have ones_value: decode v (wires ones) = uniform (length (first # rest)) True
+    using constant ones_holds digits
+    by (auto simp: reserve.def let_in.def Wire.holds.simps)
+  have one_holds: ∀c. c ∈ pending one ⇒ Wire.holds v c
+    using constant ones_holds
+    by (auto simp: reserve.def let_in.def)
+  have numeral: decode identity (bits (length (first # rest)) 1) =
+      bitvector (length (first # rest)) 1
+    by (rule decode_bits)
+  have one_value: decode v (wires one) = bitvector (length (first # rest)) 1
+    using unit one_holds numeral
+    by (auto simp: reserve.def let_in.def Wire.holds.simps)
+  have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+    using unit one_holds
+    by (auto simp: reserve.def let_in.def)
+  have nonzero_holds: ∀c. c ∈ pending nonzero ⇒ Wire.holds v c
+    by (rule complement_wire_prior_holds[OF flagged zero_holds])
+  have divided_holds: ∀c. c ∈ pending divided ⇒ Wire.holds v c
+    by (rule nonzero_wire_prior_holds[OF tested nonzero_holds])
+  have divided_value: decode v (wires divided) =
+      signed_divide (decode v (first # rest)) (decode v divisor)
+    using join_signed_division_sound[OF division divided_holds]
+    by (simp add: with_output.def)
+  have single: wires zero = [next_wire nonzero]
+    using flagged
+    by (auto simp: complement_wire.def reserve.def let_in.def interval_list_suc)
+  have same: of_bool (v (next_wire nonzero)) = of_bool (value (decode v divisor) == 0)
+    using complement_wire_sound[OF flagged zero_holds] nonzero_wire_sound[OF tested nonzero_holds]
+      single
+    by simp
+  have control: v (next_wire nonzero) = (value (decode v divisor) == 0)
+    by (rule of_bool_injective[OF same])
+  have block_clear: first # rest = [] ⇒ v first = False
+    by simp
+  have sign: v (top_wire first (first # rest)) = sign_bit (decode v (first # rest))
+    by (rule top_wire_sign_bit[OF block_clear])
+  show ?thesis
+    using chosen fallback_value ones_value one_value divided_value control sign Cons
+    by (cases (value (decode v divisor) == 0); cases (sign_bit (decode v (first # rest))))
+      (auto simp: signed_quotient.def)
+qed
+
+/// The signed quotient of two blocks keeps the constraints before it.
+lemma signed_quotient_block_prior_holds:
+  assumes run: signed_quotient_block bounds dividend divisor state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof (cases dividend)
+  case Nil
+  have divided: join_signed_division bounds DivisionQuotient [] (with_output divisor state) =
+      Just result
+    using run Nil
+    by simp
+  show ?thesis
+    using join_signed_division_sound[OF divided holds]
+    by (simp add: with_output.def)
+next
+  case (Cons first rest)
+  have unfolded: signed_quotient_block bounds (first # rest) divisor state = Just result
+    using run
+    by (simp only: Cons)
+  obtain divided nonzero zero one ones fallback where
+      division: join_signed_division bounds DivisionQuotient (first # rest)
+        (with_output divisor state) = Just divided
+      and tested: nonzero_wire bounds divisor divided = Just nonzero
+      and flagged: complement_wire bounds nonzero = Just zero
+      and unit: reserve bounds (next_wire zero) (length (first # rest)) (pending zero)
+        (visited_nodes zero)
+        (λoutput. Wire.Constant output (bits (length (first # rest)) 1)) = Just one
+      and constant: reserve bounds (next_wire one) (length (first # rest)) (pending one)
+        (visited_nodes one)
+        (λoutput. Wire.Constant output (replicate (length (first # rest)) True)) = Just ones
+      and signed: reserve bounds (next_wire ones) (length (first # rest)) (pending ones)
+        (visited_nodes ones)
+        (λoutput. Wire.Multiplexer output (top_wire first (first # rest)) (wires one)
+          (wires ones)) = Just fallback
+      and selected: reserve bounds (next_wire fallback) (length (first # rest)) (pending fallback)
+        (visited_nodes fallback)
+        (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires fallback) (wires divided)) =
+          Just result
+    using signed_quotient_block_parts[OF unfolded]
+    by blast
+  have fallback_holds: ∀c. c ∈ pending fallback ⇒ Wire.holds v c
+    using selected holds
+    by (auto simp: reserve.def let_in.def)
+  have ones_holds: ∀c. c ∈ pending ones ⇒ Wire.holds v c
+    using signed fallback_holds
+    by (auto simp: reserve.def let_in.def)
+  have one_holds: ∀c. c ∈ pending one ⇒ Wire.holds v c
+    using constant ones_holds
+    by (auto simp: reserve.def let_in.def)
+  have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+    using unit one_holds
+    by (auto simp: reserve.def let_in.def)
+  have divided_holds: ∀c. c ∈ pending divided ⇒ Wire.holds v c
+    by (rule nonzero_wire_prior_holds[OF tested complement_wire_prior_holds[OF flagged
+      zero_holds]])
+  show ?thesis
+    using join_signed_division_sound[OF division divided_holds]
+    by (simp add: with_output.def)
+qed
+
+/// The signed quotient of two blocks has the dividend's width.
+lemma signed_quotient_block_width:
+  assumes run: signed_quotient_block bounds dividend divisor state = Just result
+    shows length (wires result) = length dividend
+proof (cases dividend)
+  case Nil
+  have divided: join_signed_division bounds DivisionQuotient [] (with_output divisor state) =
+      Just result
+    using run Nil
+    by simp
+  show ?thesis
+    using join_signed_division_width[OF divided] Nil
+    by simp
+next
+  case (Cons first rest)
+  have unfolded: signed_quotient_block bounds (first # rest) divisor state = Just result
+    using run
+    by (simp only: Cons)
+  show ?thesis
+    using signed_quotient_block_parts[OF unfolded] Cons
+    by (auto simp: reserve.def let_in.def length_interval_list)
+qed
+
+/// The signed quotient of two blocks extends every assignment realizing the
+/// state whose wires include the blocks'.
+lemma signed_quotient_block_realizes:
+  assumes run: signed_quotient_block bounds dividend divisor state = Just result
+      and model: realizes prefix state
+      and dividend_inside: ∀i. i ∈ dividend ⇒ i < length prefix
+      and divisor_inside: ∀i. i ∈ divisor ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof (cases dividend)
+  case Nil
+  have divided: join_signed_division bounds DivisionQuotient [] (with_output divisor state) =
+      Just result
+    using run Nil
+    by simp
+  have empty_inside: ∀i. i ∈ ([] : list ℕ) ⇒ i < length prefix
+    by simp
+  show ?thesis
+    by (rule join_signed_division_realizes[OF divided
+      with_output_realizes[OF model divisor_inside] empty_inside])
+next
+  case (Cons first rest)
+  have unfolded: signed_quotient_block bounds (first # rest) divisor state = Just result
+    using run
+    by (simp only: Cons)
+  obtain divided nonzero zero one ones fallback where
+      division: join_signed_division bounds DivisionQuotient (first # rest)
+        (with_output divisor state) = Just divided
+      and tested: nonzero_wire bounds divisor divided = Just nonzero
+      and flagged: complement_wire bounds nonzero = Just zero
+      and unit: reserve bounds (next_wire zero) (length (first # rest)) (pending zero)
+        (visited_nodes zero)
+        (λoutput. Wire.Constant output (bits (length (first # rest)) 1)) = Just one
+      and constant: reserve bounds (next_wire one) (length (first # rest)) (pending one)
+        (visited_nodes one)
+        (λoutput. Wire.Constant output (replicate (length (first # rest)) True)) = Just ones
+      and signed: reserve bounds (next_wire ones) (length (first # rest)) (pending ones)
+        (visited_nodes ones)
+        (λoutput. Wire.Multiplexer output (top_wire first (first # rest)) (wires one)
+          (wires ones)) = Just fallback
+      and selected: reserve bounds (next_wire fallback) (length (first # rest)) (pending fallback)
+        (visited_nodes fallback)
+        (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires fallback) (wires divided)) =
+          Just result
+    using signed_quotient_block_parts[OF unfolded]
+    by blast
+  have current_inside: ∀i. i ∈ first # rest ⇒ i < length prefix
+    using dividend_inside Cons
+    by simp
+  have sign_early: top_wire first (first # rest) < length prefix
+    using top_wire_member[of first (first # rest)] current_inside
+    by auto
+  obtain inner where divided_model: realizes (prefix ++ inner) divided
+    using join_signed_division_realizes[OF division
+      with_output_realizes[OF model divisor_inside] current_inside]
+    by blast
+  obtain tested_part where
+      nonzero_model: realizes ((prefix ++ inner) ++ tested_part) nonzero
+    using nonzero_wire_realizes[OF tested divided_model wires_inside_append[OF divisor_inside]]
+    by blast
+  let ?tested = (prefix ++ inner) ++ tested_part
+  obtain flagged_part where zero_model: realizes (?tested ++ flagged_part) zero
+    using complement_wire_realizes[OF flagged nonzero_model nonzero_wire_width[OF tested]]
+    by blast
+  let ?flagged = ?tested ++ flagged_part
+  have numeral: reserve bounds (next_wire zero) (length (bits (length (first # rest)) 1))
+      (pending zero) (visited_nodes zero)
+      (λoutput. Wire.Constant output (bits (length (first # rest)) 1)) = Just one
+    using unit
+    by (simp only: length_bits)
+  obtain unit_part where one_model: realizes (?flagged ++ unit_part) one
+    using reserve_constant_realizes[OF numeral] zero_model
+    by (auto simp only: realizes.def)
+  let ?unit = ?flagged ++ unit_part
+  have digits: reserve bounds (next_wire one) (length (replicate (length (first # rest)) True))
+      (pending one) (visited_nodes one)
+      (λoutput. Wire.Constant output (replicate (length (first # rest)) True)) = Just ones
+    using constant
+    by (simp only: length_replicate)
+  obtain constant_part where ones_model: realizes (?unit ++ constant_part) ones
+    using reserve_constant_realizes[OF digits] one_model
+    by (auto simp only: realizes.def)
+  let ?constant = ?unit ++ constant_part
+  have one_width: length (wires one) = length (first # rest)
+    using unit
+    by (auto simp: reserve.def let_in.def length_interval_list)
+  have ones_width: length (wires ones) = length (first # rest)
+    using constant
+    by (auto simp: reserve.def let_in.def length_interval_list)
+  have sign_inside: top_wire first (first # rest) < length ?constant
+    using sign_early
+    by (simp; omega)
+  have one_early: ∀i. i ∈ wires one ⇒ i < length ?unit
+    using one_model
+    by (simp only: realizes.def)
+  have one_inside: ∀i. i ∈ wires one ⇒ i < length ?constant
+    by (rule wires_inside_append[OF one_early])
+  have ones_inside: ∀i. i ∈ wires ones ⇒ i < length ?constant
+    using ones_model
+    by (simp only: realizes.def)
+  have choice: reserve bounds (next_wire ones) (length (wires one)) (pending ones)
+      (visited_nodes ones)
+      (λoutput. Wire.Multiplexer output (top_wire first (first # rest)) (wires one)
+        (wires ones)) = Just fallback
+    using signed one_width
+    by simp
+  have ones_frontier: length ?constant = next_wire ones
+    using ones_model
+    by (simp only: realizes.def)
+  have ones_prior: forces ?constant (pending ones)
+    using ones_model
+    by (simp only: realizes.def)
+  have choice_lengths: length (wires ones) = length (wires one)
+    using one_width ones_width
+    by simp
+  obtain signed_part where fallback_model: realizes (?constant ++ signed_part) fallback
+    using reserve_multiplexer_realizes[OF choice ones_frontier ones_prior sign_inside one_inside
+      ones_inside choice_lengths]
+    by blast
+  let ?signed = ?constant ++ signed_part
+  have frontier: length ?signed = next_wire fallback
+    using fallback_model
+    by (simp only: realizes.def)
+  have prior: forces ?signed (pending fallback)
+    using fallback_model
+    by (simp only: realizes.def)
+  have high_inside: ∀i. i ∈ wires fallback ⇒ i < length ?signed
+    using fallback_model
+    by (simp only: realizes.def)
+  have divided_early: ∀i. i ∈ wires divided ⇒ i < length (prefix ++ inner)
+    using divided_model
+    by (simp only: realizes.def)
+  have divided_inside: ∀i. i ∈ wires divided ⇒ i < length ?signed
+    by (rule wires_inside_append[OF wires_inside_append[OF wires_inside_append[OF
+      wires_inside_append[OF wires_inside_append[OF divided_early]]]]])
+  have zero_frontier: next_wire zero = Suc (next_wire nonzero)
+    using flagged
+    by (auto simp: complement_wire.def reserve.def let_in.def)
+  have control_inside: next_wire nonzero < length ?signed
+    using zero_model fallback_model zero_frontier
+    by (simp add: realizes.def; omega)
+  have fallback_width: length (wires fallback) = length (first # rest)
+    using signed
+    by (auto simp: reserve.def let_in.def length_interval_list)
+  have lengths: length (wires divided) = length (wires fallback)
+    using join_signed_division_width[OF division] fallback_width
+    by simp
+  have multiplexed: reserve bounds (next_wire fallback) (length (wires fallback))
+      (pending fallback) (visited_nodes fallback)
+      (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires fallback) (wires divided)) =
+        Just result
+    using selected fallback_width
+    by simp
+  obtain outer where realizes (?signed ++ outer) result
+    using reserve_multiplexer_realizes[OF multiplexed frontier prior control_inside high_inside
+      divided_inside lengths]
+    by blast
+  then show ?thesis
+    by (witness (inner ++ tested_part ++ flagged_part ++ unit_part ++ constant_part ++
+        signed_part ++ outer))
+      (simp only: append_assoc)
+qed
+
+/// What the dispatched circuits compute, and the assignments that satisfy them.
+section Dispatch laws
+
+/// A sign extension spells the sign extension of the block's bitvector; the
+/// empty block is extended with copies of a fresh false wire.
+lemma blast_unary_sign_extend_sound:
+  assumes run: blast_unary bounds (SignExtend k) block state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = sign_extend k (decode v block)
+proof (cases block)
+  case Nil
+  obtain zero where
+      fixed: false_wire bounds state = Just zero
+      and extended: result = with_output (zero_extend_wires (next_wire state) k []) zero
+    using run Nil
+    by (auto simp: Maybe.map_eq_just)
+  have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+    using holds extended
+    by (simp add: with_output.def)
+  have clear: ([] : list ℕ) = [] ⇒ v (next_wire state) = False
+    using false_wire_clear[OF fixed zero_holds]
+    by blast
+  show ?thesis
+    using decode_sign_extend_wires[OF clear] extended Nil
+    by (simp add: with_output.def sign_extend_wires_empty)
+next
+  case (Cons first rest)
+  have clear: first # rest = [] ⇒ v first = False
+    by simp
+  have extended: wires result = sign_extend_wires first k (first # rest)
+    using run Cons
+    by (auto simp: with_output.def)
+  show ?thesis
+    using decode_sign_extend_wires[OF clear] extended Cons
+    by simp
+qed
+
+/// An operator applied to one block spells its value on the block's
+/// bitvector under every assignment satisfying the circuit, when the width
+/// rule admits the application.
+lemma blast_unary_sound:
+  assumes run: blast_unary bounds f block state = Just result
+      and admitted: result_width f [length block] = Just width
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows apply f [decode v block] = Just (decode v (wires result))
+using run admitted holds
+by (cases f)
+  (auto simp: reserve.def let_in.def Wire.holds.simps with_output.def decode_extract_wires
+    decode_zero_extend_wires decode_repeat_wires decode_rotate_left_wires
+    decode_rotate_right_wires Maybe.map_eq_just result_width_extract
+    dest: negate_block_sound false_wire_clear blast_unary_sign_extend_sound)
+
+/// An operator applied to one block keeps the constraints before it.
+lemma blast_unary_prior_holds:
+  assumes run: blast_unary bounds f block state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+using run holds
+by (induct bounds f block state rule: blast_unary.induct)
+  (auto simp: reserve.def let_in.def with_output.def Maybe.map_eq_just
+    dest: negate_block_prior_holds false_wire_prior_holds)
+
+/// An operator applied to one block extends every assignment realizing the
+/// state whose wires include the block's.
+lemma blast_unary_realizes:
+  assumes run: blast_unary bounds f block state = Just result
+      and model: realizes prefix state
+      and inside: ∀i. i ∈ block ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+using run model inside
+proof (induct bounds f block state rule: blast_unary.induct)
+  case (eq1 limits operands start)
+  have reserved: reserve limits (next_wire start) (length operands) (pending start)
+      (visited_nodes start) (λoutput. Wire.Complement output operands) = Just result
+    using eq1.prems(1)
+    by simp
+  have frontier: length prefix = next_wire start
+    using eq1.prems(2)
+    by (simp only: realizes.def)
+  have prior: forces prefix (pending start)
+    using eq1.prems(2)
+    by (simp only: realizes.def)
+  have width: ∀a : bitvector. size (NOT a) = size a
+    by simp
+  have equation: ∀v output. Wire.holds v (Wire.Complement output operands) ⇔
+      decode v output = NOT (decode v operands)
+    by (simp only: Wire.holds.simps)
+  show ?case
+    by (rule reserve_unary_realizes[OF reserved frontier prior eq1.prems(3) width equation])
+next
+  case (eq2 limits operands start)
+  have negated: negate_block limits operands start = Just result
+    using eq2.prems(1)
+    by simp
+  show ?case
+    by (rule negate_block_realizes[OF negated eq2.prems(2) eq2.prems(3)])
+next
+  case (eq3 limits high low operands start)
+  have members: ∀i. i ∈ extract_wires high low operands ⇒ i < length prefix
+    using eq3.prems(3)
+    by (auto simp: extract_wires.def dest: member_take member_drop)
+  show ?case
+    using eq3.prems(1) with_output_realizes[OF eq3.prems(2) members]
+    by (witness ([] : list bool)) simp
+next
+  case (eq4 limits k operands start)
+  obtain zero where
+      fixed: false_wire limits start = Just zero
+      and extended: result = with_output (zero_extend_wires (next_wire start) k operands) zero
+    using eq4.prems(1)
+    by (auto simp: Maybe.map_eq_just)
+  obtain inner where zero_model: realizes (prefix ++ inner) zero
+    using false_wire_realizes[OF fixed eq4.prems(2)]
+    by blast
+  have frontier: next_wire start < length (prefix ++ inner)
+    using zero_model false_wire_single[OF fixed]
+    by (simp add: realizes.def)
+  have block_late: ∀i. i ∈ operands ⇒ i < length (prefix ++ inner)
+    by (rule wires_inside_append[OF eq4.prems(3)])
+  have members: ∀i. i ∈ zero_extend_wires (next_wire start) k operands ⇒
+      i < length (prefix ++ inner)
+    using block_late frontier
+    by (auto simp: zero_extend_wires.def)
+  show ?case
+    using with_output_realizes[OF zero_model members] extended
+    by (witness inner) simp
+next
+  case (eq5 limits k start)
+  obtain zero where
+      fixed: false_wire limits start = Just zero
+      and extended: result = with_output (zero_extend_wires (next_wire start) k []) zero
+    using eq5.prems(1)
+    by (auto simp: Maybe.map_eq_just)
+  obtain inner where zero_model: realizes (prefix ++ inner) zero
+    using false_wire_realizes[OF fixed eq5.prems(2)]
+    by blast
+  have frontier: next_wire start < length (prefix ++ inner)
+    using zero_model false_wire_single[OF fixed]
+    by (simp add: realizes.def)
+  have members: ∀i. i ∈ zero_extend_wires (next_wire start) k [] ⇒
+      i < length (prefix ++ inner)
+    using frontier
+    by (auto simp: zero_extend_wires.def)
+  show ?case
+    using with_output_realizes[OF zero_model members] extended
+    by (witness inner) simp
+next
+  case (eq6 limits k first rest start)
+  have members: ∀i. i ∈ sign_extend_wires first k (first # rest) ⇒ i < length prefix
+    using eq6.prems(3) top_wire_member[of first (first # rest)]
+    by (auto simp: sign_extend_wires.def)
+  show ?case
+    using eq6.prems(1) with_output_realizes[OF eq6.prems(2) members]
+    by (witness ([] : list bool)) simp
+next
+  case (eq7 limits k operands start)
+  have members: ∀i. i ∈ repeat_wires k operands ⇒ i < length prefix
+    using eq7.prems(3)
+    by (auto simp: repeat_wires.def member_concat)
+  show ?case
+    using eq7.prems(1) with_output_realizes[OF eq7.prems(2) members]
+    by (witness ([] : list bool)) simp
+next
+  case (eq8 limits k operands start)
+  have members: ∀i. i ∈ rotate_left_wires k operands ⇒ i < length prefix
+    using eq8.prems(3)
+    by (auto simp: rotate_left_wires.def let_in.def dest: member_take member_drop)
+  show ?case
+    using eq8.prems(1) with_output_realizes[OF eq8.prems(2) members]
+    by (witness ([] : list bool)) simp
+next
+  case (eq9 limits k operands start)
+  have members: ∀i. i ∈ rotate_right_wires k operands ⇒ i < length prefix
+    using eq9.prems(3)
+    by (auto simp: rotate_right_wires.def rotate_left_wires.def let_in.def
+      dest: member_take member_drop)
+  show ?case
+    using eq9.prems(1) with_output_realizes[OF eq9.prems(2) members]
+    by (witness ([] : list bool)) simp
+qed auto
+
+/// An operator applied to two blocks spells its value on the blocks'
+/// bitvectors under every assignment satisfying the circuit.
+lemma blast_binary_sound:
+  assumes run: blast_binary bounds f left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows apply f [decode v left; decode v right] = Just (decode v (wires result))
+using run holds
+proof (induct bounds f left right state rule: blast_binary.induct)
+  case (eq1 limits first second start)
+  have joined: Compilation.join limits Wire.Conjunction first (with_output second start) =
+      Just result
+    using eq1.prems(1)
+    by simp
+  show ?case
+    using join_sound[OF joined eq1.prems(2), where operation = (λa b. a AND b)]
+    by (simp add: with_output.def Wire.holds.simps)
+next
+  case (eq2 limits first second start)
+  have joined: Compilation.join limits Wire.Disjunction first (with_output second start) =
+      Just result
+    using eq2.prems(1)
+    by simp
+  show ?case
+    using join_sound[OF joined eq2.prems(2), where operation = (λa b. a OR b)]
+    by (simp add: with_output.def Wire.holds.simps)
+next
+  case (eq3 limits first second start)
+  have joined: Compilation.join limits Wire.ExclusiveDisjunction first
+      (with_output second start) = Just result
+    using eq3.prems(1)
+    by simp
+  show ?case
+    using join_sound[OF joined eq3.prems(2), where operation = (λa b. a XOR b)]
+    by (simp add: with_output.def Wire.holds.simps)
+qed (auto simp: with_output.def decode_concatenate_wires
+  dest: join_addition_sound join_subtraction_sound join_multiplication_sound
+    join_unsigned_division_sound join_signed_division_sound unsigned_quotient_block_sound
+    signed_quotient_block_sound signed_modulo_block_sound join_barrel_shift_left_sound
+    join_barrel_shift_right_sound arithmetic_shift_right_block_sound less_wire_sound
+    less_equal_wire_sound
+    signed_less_wire_sound signed_less_equal_wire_sound)
+
+/// An operator applied to two blocks keeps the constraints before it.
+lemma blast_binary_prior_holds:
+  assumes run: blast_binary bounds f left right state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+using run holds
+by (induct bounds f left right state rule: blast_binary.induct)
+  (auto simp: with_output.def Compilation.join.def reserve.def let_in.def
+    dest: join_addition_prior_holds join_subtraction_prior_holds join_multiplication_preserves
+      join_unsigned_division_sound join_signed_division_sound
+      unsigned_quotient_block_prior_holds signed_quotient_block_prior_holds
+      signed_modulo_block_prior_holds
+      join_barrel_prior_holds arithmetic_shift_right_block_prior_holds less_wire_prior_holds
+      less_equal_wire_prior_holds signed_less_wire_prior_holds
+      signed_less_equal_wire_prior_holds)
+
+/// An operator applied to two blocks extends every assignment realizing the
+/// state whose wires include the blocks'.
+lemma blast_binary_realizes:
+  assumes run: blast_binary bounds f left right state = Just result
+      and model: realizes prefix state
+      and left_inside: ∀i. i ∈ left ⇒ i < length prefix
+      and right_inside: ∀i. i ∈ right ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+using run model left_inside right_inside
+proof (induct bounds f left right state rule: blast_binary.induct)
+  case (eq1 limits first second start)
+  have joined: Compilation.join limits Wire.Conjunction first (with_output second start) =
+      Just result
+    using eq1.prems(1)
+    by simp
+  have width: ∀a b : bitvector. size (a AND b) = size a
+    by simp
+  have equation: ∀v output.
+      Wire.holds v (Wire.Conjunction output first (wires (with_output second start))) ⇔
+      decode v output = decode v first AND decode v (wires (with_output second start))
+    by (simp only: Wire.holds.simps)
+  have operand_model: realizes prefix (with_output second start)
+    by (rule with_output_realizes[OF eq1.prems(2) eq1.prems(4)])
+  show ?case
+    by (rule join_realizes[OF joined operand_model eq1.prems(3) width equation])
+next
+  case (eq2 limits first second start)
+  have joined: Compilation.join limits Wire.Disjunction first (with_output second start) =
+      Just result
+    using eq2.prems(1)
+    by simp
+  have width: ∀a b : bitvector. size (a OR b) = size a
+    by simp
+  have equation: ∀v output.
+      Wire.holds v (Wire.Disjunction output first (wires (with_output second start))) ⇔
+      decode v output = decode v first OR decode v (wires (with_output second start))
+    by (simp only: Wire.holds.simps)
+  have operand_model: realizes prefix (with_output second start)
+    by (rule with_output_realizes[OF eq2.prems(2) eq2.prems(4)])
+  show ?case
+    by (rule join_realizes[OF joined operand_model eq2.prems(3) width equation])
+next
+  case (eq3 limits first second start)
+  have joined: Compilation.join limits Wire.ExclusiveDisjunction first (with_output second start) =
+      Just result
+    using eq3.prems(1)
+    by simp
+  have width: ∀a b : bitvector. size (a XOR b) = size a
+    by simp
+  have equation: ∀v output.
+      Wire.holds v (Wire.ExclusiveDisjunction output first (wires (with_output second start))) ⇔
+      decode v output = decode v first XOR decode v (wires (with_output second start))
+    by (simp only: Wire.holds.simps)
+  have operand_model: realizes prefix (with_output second start)
+    by (rule with_output_realizes[OF eq3.prems(2) eq3.prems(4)])
+  show ?case
+    by (rule join_realizes[OF joined operand_model eq3.prems(3) width equation])
+next
+  case (eq4 limits first second start)
+  have added: join_addition limits first (with_output second start) = Just result
+    using eq4.prems(1)
+    by simp
+  have operand_model: realizes prefix (with_output second start)
+    by (rule with_output_realizes[OF eq4.prems(2) eq4.prems(4)])
+  show ?case
+    by (rule join_addition_realizes[OF added operand_model eq4.prems(3)])
+next
+  case (eq5 limits first second start)
+  have subtracted: join_subtraction limits first (with_output second start) = Just result
+    using eq5.prems(1)
+    by simp
+  have operand_model: realizes prefix (with_output second start)
+    by (rule with_output_realizes[OF eq5.prems(2) eq5.prems(4)])
+  show ?case
+    by (rule join_subtraction_realizes[OF subtracted operand_model eq5.prems(3)])
+next
+  case (eq6 limits first second start)
+  have multiplied: join_multiplication limits first (with_output second start) = Just result
+    using eq6.prems(1)
+    by simp
+  have operand_model: realizes prefix (with_output second start)
+    by (rule with_output_realizes[OF eq6.prems(2) eq6.prems(4)])
+  show ?case
+    by (rule join_multiplication_realizes[OF multiplied operand_model eq6.prems(3)])
+next
+  case (eq7 limits first second start)
+  have divided: unsigned_quotient_block limits first second start = Just result
+    using eq7.prems(1)
+    by simp
+  show ?case
+    by (rule unsigned_quotient_block_realizes[OF divided eq7.prems(2) eq7.prems(3)
+      eq7.prems(4)])
+next
+  case (eq8 limits first second start)
+  have divided: join_unsigned_division limits DivisionRemainder first (with_output second start) =
+      Just result
+    using eq8.prems(1)
+    by simp
+  have operand_model: realizes prefix (with_output second start)
+    by (rule with_output_realizes[OF eq8.prems(2) eq8.prems(4)])
+  show ?case
+    by (rule join_unsigned_division_realizes[OF divided operand_model eq8.prems(3)])
+next
+  case (eq9 limits first second start)
+  have divided: signed_quotient_block limits first second start = Just result
+    using eq9.prems(1)
+    by simp
+  show ?case
+    by (rule signed_quotient_block_realizes[OF divided eq9.prems(2) eq9.prems(3)
+      eq9.prems(4)])
+next
+  case (eq10 limits first second start)
+  have divided: join_signed_division limits DivisionRemainder first (with_output second start) =
+      Just result
+    using eq10.prems(1)
+    by simp
+  have operand_model: realizes prefix (with_output second start)
+    by (rule with_output_realizes[OF eq10.prems(2) eq10.prems(4)])
+  show ?case
+    by (rule join_signed_division_realizes[OF divided operand_model eq10.prems(3)])
+next
+  case (eq11 limits first second start)
+  have reduced: signed_modulo_block limits first second start = Just result
+    using eq11.prems(1)
+    by simp
+  show ?case
+    by (rule signed_modulo_block_realizes[OF reduced eq11.prems(2) eq11.prems(3) eq11.prems(4)])
+next
+  case (eq12 limits first second start)
+  have shifted: join_barrel limits shift_left_wiring first (with_output second start) = Just result
+    using eq12.prems(1)
+    by simp
+  have operand_model: realizes prefix (with_output second start)
+    by (rule with_output_realizes[OF eq12.prems(2) eq12.prems(4)])
+  have members: ∀(filler : ℕ) k xs i. i ∈ shift_left_wiring filler k xs ⇒
+      i = filler ∨ i ∈ xs
+    using member_shift_left_wiring
+    by blast
+  have widths: ∀(filler : ℕ) k xs. length (shift_left_wiring filler k xs) = length xs
+    by simp
+  show ?case
+    by (rule join_barrel_realizes[OF shifted operand_model eq12.prems(3) members widths])
+next
+  case (eq13 limits first second start)
+  have shifted: join_barrel limits shift_right_wiring first (with_output second start) = Just result
+    using eq13.prems(1)
+    by simp
+  have operand_model: realizes prefix (with_output second start)
+    by (rule with_output_realizes[OF eq13.prems(2) eq13.prems(4)])
+  have members: ∀(filler : ℕ) k xs i. i ∈ shift_right_wiring filler k xs ⇒
+      i = filler ∨ i ∈ xs
+    using member_shift_right_wiring
+    by blast
+  have widths: ∀(filler : ℕ) k xs. length (shift_right_wiring filler k xs) = length xs
+    by simp
+  show ?case
+    by (rule join_barrel_realizes[OF shifted operand_model eq13.prems(3) members widths])
+next
+  case (eq14 limits first second start)
+  have shifted: arithmetic_shift_right_block limits first second start = Just result
+    using eq14.prems(1)
+    by simp
+  show ?case
+    by (rule arithmetic_shift_right_block_realizes[OF shifted eq14.prems(2) eq14.prems(3)
+      eq14.prems(4)])
+next
+  case (eq15 limits first second start)
+  have members: ∀i. i ∈ concatenate_wires first second ⇒ i < length prefix
+    using eq15.prems(3) eq15.prems(4)
+    by (auto simp: concatenate_wires.def)
+  show ?case
+    using eq15.prems(1) with_output_realizes[OF eq15.prems(2) members]
+    by (witness ([] : list bool)) simp
+next
+  case (eq16 limits first second start)
+  have compared: less_wire limits first second start = Just result
+    using eq16.prems(1)
+    by simp
+  show ?case
+    by (rule less_wire_realizes[OF compared eq16.prems(2) eq16.prems(3) eq16.prems(4)])
+next
+  case (eq17 limits first second start)
+  have compared: less_equal_wire limits first second start = Just result
+    using eq17.prems(1)
+    by simp
+  show ?case
+    by (rule less_equal_wire_realizes[OF compared eq17.prems(2) eq17.prems(3) eq17.prems(4)])
+next
+  case (eq18 limits first second start)
+  have compared: signed_less_wire limits first second start = Just result
+    using eq18.prems(1)
+    by simp
+  show ?case
+    by (rule signed_less_wire_realizes[OF compared eq18.prems(2) eq18.prems(3) eq18.prems(4)])
+next
+  case (eq19 limits first second start)
+  have compared: signed_less_equal_wire limits first second start = Just result
+    using eq19.prems(1)
+    by simp
+  show ?case
+    by (rule signed_less_equal_wire_realizes[OF compared eq19.prems(2) eq19.prems(3) eq19.prems(4)])
+qed auto
+
+/// An operator applied to one block is blasted by its unary dispatch.
+lemma blast_admitted_single:
+  shows blast_admitted bounds f [block] state = blast_unary bounds f block state
+by (cases f) simp
+
+/// An operator applied to two blocks is blasted by its binary dispatch.
+lemma blast_admitted_pair:
+  shows blast_admitted bounds f [left; right] state = blast_binary bounds f left right state
+by (cases f) simp
+
+/// An operator applied to more than two blocks is rejected.
+lemma blast_admitted_many:
+  shows blast_admitted bounds f (first # second # third # rest) state = Nothing
+by (cases f) simp
+
+/// An operator applied to argument blocks that the width rule admits spells
+/// its value on their bitvectors under every assignment satisfying the
+/// circuit.
+lemma blast_admitted_sound:
+  assumes run: blast_admitted bounds f blocks state = Just result
+      and admitted: result_width f (List.map length blocks) = Just width
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows apply f (List.map (decode v) blocks) = Just (decode v (wires result))
+proof (cases blocks)
+  case Nil
+  show ?thesis
+    using run holds Nil
+    by (cases f) (auto simp: reserve.def let_in.def Wire.holds.simps)
+next
+  case (Cons first others)
+  show ?thesis
+  proof (cases others)
+    case Nil
+    have unary: blast_unary bounds f first state = Just result
+      using run Cons Nil
+      by (simp add: blast_admitted_single)
+    have unary_admitted: result_width f [length first] = Just width
+      using admitted Cons Nil
+      by simp
+    show ?thesis
+      using blast_unary_sound[OF unary unary_admitted holds] Cons Nil
+      by simp
+  next
+    case (Cons second rest)
+    show ?thesis
+    proof (cases rest)
+      case Nil
+      have binary: blast_binary bounds f first second state = Just result
+        using run Cons Nil
+        by (simp add: blast_admitted_pair)
+      show ?thesis
+        using blast_binary_sound[OF binary holds] Cons Nil
+        by simp
+    next
+      case (Cons third later)
+      then show ?thesis
+        using run Cons
+        by (simp add: blast_admitted_many)
+    qed
+  qed
+qed
+
+/// An operator applied to argument blocks keeps the constraints before it.
+lemma blast_admitted_prior_holds:
+  assumes run: blast_admitted bounds f blocks state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof (cases blocks)
+  case Nil
+  show ?thesis
+    using run holds Nil
+    by (cases f) (auto simp: reserve.def let_in.def)
+next
+  case (Cons first others)
+  show ?thesis
+  proof (cases others)
+    case Nil
+    have unary: blast_unary bounds f first state = Just result
+      using run Cons Nil
+      by (simp add: blast_admitted_single)
+    show ?thesis
+      by (rule blast_unary_prior_holds[OF unary holds])
+  next
+    case (Cons second rest)
+    show ?thesis
+    proof (cases rest)
+      case Nil
+      have binary: blast_binary bounds f first second state = Just result
+        using run Cons Nil
+        by (simp add: blast_admitted_pair)
+      show ?thesis
+        by (rule blast_binary_prior_holds[OF binary holds])
+    next
+      case (Cons third later)
+      then show ?thesis
+        using run Cons
+        by (simp add: blast_admitted_many)
+    qed
+  qed
+qed
+
+/// An operator applied to argument blocks extends every assignment
+/// realizing the state whose wires include the blocks'.
+lemma blast_admitted_realizes:
+  assumes run: blast_admitted bounds f blocks state = Just result
+      and model: realizes prefix state
+      and inside: ∀i. i ∈ concat blocks ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof (cases blocks)
+  case Nil
+  obtain n number where constant: f = Constant n number
+    using run Nil
+    by (cases f) auto
+  have reserved: reserve bounds (next_wire state) (length (bits n number)) (pending state)
+      (visited_nodes state) (λoutput. Wire.Constant output (bits n number)) = Just result
+    using run Nil constant
+    by (simp add: length_bits)
+  have frontier: length prefix = next_wire state
+    using model
+    by (simp only: realizes.def)
+  have prior: forces prefix (pending state)
+    using model
+    by (simp only: realizes.def)
+  show ?thesis
+    by (rule reserve_constant_realizes[OF reserved frontier prior])
+next
+  case (Cons first others)
+  show ?thesis
+  proof (cases others)
+    case Nil
+    have unary: blast_unary bounds f first state = Just result
+      using run Cons Nil
+      by (simp add: blast_admitted_single)
+    have operand_inside: ∀i. i ∈ first ⇒ i < length prefix
+      using inside Cons Nil
+      by simp
+    show ?thesis
+      by (rule blast_unary_realizes[OF unary model operand_inside])
+  next
+    case (Cons second rest)
+    show ?thesis
+    proof (cases rest)
+      case Nil
+      have binary: blast_binary bounds f first second state = Just result
+        using run Cons Nil
+        by (simp add: blast_admitted_pair)
+      have first_inside: ∀i. i ∈ first ⇒ i < length prefix
+        using inside Cons Nil
+        by simp
+      have second_inside: ∀i. i ∈ second ⇒ i < length prefix
+        using inside Cons Nil
+        by simp
+      show ?thesis
+        by (rule blast_binary_realizes[OF binary model first_inside second_inside])
+    next
+      case (Cons third later)
+      then show ?thesis
+        using run Cons
+        by (simp add: blast_admitted_many)
+    qed
+  qed
+qed
+
+/// The circuit of an operator applied to argument blocks spells the
+/// operator's value on their bitvectors under every assignment satisfying
+/// it: the reference semantics [`apply`] and the circuit agree.
+lemma blast_operation_sound:
+  assumes run: blast_operation bounds f blocks state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows apply f (List.map (decode v) blocks) = Just (decode v (wires result))
+proof -
+  obtain width where
+      admitted: result_width f (List.map length blocks) = Just width
+      and blasted: blast_admitted bounds f blocks state = Just result
+    using run
+    by (auto simp: blast_operation.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule blast_admitted_sound[OF blasted admitted holds])
+qed
+
+/// The circuit of an operator applied to argument blocks keeps the
+/// constraints before it.
+lemma blast_operation_prior_holds:
+  assumes run: blast_operation bounds f blocks state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  have blasted: blast_admitted bounds f blocks state = Just result
+    using run
+    by (auto simp: blast_operation.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule blast_admitted_prior_holds[OF blasted holds])
+qed
+
+/// The circuit of an operator applied to argument blocks extends every
+/// assignment realizing the state whose wires include the blocks'.
+lemma blast_operation_realizes:
+  assumes run: blast_operation bounds f blocks state = Just result
+      and model: realizes prefix state
+      and inside: ∀i. i ∈ concat blocks ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  have blasted: blast_admitted bounds f blocks state = Just result
+    using run
+    by (auto simp: blast_operation.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule blast_admitted_realizes[OF blasted model inside])
+qed
+
+/// The gates of the dispatched circuits are compatible.
+section Compatibility
+
+/// A negation keeps a compatible stack compatible.
+lemma negate_block_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: negate_block bounds block state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  obtain zero where fixed: false_wire bounds state = Just zero
+                and subtracted: join_subtraction bounds (replicate (length block) (next_wire state))
+                  (with_output block zero) = Just result
+    using run
+    by (auto simp: negate_block.def Maybe.bind_eq_just)
+  have zero_compatible: ∀c. c ∈ pending zero ⇒ Wire.compatible c = True
+    by (rule false_wire_compatible[OF prior fixed])
+  show ?thesis
+    by (rule join_subtraction_compatible[OF with_output_compatible[OF zero_compatible]
+      subtracted])
+qed
+
+/// An arithmetic shift right keeps a compatible stack compatible.
+lemma arithmetic_shift_right_block_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: arithmetic_shift_right_block bounds block amount state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof (cases block)
+  case Nil
+  show ?thesis
+    using prior run Nil
+    by (auto simp: with_output.def)
+next
+  case (Cons first rest)
+  have shifted: join_barrel_stages bounds shift_right_wiring (top_wire first (first # rest)) 1
+      (first # rest) amount state = Just result
+    using run Cons
+    by simp
+  have widths: ∀k input. length (shift_right_wiring (top_wire first (first # rest)) k input) =
+      length input
+    by simp
+  show ?thesis
+    by (rule join_barrel_stages_compatible[OF prior shifted widths])
+qed
+
+/// A signed modulo keeps a compatible stack compatible.
+lemma signed_modulo_block_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: signed_modulo_block bounds dividend divisor state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof (cases dividend)
+  case Nil
+  have divided: join_signed_division bounds DivisionRemainder [] (with_output divisor state) =
+      Just result
+    using run Nil
+    by simp
+  show ?thesis
+    by (rule join_signed_division_compatible[OF with_output_compatible[OF prior] divided])
+next
+  case (Cons first rest)
+  obtain remainder nonzero differ adjust sum where divided: join_signed_division bounds
+        DivisionRemainder (first # rest) (with_output divisor state) = Just remainder
+      and tested: nonzero_wire bounds (wires remainder) remainder = Just nonzero
+      and signs: Compilation.join bounds Wire.ExclusiveDisjunction [top_wire first (first # rest)]
+        (with_output [top_wire first divisor] nonzero) = Just differ
+      and conjoined: Compilation.join bounds Wire.Conjunction (wires nonzero) differ = Just adjust
+      and added: join_addition bounds (wires remainder) (with_output divisor adjust) = Just sum
+      and selected: reserve bounds (next_wire sum) (length (wires remainder)) (pending sum)
+        (visited_nodes sum)
+        (λoutput. Wire.Multiplexer output (next_wire differ) (wires sum) (wires remainder)) =
+          Just result
+    using run Cons
+    by (auto simp: Maybe.bind_eq_just)
+  have remainder_compatible: ∀c. c ∈ pending remainder ⇒ Wire.compatible c = True
+    by (rule join_signed_division_compatible[OF with_output_compatible[OF prior] divided])
+  have nonzero_compatible: ∀c. c ∈ pending nonzero ⇒ Wire.compatible c = True
+    by (rule nonzero_wire_compatible[OF remainder_compatible tested])
+  have sign_gate: ∀output : list ℕ. length output = length [top_wire first (first # rest)] ⇒
+      length (wires (with_output [top_wire first divisor] nonzero)) =
+        length [top_wire first (first # rest)] ⇒
+      Wire.compatible (Wire.ExclusiveDisjunction output [top_wire first (first # rest)]
+        (wires (with_output [top_wire first divisor] nonzero))) = True
+    by (simp add: Wire.compatible.simps)
+  have differ_compatible: ∀c. c ∈ pending differ ⇒ Wire.compatible c = True
+    by (rule join_compatible[OF with_output_compatible[OF nonzero_compatible] sign_gate signs])
+  have adjust_gate: ∀output : list ℕ. length output = length (wires nonzero) ⇒
+      length (wires differ) = length (wires nonzero) ⇒
+      Wire.compatible (Wire.Conjunction output (wires nonzero) (wires differ)) = True
+    by (simp add: Wire.compatible.simps)
+  have adjust_compatible: ∀c. c ∈ pending adjust ⇒ Wire.compatible c = True
+    by (rule join_compatible[OF differ_compatible adjust_gate conjoined])
+  have sum_compatible: ∀c. c ∈ pending sum ⇒ Wire.compatible c = True
+    by (rule join_addition_compatible[OF with_output_compatible[OF adjust_compatible] added])
+  have sum_width: length (wires sum) = length (wires remainder)
+    using join_addition_width[OF added]
+    by blast
+  have built: ∀output : list ℕ. length output = length (wires remainder) ⇒
+      Wire.compatible (Wire.Multiplexer output (next_wire differ) (wires sum) (wires remainder)) =
+        True
+    using sum_width
+    by (simp add: Wire.compatible.simps)
+  show ?thesis
+    by (rule reserve_compatible[OF sum_compatible built selected])
+qed
+
+/// The unsigned quotient of two blocks keeps a compatible stack compatible.
+lemma unsigned_quotient_block_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: unsigned_quotient_block bounds dividend divisor state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  obtain divided nonzero zero ones where
+      division: join_unsigned_division bounds DivisionQuotient dividend
+        (with_output divisor state) = Just divided
+      and tested: nonzero_wire bounds divisor divided = Just nonzero
+      and flagged: complement_wire bounds nonzero = Just zero
+      and constant: reserve bounds (next_wire zero) (length dividend) (pending zero)
+        (visited_nodes zero)
+        (λoutput. Wire.Constant output (replicate (length dividend) True)) = Just ones
+      and selected: reserve bounds (next_wire ones) (length dividend) (pending ones)
+        (visited_nodes ones)
+        (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires ones) (wires divided)) =
+          Just result
+    using unsigned_quotient_block_parts[OF run]
+    by blast
+  have divided_compatible: ∀c. c ∈ pending divided ⇒ Wire.compatible c = True
+    by (rule join_unsigned_division_compatible[OF with_output_compatible[OF prior] division])
+  have nonzero_compatible: ∀c. c ∈ pending nonzero ⇒ Wire.compatible c = True
+    by (rule nonzero_wire_compatible[OF divided_compatible tested])
+  have zero_compatible: ∀c. c ∈ pending zero ⇒ Wire.compatible c = True
+    by (rule complement_wire_compatible[OF nonzero_compatible nonzero_wire_width[OF tested]
+      flagged])
+  have digits: ∀output : list ℕ. length output = length dividend ⇒
+      Wire.compatible (Wire.Constant output (replicate (length dividend) True)) = True
+    by (simp add: Wire.compatible.simps)
+  have ones_compatible: ∀c. c ∈ pending ones ⇒ Wire.compatible c = True
+    by (rule reserve_compatible[OF zero_compatible digits constant])
+  have ones_width: length (wires ones) = length dividend
+    using constant
+    by (auto simp: reserve.def let_in.def length_interval_list)
+  have divided_width: length (wires divided) = length dividend
+    using join_unsigned_division_width[OF division]
+    by blast
+  have built: ∀output : list ℕ. length output = length dividend ⇒
+      Wire.compatible (Wire.Multiplexer output (next_wire nonzero) (wires ones)
+        (wires divided)) = True
+    using ones_width divided_width
+    by (simp add: Wire.compatible.simps)
+  show ?thesis
+    by (rule reserve_compatible[OF ones_compatible built selected])
+qed
+
+/// The signed quotient of two blocks keeps a compatible stack compatible.
+lemma signed_quotient_block_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: signed_quotient_block bounds dividend divisor state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof (cases dividend)
+  case Nil
+  have divided: join_signed_division bounds DivisionQuotient [] (with_output divisor state) =
+      Just result
+    using run Nil
+    by simp
+  show ?thesis
+    by (rule join_signed_division_compatible[OF with_output_compatible[OF prior] divided])
+next
+  case (Cons first rest)
+  have unfolded: signed_quotient_block bounds (first # rest) divisor state = Just result
+    using run
+    by (simp only: Cons)
+  obtain divided nonzero zero one ones fallback where
+      division: join_signed_division bounds DivisionQuotient (first # rest)
+        (with_output divisor state) = Just divided
+      and tested: nonzero_wire bounds divisor divided = Just nonzero
+      and flagged: complement_wire bounds nonzero = Just zero
+      and unit: reserve bounds (next_wire zero) (length (first # rest)) (pending zero)
+        (visited_nodes zero)
+        (λoutput. Wire.Constant output (bits (length (first # rest)) 1)) = Just one
+      and constant: reserve bounds (next_wire one) (length (first # rest)) (pending one)
+        (visited_nodes one)
+        (λoutput. Wire.Constant output (replicate (length (first # rest)) True)) = Just ones
+      and signed: reserve bounds (next_wire ones) (length (first # rest)) (pending ones)
+        (visited_nodes ones)
+        (λoutput. Wire.Multiplexer output (top_wire first (first # rest)) (wires one)
+          (wires ones)) = Just fallback
+      and selected: reserve bounds (next_wire fallback) (length (first # rest)) (pending fallback)
+        (visited_nodes fallback)
+        (λoutput. Wire.Multiplexer output (next_wire nonzero) (wires fallback) (wires divided)) =
+          Just result
+    using signed_quotient_block_parts[OF unfolded]
+    by blast
+  have divided_compatible: ∀c. c ∈ pending divided ⇒ Wire.compatible c = True
+    by (rule join_signed_division_compatible[OF with_output_compatible[OF prior] division])
+  have nonzero_compatible: ∀c. c ∈ pending nonzero ⇒ Wire.compatible c = True
+    by (rule nonzero_wire_compatible[OF divided_compatible tested])
+  have zero_compatible: ∀c. c ∈ pending zero ⇒ Wire.compatible c = True
+    by (rule complement_wire_compatible[OF nonzero_compatible nonzero_wire_width[OF tested]
+      flagged])
+  have numeral: ∀output : list ℕ. length output = length (first # rest) ⇒
+      Wire.compatible (Wire.Constant output (bits (length (first # rest)) 1)) = True
+    by (simp add: Wire.compatible.simps length_bits)
+  have one_compatible: ∀c. c ∈ pending one ⇒ Wire.compatible c = True
+    by (rule reserve_compatible[OF zero_compatible numeral unit])
+  have digits: ∀output : list ℕ. length output = length (first # rest) ⇒
+      Wire.compatible (Wire.Constant output (replicate (length (first # rest)) True)) = True
+    by (simp add: Wire.compatible.simps)
+  have ones_compatible: ∀c. c ∈ pending ones ⇒ Wire.compatible c = True
+    by (rule reserve_compatible[OF one_compatible digits constant])
+  have one_width: length (wires one) = length (first # rest)
+    using unit
+    by (auto simp: reserve.def let_in.def length_interval_list)
+  have ones_width: length (wires ones) = length (first # rest)
+    using constant
+    by (auto simp: reserve.def let_in.def length_interval_list)
+  have choice: ∀output : list ℕ. length output = length (first # rest) ⇒
+      Wire.compatible (Wire.Multiplexer output (top_wire first (first # rest)) (wires one)
+        (wires ones)) = True
+    using one_width ones_width
+    by (simp add: Wire.compatible.simps)
+  have fallback_compatible: ∀c. c ∈ pending fallback ⇒ Wire.compatible c = True
+    by (rule reserve_compatible[OF ones_compatible choice signed])
+  have fallback_width: length (wires fallback) = length (first # rest)
+    using signed
+    by (auto simp: reserve.def let_in.def length_interval_list)
+  have divided_width: length (wires divided) = length (first # rest)
+    using join_signed_division_width[OF division]
+    by blast
+  have built: ∀output : list ℕ. length output = length (first # rest) ⇒
+      Wire.compatible (Wire.Multiplexer output (next_wire nonzero) (wires fallback)
+        (wires divided)) = True
+    using fallback_width divided_width
+    by (simp add: Wire.compatible.simps)
+  show ?thesis
+    by (rule reserve_compatible[OF fallback_compatible built selected])
+qed
+
+/// The circuit of an operator applied to one block keeps a compatible
+/// stack compatible.
+lemma blast_unary_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: blast_unary bounds f block state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+using prior run
+proof (induct bounds f block state rule: blast_unary.induct)
+  case (eq1 limits operand start)
+  have reserved: reserve limits (next_wire start) (length operand) (pending start)
+      (visited_nodes start) (λoutput. Wire.Complement output operand) = Just result
+    using eq1.prems(2)
+    by simp
+  have built: ∀output : list ℕ. length output = length operand ⇒
+      Wire.compatible (Wire.Complement output operand) = True
+    by (simp add: Wire.compatible.simps)
+  show ?case
+    by (rule reserve_compatible[OF eq1.prems(1) built reserved])
+next
+  case (eq2 limits operand start)
+  have negated: negate_block limits operand start = Just result
+    using eq2.prems(2)
+    by simp
+  show ?case
+    by (rule negate_block_compatible[OF eq2.prems(1) negated])
+next
+  case (eq4 limits k operand start)
+  obtain zero where fixed: false_wire limits start = Just zero
+                and exact: result = with_output (zero_extend_wires (next_wire start) k operand) zero
+    using eq4.prems(2)
+    by (auto simp: Maybe.map_eq_just)
+  show ?case
+    using false_wire_compatible[OF eq4.prems(1) fixed] exact eq4.prems(3)
+    by (simp add: with_output.def)
+next
+  case (eq5 limits k start)
+  obtain zero where fixed: false_wire limits start = Just zero
+                and exact: result = with_output (zero_extend_wires (next_wire start) k []) zero
+    using eq5.prems(2)
+    by (auto simp: Maybe.map_eq_just)
+  show ?case
+    using false_wire_compatible[OF eq5.prems(1) fixed] exact eq5.prems(3)
+    by (simp add: with_output.def)
+qed (auto simp: with_output.def)
+
+/// The circuit of an operator applied to two blocks keeps a compatible
+/// stack compatible.
+lemma blast_binary_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: blast_binary bounds f left right state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+using prior run
+proof (induct bounds f left right state rule: blast_binary.induct)
+  case (eq1 limits first second start)
+  have joined: Compilation.join limits Wire.Conjunction first (with_output second start) =
+      Just result
+    using eq1.prems(2)
+    by simp
+  have gate: ∀output : list ℕ. length output = length first ⇒
+      length (wires (with_output second start)) = length first ⇒
+      Wire.compatible (Wire.Conjunction output first (wires (with_output second start))) = True
+    by (simp add: Wire.compatible.simps)
+  show ?case
+    by (rule join_compatible[OF with_output_compatible[OF eq1.prems(1)] gate joined])
+next
+  case (eq2 limits first second start)
+  have joined: Compilation.join limits Wire.Disjunction first (with_output second start) =
+      Just result
+    using eq2.prems(2)
+    by simp
+  have gate: ∀output : list ℕ. length output = length first ⇒
+      length (wires (with_output second start)) = length first ⇒
+      Wire.compatible (Wire.Disjunction output first (wires (with_output second start))) = True
+    by (simp add: Wire.compatible.simps)
+  show ?case
+    by (rule join_compatible[OF with_output_compatible[OF eq2.prems(1)] gate joined])
+next
+  case (eq3 limits first second start)
+  have joined: Compilation.join limits Wire.ExclusiveDisjunction first (with_output second start) =
+      Just result
+    using eq3.prems(2)
+    by simp
+  have gate: ∀output : list ℕ. length output = length first ⇒
+      length (wires (with_output second start)) = length first ⇒
+      Wire.compatible (Wire.ExclusiveDisjunction output first (wires (with_output second start))) =
+        True
+    by (simp add: Wire.compatible.simps)
+  show ?case
+    by (rule join_compatible[OF with_output_compatible[OF eq3.prems(1)] gate joined])
+next
+  case (eq4 limits first second start)
+  have added: join_addition limits first (with_output second start) = Just result
+    using eq4.prems(2)
+    by simp
+  show ?case
+    by (rule join_addition_compatible[OF with_output_compatible[OF eq4.prems(1)] added])
+next
+  case (eq5 limits first second start)
+  have subtracted: join_subtraction limits first (with_output second start) = Just result
+    using eq5.prems(2)
+    by simp
+  show ?case
+    by (rule join_subtraction_compatible[OF with_output_compatible[OF eq5.prems(1)] subtracted])
+next
+  case (eq6 limits first second start)
+  have multiplied: join_multiplication limits first (with_output second start) = Just result
+    using eq6.prems(2)
+    by simp
+  show ?case
+    by (rule join_multiplication_compatible[OF with_output_compatible[OF eq6.prems(1)]
+      multiplied])
+next
+  case (eq7 limits first second start)
+  have divided: unsigned_quotient_block limits first second start = Just result
+    using eq7.prems(2)
+    by simp
+  show ?case
+    by (rule unsigned_quotient_block_compatible[OF eq7.prems(1) divided])
+next
+  case (eq8 limits first second start)
+  have divided: join_unsigned_division limits DivisionRemainder first (with_output second start) =
+      Just result
+    using eq8.prems(2)
+    by simp
+  show ?case
+    by (rule join_unsigned_division_compatible[OF with_output_compatible[OF eq8.prems(1)]
+      divided])
+next
+  case (eq9 limits first second start)
+  have divided: signed_quotient_block limits first second start = Just result
+    using eq9.prems(2)
+    by simp
+  show ?case
+    by (rule signed_quotient_block_compatible[OF eq9.prems(1) divided])
+next
+  case (eq10 limits first second start)
+  have divided: join_signed_division limits DivisionRemainder first (with_output second start) =
+      Just result
+    using eq10.prems(2)
+    by simp
+  show ?case
+    by (rule join_signed_division_compatible[OF with_output_compatible[OF eq10.prems(1)]
+      divided])
+next
+  case (eq11 limits first second start)
+  have reduced: signed_modulo_block limits first second start = Just result
+    using eq11.prems(2)
+    by simp
+  show ?case
+    by (rule signed_modulo_block_compatible[OF eq11.prems(1) reduced])
+next
+  case (eq12 limits first second start)
+  have shifted: join_barrel limits shift_left_wiring first (with_output second start) = Just result
+    using eq12.prems(2)
+    by simp
+  have widths: ∀(filler : ℕ) k xs. length (shift_left_wiring filler k xs) = length xs
+    by simp
+  show ?case
+    by (rule join_barrel_compatible[OF with_output_compatible[OF eq12.prems(1)] shifted widths])
+next
+  case (eq13 limits first second start)
+  have shifted: join_barrel limits shift_right_wiring first (with_output second start) =
+      Just result
+    using eq13.prems(2)
+    by simp
+  have widths: ∀(filler : ℕ) k xs. length (shift_right_wiring filler k xs) = length xs
+    by simp
+  show ?case
+    by (rule join_barrel_compatible[OF with_output_compatible[OF eq13.prems(1)] shifted widths])
+next
+  case (eq14 limits first second start)
+  have shifted: arithmetic_shift_right_block limits first second start = Just result
+    using eq14.prems(2)
+    by simp
+  show ?case
+    by (rule arithmetic_shift_right_block_compatible[OF eq14.prems(1) shifted])
+next
+  case (eq16 limits first second start)
+  have compared: less_wire limits first second start = Just result
+    using eq16.prems(2)
+    by simp
+  show ?case
+    by (rule less_wire_compatible[OF eq16.prems(1) compared])
+next
+  case (eq17 limits first second start)
+  have compared: less_equal_wire limits first second start = Just result
+    using eq17.prems(2)
+    by simp
+  show ?case
+    by (rule less_equal_wire_compatible[OF eq17.prems(1) compared])
+next
+  case (eq18 limits first second start)
+  have compared: signed_less_wire limits first second start = Just result
+    using eq18.prems(2)
+    by simp
+  show ?case
+    by (rule signed_less_wire_compatible[OF eq18.prems(1) compared])
+next
+  case (eq19 limits first second start)
+  have compared: signed_less_equal_wire limits first second start = Just result
+    using eq19.prems(2)
+    by simp
+  show ?case
+    by (rule signed_less_equal_wire_compatible[OF eq19.prems(1) compared])
+qed (auto simp: with_output.def)
+
+/// The dispatched circuit of an operator applied to argument blocks keeps a
+/// compatible stack compatible.
+lemma blast_admitted_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: blast_admitted bounds f blocks state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof (cases blocks)
+  case Nil
+  obtain n number where constant: f = Constant n number
+    using run Nil
+    by (cases f) auto
+  have reserved: reserve bounds (next_wire state) n (pending state) (visited_nodes state)
+      (λoutput. Wire.Constant output (bits n number)) = Just result
+    using run Nil constant
+    by simp
+  have built: ∀output : list ℕ. length output = n ⇒
+      Wire.compatible (Wire.Constant output (bits n number)) = True
+    by (simp add: Wire.compatible.simps length_bits)
+  show ?thesis
+    by (rule reserve_compatible[OF prior built reserved])
+next
+  case (Cons first others)
+  show ?thesis
+  proof (cases others)
+    case Nil
+    have unary: blast_unary bounds f first state = Just result
+      using run Cons Nil
+      by (simp add: blast_admitted_single)
+    show ?thesis
+      by (rule blast_unary_compatible[OF prior unary])
+  next
+    case (Cons second rest)
+    show ?thesis
+    proof (cases rest)
+      case Nil
+      have binary: blast_binary bounds f first second state = Just result
+        using run Cons Nil
+        by (simp add: blast_admitted_pair)
+      show ?thesis
+        by (rule blast_binary_compatible[OF prior binary])
+    next
+      case (Cons third later)
+      then show ?thesis
+        using run Cons
+        by (simp add: blast_admitted_many)
+    qed
+  qed
+qed
+
+/// The circuit of an operator applied to argument blocks keeps a compatible
+/// stack compatible, so its clauses state exactly its equations.
+lemma blast_operation_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: blast_operation bounds f blocks state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  have blasted: blast_admitted bounds f blocks state = Just result
+    using run
+    by (auto simp: blast_operation.def Maybe.bind_eq_just)
+  show ?thesis
+    by (rule blast_admitted_compatible[OF prior blasted])
+qed
+
+/// Rewiring applications by their literal operands.
+section Literal operands
+
+/// The exponent of a power of two: `Just k` when the value of the bitvector
+/// is two to the `k`, which is then below its size.
+def power_exponent : bitvector → maybe ℕ where
+  power_exponent c = find (λk. value c == 2 ^ k) [0 ..< size c]
+
+/// The constant rewiring that spells an operator applied to a block and a
+/// literal second operand of the bitvector `c`, with its amount, when there
+/// is one: a multiplication by two to the `k` is a left shift by `k`, an
+/// unsigned quotient by it a right shift, an unsigned remainder by it the low
+/// `k` wires, and a logical shift by the literal the shift by its value.
+fun literal_shift : operator → bitvector → maybe ((ℕ → ℕ → list ℕ → list ℕ) × ℕ) where
+  literal_shift Multiply c = Maybe.map (λk. (shift_left_wiring, k)) (power_exponent c) |
+  literal_shift UnsignedDivide c = Maybe.map (λk. (shift_right_wiring, k)) (power_exponent c) |
+  literal_shift UnsignedRemainder c = Maybe.map (λk. (low_wires, k)) (power_exponent c) |
+  literal_shift ShiftLeft c = Just (shift_left_wiring, value c) |
+  literal_shift ShiftRight c = Just (shift_right_wiring, value c) |
+  literal_shift _ _ = Nothing
+
+/// The block that an application of `f` to two blocks rewires, with the
+/// rewiring, given the bitvectors of its literal operands where they are
+/// known: the first block by a literal second operand, or, for a
+/// multiplication, which commutes, the second block by a literal first one.
+fun known_operand : operator → list (list ℕ) → list (maybe bitvector) →
+    maybe (list ℕ × (ℕ → ℕ → list ℕ → list ℕ) × ℕ) where
+  known_operand f [left; right] [_; Just c] = Maybe.map (λr. (left, r)) (literal_shift f c) |
+  known_operand Multiply [left; right] [Just c; Nothing] =
+    Maybe.map (λr. (right, r)) (literal_shift Multiply c) |
+  known_operand _ _ _ = Nothing
+
+/// The block that an application of `f` to two blocks multiplies or divides
+/// by a literal operand, with the block spelling the literal and its
+/// bitvector, given the bitvectors of the literal operands where they are
+/// known: either block of a multiplication by a literal other operand, and
+/// the first block of an unsigned quotient or remainder by a positive literal
+/// second operand. A zero divisor keeps the general circuit, whose quotient
+/// by zero follows SMT-LIB.
+fun literal_operand : operator → list (list ℕ) → list (maybe bitvector) →
+    maybe (list ℕ × list ℕ × bitvector) where
+  literal_operand Multiply [left; right] [_; Just c] = Just (left, right, c) |
+  literal_operand Multiply [left; right] [Just c; Nothing] = Just (right, left, c) |
+  literal_operand UnsignedDivide [left; right] [_; Just c] when 0 <? value c = Just (left, right, c) |
+  literal_operand UnsignedRemainder [left; right] [_; Just c] when 0 <? value c =
+    Just (left, right, c) |
+  literal_operand _ _ _ = Nothing
+
+/// The circuit of `f` applied to the block `block` and a literal of the
+/// bitvector `c` that the block `literal` spells: the shift-and-add multiple
+/// of the block by the digits of `c` for a multiplication, and the literal
+/// divider by the significant digits of `c` for an unsigned quotient or
+/// remainder, whose output is then the quotient or the remainder.
+fun literal_circuit : limits → operator → list ℕ → list ℕ → bitvector → translation →
+    maybe translation where
+  literal_circuit bounds Multiply block literal c state =
+    scale_block bounds block (bits (size c) (value c)) state |
+  literal_circuit bounds UnsignedDivide block literal c state =
+    Maybe.map (λ(ratio, result). with_output ratio result)
+      (literal_division bounds block literal (significant_bits (bits (size c) (value c))) state) |
+  literal_circuit bounds UnsignedRemainder block literal c state =
+    Maybe.map snd
+      (literal_division bounds block literal (significant_bits (bits (size c) (value c))) state) |
+  literal_circuit _ _ _ _ _ _ = Nothing
+
+/// Blast an operator applied to argument blocks, given the bitvectors of its
+/// literal operands where they are known. When [`known_operand`] finds a
+/// rewiring, it rewires the operand block over one fresh filler wire fixed
+/// to false; otherwise, when [`literal_operand`] finds a literal multiplier
+/// or divisor, it builds the [literal circuit][`literal_circuit`]; otherwise
+/// it builds the circuit of [`blast_operation`]. An application that the
+/// width rule rejects is rejected.
+def blast_known : limits → operator → list (list ℕ) → list (maybe bitvector) → translation →
+    maybe translation where
+  blast_known bounds f blocks literals state =
+    Maybe.bind (result_width f (List.map length blocks)) (λ_.
+      // Cases rather than defaults, so that each later circuit is built only
+      // when no earlier one applies.
+      case known_operand f blocks literals of
+         Just (block, wiring, amount) ⇒
+           Maybe.map (with_output (wiring (next_wire state) amount block)) (false_wire bounds state)
+       | Nothing ⇒
+           (case literal_operand f blocks literals of
+              Just (block, literal, c) ⇒ literal_circuit bounds f block literal c state
+            | Nothing ⇒ blast_admitted bounds f blocks state))
+
+/// A power exponent is the exponent of the bitvector's value.
+lemma power_exponent_value:
+  assumes found: power_exponent c = Just k
+    shows value c = 2 ^ k
+proof -
+  have searched: find (λk. value c == 2 ^ k) [0 ..< size c] = Just k
+    using found
+    by (simp only: power_exponent.def)
+  show ?thesis
+    using find_just[OF searched]
+    by simp
+qed
+
+/// A literal rewiring of a block spells the operator's value on the block's
+/// bitvector and the literal when the filler is false: the product with, and
+/// the unsigned quotient and remainder by, two to the `k` have the values of
+/// the shifts and the low digits.
+lemma literal_shift_sound:
+    fixes v : ℕ → bool
+  assumes shifted: literal_shift f c = Just (wiring, amount)
+      and clear: v filler = False
+    shows apply f [decode v block; c] = Just (decode v (wiring filler amount block))
+using shifted
+proof (induct f c rule: literal_shift.induct)
+  case (eq1 literal)
+  obtain k where power: power_exponent literal = Just k
+             and parts: wiring = shift_left_wiring ∧ amount = k
+    using eq1.prems
+    by (auto simp: Maybe.map_eq_just)
+  have power_value: value literal = 2 ^ k
+    by (rule power_exponent_value[OF power])
+  have product: decode v block ⋅ literal = decode v block << k
+    by (rule extensionality; simp add: power_value)
+  show ?case
+    using parts product
+    by (simp add: decode_shift_left_wiring[OF clear])
+next
+  case (eq2 literal)
+  obtain k where power: power_exponent literal = Just k
+             and parts: wiring = shift_right_wiring ∧ amount = k
+    using eq2.prems
+    by (auto simp: Maybe.map_eq_just)
+  have power_value: value literal = 2 ^ k
+    by (rule power_exponent_value[OF power])
+  have nonzero: (value literal == 0) = False
+    using power_value Arithmetic.Natural.Algebra.power_eq_zero[of 2 k]
+    by simp
+  have quotient: unsigned_quotient (decode v block) literal = decode v block >> k
+    by (rule extensionality; simp add: unsigned_quotient.def nonzero power_value)
+  show ?case
+    using parts quotient
+    by (simp add: decode_shift_right_wiring[OF clear])
+next
+  case (eq3 literal)
+  obtain k where power: power_exponent literal = Just k
+             and parts: wiring = low_wires ∧ amount = k
+    using eq3.prems
+    by (auto simp: Maybe.map_eq_just)
+  have power_value: value literal = 2 ^ k
+    by (rule power_exponent_value[OF power])
+  show ?case
+    using parts power_value
+    by (simp add: decode_low_wires[OF clear] unsigned_remainder.def)
+next
+  case (eq4 literal)
+  show ?case
+    using eq4.prems
+    by (simp add: decode_shift_left_wiring[OF clear])
+next
+  case (eq5 literal)
+  show ?case
+    using eq5.prems
+    by (simp add: decode_shift_right_wiring[OF clear])
+qed auto
+
+/// A literal rewiring of a block uses only the block's wires and the filler.
+lemma literal_shift_members:
+  assumes shifted: literal_shift f c = Just (wiring, amount)
+      and member: i ∈ wiring filler amount block
+    shows i ∈ block ∨ i = filler
+proof -
+  have left: i ∈ block ∨ i = filler if listed: i ∈ shift_left_wiring filler k block for k
+    using listed
+    by (cases (length block ≤? k)) (auto simp: shift_left_wiring.def let_in.def dest: member_take)
+  have right: i ∈ block ∨ i = filler if listed: i ∈ shift_right_wiring filler k block for k
+    using listed
+    by (cases (length block ≤? k))
+      (auto simp: shift_right_wiring.def let_in.def dest: member_take member_drop)
+  have low: i ∈ block ∨ i = filler if listed: i ∈ low_wires filler k block for k
+    using listed
+    by (auto simp: low_wires.def dest: member_take)
+  show ?thesis
+    using shifted member left right low
+    by (induct f c rule: literal_shift.induct) (auto simp: Maybe.map_eq_just)
+qed
+
+/// The rewiring of an application by a known literal operand spells the
+/// operator's value on the bitvectors of its blocks under every assignment
+/// that spells the literals and makes the filler false. For a literal first
+/// operand of a multiplication the product commutes, since the width rule
+/// gives the operands one width.
+lemma known_operand_sound:
+    fixes v : ℕ → bool
+  assumes known: known_operand f blocks literals = Just (block, wiring, amount)
+      and admitted: result_width f (List.map length blocks) = Just width
+      and literal: ∀b c. (b, Just c) ∈ zip blocks literals ⇒ decode v b = c
+      and clear: v filler = False
+    shows apply f (List.map (decode v) blocks) = Just (decode v (wiring filler amount block))
+using known admitted literal
+proof (induct f blocks literals rule: known_operand.induct)
+  case (eq1 operation left right first c)
+  have shifted: literal_shift operation c = Just (wiring, amount)
+    using eq1.prems(1)
+    by (auto simp: Maybe.map_eq_just)
+  have chosen: block = left
+    using eq1.prems(1)
+    by (auto simp: Maybe.map_eq_just)
+  have read: decode v right = c
+    using eq1.prems(3)
+    by simp
+  have applied: apply operation [decode v left; c] = Just (decode v (wiring filler amount left))
+    by (rule literal_shift_sound[OF shifted clear])
+  show ?case
+    using applied chosen read
+    by simp
+next
+  case (eq2 left right c)
+  have shifted: literal_shift Multiply c = Just (wiring, amount)
+    using eq2.prems(1)
+    by (auto simp: Maybe.map_eq_just)
+  have chosen: block = right
+    using eq2.prems(1)
+    by (auto simp: Maybe.map_eq_just)
+  have read: decode v left = c
+    using eq2.prems(3)
+    by simp
+  have widths: length left = length right
+    using eq2.prems(2)
+    by (cases (length left == length right)) (auto simp: true_iff)
+  have values: value (decode v left) ⋅ value (decode v right) =
+      value (decode v right) ⋅ value (decode v left)
+    by (rule mul_comm)
+  have commuted: decode v left ⋅ decode v right = decode v right ⋅ decode v left
+    by (rule extensionality; simp only: size_multiply value_multiply size_decode widths values)
+  have applied: apply Multiply [decode v right; c] =
+      Just (decode v (wiring filler amount right))
+    by (rule literal_shift_sound[OF shifted clear])
+  show ?case
+    using applied chosen read commuted
+    by simp
+qed auto
+
+/// The rewiring of an application by a known literal operand uses only the
+/// wires of its blocks and the filler.
+lemma known_operand_members:
+  assumes known: known_operand f blocks literals = Just (block, wiring, amount)
+      and member: i ∈ wiring filler amount block
+    shows i ∈ concat blocks ∨ i = filler
+using known member
+proof (induct f blocks literals rule: known_operand.induct)
+  case (eq1 operation left right first c)
+  have shifted: literal_shift operation c = Just (wiring, amount) ∧ block = left
+    using eq1.prems(1)
+    by (auto simp: Maybe.map_eq_just)
+  have i ∈ left ∨ i = filler
+    using literal_shift_members shifted eq1.prems(2)
+    by blast
+  then show ?case
+    by auto
+next
+  case (eq2 left right c)
+  have shifted: literal_shift Multiply c = Just (wiring, amount) ∧ block = right
+    using eq2.prems(1)
+    by (auto simp: Maybe.map_eq_just)
+  have i ∈ right ∨ i = filler
+    using literal_shift_members shifted eq2.prems(2)
+    by blast
+  then show ?case
+    by auto
+qed auto
+
+/// A literal operand is read from a literal entry of the application, its
+/// blocks are among the application's blocks, and a literal divisor is
+/// positive.
+lemma literal_operand_parts:
+  assumes chosen: literal_operand f blocks literals = Just (block, literal, c)
+    shows (literal, Just c) ∈ zip blocks literals ∧
+      (∀i. i ∈ block ⇒ i ∈ concat blocks) ∧
+      (∀i. i ∈ literal ⇒ i ∈ concat blocks) ∧
+      (f = Multiply ∨ value c ≠ 0)
+using chosen
+by (induct f blocks literals rule: literal_operand.induct) auto
+
+/// An application with a literal operand applies its operator to the block
+/// and the literal's block, in that order: for a literal first factor the
+/// product commutes, since the width rule gives both operands one width.
+lemma literal_operand_apply:
+    fixes v : ℕ → bool
+  assumes chosen: literal_operand f blocks literals = Just (block, literal, c)
+      and admitted: result_width f (List.map length blocks) = Just width
+    shows apply f (List.map (decode v) blocks) = apply f [decode v block; decode v literal]
+using chosen admitted
+proof (induct f blocks literals rule: literal_operand.induct)
+  case (eq2 left right literal_word)
+  have widths: length left = length right
+    using eq2.prems(2)
+    by (cases (length left == length right)) (auto simp: true_iff)
+  have values: value (decode v left) ⋅ value (decode v right) =
+      value (decode v right) ⋅ value (decode v left)
+    by (rule mul_comm)
+  have commuted: decode v left ⋅ decode v right = decode v right ⋅ decode v left
+    by (rule extensionality; simp only: size_multiply value_multiply size_decode widths values)
+  show ?case
+    using eq2.prems(1) commuted
+    by auto
+qed auto
+
+/// The literal circuit of an operator is the shift-and-add product for a
+/// multiplication, and the literal divider by the significant digits for an
+/// unsigned quotient, whose output is the quotient, or an unsigned
+/// remainder, whose output is the remainder.
+lemma literal_circuit_parts:
+  assumes run: literal_circuit bounds f block literal word state = Just result
+    shows f = Multiply ∧ scale_block bounds block (bits (size word) (value word)) state = Just result ∨
+      (∃ratio remainder. f = UnsignedDivide ∧
+        literal_division bounds block literal (significant_bits (bits (size word) (value word))) state =
+          Just (ratio, remainder) ∧
+        result = with_output ratio remainder) ∨
+      ∃ratio remainder. f = UnsignedRemainder ∧
+        literal_division bounds block literal (significant_bits (bits (size word) (value word))) state =
+          Just (ratio, remainder) ∧
+        result = remainder
+using run
+by (induct bounds f block literal word state rule: literal_circuit.induct)
+  (auto simp: Maybe.map_eq_just)
+
+/// The literal circuit of an operator spells the operator's value on the
+/// block's bitvector and the literal under every assignment satisfying it in
+/// which the literal's block spells the literal: the shift-and-add product
+/// by [`scale_block_sound`], and the quotient and remainder by a positive
+/// literal by [`literal_division_sound`].
+lemma literal_circuit_sound:
+  assumes run: literal_circuit bounds f block literal word state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+      and spelled: decode v literal = word
+      and nonzero: f = Multiply ∨ value word ≠ 0
+    shows apply f [decode v block; word] = Just (decode v (wires result))
+proof -
+  have divisor_value: value (decode v literal) =
+      from_bits (significant_bits (bits (size word) (value word)))
+    using spelled
+    by (simp only: from_bits_significant_value)
+  have multiplied: apply f [decode v block; word] = Just (decode v (wires result))
+    if multiply: f = Multiply
+   and scaled: scale_block bounds block (bits (size word) (value word)) state = Just result
+  proof -
+    have decode v (wires result) = decode v block ⋅ word
+      using scale_block_sound[OF scaled holds]
+      by simp
+    then show ?thesis
+      using multiply
+      by simp
+  qed
+  have divided: apply f [decode v block; word] = Just (decode v (wires result))
+    if divide: f = UnsignedDivide
+   and division: literal_division bounds block literal
+       (significant_bits (bits (size word) (value word))) state = Just (ratio, remainder)
+   and output: result = with_output ratio remainder
+    for ratio remainder
+  proof -
+    have remainder_holds: ∀c. c ∈ pending remainder ⇒ Wire.holds v c
+      using holds output
+      by (simp add: with_output.def)
+    have quotient: decode v ratio = unsigned_divide (decode v block) (decode v literal)
+      using literal_division_bitvectors[OF division remainder_holds divisor_value]
+      by blast
+    have nonzero_word: (value word == 0) = False
+      using nonzero divide
+      by simp
+    have spelled_quotient: unsigned_quotient (decode v block) word = decode v ratio
+      using quotient spelled nonzero_word
+      by (simp add: unsigned_quotient.def)
+    show ?thesis
+      using spelled_quotient output divide
+      by (simp add: with_output.def)
+  qed
+  have reduced: apply f [decode v block; word] = Just (decode v (wires result))
+    if reduce: f = UnsignedRemainder
+   and division: literal_division bounds block literal
+       (significant_bits (bits (size word) (value word))) state = Just (ratio, remainder)
+   and output: result = remainder
+    for ratio remainder
+  proof -
+    have remainder_holds: ∀c. c ∈ pending remainder ⇒ Wire.holds v c
+      using holds output
+      by simp
+    have modulus: decode v (wires remainder) = unsigned_remainder (decode v block) (decode v literal)
+      using literal_division_bitvectors[OF division remainder_holds divisor_value]
+      by blast
+    show ?thesis
+      using modulus spelled output reduce
+      by simp
+  qed
+  show ?thesis
+    using literal_circuit_parts[OF run] multiplied divided reduced
+    by blast
+qed
+
+/// The literal circuit of an operator keeps the constraints before it.
+lemma literal_circuit_prior_holds:
+  assumes run: literal_circuit bounds f block literal word state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  have scaled: ∀c. c ∈ pending state ⇒ Wire.holds v c
+    if multiplied: scale_block bounds block (bits (size word) (value word)) state = Just result
+    by (rule scale_block_prior_holds[OF multiplied holds])
+  have divided: ∀c. c ∈ pending state ⇒ Wire.holds v c
+    if division: literal_division bounds block literal
+       (significant_bits (bits (size word) (value word))) state = Just (ratio, remainder)
+   and output: pending result = pending remainder
+    for ratio remainder
+  proof -
+    have remainder_holds: ∀c. c ∈ pending remainder ⇒ Wire.holds v c
+      using holds output
+      by simp
+    show ?thesis
+      by (rule literal_division_prior_holds[OF division remainder_holds])
+  qed
+  show ?thesis
+    using literal_circuit_parts[OF run] scaled divided
+    by (auto simp: with_output.def)
+qed
+
+/// The literal circuit of an operator extends every assignment that
+/// realises the state and holds the block and the literal's block, when
+/// every extension spells the literal on its block and a divisor is
+/// positive.
+lemma literal_circuit_realises:
+  assumes run: literal_circuit bounds f block literal word state = Just result
+      and model: realizes prefix state
+      and block_inside: ∀i. i ∈ block ⇒ i < length prefix
+      and literal_inside: ∀i. i ∈ literal ⇒ i < length prefix
+      and spelled: ∀v. Partial.extends v (nth prefix) ⇒ decode v literal = word
+      and nonzero: f = Multiply ∨ value word ≠ 0
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  have divisor_value: ∀v. Partial.extends v (nth prefix) ⇒ value (decode v literal) =
+      from_bits (significant_bits (bits (size word) (value word)))
+    using spelled
+    by (simp only: from_bits_significant_value)
+  have scaled: ∃suffix. realizes (prefix ++ suffix) result
+    if multiplied: scale_block bounds block (bits (size word) (value word)) state = Just result
+    by (rule scale_block_realises[OF multiplied model block_inside])
+  have divided: ∃suffix. realizes (prefix ++ suffix) result
+    if dividing: f ≠ Multiply
+   and division: literal_division bounds block literal
+       (significant_bits (bits (size word) (value word))) state = Just (ratio, remainder)
+   and output: result = with_output ratio remainder ∨ result = remainder
+    for ratio remainder
+  proof -
+    have positive: from_bits (significant_bits (bits (size word) (value word))) ≠ 0
+      using nonzero dividing
+      by (simp only: from_bits_significant_value; auto)
+    obtain suffix where remainder_model: realizes (prefix ++ suffix) remainder
+                    and ratio_inside: ∀i. i ∈ ratio ⇒ i < length (prefix ++ suffix)
+      using literal_division_realises[OF division model block_inside literal_inside divisor_value
+        positive]
+      by blast
+    show ?thesis
+      using with_output_realizes[OF remainder_model ratio_inside] remainder_model output
+      by (witness suffix) auto
+  qed
+  show ?thesis
+    using literal_circuit_parts[OF run] scaled divided
+    by auto
+qed
+
+/// The literal circuit of an operator keeps a compatible stack compatible.
+lemma literal_circuit_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: literal_circuit bounds f block literal word state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  have scaled: ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+    if multiplied: scale_block bounds block (bits (size word) (value word)) state = Just result
+    by (rule scale_block_compatible[OF prior multiplied])
+  have divided: ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+    if division: literal_division bounds block literal
+       (significant_bits (bits (size word) (value word))) state = Just (ratio, remainder)
+   and output: pending result = pending remainder
+    for ratio remainder
+    using literal_division_compatible[OF prior division] output
+    by simp
+  show ?thesis
+    using literal_circuit_parts[OF run] scaled divided
+    by (auto simp: with_output.def)
+qed
+
+/// The circuit of an application with known literal operands, once the
+/// width rule admits it, is a rewiring over a fresh false wire, a literal
+/// circuit, or the general circuit.
+lemma blast_known_parts:
+  assumes run: blast_known bounds f blocks literals state = Just result
+    shows ∃width. result_width f (List.map length blocks) = Just width ∧
+      ((∃block wiring amount zero.
+          known_operand f blocks literals = Just (block, wiring, amount) ∧
+          false_wire bounds state = Just zero ∧
+          result = with_output (wiring (next_wire state) amount block) zero) ∨
+       (∃block literal c.
+          literal_operand f blocks literals = Just (block, literal, c) ∧
+          literal_circuit bounds f block literal c state = Just result) ∨
+       blast_admitted bounds f blocks state = Just result)
+proof -
+  obtain width where admitted: result_width f (List.map length blocks) = Just width
+                 and chosen: (case known_operand f blocks literals of
+                     Just (block, wiring, amount) ⇒
+                       Maybe.map (with_output (wiring (next_wire state) amount block))
+                         (false_wire bounds state)
+                   | Nothing ⇒
+                       (case literal_operand f blocks literals of
+                          Just (block, literal, c) ⇒ literal_circuit bounds f block literal c state
+                        | Nothing ⇒ blast_admitted bounds f blocks state)) = Just result
+    using run
+    by (auto simp: blast_known.def Maybe.bind_eq_just)
+  show ?thesis
+  proof (cases known_operand f blocks literals)
+    case Nothing
+    note unknown = this
+    show ?thesis
+    proof (cases literal_operand f blocks literals)
+      case Nothing
+      then show ?thesis
+        using admitted chosen unknown
+        by simp
+    next
+      case (Just operand)
+      obtain block literal c where parts: operand = (block, literal, c)
+        by (cases operand) auto
+      then show ?thesis
+        using admitted chosen unknown Just
+        by auto
+    qed
+  next
+    case (Just operand)
+    obtain block wiring amount where parts: operand = (block, wiring, amount)
+      by (cases operand) auto
+    then show ?thesis
+      using admitted chosen Just
+      by (auto simp: Maybe.map_eq_just)
+  qed
+qed
+
+/// The circuit of an application with known literal operands spells the
+/// operator's value on the bitvectors of its blocks under every assignment
+/// satisfying it that spells the literals: the rewiring by
+/// [`known_operand_sound`], whose filler the circuit fixes to false, the
+/// literal circuit by [`literal_circuit_sound`], and the general circuit by
+/// [`blast_admitted_sound`].
+lemma blast_known_sound:
+  assumes run: blast_known bounds f blocks literals state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+      and literal: ∀b c. (b, Just c) ∈ zip blocks literals ⇒ decode v b = c
+    shows apply f (List.map (decode v) blocks) = Just (decode v (wires result))
+proof -
+  obtain width where admitted: result_width f (List.map length blocks) = Just width
+                 and branches: (∃block wiring amount zero.
+                     known_operand f blocks literals = Just (block, wiring, amount) ∧
+                     false_wire bounds state = Just zero ∧
+                     result = with_output (wiring (next_wire state) amount block) zero) ∨
+                   (∃block literal c.
+                     literal_operand f blocks literals = Just (block, literal, c) ∧
+                     literal_circuit bounds f block literal c state = Just result) ∨
+                   blast_admitted bounds f blocks state = Just result
+    using blast_known_parts[OF run]
+    by blast
+  have wired: apply f (List.map (decode v) blocks) = Just (decode v (wires result))
+    if known: known_operand f blocks literals = Just (block, wiring, amount)
+   and fixed: false_wire bounds state = Just zero
+   and output: result = with_output (wiring (next_wire state) amount block) zero
+    for block wiring amount zero
+  proof -
+    have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+      using holds output
+      by (simp add: with_output.def)
+    have clear: v (next_wire state) = False
+      by (rule false_wire_clear[OF fixed zero_holds])
+    show ?thesis
+      using known_operand_sound[OF known admitted literal clear] output
+      by (simp add: with_output.def)
+  qed
+  have scaled: apply f (List.map (decode v) blocks) = Just (decode v (wires result))
+    if chosen: literal_operand f blocks literals = Just (block, literal_block, word)
+   and circuit: literal_circuit bounds f block literal_block word state = Just result
+    for block literal_block word
+  proof -
+    have read: (literal_block, Just word) ∈ zip blocks literals
+      and nonzero: f = Multiply ∨ value word ≠ 0
+      using literal_operand_parts[OF chosen]
+      by auto
+    have spelled: decode v literal_block = word
+      using literal read
+      by blast
+    have rearranged: apply f (List.map (decode v) blocks) =
+        apply f [decode v block; decode v literal_block]
+      by (rule literal_operand_apply[OF chosen admitted])
+    show ?thesis
+      using literal_circuit_sound[OF circuit holds spelled nonzero] rearranged spelled
+      by simp
+  qed
+  have general: apply f (List.map (decode v) blocks) = Just (decode v (wires result))
+    if blasted: blast_admitted bounds f blocks state = Just result
+    by (rule blast_admitted_sound[OF blasted admitted holds])
+  show ?thesis
+    using branches wired scaled general
+    by blast
+qed
+
+/// The circuit of an application with known literal operands keeps the
+/// constraints before it.
+lemma blast_known_prior_holds:
+  assumes run: blast_known bounds f blocks literals state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  have branches: (∃block wiring amount zero.
+      known_operand f blocks literals = Just (block, wiring, amount) ∧
+      false_wire bounds state = Just zero ∧
+      result = with_output (wiring (next_wire state) amount block) zero) ∨
+    (∃block literal c.
+      literal_operand f blocks literals = Just (block, literal, c) ∧
+      literal_circuit bounds f block literal c state = Just result) ∨
+    blast_admitted bounds f blocks state = Just result
+    using blast_known_parts[OF run]
+    by blast
+  have wired: ∀c. c ∈ pending state ⇒ Wire.holds v c
+    if fixed: false_wire bounds state = Just zero
+   and output: result = with_output (wiring (next_wire state) amount block) zero
+    for block wiring amount zero
+  proof -
+    have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+      using holds output
+      by (simp add: with_output.def)
+    show ?thesis
+      by (rule false_wire_prior_holds[OF fixed zero_holds])
+  qed
+  have scaled: ∀c. c ∈ pending state ⇒ Wire.holds v c
+    if circuit: literal_circuit bounds f block literal_block word state = Just result
+    for block literal_block word
+    by (rule literal_circuit_prior_holds[OF circuit holds])
+  have general: ∀c. c ∈ pending state ⇒ Wire.holds v c
+    if blasted: blast_admitted bounds f blocks state = Just result
+    by (rule blast_admitted_prior_holds[OF blasted holds])
+  show ?thesis
+    using branches wired scaled general
+    by blast
+qed
+
+/// The circuit of an application with known literal operands extends every
+/// assignment realising the state whose wires include the blocks', when
+/// every extension of the assignment spells the literals on their blocks: a
+/// rewiring needs only its filler wire, and a literal divider compares with
+/// its divisor's block.
+lemma blast_known_realizes:
+  assumes run: blast_known bounds f blocks literals state = Just result
+      and model: realizes prefix state
+      and inside: ∀i. i ∈ concat blocks ⇒ i < length prefix
+      and spelled: ∀v. Partial.extends v (nth prefix) ⇒
+        ∀b c. (b, Just c) ∈ zip blocks literals ⇒ decode v b = c
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  have branches: (∃block wiring amount zero.
+      known_operand f blocks literals = Just (block, wiring, amount) ∧
+      false_wire bounds state = Just zero ∧
+      result = with_output (wiring (next_wire state) amount block) zero) ∨
+    (∃block literal c.
+      literal_operand f blocks literals = Just (block, literal, c) ∧
+      literal_circuit bounds f block literal c state = Just result) ∨
+    blast_admitted bounds f blocks state = Just result
+    using blast_known_parts[OF run]
+    by blast
+  have wired: ∃suffix. realizes (prefix ++ suffix) result
+    if known: known_operand f blocks literals = Just (block, wiring, amount)
+   and fixed: false_wire bounds state = Just zero
+   and output: result = with_output (wiring (next_wire state) amount block) zero
+    for block wiring amount zero
+  proof -
+    obtain inner where zero_model: realizes (prefix ++ inner) zero
+      using false_wire_realizes[OF fixed model]
+      by blast
+    have frontier: next_wire state < length (prefix ++ inner)
+      using zero_model false_wire_single[OF fixed]
+      by (simp add: realizes.def)
+    have blocks_late: ∀i. i ∈ concat blocks ⇒ i < length (prefix ++ inner)
+      by (rule wires_inside_append[OF inside])
+    have members: ∀i. i ∈ wiring (next_wire state) amount block ⇒ i < length (prefix ++ inner)
+      using known_operand_members[OF known] blocks_late frontier
+      by blast
+    show ?thesis
+      using with_output_realizes[OF zero_model members] output
+      by (witness inner) simp
+  qed
+  have scaled: ∃suffix. realizes (prefix ++ suffix) result
+    if chosen: literal_operand f blocks literals = Just (block, literal_block, word)
+   and circuit: literal_circuit bounds f block literal_block word state = Just result
+    for block literal_block word
+  proof -
+    have read: (literal_block, Just word) ∈ zip blocks literals
+      and block_member: ∀i. i ∈ block ⇒ i ∈ concat blocks
+      and literal_member: ∀i. i ∈ literal_block ⇒ i ∈ concat blocks
+      and nonzero: f = Multiply ∨ value word ≠ 0
+      using literal_operand_parts[OF chosen]
+      by auto
+    have block_inside: ∀i. i ∈ block ⇒ i < length prefix
+      using block_member inside
+      by blast
+    have literal_inside: ∀i. i ∈ literal_block ⇒ i < length prefix
+      using literal_member inside
+      by blast
+    have literal_spelled: ∀v. Partial.extends v (nth prefix) ⇒ decode v literal_block = word
+      using spelled read
+      by blast
+    show ?thesis
+      by (rule literal_circuit_realises[OF circuit model block_inside literal_inside literal_spelled
+        nonzero])
+  qed
+  have general: ∃suffix. realizes (prefix ++ suffix) result
+    if blasted: blast_admitted bounds f blocks state = Just result
+    by (rule blast_admitted_realizes[OF blasted model inside])
+  show ?thesis
+    using branches wired scaled general
+    by blast
+qed
+
+/// The circuit of an application with known literal operands keeps a
+/// compatible stack compatible.
+lemma blast_known_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: blast_known bounds f blocks literals state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  have branches: (∃block wiring amount zero.
+      known_operand f blocks literals = Just (block, wiring, amount) ∧
+      false_wire bounds state = Just zero ∧
+      result = with_output (wiring (next_wire state) amount block) zero) ∨
+    (∃block literal c.
+      literal_operand f blocks literals = Just (block, literal, c) ∧
+      literal_circuit bounds f block literal c state = Just result) ∨
+    blast_admitted bounds f blocks state = Just result
+    using blast_known_parts[OF run]
+    by blast
+  have wired: ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+    if fixed: false_wire bounds state = Just zero
+   and output: result = with_output (wiring (next_wire state) amount block) zero
+    for block wiring amount zero
+  proof -
+    have zero_compatible: ∀c. c ∈ pending zero ⇒ Wire.compatible c = True
+      by (rule false_wire_compatible[OF prior fixed])
+    show ?thesis
+      using zero_compatible output
+      by (simp add: with_output.def)
+  qed
+  have scaled: ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+    if circuit: literal_circuit bounds f block literal_block word state = Just result
+    for block literal_block word
+    by (rule literal_circuit_compatible[OF prior circuit])
+  have general: ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+    if blasted: blast_admitted bounds f blocks state = Just result
+    by (rule blast_admitted_compatible[OF prior blasted])
+  show ?thesis
+    using branches wired scaled general
+    by blast
+qed

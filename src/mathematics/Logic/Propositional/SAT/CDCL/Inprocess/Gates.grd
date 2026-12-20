@@ -1,0 +1,231 @@
+/// Gates for bounded variable elimination: clauses on a variable that
+/// define it as a function of other literals, a conjunction or an
+/// if-then-else.
+///
+/// The irredundant clauses on `x` may contain the clauses of an *and gate*
+/// `x ↔ a₁ ∧ … ∧ aₙ`: the binary clauses `¬x ∨ aᵢ` and the base clause
+/// `x ∨ ¬a₁ ∨ … ∨ ¬aₙ`. Eliminating `x` then needs only the resolvents of
+/// a gate clause with a clause that is not of the gate (Eén and Biere,
+/// *Effective preprocessing in SAT through variable and clause
+/// elimination*, 2005). Two gate clauses resolve to a tautology, and the
+/// resolvent `C ∨ D` of two other clauses `x ∨ C` and `¬x ∨ D` follows from
+/// those kept: `C ∨ aᵢ` for every input and `¬a₁ ∨ … ∨ ¬aₙ ∨ D` resolve to
+/// it. The same holds with `¬x` for `x`, for a gate `¬x ↔ a₁ ∧ … ∧ aₙ`,
+/// that is `x ↔ ¬a₁ ∨ … ∨ ¬aₙ`, and an equivalence `x ↔ a` is the gate of
+/// one input.
+///
+/// The same holds for an *if-then-else gate* `x ↔ (c ? t : e)`, whose
+/// clauses are `¬x ∨ ¬c ∨ t`, `¬x ∨ c ∨ e`, `x ∨ ¬c ∨ ¬t` and
+/// `x ∨ c ∨ ¬e`: any two of them resolve on `x` to a tautology, and the
+/// resolvent `C ∨ D` of two other clauses follows from `C ∨ ¬c ∨ t`,
+/// `C ∨ c ∨ e`, `¬c ∨ ¬t ∨ D` and `c ∨ ¬e ∨ D`. With `e = ¬t` it is the
+/// exclusive or `x ↔ c ⊕ ¬t`, so the gates of two-input exclusive ors are
+/// found as if-then-else gates.
+///
+/// [`split_by_gate`] looks for an and gate of `x`, then of `¬x`, then for
+/// an if-then-else gate of `x`. For an and gate it marks the other literal
+/// of every binary clause with the complement of the pivot
+/// ([`mark_binaries`]), takes the first clause with the pivot whose other
+/// literals all have their complements marked as the base clause
+/// ([`find_base`]), and then the binary clauses whose other literal's
+/// complement is in the base clause as its inputs ([`split_binaries`]). The
+/// marks are stamps, reset in constant time, and each clause on `x` is read
+/// at most twice. For an if-then-else gate it pairs the ternary clauses
+/// with `¬x` that clash on one literal and looks up the two ternary clauses
+/// with `x` that complete them ([`ite_gate`]). Without a gate, every clause
+/// with `x` counts as a gate clause and every clause with `¬x` as another
+/// clause, so that resolving gate clauses with the others on both sides
+/// resolves every pair. The resolvents kept are derived from their
+/// antecedents as in plain elimination, and every clause on `x` still goes
+/// to the extension, so neither the proof nor the model reconstruction
+/// depends on the gate.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Gates where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Inprocess.Subsume.Basic as Subsume
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Order.Linear
+
+/// Inputs and base clauses.
+section Inputs
+
+/// The literal other than `l` of the binary clause at `r`, which contains
+/// `l`.
+def other_literal : Arena.arena → ℕ → ℕ → ℕ where
+  other_literal a l r =
+    (let k = Arena.literal a r 0 in
+     if k == l then Arena.literal a r 1 else k)
+
+/// Mark the other literal of each binary clause among the references, all
+/// of which contain `l`.
+fun mark_binaries : list ℕ → Arena.arena → ℕ → Stamp.stamps → Stamp.stamps where
+  mark_binaries [] a l marks = marks |
+  mark_binaries (r # rs) a l marks =
+    (if Arena.size a r == 2 then mark_binaries rs a l (Stamp.mark marks (other_literal a l r))
+     else mark_binaries rs a l marks)
+
+/// Whether each of the `count` literals of the clause at `r` from position
+/// `k` on is `l` or has its complement marked.
+fun defined_from : ℕ → Arena.arena → Stamp.stamps → ℕ → ℕ → ℕ → bool where
+  defined_from Zero a marks l r k = True |
+  defined_from (Suc count) a marks l r k =
+    (let m = Arena.literal a r k in
+     (m == l || Stamp.marked marks (complement m)) && defined_from count a marks l r (Suc k))
+
+/// The first clause at the references, all of which contain `l`, whose
+/// other literals all have their complements marked.
+fun find_base : list ℕ → Arena.arena → Stamp.stamps → ℕ → maybe ℕ where
+  find_base [] a marks l = Nothing |
+  find_base (r # rs) a marks l =
+    (if defined_from (Arena.size a r) a marks l r 0 then Just r else find_base rs a marks l)
+
+/// Split the clauses at the references, all of which contain `l`, into the
+/// binary clauses whose other literal has its complement marked, and the
+/// others, in order.
+fun split_binaries : list ℕ → Arena.arena → Stamp.stamps → ℕ → list ℕ × list ℕ where
+  split_binaries [] a marks l = ([], []) |
+  split_binaries (r # rs) a marks l =
+    (let (gate, others) = split_binaries rs a marks l in
+     if Arena.size a r == 2 && Stamp.marked marks (complement (other_literal a l r)) then
+       (r # gate, others)
+     else (gate, r # others))
+
+/// And gates.
+section And gates
+
+/// Look for a gate `l ↔ a₁ ∧ … ∧ aₙ` among the clauses `positives`, which
+/// contain `l`, and `negatives`, which contain `¬l`. A gate gives its
+/// clauses with `l` and the others, then its clauses with `¬l` and the
+/// others.
+def gate_of : Arena.arena → Stamp.stamps → ℕ → list ℕ → list ℕ →
+    Stamp.stamps × maybe (list ℕ × list ℕ × list ℕ × list ℕ) where
+  gate_of a marks l positives negatives =
+    (let marked = mark_binaries negatives a (complement l) (Stamp.reset marks) in
+     case find_base positives a marked l of
+       Nothing ⇒ (marked, Nothing)
+     | Just base ⇒
+         (let inputs = Subsume.mark_from (Arena.size a base) a (Stamp.reset marked) base 0 in
+          let (gate, others) = split_binaries negatives a inputs (complement l) in
+          (inputs, Just ([base], filter (λr. notb (r == base)) positives, gate, others))))
+
+/// If-then-else gates.
+section If-then-else gates
+
+/// The two literals other than `l` of the ternary clause at `r`, which
+/// contains `l`.
+def other_two : Arena.arena → ℕ → ℕ → ℕ × ℕ where
+  other_two a l r =
+    (let k0 = Arena.literal a r 0 in
+     let k1 = Arena.literal a r 1 in
+     let k2 = Arena.literal a r 2 in
+     if k0 == l then (k1, k2) else if k1 == l then (k0, k2) else (k0, k1))
+
+/// Whether the clause at `r`, which contains `l`, is the ternary clause of
+/// `l`, `u` and `w`.
+def ternary_with : Arena.arena → ℕ → ℕ → ℕ → ℕ → bool where
+  ternary_with a l u w r =
+    (if Arena.size a r == 3 then
+       (let (p, q) = other_two a l r in (p == u && q == w) || (p == w && q == u))
+     else False)
+
+/// The first of the clauses at the references, all of which contain `l`,
+/// that is the ternary clause of `l`, `u` and `w`.
+fun find_ternary : list ℕ → Arena.arena → ℕ → ℕ → ℕ → maybe ℕ where
+  find_ternary [] _ _ _ _ = Nothing |
+  find_ternary (r # rs) a l u w =
+    (if ternary_with a l u w r then Just r else find_ternary rs a l u w)
+
+/// The clauses `l ∨ u ∨ ¬t` and `l ∨ ¬u ∨ ¬e` among the ternary clauses
+/// `positives`, which complete an if-then-else gate of `l` whose clauses
+/// with `¬l` are `¬l ∨ u ∨ t` and `¬l ∨ ¬u ∨ e`.
+def complete_ite : Arena.arena → ℕ → list ℕ → ℕ → ℕ → ℕ → maybe (ℕ × ℕ) where
+  complete_ite a l positives u t e =
+    (case find_ternary positives a l u (complement t) of
+       Nothing ⇒ Nothing
+     | Just p1 ⇒
+         (case find_ternary positives a l (complement u) (complement e) of
+            Nothing ⇒ Nothing
+          | Just p2 ⇒ Just (p1, p2)))
+
+/// An if-then-else gate of `l` with the clause `¬l ∨ u ∨ t` at `n1`: a
+/// partner `¬l ∨ ¬u ∨ e` among the given ternary clauses with `¬l`,
+/// completed by two of the ternary clauses `positives` with `l`. The gate
+/// gives its clauses with `l`, then those with `¬l`.
+fun partner_from : list ℕ → Arena.arena → ℕ → list ℕ → ℕ → ℕ → ℕ →
+    maybe (ℕ × ℕ × ℕ × ℕ) where
+  partner_from [] _ _ _ _ _ _ = Nothing |
+  partner_from (n2 # rest) a l positives n1 u t =
+    (let (p, q) = other_two a (complement l) n2 in
+     let found =
+       (if p == complement u then complete_ite a l positives u t q
+        else if q == complement u then complete_ite a l positives u t p
+        else Nothing) in
+     case found of
+       Just (p1, p2) ⇒ Just (p1, p2, n1, n2)
+     | Nothing ⇒ partner_from rest a l positives n1 u t)
+
+/// An if-then-else gate of `l` whose first clause with `¬l` is one of the
+/// given ternary clauses with `¬l`, its partner one of the ternary clauses
+/// `negatives` with `¬l`, and its clauses with `l` among the ternary clauses
+/// `positives`.
+fun ite_from : list ℕ → list ℕ → Arena.arena → ℕ → list ℕ → maybe (ℕ × ℕ × ℕ × ℕ) where
+  ite_from [] _ _ _ _ = Nothing |
+  ite_from (n1 # rest) negatives a l positives =
+    (let (p, q) = other_two a (complement l) n1 in
+     case partner_from negatives a l positives n1 p q of
+       Just g ⇒ Just g
+     | Nothing ⇒
+         (case partner_from negatives a l positives n1 q p of
+            Just g ⇒ Just g
+          | Nothing ⇒ ite_from rest negatives a l positives))
+
+/// The ternary clauses at the references.
+def ternaries : Arena.arena → list ℕ → list ℕ where
+  ternaries a refs = filter (λr. Arena.size a r == 3) refs
+
+/// Look for an if-then-else gate of `l` among the clauses `positives`,
+/// which contain `l`, and `negatives`, which contain `¬l`. A gate gives its
+/// clauses with `l` and the others, then its clauses with `¬l` and the
+/// others.
+def ite_gate : Arena.arena → ℕ → list ℕ → list ℕ →
+    maybe (list ℕ × list ℕ × list ℕ × list ℕ) where
+  ite_gate a l positives negatives =
+    (let tn = ternaries a negatives in
+     case ite_from tn tn a l (ternaries a positives) of
+       Nothing ⇒ Nothing
+     | Just (p1, p2, n1, n2) ⇒
+         Just ([p1; p2], filter (λr. notb (r == p1 || r == p2)) positives, [n1; n2],
+           filter (λr. notb (r == n1 || r == n2)) negatives))
+
+/// Splitting by gates.
+section Splitting
+
+/// Split the clauses `positives` with `x` and `negatives` with `¬x` by an
+/// and gate of `x` or of `¬x`, or an if-then-else gate of `x`: the gate
+/// clauses with `x`, the others with `x`, the gate clauses with `¬x` and
+/// the others with `¬x`. Without a gate, every clause with `x` counts as a
+/// gate clause and every clause with `¬x` as another one. The marks are
+/// returned.
+def split_by_gate : Arena.arena → Stamp.stamps → ℕ → list ℕ → list ℕ →
+    Stamp.stamps × list ℕ × list ℕ × list ℕ × list ℕ where
+  split_by_gate a marks x positives negatives =
+    (let (marks1, found) = gate_of a marks x positives negatives in
+     case found of
+       Just (gp, op, gn, on) ⇒ (marks1, gp, op, gn, on)
+     | Nothing ⇒
+         (let (marks2, dual) = gate_of a marks1 (complement x) negatives positives in
+          case dual of
+            Just (gn, on, gp, op) ⇒ (marks2, gp, op, gn, on)
+          | Nothing ⇒
+              (case ite_gate a x positives negatives of
+                 Just (gp, op, gn, on) ⇒ (marks2, gp, op, gn, on)
+               | Nothing ⇒ (marks2, positives, [], [], negatives))))

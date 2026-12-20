@@ -1,0 +1,426 @@
+/// Cancelling the common ends of an equation between words of components,
+/// and deciding it when what remains shows how its words differ.
+///
+/// An equation between strings is an equation between the words that its
+/// sides spell, read as words of
+/// [components][`Logic.SMT.Strings.Theory.Nodes.component`]: each letter
+/// stands for itself and each atom for the word it denotes
+/// (`Logic.SMT.Strings.Theory.Solver.NormalForm.word_of`). Words that share a
+/// prefix are equal exactly when what follows it is, and likewise for a
+/// common suffix, so removing the longest common prefix of two words of
+/// components ([`cancel_front`]) and then their longest common suffix
+/// ([`cancel_ends`]) leaves an equation that holds exactly when the first
+/// does, whatever the atoms denote ([`cancel_ends_word`]); cvc5's rewriter
+/// removes the common endpoints of an equation between concatenations in
+/// the same way. What remains settles the equation ([`settle`]): it holds
+/// when both words are used up, and fails when the remaining words begin, or
+/// end, with different letters, or when one is used up while the other still
+/// has a letter ([`ends_apart`]). It fails too when their atoms are the
+/// same up to order but their letters are not ([`counts_apart`]): every
+/// letter occurs in a word as often as in the words of its atoms together
+/// with its own letters ([`count_word`]), and the atoms contribute alike to
+/// both sides ([`counts_apart_word`]), the argument by which cvc5's rewriter
+/// refutes such an equation by the multisets of its letters. Otherwise the
+/// remaining words are to be equated ([`settle_same`], [`settle_apart`],
+/// [`settle_remaining`]).
+///
+/// Every result holds at grade $I$.
+theory Logic.SMT.Strings.Theory.Cancellation where
+
+import Algebra.Monoid
+import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Count
+open import Data.List.Permutation
+open import Data.List.Prefix
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Strings.Theory.Nodes
+open import Logic.SMT.Strings.Theory.Solver.NormalForm
+
+/// Cancelling common ends.
+section Cancelling
+
+/// The words that remain of two words of components once their longest
+/// common prefix is removed.
+fun cancel_front : list component → list component → list component × list component where
+  cancel_front (a # xs) (b # ys) = (if a == b then cancel_front xs ys else (a # xs, b # ys)) |
+  cancel_front xs ys = (xs, ys)
+
+/// The words that remain of two words of components once their longest
+/// common prefix, and then their longest common suffix, are removed.
+def cancel_ends : list component → list component → list component × list component where
+  cancel_ends xs ys =
+    (let (us, vs) = cancel_front xs ys in
+     let (rus, rvs) = cancel_front (reverse us) (reverse vs) in
+     (reverse rus, reverse rvs))
+
+/// The words of a concatenation of words of components follow one another.
+lemma word_of_append [simp]:
+  shows word_of value (xs ++ ys) = word_of value xs ++ word_of value ys
+by (induct xs) auto
+
+/// What cancelling a common prefix leaves follows that prefix in both
+/// words.
+lemma cancel_front_prefix:
+  assumes cancel_front xs ys = (us, vs)
+  obtains p where xs = p ++ us
+      and ys = p ++ vs
+proof -
+  have ∃p. xs = p ++ us ∧ ys = p ++ vs
+    using assms
+  proof (induct xs ys rule: cancel_front.induct)
+    case (eq1 a rest b others)
+    show ?case
+    proof (cases (a == b))
+      case True
+      obtain p where rest = p ++ us and others = p ++ vs
+        using eq1.IH True eq1.prems
+        by auto
+      then show ?thesis
+        using True
+        by (witness (a # p)) auto
+    next
+      case False
+      then show ?thesis
+        using eq1.prems
+        by (witness ([])) auto
+    qed
+  qed auto
+  then show ?thesis
+    using that
+    by blast
+qed
+
+/// Cancelling a common prefix keeps the truth of an equation between
+/// words, whatever the atoms denote.
+lemma cancel_front_word:
+  assumes cancel_front xs ys = (us, vs)
+    shows word_of value xs = word_of value ys ⇔ word_of value us = word_of value vs
+proof -
+  obtain p where xs = p ++ us and ys = p ++ vs
+    using assms
+    by (rule cancel_front_prefix)
+  then show ?thesis
+    by (simp add: append_left_cancel)
+qed
+
+/// **Cancelling the common ends keeps the truth of an equation between
+/// words**, whatever the atoms denote: what the common suffix leaves of the
+/// words that the common prefix leaves is followed in both by the same
+/// components.
+theorem cancel_ends_word:
+  assumes cancel_ends xs ys = (us, vs)
+    shows word_of value xs = word_of value ys ⇔ word_of value us = word_of value vs
+proof -
+  obtain as bs where front: cancel_front xs ys = (as, bs)
+    by (cases (cancel_front xs ys)) auto
+  obtain ras rbs where back: cancel_front (reverse as) (reverse bs) = (ras, rbs)
+    by (cases (cancel_front (reverse as) (reverse bs))) auto
+  have us = reverse ras
+   and vs = reverse rbs
+    using assms front back
+    by (simp add: cancel_ends.def let_in.def)
+  obtain p where reverse as = p ++ ras
+             and reverse bs = p ++ rbs
+    using back
+    by (rule cancel_front_prefix)
+  then have as = us ++ reverse p
+        and bs = vs ++ reverse p
+    using ‹us = reverse ras› ‹vs = reverse rbs›
+    by (auto dest: reverse_split)
+  then show ?thesis
+    using cancel_front_word[OF front]
+    by (simp add: append_right_cancel)
+qed
+
+/// Different ends.
+section Ends
+
+/// Whether a component is a letter.
+fun is_letter : component → bool where
+  is_letter (Letter _) = True |
+  is_letter (Atom _) = False
+
+/// Whether two words of components begin with different letters.
+fun letters_differ : list component → list component → bool where
+  letters_differ (Letter c # _) (Letter d # _) = notb (c == d) |
+  letters_differ _ _ = False
+
+/// Whether the first word of components is used up while the second still
+/// has a letter.
+fun used_up_against : list component → list component → bool where
+  used_up_against [] ys = anyb is_letter ys |
+  used_up_against _ _ = False
+
+/// Whether the ends of two words of components set them apart, whatever
+/// the atoms denote: they begin with different letters, or end with
+/// different letters, or one is used up while the other has a letter.
+def ends_apart : list component → list component → bool where
+  ends_apart xs ys =
+    letters_differ xs ys || letters_differ (reverse xs) (reverse ys) || used_up_against xs ys
+      || used_up_against ys xs
+
+/// Words that begin with different letters differ.
+lemma letters_differ_word:
+  assumes lift (letters_differ xs ys)
+    shows word_of value xs ≠ word_of value ys
+using assms
+by (induct xs ys rule: letters_differ.induct) auto
+
+/// Words that begin with different letters begin with letters.
+lemma letters_differ_shape:
+  assumes lift (letters_differ xs ys)
+  obtains c d rest others where xs = Letter c # rest
+      and ys = Letter d # others
+      and c ≠ d
+using assms that
+by (induct xs ys rule: letters_differ.induct) auto
+
+/// A word of components with a letter spells a nonempty word.
+lemma letter_word:
+  assumes lift (anyb is_letter xs)
+    shows word_of value xs ≠ []
+using assms
+proof (induct xs)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons x rest)
+  show ?case
+  proof (cases x)
+    case (Letter c)
+    then show ?thesis
+      by simp
+  next
+    case (Atom a)
+    then obtain h t where word_of value rest = h # t
+      using Cons
+      by (cases (word_of value rest)) auto
+    then show ?thesis
+      using Atom nil_eq_append_cons[of (value a) h t]
+      by auto
+  qed
+qed
+
+/// A word used up against one with a letter differs from it.
+lemma used_up_word:
+  assumes lift (used_up_against xs ys)
+    shows word_of value xs ≠ word_of value ys
+using assms letter_word[of ys value]
+by (cases xs) auto
+
+/// Words that end with different letters differ.
+lemma last_letters_differ_word:
+  assumes lift (letters_differ (reverse xs) (reverse ys))
+    shows word_of value xs ≠ word_of value ys
+proof -
+  obtain c d rest others where reverse xs = Letter c # rest
+                           and reverse ys = Letter d # others
+                           and c ≠ d
+    using assms
+    by (rule letters_differ_shape)
+  then have xs = reverse rest ++ [Letter c]
+        and ys = reverse others ++ [Letter d]
+    using reverse_split[of xs ([Letter c]) rest] reverse_split[of ys ([Letter d]) others]
+    by auto
+  then show ?thesis
+    using ‹c ≠ d›
+    by simp
+qed
+
+/// Words whose ends set them apart differ, whatever the atoms denote.
+lemma ends_apart_word:
+  assumes lift (ends_apart xs ys)
+    shows word_of value xs ≠ word_of value ys
+using assms letters_differ_word[of xs ys value] last_letters_differ_word[of xs ys value]
+  used_up_word[of xs ys value] used_up_word[of ys xs value]
+by (auto simp: ends_apart.def)
+
+/// Letter counts.
+section Counts
+
+/// The atoms of a word of components, in order.
+fun atoms_of : list component → list ℕ where
+  atoms_of [] = [] |
+  atoms_of (Atom a # rest) = a # atoms_of rest |
+  atoms_of (Letter _ # rest) = atoms_of rest
+
+/// The letters of a word of components, in order.
+fun letters_of : list component → list ℕ where
+  letters_of [] = [] |
+  letters_of (Atom _ # rest) = letters_of rest |
+  letters_of (Letter c # rest) = c # letters_of rest
+
+/// A letter occurs in the word of a word of components as often as in the
+/// words of its atoms together and in its own letters.
+lemma count_word:
+  shows count c (word_of value xs) =
+    count c (concat (map value (atoms_of xs))) + count c (letters_of xs)
+proof (induct xs)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons x rest)
+  show ?case
+    using Cons.IH
+    by (cases x) (auto simp: add_assoc)
+qed
+
+/// Atoms that are the same up to order give a letter as many occurrences
+/// in their words together: the count is a fold whose steps commute.
+lemma count_atoms_permutation:
+    fixes value : ℕ → list ℕ
+  assumes permuted: permutation as bs
+    shows count c (concat (map value as)) = count c (concat (map value bs))
+proof -
+  have folded: count c (concat (map value zs)) = foldr (λa n. count c (value a) + n) Zero zs
+    for zs
+    by (induct zs) auto
+  have commutes: ∀x y n. count c (value x) + (count c (value y) + n) =
+      count c (value y) + (count c (value x) + n)
+    by (simp add: add_left_comm)
+  show ?thesis
+    using Data.List.Permutation.foldr[OF commutes permuted]
+    by (simp add: folded)
+qed
+
+/// Whether letter counts set two words of components apart, whatever the
+/// atoms denote: their atoms are the same up to order, and their letters
+/// are not.
+def counts_apart : list component → list component → bool where
+  counts_apart xs ys =
+    permutation_test (atoms_of xs) (atoms_of ys)
+      && notb (permutation_test (letters_of xs) (letters_of ys))
+
+/// **Words whose letter counts set them apart differ**, whatever the atoms
+/// denote: equal words give every letter as many occurrences, the atoms
+/// give it as many on both sides, so their letters would be the same up to
+/// order.
+theorem counts_apart_word:
+  assumes apart: lift (counts_apart xs ys)
+    shows word_of value xs ≠ word_of value ys
+proof
+  assume same: word_of value xs = word_of value ys
+  have atoms: permutation (atoms_of xs) (atoms_of ys)
+    using apart permutation_test_reflects[of (atoms_of xs) (atoms_of ys)]
+    by (auto simp: counts_apart.def)
+  have count c (letters_of xs) = count c (letters_of ys) for c
+    using same count_word[of c value xs] count_word[of c value ys]
+      count_atoms_permutation[OF atoms, of value c]
+    by (auto simp: Algebra.Monoid.cancel_add_left_iff)
+  then have permutation (letters_of xs) (letters_of ys)
+    by (simp add: permutation_iff_count)
+  then show ⊥
+    using apart permutation_test_reflects[of (letters_of xs) (letters_of ys)]
+    by (auto simp: counts_apart.def)
+qed
+
+/// Settling equations.
+section Settling
+
+/// What cancelling the common ends of an equation between words of
+/// components settles.
+data cancelled
+  /// The words are the same.
+  = Same
+  /// The words differ, whatever the atoms denote.
+  | Apart
+  /// The equation holds exactly when these remaining words are equal.
+  | Remaining (list component) (list component)
+
+/// What two words of components without common ends settle: the same words
+/// when both are used up, different ones when their ends or their letter
+/// counts set them apart, and otherwise an equation still to decide between
+/// them.
+fun outcome : list component → list component → cancelled where
+  outcome [] [] = Same |
+  outcome us vs =
+    (if ends_apart us vs || counts_apart us vs then Apart else Remaining us vs)
+
+/// Settle the equation between two words of components by the outcome of
+/// what remains of them once their common ends are cancelled.
+def settle : list component → list component → cancelled where
+  settle xs ys = (let (us, vs) = cancel_ends xs ys in outcome us vs)
+
+/// What settling an equation gives is the outcome of the words that
+/// cancelling its common ends leaves.
+lemma settle_ends:
+  assumes settle xs ys = r
+  obtains us vs where cancel_ends xs ys = (us, vs)
+      and outcome us vs = r
+using assms that
+by (cases (cancel_ends xs ys)) (auto simp: settle.def let_in.def)
+
+/// **An equation settled as the same holds**, whatever the atoms denote.
+theorem settle_same:
+  assumes settle xs ys = Same
+    shows word_of value xs = word_of value ys
+proof -
+  obtain us vs where ends: cancel_ends xs ys = (us, vs)
+                 and outcome us vs = Same
+    using assms
+    by (rule settle_ends)
+  then have us = [] ∧ vs = []
+    by (induct us vs rule: outcome.induct) auto
+  then show ?thesis
+    using cancel_ends_word[OF ends, of value]
+    by simp
+qed
+
+/// **An equation settled as apart fails**, whatever the atoms denote.
+theorem settle_apart:
+  assumes settle xs ys = Apart
+    shows word_of value xs ≠ word_of value ys
+proof -
+  obtain us vs where ends: cancel_ends xs ys = (us, vs)
+                 and outcome us vs = Apart
+    using assms
+    by (rule settle_ends)
+  then have lift (ends_apart us vs) ∨ lift (counts_apart us vs)
+    by (induct us vs rule: outcome.induct) auto
+  then show ?thesis
+    using cancel_ends_word[OF ends, of value] ends_apart_word[of us vs value]
+      counts_apart_word[of us vs value]
+    by auto
+qed
+
+/// **An equation settled as remaining holds exactly when its remaining
+/// words are equal**, whatever the atoms denote.
+theorem settle_remaining:
+  assumes settle xs ys = Remaining us vs
+    shows word_of value xs = word_of value ys ⇔ word_of value us = word_of value vs
+proof -
+  obtain as bs where ends: cancel_ends xs ys = (as, bs)
+                 and outcome as bs = Remaining us vs
+    using assms
+    by (rule settle_ends)
+  then have as = us ∧ bs = vs
+    by (induct as bs rule: outcome.induct) auto
+  then show ?thesis
+    using cancel_ends_word[OF ends, of value]
+    by simp
+qed
+
+/// Computed examples.
+section Examples
+
+/// Five equations settled, with the letters $a$, $b$ and $c$ of codes 97 to
+/// 99 and the atoms $x$ and $y$: the common ends of $axb = acyb$ leave
+/// $x = cy$; $axc = ayb$ ends with different letters; $xa = xa$ is the same
+/// on both sides; $ab = axcb$ leaves the letter $c$ against nothing; and
+/// the common ends of $xxbx = xaxx$ leave $xb = ax$, whose letters differ
+/// although its atoms agree.
+example settlements:
+  shows (settle [Letter 97; Atom 1; Letter 98] [Letter 97; Letter 99; Atom 2; Letter 98],
+         settle [Letter 97; Atom 1; Letter 99] [Letter 97; Atom 2; Letter 98],
+         settle [Atom 1; Letter 97] [Atom 1; Letter 97],
+         settle [Letter 97; Letter 98] [Letter 97; Atom 1; Letter 99; Letter 98],
+         settle [Atom 1; Atom 1; Letter 98; Atom 1] [Atom 1; Letter 97; Atom 1; Atom 1]) =
+    (Remaining [Atom 1] [Letter 99; Atom 2], Apart, Same, Apart, Apart)
+by compute

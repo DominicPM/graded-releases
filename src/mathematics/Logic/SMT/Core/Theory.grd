@@ -1,0 +1,193 @@
+/// The interface between the core of the SMT engine and its theory solvers.
+///
+/// A theory solver keeps a state of its own, of a type `θ`, and reasons
+/// about the terms of the families it [`serves`]. The core calls it as the
+/// search proceeds, passing the E-graph to read and the [`workspace`] to act
+/// through, and threads the state it returns:
+///
+/// - [`register`] when a term of a served family is internalised, a node
+///   the family owns or an argument of one of a sort the family owns, and
+///   [`shared`] when such a term becomes an interface term, registered with
+///   another family as well or an argument of another family's node;
+/// - [`assigned`] when a literal over an atom or a private variable of the
+///   family becomes true;
+/// - [`merged`] when the family's slot terms of two classes, the kept
+///   class's first, become equal, with the cause of the merge
+///   (`Logic.SMT.EGraph.Basic.merge_cause`): a registration, or the
+///   proof-forest edge of a union with its justification, and
+///   [`separated`] when a false equation atom separates two classes with
+///   slot terms of the family;
+/// - [`opened`] and [`backtracked`] as decision levels are opened and left;
+/// - [`propagate`] at each propagation fixpoint, a partial check that may
+///   submit implied literals and conflicts, and [`check`] when the
+///   assignment is complete: a final check that submits no request accepts
+///   it;
+/// - [`explain`] for the reason of a literal the family implied, a clause
+///   with the certificate of its lemma;
+/// - [`coincident`], in model-based theory combination, for the pairs of the
+///   given shared terms whose values agree in the theory's current model,
+///   and [`evaluate`] for the value of a term in that model;
+/// - [`telescope`] when the search ends in a refutation, for the telescope
+///   of blasted terms that the theory's bit-blasting leaves index
+///   (`Logic.SMT.BitVector.Theory.Blast.Certificate`), which the
+///   refutation's certificate carries.
+///
+/// Registrations persist across backtracking: the core never registers a
+/// term twice. Callbacks that name a family go to a solver serving it;
+/// [`combine`] puts two solvers side by side, sending such a callback to
+/// the first solver when it serves the family and to the second otherwise,
+/// and every other callback to both; its telescope is the first solver's
+/// when that blasts a term and the second's otherwise. Under [`silent`],
+/// which serves no family, the engine decides equality with uninterpreted
+/// functions alone.
+theory Logic.SMT.Core.Theory where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Function.Basic
+import Logic.SMT.BitVector.Theory.Blast.Certificate as Blast
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+
+/// Solvers.
+section Solvers
+
+/// What a theory solver gives when asked for the reason of a literal: its
+/// state, the workspace it acts through, and the reason, if it has one.
+structure explained θ = Explained
+  /// The state of the solver after explaining.
+  explained_state : θ,
+  /// The workspace after explaining.
+  explained_workspace : workspace,
+  /// The literal codes of a clause containing the literal whose other
+  /// literals were false before it, with the lemma certifying the clause,
+  /// or `Nothing`.
+  explained_reason : maybe (list ℕ × Certificate.leaf)
+
+/// The callbacks of a theory solver with states of type `θ`.
+structure solver θ = Solver
+  /// Whether the solver reasons about a family.
+  serves : family → bool,
+  /// A term of a served family was internalised.
+  register : θ → egraph → family → ℕ → workspace → θ × workspace,
+  /// A registered term became an interface term.
+  shared : θ → egraph → family → ℕ → workspace → θ × workspace,
+  /// A literal, given by its code, over an atom or a private variable of
+  /// the family became true.
+  assigned : θ → egraph → family → ℕ → workspace → θ × workspace,
+  /// The family's slot terms of two classes, kept first and absorbed
+  /// second, became equal, for the cause given last.
+  merged : θ → egraph → family → ℕ → ℕ → merge_cause → workspace → θ × workspace,
+  /// The family's slot terms of two classes are distinct, by the false
+  /// equation atom given last.
+  separated : θ → egraph → family → ℕ → ℕ → ℕ → workspace → θ × workspace,
+  /// A decision level was opened.
+  opened : θ → θ,
+  /// The search returned to the given decision level.
+  backtracked : θ → ℕ → θ,
+  /// The partial check at a propagation fixpoint.
+  propagate : θ → egraph → workspace → θ × workspace,
+  /// The reason for a literal the family implied ([`explained`]).
+  explain : θ → egraph → family → ℕ → workspace → explained θ,
+  /// The final check of a complete assignment.
+  check : θ → egraph → workspace → θ × workspace,
+  /// The pairs of the given shared terms of the family, one for each
+  /// class, whose values agree in the theory's current model.
+  coincident : θ → egraph → table → family → list ℕ → list (ℕ × ℕ),
+  /// The value of a term of the family in the theory's current model,
+  /// given the values of the classes valued before it, as the first
+  /// function gives them, and a supplier of a value of a sort for a
+  /// default: one that the model uses nowhere else, and, where the sort has
+  /// none, a value it may already use, which the core checks before it
+  /// reports the model, or none. Classes are valued in dependency order:
+  /// the indices, elements and fields of a value come before it.
+  evaluate :
+    θ → egraph → table → (ℕ → maybe value) → (sort → maybe value) → family → ℕ → maybe value,
+  /// The telescope of the blasted terms that the theory's bit-blasting
+  /// leaves index, empty for a theory that blasts nothing.
+  telescope : θ → Blast.blast_certificate
+
+/// The solver of no theory, over states of any type: it serves no family,
+/// ignores every callback, submits nothing, accepts every assignment and
+/// blasts nothing.
+def silent : solver θ where
+  silent =
+    Solver (λf. False) (λs g f t ws. (s, ws)) (λs g f t ws. (s, ws)) (λs g f l ws. (s, ws))
+      (λs g f x y c ws. (s, ws)) (λs g f x y e ws. (s, ws)) identity constant (λs g ws. (s, ws))
+      (λs g f l ws. Explained s ws Nothing) (λs g ws. (s, ws)) (λs g terms f ts. [])
+      (λs g terms valued fresh f t. Nothing) (λ_. Blast.empty_certificate)
+
+/// Combination.
+section Combination
+
+/// Apply a step to the first component of a pair of states, keeping its
+/// result beside the pair.
+fun on_first : α × β → (α → α × γ) → (α × β) × γ where
+  on_first (a, b) h = (let (a', r) = h a in ((a', b), r))
+
+/// Apply a step to the second component of a pair of states, keeping its
+/// result beside the pair.
+fun on_second : α × β → (β → β × γ) → (α × β) × γ where
+  on_second (a, b) h = (let (b', r) = h b in ((a, b'), r))
+
+/// Two solvers side by side, over pairs of their states. A callback naming
+/// a family goes to the first solver when it serves the family and to the
+/// second otherwise; the others go to the first solver, then the second.
+/// The telescope is the first solver's when it has entries, and otherwise
+/// the second's: one theory, the bit-vectors, blasts terms.
+def combine : solver α → solver β → solver (α × β) where
+  combine p q =
+    Solver (λf. serves p f || serves q f)
+      (λs g f t ws.
+         if serves p f then on_first s (λa. register p a g f t ws)
+         else on_second s (λb. register q b g f t ws))
+      (λs g f t ws.
+         if serves p f then on_first s (λa. shared p a g f t ws)
+         else on_second s (λb. shared q b g f t ws))
+      (λs g f l ws.
+         if serves p f then on_first s (λa. assigned p a g f l ws)
+         else on_second s (λb. assigned q b g f l ws))
+      (λs g f x y c ws.
+         if serves p f then on_first s (λa. merged p a g f x y c ws)
+         else on_second s (λb. merged q b g f x y c ws))
+      (λs g f x y e ws.
+         if serves p f then on_first s (λa. separated p a g f x y e ws)
+         else on_second s (λb. separated q b g f x y e ws))
+      (λs. (let (a, b) = s in (opened p a, opened q b)))
+      (λs n. (let (a, b) = s in (backtracked p a n, backtracked q b n)))
+      (λs g ws.
+         (let (a, b) = s in
+          let (a', ws1) = propagate p a g ws in
+          let (b', ws2) = propagate q b g ws1 in
+          ((a', b'), ws2)))
+      (λs g f l ws.
+         (let (a, b) = s in
+          if serves p f then
+            (let e = explain p a g f l ws in
+             Explained (explained_state e, b) (explained_workspace e) (explained_reason e))
+          else
+            (let e = explain q b g f l ws in
+             Explained (a, explained_state e) (explained_workspace e) (explained_reason e))))
+      (λs g ws.
+         (let (a, b) = s in
+          let (a', ws1) = check p a g ws in
+          let (b', ws2) = check q b g ws1 in
+          ((a', b'), ws2)))
+      (λs g terms f ts.
+         (let (a, b) = s in
+          if serves p f then coincident p a g terms f ts else coincident q b g terms f ts))
+      (λs g terms valued fresh f t.
+         (let (a, b) = s in
+          if serves p f then evaluate p a g terms valued fresh f t
+          else evaluate q b g terms valued fresh f t))
+      (λs.
+         (let (a, b) = s in
+          let first = telescope p a in
+          case Blast.entries first of
+            [] ⇒ telescope q b
+          | _ ⇒ first))

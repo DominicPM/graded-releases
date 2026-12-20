@@ -1,0 +1,283 @@
+/// The framed certificate checking language for a fixed branch program.
+theory Complexity.Nondeterministic.Verification where
+
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Complexity.Certificate.Basic
+open import Complexity.Deterministic.Basic
+open import Complexity.Encoding
+open import Complexity.Nondeterministic.Basic
+open import Complexity.Nondeterministic.BinaryCertificates
+open import Complexity.Nondeterministic.Certificates
+open import Complexity.PolynomialBound
+import Computability.Turing.Machine as Machine
+import Computability.Turing.Nondeterministic.Basic as Branching
+open import Computability.Turing.Nondeterministic.Choices
+import Computability.Turing.Nondeterministic.Space as BranchSpace
+import Computability.Turing.Space as Space
+open import Computability.Turing.Tape.Basic
+open import Data.Boolean.Basic
+import Data.Codec.BinaryPair as Pair
+import Data.Codec.Unary as Unary
+open import Data.List.Basic
+open import Data.List.Index
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Product.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// The checking language accepts only well-formed pairs whose certificate replays to an accepting halt.
+def checking_language : Machine.natural_machine → ℕ → language where
+  checking_language M accept = {input | ∃x certificate.
+    Pair.decode input = Just (x, certificate) ∧ accepts_certificate M accept x certificate}
+
+/// On encoded pairs the checking language tests exactly the represented branch certificate.
+lemma checking_language_pair:
+  shows Pair.encode x certificate ∈ checking_language M accept ⇔
+    accepts_certificate M accept x certificate
+by (auto simp: checking_language.def)
+
+/// The executable specification for a branch checker decodes the input
+/// pair and the unary choices, then checks that replay ends at an
+/// accepting halt.
+def check_branch : Machine.natural_machine → ℕ → word → bool where
+  check_branch M accept input =
+    (case Pair.decode input of
+        Nothing ⇒ False
+      | Just (x, certificate) ⇒
+          (case Unary.decode certificate of
+              Nothing ⇒ False
+            | Just indices ⇒
+                (case replay M indices (start M x) of
+                    Nothing ⇒ False
+                  | Just d ⇒
+                      (case Branching.successors M d of
+                          [] ⇒ (fst d == accept)
+                        | _ # _ ⇒ False))))
+
+/// The executable checker accepts exactly the framed checking language,
+/// including rejection of malformed frames and invalid choices.
+lemma check_branch_correct:
+  shows lift (check_branch M accept input) ⇔ input ∈ checking_language M accept
+by (simp only: check_branch.def checking_language.def in_collect
+  accepts_certificate.def accepting_choices.def; cases (Pair.decode input)) auto
+
+/// Replay a unary certificate as it is read. A one bit extends the pending
+/// index, and a zero bit selects and executes the instruction. The input
+/// must end at a separator or before any index has started.
+fun replay_unary : Machine.natural_machine → word → ℕ →
+    Machine.configuration ℕ ℕ → maybe (Machine.configuration ℕ ℕ) where
+  replay_unary M [] Zero c = Just c
+| replay_unary M [] (Suc n) c = Nothing
+| replay_unary M (True # bits) n c = replay_unary M bits (Suc n) c
+| replay_unary M (False # bits) n c =
+    (case choice_instruction M (fst c) (read (snd c)) n of
+        Nothing ⇒ Nothing
+      | Just action ⇒ replay_unary M bits Zero (Machine.execute (Machine.blank M) action (snd c)))
+
+/// Streaming replay agrees with decoding followed by ordinary branch replay,
+/// including malformed encodings and out-of-range choices.
+lemma replay_unary_correct:
+  shows replay_unary M bits n c = Maybe.bind (Unary.parse bits n) (λindices. replay M indices c)
+proof (induct bits arbitrary: n c)
+  case Nil
+  then show ?case
+    by (cases n) auto
+next
+  case (Cons bit rest)
+  show ?case
+  proof
+      fix k t
+    show replay_unary M (bit # rest) k t =
+        Maybe.bind (Unary.parse (bit # rest) k) (λindices. replay M indices t)
+    proof (cases bit)
+      case True
+      show ?thesis
+        using Cons.IH[of (Suc k) t] True
+        by simp
+    next
+      case False
+      have branch: nth (Branching.successors M t) k =
+          Maybe.map (λaction. Machine.execute (Machine.blank M) action (snd t))
+            (choice_instruction M (fst t) (read (snd t)) k)
+        by (rule choice_instruction_successor)
+      show ?thesis
+        using False Cons.IH
+        by (cases (choice_instruction M (fst t) (read (snd t)) k);
+          cases (Unary.parse rest Zero)) (auto simp: branch)
+    qed
+  qed
+qed
+
+/// Once a nonempty unary run reaches the table length, every continuation
+/// is rejected. Another one bit only increases the index, a separator has
+/// no matching instruction, and ending the word leaves the run unfinished.
+lemma replay_unary_overflow:
+  assumes outside: length (Machine.table M) ≤ Suc n
+    shows replay_unary M bits (Suc n) c = Nothing
+using outside
+proof (induct bits arbitrary: n)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons bit rest)
+  show ?case
+  proof
+      fix k
+    assume outside: length (Machine.table M) ≤ Suc k
+    show replay_unary M (bit # rest) (Suc k) c = Nothing
+    proof (cases bit)
+      case True
+      have next_outside: length (Machine.table M) ≤ Suc (Suc k)
+        by (rule le_trans[OF outside le_suc])
+      show ?thesis
+        using True Cons.IH[OF next_outside]
+        by simp
+    next
+      case False
+      show ?thesis
+        using False choice_instruction_outside_table[OF outside,
+          where state = fst c and symbol = read (snd c)]
+        by simp
+    qed
+  qed
+qed
+
+/// Replay with a bounded pending index. Reading a one bit that reaches the
+/// table length rejects immediately, so every index reached from zero is
+/// either zero or strictly below the table length.
+fun replay_unary_bounded : Machine.natural_machine → word → ℕ →
+    Machine.configuration ℕ ℕ → maybe (Machine.configuration ℕ ℕ) where
+  replay_unary_bounded M [] Zero c = Just c
+| replay_unary_bounded M [] (Suc n) c = Nothing
+| replay_unary_bounded M (True # bits) n c =
+    (if Suc n <? length (Machine.table M) then replay_unary_bounded M bits (Suc n) c
+      else Nothing)
+| replay_unary_bounded M (False # bits) n c =
+    (case choice_instruction M (fst c) (read (snd c)) n of
+        Nothing ⇒ Nothing
+      | Just action ⇒ replay_unary_bounded M bits Zero
+          (Machine.execute (Machine.blank M) action (snd c)))
+
+/// Bounded replay agrees with streaming replay for every pending index
+/// and configuration.
+lemma replay_unary_bounded_correct:
+  shows replay_unary_bounded M bits n c = replay_unary M bits n c
+proof (induct bits arbitrary: n c)
+  case Nil
+  then show ?case
+    by (cases n) auto
+next
+  case (Cons bit rest)
+  show ?case
+  proof
+      fix k t
+    show replay_unary_bounded M (bit # rest) k t = replay_unary M (bit # rest) k t
+    proof (cases bit)
+      case True
+      have bit_is_one: bit = True
+        by (exact True)
+      show ?thesis
+      proof (cases (Suc k <? length (Machine.table M)))
+        case True
+        show ?thesis
+          using bit_is_one True Cons.IH[of (Suc k) t]
+          by simp
+      next
+        case False
+        have overflow: length (Machine.table M) ≤ Suc k
+          using False
+          by (simp add: compare_less_false)
+        show ?thesis
+          using bit_is_one False replay_unary_overflow[OF overflow, of rest t]
+          by simp
+      qed
+    next
+      case False
+      show ?thesis
+        using False Cons.IH
+        by (cases (choice_instruction M (fst t) (read (snd t)) k)) auto
+    qed
+  qed
+qed
+
+/// A successful bounded replay grows the simulated tape window by at most
+/// the certificate length. Each decoded choice consumes a separator and
+/// performs one simulated instruction, which adds at most one cell.
+lemma replay_unary_window_size:
+  assumes result: replay_unary_bounded M bits Zero c = Just d
+    shows Space.window_size (snd d) ≤ Space.window_size (snd c) + length bits
+proof -
+  have replayed: Maybe.bind (Unary.decode bits) (λindices. replay M indices c) = Just d
+    using result
+    by (simp only: replay_unary_bounded_correct replay_unary_correct Unary.decode.def)
+  obtain indices where decoded: Unary.decode bits = Just indices
+                   and run: replay M indices c = Just d
+    using replayed
+    by (cases (Unary.decode bits)) auto
+  have count: length indices ≤ length bits
+    using Unary.length_encode_lower_bound[of indices] Unary.encode_decode[OF decoded]
+    by simp
+  have window: Space.window_size (snd d) ≤ Space.window_size (snd c) + length indices
+    by (rule BranchSpace.window_size_runs_in[OF replay_sound[OF run]])
+  show ?thesis
+    using window count
+    by omega
+qed
+
+/// Successful checking implies membership independently of the certificate length.
+lemma checking_language_sound:
+  assumes program: nondeterministic_in M accept bound L
+      and checked: Pair.encode x certificate ∈ checking_language M accept
+    shows x ∈ L
+proof -
+  obtain indices where accepting_choices M accept x indices
+    using checked
+    by (auto simp: checking_language_pair accepts_certificate.def)
+  then have branch_accepts M accept x
+    by (rule accepting_choices_sound)
+  then show ?thesis
+    using nondeterministic_in_language[OF program, where input = x]
+    by auto
+qed
+
+/// The checking language is sound and supplies witnesses bounded by the scaled clock.
+lemma verifies_checking_language:
+  assumes program: nondeterministic_in M accept bound L
+    shows verifies (checking_language M accept) (λn. length (Machine.table M) ⋅ bound n) L
+proof -
+  have sound: ∀x certificate. Pair.encode x certificate ∈ checking_language M accept ⇒ x ∈ L
+    using checking_language_sound[OF program]
+    by iprover
+  have complete: ∀x. x ∈ L ⇒ (∃certificate. length certificate ≤
+      length (Machine.table M) ⋅ bound (length x) ∧
+      Pair.encode x certificate ∈ checking_language M accept)
+    using nondeterministic_binary_certificates[OF program]
+    by (simp only: checking_language_pair; iprover)
+  show ?thesis
+    using sound complete
+    by (simp add: verifies.def)
+qed
+
+/// A native polynomial-time implementation of the checking language suffices for NP membership.
+theorem NP_of_branch_checker:
+  assumes program: nondeterministic_in M accept bound L
+      and polynomial: polynomial_bound bound
+      and checker: checking_language M accept ∈ P
+    shows L ∈ NP
+proof -
+  have constant_bound: polynomial_bound (constant (length (Machine.table M)))
+    by (rule polynomial_bound_constant)
+  have scaled: polynomial_bound (λn. length (Machine.table M) ⋅ bound n)
+    using polynomial_bound_mul[OF constant_bound polynomial]
+    by simp
+  show ?thesis
+    using checker scaled verifies_checking_language[OF program]
+    by (rule NP_intro)
+qed

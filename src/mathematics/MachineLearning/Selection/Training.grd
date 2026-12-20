@@ -1,0 +1,283 @@
+/// Training a model that chooses between two strategies.
+///
+/// Each training sample pairs integer features with a Boolean label indicating
+/// the preferred strategy. [`observed_tests`] creates one candidate threshold
+/// test per feature occurrence, including repeated values.
+/// [`constant@MachineLearning.DecisionTree.Batch.grow`] fits the tree. At a node
+/// where it considers splitting, it evaluates candidates on the samples that
+/// reach that node.
+///
+/// A trained model is well formed for every schema to which the training
+/// features conform ([`train_well_formed`]). It makes at most as many mistakes
+/// on the training data as always choosing the same strategy
+/// ([`train_mistakes_le_constant`]), and none when no two samples have the same
+/// features and different classes, all samples have the same number of features,
+/// and the depth limit is at least the number of samples
+/// ([`train_consistent`]). Nothing is claimed about unseen features.
+theory MachineLearning.Selection.Training where
+
+open import Arithmetic.Integer.Basic
+import Arithmetic.Integer.Equality
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+open import Data.List.Basic
+open import Data.List.Index
+open import Data.Maybe.Basic
+import Data.Maybe.Equality
+import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Tree.Decision
+open import Foundations.Decidability
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import MachineLearning.DecisionTree.Batch
+open import MachineLearning.Selection.Model
+open import Order.Linear
+open import Statistics.Classification.Mistakes
+
+/// Candidate tests read off the data.
+section Candidates
+
+/// The tests comparing each entry of a list with itself, where the first entry
+/// has the given position.
+fun entry_tests : ℕ → list ℤ → list feature_test where
+  entry_tests start [] = [] |
+  entry_tests start (value # values) = FeatureTest start value # entry_tests (Suc start) values
+
+/// The tests comparing each feature with each value that it takes in a list of
+/// samples.
+def observed_tests : list (list ℤ × bool) → list feature_test where
+  observed_tests samples = concat [entry_tests 0 (fst sample) | sample ← samples]
+
+/// The tests of a list are its entries at their positions.
+lemma entry_tests_member:
+  fixes values : list ℤ
+    and test : feature_test
+  shows test ∈ entry_tests start values ⇔
+    ∃index. position test = start + index ∧ nth values index = Just (threshold test)
+proof (induct values arbitrary: start)
+  case (Nil first)
+  show ?case
+    by simp
+next
+  case (Cons value rest first)
+  show ?case
+  proof
+    assume listed: test ∈ entry_tests first (value # rest)
+    have test = FeatureTest first value ∨ test ∈ entry_tests (Suc first) rest
+      using listed
+      by simp
+    then show ∃index. position test = first + index ∧ nth (value # rest) index = Just (threshold test)
+    proof
+      assume here: test = FeatureTest first value
+      show ?thesis
+        by (witness Zero; simp add: here)
+    next
+      assume later: test ∈ entry_tests (Suc first) rest
+      obtain index where place: position test = Suc first + index
+                     and entry: nth rest index = Just (threshold test)
+        using later Cons.IH[of (Suc first)]
+        by auto
+      show ?thesis
+        using place entry
+        by (witness (Suc index); simp)
+    qed
+  next
+    assume present: ∃index. position test = first + index ∧ nth (value # rest) index = Just (threshold test)
+    obtain index where place: position test = first + index
+                   and entry: nth (value # rest) index = Just (threshold test)
+      using present
+      by auto
+    show test ∈ entry_tests first (value # rest)
+    proof (cases index)
+      case Zero
+      have test = FeatureTest first value
+        using place entry
+        by (cases test; simp add: Zero)
+      then show ?thesis
+        by simp
+    next
+      case (Suc later)
+      have test ∈ entry_tests (Suc first) rest
+        using place entry Cons.IH[of (Suc first)]
+        by (auto simp: Suc)
+      then show ?thesis
+        by simp
+    qed
+  qed
+qed
+
+/// The observed tests are the entries of the sample features at their
+/// positions.
+lemma observed_tests_member:
+  fixes samples : list (list ℤ × bool)
+    and test : feature_test
+  shows test ∈ observed_tests samples ⇔
+    ∃sample. sample ∈ samples ∧ nth (fst sample) (position test) = Just (threshold test)
+by (auto simp: observed_tests.def member_concat list.member_map entry_tests_member)
+
+/// Two lists of features of the same length that differ are told apart by the
+/// test on the smaller of two differing entries.
+lemma observed_tests_separate:
+    fixes samples : list (list ℤ × bool)
+      and first second : list ℤ × bool
+  assumes first_member: first ∈ samples
+      and second_member: second ∈ samples
+      and lengths: length (fst first) = length (fst second)
+      and different: fst first ≠ fst second
+    shows ∃test. test ∈ observed_tests samples ∧ passes test (fst first) ≠ passes test (fst second)
+proof -
+  have decided: ∀index ≤ length (fst first). decidable (nth (fst first) index = nth (fst second) index)
+    by (intro; rule equality_decidable)
+  have failed: ¬∀index ≤ length (fst first). nth (fst first) index = nth (fst second) index
+  proof
+    assume agree: ∀index ≤ length (fst first). nth (fst first) index = nth (fst second) index
+    have inside: ∀index < length (fst first). nth (fst first) index = nth (fst second) index
+      using agree
+      by (auto intro: less_le)
+    show ⊥
+      using nth_extensionality_bounded[OF lengths inside] different
+      by simp
+  qed
+  obtain index where entries: nth (fst first) index ≠ nth (fst second) index
+    using at_most_counterexample[OF decided failed]
+    by auto
+  have absent: nth (fst first) index = Nothing ⇔ nth (fst second) index = Nothing
+    by (simp add: nth_none_iff lengths)
+  obtain one two where one_entry: nth (fst first) index = Just one
+                   and two_entry: nth (fst second) index = Just two
+    using entries absent
+    by (cases (nth (fst first) index); cases (nth (fst second) index); auto)
+  have values: one ≠ two
+    using entries one_entry two_entry
+    by auto
+  have one < two ∨ two < one
+    using values
+    by (rule less_or_greater)
+  then show ?thesis
+  proof
+    assume less: one < two
+    have listed: FeatureTest index one ∈ observed_tests samples
+      using first_member one_entry
+      by (auto simp: observed_tests_member)
+    have fails: (two ≤? one) = False
+      using less
+      by (simp add: compare_false)
+    show ?thesis
+      using listed fails
+      by (witness (FeatureTest index one); simp add: passes.def one_entry two_entry)
+  next
+    assume less: two < one
+    have listed: FeatureTest index two ∈ observed_tests samples
+      using second_member two_entry
+      by (auto simp: observed_tests_member)
+    have fails: (one ≤? two) = False
+      using less
+      by (simp add: compare_false)
+    show ?thesis
+      using listed fails
+      by (witness (FeatureTest index two); simp add: passes.def one_entry two_entry)
+  qed
+qed
+
+/// The trainer and its guarantees on the training data.
+section Training
+
+/// Train a model of at most the given depth on features with their preferred
+/// strategies. A tied leaf chooses `fallback`.
+def train : bool → ℕ → list (list ℤ × bool) → decision_tree feature_test bool where
+  train fallback depth samples =
+    grow (λtest sample. passes test (fst sample)) snd fallback (observed_tests samples) depth samples
+
+/// Evaluating the grown tree on a sample evaluates the model on its features.
+lemma train_choose:
+  fixes model : decision_tree feature_test α
+    and sample : list ℤ × bool
+  shows decision_evaluate (λtest sample. passes test (fst sample)) model sample = choose model (fst sample)
+by (simp only: choose.def; rule decision_evaluate_congruence; simp)
+
+/// A trained model is well formed for a schema to which all training features
+/// conform.
+theorem train_well_formed:
+    fixes schema : list ν
+      and samples : list (list ℤ × bool)
+  assumes conforming: ∀sample. sample ∈ samples ⇒ lift (conforms schema (fst sample))
+    shows lift (well_formed schema (train fallback depth samples))
+proof -
+  have inside: position test < length schema
+      if used: test ∈ decision_tests (train fallback depth samples) for test
+  proof -
+    have test ∈ observed_tests samples
+      using used
+      by (simp only: train.def; rule grow_tests)
+    then obtain sample where member: sample ∈ samples
+                         and entry: nth (fst sample) (position test) = Just (threshold test)
+      by (auto simp: observed_tests_member)
+    have position test < length (fst sample)
+      using nth_member_bound[OF entry]
+      by simp
+    then show ?thesis
+      using conforming member
+      by (auto simp: conforms.def)
+  qed
+  show ?thesis
+    using inside
+    by (simp only: well_formed_iff)
+qed
+
+/// A trained model makes at most as many mistakes on the training data as
+/// either constant choice.
+theorem train_mistakes_le_constant:
+  fixes fallback answer : bool
+    and depth : ℕ
+    and samples : list (list ℤ × bool)
+  shows mistakes (λsample. choose (train fallback depth samples) (fst sample)) snd samples ≤
+    mistakes (constant answer) snd samples
+proof -
+  have evaluated: (λ(sample : list ℤ × bool). choose (train fallback depth samples) (fst sample)) =
+      decision_evaluate (λtest sample. passes test (fst sample)) (train fallback depth samples)
+    by (ext; intro; simp only: train_choose)
+  show ?thesis
+    by (simp only: evaluated; simp only: train.def; rule grow_mistakes_le_constant)
+qed
+
+/// A model trained to a depth of at least the number of samples chooses the
+/// preferred strategy of every sample, when equal features always have equal
+/// classes and all samples have equally many features.
+theorem train_consistent:
+    fixes fallback : bool
+      and depth size : ℕ
+      and samples : list (list ℤ × bool)
+  assumes sized: ∀sample. sample ∈ samples ⇒ length (fst sample) = size
+      and functional: ∀first second. first ∈ samples ⇒ second ∈ samples ⇒ fst first = fst second ⇒
+        snd first = snd second
+      and enough: length samples ≤ depth
+    shows ∀sample. sample ∈ samples ⇒ choose (train fallback depth samples) (fst sample) = snd sample
+proof -
+  have separated: ∀first second. first ∈ samples ⇒ second ∈ samples ⇒ snd first ≠ snd second ⇒
+      ∃test. test ∈ observed_tests samples ∧ passes test (fst first) ≠ passes test (fst second)
+  proof intro
+       fix first second : list ℤ × bool
+    assume first_member: first ∈ samples
+       and second_member: second ∈ samples
+       and classes: snd first ≠ snd second
+    have lengths: length (fst first) = length (fst second)
+      using sized first_member second_member
+      by simp
+    have different: fst first ≠ fst second
+      using functional first_member second_member classes
+      by blast
+    show ∃test. test ∈ observed_tests samples ∧ passes test (fst first) ≠ passes test (fst second)
+      by (rule observed_tests_separate[OF first_member second_member lengths different])
+  qed
+  have right: ∀sample. sample ∈ samples ⇒
+      decision_evaluate (λtest sample. passes test (fst sample)) (train fallback depth samples) sample = snd sample
+    by (simp only: train.def; rule grow_consistent[OF separated enough])
+  show ?thesis
+    using right
+    by (simp only: train_choose)
+qed

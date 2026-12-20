@@ -1,0 +1,650 @@
+/// Resolution asymmetric tautologies in LRAT refutations, and their checker.
+///
+/// A clause $C$ with first literal $p$ is a resolution asymmetric tautology
+/// (RAT) with respect to a set of clauses $F$ when, for every clause $D$ of
+/// $F$ that contains $\bar p$, the clause $C \lor (D \setminus \bar p)$
+/// follows from $F$ by reverse unit propagation. Adding such a clause need
+/// not keep the models of $F$, but it keeps $F$ satisfiable
+/// ([`rat_preserves`]): flipping the variable of $p$ turns a model of $F$
+/// that falsifies $C$ into a model of $F$ and $C$, since every clause of $F$
+/// containing $\bar p$ keeps a literal of $D \setminus \bar p$ true.
+///
+/// The LRAT text format writes a RAT addition as an addition whose hints
+/// include negative entries: the hints before the first negative entry are
+/// shared, and each negative entry $-j$ is followed by the hints for the
+/// candidate clause $j$. Here a RAT step ([`Rat`]) carries the shared hints
+/// and the list of each candidate's identifier with its own hints; reverse
+/// unit propagation of the candidate's clause takes the shared hints and then
+/// its own. A candidate that contains the complement of a literal of $C$
+/// gives a tautology and needs no hints. Every other step is an LRAT step,
+/// checked by the LRAT checker's own transition
+/// ([`LRAT.check_step`][`Logic.Propositional.CNF.Proof.LRAT.check_step`]) with no
+/// theory lemma accepted, so this checker extends the checker of
+/// [`theory@Logic.Propositional.CNF.Proof.LRAT`] ([`refutes_lrat`]).
+///
+/// Checking scans the whole clause store for the candidates of each RAT
+/// step, so such a step costs time in proportion to the store's size as well
+/// as to its hints.
+///
+/// Soundness ([`refutes_sound`]) holds at grade $I$: satisfaction of a
+/// clause by a Boolean valuation is decided by evaluation, so the flipped
+/// valuation is constructed outright, and every accepted step keeps some
+/// model of the store. Theory lemmas are not accepted, since flipping a
+/// variable need not keep them true.
+theory Logic.Propositional.CNF.Proof.RAT where
+
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+import Data.List.Equality as Association
+open import Data.List.Index
+open import Data.Map
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Update
+open import Logic.Propositional.CNF.Basic
+import Logic.Propositional.CNF.Proof.LRAT as LRAT
+open import Logic.Propositional.CNF.Proof.Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+open import Logic.Propositional.CNF.Proof.Resolution
+open import Logic.Propositional.CNF.Semantics
+
+section Proofs and their checker
+
+/// A step of an LRAT refutation with RAT additions, whose LRAT steps have
+/// lemma certificates of type `γ`.
+data step γ
+  /// An LRAT step: a RUP addition, a deletion, or a lemma, which this
+  /// checker rejects.
+  = Lrat (LRAT.step γ)
+  /// Add the clause under the given identifier, which must be the next one,
+  /// as a resolution asymmetric tautology on its first literal, with the
+  /// shared hints and each candidate's identifier with its own hints.
+  | Rat ℕ (clause ℕ) (list ℕ) (list (ℕ × list ℕ))
+
+/// Whether the second clause contains the complement of a literal of the
+/// first, so that their concatenation is a tautology.
+fun clashes : clause ℕ → clause ℕ → bool where
+  clashes c [] = False |
+  clashes c (l # literals) = contains (negate_literal l) c || clashes c literals
+
+/// Check the candidate with identifier `j` of a RAT addition of `c` on the
+/// pivot `p`, given the stored entry under `j`. A clause without the
+/// complement of the pivot is no candidate. Otherwise the clause `c` with
+/// the candidate's other literals must be a tautology or follow by reverse
+/// unit propagation along the shared hints and the candidate's own.
+fun check_candidate : clause_store → assignment_array → literal ℕ → clause ℕ → list ℕ → list (ℕ × list ℕ) → ℕ →
+    maybe (clause ℕ) → bool × assignment_array where
+  check_candidate store assignment p c hints chains j Nothing = (True, assignment) |
+  check_candidate store assignment p c hints chains j (Just d) =
+    if contains (negate_literal p) d then
+      (case Association.lookup j chains of
+         Nothing ⇒ (clashes c (remove_literal (negate_literal p) d), assignment)
+       | Just chain ⇒ rup store assignment (c ++ remove_literal (negate_literal p) d) (hints ++ chain))
+    else (True, assignment)
+
+/// Check the candidates of a RAT addition of `c` on the pivot `p` among
+/// stored entries, the first with identifier `j`, threading the assignment
+/// array through them. The entries are read in one pass along the store's
+/// list of entries rather than by indexing it.
+fun check_candidates : clause_store → assignment_array → literal ℕ → clause ℕ → list ℕ → list (ℕ × list ℕ) → ℕ →
+    list (maybe (clause ℕ)) → bool × assignment_array where
+  check_candidates store assignment p c hints chains j [] = (True, assignment) |
+  check_candidates store assignment p c hints chains j (entry # entries) =
+    case check_candidate store assignment p c hints chains j entry of
+      (accepted, reopened) ⇒
+        if accepted then check_candidates store reopened p c hints chains (Suc j) entries else (False, reopened)
+
+/// Check that a clause is a resolution asymmetric tautology on its first
+/// literal with respect to a clause store, given an open assignment array.
+/// The empty clause has no pivot and is rejected. The result is the verdict
+/// together with the array, open again when the verdict is positive.
+def rat : clause_store → assignment_array → clause ℕ → list ℕ → list (ℕ × list ℕ) → bool × assignment_array where
+  rat store assignment c hints chains =
+    (case c of
+       [] ⇒ (False, assignment)
+     | p # literals ⇒ check_candidates store assignment p c hints chains 0 (Array.to_list store))
+
+/// Check one step against a clause store with an open assignment array: an
+/// LRAT step by the LRAT checker's transition, accepting no lemma, and a RAT
+/// step by [`rat`].
+fun check_step : clause_store → assignment_array → step γ → LRAT.step_verdict where
+  check_step store assignment (Lrat s) = LRAT.check_step LRAT.reject store assignment s |
+  check_step store assignment (Rat i c hints chains) =
+    case rat store assignment c hints chains of
+      (justified, reopened) ⇒
+        if i == Array.length store && justified then LRAT.push_clause store reopened c else LRAT.Rejects
+
+/// Check the steps of a refutation, succeeding exactly when a correctly
+/// justified step adds the empty clause.
+fun check : clause_store → assignment_array → list (step γ) → bool where
+  check store assignment [] = False |
+  check store assignment (s # steps) =
+    (case check_step store assignment s of
+       LRAT.Rejects ⇒ False
+     | LRAT.Contradicts ⇒ True
+     | LRAT.Continues next reopened ⇒ check next reopened steps)
+
+/// Check a refutation of a normal form over `variable_count` variables, with
+/// one open assignment array of that size.
+def refutes : ℕ → cnf ℕ → list (step γ) → bool where
+  refutes variable_count clauses steps =
+    check (LRAT.initial_store clauses) (Array.make variable_count Nothing) steps
+
+section Extending the LRAT checker
+
+/// Checking LRAT steps alone is checking them by the LRAT checker with no
+/// lemma accepted.
+lemma check_lrat:
+  shows check store assignment (List.map Lrat steps) = LRAT.check LRAT.reject store assignment steps
+proof (induct steps arbitrary: store assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s remaining current array)
+  show ?case
+    using Cons.IH
+    by (cases (LRAT.check_step LRAT.reject current array s)) (auto simp: LRAT.check_step_unfold)
+qed
+
+/// The RAT checker accepts exactly the LRAT refutations that the LRAT
+/// checker accepts, written as LRAT steps. With [`refutes_sound`], this gives
+/// [`LRAT.refutes_sound`][`Logic.Propositional.CNF.Proof.LRAT.refutes_sound`].
+corollary refutes_lrat:
+  shows LRAT.refutes variable_count clauses steps = refutes variable_count clauses (List.map Lrat steps)
+by (simp add: LRAT.refutes.def LRAT.refutes_modulo.def refutes.def check_lrat)
+
+section Satisfiability preservation
+
+/// A clause containing the complement of a literal of another clause makes
+/// their concatenation true under every valuation.
+lemma clashes_satisfies:
+    fixes v : ℕ → bool
+  assumes clashes c d = True
+    shows v ⊨ c ++ d
+using assms
+proof (induct d)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l literals)
+  show ?case
+  proof (cases (contains (negate_literal l) c))
+    case True
+    then have complement: negate_literal l ∈ c
+      by simp
+    have v ⊨ c ∨ lift (evaluate_literal v l)
+      using complement
+      by (cases (evaluate_literal v l)) (auto simp: satisfies_clause_iff any_member)
+    then show ?thesis
+      by auto
+  next
+    case False
+    then have clashes c literals = True
+      using Cons.prems
+      by simp
+    then have v ⊨ c ++ literals
+      by (rule Cons.IH)
+    then show ?thesis
+      by auto
+  qed
+qed
+
+/// Checking a candidate leaves the array open, whatever the verdict.
+lemma check_candidate_unassigned:
+  assumes checked: check_candidate store assignment p c hints chains j entry = (verdict, reopened)
+      and open_array: value assignment = ∅
+    shows value reopened = ∅
+proof (cases entry)
+  case Nothing
+  then show ?thesis
+    using checked open_array
+    by simp
+next
+  case (Just d)
+  show ?thesis
+  proof (cases (Association.lookup j chains))
+    case Nothing
+    then show ?thesis
+      using checked open_array ‹entry = Just d›
+      by (cases (contains (negate_literal p) d)) auto
+  next
+    case (Just chain)
+    have reopened = assignment ∨
+        rup store assignment (c ++ remove_literal (negate_literal p) d) (hints ++ chain) = (verdict, reopened)
+      using checked Just ‹entry = Just d›
+      by (cases (contains (negate_literal p) d)) auto
+    then show ?thesis
+    proof
+      assume reopened = assignment
+      then show ?thesis
+        using open_array
+        by simp
+    next
+      assume propagated: rup store assignment (c ++ remove_literal (negate_literal p) d) (hints ++ chain) =
+        (verdict, reopened)
+      show ?thesis
+        using open_array propagated
+        by (rule rup_unassigned)
+    qed
+  qed
+qed
+
+/// An accepted candidate containing the complement of the pivot gives a
+/// clause that every valuation satisfying the store satisfies: the clause
+/// being added together with the candidate's other literals.
+lemma check_candidate_sound:
+    fixes v : ℕ → bool
+  assumes accepted: check_candidate store assignment p c hints chains j entry = (True, reopened)
+      and open_array: value assignment = ∅
+      and present: entry = Just d
+      and member: negate_literal p ∈ d
+      and model: v ⊨ store
+    shows v ⊨ c ++ remove_literal (negate_literal p) d
+proof -
+  have test: contains (negate_literal p) d = True
+    using member
+    by simp
+  show ?thesis
+  proof (cases (Association.lookup j chains))
+    case Nothing
+    then have clashes c (remove_literal (negate_literal p) d) = True
+      using accepted present test
+      by simp
+    then show ?thesis
+      by (rule clashes_satisfies)
+  next
+    case (Just chain)
+    then have propagated:
+        rup store assignment (c ++ remove_literal (negate_literal p) d) (hints ++ chain) = (True, reopened)
+      using accepted present test
+      by simp
+    show ?thesis
+      using open_array propagated model
+      by (rule rup_sound)
+  qed
+qed
+
+/// Accepted candidates among stored entries leave the array open, and give
+/// every entry containing the complement of the pivot its clause.
+lemma check_candidates_sound:
+  assumes accepted: check_candidates store assignment p c hints chains j entries = (True, reopened)
+      and open_array: value assignment = ∅
+    shows value reopened = ∅ ∧
+      ∀d v. Just d ∈ entries ⇒ negate_literal p ∈ d ⇒ v ⊨ store ⇒ v ⊨ c ++ remove_literal (negate_literal p) d
+using accepted open_array
+proof (induct entries arbitrary: assignment j)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons entry others array index)
+  note accepted_here = Cons.prems(1)
+  note open_here = Cons.prems(2)
+  obtain verdict middle where checked:
+      check_candidate store array p c hints chains index entry = (verdict, middle)
+    by (cases (check_candidate store array p c hints chains index entry)) auto
+  have rest: verdict = True ∧ check_candidates store middle p c hints chains (Suc index) others = (True, reopened)
+    using accepted_here checked
+    by (cases verdict) auto
+  then have remaining: check_candidates store middle p c hints chains (Suc index) others = (True, reopened)
+    by simp
+  have middle_open: value middle = ∅
+    using checked open_here
+    by (rule check_candidate_unassigned)
+  have later: value reopened = ∅ ∧
+      ∀d v. Just d ∈ others ⇒ negate_literal p ∈ d ⇒ v ⊨ store ⇒ v ⊨ c ++ remove_literal (negate_literal p) d
+    using remaining middle_open
+    by (rule Cons.IH)
+  have current: v ⊨ c ++ remove_literal (negate_literal p) d
+      if present: entry = Just d
+     and member: negate_literal p ∈ d
+     and model: v ⊨ store
+      for d v
+  proof -
+    have candidate: check_candidate store array p c hints chains index entry = (True, middle)
+      using checked rest
+      by simp
+    show ?thesis
+      using candidate open_here present member model
+      by (rule check_candidate_sound)
+  qed
+  show ?case
+    using later current
+    by auto
+qed
+
+/// A stored clause is an entry of the store's list of entries.
+lemma lookup_clause_member:
+  assumes lookup_clause store j = Just d
+    shows Just d ∈ Array.to_list store
+proof -
+  have Array.get store j = Just (Just d)
+    using assms
+    by (cases (Array.get store j)) (auto simp: lookup_clause.def)
+  then have nth (Array.to_list store) j = Just (Just d)
+    by (simp add: Array.get_to_list)
+  then show ?thesis
+    by (auto dest: nth_member_bound)
+qed
+
+/// Flipping the variable of a false literal keeps true every literal that
+/// was true, except the complement of the flipped literal.
+lemma evaluate_flip:
+    fixes v : ℕ → bool
+  assumes pivot: evaluate_literal v p = False
+      and true_literal: evaluate_literal v l = True
+      and other: l ≠ negate_literal p
+    shows evaluate_literal v(literal_index p := notb v (literal_index p)) l = True
+using assms
+by (cases l; cases p) (auto simp: update.def)
+
+/// A RAT addition preserves satisfiability: from a model of the store, a
+/// model of the store and the added clause is obtained by flipping the
+/// variable of the pivot when the model falsifies the clause.
+proposition rat_preserves:
+    fixes v : ℕ → bool
+  assumes justified: rat store assignment c hints chains = (True, reopened)
+      and open_array: value assignment = ∅
+      and model: v ⊨ store
+    shows ∃w. w ⊨ store ∧ w ⊨ c
+proof (cases c)
+  case Nil
+  then show ?thesis
+    using justified
+    by (simp add: rat.def)
+next
+  case (Cons p literals)
+  have accepted: check_candidates store assignment p c hints chains 0 (Array.to_list store) = (True, reopened)
+    using justified Cons
+    by (simp add: rat.def)
+  have resolvents: ∀d u. Just d ∈ Array.to_list store ⇒ negate_literal p ∈ d ⇒ u ⊨ store ⇒
+      u ⊨ c ++ remove_literal (negate_literal p) d
+    using check_candidates_sound[OF accepted open_array]
+    by simp
+  show ?thesis
+  proof (cases (evaluate_clause v c))
+    case True
+    then have v ⊨ c
+      by (simp add: satisfies_clause.def)
+    then show ?thesis
+      using model
+      by auto
+  next
+    case False
+    then have falsified: ¬v ⊨ c
+      by (simp add: satisfies_clause.def)
+    let ?w = v(literal_index p := notb v (literal_index p))
+    have pivot: evaluate_literal v p = False
+      using falsified Cons
+      by (cases (evaluate_literal v p)) auto
+    have ?w ⊨ c
+      using pivot Cons
+      by (cases p) (auto simp: update.def)
+    have ?w ⊨ d if stored: lookup_clause store j = Just d for j d
+    proof -
+      have ∃l. l ∈ d ∧ evaluate_literal v l = True ∧ l ≠ negate_literal p
+      proof (cases (contains (negate_literal p) d))
+        case True
+        have entry: Just d ∈ Array.to_list store
+          using stored
+          by (rule lookup_clause_member)
+        have v ⊨ c ++ remove_literal (negate_literal p) d
+          using resolvents entry True model
+          by auto
+        then have v ⊨ remove_literal (negate_literal p) d
+          using falsified
+          by simp
+        then obtain k where remaining: k ∈ remove_literal (negate_literal p) d
+                        and satisfied: lift (evaluate_literal v k)
+          by (auto simp: satisfies_clause_iff any_member)
+        have k ∈ d
+            and k ≠ negate_literal p
+          using remaining
+          by (auto simp: member_remove_literal)
+        moreover have evaluate_literal v k = True
+          using satisfied
+          by (simp add: true_iff)
+        ultimately show ?thesis
+          by auto
+      next
+        case False
+        have v ⊨ d
+          using model stored
+          by (auto simp: satisfies_store.def)
+        then obtain k where member: k ∈ d
+                        and satisfied: lift (evaluate_literal v k)
+          by (auto simp: satisfies_clause_iff any_member)
+        have k ≠ negate_literal p
+          using member False
+          by auto
+        moreover have evaluate_literal v k = True
+          using satisfied
+          by (simp add: true_iff)
+        ultimately show ?thesis
+          using member
+          by auto
+      qed
+      then obtain l where member: l ∈ d
+                      and true_literal: evaluate_literal v l = True
+                      and other: l ≠ negate_literal p
+        by auto
+      have evaluate_literal ?w l = True
+        using pivot true_literal other
+        by (rule evaluate_flip)
+      then show ?thesis
+        using member
+        by (auto simp: satisfies_clause_iff any_member true_iff)
+    qed
+    then have ?w ⊨ store
+      by (auto simp: satisfies_store.def)
+    then show ?thesis
+      using ‹?w ⊨ c›
+      by auto
+  qed
+qed
+
+/// An accepted RAT check leaves the array open.
+lemma rat_unassigned:
+  assumes justified: rat store assignment c hints chains = (True, reopened)
+      and open_array: value assignment = ∅
+    shows value reopened = ∅
+proof (cases c)
+  case Nil
+  then show ?thesis
+    using justified
+    by (simp add: rat.def)
+next
+  case (Cons p literals)
+  have accepted: check_candidates store assignment p c hints chains 0 (Array.to_list store) = (True, reopened)
+    using justified Cons
+    by (simp add: rat.def)
+  show ?thesis
+    using check_candidates_sound[OF accepted open_array]
+    by simp
+qed
+
+section Soundness
+
+/// A step that continues checking leaves the array open, and keeps the
+/// store satisfiable.
+lemma check_step_continues:
+    fixes v : ℕ → bool
+  assumes continued: check_step store assignment s = LRAT.Continues next reopened
+      and open_array: value assignment = ∅
+      and model: v ⊨ store
+    shows value reopened = ∅ ∧ ∃w. w ⊨ next
+proof (cases s)
+  case (Lrat t)
+  have LRAT.check_step LRAT.reject store assignment t = LRAT.Continues next reopened
+    using continued Lrat
+    by simp
+  then have value reopened = ∅ ∧ v ⊨ next
+    using open_array model
+    by (rule LRAT.check_step_continues) (simp add: LRAT.reject.def)
+  then show ?thesis
+    by auto
+next
+  case (Rat i c hints chains)
+  obtain justified array where checked: rat store assignment c hints chains = (justified, array)
+    by (cases (rat store assignment c hints chains)) auto
+  have accepted: justified = True ∧ LRAT.push_clause store array c = LRAT.Continues next reopened
+    using continued Rat checked
+    by (cases (i == Array.length store); cases justified) auto
+  then have admitted: LRAT.push_clause store array c = LRAT.Continues next reopened
+    by simp
+  have justified_here: rat store assignment c hints chains = (True, array)
+    using checked accepted
+    by simp
+  have array_open: value array = ∅
+    using justified_here open_array
+    by (rule rat_unassigned)
+  obtain w where store_model: w ⊨ store
+             and clause_model: w ⊨ c
+    using rat_preserves[OF justified_here open_array model]
+    by auto
+  have reopened = array ∧ w ⊨ next
+    using admitted store_model clause_model
+    by (rule LRAT.push_clause_continues)
+  then show ?thesis
+    using array_open
+    by auto
+qed
+
+/// No step refutes a satisfiable store from an open array.
+lemma check_step_contradicts:
+    fixes v : ℕ → bool
+  assumes refuted: check_step store assignment s = LRAT.Contradicts
+      and open_array: value assignment = ∅
+      and model: v ⊨ store
+    shows ⊥
+proof (cases s)
+  case (Lrat t)
+  have LRAT.check_step LRAT.reject store assignment t = LRAT.Contradicts
+    using refuted Lrat
+    by simp
+  then show ?thesis
+    using open_array model
+    by (rule LRAT.check_step_contradicts) (simp add: LRAT.reject.def)
+next
+  case (Rat i c hints chains)
+  obtain justified array where checked: rat store assignment c hints chains = (justified, array)
+    by (cases (rat store assignment c hints chains)) auto
+  have accepted: justified = True ∧ LRAT.push_clause store array c = LRAT.Contradicts
+    using refuted Rat checked
+    by (cases (i == Array.length store); cases justified) auto
+  then have c = []
+    by (auto dest: LRAT.push_clause_contradicts)
+  then show ?thesis
+    using checked accepted
+    by (simp add: rat.def)
+qed
+
+/// An accepted refutation has no model of its starting store, when checking
+/// starts from an open assignment array.
+lemma check_sound:
+    fixes v : ℕ → bool
+  assumes accepted: check store assignment steps = True
+      and open_array: value assignment = ∅
+      and model: v ⊨ store
+    shows ⊥
+using accepted open_array model
+proof (induct steps arbitrary: store assignment v)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s remaining current array u)
+  note accepted_here = Cons.prems(1)
+  note open_here = Cons.prems(2)
+  note current_model = Cons.prems(3)
+  show ?case
+  proof (cases (check_step current array s))
+    case Rejects
+    then show ?thesis
+      using accepted_here
+      by simp
+  next
+    case Contradicts
+    then show ?thesis
+      using open_here current_model
+      by (rule check_step_contradicts)
+  next
+    case (Continues following reopened)
+    have value reopened = ∅ ∧ ∃w. w ⊨ following
+      using Continues open_here current_model
+      by (rule check_step_continues)
+    then obtain w where reopened_open: value reopened = ∅
+                    and following_model: w ⊨ following
+      by auto
+    have check following reopened remaining = True
+      using accepted_here Continues
+      by simp
+    then show ?thesis
+      using reopened_open following_model
+      by (rule Cons.IH)
+  qed
+qed
+
+/// RAT checking is sound: a normal form with an accepted refutation is
+/// unsatisfiable.
+theorem refutes_sound:
+  assumes refutes variable_count clauses steps = True
+    shows unsatisfiable clauses
+proof -
+  have ¬v ⊨ clauses for v
+  proof
+    assume model: v ⊨ clauses
+    have store_model: v ⊨ LRAT.initial_store clauses
+      using model
+      by (rule LRAT.satisfies_initial_store)
+    have check (LRAT.initial_store clauses) (Array.make variable_count Nothing) steps = True
+      using assms
+      by (simp add: refutes.def)
+    then show ⊥
+      using value_make_nothing[of variable_count] store_model
+      by (rule check_sound)
+  qed
+  then show ?thesis
+    by (simp add: unsatisfiable.def)
+qed
+
+section Examples
+
+/// The four clauses over two variables, refuted by a RAT addition of the
+/// unit clause $x_0$, whose candidates $\bar x_0 \lor x_1$ and
+/// $\bar x_0 \lor \bar x_1$ propagate to conflicts along the first and the
+/// second input clause, and then by reverse unit propagation.
+example refutes_four_clauses:
+  shows lift (refutes 2
+      [[Positive 0; Positive 1]; [Positive 0; Negative 1]; [Negative 0; Positive 1]; [Negative 0; Negative 1]]
+      ([Rat 4 [Positive 0] [] [(2, [0]); (3, [1])]; Lrat (LRAT.Add 5 [] [4; 2; 3])] : list (step ℕ)))
+by compute
+
+/// A RAT addition must give every candidate its hints: here the candidate
+/// $\bar x_0 \lor \bar x_1$ has none, and the refutation is rejected.
+example missing_candidate_rejected:
+  shows ¬lift (refutes 2
+      [[Positive 0; Positive 1]; [Positive 0; Negative 1]; [Negative 0; Positive 1]; [Negative 0; Negative 1]]
+      ([Rat 4 [Positive 0] [] [(2, [0])]; Lrat (LRAT.Add 5 [] [4; 2; 3])] : list (step ℕ)))
+by compute
+
+/// Extended resolution as RAT additions: a fresh variable $x_2$ is defined
+/// as $x_0$ by two RAT additions, the first with no candidate and the
+/// second with a tautological one, and the refutation then proceeds as
+/// before. The candidate $x_2 \lor \bar x_0$ of the third RAT addition
+/// propagates to a conflict along the first two input clauses.
+example refutes_with_definition:
+  shows lift (refutes 3
+      [[Positive 0; Positive 1]; [Positive 0; Negative 1]; [Negative 0; Positive 1]; [Negative 0; Negative 1]]
+      ([Rat 4 [Positive 2; Negative 0] [] [];
+        Rat 5 [Negative 2; Positive 0] [] [];
+        Rat 6 [Positive 0] [] [(2, [0]); (3, [1]); (4, [0; 1])];
+        Lrat (LRAT.Add 7 [] [6; 2; 3])] : list (step ℕ)))
+by compute

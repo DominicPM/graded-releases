@@ -1,0 +1,376 @@
+/// Big-number addition by a chain of ADCS instructions on the Sail-generated
+/// Arm specification.
+///
+/// [`add_chain`] is a straight-line sequence of 64-bit ADCS instructions, one
+/// per limb and low limb first: the specification's decoded executions
+/// ([`decode_adcs`]) run in order. It describes the sequence without
+/// instruction fetch or the program counter, which the translator has yet to
+/// generate.
+///
+/// The chain adds two natural numbers held in registers, as
+/// [Number][`theory@Language.AArch64.Examples.Bignum.Number`] reads them
+/// ([`ResourceHeap.add_chain_sum`]): from lefts holding $a$, rights holding
+/// $b$ and flags whose carry is $c$, it ends with the destinations holding
+/// $(a + b + c) \bmod 2^{64k}$ and the flags carrying
+/// $\lfloor (a + b + c) / 2^{64k} \rfloor$. The rule is an entailment into
+/// the weakest precondition of
+/// [`theory@Logic.Separation.Language.Program`], whose instance at the final
+/// ownership itself is the chain's contract ([`ResourceHeap.wp_add_chain`]).
+///
+/// The proof works on limbs ([`ResourceHeap.wp_add_chain_limbs`]). By
+/// induction on the number of limbs, the ADCS rule of
+/// [`theory@Language.AArch64.ProgramLogic.Instructions.AddSubtract.Carry`]
+/// composes with the rest of the chain by bind. The sum limbs and the last
+/// carry of [`add_limbs`] hold the whole sum ([`add_limbs_value`]), which
+/// gives its quotient and remainder by $2^{64k}$.
+/// Execution requires an enabled choice handler that supplies only
+/// well-formed answers to the source's unspecified-value requests.
+theory Language.AArch64.Examples.Bignum.Addition where
+
+open import Algebra.Separation.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Division
+open import Computability.Imperative.Basic as Expression
+open import Data.List.Basic
+open import Data.Product.Basic
+open import Data.Word.Bit
+open import Data.Word.Limbs
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Function.Basic
+open import Language.AArch64.Examples.Bignum.Number
+open import Language.AArch64.ProgramLogic.Carry
+open import Language.AArch64.ProgramLogic.Instructions.AddSubtract.Carry
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Core
+open import Language.Sail.Basic
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// A straight-line sequence of 64-bit ADCS instructions, one per limb, low
+/// limb first: the instruction for a limb adds `X[n]`, `X[m]` and the carry
+/// flag into `X[d]` and sets the flags. It is the specification's decoded
+/// executions run in order, without fetch or the program counter.
+fun add_chain : list (word 5) → list (word 5) → list (word 5) → machine unit where
+  add_chain (d # ds) (n # ns) (m # ms) = decode_adcs d n m 1 0 1 ≫ add_chain ds ns ms |
+  add_chain ds ns ms = pure ()
+
+context ResourceHeap where
+  include NumberNotation
+
+  /// The chain of ADCS instructions over limbs: from destinations holding
+  /// any limbs, sources holding limbs `xs` and `ys` and flags `nzcv`, it
+  /// meets a postcondition once the destinations hold the sum limbs of
+  /// [`add_limbs`] and the flags its last flags. Each step is the ADCS rule
+  /// ([`ResourceHeap.wp_add_carry_flags`]) composed with the rest of the chain
+  /// by bind, the rest of the ownership passing through the magic wand.
+  lemma wp_add_chain_limbs:
+      fixes H : relation machine_request machine_response
+        and full q r : π
+        and destinations lefts rights : list (word 5)
+        and olds xs ys : list (word 64)
+        and nzcv : word 4
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and lengths: length lefts = length destinations ∧ length rights = length destinations ∧
+          length olds = length destinations ∧ length xs = length destinations ∧
+          length ys = length destinations
+        and general_destinations: 31 ∉ destinations
+        and general_lefts: 31 ∉ lefts
+        and general_rights: 31 ∉ rights
+      shows limb_registers full destinations olds ⋆ limb_registers q lefts xs ⋆
+          limb_registers r rights ys ⋆ NZCV ↦[full] nzcv ⋆
+          (limb_registers full destinations (fst (add_limbs xs ys nzcv)) ⋆
+          limb_registers q lefts xs ⋆
+          limb_registers r rights ys ⋆ NZCV ↦[full] snd (add_limbs xs ys nzcv) −∗ Q ()) ⊢
+        𝒲𝒫[H, machine_interp full] sequential (add_chain destinations lefts rights) {Q}
+  using lengths general_destinations general_lefts general_rights
+  proof (induct destinations arbitrary: lefts rights olds xs ys nzcv)
+    case (Nil no_lefts no_rights no_olds no_xs no_ys incoming)
+    have empty: no_lefts = [] ∧ no_rights = [] ∧ no_olds = [] ∧ no_xs = [] ∧ no_ys = []
+      using Nil.prems
+      by simp
+    have returned: NZCV ↦[full] incoming ⋆ (NZCV ↦[full] incoming −∗ Q ()) ⊢ Q ()
+      by (simp only: Logic.separating_commutative[of (NZCV ↦[full] incoming)];
+          rule Logic.wand_elimination)
+    show ?case
+      by (simp add: empty add_limbs.simps limb_registers_nil add_chain.simps;
+        rule Logic.program_weakest_pure; rule returned)
+  next
+    case (Cons d ds)
+       fix all_lefts all_rights : list (word 5)
+       and all_olds all_xs all_ys : list (word 64)
+       and incoming : word 4
+    assume all_lengths: length all_lefts = length (d # ds) ∧ length all_rights = length (d # ds) ∧
+          length all_olds = length (d # ds) ∧ length all_xs = length (d # ds) ∧
+          length all_ys = length (d # ds)
+       and all_destinations: 31 ∉ d # ds
+       and all_lefts_general: 31 ∉ all_lefts
+       and all_rights_general: 31 ∉ all_rights
+    obtain n ns where lefts_shape: all_lefts = n # ns
+      using all_lengths
+      by (cases all_lefts; auto)
+    obtain m ms where rights_shape: all_rights = m # ms
+      using all_lengths
+      by (cases all_rights; auto)
+    obtain old os where olds_shape: all_olds = old # os
+      using all_lengths
+      by (cases all_olds; auto)
+    obtain x rest_xs where xs_shape: all_xs = x # rest_xs
+      using all_lengths
+      by (cases all_xs; auto)
+    obtain y rest_ys where ys_shape: all_ys = y # rest_ys
+      using all_lengths
+      by (cases all_ys; auto)
+    have tail_lengths: length ns = length ds ∧ length ms = length ds ∧ length os = length ds ∧
+        length rest_xs = length ds ∧
+        length rest_ys = length ds
+      using all_lengths lefts_shape rights_shape olds_shape xs_shape ys_shape
+      by simp
+    have destination: d ≠ 31 and destinations_tail: 31 ∉ ds
+      using all_destinations
+      by auto
+    have left: n ≠ 31 and lefts_tail: 31 ∉ ns
+      using all_lefts_general lefts_shape
+      by auto
+    have right: m ≠ 31 and rights_tail: 31 ∉ ms
+      using all_rights_general rights_shape
+      by auto
+    obtain sum flags where added: add_with_carry x y incoming[1 : 1] = (sum, flags)
+      by (cases add_with_carry x y incoming[1 : 1]; auto)
+    let ?D = limb_registers full ds os
+    let ?L = limb_registers q ns rest_xs
+    let ?R = limb_registers r ms rest_ys
+    let ?sums = limb_registers full ds (fst (add_limbs rest_xs rest_ys flags))
+    let ?last = NZCV ↦[full] snd (add_limbs rest_xs rest_ys flags)
+    let ?finished = (X d ↦[full] sum ⋆ ?sums) ⋆ (X n ↦[q] x ⋆ ?L) ⋆ (X m ↦[r] y ⋆ ?R) ⋆
+        ?last −∗ Q ()
+    let ?rest = 𝒲𝒫[H, machine_interp full] sequential (add_chain ds ns ms) {Q}
+    have tail: ?D ⋆ ?L ⋆ ?R ⋆ NZCV ↦[full] flags ⋆ (?sums ⋆ ?L ⋆ ?R ⋆ ?last −∗ Q ()) ⊢ ?rest
+      by (rule Cons.IH[OF tail_lengths destinations_tail lefts_tail rights_tail])
+    have finishing: X d ↦[full] sum ⋆ X n ↦[q] x ⋆ X m ↦[r] y ⋆ ?finished ⊢ ?sums ⋆ ?L ⋆ ?R ⋆
+        ?last −∗ Q ()
+    proof -
+      have regrouped: (X d ↦[full] sum ⋆ X n ↦[q] x ⋆ X m ↦[r] y ⋆ ?finished) ⋆ ?sums ⋆ ?L ⋆
+          ?R ⋆ ?last =
+          ?finished ⋆ (X d ↦[full] sum ⋆ ?sums) ⋆ (X n ↦[q] x ⋆ ?L) ⋆ (X m ↦[r] y ⋆ ?R) ⋆
+          ?last
+        by (simp only: Logic.separating_commutative Logic.separating_associative
+            Logic.separating_left_commutative)
+      have (X d ↦[full] sum ⋆ X n ↦[q] x ⋆ X m ↦[r] y ⋆ ?finished) ⋆ ?sums ⋆ ?L ⋆ ?R ⋆
+          ?last ⊢ Q ()
+        by (simp only: regrouped; rule Logic.wand_elimination)
+      then show ?thesis
+        by (simp only: Logic.separating_adjunction)
+    qed
+    have resumed: ?D ⋆ (X n ↦[q] x ⋆ ?L) ⋆ (X m ↦[r] y ⋆ ?R) ⋆ ?finished ⊢
+        X d ↦[full] sum ⋆ NZCV ↦[full] flags −∗ ?rest
+    proof -
+      have regrouped: (?D ⋆ (X n ↦[q] x ⋆ ?L) ⋆ (X m ↦[r] y ⋆ ?R) ⋆ ?finished) ⋆
+            X d ↦[full] sum ⋆ NZCV ↦[full] flags =
+          ?D ⋆ ?L ⋆ ?R ⋆ NZCV ↦[full] flags ⋆ X d ↦[full] sum ⋆ X n ↦[q] x ⋆ X m ↦[r] y ⋆
+          ?finished
+        by (simp only: Logic.separating_commutative Logic.separating_associative
+            Logic.separating_left_commutative)
+      have (?D ⋆ (X n ↦[q] x ⋆ ?L) ⋆ (X m ↦[r] y ⋆ ?R) ⋆ ?finished) ⋆ X d ↦[full] sum ⋆
+          NZCV ↦[full] flags ⊢
+          ?rest
+        by (simp only: regrouped;
+          rule subset_trans[OF Logic.separating_monotone[OF subset_refl
+          Logic.separating_monotone[OF subset_refl
+            Logic.separating_monotone[OF subset_refl Logic.separating_monotone[OF
+            subset_refl finishing]]]] tail])
+      then show ?thesis
+        by (simp only: Logic.separating_adjunction)
+    qed
+    let ?start = (X d ↦[full] old ⋆ ?D) ⋆ (X n ↦[q] x ⋆ ?L) ⋆ (X m ↦[r] y ⋆ ?R) ⋆
+        NZCV ↦[full] incoming ⋆
+      ?finished
+    have consumed: ?start ⊢ X d ↦[full] old ⋆ NZCV ↦[full] incoming ⋆
+        (X d ↦[full] sum ⋆ NZCV ↦[full] flags −∗ ?rest)
+    proof -
+      have regrouped: ?start = X d ↦[full] old ⋆ NZCV ↦[full] incoming ⋆
+          ?D ⋆ (X n ↦[q] x ⋆ ?L) ⋆ (X m ↦[r] y ⋆ ?R) ⋆ ?finished
+        by (simp only: Logic.separating_commutative Logic.separating_associative
+            Logic.separating_left_commutative)
+      show ?thesis
+        by (simp only: regrouped;
+          rule Logic.separating_monotone[OF subset_refl Logic.separating_monotone[OF
+          subset_refl resumed]])
+    qed
+    have first: ?start ⊩[machine_interp full] (x_operand (unsigned n) ∘ fst : configuration →
+        word 64) = x
+      by (rule Logic.forces_right[OF Logic.forces_left[OF Logic.forces_left[OF
+          register_reads[OF left]]]])
+    have second: ?start ⊩[machine_interp full] (x_operand (unsigned m) ∘ fst : configuration →
+        word 64) = y
+      by (rule Logic.forces_right[OF Logic.forces_right[OF Logic.forces_left[OF
+        Logic.forces_left[OF register_reads[OF right]]]]])
+    have step: ?start ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_adcs d n m 1 0 1)
+        {λ_. ?rest}
+      by (rule wp_add_carry_flags[where old = old, OF enabled valid exclusive destination first
+          second added]; rule consumed)
+    show ?case
+      by (simp only: lefts_shape rights_shape olds_shape xs_shape ys_shape limb_registers_cons
+          add_limbs_cons added
+          fst_pair snd_pair add_chain.simps followed_by.def sequential_bind;
+        rule Logic.program_weakest_bind; rule step)
+  qed
+
+  /// The chain of ADCS instructions adds two natural numbers held in
+  /// registers: from destinations holding any number, lefts holding $a$,
+  /// rights holding $b$ and flags whose carry is $c$, it meets a
+  /// postcondition when the precondition holds these beside the
+  /// postcondition once the destinations hold $(a + b + c) \bmod 2^{64k}$ and
+  /// the flags carry $\lfloor (a + b + c) / 2^{64k} \rfloor$. Exclusive
+  /// ownership of the destinations keeps them apart from one another and
+  /// from the sources, which may share registers.
+  theorem add_chain_sum:
+      fixes H : relation machine_request machine_response
+        and full q r : π
+        and destinations lefts rights : list (word 5)
+        and nzcv : word 4
+        and old a b c k : ℕ
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination_count: length destinations = k
+        and left_count: length lefts = k
+        and right_count: length rights = k
+        and general_destinations: 31 ∉ destinations
+        and general_lefts: 31 ∉ lefts
+        and general_rights: 31 ∉ rights
+        and carried: unsigned (nzcv[1 : 1] : word 1) = c
+        and consumed: P ⊢ X[destinations] ↦[full] old ⋆ X[lefts] ↦[q] a ⋆ X[rights] ↦[r] b ⋆
+            NZCV ↦[full] nzcv ⋆
+          (X[destinations] ↦[full] ((a + b + c) mod 2 ^ (64 ⋅ k)) ⋆ X[lefts] ↦[q] a ⋆
+          X[rights] ↦[r] b ⋆
+          (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = (a + b + c) div 2 ^ (64 ⋅ k)⌝ ⋆
+            NZCV ↦[full] flags) −∗
+            Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (add_chain destinations lefts rights) {Q}
+  proof -
+    let ?total = a + b + c
+    let ?modulus = (2 : ℕ) ^ (64 ⋅ k)
+    let ?post = X[destinations] ↦[full] (?total mod ?modulus) ⋆ X[lefts] ↦[q] a ⋆
+        X[rights] ↦[r] b ⋆
+      (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = ?total div ?modulus⌝ ⋆ NZCV ↦[full] flags)
+    let ?wp = 𝒲𝒫[H, machine_interp full] sequential (add_chain destinations lefts rights) {Q}
+    have limbs: limb_registers full destinations olds ⋆ limb_registers q lefts xs ⋆
+        limb_registers r rights ys ⋆ NZCV ↦[full] nzcv ⋆ (?post −∗ Q ()) ⊢ ?wp
+      if old_count: length olds = length destinations
+        and x_count: length xs = length lefts
+        and x_value: limbs_value xs = a
+        and y_count: length ys = length rights
+        and y_value: limbs_value ys = b
+      for olds xs ys : list (word 64)
+    proof -
+      have lengths: length lefts = length destinations ∧ length rights = length destinations ∧
+          length olds = length destinations ∧ length xs = length destinations ∧
+          length ys = length destinations
+        using old_count x_count y_count destination_count left_count right_count
+        by simp
+      have same: length xs = length ys
+        using lengths
+        by simp
+      have limb_count: length xs = k
+        using lengths destination_count
+        by simp
+      let ?sums = fst (add_limbs xs ys nzcv)
+      let ?last = snd (add_limbs xs ys nzcv)
+      have width: dimension_of (univ : set 64) = 64
+        by simp
+      have value: limbs_value ?sums + ?modulus ⋅ unsigned (?last[1 : 1] : word 1) = ?total
+        using add_limbs_value[OF same, of nzcv] x_value y_value carried
+        by (simp only: dimension_size.def width limb_count)
+      have sums_count: length ?sums = k
+        using add_limbs_length[OF same, of nzcv] limb_count
+        by simp
+      have finished: limb_registers full destinations ?sums ⋆ limb_registers q lefts xs ⋆
+          limb_registers r rights ys ⋆ NZCV ↦[full] ?last ⊢ ?post
+        by (rule limbs_carry_numbers[OF destination_count sums_count x_count x_value y_count y_value
+            value])
+      have weakened: ?post −∗ Q () ⊢ limb_registers full destinations ?sums ⋆
+          limb_registers q lefts xs ⋆
+          limb_registers r rights ys ⋆ NZCV ↦[full] ?last −∗ Q ()
+        by (rule Logic.wand_monotone[OF finished subset_refl])
+      show ?thesis
+        by (rule subset_trans[OF Logic.separating_monotone[OF subset_refl
+            Logic.separating_monotone[OF subset_refl
+          Logic.separating_monotone[OF subset_refl Logic.separating_monotone[OF
+          subset_refl weakened]]]]
+          wp_add_chain_limbs[OF enabled valid exclusive lengths general_destinations general_lefts
+          general_rights]])
+    qed
+    have numbers: X[destinations] ↦[full] old ⋆ X[lefts] ↦[q] a ⋆ X[rights] ↦[r] b ⋆
+        NZCV ↦[full] nzcv ⋆
+        (?post −∗ Q ()) ⊢ ?wp
+      by (rule numbers_entailment; intro; rule limbs; assumption)
+    show ?thesis
+      by (rule subset_trans[OF consumed numbers])
+  qed
+
+  /// The contract of the chain of ADCS instructions: from destinations
+  /// holding any number, lefts holding $a$, rights holding $b$ and flags whose
+  /// carry is $c$, it ends with the destinations holding
+  /// $(a + b + c) \bmod 2^{64k}$ and the flags carrying
+  /// $\lfloor (a + b + c) / 2^{64k} \rfloor$, the sources unchanged.
+  corollary wp_add_chain:
+      fixes H : relation machine_request machine_response
+        and full q r : π
+        and destinations lefts rights : list (word 5)
+        and nzcv : word 4
+        and old a b c k : ℕ
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination_count: length destinations = k
+        and left_count: length lefts = k
+        and right_count: length rights = k
+        and general_destinations: 31 ∉ destinations
+        and general_lefts: 31 ∉ lefts
+        and general_rights: 31 ∉ rights
+        and carried: unsigned (nzcv[1 : 1] : word 1) = c
+      shows X[destinations] ↦[full] old ⋆ X[lefts] ↦[q] a ⋆ X[rights] ↦[r] b ⋆
+          NZCV ↦[full] nzcv ⊢
+        𝒲𝒫[H, machine_interp full] sequential (add_chain destinations lefts rights)
+          {λ_. X[destinations] ↦[full] ((a + b + c) mod 2 ^ (64 ⋅ k)) ⋆ X[lefts] ↦[q] a ⋆
+            X[rights] ↦[r] b ⋆
+            (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = (a + b + c) div 2 ^ (64 ⋅ k)⌝ ⋆
+              NZCV ↦[full] flags)}
+  proof -
+    let ?pre = X[destinations] ↦[full] old ⋆ X[lefts] ↦[q] a ⋆ X[rights] ↦[r] b ⋆
+        NZCV ↦[full] nzcv
+    let ?post = X[destinations] ↦[full] ((a + b + c) mod 2 ^ (64 ⋅ k)) ⋆ X[lefts] ↦[q] a ⋆
+        X[rights] ↦[r] b ⋆
+      (∃ₐ flags. ⌜unsigned (flags[1 : 1] : word 1) = (a + b + c) div 2 ^ (64 ⋅ k)⌝ ⋆
+      NZCV ↦[full] flags)
+    have trivial: emp ⊢ ?post −∗ ?post
+      by (simp only: Logic.separating_adjunction[symmetric] Logic.separating_left_unit
+          subset_refl)
+    have kept: ?pre ⊢ X[destinations] ↦[full] old ⋆ X[lefts] ↦[q] a ⋆ X[rights] ↦[r] b ⋆
+        NZCV ↦[full] nzcv ⋆
+        (?post −∗ ?post)
+      using Logic.separating_monotone[OF subset_refl trivial, of ?pre]
+      by (simp only: Logic.separating_right_unit Logic.separating_associative)
+    show ?thesis
+      by (rule add_chain_sum[where q = q and r = r and old = old and a = a and b = b,
+          OF enabled valid exclusive destination_count
+        left_count right_count general_destinations general_lefts general_rights carried];
+        rule kept)
+  qed
+end

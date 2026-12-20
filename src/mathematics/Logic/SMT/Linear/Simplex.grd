@@ -1,0 +1,290 @@
+/// The general simplex procedure of Dutertre and de Moura over arena
+/// tableaux: incremental bound assertion and the repair of basic variables
+/// that violate their bounds.
+///
+/// A [`simplex`] state keeps a tableau, an assignment that satisfies its
+/// rows, the bounds of its variables and a heap of the basic variables
+/// that may violate a bound. Its invariant is that every nonbasic variable
+/// lies within its bounds. Asserting a bound on a nonbasic variable that its
+/// value violates moves the value onto the bound ([`assert_lower_bound`],
+/// [`assert_upper_bound`]), and every basic variable then out of bounds
+/// joins the heap.
+///
+/// [`repair`] takes the least violated basic variable $x_i$ of row $r$.
+/// Suppose $x_i$ lies below its lower bound $l_i$. Its row
+/// $x_i = \sum_j a_j x_j$ can raise it through a nonbasic $x_j$ with
+/// $a_j > 0$ below its upper bound, or with $a_j < 0$ above its lower
+/// bound; such an $x_j$ moves by $\theta = (l_i - x_i)/a_j$, which brings
+/// $x_i$ onto its bound, and the two variables are pivoted. The $x_j$
+/// chosen is the one that can push the fewest other basic variables out of
+/// their bounds: the fewest basic variables with a bound in its column
+/// ([`bounded_dependents`]), then the fewest column entries, since the
+/// pivot rewrites every row of its column, then the least, as z3's
+/// arithmetic solver chooses, though z3 breaks the last tie at random.
+/// Bland's rule, which chooses
+/// the least $x_j$, is the fallback against cycling: a repair takes it once
+/// more than [`cycling_threshold`] of its pivots have removed from the
+/// basis a variable that already left it in the same repair
+/// ([`departures`]), as z3's arithmetic solver does. Termination rests on
+/// the pivot budget alone: a repair that exhausts it is unfinished and
+/// decides nothing. When no $x_j$ can move, the row and the
+/// bounds that stop its variables are a conflict: the row shows
+/// $x_i \le \sum_j a_j x_j$ at its present value, which lies below $l_i$.
+/// An upper bound is symmetric. A conflict keeps its variable in the heap,
+/// so that it is repaired again once backtracking loosens the bounds.
+theory Logic.SMT.Linear.Simplex where
+
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.Order
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+import Data.Heap.Keyed.Basic as Heap
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Linear.Basic
+open import Logic.SMT.Linear.Bounds
+open import Logic.SMT.Linear.Pivot
+open import Logic.SMT.Linear.Tableau
+open import Order.Linear
+
+section Simplex states
+
+/// A tableau with its assignment and bounds, the basic variables waiting
+/// for repair, and the repair in which each variable last left the basis.
+structure simplex = Simplex
+  /// The rows.
+  table : tableau,
+  /// The perturbed value of each variable; it satisfies every row.
+  values : assignment,
+  /// The bounds of each variable.
+  limits : bounds,
+  /// The basic variables that may violate a bound.
+  violated : Heap.keyed_heap,
+  /// The priority of each variable in the heap: its number, so that the
+  /// least variable is repaired first.
+  priority : array ℕ,
+  /// For each variable, the number of the last repair in which it left
+  /// the basis, or zero when it never has.
+  departures : array ℕ,
+  /// The number of repairs begun.
+  repairs : ℕ
+
+/// Bland's rule: a variable with a smaller number is served first.
+def bland : ℕ → ℕ → bool where
+  bland a b = a <? b
+
+/// The simplex state without variables.
+def empty_simplex : simplex where
+  empty_simplex =
+    Simplex empty_tableau empty_assignment empty_bounds (Heap.make_heap 0) empty empty 0
+
+/// Add a variable without bounds and with value zero, returning the state
+/// and the variable.
+fun add_simplex_variable : simplex → simplex × ℕ where
+  add_simplex_variable (Simplex t x b h p m n) =
+    (let (u, v) = add_variable t in
+     (Simplex u (add_value x) (add_bound_variable b) (Heap.extend h) (push p v) (push m 0) n, v))
+
+/// Add a slack variable defined by the linear form `p` over existing
+/// variables, returning the state and the slack variable. It is basic and
+/// has no bounds.
+fun add_slack : simplex → sparse_form ℕ ℚ → simplex × ℕ where
+  add_slack (Simplex t x b h priorities m n) p =
+    (let (u, y, s) = define t x p in
+     (Simplex u y (add_bound_variable b) (Heap.extend h) (push priorities s) (push m 0) n, s))
+
+section Moving values
+
+/// Whether variable `v` violates one of its bounds.
+def out_of_bounds : bounds → assignment → ℕ → bool where
+  out_of_bounds b x v = below_lower b x v || above_upper b x v
+
+/// Put into the heap the basic variable of each row of a column-linked
+/// list that violates one of its bounds.
+fun queue_column : bounds → assignment → tableau → array ℕ → ℕ → ℕ → Heap.keyed_heap →
+    Heap.keyed_heap where
+  queue_column _ _ _ _ Zero _ h = h |
+  queue_column _ _ _ _ (Suc _) Zero h = h |
+  queue_column b x t p (Suc fuel) (Suc e) h =
+    (let v = basic_of t (row_at t e) in
+     let next = column_successor t e in
+     queue_column b x t p fuel next
+       (if out_of_bounds b x v then Heap.insert bland p h v else h))
+
+/// Move the value of the nonbasic variable `j` by $s + d\delta$, the basic
+/// variables with it, and put each basic variable of its column that then
+/// violates a bound into the heap.
+def shift : tableau → bounds → array ℕ → assignment → Heap.keyed_heap → ℕ → ℚ → ℚ →
+    assignment × Heap.keyed_heap where
+  shift t b p x h j s d =
+    (let moved = update t x j s d in
+     let queued = queue_column b moved t p (capacity t) (column_start t j) h in
+     (moved, queued))
+
+/// Move the value of the nonbasic variable `j` onto the value $s + d\delta$.
+def move_to : tableau → bounds → array ℕ → assignment → Heap.keyed_heap → ℕ → ℚ → ℚ →
+    assignment × Heap.keyed_heap where
+  move_to t b p x h j s d =
+    (let a = default 0 (get (standard_parts x) j) in
+     let e = default 0 (get (infinitesimal_parts x) j) in
+     shift t b p x h j (s - a) (d - e))
+
+section Asserting bounds
+
+/// Assert the lower bound $s + d\delta$ on `v` by literal `l`, returning the
+/// state and the conflict code of [`assert_lower`]. Without a conflict, a
+/// nonbasic variable below the new bound moves onto it and a basic one
+/// joins the heap. With one, the values stay, so that backtracking, which
+/// loosens the bounds, keeps every nonbasic variable within them.
+fun assert_lower_bound : simplex → ℕ → ℚ → ℚ → ℕ → simplex × ℕ where
+  assert_lower_bound (Simplex t x b h p m n) v s d l =
+    (let (c, conflict) = assert_lower b v s d l in
+     let low = below_lower c x v in
+     case conflict of
+       Suc k ⇒ (Simplex t x c h p m n, conflict)
+     | Zero ⇒
+         (case row_code t v of
+            Zero ⇒
+              (if low then
+                 (let (y, queued) = move_to t c p x h v s d in (Simplex t y c queued p m n, 0))
+               else (Simplex t x c h p m n, 0))
+          | Suc r ⇒ (Simplex t x c (if low then Heap.insert bland p h v else h) p m n, 0)))
+
+/// Assert the upper bound $s + d\delta$ on `v` by literal `l`, returning the
+/// state and the conflict code of [`assert_upper`]. Without a conflict, a
+/// nonbasic variable above the new bound moves onto it and a basic one
+/// joins the heap; with one, the values stay.
+fun assert_upper_bound : simplex → ℕ → ℚ → ℚ → ℕ → simplex × ℕ where
+  assert_upper_bound (Simplex t x b h p m n) v s d l =
+    (let (c, conflict) = assert_upper b v s d l in
+     let high = above_upper c x v in
+     case conflict of
+       Suc k ⇒ (Simplex t x c h p m n, conflict)
+     | Zero ⇒
+         (case row_code t v of
+            Zero ⇒
+              (if high then
+                 (let (y, queued) = move_to t c p x h v s d in (Simplex t y c queued p m n, 0))
+               else (Simplex t x c h p m n, 0))
+          | Suc r ⇒ (Simplex t x c (if high then Heap.insert bland p h v else h) p m n, 0)))
+
+section Repair
+
+/// The outcome of repairing the basic variables.
+data verdict
+  /// Every variable lies within its bounds.
+  = Feasible
+  /// `Conflict v side`: the basic variable `v` violates its bound on the
+  /// side `side`, and no nonbasic
+  /// variable of its row can move to repair it.
+  | Conflict ℕ bound_side
+  /// The pivot budget ran out.
+  | Unfinished
+
+/// Whether the nonbasic variable `j`, with coefficient `a` in the row of a
+/// basic variable, can move the basic variable up (when `up` holds) or
+/// down.
+def movable : bounds → assignment → bool → ℕ → ℚ → bool where
+  movable b x up j a =
+    (if (if up then 0 <? a else a <? 0) then can_increase b x j else can_decrease b x j)
+
+/// The pivots of one repair that may remove from the basis a variable that
+/// already left it in that repair before the repair turns to Bland's rule
+/// ([`entering`]); z3's arithmetic solver uses the same threshold.
+def cycling_threshold : ℕ where
+  cycling_threshold = 1000
+
+/// The basic variables other than `v` that have a bound by `b`, in the
+/// rows of the column entries from the code `e` on, at most `fuel` of
+/// them, added to `count`. The walk stops once the count exceeds `limit`,
+/// so a count above `limit` may fall short of the whole column's.
+fun bounded_dependents : tableau → bounds → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ where
+  bounded_dependents _ _ _ _ Zero _ count = count |
+  bounded_dependents _ _ _ _ (Suc _) Zero count = count |
+  bounded_dependents t b v limit (Suc fuel) (Suc e) count =
+    (if limit <? count then count
+     else
+       (let u = basic_of t (row_at t e) in
+        let bounded = notb (u == v) && (notb (lower_code b u == 0) || notb (upper_code b u == 0)) in
+        bounded_dependents t b v limit fuel (column_successor t e)
+          (if bounded then Suc count else count)))
+
+/// The code of the entry of row `r`, of the basic variable `v`, whose
+/// variable can move `v` up (when `up` holds) or down, or zero when no
+/// variable can move. When `sparse` holds, it is the entry whose variable
+/// has the fewest basic variables with a bound in its column other than
+/// `v` ([`bounded_dependents`]), then the fewest column entries, then the
+/// least variable; otherwise it is the entry with the least variable. The
+/// count of a candidate stops once it exceeds that of the best so far.
+def entering : tableau → bounds → assignment → ℕ → ℕ → bool → bool → ℕ where
+  entering t b x r v up sparse =
+    (let (code, _, _, _) =
+       fold_row
+         (λ(best, least, damage, size) e.
+            (let j = variable_at t e in
+             if notb (movable b x up j (coefficient_at t e)) then (best, least, damage, size)
+             else
+               (let limit = (case best of Zero ⇒ capacity t | Suc _ ⇒ damage) in
+                let d =
+                  (if sparse then bounded_dependents t b v limit (capacity t) (column_start t j) 0
+                   else 0) in
+                let s = (if sparse then column_length t j else 0) in
+                let better =
+                  (case best of
+                     Zero ⇒ True
+                   | Suc _ ⇒
+                       d <? damage || (d == damage && (s <? size || (s == size && j <? least)))) in
+                if better then (Suc e, j, d, s) else (best, least, damage, size))))
+         (0, 0, 0, 0) t r in
+     code)
+
+/// Repair the least violated basic variable and continue, for at most
+/// `fuel` steps, on the fields of a simplex state, as the repair numbered
+/// `n`, `repeats` of whose pivots so far removed from the basis a variable
+/// that already left it in this repair: the entering variable is chosen by
+/// its column until the repeats exceed [`cycling_threshold`], and by
+/// Bland's rule after that ([`entering`]). The state is rebuilt when the
+/// repair stops.
+fun search :
+    ℕ → ℕ → tableau → assignment → bounds → Heap.keyed_heap → array ℕ → array ℕ → ℕ →
+    simplex × verdict where
+  search Zero _ t x b h p m n = (Simplex t x b h p m n, Unfinished) |
+  search (Suc fuel) repeats t x b h p m n =
+    (case Heap.top h of
+       Nothing ⇒ (Simplex t x b h p m n, Feasible)
+     | Just v ⇒
+         (let rest = Heap.remove_at bland p h v 0 in
+          let low = below_lower b x v in
+          let high = above_upper b x v in
+          case row_code t v of
+            Zero ⇒ search fuel repeats t x b rest p m n
+          | Suc r ⇒
+              (if notb (low || high) then search fuel repeats t x b rest p m n
+               else
+                 (let repeated = (if default 0 (get m v) == n then Suc repeats else repeats) in
+                  let e = entering t b x r v low (repeated ≤? cycling_threshold) in
+                  case e of
+                    Zero ⇒
+                      (Simplex t x b (Heap.insert bland p rest v) p m n,
+                       Conflict v (if high then Upper else Lower))
+                  | Suc f ⇒
+                      (let j = variable_at t f in
+                       let a = coefficient_at t f in
+                       let (s, d) = bound_parts b (if low then Lower else Upper) v in
+                       let u = default 0 (get (standard_parts x) v) in
+                       let w = default 0 (get (infinitesimal_parts x) v) in
+                       let (y, queued) = shift t b p x rest j ((s - u) ⋅ a⁻¹) ((d - w) ⋅ a⁻¹) in
+                       let pivoted = pivot t r f in
+                       let next =
+                         (if out_of_bounds b y j then Heap.insert bland p queued j else queued) in
+                       search fuel repeated pivoted y b next p (set m v n) n)))))
+
+/// Repair the violated basic variables with at most `fuel` pivots.
+fun repair : ℕ → simplex → simplex × verdict where
+  repair fuel (Simplex t x b h p m n) = search fuel 0 t x b h p m (Suc n)

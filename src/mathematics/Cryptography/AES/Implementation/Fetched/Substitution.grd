@@ -1,0 +1,201 @@
+/// The AES S-box as a fetched leaf routine on the Sail-generated specification.
+///
+/// The routine is the 1325 instructions of [`substitution_listing`], in Arm assembly syntax,
+/// followed by `RET X30`: the polynomial-byte inversion of
+/// [`theory@Cryptography.AES.Implementation.Fetched.Inverse`] ([`inverse_listing`]) and then the
+/// affine transform of [`theory@Cryptography.AES.Implementation.Fetched.Affine`]
+/// ([`affine_listing`]). X0 carries a zero-extended byte and receives the zero extension of the
+/// specified substitution ([`AESSpec.substitute_byte`]) of it.
+///
+/// [`substitution_chain`] is the chain of the whole listing: the chain of the inversion, whose
+/// result leaves the inverse in X0 and its scratch values in X1 and X2, followed by the chain of
+/// the affine transform carried over the other registers of the inversion by the frame rule. It
+/// leaves the substituted byte in X0, the inverse in X1 and the constant 99 in X2, the link
+/// register untouched ([`substitution_result`]). For a dispatcher that dispatches the
+/// instructions and returns through the link register, [`substitution_fetched_leaf`] is the run
+/// of the placed leaf routine, 1325 steps and its return, and [`substitution_fetched_call`] the
+/// run of a call of it. Every register outside X0 to X11 and the link register, like the memory
+/// and the flags, is outside the contract and so unchanged.
+theory Cryptography.AES.Implementation.Fetched.Substitution where
+
+open import Algebra.Numeral
+open import Algebra.Separation.Basic
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Computability.Imperative.Basic as Expression
+open import Cryptography.AES.Implementation.Fetched.Affine
+open import Cryptography.AES.Implementation.Fetched.Inverse
+open import Cryptography.AES.Implementation.Registers.Affine
+import Cryptography.AES.Specification as AESSpec
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Word.Bytes
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Function.Basic
+open import Language.AArch64.Assembly.Instruction
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Fetch.Call
+open import Language.AArch64.ProgramLogic.Fetch.Execute
+open import Language.AArch64.ProgramLogic.Fetch.Leaf
+open import Language.AArch64.ProgramLogic.Fetch.Program
+open import Language.AArch64.ProgramLogic.Fetch.Return
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.State.Core
+open import Language.Sail.Basic
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The instructions of the S-box, before its return: the inversion and then the affine transform.
+def substitution_listing : list instruction where
+  substitution_listing = inverse_listing ++ affine_listing
+
+/// The listing has 1325 instructions: 1312 of the inversion and thirteen of the transform.
+lemma substitution_listing_length:
+  shows length substitution_listing = 1325
+by (simp only: substitution_listing.def length_append inverse_listing_length
+  affine_listing_length; simp)
+
+context ResourceHeap where
+  include Notation
+
+  /// After the routine the link register holds its target, X0 the substituted byte, X1 the
+  /// inverse of the byte, X2 the constant 99, and the other registers of the inversion
+  /// unspecified values ([`inverse_residue`]).
+  def substitution_result : π → π → word 64 → byte → set (machine_resource π) where
+    substitution_result full q target value =
+      X 30 ↦[q] target ⋆
+        (X 0 ↦[full] resize (AESSpec.substitute_byte value) ⋆
+          X 1 ↦[full] resize (AESSpec.inverse_byte value) ⋆ X 2 ↦[full] 99) ⋆
+          inverse_residue full (resize (AESSpec.inverse_byte value))
+
+  /// The chain of the whole listing: from the byte in X0 and any other values it leaves the
+  /// zero-extended S-box image of the byte in X0.
+  lemma substitution_chain:
+      fixes H : relation machine_request machine_response
+        and full q : π
+        and value : byte
+        and target b c d e f s4 s5 s6 s7 s8 s11 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full substitution_listing
+        (inverse_state full q target (resize value) b c d e f s4 s5 s6 s7 s8 s11)
+        (substitution_result full q target value)
+  proof -
+    have inversion: instruction_chain H full inverse_listing
+        (inverse_state full q target (resize value) b c d e f s4 s5 s6 s7 s8 s11)
+        (affine_state full q target (resize (AESSpec.inverse_byte value))
+          (inverse_first value) (inverse_second value) ⋆
+          inverse_residue full (resize (AESSpec.inverse_byte value)))
+      using inverse_chain[OF answers exclusive]
+      by (simp only: inverse_result.def affine_state.def Logic.separating_associative)
+    have transform: instruction_chain H full affine_listing
+        (affine_state full q target (resize (AESSpec.inverse_byte value))
+          (inverse_first value) (inverse_second value) ⋆
+          inverse_residue full (resize (AESSpec.inverse_byte value)))
+        (affine_state full q target (affine_register (resize (AESSpec.inverse_byte value)))
+          (resize (AESSpec.inverse_byte value)) 99 ⋆
+          inverse_residue full (resize (AESSpec.inverse_byte value)))
+      by (rule instruction_chain_frame[OF affine_chain[OF answers exclusive]])
+    show ?thesis
+      using instruction_chain_append[OF inversion transform]
+      by (simp only: substitution_listing.def substitution_result.def affine_state.def
+        AESSpec.substitute_byte.def affine_register_byte Logic.separating_associative)
+  qed
+
+  /// The S-box routine placed at an aligned address, with the flag and its code owned, for a
+  /// dispatcher that dispatches its instructions and returns through the link register: the run
+  /// of its 1325 instructions and its return ends at the target in X30 with the code still owned
+  /// and the zero-extended substituted byte in X0, beside the same frame.
+  theorem substitution_fetched_leaf:
+      fixes H : relation machine_request machine_response
+        and full p q : π
+        and dispatch : word 32 → machine unit
+        and value : byte
+        and address target b c d e f s4 s5 s6 s7 s8 s11 : word 64
+        and old : bool
+        and rest : set (machine_resource π)
+    assumes answers: answers_choices H
+        and aligned: address[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and dispatched: all (dispatches dispatch) substitution_listing
+        and returning: returns_through H full dispatch
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] leaf_code substitution_listing ⋆
+          inverse_state full q target (resize value) b c d e f s4 s5 s6 s7 s8 s11 ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_leaf dispatch 1325)
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆
+            Code[resize address] ↦[p] leaf_code substitution_listing ⋆
+            substitution_result full q target value ⋆ rest}
+  proof -
+    have chain: instruction_chain H full substitution_listing
+        (inverse_state full q target (resize value) b c d e f s4 s5 s6 s7 s8 s11)
+        (X 30 ↦[q] target ⋆
+          (X 0 ↦[full] resize (AESSpec.substitute_byte value) ⋆
+            X 1 ↦[full] resize (AESSpec.inverse_byte value) ⋆ X 2 ↦[full] 99) ⋆
+            inverse_residue full (resize (AESSpec.inverse_byte value)))
+      using substitution_chain[OF answers exclusive]
+      by (simp only: substitution_result.def)
+    show ?thesis
+      using wp_a64_leaf_program[OF aligned exclusive dispatched chain returning]
+      by (simp only: substitution_listing_length substitution_result.def)
+  qed
+
+  /// A call of the S-box routine: the linking branch to the aligned start of the routine writes
+  /// the return address in X30 and enters with the byte in X0, the routine runs, and the return
+  /// goes back with the substituted byte in X0. Both code regions stay owned, beside the same
+  /// frame.
+  theorem substitution_fetched_call:
+      fixes H : relation machine_request machine_response
+        and full p q : π
+        and dispatch : word 32 → machine unit
+        and value : byte
+        and address start back b c d e f s4 s5 s6 s7 s8 s11 : word 64
+        and call : word 32
+        and later : list (word 32)
+        and old : bool
+        and pre rest : set (machine_resource π)
+    assumes answers: answers_choices H
+        and aligned: address[1 : 0] = (0 : word 2)
+        and start_aligned: start[1 : 0] = (0 : word 2)
+        and exclusive: exclusive join full
+        and linking: BranchTaken ↦[full] False ⋆ PC ↦[full] address ⋆ pre ⊢
+          𝒲𝒫[H, machine_interp full] sequential (dispatch call)
+            {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] start ⋆
+              inverse_state full q back (resize value) b c d e f s4 s5 s6 s7 s8 s11}
+        and dispatched: all (dispatches dispatch) substitution_listing
+        and returning: returns_through H full dispatch
+      shows PC ↦[full] address ⋆
+          BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] (call # later) ⋆
+          Code[resize start] ↦[p] leaf_code substitution_listing ⋆ pre ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential (a64_call dispatch 1325)
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] back ⋆
+            Code[resize address] ↦[p] (call # later) ⋆
+            Code[resize start] ↦[p] leaf_code substitution_listing ⋆
+            substitution_result full q back value ⋆ rest}
+  proof -
+    have chain: instruction_chain H full substitution_listing
+        (inverse_state full q back (resize value) b c d e f s4 s5 s6 s7 s8 s11)
+        (X 30 ↦[q] back ⋆
+          (X 0 ↦[full] resize (AESSpec.substitute_byte value) ⋆
+            X 1 ↦[full] resize (AESSpec.inverse_byte value) ⋆ X 2 ↦[full] 99) ⋆
+            inverse_residue full (resize (AESSpec.inverse_byte value)))
+      using substitution_chain[OF answers exclusive]
+      by (simp only: substitution_result.def)
+    show ?thesis
+      using wp_a64_call_program[OF aligned start_aligned exclusive linking dispatched chain
+        returning]
+      by (simp only: substitution_listing_length substitution_result.def)
+  qed
+end

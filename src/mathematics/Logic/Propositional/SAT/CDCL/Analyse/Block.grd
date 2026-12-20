@@ -1,0 +1,406 @@
+/// Following the reasons of a block of literals at one level.
+///
+/// The trail scan resolves a marked assignment unless it is the last
+/// one in the block. While a reason is open, its processed literals
+/// may use temporary marks. Every other resolved variable already
+/// has a complete reason.
+theory Logic.Propositional.SAT.CDCL.Analyse.Block where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Induction
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Exploration
+open import Logic.Propositional.SAT.CDCL.Analyse.Frontier
+open import Logic.Propositional.SAT.CDCL.Analyse.Marks
+open import Logic.Propositional.SAT.CDCL.Analyse.Minimise
+open import Logic.Propositional.SAT.CDCL.Analyse.Support
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Fixed
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+section Reading a reason
+
+/// A variable in a reason may already be linked to the clause or
+/// carry a temporary mark from the current block.
+def block_link : solver τ γ → Array.array ℕ → ℕ → prop where
+  block_link s ms u = linked s ms u ∨ has (mark_of ms u) kept = True
+
+/// Every removable variable has a justification, even if the clause
+/// still contains a literal on that variable.
+def justified : solver τ γ → Array.array ℕ → prop where
+  justified s ms = ∀u. has (mark_of ms u) removable = True ⇒ backed s (linked s ms) u
+
+/// Reading reasons leaves the seen variables unchanged. Any new
+/// removable marks have their own reasons.
+def block_marks : solver τ γ → list ℕ → list ℕ → Array.array ℕ → prop where
+  block_marks s ls fl ms =
+    variables s ≤ Array.length ms ∧ marks_tracked fl ms ∧
+    supports s (linked s ms) ls ∧ justified s ms ∧
+    ∀u. has (mark_of ms u) seen = has (mark_of (marks s) u) seen
+
+/// A complete block has a reason for each resolved variable. In
+/// particular the last marked variable can replace these variables
+/// once every temporary mark belongs to it or to the resolved list.
+def resolved_block : solver τ γ → Array.array ℕ → list ℕ → prop where
+  resolved_block s ms res = ∀u. u ∈ res ⇒ backed s (block_link s ms) u
+
+/// An open reason reserves one unit of the pending count. Its pivot
+/// has just left the unread prefix of the trail.
+def reading : solver τ γ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → list ℕ → Array.array ℕ → prop where
+  reading s lv i n v r k res ms =
+    i < assigned s ∧ v = variable (trail_at s i) ∧
+    0 < n ∧ frontier s lv i (n - 1) res ms ∧
+    (∀u. u ∈ res ⇒ u = v ∨ backed s (block_link s ms) u) ∧
+    read_reason s (block_link s ms) v r k
+
+/// Reading a literal with a linked variable introduces no new marks.
+lemma reading_step:
+  assumes prior: reading s lv i n v r k res ms
+      and known: variable (Arena.literal (arena s) r k) = v ∨
+        block_link s ms (variable (Arena.literal (arena s) r k))
+    shows reading s lv i n v r (Suc k) res ms
+proof -
+  have read: read_reason s (block_link s ms) v r k
+    using prior
+    by (simp add: reading.def)
+  show ?thesis
+    using prior read_reason_step[OF read known]
+    by (simp add: reading.def)
+qed
+
+/// The pivot joins the resolved variables as soon as its last reason
+/// literal has been read.
+lemma reading_done:
+  assumes prior: reading s lv i n v r k res ms
+      and done: Arena.size (arena s) r ≤ k
+    shows i ≤ assigned s ∧ frontier s lv i (n - 1) res ms ∧ resolved_block s ms res
+proof -
+  have read: read_reason s (block_link s ms) v r k
+      and inside: i < assigned s
+    using prior
+    by (auto simp: reading.def)
+  have within: i ≤ assigned s
+    using inside
+    by omega
+  show ?thesis
+    using prior read_reason_end[OF read done] within
+    by (auto simp: reading.def resolved_block.def)
+qed
+
+/// A temporary mark changes neither the seen bit nor the removable bit.
+lemma temporary_bits:
+  assumes low: m < visited
+    shows has (flag m kept) seen = has m seen ∧ has (flag m kept) removable = has m removable
+proof -
+  have below: m < 16
+    using low
+    by (simp add: visited.def)
+  have ∀m < 16. has (flag m kept) seen = has m seen ∧ has (flag m kept) removable = has m removable
+    by (simp add: all_less_suc flag.def kept.def seen.def removable.def has.def)
+  then show ?thesis
+    using below
+    by blast
+qed
+
+/// Noting a temporary variable does not change the support of the
+/// original clause.
+lemma block_note:
+  assumes prior: block_marks s ls fl ms
+      and room: w < Array.length ms
+      and written: note ms t w kept = (ns, t')
+    shows block_marks s ls (w # fl) ns ∧ Array.length ns = Array.length ms ∧
+      has (mark_of ns w) kept = True ∧
+      (∀u. u ≠ w ⇒ has (mark_of ns u) kept = has (mark_of ms u) kept) ∧
+      ∀u. block_link s ms u ⇒ block_link s ns u
+proof -
+  have tracked: marks_tracked fl ms
+    using prior
+    by (simp add: block_marks.def)
+  have low: mark_of ms w < visited
+    using tracked
+    by (simp add: marks_tracked.def)
+  have named: ns = Array.set ms w (flag (mark_of ms w) kept)
+    using written
+    by (simp add: note.def let_in.def)
+  have length: Array.length ns = Array.length ms
+    using named
+    by simp
+  have marked: mark_of ns w = flag (mark_of ms w) kept
+    using named room
+    by (simp add: mark_of.def)
+  have other: mark_of ns u = mark_of ms u if apart: u ≠ w for u
+    using named mark_of_set_other[OF apart, of ms (flag (mark_of ms w) kept)]
+    by simp
+  have bits: has (mark_of ns u) seen = has (mark_of ms u) seen ∧
+      has (mark_of ns u) removable = has (mark_of ms u) removable for u
+    using marked other temporary_bits[OF low]
+    by (cases (u = w)) auto
+  have same: linked s ns = linked s ms
+    using bits
+    by (ext; auto simp: linked.def)
+  have marked_after: block_marks s ls (w # fl) ns
+    using prior length note_kept_tracked[OF tracked written] bits same
+    by (auto simp: block_marks.def justified.def)
+  have active: has (mark_of ns w) kept = True
+    using marked flag_kept_low[OF low]
+    by simp
+  have larger: block_link s ms u ⇒ block_link s ns u for u
+    using active other same
+    by (cases (u = w)) (auto simp: block_link.def)
+  show ?thesis
+    using marked_after active length other larger
+    by auto
+qed
+
+/// A variable on the trail fits in the marks.
+lemma trail_fits:
+  assumes valid: trail_invariant s
+      and room: variables s ≤ Array.length ms
+      and inside: i < assigned s
+    shows variable (trail_at s i) < Array.length ms
+proof -
+  have recorded: levels_recorded s
+      and consistent: trail_consistent s
+    using valid
+    by (auto simp: trail_invariant.def)
+  have below: variable (trail_at s i) < Array.length (reasons s)
+    using trail_variables_apart[OF recorded consistent] inside
+    by blast
+  have length: Array.length (reasons s) = variables s
+    using recorded
+    by (simp add: levels_recorded.def)
+  show ?thesis
+    using room below length
+    by omega
+qed
+
+/// A non-pivot variable in the current reason occurs before
+/// the trail entry whose reason is being read.
+lemma reading_earlier:
+  assumes valid: trail_invariant s
+      and prior: reading s lv i n v r k res ms
+      and inside: k < Arena.size (arena s) r
+      and named: w = variable (Arena.literal (arena s) r k)
+      and other: w ≠ v
+    shows position_of s w < i ∧ variable (trail_at s (position_of s w)) = w
+proof -
+  let ?l = Arena.literal (arena s) r k
+  let ?x = variable (trail_at s i)
+  have place: i < assigned s
+      and pivot: v = ?x
+      and reason: r = reason_of s ?x
+      and clause: 2 ≤ r
+    using prior
+    by (auto simp: reading.def read_reason.def)
+  have step: backed s (λu. u = u) ?x
+    using reason clause
+    by (simp add: backed.def)
+  have member: ?l ∈ Arena.literals (arena s) (reason_of s ?x)
+    using inside reason
+    by (auto simp: member_literals)
+  have different: ?l ≠ trail_at s i
+    using named other pivot
+    by auto
+  show ?thesis
+    using named earlier_dependency[OF valid place step member different]
+    by simp
+qed
+
+/// When a mark is added, earlier processed variables can use the
+/// larger support. The cursor moves past the newly justified literal.
+lemma reading_larger:
+  assumes prior: reading s lv i n v r k res ms
+      and larger: ∀u. block_link s ms u ⇒ block_link s ns u
+      and justified: block_link s ns (variable (Arena.literal (arena s) r k))
+      and positive: 0 < n'
+      and after: frontier s lv i (n' - 1) res ns
+    shows reading s lv i n' v r (Suc k) res ns
+proof -
+  have read: read_reason s (block_link s ms) v r k
+      and filled: ∀u. u ∈ res ⇒ u = v ∨ backed s (block_link s ms) u
+      and place: i < assigned s
+      and pivot: v = variable (trail_at s i)
+    using prior
+    by (auto simp: reading.def)
+  have known: variable (Arena.literal (arena s) r k) = v ∨
+      block_link s ns (variable (Arena.literal (arena s) r k))
+    using justified
+    by simp
+  have advanced: read_reason s (block_link s ns) v r (Suc k)
+    by (rule read_reason_step[OF read_reason_larger[OF read larger] known])
+  have carried: backed s (block_link s ns) u if old: backed s (block_link s ms) u for u
+    by (rule backed_larger[OF old larger])
+  show ?thesis
+    using place pivot positive after filled carried advanced
+    by (auto simp: reading.def)
+qed
+
+/// A fresh variable at the current level is marked temporarily and
+/// added to the pending count. Causality puts it in the unread prefix.
+lemma reading_insert:
+  assumes valid: trail_invariant s
+      and marks: block_marks s ls fl ms
+      and prior: reading s lv i n v r k res ms
+      and inside: k < Arena.size (arena s) r
+      and named: w = variable (Arena.literal (arena s) r k)
+      and other: w ≠ v
+      and here: level_of s w = lv
+      and fresh: (has (mark_of ms w) seen || has (mark_of ms w) kept) = False
+      and written: note ms t w kept = (ns, t')
+    shows block_marks s ls (w # fl) ns ∧ reading s lv i (Suc n) v r (Suc k) res ns
+proof -
+  let ?p = position_of s w
+  have earlier: ?p < i
+      and placed: variable (trail_at s ?p) = w
+    using reading_earlier[OF valid prior inside named other]
+    by auto
+  have place: i < assigned s
+      and count: frontier s lv i (n - 1) res ms
+      and positive: 0 < n
+    using prior
+    by (auto simp: reading.def)
+  have room: variables s ≤ Array.length ms
+    using marks
+    by (simp add: block_marks.def)
+  have within: ?p < assigned s
+      and prefix: i ≤ assigned s
+    using earlier place
+    by omega
+  have fits: w < Array.length ms
+    using trail_fits[OF valid room within] placed
+    by simp
+  have next_marks: block_marks s ls (w # fl) ns
+      and length: Array.length ns = Array.length ms
+      and flagged: has (mark_of ns w) kept = True
+      and same: ∀u. u ≠ w ⇒ has (mark_of ns u) kept = has (mark_of ms u) kept
+      and larger: ∀u. block_link s ms u ⇒ block_link s ns u
+    using block_note[OF marks fits written]
+    by auto
+  have stable: ∀u. has (mark_of ns u) seen = has (mark_of ms u) seen
+    using marks next_marks
+    by (simp add: block_marks.def)
+  have left: Suc n - 1 = Suc (n - 1)
+      and enough: 0 < Suc n
+    using positive
+    by omega
+  have after: frontier s lv i (Suc n - 1) res ns
+    using frontier_insert[OF count valid prefix earlier placed here fresh fits flagged length stable same]
+    by (simp only: left)
+  have active: block_link s ns (variable (Arena.literal (arena s) r k))
+    using named flagged
+    by (simp add: block_link.def)
+  show ?thesis
+    using next_marks reading_larger[OF prior larger active enough after]
+    by simp
+qed
+
+/// Exploring a lower-level dependency may set removable marks, but
+/// each such mark has a reason using only permanent links.
+lemma block_extend:
+  assumes prior: block_marks s ls fl ms
+      and extended: extends_support s ms ns
+      and length: Array.length ns = Array.length ms
+      and tracked: marks_tracked fl ns
+    shows block_marks s ls fl ns
+proof -
+  have support: supports s (linked s ms) ls
+      and old: justified s ms
+      and room: variables s ≤ Array.length ms
+      and seen_before: ∀u. has (mark_of ms u) seen = has (mark_of (marks s) u) seen
+    using prior
+    by (auto simp: block_marks.def)
+  have seen_after: ∀u. has (mark_of ns u) seen = has (mark_of (marks s) u) seen
+    using extended seen_before
+    by (simp add: extends_support.def)
+  have retained: backed s (linked s ns) u if marked: has (mark_of ms u) removable = True for u
+  proof -
+    have earlier: backed s (linked s ms) u
+      using old marked
+      by (simp add: justified.def)
+    show ?thesis
+      by (rule backed_larger[OF earlier extends_links[OF extended]])
+  qed
+  have reasons: justified s ns
+    using extended retained
+    by (auto simp: justified.def extends_support.def)
+  show ?thesis
+    using room length tracked supports_extension[OF support extended] reasons seen_after
+    by (simp add: block_marks.def)
+qed
+
+/// A successful exploration at a lower level links the next literal.
+/// Neither success nor failure changes the frontier of this block.
+lemma reading_explore:
+  assumes valid: trail_invariant s
+      and marks: block_marks s ls fl ms
+      and prior: reading s lv i n v r k res ms
+      and named: w = variable (Arena.literal (arena s) r k)
+      and apart: level_of s w ≠ level s
+      and clause: 2 ≤ reason_of s w
+      and explored: explore fuel (level s) st limit (arena s) (levels s) (reasons s)
+        (positions s) stamps firsts w (reason_of s w) 0 1 [] ms t = (ns, t', found)
+    shows block_marks s ls fl ns ∧ (found = True ⇒ reading s lv i n v r (Suc k) res ns)
+proof -
+  have recorded: levels_recorded s
+    using valid
+    by (simp add: trail_invariant.def)
+  have room: variables s ≤ Array.length ms
+      and tracked: marks_tracked fl ms
+    using marks
+    by (auto simp: block_marks.def)
+  have read: read_reason s (linked s ms) w (reason_of s w) 0
+    by (rule read_reason_start[OF apart clause])
+  have waiting: suspended s ms w [] w
+    by simp
+  have extended: extends_support s ms ns
+      and ready: found = True ⇒ linked s ns w
+    using explore_support[OF recorded room tracked read waiting explored]
+    by (auto simp: exploration_result.def)
+  have length: Array.length ns = Array.length ms
+    using explore_keeps_seen[OF explored]
+    by (simp add: keeps_seen.def)
+  have next_marks: block_marks s ls fl ns
+    by (rule block_extend[OF marks extended length explore_tracked[OF tracked explored]])
+  have continue: reading s lv i n v r (Suc k) res ns if found = True
+  proof -
+    have count: frontier s lv i (n - 1) res ms
+        and positive: 0 < n
+      using prior
+      by (auto simp: reading.def)
+    have stable: ∀u. has (mark_of ns u) seen = has (mark_of ms u) seen
+        and same: ∀u. has (mark_of ns u) kept = has (mark_of ms u) kept
+      using extended
+      by (auto simp: extends_support.def)
+    have after: frontier s lv i (n - 1) res ns
+      by (rule frontier_keep[OF count length stable same])
+    have larger: ∀u. block_link s ms u ⇒ block_link s ns u
+      using extends_links[OF extended] same
+      by (auto simp: block_link.def)
+    have active: block_link s ns (variable (Arena.literal (arena s) r k))
+      using ready that named
+      by (simp add: block_link.def)
+    show ?thesis
+      by (rule reading_larger[OF prior larger active positive after])
+  qed
+  show ?thesis
+    using next_marks continue
+    by auto
+qed

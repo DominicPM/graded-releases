@@ -1,0 +1,1041 @@
+/// ADD, SUB, ADDS and SUBS (extended register), with CMN and CMP, on the Sail-generated Arm
+/// specification.
+///
+/// The four extended-register instructions decode alike into one execute function,
+/// `execute_add_subtract_extended_register`. It reads `X[n]`, reads `X[m]` extended and shifted
+/// ([`extend_reg`], [`ResourceHeap.wp_extend_reg`]), adds the extended operand, or its complement
+/// with a carry in for a subtraction ([`add_with_carry`]), sets the condition flags for ADDS and
+/// SUBS, and writes the result to `X[d]`. The extension takes the low byte, halfword, word or
+/// doubleword of the register, zero- or sign-extends it, and shifts it left by at most four
+/// ([`extended_register`]); the decoder rejects larger shifts. The executor requests unspecified
+/// values (the result, the extension's signedness and length, the flags and the carry) before
+/// replacing them, so the rules assume a handler that answers choice requests
+/// ([`answers_choices`]).
+///
+/// Each rule is a weakest-precondition entailment of
+/// [`theory@Logic.Separation.Language.Program`], composed from the accessor rules of
+/// [`theory@Language.AArch64.ProgramLogic.Accessors`]: from a precondition that forces both
+/// sources, ADD and SUB need the exclusively owned destination and the postcondition once it holds
+/// the sum or the difference; ADDS and SUBS also need the exclusively owned flags, which take the
+/// flags of the adder; CMN and CMP, which are ADDS and SUBS discarding their result in the zero
+/// register, need only the flags. Each exists for 64-bit registers (suffix `_x`) and for 32-bit
+/// registers (suffix `_w`), whose results are zero-extended into the destination. The first
+/// source and the destination are general-purpose registers other than 31: the register 31 forms
+/// that use the stack pointer are not covered, apart from the zero-register destination of CMN
+/// and CMP.
+theory Language.AArch64.ProgramLogic.Instructions.AddSubtract.ExtendedRegister where
+
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.Numeral
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Integer.Discrete
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Computability.Imperative.Basic
+open import Data.Boolean.Basic
+open import Data.Lens.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Word.Bitwise
+open import Data.Word.Digits
+open import Data.Word.Field
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Shift
+open import Data.Word.Signed
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Carry
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Direct
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Language.Sail.Weakest
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The extension of a register value `value` by `extension`, shifted left by `shift`, as
+/// `extend_reg` computes it once its unspecified choices are replaced: the low byte, halfword,
+/// word or doubleword is taken (at most the bits left after the shift), shifted, and sign-extended
+/// from the top of the shifted field unless the extension is unsigned.
+def extended_register : dimension α ⇒ Types.extend_type → ℕ → word α → word α where
+  extended_register extension shift value =
+    let (is_unsigned, length) =
+      (case extension of
+         Types.ExtendSxtb ⇒ (False, (8 : ℤ)) |
+         Types.ExtendSxth ⇒ (False, (16 : ℤ)) |
+         Types.ExtendSxtw ⇒ (False, (32 : ℤ)) |
+         Types.ExtendSxtx ⇒ (False, (64 : ℤ)) |
+         Types.ExtendUxtb ⇒ (True, (8 : ℤ)) |
+         Types.ExtendUxth ⇒ (True, (16 : ℤ)) |
+         Types.ExtendUxtw ⇒ (True, (32 : ℤ)) |
+         Types.ExtendUxtx ⇒ (True, (64 : ℤ))) in
+    let length = (if length ≤? of_nat (width value) - of_nat shift then length
+      else of_nat (width value) - of_nat shift) in
+    let shifted = (value[magnitude (length - 1) : 0] : word α) << shift in
+    if is_unsigned then shifted else sign_extend_from (magnitude length + shift) shifted
+
+/// The operand that an instruction with register-extend option `option_name` and shift field `imm3`
+/// extends from the register value `value`.
+def extended_operand : dimension α ⇒ word 3 → word 3 → word α → word α where
+  extended_operand option_name imm3 value =
+    extended_register (decode_reg_extend option_name) (unsigned imm3) value
+
+/// A shift amount of at most four passes the range check of `extend_reg`.
+lemma shift_range:
+  assumes shift ≤ 4
+    shows (0 ≤? (of_nat shift : ℤ) && (of_nat shift : ℤ) ≤? 4) = True
+proof -
+  have four: (of_nat 4 : ℤ) = 4
+    by (simp only: of_nat_numeral)
+  have (of_nat shift : ℤ) ≤ of_nat 4
+    by (simp only: of_nat_le; rule assms)
+  then show ?thesis
+    by (simp add: four)
+qed
+
+/// An integer length of at least one that fits what the shift leaves is a positive natural number
+/// that fits.
+lemma natural_length:
+    fixes length : ℤ
+  assumes one: 1 ≤ length
+      and fits: length ≤ of_nat w - of_nat s
+    shows ∃l. length = of_nat l ∧ 1 ≤ l ∧ l + s ≤ w
+proof -
+  have nonnegative: 0 ≤ length
+    using one
+    by omega
+  have shape: length = of_nat (magnitude length)
+    by (simp add: magnitude_of_nonneg[OF nonnegative])
+  have positive: 1 ≤ magnitude length
+  proof -
+    have (of_nat 1 : ℤ) ≤ of_nat (magnitude length)
+      using one shape
+      by simp
+    then show ?thesis
+      by (simp only: of_nat_le)
+  qed
+  have inside: magnitude length + s ≤ w
+  proof -
+    have (of_nat (magnitude length + s) : ℤ) ≤ of_nat w
+      using fits shape
+      by (simp only: of_nat_add; omega)
+    then show ?thesis
+      by (simp only: of_nat_le)
+  qed
+  show ?thesis
+    by (witness (magnitude length); simp add: shape[symmetric] positive inside; rule shape)
+qed
+
+/// The length that `extend_reg` uses, the bound or what the shift leaves, is a positive natural
+/// number that fits when the bound is positive and the shift is within the width.
+lemma extend_length:
+    fixes bound : ℤ
+  assumes one: 1 ≤ bound
+      and below: s < w
+    shows ∃l. (if bound ≤? of_nat w - of_nat s then bound else of_nat w - of_nat s) = of_nat l ∧
+      1 ≤ l ∧ l + s ≤ w
+proof (cases (bound ≤? of_nat w - of_nat s))
+  case True
+  have fits: bound ≤ of_nat w - of_nat s
+    using True
+    by simp
+  show ?thesis
+    using natural_length[OF one fits]
+    by (simp add: True)
+next
+  case False
+  have room: (1 : ℤ) ≤ of_nat w - of_nat s
+  proof -
+    have (of_nat (s + 1) : ℤ) ≤ of_nat w
+      using below
+      by (simp only: of_nat_le; omega)
+    then show ?thesis
+      by (simp only: of_nat_add; omega)
+  qed
+  have fits: (of_nat w - of_nat s : ℤ) ≤ of_nat w - of_nat s
+    by simp
+  show ?thesis
+    using natural_length[OF room fits]
+    by (simp add: False)
+qed
+
+/// With a positive bound and a shift within the width, the checks of `extend_reg` pass and the
+/// extension returns [`extended_register`]'s value.
+lemma extend_reg_value:
+    fixes v : word α
+      and α : {dimension}
+      and bound : ℤ
+  assumes one: 1 ≤ bound
+      and below: shift < dimension_of (univ : set α)
+    shows (let extent = (if bound ≤? of_nat (width v) - of_nat shift then bound
+        else of_nat (width v) - of_nat shift) in
+      let _ ← (if 0 ≤? extent - 1 || notb True then pure ()
+        else fail ()) in
+      extend_bits_bounded (magnitude (extent + of_nat shift))
+        ((v[magnitude (extent - 1) : 0] : word α) << magnitude (of_nat shift) OR (zeros : word α))
+        is_unsigned : machine (word α)) =
+    pure
+      (let extent = (if bound ≤? of_nat (width v) - of_nat shift then bound
+        else of_nat (width v) - of_nat shift) in
+       let shifted = (v[magnitude (extent - 1) : 0] : word α) << shift in
+       if is_unsigned then shifted else sign_extend_from (magnitude extent + shift) shifted)
+proof -
+  have within: shift < width v
+    using below
+    by (simp add: width.def)
+  obtain l where extent: (if bound ≤? of_nat (width v) - of_nat shift then bound
+      else of_nat (width v) - of_nat shift) = of_nat l
+    and positive: 1 ≤ l
+    and inside: l + shift ≤ width v
+    using extend_length[OF one within]
+    by auto
+  have one_le: (1 : ℤ) ≤ of_nat l
+  proof -
+    have (of_nat 1 : ℤ) ≤ of_nat l
+      by (simp only: of_nat_le; rule positive)
+    then show ?thesis
+      by simp
+  qed
+  have nonnegative: (0 ≤? (of_nat l : ℤ) - 1) = True
+    using one_le
+    by (simp only: compare_true; omega)
+  have occupied: ¬(l = 0 ∧ shift = 0)
+    using positive
+    by omega
+  have fits: (l + shift ≤? dimension_of (univ : set α)) = True
+    using inside
+    by (simp add: width.def)
+  have total: magnitude (of_nat l + of_nat shift : ℤ) = l + shift
+    by (simp only: of_nat_add[symmetric] magnitude_of_nat)
+  show ?thesis
+    by (cases is_unsigned;
+      simp add: extent total nonnegative fits occupied extend_bits_bounded.def zeros.def)
+qed
+
+/// `extend_reg` after its register read and unspecified choices, for every extension, returns
+/// [`extended_register`]'s value: the bound of each extension is positive.
+lemma extend_reg_tail:
+    fixes v : word α
+      and α : {dimension}
+  assumes below: shift < dimension_of (univ : set α)
+    shows (let (is_unsigned, extent) =
+      case extension of
+        Types.ExtendSxtb ⇒ (False, (8 : ℤ)) |
+        Types.ExtendSxth ⇒ (False, (16 : ℤ)) |
+        Types.ExtendSxtw ⇒ (False, (32 : ℤ)) |
+        Types.ExtendSxtx ⇒ (False, (64 : ℤ)) |
+        Types.ExtendUxtb ⇒ (True, (8 : ℤ)) |
+        Types.ExtendUxth ⇒ (True, (16 : ℤ)) |
+        Types.ExtendUxtw ⇒ (True, (32 : ℤ)) |
+        Types.ExtendUxtx ⇒ (True, (64 : ℤ)) in
+      let extent = (if extent ≤? of_nat (width v) - of_nat shift then extent
+        else of_nat (width v) - of_nat shift) in
+      let _ ← (if 0 ≤? extent - 1 || notb True then pure ()
+        else fail ()) in
+      extend_bits_bounded (magnitude (extent + of_nat shift))
+        ((v[magnitude (extent - 1) : 0] : word α) << magnitude (of_nat shift) OR (zeros : word α))
+        is_unsigned : machine (word α)) =
+    pure (extended_register extension shift v)
+by (cases extension;
+  simp only: Types.extend_type.case.simps extended_register.def let_in.def uncurry_eq fst_pair
+    snd_pair;
+  simp add: extend_reg_value[simplified let_in.def assert.def followed_by.def] below)
+
+/// A register field other than 31 is not 31 as a number.
+lemma field_not_thirty_one:
+    fixes r : word 5
+  assumes r ≠ 31
+    shows (unsigned r == 31) = False
+using register_field_below[OF assms]
+by (simp only: equal_false; omega)
+
+context ResourceHeap where
+  include Notation
+
+  /// The specification's `extend_reg` of `X[m]`, for `m ≤ 31`, with a shift of at most four, at a
+  /// supported width, from a precondition that forces the register to `v`, needs the
+  /// postcondition at [`extended_register`] of `v`. It requests two unspecified values, which a
+  /// handler answering choices supplies.
+  lemma wp_extend_reg:
+      fixes α : {dimension}
+        and H : relation machine_request machine_response
+        and full : π
+        and v : word α
+        and Q : word α → set (machine_resource π)
+    assumes answers: answers_choices H
+        and register: m ≤ 31
+        and width_supported: register_read_width (dimension_of (univ : set α))
+        and shift_bound: shift ≤ 4
+        and forced: P ⊩[machine_interp full] (x_operand m ∘ fst : configuration → word α) = v
+        and returned: P ⊢ Q (extended_register extension shift v)
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (extend_reg (of_nat m) extension (of_nat shift) : machine (word α)) {Q}
+  proof -
+    have below: shift < dimension_of (univ : set α)
+      using width_supported shift_bound
+      by (auto simp: register_read_width.def)
+    show ?thesis
+      by (simp only: extend_reg.def sequential_bind sequential_assert assert.def followed_by.def
+          shift_range[OF shift_bound] bool.case.simps sequential_pure;
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        rule Logic.program_weakest_bind; rule wp_read_x[OF register width_supported forced];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: extend_reg_tail[OF below] sequential_pure;
+        rule Logic.program_weakest_pure; rule returned)
+  qed
+
+  /// ADD Xd, Xn, Xm, extend #amount (64-bit) meets its postcondition from a precondition that
+  /// forces the sources and holds the exclusively owned destination, with the postcondition once
+  /// it holds the sum of the first source and the extended second.
+  lemma wp_add_extended_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and imm3 option_name : word 3
+        and old : word 64
+        and first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] (first + extended_operand option_name imm3 second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_add_extended_register rd rn imm3 option_name rm 0 0 1) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (write_x (of_nat (unsigned rd)) result) {Q}
+        if selected: result = first + extended_operand option_name imm3 second
+        for result : word 64
+    proof -
+      have replaced: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize result −∗ Q ())
+        by (simp only: resize_self selected; rule consumed)
+      show ?thesis
+        by (rule wp_write_x[OF exclusive destination register_write_width_sixty_four replaced])
+    qed
+    show ?thesis
+      by (simp only: decode_add_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps
+          field_not_thirty_one[OF source] field_not_thirty_one[OF destination];
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_sixty_four
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair bool.case.simps when.def
+          followed_by.def sequential_pure false_conjunction sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        rule writing; simp only: fst_pair snd_pair add_with_carry_sum extended_operand.def)
+  qed
+
+  /// ADD Wd, Wn, Wm, extend #amount (32-bit) meets its postcondition from a precondition that
+  /// forces the sources and holds the exclusively owned destination, with the postcondition once
+  /// it holds the sum of the first source and the extended second (zero-extended).
+  lemma wp_add_extended_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and imm3 option_name : word 3
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (first + extended_operand option_name imm3 second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_add_extended_register rd rn imm3 option_name rm 0 0 0) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (write_x (of_nat (unsigned rd)) result) {Q}
+        if selected: result = first + extended_operand option_name imm3 second
+        for result : word 32
+    proof -
+      have replaced: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize result −∗ Q ())
+        by (simp only: selected; rule consumed)
+      show ?thesis
+        by (rule wp_write_x[OF exclusive destination register_write_width_thirty_two replaced])
+    qed
+    show ?thesis
+      by (simp only: decode_add_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps
+          field_not_thirty_one[OF source] field_not_thirty_one[OF destination];
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_thirty_two
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair bool.case.simps when.def
+          followed_by.def sequential_pure false_conjunction sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        rule writing; simp only: fst_pair snd_pair add_with_carry_sum extended_operand.def)
+  qed
+
+  /// SUB Xd, Xn, Xm, extend #amount (64-bit) meets its postcondition from a precondition that
+  /// forces the sources and holds the exclusively owned destination, with the postcondition once
+  /// it holds the difference of the first source and the extended second.
+  lemma wp_subtract_extended_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and imm3 option_name : word 3
+        and old : word 64
+        and first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] (first - extended_operand option_name imm3 second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_sub_extended_register rd rn imm3 option_name rm 0 1 1) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (write_x (of_nat (unsigned rd)) result) {Q}
+        if selected: result = first - extended_operand option_name imm3 second
+        for result : word 64
+    proof -
+      have replaced: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize result −∗ Q ())
+        by (simp only: resize_self selected; rule consumed)
+      show ?thesis
+        by (rule wp_write_x[OF exclusive destination register_write_width_sixty_four replaced])
+    qed
+    show ?thesis
+      by (simp only: decode_sub_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps
+          field_not_thirty_one[OF source] field_not_thirty_one[OF destination];
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_sixty_four
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair bool.case.simps when.def
+          followed_by.def sequential_pure false_conjunction sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        rule writing; simp only: fst_pair snd_pair add_with_carry_difference extended_operand.def)
+  qed
+
+  /// SUB Wd, Wn, Wm, extend #amount (32-bit) meets its postcondition from a precondition that
+  /// forces the sources and holds the exclusively owned destination, with the postcondition once
+  /// it holds the difference of the first source and the extended second (zero-extended).
+  lemma wp_subtract_extended_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and imm3 option_name : word 3
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (first - extended_operand option_name imm3 second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_sub_extended_register rd rn imm3 option_name rm 0 1 0) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (write_x (of_nat (unsigned rd)) result) {Q}
+        if selected: result = first - extended_operand option_name imm3 second
+        for result : word 32
+    proof -
+      have replaced: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize result −∗ Q ())
+        by (simp only: selected; rule consumed)
+      show ?thesis
+        by (rule wp_write_x[OF exclusive destination register_write_width_thirty_two replaced])
+    qed
+    show ?thesis
+      by (simp only: decode_sub_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps
+          field_not_thirty_one[OF source] field_not_thirty_one[OF destination];
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_thirty_two
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair bool.case.simps when.def
+          followed_by.def sequential_pure false_conjunction sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        rule writing; simp only: fst_pair snd_pair add_with_carry_difference extended_operand.def)
+  qed
+
+  /// ADDS Xd, Xn, Xm, extend #amount (64-bit) meets its postcondition from a precondition that
+  /// forces the sources and holds the exclusively owned destination and flags, with the
+  /// postcondition once they hold the sum of the first source and the extended second and its
+  /// flags.
+  lemma wp_add_extended_register_flags_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and imm3 option_name : word 3
+        and old : word 64
+        and first second sum : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and added: add_with_carry first (extended_operand option_name imm3 second) 0 =
+          (sum, flags)
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] sum ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_adds_extended_register rd rn imm3 option_name rm 1 0 1) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    have resized: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+        (X rd ↦[full] resize sum ⋆ NZCV ↦[full] flags −∗ Q ())
+      using consumed
+      by (simp only: resize_self)
+    have flagged: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (modify_register pstate (with_condition_flags flags))
+        {λ_. 𝒲𝒫[H, machine_interp full]
+          sequential (write_x (of_nat (unsigned rd)) sum) {Q}}
+      by (rule wp_write_flags_x[OF exclusive destination register_write_width_sixty_four resized])
+    show ?thesis
+      by (simp only: decode_adds_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps with_condition_flags_bits[symmetric]
+          field_not_thirty_one[OF source] field_not_thirty_one[OF destination];
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_sixty_four
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair added[simplified extended_operand.def]
+          bool.case.simps
+          when.def followed_by.def sequential_pure false_conjunction sequential_bind
+          sequential_if;
+        rule Logic.program_weakest_bind; rule flagged)
+  qed
+
+  /// ADDS Wd, Wn, Wm, extend #amount (32-bit) meets its postcondition from a precondition that
+  /// forces the sources and holds the exclusively owned destination and flags, with the
+  /// postcondition once they hold the sum of the first source and the extended second (zero-
+  /// extended) and its flags.
+  lemma wp_add_extended_register_flags_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and imm3 option_name : word 3
+        and old : word 64
+        and first second sum : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and added: add_with_carry first (extended_operand option_name imm3 second) 0 =
+          (sum, flags)
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] resize sum ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_adds_extended_register rd rn imm3 option_name rm 1 0 0) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    have flagged: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (modify_register pstate (with_condition_flags flags))
+        {λ_. 𝒲𝒫[H, machine_interp full]
+          sequential (write_x (of_nat (unsigned rd)) sum) {Q}}
+      by (rule wp_write_flags_x[OF exclusive destination register_write_width_thirty_two consumed])
+    show ?thesis
+      by (simp only: decode_adds_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps with_condition_flags_bits[symmetric]
+          field_not_thirty_one[OF source] field_not_thirty_one[OF destination];
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_thirty_two
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair added[simplified extended_operand.def]
+          bool.case.simps
+          when.def followed_by.def sequential_pure false_conjunction sequential_bind
+          sequential_if;
+        rule Logic.program_weakest_bind; rule flagged)
+  qed
+
+  /// SUBS Xd, Xn, Xm, extend #amount (64-bit) meets its postcondition from a precondition that
+  /// forces the sources and holds the exclusively owned destination and flags, with the
+  /// postcondition once they hold the difference of the first source and the extended second and
+  /// its flags.
+  lemma wp_subtract_extended_register_flags_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and imm3 option_name : word 3
+        and old : word 64
+        and first second sum : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and added: add_with_carry first (NOT extended_operand option_name imm3 second) 1 =
+          (sum, flags)
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] sum ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_subs_extended_register rd rn imm3 option_name rm 1 1 1) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    have resized: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+        (X rd ↦[full] resize sum ⋆ NZCV ↦[full] flags −∗ Q ())
+      using consumed
+      by (simp only: resize_self)
+    have flagged: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (modify_register pstate (with_condition_flags flags))
+        {λ_. 𝒲𝒫[H, machine_interp full]
+          sequential (write_x (of_nat (unsigned rd)) sum) {Q}}
+      by (rule wp_write_flags_x[OF exclusive destination register_write_width_sixty_four resized])
+    show ?thesis
+      by (simp only: decode_subs_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps with_condition_flags_bits[symmetric]
+          field_not_thirty_one[OF source] field_not_thirty_one[OF destination];
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_sixty_four
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair added[simplified extended_operand.def]
+          bool.case.simps
+          when.def followed_by.def sequential_pure false_conjunction sequential_bind
+          sequential_if;
+        rule Logic.program_weakest_bind; rule flagged)
+  qed
+
+  /// SUBS Wd, Wn, Wm, extend #amount (32-bit) meets its postcondition from a precondition that
+  /// forces the sources and holds the exclusively owned destination and flags, with the
+  /// postcondition once they hold the difference of the first source and the extended second
+  /// (zero-extended) and its flags.
+  lemma wp_subtract_extended_register_flags_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and imm3 option_name : word 3
+        and old : word 64
+        and first second sum : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and added: add_with_carry first (NOT extended_operand option_name imm3 second) 1 =
+          (sum, flags)
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] resize sum ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_subs_extended_register rd rn imm3 option_name rm 1 1 0) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    have flagged: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (modify_register pstate (with_condition_flags flags))
+        {λ_. 𝒲𝒫[H, machine_interp full]
+          sequential (write_x (of_nat (unsigned rd)) sum) {Q}}
+      by (rule wp_write_flags_x[OF exclusive destination register_write_width_thirty_two consumed])
+    show ?thesis
+      by (simp only: decode_subs_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps with_condition_flags_bits[symmetric]
+          field_not_thirty_one[OF source] field_not_thirty_one[OF destination];
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_thirty_two
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair added[simplified extended_operand.def]
+          bool.case.simps
+          when.def followed_by.def sequential_pure false_conjunction sequential_bind
+          sequential_if;
+        rule Logic.program_weakest_bind; rule flagged)
+  qed
+
+  /// CMN Xn, Xm, extend #amount (64-bit) meets its postcondition from a precondition that forces
+  /// the sources and holds the exclusively owned flags, with the postcondition once they hold the
+  /// flags of the sum of the first source and the extended second.
+  lemma wp_compare_negative_extended_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and imm3 option_name : word 3
+        and first second : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and compared: snd (add_with_carry first
+          (extended_operand option_name imm3 second) 0) = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_adds_extended_register 31 rn imm3 option_name rm 1 0 1) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    let ?result = fst (add_with_carry first
+      (extended_register (decode_reg_extend option_name) (unsigned imm3) second) 0)
+    have flagged: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (modify_register pstate (with_condition_flags flags))
+        {λ_. 𝒲𝒫[H, machine_interp full] sequential (write_x 31 ?result) {Q}}
+      using wp_write_flags_zero[OF exclusive register_write_width_sixty_four consumed]
+      by (simp only: of_nat_numeral)
+    show ?thesis
+      by (simp only: decode_adds_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps with_condition_flags_bits[symmetric]
+          field_not_thirty_one[OF source] register_field_thirty_one;
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_sixty_four
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair compared[simplified extended_operand.def]
+          of_nat_numeral
+          bool.case.simps when.def followed_by.def sequential_pure
+          false_conjunction sequential_bind sequential_if equal_refl negate_true
+          true_conjunction;
+        rule Logic.program_weakest_bind; rule flagged)
+  qed
+
+  /// CMN Wn, Wm, extend #amount (32-bit) meets its postcondition from a precondition that forces
+  /// the sources and holds the exclusively owned flags, with the postcondition once they hold the
+  /// flags of the sum of the first source and the extended second.
+  lemma wp_compare_negative_extended_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and imm3 option_name : word 3
+        and first second : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and compared: snd (add_with_carry first
+          (extended_operand option_name imm3 second) 0) = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_adds_extended_register 31 rn imm3 option_name rm 1 0 0) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    let ?result = fst (add_with_carry first
+      (extended_register (decode_reg_extend option_name) (unsigned imm3) second) 0)
+    have flagged: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (modify_register pstate (with_condition_flags flags))
+        {λ_. 𝒲𝒫[H, machine_interp full] sequential (write_x 31 ?result) {Q}}
+      using wp_write_flags_zero[OF exclusive register_write_width_thirty_two consumed]
+      by (simp only: of_nat_numeral)
+    show ?thesis
+      by (simp only: decode_adds_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps with_condition_flags_bits[symmetric]
+          field_not_thirty_one[OF source] register_field_thirty_one;
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_thirty_two
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair compared[simplified extended_operand.def]
+          of_nat_numeral
+          bool.case.simps when.def followed_by.def sequential_pure
+          false_conjunction sequential_bind sequential_if equal_refl negate_true
+          true_conjunction;
+        rule Logic.program_weakest_bind; rule flagged)
+  qed
+
+  /// CMP Xn, Xm, extend #amount (64-bit) meets its postcondition from a precondition that forces
+  /// the sources and holds the exclusively owned flags, with the postcondition once they hold the
+  /// flags of the difference of the first source and the extended second.
+  lemma wp_compare_extended_register_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and imm3 option_name : word 3
+        and first second : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and compared: snd (add_with_carry first
+          (NOT extended_operand option_name imm3 second) 1) = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_subs_extended_register 31 rn imm3 option_name rm 1 1 1) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    let ?result = fst (add_with_carry first
+      (NOT extended_register (decode_reg_extend option_name) (unsigned imm3) second) 1)
+    have flagged: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (modify_register pstate (with_condition_flags flags))
+        {λ_. 𝒲𝒫[H, machine_interp full] sequential (write_x 31 ?result) {Q}}
+      using wp_write_flags_zero[OF exclusive register_write_width_sixty_four consumed]
+      by (simp only: of_nat_numeral)
+    show ?thesis
+      by (simp only: decode_subs_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps with_condition_flags_bits[symmetric]
+          field_not_thirty_one[OF source] register_field_thirty_one;
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_sixty_four
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair compared[simplified extended_operand.def]
+          of_nat_numeral
+          bool.case.simps when.def followed_by.def sequential_pure
+          false_conjunction sequential_bind sequential_if equal_refl negate_true
+          true_conjunction;
+        rule Logic.program_weakest_bind; rule flagged)
+  qed
+
+  /// CMP Wn, Wm, extend #amount (32-bit) meets its postcondition from a precondition that forces
+  /// the sources and holds the exclusively owned flags, with the postcondition once they hold the
+  /// flags of the difference of the first source and the extended second.
+  lemma wp_compare_extended_register_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn rm : word 5
+        and imm3 option_name : word 3
+        and first second : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and source: rn ≠ 31
+        and shifted: unsigned imm3 ≤ 4
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and compared: snd (add_with_carry first
+          (NOT extended_operand option_name imm3 second) 1) = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_subs_extended_register 31 rn imm3 option_name rm 1 1 0) {Q}
+  proof -
+    have defined: (4 <? unsigned imm3) = False
+      by (simp only: compare_less_false; rule shifted)
+    let ?result = fst (add_with_carry first
+      (NOT extended_register (decode_reg_extend option_name) (unsigned imm3) second) 1)
+    have flagged: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (modify_register pstate (with_condition_flags flags))
+        {λ_. 𝒲𝒫[H, machine_interp full] sequential (write_x 31 ?result) {Q}}
+      using wp_write_flags_zero[OF exclusive register_write_width_thirty_two consumed]
+      by (simp only: of_nat_numeral)
+    show ?thesis
+      by (simp only: decode_subs_extended_register.def let_in.def equal_refl defined when.def
+          followed_by.def bool.case.simps sequential_bind sequential_pure
+          sequential_if equal_other[OF zero_ne_one];
+        rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        simp only: execute_add_subtract_extended_register.def data_size_sixty_four equal_refl
+          bool.case.simps with_condition_flags_bits[symmetric]
+          field_not_thirty_one[OF source] register_field_thirty_one;
+        simp only: sequential_bind sequential_if;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_extend_reg[OF answers register_field_bound register_read_width_thirty_two
+          shifted read_second];
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown[OF answers]; intro;
+        simp only: let_in.def uncurry_eq fst_pair snd_pair compared[simplified extended_operand.def]
+          of_nat_numeral
+          bool.case.simps when.def followed_by.def sequential_pure
+          false_conjunction sequential_bind sequential_if equal_refl negate_true
+          true_conjunction;
+        rule Logic.program_weakest_bind; rule flagged)
+  qed
+end

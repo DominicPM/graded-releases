@@ -1,0 +1,455 @@
+/// CLZ on the Sail-generated Arm specification.
+///
+/// CLZ reads `X[n]` and writes to `X[d]` the number of leading zeros of the
+/// register-width word ([`leading_zeros`]). The specification counts them as
+/// the width less one more than the place of the highest set digit, which it
+/// finds by searching the digits from the top
+/// ([`count_leading_zero_bits_leading_zeros`]).
+///
+/// The source initializes an unspecified integer before reading the operand;
+/// the rules require a handler that answers its choice request.
+///
+/// Each rule is a weakest-precondition entailment of
+/// [`theory@Logic.Separation.Language.Program`], composed from the accessor
+/// rules of [`theory@Language.AArch64.ProgramLogic.Accessors`]: from a
+/// precondition that forces the source register, an instruction with
+/// destination `rd ≠ 31` needs the exclusively owned destination and the
+/// postcondition once it holds the count. The execute rules
+/// ([`ResourceHeap.wp_execute_arithmetic_clz_x`] and
+/// [`ResourceHeap.wp_execute_arithmetic_clz_w`]) give the decoded rules
+/// ([`ResourceHeap.wp_decode_clz_int_x`] and
+/// [`ResourceHeap.wp_decode_clz_int_w`]).
+theory Language.AArch64.ProgramLogic.Instructions.Count.Basic where
+
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.Numeral
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Integer.Discrete
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bit
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+import Arithmetic.Natural.Population as Natural
+open import Arithmetic.Natural.Subtraction
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.Sum.Basic
+open import Data.Word.Bit
+open import Data.Word.Bitwise
+open import Data.Word.Count
+open import Data.Word.Digits
+open import Data.Word.Field
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Signed
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Support
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.IntegerSlice
+open import Language.Sail.Register
+open import Language.Sail.Return
+open import Language.Sail.Sequential
+open import Language.Sail.Weakest
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// Searching the digits of a word below `2 ^ k` from digit `k - 1` down for
+/// the first set digit finds the place of its highest set digit,
+/// `significant_digits x - 1`, and finds nothing only for zero.
+lemma highest_digit_search:
+    fixes x : word α
+      and α : {dimension}
+  assumes bounded: unsigned x < 2 ^ k
+    shows find (λi. x[i]) (reverse [0 ..< k]) = (if x == 0 then Nothing else Just (significant_digits x - 1))
+  using bounded
+proof (induct k)
+  case Zero
+  have zero: unsigned x = Zero
+    using Zero.prems
+    by simp
+  have x = 0
+    by (rule unsigned_injective; simp add: zero)
+  then show ?case
+    by simp
+next
+  case (Suc n)
+  have listed: reverse [0 .. n] = n # reverse [0 ..< n]
+    by (simp add: interval_list_suc)
+  show ?case
+  proof (cases (x[n]))
+    case True
+    have lower: 2 ^ n ≤ unsigned x
+      using bit_top[OF Suc.prems] True
+      by blast
+    have power_positive: 0 < (2 : ℕ) ^ n
+      by simp
+    have positive: unsigned x ≠ Zero
+      using lower power_positive
+      by omega
+    have nonzero: x ≠ 0
+      using positive
+      by auto
+    have bounds: 2 ^ (Natural.bit_length (unsigned x) - 1) ≤ unsigned x ∧
+        unsigned x < 2 ^ Natural.bit_length (unsigned x)
+      using positive
+      by (rule Natural.bit_length_bounds)
+    have most: Natural.bit_length (unsigned x) ≤ Suc n
+      using Suc.prems
+      by (rule Natural.bit_length_le)
+    have two: (2 : ℕ) ≠ Zero
+      by simp
+    have least: ¬Natural.bit_length (unsigned x) ≤ n
+    proof
+      assume short: Natural.bit_length (unsigned x) ≤ n
+      have (2 : ℕ) ^ Natural.bit_length (unsigned x) ≤ 2 ^ n
+        using two short
+        by (rule power_le_power)
+      then show ⊥
+        using bounds lower
+        by omega
+    qed
+    have length: significant_digits x - 1 = n
+      using most least
+      by (simp only: significant_digits.def; omega)
+    show ?thesis
+      by (simp add: listed True equal_other[OF nonzero] length)
+  next
+    case False
+    have not_lower: ¬2 ^ n ≤ unsigned x
+      using bit_top[OF Suc.prems] False
+      by simp
+    have below: unsigned x < 2 ^ n
+      using not_lower
+      by omega
+    show ?thesis
+      by (simp add: listed False Suc.IH[OF below])
+  qed
+qed
+
+/// The pseudocode's `HighestSetBit` is one less than the number of
+/// significant digits, and so `-1` at zero.
+lemma highest_set_bit_significant_digits:
+  fixes x : word α
+    and α : {dimension}
+  shows highest_set_bit x = of_nat (significant_digits x) - 1
+proof -
+  have bounded: unsigned x < 2 ^ width x
+    by (rule unsigned_less)
+  show ?thesis
+  proof (cases (x == 0))
+    case True
+    have zero: x = 0
+      using True
+      by simp
+    show ?thesis
+      using highest_digit_search[OF bounded]
+      by (simp add: highest_set_bit.def zero significant_digits.def)
+  next
+    case False
+    have nonzero: x ≠ 0
+      using False
+      by simp
+    have positive: significant_digits x ≠ Zero
+      using unsigned_nonzero[OF nonzero]
+      by (cases (unsigned x); simp add: significant_digits.def)
+    have parts: Suc (significant_digits x - 1) = significant_digits x
+      using positive
+      by omega
+    have (of_nat (Suc (significant_digits x - 1)) : ℤ) = of_nat (significant_digits x - 1) + 1
+      by (rule of_nat_suc)
+    then have cast: (of_nat (significant_digits x) : ℤ) = of_nat (significant_digits x - 1) + 1
+      by (simp only: parts)
+    show ?thesis
+      using highest_digit_search[OF bounded] cast
+      by (simp add: highest_set_bit.def False; omega)
+  qed
+qed
+
+/// The pseudocode's `CountLeadingZeroBits` is the number of leading zeros.
+lemma count_leading_zero_bits_leading_zeros:
+  fixes x : word α
+    and α : {dimension}
+  shows count_leading_zero_bits x = of_nat (leading_zeros x)
+proof -
+  have fits: significant_digits x ≤ width x
+    by (rule significant_digits_le)
+  have parts: width x = significant_digits x + leading_zeros x
+    using fits
+    by (simp only: leading_zeros_significant_digits; omega)
+  have cast: (of_nat (width x) : ℤ) = of_nat (significant_digits x) + of_nat (leading_zeros x)
+    by (simp only: parts of_nat_add)
+  show ?thesis
+    using cast
+    by (simp only: count_leading_zero_bits.def highest_set_bit_significant_digits; omega)
+qed
+
+/// The sign-bit count selects a different operation from the zero-bit count.
+lemma count_cls_is_not_clz:
+  shows (Types.CountCls == Types.CountClz) = False
+by (simp only: equal_false Types.count_op.distinct)
+
+context ResourceHeap where
+  include Notation
+
+  /// CLZ on 64-bit registers: from a precondition that forces the source to
+  /// `operand`, the instruction needs the exclusively owned destination and
+  /// the postcondition once it holds the number of leading zeros of
+  /// `operand`.
+  lemma wp_execute_arithmetic_clz_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old operand : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] from_natural (leading_zeros operand) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_arithmetic_cnt (unsigned rd) 64 (unsigned rn) Types.CountClz) {Q}
+  proof -
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (of_int (count_leading_zero_bits operand) : word 64) −∗ Q ())
+      by (simp only: resize_self count_leading_zero_bits_leading_zeros of_int_of_nat_word; rule consumed)
+    show ?thesis
+      by (simp only: execute_arithmetic_cnt.def data_size_sixty_four bool.case.simps sequential_bind sequential_if;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four source];
+        simp only: let_in.def equal_refl count_cls_is_not_clz bool.case.simps
+          integer_subrange.def integer_slice_full_width;
+        rule wp_write_x[OF exclusive destination register_write_width_sixty_four replaced])
+  qed
+
+  /// CLZ on 32-bit registers: as on 64-bit registers, with the low word of
+  /// the source, and the destination receiving the count zero-extended.
+  lemma wp_execute_arithmetic_clz_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and operand : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (from_natural (leading_zeros operand) : word 32) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_arithmetic_cnt (unsigned rd) 32 (unsigned rn) Types.CountClz) {Q}
+  proof -
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (of_int (count_leading_zero_bits operand) : word 32) −∗ Q ())
+      by (simp only: count_leading_zero_bits_leading_zeros of_int_of_nat_word; rule consumed)
+    show ?thesis
+      by (simp only: execute_arithmetic_cnt.def equal_refl bool.case.simps sequential_bind sequential_if;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two source];
+        simp only: let_in.def equal_refl count_cls_is_not_clz bool.case.simps
+          integer_subrange.def integer_slice_full_width;
+        rule wp_write_x[OF exclusive destination register_write_width_thirty_two replaced])
+  qed
+
+  /// Decoded CLZ on 64-bit registers, `op` clear and `sf` set:
+  /// [`ResourceHeap.wp_execute_arithmetic_clz_x`] at its register fields.
+  lemma wp_decode_clz_int_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old operand : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and leading: op = 0
+        and wide: sf = 1
+        and source: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] from_natural (leading_zeros operand) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_clz_int rd rn op sf) {Q}
+  by (simp only: decode_clz_int.def let_in.def leading wide equal_refl bool.case.simps;
+    rule wp_execute_arithmetic_clz_x[OF answers exclusive destination source consumed])
+
+  /// Decoded CLZ on 32-bit registers, `op` and `sf` clear:
+  /// [`ResourceHeap.wp_execute_arithmetic_clz_w`] at its register fields.
+  lemma wp_decode_clz_int_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and operand : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and leading: op = 0
+        and source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (from_natural (leading_zeros operand) : word 32) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_clz_int rd rn op 0) {Q}
+  by (simp only: decode_clz_int.def let_in.def leading equal_refl equal_other[OF zero_ne_one]
+      bool.case.simps;
+    rule wp_execute_arithmetic_clz_w[OF answers exclusive destination source consumed])
+
+  /// CLS on 64-bit registers: from a precondition that forces the source to `operand`, the
+  /// instruction needs the exclusively owned destination and the postcondition once it holds the
+  /// specification's count of leading sign bits of `operand`.
+  lemma wp_execute_arithmetic_cls_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old operand : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full]
+            (of_int (count_leading_sign_bits (resize operand : word (63 + 1))) : word 64)
+            −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_arithmetic_cnt (unsigned rd) 64 (unsigned rn) Types.CountCls) {Q}
+  proof -
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize
+          (of_int (count_leading_sign_bits (resize operand : word (63 + 1))) : word 64)
+          −∗ Q ())
+      by (simp only: resize_self; rule consumed)
+    show ?thesis
+      by (simp only: execute_arithmetic_cnt.def data_size_sixty_four bool.case.simps
+          sequential_bind sequential_if;
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers]; intro;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four source];
+        simp only: let_in.def equal_refl count_cls_is_not_clz bool.case.simps
+          integer_subrange.def integer_slice_full_width;
+        rule wp_write_x[OF exclusive destination register_write_width_sixty_four replaced])
+  qed
+
+  /// CLS on 32-bit registers: as on 64-bit registers, with the low word of the source, and the
+  /// destination receiving the count zero-extended.
+  lemma wp_execute_arithmetic_cls_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and operand : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize
+            (of_int (count_leading_sign_bits (resize operand : word (31 + 1))) : word 32)
+            −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_arithmetic_cnt (unsigned rd) 32 (unsigned rn) Types.CountCls) {Q}
+  by (simp only: execute_arithmetic_cnt.def equal_refl bool.case.simps sequential_bind
+      sequential_if;
+    rule Logic.program_weakest_bind;
+    rule Logic.weakest_unknown[OF answers]; intro;
+    rule Logic.program_weakest_bind;
+    rule wp_read_x[OF register_field_bound register_read_width_thirty_two source];
+    simp only: let_in.def equal_refl count_cls_is_not_clz bool.case.simps
+          integer_subrange.def integer_slice_full_width;
+    rule wp_write_x[OF exclusive destination register_write_width_thirty_two consumed])
+
+  /// Decoded CLS on 64-bit registers, `op` and `sf` set:
+  /// [`ResourceHeap.wp_execute_arithmetic_cls_x`] at its register fields.
+  lemma wp_decode_cls_int_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old operand : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and signs: op = 1
+        and wide: sf = 1
+        and source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full]
+            (of_int (count_leading_sign_bits (resize operand : word (63 + 1))) : word 64)
+            −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_cls_int rd rn op sf) {Q}
+  proof -
+    have counted: (op == 0) = False
+      by (simp add: signs zero_ne_one eq_word.unfoldings)
+    show ?thesis
+      by (simp only: decode_cls_int.def let_in.def counted wide equal_refl bool.case.simps;
+        rule wp_execute_arithmetic_cls_x[OF answers exclusive destination source consumed])
+  qed
+
+  /// Decoded CLS on 32-bit registers, `op` set and `sf` clear:
+  /// [`ResourceHeap.wp_execute_arithmetic_cls_w`] at its register fields.
+  lemma wp_decode_cls_int_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and old : word 64
+        and operand : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and signs: op = 1
+        and source: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = operand
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize
+            (of_int (count_leading_sign_bits (resize operand : word (31 + 1))) : word 32)
+            −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_cls_int rd rn op 0) {Q}
+  proof -
+    have counted: (op == 0) = False
+      by (simp add: signs zero_ne_one eq_word.unfoldings)
+    have sized: ((0 : word 1) == 1) = False
+      by (simp add: zero_ne_one eq_word.unfoldings)
+    show ?thesis
+      by (simp only: decode_cls_int.def let_in.def counted sized bool.case.simps;
+        rule wp_execute_arithmetic_cls_w[OF answers exclusive destination source consumed])
+  qed
+end

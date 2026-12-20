@@ -1,0 +1,188 @@
+/// The lemmas of the array theory solver, built as clauses over the
+/// workspace and sent with their certificate leaves.
+///
+/// Lemmas on demand (de Moura and Bjørner, 2009) add instances of the
+/// array axioms only for the stores, reads and constant arrays that meet in
+/// the E-graph. Each function here creates the reads its lemma mentions,
+/// the equations between them and their literals, and requests the clause
+/// with its [`array_lemma`][`type@Logic.SMT.Arrays.Theory.Certificate.array_lemma`]:
+///
+/// - for a store $s = a[i \mapsto v]$, [`send_read_same`] sends
+///   $s[i] = v$;
+/// - for a store $s = a[i \mapsto v]$ and an index $j$ read from its class,
+///   or at a final check from a class joined to it by stores,
+///   [`send_read_other`] sends $i = j \lor s[j] = a[j]$;
+/// - for a constant array $c$ of the value $v$ and an index $j$ read from
+///   its class, [`send_read_constant`] sends $c[j] = v$;
+/// - for two arrays $a$ and $b$, [`send_extensional`] introduces a fresh
+///   index $k$ and sends $a = b \lor a[k] \neq b[k]$, with an inhabitant $w$
+///   of the index sort for the replay.
+///
+/// Each clause is sent checked ([`send_lemma`]): only when the checker's
+/// test of the array lemmas ([`array_test`]) accepts it in the current
+/// table, and as a refusal otherwise, which the engine counts as a defect.
+///
+/// The clauses are valid and not forgettable: the solver records each
+/// lemma it sends in the state, a read of a store or of a constant array
+/// as the array with the index read, and an extensionality lemma as the
+/// equation of the two arrays with itself, and never sends a recorded
+/// lemma again. An instance over a store whose index is the index read is
+/// the lemma $s[i] = v$, sent once when the store is registered.
+theory Logic.SMT.Arrays.Theory.Lemmas where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+open import Logic.SMT.Arrays.Theory.Certificate
+open import Logic.SMT.Arrays.Theory.Check
+open import Logic.SMT.Arrays.Theory.Merge
+open import Logic.SMT.Arrays.Theory.State
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Checking.
+section Checking
+
+/// **The checker's test of the array lemmas**, as the certificate check
+/// validates a lemma by its leaf (`Logic.SMT.Certificate.Check.check_with`):
+/// an extensionality lemma, which introduces a witness, by
+/// [`validate_array_witness`], and every other array lemma by
+/// [`validate_array`]. Every other leaf passes it.
+def array_test : table → CNF.clause ℕ → Certificate.leaf → bool where
+  array_test t c g =
+    (case g of
+       Certificate.Array a ⇒
+         (case witnesses a of
+            [] ⇒ validate_array t c a
+          | _ # _ ⇒ validate_array_witness t c a)
+     | _ ⇒ True)
+
+/// Send the clause of the literal codes `cs`, certified by the array lemma
+/// `a` and not forgettable, when the checker's test ([`array_test`]) accepts
+/// it in the workspace's table, and its refusal otherwise
+/// (`Logic.SMT.Core.Workspace.submit_checked`).
+def send_lemma : workspace → list ℕ → array_lemma → workspace where
+  send_lemma ws cs a = submit_checked array_test ws cs (Certificate.Array a) False
+
+/// Reading arrays.
+section Reads
+
+/// The sort of the indices of an array sort; a sort that is no array sort
+/// is its own.
+fun index_sort : sort → sort where
+  index_sort (ArraySort i e) = i |
+  index_sort s = s
+
+/// The sort of the elements of an array sort; a sort that is no array sort
+/// is its own.
+fun element_sort : sort → sort where
+  element_sort (ArraySort i e) = e |
+  element_sort s = s
+
+/// The base, index and value of a store from its arguments, zero where it
+/// has fewer.
+fun store_parts : list ℕ → ℕ × ℕ × ℕ where
+  store_parts (a # i # v # rest) = (a, i, v) |
+  store_parts xs = (Zero, Zero, Zero)
+
+/// The value of a constant array from its arguments, zero where it has
+/// none.
+fun constant_value : list ℕ → ℕ where
+  constant_value (v # rest) = v |
+  constant_value [] = Zero
+
+/// Intern the read of the array `a` at the index `j`.
+def read : workspace → ℕ → ℕ → workspace × ℕ where
+  read ws a j =
+    (let e = element_sort (sort_of (terms ws) a) in
+     intern_node ws (Node Select [a; j] e))
+
+/// Intern the equation of two nodes and give its literal of the given
+/// truth.
+def equation : workspace → ℕ → ℕ → bool → workspace × ℕ where
+  equation ws x y b =
+    (let (ws, e) = equality ws x y in
+     literal ws e b)
+
+/// Lemmas.
+section Lemmas
+
+/// Send $s[i] = v$ for the store $s = a[i \mapsto v]$.
+def send_read_same : workspace → ℕ → workspace where
+  send_read_same ws s =
+    (let (a, i, v) = store_parts (arguments_of (terms ws) s) in
+     let (ws, r) = read ws s i in
+     let (ws, l) = equation ws r v True in
+     send_lemma ws [l] (ReadSame s))
+
+/// Send $i = j \lor s[j] = a[j]$ for the store $s = a[i \mapsto v]$ and
+/// the index `j`.
+def send_read_other : workspace → ℕ → ℕ → workspace where
+  send_read_other ws s j =
+    (let (a, i, v) = store_parts (arguments_of (terms ws) s) in
+     let (ws, sj) = read ws s j in
+     let (ws, aj) = read ws a j in
+     let (ws, same) = equation ws i j True in
+     let (ws, kept) = equation ws sj aj True in
+     send_lemma ws [same; kept] (ReadOther s j))
+
+/// Send $c[j] = v$ for the constant array $c$ of the value $v$ and the
+/// index `j`.
+def send_read_constant : workspace → ℕ → ℕ → workspace where
+  send_read_constant ws c j =
+    (let v = constant_value (arguments_of (terms ws) c) in
+     let (ws, cj) = read ws c j in
+     let (ws, l) = equation ws cj v True in
+     send_lemma ws [l] (ReadConstant c j))
+
+/// Send $a = b \lor a[k] \neq b[k]$ for the arrays `a` and `b`, with a
+/// fresh index $k$ and the inhabitant `w` of the index sort, which the
+/// replay substitutes for $k$ when the arrays agree everywhere.
+def send_extensional : workspace → ℕ → ℕ → ℕ → workspace where
+  send_extensional ws a b w =
+    (let i = index_sort (sort_of (terms ws) a) in
+     let (ws, k) = new_constant ws i in
+     let (ws, ak) = read ws a k in
+     let (ws, bk) = read ws b k in
+     let (ws, equal) = equation ws a b True in
+     let (ws, differ) = equation ws ak bk False in
+     send_lemma ws [equal; differ] (Extensional a b k w))
+
+/// Obligations.
+section Obligations
+
+/// Discharge an obligation unless its lemma has been sent: an instance
+/// over a store whose index is the index read is the lemma $s[i] = v$ of
+/// the store, sent when it was registered.
+def discharge : array_state → workspace → obligation → array_state × workspace where
+  discharge state ws o =
+    (case o of
+       OverStore s j ⇒
+         (let (a, i, v) = store_parts (arguments_of (terms ws) s) in
+          if i == j || was_sent state s j then (state, ws)
+          else (record_sent state s j, send_read_other ws s j))
+     | OfConstant c j ⇒
+         (if was_sent state c j then (state, ws)
+          else (record_sent state c j, send_read_constant ws c j)))
+
+/// Send the extensionality lemma of the arrays `a` and `b` with the
+/// inhabitant `w` of their index sort, unless it has been sent; it is
+/// recorded as the equation of the two arrays with itself.
+def discharge_extensional : array_state → workspace → ℕ → ℕ → ℕ → array_state × workspace where
+  discharge_extensional state ws a b w =
+    (let (ws, e) = equality ws a b in
+     if was_sent state e e then (state, ws)
+     else (record_sent state e e, send_extensional ws a b w))
+
+/// Discharge a list of obligations in order.
+fun discharge_all : array_state → workspace → list obligation → array_state × workspace where
+  discharge_all state ws [] = (state, ws) |
+  discharge_all state ws (o # rest) =
+    (let (state, ws) = discharge state ws o in
+     discharge_all state ws rest)

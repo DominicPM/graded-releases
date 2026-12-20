@@ -1,0 +1,1950 @@
+// Translated from the Arm architecture specification in Sail (sail-arm 7d058164),
+// which is derived from the Arm Exploration Tools and released under the
+// BSD-3-Clause-Clear licence: Copyright (c) 2024 Arm Limited and Contributors.
+// Tracked source matches repaired FloorPow2 measure digest: fd9cf31abf42fffbb175bf2f885a4adb.
+// Source tracking does not establish which measure declarations were active.
+// Named implementation integers: getNumBreakpoints, getNumCtxBreakpoints, getNumWatchpoints.
+// Finite width specialization selects execute_aarch32_instrs_VMOVL_Op_A_txt.
+// Diagnostic contract: sequential Lem no-op externals; OCaml output is not represented.
+// Square-root contract: Sail OCaml rational iteration on nonnegative arguments.
+// Signed integer slice contract: Sail Lem machine-word slices.
+
+/// The functions of the Arm architecture specification:
+/// Execution.AArch32.FloatingPointAndSIMD.Operations.
+theory Language.AArch64.Specification.Functions.Execution.AArch32.FloatingPointAndSIMD.Operations where
+
+open import Algebra.Field.Floor
+open import Algebra.Field.Power
+open import Algebra.Ring.Absolute
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Integer.Equality
+open import Arithmetic.Integer.Floored
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Addition
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Order
+open import Computability.Imperative.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.String.Basic
+open import Data.Sum.Basic
+open import Data.Word.Bit
+open import Data.Word.Bitwise
+open import Data.Word.Field
+open import Data.Word.Mask
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Shift
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.Specification.Functions.AdvSIMD
+open import Language.AArch64.Specification.Functions.Exceptions
+open import Language.AArch64.Specification.Functions.Execution.AArch32.Shared.Operations
+open import Language.AArch64.Specification.Functions.Features
+open import Language.AArch64.Specification.Functions.SVE
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.Functions.Translation
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Groups.FloatingPoint
+open import Language.AArch64.Specification.State.Lenses.Groups.Process
+open import Language.AArch64.Specification.Types
+open import Language.Sail.Basic
+open import Language.Sail.Loop
+open import Language.Sail.Register
+open import Language.Sail.Return
+open import Language.Sail.SquareRoot
+open import Order.Linear
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+#[allow(missing_documentation)]
+def lsl_c : dimension α ⇒ word α → ℤ → word α × word 1 where
+  lsl_c x shift =
+    (x << natural_part shift,
+     if 0 <? shift && shift ≤? of_nat (width x) then
+       (x[magnitude (of_nat (width x) - shift) : magnitude (of_nat (width x) - shift)] : word 1)
+     else
+       0)
+
+#[allow(missing_documentation)]
+def lsr_c : dimension α ⇒ word α → ℤ → word α × word 1 where
+  lsr_c x shift =
+    (x >> natural_part shift,
+     if 0 <? shift && shift ≤? of_nat (width x) then
+       (x[magnitude (shift - 1) : magnitude (shift - 1)] : word 1)
+     else
+       0)
+
+#[allow(missing_documentation)]
+def asr_c : dimension α ⇒ word α → ℕ → word α × word 1 where
+  asr_c x shift =
+    (x >>> shift,
+     if shift == 0 || width x == 0 then
+       0
+     else if width x ≤? shift then
+       (x[width x - 1 : width x - 1] : word 1)
+     else
+       (x[shift - 1 : shift - 1] : word 1))
+
+#[allow(missing_documentation)]
+def ror_c : dimension α ⇒ word α → ℤ → machine (word α × word 1) where
+  ror_c x shift =
+    (assert (0 <? shift) ≫
+     pure
+       (let m = magnitude shift mod width x in
+        let result = (x >> m) OR (x << (width x - m)) in
+        (result, (result[width x - 1 : width x - 1] : word 1))))
+
+#[allow(missing_documentation)]
+def create_acc_desc_asimd : mem_op → bool → bool → machine access_descriptor where
+  create_acc_desc_asimd memop nontemporal tagchecked =
+    (let accdesc ← new_acc_desc AccessAsimd in
+     let accdesc = with_non_temporal nontemporal accdesc in
+     let accdesc = with_access_descriptor_read (memop == MemLoad) accdesc in
+     let accdesc = with_access_descriptor_write (memop == MemStore) accdesc in
+     let accdesc = with_checks_privileged_access_never True accdesc in
+     let condition ← in_streaming_mode in
+     let accdesc = with_streaming_sve condition accdesc in
+     let condition ←
+       (if streaming_sve accdesc then
+          impdef_boolean "No tag checking of SIMD&FP loads and stores in Streaming SVE mode"
+        else
+          pure False) in
+     let accdesc =
+       (if condition then
+          with_tag_checked False accdesc
+        else
+          with_tag_checked tagchecked accdesc) in
+     let condition ←
+       (let tme ← have_tme in
+        if tme then
+          let transaction_state ← read_register transaction in pure (0 <? depth transaction_state)
+        else
+          pure False) in
+     pure (with_transactional condition accdesc))
+
+#[allow(missing_documentation)]
+def recip_estimate : ℤ → bool → machine ℤ where
+  recip_estimate a_in increasedprecision_name =
+    (let r ← (unknown : machine ℤ) in
+     if notb increasedprecision_name then
+       assert (256 ≤? a_in && a_in <? 512) ≫
+       let a = a_in ⋅ 2 + 1 in
+       let b = floored_quotient 524288 a in
+       let r = floored_quotient (b + 1) 2 in assert (256 ≤? r && r <? 512) ≫ pure r
+     else
+       assert (2048 ≤? a_in && a_in <? 4096) ≫
+       let a = a_in ⋅ 2 + 1 in
+       let real_val = (of_int 33554432 / of_int a : ℚ) in
+       let r = floor real_val in
+       let error = real_val - of_int r in
+       let round_up = 1 / 2 <? error in
+       let r = (if round_up then r + 1 else r) in assert (4096 ≤? r && r <? 8192) ≫ pure r)
+
+#[allow(missing_documentation)]
+def unsigned_recip_estimate : word 32 → machine (word 32) where
+  unsigned_recip_estimate operand =
+    (let estimate ← (unknown : machine ℤ) in
+     let increasedprecision_name ← (unknown : machine bool) in
+     assert ((32 : ℕ) == 32) ≫
+     let result ← (unknown : machine (word 32)) in
+     if notb operand[32 - 1] then
+       pure (ones : word 32)
+     else
+       let estimate ← recip_estimate (of_nat (unsigned (operand[31 : 23] : word 9))) False in
+       pure (resize ((integer_subrange estimate 0 : word 9) ∥ (zeros : word 23)) : word 32))
+
+#[allow(missing_documentation)]
+def recip_sqrt_estimate : ℤ → bool → machine ℤ where
+  recip_sqrt_estimate a_in increasedprecision_name =
+    (let round_up ← (unknown : machine bool) in
+     let r ← (unknown : machine ℤ) in
+     if notb increasedprecision_name then
+       assert (128 ≤? a_in && a_in <? 512) ≫
+       let a =
+         (if a_in <? 256 then
+            a_in ⋅ 2 + 1
+          else
+            let a = floored_quotient a_in 2 ⋅ 2 in (a + 1) ⋅ 2) in
+       let b ← while_loop (512 : ℤ) (λb. 268435456 - b)
+                 (λb. pure (a ⋅ (b + 1) ⋅ (b + 1) <? 268435456)) (λb. pure (b + 1)) in
+       let r = floored_quotient (b + 1) 2 in assert (256 ≤? r && r <? 512) ≫ pure r
+     else
+       assert (1024 ≤? a_in && a_in <? 4096) ≫
+       let real_val ← unknown_real in
+       let real_val = (if a_in <? 2048 then
+                         let a = a_in ⋅ 2 + 1 in of_int a / 2
+                       else
+                         let a = floored_quotient a_in 2 ⋅ 2 in let a = a + 1 in of_int a : ℚ) in
+       let real_val = rational_square_root real_val in
+       let real_val = real_val ⋅ of_int 140737488355328 in
+       let int_val = floor real_val in
+       let error = real_val - of_int int_val in
+       let round_up = 1 / 2 <? error in
+       let int_val = (if round_up then int_val + 1 else int_val) in
+       let real_val = (of_int (of_nat (2 ^ 65)) / of_int int_val : ℚ) in
+       let int_val = floor real_val in
+       let error = real_val - of_int int_val in
+       let round_up = 1 / 2 <? error ||
+                        error == 1 / 2 && (integer_access int_val 0 : word 1) == 1 in
+       let int_val = (if round_up then int_val + 1 else int_val) in
+       assert (4096 ≤? int_val && int_val <? 8192) ≫ pure int_val)
+
+#[allow(missing_documentation)]
+def unsigned_r_sqrt_estimate : word 32 → machine (word 32) where
+  unsigned_r_sqrt_estimate operand =
+    (let estimate ← (unknown : machine ℤ) in
+     let increasedprecision_name ← (unknown : machine bool) in
+     assert ((32 : ℕ) == 32) ≫
+     let result ← (unknown : machine (word 32)) in
+     if (operand[32 - 1 : 32 - 2] : word 2) == 0b00 then
+       pure (ones : word 32)
+     else
+       let estimate ← recip_sqrt_estimate (of_nat (unsigned (operand[31 : 23] : word 9))) False in
+       pure (resize ((integer_subrange estimate 0 : word 9) ∥ (zeros : word 23)) : word 32))
+
+#[allow(missing_documentation)]
+def sat_q : dimension α ⇒ ℤ → bool → machine (word α × bool) where
+  sat_q i is_unsigned =
+    (let result ← (unknown : machine (word α)) in
+     let sat ← (unknown : machine bool) in
+     let condition ←
+       (if is_unsigned then
+          assert (0 ≤? of_nat (width result) - 1) ≫ (unsigned_sat_q i : machine (word α × bool))
+        else
+          assert (0 ≤? of_nat (width result) - 1) ≫ (signed_sat_q i : machine (word α × bool))) in
+     pure condition)
+
+#[allow(missing_documentation)]
+def polynomial_mult : (dimension α, dimension β) ⇒ word α → word β → word (α + β) where
+  polynomial_mult op1 op2 =
+    (let result = (zeros : word (α + β)) in
+     let extended_op2 = (resize op2 : word (α + β)) in
+     foldl (λresult i. if op1[i] then result XOR (extended_op2 << i) else result) result
+       [0 ..< width op1])
+
+#[allow(missing_documentation)]
+def fp_round_with_rounding : dimension α ⇒ ℚ → word 64 → fp_rounding → machine (word (α + 1)) where
+  fp_round_with_rounding op fpcr_in rounding =
+    (fp_round_with_rounding_and_fpexc op fpcr_in rounding True : machine (word (α + 1)))
+
+#[allow(missing_documentation)]
+def fp_round : dimension α ⇒ ℚ → word 64 → machine (word (α + 1)) where
+  fp_round op fpcr =
+    (fp_round_with_rounding op fpcr (fp_rounding_mode fpcr) : machine (word (α + 1)))
+
+#[allow(missing_documentation)]
+def fixed_to_fp :
+    (dimension α, dimension β) ⇒ word α → ℤ → bool → word 64 → fp_rounding →
+    machine (word (β + 1)) where
+  fixed_to_fp op fbits is_unsigned fpcr rounding =
+    (assert
+       ((dimension_of (univ : set β) + 1 == 16 ||
+           dimension_of (univ : set β) + 1 == 32 ||
+           dimension_of (univ : set β) + 1 == 64) &&
+          (width op == 16 || width op == 32 || width op == 64)) ≫
+     let result ← (unknown : machine (word (β + 1))) in
+     assert (0 ≤? fbits && neq_any rounding FpRoundingOdd) ≫
+     let int_operand ← asl_int op is_unsigned in
+     let real_operand = (of_int int_operand / integer_power 2 fbits : ℚ) in
+     if real_operand == 0 then
+       (fp_zero 0 : machine (word (β + 1)))
+     else
+       (fp_round_with_rounding real_operand fpcr rounding : machine (word (β + 1))))
+
+#[allow(missing_documentation)]
+def fp_abs : dimension α ⇒ word (α + 1) → machine (word (α + 1)) where
+  fp_abs op =
+    function_body
+      (let fptype ← lift_exceptions (unknown : machine fp_type) in
+       lift_exceptions
+         (assert
+            (dimension_of (univ : set α) + 1 == 16 ||
+               dimension_of (univ : set α) + 1 == 32 ||
+               dimension_of (univ : set α) + 1 == 64)) ≫
+       let aarch32 ← lift_exceptions using_aarch32 in
+       when (notb aarch32)
+         (let fp ← lift_exceptions have_alt_fp in
+          when fp
+            (let fpcr ← lift_exceptions fpcr_read in
+             when (fpcr_ah fpcr)
+               (let (fptype, _, _) ← lift_exceptions (fp_unpack_with_fpexc op fpcr False) in
+                when (fptype == FpSNaN || fptype == FpQNaN) (return_early op)))) ≫
+       pure (resize ((0 : word 1) ∥ (resize op : word α)) : word (α + 1)))
+
+#[allow(missing_documentation)]
+def fp_process_na_n : dimension α ⇒ fp_type → word α → word 64 → machine (word α) where
+  fp_process_na_n fptype op fpcr = fp_process_na_n_with_fpexc fptype op fpcr True
+
+#[allow(missing_documentation)]
+def fp_compare : dimension α ⇒ word α → word α → bool → word 64 → machine (word 4) where
+  fp_compare op1 op2 signal_nans fpcr =
+    (let sign1 ← (unknown : machine (word 1)) in
+     let sign2 ← (unknown : machine (word 1)) in
+     let type1 ← (unknown : machine fp_type) in
+     let type2 ← (unknown : machine fp_type) in
+     let value1_name ← unknown_real in
+     let value2_name ← unknown_real in
+     assert (width op1 == 16 || width op1 == 32 || width op1 == 64) ≫
+     let fp_unpack_value ← fp_unpack op1 fpcr in
+     let (type1, sign1, value1_name) = fp_unpack_value in
+     let fp_unpack ← fp_unpack op2 fpcr in
+     let (type2, sign2, value2_name) = fp_unpack in
+     let result ← (unknown : machine (word 4)) in
+     if type1 == FpSNaN || type1 == FpQNaN || type2 == FpSNaN || type2 == FpQNaN then
+       when (type1 == FpSNaN || type2 == FpSNaN || signal_nans)
+         (fp_process_exception FpExcInvalidOp fpcr) ≫
+       pure (0b0011 : word 4)
+     else
+       let result = (if value1_name == value2_name then
+                       0b0110
+                     else if value1_name <? value2_name then
+                       0b1000
+                     else
+                       0b0010 : word 4) in
+       fp_process_denorms type1 type2 (of_nat (width op1)) fpcr ≫ pure result)
+
+#[allow(missing_documentation)]
+def fp_compare_eq : dimension α ⇒ word α → word α → word 64 → machine bool where
+  fp_compare_eq op1 op2 fpcr =
+    (let sign1 ← (unknown : machine (word 1)) in
+     let sign2 ← (unknown : machine (word 1)) in
+     let type1 ← (unknown : machine fp_type) in
+     let type2 ← (unknown : machine fp_type) in
+     let value1_name ← unknown_real in
+     let value2_name ← unknown_real in
+     assert (width op1 == 16 || width op1 == 32 || width op1 == 64) ≫
+     let fp_unpack_value ← fp_unpack op1 fpcr in
+     let (type1, sign1, value1_name) = fp_unpack_value in
+     let fp_unpack ← fp_unpack op2 fpcr in
+     let (type2, sign2, value2_name) = fp_unpack in
+     let result ← (unknown : machine bool) in
+     if type1 == FpSNaN || type1 == FpQNaN || type2 == FpSNaN || type2 == FpQNaN then
+       when (type1 == FpSNaN || type2 == FpSNaN) (fp_process_exception FpExcInvalidOp fpcr) ≫
+       pure False
+     else
+       let result = value1_name == value2_name in
+       fp_process_denorms type1 type2 (of_nat (width op1)) fpcr ≫ pure result)
+
+#[allow(missing_documentation)]
+def fp_compare_ge : dimension α ⇒ word α → word α → word 64 → machine bool where
+  fp_compare_ge op1 op2 fpcr =
+    (let sign1 ← (unknown : machine (word 1)) in
+     let sign2 ← (unknown : machine (word 1)) in
+     let type1 ← (unknown : machine fp_type) in
+     let type2 ← (unknown : machine fp_type) in
+     let value1_name ← unknown_real in
+     let value2_name ← unknown_real in
+     assert (width op1 == 16 || width op1 == 32 || width op1 == 64) ≫
+     let fp_unpack_value ← fp_unpack op1 fpcr in
+     let (type1, sign1, value1_name) = fp_unpack_value in
+     let fp_unpack ← fp_unpack op2 fpcr in
+     let (type2, sign2, value2_name) = fp_unpack in
+     let result ← (unknown : machine bool) in
+     if type1 == FpSNaN || type1 == FpQNaN || type2 == FpSNaN || type2 == FpQNaN then
+       fp_process_exception FpExcInvalidOp fpcr ≫ pure False
+     else
+       let result = value2_name ≤? value1_name in
+       fp_process_denorms type1 type2 (of_nat (width op1)) fpcr ≫ pure result)
+
+#[allow(missing_documentation)]
+def fp_compare_gt : dimension α ⇒ word α → word α → word 64 → machine bool where
+  fp_compare_gt op1 op2 fpcr =
+    (let sign1 ← (unknown : machine (word 1)) in
+     let sign2 ← (unknown : machine (word 1)) in
+     let type1 ← (unknown : machine fp_type) in
+     let type2 ← (unknown : machine fp_type) in
+     let value1_name ← unknown_real in
+     let value2_name ← unknown_real in
+     assert (width op1 == 16 || width op1 == 32 || width op1 == 64) ≫
+     let fp_unpack_value ← fp_unpack op1 fpcr in
+     let (type1, sign1, value1_name) = fp_unpack_value in
+     let fp_unpack ← fp_unpack op2 fpcr in
+     let (type2, sign2, value2_name) = fp_unpack in
+     let result ← (unknown : machine bool) in
+     if type1 == FpSNaN || type1 == FpQNaN || type2 == FpSNaN || type2 == FpQNaN then
+       fp_process_exception FpExcInvalidOp fpcr ≫ pure False
+     else
+       let result = value2_name <? value1_name in
+       fp_process_denorms type1 type2 (of_nat (width op1)) fpcr ≫ pure result)
+
+#[allow(missing_documentation)]
+def fp_convert_na_n : (dimension α, dimension β) ⇒ word α → machine (word β) where
+  fp_convert_na_n op =
+    (assert
+       ((width op == 16 || width op == 32 || width op == 64) &&
+          (dimension_of (univ : set β) == 16 ||
+             dimension_of (univ : set β) == 32 ||
+             dimension_of (univ : set β) == 64)) ≫
+     let result ← (unknown : machine (word β)) in
+     let frac ← (unknown : machine (word 51)) in
+     pure
+       (let sign = (op[width op - 1 : width op - 1] : word 1) in
+        let frac = (case width op of
+                      64 ⇒ op[50 : 0] |
+                      32 ⇒ resize ((op[21 : 0] : word 22) ∥ (zeros : word 29)) |
+                      16 ⇒ resize ((op[8 : 0] : word 9) ∥ (zeros : word 42)) |
+                      _ ⇒ frac : word 51) in
+        (case width result of
+           64 ⇒ resize (sign ∥ (ones : word 12) ∥ frac) |
+           32 ⇒ resize (sign ∥ (ones : word 9) ∥ (frac[50 : 29] : word 22)) |
+           16 ⇒ resize (sign ∥ (ones : word 6) ∥ (frac[50 : 42] : word 9)) |
+           _ ⇒ result : word β)))
+
+#[allow(missing_documentation)]
+def fp_process_denorm : fp_type → ℤ → word 64 → machine unit where
+  fp_process_denorm fptype n fpcr =
+    (let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     when (altfp && n ≠? 16 && fptype == FpDenormal) (fp_process_exception FpExcInputDenorm fpcr))
+
+#[allow(missing_documentation)]
+def fp_round_cv : dimension α ⇒ ℚ → word 64 → fp_rounding → machine (word (α + 1)) where
+  fp_round_cv op fpcr_in rounding =
+    (let fpcr = fpcr_in[19 := False] in
+     (fp_round_base op fpcr rounding False True : machine (word (α + 1))))
+
+#[allow(missing_documentation)]
+def fp_unpack_cv : dimension α ⇒ word α → word 64 → machine (fp_type × word 1 × ℚ) where
+  fp_unpack_cv fpval fpcr_in =
+    (let fp_type ← (unknown : machine fp_type) in
+     let sign ← (unknown : machine (word 1)) in
+     let value ← unknown_real in let fpcr = fpcr_in[19 := False] in fp_unpack_base fpval fpcr True)
+
+#[allow(missing_documentation)]
+def fp_convert :
+    (dimension α, dimension β) ⇒ word α → word 64 → fp_rounding → machine (word (β + 1)) where
+  fp_convert op fpcr rounding =
+    (let fptype ← (unknown : machine fp_type) in
+     let sign ← (unknown : machine (word 1)) in
+     let value ← unknown_real in
+     assert
+       ((dimension_of (univ : set β) + 1 == 16 ||
+           dimension_of (univ : set β) + 1 == 32 ||
+           dimension_of (univ : set β) + 1 == 64) &&
+          (width op == 16 || width op == 32 || width op == 64)) ≫
+     let result ← (unknown : machine (word (β + 1))) in
+     let fp_unpack_cv ← fp_unpack_cv op fpcr in
+     let (fptype, sign, value) = fp_unpack_cv in
+     let alt_hp = dimension_of (univ : set β) + 1 == 16 && fpcr_ahp fpcr in
+     if fptype == FpSNaN || fptype == FpQNaN then
+       let result ←
+         (if alt_hp then
+            (fp_zero sign : machine (word (β + 1)))
+          else if fpcr_dn fpcr then
+            (fp_default_na_n_with_fpcr fpcr : machine (word (β + 1)))
+          else
+            (fp_convert_na_n op : machine (word (β + 1)))) in
+       when (fptype == FpSNaN || alt_hp) (fp_process_exception FpExcInvalidOp fpcr) ≫ pure result
+     else if fptype == FpInfinity then
+       if alt_hp then
+         let result = (resize (sign ∥ (ones : word β)) : word (β + 1)) in
+         fp_process_exception FpExcInvalidOp fpcr ≫ pure result
+       else
+         (fp_infinity sign : machine (word (β + 1)))
+     else if fptype == FpZero then
+       (fp_zero sign : machine (word (β + 1)))
+     else
+       let fp_round_cv ← (fp_round_cv value fpcr rounding : machine (word (β + 1))) in
+       fp_process_denorm fptype (of_nat (width op)) fpcr ≫ pure fp_round_cv)
+
+#[allow(missing_documentation)]
+def fp_convert_without_rounding :
+    (dimension α, dimension β) ⇒ word α → word 64 → machine (word (β + 1)) where
+  fp_convert_without_rounding op fpcr =
+    (fp_convert op fpcr (fp_rounding_mode fpcr) : machine (word (β + 1)))
+
+#[allow(missing_documentation)]
+def fp_div : dimension α ⇒ word (α + 1) → word (α + 1) → word 64 → machine (word (α + 1)) where
+  fp_div op1 op2 fpcr =
+    (let done ← (unknown : machine bool) in
+     let inf1 ← (unknown : machine bool) in
+     let inf2 ← (unknown : machine bool) in
+     let result ← (unknown : machine (word (α + 1))) in
+     let sign1 ← (unknown : machine (word 1)) in
+     let sign2 ← (unknown : machine (word 1)) in
+     let type1 ← (unknown : machine fp_type) in
+     let type2 ← (unknown : machine fp_type) in
+     let value1_name ← unknown_real in
+     let value2_name ← unknown_real in
+     let zero1 ← (unknown : machine bool) in
+     let zero2 ← (unknown : machine bool) in
+     assert
+       (dimension_of (univ : set α) + 1 == 16 ||
+          dimension_of (univ : set α) + 1 == 32 ||
+          dimension_of (univ : set α) + 1 == 64) ≫
+     let fp_unpack_value ← fp_unpack op1 fpcr in
+     let (type1, sign1, value1_name) = fp_unpack_value in
+     let fp_unpack ← fp_unpack op2 fpcr in
+     let (type2, sign2, value2_name) = fp_unpack in
+     let fp_process_na_ns ← fp_process_na_ns type1 type2 op1 op2 fpcr in
+     let (done, result) = fp_process_na_ns in
+     if notb done then
+       let inf1 = type1 == FpInfinity in
+       let inf2 = type2 == FpInfinity in
+       let zero1 = type1 == FpZero in
+       let zero2 = type2 == FpZero in
+       let result ←
+         (if inf1 && inf2 || zero1 && zero2 then
+            let fp_default_na_n_with_fpcr ←
+              (fp_default_na_n_with_fpcr fpcr : machine (word (α + 1))) in
+            fp_process_exception FpExcInvalidOp fpcr ≫ pure fp_default_na_n_with_fpcr
+          else if inf1 || zero2 then
+            let fp_infinity ← (fp_infinity (sign1 XOR sign2) : machine (word (α + 1))) in
+            when (notb inf1) (fp_process_exception FpExcDivideByZero fpcr) ≫ pure fp_infinity
+          else if zero1 || inf2 then
+            (fp_zero (sign1 XOR sign2) : machine (word (α + 1)))
+          else
+            (fp_round (value1_name / value2_name) fpcr : machine (word (α + 1)))) in
+       when (notb zero2)
+         (fp_process_denorms type1 type2 (of_nat (dimension_of (univ : set α) + 1)) fpcr) ≫
+       pure result
+     else
+       pure result)
+
+#[allow(missing_documentation)]
+def fp_max : dimension α ⇒ word (α + 1) → word (α + 1) → word 64 → machine (word (α + 1)) where
+  fp_max op1 op2 fpcr =
+    (let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     fp_max_with_altfp op1 op2 fpcr altfp)
+
+#[allow(missing_documentation)]
+def fp_min : dimension α ⇒ word (α + 1) → word (α + 1) → word 64 → machine (word (α + 1)) where
+  fp_min op1 op2 fpcr =
+    (let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     fp_min_with_altfp op1 op2 fpcr altfp)
+
+#[allow(missing_documentation)]
+def fp_mul : dimension α ⇒ word (α + 1) → word (α + 1) → word 64 → machine (word (α + 1)) where
+  fp_mul op1 op2 fpcr =
+    (let done ← (unknown : machine bool) in
+     let inf1 ← (unknown : machine bool) in
+     let inf2 ← (unknown : machine bool) in
+     let result ← (unknown : machine (word (α + 1))) in
+     let sign1 ← (unknown : machine (word 1)) in
+     let sign2 ← (unknown : machine (word 1)) in
+     let type1 ← (unknown : machine fp_type) in
+     let type2 ← (unknown : machine fp_type) in
+     let value1_name ← unknown_real in
+     let value2_name ← unknown_real in
+     let zero1 ← (unknown : machine bool) in
+     let zero2 ← (unknown : machine bool) in
+     assert
+       (dimension_of (univ : set α) + 1 == 16 ||
+          dimension_of (univ : set α) + 1 == 32 ||
+          dimension_of (univ : set α) + 1 == 64) ≫
+     let fp_unpack_value ← fp_unpack op1 fpcr in
+     let (type1, sign1, value1_name) = fp_unpack_value in
+     let fp_unpack ← fp_unpack op2 fpcr in
+     let (type2, sign2, value2_name) = fp_unpack in
+     let fp_process_na_ns ← fp_process_na_ns type1 type2 op1 op2 fpcr in
+     let (done, result) = fp_process_na_ns in
+     if notb done then
+       let inf1 = type1 == FpInfinity in
+       let inf2 = type2 == FpInfinity in
+       let zero1 = type1 == FpZero in
+       let zero2 = type2 == FpZero in
+       let result ←
+         (if inf1 && zero2 || zero1 && inf2 then
+            let fp_default_na_n_with_fpcr ←
+              (fp_default_na_n_with_fpcr fpcr : machine (word (α + 1))) in
+            fp_process_exception FpExcInvalidOp fpcr ≫ pure fp_default_na_n_with_fpcr
+          else if inf1 || inf2 then
+            (fp_infinity (sign1 XOR sign2) : machine (word (α + 1)))
+          else if zero1 || zero2 then
+            (fp_zero (sign1 XOR sign2) : machine (word (α + 1)))
+          else
+            (fp_round (value1_name ⋅ value2_name) fpcr : machine (word (α + 1)))) in
+       fp_process_denorms type1 type2 (of_nat (dimension_of (univ : set α) + 1)) fpcr ≫ pure result
+     else
+       pure result)
+
+#[allow(missing_documentation)]
+def fp_process_denorms3 : fp_type → fp_type → fp_type → ℤ → word 64 → machine unit where
+  fp_process_denorms3 type1 type2 type3 n fpcr =
+    (let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     when (altfp && n ≠? 16 && (type1 == FpDenormal || type2 == FpDenormal || type3 == FpDenormal))
+       (fp_process_exception FpExcInputDenorm fpcr))
+
+#[allow(missing_documentation)]
+def fp_process_na_ns3 :
+    dimension α ⇒ fp_type → fp_type → fp_type → word α → word α → word α → word 64 → bool →
+    machine (bool × word α) where
+  fp_process_na_ns3 type1 type2 type3 op1 op2 op3 fpcr fpexc =
+    (assert (width op1 == 16 || width op1 == 32 || width op1 == 64) ≫
+     let result ← (unknown : machine (word α)) in
+     let op1_nan = type1 == FpSNaN || type1 == FpQNaN in
+     let op2_nan = type2 == FpSNaN || type2 == FpQNaN in
+     let op3_nan = type3 == FpSNaN || type3 == FpQNaN in
+     let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     let type_nan ← (unknown : machine fp_type) in
+     let type_nan =
+       (if altfp then
+          if type1 == FpSNaN || type2 == FpSNaN || type3 == FpSNaN then FpSNaN else FpQNaN
+        else
+          type_nan) in
+     let done ← (unknown : machine bool) in
+     if altfp && op1_nan && op2_nan && op3_nan then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type_nan op2 fpcr fpexc in
+       pure (True, fp_process_na_n_with_fpexc)
+     else if altfp && op2_nan && (op1_nan || op3_nan) then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type_nan op2 fpcr fpexc in
+       pure (True, fp_process_na_n_with_fpexc)
+     else if altfp && op3_nan && op1_nan then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type_nan op3 fpcr fpexc in
+       pure (True, fp_process_na_n_with_fpexc)
+     else if type1 == FpSNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type1 op1 fpcr fpexc in
+       pure (True, fp_process_na_n_with_fpexc)
+     else if type2 == FpSNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type2 op2 fpcr fpexc in
+       pure (True, fp_process_na_n_with_fpexc)
+     else if type3 == FpSNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type3 op3 fpcr fpexc in
+       pure (True, fp_process_na_n_with_fpexc)
+     else if type1 == FpQNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type1 op1 fpcr fpexc in
+       pure (True, fp_process_na_n_with_fpexc)
+     else if type2 == FpQNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type2 op2 fpcr fpexc in
+       pure (True, fp_process_na_n_with_fpexc)
+     else if type3 == FpQNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type3 op3 fpcr fpexc in
+       pure (True, fp_process_na_n_with_fpexc)
+     else
+       pure (False, (zeros : word α)))
+
+#[allow(missing_documentation)]
+def fp_mul_add_with_fpexc :
+    dimension α ⇒ word (α + 1) → word (α + 1) → word (α + 1) → word 64 → bool →
+    machine (word (α + 1)) where
+  fp_mul_add_with_fpexc addend op1 op2 fpcr fpexc =
+    (let done ← (unknown : machine bool) in
+     let inf_a ← (unknown : machine bool) in
+     let inf_p ← (unknown : machine bool) in
+     let invalidop ← (unknown : machine bool) in
+     let result ← (unknown : machine (word (α + 1))) in
+     let result_sign ← (unknown : machine (word 1)) in
+     let result_value ← unknown_real in
+     let sign1 ← (unknown : machine (word 1)) in
+     let sign2 ← (unknown : machine (word 1)) in
+     let sign_a ← (unknown : machine (word 1)) in
+     let sign_p ← (unknown : machine (word 1)) in
+     let type1 ← (unknown : machine fp_type) in
+     let type2 ← (unknown : machine fp_type) in
+     let type_a ← (unknown : machine fp_type) in
+     let value1_name ← unknown_real in
+     let value2_name ← unknown_real in
+     let value_a_name ← unknown_real in
+     let zero_a ← (unknown : machine bool) in
+     let zero_p ← (unknown : machine bool) in
+     assert
+       (dimension_of (univ : set α) + 1 == 16 ||
+          dimension_of (univ : set α) + 1 == 32 ||
+          dimension_of (univ : set α) + 1 == 64) ≫
+     let fp_unpack_with_fpexc_value ← fp_unpack_with_fpexc addend fpcr fpexc in
+     let (type_a, sign_a, value_a_name) = fp_unpack_with_fpexc_value in
+     let fp_unpack_with_fpexc_value ← fp_unpack_with_fpexc op1 fpcr fpexc in
+     let (type1, sign1, value1_name) = fp_unpack_with_fpexc_value in
+     let fp_unpack_with_fpexc ← fp_unpack_with_fpexc op2 fpcr fpexc in
+     let (type2, sign2, value2_name) = fp_unpack_with_fpexc in
+     let rounding = fp_rounding_mode fpcr in
+     let inf1 = type1 == FpInfinity in
+     let zero1 = type1 == FpZero in
+     let inf2 = type2 == FpInfinity in
+     let zero2 = type2 == FpZero in
+     let fp_process_na_ns3 ← fp_process_na_ns3 type_a type1 type2 addend op1 op2 fpcr fpexc in
+     let (done, result) = fp_process_na_ns3 in
+     let condition ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     let result ←
+       (if notb condition then
+          if type_a == FpQNaN && (inf1 && zero2 || zero1 && inf2) then
+            let fp_default_na_n_with_fpcr ←
+              (fp_default_na_n_with_fpcr fpcr : machine (word (α + 1))) in
+            when fpexc (fp_process_exception FpExcInvalidOp fpcr) ≫ pure fp_default_na_n_with_fpcr
+          else
+            pure result
+        else
+          pure result) in
+     if notb done then
+       let inf_a = type_a == FpInfinity in
+       let zero_a = type_a == FpZero in
+       let sign_p = sign1 XOR sign2 in
+       let inf_p = inf1 || inf2 in
+       let zero_p = zero1 || zero2 in
+       let invalidop = inf1 && zero2 || zero1 && inf2 || inf_a && inf_p && sign_a ≠? sign_p in
+       let result ←
+         (if invalidop then
+            let fp_default_na_n_with_fpcr ←
+              (fp_default_na_n_with_fpcr fpcr : machine (word (α + 1))) in
+            when fpexc (fp_process_exception FpExcInvalidOp fpcr) ≫ pure fp_default_na_n_with_fpcr
+          else if inf_a && sign_a == 0 || inf_p && sign_p == 0 then
+            (fp_infinity 0 : machine (word (α + 1)))
+          else if inf_a && sign_a == 1 || inf_p && sign_p == 1 then
+            (fp_infinity 1 : machine (word (α + 1)))
+          else if zero_a && zero_p && sign_a == sign_p then
+            (fp_zero sign_a : machine (word (α + 1)))
+          else
+            let result_value = value_a_name + value1_name ⋅ value2_name in
+            if result_value == 0 then
+              let result_sign = (if rounding == FpRoundingNeginf then 1 else 0 : word 1) in
+              (fp_zero result_sign : machine (word (α + 1)))
+            else
+              (fp_round_with_rounding_and_fpexc result_value fpcr rounding
+                 fpexc : machine (word (α + 1)))) in
+       when (notb invalidop && fpexc)
+         (fp_process_denorms3 type_a type1 type2 (of_nat (dimension_of (univ : set α) + 1)) fpcr) ≫
+       pure result
+     else
+       pure result)
+
+#[allow(missing_documentation)]
+def fp_mul_add :
+    dimension α ⇒ word (α + 1) → word (α + 1) → word (α + 1) → word 64 →
+    machine (word (α + 1)) where
+  fp_mul_add addend op1 op2 fpcr = fp_mul_add_with_fpexc addend op1 op2 fpcr True
+
+#[allow(missing_documentation)]
+def fp_two : dimension α ⇒ word 1 → machine (word α) where
+  fp_two sign =
+    (assert
+       (dimension_of (univ : set α) == 16 ||
+          dimension_of (univ : set α) == 32 ||
+          dimension_of (univ : set α) == 64) ≫
+     pure
+       (if dimension_of (univ : set α) == 16 then
+          let f = dimension_of (univ : set α) - (5 + 1) in
+          let exp = (resize ((1 : word 1) ∥ (zeros : word 4)) : word 5) in
+          let frac = (zeros : word α) in
+          ((resize sign << (f + 5)) OR (resize exp << f) OR frac : word α)
+        else if dimension_of (univ : set α) == 32 then
+          let f = dimension_of (univ : set α) - (8 + 1) in
+          let exp = (resize ((1 : word 1) ∥ (zeros : word 7)) : word 8) in
+          let frac = (zeros : word α) in
+          ((resize sign << (f + 8)) OR (resize exp << f) OR frac : word α)
+        else
+          let f = dimension_of (univ : set α) - (11 + 1) in
+          let exp = (resize ((1 : word 1) ∥ (zeros : word 10)) : word 11) in
+          let frac = (zeros : word α) in
+          ((resize sign << (f + 11)) OR (resize exp << f) OR frac : word α)))
+
+#[allow(missing_documentation)]
+def fp_two_bounded : dimension α ⇒ ℕ → word 1 → machine (word α) where
+  fp_two_bounded size_n sign =
+    (assert (size_n == 16 || size_n == 32 || size_n == 64) ≫
+     pure
+       (if size_n == 16 then
+          let f = size_n - (5 + 1) in
+          let exp = (resize ((1 : word 1) ∥ (zeros : word 4)) : word 5) in
+          let frac = (zeros : word α) in
+          ((resize sign << (f + 5)) OR (resize exp << f) OR frac : word α)
+        else if size_n == 32 then
+          let f = size_n - (8 + 1) in
+          let exp = (resize ((1 : word 1) ∥ (zeros : word 7)) : word 8) in
+          let frac = (zeros : word α) in
+          ((resize sign << (f + 8)) OR (resize exp << f) OR frac : word α)
+        else
+          let f = size_n - (11 + 1) in
+          let exp = (resize ((1 : word 1) ∥ (zeros : word 10)) : word 11) in
+          let frac = (zeros : word α) in
+          ((resize sign << (f + 11)) OR (resize exp << f) OR frac : word α)))
+
+#[allow(missing_documentation)]
+def fp_process_na_ns3h :
+    dimension α ⇒ fp_type → fp_type → fp_type → word (2 × α) → word α → word α → word 64 → bool →
+    machine (bool × word (2 × α)) where
+  fp_process_na_ns3h type1 type2 type3 op1 op2 op3 fpcr fpexc =
+    (assert (2 ⋅ dimension_of (univ : set α) == 32 || 2 ⋅ dimension_of (univ : set α) == 64) ≫
+     let result ← (unknown : machine (word (2 × α))) in
+     let type_nan ← (unknown : machine fp_type) in
+     let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     let op1_nan = type1 == FpSNaN || type1 == FpQNaN in
+     let op2_nan = type2 == FpSNaN || type2 == FpQNaN in
+     let op3_nan = type3 == FpSNaN || type3 == FpQNaN in
+     let type_nan =
+       (if altfp then
+          if type1 == FpSNaN || type2 == FpSNaN || type3 == FpSNaN then FpSNaN else FpQNaN
+        else
+          type_nan) in
+     let done ← (unknown : machine bool) in
+     if altfp && op1_nan && op2_nan && op3_nan then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type_nan op2 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n
+                                fp_process_na_n_with_fpexc : machine (word (2 × α))) in
+       pure (True, fp_convert_na_n)
+     else if altfp && op2_nan && (op1_nan || op3_nan) then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type_nan op2 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n
+                                fp_process_na_n_with_fpexc : machine (word (2 × α))) in
+       pure (True, fp_convert_na_n)
+     else if altfp && op3_nan && op1_nan then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type_nan op3 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n
+                                fp_process_na_n_with_fpexc : machine (word (2 × α))) in
+       pure (True, fp_convert_na_n)
+     else if type1 == FpSNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type1 op1 fpcr fpexc in
+       pure (True, fp_process_na_n_with_fpexc)
+     else if type2 == FpSNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type2 op2 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n
+                                fp_process_na_n_with_fpexc : machine (word (2 × α))) in
+       pure (True, fp_convert_na_n)
+     else if type3 == FpSNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type3 op3 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n
+                                fp_process_na_n_with_fpexc : machine (word (2 × α))) in
+       pure (True, fp_convert_na_n)
+     else if type1 == FpQNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type1 op1 fpcr fpexc in
+       pure (True, fp_process_na_n_with_fpexc)
+     else if type2 == FpQNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type2 op2 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n
+                                fp_process_na_n_with_fpexc : machine (word (2 × α))) in
+       pure (True, fp_convert_na_n)
+     else if type3 == FpQNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type3 op3 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n
+                                fp_process_na_n_with_fpexc : machine (word (2 × α))) in
+       pure (True, fp_convert_na_n)
+     else
+       pure (False, (zeros : word (2 × α))))
+
+#[allow(missing_documentation)]
+def fp_mul_add_h_with_fpexc : word 32 → word 16 → word 16 → word 64 → bool → machine (word 32) where
+  fp_mul_add_h_with_fpexc addend op1 op2 fpcr fpexc =
+    (let done ← (unknown : machine bool) in
+     let inf_a ← (unknown : machine bool) in
+     let inf_p ← (unknown : machine bool) in
+     let invalidop ← (unknown : machine bool) in
+     let result ← (unknown : machine (word 32)) in
+     let result_sign ← (unknown : machine (word 1)) in
+     let result_value ← unknown_real in
+     let sign1 ← (unknown : machine (word 1)) in
+     let sign2 ← (unknown : machine (word 1)) in
+     let sign_a ← (unknown : machine (word 1)) in
+     let sign_p ← (unknown : machine (word 1)) in
+     let type1 ← (unknown : machine fp_type) in
+     let type2 ← (unknown : machine fp_type) in
+     let type_a ← (unknown : machine fp_type) in
+     let value1_name ← unknown_real in
+     let value2_name ← unknown_real in
+     let value_a_name ← unknown_real in
+     let zero_a ← (unknown : machine bool) in
+     let zero_p ← (unknown : machine bool) in
+     assert ((32 : ℕ) == 32) ≫
+     let rounding = fp_rounding_mode fpcr in
+     let fp_unpack_with_fpexc_value ← fp_unpack_with_fpexc addend fpcr fpexc in
+     let (type_a, sign_a, value_a_name) = fp_unpack_with_fpexc_value in
+     let fp_unpack_with_fpexc_value ← fp_unpack_with_fpexc op1 fpcr fpexc in
+     let (type1, sign1, value1_name) = fp_unpack_with_fpexc_value in
+     let fp_unpack_with_fpexc ← fp_unpack_with_fpexc op2 fpcr fpexc in
+     let (type2, sign2, value2_name) = fp_unpack_with_fpexc in
+     let inf1 = type1 == FpInfinity in
+     let zero1 = type1 == FpZero in
+     let inf2 = type2 == FpInfinity in
+     let zero2 = type2 == FpZero in
+     let fp_process_na_ns3h ←
+       (let (result_1, result_2) ←
+          fp_process_na_ns3h type_a type1 type2 (resize addend : word (2 × 16)) op1 op2 fpcr
+            fpexc in
+        pure (result_1, (resize result_2 : word 32))) in
+     let (done, result) = fp_process_na_ns3h in
+     let condition ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     let result ← (if notb condition then
+                     if type_a == FpQNaN && (inf1 && zero2 || zero1 && inf2) then
+                       let fp_default_na_n_with_fpcr ←
+                         (fp_default_na_n_with_fpcr fpcr : machine (word 32)) in
+                       when fpexc (fp_process_exception FpExcInvalidOp fpcr) ≫
+                       pure fp_default_na_n_with_fpcr
+                     else
+                       pure result
+                   else
+                     pure result : machine (word 32)) in
+     if notb done then
+       let inf_a = type_a == FpInfinity in
+       let zero_a = type_a == FpZero in
+       let sign_p = sign1 XOR sign2 in
+       let inf_p = inf1 || inf2 in
+       let zero_p = zero1 || zero2 in
+       let invalidop = inf1 && zero2 || zero1 && inf2 || inf_a && inf_p && sign_a ≠? sign_p in
+       let result ← (if invalidop then
+                       let fp_default_na_n_with_fpcr ←
+                         (fp_default_na_n_with_fpcr fpcr : machine (word 32)) in
+                       when fpexc (fp_process_exception FpExcInvalidOp fpcr) ≫
+                       pure fp_default_na_n_with_fpcr
+                     else if inf_a && sign_a == 0 || inf_p && sign_p == 0 then
+                       (fp_infinity 0 : machine (word 32))
+                     else if inf_a && sign_a == 1 || inf_p && sign_p == 1 then
+                       (fp_infinity 1 : machine (word 32))
+                     else if zero_a && zero_p && sign_a == sign_p then
+                       (fp_zero sign_a : machine (word 32))
+                     else
+                       let result_value = value_a_name + value1_name ⋅ value2_name in
+                       if result_value == 0 then
+                         let result_sign =
+                           (if rounding == FpRoundingNeginf then 1 else 0 : word 1) in
+                         (fp_zero result_sign : machine (word 32))
+                       else
+                         let result_word ←
+                           (fp_round_with_rounding_and_fpexc result_value
+                              fpcr rounding fpexc : machine (word (31 + 1))) in
+                         pure (resize result_word : word 32) : machine (word 32)) in
+       when (notb invalidop && fpexc) (fp_process_denorm type_a 32 fpcr) ≫ pure result
+     else
+       pure result)
+
+#[allow(missing_documentation)]
+def fp_mul_add_h : word 32 → word 16 → word 16 → word 64 → machine (word 32) where
+  fp_mul_add_h addend op1 op2 fpcr = fp_mul_add_h_with_fpexc addend op1 op2 fpcr True
+
+#[allow(missing_documentation)]
+def fp_neg : dimension α ⇒ word (α + 1) → machine (word (α + 1)) where
+  fp_neg op =
+    function_body
+      (let fptype ← lift_exceptions (unknown : machine fp_type) in
+       lift_exceptions
+         (assert
+            (dimension_of (univ : set α) + 1 == 16 ||
+               dimension_of (univ : set α) + 1 == 32 ||
+               dimension_of (univ : set α) + 1 == 64)) ≫
+       let aarch32 ← lift_exceptions using_aarch32 in
+       when (notb aarch32)
+         (let fp ← lift_exceptions have_alt_fp in
+          when fp
+            (let fpcr ← lift_exceptions fpcr_read in
+             when (fpcr_ah fpcr)
+               (let (fptype, _, _) ← lift_exceptions (fp_unpack_with_fpexc op fpcr False) in
+                when (fptype == FpSNaN || fptype == FpQNaN) (return_early op)))) ≫
+       pure
+         (resize
+            (NOT (op[(dimension_of (univ : set α) + 1) - 1 : (dimension_of (univ : set α) + 1) - 1] : word 1) ∥
+               (resize op : word α)) : word (α + 1)))
+
+#[allow(missing_documentation)]
+def fp_recip_estimate : dimension α ⇒ word (α + 11) → word 64 → machine (word (α + 11)) where
+  fp_recip_estimate operand fpcr_in =
+    (let estimate ← (unknown : machine ℤ) in
+     let fptype ← (unknown : machine fp_type) in
+     let sign ← (unknown : machine (word 1)) in
+     let value ← unknown_real in
+     assert
+       (dimension_of (univ : set α) + 11 == 16 ||
+          dimension_of (univ : set α) + 11 == 32 ||
+          dimension_of (univ : set α) + 11 == 64) ≫
+     let result ← (unknown : machine (word (α + 11))) in
+     let overflow_to_inf ← (unknown : machine bool) in
+     let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr_in)
+        else
+          pure False) in
+     let fpexc = notb altfp in
+     let fpcr =
+       (if altfp then
+          let fpcr = fpcr_in[0 := (0b11 : word 2)[1]] in fpcr[24 := (0b11 : word 2)[0]]
+        else
+          fpcr_in) in
+     let fpcr = (if altfp then fpcr[23 : 22 := (0b00 : word 2)] else fpcr) in
+     let fp_unpack_with_fpexc ← fp_unpack_with_fpexc operand fpcr fpexc in
+     let (fptype, sign, value) = fp_unpack_with_fpexc in
+     let rounding = fp_rounding_mode fpcr in
+     if fptype == FpSNaN || fptype == FpQNaN then
+       fp_process_na_n_with_fpexc fptype operand fpcr fpexc
+     else if fptype == FpInfinity then
+       (fp_zero sign : machine (word (α + 11)))
+     else if fptype == FpZero then
+       let fp_infinity ← (fp_infinity sign : machine (word (α + 11))) in
+       when fpexc (fp_process_exception FpExcDivideByZero fpcr) ≫ pure fp_infinity
+     else if dimension_of (univ : set α) + 11 == 16 && |value| <? integer_power 2 (- 16) ||
+               dimension_of (univ : set α) + 11 == 32 && |value| <? integer_power 2 (- 128) ||
+               dimension_of (univ : set α) + 11 == 64 && |value| <? integer_power 2 (- 1024) then
+       let overflow_to_inf =
+         (case rounding of
+            FpRoundingTieeven ⇒ True |
+            FpRoundingPosinf ⇒ sign == 0 |
+            FpRoundingNeginf ⇒ sign == 1 |
+            FpRoundingZero ⇒ False |
+            _ ⇒ overflow_to_inf) in
+       let condition ←
+         (if overflow_to_inf then
+            (fp_infinity sign : machine (word (α + 11)))
+          else
+            (fp_max_normal sign : machine (word (α + 11)))) in
+       when fpexc
+         (fp_process_exception FpExcOverflow fpcr ≫ fp_process_exception FpExcInexact fpcr) ≫
+       pure condition
+     else if (fpcr_fz fpcr && dimension_of (univ : set α) + 11 ≠? 16 ||
+                fpcr_fz16 fpcr && dimension_of (univ : set α) + 11 == 16) &&
+               (dimension_of (univ : set α) + 11 == 16 && integer_power 2 14 ≤? |value| ||
+                  dimension_of (univ : set α) + 11 == 32 && integer_power 2 126 ≤? |value| ||
+                  dimension_of (univ : set α) + 11 == 64 && integer_power 2 1022 ≤? |value|) then
+       let fp_zero ← (fp_zero sign : machine (word (α + 11))) in
+       let aarch32 ← using_aarch32 in
+       (if aarch32 then
+          let fpscr_read_word ← fpscr_read_word in fpscr_write fpscr_read_word[3 := True]
+        else
+          when fpexc (modify_register fpsr (λfpsr. fpsr[3 := True]))) ≫
+       pure fp_zero
+     else
+       let fraction ← (unknown : machine (word 52)) in
+       let exp ← unknown in
+       let (exp, fraction) =
+         (if dimension_of (univ : set α) + 11 == 16 then
+            (of_nat (unsigned (operand[14 : 10] : word 5)),
+             (resize ((operand[9 : 0] : word 10) ∥ (zeros : word 42)) : word 52))
+          else if dimension_of (univ : set α) + 11 == 32 then
+            (of_nat (unsigned (operand[30 : 23] : word 8)),
+             (resize ((operand[22 : 0] : word 23) ∥ (zeros : word 29)) : word 52))
+          else if dimension_of (univ : set α) + 11 == 64 then
+            (of_nat (unsigned (operand[62 : 52] : word 11)), (operand[51 : 0] : word 52))
+          else
+            (exp, fraction)) in
+       let (exp, fraction) =
+         (if exp == 0 then
+            if notb fraction[51] then
+              (- 1, (resize ((fraction[49 : 0] : word 50) ∥ (0b00 : word 2)) : word 52))
+            else
+              (exp, (resize ((fraction[50 : 0] : word 51) ∥ (0 : word 1)) : word 52))
+          else
+            (exp, fraction)) in
+       let scaled ← (unknown : machine ℕ) in
+       let increasedprecision_name ←
+         (if dimension_of (univ : set α) + 11 == 32 then
+            let rpres ← have_feat_rpres in if rpres then pure altfp else pure False
+          else
+            pure False) in
+       let scaled =
+         (if notb increasedprecision_name then
+            unsigned (resize ((1 : word 1) ∥ (fraction[51 : 44] : word 8)) : word 9)
+          else
+            unsigned (resize ((1 : word 1) ∥ (fraction[51 : 41] : word 11)) : word 12)) in
+       let result_exp ← unknown in
+       let result_exp =
+         (case dimension_of (univ : set α) + 11 of
+            16 ⇒ 29 - exp |
+            32 ⇒ 253 - exp |
+            64 ⇒ 2045 - exp |
+            _ ⇒ result_exp) in
+       let estimate ← recip_estimate (of_nat scaled) increasedprecision_name in
+       pure
+         (let fraction = (if notb increasedprecision_name then
+                            resize
+                              ((integer_subrange estimate 0 : word 8) ∥
+                                 (zeros : word 44))
+                          else
+                            resize
+                              ((integer_subrange estimate 0 : word 12) ∥
+                                 (zeros : word 40)) : word 52) in
+          let (fraction, result_exp) =
+            (if result_exp == 0 then
+               ((resize ((1 : word 1) ∥ (fraction[51 : 1] : word 51)) : word 52), result_exp)
+             else if result_exp == - 1 then
+               ((resize ((0b01 : word 2) ∥ (fraction[51 : 2] : word 50)) : word 52), (0 : ℤ))
+             else
+               (fraction, result_exp)) in
+          (case dimension_of (univ : set α) + 11 of
+             16 ⇒ resize
+                    (sign ∥
+                       (integer_subrange result_exp 0 : word α) ∥
+                       (fraction[51 : 42] : word 10)) |
+             32 ⇒ resize
+                    (sign ∥
+                       (integer_subrange result_exp 0 : word 8) ∥
+                       (fraction[51 : 29] : word 23)) |
+             64 ⇒ resize
+                    (sign ∥
+                       (integer_subrange result_exp 0 : word 11) ∥
+                       (fraction[51 : 0] : word 52)) |
+             _ ⇒ result : word (α + 11))))
+
+#[allow(missing_documentation)]
+def fp_round_int :
+    dimension α ⇒ word (α + 1) → word 64 → fp_rounding → bool → machine (word (α + 1)) where
+  fp_round_int op fpcr rounding exact =
+    (let error ← unknown_real in
+     let fptype ← (unknown : machine fp_type) in
+     let int_result ← (unknown : machine ℤ) in
+     let real_result ← unknown_real in
+     let sign ← (unknown : machine (word 1)) in
+     let value ← unknown_real in
+     assert
+       (neq_any rounding FpRoundingOdd &&
+          (dimension_of (univ : set α) + 1 == 16 ||
+             dimension_of (univ : set α) + 1 == 32 ||
+             dimension_of (univ : set α) + 1 == 64)) ≫
+     let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     let fpexc = notb altfp in
+     let fp_unpack_with_fpexc ← fp_unpack_with_fpexc op fpcr fpexc in
+     let (fptype, sign, value) = fp_unpack_with_fpexc in
+     let result ← (unknown : machine (word (α + 1))) in
+     if fptype == FpSNaN || fptype == FpQNaN then
+       fp_process_na_n fptype op fpcr
+     else if fptype == FpInfinity then
+       (fp_infinity sign : machine (word (α + 1)))
+     else if fptype == FpZero then
+       (fp_zero sign : machine (word (α + 1)))
+     else
+       let int_result = floor value in
+       let error = value - of_int int_result in
+       let round_up ← (unknown : machine bool) in
+       let round_up =
+         (case rounding of
+            FpRoundingTieeven ⇒ 1 / 2 <? error ||
+                                  error == 1 / 2 && (integer_access int_result 0 : word 1) == 1 |
+            FpRoundingPosinf ⇒ neq_any error 0 |
+            FpRoundingNeginf ⇒ False |
+            FpRoundingZero ⇒ neq_any error 0 && int_result <? 0 |
+            FpRoundingTieaway ⇒ 1 / 2 <? error || error == 1 / 2 && 0 ≤? int_result |
+            _ ⇒ round_up) in
+       let int_result = (if round_up then int_result + 1 else int_result) in
+       let real_result = (of_int int_result : ℚ) in
+       let result ←
+         (if real_result == 0 then
+            (fp_zero sign : machine (word (α + 1)))
+          else
+            (fp_round_with_rounding real_result fpcr FpRoundingZero : machine (word (α + 1)))) in
+       when (neq_any error 0 && exact) (fp_process_exception FpExcInexact fpcr) ≫ pure result)
+
+#[allow(missing_documentation)]
+def fpr_sqrt_estimate : dimension α ⇒ word (α + 11) → word 64 → machine (word (α + 11)) where
+  fpr_sqrt_estimate operand fpcr_in =
+    (let estimate ← (unknown : machine ℤ) in
+     let fptype ← (unknown : machine fp_type) in
+     let sign ← (unknown : machine (word 1)) in
+     let value ← unknown_real in
+     assert
+       (dimension_of (univ : set α) + 11 == 16 ||
+          dimension_of (univ : set α) + 11 == 32 ||
+          dimension_of (univ : set α) + 11 == 64) ≫
+     let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr_in)
+        else
+          pure False) in
+     let fpexc = notb altfp in
+     let fpcr =
+       (if altfp then
+          let fpcr = fpcr_in[0 := (0b11 : word 2)[1]] in fpcr[24 := (0b11 : word 2)[0]]
+        else
+          fpcr_in) in
+     let fp_unpack_with_fpexc ← fp_unpack_with_fpexc operand fpcr fpexc in
+     let (fptype, sign, value) = fp_unpack_with_fpexc in
+     let result ← (unknown : machine (word (α + 11))) in
+     if fptype == FpSNaN || fptype == FpQNaN then
+       fp_process_na_n_with_fpexc fptype operand fpcr fpexc
+     else if fptype == FpZero then
+       let fp_infinity ← (fp_infinity sign : machine (word (α + 11))) in
+       when fpexc (fp_process_exception FpExcDivideByZero fpcr) ≫ pure fp_infinity
+     else if sign == 1 then
+       let fp_default_na_n_with_fpcr ← (fp_default_na_n_with_fpcr fpcr : machine (word (α + 11))) in
+       when fpexc (fp_process_exception FpExcInvalidOp fpcr) ≫ pure fp_default_na_n_with_fpcr
+     else if fptype == FpInfinity then
+       (fp_zero 0 : machine (word (α + 11)))
+     else
+       let fraction ← (unknown : machine (word 52)) in
+       let exp ← unknown in
+       let (exp, fraction) =
+         (if dimension_of (univ : set α) + 11 == 16 then
+            (of_nat (unsigned (operand[14 : 10] : word 5)),
+             (resize ((operand[9 : 0] : word 10) ∥ (zeros : word 42)) : word 52))
+          else if dimension_of (univ : set α) + 11 == 32 then
+            (of_nat (unsigned (operand[30 : 23] : word 8)),
+             (resize ((operand[22 : 0] : word 23) ∥ (zeros : word 29)) : word 52))
+          else if dimension_of (univ : set α) + 11 == 64 then
+            (of_nat (unsigned (operand[62 : 52] : word 11)), (operand[51 : 0] : word 52))
+          else
+            (exp, fraction)) in
+       let (exp, fraction) ←
+         (if exp == 0 then
+            let (exp, fraction) ←
+              while_loop (exp, fraction) (λ(exp, fraction). 64 + exp)
+                (λ(exp, fraction). pure (notb fraction[51]))
+                (λ(exp, fraction).
+                   pure
+                     (exp - 1, (resize ((fraction[50 : 0] : word 51) ∥ (0 : word 1)) : word 52))) in
+            pure (exp, (resize ((fraction[50 : 0] : word 51) ∥ (0 : word 1)) : word 52))
+          else
+            pure (exp, fraction)) in
+       let scaled ← (unknown : machine ℕ) in
+       let increasedprecision_name ←
+         (if dimension_of (univ : set α) + 11 == 32 then
+            let rpres ← have_feat_rpres in if rpres then pure altfp else pure False
+          else
+            pure False) in
+       let scaled =
+         (if notb increasedprecision_name then
+            if (integer_access exp 0 : word 1) == 0 then
+              unsigned (resize ((1 : word 1) ∥ (fraction[51 : 44] : word 8)) : word 9)
+            else
+              unsigned (resize ((0b01 : word 2) ∥ (fraction[51 : 45] : word 7)) : word 9)
+          else if (integer_access exp 0 : word 1) == 0 then
+            unsigned (resize ((1 : word 1) ∥ (fraction[51 : 41] : word 11)) : word 12)
+          else
+            unsigned (resize ((0b01 : word 2) ∥ (fraction[51 : 42] : word 10)) : word 12)) in
+       let result_exp ← unknown in
+       let result_exp =
+         (case dimension_of (univ : set α) + 11 of
+            16 ⇒ floored_quotient (44 - exp) 2 |
+            32 ⇒ floored_quotient (380 - exp) 2 |
+            64 ⇒ floored_quotient (3068 - exp) 2 |
+            _ ⇒ result_exp) in
+       let estimate ← recip_sqrt_estimate (of_nat scaled) increasedprecision_name in
+       pure
+         (case dimension_of (univ : set α) + 11 of
+            16 ⇒ resize
+                   ((0 : word 1) ∥
+                      (integer_subrange result_exp 0 : word α) ∥
+                      (integer_subrange estimate 0 : word 8) ∥
+                      (zeros : word 2)) |
+            32 ⇒ (if notb increasedprecision_name then
+                    resize
+                      ((0 : word 1) ∥
+                         (integer_subrange result_exp 0 : word 8) ∥
+                         (integer_subrange estimate 0 : word 8) ∥
+                         (zeros : word 15))
+                  else
+                    resize
+                      ((0 : word 1) ∥
+                         (integer_subrange result_exp 0 : word 8) ∥
+                         (integer_subrange estimate 0 : word 12) ∥
+                         (zeros : word 11))) |
+            64 ⇒ resize
+                   ((0 : word 1) ∥
+                      (integer_subrange result_exp 0 : word 11) ∥
+                      (integer_subrange estimate 0 : word 8) ∥
+                      (zeros : word 44)) |
+            _ ⇒ result : word (α + 11)))
+
+#[allow(missing_documentation)]
+def fp_sqrt : dimension α ⇒ word (α + 1) → word 64 → machine (word (α + 1)) where
+  fp_sqrt op fpcr =
+    (let fptype ← (unknown : machine fp_type) in
+     let sign ← (unknown : machine (word 1)) in
+     let value ← unknown_real in
+     assert
+       (dimension_of (univ : set α) + 1 == 16 ||
+          dimension_of (univ : set α) + 1 == 32 ||
+          dimension_of (univ : set α) + 1 == 64) ≫
+     let fp_unpack ← fp_unpack op fpcr in
+     let (fptype, sign, value) = fp_unpack in
+     let result ← (unknown : machine (word (α + 1))) in
+     if fptype == FpSNaN || fptype == FpQNaN then
+       fp_process_na_n fptype op fpcr
+     else if fptype == FpZero then
+       (fp_zero sign : machine (word (α + 1)))
+     else if fptype == FpInfinity && sign == 0 then
+       (fp_infinity sign : machine (word (α + 1)))
+     else if sign == 1 then
+       let fp_default_na_n_with_fpcr ← (fp_default_na_n_with_fpcr fpcr : machine (word (α + 1))) in
+       fp_process_exception FpExcInvalidOp fpcr ≫ pure fp_default_na_n_with_fpcr
+     else
+       let fp_round ← (fp_round (rational_square_root value) fpcr : machine (word (α + 1))) in
+       fp_process_denorm fptype (of_nat (dimension_of (univ : set α) + 1)) fpcr ≫ pure fp_round)
+
+#[allow(missing_documentation)]
+def fp_sub_with_fpexc :
+    dimension α ⇒ word (α + 1) → word (α + 1) → word 64 → bool → machine (word (α + 1)) where
+  fp_sub_with_fpexc op1 op2 fpcr fpexc =
+    (let done ← (unknown : machine bool) in
+     let inf1 ← (unknown : machine bool) in
+     let inf2 ← (unknown : machine bool) in
+     let result ← (unknown : machine (word (α + 1))) in
+     let result_sign ← (unknown : machine (word 1)) in
+     let result_value ← unknown_real in
+     let sign1 ← (unknown : machine (word 1)) in
+     let sign2 ← (unknown : machine (word 1)) in
+     let type1 ← (unknown : machine fp_type) in
+     let type2 ← (unknown : machine fp_type) in
+     let value1_name ← unknown_real in
+     let value2_name ← unknown_real in
+     let zero1 ← (unknown : machine bool) in
+     let zero2 ← (unknown : machine bool) in
+     assert
+       (dimension_of (univ : set α) + 1 == 16 ||
+          dimension_of (univ : set α) + 1 == 32 ||
+          dimension_of (univ : set α) + 1 == 64) ≫
+     let rounding = fp_rounding_mode fpcr in
+     let fp_unpack_with_fpexc_value ← fp_unpack_with_fpexc op1 fpcr fpexc in
+     let (type1, sign1, value1_name) = fp_unpack_with_fpexc_value in
+     let fp_unpack_with_fpexc ← fp_unpack_with_fpexc op2 fpcr fpexc in
+     let (type2, sign2, value2_name) = fp_unpack_with_fpexc in
+     let fp_process_na_ns_with_fpexc ← fp_process_na_ns_with_fpexc type1 type2 op1 op2 fpcr fpexc in
+     let (done, result) = fp_process_na_ns_with_fpexc in
+     if notb done then
+       let inf1 = type1 == FpInfinity in
+       let inf2 = type2 == FpInfinity in
+       let zero1 = type1 == FpZero in
+       let zero2 = type2 == FpZero in
+       let result ←
+         (if inf1 && inf2 && sign1 == sign2 then
+            let fp_default_na_n_with_fpcr ←
+              (fp_default_na_n_with_fpcr fpcr : machine (word (α + 1))) in
+            when fpexc (fp_process_exception FpExcInvalidOp fpcr) ≫ pure fp_default_na_n_with_fpcr
+          else if inf1 && sign1 == 0 || inf2 && sign2 == 1 then
+            (fp_infinity 0 : machine (word (α + 1)))
+          else if inf1 && sign1 == 1 || inf2 && sign2 == 0 then
+            (fp_infinity 1 : machine (word (α + 1)))
+          else if zero1 && zero2 && sign1 == NOT sign2 then
+            (fp_zero sign1 : machine (word (α + 1)))
+          else
+            let result_value = value1_name - value2_name in
+            if result_value == 0 then
+              let result_sign = (if rounding == FpRoundingNeginf then 1 else 0 : word 1) in
+              (fp_zero result_sign : machine (word (α + 1)))
+            else
+              (fp_round_with_rounding_and_fpexc result_value fpcr rounding
+                 fpexc : machine (word (α + 1)))) in
+       when fpexc (fp_process_denorms type1 type2 (of_nat (dimension_of (univ : set α) + 1)) fpcr) ≫
+       pure result
+     else
+       pure result)
+
+#[allow(missing_documentation)]
+def fp_sub : dimension α ⇒ word (α + 1) → word (α + 1) → word 64 → machine (word (α + 1)) where
+  fp_sub op1 op2 fpcr = fp_sub_with_fpexc op1 op2 fpcr True
+
+#[allow(missing_documentation)]
+def fp_to_fixed :
+    (dimension α, dimension β) ⇒ word α → ℤ → bool → word 64 → fp_rounding → machine (word β) where
+  fp_to_fixed op fbits is_unsigned fpcr rounding =
+    (let fptype ← (unknown : machine fp_type) in
+     let overflow ← (unknown : machine bool) in
+     let result ← (unknown : machine (word β)) in
+     let sign ← (unknown : machine (word 1)) in
+     let value ← unknown_real in
+     assert
+       ((width op == 16 || width op == 32 || width op == 64) &&
+          (width result == 16 || width result == 32 || width result == 64) &&
+          0 ≤? fbits &&
+          neq_any rounding FpRoundingOdd) ≫
+     let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     let fpexc = notb altfp in
+     let fp_unpack_with_fpexc ← fp_unpack_with_fpexc op fpcr fpexc in
+     let (fptype, sign, value) = fp_unpack_with_fpexc in
+     when (fptype == FpSNaN || fptype == FpQNaN) (fp_process_exception FpExcInvalidOp fpcr) ≫
+     let value = value ⋅ integer_power 2 fbits in
+     let int_result = floor value in
+     let error = value - of_int int_result in
+     let round_up ← (unknown : machine bool) in
+     let round_up =
+       (case rounding of
+          FpRoundingTieeven ⇒ 1 / 2 <? error ||
+                                error == 1 / 2 && (integer_access int_result 0 : word 1) == 1 |
+          FpRoundingPosinf ⇒ neq_any error 0 |
+          FpRoundingNeginf ⇒ False |
+          FpRoundingZero ⇒ neq_any error 0 && int_result <? 0 |
+          FpRoundingTieaway ⇒ 1 / 2 <? error || error == 1 / 2 && 0 ≤? int_result |
+          _ ⇒ round_up) in
+     let int_result = (if round_up then int_result + 1 else int_result) in
+     let sat_q ← (sat_q int_result is_unsigned : machine (word β × bool)) in
+     let (result_value, overflow) = sat_q in
+     (if overflow then
+        fp_process_exception FpExcInvalidOp fpcr
+      else
+        when (neq_any error 0) (fp_process_exception FpExcInexact fpcr)) ≫
+     pure result_value)
+
+#[allow(missing_documentation)]
+def fp_to_fixed_bounded :
+    (dimension α, dimension β) ⇒ ℕ → word α → ℤ → bool → word 64 → fp_rounding →
+    machine (word β) where
+  fp_to_fixed_bounded n op fbits is_unsigned fpcr rounding =
+    (let fptype ← (unknown : machine fp_type) in
+     let overflow ← (unknown : machine bool) in
+     let result ← (unknown : machine (word β)) in
+     let sign ← (unknown : machine (word 1)) in
+     let value ← unknown_real in
+     assert
+       ((n == 16 || n == 32 || n == 64) &&
+          (width result == 16 || width result == 32 || width result == 64) &&
+          0 ≤? fbits &&
+          neq_any rounding FpRoundingOdd) ≫
+     let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     let fpexc = notb altfp in
+     let fp_unpack_with_fpexc ← fp_unpack_with_fpexc_bounded n op fpcr fpexc in
+     let (fptype, sign, value) = fp_unpack_with_fpexc in
+     when (fptype == FpSNaN || fptype == FpQNaN) (fp_process_exception FpExcInvalidOp fpcr) ≫
+     let value = value ⋅ integer_power 2 fbits in
+     let int_result = floor value in
+     let error = value - of_int int_result in
+     let round_up ← (unknown : machine bool) in
+     let round_up =
+       (case rounding of
+          FpRoundingTieeven ⇒ 1 / 2 <? error ||
+                                error == 1 / 2 && (integer_access int_result 0 : word 1) == 1 |
+          FpRoundingPosinf ⇒ neq_any error 0 |
+          FpRoundingNeginf ⇒ False |
+          FpRoundingZero ⇒ neq_any error 0 && int_result <? 0 |
+          FpRoundingTieaway ⇒ 1 / 2 <? error || error == 1 / 2 && 0 ≤? int_result |
+          _ ⇒ round_up) in
+     let int_result = (if round_up then int_result + 1 else int_result) in
+     let sat_q ← (sat_q int_result is_unsigned : machine (word β × bool)) in
+     let (result_value, overflow) = sat_q in
+     (if overflow then
+        fp_process_exception FpExcInvalidOp fpcr
+      else
+        when (neq_any error 0) (fp_process_exception FpExcInexact fpcr)) ≫
+     pure result_value)
+
+#[allow(missing_documentation)]
+def fp_to_fixed_js : word 64 → word 64 → bool → machine (word 32 × word 1) where
+  fp_to_fixed_js op fpcr is64 =
+    (let fptype ← (unknown : machine fp_type) in
+     let sign ← (unknown : machine (word 1)) in
+     let value ← unknown_real in
+     assert ((64 : ℕ) == 64 && (32 : ℕ) == 32) ≫
+     let condition ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr)
+        else
+          pure False) in
+     let fpexc_idenorm = notb condition in
+     let fp_unpack_with_fpexc ← fp_unpack_with_fpexc op fpcr fpexc_idenorm in
+     let (fptype, sign, value) = fp_unpack_with_fpexc in
+     let z ← (if fptype == FpSNaN || fptype == FpQNaN then
+                fp_process_exception FpExcInvalidOp fpcr ≫ pure 0
+              else
+                pure (1 : word 1) : machine (word 1)) in
+     let int_result = floor value in
+     let error = value - of_int int_result in
+     let round_it_up = neq_any error 0 && int_result <? 0 in
+     let int_result = (if round_it_up then int_result + 1 else int_result) in
+     let result ← (unknown : machine ℤ) in
+     let result =
+       (if int_result <? 0 then
+          int_result - 4294967296 ⋅ ceiling (of_int int_result / of_int 4294967296 : ℚ)
+        else
+          int_result - 4294967296 ⋅ floor (of_int int_result / of_int 4294967296 : ℚ)) in
+     let z ← (if int_result <? - 2147483648 || of_nat (2147483648 - 1) <? int_result then
+                fp_process_exception FpExcInvalidOp fpcr ≫ pure 0
+              else if neq_any error 0 then
+                fp_process_exception FpExcInexact fpcr ≫ pure 0
+              else
+                pure
+                  (if sign == 1 && value == 0 then
+                     0
+                   else if sign == 0 && value == 0 && notb (is_zero (op[51 : 0] : word 52)) then
+                     0
+                   else
+                     z : word 1) : machine (word 1)) in
+     pure
+       (let result = (if fptype == FpInfinity then 0 else result : ℤ) in
+        ((integer_subrange result 0 : word 32), z)))
+
+#[allow(missing_documentation)]
+def bf_round : ℚ → machine (word 32) where
+  bf_round op =
+    (assert ((32 : ℕ) == 32 && neq_any op 0) ≫
+     let result ← (unknown : machine (word 32)) in
+     let minimum_exp = - 126 in
+     let f = 23 in
+     let sign ← (unknown : machine (word 1)) in
+     let mantissa ← unknown_real in
+     let (mantissa, sign) = (if op <? 0 then (- op, (1 : word 1)) else (op, (0 : word 1))) in
+     let (exponent, mantissa) ← while_loop ((0 : ℤ), mantissa)
+                                  (λ(exponent, mantissa). ceiling (of_int 1 / mantissa))
+                                  (λ(exponent, mantissa). pure (mantissa <? 1))
+                                  (λ(exponent, mantissa). pure (exponent - 1, mantissa ⋅ 2)) in
+     let (exponent, mantissa) ← while_loop (exponent, mantissa)
+                                  (λ(exponent, mantissa). ceiling mantissa)
+                                  (λ(exponent, mantissa). pure (2 ≤? mantissa))
+                                  (λ(exponent, mantissa). pure (exponent + 1, mantissa / 2)) in
+     if exponent <? minimum_exp then
+       (fp_zero sign : machine (word 32))
+     else
+       let biased_exp = magnitude (max_int ((exponent - minimum_exp) + 1) 0) in
+       let int_mant = floor (mantissa ⋅ integer_power 2 (of_nat f)) in
+       let error = mantissa ⋅ integer_power 2 (of_nat f) - of_int int_mant in
+       let int_mant =
+         (if neq_any error 0 then integer_update_subrange int_mant 0 (1 : word 1) else int_mant) in
+       if 2 ^ 8 - 1 ≤? biased_exp then
+         (fp_infinity sign : machine (word 32))
+       else
+         pure
+           ((resize sign << (f + magnitude (31 - of_nat f))) OR
+              (((from_natural biased_exp : word 32) AND mask (magnitude (31 - of_nat f))) << f) OR
+              ((of_int int_mant : word 32) AND mask f) : word 32))
+
+#[allow(missing_documentation)]
+def bf_unpack : dimension α ⇒ word α → machine (fp_type × word 1 × ℚ) where
+  bf_unpack fpval =
+    (assert (width fpval == 16 || width fpval == 32) ≫
+     let sign ← (unknown : machine (word 1)) in
+     let exp ← (unknown : machine (word 8)) in
+     let frac ← (unknown : machine (word 23)) in
+     let (exp, frac, sign) =
+       (if width fpval == 16 then
+          ((fpval[14 : 7] : word 8),
+           (resize ((fpval[6 : 0] : word 7) ∥ (zeros : word 16)) : word 23),
+           (fpval[15 : 15] : word 1))
+        else
+          ((fpval[30 : 23] : word 8), (fpval[22 : 0] : word 23), (fpval[31 : 31] : word 1))) in
+     let fptype ← (unknown : machine fp_type) in
+     let value ← unknown_real in
+     pure
+       (let (fptype, value) =
+          (if is_zero exp then
+             (FpZero, (0 : ℚ))
+           else if is_ones exp then
+             if is_zero frac then (FpInfinity, (integer_power 2 1000000 : ℚ)) else (FpQNaN, (0 : ℚ))
+           else
+             (FpNonzero,
+              (integer_power 2 (of_nat (unsigned exp) - 127) ⋅
+                 (1 + of_int (of_nat (unsigned frac)) ⋅ integer_power 2 (- 23)) : ℚ))) in
+        (fptype, sign, if sign == 1 then - value else value)))
+
+#[allow(missing_documentation)]
+def bf_mul_h : word 16 → word 16 → machine (word 32) where
+  bf_mul_h op1 op2 =
+    (let inf1 ← (unknown : machine bool) in
+     let inf2 ← (unknown : machine bool) in
+     let sign1 ← (unknown : machine (word 1)) in
+     let sign2 ← (unknown : machine (word 1)) in
+     let type1 ← (unknown : machine fp_type) in
+     let type2 ← (unknown : machine fp_type) in
+     let value1_name ← unknown_real in
+     let value2_name ← unknown_real in
+     let zero1 ← (unknown : machine bool) in
+     let zero2 ← (unknown : machine bool) in
+     assert ((16 : ℕ) == 16) ≫
+     let result ← (unknown : machine (word 32)) in
+     let fpcr ← fpcr_read in
+     let bf_unpack_value ← bf_unpack op1 in
+     let (type1, sign1, value1_name) = bf_unpack_value in
+     let bf_unpack ← bf_unpack op2 in
+     let (type2, sign2, value2_name) = bf_unpack in
+     if type1 == FpQNaN || type2 == FpQNaN then
+       (fp_default_na_n_with_fpcr fpcr : machine (word 32))
+     else
+       let inf1 = type1 == FpInfinity in
+       let inf2 = type2 == FpInfinity in
+       let zero1 = type1 == FpZero in
+       let zero2 = type2 == FpZero in
+       if inf1 && zero2 || zero1 && inf2 then
+         (fp_default_na_n_with_fpcr fpcr : machine (word 32))
+       else if inf1 || inf2 then
+         (fp_infinity (sign1 XOR sign2) : machine (word 32))
+       else if zero1 || zero2 then
+         (fp_zero (sign1 XOR sign2) : machine (word 32))
+       else
+         bf_round (value1_name ⋅ value2_name))
+
+#[allow(missing_documentation)]
+def fp_add_bf16 : word 32 → word 32 → machine (word 32) where
+  fp_add_bf16 op1 op2 =
+    (let inf1 ← (unknown : machine bool) in
+     let inf2 ← (unknown : machine bool) in
+     let result_value ← unknown_real in
+     let sign1 ← (unknown : machine (word 1)) in
+     let sign2 ← (unknown : machine (word 1)) in
+     let type1 ← (unknown : machine fp_type) in
+     let type2 ← (unknown : machine fp_type) in
+     let value1_name ← unknown_real in
+     let value2_name ← unknown_real in
+     let zero1 ← (unknown : machine bool) in
+     let zero2 ← (unknown : machine bool) in
+     assert ((32 : ℕ) == 32) ≫
+     let result ← (unknown : machine (word 32)) in
+     let fpcr ← fpcr_read in
+     let bf_unpack_value ← bf_unpack op1 in
+     let (type1, sign1, value1_name) = bf_unpack_value in
+     let bf_unpack ← bf_unpack op2 in
+     let (type2, sign2, value2_name) = bf_unpack in
+     if type1 == FpQNaN || type2 == FpQNaN then
+       (fp_default_na_n_with_fpcr fpcr : machine (word 32))
+     else
+       let inf1 = type1 == FpInfinity in
+       let inf2 = type2 == FpInfinity in
+       let zero1 = type1 == FpZero in
+       let zero2 = type2 == FpZero in
+       if inf1 && inf2 && sign1 == NOT sign2 then
+         (fp_default_na_n_with_fpcr fpcr : machine (word 32))
+       else if inf1 && sign1 == 0 || inf2 && sign2 == 0 then
+         (fp_infinity 0 : machine (word 32))
+       else if inf1 && sign1 == 1 || inf2 && sign2 == 1 then
+         (fp_infinity 1 : machine (word 32))
+       else if zero1 && zero2 && sign1 == sign2 then
+         (fp_zero sign1 : machine (word 32))
+       else
+         let result_value = value1_name + value2_name in
+         if result_value == 0 then (fp_zero 0 : machine (word 32)) else bf_round result_value)
+
+#[allow(missing_documentation)]
+def fp_round_bf : ℚ → word 64 → fp_rounding → bool → machine (word 32) where
+  fp_round_bf op fpcr rounding fpexc =
+    (assert ((32 : ℕ) == 32) ≫
+     let result_word ← (fp_round_base op fpcr rounding True fpexc : machine (word (31 + 1))) in
+     pure (resize result_word : word 32))
+
+#[allow(missing_documentation)]
+def fp_convert_bf : word 32 → word 64 → fp_rounding → machine (word 16) where
+  fp_convert_bf op fpcr_in rounding_in =
+    (let fptype ← (unknown : machine fp_type) in
+     let sign ← (unknown : machine (word 1)) in
+     let value ← unknown_real in
+     assert ((32 : ℕ) == 32) ≫
+     let halfsize = 32 div 2 in
+     let result ← (unknown : machine (word 32)) in
+     let altfp ←
+       (let fp ← have_alt_fp in
+        if fp then
+          let aarch32 ← using_aarch32 in pure (notb aarch32 && fpcr_ah fpcr_in)
+        else
+          pure False) in
+     let fpexc = notb altfp in
+     let fpcr =
+       (if altfp then
+          let fpcr = fpcr_in[0 := (0b11 : word 2)[1]] in fpcr[24 := (0b11 : word 2)[0]]
+        else
+          fpcr_in) in
+     let rounding = (if altfp then FpRoundingTieeven else rounding_in) in
+     let fp_unpack_with_fpexc ← fp_unpack_with_fpexc op fpcr fpexc in
+     let (fptype, sign, value) = fp_unpack_with_fpexc in
+     let result ← (if fptype == FpSNaN || fptype == FpQNaN then
+                     let result ←
+                       (if fpcr_dn fpcr then
+                          (fp_default_na_n_with_fpcr fpcr : machine (word 32))
+                        else
+                          (fp_convert_na_n op : machine (word 32)) : machine (word 32)) in
+                     when (fptype == FpSNaN && fpexc) (fp_process_exception FpExcInvalidOp fpcr) ≫
+                     pure result
+                   else if fptype == FpInfinity then
+                     (fp_infinity sign : machine (word 32))
+                   else if fptype == FpZero then
+                     (fp_zero sign : machine (word 32))
+                   else
+                     fp_round_bf value fpcr rounding fpexc : machine (word 32)) in
+     pure result[2 ⋅ halfsize - 1 : halfsize])
+
+#[allow(missing_documentation)]
+def fp_convert_bf_without_rounding : word 32 → word 64 → machine (word 16) where
+  fp_convert_bf_without_rounding op fpcr = fp_convert_bf op fpcr (fp_rounding_mode fpcr)
+
+#[allow(missing_documentation)]
+def fp_process_na_ns4 :
+    fp_type → fp_type → fp_type → fp_type → word 16 → word 16 → word 16 → word 16 → word 64 → bool →
+    machine (bool × word 32) where
+  fp_process_na_ns4 type1 type2 type3 type4 op1 op2 op3 op4 fpcr fpexc =
+    (assert (spe_max_counters == 32) ≫
+     let result ← (unknown : machine (word 32)) in
+     let done ← (unknown : machine bool) in
+     if type1 == FpSNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type1 op1 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n fp_process_na_n_with_fpexc : machine (word 32)) in
+       pure (True, fp_convert_na_n)
+     else if type2 == FpSNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type2 op2 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n fp_process_na_n_with_fpexc : machine (word 32)) in
+       pure (True, fp_convert_na_n)
+     else if type3 == FpSNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type3 op3 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n fp_process_na_n_with_fpexc : machine (word 32)) in
+       pure (True, fp_convert_na_n)
+     else if type4 == FpSNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type4 op4 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n fp_process_na_n_with_fpexc : machine (word 32)) in
+       pure (True, fp_convert_na_n)
+     else if type1 == FpQNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type1 op1 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n fp_process_na_n_with_fpexc : machine (word 32)) in
+       pure (True, fp_convert_na_n)
+     else if type2 == FpQNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type2 op2 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n fp_process_na_n_with_fpexc : machine (word 32)) in
+       pure (True, fp_convert_na_n)
+     else if type3 == FpQNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type3 op3 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n fp_process_na_n_with_fpexc : machine (word 32)) in
+       pure (True, fp_convert_na_n)
+     else if type4 == FpQNaN then
+       let fp_process_na_n_with_fpexc ← fp_process_na_n_with_fpexc type4 op4 fpcr fpexc in
+       let fp_convert_na_n ← (fp_convert_na_n fp_process_na_n_with_fpexc : machine (word 32)) in
+       pure (True, fp_convert_na_n)
+     else
+       pure (False, (zeros : word 32)))
+
+#[allow(missing_documentation)]
+def fp_dot : word 16 → word 16 → word 16 → word 16 → word 64 → bool → bool → machine (word 32) where
+  fp_dot op1_a op1_b op2_a op2_b fpcr_in isbfloat16 fpexc =
+    (let inf_pa ← (unknown : machine bool) in
+     let inf_pb ← (unknown : machine bool) in
+     let invalidop ← (unknown : machine bool) in
+     let result_sign ← (unknown : machine (word 1)) in
+     let result_value ← unknown_real in
+     let sign1_a ← (unknown : machine (word 1)) in
+     let sign1_b ← (unknown : machine (word 1)) in
+     let sign2_a ← (unknown : machine (word 1)) in
+     let sign2_b ← (unknown : machine (word 1)) in
+     let sign_pa ← (unknown : machine (word 1)) in
+     let sign_pb ← (unknown : machine (word 1)) in
+     let type1_a ← (unknown : machine fp_type) in
+     let type1_b ← (unknown : machine fp_type) in
+     let type2_a ← (unknown : machine fp_type) in
+     let type2_b ← (unknown : machine fp_type) in
+     let value1_a_name ← unknown_real in
+     let value1_b_name ← unknown_real in
+     let value2_a_name ← unknown_real in
+     let value2_b_name ← unknown_real in
+     let zero_pa ← (unknown : machine bool) in
+     let zero_pb ← (unknown : machine bool) in
+     assert (spe_max_counters == 32) ≫
+     let result ← (unknown : machine (word 32)) in
+     let done ← (unknown : machine bool) in
+     let fpcr = fpcr_in[26 := False] in
+     let rounding = fp_rounding_mode fpcr in
+     let fp_unpack_base_with_isbfloat16_value ←
+       fp_unpack_base_with_isbfloat16 op1_a fpcr fpexc isbfloat16 in
+     let (type1_a, sign1_a, value1_a_name) = fp_unpack_base_with_isbfloat16_value in
+     let fp_unpack_base_with_isbfloat16_value ←
+       fp_unpack_base_with_isbfloat16 op1_b fpcr fpexc isbfloat16 in
+     let (type1_b, sign1_b, value1_b_name) = fp_unpack_base_with_isbfloat16_value in
+     let fp_unpack_base_with_isbfloat16_value ←
+       fp_unpack_base_with_isbfloat16 op2_a fpcr fpexc isbfloat16 in
+     let (type2_a, sign2_a, value2_a_name) = fp_unpack_base_with_isbfloat16_value in
+     let fp_unpack_base_with_isbfloat16 ←
+       fp_unpack_base_with_isbfloat16 op2_b fpcr fpexc isbfloat16 in
+     let (type2_b, sign2_b, value2_b_name) = fp_unpack_base_with_isbfloat16 in
+     let inf1_a = type1_a == FpInfinity in
+     let zero1_a = type1_a == FpZero in
+     let inf1_b = type1_b == FpInfinity in
+     let zero1_b = type1_b == FpZero in
+     let inf2_a = type2_a == FpInfinity in
+     let zero2_a = type2_a == FpZero in
+     let inf2_b = type2_b == FpInfinity in
+     let zero2_b = type2_b == FpZero in
+     let fp_process_na_ns4 ← fp_process_na_ns4 type1_a type1_b type2_a type2_b op1_a op1_b op2_a
+                               op2_b fpcr fpexc in
+     let (done, result) = fp_process_na_ns4 in
+     let result ← (if (inf1_a && zero2_a || zero1_a && inf2_a) &&
+                        (inf1_b && zero2_b || zero1_b && inf2_b) then
+                     let fp_default_na_n_with_fpcr ←
+                       (fp_default_na_n_with_fpcr fpcr : machine (word 32)) in
+                     when fpexc (fp_process_exception FpExcInvalidOp fpcr) ≫
+                     pure fp_default_na_n_with_fpcr
+                   else
+                     pure result : machine (word 32)) in
+     if notb done then
+       let sign_pa = sign1_a XOR sign2_a in
+       let sign_pb = sign1_b XOR sign2_b in
+       let inf_pa = inf1_a || inf2_a in
+       let inf_pb = inf1_b || inf2_b in
+       let zero_pa = zero1_a || zero2_a in
+       let zero_pb = zero1_b || zero2_b in
+       let invalidop = inf1_a && zero2_a ||
+                         zero1_a && inf2_a ||
+                         inf1_b && zero2_b ||
+                         zero1_b && inf2_b ||
+                         inf_pa && inf_pb && sign_pa ≠? sign_pb in
+       if invalidop then
+         let fp_default_na_n_with_fpcr ← (fp_default_na_n_with_fpcr fpcr : machine (word 32)) in
+         when fpexc (fp_process_exception FpExcInvalidOp fpcr) ≫ pure fp_default_na_n_with_fpcr
+       else if inf_pa && sign_pa == 0 || inf_pb && sign_pb == 0 then
+         (fp_infinity 0 : machine (word 32))
+       else if inf_pa && sign_pa == 1 || inf_pb && sign_pb == 1 then
+         (fp_infinity 1 : machine (word 32))
+       else if zero_pa && zero_pb && sign_pa == sign_pb then
+         (fp_zero sign_pa : machine (word 32))
+       else
+         let result_value = value1_a_name ⋅ value2_a_name + value1_b_name ⋅ value2_b_name in
+         if result_value == 0 then
+           let result_sign = (if rounding == FpRoundingNeginf then 1 else 0 : word 1) in
+           (fp_zero result_sign : machine (word 32))
+         else
+           let result_word ← (fp_round_with_rounding_and_fpexc
+                                result_value fpcr rounding fpexc : machine (word (31 + 1))) in
+           pure (resize result_word : word 32)
+     else
+       pure result)
+
+#[allow(missing_documentation)]
+def bf_dot_add : word 32 → word 16 → word 16 → word 16 → word 16 → word 64 → machine (word 32) where
+  bf_dot_add addend op1_a op1_b op2_a op2_b fpcr_in =
+    (assert ((32 : ℕ) == 32) ≫
+     let prod ← (unknown : machine (word 32)) in
+     let result ← (unknown : machine (word 32)) in
+     let condition ←
+       (let ebf16 ← have_ebf16 in
+        if notb ebf16 then pure True else pure (notb (fpcr_ebf fpcr_in))) in
+     if condition then
+       let op1_a_bf_mul_h ← bf_mul_h op1_a op2_a in
+       let op1_b_bf_mul_h ← bf_mul_h op1_b op2_b in
+       let prod ← fp_add_bf16 op1_a_bf_mul_h op1_b_bf_mul_h in fp_add_bf16 addend prod
+     else
+       let fpexc = False in
+       let fpcr = fpcr_in[25 := True] in
+       let prod ← fp_dot op1_a op1_b op2_a op2_b fpcr True fpexc in
+       let result_word ← fp_add_with_fpexc (resize addend : word (31 + 1))
+                           (resize prod : word (31 + 1)) fpcr fpexc in
+       pure (resize result_word : word 32))
+
+#[allow(missing_documentation)]
+def bf_mat_mul_add : word 128 → word 128 → word 128 → machine (word 128) where
+  bf_mat_mul_add addend op1 op2 =
+    (assert ((128 : ℕ) == 128) ≫
+     let result ← (unknown : machine (word 128)) in
+     let sum ← (unknown : machine (word 32)) in
+     let (result, sum) ← for_each [0 .. 1] (result, sum)
+                           (λi (result, sum).
+                              for_each [0 .. 1] (result, sum)
+                                (λj (result, sum).
+                                   let elem ←
+                                     (elem_read addend (of_nat (2 ⋅ i + j)) : machine (word 32)) in
+                                   let sum ←
+                                     for_each [0 .. 1] elem
+                                       (λk sum.
+                                          let elt1_a ←
+                                            (elem_read op1
+                                               (of_nat (4 ⋅ i + 2 ⋅ k + 0)) : machine (word 16)) in
+                                          let elt1_b ←
+                                            (elem_read op1
+                                               (of_nat (4 ⋅ i + 2 ⋅ k + 1)) : machine (word 16)) in
+                                          let elt2_a ←
+                                            (elem_read op2
+                                               (of_nat (4 ⋅ j + 2 ⋅ k + 0)) : machine (word 16)) in
+                                          let elt2_b ←
+                                            (elem_read op2
+                                               (of_nat (4 ⋅ j + 2 ⋅ k + 1)) : machine (word 16)) in
+                                          let fpcr ← fpcr_read in
+                                          bf_dot_add sum elt1_a elt1_b elt2_a elt2_b fpcr) in
+                                   let elem_set ← elem_set result (of_nat (2 ⋅ i + j)) sum in
+                                   pure (elem_set, sum))) in
+     pure result)
+
+#[allow(missing_documentation)]
+def rrx_c : dimension α ⇒ word α → word 1 → word α × word 1 where
+  rrx_c x carry_in =
+    ((x >> 1)[width x - 1 := word_boolean (single_word_bit carry_in)], (x[0 : 0] : word 1))
+
+#[allow(missing_documentation)]
+def shift_c : dimension α ⇒ word α → sr_type → ℤ → word 1 → machine (word α × word 1) where
+  shift_c value srtype amount carry_in =
+    (assert (notb (srtype == SrRrx && amount ≠? 1)) ≫
+     let result ← (unknown : machine (word α)) in
+     let carry_out ← (unknown : machine (word 1)) in
+     let (carry_out, result) ←
+       (if amount == 0 then
+          pure (let (result, carry_out) = (value, carry_in) in (carry_out, result))
+        else
+          case srtype of
+            SrLsl ⇒ pure (let (result, carry_out) = lsl_c value amount in (carry_out, result)) |
+            SrLsr ⇒ pure (let (result, carry_out) = lsr_c value amount in (carry_out, result)) |
+            SrAsr ⇒ assert (0 ≤? width value && 0 ≤? amount) ≫
+                    pure
+                      (let (result, carry_out) = asr_c value (magnitude amount) in
+                       (carry_out, result)) |
+            SrRor ⇒ assert (0 <? width value) ≫
+                    let ror_c ← ror_c value amount in
+                    pure (let (result, carry_out) = ror_c in (carry_out, result)) |
+            SrRrx ⇒ assert (1 <? width value) ≫
+                    pure (let (result, carry_out) = rrx_c value carry_in in (carry_out, result))) in
+     pure (result, carry_out))
+
+#[allow(missing_documentation)]
+def shift : dimension α ⇒ word α → sr_type → ℤ → word 1 → machine (word α) where
+  shift value srtype amount carry_in =
+    (let result ← (unknown : machine (word α)) in
+     let (result, _) ← shift_c value srtype amount carry_in in pure result)
+
+#[allow(missing_documentation)]
+def unsigned_sat : dimension α ⇒ ℤ → machine (word α) where
+  unsigned_sat i =
+    (let result ← (unknown : machine (word α)) in
+     let (other_result, _) ← (unsigned_sat_q i : machine (word α × bool)) in pure other_result)
+
+#[allow(missing_documentation)]
+def unsigned_sat_bounded : dimension α ⇒ ℕ → ℤ → machine (word α) where
+  unsigned_sat_bounded size_n i =
+    (let result ← (unknown_prefix size_n : machine (word α)) in
+     let (result, _) ← (unsigned_sat_q_bounded size_n i : machine (word α × bool)) in pure result)
+
+#[allow(missing_documentation)]
+def signed_sat : dimension α ⇒ ℤ → machine (word α) where
+  signed_sat i =
+    (let result ← (unknown : machine (word α)) in
+     let (other_result, _) ← (signed_sat_q i : machine (word α × bool)) in pure other_result)
+
+#[allow(missing_documentation)]
+def signed_sat_bounded : dimension α ⇒ ℕ → ℤ → machine (word α) where
+  signed_sat_bounded size_n i =
+    (let result ← (unknown_prefix size_n : machine (word α)) in
+     let (result, _) ← (signed_sat_q_bounded size_n i : machine (word α × bool)) in pure result)
+
+#[allow(missing_documentation)]
+def sat : dimension α ⇒ ℤ → bool → machine (word α) where
+  sat i is_unsigned =
+    if is_unsigned then
+      assert (0 ≤? of_nat (dimension_of (univ : set α)) - 1) ≫ (unsigned_sat i : machine (word α))
+    else
+      assert (0 ≤? of_nat (dimension_of (univ : set α)) - 1) ≫ (signed_sat i : machine (word α))

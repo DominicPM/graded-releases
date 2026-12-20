@@ -1,0 +1,276 @@
+/// The possible outcomes of surface queries, reading every name in the
+/// named environment where it is evaluated.
+///
+/// A named environment pairs a core environment with a [`scope`] naming
+/// its parts: each enclosing row has a heading, and each bound table the
+/// name and the column names of its common table expression. The meaning of
+/// a surface query ([`denote`]) is therefore a function of the scope,
+/// giving a core meaning: the possible bags of rows in each environment
+/// that the scope names. A column reference reads the datum of the column it
+/// names in the innermost row whose heading has that name ([`read`]), and
+/// a table name reads the innermost common table expression of that name or
+/// else the catalog's table. A derived table's columns are read by the
+/// names stored with it, which elaboration requires to be the query's own
+/// output names. The meaning is defined from the names alone:
+/// it does not resolve a query to positions, so that the agreement of the
+/// elaboration of surface queries into core queries with it is a theorem.
+///
+/// Evaluation leaves open every order that the core leaves open and fails
+/// as the core fails: an expression's arguments are evaluated in any order,
+/// `AND` and `OR` may stop at a deciding operand, a scalar subquery with
+/// several rows fails, and the rows of a bag are processed in any order.
+/// The pieces that do not read names are the core's own: the dialect's
+/// functions, the connectives, the subquery tests, the products, joins and
+/// bag operations, grouping, and the rounds of a recursive common table
+/// expression. A `FROM` clause starts from the single empty row and joins
+/// its items in turn; a grouped block computes, for each group, a row of its
+/// keys and of the aggregates its `SELECT` list and `HAVING` use, and reads
+/// its keys and aggregates by name in that row ([`grouped_heading`]).
+///
+/// A name that the innermost heading having it has twice reads as NULL,
+/// and so does a name no heading has, an aggregate outside a grouped block
+/// and a column of a grouped block that is not a key; a table name that
+/// names nothing reads as an empty table without columns. Resolution
+/// refuses all of these, so they do not arise in queries that elaborate.
+/// Everything holds at grade `I`.
+theory Language.SQL.Surface.Denotation where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Difference
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Syntax as Algebra
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+import Language.SQL.Core.Scalar as Scalar
+import Language.SQL.Core.Syntax as Core
+open import Language.SQL.Surface.Scope
+open import Language.SQL.Surface.Syntax
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+
+/// Reading names.
+section Names
+
+/// The meaning of a surface query: in each scope, the possible bags of
+/// rows in each environment that the scope names.
+alias named_meaning = scope → Scalar.meaning
+
+/// The datum a reference reads in a row, given the positions of the
+/// columns it names in the row's heading: the column when there is one,
+/// NULL when there are several, and its reading further out when there is
+/// none.
+fun pick : list ℕ → row → datum → datum where
+  pick [] r further = further |
+  pick [i] r further = column_value r i |
+  pick (i # j # rest) r further = Nothing
+
+/// The datum a column reference reads in rows with the given headings,
+/// innermost first: the column it names in the innermost row whose heading
+/// has the name.
+fun read : column_reference → list heading → list row → datum where
+  read c [] rs = Nothing |
+  read c (h # hs) [] = Nothing |
+  read c (h # hs) (r # rs) = pick (matching c h) r (read c hs rs)
+
+/// The only position of a list, or the default when there is none or
+/// more than one.
+fun only_position : list ℕ → ℕ → ℕ where
+  only_position [] default = default |
+  only_position [i] default = i |
+  only_position (i # j # rest) default = default
+
+/// The position of the column a reference names in a heading, or the
+/// heading's length, beyond its rows, when it names none or several.
+def column_position : column_reference → heading → ℕ where
+  column_position c h = only_position (matching c h) (length h)
+
+/// The first position of a list, or the default when it is empty.
+fun first_position : list ℕ → ℕ → ℕ where
+  first_position [] default = default |
+  first_position (i # rest) default = i
+
+/// The position of an aggregate's value in a grouped row with the heading
+/// `h`, or the heading's length when `h` has no such value.
+def summary_position : aggregate → heading → ℕ where
+  summary_position a h = first_position (positions (Summary a) h) (length h)
+
+/// The core aggregate computing an aggregate over rows with the heading
+/// `h`, its argument columns read by name.
+fun aggregate_at : heading → aggregate → Core.aggregate where
+  aggregate_at h CountRows = Core.CountRows |
+  aggregate_at h (Count c) = Core.Count (column_position c h) |
+  aggregate_at h (CountDistinct c) = Core.CountDistinct (column_position c h) |
+  aggregate_at h (Named name cs) = Core.Named name (List.map (λc. column_position c h) cs)
+
+/// Expressions.
+section Expressions
+
+/// The possible outcomes of an expression on the row `r` with heading `h`,
+/// in an environment `env` whose rows and tables the scope `sc` names, its
+/// subqueries given by their meanings. A subquery is evaluated with the
+/// row entered into the environment and its heading into the scope.
+fun evaluate : dialect → scope → environment → heading → row → expression named_meaning → possible failure datum where
+  evaluate dialect sc env h r (Constant d) = pure d |
+  evaluate dialect sc env h r (Reference c) = pure (read c (h # rows sc) (r # outer env)) |
+  evaluate dialect sc env h r (Call name arguments) =
+    Outcome.bind (any_order (List.map (evaluate dialect sc env h r) arguments)) (Scalar.invoke name (functions dialect name)) |
+  evaluate dialect sc env h r (Operator name operands) =
+    Outcome.bind (any_order (List.map (evaluate dialect sc env h r) operands)) (Scalar.invoke name (operators dialect name)) |
+  evaluate dialect sc env h r (Not e) = map_result (apply_unary Algebra.Not) (evaluate dialect sc env h r e) |
+  evaluate dialect sc env h r (And a b) = Scalar.conjunction (evaluate dialect sc env h r a) (evaluate dialect sc env h r b) |
+  evaluate dialect sc env h r (Or a b) = Scalar.disjunction (evaluate dialect sc env h r a) (evaluate dialect sc env h r b) |
+  evaluate dialect sc env h r (IsNull e) = map_result (apply_unary Algebra.IsNull) (evaluate dialect sc env h r e) |
+  evaluate dialect sc env h r (If c a b) =
+    Outcome.bind (evaluate dialect sc env h r c)
+      (λx. if truth x == Truth then evaluate dialect sc env h r a else evaluate dialect sc env h r b) |
+  evaluate dialect sc env h r (Aggregate a) = pure (column_value r (summary_position a h)) |
+  evaluate dialect sc env h r (Subquery q) = Outcome.bind (q (enter_scope h sc) (enter r env)) Scalar.single_datum |
+  evaluate dialect sc env h r (Exists q) =
+    map_result (λM. Just (BooleanValue (notb (size M == Zero)))) (q (enter_scope h sc) (enter r env)) |
+  evaluate dialect sc env h r (CompareAny name e q) =
+    Outcome.bind (both (evaluate dialect sc env h r e) (q (enter_scope h sc) (enter r env)))
+      (λ(x, M). map_result (λN. of_truth (Scalar.some_true N)) (Scalar.compare_rows (· = Truth) dialect name x M)) |
+  evaluate dialect sc env h r (CompareAll name e q) =
+    Outcome.bind (both (evaluate dialect sc env h r e) (q (enter_scope h sc) (enter r env)))
+      (λ(x, M). map_result (λN. of_truth (Scalar.all_true N)) (Scalar.compare_rows (· = Falsehood) dialect name x M))
+
+/// The rows of a bag on which a condition, evaluated on each row, is true.
+def filter_rows : (row → possible failure datum) → multiset row → possible failure (multiset row) where
+  filter_rows test M = flat_each (λr. map_result (λx. if truth x == Truth then {#r#} else Multiset.empty) (test r)) M
+
+/// `FROM` clauses.
+section Sources
+
+/// A table of the catalog in a `FROM` clause, with the correlation name
+/// `x`: its heading and its rows; a name that is no table gives no columns
+/// and no rows.
+fun catalog_source : named_catalog τ → (τ → multiset row) → string → maybe τ → heading × Scalar.meaning where
+  catalog_source N D x Nothing = ([], λenv. pure Multiset.empty) |
+  catalog_source N D x (Just u) = (qualify x (columns N u), λenv. pure (D u))
+
+/// A table name `t` in a `FROM` clause, with the correlation name `x`,
+/// given the innermost common table expression named `t` if any: that
+/// expression's rows, or else the catalog's table.
+fun table_source : named_catalog τ → (τ → multiset row) → string → string → maybe (ℕ × list string) →
+    heading × Scalar.meaning where
+  table_source N D t x (Just (i, names)) = (qualify x names, λenv. pure (table_at env i)) |
+  table_source N D t x Nothing = catalog_source N D x (table N t)
+
+/// The heading and meaning of an item of a `FROM` clause, whose derived
+/// tables are given by their meanings and read by their stored column
+/// names.
+fun source_meaning : named_catalog τ → (τ → multiset row) → scope → source named_meaning →
+    heading × Scalar.meaning where
+  source_meaning N D sc (Table t x) = table_source N D t x (common_table t (tables sc)) |
+  source_meaning N D sc (Derived m x names) = (qualify x names, m sc)
+
+/// The heading and meaning of joining an item, on the right, to the items
+/// before it: a product, restricted to the rows on which the condition is
+/// true for `JOIN`, and with each left row that has no partner padded with
+/// NULLs for `LEFT JOIN`.
+fun join_meaning : dialect → scope → heading × Scalar.meaning → heading × Scalar.meaning →
+    join (expression named_meaning) → heading × Scalar.meaning where
+  join_meaning dialect sc (hl, m) (hr, n) Cross = (hl ++ hr, cross_query m n) |
+  join_meaning dialect sc (hl, m) (hr, n) (Inner c) =
+    (hl ++ hr, λenv. Outcome.bind (cross_query m n env) (filter_rows (λr. evaluate dialect sc env (hl ++ hr) r c))) |
+  join_meaning dialect sc (hl, m) (hr, n) (LeftOuter c) =
+    (hl ++ hr, λenv. Outcome.bind (both (m env) (n env))
+      (λ(A, B). flat_each (λr. map_result (pad_unmatched (length hr) r)
+        (filter_rows (λs. evaluate dialect sc env (hl ++ hr) s c) (Multiset.map (List.append r) B))) A))
+
+/// The heading and meaning of a `FROM` clause: the single empty row when
+/// it has no items, and otherwise its last item joined to the clause before
+/// it.
+fun from_meaning : dialect → named_catalog τ → (τ → multiset row) → scope →
+    list (source named_meaning × join (expression named_meaning)) → heading × Scalar.meaning where
+  from_meaning dialect N D sc [] = ([], λenv. pure {#[]#}) |
+  from_meaning dialect N D sc ((s, j) # rest) =
+    join_meaning dialect sc (from_meaning dialect N D sc rest) (source_meaning N D sc s) j
+
+/// Queries.
+section Queries
+
+/// The rows kept by `ALL` and `DISTINCT`: all of them, or one copy of each.
+fun keep : quantifier → possible failure (multiset row) → possible failure (multiset row) where
+  keep All m = m |
+  keep Distinct m = map_result deduplicate m
+
+/// The rows a round of a recursive common table expression adds, as
+/// `UNION ALL` and `UNION` choose them: all the rows of the round, or one
+/// copy of each row not seen before.
+fun fresh_rows : quantifier → multiset row → multiset row → multiset row where
+  fresh_rows All seen N = N |
+  fresh_rows Distinct seen N = deduplicate N - seen
+
+/// `SELECT [DISTINCT] items FROM … WHERE c`, given the heading and meaning of
+/// the `FROM` clause: the items' values on each row on which the condition
+/// is true.
+fun select_meaning : dialect → quantifier → list (expression named_meaning × string) → heading × Scalar.meaning →
+    expression named_meaning → scope → Scalar.meaning where
+  select_meaning dialect quantifier items (h, m) c sc env =
+    keep quantifier (Outcome.bind (Outcome.bind (m env) (filter_rows (λr. evaluate dialect sc env h r c)))
+      (each (λr. any_order (List.map (λ(e, n). evaluate dialect sc env h r e) items))))
+
+/// The aggregates a grouped block computes: those of its `SELECT` list, then
+/// those of its `HAVING` condition.
+def block_aggregates : list (expression σ × string) → expression σ → list aggregate where
+  block_aggregates items having = List.concat (List.map (λ(e, n). aggregate_calls e) items) ++ aggregate_calls having
+
+/// `SELECT [DISTINCT] items FROM … WHERE c GROUP BY keys HAVING h`, given
+/// the heading and meaning of the `FROM` clause: the rows on which `c` is
+/// true are grouped by the columns the keys name, each group gives a row
+/// of its keys and of the block's aggregates, and the items are evaluated
+/// on each such row on which `h` is true, reading the keys and aggregates
+/// by name.
+fun group_meaning : dialect → quantifier → list (expression named_meaning × string) → heading × Scalar.meaning →
+    expression named_meaning → list column_reference → expression named_meaning → scope → Scalar.meaning where
+  group_meaning dialect quantifier items (h, m) c keys having sc env =
+    let key_positions = List.map (λk. column_position k h) keys in
+    let summaries = block_aggregates items having in
+    let grouped = grouped_heading h key_positions summaries in
+    keep quantifier
+      (Outcome.bind
+        (Outcome.bind
+          (Outcome.bind (Outcome.bind (m env) (filter_rows (λr. evaluate dialect sc env h r c)))
+            (grouped_outcomes dialect env (List.map (Core.Column Zero) key_positions)
+              (List.map (aggregate_at h) summaries)))
+          (filter_rows (λr. evaluate dialect sc env grouped r having)))
+        (each (λr. any_order (List.map (λ(e, n). evaluate dialect sc env grouped r e) items))))
+
+/// The meaning of a surface query on an instance `D` of the tables of the
+/// named catalog `N`.
+fun denote : dialect → named_catalog τ → (τ → multiset row) → query → named_meaning where
+  denote dialect N D (Select quantifier items from c) =
+    λsc. select_meaning dialect quantifier (map_items (denote dialect N D) items)
+      (from_meaning dialect N D sc (map_clause (denote dialect N D) from))
+      (expression.map (denote dialect N D) c) sc |
+  denote dialect N D (Group quantifier items from c keys having) =
+    λsc. group_meaning dialect quantifier (map_items (denote dialect N D) items)
+      (from_meaning dialect N D sc (map_clause (denote dialect N D) from))
+      (expression.map (denote dialect N D) c) keys (expression.map (denote dialect N D) having) sc |
+  denote dialect N D (Union quantifier a b) =
+    (λsc env. keep quantifier (combine_query (λA B. A + B) (denote dialect N D a sc) (denote dialect N D b sc) env)) |
+  denote dialect N D (Intersect quantifier a b) =
+    (λsc env. keep quantifier (combine_query (λA B. A ∩# B) (denote dialect N D a sc) (denote dialect N D b sc) env)) |
+  denote dialect N D (Except quantifier a b) =
+    (λsc. combine_query (λA B. A - B) (λenv. keep quantifier (denote dialect N D a sc env)) (denote dialect N D b sc)) |
+  denote dialect N D (With x a b) =
+    (λsc. with_query (denote dialect N D a sc) (denote dialect N D b (bind_scope x (output_names a) sc))) |
+  denote dialect N D (WithRecursive quantifier x a s b) =
+    (λsc. recursive_query (fresh_rows quantifier) (denote dialect N D a sc)
+      (denote dialect N D s (bind_scope x (output_names a) sc)) (denote dialect N D b (bind_scope x (output_names a) sc)))

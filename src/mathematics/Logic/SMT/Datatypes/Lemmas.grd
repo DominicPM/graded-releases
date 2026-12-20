@@ -1,0 +1,184 @@
+/// The lemmas of the datatype theory solver, built as clauses over the
+/// workspace and sent with their certificate leaves.
+///
+/// Each [task][`type@Logic.SMT.Datatypes.Merge.task`] becomes the clauses
+/// of its [`datatype_lemma`][`type@Logic.SMT.Datatypes.Certificate.datatype_lemma`]:
+///
+/// - two applications $m = c\,\bar x$ and $n = c\,\bar y$ of one
+///   constructor give $m \neq n \lor x_k = y_k$ for each field $k$;
+/// - applications of different constructors give $m \neq n$;
+/// - the selector $f$ naming the field $k$ of the constructor of $m$
+///   gives $f\,m = x_k$ when every constructor of the datatype has that
+///   field, and otherwise, for the selection $r = f\,t$ meeting $m$,
+///   $t \neq m \lor r = x_k$;
+/// - the tester $\mathrm{is}_d$ gives $\mathrm{is}_d\,m$ when $m$ applies
+///   $d$ and $\lnot\,\mathrm{is}_d\,m$ otherwise.
+///
+/// Each clause is sent checked ([`send_lemma`]): only when the checker's
+/// test of the datatype lemmas ([`datatype_test`]) accepts it in the current
+/// table, and as a refusal otherwise, which the engine counts as a defect.
+///
+/// The clauses are valid and not forgettable: [`discharge`] records each
+/// lemma it sends in the state, two constructor applications in increasing
+/// order and a projection or test with its constructor application, and
+/// never sends a recorded lemma again.
+theory Logic.SMT.Datatypes.Lemmas where
+
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.Datatypes.Certificate
+open import Logic.SMT.Datatypes.Check
+open import Logic.SMT.Datatypes.Merge
+open import Logic.SMT.Datatypes.Signature
+open import Logic.SMT.Datatypes.State
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Checking.
+section Checking
+
+/// **The checker's test of the datatype lemmas** under the signature `s`,
+/// as the certificate check validates a lemma by its leaf
+/// (`Logic.SMT.Certificate.Check.check_with`): an expansion with fields,
+/// which introduces witnesses, by [`validate_datatype_witness`], and every
+/// other datatype lemma by [`validate_datatype`]. Every other leaf passes
+/// it.
+def datatype_test : signature → table → CNF.clause ℕ → Certificate.leaf → bool where
+  datatype_test s t c g =
+    (case g of
+       Certificate.Datatype d ⇒
+         (case witnesses d of
+            [] ⇒ validate_datatype s t c d
+          | _ # _ ⇒ validate_datatype_witness s t c d)
+     | _ ⇒ True)
+
+/// Send the clause of the literal codes `cs`, certified by the datatype
+/// lemma `d` and not forgettable, when the checker's test under the
+/// signature `s` ([`datatype_test`]) accepts it in the workspace's table,
+/// and its refusal otherwise (`Logic.SMT.Core.Workspace.submit_checked`).
+def send_lemma : workspace → signature → list ℕ → datatype_lemma → workspace where
+  send_lemma ws s cs d = submit_checked (datatype_test s) ws cs (Certificate.Datatype d) False
+
+/// Clauses.
+section Clauses
+
+/// Intern the equation of two nodes and give its literal of the given
+/// truth.
+def equation : workspace → ℕ → ℕ → bool → workspace × ℕ where
+  equation ws x y b =
+    (let (ws, e) = equality ws x y in
+     literal ws e b)
+
+/// The field at position `k` of a constructor application, zero beyond its
+/// fields.
+def field_at : table → ℕ → ℕ → ℕ where
+  field_at terms m k = Maybe.default Zero (nth (arguments_of terms m) k)
+
+/// Send $m \neq n \lor x_k = y_k$ for the fields from position `k`, at most
+/// `remaining` of them.
+fun send_fields : workspace → signature → ℕ → ℕ → ℕ → ℕ → workspace where
+  send_fields ws s m n k Zero = ws |
+  send_fields ws s m n k (Suc remaining) =
+    (let x = field_at (terms ws) m k in
+     let y = field_at (terms ws) n k in
+     let (ws, apart) = equation ws m n False in
+     let (ws, same) = equation ws x y True in
+     let ws = send_lemma ws s [apart; same] (Injective m n k) in
+     send_fields ws s m n (Suc k) remaining)
+
+/// Send $m \neq n$ for applications of different constructors.
+def send_collision : workspace → signature → ℕ → ℕ → workspace where
+  send_collision ws s m n =
+    (let (ws, apart) = equation ws m n False in
+     send_lemma ws s [apart] (Clash m n))
+
+/// Send $r = x$ for the selection `r` of a constructor application and its
+/// field `x`.
+def send_projection : workspace → signature → ℕ → ℕ → workspace where
+  send_projection ws s r x =
+    (let (ws, l) = equation ws r x True in
+     send_lemma ws s [l] (Project r))
+
+/// Send $t \neq m \lor r = x$ for the selection `r` of the term `t`, the
+/// constructor application `m` and its field `x` that the selector of `r`
+/// names.
+def send_projected : workspace → signature → ℕ → ℕ → ℕ → ℕ → workspace where
+  send_projected ws s r t m x =
+    (let (ws, apart) = equation ws t m False in
+     let (ws, same) = equation ws r x True in
+     send_lemma ws s [apart; same] (Projected r m))
+
+/// Send the test `r` of a constructor application, asserted when it holds
+/// and denied otherwise.
+def send_test : workspace → signature → ℕ → bool → workspace where
+  send_test ws s r holds =
+    (let (ws, l) = literal ws r holds in
+     send_lemma ws s [l] (Test r))
+
+/// Tasks.
+section Tasks
+
+/// Discharge the projection owed by the selection `r` of a term `u`, by the
+/// selector `f`, meeting the construction `m`, unless its lemma has been
+/// sent. When every constructor of the datatype has the field that `f`
+/// names, or `u` is `m`, the projection is stated of the selection of `m`,
+/// interned for the purpose. Otherwise that selection would be a node that
+/// a certificate may not add, and the projection is stated of `r`, under
+/// the equation of `u` with `m`.
+def discharge_projection :
+    datatype_state → workspace → signature → ℕ → ℕ → ℕ → datatype_state × workspace where
+  discharge_projection state ws s f r m =
+    (let c = constructor_code (operator_of (terms ws) m) - 1 in
+     let k = selector_position s f c in
+     let x = field_at (terms ws) m (k - 1) in
+     let field_sort = sort_of (terms ws) x in
+     let u = field_at (terms ws) r Zero in
+     if k == Zero then (state, ws)
+     else if total_selector s f (datatype_of_constructor s c) field_sort || u == m then
+       (let (ws, p) = intern_node ws (Node (Selector f) [m] field_sort) in
+        if was_sent state p m then (state, ws)
+        else (record_sent state p m, send_projection ws s p x))
+     else if was_sent state r m then (state, ws)
+     else (record_sent state r m, send_projected ws s r u m x))
+
+/// Discharge a task unless its lemma has been sent. Two constructor
+/// applications are recorded in increasing order, and a projection or test
+/// as the selection or test with the constructor application.
+def discharge : datatype_state → workspace → signature → task →
+    datatype_state × workspace where
+  discharge state ws s t =
+    (case t of
+       Injection m n ⇒
+         (let (p, q) = (if m ≤? n then (m, n) else (n, m)) in
+          let width = length (arguments_of (terms ws) m) in
+          if was_sent state p q then (state, ws)
+          else (record_sent state p q, send_fields ws s m n Zero width))
+     | Collision m n ⇒
+         (let (p, q) = (if m ≤? n then (m, n) else (n, m)) in
+          if was_sent state p q then (state, ws)
+          else (record_sent state p q, send_collision ws s m n))
+     | Projection f r m ⇒ discharge_projection state ws s f r m
+     | Testing d m ⇒
+         (let holds = constructor_code (operator_of (terms ws) m) == Suc d in
+          let (ws, r) = intern_node ws (Node (Tester d) [m] Boolean) in
+          if was_sent state r m then (state, ws)
+          else (record_sent state r m, send_test ws s r holds)))
+
+/// Discharge a list of tasks in order.
+fun discharge_all : datatype_state → workspace → signature → list task →
+    datatype_state × workspace where
+  discharge_all state ws s [] = (state, ws) |
+  discharge_all state ws s (t # rest) =
+    (let (state, ws) = discharge state ws s t in
+     discharge_all state ws s rest)

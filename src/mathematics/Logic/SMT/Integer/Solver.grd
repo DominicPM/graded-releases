@@ -1,0 +1,237 @@
+/// The arithmetic solver of the SMT engine: linear constraints over
+/// variables of real and integer sort, decided by the incremental simplex
+/// procedure with rounding and branch and bound.
+///
+/// An [`arithmetic`] state holds a simplex state, the table of its bound
+/// atoms, the literals that unate propagation implied, a flag for each
+/// variable of integer sort and the weights of a conflict found by an
+/// assertion. Variables and slack variables for linear terms are created by
+/// [`new_variable`] and [`new_term`], and atoms by [`new_atom`].
+///
+/// [`asserted`] asserts the bound of a literal, rounded to an integer on an
+/// integer variable as `assert_rounded` of
+/// [`theory@Logic.SMT.Integer.Basic`] rounds it, and propagates it to the
+/// other atoms of its variable; a bound crossing the opposite bound records
+/// the conflict of the two literals. [`opened`] and [`backtracked`] open
+/// and leave decision levels: backtracking restores the bounds, drops the
+/// conflict and the implications not yet reported, and keeps the values,
+/// which satisfy every row.
+///
+/// [`check`] repairs the values with a pivot budget. The outcome is a
+/// conflict row, whose weights it records, or an assignment within the
+/// bounds; in the second case an integer variable with a value that is not
+/// an integer asks for a branch, chosen by `branch` of
+/// [`theory@Logic.SMT.Integer.Basic`] from the variable after the last one
+/// branched on. [`check_bounds`] repairs in the same way but leaves
+/// integrality aside, for the partial checks at a propagation fixpoint, so
+/// only a check that may branch searches for a variable to branch on and
+/// moves the start of that search. [`conflict_lemma`] gives the clause of
+/// a conflict with its branch tree, which splits on every rounded bound,
+/// and [`implication_lemma`] the clause of an implied literal with its
+/// Farkas–Motzkin leaf. After a consistent check, [`value`] realises the
+/// perturbation $\delta$ at a rational that keeps every bound and separates
+/// the different values of the variables that theory combination shares
+/// ([`separation`]), and [`coincident`] pairs the shared variables with
+/// equal values.
+theory Logic.SMT.Integer.Solver where
+
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Rational.Basic
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+import Data.Heap.Keyed.Basic as Heap
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Vector.Basic as Vector
+open import Function.Basic
+open import Logic.SMT.Integer.Basic
+open import Logic.SMT.Integer.Certificate
+open import Logic.SMT.Integer.Explanation
+open import Logic.SMT.Linear.Atoms
+open import Logic.SMT.Linear.Basic
+import Logic.SMT.Linear.Bounds as Bounds
+open import Logic.SMT.Linear.Explanation
+open import Logic.SMT.Linear.Model
+open import Logic.SMT.Linear.Propagation
+open import Logic.SMT.Linear.Simplex
+
+/// The solver state.
+section States
+
+/// The state of the arithmetic solver.
+structure arithmetic = Arithmetic
+  /// The simplex state of the variables, their rows, values and bounds.
+  engine : simplex,
+  /// The bound atoms, indexed by SAT variable.
+  bound_atoms : atoms,
+  /// The literals implied by unate propagation, with their reasons.
+  implied : implications,
+  /// Whether each variable has integer sort.
+  integer_flags : array bool,
+  /// The weights of a conflict between asserted bounds, or none.
+  conflict : weights,
+  /// The variable from which the next search for a variable to branch on
+  /// starts: the one after the last variable branched on.
+  branch_start : ℕ
+
+/// The solver without variables, atoms or assertions.
+def empty_arithmetic : arithmetic where
+  empty_arithmetic = Arithmetic empty_simplex empty_atoms empty_implications empty [] 0
+
+/// Add a variable of integer sort when `whole` holds and of real sort
+/// otherwise, returning the state and the variable.
+def new_variable : arithmetic → bool → arithmetic × ℕ where
+  new_variable a whole =
+    (let (s, v) = add_simplex_variable (engine a) in
+     (with_integer_flags (push (integer_flags a) whole) (with_engine s a), v))
+
+/// Add a variable for the linear term `p` over existing variables, of
+/// integer sort when `whole` holds, returning the state and the variable.
+def new_term : arithmetic → sparse_form ℕ ℚ → bool → arithmetic × ℕ where
+  new_term a p whole =
+    (let (s, v) = add_slack (engine a) p in
+     (with_integer_flags (push (integer_flags a) whole) (with_engine s a), v))
+
+/// Register the SAT variable `x` as the atom $v \le k$, or $v < k$ when
+/// `strict` holds.
+def new_atom : arithmetic → ℕ → ℕ → bool → ℚ → arithmetic where
+  new_atom a x v strict k = with_bound_atoms (register_atom (bound_atoms a) x v strict k) a
+
+/// Assertions and decision levels.
+section Assertions
+
+/// Assert the bound of literal `l`, rounded on an integer variable, and
+/// imply the atoms that it newly decides; a bound that crosses the
+/// opposite bound records the conflict of the two literals. Once a
+/// conflict is recorded, assertions change nothing until backtracking.
+def asserted : arithmetic → ℕ → arithmetic where
+  asserted a l =
+    (case conflict a of
+       _ # _ ⇒ a
+     | [] ⇒
+         (let s = engine a in
+          let m = bound_atoms a in
+          let previous = previous_bound (limits s) m l in
+          let (t, code) = assert_rounded s m (integer_flags a) l in
+          let a1 = with_engine t a in
+          case code of
+            Zero ⇒ with_implied (implied_after (limits t) m (implied a) l previous) a1
+          | Suc k ⇒ with_conflict (bound_reasons l k) a1))
+
+/// Open a decision level.
+def opened : arithmetic → arithmetic where
+  opened a = (let s = engine a in with_engine (with_limits (Bounds.opened (limits s)) s) a)
+
+/// Return to decision level `level`: restore the bounds, and drop the
+/// conflict and the implied literals not yet reported.
+def backtracked : arithmetic → ℕ → arithmetic where
+  backtracked a level =
+    (let s = engine a in
+     let n = implied a in
+     let a1 = with_engine (with_limits (Bounds.backtracked (limits s) level) s) a in
+     with_conflict [] (with_implied (with_pending (Vector.clear (pending n)) n) a1))
+
+/// The implied literals not yet reported, oldest first, and the state
+/// without them.
+def take_implied : arithmetic → arithmetic × list ℕ where
+  take_implied a = (let (n, literals) = drain (implied a) in (with_implied n a, literals))
+
+/// Whether the solver has nothing to report or repair: no conflict is
+/// recorded, no basic variable may violate a bound, and no implied literal
+/// waits to be reported.
+def settled : arithmetic → bool where
+  settled a =
+    (case conflict a of
+       _ # _ ⇒ False
+     | [] ⇒
+         (case Heap.top (violated (engine a)) of
+            Just _ ⇒ False
+          | Nothing ⇒ Vector.is_empty (pending (implied a))))
+
+/// Checks and their lemmas.
+section Checks
+
+/// The outcome of a check.
+data outcome
+  /// Every bound holds, and every integer variable has an integer value
+  /// unless the check left integrality aside ([`check_bounds`]).
+  = Consistent
+  /// The asserted bounds conflict; the state records the weights.
+  | Inconsistent
+  /// `Branch v k`: the value of the integer variable `v` lies strictly
+  /// between $k$ and $k + 1$, so the split $v \le k$ or $v \ge k + 1$ is
+  /// requested.
+  | Branch ℕ ℤ
+  /// The pivot budget ran out.
+  | Undecided
+
+/// Repair the values with at most `fuel` pivots and report the outcome
+/// with integrality left aside: a conflict row records its weights, and an
+/// assignment within the bounds is consistent whatever the values of the
+/// integer variables.
+def check_bounds : arithmetic → ℕ → arithmetic × outcome where
+  check_bounds a fuel =
+    (case conflict a of
+       _ # _ ⇒ (a, Inconsistent)
+     | [] ⇒
+         (let (t, verdict) = repair fuel (engine a) in
+          let a1 = with_engine t a in
+          case verdict of
+            Feasible ⇒ (a1, Consistent)
+          | Conflict v side ⇒
+              (with_conflict (row_reasons (table t) (limits t) v side) a1, Inconsistent)
+          | Unfinished ⇒ (a1, Undecided)))
+
+/// Repair the values as [`check_bounds`] does; an assignment within the
+/// bounds in which an integer variable has a value that is not an integer
+/// asks for a branch, which moves the start of the next search for a
+/// branch past its variable.
+def check : arithmetic → ℕ → arithmetic × outcome where
+  check a fuel =
+    (let (a1, verdict) = check_bounds a fuel in
+     case verdict of
+       Consistent ⇒
+         (case branch (engine a1) (integer_flags a1) (branch_start a1) of
+            Nothing ⇒ (a1, Consistent)
+          | Just (v, k) ⇒ (with_branch_start (Suc v) a1, Branch v k))
+     | Inconsistent ⇒ (a1, verdict)
+     | Branch _ _ ⇒ (a1, verdict)
+     | Undecided ⇒ (a1, verdict))
+
+/// The recorded conflict as a clause, the complements of its literals, and
+/// the branch tree that refutes the negation of the clause, with a split for
+/// each rounded bound.
+def conflict_lemma : arithmetic → list ℕ × branch_tree where
+  conflict_lemma a =
+    (let reasons = conflict a in
+     (conflict_clause reasons, rounded_certificate (bound_atoms a) (integer_flags a) reasons))
+
+/// The clause $p \lor \lnot l$ of the literal `p` implied by the bound of
+/// `l`, and its Farkas–Motzkin leaf.
+def implication_lemma : arithmetic → ℕ → list ℕ × branch_tree where
+  implication_lemma a p =
+    (let reasons = implication_reasons (implied a) p in
+     (conflict_clause reasons, farkas_leaf reasons))
+
+/// Models.
+section Models
+
+/// The rational at which to realise the perturbation after a consistent
+/// check: one at which every bound holds, lowered below each positive
+/// coincidence of different values of the variables `shared`.
+def separation : arithmetic → list ℕ → ℚ where
+  separation a shared =
+    (let s = engine a in
+     let x = values s in
+     separate x (epsilon (table s) (limits s) x) shared)
+
+/// The value of variable `v` with the perturbation realised at `e`.
+def value : arithmetic → ℚ → ℕ → ℚ where
+  value a e v = realised (values (engine a)) e v
+
+/// The pairs of the variables `shared` with equal values, each later
+/// variable paired with the first of its value.
+def coincident : arithmetic → list ℕ → list (ℕ × ℕ) where
+  coincident a shared = equal_values (values (engine a)) shared

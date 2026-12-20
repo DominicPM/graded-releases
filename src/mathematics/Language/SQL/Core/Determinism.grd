@@ -1,0 +1,1047 @@
+/// Determinism of core SQL: in a deterministic dialect, a query whose
+/// aggregates do not depend on the order of a group has at most one result.
+///
+/// The core semantics leaves open the order in which operands, rows, groups
+/// and partners are evaluated, and lets a search stop at a deciding partner.
+/// The order decides only which failure is met first: in a deterministic
+/// dialect ([`deterministic_dialect`]), a query each of whose named
+/// aggregates the dialect defines order-insensitively, or not at all
+/// ([`aggregates_allowed`], [`order_insensitive_named`]), has at most one
+/// result in every environment ([`outcomes_at_most_one_result`]), and so,
+/// when it cannot fail, exactly its result once it has one
+/// ([`outcomes_single_result`]). The condition is on the aggregates the query
+/// names rather than on the whole dialect, since real dialects define
+/// order-sensitive aggregates such as `STRING_AGG`. Failures and divergence
+/// are not excluded: `FALSE AND 1/0` may give `FALSE` or fail
+/// ([`theory@Language.SQL.Core.Examples`]), and a recursion may not stop.
+///
+/// The expressions come first ([`evaluate_at_most_one_result`]): a
+/// conjunction that stops at a false operand gives the value the full
+/// conjunction would, and a comparison with `ANY` or `ALL` that stops at a
+/// deciding row gives what the comparison with every row would. The queries
+/// follow by induction, with the stopping joins decided as in
+/// [`theory@Language.SQL.Core.Embedding`], the aggregates combining any
+/// listing of a group alike, and the rounds of a recursion taken by
+/// [`run_at_most_one_result`]. An expression without subqueries moreover
+/// finishes ([`evaluate_finishes`]), so when it cannot fail it has a single
+/// value ([`evaluate_single_value`]). Everything holds at grade `I`.
+theory Language.SQL.Core.Determinism where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.Maybe.Basic as Maybe
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Extremum
+open import Data.Multiset.Group
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Iteration
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Syntax as Algebra
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Core.Aggregate
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Embedding
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Safety.Queries
+open import Language.SQL.Core.Scalar as Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Core.Typing.Expressions
+open import Language.SQL.Core.Typing.Queries
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// A check that every aggregate a query names satisfies a condition on its
+/// name, and its monotonicity in the condition.
+section Named aggregates
+
+/// An aggregate is allowed by a condition on names when it is one of the
+/// counts, or a named aggregate whose name satisfies the condition.
+fun aggregate_allowed : (string → prop) → aggregate → prop where
+  aggregate_allowed allowed (Named name columns) = allowed name |
+  aggregate_allowed allowed a = ⊤
+
+/// Every aggregate a query computes, in its own groupings and in those of
+/// its subqueries, is allowed by a condition on names. With the condition
+/// `λname. name ≠ "STRING_AGG"` it says that the query does not name
+/// `STRING_AGG`; on a closed query it is decided by simplification.
+fun aggregates_allowed : (string → prop) → query τ → prop where
+  aggregates_allowed allowed (Table t) = ⊤ |
+  aggregates_allowed allowed (Bound i) = ⊤ |
+  aggregates_allowed allowed (Literal rs) = ⊤ |
+  aggregates_allowed allowed (Project es q) =
+    (List.all (scalar.every (λp. p)) (List.map (scalar.map (aggregates_allowed allowed)) es) ∧
+     aggregates_allowed allowed q) |
+  aggregates_allowed allowed (Where c q) =
+    (scalar.every (λp. p) (scalar.map (aggregates_allowed allowed) c) ∧ aggregates_allowed allowed q) |
+  aggregates_allowed allowed (Cross a b) = (aggregates_allowed allowed a ∧ aggregates_allowed allowed b) |
+  aggregates_allowed allowed (Lateral a b) = (aggregates_allowed allowed a ∧ aggregates_allowed allowed b) |
+  aggregates_allowed allowed (LeftJoin width c a b) =
+    (scalar.every (λp. p) (scalar.map (aggregates_allowed allowed) c) ∧ aggregates_allowed allowed a ∧
+     aggregates_allowed allowed b) |
+  aggregates_allowed allowed (SemiJoin c a b) =
+    (scalar.every (λp. p) (scalar.map (aggregates_allowed allowed) c) ∧ aggregates_allowed allowed a ∧
+     aggregates_allowed allowed b) |
+  aggregates_allowed allowed (AntiJoin c a b) =
+    (scalar.every (λp. p) (scalar.map (aggregates_allowed allowed) c) ∧ aggregates_allowed allowed a ∧
+     aggregates_allowed allowed b) |
+  aggregates_allowed allowed (NullAwareAntiJoin c a b) =
+    (scalar.every (λp. p) (scalar.map (aggregates_allowed allowed) c) ∧ aggregates_allowed allowed a ∧
+     aggregates_allowed allowed b) |
+  aggregates_allowed allowed (Distinct q) = aggregates_allowed allowed q |
+  aggregates_allowed allowed (UnionAll a b) = (aggregates_allowed allowed a ∧ aggregates_allowed allowed b) |
+  aggregates_allowed allowed (IntersectAll a b) = (aggregates_allowed allowed a ∧ aggregates_allowed allowed b) |
+  aggregates_allowed allowed (ExceptAll a b) = (aggregates_allowed allowed a ∧ aggregates_allowed allowed b) |
+  aggregates_allowed allowed (Aggregate ks as q) =
+    (List.all (scalar.every (λp. p)) (List.map (scalar.map (aggregates_allowed allowed)) ks) ∧
+     List.all (aggregate_allowed allowed) as ∧ aggregates_allowed allowed q) |
+  aggregates_allowed allowed (With a b) = (aggregates_allowed allowed a ∧ aggregates_allowed allowed b) |
+  aggregates_allowed allowed (WithRecursive a s b) =
+    (aggregates_allowed allowed a ∧ aggregates_allowed allowed s ∧ aggregates_allowed allowed b) |
+  aggregates_allowed allowed (WithRecursiveDistinct a s b) =
+    (aggregates_allowed allowed a ∧ aggregates_allowed allowed s ∧ aggregates_allowed allowed b)
+
+/// A weaker condition on names allows every query a stronger one allows.
+lemma aggregates_allowed_weaken:
+    fixes q : query τ
+  assumes weaker: ∀name. allowed name ⇒ allowed' name
+      and allowed: aggregates_allowed allowed q
+    shows aggregates_allowed allowed' q
+proof -
+  have aggregate: aggregate_allowed allowed' a if allowed_aggregate: aggregate_allowed allowed a for a
+    using weaker allowed_aggregate
+    by (cases a) auto
+  have aggregates: List.all (aggregate_allowed allowed') as
+      if allowed_aggregates: List.all (aggregate_allowed allowed) as
+      for as
+    using allowed_aggregates
+    by (induct as) (auto intro: aggregate)
+  have operand: scalar.every (λp. p) (scalar.map (aggregates_allowed allowed') e)
+      if induction: scalar.every (λx. aggregates_allowed allowed x ⇒ aggregates_allowed allowed' x) e
+     and nested: scalar.every (λp. p) (scalar.map (aggregates_allowed allowed) e)
+      for e : expression τ
+    using induction nested
+    by (auto simp add: scalar.every_member scalar.member_map)
+  have operands: List.all (scalar.every (λp. p)) (List.map (scalar.map (aggregates_allowed allowed')) es)
+      if induction: List.all (scalar.every (λx. aggregates_allowed allowed x ⇒ aggregates_allowed allowed' x)) es
+     and nested: List.all (scalar.every (λp. p)) (List.map (scalar.map (aggregates_allowed allowed)) es)
+      for es : list (expression τ)
+    using induction nested
+    by (induct es) (auto intro: operand)
+  show ?thesis
+    using allowed
+    by (induct q) (auto intro: operand operands aggregates simp del: List.all_map)
+qed
+
+/// The pieces of expressions with at most one result.
+section Expression pieces
+
+/// A call of a deterministic function, or of a name the dialect does not
+/// define, has at most one result.
+lemma invoke_at_most_one_result:
+  assumes deterministic: ∀f. entry = Just f ⇒ deterministic_function f
+    shows at_most_one_result (invoke name entry arguments)
+using deterministic
+by (cases entry) (auto simp add: deterministic_function.def intro: determinate_at_most_one_result)
+
+/// The value of a scalar subquery is determined by its rows.
+lemma single_datum_at_most_one_result:
+  shows at_most_one_result (single_datum M)
+by (auto simp add: at_most_one_result.def single_datum.def)
+
+/// Evaluating two operands in either order, where an operand satisfying
+/// `decides` may stop the evaluation with itself as the result, and
+/// otherwise both are combined by `f`, has at most one result when each
+/// operand has at most one result, a deciding operand absorbs the other,
+/// `f` commutes, and at most one value decides.
+///
+/// **Proof idea.** Every result is a deciding result of one operand or the
+/// combination of a result of each, and every result equals each of these.
+lemma stopping_at_most_one_result:
+    fixes m n : possible ε α
+      and f : α → α → α
+  assumes left: at_most_one_result m
+      and right: at_most_one_result n
+      and absorbs: ∀x y. decides x ⇒ f x y = x ∧ f y x = x
+      and commutes: ∀x y. f x y = f y x
+      and decided: ∀x y. decides x ⇒ decides y ⇒ x = y
+    shows at_most_one_result (Outcome.bind m (λx. {o | decides x ∧ o = Done x} ∪ map_result (f x) n) ∪
+                              Outcome.bind n (λy. {o | decides y ∧ o = Done y} ∪ map_result (f y) m))
+proof -
+  let ?either = Outcome.bind m (λx. {o | decides x ∧ o = Done x} ∪ map_result (f x) n) ∪
+                Outcome.bind n (λy. {o | decides y ∧ o = Done y} ∪ map_result (f y) m)
+  have formed: (∃x. Done x ∈ m ∧ decides x ∧ z = x) ∨ (∃y. Done y ∈ n ∧ decides y ∧ z = y) ∨
+               (∃x y. Done x ∈ m ∧ Done y ∈ n ∧ z = f x y)
+      if result: Done z ∈ ?either
+      for z
+    using result commutes
+    by auto
+  have absorbs_left: f x y = x if deciding: decides x for x y
+    using absorbs deciding
+    by blast
+  have absorbs_right: f x y = y if deciding: decides y for x y
+    using absorbs deciding
+    by blast
+  have universal: (∀x. Done x ∈ m ⇒ decides x ⇒ z = x) ∧ (∀y. Done y ∈ n ⇒ decides y ⇒ z = y) ∧
+                  (∀x y. Done x ∈ m ⇒ Done y ∈ n ⇒ z = f x y)
+      if result: Done z ∈ ?either
+      for z
+    using formed[OF result] left right absorbs_left absorbs_right decided
+    by (auto simp add: at_most_one_result.def)
+  have same: z = w
+      if first: Done z ∈ ?either
+     and second: Done w ∈ ?either
+      for z w
+    using formed[OF first] universal[OF second]
+    by auto
+  show ?thesis
+    using same
+    by (auto simp add: at_most_one_result.def)
+qed
+
+/// A conjunction of operands with at most one result each has at most one
+/// result: stopping at a false operand gives `FALSE`, as the full
+/// conjunction does.
+lemma conjunction_at_most_one_result:
+  assumes left: at_most_one_result m
+      and right: at_most_one_result n
+    shows at_most_one_result (Scalar.conjunction m n)
+proof -
+  have absorbs: apply_binary Algebra.And x y = x ∧ apply_binary Algebra.And y x = x
+      if falsehood: truth x = Falsehood
+      for x y
+    using falsehood truth_falsehood[of x]
+    by (cases truth y) auto
+  have commutes: apply_binary Algebra.And x y = apply_binary Algebra.And y x for x y
+    by (cases truth x; cases truth y) auto
+  have decided: x = y
+      if first: truth x = Falsehood
+     and second: truth y = Falsehood
+      for x y
+    using first second truth_falsehood[of x] truth_falsehood[of y]
+    by simp
+  show ?thesis
+    using stopping_at_most_one_result[OF left right absorbs commutes decided]
+    by (simp add: Scalar.conjunction.def conjoin_first.def)
+qed
+
+/// A disjunction of operands with at most one result each has at most one
+/// result: stopping at a true operand gives `TRUE`, as the full disjunction
+/// does.
+lemma disjunction_at_most_one_result:
+  assumes left: at_most_one_result m
+      and right: at_most_one_result n
+    shows at_most_one_result (Scalar.disjunction m n)
+proof -
+  have absorbs: apply_binary Algebra.Or x y = x ∧ apply_binary Algebra.Or y x = x
+      if truth_value: truth x = Truth
+      for x y
+    using truth_value truth_truth[of x]
+    by (cases truth y) auto
+  have commutes: apply_binary Algebra.Or x y = apply_binary Algebra.Or y x for x y
+    by (cases truth x; cases truth y) auto
+  have decided: x = y
+      if first: truth x = Truth
+     and second: truth y = Truth
+      for x y
+    using first second truth_truth[of x] truth_truth[of y]
+    by simp
+  show ?thesis
+    using stopping_at_most_one_result[OF left right absorbs commutes decided]
+    by (simp add: Scalar.disjunction.def disjoin_first.def)
+qed
+
+/// A true comparison decides `ANY`: every multiset of truth values
+/// containing `TRUE` gives what `TRUE` alone gives. The statement
+/// quantifies the truth `y` and the multiset `N` because it discharges the
+/// `decisive` hypothesis of [`compare_rows_at_most_one_result`], which
+/// [`evaluate_at_most_one_result`] supplies with `[OF …]`.
+lemma some_true_decisive:
+  shows ∀y N. y = Truth ⇒ y ∈# N ⇒ of_truth (some_true N) = of_truth (some_true {#y#})
+proof -
+  have below: x ≤ Truth for x
+    using max_ge_left[of x Truth]
+    by simp
+  have deciding: some_true N = Truth if present: Truth ∈# N for N
+  proof -
+    have maximum N = Just Truth
+      using present below
+      by (simp add: maximum_eq_just)
+    then show ?thesis
+      by (simp add: some_true.def)
+  qed
+  show ?thesis
+    using deciding
+    by (auto simp add: some_true.def)
+qed
+
+/// A false comparison decides `ALL`: every multiset of truth values
+/// containing `FALSE` gives what `FALSE` alone gives. Like
+/// [`some_true_decisive`], it is stated for every `y` and `N` to discharge
+/// the `decisive` hypothesis of [`compare_rows_at_most_one_result`].
+lemma all_true_decisive:
+  shows ∀y N. y = Falsehood ⇒ y ∈# N ⇒ of_truth (all_true N) = of_truth (all_true {#y#})
+proof -
+  have above: Falsehood ≤ x for x
+    using min_le_right[of Falsehood x]
+    by simp
+  have deciding: all_true N = Falsehood if present: Falsehood ∈# N for N
+  proof -
+    have minimum N = Just Falsehood
+      using present above
+      by (simp add: minimum_eq_just)
+    then show ?thesis
+      by (simp add: all_true.def)
+  qed
+  show ?thesis
+    using deciding
+    by (auto simp add: all_true.def)
+qed
+
+/// Comparing a value with the rows of a subquery by a deterministic
+/// operator, possibly stopping at a deciding row, has at most one result
+/// once finished by a `finish` that a deciding comparison determines.
+lemma compare_rows_at_most_one_result:
+    fixes finish : multiset truth_value → γ
+  assumes operators: ∀f. operators dialect name = Just f ⇒ deterministic_function f
+      and decisive: ∀y N. decides y ⇒ y ∈# N ⇒ finish N = finish {#y#}
+    shows at_most_one_result (map_result finish (compare_rows decides dialect name x M))
+proof -
+  have pointwise: ∀s ∈# M. at_most_one_result (map_result truth (invoke name (operators dialect name)
+                                                                    [x; column_value s Zero]))
+    using invoke_at_most_one_result[OF operators]
+    by (auto intro: at_most_one_result_map_result)
+  show ?thesis
+    using at_most_one_result_decide_any[OF pointwise decisive]
+    by (simp add: compare_rows.def)
+qed
+
+/// Expressions.
+section Expressions
+
+/// An expression has at most one value in a deterministic dialect when its
+/// subqueries have at most one result in every environment.
+///
+/// **Proof idea.** By induction on the expression: the operands of a call
+/// are evaluated in any order ([`at_most_one_result_any_order`]),
+/// conjunctions and disjunctions stop only where the full connective agrees,
+/// and a comparison with `ANY` or `ALL` stops only at a deciding row
+/// ([`compare_rows_at_most_one_result`]).
+theorem evaluate_at_most_one_result:
+    fixes e : scalar meaning
+  assumes deterministic: deterministic_dialect dialect
+      and subqueries: scalar.every (λq. ∀env. at_most_one_result (q env)) e
+    shows at_most_one_result (evaluate dialect env r e)
+proof -
+  have functions: ∀f. functions dialect name = Just f ⇒ deterministic_function f for name
+    using deterministic
+    by (auto simp add: deterministic_dialect.def)
+  have operators: ∀f. operators dialect name = Just f ⇒ deterministic_function f for name
+    using deterministic
+    by (auto simp add: deterministic_dialect.def)
+  show ?thesis
+    using subqueries
+  proof (induct e)
+    case (Constant d)
+    then show ?case
+      by simp
+  next
+    case (Column k i)
+    then show ?case
+      by simp
+  next
+    case (Call name arguments)
+    have every: List.all (scalar.every (λq. ∀env. at_most_one_result (q env))) arguments
+      using Call.prems
+      by simp
+    have pointwise: ∀m. m ∈ List.map (evaluate dialect env r) arguments ⇒ at_most_one_result m
+      using Call.IH every
+      by (induct arguments) auto
+    show ?case
+      using at_most_one_result_bind[OF at_most_one_result_any_order[OF pointwise]]
+            invoke_at_most_one_result[OF functions]
+      by auto
+  next
+    case (Operator name operands)
+    have every: List.all (scalar.every (λq. ∀env. at_most_one_result (q env))) operands
+      using Operator.prems
+      by simp
+    have pointwise: ∀m. m ∈ List.map (evaluate dialect env r) operands ⇒ at_most_one_result m
+      using Operator.IH every
+      by (induct operands) auto
+    show ?case
+      using at_most_one_result_bind[OF at_most_one_result_any_order[OF pointwise]]
+            invoke_at_most_one_result[OF operators]
+      by auto
+  next
+    case (Not operand)
+    then show ?case
+      by (auto intro: at_most_one_result_map_result)
+  next
+    case (And a b)
+    then show ?case
+      by (auto intro: conjunction_at_most_one_result)
+  next
+    case (Or a b)
+    then show ?case
+      by (auto intro: disjunction_at_most_one_result)
+  next
+    case (IsNull operand)
+    then show ?case
+      by (auto intro: at_most_one_result_map_result)
+  next
+    case (If c a b)
+    have condition: at_most_one_result (evaluate dialect env r c)
+      using If
+      by simp
+    have chosen: at_most_one_result (if truth x == Truth then evaluate dialect env r a else evaluate dialect env r b)
+        for x
+      using If
+      by (cases truth x == Truth) auto
+    show ?case
+      using at_most_one_result_bind[OF condition] chosen
+      by simp
+  next
+    case (Subquery q)
+    then show ?case
+      by (auto intro: at_most_one_result_bind single_datum_at_most_one_result)
+  next
+    case (Exists q)
+    then show ?case
+      by (auto intro: at_most_one_result_map_result)
+  next
+    case (CompareAny name operand q)
+    have rows: at_most_one_result (map_result (λN. of_truth (some_true N))
+                                     (compare_rows (· = Truth) dialect name x M))
+        for x M
+      by (rule compare_rows_at_most_one_result[OF operators some_true_decisive])
+    show ?case
+      using CompareAny rows
+      by (auto intro!: at_most_one_result_bind at_most_one_result_both)
+  next
+    case (CompareAll name operand q)
+    have rows: at_most_one_result (map_result (λN. of_truth (all_true N))
+                                     (compare_rows (· = Falsehood) dialect name x M))
+        for x M
+      by (rule compare_rows_at_most_one_result[OF operators all_true_decisive])
+    show ?case
+      using CompareAll rows
+      by (auto intro!: at_most_one_result_bind at_most_one_result_both)
+  qed
+qed
+
+/// Operands of a query, evaluated in any order, have at most one list of
+/// values in a deterministic dialect when their subqueries have at most one
+/// result in every environment.
+lemma operands_at_most_one_result:
+    fixes es : list (scalar meaning)
+  assumes deterministic: deterministic_dialect dialect
+      and subqueries: List.all (scalar.every (λq. ∀env. at_most_one_result (q env))) es
+    shows at_most_one_result (any_order (List.map (evaluate dialect env r) es))
+proof -
+  have ∀m. m ∈ List.map (evaluate dialect env r) es ⇒ at_most_one_result m
+    using subqueries
+    by (induct es) (auto intro: evaluate_at_most_one_result[OF deterministic])
+  then show ?thesis
+    by (rule at_most_one_result_any_order)
+qed
+
+/// Subqueries whose meanings have at most one result in every environment
+/// when they satisfy `within`, and which all satisfy it, keep that property
+/// when the expression is given those meanings.
+lemma operand_subqueries:
+    fixes e : scalar σ
+      and meanings : σ → meaning
+  assumes induction: scalar.every (λx. ∀env. within x ⇒ at_most_one_result (meanings x env)) e
+      and nested: scalar.every (λp. p) (scalar.map within e)
+    shows scalar.every (λq. ∀env. at_most_one_result (q env)) (scalar.map meanings e)
+using induction nested
+by (auto simp add: scalar.every_member scalar.member_map)
+
+/// [`operand_subqueries`] for a list of operands.
+lemma operands_subqueries:
+    fixes es : list (scalar σ)
+      and meanings : σ → meaning
+  assumes induction: List.all (scalar.every (λx. ∀env. within x ⇒ at_most_one_result (meanings x env))) es
+      and nested: List.all (scalar.every (λp. p)) (List.map (scalar.map within) es)
+    shows List.all (scalar.every (λq. ∀env. at_most_one_result (q env))) (List.map (scalar.map meanings) es)
+using induction nested
+by (induct es) (auto intro: operand_subqueries)
+
+/// Expressions without subqueries finish in a deterministic dialect, and so
+/// have a single value when they cannot fail.
+section Single values
+
+/// A call of a deterministic function, or of a name the dialect does not
+/// define, finishes.
+lemma invoke_finishes:
+  assumes deterministic: ∀f. entry = Just f ⇒ deterministic_function f
+    shows finishes (invoke name entry arguments)
+proof (cases entry)
+  case Nothing
+  then show ?thesis
+    by (auto simp add: finishes.def)
+next
+  case (Just f)
+  then have determinate (call f arguments)
+    using deterministic
+    by (simp add: deterministic_function.def)
+  then show ?thesis
+    using Just
+    by (auto simp add: determinate.def finishes.def)
+qed
+
+/// A conjunction of operands that finish finishes.
+lemma conjunction_finishes:
+    fixes m n : possible failure datum
+  assumes left: finishes m
+      and right: finishes n
+    shows finishes (Scalar.conjunction m n)
+proof -
+  have each: finishes ({o | truth x = Falsehood ∧ o = Done x} ∪ map_result (apply_binary Algebra.And x) n) for x
+    by (rule union_finishes_right[OF map_result_finishes[OF right]])
+  have rest: ∀x. Done x ∈ m ⇒
+      finishes ({o | truth x = Falsehood ∧ o = Done x} ∪ map_result (apply_binary Algebra.And x) n)
+    using each
+    by blast
+  have first: finishes (conjoin_first m n)
+    using bind_finishes[OF left rest]
+    by (simp only: conjoin_first.def)
+  show ?thesis
+    using union_finishes_left[OF first]
+    by (simp only: Scalar.conjunction.def)
+qed
+
+/// A disjunction of operands that finish finishes.
+lemma disjunction_finishes:
+    fixes m n : possible failure datum
+  assumes left: finishes m
+      and right: finishes n
+    shows finishes (Scalar.disjunction m n)
+proof -
+  have each: finishes ({o | truth x = Truth ∧ o = Done x} ∪ map_result (apply_binary Algebra.Or x) n) for x
+    by (rule union_finishes_right[OF map_result_finishes[OF right]])
+  have rest: ∀x. Done x ∈ m ⇒
+      finishes ({o | truth x = Truth ∧ o = Done x} ∪ map_result (apply_binary Algebra.Or x) n)
+    using each
+    by blast
+  have first: finishes (disjoin_first m n)
+    using bind_finishes[OF left rest]
+    by (simp only: disjoin_first.def)
+  show ?thesis
+    using union_finishes_left[OF first]
+    by (simp only: Scalar.disjunction.def)
+qed
+
+/// Operands that each finish, evaluated in any order, finish.
+lemma operands_finish:
+    fixes es : list (scalar meaning)
+  assumes each: ∀a ← es. finishes (evaluate dialect env r a)
+    shows finishes (any_order (List.map (evaluate dialect env r) es))
+proof -
+  have ∀m. m ∈ List.map (evaluate dialect env r) es ⇒ finishes m
+    using each
+    by (auto simp add: list.member_map list.every_member)
+  then show ?thesis
+    by (rule any_order_finishes)
+qed
+
+/// An expression without subqueries finishes in a deterministic dialect:
+/// every function and operator it calls is determinate, and it reads no
+/// query that might diverge.
+///
+/// **Proof idea.** By induction on the expression: operands that finish
+/// finish in any order ([`operands_finish`]), and a determinate call on
+/// any of their results finishes ([`invoke_finishes`]).
+lemma evaluate_finishes:
+    fixes e : scalar meaning
+  assumes deterministic: deterministic_dialect dialect
+      and flat: scalar.every (λq. ⊥) e
+    shows finishes (evaluate dialect env r e)
+proof -
+  have functions: ∀f. functions dialect name = Just f ⇒ deterministic_function f for name
+    using deterministic
+    by (auto simp add: deterministic_dialect.def)
+  have operators: ∀f. operators dialect name = Just f ⇒ deterministic_function f for name
+    using deterministic
+    by (auto simp add: deterministic_dialect.def)
+  show ?thesis
+    using flat
+  proof (induct e)
+    case (Call name arguments)
+    have each: ∀a ← arguments. finishes (evaluate dialect env r a)
+      using Call
+      by (auto simp add: list.every_member)
+    have rest: ∀xs. Done xs ∈ any_order (List.map (evaluate dialect env r) arguments) ⇒
+        finishes (invoke name (functions dialect name) xs)
+      using invoke_finishes functions
+      by blast
+    show ?case
+      using bind_finishes[OF operands_finish[OF each] rest]
+      by (simp only: evaluate.simps)
+  next
+    case (Operator name operands)
+    have each: ∀a ← operands. finishes (evaluate dialect env r a)
+      using Operator
+      by (auto simp add: list.every_member)
+    have rest: ∀xs. Done xs ∈ any_order (List.map (evaluate dialect env r) operands) ⇒
+        finishes (invoke name (operators dialect name) xs)
+      using invoke_finishes operators
+      by blast
+    show ?case
+      using bind_finishes[OF operands_finish[OF each] rest]
+      by (simp only: evaluate.simps)
+  next
+    case (Not inner)
+    then show ?case
+      by (auto intro: map_result_finishes)
+  next
+    case (IsNull inner)
+    then show ?case
+      by (auto intro: map_result_finishes)
+  next
+    case (And left right)
+    then show ?case
+      by (auto intro: conjunction_finishes)
+  next
+    case (Or left right)
+    then show ?case
+      by (auto intro: disjunction_finishes)
+  next
+    case (If condition positive negative)
+    have tested: finishes (evaluate dialect env r condition)
+      using If
+      by auto
+    have branches: ∀x. Done x ∈ evaluate dialect env r condition ⇒
+        finishes (if truth x == Truth then evaluate dialect env r positive else evaluate dialect env r negative)
+      using If
+      by auto
+    show ?case
+      using bind_finishes[OF tested branches]
+      by (simp only: evaluate.simps)
+  qed auto
+qed
+
+/// An expression without subqueries that cannot fail has a single value in
+/// a deterministic dialect: it finishes ([`evaluate_finishes`]) and has at
+/// most one result ([`evaluate_at_most_one_result`]).
+corollary evaluate_single_value:
+    fixes e : scalar meaning
+  assumes deterministic: deterministic_dialect dialect
+      and flat: scalar.every (λq. ⊥) e
+      and free: failure_free (evaluate dialect env r e)
+    shows ∃v. evaluate dialect env r e = pure v
+proof -
+  have subqueries: scalar.every (λq. ∀env. at_most_one_result (q env)) e
+    using flat
+    by (auto simp add: scalar.every_member)
+  show ?thesis
+    by (rule finishing_single_result[OF free evaluate_at_most_one_result[OF deterministic subqueries]
+      evaluate_finishes[OF deterministic flat]])
+qed
+
+/// Rows.
+section Rows
+
+/// Running `f` on every row in any order and collecting the rows has at
+/// most one result when `f` has at most one result at every row.
+lemma flat_each_at_most_one_result:
+  assumes pointwise: ∀x ∈# M. at_most_one_result (f x)
+    shows at_most_one_result (flat_each f M)
+using at_most_one_result_map_result[OF at_most_one_result_each[OF pointwise]]
+by (simp add: flat_each.def)
+
+/// The rows on which a condition is true are determined in a deterministic
+/// dialect when the condition's subqueries have at most one result.
+lemma where_rows_at_most_one_result:
+    fixes c : scalar meaning
+  assumes deterministic: deterministic_dialect dialect
+      and condition: scalar.every (λq. ∀env. at_most_one_result (q env)) c
+    shows at_most_one_result (where_rows dialect env c M)
+proof -
+  have pointwise: ∀r ∈# M. at_most_one_result (map_result (λx. if truth x == Truth then {#r#} else Multiset.empty)
+                                                  (evaluate dialect env r c))
+    using evaluate_at_most_one_result[OF deterministic condition]
+    by (auto intro: at_most_one_result_map_result)
+  show ?thesis
+    using flat_each_at_most_one_result[OF pointwise]
+    by (simp add: where_rows.def)
+qed
+
+/// Continuing after two computations, run in either order, has at most one
+/// result when each of the three parts has.
+lemma pairs_at_most_one_result:
+    fixes m : possible ε α
+      and n : possible ε β
+      and g : α → β → possible ε γ
+  assumes first: at_most_one_result m
+      and second: at_most_one_result n
+      and continued: ∀x y. at_most_one_result (g x y)
+    shows at_most_one_result (Outcome.bind (both m n) (λ(x, y). g x y))
+proof -
+  have split: at_most_one_result ((λ(x, y). g x y) p) for p
+    using continued
+    by (cases p) auto
+  show ?thesis
+    using at_most_one_result_both[OF first second] split
+    by (auto intro: at_most_one_result_bind)
+qed
+
+/// The rounds of a recursive common table expression have at most one
+/// result when its step has at most one result in every environment.
+lemma rounds_at_most_one_result:
+  assumes step: ∀env. at_most_one_result (s env)
+    shows at_most_one_result (rounds fresh s env A)
+proof -
+  have round: at_most_one_result (round_step fresh s env state) for state
+  proof -
+    obtain seen latest where pair: state = (seen, latest)
+      by (cases state) blast
+    show ?thesis
+      using step pair
+      by (cases size latest == Zero) (auto intro: at_most_one_result_map_result)
+  qed
+  show ?thesis
+    using round
+    by (auto simp add: rounds.def intro: run_at_most_one_result)
+qed
+
+/// Aggregation.
+section Aggregation
+
+/// A deterministic order-insensitive aggregate has at most one result on a
+/// group: every listing of the group combines alike.
+lemma combine_multiset_at_most_one_result:
+  assumes deterministic: deterministic_aggregate a
+      and insensitive: order_insensitive a
+    shows at_most_one_result (combine_multiset a M)
+proof -
+  obtain group where listed: of_list group = M
+    using multiset.cases
+    by force
+  have single: at_most_one_result (combine a group)
+    using deterministic
+    by (auto simp add: deterministic_aggregate.def intro: determinate_at_most_one_result)
+  have combine a group = combine_multiset a M
+    using insensitive listed
+    by (simp add: order_insensitive_iff)
+  then show ?thesis
+    using single
+    by simp
+qed
+
+/// An aggregate has at most one result on a group in a deterministic
+/// dialect when it is a count, or a named aggregate the dialect defines
+/// order-insensitively or not at all.
+lemma aggregate_outcomes_at_most_one_result:
+  assumes deterministic: deterministic_dialect dialect
+      and insensitive: aggregate_allowed (order_insensitive_named dialect) a
+    shows at_most_one_result (aggregate_outcomes dialect a G)
+proof (cases a)
+  case (Named name columns)
+  have order_insensitive_named dialect name
+    using insensitive Named
+    by simp
+  then show ?thesis
+    using deterministic Named
+    by (cases aggregates dialect name)
+       (auto simp add: deterministic_dialect.def order_insensitive_named.def
+             intro: combine_multiset_at_most_one_result)
+qed auto
+
+/// The aggregates of a group, computed in any order, have at most one row
+/// of values in a deterministic dialect when the dialect defines each named
+/// one order-insensitively or not at all.
+lemma aggregate_row_at_most_one_result:
+  assumes deterministic: deterministic_dialect dialect
+      and insensitive: List.all (aggregate_allowed (order_insensitive_named dialect)) as
+    shows at_most_one_result (aggregate_row_outcomes dialect as G)
+proof -
+  have pointwise: ∀m. m ∈ [aggregate_outcomes dialect a G | a ← as] ⇒ at_most_one_result m
+    using insensitive
+    by (induct as) (auto intro: aggregate_outcomes_at_most_one_result[OF deterministic])
+  show ?thesis
+    using at_most_one_result_any_order[OF pointwise]
+    by (simp add: aggregate_row_outcomes.def)
+qed
+
+/// Grouped aggregation of keyed rows has at most one result in a
+/// deterministic dialect that defines each named aggregate
+/// order-insensitively or not at all.
+lemma group_at_most_one_result:
+  assumes deterministic: deterministic_dialect dialect
+      and insensitive: List.all (aggregate_allowed (order_insensitive_named dialect)) as
+    shows at_most_one_result (group_outcomes dialect as keyed)
+proof -
+  have groups: at_most_one_result ((λ(key, G). map_result (List.append key)
+                                       (aggregate_row_outcomes dialect as (Multiset.map snd G))) g)
+      for g
+    using aggregate_row_at_most_one_result[OF deterministic insensitive]
+    by (cases g) (auto intro: at_most_one_result_map_result)
+  show ?thesis
+    using groups
+    by (auto simp add: group_outcomes.def intro: at_most_one_result_each)
+qed
+
+/// Grouping by keys whose subqueries have at most one result, with
+/// aggregates, has at most one result in a deterministic dialect that
+/// defines each named aggregate order-insensitively or not at all.
+lemma grouped_at_most_one_result:
+    fixes ks : list (scalar meaning)
+  assumes deterministic: deterministic_dialect dialect
+      and insensitive: List.all (aggregate_allowed (order_insensitive_named dialect)) as
+      and keys: List.all (scalar.every (λq. ∀env. at_most_one_result (q env))) ks
+    shows at_most_one_result (grouped_outcomes dialect env ks as M)
+proof (cases ks)
+  case Nil
+  then show ?thesis
+    using aggregate_row_at_most_one_result[OF deterministic insensitive]
+    by (auto intro: at_most_one_result_map_result)
+next
+  case (Cons k rest)
+  have keyed: at_most_one_result (each (λr. map_result (λkey. (key, r))
+                                              (any_order (List.map (evaluate dialect env r) ks))) M)
+    using operands_at_most_one_result[OF deterministic keys]
+    by (auto intro: at_most_one_result_each at_most_one_result_map_result)
+  show ?thesis
+    using Cons at_most_one_result_bind[OF keyed] group_at_most_one_result[OF deterministic insensitive]
+    by auto
+qed
+
+/// Queries.
+section Queries
+
+/// A projection of an input with at most one result has at most one result
+/// in a deterministic dialect when the projected expressions' subqueries
+/// have.
+lemma project_at_most_one_result:
+    fixes es : list (scalar meaning)
+  assumes deterministic: deterministic_dialect dialect
+      and expressions: List.all (scalar.every (λq. ∀env. at_most_one_result (q env))) es
+      and input: ∀env. at_most_one_result (m env)
+    shows at_most_one_result (project_query dialect es m env)
+using input operands_at_most_one_result[OF deterministic expressions]
+by (auto simp add: project_query.def intro: at_most_one_result_bind at_most_one_result_each)
+
+/// A filter of an input with at most one result has at most one result in a
+/// deterministic dialect when the condition's subqueries have.
+lemma where_at_most_one_result:
+    fixes c : scalar meaning
+  assumes deterministic: deterministic_dialect dialect
+      and condition: scalar.every (λq. ∀env. at_most_one_result (q env)) c
+      and input: ∀env. at_most_one_result (m env)
+    shows at_most_one_result (where_query dialect c m env)
+using input where_rows_at_most_one_result[OF deterministic condition]
+by (auto simp add: where_query.def intro: at_most_one_result_bind)
+
+/// Two inputs with at most one result each, combined, have at most one
+/// result.
+lemma combine_at_most_one_result:
+  assumes left: ∀env. at_most_one_result (m env)
+      and right: ∀env. at_most_one_result (n env)
+    shows at_most_one_result (combine_query f m n env)
+using left right
+by (auto simp add: combine_query.def intro: at_most_one_result_map_result at_most_one_result_both)
+
+/// A lateral join of queries with at most one result each has at most one
+/// result.
+lemma lateral_at_most_one_result:
+  assumes left: ∀env. at_most_one_result (m env)
+      and right: ∀env. at_most_one_result (n env)
+    shows at_most_one_result (lateral_query m n env)
+proof -
+  have rows: at_most_one_result (flat_each (λr. map_result (Multiset.map (List.append r)) (n (enter r env))) A) for A
+    using right
+    by (auto intro: flat_each_at_most_one_result at_most_one_result_map_result)
+  show ?thesis
+    using left rows
+    by (auto simp add: lateral_query.def intro: at_most_one_result_bind)
+qed
+
+/// A left outer join of queries with at most one result each has at most
+/// one result in a deterministic dialect when the condition's subqueries
+/// have.
+lemma left_join_at_most_one_result:
+    fixes c : scalar meaning
+  assumes deterministic: deterministic_dialect dialect
+      and condition: scalar.every (λq. ∀env. at_most_one_result (q env)) c
+      and left: ∀env. at_most_one_result (m env)
+      and right: ∀env. at_most_one_result (n env)
+    shows at_most_one_result (left_join_query dialect width c m n env)
+proof -
+  have rows: at_most_one_result (flat_each (λr. map_result (pad_unmatched width r)
+                                                  (matching_rows dialect env c r B)) A)
+      for A B
+    using where_rows_at_most_one_result[OF deterministic condition]
+    by (auto simp add: matching_rows.def intro: flat_each_at_most_one_result at_most_one_result_map_result)
+  show ?thesis
+    using left right rows
+    by (auto simp add: left_join_query.def intro: pairs_at_most_one_result)
+qed
+
+/// A semi-join or anti-join of queries with at most one result each has at
+/// most one result in a deterministic dialect when the condition's
+/// subqueries have and a deciding truth decides the test `keep`: stopping at
+/// a deciding partner keeps the row exactly when the full test would.
+lemma filter_join_at_most_one_result:
+    fixes c : scalar meaning
+      and keep : multiset truth_value → bool
+  assumes deterministic: deterministic_dialect dialect
+      and condition: scalar.every (λq. ∀env. at_most_one_result (q env)) c
+      and decisive: ∀y N. decides y ⇒ y ∈# N ⇒ keep N = keep {#y#}
+      and left: ∀env. at_most_one_result (m env)
+      and right: ∀env. at_most_one_result (n env)
+    shows at_most_one_result (filter_join_query decides keep dialect c m n env)
+proof -
+  have pointwise: ∀s ∈# B. at_most_one_result (map_result truth (evaluate dialect env (r ++ s) c)) for r B
+    using evaluate_at_most_one_result[OF deterministic condition]
+    by (auto intro: at_most_one_result_map_result)
+  have partners: at_most_one_result (map_result (λT. keep_if (keep T) r) (partner_truths decides dialect env c r B))
+      for r B
+  proof -
+    have kept: keep_if (keep N) r = keep_if (keep {#y#}) r
+        if decided: decides y
+       and present: y ∈# N
+        for y N
+      by (simp only: decisive[OF decided present])
+    show ?thesis
+      using at_most_one_result_decide_any[OF pointwise kept]
+      by (simp add: partner_truths.def)
+  qed
+  have rows: at_most_one_result (flat_each (λr. map_result (λT. keep_if (keep T) r)
+                                                  (partner_truths decides dialect env c r B)) A)
+      for A B
+    using partners
+    by (auto intro: flat_each_at_most_one_result)
+  show ?thesis
+    using left right rows
+    by (auto simp add: filter_join_query.def intro: pairs_at_most_one_result)
+qed
+
+/// A grouped aggregation of an input with at most one result has at most
+/// one result in a deterministic dialect when the keys' subqueries have and
+/// the dialect defines each named aggregate order-insensitively or not at
+/// all.
+lemma aggregate_at_most_one_result:
+    fixes ks : list (scalar meaning)
+  assumes deterministic: deterministic_dialect dialect
+      and insensitive: List.all (aggregate_allowed (order_insensitive_named dialect)) as
+      and keys: List.all (scalar.every (λq. ∀env. at_most_one_result (q env))) ks
+      and input: ∀env. at_most_one_result (m env)
+    shows at_most_one_result (aggregate_query dialect ks as m env)
+using input grouped_at_most_one_result[OF deterministic insensitive keys]
+by (auto simp add: aggregate_query.def intro: at_most_one_result_bind)
+
+/// A common table expression and a body with at most one result each have
+/// at most one result.
+lemma with_at_most_one_result:
+  assumes first: ∀env. at_most_one_result (m env)
+      and body: ∀env. at_most_one_result (n env)
+    shows at_most_one_result (with_query m n env)
+using first body
+by (auto simp add: with_query.def intro: at_most_one_result_bind)
+
+/// A recursive common table expression whose anchor, step and body have at
+/// most one result each has at most one result, whatever rows each round
+/// adds.
+lemma recursive_at_most_one_result:
+  assumes anchor: ∀env. at_most_one_result (m env)
+      and step: ∀env. at_most_one_result (s env)
+      and body: ∀env. at_most_one_result (n env)
+    shows at_most_one_result (recursive_query fresh m s n env)
+using anchor rounds_at_most_one_result[OF step] body
+by (auto simp add: recursive_query.def intro: at_most_one_result_bind)
+
+/// A query has at most one result in a deterministic dialect when the
+/// dialect defines each aggregate it names order-insensitively or not at
+/// all, and exactly one when it is moreover typed, error-free and has a
+/// result.
+section Determinism
+
+/// In a deterministic dialect, a query each of whose named aggregates the
+/// dialect defines order-insensitively, or not at all, has at most one
+/// result in every environment: the orders the core semantics leaves open,
+/// and the partners at which a search may stop, change only which failure is
+/// met.
+///
+/// **Proof idea.** By induction on the query, one lemma for each
+/// combinator; the expressions of each are covered by
+/// [`evaluate_at_most_one_result`], their subqueries by induction.
+theorem outcomes_at_most_one_result:
+    fixes D : τ → multiset row
+  assumes deterministic: deterministic_dialect dialect
+      and insensitive: aggregates_allowed (order_insensitive_named dialect) q
+    shows at_most_one_result (outcomes dialect D q env)
+using insensitive
+proof (induct q arbitrary: env)
+  case (Project es input)
+  then show ?case
+    by (auto intro: project_at_most_one_result[OF deterministic] operands_subqueries simp del: List.all_map)
+next
+  case (Where c input)
+  then show ?case
+    by (auto intro: where_at_most_one_result[OF deterministic] operand_subqueries)
+next
+  case (Cross a b)
+  then show ?case
+    by (auto simp add: cross_query.def intro: combine_at_most_one_result)
+next
+  case (LeftJoin width c a b)
+  then show ?case
+    by (auto intro: left_join_at_most_one_result[OF deterministic] operand_subqueries)
+next
+  case (SemiJoin c a b)
+  then show ?case
+    using semi_join_decisive
+    by (auto intro: filter_join_at_most_one_result[OF deterministic] operand_subqueries)
+next
+  case (AntiJoin c a b)
+  then show ?case
+    using anti_join_decisive
+    by (auto intro: filter_join_at_most_one_result[OF deterministic] operand_subqueries)
+next
+  case (NullAwareAntiJoin c a b)
+  then show ?case
+    using null_aware_anti_join_decisive
+    by (auto intro: filter_join_at_most_one_result[OF deterministic] operand_subqueries)
+next
+  case (Aggregate ks as input)
+  then show ?case
+    by (auto intro: aggregate_at_most_one_result[OF deterministic] operands_subqueries simp del: List.all_map)
+qed (auto intro: lateral_at_most_one_result at_most_one_result_map_result
+  combine_at_most_one_result with_at_most_one_result recursive_at_most_one_result)
+
+/// A typed error-free query in a well-typed, deterministic dialect that
+/// defines each aggregate the query names order-insensitively, or not at
+/// all, has exactly its result once it has one: it cannot fail
+/// ([`query_failure_free`]) and has at most one result. Divergence alone is
+/// not excluded.
+corollary outcomes_single_result:
+    fixes S : schema τ
+      and D : τ → multiset row
+  assumes typed_dialect: well_typed_dialect dialect
+      and deterministic: deterministic_dialect dialect
+      and insensitive: aggregates_allowed (order_insensitive_named dialect) q
+      and stored: instance_of S D
+      and scope: fits sc env
+      and typed: query_type dialect S q sc = Just cs
+      and checked: error_free dialect q
+      and reached: Done A ∈ outcomes dialect D q env
+    shows outcomes dialect D q env = pure A
+proof -
+  have free: failure_free (outcomes dialect D q env)
+    by (rule query_failure_free[OF typed_dialect stored scope typed checked])
+  have single: at_most_one_result (outcomes dialect D q env)
+    by (rule outcomes_at_most_one_result[OF deterministic insensitive])
+  show ?thesis
+    by (rule failure_free_single_result[OF free single reached])
+qed

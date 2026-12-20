@@ -1,0 +1,1226 @@
+/// The arithmetic solver as a theory solver of the SMT engine.
+///
+/// The engine registers the numeric terms and the comparison atoms of its
+/// term table with the arithmetic family. Every registered term has its
+/// affine form over leaf terms ([`theory@Logic.SMT.Linear.Terms`]); a leaf
+/// receives a variable of the [arithmetic solver][`theory@Logic.SMT.Integer.Solver`],
+/// of integer sort when the leaf is. A comparison atom asserts a constraint
+/// $p \le k$ or $p < k$ over leaves. With $p$ turned so that its first
+/// coefficient is positive, the atom becomes a bound on the variable of
+/// $p$: the leaf itself, or a slack variable shared by every atom with the
+/// same form ([`form_variable`]). Turning $p$ round exchanges the atom's
+/// literals ([`solver_literal`]), so the literal of the engine and the
+/// literal of the solver differ in sign on such an atom. A constant
+/// comparison is decided at once by a unit clause. A comparison over
+/// integer leaves whose integer coefficients share a factor $g > 1$ is
+/// replaced, for the solver, by the comparison of the divided form with the
+/// bound rounded down, $p / g \le \lfloor k_0 / g \rfloor$ for the greatest
+/// integer $k_0$ that $p$ may take, a new atom that two certified clauses
+/// make equivalent to it ([`register_divided`]); its relaxation is the
+/// tighter.
+///
+/// Assigned literals assert bounds, and a bound that crosses the opposite
+/// bound submits its conflict at once. At each propagation fixpoint at
+/// which it is not idle ([`idle`]), as it always is without arithmetic, the
+/// solver reports the literals that unate propagation implied and repairs
+/// the values with a small pivot budget, submitting any conflict row
+/// ([`partial_budget`]) and leaving integrality to the final check. Then
+/// it implies the atoms that the [rows][`theory@Logic.SMT.Linear.Rows`]
+/// of the variables bounded since the last fixpoint decide
+/// ([`propagate_along_rows`]). The final check repairs with a larger
+/// budget ([`final_budget`]). It submits a conflict, or accepts the
+/// assignment ([`accept_point`]), or deals with an integer variable that
+/// lies strictly between $k$ and $k + 1$, in this order. Such a check
+/// first tries the
+/// [largest-cube test][`theory@Logic.SMT.Integer.Cube`]: when the
+/// assignment of a system whose bounds are tightened rounds to a point of
+/// the original system with integer values on every integer variable,
+/// that point is accepted instead. Otherwise it deals with the variable
+/// ([`integer_check`]). First, a row that fails the plain or the extended
+/// [gcd test][`theory@Logic.SMT.Integer.GCD`], or else a combination of
+/// rows that [Diophantine elimination][`theory@Logic.SMT.Integer.Diophantine`]
+/// shows no integers satisfy, is submitted as a conflict. Second, when the
+/// elimination met a combination of rows whose free part is an integral
+/// form $q$ that the bounds confine to a finite range, the value
+/// $s + d\delta$ of $q$ is not an integer, and that range holds no more
+/// integers than the variable's, the solver asks for a decision on the new
+/// atom $q \le \lfloor s + d\delta \rfloor$, towards the nearer integer
+/// ([`bounded_form`]). Last, the variable is resolved
+/// ([`resolve_fractional`]): on every other such check by the Gomory cuts
+/// of the first rows of integer variables that have them, at most
+/// [`cut_budget`], learned clauses whose literals are new atoms
+/// ([`request_cuts`]), and otherwise by asking for a decision on the new
+/// atom $p \le k$ for the variable's form $p$ (branch and bound), towards
+/// the nearer of $k$ and $k + 1$ ([`request_branch`]). A problem without
+/// such a bounded form reaches the cuts and branches of the variable on
+/// every final check that finds no conflict.
+///
+/// Each conflict is certified over the comparison atoms of the table: by
+/// Farkas–Motzkin weights on the literals of their nodes, which the leaves
+/// of certificates name ([`node_weights`]), or by an integer branch tree
+/// when bounds were rounded, whose split forms over the solver's variables
+/// are read back as forms over leaves ([`expand_tree`]); a cut, a gcd
+/// conflict or a Diophantine conflict by its branch tree, read in the same
+/// way. A literal implied by unate propagation has the clause of its
+/// reason and two weights; one implied through a row has the clause of the
+/// bounds that the row summed, certified as a conflict is. Every lemma is
+/// sent checked ([`send_lemma`]), and every explanation given checked, by
+/// the checker's test of the arithmetic lemmas over the forms of the nodes
+/// that the lemma cites (`Logic.SMT.Integer.Validation.cited_test`), which
+/// accepts only what the checker's test accepts and reads no forms beyond
+/// them: only when the test accepts its clause in the current table, and
+/// as a refusal, which the engine counts as a defect, otherwise.
+///
+/// An equation between arithmetic terms reaches the solver through its two
+/// comparisons. Registering the equation interns them
+/// ([`intern_comparisons`]); the engine internalises them and gives the
+/// equation the definitional clauses of its split, as
+/// `Logic.SMT.Preprocess.Tseitin` defines them. When the E-graph merges two
+/// arithmetic terms, the engine is asked to put their equation on the trail
+/// ([`merge_terms`]).
+///
+/// A product of terms that are not constants is a
+/// [monomial][`theory@Logic.SMT.Nonlinear.Monomials`]: a leaf with a
+/// variable of its own, whose factors' leaves receive variables too
+/// ([`register_monomial`]); a product of three or more such terms first
+/// interns its tail, the product of all but the first
+/// ([`register_product`]). A model of the linear constraints is accepted
+/// only when it values every monomial at the product of its factors
+/// ([`products_agree`]). Otherwise the final check submits the
+/// [lemmas][`theory@Logic.SMT.Nonlinear.Lemmas`] that exclude the model
+/// for the first monomials it violates, at most `product_budget` of them,
+/// chosen from the model and the bounds that the solver asserts of the
+/// factors ([`factor_range`]), together with a lemma of monotonicity
+/// between each and a monomial of its sort that shares a factor with it:
+/// learned clauses over new atoms at the
+/// monomial's sort, each certified by its degree-two certificate with the
+/// positions of the tails of its products ([`product_tails`]), so that its
+/// validator never reads the table's index ([`request_product_lemmas`]). Each query has `product_rounds` such
+/// checks ([`restore_rounds`]). Both budgets are given when the theory
+/// starts ([`initial_theory`]), so that each caller of the engine states
+/// its own (`Logic.SMT.Engine.limits`).
+///
+/// A node whose value fixed axioms determine
+/// ([`Logic.SMT.Linear.Terms.axiomatised`]), such as an integer quotient or
+/// remainder, a quotient of reals by a divisor term, an absolute value or
+/// an integer part, is a leaf with a variable of its own, and the tests
+/// whether a real is an integer and whether an integer is divisible are
+/// atoms that the solver leaves to the search: the definitional clauses of
+/// such a node, the fixed axioms of `Logic.SMT.Preprocess.Axioms`, fix its
+/// value, except that a quotient by $0$ is left free. Preprocessing and the engine
+/// intern all the nodes that these axioms cite in one step, before the node
+/// is internalised (`Logic.SMT.Preprocess.Equations.intern_equations`), so
+/// the search holds every axiom of each such node that the solver
+/// registers.
+///
+/// The solver is sound and incomplete. It reports that it cannot conclude
+/// when a registered term or atom uses an operation that linear arithmetic
+/// does not interpret, such as a quotient by a term, when the values
+/// of its model disagree with an equation between arithmetic terms that
+/// the E-graph decided, or with such a disequation that it has already
+/// asked the engine to split ([`split_pairs`]), or when they still
+/// disagree with a monomial once the query's rounds of lemmas are spent. In
+/// model-based theory combination, only the numeric shared terms are
+/// compared, by their forms evaluated in the model realised at the last
+/// consistent final check; a comparison atom shared with another family
+/// has no value of its own, and the search decides it. For the same reason
+/// the solver records equations and disequations only between numeric
+/// terms: the E-graph also puts each comparison atom that the search
+/// assigns into the class of truth or of falsity, which it keeps apart,
+/// but the solver has the atoms' truth from their literals.
+theory Logic.SMT.Integer.Theory where
+
+import Algebra.LinearInequalities.Infinitesimal as Infinitesimal
+open import Algebra.LinearInequalities.Integer.Split as IntegerSplit
+open import Algebra.LinearInequalities.Sparse.Basic
+import Algebra.LinearInequalities.Sparse.Certificate as Sparse
+open import Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+import Arithmetic.Integer.Absolute as IntegerAbsolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Floor
+import Arithmetic.Rational.Order
+open import Arithmetic.Rational.Reduction
+open import Data.Array.Basic as Array
+open import Data.Array.Growth
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+import Data.Codec.OptionalNatural as Code
+open import Data.Hash.Basic
+import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+import Data.List.Deduplicate as Deduplicate
+import Data.List.Equality
+open import Data.List.Lookup
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+import Logic.SMT.BitVector.Theory.Blast.Certificate as Blast
+import Logic.SMT.Certificate.Basic as Certificate
+import Logic.SMT.Core.Theory as Theory
+open import Logic.SMT.Core.Workspace
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.Integer.Basic
+open import Logic.SMT.Integer.Certificate
+open import Logic.SMT.Integer.Check
+open import Logic.SMT.Integer.Cube
+open import Logic.SMT.Integer.Cuts
+open import Logic.SMT.Integer.Diophantine
+open import Logic.SMT.Integer.Explanation
+open import Logic.SMT.Integer.GCD
+open import Logic.SMT.Integer.Solver
+open import Logic.SMT.Integer.Validation
+open import Logic.SMT.Linear.Atoms
+open import Logic.SMT.Linear.Basic
+import Logic.SMT.Linear.Bounds as Bounds
+open import Logic.SMT.Linear.Explanation
+open import Logic.SMT.Linear.Propagation
+open import Logic.SMT.Linear.Rows
+open import Logic.SMT.Linear.Simplex
+open import Logic.SMT.Linear.Tableau
+open import Logic.SMT.Linear.Terms
+open import Logic.SMT.Nonlinear.Certificate
+open import Logic.SMT.Nonlinear.Lemmas
+open import Logic.SMT.Nonlinear.Monomials
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort as Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+open import Order.Linear
+
+/// The registry of terms and atoms.
+section Registry
+
+/// What the theory knows of the terms and atoms registered with it.
+structure registry = Registry
+  /// The affine form of every node of the table read so far.
+  term_forms : array affine,
+  /// For each node, zero when it has no variable and `v + 1` for its
+  /// variable `v` of the solver.
+  node_variables : array ℕ,
+  /// For each variable of the solver, its form over leaf nodes: the leaf
+  /// itself for the variable of a leaf, the defining form for a slack
+  /// variable.
+  definitions : array (sparse_form ℕ ℚ),
+  /// The slack variables of forms with at least two terms, as the forms
+  /// and variables of each list of leaves.
+  slacks : HashMap.hash_map (list ℕ) (list (sparse_form ℕ ℚ × ℕ)),
+  /// For each SAT variable, whether its atom is the solver's atom with
+  /// the literals exchanged.
+  exchanged : array bool,
+  /// Whether a registered term or atom uses an operation that linear
+  /// arithmetic does not interpret, a monomial aside.
+  unsupported : bool,
+  /// The monomials among the registered leaves.
+  monomials : list product_monomial
+
+/// The registry of no terms.
+def empty_registry : registry where
+  empty_registry =
+    Registry Array.empty Array.empty Array.empty HashMap.empty Array.empty False []
+
+/// The solver's literal for the engine's literal `l`, and the engine's for
+/// the solver's: the complement when the atom of `l` exchanges literals.
+def solver_literal : registry → ℕ → ℕ where
+  solver_literal r l =
+    if default False (get (exchanged r) (Literal.variable l)) then Literal.complement l else l
+
+/// Weighted reasons with every literal read by [`solver_literal`].
+def engine_reasons : registry → weights → weights where
+  engine_reasons r reasons = [(w, solver_literal r l) | (w, l) ← reasons]
+
+/// The node of the variable `v` of the search, whose atom it is. Every
+/// variable of the engine's reasons is the atom of a comparison node that
+/// the solver registered; a private variable would read as node zero,
+/// truth, which no Farkas–Motzkin weight can cite.
+def variable_node : workspace → ℕ → ℕ where
+  variable_node ws v = (case node_of_variable ws v of Zero ⇒ Zero | Suc t ⇒ t)
+
+/// Weighted reasons of the engine as the Farkas–Motzkin weights of a
+/// certificate's leaf, whose literals name nodes
+/// (`Logic.SMT.Certificate.Basic`): the weighted literals over the
+/// variables of the search ([`farkas_weights`]), each renamed to its
+/// variable's node in the workspace `ws`.
+def node_weights : workspace → weights → list (ℚ × CNF.literal ℕ) where
+  node_weights ws reasons =
+    [(w, CNF.rename_literal (variable_node ws) l) | (w, l) ← farkas_weights reasons]
+
+/// Variables.
+section Variables
+
+/// The variable of the leaf node `t`, created when the node has none, of
+/// integer sort when the node is.
+def leaf_variable : arithmetic → registry → table → ℕ → arithmetic × registry × ℕ where
+  leaf_variable a r terms t =
+    (case default 0 (get (node_variables r) t) of
+       Suc v ⇒ (a, r, v)
+     | Zero ⇒
+         let (a1, v) = new_variable a (integral_leaf terms t) in
+         let nodes = set (cover (node_variables r) t 0) t (Suc v) in
+         let defs = push (definitions r) [(t, 1)] in
+         (a1, with_definitions defs (with_node_variables nodes r), v))
+
+/// The form over the solver's variables of a form over leaf nodes,
+/// creating the variables of its leaves.
+fun leaf_terms :
+    arithmetic → registry → table → sparse_form ℕ ℚ → arithmetic × registry × sparse_form ℕ ℚ where
+  leaf_terms a r _ [] = (a, r, []) |
+  leaf_terms a r terms ((t, c) # p) =
+    let (a1, r1, v) = leaf_variable a r terms t in
+    let (a2, r2, q) = leaf_terms a1 r1 terms p in
+    (a2, r2, (v, c) # q)
+
+/// Whether a form over leaf nodes takes integer values: its leaves are
+/// integers and its coefficients are integers.
+def integral_form_of : table → sparse_form ℕ ℚ → bool where
+  integral_form_of terms p = allb (λ(t, c). integral_leaf terms t && integer_valued c) p
+
+/// Record the slack variable `v` of the form `p` over leaf nodes.
+def add_slack_variable : registry → sparse_form ℕ ℚ → ℕ → registry where
+  add_slack_variable r p v =
+    (let leaves = [t | (t, _) ← p] in
+     let known = default [] (HashMap.lookup (slacks r) leaves) in
+     let r1 = with_slacks (HashMap.insert (slacks r) leaves ((p, v) # known)) r in
+     with_definitions (push (definitions r) p) r1)
+
+/// The slack variable of the form `p` over leaf nodes, when it has one.
+def known_slack : registry → sparse_form ℕ ℚ → maybe ℕ where
+  known_slack r p =
+    let known = default [] (HashMap.lookup (slacks r) [t | (t, _) ← p]) in
+    lookup_by (λq p'. q == p') p known
+
+/// The slack variable of the form `p` over leaf nodes, created when `p` has
+/// none.
+def slack_of : arithmetic → registry → table → sparse_form ℕ ℚ → arithmetic × registry × ℕ where
+  slack_of a r terms p =
+    (case known_slack r p of
+       Just v ⇒ (a, r, v)
+     | Nothing ⇒
+         let whole = integral_form_of terms p in
+         let (a1, r1, q) = leaf_terms a r terms p in
+         let (a2, v) = new_term a1 q whole in
+         (a2, add_slack_variable r1 p v, v))
+
+/// The variable of a nonempty form over leaf nodes: the variable of the
+/// leaf for a single leaf with coefficient one, and the slack variable of
+/// the form otherwise.
+fun form_variable :
+    arithmetic → registry → table → sparse_form ℕ ℚ → arithmetic × registry × ℕ where
+  form_variable a r terms [(t, c)] =
+    if c == 1 then leaf_variable a r terms t else slack_of a r terms [(t, c)] |
+  form_variable a r terms p = slack_of a r terms p
+
+/// The variable of a form over leaf nodes, when it has one, as
+/// [`form_variable`] chooses it: the variable of the leaf for a single leaf
+/// with coefficient one, and the slack variable of the form otherwise.
+fun known_variable : registry → sparse_form ℕ ℚ → maybe ℕ where
+  known_variable r [(t, c)] =
+    if c == 1 then
+      Code.decode (default 0 (get (node_variables r) t))
+    else known_slack r [(t, c)] |
+  known_variable r p = known_slack r p
+
+/// Atoms.
+section Atoms
+
+/// Send the lemma of the literal codes `cs`, certified by the leaf `g` and
+/// forgettable when `f`, checked by the checker's test of the arithmetic
+/// lemmas over the forms of the nodes it cites
+/// (`Logic.SMT.Integer.Validation.cited_test`): as a clause when the test
+/// accepts it in the workspace's table, and as a refusal, which the engine
+/// counts as a defect, otherwise.
+def send_lemma : workspace → list ℕ → Certificate.leaf → bool → workspace where
+  send_lemma ws cs g f = submit_checked cited_test ws cs g f
+
+/// Record whether the atom of the SAT variable `v` exchanges literals.
+def set_exchanged : registry → ℕ → bool → registry where
+  set_exchanged r v turned = with_exchanged (set (cover (exchanged r) v False) v turned) r
+
+/// Mark the registry as holding an operation that linear arithmetic does
+/// not interpret.
+def mark_unsupported : registry → registry where
+  mark_unsupported r = with_unsupported True r
+
+/// Register the monomial of an arithmetic leaf, giving the leaves of its
+/// factors their variables, so that a model values them; a leaf of an
+/// arithmetic operation that is not a monomial is unsupported.
+fun register_monomial :
+    arithmetic → registry → table → maybe product_monomial → arithmetic × registry where
+  register_monomial a r _ Nothing = (a, mark_unsupported r) |
+  register_monomial a r terms (Just m) =
+    if has_monomial (monomials r) (product_node m) then (a, r)
+    else
+      let (a1, r1, _) = leaf_terms a r terms (linear_part (left_factor m)) in
+      let (a2, r2, _) = leaf_terms a1 r1 terms (linear_part (right_factor m)) in
+      (a2, with_monomials (m # monomials r2) r2)
+
+/// Register the monomial of the arithmetic leaf `t`. A product of three or
+/// more non-constant factors first interns its tail ([`product_tail`]),
+/// which the engine internalises and registers in turn, so that the
+/// monomial reads the tail as its second factor.
+def register_product :
+    arithmetic → registry → workspace → ℕ → arithmetic × registry × workspace where
+  register_product a r ws t =
+    (let terms0 = terms ws in
+     case product_tail terms0 (get (term_forms r)) t of
+       Nothing ⇒
+         (let (a1, r1) =
+            register_monomial a r terms0 (monomial_of (checked_lookup terms0) terms0 (get (term_forms r)) t) in
+          (a1, r1, ws))
+     | Just tail ⇒
+         let (ws1, _) = intern_node ws tail in
+         let terms1 = terms ws1 in
+         let forms = affines terms1 (term_forms r) in
+         let r1 = with_term_forms forms r in
+         let (a1, r2) = register_monomial a r1 terms1 (monomial_of (checked_lookup terms1) terms1 (get forms) t) in
+         (a1, r2, ws1))
+
+/// Register the comparison node `t`, whose constraint is $p \le k$, or
+/// $p < k$ when `strict` holds, as an atom of the solver. A constant
+/// comparison submits the unit clause of its true literal, certified by
+/// the false constraint of the other. Otherwise $p$ is turned, when its
+/// first coefficient is negative, into $q = -p$, and the atom $q \ge -k$
+/// is the negation of the solver's atom $q < -k$, or $q \le -k$ when
+/// `strict` holds.
+def register_bound :
+    arithmetic → registry → workspace → ℕ → sparse_form ℕ ℚ → bool → ℚ →
+      arithmetic × registry × workspace where
+  register_bound a r ws t p strict k =
+    (case p of
+       [] ⇒
+         (let truth = (if strict then 0 <? k else 0 ≤? k) in
+          let (ws1, l) = literal ws t truth in
+          let certificate = Certificate.Farkas (node_weights ws1 [(1, Literal.complement l)]) in
+          (a, r, send_lemma ws1 [l] certificate False))
+     | (_, c) # _ ⇒
+         let turned = c <? 0 in
+         let q = (if turned then scale_form (-1) p else p) in
+         let bound = (if turned then -k else k) in
+         let terms0 = terms ws in
+         let (a1, r1, v) = form_variable a r terms0 q in
+         let (ws1, s) = atom ws t in
+         let a2 = new_atom a1 s v (if turned then notb strict else strict) bound in
+         (a2, set_exchanged r1 s turned, ws1))
+
+/// Literals of new atoms.
+section Literals
+
+/// The leaf `t` as a term of the sort `s`: an integer leaf is read as a
+/// real when `s` is the reals.
+def cast_leaf : workspace → sort → ℕ → workspace × ℕ where
+  cast_leaf ws s t =
+    if s == Real && sort_of (terms ws) t == Integer then intern_node ws (Node ToReal [t] Real)
+    else (ws, t)
+
+/// The products of the numerals of the coefficients of `p` with its
+/// leaves, of the sort `s`.
+fun product_terms : workspace → sort → sparse_form ℕ ℚ → workspace × list ℕ where
+  product_terms ws _ [] = (ws, []) |
+  product_terms ws s ((t, c) # p) =
+    let (ws1, x) = cast_leaf ws s t in
+    let (ws2, numeral) = intern_node ws1 (Node (Numeral c) [] s) in
+    let (ws3, product) = intern_node ws2 (Node Multiply [numeral; x] s) in
+    let (ws4, rest) = product_terms ws3 s p in
+    (ws4, product # rest)
+
+/// The term of the sort `s` over leaf nodes of the form `p`: the leaf of a
+/// single leaf with coefficient one, and otherwise the sum of the products
+/// of the numerals of the coefficients with the leaves.
+fun form_term : workspace → sort → sparse_form ℕ ℚ → workspace × ℕ where
+  form_term ws s [(t, c)] =
+    if c == 1 then cast_leaf ws s t
+    else let (ws1, summands) = product_terms ws s [(t, c)] in
+         intern_node ws1 (Node Add summands s) |
+  form_term ws s p =
+    let (ws1, summands) = product_terms ws s p in intern_node ws1 (Node Add summands s)
+
+/// The literal of a new atom of the sort `s` comparing the form `p` over
+/// leaf nodes with the bound `k` by the operator `o`.
+def atom_literal : workspace → sort → operator → sparse_form ℕ ℚ → ℚ → workspace × ℕ where
+  atom_literal ws s o p k =
+    let (ws1, x) = form_term ws s p in
+    let (ws2, bound) = intern_node ws1 (Node (Numeral k) [] s) in
+    let (ws3, atom_node) = intern_node ws2 (Node o [x; bound] Boolean) in
+    literal ws3 atom_node True
+
+/// The literal of a new atom comparing the form `p` over leaf nodes with
+/// the bound `k` by the operator `o`, at the integers when `p` and `k`
+/// take integer values and at the reals otherwise.
+def comparison_literal : workspace → operator → sparse_form ℕ ℚ → ℚ → workspace × ℕ where
+  comparison_literal ws o p k =
+    let s = (if integral_form_of (terms ws) p && integer_valued k then Integer else Real) in
+    atom_literal ws s o p k
+
+/// Comparisons whose coefficients share a factor.
+section Divided comparisons
+
+/// The common factor $g > 1$ of the coefficients of the form `p`, when `p`
+/// is a form over integer leaves with integer coefficients that share one:
+/// $g$ with the form $p / g$, whose coefficients are integers. A form whose
+/// coefficients share no factor, or that Euclid's descent does not settle
+/// ([`common_divisor`]), has none, as has the empty form.
+def divided_content : table → sparse_form ℕ ℚ → maybe (ℚ × sparse_form ℕ ℤ) where
+  divided_content terms p =
+    if integral_form_of terms p then
+      (case common_divisor [c | (_, c) ← p] of
+         Nothing ⇒ Nothing
+       | Just g ⇒
+           if 1 <? g then
+             case traverse (divided_term g) p of
+               Nothing ⇒ Nothing
+             | Just q ⇒ Just (g, q)
+           else Nothing)
+    else Nothing
+
+/// The bound $k' = \lfloor k_0 / g \rfloor$ of the divided atom of a
+/// comparison $p \le k$, or $p < k$ when `strict` holds, whose form over
+/// integer leaves has the common factor $g$, for the greatest integer $k_0$
+/// that $p$ may take: $\lfloor k \rfloor$, or $\lceil k \rceil - 1$ when
+/// `strict` holds.
+def divided_bound : bool → ℚ → ℚ → ℤ where
+  divided_bound strict k g =
+    let greatest = (if strict then ceiling_by_division k - 1 else floor_by_division k) in
+    floor_by_division (rational greatest ⋅ g⁻¹)
+
+/// Register the comparison node `t`, whose constraint is $p \le k$, or
+/// $p < k$ when `strict` holds, where $p = g q$ is a form over integer
+/// leaves and $q$ has integer coefficients ([`divided_content`]), by the new
+/// atom $q \le k'$ ([`divided_bound`]). The solver sees only the new atom,
+/// whose relaxation $q \le k'$ is tighter than $q \le k / g$. Two clauses
+/// make the atoms equivalent at the integers:
+///
+/// - $\lnot t \lor (q \le k')$, by a split on $q$ at $k'$: the branch
+///   $q \le k'$ contradicts the negated new atom, and in the branch
+///   $k' + 1 \le q$ the constraint of `t` weighted by $1/g$ gives
+///   $k' + 1 \le k / g$, which is false since $k_0 < g (k' + 1)$;
+/// - $t \lor \lnot (q \le k')$, by Farkas–Motzkin weights: $g$ times
+///   $q \le k'$ gives $p \le g k' \le k_0$, which contradicts the negation
+///   of `t`.
+def register_divided : workspace → ℕ → ℚ → sparse_form ℕ ℤ → bool → ℚ → workspace where
+  register_divided ws t g q strict k =
+    let bound = divided_bound strict k g in
+    let (ws1, c) = atom_literal ws Integer LessEqual (rational_form q) (rational bound) in
+    let (ws2, l) = literal ws1 t True in
+    let split =
+      IntegerSplit.Split q bound (Leaf [(1, 1); (1, 2)]) (Leaf [(g⁻¹, 0); (1, 2)]) in
+    let ws3 = send_lemma ws2 [Literal.complement l; c] (Certificate.Integer split) False in
+    let weights = node_weights ws3 [(1, Literal.complement l); (g, c)] in
+    send_lemma ws3 [l; Literal.complement c] (Certificate.Farkas weights) False
+
+/// Certificates.
+section Certificates
+
+/// The form over leaf nodes of a form over the solver's variables, given
+/// the forms `defs` of the variables over leaf nodes.
+fun expand_form : array (sparse_form ℕ ℚ) → sparse_form ℕ ℚ → sparse_form ℕ ℚ where
+  expand_form _ [] = [] |
+  expand_form defs ((v, c) # p) =
+    plus_form (scale_form c (default [] (get defs v))) (expand_form defs p)
+
+/// A branch tree over the solver's variables read over leaf nodes: each
+/// split form expanded by [`expand_form`], whose coefficients are integers
+/// on the integer variables it splits on.
+fun expand_tree : array (sparse_form ℕ ℚ) → branch_tree → branch_tree where
+  expand_tree _ (Leaf weights) = Leaf weights |
+  expand_tree defs (IntegerSplit.Split p k below above) =
+    (let q = drop_zeros (expand_form defs (rational_form p)) in
+     IntegerSplit.Split [(t, floor_by_division c) | (t, c) ← q] k
+       (expand_tree defs below) (expand_tree defs above))
+
+/// The engine's clause and lemma for the weighted reasons `reasons` of the
+/// solver, with the branch tree `tree` over the solver's literals and
+/// variables that refutes them: Farkas–Motzkin weights over the nodes of
+/// the workspace `ws` when the tree is a leaf ([`node_weights`]), and the
+/// tree read over leaf nodes otherwise.
+def certified : workspace → registry → weights → branch_tree → list ℕ × Certificate.leaf where
+  certified ws r reasons tree =
+    let translated = engine_reasons r reasons in
+    let certificate =
+      (case tree of
+         Leaf _ ⇒ Certificate.Farkas (node_weights ws translated)
+       | IntegerSplit.Split _ _ _ _ ⇒
+           Certificate.Integer (expand_tree (definitions r) tree)) in
+    (conflict_clause translated, certificate)
+
+/// States.
+section States
+
+/// The state of the arithmetic theory.
+structure arithmetic_theory = ArithmeticTheory
+  /// The arithmetic solver.
+  decider : arithmetic,
+  /// The registered terms and atoms.
+  known : registry,
+  /// The equations, when the flag holds, and disequations between
+  /// arithmetic terms that the E-graph decided, each with the decision
+  /// level at which it was decided.
+  equations : list (ℕ × bool × ℕ × ℕ),
+  /// The current decision level.
+  depth : ℕ,
+  /// The rational at which the last consistent final check realised the
+  /// perturbation.
+  point : ℚ,
+  /// Whether the next final check that finds an integer variable with a
+  /// value that is not an integer tries a Gomory cut before a branch.
+  cut_next : bool,
+  /// The reasons of the literals implied through rows, and the variables
+  /// whose bounds were asserted since the last propagation.
+  derivation : derivations,
+  /// The final checks that may still submit lemmas about monomials.
+  rounds_left : ℕ,
+  /// The final checks of each query that may submit lemmas about
+  /// monomials, to which [`restore_rounds`] resets `rounds_left`.
+  product_rounds : ℕ,
+  /// The most violated monomials whose lemmas one final check submits.
+  product_budget : ℕ,
+  /// The pairs of arithmetic terms whose equations a final check has asked
+  /// the engine to split ([`split_pairs`]). Backtracking keeps them, since
+  /// the clauses of a split stay.
+  split_asked : HashMap.hash_map (ℕ × ℕ) bool
+
+/// The theory without terms, atoms or assertions, each of whose queries
+/// has `rounds` final checks that may submit lemmas about monomials, each
+/// check submitting those of at most `budget` monomials.
+def initial_theory : ℕ → ℕ → arithmetic_theory where
+  initial_theory rounds budget =
+    ArithmeticTheory empty_arithmetic empty_registry [] 0 0 False no_derivations rounds rounds
+      budget HashMap.empty
+
+/// The theory at the start of a query of an incremental script, with its
+/// rounds of lemmas about monomials restored, since they are a budget of
+/// each query.
+def restore_rounds : arithmetic_theory → arithmetic_theory where
+  restore_rounds s = with_rounds_left (product_rounds s) s
+
+/// The pivot budget of a check at a propagation fixpoint: enough to settle
+/// the few rows that a round of assertions disturbs, and small enough to
+/// leave the rest to later checks.
+def partial_budget : ℕ where
+  partial_budget = 64
+
+/// The rows along which a propagation fixpoint propagates at most: rows
+/// of the variables whose bounds were asserted since the last one.
+def row_budget : ℕ where
+  row_budget = 32
+
+/// The pivot budget of a final check, beyond which the final check
+/// reports that it cannot conclude.
+def final_budget : ℕ where
+  final_budget = 100000
+
+/// Values.
+section Values
+
+/// The value of the affine form `x` in the solver's model with the
+/// perturbation realised at `e`; a leaf without a variable counts zero.
+def form_value : arithmetic_theory → ℚ → affine → ℚ where
+  form_value s e x =
+    let nodes = node_variables (known s) in
+    foldr
+      (λterm total.
+         let (t, c) = term in
+         case default 0 (get nodes t) of
+           Zero ⇒ total
+         | Suc v ⇒ c ⋅ value (decider s) e v + total)
+      (constant_part x) (linear_part x)
+
+/// The value of the node `t` in the solver's model at `e`.
+def node_value : arithmetic_theory → ℚ → ℕ → ℚ where
+  node_value s e t = form_value s e (form_at (term_forms (known s)) t)
+
+/// The standard part of a perturbed bound on the side `side` when it is
+/// itself a bound, with whether that bound is strict: for a lower bound its
+/// infinitesimal part is not negative, and the bound is strict when it is
+/// positive; for an upper bound it is not positive, and the bound is strict
+/// when it is negative.
+def standard_bound : bound_side → Infinitesimal.delta ℚ → maybe (ℚ × bool) where
+  standard_bound side d =
+    let i = Infinitesimal.infinitesimal d in
+    let strict = (case side of Lower ⇒ 0 <? i | Upper ⇒ i <? 0) in
+    if strict || i == 0 then Just (Infinitesimal.standard d, strict) else Nothing
+
+/// The bounds that the solver asserts of the affine form $x = p + k$ over
+/// leaf nodes, each with whether it is strict: those of the variable of $p$
+/// ([`known_variable`]), offset by $k$, when they are bounds without their
+/// infinitesimal parts ([`standard_bound`]). The lemmas about a monomial
+/// take the corners of its factors' bounds
+/// ([`Logic.SMT.Nonlinear.Lemmas.envelope_lemmas`]).
+def factor_range : arithmetic_theory → affine → maybe (ℚ × bool) × maybe (ℚ × bool) where
+  factor_range s x =
+    let b = limits (engine (decider s)) in
+    let variable = known_variable (known s) (linear_part x) in
+    let shift = Maybe.map (λ(l, strict). (l + constant_part x, strict)) in
+    (shift (Maybe.bind variable (λv. Maybe.bind (Bounds.lower_bound b v) (standard_bound Lower))),
+     shift (Maybe.bind variable (λv. Maybe.bind (Bounds.upper_bound b v) (standard_bound Upper))))
+
+/// Whether the model at `e` values every monomial at the product of its
+/// factors.
+def products_agree : arithmetic_theory → ℚ → bool where
+  products_agree s e = monomials_hold (form_value s e) (monomials (known s))
+
+/// Whether the model at `e` agrees with every recorded equation and
+/// disequation.
+def agrees : arithmetic_theory → ℚ → bool where
+  agrees s e =
+    allb
+      (λ(_, equal, x, y).
+         let same = node_value s e x == node_value s e y in if equal then same else notb same)
+      (equations s)
+
+/// The key of a rational in a hash map: its sign and the magnitude and
+/// denominator code of its code in lowest terms, so that two rationals
+/// have the same key exactly when they are equal.
+def value_key : ℚ → bool × ℕ × ℕ where
+  value_key q = let (n, d) = lowest_code q in (0 ≤? q, IntegerAbsolute.magnitude n, d)
+
+/// The pairs of the terms `ts` whose values agree in the model at `e`,
+/// each term paired with the first term of its value, given the first
+/// term `seen` of each value of the earlier terms, by its key.
+fun equal_terms :
+    arithmetic_theory → ℚ → list ℕ → HashMap.hash_map (bool × ℕ × ℕ) ℕ → list (ℕ × ℕ) where
+  equal_terms _ _ [] _ = [] |
+  equal_terms s e (t # ts) seen =
+    (let key = value_key (node_value s e t) in
+     case HashMap.lookup seen key of
+       Just u ⇒ (u, t) # equal_terms s e ts seen
+     | Nothing ⇒ equal_terms s e ts (HashMap.insert seen key t))
+
+/// Equations.
+section Equations
+
+/// Intern the comparisons $x \le y$ and $x \ge y$ of an equation whose
+/// arguments are the arithmetic terms `x` and `y`, so that the engine
+/// internalises them and gives the equation the definitional clauses of its
+/// split.
+fun intern_comparisons : workspace → list ℕ → workspace where
+  intern_comparisons ws [x; y] =
+    let (ws1, _) = intern_node ws (Node LessEqual [x; y] Boolean) in
+    let (ws2, _) = intern_node ws1 (Node GreaterEqual [x; y] Boolean) in
+    ws2 |
+  intern_comparisons ws _ = ws
+
+/// The disequations between the arithmetic terms `x` and `y` that the model
+/// at `e` violates and that no final check has asked the engine to split
+/// yet ([`split_asked`]): each pair with the smaller node first, as their
+/// equation orders its arguments.
+def unsplit_violations : arithmetic_theory → ℚ → list (ℕ × ℕ) where
+  unsplit_violations s e =
+    concat
+      [let p = (if y <? x then (y, x) else (x, y)) in
+       if equal || notb (node_value s e x == node_value s e y) then []
+       else if HashMap.contains (split_asked s) p then []
+       else [p]
+       | (_, equal, x, y) ← equations s]
+
+/// Ask the engine to split the equations of the pairs `ps`: intern the
+/// comparisons of each pair ([`intern_comparisons`]) and submit its
+/// equation, whose definitions the engine sends again when the equation
+/// is internalised already (`Logic.SMT.Core.Dispatch.redefine_equation`),
+/// so that the search makes one comparison false while the equation is
+/// false; and record the pair as asked.
+fun split_pairs :
+    arithmetic_theory → workspace → list (ℕ × ℕ) → arithmetic_theory × workspace where
+  split_pairs s ws [] = (s, ws) |
+  split_pairs s ws ((a, b) # ps) =
+    split_pairs (with_split_asked (HashMap.insert (split_asked s) (a, b) True) s)
+      (submit (intern_comparisons ws [a; b]) (Equality a b)) ps
+
+/// Callbacks.
+section Callbacks
+
+/// Register the node `t`: read the forms of the new nodes, give a leaf
+/// its variable, a comparison its bound, or its divided atom when its
+/// coefficients share a factor ([`register_divided`]), and an equation its
+/// comparisons, and mark an operation that linear arithmetic does not
+/// interpret, unless the axioms of its definitional clauses fix it
+/// ([`Logic.SMT.Linear.Terms.axiomatised`]).
+def register_node : arithmetic_theory → workspace → ℕ → arithmetic_theory × workspace where
+  register_node s ws t =
+    let terms0 = terms ws in
+    let forms = affines terms0 (term_forms (known s)) in
+    let r = with_term_forms forms (known s) in
+    let n = node_at terms0 t in
+    if sort n == Boolean then
+      (case comparison terms0 (get forms) t of
+         Just c ⇒
+           (let p = Sparse.form c in
+            let strict = Sparse.strict c in
+            let bound = Sparse.bound c in
+            case divided_content terms0 p of
+              Just (g, q) ⇒ (with_known r s, register_divided ws t g q strict bound)
+            | Nothing ⇒
+                let (a1, r1, ws1) = register_bound (decider s) r ws t p strict bound in
+                (with_known r1 (with_decider a1 s), ws1))
+       | Nothing ⇒
+           if operator n == Equal then (with_known r s, intern_comparisons ws (arguments n))
+           else if axiomatised terms0 t then (with_known r s, ws)
+           else (with_known (mark_unsupported r) s, ws))
+    else
+      (case linear_part (form_at forms t) of
+         [] ⇒ (with_known r s, ws)
+       | (u, _) # _ ⇒
+           if u == t then
+             (let (a1, r1, _) = leaf_variable (decider s) r terms0 t in
+              let (a2, r2, ws1) =
+                (if owner (operator n) == Sort.Arithmetic && notb (axiomatised terms0 t) then
+                   register_product a1 r1 ws t
+                 else (a1, r1, ws)) in
+              (with_known r2 (with_decider a2 s), ws1))
+           else (with_known r s, ws))
+
+/// Submit the conflict that the solver records, if any.
+def submit_conflict : arithmetic_theory → workspace → workspace where
+  submit_conflict s ws =
+    (let reasons = conflict (decider s) in
+     case reasons of
+       [] ⇒ ws
+     | _ # _ ⇒
+         let (_, tree) = conflict_lemma (decider s) in
+         let (clause, lemma) = certified ws (known s) reasons tree in
+         send_lemma ws clause lemma False)
+
+/// Assert the engine's literal `l`; a bound that crosses the opposite bound
+/// submits its conflict.
+def assign : arithmetic_theory → ℕ → workspace → arithmetic_theory × workspace where
+  assign s l ws =
+    (let a = decider s in
+     let before = conflict a in
+     let k = solver_literal (known s) l in
+     let n =
+       case variable_code (bound_atoms a) (Literal.variable k) of
+         Zero ⇒ derivation s
+       | Suc v ⇒ touch_variable (derivation s) v in
+     let s1 = with_derivation n (with_decider (asserted a k) s) in
+     case before of
+       [] ⇒ (s1, submit_conflict s1 ws)
+     | _ # _ ⇒ (s1, ws))
+
+/// Record an equation, when `equal` holds, or a disequation between the
+/// arithmetic terms `x` and `y`.
+def note_equation : arithmetic_theory → bool → ℕ → ℕ → arithmetic_theory where
+  note_equation s equal x y = with_equations ((depth s, equal, x, y) # equations s) s
+
+/// Whether the terms `x` and `y` of the workspace `ws` are both numeric,
+/// rather than comparison atoms of the family.
+def numeric_terms : workspace → ℕ → ℕ → bool where
+  numeric_terms ws x y = numeric (sort_of (terms ws) x) && numeric (sort_of (terms ws) y)
+
+/// Record that the E-graph made the arithmetic terms `x` and `y` equal, and
+/// ask the engine to put their equation on the trail, so that its split
+/// gives the solver their bounds. Two comparison atoms made equal give
+/// nothing ([`numeric_terms`]).
+def merge_terms : arithmetic_theory → workspace → ℕ → ℕ → arithmetic_theory × workspace where
+  merge_terms s ws x y =
+    if numeric_terms ws x y then (note_equation s True x y, submit ws (Equality x y))
+    else (s, ws)
+
+/// Record that a false equation separates the arithmetic terms `x` and `y`.
+/// Two comparison atoms separated give nothing ([`numeric_terms`]).
+def separate_terms : arithmetic_theory → workspace → ℕ → ℕ → arithmetic_theory where
+  separate_terms s ws x y = if numeric_terms ws x y then note_equation s False x y else s
+
+/// Open a decision level.
+def open_level : arithmetic_theory → arithmetic_theory where
+  open_level s =
+    let h = depth s in with_depth (Suc h) (with_decider (opened (decider s)) s)
+
+/// Return to the decision level `n`, forgetting the equations decided
+/// above it and the variables touched since the last propagation.
+def return_to : arithmetic_theory → ℕ → arithmetic_theory where
+  return_to s n =
+    let kept = filter (λ(k, _, _, _). k ≤? n) (equations s) in
+    let untouched = with_touched_variables [] (derivation s) in
+    with_derivation untouched
+      (with_depth n (with_equations kept (with_decider (backtracked (decider s) n) s)))
+
+/// Submit the implied literals not yet reported.
+def report_implied : arithmetic_theory → workspace → arithmetic_theory × workspace where
+  report_implied s ws =
+    let r = known s in
+    let (a1, literals) = take_implied (decider s) in
+    (with_decider a1 s, foldl (λw l. submit w (Imply (solver_literal r l))) ws literals)
+
+/// Repair the values with at most `fuel` pivots, asking for a branch on an
+/// integer variable with a value that is not an integer when `integral`
+/// holds ([`check`]) and leaving integrality aside otherwise
+/// ([`check_bounds`]); a conflict row submits its conflict. A recorded
+/// conflict was submitted already.
+def repair_with :
+    arithmetic_theory → bool → ℕ → workspace → arithmetic_theory × outcome × workspace where
+  repair_with s integral fuel ws =
+    (case conflict (decider s) of
+       _ # _ ⇒ (s, Inconsistent, ws)
+     | [] ⇒
+         (let (a1, verdict) =
+            (if integral then check (decider s) fuel else check_bounds (decider s) fuel) in
+          let s1 = with_decider a1 s in
+          case verdict of
+            Inconsistent ⇒ (s1, verdict, submit_conflict s1 ws)
+          | Consistent ⇒ (s1, verdict, ws)
+          | Branch _ _ ⇒ (s1, verdict, ws)
+          | Undecided ⇒ (s1, verdict, ws)))
+
+/// The solver with the unate reasons of `literals` forgotten, since rows
+/// imply those literals now.
+def forget_unate : arithmetic → list ℕ → arithmetic where
+  forget_unate a literals =
+    let n = implied a in
+    let reasons = foldl (λx l. set x l 0) (implied_by n) literals in
+    with_implied (with_implied_by reasons n) a
+
+/// Imply the literals that the rows of the variables whose bounds were
+/// asserted since the last propagation decide, at most [`row_budget`]
+/// rows, recording their reasons.
+def propagate_along_rows : arithmetic_theory → workspace → arithmetic_theory × workspace where
+  propagate_along_rows s ws =
+    let a = decider s in
+    let r = known s in
+    let e = engine a in
+    let (n, literals) =
+      propagate_rows (table e) (limits e) (bound_atoms a) row_budget (derivation s) in
+    let s1 = with_derivation n (with_decider (forget_unate a literals) s) in
+    (s1, foldl (λw l. submit w (Imply (solver_literal r l))) ws literals)
+
+/// Whether the partial check has nothing to do: the solver is settled
+/// ([`settled`]) and no bound was asserted since the last propagation along
+/// rows. A problem without arithmetic leaves the solver idle at every
+/// fixpoint.
+def idle : arithmetic_theory → bool where
+  idle s =
+    settled (decider s) &&
+      (case touched_variables (derivation s) of
+         [] ⇒ True
+       | _ # _ ⇒ False)
+
+/// The partial check at a propagation fixpoint: nothing when the solver is
+/// idle ([`idle`]); otherwise report the implied literals, repair within the
+/// bounds with the partial budget, leaving integrality to the final check,
+/// and propagate along rows unless the repair found a conflict.
+def propagate_theory : arithmetic_theory → workspace → arithmetic_theory × workspace where
+  propagate_theory s ws =
+    if idle s then (s, ws)
+    else
+      (let (s1, ws1) = report_implied s ws in
+       let (s2, verdict, ws2) = repair_with s1 False partial_budget ws1 in
+       case verdict of
+         Inconsistent ⇒ (s2, ws2)
+       | Consistent ⇒ propagate_along_rows s2 ws2
+       | Branch _ _ ⇒ propagate_along_rows s2 ws2
+       | Undecided ⇒ propagate_along_rows s2 ws2)
+
+/// Ask the engine to branch on the integer variable with the form `p` over
+/// leaf nodes and the value $s + d\delta$ strictly between $k$ and $k + 1$
+/// by deciding the new atom $p \le k$ next, towards the nearer integer:
+/// false when the value lies above $k + 1/2$, and true otherwise. The
+/// simplex procedure then moves the variable the shorter way.
+def request_branch : workspace → sparse_form ℕ ℚ → ℤ → ℚ → ℚ → workspace where
+  request_branch ws p k s d =
+    let (ws1, l) = comparison_literal ws LessEqual p (rational k) in
+    let above = below (2 ⋅ rational k + 1) 0 (2 ⋅ s) (2 ⋅ d) in
+    submit ws1 (Hint (if above then Literal.complement l else l))
+
+/// The most Gomory cuts that one final check submits.
+def cut_budget : ℕ where
+  cut_budget = 4
+
+/// The Gomory cuts of the rows from `r` on, at most `remaining` rows,
+/// whose basic variables are integral and have cuts, at most `budget` of
+/// them.
+fun row_cuts : simplex → array bool → ℕ → ℕ → ℕ → list gomory where
+  row_cuts _ _ Zero _ _ = [] |
+  row_cuts _ _ (Suc _) _ Zero = [] |
+  row_cuts e flags (Suc budget) r (Suc remaining) =
+    (let i = basic_of (table e) r in
+     let cut = (if default False (get flags i) then gomory_cut e flags i else Nothing) in
+     case cut of
+       Nothing ⇒ row_cuts e flags (Suc budget) (Suc r) remaining
+     | Just g ⇒ g # row_cuts e flags budget (Suc r) remaining)
+
+/// The least common multiple, as a rational, of the multiple `m` and the
+/// denominators of the coefficients of `p`, for a positive integer `m`:
+/// each coefficient $c$ multiplies it by the denominator of $m c$.
+fun clearing_multiple : sparse_form ℕ ℚ → ℚ → ℚ where
+  clearing_multiple [] m = m |
+  clearing_multiple ((_, c) # p) m = clearing_multiple p (m ⋅ lowest_denominator (m ⋅ c))
+
+/// Submit the Gomory cut `g`. The cut $q \ge \gamma_0$, with $q$ read over
+/// leaf nodes, is the literal of a new atom, multiplied by the least
+/// positive integer $m$ that makes its bound and coefficients integers
+/// ([`clearing_multiple`]), so that a cut over integer leaves is compared
+/// at the integers; its clause adds the complements of the literals that
+/// asserted the bounds of the row's distances, and the cut's branch tree,
+/// read over leaf nodes, certifies it. A cut is a learned lemma, which the
+/// engine may forget.
+def submit_cut : arithmetic_theory → workspace → gomory → workspace where
+  submit_cut s ws g =
+    let a = decider s in
+    let r = known s in
+    let defs = definitions r in
+    let q = drop_zeros (expand_form defs (cut_form g)) in
+    let m = clearing_multiple q (lowest_denominator (cut_bound g)) in
+    let (ws1, c) = comparison_literal ws GreaterEqual (scale_form m q) (m ⋅ cut_bound g) in
+    let literals = List.map (solver_literal r) (distance_literals (distances g)) in
+    let tree = expand_tree defs (cut_certificate (bound_atoms a) (integer_flags a) g m) in
+    let clause = c # List.map Literal.complement literals in
+    send_lemma ws1 clause (Certificate.Integer tree) True
+
+/// Submit the Gomory cuts of the first rows whose basic integer variables
+/// have them, at most [`cut_budget`], and answer whether there was one.
+def request_cuts : arithmetic_theory → workspace → workspace × bool where
+  request_cuts s ws =
+    (let a = decider s in
+     let e = engine a in
+     let cuts = row_cuts e (integer_flags a) cut_budget 0 (row_count (table e)) in
+     case cuts of
+       [] ⇒ (ws, False)
+     | _ # _ ⇒ (foldl (submit_cut s) ws cuts, True))
+
+/// Submit the conflict `c` of an equation that no integers satisfy within
+/// the bounds of its held variables: the clause of the complements of the
+/// literals that asserted those bounds, certified by its branch tree read
+/// over leaf nodes.
+def submit_integer_conflict : arithmetic_theory → workspace → list ℕ × branch_tree → workspace where
+  submit_integer_conflict s ws c =
+    (let (literals, tree) = c in
+     let r = known s in
+     let clause = [Literal.complement (solver_literal r l) | l ← literals] in
+     let certificate = Certificate.Integer (expand_tree (definitions r) tree) in
+     send_lemma ws clause certificate False)
+
+/// Resolve the integer variable `v` with a value strictly between $k$ and
+/// $k + 1$: by Gomory cuts on every other such final check, when there are
+/// any, and by a branch towards the nearer integer otherwise.
+def resolve_fractional : arithmetic_theory → workspace → ℕ → ℤ → arithmetic_theory × workspace where
+  resolve_fractional s ws v k =
+    let turn = cut_next s in
+    let s1 = with_cut_next (notb turn) s in
+    let (ws1, cut) = (if turn then request_cuts s1 ws else (ws, False)) in
+    if cut then (s1, ws1)
+    else
+      let x = values (engine (decider s1)) in
+      let p = default [] (get (definitions (known s1)) v) in
+      (s1,
+       request_branch ws1 p k (default 0 (get (standard_parts x) v))
+         (default 0 (get (infinitesimal_parts x) v)))
+
+/// The final check of the integer variable `v` with a value strictly
+/// between $k$ and $k + 1$, in order. Submit the conflict of a row that
+/// fails a gcd test ([`gcd_conflict`]), or else of a combination of rows
+/// that Diophantine elimination shows no integers satisfy
+/// ([`diophantine_conflict`]). Otherwise, when the elimination met a
+/// bounded form $q$ with a value $s + d\delta$ that is not an integer, and
+/// its range holds no more integers than that of `v` ([`bounded_form`]),
+/// read $q$ over leaf nodes and branch on it by the new atom
+/// $q \le \lfloor s + d\delta \rfloor$ ([`request_branch`]). Otherwise
+/// resolve `v` by a cut or a branch ([`resolve_fractional`]).
+def integer_check : arithmetic_theory → workspace → ℕ → ℤ → arithmetic_theory × workspace where
+  integer_check s ws v k =
+    (let a = decider s in
+     case gcd_conflict a of
+       Just c ⇒ (s, submit_integer_conflict s ws c)
+     | Nothing ⇒
+         (let e = diophantine_elimination a in
+          case diophantine_conflict a e of
+            Just c ⇒ (s, submit_integer_conflict s ws c)
+          | Nothing ⇒
+              (case bounded_form a e v of
+                 Nothing ⇒ resolve_fractional s ws v k
+               | Just (q, standard, infinitesimal) ⇒
+                   let p = drop_zeros (expand_form (definitions (known s)) q) in
+                   (s,
+                    request_branch ws p (round_down standard infinitesimal) standard
+                      infinitesimal))))
+
+/// The literal of a lemma at the sort `s` whose negation asserts the
+/// constraint `c`: the negation of a new atom $p \le k$ when `c` is
+/// $p \le k$, and a new atom $p \ge k$ when it is $p < k$. Reading the
+/// literal back gives `c` itself ([`negated_comparison`]).
+def hypothesis_literal : workspace → sort → Sparse.constraint ℕ ℚ → workspace × ℕ where
+  hypothesis_literal ws s c =
+    if Sparse.strict c then atom_literal ws s GreaterEqual (Sparse.form c) (Sparse.bound c)
+    else
+      let (ws1, l) = atom_literal ws s LessEqual (Sparse.form c) (Sparse.bound c) in
+      (ws1, Literal.complement l)
+
+/// The literals at the sort `s` of a lemma with the hypotheses `cs`, in
+/// order.
+fun hypothesis_literals : workspace → sort → list (Sparse.constraint ℕ ℚ) → workspace × list ℕ where
+  hypothesis_literals ws _ [] = (ws, []) |
+  hypothesis_literals ws s (c # cs) =
+    let (ws1, l) = hypothesis_literal ws s c in
+    let (ws2, ls) = hypothesis_literals ws1 s cs in
+    (ws2, l # ls)
+
+/// The lemmas that exclude a model with the valuation `value` and the
+/// asserted bounds `range`, each with whether it is strict, for the first
+/// `n` monomials of `ms` that it violates, each with the sort of its
+/// monomial: those about the monomial, and the first lemma of monotonicity
+/// between it and a monomial of `all` of its sort
+/// ([`Logic.SMT.Nonlinear.Lemmas.monotone_lemmas`]).
+fun violated_lemmas :
+    (affine → ℚ) → (affine → maybe (ℚ × bool) × maybe (ℚ × bool)) → table →
+      list product_monomial → ℕ → list product_monomial → list (sort × product_lemma) where
+  violated_lemmas _ _ _ _ Zero _ = [] |
+  violated_lemmas _ _ _ _ (Suc _) [] = [] |
+  violated_lemmas value range terms all (Suc n) (m # ms) =
+    (case monomial_lemmas value range m of
+       [] ⇒ violated_lemmas value range terms all (Suc n) ms
+     | l # ls ⇒
+         let s = sort_of terms (product_node m) in
+         let peers = filter (λp. sort_of terms (product_node p) == s) all in
+         [(s, x) | x ← l # ls ++ monotone_lemmas value peers m] ++
+           violated_lemmas value range terms all n ms)
+
+/// The tail positions of the product nodes whose definitions the
+/// certificate `q` cites: for each such node of three or more non-constant
+/// factors over the forms `forms`, the node and the position of its tail,
+/// found by a lookup that is checked against the table's nodes.
+def product_tails : table → array affine → product_certificate ℕ ℚ → list (ℕ × ℕ) where
+  product_tails terms forms q =
+    present_values
+      [Maybe.map (λk. (m, k)) (Maybe.bind (product_tail terms (get forms) m) (checked_lookup terms)) |
+       (_, m) ← definition_weights q]
+
+/// Submit each lemma as the clause of its literals at its sort, certified
+/// by its degree-two certificate with the positions of the tails of its
+/// products over the forms `forms` ([`product_tails`]): a learned lemma,
+/// which the engine may forget. A lemma whose literals are not distinct is
+/// left out, since its certificate reads the hypotheses by position. The
+/// flag says whether a lemma was submitted.
+fun submit_product_lemmas :
+    array affine → workspace → list (sort × product_lemma) → workspace × bool where
+  submit_product_lemmas _ ws [] = (ws, False) |
+  submit_product_lemmas forms ws ((s, product) # rest) =
+    let (ws1, clause) = hypothesis_literals ws s (lemma_hypotheses product) in
+    let fresh = Deduplicate.distinct_test clause in
+    let q = lemma_certificate product in
+    let certificate = Certificate.Product (ProductLeaf q (product_tails (terms ws1) forms q)) in
+    let ws2 = (if fresh then send_lemma ws1 clause certificate True else ws1) in
+    let (ws3, submitted) = submit_product_lemmas forms ws2 rest in
+    (ws3, fresh || submitted)
+
+/// Submit the lemmas that exclude the model at `e` for the first
+/// monomials it violates, at most `product_budget`, spending a round. Only
+/// monomials of numeric sort take lemmas: a lemma compares with numerals at
+/// the sort of its monomial, and numerals are interned only at the integers
+/// and the reals. Without a round left, or without a lemma to submit, the
+/// final check cannot conclude.
+def request_product_lemmas : arithmetic_theory → workspace → ℚ → arithmetic_theory × workspace where
+  request_product_lemmas s ws e =
+    (case rounds_left s of
+       Zero ⇒ (s, submit ws Inconclusive)
+     | Suc n ⇒
+         let ms =
+           filter (λm. numeric (sort_of (terms ws) (product_node m))) (monomials (known s)) in
+         let lemmas =
+           violated_lemmas (form_value s e) (factor_range s) (terms ws) ms (product_budget s) ms in
+         let (ws1, submitted) = submit_product_lemmas (term_forms (known s)) ws lemmas in
+         (with_rounds_left n s, if submitted then ws1 else submit ws1 Inconclusive))
+
+/// Accept the assignment of a repair within the bounds whose integer
+/// variables have integer values. A model that violates decided
+/// disequations that no final check has asked to split yet asks for their
+/// splits ([`split_pairs`]); an uninterpreted operation or a model that disagrees
+/// otherwise with the decided equations and disequations cannot conclude;
+/// a model that disagrees with a monomial asks for lemmas about monomials
+/// ([`request_product_lemmas`]); and a model that agrees with them all is
+/// accepted and realised.
+def accept_point : arithmetic_theory → workspace → arithmetic_theory × workspace where
+  accept_point s ws =
+    let e = separation (decider s) [] in
+    let s1 = with_point e s in
+    if unsupported (known s1) then (s1, submit ws Inconclusive)
+    else if notb (agrees s1 e) then
+      (case unsplit_violations s1 e of
+         [] ⇒ (s1, submit ws Inconclusive)
+       | p # ps ⇒ split_pairs s1 ws (p # ps))
+    else if products_agree s1 e then (s1, ws)
+    else request_product_lemmas s1 ws e
+
+/// The theory after the largest-cube test on its simplex state with the
+/// final budget ([`cube_point`]), and whether the test passes, when the
+/// theory has the rounded point of the test as its assignment. A failed
+/// test leaves the values and the bounds as it found them, possibly with
+/// another basis.
+def cube_test : arithmetic_theory → arithmetic_theory × bool where
+  cube_test s =
+    let a = decider s in
+    let r = known s in
+    let (e, passed) =
+      cube_point (engine a) (integer_flags a) (definitions r) (node_variables r) final_budget in
+    (with_decider (with_engine e a) s, passed)
+
+/// The final check: repair with the final budget, examining integrality. A
+/// conflict is submitted, and an exhausted budget cannot conclude. A
+/// fractional integer variable first tries the largest-cube test
+/// ([`cube_test`]), whose rounded point is accepted when it passes.
+/// Otherwise, from the state after the failed test, whose values and bounds
+/// are those of the repair, and with the variable that the repair chose, it
+/// submits the conflict of a row that fails a gcd test or of a combination
+/// of rows that no integers satisfy, or else asks for a branch on a bounded
+/// form, a cut or a branch ([`integer_check`]). An assignment with integer
+/// values on the integer variables is accepted ([`accept_point`]).
+def final_check : arithmetic_theory → workspace → arithmetic_theory × workspace where
+  final_check s ws =
+    (let (s1, verdict, ws1) = repair_with s True final_budget ws in
+     case verdict of
+       Inconsistent ⇒ (s1, ws1)
+     | Undecided ⇒ (s1, submit ws1 Inconclusive)
+     | Branch v k ⇒
+         (let (s2, passed) = cube_test s1 in
+          if passed then accept_point s2 ws1 else integer_check s2 ws1 v k)
+     | Consistent ⇒ accept_point s1 ws1)
+
+/// The reason of the implied literal `l`. Unate propagation gives the
+/// clause $l \lor \lnot l'$ of the literal $l'$ whose bound implied it, with
+/// weight one on each; a row gives the clause of `l` and the complements
+/// of the literals of the bounds it summed, with a split for each rounded
+/// bound among them. The weights name the nodes of the workspace `ws`.
+def explain_literal : arithmetic_theory → workspace → ℕ → maybe (list ℕ × Certificate.leaf) where
+  explain_literal s ws l =
+    (let r = known s in
+     let a = decider s in
+     let k = solver_literal r l in
+     case implication_reasons (implied a) k of
+       w # rest ⇒
+         (let reasons = engine_reasons r (w # rest) in
+          Just (conflict_clause reasons, Certificate.Farkas (node_weights ws reasons)))
+     | [] ⇒
+         (case derivation_reasons (derivation s) k of
+            [] ⇒ Nothing
+          | w # rest ⇒
+              let reasons = w # rest in
+              let tree = rounded_certificate (bound_atoms a) (integer_flags a) reasons in
+              Just (certified ws r reasons tree)))
+
+/// The theory.
+section Theory
+
+/// The arithmetic theory solver, serving the arithmetic family.
+def arithmetic_solver : Theory.solver arithmetic_theory where
+  arithmetic_solver =
+    Theory.Solver (· == Sort.Arithmetic)
+      (λs _ _ t ws. register_node s ws t)
+      (λs _ _ _ ws. (s, ws))
+      (λs _ _ l ws. assign s l ws)
+      (λs _ _ x y _ ws. merge_terms s ws x y)
+      (λs _ _ x y _ ws. (separate_terms s ws x y, ws))
+      open_level return_to
+      (λs _ ws. propagate_theory s ws)
+      (λs _ _ l ws.
+         let checked = explain_checked cited_test ws (explain_literal s ws l) in
+         Theory.Explained s (fst checked) (snd checked))
+      (λs _ ws. final_check s ws)
+      (λs _ terms _ ts.
+         equal_terms s (point s) (filter (λt. numeric (sort_of terms t)) ts) HashMap.empty)
+      (λs _ terms _ _ _ t.
+         if numeric (sort_of terms t) then Just (Number (node_value s (point s) t)) else Nothing)
+      (λ_. Blast.empty_certificate)

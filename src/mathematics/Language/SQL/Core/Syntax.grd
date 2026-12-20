@@ -1,0 +1,386 @@
+/// Resolved, positional syntax for the full SQL query language.
+///
+/// The core language extends the relational algebra of
+/// `Language.SQL.Algebra.Syntax` with the constructs whose evaluation may
+/// fail, choose or diverge: scalar subqueries, `EXISTS`, comparisons with
+/// `ANY` and `ALL`, correlation, lateral joins, common table expressions and
+/// `WITH RECURSIVE`, and scalar functions, operators and aggregates named by
+/// string and interpreted by a [dialect][`theory@Language.SQL.Core.Dialect`].
+///
+/// Columns are addressed by position, as in the algebra. A column reference
+/// [`Column`] `k i` also names its row by de Bruijn depth: depth zero is the
+/// row the expression is evaluated on, and depth `k + 1` is the row `k`
+/// levels further out, to which a correlated subquery or the right side of a
+/// lateral join refers. Common table expressions are likewise referenced by
+/// de Bruijn index ([`Bound`]): index zero is the innermost enclosing `WITH`.
+///
+/// Expressions and queries are mutually recursive, since an expression can
+/// hold a subquery. [`scalar`] `σ` is the type of expressions whose
+/// subqueries have type `σ`, and [`query`] `τ` nests its expressions as
+/// [`expression`] `τ`, which is `scalar (query τ)`. `scalar` derives `map`,
+/// `member`, `every` and `related`, so it is a certified container, and
+/// functions on queries recurse into the subqueries of an expression through
+/// [`scalar.map`]. Equality of expressions is decidable whenever that of
+/// their subqueries is; queries have no derived equality, since they store
+/// lists of expressions.
+///
+/// An aggregate reads columns of its input by position, as the aggregates
+/// of query plans do: `SUM($2 + 1)` is a sum over a projection that computes
+/// `$2 + 1`. The grouping keys are expressions. The counts are part of the
+/// core, since they need nothing but the equality of values; `SUM`, `MIN`,
+/// `MAX`, `AVG` and every other aggregate are named and left to the
+/// dialect, which decides their arithmetic, order and precision.
+///
+/// `AND`, `OR`, `NOT`, `IS NULL` and `CASE` are part of the core, since the
+/// order in which they evaluate their operands decides which errors a query
+/// can raise. Every other function and operator, including `=` and `+`, is
+/// named and left to the dialect. The derived forms `BETWEEN`, `NULLIF`,
+/// `COALESCE`, the simple `CASE`, `IS DISTINCT FROM`, `IN` and `NOT IN` are
+/// definitions here in terms of the dialect's `=`, `<=` and `>=`, as ISO SQL
+/// defines them.
+///
+/// Ordering, `LIMIT`, window functions, casts and data modification are not
+/// constructors yet. Each is added as a constructor of [`query`] or
+/// [`scalar`] together with its equations in the core semantics, its typing
+/// rule and its case of the embedding of the algebra; statements whose
+/// results are ordered lists rather than bags are separate types over
+/// queries.
+theory Language.SQL.Core.Syntax where
+
+open import Arithmetic.Integer.Basic
+open import Data.Boolean.Basic
+import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Container
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Maybe.Equality
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.SQL.Value.Basic
+open import Relation.Basic
+
+/// Expressions, aggregates and queries.
+section Syntax
+
+/// Expressions computing one datum from a row and its enclosing rows, whose
+/// subqueries have type `σ`.
+data scalar σ
+  /// A constant datum, possibly NULL.
+  = Constant datum
+  /// `Column k i`: the column at zero-based position `i` of the row at
+  /// depth `k`, the current row at depth zero.
+  | Column ℕ ℕ
+  /// A scalar function of the dialect, such as `UPPER`, applied to its
+  /// arguments.
+  | Call string (list (scalar σ))
+  /// An operator of the dialect, such as `+` or `=`, applied to its
+  /// operands.
+  | Operator string (list (scalar σ))
+  /// Three-valued negation.
+  | Not (scalar σ)
+  /// Three-valued conjunction, its operands evaluated in either order.
+  | And (scalar σ) (scalar σ)
+  /// Three-valued disjunction, its operands evaluated in either order.
+  | Or (scalar σ) (scalar σ)
+  /// The test `IS NULL`, which is never NULL itself.
+  | IsNull (scalar σ)
+  /// `CASE WHEN c THEN a ELSE b END`: only the branch selected is
+  /// evaluated, and a NULL condition selects the second.
+  | If (scalar σ) (scalar σ) (scalar σ)
+  /// A scalar subquery: the single datum of its single row, or NULL when it
+  /// has no row.
+  | Subquery σ
+  /// `EXISTS`: whether the subquery has a row.
+  | Exists σ
+  /// `e op ANY (q)`: whether the dialect's comparison `op` holds between the
+  /// datum and some row's datum, in three-valued logic.
+  | CompareAny string (scalar σ) σ
+  /// `e op ALL (q)`: whether the dialect's comparison `op` holds between the
+  /// datum and every row's datum, in three-valued logic.
+  | CompareAll string (scalar σ) σ
+  deriving (eq, map, member, every, related)
+
+/// The aggregate functions, each reading columns of the rows of a group by
+/// position.
+data aggregate
+  /// `COUNT(*)`: the number of rows.
+  = CountRows
+  /// `COUNT($i)`: the number of rows where the column is not NULL.
+  | Count ℕ
+  /// `COUNT(DISTINCT $i)`: the number of distinct non-NULL values.
+  | CountDistinct ℕ
+  /// An aggregate of the dialect, such as `SUM` or `STRING_AGG`, given the
+  /// columns of its arguments.
+  | Named string (list ℕ)
+  deriving eq
+
+/// Queries over tables named by `τ`.
+data query τ
+  /// The rows of a named table.
+  = Table τ
+  /// The rows of the common table expression bound by the `WITH` at the
+  /// given de Bruijn index, the innermost at zero.
+  | Bound ℕ
+  /// A literal list of rows, as in `VALUES`.
+  | Literal (list row)
+  /// `SELECT es`: the rows of the expressions' values on each row.
+  | Project (list (scalar (query τ))) (query τ)
+  /// `WHERE c`: the rows on which the condition is true.
+  | Where (scalar (query τ)) (query τ)
+  /// The product of two queries, each row the concatenation of a pair.
+  | Cross (query τ) (query τ)
+  /// `CROSS JOIN LATERAL`: each left row concatenated with the rows the
+  /// right query gives with that left row at depth one.
+  | Lateral (query τ) (query τ)
+  /// `LEFT JOIN … ON c`, given the width of the right input: unmatched left
+  /// rows are padded with that many NULLs.
+  | LeftJoin ℕ (scalar (query τ)) (query τ) (query τ)
+  /// The left rows having a partner on the right making the condition true.
+  | SemiJoin (scalar (query τ)) (query τ) (query τ)
+  /// `NOT EXISTS`: the left rows with no partner on the right making the
+  /// condition true.
+  | AntiJoin (scalar (query τ)) (query τ) (query τ)
+  /// `NOT IN`: the left rows that every partner on the right makes the
+  /// condition false.
+  | NullAwareAntiJoin (scalar (query τ)) (query τ) (query τ)
+  /// `DISTINCT`: one copy of each row.
+  | Distinct (query τ)
+  /// `UNION ALL`: the rows of both, with multiplicities added.
+  | UnionAll (query τ) (query τ)
+  /// `INTERSECT ALL`: the common rows, with the lesser multiplicity.
+  | IntersectAll (query τ) (query τ)
+  /// `EXCEPT ALL`: the rows of the first with multiplicities reduced by the
+  /// second.
+  | ExceptAll (query τ) (query τ)
+  /// `GROUP BY ks` with the aggregates `as`: one row per group, its key
+  /// followed by the aggregates' values; without keys, one row for the
+  /// whole input.
+  | Aggregate (list (scalar (query τ))) (list aggregate) (query τ)
+  /// `WITH x AS (a) b`: the rows of `b`, with `a` evaluated once and bound
+  /// at index zero.
+  | With (query τ) (query τ)
+  /// `WITH RECURSIVE x AS (a UNION ALL s) b`: `s` is repeated on the rows
+  /// of its previous round, bound at index zero, from those of `a` until it
+  /// gives none, and `b` reads the union of all rounds at index zero.
+  | WithRecursive (query τ) (query τ) (query τ)
+  /// `WITH RECURSIVE x AS (a UNION s) b`: as [`WithRecursive`], keeping one
+  /// copy of each row and repeating `s` on the rows not seen before.
+  | WithRecursiveDistinct (query τ) (query τ) (query τ)
+
+/// Expressions in queries over tables named by `τ`, whose subqueries are
+/// such queries.
+alias expression τ = scalar (query τ)
+
+/// Derived expressions.
+section Derived expressions
+
+/// `e BETWEEN low AND high`: the dialect's `>=` and `<=` against the bounds.
+def between : scalar σ → scalar σ → scalar σ → scalar σ where
+  between e low high = And (Operator ">=" [e; low]) (Operator "<=" [e; high])
+
+/// `NULLIF(a, b)`: NULL when the dialect's `=` holds of the two, otherwise
+/// the first.
+def null_if : scalar σ → scalar σ → scalar σ where
+  null_if a b = If (Operator "=" [a; b]) (Constant Nothing) a
+
+/// `COALESCE(e₁, …, eₙ)`: the first expression that is not NULL, or NULL
+/// when there is none.
+fun coalesce : list (scalar σ) → scalar σ where
+  coalesce [] = Constant Nothing |
+  coalesce (e # es) = If (IsNull e) (coalesce es) e
+
+/// The searched `CASE WHEN c₁ THEN r₁ … ELSE d END`: the result of the
+/// first condition that is true.
+fun case_when : list (scalar σ × scalar σ) → scalar σ → scalar σ where
+  case_when [] fallback = fallback |
+  case_when ((condition, result) # rest) fallback = If condition result (case_when rest fallback)
+
+/// The simple `CASE e WHEN v₁ THEN r₁ … ELSE d END`: the result of the
+/// first value the dialect's `=` finds equal to the subject.
+fun simple_case : scalar σ → list (scalar σ × scalar σ) → scalar σ → scalar σ where
+  simple_case subject [] fallback = fallback |
+  simple_case subject ((candidate, result) # rest) fallback =
+    If (Operator "=" [subject; candidate]) result (simple_case subject rest fallback)
+
+/// `a IS DISTINCT FROM b`: NULL counts as equal to NULL and different from
+/// every value, and two values are compared with the dialect's `=`.
+def distinct_from : scalar σ → scalar σ → scalar σ where
+  distinct_from a b =
+    If (IsNull a) (Not (IsNull b)) (If (IsNull b) (Constant (Just (BooleanValue True))) (Not (Operator "=" [a; b])))
+
+/// `e IN (q)`: `e = ANY (q)`.
+def in_query : scalar σ → σ → scalar σ where
+  in_query e q = CompareAny "=" e q
+
+/// `e IN (v₁, …, vₙ)`: whether the dialect's `=` holds of the expression
+/// and some value, in three-valued logic.
+fun in_list : scalar σ → list (scalar σ) → scalar σ where
+  in_list e [] = Constant (Just (BooleanValue False)) |
+  in_list e (v # vs) = Or (Operator "=" [e; v]) (in_list e vs)
+
+/// Derived queries.
+section Derived queries
+
+/// `JOIN … ON c`: the product restricted to the rows satisfying the
+/// condition.
+def inner_join : expression τ → query τ → query τ → query τ where
+  inner_join condition a b = Where condition (Cross a b)
+
+/// `UNION`, the set-mode union: one copy of each row of either query.
+def union_distinct : query τ → query τ → query τ where
+  union_distinct a b = Distinct (UnionAll a b)
+
+/// `INTERSECT`, the set-mode intersection: one copy of each common row.
+def intersect_distinct : query τ → query τ → query τ where
+  intersect_distinct a b = Distinct (IntersectAll a b)
+
+/// `EXCEPT`, the set-mode difference: one copy of each row of the first query
+/// that the second lacks.
+def except_distinct : query τ → query τ → query τ where
+  except_distinct a b = ExceptAll (Distinct a) b
+
+/// Familiar SQL spelling.
+section Notation
+
+/// SQL spelling for core expressions, aggregates and queries.
+///
+/// Columns of the current row are written `$0`, `$1`, … as in the
+/// algebra's `SQLNotation`, and a column of the row `k` levels out is
+/// `$[k] i`. Integer literals, `NULL`, `TRUE` and `FALSE` are constants.
+/// The arithmetic operators `+`, `-`, `*` and `/`, the comparisons `=`,
+/// `<>` (or `≠`), `<`, `<=` (or `≤`), `>` and `>=` (or `≥`), and the text
+/// concatenation `||` are the dialect's operators of those names. `NOT`,
+/// `AND`, `OR`, `IS NULL`, `IS NOT NULL` and `CASE WHEN … THEN … ELSE …
+/// END` are the core's; `BETWEEN … AND …`, `COALESCE(e₁, …, eₙ)`,
+/// `EXISTS (q)`, `e IN (q)` and `e NOT IN (q)` are the derived forms. The
+/// symbols shared with arithmetic, comparison and Boolean operations are
+/// read at type `scalar` only where a scalar is expected. The aggregates
+/// are `COUNT(*)`, `COUNT($i)` and `COUNT(DISTINCT $i)`, and the dialect's
+/// `SUM($i)` and `MAX($i)`, each on a column of the input.
+///
+/// Query blocks, joins and the bag and set operations are spelled as in
+/// `SQLNotation`, with `q CROSS JOIN LATERAL r` for a lateral join. A block
+/// whose list consists of aggregates groups, its keys forming the leading
+/// output columns. Common table expressions and recursion are written with
+/// their constructors.
+///
+/// The keywords are tokens only where the bundle is active; it is not meant
+/// to be active together with `SQLNotation`.
+bundle CoreNotation where
+  notation core_column : "$" i:1001 at 1001 = Column 0 i
+  notation core_outer_column : "$" "[" k:0 "]" i:1001 at 1001 = Column k i
+  notation core_null : "NULL" at 1001 = Constant Nothing
+  notation core_true : "TRUE" at 1001 = Constant (Just (BooleanValue True))
+  notation core_false : "FALSE" at 1001 = Constant (Just (BooleanValue False))
+  notation core_numeral : n:numeral at 1001 =
+    Constant (Just (IntegerValue (numeral (binary One Bit0 Bit1 n))))
+  notation core_zero : "0" at 1001 = Constant (Just (IntegerValue 0))
+  notation core_one : "1" at 1001 = Constant (Just (IntegerValue 1))
+  notation core_add : a:8 "+" b:9 at 8 = Operator "+" [a; b]
+  notation core_subtract : a:8 "-" b:9 at 8 = Operator "-" [a; b]
+  notation core_multiply : a:9 "*" b:10 at 9 = Operator "*" [a; b]
+  notation core_divide : a:9 "/" b:10 at 9 = Operator "/" [a; b]
+  notation core_negate : "-" a:10 at 10 = Operator "-" [a]
+  notation core_concatenate : a:8 "||" b:9 at 8 = Operator "||" [a; b]
+  notation core_equal : a:7 "=" b:7 at 6 = Operator "=" [a; b]
+  notation core_not_equal : a:7 "<>" | "≠" b:7 at 6 = Operator "<>" [a; b]
+  notation core_less : a:7 "<" b:7 at 6 = Operator "<" [a; b]
+  notation core_less_equal : a:7 "≤" | "<=" b:7 at 6 = Operator "<=" [a; b]
+  notation core_greater : a:7 ">" b:7 at 6 = Operator ">" [a; b]
+  notation core_greater_equal : a:7 "≥" | ">=" b:7 at 6 = Operator ">=" [a; b]
+  notation core_between : e:7 "BETWEEN" low:7 "AND" high:7 at 6 = between e low high
+  notation core_is_null : e:7 "IS" "NULL" at 6 = IsNull e
+  notation core_is_not_null : e:7 "IS" "NOT" "NULL" at 6 = Not (IsNull e)
+  notation core_in : e:7 "IN" "(" q:0 ")" at 6 = in_query e q
+  notation core_not_in : e:7 "NOT" "IN" "(" q:0 ")" at 6 = Not (in_query e q)
+  notation core_exists : "EXISTS" / "(" q:0 ")" at 1001 = Exists q
+  notation core_not : prefix "NOT" at 5 = Not
+  notation core_and : infixr "AND" at 4 = And
+  notation core_or : infixr "OR" at 3 = Or
+  notation core_case : "CASE" "WHEN" c:0 "THEN" a:0 "ELSE" b:0 "END" at 1001 = If c a b
+  notation core_coalesce : "COALESCE" "(" es:0 separated by "," ")" at 1001 = coalesce (fold Cons Nil es)
+  notation core_count_rows : "COUNT" "(" "*" ")" at 1001 = CountRows
+  notation core_count : "COUNT" "(" "$" i:1001 ")" at 1001 = Count i
+  notation core_count_distinct : "COUNT" "(" "DISTINCT" "$" i:1001 ")" at 1001 = CountDistinct i
+  notation core_sum : "SUM" "(" "$" i:1001 ")" at 1001 = Named "SUM" [i]
+  notation core_max : "MAX" "(" "$" i:1001 ")" at 1001 = Named "MAX" [i]
+  notation core_table : "TABLE" t:1000 at 1001 = Table t
+  notation core_values : "VALUES" rs:1000 at 1001 = Literal rs
+  notation core_union_all : infixl "UNION" "ALL" at 10 = UnionAll
+  notation core_except_all : infixl "EXCEPT" "ALL" at 10 = ExceptAll
+  notation core_union : infixl "UNION" at 10 = union_distinct
+  notation core_except : infixl "EXCEPT" at 10 = except_distinct
+  notation core_intersect_all : infixl "INTERSECT" "ALL" at 11 = IntersectAll
+  notation core_intersect : infixl "INTERSECT" at 11 = intersect_distinct
+  notation core_select : "SELECT" es:0 separated by "," "FROM" q:14 at 13 =
+    Project (fold Cons Nil es) q
+  notation core_select_where : "SELECT" es:0 separated by "," "FROM" q:14 "WHERE" c:0 at 13 =
+    Project (fold Cons Nil es) (Where c q)
+  notation core_select_distinct : "SELECT" "DISTINCT" es:0 separated by "," "FROM" q:14 at 13 =
+    Distinct (Project (fold Cons Nil es) q)
+  notation core_select_distinct_where :
+    "SELECT" "DISTINCT" es:0 separated by "," "FROM" q:14 "WHERE" c:0 at 13 =
+    Distinct (Project (fold Cons Nil es) (Where c q))
+  notation core_select_all_where : "SELECT" "*" "FROM" q:14 "WHERE" c:0 at 13 = Where c q
+  notation core_select_distinct_all : "SELECT" "DISTINCT" "*" "FROM" q:14 at 13 = Distinct q
+  notation core_aggregate : "SELECT" as:0 separated by "," "FROM" q:14 at 13 =
+    Aggregate [] (fold Cons Nil as) q
+  notation core_aggregate_where : "SELECT" as:0 separated by "," "FROM" q:14 "WHERE" c:0 at 13 =
+    Aggregate [] (fold Cons Nil as) (Where c q)
+  notation core_group : "SELECT" as:0 separated by "," "FROM" q:14
+    "GROUP" "BY" ks:0 separated by "," at 13 =
+    Aggregate (fold Cons Nil ks) (fold Cons Nil as) q
+  notation core_group_where : "SELECT" as:0 separated by "," "FROM" q:14 "WHERE" c:0
+    "GROUP" "BY" ks:0 separated by "," at 13 =
+    Aggregate (fold Cons Nil ks) (fold Cons Nil as) (Where c q)
+  notation core_group_having : "SELECT" as:0 separated by "," "FROM" q:14
+    "GROUP" "BY" ks:0 separated by "," "HAVING" h:0 at 13 =
+    Where h (Aggregate (fold Cons Nil ks) (fold Cons Nil as) q)
+  notation core_group_where_having : "SELECT" as:0 separated by "," "FROM" q:14 "WHERE" c:0
+    "GROUP" "BY" ks:0 separated by "," "HAVING" h:0 at 13 =
+    Where h (Aggregate (fold Cons Nil ks) (fold Cons Nil as) (Where c q))
+  notation core_cross : infixl "CROSS" "JOIN" at 14 = Cross
+  notation core_lateral : infixl "CROSS" "JOIN" "LATERAL" at 14 = Lateral
+  notation core_join : a:14 "JOIN" b:15 "ON" c:0 at 14 = inner_join c a b
+  notation core_left_join : a:14 "LEFT" "JOIN" b:15 "ON" c:0 "WITH" n:1000 "NULLS" at 14 =
+    LeftJoin n c a b
+  notation core_semi_join : a:14 "LEFT" "SEMI" "JOIN" b:15 "ON" c:0 at 14 = SemiJoin c a b
+  notation core_anti_join : a:14 "LEFT" "ANTI" "JOIN" b:15 "ON" c:0 at 14 = AntiJoin c a b
+  notation core_null_aware_anti_join : a:14 "NULL" "AWARE" "ANTI" "JOIN" b:15 "ON" c:0 at 14 =
+    NullAwareAntiJoin c a b
+end
+
+/// The spelling of some queries.
+section Examples
+
+context includes CoreNotation where
+  /// A correlated subquery: the employees, in a table of identifiers and
+  /// departments, whose department has some other employee. The inner
+  /// `$[1] 1` is the outer employee's department.
+  example correlated_exists:
+    fixes employees : τ
+    shows (SELECT $0 FROM TABLE employees WHERE EXISTS (SELECT $0 FROM TABLE employees
+        WHERE $1 = $[1] 1 AND $0 <> $[1] 0)) =
+      Project [Column 0 0] (Where (Exists (Project [Column 0 0] (Where
+        (And (Operator "=" [Column 0 1; Column 1 1]) (Operator "<>" [Column 0 0; Column 1 0]))
+        (Table employees)))) (Table employees))
+  by simp
+
+  /// The derived forms unfold to the core's connectives and the dialect's
+  /// operators.
+  example between_unfolds:
+    shows ($0 BETWEEN 1 AND $1 : expression τ) =
+      And (Operator ">=" [Column 0 0; Constant (Just (IntegerValue 1))]) (Operator "<=" [Column 0 0; Column 0 1])
+  by (simp add: between.def)
+
+  /// Aggregates read columns of their input; grouping by the first column.
+  example grouped_sum:
+    fixes orders : τ
+    shows (SELECT COUNT(*), SUM($2) FROM TABLE orders WHERE $2 > 0 GROUP BY $1) =
+      Aggregate [Column 0 1] [CountRows; Named "SUM" [2]]
+        (Where (Operator ">" [Column 0 2; Constant (Just (IntegerValue 0))]) (Table orders))
+  by simp
+end

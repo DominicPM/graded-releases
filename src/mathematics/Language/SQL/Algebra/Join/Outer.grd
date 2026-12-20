@@ -1,0 +1,516 @@
+/// Right and full outer joins, derived from the left outer join.
+///
+/// `a RIGHT JOIN b ON c` keeps every row of `b`: each is joined to the rows
+/// of `a` that make the condition true, or padded with NULLs on the left
+/// when there are none. It is the left outer join with its operands
+/// exchanged, its condition read on the exchanged columns, and its columns
+/// put back in order ([`right_join`]). `a FULL JOIN b ON c` keeps every row
+/// of both operands: it is the left outer join followed by the rows of `b`
+/// without a partner in `a`, padded with NULLs on the left ([`full_join`]).
+/// Those rows are found by the anti-join and padded by a right join against
+/// `a`, which also gives the padding the column types of `a`.
+///
+/// The algebra is positional and untyped, so the outer joins name the
+/// widths of their operands: `a RIGHT JOIN b ON c WITH m, n COLUMNS` and
+/// `a FULL JOIN b ON c WITH m, n COLUMNS`, in the bundle
+/// [`OuterJoinNotation`], when `a` has `m` columns and `b` has `n`. The
+/// widths locate the columns of `b` and give the numbers of NULLs that pad
+/// an unmatched row of either operand.
+///
+/// Every left outer join is the inner join together with the left rows
+/// without a partner, padded with NULLs ([`left_join_split`]), and a full
+/// join adds the right rows without a partner, padded on the left
+/// ([`full_join_split`]). So a left outer join in which every left row has a
+/// partner is the inner join ([`left_join_partnered`]), and with at most one
+/// partner its projection onto the left columns is the projection of the left
+/// operand ([`left_join_single_partner`]). A full join is symmetric up to the
+/// order of columns ([`full_join_commute`]). It is not the `UNION ALL` of the
+/// two one-sided outer joins, which counts each matched pair twice, nor their
+/// `UNION`, which merges equal rows ([`full_join_not_union`]).
+///
+/// On typed operands with a well-typed condition, a right join has the left
+/// columns made nullable followed by the right columns
+/// ([`right_join_type`]), and a full join has every column made nullable
+/// ([`full_join_type`]).
+theory Language.SQL.Algebra.Join.Outer where
+
+open import Algebra.Monoid
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.Maybe.Basic
+open import Data.Maybe.Combination
+import Data.Maybe.Equality
+open import Data.Maybe.Lists
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Bind as Bind
+open import Data.Multiset.Count
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Map as MultisetMap
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Algebra.Equivalence.Basic
+open import Language.SQL.Algebra.Equivalence.Join
+open import Language.SQL.Algebra.Syntax
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Order.Linear
+
+/// The derived forms and their spelling.
+section Outer joins
+
+/// The projection exchanging the two parts of a row: on a row `s ++ r`
+/// whose first part has `n` columns and whose second part has `m`, the
+/// columns of `r` followed by those of `s`.
+def exchange_columns : ℕ → ℕ → list scalar where
+  exchange_columns n m = column_range n m ++ column_range 0 n
+
+/// `RIGHT JOIN … ON c`, given the widths `m` of the left operand and `n` of
+/// the right one: the left outer join of the right operand with the left
+/// one, on the condition read on the exchanged columns, with the columns put
+/// back in order. An unmatched right row is padded with `m` NULLs on the
+/// left.
+def right_join : ℕ → ℕ → scalar → query τ → query τ → query τ where
+  right_join m n condition a b =
+    Project (exchange_columns n m) (LeftJoin m (substitute (exchange_columns n m) condition) b a)
+
+/// `FULL JOIN … ON c`, given the widths `m` of the left operand and `n` of
+/// the right one: the left outer join, followed by the right rows without a
+/// partner, padded with `m` NULLs on the left by a right join with the left
+/// operand.
+def full_join : ℕ → ℕ → scalar → query τ → query τ → query τ where
+  full_join m n condition a b =
+    UnionAll (LeftJoin n condition a b)
+      (right_join m n condition a (AntiJoin NotExists (substitute (exchange_columns n m) condition) b a))
+
+/// SQL spelling for the right and full outer joins.
+///
+/// `a RIGHT JOIN b ON c WITH m, n COLUMNS` and
+/// `a FULL JOIN b ON c WITH m, n COLUMNS` name the widths `m` of `a` and `n`
+/// of `b`, which the untyped algebra needs to locate the columns of `b` and
+/// to pad unmatched rows. Their operands have the precedences of the other
+/// joins of [`Language.SQL.Algebra.Syntax.SQLNotation`], with which the
+/// bundle is used; the keywords are tokens only where it is active.
+bundle OuterJoinNotation where
+  notation sql_right_join : a:14 "RIGHT" "JOIN" b:15 "ON" c:0 "WITH" m:1000 "," n:1000 "COLUMNS" at 14 =
+    right_join m n c a b
+  notation sql_full_join : a:14 "FULL" "JOIN" b:15 "ON" c:0 "WITH" m:1000 "," n:1000 "COLUMNS" at 14 =
+    full_join m n c a b
+end
+
+/// Exchanging the parts of a row puts its second part first.
+lemma project_row_exchange_columns [simp]:
+  shows project_row (exchange_columns (length s) (length r)) (s ++ r) = r ++ s
+by (simp add: exchange_columns.def project_row_append)
+
+/// The rows of outer joins.
+section Rows
+
+/// The rows a left row contributes to a left outer join are its matches,
+/// together with the row padded with NULLs when the anti-join keeps it.
+lemma left_join_rows_split:
+  shows left_join_rows n c r B =
+    matches c r B + (if anti_keeps NotExists c r B then {#r ++ List.replicate n Nothing#} else empty)
+by (cases (size (matches c r B) == Zero))
+  (auto simp: left_join_rows.def matches.def every.def size_zero add_eq_union)
+
+/// A left row that the anti-join keeps has no matches.
+lemma matches_unmatched:
+  assumes keeps: lift (anti_keeps NotExists c r B)
+    shows matches c r B = empty
+using keeps
+by (simp add: matches.def every.def)
+
+context includes OuterJoinNotation QueryDenotation QueryEquivalence SQLNotation where
+  /// A left outer join is the inner join together with the left rows
+  /// without a partner, each padded with NULLs.
+  theorem left_join_split:
+    shows ⟦a LEFT JOIN b ON c WITH n NULLS⟧[D] =
+      ⟦a JOIN b ON c⟧[D] + Multiset.map (· ++ List.replicate n Nothing) ⟦a LEFT ANTI JOIN b ON c⟧[D]
+  by (simp add: left_join_rows_split Bind.bind_add_right join_matches Bind.bind_filter
+    flip: Bind.bind_singleton_map)
+
+  /// The right join of `a` with the rows of `b` that have no partner in `a`
+  /// pads each of them with NULLs, when the rows of `b` have `n` columns.
+  lemma right_join_unmatched:
+    assumes widths: ∀s ∈# ⟦b⟧[D]. length s = n
+      shows ⟦a RIGHT JOIN (b LEFT ANTI JOIN a ON substitute (exchange_columns n m) c) ON c WITH m, n COLUMNS⟧[D] =
+        Multiset.map (List.replicate m Nothing ++ ·) ⟦b LEFT ANTI JOIN a ON substitute (exchange_columns n m) c⟧[D]
+  proof -
+    let ?c = substitute (exchange_columns n m) c
+    let ?q = b LEFT ANTI JOIN a ON ?c
+    have unmatched: matches ?c s ⟦a⟧[D] = empty
+        if member: s ∈# ⟦?q⟧[D]
+        for s
+    proof (rule matches_unmatched)
+      show lift (anti_keeps NotExists ?c s ⟦a⟧[D])
+        using member
+        by simp
+    qed
+    have ⟦?q JOIN a ON ?c⟧[D] = Bind.bind ⟦?q⟧[D] (λs. matches ?c s ⟦a⟧[D])
+      by (rule join_matches)
+    also have ... = Bind.bind ⟦?q⟧[D] (λs. empty)
+      using unmatched
+      by (rule Bind.bind_congruence)
+    finally have none: ⟦?q JOIN a ON ?c⟧[D] = empty
+      by simp
+    have kept: ⟦?q LEFT ANTI JOIN a ON ?c⟧[D] = ⟦?q⟧[D]
+      by (simp add: MultisetMap.filter_filter)
+    have padded: ∀s ∈# ⟦?q⟧[D]. project_row (exchange_columns n m) (s ++ List.replicate m Nothing) =
+        List.replicate m Nothing ++ s
+    proof
+      fix s
+      assume member: s ∈# ⟦?q⟧[D]
+      have width: n = length s
+        using widths member
+        by auto
+      show project_row (exchange_columns n m) (s ++ List.replicate m Nothing) = List.replicate m Nothing ++ s
+        using project_row_exchange_columns[of s (List.replicate m Nothing)]
+        by (simp add: width)
+    qed
+    have ⟦a RIGHT JOIN ?q ON c WITH m, n COLUMNS⟧[D] =
+        Multiset.map (λs. project_row (exchange_columns n m) (s ++ List.replicate m Nothing)) ⟦?q⟧[D]
+      by (simp add: right_join.def left_join_split none kept add_eq_union MultisetMap.map_compose compose_eq)
+    also have ... = Multiset.map (List.replicate m Nothing ++ ·) ⟦?q⟧[D]
+      using padded
+      by (rule MultisetMap.map_congruence)
+    finally show ?thesis
+      by simp
+  qed
+
+  /// A full join is the inner join, the left rows without a partner padded
+  /// with NULLs on the right, and the right rows without a partner padded
+  /// with NULLs on the left, when the rows of `b` have `n` columns.
+  theorem full_join_split:
+    assumes widths: ∀s ∈# ⟦b⟧[D]. length s = n
+      shows ⟦a FULL JOIN b ON c WITH m, n COLUMNS⟧[D] =
+        ⟦a JOIN b ON c⟧[D] + Multiset.map (· ++ List.replicate n Nothing) ⟦a LEFT ANTI JOIN b ON c⟧[D] +
+          Multiset.map (List.replicate m Nothing ++ ·) ⟦b LEFT ANTI JOIN a ON substitute (exchange_columns n m) c⟧[D]
+  by (simp add: full_join.def left_join_split right_join_unmatched[OF widths])
+end
+
+/// Laws of outer joins.
+section Laws
+
+context includes OuterJoinNotation QueryDenotation QueryEquivalence SQLNotation Multiset.SizeNotation where
+  /// A left outer join in which every left row has a partner is the inner
+  /// join: no row is padded.
+  proposition left_join_partnered:
+    assumes partnered: ∀r ∈# ⟦a⟧[D]. lift (has_partner c r ⟦b⟧[D])
+      shows ⟦a LEFT JOIN b ON c WITH n NULLS⟧[D] = ⟦a JOIN b ON c⟧[D]
+  proof -
+    have kept: anti_keeps NotExists c r ⟦b⟧[D] = constant False r
+        if member: r ∈# ⟦a⟧[D]
+        for r
+    proof -
+      have lift (has_partner c r ⟦b⟧[D])
+        using partnered member
+        by auto
+      then show ?thesis
+        by (cases (anti_keeps NotExists c r ⟦b⟧[D])) (auto simp: has_partner.def constant.def)
+    qed
+    have ⟦a LEFT ANTI JOIN b ON c⟧[D] = Multiset.filter (λr. anti_keeps NotExists c r ⟦b⟧[D]) ⟦a⟧[D]
+      by simp
+    also have ... = Multiset.filter (constant False) ⟦a⟧[D]
+      using kept
+      by (rule MultisetMap.filter_congruence)
+    finally have none: ⟦a LEFT ANTI JOIN b ON c⟧[D] = empty
+      by simp
+    show ?thesis
+      by (simp only: left_join_split none; simp add: add_eq_union)
+  qed
+
+  /// When every left row has at most one partner, a left outer join
+  /// projected onto expressions reading only the left columns is the
+  /// projection of the left operand: each left row is kept once, with its
+  /// partner or padded with NULLs. The inner join needs exactly one partner
+  /// ([`Language.SQL.Algebra.Equivalence.Join.join_single_partner`]).
+  proposition left_join_single_partner:
+      fixes es : list scalar
+    assumes single: ∀r ∈# ⟦a⟧[D]. |matches c r ⟦b⟧[D]| ≤ 1
+        and below: ∀r ∈# ⟦a⟧[D]. ∀e. e ∈ es ⇒ columns_below (length r) e
+      shows ⟦Project es (a LEFT JOIN b ON c WITH n NULLS)⟧[D] = ⟦Project es a⟧[D]
+  proof -
+    have rows: Multiset.map (project_row es) (left_join_rows n c r ⟦b⟧[D]) = {#project_row es r#}
+        if stored: r ∈# ⟦a⟧[D] for r
+    proof -
+      have bounded: |matches c r ⟦b⟧[D]| ≤ 1
+        using single stored
+        by blast
+      have ∃s. left_join_rows n c r ⟦b⟧[D] = {#r ++ s#}
+      proof (cases (|matches c r ⟦b⟧[D]|))
+        case Zero
+        then show ?thesis
+          by (auto simp add: left_join_rows.def)
+      next
+        case (Suc m)
+        then have |matches c r ⟦b⟧[D]| = Suc Zero
+          using bounded
+          by (cases m) auto
+        then obtain x where singleton: matches c r ⟦b⟧[D] = {#x#}
+          using size_eq_one
+          by blast
+        have x ∈# matches c r ⟦b⟧[D]
+          using singleton
+          by simp
+        then obtain s where partner: x = r ++ s
+          by (auto simp add: matches.def member_map)
+        have left_join_rows n c r ⟦b⟧[D] = matches c r ⟦b⟧[D]
+          using Suc
+          by (simp add: left_join_rows.def)
+        then have left_join_rows n c r ⟦b⟧[D] = {#r ++ s#}
+          using singleton partner
+          by simp
+        then show ?thesis
+          by blast
+      qed
+      then obtain s where joined: left_join_rows n c r ⟦b⟧[D] = {#r ++ s#}
+        by blast
+      have project_row es (r ++ s) = project_row es r
+        using below stored
+        by (auto simp add: project_row.def map_eq_iff_pointwise eval_scalar_columns_below)
+      then show ?thesis
+        by (simp add: joined)
+    qed
+    have ⟦Project es (a LEFT JOIN b ON c WITH n NULLS)⟧[D] =
+        Bind.bind ⟦a⟧[D] (λr. Multiset.map (project_row es) (left_join_rows n c r ⟦b⟧[D]))
+      by (simp add: Bind.map_bind)
+    also have ... = Bind.bind ⟦a⟧[D] (λr. {#project_row es r#})
+      using rows
+      by (rule Bind.bind_congruence)
+    also have ... = ⟦Project es a⟧[D]
+      by (simp add: Bind.bind_singleton_map)
+    finally show ?thesis
+      by simp
+  qed
+
+  /// A full join is symmetric up to the order of columns: the full join in
+  /// the other order, with its condition read on the exchanged columns and
+  /// the columns of `a` moved back in front, is the full join.
+  theorem full_join_commute:
+    assumes left: type_of S a = Just cs
+        and right: type_of S b = Just ds
+      shows a FULL JOIN b ON c WITH (length cs), (length ds) COLUMNS ≡[S]
+        Project (exchange_columns (length ds) (length cs))
+          (b FULL JOIN a ON substitute (exchange_columns (length ds) (length cs)) c WITH (length ds), (length cs) COLUMNS)
+  proof -
+    let ?m = length cs
+    let ?n = length ds
+    let ?exchange = exchange_columns ?n ?m
+    let ?swapped = substitute ?exchange c
+    let ?back = substitute (exchange_columns ?m ?n) ?swapped
+    have same: ⟦a FULL JOIN b ON c WITH ?m, ?n COLUMNS⟧[D] =
+        ⟦Project ?exchange (b FULL JOIN a ON ?swapped WITH ?n, ?m COLUMNS)⟧[D]
+        if stored: instance_of S D
+        for D
+    proof -
+      have left_widths: ∀r ∈# ⟦a⟧[D]. length r = ?m
+        using typed_width[OF stored left]
+        by auto
+      have right_widths: ∀s ∈# ⟦b⟧[D]. length s = ?n
+        using typed_width[OF stored right]
+        by auto
+      have joined: Multiset.map (project_row ?exchange) ⟦b JOIN a ON ?swapped⟧[D] = ⟦a JOIN b ON c⟧[D]
+        using join_commute[OF left right] stored
+        by (simp add: query_equivalent.def exchange_columns.def)
+      have padded_right: ∀s ∈# ⟦b LEFT ANTI JOIN a ON ?swapped⟧[D].
+          project_row ?exchange (s ++ List.replicate ?m Nothing) = List.replicate ?m Nothing ++ s
+      proof
+        fix s
+        assume member: s ∈# ⟦b LEFT ANTI JOIN a ON ?swapped⟧[D]
+        have width: ?n = length s
+          using right_widths member
+          by auto
+        show project_row ?exchange (s ++ List.replicate ?m Nothing) = List.replicate ?m Nothing ++ s
+          using project_row_exchange_columns[of s (List.replicate ?m Nothing)]
+          by (simp add: width)
+      qed
+      have padded_left: ∀r ∈# ⟦a LEFT ANTI JOIN b ON c⟧[D].
+          project_row ?exchange (List.replicate ?n Nothing ++ r) = r ++ List.replicate ?n Nothing
+      proof
+        fix r
+        assume member: r ∈# ⟦a LEFT ANTI JOIN b ON c⟧[D]
+        have width: ?m = length r
+          using left_widths member
+          by auto
+        show project_row ?exchange (List.replicate ?n Nothing ++ r) = r ++ List.replicate ?n Nothing
+          using project_row_exchange_columns[of (List.replicate ?n Nothing) r]
+          by (simp add: width)
+      qed
+      have right_part: Multiset.map (λs. project_row ?exchange (s ++ List.replicate ?m Nothing))
+          ⟦b LEFT ANTI JOIN a ON ?swapped⟧[D] =
+          Multiset.map (List.replicate ?m Nothing ++ ·) ⟦b LEFT ANTI JOIN a ON ?swapped⟧[D]
+        using padded_right
+        by (rule MultisetMap.map_congruence)
+      have left_part: Multiset.map (λr. project_row ?exchange (List.replicate ?n Nothing ++ r))
+          ⟦a LEFT ANTI JOIN b ON c⟧[D] =
+          Multiset.map (· ++ List.replicate ?n Nothing) ⟦a LEFT ANTI JOIN b ON c⟧[D]
+        using padded_left
+        by (rule MultisetMap.map_congruence)
+      have keeps: ∀r ∈# ⟦a⟧[D]. anti_keeps NotExists ?back r ⟦b⟧[D] = anti_keeps NotExists c r ⟦b⟧[D]
+      proof
+        fix r
+        assume left_member: r ∈# ⟦a⟧[D]
+        have agree: ∀s ∈# ⟦b⟧[D]. holds ?back (r ++ s) = holds c (r ++ s)
+        proof
+          fix s
+          assume right_member: s ∈# ⟦b⟧[D]
+          have ?m = length r
+            using left_widths left_member
+            by auto
+          moreover have ?n = length s
+            using right_widths right_member
+            by auto
+          ultimately show holds ?back (r ++ s) = holds c (r ++ s)
+            by simp
+        qed
+        show anti_keeps NotExists ?back r ⟦b⟧[D] = anti_keeps NotExists c r ⟦b⟧[D]
+          using MultisetMap.filter_congruence[OF agree]
+          by (simp add: every.def)
+      qed
+      have ⟦a LEFT ANTI JOIN b ON ?back⟧[D] = Multiset.filter (λr. anti_keeps NotExists ?back r ⟦b⟧[D]) ⟦a⟧[D]
+        by simp
+      also have ... = Multiset.filter (λr. anti_keeps NotExists c r ⟦b⟧[D]) ⟦a⟧[D]
+        using keeps
+        by (rule MultisetMap.filter_congruence)
+      finally have unmatched: ⟦a LEFT ANTI JOIN b ON ?back⟧[D] = ⟦a LEFT ANTI JOIN b ON c⟧[D]
+        by simp
+      have ⟦Project ?exchange (b FULL JOIN a ON ?swapped WITH ?n, ?m COLUMNS)⟧[D] =
+          Multiset.map (project_row ?exchange) ⟦b JOIN a ON ?swapped⟧[D] +
+            Multiset.map (λs. project_row ?exchange (s ++ List.replicate ?m Nothing)) ⟦b LEFT ANTI JOIN a ON ?swapped⟧[D] +
+            Multiset.map (λr. project_row ?exchange (List.replicate ?n Nothing ++ r)) ⟦a LEFT ANTI JOIN b ON ?back⟧[D]
+        by (simp add: full_join_split[OF left_widths] MultisetMap.map_compose compose_eq)
+      also have ... = ⟦a JOIN b ON c⟧[D] +
+            Multiset.map (List.replicate ?m Nothing ++ ·) ⟦b LEFT ANTI JOIN a ON ?swapped⟧[D] +
+            Multiset.map (· ++ List.replicate ?n Nothing) ⟦a LEFT ANTI JOIN b ON c⟧[D]
+        by (simp only: joined unmatched right_part left_part)
+      also have ... = ⟦a FULL JOIN b ON c WITH ?m, ?n COLUMNS⟧[D]
+        by (simp add: full_join_split[OF right_widths] additive_semigroup.assoc additive_comm_monoid.comm
+          Algebra.Monoid.add_left_comm)
+      finally show ?thesis
+        by simp
+    qed
+    show ?thesis
+      by (simp add: query_equivalent.def same)
+  qed
+
+  /// A full join is neither the `UNION ALL` nor the `UNION` of the left and
+  /// right outer joins. When `a` holds two equal rows that both match the
+  /// single row of `b`, the full join has the joined row twice; `UNION ALL`
+  /// has it once from each outer join for each pair, four times in all, and
+  /// `UNION` keeps one copy.
+  proposition full_join_not_union:
+    assumes left: ⟦a⟧[D] = {#[Just (BooleanValue True)]#} + {#[Just (BooleanValue True)]#}
+        and right: ⟦b⟧[D] = {#[Just (BooleanValue True)]#}
+      shows ⟦a FULL JOIN b ON $0 = $1 WITH 1, 1 COLUMNS⟧[D] ≠
+          ⟦a LEFT JOIN b ON $0 = $1 WITH 1 NULLS UNION ALL a RIGHT JOIN b ON $0 = $1 WITH 1, 1 COLUMNS⟧[D] ∧
+        ⟦a FULL JOIN b ON $0 = $1 WITH 1, 1 COLUMNS⟧[D] ≠
+          ⟦a LEFT JOIN b ON $0 = $1 WITH 1 NULLS UNION a RIGHT JOIN b ON $0 = $1 WITH 1, 1 COLUMNS⟧[D]
+  proof -
+    let ?u = ([Just (BooleanValue True); Just (BooleanValue True)] : row)
+    have full: count ?u ⟦a FULL JOIN b ON $0 = $1 WITH 1, 1 COLUMNS⟧[D] = 2
+      by (simp add: left right full_join.def right_join.def exchange_columns.def left_join_rows.def matches.def
+        every.def holds.def column_value.def project_row.def add_eq_union filter_singleton filter_union)
+    have added: count ?u ⟦a LEFT JOIN b ON $0 = $1 WITH 1 NULLS UNION ALL
+        a RIGHT JOIN b ON $0 = $1 WITH 1, 1 COLUMNS⟧[D] = 4
+      by (simp add: left right right_join.def exchange_columns.def left_join_rows.def matches.def every.def
+        holds.def column_value.def project_row.def add_eq_union filter_singleton filter_union)
+    have merged: count ?u ⟦a LEFT JOIN b ON $0 = $1 WITH 1 NULLS UNION
+        a RIGHT JOIN b ON $0 = $1 WITH 1, 1 COLUMNS⟧[D] = 1
+      using added
+      by (simp add: union_distinct.def count_deduplicate)
+    show ?thesis
+      using full added merged
+      by auto
+  qed
+end
+
+/// Types of outer joins.
+section Typing
+
+/// Exchanging the parts of a row of column types `s ++ r` gives a row of
+/// column types `r ++ s`.
+lemma scalar_types_exchange_columns:
+  shows traverse (scalar_type (s ++ r)) (exchange_columns (length s) (length r)) = Just (r ++ s)
+proof -
+  have right_part: traverse (scalar_type (s ++ r)) (column_range (length s) (length r)) = Just r
+    using scalar_types_column_range[of s r ([] : list column_type)]
+    by simp
+  have left_part: traverse (scalar_type (s ++ r)) (column_range 0 (length s)) = Just s
+    using scalar_types_column_range[of ([] : list column_type) s r]
+    by simp
+  show ?thesis
+    by (simp add: exchange_columns.def traverse_append right_part left_part)
+qed
+
+/// A condition read on the exchanged columns is well typed exactly when the
+/// original is well typed on the columns in their original order.
+lemma condition_typed_exchange_columns:
+  shows condition_typed (ds ++ cs) (substitute (exchange_columns (length ds) (length cs)) c) =
+    condition_typed (cs ++ ds) c
+by (simp add: condition_typed.def scalar_type_substitute[OF scalar_types_exchange_columns])
+
+/// Joining the columns of a full join's two parts, each against the same
+/// column made nullable, makes every column nullable.
+lemma full_join_columns:
+  shows zip_with join_column (cs ++ List.map nullable_column ds) (List.map nullable_column cs ++ ds) =
+    List.map nullable_column (cs ++ ds)
+proof (induct cs)
+  case Nil
+  show ?case
+    by (induct ds) (auto simp: join_column.def nullable_column.def)
+next
+  case (Cons c rest)
+  then show ?case
+    by (simp add: join_column.def nullable_column.def)
+qed
+
+context includes OuterJoinNotation SQLNotation where
+  /// A right join of typed operands on a well-typed condition has the left
+  /// columns made nullable, followed by the right columns.
+  lemma right_join_type:
+    assumes left: type_of S a = Just cs
+        and right: type_of S b = Just ds
+        and condition: lift (condition_typed (cs ++ ds) c)
+      shows type_of S (a RIGHT JOIN b ON c WITH (length cs), (length ds) COLUMNS) =
+        Just (List.map nullable_column cs ++ ds)
+  proof -
+    have reordered: traverse (scalar_type (ds ++ List.map nullable_column cs)) (exchange_columns (length ds) (length cs)) =
+        Just (List.map nullable_column cs ++ ds)
+      using scalar_types_exchange_columns[of ds (List.map nullable_column cs)]
+      by simp
+    show ?thesis
+      using condition
+      by (auto simp: right_join.def left right left_join_type.def condition_typed_exchange_columns reordered)
+  qed
+
+  /// A full join of typed operands on a well-typed condition has every
+  /// column of both operands made nullable.
+  lemma full_join_type:
+    assumes left: type_of S a = Just cs
+        and right: type_of S b = Just ds
+        and condition: lift (condition_typed (cs ++ ds) c)
+      shows type_of S (a FULL JOIN b ON c WITH (length cs), (length ds) COLUMNS) =
+        Just (List.map nullable_column (cs ++ ds))
+  proof -
+    have unmatched: type_of S (b LEFT ANTI JOIN a ON substitute (exchange_columns (length ds) (length cs)) c) =
+        Just ds
+      using condition
+      by (auto simp: left right semi_join_type.def condition_typed_exchange_columns)
+    have bases: List.map base (List.map nullable_column es) = List.map base es for es
+      by (induct es) (auto simp: nullable_column.def)
+    have lift (compatible (cs ++ List.map nullable_column ds) (List.map nullable_column cs ++ ds))
+      by (simp add: compatible.def bases)
+    then show ?thesis
+      using condition
+      by (auto simp: full_join.def left right left_join_type.def right_join_type[OF left unmatched condition]
+        union_type.def full_join_columns)
+  qed
+end

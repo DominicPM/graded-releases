@@ -1,0 +1,627 @@
+/// Typing of SQL queries against a schema.
+///
+/// A [`schema`] gives each table the column types of its rows, and an
+/// instance fits a schema, [`instance_of`], when every stored row fits its
+/// table's column types. Typing is a partial function: [`scalar_type`] gives
+/// the column type of an expression over rows of given column types, and
+/// [`type_of`] the column types of the rows of a query, or `Nothing` when the
+/// query is ill typed.
+///
+/// Arithmetic and order comparisons take integers, conditions are Booleans,
+/// equality and the branches of `CASE` take equal base types, and the
+/// operands of the bag operations have the same base types column by column.
+/// Decimals and dates may be stored, compared for equality and chosen by
+/// `CASE`; equal base types of decimals have equal precision and scale.
+/// A result column is nullable whenever a column or expression it depends on
+/// is, so nullability is a conservative approximation. A left outer join
+/// makes its right columns nullable. A bare `NULL` constant has no type of
+/// its own and is rejected, and so has a decimal constant, since precision
+/// and scale belong to a column rather than to the rational it holds. A
+/// `VALUES` list is typed by its rows, so it must be non-empty and free of
+/// NULL and decimal constants.
+///
+/// Typing is sound. A well-typed expression evaluates on a row of its column
+/// types to a datum of its type ([`scalar_type_sound`]), and on an instance
+/// of the schema every row that a well-typed query denotes has the query's
+/// column types ([`type_safety`]), in particular one datum per column.
+theory Language.SQL.Algebra.Typing where
+
+import Arithmetic.Integer.Basic
+import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+open import Data.List.Basic as List
+import Data.List.Equality
+import Data.List.Index
+open import Data.List.Relation as ListRelation
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+import Data.Maybe.Equality
+open import Data.Maybe.Lists
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Bind as Bind
+open import Data.Multiset.Count
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Difference
+open import Data.Multiset.Group
+open import Data.Multiset.Map as MultisetMap
+open import Data.Multiset.Product
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+import Function.Basic
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Algebra.Syntax
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+
+/// Schemas and the instances that fit them.
+section Schemas
+
+/// A schema: the column types of the rows of each table.
+alias schema τ = τ → list column_type
+
+/// An instance fits a schema when every row of every table fits the table's
+/// column types.
+def instance_of : schema τ → (τ → multiset row) → prop where
+  instance_of S D = (∀t. ∀r ∈# D t. related datum_has_type (S t) r)
+
+/// Types of scalar expressions.
+section Scalar expressions
+
+/// The type of a constant: the base type of its value, not nullable. NULL
+/// has no type of its own, and neither has a decimal, whose precision and
+/// scale are properties of a column rather than of its value.
+fun datum_type : datum → maybe column_type where
+  datum_type (Just (IntegerValue n)) = Just (ColumnType IntegerType False) |
+  datum_type (Just (BooleanValue b)) = Just (ColumnType BooleanType False) |
+  datum_type (Just (TextValue s)) = Just (ColumnType TextType False) |
+  datum_type (Just (DateValue day)) = Just (ColumnType DateType False) |
+  datum_type d = Nothing
+
+/// The result type of a unary operator: negation keeps an integer type,
+/// `NOT` a Boolean type, and `IS NULL` is a Boolean that is never NULL.
+fun unary_type : unary_operator → column_type → maybe column_type where
+  unary_type Negate c = (if base c == IntegerType then Just c else Nothing) |
+  unary_type Not c = (if base c == BooleanType then Just c else Nothing) |
+  unary_type IsNull c = Just (ColumnType BooleanType False)
+
+/// The result type of an operator taking two arguments of one base type,
+/// nullable when either argument is.
+def strict_type : base_type → base_type → column_type → column_type → maybe column_type where
+  strict_type argument result c d =
+    (if base c == argument && base d == argument
+     then Just (ColumnType result (nullable c || nullable d)) else Nothing)
+
+/// The result type of a binary operator.
+fun binary_type : binary_operator → column_type → column_type → maybe column_type where
+  binary_type Add c d = strict_type IntegerType IntegerType c d |
+  binary_type Subtract c d = strict_type IntegerType IntegerType c d |
+  binary_type Multiply c d = strict_type IntegerType IntegerType c d |
+  binary_type Equal c d = strict_type (base c) BooleanType c d |
+  binary_type Less c d = strict_type IntegerType BooleanType c d |
+  binary_type LessEqual c d = strict_type IntegerType BooleanType c d |
+  binary_type And c d = strict_type BooleanType BooleanType c d |
+  binary_type Or c d = strict_type BooleanType BooleanType c d
+
+/// The type of `CASE WHEN c THEN a ELSE b END`: a Boolean condition and two
+/// branches of one base type, nullable when either branch is.
+def case_type : column_type → column_type → column_type → maybe column_type where
+  case_type c a b =
+    (if base c == BooleanType && base a == base b
+     then Just (ColumnType (base a) (nullable a || nullable b)) else Nothing)
+
+/// The type of a scalar expression over rows of the given column types.
+fun scalar_type : list column_type → scalar → maybe column_type where
+  scalar_type cs (Constant d) = datum_type d |
+  scalar_type cs (Column i) = nth cs i |
+  scalar_type cs (Unary op e) = Maybe.bind (scalar_type cs e) (unary_type op) |
+  scalar_type cs (Binary op e f) =
+    Maybe.join (map2 (binary_type op) (scalar_type cs e) (scalar_type cs f)) |
+  scalar_type cs (If c a b) =
+    Maybe.bind (scalar_type cs c) (λt. Maybe.join (map2 (case_type t) (scalar_type cs a) (scalar_type cs b)))
+
+/// Whether a type is present and Boolean.
+fun boolean_type : maybe column_type → bool where
+  boolean_type (Just c) = (base c == BooleanType) |
+  boolean_type Nothing = False
+
+/// Whether an expression is a well-typed condition over rows of the given
+/// column types.
+def condition_typed : list column_type → scalar → bool where
+  condition_typed cs c = boolean_type (scalar_type cs c)
+
+/// Types of aggregates.
+section Aggregates
+
+/// The type of `SUM`, `MIN` or `MAX` over an integer argument: an integer
+/// that is NULL on a group with no integer values.
+def summary_type : column_type → maybe column_type where
+  summary_type c = (if base c == IntegerType then Just (ColumnType IntegerType True) else Nothing)
+
+/// The type of an aggregate over rows of the given column types. Counts are
+/// integers that are never NULL.
+fun aggregate_type : list column_type → aggregate → maybe column_type where
+  aggregate_type cs CountRows = Just (ColumnType IntegerType False) |
+  aggregate_type cs (Count e) = Maybe.map (λc. ColumnType IntegerType False) (scalar_type cs e) |
+  aggregate_type cs (CountDistinct e) =
+    Maybe.map (λc. ColumnType IntegerType False) (scalar_type cs e) |
+  aggregate_type cs (Sum e) = Maybe.bind (scalar_type cs e) summary_type |
+  aggregate_type cs (Min e) = Maybe.bind (scalar_type cs e) summary_type |
+  aggregate_type cs (Max e) = Maybe.bind (scalar_type cs e) summary_type
+
+/// Types of queries.
+section Queries
+
+/// Two lists of column types are compatible when they have the same base
+/// types in the same order.
+def compatible : list column_type → list column_type → bool where
+  compatible cs ds = (List.map base cs == List.map base ds)
+
+/// A column of a bag operation, nullable when either operand's column is.
+def join_column : column_type → column_type → column_type where
+  join_column c d = ColumnType (base c) (nullable c || nullable d)
+
+/// The column types of `UNION ALL` or `INTERSECT ALL` of compatible
+/// operands.
+def union_type : list column_type → list column_type → maybe (list column_type) where
+  union_type cs ds = (if compatible cs ds then Just (zip_with join_column cs ds) else Nothing)
+
+/// The column types of `EXCEPT ALL` of compatible operands: those of the
+/// left operand, whose rows the result keeps.
+def except_type : list column_type → list column_type → maybe (list column_type) where
+  except_type cs ds = (if compatible cs ds then Just cs else Nothing)
+
+/// The column types of a left outer join padding `n` columns: the left
+/// columns and the right columns made nullable, when the right operand has
+/// `n` columns and the condition is well typed.
+def left_join_type : ℕ → scalar → list column_type → list column_type → maybe (list column_type) where
+  left_join_type n c cs ds =
+    (if length ds == n && condition_typed (cs ++ ds) c
+     then Just (cs ++ List.map nullable_column ds) else Nothing)
+
+/// The column types of a semi- or anti-join: those of the left operand,
+/// when the condition is well typed over both.
+def semi_join_type : scalar → list column_type → list column_type → maybe (list column_type) where
+  semi_join_type c cs ds = (if condition_typed (cs ++ ds) c then Just cs else Nothing)
+
+/// The column types of a non-empty list of rows of constants, the rows
+/// having compatible types.
+fun literal_type : list row → maybe (list column_type) where
+  literal_type [] = Nothing |
+  literal_type (r # []) = traverse datum_type r |
+  literal_type (r # s # rs) = Maybe.join (map2 union_type (traverse datum_type r) (literal_type (s # rs)))
+
+/// The column types of the rows of a query, when it is well typed.
+fun type_of : schema τ → query τ → maybe (list column_type) where
+  type_of S (Table t) = Just (S t) |
+  type_of S (Literal rs) = literal_type rs |
+  type_of S (Project es q) = Maybe.bind (type_of S q) (λcs. traverse (scalar_type cs) es) |
+  type_of S (Where c q) =
+    Maybe.bind (type_of S q) (λcs. if condition_typed cs c then Just cs else Nothing) |
+  type_of S (Cross a b) = map2 append (type_of S a) (type_of S b) |
+  type_of S (LeftJoin n c a b) = Maybe.join (map2 (left_join_type n c) (type_of S a) (type_of S b)) |
+  type_of S (SemiJoin c a b) = Maybe.join (map2 (semi_join_type c) (type_of S a) (type_of S b)) |
+  type_of S (AntiJoin m c a b) = Maybe.join (map2 (semi_join_type c) (type_of S a) (type_of S b)) |
+  type_of S (Distinct q) = type_of S q |
+  type_of S (UnionAll a b) = Maybe.join (map2 union_type (type_of S a) (type_of S b)) |
+  type_of S (IntersectAll a b) = Maybe.join (map2 union_type (type_of S a) (type_of S b)) |
+  type_of S (ExceptAll a b) = Maybe.join (map2 except_type (type_of S a) (type_of S b)) |
+  type_of S (Aggregate ks as q) =
+    Maybe.bind (type_of S q) (λcs. map2 append (traverse (scalar_type cs) ks) (traverse (aggregate_type cs) as))
+
+/// Expressions read through a projection.
+section Substitution
+
+/// The columns of a segment of a row have the column types of that segment.
+lemma scalar_types_column_range:
+  shows traverse (scalar_type (l ++ x ++ m)) (column_range (length l) (length x)) = Just x
+proof (induct x arbitrary: l)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons t rest)
+  fix l : list column_type
+  have traverse (scalar_type ((l ++ [t]) ++ rest ++ m)) (column_range (length (l ++ [t])) (length rest)) = Just rest
+    by (rule Cons.IH)
+  then show ?case
+    by simp
+qed
+
+/// An expression read through a typed projection has the type of the
+/// original over the projection's column types.
+lemma scalar_type_substitute:
+  assumes typed: traverse (scalar_type cs) es = Just ts
+    shows scalar_type cs (substitute es e) = scalar_type ts e
+proof (induct e)
+  case (Column i)
+  show ?case
+    using nth_traverse[OF typed, of i]
+    by (cases nth es i) (auto simp: Maybe.default.def)
+qed auto
+
+/// Typed expressions evaluate to data of their types.
+section Scalar safety
+
+/// A datum keeps its type in a column of the same base type that is
+/// nullable when either of two columns is.
+lemma datum_has_type_join_left:
+  assumes typed: datum_has_type c x
+    shows datum_has_type (ColumnType (base c) (nullable c || n)) x
+using typed
+by (cases x) auto
+
+/// The same, for the second of the two columns.
+lemma datum_has_type_join_right:
+  assumes typed: datum_has_type d x
+      and same: base d = b
+    shows datum_has_type (ColumnType b (n || nullable d)) x
+using typed same
+by (cases x) auto
+
+/// A NULL-free constant has the type [`datum_type`] gives it.
+lemma datum_type_sound:
+  assumes typed: datum_type x = Just c
+    shows datum_has_type c x
+using typed
+by (cases x) auto
+
+/// A truth value stored as a datum fits a nullable Boolean column.
+lemma of_truth_nullable:
+  shows datum_has_type (ColumnType BooleanType True) (of_truth t)
+by (cases t) simp
+
+/// Unary operators respect their types.
+lemma unary_type_sound:
+  assumes typed: unary_type op c = Just t
+      and argument: datum_has_type c x
+    shows datum_has_type t (apply_unary op x)
+using typed argument
+by (cases c; cases op; cases x) (auto simp: unary_type.simps flip: of_bool_negate)
+
+/// Binary operators respect their types.
+lemma binary_type_sound:
+  assumes typed: binary_type op c d = Just t
+      and left: datum_has_type c x
+      and right: datum_has_type d y
+    shows datum_has_type t (apply_binary op x y)
+using typed left right
+by (cases c; cases d; cases op; cases x; cases y)
+  (auto simp: strict_type.def flip: of_bool_and of_bool_or intro: of_truth_nullable)
+
+/// A typed expression evaluates on a typed row to a datum of its type.
+theorem scalar_type_sound:
+  assumes row: related datum_has_type cs r
+      and typed: scalar_type cs e = Just t
+    shows datum_has_type t (eval_scalar e r)
+using typed
+proof (induct e arbitrary: t)
+  case (Constant x ct)
+  then show ?case
+    by (auto intro: datum_type_sound)
+next
+  case (Column i ct)
+  then obtain d where entry: nth r i = Just d
+      and fits: datum_has_type ct d
+    using nth_left[OF row]
+    by auto
+  then show ?case
+    by (simp add: column_value.def)
+next
+  case (Unary op g ct)
+  then obtain c where argument: scalar_type cs g = Just c
+      and result: unary_type op c = Just ct
+    by auto
+  show ?case
+    using unary_type_sound[OF result Unary.IH[OF argument]]
+    by simp
+next
+  case (Binary op g h ct)
+  then obtain c d where left: scalar_type cs g = Just c
+      and right: scalar_type cs h = Just d
+      and result: binary_type op c d = Just ct
+    by (auto simp: join_map2_eq_just)
+  show ?case
+    using binary_type_sound[OF result Binary.IH(1)[OF left] Binary.IH(2)[OF right]]
+    by simp
+next
+  case (If c a b ct)
+  then obtain s u v where yes: scalar_type cs a = Just u
+      and no: scalar_type cs b = Just v
+      and result: case_type s u v = Just ct
+    by (auto simp: join_map2_eq_just)
+  have same: base v = base u
+    using result
+    by (auto simp: case_type.def)
+  have joined: ct = ColumnType (base u) (nullable u || nullable v)
+    using result
+    by (auto simp: case_type.def)
+  have first: datum_has_type ct (eval_scalar a r)
+    using datum_has_type_join_left[OF If.IH(2)[OF yes]]
+    by (simp add: joined)
+  have second: datum_has_type ct (eval_scalar b r)
+    using datum_has_type_join_right[OF If.IH(3)[OF no] same]
+    by (simp add: joined)
+  show ?case
+    using first second
+    by (cases truth (eval_scalar c r) == Truth) auto
+qed
+
+/// A list of typed expressions evaluates on a typed row to a typed row.
+lemma scalar_types_sound:
+  assumes row: related datum_has_type cs r
+      and typed: traverse (scalar_type cs) es = Just ts
+    shows related datum_has_type ts (project_row es r)
+using typed
+by (induct es arbitrary: ts) (auto simp: project_row.def map2_eq_just intro: scalar_type_sound[OF row])
+
+/// An integer that may be absent fits a nullable integer column.
+lemma integer_datum_nullable:
+  shows datum_has_type (ColumnType IntegerType True) (Maybe.map IntegerValue m)
+by (cases m) simp
+
+/// An aggregate evaluates on every group to a datum of its type.
+lemma aggregate_type_sound:
+  assumes typed: aggregate_type cs a = Just t
+    shows datum_has_type t (eval_aggregate a G)
+using typed
+by (cases a) (auto simp: count_datum.def sum_datum.def summary_type.def intro: integer_datum_nullable)
+
+/// A list of aggregates evaluates on every group to a typed row.
+lemma aggregate_types_sound:
+  assumes typed: traverse (aggregate_type cs) as = Just ts
+    shows related datum_has_type ts (aggregate_row as G)
+using typed
+by (induct as arbitrary: ts) (auto simp: aggregate_row.def map2_eq_just intro: aggregate_type_sound)
+
+/// Typed queries evaluate to typed rows.
+section Query safety
+
+/// A row of constants has the types [`datum_type`] gives its entries.
+lemma row_type_sound:
+  assumes typed: traverse datum_type r = Just cs
+    shows related datum_has_type cs r
+using typed
+by (induct r arbitrary: cs) (auto simp: map2_eq_just intro: datum_type_sound)
+
+/// A row fitting the first of two compatible lists of column types fits
+/// their join.
+lemma join_columns_left:
+  assumes compatible: List.map base cs = List.map base ds
+      and typed: related datum_has_type cs r
+    shows related datum_has_type (zip_with join_column cs ds) r
+using compatible typed
+by (induct cs arbitrary: ds r) (auto; cases ds; auto simp: join_column.def intro: datum_has_type_join_left)
+
+/// A row fitting the second of two compatible lists of column types fits
+/// their join.
+lemma join_columns_right:
+  assumes compatible: List.map base cs = List.map base ds
+      and typed: related datum_has_type ds r
+    shows related datum_has_type (zip_with join_column cs ds) r
+using compatible typed
+by (induct cs arbitrary: ds r) (auto; cases ds; auto simp: join_column.def intro: datum_has_type_join_right)
+
+/// The rows of the first operand of a union fit the union's column types.
+lemma union_type_left:
+  assumes joined: union_type cs ds = Just es
+      and typed: related datum_has_type cs r
+    shows related datum_has_type es r
+using joined typed
+by (auto simp: union_type.def compatible.def intro: join_columns_left)
+
+/// The rows of the second operand of a union fit the union's column types.
+lemma union_type_right:
+  assumes joined: union_type cs ds = Just es
+      and typed: related datum_has_type ds r
+    shows related datum_has_type es r
+using joined typed
+by (auto simp: union_type.def compatible.def intro: join_columns_right)
+
+/// The typing of a list of rows of constants, by its first row.
+lemma literal_type_cons:
+  assumes typed: literal_type (s # rs) = Just cs
+    shows (rs = [] ∧ traverse datum_type s = Just cs) ∨
+      (∃ds es. traverse datum_type s = Just ds ∧ literal_type rs = Just es ∧ union_type ds es = Just cs)
+using typed
+by (cases rs) (auto simp: join_map2_eq_just)
+
+/// Each row of a typed list of rows of constants has its column types.
+lemma literal_type_sound:
+  assumes typed: literal_type rs = Just cs
+      and member: r ∈ rs
+    shows related datum_has_type cs r
+using typed member
+proof (induct rs arbitrary: cs)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest types)
+  from literal_type_cons[OF Cons.prems(1)]
+  show ?case
+  proof
+    assume single: rest = [] ∧ traverse datum_type s = Just types
+    then show ?thesis
+      using Cons.prems(2)
+      by (auto intro: row_type_sound)
+  next
+    assume ∃ds es. traverse datum_type s = Just ds ∧ literal_type rest = Just es ∧ union_type ds es = Just types
+    then obtain ds es where first: traverse datum_type s = Just ds
+        and others: literal_type rest = Just es
+        and joined: union_type ds es = Just types
+      by auto
+    have head: related datum_has_type types s
+      by (rule union_type_left[OF joined row_type_sound[OF first]])
+    have tail: r ∈ rest ⇒ related datum_has_type types r
+      using union_type_right[OF joined] Cons.IH[OF others]
+      by auto
+    show ?thesis
+      using Cons.prems(2) head tail
+      by auto
+  qed
+qed
+
+/// A typed row fits its columns made nullable.
+lemma nullable_columns:
+  assumes typed: related datum_has_type ds s
+    shows related datum_has_type (List.map nullable_column ds) s
+using typed
+by (induct ds arbitrary: s) (auto intro: datum_has_type_nullable)
+
+/// A row of NULLs fits columns made nullable.
+lemma nullable_columns_null:
+  shows related datum_has_type (List.map nullable_column ds) (List.replicate (length ds) Nothing)
+by (induct ds) (auto simp: nullable_column.def)
+
+/// The rows a left row contributes to a left outer join: the row padded
+/// with NULLs, or the row followed by a row of the right operand.
+lemma left_join_rows_member:
+  assumes member: r ∈# left_join_rows n c a B
+    shows r = a ++ List.replicate n Nothing ∨ (∃s ∈# B. r = a ++ s)
+using member
+by (auto simp: left_join_rows.def matches.def member_map)
+
+/// Type safety: on an instance of the schema, every row a well-typed query
+/// denotes has the query's column types.
+theorem type_safety:
+  assumes stored: instance_of S D
+      and typed: type_of S q = Just cs
+      and member: r ∈# eval D q
+    shows related datum_has_type cs r
+using typed member
+proof (induct q arbitrary: cs r)
+  case (Table t ts x)
+  then show ?case
+    using stored
+    by (auto simp: instance_of.def)
+next
+  case (Literal rs ts x)
+  then show ?case
+    by (auto intro: literal_type_sound)
+next
+  case (Project es p ts x)
+  then obtain ds s where input: type_of S p = Just ds
+      and output: traverse (scalar_type ds) es = Just ts
+      and source: s ∈# eval D p
+      and image: x = project_row es s
+    by (auto simp: member_map)
+  show ?case
+    using scalar_types_sound[OF Project.IH[OF input source] output] image
+    by simp
+next
+  case (Where c p ts x)
+  then show ?case
+    by auto
+next
+  case (Cross a b ts x)
+  then obtain ta tb y z where left: type_of S a = Just ta
+      and right: type_of S b = Just tb
+      and joined: ts = ta ++ tb
+      and first: y ∈# eval D a
+      and second: z ∈# eval D b
+      and image: x = y ++ z
+    by (auto simp: map2_eq_just member_map)
+  show ?case
+    using related_append[OF Cross.IH(1)[OF left first] Cross.IH(2)[OF right second]] joined image
+    by simp
+next
+  case (LeftJoin n c a b ts x)
+  then obtain ta tb y where left: type_of S a = Just ta
+      and right: type_of S b = Just tb
+      and columns: length tb = n
+      and joined: ts = ta ++ List.map nullable_column tb
+      and first: y ∈# eval D a
+      and rows: x ∈# left_join_rows n c y (eval D b)
+    by (auto simp: join_map2_eq_just left_join_type.def Bind.member_bind)
+  have fits: related datum_has_type ta y
+    by (rule LeftJoin.IH(1)[OF left first])
+  show ?case
+    using left_join_rows_member[OF rows]
+  proof
+    assume padded: x = y ++ List.replicate n Nothing
+    show ?thesis
+      using related_append[OF fits nullable_columns_null[of tb]] padded columns joined
+      by simp
+  next
+    assume ∃z ∈# eval D b. x = y ++ z
+    then obtain z where second: z ∈# eval D b
+        and image: x = y ++ z
+      by auto
+    show ?thesis
+      using related_append[OF fits nullable_columns[OF LeftJoin.IH(2)[OF right second]]] image joined
+      by simp
+  qed
+next
+  case (SemiJoin c a b ts x)
+  then show ?case
+    by (auto simp: join_map2_eq_just semi_join_type.def)
+next
+  case (AntiJoin m c a b ts x)
+  then show ?case
+    by (auto simp: join_map2_eq_just semi_join_type.def)
+next
+  case (Distinct p ts x)
+  then show ?case
+    by auto
+next
+  case (UnionAll a b ts x)
+  then show ?case
+    by (auto simp: join_map2_eq_just intro: union_type_left union_type_right)
+next
+  case (IntersectAll a b ts x)
+  then show ?case
+    by (auto simp: join_map2_eq_just intro: union_type_left union_type_right)
+next
+  case (ExceptAll a b ts x)
+  then show ?case
+    by (auto simp: join_map2_eq_just except_type.def dest: member_difference_left)
+next
+  case (Aggregate ks as p ts x)
+  then obtain ds key_columns aggregate_columns where input: type_of S p = Just ds
+      and keys: traverse (scalar_type ds) ks = Just key_columns
+      and aggregates: traverse (aggregate_type ds) as = Just aggregate_columns
+      and joined: ts = key_columns ++ aggregate_columns
+    by (auto simp: map2_eq_just)
+  show ?case
+  proof (cases ks)
+    case Nil
+    then show ?thesis
+      using Aggregate.prems keys aggregate_types_sound[OF aggregates] joined
+      by auto
+  next
+    case (Cons k rest)
+    then obtain key G where group: (key, G) ∈# group_by (project_row ks) (eval D p)
+        and image: x = key ++ aggregate_row as G
+      using Aggregate.prems
+      by (auto simp: member_map)
+    obtain s where source: s ∈# eval D p
+        and key_row: key = project_row ks s
+      using group
+      by (auto simp: member_group_by member_map)
+    show ?thesis
+      using related_append[OF scalar_types_sound[OF Aggregate.IH[OF input source] keys]
+        aggregate_types_sound[OF aggregates]] image key_row joined
+      by simp
+  qed
+qed
+
+/// Typing closed queries.
+section Examples
+
+context includes SQLNotation where
+  /// Over a table of a nullable integer and a Boolean, the sum of the
+  /// integer column with a constant, under a condition on the Boolean
+  /// column, is a nullable integer.
+  lemma typed_selection:
+    assumes table: S t = [ColumnType IntegerType True; ColumnType BooleanType False]
+      shows type_of S (SELECT $0 + 1 FROM TABLE t WHERE $1) = Just [ColumnType IntegerType True]
+  by (simp add: table condition_typed.def strict_type.def)
+
+  /// An integer column is not a condition.
+  lemma integer_condition_rejected:
+    assumes table: S t = [ColumnType IntegerType True; ColumnType BooleanType False]
+      shows type_of S (SELECT * FROM TABLE t WHERE $0) = Nothing
+  by (simp add: table condition_typed.def)
+end

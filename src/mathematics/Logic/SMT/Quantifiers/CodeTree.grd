@@ -1,0 +1,183 @@
+/// Compiling triggers to E-matching code and sharing it in code trees.
+///
+/// A trigger is matched by a small abstract machine whose registers hold
+/// nodes of the E-graph (de Moura and Bjørner 2007). Matching starts at an
+/// application of the head of the trigger's first pattern, whose arguments
+/// fill the first registers; each nested application of the pattern
+/// becomes a `Bind` that tries every application of its head in the class
+/// of a register; a repeated variable becomes a `Compare` of two registers
+/// and a ground subterm a `Check` against its node; each further pattern
+/// of a multi-pattern trigger becomes a `Join` over all applications of its
+/// head; and `Yield` reports the registers holding the bound variables.
+/// Compilation follows the patterns from left to right and gives every
+/// argument a fresh register ([`compile`]).
+///
+/// The compiled sequences of all triggers are merged into code trees, tries
+/// in which sequences with a common prefix share it ([`insert`]), so a match
+/// common to several triggers is found once. The matching machine, which
+/// runs the trees against the E-graph, gives the instructions their meaning.
+theory Logic.SMT.Quantifiers.CodeTree where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Container
+open import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Quantifiers.Pattern
+open import Logic.SMT.Terms.Operator
+
+/// Instructions.
+section Instructions
+
+/// An instruction of the matching machine. Registers are numbered, heads
+/// are operators, and `n` is the number of arguments of an application.
+data instruction
+  /// `Start f n`: begin at an application of the head `f` with `n`
+  /// arguments, whose arguments fill registers `0, …, n - 1`.
+  = Start operator ℕ
+  /// `Bind r f n o`: for each application of `f` with `n` arguments in the
+  /// class of register `r`, put its arguments in registers `o, …, o + n - 1`.
+  | Bind ℕ operator ℕ ℕ
+  /// `Join f n o`: for each application of `f` with `n` arguments anywhere
+  /// in the E-graph, put its arguments in registers `o, …, o + n - 1`.
+  | Join operator ℕ ℕ
+  /// `Check r t`: register `r` is in the class of the ground node `t`.
+  | Check ℕ ℕ
+  /// `Compare r s`: registers `r` and `s` are in the same class.
+  | Compare ℕ ℕ
+  /// `Yield q rs`: report an instance of quantified fact `q` whose `k`-th
+  /// bound variable is the node in register `rs[k]`.
+  | Yield ℕ (list ℕ)
+  deriving eq
+
+/// Compilation.
+section Compilation
+
+/// The state of compiling one trigger.
+structure compilation = Compilation
+  /// The first register not yet in use.
+  next : ℕ,
+  /// The register holding each variable met so far.
+  bound : list (ℕ × ℕ),
+  /// The instructions emitted so far, the latest first.
+  code : list instruction
+
+/// Compile argument patterns into consecutive registers from the given one.
+fun compile_arguments : list (ℕ → compilation → compilation) → ℕ → compilation →
+    compilation where
+  compile_arguments [] r c = c |
+  compile_arguments (h # hs) r c = compile_arguments hs (r + 1) (h r c)
+
+/// Emit an instruction placing the arguments of an application in fresh
+/// registers from the first unused one, given that register, then compile
+/// the argument patterns into those registers.
+def compile_application : (ℕ → instruction) → list (ℕ → compilation → compilation) →
+    compilation → compilation where
+  compile_application emit arguments c =
+    (let o = next c in
+     compile_arguments arguments o
+       (Compilation (o + length arguments) (bound c) (emit o # code c)))
+
+/// Compile a pattern whose node is in the given register: a variable is
+/// recorded on its first occurrence and compared afterwards, a ground node is
+/// checked, and an application binds its arguments to fresh registers.
+fun compile_at : term_pattern → ℕ → compilation → compilation where
+  compile_at (Variable k) =
+    (λr c. case lookup k (bound c) of
+      Nothing ⇒ Compilation (next c) ((k, r) # bound c) (code c) |
+      Just s ⇒ Compilation (next c) (bound c) (Compare r s # code c)) |
+  compile_at (Ground t) = (λr c. Compilation (next c) (bound c) (Check r t # code c)) |
+  compile_at (Apply f ps) =
+    (λr c. compile_application (Bind r f (length ps)) (List.map compile_at ps) c)
+
+/// Compile a pattern of a trigger, an application found by the instruction
+/// that `head` builds from its head, its number of arguments and its first
+/// argument register. Triggers consist of applications, so other patterns
+/// emit nothing.
+fun compile_pattern : (operator → ℕ → ℕ → instruction) → term_pattern → compilation →
+    compilation where
+  compile_pattern head (Variable k) c = c |
+  compile_pattern head (Ground t) c = c |
+  compile_pattern head (Apply f ps) c =
+    compile_application (head f (length ps)) (List.map compile_at ps) c
+
+/// The registers holding the first `arity` variables. A variable that no
+/// pattern mentions reads register zero; triggers mention every variable
+/// ([`Logic.SMT.Quantifiers.Pattern.triggers_bind_all`]).
+def variable_registers : ℕ → list (ℕ × ℕ) → list ℕ where
+  variable_registers arity bound =
+    List.map (λk. case lookup k bound of Nothing ⇒ 0 | Just r ⇒ r)
+      [0 ..< arity]
+
+/// The instructions matching a trigger of fact `q` with `arity` bound
+/// variables: the first pattern starts the match and each further one is
+/// joined to it.
+fun compile : ℕ → ℕ → list term_pattern → list instruction where
+  compile q arity [] = [] |
+  compile q arity (p # ps) =
+    (let started = compile_pattern (λf n o. Start f n) p (Compilation 0 [] []) in
+     let c = foldl (λsofar p'. compile_pattern Join p' sofar) started ps in
+     reverse (Yield q (variable_registers arity (bound c)) # code c))
+
+/// Code trees.
+section Code trees
+
+/// A code tree: an instruction followed by the alternative continuations
+/// that share it.
+data code_tree
+  /// An instruction and the trees that continue after it.
+  = Step instruction (list code_tree)
+  deriving eq
+
+/// The tree executing a sequence of instructions one after another.
+fun chain : instruction → list instruction → code_tree where
+  chain i [] = Step i [] |
+  chain i (j # js) = Step i [chain j js]
+
+/// Add an instruction sequence to a forest of code trees, sharing the
+/// longest prefix the forest already contains.
+fun insert : list instruction → list code_tree → list code_tree where
+  insert [] forest = forest |
+  insert (i # is) forest =
+    (if anyb (λt. case t of Step j children ⇒ j == i) forest
+     then List.map (λt. case t of
+       Step j children ⇒ (if j == i then Step j (insert is children) else t)) forest
+     else forest ++ [chain i is])
+
+/// The code trees of a list of compiled triggers, inserted in order.
+def code_forest : list (list instruction) → list code_tree where
+  code_forest programs = foldl (λforest is. insert is forest) [] programs
+
+/// Examples of compilation.
+section Examples
+
+/// The trigger $f(g(x))$ starts at an application of $f$, whose argument is
+/// register 0, binds an application of $g$ in that class, and reports its
+/// argument, register 1, as $x$.
+example nested_code:
+  shows compile 0 1 [Apply (Function 0) [Apply (Function 1) [Variable 0]]] =
+    [Start (Function 0) 1; Bind 0 (Function 1) 1 1; Yield 0 [1]]
+by compute
+
+/// The multi-pattern trigger $f(x), g(y)$ joins every application of $g$ to
+/// each application of $f$.
+example joined_code:
+  shows compile 0 2 [Apply (Function 0) [Variable 0]; Apply (Function 1) [Variable 1]] =
+    [Start (Function 0) 1; Join (Function 1) 1 1; Yield 0 [0; 1]]
+by compute
+
+/// Two facts with the trigger $f(g(x))$ share its matching code and differ
+/// only in the instance they report.
+example shared_code:
+  shows code_forest
+      [[Start (Function 0) 1; Bind 0 (Function 1) 1 1; Yield 0 [1]];
+       [Start (Function 0) 1; Bind 0 (Function 1) 1 1; Yield 1 [1]]] =
+    [Step (Start (Function 0) 1)
+       [Step (Bind 0 (Function 1) 1 1) [Step (Yield 0 [1]) []; Step (Yield 1 [1]) []]]]
+by compute

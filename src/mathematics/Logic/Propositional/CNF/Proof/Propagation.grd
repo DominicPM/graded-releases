@@ -1,0 +1,2537 @@
+/// Hinted unit propagation over an indexed clause store, and its soundness.
+///
+/// Proof checkers keep the clauses they know in a [`clause_store`], an array
+/// indexed by clause identifier whose absent entries mark unused or deleted
+/// identifiers, and a partial assignment in an [`assignment_array`] indexed
+/// by variable. Hinted unit propagation ([`propagate`]) visits the hinted
+/// clauses in order. Each must be present and, under the current assignment,
+/// either falsified, which ends propagation with a conflict, or propagating a
+/// single open literal, which is then assigned true. Any other hint stops
+/// propagation without a conflict. No search takes place: the hints say which
+/// clause to use at each step.
+///
+/// Soundness ([`propagate_sound`]) says that a conflict rules out every
+/// valuation that satisfies the stored clauses and extends the starting
+/// assignment. Assigning a variable outside the array changes nothing, which
+/// only weakens later steps, so soundness needs no bound on the variables.
+/// Propagation reads only the hinted clauses it visits, so it reaches the
+/// same conflict along renamed hints in a store that holds those clauses
+/// under the new names ([`propagate_rename`]).
+///
+/// A checker reuses one assignment array for all its propagations. Propagation
+/// therefore returns the array it reaches together with a trail of the
+/// literals whose variables it assigned, and [`unassign`] reopens exactly those
+/// variables; when the trail [`covers`] every assigned variable, the array is
+/// open again ([`unassign_covers`]). Each propagation thus costs time in
+/// proportion to its hints, not to the number of variables, and the array is
+/// threaded through without reusing an earlier version, so it can be updated
+/// in place. Everything holds at grade $I$.
+theory Logic.Propositional.CNF.Proof.Propagation where
+
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Permutation
+open import Data.Map as Map
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Semantics
+open import Order.Linear
+
+section Indexed state
+
+/// Clauses indexed by their identifiers; an absent entry marks an identifier
+/// with no clause.
+alias clause_store = Array.array (maybe (clause ℕ))
+
+/// A partial assignment indexed by variable.
+alias assignment_array = Array.array (maybe bool)
+
+/// The clause stored under an identifier, if any.
+def lookup_clause : clause_store → ℕ → maybe (clause ℕ) where
+  lookup_clause store i = join (Array.get store i)
+
+/// Reading a cleared slot gives no clause, including an out-of-bounds slot.
+lemma lookup_clause_set_nothing [simp]:
+  fixes store : clause_store
+    and i : ℕ
+  shows lookup_clause (Array.set store i Nothing) i = Nothing
+by (cases (Array.get (Array.set store i Nothing) i))
+   (auto simp: lookup_clause.def dest: Array.get_set_same_entry)
+
+/// Clearing another slot preserves the clause at this identifier.
+lemma lookup_clause_set_other:
+  assumes i ≠ j
+    shows lookup_clause (Array.set store i Nothing) j = lookup_clause store j
+using assms
+by (simp add: lookup_clause.def)
+
+/// Appending a clause preserves every earlier identifier.
+lemma lookup_clause_push_below:
+  assumes i < Array.length store
+    shows lookup_clause (Array.push store (Just c)) i = lookup_clause store i
+using assms
+by (simp add: lookup_clause.def Array.get_push_below)
+
+/// An appended clause is stored under the old store length.
+lemma lookup_clause_push_length [simp]:
+  shows lookup_clause (Array.push store (Just c)) (Array.length store) = Just c
+by (simp add: lookup_clause.def)
+
+/// A present clause has an identifier strictly inside its store.
+lemma lookup_clause_present_bound:
+    fixes clauses : clause_store
+  assumes lookup_clause clauses i = Just c
+    shows i < Array.length clauses
+using assms
+by (cases (Array.get clauses i))
+   (auto simp: lookup_clause.def dest: Array.get_some_below)
+
+/// Reading an appended store returns either the same earlier clause or the
+/// newly appended clause under the old store length.
+lemma lookup_clause_push_cases:
+    fixes clauses : clause_store
+  assumes lookup_clause (Array.push clauses (Just c)) i = Just d
+    shows lookup_clause clauses i = Just d ∨
+      i = Array.length clauses ∧ d = c
+proof (cases (i ≤? Array.length clauses))
+  case True
+  show ?thesis
+  proof (cases (i == Array.length clauses))
+    case True
+    then show ?thesis
+      using assms
+      by auto
+  next
+    case False
+    have bound: i ≤ Array.length clauses
+      using True
+      by simp
+    have different: i ≠ Array.length clauses
+      using False
+      by simp
+    have i < Array.length clauses
+      using bound different
+      by (rule le_neq_less)
+    then show ?thesis
+      using assms
+      by (auto simp: lookup_clause_push_below)
+  qed
+next
+  case False
+  have i ≤ Array.length clauses
+    using lookup_clause_present_bound[OF assms]
+    by simp
+  then show ?thesis
+    using False
+    by simp
+qed
+
+/// Replacing a present clause preserves the presence of every identifier,
+/// including the replaced slot and all out-of-bounds slots.
+lemma lookup_clause_set_presence:
+    fixes clauses : clause_store
+  assumes lookup_clause clauses i = Just old
+    shows (∃c. lookup_clause (Array.set clauses i (Just replacement)) j = Just c) ⇔
+      ∃c. lookup_clause clauses j = Just c
+proof (cases (i == j))
+  case True
+  have same: i = j
+    using True
+    by simp
+  have bound: i < Array.length clauses
+    using assms
+    by (rule lookup_clause_present_bound)
+  have lookup_clause (Array.set clauses i (Just replacement)) i = Just replacement
+    using bound
+    by (simp add: lookup_clause.def)
+  then show ?thesis
+    using assms same
+    by auto
+next
+  case False
+  then have i ≠ j
+    by simp
+  then show ?thesis
+    by (simp add: lookup_clause.def)
+qed
+
+/// Clause stores have the same indices when their allocated ranges and
+/// the domains of their present clauses agree.
+def same_clause_indices : clause_store → clause_store → prop where
+  same_clause_indices first second =
+    Array.length first = Array.length second ∧
+      ∀i. (∃c. lookup_clause first i = Just c) ⇔
+        ∃c. lookup_clause second i = Just c
+
+/// Every clause store has the same indices as itself.
+lemma same_clause_indices_reflexive [simp]:
+  shows same_clause_indices clauses clauses
+by (simp add: same_clause_indices.def)
+
+/// Equality of allocated ranges and present-clause domains composes.
+lemma same_clause_indices_transitive [trans]:
+  assumes same_clause_indices first second
+      and same_clause_indices second third
+    shows same_clause_indices first third
+using assms
+by (auto simp: same_clause_indices.def)
+
+/// Replacing a present clause preserves the allocated and present indices.
+lemma same_clause_indices_set:
+  assumes lookup_clause clauses i = Just old
+    shows same_clause_indices (Array.set clauses i (Just c)) clauses
+using lookup_clause_set_presence[OF assms]
+by (auto simp: same_clause_indices.def)
+
+/// Clause stores agree up to permutation at each present identifier.
+/// Allocated ranges and absent entries agree exactly, and every clause
+/// retains all literal occurrences. Watch movement may change their order.
+def permuted_store : clause_store → clause_store → prop where
+  permuted_store first second =
+    same_clause_indices first second ∧
+      ∀i c d. lookup_clause first i = Just c ⇒ lookup_clause second i = Just d ⇒
+        permutation c d
+
+/// A store is a clause permutation of itself.
+lemma permuted_store_reflexive [simp]:
+  shows permuted_store clauses clauses
+by (auto simp: permuted_store.def)
+
+/// Reversing every clause permutation reverses the store relation.
+lemma permuted_store_symmetric:
+  assumes permuted_store first second
+    shows permuted_store second first
+using assms
+by (auto simp: permuted_store.def same_clause_indices.def intro: Data.List.Permutation.sym)
+
+/// A present clause has a permuted counterpart at the same identifier.
+lemma permuted_store_lookup:
+    fixes first second : clause_store
+      and i : ℕ
+      and c : clause ℕ
+  assumes related: permuted_store first second
+      and present: lookup_clause first i = Just c
+    shows ∃d. lookup_clause second i = Just d ∧ permutation c d
+proof -
+  have same_indices: same_clause_indices first second
+      and clauses: ∀j a b. lookup_clause first j = Just a ⇒
+        lookup_clause second j = Just b ⇒ permutation a b
+    using related
+    by (simp add: permuted_store.def)
+  obtain d where stored: lookup_clause second i = Just d
+    using same_indices present
+    by (auto simp: same_clause_indices.def)
+  have permutation c d
+    using clauses[of i c d] present stored
+    by auto
+  then show ?thesis
+    using stored
+    by (witness d) auto
+qed
+
+/// Per-identifier clause permutations compose.
+lemma permuted_store_transitive:
+    fixes first second third : clause_store
+  assumes first: permuted_store first second
+      and second: permuted_store second third
+    shows permuted_store first third
+proof -
+  have first_indices: same_clause_indices first second
+      and second_indices: same_clause_indices second third
+    using first second
+    by (auto simp: permuted_store.def)
+  have indices: same_clause_indices first third
+    using first_indices second_indices
+    by (rule same_clause_indices_transitive)
+  have clauses: permutation c d
+      if left: lookup_clause first i = Just c and right: lookup_clause third i = Just d
+      for i : ℕ and c d : clause ℕ
+  proof -
+    obtain middle where stored: lookup_clause second i = Just middle
+        and before: permutation c middle
+      using permuted_store_lookup[OF first left]
+      by auto
+    have after: permutation middle d
+      using second stored right
+      by (auto simp: permuted_store.def)
+    show ?thesis
+      using before after
+      by (rule Data.List.Permutation.trans)
+  qed
+  show ?thesis
+    using indices clauses
+    by (simp add: permuted_store.def)
+qed
+
+/// Permuted stores retain the same next certificate identifier.
+lemma permuted_store_length:
+  assumes permuted_store first second
+    shows Array.length first = Array.length second
+using assms
+by (simp add: permuted_store.def same_clause_indices.def)
+
+/// Permuted clauses have exactly the same status under every partial assignment.
+lemma permuted_store_status:
+    fixes first second : clause_store
+      and a : partial_assignment ℕ
+      and i : ℕ
+      and c d : clause ℕ
+  assumes related: permuted_store first second
+      and left: lookup_clause first i = Just c
+      and right: lookup_clause second i = Just d
+    shows status a c = status a d
+proof -
+  have permutation c d
+    using related left right
+    by (auto simp: permuted_store.def)
+  then show ?thesis
+    using status_permutation[of a c d]
+    by auto
+qed
+
+/// Reading a pushed store returns the new clause at the old length,
+/// and the original lookup at every other index.
+lemma lookup_clause_push:
+  fixes clauses : clause_store
+    and i : ℕ
+    and c : clause ℕ
+  shows lookup_clause (Array.push clauses (Just c)) i =
+    (if i == Array.length clauses then Just c else lookup_clause clauses i)
+proof (cases (i <? Array.length clauses))
+  case True
+  have bound: i < Array.length clauses
+      and different: i ≠ Array.length clauses
+    using True
+    by auto
+  show ?thesis
+    using bound different
+    by (simp add: lookup_clause_push_below)
+next
+  case False
+  have not_below: Array.length clauses ≤ i
+    using False
+    by simp
+  show ?thesis
+  proof (cases (i == Array.length clauses))
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    have different: i ≠ Array.length clauses
+      using False
+      by simp
+    have outside: Suc (Array.length clauses) ≤ i
+      using different not_below
+      by omega
+    have old_absent: Array.get clauses i = Nothing
+        and new_absent: Array.get (Array.push clauses (Just c)) i = Nothing
+      using outside
+      by (auto simp: Array.get_none_iff)
+    show ?thesis
+      using False old_absent new_absent
+      by (simp add: lookup_clause.def)
+  qed
+qed
+
+/// Appending occurrence-permuted clauses preserves the same exact
+/// identifier relation as the old stores, including multiplicities.
+lemma permuted_store_push_permutation:
+    fixes first second : clause_store
+      and c d : clause ℕ
+  assumes related: permuted_store first second
+      and reordered: permutation c d
+    shows permuted_store (Array.push first (Just c)) (Array.push second (Just d))
+proof -
+  have size: Array.length first = Array.length second
+    by (rule permuted_store_length[OF related])
+  show ?thesis
+    using related size reordered
+    by (auto simp: permuted_store.def same_clause_indices.def lookup_clause_push)
+qed
+
+/// Appending the same learned clause preserves per-identifier permutations.
+lemma permuted_store_push:
+    fixes first second : clause_store
+      and c : clause ℕ
+  assumes related: permuted_store first second
+    shows permuted_store (Array.push first (Just c)) (Array.push second (Just c))
+by (rule permuted_store_push_permutation[OF related]; simp)
+
+/// Reordering the literal occurrences of one present stored clause
+/// preserves the exact allocated and present identifiers.
+lemma permuted_store_set:
+    fixes clauses : clause_store
+      and i : ℕ
+      and old replacement : clause ℕ
+  assumes present: lookup_clause clauses i = Just old
+      and reordered: permutation replacement old
+    shows permuted_store (Array.set clauses i (Just replacement)) clauses
+proof -
+  have indices: same_clause_indices (Array.set clauses i (Just replacement)) clauses
+    using present
+    by (rule same_clause_indices_set)
+  have bound: i < Array.length clauses
+    using present
+    by (rule lookup_clause_present_bound)
+  have clauses: permutation c d
+      if left: lookup_clause (Array.set clauses i (Just replacement)) j = Just c
+      and right: lookup_clause clauses j = Just d
+      for j : ℕ and c d : clause ℕ
+  proof (cases (i == j))
+    case True
+    have same: i = j
+      using True
+      by simp
+    have current: lookup_clause (Array.set clauses i (Just replacement)) i = Just replacement
+      using bound
+      by (simp add: lookup_clause.def)
+    have c = replacement
+        and d = old
+      using left right current present same
+      by auto
+    then show ?thesis
+      using reordered
+      by simp
+  next
+    case False
+    have different: i ≠ j
+      using False
+      by simp
+    have unchanged: lookup_clause (Array.set clauses i (Just replacement)) j = lookup_clause clauses j
+      using different
+      by (simp add: lookup_clause.def Array.get_set_other)
+    have c = d
+      using left right unchanged
+      by auto
+    then show ?thesis
+      by simp
+  qed
+  show ?thesis
+    using indices clauses
+    by (simp add: permuted_store.def)
+qed
+
+/// Clearing a store entry changes only that identifier.
+lemma lookup_clause_clear:
+  fixes clauses : clause_store
+    and i j : ℕ
+  shows lookup_clause (Array.set clauses i Nothing) j =
+    (if i == j then Nothing else lookup_clause clauses j)
+by (cases (i == j)) (auto simp: lookup_clause_set_other)
+
+/// Clearing the same identifier in both stores preserves their per-clause permutations.
+lemma permuted_store_clear:
+    fixes first second : clause_store
+      and i : ℕ
+  assumes related: permuted_store first second
+    shows permuted_store (Array.set first i Nothing) (Array.set second i Nothing)
+using related
+by (auto simp: permuted_store.def same_clause_indices.def lookup_clause_clear)
+
+/// A valuation satisfies a clause store when it satisfies every stored clause.
+def satisfies_store : (ℕ → bool) → clause_store → prop where
+  satisfies_store v store = ∀i c. lookup_clause store i = Just c ⇒ v ⊨ c
+
+/// Satisfaction of a clause store is written $v \models S$.
+notation store_satisfaction : v:7 "⊨" store:7 at 6 = satisfies_store v store
+
+/// Replacing a stored clause by another satisfied clause preserves a
+/// valuation's satisfaction of the entire store.
+lemma satisfies_store_set:
+    fixes v : ℕ → bool
+      and clauses : clause_store
+      and c : clause ℕ
+  assumes v ⊨ clauses
+      and v ⊨ c
+    shows v ⊨ Array.set clauses i (Just c)
+proof -
+  have v ⊨ d if stored:
+      lookup_clause (Array.set clauses i (Just c)) j = Just d for j : ℕ and d : clause ℕ
+  proof (cases (j == i))
+    case True
+    then have same: j = i
+      by simp
+    have d = c
+      using stored same
+      by (cases (Array.get (Array.set clauses i (Just c)) i))
+         (auto simp: lookup_clause.def dest: Array.get_set_same_entry)
+    then show ?thesis
+      using assms(2)
+      by simp
+  next
+    case False
+    then have i ≠ j
+      by auto
+    then have lookup_clause (Array.set clauses i (Just c)) j = lookup_clause clauses j
+      by (simp add: lookup_clause.def)
+    then show ?thesis
+      using stored assms(1)
+      by (auto simp: satisfies_store.def)
+  qed
+  then show ?thesis
+    by (auto simp: satisfies_store.def)
+qed
+
+/// The partial assignment an assignment array represents; variables outside
+/// the array are open.
+def value : assignment_array → partial_assignment ℕ where
+  value assignment x = join (Array.get assignment x)
+
+/// An array of open entries represents the empty partial assignment.
+lemma value_make_nothing [simp]:
+  fixes n : ℕ
+  shows value (Array.make n Nothing) = ∅
+proof -
+  have value (Array.make n Nothing) x = Nothing for x
+  proof (cases (Array.get (Array.make n (Nothing : maybe bool)) x))
+    case Nothing
+    then show ?thesis
+      by (simp add: value.def)
+  next
+    case (Just m)
+    then have x < n
+      using Array.get_some_below[OF Just]
+      by simp
+    then show ?thesis
+      by (simp add: value.def)
+  qed
+  then show ?thesis
+    by (auto simp: Map.empty.def)
+qed
+
+/// A value read back at a written variable is the value written.
+lemma value_set_entry:
+  assumes value (Array.set assignment i (Just y)) i = Just z
+    shows z = y
+using assms
+by (cases (Array.get (Array.set assignment i (Just y)) i))
+   (auto simp: value.def dest: Array.get_set_same_entry)
+
+/// Make a literal true in an assignment array. A variable outside the array
+/// stays open.
+fun set_literal : assignment_array → literal ℕ → assignment_array where
+  set_literal assignment (Positive x) = Array.set assignment x (Just True) |
+  set_literal assignment (Negative x) = Array.set assignment x (Just False)
+
+/// A valuation extending an assignment array and making a literal true
+/// extends the array with that literal set.
+lemma extends_set_literal:
+  assumes extends: extends v (value assignment)
+      and true: evaluate_literal v l = True
+    shows extends v (value (set_literal assignment l))
+proof -
+  have v x = b if assigned: value (set_literal assignment l) x = Just b for x b
+  proof (cases (x == literal_index l))
+    case True
+    then show ?thesis
+      using assigned true
+      by (cases l) (auto simp: true_iff false_iff dest: value_set_entry)
+  next
+    case False
+    then have literal_index l ≠ x
+      by auto
+    then have value (set_literal assignment l) x = value assignment x
+      by (cases l) (auto simp: value.def)
+    then show ?thesis
+      using assigned extends
+      by (auto simp: extends.def)
+  qed
+  then show ?thesis
+    by (auto simp: extends.def)
+qed
+
+/// Assigning an array literal true preserves agreement with a more
+/// defined reference valuation in which that literal is already true.
+lemma refines_set_literal:
+    fixes reference : partial_assignment ℕ
+      and assignment : assignment_array
+      and l : literal ℕ
+  assumes refined: value assignment ⊆ₘ reference
+      and true_literal: literal_value reference l = Just True
+    shows value (set_literal assignment l) ⊆ₘ reference
+proof -
+  have fixed: reference x = Just b
+      if assigned: value (set_literal assignment l) x = Just b for x b
+  proof (cases (x == literal_index l))
+    case True
+    then have same: x = literal_index l
+      by simp
+    have polarity: reference (literal_index l) = Just b
+      using assigned same true_literal
+      by (cases l) (auto dest: value_set_entry)
+    then show ?thesis
+      using same
+      by simp
+  next
+    case False
+    have different: x ≠ literal_index l
+      using False
+      by simp
+    have reverse_difference: literal_index l ≠ x
+      using different
+      by auto
+    have unchanged: value (set_literal assignment l) x = value assignment x
+      using reverse_difference
+      by (cases l) (auto simp: value.def)
+    show ?thesis
+      using refined assigned unchanged
+      by (auto simp: submap.def)
+  qed
+  show ?thesis
+    using fixed
+    by (simp add: submap.def)
+qed
+
+/// Setting an open literal only adds information to an array valuation.
+/// An out-of-range write changes nothing and still satisfies refinement.
+lemma set_literal_refines:
+    fixes assignment : assignment_array
+      and l : literal ℕ
+  assumes open_literal: literal_value (value assignment) l = Nothing
+    shows value assignment ⊆ₘ value (set_literal assignment l)
+proof -
+  have retained: value (set_literal assignment l) x = Just b
+      if present: value assignment x = Just b for x b
+  proof (cases (x == literal_index l))
+    case True
+    have value assignment x = Nothing
+      using open_literal True
+      by simp
+    then show ?thesis
+      using present
+      by simp
+  next
+    case False
+    have different: literal_index l ≠ x
+      using False
+      by auto
+    have unchanged: value (set_literal assignment l) x = value assignment x
+      using different
+      by (cases l) (simp add: value.def)
+    show ?thesis
+      using unchanged present
+      by simp
+  qed
+  show ?thesis
+    using retained
+    by (simp add: submap.def)
+qed
+
+/// A genuine checker unit step preserves every value fixed previously.
+lemma unit_step_refines:
+    fixes assignment : assignment_array
+      and c : clause ℕ
+      and l : literal ℕ
+  assumes status (value assignment) c = Propagates l
+    shows value assignment ⊆ₘ value (set_literal assignment l)
+proof -
+  have literal_value (value assignment) l = Nothing
+    using assms
+    by (rule status_propagates_open)
+  then show ?thesis
+    by (rule set_literal_refines)
+qed
+
+section Reopening variables
+
+/// The variable of a literal changes when that literal is set, and no other.
+lemma value_set_literal:
+  fixes assignment : assignment_array
+    and l : literal ℕ
+    and x : ℕ
+  shows value (set_literal assignment l) x = value assignment x ∨ literal_index l = x
+proof (cases (x == literal_index l))
+  case True
+  then show ?thesis
+    by simp
+next
+  case False
+  then have literal_index l ≠ x
+    by auto
+  then have value (set_literal assignment l) x = value assignment x
+    by (cases l) (auto simp: value.def)
+  then show ?thesis
+    by simp
+qed
+
+/// Every assigned variable of an array is the variable of one of the
+/// literals.
+def covers : list (literal ℕ) → assignment_array → prop where
+  covers literals assignment =
+    ∀x. value assignment x = Nothing ∨ ∃l ← literals. literal_index l = x
+
+/// A literal list covers an array with no assigned variables.
+lemma covers_unassigned:
+  assumes value assignment = ∅
+    shows covers literals assignment
+using assms
+by (simp add: covers.def Map.empty.def)
+
+/// Any larger set of recorded variable indices still covers the same
+/// assignment array, independently of the literals' polarities.
+lemma covers_monotone:
+    fixes first second : list (literal ℕ)
+      and assignment : assignment_array
+  assumes covered: covers first assignment
+      and included: ∀l. l ∈ first ⇒ literal_index l ∈ [literal_index k | k ← second]
+    shows covers second assignment
+proof -
+  have covered_at: value assignment x = Nothing ∨
+      (∃k ← second. literal_index k = x) for x
+  proof (cases (value assignment x))
+    case Nothing
+    then show ?thesis
+      by simp
+  next
+    case (Just b)
+    have choices: value assignment x = Nothing ∨
+        (∃l ← first. literal_index l = x)
+      using covered
+      by (simp add: covers.def)
+    obtain l where member: l ∈ first
+        and first_index: literal_index l = x
+      using choices Just
+      by (auto simp: any_member true_iff)
+    have represented: literal_index l ∈ [literal_index k | k ← second]
+      using included member
+      by auto
+    obtain k where target: k ∈ second
+        and same: literal_index k = literal_index l
+      using represented
+      by auto
+    have ∃k ← second. literal_index k = x
+      using target same first_index
+      by (auto simp: any_member true_iff)
+    then show ?thesis
+      by auto
+  qed
+  show ?thesis
+    using covered_at
+    by (simp add: covers.def)
+qed
+
+/// A literal outside every index named by a covering trail is open.
+lemma covers_open_outside:
+    fixes literals : list (literal ℕ)
+      and assignment : assignment_array
+      and l : literal ℕ
+  assumes covers literals assignment
+      and literal_index l ∉ [literal_index k | k ← literals]
+    shows literal_value (value assignment) l = Nothing
+proof -
+  have choices: value assignment (literal_index l) = Nothing ∨
+      (∃k ← literals. literal_index k = literal_index l)
+    using assms(1)
+    by (simp add: covers.def)
+  have absent: ¬(∃k ← literals. literal_index k = literal_index l)
+    using assms(2)
+    by (auto simp: any_member true_iff)
+  have value assignment (literal_index l) = Nothing
+    using choices absent
+    by auto
+  then show ?thesis
+    by simp
+qed
+
+/// Setting a literal and recording it keeps the trail covering the array.
+lemma covers_set_literal:
+  assumes covers literals assignment
+    shows covers (l # literals) (set_literal assignment l)
+proof -
+  have value (set_literal assignment l) x = Nothing ∨
+      (∃k ← l # literals. literal_index k = x) for x
+    using value_set_literal[of assignment l x] assms
+    by (auto simp: covers.def)
+  then show ?thesis
+    by (simp add: covers.def)
+qed
+
+/// Reopen the variables of the given literals.
+fun unassign : assignment_array → list (literal ℕ) → assignment_array where
+  unassign assignment [] = assignment |
+  unassign assignment (l # literals) =
+    unassign (Array.set assignment (literal_index l) Nothing) literals
+
+/// A variable reopened by a write is open.
+lemma value_set_nothing:
+  fixes assignment : assignment_array
+    and i : ℕ
+  shows value (Array.set assignment i Nothing) i = Nothing
+by (cases (Array.get (Array.set assignment i Nothing) i))
+   (auto simp: value.def dest: Array.get_set_same_entry)
+
+/// Clearing a coordinate only forgets information: the original array
+/// valuation refines the cleared one, including out-of-range coordinates.
+lemma value_refines_clear:
+  fixes assignment : assignment_array
+    and i : ℕ
+  shows value (Array.set assignment i Nothing) ⊆ₘ value assignment
+proof -
+  have preserved: value assignment x = Just b
+      if assigned: value (Array.set assignment i Nothing) x = Just b for x b
+  proof (cases (i == x))
+    case True
+    then show ?thesis
+      using assigned
+      by (auto simp: value_set_nothing)
+  next
+    case False
+    then show ?thesis
+      using assigned
+      by (auto simp: value.def)
+  qed
+  show ?thesis
+    using preserved
+    by (simp only: submap.def)
+qed
+
+/// Reopening variables leaves an open variable open.
+lemma unassign_open:
+  assumes value assignment x = Nothing
+    shows value (unassign assignment literals) x = Nothing
+using assms
+proof (induct literals arbitrary: assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l remaining current)
+  have value (Array.set current (literal_index l) Nothing) x = Nothing
+  proof (cases (x == literal_index l))
+    case True
+    then show ?thesis
+      by (simp add: value_set_nothing)
+  next
+    case False
+    then have literal_index l ≠ x
+      by auto
+    then show ?thesis
+      using Cons.prems
+      by (simp add: value.def)
+  qed
+  then show ?case
+    by (simp add: Cons.IH)
+qed
+
+/// Reopening the variables of a list of literals opens each of them.
+lemma unassign_member:
+  assumes ∃l ← literals. literal_index l = x
+    shows value (unassign assignment literals) x = Nothing
+using assms
+proof (induct literals arbitrary: assignment)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l remaining current)
+  have literal_index l = x ∨ (∃k ← remaining. literal_index k = x)
+    using Cons.prems
+    by simp
+  then show ?case
+    using Cons.IH
+    by (auto intro: unassign_open simp: value_set_nothing)
+qed
+
+/// Reopening the variables of a covering trail opens the whole array.
+lemma unassign_covers:
+  assumes covers literals assignment
+    shows value (unassign assignment literals) = ∅
+proof -
+  have value (unassign assignment literals) x = Nothing for x
+  proof -
+    have value assignment x = Nothing ∨ (∃l ← literals. literal_index l = x)
+      using assms
+      by (simp add: covers.def)
+    then show ?thesis
+      by (auto intro: unassign_open unassign_member)
+  qed
+  then show ?thesis
+    by (auto simp: Map.empty.def)
+qed
+
+section Consistent and causal trails
+
+/// Setting a literal preserves the number of assignment slots.
+lemma set_literal_length [simp]:
+  shows Array.length (set_literal assignment l) =
+    Array.length assignment
+by (cases l) simp
+
+/// A present assigned value has an index within its array.
+lemma value_present_bound:
+    fixes assignment : assignment_array
+  assumes value assignment i = Just b
+    shows i < Array.length assignment
+using assms
+by (cases (Array.get assignment i))
+   (auto simp: value.def dest: Array.get_some_below)
+
+/// A literal with an assigned value has a variable within the array.
+lemma literal_value_bound:
+    fixes assignment : assignment_array
+  assumes literal_value (value assignment) l = Just b
+    shows literal_index l < Array.length assignment
+proof (cases (value assignment (literal_index l)))
+  case Nothing
+  then have literal_value (value assignment) l = Nothing
+    by simp
+  then show ?thesis
+    using assms
+    by simp
+next
+  case (Just v)
+  then show ?thesis
+    by (rule value_present_bound)
+qed
+
+/// Every literal in a clause falsified by an assignment array has its
+/// variable inside that array. This requires neither a trail nor a store.
+lemma status_falsified_bounds:
+    fixes assignment : assignment_array
+      and c : clause ℕ
+  assumes falsified: status (value assignment) c = Falsified
+    shows ∀l. l ∈ c ⇒ literal_index l < Array.length assignment
+proof -
+  have bounded: literal_index l < Array.length assignment if member: l ∈ c for l
+  proof -
+    have false: literal_value (value assignment) l = Just False
+      using falsified member
+      by (simp add: status_falsified_iff)
+    show ?thesis
+      by (rule literal_value_bound[OF false])
+  qed
+  show ?thesis
+    using bounded
+    by auto
+qed
+
+/// Setting a bounded literal makes that literal true.
+lemma literal_value_set_self:
+  assumes literal_index l < Array.length assignment
+    shows literal_value (value (set_literal assignment l)) l = Just True
+using assms
+by (cases l) (simp add: value.def)
+
+/// Assigning a literal never reopens a variable that already has a value.
+lemma set_literal_preserves_defined:
+    fixes assignment : assignment_array
+      and l : literal ℕ
+      and x : ℕ
+  assumes present: value assignment x ≠ Nothing
+    shows value (set_literal assignment l) x ≠ Nothing
+proof (cases (literal_index l == x))
+  case True
+  have same: literal_index l = x
+    using True
+    by simp
+  obtain b where entry: value assignment x = Just b
+    using present
+    by (cases (value assignment x)) auto
+  have bound: x < Array.length assignment
+    using entry
+    by (rule value_present_bound)
+  have literal_bound: literal_index l < Array.length assignment
+    using same bound
+    by simp
+  have true_literal: literal_value (value (set_literal assignment l)) l = Just True
+    using literal_bound
+    by (rule literal_value_set_self)
+  show ?thesis
+    using true_literal same
+    by (cases (value (set_literal assignment l) x); cases l) auto
+next
+  case False
+  have different: literal_index l ≠ x
+    using False
+    by simp
+  have same_value: value (set_literal assignment l) x = value assignment x
+    using different
+    by (cases l) (simp add: value.def)
+  show ?thesis
+    using same_value present
+    by simp
+qed
+
+/// Setting a literal leaves literals of every other variable unchanged.
+lemma literal_value_set_other:
+  assumes literal_index l ≠ literal_index k
+    shows literal_value (value (set_literal assignment l)) k =
+      literal_value (value assignment) k
+using assms
+by (cases l; cases k) (simp add: value.def)
+
+/// Clearing one variable leaves literals of other variables unchanged.
+lemma literal_value_clear_other:
+  assumes i ≠ literal_index k
+    shows literal_value (value (Array.set assignment i Nothing)) k =
+      literal_value (value assignment) k
+using assms
+by (cases k) (simp add: value.def)
+
+/// A consistent trail lists every assigned variable exactly once and each
+/// listed literal is true under the assignment array.
+def consistent_trail : assignment_array → list (literal ℕ) → prop where
+  consistent_trail assignment literals =
+    covers literals assignment ∧ distinct ([literal_index l | l ← literals]) ∧
+      ∀l. l ∈ literals ⇒ literal_value (value assignment) l = Just True
+
+/// A true literal is present in any covering list whose listed literals
+/// are all true. Coverage and polarity agreement suffice; list distinctness
+/// is unnecessary for this membership observation.
+lemma covers_true_literal_member:
+    fixes assignment : assignment_array
+      and literals : list (literal ℕ)
+      and l : literal ℕ
+  assumes covered: covers literals assignment
+      and true_list: ∀k. k ∈ literals ⇒ literal_value (value assignment) k = Just True
+      and true_literal: literal_value (value assignment) l = Just True
+    shows l ∈ literals
+proof -
+  have not_open: literal_value (value assignment) l ≠ Nothing
+    using true_literal
+    by auto
+  have assigned: value assignment (literal_index l) ≠ Nothing
+    using not_open
+    by (simp only: literal_value_nothing)
+  obtain k where member: k ∈ literals
+      and same: literal_index k = literal_index l
+    using covered assigned
+    by (auto simp: covers.def any_member)
+  have true_k: literal_value (value assignment) k = Just True
+    using true_list member
+    by auto
+  have equal: k = l
+    by (rule literal_value_equal_same_index[OF same true_k true_literal])
+  show ?thesis
+    using equal member
+    by auto
+qed
+
+/// The members of a consistent trail are exactly the literals actually
+/// assigned True. In particular every true clause witness can be passed
+/// to a theory callback's real trail-model contract.
+lemma consistent_trail_member_iff:
+    fixes assignment : assignment_array
+      and literals : list (literal ℕ)
+      and l : literal ℕ
+  assumes consistent: consistent_trail assignment literals
+    shows l ∈ literals ⇔ literal_value (value assignment) l = Just True
+proof -
+  have covered: covers literals assignment
+      and true_list: ∀k. k ∈ literals ⇒ literal_value (value assignment) k = Just True
+    using consistent
+    by (auto simp only: consistent_trail.def)
+  show ?thesis
+    using true_list covers_true_literal_member[OF covered true_list]
+    by auto
+qed
+
+/// An empty trail consistently represents an entirely open array.
+lemma consistent_trail_initial [simp]:
+  shows consistent_trail (Array.make n Nothing) []
+by (simp add: consistent_trail.def covers.def Map.empty.def)
+
+/// Every trail literal is bounded by the array length.
+lemma consistent_trail_bound:
+  assumes consistent_trail assignment literals
+      and l ∈ literals
+    shows literal_index l < Array.length assignment
+proof -
+  have literal_value (value assignment) l = Just True
+    using assms
+    by (auto simp: consistent_trail.def)
+  then show ?thesis
+    by (rule literal_value_bound)
+qed
+
+/// The variable of an open literal does not occur in a consistent trail.
+lemma consistent_trail_open_fresh:
+  assumes consistent_trail assignment literals
+      and value assignment (literal_index l) = Nothing
+    shows literal_index l ∉ [literal_index l | l ← literals]
+using assms
+by (auto simp: consistent_trail.def dest: literal_value_bound)
+
+/// Fresh bounded assignment preserves exact trail coverage, distinct
+/// variables and the truth of every recorded literal.
+lemma consistent_trail_set:
+    fixes assignment : assignment_array
+      and l : literal ℕ
+  assumes consistent: consistent_trail assignment literals
+      and unassigned: value assignment (literal_index l) = Nothing
+      and bounded: literal_index l < Array.length assignment
+    shows consistent_trail (set_literal assignment l) (l # literals)
+proof -
+  have coverage: covers (l # literals) (set_literal assignment l)
+    using consistent
+    by (auto simp: consistent_trail.def intro: covers_set_literal)
+  have fresh: literal_index l ∉ [literal_index k | k ← literals]
+    using consistent unassigned
+    by (rule consistent_trail_open_fresh)
+  have distinct: distinct [literal_index k | k ← l # literals]
+    using consistent fresh
+    by (simp add: consistent_trail.def)
+  have true_head: literal_value (value (set_literal assignment l)) l = Just True
+    using bounded
+    by (rule literal_value_set_self)
+  have true_tail: literal_value (value (set_literal assignment l)) k = Just True
+      if member: k ∈ literals for k : literal ℕ
+  proof -
+    have different: literal_index l ≠ literal_index k
+      using fresh member
+      by auto
+    have literal_value (value assignment) k = Just True
+      using consistent member
+      by (auto simp: consistent_trail.def)
+    then show ?thesis
+      using literal_value_set_other[OF different]
+      by simp
+  qed
+  show ?thesis
+    using coverage distinct true_head true_tail
+    by (auto simp: consistent_trail.def)
+qed
+
+/// Clearing the first variable of a consistent trail leaves its tail
+/// consistent with exactly the remaining assignments.
+lemma consistent_trail_clear_head:
+    fixes assignment : assignment_array
+      and l : literal ℕ
+  assumes consistent_trail assignment (l # literals)
+    shows consistent_trail (Array.set assignment (literal_index l) Nothing) literals
+proof -
+  have distinct: distinct [literal_index k | k ← literals]
+      and fresh: literal_index l ∉ [literal_index k | k ← literals]
+    using assms
+    by (auto simp: consistent_trail.def)
+  have true_tail:
+      literal_value
+        (value (Array.set assignment (literal_index l) Nothing)) k = Just True
+      if member: k ∈ literals for k : literal ℕ
+  proof -
+    have different: literal_index l ≠ literal_index k
+      using fresh member
+      by auto
+    have literal_value (value assignment) k = Just True
+      using assms member
+      by (auto simp: consistent_trail.def)
+    then show ?thesis
+      using literal_value_clear_other[OF different]
+      by simp
+  qed
+  have coverage:
+    covers literals (Array.set assignment (literal_index l) Nothing)
+  proof -
+    have value (Array.set assignment (literal_index l) Nothing) x = Nothing ∨
+        (∃k ← literals. literal_index k = x) for x : ℕ
+    proof (cases (literal_index l == x))
+      case True
+      then show ?thesis
+        by (simp add: value_set_nothing)
+    next
+      case False
+      then have different: literal_index l ≠ x
+        by simp
+      have value (Array.set assignment (literal_index l) Nothing) x =
+        value assignment x
+        using different
+        by (simp add: value.def)
+      then show ?thesis
+        using assms different
+        by (auto simp: consistent_trail.def covers.def)
+    qed
+    then show ?thesis
+      by (simp add: covers.def)
+  qed
+  show ?thesis
+    using coverage distinct true_tail
+    by (auto simp: consistent_trail.def)
+qed
+
+/// A consistent trail cannot contain more variables than its array.
+lemma consistent_trail_length:
+    fixes assignment : assignment_array
+  assumes consistent_trail assignment literals
+    shows length literals ≤ Array.length assignment
+proof -
+  have distinct: distinct [literal_index l | l ← literals]
+    using assms
+    by (simp add: consistent_trail.def)
+  have bound: x ∈ [Zero ..< Array.length assignment]
+      if x ∈ [literal_index l | l ← literals] for x : ℕ
+    using assms that consistent_trail_bound
+    by auto
+  have length [literal_index l | l ← literals] ≤
+    length [Zero ..< Array.length assignment]
+    using distinct_length_le[of ([literal_index l | l ← literals])
+      ([Zero ..< Array.length assignment])] distinct bound
+    by auto
+  then show ?thesis
+    by simp
+qed
+
+/// A consistent trail of a completely assigned finite array has exactly
+/// one literal for each allocated variable, including the empty array case.
+/// Coverage supplies the lower bound and distinct variable indices the upper.
+lemma consistent_trail_full_length:
+    fixes assignment : assignment_array
+      and literals : list (literal ℕ)
+  assumes consistent: consistent_trail assignment literals
+      and full: ∀x < Array.length assignment. value assignment x ≠ Nothing
+    shows length literals = Array.length assignment
+proof -
+  let ?domain = [Zero ..< Array.length assignment]
+  let ?indices = [literal_index l | l ← literals]
+  have included: ∀x. x ∈ ?domain ⇒ x ∈ ?indices
+    using consistent full
+    by (auto simp: consistent_trail.def covers.def list.member_map any_member)
+  have lower: Array.length assignment ≤ length literals
+    using distinct_length_le[of ?domain ?indices] included
+    by auto
+  have upper: length literals ≤ Array.length assignment
+    by (rule consistent_trail_length[OF consistent])
+  show ?thesis
+    using lower upper
+    by omega
+qed
+
+/// An optional reason explains a new trail literal when a recorded clause
+/// contains it and every other literal is falsified by an older trail literal.
+/// A missing reason is permitted for a decision.
+fun explains_literal :
+    clause_store → list (literal ℕ) → literal ℕ → maybe ℕ → prop where
+  explains_literal clauses older l Nothing = ⊤ |
+  explains_literal clauses older l (Just i) =
+    ∃c. lookup_clause clauses i = Just c ∧ l ∈ c ∧
+      ∀k. k ∈ c ⇒ k ≠ l ⇒ negate_literal k ∈ older
+
+/// Each recorded reason is a present clause justified by strictly older
+/// trail literals. The list is ordered newest first.
+fun causal_trail :
+    clause_store → Array.array (maybe ℕ) → list (literal ℕ) → prop where
+  causal_trail clauses table [] = ⊤ |
+  causal_trail clauses table (l # older) =
+    explains_literal clauses older l
+      (join (Array.get table (literal_index l))) ∧
+      causal_trail clauses table older
+
+/// Updating a reason outside a causal trail leaves its explanations valid.
+lemma causal_trail_set_other:
+    fixes clauses : clause_store
+      and table : Array.array (maybe ℕ)
+      and i : ℕ
+  assumes causal_trail clauses table literals
+      and i ∉ [literal_index l | l ← literals]
+    shows causal_trail clauses (Array.set table i reason) literals
+using assms
+proof (induct literals)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l older)
+  have different: i ≠ literal_index l
+    using Cons.prems
+    by auto
+  have tail: causal_trail clauses (Array.set table i reason) older
+    using Cons
+    by auto
+  show ?case
+    using Cons.prems different tail
+    by (simp add: Array.get_set_other)
+qed
+
+/// A fresh literal with a valid bounded recorded reason extends a causal
+/// trail. The reason is stored at exactly the new literal's variable.
+lemma causal_trail_set:
+    fixes clauses : clause_store
+      and table : Array.array (maybe ℕ)
+  assumes causal: causal_trail clauses table older
+      and fresh: literal_index l ∉ [literal_index k | k ← older]
+      and bounded: literal_index l < Array.length table
+      and explains: explains_literal clauses older l reason
+    shows causal_trail clauses
+      (Array.set table (literal_index l) reason) (l # older)
+proof -
+  have causal_trail clauses (Array.set table (literal_index l) reason) older
+    using causal fresh
+    by (rule causal_trail_set_other)
+  then show ?thesis
+    using bounded explains
+    by simp
+qed
+
+/// A trail literal's stored reason is present, contains that literal, and
+/// its other literals are falsified by complements on the same trail.
+lemma causal_trail_reason:
+    fixes clauses : clause_store
+      and table : Array.array (maybe ℕ)
+      and l : literal ℕ
+      and i : ℕ
+  assumes causal_trail clauses table literals
+      and l ∈ literals
+      and join (Array.get table (literal_index l)) = Just i
+    shows ∃c. lookup_clause clauses i = Just c ∧ l ∈ c ∧
+      ∀k. k ∈ c ⇒ k ≠ l ⇒ negate_literal k ∈ literals
+using assms
+proof (induct literals)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons head older)
+  then show ?case
+    by (cases (l == head)) auto
+qed
+
+/// A causal reason on a trail with distinct variables contains only the
+/// propagated polarity of its own variable. Its opposite would require a
+/// second occurrence of that variable strictly earlier on the trail.
+lemma causal_trail_reason_same_index:
+    fixes clauses : clause_store
+      and table : Array.array (maybe ℕ)
+      and literals : list (literal ℕ)
+      and l other : literal ℕ
+      and c : clause ℕ
+      and i : ℕ
+  assumes causal_trail clauses table literals
+      and distinct [literal_index k | k ← literals]
+      and l ∈ literals
+      and join (Array.get table (literal_index l)) = Just i
+      and lookup_clause clauses i = Just c
+      and other ∈ c
+      and literal_index other = literal_index l
+    shows other = l
+using assms
+proof (induct literals)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons head older)
+  show ?case
+  proof (cases (l == head))
+    case True
+    have same: l = head
+      using True
+      by simp
+    have explanation: explains_literal clauses older head
+        (join (Array.get table (literal_index head)))
+      using Cons.prems
+      by simp
+    have no_repeat: literal_index head ∉ [literal_index k | k ← older]
+      using Cons.prems
+      by simp
+    show ?thesis
+    proof (cases (other == l))
+      case True
+      then show ?thesis
+        by simp
+    next
+      case False
+      have antecedent: negate_literal other ∈ older
+        using explanation Cons.prems same False
+        by auto
+      have literal_index (negate_literal other) ∈ [literal_index k | k ← older]
+        using antecedent
+        by auto
+      then have ⊥
+        using no_repeat same Cons.prems(7)
+        by simp
+      then show ?thesis
+        by auto
+    qed
+  next
+    case False
+    have causal: causal_trail clauses table older
+        and unique: distinct [literal_index k | k ← older]
+        and member: l ∈ older
+      using Cons.prems False
+      by auto
+    show ?thesis
+      using causal unique member Cons.prems(4) Cons.prems(5) Cons.prems(6) Cons.prems(7)
+      by (rule Cons.IH)
+  qed
+qed
+
+/// A causal recorded reason has false antecedents under any assignment
+/// in which all trail literals are true.
+lemma causal_trail_reason_false:
+    fixes clauses : clause_store
+      and table : Array.array (maybe ℕ)
+      and a : partial_assignment ℕ
+  assumes causal: causal_trail clauses table literals
+      and true_trail: ∀l. l ∈ literals ⇒ literal_value a l = Just True
+      and member: l ∈ literals
+      and recorded: join (Array.get table (literal_index l)) = Just i
+      and stored: lookup_clause clauses i = Just c
+      and antecedent: k ∈ c
+      and different: literal_index k ≠ literal_index l
+    shows literal_value a k = Just False
+proof -
+  have ∃reason. lookup_clause clauses i = Just reason ∧ l ∈ reason ∧
+      ∀other. other ∈ reason ⇒ other ≠ l ⇒
+        negate_literal other ∈ literals
+    using causal member recorded
+    by (rule causal_trail_reason)
+  then have negate_literal k ∈ literals
+    using stored antecedent different
+    by auto
+  then have literal_value a (negate_literal k) = Just True
+    using true_trail
+    by auto
+  then show ?thesis
+    by (cases (literal_value a k)) auto
+qed
+
+/// A recorded explanation genuinely forces its literal in every model of
+/// the store that makes all older trail literals true.
+lemma explains_literal_forces:
+    fixes clauses : clause_store
+      and v : ℕ → bool
+  assumes explains: explains_literal clauses older l (Just i)
+      and model: v ⊨ clauses
+      and older_true: ∀k. k ∈ older ⇒ evaluate_literal v k = True
+    shows evaluate_literal v l = True
+proof -
+  obtain c where stored: lookup_clause clauses i = Just c
+      and member: l ∈ c
+      and antecedents: ∀k. k ∈ c ⇒ k ≠ l ⇒ negate_literal k ∈ older
+    using explains
+    by auto
+  have clause_model: v ⊨ c
+    using model stored
+    by (auto simp: satisfies_store.def)
+  obtain k where inside: k ∈ c and true: evaluate_literal v k = True
+    using clause_model
+    by (auto simp: satisfies_clause_iff any_member true_iff)
+  show ?thesis
+  proof (cases (k == l))
+    case True
+    then show ?thesis
+      using true
+      by auto
+  next
+    case False
+    then have negate_literal k ∈ older
+      using antecedents inside
+      by auto
+    then have evaluate_literal v (negate_literal k) = True
+      using older_true
+      by auto
+    then show ?thesis
+      using true
+      by simp
+  qed
+qed
+
+section Reason preservation under clause rewriting
+
+/// A false literal is opposed by a literal on an exact consistent trail.
+lemma consistent_trail_false_member:
+    fixes assignment : assignment_array
+      and literals : list (literal ℕ)
+      and l : literal ℕ
+  assumes consistent: consistent_trail assignment literals
+      and falsified: literal_value (value assignment) l = Just False
+    shows negate_literal l ∈ literals
+proof -
+  have assigned: value assignment (literal_index l) ≠ Nothing
+    using falsified
+    by auto
+  obtain k where member: k ∈ literals
+      and same: literal_index k = literal_index l
+    using consistent assigned
+    by (auto simp: consistent_trail.def covers.def any_member)
+  have true_literal: literal_value (value assignment) k = Just True
+    using consistent member
+    by (auto simp: consistent_trail.def)
+  have k = negate_literal l
+    using same true_literal falsified
+    by (cases k; cases l) auto
+  then show ?thesis
+    using member
+    by simp
+qed
+
+/// A store replacement preserves the literal membership of every
+/// previously present numbered clause. New identifiers may be added.
+def preserves_clause_members : clause_store → clause_store → prop where
+  preserves_clause_members clauses updated =
+    ∀i c. lookup_clause clauses i = Just c ⇒
+      ∃d. lookup_clause updated i = Just d ∧ ∀l. l ∈ d ⇔ l ∈ c
+
+/// A clause store retains the literal membership of its own clauses.
+lemma preserves_clause_members_reflexive [simp]:
+  shows preserves_clause_members clauses clauses
+by (auto simp: preserves_clause_members.def)
+
+/// Retaining every numbered clause's literal membership twice still
+/// retains it at the same original identifier.
+lemma preserves_clause_members_transitive:
+  assumes preserves_clause_members first second
+      and preserves_clause_members second third
+    shows preserves_clause_members first third
+using assms
+by (auto simp: preserves_clause_members.def)
+
+/// Exact per-identifier permutations in particular retain literal
+/// membership. This forgets multiplicities only for model semantics.
+lemma preserves_clause_members_permuted:
+    fixes first second : clause_store
+  assumes related: permuted_store first second
+    shows preserves_clause_members first second
+proof -
+  have ∃d. lookup_clause second i = Just d ∧ ∀l. l ∈ d ⇔ l ∈ c
+      if present: lookup_clause first i = Just c for i c
+  proof -
+    obtain d where stored: lookup_clause second i = Just d
+        and reordered: permutation c d
+      using permuted_store_lookup[OF related present]
+      by auto
+    have members: ∀l. l ∈ d ⇔ l ∈ c
+      using Data.List.Permutation.member[of c d] reordered
+      by auto
+    show ?thesis
+      using stored members
+      by auto
+  qed
+  then show ?thesis
+    by (simp only: preserves_clause_members.def)
+qed
+
+/// Any literal witness for every retained target clause also witnesses
+/// every original clause. The property may be arbitrary and constructive;
+/// preservation of literal membership supplies the same witness.
+lemma preserves_clause_members_witnesses:
+    fixes original updated : clause_store
+      and property : literal ℕ → prop
+  assumes retained: preserves_clause_members original updated
+      and witnessed: ∀i d. lookup_clause updated i = Just d ⇒ ∃l. l ∈ d ∧ property l
+    shows ∀i c. lookup_clause original i = Just c ⇒ ∃l. l ∈ c ∧ property l
+using retained witnessed
+by (auto simp: preserves_clause_members.def)
+
+/// Boolean literal tests passing some member of every target clause also
+/// pass every original clause retained by literal membership. No valuation
+/// interpretation or equality decision on test data is required.
+lemma preserves_clause_members_tests:
+    fixes original updated : clause_store
+      and test : literal ℕ → bool
+  assumes retained: preserves_clause_members original updated
+      and tested: ∀i d. lookup_clause updated i = Just d ⇒ anyb test d = True
+    shows ∀i c. lookup_clause original i = Just c ⇒ anyb test c = True
+proof -
+  have witnessed: ∀i d. lookup_clause updated i = Just d ⇒ (∃l. l ∈ d ∧ test l = True)
+    using tested
+    by (auto simp: anyb_member true_iff)
+  have original_witnesses: ∀i c. lookup_clause original i = Just c ⇒ (∃l. l ∈ c ∧ test l = True)
+    by (rule preserves_clause_members_witnesses[OF retained witnessed])
+  show ?thesis
+    using original_witnesses
+    by (auto simp: anyb_member true_iff)
+qed
+
+/// Every model of a store retaining the original numbered clauses is
+/// a model of the original store. Added identifiers are unrestricted.
+lemma preserves_clause_members_model:
+    fixes original updated : clause_store
+      and v : ℕ → bool
+  assumes retained: preserves_clause_members original updated
+      and model: v ⊨ updated
+    shows v ⊨ original
+proof -
+  have witnessed: ∀i d. lookup_clause updated i = Just d ⇒
+      ∃l. l ∈ d ∧ lift (evaluate_literal v l)
+    using model
+    by (auto simp: satisfies_store.def satisfies_clause_iff any_member)
+  have original_witnesses: ∀i c. lookup_clause original i = Just c ⇒
+      ∃l. l ∈ c ∧ lift (evaluate_literal v l)
+    by (rule preserves_clause_members_witnesses[OF retained witnessed])
+  show ?thesis
+    using original_witnesses
+    by (auto simp: satisfies_store.def satisfies_clause_iff any_member)
+qed
+
+/// Appending a numbered clause preserves every older clause's literal
+/// membership at its original identifier.
+lemma preserves_clause_members_push:
+  shows preserves_clause_members clauses (Array.push clauses (Just c))
+proof -
+  have retained: ∃d. lookup_clause (Array.push clauses (Just c)) i = Just d ∧
+      ∀l. l ∈ d ⇔ l ∈ previous
+      if lookup_clause clauses i = Just previous for i : ℕ and previous : clause ℕ
+  proof -
+    have i < Array.length clauses
+      using that
+      by (rule lookup_clause_present_bound)
+    then have lookup_clause (Array.push clauses (Just c)) i = Just previous
+      using that
+      by (simp add: lookup_clause_push_below)
+    then show ?thesis
+      by auto
+  qed
+  show ?thesis
+    using retained
+    by (simp add: preserves_clause_members.def)
+qed
+
+/// An actual stored clause explains its literal whenever every different
+/// literal is false in a consistently covered trail assignment.
+lemma false_others_explain_literal:
+    fixes assignment : assignment_array
+      and literals : list (literal ℕ)
+      and clauses : clause_store
+      and c : clause ℕ
+      and l : literal ℕ
+      and i : ℕ
+  assumes consistent: consistent_trail assignment literals
+      and stored: lookup_clause clauses i = Just c
+      and member: l ∈ c
+      and others: ∀k. k ∈ c ⇒ k ≠ l ⇒ literal_value (value assignment) k = Just False
+    shows explains_literal clauses literals l (Just i)
+proof -
+  have antecedent: negate_literal k ∈ literals if k ∈ c and k ≠ l for k
+  proof -
+    have false_literal: literal_value (value assignment) k = Just False
+      using others that
+      by auto
+    show ?thesis
+      using consistent false_literal
+      by (rule consistent_trail_false_member)
+  qed
+  show ?thesis
+    using stored member antecedent
+    by auto
+qed
+
+/// Changing unused store entries preserves a causal trail when every
+/// actual recorded reason retains its clause. Other store entries may disappear.
+lemma causal_trail_reason_transfer:
+    fixes clauses updated : clause_store
+      and table : Array.array (maybe ℕ)
+      and literals : list (literal ℕ)
+  assumes causal: causal_trail clauses table literals
+      and retained: ∀l i. l ∈ literals ⇒
+        join (Array.get table (literal_index l)) = Just i ⇒
+        lookup_clause updated i = lookup_clause clauses i
+    shows causal_trail updated table literals
+using causal retained
+proof (induct literals)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l older)
+  have explanation: explains_literal clauses older l
+      (join (Array.get table (literal_index l)))
+      and tail: causal_trail clauses table older
+    using Cons.prems(1)
+    by auto
+  have head: explains_literal updated older l
+      (join (Array.get table (literal_index l)))
+    using explanation Cons.prems(2)
+    by (cases (join (Array.get table (literal_index l)))) auto
+  have suffix: ∀k i. k ∈ older ⇒
+      join (Array.get table (literal_index k)) = Just i ⇒
+      lookup_clause updated i = lookup_clause clauses i
+    using Cons.prems(2)
+    by auto
+  have causal_trail updated table older
+    using tail suffix
+    by (rule Cons.IH)
+  then show ?case
+    using head
+    by simp
+qed
+
+/// Clause-membership-preserving store changes retain each explanation.
+lemma explains_literal_transfer:
+  assumes preserves_clause_members clauses updated
+      and explains_literal clauses older l reason
+    shows explains_literal updated older l reason
+using assms
+by (cases reason) (auto simp: preserves_clause_members.def)
+
+/// Reordering a store's clauses without changing literal membership
+/// preserves all actual causal trail reasons.
+lemma causal_trail_transfer:
+  assumes preserves_clause_members clauses updated
+      and causal_trail clauses table literals
+    shows causal_trail updated table literals
+using assms
+proof (induct literals)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l older)
+  have explanation: explains_literal updated older l
+      (join (Array.get table (literal_index l)))
+    using Cons.prems
+    by (auto intro: explains_literal_transfer)
+  have tail: causal_trail updated table older
+    using Cons
+    by auto
+  show ?case
+    using explanation tail
+    by simp
+qed
+
+/// A present stored clause has an allocated identifier.
+lemma lookup_clause_bound:
+  assumes lookup_clause clauses i = Just c
+    shows i < Array.length clauses
+using assms
+by (cases (Array.get clauses i))
+   (auto simp: lookup_clause.def dest: Array.get_some_below)
+
+/// Replacing a present clause by a literal-membership-equivalent clause
+/// preserves every numbered clause's literal membership.
+lemma preserves_clause_members_set:
+    fixes clauses : clause_store
+      and previous replacement : clause ℕ
+  assumes present: lookup_clause clauses i = Just previous
+      and members: ∀l. l ∈ replacement ⇔ l ∈ previous
+    shows preserves_clause_members clauses (Array.set clauses i (Just replacement))
+proof -
+  have allocated: i < Array.length clauses
+    using present
+    by (rule lookup_clause_bound)
+  have transferred: ∃d. lookup_clause (Array.set clauses i (Just replacement)) j =
+      Just d ∧ ∀l. l ∈ d ⇔ l ∈ c
+      if stored: lookup_clause clauses j = Just c for j : ℕ and c : clause ℕ
+  proof (cases (i == j))
+    case True
+    have same: i = j
+      using True
+      by simp
+    have c = previous
+      using present stored same
+      by simp
+    then show ?thesis
+      using same members allocated
+      by (auto simp: lookup_clause.def)
+  next
+    case False
+    then have i ≠ j
+      by simp
+    then have lookup_clause (Array.set clauses i (Just replacement)) j = Just c
+      using stored
+      by (simp add: lookup_clause.def)
+    then show ?thesis
+      by auto
+  qed
+  show ?thesis
+    using transferred
+    by (simp add: preserves_clause_members.def)
+qed
+
+/// A literal-membership-equivalent rewrite of a present numbered clause
+/// retains the causal justification of the whole trail.
+lemma causal_trail_set_clause:
+  assumes causal_trail clauses table literals
+      and lookup_clause clauses i = Just previous
+      and ∀l. l ∈ replacement ⇔ l ∈ previous
+    shows causal_trail (Array.set clauses i (Just replacement)) table literals
+proof -
+  have preserves_clause_members clauses (Array.set clauses i (Just replacement))
+    using assms(2) assms(3)
+    by (rule preserves_clause_members_set)
+  then show ?thesis
+    using assms(1)
+    by (rule causal_trail_transfer)
+qed
+
+section Propagation
+
+/// Propagate the hinted clauses in order, recording each propagated literal
+/// on the trail. The result says whether a hinted clause was falsified, and
+/// gives the assignment and trail reached. A hint naming no clause, or a
+/// satisfied or unresolved clause, stops propagation without a conflict.
+fun propagate :
+    clause_store → assignment_array → list (literal ℕ) → list ℕ →
+      bool × assignment_array × list (literal ℕ) where
+  propagate store assignment trail [] = (False, assignment, trail) |
+  propagate store assignment trail (hint # hints) =
+    (case lookup_clause store hint of
+       Nothing ⇒ (False, assignment, trail)
+     | Just c ⇒
+         (case status (value assignment) c of
+            Satisfied ⇒ (False, assignment, trail)
+          | Falsified ⇒ (True, assignment, trail)
+          | Propagates l ⇒ propagate store (set_literal assignment l) (l # trail) hints
+          | Unresolved ⇒ (False, assignment, trail)))
+
+/// Permuted stores have exactly the same absent identifiers.
+lemma permuted_store_absent:
+    fixes first second : clause_store
+      and i : ℕ
+  assumes related: permuted_store first second
+    shows lookup_clause first i = Nothing ⇔ lookup_clause second i = Nothing
+proof -
+  have presence: (∃c. lookup_clause first i = Just c) ⇔
+      (∃d. lookup_clause second i = Just d)
+    using related
+    by (auto simp: permuted_store.def same_clause_indices.def)
+  show ?thesis
+    using presence
+    by (cases (lookup_clause first i); cases (lookup_clause second i)) auto
+qed
+
+/// Permuting stored clause occurrences leaves propagation's complete
+/// result unchanged: verdict, assignment array and propagated trail.
+lemma propagate_permuted_store:
+    fixes first second : clause_store
+      and assignment : assignment_array
+      and literals : list (literal ℕ)
+      and identifiers : list ℕ
+  assumes related: permuted_store first second
+    shows propagate first assignment literals identifiers =
+      propagate second assignment literals identifiers
+proof (induct identifiers arbitrary: assignment literals)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons i older initial trail)
+  show ?case
+  proof (cases (lookup_clause first i))
+    case Nothing
+    have absent: lookup_clause second i = Nothing
+      using permuted_store_absent[OF related, of i] Nothing
+      by auto
+    show ?thesis
+      using Nothing absent
+      by simp
+  next
+    case (Just c)
+    obtain d where counterpart: lookup_clause second i = Just d
+      using permuted_store_lookup[OF related Just]
+      by auto
+    have equal_status: status (value initial) c = status (value initial) d
+      using related Just counterpart
+      by (rule permuted_store_status)
+    show ?thesis
+      using Cons.IH Just counterpart equal_status
+      by (cases (status (value initial) c)) simp
+  qed
+qed
+
+/// **Propagation reaches the same conflict along renamed hints** in a
+/// store that holds, under the renamed identifier of each hint, every
+/// clause the first store holds under it. Only the clauses propagation
+/// visits before the conflict matter, so a hint the first store lacks
+/// constrains nothing.
+lemma propagate_rename:
+  assumes renamed: ∀h d. h ∈ hints ⇒ lookup_clause second h = Just d ⇒
+        lookup_clause first (relabel h) = Just d
+      and conflict: propagate second assignment trail hints = (True, reached, assigned)
+    shows propagate first assignment trail [relabel h | h ← hints] = (True, reached, assigned)
+using renamed conflict
+proof (induct hints arbitrary: assignment trail)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons hint remaining current path)
+  obtain c where stored: lookup_clause second hint = Just c
+    using Cons.prems(2)
+    by (cases (lookup_clause second hint)) auto
+  have moved: lookup_clause first (relabel hint) = Just c
+    using Cons.prems(1) stored
+    by simp
+  have later: ∀h d. h ∈ remaining ⇒ lookup_clause second h = Just d ⇒
+      lookup_clause first (relabel h) = Just d
+    using Cons.prems(1)
+    by simp
+  show ?case
+  proof (cases (status (value current) c))
+    case Satisfied
+    then show ?thesis
+      using Cons.prems(2) stored
+      by simp
+  next
+    case Falsified
+    then show ?thesis
+      using Cons.prems(2) stored moved
+      by simp
+  next
+    case (Propagates l)
+    have propagate second (set_literal current l) (l # path) remaining = (True, reached, assigned)
+      using Cons.prems(2) stored Propagates
+      by simp
+    then have propagate first (set_literal current l) (l # path) [relabel h | h ← remaining] =
+        (True, reached, assigned)
+      by (rule Cons.IH[OF later])
+    then show ?thesis
+      using moved Propagates
+      by simp
+  next
+    case Unresolved
+    then show ?thesis
+      using Cons.prems(2) stored
+      by simp
+  qed
+qed
+
+/// Unit propagation is sound: a conflict refutes every valuation that
+/// satisfies the store and extends the starting assignment.
+proposition propagate_sound:
+    fixes v : ℕ → bool
+  assumes accepted: propagate store assignment trail hints = (True, reached, assigned)
+      and extends: extends v (value assignment)
+      and model: v ⊨ store
+    shows ⊥
+using accepted extends
+proof (induct hints arbitrary: assignment trail)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons hint remaining current path)
+  obtain c where stored: lookup_clause store hint = Just c
+    using Cons.prems(1)
+    by (cases (lookup_clause store hint)) auto
+  have satisfied: v ⊨ c
+    using model stored
+    by (auto simp: satisfies_store.def)
+  show ?case
+  proof (cases (status (value current) c))
+    case Satisfied
+    then show ?thesis
+      using Cons.prems(1) stored
+      by simp
+  next
+    case Falsified
+    then have ¬v ⊨ c
+      using Cons.prems(2)
+      by (rule status_falsified)
+    then show ?thesis
+      using satisfied
+      by simp
+  next
+    case (Propagates l)
+    then have evaluate_literal v l = True
+      using Cons.prems(2) satisfied
+      by (rule status_propagates)
+    then have extended: extends v (value (set_literal current l))
+      using Cons.prems(2)
+      by (auto intro: extends_set_literal)
+    have propagate store (set_literal current l) (l # path) remaining =
+        (True, reached, assigned)
+      using Cons.prems(1) stored Propagates
+      by simp
+    then show ?thesis
+      using extended
+      by (rule Cons.IH)
+  next
+    case Unresolved
+    then show ?thesis
+      using Cons.prems(1) stored
+      by simp
+  qed
+qed
+
+/// The trail propagation reaches covers the assignment it reaches, given
+/// that the starting trail covers the starting assignment.
+lemma propagate_covers:
+  assumes propagate store assignment trail hints = (conflict, reached, assigned)
+      and covers trail assignment
+    shows covers assigned reached
+using assms
+proof (induct hints arbitrary: assignment trail)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons hint remaining current path)
+  show ?case
+  proof (cases (lookup_clause store hint))
+    case Nothing
+    then show ?thesis
+      using Cons.prems
+      by simp
+  next
+    case (Just c)
+    show ?thesis
+    proof (cases (status (value current) c))
+      case Satisfied
+      then show ?thesis
+        using Cons.prems Just
+        by simp
+    next
+      case Falsified
+      then show ?thesis
+        using Cons.prems Just
+        by simp
+    next
+      case (Propagates l)
+      have propagate store (set_literal current l) (l # path) remaining =
+          (conflict, reached, assigned)
+        using Cons.prems(1) Just Propagates
+        by simp
+      moreover have covers (l # path) (set_literal current l)
+        using Cons.prems(2)
+        by (rule covers_set_literal)
+      ultimately show ?thesis
+        by (rule Cons.IH)
+    next
+      case Unresolved
+      then show ?thesis
+        using Cons.prems Just
+        by simp
+    qed
+  qed
+qed
+
+/// Propagating along hints that reach a conflict reaches it again once a
+/// clause is added to the store: every hint consulted names a stored
+/// clause, and adding a clause keeps the stored ones.
+lemma propagate_push_conflict:
+  assumes conflict: propagate store assignment trail hints = (True, reached, assigned)
+    shows propagate (Array.push store (Just c)) assignment trail hints = (True, reached, assigned)
+using conflict
+proof (induct hints arbitrary: assignment trail)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons hint rest a t)
+  obtain d where found: lookup_clause store hint = Just d
+    using Cons.prems
+    by (cases (lookup_clause store hint); simp)
+  have kept: lookup_clause (Array.push store (Just c)) hint = Just d
+    using lookup_clause_push_below[OF lookup_clause_present_bound[OF found], of c] found
+    by simp
+  show ?case
+    using Cons.prems Cons.IH found kept
+    by (cases (status (value a) d); auto)
+qed
+
+/// Every present clause in a bounded store mentions only variables below
+/// the supplied assignment bound.
+def bounded_store : ℕ → clause_store → prop where
+  bounded_store bound clauses =
+    ∀i c l. lookup_clause clauses i = Just c ⇒ l ∈ c ⇒ literal_index l < bound
+
+/// A literal read from a bounded stored clause is within the assignment range.
+lemma bounded_store_literal:
+  assumes bounded_store bound clauses
+      and lookup_clause clauses i = Just c
+      and l ∈ c
+    shows literal_index l < bound
+using assms
+by (auto simp: bounded_store.def)
+
+/// Appending a clause whose literals lie in range preserves the store bound.
+lemma bounded_store_push:
+    fixes clauses : clause_store
+      and c : clause ℕ
+      and bound : ℕ
+  assumes bounded: bounded_store bound clauses
+      and clause: ∀l. l ∈ c ⇒ literal_index l < bound
+    shows bounded_store bound (Array.push clauses (Just c))
+proof -
+  have bounded_literal: literal_index l < bound
+      if stored: lookup_clause (Array.push clauses (Just c)) i = Just d
+      and member: l ∈ d for i : ℕ and d : clause ℕ and l : literal ℕ
+  proof -
+    have cases: lookup_clause clauses i = Just d ∨ (i = Array.length clauses ∧ d = c)
+      using stored
+      by (rule lookup_clause_push_cases)
+    show ?thesis
+      using cases member bounded clause
+      by (auto simp: bounded_store.def)
+  qed
+  show ?thesis
+    using bounded_literal
+    by (simp add: bounded_store.def)
+qed
+
+/// Overwriting a clause by a bounded clause preserves the store bound.
+lemma bounded_store_set:
+    fixes clauses : clause_store
+  assumes bounded_store bound clauses
+      and ∀l. l ∈ c ⇒ literal_index l < bound
+    shows bounded_store bound (Array.set clauses i (Just c))
+proof -
+  have literal_index l < bound
+      if stored: lookup_clause (Array.set clauses i (Just c)) j = Just d
+      and member: l ∈ d
+      for j : ℕ and d : clause ℕ and l : literal ℕ
+  proof (cases (i == j))
+    case True
+    then have same: i = j
+      by simp
+    have d = c
+      using stored same
+      by (cases (Array.get (Array.set clauses i (Just c)) i))
+         (auto simp: lookup_clause.def dest: Array.get_set_same_entry)
+    then show ?thesis
+      using assms(2) member
+      by auto
+  next
+    case False
+    then have i ≠ j
+      by simp
+    then have lookup_clause (Array.set clauses i (Just c)) j = lookup_clause clauses j
+      by (simp add: lookup_clause.def)
+    then show ?thesis
+      using stored member assms(1)
+      by (auto simp: bounded_store.def)
+  qed
+  then show ?thesis
+    by (auto simp: bounded_store.def)
+qed
+
+section Genuine unit traces
+
+/// An ordered certificate prefix that performs only genuine unit steps,
+/// recording the exact assignment and trail reached. Unlike a false
+/// propagation verdict, this judgment excludes early rejected identifiers.
+inductive unit_trace :
+    clause_store → assignment_array → list (literal ℕ) → list ℕ →
+      assignment_array → list (literal ℕ) → prop where
+  unit_trace clauses assignment literals [] assignment literals |
+  lookup_clause clauses i = Just c ∧
+    status (value assignment) c = Propagates l ∧
+    unit_trace clauses (set_literal assignment l) (l # literals) identifiers reached assigned ⇒
+    unit_trace clauses assignment literals (i # identifiers) reached assigned
+
+/// The empty certificate prefix performs no assignment.
+lemma unit_trace_nil [simp]:
+  shows unit_trace clauses assignment literals [] assignment literals
+by (rule unit_trace.intros(1))
+
+/// A present clause with exact unit status extends a genuine unit prefix.
+lemma unit_trace_cons:
+    fixes clauses : clause_store
+      and assignment reached : assignment_array
+      and literals assigned : list (literal ℕ)
+      and identifiers : list ℕ
+      and i : ℕ
+      and c : clause ℕ
+      and l : literal ℕ
+  assumes lookup_clause clauses i = Just c
+      and status (value assignment) c = Propagates l
+      and unit_trace clauses (set_literal assignment l) (l # literals) identifiers reached assigned
+    shows unit_trace clauses assignment literals (i # identifiers) reached assigned
+proof (rule unit_trace.intros(2)[of clauses i c assignment l literals identifiers reached assigned])
+  show lookup_clause clauses i = Just c ∧
+      status (value assignment) c = Propagates l ∧
+      unit_trace clauses (set_literal assignment l) (l # literals) identifiers reached assigned
+    using assms
+    by auto
+qed
+
+/// Genuine unit prefixes execute completely before any following suffix
+/// in the actual checker, with their exact intermediate state.
+lemma unit_trace_propagate:
+  shows ∀clauses assignment literals identifiers reached assigned.
+    unit_trace clauses assignment literals identifiers reached assigned ⇒
+      ∀suffix. propagate
+        clauses assignment literals (identifiers ++ suffix) =
+        propagate clauses reached assigned suffix
+by (induct rule: unit_trace.induct) auto
+
+/// A genuine unit trace ends normally at its exact recorded assignment
+/// and trail when no additional hint follows.
+lemma unit_trace_exact:
+    fixes clauses : clause_store
+      and assignment reached : assignment_array
+      and literals assigned : list (literal ℕ)
+      and identifiers : list ℕ
+  assumes unit_trace clauses assignment literals identifiers reached assigned
+    shows propagate clauses assignment literals identifiers =
+      (False, reached, assigned)
+proof -
+  have execution: ∀suffix. propagate
+      clauses assignment literals (identifiers ++ suffix) =
+      propagate clauses reached assigned suffix
+    using unit_trace_propagate[of clauses assignment literals identifiers reached assigned] assms
+    by auto
+  show ?thesis
+    using execution[of ([] : list ℕ)]
+    by simp
+qed
+
+/// A genuine unit prefix followed by an actual falsified stored clause
+/// makes the checker report a conflict, with no unverified search step.
+lemma unit_trace_conflict:
+    fixes clauses : clause_store
+      and assignment reached : assignment_array
+      and literals assigned : list (literal ℕ)
+      and identifiers : list ℕ
+      and i : ℕ
+      and c : clause ℕ
+  assumes trace: unit_trace clauses assignment literals identifiers reached assigned
+      and stored: lookup_clause clauses i = Just c
+      and conflict: status (value reached) c = Falsified
+    shows propagate
+      clauses assignment literals (identifiers ++ [i]) = (True, reached, assigned)
+proof -
+  have execution: ∀suffix. propagate
+      clauses assignment literals (identifiers ++ suffix) =
+      propagate clauses reached assigned suffix
+    using unit_trace_propagate[of clauses assignment literals identifiers reached assigned] trace
+    by auto
+  show ?thesis
+    using execution[of ([i] : list ℕ)] stored conflict
+    by simp
+qed
+
+/// Genuine unit traces preserve every fixed input value, without requiring
+/// the reference valuation to be a model or all stored variables bounded.
+lemma unit_trace_refines:
+  shows ∀clauses assignment literals identifiers reached assigned.
+    unit_trace clauses assignment literals identifiers reached assigned ⇒
+      value assignment ⊆ₘ value reached
+by (induct rule: unit_trace.induct)
+   (auto intro: submap_trans unit_step_refines)
+
+/// Genuine unit traces preserve the allocation size of their assignment array.
+lemma unit_trace_length:
+  shows ∀clauses assignment literals identifiers reached assigned.
+    unit_trace clauses assignment literals identifiers reached assigned ⇒
+      Array.length reached = Array.length assignment
+by (induct rule: unit_trace.induct) auto
+
+/// Unit traces depend on the assignment and identifiers, while any
+/// existing trail suffix is carried unchanged through every unit step.
+lemma unit_trace_append_trail:
+  shows ∀clauses assignment literals identifiers reached assigned.
+    unit_trace clauses assignment literals identifiers reached assigned ⇒
+      ∀suffix. unit_trace clauses assignment (literals ++ suffix) identifiers
+        reached (assigned ++ suffix)
+by (induct rule: unit_trace.induct; split; intro; simp; rule unit_trace_cons; auto)
+
+/// A genuine unit trace retains coverage of every assigned variable.
+lemma unit_trace_covers:
+    fixes clauses : clause_store
+      and assignment reached : assignment_array
+      and literals assigned : list (literal ℕ)
+      and identifiers : list ℕ
+  assumes trace: unit_trace clauses assignment literals identifiers reached assigned
+      and covered: covers literals assignment
+    shows covers assigned reached
+proof -
+  have checked: propagate
+      clauses assignment literals identifiers = (False, reached, assigned)
+    using trace
+    by (rule unit_trace_exact)
+  show ?thesis
+    using checked covered
+    by (rule propagate_covers)
+qed
+
+/// Genuine unit prefixes compose at their exact intermediate assignment
+/// and trail, retaining the original certificate order.
+lemma unit_trace_append:
+  shows ∀clauses assignment literals first middle between.
+    unit_trace clauses assignment literals first middle between ⇒
+      ∀second reached assigned.
+        unit_trace clauses middle between second reached assigned ⇒
+          unit_trace clauses assignment literals (first ++ second) reached assigned
+by (induct rule: unit_trace.induct) (auto intro: unit_trace_cons)
+
+/// An actual unit clause can extend a completely executed prefix at its
+/// end without assuming that a non-conflict verdict meant full execution.
+lemma unit_trace_snoc:
+    fixes clauses : clause_store
+      and assignment middle : assignment_array
+      and literals between : list (literal ℕ)
+      and identifiers : list ℕ
+      and i : ℕ
+      and c : clause ℕ
+      and l : literal ℕ
+  assumes prefix: unit_trace clauses assignment literals identifiers middle between
+      and stored: lookup_clause clauses i = Just c
+      and unit: status (value middle) c = Propagates l
+    shows unit_trace clauses assignment literals (identifiers ++ [i])
+      (set_literal middle l) (l # between)
+proof -
+  have suffix: unit_trace clauses middle between [i] (set_literal middle l) (l # between)
+    using stored unit unit_trace_nil[of clauses (set_literal middle l) (l # between)]
+    by (rule unit_trace_cons)
+  have compose: ∀second reached assigned.
+      unit_trace clauses middle between second reached assigned ⇒
+        unit_trace clauses assignment literals (identifiers ++ second) reached assigned
+    using unit_trace_append[of clauses assignment literals identifiers middle between] prefix
+    by auto
+  show ?thesis
+    using compose[of ([i]) (set_literal middle l) (l # between)] suffix
+    by auto
+qed
+
+/// Setting a literal already true in an assignment leaves the exact
+/// array unchanged, rather than merely preserving its valuation.
+lemma set_literal_true_identity:
+    fixes assignment : assignment_array
+      and l : literal ℕ
+  assumes literal_value (value assignment) l = Just True
+    shows set_literal assignment l = assignment
+using assms
+by (cases l; cases (value assignment (literal_index l));
+    cases (Array.get assignment (literal_index l)))
+   (auto simp: value.def intro: Array.set_get)
+
+/// Reopening a consistent newest trail variable and restoring its true
+/// literal reconstructs the exact original assignment array.
+lemma consistent_trail_restore_head:
+    fixes assignment : assignment_array
+      and l : literal ℕ
+      and older : list (literal ℕ)
+  assumes consistent_trail assignment (l # older)
+    shows set_literal (Array.set assignment (literal_index l) Nothing) l = assignment
+proof -
+  have true_literal: literal_value (value assignment) l = Just True
+    using assms
+    by (simp add: consistent_trail.def)
+  have restore: set_literal (Array.set assignment (literal_index l) Nothing) l =
+      set_literal assignment l
+    by (cases l) simp
+  have set_literal assignment l = assignment
+    using true_literal
+    by (rule set_literal_true_identity)
+  then show ?thesis
+    using restore
+    by simp
+qed
+
+/// Assignment arrays of the same length are determined by their partial
+/// valuation, even though reading an open entry and an out-of-range entry
+/// both gives Nothing after flattening.
+lemma assignment_extensionality:
+    fixes first second : assignment_array
+  assumes size: Array.length first = Array.length second
+      and values: value first = value second
+    shows first = second
+proof (rule Array.get_extensionality)
+  show ∀i. Array.get first i = Array.get second i
+  proof -
+    have equal: Array.get first i = Array.get second i for i : ℕ
+    proof (cases (i <? Array.length first))
+      case True
+      have first_bound: i < Array.length first
+          and second_bound: i < Array.length second
+        using True size
+        by auto
+      obtain a where first_entry: Array.get first i = Just a
+        using Array.get_exists[OF first_bound]
+        by auto
+      obtain b where second_entry: Array.get second i = Just b
+        using Array.get_exists[OF second_bound]
+        by auto
+      have same_value: value first i = value second i
+        using values
+        by simp
+      have a = b
+        using same_value first_entry second_entry
+        by (simp add: value.def)
+      then show ?thesis
+        using first_entry second_entry
+        by simp
+    next
+      case False
+      have first_absent: Array.get first i = Nothing
+          and second_absent: Array.get second i = Nothing
+        using False size
+        by (auto simp: Array.get_none_iff)
+      show ?thesis
+        using first_absent second_absent
+        by simp
+    qed
+    then show ?thesis
+      by auto
+  qed
+qed
+
+/// A clause has only one covering falsifying assignment array of a
+/// given size: every clause variable is fixed by its polarity, and every
+/// other variable is open.
+lemma covering_falsification_unique:
+    fixes first second : assignment_array
+      and c : clause ℕ
+  assumes size: Array.length first = Array.length second
+      and first_cover: covers c first
+      and second_cover: covers c second
+      and first_false: status (value first) c = Falsified
+      and second_false: status (value second) c = Falsified
+    shows first = second
+proof -
+  have values: value first x = value second x for x : ℕ
+  proof (cases (x ∈ [literal_index l | l ← c]))
+    case True
+    obtain l where member: l ∈ c
+        and index: literal_index l = x
+      using True
+      by auto
+    have false_first: literal_value (value first) l = Just False
+        and false_second: literal_value (value second) l = Just False
+      using first_false second_false member
+      by (auto simp: status_falsified_iff)
+    show ?thesis
+      using false_first false_second index
+      by (cases l; cases (value first x); cases (value second x)) auto
+  next
+    case False
+    have absent: ¬(∃l ← c. literal_index l = x)
+      using False
+      by (auto simp: any_member true_iff)
+    have value first x = Nothing
+        and value second x = Nothing
+      using first_cover second_cover absent
+      by (auto simp: covers.def)
+    then show ?thesis
+      by simp
+  qed
+  have equal_values: value first = value second
+    using values
+    by ext
+  show ?thesis
+    using size equal_values
+    by (rule assignment_extensionality)
+qed
+
+/// The supplied trail affects only trail bookkeeping: the same initial
+/// assignment and ordered hints produce the same verdict and final array.
+lemma propagate_assignment_independent:
+  fixes clauses : clause_store
+    and assignment : assignment_array
+    and first second : list (literal ℕ)
+    and identifiers : list ℕ
+  shows (case propagate
+      clauses assignment first identifiers of (conflict, reached, assigned) ⇒ (conflict, reached)) =
+    case propagate
+      clauses assignment second identifiers of (conflict, reached, assigned) ⇒ (conflict, reached)
+proof (induct identifiers arbitrary: assignment first second)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons i older initial left right)
+  show ?case
+  proof (cases (lookup_clause clauses i))
+    case Nothing
+    then show ?thesis
+      by simp
+  next
+    case (Just c)
+    show ?thesis
+    proof (cases (status (value initial) c))
+      case Satisfied
+      then show ?thesis
+        using Just
+        by simp
+    next
+      case Falsified
+      then show ?thesis
+        using Just
+        by simp
+    next
+      case (Propagates l)
+      show ?thesis
+        using Cons.IH[of (set_literal initial l) (l # left) (l # right)] Just Propagates
+        by simp
+    next
+      case Unresolved
+      then show ?thesis
+        using Just
+        by simp
+    qed
+  qed
+qed
+
+/// Propagation preserves the allocation size even when a hint stops
+/// early or reports a conflict.
+lemma propagate_length:
+    fixes clauses : clause_store
+      and initial reached : assignment_array
+      and literals assigned : list (literal ℕ)
+      and identifiers : list ℕ
+  assumes checked: propagate
+      clauses initial literals identifiers = (verdict, reached, assigned)
+    shows Array.length reached = Array.length initial
+using checked
+proof (induct identifiers arbitrary: initial literals)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons i older assignment trail)
+  show ?case
+  proof (cases (lookup_clause clauses i))
+    case Nothing
+    then show ?thesis
+      using Cons.prems
+      by simp
+  next
+    case (Just c)
+    show ?thesis
+    proof (cases (status (value assignment) c))
+      case Satisfied
+      then show ?thesis
+        using Just Cons.prems
+        by simp
+    next
+      case Falsified
+      then show ?thesis
+        using Just Cons.prems
+        by simp
+    next
+      case (Propagates l)
+      have checked: propagate
+          clauses (set_literal assignment l) (l # trail) older = (verdict, reached, assigned)
+        using Cons.prems Just Propagates
+        by simp
+      have Array.length reached = Array.length (set_literal assignment l)
+        using checked
+        by (rule Cons.IH)
+      then show ?thesis
+        by simp
+    next
+      case Unresolved
+      then show ?thesis
+        using Just Cons.prems
+        by simp
+    qed
+  qed
+qed
+
+/// Reopening a trail changes no assignment-array length.
+lemma unassign_length [simp]:
+  shows Array.length (unassign assignment literals) = Array.length assignment
+by (induct literals arbitrary: assignment) auto
+
+/// Reopening a covering trail reconstructs the canonical all-open array
+/// of the original size, not just an extensionally open partial valuation.
+lemma unassign_canonical:
+    fixes assignment : assignment_array
+      and literals : list (literal ℕ)
+  assumes covered: covers literals assignment
+    shows unassign assignment literals =
+      Array.make (Array.length assignment) Nothing
+proof -
+  have size: Array.length (unassign assignment literals) =
+      Array.length (Array.make (Array.length assignment) Nothing)
+    by simp
+  have values: value (unassign assignment literals) =
+      value (Array.make (Array.length assignment) Nothing)
+    using unassign_covers[OF covered]
+    by simp
+  show ?thesis
+    using size values
+    by (rule assignment_extensionality)
+qed

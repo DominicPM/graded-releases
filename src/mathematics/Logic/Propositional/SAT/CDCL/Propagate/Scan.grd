@@ -1,0 +1,569 @@
+/// The reads and writes of a scan of a watch vector, and the search for a
+/// replacement watch.
+///
+/// Propagation scans the watch vector of a false literal by offsets in the
+/// storage of the watch pool
+/// ([`sweep`][`Logic.Propositional.SAT.CDCL.Propagate.Basic.sweep`]). The
+/// words at the offsets of watch `m` of a vector are its
+/// [blocking literal][`Logic.Propositional.SAT.CDCL.Watch.Invariants.blocker_at`]
+/// and [clause][`Logic.Propositional.SAT.CDCL.Watch.Invariants.clause_at`]
+/// ([`watch_words`]). Keeping a watch at the offsets of watch `q` writes that
+/// watch of the vector and leaves every other watch of every vector
+/// ([`keep_watch_same`], [`keep_watch_other`]), and shifting words down
+/// copies them, leaving the words outside the target alone
+/// ([`shift_moved`], [`shift_kept`], [`shift_storage_kept`]), and so the
+/// entries of every other vector when the target lies in one block
+/// ([`shift_reads`]).
+///
+/// A search for a replacement from a positive position that finds nothing
+/// has passed only false literals ([`seek_fails`]); one that finds a
+/// position has found a literal that is not false ([`seek_found`]). When the
+/// saved search position of a clause is at least `2`, as allocation and
+/// propagation leave it, a [`replacement`] is a position beyond the two
+/// watched ones of a literal that is not false ([`replacement_found`]), and
+/// finding none means that every literal beyond them is false
+/// ([`replacement_fails`]). Everything holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Propagate.Scan where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+open import Data.Vector.Pool.Basic
+open import Data.Vector.Pool.Laws
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+/// Watch words.
+section Watch words
+
+/// The watch word at the offset of live entry `t` of a vector is that entry.
+lemma watch_word_entry:
+  assumes live: t < size_of w v
+    shows watch_word w (start_of w v + t) = Maybe.default 0 (get_at w v t)
+using get_at_below[OF live]
+by (simp add: watch_word.def)
+
+/// The words at the offsets of watch `m` of a vector are its blocking literal
+/// and its clause reference.
+lemma watch_words:
+  assumes within: Suc (m + m) < size_of w v
+    shows watch_word w (start_of w v + (m + m)) = blocker_at w v m ∧
+      watch_word w (Suc (start_of w v + (m + m))) = clause_at w v m
+proof -
+  have early: m + m < size_of w v
+    using within
+    by omega
+  show ?thesis
+    using watch_word_entry[OF early] watch_word_entry[OF within]
+    by (simp add: blocker_at.def clause_at.def)
+qed
+
+/// Writing a watch word keeps the number of vectors and the size of the
+/// storage.
+lemma set_watch_word_count [simp]:
+  shows count (set_watch_word w o x) = count w ∧
+    Vector.size (words (set_watch_word w o x)) = Vector.size (words w)
+by (simp add: set_watch_word.def)
+
+/// Writing a watch word keeps the block and the size of every vector.
+lemma set_watch_word_shape [simp]:
+  shows start_of (set_watch_word w o x) v = start_of w v ∧
+    size_of (set_watch_word w o x) v = size_of w v ∧
+    capacity_of (set_watch_word w o x) v = capacity_of w v
+by (simp add: set_watch_word.def)
+
+/// Writing a watch word keeps a pool well formed.
+lemma well_formed_set_watch_word:
+  assumes formed: well_formed w
+    shows well_formed (set_watch_word w o x)
+using well_formed_write[OF formed]
+by (simp add: set_watch_word.def)
+
+/// Writing the watch word at the offset of a live entry of a vector writes
+/// that entry.
+lemma set_watch_word_at:
+  assumes live: t < size_of w v
+    shows set_watch_word w (start_of w v + t) x = set_at w v t x
+using set_at_write[OF live]
+by (simp add: set_watch_word.def)
+
+/// A watch word written inside the storage of a well-formed pool is read
+/// back.
+lemma watch_word_set_same:
+  assumes formed: VectorLaws.well_formed (words w)
+      and inside: o < Vector.size (words w)
+    shows watch_word (set_watch_word w o x) o = x
+proof -
+  obtain y where Vector.get (words w) o = Just y
+    using VectorLaws.get_below[OF formed inside]
+    by blast
+  then show ?thesis
+    by (simp add: watch_word.def set_watch_word.def VectorLaws.get_set)
+qed
+
+/// Writing a watch word leaves every other watch word.
+lemma watch_word_set_other:
+  assumes apart: o ≠ p
+    shows watch_word (set_watch_word w o x) p = watch_word w p
+proof -
+  have (o == p) = False
+    using apart
+    by simp
+  then show ?thesis
+    by (simp add: watch_word.def set_watch_word.def VectorLaws.get_set)
+qed
+
+/// Keeping watches.
+section Keeping
+
+/// Keeping a watch at the offsets of watch `q` of a vector writes its two
+/// entries.
+lemma keep_at:
+  assumes within: Suc (q + q) < size_of w v
+    shows keep w (start_of w v + (q + q)) b r = set_at (set_at w v (q + q) b) v (Suc (q + q)) r
+proof -
+  have early: q + q < size_of w v
+    using within
+    by omega
+  have later: Suc (q + q) < size_of (set_at w v (q + q) b) v
+    using within
+    by simp
+  have set_watch_word (set_at w v (q + q) b) (start_of w v + Suc (q + q)) r =
+      set_at (set_at w v (q + q) b) v (Suc (q + q)) r
+    using set_watch_word_at[OF later, of r]
+    by simp
+  then show ?thesis
+    using set_watch_word_at[OF early, of b]
+    by (simp add: keep.def)
+qed
+
+/// Keeping a watch at the offsets of watch `q` of a vector of a well-formed
+/// pool keeps the pool well formed and its shape.
+lemma keep_shape:
+  assumes formed: well_formed w
+    shows well_formed (keep w j b r) ∧ count (keep w j b r) = count w ∧
+      start_of (keep w j b r) u = start_of w u ∧ size_of (keep w j b r) u = size_of w u ∧
+      Vector.size (words (keep w j b r)) = Vector.size (words w)
+using well_formed_set_watch_word[OF well_formed_set_watch_word[OF formed]]
+by (simp add: keep.def)
+
+/// Keeping a watch at the offsets of watch `q` of a vector of a well-formed
+/// pool makes it watch `q` of the vector.
+lemma keep_watch_same:
+  assumes formed: well_formed w
+      and within: Suc (q + q) < size_of w v
+    shows blocker_at (keep w (start_of w v + (q + q)) b r) v q = b ∧
+      clause_at (keep w (start_of w v + (q + q)) b r) v q = r
+proof -
+  have early: q + q < size_of w v
+    using within
+    by omega
+  have once: well_formed (set_at w v (q + q) b)
+    by (rule well_formed_set_at[OF formed])
+  have later: Suc (q + q) < size_of (set_at w v (q + q) b) v
+    using within
+    by simp
+  have odd: q + q ≠ Suc (q + q)
+    by omega
+  have apart: v ≠ v ∨ q + q ≠ Suc (q + q)
+    using odd
+    by simp
+  show ?thesis
+    using keep_at[OF within, of b r] get_at_set_at_same[OF once later, of r]
+      get_at_set_at_apart[OF once later apart, of r] get_at_set_at_same[OF formed early, of b]
+    by (simp add: blocker_at.def clause_at.def)
+qed
+
+/// Keeping a watch at the offsets of watch `q` of a vector of a well-formed
+/// pool keeps every other watch of every vector.
+lemma keep_watch_other:
+  assumes formed: well_formed w
+      and within: Suc (q + q) < size_of w v
+      and apart: u ≠ v ∨ m ≠ q
+    shows blocker_at (keep w (start_of w v + (q + q)) b r) u m = blocker_at w u m ∧
+      clause_at (keep w (start_of w v + (q + q)) b r) u m = clause_at w u m
+proof -
+  have early: q + q < size_of w v
+    using within
+    by omega
+  have once: well_formed (set_at w v (q + q) b)
+    by (rule well_formed_set_at[OF formed])
+  have later: Suc (q + q) < size_of (set_at w v (q + q) b) v
+    using within
+    by simp
+  have even_first: u ≠ v ∨ m + m ≠ q + q
+      and even_second: u ≠ v ∨ m + m ≠ Suc (q + q)
+      and odd_first: u ≠ v ∨ Suc (m + m) ≠ q + q
+      and odd_second: u ≠ v ∨ Suc (m + m) ≠ Suc (q + q)
+    using apart
+    by (auto; omega)
+  show ?thesis
+    using keep_at[OF within, of b r] get_at_set_at_apart[OF once later even_second, of r]
+      get_at_set_at_apart[OF formed early even_first, of b]
+      get_at_set_at_apart[OF once later odd_second, of r]
+      get_at_set_at_apart[OF formed early odd_first, of b]
+    by (simp add: blocker_at.def clause_at.def)
+qed
+
+/// Shifting watch words.
+section Shifting
+
+/// Shifting words keeps the shape of the pool and its well-formedness.
+lemma shift_shape:
+  assumes formed: well_formed w
+    shows well_formed (shift m w i j) ∧ count (shift m w i j) = count w ∧
+      start_of (shift m w i j) u = start_of w u ∧ size_of (shift m w i j) u = size_of w u ∧
+      Vector.size (words (shift m w i j)) = Vector.size (words w)
+using formed
+proof (induct m arbitrary: w i j)
+  case (Zero pool source target)
+  then show ?case
+    by simp
+next
+  case (Suc n pool source target)
+  have written: well_formed (set_watch_word pool target (watch_word pool source))
+    by (rule well_formed_set_watch_word[OF Suc.prems])
+  show ?case
+    using Suc.IH[OF written, of (Suc source) (Suc target)]
+    by simp
+qed
+
+/// Shifting `m` words to offset `j` leaves every word outside the `m` words
+/// from `j` on.
+lemma shift_kept:
+  assumes outside: o < j ∨ j + m ≤ o
+    shows watch_word (shift m w i j) o = watch_word w o
+using outside
+proof (induct m arbitrary: w i j)
+  case (Zero pool source target)
+  then show ?case
+    by simp
+next
+  case (Suc n pool source target)
+  let ?written = set_watch_word pool target (watch_word pool source)
+  have later: o < Suc target ∨ Suc target + n ≤ o
+    using Suc.prems
+    by omega
+  have apart: target ≠ o
+    using Suc.prems
+    by omega
+  show ?case
+    using Suc.IH[OF later, of ?written (Suc source)] watch_word_set_other[OF apart]
+    by simp
+qed
+
+/// Shifting `m` words to offset `j` leaves the storage outside the `m`
+/// words from `j` on.
+lemma shift_storage_kept:
+  assumes outside: o < j ∨ j + m ≤ o
+    shows Vector.get (words (shift m w i j)) o = Vector.get (words w) o
+using outside
+proof (induct m arbitrary: w i j)
+  case (Zero pool source target)
+  then show ?case
+    by simp
+next
+  case (Suc n pool source target)
+  let ?written = set_watch_word pool target (watch_word pool source)
+  have later: o < Suc target ∨ Suc target + n ≤ o
+    using Suc.prems
+    by omega
+  have apart: target ≠ o
+    using Suc.prems
+    by omega
+  have (target == o) = False
+    using apart
+    by simp
+  then show ?case
+    using Suc.IH[OF later, of ?written (Suc source)]
+    by (simp add: set_watch_word.def VectorLaws.get_set)
+qed
+
+/// Shifting words inside the block of vector `v` of a well-formed pool
+/// keeps the entries of every other vector, whose blocks lie apart.
+lemma shift_reads:
+  assumes formed: well_formed w
+      and low: start_of w v ≤ j
+      and high: j + m ≤ start_of w v + capacity_of w v
+      and other: u ≠ v
+    shows get_at (shift m w i j) u t = get_at w u t
+proof (cases (t < size_of w u))
+  case True
+  have inside: in_block w u (start_of w u + t)
+    by (rule live_in_block[OF formed True])
+  have outside: ¬in_block w v (start_of w u + t)
+    by (rule blocks_apart[OF formed other inside])
+  have apart: start_of w u + t < j ∨ j + m ≤ start_of w u + t
+    using outside low high
+    by (simp add: in_block.def; omega)
+  show ?thesis
+    using shift_storage_kept[OF apart, of w i] shift_shape[OF formed, of m i j u] True
+    by (simp add: get_at.def)
+next
+  case False
+  have closed: (t <? size_of w u) = False
+    using False
+    by (cases (t <? size_of w u); simp)
+  show ?thesis
+    using shift_shape[OF formed, of m i j u] closed
+    by (simp add: get_at.def)
+qed
+
+/// Shifting `m` words down from offset `i` to offset `j` inside the
+/// storage copies the words from `i` on to the words from `j` on.
+lemma shift_moved:
+  assumes formed: VectorLaws.well_formed (words w)
+      and down: j ≤ i
+      and inside: i + m ≤ Vector.size (words w)
+      and above: j ≤ o
+      and below: o < j + m
+    shows watch_word (shift m w i j) o = watch_word w (o - j + i)
+using formed down inside above below
+proof (induct m arbitrary: w i j)
+  case (Zero pool source target)
+  then show ?case
+    by omega
+next
+  case (Suc n pool source target)
+  let ?written = set_watch_word pool target (watch_word pool source)
+  have storage: VectorLaws.well_formed (words ?written)
+    using Suc.prems(1)
+    by (simp add: set_watch_word.def VectorLaws.well_formed_set)
+  have fits: Suc source + n ≤ Vector.size (words ?written)
+    using Suc.prems(3)
+    by simp
+  have lowered: Suc target ≤ Suc source
+    using Suc.prems(2)
+    by omega
+  show ?case
+  proof (cases (o = target))
+    case True
+    have early: o < Suc target ∨ Suc target + n ≤ o
+      using True
+      by omega
+    have inner: target < Vector.size (words pool)
+      using Suc.prems(2) Suc.prems(3)
+      by omega
+    have watch_word ?written target = watch_word pool source
+      by (rule watch_word_set_same[OF Suc.prems(1) inner])
+    then show ?thesis
+      using True shift_kept[OF early, of ?written (Suc source)]
+      by simp
+  next
+    case False
+    have later: Suc target ≤ o
+      using False Suc.prems(4)
+      by omega
+    have within: o < Suc target + n
+      using Suc.prems(5)
+      by omega
+    have apart: target ≠ o - Suc target + Suc source
+      using later Suc.prems(2)
+      by omega
+    have shifted: o - Suc target + Suc source = o - target + source
+      using later
+      by omega
+    show ?thesis
+      using Suc.IH[OF storage lowered fits later within] watch_word_set_other[OF apart] shifted
+      by simp
+  qed
+qed
+
+/// Seeking a replacement watch.
+section Replacement
+
+/// A search that finds a position finds a literal that is not false, at or
+/// after the start of the search and before its end.
+lemma seek_found:
+  assumes found: seek k vs a r q = p
+      and nonzero: p ≠ 0
+    shows q ≤ p ∧ p < q + k ∧ truth_at vs (Arena.literal a r p) ≠ Fails
+using found nonzero
+proof (induct k arbitrary: q)
+  case (Zero start)
+  then show ?case
+    by simp
+next
+  case (Suc n start)
+  show ?case
+  proof (cases (truth_at vs (Arena.literal a r start)))
+    case Fails
+    have rest: seek n vs a r (Suc start) = p
+      using Suc.prems(1) Fails
+      by simp
+    then show ?thesis
+      using Suc.IH[OF rest Suc.prems(2)]
+      by auto
+  next
+    case Holds
+    then show ?thesis
+      using Suc.prems(1)
+      by (simp; omega)
+  next
+    case Unassigned
+    then show ?thesis
+      using Suc.prems(1)
+      by (simp; omega)
+  qed
+qed
+
+/// A search from a positive position that finds nothing has passed only
+/// false literals.
+lemma seek_fails:
+  assumes none: seek k vs a r q = 0
+      and positive: 0 < q
+      and above: q ≤ t
+      and below: t < q + k
+    shows truth_at vs (Arena.literal a r t) = Fails
+using none positive above below
+proof (induct k arbitrary: q)
+  case (Zero start)
+  then show ?case
+    by omega
+next
+  case (Suc n start)
+  show ?case
+  proof (cases (truth_at vs (Arena.literal a r start)))
+    case Fails
+    show ?thesis
+    proof (cases (t = start))
+      case True
+      then show ?thesis
+        using Fails
+        by simp
+    next
+      case False
+      have rest: seek n vs a r (Suc start) = 0
+        using Suc.prems(1) Fails
+        by simp
+      have positive': 0 < Suc start
+        by simp
+      have above': Suc start ≤ t
+        using False Suc.prems(3)
+        by omega
+      have below': t < Suc start + n
+        using Suc.prems(4)
+        by omega
+      show ?thesis
+        by (rule Suc.IH[OF rest positive' above' below'])
+    qed
+  next
+    case Holds
+    then show ?thesis
+      using Suc.prems(1) Suc.prems(2)
+      by simp
+  next
+    case Unassigned
+    then show ?thesis
+      using Suc.prems(1) Suc.prems(2)
+      by simp
+  qed
+qed
+
+/// When the saved search position of a clause is at least `2` and no
+/// replacement is found, every literal of the clause beyond the first two is
+/// false.
+lemma replacement_fails:
+  assumes saved: 2 ≤ Arena.position a r
+      and none: replacement vs a r = 0
+      and above: 2 ≤ t
+      and below: t < Arena.size a r
+    shows truth_at vs (Arena.literal a r t) = Fails
+proof -
+  let ?n = Arena.size a r
+  let ?p = (if Arena.position a r <? ?n then Arena.position a r else 2)
+  have start: 2 ≤ ?p
+      and inside: ?p ≤ ?n
+    using saved above below
+    by (cases (Arena.position a r <? ?n); simp; omega)
+  have first: seek (?n - ?p) vs a r ?p = 0
+    using none
+    by (cases (seek (?n - ?p) vs a r ?p == 0); simp add: replacement.def)
+  have second: seek (?p - 2) vs a r 2 = 0
+    using none first
+    by (simp add: replacement.def)
+  show ?thesis
+  proof (cases (?p ≤ t))
+    case True
+    have positive: 0 < ?p
+      using start
+      by omega
+    have within: t < ?p + (?n - ?p)
+      using below inside
+      by omega
+    show ?thesis
+      by (rule seek_fails[OF first positive True within])
+  next
+    case False
+    have positive: (0 : ℕ) < 2
+      by simp
+    have within: t < 2 + (?p - 2)
+      using False start
+      by omega
+    show ?thesis
+      by (rule seek_fails[OF second positive above within])
+  qed
+qed
+
+/// When the saved search position of a clause is at least `2`, a
+/// replacement it finds is a literal beyond the first two that is not
+/// false.
+lemma replacement_found:
+  assumes saved: 2 ≤ Arena.position a r
+      and found: replacement vs a r = q
+      and nonzero: q ≠ 0
+    shows 2 ≤ q ∧ q < Arena.size a r ∧ truth_at vs (Arena.literal a r q) ≠ Fails
+proof -
+  let ?n = Arena.size a r
+  let ?p = (if Arena.position a r <? ?n then Arena.position a r else 2)
+  have start: 2 ≤ ?p
+      and bounded: ?p < ?n ∨ ?p = 2
+    using saved
+    by (cases (Arena.position a r <? ?n); simp)
+  show ?thesis
+  proof (cases (seek (?n - ?p) vs a r ?p = 0))
+    case True
+    have second: seek (?p - 2) vs a r 2 = q
+      using found True
+      by (simp add: replacement.def)
+    have low: 2 ≤ q
+        and high: q < 2 + (?p - 2)
+        and kept: truth_at vs (Arena.literal a r q) ≠ Fails
+      using seek_found[OF second nonzero]
+      by auto
+    have q < ?n
+      using low high start bounded
+      by omega
+    then show ?thesis
+      using low kept
+      by simp
+  next
+    case False
+    have first: seek (?n - ?p) vs a r ?p = q
+      using found False
+      by (simp add: replacement.def)
+    have low: ?p ≤ q
+        and high: q < ?p + (?n - ?p)
+        and kept: truth_at vs (Arena.literal a r q) ≠ Fails
+      using seek_found[OF first nonzero]
+      by auto
+    have 2 ≤ q ∧ q < ?n
+      using low high start
+      by omega
+    then show ?thesis
+      using kept
+      by simp
+  qed
+qed

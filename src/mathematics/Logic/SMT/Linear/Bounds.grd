@@ -1,0 +1,270 @@
+/// Backtrackable lower and upper bounds on the variables of a simplex
+/// tableau, each asserted by a literal.
+///
+/// A [`bounds`] value holds, for every variable, an optional lower and an
+/// optional upper bound. Each bound is a perturbed value $a + b\delta$,
+/// stored as its standard and infinitesimal parts, with the code of the
+/// literal that asserted it: zero for no bound and $l + 1$ for a bound that
+/// literal $l$ asserted, as in `Data.Codec.OptionalNatural`. So the arrays
+/// of bounds hold naturals and rationals only.
+///
+/// Asserting a bound that is not tighter than the present one changes
+/// nothing. A tighter bound first saves the bound it replaces on an undo
+/// trail. [`opened`] records the length of the trail when a decision level
+/// begins, and [`backtracked`] restores the saved bounds of the abandoned
+/// levels, latest first. The assignment is not restored: as Dutertre and de
+/// Moura observe, returning to an earlier level only loosens bounds, so an
+/// assignment that satisfies the rows remains a valid starting point.
+///
+/// If a new lower bound exceeds the upper bound, [`assert_lower`] reports
+/// the literal that asserted the upper bound. [`assert_upper`] does the
+/// same for the lower bound when a new upper bound falls below it.
+theory Logic.SMT.Linear.Bounds where
+
+open import Algebra.LinearInequalities.Infinitesimal
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+open import Data.Maybe.Basic
+import Data.Vector.Basic as Vector
+open import Function.Basic
+open import Logic.SMT.Linear.Basic
+open import Logic.SMT.Linear.Tableau
+open import Order.Linear
+
+section Bounds and their trail
+
+/// The bounds of the variables of a tableau, with an undo trail. Every
+/// undo record saves one bound as it was before an assertion replaced it.
+structure bounds = Bounds
+  /// The code of the literal that asserted each lower bound: zero for none.
+  lower_reason : array ℕ,
+  /// The standard part of each lower bound.
+  lower_standard : array ℚ,
+  /// The infinitesimal part of each lower bound.
+  lower_infinitesimal : array ℚ,
+  /// The code of the literal that asserted each upper bound: zero for none.
+  upper_reason : array ℕ,
+  /// The standard part of each upper bound.
+  upper_standard : array ℚ,
+  /// The infinitesimal part of each upper bound.
+  upper_infinitesimal : array ℚ,
+  /// The variable of each undo record.
+  undo_variable : Vector.vector ℕ,
+  /// Whether each undo record saves an upper bound rather than a lower one.
+  undo_upper : Vector.vector bool,
+  /// The reason code of each saved bound.
+  undo_reason : Vector.vector ℕ,
+  /// The standard part of each saved bound.
+  undo_standard : Vector.vector ℚ,
+  /// The infinitesimal part of each saved bound.
+  undo_infinitesimal : Vector.vector ℚ,
+  /// The length of the trail when each open decision level began.
+  levels : Vector.vector ℕ
+
+/// The bounds of no variables, with an empty trail at decision level zero.
+def empty_bounds : bounds where
+  empty_bounds =
+    Bounds empty empty empty empty empty empty Vector.empty Vector.empty Vector.empty Vector.empty
+      Vector.empty Vector.empty
+
+/// Add a variable without bounds.
+fun add_bound_variable : bounds → bounds where
+  add_bound_variable (Bounds lowers lower_standards lower_infinitesimals uppers upper_standards
+      upper_infinitesimals variables sides reasons standards infinitesimals levels) =
+    Bounds (push lowers 0) (push lower_standards 0) (push lower_infinitesimals 0) (push uppers 0)
+      (push upper_standards 0) (push upper_infinitesimals 0) variables sides reasons standards
+      infinitesimals levels
+
+section Reading
+
+/// The reason code of the lower bound of `v`: zero for none and `l + 1` for
+/// a bound asserted by literal `l`.
+def lower_code : bounds → ℕ → ℕ where
+  lower_code b v = default 0 (get (lower_reason b) v)
+
+/// The reason code of the upper bound of `v`.
+def upper_code : bounds → ℕ → ℕ where
+  upper_code b v = default 0 (get (upper_reason b) v)
+
+/// The reason code of the bound of `v` on the side `side`: zero for none.
+fun bound_code : bounds → bound_side → ℕ → ℕ where
+  bound_code b Lower v = lower_code b v |
+  bound_code b Upper v = upper_code b v
+
+/// The standard and infinitesimal parts of the bound of `v` on the side
+/// `side`, both zero when it has none.
+fun bound_parts : bounds → bound_side → ℕ → ℚ × ℚ where
+  bound_parts b Lower v =
+    (default 0 (get (lower_standard b) v), default 0 (get (lower_infinitesimal b) v)) |
+  bound_parts b Upper v =
+    (default 0 (get (upper_standard b) v), default 0 (get (upper_infinitesimal b) v))
+
+/// The lower bound of `v` as a perturbed value, when it has one.
+def lower_bound : bounds → ℕ → maybe (delta ℚ) where
+  lower_bound b v =
+    (case lower_code b v of
+       Zero ⇒ Nothing
+     | Suc l ⇒
+         Just
+           (Delta (default 0 (get (lower_standard b) v))
+              (default 0 (get (lower_infinitesimal b) v))))
+
+/// The upper bound of `v` as a perturbed value, when it has one.
+def upper_bound : bounds → ℕ → maybe (delta ℚ) where
+  upper_bound b v =
+    (case upper_code b v of
+       Zero ⇒ Nothing
+     | Suc l ⇒
+         Just
+           (Delta (default 0 (get (upper_standard b) v))
+              (default 0 (get (upper_infinitesimal b) v))))
+
+/// The decision level: the number of open levels.
+def level : bounds → ℕ where
+  level b = Vector.size (levels b)
+
+section Comparing values with bounds
+
+/// Whether the value of `v` lies strictly below its lower bound.
+def below_lower : bounds → assignment → ℕ → bool where
+  below_lower b x v =
+    (case lower_code b v of
+       Zero ⇒ False
+     | Suc l ⇒
+         below (default 0 (get (standard_parts x) v)) (default 0 (get (infinitesimal_parts x) v))
+           (default 0 (get (lower_standard b) v)) (default 0 (get (lower_infinitesimal b) v)))
+
+/// Whether the value of `v` lies strictly above its upper bound.
+def above_upper : bounds → assignment → ℕ → bool where
+  above_upper b x v =
+    (case upper_code b v of
+       Zero ⇒ False
+     | Suc l ⇒
+         below (default 0 (get (upper_standard b) v)) (default 0 (get (upper_infinitesimal b) v))
+           (default 0 (get (standard_parts x) v)) (default 0 (get (infinitesimal_parts x) v)))
+
+/// Whether the value of `v` may increase: it lies strictly below its upper
+/// bound, or there is none.
+def can_increase : bounds → assignment → ℕ → bool where
+  can_increase b x v =
+    (case upper_code b v of
+       Zero ⇒ True
+     | Suc l ⇒
+         below (default 0 (get (standard_parts x) v)) (default 0 (get (infinitesimal_parts x) v))
+           (default 0 (get (upper_standard b) v)) (default 0 (get (upper_infinitesimal b) v)))
+
+/// Whether the value of `v` may decrease: it lies strictly above its lower
+/// bound, or there is none.
+def can_decrease : bounds → assignment → ℕ → bool where
+  can_decrease b x v =
+    (case lower_code b v of
+       Zero ⇒ True
+     | Suc l ⇒
+         below (default 0 (get (lower_standard b) v)) (default 0 (get (lower_infinitesimal b) v))
+           (default 0 (get (standard_parts x) v)) (default 0 (get (infinitesimal_parts x) v)))
+
+section Assertions
+
+/// Assert the lower bound $s + d\delta$ on `v` by literal `l`. A tighter
+/// bound replaces the present one, which the trail saves. Return the bounds
+/// and a conflict code: zero, or `k + 1` when the new bound lies above the
+/// upper bound asserted by literal `k`.
+fun assert_lower : bounds → ℕ → ℚ → ℚ → ℕ → bounds × ℕ where
+  assert_lower (Bounds lowers lower_standards lower_infinitesimals uppers upper_standards
+      upper_infinitesimals variables sides reasons standards infinitesimals levels) v s d l =
+    let old = default 0 (get lowers v) in
+    let a = default 0 (get lower_standards v) in
+    let e = default 0 (get lower_infinitesimals v) in
+    let upper = default 0 (get uppers v) in
+    let c = default 0 (get upper_standards v) in
+    let f = default 0 (get upper_infinitesimals v) in
+    let tighter = (case old of Zero ⇒ True | Suc k ⇒ below a e s d) in
+    let conflict = (case upper of Zero ⇒ 0 | Suc k ⇒ if below c f s d then upper else 0) in
+    if tighter then
+      (Bounds (set lowers v (Suc l)) (set lower_standards v s) (set lower_infinitesimals v d)
+         uppers upper_standards upper_infinitesimals (Vector.push variables v)
+         (Vector.push sides False) (Vector.push reasons old) (Vector.push standards a)
+         (Vector.push infinitesimals e) levels,
+       conflict)
+    else
+      (Bounds lowers lower_standards lower_infinitesimals uppers upper_standards
+         upper_infinitesimals variables sides reasons standards infinitesimals levels, 0)
+
+/// Assert the upper bound $s + d\delta$ on `v` by literal `l`. A tighter
+/// bound replaces the present one, which the trail saves. Return the bounds
+/// and a conflict code: zero, or `k + 1` when the new bound lies below the
+/// lower bound asserted by literal `k`.
+fun assert_upper : bounds → ℕ → ℚ → ℚ → ℕ → bounds × ℕ where
+  assert_upper (Bounds lowers lower_standards lower_infinitesimals uppers upper_standards
+      upper_infinitesimals variables sides reasons standards infinitesimals levels) v s d l =
+    let old = default 0 (get uppers v) in
+    let c = default 0 (get upper_standards v) in
+    let f = default 0 (get upper_infinitesimals v) in
+    let lower = default 0 (get lowers v) in
+    let a = default 0 (get lower_standards v) in
+    let e = default 0 (get lower_infinitesimals v) in
+    let tighter = (case old of Zero ⇒ True | Suc k ⇒ below s d c f) in
+    let conflict = (case lower of Zero ⇒ 0 | Suc k ⇒ if below s d a e then lower else 0) in
+    if tighter then
+      (Bounds lowers lower_standards lower_infinitesimals (set uppers v (Suc l))
+         (set upper_standards v s) (set upper_infinitesimals v d) (Vector.push variables v)
+         (Vector.push sides True) (Vector.push reasons old) (Vector.push standards c)
+         (Vector.push infinitesimals f) levels,
+       conflict)
+    else
+      (Bounds lowers lower_standards lower_infinitesimals uppers upper_standards
+         upper_infinitesimals variables sides reasons standards infinitesimals levels, 0)
+
+section Decision levels
+
+/// Open a decision level, recording the length of the trail.
+def opened : bounds → bounds where
+  opened b = let n = Vector.size (undo_variable b) in with_levels (Vector.push (levels b) n) b
+
+/// Restore the `count` latest undo records above the trail length `target`,
+/// latest first, on the fields of the bounds in constructor order; then cut
+/// the trail at `target` and the open levels at `n`.
+fun restore :
+    ℕ → ℕ → ℕ → array ℕ → array ℚ → array ℚ → array ℕ → array ℚ → array ℚ →
+      Vector.vector ℕ → Vector.vector bool → Vector.vector ℕ → Vector.vector ℚ →
+      Vector.vector ℚ → Vector.vector ℕ → bounds where
+  restore Zero target n lowers lower_standards lower_infinitesimals uppers upper_standards
+      upper_infinitesimals variables sides reasons standards infinitesimals levels =
+    Bounds lowers lower_standards lower_infinitesimals uppers upper_standards upper_infinitesimals
+      (Vector.truncate variables target) (Vector.truncate sides target)
+      (Vector.truncate reasons target) (Vector.truncate standards target)
+      (Vector.truncate infinitesimals target) (Vector.truncate levels n) |
+  restore (Suc k) target n lowers lower_standards lower_infinitesimals uppers upper_standards
+      upper_infinitesimals variables sides reasons standards infinitesimals levels =
+    let i = target + k in
+    let v = default 0 (Vector.get variables i) in
+    let old = default 0 (Vector.get reasons i) in
+    let a = default 0 (Vector.get standards i) in
+    let e = default 0 (Vector.get infinitesimals i) in
+    if default False (Vector.get sides i) then
+      restore k target n lowers lower_standards lower_infinitesimals (set uppers v old)
+        (set upper_standards v a) (set upper_infinitesimals v e) variables sides reasons standards
+        infinitesimals levels
+    else
+      restore k target n (set lowers v old) (set lower_standards v a)
+        (set lower_infinitesimals v e) uppers upper_standards upper_infinitesimals variables sides
+        reasons standards infinitesimals levels
+
+/// Return to decision level `n`, restoring the bounds saved since level
+/// `n + 1` was opened; at level `n` or below, nothing changes.
+fun backtracked : bounds → ℕ → bounds where
+  backtracked (Bounds lowers lower_standards lower_infinitesimals uppers upper_standards
+      upper_infinitesimals variables sides reasons standards infinitesimals levels) n =
+    let depth = Vector.size levels in
+    let target = default 0 (Vector.get levels n) in
+    let count = Vector.size variables - target in
+    if n <? depth then
+      restore count target n lowers lower_standards lower_infinitesimals uppers upper_standards
+        upper_infinitesimals variables sides reasons standards infinitesimals levels
+    else
+      Bounds lowers lower_standards lower_infinitesimals uppers upper_standards
+        upper_infinitesimals variables sides reasons standards infinitesimals levels

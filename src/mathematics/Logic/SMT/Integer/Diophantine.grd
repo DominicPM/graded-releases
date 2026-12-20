@@ -1,0 +1,506 @@
+/// Diophantine elimination: a system of the equations of simplex rows that
+/// no integers satisfy within the bounds of their variables, the
+/// combination of rows that shows it, and the bounded forms that the
+/// elimination meets on the way.
+///
+/// The free variables of a row are those that its bounds do not fix
+/// ([`theory@Logic.SMT.Integer.GCD`]). When they are all integral, the row
+/// is an equation $\sum_j a_j y_j + \sum_k b_k z_k = d$, where $d$ is minus
+/// the constant that its fixed variables contribute, the *bounded*
+/// variables $z_k$ are the free variables with both bounds
+/// $l_k \le z_k \le u_k$, and the *columns* $y_j$ are the others
+/// ([`equation_of_row`]). By Kronecker's theorem, a system without bounded
+/// variables has no integer solution exactly when a rational combination
+/// $\sum_r \lambda_r E_r$ of its equations has integer coefficients and a
+/// right side that is not an integer. The same combination of the rows is
+/// then a row equation that fails a gcd test ([`combined_row`]), and the
+/// certificate of that test refutes the bounds of its held variables by
+/// one split ([`diophantine_conflict`]).
+///
+/// [`eliminate_columns`] finds such a combination one column at a time, as
+/// the Hermite normal form is computed. It reduces the columns of one
+/// equation by integer column operations, applied to every equation, until
+/// one column $g y$ remains ([`reduce_equation`]): Euclid's descent, so
+/// that $g$ is the greatest rational of which the coefficients of the
+/// columns were integer multiples. A column operation replaces the
+/// variables of the columns unimodularly, so the integer solutions of the
+/// system before and after correspond ([`column_operation`]). The equation
+/// $g y = d - \sum_k b_k z_k$ confines $y$ to the range of its right side
+/// over the bounds of the bounded variables, divided by $g$. When no
+/// integer lies in that range, the equation divided by $g$ is the
+/// combination sought, which the extended gcd test refutes
+/// ([`admits_integer`]). Otherwise the column of $y$ is eliminated from the
+/// other equations by subtracting multiples of this one, its bounded terms
+/// and right side included ([`substitute_out`]). Every equation carries its
+/// multipliers of the rows: column operations leave them alone, and the
+/// elimination combines them as it combines the equations.
+///
+/// Substituting $y = (d - \sum_k b_k z_k)/g$ forgets that $y$ is an
+/// integer. The elimination keeps the combination of rows of each equation
+/// with bounded variables that it eliminates by, divided by $g$
+/// ([`type@Logic.SMT.Integer.Diophantine.elimination`]). The free variables
+/// of the combined row without both bounds form $g'$ times an integral form
+/// $p$, and the row says that $g' p$ is minus the sum of its held terms, so
+/// the bounds confine $p$ to a finite range. When the value of $p$ is not
+/// an integer, branching on $p$ splits that finite range, where branching
+/// on the variables of $p$, whose ranges are unbounded, may go on forever
+/// ([`bounded_form`]).
+///
+/// Where both ways of branching are open, the smaller domain goes first:
+/// the solver branches on the bounded form only when its range holds no
+/// more integers than the range of the variable with a fractional value,
+/// and on the variable otherwise ([`bounded_form`]). The range of $p$
+/// comes from the held terms of its combined row; that of the variable
+/// from its own bounds and the ends that the rows imply ([`variable_count`]),
+/// read for at most as many rounds as the tableau has rows, each end
+/// filled once and never tightened. An end not filled by then counts as
+/// infinite, so the bounded form is kept, which is the safe direction: when
+/// the variable's range is finite, branching on it splits a finite range,
+/// and the bounds beneath only tighten. A tie goes to the bounded form, and
+/// among the bounded combinations the first in the order of the
+/// elimination is taken.
+theory Logic.SMT.Integer.Diophantine where
+
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Arithmetic.Integer.Basic
+import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Floor
+import Arithmetic.Rational.Order
+open import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Integer.Basic
+open import Logic.SMT.Integer.Certificate
+open import Logic.SMT.Integer.Check
+open import Logic.SMT.Integer.GCD
+open import Logic.SMT.Integer.Solver
+open import Logic.SMT.Linear.Bounds
+open import Logic.SMT.Linear.Rows
+open import Logic.SMT.Linear.Simplex
+open import Logic.SMT.Linear.Tableau
+open import Order.Linear
+
+/// Equations.
+section Equations
+
+/// An equation $\sum_j a_j y_j + \sum_k b_k z_k = d$ of the elimination over
+/// its columns $y_j$ and its bounded variables $z_k$.
+structure integer_equation = Equation
+  /// The coefficient $a_j$ of each column $j$, sorted by column and free
+  /// of zeros.
+  columns : sparse_form ℕ ℚ,
+  /// The coefficient $b_k$ of each bounded variable $k$, which has both
+  /// bounds without infinitesimal parts, sorted by variable and free of
+  /// zeros.
+  bounded_terms : sparse_form ℕ ℚ,
+  /// The right side $d$.
+  target : ℚ,
+  /// The multipliers of the rows whose combination the equation is,
+  /// sorted by row and free of zeros.
+  multipliers : sparse_form ℕ ℚ
+
+/// Whether the variable `j` has both bounds, neither with an infinitesimal
+/// part ([`standard_range`]).
+def bounded_variable : bounds → ℕ → bool where
+  bounded_variable b j =
+    (case standard_range b j of
+       Nothing ⇒ False
+     | Just _ ⇒ True)
+
+/// The equation of row `r` over its free variables, when they are all
+/// integral: the terms of its bounded variables and of its columns on the
+/// left, and minus the constant that the fixed variables contribute on the
+/// right.
+def equation_of_row : arithmetic → ℕ → maybe integer_equation where
+  equation_of_row a r =
+    (let s = engine a in
+     let b = limits s in
+     let flags = integer_flags a in
+     let (fixed, free) = row_terms (table s) b r in
+     if allb (λ(j, _). default False (get flags j)) free then
+       (let (ranged, unranged) = partition (λ(j, _). bounded_variable b j) free in
+        Just (Equation (normalise unranged) (normalise ranged) (-(held_minimum fixed)) [(r, 1)]))
+     else Nothing)
+
+/// The equations of the rows from `r` on, at most `remaining` rows, whose
+/// free variables are all integral, at most `budget` of them.
+fun row_equations : arithmetic → ℕ → ℕ → ℕ → list integer_equation where
+  row_equations _ Zero _ _ = [] |
+  row_equations _ (Suc _) _ Zero = [] |
+  row_equations a (Suc budget) r (Suc remaining) =
+    (case equation_of_row a r of
+       Nothing ⇒ row_equations a (Suc budget) (Suc r) remaining
+     | Just e ⇒ e # row_equations a budget (Suc r) remaining)
+
+/// Column operations.
+section Column operations
+
+/// The magnitude of a rational.
+def magnitude : ℚ → ℚ where
+  magnitude a = (if 0 ≤? a then a else -a)
+
+/// Subtract `q` times column `j` from column `k` of an equation, for an
+/// integer `q`. Over all the equations of a system, this replaces the
+/// variable $y_j$ by $y_j + q y_k$, a unimodular change of variables.
+def column_operation : ℕ → ℕ → ℚ → integer_equation → integer_equation where
+  column_operation k j q e =
+    (let c = coefficient (columns e) j in
+     if c == 0 then e
+     else with_columns (drop_zeros (plus_form (columns e) [(k, -(q ⋅ c))])) e)
+
+/// The term of least magnitude among `t` and the terms of a form, the
+/// first among equals.
+fun least_term : ℕ × ℚ → sparse_form ℕ ℚ → ℕ × ℚ where
+  least_term t [] = t |
+  least_term (j, a) ((k, b) # rest) =
+    (if magnitude b <? magnitude a then least_term (k, b) rest else least_term (j, a) rest)
+
+/// The rounds of Euclid's descent that [`reduce_equation`] may take on one
+/// equation before it gives up.
+def reduction_fuel : ℕ where
+  reduction_fuel = 64
+
+/// Reduce the columns of the equation `e` by column operations, applied to
+/// the equations `system` as well, until at most one column remains, at
+/// most `fuel` rounds. A round takes the column $j$ of least magnitude
+/// $a$ and subtracts $\lfloor b / a \rfloor$ times it from every other
+/// column with coefficient $b$, leaving that column smaller than $a$ in
+/// magnitude. Nothing when the fuel runs out.
+fun reduce_equation : ℕ → integer_equation → list integer_equation →
+    maybe (integer_equation × list integer_equation) where
+  reduce_equation Zero _ _ = Nothing |
+  reduce_equation (Suc fuel) e system =
+    (case columns e of
+       [] ⇒ Just (e, system)
+     | [_] ⇒ Just (e, system)
+     | t # ts ⇒
+         (let (j, a) = least_term t ts in
+          let quotient = (λ(k, b). (k, rational (floor_by_division (b ⋅ a⁻¹)))) in
+          let operations = List.map quotient (without j (columns e)) in
+          let operate = (λx. foldl (λy (k, q). column_operation k j q y) x operations) in
+          reduce_equation fuel (operate e) (List.map operate system)))
+
+/// Elimination.
+section Elimination
+
+/// Eliminate the column `j` from the equation `x` by the equation `e`,
+/// whose only column is `j`, with coefficient `g`: subtract $c / g$ times
+/// `e`, its bounded terms and right side included, where $c$ is the
+/// coefficient of `j` in `x`.
+def substitute_out : ℕ → ℚ → integer_equation → integer_equation → integer_equation where
+  substitute_out j g e x =
+    (let c = coefficient (columns x) j in
+     if c == 0 then x
+     else
+       (let m = c ⋅ g⁻¹ in
+        let combine = (λp q. normalise (plus_form p (scale_form (-m) q))) in
+        Equation (without j (columns x)) (combine (bounded_terms x) (bounded_terms e))
+          (target x - m ⋅ target e) (combine (multipliers x) (multipliers e))))
+
+/// Whether the equation `e`, whose only column has the coefficient `g`,
+/// leaves the variable $y$ of that column an integer value within the
+/// bounds `b` of its bounded variables. The equation
+/// $g y = d - \sum_k b_k z_k$ puts $y$ between the least and the greatest
+/// value of its right side divided by $g$ ([`held_minimum`],
+/// [`held_maximum`]), and the test asks whether an integer lies there.
+/// Without bounded variables, it asks whether $d / g$ is an integer.
+def admits_integer : bounds → ℚ → integer_equation → bool where
+  admits_integer b g e =
+    (let (held, _) = equation_terms True b (bounded_terms e) in
+     let low = (target e - held_maximum held) ⋅ g⁻¹ in
+     let high = (target e - held_minimum held) ⋅ g⁻¹ in
+     if 0 <? g then low ≤? rational (floor_by_division high)
+     else high ≤? rational (floor_by_division low))
+
+/// What an elimination finds.
+structure elimination = Elimination
+  /// The multipliers of a combination of the rows whose equation has
+  /// integer coefficients on its columns and leaves its variables no
+  /// integer value within the bounds of its bounded variables, when the
+  /// elimination finds one.
+  refuting_combination : maybe (sparse_form ℕ ℚ),
+  /// The multipliers of the combinations of rows, in the order of
+  /// elimination, of each equation with bounded variables that eliminated a
+  /// column, divided by the coefficient of that column.
+  bounded_combinations : list (sparse_form ℕ ℚ)
+
+/// Eliminate one column at a time from the equations `es`, at most `fuel`
+/// equations, within the bounds `b` of their bounded variables. The
+/// [elimination][`type@Logic.SMT.Integer.Diophantine.elimination`] has the
+/// refuting combination, when an equation with one column leaves its
+/// variable no integer value ([`admits_integer`]), and the combinations of
+/// the equations with bounded variables that eliminated a column before.
+/// There is no refuting combination when the system has an integer
+/// solution, or when the fuel runs out.
+fun eliminate_columns : bounds → ℕ → list integer_equation → elimination where
+  eliminate_columns _ Zero _ = Elimination Nothing [] |
+  eliminate_columns _ (Suc _) [] = Elimination Nothing [] |
+  eliminate_columns b (Suc fuel) (e # system) =
+    (case reduce_equation reduction_fuel e system of
+       Nothing ⇒ Elimination Nothing []
+     | Just (pivot, reduced) ⇒
+         (case columns pivot of
+            [(j, g)] ⇒
+              (let combination = scale_form g⁻¹ (multipliers pivot) in
+               if admits_integer b g pivot then
+                 (let substituted = List.map (substitute_out j g pivot) reduced in
+                  let rest = eliminate_columns b fuel substituted in
+                  case bounded_terms pivot of
+                    [] ⇒ rest
+                  | _ # _ ⇒
+                      Elimination (refuting_combination rest)
+                        (combination # bounded_combinations rest))
+               else Elimination (Just combination) [])
+          | _ ⇒ eliminate_columns b fuel reduced))
+
+/// The conflict.
+section Conflict
+
+/// The most row equations that one elimination takes.
+def equation_budget : ℕ where
+  equation_budget = 64
+
+/// The elimination of the equations of the rows of the solver's tableau
+/// whose free variables are all integral, at most [`equation_budget`] of
+/// them.
+def diophantine_elimination : arithmetic → elimination where
+  diophantine_elimination a =
+    (let s = engine a in
+     let es = row_equations a equation_budget 0 (row_count (table s)) in
+     eliminate_columns (limits s) (List.length es) es)
+
+/// The combination $\sum_r \lambda_r R_r$ of the equations of the rows of
+/// a tableau by the multipliers `combination`, over the simplex variables.
+def combined_row : tableau → sparse_form ℕ ℚ → sparse_form ℕ ℚ where
+  combined_row t combination =
+    normalise (concat [scale_form m (row_equation t r) | (r, m) ← combination])
+
+/// The Diophantine conflict of the elimination `e` of the solver's
+/// tableau: the literals that asserted the bounds of the held variables of
+/// its refuting combination of rows, and the branch tree that refutes them,
+/// as the gcd tests give them for the combined row ([`form_conflict`]).
+def diophantine_conflict : arithmetic → elimination → maybe (list ℕ × branch_tree) where
+  diophantine_conflict a e =
+    (case refuting_combination e of
+       Nothing ⇒ Nothing
+     | Just combination ⇒ form_conflict a (combined_row (table (engine a)) combination))
+
+/// Implied ranges.
+section Implied ranges
+
+/// The ends of the variables' ranges that the rows imply beyond the
+/// variables' own bounds, each filled once and never tightened.
+structure implied_ends = ImpliedEnds
+  /// The lower end that the rows imply for each variable, if any.
+  implied_lower : array (maybe ℚ),
+  /// The upper end that the rows imply for each variable, if any.
+  implied_upper : array (maybe ℚ),
+  /// Whether the current round filled an end.
+  filled : bool
+
+/// The lower end of the range of the variable `j`: the standard part of
+/// its lower bound in `b`, or else the end that the rows imply.
+def lower_end : bounds → implied_ends → ℕ → maybe ℚ where
+  lower_end b r j =
+    (case lower_code b j of
+       Zero ⇒ default Nothing (get (implied_lower r) j)
+     | Suc _ ⇒ Just (default 0 (get (lower_standard b) j)))
+
+/// The upper end of the range of the variable `j`.
+def upper_end : bounds → implied_ends → ℕ → maybe ℚ where
+  upper_end b r j =
+    (case upper_code b j of
+       Zero ⇒ default Nothing (get (implied_upper r) j)
+     | Suc _ ⇒ Just (default 0 (get (upper_standard b) j)))
+
+/// The least value of the term $a x_j$ over the range of $x_j$, when it is
+/// bounded below.
+fun term_least : bounds → implied_ends → ℕ × ℚ → maybe ℚ where
+  term_least b r (j, a) =
+    (case (if 0 <? a then lower_end b r j else upper_end b r j) of
+       Nothing ⇒ Nothing
+     | Just x ⇒ Just (a ⋅ x))
+
+/// The greatest value of the term $a x_j$ over the range of $x_j$, when it
+/// is bounded above.
+fun term_greatest : bounds → implied_ends → ℕ × ℚ → maybe ℚ where
+  term_greatest b r (j, a) =
+    (case (if 0 <? a then upper_end b r j else lower_end b r j) of
+       Nothing ⇒ Nothing
+     | Just x ⇒ Just (a ⋅ x))
+
+/// The sum of the known values among `xs`, with the number of unknown ones.
+fun known_sum : list (maybe ℚ) → ℚ × ℕ where
+  known_sum [] = (0, 0) |
+  known_sum (Nothing # rest) = (let (s, m) = known_sum rest in (s, Suc m)) |
+  known_sum (Just x # rest) = (let (s, m) = known_sum rest in (x + s, m))
+
+/// The sum of the values of the other terms of a side, when they are all
+/// known, from the sum $s$ of the known values of the whole side, the
+/// number $m$ of unknown ones and the term's own value `own`.
+fun others_sum : ℚ × ℕ → maybe ℚ → maybe ℚ where
+  others_sum (s, m) own =
+    (case own of
+       Just x ⇒ (if m == 0 then Just (s - x) else Nothing)
+     | Nothing ⇒ (if m == 1 then Just s else Nothing))
+
+/// Record that the term $a x_j$ is at most $m$: the upper end $m / a$ of
+/// $x_j$ when $a > 0$ and its lower end otherwise, unless that end is
+/// known.
+fun fill_at_most : bounds → implied_ends → ℕ × ℚ → ℚ → implied_ends where
+  fill_at_most b r (j, a) m =
+    (let x = Just (m ⋅ a⁻¹) in
+     if 0 <? a then
+       (case upper_end b r j of
+          Just _ ⇒ r
+        | Nothing ⇒ with_filled True (with_implied_upper (set (implied_upper r) j x) r))
+     else
+       (case lower_end b r j of
+          Just _ ⇒ r
+        | Nothing ⇒ with_filled True (with_implied_lower (set (implied_lower r) j x) r)))
+
+/// Record that the term $a x_j$ is at least $m$: the lower end $m / a$ of
+/// $x_j$ when $a > 0$ and its upper end otherwise, unless that end is
+/// known.
+fun fill_at_least : bounds → implied_ends → ℕ × ℚ → ℚ → implied_ends where
+  fill_at_least b r (j, a) m =
+    (let x = Just (m ⋅ a⁻¹) in
+     if 0 <? a then
+       (case lower_end b r j of
+          Just _ ⇒ r
+        | Nothing ⇒ with_filled True (with_implied_lower (set (implied_lower r) j x) r))
+     else
+       (case upper_end b r j of
+          Just _ ⇒ r
+        | Nothing ⇒ with_filled True (with_implied_upper (set (implied_upper r) j x) r)))
+
+/// The ends that the row equation $\sum_k a_k x_k = 0$ of `p` fills. Each
+/// term is minus the sum of the others, so the least values of the others
+/// bound it above and their greatest values bound it below; a side with
+/// two terms unbounded fills nothing. The values are those of the ends
+/// known before the row.
+def fill_by_row : bounds → implied_ends → sparse_form ℕ ℚ → implied_ends where
+  fill_by_row b r p =
+    (let least = [(t, term_least b r t) | t ← p] in
+     let greatest = [(t, term_greatest b r t) | t ← p] in
+     let below = known_sum [x | (_, x) ← least] in
+     let above = known_sum [x | (_, x) ← greatest] in
+     let r1 =
+       foldl
+         (λx (t, own).
+            (case others_sum below own of
+               Nothing ⇒ x
+             | Just s ⇒ fill_at_most b x t (-s)))
+         r least in
+     foldl
+       (λx (t, own).
+          (case others_sum above own of
+             Nothing ⇒ x
+           | Just s ⇒ fill_at_least b x t (-s)))
+       r1 greatest)
+
+/// One round over the rows from `r` on, at most `remaining` of them.
+fun fill_by_rows : tableau → bounds → ℕ → ℕ → implied_ends → implied_ends where
+  fill_by_rows _ _ _ Zero x = x |
+  fill_by_rows t b r (Suc remaining) x =
+    fill_by_rows t b (Suc r) remaining (fill_by_row b x (row_equation t r))
+
+/// At most `rounds` rounds over the rows, stopping after a round that
+/// fills nothing.
+fun fill_rounds : tableau → bounds → ℕ → implied_ends → implied_ends where
+  fill_rounds _ _ Zero x = x |
+  fill_rounds t b (Suc rounds) x =
+    (let x1 = fill_by_rows t b 0 (row_count t) (with_filled False x) in
+     if filled x1 then fill_rounds t b rounds x1 else x1)
+
+/// The number of integers from `l` to `u`.
+def integers_between : ℚ → ℚ → ℤ where
+  integers_between l u = floor_by_division u - ceiling_by_division l + 1
+
+/// The number of integers in the range of the variable `v` of the solver:
+/// its bounds and the ends that the rows of its tableau imply, read for at
+/// most as many rounds as it has rows ([`fill_rounds`]). An end not filled
+/// by then leaves the range infinite, and the count is `Nothing`.
+def variable_count : arithmetic → ℕ → maybe ℤ where
+  variable_count a v =
+    (let s = engine a in
+     let t = table s in
+     let b = limits s in
+     let n = Array.length (integer_flags a) in
+     let r = fill_rounds t b (row_count t) (ImpliedEnds (make n Nothing) (make n Nothing) False) in
+     case lower_end b r v of
+       Nothing ⇒ Nothing
+     | Just l ⇒
+         (case upper_end b r v of
+            Nothing ⇒ Nothing
+          | Just u ⇒ Just (integers_between l u)))
+
+/// Bounded forms.
+section Bounded forms
+
+/// The value $s + d\delta$ of the form `p` over the simplex variables at
+/// the assignment `x`, as the pair $(s, d)$.
+def form_value_at : assignment → sparse_form ℕ ℚ → ℚ × ℚ where
+  form_value_at x p =
+    foldl
+      (λ(s, d) (j, c).
+         (s + c ⋅ default 0 (get (standard_parts x) j),
+          d + c ⋅ default 0 (get (infinitesimal_parts x) j)))
+      (0, 0) p
+
+/// The bounded form of the combination of rows with the multipliers
+/// `combination`, with its value $s + d\delta$ when that value is not an
+/// integer, and the number of integers in its range. The free variables of
+/// the combined row, those without both bounds, must all be integral; their
+/// terms are $g p$ for an integral form $p$ ([`free_quotient`]). The
+/// combined row says that $g p$ is minus the sum of its held terms, so the
+/// bounds of the held variables confine $p$ between $-C^+ / g$ and
+/// $-C^- / g$ ([`held_minimum`], [`held_maximum`]).
+def combination_form :
+    arithmetic → sparse_form ℕ ℚ → maybe (sparse_form ℕ ℚ × ℚ × ℚ × ℤ) where
+  combination_form a combination =
+    (let s = engine a in
+     let (held, free) = equation_terms True (limits s) (combined_row (table s) combination) in
+     case free_quotient (integer_flags a) free of
+       Nothing ⇒ Nothing
+     | Just (g, p) ⇒
+         (let q = [(j, rational k) | (j, k) ← p] in
+          let (v, d) = form_value_at (values s) q in
+          if integral_value v d then Nothing
+          else
+            (let n = integers_between (-(held_maximum held) ⋅ g⁻¹) (-(held_minimum held) ⋅ g⁻¹) in
+             Just (q, v, d, n))))
+
+/// The first bounded form with a value that is not an integer among those
+/// of the combinations of rows `combinations`, with the number of integers
+/// in its range ([`combination_form`]).
+fun first_bounded_form :
+    arithmetic → list (sparse_form ℕ ℚ) → maybe (sparse_form ℕ ℚ × ℚ × ℚ × ℤ) where
+  first_bounded_form _ [] = Nothing |
+  first_bounded_form a (c # rest) =
+    (case combination_form a c of
+       Nothing ⇒ first_bounded_form a rest
+     | found ⇒ found)
+
+/// The bounded form to branch on in place of the variable `v`, whose value
+/// is not an integer, after the elimination `e` of the solver's tableau:
+/// the first among its bounded combinations whose value is not an integer,
+/// with that value $s + d\delta$, unless its range holds more integers than
+/// the range of `v` ([`variable_count`]). A tie, or a range of `v` that is
+/// not known to be finite, keeps the bounded form.
+def bounded_form : arithmetic → elimination → ℕ → maybe (sparse_form ℕ ℚ × ℚ × ℚ) where
+  bounded_form a e v =
+    (case first_bounded_form a (bounded_combinations e) of
+       Nothing ⇒ Nothing
+     | Just (q, s, d, n) ⇒
+         (case variable_count a v of
+            Just m ⇒ (if m <? n then Nothing else Just (q, s, d))
+          | Nothing ⇒ Just (q, s, d)))

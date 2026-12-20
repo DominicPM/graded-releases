@@ -1,0 +1,240 @@
+/// Finite dispatch of an indexed nondeterministic Turing instruction.
+theory Computability.Turing.Nondeterministic.Dispatch where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Induction
+import Computability.Turing.Control.Relabel as Relabel
+import Computability.Turing.Control.Tagged as Tagged
+open import Computability.Turing.Footprint
+import Computability.Turing.Machine as Machine
+open import Computability.Turing.Nondeterministic.Choices
+open import Computability.Turing.Tape.Basic
+import Computability.Turing.Time as Time
+import Data.Boolean.Basic
+open import Data.List.Basic as Lists
+open import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Product.Basic
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+import Function.PartialIteration as PartialIteration
+
+/// Pending unary indices use positive control tags, leaving tag zero
+/// available for the unqualified simulation state and later driver code.
+def pending_state : ℕ → ℕ → ℕ where
+  pending_state index state = Tagged.state (Suc index) state
+
+/// Translate the selected action into the next driver state. Failure
+/// leaves the old symbol and tape head unchanged and enters the reject label.
+def dispatch_action : Machine.natural_machine → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ →
+    Machine.instruction ℕ ℕ where
+  dispatch_action M resume reject q i a =
+    (case choice_instruction M q a i of
+        Nothing ⇒ Machine.Instruction reject a Machine.Stay
+      | Just action ⇒ Relabel.relabel_instruction resume action)
+
+/// The finite program implements the dispatcher by tabulating all supported
+/// state, index and read combinations. Duplicate entries have the same action.
+def dispatch : Machine.natural_machine → list ℕ → (ℕ → ℕ) → ℕ → Machine.natural_machine where
+  dispatch M input resume reject = Machine.mk_machine (Machine.blank M)
+    (pending_state Zero (Machine.initial M))
+    [((pending_state i q, a), dispatch_action M resume reject q i a)
+      | (q, i, a) ← cartesian_pairs (control_states M)
+          (cartesian_pairs [0 ..< Suc (length (Machine.table M))] (symbols M input))]
+
+/// Dispatch uses the simulated machine's exterior blank.
+lemma blank_dispatch [simp]:
+  shows Machine.blank (dispatch M input resume reject) = Machine.blank M
+by (simp only: dispatch.def Machine.blank.simps)
+
+/// Different pending indices and simulated states have different encodings.
+lemma pending_state_injective:
+  shows pending_state i q = pending_state j r ⇔ i = j ∧ q = r
+by (simp only: pending_state.def Tagged.state_eq; simp)
+
+/// A supported dispatch lookup returns the instruction for its exact
+/// current state, pending choice and scanned symbol.
+lemma lookup_dispatch:
+    fixes M : Machine.natural_machine
+  assumes state: q ∈ control_states M
+      and index: i ≤ length (Machine.table M)
+      and symbol: a ∈ symbols M input
+    shows lookup (pending_state i q, a) (Machine.table (dispatch M input resume reject)) =
+      Just (dispatch_action M resume reject q i a)
+proof -
+  let ?choices = cartesian_pairs (control_states M)
+      (cartesian_pairs [0 ..< Suc (length (Machine.table M))] (symbols M input))
+  let ?row = λ(q, i, a). ((pending_state i q, a), dispatch_action M resume reject q i a)
+  have before: i < Suc (length (Machine.table M))
+    using index
+    by omega
+  have interval: i ∈ [0 ..< Suc (length (Machine.table M))]
+    by (simp only: member_initial_segment; rule before)
+  have row: (q, i, a) ∈ ?choices
+    by (simp only: member_cartesian_pairs state interval symbol)
+  have present: ((pending_state i q, a), dispatch_action M resume reject q i a) ∈
+      Machine.table (dispatch M input resume reject)
+    using row
+    by (simp only: dispatch.def Machine.table.simps list.member_map;
+      witness (q, i, a); simp)
+  have consistent: ∀other. ((pending_state i q, a), other) ∈
+      Machine.table (dispatch M input resume reject) ⇒ other = dispatch_action M resume reject q i a
+  proof
+    fix other
+    assume entry: ((pending_state i q, a), other) ∈ Machine.table (dispatch M input resume reject)
+    obtain r j b where key: pending_state i q = pending_state j r ∧ a = b
+        and action: other = dispatch_action M resume reject r j b
+      using entry
+      by (auto simp: dispatch.def list.member_map)
+    show other = dispatch_action M resume reject q i a
+      using key action
+      by (simp only: pending_state_injective; iprover)
+  qed
+  show ?thesis
+    by (rule lookup_unique[OF present consistent])
+qed
+
+/// A supported valid choice executes exactly one successful native instruction,
+/// performing the original write and movement and routing its next state.
+lemma step_dispatch_choice:
+    fixes M : Machine.natural_machine
+  assumes state: q ∈ control_states M
+      and index: i ≤ length (Machine.table M)
+      and symbol: read t ∈ symbols M input
+      and choice: choice_instruction M q (read t) i = Just (Machine.Instruction r b d)
+    shows Machine.step (dispatch M input resume reject) (pending_state i q, t) =
+      Just (resume r, Machine.move (Machine.blank M) d (write b t))
+by (simp add: Machine.step.def lookup_dispatch[OF state index symbol]
+  dispatch_action.def choice Machine.execute.simps Machine.move.simps)
+
+/// A supported invalid choice takes one native instruction into rejection
+/// and retains the tape exactly.
+lemma step_dispatch_reject:
+    fixes M : Machine.natural_machine
+  assumes state: q ∈ control_states M
+      and index: i ≤ length (Machine.table M)
+      and symbol: read t ∈ symbols M input
+      and choice: choice_instruction M q (read t) i = Nothing
+    shows Machine.step (dispatch M input resume reject) (pending_state i q, t) =
+      Just (reject, t)
+by (simp add: Machine.step.def lookup_dispatch[OF state index symbol]
+  dispatch_action.def choice Machine.execute.simps Machine.move.simps)
+
+/// A resume or rejection label outside the pending-state range is
+/// globally terminal for the dispatcher in isolation.
+lemma dispatch_terminal:
+    fixes M : Machine.natural_machine
+  assumes outside: ∀i q. label ≠ pending_state i q
+    shows Machine.step (dispatch M input resume reject) (label, t) = Nothing
+proof -
+  have absent: ∀action. ((label, read t), action) ∉ Machine.table (dispatch M input resume reject)
+    using outside
+    by (auto simp: dispatch.def list.member_map)
+  have missing: lookup (label, read t) (Machine.table (dispatch M input resume reject)) = Nothing
+    using absent
+    by (simp only: lookup_absent)
+  show ?thesis
+    by (simp add: Machine.step.def missing)
+qed
+
+/// A valid branch choice costs one instruction when the surrounding driver
+/// has reserved the resume label outside the dispatcher's pending states.
+theorem dispatch_choice_time:
+    fixes M : Machine.natural_machine
+  assumes state: q ∈ control_states M
+      and index: i ≤ length (Machine.table M)
+      and symbol: read t ∈ symbols M input
+      and choice: choice_instruction M q (read t) i = Just (Machine.Instruction r b d)
+      and exit: ∀j u. resume r ≠ pending_state j u
+    shows Time.evaluates_in (dispatch M input resume reject) 1 (pending_state i q, t)
+      (resume r, Machine.move (Machine.blank M) d (write b t))
+proof -
+  have one: PartialIteration.iterate 1 (Machine.step (dispatch M input resume reject))
+      (pending_state i q, t) = Just (resume r, Machine.move (Machine.blank M) d (write b t))
+    by (simp add: PartialIteration.iterate.simps step_dispatch_choice[OF state index symbol choice])
+  show ?thesis
+    by (rule Time.evaluates_in_intro[OF one dispatch_terminal[OF exit]])
+qed
+
+/// Invalid choices are rejected in one instruction under the same separation
+/// of the rejection label from the dispatcher's pending states.
+theorem dispatch_reject_time:
+    fixes M : Machine.natural_machine
+  assumes state: q ∈ control_states M
+      and index: i ≤ length (Machine.table M)
+      and symbol: read t ∈ symbols M input
+      and choice: choice_instruction M q (read t) i = Nothing
+      and exit: ∀j u. reject ≠ pending_state j u
+    shows Time.evaluates_in (dispatch M input resume reject) 1 (pending_state i q, t) (reject, t)
+proof -
+  have one: PartialIteration.iterate 1 (Machine.step (dispatch M input resume reject))
+      (pending_state i q, t) = Just (reject, t)
+    by (simp add: PartialIteration.iterate.simps step_dispatch_reject[OF state index symbol choice])
+  show ?thesis
+    by (rule Time.evaluates_in_intro[OF one dispatch_terminal[OF exit]])
+qed
+
+/// A suspended branch records the pending choice, the simulated control and
+/// the original symbol of its marked head in finite control.
+def suspended_state : ℕ → ℕ → ℕ → ℕ where
+  suspended_state i q a = Tagged.state (pending_state i q) a
+
+/// Equality of suspended controls reflects each remembered coordinate.
+lemma suspended_state_eq:
+  shows suspended_state i q a = suspended_state j r b ⇔ i = j ∧ q = r ∧ a = b
+by (simp only: suspended_state.def Tagged.state_eq pending_state_injective; iprover)
+
+/// Read the selected instruction from the simulated table at compilation time.
+/// The native table transfers to a supplied handler for that instruction,
+/// or to rejection. In either case it leaves the head mark and tape intact.
+def route_suspended : Machine.natural_machine → list ℕ → ℕ → ℕ →
+    (Machine.instruction ℕ ℕ → ℕ) → ℕ → Machine.natural_machine where
+  route_suspended M input exterior marker handler reject = Machine.mk_machine exterior
+    (suspended_state Zero (Machine.initial M) (Machine.blank M))
+    [((suspended_state i q a, marker),
+       Machine.Instruction (case choice_instruction M q a i of Nothing ⇒ reject | Just action ⇒ handler action)
+         marker Machine.Stay)
+      | (q, i, a) ← cartesian_pairs (control_states M)
+          (cartesian_pairs [0 ..< Suc (length (Machine.table M))] (symbols M input))]
+
+/// The selected action is routed in one native step without interpreting the
+/// physical head mark as a simulated symbol.
+theorem step_route_suspended:
+    fixes M : Machine.natural_machine
+  assumes state: q ∈ control_states M
+      and index: i ≤ length (Machine.table M)
+      and symbol: a ∈ symbols M input
+    shows Machine.step (route_suspended M input exterior marker handler reject)
+      (suspended_state i q a, mk_tape ls marker rs) =
+      Just ((case choice_instruction M q a i of Nothing ⇒ reject | Just action ⇒ handler action),
+        mk_tape ls marker rs)
+proof -
+  let ?state = suspended_state i q a
+  let ?outcome = (case choice_instruction M q a i of Nothing ⇒ reject | Just action ⇒ handler action)
+  let ?P = route_suspended M input exterior marker handler reject
+  have present: ((?state, marker), Machine.Instruction ?outcome marker Machine.Stay) ∈ Machine.table ?P
+    using index
+    by (simp only: route_suspended.def Machine.table.simps list.member_map;
+      witness (q, i, a); simp add: state symbol le_iff_less_or_eq)
+  have consistent: ∀other. ((?state, marker), other) ∈ Machine.table ?P ⇒
+      other = Machine.Instruction ?outcome marker Machine.Stay
+  proof
+    fix other
+    assume found: ((?state, marker), other) ∈ Machine.table ?P
+    obtain r j b where label: ?state = suspended_state j r b
+        and selected: other = Machine.Instruction
+          (case choice_instruction M r b j of Nothing ⇒ reject | Just action ⇒ handler action) marker Machine.Stay
+      using found
+      by (auto simp: route_suspended.def list.member_map)
+    show other = Machine.Instruction ?outcome marker Machine.Stay
+      using label selected
+      by (simp only: suspended_state_eq; iprover)
+  qed
+  have lookup: lookup (?state, marker) (Machine.table ?P) = Just (Machine.Instruction ?outcome marker Machine.Stay)
+    by (rule lookup_unique[OF present consistent])
+  show ?thesis
+    by (simp add: Machine.step.def lookup Machine.execute.simps Machine.move.simps write.def)
+qed

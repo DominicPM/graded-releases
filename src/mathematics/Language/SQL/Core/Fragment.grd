@@ -1,0 +1,339 @@
+/// The relational algebra recognised in the core language.
+///
+/// [`fragment`] computes the query of the bag relational algebra that a
+/// core query embeds, when there is one, and is a partial inverse of
+/// [`embed`]. Every query it recognises is the embedding of what it
+/// recognises ([`embed_fragment`]), and it recognises every embedding
+/// ([`fragment_embed`]), so its domain is exactly the image of the
+/// embedding. A recognised expression reads only the current row, through
+/// `Column 0 i`, calls no named function and has no subquery; its
+/// operators are the dialect operators that [`operator_name`] gives the
+/// algebra's, and `-` of one operand. A recognised aggregation projects its
+/// input to its keys followed by its aggregates' arguments and groups by the
+/// leading key columns, as [`embed`] builds it.
+///
+/// With the embedding theorem, the core semantics of a recognised query
+/// whose algebra query is typed has exactly one outcome, the algebra's bag
+/// ([`fragment_outcomes`]): a proof about such a core query may compute
+/// [`fragment`] and reason in the algebra. Everything holds at grade `I`.
+theory Language.SQL.Core.Fragment where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.Char.Basic
+import Data.Char.Equality
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.List.Equality
+open import Data.List.Prefix
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Language.Outcome.Basic
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Syntax as Algebra
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Embedding
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Value.Basic
+open import Order.Linear
+
+/// Recognising the algebra's expressions, aggregates and queries in their
+/// core embeddings.
+section Recognition
+
+/// The binary operator of the algebra whose dialect operator has the name,
+/// under [`operator_name`]. `AND` and `OR` are the core's own, so no name
+/// gives them.
+def named_operator : string → maybe Algebra.binary_operator where
+  named_operator name =
+    (if name == "+" then Just Algebra.Add
+     else if name == "-" then Just Algebra.Subtract
+     else if name == "*" then Just Algebra.Multiply
+     else if name == "=" then Just Algebra.Equal
+     else if name == "<" then Just Algebra.Less
+     else if name == "<=" then Just Algebra.LessEqual
+     else Nothing)
+
+/// The algebra's expression of a dialect operator applied to recognised
+/// operands: a binary operator of two, or the negation `-` of one.
+fun operator_fragment : string → list Algebra.scalar → maybe Algebra.scalar where
+  operator_fragment name [a; b] = Maybe.map (λop. Algebra.Binary op a b) (named_operator name) |
+  operator_fragment name [a] = (if name == "-" then Just (Algebra.Unary Algebra.Negate a) else Nothing) |
+  operator_fragment name operands = Nothing
+
+/// The algebra's expression that a core expression embeds, if any: the
+/// expression must read only the current row, call no named function and
+/// have no subquery.
+fun scalar_fragment : scalar σ → maybe Algebra.scalar where
+  scalar_fragment (Constant d) = Just (Algebra.Constant d) |
+  scalar_fragment (Column k i) = (if k == Zero then Just (Algebra.Column i) else Nothing) |
+  scalar_fragment (Operator name operands) =
+    Maybe.bind (all_present (List.map scalar_fragment operands)) (operator_fragment name) |
+  scalar_fragment (Not e) = Maybe.map (Algebra.Unary Algebra.Not) (scalar_fragment e) |
+  scalar_fragment (And a b) = map2 (Algebra.Binary Algebra.And) (scalar_fragment a) (scalar_fragment b) |
+  scalar_fragment (Or a b) = map2 (Algebra.Binary Algebra.Or) (scalar_fragment a) (scalar_fragment b) |
+  scalar_fragment (IsNull e) = Maybe.map (Algebra.Unary Algebra.IsNull) (scalar_fragment e) |
+  scalar_fragment (If c a b) =
+    Maybe.bind (scalar_fragment c) (λcondition. map2 (Algebra.If condition) (scalar_fragment a) (scalar_fragment b)) |
+  scalar_fragment e = Nothing
+
+/// Whether expressions are the columns `i`, `i + 1`, … of the current row,
+/// as the keys of an embedded aggregation are.
+fun leading_columns : ℕ → list (scalar σ) → bool where
+  leading_columns i [] = True |
+  leading_columns i (Column k j # rest) = (k == Zero && j == i && leading_columns (Suc i) rest) |
+  leading_columns i (e # rest) = False
+
+/// The algebra's aggregate named `SUM`, `MIN` or `MAX` of an argument.
+def summary_fragment : string → Algebra.scalar → maybe Algebra.aggregate where
+  summary_fragment name e =
+    (if name == "SUM" then Just (Algebra.Sum e)
+     else if name == "MIN" then Just (Algebra.Min e)
+     else if name == "MAX" then Just (Algebra.Max e)
+     else Nothing)
+
+/// The algebra's aggregate that a core aggregate embeds when it reads the
+/// argument `e` from the column at position `i`. `COUNT(*)` reads the
+/// placeholder `TRUE` of [`aggregate_argument`].
+fun aggregate_fragment : ℕ → aggregate → Algebra.scalar → maybe Algebra.aggregate where
+  aggregate_fragment i CountRows (Algebra.Constant (Just (BooleanValue True))) = Just Algebra.CountRows |
+  aggregate_fragment i (Count j) e = (if j == i then Just (Algebra.Count e) else Nothing) |
+  aggregate_fragment i (CountDistinct j) e = (if j == i then Just (Algebra.CountDistinct e) else Nothing) |
+  aggregate_fragment i (Named name [j]) e = (if j == i then summary_fragment name e else Nothing) |
+  aggregate_fragment i g e = Nothing
+
+/// The algebra's aggregates that core aggregates embed when they read their
+/// arguments, the expressions `es`, from consecutive columns from position
+/// `i` on.
+fun aggregates_fragment : ℕ → list aggregate → list Algebra.scalar → maybe (list Algebra.aggregate) where
+  aggregates_fragment i [] [] = Just [] |
+  aggregates_fragment i (g # gs) (e # es) =
+    map2 (λa as. a # as) (aggregate_fragment i g e) (aggregates_fragment (Suc i) gs es) |
+  aggregates_fragment i gs es = Nothing
+
+/// The query of the algebra that a core query embeds, if any. An
+/// aggregation is recognised when its keys are the leading columns of a
+/// projection whose remaining expressions are its aggregates' arguments.
+fun fragment : query τ → maybe (Algebra.query τ) where
+  fragment (Table t) = Just (Algebra.Table t) |
+  fragment (Literal rs) = Just (Algebra.Literal rs) |
+  fragment (Project es q) = map2 Algebra.Project (all_present (List.map scalar_fragment es)) (fragment q) |
+  fragment (Where c q) = map2 Algebra.Where (scalar_fragment c) (fragment q) |
+  fragment (Cross a b) = map2 Algebra.Cross (fragment a) (fragment b) |
+  fragment (LeftJoin width c a b) =
+    Maybe.bind (scalar_fragment c) (λcondition. map2 (Algebra.LeftJoin width condition) (fragment a) (fragment b)) |
+  fragment (SemiJoin c a b) =
+    Maybe.bind (scalar_fragment c) (λcondition. map2 (Algebra.SemiJoin condition) (fragment a) (fragment b)) |
+  fragment (AntiJoin c a b) =
+    Maybe.bind (scalar_fragment c)
+      (λcondition. map2 (Algebra.AntiJoin Algebra.NotExists condition) (fragment a) (fragment b)) |
+  fragment (NullAwareAntiJoin c a b) =
+    Maybe.bind (scalar_fragment c)
+      (λcondition. map2 (Algebra.AntiJoin Algebra.NotIn condition) (fragment a) (fragment b)) |
+  fragment (Distinct q) = Maybe.map Algebra.Distinct (fragment q) |
+  fragment (UnionAll a b) = map2 Algebra.UnionAll (fragment a) (fragment b) |
+  fragment (IntersectAll a b) = map2 Algebra.IntersectAll (fragment a) (fragment b) |
+  fragment (ExceptAll a b) = map2 Algebra.ExceptAll (fragment a) (fragment b) |
+  fragment (Aggregate ks gs (Project es q)) =
+    (if leading_columns Zero ks && length ks ≤? length es
+     then Maybe.bind (all_present (List.map scalar_fragment es))
+            (λarguments. Maybe.bind (aggregates_fragment (length ks) gs (drop (length ks) arguments))
+               (λas. Maybe.map (Algebra.Aggregate (take (length ks) arguments) as) (fragment q)))
+     else Nothing) |
+  fragment q = Nothing
+
+/// Whatever is recognised is the embedding of what it is recognised as.
+section Soundness
+
+/// A recognised operator name gives the binary operator embedded as that
+/// dialect operator.
+lemma embed_named_operator:
+    fixes a b : scalar σ
+  assumes named: named_operator name = Just op
+    shows embed_binary op a b = Operator name [a; b]
+using named
+by (cases op) (auto simp add: named_operator.def)
+
+/// A recognised operator application embeds as the dialect operator
+/// applied to the operands' embeddings.
+lemma embed_operator_fragment:
+  assumes recognised: operator_fragment name xs = Just a
+    shows (embed_scalar a : scalar σ) = Operator name (List.map embed_scalar xs)
+using recognised embed_named_operator
+by (induct name xs rule: operator_fragment.induct) auto
+
+/// A recognised expression embeds as itself.
+lemma embed_scalar_fragment:
+    fixes e : scalar σ
+  assumes recognised: scalar_fragment e = Just a
+    shows embed_scalar a = e
+using recognised
+proof (induct e arbitrary: a)
+  case (Operator name operands result)
+  obtain xs where present: all_present (List.map scalar_fragment operands) = Just xs
+      and operator: operator_fragment name xs = Just result
+    using Operator.prems
+    by auto
+  have embedded: List.map embed_scalar xs = operands
+    using Operator.IH present
+    by (induct operands arbitrary: xs) (auto simp add: all_present_eq_just)
+  show ?case
+    using embed_operator_fragment[OF operator] embedded
+    by simp
+qed (auto simp add: map2_eq_just)
+
+/// Recognised expressions embed as themselves.
+lemma embed_scalar_fragments:
+    fixes es : list (scalar σ)
+  assumes recognised: all_present (List.map scalar_fragment es) = Just xs
+    shows List.map embed_scalar xs = es
+using recognised embed_scalar_fragment
+by (induct es arbitrary: xs) (auto simp add: all_present_eq_just)
+
+/// Keys recognised as leading columns are the embedded range of columns.
+lemma embed_leading_columns:
+    fixes ks : list (scalar σ)
+  assumes leading: lift (leading_columns i ks)
+    shows ks = List.map embed_scalar (Algebra.column_range i (length ks))
+using leading
+by (induct i ks rule: leading_columns.induct) auto
+
+/// A recognised aggregate embeds as itself, reading its argument.
+lemma embed_aggregate_fragment:
+  assumes recognised: aggregate_fragment i g e = Just a
+    shows embed_aggregate i a = g ∧ aggregate_argument a = e
+using recognised
+by (induct i g e rule: aggregate_fragment.induct) (auto simp add: summary_fragment.def)
+
+/// Recognised aggregates embed as themselves, reading their arguments.
+lemma embed_aggregates_fragment:
+  assumes recognised: aggregates_fragment i gs es = Just as
+    shows embed_aggregates i as = gs ∧ List.map aggregate_argument as = es
+using recognised embed_aggregate_fragment
+by (induct i gs es arbitrary: as rule: aggregates_fragment.induct) (auto simp add: map2_eq_just)
+
+/// A recognised core query is the embedding of the algebra's query it is
+/// recognised as. The case `eq14` of the induction is the aggregation over
+/// a projection.
+theorem embed_fragment:
+    fixes q : query τ
+  assumes recognised: fragment q = Just a
+    shows embed a = q
+using recognised
+proof (induct q arbitrary: a rule: fragment.induct)
+  case (eq14 ks gs es source result)
+  have checked: (leading_columns Zero ks && length ks ≤? length es) = True
+    using eq14.prems
+    by (cases leading_columns Zero ks && length ks ≤? length es) auto
+  have leading: lift (leading_columns Zero ks)
+    using checked
+    by auto
+  have long: length ks ≤ length es
+    using checked
+    by auto
+  obtain arguments as inner where present: all_present (List.map scalar_fragment es) = Just arguments
+      and aggregates: aggregates_fragment (length ks) gs (drop (length ks) arguments) = Just as
+      and recognised_inner: fragment source = Just inner
+      and built: result = Algebra.Aggregate (take (length ks) arguments) as inner
+    using eq14.prems checked
+    by auto
+  have expressions: List.map embed_scalar arguments = es
+    by (rule embed_scalar_fragments[OF present])
+  have keys: length (take (length ks) arguments) = length ks
+    using length_take[of arguments] expressions long
+    by auto
+  have key_columns: ks = List.map embed_scalar (Algebra.column_range Zero (length ks))
+    by (rule embed_leading_columns[OF leading])
+  have summaries: embed_aggregates (length ks) as = gs ∧ List.map aggregate_argument as = drop (length ks) arguments
+    by (rule embed_aggregates_fragment[OF aggregates])
+  have inner_embedded: embed inner = source
+    using eq14.IH[OF checked] recognised_inner
+    by blast
+  have projected: List.map embed_scalar (take (length ks) arguments ++ List.map aggregate_argument as) = es
+    using summaries expressions
+    by simp
+  show ?case
+    using built keys summaries inner_embedded projected key_columns
+    by simp
+qed (auto simp add: map2_eq_just dest: embed_scalar_fragment embed_scalar_fragments)
+
+/// Every embedding is recognised as what it embeds.
+section Completeness
+
+/// The embedding of an expression is recognised as it.
+lemma scalar_fragment_embed:
+  shows scalar_fragment (embed_scalar a : scalar σ) = Just a
+proof (induct a)
+  case (Unary op e)
+  then show ?case
+    by (cases op) simp
+next
+  case (Binary op e e')
+  then show ?case
+    by (cases op) (simp add: named_operator.def)
+qed auto
+
+/// The embeddings of expressions are recognised as them.
+lemma scalar_fragments_embed:
+  shows all_present (List.map scalar_fragment (List.map embed_scalar xs : list (scalar σ))) = Just xs
+by (induct xs) (simp add: scalar_fragment_embed)
+
+/// An embedded range of columns is recognised as leading columns.
+lemma leading_columns_embed:
+  shows leading_columns i (List.map embed_scalar (Algebra.column_range i n) : list (scalar σ)) = True
+by (induct n arbitrary: i) simp
+
+/// Embedded aggregates are recognised as themselves, reading their
+/// arguments.
+lemma aggregates_fragment_embed:
+  shows aggregates_fragment i (embed_aggregates i as) (List.map aggregate_argument as) = Just as
+proof (induct as arbitrary: i)
+  case (Cons a rest)
+  then show ?case
+    by (cases a) (simp add: summary_fragment.def)
+qed simp
+
+/// The embedding of a query of the algebra is recognised as it.
+theorem fragment_embed:
+  fixes q : Algebra.query τ
+  shows fragment (embed q) = Just q
+proof (induct q)
+  case (AntiJoin mode c a b)
+  then show ?case
+    by (cases mode) (simp add: scalar_fragment_embed)
+next
+  case (Aggregate ks as source)
+  have arguments: all_present (List.map scalar_fragment
+      (List.map embed_scalar (ks ++ List.map aggregate_argument as) : list (expression τ))) =
+      Just (ks ++ List.map aggregate_argument as)
+    by (rule scalar_fragments_embed)
+  show ?case
+    using Aggregate.IH arguments
+    by (simp add: leading_columns_embed aggregates_fragment_embed)
+qed (auto simp add: scalar_fragment_embed scalar_fragments_embed)
+
+/// The single outcome of a recognised query.
+section Outcomes
+
+/// Under a dialect agreeing with the algebra, a core query recognised as a
+/// typed query of the algebra has exactly one outcome on an instance of
+/// its schema, in every environment: the algebra's bag.
+theorem fragment_outcomes:
+    fixes S : schema τ
+      and q : query τ
+  assumes agrees: agrees_with_algebra dialect
+      and stored: instance_of S D
+      and recognised: fragment q = Just a
+      and typed: type_of S a = Just cs
+    shows outcomes dialect D q env = pure (eval D a)
+using embed_outcomes[OF agrees stored typed] embed_fragment[OF recognised]
+by simp

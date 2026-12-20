@@ -1,0 +1,1244 @@
+/// Column types of core queries and their type safety.
+///
+/// [`query_type`] gives the column types of a query over a [`schema`] of its
+/// named tables, in each scope where it is well typed: its shape. A
+/// correlated query is typed with the current row's types entered into the
+/// scope, the body of a common table expression with its table's types
+/// bound, and a recursive common table expression by its anchor, whose
+/// types its step must keep ([`columns_within`]).
+///
+/// [`query_type_sound`] is type safety in the outcome sense: under a
+/// well-typed dialect, on an instance of the schema, the meaning of every
+/// query respects its shape, so in every environment fitting a scope where
+/// the query is typed, each bag of rows it can give has rows of its column
+/// types. It is proved one combinator at a time, with
+/// [`expression_type_sound`] for the expressions and the induction
+/// hypothesis for their subqueries; the rounds of a recursion keep the
+/// anchor's types ([`rounds_typed`]). Failures and divergence remain
+/// possible outcomes of a typed query. Everything holds at grade `I`.
+theory Language.SQL.Core.Typing.Queries where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Container
+import Data.List.Equality
+open import Data.List.Relation
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+import Data.Maybe.Equality
+open import Data.Maybe.Lists
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Bind as Bind
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Difference
+open import Data.Multiset.Group
+open import Data.Multiset.Map
+open import Data.Multiset.Product
+import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.Sum.Basic as Sum
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Iteration
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Core.Aggregate
+open import Language.SQL.Core.Denotation
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Scalar as Scalar
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Core.Typing.Expressions
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Sets.Set.Basic
+
+/// Column types of queries.
+section Queries
+
+/// Every datum of the column types `ds` fits the column types `cs`: they
+/// have the same base types, and a column of `cs` admits NULL wherever the
+/// corresponding column of `ds` does.
+fun columns_within : list column_type → list column_type → bool where
+  columns_within [] [] = True |
+  columns_within (d # ds) (c # cs) = (base d == base c && (notb (nullable d) || nullable c) && columns_within ds cs) |
+  columns_within ds cs = False
+
+/// The type of an aggregate over groups of rows of the column types `cs`.
+/// The counts are integers that are never NULL; a named aggregate has the
+/// type the dialect assigns to the types of its argument columns.
+fun aggregate_column_type : dialect → list column_type → aggregate → maybe column_type where
+  aggregate_column_type dialect cs CountRows = Just (ColumnType IntegerType False) |
+  aggregate_column_type dialect cs (Count i) = Maybe.map (λc. ColumnType IntegerType False) (List.nth cs i) |
+  aggregate_column_type dialect cs (CountDistinct i) = Maybe.map (λc. ColumnType IntegerType False) (List.nth cs i) |
+  aggregate_column_type dialect cs (Named name columns) =
+    Maybe.bind (all_present (List.map (List.nth cs) columns))
+      (λts. Maybe.bind (aggregates dialect name) (λa. combine_type a ts))
+
+/// The shape of `SELECT es`.
+def project_shape : dialect → list (scalar shape) → shape → shape where
+  project_shape dialect es s sc = Maybe.bind (s sc) (λcs. all_present (List.map (expression_type dialect sc cs) es))
+
+/// The shape of `WHERE c`: a Boolean condition keeps the column types.
+def where_shape : dialect → scalar shape → shape → shape where
+  where_shape dialect c s sc =
+    Maybe.bind (s sc) (λcs. if boolean_type (expression_type dialect sc cs c) then Just cs else Nothing)
+
+/// The shape of a product: the columns of both inputs.
+def cross_shape : shape → shape → shape where
+  cross_shape a b sc = map2 List.append (a sc) (b sc)
+
+/// The shape of `CROSS JOIN LATERAL`: the right input is typed with the
+/// left row entered.
+def lateral_shape : shape → shape → shape where
+  lateral_shape a b sc = Maybe.bind (a sc) (λcs. Maybe.map (List.append cs) (b (enter_scope cs sc)))
+
+/// The shape of `LEFT JOIN … ON c`, padding `width` columns: the right
+/// input has that many columns, which become nullable.
+def left_join_shape : dialect → ℕ → scalar shape → shape → shape → shape where
+  left_join_shape dialect width c a b sc =
+    Maybe.join (map2 (λcs ds. if length ds == width && boolean_type (expression_type dialect sc (cs ++ ds) c)
+                              then Just (cs ++ List.map nullable_column ds) else Nothing) (a sc) (b sc))
+
+/// The shape of a semi-join or anti-join: the left columns, under a Boolean
+/// condition on a left row followed by a right one.
+def filter_join_shape : dialect → scalar shape → shape → shape → shape where
+  filter_join_shape dialect c a b sc =
+    Maybe.join (map2 (λcs ds. if boolean_type (expression_type dialect sc (cs ++ ds) c) then Just cs else Nothing)
+                  (a sc) (b sc))
+
+/// The shape of a bag operation whose column types the algebra's typing
+/// `f` gives.
+def binary_shape : (list column_type → list column_type → maybe (list column_type)) → shape → shape → shape where
+  binary_shape f a b sc = Maybe.join (map2 f (a sc) (b sc))
+
+/// The shape of `GROUP BY ks` with the aggregates `as`: the key types
+/// followed by the aggregate types.
+def aggregate_shape : dialect → list (scalar shape) → list aggregate → shape → shape where
+  aggregate_shape dialect ks as s sc =
+    Maybe.bind (s sc) (λcs. map2 List.append (all_present (List.map (expression_type dialect sc cs) ks))
+                              (all_present (List.map (aggregate_column_type dialect cs) as)))
+
+/// The shape of `WITH x AS (a) b`: `b` is typed with the table of `a` bound.
+def with_shape : shape → shape → shape where
+  with_shape a b sc = Maybe.bind (a sc) (λcs. b (bind_scope cs sc))
+
+/// The shape of a recursive common table expression: the anchor's column
+/// types, which the step must keep when it reads them.
+def recursive_shape : shape → shape → shape → shape where
+  recursive_shape a s b sc =
+    Maybe.bind (a sc) (λcs. Maybe.bind (s (bind_scope cs sc))
+      (λds. if columns_within ds cs then b (bind_scope cs sc) else Nothing))
+
+/// The column types of a query over a schema, in each scope where it is
+/// well typed.
+fun query_type : dialect → schema τ → query τ → shape where
+  query_type dialect S (Table t) = (λsc. Just (S t)) |
+  query_type dialect S (Bound i) = (λsc. List.nth (bound_types sc) i) |
+  query_type dialect S (Literal rs) = (λsc. literal_type rs) |
+  query_type dialect S (Project es q) =
+    project_shape dialect (List.map (scalar.map (query_type dialect S)) es) (query_type dialect S q) |
+  query_type dialect S (Where c q) = where_shape dialect (scalar.map (query_type dialect S) c) (query_type dialect S q) |
+  query_type dialect S (Cross a b) = cross_shape (query_type dialect S a) (query_type dialect S b) |
+  query_type dialect S (Lateral a b) = lateral_shape (query_type dialect S a) (query_type dialect S b) |
+  query_type dialect S (LeftJoin width c a b) =
+    left_join_shape dialect width (scalar.map (query_type dialect S) c) (query_type dialect S a) (query_type dialect S b) |
+  query_type dialect S (SemiJoin c a b) =
+    filter_join_shape dialect (scalar.map (query_type dialect S) c) (query_type dialect S a) (query_type dialect S b) |
+  query_type dialect S (AntiJoin c a b) =
+    filter_join_shape dialect (scalar.map (query_type dialect S) c) (query_type dialect S a) (query_type dialect S b) |
+  query_type dialect S (NullAwareAntiJoin c a b) =
+    filter_join_shape dialect (scalar.map (query_type dialect S) c) (query_type dialect S a) (query_type dialect S b) |
+  query_type dialect S (Distinct q) = query_type dialect S q |
+  query_type dialect S (UnionAll a b) = binary_shape union_type (query_type dialect S a) (query_type dialect S b) |
+  query_type dialect S (IntersectAll a b) = binary_shape union_type (query_type dialect S a) (query_type dialect S b) |
+  query_type dialect S (ExceptAll a b) = binary_shape except_type (query_type dialect S a) (query_type dialect S b) |
+  query_type dialect S (Aggregate ks as q) =
+    aggregate_shape dialect (List.map (scalar.map (query_type dialect S)) ks) as (query_type dialect S q) |
+  query_type dialect S (With a b) = with_shape (query_type dialect S a) (query_type dialect S b) |
+  query_type dialect S (WithRecursive a s b) =
+    recursive_shape (query_type dialect S a) (query_type dialect S s) (query_type dialect S b) |
+  query_type dialect S (WithRecursiveDistinct a s b) =
+    recursive_shape (query_type dialect S a) (query_type dialect S s) (query_type dialect S b)
+
+/// Rows of the combinators.
+section Rows
+
+// Each row of a result of `flat_each f M` is a row of a result of `f` at a
+/// member of `M`.
+lemma member_of_flat_each:
+  assumes reached: Done N ∈ flat_each f M
+      and member: y ∈# N
+    shows ∃x ∈# M. ∃X. Done X ∈ f x ∧ y ∈# X
+proof -
+  obtain P where results: Done P ∈ each f M
+             and flattened: N = Bind.bind P (λX. X)
+    using reached
+    by (auto simp add: flat_each.def)
+  obtain X where X ∈# P
+             and y ∈# X
+    using member flattened
+    by (auto simp add: Bind.member_bind)
+  then show ?thesis
+    using member_of_each[OF results]
+    by blast
+qed
+
+/// The rows a condition keeps are rows of its input.
+lemma member_where_rows:
+  assumes reached: Done N ∈ where_rows dialect env c M
+      and member: y ∈# N
+    shows y ∈# M
+proof -
+  have flattened: Done N ∈ flat_each (λr. map_result (λx. if truth x == Truth then {#r#} else Multiset.empty)
+                                             (evaluate dialect env r c)) M
+    using reached
+    by (simp add: where_rows.def)
+  obtain r X where source: r ∈# M
+               and kept: Done X ∈ map_result (λx. if truth x == Truth then {#r#} else Multiset.empty)
+                                    (evaluate dialect env r c)
+               and row: y ∈# X
+    using member_of_flat_each[OF flattened member]
+    by blast
+  obtain x where X = (if truth x == Truth then {#r#} else Multiset.empty)
+    using kept
+    by auto
+  then have y = r
+    using row
+    by (cases truth x == Truth) auto
+  then show ?thesis
+    using source
+    by simp
+qed
+
+/// Meanings that respect shapes.
+section Respecting shapes
+
+/// A meaning respects a shape when each row of each bag it can give, in
+/// each fitting environment, has the shape's column types.
+lemma respects_intro:
+    fixes s : shape
+      and m : meaning
+  assumes rows: ∀sc env cs M y. fits sc env ⇒ s sc = Just cs ⇒ Done M ∈ m env ⇒ y ∈# M ⇒ related datum_has_type cs y
+    shows respects s m
+using rows
+by (auto simp add: respects.def rows_have_type.def)
+
+/// Each row of a bag that a meaning respecting a shape gives has the
+/// shape's column types.
+lemma respects_rows:
+    fixes s : shape
+      and m : meaning
+  assumes shaped: respects s m
+      and scope: fits sc env
+      and typed: s sc = Just cs
+      and reached: Done M ∈ m env
+      and member: y ∈# M
+    shows related datum_has_type cs y
+using shaped scope typed reached member
+by (auto simp add: respects.def rows_have_type.def)
+
+/// The values a list of typed expressions can give on a typed row have
+/// their types.
+lemma expressions_typed:
+    fixes es : list (scalar σ)
+      and shapes : σ → shape
+      and meanings : σ → meaning
+  assumes typed_dialect: well_typed_dialect dialect
+      and subqueries: List.all (scalar.every (λx. respects (shapes x) (meanings x))) es
+      and scope: fits sc env
+      and row: related datum_has_type cs r
+      and types: all_present (List.map (expression_type dialect sc cs) (List.map (scalar.map shapes) es)) = Just ts
+      and values: Done ys ∈ any_order (List.map (evaluate dialect env r) (List.map (scalar.map meanings) es))
+    shows related datum_has_type ts ys
+proof -
+  have pointwise: List.all (λe. ∀c z. expression_type dialect sc cs (scalar.map shapes e) = Just c ⇒
+      Done z ∈ evaluate dialect env r (scalar.map meanings e) ⇒ datum_has_type c z) es
+    using subqueries scope row
+    by (induct es) (auto intro: expression_type_sound[OF typed_dialect])
+  have composed_types: all_present (List.map (λe. expression_type dialect sc cs (scalar.map shapes e)) es) = Just ts
+    using types
+    by (simp add: list.map_compose compose_eq)
+  have composed_values: Done ys ∈ any_order (List.map (λe. evaluate dialect env r (scalar.map meanings e)) es)
+    using values
+    by (simp add: list.map_compose compose_eq)
+  show ?thesis
+    using pointwise composed_types composed_values
+    by (rule results_typed)
+qed
+
+/// Projection keeps typing: each projected row has the types of the
+/// projected expressions.
+lemma project_respects:
+    fixes es : list (scalar σ)
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and s : shape
+      and m : meaning
+  assumes typed_dialect: well_typed_dialect dialect
+      and subqueries: List.all (scalar.every (λx. respects (shapes x) (meanings x))) es
+      and input: respects s m
+    shows respects (project_shape dialect (List.map (scalar.map shapes) es) s)
+                   (project_query dialect (List.map (scalar.map meanings) es) m)
+proof (rule respects_intro)
+  show ∀sc env cs M y. fits sc env ⇒ project_shape dialect (List.map (scalar.map shapes) es) s sc = Just cs ⇒
+      Done M ∈ project_query dialect (List.map (scalar.map meanings) es) m env ⇒ y ∈# M ⇒
+      related datum_has_type cs y
+  proof intro
+    assume scope: fits sc env
+       and typed: project_shape dialect (List.map (scalar.map shapes) es) s sc = Just cs
+       and reached: Done M ∈ project_query dialect (List.map (scalar.map meanings) es) m env
+       and member: y ∈# M
+    obtain ds where input_typed: s sc = Just ds
+                and types: all_present (List.map (expression_type dialect sc ds) (List.map (scalar.map shapes) es)) = Just cs
+      using typed
+      by (auto simp add: project_shape.def Maybe.bind_eq_just)
+    obtain A where rows: Done A ∈ m env
+               and projected: Done M ∈ each (λr. any_order (List.map (evaluate dialect env r)
+                                                                (List.map (scalar.map meanings) es))) A
+      using reached
+      by (auto simp add: project_query.def)
+    obtain r where source: r ∈# A
+               and values: Done y ∈ any_order (List.map (evaluate dialect env r) (List.map (scalar.map meanings) es))
+      using member_of_each[OF projected member]
+      by blast
+    have row: related datum_has_type ds r
+      by (rule respects_rows[OF input scope input_typed rows source])
+    show related datum_has_type cs y
+      by (rule expressions_typed[OF typed_dialect subqueries scope row types values])
+  qed
+qed
+
+/// A condition keeps typing: the rows it keeps are rows of its input.
+lemma where_respects:
+    fixes c : scalar σ
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and s : shape
+      and m : meaning
+  assumes input: respects s m
+    shows respects (where_shape dialect (scalar.map shapes c) s) (where_query dialect (scalar.map meanings c) m)
+proof (rule respects_intro)
+  show ∀sc env cs M y. fits sc env ⇒ where_shape dialect (scalar.map shapes c) s sc = Just cs ⇒
+      Done M ∈ where_query dialect (scalar.map meanings c) m env ⇒ y ∈# M ⇒ related datum_has_type cs y
+  proof intro
+    assume scope: fits sc env
+       and typed: where_shape dialect (scalar.map shapes c) s sc = Just cs
+       and reached: Done M ∈ where_query dialect (scalar.map meanings c) m env
+       and member: y ∈# M
+    obtain ds where input_typed: s sc = Just ds
+                and checked: (if boolean_type (expression_type dialect sc ds (scalar.map shapes c)) then Just ds else Nothing) = Just cs
+      using typed
+      by (auto simp add: where_shape.def Maybe.bind_eq_just)
+    have same: ds = cs
+      using checked
+      by (cases boolean_type (expression_type dialect sc ds (scalar.map shapes c))) auto
+    obtain A where rows: Done A ∈ m env
+               and kept: Done M ∈ where_rows dialect env (scalar.map meanings c) A
+      using reached
+      by (auto simp add: where_query.def)
+    show related datum_has_type cs y
+      using respects_rows[OF input scope input_typed rows member_where_rows[OF kept member]] same
+      by simp
+  qed
+qed
+
+/// A product keeps typing: each row joins a row of each input.
+lemma cross_respects:
+    fixes a b : shape
+      and m n : meaning
+  assumes left: respects a m
+      and right: respects b n
+    shows respects (cross_shape a b) (cross_query m n)
+proof (rule respects_intro)
+  show ∀sc env cs M y. fits sc env ⇒ cross_shape a b sc = Just cs ⇒ Done M ∈ cross_query m n env ⇒ y ∈# M ⇒
+      related datum_has_type cs y
+  proof intro
+    assume scope: fits sc env
+       and typed: cross_shape a b sc = Just cs
+       and reached: Done M ∈ cross_query m n env
+       and member: y ∈# M
+    obtain ds es where left_typed: a sc = Just ds
+                   and right_typed: b sc = Just es
+                   and joined: cs = ds ++ es
+      using typed
+      by (auto simp add: cross_shape.def map2_eq_just)
+    obtain A B where left_rows: Done A ∈ m env
+                 and right_rows: Done B ∈ n env
+                 and product: M = Multiset.map (λ(r, s). r ++ s) (A ×# B)
+      using reached
+      by (auto simp add: cross_query.def combine_query.def)
+    obtain r s where first: r ∈# A
+                 and second: s ∈# B
+                 and image: y = r ++ s
+      using member product
+      by (auto simp add: member_map)
+    show related datum_has_type cs y
+      using related_append[OF respects_rows[OF left scope left_typed left_rows first]
+                              respects_rows[OF right scope right_typed right_rows second]] joined image
+      by simp
+  qed
+qed
+
+/// A lateral join keeps typing: each row joins a left row with a row the
+/// right input gives with that row entered.
+lemma lateral_respects:
+    fixes a b : shape
+      and m n : meaning
+  assumes left: respects a m
+      and right: respects b n
+    shows respects (lateral_shape a b) (lateral_query m n)
+proof (rule respects_intro)
+  show ∀sc env cs M y. fits sc env ⇒ lateral_shape a b sc = Just cs ⇒ Done M ∈ lateral_query m n env ⇒ y ∈# M ⇒
+      related datum_has_type cs y
+  proof intro
+    assume scope: fits sc env
+       and typed: lateral_shape a b sc = Just cs
+       and reached: Done M ∈ lateral_query m n env
+       and member: y ∈# M
+    obtain ds es where left_typed: a sc = Just ds
+                   and right_typed: b (enter_scope ds sc) = Just es
+                   and joined: cs = ds ++ es
+      using typed
+      by (auto simp add: lateral_shape.def Maybe.bind_eq_just)
+    obtain A where left_rows: Done A ∈ m env
+               and joins: Done M ∈ flat_each (λr. map_result (Multiset.map (List.append r)) (n (enter r env))) A
+      using reached
+      by (auto simp add: lateral_query.def)
+    obtain r X where first: r ∈# A
+                 and extended: Done X ∈ map_result (Multiset.map (List.append r)) (n (enter r env))
+                 and row: y ∈# X
+      using member_of_flat_each[OF joins member]
+      by blast
+    obtain B where right_rows: Done B ∈ n (enter r env)
+               and image: X = Multiset.map (List.append r) B
+      using extended
+      by auto
+    obtain s where second: s ∈# B
+               and appended: y = r ++ s
+      using row image
+      by (auto simp add: member_map)
+    have left_row: related datum_has_type ds r
+      by (rule respects_rows[OF left scope left_typed left_rows first])
+    have right_row: related datum_has_type es s
+      by (rule respects_rows[OF right fits_enter[OF scope left_row] right_typed right_rows second])
+    show related datum_has_type cs y
+      using related_append[OF left_row right_row] joined appended
+      by simp
+  qed
+qed
+
+/// A left outer join keeps typing: each row joins a left row with a
+/// matching right row, or pads it with NULL in the nullable right columns.
+lemma left_join_respects:
+    fixes c : scalar σ
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and a b : shape
+      and m n : meaning
+  assumes left: respects a m
+      and right: respects b n
+    shows respects (left_join_shape dialect width (scalar.map shapes c) a b)
+                   (left_join_query dialect width (scalar.map meanings c) m n)
+proof (rule respects_intro)
+  show ∀sc env cs M y. fits sc env ⇒ left_join_shape dialect width (scalar.map shapes c) a b sc = Just cs ⇒
+      Done M ∈ left_join_query dialect width (scalar.map meanings c) m n env ⇒ y ∈# M ⇒
+      related datum_has_type cs y
+  proof intro
+    assume scope: fits sc env
+       and typed: left_join_shape dialect width (scalar.map shapes c) a b sc = Just cs
+       and reached: Done M ∈ left_join_query dialect width (scalar.map meanings c) m n env
+       and member: y ∈# M
+    obtain ds es where left_typed: a sc = Just ds
+                   and right_typed: b sc = Just es
+                   and checked: (if length es == width &&
+                                    boolean_type (expression_type dialect sc (ds ++ es) (scalar.map shapes c))
+                                 then Just (ds ++ List.map nullable_column es) else Nothing) = Just cs
+      using typed
+      by (auto simp add: left_join_shape.def join_map2_eq_just)
+    have columns: length es = width
+     and joined: cs = ds ++ List.map nullable_column es
+      using checked
+      by (cases length es == width; cases boolean_type (expression_type dialect sc (ds ++ es) (scalar.map shapes c)))
+         auto
+    obtain A B where left_rows: Done A ∈ m env
+                 and right_rows: Done B ∈ n env
+                 and joins: Done M ∈ flat_each (λr. map_result (pad_unmatched width r)
+                                                      (matching_rows dialect env (scalar.map meanings c) r B)) A
+      using reached
+      by (auto simp add: left_join_query.def)
+    obtain r X where first: r ∈# A
+                 and padded: Done X ∈ map_result (pad_unmatched width r)
+                                        (matching_rows dialect env (scalar.map meanings c) r B)
+                 and row: y ∈# X
+      using member_of_flat_each[OF joins member]
+      by blast
+    obtain N where matched: Done N ∈ matching_rows dialect env (scalar.map meanings c) r B
+               and image: X = pad_unmatched width r N
+      using padded
+      by auto
+    have left_row: related datum_has_type ds r
+      by (rule respects_rows[OF left scope left_typed left_rows first])
+    show related datum_has_type cs y
+    proof (cases size N == Zero)
+      case True
+      have padded_row: y = r ++ List.replicate (length es) Nothing
+        using True row image columns
+        by (simp add: pad_unmatched.def)
+      have padding: related datum_has_type (List.map nullable_column es) (List.replicate (length es) Nothing)
+        by (rule nullable_columns_null)
+      show ?thesis
+        using related_append[OF left_row padding] joined padded_row
+        by simp
+    next
+      case False
+      then have y ∈# N
+        using row image
+        by (simp add: pad_unmatched.def)
+      then have y ∈# Multiset.map (List.append r) B
+        using matched
+        by (auto simp add: matching_rows.def intro: member_where_rows)
+      then obtain s where second: s ∈# B
+                      and appended: y = r ++ s
+        by (auto simp add: member_map)
+      have related datum_has_type es s
+        by (rule respects_rows[OF right scope right_typed right_rows second])
+      then have right_row: related datum_has_type (List.map nullable_column es) s
+        by (rule nullable_columns)
+      show ?thesis
+        using related_append[OF left_row right_row] joined appended
+        by simp
+    qed
+  qed
+qed
+
+/// A semi-join or anti-join keeps typing: it keeps rows of its left input.
+lemma filter_join_respects:
+    fixes c : scalar σ
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and a b : shape
+      and m n : meaning
+  assumes left: respects a m
+    shows respects (filter_join_shape dialect (scalar.map shapes c) a b)
+                   (filter_join_query decides keep dialect (scalar.map meanings c) m n)
+proof (rule respects_intro)
+  show ∀sc env cs M y. fits sc env ⇒ filter_join_shape dialect (scalar.map shapes c) a b sc = Just cs ⇒
+      Done M ∈ filter_join_query decides keep dialect (scalar.map meanings c) m n env ⇒ y ∈# M ⇒
+      related datum_has_type cs y
+  proof intro
+    assume scope: fits sc env
+       and typed: filter_join_shape dialect (scalar.map shapes c) a b sc = Just cs
+       and reached: Done M ∈ filter_join_query decides keep dialect (scalar.map meanings c) m n env
+       and member: y ∈# M
+    obtain ds es where left_typed: a sc = Just ds
+                   and checked: (if boolean_type (expression_type dialect sc (ds ++ es) (scalar.map shapes c))
+                                 then Just ds else Nothing) = Just cs
+      using typed
+      by (auto simp add: filter_join_shape.def join_map2_eq_just)
+    have same: ds = cs
+      using checked
+      by (cases boolean_type (expression_type dialect sc (ds ++ es) (scalar.map shapes c))) auto
+    obtain A B where left_rows: Done A ∈ m env
+                 and kept: Done M ∈ flat_each (λr. map_result (λT. keep_if (keep T) r)
+                                                     (partner_truths decides dialect env (scalar.map meanings c) r B)) A
+      using reached
+      by (auto simp add: filter_join_query.def)
+    obtain r X where first: r ∈# A
+                 and filtered: Done X ∈ map_result (λT. keep_if (keep T) r)
+                                          (partner_truths decides dialect env (scalar.map meanings c) r B)
+                 and row: y ∈# X
+      using member_of_flat_each[OF kept member]
+      by blast
+    obtain T where X = keep_if (keep T) r
+      using filtered
+      by auto
+    then have y = r
+      using row
+      by (cases keep T) (auto simp add: keep_if.def)
+    then show related datum_has_type cs y
+      using respects_rows[OF left scope left_typed left_rows first] same
+      by simp
+  qed
+qed
+
+/// A bound common table expression keeps typing: the body is typed with
+/// the table's types bound.
+lemma with_respects:
+    fixes a b : shape
+      and m n : meaning
+  assumes table: respects a m
+      and body: respects b n
+    shows respects (with_shape a b) (with_query m n)
+proof (rule respects_intro)
+  show ∀sc env cs M y. fits sc env ⇒ with_shape a b sc = Just cs ⇒ Done M ∈ with_query m n env ⇒ y ∈# M ⇒
+      related datum_has_type cs y
+  proof intro
+    assume scope: fits sc env
+       and typed: with_shape a b sc = Just cs
+       and reached: Done M ∈ with_query m n env
+       and member: y ∈# M
+    obtain ds where table_typed: a sc = Just ds
+                and body_typed: b (bind_scope ds sc) = Just cs
+      using typed
+      by (auto simp add: with_shape.def Maybe.bind_eq_just)
+    obtain A where table_rows: Done A ∈ m env
+               and body_rows: Done M ∈ n (bind_table A env)
+      using reached
+      by (auto simp add: with_query.def)
+    have bound: rows_have_type ds A
+      using respects_rows[OF table scope table_typed table_rows]
+      by (simp add: rows_have_type.def)
+    show related datum_has_type cs y
+      by (rule respects_rows[OF body fits_bind[OF scope bound] body_typed body_rows member])
+  qed
+qed
+
+/// A bag operation keeps typing when every row of its result is a row of
+/// one of its operands, whose types the result's types admit.
+lemma combine_respects:
+    fixes a b : shape
+      and m n : meaning
+  assumes left: respects a m
+      and right: respects b n
+      and combined: ∀cs ds es A B y. f cs ds = Just es ⇒ rows_have_type cs A ⇒ rows_have_type ds B ⇒
+                      y ∈# g A B ⇒ related datum_has_type es y
+    shows respects (binary_shape f a b) (combine_query g m n)
+proof (rule respects_intro)
+  show ∀sc env cs M y. fits sc env ⇒ binary_shape f a b sc = Just cs ⇒ Done M ∈ combine_query g m n env ⇒
+      y ∈# M ⇒ related datum_has_type cs y
+  proof intro
+    assume scope: fits sc env
+       and typed: binary_shape f a b sc = Just cs
+       and reached: Done M ∈ combine_query g m n env
+       and member: y ∈# M
+    obtain ds es where left_typed: a sc = Just ds
+                   and right_typed: b sc = Just es
+                   and joined: f ds es = Just cs
+      using typed
+      by (auto simp add: binary_shape.def join_map2_eq_just)
+    obtain A B where left_rows: Done A ∈ m env
+                 and right_rows: Done B ∈ n env
+                 and result: M = g A B
+      using reached
+      by (auto simp add: combine_query.def)
+    have rows_have_type ds A
+      using respects_rows[OF left scope left_typed left_rows]
+      by (simp add: rows_have_type.def)
+    moreover have rows_have_type es B
+      using respects_rows[OF right scope right_typed right_rows]
+      by (simp add: rows_have_type.def)
+    ultimately show related datum_has_type cs y
+      using combined joined member result
+      by blast
+  qed
+qed
+
+/// Recursion.
+section Recursion
+
+/// A datum of a column fits a column of the same base type that admits
+/// NULL wherever the first does.
+lemma datum_has_type_within:
+  assumes same: base d = base c
+      and nullable_fits: lift (nullable d) ⇒ lift (nullable c)
+      and typed: datum_has_type d x
+    shows datum_has_type c x
+using same nullable_fits typed
+by (cases x) auto
+
+/// A row of the column types `ds` has the column types `cs` when every
+/// datum of `ds` fits `cs`.
+lemma columns_within_typed:
+  assumes within: lift (columns_within ds cs)
+      and typed: related datum_has_type ds r
+    shows related datum_has_type cs r
+using within typed
+by (induct ds cs arbitrary: r rule: columns_within.induct)
+   (auto simp add: cons_iff intro: datum_has_type_within)
+
+/// A round of a recursive common table expression keeps typing: when the
+/// rows seen and the latest rows have the column types `cs`, and the step,
+/// typed with a table of those types bound, gives rows whose types fit `cs`,
+/// so do the rows of the next round.
+lemma round_step_typed:
+    fixes s : shape
+      and n : meaning
+      and fresh : multiset row → multiset row → multiset row
+  assumes step: respects s n
+      and scope: fits sc env
+      and step_typed: s (bind_scope cs sc) = Just ds
+      and within: lift (columns_within ds cs)
+      and fresh_rows: ∀seen N y. y ∈# fresh seen N ⇒ y ∈# N
+      and typed: rows_have_type cs (fst state) ∧ rows_have_type cs (snd state)
+      and continued: Done (Inl successor) ∈ round_step fresh n env state
+    shows rows_have_type cs (fst successor) ∧ rows_have_type cs (snd successor)
+proof -
+  obtain seen latest where pair: state = (seen, latest)
+    by (cases state) auto
+  have fresh_typed: rows_have_type cs (fresh seen N) if rows_have_type cs N for N
+    using that fresh_rows
+    by (auto simp add: rows_have_type.def)
+  have step_rows: rows_have_type cs N if stepped: Done N ∈ n (bind_table latest env) for N
+  proof -
+    have latest_typed: rows_have_type cs latest
+      using typed pair
+      by simp
+    have rows_have_type ds N
+      using respects_rows[OF step fits_bind[OF scope latest_typed] step_typed stepped]
+      by (simp add: rows_have_type.def)
+    then show ?thesis
+      using within
+      by (auto simp add: rows_have_type.def intro: columns_within_typed)
+  qed
+  show ?thesis
+    using typed continued pair step_rows fresh_typed
+    by (cases size latest == Zero) (auto simp add: rows_have_type.def)
+qed
+
+/// The rounds of a recursive common table expression keep typing: when the
+/// anchor has rows of the column types `cs`, and the step, typed with a
+/// table of those types bound, gives rows whose types fit `cs`, every
+/// accumulated result has rows of the types `cs`.
+lemma rounds_typed:
+    fixes s : shape
+      and n : meaning
+      and fresh : multiset row → multiset row → multiset row
+      and A T : multiset row
+  assumes step: respects s n
+      and scope: fits sc env
+      and step_typed: s (bind_scope cs sc) = Just ds
+      and within: lift (columns_within ds cs)
+      and fresh_rows: ∀seen N y. y ∈# fresh seen N ⇒ y ∈# N
+      and anchor: rows_have_type cs A
+      and reached: Done T ∈ rounds fresh n env A
+    shows rows_have_type cs T
+proof -
+  have anchored: rows_have_type cs (fresh Multiset.empty A)
+    using anchor fresh_rows
+    by (auto simp add: rows_have_type.def)
+  have looped: Done T ∈ run (round_step fresh n env) (fresh Multiset.empty A, fresh Multiset.empty A)
+    using reached
+    by (simp only: rounds.def)
+  show ?thesis
+    using looped
+  proof (rule run_invariant[where P = λstate. rows_have_type cs (fst state) ∧ rows_have_type cs (snd state)])
+    show rows_have_type cs (fst (fresh Multiset.empty A, fresh Multiset.empty A)) ∧
+         rows_have_type cs (snd (fresh Multiset.empty A, fresh Multiset.empty A))
+      using anchored
+      by simp
+  next
+    show ∀state successor. rows_have_type cs (fst state) ∧ rows_have_type cs (snd state) ⇒
+        Done (Inl successor) ∈ round_step fresh n env state ⇒
+        rows_have_type cs (fst successor) ∧ rows_have_type cs (snd successor)
+    proof intro
+      assume typed: rows_have_type cs (fst state) ∧ rows_have_type cs (snd state)
+         and continued: Done (Inl successor) ∈ round_step fresh n env state
+      show rows_have_type cs (fst successor) ∧ rows_have_type cs (snd successor)
+        by (rule round_step_typed[OF step scope step_typed within fresh_rows typed continued])
+    qed
+  next
+    show ∀state y. rows_have_type cs (fst state) ∧ rows_have_type cs (snd state) ⇒
+        Done (Inr y) ∈ round_step fresh n env state ⇒ rows_have_type cs y
+    proof intro
+      assume typed: rows_have_type cs (fst state) ∧ rows_have_type cs (snd state)
+         and stopped: Done (Inr y) ∈ round_step fresh n env state
+      obtain seen latest where pair: state = (seen, latest)
+        by (cases state) auto
+      show rows_have_type cs y
+        using typed stopped pair
+        by (cases size latest == Zero) auto
+    qed
+  qed
+qed
+
+/// A recursive common table expression keeps typing when each round adds
+/// only rows its step gives: the body is typed with the anchor's types
+/// bound, which every round keeps.
+lemma recursive_respects:
+    fixes a s b : shape
+      and m n k : meaning
+      and fresh : multiset row → multiset row → multiset row
+  assumes anchor: respects a m
+      and step: respects s n
+      and body: respects b k
+      and fresh_rows: ∀seen N y. y ∈# fresh seen N ⇒ y ∈# N
+    shows respects (recursive_shape a s b) (recursive_query fresh m n k)
+proof (rule respects_intro)
+  show ∀sc env cs M y. fits sc env ⇒ recursive_shape a s b sc = Just cs ⇒
+      Done M ∈ recursive_query fresh m n k env ⇒ y ∈# M ⇒ related datum_has_type cs y
+  proof intro
+    assume scope: fits sc env
+       and typed: recursive_shape a s b sc = Just cs
+       and reached: Done M ∈ recursive_query fresh m n k env
+       and member: y ∈# M
+    obtain ds es where anchor_typed: a sc = Just ds
+                   and step_typed: s (bind_scope ds sc) = Just es
+                   and checked: (if columns_within es ds then b (bind_scope ds sc) else Nothing) = Just cs
+      using typed
+      by (auto simp add: recursive_shape.def Maybe.bind_eq_just)
+    have within: lift (columns_within es ds)
+     and body_typed: b (bind_scope ds sc) = Just cs
+      using checked
+      by (cases columns_within es ds) auto
+    obtain A T where anchor_rows: Done A ∈ m env
+                 and repeated: Done T ∈ rounds fresh n env A
+                 and body_rows: Done M ∈ k (bind_table T env)
+      using reached
+      by (auto simp add: recursive_query.def)
+    have anchored: rows_have_type ds A
+      using respects_rows[OF anchor scope anchor_typed anchor_rows]
+      by (simp add: rows_have_type.def)
+    have accumulated: rows_have_type ds T
+      by (rule rounds_typed[OF step scope step_typed within fresh_rows anchored repeated])
+    show related datum_has_type cs y
+      by (rule respects_rows[OF body fits_bind[OF scope accumulated] body_typed body_rows member])
+  qed
+qed
+
+/// Aggregation.
+section Aggregation
+
+/// The argument data of a named aggregate on a typed row have the types of
+/// the columns it reads.
+lemma argument_data_typed:
+  assumes row: related datum_has_type cs r
+      and typed: all_present (List.map (List.nth cs) columns) = Just ts
+    shows related datum_has_type ts (argument_data columns r)
+using typed
+by (induct columns arbitrary: ts) (auto simp add: all_present_eq_just argument_data.def intro: column_value_typed[OF row])
+
+/// Each list of argument data in a listing of a named aggregate's
+/// arguments over typed rows has the types of the columns it reads.
+lemma listed_arguments_typed:
+  assumes rows: rows_have_type cs G
+      and types: all_present (List.map (List.nth cs) columns) = Just ts
+      and listed: of_list group = Multiset.map (argument_data columns) G
+      and member: arguments ∈ group
+    shows related datum_has_type ts arguments
+proof -
+  have arguments ∈# of_list group
+    using member
+    by (simp add: Multiset.member.spec)
+  then have arguments ∈# Multiset.map (argument_data columns) G
+    using listed
+    by simp
+  then obtain r where source: r ∈# G
+                  and image: arguments = argument_data columns r
+    by (auto simp add: member_map)
+  have related datum_has_type cs r
+    using rows source
+    by (simp add: rows_have_type.def)
+  then show ?thesis
+    using argument_data_typed types image
+    by blast
+qed
+
+/// Each value an aggregate can give over a group of typed rows, under a
+/// well-typed dialect, has the aggregate's type.
+lemma aggregate_outcomes_typed:
+  assumes typed_dialect: well_typed_dialect dialect
+      and typed: aggregate_column_type dialect cs a = Just t
+      and rows: rows_have_type cs G
+      and reached: Done z ∈ aggregate_outcomes dialect a G
+    shows datum_has_type t z
+proof (cases a)
+  case CountRows
+  then show ?thesis
+    using typed reached
+    by (simp add: count_datum.def)
+next
+  case (Count i)
+  then show ?thesis
+    using typed reached
+    by (auto simp add: count_datum.def)
+next
+  case (CountDistinct i)
+  then show ?thesis
+    using typed reached
+    by (auto simp add: count_datum.def)
+next
+  case (Named name columns)
+  obtain ts spec where types: all_present (List.map (List.nth cs) columns) = Just ts
+                   and named: aggregates dialect name = Just spec
+                   and result: combine_type spec ts = Just t
+    using typed Named
+    by (auto simp add: Maybe.bind_eq_just)
+  obtain group where listed: of_list group = Multiset.map (argument_data columns) G
+                 and combined: Done z ∈ combine spec group
+    using reached Named named
+    by (auto simp add: combine_multiset.def)
+  have arguments_typed: related datum_has_type ts arguments if member: arguments ∈ group for arguments
+    by (rule listed_arguments_typed[OF rows types listed member])
+  have well_typed_aggregate spec
+    using typed_dialect named
+    by (auto simp add: well_typed_dialect.def)
+  then show ?thesis
+    using result arguments_typed combined
+    by (auto simp add: well_typed_aggregate.def)
+qed
+
+/// The values of a list of aggregates over a group of typed rows have
+/// their types.
+lemma aggregate_row_typed:
+  assumes typed_dialect: well_typed_dialect dialect
+      and types: all_present (List.map (aggregate_column_type dialect cs) as) = Just ts
+      and rows: rows_have_type cs G
+      and values: Done ys ∈ aggregate_row_outcomes dialect as G
+    shows related datum_has_type ts ys
+proof -
+  have pointwise: List.all (λa. ∀t z. aggregate_column_type dialect cs a = Just t ⇒
+      Done z ∈ aggregate_outcomes dialect a G ⇒ datum_has_type t z) as
+    using rows
+    by (induct as) (auto intro: aggregate_outcomes_typed[OF typed_dialect])
+  show ?thesis
+    using pointwise types values
+    by (auto simp add: aggregate_row_outcomes.def intro: results_typed)
+qed
+
+/// Each row paired with its key comes from the input, and its key is a
+/// possible value of the key expressions on it.
+lemma member_keyed_rows:
+    fixes keys : list (scalar meaning)
+      and P : multiset (row × row)
+  assumes keyed: Done P ∈ each (λr. map_result (λkey. (key, r)) (any_order (List.map (evaluate dialect env r) keys))) M
+      and pair: (key, r) ∈# P
+    shows r ∈# M ∧ Done key ∈ any_order (List.map (evaluate dialect env r) keys)
+proof -
+  obtain x where source: x ∈# M
+               and keyed_row: Done (key, r) ∈ map_result (λkey. (key, x))
+                                                (any_order (List.map (evaluate dialect env x) keys))
+    using member_of_each[OF keyed pair]
+    by blast
+  obtain found where values: Done found ∈ any_order (List.map (evaluate dialect env x) keys)
+                 and same: (key, r) = (found, x)
+    using keyed_row
+    by (auto simp del: done_in_any_order)
+  show ?thesis
+    using source values same
+    by simp
+qed
+
+/// The rows of each group of keyed rows have the column types `cs` when
+/// every keyed row does.
+lemma group_rows_typed:
+    fixes P : multiset (row × row)
+  assumes keyed: ∀key r. (key, r) ∈# P ⇒ related datum_has_type cs r
+      and grouped: (key, G) ∈# group_by fst P
+    shows rows_have_type cs (Multiset.map snd G)
+proof -
+  have filtered: G = Multiset.filter (λx. fst x == key) P
+    using grouped
+    by (simp add: member_group_by)
+  have pair_typed: related datum_has_type cs (snd entry) if kept: entry ∈# G for entry
+    using keyed kept filtered
+    by (cases entry) auto
+  show ?thesis
+    using pair_typed
+    by (auto simp add: rows_have_type.def member_map)
+qed
+
+/// Grouping keyed rows keeps typing: when every key has the key types and
+/// every row the column types `cs`, each group gives its key followed by
+/// values of the aggregates' types.
+lemma group_outcomes_typed:
+    fixes P : multiset (row × row)
+  assumes typed_dialect: well_typed_dialect dialect
+      and aggregate_types: all_present (List.map (aggregate_column_type dialect cs) as) = Just ats
+      and keyed: ∀key r. (key, r) ∈# P ⇒ related datum_has_type kts key ∧ related datum_has_type cs r
+      and reached: Done N ∈ group_outcomes dialect as P
+      and member: y ∈# N
+    shows related datum_has_type (kts ++ ats) y
+proof -
+  have each_group: Done N ∈ each (λ(key, G). map_result (List.append key)
+                                               (aggregate_row_outcomes dialect as (Multiset.map snd G)))
+                                 (group_by fst P)
+    using reached
+    by (simp add: group_outcomes.def)
+  obtain g where group: g ∈# group_by fst P
+             and result: Done y ∈ (λ(key, G). map_result (List.append key)
+                                                (aggregate_row_outcomes dialect as (Multiset.map snd G))) g
+    using member_of_each[OF each_group member]
+    by blast
+  obtain key G where pair: g = (key, G)
+    by (cases g) blast
+  obtain values where values: Done values ∈ aggregate_row_outcomes dialect as (Multiset.map snd G)
+                  and appended: y = key ++ values
+    using result pair
+    by auto
+  have grouped: (key, G) ∈# group_by fst P
+    using group pair
+    by simp
+  have carried: key ∈# Multiset.map fst P
+    using grouped
+    by (simp add: member_group_by)
+  obtain p where source: p ∈# P
+             and first: fst p = key
+    using carried
+    by (auto simp add: member_map)
+  have key_typed: related datum_has_type kts key
+    using keyed source first
+    by (cases p) auto
+  have rows_keyed: ∀key r. (key, r) ∈# P ⇒ related datum_has_type cs r
+    using keyed
+    by blast
+  have group_typed: rows_have_type cs (Multiset.map snd G)
+    by (rule group_rows_typed[OF rows_keyed grouped])
+  have aggregates_typed: related datum_has_type ats values
+    by (rule aggregate_row_typed[OF typed_dialect aggregate_types group_typed values])
+  show ?thesis
+    using related_append[OF key_typed aggregates_typed] appended
+    by simp
+qed
+
+/// Grouping keeps typing: each row is a key of the key expressions' types
+/// followed by the aggregates' values over the rows carrying it.
+lemma grouped_outcomes_typed:
+    fixes ks : list (scalar σ)
+      and shapes : σ → shape
+      and meanings : σ → meaning
+  assumes typed_dialect: well_typed_dialect dialect
+      and subqueries: List.all (scalar.every (λx. respects (shapes x) (meanings x))) ks
+      and scope: fits sc env
+      and rows: rows_have_type cs M
+      and key_types: all_present (List.map (expression_type dialect sc cs) (List.map (scalar.map shapes) ks)) = Just kts
+      and aggregate_types: all_present (List.map (aggregate_column_type dialect cs) as) = Just ats
+      and reached: Done N ∈ grouped_outcomes dialect env (List.map (scalar.map meanings) ks) as M
+      and member: y ∈# N
+    shows related datum_has_type (kts ++ ats) y
+proof (cases ks)
+  case Nil
+  obtain r where values: Done r ∈ aggregate_row_outcomes dialect as M
+             and single: N = {#r#}
+    using reached Nil
+    by auto
+  have same: y = r
+    using member single
+    by simp
+  have joined: kts ++ ats = ats
+    using key_types Nil
+    by simp
+  have typed_row: related datum_has_type ats r
+    by (rule aggregate_row_typed[OF typed_dialect aggregate_types rows values])
+  show ?thesis
+    using typed_row
+    by (simp only: joined same)
+next
+  case (Cons k rest)
+  let ?keys = List.map (scalar.map meanings) ks
+  obtain P where keyed: Done P ∈ each (λr. map_result (λkey. (key, r)) (any_order (List.map (evaluate dialect env r) ?keys))) M
+             and grouped: Done N ∈ group_outcomes dialect as P
+    using reached Cons
+    by auto
+  have keyed_typed: related datum_has_type kts key ∧ related datum_has_type cs r if pair: (key, r) ∈# P for key r
+  proof -
+    have source: r ∈# M
+     and values: Done key ∈ any_order (List.map (evaluate dialect env r) ?keys)
+      using member_keyed_rows[OF keyed pair]
+      by auto
+    have row: related datum_has_type cs r
+      using rows source
+      by (simp add: rows_have_type.def)
+    show ?thesis
+      using expressions_typed[OF typed_dialect subqueries scope row key_types values] row
+      by simp
+  qed
+  show ?thesis
+    by (rule group_outcomes_typed[OF typed_dialect aggregate_types keyed_typed grouped member])
+qed
+
+/// Grouped aggregation keeps typing: each row is a key of the key
+/// expressions' types followed by values of the aggregates' types.
+lemma aggregate_respects:
+    fixes ks : list (scalar σ)
+      and shapes : σ → shape
+      and meanings : σ → meaning
+      and s : shape
+      and m : meaning
+  assumes typed_dialect: well_typed_dialect dialect
+      and subqueries: List.all (scalar.every (λx. respects (shapes x) (meanings x))) ks
+      and input: respects s m
+    shows respects (aggregate_shape dialect (List.map (scalar.map shapes) ks) as s)
+                   (aggregate_query dialect (List.map (scalar.map meanings) ks) as m)
+proof (rule respects_intro)
+  show ∀sc env cs M y. fits sc env ⇒ aggregate_shape dialect (List.map (scalar.map shapes) ks) as s sc = Just cs ⇒
+      Done M ∈ aggregate_query dialect (List.map (scalar.map meanings) ks) as m env ⇒ y ∈# M ⇒
+      related datum_has_type cs y
+  proof intro
+    assume scope: fits sc env
+       and typed: aggregate_shape dialect (List.map (scalar.map shapes) ks) as s sc = Just cs
+       and reached: Done M ∈ aggregate_query dialect (List.map (scalar.map meanings) ks) as m env
+       and member: y ∈# M
+    obtain ds kts ats where input_typed: s sc = Just ds
+                        and key_types: all_present (List.map (expression_type dialect sc ds)
+                                                     (List.map (scalar.map shapes) ks)) = Just kts
+                        and aggregate_types: all_present (List.map (aggregate_column_type dialect ds) as) = Just ats
+                        and joined: cs = kts ++ ats
+      using typed
+      by (auto simp add: aggregate_shape.def Maybe.bind_eq_just map2_eq_just)
+    obtain A where rows: Done A ∈ m env
+               and grouped: Done M ∈ grouped_outcomes dialect env (List.map (scalar.map meanings) ks) as A
+      using reached
+      by (auto simp add: aggregate_query.def)
+    have input_rows: rows_have_type ds A
+      using respects_rows[OF input scope input_typed rows]
+      by (simp add: rows_have_type.def)
+    show related datum_has_type cs y
+      using grouped_outcomes_typed[OF typed_dialect subqueries scope input_rows key_types aggregate_types grouped member]
+            joined
+      by simp
+  qed
+qed
+
+/// Type safety of queries.
+section Type safety
+
+/// Type safety of queries: under a well-typed dialect, on an instance of
+/// the schema, the meaning of every query respects its shape. In every
+/// environment fitting a scope where the query is typed, each bag of rows
+/// it can give has rows of its column types; failures and divergence are
+/// not excluded.
+///
+/// **Proof idea.** By induction on the query, one lemma for each
+/// combinator. Expressions are typed by [`expression_type_sound`], their
+/// subqueries by the induction hypothesis; a correlated query is typed
+/// with the current row entered, and a common table expression's body with
+/// its table bound. A recursive common table expression keeps its anchor's
+/// types in every round ([`rounds_typed`]).
+theorem query_type_sound:
+    fixes S : schema τ
+      and D : τ → multiset row
+  assumes typed_dialect: well_typed_dialect dialect
+      and stored: instance_of S D
+    shows respects (query_type dialect S q) (outcomes dialect D q)
+proof (induct q)
+  case (Table t)
+  then show ?case
+    using stored
+    by (auto simp add: respects.def rows_have_type.def instance_of.def)
+next
+  case (Bound i)
+  then show ?case
+    by (auto simp add: respects.def intro: table_at_typed)
+next
+  case (Literal rs)
+  then show ?case
+    by (auto simp add: respects.def rows_have_type.def Multiset.member.spec intro: literal_type_sound)
+next
+  case (Project es input)
+  then show ?case
+    by (auto intro: project_respects[OF typed_dialect])
+next
+  case (Where c input)
+  then show ?case
+    by (auto intro: where_respects)
+next
+  case (Cross a b)
+  then show ?case
+    by (auto intro: cross_respects)
+next
+  case (Lateral a b)
+  then show ?case
+    by (auto intro: lateral_respects)
+next
+  case (LeftJoin width c a b)
+  then show ?case
+    by (auto intro: left_join_respects)
+next
+  case (SemiJoin c a b)
+  then show ?case
+    by (auto intro: filter_join_respects)
+next
+  case (AntiJoin c a b)
+  then show ?case
+    by (auto intro: filter_join_respects)
+next
+  case (NullAwareAntiJoin c a b)
+  then show ?case
+    by (auto intro: filter_join_respects)
+next
+  case (Distinct input)
+  then show ?case
+    by (auto simp add: respects.def rows_have_type.def)
+next
+  case (UnionAll a b)
+  then show ?case
+    by (auto intro: combine_respects union_type_left union_type_right simp add: rows_have_type.def)
+next
+  case (IntersectAll a b)
+  then show ?case
+    by (auto intro: combine_respects union_type_left simp add: rows_have_type.def)
+next
+  case (ExceptAll a b)
+  have kept: ∀cs ds es A B y. except_type cs ds = Just es ⇒ rows_have_type cs A ⇒ rows_have_type ds B ⇒
+      y ∈# A - B ⇒ related datum_has_type es y
+  proof intro
+    assume typed: except_type cs ds = Just es
+       and left: rows_have_type cs A
+       and right: rows_have_type ds B
+       and member: y ∈# A - B
+    have same: es = cs
+      using typed
+      by (cases compatible cs ds) (auto simp add: except_type.def)
+    show related datum_has_type es y
+      using left member_difference_left[OF member] same
+      by (simp add: rows_have_type.def)
+  qed
+  show ?case
+    using ExceptAll kept
+    by (auto intro: combine_respects)
+next
+  case (Aggregate ks as input)
+  then show ?case
+    by (auto intro: aggregate_respects[OF typed_dialect])
+next
+  case (With a b)
+  then show ?case
+    by (auto intro: with_respects)
+next
+  case (WithRecursive a s b)
+  then show ?case
+    by (auto intro: recursive_respects)
+next
+  case (WithRecursiveDistinct a s b)
+  then show ?case
+    by (auto intro: recursive_respects dest: member_difference_left)
+qed
+
+/// Typing closed queries.
+section Examples
+
+context includes CoreNotation where
+  /// A correlated scalar subquery is typed with the enclosing row's types:
+  /// over a table of one integer column, a subquery reading the enclosing
+  /// row's column gives a nullable integer, since a subquery without rows
+  /// gives NULL.
+  lemma correlated_subquery_typed:
+    assumes table: S t = [ColumnType IntegerType False]
+      shows query_type dialect S (SELECT Subquery (SELECT $[1] 0 FROM TABLE t) FROM TABLE t) empty_scope =
+              Just [ColumnType IntegerType True]
+  using table
+  by (simp add: project_shape.def column_type_at.def enter_scope.def empty_scope.def nullable_column.def)
+
+  /// On every instance of the schema, under a well-typed dialect, each row
+  /// the correlated query can give is a nullable integer.
+  corollary correlated_subquery_rows:
+      fixes D : τ → multiset row
+    assumes typed_dialect: well_typed_dialect dialect
+        and stored: instance_of S D
+        and table: S t = [ColumnType IntegerType False]
+        and reached: Done M ∈ outcomes dialect D (SELECT Subquery (SELECT $[1] 0 FROM TABLE t) FROM TABLE t)
+                                (Environment [] [])
+        and member: r ∈# M
+      shows related datum_has_type [ColumnType IntegerType True] r
+  proof -
+    have closed: fits empty_scope (Environment [] [])
+      by (simp add: fits.def empty_scope.def)
+    show ?thesis
+      by (rule respects_rows[OF query_type_sound[OF typed_dialect stored] closed
+                              correlated_subquery_typed[OF table] reached member])
+  qed
+end

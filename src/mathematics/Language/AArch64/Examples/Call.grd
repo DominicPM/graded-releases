@@ -1,0 +1,445 @@
+/// A caller and a leaf routine: eight instructions that call, compute and return.
+///
+/// The caller loads two sixteen-bit literals into X0 and X1 with MOVZ, calls a routine with BL,
+/// and when the routine returns adds X0 and X1 into X2 and loads a third literal into X3. The
+/// routine, a leaf, multiplies X0 by X1 and adds X1 to the product, so that X0 becomes
+/// `a ⋅ b + b`, and returns with RET. With the call and the return that is eight instructions.
+///
+/// The caller's head and tail ([`caller_head`], [`caller_tail`]) and the routine
+/// ([`scale_routine`]) are assembly listings in Arm syntax, written inside
+/// `context includes InstructionSyntax`. The assembly syntax has no branches yet, so the call is
+/// the word of the BL encoder ([`call_word`]) and the return is the RET word that
+/// [`leaf_code`] appends to the routine; they become mnemonics in the listings when the syntax
+/// supplies them.
+///
+/// The proof ([`ResourceHeap.call_example`]) chains the contracts of the generated executions of
+/// the six computing instructions ([`ResourceHeap.head_chain`], [`ResourceHeap.routine_chain`],
+/// [`ResourceHeap.tail_chain`]), each of which is the contract of the generated decoder of its
+/// mnemonic run on the fields of its encoding, and joins them with the block contract of a call
+/// ([`ResourceHeap.wp_a64_call_block`]). The registers are those of the calling standard: the
+/// arguments are in X0 and X1, the result in X0, and the link register X30 is clobbered by the
+/// call. Every other cell is in the frame and so preserved.
+///
+/// The translated Sail specification has no executors for BL and RET, so the example is
+/// parametric in them: the dispatcher of words is assumed to run the generated execution of every
+/// typed instruction ([`dispatches`]), to return through the link register
+/// ([`ResourceHeap.returns_through`]), and to meet the contract that the architecture states for
+/// the word of BL, namely that BL at the call site takes the program counter to the routine and
+/// leaves the address after itself in X30, whatever else is owned. When the generated
+/// specification provides those executors the assumptions become theorems.
+theory Language.AArch64.Examples.Call where
+
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.Numeral
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Semiring
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Division
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Word.Field
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Function.Basic
+open import Language.AArch64.Assembly.Branch.Immediate.Encoding
+open import Language.AArch64.Assembly.Branch.Register.Encoding
+open import Language.AArch64.Assembly.Instruction
+open import Language.AArch64.Assembly.MoveWide.Encoding
+open import Language.AArch64.Assembly.Register.Encoding
+open import Language.AArch64.Assembly.Register.Operands
+open import Language.AArch64.Assembly.Syntax.Instruction
+open import Language.AArch64.Assembly.Syntax.Operands
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Fetch.Block
+open import Language.AArch64.ProgramLogic.Fetch.Call
+open import Language.AArch64.ProgramLogic.Fetch.Execute
+open import Language.AArch64.ProgramLogic.Fetch.MoveWide
+open import Language.AArch64.ProgramLogic.Fetch.Program
+open import Language.AArch64.ProgramLogic.Fetch.Return
+open import Language.AArch64.ProgramLogic.Fetch.Run
+open import Language.AArch64.ProgramLogic.Instructions.Integer
+open import Language.AArch64.ProgramLogic.Instructions.MoveWide.Materialization
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Operands
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.ProgramLogic.Symbolic
+open import Language.AArch64.Specification.State.Core
+open import Language.Sail.Basic
+open import Language.Sail.Sequential
+open import Logic.Separation.Basic
+open import Logic.Separation.Frame
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The field of X0 is 0.
+lemma encode_x0 [simp]:
+  shows encode_zr (GPR (register_of 0)) = (0 : word 5)
+  by (simp add: encode_zr.def number_register_of)
+
+/// The field of X1 is 1.
+lemma encode_x1 [simp]:
+  shows encode_zr (GPR (register_of 1)) = (1 : word 5)
+  by (simp add: encode_zr.def number_register_of)
+
+/// The field of X2 is 2.
+lemma encode_x2 [simp]:
+  shows encode_zr (GPR (register_of 2)) = (2 : word 5)
+  by (rule encode_zr_numeral; simp)
+
+/// The field of X3 is 3.
+lemma encode_x3 [simp]:
+  shows encode_zr (GPR (register_of 3)) = (3 : word 5)
+  by (rule encode_zr_numeral; simp)
+
+context includes InstructionSyntax where
+
+  /// The instructions before the call: the two arguments are moved into X0 and X1.
+  def caller_head : word 16 → word 16 → list instruction where
+    caller_head a b = [MOVZ X0, #a; MOVZ X1, #b]
+
+  /// The instructions after the call: the sum of the arguments into X2 and a literal into X3.
+  def caller_tail : word 16 → list instruction where
+    caller_tail c = [ADD X2, X0, X1; MOVZ X3, #c]
+
+  /// The body of the routine: X0 times X1, then X1 added to it.
+  def scale_routine : list instruction where
+    scale_routine = [MUL X0, X0, X1; ADD X0, X0, X1]
+
+  /// The first sum of the caller is the selected X addition of the Integer contracts.
+  lemma add_sum_selected:
+    shows ADD X2, X0, X1 = select_integer64 Add (register_of 2) X0 X1
+    by (simp only: select_integer64.simps Add64.def)
+
+  /// The product of the routine is the selected X multiplication.
+  lemma multiply_selected:
+    shows MUL X0, X0, X1 = select_integer64 Multiply (register_of 0) X0 X1
+    by (simp only: select_integer64.simps Mul64.def)
+
+  /// The final addition of the routine is the selected X addition.
+  lemma add_scaled_selected:
+    shows ADD X0, X0, X1 = select_integer64 Add (register_of 0) X0 X1
+    by (simp only: select_integer64.simps Add64.def)
+
+  /// The words of the head are those of its two MOVZ instructions.
+  lemma caller_head_words:
+    fixes a b : word 16
+    shows ∃first second. encode_instructions (caller_head a b) = first # [second]
+    by (simp only: caller_head.def encode_instructions.def map.simps; blast)
+
+  /// The words of the tail are those of its two instructions.
+  lemma caller_tail_words:
+    fixes c : word 16
+    shows ∃third fourth. encode_instructions (caller_tail c) = third # [fourth]
+    by (simp only: caller_tail.def encode_instructions.def map.simps; blast)
+end
+
+/// The call word: BL with the given displacement field. The assembly syntax has no branches yet,
+/// so the call is the word of the branch encoder.
+def call_word : word 26 → word 32 where
+  call_word immediate = encode_branch_immediate True immediate
+
+/// The shift of four words is eight bytes.
+lemma head_offset:
+  fixes x : word 32
+  shows (from_natural ((4 : ℕ) ⋅ Suc (length [x])) : word 64) = 8
+proof -
+  have count: (4 : ℕ) ⋅ Suc (length [x]) = 8
+    by simp
+  show ?thesis
+    by (simp only: count from_natural_numeral)
+qed
+
+/// Four bytes on from the call site is the address after the call.
+lemma resume_offset:
+  fixes address : word 64
+  shows address + 8 + 4 = address + 12
+  by ring
+
+/// The caller ends eight bytes after the address after the call.
+lemma exit_offset:
+  fixes address : word 64
+  shows address + 12 + 8 = address + 20
+  by ring
+
+context ResourceHeap where
+  include Notation
+  include InstructionSyntax
+
+  /// An owned general-purpose register, named by its field, forces the value that the generated
+  /// operand read finds in the register of the assembly layer.
+  lemma zr_register_reads_provided:
+      fixes full p : π
+        and r : register
+        and rd : word 5
+        and v : word 64
+        and P F : set (machine_resource π)
+    assumes field: encode_zr (GPR r) = rd
+        and owned: provides P (X rd ↦[p] v ⋆ F)
+      shows P ⊩[machine_interp full] (zr_value (GPR r) ∘ fst : configuration → word 64) = v
+  proof -
+    have different: rd ≠ 31
+      using encode_zr_physical_not_31[of r]
+      by (simp only: field)
+    have forced: P ⊩[machine_interp full]
+        (x_operand (unsigned rd) ∘ fst : configuration → word 64) = v
+      by (rule register_reads_provided[OF different owned])
+    have same: (zr_value (GPR r) ∘ fst : configuration → word 64) =
+        x_operand (unsigned rd) ∘ fst
+      by (ext; intro; simp add: unsigned_encode_zr zr_value_x_operand flip: field)
+    show ?thesis
+      using forced
+      by (simp only: same)
+  qed
+
+  /// The registers of the example: the link register and the four general registers X0 to X3,
+  /// each at a value, exclusively owned.
+  def call_registers : π → word 64 → word 64 → word 64 → word 64 → word 64 →
+      set (machine_resource π) where
+    call_registers full l u0 u1 u2 u3 =
+      X 30 ↦[full] l ⋆ X 0 ↦[full] u0 ⋆ X 1 ↦[full] u1 ⋆
+        X 2 ↦[full] u2 ⋆ X 3 ↦[full] u3
+
+  /// The two MOVZ instructions of the caller load the literals into X0 and X1.
+  lemma head_chain:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and a b : word 16
+        and l o0 o1 o2 o3 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full (caller_head a b)
+        (call_registers full l o0 o1 o2 o3)
+        (call_registers full l (resize a) (resize b) o2 o3)
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have first: call_registers full l o0 o1 o2 o3 ⊢ 𝒲𝒫[H, machine_interp full] sequential
+        (sail_execute (MOVZ X0, #a))
+        {λ_. call_registers full l (resize a) o1 o2 o3}
+      by (simp only: call_registers.def;
+        rule wp_sail_execute_move_zero_x[OF enabled valid exclusive];
+        simp only: encode_x0; backchain intro: symbolic)
+    have second: call_registers full l (resize a) o1 o2 o3 ⊢
+        𝒲𝒫[H, machine_interp full] sequential
+          (sail_execute (MOVZ X1, #b))
+          {λ_. call_registers full l (resize a) (resize b) o2 o3}
+      by (simp only: call_registers.def;
+        rule wp_sail_execute_move_zero_x[OF enabled valid exclusive];
+        simp only: encode_x1; backchain intro: symbolic)
+    show ?thesis
+      using first second
+      by (simp only: caller_head.def instruction_chain.simps; blast)
+  qed
+
+  /// The routine multiplies X0 by X1, then adds X1.
+  lemma routine_chain:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and l u v o2 o3 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full scale_routine
+        (call_registers full l u v o2 o3)
+        (call_registers full l (u ⋅ v + v) v o2 o3)
+  proof -
+    have first: call_registers full l u v o2 o3 ⊢ 𝒲𝒫[H, machine_interp full] sequential
+        (sail_execute (MUL X0, X0, X1))
+        {λ_. call_registers full l (u ⋅ v) v o2 o3}
+      by (simp only: call_registers.def multiply_selected;
+        rule wp_select_integer64[OF answers exclusive];
+        simp only: encode_x0 integer_apply.simps;
+        backchain intro: symbolic;
+        try (rule zr_register_reads_provided[OF encode_x0]; backchain intro: symbolic);
+        try (rule zr_register_reads_provided[OF encode_x1]; backchain intro: symbolic))
+    have second: call_registers full l (u ⋅ v) v o2 o3 ⊢ 𝒲𝒫[H, machine_interp full] sequential
+        (sail_execute (ADD X0, X0, X1))
+        {λ_. call_registers full l (u ⋅ v + v) v o2 o3}
+      by (simp only: call_registers.def add_scaled_selected;
+        rule wp_select_integer64[OF answers exclusive];
+        simp only: encode_x0 integer_apply.simps;
+        backchain intro: symbolic;
+        try (rule zr_register_reads_provided[OF encode_x0]; backchain intro: symbolic);
+        try (rule zr_register_reads_provided[OF encode_x1]; backchain intro: symbolic))
+    show ?thesis
+      using first second
+      by (simp only: scale_routine.def instruction_chain.simps; blast)
+  qed
+
+  /// After the return the caller adds X0 and X1 into X2 and loads a literal into X3.
+  lemma tail_chain:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and c : word 16
+        and l u v o2 o3 : word 64
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+      shows instruction_chain H full (caller_tail c)
+        (call_registers full l u v o2 o3)
+        (call_registers full l u v (u + v) (resize c))
+  proof -
+    have enabled: ∃digits. H Choose (Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have valid: ∀answer. H Choose answer ⇒ (∃digits. answer = Chosen digits)
+      using answers
+      by (auto simp: answers_choices.def)
+    have first: call_registers full l u v o2 o3 ⊢ 𝒲𝒫[H, machine_interp full] sequential
+        (sail_execute (ADD X2, X0, X1))
+        {λ_. call_registers full l u v (u + v) o3}
+      by (simp only: call_registers.def add_sum_selected;
+        rule wp_select_integer64[OF answers exclusive];
+        simp only: encode_x2 integer_apply.simps;
+        backchain intro: symbolic;
+        try (rule zr_register_reads_provided[OF encode_x0]; backchain intro: symbolic);
+        try (rule zr_register_reads_provided[OF encode_x1]; backchain intro: symbolic))
+    have second: call_registers full l u v (u + v) o3 ⊢ 𝒲𝒫[H, machine_interp full] sequential
+        (sail_execute (MOVZ X3, #c))
+        {λ_. call_registers full l u v (u + v) (resize c)}
+      by (simp only: call_registers.def;
+        rule wp_sail_execute_move_zero_x[OF enabled valid exclusive];
+        simp only: encode_x3; backchain intro: symbolic)
+    show ?thesis
+      using first second
+      by (simp only: caller_tail.def instruction_chain.simps; blast)
+  qed
+
+  /// A caller that loads two literals, calls the routine and uses its result, run from an aligned
+  /// program counter beside the routine, ends with the program counter after the caller's last
+  /// instruction. The routine has multiplied X0 by X1 and added X1, the caller has added X0 and
+  /// X1 into X2 and loaded its third literal into X3, the link register holds the address after
+  /// the call, and the code and every other owned cell are as they were.
+  theorem call_example:
+      fixes H : relation machine_request machine_response
+        and full p : π
+        and dispatch : word 32 → machine unit
+        and address target : word 64
+        and immediate : word 26
+        and a b c : word 16
+        and old : bool
+        and l o0 o1 o2 o3 : word 64
+        and rest : set (machine_resource π)
+    assumes aligned: address[1 : 0] = (0 : word 2)
+        and target_aligned: target[1 : 0] = (0 : word 2)
+        and answers: answers_choices H
+        and exclusive: exclusive join full
+        and dispatched: ∀i. dispatches dispatch i
+        and calling: ∀link F. BranchTaken ↦[full] False ⋆
+          PC ↦[full] (address + 8) ⋆ X 30 ↦[full] link ⋆ F ⊢
+          𝒲𝒫[H, machine_interp full] sequential (dispatch (call_word immediate))
+            {λ_. BranchTaken ↦[full] True ⋆
+              PC ↦[full] target ⋆ X 30 ↦[full] (address + 12) ⋆ F}
+        and returning: returns_through H full dispatch
+      shows PC ↦[full] address ⋆ BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] encode_instructions (caller_head a b) ⋆
+          Code[resize (address + 8)] ↦[p] [call_word immediate] ⋆
+          Code[resize (address + 12)] ↦[p] encode_instructions (caller_tail c) ⋆
+          Code[resize target] ↦[p] leaf_code scale_routine ⋆
+          call_registers full l o0 o1 o2 o3 ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential
+          (a64_run dispatch (length (caller_head a b)) ≫
+            (a64_call dispatch (length scale_routine) ≫
+              a64_run dispatch (length (caller_tail c))))
+          {λ_. PC ↦[full] (address + 20) ⋆ BranchTaken ↦[full] False ⋆
+            Code[resize address] ↦[p] encode_instructions (caller_head a b) ⋆
+            Code[resize (address + 8)] ↦[p] [call_word immediate] ⋆
+            Code[resize (address + 12)] ↦[p] encode_instructions (caller_tail c) ⋆
+            Code[resize target] ↦[p] leaf_code scale_routine ⋆
+            call_registers full (address + 12) (resize a ⋅ resize b + resize b) (resize b)
+                (resize a ⋅ resize b + resize b + resize b) (resize c) ⋆ rest}
+  proof -
+    let ?u = (resize a : word 64)
+    let ?v = (resize b : word 64)
+    let ?scaled = ?u ⋅ ?v + ?v
+    let ?before = call_registers full l o0 o1 o2 o3
+    let ?arrived = call_registers full l ?u ?v o2 o3
+    let ?entered = call_registers full (address + 12) ?u ?v o2 o3
+    let ?returned = call_registers full (address + 12) ?scaled ?v o2 o3
+    let ?after = call_registers full (address + 12) ?scaled ?v (?scaled + ?v) (resize c)
+    let ?body = encode_instructions scale_routine
+    let ?ret = encode_ret (X30 : zr_operand)
+    have head_dispatched: all (dispatches dispatch) (caller_head a b)
+      by (simp only: caller_head.def all.simps; auto simp: dispatched)
+    have routine_dispatched: all (dispatches dispatch) scale_routine
+      by (simp only: scale_routine.def all.simps; auto simp: dispatched)
+    have tail_dispatched: all (dispatches dispatch) (caller_tail c)
+      by (simp only: caller_tail.def all.simps; auto simp: dispatched)
+    obtain first second where heads: encode_instructions (caller_head a b) = first # [second]
+      using caller_head_words
+      by blast
+    obtain third fourth where tails: encode_instructions (caller_tail c) = third # [fourth]
+      using caller_tail_words
+      by blast
+    have head_chained: instruction_chain H full (caller_head a b) ?before ?arrived
+      by (rule head_chain[OF answers exclusive])
+    have tail_chained: instruction_chain H full (caller_tail c) ?returned ?after
+      by (rule tail_chain[OF answers exclusive])
+    have heading: straight_line H full dispatch (first # [second]) ?before ?arrived
+      using straight_line_program[OF head_dispatched head_chained]
+      by (simp only: heads)
+    have routine: straight_line H full dispatch ?body ?entered ?returned
+      by (rule straight_line_program[OF routine_dispatched routine_chain[OF answers exclusive]])
+    have trailing: straight_line H full dispatch (third # [fourth]) ?returned ?after
+      using straight_line_program[OF tail_dispatched tail_chained]
+      by (simp only: tails)
+    have head_count: length (caller_head a b) = Suc (length [second])
+      by (simp only: caller_head.def length.simps)
+    have tail_count: length (caller_tail c) = Suc (length [fourth])
+      by (simp only: caller_tail.def length.simps)
+    have routine_count: length scale_routine = length ?body
+      by (simp only: length_encode_instructions)
+    have linked: BranchTaken ↦[full] False ⋆
+          PC ↦[full] (address + from_natural (4 ⋅ Suc (length [second]))) ⋆ ?arrived ⊢
+        𝒲𝒫[H, machine_interp full] sequential (dispatch (call_word immediate))
+          {λ_. BranchTaken ↦[full] True ⋆ PC ↦[full] target ⋆ ?entered}
+      by (simp only: head_offset call_registers.def; rule calling)
+    have returned: BranchTaken ↦[full] False ⋆
+          PC ↦[full] (target + from_natural (4 ⋅ length ?body)) ⋆ ?returned ⊢
+        𝒲𝒫[H, machine_interp full] sequential (dispatch ?ret)
+          {λ_. BranchTaken ↦[full] True ⋆
+            PC ↦[full] (address + from_natural (4 ⋅ Suc (length [second])) + 4) ⋆ ?returned}
+      using returning
+      by (simp only: head_offset resume_offset call_registers.def returns_through.def; blast)
+    have joined: PC ↦[full] address ⋆ BranchTaken ↦[full] old ⋆
+          Code[resize address] ↦[p] (first # [second]) ⋆
+          Code[resize (address + from_natural (4 ⋅ Suc (length [second])))] ↦[p]
+                [call_word immediate] ⋆
+              Code[resize (address + from_natural (4 ⋅ Suc (length [second])) + 4)] ↦[p]
+                  (third # [fourth]) ⋆
+                Code[resize target] ↦[p] (?body ++ [?ret]) ⋆ ?before ⋆ rest ⊢
+        𝒲𝒫[H, machine_interp full] sequential
+          (a64_run dispatch (Suc (length [second])) ≫
+            (a64_call dispatch (length ?body) ≫ a64_run dispatch (Suc (length [fourth]))))
+          {λ_. PC ↦[full] (address + from_natural (4 ⋅ Suc (length [second])) + 4 +
+                  from_natural (4 ⋅ Suc (length [fourth]))) ⋆
+            BranchTaken ↦[full] False ⋆
+            Code[resize address] ↦[p] (first # [second]) ⋆
+            Code[resize (address + from_natural (4 ⋅ Suc (length [second])))] ↦[p]
+                [call_word immediate] ⋆
+            Code[resize (address + from_natural (4 ⋅ Suc (length [second])) + 4)] ↦[p]
+                (third # [fourth]) ⋆
+            Code[resize target] ↦[p] (?body ++ [?ret]) ⋆ ?after ⋆ rest}
+      by (rule wp_a64_call_block[OF aligned target_aligned exclusive heading linked routine
+        returned trailing])
+    show ?thesis
+      using joined
+      by (simp only: head_offset resume_offset exit_offset heads tails head_count tail_count
+        routine_count leaf_code.def)
+  qed
+end

@@ -1,0 +1,291 @@
+/// The gcd test: an equation of simplex rows that no integers satisfy
+/// within the bounds of its held variables.
+///
+/// Each row of a tableau is an equation $\sum_k b_k x_k = 0$ between its
+/// basic variable, with coefficient $-1$, and its nonbasic variables. The
+/// test *holds* some of its variables by their bounds $l_k \le x_k \le u_k$,
+/// both without an infinitesimal part, and calls the others *free*. Let
+/// every free variable take integer values, and let $g$ be the greatest
+/// rational of which every free coefficient is an integer multiple
+/// ([`common_divisor`]). The form $p = \sum_{k \text{ free}} (b_k / g) x_k$
+/// has integer coefficients, and the row says
+/// $g p = -\sum_{k \text{ held}} b_k x_k$. Within the bounds, the held terms
+/// sum to at least $C^- = \sum_{k \text{ held}} b_k w^-_k$ and at most
+/// $C^+ = \sum_{k \text{ held}} b_k w^+_k$, where $w^+_k$ is the upper bound
+/// of a variable with a nonnegative coefficient and the lower bound of one
+/// with a negative coefficient, and $w^-_k$ is its other bound
+/// ([`held_minimum`], [`held_maximum`]). So $p$ lies between $-C^+/g$ and
+/// $-C^-/g$, and no integers satisfy the row within the bounds when no
+/// integer lies there: when $g K + C^+ < 0$ at $K = \lfloor -C^-/g \rfloor$
+/// ([`equation_conflict`]).
+///
+/// The plain gcd test holds the *fixed* variables, whose two bounds
+/// coincide, so that $C^- = C^+ = c$ and the condition says that $-c/g$ is
+/// not an integer. The extended gcd test holds every variable with both
+/// bounds, so that the free variables are fewer and their coefficients may
+/// have a larger common divisor. Neither test subsumes the other: the plain
+/// test uses the integrality of a variable with two distinct bounds, the
+/// extended test its range. The same tests refute any equation over the
+/// simplex variables that the rows entail, such as a rational combination
+/// of rows; [`form_conflict`] tries the plain test and then the extended
+/// one.
+///
+/// The conflict refutes the bounds of the held variables by the split
+/// $p \le K$ or $p \ge K + 1$. The lower branch takes $g$ times the split,
+/// and $|b_k|$ times the upper bound of each held variable with a positive
+/// coefficient or the lower bound of one with a negative coefficient. These
+/// sum to $0 \le g K + C^+$, and $g K + C^+ < 0$. The upper branch weights
+/// the other bounds and the split $p \ge K + 1$ to
+/// $0 \le -g(K + 1) - C^-$, and $-g(K + 1) - C^- < 0$ since
+/// $K + 1 > -C^-/g$. A bound that rounding tightened enters through its
+/// split, as in [`theory@Logic.SMT.Integer.Explanation`]
+/// ([`gcd_certificate`]).
+///
+/// Branch and bound alone need not terminate on such a row: on
+/// $2x + 4y = 3$, with $x$ and $y$ unbounded integers, it splits forever,
+/// and so it does on $3x - 3y = z$ with $1 \le z \le 2$ for a rational $z$.
+/// The plain test refutes the first row at once, and the extended test the
+/// second.
+theory Logic.SMT.Integer.GCD where
+
+open import Algebra.LinearInequalities.Integer.Split
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Floor
+import Arithmetic.Rational.Order
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+open import Data.List.Basic as List
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Integer.Certificate
+open import Logic.SMT.Integer.Check
+open import Logic.SMT.Integer.Cuts
+open import Logic.SMT.Integer.Explanation
+open import Logic.SMT.Integer.Solver
+open import Logic.SMT.Linear.Atoms
+open import Logic.SMT.Linear.Bounds
+open import Logic.SMT.Linear.Rows
+open import Logic.SMT.Linear.Simplex
+open import Logic.SMT.Linear.Tableau
+open import Order.Linear
+
+/// Common divisors of rationals.
+section Common divisors
+
+/// The steps that Euclid's descent may take on two rationals before
+/// [`divisor_of`] gives up.
+def divisor_fuel : ℕ where
+  divisor_fuel = 256
+
+/// Euclid's descent on the rationals `a` and `b`, at most `fuel` steps: the
+/// greatest rational of which both are integer multiples, zero when both
+/// are zero. It replaces $(a, b)$ by $(b, a - \lfloor a / b \rfloor b)$,
+/// whose second part is smaller than $b$ in magnitude, until $b$ is zero,
+/// and answers nothing when the fuel runs out first.
+fun divisor_of : ℕ → ℚ → ℚ → maybe ℚ where
+  divisor_of Zero _ _ = Nothing |
+  divisor_of (Suc fuel) a b =
+    (if b == 0 then Just (if 0 ≤? a then a else -a)
+     else divisor_of fuel b (a - rational (floor_by_division (a ⋅ b⁻¹)) ⋅ b))
+
+/// The greatest rational of which every rational of a list is an integer
+/// multiple, zero for the empty list, or nothing when Euclid's descent runs
+/// out of fuel.
+fun common_divisor : list ℚ → maybe ℚ where
+  common_divisor [] = Just 0 |
+  common_divisor (a # rest) =
+    (case common_divisor rest of
+       Nothing ⇒ Nothing
+     | Just g ⇒ divisor_of divisor_fuel a g)
+
+/// The quotient $b / g$ of the coefficient $b$ of a term by the rational
+/// `g`, or nothing when it is not an integer; a form is divided term by
+/// term, by `traverse (divided_term g)`.
+fun divided_term : ℚ → ℕ × ℚ → maybe (ℕ × ℤ) where
+  divided_term g (j, b) =
+    (let q = b ⋅ g⁻¹ in
+     let k = floor_by_division q in
+     if rational k == q then Just (j, k) else Nothing)
+
+/// The terms of a row.
+section Row terms
+
+/// A held variable of an equation.
+data held_term
+  /// `Held b l u lower upper`: a variable with coefficient `b` in the
+  /// equation and the bounds $l \le x \le u$, neither with an infinitesimal
+  /// part, asserted by the literals `lower` and `upper`.
+  = Held ℚ ℚ ℚ ℕ ℕ
+
+/// The bounds $l \le x_j \le u$ of the variable `j` and the literals that
+/// asserted them, when `j` has both bounds and neither has an infinitesimal
+/// part.
+def standard_range : bounds → ℕ → maybe (ℚ × ℚ × ℕ × ℕ) where
+  standard_range b j =
+    (let read = (λparts. default 0 (get (parts b) j)) in
+     Maybe.bind (Code.decode (lower_code b j))
+       (λlower. Maybe.bind (Code.decode (upper_code b j))
+          (λupper.
+             if read lower_infinitesimal == 0 && read upper_infinitesimal == 0 then
+               Just (read lower_standard, read upper_standard, lower, upper)
+             else Nothing)))
+
+/// Add the term $b x_j$ of an equation to the held variables when `j` has
+/// a [`standard_range`] whose bounds coincide, or any standard range when
+/// `ranged` holds, and to the free terms otherwise.
+fun classify :
+    bool → bounds → list held_term × sparse_form ℕ ℚ → ℕ → ℚ →
+      list held_term × sparse_form ℕ ℚ where
+  classify ranged b (held, free) j a =
+    (case standard_range b j of
+       Nothing ⇒ (held, (j, a) # free)
+     | Just (l, u, lower, upper) ⇒
+         (if ranged || l == u then (Held a l u lower upper # held, free)
+          else (held, (j, a) # free)))
+
+/// The held variables and the free terms of an equation
+/// $\sum_k b_k x_k = 0$ over the simplex variables: the fixed variables
+/// held, for the plain gcd test, or every variable with both bounds held
+/// when `ranged` holds, for the extended test.
+def equation_terms :
+    bool → bounds → sparse_form ℕ ℚ → list held_term × sparse_form ℕ ℚ where
+  equation_terms ranged b terms = foldl (λsplit (j, a). classify ranged b split j a) ([], []) terms
+
+/// The fixed variables and the free terms of the equation of row `r`, in
+/// which the basic variable has coefficient $-1$.
+def row_terms : tableau → bounds → ℕ → list held_term × sparse_form ℕ ℚ where
+  row_terms t b r = equation_terms False b (row_equation t r)
+
+/// The least sum $C^- = \sum_k b_k w^-_k$ of the terms of the held
+/// variables within their bounds, with $w^-_k$ the lower bound $l_k$ when
+/// $b_k \ge 0$ and the upper bound $u_k$ otherwise. For fixed variables it
+/// is the constant $\sum_k b_k l_k$ that they contribute.
+fun held_minimum : list held_term → ℚ where
+  held_minimum [] = 0 |
+  held_minimum (Held b l u _ _ # rest) = b ⋅ (if 0 ≤? b then l else u) + held_minimum rest
+
+/// The greatest sum $C^+ = \sum_k b_k w^+_k$ of the terms of the held
+/// variables within their bounds, with $w^+_k$ the upper bound $u_k$ when
+/// $b_k \ge 0$ and the lower bound $l_k$ otherwise.
+fun held_maximum : list held_term → ℚ where
+  held_maximum [] = 0 |
+  held_maximum (Held b l u _ _ # rest) = b ⋅ (if 0 ≤? b then u else l) + held_maximum rest
+
+/// The literals that asserted the bounds of the held variables, the lower
+/// before the upper of each, in order.
+fun held_literals : list held_term → list ℕ where
+  held_literals [] = [] |
+  held_literals (Held _ _ _ lower upper # rest) = lower # upper # held_literals rest
+
+/// The certificate.
+section Certificate
+
+/// The weights of the bounds of the held variables at the positions
+/// `positions`, a lower and an upper position for each, in the leaf of one
+/// branch of the split. The lower branch weights the upper bound of a
+/// variable with a positive coefficient $b$ and the lower bound of one with
+/// a negative coefficient by $|b|$; the upper branch, when `above` holds,
+/// weights the other bounds.
+fun held_weights : bool → list held_term → list ℕ → list (ℚ × ℕ) where
+  held_weights _ [] _ = [] |
+  held_weights _ (_ # _) [] = [] |
+  held_weights _ (_ # _) [_] = [] |
+  held_weights above (Held b _ _ _ _ # rest) (i # j # positions) =
+    (let positive = 0 ≤? b in
+     let w = (if positive then b else -b) in
+     let k = (if above then (if positive then i else j) else (if positive then j else i)) in
+     (w, k) # held_weights above rest positions)
+
+/// The branch tree refuting the bounds of the held variables `held` of an
+/// equation whose free terms are $g$ times the integer form `p`, when those
+/// bounds confine $p$ strictly between `k` and $k + 1$. Its hypotheses are
+/// the literals of [`held_literals`] in order: the splits of the rounded
+/// bounds, then the split of $p$ at $k$, with one leaf in each branch.
+def gcd_certificate :
+    atoms → array bool → ℚ → sparse_form ℕ ℤ → ℤ → list held_term → branch_tree where
+  gcd_certificate m flags g p k held =
+    (let literals = held_literals held in
+     let (positions, splits) = roundings m flags (List.length literals) 0 literals in
+     let h = List.length literals + List.length splits in
+     let below = Leaf ((g, h) # held_weights False held positions) in
+     let above = Leaf ((g, h) # held_weights True held positions) in
+     wrapped splits (Split p k below above))
+
+/// The test.
+section Test
+
+/// The free terms `free` of an equation as $g$ times an integer form $p$,
+/// for the greatest rational $g$ of which their coefficients are integer
+/// multiples, as the pair $(g, p)$: when the integer flags `flags` mark
+/// every free variable integral and $g$ is not zero, so that $g$ is
+/// positive.
+def free_quotient : array bool → sparse_form ℕ ℚ → maybe (ℚ × sparse_form ℕ ℤ) where
+  free_quotient flags free =
+    (if notb (allb (λ(j, _). default False (get flags j)) free) then Nothing
+     else
+       (case common_divisor [b | (_, b) ← free] of
+          Nothing ⇒ Nothing
+        | Just g ⇒
+            (if g == 0 then Nothing
+             else
+               (case traverse (divided_term g) free of
+                  Nothing ⇒ Nothing
+                | Just p ⇒ Just (g, p)))))
+
+/// The gcd conflict of an equation with the held variables `held` and the
+/// free terms `free`: the literals that asserted the bounds of the held
+/// variables, and the branch tree refuting them. There is one when the
+/// free terms are $g p$ for a positive rational $g$ and an integer form $p$
+/// over integral variables ([`free_quotient`]), and $g K + C^+ < 0$ at
+/// $K = \lfloor -C^-/g \rfloor$ for the least and greatest sums $C^-$ and
+/// $C^+$ of the held terms: no integer lies between $-C^+/g$ and $-C^-/g$.
+def equation_conflict :
+    arithmetic → list held_term → sparse_form ℕ ℚ → maybe (list ℕ × branch_tree) where
+  equation_conflict a held free =
+    (let flags = integer_flags a in
+     case free_quotient flags free of
+       Nothing ⇒ Nothing
+     | Just (g, p) ⇒
+         (let k = floor_by_division (-(held_minimum held) ⋅ g⁻¹) in
+          if g ⋅ rational k + held_maximum held <? 0 then
+            Just (held_literals held, gcd_certificate (bound_atoms a) flags g p k held)
+          else Nothing))
+
+/// The gcd conflict of an equation $\sum_k b_k x_k = 0$ over the simplex
+/// variables: by the plain gcd test, which holds its fixed variables, or
+/// else by the extended test, which holds every variable with both bounds
+/// ([`equation_terms`]).
+def form_conflict : arithmetic → sparse_form ℕ ℚ → maybe (list ℕ × branch_tree) where
+  form_conflict a terms =
+    (let b = limits (engine a) in
+     let (fixed, free) = equation_terms False b terms in
+     case equation_conflict a fixed free of
+       Nothing ⇒
+         (let (held, rest) = equation_terms True b terms in
+          equation_conflict a held rest)
+     | found ⇒ found)
+
+/// The gcd conflict of row `r`, as [`form_conflict`] gives it for the
+/// row's equation.
+def row_conflict : arithmetic → ℕ → maybe (list ℕ × branch_tree) where
+  row_conflict a r = form_conflict a (row_equation (table (engine a)) r)
+
+/// The first gcd conflict among the rows from `r`, at most `remaining` of
+/// them.
+fun conflict_from : arithmetic → ℕ → ℕ → maybe (list ℕ × branch_tree) where
+  conflict_from _ _ Zero = Nothing |
+  conflict_from a r (Suc remaining) =
+    (case row_conflict a r of
+       Nothing ⇒ conflict_from a (Suc r) remaining
+     | Just c ⇒ Just c)
+
+/// The first gcd conflict among the rows of the solver's tableau.
+def gcd_conflict : arithmetic → maybe (list ℕ × branch_tree) where
+  gcd_conflict a = conflict_from a 0 (row_count (table (engine a)))

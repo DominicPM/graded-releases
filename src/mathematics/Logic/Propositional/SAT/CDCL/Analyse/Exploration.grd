@@ -1,0 +1,655 @@
+/// Clause minimisation preserves the justification of a conflict cut.
+///
+/// An exploration may fail after marking some variables as removable.
+/// Every such mark already has a complete reason. Earlier frames may
+/// use a pending child as well, but cannot mark their own variables
+/// until that child has returned successfully.
+theory Logic.Propositional.SAT.CDCL.Analyse.Exploration where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Asserting
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Marks
+open import Logic.Propositional.SAT.CDCL.Analyse.Minimise
+open import Logic.Propositional.SAT.CDCL.Analyse.Reachability
+open import Logic.Propositional.SAT.CDCL.Analyse.Support
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+section Partially read reasons
+
+/// The first `k` literals of the reason for `v`, apart from the pivot,
+/// have variables in `P`.
+def read_reason : solver τ γ → (ℕ → prop) → ℕ → ℕ → ℕ → prop where
+  read_reason s P v r k =
+    level_of s v ≠ level s ∧ r = reason_of s v ∧ 2 ≤ r ∧
+    ∀i < k. i < Arena.size (arena s) r ⇒
+      let u = variable (Arena.literal (arena s) r i) in u ≠ v ⇒ P u
+
+/// A new reason has no obligations until its first literal is read.
+lemma read_reason_start:
+  assumes apart: level_of s v ≠ level s
+      and clause: 2 ≤ reason_of s v
+    shows read_reason s P v (reason_of s v) 0
+using apart clause
+by (simp add: read_reason.def)
+
+/// Every reason read with one set of variables can also use a larger set.
+lemma read_reason_larger:
+  assumes read: read_reason s P v r k
+      and larger: ∀u. P u ⇒ Q u
+    shows read_reason s Q v r k
+using read larger
+by (auto simp: read_reason.def let_in.def)
+
+/// Reading a literal advances the cursor once its variable is available
+/// or the literal is the pivot.
+lemma read_reason_step:
+  assumes read: read_reason s P v r k
+      and next_literal: variable (Arena.literal (arena s) r k) = v ∨
+        P (variable (Arena.literal (arena s) r k))
+    shows read_reason s P v r (Suc k)
+proof -
+  have split: i = k ∨ i < k if i < Suc k for i
+    using that
+    by omega
+  show ?thesis
+    using read next_literal split
+    by (auto simp: read_reason.def let_in.def)
+qed
+
+/// Finishing a reason provides the local justification for removal.
+lemma read_reason_end:
+  assumes read: read_reason s P v r k
+      and done: Arena.size (arena s) r ≤ k
+    shows backed s P v
+proof -
+  have named: r = reason_of s v
+      and clause: 2 ≤ r
+    using read
+    by (auto simp: read_reason.def)
+  have available: P (variable l)
+      if member: l ∈ Arena.literals (arena s) r
+     and other: variable l ≠ v for l
+  proof -
+    obtain i where inside: i < Arena.size (arena s) r
+               and literal: l = Arena.literal (arena s) r i
+      using member member_literals
+      by blast
+    have before: i < k
+      using inside done
+      by omega
+    show ?thesis
+      using read inside before literal other
+      by (simp add: read_reason.def let_in.def)
+  qed
+  show ?thesis
+    using named clause available
+    by (auto simp: backed.def)
+qed
+
+/// Each suspended frame may count its immediate child among its
+/// available variables. The oldest frame is exploring `target`.
+fun suspended : solver τ γ → Array.array ℕ → ℕ → list (ℕ × ℕ × ℕ) → ℕ → prop where
+  suspended s ms child [] target = (child = target) |
+  suspended s ms child ((v, r, k) # fs) target =
+    read_reason s (λu. linked s ms u ∨ u = child) v r k ∧ suspended s ms v fs target
+
+/// Extending the marks preserves the obligations of suspended frames.
+lemma suspended_larger:
+  assumes stack: suspended s ms child fs target
+      and larger: ∀u. linked s ms u ⇒ linked s ns u
+    shows suspended s ns child fs target
+using stack
+proof (induct fs arbitrary: child)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons f rest w)
+  obtain v r k where named: f = (v, r, k)
+    by (cases f) auto
+  have current: read_reason s (λu. linked s ms u ∨ u = w) v r k
+      and waiting: suspended s ms v rest target
+    using named Cons.prems
+    by auto
+  have extended: ∀u. linked s ms u ∨ u = w ⇒ linked s ns u ∨ u = w
+    using larger
+    by auto
+  show ?case
+    using named read_reason_larger[OF current extended] Cons.IH[OF waiting]
+    by simp
+qed
+
+/// A completed child discharges the extra obligation of its parent.
+lemma resume_read:
+  assumes current: read_reason s (λu. linked s ms u ∨ u = child) v r k
+      and larger: ∀u. linked s ms u ⇒ linked s ns u
+      and ready: linked s ns child
+    shows read_reason s (linked s ns) v r k
+proof -
+  have extended: ∀u. linked s ms u ∨ u = child ⇒ linked s ns u
+    using larger ready
+    by auto
+  show ?thesis
+    by (rule read_reason_larger[OF current extended])
+qed
+
+/// A failed branch does not create or lose links when marking the
+/// waiting frames as poisoned.
+lemma poison_frames_extends:
+  assumes tracked: marks_tracked ks ms
+      and poisoned: poison_frames fs ms t = (ns, t')
+    shows extends_support s ms ns
+using tracked poisoned
+proof (induct fs arbitrary: ms t)
+  case Nil
+  then show ?case
+    by (auto simp: extends_support_refl)
+next
+  case (Cons frame rest ms1 t1)
+  obtain v r k where split: frame = (v, r, k)
+    by (cases frame) auto
+  obtain m2 t2 where written: note ms1 t1 v poison = (m2, t2)
+    by (cases (note ms1 t1 v poison)) auto
+  have named: poison = seen ∨ poison = removable ∨ poison = poison
+    by simp
+  have tracked_1: marks_tracked ks ms1
+    using Cons.prems
+    by simp
+  have tracked_2: marks_tracked ks m2
+    by (rule note_tracked[OF tracked_1 named written])
+  have onward: poison_frames rest m2 t2 = (ns, t')
+    using Cons.prems split written
+    by simp
+  show ?case
+    by (rule extends_support_transitive[OF poison_extends[OF tracked_1 written] Cons.IH[OF tracked_2 onward]])
+qed
+
+/// Finishing a reason marks its variable as removable. The reason
+/// cannot be nonzero outside the recorded variable range.
+lemma removable_link:
+  assumes recorded: levels_recorded s
+      and room: variables s ≤ Array.length ms
+      and tracked: marks_tracked ks ms
+      and read: read_reason s (linked s ms) v r k
+      and done: Arena.size (arena s) r ≤ k
+      and written: note ms t v removable = (ns, t')
+    shows linked s ns v ∧ extends_support s ms ns ∧ backed s (linked s ns) v
+proof -
+  have apart: level_of s v ≠ level s
+      and clause: 2 ≤ reason_of s v
+    using read
+    by (auto simp: read_reason.def)
+  have nonzero: reason_of s v ≠ 0
+    using clause
+    by omega
+  have within: v < Array.length ms
+    using reason_variable_below[OF recorded nonzero] room
+    by omega
+  have low: mark_of ms v < visited
+    using tracked
+    by (simp add: marks_tracked.def)
+  have marked: ns = Array.set ms v (flag (mark_of ms v) removable)
+    using written
+    by (simp add: note.def let_in.def)
+  have same: mark_of ns v = flag (mark_of ms v) removable
+    using marked within
+    by (simp add: mark_of.def)
+  have linked_v: linked s ns v
+    using apart same minimisation_bits[OF low]
+    by (simp add: linked.def)
+  have supported: backed s (linked s ms) v
+    by (rule read_reason_end[OF read done])
+  have larger: extends_support s ms ns
+    by (rule removable_extends[OF tracked supported written])
+  have monotone: ∀u. linked s ms u ⇒ linked s ns u
+    by (rule extends_links[OF larger])
+  show ?thesis
+    using linked_v larger backed_larger[OF supported monotone]
+    by simp
+qed
+
+/// A standing test returning zero opens a reason. The suspended
+/// parent may use the variable whose reason is being opened.
+lemma descend_read:
+  assumes read: read_reason s (linked s ms) v r k
+      and waiting: suspended s ms v fs target
+      and named: variable (Arena.literal (arena s) r k) = u
+      and first: standing (level s) stamp limit (levels s) (reasons s) (positions s)
+        stamps firsts ms u depth ≠ 1
+      and second: standing (level s) stamp limit (levels s) (reasons s) (positions s)
+        stamps firsts ms u depth ≠ 2
+    shows read_reason s (linked s ms) u (reason_of s u) 0 ∧
+      suspended s ms u ((v, r, Suc k) # fs) target
+proof -
+  let ?P = λw. linked s ms w ∨ w = u
+  have larger: ∀w. linked s ms w ⇒ ?P w
+    by auto
+  have extra: variable (Arena.literal (arena s) r k) = v ∨ ?P (variable (Arena.literal (arena s) r k))
+    using named
+    by simp
+  have parent: read_reason s ?P v r (Suc k)
+    by (rule read_reason_step[OF read_reason_larger[OF read larger] extra])
+  have apart: level_of s u ≠ level s
+      and clause: 2 ≤ reason_of s u
+    using standing_clause[OF first second]
+    by auto
+  have child: read_reason s (linked s ms) u (reason_of s u) 0
+    by (rule read_reason_start[OF apart clause])
+  show ?thesis
+    using parent waiting child
+    by simp
+qed
+
+/// Each mark added by a recursive call has a justification. Success
+/// also links and justifies the variable at the bottom of the stack.
+def exploration_result : solver τ γ → Array.array ℕ → Array.array ℕ → ℕ → bool → prop where
+  exploration_result s ms ns target found =
+    extends_support s ms ns ∧ (found = True ⇒ linked s ns target ∧ backed s (linked s ns) target)
+
+/// Once one variable is justified, the other frames can finish with
+/// the enlarged set of links.
+lemma exploration_continue:
+  assumes first: extends_support s ms ps
+      and later: exploration_result s ps ns target found
+    shows exploration_result s ms ns target found
+using first later
+by (auto simp: exploration_result.def intro: extends_support_transitive)
+
+/// Reading a literal either supplies it immediately, opens a new
+/// reason or stops the exploration with a negative answer.
+lemma explore_read_support:
+  assumes tracked: marks_tracked ks ms
+      and current: read_reason s (linked s ms) v r k
+      and waiting: suspended s ms v frames target
+      and test: (k <? Arena.size (arena s) r) = True
+      and later: ∀v1 r1 k1 e1 fr1. read_reason s (linked s ms) v1 r1 k1 ⇒
+        suspended s ms v1 fr1 target ⇒
+        explore fuel (level s) st limit (arena s) (levels s) (reasons s) (positions s)
+          stamps firsts v1 r1 k1 e1 fr1 ms t = (ns, t', found) ⇒
+          exploration_result s ms ns target found
+      and result: explore (Suc fuel) (level s) st limit (arena s) (levels s) (reasons s)
+        (positions s) stamps firsts v r k e frames ms t = (ns, t', found)
+    shows exploration_result s ms ns target found
+proof -
+  let ?u = variable (Arena.literal (arena s) r k)
+  let ?j = standing (level s) st limit (levels s) (reasons s) (positions s)
+    stamps firsts ms ?u (Suc e)
+  let ?call = explore fuel (level s) st limit (arena s) (levels s) (reasons s) (positions s)
+    stamps firsts
+  have move: ?thesis
+      if available: ?u = v ∨ linked s ms ?u
+     and onward: ?call v r (Suc k) e frames ms t = (ns, t', found)
+    using later read_reason_step[OF current available] waiting onward
+    by blast
+  show ?thesis
+  proof (cases (?u = v))
+    case True
+    have onward: ?call v r (Suc k) e frames ms t = (ns, t', found)
+      using test True result
+      by simp
+    show ?thesis
+      using move True onward
+      by blast
+  next
+    case False
+    have other: (?u == v) = False
+      using False
+      by simp
+    show ?thesis
+    proof (cases (?j = 1))
+      case True
+      have onward: ?call v r (Suc k) e frames ms t = (ns, t', found)
+        using test other True result
+        by simp
+      show ?thesis
+        using move standing_linked[OF True] onward
+        by blast
+    next
+      case False
+      have uncertain: (?j == 1) = False
+        using False
+        by simp
+      show ?thesis
+      proof (cases (?j = 2))
+        case True
+        obtain m2 t2 where poisoned: poison_frames ((v, r, k) # frames) ms t = (m2, t2)
+          by (cases (poison_frames ((v, r, k) # frames) ms t)) auto
+        have same: ns = m2
+            and failed: found = False
+          using test other uncertain True result poisoned
+          by simp
+        have links: extends_support s ms m2
+          by (rule poison_frames_extends[OF tracked poisoned])
+        show ?thesis
+          using same failed links
+          by (simp add: exploration_result.def)
+      next
+        case False
+        have unresolved: (?j == 2) = False
+          using False
+          by simp
+        have first: ?j ≠ 1
+            and second: ?j ≠ 2
+          using uncertain unresolved
+          by simp
+        have named: variable (Arena.literal (arena s) r k) = ?u
+          by simp
+        have child: read_reason s (linked s ms) ?u (reason_of s ?u) 0
+            and stack: suspended s ms ?u ((v, r, Suc k) # frames) target
+          using descend_read[OF current waiting named first second]
+          by auto
+        have onward: ?call ?u (reason_of s ?u) 0 (Suc e) ((v, r, Suc k) # frames) ms t =
+            (ns, t', found)
+          using test other uncertain unresolved result
+          by (simp add: reason_of.def)
+        show ?thesis
+          using later child stack onward
+          by blast
+      qed
+    qed
+  qed
+qed
+
+/// Minimisation records a variable as removable only after reading
+/// its whole reason. A failed exploration keeps the justifications of
+/// variables it has already completed.
+theorem explore_support:
+  assumes recorded: levels_recorded s
+      and room: variables s ≤ Array.length ms
+      and tracked: marks_tracked ks ms
+      and current: read_reason s (linked s ms) v r k
+      and waiting: suspended s ms v frames target
+      and result: explore fuel (level s) st limit (arena s) (levels s) (reasons s)
+        (positions s) stamps firsts v r k e frames ms t = (ns, t', found)
+    shows exploration_result s ms ns target found
+using room tracked current waiting result
+proof (induct fuel arbitrary: v r k e frames ms t)
+  case (Zero v1 r1 k1 e1 frames1 ms1 t1)
+  then show ?case
+    by (simp add: exploration_result.def extends_support_refl)
+next
+  case (Suc fuel1 v1 r1 k1 e1 frames1 ms1 t1)
+  let ?call = explore fuel1 (level s) st limit (arena s) (levels s) (reasons s)
+    (positions s) stamps firsts
+  have space: variables s ≤ Array.length ms1
+      and tracked_1: marks_tracked ks ms1
+      and read: read_reason s (linked s ms1) v1 r1 k1
+      and stack: suspended s ms1 v1 frames1 target
+      and run: explore (Suc fuel1) (level s) st limit (arena s) (levels s) (reasons s)
+        (positions s) stamps firsts v1 r1 k1 e1 frames1 ms1 t1 = (ns, t', found)
+    using Suc.prems
+    by auto
+  show ?case
+  proof (cases (k1 <? Arena.size (arena s) r1))
+    case True
+    have later: ∀w q j depth rest. read_reason s (linked s ms1) w q j ⇒
+        suspended s ms1 w rest target ⇒ ?call w q j depth rest ms1 t1 = (ns, t', found) ⇒
+        exploration_result s ms1 ns target found
+      using Suc.IH[OF space tracked_1]
+      by blast
+    show ?thesis
+      by (rule explore_read_support[OF tracked_1 read stack True later run])
+  next
+    case False
+    have done: Arena.size (arena s) r1 ≤ k1
+      using False
+      by simp
+    obtain m2 t2 where written: note ms1 t1 v1 removable = (m2, t2)
+      by (cases (note ms1 t1 v1 removable)) auto
+    have linked_v: linked s m2 v1
+        and extended: extends_support s ms1 m2
+        and justified: backed s (linked s m2) v1
+      using removable_link[OF recorded space tracked_1 read done written]
+      by auto
+    show ?thesis
+    proof (cases frames1)
+      case Nil
+      have oldest: v1 = target
+        using stack Nil
+        by simp
+      have final: m2 = ns
+        using run False Nil written
+        by simp
+      show ?thesis
+        using final oldest extended linked_v justified
+        by (simp add: exploration_result.def)
+    next
+      case (Cons frame rest)
+      obtain w q j where split: frame = (w, q, j)
+        by (cases frame) auto
+      have onward: ?call w q j (e1 - 1) rest m2 t2 = (ns, t', found)
+        using False written Cons split run
+        by simp
+      have partial: read_reason s (λu. linked s ms1 u ∨ u = v1) w q j
+          and suspended_1: suspended s ms1 w rest target
+        using stack Cons split
+        by auto
+      have larger: ∀u. linked s ms1 u ⇒ linked s m2 u
+        by (rule extends_links[OF extended])
+      have parent: read_reason s (linked s m2) w q j
+        by (rule resume_read[OF partial larger linked_v])
+      have remaining: suspended s m2 w rest target
+        by (rule suspended_larger[OF suspended_1 larger])
+      have marked: m2 = Array.set ms1 v1 (flag (mark_of ms1 v1) removable)
+        using written
+        by (simp add: note.def let_in.def)
+      have room_2: variables s ≤ Array.length m2
+        using space marked
+        by simp
+      have named: removable = seen ∨ removable = removable ∨ removable = poison
+        by simp
+      have tracked_2: marks_tracked ks m2
+        by (rule note_tracked[OF tracked_1 named written])
+      have rest_result: exploration_result s m2 ns target found
+        by (rule Suc.IH[OF room_2 tracked_2 parent remaining onward])
+      show ?thesis
+        by (rule exploration_continue[OF extended rest_result])
+    qed
+  qed
+qed
+
+/// If minimisation decides that a literal is redundant, the enlarged
+/// set of links justifies it without assuming the literal itself.
+lemma redundant_support:
+  assumes recorded: levels_recorded s
+      and room: variables s ≤ Array.length ms
+      and tracked: marks_tracked ks ms
+      and lower: level_of s v < level s
+      and tested: redundant fuel (level s) st limit (arena s) (levels s) (reasons s)
+        (positions s) stamps sizes firsts v ms t = (ns, t', found)
+    shows exploration_result s ms ns v found
+proof -
+  let ?lv = level_of s v
+  let ?r = reason_of s v
+  let ?p = position_of s v
+  let ?c = default 0 (Array.get sizes ?lv)
+  let ?first = default 0 (Array.get firsts ?lv)
+  show ?thesis
+  proof (cases (?r ≤? 1 || ?c <? 2 || ?p ≤? ?first))
+    case True
+    have ns = ms ∧ found = False
+      using tested True
+      by (auto simp: redundant.def level_of.def reason_of.def position_of.def let_in.def)
+    then show ?thesis
+      by (simp add: exploration_result.def extends_support_refl)
+  next
+    case False
+    have apart: ?lv ≠ level s
+      using lower
+      by omega
+    have large: (?r ≤? 1) = False
+      using False
+      by (cases (?r ≤? 1)) auto
+    have clause: 2 ≤ ?r
+      using large
+      by (simp; omega)
+    have read: read_reason s (linked s ms) v ?r 0
+      by (rule read_reason_start[OF apart clause])
+    have waiting: suspended s ms v [] v
+      by simp
+    have result: explore fuel (level s) st limit (arena s) (levels s) (reasons s)
+        (positions s) stamps firsts v ?r 0 0 [] ms t = (ns, t', found)
+      using tested False
+      by (auto simp: redundant.def level_of.def reason_of.def position_of.def let_in.def)
+    show ?thesis
+      by (rule explore_support[OF recorded room tracked read waiting result])
+  qed
+qed
+
+/// The test for each discarded literal supplies a justification. A
+/// negative answer keeps the literal itself, even when the test has
+/// marked variables of a smaller reason as removable.
+lemma drop_support:
+  assumes recorded: levels_recorded s
+      and room: variables s ≤ Array.length ms
+      and tracked: marks_tracked ks ms
+      and lower: ∀l. l ∈ ls ⇒ level_of s (variable l) < level s
+      and prior: supports s (linked s ms) (ls ++ uip # reverse acc)
+      and dropped: drop_redundant ls fuel (level s) st limit (arena s) (levels s) (reasons s)
+        (positions s) stamps sizes firsts ms ts acc = (ns, ts', out)
+    shows supports s (linked s ns) (uip # out)
+using room tracked lower prior dropped
+proof (induct ls arbitrary: ms ts acc)
+  case (Nil ms1 ts1 acc1)
+  then show ?case
+    by auto
+next
+  case (Cons l rest ms1 ts1 acc1)
+  let ?test = redundant fuel (level s) st limit (arena s) (levels s) (reasons s)
+    (positions s) stamps sizes firsts (variable l) ms1 ts1
+  let ?later = drop_redundant rest fuel (level s) st limit (arena s) (levels s) (reasons s)
+    (positions s) stamps sizes firsts
+  obtain m t implied where tested: ?test = (m, t, implied)
+    by (cases ?test) auto
+  have space: variables s ≤ Array.length ms1
+      and tracked_1: marks_tracked ks ms1
+      and below: level_of s (variable l) < level s
+      and later: ∀q. q ∈ rest ⇒ level_of s (variable q) < level s
+      and support: supports s (linked s ms1) (l # (rest ++ uip # reverse acc1))
+    using Cons.prems
+    by auto
+  have extended: extends_support s ms1 m
+      and justified: implied = True ⇒ backed s (linked s m) (variable l)
+    using redundant_support[OF recorded space tracked_1 below tested]
+    by (auto simp: exploration_result.def)
+  have space_2: variables s ≤ Array.length m
+    using redundant_keeps_seen[OF tested] space
+    by (simp add: keeps_seen.def)
+  have tracked_2: marks_tracked ks m
+    by (rule redundant_tracked[OF tracked_1 tested])
+  have enlarged: supports s (linked s m) (l # (rest ++ uip # reverse acc1))
+    by (rule supports_extension[OF support extended])
+  show ?case
+  proof (cases implied)
+    case True
+    have reason: backed s (linked s m) (variable l)
+      using True justified
+      by simp
+    have remaining: supports s (linked s m) (rest ++ uip # reverse acc1)
+      by (rule supports_drop[OF enlarged reason])
+    have onward: ?later m t acc1 = (ns, ts', out)
+      using Cons.prems tested True
+      by simp
+    show ?thesis
+      by (rule Cons.IH[OF space_2 tracked_2 later remaining onward])
+  next
+    case False
+    have included: ∀x. x ∈ l # (rest ++ uip # reverse acc1) ⇒ x ∈ rest ++ uip # reverse (l # acc1)
+      by (auto simp: member_append)
+    have remaining: supports s (linked s m) (rest ++ uip # reverse (l # acc1))
+      by (rule supports_reorder[OF enlarged included])
+    have onward: ?later m t (l # acc1) = (ns, ts', out)
+      using Cons.prems tested False
+      by simp
+    show ?thesis
+      by (rule Cons.IH[OF space_2 tracked_2 later remaining onward])
+  qed
+qed
+
+/// Minimisation preserves support for the seen variables of lower
+/// levels, together with any variables found removable while shrinking.
+theorem minimise_support:
+  assumes recorded: levels_recorded s
+      and room: variables s ≤ Array.length (marks s)
+      and tracked: marks_tracked ks (marks s)
+      and lower: ∀l. l ∈ ls ⇒ level_of s (variable l) < level s
+      and prior: supports s (linked s (marks s)) (uip # ls)
+      and minimised: minimise s (uip # ls) = (t, clause)
+    shows supports s (linked s (marks t)) clause
+proof -
+  let ?fuel = Arena.limit (arena s) + 2 ⋅ variables s + 2
+  let ?stamp = Suc (conflicts (counts s))
+  let ?limit = minimise_depth (parameters s)
+  let ?call = drop_redundant ls ?fuel (level s) ?stamp ?limit (arena s) (levels s) (reasons s)
+    (positions s) (level_stamps s) (level_counts s) (level_firsts s) (marks s) (touched s) []
+  obtain ns ts out where dropped: ?call = (ns, ts, out)
+    by (cases ?call) auto
+  have included: ∀x. x ∈ uip # ls ⇒ x ∈ ls ++ uip # reverse []
+    by (auto simp: member_append)
+  have start: supports s (linked s (marks s)) (ls ++ uip # reverse [])
+    by (rule supports_reorder[OF prior included])
+  have final: supports s (linked s ns) (uip # out)
+    by (rule drop_support[OF recorded room tracked lower start dropped])
+  have named: t = with_analysis ns ts (level_stamps s) (level_counts s) (level_firsts s) s ∧
+      clause = uip # out
+    using dropped minimised
+    by (simp add: minimise.def)
+  show ?thesis
+    using named final
+    by (simp add: with_analysis.def)
+qed
+
+/// The reduced clause still cuts off the conflict. Recover the
+/// discarded variables in trail order from the links that remain
+/// after minimisation.
+theorem minimise_cut:
+  assumes valid: trail_invariant s
+      and room: variables s ≤ Array.length (marks s)
+      and tracked: marks_tracked ks (marks s)
+      and asserted: asserting s (level s) uip ls
+      and marked: all_seen (marks s) ls
+      and prior: supports s (linked s (marks s)) (uip # ls)
+      and cut: cuts_conflict s c (uip # ls)
+      and minimised: minimise s (uip # ls) = (t, clause)
+    shows cuts_conflict s c clause
+proof -
+  have recorded: levels_recorded s
+    using valid
+    by (simp add: trail_invariant.def)
+  have lower: ∀l. l ∈ ls ⇒ level_of s (variable l) < level s
+    using asserted
+    by (auto simp: asserting.def)
+  obtain rest where named: clause = uip # rest
+    using minimise_asserting[OF asserted minimised]
+    by blast
+  have support: supports s (linked s (marks t)) (uip # rest)
+    using minimise_support[OF recorded room tracked lower prior minimised] named
+    by simp
+  have after: all_seen (marks t) ls
+    using marked minimise_keeps_seen[OF minimised]
+    by (auto simp: all_seen.def keeps_seen.def)
+  have required: ∀l. l ∈ ls ⇒ linked s (marks t) (variable l)
+    by (rule linked_asserting[OF asserted after])
+  show ?thesis
+    using named supported_cut[OF valid asserted cut support required]
+    by simp
+qed

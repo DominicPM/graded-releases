@@ -1,0 +1,569 @@
+/// Deriving the implications used in substitution.
+///
+/// A successful probe records compatible pairs before backtracking.
+/// A failed probe may extend the root trail instead. In either case
+/// all earlier assignments and the clauses needed for model recovery
+/// remain available.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Derivation where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Chain
+open import Logic.Propositional.SAT.CDCL.Analyse.Counters
+open import Logic.Propositional.SAT.CDCL.Analyse.Frame
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Basic as Probe
+open import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Probe.Retention
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Projection
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Frame
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Saturation
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.Search.Explanations
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Propagation
+open import Logic.Propositional.SAT.CDCL.Search.Retention
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Frame
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+/// Recording a chain consumes no trail entries and does not touch the
+/// reconstruction stack or the inconsistency flag.
+def preserves_probe : solver τ γ → solver τ γ → prop where
+  preserves_probe u t =
+    keeps_engine u t ∧ propagated u = propagated t ∧ extension u = extension t ∧
+      inconsistent u = inconsistent t
+
+/// Recording successive chains preserves the same state.
+lemma preserves_probe_transitive:
+  assumes first: preserves_probe u s
+      and second: preserves_probe v u
+    shows preserves_probe v s
+using first second keeps_engine_transitive[of u s v]
+by (auto simp: preserves_probe.def)
+
+/// Clearing the temporary analysis marks leaves the probe intact.
+lemma cleared_probe:
+  assumes chained: chain (keep_clause u ls) c = (v, hints, found)
+    shows preserves_probe (clear_analysis v) u
+proof -
+  have first: keeps_engine v u
+    by (rule keeps_engine_transitive[OF keep_clause_keeps chain_keeps[OF chained]])
+  have same: keeps_engine (clear_analysis v) u
+    by (rule keeps_engine_transitive[OF first keeps_engine_clear_analysis])
+  show ?thesis
+    using same cleared_chain_cursor[OF chained] chain_counters[of (keep_clause u ls) c]
+      chain_inconsistent[of (keep_clause u ls) c] chained
+    by (simp add: preserves_probe.def)
+qed
+
+/// The implication scan writes proofs and identifiers but does not
+/// change which clauses were propagated or which literals hold.
+lemma derive_from_preserves:
+  shows preserves_probe (fst (Basic.derive_from k component r t ids p)) t
+proof (induct k arbitrary: t ids p)
+  case Zero
+  show ?case
+    by (simp add: preserves_probe.def keeps_engine.def)
+next
+  case (Suc j u recorded q)
+  let ?m = trail_at u q
+  let ?c = reason_of u (variable ?m)
+  show ?case
+  proof (cases (?m == r || notb (representative_pair u component ?m r) || ?c ≤? 1))
+    case True
+    show ?thesis
+      using True Suc.IH[of u recorded (Suc q)]
+      by simp
+  next
+    case False
+    note opened = False
+    let ?binary = [?m; complement r]
+    obtain v hs found where chained: chain (keep_clause u ?binary) ?c = (v, hs, found)
+      by (cases (chain (keep_clause u ?binary) ?c); auto)
+    let ?w = clear_analysis v
+    have same: preserves_probe ?w u
+      by (rule cleared_probe[OF chained])
+    show ?thesis
+    proof (cases found)
+      case False
+      show ?thesis
+        using opened False chained
+          preserves_probe_transitive[OF same Suc.IH[of ?w recorded (Suc q)]]
+        by simp
+    next
+      case True
+      let ?i = next_id ?w
+      let ?x = with_next_id (Suc ?i) (with_log (Proof.add_derived (log ?w) ?i ?binary hs) ?w)
+      let ?new = Array.set recorded (complement ?m) (Suc ?i)
+      have unchanged: preserves_probe ?x u
+        using same
+        by (simp add: preserves_probe.def keeps_engine.def)
+      show ?thesis
+        using opened True chained
+          preserves_probe_transitive[OF unchanged Suc.IH[of ?x ?new (Suc q)]]
+        by simp
+    qed
+  qed
+qed
+
+/// Every original assignment is still on the trail. A new root unit may
+/// have been appended, and only checked pairs may have entered the table.
+def derived_pairs : solver τ γ → Array.array ℕ → solver τ γ → Array.array ℕ → prop where
+  derived_pairs s component t ids =
+    round_keeps t s ∧ level t = 0 ∧ inconsistent t = False ∧ retained s t ∧
+    propagated t = assigned t ∧ assigned s ≤ assigned t ∧
+    (∀i < assigned s. trail_at t i = trail_at s i) ∧ valid_implications s component ids
+
+/// The initial engine has an empty table and keeps its entire trail.
+lemma initial_pairs:
+  assumes ready: search_invariant s
+      and root: level s = 0
+      and fixed: fixed s = assigned s
+      and clear: inconsistent s = False
+      and bounds: scan_bounds s
+      and previous: propagation_ready s
+      and done: propagated s = assigned s
+    shows derived_pairs s component s (Array.make n 0)
+proof -
+  have rooted: root_fixed s
+    using fixed root
+    by (simp add: root_fixed.def)
+  have unchanged: retained s s
+    by (rule retained_keeps[OF bounds previous]) (simp add: keeps_engine.def)
+  show ?thesis
+    using round_keeps_start[OF ready rooted] root clear unchanged done
+    by (simp add: derived_pairs.def empty_implications)
+qed
+
+/// Composing a probe with the earlier passes preserves the prefix from
+/// the start of the entire round.
+lemma extend_pairs:
+  assumes previous: derived_pairs s component t ids
+      and frame: round_keeps v s
+      and root: level v = 0
+      and clear: inconsistent v = False
+      and kept: retained t v
+      and done: propagated v = assigned v
+      and count: assigned t ≤ assigned v
+      and prefix: ∀i < assigned t. trail_at v i = trail_at t i
+      and valid: valid_implications s component table
+    shows derived_pairs s component v table
+proof -
+  have before: retained s t
+      and size: assigned s ≤ assigned t
+      and earlier: ∀i < assigned s. trail_at t i = trail_at s i
+    using previous
+    by (auto simp: derived_pairs.def)
+  have length: assigned s ≤ assigned v
+    using size count
+    by omega
+  have original: trail_at v i = trail_at s i if small: i < assigned s for i
+  proof -
+    have inside: i < assigned t
+      using size small
+      by omega
+    show ?thesis
+      using prefix earlier small inside
+      by simp
+  qed
+  show ?thesis
+    using frame root clear retained_transitive[OF before kept] done length original valid
+    by (simp add: derived_pairs.def)
+qed
+
+/// A probe can only append to the root trail before backtracking.
+/// Thus a literal true before the first probe remains true during
+/// the current one.
+lemma original_holds:
+  assumes initial: trail_consistent s
+      and size: assigned s ≤ assigned t
+      and prefix: ∀i < assigned s. trail_at t i = trail_at s i
+      and ready: search_invariant (assign (open_level t) r 0)
+      and propagated: propagate (assign (open_level t) r 0) 0 = (u, c)
+    shows ∀l. value s l = Holds ⇒ value u l = Holds
+proof -
+  let ?o = open_level t
+  let ?a = assign ?o r 0
+  have final: trail_consistent u
+      and extended: extends_trail u ?a
+    using propagation_coverage_frame[OF ready propagated]
+    by auto
+  have each: value u l = Holds if held: value s l = Holds for l
+  proof -
+    obtain i where below: i < assigned s
+               and named: trail_at s i = l
+      using holds_on_trail[OF initial held]
+      by blast
+    have small: i < assigned ?o
+        and inside: i < assigned ?a
+      using below size
+      by (simp add: assign.def assign_at.def open_level.def; omega)
+    have current: trail_at t i = l
+      using prefix below named
+      by simp
+    have first: trail_at ?a i = l
+      using current trail_at_assign_earlier[OF small, where l = r and r = 0 and d = level ?o]
+      by (simp add: assign.def open_level.def trail_at.def)
+    have kept: trail_at u i = l
+      using extended inside first
+      by (simp add: extends_trail.def)
+    have bound: i < assigned u
+      using extended inside
+      by (simp add: extends_trail.def; omega)
+    show ?thesis
+      using trail_at_holds[OF final bound] kept
+      by simp
+  qed
+  show ?thesis
+    using each
+    by simp
+qed
+
+/// The recorded implications of a successful probe all have compatible
+/// representatives and none is sourced by an original true literal.
+lemma probed_implications:
+  assumes initial: search_invariant s
+      and prior: derived_pairs s component t ids
+      and valid: search_invariant (assign (open_level t) r 0)
+      and propagated: propagate (assign (open_level t) r 0) 0 = (u, c)
+      and recorded: Basic.derive_from (assigned u - level_start u 1) component r u ids
+        (level_start u 1) = (v, table)
+    shows valid_implications s component table
+proof -
+  have start: trail_consistent s
+    using initial
+    by (simp add: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  have earlier: assigned s ≤ assigned t
+      and prefix: ∀i < assigned s. trail_at t i = trail_at s i
+      and same: active t = active s
+      and previous: valid_implications s component ids
+    using prior
+    by (auto simp: derived_pairs.def retained.def keeps_variables.def)
+  have held: ∀l. value s l = Holds ⇒ value u l = Holds
+    by (rule original_holds[OF start earlier prefix valid propagated])
+  have consistent: trail_consistent u
+      and ordered: levels_ordered u
+    using propagate_search[OF valid propagated]
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  have flags: active u = active s
+      and above: 1 ≤ level u
+    using propagate_frame[OF propagated] same
+    by (simp add: assign.def assign_at.def open_level.def)
+  have total: level_start u 1 + (assigned u - level_start u 1) ≤ assigned u
+    using level_start_assigned[OF ordered above]
+    by omega
+  show ?thesis
+    using derive_from_implications[OF previous consistent held flags total, where r = r] recorded
+    by simp
+qed
+
+/// A successful probe leaves its implications in the table. Its trail
+/// returns to exactly the previous root prefix.
+lemma successful_probe:
+  assumes initial: search_invariant s
+      and prior: derived_pairs s component t ids
+      and ready: search_invariant t
+      and root: level t = 0
+      and fixed: fixed t = assigned t
+      and done: propagated t = assigned t
+      and room: Suc (level t) < Array.length (control t)
+      and valid: search_invariant (assign (open_level t) r 0)
+      and started: retained t (assign (open_level t) r 0)
+      and propagated: propagate (assign (open_level t) r 0) 0 = (u, c)
+      and opened: round_keeps u s
+      and recorded: Basic.derive_from (assigned u - level_start u 1) component r u ids
+        (level_start u 1) = (v, table)
+    shows derived_pairs s component (backtrack v 0) table
+proof -
+  let ?k = assigned u - level_start u 1
+  let ?p = level_start u 1
+  let ?b = backtrack v 0
+  have frame: round_keeps ?b s
+    using round_keeps_backtrack[OF round_keeps_derive_from[OF opened,
+      of ?k component r ids ?p], where k = 0] recorded
+    by simp
+  have checked: search_invariant ?b
+    using frame
+    by (simp add: round_keeps.def)
+  have same: keeps_engine v u
+      and cursor: propagated v = propagated u
+      and stack: extension v = extension u
+      and consistent: inconsistent v = inconsistent u
+    using derive_from_preserves[of ?k component r u ids ?p] recorded
+    by (auto simp: preserves_probe.def)
+  have prefix: assigned ?b = assigned t
+      and earlier: ∀i < assigned t. trail_at ?b i = trail_at t i
+    using probe_prefix[OF ready root room valid propagated same]
+    by auto
+  have count: assigned t ≤ assigned ?b
+    using prefix
+    by simp
+  have zero: level ?b = 0
+    using backtrack_levels[where s = v and k = 0]
+    by (cases (level v = 0); simp add: backtrack.def)
+  have clear: inconsistent t = False
+    using prior
+    by (simp add: derived_pairs.def)
+  have after: inconsistent ?b = False
+    using propagated propagate_inconsistent[of (assign (open_level t) r 0) 0] consistent clear
+    by simp
+  have returned: retained t ?b ∧ propagated ?b = assigned ?b
+    by (rule retained_probe_return[OF ready root fixed done room valid started propagated
+      same cursor stack]; simp add: checked)
+  have kept: retained t ?b
+      and complete: propagated ?b = assigned ?b
+    using returned
+    by auto
+  have justified: valid_implications s component table
+    by (rule probed_implications[OF initial prior valid propagated recorded])
+  show ?thesis
+    by (rule extend_pairs[OF prior frame zero after kept complete count earlier justified])
+qed
+
+/// A failed probe either produces a propagated extension of the root
+/// trail or closes the search with the opposite literal on the trail.
+lemma failed_probe:
+  assumes prior: derived_pairs s component t ids
+      and explained: boolean_reasons s
+      and code: r < variables t + variables t
+      and free: value t r = Unassigned
+      and room: Suc (level t) < Array.length (control t)
+      and propagated: propagate (assign (open_level t) r 0) 0 = (u, c)
+      and result: Probe.learn_failed u r c = v
+    shows derived_pairs s component v ids ∨
+      inconsistent v = True ∧ value v (complement r) = Holds
+proof -
+  have kept: round_keeps t s
+      and root: level t = 0
+      and clear: inconsistent t = False
+      and done: propagated t = assigned t
+      and earlier: retained s t
+      and valid: valid_implications s component ids
+    using prior
+    by (auto simp: derived_pairs.def)
+  have ready: search_invariant t
+      and reasons: boolean_reasons t
+      and original_code: r < variables s + variables s
+    using kept explained code
+    by (auto simp: round_keeps.def)
+  show ?thesis
+  proof (cases (inconsistent v))
+    case True
+    have failed: inconsistent (Probe.learn_failed u r c) = True
+      using True result
+      by simp
+    show ?thesis
+      using True result learn_failed_holds[OF kept root original_code free room propagated clear failed]
+      by simp
+  next
+    case False
+    have enough: assigned t ≤ fixed t
+        and maximum: fixed t ≤ assigned t
+      using kept root ready
+      by (auto simp: round_keeps.def root_fixed.def search_invariant.def fixed_invariant.def)
+    have fixed: fixed t = assigned t
+      using enough maximum
+      by omega
+    have bounds: scan_bounds t
+        and before: propagation_ready t
+      using earlier
+      by (auto simp: retained.def)
+    have frame: round_keeps v s
+      using result round_keeps_learn_failed[OF kept root original_code free room propagated]
+      by simp
+    have zero: level v = 0
+      using result learn_failed_level[OF kept root original_code free room propagated]
+      by simp
+    have returned: retained t v
+        and complete: propagated v = assigned v
+        and count: assigned t ≤ assigned v
+        and prefix: ∀i < assigned t. trail_at v i = trail_at t i
+      using False retained_learn_failed[OF ready reasons root fixed done code free room bounds
+        before propagated result]
+      by auto
+    show ?thesis
+      using extend_pairs[OF prior frame zero False returned complete count prefix valid]
+      by simp
+  qed
+qed
+
+/// A pass tries one sign of the representative. No pass can start on
+/// an already assigned literal.
+lemma derive_pass_pairs:
+  assumes initial: search_invariant s
+      and explained: boolean_reasons s
+      and prior: derived_pairs s component t ids
+      and result: derive_pass component t ids r = (v, table)
+    shows derived_pairs s component v table ∨
+      inconsistent v = True ∧ value v (complement r) = Holds
+proof (cases (value t r == Unassigned && r <? variables t + variables t &&
+    Suc (level t) <? Array.length (control t)))
+  case False
+  show ?thesis
+    using False prior result
+    by (auto simp: derive_pass.def)
+next
+  case True
+  note opens = True
+  have free: value t r = Unassigned
+      and code: r < variables t + variables t
+      and room: Suc (level t) < Array.length (control t)
+    using True
+    by auto
+  let ?a = assign (open_level t) r 0
+  obtain u c where propagated: propagate ?a 0 = (u, c)
+    by (cases (propagate ?a 0); auto)
+  show ?thesis
+  proof (cases (0 <? c))
+    case True
+    have failed: Probe.learn_failed u r c = v
+        and same: ids = table
+      using opens True propagated result
+      by (auto simp: derive_pass.def)
+    show ?thesis
+      using same failed_probe[OF prior explained code free room propagated failed]
+      by simp
+  next
+    case False
+    have kept: round_keeps t s
+        and root: level t = 0
+        and done: propagated t = assigned t
+        and before: retained s t
+      using prior
+      by (auto simp: derived_pairs.def)
+    have ready: search_invariant t
+        and original_code: r < variables s + variables s
+        and enough: assigned t ≤ fixed t
+        and maximum: fixed t ≤ assigned t
+      using kept code root
+      by (auto simp: round_keeps.def root_fixed.def search_invariant.def fixed_invariant.def)
+    have fixed: fixed t = assigned t
+      using enough maximum
+      by omega
+    have bounds: scan_bounds t
+        and previous: propagation_ready t
+      using before
+      by (auto simp: retained.def)
+    have valid: search_invariant ?a
+      by (rule open_assign_search[OF ready code free room])
+    have started: retained t ?a
+      by (rule retained_open[OF ready code free room bounds previous done])
+    have opened: round_keeps u s
+      by (rule round_keeps_open[OF kept original_code free room propagated])
+    let ?p = level_start u 1
+    let ?d = Basic.derive_from (assigned u - ?p) component r u ids ?p
+    obtain w next_ids where recorded: ?d = (w, next_ids)
+      by (cases ?d; auto)
+    note first = initial prior ready root fixed done room
+    have final: derived_pairs s component (backtrack w 0) next_ids
+      by (rule successful_probe[OF first valid started propagated opened recorded])
+    show ?thesis
+      using opens False propagated recorded result final
+      by (auto simp: derive_pass.def)
+  qed
+qed
+
+/// If the first probe closed the search then the opposite sign is
+/// already assigned, so the dual pass cannot reopen it.
+lemma derive_class_pairs:
+  assumes initial: search_invariant s
+      and explained: boolean_reasons s
+      and prior: derived_pairs s component t ids
+      and result: derive_class component t ids r = (v, table)
+    shows inconsistent v = True ∨ derived_pairs s component v table
+proof -
+  obtain w recorded where first: derive_pass component t ids r = (w, recorded)
+    by (cases (derive_pass component t ids r); auto)
+  have second: derive_pass component w recorded (complement r) = (v, table)
+    using result first
+    by (simp add: derive_class.def)
+  consider (success) derived_pairs s component w recorded
+    | (failed) inconsistent w = True ∧ value w (complement r) = Holds
+    using derive_pass_pairs[OF initial explained prior first]
+    by blast
+  then show ?thesis
+  proof cases
+    case success
+    show ?thesis
+      using derive_pass_pairs[OF initial explained success second]
+      by blast
+  next
+    case failed
+    show ?thesis
+      using failed second
+      by (auto simp: derive_pass.def)
+  qed
+qed
+
+/// Each class preserves the table invariant and the original root
+/// prefix. Exhausting the tick budget simply ends the scan.
+theorem derive_all_pairs:
+  assumes initial: search_invariant s
+      and explained: boolean_reasons s
+      and prior: derived_pairs s component t ids
+      and result: derive_all k component flagged t ids r limit = (v, table)
+      and clear: inconsistent v = False
+    shows derived_pairs s component v table
+using prior result
+proof (induct k arbitrary: t ids r)
+  case Zero
+  then show ?case
+    by auto
+next
+  case (Suc j u known x)
+  show ?case
+  proof (cases (inconsistent u || limit ≤? ticks (counts u)))
+    case True
+    show ?thesis
+      using True Suc.prems
+      by auto
+  next
+    case False
+    note active = False
+    show ?thesis
+    proof (cases (default False (Array.get flagged x)))
+      case False
+      have more: derive_all j component flagged u known (x + 2) limit = (v, table)
+        using active False Suc.prems(2)
+        by simp
+      show ?thesis
+        by (rule Suc.IH[OF Suc.prems(1) more])
+    next
+      case True
+      obtain w recorded where step: derive_class component u known x = (w, recorded)
+        by (cases (derive_class component u known x); auto)
+      have more: derive_all j component flagged w recorded (x + 2) limit = (v, table)
+        using active True step Suc.prems(2)
+        by simp
+      have ok: inconsistent w = False
+        using more clear
+        by (cases (inconsistent w); cases j; auto)
+      have justified: derived_pairs s component w recorded
+        using derive_class_pairs[OF initial explained Suc.prems(1) step] ok
+        by auto
+      show ?thesis
+        by (rule Suc.IH[OF justified more])
+    qed
+  qed
+qed

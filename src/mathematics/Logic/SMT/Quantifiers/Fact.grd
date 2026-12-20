@@ -1,0 +1,396 @@
+/// Quantified facts over the term table of the SMT engine, their triggers and
+/// their instances.
+///
+/// A cited fact
+/// $\forall x_0 \ldots x_{n-1}.\, \exists y_0 \ldots y_{m-1}.\, \varphi$
+/// reaches the engine as a [`fact`]: its number, which its atom
+/// `Quantifier k` and the certificate leaf `Instance k terms witnesses` of
+/// each of its instances carry, the sorts of its universal variables in
+/// binder order, the position of its matrix $\varphi$, and the sorts of its
+/// witness variables, the existential ones, in binder order. The matrix is
+/// a Boolean node of the term table in which the variable $x_i$ is the node
+/// of operator `Bound i` and sort the $i$-th universal sort, and $y_j$ the
+/// node of operator `Bound (n + j)` and sort the $j$-th witness sort. Most
+/// facts have no witness variables. An instance takes terms for the
+/// universal variables and fresh constants for the witness variables,
+/// which a refutation eliminates as an existential: a witness is never
+/// matched, so no pattern mentions one.
+///
+/// [`pattern_of`] reads a node as a term pattern when it is built from bound
+/// variables, applications of the heads that the E-graph lists
+/// (`Logic.SMT.EGraph.Basic.head_kind_of`: uninterpreted functions, array
+/// reads and writes, the bit-vector term operators and the datatype
+/// operators) and subterms without bound variables, which become ground
+/// patterns. [`roots`] collects the maximal such subterms of the matrix,
+/// among which [`triggers_of`] chooses the triggers of the fact. A subterm
+/// with a bound variable whose head its theory decides rather than
+/// matches, such as $x + 1$ or $x <_u y$, has no pattern, so an application
+/// over it is never part of a trigger.
+///
+/// [`substitute`] replaces the bound variables by nodes, keeps the
+/// numerals, which are closed, and rebuilds every other node as it is,
+/// with its operator, argument order and sort, so that the node of an
+/// instance stands for exactly the term that $\forall$-elimination of the
+/// cited fact gives. [`instantiate`] does so only at nodes of the sorts of
+/// the binders ([`instantiate_sorts`]). Every node that substituting interns
+/// is internable, since it is no numeral, so substituting into an indexed
+/// table keeps it indexed and extends it ([`substitute_indexed`],
+/// [`substitute_extends`]), and so does instantiating
+/// ([`instantiate_indexed`], [`instantiate_extends`]).
+///
+/// The arguments of a node precede it in the table, so a recursion from the
+/// node at position $k$ needs fuel $k + 1$. Both readings follow the matrix
+/// as a tree: a subterm shared by several arguments is visited once for each
+/// occurrence.
+theory Logic.SMT.Quantifiers.Fact where
+
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division
+import Arithmetic.Natural.Modulus
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural
+import Data.Hash.Basic
+import Data.Hash.Map
+open import Data.List.Basic as List
+import Data.List.Container
+import Data.List.Deduplicate
+import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+open import Data.Nat.Equality
+import Data.Vector.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.Quantifiers.Pattern
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Interning
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Facts.
+section Facts
+
+/// A quantified fact cited to the engine.
+structure fact = Fact
+  /// The number of the fact, which its atom and its instances carry.
+  number : ℕ,
+  /// The sorts of the universal variables, in binder order.
+  sorts : list sort,
+  /// The position of the matrix in the term table.
+  matrix : ℕ,
+  /// The sorts of the witness variables, numbered after the universal
+  /// ones, in binder order.
+  witness_sorts : list sort
+
+/// Triggers.
+section Triggers
+
+/// Whether an optional pattern is a ground pattern.
+fun ground : maybe term_pattern → bool where
+  ground (Just (Ground k)) = True |
+  ground _ = False
+
+/// The term pattern of the node at a position, within the given fuel, when
+/// the bound variables below `n` are matched. Such a bound variable reads
+/// as its pattern variable and a node without bound variables below it as
+/// a ground pattern; an application of a head with a kind
+/// (`Logic.SMT.EGraph.Basic.head_kind_of`) to arguments with patterns reads
+/// as an application pattern. Every other node with a bound variable below
+/// it has no pattern, and neither has a bound variable from `n` on, a
+/// witness variable, which no match binds.
+fun pattern_of : ℕ → ℕ → table → ℕ → maybe term_pattern where
+  pattern_of Zero n t k = Nothing |
+  pattern_of (Suc fuel) n t k =
+    (let patterns = List.map (λa. pattern_of fuel n t a) (arguments_of t k) in
+     let o = operator_of t k in
+     case o of
+       Bound i ⇒ (if i <? n then Just (Variable i) else Nothing)
+     | _ ⇒
+         (if allb ground patterns then Just (Ground k)
+          else
+            (case head_kind_of o of
+               Nothing ⇒ Nothing
+             | Just _ ⇒ Maybe.map (Apply o) (foldr (map2 Cons) (Just Nil) patterns))))
+
+/// The patterns of the maximal subterms of the node at a position that have
+/// patterns when the bound variables below `n` are matched, from left to
+/// right, within the given fuel.
+fun roots : ℕ → ℕ → table → ℕ → list term_pattern where
+  roots Zero n t k = [] |
+  roots (Suc fuel) n t k =
+    (case pattern_of (Suc fuel) n t k of
+       Just p ⇒ [p]
+     | Nothing ⇒ concat (List.map (λa. roots fuel n t a) (arguments_of t k)))
+
+/// The triggers of a fact, chosen among the roots of its matrix over its
+/// universal variables.
+def triggers_of : table → fact → list (list term_pattern) where
+  triggers_of t q =
+    (let n = length (sorts q) in triggers n (roots (Suc (matrix q)) n t (matrix q)))
+
+/// Instances.
+section Instances
+
+/// The table with the node at a position whose bound variables are
+/// replaced, within the given fuel, and the position of that node. The
+/// variable `Bound i` becomes the `i`-th of the terms, and is kept when they
+/// are fewer. A numeral is kept as it is: it is closed, so it is its own
+/// instance, and interning it again would rely on the table holding it at
+/// the integers or the reals, which a table need not guarantee
+/// (`Logic.SMT.Terms.Interning.internable`). Every other node is interned
+/// again with its operator, its replaced arguments in order and its sort,
+/// so equal instances share their nodes.
+fun substitute : ℕ → list ℕ → table → ℕ → table × ℕ where
+  substitute Zero terms t k = (t, k) |
+  substitute (Suc fuel) terms t k =
+    (let n = node_at t k in
+     case operator n of
+       Bound i ⇒ (t, default k (nth terms i))
+     | Numeral _ ⇒ (t, k)
+     | _ ⇒
+         (let (t', reversed) =
+            foldl
+              (λsofar a.
+                (let (u, done) = sofar in
+                 let (u', a') = substitute fuel terms u a in
+                 (u', a' # done)))
+              (t, []) (arguments n) in
+          intern t' (Node (operator n) (reverse reversed) (sort n))))
+
+/// Whether terms fit the binders of a fact: one term for each universal
+/// variable and then each witness variable, of its sort.
+def fits : table → fact → list ℕ → bool where
+  fits t q terms = (List.map (sort_of t) terms == sorts q ++ witness_sorts q)
+
+/// The instance of a fact at terms that fit its binders, the universal
+/// variables' terms followed by the witnesses: the table with the node of
+/// the instantiated matrix, and the position of that node.
+def instantiate : table → fact → list ℕ → maybe (table × ℕ) where
+  instantiate t q terms =
+    (if fits t q terms then Just (substitute (Suc (matrix q)) terms t (matrix q))
+     else Nothing)
+
+/// A fact is instantiated only at terms of the sorts of its binders, in
+/// order.
+lemma instantiate_sorts:
+  assumes instantiate t q terms = Just r
+    shows List.map (sort_of t) terms = sorts q ++ witness_sorts q
+using assms
+by (cases fits t q terms; auto simp: instantiate.def fits.def)
+
+/// The table that a fold of substitutions over arguments reaches is the
+/// fold of the substitutions over the table alone.
+lemma substitute_fold_table:
+  assumes folded: foldl (λsofar a. (let (u, done) = sofar in
+      let (u', a') = substitute fuel ts u a in (u', a' # done))) (t, ds) xs = (t', rs)
+    shows t' = foldl (λu a. fst (substitute fuel ts u a)) t xs
+using folded
+proof (induct xs arbitrary: t ds)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons a rest u d)
+  obtain u' a' where substituted: substitute fuel ts u a = (u', a')
+    by (cases (substitute fuel ts u a)) auto
+  have rested: foldl (λsofar a. (let (u, done) = sofar in
+      let (u', a') = substitute fuel ts u a in (u', a' # done))) (u', a' # d) rest = (t', rs)
+    using Cons.prems substituted
+    by (simp add: let_in.def)
+  show ?case
+    using Cons.IH[OF rested] substituted
+    by simp
+qed
+
+/// **Substituting into an indexed table keeps it indexed**: a bound
+/// variable and a numeral keep the table, and every other node is rebuilt
+/// from its substituted arguments as an internable node, since it is no
+/// numeral.
+lemma substitute_indexed:
+  shows indexed t ⇒ indexed (fst (substitute fuel ts t k))
+proof (induct fuel arbitrary: t k)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc fuel t k)
+  let ?n = node_at t k
+  have steps: ∀u a. a ∈ arguments ?n ⇒ indexed u ⇒ indexed (fst (substitute fuel ts u a))
+    using Suc.IH
+    by blast
+  obtain t' reversed where split: foldl (λsofar a. (let (u, done) = sofar in
+      let (u', a') = substitute fuel ts u a in (u', a' # done))) (t, []) (arguments ?n) =
+      (t', reversed)
+    by (cases (foldl (λsofar a. (let (u, done) = sofar in
+      let (u', a') = substitute fuel ts u a in (u', a' # done))) (t, []) (arguments ?n))) auto
+  have folded: indexed t'
+    using foldl_indexed[OF steps Suc.prems] substitute_fold_table[OF split]
+    by simp
+  have other: indexed (fst (intern t' (Node (operator ?n) (reverse reversed) (sort ?n))))
+      if plain: ∀q. operator ?n ≠ Numeral q
+  proof -
+    have admitted: internable (Node (operator ?n) (reverse reversed) (sort ?n))
+      using plain
+      by (simp add: internable.def)
+    obtain t'' m where interned:
+        intern t' (Node (operator ?n) (reverse reversed) (sort ?n)) = (t'', m)
+      by (cases (intern t' (Node (operator ?n) (reverse reversed) (sort ?n)))) auto
+    show ?thesis
+      using intern_indexed[OF folded admitted interned] interned
+      by simp
+  qed
+  have cased: indexed (fst (case operator ?n of
+      Bound i ⇒ (t, default k (nth ts i))
+    | Numeral q ⇒ (t, k)
+    | _ ⇒ intern t' (Node (operator ?n) (reverse reversed) (sort ?n))))
+    by (rule bound_numeral_cases[of (λr. indexed (fst r))]) (auto intro: other simp: Suc.prems)
+  show ?case
+    using cased split
+    by (simp add: let_in.def)
+qed
+
+/// **Substituting into an indexed table extends it**: the substitutions
+/// into the arguments extend it in turn, and interning the rebuilt node
+/// extends the result.
+lemma substitute_extends:
+  shows indexed t ⇒ extends t (fst (substitute fuel ts t k))
+proof (induct fuel arbitrary: t k)
+  case Zero
+  then show ?case
+    by (simp add: extends_refl)
+next
+  case (Suc fuel t k)
+  let ?n = node_at t k
+  have steps: ∀u a. a ∈ arguments ?n ⇒ indexed u ⇒ indexed (fst (substitute fuel ts u a))
+    using substitute_indexed
+    by blast
+  have grows: ∀u a. a ∈ arguments ?n ⇒ indexed u ⇒ extends u (fst (substitute fuel ts u a))
+    using Suc.IH
+    by blast
+  obtain t' reversed where split: foldl (λsofar a. (let (u, done) = sofar in
+      let (u', a') = substitute fuel ts u a in (u', a' # done))) (t, []) (arguments ?n) =
+      (t', reversed)
+    by (cases (foldl (λsofar a. (let (u, done) = sofar in
+      let (u', a') = substitute fuel ts u a in (u', a' # done))) (t, []) (arguments ?n))) auto
+  have folded: indexed t'
+    using foldl_indexed[OF steps Suc.prems] substitute_fold_table[OF split]
+    by simp
+  have first: extends t t'
+    using foldl_extends[OF steps grows Suc.prems] substitute_fold_table[OF split]
+    by simp
+  have other: extends t (fst (intern t' (Node (operator ?n) (reverse reversed) (sort ?n))))
+      if plain: ∀q. operator ?n ≠ Numeral q
+  proof -
+    have admitted: internable (Node (operator ?n) (reverse reversed) (sort ?n))
+      using plain
+      by (simp add: internable.def)
+    obtain t'' m where interned:
+        intern t' (Node (operator ?n) (reverse reversed) (sort ?n)) = (t'', m)
+      by (cases (intern t' (Node (operator ?n) (reverse reversed) (sort ?n)))) auto
+    show ?thesis
+      using extends_trans[OF first intern_extends[OF folded admitted interned]] interned
+      by simp
+  qed
+  have cased: extends t (fst (case operator ?n of
+      Bound i ⇒ (t, default k (nth ts i))
+    | Numeral q ⇒ (t, k)
+    | _ ⇒ intern t' (Node (operator ?n) (reverse reversed) (sort ?n))))
+    by (rule bound_numeral_cases[of (λr. extends t (fst r))]) (auto intro: other simp: extends_refl)
+  show ?case
+    using cased split
+    by (simp add: let_in.def)
+qed
+
+/// An instance is the substitution into the matrix of the fact.
+lemma instantiate_substitute:
+  assumes result: instantiate t q ts = Just (t', b)
+    shows substitute (Suc (matrix q)) ts t (matrix q) = (t', b)
+using result
+by (cases (fits t q ts)) (simp add: instantiate.def del: substitute.simps)
+
+/// Instantiating a fact in an indexed table keeps it indexed.
+lemma instantiate_indexed:
+  assumes sound: indexed t
+      and result: instantiate t q ts = Just (t', b)
+    shows indexed t'
+proof -
+  have indexed (fst (substitute (Suc (matrix q)) ts t (matrix q)))
+    using substitute_indexed[OF sound]
+    by blast
+  then show ?thesis
+    using instantiate_substitute[OF result]
+    by (simp del: substitute.simps)
+qed
+
+/// Instantiating a fact in an indexed table extends it.
+lemma instantiate_extends:
+  assumes sound: indexed t
+      and result: instantiate t q ts = Just (t', b)
+    shows extends t t'
+proof -
+  have extends t (fst (substitute (Suc (matrix q)) ts t (matrix q)))
+    using substitute_extends[OF sound]
+    by blast
+  then show ?thesis
+    using instantiate_substitute[OF result]
+    by (simp del: substitute.simps)
+qed
+
+/// Examples.
+section Examples
+
+/// The table holding $f(x) = c$ at position 5, for the bound variable $x$
+/// at position 2 and constants $c$ at 4 and $d$ at 6 of one uninterpreted
+/// sort.
+def sample_table : table where
+  sample_table =
+    foldl (λt n. fst (intern t n)) empty
+      [Node (Bound 0) [] (Uninterpreted 0); Node (Function 0) [2] (Uninterpreted 0);
+       Node (Constant 0) [] (Uninterpreted 0); Node Equal [3; 4] Boolean;
+       Node (Constant 1) [] (Uninterpreted 0)]
+
+/// The fact $\forall x.\, f(x) = c$ is instantiated through its trigger
+/// $f(x)$.
+example sample_trigger:
+  shows triggers_of sample_table (Fact 0 [Uninterpreted 0] 5 []) =
+    [[Apply (Function 0) [Variable 0]]]
+by compute
+
+/// Its instance at $d$ adds $f(d)$ at position 7 and $f(d) = c$ at
+/// position 8.
+example sample_instance:
+  shows Maybe.map (λr. (snd r, node_at (fst r) 7, node_at (fst r) 8))
+      (instantiate sample_table (Fact 0 [Uninterpreted 0] 5 []) [6]) =
+    Just (8, Node (Function 0) [6] (Uninterpreted 0), Node Equal [7; 4] Boolean)
+by compute
+
+/// The formula $f(x) = c$ itself is Boolean, so it does not fit the binder.
+example sample_unsorted:
+  shows instantiate sample_table (Fact 0 [Uninterpreted 0] 5 []) [5] = Nothing
+by compute
+
+/// The table holding $b[x] = c$ at position 6, for the bound variable $x$
+/// at position 2, an array $b$ at 3 from one uninterpreted sort to another
+/// and a constant $c$ at 5 of the second.
+def read_table : table where
+  read_table =
+    foldl (λt n. fst (intern t n)) empty
+      [Node (Bound 0) [] (Uninterpreted 0);
+       Node (Constant 0) [] (ArraySort (Uninterpreted 0) (Uninterpreted 1));
+       Node Select [3; 2] (Uninterpreted 1); Node (Constant 1) [] (Uninterpreted 1);
+       Node Equal [4; 5] Boolean]
+
+/// The fact $\forall x.\, b[x] = c$ is instantiated through its trigger
+/// $b[x]$, an array read.
+example read_trigger:
+  shows triggers_of read_table (Fact 0 [Uninterpreted 0] 6 []) =
+    [[Apply Select [Ground 3; Variable 0]]]
+by compute

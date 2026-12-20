@@ -1,0 +1,279 @@
+/// Solving SMT problems with the core engine: [`solve`] certifies what
+/// [`search`] proposes.
+///
+/// A problem (`Logic.SMT.Certificate.Check.problem`) gives a term table and
+/// its asserted Boolean nodes. [`prepare`] makes the engine for it with a
+/// theory solver. The assertions are first rewritten into simpler
+/// equivalent formulas (`Logic.SMT.Preprocess.Rewrite`), after being solved
+/// for their definitions when the search solves equations and the theories
+/// instantiate no quantified facts (`Logic.SMT.Preprocess.Solve`), and the
+/// table then receives the equations that the definitional clauses of its
+/// conditional terms and distinctness nodes cite
+/// (`Logic.SMT.Preprocess.Equations`).
+/// Then the atoms of the assertions are allocated before any other
+/// variable, so that the variable `i` stands for the `i`-th assertion, as
+/// certificates number them; a repeated assertion gets a private variable
+/// instead, since a node has one atom. An assertion `r` that rewriting
+/// changed into `r'` passes its truth on by the lemma $\neg r \lor r'$,
+/// certified by the rewriting steps. Only `r'` is internalised and encoded,
+/// and `r` stays an atom outside the core, which its clauses alone decide.
+/// A definition $e$ that solving consumes leaves the rewritten assertions,
+/// and the lemma of an assertion rewritten under it is weakened by $\neg e$.
+/// The definition is a conjunct of an assertion, which keeps its unit
+/// clause, so the lemmas of the split derive it. The problem is solved
+/// alone, so no assertion prepared later can contain a constant that
+/// solving took out of the core's sight. Preparing also gives the
+/// definitions solved, by which a model is completed.
+///
+/// The rewritten assertions are internalised first, and the nodes that the
+/// theories intern while registering them, such as the comparisons that
+/// split an arithmetic equation, are internalised as the search's own
+/// requests would be (`Logic.SMT.Core.Dispatch.serve`). Only then are the
+/// definitional clauses of the rewritten assertions taken
+/// (`Logic.SMT.Preprocess.Tseitin`), so that they include what registration
+/// added. They follow the assertions' polarities, unless the theories
+/// instantiate quantified facts: an instance may contain any formula of the
+/// table, in either polarity, so then every formula is fully defined. The
+/// nodes the clauses cite that are not yet internalised, the equations of
+/// conditional terms and distinctness nodes, are internalised with all
+/// their definitional clauses.
+///
+/// The search is the CDCL loop with the core as its theory
+/// (`Logic.Propositional.SAT.CDCL.Search.Theory`). Its input clauses are the
+/// units of the assertions, and the rewriting lemmas and the definitional
+/// clauses are lemmas certified by their `Equivalent` and `Definition`
+/// leaves. Inprocessing is off, since it could remove a variable that the
+/// E-graph or a theory hears only later, and the search decides in stable
+/// mode throughout ([`search_options`]).
+/// A satisfied search gives the model that the core builds from its final
+/// engine (`Logic.SMT.Core.Model`), or unknown as incomplete when the
+/// values of its classes wait for each other. A constant that solving took
+/// out of the core's sight has no value of its own there, so the model is
+/// completed by the definitions solved ([`complete_answer`]): each such
+/// constant takes the value of its right side. A refuted one gives its
+/// trimmed log as a flat refutation, with the nodes interned since the
+/// problem's table and the node of each variable after the assertions'
+/// ([`answer`]). A search that runs out of steps answers unknown for its
+/// budget, and one that a theory stops answers unknown as incomplete.
+///
+/// [`search_with_refusals`] also gives the number of lemmas that the
+/// theories withheld because the checker's test refused them, and of
+/// explanations that the engine could not make reasons because they were
+/// not causal ([`refusals`]).
+///
+/// [`solve`] keeps a refutation only when its certificate checks against
+/// the problem (`Logic.SMT.Certificate.Check.check`). Models are proposed
+/// as they are found.
+theory Logic.SMT.Core.Solver where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+import Logic.Propositional.SAT.CDCL.Search.Basic as Search
+import Logic.Propositional.SAT.CDCL.Search.Theory as Loop
+import Logic.Propositional.SAT.CDCL.Solver as CDCL
+import Logic.Propositional.SAT.CDCL.State.Basic as SAT
+open import Logic.Propositional.SAT.Problem
+import Logic.SMT.Certificate.Basic as Certificate
+import Logic.SMT.Certificate.Check as Check
+open import Logic.SMT.Core.Dispatch
+import Logic.SMT.Core.Evaluation as Evaluation
+open import Logic.SMT.Core.Internalise
+open import Logic.SMT.Core.Model
+open import Logic.SMT.Core.State
+open import Logic.SMT.Core.Theory
+open import Logic.SMT.Core.Workspace
+import Logic.SMT.Preprocess.Certificate as Preprocess
+import Logic.SMT.Preprocess.Equations as Equations
+import Logic.SMT.Preprocess.Solve as Solve
+import Logic.SMT.Preprocess.Tseitin as Tseitin
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+
+/// Preparing the engine.
+section Preparation
+
+/// Give the assertions their variables, in order: its atom to an
+/// assertion met for the first time, and a private variable of the core to
+/// a repeated one.
+fun allocate_assertions : engine θ → list ℕ → engine θ where
+  allocate_assertions e [] = e |
+  allocate_assertions (Engine work graph theories records queues view) (a # rest) =
+    let (work', v) = (if atom_code work a == Zero then atom work a else fresh work Core 1) in
+    allocate_assertions (Engine work' graph theories records queues view) rest
+
+/// The literal codes of the definitional clauses `cs` over nodes, with
+/// their leaves, after `acc` reversed, giving atoms to the nodes that have
+/// none.
+fun encode :
+    engine θ → list (CNF.clause ℕ × Preprocess.rewrite_lemma) →
+    list (list ℕ × Certificate.leaf) → engine θ × list (list ℕ × Certificate.leaf) where
+  encode e [] acc = (e, reverse acc) |
+  encode (Engine work graph theories records queues view) ((c, lemma) # cs) acc =
+    let (work', codes) = clause_codes work c in
+    encode (Engine work' graph theories records queues view) cs
+      ((codes, Certificate.Rewrite lemma) # acc)
+
+/// The engine for the assertions `roots` of the table `original`, with the
+/// theory solver `s` from the state `t`, the rewriting lemmas and the
+/// definitional clauses of the assertions as lemmas of the search, and the
+/// definitions solved: the table with the rewritten assertions, solved for
+/// their definitions first when `solving` holds and the theories
+/// instantiate no quantified facts
+/// (`Logic.SMT.Preprocess.Solve.preprocess_assertions`), and the equations
+/// its definitional clauses cite, the assertions' variables first, the
+/// rewritten assertions internalised with the nodes their registration
+/// interns, and then the clauses of their polarities, or of both when the
+/// theories instantiate quantified facts, with the nodes they cite
+/// internalised.
+def prepare :
+    solver θ → θ → bool → table → list ℕ →
+    engine θ × list (list ℕ × Certificate.leaf) × list (ℕ × ℕ) where
+  prepare s t solving original roots =
+    (let solves = solving && notb (serves s Quantifiers) in
+     let preprocessed = Solve.preprocess_assertions solves original roots in
+     let targets = Solve.preprocessed_roots preprocessed in
+     let extended = Equations.intern_all_equations (Solve.preprocessed_table preprocessed) in
+     let n = size extended in
+     let e1 = allocate_assertions (start extended t) roots in
+     let e2 = serve s (internalise s e1 targets) n (serve_bound n) in
+     let p = (if serves s Quantifiers then 3 else 1) in
+     let clauses = Tseitin.definitional_clauses (terms (work e2)) p targets in
+     let cited = concat [List.map CNF.literal_index c | (c, _) ← clauses] in
+     let m = size (terms (work e2)) in
+     let e3 = internalise_defined s e2 cited in
+     let rewrites = Solve.preprocessed_lemmas preprocessed in
+     let encoded = encode (serve s e3 m (serve_bound m)) (rewrites ++ clauses) [] in
+     (fst encoded, snd encoded, Solve.solved_definitions preprocessed))
+
+/// Answers.
+section Answers
+
+/// The nodes of the table `terms` from position `n` on, in order.
+def added_nodes : table → ℕ → list node where
+  added_nodes terms n = [node_at terms k | k ← [n ..< size terms]]
+
+/// The node of each variable of the workspace from `m` on, in order, or
+/// nothing for a private variable.
+def variable_nodes : workspace → ℕ → list (maybe ℕ) where
+  variable_nodes ws m = [Code.decode (node_of_variable ws v) | v ← [m ..< next_variable ws]]
+
+/// The answer of a search for the `m` assertions of the table `original`,
+/// with the theory solver `s` and `fuel` steps, from the way it ended: the
+/// model of a satisfied engine, when it has one, the flat refutation of a
+/// refuted one, with the telescope of its theories' state, and unknown
+/// otherwise.
+fun answer :
+    solver θ → table → ℕ → ℕ → Search.outcome (engine θ) Certificate.leaf →
+    Certificate.outcome model node where
+  answer s _ _ _ (Search.Satisfied sat) =
+    (case model_of s (SAT.theory sat) of
+       Nothing ⇒ Certificate.Unknown Certificate.Incomplete
+     | Just found ⇒ Certificate.Model found) |
+  answer s original m _ (Search.Refuted sat) =
+    (let e = SAT.theory sat in
+     case CDCL.refutation sat m of
+       Nothing ⇒ Certificate.Unknown Certificate.Incomplete
+     | Just steps ⇒
+         Certificate.Refuted
+           (Certificate.Refutation (added_nodes (terms (work e)) (size original))
+              (variable_nodes (work e) m) (telescope s (theories e)) steps)) |
+  answer _ _ _ fuel (Search.Exhausted _) = Certificate.Unknown (Certificate.Budget fuel) |
+  answer _ _ _ _ (Search.Failed _) = Certificate.Unknown Certificate.Incomplete |
+  answer _ _ _ _ (Search.FalseAssumption _) = Certificate.Unknown Certificate.Incomplete
+
+/// The answer `a` with its model, when it gives one, completed by the
+/// definitions `defined` that solving gave, over a table `t` that contains
+/// them (`Logic.SMT.Core.Evaluation.complete`): each defined constant takes
+/// the value of its right side. Any other answer is kept.
+fun complete_answer :
+    table → list (ℕ × ℕ) → Certificate.outcome model node → Certificate.outcome model node where
+  complete_answer t defined (Certificate.Model m) =
+    Certificate.Model (Evaluation.complete t defined m) |
+  complete_answer _ _ a = a
+
+/// Solving.
+section Solving
+
+/// The options of the SMT search: the defaults without inprocessing, in
+/// stable mode throughout. A conflict of the search costs a round of theory
+/// reasoning, so the first focused phase of the defaults, 1000 conflicts as
+/// CaDiCaL calibrates it for propositional search, would outlast the budget
+/// of a hard problem and leave every decision to the move-to-front queue.
+def search_options : SAT.options where
+  search_options = SAT.with_stable_only True (SAT.with_inprocessing False SAT.defaults)
+
+/// The number of lemmas that the theories withheld from an engine because
+/// the checker's test refused them (`Logic.SMT.Core.State.refuse`), and of
+/// their explanations that the engine could not make reasons because they
+/// were not causal (`Logic.Propositional.SAT.CDCL.State.Basic.unexplained`).
+def withheld : SAT.solver (engine θ) Certificate.leaf → ℕ where
+  withheld sat = refused (records (SAT.theory sat)) + SAT.unexplained (SAT.counts sat)
+
+/// The number of lemmas and explanations withheld ([`withheld`]) in the
+/// engine that a search leaves.
+fun refusals : Search.outcome (engine θ) Certificate.leaf → ℕ where
+  refusals (Search.Satisfied sat) = withheld sat |
+  refusals (Search.Refuted sat) = withheld sat |
+  refusals (Search.Exhausted sat) = withheld sat |
+  refusals (Search.Failed sat) = withheld sat |
+  refusals (Search.FalseAssumption sat) = withheld sat
+
+/// Search for an answer to the problem `p` as [`search`] does, with the
+/// number of lemmas that the theories withheld because the checker's test
+/// refused them, or of explanations that were not causal ([`refusals`]).
+/// Each refusal is a defect of the theory that withheld the lemma or gave
+/// the explanation, though the answer stays sound without it.
+def search_with_refusals :
+    solver θ → θ → Check.problem → ℕ → ℕ → bool → Certificate.outcome model node × ℕ where
+  search_with_refusals s t p fuel budget solving =
+    (let original = Check.terms p in
+     let roots = Check.assertions p in
+     let m = length roots in
+     let (e, lemmas, defined) = prepare s t solving original roots in
+     let prepared_terms = terms (work e) in
+     let inputs = [[CNF.Positive i] | i ← [0 ..< m]] in
+     let sat = CDCL.load search_options e (mk_problem (next_variable (work e)) inputs) lemmas in
+     let run = Loop.run fuel (client s) budget sat in
+     (complete_answer prepared_terms defined (answer s original m fuel run), refusals run))
+
+/// Search for an answer to the problem `p` with the theory solver `s` from
+/// the state `t`, for at most `fuel` steps of the loop, the core queuing at
+/// most `budget` requests at each consultation, and the assertions solved
+/// for their definitions when `solving` holds ([`prepare`]), a model then
+/// completed by the definitions solved ([`complete_answer`]). The answer is
+/// proposed, not certified.
+def search :
+    solver θ → θ → Check.problem → ℕ → ℕ → bool → Certificate.outcome model node where
+  search s t p fuel budget solving = fst (search_with_refusals s t p fuel budget solving)
+
+/// Solve the problem `p` as [`search`] does, keeping a refutation only when
+/// its certificate checks against the problem, and answering unknown as
+/// incomplete when it does not.
+def solve :
+    solver θ → θ → Check.problem → ℕ → ℕ → bool → Certificate.outcome model node where
+  solve s t p fuel budget solving =
+    (case search s t p fuel budget solving of
+       Certificate.Refuted c ⇒
+         (if Check.check p c then Certificate.Refuted c
+          else Certificate.Unknown Certificate.Incomplete)
+     | Certificate.Model m ⇒ Certificate.Model m
+     | Certificate.Unknown r ⇒ Certificate.Unknown r)
+
+/// Whether an outcome is a refutation.
+fun refuted : Certificate.outcome μ ν → bool where
+  refuted (Certificate.Refuted _) = True |
+  refuted _ = False
+
+/// The value of the node `k` in the model of an outcome that has one.
+fun model_value : Certificate.outcome model ν → ℕ → maybe value where
+  model_value (Certificate.Model m) k = value_at m k |
+  model_value _ _ = Nothing

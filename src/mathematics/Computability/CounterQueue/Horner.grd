@@ -1,0 +1,756 @@
+/// Horner’s method on a counter machine with a FIFO queue. The reader
+/// updates the accumulator only for complete unary fields below the modulus.
+/// It records a failure for a missing separator or an out-of-range value.
+theory Computability.CounterQueue.Horner where
+
+open import Algebra.Polynomial.CarrierEvaluation
+open import Algebra.Polynomial.CoefficientList.Operations
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+import Arithmetic.Natural.Residue as Residue
+import Computability.Counter.Modular.Multiplication as Multiplication
+import Computability.Counter.RangeCheck as RangeCheck
+import Computability.Counter.Syntax as Counter
+import Computability.Counter.Time as SourceTime
+open import Computability.Counter.Transfer
+open import Computability.Counter.TransferTime
+open import Computability.CounterQueue.Branch
+open import Computability.CounterQueue.ControlTime
+open import Computability.CounterQueue.Relocation
+import Computability.CounterQueue.Repeat as Loop
+import Computability.CounterQueue.Step as QueueStep
+open import Computability.CounterQueue.Syntax
+open import Computability.CounterQueue.Time
+import Computability.CounterQueue.Unary as UnaryQueue
+open import Computability.Imperative.Completion
+open import Data.Boolean.Basic
+import Data.Codec.Unary as Unary
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.List.Index
+open import Data.List.Update
+open import Data.Maybe.Basic
+open import Function.Basic
+open import Order.Linear
+
+/// Add the point times the previous Horner value into the coefficient,
+/// then transfer the result back to the previous-value register.
+def update : program where
+  update = prepend
+    (QueueStep.embed_program (Multiplication.modular_accumulate 1 4 3 5 6 7))
+    (QueueStep.embed_program (transfer 1 3))
+
+/// The runtime modulus bounds both the multiply loop and result transfer.
+def update_time : ℕ → ℕ where
+  update_time modulus = modulus ⋅ (17 ⋅ modulus + 14) + 2 ⋅ modulus + 2
+
+/// With the coefficient, point and accumulator below the modulus, the update
+/// puts the new residue in register 3 and clears the coefficient register.
+/// It restores both workspaces and preserves the queue and all other registers.
+theorem evaluates_update:
+    fixes remaining coefficient missing prior point modulus : ℕ
+      and tail : list ℕ
+      and bits : list bool
+  assumes coefficient: coefficient < modulus
+      and point: point < modulus
+      and previous: prior < modulus
+    shows evaluates_within update (update_time modulus)
+      (mk_configuration Zero ([remaining; coefficient; missing; prior; point; modulus; Zero; Zero] ++ tail) bits)
+      (mk_configuration (length update)
+        ([remaining; Zero; missing; Residue.add modulus coefficient (Residue.multiply modulus point prior);
+          point; modulus; Zero; Zero] ++ tail) bits)
+proof -
+  let ?result = Residue.add modulus coefficient (Residue.multiply modulus point prior)
+  let ?input = [remaining; coefficient; missing; prior; point; modulus; Zero; Zero] ++ tail
+  let ?middle = [remaining; ?result; missing; Zero; point; modulus; Zero; Zero] ++ tail
+  let ?output = [remaining; Zero; missing; ?result; point; modulus; Zero; Zero] ++ tail
+  let ?multiply = Multiplication.modular_accumulate 1 4 3 5 6 7
+  let ?transfer = transfer 1 3
+  have scalar: (coefficient + prior ⋅ point) mod modulus = ?result
+    by (simp only: Residue.add.def Residue.multiply.def add_mod_right mul_comm)
+  have multiply: SourceTime.evaluates_within ?multiply (prior ⋅ (17 ⋅ modulus + 14) + 1)
+      (Zero, ?input) (length ?multiply, ?middle)
+    using Multiplication.evaluates_accumulation[where accumulator = 1 and factor = 4 and multiplier = 3
+      and modulus = 5 and temporary = 6 and workspace = 7 and xs = ?input]
+    by (simp add: coefficient point scalar)
+  have transferred: SourceTime.evaluates_in ?transfer (Suc (2 ⋅ ?result))
+      (Zero, ?middle) (length ?transfer, ?output)
+    using evaluates_transfer_in[where source = 1 and target = 3 and xs = ?middle]
+    by simp
+  have transfer_bound: SourceTime.evaluates_within ?transfer (2 ⋅ ?result + 1)
+      (Zero, ?middle) (length ?transfer, ?output)
+    by (rule SourceTime.evaluates_in_within[OF transferred]; omega)
+  have first: evaluates_within (QueueStep.embed_program ?multiply) (prior ⋅ (17 ⋅ modulus + 14) + 1)
+      (mk_configuration Zero ?input bits)
+      (mk_configuration (length (QueueStep.embed_program ?multiply)) ?middle bits)
+    by (rule evaluates_within_embed_exit[OF multiply])
+  have second: evaluates_within (QueueStep.embed_program ?transfer) (2 ⋅ ?result + 1)
+      (mk_configuration Zero ?middle bits)
+      (mk_configuration (length (QueueStep.embed_program ?transfer)) ?output bits)
+    by (rule evaluates_within_embed_exit[OF transfer_bound])
+  have run: evaluates_within update ((prior ⋅ (17 ⋅ modulus + 14) + 1) + (2 ⋅ ?result + 1))
+      (mk_configuration Zero ?input bits) (mk_configuration (length update) ?output bits)
+    by (simp only: update.def; rule evaluates_within_sequence_exit[OF first second])
+  have nonzero: modulus ≠ Zero
+    using coefficient
+    by omega
+  have result_bound: ?result < modulus
+    by (simp only: Residue.add.def; rule remainder_less[OF nonzero])
+  have prior_bound: prior ≤ modulus
+    using previous
+    by omega
+  have multiply_bound: prior ⋅ (17 ⋅ modulus + 14) ≤ modulus ⋅ (17 ⋅ modulus + 14)
+    by (rule mul_le_mono[OF prior_bound le_refl])
+  have allowance: (prior ⋅ (17 ⋅ modulus + 14) + 1) + (2 ⋅ ?result + 1) ≤ update_time modulus
+    using multiply_bound result_bound
+    by (simp only: update_time.def; omega)
+  show ?thesis
+    by (rule evaluates_within_mono[OF run allowance])
+qed
+
+/// Compare the coefficient with the modulus. Record a failure if the
+/// coefficient is too large and perform the Horner step otherwise.
+def checked_update : program where
+  checked_update = prepend
+    (QueueStep.embed_program (RangeCheck.range_check 1 5 6 7 8 9))
+    (branch 9 update (record_failure 2))
+
+/// The cost is at most linear in the coefficient plus a quadratic bound in
+/// the modulus. An out-of-range coefficient leaves the accumulator unchanged.
+theorem evaluates_checked_update:
+    fixes remaining coefficient missing prior point modulus : ℕ
+      and tail : list ℕ
+      and bits : list bool
+  assumes point: point < modulus
+      and previous: prior < modulus
+    shows evaluates_within checked_update (9 ⋅ coefficient + 6 ⋅ modulus + update_time modulus + 15)
+      (mk_configuration Zero
+        ([remaining; coefficient; missing; prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+      (mk_configuration (length checked_update)
+        ([remaining; if coefficient <? modulus then Zero else coefficient;
+          if coefficient <? modulus then missing else Suc missing;
+          if coefficient <? modulus then
+            Residue.add modulus coefficient (Residue.multiply modulus point prior) else prior;
+          point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+proof -
+  let ?input = [remaining; coefficient; missing; prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail
+  let ?range = RangeCheck.range_check 1 5 6 7 8 9
+  let ?route = branch 9 update (record_failure 2)
+  let ?result = Residue.add modulus coefficient (Residue.multiply modulus point prior)
+  obtain flag where compared: SourceTime.evaluates_within ?range (9 ⋅ coefficient + 6 ⋅ modulus + 13)
+      (Zero, ?input) (length ?range, replace ?input 9 flag)
+      and strict: flag = 1 ⇔ coefficient < modulus
+      and rejected: flag = Zero ⇔ modulus ≤ coefficient
+    using RangeCheck.evaluates_range_check[where value = 1 and modulus = 5 and left = 6 and right = 7
+      and workspace = 8 and flag = 9 and xs = ?input]
+    by auto
+  have first: evaluates_within (QueueStep.embed_program ?range) (9 ⋅ coefficient + 6 ⋅ modulus + 13)
+      (mk_configuration Zero ?input bits)
+      (mk_configuration (length (QueueStep.embed_program ?range)) (replace ?input 9 flag) bits)
+    by (rule evaluates_within_embed_exit[OF compared])
+  have routed: evaluates_within ?route (update_time modulus + 2)
+      (mk_configuration Zero (replace ?input 9 flag) bits)
+      (mk_configuration (length ?route)
+        ([remaining; if coefficient <? modulus then Zero else coefficient;
+          if coefficient <? modulus then missing else Suc missing;
+          if coefficient <? modulus then ?result else prior;
+          point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+  proof (cases (coefficient < modulus))
+    case True
+    have test: (coefficient <? modulus) = True
+      using True
+      by (simp only: compare_less_true)
+    have flag: flag = 1
+      using strict True
+      by iprover
+    have present: nth (replace ?input 9 flag) 9 = Just (Suc Zero)
+      by (simp add: flag)
+    have body: evaluates_within update (update_time modulus)
+        (mk_configuration Zero (replace (replace ?input 9 flag) 9 Zero) bits)
+        (mk_configuration (length update) ([remaining; Zero; missing; ?result;
+          point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+      using evaluates_update[OF True point previous, where remaining = remaining and missing = missing
+        and tail = ([Zero; Zero] ++ tail) and bits = bits]
+      by (simp add: flag)
+    show ?thesis
+      using evaluates_branch_positive_within[OF present body, where zero = (record_failure 2)]
+      by (simp add: test)
+  next
+    case False
+    have test: (coefficient <? modulus) = False
+      using False
+      by (simp only: compare_less_false; arith)
+    have flag: flag = Zero
+      using rejected False
+      by arith
+    have present: nth (replace ?input 9 flag) 9 = Just Zero
+      by (simp add: flag)
+    have body: evaluates_in (record_failure 2) 1
+        (mk_configuration Zero (replace ?input 9 flag) bits)
+        (mk_configuration (length (record_failure 2))
+          ([remaining; coefficient; Suc missing; prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+      using evaluates_record_failure[where register = 2 and xs = (replace ?input 9 flag)
+        and missing = missing and bits = bits]
+      by (simp add: flag)
+    have actual: evaluates_in ?route 2
+        (mk_configuration Zero (replace ?input 9 flag) bits)
+        (mk_configuration (length ?route)
+          ([remaining; coefficient; Suc missing; prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+      using evaluates_branch_zero[OF present body, where positive = update]
+      by simp
+    have bounded: evaluates_within ?route (update_time modulus + 2)
+        (mk_configuration Zero (replace ?input 9 flag) bits)
+        (mk_configuration (length ?route)
+          ([remaining; coefficient; Suc missing; prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+      by (rule evaluates_in_within[OF actual]; omega)
+    show ?thesis
+      using bounded
+      by (simp add: test)
+  qed
+  have total: evaluates_within checked_update
+      ((9 ⋅ coefficient + 6 ⋅ modulus + 13) + (update_time modulus + 2))
+      (mk_configuration Zero ?input bits)
+      (mk_configuration (length checked_update)
+        ([remaining; if coefficient <? modulus then Zero else coefficient;
+          if coefficient <? modulus then missing else Suc missing;
+          if coefficient <? modulus then ?result else prior;
+          point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+    by (simp only: checked_update.def; rule evaluates_within_sequence_exit[OF first routed])
+  show ?thesis
+    using total
+    by (simp add: add_assoc)
+qed
+
+/// Skip the arithmetic after a failed read. Otherwise check the coefficient
+/// against the modulus before updating the accumulator.
+def guarded_update : program where
+  guarded_update = branch 2 (record_failure 2) checked_update
+
+/// Only a complete field below the modulus changes the accumulator or
+/// clears the coefficient. In all other cases the failure flag is set.
+lemma evaluates_guarded_update:
+    fixes remaining coefficient prior point modulus : ℕ
+      and complete : bool
+      and tail : list ℕ
+      and bits : list bool
+  assumes point: point < modulus
+      and previous: prior < modulus
+    shows evaluates_within guarded_update (9 ⋅ coefficient + 6 ⋅ modulus + update_time modulus + 16)
+      (mk_configuration Zero
+        ([remaining; coefficient; if complete then Zero else 1; prior; point; modulus;
+          Zero; Zero; Zero; Zero] ++ tail) bits)
+      (mk_configuration (length guarded_update)
+        ([remaining; if complete && (coefficient <? modulus) then Zero else coefficient;
+          if complete && (coefficient <? modulus) then Zero else 1;
+          if complete && (coefficient <? modulus) then
+            Residue.add modulus coefficient (Residue.multiply modulus point prior) else prior;
+          point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+proof (cases complete)
+  case True
+  let ?input = [remaining; coefficient; Zero; prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail
+  have flag: nth ?input 2 = Just Zero
+    by simp
+  have body: evaluates_within checked_update (9 ⋅ coefficient + 6 ⋅ modulus + update_time modulus + 15)
+      (mk_configuration Zero ?input bits)
+      (mk_configuration (length checked_update)
+        ([remaining; if coefficient <? modulus then Zero else coefficient;
+          if coefficient <? modulus then Zero else 1;
+          if coefficient <? modulus then
+            Residue.add modulus coefficient (Residue.multiply modulus point prior) else prior;
+          point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+    using evaluates_checked_update[OF point previous, where remaining = remaining and coefficient = coefficient
+      and missing = Zero and tail = tail and bits = bits]
+    by simp
+  show ?thesis
+    using evaluates_branch_zero_within[OF flag body, where positive = (record_failure 2)]
+    by (simp add: guarded_update.def True add_assoc)
+next
+  case False
+  let ?input = [remaining; coefficient; 1; prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail
+  have flag: nth ?input 2 = Just (Suc Zero)
+    by simp
+  have body: evaluates_in (record_failure 2) 1
+      (mk_configuration Zero (replace ?input 2 Zero) bits)
+      (mk_configuration (length (record_failure 2)) ?input bits)
+    using evaluates_record_failure[where register = 2 and xs = (replace ?input 2 Zero)
+      and missing = Zero and bits = bits]
+    by simp
+  have actual: evaluates_in guarded_update 3
+      (mk_configuration Zero ?input bits)
+      (mk_configuration (length guarded_update) ?input bits)
+    using evaluates_branch_positive[OF flag body, where zero = checked_update]
+    by (simp only: guarded_update.def; simp)
+  have bounded: evaluates_within guarded_update
+      (9 ⋅ coefficient + 6 ⋅ modulus + update_time modulus + 16)
+      (mk_configuration Zero ?input bits)
+      (mk_configuration (length guarded_update) ?input bits)
+    by (rule evaluates_in_within[OF actual]; omega)
+  show ?thesis
+    using bounded
+    by (simp only: False; simp)
+qed
+
+/// Read one unary field within the budget. Update the accumulator only
+/// if the separator is present and the coefficient is below the modulus.
+def read_update : program where
+  read_update = prepend UnaryQueue.bounded_reader guarded_update
+
+/// Bound the instruction count in terms of the read budget and modulus,
+/// including the cost of rejecting a field.
+def read_update_time : ℕ → ℕ → ℕ where
+  read_update_time width modulus = 12 ⋅ width + 6 ⋅ modulus + update_time modulus + 18
+
+/// A missing separator or an out-of-range coefficient sets the failure flag
+/// and leaves the accumulator unchanged. A valid field gives one Horner step.
+/// The same instruction bound covers all inputs.
+theorem evaluates_read_update:
+    fixes width prior point modulus : ℕ
+      and parsed : Unary.prefix_result
+      and tail : list ℕ
+      and bits : list bool
+  assumes parsed: parsed = Unary.read_bounded_field width bits Zero
+      and point: point < modulus
+      and previous: prior < modulus
+    shows evaluates_within read_update (read_update_time width modulus)
+      (mk_configuration Zero ([width; Zero; Zero; prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+      (mk_configuration (length read_update)
+        ([Unary.prefix_budget parsed;
+          if Unary.prefix_complete parsed && (Unary.prefix_value parsed <? modulus) then
+            Zero else Unary.prefix_value parsed;
+          if Unary.prefix_complete parsed && (Unary.prefix_value parsed <? modulus) then Zero else 1;
+          if Unary.prefix_complete parsed && (Unary.prefix_value parsed <? modulus) then
+            Residue.add modulus (Unary.prefix_value parsed) (Residue.multiply modulus point prior) else prior;
+          point; modulus; Zero; Zero; Zero; Zero] ++ tail) (Unary.prefix_rest parsed))
+proof -
+  let ?value = Unary.prefix_value parsed
+  let ?complete = Unary.prefix_complete parsed
+  let ?remaining = Unary.prefix_budget parsed
+  let ?suffix = Unary.prefix_rest parsed
+  let ?middle = [?remaining; ?value; if ?complete then Zero else 1;
+    prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail
+  let ?output = [?remaining;
+    if ?complete && (?value <? modulus) then Zero else ?value;
+    if ?complete && (?value <? modulus) then Zero else 1;
+    if ?complete && (?value <? modulus) then
+      Residue.add modulus ?value (Residue.multiply modulus point prior) else prior;
+    point; modulus; Zero; Zero; Zero; Zero] ++ tail
+  have first: evaluates_within UnaryQueue.bounded_reader (3 ⋅ width + 2)
+      (mk_configuration Zero ([width; Zero; Zero; prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+      (mk_configuration (length UnaryQueue.bounded_reader) ?middle ?suffix)
+    using UnaryQueue.evaluates_bounded_reader_within[where budget = width and value = Zero and missing = Zero
+      and word = bits and tail = ([prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail)]
+    by (simp only: parsed UnaryQueue.bounded_result_registers.def; simp)
+  have second: evaluates_within guarded_update (9 ⋅ ?value + 6 ⋅ modulus + update_time modulus + 16)
+      (mk_configuration Zero ?middle ?suffix)
+      (mk_configuration (length guarded_update) ?output ?suffix)
+    by (rule evaluates_guarded_update[OF point previous])
+  have run: evaluates_within read_update
+      ((3 ⋅ width + 2) + (9 ⋅ ?value + 6 ⋅ modulus + update_time modulus + 16))
+      (mk_configuration Zero ([width; Zero; Zero; prior; point; modulus; Zero; Zero; Zero; Zero] ++ tail) bits)
+      (mk_configuration (length read_update) ?output ?suffix)
+    by (simp only: read_update.def; rule evaluates_within_sequence_exit[OF first second])
+  have value_bound: ?value ≤ width
+    using Unary.read_bounded_field_bounds[where budget = width and word = bits and value = Zero]
+    by (simp only: parsed; simp)
+  have multiply_bound: 9 ⋅ ?value ≤ 9 ⋅ width
+    by (rule mul_le_mono[OF le_refl value_bound])
+  have allowance: (3 ⋅ width + 2) + (9 ⋅ ?value + 6 ⋅ modulus + update_time modulus + 16) ≤
+      read_update_time width modulus
+    using multiply_bound
+    by (simp only: read_update_time.def; omega)
+  show ?thesis
+    by (rule evaluates_within_mono[OF run allowance])
+qed
+
+/// Ten fixed registers store the parser, Horner value, point, modulus and
+/// four restored workspaces. The counted field loop uses the next register.
+def register_frame : UnaryQueue.scan_state ℕ → ℕ → ℕ → list ℕ where
+  register_frame state point modulus =
+    [UnaryQueue.scan_budget state; UnaryQueue.scan_coefficient state; if UnaryQueue.scan_failed state then 1 else Zero;
+      UnaryQueue.scan_value state; point; modulus; Zero; Zero; Zero; Zero]
+
+/// Initialise the budget, accumulator, point, modulus and field count.
+/// The coefficient, failure flag and four work registers start at zero.
+def evaluation_registers : ℕ → ℕ → ℕ → ℕ → ℕ → list ℕ where
+  evaluation_registers budget value point modulus count =
+    register_frame (UnaryQueue.mk_scan_state budget Zero False value []) point modulus ++ [count]
+
+/// An earlier failure leaves the state unchanged. Otherwise read the next
+/// field and either update the accumulator or record failure.
+def step_state : ℕ → ℕ → UnaryQueue.scan_state ℕ → UnaryQueue.scan_state ℕ where
+  step_state modulus point state =
+    (if UnaryQueue.scan_failed state then state else
+      let parsed = Unary.read_bounded_field (UnaryQueue.scan_budget state) (UnaryQueue.scan_word state) Zero in
+      let accepted = Unary.prefix_complete parsed && (Unary.prefix_value parsed <? modulus) in
+      UnaryQueue.mk_scan_state (Unary.prefix_budget parsed)
+        (if accepted then Zero else Unary.prefix_value parsed) (notb accepted)
+        (if accepted then Residue.add modulus (Unary.prefix_value parsed)
+          (Residue.multiply modulus point (UnaryQueue.scan_value state)) else UnaryQueue.scan_value state)
+        (Unary.prefix_rest parsed))
+
+/// Process the prescribed number of fields, retaining failure rather than
+/// resuming parsing after a malformed field.
+fun scan_fields : ℕ → ℕ → ℕ → UnaryQueue.scan_state ℕ → UnaryQueue.scan_state ℕ where
+  scan_fields Zero modulus point state = state |
+  scan_fields (Suc count) modulus point state =
+    scan_fields count modulus point (step_state modulus point state)
+
+/// Reading a field cannot increase the remaining budget.
+lemma step_state_budget_le:
+  shows UnaryQueue.scan_budget (step_state modulus point state) ≤ UnaryQueue.scan_budget state
+proof (cases (UnaryQueue.scan_failed state))
+  case True
+  show ?thesis
+    by (simp add: step_state.def True)
+next
+  case False
+  show ?thesis
+    using Unary.read_bounded_field_bounds[where budget = (UnaryQueue.scan_budget state) and word = (UnaryQueue.scan_word state)
+      and value = Zero]
+    by (simp add: step_state.def False)
+qed
+
+/// A successful step leaves the coefficient register at zero.
+lemma step_state_coefficient_zero:
+  assumes successful: UnaryQueue.scan_failed (step_state modulus point state) = False
+    shows UnaryQueue.scan_coefficient (step_state modulus point state) = Zero
+proof (cases (UnaryQueue.scan_failed state))
+  case True
+  show ?thesis
+    using successful True
+    by (auto simp: step_state.def)
+next
+  case False
+  let ?parsed = Unary.read_bounded_field (UnaryQueue.scan_budget state) (UnaryQueue.scan_word state) Zero
+  show ?thesis
+    using successful False
+    by (cases (Unary.prefix_complete ?parsed && (Unary.prefix_value ?parsed <? modulus)))
+      (auto simp: step_state.def False)
+qed
+
+/// A canonical previous accumulator remains canonical after success or failure.
+lemma step_state_value_less:
+  assumes previous: UnaryQueue.scan_value state < modulus
+    shows UnaryQueue.scan_value (step_state modulus point state) < modulus
+proof (cases (UnaryQueue.scan_failed state))
+  case True
+  show ?thesis
+    using previous
+    by (simp add: step_state.def True)
+next
+  case False
+  let ?parsed = Unary.read_bounded_field (UnaryQueue.scan_budget state) (UnaryQueue.scan_word state) Zero
+  have nonzero: modulus ≠ Zero
+    using previous
+    by omega
+  have canonical: Residue.add modulus a b < modulus for a b
+    by (simp only: Residue.add.def; rule remainder_less[OF nonzero])
+  show ?thesis
+    using previous canonical
+    by (cases (Unary.prefix_complete ?parsed && (Unary.prefix_value ?parsed <? modulus)))
+      (simp add: step_state.def False)
+qed
+
+/// Preserve an earlier failure without consuming any later FIFO data.
+def field_step : program where
+  field_step = branch 2 (record_failure 2) read_update
+
+/// The program implements the field transition even on malformed input.
+/// It preserves the loop counter and all later registers.
+theorem evaluates_field_step:
+    fixes state : UnaryQueue.scan_state ℕ
+      and point modulus : ℕ
+      and tail : list ℕ
+  assumes ready: UnaryQueue.scan_failed state = False ⇒ UnaryQueue.scan_coefficient state = Zero
+      and point: point < modulus
+      and previous: UnaryQueue.scan_value state < modulus
+    shows evaluates_within field_step (read_update_time (UnaryQueue.scan_budget state) modulus + 2)
+      (mk_configuration Zero (register_frame state point modulus ++ tail) (UnaryQueue.scan_word state))
+      (mk_configuration (length field_step)
+        (register_frame (step_state modulus point state) point modulus ++ tail)
+        (UnaryQueue.scan_word (step_state modulus point state)))
+proof (cases (UnaryQueue.scan_failed state))
+  case True
+  let ?input = register_frame state point modulus ++ tail
+  have flag: nth ?input 2 = Just (Suc Zero)
+    by (simp add: register_frame.def True)
+  have body: evaluates_in (record_failure 2) 1
+      (mk_configuration Zero (replace ?input 2 Zero) (UnaryQueue.scan_word state))
+      (mk_configuration (length (record_failure 2)) ?input (UnaryQueue.scan_word state))
+    using evaluates_record_failure[where register = 2 and xs = (replace ?input 2 Zero)
+      and missing = Zero and bits = (UnaryQueue.scan_word state)]
+    by (simp add: register_frame.def True)
+  have actual: evaluates_in field_step 3
+      (mk_configuration Zero ?input (UnaryQueue.scan_word state))
+      (mk_configuration (length field_step) ?input (UnaryQueue.scan_word state))
+    using evaluates_branch_positive[OF flag body, where zero = read_update]
+    by (simp add: field_step.def)
+  have bounded: evaluates_within field_step (read_update_time (UnaryQueue.scan_budget state) modulus + 2)
+      (mk_configuration Zero ?input (UnaryQueue.scan_word state))
+      (mk_configuration (length field_step) ?input (UnaryQueue.scan_word state))
+    by (rule evaluates_in_within[OF actual]; simp only: read_update_time.def; omega)
+  show ?thesis
+    using bounded
+    by (simp add: step_state.def True)
+next
+  case False
+  have coefficient: UnaryQueue.scan_coefficient state = Zero
+    using ready False
+    by iprover
+  let ?parsed = Unary.read_bounded_field (UnaryQueue.scan_budget state) (UnaryQueue.scan_word state) Zero
+  let ?input = register_frame state point modulus ++ tail
+  let ?updated = step_state modulus point state
+  have parsed: ?parsed = Unary.read_bounded_field (UnaryQueue.scan_budget state) (UnaryQueue.scan_word state) Zero
+    by simp
+  have flag: nth ?input 2 = Just Zero
+    by (simp add: register_frame.def False)
+  have body: evaluates_within read_update (read_update_time (UnaryQueue.scan_budget state) modulus)
+      (mk_configuration Zero ?input (UnaryQueue.scan_word state))
+      (mk_configuration (length read_update) (register_frame ?updated point modulus ++ tail) (UnaryQueue.scan_word ?updated))
+    using evaluates_read_update[where width = (UnaryQueue.scan_budget state) and prior = (UnaryQueue.scan_value state)
+      and parsed = ?parsed and tail = tail and bits = (UnaryQueue.scan_word state), OF parsed point previous]
+    by (cases (Unary.prefix_complete ?parsed && (Unary.prefix_value ?parsed <? modulus)))
+      (simp add: register_frame.def step_state.def False coefficient)
+  have actual: evaluates_within field_step (read_update_time (UnaryQueue.scan_budget state) modulus + 1)
+      (mk_configuration Zero ?input (UnaryQueue.scan_word state))
+      (mk_configuration (length field_step) (register_frame ?updated point modulus ++ tail) (UnaryQueue.scan_word ?updated))
+    using evaluates_branch_zero_within[OF flag body, where positive = (record_failure 2)]
+    by (simp add: field_step.def)
+  show ?thesis
+    by (rule evaluates_within_mono[OF actual]; omega)
+qed
+
+/// Register 10 counts the coefficient fields still to process.
+def fields_reader : program where
+  fields_reader = Loop.repeat 10 field_step
+
+/// A fixed input cap and modulus bound every iteration, even after failure.
+def fields_time : ℕ → ℕ → ℕ → ℕ where
+  fields_time count width modulus = count ⋅ (read_update_time width modulus + 4) + 1
+
+/// The loop runs for the requested number of iterations. After a failure,
+/// later iterations leave the unread input untouched. The instruction bound
+/// is polynomial in the initial budget, modulus and iteration count.
+theorem evaluates_fields_reader:
+    fixes count width point modulus : ℕ
+      and state : UnaryQueue.scan_state ℕ
+      and tail : list ℕ
+  assumes ready: UnaryQueue.scan_failed state = False ⇒ UnaryQueue.scan_coefficient state = Zero
+      and point: point < modulus
+      and previous: UnaryQueue.scan_value state < modulus
+      and budget: UnaryQueue.scan_budget state ≤ width
+    shows evaluates_within fields_reader (fields_time count width modulus)
+      (mk_configuration Zero (register_frame state point modulus ++ count # tail) (UnaryQueue.scan_word state))
+      (mk_configuration (length fields_reader)
+        (register_frame (scan_fields count modulus point state) point modulus ++ Zero # tail)
+        (UnaryQueue.scan_word (scan_fields count modulus point state)))
+using ready previous budget
+proof (induct count arbitrary: state)
+  case (Zero current)
+  let ?input = register_frame current point modulus ++ Zero # tail
+  have guard: nth ?input 10 = Just Zero
+    by (simp add: register_frame.def)
+  have actual: evaluates_in fields_reader 1
+      (mk_configuration Zero ?input (UnaryQueue.scan_word current))
+      (mk_configuration (length fields_reader) ?input (UnaryQueue.scan_word current))
+    by (simp only: fields_reader.def; rule Loop.evaluates_repeat_zero[OF guard])
+  have bounded: evaluates_within fields_reader 1
+      (mk_configuration Zero ?input (UnaryQueue.scan_word current))
+      (mk_configuration (length fields_reader) ?input (UnaryQueue.scan_word current))
+    by (rule evaluates_in_within[OF actual]; simp)
+  show ?case
+    using bounded
+    by (simp only: fields_time.def scan_fields.simps; simp)
+next
+  case (Suc k current)
+  let ?updated = step_state modulus point current
+  let ?before = register_frame current point modulus ++ Suc k # tail
+  let ?after = register_frame ?updated point modulus ++ k # tail
+  let ?allowance = read_update_time width modulus + 2
+  have ready: UnaryQueue.scan_failed current = False ⇒ UnaryQueue.scan_coefficient current = Zero
+    using Suc.prems
+    by iprover
+  have previous: UnaryQueue.scan_value current < modulus
+    using Suc.prems
+    by iprover
+  have budget: UnaryQueue.scan_budget current ≤ width
+    using Suc.prems
+    by iprover
+  have next_budget: UnaryQueue.scan_budget ?updated ≤ width
+    by (rule le_trans[OF step_state_budget_le budget])
+  have next_ready: UnaryQueue.scan_failed ?updated = False ⇒ UnaryQueue.scan_coefficient ?updated = Zero
+    by (rule step_state_coefficient_zero)
+  have next_value: UnaryQueue.scan_value ?updated < modulus
+    by (rule step_state_value_less[OF previous])
+  have body: evaluates_within field_step (read_update_time (UnaryQueue.scan_budget current) modulus + 2)
+      (mk_configuration Zero (replace ?before 10 k) (UnaryQueue.scan_word current))
+      (mk_configuration (length field_step) ?after (UnaryQueue.scan_word ?updated))
+    using evaluates_field_step[OF ready point previous, where tail = (k # tail)]
+    by (simp add: register_frame.def)
+  have body_bound: read_update_time (UnaryQueue.scan_budget current) modulus + 2 ≤ ?allowance
+    using budget
+    by (simp only: read_update_time.def; omega)
+  have bounded_body: evaluates_within field_step ?allowance
+      (mk_configuration Zero (replace ?before 10 k) (UnaryQueue.scan_word current))
+      (mk_configuration (length field_step) ?after (UnaryQueue.scan_word ?updated))
+    by (rule evaluates_within_mono[OF body body_bound])
+  have remaining: evaluates_within fields_reader (fields_time k width modulus)
+      (mk_configuration Zero ?after (UnaryQueue.scan_word ?updated))
+      (mk_configuration (length fields_reader)
+        (register_frame (scan_fields k modulus point ?updated) point modulus ++ Zero # tail)
+        (UnaryQueue.scan_word (scan_fields k modulus point ?updated)))
+    by (rule Suc.IH[OF next_ready next_value next_budget])
+  have guard: nth ?before 10 = Just (Suc k)
+    by (simp add: register_frame.def)
+  have continuation: evaluates_within (Loop.repeat 10 field_step) (fields_time k width modulus)
+      (mk_configuration Zero ?after (UnaryQueue.scan_word ?updated))
+      (mk_configuration (length fields_reader)
+        (register_frame (scan_fields k modulus point ?updated) point modulus ++ Zero # tail)
+        (UnaryQueue.scan_word (scan_fields k modulus point ?updated)))
+    using remaining
+    by (simp only: fields_reader.def)
+  have actual: evaluates_within fields_reader (?allowance + fields_time k width modulus + 2)
+      (mk_configuration Zero ?before (UnaryQueue.scan_word current))
+      (mk_configuration (length fields_reader)
+        (register_frame (scan_fields k modulus point ?updated) point modulus ++ Zero # tail)
+        (UnaryQueue.scan_word (scan_fields k modulus point ?updated)))
+    using Loop.evaluates_repeat_step_within[OF guard bounded_body continuation]
+    by (simp only: fields_reader.def)
+  have cost: ?allowance + fields_time k width modulus + 2 = fields_time (Suc k) width modulus
+    by (simp only: fields_time.def; ring)
+  show ?case
+    using actual
+    by (simp only: cost scan_fields.simps)
+qed
+
+/// For coefficients below the modulus, the scanner folds the Horner step
+/// over the fields in input order and leaves the suffix unread. This identity
+/// holds for any initial accumulator.
+lemma scan_fields_encoded:
+    fixes coefficients : list ℕ
+      and prior point modulus padding : ℕ
+      and suffix : list bool
+  assumes canonical: ∀coefficient ← coefficients. coefficient < modulus
+    shows scan_fields (length coefficients) modulus point
+      (UnaryQueue.mk_scan_state (length (Unary.encode coefficients) + padding) Zero False prior
+        (Unary.encode coefficients ++ suffix)) =
+      UnaryQueue.mk_scan_state padding Zero False
+        (foldl (λvalue coefficient. Residue.add modulus coefficient
+          (Residue.multiply modulus point value)) prior coefficients) suffix
+using canonical
+proof (induct coefficients arbitrary: prior)
+  case Nil
+  show ?case
+    by (simp add: scan_fields.simps)
+next
+  case (Cons coefficient remaining current)
+  let ?width = length (Unary.encode remaining) + padding
+  let ?value = Residue.add modulus coefficient (Residue.multiply modulus point current)
+  let ?input = UnaryQueue.mk_scan_state (length (Unary.encode (coefficient # remaining)) + padding)
+    Zero False current (Unary.encode (coefficient # remaining) ++ suffix)
+  let ?after = UnaryQueue.mk_scan_state ?width Zero False ?value (Unary.encode remaining ++ suffix)
+  have coefficient: coefficient < modulus
+    using Cons.prems
+    by simp
+  have canonical: ∀c ← remaining. c < modulus
+    using Cons.prems
+    by simp
+  have test: (coefficient <? modulus) = True
+    using coefficient
+    by (simp only: compare_less_true)
+  have parsed: Unary.read_bounded_field (Suc (coefficient + length (Unary.encode remaining) + padding))
+      (Unary.ones coefficient ++ False # (Unary.encode remaining ++ suffix)) Zero =
+      Unary.mk_prefix_result ?width coefficient (Unary.encode remaining ++ suffix) True
+    using Unary.read_bounded_field_ones[where value = coefficient and remaining = ?width
+      and suffix = (Unary.encode remaining ++ suffix) and accumulator = Zero]
+    by (simp add: add_assoc append_assoc)
+  have first: step_state modulus point ?input = ?after
+    by (simp add: step_state.def parsed test append_assoc)
+  have remaining: scan_fields (length remaining) modulus point ?after =
+      UnaryQueue.mk_scan_state padding Zero False
+        (foldl (λvalue c. Residue.add modulus c (Residue.multiply modulus point value)) ?value remaining) suffix
+    by (rule Cons.IH[OF canonical])
+  show ?case
+    using remaining
+    by (simp only: length.simps scan_fields.simps first foldl.simps)
+qed
+
+/// For coefficients, point and initial accumulator below the modulus, the
+/// reader computes the Horner fold in input order. Register 10 ends at zero.
+/// The queue suffix and later registers are unchanged.
+theorem evaluates_fields_encoded:
+    fixes coefficients : list ℕ
+      and prior point modulus padding : ℕ
+      and suffix : list bool
+      and tail : list ℕ
+  assumes canonical: ∀coefficient ← coefficients. coefficient < modulus
+      and point: point < modulus
+      and previous: prior < modulus
+    shows evaluates_within fields_reader
+      (fields_time (length coefficients) (length (Unary.encode coefficients) + padding) modulus)
+      (mk_configuration Zero
+        (evaluation_registers (length (Unary.encode coefficients) + padding) prior point modulus
+          (length coefficients) ++ tail) (Unary.encode coefficients ++ suffix))
+      (mk_configuration (length fields_reader)
+        (evaluation_registers padding
+          (foldl (λvalue coefficient. Residue.add modulus coefficient
+            (Residue.multiply modulus point value)) prior coefficients) point modulus Zero ++ tail) suffix)
+proof -
+  let ?width = length (Unary.encode coefficients) + padding
+  let ?input = UnaryQueue.mk_scan_state ?width Zero False prior (Unary.encode coefficients ++ suffix)
+  have ready: UnaryQueue.scan_failed ?input = False ⇒ UnaryQueue.scan_coefficient ?input = Zero
+    by simp
+  have current_value: UnaryQueue.scan_value ?input < modulus
+    using previous
+    by simp
+  have budget: UnaryQueue.scan_budget ?input ≤ ?width
+    by simp
+  have run: evaluates_within fields_reader (fields_time (length coefficients) ?width modulus)
+      (mk_configuration Zero (register_frame ?input point modulus ++ length coefficients # tail) (UnaryQueue.scan_word ?input))
+      (mk_configuration (length fields_reader)
+        (register_frame (scan_fields (length coefficients) modulus point ?input) point modulus ++ Zero # tail)
+        (UnaryQueue.scan_word (scan_fields (length coefficients) modulus point ?input)))
+    by (rule evaluates_fields_reader[OF ready point current_value budget])
+  have result: scan_fields (length coefficients) modulus point ?input =
+      UnaryQueue.mk_scan_state padding Zero False
+        (foldl (λvalue coefficient. Residue.add modulus coefficient
+          (Residue.multiply modulus point value)) prior coefficients) suffix
+    by (rule scan_fields_encoded[OF canonical])
+  show ?thesis
+    using run
+    by (simp add: result evaluation_registers.def register_frame.def)
+qed
+
+/// The polynomial lists its constant term first. Reading the unary fields
+/// in reverse list order gives its value modulo the supplied modulus.
+theorem evaluates_polynomial_coefficients:
+    fixes coefficients : list ℕ
+      and point modulus padding : ℕ
+      and suffix : list bool
+      and tail : list ℕ
+  assumes canonical: ∀coefficient ← coefficients. coefficient < modulus
+      and point: point < modulus
+    shows evaluates_within fields_reader
+      (fields_time (length coefficients) (length (Unary.encode (reverse coefficients)) + padding) modulus)
+      (mk_configuration Zero
+        (evaluation_registers (length (Unary.encode (reverse coefficients)) + padding) Zero point modulus
+          (length coefficients) ++ tail) (Unary.encode (reverse coefficients) ++ suffix))
+      (mk_configuration (length fields_reader)
+        (evaluation_registers padding
+          (horner (Residue.add modulus) Zero (Residue.multiply modulus) coefficients point) point modulus Zero ++ tail) suffix)
+proof -
+  have reversed: ∀coefficient ← reverse coefficients. coefficient < modulus
+    using canonical
+    by (simp only: list.every_member member_reverse)
+  have positive: Zero < modulus
+    using point
+    by omega
+  show ?thesis
+    using evaluates_fields_encoded[where prior = Zero and padding = padding
+      and suffix = suffix and tail = tail, OF reversed point positive]
+    by (simp only: length_reverse horner_reverse_foldl)
+qed

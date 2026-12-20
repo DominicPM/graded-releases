@@ -1,0 +1,300 @@
+/// The final check of the datatype theory solver, once the assignment is
+/// complete.
+///
+/// The lemmas sent as terms meet ([`theory@Logic.SMT.Datatypes.Propagate`])
+/// make the constructions of each class agree, and two obligations remain
+/// for the model, which values each class of a datatype sort by its
+/// construction. First, no value of a datatype lies inside itself, so the
+/// classes, the fields of their constructions and the reads of the arrays
+/// among those fields must form no cycle ([`check_acyclic`]): the search
+/// (`Logic.SMT.Datatypes.Acyclicity`) runs over the slot terms of the
+/// classes, from every constructor application, along an edge to each field
+/// of a datatype sort and through each field of an array sort to each read
+/// of a datatype sort of its class ([`field_edges`]), and a cycle found is
+/// sent as its acyclicity lemma, which the E-graph makes a conflict. A read
+/// of an array sort is not followed, so a cycle through arrays of arrays
+/// goes unseen. Second, every class of a datatype sort needs a constructor
+/// application ([`complete_item`]). A class of a datatype with eta, one
+/// constructor whose fields are all named, is given its eta lemma
+/// (`Logic.SMT.Datatypes.Split`), whose fields are its own selections. Of
+/// the other datatypes, a class with a true tester is expanded
+/// into the tester's constructor applied to fresh fields
+/// (`Logic.SMT.Datatypes.Split`), and any other class is split by the
+/// exhaustion of its slot term, deciding first the tester of a constructor
+/// without fields of datatype sorts ([`split_class`]), so that the fresh
+/// fields of an unconstrained value do not unfold without end.
+///
+/// The check sends nothing when every obligation holds, and answers that it
+/// does not know when the search runs out of steps or a field sort of a
+/// true tester's constructor, of a datatype without eta, has no inhabitant
+/// to expand it with.
+theory Logic.SMT.Datatypes.Final where
+
+open import Data.Boolean.Basic
+import Data.Hash.Basic
+import Data.Hash.Map as Hash
+import Data.Linked.Registry as Registry
+open import Data.List.Basic
+import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Core.Workspace
+import Logic.SMT.Datatypes.Acyclicity as Acyclicity
+open import Logic.SMT.Datatypes.Certificate
+open import Logic.SMT.Datatypes.Check
+open import Logic.SMT.Datatypes.Lemmas
+open import Logic.SMT.Datatypes.Merge
+open import Logic.SMT.Datatypes.Propagate
+open import Logic.SMT.Datatypes.Signature
+open import Logic.SMT.Datatypes.Split
+open import Logic.SMT.Datatypes.State
+import Logic.SMT.EGraph.Basic as EGraph
+open import Logic.SMT.EGraph.Query as Query
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Acyclicity.
+section Acyclicity
+
+/// The reads in `reads` of the arrays of the class with root `a`.
+def reads_of : Hash.hash_map ℕ (list ℕ) → ℕ → list ℕ where
+  reads_of reads a = Maybe.default [] (Hash.lookup reads a)
+
+/// The reads of datatype sorts among `remaining` registrations from the
+/// `i`-th, added to `reads` under the root of the class of the array that
+/// each reads.
+fun reads_from :
+    Registry.registry → EGraph.egraph → table → ℕ → ℕ → Hash.hash_map ℕ (list ℕ) →
+      Hash.hash_map ℕ (list ℕ) where
+  reads_from items g terms i Zero reads = reads |
+  reads_from items g terms i (Suc remaining) reads =
+    (let r = Registry.value_of items i in
+     let a = Query.find g (field_at terms r Zero) in
+     let read = Registry.kind_of items i == kind.index Terms && operator_of terms r == Select in
+     let reads = (if read then Hash.insert reads a (r # reads_of reads a) else reads) in
+     reads_from items g terms (Suc i) remaining reads)
+
+/// The edges through the field at position `k` of the constructor
+/// application `m`: to the field when its sort is a datatype, and through
+/// it to each of the `reads` of its class when its sort is an array sort.
+def field_edges :
+    Hash.hash_map ℕ (list ℕ) → EGraph.egraph → table → ℕ → ℕ → list Acyclicity.edge where
+  field_edges reads g terms m k =
+    (let x = field_at terms m k in
+     case sort_of terms x of
+       Datatype _ ⇒ [Acyclicity.Edge x [Field m k]]
+     | ArraySort _ _ ⇒
+         map (λr. Acyclicity.Edge r [Field m k; Read r]) (reads_of reads (Query.find g x))
+     | _ ⇒ [])
+
+/// The edges through `remaining` fields of the constructor application `m`
+/// from position `k`.
+fun fields_edges :
+    Hash.hash_map ℕ (list ℕ) → EGraph.egraph → table → ℕ → ℕ → ℕ → list Acyclicity.edge where
+  fields_edges reads g terms m k Zero = [] |
+  fields_edges reads g terms m k (Suc remaining) =
+    field_edges reads g terms m k ++ fields_edges reads g terms m (Suc k) remaining
+
+/// The edges of the constructor applications among `remaining`
+/// registrations from the `i`-th, added to `edges`.
+fun edges_from :
+    Registry.registry → EGraph.egraph → table → Hash.hash_map ℕ (list ℕ) → ℕ → ℕ →
+      Hash.hash_map ℕ (Vector.vector Acyclicity.edge) →
+      Hash.hash_map ℕ (Vector.vector Acyclicity.edge) where
+  edges_from items g terms reads i Zero edges = edges |
+  edges_from items g terms reads i (Suc remaining) edges =
+    (let m = Registry.value_of items i in
+     let width = length (arguments_of terms m) in
+     let edges =
+       (if Registry.kind_of items i == kind.index Constructions then
+          Hash.insert edges m (Vector.of_list (fields_edges reads g terms m Zero width))
+        else edges) in
+     edges_from items g terms reads (Suc i) remaining edges)
+
+/// The number of `edges` from the constructor application `m`.
+def width_in : Hash.hash_map ℕ (Vector.vector Acyclicity.edge) → ℕ → ℕ where
+  width_in edges m =
+    (case Hash.lookup edges m of Maybe.Nothing ⇒ Zero | Maybe.Just out ⇒ Vector.size out)
+
+/// The edge in `edges` at position `k` from the constructor application
+/// `m`: an edge to the node zero without steps beyond its edges.
+def edge_in : Hash.hash_map ℕ (Vector.vector Acyclicity.edge) → ℕ → ℕ → Acyclicity.edge where
+  edge_in edges m k =
+    (let none = Acyclicity.Edge Zero [] in
+     case Hash.lookup edges m of
+       Maybe.Nothing ⇒ none
+     | Maybe.Just out ⇒ Maybe.default none (Vector.get out k))
+
+/// The classes as the acyclicity search sees them: each named by its slot
+/// term, with its construction, and the `edges` of each constructor
+/// application.
+def class_view :
+    Registry.registry → EGraph.egraph → Hash.hash_map ℕ (Vector.vector Acyclicity.edge) →
+      Acyclicity.view where
+  class_view items g edges =
+    Acyclicity.View (slot_term g Datatypes) (construction items) (width_in edges) (edge_in edges)
+
+/// The constructor applications among `remaining` registrations from the
+/// `i`-th, before `starts`, with `fuel` increased by the steps that the
+/// search may spend on each: one to start from it, one for each of its
+/// `edges` and one to leave it.
+fun starts_from :
+    Registry.registry → Hash.hash_map ℕ (Vector.vector Acyclicity.edge) → ℕ → ℕ → list ℕ → ℕ →
+      list ℕ × ℕ where
+  starts_from items edges i Zero starts fuel = (starts, fuel) |
+  starts_from items edges i (Suc remaining) starts fuel =
+    (let m = Registry.value_of items i in
+     if Registry.kind_of items i == kind.index Constructions then
+       starts_from items edges (Suc i) remaining (m # starts) (fuel + width_in edges m + 2)
+     else starts_from items edges (Suc i) remaining starts fuel)
+
+/// The node that a step of a cycle reaches: the field of a field step, and
+/// the read of a read step.
+fun step_part : table → cycle_step → ℕ where
+  step_part terms (Field m k) = field_at terms m k |
+  step_part _ (Read r) = r
+
+/// The node that the first step of a path starts from, or `d` for the
+/// empty path.
+fun leading : table → ℕ → list cycle_step → ℕ where
+  leading _ d [] = d |
+  leading terms _ (step # _) = step_source terms step
+
+/// The literals $\neg(p_j = s_{j+1})$ of the steps of a cycle, for the node
+/// $p_j$ that each step reaches and the node $s_{j+1}$ that the next starts
+/// from, with `first` after the last step, omitting each equation whose two
+/// sides are one node.
+fun cycle_literals : workspace → ℕ → list cycle_step → workspace × list ℕ where
+  cycle_literals ws first [] = (ws, []) |
+  cycle_literals ws first (step # rest) =
+    (let x = step_part (terms ws) step in
+     let y = leading (terms ws) first rest in
+     if x == y then cycle_literals ws first rest
+     else
+       (let (ws, l) = equation ws x y False in
+        let (ws, ls) = cycle_literals ws first rest in
+        (ws, l # ls)))
+
+/// Send the acyclicity lemma of a cycle.
+def send_acyclic : workspace → signature → list cycle_step → workspace where
+  send_acyclic ws s path =
+    (let (ws, ls) = cycle_literals ws (leading (terms ws) Zero path) path in
+     send_lemma ws s ls (Acyclic path))
+
+/// Search the classes for a cycle and send its lemma, or answer that the
+/// check does not know when the search runs out of steps; tell whether
+/// either was sent.
+def check_acyclic :
+    datatype_state → signature → EGraph.egraph → workspace → datatype_state × workspace × bool where
+  check_acyclic state s g ws =
+    (let items = lists state in
+     let n = Registry.item_count items in
+     let reads = reads_from items g (terms ws) Zero n Hash.empty in
+     let edges = edges_from items g (terms ws) reads Zero n Hash.empty in
+     let (starts, fuel) = starts_from items edges Zero n [] 1 in
+     let v = class_view items g edges in
+     let (outcome, state) = search_cycle state v starts fuel in
+     case outcome of
+       Acyclicity.Clear ⇒ (state, ws, False)
+     | Acyclicity.Cycle path ⇒ (state, send_acyclic ws s path, True)
+     | Acyclicity.Unfinished ⇒ (state, submit ws Inconclusive, True))
+
+/// Splitting.
+section Splitting
+
+/// Whether none of `remaining` fields from position `k` of the constructor
+/// `c` has a datatype sort.
+fun flat_fields : signature → ℕ → ℕ → ℕ → bool where
+  flat_fields s c k Zero = True |
+  flat_fields s c k (Suc remaining) =
+    (case field_sort_at s c k of
+       Maybe.Nothing ⇒ True
+     | Maybe.Just field ⇒ datatype_code field == Zero && flat_fields s c (Suc k) remaining)
+
+/// The first of `remaining` constructors from the number `c` without fields
+/// of datatype sorts, or `fallback` when there is none.
+fun base_from : signature → ℕ → ℕ → ℕ → ℕ where
+  base_from s fallback c Zero = fallback |
+  base_from s fallback c (Suc remaining) =
+    (if flat_fields s c Zero (constructor_arity s c) then c
+     else base_from s fallback (Suc c) remaining)
+
+/// The constructor of the datatype `d` that a split decides first: its
+/// first constructor without fields of datatype sorts, or else its first
+/// constructor.
+def base_constructor : signature → ℕ → ℕ where
+  base_constructor s d = (let c = first_constructor s d in base_from s c c (constructor_count s d))
+
+/// Split the class with slot term `r` of a datatype sort by the exhaustion
+/// of `r`, unless it has been split, and declare the tester of the
+/// datatype's [base constructor][`base_constructor`] a case split
+/// ([`constant@Split`]): the search decides it next, true, and keeps it
+/// first after backtracking until conflicts pass it, so that a refused
+/// assignment is not rebuilt before the split.
+def split_class : datatype_state → signature → workspace → ℕ → datatype_state × workspace where
+  split_class state s ws r =
+    (case datatype_code (sort_of (terms ws) r) of
+       Zero ⇒ (state, ws)
+     | Suc d ⇒
+         (if was_sent state r r then (state, ws)
+          else
+            (let (state, ws) = send_exhaustive state ws s r in
+             let (ws, b) = intern_node ws (Node (Tester (base_constructor s d)) [r] Boolean) in
+             let (ws, l) = literal ws b True in
+             (state, submit ws (Split l)))))
+
+/// Constructions.
+section Constructions
+
+/// Whether the node `t` has the sort of a datatype with eta.
+def eta_sort : signature → table → ℕ → bool where
+  eta_sort s terms t =
+    (case datatype_code (sort_of terms t) of
+       Zero ⇒ False
+     | Suc d ⇒ has_eta s d)
+
+/// Give the class of the registration `i` the construction it needs, when
+/// it has none: by its eta lemma for a datatype with eta, and otherwise by
+/// expanding a true tester or splitting the class of a term of a datatype
+/// sort or of a selection's argument.
+def complete_item :
+    datatype_state → signature → EGraph.egraph → workspace → ℕ → datatype_state × workspace where
+  complete_item state s g ws i =
+    (let items = lists state in
+     let k = Registry.kind_of items i in
+     let t = Registry.value_of items i in
+     let x = Registry.owner_of items i in
+     let r = slot_term g Datatypes x in
+     if notb (construction items r == Zero) then (state, ws)
+     else if eta_sort s (terms ws) r then send_eta state ws s r
+     else if k == kind.index Tests then
+       (if assignment_code g t == 1 then
+          (let (state, ws, expanded) = send_expansion state ws s x t in
+           if expanded then (state, ws) else (state, submit ws Inconclusive))
+        else (state, ws))
+     else if k == kind.index Selections || k == kind.index Terms then split_class state s ws r
+     else (state, ws))
+
+/// Give the classes of `remaining` registrations from the `i`-th the
+/// constructions they need.
+fun complete_from :
+    datatype_state → signature → EGraph.egraph → workspace → ℕ → ℕ →
+      datatype_state × workspace where
+  complete_from state s g ws i Zero = (state, ws) |
+  complete_from state s g ws i (Suc remaining) =
+    (let (state, ws) = complete_item state s g ws i in
+     complete_from state s g ws (Suc i) remaining)
+
+/// The final check: place the pending registrations, then look for a
+/// cycle, and when there is none give every class the construction it
+/// needs.
+def check_datatypes :
+    datatype_state → signature → EGraph.egraph → workspace → datatype_state × workspace where
+  check_datatypes state s g ws =
+    (let (state, ws) = settle state s g ws in
+     let (state, ws, found) = check_acyclic state s g ws in
+     let n = Registry.item_count (lists state) in
+     if found then (state, ws) else complete_from state s g ws Zero n)

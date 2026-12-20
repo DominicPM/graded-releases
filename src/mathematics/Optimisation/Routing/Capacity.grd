@@ -1,0 +1,889 @@
+/// Lower bounds for capacitated vehicle routing from a linear relaxation.
+///
+/// The linear programme [`relaxation`] uses one variable for each undirected
+/// edge $(u,v)$ with $u<v<n$. Its index [`slot`] is its position in [`edges`].
+/// For a feasible fleet, [`traversals`] counts uses of each edge in either
+/// direction. These counts are non-negative integers. At most two legs
+/// meet each customer ([`degree_traversals`]).
+///
+/// Suppose a set `S` of customers has total demand $D$ and each vehicle has
+/// capacity $C$. If $kC < D+C$, at least $k$ routes meet `S`. Each crosses
+/// the boundary at least twice, so there are at least $2k$ crossings
+/// ([`cut_traversals`]). The relaxation retains only cuts that pass [`cut_test`].
+/// It charges each edge at the cheaper of its two directional costs, giving
+/// a lower bound on the cost of the fleet ([`cost_traversals`]).
+///
+/// A branch and bound tree accepted by
+/// [`covers`][`Optimisation.Integer.Certificate.covers`] for this
+/// relaxation therefore bounds every fleet ([`checked_capacity_bound`]).
+/// Everything holds at grade `I`.
+theory Optimisation.Routing.Capacity where
+
+open import Algebra.BigOperators.List
+open import Algebra.BigOperators.Ordered.Basic
+open import Algebra.LinearInequalities.Sparse.Basic
+import Algebra.LinearInequalities.Sparse.Certificate as Inequalities
+open import Algebra.Monoid
+open import Algebra.Pointwise.Basic
+open import Algebra.Semiring
+open import Arithmetic.Integer.Cast
+import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Cast as NaturalCast
+open import Arithmetic.Natural.Cast.Order
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Order
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Count
+open import Data.List.Cyclic
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.List.Enumeration
+open import Data.List.Permutation as Permutation
+import Data.Maybe.Basic as Maybe
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Function.Update
+open import Optimisation.Basic
+open import Optimisation.Integer.Certificate
+open import Optimisation.Integer.Model
+import Optimisation.Linear.Model as Linear
+open import Optimisation.Routing.Model
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// One variable for each edge between two cities.
+section Edges
+
+/// The pairs `(u, v)` of cities with `u < v < n`, by increasing `v`.
+fun edges : ℕ → list (ℕ × ℕ) where
+  edges Zero = []
+| edges (Suc v) = edges v ++ [(u, v) | u ← [0 ..< v]]
+
+/// The edges join two cities below `n`, the lesser first.
+lemma member_edges [simp]:
+  shows (u, v) ∈ edges n ⇔ u < v ∧ v < n
+by (induct n) auto
+
+/// No edge is listed twice.
+lemma distinct_edges:
+  shows distinct (edges n)
+proof (induct n)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc v)
+  have fresh: distinct [(u, v) | u ← [0 ..< v]]
+    by (simp add: distinct_map)
+  show ?case
+    using Suc fresh
+    by auto
+qed
+
+/// The number of edges `(u, w)` with `u < w < v`, which come before the
+/// edges `(u, v)` in [`edges`]: $0 + 1 + \cdots + (v - 1)$.
+fun edge_count : ℕ → ℕ where
+  edge_count Zero = 0
+| edge_count (Suc v) = edge_count v + v
+
+/// More cities have at least as many edges.
+lemma edge_count_add:
+  shows edge_count v ≤ edge_count (d + v)
+proof (induct d)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc d)
+  show ?case
+  proof
+    fix w
+    have edge_count w ≤ edge_count (d + w)
+      using Suc.IH
+      by simp
+    then show edge_count w ≤ edge_count (Suc d + w)
+      by (simp; arith)
+  qed
+qed
+
+/// The variable of the edge `(u, v)`, `u < v`: its position
+/// `edge_count v + u` in [`edges`]. The edges among `n` cities have the
+/// variables below `edge_count n`, whatever `n`.
+fun slot : ℕ × ℕ → ℕ where
+  slot (u, v) = edge_count v + u
+
+/// The variables of the edges whose greater end is `v` come before those
+/// of the edges whose greater end is later.
+lemma block_less:
+    fixes u v t s : ℕ
+  assumes below: u < v
+      and earlier: v < t
+    shows edge_count v + u < edge_count t + s
+proof -
+  have Suc v ≤ t
+    using earlier
+    by (simp add: less_iff_suc_le)
+  then obtain d where later: d + Suc v = t
+    by (auto simp: le_iff_add)
+  have edge_count v + u < edge_count (Suc v)
+    using below
+    by (simp; arith)
+  also have ... ≤ edge_count t
+    using edge_count_add[of (Suc v) d]
+    by (simp only: later)
+  finally show ?thesis
+    by arith
+qed
+
+/// Distinct edges have distinct variables.
+lemma slot_injective:
+  assumes first: e ∈ edges n
+      and second: f ∈ edges n
+      and same: slot e = slot f
+    shows e = f
+proof -
+  obtain u v where e: e = (u, v)
+    by (cases e) auto
+  obtain s t where f: f = (s, t)
+    by (cases f) auto
+  have below: u < v ∧ s < t
+    using first second
+    by (auto simp: e f)
+  have equal: edge_count v + u = edge_count t + s
+    using same
+    by (simp add: e f)
+  have ¬v < t
+    using block_less[of u v t s] below equal
+    by auto
+  moreover have ¬t < v
+    using block_less[of s t v u] below equal
+    by auto
+  ultimately have v = t
+    by arith
+  then show ?thesis
+    using equal
+    by (simp add: e f)
+qed
+
+/// The linear form weighing each chosen edge's variable by `weight`.
+def edge_form : ℕ → (ℕ × ℕ → bool) → (ℕ × ℕ → ℚ) → sparse_form ℕ ℚ where
+  edge_form n chosen weight = [(slot e, weight e) | e ← filter chosen (edges n)]
+
+/// An edge's variable has its weight in the form when the edge is chosen,
+/// and no weight otherwise.
+lemma coefficient_edge_form:
+  assumes member: e ∈ edges n
+    shows coefficient (edge_form n chosen weight) (slot e) = (if chosen e then weight e else 0)
+proof (cases chosen e)
+  case True
+  have injective: ∀x y. x ∈ filter chosen (edges n) ⇒ y ∈ filter chosen (edges n) ⇒
+      slot x = slot y ⇒ x = y
+    using slot_injective
+    by auto
+  have (fst ∘ (λe. (slot e, weight e))) = slot
+    by auto
+  moreover have distinct (map slot (filter chosen (edges n)))
+    using distinct_map[OF distinct_filter[OF distinct_edges] injective]
+    by simp
+  ultimately have keys: distinct (map fst (edge_form n chosen weight))
+    by (simp add: edge_form.def list.map_compose)
+  have (slot e, weight e) ∈ edge_form n chosen weight
+    using member True
+    by (auto simp: edge_form.def)
+  then have coefficient (edge_form n chosen weight) (slot e) = weight e
+    by (rule coefficient_member_unique[OF keys])
+  then show ?thesis
+    using True
+    by simp
+next
+  case False
+  have ∀i a. (i, a) ∈ edge_form n chosen weight ⇒ i ≠ slot e
+    using member False slot_injective
+    by (auto simp: edge_form.def)
+  then show ?thesis
+    using coefficient_absent False
+    by simp
+qed
+
+context includes FormNotation NaturalCast.Notation where
+
+  /// A form evaluated at the numbers of times its variables occur in a
+  /// list sums their coefficients over the list.
+  lemma evaluate_occurrences:
+    fixes p : sparse_form ℕ ℚ
+    shows ⟦p⟧ (λk. ↑(count k ks)) = (Σj ← ks. coefficient p j)
+  proof (induct ks)
+    case Nil
+    have (λk. (↑(count k ([] : list ℕ)) : ℚ)) = 0
+      by auto
+    then show ?case
+      by simp
+  next
+    case (Cons j rest)
+    have (λk. (↑(count k (j # rest)) : ℚ)) = (λk. ↑(count k rest) + 1 ⋅ ((0 : ℕ → ℚ)(j := 1)) k)
+      by (auto; cases k == j; auto)
+    then show ?case
+      using Cons evaluate_ray[of p (λk. ↑(count k rest)) 1 ((0 : ℕ → ℚ)(j := 1))] evaluate_zero_update[of p j 1]
+      by (simp; ring)
+  qed
+
+end
+
+/// The legs of routes, the edges they run along and their cost.
+section Legs
+
+/// The edge a leg runs along, whichever way it runs.
+fun unordered : ℕ × ℕ → ℕ × ℕ where
+  unordered (u, v) = (if u ≤? v then (u, v) else (v, u))
+
+/// The legs of a route from the depot `0` through its customers and back;
+/// an unused vehicle has none.
+fun route_legs : list ℕ → list (ℕ × ℕ) where
+  route_legs [] = []
+| route_legs (stop # stops) = closing_edges 0 0 (stop # stops)
+
+/// The legs of all the routes.
+def legs : list (list ℕ) → list (ℕ × ℕ) where
+  legs routes = concat [route_legs route | route ← routes]
+
+context includes FormNotation NaturalCast.Notation where
+
+  /// The number of legs of the routes along each edge, at that edge's
+  /// variable.
+  def traversals : list (list ℕ) → ℕ → ℚ where
+    traversals routes k = ↑(count k [slot (unordered leg) | leg ← legs routes])
+
+  /// When every leg runs along an edge, a form over the edges takes at the
+  /// traversals the sum over the legs of the weights of chosen edges.
+  lemma evaluate_edge_form:
+    assumes joined: ∀leg. leg ∈ legs routes ⇒ unordered leg ∈ edges n
+      shows ⟦edge_form n chosen weight⟧ (traversals routes) =
+        (Σleg ← legs routes. if chosen (unordered leg) then weight (unordered leg) else 0)
+  proof -
+    have (traversals routes) = (λk. ↑(count k [slot (unordered leg) | leg ← legs routes]))
+      by (auto simp: traversals.def)
+    then have ⟦edge_form n chosen weight⟧ (traversals routes) =
+        (Σleg ← legs routes. coefficient (edge_form n chosen weight) (slot (unordered leg)))
+      using evaluate_occurrences[of (edge_form n chosen weight) ([slot (unordered leg) | leg ← legs routes])]
+      by (simp add: sum_map compose_eq)
+    also have ... = (Σleg ← legs routes. if chosen (unordered leg) then weight (unordered leg) else 0)
+    proof -
+      have ∀leg. leg ∈ legs routes ⇒ coefficient (edge_form n chosen weight) (slot (unordered leg)) =
+          (if chosen (unordered leg) then weight (unordered leg) else 0)
+        using joined coefficient_edge_form
+        by auto
+      then show ?thesis
+        by (rule sum_congruence)
+    qed
+    finally show ?thesis
+      by (exact this)
+  qed
+
+end
+
+/// A leg between two different cities below `n` runs along an edge.
+lemma unordered_edge:
+  assumes different: u ≠ v
+      and first: u < n
+      and second: v < n
+    shows unordered (u, v) ∈ edges n
+using assms
+by (cases u ≤? v) auto
+
+/// The legs of a route of distinct customers below `n` run along edges.
+lemma route_legs_edges:
+  assumes distinct: distinct route
+      and customers: ∀c. c ∈ route ⇒ 0 < c ∧ c < n
+      and leg: leg ∈ route_legs route
+    shows unordered leg ∈ edges n
+proof (cases route)
+  case Nil
+  then show ?thesis
+    using leg
+    by simp
+next
+  case (Cons stop stops)
+  have first: 0 < stop ∧ stop < n
+    using customers
+    by (simp add: Cons)
+  have depot: 0 ∉ stop # stops
+    using customers Cons
+    by auto
+  have chain: distinct (stop # stops)
+    using distinct
+    by (simp add: Cons)
+  have ends: (fst leg = 0 ∨ fst leg ∈ stop # stops) ∧ (snd leg = 0 ∨ snd leg ∈ stop # stops)
+    using leg closing_edges_endpoints[of leg (0 : ℕ) 0 (stop # stops)]
+    by (simp add: Cons)
+  have below: fst leg < n ∧ snd leg < n
+    using ends first customers Cons
+    by auto
+  have proper: fst leg ≠ snd leg
+  proof (cases leg = (0, stop))
+    case True
+    then show ?thesis
+      using first
+      by auto
+  next
+    case False
+    have leg ∈ closing_edges 0 stop stops
+      using leg False
+      by (simp add: Cons)
+    then show ?thesis
+      using closing_edges_distinct_endpoints[OF chain depot]
+      by auto
+  qed
+  obtain u v where pair: leg = (u, v)
+    by (cases leg) auto
+  show ?thesis
+    using unordered_edge proper below
+    by (simp add: pair)
+qed
+
+/// If a concatenation has no repeated entries, neither does any constituent list.
+lemma distinct_concat_member:
+  assumes unique: distinct (concat xss)
+      and member: xs ∈ xss
+    shows distinct xs
+using assms
+by (induct xss) auto
+
+/// Each route in a feasible fleet visits distinct customers below `n`.
+lemma feasible_route_customers:
+    fixes α : {additive_comm_monoid}
+      and dist : ℕ → ℕ → α
+  assumes feasible: routes ∈ feasible (vehicle_routing n dist demand capacity)
+      and member: route ∈ routes
+    shows distinct route ∧ (∀c. c ∈ route ⇒ 0 < c ∧ c < n)
+proof -
+  have visits: permutation (concat routes) [1 ..< n]
+    using feasible
+    by (simp add: vehicle_routing.def)
+  have distinct (concat routes)
+    using permutation_distinct[of (concat routes) ([1 ..< n])] visits
+    by auto
+  then have distinct route
+    using member
+    by (rule distinct_concat_member)
+  moreover have 0 < c ∧ c < n if visited: c ∈ route for c
+  proof -
+    have c ∈ concat routes
+      using member visited member_concat
+      by auto
+    then have c ∈ [1 ..< n]
+      by (rule member_permutation[OF visits])
+    then show ?thesis
+      by (simp add: member_interval_list; arith)
+  qed
+  ultimately show ?thesis
+    by auto
+qed
+
+/// Every leg of feasible routes runs along an edge.
+lemma feasible_legs_edges:
+    fixes α : {additive_comm_monoid}
+      and dist : ℕ → ℕ → α
+  assumes feasible: routes ∈ feasible (vehicle_routing n dist demand capacity)
+      and leg: leg ∈ legs routes
+    shows unordered leg ∈ edges n
+proof -
+  obtain route where member: route ∈ routes
+      and along: leg ∈ route_legs route
+    using leg
+    by (auto simp: legs.def member_concat)
+  show ?thesis
+    using route_legs_edges feasible_route_customers[OF feasible member] along
+    by auto
+qed
+
+/// The length of the edge `(u, v)` in the cheaper direction.
+fun cheaper : (ℕ → ℕ → ℕ) → ℕ × ℕ → ℕ where
+  cheaper dist (u, v) = (if dist u v ≤? dist v u then dist u v else dist v u)
+
+/// A route costs the lengths of its legs.
+lemma route_cost_legs:
+  fixes α : {additive_comm_monoid}
+    and dist : ℕ → ℕ → α
+  shows route_cost dist route = (Σleg ← route_legs route. dist (fst leg) (snd leg))
+proof (cases route)
+  case Nil
+  then show ?thesis
+    by simp
+next
+  case (Cons stop stops)
+  have route_cost dist route = (Σ(u, v) ← closing_edges 0 0 route. dist u v)
+    by (simp only: Cons route_cost.simps walk_cost.def)
+  also have ... = (Σleg ← closing_edges 0 0 route. dist (fst leg) (snd leg))
+  proof -
+    have ∀leg. leg ∈ closing_edges 0 0 route ⇒ (λ(u, v). dist u v) leg = dist (fst leg) (snd leg)
+      by (intro; cases leg; simp)
+    then show ?thesis
+      by (rule sum_congruence)
+  qed
+  also have ... = (Σleg ← route_legs route. dist (fst leg) (snd leg))
+    by (simp only: Cons route_legs.simps)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// Routes cost the lengths of all their legs.
+lemma fleet_cost_legs:
+  fixes α : {additive_comm_monoid}
+    and dist : ℕ → ℕ → α
+  shows fleet_cost dist routes = (Σleg ← legs routes. dist (fst leg) (snd leg))
+by (simp add: fleet_cost.def legs.def route_cost_legs sum_bind[symmetric] bind.def)
+
+/// No leg is shorter than its edge in the cheaper direction.
+lemma cheaper_unordered:
+  shows cheaper dist (unordered (u, v)) ≤ dist u v
+by (cases u ≤? v; cases dist u v ≤? dist v u; auto)
+
+context includes FormNotation NaturalCast.Notation where
+
+  /// Summing naturals commutes with their embedding in the rationals.
+  lemma cast_sum:
+    fixes f : ι → ℕ
+    shows (↑(Σx ← xs. f x) : ℚ) = (Σx ← xs. ↑(f x))
+  by (induct xs) (auto simp: cast_add)
+
+  /// At the traversals of feasible routes, the cost form, which weighs each
+  /// edge by its length in the cheaper direction, is at most their cost.
+  lemma cost_traversals:
+      fixes dist : ℕ → ℕ → ℕ
+    assumes feasible: routes ∈ feasible (vehicle_routing n dist demand capacity)
+      shows ⟦edge_form n (λe. True) (λe. ↑(cheaper dist e))⟧ (traversals routes) ≤ ↑(fleet_cost dist routes)
+  proof -
+    have ⟦edge_form n (λe. True) (λe. ↑(cheaper dist e))⟧ (traversals routes) =
+        (Σleg ← legs routes. ↑(cheaper dist (unordered leg)))
+      using evaluate_edge_form feasible_legs_edges[OF feasible]
+      by auto
+    also have ... = ↑(Σleg ← legs routes. cheaper dist (unordered leg))
+      by (simp add: cast_sum)
+    also have ... ≤ ↑(Σleg ← legs routes. dist (fst leg) (snd leg))
+    proof -
+      have ∀leg. leg ∈ legs routes ⇒ cheaper dist (unordered leg) ≤ dist (fst leg) (snd leg)
+        using cheaper_unordered
+        by (intro; cases leg; auto)
+      then have (Σleg ← legs routes. cheaper dist (unordered leg)) ≤ (Σleg ← legs routes. dist (fst leg) (snd leg))
+        by (rule sum_mono)
+      then show ?thesis
+        by (rule cast_monotone)
+    qed
+    also have ... = ↑(fleet_cost dist routes)
+      by (simp only: fleet_cost_legs)
+    finally show ?thesis
+      by (exact this)
+  qed
+
+end
+
+/// How often routes cross the boundary of a set of customers, and how
+/// many vehicles the demand of the set needs.
+section Boundaries
+
+/// Whether a city is a customer listed in `S`: the depot `0` never is.
+def among : list ℕ → ℕ → bool where
+  among S c = ((0 <? c) && contains c S)
+
+/// The depot is never among the customers of a set.
+lemma among_depot [simp]:
+  shows among S 0 = False
+by (simp add: among.def)
+
+/// A leg crosses a boundary exactly when its edge does.
+lemma crosses_unordered:
+  shows crosses inside (unordered leg) = crosses inside leg
+proof -
+  obtain u v where leg: leg = (u, v)
+    by (cases leg) auto
+  show ?thesis
+    by (cases u ≤? v; cases inside u; cases inside v; simp add: leg)
+qed
+
+/// The legs of routes cross a boundary as often as the legs of each
+/// route together.
+lemma crossings_legs:
+  shows crossings inside (legs routes) = (Σroute ← routes. crossings inside (route_legs route))
+by (induct routes) (auto simp: legs.def)
+
+/// A route crosses the boundary of a set of customers at most twice for
+/// each of its customers in the set.
+lemma route_crossings_le:
+  assumes outside: inside 0 = False
+    shows crossings inside (route_legs route) ≤ 2 ⋅ length (filter inside route)
+proof (cases route)
+  case Nil
+  then show ?thesis
+    by simp
+next
+  case (Cons stop stops)
+  show ?thesis
+    using closing_edges_crossings_le[where inside = inside and origin = 0 and current = 0 and rest = stop # stops] outside
+    by (simp add: Cons)
+qed
+
+/// A route meeting a set of customers crosses its boundary at least twice.
+lemma route_crossings_meet:
+    fixes route : list ℕ
+  assumes outside: inside 0 = False
+      and member: c ∈ route
+      and meets: inside c = True
+    shows 2 ≤ crossings inside (route_legs route)
+proof (cases route)
+  case Nil
+  then show ?thesis
+    using member
+    by simp
+next
+  case (Cons stop stops)
+  show ?thesis
+    using closing_edges_crossings_twice[where inside = inside and origin = 0 and current = 0 and rest = stop # stops and stop = c] outside member meets
+    by (simp add: Cons)
+qed
+
+context includes FormNotation NaturalCast.Notation where
+
+  /// At the traversals of feasible routes, the form counting the edges
+  /// across a boundary counts the crossings of the legs.
+  lemma crossing_traversals:
+      fixes dist : ℕ → ℕ → ℕ
+    assumes feasible: routes ∈ feasible (vehicle_routing n dist demand capacity)
+      shows ⟦edge_form n (crosses inside) (λe. 1)⟧ (traversals routes) = ↑(crossings inside (legs routes))
+  proof -
+    have ⟦edge_form n (crosses inside) (λe. 1)⟧ (traversals routes) =
+        (Σleg ← legs routes. if crosses inside leg then 1 else 0)
+      using evaluate_edge_form feasible_legs_edges[OF feasible]
+      by (simp add: crosses_unordered)
+    also have ... = (Σleg ← filter (crosses inside) (legs routes). 1)
+      by (simp add: sum_filter)
+    also have ... = ↑(crossings inside (legs routes))
+      by (simp add: sum_constant crossings.def of_nat.def)
+    finally show ?thesis
+      by (exact this)
+  qed
+
+end
+
+/// Filtering the visits of a feasible fleet to a set of customers gives
+/// a permutation of the customers in that set.
+lemma feasible_visits:
+    fixes α : {additive_comm_monoid}
+      and dist : ℕ → ℕ → α
+  assumes feasible: routes ∈ feasible (vehicle_routing n dist demand capacity)
+    shows permutation (filter inside (concat routes)) (filter inside [1 ..< n])
+proof -
+  have permutation (concat routes) [1 ..< n]
+    using feasible
+    by (simp add: vehicle_routing.def)
+  then show ?thesis
+    using Permutation.filter
+    by auto
+qed
+
+/// Feasible routes cross the boundary of a set of customers at most twice
+/// for each customer in it.
+lemma crossings_at_most:
+    fixes dist : ℕ → ℕ → ℕ
+  assumes feasible: routes ∈ feasible (vehicle_routing n dist demand capacity)
+      and outside: inside 0 = False
+    shows crossings inside (legs routes) ≤ 2 ⋅ length (filter inside [1 ..< n])
+proof -
+  have crossings inside (legs routes) = (Σroute ← routes. crossings inside (route_legs route))
+    by (rule crossings_legs)
+  also have ... ≤ (Σroute ← routes. 2 ⋅ length (filter inside route))
+  proof -
+    have ∀route. route ∈ routes ⇒ crossings inside (route_legs route) ≤ 2 ⋅ length (filter inside route)
+      using route_crossings_le[OF outside]
+      by auto
+    then show ?thesis
+      by (rule sum_mono)
+  qed
+  also have ... = 2 ⋅ length (filter inside (concat routes))
+    by (induct routes) (auto simp: filter_append)
+  also have ... = 2 ⋅ length (filter inside [1 ..< n])
+  proof -
+    have length (filter inside (concat routes)) = length (filter inside [1 ..< n])
+      using Permutation.length feasible_visits[OF feasible, where inside = inside]
+      by auto
+    then show ?thesis
+      by simp
+  qed
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// Routes cross the boundary of a set of customers at least twice for each
+/// route that meets it.
+lemma crossings_meeting:
+    fixes routes : list (list ℕ)
+  assumes outside: inside 0 = False
+    shows 2 ⋅ length (filter (anyb inside) routes) ≤ crossings inside (legs routes)
+proof (induct routes)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons route rest)
+  have split: crossings inside (legs (route # rest)) = crossings inside (route_legs route) + crossings inside (legs rest)
+    by (simp add: legs.def)
+  show ?case
+  proof (cases anyb inside route)
+    case True
+    then obtain c where member: c ∈ route
+        and meets: lift (inside c)
+      using anyb_reflects[of inside route]
+      by (auto simp: any_member)
+    have inside c = True
+      using meets
+      by (cases inside c) auto
+    then have 2 ≤ crossings inside (route_legs route)
+      by (rule route_crossings_meet[OF outside member])
+    then show ?thesis
+      using Cons.IH True split
+      by (simp; arith)
+  next
+    case False
+    then show ?thesis
+      using Cons.IH split
+      by (simp; arith)
+  qed
+qed
+
+/// Routes within the capacity carry at most a full load of the demand of a
+/// set of customers for each route that meets it.
+lemma demand_meeting:
+    fixes routes : list (list ℕ)
+  assumes loaded: ∀route. route ∈ routes ⇒ route_demand demand route ≤ capacity
+    shows (Σc ← filter inside (concat routes). demand c) ≤ length (filter (anyb inside) routes) ⋅ capacity
+using loaded
+proof (induct routes)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons route rest)
+  have earlier: (Σc ← filter inside (concat rest). demand c) ≤ length (filter (anyb inside) rest) ⋅ capacity
+    using Cons
+    by auto
+  have split: (Σc ← filter inside (concat (route # rest)). demand c) =
+      (Σc ← filter inside route. demand c) + (Σc ← filter inside (concat rest). demand c)
+    by (simp add: filter_append sum_append)
+  show ?case
+  proof (cases anyb inside route)
+    case True
+    have (Σc ← filter inside route. demand c) ≤ route_demand demand route
+    proof -
+      have ∀c. c ∈ route ⇒ (if inside c then demand c else 0) ≤ demand c
+        by auto
+      then show ?thesis
+        by (simp add: route_demand.def sum_filter sum_mono)
+    qed
+    also have ... ≤ capacity
+      using Cons.prems
+      by auto
+    finally show ?thesis
+      using earlier split True
+      by (simp; arith)
+  next
+    case False
+    have filter inside route = []
+      using False
+      by (induct route) auto
+    then show ?thesis
+      using earlier split False
+      by simp
+  qed
+qed
+
+/// Feasible routes cross the boundary of a set of customers at least twice
+/// for each vehicle its demand needs: if `k` vehicles would carry less than
+/// the demand of the set plus one more load, at least `k` routes meet it.
+lemma crossings_at_least:
+    fixes dist : ℕ → ℕ → ℕ
+  assumes feasible: routes ∈ feasible (vehicle_routing n dist demand capacity)
+      and outside: inside 0 = False
+      and enough: k ⋅ capacity < (Σc ← filter inside [1 ..< n]. demand c) + capacity
+    shows 2 ⋅ k ≤ crossings inside (legs routes)
+proof -
+  have loaded: ∀route. route ∈ routes ⇒ route_demand demand route ≤ capacity
+    using feasible
+    by (auto simp: vehicle_routing.def all_member)
+  have (Σc ← filter inside [1 ..< n]. demand c) = (Σc ← filter inside (concat routes). demand c)
+    using sum_permutation[OF feasible_visits[OF feasible, where inside = inside]]
+    by simp
+  also have ... ≤ length (filter (anyb inside) routes) ⋅ capacity
+    by (rule demand_meeting[OF loaded])
+  finally have load: (Σc ← filter inside [1 ..< n]. demand c) ≤ length (filter (anyb inside) routes) ⋅ capacity
+    by (exact this)
+  have few: length (filter (anyb inside) routes) < k ⇒ ⊥
+  proof -
+    assume length (filter (anyb inside) routes) < k
+    then have Suc (length (filter (anyb inside) routes)) ≤ k
+      by (simp add: less_iff_suc_le)
+    then have Suc (length (filter (anyb inside) routes)) ⋅ capacity ≤ k ⋅ capacity
+      by (rule mul_le_mono; simp)
+    then show ⊥
+      using load enough
+      by (simp; arith)
+  qed
+  have k ≤ length (filter (anyb inside) routes)
+    using less_total[of (length (filter (anyb inside) routes)) k] few
+    by auto
+  then show ?thesis
+    using crossings_meeting[OF outside, of routes]
+    by arith
+qed
+
+/// The relaxation and the bounds its trees certify.
+section Relaxation
+
+/// The entries of a list among the customers `[i]` are occurrences of `i`.
+lemma among_single_count:
+  fixes xs : list ℕ
+  shows length (filter (among [i]) xs) ≤ count i xs
+proof (induct xs)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons x rest)
+  show ?case
+    using Cons.IH
+    by (cases i == x; auto simp: among.def; arith)
+qed
+
+/// A customer occurs at most once among the customers.
+lemma among_single:
+  fixes i n : ℕ
+  shows length (filter (among [i]) [1 ..< n]) ≤ 1
+proof -
+  have count i [1 ..< n] ≤ 1
+    using count_distinct[of ([1 ..< n])] distinct_interval_list[of 1 n]
+    by auto
+  then show ?thesis
+    using among_single_count[where i = i and xs = [1 ..< n]]
+    by arith
+qed
+
+/// Whether the cut `(S, k)` is valid: `k` vehicles would carry less than
+/// the demand of the customers in `S` plus one more load, so every fleet
+/// has at least `k` routes meeting `S`.
+fun cut_test : ℕ → (ℕ → ℕ) → ℕ → list ℕ × ℕ → bool where
+  cut_test n demand capacity (S, k) = (k ⋅ capacity <? (Σc ← filter (among S) [1 ..< n]. demand c) + capacity)
+
+context includes FormNotation NaturalCast.Notation where
+
+  /// The linear relaxation of the vehicle routing problem on `n` cities
+  /// with the valid cuts among `cuts`: one variable per edge, counting the
+  /// legs along it, which is nonnegative; at most two legs at each
+  /// customer; at least `2 ⋅ k` legs across the boundary of `S` for each
+  /// valid cut `(S, k)`. The cost weighs each edge by its length in the
+  /// cheaper direction.
+  def relaxation : ℕ → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → list (list ℕ × ℕ) → Linear.programme ℕ ℚ where
+    relaxation n dist demand capacity cuts =
+      Linear.Programme
+        ([Linear.at_least [(slot e, 1)] 0 | e ← edges n] ++
+         [Linear.at_most (edge_form n (crosses (among [i])) (λe. 1)) 2 | i ← [1 ..< n]] ++
+         [Linear.at_least (edge_form n (crosses (among S)) (λe. 1)) (↑(2 ⋅ k)) |
+            (S, k) ← filter (cut_test n demand capacity) cuts])
+        (edge_form n (λe. True) (λe. ↑(cheaper dist e)))
+        Minimise
+
+  /// Each edge is traversed a nonnegative number of times.
+  lemma traversals_nonnegative:
+    shows 0 ≤ traversals routes k
+  by (simp add: traversals.def cast_nonnegative)
+
+  /// Feasible routes run at most twice along the edges at a customer.
+  lemma degree_traversals:
+      fixes dist : ℕ → ℕ → ℕ
+    assumes feasible: routes ∈ feasible (vehicle_routing n dist demand capacity)
+      shows ⟦edge_form n (crosses (among [i])) (λe. 1)⟧ (traversals routes) ≤ 2
+  proof -
+    have crossings (among [i]) (legs routes) ≤ 2 ⋅ length (filter (among [i]) [1 ..< n])
+      by (rule crossings_at_most[OF feasible among_depot])
+    then have crossings (among [i]) (legs routes) ≤ 2
+      using among_single[of i n]
+      by arith
+    then have (↑(crossings (among [i]) (legs routes)) : ℚ) ≤ ↑(2 : ℕ)
+      by (rule cast_monotone)
+    then show ?thesis
+      using crossing_traversals[OF feasible]
+      by (simp add: numeral.simps)
+  qed
+
+  /// Feasible routes run at least `2 ⋅ k` times across the boundary of `S`
+  /// for a valid cut `(S, k)`.
+  lemma cut_traversals:
+      fixes dist : ℕ → ℕ → ℕ
+    assumes feasible: routes ∈ feasible (vehicle_routing n dist demand capacity)
+        and valid: cut_test n demand capacity (S, k) = True
+      shows ↑(2 ⋅ k) ≤ ⟦edge_form n (crosses (among S)) (λe. 1)⟧ (traversals routes)
+  proof -
+    have k ⋅ capacity < (Σc ← filter (among S) [1 ..< n]. demand c) + capacity
+      using valid
+      by simp
+    then have 2 ⋅ k ≤ crossings (among S) (legs routes)
+      by (rule crossings_at_least[OF feasible among_depot])
+    then have (↑(2 ⋅ k) : ℚ) ≤ ↑(crossings (among S) (legs routes))
+      by (rule cast_monotone)
+    then show ?thesis
+      using crossing_traversals[OF feasible]
+      by simp
+  qed
+
+  /// The traversals of feasible routes are an integral feasible point of
+  /// the relaxation, whatever cuts it is given.
+  lemma traversals_lattice_point:
+      fixes dist : ℕ → ℕ → ℕ
+    assumes feasible: routes ∈ feasible (vehicle_routing n dist demand capacity)
+      shows traversals routes ∈ lattice_points (map slot (edges n)) (relaxation n dist demand capacity cuts)
+  proof -
+    have nonnegative: ∀e. e ∈ edges n ⇒ Inequalities.holds (Linear.at_least [(slot e, 1)] 0) (traversals routes)
+      using traversals_nonnegative
+      by simp
+    have degree: ∀i. i ∈ [1 ..< n] ⇒
+        Inequalities.holds (Linear.at_most (edge_form n (crosses (among [i])) (λe. 1)) 2) (traversals routes)
+      using degree_traversals[OF feasible]
+      by simp
+    have cut: ∀S k. (S, k) ∈ filter (cut_test n demand capacity) cuts ⇒
+        Inequalities.holds (Linear.at_least (edge_form n (crosses (among S)) (λe. 1)) (↑(2 ⋅ k))) (traversals routes)
+      using cut_traversals[OF feasible]
+      by simp
+    have integral: ∀j. is_integer (traversals routes j)
+      by (simp add: traversals.def NaturalCast.of_nat.def)
+    show ?thesis
+      using nonnegative degree cut integral
+      by (auto simp: lattice_points.def relaxation.def)
+  qed
+
+  /// A tree that covers the relaxation with the bound `v` bounds the cost
+  /// of every feasible fleet by `v`: the traversals of the fleet are a
+  /// lattice point of the relaxation whose cost is at most the fleet's.
+  theorem checked_capacity_bound:
+      fixes dist : ℕ → ℕ → ℕ
+    assumes accepted: covers (map slot (edges n)) (relaxation n dist demand capacity cuts) (Maybe.Just (↑v)) False
+                        tree = True
+      shows bound (vehicle_routing n dist demand capacity) v
+  proof -
+    have v ≤ fleet_cost dist routes if feasible: routes ∈ feasible (vehicle_routing n dist demand capacity) for routes
+    proof -
+      have (↑v : ℚ) ≤ ⟦edge_form n (λe. True) (λe. ↑(cheaper dist e))⟧ (traversals routes)
+        using covers_sound[OF accepted traversals_lattice_point[OF feasible]]
+        by (simp add: relaxation.def)
+      also have ... ≤ ↑(fleet_cost dist routes)
+        by (rule cost_traversals[OF feasible])
+      finally show ?thesis
+        by (simp add: cast_le)
+    qed
+    then show ?thesis
+      by (auto simp: bound.def vehicle_routing.def)
+  qed
+
+end

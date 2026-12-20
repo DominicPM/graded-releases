@@ -1,0 +1,217 @@
+/// Compile finite clause shapes whose coordinates are held in runtime registers.
+theory Complexity.Reduction.Tableau.Templates where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Pairing as Pairing
+open import Complexity.Reduction.Tableau.Domains
+open import Complexity.Reduction.Tableau.Emission
+open import Computability.CounterQueue.ControlTime
+open import Computability.CounterQueue.Relocation
+import Computability.CounterQueue.Step
+open import Computability.CounterQueue.Syntax
+open import Computability.CounterQueue.Time
+import Computability.Imperative.Completion
+open import Data.Boolean.Basic
+import Data.Codec.Unary as Unary
+open import Data.List.Basic
+open import Data.List.Index
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+open import Data.Product.Basic
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+import Logic.Propositional.CNF.Encoding as Code
+
+/// Literal shape, polarity and register allocation are all finite source data.
+data atom_template
+  = StaticValue bool ℕ ℕ ℕ
+  | RuntimeValue bool ℕ ℕ ℕ
+  | SymbolValue bool ℕ ℕ ℕ
+
+/// Compile one runtime literal using its actual operand addressing mode.
+fun compile_atom : atom_template → program where
+  compile_atom (StaticValue negative tag payload value) = emit_constant_atom negative tag payload value |
+  compile_atom (RuntimeValue negative tag payload value) = emit_runtime_atom negative tag payload value |
+  compile_atom (SymbolValue negative row column value) = emit_symbol_atom negative row column value
+
+/// Resolve a literal against the stored registers. If a required address is
+/// missing, return `Nothing`. Otherwise return the literal and its cost.
+fun resolve_atom : list ℕ → atom_template → maybe (literal ℕ × ℕ) where
+  resolve_atom store (StaticValue negative tag payload value) =
+    Maybe.map (λp. (Code.paired_literal (numbered_value tag p value, negative),
+      Suc tag + (5 ⋅ p + 4) + Suc value + tagged_atom_time negative tag p value)) (nth store payload) |
+  resolve_atom store (RuntimeValue negative tag payload value) =
+    Maybe.bind (nth store payload) (λp. Maybe.map (λv. (Code.paired_literal (numbered_value tag p v, negative),
+      Suc tag + (5 ⋅ p + 4) + Suc Zero + (5 ⋅ v + 4) + tagged_atom_time negative tag p v)) (nth store value)) |
+  resolve_atom store (SymbolValue negative row column value) =
+    Maybe.bind (nth store row) (λt. Maybe.map (λi. (Code.paired_literal (numbered_value 2 (Pairing.pair (t, i)) value, negative),
+      symbol_payload_time t i + (Suc value + tagged_atom_time negative 2 (Pairing.pair (t, i)) value))) (nth store column))
+
+/// For a resolved literal the compiled code emits the specified bits.
+lemma evaluates_compile_atom:
+    fixes shape : atom_template
+      and store : list ℕ
+      and bits : list bool
+      and lit : literal ℕ
+      and cost : ℕ
+  assumes resolved: resolve_atom store shape = Just (lit, cost)
+    shows evaluates_in (compile_atom shape) cost (mk_configuration Zero (atom_scratch store) bits)
+      (mk_configuration (length (compile_atom shape)) (atom_scratch store)
+        (bits ++ Unary.encode (Code.literal_tokens [lit])))
+proof (cases shape)
+  case (StaticValue negative tag payload value)
+  obtain p where available: nth store payload = Just p
+      and body: lit = Code.paired_literal (numbered_value tag p value, negative)
+      and time: cost = Suc tag + (5 ⋅ p + 4) + Suc value + tagged_atom_time negative tag p value
+    using resolved
+    by (cases (nth store payload)) (auto simp: StaticValue resolve_atom.simps)
+  show ?thesis
+    using evaluates_emit_constant_atom[OF available, where negative = negative and tag = tag and value = value and bits = bits]
+    by (simp only: StaticValue compile_atom.simps body time numbered_value.def)
+next
+  case (RuntimeValue negative tag payload value)
+  obtain p v where read_payload: nth store payload = Just p
+      and read_value: nth store value = Just v
+      and body: lit = Code.paired_literal (numbered_value tag p v, negative)
+      and time: cost = Suc tag + (5 ⋅ p + 4) + Suc Zero + (5 ⋅ v + 4) + tagged_atom_time negative tag p v
+    using resolved
+    by (cases (nth store payload); cases (nth store value)) (auto simp: RuntimeValue resolve_atom.simps)
+  show ?thesis
+    using evaluates_emit_runtime_atom[OF read_payload read_value, where negative = negative and tag = tag and bits = bits]
+    by (simp only: RuntimeValue compile_atom.simps body time numbered_value.def)
+next
+  case (SymbolValue negative row column value)
+  obtain t i where read_row: nth store row = Just t
+      and read_column: nth store column = Just i
+      and body: lit = Code.paired_literal (numbered_value 2 (Pairing.pair (t, i)) value, negative)
+      and time: cost = symbol_payload_time t i + (Suc value + tagged_atom_time negative 2 (Pairing.pair (t, i)) value)
+    using resolved
+    by (cases (nth store row); cases (nth store column)) (auto simp: SymbolValue resolve_atom.simps)
+  show ?thesis
+    using evaluates_emit_symbol_atom[OF read_row read_column, where negative = negative and value = value and bits = bits]
+    by (simp only: SymbolValue compile_atom.simps body time numbered_value.def)
+qed
+
+/// Concatenate the literal programs in clause order.
+def compile_literals : list atom_template → program where
+  compile_literals shapes = sequence_programs [compile_atom shape | shape ← shapes]
+
+/// Appending all resolved literals restores the register frame and retains
+/// their exact emitted order. The run is defined only for supplied addresses.
+lemma evaluates_compile_literals:
+    fixes shapes : list atom_template
+      and resolved : list (literal ℕ × ℕ)
+      and store : list ℕ
+      and bits : list bool
+  assumes all: all_present [resolve_atom store shape | shape ← shapes] = Just resolved
+    shows evaluates_in (compile_literals shapes) (foldr (λentry rest. snd entry + rest) Zero resolved)
+      (mk_configuration Zero (atom_scratch store) bits)
+      (mk_configuration (length (compile_literals shapes)) (atom_scratch store)
+        (bits ++ Unary.encode (Code.literal_tokens [fst entry | entry ← resolved])))
+using all
+proof (induct shapes arbitrary: resolved bits)
+  case (Nil entries prefix)
+  have empty: entries = []
+    using Nil.prems
+    by simp
+  show ?case
+    by (simp add: empty compile_literals.def sequence_programs.def)
+next
+  case (Cons atom rest entries prefix)
+  obtain lit cost found where atom: resolve_atom store atom = Just (lit, cost)
+      and rest: all_present [resolve_atom store shape | shape ← rest] = Just found
+      and entries: entries = (lit, cost) # found
+    using Cons.prems
+    by (cases (resolve_atom store atom); cases (all_present [resolve_atom store shape | shape ← rest]))
+      (auto simp: all_present.simps)
+  let ?state = atom_scratch store
+  let ?first = compile_atom atom
+  let ?following = compile_literals rest
+  let ?frame = prefix ++ Unary.encode (Code.literal_tokens [lit])
+  let ?suffix = Unary.encode (Code.literal_tokens [fst entry | entry ← found])
+  let ?cost_rest = foldr (λentry rest. snd entry + rest) Zero found
+  have first: evaluates_in ?first cost (mk_configuration Zero ?state prefix)
+      (mk_configuration (length ?first) ?state ?frame)
+    by (rule evaluates_compile_atom[OF atom])
+  have following: evaluates_in ?following ?cost_rest (mk_configuration Zero ?state ?frame)
+      (mk_configuration (length ?following) ?state (?frame ++ ?suffix))
+    by (rule Cons.IH[OF rest])
+  have full: evaluates_in (prepend ?first ?following) (cost + ?cost_rest) (mk_configuration Zero ?state prefix)
+      (shift (length ?first) (mk_configuration (length ?following) ?state (?frame ++ ?suffix)))
+    by (rule evaluates_in_sequence[OF first following])
+  show ?case
+    using full
+    by (simp add: entries compile_literals.def sequence_programs.def shift.simps
+      Code.literal_tokens.simps Unary.encode.simps append_assoc)
+qed
+
+/// A complete clause emits its resolved signed literals followed by a zero token.
+def compile_clause : list atom_template → program where
+  compile_clause shapes = prepend (compile_literals shapes) clause_end
+
+/// Concrete clause templates run to their common program-length endpoint,
+/// produce the canonical clause code and keep every retained register.
+theorem evaluates_compile_clause:
+    fixes shapes : list atom_template
+      and resolved : list (literal ℕ × ℕ)
+      and store : list ℕ
+      and bits : list bool
+  assumes all: all_present [resolve_atom store shape | shape ← shapes] = Just resolved
+    shows evaluates_in (compile_clause shapes) (foldr (λentry rest. snd entry + rest) Zero resolved + Suc Zero)
+      (mk_configuration Zero (atom_scratch store) bits)
+      (mk_configuration (length (compile_clause shapes)) (atom_scratch store)
+        (bits ++ Code.encode [[fst entry | entry ← resolved]]))
+proof -
+  let ?state = atom_scratch store
+  let ?clauses = [fst entry | entry ← resolved]
+  let ?fragment = Unary.encode (Code.literal_tokens ?clauses)
+  let ?middle = bits ++ ?fragment
+  let ?cost = foldr (λentry rest. snd entry + rest) Zero resolved
+  let ?body = compile_literals shapes
+  have body: evaluates_in ?body ?cost (mk_configuration Zero ?state bits)
+      (mk_configuration (length ?body) ?state ?middle)
+    by (rule evaluates_compile_literals[OF all])
+  have finish: evaluates_in clause_end (Suc Zero) (mk_configuration Zero ?state ?middle)
+      (mk_configuration (length clause_end) ?state (?middle ++ [False]))
+    by (rule evaluates_clause_end)
+  have run: evaluates_in (prepend ?body clause_end) (?cost + Suc Zero) (mk_configuration Zero ?state bits)
+      (shift (length ?body) (mk_configuration (length clause_end) ?state (?middle ++ [False])))
+    by (rule evaluates_in_sequence[OF body finish])
+  have format: Code.encode [?clauses] = ?fragment ++ [False]
+    by (simp add: Code.encode.def Code.tokens.simps Unary.encode_append Unary.encode.simps)
+  show ?thesis
+    using run
+    by (simp only: compile_clause.def length_prepend shift.simps append_assoc format)
+qed
+
+/// A finite clause indexed by arbitrary static data uses each resolved
+/// literal and its actual cost in the specified order.
+lemma evaluates_compile_clause_map:
+    fixes shape : α → atom_template
+      and lit : α → literal ℕ
+      and cost : α → ℕ
+      and items : list α
+      and store : list ℕ
+      and bits : list bool
+  assumes resolves: ∀x. x ∈ items ⇒ resolve_atom store (shape x) = Just (lit x, cost x)
+    shows evaluates_in (compile_clause [shape x | x ← items])
+      (foldr (λentry rest. cost entry + rest) Zero items + Suc Zero)
+      (mk_configuration Zero (atom_scratch store) bits)
+      (mk_configuration (length (compile_clause [shape x | x ← items])) (atom_scratch store)
+        (bits ++ Code.encode [[lit x | x ← items]]))
+proof -
+  let ?shape = [shape x | x ← items]
+  let ?entries = [(lit x, cost x) | x ← items]
+  have agreement: [resolve_atom store (shape x) | x ← items] = [Just (lit x, cost x) | x ← items]
+    by (simp only: map_eq_iff_pointwise resolves)
+  have present: all_present [resolve_atom store a | a ← ?shape] = Just ?entries
+    by (simp only: all_present_eq_just list.map_compose compose_eq agreement)
+  have actual: evaluates_in (compile_clause ?shape) (foldr (λentry rest. snd entry + rest) Zero ?entries + Suc Zero)
+      (mk_configuration Zero (atom_scratch store) bits)
+      (mk_configuration (length (compile_clause ?shape)) (atom_scratch store)
+        (bits ++ Code.encode [[fst entry | entry ← ?entries]]))
+    by (rule evaluates_compile_clause[OF present])
+  show ?thesis
+    using actual
+    by (simp only: list.map_compose foldr_map compose_eq; simp)
+qed

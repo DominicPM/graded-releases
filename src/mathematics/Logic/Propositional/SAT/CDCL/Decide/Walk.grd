@@ -1,0 +1,278 @@
+/// Local search for the saved phases: a ProbSAT walk over the irredundant
+/// clauses.
+///
+/// Stochastic local search flips one variable at a time towards an
+/// assignment satisfying every clause. The walk of ProbSAT (Balint and
+/// Schöning, *Choosing probability distributions for stochastic local
+/// search and the role of make versus break*, 2012) picks a false clause
+/// uniformly at random and flips one of its variables, chosen with
+/// probability decreasing in its *break* count: the number of clauses that
+/// the flip would make false, those in which the complement of the chosen
+/// literal is the only true literal. The weight of a break count `b` is
+/// `1 + 2¹⁰ / (1 + b)³` ([`weight`]): the polynomial break function with
+/// exponent three, in fixed point with ten bits, so that every flip keeps a
+/// positive weight. As in CaDiCaL, the walk starts from the saved phases, and
+/// the best assignment it meets, the one with the fewest false clauses,
+/// becomes the new saved phases, from which the search then decides
+/// ([`theory@Logic.Propositional.SAT.CDCL.Decide.Phase`]).
+///
+/// A round ([`walk`]) first simplifies the arena at the root level
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic`]), removing
+/// the clauses satisfied at the root level and the root-level false
+/// literals, and builds the occurrence lists of the irredundant clauses
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Occurrence`]). Each
+/// clause, named by its arena reference, has its number of true literals in
+/// an array over the arena, and the false clauses form a sparse set over the
+/// references, so a flip updates both in time proportional to the
+/// occurrences of the variable. The walk does not copy the best assignment
+/// whenever it improves: it records the variables flipped since, forgets
+/// them at each improvement, and undoes them at the end. The break weights
+/// of a clause go into one scratch vector reused at every step, and the
+/// random choices come from an explicit generator
+/// ([`theory@Data.Random.Basic`]), so a walk is deterministic. A round stops
+/// when no clause is false or its effort, counted in occurrences read, is
+/// spent. Beyond the simplification, which logs its own steps, only phases
+/// change ([`walk_cases`]), so the walk itself needs no proof steps.
+theory Logic.Propositional.SAT.CDCL.Decide.Walk where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.IndexSet.Sparse as Sparse
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Random.Basic as Random
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Decide.Phase as Phase
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+import Logic.Propositional.SAT.CDCL.Inprocess.Simplify.Basic as Simplify
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Order.Linear
+
+/// The walk's assignment and its false clauses.
+section Assignments
+
+/// Whether literal `l` holds when each variable has the given value.
+def holds : Array.array bool → ℕ → bool where
+  holds values l =
+    (let x = default False (Array.get values (variable l)) in
+     if is_negative l then notb x else x)
+
+/// The number of the `count` literals of the clause at `r` from position `k`
+/// on that hold, added to `n`.
+fun true_from : ℕ → Arena.arena → Array.array bool → ℕ → ℕ → ℕ → ℕ where
+  true_from Zero a values r k n = n |
+  true_from (Suc count) a values r k n =
+    (let l = Arena.literal a r k in
+     true_from count a values r (Suc k) (if holds values l then Suc n else n))
+
+/// Record the number of true literals of every irredundant clause from the
+/// reference `r` on, visiting at most `remaining` clauses, and collect the
+/// false ones.
+fun count_from : ℕ → Arena.arena → Array.array bool → ℕ → Array.array ℕ → Sparse.sparse_set →
+    Array.array ℕ × Sparse.sparse_set where
+  count_from Zero a values r trues broken = (trues, broken) |
+  count_from (Suc remaining) a values r trues broken =
+    (if Arena.limit a ≤? r then (trues, broken)
+     else
+       (let following = Arena.next a r in
+        if Occurrence.irredundant a r then
+          (let t = true_from (Arena.size a r) a values r 0 0 in
+           let counted = Array.set trues r t in
+           let collected = (if t == 0 then Sparse.insert broken r else broken) in
+           count_from remaining a values following counted collected)
+        else count_from remaining a values following trues broken))
+
+/// Flipping a variable.
+section Flips
+
+/// Raise the true counts of the `count` clauses listed for literal `l` from
+/// index `j` on, which it now satisfies; a clause that was false is no
+/// longer.
+fun raise_from : ℕ → Occurrence.occurrences → ℕ → ℕ → Array.array ℕ → Sparse.sparse_set →
+    Array.array ℕ × Sparse.sparse_set where
+  raise_from Zero lists l j trues broken = (trues, broken) |
+  raise_from (Suc count) lists l j trues broken =
+    (let r = Occurrence.occurrence lists l j in
+     let t = default 0 (Array.get trues r) in
+     let raised = Array.set trues r (Suc t) in
+     let repaired = (if t == 0 then Sparse.delete broken r else broken) in
+     raise_from count lists l (Suc j) raised repaired)
+
+/// Lower the true counts of the `count` clauses listed for literal `l` from
+/// index `j` on, which it no longer satisfies; a clause left without a true
+/// literal becomes false.
+fun lower_from : ℕ → Occurrence.occurrences → ℕ → ℕ → Array.array ℕ → Sparse.sparse_set →
+    Array.array ℕ × Sparse.sparse_set where
+  lower_from Zero lists l j trues broken = (trues, broken) |
+  lower_from (Suc count) lists l j trues broken =
+    (let r = Occurrence.occurrence lists l j in
+     let t = default 0 (Array.get trues r) in
+     let lowered = Array.set trues r (t - 1) in
+     let damaged = (if t == 1 then Sparse.insert broken r else broken) in
+     lower_from count lists l (Suc j) lowered damaged)
+
+/// Flip the variable of the false literal `l`, making `l` true.
+def flip_literal : Occurrence.occurrences → ℕ → Array.array bool → Array.array ℕ →
+    Sparse.sparse_set → Array.array bool × Array.array ℕ × Sparse.sparse_set where
+  flip_literal lists l values trues broken =
+    (let k = complement l in
+     let v = variable l in
+     let x = default False (Array.get values v) in
+     let up = Occurrence.count lists l in
+     let down = Occurrence.count lists k in
+     let (trues1, broken1) = raise_from up lists l 0 trues broken in
+     let (trues2, broken2) = lower_from down lists k 0 trues1 broken1 in
+     (Array.set values v (notb x), trues2, broken2))
+
+/// Undo the flips of the variables recorded from index `i` on, `count` of
+/// them.
+fun undo_from : ℕ → Vector.vector ℕ → ℕ → Array.array bool → Array.array bool where
+  undo_from Zero flips i values = values |
+  undo_from (Suc count) flips i values =
+    (let v = default 0 (Vector.get flips i) in
+     let x = default False (Array.get values v) in
+     undo_from count flips (Suc i) (Array.set values v (notb x)))
+
+/// Choosing the variable to flip.
+section Choice
+
+/// The weight of a flip that breaks `b` clauses: `1 + 2¹⁰ / (1 + b)³`.
+def weight : ℕ → ℕ where
+  weight b = (let t = Suc b in Suc (1024 div (t ⋅ t ⋅ t)))
+
+/// The number of the `count` clauses listed for literal `l` from index `j`
+/// on whose only true literal is `l`, added to `b`.
+fun break_from : ℕ → Occurrence.occurrences → Array.array ℕ → ℕ → ℕ → ℕ → ℕ where
+  break_from Zero lists trues l j b = b |
+  break_from (Suc count) lists trues l j b =
+    (let r = Occurrence.occurrence lists l j in
+     let only = default 0 (Array.get trues r) == 1 in
+     break_from count lists trues l (Suc j) (if only then Suc b else b))
+
+/// Push the weights of flipping the `count` literals of the false clause at
+/// `r` from position `k` on, adding them to `total` and the occurrences read
+/// to `cost`.
+fun weigh_from : ℕ → Arena.arena → Occurrence.occurrences → Array.array ℕ → ℕ → ℕ →
+    Vector.vector ℕ → ℕ → ℕ → Vector.vector ℕ × ℕ × ℕ where
+  weigh_from Zero a lists trues r k weights total cost = (weights, total, cost) |
+  weigh_from (Suc count) a lists trues r k weights total cost =
+    (let k' = complement (Arena.literal a r k) in
+     let n = Occurrence.count lists k' in
+     let w = weight (break_from n lists trues k' 0 0) in
+     weigh_from count a lists trues r (Suc k) (Vector.push weights w) (total + w) (Suc (cost + n)))
+
+/// The first position among the `count` weights from index `k` on at which
+/// the running sum, starting from `sum`, exceeds `x`; position `0` when none
+/// does.
+fun select_from : ℕ → Vector.vector ℕ → ℕ → ℕ → ℕ → ℕ where
+  select_from Zero weights k x sum = 0 |
+  select_from (Suc count) weights k x sum =
+    (let s = sum + default 0 (Vector.get weights k) in
+     if x <? s then k else select_from count weights (Suc k) x s)
+
+/// The walk.
+section Walking
+
+/// Walk with fuel while a clause is false and `effort` lasts. The walk holds
+/// the assignment, the true counts, the false clauses, the scratch weights,
+/// the variables flipped since the best assignment and the number of false
+/// clauses of the best assignment. The result is the assignment, the flips
+/// since the best one and the generator.
+fun walk_from : ℕ → Arena.arena → Occurrence.occurrences → Array.array bool → Array.array ℕ →
+    Sparse.sparse_set → Vector.vector ℕ → Vector.vector ℕ → ℕ → Random.generator → ℕ →
+    Array.array bool × Vector.vector ℕ × Random.generator where
+  walk_from Zero a lists values trues broken weights flips least g effort =
+    (values, flips, g) |
+  walk_from (Suc fuel) a lists values trues broken weights flips least g effort =
+    (let m = Sparse.size broken in
+     if m == 0 || effort == 0 then (values, flips, g)
+     else
+       (let (k, g1) = Random.below g m in
+        let r = default 0 (Sparse.member_at broken k) in
+        let n = Arena.size a r in
+        let (weighed, total, cost) =
+          weigh_from n a lists trues r 0 (Vector.clear weights) 0 0 in
+        let (x, g2) = Random.below g1 total in
+        let l = Arena.literal a r (select_from n weighed 0 x 0) in
+        let (values1, trues1, broken1) = flip_literal lists l values trues broken in
+        let left = Sparse.size broken1 in
+        let improved = left <? least in
+        let recorded = (if improved then Vector.clear flips else Vector.push flips (variable l)) in
+        let best = minimum left least in
+        walk_from fuel a lists values1 trues1 broken1 weighed recorded best g2 (effort - cost)))
+
+/// Simplify at the root level, then walk from the saved phases over the
+/// irredundant clauses, reading at most about `effort` occurrences, and make
+/// the best assignment met the saved phases. Nothing changes unless the
+/// engine is consistent, at the root level, at the propagation fixpoint, and
+/// every root-level literal has its unit clause in the log. The result is
+/// the engine and the advanced generator.
+def walk : solver τ γ → Random.generator → ℕ → solver τ γ × Random.generator where
+  walk s g effort =
+    (let ready =
+       notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+         fixed s == assigned s in
+     if notb ready then (s, g)
+     else
+       (let s0 = Simplify.simplify s in
+        let n = variables s0 in
+        let m = Arena.limit (arena s0) in
+        let lists = Occurrence.build (arena s0) n in
+        let start = Phase.saved (phases s0) in
+        let (trues, broken) =
+          count_from m (arena s0) start Arena.first (Array.make m 0) (Sparse.make_set m) in
+        let least = Sparse.size broken in
+        let (values, flips, g1) =
+          walk_from (Suc effort) (arena s0) lists start trues broken Vector.empty Vector.empty
+            least g effort in
+        let best = undo_from (Vector.size flips) flips 0 values in
+        let p = Phase.with_saved best (phases s0) in
+        (with_phases p s0, g1)))
+
+/// What a walk changes.
+section Effect
+
+/// Walking changes nothing, or simplifies the engine and changes only the
+/// phases of the simplified engine.
+lemma walk_cases:
+  fixes s : solver τ γ
+    and g : Random.generator
+    and effort : ℕ
+  shows fst (walk s g effort) = s ∨
+    (∃p. fst (walk s g effort) = with_phases p (Simplify.simplify s))
+proof (cases (notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+    fixed s == assigned s))
+  case False
+  then show ?thesis
+    by (simp add: walk.def)
+next
+  case True
+  let ?s0 = Simplify.simplify s
+  let ?m = Arena.limit (arena ?s0)
+  let ?start = Phase.saved (phases ?s0)
+  let ?count = count_from ?m (arena ?s0) ?start Arena.first (Array.make ?m 0) (Sparse.make_set ?m)
+  obtain trues broken where counted: ?count = (trues, broken)
+    by (cases ?count; auto)
+  let ?lists = Occurrence.build (arena ?s0) (variables ?s0)
+  let ?run = walk_from (Suc effort) (arena ?s0) ?lists ?start trues broken Vector.empty
+    Vector.empty (Sparse.size broken) g effort
+  obtain vs rest where walked: ?run = (vs, rest)
+    by (cases ?run; auto)
+  obtain flips h where split: rest = (flips, h)
+    by (cases rest; auto)
+  have fst (walk s g effort) =
+      with_phases (Phase.with_saved (undo_from (Vector.size flips) flips 0 vs) (phases ?s0)) ?s0
+    using True counted walked split
+    by (simp add: walk.def)
+  then show ?thesis
+    by blast
+qed

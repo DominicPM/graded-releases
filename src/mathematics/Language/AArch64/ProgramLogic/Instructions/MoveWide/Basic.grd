@@ -1,0 +1,355 @@
+/// MOVZ, MOVN and MOVK on the Sail-generated Arm specification.
+///
+/// The three wide-immediate moves decode alike into one execute function,
+/// `execute_move_wide`, the `opc` field naming the operation. It places a
+/// sixteen-bit literal in the halfword at bit `16 ⋅ hw` of zero, for MOVZ and
+/// MOVN, or of the destination's old value, for MOVK, complements the result
+/// for MOVN, and writes it to `X[d]` ([`move_wide_value`]).
+///
+/// Each rule is a weakest-precondition entailment of
+/// [`theory@Logic.Separation.Language.Program`], composed from the accessor
+/// rules of [`theory@Language.AArch64.ProgramLogic.Accessors`]: an
+/// instruction with destination `rd ≠ 31` needs the exclusively owned
+/// destination and the postcondition once it holds the new value. MOVK reads
+/// the destination, whose exclusive ownership forces its old value, so no
+/// rule needs a separate source premise. The environment must offer at least
+/// one valid choice and only return choice answers: the source initialises
+/// values with an unspecified choice even when it subsequently overwrites them.
+/// The execute rules
+/// ([`ResourceHeap.wp_execute_move_wide_x`] and
+/// [`ResourceHeap.wp_execute_move_wide_w`]) give the decoded rules of MOVZ,
+/// MOVN and MOVK on 64-bit and 32-bit registers
+/// ([`ResourceHeap.wp_decode_movz_x`] and its siblings). A 32-bit form needs
+/// the top bit of `hw` clear, as the decoder rejects any other.
+theory Language.AArch64.ProgramLogic.Instructions.MoveWide.Basic where
+
+open import Algebra.Numeral
+open import Algebra.Ring.Basic
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.Nat.Equality
+open import Data.Word.Automation
+open import Data.Word.Bitwise
+open import Data.Word.Digits
+open import Data.Word.Field
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.Functions.Support
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Language.Sail.Weakest
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The value that MOVZ, MOVN or MOVK writes to a register holding `old`: the
+/// sixteen-bit literal `imm` placed at bit `pos` of zero, for MOVZ, the
+/// complement of that, for MOVN, and `imm` placed at bit `pos` of `old`, for
+/// MOVK.
+def move_wide_value : dimension α ⇒ Types.move_wide_op → word α → word 16 → ℕ → word α where
+  move_wide_value opcode old imm pos =
+    (case opcode of
+       Types.MoveWideN ⇒ NOT ((0 : word α)[pos + 15 : pos := imm]) |
+       Types.MoveWideZ ⇒ (0 : word α)[pos + 15 : pos := imm] |
+       Types.MoveWideK ⇒ old[pos + 15 : pos := imm])
+
+/// The decoder's bit position of the halfword that `hw` selects is
+/// `16 ⋅ hw`.
+lemma halfword_position:
+  fixes hw : word 2
+  shows unsigned (resize (hw ∥ (0b0000 : word 4)) : word 6) = 16 ⋅ unsigned hw
+proof -
+  have below: unsigned hw < 4
+    using unsigned_less[of hw]
+    by (simp add: width.def)
+  show ?thesis
+    using below
+    by (simp add: unsigned_resize unsigned_concatenate width.def; omega)
+qed
+
+/// Every halfword that `hw` selects lies within 64 bits.
+lemma halfword_within_x:
+  fixes hw : word 2
+  shows 16 ⋅ unsigned hw + 15 < 64
+using unsigned_less[of hw]
+by (simp add: width.def; omega)
+
+/// A halfword that `hw` selects with its top bit clear lies within 32 bits.
+lemma halfword_within_w:
+    fixes hw : word 2
+  assumes low_half: (hw[1 : 1] : word 1) = 0
+    shows 16 ⋅ unsigned hw + 15 < 32
+proof -
+  have top: unsigned (hw[1 : 1] : word 1) = 0
+    by (simp add: low_half)
+  show ?thesis
+    using top unsigned_less[of hw]
+    by (simp add: unsigned_subrange width.def; omega)
+qed
+
+/// The execution tests distinguish MOVN and MOVK from the other operations.
+lemma move_kind_tests:
+  shows (Types.MoveWideN == Types.MoveWideK) = False ∧
+    (Types.MoveWideZ == Types.MoveWideK) = False ∧
+    (Types.MoveWideZ == Types.MoveWideN) = False ∧
+    (Types.MoveWideK == Types.MoveWideN) = False
+by (repeat split; simp only: equal_false Types.move_wide_op.distinct)
+
+context ResourceHeap where
+  include Notation
+
+  /// MOVZ, MOVN and MOVK on 64-bit registers: placing `imm` at bit `pos`, a
+  /// halfword within the register, needs the exclusively owned destination
+  /// and the postcondition once it holds [`move_wide_value`] of its old value.
+  lemma wp_execute_move_wide_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd : word 5
+        and old : word 64
+        and imm : word 16
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and position: pos + 15 < 64
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] move_wide_value opcode old imm pos −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (execute_move_wide (unsigned rd) 64 imm opcode pos) {Q}
+  proof -
+    have bounded: (pos + 15 <? 64) = True
+      using position
+      by simp
+    have current: P ⊩[machine_interp full] (x_operand (unsigned rd) ∘ fst : configuration → word 64) = old
+      by (rule Logic.forces_entails[OF consumed Logic.forces_left[OF register_reads[OF destination]]])
+    have replaced: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize (move_wide_value opcode old imm pos) −∗ Q ())
+      by (simp only: resize_self; rule consumed)
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (write_x (of_nat (unsigned rd)) (move_wide_value opcode old imm pos)) {Q}
+      by (rule wp_write_x[OF exclusive destination register_write_width_sixty_four replaced])
+    show ?thesis
+      using writing
+      by (cases opcode;
+        simp only: execute_move_wide.def move_wide_value.def data_size_sixty_four bool.case.simps
+          Types.move_wide_op.case.simps equal_refl move_kind_tests
+          followed_by.def sequential_bind sequential_if sequential_pure sequential_assert assert.def bounded let_in.def
+            zeros.def;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        rule Logic.program_weakest_bind;
+        try (rule wp_read_x[OF register_field_bound register_read_width_sixty_four current]);
+        try (rule Logic.program_weakest_pure); rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        assumption)
+  qed
+
+  /// MOVZ, MOVN and MOVK on 32-bit registers: as on 64-bit registers, with
+  /// the low word of the old value, and the destination receiving the result
+  /// zero-extended.
+  lemma wp_execute_move_wide_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd : word 5
+        and old : word 64
+        and imm : word 16
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and position: pos + 15 < 32
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (move_wide_value opcode (resize old : word 32) imm pos) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (execute_move_wide (unsigned rd) 32 imm opcode pos) {Q}
+  proof -
+    have bounded: (pos + 15 <? 32) = True
+      using position
+      by simp
+    have current: P ⊩[machine_interp full] (x_operand (unsigned rd) ∘ fst : configuration → word 32) = resize old
+      by (rule Logic.forces_entails[OF consumed Logic.forces_left[OF register_reads_resize[OF destination]]])
+    have writing: P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (write_x (of_nat (unsigned rd)) (move_wide_value opcode (resize old : word 32) imm pos)) {Q}
+      by (rule wp_write_x[OF exclusive destination register_write_width_thirty_two consumed])
+    show ?thesis
+      using writing
+      by (cases opcode;
+        simp only: execute_move_wide.def move_wide_value.def bool.case.simps Types.move_wide_op.case.simps equal_refl
+          move_kind_tests followed_by.def sequential_bind sequential_if sequential_pure sequential_assert assert.def
+            bounded let_in.def zeros.def;
+        rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+        rule Logic.program_weakest_bind;
+        try (rule wp_read_x[OF register_field_bound register_read_width_thirty_two current]);
+        try (rule Logic.program_weakest_pure); rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+        assumption)
+  qed
+
+  /// Decoded MOVZ on 64-bit registers, `sf` set:
+  /// [`ResourceHeap.wp_execute_move_wide_x`] at its fields, placing `imm16`
+  /// in the halfword that `hw` selects.
+  lemma wp_decode_movz_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd : word 5
+        and old : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and wide: sf = 1
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] move_wide_value Types.MoveWideZ old imm16 (16 ⋅ unsigned hw) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_movz rd imm16 hw 0b10 sf) {Q}
+  by (simp only: decode_movz.def let_in.def wide equal_refl literal_comparison bool.case.simps halfword_position
+      sequential_bind sequential_if sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_move_wide_x[OF enabled valid exclusive destination halfword_within_x consumed])
+
+  /// Decoded MOVZ on 32-bit registers, `sf` clear, whose halfword lies in
+  /// the low word: [`ResourceHeap.wp_execute_move_wide_w`] at its fields.
+  lemma wp_decode_movz_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd : word 5
+        and old : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and low_half: (hw[1 : 1] : word 1) = 0
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (move_wide_value Types.MoveWideZ (resize old : word 32) imm16
+            (16 ⋅ unsigned hw)) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_movz rd imm16 hw 0b10 0) {Q}
+  by (simp only: decode_movz.def let_in.def subrange_zero_bit[OF low_half] equal_other[OF zero_ne_one] equal_refl
+      literal_comparison bool.case.simps halfword_position when.def followed_by.def sequential_bind
+      sequential_if sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid];
+    intro; rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_move_wide_w[OF enabled valid exclusive destination
+      halfword_within_w[OF low_half] consumed])
+
+  /// Decoded MOVN on 64-bit registers, `sf` set:
+  /// [`ResourceHeap.wp_execute_move_wide_x`] at its fields.
+  lemma wp_decode_movn_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd : word 5
+        and old : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and wide: sf = 1
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] move_wide_value Types.MoveWideN old imm16 (16 ⋅ unsigned hw) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_movn rd imm16 hw 0b00 sf) {Q}
+  by (simp only: decode_movn.def let_in.def wide equal_refl bool.case.simps halfword_position
+      sequential_bind sequential_if sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_move_wide_x[OF enabled valid exclusive destination halfword_within_x consumed])
+
+  /// Decoded MOVN on 32-bit registers, `sf` clear, whose halfword lies in
+  /// the low word: [`ResourceHeap.wp_execute_move_wide_w`] at its fields.
+  lemma wp_decode_movn_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd : word 5
+        and old : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and low_half: (hw[1 : 1] : word 1) = 0
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (move_wide_value Types.MoveWideN (resize old : word 32) imm16
+            (16 ⋅ unsigned hw)) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_movn rd imm16 hw 0b00 0) {Q}
+  by (simp only: decode_movn.def let_in.def subrange_zero_bit[OF low_half] equal_other[OF zero_ne_one] equal_refl
+      bool.case.simps halfword_position when.def followed_by.def sequential_bind
+      sequential_if sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid];
+    intro; rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_move_wide_w[OF enabled valid exclusive destination
+      halfword_within_w[OF low_half] consumed])
+
+  /// Decoded MOVK on 64-bit registers, `sf` set:
+  /// [`ResourceHeap.wp_execute_move_wide_x`] at its fields, keeping the
+  /// destination's other halfwords.
+  lemma wp_decode_movk_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd : word 5
+        and old : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and wide: sf = 1
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] move_wide_value Types.MoveWideK old imm16 (16 ⋅ unsigned hw) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_movk rd imm16 hw 0b11 sf) {Q}
+  by (simp only: decode_movk.def let_in.def wide equal_refl literal_comparison bool.case.simps halfword_position
+      sequential_bind sequential_if sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid]; intro;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_move_wide_x[OF enabled valid exclusive destination halfword_within_x consumed])
+
+  /// Decoded MOVK on 32-bit registers, `sf` clear, whose halfword lies in
+  /// the low word: [`ResourceHeap.wp_execute_move_wide_w`] at its fields,
+  /// keeping the other halfword of the low word and clearing the high word.
+  lemma wp_decode_movk_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd : word 5
+        and old : word 64
+        and Q : unit → set (machine_resource π)
+    assumes enabled: ∃digits. H Choose (Chosen digits)
+        and valid: ∀answer. H Choose answer ⇒ ∃digits. answer = Chosen digits
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and low_half: (hw[1 : 1] : word 1) = 0
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (move_wide_value Types.MoveWideK (resize old : word 32) imm16
+            (16 ⋅ unsigned hw)) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_movk rd imm16 hw 0b11 0) {Q}
+  by (simp only: decode_movk.def let_in.def subrange_zero_bit[OF low_half] equal_other[OF zero_ne_one] equal_refl
+      literal_comparison bool.case.simps halfword_position when.def followed_by.def sequential_bind
+      sequential_if sequential_pure;
+    rule Logic.program_weakest_bind; rule Logic.weakest_unknown_available[OF enabled valid];
+    intro; rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule Logic.program_weakest_bind; rule Logic.program_weakest_pure;
+    rule wp_execute_move_wide_w[OF enabled valid exclusive destination
+      halfword_within_w[OF low_half] consumed])
+end

@@ -1,0 +1,295 @@
+/// Hash maps: insertion-ordered maps over an open-addressing table.
+///
+/// A [`hash_map`] keeps its entries, key and value, in insertion order in
+/// [vectors][`type@Data.Vector.Basic.vector`], so that entry `e` is the
+/// `e`-th key inserted, and finds them through a table of [`slots`] with
+/// linear probing. A key with hash $h$ is looked for from its
+/// [home slot][`home`], which Fibonacci hashing spreads over the
+/// [`capacity`], through consecutive occupied slots, until it is found or
+/// a vacant slot shows that it is absent. Each slot holds an index code of
+/// `Data.Codec.OptionalNatural`, zero for a vacant slot and $e + 1$ for
+/// entry $e$, so the table is an array of naturals, and the hash of every
+/// key is stored, so that probing compares keys only when their hashes
+/// agree and growing the table never hashes a key again. The table is kept
+/// at most half full, so a probe always meets a vacant slot.
+///
+/// The entry indices are dense and stable under insertion, which makes the
+/// map a hash-consing table: [`find_or_insert`] gives the existing index of
+/// a key or the index of its new entry, and [`key_at`] reads a key back
+/// from its index. [`delete`] closes the gap in the table by moving later
+/// keys of the probe run back, without tombstones (Knuth's Algorithm R),
+/// and moves the last entry into the deleted entry's index, so deletion
+/// changes the index of the last entry only.
+///
+/// Keys need decidable equality and a hash ([`class@hashable`]). Every
+/// operation takes the map first and returns the new map, so that a code
+/// generator can update all of its arrays in place.
+theory Data.Hash.Map where
+
+import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+open import Data.Hash.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Linear
+
+/// The map, its table and the search for a key.
+section Maps
+
+/// A map from keys to values: the entries in insertion order, with an
+/// open-addressing table of their indices.
+structure hash_map κ ν = HashMap
+  /// The table: each slot holds zero when vacant and `e + 1` when it
+  /// refers to entry `e`.
+  slots : Array.array ℕ,
+  /// The hash of the key of each entry.
+  hashes : vector ℕ,
+  /// The key of each entry.
+  keys : vector κ,
+  /// The value of each entry.
+  values : vector ν
+
+/// The number of slots of a new map.
+def initial_capacity : ℕ where
+  initial_capacity = 8
+
+/// The map without entries.
+def empty : hash_map κ ν where
+  empty = HashMap (Array.make initial_capacity Zero) Vector.empty Vector.empty Vector.empty
+
+/// The number of entries.
+def count : hash_map κ ν → ℕ where
+  count m = Vector.size (keys m)
+
+/// The number of slots of the table.
+def capacity : hash_map κ ν → ℕ where
+  capacity m = Array.length (slots m)
+
+/// The slot code at slot `i`, zero outside the table.
+def code_at : Array.array ℕ → ℕ → ℕ where
+  code_at slots i = default Zero (Array.get slots i)
+
+/// The slot after slot `i` in a table of `c` slots, cyclically.
+def next_slot : ℕ → ℕ → ℕ where
+  next_slot c i = (if Suc i <? c then Suc i else Zero)
+
+/// The word of Fibonacci hashing, $W = 2^{30}$.
+def hash_word : ℕ where
+  hash_word = 1073741824
+
+/// The multiplier of Fibonacci hashing: the odd number nearest $W / \varphi$
+/// for the golden ratio $\varphi$.
+def golden_multiplier : ℕ where
+  golden_multiplier = 663608943
+
+/// The first slot probed for the hash `h` in a table of `c` slots, by
+/// Fibonacci hashing (Knuth, *The Art of Computer Programming* 6.4):
+/// $\lfloor c \cdot x / W \rfloor$ for $x = h M \bmod W$, the multiplier
+/// $M$ and the word $W$. The slot depends on the high bits of $x$, so hashes
+/// that differ only in their low bits, as the hashes of related keys do,
+/// land far apart, where $h \bmod c$ would give them consecutive slots that
+/// linear probing merges into long runs. Reducing $h$ modulo $W$ first
+/// leaves $x$ unchanged and keeps every product below $2^{62}$, so native
+/// code computes the slot in machine integers.
+def home : ℕ → ℕ → ℕ where
+  home c h =
+    (let x = (h mod hash_word ⋅ golden_multiplier) mod hash_word in
+     (x ⋅ c) div hash_word)
+
+/// The outcome of a search for a key.
+data probe
+  /// Entry `e`, referred to by slot `i`, holds the key.
+  = Found ℕ ℕ
+  /// No entry holds the key, and slot `i` is the vacant slot where it
+  /// belongs.
+  | Vacant ℕ
+
+/// Whether entry `e` has hash `h` and key `k`; the keys are compared only
+/// when the hashes agree.
+def holds : eq κ ⇒ vector ℕ → vector κ → ℕ → ℕ → κ → bool where
+  holds hashes keys e h k =
+    (case Vector.get hashes e of
+       Nothing ⇒ False
+     | Just g ⇒ g == h && (case Vector.get keys e of Nothing ⇒ False | Just key ⇒ key == k))
+
+/// Search for key `k` with hash `h` from slot `i`, through at most
+/// `remaining` slots. A table that is at most half full always has a
+/// vacant slot, so a search from the home slot through every slot ends
+/// before the bound.
+fun search_from : eq κ ⇒ Array.array ℕ → vector ℕ → vector κ → κ → ℕ → ℕ → ℕ → probe where
+  search_from slots hashes keys k h i Zero = Vacant i |
+  search_from slots hashes keys k h i (Suc remaining) =
+    (case Code.decode (code_at slots i) of
+       Nothing ⇒ Vacant i
+     | Just e ⇒
+         (if holds hashes keys e h k then Found i e
+          else search_from slots hashes keys k h (next_slot (Array.length slots) i) remaining))
+
+/// Search for key `k` with hash `h` from its home slot.
+def search : eq κ ⇒ hash_map κ ν → κ → ℕ → probe where
+  search m k h =
+    (let c = capacity m in search_from (slots m) (hashes m) (keys m) k h (home c h) c)
+
+/// Reading entries.
+section Lookup
+
+/// The index of the entry holding a key, if any.
+def index_of : (eq κ, hashable κ) ⇒ hash_map κ ν → κ → maybe ℕ where
+  index_of m k = (case search m k (hash k) of Found i e ⇒ Just e | Vacant i ⇒ Nothing)
+
+/// The value of a key, if it has an entry.
+def lookup : (eq κ, hashable κ) ⇒ hash_map κ ν → κ → maybe ν where
+  lookup m k =
+    (case search m k (hash k) of Found i e ⇒ Vector.get (values m) e | Vacant i ⇒ Nothing)
+
+/// Whether a key has an entry.
+def contains : (eq κ, hashable κ) ⇒ hash_map κ ν → κ → bool where
+  contains m k = (case search m k (hash k) of Found i e ⇒ True | Vacant i ⇒ False)
+
+/// The key of entry `e`, or `Nothing` beyond the entries.
+def key_at : hash_map κ ν → ℕ → maybe κ where
+  key_at m e = Vector.get (keys m) e
+
+/// The value of entry `e`, or `Nothing` beyond the entries.
+def value_at : hash_map κ ν → ℕ → maybe ν where
+  value_at m e = Vector.get (values m) e
+
+/// The entries as key–value pairs, in insertion order.
+def entries : hash_map κ ν → list (κ × ν) where
+  entries m = zip (Vector.to_list (keys m)) (Vector.to_list (values m))
+
+/// Adding entries and growing the table.
+section Insertion
+
+/// The first vacant slot from slot `i`, within `remaining` slots.
+fun vacant_from : Array.array ℕ → ℕ → ℕ → ℕ where
+  vacant_from slots i Zero = i |
+  vacant_from slots i (Suc remaining) =
+    (if code_at slots i == Zero then i
+     else vacant_from slots (next_slot (Array.length slots) i) remaining)
+
+/// Enter the entries `e`, `e + 1`, … (`remaining` of them) into a table by
+/// their stored hashes.
+fun place_from : Array.array ℕ → vector ℕ → ℕ → ℕ → Array.array ℕ where
+  place_from slots hashes e Zero = slots |
+  place_from slots hashes e (Suc remaining) =
+    (let c = Array.length slots in
+     let i = vacant_from slots (home c (default Zero (Vector.get hashes e))) c in
+     place_from (Array.set slots i (Suc e)) hashes (Suc e) remaining)
+
+/// Rebuild the table with twice as many slots, from the stored hashes.
+def grow : hash_map κ ν → hash_map κ ν where
+  grow m =
+    (let c = capacity m in
+     let n = count m in
+     let table = place_from (Array.make (c + c) Zero) (hashes m) Zero n in
+     with_slots table m)
+
+/// Make room for one more entry, growing the table when it would be more
+/// than half full.
+def reserve : hash_map κ ν → hash_map κ ν where
+  reserve m = (let n = count m in if capacity m <? Suc n + Suc n then grow m else m)
+
+/// Add an entry with hash `h`, key `k` and value `v` at the vacant slot
+/// `i`.
+def add_at : hash_map κ ν → ℕ → ℕ → κ → ν → hash_map κ ν where
+  add_at m i h k v =
+    (let n = count m in
+     HashMap (Array.set (slots m) i (Suc n)) (Vector.push (hashes m) h) (Vector.push (keys m) k)
+       (Vector.push (values m) v))
+
+/// Replace the value of entry `e`; beyond the entries nothing changes.
+def set_value_at : hash_map κ ν → ℕ → ν → hash_map κ ν where
+  set_value_at m e v = with_values (Vector.set (values m) e v) m
+
+/// Give a key a value, replacing its old value or adding a new entry at
+/// the next index.
+def insert : (eq κ, hashable κ) ⇒ hash_map κ ν → κ → ν → hash_map κ ν where
+  insert m k v =
+    (let h = hash k in
+     let r = reserve m in
+     case search r k h of
+       Found i e ⇒ set_value_at r e v
+     | Vacant i ⇒ add_at r i h k v)
+
+/// The index of the entry holding a key, adding an entry with the given
+/// value when there is none. Its new index is the previous count, so the
+/// indices of hash-consed keys are dense and stable.
+def find_or_insert : (eq κ, hashable κ) ⇒ hash_map κ ν → κ → ν → ℕ × hash_map κ ν where
+  find_or_insert m k v =
+    (let h = hash k in
+     let r = reserve m in
+     let n = count r in
+     case search r k h of
+       Found i e ⇒ (e, r)
+     | Vacant i ⇒ (n, add_at r i h k v))
+
+/// The map of a list of key–value pairs, later pairs replacing earlier
+/// values of the same key.
+def of_list : (eq κ, hashable κ) ⇒ list (κ × ν) → hash_map κ ν where
+  of_list pairs = foldl (λm (k, v). insert m k v) empty pairs
+
+/// Deleting entries.
+section Deletion
+
+/// Whether `h` lies in the run of slots after `hole` up to and including
+/// `k`, cyclically.
+def between : ℕ → ℕ → ℕ → bool where
+  between hole k h = (if hole <? k then hole <? h && h ≤? k else hole <? h || h ≤? k)
+
+/// Close the hole at slot `hole`, scanning on from slot `k` through at most
+/// `remaining` slots: an entry whose home slot is not between the hole and
+/// its own slot moves back into the hole, which moves to its old slot. The
+/// scan ends at a vacant slot, which leaves the hole vacant.
+fun close_from : Array.array ℕ → vector ℕ → ℕ → ℕ → ℕ → Array.array ℕ where
+  close_from slots hashes hole k Zero = Array.set slots hole Zero |
+  close_from slots hashes hole k (Suc remaining) =
+    (let c = Array.length slots in
+     case Code.decode (code_at slots k) of
+       Nothing ⇒ Array.set slots hole Zero
+     | Just e ⇒
+         (let h = home c (default Zero (Vector.get hashes e)) in
+          if between hole k h then close_from slots hashes hole (next_slot c k) remaining
+          else close_from (Array.set slots hole (Suc e)) hashes k (next_slot c k) remaining))
+
+/// The slot referring to entry `e`, searching from slot `i` through at most
+/// `remaining` slots.
+fun slot_from : Array.array ℕ → ℕ → ℕ → ℕ → ℕ where
+  slot_from slots e i Zero = i |
+  slot_from slots e i (Suc remaining) =
+    (if code_at slots i == Suc e then i
+     else slot_from slots e (next_slot (Array.length slots) i) remaining)
+
+/// Remove entry `e`, which no slot refers to any more, by moving the last
+/// entry into its index and redirecting the last entry's slot. Removing the
+/// last entry itself changes no slot, so its slot is not searched for.
+def remove_entry : hash_map κ ν → ℕ → hash_map κ ν where
+  remove_entry m e =
+    (let final = count m - 1 in
+     let c = capacity m in
+     let table =
+       (if e == final then slots m
+        else
+          (let h = default Zero (Vector.get (hashes m) final) in
+           Array.set (slots m) (slot_from (slots m) final (home c h) c) (Suc e))) in
+     HashMap table (remove_swap (hashes m) e) (remove_swap (keys m) e) (remove_swap (values m) e))
+
+/// Remove the entry of a key, if any. Only the last entry changes its
+/// index: it takes the index of the deleted entry.
+def delete : (eq κ, hashable κ) ⇒ hash_map κ ν → κ → hash_map κ ν where
+  delete m k =
+    (case search m k (hash k) of
+       Vacant i ⇒ m
+     | Found i e ⇒
+         (let c = capacity m in
+          let closed = close_from (slots m) (hashes m) i (next_slot c i) c in
+          remove_entry (with_slots closed m) e))

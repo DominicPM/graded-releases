@@ -1,0 +1,543 @@
+/// Both ways to finish a CDCL search assign every active variable.
+/// The lucky phases visit the variables in order and propagation never
+/// unassigns one. The main loop finishes with a scan of the entire range.
+/// Satisfaction still requires checking that no clause is false and
+/// reconstructing the values of any eliminated variables.
+theory Logic.Propositional.SAT.CDCL.Search.Assignment where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Decide.Completeness
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+open import Logic.Propositional.SAT.CDCL.Decide.Lucky
+import Logic.Propositional.SAT.CDCL.Incremental.Assumptions as Assumptions
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Loop
+open import Logic.Propositional.SAT.CDCL.Search.Lucky
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+/// Extending a consistent trail cannot leave a previously assigned
+/// variable undecided.
+lemma undecided_propagate:
+  assumes ready: search_invariant s
+      and result: propagate s ignore = (u, c)
+      and free: undecided u v = True
+    shows undecided s v = True
+proof -
+  have kept: trail_invariant s
+      and formed: watches_formed (arena s) (watches s)
+      and laid: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and fits: saved_fits (arena s) (variables s) (saved s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have consistent: trail_consistent s
+    using kept
+    by (simp add: trail_invariant.def)
+  have after: trail_consistent u
+      and longer: assigned s ≤ assigned u
+      and prefix: ∀q < assigned s. trail_at u q = trail_at s q
+    using propagate_settles[OF kept formed laid fit fits result]
+    by (auto simp: trail_invariant.def extends_trail.def)
+  have unset: value u (positive v) = Unassigned
+      and live: is_active s v = True
+    using free propagate_frame[OF result]
+    by (cases (value u (positive v))) (auto simp: undecided.def is_active.def)
+  show ?thesis
+  proof (cases (value s (positive v) = Unassigned))
+    case True
+    then show ?thesis
+      using live
+      by (simp add: undecided.def)
+  next
+    case False
+    obtain q where position: q < assigned s
+               and same: variable (trail_at s q) = v
+      using assigned_on_trail[OF consistent False]
+      by auto
+    have below: q < assigned u
+      using longer position
+      by omega
+    show ?thesis
+      using trail_variable_unassigned[OF after below unset] position prefix same
+      by auto
+  qed
+qed
+
+/// A decision removes its variable from the undecided set and cannot
+/// add any other variable to it.
+lemma undecided_decision:
+  assumes agree: values_agree s
+      and small: i < variables s
+      and free: undecided (decide_literal s (if up then positive i else negative i)) v = True
+    shows undecided s v = True ∧ v ≠ i
+proof -
+  let ?l = if up then positive i else negative i
+  let ?t = open_level s
+  have code: ?l < variables s + variables s
+    using small
+    by (cases up) (simp add: code_below_iff)
+  have inside: ?l < Array.length (values ?t)
+      and opposite: complement ?l < Array.length (values ?t)
+    using agree code code_below[OF code]
+    by (simp add: open_level.def values_agree.def)
+  have live: is_active s v = True
+      and unset: value (assign ?t ?l 0) (positive v) = Unassigned
+    using free
+    by (cases (value (assign ?t ?l 0) (positive v)))
+      (auto simp: undecided.def decide_literal.def assign.def assign_at.def open_level.def
+        value.def is_active.def)
+  have apart: positive v ≠ ?l ∧ positive v ≠ complement ?l
+    using unset value_assign[OF inside opposite, of 0]
+    by auto
+  have original: value ?t (positive v) = Unassigned
+    using apart unset value_assign[OF inside opposite, of 0]
+    by auto
+  show ?thesis
+    using apart original live
+    by (cases up) (auto simp: undecided.def open_level.def value.def)
+qed
+
+/// After one lucky decision and its propagation, the variable just
+/// visited has a value and all earlier assignments are still present.
+lemma lucky_undecided:
+  assumes ready: search_invariant s
+      and small: i < variables s
+      and free: undecided s i = True
+      and room: Suc (level s) < Array.length (control s)
+      and result: propagate (decide_literal s (if up then positive i else negative i)) 0 = (u, c)
+      and left: undecided u v = True
+    shows undecided s v = True ∧ v ≠ i
+proof -
+  let ?t = decide_literal s (if up then positive i else negative i)
+  have agree: values_agree s
+    using ready
+    by (simp add: search_invariant.def idle_invariant.def engine_invariant.def
+      trail_invariant.def trail_consistent.def)
+  have valid: search_invariant ?t
+    by (rule lucky_decision[OF ready small free room])
+  have remaining: undecided ?t v = True
+    by (rule undecided_propagate[OF valid result left])
+  show ?thesis
+    by (rule undecided_decision[OF agree small remaining])
+qed
+
+/// A successful forward pass leaves every variable in the original
+/// range either assigned or inactive.
+lemma forward_complete:
+  assumes ready: search_invariant s
+      and room: level s + variables s < Array.length (control s)
+      and result: forward_from (variables s) s 0 up = (u, True)
+      and below: v < variables s
+    shows undecided u v = False
+proof -
+  let ?P = λt i. search_invariant t ∧ (undecided t v = True ⇒ i ≤ v)
+  have step: ?P w (Suc i) ∧ dimensions w = dimensions t ∧ level w = Suc (level t)
+      if before: ?P t i
+     and small: i < variables t
+     and free: undecided t i = True
+     and space: Suc (level t) < Array.length (control t)
+     and advanced: propagate (decide_literal t (if up then positive i else negative i)) 0 = (w, c)
+     for t i w c
+  proof -
+    have valid: search_invariant t
+      using before by simp
+    have remains: Suc i ≤ v if left: undecided w v = True
+      using before lucky_undecided[OF valid small free space advanced left]
+      by (simp; omega)
+    show ?thesis
+      using lucky_step[OF valid small free space advanced] remains
+      by auto
+  qed
+  have stable: ∀t i w c. ?P t i ⇒ i < variables t ⇒ undecided t i = True ⇒
+      Suc (level t) < Array.length (control t) ⇒
+      propagate (decide_literal t (if up then positive i else negative i)) 0 = (w, c) ⇒
+      ?P w (Suc i) ∧ dimensions w = dimensions t ∧ level w = Suc (level t)
+    using step by blast
+  have pass: Suc i ≤ v if before: ?P t i
+                      and skip: undecided t i = False
+                      and left: undecided t v = True for t i
+  proof -
+    have v ≠ i
+      using skip left
+      by auto
+    then show ?thesis
+      using before left
+      by (simp; omega)
+  qed
+  have skip: ∀t i. ?P t i ⇒ i < variables t ⇒ undecided t i = False ⇒ ?P t (Suc i)
+    using pass by blast
+  have initial: ?P s 0
+    using ready below by simp
+  have range: 0 + variables s ≤ variables s
+    by simp
+  have remaining: undecided u v = True ⇒ variables s ≤ v
+    using forward_from_preserves[where P = ?P, OF stable skip initial range room result]
+    by auto
+  show ?thesis
+    using remaining below
+    by (cases (undecided u v)) (simp; omega)
+qed
+
+/// A successful backward pass leaves every variable in the original
+/// range either assigned or inactive.
+lemma backward_complete:
+  assumes ready: search_invariant s
+      and room: level s + variables s < Array.length (control s)
+      and result: backward_from (variables s) s up = (u, True)
+      and below: v < variables s
+    shows undecided u v = False
+proof -
+  let ?P = λt i. search_invariant t ∧ (undecided t v = True ⇒ v < i)
+  have step: ?P w i ∧ dimensions w = dimensions t ∧ level w = Suc (level t)
+      if before: ?P t (Suc i)
+     and small: i < variables t
+     and free: undecided t i = True
+     and space: Suc (level t) < Array.length (control t)
+     and advanced: propagate (decide_literal t (if up then positive i else negative i)) 0 = (w, c)
+     for t i w c
+  proof -
+    have valid: search_invariant t
+      using before by simp
+    have remains: v < i if left: undecided w v = True
+      using before lucky_undecided[OF valid small free space advanced left]
+      by (simp; omega)
+    show ?thesis
+      using lucky_step[OF valid small free space advanced] remains
+      by auto
+  qed
+  have stable: ∀t i w c. ?P t (Suc i) ⇒ i < variables t ⇒ undecided t i = True ⇒
+      Suc (level t) < Array.length (control t) ⇒
+      propagate (decide_literal t (if up then positive i else negative i)) 0 = (w, c) ⇒
+      ?P w i ∧ dimensions w = dimensions t ∧ level w = Suc (level t)
+    using step by blast
+  have pass: v < i if before: ?P t (Suc i)
+                  and skip: undecided t i = False
+                  and left: undecided t v = True for t i
+  proof -
+    have v ≠ i
+      using skip left
+      by auto
+    then show ?thesis
+      using before left
+      by (simp; omega)
+  qed
+  have skip: ∀t i. ?P t (Suc i) ⇒ i < variables t ⇒ undecided t i = False ⇒ ?P t i
+    using pass by blast
+  have initial: ?P s (variables s)
+    using ready below by simp
+  have range: variables s ≤ variables s
+    by simp
+  have remaining: undecided u v = True ⇒ v < 0
+    using backward_from_preserves[where P = ?P, OF stable skip initial range room result]
+    by auto
+  show ?thesis
+    using remaining below
+    by (cases (undecided u v)) (simp; omega)
+qed
+
+/// A successful attempt preserves the search invariant and assigns
+/// every active variable, whichever direction or polarity it used.
+lemma lucky_attempt_complete:
+  assumes ready: search_invariant s
+      and root: level s = 0
+      and stack: variables s < Array.length (control s)
+      and result: lucky_attempt s forward up = (u, True)
+    shows search_invariant u ∧ ∀v < variables u. undecided u v = False
+proof -
+  have room: level s + variables s < Array.length (control s)
+    using root stack
+    by simp
+  obtain t found where attempt:
+      (if forward then forward_from (variables s) s 0 up else backward_from (variables s) s up) =
+        (t, found)
+    by (cases (if forward then forward_from (variables s) s 0 up else backward_from (variables s) s up))
+      auto
+  have returned: t = u ∧ found = True
+    using attempt result
+    by (cases found) (simp add: lucky_attempt.def)
+  show ?thesis
+  proof (cases forward)
+    case True
+    have run: forward_from (variables s) s 0 up = (u, True)
+      using True attempt returned
+      by simp
+    have range: 0 + variables s ≤ variables s
+      by simp
+    show ?thesis
+      using forward_from_search[OF ready range room run] forward_complete[OF ready room run]
+      by (auto simp: dimensions.def)
+  next
+    case False
+    have run: backward_from (variables s) s up = (u, True)
+      using False attempt returned
+      by simp
+    have range: variables s ≤ variables s
+      by simp
+    show ?thesis
+      using backward_from_search[OF ready range room run] backward_complete[OF ready room run]
+      by (auto simp: dimensions.def)
+  qed
+qed
+
+/// A failed attempt returns to the root, so the successful attempt in
+/// any sequence has room to visit every variable.
+lemma attempts_from_complete:
+  assumes ready: search_invariant s
+      and root: level s = 0
+      and stack: variables s < Array.length (control s)
+      and result: attempts_from attempts s = (u, True)
+    shows search_invariant u ∧ ∀v < variables u. undecided u v = False
+using ready root stack result
+proof (induct attempts arbitrary: s)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons choice rest t)
+  obtain forward up where pair: choice = (forward, up)
+    by (cases choice) auto
+  obtain w found where attempt: lucky_attempt t forward up = (w, found)
+    by (cases (lucky_attempt t forward up)) auto
+  show ?case
+  proof (cases found)
+    case True
+    have successful: lucky_attempt t forward up = (u, True)
+      using True attempt pair Cons.prems
+      by simp
+    show ?thesis
+      by (rule lucky_attempt_complete[OF Cons.prems(1) Cons.prems(2) Cons.prems(3) successful])
+  next
+    case False
+    have failed: lucky_attempt t forward up = (w, False)
+        and more: attempts_from rest w = (u, True)
+      using False attempt pair Cons.prems
+      by simp
+    show ?thesis
+      using lucky_attempt_failed[OF Cons.prems(1) Cons.prems(2) Cons.prems(3) failed]
+        Cons.IH more
+      by blast
+  qed
+qed
+
+/// On success the lucky phases leave no active variable unassigned.
+theorem lucky_complete:
+  assumes ready: search_invariant s
+      and stack: variables s < Array.length (control s)
+      and result: lucky s = (u, True)
+    shows search_invariant u ∧
+      ∀v < variables u. is_active u v = True ⇒ value u (positive v) ≠ Unassigned
+proof -
+  let ?start = notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+      Array.length (assumptions s) == 0
+  have root: level s = 0
+      and attempts: attempts_from [(True, False); (True, True); (False, False); (False, True)] s =
+        (u, True)
+    using result
+    by (cases ?start; cases (level s = 0)) (auto simp: lucky.def)
+  have remaining: ∀v < variables u. undecided u v = False
+      and valid: search_invariant u
+    using attempts_from_complete[OF ready root stack attempts]
+    by simp
+  have assigned: value u (positive v) ≠ Unassigned
+      if small: v < variables u
+     and live: is_active u v = True for v
+  proof -
+    have undecided u v = False
+      using remaining small
+      by simp
+    then show ?thesis
+      using live
+      by (cases (value u (positive v))) (simp add: undecided.def)
+  qed
+  show ?thesis
+    using assigned valid
+    by auto
+qed
+
+/// The search loop reports success only when no variable can be picked
+/// for a further decision.
+lemma run_stopped:
+  assumes result: run fuel explain s = Satisfied u
+    shows ∃t. decide t = (u, False)
+using result
+proof (induct fuel arbitrary: s)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc k t)
+  obtain w c where propagated: propagate t 0 = (w, c)
+    by (cases (propagate t 0)) auto
+  obtain z busy where maintained: maintain (derive_units explain w) = (z, busy)
+    by (cases (maintain (derive_units explain w))) auto
+  have resolved: ∃t. decide t = (u, False)
+      if ended: (case resolve explain w c of Next v ⇒ run k explain v | Done o ⇒ o) = Satisfied u
+  proof (cases (resolve explain w c))
+    case (Next v)
+    then show ?thesis
+      using ended Suc.IH
+      by auto
+  next
+    case (Done o)
+    then show ?thesis
+      using ended resolve_done[OF Done]
+      by auto
+  qed
+  have choosing: ∃t. decide t = (u, False)
+      if choice: (let (v, chosen) = decide r in
+        if notb chosen then Satisfied v
+        else if room then run k explain v else Failed v) = Satisfied u for r room
+  proof -
+    obtain v chosen where picked: decide r = (v, chosen)
+      by (cases (decide r)) auto
+    show ?thesis
+      using choice picked Suc.IH
+      by (cases chosen; cases room) auto
+  qed
+  have consistent: inconsistent t = False
+    using Suc.prems
+    by (cases (inconsistent t)) simp
+  show ?case
+  proof (cases (0 <? c))
+    case True
+    then show ?thesis
+      using Suc.prems consistent propagated resolved
+      by simp
+  next
+    case False
+    note quiet = False
+    show ?thesis
+    proof (cases busy)
+      case True
+      then show ?thesis
+        using Suc.prems consistent propagated quiet maintained Suc.IH
+        by auto
+    next
+      case False
+      then show ?thesis
+        using Suc.prems consistent propagated quiet maintained choosing Suc.IH
+        by (cases (Assumptions.next_assumption explain z);
+          cases (Suc (level z) <? Array.length (control z)); auto simp: let_in.def)
+    qed
+  qed
+qed
+
+/// A successful search has assigned every active variable, even when
+/// previous maintenance rounds have deactivated other variables.
+theorem run_assigned:
+  assumes ready: search_invariant s
+      and explaining: explainer explain
+      and result: run fuel explain s = Satisfied u
+    shows search_invariant u ∧
+      ∀v < variables u. is_active u v = True ⇒ value u (positive v) ≠ Unassigned
+proof -
+  have valid: search_invariant u
+    using run_search[OF ready explaining, of fuel] result
+    by simp
+  have agree: values_agree u
+    using valid
+    by (simp add: search_invariant.def idle_invariant.def engine_invariant.def
+      trail_invariant.def trail_consistent.def)
+  obtain t where stopped: decide t = (u, False)
+    using run_stopped[OF result]
+    by blast
+  have picked: pick t = (u, 0)
+    by (rule decide_none_picked[OF stopped])
+  show ?thesis
+    using valid pick_complete[OF picked agree]
+    by auto
+qed
+
+/// Whether a lucky phase or the ordinary search succeeds, the engine
+/// assigns every variable that still participates in the search.
+theorem run_lucky_assigned:
+  assumes ready: search_invariant s
+      and stack: variables s < Array.length (control s)
+      and result: run_lucky (run fuel (λt v. t)) (λt v. t) s = Satisfied u
+    shows search_invariant u ∧
+      ∀v < variables u. is_active u v = True ⇒ value u (positive v) ≠ Unassigned
+proof -
+  let ?loop = run fuel (λt v. t)
+  have consistent: inconsistent s = False
+    using result
+    by (cases (inconsistent s)) (simp add: run_lucky.def)
+  obtain t c where propagated: propagate s 0 = (t, c)
+    by (cases (propagate s 0)) auto
+  have ready_t: search_invariant t
+    by (rule propagate_search[OF ready propagated])
+  show ?thesis
+  proof (cases (0 <? c))
+    case True
+    have positive: 0 < c
+      using True
+      by simp
+    have conflict: conflicting (values t) (arena t) c
+      by (rule propagate_conflict[OF ready propagated positive])
+    show ?thesis
+    proof (cases (resolve (λt v. t) t c))
+      case (Next w)
+      have valid: search_invariant w
+        by (rule resolve_search[OF ready_t conflict explainer_identity Next])
+      have run: ?loop w = Satisfied u
+        using result consistent propagated True Next
+        by (simp add: run_lucky.def)
+      show ?thesis
+        by (rule run_assigned[OF valid explainer_identity run])
+    next
+      case (Done o)
+      then show ?thesis
+        using result consistent propagated True resolve_done[OF Done]
+        by (auto simp: run_lucky.def)
+    qed
+  next
+    case False
+    note quiet = False
+    let ?r = derive_units (λt v. t) t
+    have valid: search_invariant ?r
+      by (rule derive_units_search[OF ready_t explainer_identity])
+    have room: variables ?r < Array.length (control ?r)
+      using stack dimensions_propagate[OF propagated] dimensions_derive_units[of t]
+      by (simp add: dimensions.def)
+    obtain w found where tried: lucky ?r = (w, found)
+      by (cases (lucky ?r)) auto
+    show ?thesis
+    proof (cases found)
+      case True
+      have success: lucky ?r = (u, True)
+        using result consistent propagated False tried True
+        by (simp add: run_lucky.def)
+      show ?thesis
+        by (rule lucky_complete[OF valid room success])
+    next
+      case False
+      have failed: lucky ?r = (w, False)
+          and run: ?loop w = Satisfied u
+        using result consistent propagated quiet tried False
+        by (simp add: run_lucky.def)
+      show ?thesis
+        by (rule run_assigned[OF lucky_failed[OF valid room failed] explainer_identity run])
+    qed
+  qed
+qed

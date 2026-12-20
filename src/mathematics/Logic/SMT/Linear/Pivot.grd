@@ -1,0 +1,337 @@
+/// Row operations, slack definitions, value updates and pivots on arena
+/// tableaux, following Dutertre and de Moura.
+///
+/// A row operation adds a multiple of one row to another. It is the one
+/// mechanism behind both a new slack variable and a pivot. To edit row $r$,
+/// [`begin_edit`] records in the scratch array `position` the entry of each
+/// variable of the row. [`add_scaled_row`] then adds to each coefficient in
+/// constant time, allocating an entry for each variable new to the row, and
+/// [`finish_edit`] relinks the row without the coefficients that cancelled,
+/// releases their entries and clears the scratch. So an operation costs time
+/// proportional to the lengths of the rows involved and allocates nothing
+/// beyond the entries it creates. The loops of both steps
+/// ([`add_scaled_entries`], [`sweep`]) take the fields of the tableau as
+/// separate arguments and rebuild the tableau once, when they finish.
+/// Every write of an array is a new version of a persistent array, so the
+/// loops write a link, a row's first entry or a scratch mark only when it
+/// changes ([`set_changed`]), and an addition marks its new entries only
+/// when a later addition to the same edit may meet them.
+///
+/// [`define`] adds a slack variable $s$ for a linear form $p$: the row of $s$
+/// is $p$ with each basic variable replaced by its row, so that it mentions
+/// only nonbasic variables, and the value of $s$ is the value of that row.
+///
+/// [`update`] moves the value of a nonbasic variable $x_j$ by $\theta$ and
+/// each basic variable $x_{b_r}$ by $a_{rj}\theta$, walking the column of
+/// $x_j$, so that every row still holds. [`pivot`] exchanges the basic
+/// variable $x_i$ of row $r$ with a nonbasic $x_j$ whose coefficient $a$ in
+/// that row is nonzero: the row
+/// $$x_i = a\,x_j + \sum_{k \ne j} a_k x_k \quad\text{becomes}\quad
+/// x_j = a^{-1} x_i - \sum_{k \ne j} a^{-1} a_k x_k,$$
+/// and every other row that mentions $x_j$ has $x_j$ replaced by it.
+/// Pivoting changes how the rows are written, not the values, which still
+/// satisfy every row.
+///
+/// Every coefficient and value that these operations compute is reduced to
+/// lowest terms ([`in_lowest_terms`]): the rational arithmetic does not
+/// cancel, and without the reduction the fractions of the tableau grow
+/// with every pivot even when their values do not.
+theory Logic.SMT.Linear.Pivot where
+
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Reduction
+open import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Linear.Tableau
+
+section Row edits
+
+/// The array `a` with the entry `x` at index `i`, written only when it
+/// differs from the entry there: an unchanged entry costs no new version.
+def set_changed : array ℕ → ℕ → ℕ → array ℕ where
+  set_changed a i x = (if default 0 (get a i) == x then a else set a i x)
+
+/// Record in `scratch` the code of each entry of a row-linked list, at the
+/// entry's variable.
+fun mark_entries : array ℕ → array ℕ → ℕ → ℕ → array ℕ → array ℕ where
+  mark_entries _ _ Zero _ scratch = scratch |
+  mark_entries _ _ (Suc _) Zero scratch = scratch |
+  mark_entries variables next (Suc fuel) (Suc e) scratch =
+    mark_entries variables next fuel (default 0 (get next e))
+      (set scratch (default 0 (get variables e)) (Suc e))
+
+/// Begin editing row `r`: record the entry of each of its variables in the
+/// scratch array.
+def begin_edit : tableau → ℕ → tableau where
+  begin_edit t r =
+    with_position
+      (mark_entries (entry_variable t) (next_in_row t) (capacity t) (row_start t r) (position t)) t
+
+/// Add `a` to the coefficient of variable `v` in row `r`, which is being
+/// edited: in place when the row has an entry for `v`, and otherwise in a new
+/// entry, which the scratch array then records.
+def accumulate : tableau → ℕ → ℕ → ℚ → tableau where
+  accumulate t r v a =
+    (case default 0 (get (position t) v) of
+       Zero ⇒ (let (u, e) = new_entry t r v a in with_position (set (position u) v (Suc e)) u)
+     | Suc e ⇒
+         (let b = coefficient_at t e in
+          with_entry_coefficient (set (entry_coefficient t) e (in_lowest_terms (b + a))) t))
+
+/// The scratch mark of the variable of the entry with code `code`: zero for
+/// code zero, which names no entry.
+def entry_mark : array ℕ → array ℕ → ℕ → ℕ where
+  entry_mark scratch variables code =
+    (case code of Zero ⇒ 0 | Suc e ⇒ default 0 (get scratch (default 0 (get variables e))))
+
+/// Add `c` times the entries of a row-linked list, from the code `code`, to
+/// row `r`, which is being edited, on the fields of a tableau in
+/// constructor order; `mark` is the scratch mark of the variable of that
+/// entry ([`entry_mark`]). A variable of the row, whose mark names its
+/// entry, has its coefficient increased in place. Any other variable gets
+/// an entry, the first released one or a new one at the end of the arena,
+/// linked at the front of its column as by [`new_entry`] and at the front
+/// of the row, whose first entry `head` the loop carries and writes once,
+/// when it finishes. The scratch array records the new entry when `again`
+/// holds, for a later addition to the same edit; one addition meets each
+/// variable once, since a row's variables differ, so the mark of the next
+/// entry is the same before and after the step.
+fun add_scaled_entries :
+    ℕ → ℚ → bool → ℕ → ℕ → ℕ → ℕ → array ℕ → array ℕ → array ℚ → array ℕ → array ℕ →
+      array ℕ → ℕ → array ℕ → array ℕ → array ℕ → array ℕ → array ℕ → array ℕ → tableau where
+  add_scaled_entries r c again head Zero code mark variables rows coefficients row_links
+      column_links column_back free basics firsts columns sizes codes scratch =
+    Tableau variables rows coefficients row_links column_links column_back free basics
+      (set_changed firsts r head) columns sizes codes scratch |
+  add_scaled_entries r c again head (Suc fuel) Zero mark variables rows coefficients row_links
+      column_links column_back free basics firsts columns sizes codes scratch =
+    Tableau variables rows coefficients row_links column_links column_back free basics
+      (set_changed firsts r head) columns sizes codes scratch |
+  add_scaled_entries r c again head (Suc fuel) (Suc e) (Suc f) variables rows coefficients
+      row_links column_links column_back free basics firsts columns sizes codes scratch =
+    (let next = default 0 (get row_links e) in
+     let a = in_lowest_terms (c ⋅ default 0 (get coefficients e)) in
+     let b = default 0 (get coefficients f) in
+     add_scaled_entries r c again head fuel next (entry_mark scratch variables next) variables
+       rows (set coefficients f (in_lowest_terms (b + a))) row_links column_links column_back
+       free basics firsts columns sizes codes scratch) |
+  add_scaled_entries r c again head (Suc fuel) (Suc e) Zero variables rows coefficients
+      row_links column_links column_back free basics firsts columns sizes codes scratch =
+    (let next = default 0 (get row_links e) in
+     let v = default 0 (get variables e) in
+     let a = in_lowest_terms (c ⋅ default 0 (get coefficients e)) in
+     let fresh = (case free of Zero ⇒ True | Suc g ⇒ False) in
+     let n = (case free of Zero ⇒ Array.length variables | Suc g ⇒ g) in
+     let following = (case free of Zero ⇒ 0 | Suc g ⇒ default 0 (get row_links g)) in
+     let column_head = default 0 (get columns v) in
+     let size = default 0 (get sizes v) in
+     let back = (if fresh then push column_back 0 else set column_back n 0) in
+     let marked = (if again then set scratch v (Suc n) else scratch) in
+     add_scaled_entries r c again (Suc n) fuel next (entry_mark marked variables next)
+       (if fresh then push variables v else set variables n v)
+       (if fresh then push rows r else set rows n r)
+       (if fresh then push coefficients a else set coefficients n a)
+       (if fresh then push row_links head else set row_links n head)
+       (if fresh then push column_links column_head else set column_links n column_head)
+       (case column_head of Zero ⇒ back | Suc h ⇒ set back h (Suc n)) following basics firsts
+       (set columns v (Suc n)) (set sizes v (Suc size)) codes marked)
+
+/// Add `c` times row `s` to row `r`, which is being edited. The rows must
+/// differ. When `again` holds, the scratch array records each new entry,
+/// so that a later addition to the same edit finds it.
+fun add_scaled_row : tableau → ℕ → ℕ → ℚ → bool → tableau where
+  add_scaled_row (Tableau variables rows coefficients row_links column_links column_back free basics
+      firsts columns sizes codes scratch) r s c again =
+    (let fuel = Array.length variables in
+     let start = default 0 (get firsts s) in
+     let head = default 0 (get firsts r) in
+     add_scaled_entries r c again head fuel start (entry_mark scratch variables start) variables
+       rows coefficients row_links column_links column_back free basics firsts columns sizes codes
+       scratch)
+
+/// End row `r` after the kept entry with code `previous` and rebuild the
+/// tableau from its fields in constructor order.
+fun close_row :
+    ℕ → ℕ → array ℕ → array ℕ → array ℚ → array ℕ → array ℕ → array ℕ → ℕ → array ℕ →
+      array ℕ → array ℕ → array ℕ → array ℕ → array ℕ → tableau where
+  close_row r Zero variables rows coefficients row_links column_links column_back free basics
+      firsts columns sizes codes scratch =
+    Tableau variables rows coefficients row_links column_links column_back free basics
+      (set_changed firsts r 0) columns sizes codes scratch |
+  close_row r (Suc p) variables rows coefficients row_links column_links column_back free basics
+      firsts columns sizes codes scratch =
+    Tableau variables rows coefficients (set_changed row_links p 0) column_links column_back free
+      basics firsts columns sizes codes scratch
+
+/// Relink row `r` from the code `code` on, after the kept entry with code
+/// `previous`, on the fields of a tableau in constructor order: clear the
+/// scratch at each variable, and release each entry whose coefficient is
+/// zero as [`release_entry`] does, unlinking it from its column and putting
+/// it on the free list. A kept entry is linked after `previous` only when it
+/// is not already, that is after a released entry.
+fun sweep :
+    ℕ → ℕ → ℕ → ℕ → array ℕ → array ℕ → array ℚ → array ℕ → array ℕ → array ℕ → ℕ →
+      array ℕ → array ℕ → array ℕ → array ℕ → array ℕ → array ℕ → tableau where
+  sweep r Zero previous code variables rows coefficients row_links column_links column_back free
+      basics firsts columns sizes codes scratch =
+    close_row r previous variables rows coefficients row_links column_links column_back free basics
+      firsts columns sizes codes scratch |
+  sweep r (Suc fuel) previous Zero variables rows coefficients row_links column_links column_back
+      free basics firsts columns sizes codes scratch =
+    close_row r previous variables rows coefficients row_links column_links column_back free basics
+      firsts columns sizes codes scratch |
+  sweep r (Suc fuel) previous (Suc e) variables rows coefficients row_links column_links
+      column_back free basics firsts columns sizes codes scratch =
+    (let next = default 0 (get row_links e) in
+     let v = default 0 (get variables e) in
+     let a = default 0 (get coefficients e) in
+     let cleared = set_changed scratch v 0 in
+     if a == 0 then
+       (let before = default 0 (get column_back e) in
+        let after = default 0 (get column_links e) in
+        let size = default 0 (get sizes v) in
+        let forward = (case before of Zero ⇒ column_links | Suc p ⇒ set column_links p after) in
+        let heads = (case before of Zero ⇒ set columns v after | Suc p ⇒ columns) in
+        let backward = (case after of Zero ⇒ column_back | Suc n ⇒ set column_back n before) in
+        sweep r fuel previous next variables rows coefficients (set row_links e free) forward
+          backward (Suc e) basics firsts heads (set sizes v (size - 1)) codes cleared)
+     else
+       sweep r fuel (Suc e) next variables rows coefficients
+         (case previous of Zero ⇒ row_links | Suc p ⇒ set_changed row_links p (Suc e))
+         column_links column_back free basics
+         (case previous of Zero ⇒ set_changed firsts r (Suc e) | Suc p ⇒ firsts) columns sizes
+         codes cleared)
+
+/// Finish editing row `r`: drop the coefficients that cancelled and clear
+/// the scratch array.
+fun finish_edit : tableau → ℕ → tableau where
+  finish_edit (Tableau variables rows coefficients row_links column_links column_back free basics
+      firsts columns sizes codes scratch) r =
+    (let fuel = Array.length variables in
+     let start = default 0 (get firsts r) in
+     sweep r fuel 0 start variables rows coefficients row_links column_links column_back free
+       basics firsts columns sizes codes scratch)
+
+section Slack variables
+
+/// Add the terms of a sparse form to row `r`, which is being edited, each
+/// basic variable replaced by its row.
+fun add_terms : ℕ → sparse_form ℕ ℚ → tableau → tableau where
+  add_terms _ [] t = t |
+  add_terms r ((v, a) # p) t =
+    (case row_code t v of
+       Zero ⇒ add_terms r p (accumulate t r v a)
+     | Suc s ⇒ add_terms r p (add_scaled_row t r s a True))
+
+/// The value of row `r`: the sum of its coefficients times the values of
+/// their variables, as standard and infinitesimal parts.
+def row_value : tableau → assignment → ℕ → ℚ × ℚ where
+  row_value t x r =
+    fold_row
+      (λ(s, d) e.
+         (let v = variable_at t e in
+          let a = coefficient_at t e in
+          (in_lowest_terms (s + a ⋅ default 0 (get (standard_parts x) v)),
+           in_lowest_terms (d + a ⋅ default 0 (get (infinitesimal_parts x) v)))))
+      (0, 0) t r
+
+/// Define a new slack variable by the linear form `p` over existing
+/// variables: a basic variable whose row is `p` written in the nonbasic
+/// variables, valued by that row. Return the tableau, the assignment and the
+/// slack variable.
+def define : tableau → assignment → sparse_form ℕ ℚ → tableau × assignment × ℕ where
+  define t x p =
+    (let (with_variable, s) = add_variable t in
+     let (with_row, r) = add_row with_variable s in
+     let filled = finish_edit (add_terms r p (begin_edit with_row r)) r in
+     let (standard, infinitesimal) = row_value filled x r in
+     (filled,
+      Assignment (push (standard_parts x) standard) (push (infinitesimal_parts x) infinitesimal),
+      s))
+
+section Updates and pivots
+
+/// Move the value of the basic variable of each row of a column-linked list
+/// by its coefficient times $p + q\delta$, as standard and infinitesimal
+/// parts; the infinitesimal parts are left alone when $q$ is zero.
+fun shift_basics : tableau → ℚ → ℚ → ℕ → ℕ → array ℚ → array ℚ → array ℚ × array ℚ where
+  shift_basics _ _ _ Zero _ standard infinitesimal = (standard, infinitesimal) |
+  shift_basics _ _ _ (Suc _) Zero standard infinitesimal = (standard, infinitesimal) |
+  shift_basics t p q (Suc fuel) (Suc e) standard infinitesimal =
+    (let b = basic_of t (row_at t e) in
+     let a = coefficient_at t e in
+     let s = default 0 (get standard b) in
+     let d = default 0 (get infinitesimal b) in
+     shift_basics t p q fuel (column_successor t e)
+       (set standard b (in_lowest_terms (s + a ⋅ p)))
+       (if q == 0 then infinitesimal else set infinitesimal b (in_lowest_terms (d + a ⋅ q))))
+
+/// Move the value of the nonbasic variable `j` by $p + q\delta$ and the
+/// value of every basic variable by its row's coefficient of `j` times
+/// $p + q\delta$, so that every row still holds.
+fun update : tableau → assignment → ℕ → ℚ → ℚ → assignment where
+  update t (Assignment standard infinitesimal) j p q =
+    (let (moved, shifted) =
+       shift_basics t p q (capacity t) (column_start t j) standard infinitesimal in
+     let s = default 0 (get moved j) in
+     let d = default 0 (get shifted j) in
+     Assignment (set moved j (in_lowest_terms (s + p)))
+       (if q == 0 then shifted else set shifted j (in_lowest_terms (d + q))))
+
+/// Multiply the coefficient of each entry of a row-linked list by `c`.
+fun scale_entries : ℚ → array ℕ → ℕ → ℕ → array ℚ → array ℚ where
+  scale_entries _ _ Zero _ coefficients = coefficients |
+  scale_entries _ _ (Suc _) Zero coefficients = coefficients |
+  scale_entries c next (Suc fuel) (Suc e) coefficients =
+    (let a = default 0 (get coefficients e) in
+     scale_entries c next fuel (default 0 (get next e))
+       (set coefficients e (in_lowest_terms (c ⋅ a))))
+
+/// Solve row `r` for the variable of its entry `e`: divide the other
+/// coefficients by the negated pivot coefficient $-a$ and replace entry `e`
+/// by the old basic variable with coefficient $a^{-1}$, which is new to the
+/// row. The bases are exchanged.
+def solve_row : tableau → ℕ → ℕ → tableau where
+  solve_row t r e =
+    (let i = basic_of t r in
+     let j = variable_at t e in
+     let inverse = in_lowest_terms ((coefficient_at t e)⁻¹) in
+     let scaled =
+       with_entry_coefficient
+         (set (scale_entries (-inverse) (next_in_row t) (capacity t) (row_start t r)
+             (entry_coefficient t)) e 0) t in
+     let (placed, _) = new_entry scaled r i inverse in
+     let solved = finish_edit placed r in
+     with_row_basic (set (row_basic solved) r j)
+       (with_basic_row (set (set (basic_row solved) i 0) j (Suc r)) solved))
+
+/// Replace the variable `j`, now basic in row `r`, in every row of a
+/// column-linked list by row `r`.
+fun eliminate : ℕ → ℕ → ℕ → tableau → tableau where
+  eliminate _ Zero _ t = t |
+  eliminate _ (Suc _) Zero t = t |
+  eliminate r (Suc fuel) (Suc e) t =
+    (let next = column_successor t e in
+     let target = row_at t e in
+     let b = coefficient_at t e in
+     let opened = begin_edit t target in
+     let zeroed = with_entry_coefficient (set (entry_coefficient opened) e 0) opened in
+     eliminate r fuel next (finish_edit (add_scaled_row zeroed target r b False) target))
+
+/// Pivot on entry `e` of row `r`, whose coefficient must be nonzero: its
+/// variable becomes basic in row `r` and the basic variable of the row
+/// becomes nonbasic. The values are unchanged.
+def pivot : tableau → ℕ → ℕ → tableau where
+  pivot t r e =
+    (let j = variable_at t e in
+     let solved = solve_row t r e in
+     eliminate r (capacity solved) (column_start solved j) solved)

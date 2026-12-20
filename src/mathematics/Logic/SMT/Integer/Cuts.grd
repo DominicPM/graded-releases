@@ -1,0 +1,238 @@
+/// Gomory mixed-integer cuts from the rows of a feasible simplex state.
+///
+/// Let the integer variable $x$ be basic with a value $\beta$ that is not
+/// an integer, in the row $x = \sum_j a_j x_j$, and let every nonbasic
+/// variable $x_j$ of the row sit exactly at one of its bounds, with no
+/// infinitesimal part. Written over the distances $y_j \ge 0$ of the
+/// nonbasic variables from those bounds ($y_j = x_j - l_j$ at a lower bound
+/// and $y_j = u_j - x_j$ at an upper one, [`row_distances`]), the row reads
+/// $x = \beta + \sum_j a'_j y_j$, with $a'_j = a_j$ or $-a_j$.
+///
+/// Choose an integer $k_j$ for each integer variable, and $k_j = 0$ for a
+/// real one ([`split_multiple`]), and let $\pi = x - \sum_j k_j y_j$. Then
+/// $\pi$ is an integer with value $\beta$ at the current point, and with
+/// $f_0 = \beta - \lfloor \beta \rfloor$ and $g_j = a'_j - k_j$:
+///
+/// - if $\pi \le \lfloor \beta \rfloor$ then $\sum_j (-g_j / f_0) y_j \ge 1$;
+/// - if $\pi \ge \lfloor \beta \rfloor + 1$ then
+///   $\sum_j (g_j / (1 - f_0)) y_j \ge 1$.
+///
+/// Every $y_j$ is nonnegative, so both imply the cut $\sum_j c_j y_j \ge 1$
+/// with $c_j$ the larger of the two coefficients ([`cut_coefficient`]),
+/// and the current point, where every $y_j$ is zero, violates it. Taking
+/// $k_j = \lfloor a'_j \rfloor$ when $a'_j - \lfloor a'_j \rfloor \le 1 - f_0$ and
+/// $\lfloor a'_j \rfloor + 1$ otherwise gives the smallest $c_j$, which are
+/// the coefficients of the Gomory mixed-integer cut.
+///
+/// [`gomory_cut`] gives the cut over the variables, $\sum_j \gamma_j x_j \ge
+/// \gamma_0$, and the split of its derivation, $p \le K$ or $p \ge K + 1$
+/// with $p$ the form of $\pi$ over the variables, which has integer
+/// coefficients, and $K$ an integer, since the bounds of integer variables
+/// are integers.
+///
+/// The cut is the lemma $C \lor \lnot l_1 \lor \dots \lor \lnot l_m$, where
+/// $C$ asserts the cut and $l_1, \ldots, l_m$ asserted the bounds of the
+/// distances ([`cut_clause`]). The cut may be asserted as $m$ times
+/// itself, for a positive rational $m$, so that its coefficients become
+/// integers. [`cut_certificate`] refutes its negation by the split on $p$
+/// at $K$: in each branch the split hypothesis, the negated cut and the
+/// bounds add up to $0 < 0$, with the weights $1 / f_0$ or $1 / (1 - f_0)$
+/// on the split, $1 / m$ on the negated cut, and $c_j + g_j / f_0$ or
+/// $c_j - g_j / (1 - f_0)$ on the bound of $y_j$ ([`branch_weights`]). A
+/// bound rounded on an integer variable first splits as in
+/// [`theory@Logic.SMT.Integer.Explanation`].
+theory Logic.SMT.Integer.Cuts where
+
+open import Algebra.LinearInequalities.Integer.Split
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Arithmetic.Integer.Basic
+import Arithmetic.Integer.Equality
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Floor
+import Arithmetic.Rational.Order
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+open import Data.List.Basic as List
+open import Data.Maybe.Basic as Maybe
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+open import Logic.SMT.Integer.Certificate
+open import Logic.SMT.Integer.Check
+open import Logic.SMT.Integer.Explanation
+open import Logic.SMT.Linear.Atoms
+open import Logic.SMT.Linear.Basic
+open import Logic.SMT.Linear.Bounds
+open import Logic.SMT.Linear.Simplex
+open import Logic.SMT.Linear.Tableau
+open import Order.Linear
+
+/// The nonbasic variables of a row as distances from their bounds.
+section Distances
+
+/// A nonbasic variable of a row written as its distance from the bound it
+/// sits at.
+data distance
+  /// `Distance j side a l v`: the variable `j` sits at its bound on the
+  /// side `side`, with value `v`; its coefficient in the row over its
+  /// distance from that bound is `a`, and literal `l` asserted the bound.
+  = Distance ℕ bound_side ℚ ℕ ℚ
+
+/// The literal that asserted the bound of `j` on the side `side`, when that
+/// bound has no infinitesimal part and equals the value `s`; nothing
+/// otherwise.
+def bound_at : bounds → bound_side → ℕ → ℚ → maybe ℕ where
+  bound_at b side j s =
+    (let (standard, infinitesimal) = bound_parts b side j in
+     if standard == s && infinitesimal == 0 then Code.decode (bound_code b side j) else Nothing)
+
+/// The variable of entry `e` as a distance from the bound it sits at, or
+/// nothing when its value is not exactly one of its bounds.
+def entry_distance : tableau → bounds → assignment → ℕ → maybe distance where
+  entry_distance t b x e =
+    (let j = variable_at t e in
+     let a = coefficient_at t e in
+     let s = default 0 (get (standard_parts x) j) in
+     let d = default 0 (get (infinitesimal_parts x) j) in
+     if notb (d == 0) then Nothing
+     else
+       (case bound_at b Lower j s of
+          Just l ⇒ Just (Distance j Lower a l s)
+        | Nothing ⇒ Maybe.map (λl. Distance j Upper (-a) l s) (bound_at b Upper j s)))
+
+/// The nonbasic variables of row `r` as distances from their bounds, or
+/// nothing when one of them does not sit exactly at a bound.
+def row_distances : tableau → bounds → assignment → ℕ → maybe (list distance) where
+  row_distances t b x r =
+    fold_row
+      (λresult e.
+         (case result of
+            Nothing ⇒ Nothing
+          | Just ds ⇒
+              (case entry_distance t b x e of
+                 Nothing ⇒ Nothing
+               | Just y ⇒ Just (y # ds))))
+      (Just []) t r
+
+/// The coefficients of the cut.
+section Coefficients
+
+/// The multiple $k$ of a distance with coefficient `a` in the split, for a
+/// row whose basic value has rational part `f`: zero for a real variable,
+/// and for an integer one $\lfloor a \rfloor$ when the rational part of `a`
+/// is at most $1 - f$, and $\lfloor a \rfloor + 1$ otherwise.
+def split_multiple : bool → ℚ → ℚ → ℤ where
+  split_multiple whole f a =
+    (if whole then
+       (let k = floor_by_division a in if a - rational k ≤? 1 - f then k else k + 1)
+     else 0)
+
+/// The coefficient in the cut of a distance with coefficient `a` and
+/// multiple `k`, for a row whose basic value has rational part `f`: with
+/// $g = a - k$, the larger of $-g / f$ and $g / (1 - f)$.
+def cut_coefficient : ℚ → ℚ → ℤ → ℚ where
+  cut_coefficient f a k =
+    (let g = a - rational k in if 0 ≤? g then g ⋅ (1 - f)⁻¹ else -g ⋅ f⁻¹)
+
+/// The cuts.
+section Cuts
+
+/// A Gomory mixed-integer cut with the split that derives it.
+structure gomory = Gomory
+  /// The form $\sum_j \gamma_j x_j$ of the cut over the variables.
+  cut_form : sparse_form ℕ ℚ,
+  /// The bound $\gamma_0$ of the cut $\sum_j \gamma_j x_j \ge \gamma_0$.
+  cut_bound : ℚ,
+  /// The form $p$ of the split, with integer coefficients.
+  split_form : sparse_form ℕ ℤ,
+  /// The bound $K$ of the split $p \le K$ or $p \ge K + 1$.
+  split_bound : ℤ,
+  /// The rational part $f_0$ of the basic variable's value.
+  basic_part : ℚ,
+  /// The nonbasic variables of the row as distances from their bounds.
+  distances : list distance
+
+/// Add the terms of the distances to the cut form, the bound, the split
+/// form and the shift of the split bound, for a row whose basic value has
+/// rational part `f`.
+fun gather :
+    array bool → ℚ → list distance → sparse_form ℕ ℚ → ℚ → sparse_form ℕ ℤ → ℤ →
+      sparse_form ℕ ℚ × ℚ × sparse_form ℕ ℤ × ℤ where
+  gather _ _ [] cut bound split shift = (cut, bound, split, shift) |
+  gather flags f (Distance j side a _ v # ds) cut bound split shift =
+    (let k = split_multiple (default False (get flags j)) f a in
+     let c = cut_coefficient f a k in
+     let n = floor_by_division v in
+     case side of
+       Lower ⇒
+         gather flags f ds ((j, c) # cut) (bound + c ⋅ v)
+           (if k == 0 then split else (j, -k) # split) (shift + k ⋅ n)
+     | Upper ⇒
+         gather flags f ds ((j, -c) # cut) (bound - c ⋅ v)
+           (if k == 0 then split else (j, k) # split) (shift - k ⋅ n))
+
+/// The Gomory mixed-integer cut of the row of the basic variable `i`, when
+/// its value is not an integer and every nonbasic variable of the row sits
+/// exactly at a bound; nothing otherwise.
+def gomory_cut : simplex → array bool → ℕ → maybe gomory where
+  gomory_cut s flags i =
+    (let t = table s in
+     let x = values s in
+     Maybe.bind (Code.decode (row_code t i))
+       (λr. Maybe.bind (row_distances t (limits s) x r)
+          (λds.
+             let beta = default 0 (get (standard_parts x) i) in
+             let whole = floor_by_division beta in
+             let f = beta - rational whole in
+             if f == 0 then Nothing
+             else
+               (let (cut, bound, split, shift) = gather flags f ds [] 1 [(i, 1)] 0 in
+                Just (Gomory cut bound split (whole - shift) f ds)))))
+
+/// The lemma of a cut.
+section Cut lemmas
+
+/// The literals that asserted the bounds of the distances, in order.
+fun distance_literals : list distance → list ℕ where
+  distance_literals [] = [] |
+  distance_literals (Distance _ _ _ l _ # ds) = l # distance_literals ds
+
+/// The clause of a cut asserted by the literal `cut`: the cut, or the
+/// complement of a literal that asserted the bound of a distance.
+def cut_clause : ℕ → gomory → list ℕ where
+  cut_clause cut g = cut # List.map Literal.complement (distance_literals (distances g))
+
+/// The weights of the bounds of the distances at the positions `positions`
+/// in the leaf of one branch of a cut's split, for a basic value with
+/// rational part `f`: $c + g / f$ in the lower branch and
+/// $c - g / (1 - f)$ in the upper branch, when `above` holds.
+fun branch_weights : array bool → ℚ → bool → list distance → list ℕ → list (ℚ × ℕ) where
+  branch_weights _ _ _ [] _ = [] |
+  branch_weights _ _ _ (_ # _) [] = [] |
+  branch_weights flags f above (Distance j _ a _ _ # ds) (i # positions) =
+    (let k = split_multiple (default False (get flags j)) f a in
+     let c = cut_coefficient f a k in
+     let g = a - rational k in
+     let w = (if above then c - g ⋅ (1 - f)⁻¹ else c + g ⋅ f⁻¹) in
+     (w, i) # branch_weights flags f above ds positions)
+
+/// The branch tree refuting the negation of the clause of a cut asserted
+/// as `scale` times itself, for a positive `scale`, whose hypotheses are
+/// the negated cut, at position zero, and the bounds of the distances in
+/// order: the splits of the rounded bounds, then the split of the cut with
+/// one leaf in each branch, which weights the negated cut by the inverse
+/// of `scale`.
+def cut_certificate : atoms → array bool → gomory → ℚ → branch_tree where
+  cut_certificate m flags g scale =
+    (let ds = distances g in
+     let literals = distance_literals ds in
+     let first = Suc (List.length literals) in
+     let (positions, splits) = roundings m flags first 1 literals in
+     let h = first + List.length splits in
+     let f = basic_part g in
+     let below = Leaf ((f⁻¹, h) # (scale⁻¹, 0) # branch_weights flags f False ds positions) in
+     let above = Leaf (((1 - f)⁻¹, h) # (scale⁻¹, 0) # branch_weights flags f True ds positions) in
+     wrapped splits (Split (split_form g) (split_bound g) below above))

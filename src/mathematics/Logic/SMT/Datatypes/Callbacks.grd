@@ -1,0 +1,892 @@
+/// The callbacks of the datatype solver make checked steps for its leaves,
+/// the datatype lemmas, under the checker's test of them.
+///
+/// The datatype solver acts on the workspace of the engine only through
+/// its primitive operations: it interns equations, testers, selections and
+/// constructor applications, takes their literals and new constants for
+/// fields, submits hints and admissions that it cannot conclude, and sends
+/// each clause certified by a datatype lemma ([`datatype_leaf`]) through the
+/// checker's test of the datatype lemmas under its signature
+/// (`Logic.SMT.Datatypes.Lemmas.datatype_test`), which submits the clause
+/// only when the test accepts it in the current table. Each of them is a
+/// checked step for the datatype lemmas and that test
+/// (`Logic.SMT.Core.Validity.checked_step`), and so is every step of the
+/// solver built from them. Sending a lemma and discharging the tasks owed
+/// are checked steps ([`discharge_all_step`]), and so are sending the
+/// exhaustion, the expansion and the eta lemma of a node
+/// ([`send_exhaustive_step`], [`send_expansion_step`], [`send_eta_step`]),
+/// placing the pending registrations ([`settle_step`]), registering a node
+/// ([`register_node_step`]), merging two classes ([`merge_classes_step`]),
+/// assigning a tester ([`assign_tester_step`]) and the final check
+/// ([`check_datatypes_step`]). **The callbacks of the datatype solver
+/// therefore make checked steps for the datatype lemmas**
+/// ([`datatype_solver_steps`]), in the sense of
+/// `Logic.SMT.Core.Invariants.keeps_workspace`. So they extend the atoms of
+/// every workspace ([`datatype_solver_keeps_atoms`]) and keep workspaces
+/// valid for every monotone property of requests that accepts the datatype
+/// lemmas ([`datatype_solver_keeps_valid`]). The test is stable: a clause
+/// that it accepts in a table it accepts in every table that extends it
+/// ([`datatype_test_stable`], from
+/// `Logic.SMT.Datatypes.Soundness.validate_datatype_extends` and
+/// `Logic.SMT.Datatypes.Soundness.validate_datatype_witness_extends`). So
+/// the callbacks keep workspaces valid for the requests that the test
+/// checks ([`datatype_solver_keeps_checked`]): every datatype lemma that the
+/// solver sends reads as a clause that the checker accepts in every acyclic
+/// table extending the workspace's. Every result holds at grade $I$.
+theory Logic.SMT.Datatypes.Callbacks where
+
+open import Data.Boolean.Basic
+import Data.Linked.Registry as Registry
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Invariants
+import Logic.SMT.Core.Theory as Theory
+open import Logic.SMT.Core.Validity
+open import Logic.SMT.Core.Workspace
+import Logic.SMT.Datatypes.Acyclicity as Acyclicity
+open import Logic.SMT.Datatypes.Certificate
+open import Logic.SMT.Datatypes.Final
+open import Logic.SMT.Datatypes.Lemmas
+open import Logic.SMT.Datatypes.Merge
+open import Logic.SMT.Datatypes.Propagate
+open import Logic.SMT.Datatypes.Signature
+open import Logic.SMT.Datatypes.Solver
+open import Logic.SMT.Datatypes.Soundness
+open import Logic.SMT.Datatypes.Split
+open import Logic.SMT.Datatypes.State
+import Logic.SMT.EGraph.Basic as EGraph
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Interning
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Sending lemmas.
+section Lemmas
+
+/// **The leaves of the datatype solver's clauses**: the datatype lemmas.
+def datatype_leaf : Certificate.leaf → prop where
+  datatype_leaf g = (∃l. g = Certificate.Datatype l)
+
+/// **The checker's test of the datatype lemmas is stable**: a clause that it
+/// accepts in a table it accepts in every table that extends it.
+theorem datatype_test_stable:
+  shows stable_test (datatype_test s)
+proof -
+  have certified: datatype_test s t' c (Certificate.Datatype d) = True
+      if extended: extends t t'
+     and accepted: datatype_test s t c (Certificate.Datatype d) = True
+      for t t' c d
+    using accepted validate_datatype_extends[OF extended] validate_datatype_witness_extends[OF extended]
+    by (cases (witnesses d)) (auto simp: datatype_test.def)
+  have kept: datatype_test s t' c g = True
+      if extended: extends t t'
+     and accepted: datatype_test s t c g = True
+      for t t' c g
+    using accepted certified[OF extended]
+    by (cases g) (auto simp: datatype_test.def)
+  show ?thesis
+    using kept
+    by (auto simp: stable_test.def)
+qed
+
+/// Sending a datatype lemma through the test is a checked step.
+lemma send_lemma_step:
+  shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_lemma ws s cs d)
+proof -
+  have leaf: datatype_leaf (Certificate.Datatype d)
+    by (auto simp: datatype_leaf.def)
+  show ?thesis
+    using submit_checked_step[OF leaf]
+    by (simp add: send_lemma.def)
+qed
+
+/// A solver step that submits no clause, followed by sending a datatype
+/// lemma, is a checked step.
+lemma solver_lemma_step:
+  assumes stepped: solver_step (λg. ⊥) ws w1
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_lemma w1 s cs d)
+by (rule checked_step_trans[OF solver_checked_step[OF stepped] send_lemma_step])
+
+/// A constructor application is internable: it is no numeral.
+lemma constructor_internable:
+  shows internable (Node (Constructor c) xs s)
+by (simp add: internable.def)
+
+/// A selection is internable: it is no numeral.
+lemma selector_internable:
+  shows internable (Node (Selector f) xs s)
+by (simp add: internable.def)
+
+/// A test is internable: it is no numeral.
+lemma tester_internable:
+  shows internable (Node (Tester d) xs s)
+by (simp add: internable.def)
+
+/// Interning the equation of two nodes and taking its literal is a solver
+/// step.
+lemma equation_step:
+  assumes result: equation ws x y b = (ws', l)
+    shows solver_step K ws ws'
+proof -
+  obtain w1 e where equated: equality ws x y = (w1, e)
+    by (cases (equality ws x y)) auto
+  have coded: literal w1 e b = (ws', l)
+    using result equated
+    by (simp add: equation.def let_in.def)
+  show ?thesis
+    by (rule solver_step_trans[OF equality_solver_step[OF equated] literal_solver_step[OF coded]])
+qed
+
+/// Interning the equation of two nodes and taking its literal is a checked
+/// step.
+lemma equation_checked_step:
+  assumes result: equation ws x y b = (ws', l)
+    shows checked_step K0 K V ws ws'
+by (rule solver_checked_step[OF equation_step[OF result]])
+
+/// Sending a lemma after taking the literal of the equation of two nodes is
+/// a checked step.
+lemma equation_lemma_step:
+  assumes equated: equation ws x y b = (w1, l)
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_lemma w1 s cs d)
+by (rule checked_step_trans[OF equation_checked_step[OF equated] send_lemma_step])
+
+/// Sending the injectivity lemmas of the fields of two constructor
+/// applications is a checked step.
+lemma send_fields_step:
+  fixes ws : workspace
+    and s : signature
+    and m n k remaining : ℕ
+  shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_fields ws s m n k remaining)
+proof (induct ws s m n k remaining rule: send_fields.induct)
+  case (eq1 w g p q i)
+  then show ?case
+    by (simp add: checked_step_refl)
+next
+  case (eq2 w g p q i rest)
+  obtain w1 apart where first: equation w p q False = (w1, apart)
+    by (cases (equation w p q False)) auto
+  obtain w2 same where second:
+      equation w1 (field_at (terms w) p i) (field_at (terms w) q i) True = (w2, same)
+    by (cases (equation w1 (field_at (terms w) p i) (field_at (terms w) q i) True)) auto
+  let ?w3 = send_lemma w2 g [apart; same] (Injective p q i)
+  have sent: checked_step (λg. ⊥) datatype_leaf (datatype_test g) w ?w3
+    by (rule checked_step_trans[OF equation_checked_step[OF first] equation_lemma_step[OF second]])
+  have later: checked_step (λg. ⊥) datatype_leaf (datatype_test g) ?w3 (send_fields ?w3 g p q (Suc i) rest)
+    using eq2.IH
+    by blast
+  show ?case
+    using checked_step_trans[OF sent later] first second
+    by (simp add: let_in.def)
+qed
+
+/// Sending the clash of two applications of different constructors is a
+/// checked step.
+lemma send_collision_step:
+  fixes ws : workspace
+    and s : signature
+    and m n : ℕ
+  shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_collision ws s m n)
+using equation_lemma_step
+by (auto simp: send_collision.def let_in.def)
+
+/// Sending the projection of a selection is a checked step.
+lemma send_projection_step:
+  fixes ws : workspace
+    and s : signature
+    and r x : ℕ
+  shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_projection ws s r x)
+using equation_lemma_step
+by (auto simp: send_projection.def let_in.def)
+
+/// Sending the projection of a selection under the equation of its
+/// argument with a constructor application is a checked step.
+lemma send_projected_step:
+  fixes ws : workspace
+    and s : signature
+    and r u m x : ℕ
+  shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_projected ws s r u m x)
+proof -
+  obtain w1 apart where first: equation ws u m False = (w1, apart)
+    by (cases (equation ws u m False)) auto
+  obtain w2 same where second: equation w1 r x True = (w2, same)
+    by (cases (equation w1 r x True)) auto
+  have checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws
+      (send_lemma w2 s [apart; same] (Projected r m))
+    by (rule checked_step_trans[OF equation_checked_step[OF first] equation_lemma_step[OF second]])
+  then show ?thesis
+    using first second
+    by (simp add: send_projected.def let_in.def)
+qed
+
+/// Sending the test of a constructor application is a checked step.
+lemma send_test_step:
+  fixes ws : workspace
+    and s : signature
+    and r : ℕ
+    and holds : bool
+  shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_test ws s r holds)
+proof -
+  obtain w1 l where coded: literal ws r holds = (w1, l)
+    by (cases (literal ws r holds)) auto
+  show ?thesis
+    using solver_lemma_step[OF literal_solver_step[OF coded]] coded
+    by (simp add: send_test.def let_in.def)
+qed
+
+/// Discharging the projection owed by a selection is a checked step: it
+/// interns the selection of the constructor application and sends its
+/// projection, or sends the projection of the selection under the equation
+/// of its argument, unless the lemma has been sent.
+lemma discharge_projection_step:
+  assumes result: discharge_projection state ws s f r m = (state', ws')
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+proof -
+  have selected: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws w1
+      if interned: intern_node ws (Node (Selector f) [m] u) = (w1, p) for u w1 p
+    by (rule solver_checked_step[OF intern_node_solver_step[OF selector_internable interned]])
+  have projected: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_projection w1 s p x)
+      if interned: intern_node ws (Node (Selector f) [m] u) = (w1, p) for u w1 p x
+    by (rule checked_step_trans[OF selected[OF interned] send_projection_step])
+  show ?thesis
+    using result selected projected send_projected_step
+      checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test s) ws]
+    by (auto simp: discharge_projection.def let_in.def)
+qed
+
+/// Discharging a task is a checked step: it sends the lemma of the task
+/// unless it has been sent, after interning the selection or test of a
+/// projection or a test.
+lemma discharge_step:
+  assumes result: discharge state ws s t = (state', ws')
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+proof (cases t)
+  case (Injection m n)
+  then show ?thesis
+    using result send_fields_step checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test s) ws]
+    by (auto simp: discharge.def let_in.def)
+next
+  case (Collision m n)
+  then show ?thesis
+    using result send_collision_step checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test s) ws]
+    by (auto simp: discharge.def let_in.def)
+next
+  case (Projection f r m)
+  then show ?thesis
+    using result discharge_projection_step
+    by (auto simp: discharge.def)
+next
+  case (Testing d m)
+  have selected: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws w1
+      if interned: intern_node ws (Node (Tester d) [m] Boolean) = (w1, r) for w1 r
+    by (rule solver_checked_step[OF intern_node_solver_step[OF tester_internable interned]])
+  have tested: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_test w1 s r holds)
+      if interned: intern_node ws (Node (Tester d) [m] Boolean) = (w1, r) for w1 r holds
+    by (rule checked_step_trans[OF selected[OF interned] send_test_step])
+  show ?thesis
+    using result Testing selected tested
+    by (auto simp: discharge.def let_in.def)
+qed
+
+/// Discharging a list of tasks is a checked step.
+lemma discharge_all_step:
+    fixes state state' : datatype_state
+      and ws ws' : workspace
+      and s : signature
+      and ts : list task
+  assumes discharging: discharge_all state ws s ts = (state', ws')
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+using discharging
+proof (induct state ws s ts arbitrary: state' ws' rule: discharge_all.induct)
+  case (eq1 u w g u' w')
+  then show ?case
+    using checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test g) w]
+    by auto
+next
+  case (eq2 u w g t rest u' w')
+  obtain u1 w1 where first: discharge u w g t = (u1, w1)
+    by (cases (discharge u w g t)) auto
+  have rested: discharge_all u1 w1 g rest = (u', w')
+    using eq2.prems first
+    by (simp add: let_in.def)
+  have tail: checked_step (λg. ⊥) datatype_leaf (datatype_test g) w1 w'
+    using eq2.IH first rested
+    by blast
+  show ?case
+    by (rule checked_step_trans[OF discharge_step[OF first] tail])
+qed
+
+/// Splitting a node into the cases of its constructors.
+section Splitting
+
+/// Interning the testers of constructors applied to a node and taking their
+/// literals is a solver step.
+lemma tester_literals_step:
+  fixes ws ws' : workspace
+    and t c remaining : ℕ
+    and ls : list ℕ
+  shows tester_literals ws t c remaining = (ws', ls) ⇒ solver_step K ws ws'
+proof (induct ws t c remaining arbitrary: ws' ls rule: tester_literals.induct)
+  case (eq1 w u i w' us)
+  then show ?case
+    using solver_step_refl[of K w]
+    by auto
+next
+  case (eq2 w u i rest w' us)
+  obtain w1 r where interned: intern_node w (Node (Tester i) [u] Boolean) = (w1, r)
+    by (cases (intern_node w (Node (Tester i) [u] Boolean))) auto
+  obtain w2 l where coded: literal w1 r True = (w2, l)
+    by (cases (literal w1 r True)) auto
+  obtain w3 later where rested: tester_literals w2 u (Suc i) rest = (w3, later)
+    by (cases (tester_literals w2 u (Suc i) rest)) auto
+  have first: solver_step K w w2
+    by (rule solver_step_trans[OF intern_node_solver_step[OF tester_internable interned]
+      literal_solver_step[OF coded]])
+  have tail: solver_step K w2 w3
+    using eq2.IH interned coded rested
+    by blast
+  show ?case
+    using solver_step_trans[OF first tail] eq2.prems interned coded rested
+    by (auto simp: let_in.def)
+qed
+
+/// Sending the exhaustion of a node is a checked step.
+lemma send_exhaustive_step:
+  assumes result: send_exhaustive state ws s t = (state', ws')
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+proof -
+  have sent: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_lemma w1 s ls e)
+      if listed: tester_literals ws t c n = (w1, ls) for c n w1 ls e
+    by (rule solver_lemma_step[OF tester_literals_step[OF listed]])
+  show ?thesis
+    using result sent checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test s) ws]
+    by (cases (datatype_code (sort_of (terms ws) t))) (auto simp: send_exhaustive.def let_in.def)
+qed
+
+/// Taking fresh constants for the fields of a constructor is a solver step.
+lemma fresh_fields_step:
+  fixes ws ws' : workspace
+    and s : signature
+    and c k remaining : ℕ
+    and xs : list ℕ
+  shows fresh_fields ws s c k remaining = (ws', xs) ⇒ solver_step K ws ws'
+proof (induct ws s c k remaining arbitrary: ws' xs rule: fresh_fields.induct)
+  case (eq1 w g i j w' ys)
+  then show ?case
+    using solver_step_refl[of K w]
+    by auto
+next
+  case (eq2 w g i j rest w' ys)
+  obtain w1 x where made: new_constant w (default Boolean (field_sort_at g i j)) = (w1, x)
+    by (cases (new_constant w (default Boolean (field_sort_at g i j)))) auto
+  obtain w2 later where rested: fresh_fields w1 g i (Suc j) rest = (w2, later)
+    by (cases (fresh_fields w1 g i (Suc j) rest)) auto
+  have tail: solver_step K w1 w2
+    using eq2.IH made rested
+    by blast
+  show ?case
+    using solver_step_trans[OF new_constant_solver_step[OF made] tail] eq2.prems made rested
+    by (auto simp: let_in.def)
+qed
+
+/// Sending the expansion of a node by the constructor of its tester is a
+/// checked step.
+lemma send_expansion_step:
+  assumes result: send_expansion state ws s t r = (state', ws', b)
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+proof -
+  have expansion: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_lemma w4 s cs d)
+      if made: fresh_fields ws s c Zero n = (w1, xs)
+      and built: intern_node w1 (Node (Constructor c) xs u) = (w2, e)
+      and tested: literal w2 r False = (w3, l)
+      and equated: equation w3 t e True = (w4, l')
+      for c n w1 xs u w2 e w3 l w4 l' cs d
+  proof -
+    have constructed: solver_step (λg. ⊥) ws w2
+      by (rule solver_step_trans[OF fresh_fields_step[OF made]
+        intern_node_solver_step[OF constructor_internable built]])
+    have fields: solver_step (λg. ⊥) ws w3
+      by (rule solver_step_trans[OF constructed literal_solver_step[OF tested]])
+    show ?thesis
+      by (rule checked_step_trans[OF solver_checked_step[OF fields] equation_lemma_step[OF equated]])
+  qed
+  show ?thesis
+    using result expansion checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test s) ws]
+    by (auto simp: send_expansion.def let_in.def)
+qed
+
+/// Interning the selections of the fields of a constructor is a solver
+/// step.
+lemma field_selections_step:
+  fixes ws ws' : workspace
+    and s : signature
+    and t c k remaining : ℕ
+    and xs : list ℕ
+  shows field_selections ws s t c k remaining = (ws', xs) ⇒ solver_step K ws ws'
+proof (induct ws s t c k remaining arbitrary: ws' xs rule: field_selections.induct)
+  case (eq1 w g u i j w' ys)
+  then show ?case
+    using solver_step_refl[of K w]
+    by auto
+next
+  case (eq2 w g u i j rest w' ys)
+  show ?case
+  proof (cases (field_selector_at g i j))
+    case Zero
+    then show ?thesis
+      using eq2.prems solver_step_refl[of K w]
+      by auto
+  next
+    case (Suc f)
+    let ?field = default Boolean (field_sort_at g i j)
+    obtain w1 x where interned: intern_node w (Node (Selector f) [u] ?field) = (w1, x)
+      by (cases (intern_node w (Node (Selector f) [u] ?field))) auto
+    obtain w2 later where rested: field_selections w1 g u i (Suc j) rest = (w2, later)
+      by (cases (field_selections w1 g u i (Suc j) rest)) auto
+    have tail: solver_step K w1 w2
+      using eq2.IH Suc interned rested
+      by blast
+    show ?thesis
+      using solver_step_trans[OF intern_node_solver_step[OF selector_internable interned] tail]
+        eq2.prems Suc interned rested
+      by (auto simp: let_in.def)
+  qed
+qed
+
+/// Sending the eta lemma of a node is a checked step.
+lemma send_eta_step:
+  assumes result: send_eta state ws s t = (state', ws')
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+proof -
+  have built: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws w2
+      if selected: field_selections ws s t c Zero n = (w1, xs)
+      and interned: intern_node w1 (Node (Constructor c) xs u) = (w2, e)
+      for c n w1 xs u w2 e
+  proof -
+    have solver_step (λg. ⊥) ws w2
+      by (rule solver_step_trans[OF field_selections_step[OF selected]
+        intern_node_solver_step[OF constructor_internable interned]])
+    then show ?thesis
+      by (rule solver_checked_step)
+  qed
+  have sent: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_lemma w3 s cs d)
+      if selected: field_selections ws s t c Zero n = (w1, xs)
+      and interned: intern_node w1 (Node (Constructor c) xs u) = (w2, e)
+      and equated: equation w2 t e True = (w3, l)
+      for c n w1 xs u w2 e w3 l cs d
+    by (rule checked_step_trans[OF built[OF selected interned] equation_lemma_step[OF equated]])
+  show ?thesis
+    using result built sent checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test s) ws]
+    by (cases (datatype_code (sort_of (terms ws) t))) (auto simp: send_eta.def let_in.def)
+qed
+
+/// Following the E-graph.
+section Propagation
+
+/// Placing a registration is a checked step: it discharges the tasks that
+/// the insertion owes.
+lemma place_step:
+  assumes result: place state s g ws i = (state', ws')
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+using result discharge_all_step
+by (auto simp: place.def let_in.def)
+
+/// Placing pending registrations is a checked step.
+lemma place_pending_step:
+    fixes state state' : datatype_state
+      and s : signature
+      and g : EGraph.egraph
+      and ws ws' : workspace
+      and j remaining : ℕ
+  assumes placing: place_pending state s g ws j remaining = (state', ws')
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+using placing
+proof (induct state s g ws j remaining arbitrary: state' ws' rule: place_pending.induct)
+  case (eq1 u h e w i u' w')
+  then show ?case
+    using checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test h) w]
+    by auto
+next
+  case (eq2 u h e w i rest u' w')
+  obtain u1 w1 where placed: place u h e w (Registry.pending_at (lists u) i) = (u1, w1)
+    by (cases (place u h e w (Registry.pending_at (lists u) i))) auto
+  have rested: place_pending u1 h e w1 (Suc i) rest = (u', w')
+    using eq2.prems placed
+    by (simp add: let_in.def)
+  have tail: checked_step (λg. ⊥) datatype_leaf (datatype_test h) w1 w'
+    using eq2.IH rested
+    by blast
+  show ?case
+    by (rule checked_step_trans[OF place_step[OF placed] tail])
+qed
+
+/// Placing every pending registration is a checked step.
+lemma settle_step:
+  assumes result: settle state s g ws = (state', ws')
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+using result place_pending_step checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test s) ws]
+by (auto simp: settle.def let_in.def)
+
+/// **Registering a node is a checked step**: it places the pending
+/// registrations and those of the node, discharging the tasks that they
+/// owe, and sends the exhaustion of the argument of a tester.
+theorem register_node_step:
+  fixes state : datatype_state
+    and s : signature
+    and g : EGraph.egraph
+    and t : ℕ
+    and ws : workspace
+  shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (snd (register_node state s g t ws))
+proof -
+  obtain u1 w1 where settled: settle state s g ws = (u1, w1)
+    by (cases (settle state s g ws)) auto
+  have placed: checked_step (λg. ⊥) datatype_leaf (datatype_test s) w (snd (place u s g w i)) for u w i
+  proof -
+    obtain u' w' where result: place u s g w i = (u', w')
+      by (cases (place u s g w i)) auto
+    show ?thesis
+      using place_step[OF result] result
+      by simp
+  qed
+  have selection: checked_step (λg. ⊥) datatype_leaf (datatype_test s) w (snd (case place u s g w i of
+      (u', w') ⇒ if b then place (register u' Terms t t) s g w' j else (u', w')))
+      for u w i b j
+  proof -
+    obtain u' w' where result: place u s g w i = (u', w')
+      by (cases (place u s g w i)) auto
+    show ?thesis
+      using checked_step_trans[OF place_step[OF result] placed]
+        place_step[OF result] result
+      by (cases b) simp
+  qed
+  have testing: checked_step (λg. ⊥) datatype_leaf (datatype_test s) w (snd (case place u s g w i of
+      (u', w') ⇒ send_exhaustive u' w' s x))
+      for u w i x
+  proof -
+    obtain u' w' where result: place u s g w i = (u', w')
+      by (cases (place u s g w i)) auto
+    obtain u'' w'' where sent: send_exhaustive u' w' s x = (u'', w'')
+      by (cases (send_exhaustive u' w' s x)) auto
+    show ?thesis
+      using checked_step_trans[OF place_step[OF result]
+        send_exhaustive_step[OF sent]] result sent
+      by simp
+  qed
+  have otherwise:
+      checked_step (λg. ⊥) datatype_leaf (datatype_test s) w (snd (if b then place u' s g w i else (u, w)))
+      for u u' w i b
+    using placed checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test s) w]
+    by (cases b) simp
+  have branches: checked_step (λg. ⊥) datatype_leaf (datatype_test s) w
+      (snd (case o of Constructor c ⇒ A c | Selector f ⇒ B f | Tester d ⇒ T d | _ ⇒ D))
+      if constructed: ∀c. checked_step (λg. ⊥) datatype_leaf (datatype_test s) w (snd (A c))
+     and selected: ∀f. checked_step (λg. ⊥) datatype_leaf (datatype_test s) w (snd (B f))
+     and tested: ∀d. checked_step (λg. ⊥) datatype_leaf (datatype_test s) w (snd (T d))
+     and default: checked_step (λg. ⊥) datatype_leaf (datatype_test s) w (snd D)
+      for w o A B T D
+    using constructed selected tested default
+    by (cases o) auto
+  have registered: checked_step (λg. ⊥) datatype_leaf (datatype_test s) w1 (snd (register_node state s g t ws))
+    by (simp only: register_node.def let_in.def settled pattern_pair)
+      (rule branches; blast intro: placed selection testing otherwise)
+  show ?thesis
+    by (rule checked_step_trans[OF settle_step[OF settled] registered])
+qed
+
+/// **Merging two classes is a checked step**: it places the pending
+/// registrations and discharges the tasks that the merge owes.
+theorem merge_classes_step:
+  fixes state : datatype_state
+    and s : signature
+    and g : EGraph.egraph
+    and x y : ℕ
+    and ws : workspace
+  shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (snd (merge_classes state s g x y ws))
+proof -
+  obtain u1 w1 where settled: settle state s g ws = (u1, w1)
+    by (cases (settle state s g ws)) auto
+  obtain u2 w2 where discharged: discharge_all u1 w1 s (merge_tasks (terms w1) u1 x y) = (u2, w2)
+    by (cases (discharge_all u1 w1 s (merge_tasks (terms w1) u1 x y))) auto
+  show ?thesis
+    using checked_step_trans[OF settle_step[OF settled]
+      discharge_all_step[OF discharged]] settled discharged
+    by (simp add: merge_classes.def let_in.def)
+qed
+
+/// **Assigning a tester is a checked step**: it places the pending
+/// registrations, and expands the tested node when its class has no
+/// construction.
+theorem assign_tester_step:
+  fixes state : datatype_state
+    and s : signature
+    and g : EGraph.egraph
+    and l : ℕ
+    and ws : workspace
+  shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (snd (assign_tester state s g l ws))
+proof -
+  obtain u1 w1 where settled: settle state s g ws = (u1, w1)
+    by (cases (settle state s g ws)) auto
+  have first: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws w1
+    by (rule settle_step[OF settled])
+  have expanded: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws w'
+      if sent: send_expansion u w1 s t r = (u', w', b) for u t r u' w' b
+    by (rule checked_step_trans[OF first send_expansion_step[OF sent]])
+  show ?thesis
+    using settled first expanded
+    by (auto simp: assign_tester.def let_in.def)
+qed
+
+/// The final check.
+section Final
+
+/// Taking the literals of the equations along a cycle is a solver step.
+lemma cycle_literals_step:
+  fixes ws ws' : workspace
+    and first : ℕ
+    and path : list cycle_step
+    and ls : list ℕ
+  shows cycle_literals ws first path = (ws', ls) ⇒ solver_step K ws ws'
+proof (induct ws first path arbitrary: ws' ls rule: cycle_literals.induct)
+  case (eq1 w f w' us)
+  then show ?case
+    using solver_step_refl[of K w]
+    by auto
+next
+  case (eq2 w f step rest w' us)
+  let ?x = step_part (terms w) step
+  let ?y = leading (terms w) f rest
+  show ?case
+  proof (cases (?x == ?y))
+    case True
+    have rested: cycle_literals w f rest = (w', us)
+      using eq2.prems True
+      by (simp add: let_in.def)
+    show ?thesis
+      using eq2.IH(1) True rested
+      by blast
+  next
+    case False
+    obtain w1 l where equated: equation w ?x ?y False = (w1, l)
+      by (cases (equation w ?x ?y False)) auto
+    obtain w2 later where rested: cycle_literals w1 f rest = (w2, later)
+      by (cases (cycle_literals w1 f rest)) auto
+    have tail: solver_step K w1 w2
+      using eq2.IH(2) False rested
+      by blast
+    have sent: w' = w2
+      using eq2.prems False equated rested
+      by (simp add: let_in.def)
+    show ?thesis
+      using solver_step_trans[OF equation_step[OF equated] tail] sent
+      by simp
+  qed
+qed
+
+/// Sending the acyclicity lemma of a cycle is a checked step.
+lemma send_acyclic_step:
+  fixes ws : workspace
+    and s : signature
+    and path : list cycle_step
+  shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_acyclic ws s path)
+proof -
+  have sent: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (send_lemma w1 s ls d)
+      if listed: cycle_literals ws f path = (w1, ls) for f w1 ls d
+    by (rule solver_lemma_step[OF cycle_literals_step[OF listed]])
+  show ?thesis
+    using sent
+    by (auto simp: send_acyclic.def let_in.def)
+qed
+
+/// Looking for a cycle is a checked step: it sends the lemma of a cycle, or
+/// admits that the check cannot conclude.
+lemma check_acyclic_step:
+  assumes result: check_acyclic state s g ws = (state', ws', found)
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+proof -
+  have declared: solver_step (λg. ⊥) ws (submit ws Inconclusive)
+    by (rule submit_solver_step) simp
+  have given_up: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (submit ws Inconclusive)
+    by (rule solver_checked_step[OF declared])
+  have outcome: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws w'
+      if chosen: (case o of
+          Acyclicity.Clear ⇒ (u, ws, False)
+        | Acyclicity.Cycle path ⇒ (u, send_acyclic ws s path, True)
+        | Acyclicity.Unfinished ⇒ (u, submit ws Inconclusive, True)) = (u', w', b)
+      for o u u' w' b
+    using chosen send_acyclic_step given_up checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test s) ws]
+    by (cases o) auto
+  show ?thesis
+    using result outcome
+    by (auto simp: check_acyclic.def let_in.def)
+qed
+
+/// Splitting a class is a checked step: it sends the exhaustion of its slot
+/// term and declares the tester of the base constructor a case split.
+lemma split_class_step:
+  assumes result: split_class state s ws r = (state', ws')
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+proof -
+  have declared: solver_step (λg. ⊥) w (submit w (Split l)) for w l
+    by (rule submit_solver_step) simp
+  have split: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (submit w3 (Split l))
+      if exhausted: send_exhaustive u ws s r = (u1, w1)
+      and built: intern_node w1 (Node (Tester c) [r] Boolean) = (w2, b)
+      and coded: literal w2 b True = (w3, l)
+      for u u1 w1 c w2 b w3 l
+  proof -
+    have tested: solver_step (λg. ⊥) w1 w3
+      by (rule solver_step_trans[OF intern_node_solver_step[OF tester_internable built]
+        literal_solver_step[OF coded]])
+    have chosen: solver_step (λg. ⊥) w1 (submit w3 (Split l))
+      by (rule solver_step_trans[OF tested declared])
+    show ?thesis
+      by (rule checked_step_trans[OF send_exhaustive_step[OF exhausted] solver_checked_step[OF chosen]])
+  qed
+  show ?thesis
+    using result split checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test s) ws]
+    by (cases (datatype_code (sort_of (terms ws) r))) (auto simp: split_class.def let_in.def)
+qed
+
+/// Giving the class of a registration the construction it needs is a checked
+/// step.
+lemma complete_item_step:
+  assumes result: complete_item state s g ws i = (state', ws')
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+proof -
+  have expanded: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws w1
+      if sent: send_expansion u ws s x t = (u1, w1, b) for u x t u1 w1 b
+    by (rule send_expansion_step[OF sent])
+  have declared: solver_step (λg. ⊥) w1 (submit w1 Inconclusive) for w1
+    by (rule submit_solver_step) simp
+  have given_up: checked_step (λg. ⊥) datatype_leaf (datatype_test s) w1 (submit w1 Inconclusive) for w1
+    by (rule solver_checked_step[OF declared])
+  have inconclusive: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (submit w1 Inconclusive)
+      if sent: send_expansion u ws s x t = (u1, w1, b) for u x t u1 w1 b
+    by (rule checked_step_trans[OF expanded[OF sent] given_up])
+  show ?thesis
+    using result expanded inconclusive send_eta_step split_class_step
+      checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test s) ws]
+    by (auto simp: complete_item.def let_in.def)
+qed
+
+/// Giving the classes of registrations the constructions they need is a
+/// checked step.
+lemma complete_from_step:
+    fixes state state' : datatype_state
+      and s : signature
+      and g : EGraph.egraph
+      and ws ws' : workspace
+      and i remaining : ℕ
+  assumes completing: complete_from state s g ws i remaining = (state', ws')
+    shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws ws'
+using completing
+proof (induct state s g ws i remaining arbitrary: state' ws' rule: complete_from.induct)
+  case (eq1 u h e w j u' w')
+  then show ?case
+    using checked_step_refl[of (λg. ⊥) datatype_leaf (datatype_test h) w]
+    by auto
+next
+  case (eq2 u h e w j rest u' w')
+  obtain u1 w1 where completed: complete_item u h e w j = (u1, w1)
+    by (cases (complete_item u h e w j)) auto
+  have rested: complete_from u1 h e w1 (Suc j) rest = (u', w')
+    using eq2.prems completed
+    by (simp add: let_in.def)
+  have tail: checked_step (λg. ⊥) datatype_leaf (datatype_test h) w1 w'
+    using eq2.IH rested
+    by blast
+  show ?case
+    by (rule checked_step_trans[OF complete_item_step[OF completed] tail])
+qed
+
+/// **The final check is a checked step**: it places the pending
+/// registrations, looks for a cycle, and gives every class the construction
+/// it needs.
+theorem check_datatypes_step:
+  fixes state : datatype_state
+    and s : signature
+    and g : EGraph.egraph
+    and ws : workspace
+  shows checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (snd (check_datatypes state s g ws))
+proof -
+  obtain u1 w1 where settled: settle state s g ws = (u1, w1)
+    by (cases (settle state s g ws)) auto
+  obtain u2 w2 found where checked: check_acyclic u1 s g w1 = (u2, w2, found)
+    by (cases (check_acyclic u1 s g w1)) auto
+  have first: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws w2
+    by (rule checked_step_trans[OF settle_step[OF settled] check_acyclic_step[OF checked]])
+  have completed: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (snd (complete_from u2 s g w2 Zero n))
+      for n
+  proof -
+    obtain u' w' where finished: complete_from u2 s g w2 Zero n = (u', w')
+      by (cases (complete_from u2 s g w2 Zero n)) auto
+    show ?thesis
+      using checked_step_trans[OF first complete_from_step[OF finished]] finished
+      by simp
+  qed
+  show ?thesis
+    using settled checked first completed
+    by (cases found) (simp add: check_datatypes.def let_in.def)
+qed
+
+/// The solver.
+section Solver
+
+/// **The callbacks of the datatype solver make checked steps for its
+/// leaves**: registering a node, assigning a tester, merging two classes and
+/// the partial and final checks are checked steps, and every other callback
+/// returns the workspace it was given.
+theorem datatype_solver_steps:
+  fixes s : signature
+  shows keeps_workspace (checked_step (λg. ⊥) datatype_leaf (datatype_test s)) (datatype_solver s)
+proof -
+  have settled: checked_step (λg. ⊥) datatype_leaf (datatype_test s) ws (snd (settle state s g ws))
+      for state g ws
+  proof -
+    obtain u w where placed: settle state s g ws = (u, w)
+      by (cases (settle state s g ws)) auto
+    show ?thesis
+      using settle_step[OF placed] placed
+      by simp
+  qed
+  show ?thesis
+    using settled
+    by (simp add: keeps_workspace.def datatype_solver.def register_node_step assign_tester_step
+      merge_classes_step check_datatypes_step checked_step_refl)
+qed
+
+/// **The callbacks of the datatype solver extend the atoms of every
+/// workspace.**
+theorem datatype_solver_keeps_atoms:
+  fixes s : signature
+  shows keeps_workspace extends_atoms (datatype_solver s)
+by (rule checked_steps_keep_atoms[OF datatype_solver_steps])
+
+/// **The callbacks of the datatype solver keep workspaces valid** for a
+/// monotone property of requests that accepts its leaves: they make checked
+/// steps for them, and the solver gives no explanations.
+theorem datatype_solver_keeps_valid:
+    fixes s : signature
+  assumes monotone: monotone_requests Q
+      and others: accepts datatype_leaf Q
+    shows keeps_valid Q (datatype_solver s)
+by (rule checked_steps_keep_valid[OF monotone others accepts_none[OF others] datatype_solver_steps])
+  (simp add: datatype_solver.def)
+
+/// **The callbacks of the datatype solver keep workspaces valid for the
+/// requests that the checker's test of the datatype lemmas checks**: they
+/// make checked steps for that test, which is stable, and the solver gives
+/// no explanations. So every datatype lemma that the solver sends reads as a
+/// clause that the checker accepts in every acyclic table that extends the
+/// workspace's.
+theorem datatype_solver_keeps_checked:
+  fixes s : signature
+  shows keeps_valid (checked_request datatype_leaf (datatype_test s)) (datatype_solver s)
+by (rule checked_steps_keep_checked[OF datatype_test_stable accepts_none[OF checked_request_others]
+  datatype_solver_steps])
+  (simp add: datatype_solver.def)

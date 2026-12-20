@@ -1,0 +1,349 @@
+/// An uninterrupted search preserves the proof log and keeps the
+/// marks clear between rounds, including when processing assumptions.
+/// The marks also remain clear across maintenance rounds, independently
+/// of the proof log.
+theory Logic.Propositional.SAT.CDCL.Proof.Interval where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Analyse.Basic as Analyse
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+open import Logic.Propositional.SAT.CDCL.Decide.Frame
+open import Logic.Propositional.SAT.CDCL.Decide.Lucky
+open import Logic.Propositional.SAT.CDCL.Decide.Rephase
+import Logic.Propositional.SAT.CDCL.Incremental.Assumptions as Assumptions
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Execution
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Load.Problem
+open import Logic.Propositional.SAT.CDCL.Proof.Loop
+open import Logic.Propositional.SAT.CDCL.Proof.Marks
+open import Logic.Propositional.SAT.CDCL.Proof.Root
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Bounds
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Eager
+open import Logic.Propositional.SAT.CDCL.Search.Frame
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Loop
+open import Logic.Propositional.SAT.CDCL.Search.Lucky
+open import Logic.Propositional.SAT.CDCL.Search.Reduce.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Reduce.Frame
+open import Logic.Propositional.SAT.CDCL.Search.Restart
+open import Logic.Propositional.SAT.CDCL.Search.Termination
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+section Checked prefixes
+
+/// A conflict leads to resolution. Otherwise the solver can continue
+/// by processing an assumption or deciding a literal. Each of these
+/// operations keeps the state checked.
+lemma checked_round:
+  assumes checked: checked_state n clauses s
+      and quiet: uninterrupted s
+      and spent: run (Suc Zero) (λt v. t) s = Exhausted t
+    shows checked_state n clauses t
+proof -
+  have ready: search_invariant s
+    using checked
+    by (simp add: checked_state.def)
+  obtain u c where propagated: propagate s 0 = (u, c)
+    by (cases (propagate s 0)) auto
+  have checked_u: checked_state n clauses u
+    using propagate_checked_state[OF checked propagated]
+    by simp
+  show ?thesis
+  proof (cases (c = 0))
+    case False
+    have found: 0 < c
+      using False
+      by omega
+    have conflict: conflicting (values u) (arena u) c
+      by (rule propagate_conflict[OF ready propagated found])
+    have resolved: resolve (λt v. t) u c = Next t
+      by (rule exhausted_conflict[OF spent propagated found])
+    show ?thesis
+      using resolve_checked_state[OF checked_u conflict explainer_identity
+        checked_explainer_identity resolved]
+      by simp
+  next
+    case True
+    let ?v = derive_units (λt x. t) u
+    have clear: propagate s 0 = (u, 0)
+      using propagated True
+      by simp
+    have derived: ?v = derive_units (λt x. t) u
+      by simp
+    have checked_v: checked_state n clauses ?v
+      using derive_units_checked_state[OF checked_u explainer_identity checked_explainer_identity]
+      by simp
+    have idle: maintain ?v = (?v, False)
+      using quiet clear
+      by (auto simp: uninterrupted.def)
+    have room: Suc (level ?v) < Array.length (control ?v)
+        and choice: Assumptions.next_assumption (λt x. t) ?v = Assumptions.Assumed t ∨
+          decide ?v = (t, True)
+      using exhausted_choice[OF spent clear derived idle]
+      by auto
+    show ?thesis
+      using choice next_assumption_checked_state[OF checked_v room, where explain = (λt x. t)]
+        decide_checked_state[OF checked_v room]
+      by blast
+  qed
+qed
+
+/// Every exhausted prefix of an uninterrupted search retains checked
+/// clauses and clear marks.
+theorem checked_interval:
+    fixes s : solver τ γ
+  assumes checked: checked_state n clauses s
+      and quiet: uninterrupted_for fuel s
+      and spent: run fuel (λt x. t) s = Exhausted t
+    shows checked_state n clauses t
+proof -
+  have ready: search_invariant s
+    using checked
+    by (simp add: checked_state.def)
+  have step: ∀(u : solver τ γ) v. search_invariant u ⇒ checked_state n clauses u ⇒
+      uninterrupted u ⇒ run (Suc Zero) (λt i. t) u = Exhausted v ⇒ checked_state n clauses v
+    using checked_round
+    by iprover
+  show ?thesis
+    by (rule uninterrupted_prefix[where P = (checked_state n clauses),
+      OF ready checked step quiet spent])
+qed
+
+section Analysis marks through the search
+
+/// A resolution that continues the search learns a clause and checks it
+/// against the recent clauses. Both steps restore the analysis marks.
+lemma resolve_marks_clear:
+  assumes idle: idle_marks s
+      and result: resolve (λt v. t) s c = Next u
+    shows marks_clear u
+proof -
+  obtain w where 0 < Analyse.conflict_level s c
+             and learned: learn (λt v. t) s c = (w, True)
+             and named: u = subsume_learned w
+    by (rule resolve_next[OF result])
+  have clear: marks_clear w
+    using learn_marks_clear[OF idle, of c] learned
+    by simp
+  show ?thesis
+    using named subsume_learned_marks_clear[OF clear]
+    by simp
+qed
+
+/// Only inprocessing may use the marks during maintenance. Its last pass
+/// clears them before the scheduler records the new threshold.
+lemma maintain_marks_clear:
+  assumes ready: search_invariant s
+      and clear: marks_clear s
+      and run: maintain s = (t, busy)
+    shows marks_clear t
+proof -
+  have routine: marks_clear (switch_mode s) ∧ marks_clear (restart s) ∧
+      marks_clear (reduce s) ∧ marks_clear (rephase s)
+    using clear
+    by (simp add: marks_clear.def)
+  have action: marks_clear (fst (scheduled s))
+    using clear routine inprocess_round_idle_marks[OF ready clear]
+    by (simp add: scheduled.def if_distrib[of fst] if_distrib[of marks_clear] idle_marks.def)
+  show ?thesis
+    using run maintain_cases[of s] clear action
+    by (auto simp: marks_clear.def postpone.def)
+qed
+
+/// A decision or a new assumption can change the trail and the choice of
+/// the next variable, but neither uses the analysis marks.
+lemma choice_marks_clear:
+  assumes ready: search_invariant s
+      and clear: marks_clear s
+      and choice: Assumptions.next_assumption explain s = Assumptions.Assumed u ∨
+        decide s = (u, True)
+    shows marks_clear u
+proof -
+  have fit: assumptions_fit s
+    using ready
+    by (simp add: search_invariant.def)
+  have assumed: marks_clear u if run: Assumptions.next_assumption explain s = Assumptions.Assumed u
+    using next_assumption_assumed[OF fit run] clear
+    by (auto simp: marks_clear.def decide_literal.def assign.def assign_at.def open_level.def)
+  obtain t c where picked: pick s = (t, c)
+    by (cases (pick s)) auto
+  have decided: marks_clear u if run: decide s = (u, True)
+    using picked pick_keeps_checked[of s] clear run
+    by (cases (c == 0)) (auto simp: decide.def marks_clear.def decide_literal.def assign.def
+      assign_at.def open_level.def)
+  show ?thesis
+    using choice assumed decided
+    by blast
+qed
+
+/// Each step that returns control to the loop restores the marks, even
+/// when a maintenance action takes the place of a decision.
+lemma step_marks_clear:
+  assumes ready: search_invariant s
+      and clear: marks_clear s
+      and spent: run (Suc Zero) (λu v. u) s = Exhausted t
+    shows marks_clear t
+proof -
+  obtain u c where propagated: propagate s 0 = (u, c)
+    by (cases (propagate s 0)) auto
+  have idle: idle_marks u
+    by (rule propagate_idle_marks[OF search_idle_marks[OF ready clear] propagated])
+  show ?thesis
+  proof (cases (c = 0))
+    case False
+    have positive: 0 < c
+      using False
+      by omega
+    show ?thesis
+      by (rule resolve_marks_clear[OF idle exhausted_conflict[OF spent propagated positive]])
+  next
+    case True
+    let ?v = derive_units (λu x. u) u
+    have clean: propagate s 0 = (u, 0)
+      using propagated True
+      by simp
+    have valid: search_invariant ?v
+      by (rule derive_units_search[OF propagate_search[OF ready clean] explainer_identity])
+    have cleared: marks_clear ?v
+      using derive_units_idle_marks[OF idle]
+      by (simp add: idle_marks.def)
+    have step: maintain ?v = (?v, False) ∨ maintain ?v = (t, True)
+      using exhausted_cases[OF spent] clean
+      by (auto simp: uninterrupted.def)
+    have action: marks_clear t if busy: maintain ?v = (t, True)
+      by (rule maintain_marks_clear[OF valid cleared busy])
+    have choice: marks_clear t if quiet: maintain ?v = (?v, False)
+    proof -
+      have derived: ?v = derive_units (λu x. u) u
+        by simp
+      show ?thesis
+        using exhausted_choice[OF spent clean derived quiet]
+        by (auto intro: choice_marks_clear[OF valid cleared])
+    qed
+    show ?thesis
+      using step action choice
+      by blast
+  qed
+qed
+
+/// A speculative decision and its propagation leave the marks untouched.
+/// Backtracking after an unsuccessful trial does too.
+lemma lucky_idle_marks:
+  shows lucky_stable idle_marks
+proof -
+  have step: idle_marks w ∧ dimensions w = dimensions t ∧ level w = Suc (level t)
+      if idle: idle_marks t
+     and run: propagate (decide_literal t l) 0 = (w, c) for t l w c
+    using idle propagate_frame[OF run] dimensions_propagate[OF run]
+    by (simp add: dimensions_decide_literal idle_marks.def marks_clear.def
+      decide_literal.def assign.def assign_at.def open_level.def dimensions.def)
+  show ?thesis
+    using step backtrack_idle_marks
+    by (auto simp: lucky_stable.def)
+qed
+
+/// The initial propagation and attempts to guess a model leave the
+/// analysis ready for the first step of the main loop.
+lemma initial_marks_clear:
+  assumes formed: well_formed p
+      and spent: search_outcome 0 p = Exhausted t
+    shows marks_clear t
+proof -
+  let ?s = (load defaults () p [] : solver unit unit)
+  let ?explain = λu v. u
+  have checked: checked_search (variable_count p) (clause_list p) ?s
+    by (rule load_checked_search[OF formed]) simp
+  have ready: search_invariant ?s
+   and clear: marks_clear ?s
+    using checked
+    by (auto simp: checked_search.def)
+  have run: run_lucky (run 0 ?explain) ?explain ?s = Exhausted t
+    using spent
+    by (simp add: search_outcome.def let_in.def)
+  have consistent: inconsistent ?s = False
+    using run
+    by (cases (inconsistent ?s)) (simp add: run_lucky.def)
+  obtain u c where propagated: propagate ?s 0 = (u, c)
+    by (cases (propagate ?s 0)) auto
+  have idle: idle_marks u
+    by (rule propagate_idle_marks[OF search_idle_marks[OF ready clear] propagated])
+  show ?thesis
+  proof (cases (0 <? c))
+    case True
+    have resolved: resolve ?explain u c = Next t
+      using run consistent propagated True resolve_not_exhausted[of ?explain u c t]
+      by (cases (resolve ?explain u c)) (auto simp: run_lucky.def)
+    show ?thesis
+      by (rule resolve_marks_clear[OF idle resolved])
+  next
+    case False
+    let ?v = derive_units ?explain u
+    have valid: search_invariant ?v
+      by (rule derive_units_search[OF propagate_search[OF ready propagated] explainer_identity])
+    have stack: variables ?s < Array.length (control ?s)
+      by (rule load_control)
+    have room: variables ?v < Array.length (control ?v)
+      using stack dimensions_propagate[OF propagated] dimensions_derive_units[of u]
+      by (simp add: dimensions.def)
+    have tried: lucky ?v = (t, False)
+      using run consistent propagated False
+      by (cases (lucky ?v)) (auto simp: run_lucky.def)
+    show ?thesis
+      using lucky_preserves[OF lucky_idle_marks valid room derive_units_idle_marks[OF idle] tried]
+      by (simp add: idle_marks.def)
+  qed
+qed
+
+/// Every exhausted prefix of the public search leaves the analysis
+/// marks clear, including prefixes interrupted by inprocessing.
+theorem search_exhausted_marks:
+  assumes formed: well_formed p
+      and spent: search_outcome k p = Exhausted t
+    shows marks_clear t
+using spent
+proof (induct k arbitrary: t)
+  case (Zero u)
+  then show ?case
+    by (rule initial_marks_clear[OF formed])
+next
+  case (Suc j u)
+  obtain s where before: search_outcome j p = Exhausted s
+             and last: run (Suc Zero) (λx v. x) s = Exhausted u
+    by (rule search_predecessor[OF Suc.prems])
+  have ready: search_invariant s
+    by (rule search_exhausted_invariant[OF formed before])
+  show ?case
+    by (rule step_marks_clear[OF ready Suc.IH[OF before] last])
+qed
+
+/// In particular a conflict found on the next propagation reaches
+/// clause analysis with clear marks.
+theorem search_propagated_marks:
+  assumes formed: well_formed p
+      and spent: search_outcome k p = Exhausted t
+      and propagated: propagate t 0 = (u, c)
+    shows marks_clear u
+using search_exhausted_marks[OF formed spent] propagate_frame[OF propagated]
+by (simp add: marks_clear.def)

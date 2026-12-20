@@ -1,0 +1,1729 @@
+/// Improving tours and routes by reversing and moving segments.
+///
+/// A 2-opt move reverses a segment of a walk. For symmetric distances it
+/// exchanges the two legs at the ends of the segment for two others and
+/// leaves the cost of the rest of the walk unchanged ([`two_opt_change`],
+/// [`two_opt_end_change`] at the end of the walk);
+/// moving a segment elsewhere exchanges three legs and needs no symmetry
+/// ([`relocate_change`], [`move_later_change`], [`move_last_change`]).
+///
+/// Both kinds of move are repeated by [`descend_by`], which stops when the
+/// move offers none or its fuel runs out. The descent reorders the stops
+/// when each move does ([`descend_by_permutation`]) and costs no more when
+/// no move costs more ([`descend_by_cost`]).
+///
+/// [`descend`] keeps the endpoints fixed and compares the two old legs with
+/// their proposed replacements ([`reversal`], [`exchange`]). It stops when
+/// no comparison favours a reversal or the move budget runs out. The result
+/// is a permutation of the stops ([`descend_permutation`]). For symmetric
+/// distances it costs no more ([`descend_cost`]). If the search also reports
+/// convergence, no segment reversal can shorten the walk
+/// ([`descend_converged`], [`descend_converged_end`]).
+///
+/// [`relocation`] is the Or-opt move: it moves a segment of one, two or
+/// three consecutive stops to another place in the walk, choosing the
+/// first such move that strictly shortens it by comparing only the three
+/// legs and the segment's walk exchanged. It tries moves to later places
+/// first ([`forward_relocation`]) and then to earlier ones
+/// ([`backward_relocation`]); the exchanges are the same either way,
+/// read in opposite directions. It reorders the stops
+/// ([`relocation_permutation`]) and strictly shortens the walk
+/// ([`relocation_shorter`]) for any distances, symmetric or not.
+///
+/// [`tour_search`] applies 2-opt to the nearest-neighbour tour ([`improve_tour`]).
+/// For at least two cities it reports a feasible tour and a lower bound from
+/// the shortest leg leaving each city ([`tour_search_reports`]).
+/// [`improve_routes`] applies 2-opt to each vehicle route separately. It
+/// preserves feasibility ([`improve_routes_feasible`]) and, for symmetric
+/// distances, never raises the cost ([`improve_routes_cost`]).
+///
+/// [`improve_fleet`] also moves customers between routes. Its
+/// [`exchanges`] put a segment of at most three customers of one route,
+/// and one of another, each into the other route at any place, either
+/// segment perhaps empty, or swap the tails of two routes; each exchange
+/// is taken only within the capacity and when it strictly lowers the cost
+/// of the two routes ([`route_exchange`]), and is followed by 2-opt and
+/// Or-opt moves on every route ([`polish_routes`]). It is an untrusted
+/// search: nothing about its result is proved here, and the
+/// `vehicle_routing` method checks the routes it proposes. Everything holds
+/// at grade `I`.
+theory Optimisation.Routing.LocalSearch where
+
+open import Algebra.BigOperators.List
+open import Algebra.BigOperators.Ordered.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic as Maybe
+open import Function.Basic
+open import Optimisation.Basic
+open import Optimisation.Routing.Construction
+open import Optimisation.Routing.Model
+open import Optimisation.Search.Descent
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// The legs that reversing or moving a segment exchanges.
+section Moves
+
+/// Reversing the segment from `s` to `e` between `u` and `v` exchanges the
+/// legs `u s` and `e v` for `u e` and `s v`; for symmetric distances the
+/// rest of the walk costs the same either way.
+theorem two_opt_change:
+    fixes α : {additive_comm_monoid}
+      and dist : ι → ι → α
+  assumes symmetric: ∀u v. dist u v = dist v u
+    shows walk_cost dist u (e # reverse inner ++ s # v # rest) w + dist u s + dist e v =
+      walk_cost dist u (s # inner ++ e # v # rest) w + dist u e + dist s v
+proof -
+  have old: walk_cost dist u (s # inner ++ e # v # rest) w =
+      dist u s + (walk_cost dist s inner e + (dist e v + walk_cost dist v rest w))
+    by (simp add: walk_cost_join)
+  have new: walk_cost dist u (e # reverse inner ++ s # v # rest) w =
+      dist u e + (walk_cost dist s inner e + (dist s v + walk_cost dist v rest w))
+    using symmetric
+    by (simp add: walk_cost_join walk_cost_reverse)
+  show ?thesis
+    by (simp add: old new additive_monoid.assoc additive_comm_monoid.comm Algebra.Monoid.add_left_comm)
+qed
+
+/// Moving `segment` from between `a` and `b` to between `p` and `q` replaces
+/// the walk through the segment from `a` to `b` and the leg `p q` with the
+/// leg `a b` and the walk through the segment from `p` to `q`. The segment
+/// keeps its direction, so the identity needs no symmetry.
+theorem relocate_change:
+  fixes α : {additive_comm_monoid}
+    and dist : ι → ι → α
+  shows walk_cost dist a (b # xs ++ p # segment ++ q # ys) w + walk_cost dist a segment b + dist p q =
+    walk_cost dist a (segment ++ b # xs ++ p # q # ys) w + dist a b + walk_cost dist p segment q
+proof -
+  have old: walk_cost dist a (segment ++ b # xs ++ p # q # ys) w =
+      walk_cost dist a segment b + (walk_cost dist b xs p + (dist p q + walk_cost dist q ys w))
+    by (simp add: walk_cost_join)
+  have new: walk_cost dist a (b # xs ++ p # segment ++ q # ys) w =
+      dist a b + (walk_cost dist b xs p + (walk_cost dist p segment q + walk_cost dist q ys w))
+    by (simp add: walk_cost_join)
+  show ?thesis
+    by (simp add: old new additive_monoid.assoc additive_comm_monoid.comm Algebra.Monoid.add_left_comm)
+qed
+
+/// Reversing the segment from `s` to `e` at the end of a walk to `w`
+/// exchanges the legs `u s` and `e w` for `u e` and `s w`; for symmetric
+/// distances the rest of the walk costs the same either way.
+theorem two_opt_end_change:
+    fixes α : {additive_comm_monoid}
+      and dist : ι → ι → α
+  assumes symmetric: ∀u v. dist u v = dist v u
+    shows walk_cost dist u (e # reverse inner ++ [s]) w + dist u s + dist e w =
+      walk_cost dist u (s # inner ++ [e]) w + dist u e + dist s w
+proof -
+  have old: walk_cost dist u (s # inner ++ [e]) w = dist u s + (walk_cost dist s inner e + dist e w)
+    by (simp add: walk_cost_join)
+  have new: walk_cost dist u (e # reverse inner ++ [s]) w = dist u e + (walk_cost dist s inner e + dist s w)
+    using symmetric
+    by (simp add: walk_cost_join walk_cost_reverse)
+  show ?thesis
+    by (simp add: old new additive_monoid.assoc additive_comm_monoid.comm Algebra.Monoid.add_left_comm)
+qed
+
+/// Moving `segment` from just after `a` to just after a later stop `p`,
+/// before `q`, exchanges the walk from `a` through the segment to the stop
+/// `b` after it and the leg `p q` for the leg `a b` and the walk from `p`
+/// through the segment to `q`. The stops `front` lie between the segment
+/// and `p`, so `b` is the first of `front ++ [p]`; no symmetry is needed.
+///
+/// **Proof idea.** When `front` is empty, `b` is `p` and both sides split
+/// into the same legs; otherwise this is [`relocate_change`].
+theorem move_later_change:
+    fixes α : {additive_comm_monoid}
+      and dist : ι → ι → α
+  assumes first: head (front ++ [p]) = Just b
+    shows walk_cost dist a (front ++ p # segment ++ q # rest) w + walk_cost dist a segment b + dist p q =
+      walk_cost dist a (segment ++ front ++ p # q # rest) w + dist a b + walk_cost dist p segment q
+proof (cases front)
+  case Nil
+  then have b = p
+    using first
+    by simp
+  then show ?thesis
+    using Nil
+    by (simp add: walk_cost_join additive_monoid.assoc additive_comm_monoid.comm Algebra.Monoid.add_left_comm)
+next
+  case (Cons c xs)
+  then have b = c
+    using first
+    by simp
+  then show ?thesis
+    using Cons relocate_change[where a = a and b = b and xs = xs and p = p and segment = segment and q = q and ys = rest and w = w and dist = dist]
+    by simp
+qed
+
+/// Moving `segment` from just after `a` to the end of the walk, after its
+/// last stop `p` and before its finish `w`, exchanges the walk from `a`
+/// through the segment to the stop `b` after it and the leg `p w` for the
+/// leg `a b` and the walk from `p` through the segment to `w`.
+theorem move_last_change:
+    fixes α : {additive_comm_monoid}
+      and dist : ι → ι → α
+  assumes first: head (front ++ [p]) = Just b
+    shows walk_cost dist a (front ++ p # segment) w + walk_cost dist a segment b + dist p w =
+      walk_cost dist a (segment ++ front ++ [p]) w + dist a b + walk_cost dist p segment w
+proof (cases front)
+  case Nil
+  then have b = p
+    using first
+    by simp
+  then show ?thesis
+    using Nil
+    by (simp add: walk_cost_join additive_monoid.assoc additive_comm_monoid.comm Algebra.Monoid.add_left_comm)
+next
+  case (Cons c xs)
+  then have b = c
+    using first
+    by simp
+  then show ?thesis
+    using Cons
+    by (simp add: walk_cost_join additive_monoid.assoc additive_comm_monoid.comm Algebra.Monoid.add_left_comm)
+qed
+
+/// Descent by 2-opt moves chosen by the legs they exchange.
+section Descent
+
+/// Try reversing a segment starting at `s` after `u`. The intervening stops
+/// are stored in reverse order in `back`. For each possible end `e`, let
+/// `v` be its successor or `finish` if `e` is last. Take the first reversal
+/// for which `u e` and `s v` together cost less than `u s` and `e v`.
+/// For symmetric distances this shortens the walk ([`two_opt_change`],
+/// [`two_opt_end_change`]).
+fun reversal : (additive_comm_monoid α, decidable_order α) ⇒
+    (ι → ι → α) → ι → ι → ι → list ι → list ι → maybe (list ι) where
+  reversal dist finish u s back [] = Nothing
+| reversal dist finish u s back [e] =
+    (if dist u e + dist s finish <? dist u s + dist e finish
+     then Just (e # back ++ [s])
+     else Nothing)
+| reversal dist finish u s back (e # ((v # rest) as after)) =
+    (if dist u e + dist s v <? dist u s + dist e v
+     then Just (e # back ++ s # after)
+     else reversal dist finish u s (e # back) after)
+
+/// Try [`reversal`] after `u` and then after each successive stop. Return
+/// the first move that reduces the cost of the two boundary legs.
+fun exchange : (additive_comm_monoid α, decidable_order α) ⇒
+    (ι → ι → α) → ι → ι → list ι → maybe (list ι) where
+  exchange dist finish u [] = Nothing
+| exchange dist finish u (s # rest) =
+    (case reversal dist finish u s [] rest of
+       Nothing ⇒
+         (case exchange dist finish s rest of
+            Nothing ⇒ Nothing
+          | Just shorter ⇒ Just (s # shorter))
+     | Just piece ⇒ Just piece)
+
+/// Run [`descend_by`] with [`exchange`] for at most `fuel` moves, keeping
+/// `start` and `finish` fixed. Return the resulting stops and a flag that
+/// records whether the search stopped because it found no exchange.
+def descend : (additive_comm_monoid α, decidable_order α) ⇒
+    ℕ → (ι → ι → α) → ι → ι → list ι → list ι × bool where
+  descend fuel dist start finish stops = descend_by fuel (exchange dist finish start) stops
+
+/// Descent by moves that reorder the stops reorders them.
+lemma descend_by_permutation:
+    fixes move : list ι → maybe (list ι)
+  assumes moves: ∀xs ys. move xs = Just ys ⇒ permutation ys xs
+      and result: descend_by fuel move stops = (better, converged)
+    shows permutation better stops
+proof -
+  have reflexive: ∀xs. permutation xs xs
+    by (auto intro: refl)
+  have transitive: ∀xs ys zs. permutation xs ys ⇒ permutation ys zs ⇒ permutation xs zs
+    by (auto intro: trans)
+  show ?thesis
+    by (rule descend_by_reaches[OF reflexive transitive moves result])
+qed
+
+/// A reversal found at the first end `e` reverses the segment up to `e`;
+/// otherwise the search goes on with `e` added to the segment.
+lemma reversal_step:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: reversal dist finish u s back (e # after) = Just piece
+    shows piece = e # back ++ s # after ∨ reversal dist finish u s (e # back) after = Just piece
+proof (cases after)
+  case Nil
+  then show ?thesis
+    using found
+    by (cases dist u e + dist s finish <? dist u s + dist e finish) auto
+next
+  case (Cons v rest)
+  then show ?thesis
+    using found
+    by (cases dist u e + dist s v <? dist u s + dist e v) auto
+qed
+
+/// A reversal reorders the walk.
+lemma reversal_permutation:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: reversal dist finish u s back remaining = Just piece
+    shows permutation piece (s # reverse back ++ remaining)
+using found
+proof (induct remaining arbitrary: back)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons e after earlier)
+  show ?case
+    using reversal_step[OF Cons.prems]
+  proof
+    assume piece: piece = e # earlier ++ s # after
+    have permutation (earlier ++ s # after) (s # (earlier ++ after))
+      by (rule move_head)
+    then have left: permutation (e # earlier ++ s # after) (e # s # (earlier ++ after))
+      by (rule cons)
+    have permutation (reverse earlier ++ e # after) (e # (reverse earlier ++ after))
+      by (rule move_head)
+    moreover have permutation (reverse earlier ++ after) (earlier ++ after)
+      using Permutation.append_right Permutation.reverse
+      by blast
+    ultimately have permutation (reverse earlier ++ e # after) (e # (earlier ++ after))
+      by (auto intro: trans)
+    then have permutation (s # reverse earlier ++ e # after) (e # s # (earlier ++ after))
+      by (auto intro: trans swap)
+    then show ?thesis
+      using piece left
+      by (auto intro: trans Permutation.sym)
+  next
+    assume reversal dist finish u s (e # earlier) after = Just piece
+    then have permutation piece (s # reverse (e # earlier) ++ after)
+      by (rule Cons.IH)
+    then show ?thesis
+      by simp
+  qed
+qed
+
+/// When reversing the segment gains strictly shorter legs than it loses,
+/// the reversed walk is strictly shorter.
+lemma exchange_legs_shorter:
+    fixes α : {ordered_additive_cancel_comm_monoid}
+      and old new gained lost : α
+  assumes change: new + lost = old + gained
+      and shorter: gained < lost
+    shows new < old
+proof -
+  have old + gained < old + lost
+    using shorter
+    by simp
+  then have new + lost < old + lost
+    using change
+    by simp
+  then show ?thesis
+    by simp
+qed
+
+/// A reversal shortens the walk, for symmetric distances: the legs it
+/// gains are strictly shorter than those it loses ([`two_opt_change`],
+/// [`two_opt_end_change`]).
+lemma reversal_shorter:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes symmetric: ∀u v. dist u v = dist v u
+      and found: reversal dist finish u s back remaining = Just piece
+    shows walk_cost dist u piece finish < walk_cost dist u (s # reverse back ++ remaining) finish
+using found
+proof (induct remaining arbitrary: back)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons e after earlier)
+  show ?case
+  proof (cases after)
+    case Nil
+    have gained: dist u e + dist s finish < dist u s + dist e finish
+      using Cons.prems Nil
+      by (cases dist u e + dist s finish <? dist u s + dist e finish) auto
+    have piece: piece = e # earlier ++ [s]
+      using Cons.prems Nil
+      by (cases dist u e + dist s finish <? dist u s + dist e finish) auto
+    have walk_cost dist u (e # reverse (reverse earlier) ++ [s]) finish + dist u s + dist e finish =
+        walk_cost dist u (s # reverse earlier ++ [e]) finish + dist u e + dist s finish
+      using symmetric
+      by (rule two_opt_end_change)
+    then have change: walk_cost dist u piece finish + (dist u s + dist e finish) =
+        walk_cost dist u (s # reverse earlier ++ [e]) finish + (dist u e + dist s finish)
+      using piece
+      by (simp add: additive_monoid.assoc)
+    have walk_cost dist u piece finish < walk_cost dist u (s # reverse earlier ++ [e]) finish
+      by (rule exchange_legs_shorter[OF change gained])
+    then show ?thesis
+      using Nil
+      by simp
+  next
+    case (Cons v rest)
+    show ?thesis
+    proof (cases dist u e + dist s v <? dist u s + dist e v)
+      case True
+      then have gained: dist u e + dist s v < dist u s + dist e v
+        by simp
+      have piece: piece = e # earlier ++ s # v # rest
+        using True Cons.prems ‹after = v # rest›
+        by simp
+      have walk_cost dist u (e # reverse (reverse earlier) ++ s # v # rest) finish + dist u s + dist e v =
+          walk_cost dist u (s # reverse earlier ++ e # v # rest) finish + dist u e + dist s v
+        using symmetric
+        by (rule two_opt_change)
+      then have change: walk_cost dist u piece finish + (dist u s + dist e v) =
+          walk_cost dist u (s # reverse earlier ++ e # v # rest) finish + (dist u e + dist s v)
+        using piece
+        by (simp add: additive_monoid.assoc)
+      have walk_cost dist u piece finish < walk_cost dist u (s # reverse earlier ++ e # v # rest) finish
+        by (rule exchange_legs_shorter[OF change gained])
+      then show ?thesis
+        using ‹after = v # rest›
+        by simp
+    next
+      case False
+      then have reversal dist finish u s (e # earlier) after = Just piece
+        using Cons.prems ‹after = v # rest›
+        by simp
+      then have walk_cost dist u piece finish < walk_cost dist u (s # reverse (e # earlier) ++ after) finish
+        by (rule Cons.IH)
+      then show ?thesis
+        by simp
+    qed
+  qed
+qed
+
+/// When no reversal is found, no segment from `s` to a later end `e`,
+/// with the stop `v` after it, gives a shorter exchange of legs.
+lemma reversal_nothing:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes none: reversal dist finish u s back remaining = Nothing
+      and split: remaining = inner ++ e # v # rest
+    shows dist u s + dist e v ≤ dist u e + dist s v
+using none split
+proof (induct inner arbitrary: back remaining)
+  case Nil
+  then have test: (dist u e + dist s v <? dist u s + dist e v) = False
+    by (cases dist u e + dist s v <? dist u s + dist e v) auto
+  then show ?case
+    by simp
+next
+  case (Cons x others earlier upcoming)
+  obtain y tail where next_stops: others ++ e # v # rest = y # tail
+    by (cases others) auto
+  have reversal dist finish u s (x # earlier) (others ++ e # v # rest) = Nothing
+    using Cons.prems next_stops
+    by (cases dist u x + dist s y <? dist u s + dist x y) auto
+  then show ?case
+    using Cons.IH
+    by blast
+qed
+
+/// When no reversal is found, no segment from `s` to the last stop `e`
+/// gives a shorter exchange of legs with `finish`.
+lemma reversal_nothing_end:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes none: reversal dist finish u s back remaining = Nothing
+      and split: remaining = inner ++ [e]
+    shows dist u s + dist e finish ≤ dist u e + dist s finish
+using none split
+proof (induct inner arbitrary: back remaining)
+  case Nil
+  then have test: (dist u e + dist s finish <? dist u s + dist e finish) = False
+    by (cases dist u e + dist s finish <? dist u s + dist e finish) auto
+  then show ?case
+    by simp
+next
+  case (Cons x others earlier upcoming)
+  obtain y tail where next_stops: others ++ [e] = y # tail
+    by (cases others) auto
+  have reversal dist finish u s (x # earlier) (others ++ [e]) = Nothing
+    using Cons.prems next_stops
+    by (cases dist u x + dist s y <? dist u s + dist x y) auto
+  then show ?case
+    using Cons.IH
+    by blast
+qed
+
+/// An exchange reorders the stops.
+lemma exchange_permutation:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: exchange dist finish u stops = Just better
+    shows permutation better stops
+using found
+proof (induct stops arbitrary: u better)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest left result)
+  show ?case
+  proof (cases reversal dist finish left s [] rest)
+    case Nothing
+    then obtain shorter where later: exchange dist finish s rest = Just shorter
+        and result: result = s # shorter
+      using Cons.prems
+      by (cases exchange dist finish s rest) auto
+    have permutation shorter rest
+      using later
+      by (rule Cons.IH)
+    then show ?thesis
+      using result
+      by (auto intro: cons)
+  next
+    case (Just piece)
+    then have result = piece
+      using Cons.prems
+      by simp
+    then show ?thesis
+      using reversal_permutation[OF Just]
+      by simp
+  qed
+qed
+
+/// An exchange shortens the walk, for symmetric distances.
+lemma exchange_shorter:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes symmetric: ∀u v. dist u v = dist v u
+      and found: exchange dist finish u stops = Just better
+    shows walk_cost dist u better finish < walk_cost dist u stops finish
+using found
+proof (induct stops arbitrary: u better)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest left result)
+  show ?case
+  proof (cases reversal dist finish left s [] rest)
+    case Nothing
+    then obtain shorter where later: exchange dist finish s rest = Just shorter
+        and result: result = s # shorter
+      using Cons.prems
+      by (cases exchange dist finish s rest) auto
+    have walk_cost dist s shorter finish < walk_cost dist s rest finish
+      using later
+      by (rule Cons.IH)
+    then show ?thesis
+      using result
+      by simp
+  next
+    case (Just piece)
+    then have result = piece
+      using Cons.prems
+      by simp
+    then show ?thesis
+      using reversal_shorter[OF symmetric Just]
+      by simp
+  qed
+qed
+
+/// When no exchange is found, no reversal of a segment from `s` to `e`
+/// between neighbours `x` and `v` on the walk gives a shorter exchange of
+/// legs.
+lemma exchange_nothing:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes none: exchange dist finish u stops = Nothing
+      and split: u # stops = front ++ x # s # inner ++ e # v # rest
+    shows dist x s + dist e v ≤ dist x e + dist s v
+using none split
+proof (induct stops arbitrary: u front)
+  case Nil
+  then show ?case
+    by (cases front) auto
+next
+  case (Cons first later left earlier)
+  have first_none: reversal dist finish left first [] later = Nothing
+    using Cons.prems
+    by (cases reversal dist finish left first [] later) auto
+  have later_none: exchange dist finish first later = Nothing
+    using Cons.prems first_none
+    by (cases exchange dist finish first later) auto
+  show ?case
+  proof (cases earlier)
+    case Nil
+    then have split_later: later = inner ++ e # v # rest and x = left and s = first
+      using Cons.prems
+      by auto
+    then show ?thesis
+      using reversal_nothing[OF first_none split_later]
+      by simp
+  next
+    case (Cons y others)
+    then have first # later = others ++ x # s # inner ++ e # v # rest
+      using Cons.prems
+      by simp
+    then show ?thesis
+      using Cons.IH[OF later_none]
+      by blast
+  qed
+qed
+
+/// When no exchange is found, no reversal of a segment from `s` to the
+/// last stop `e`, after `x`, gives a shorter exchange of legs with
+/// `finish`.
+lemma exchange_nothing_end:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes none: exchange dist finish u stops = Nothing
+      and split: u # stops = front ++ x # s # inner ++ [e]
+    shows dist x s + dist e finish ≤ dist x e + dist s finish
+using none split
+proof (induct stops arbitrary: u front)
+  case Nil
+  then show ?case
+    by (cases front) auto
+next
+  case (Cons first later left earlier)
+  have first_none: reversal dist finish left first [] later = Nothing
+    using Cons.prems
+    by (cases reversal dist finish left first [] later) auto
+  have later_none: exchange dist finish first later = Nothing
+    using Cons.prems first_none
+    by (cases exchange dist finish first later) auto
+  show ?case
+  proof (cases earlier)
+    case Nil
+    then have split_later: later = inner ++ [e] and x = left and s = first
+      using Cons.prems
+      by auto
+    then show ?thesis
+      using reversal_nothing_end[OF first_none split_later]
+      by simp
+  next
+    case (Cons y others)
+    then have first # later = others ++ x # s # inner ++ [e]
+      using Cons.prems
+      by simp
+    then show ?thesis
+      using Cons.IH[OF later_none]
+      by blast
+  qed
+qed
+
+/// Descent reorders the stops.
+lemma descend_permutation:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes result: descend fuel dist start finish stops = (better, converged)
+    shows permutation better stops
+proof -
+  have moves: ∀xs ys. exchange dist finish start xs = Just ys ⇒ permutation ys xs
+    using exchange_permutation
+    by blast
+  have descend_by fuel (exchange dist finish start) stops = (better, converged)
+    using result
+    by (simp only: descend.def)
+  then show ?thesis
+    by (rule descend_by_permutation[OF moves])
+qed
+
+/// Descent never lengthens the walk, for symmetric distances.
+lemma descend_cost:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes symmetric: ∀u v. dist u v = dist v u
+      and result: descend fuel dist start finish stops = (better, converged)
+    shows walk_cost dist start better finish ≤ walk_cost dist start stops finish
+proof -
+  have moves: ∀xs ys. exchange dist finish start xs = Just ys ⇒
+      walk_cost dist start ys finish ≤ walk_cost dist start xs finish
+    using exchange_shorter[OF symmetric]
+    by (auto intro: less_le)
+  have descend_by fuel (exchange dist finish start) stops = (better, converged)
+    using result
+    by (simp only: descend.def)
+  then show ?thesis
+    by (rule descend_by_cost[where cost = λxs. walk_cost dist start xs finish, OF moves])
+qed
+
+/// Descent that stops because no move shortens the walk reaches stops
+/// with no shortening exchange.
+lemma descend_stopped:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes result: descend fuel dist start finish stops = (better, True)
+    shows exchange dist finish start better = Nothing
+proof -
+  have descend_by fuel (exchange dist finish start) stops = (better, True)
+    using result
+    by (simp only: descend.def)
+  then show ?thesis
+    by (rule descend_by_stopped)
+qed
+
+/// Exchanging legs that are no shorter gives a walk no shorter.
+lemma exchange_legs_longer:
+    fixes α : {ordered_additive_cancel_comm_monoid}
+      and old new gained lost : α
+  assumes change: new + lost = old + gained
+      and longer: lost ≤ gained
+    shows old ≤ new
+proof -
+  have old + lost ≤ old + gained
+    using longer
+    by simp
+  then have old + lost ≤ new + lost
+    using change
+    by simp
+  then show ?thesis
+    by simp
+qed
+
+/// When descent stops because no move shortens the walk, the walk it
+/// reaches is a local optimum for symmetric distances: reversing a segment
+/// between two stops of the walk costs no less.
+lemma descend_converged:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes symmetric: ∀u v. dist u v = dist v u
+      and result: descend fuel dist start finish stops = (better, True)
+      and split: start # better = front ++ u # s # inner ++ e # v # rest
+      and moved: start # reversed = front ++ u # e # reverse inner ++ s # v # rest
+    shows walk_cost dist start better finish ≤ walk_cost dist start reversed finish
+proof -
+  have legs: dist u s + dist e v ≤ dist u e + dist s v
+    using exchange_nothing[OF descend_stopped[OF result] split]
+    by simp
+  have change: walk_cost dist start reversed finish + (dist u s + dist e v) =
+      walk_cost dist start better finish + (dist u e + dist s v)
+  proof (cases front)
+    case Nil
+    then have start = u and better = s # inner ++ e # v # rest
+        and reversed = e # reverse inner ++ s # v # rest
+      using split moved
+      by auto
+    then show ?thesis
+      using two_opt_change[OF symmetric, where w = finish and inner = inner]
+      by (simp add: additive_monoid.assoc)
+  next
+    case (Cons first others)
+    then have better: better = others ++ u # s # inner ++ e # v # rest
+        and reversed: reversed = others ++ u # e # reverse inner ++ s # v # rest
+      using split moved
+      by auto
+    have walk_cost dist start reversed finish + (dist u s + dist e v) =
+        walk_cost dist start others u + (walk_cost dist u (e # reverse inner ++ s # v # rest) finish + dist u s + dist e v)
+      by (simp add: reversed walk_cost_join additive_monoid.assoc)
+    also have ... = walk_cost dist start others u + (walk_cost dist u (s # inner ++ e # v # rest) finish + dist u e + dist s v)
+      by (simp only: two_opt_change[OF symmetric])
+    also have ... = walk_cost dist start better finish + (dist u e + dist s v)
+      by (simp add: better walk_cost_join additive_monoid.assoc)
+    finally show ?thesis
+      by simp
+  qed
+  show ?thesis
+    using exchange_legs_longer[OF change legs]
+    by simp
+qed
+
+/// For symmetric distances, once descent reports convergence, reversing a
+/// segment ending at the last stop cannot shorten the walk.
+lemma descend_converged_end:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes symmetric: ∀u v. dist u v = dist v u
+      and result: descend fuel dist start finish stops = (better, True)
+      and split: start # better = front ++ u # s # inner ++ [e]
+      and moved: start # reversed = front ++ u # e # reverse inner ++ [s]
+    shows walk_cost dist start better finish ≤ walk_cost dist start reversed finish
+proof -
+  have legs: dist u s + dist e finish ≤ dist u e + dist s finish
+    using exchange_nothing_end[OF descend_stopped[OF result] split]
+    by simp
+  have change: walk_cost dist start reversed finish + (dist u s + dist e finish) =
+      walk_cost dist start better finish + (dist u e + dist s finish)
+  proof (cases front)
+    case Nil
+    then have start = u and better = s # inner ++ [e] and reversed = e # reverse inner ++ [s]
+      using split moved
+      by auto
+    then show ?thesis
+      using two_opt_end_change[OF symmetric, where w = finish and inner = inner]
+      by (simp add: additive_monoid.assoc)
+  next
+    case (Cons first others)
+    then have better: better = others ++ u # s # inner ++ [e]
+        and reversed: reversed = others ++ u # e # reverse inner ++ [s]
+      using split moved
+      by auto
+    have walk_cost dist start reversed finish + (dist u s + dist e finish) =
+        walk_cost dist start others u + (walk_cost dist u (e # reverse inner ++ [s]) finish + dist u s + dist e finish)
+      by (simp add: reversed walk_cost_join additive_monoid.assoc)
+    also have ... = walk_cost dist start others u + (walk_cost dist u (s # inner ++ [e]) finish + dist u e + dist s finish)
+      by (simp only: two_opt_end_change[OF symmetric])
+    also have ... = walk_cost dist start better finish + (dist u e + dist s finish)
+      by (simp add: better walk_cost_join additive_monoid.assoc)
+    finally show ?thesis
+      by simp
+  qed
+  show ?thesis
+    using exchange_legs_longer[OF change legs]
+    by simp
+qed
+
+/// Or-opt moves: a short segment moves to another place in the walk.
+section Relocation
+
+/// The first move of `segment`, which follows `a` and precedes `b`, to
+/// just after a later stop that strictly shortens the walk on from `a` to
+/// `finish`. The candidate stop is `p`, with `remaining` after it, and
+/// the stops passed since the segment are `trail`, in reverse. Moving the
+/// segment between `p` and the stop `q` after it, or `finish` after the
+/// last stop, exchanges the walk from `a` through the segment to `b` and
+/// the leg `p q` for the leg `a b` and the walk from `p` through the
+/// segment to `q` ([`move_later_change`], [`move_last_change`]); the
+/// result is the new walk on from `a`.
+fun later_move : (additive_comm_monoid α, decidable_order α) ⇒
+    (ι → ι → α) → ι → ι → list ι → ι → list ι → ι → list ι → maybe (list ι) where
+  later_move dist finish a segment b trail p [] =
+    (if dist a b + walk_cost dist p segment finish <? walk_cost dist a segment b + dist p finish
+     then Just (reverse trail ++ p # segment)
+     else Nothing)
+| later_move dist finish a segment b trail p (q # rest) =
+    (if dist a b + walk_cost dist p segment q <? walk_cost dist a segment b + dist p q
+     then Just (reverse trail ++ p # segment ++ q # rest)
+     else later_move dist finish a segment b (p # trail) q rest)
+
+/// A later move reorders the walk.
+lemma later_move_permutation:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: later_move dist finish a segment b trail p remaining = Just moved
+    shows permutation moved (segment ++ reverse trail ++ p # remaining)
+using found
+proof (induct remaining arbitrary: trail p)
+  case (Nil passed stop)
+  then have moved: moved = (reverse passed ++ [stop]) ++ segment
+    by (cases dist a b + walk_cost dist stop segment finish <? walk_cost dist a segment b + dist stop finish) auto
+  have permutation ((reverse passed ++ [stop]) ++ segment) (segment ++ reverse passed ++ [stop])
+    by (rule append_comm)
+  then show ?case
+    using moved
+    by simp
+next
+  case (Cons q rest passed stop)
+  show ?case
+  proof (cases dist a b + walk_cost dist stop segment q <? walk_cost dist a segment b + dist stop q)
+    case True
+    then have moved: moved = (reverse passed ++ [stop]) ++ segment ++ q # rest
+      using Cons.prems
+      by simp
+    have permutation ((reverse passed ++ [stop]) ++ segment) (segment ++ reverse passed ++ [stop])
+      by (rule append_comm)
+    then have permutation (((reverse passed ++ [stop]) ++ segment) ++ q # rest)
+        ((segment ++ reverse passed ++ [stop]) ++ q # rest)
+      by (rule Permutation.append_right)
+    then show ?thesis
+      using moved
+      by simp
+  next
+    case False
+    then have later_move dist finish a segment b (stop # passed) q rest = Just moved
+      using Cons.prems
+      by simp
+    then have permutation moved (segment ++ reverse (stop # passed) ++ q # rest)
+      by (rule Cons.IH)
+    then show ?thesis
+      by simp
+  qed
+qed
+
+/// A later move strictly shortens the walk: the walk and leg it gains are
+/// strictly shorter than those it loses. No symmetry is needed.
+lemma later_move_shorter:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes first: head (reverse trail ++ [p]) = Just b
+      and found: later_move dist finish a segment b trail p remaining = Just moved
+    shows walk_cost dist a moved finish < walk_cost dist a (segment ++ reverse trail ++ p # remaining) finish
+using first found
+proof (induct remaining arbitrary: trail p)
+  case (Nil passed stop)
+  have start: head (reverse passed ++ [stop]) = Just b
+    using Nil.prems
+    by blast
+  have gained: dist a b + walk_cost dist stop segment finish < walk_cost dist a segment b + dist stop finish
+    using Nil.prems
+    by (cases dist a b + walk_cost dist stop segment finish <? walk_cost dist a segment b + dist stop finish) auto
+  have moved: moved = reverse passed ++ stop # segment
+    using Nil.prems
+    by (cases dist a b + walk_cost dist stop segment finish <? walk_cost dist a segment b + dist stop finish) auto
+  have walk_cost dist a (reverse passed ++ stop # segment) finish + walk_cost dist a segment b + dist stop finish =
+      walk_cost dist a (segment ++ reverse passed ++ [stop]) finish + dist a b + walk_cost dist stop segment finish
+    by (rule move_last_change[OF start])
+  then have change: walk_cost dist a moved finish + (walk_cost dist a segment b + dist stop finish) =
+      walk_cost dist a (segment ++ reverse passed ++ [stop]) finish + (dist a b + walk_cost dist stop segment finish)
+    using moved
+    by (simp add: additive_monoid.assoc)
+  show ?case
+    by (rule exchange_legs_shorter[OF change gained])
+next
+  case (Cons q rest passed stop)
+  have start: head (reverse passed ++ [stop]) = Just b
+    using Cons.prems
+    by blast
+  have found: later_move dist finish a segment b passed stop (q # rest) = Just moved
+    using Cons.prems
+    by blast
+  show ?case
+  proof (cases dist a b + walk_cost dist stop segment q <? walk_cost dist a segment b + dist stop q)
+    case True
+    then have gained: dist a b + walk_cost dist stop segment q < walk_cost dist a segment b + dist stop q
+      by simp
+    have moved: moved = reverse passed ++ stop # segment ++ q # rest
+      using True found
+      by simp
+    have walk_cost dist a (reverse passed ++ stop # segment ++ q # rest) finish + walk_cost dist a segment b + dist stop q =
+        walk_cost dist a (segment ++ reverse passed ++ stop # q # rest) finish + dist a b + walk_cost dist stop segment q
+      by (rule move_later_change[OF start])
+    then have change: walk_cost dist a moved finish + (walk_cost dist a segment b + dist stop q) =
+        walk_cost dist a (segment ++ reverse passed ++ stop # q # rest) finish + (dist a b + walk_cost dist stop segment q)
+      using moved
+      by (simp add: additive_monoid.assoc)
+    show ?thesis
+      by (rule exchange_legs_shorter[OF change gained])
+  next
+    case False
+    then have later: later_move dist finish a segment b (stop # passed) q rest = Just moved
+      using found
+      by simp
+    have head ((reverse passed ++ [stop]) ++ [q]) = head (reverse passed ++ [stop])
+      by (cases reverse passed) auto
+    then have head (reverse (stop # passed) ++ [q]) = Just b
+      using start
+      by simp
+    then have walk_cost dist a moved finish < walk_cost dist a (segment ++ reverse (stop # passed) ++ q # rest) finish
+      using later
+      by (rule Cons.IH)
+    then show ?thesis
+      by simp
+  qed
+qed
+
+/// The first strictly shortening later move of `segment`, or of it
+/// lengthened by the stops of `after` that follow it, trying at most
+/// `size` lengths: the segment follows `a`, and `after` is the rest of
+/// the walk on to `finish`.
+fun segment_move : (additive_comm_monoid α, decidable_order α) ⇒
+    (ι → ι → α) → ι → ι → ℕ → list ι → list ι → maybe (list ι) where
+  segment_move dist finish a size segment [] = Nothing
+| segment_move dist finish a Zero segment (b # rest) = Nothing
+| segment_move dist finish a (Suc size) segment (b # rest) =
+    (case later_move dist finish a segment b [] b rest of
+       Nothing ⇒ segment_move dist finish a size (segment ++ [b]) rest
+     | Just moved ⇒ Just moved)
+
+/// A segment move reorders the walk.
+lemma segment_move_permutation:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: segment_move dist finish a size segment after = Just moved
+    shows permutation moved (segment ++ after)
+using found
+proof (induct after arbitrary: size segment)
+  case (Nil count piece)
+  then show ?case
+    by simp
+next
+  case (Cons b rest count piece)
+  show ?case
+  proof (cases count)
+    case Zero
+    then show ?thesis
+      using Cons.prems
+      by simp
+  next
+    case (Suc tries)
+    show ?thesis
+    proof (cases later_move dist finish a piece b [] b rest)
+      case Nothing
+      then have segment_move dist finish a tries (piece ++ [b]) rest = Just moved
+        using Cons.prems Suc
+        by simp
+      then have permutation moved ((piece ++ [b]) ++ rest)
+        by (rule Cons.IH)
+      then show ?thesis
+        by simp
+    next
+      case (Just shifted)
+      then have shifted = moved
+        using Cons.prems Suc
+        by simp
+      then show ?thesis
+        using later_move_permutation[OF Just]
+        by simp
+    qed
+  qed
+qed
+
+/// A segment move strictly shortens the walk.
+lemma segment_move_shorter:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: segment_move dist finish a size segment after = Just moved
+    shows walk_cost dist a moved finish < walk_cost dist a (segment ++ after) finish
+using found
+proof (induct after arbitrary: size segment)
+  case (Nil count piece)
+  then show ?case
+    by simp
+next
+  case (Cons b rest count piece)
+  show ?case
+  proof (cases count)
+    case Zero
+    then show ?thesis
+      using Cons.prems
+      by simp
+  next
+    case (Suc tries)
+    show ?thesis
+    proof (cases later_move dist finish a piece b [] b rest)
+      case Nothing
+      then have segment_move dist finish a tries (piece ++ [b]) rest = Just moved
+        using Cons.prems Suc
+        by simp
+      then have walk_cost dist a moved finish < walk_cost dist a ((piece ++ [b]) ++ rest) finish
+        by (rule Cons.IH)
+      then show ?thesis
+        by simp
+    next
+      case (Just shifted)
+      have first: head (reverse [] ++ [b]) = Just b
+        by simp
+      have shifted = moved
+        using Just Cons.prems Suc
+        by simp
+      then show ?thesis
+        using later_move_shorter[OF first Just]
+        by simp
+    qed
+  qed
+qed
+
+/// The first forward Or-opt move on the walk from `u` through `stops` to
+/// `finish` that strictly shortens it: a segment of one, two or three
+/// consecutive stops moves to just after a later stop, taking each stop
+/// in turn as the start of the segment.
+fun forward_relocation : (additive_comm_monoid α, decidable_order α) ⇒
+    (ι → ι → α) → ι → ι → list ι → maybe (list ι) where
+  forward_relocation dist finish u [] = Nothing
+| forward_relocation dist finish u (s # rest) =
+    (case segment_move dist finish u 3 [s] rest of
+       Nothing ⇒
+         (case forward_relocation dist finish s rest of
+            Nothing ⇒ Nothing
+          | Just shorter ⇒ Just (s # shorter))
+     | Just moved ⇒ Just moved)
+
+/// A forward Or-opt move reorders the stops.
+lemma forward_relocation_permutation:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: forward_relocation dist finish u stops = Just better
+    shows permutation better stops
+using found
+proof (induct stops arbitrary: u better)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest left result)
+  show ?case
+  proof (cases segment_move dist finish left 3 [s] rest)
+    case Nothing
+    then obtain shorter where later: forward_relocation dist finish s rest = Just shorter
+        and result: result = s # shorter
+      using Cons.prems
+      by (cases forward_relocation dist finish s rest) auto
+    have permutation shorter rest
+      using later
+      by (rule Cons.IH)
+    then show ?thesis
+      using result
+      by (auto intro: cons)
+  next
+    case (Just moved)
+    then have result = moved
+      using Cons.prems
+      by simp
+    then show ?thesis
+      using segment_move_permutation[OF Just]
+      by simp
+  qed
+qed
+
+/// A forward Or-opt move strictly shortens the walk, for any distances.
+lemma forward_relocation_shorter:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: forward_relocation dist finish u stops = Just better
+    shows walk_cost dist u better finish < walk_cost dist u stops finish
+using found
+proof (induct stops arbitrary: u better)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest left result)
+  show ?case
+  proof (cases segment_move dist finish left 3 [s] rest)
+    case Nothing
+    then obtain shorter where later: forward_relocation dist finish s rest = Just shorter
+        and result: result = s # shorter
+      using Cons.prems
+      by (cases forward_relocation dist finish s rest) auto
+    have walk_cost dist s shorter finish < walk_cost dist s rest finish
+      using later
+      by (rule Cons.IH)
+    then show ?thesis
+      using result
+      by simp
+  next
+    case (Just moved)
+    then have result = moved
+      using Cons.prems
+      by simp
+    then show ?thesis
+      using segment_move_shorter[OF Just]
+      by simp
+  qed
+qed
+
+/// The first strictly shortening move of `segment`, or of it lengthened by
+/// the stops of `after` that follow it, trying at most `size` lengths, to
+/// just after `a`, before `b`. The walk on from `a` is the stops `trail`,
+/// in reverse, then `p`, the segment and `after`, so `b` is the first of
+/// `reverse trail ++ [p]`. Moving the segment from between `p` and the stop
+/// `q` after it, or `finish` after the last stop, exchanges the leg `a b`
+/// and the walk from `p` through the segment to `q` for the walk from `a`
+/// through the segment to `b` and the leg `p q`: the exchanges of
+/// [`move_later_change`] and [`move_last_change`], read the other way.
+fun earlier_move : (additive_comm_monoid α, decidable_order α) ⇒
+    (ι → ι → α) → ι → ι → ι → list ι → ι → ℕ → list ι → list ι → maybe (list ι) where
+  earlier_move dist finish a b trail p Zero segment after = Nothing
+| earlier_move dist finish a b trail p (Suc size) segment [] =
+    (if walk_cost dist a segment b + dist p finish <? dist a b + walk_cost dist p segment finish
+     then Just (segment ++ reverse trail ++ [p])
+     else Nothing)
+| earlier_move dist finish a b trail p (Suc size) segment (q # rest) =
+    (if walk_cost dist a segment b + dist p q <? dist a b + walk_cost dist p segment q
+     then Just (segment ++ reverse trail ++ p # q # rest)
+     else earlier_move dist finish a b trail p size (segment ++ [q]) rest)
+
+/// An earlier move reorders the walk.
+lemma earlier_move_permutation:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: earlier_move dist finish a b trail p size segment after = Just moved
+    shows permutation moved (reverse trail ++ p # segment ++ after)
+using found
+proof (induct after arbitrary: size segment)
+  case (Nil count piece)
+  show ?case
+  proof (cases count)
+    case Zero
+    then show ?thesis
+      using Nil.prems
+      by simp
+  next
+    case (Suc tries)
+    then have moved: moved = piece ++ (reverse trail ++ [p])
+      using Nil.prems
+      by (cases walk_cost dist a piece b + dist p finish <? dist a b + walk_cost dist p piece finish) auto
+    have permutation (piece ++ (reverse trail ++ [p])) ((reverse trail ++ [p]) ++ piece)
+      by (rule append_comm)
+    then show ?thesis
+      using moved
+      by simp
+  qed
+next
+  case (Cons q rest count piece)
+  show ?case
+  proof (cases count)
+    case Zero
+    then show ?thesis
+      using Cons.prems
+      by simp
+  next
+    case (Suc tries)
+    show ?thesis
+    proof (cases walk_cost dist a piece b + dist p q <? dist a b + walk_cost dist p piece q)
+      case True
+      then have moved: moved = (piece ++ (reverse trail ++ [p])) ++ q # rest
+        using Cons.prems Suc
+        by simp
+      have permutation (piece ++ (reverse trail ++ [p])) ((reverse trail ++ [p]) ++ piece)
+        by (rule append_comm)
+      then have permutation ((piece ++ (reverse trail ++ [p])) ++ q # rest)
+          (((reverse trail ++ [p]) ++ piece) ++ q # rest)
+        by (rule Permutation.append_right)
+      then show ?thesis
+        using moved
+        by simp
+    next
+      case False
+      then have earlier_move dist finish a b trail p tries (piece ++ [q]) rest = Just moved
+        using Cons.prems Suc
+        by simp
+      then have permutation moved (reverse trail ++ p # (piece ++ [q]) ++ rest)
+        by (rule Cons.IH)
+      then show ?thesis
+        by simp
+    qed
+  qed
+qed
+
+/// An earlier move strictly shortens the walk. No symmetry is needed.
+lemma earlier_move_shorter:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes first: head (reverse trail ++ [p]) = Just b
+      and found: earlier_move dist finish a b trail p size segment after = Just moved
+    shows walk_cost dist a moved finish < walk_cost dist a (reverse trail ++ p # segment ++ after) finish
+using found
+proof (induct after arbitrary: size segment)
+  case (Nil count piece)
+  show ?case
+  proof (cases count)
+    case Zero
+    then show ?thesis
+      using Nil.prems
+      by simp
+  next
+    case (Suc tries)
+    have gained: walk_cost dist a piece b + dist p finish < dist a b + walk_cost dist p piece finish
+      using Nil.prems Suc
+      by (cases walk_cost dist a piece b + dist p finish <? dist a b + walk_cost dist p piece finish) auto
+    have moved: moved = piece ++ reverse trail ++ [p]
+      using Nil.prems Suc
+      by (cases walk_cost dist a piece b + dist p finish <? dist a b + walk_cost dist p piece finish) auto
+    have walk_cost dist a (reverse trail ++ p # piece) finish + walk_cost dist a piece b + dist p finish =
+        walk_cost dist a (piece ++ reverse trail ++ [p]) finish + dist a b + walk_cost dist p piece finish
+      by (rule move_last_change[OF first])
+    then have change: walk_cost dist a moved finish + (dist a b + walk_cost dist p piece finish) =
+        walk_cost dist a (reverse trail ++ p # piece ++ []) finish + (walk_cost dist a piece b + dist p finish)
+      using moved
+      by (simp add: additive_monoid.assoc)
+    show ?thesis
+      by (rule exchange_legs_shorter[OF change gained])
+  qed
+next
+  case (Cons q rest count piece)
+  show ?case
+  proof (cases count)
+    case Zero
+    then show ?thesis
+      using Cons.prems
+      by simp
+  next
+    case (Suc tries)
+    show ?thesis
+    proof (cases walk_cost dist a piece b + dist p q <? dist a b + walk_cost dist p piece q)
+      case True
+      then have gained: walk_cost dist a piece b + dist p q < dist a b + walk_cost dist p piece q
+        by simp
+      have moved: moved = piece ++ reverse trail ++ p # q # rest
+        using True Cons.prems Suc
+        by simp
+      have walk_cost dist a (reverse trail ++ p # piece ++ q # rest) finish + walk_cost dist a piece b + dist p q =
+          walk_cost dist a (piece ++ reverse trail ++ p # q # rest) finish + dist a b + walk_cost dist p piece q
+        by (rule move_later_change[OF first])
+      then have change: walk_cost dist a moved finish + (dist a b + walk_cost dist p piece q) =
+          walk_cost dist a (reverse trail ++ p # piece ++ q # rest) finish + (walk_cost dist a piece b + dist p q)
+        using moved
+        by (simp add: additive_monoid.assoc)
+      show ?thesis
+        by (rule exchange_legs_shorter[OF change gained])
+    next
+      case False
+      then have earlier_move dist finish a b trail p tries (piece ++ [q]) rest = Just moved
+        using Cons.prems Suc
+        by simp
+      then have walk_cost dist a moved finish < walk_cost dist a (reverse trail ++ p # (piece ++ [q]) ++ rest) finish
+        by (rule Cons.IH)
+      then show ?thesis
+        by simp
+    qed
+  qed
+qed
+
+/// The first strictly shortening move of a segment of one, two or three
+/// stops to just after `a`, before `b`, taking each stop of `remaining`
+/// in turn as the start of the segment. The walk on from `a` is the stops
+/// `trail`, in reverse, then `p` and `remaining`.
+fun earlier_scan : (additive_comm_monoid α, decidable_order α) ⇒
+    (ι → ι → α) → ι → ι → ι → list ι → ι → list ι → maybe (list ι) where
+  earlier_scan dist finish a b trail p [] = Nothing
+| earlier_scan dist finish a b trail p (s # rest) =
+    (case earlier_move dist finish a b trail p 3 [s] rest of
+       Nothing ⇒ earlier_scan dist finish a b (p # trail) s rest
+     | Just moved ⇒ Just moved)
+
+/// An earlier scan reorders the walk.
+lemma earlier_scan_permutation:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: earlier_scan dist finish a b trail p remaining = Just moved
+    shows permutation moved (reverse trail ++ p # remaining)
+using found
+proof (induct remaining arbitrary: trail p)
+  case (Nil passed stop)
+  then show ?case
+    by simp
+next
+  case (Cons s rest passed stop)
+  show ?case
+  proof (cases earlier_move dist finish a b passed stop 3 [s] rest)
+    case Nothing
+    then have earlier_scan dist finish a b (stop # passed) s rest = Just moved
+      using Cons.prems
+      by simp
+    then have permutation moved (reverse (stop # passed) ++ s # rest)
+      by (rule Cons.IH)
+    then show ?thesis
+      by simp
+  next
+    case (Just shifted)
+    then have shifted = moved
+      using Cons.prems
+      by simp
+    then show ?thesis
+      using earlier_move_permutation[OF Just]
+      by simp
+  qed
+qed
+
+/// An earlier scan strictly shortens the walk.
+lemma earlier_scan_shorter:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes first: head (reverse trail ++ [p]) = Just b
+      and found: earlier_scan dist finish a b trail p remaining = Just moved
+    shows walk_cost dist a moved finish < walk_cost dist a (reverse trail ++ p # remaining) finish
+using first found
+proof (induct remaining arbitrary: trail p)
+  case (Nil passed stop)
+  then show ?case
+    by simp
+next
+  case (Cons s rest passed stop)
+  have start: head (reverse passed ++ [stop]) = Just b
+    using Cons.prems
+    by blast
+  have found: earlier_scan dist finish a b passed stop (s # rest) = Just moved
+    using Cons.prems
+    by blast
+  show ?case
+  proof (cases earlier_move dist finish a b passed stop 3 [s] rest)
+    case Nothing
+    then have later: earlier_scan dist finish a b (stop # passed) s rest = Just moved
+      using found
+      by simp
+    have head ((reverse passed ++ [stop]) ++ [s]) = head (reverse passed ++ [stop])
+      by (cases reverse passed) auto
+    then have head (reverse (stop # passed) ++ [s]) = Just b
+      using start
+      by simp
+    then have walk_cost dist a moved finish < walk_cost dist a (reverse (stop # passed) ++ s # rest) finish
+      using later
+      by (rule Cons.IH)
+    then show ?thesis
+      by simp
+  next
+    case (Just shifted)
+    then have shifted = moved
+      using found
+      by simp
+    then show ?thesis
+      using earlier_move_shorter[OF start Just]
+      by simp
+  qed
+qed
+
+/// The first backward Or-opt move on the walk from `u` through `stops` to
+/// `finish` that strictly shortens it: a segment of one, two or three
+/// consecutive stops moves to just before an earlier stop, taking each
+/// stop in turn as the one the segment is moved before.
+fun backward_relocation : (additive_comm_monoid α, decidable_order α) ⇒
+    (ι → ι → α) → ι → ι → list ι → maybe (list ι) where
+  backward_relocation dist finish u [] = Nothing
+| backward_relocation dist finish u (s # rest) =
+    (case earlier_scan dist finish u s [] s rest of
+       Nothing ⇒
+         (case backward_relocation dist finish s rest of
+            Nothing ⇒ Nothing
+          | Just shorter ⇒ Just (s # shorter))
+     | Just moved ⇒ Just moved)
+
+/// A backward Or-opt move reorders the stops.
+lemma backward_relocation_permutation:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: backward_relocation dist finish u stops = Just better
+    shows permutation better stops
+using found
+proof (induct stops arbitrary: u better)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest left result)
+  show ?case
+  proof (cases earlier_scan dist finish left s [] s rest)
+    case Nothing
+    then obtain shorter where later: backward_relocation dist finish s rest = Just shorter
+        and result: result = s # shorter
+      using Cons.prems
+      by (cases backward_relocation dist finish s rest) auto
+    have permutation shorter rest
+      using later
+      by (rule Cons.IH)
+    then show ?thesis
+      using result
+      by (auto intro: cons)
+  next
+    case (Just moved)
+    then have result = moved
+      using Cons.prems
+      by simp
+    then show ?thesis
+      using earlier_scan_permutation[OF Just]
+      by simp
+  qed
+qed
+
+/// A backward Or-opt move strictly shortens the walk, for any distances.
+lemma backward_relocation_shorter:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: backward_relocation dist finish u stops = Just better
+    shows walk_cost dist u better finish < walk_cost dist u stops finish
+using found
+proof (induct stops arbitrary: u better)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons s rest left result)
+  show ?case
+  proof (cases earlier_scan dist finish left s [] s rest)
+    case Nothing
+    then obtain shorter where later: backward_relocation dist finish s rest = Just shorter
+        and result: result = s # shorter
+      using Cons.prems
+      by (cases backward_relocation dist finish s rest) auto
+    have walk_cost dist s shorter finish < walk_cost dist s rest finish
+      using later
+      by (rule Cons.IH)
+    then show ?thesis
+      using result
+      by simp
+  next
+    case (Just moved)
+    have first: head (reverse [] ++ [s]) = Just s
+      by simp
+    have result = moved
+      using Just Cons.prems
+      by simp
+    then show ?thesis
+      using earlier_scan_shorter[OF first Just]
+      by simp
+  qed
+qed
+
+/// The first Or-opt move on the walk from `u` through `stops` to `finish`
+/// that strictly shortens it: a forward move if there is one, and
+/// otherwise a backward one.
+def relocation : (additive_comm_monoid α, decidable_order α) ⇒
+    (ι → ι → α) → ι → ι → list ι → maybe (list ι) where
+  relocation dist finish u stops =
+    (case forward_relocation dist finish u stops of
+       Nothing ⇒ backward_relocation dist finish u stops
+     | Just moved ⇒ Just moved)
+
+/// An Or-opt move reorders the stops.
+lemma relocation_permutation:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: relocation dist finish u stops = Just better
+    shows permutation better stops
+proof (cases forward_relocation dist finish u stops)
+  case Nothing
+  then have backward_relocation dist finish u stops = Just better
+    using found
+    by (simp add: relocation.def)
+  then show ?thesis
+    by (rule backward_relocation_permutation)
+next
+  case (Just moved)
+  then have moved = better
+    using found
+    by (simp add: relocation.def)
+  then show ?thesis
+    using forward_relocation_permutation[OF Just]
+    by simp
+qed
+
+/// An Or-opt move strictly shortens the walk, for any distances.
+lemma relocation_shorter:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes found: relocation dist finish u stops = Just better
+    shows walk_cost dist u better finish < walk_cost dist u stops finish
+proof (cases forward_relocation dist finish u stops)
+  case Nothing
+  then have backward_relocation dist finish u stops = Just better
+    using found
+    by (simp add: relocation.def)
+  then show ?thesis
+    by (rule backward_relocation_shorter)
+next
+  case (Just moved)
+  then have moved = better
+    using found
+    by (simp add: relocation.def)
+  then show ?thesis
+    using forward_relocation_shorter[OF Just]
+    by simp
+qed
+
+/// Solving routing problems by construction and descent.
+section Solvers
+
+/// Improve a tour by at most `fuel` 2-opt moves, keeping its first city.
+fun improve_tour : (additive_comm_monoid α, decidable_order α) ⇒
+    ℕ → (ι → ι → α) → list ι → list ι where
+  improve_tour fuel dist [] = []
+| improve_tour fuel dist (first # stops) = first # fst (descend fuel dist first first stops)
+
+/// Improving a tour reorders it.
+lemma improve_tour_permutation:
+  fixes α : {additive_comm_monoid, decidable_order}
+    and dist : ι → ι → α
+  shows permutation (improve_tour fuel dist tour) tour
+proof (cases tour)
+  case Nil
+  then show ?thesis
+    by simp
+next
+  case (Cons first stops)
+  obtain better converged where result: descend fuel dist first first stops = (better, converged)
+    by (cases descend fuel dist first first stops) auto
+  have permutation better stops
+    using result
+    by (rule descend_permutation)
+  then show ?thesis
+    using Cons result
+    by (auto intro: cons)
+qed
+
+/// Improving a tour never lengthens it, for symmetric distances.
+lemma improve_tour_cost:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ι → ι → α
+  assumes symmetric: ∀u v. dist u v = dist v u
+    shows tour_cost dist (improve_tour fuel dist tour) ≤ tour_cost dist tour
+proof (cases tour)
+  case Nil
+  then show ?thesis
+    by simp
+next
+  case (Cons first stops)
+  obtain better converged where result: descend fuel dist first first stops = (better, converged)
+    by (cases descend fuel dist first first stops) auto
+  have walk_cost dist first better first ≤ walk_cost dist first stops first
+    using symmetric result
+    by (rule descend_cost)
+  then show ?thesis
+    using Cons result
+    by simp
+qed
+
+/// A heuristic for the travelling salesman problem on the cities
+/// `0, …, n - 1`: the nearest-neighbour tour improved by at most `fuel`
+/// 2-opt moves, reported as feasible with the lower bound from the shortest
+/// leg leaving each city.
+def tour_search : (additive_comm_monoid α, decidable_order α) ⇒
+    ℕ → ℕ → (ℕ → ℕ → α) → status (list ℕ) α where
+  tour_search fuel n dist =
+    Feasible (improve_tour fuel dist (nearest_neighbour n dist)) (Σu ← [0 ..< n]. nearest_leg n dist u)
+
+/// For at least two cities the report of [`tour_search`] holds: its tour
+/// visits each city once, and no tour costs less than its bound.
+theorem tour_search_reports:
+    fixes α : {ordered_additive_comm_monoid, decidable_order}
+      and dist : ℕ → ℕ → α
+  assumes two: 2 ≤ n
+    shows reports (travelling_salesman n dist) (tour_search fuel n dist)
+proof -
+  have permutation (nearest_neighbour n dist) [0 ..< n]
+    using nearest_neighbour_feasible
+    by (simp add: travelling_salesman.def)
+  then have improve_tour fuel dist (nearest_neighbour n dist) ∈ feasible (travelling_salesman n dist)
+    using improve_tour_permutation
+    by (auto simp: travelling_salesman.def intro: trans)
+  then show ?thesis
+    using nearest_bound[OF two]
+    by (simp add: tour_search.def)
+qed
+
+/// Improve each vehicle route by at most `fuel` 2-opt moves of its
+/// customers, the route still starting and ending at the depot.
+def improve_routes : (additive_comm_monoid α, decidable_order α) ⇒
+    ℕ → (ℕ → ℕ → α) → list (list ℕ) → list (list ℕ) where
+  improve_routes fuel dist routes = [fst (descend fuel dist 0 0 route) | route ← routes]
+
+/// Improving a route reorders its customers.
+lemma improve_route_permutation:
+  fixes α : {additive_comm_monoid, decidable_order}
+    and dist : ℕ → ℕ → α
+  shows permutation (fst (descend fuel dist 0 0 route)) route
+proof -
+  obtain better converged where result: descend fuel dist 0 0 route = (better, converged)
+    by (cases descend fuel dist 0 0 route) auto
+  then show ?thesis
+    using descend_permutation[OF result]
+    by simp
+qed
+
+/// Improving the routes keeps them feasible: each route keeps its
+/// customers, so its demand.
+theorem improve_routes_feasible:
+    fixes α : {additive_comm_monoid, decidable_order}
+      and dist : ℕ → ℕ → α
+  assumes feasible: routes ∈ feasible (vehicle_routing n dist demand capacity)
+    shows improve_routes fuel dist routes ∈ feasible (vehicle_routing n dist demand capacity)
+proof -
+  have permutation (concat (improve_routes fuel dist routes)) (concat routes)
+    using permutation_bind_pointwise[where f = λroute. fst (descend fuel dist 0 0 route)
+        and g = λroute. route and xs = routes] improve_route_permutation
+    by (simp add: improve_routes.def List.bind.def)
+  moreover have route_demand demand (fst (descend fuel dist 0 0 route)) = route_demand demand route for route
+    using sum_permutation[where f = demand, OF improve_route_permutation]
+    by (simp add: route_demand.def)
+  ultimately show ?thesis
+    using feasible
+    by (auto simp: improve_routes.def vehicle_routing.def all_member list.member_map intro: trans)
+qed
+
+/// Improving the routes never raises the fleet's cost, for symmetric
+/// distances.
+theorem improve_routes_cost:
+    fixes α : {ordered_additive_cancel_comm_monoid, decidable_order}
+      and dist : ℕ → ℕ → α
+  assumes symmetric: ∀u v. dist u v = dist v u
+    shows fleet_cost dist (improve_routes fuel dist routes) ≤ fleet_cost dist routes
+proof -
+  have route_cost dist (fst (descend fuel dist 0 0 route)) ≤ route_cost dist route for route
+  proof -
+    obtain better converged where result: descend fuel dist 0 0 route = (better, converged)
+      by (cases descend fuel dist 0 0 route) auto
+    have walk_cost dist 0 better 0 ≤ walk_cost dist 0 route 0
+      using symmetric result
+      by (rule descend_cost)
+    moreover have length better = length route
+      using descend_permutation[OF result] Permutation.length
+      by blast
+    ultimately show ?thesis
+      using result
+      by (cases route; cases better) auto
+  qed
+  then have (Σroute ← routes. route_cost dist (fst (descend fuel dist 0 0 route))) ≤
+      (Σroute ← routes. route_cost dist route)
+    by (simp add: sum_mono)
+  then show ?thesis
+    by (simp add: fleet_cost.def improve_routes.def sum_map compose_eq)
+qed
+
+/// Moves of customers between the routes of a fleet.
+section Exchanges between routes
+
+/// The ways to divide a list in two, from the empty front to the empty
+/// back.
+def splits : list ι → list (list ι × list ι) where
+  splits xs = [(take i xs, drop i xs) | i ← [0 ..< Suc (length xs)]]
+
+/// The segments of at most three consecutive entries of a list, each with
+/// the list left without it: first the empty segment with the whole list,
+/// then the others by their first position and their length.
+def segments : list ι → list (list ι × list ι) where
+  segments xs =
+    ([], xs) # [(take k back, front ++ drop k back) | (front, back) ← splits xs, k ← [1; 2; 3], k ≤? length back]
+
+/// The lists made by putting a segment into a list at each place, or the
+/// list itself for the empty segment.
+fun insertions : list ι → list ι → list (list ι) where
+  insertions [] xs = [xs]
+| insertions (stop # stops) xs = [front ++ (stop # stops) ++ back | (front, back) ← splits xs]
+
+/// The pairs of routes into which the routes `a` and `b` can exchange
+/// customers within the capacity: a segment of at most three customers of
+/// each, either perhaps empty, put into the other route at any place,
+/// which relocates a segment when the other is empty and exchanges two
+/// segments otherwise (the CROSS exchange of Taillard and others, with
+/// reinsertion); or the tails of the two routes swapped, the 2-opt* move
+/// of Potvin and Rousseau.
+def exchanges : (ℕ → ℕ) → ℕ → list ℕ → list ℕ → list (list ℕ × list ℕ) where
+  exchanges demand capacity a b =
+    (let fits = (λroute. route_demand demand route ≤? capacity) in
+     let swaps =
+       [(moving, kept, coming, staying) | (moving, kept) ← segments a, (coming, staying) ← segments b,
+          fits (kept ++ coming) && fits (staying ++ moving)] in
+     [(c, d) | (moving, kept, coming, staying) ← swaps, c ← insertions coming kept, d ← insertions moving staying] ++
+     [(early ++ finish, start ++ late) | (early, late) ← splits a, (start, finish) ← splits b,
+        fits (early ++ finish) && fits (start ++ late)])
+
+/// The first of the [`exchanges`] between two routes of a fleet that
+/// strictly lowers the cost of the two, taking the routes in order: the
+/// two new routes, then the other routes, without empty routes.
+def route_exchange : (additive_comm_monoid α, decidable_order α) ⇒
+    (ℕ → ℕ → α) → (ℕ → ℕ) → ℕ → list (list ℕ) → maybe (list (list ℕ)) where
+  route_exchange dist demand capacity routes =
+    (let pairs = [(a, b, rest) | (a, others) ← picks routes, (b, rest) ← picks others] in
+     let improving =
+       [(c, d, rest) | (a, b, rest) ← pairs, (c, d) ← exchanges demand capacity a b,
+          route_cost dist c + route_cost dist d <? route_cost dist a + route_cost dist b] in
+     case improving of
+       [] ⇒ Nothing
+     | (c, d, rest) # later ⇒ Just (List.filter (λroute. 0 <? length route) (c # d # rest)))
+
+/// Try [`exchange`] on a route from depot `0` and back. If the comparison
+/// finds no 2-opt move, try [`relocation`].
+def route_move : (additive_comm_monoid α, decidable_order α) ⇒ (ℕ → ℕ → α) → list ℕ → maybe (list ℕ) where
+  route_move dist route =
+    (case exchange dist 0 0 route of
+       Nothing ⇒ relocation dist 0 0 route
+     | Just shorter ⇒ Just shorter)
+
+/// Improve each route of a fleet by at most `fuel` 2-opt and Or-opt
+/// moves ([`route_move`]).
+def polish_routes : (additive_comm_monoid α, decidable_order α) ⇒
+    ℕ → (ℕ → ℕ → α) → list (list ℕ) → list (list ℕ) where
+  polish_routes fuel dist routes = [fst (descend_by fuel (route_move dist) route) | route ← routes]
+
+/// Improve a fleet by at most `fuel` exchanges between routes
+/// ([`route_exchange`]), polishing every route by at most `moves` moves
+/// after each.
+fun improve_fleet : (additive_comm_monoid α, decidable_order α) ⇒
+    ℕ → ℕ → (ℕ → ℕ → α) → (ℕ → ℕ) → ℕ → list (list ℕ) → list (list ℕ) where
+  improve_fleet Zero moves dist demand capacity routes = routes
+| improve_fleet (Suc fuel) moves dist demand capacity routes =
+    (case route_exchange dist demand capacity routes of
+       Nothing ⇒ routes
+     | Just moved ⇒ improve_fleet fuel moves dist demand capacity (polish_routes moves dist moved))

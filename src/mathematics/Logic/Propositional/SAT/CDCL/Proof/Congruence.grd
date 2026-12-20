@@ -1,0 +1,742 @@
+/// The proof log for clauses derived by gate congruence.
+///
+/// The solver records an implication directly or proves it by cases
+/// on a condition. The latter derivation introduces two temporary
+/// clauses. Resolving them gives the implication, which remains in the
+/// store when the solver deletes the two temporary clauses.
+theory Logic.Propositional.SAT.CDCL.Proof.Congruence where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.List.Count as Count
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Pool.Basic as Pool
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.Implication
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Proof.Propagation as Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+import Logic.Propositional.SAT.CDCL.Arena.Allocation as Allocation
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Table
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Delete
+open import Logic.Propositional.SAT.CDCL.Proof.Learn
+open import Logic.Propositional.SAT.CDCL.Proof.Records
+open import Logic.Propositional.SAT.CDCL.State.Basic
+import Logic.Propositional.SAT.CDCL.State.Clauses as Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// Adding a logged clause to the arena does not require its watches
+/// to be installed immediately. The pass rebuilds them at the end.
+lemma allocate_checked:
+  assumes checked: checked_log n clauses store s
+      and laid: Layout.well_formed (arena s)
+      and recorded: lookup_clause store i = Just (Proof.decode ls)
+      and unused: ∀c. c ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) c) ⇒
+        Arena.identifier (arena s) c ≠ i
+      and allocated: Arena.allocate (arena s) i e g ls = (a, r)
+    shows checked_log n clauses store (with_arena a s)
+proof -
+  let ?t = with_arena a s
+  let ?w = Watch.connect (watches ?t) (arena ?t) r
+  have stored: Clauses.store s i e g ls = (with_watches ?w ?t, r)
+    using allocated
+    by (simp add: Clauses.store.def)
+  have logged: checked_log n clauses store (with_watches ?w ?t)
+    by (rule store_checked[OF checked laid stores_clause_lookup[OF recorded] unused stored])
+  show ?thesis
+    using logged
+    by (simp add: checked_log.def units_stored.def arena_stored.def trail_at.def
+      level_of.def reason_of.def unit_of.def)
+qed
+
+/// Logging a justified implication and adding it to the arena preserves
+/// replay. Every live identifier precedes the newly allocated one.
+lemma derive_binary_checked:
+  assumes checked: checked_log n clauses store s
+      and laid: Layout.well_formed (arena s)
+      and valid: rup store (Array.make n Nothing) (Proof.decode ls) hints = (True, Array.make n Nothing)
+    shows checked_log n clauses (Array.push store (Just (Proof.decode ls))) (derive_binary s ls hints)
+proof -
+  let ?i = next_id s
+  let ?t = with_next_id (Suc ?i) (with_log (Proof.add_derived (log s) ?i ls hints) s)
+  let ?store = Array.push store (Just (Proof.decode ls))
+  have logged: checked_log n clauses ?store ?t
+    by (rule derive_checked[OF checked valid])
+  have listed: arena_stored store s
+   and numbered: ?i = Array.length store
+    using checked
+    by (auto simp: checked_log.def)
+  have older: ∀c. c ∈ Layout.references (arena ?t) ⇒ ¬lift (Arena.garbage (arena ?t) c) ⇒
+      Arena.identifier (arena ?t) c < ?i
+    using arena_stored_below[OF listed] numbered
+    by auto
+  have unused: ∀c. c ∈ Layout.references (arena ?t) ⇒ ¬lift (Arena.garbage (arena ?t) c) ⇒
+      Arena.identifier (arena ?t) c ≠ ?i
+    using older
+    by (blast dest: less_ne)
+  have recorded: lookup_clause ?store ?i = Just (Proof.decode ls)
+    using numbered
+    by simp
+  have laid_t: Layout.well_formed (arena ?t)
+    using laid
+    by simp
+  obtain a r where allocated: Arena.allocate (arena ?t) ?i False 0 ls = (a, r)
+    by (cases (Arena.allocate (arena ?t) ?i False 0 ls)) auto
+  have result: derive_binary s ls hints = with_arena a ?t
+    using allocated
+    by (simp add: derive_binary.def)
+  show ?thesis
+    using result allocate_checked[OF logged laid_t recorded unused allocated]
+    by simp
+qed
+
+/// Resolving two clauses obtained by appending opposite literals to
+/// the same clause gives that clause. The pivot must not occur in it.
+lemma cases_rup:
+  assumes first: lookup_clause store i = Just (ls ++ [pivot])
+      and second: lookup_clause store j = Just (ls ++ [negate_literal pivot])
+      and consistent: ∀l. l ∈ ls ⇒ negate_literal l ∉ ls
+      and bounded: ∀l. l ∈ ls ⇒ literal_index l < n
+      and inside: literal_index pivot < n
+      and fresh: literal_index pivot ∉ [literal_index l | l ← ls]
+    shows rup store (Array.make n Nothing) ls [i; j] = (True, Array.make n Nothing)
+proof -
+  have absent: pivot ∉ ls
+    using fresh
+    by auto
+  have none: Count.count pivot ls = 0
+    using absent
+    by (simp add: Count.count_zero)
+  have once: Count.count pivot (ls ++ [pivot]) = 1
+    using none
+    by (simp add: Count.count_append)
+  have reason: ∀l. l ∈ ls ++ [pivot] ⇒ l ≠ pivot ⇒ l ∈ ls
+    by auto
+  have conflict: ∀l. l ∈ ls ++ [negate_literal pivot] ⇒ l ≠ negate_literal pivot ⇒ l ∈ ls
+    by auto
+  show ?thesis
+    by (rule resolution_rup[OF first second once reason conflict consistent bounded inside fresh])
+qed
+
+/// An extension keeps every clause in the old proof store, adds no
+/// theory lemmas and leaves a well-formed arena with a checked log.
+/// Old arena references retain their literal lists, so the occurrence
+/// index built at the start of the pass remains valid. Temporary clauses
+/// may leave gaps in the new store.
+def checked_extension : ℕ → cnf ℕ → clause_store → solver τ γ → solver τ γ → prop where
+  checked_extension n clauses store s t =
+    ∃store1. checked_log n clauses store1 t ∧ Layout.well_formed (arena t) ∧
+      keeps_lemmas (log s) (log t) ∧
+      (∀r. r ∈ Layout.references (arena s) ⇒
+        r ∈ Layout.references (arena t) ∧ Arena.literals (arena t) r = Arena.literals (arena s) r) ∧
+      ∀r cs. stores_clause store r cs ⇒ stores_clause store1 r cs
+
+/// When the two branches of a case split have valid hints, logging
+/// them, resolving on the condition and deleting both temporary clauses
+/// leaves a checked log for the clause common to the branches.
+theorem derive_by_cases_checked:
+  assumes checked: checked_log n clauses store s
+      and laid: Layout.well_formed (arena s)
+      and nonempty: 0 < length ls
+      and left: rup store (Array.make n Nothing) (Proof.decode (ls ++ [complement c])) [i; j] =
+        (True, Array.make n Nothing)
+      and right: rup store (Array.make n Nothing) (Proof.decode (ls ++ [c])) [k; m] =
+        (True, Array.make n Nothing)
+      and consistent: ∀l. l ∈ Proof.decode ls ⇒ negate_literal l ∉ Proof.decode ls
+      and bounded: ∀l. l ∈ Proof.decode ls ⇒ literal_index l < n
+      and inside: literal_index (read_literal c) < n
+      and fresh: literal_index (read_literal c) ∉ [literal_index l | l ← Proof.decode ls]
+    shows checked_extension n clauses store s (derive_by_cases s ls c i j k m)
+proof -
+  let ?a = next_id s
+  let ?b = Suc ?a
+  let ?d = Suc ?b
+  let ?u = ls ++ [complement c]
+  let ?v = ls ++ [c]
+  let ?p = negate_literal (read_literal c)
+  let ?cs = Proof.decode ls
+  let ?empty = (Array.make n Nothing : assignment_array)
+  let ?s1 = with_next_id ?b (with_log (Proof.add_derived (log s) ?a ?u [i; j]) s)
+  let ?s2 = with_next_id ?d (with_log (Proof.add_derived (log ?s1) ?b ?v [k; m]) ?s1)
+  let ?s3 = with_next_id (Suc ?d) (with_log (Proof.add_derived (log ?s2) ?d ls [?a; ?b]) ?s2)
+  let ?s4 = with_log (Proof.add_deletion (log ?s3) [?a; ?b]) ?s3
+  let ?d1 = Array.push store (Just (Proof.decode ?u))
+  let ?d2 = Array.push ?d1 (Just (Proof.decode ?v))
+  let ?d3 = Array.push ?d2 (Just ?cs)
+  let ?d4 = delete_clauses ?d3 [?a; ?b]
+  have listed: arena_stored store s
+   and numbered: ?a = Array.length store
+    using checked
+    by (auto simp: checked_log.def)
+  have checked_1: checked_log n clauses ?d1 ?s1
+    by (rule derive_checked[OF checked left])
+  have valid: rup ?d1 ?empty (Proof.decode ?v) [k; m] = (True, ?empty)
+    by (rule rup_push[OF right])
+  have checked_2: checked_log n clauses ?d2 ?s2
+    using derive_checked[OF checked_1 valid]
+    by simp
+  have different: (?a == ?b) = False
+    by (simp; omega)
+  have first: lookup_clause ?d2 ?a = Just (?cs ++ [?p])
+   and second: lookup_clause ?d2 ?b = Just (?cs ++ [negate_literal ?p])
+    using different numbered
+    by (simp add: lookup_clause_push Proof.decode.def read_literal_complement)
+  have small: literal_index ?p < n
+   and apart: literal_index ?p ∉ [literal_index l | l ← ?cs]
+    using inside fresh
+    by simp
+  have joined: rup ?d2 ?empty ?cs [?a; ?b] = (True, ?empty)
+    by (rule cases_rup[OF first second consistent bounded small apart])
+  have checked_3: checked_log n clauses ?d3 ?s3
+    using derive_checked[OF checked_2 joined]
+    by simp
+  have older: Arena.identifier (arena s) r < ?a
+      if member: r ∈ Layout.references (arena s)
+     and live: ¬lift (Arena.garbage (arena s) r) for r
+    using arena_stored_below[OF listed member live] numbered
+    by simp
+  have outside: Arena.identifier (arena s) r ∉ [?a; ?b] ∧ Arena.identifier (arena s) r ≠ ?d
+      if member: r ∈ Layout.references (arena s)
+     and live: ¬lift (Arena.garbage (arena s) r) for r
+    using older[OF member live]
+    by (simp; omega)
+  have unused: ∀r. r ∈ Layout.references (arena ?s3) ⇒ ¬lift (Arena.garbage (arena ?s3) r) ⇒
+      Arena.identifier (arena ?s3) r ∉ [?a; ?b]
+    using outside
+    by auto
+  have present: ?cs ≠ []
+    using nonempty
+    by (cases ls) (simp add: Proof.decode.def)
+  have longer: ?cs ++ [x] ≠ [l] for x l
+    using present
+    by (cases ?cs) auto
+  have below_a: ?a < Array.length ?d2
+   and below_b: ?b < Array.length ?d2
+    using numbered
+    by (simp; omega)
+  have stored: lookup_clause ?d3 ?a = Just (?cs ++ [?p]) ∧
+      lookup_clause ?d3 ?b = Just (?cs ++ [negate_literal ?p])
+    using first second lookup_clause_push_below[OF below_a, of ?cs]
+      lookup_clause_push_below[OF below_b, of ?cs]
+    by simp
+  have no_unit: ∀r l. r ∈ [?a; ?b] ⇒ lookup_clause ?d3 r ≠ Just [l]
+    using stored longer
+    by auto
+  have checked_4: checked_log n clauses ?d4 ?s4
+    by (rule delete_checked[OF checked_3 unused no_unit])
+  have preserved: lookup_clause ?d4 ?d = lookup_clause ?d3 ?d
+    by (rule lookup_clause_delete_other; simp; omega)
+  have recorded: lookup_clause ?d4 ?d = Just ?cs
+    using numbered preserved
+    by (simp add: lookup_clause_push)
+  have new_id: ∀r. r ∈ Layout.references (arena ?s4) ⇒ ¬lift (Arena.garbage (arena ?s4) r) ⇒
+      Arena.identifier (arena ?s4) r ≠ ?d
+    using outside
+    by auto
+  have laid_4: Layout.well_formed (arena ?s4)
+    using laid
+    by simp
+  obtain a r where allocated: Arena.allocate (arena ?s4) ?d False 0 ls = (a, r)
+    by (cases (Arena.allocate (arena ?s4) ?d False 0 ls)) auto
+  have logged: checked_log n clauses ?d4 (with_arena a ?s4)
+    by (rule allocate_checked[OF checked_4 laid_4 recorded new_id allocated])
+  let ?t = derive_by_cases s ls c i j k m
+  have logged_t: checked_log n clauses ?d4 ?t
+    using logged allocated
+    by (auto simp: derive_by_cases.def checked_log.def units_stored.def arena_stored.def
+      trail_at.def level_of.def reason_of.def unit_of.def)
+  have kept: keeps_lemmas (log s) (log ?t)
+    using allocated
+    by (simp add: derive_by_cases.def)
+  have formed: Layout.well_formed (arena ?t)
+    using Allocation.well_formed_allocate[OF laid_4 allocated] allocated
+    by (simp add: derive_by_cases.def)
+  have retained: stores_clause ?d4 ref prior if old: stores_clause store ref prior for ref prior
+  proof -
+    have away: ref ∉ [?a; ?b]
+      using stores_clause_below[OF old] numbered
+      by (simp; omega)
+    have held: stores_clause ?d3 ref prior
+      by (rule stores_clause_push; rule stores_clause_push; rule stores_clause_push[OF old])
+    show ?thesis
+      by (rule stores_clause_delete[OF held away])
+  qed
+  have old: p ∈ Layout.references (arena ?t) ∧ Arena.literals (arena ?t) p = Arena.literals (arena s) p
+      if member: p ∈ Layout.references (arena s) for p
+  proof -
+    have listed: p ∈ Layout.references (arena ?s4)
+      using member
+      by simp
+    show ?thesis
+      using allocated member Allocation.well_formed_allocate[OF laid_4 allocated]
+        Allocation.allocate_old[OF laid_4 allocated listed]
+      by (simp add: derive_by_cases.def)
+  qed
+  show ?thesis
+    using logged_t kept formed retained old
+    by (simp only: checked_extension.def; blast)
+qed
+
+/// If the then branch repeats the output `y`, the first hint for
+/// `¬y ∨ x ∨ ¬c` is the tautology `¬y ∨ ¬c ∨ y`. Falsifying the target
+/// assigns `y`, so the hint is satisfied and replay stops before the
+/// next clause. This explains why [`Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Basic.proper_ite`]
+/// excludes the output variable from the branches.
+lemma repeated_output_rejected:
+  assumes recorded: stores_clause store i [negate_literal y; negate_literal c; y]
+      and inside: literal_index y < n
+    shows fst (rup store (Array.make n Nothing) [negate_literal y; x; negate_literal c] (i # rest)) = False
+proof -
+  let ?target = [negate_literal y; x; negate_literal c]
+  let ?initial = (Array.make n Nothing : assignment_array)
+  let ?a = Propagation.value (falsify ?initial ?target)
+  obtain d where first: lookup_clause store i = Just d
+             and members: ∀l. l ∈ d ⇔ l ∈ [negate_literal y; negate_literal c; y]
+    using stores_clause_members[OF recorded]
+    by blast
+  have bound: literal_index y < Array.length ?initial
+    using inside
+    by simp
+  have occurs: literal_index y ∈ [literal_index l | l ← ?target]
+    by (simp add: literal_index_negate_literal)
+  have known: literal_value ?a y ≠ Nothing
+    using falsify_index_assigned[OF bound occurs]
+    by simp
+  obtain b where assigned: literal_value ?a y = Just b
+    using known
+    by (cases (literal_value ?a y); auto)
+  have satisfied: status ?a d = Satisfied
+  proof (cases b)
+    case True
+    have y ∈ d ∧ literal_value ?a y = Just True
+      using members assigned True
+      by simp
+    then show ?thesis
+      by (simp only: status_satisfied_iff; blast)
+  next
+    case False
+    have negate_literal y ∈ d ∧ literal_value ?a (negate_literal y) = Just True
+      using members assigned False
+      by simp
+    then show ?thesis
+      by (simp only: status_satisfied_iff; blast)
+  qed
+  show ?thesis
+    using first satisfied
+    by (simp add: rup.def)
+qed
+
+/// Two gate clauses with the same condition literal give an implication
+/// for that branch. Their order in the proof store need not agree with
+/// their order in the arena. The branch literal supplies the pivot.
+lemma gate_branch_rup:
+  assumes left: stores_clause store i [p; c; pivot]
+      and right: stores_clause store j [q; c; negate_literal pivot]
+      and first_output: p ∈ [x; y]
+      and second_output: q ∈ [x; y]
+      and consistent: ∀l. l ∈ [x; y; c] ⇒ negate_literal l ∉ [x; y; c]
+      and bounded: ∀l. l ∈ [x; y; c] ⇒ literal_index l < n
+      and inside: literal_index pivot < n
+      and fresh: literal_index pivot ∉ [literal_index x; literal_index y; literal_index c]
+    shows rup store (Array.make n Nothing) [x; y; c] [i; j] = (True, Array.make n Nothing)
+proof -
+  obtain a where first: lookup_clause store i = Just a
+             and members: ∀l. l ∈ a ⇔ l ∈ [p; c; pivot]
+             and counts: ∀l. Count.count l a = Count.count l [p; c; pivot]
+    using stores_clause_members[OF left]
+    by blast
+  obtain b where second: lookup_clause store j = Just b
+             and others: ∀l. l ∈ b ⇔ l ∈ [q; c; negate_literal pivot]
+    using stores_clause_members[OF right]
+    by blast
+  have missed: pivot ∉ [p; c]
+    using fresh first_output
+    by auto
+  have zero: Count.count pivot [p; c] = 0
+    using missed
+    by (simp only: Count.count_zero)
+  have single: Count.count pivot ([p; c] ++ [pivot]) = 1
+    by (simp only: Count.count_append zero; simp)
+  have once: Count.count pivot a = 1
+    using single counts
+    by simp
+  have reason: ∀l. l ∈ a ⇒ l ≠ pivot ⇒ l ∈ [x; y; c]
+    using members first_output
+    by auto
+  have conflict: ∀l. l ∈ b ⇒ l ≠ negate_literal pivot ⇒ l ∈ [x; y; c]
+    using others second_output
+    by auto
+  have apart: literal_index pivot ∉ [literal_index l | l ← [x; y; c]]
+    using fresh
+    by simp
+  show ?thesis
+    by (rule resolution_rup[OF first second once reason conflict consistent bounded inside apart])
+qed
+
+/// A condition on a fresh variable can be added to a clause with no
+/// complementary literals without introducing such a pair.
+lemma fresh_condition:
+    fixes p q c : literal ℕ
+  assumes consistent: ∀l. l ∈ [p; q] ⇒ negate_literal l ∉ [p; q]
+      and fresh: literal_index c ∉ [literal_index p; literal_index q]
+    shows ∀l. l ∈ [p; q; c] ⇒ negate_literal l ∉ [p; q; c]
+proof -
+  have away: negate_literal c ∉ [p; q]
+    using fresh literal_index_negate_literal[of c]
+    by auto
+  have other: negate_literal c ≠ c
+    by (cases c) simp
+  have distinct: negate_literal l ≠ c if member: l ∈ [p; q] for l
+  proof
+    assume negated: negate_literal l = c
+    have literal_index l = literal_index c
+      using negated literal_index_negate_literal[of l]
+      by simp
+    then show ⊥
+      using member fresh
+      by auto
+  qed
+  show ?thesis
+    using consistent away other distinct
+    by auto
+qed
+
+/// Two congruent if-then-else gates give an implication between their
+/// outputs. Four stored clauses suffice, one from each gate for each
+/// branch. The condition and each branch must use variables distinct
+/// from the outputs, but the branches can share a variable.
+theorem gate_implication_checked:
+  assumes checked: checked_log n clauses store s
+      and laid: Layout.well_formed (arena s)
+      and then_left: stores_clause store i [p; negate_literal (read_literal c); h]
+      and then_right: stores_clause store j [q; negate_literal (read_literal c); negate_literal h]
+      and else_left: stores_clause store k [p; read_literal c; z]
+      and else_right: stores_clause store m [q; read_literal c; negate_literal z]
+      and first_output: p ∈ [read_literal x; read_literal y]
+      and second_output: q ∈ [read_literal x; read_literal y]
+      and consistent: ∀l. l ∈ [read_literal x; read_literal y] ⇒
+        negate_literal l ∉ [read_literal x; read_literal y]
+      and bounded: ∀l. l ∈ [read_literal x; read_literal y; read_literal c; h; z] ⇒ literal_index l < n
+      and fresh: literal_index (read_literal c) ∉ [literal_index (read_literal x); literal_index (read_literal y)]
+      and branches: ∀l. l ∈ [h; z] ⇒
+        literal_index l ∉ [literal_index (read_literal x); literal_index (read_literal y);
+          literal_index (read_literal c)]
+    shows checked_extension n clauses store s (derive_by_cases s [x; y] c i j k m)
+proof -
+  let ?p = read_literal x
+  let ?q = read_literal y
+  let ?c = read_literal c
+  let ?nc = negate_literal ?c
+  let ?empty = (Array.make n Nothing : assignment_array)
+  have missing: literal_index ?nc ∉ [literal_index ?p; literal_index ?q]
+    using fresh
+    by simp
+  have high: ∀l. l ∈ [?p; ?q; ?nc] ⇒ literal_index l < n
+   and low: ∀l. l ∈ [?p; ?q; ?c] ⇒ literal_index l < n
+   and small_h: literal_index h < n
+   and small_z: literal_index z < n
+   and small_c: literal_index ?c < n
+    using bounded
+    by auto
+  have fresh_h: literal_index h ∉ [literal_index ?p; literal_index ?q; literal_index ?nc]
+   and fresh_z: literal_index z ∉ [literal_index ?p; literal_index ?q; literal_index ?c]
+    using branches
+    by auto
+  have positive: rup store ?empty [?p; ?q; ?nc] [i; j] = (True, ?empty)
+    by (rule gate_branch_rup[OF then_left then_right first_output second_output
+        fresh_condition[OF consistent missing] high small_h fresh_h])
+  have negative: rup store ?empty [?p; ?q; ?c] [k; m] = (True, ?empty)
+    by (rule gate_branch_rup[OF else_left else_right first_output second_output
+        fresh_condition[OF consistent fresh] low small_z fresh_z])
+  have left: rup store ?empty (Proof.decode ([x; y] ++ [complement c])) [i; j] = (True, ?empty)
+   and right: rup store ?empty (Proof.decode ([x; y] ++ [c])) [k; m] = (True, ?empty)
+    using positive negative
+    by (simp add: Proof.decode.def read_literal_complement)
+  have nonempty: 0 < length [x; y]
+    by simp
+  have no_pair: ∀l. l ∈ Proof.decode [x; y] ⇒ negate_literal l ∉ Proof.decode [x; y]
+   and fits: ∀l. l ∈ Proof.decode [x; y] ⇒ literal_index l < n
+   and apart: literal_index ?c ∉ [literal_index l | l ← Proof.decode [x; y]]
+    using consistent low fresh
+    by (auto simp: Proof.decode.def)
+  show ?thesis
+    by (rule derive_by_cases_checked[OF checked laid nonempty left right no_pair fits small_c apart])
+qed
+
+/// Equating two if-then-else gates.
+section Gate equivalences
+
+/// The four identifiers of an if-then-else gate in the order used by
+/// the solver. The first two clauses propagate the selected input from
+/// the output, and the other two propagate the output from that input.
+def gate_records : clause_store → ℕ → ℕ → literal ℕ → literal ℕ → list ℕ → prop where
+  gate_records store x c h z ids =
+    let o = read_literal x in
+    let b = read_literal c in
+    ∃i j k m. ids = [i; j; k; m] ∧
+      stores_clause store i [negate_literal o; negate_literal b; h] ∧
+      stores_clause store j [negate_literal o; b; z] ∧
+      stores_clause store k [o; negate_literal b; negate_literal h] ∧
+      stores_clause store m [o; b; negate_literal z]
+
+/// The output and condition use different variables, neither of which
+/// is a branch variable. Both branches may use the same variable.
+def gate_fits : ℕ → ℕ → ℕ → literal ℕ → literal ℕ → prop where
+  gate_fits n x c h z =
+    variable x < n ∧ variable c < n ∧ variable x ≠ variable c ∧
+      ∀l. l ∈ [h; z] ⇒ literal_index l < n ∧ literal_index l ∉ [variable x; variable c]
+
+/// The comparison in [`Logic.Propositional.SAT.CDCL.Inprocess.Congruence.Basic.visit_ite`]
+/// ensures that either branch can serve as a fresh pivot.
+lemma proper_ite_fits:
+  assumes proper: proper_ite x c h k = True
+      and bounded: ∀l. l ∈ [x; c; h; k] ⇒ variable l < n
+    shows gate_fits n x c (read_literal h) (read_literal k)
+using proper bounded
+by (auto simp: proper_ite.def gate_fits.def literal_index_read)
+
+/// Extending a store without changing any old clause preserves the
+/// gate justifications in the table.
+lemma gate_records_kept:
+  assumes recorded: gate_records store x c h z ids
+      and kept: ∀r ls. stores_clause store r ls ⇒ stores_clause store1 r ls
+    shows gate_records store1 x c h z ids
+using recorded kept
+by (auto simp: gate_records.def)
+
+/// Literals on different variables can be falsified together.
+lemma outputs_consistent:
+    fixes x y : ℕ
+  assumes apart: variable x ≠ variable y
+    shows ∀l. l ∈ [read_literal x; read_literal y] ⇒ negate_literal l ∉ [read_literal x; read_literal y]
+proof -
+  have distinct: negate_literal (read_literal x) ≠ read_literal y
+  proof
+    assume same: negate_literal (read_literal x) = read_literal y
+    have literal_index (negate_literal (read_literal x)) = literal_index (read_literal y)
+      using same
+      by simp
+    then show ⊥
+      using apart
+      by (simp add: literal_index_read)
+  qed
+  have reverse: negate_literal (read_literal y) ≠ read_literal x
+    using distinct negate_literal_negate_literal[of (read_literal y)]
+    by auto
+  have other: negate_literal l ≠ l for l : literal ℕ
+    by (cases l) simp
+  show ?thesis
+    using distinct reverse other
+    by auto
+qed
+
+/// One direction of the equivalence follows by a case split. The solver
+/// writes the two output literals in either order, but the hints always
+/// cite the gate that supplies the branch literal first.
+lemma gate_direction:
+  assumes checked: checked_log n clauses store s
+      and laid: Layout.well_formed (arena s)
+      and first: gate_records store x c h z [i; k; a; b]
+      and second: gate_records store y c h z [d; e; j; m]
+      and first_fit: gate_fits n x c h z
+      and second_fit: gate_fits n y c h z
+      and apart: variable x ≠ variable y
+      and order: u = complement x ∧ v = y ∨ u = y ∧ v = complement x
+    shows checked_extension n clauses store s (derive_by_cases s [u; v] c i j k m)
+proof -
+  let ?p = negate_literal (read_literal x)
+  let ?q = read_literal y
+  let ?c = read_literal c
+  let ?u = read_literal u
+  let ?v = read_literal v
+  have then_left: stores_clause store i [?p; negate_literal ?c; h]
+   and else_left: stores_clause store k [?p; ?c; z]
+    using first
+    by (auto simp: gate_records.def)
+  have then_right: stores_clause store j [?q; negate_literal ?c; negate_literal h]
+   and else_right: stores_clause store m [?q; ?c; negate_literal z]
+    using second
+    by (auto simp: gate_records.def)
+  have left: ?p ∈ [?u; ?v]
+   and right: ?q ∈ [?u; ?v]
+    using order
+    by (auto simp: read_literal_complement)
+  have codes: (variable u = variable x ∧ variable v = variable y) ∨
+      (variable u = variable y ∧ variable v = variable x)
+    using order complement_code[of x]
+    by auto
+  have different: variable u ≠ variable v
+    using codes apart
+    by auto
+  have bounded: ∀l. l ∈ [?u; ?v; ?c; h; z] ⇒ literal_index l < n
+   and fresh: literal_index ?c ∉ [literal_index ?u; literal_index ?v]
+   and branches: ∀l. l ∈ [h; z] ⇒ literal_index l ∉ [literal_index ?u; literal_index ?v; literal_index ?c]
+    using first_fit second_fit codes
+    by (auto simp: gate_fits.def literal_index_read)
+  show ?thesis
+    by (rule gate_implication_checked[OF checked laid then_left then_right else_left else_right
+        left right outputs_consistent[OF different] bounded fresh branches])
+qed
+
+/// If both gates have their defining clauses in the store, deriving both
+/// directions of their equivalence preserves all earlier gate records.
+theorem equate_ite_checked:
+  assumes checked: checked_log n clauses store s
+      and laid: Layout.well_formed (arena s)
+      and output: default 0 (Vector.get (outputs t) g) = y
+      and listed: gate_records store y c h z (Pool.entries_of (justifications t) g)
+      and given: gate_records store x c h z ids
+      and x_fit: gate_fits n x c h z
+      and y_fit: gate_fits n y c h z
+    shows checked_extension n clauses store s (equate_ite s t g x c ids)
+proof (cases (variable y == variable x))
+  case True
+  have same: equate_ite s t g x c ids = s
+    using output True
+    by (simp add: equate_ite.def)
+  show ?thesis
+    using checked laid same
+    by (auto simp: checked_extension.def)
+next
+  case False
+  have different: variable y ≠ variable x
+   and opposite: variable x ≠ variable y
+    using False
+    by auto
+  obtain a b d e where old: Pool.entries_of (justifications t) g = [a; b; d; e]
+    using listed
+    by (auto simp: gate_records.def)
+  obtain i j k m where new: ids = [i; j; k; m]
+    using given
+    by (auto simp: gate_records.def)
+  have first: gate_records store y c h z [a; b; d; e]
+   and second: gate_records store x c h z [i; j; k; m]
+    using listed given old new
+    by simp
+  let ?s1 = derive_by_cases s [complement y; x] c a k b m
+  let ?s2 = derive_by_cases ?s1 [y; complement x] c i d j e
+  have forward: checked_extension n clauses store s ?s1
+    by (rule gate_direction[OF checked laid first second y_fit x_fit different]) simp
+  obtain store1
+    where checked_1: checked_log n clauses store1 ?s1
+      and laid_1: Layout.well_formed (arena ?s1)
+      and logged_1: keeps_lemmas (log s) (log ?s1)
+      and old_1: ∀r. r ∈ Layout.references (arena s) ⇒
+        r ∈ Layout.references (arena ?s1) ∧ Arena.literals (arena ?s1) r = Arena.literals (arena s) r
+      and kept_1: ∀r ls. stores_clause store r ls ⇒ stores_clause store1 r ls
+    using forward
+    by (auto simp: checked_extension.def)
+  have first_1: gate_records store1 y c h z [a; b; d; e]
+    by (rule gate_records_kept[OF first kept_1])
+  have second_1: gate_records store1 x c h z [i; j; k; m]
+    by (rule gate_records_kept[OF second kept_1])
+  have backward: checked_extension n clauses store1 ?s1 ?s2
+    by (rule gate_direction[OF checked_1 laid_1 second_1 first_1 x_fit y_fit opposite]) simp
+  obtain store2
+    where checked_2: checked_log n clauses store2 ?s2
+      and laid_2: Layout.well_formed (arena ?s2)
+      and logged_2: keeps_lemmas (log ?s1) (log ?s2)
+      and old_2: ∀r. r ∈ Layout.references (arena ?s1) ⇒
+        r ∈ Layout.references (arena ?s2) ∧ Arena.literals (arena ?s2) r = Arena.literals (arena ?s1) r
+      and kept_2: ∀r ls. stores_clause store1 r ls ⇒ stores_clause store2 r ls
+    using backward
+    by (auto simp: checked_extension.def)
+  have kept: ∀r ls. stores_clause store r ls ⇒ stores_clause store2 r ls
+    using kept_1 kept_2
+    by blast
+  have preserved: ∀r. r ∈ Layout.references (arena s) ⇒
+      r ∈ Layout.references (arena ?s2) ∧ Arena.literals (arena ?s2) r = Arena.literals (arena s) r
+    using old_1 old_2
+    by auto
+  have combined: checked_extension n clauses store s ?s2
+    using checked_2 laid_2 keeps_lemmas_trans[OF logged_1 logged_2] kept preserved
+    by (simp only: checked_extension.def; blast)
+  show ?thesis
+    using output False old new combined
+    by (simp add: equate_ite.def)
+qed
+
+/// The justification of a table entry records the four clauses for
+/// exactly the condition and branch literals stored as its key.
+def gate_row : ℕ → clause_store → ℕ → list ℕ → list ℕ → prop where
+  gate_row n store y key ids =
+    ∃c h k. key = [c; h; k] ∧ gate_fits n y c (read_literal h) (read_literal k) ∧
+      gate_records store y c (read_literal h) (read_literal k) ids
+
+/// Inserting the first gate for a key preserves every earlier record.
+lemma enter_gate_checked:
+  assumes recorded: table_records (gate_row n store) t
+      and given: gate_records store x c (read_literal h) (read_literal k) ids
+      and fit: gate_fits n x c (read_literal h) (read_literal k)
+    shows table_records (gate_row n store) (enter_gate t x [c; h; k] ids)
+proof -
+  have gate_row n store x [c; h; k] ids
+    using given fit
+    by (auto simp: gate_row.def)
+  then show ?thesis
+    by (rule table_records_enter[OF recorded])
+qed
+
+/// Adding clauses and leaving the old ones intact preserves the
+/// justification of every gate in the table.
+lemma table_records_kept:
+  assumes recorded: table_records (gate_row n store) t
+      and kept: ∀r ls. stores_clause store r ls ⇒ stores_clause store1 r ls
+    shows table_records (gate_row n store1) t
+proof -
+  have step: gate_row n store1 x key ids if row: gate_row n store x key ids for x key ids
+  proof -
+    obtain c h k where shape: key = [c; h; k]
+                   and fit: gate_fits n x c (read_literal h) (read_literal k)
+                   and given: gate_records store x c (read_literal h) (read_literal k) ids
+      using row
+      by (auto simp: gate_row.def)
+    show ?thesis
+      using shape fit gate_records_kept[OF given kept]
+      by (auto simp: gate_row.def)
+  qed
+  show ?thesis
+    using step
+    by (rule table_records_mono[OF recorded]; auto)
+qed
+
+/// A successful lookup supplies the clauses for the earlier gate.
+theorem lookup_gate_checked:
+  assumes checked: checked_log n clauses store s
+      and laid: Layout.well_formed (arena s)
+      and recorded: table_records (gate_row n store) t
+      and found: lookup_gate t [c; h; k] = Just g
+      and given: gate_records store x c (read_literal h) (read_literal k) ids
+      and fit: gate_fits n x c (read_literal h) (read_literal k)
+    shows checked_extension n clauses store s (equate_ite s t g x c ids)
+proof -
+  let ?y = default 0 (Vector.get (outputs t) g)
+  have listed: gate_records store ?y c (read_literal h) (read_literal k)
+      (Pool.entries_of (justifications t) g)
+   and previous: gate_fits n ?y c (read_literal h) (read_literal k)
+    using table_records_lookup[OF recorded found]
+    by (auto simp: gate_row.def)
+  have output: default 0 (Vector.get (outputs t) g) = ?y
+    by simp
+  show ?thesis
+    by (rule equate_ite_checked[OF checked laid output listed given fit previous])
+qed

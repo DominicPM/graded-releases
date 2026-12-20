@@ -1,0 +1,454 @@
+/// The bit-vector solver's state fits the term table of the engine as the
+/// table grows and across the solver's callbacks, so the entries it blasts
+/// are entries that the checker accepts in the certificate's table.
+///
+/// The state [fits][`Logic.SMT.BitVector.Theory.Agreement.Fitting.fitting`]
+/// a table when its nodes have the shapes and widths that the table gives
+/// their terms and its telescope fits the table. An acyclic extension of a
+/// table reads the nodes of the table, their arguments and so the shapes of
+/// their terms as the table does ([`node_shape_extends`]), so a state that
+/// fits a table fits every acyclic extension of it ([`fitting_extends`]),
+/// such as the checker's table of a refutation.
+///
+/// Registering a node of an acyclic table keeps the state fitting
+/// ([`register_term_fitting`]): the node's arguments are nodes of the
+/// table, its bit-vector arguments are registered first as opaque terms
+/// ([`register_opaque_fitting`]), which registers every argument of a node
+/// that the table gives a shape that is not opaque, and only such a node
+/// gets an atom. Propagation and the final check keep it
+/// ([`propagate_bits_fitting`], [`check_bits_fitting`]), since flushing
+/// changes no node ([`flush_fitting`]), and recording a literal and taking
+/// a merge keep it too. Together with the agreement of
+/// `Logic.SMT.BitVector.Theory.Agreement.Solver`, a solver state and a
+/// workspace [fit][`solver_fits`] a table from the first registration on,
+/// across every callback and every acyclic extension of the table.
+theory Logic.SMT.BitVector.Theory.Agreement.Tables where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.Maybe.Lists
+open import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.BitVector.Theory.Agreement.Fitting
+open import Logic.SMT.BitVector.Theory.Agreement.Solver
+open import Logic.SMT.BitVector.Theory.Meaning
+open import Logic.SMT.BitVector.Theory.Refine
+import Logic.SMT.BitVector.Theory.Rewrite.Table as Words
+open import Logic.SMT.BitVector.Theory.Solver
+open import Logic.SMT.BitVector.Theory.State
+import Logic.SMT.Core.Workspace as Workspace
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Extensions of the table.
+section Extensions
+
+/// An acyclic extension of a table types a node of the table as an
+/// application as the table does: the node's arguments precede it, so
+/// their sorts are the same.
+lemma typed_application_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and inside: u < size t
+    shows typed_application t' u f = typed_application t u f
+proof -
+  have read: operator_of t' u = operator_of t u ∧ arguments_of t' u = arguments_of t u ∧ sort_of t' u = sort_of t u
+    by (rule extends_reads[OF extended inside])
+  have sorts: word_width (sort_of t' a) = word_width (sort_of t a) if argument: a ∈ arguments_of t u for a
+    using extends_reads[OF extended acyclic_prefix_bound[OF extended ordered inside argument]]
+    by simp
+  have traverse (λa. word_width (sort_of t' a)) (arguments_of t u) =
+      traverse (λa. word_width (sort_of t a)) (arguments_of t u)
+    by (rule traverse_cong; simp add: sorts)
+  then show ?thesis
+    using read
+    by (simp add: typed_application.def)
+qed
+
+/// An acyclic extension of a table types a node of the table as an
+/// equation as the table does.
+lemma typed_equation_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and inside: u < size t
+    shows typed_equation t' u = typed_equation t u
+proof -
+  have read: operator_of t' u = operator_of t u ∧ arguments_of t' u = arguments_of t u ∧ sort_of t' u = sort_of t u
+    by (rule extends_reads[OF extended inside])
+  have sorts: sort_of t' a = sort_of t a if argument: a ∈ arguments_of t u for a
+    using extends_reads[OF extended acyclic_prefix_bound[OF extended ordered inside argument]]
+    by blast
+  show ?thesis
+  proof (cases (arguments_of t u))
+    case Nil
+    then show ?thesis
+      using read
+      by (simp add: typed_equation.def)
+  next
+    case (Cons a rest)
+    show ?thesis
+    proof (cases rest)
+      case Nil
+      then show ?thesis
+        using read ‹arguments_of t u = a # rest›
+        by (simp add: typed_equation.def)
+    next
+      case (Cons b more)
+      then show ?thesis
+        using read sorts ‹arguments_of t u = a # rest›
+        by (cases more) (auto simp: typed_equation.def)
+    qed
+  qed
+qed
+
+/// An acyclic extension of a table gives a node of the table the shape
+/// that the table gives it.
+lemma node_shape_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and inside: u < size t
+    shows node_shape t' u = node_shape t u
+using extends_reads[OF extended inside] typed_application_extends[OF extended ordered inside]
+  typed_equation_extends[OF extended ordered inside]
+by (simp add: node_shape.def)
+
+/// The term of a node that fits a table is a node of the table.
+lemma node_fits_inside:
+  assumes fits: node_fits t s n
+    shows read (terms s) n < size t
+using fits
+by (simp add: node_fits.def; blast)
+
+/// A node that fits a table fits every acyclic extension of the table.
+lemma node_fits_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and fits: node_fits t s n
+    shows node_fits t' s n
+proof -
+  let ?u = read (terms s) n
+  have inside: ?u < size t
+    by (rule node_fits_inside[OF fits])
+  have read: arguments_of t' ?u = arguments_of t ?u ∧ sort_of t' ?u = sort_of t ?u
+    using extends_reads[OF extended inside]
+    by blast
+  show ?thesis
+    using fits read extends_bound[OF extended inside] node_shape_extends[OF extended ordered inside]
+    by (simp add: node_fits.def; blast)
+qed
+
+/// **A state that fits a table fits every acyclic extension of the
+/// table**: the extension reads the nodes of the table, and the shapes of
+/// their terms, as the table does, and the telescope fits it.
+lemma fitting_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and fit: fitting t s
+    shows fitting t' s
+proof -
+  have fits: node_fits t' s n if node: n < Vector.size (terms s) for n
+    using fit node node_fits_extends[OF extended ordered]
+    by (simp add: fitting.def)
+  have able: blastable t' s n = blastable t s n if node: n < Vector.size (terms s) for n
+  proof -
+    have read (terms s) n < size t
+      using fit node node_fits_inside
+      by (simp add: fitting.def)
+    then show ?thesis
+      using extends_reads[OF extended]
+      by (simp add: blastable.def)
+  qed
+  have telescope: ∃telescope. earlier s = Vector.push_list Vector.empty telescope ∧
+      telescope_fits t' telescope = True
+    using fit telescope_fits_extends[OF extended]
+    by (simp add: fitting.def; blast)
+  show ?thesis
+    using fit fits able telescope
+    by (simp add: fitting.def; blast)
+qed
+
+/// Registration.
+section Registration
+
+/// Registering a term records a node for it and keeps the node recorded
+/// for every term registered before.
+lemma register_registers:
+  assumes laid: laid_out s
+    shows read (node_of_term (register s u form argument_terms width)) u ≠ 0 ∧
+      ∀a. read (node_of_term s) a ≠ 0 ⇒ read (node_of_term (register s u form argument_terms width)) a ≠ 0
+proof (cases (read (node_of_term s) u == 0))
+  case False
+  then show ?thesis
+    by (simp add: register.def)
+next
+  case True
+  have formed: VectorLaws.well_formed (node_of_term s)
+    using laid
+    by (simp add: laid_out.def vectors_formed.def)
+  have added: read (node_of_term (add_node s u form' operand_nodes width)) a =
+      (if u == a then Suc (Vector.size (terms s)) else read (node_of_term s) a) for form' operand_nodes a
+    using add_node_fields read_cover_set[OF formed]
+    by simp
+  show ?thesis
+    using True added
+    by (simp add: register.def; auto)
+qed
+
+/// **Registering the bit-vector terms of a list as opaque keeps the state
+/// fitting**, when they are nodes of the table, and leaves each of them
+/// registered, together with every term registered before.
+lemma register_opaque_fitting:
+  assumes fit: fitting t s
+      and within: ∀a. a ∈ xs ⇒ a < size t
+    shows fitting t (register_opaque s t xs) ∧
+      (∀a. a ∈ xs ⇒ bit_vector_sort (sort_of t a) = True ⇒
+         read (node_of_term (register_opaque s t xs)) a ≠ 0) ∧
+      ∀a. read (node_of_term s) a ≠ 0 ⇒ read (node_of_term (register_opaque s t xs)) a ≠ 0
+using fit within
+proof (induct xs arbitrary: s)
+  case (Nil s')
+  then show ?case
+    by simp
+next
+  case (Cons a rest s')
+  let ?s1 = if bit_vector_sort (sort_of t a) then register s' a Opaque [] (sort_width (sort_of t a)) else s'
+  have fitted: fitting t s'
+    using Cons.prems
+    by blast
+  have laid: laid_out s'
+    using fitted
+    by (simp add: fitting.def)
+  have inside: a < size t
+    using Cons.prems
+    by simp
+  have first: fitting t ?s1
+    using register_fitting[OF fitted inside, of (sort_width (sort_of t a)) Opaque Nil] fitted
+    by (cases (bit_vector_sort (sort_of t a))) auto
+  have codes: (bit_vector_sort (sort_of t a) = True ⇒ read (node_of_term ?s1) a ≠ 0) ∧
+      ∀b. read (node_of_term s') b ≠ 0 ⇒ read (node_of_term ?s1) b ≠ 0
+    using register_registers[OF laid, of a Opaque Nil (sort_width (sort_of t a))]
+    by (cases (bit_vector_sort (sort_of t a))) auto
+  have later: ∀b. b ∈ rest ⇒ b < size t
+    using Cons.prems
+    by simp
+  show ?case
+    using Cons.IH[OF first later] codes
+    by auto
+qed
+
+/// **Registering a term keeps the state fitting the table**, for a node of
+/// an acyclic table: its arguments are nodes of the table, its bit-vector
+/// arguments are registered first, which registers every argument of a
+/// node that the table gives a shape that is not opaque, and only such a
+/// node gets an atom.
+lemma register_term_fitting:
+  assumes fit: fitting (Workspace.terms ws) (bits s)
+      and ordered: acyclic (Workspace.terms ws)
+      and inside: t < size (Workspace.terms ws)
+    shows fitting (Workspace.terms ws) (bits (fst (register_term s t ws)))
+proof -
+  let ?table = Workspace.terms ws
+  let ?shape = node_shape ?table t
+  let ?listed = if opaque_shape ?shape then [] else arguments_of ?table t
+  let ?s1 = register_opaque (bits s) ?table (arguments_of ?table t)
+  let ?s2 = register ?s1 t ?shape ?listed (sort_width (sort_of ?table t))
+  have within: ∀a. a ∈ arguments_of ?table t ⇒ a < size ?table
+    using ordered inside
+    by (auto simp: acyclic.def intro: less_trans)
+  have fitted: fitting ?table ?s1
+    using register_opaque_fitting[OF fit within]
+    by blast
+  have sorted: ∀a. a ∈ arguments_of ?table t ⇒ bit_vector_sort (sort_of ?table a) = True ⇒
+      read (node_of_term ?s1) a ≠ 0
+    using register_opaque_fitting[OF fit within]
+    by blast
+  have registered: ∀a. a ∈ ?listed ⇒ read (node_of_term ?s1) a ≠ 0
+    using sorted shaped_argument_sorted[of ?table t]
+    by (cases (opaque_shape ?shape)) auto
+  have second: fitting ?table ?s2
+    using register_fitting[OF fitted inside] registered
+    by blast
+  have atomic: fitting ?table (register_atom ?s2 t v) if shaped: opaque_shape ?shape = False for v
+    by (rule register_atom_fitting[OF second shaped])
+  obtain ws1 v where atomed: Workspace.atom ws t = (ws1, v)
+    by (cases (Workspace.atom ws t)) simp
+  show ?thesis
+    using second atomic atomed
+    by (cases (Words.equation_truth ?table t)) (auto simp: register_term.def)
+qed
+
+/// The callbacks.
+section Callbacks
+
+/// The state with nothing registered fits every table.
+lemma initial_fitting:
+  fixes budget width : ℕ
+    and eagerly : bool
+  shows fitting t (initial budget width eagerly)
+proof -
+  let ?s = initial budget width eagerly
+  have empty: read Vector.empty i = 0 for i
+    using read_beyond[OF VectorLaws.well_formed_empty, of i]
+    by (simp add: Vector.empty.def)
+  have sizes: Vector.size (Vector.empty : Vector.vector ℕ) = 0 ∧
+      Vector.size (Vector.empty : Vector.vector shape) = 0
+    by (simp add: Vector.empty.def)
+  have earlier ?s = Vector.push_list Vector.empty [] ∧ telescope_fits t [] = True
+    by (simp add: initial.def telescope_fits.def)
+  then have telescope: ∃telescope. earlier ?s = Vector.push_list Vector.empty telescope ∧
+      telescope_fits t telescope = True
+    by blast
+  show ?thesis
+    using empty sizes telescope
+    by (simp add: fitting.def laid_out.def vectors_formed.def entries_named.def initial.def)
+qed
+
+/// Flushing keeps the state fitting: taking the queued observations,
+/// clauses and refusals keeps the nodes, the entries and the telescope.
+lemma flush_fitting:
+  assumes fit: fitting t s
+    shows fitting t (fst (flush s start after ws))
+proof -
+  let ?s1 = with_observations [] s
+  let ?s2 = with_clauses [] ?s1
+  have first: fitting t ?s1
+    using fitting_keeps[OF fit, of ?s1]
+    by (simp add: keeps_nodes.def)
+  have second: fitting t ?s2
+    using fitting_keeps[OF first, of ?s2]
+    by (simp add: keeps_nodes.def)
+  have third: fitting t (with_refusals 0 ?s2)
+    using fitting_keeps[OF second, of (with_refusals 0 ?s2)]
+    by (simp add: keeps_nodes.def)
+  show ?thesis
+    using third
+    by (simp add: flush.def take_observations.def take_clauses.def take_refusals.def)
+qed
+
+/// Taking a merge keeps the theory's state.
+lemma merge_bits_bits:
+  shows bits (fst (merge_bits s x y cause ws)) = bits s
+by (cases (merge_equation (bits s) x y cause)) (auto simp: merge_bits.def)
+
+/// **Propagation keeps the state fitting**: it blasts the scheduled cones
+/// and flushes their requests.
+lemma propagate_bits_fitting:
+  assumes fit: fitting t (bits s)
+    shows fitting t (bits (fst (propagate_bits s ws)))
+proof -
+  let ?start = Workspace.next_variable ws
+  obtain s1 after where blasted: blast_roots (bits s) ?start = (s1, after)
+    by (cases (blast_roots (bits s) ?start)) simp
+  have first: fitting t s1
+    using blast_roots_fitting[OF fit, of ?start] blasted
+    by simp
+  obtain s2 ws1 where flushed: flush s1 ?start after ws = (s2, ws1)
+    by (cases (flush s1 ?start after ws)) simp
+  have second: fitting t s2
+    using flush_fitting[OF first, of ?start after ws] flushed
+    by simp
+  show ?thesis
+    using second
+    by (simp add: propagate_bits.def blasted flushed)
+qed
+
+/// **The final check keeps the state fitting**: it blasts the scheduled
+/// cones, refines violated abstractions and flushes their requests.
+lemma check_bits_fitting:
+  assumes fit: fitting t (bits s)
+    shows fitting t (bits (fst (check_bits s ws)))
+proof -
+  let ?start = Workspace.next_variable ws
+  obtain s1 middle where blasted: blast_roots (bits s) ?start = (s1, middle)
+    by (cases (blast_roots (bits s) ?start)) simp
+  have first: fitting t s1
+    using blast_roots_fitting[OF fit, of ?start] blasted
+    by simp
+  obtain s2 after accepted where checked: final_check s1 middle = (s2, after, accepted)
+    by (cases (final_check s1 middle)) auto
+  have second: fitting t s2
+    using final_check_fitting[OF first, of middle] checked
+    by simp
+  obtain s3 ws1 where flushed: flush s2 ?start after ws = (s3, ws1)
+    by (cases (flush s2 ?start after ws)) simp
+  have third: fitting t s3
+    using flush_fitting[OF second, of ?start after ws] flushed
+    by simp
+  show ?thesis
+    using third
+    by (cases (exhausted s3)) (auto simp: check_bits.def blasted checked flushed)
+qed
+
+/// Whether a solver state and a workspace [agree][`solver_agrees`] and the
+/// theory's state [fits][`fitting`] a table.
+def solver_fits : table → solver_state → Workspace.workspace → prop where
+  solver_fits t s ws = solver_agrees s ws ∧ fitting t (bits s)
+
+/// The solver state with nothing registered fits the workspace over a
+/// term table.
+lemma initial_state_fits:
+  shows solver_fits term_table (initial_state budget width eagerly) (Workspace.initial term_table)
+using initial_state_agrees initial_fitting
+by (simp add: solver_fits.def initial_state.def)
+
+/// A solver state that fits a table fits every acyclic extension of the
+/// table.
+lemma solver_fits_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and fits: solver_fits t s ws
+    shows solver_fits t' s ws
+using fits fitting_extends[OF extended ordered]
+by (simp add: solver_fits.def)
+
+/// **Registering a node of an acyclic table keeps the solver state fitting
+/// the table.**
+lemma register_term_fits:
+  assumes fits: solver_fits (Workspace.terms ws) s ws
+      and ordered: acyclic (Workspace.terms ws)
+      and inside: t < size (Workspace.terms ws)
+    shows solver_fits (Workspace.terms ws) (fst (register_term s t ws)) (snd (register_term s t ws))
+proof -
+  have fitting (Workspace.terms ws) (bits s)
+    using fits
+    by (simp add: solver_fits.def)
+  then show ?thesis
+    using fits register_term_agrees register_term_fitting[OF this ordered inside]
+    by (simp add: solver_fits.def)
+qed
+
+/// Recording a reported literal keeps the solver state fitting a table.
+lemma assign_fits:
+  assumes fits: solver_fits t s ws
+    shows solver_fits t (with_bits (assign (bits s) reported) s) ws
+using fits assign_agrees assign_fitting
+by (simp add: solver_fits.def)
+
+/// Taking a merge keeps the solver state fitting a table.
+lemma merge_bits_fits:
+  assumes fits: solver_fits t s ws
+    shows solver_fits t (fst (merge_bits s x y cause ws)) (snd (merge_bits s x y cause ws))
+using fits merge_bits_agrees merge_bits_bits
+by (simp add: solver_fits.def)
+
+/// **Propagation keeps the solver state fitting a table.**
+lemma propagate_bits_fits:
+  assumes fits: solver_fits t s ws
+    shows solver_fits t (fst (propagate_bits s ws)) (snd (propagate_bits s ws))
+using fits propagate_bits_agrees propagate_bits_fitting
+by (simp add: solver_fits.def)
+
+/// **The final check keeps the solver state fitting a table.**
+lemma check_bits_fits:
+  assumes fits: solver_fits t s ws
+    shows solver_fits t (fst (check_bits s ws)) (snd (check_bits s ws))
+using fits check_bits_agrees check_bits_fitting
+by (simp add: solver_fits.def)

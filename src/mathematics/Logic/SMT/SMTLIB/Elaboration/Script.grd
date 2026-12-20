@@ -1,0 +1,605 @@
+/// Scripts: the problem that an SMT-LIB script states.
+///
+/// A script is read as s-expressions
+/// (`Logic.SMT.SMTLIB.SExpression.read_script`), each a command
+/// `(name arguments…)`, and its commands are elaborated in order
+/// ([`run_script_commands`]): `set-logic`, which fixes the sort of numerals
+/// and refuses as unsupported a logic outside the theories elaborated here
+/// ([`known_logic`]),
+/// `set-info`, of which `:status` is kept for the next `check-sat`,
+/// `set-option`, whose values are kept for `get-option` and of which
+/// `:global-declarations` and `:print-success` take effect, `declare-sort`,
+/// `define-sort`, `declare-fun`, `declare-const`, `define-fun`, the
+/// recursive definitions `define-fun-rec` and `define-funs-rec`,
+/// `declare-datatype`, `declare-datatypes`, `assert`, `push`, `pop`,
+/// `reset-assertions`, `check-sat`, `check-sat-assuming`, and `exit`, after
+/// which nothing is read. `check-sat`, `check-sat-assuming`,
+/// `get-unsat-core`, `get-unsat-assumptions`, `get-model`, `get-value`,
+/// `get-info`, `get-option` and `echo` ask for a response, which is
+/// recorded as a [request][`script_request`] in order; `get-assertions`,
+/// `get-assignment` and `get-proof` are outside the fragment, and their
+/// response is `unsupported`. While `:print-success` is true, every other
+/// command, `exit` included, has the response `success`
+/// ([`acknowledge`]). `get-model` lists the
+/// declared constants and functions that names still refer to
+/// ([`named_constants`], [`named_functions`]), and `get-value` elaborates
+/// its terms in the global frame ([`get_value`]). `reset` and any other
+/// command are outside the fragment.
+///
+/// Each `check-sat` records its [query][`check_query`]:
+/// the assertions in force, the names of the named ones, the facts cited
+/// so far and the status declared since the previous query.
+/// `(check-sat-assuming (l…))` records the query with the formulas `l…`
+/// assumed as well ([`check_sat_assuming`]). `(push n)` opens `n` assertion levels
+/// ([`push_levels`]), and `(pop n)` closes the `n` innermost ones
+/// ([`pop_levels`]), removing the assertions made in them and, unless the
+/// option `:global-declarations` is true, forgetting their declarations and
+/// definitions; `(reset-assertions)` closes every level and does the same
+/// for the assertions and declarations made before any `push`
+/// ([`reset_assertions`]). What a closed level declared stays numbered:
+/// its constants, functions, sorts, datatypes and the facts its assertions
+/// cite keep their numbers, and its terms stay in the table, so every
+/// number denotes one thing for the whole script, but no name refers to
+/// them any more.
+///
+/// [`elaborate_script`] states the problem of a script with the theory
+/// symbols of every logic; [`elaborate_under`] takes the setting, and so
+/// the vocabulary, explicitly.
+theory Logic.SMT.SMTLIB.Elaboration.Script where
+
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.List.Prefix
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.Sum.Basic as Sum
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Assertions
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Commands
+open import Logic.SMT.SMTLIB.Elaboration.Datatypes
+open import Logic.SMT.SMTLIB.Elaboration.Recursion
+open import Logic.SMT.SMTLIB.Elaboration.Scope
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Arithmetic
+open import Logic.SMT.SMTLIB.Elaboration.Terms.Basic
+open import Logic.SMT.SMTLIB.SExpression
+import Logic.SMT.SMTLIB.Token as Token
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+import Logic.SMT.Terms.Table as Table
+
+/// Commands.
+section Commands
+
+/// The commands that change or end the elaboration of a script.
+data script_command
+  /// `set-logic`.
+  = SetLogicCommand
+  /// `set-info`.
+  | SetInfoCommand
+  /// `declare-sort`.
+  | DeclareSortCommand
+  /// `define-sort`.
+  | DefineSortCommand
+  /// `declare-fun`.
+  | DeclareFunCommand
+  /// `declare-const`.
+  | DeclareConstCommand
+  /// `define-fun`.
+  | DefineFunCommand
+  /// `define-fun-rec`.
+  | DefineFunRecCommand
+  /// `define-funs-rec`.
+  | DefineFunsRecCommand
+  /// `declare-datatype`.
+  | DeclareDatatypeCommand
+  /// `declare-datatypes`.
+  | DeclareDatatypesCommand
+  /// `assert`.
+  | AssertCommand
+  /// `push`.
+  | PushCommand
+  /// `pop`.
+  | PopCommand
+  /// `reset-assertions`.
+  | ResetAssertionsCommand
+  /// `set-option`.
+  | SetOptionCommand
+  /// `check-sat`.
+  | CheckSatCommand
+  /// `check-sat-assuming`.
+  | CheckSatAssumingCommand
+  /// `get-unsat-core`.
+  | UnsatCoreCommand
+  /// `get-unsat-assumptions`.
+  | UnsatAssumptionsCommand
+  /// `echo`.
+  | EchoCommand
+  /// `get-model`.
+  | ModelCommand
+  /// `get-value`.
+  | ValueCommand
+  /// `get-info`.
+  | InfoCommand
+  /// `get-option`.
+  | OptionCommand
+  /// `exit`.
+  | ExitCommand
+  /// A command outside the fragment that asks for output.
+  | UnsupportedCommand
+
+/// The commands by name.
+def script_commands : list (list ℕ × script_command) where
+  script_commands =
+    [(word "set-logic", SetLogicCommand); (word "set-info", SetInfoCommand);
+     (word "declare-sort", DeclareSortCommand); (word "define-sort", DefineSortCommand);
+     (word "declare-fun", DeclareFunCommand); (word "declare-const", DeclareConstCommand);
+     (word "define-fun", DefineFunCommand); (word "define-fun-rec", DefineFunRecCommand);
+     (word "define-funs-rec", DefineFunsRecCommand);
+     (word "declare-datatype", DeclareDatatypeCommand);
+     (word "declare-datatypes", DeclareDatatypesCommand); (word "assert", AssertCommand);
+     (word "push", PushCommand); (word "pop", PopCommand);
+     (word "reset-assertions", ResetAssertionsCommand); (word "set-option", SetOptionCommand);
+     (word "check-sat", CheckSatCommand); (word "check-sat-assuming", CheckSatAssumingCommand);
+     (word "exit", ExitCommand);
+     (word "get-model", ModelCommand); (word "get-value", ValueCommand);
+     (word "get-info", InfoCommand); (word "get-option", OptionCommand);
+     (word "get-assertions", UnsupportedCommand); (word "get-assignment", UnsupportedCommand);
+     (word "get-proof", UnsupportedCommand);
+     (word "get-unsat-core", UnsatCoreCommand);
+     (word "get-unsat-assumptions", UnsatAssumptionsCommand); (word "echo", EchoCommand)]
+
+/// The command that the simple symbol `l` names, if it names one that the
+/// fragment supports.
+def script_command_named : Bytes.bytes → Token.lexeme → maybe script_command where
+  script_command_named b l =
+    (case Token.token l of
+       Token.Symbol i n ⇒
+         (let x = Bytes.slice b i n in
+          Maybe.map snd (find (λ(w, _). w == x) script_commands))
+     | _ ⇒ Nothing)
+
+/// Information.
+section Information
+
+/// `l` after the first of the words `ws` that begins it, or `l` itself
+/// when none does.
+def skip_one : list (list ℕ) → list ℕ → list ℕ where
+  skip_one ws l =
+    (case find (λw. prefix_test w l) ws of
+       Just w ⇒ drop (length w) l
+     | Nothing ⇒ l)
+
+/// The parts of a logic's name after `QF_`, in the order SMT-LIB writes
+/// them, each of which a name may leave out: arrays, uninterpreted
+/// functions, bit vectors, datatypes, strings and one arithmetic. Of two
+/// spellings one of which begins the other, the longer comes first.
+def logic_components : list (list (list ℕ)) where
+  logic_components =
+    [[word "AX"; word "A"]; [word "UF"]; [word "BV"]; [word "DT"]; [word "S"];
+     [word "IDL"; word "RDL"; word "LIRA"; word "LIA"; word "LRA"; word "NIRA"; word "NIA"; word "NRA"]]
+
+/// Whether `l` names a logic over the theories elaborated here: `ALL`, or,
+/// after an optional `QF_`, some of the [components][`logic_components`]
+/// in their order and nothing more. A logic with floating point, and a
+/// symbol that names no logic, are not such names.
+def known_logic : list ℕ → bool where
+  known_logic l =
+    (l == word "ALL" ||
+     (let body = skip_one [word "QF_"] l in
+      body ≠? [] && foldl (λr ws. skip_one ws r) body logic_components == []))
+
+/// Which logics are known: those of the theories elaborated here, but not
+/// floating point, a name that is no logic's, or `QF_` with nothing after.
+lemma known_logic_examples:
+  shows known_logic (word "ALL") = True ∧ known_logic (word "QF_AUFLIA") = True
+        ∧ known_logic (word "UFDTLIA") = True ∧ known_logic (word "QF_SLIA") = True
+        ∧ known_logic (word "QF_ABV") = True ∧ known_logic (word "QF_FP") = False
+        ∧ known_logic (word "NOT_A_LOGIC") = False ∧ known_logic (word "QF_") = False
+by compute
+
+/// The state after `(set-logic L)` at offset `o`, given the s-expressions
+/// after its command word: numerals have the sort the logic gives them. A
+/// logic that is not [known][`known_logic`] is unsupported.
+def set_logic : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  set_logic st o args =
+    (let g = script_setting st in
+     case args of
+       [Atom l] ⇒
+         (case symbol_name_of (script g) (Token.token l) of
+            Just x ⇒
+              (if known_logic x then
+                 Inr (with_script_logic x
+                        (with_script_setting (with_numerals (numeral_sort x) g) st))
+               else Inl (Unsupported o))
+          | Nothing ⇒ Inl (Malformed o))
+     | _ ⇒ Inl (Malformed o))
+
+/// The status that the value `sat`, `unsat` or `unknown` of `:status`
+/// declares.
+def declared_status : Bytes.bytes → Token.token → maybe status where
+  declared_status b v =
+    (if Token.is_word b v (word "sat") then Just Satisfiable
+     else if Token.is_word b v (word "unsat") then Just Unsatisfiable
+     else if Token.is_word b v (word "unknown") then Just Undetermined
+     else Nothing)
+
+/// The state after `(set-info :k v)` at offset `o`, given the
+/// s-expressions after its command word: `:status` declares the status of
+/// the script, and every other attribute changes nothing.
+def set_info : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  set_info st o args =
+    (let b = script (script_setting st) in
+     case args of
+       Atom k # values ⇒
+         (case (Token.token k, values) of
+            (Token.Keyword i n, [Atom v]) ⇒
+              (if Token.span_is_from b i n (word "status") then
+                 (case declared_status b (Token.token v) of
+                    Just s ⇒ Inr (with_script_status s st)
+                  | Nothing ⇒ Inl (Malformed (Token.offset v)))
+               else Inr st)
+          | (Token.Keyword _ _, _) ⇒ Inr st
+          | _ ⇒ Inl (Malformed o))
+     | _ ⇒ Inl (Malformed o))
+
+/// The state after `(set-option :k v)` at offset `o`, given the
+/// s-expressions after its command word: the value `v` of `k` is kept for
+/// `get-option`, and `:global-declarations` makes declarations and
+/// definitions outlive their assertion levels when `v` is `true`. No other
+/// option changes the elaboration.
+def set_option : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  set_option st o args =
+    (let b = script (script_setting st) in
+     case args of
+       Atom k # values ⇒
+         (case (Token.token k, values) of
+            (Token.Keyword i n, [v]) ⇒
+              (let st' = with_script_options ((Bytes.slice b i n, v) # script_options st) st in
+               case v of
+                 Atom w ⇒
+                   (if Token.span_is_from b i n (word "global-declarations") then
+                      (let global = Token.is_word b (Token.token w) (word "true") in
+                       Inr (with_script_global_declarations global st'))
+                    else Inr st')
+               | Compound _ _ ⇒ Inr st')
+          | (Token.Keyword _ _, _) ⇒ Inr st
+          | _ ⇒ Inl (Malformed o))
+     | _ ⇒ Inl (Malformed o))
+
+/// The state with the request `r` recorded.
+def record_request : script_state → script_request → script_state where
+  record_request st r = with_script_requests (Vector.push (script_requests st) r) st
+
+/// The state with the query of the assertions in force and the formulas
+/// `vs` assumed recorded, with those of the assertions that were weakened,
+/// and the request for its answer, after which no status is declared for
+/// the next query.
+def record_query : script_state → list (ℕ × sexpr) → script_state where
+  record_query st vs =
+    (let k = Vector.size (script_queries st) in
+     let asserted = Vector.to_list (script_assertions st) in
+     let weakened =
+       filter (λ(v, _). anyb (λw. w == v) asserted) (reverse (script_weakened st)) in
+     let q =
+       CheckQuery asserted vs (Vector.to_list (script_names st)) (Vector.to_list (script_facts st))
+         weakened (script_status st) in
+     record_request
+       (with_script_status Unstated (with_script_queries (Vector.push (script_queries st) q) st))
+       (AnswerRequest k))
+
+/// The state after `(check-sat)` at offset `o`, given the s-expressions
+/// after its command word: its query is recorded.
+def check_sat : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  check_sat st o args =
+    (case args of
+       [] ⇒ Inr (record_query st [])
+     | _ ⇒ Inl (Malformed o))
+
+/// The terms `es` in the global frame of the state `st`, each node with
+/// its term, and the state after them.
+fun global_terms :
+    script_state → list sexpr → elaboration_error + (script_state × list (ℕ × sexpr)) where
+  global_terms st [] = Inr (st, []) |
+  global_terms st (e # es) =
+    Sum.bind (script_term st e)
+      (λ(t, _, v).
+         Sum.map identity (λ(st', vs). (st', (v, e) # vs))
+           (global_terms (with_script_table t st) es))
+
+/// The formulas `es` in the global frame of the state `st`, each node with
+/// its formula, and the state after them.
+def assumed_formulas :
+    script_state → list sexpr → elaboration_error + (script_state × list (ℕ × sexpr)) where
+  assumed_formulas st es =
+    Sum.bind (global_terms st es)
+      (λ(st', vs).
+         (case find (λ(v, _). notb (Table.sort_of (script_table st') v == Boolean)) vs of
+            Just (_, e) ⇒ Inl (NotFormula (offset_of e))
+          | Nothing ⇒ Inr (st', vs)))
+
+/// The state after `(check-sat-assuming (l…))` at offset `o`, given the
+/// s-expressions after its command word: its query, with the formulas `l…`
+/// assumed, is recorded. SMT-LIB assumes literals of Boolean constants;
+/// any formula without quantifiers may be assumed here.
+def check_sat_assuming :
+    script_state → ℕ → list sexpr → elaboration_error + script_state where
+  check_sat_assuming st o args =
+    (case args of
+       [Compound _ es] ⇒
+         Sum.map identity (λ(st', vs). record_query st' vs) (assumed_formulas st es)
+     | _ ⇒ Inl (Malformed o))
+
+/// The position of the latest query of a state, if there is one.
+def latest_query : script_state → maybe ℕ where
+  latest_query st = (case Vector.size (script_queries st) of Zero ⇒ Nothing | Suc k ⇒ Just k)
+
+/// The state after a command at offset `o` without arguments that asks
+/// for the response `request` about the latest query.
+def request_on_latest : (maybe ℕ → script_request) → script_state → ℕ → list sexpr →
+    elaboration_error + script_state where
+  request_on_latest request st o args =
+    (case args of
+       [] ⇒ Inr (record_request st (request (latest_query st)))
+     | _ ⇒ Inl (Malformed o))
+
+/// The state after `(get-info :k)` at offset `o`, given the s-expressions
+/// after its command word: the request for the information named `k`.
+def get_info : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  get_info st o args =
+    (case args of
+       [Atom k] ⇒
+         (case Token.token k of
+            Token.Keyword i n ⇒
+              (let x = Bytes.slice (script (script_setting st)) i n in
+               let levels = List.length (script_levels st) in
+               Inr (record_request st (InfoRequest (latest_query st) levels x)))
+          | _ ⇒ Inl (Malformed o))
+     | _ ⇒ Inl (Malformed o))
+
+/// The state after `(get-option :k)` at offset `o`, given the
+/// s-expressions after its command word: the request for the value of the
+/// option `k`, as the latest `set-option` of it writes it.
+def get_option : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  get_option st o args =
+    (case args of
+       [Atom k] ⇒
+         (case Token.token k of
+            Token.Keyword i n ⇒
+              (let x = Bytes.slice (script (script_setting st)) i n in
+               let value = Maybe.map snd (find (λ(y, _). y == x) (script_options st)) in
+               Inr (record_request st (OptionRequest x value)))
+          | _ ⇒ Inl (Malformed o))
+     | _ ⇒ Inl (Malformed o))
+
+/// The state after `(echo s)` at offset `o`, given the s-expressions after
+/// its command word: the string literal `s` is the response, as written.
+def echo : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  echo st o args =
+    (case args of
+       [Atom l] ⇒
+         (case Token.token l of
+            Token.String i n ⇒
+              (let literal = 34 # (Bytes.slice (script (script_setting st)) i n ++ [34]) in
+               Inr (record_request st (EchoRequest literal)))
+          | _ ⇒ Inl (Malformed o))
+     | _ ⇒ Inl (Malformed o))
+
+/// The declared constants that the names `xs` give, numbered from `k`,
+/// whose names still refer to them in the scope `s` over the table `t`,
+/// each name with its node.
+fun named_constants : Table.table → scope → ℕ → list (list ℕ) → list (list ℕ × ℕ) where
+  named_constants _ _ _ [] = [] |
+  named_constants t s k (x # xs) =
+    (let rest = named_constants t s (Suc k) xs in
+     case resolve s x of
+       Just (Term v) ⇒ (if Table.operator_of t v == Constant k then (x, v) # rest else rest)
+     | _ ⇒ rest)
+
+/// The declared functions that the names `xs` give, numbered from `k`,
+/// whose names still refer to them in the scope `s`, each name with its
+/// number and the sorts of its arguments and result.
+fun named_functions : scope → ℕ → list (list ℕ) → list (list ℕ × ℕ × list sort × sort) where
+  named_functions _ _ [] = [] |
+  named_functions s k (x # xs) =
+    (let rest = named_functions s (Suc k) xs in
+     case resolve s x of
+       Just (Declared o ss r) ⇒ (if o == Function k then (x, k, ss, r) # rest else rest)
+     | _ ⇒ rest)
+
+/// The state after `(get-model)` at offset `o`, given the s-expressions
+/// after its command word: the request for the model of the latest query
+/// on the declared constants and functions that names refer to.
+def get_model : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  get_model st o args =
+    (let s = script_scope st in
+     let cs = named_constants (script_table st) s 0 (Vector.to_list (script_constants st)) in
+     let fs = named_functions s 0 (Vector.to_list (script_functions st)) in
+     request_on_latest (λk. ModelRequest k cs fs) st o args)
+
+/// The state after `(get-value (t…))` at offset `o`, given the
+/// s-expressions after its command word: the terms `t…` in the global
+/// frame, and the request for their values in the model of the latest
+/// query.
+def get_value : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  get_value st o args =
+    (case args of
+       [Compound _ es] ⇒
+         Sum.map identity (λ(st', vs). record_request st' (ValueRequest (latest_query st') vs))
+           (global_terms st es)
+     | _ ⇒ Inl (Malformed o))
+
+/// The state after a datatype declaration at offset `o` that `declaration`
+/// elaborates, given the s-expressions after its command word.
+def declare_datatypes_in : (Bytes.bytes → ℕ → scope → list sexpr → elaboration_error + scope) →
+    script_state → ℕ → list sexpr → elaboration_error + script_state where
+  declare_datatypes_in declaration st o args =
+    Sum.map identity (λs. with_script_scope s st)
+      (declaration (script (script_setting st)) o (script_scope st) args)
+
+/// Assertion levels.
+section Assertion levels
+
+/// The number of levels that `push` or `pop` at offset `o` names, given
+/// the s-expressions after its command word; one when it names none.
+def level_count : ℕ → list sexpr → elaboration_error + ℕ where
+  level_count o args =
+    (case args of
+       [] ⇒ Inr 1
+     | [Atom l] ⇒ (case Token.token l of Token.Numeral n ⇒ Inr n | _ ⇒ Inl (Malformed o))
+     | _ ⇒ Inl (Malformed o))
+
+/// The assertion level that `push` opens in the state `st`.
+def opened_level : script_state → assertion_level where
+  opened_level st =
+    AssertionLevel (global_count (script_scope st)) (Vector.size (script_assertions st))
+      (Vector.size (script_names st))
+
+/// The state after `(push n)` at offset `o`, given the s-expressions after
+/// its command word: `n` more open levels, each returning to the state in
+/// force now.
+def push_levels : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  push_levels st o args =
+    Sum.map identity (λn. with_script_levels (replicate n (opened_level st) ++ script_levels st) st)
+      (level_count o args)
+
+/// The state that closing the level `l` returns to: the assertions and
+/// their names in force when it was opened and, unless declarations are
+/// global, only the global names given by then. The facts stay.
+def close_level : script_state → assertion_level → script_state where
+  close_level st l =
+    (let s = script_scope st in
+     let s' = (if script_global_declarations st then s else restore_globals s (level_globals l)) in
+     with_script_scope s'
+       (with_script_assertions (Vector.truncate (script_assertions st) (level_assertions l))
+          (with_script_names (Vector.truncate (script_names st) (level_names l)) st)))
+
+/// The state after `(pop n)` at offset `o`, given the s-expressions after
+/// its command word: the `n` innermost levels closed, returning to the
+/// state in force when the outermost of them was opened.
+def pop_levels : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  pop_levels st o args =
+    Sum.bind (level_count o args)
+      (λn.
+         (case n of
+            Zero ⇒ Inr st
+          | Suc m ⇒
+              (case drop m (script_levels st) of
+                 l # rest ⇒ Inr (with_script_levels rest (close_level st l))
+               | [] ⇒ Inl (Unbalanced o))))
+
+/// The state after `(reset-assertions)` at offset `o`, given the
+/// s-expressions after its command word: no open level, no assertion and,
+/// unless declarations are global, no global name.
+def reset_assertions :
+    script_state → ℕ → list sexpr → elaboration_error + script_state where
+  reset_assertions st o args =
+    (case args of
+       [] ⇒ Inr (with_script_levels [] (close_level st (AssertionLevel 0 0 0)))
+     | _ ⇒ Inl (Malformed o))
+
+/// Scripts.
+section Scripts
+
+/// The state after a command at offset `o`, given the s-expressions after
+/// its command word.
+def apply_script_command : script_command → script_state → ℕ → list sexpr →
+    elaboration_error + script_state where
+  apply_script_command c st o args =
+    (case c of
+       SetLogicCommand ⇒ set_logic st o args
+     | SetInfoCommand ⇒ set_info st o args
+     | DeclareSortCommand ⇒ declare_sort st o args
+     | DefineSortCommand ⇒ define_sort st o args
+     | DeclareFunCommand ⇒ declare_fun st o args
+     | DeclareConstCommand ⇒ declare_const st o args
+     | DefineFunCommand ⇒ define_fun st o args
+     | DefineFunRecCommand ⇒ define_fun_rec st o args
+     | DefineFunsRecCommand ⇒ define_funs_rec st o args
+     | DeclareDatatypeCommand ⇒ declare_datatypes_in declare_datatype st o args
+     | DeclareDatatypesCommand ⇒ declare_datatypes_in declare_datatypes st o args
+     | AssertCommand ⇒ assert_formula st o args
+     | PushCommand ⇒ push_levels st o args
+     | PopCommand ⇒ pop_levels st o args
+     | ResetAssertionsCommand ⇒ reset_assertions st o args
+     | SetOptionCommand ⇒ set_option st o args
+     | CheckSatCommand ⇒ check_sat st o args
+     | CheckSatAssumingCommand ⇒ check_sat_assuming st o args
+     | UnsatCoreCommand ⇒ request_on_latest UnsatCoreRequest st o args
+     | UnsatAssumptionsCommand ⇒ request_on_latest UnsatAssumptionsRequest st o args
+     | EchoCommand ⇒ echo st o args
+     | ModelCommand ⇒ get_model st o args
+     | ValueCommand ⇒ get_value st o args
+     | InfoCommand ⇒ get_info st o args
+     | OptionCommand ⇒ get_option st o args
+     | ExitCommand ⇒ Inr st
+     | UnsupportedCommand ⇒ Inr (record_request st UnsupportedRequest))
+
+/// Whether a command asks for a response of its own, rather than
+/// `success`.
+def answers : script_command → bool where
+  answers c =
+    (case c of
+       CheckSatCommand ⇒ True
+     | CheckSatAssumingCommand ⇒ True
+     | UnsatCoreCommand ⇒ True
+     | UnsatAssumptionsCommand ⇒ True
+     | EchoCommand ⇒ True
+     | ModelCommand ⇒ True
+     | ValueCommand ⇒ True
+     | InfoCommand ⇒ True
+     | OptionCommand ⇒ True
+     | UnsupportedCommand ⇒ True
+     | _ ⇒ False)
+
+/// Whether the latest `set-option` of `:print-success` in a state sets it
+/// to `true`.
+def prints_success : script_state → bool where
+  prints_success st =
+    (case find (λ(y, _). y == word "print-success") (script_options st) of
+       Just (_, Atom w) ⇒ Token.is_word (script (script_setting st)) (Token.token w) (word "true")
+     | _ ⇒ False)
+
+/// The state after the command `c` succeeded in it, with the response
+/// `success` recorded when `:print-success` is true and `c` asks for no
+/// response of its own.
+def acknowledge : script_command → script_state → script_state where
+  acknowledge c st =
+    (if prints_success st && notb (answers c) then record_request st SuccessRequest else st)
+
+/// The state after the commands of a script from the state `st`, up to an
+/// `exit`, each acknowledged. Before each command, the sorts that its
+/// qualified identifiers and quantified variables write are given instances
+/// (`Logic.SMT.SMTLIB.Elaboration.Terms.Basic.instantiate_qualified`).
+fun run_script_commands : script_state → list sexpr → elaboration_error + script_state where
+  run_script_commands st [] = Inr st |
+  run_script_commands st (e # es) =
+    (case e of
+       Compound o (Atom l # args) ⇒
+         (case script_command_named (script (script_setting st)) l of
+            Just ExitCommand ⇒ Inr (acknowledge ExitCommand st)
+          | Just c ⇒
+              (let s = instantiate_qualified (script_setting st) (script_scope st) args in
+               Sum.bind (apply_script_command c (with_script_scope s st) o args)
+                 (λst'. run_script_commands (acknowledge c st') es))
+          | Nothing ⇒ Inl (Unsupported o))
+     | _ ⇒ Inl (Malformed (offset_of e)))
+
+/// The problem that the script of a setting states, with the theory
+/// symbols of the setting's vocabulary.
+def elaborate_under : setting → elaboration_error + problem where
+  elaborate_under g =
+    (case read_script (script g) of
+       Inl e ⇒ Inl (Syntax e)
+     | Inr es ⇒
+         Sum.map identity script_problem (run_script_commands (initial_script_state g) es))
+
+/// The problem that a script states, with the theory symbols of every
+/// logic.
+def elaborate_script : Bytes.bytes → elaboration_error + problem where
+  elaborate_script b = elaborate_under (setting_of b Integer)

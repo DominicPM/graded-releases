@@ -1,0 +1,760 @@
+/// Sail's loops: ranges of indices, and `while` and `until` loops bounded
+/// by a termination measure.
+///
+/// A Sail `foreach` loop runs its body over the integers from a start to a
+/// stop by a step ([`range_by`]): a positive step counts up while the index
+/// is at most the stop, a negative step counts down while it is at least the
+/// stop, and a zero step gives no indices at all. The loop itself is
+/// [`for_each`] over that range.
+///
+/// A `while` or `until` loop carries its variables from one iteration to the
+/// next and comes with a termination measure on them. The measure of the
+/// initial variables bounds the iterations. A `while` loop whose measure is
+/// `n ≥ 0` may test its condition `n + 1` times, and so complete at most `n`
+/// iterations; an `until` loop may run its body `n + 1` times; either faults
+/// if it would need more ([`while_loop`], [`until_loop`]). A negative measure
+/// faults at once ([`while_loop_negative`]). These are the semantics of
+/// Sail's Coq library. Its Lem library instead allows `|n + 1|` iterations,
+/// which agrees for every measure except a negative one below `-1`; a Sail
+/// specification whose measure is negative has already broken its own
+/// termination argument, so the fault records that rather than guessing an
+/// iteration count. Within its bound a loop unfolds one iteration at a time
+/// ([`bounded_while`], [`bounded_until`]).
+///
+/// Each loop has an invariant rule. A `foreach` loop carries an invariant on
+/// its index from the start of the range to the first index past it
+/// ([`wp_for_each_range_by`]). A `while` or `until` loop carries an invariant
+/// on its variables, and each iteration that continues the loop must start
+/// with a positive measure and decrease it, so a loop whose measure starts
+/// nonnegative never reaches its fault ([`wp_while_loop`], [`wp_until_loop`]);
+/// one whose measure starts negative satisfies a postcondition exactly where
+/// its fault does ([`wp_while_loop_negative`], [`wp_until_loop_negative`]).
+///
+/// A loop or recursion without effects is instead a recursive function, which
+/// terminates by its measure in the order [`measured`]: a state lies below
+/// another when its measure, counted from `-1` upwards as a natural number,
+/// is smaller. Each iteration or recursive call must start at a nonnegative
+/// measure and decrease it ([`measured_decrease`]); a measure that is negative
+/// only where the loop has stopped imposes nothing, so the function agrees
+/// with the loop wherever the loop ends.
+theory Language.Sail.Loop where
+
+import Algebra.Group.Basic
+import Algebra.Monoid
+import Algebra.OrderedSemiring
+open import Algebra.Ring.Absolute
+import Algebra.Ring.Basic
+import Algebra.Ring.Ordered
+import Algebra.Semiring
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+import Arithmetic.Integer.Discrete
+open import Arithmetic.Integer.Order
+import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.WellFounded
+open import Computability.Imperative.Basic
+open import Computability.Imperative.Hoare
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Function.Basic
+open import Language.Sail.Basic
+open import Language.Sail.Sequential
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+section Ranges
+
+/// Whether a range by `step` still includes `start` on its way to `stop`: a
+/// positive step reaches every index up to the stop, a negative step every
+/// index down to it, and a zero step none.
+def in_range : ℤ → ℤ → ℤ → bool where
+  in_range start stop step = ((0 <? step && start ≤? stop) || (step <? 0 && stop ≤? start))
+
+/// A step within the range brings the index closer to the stop, measured
+/// with one more step beyond it.
+lemma in_range_step:
+  assumes inside: in_range start stop step = True
+    shows magnitude (stop - (start + step) + step) < magnitude (stop - start + step)
+proof -
+  have (0 < step ∧ start ≤ stop) ∨ (step < 0 ∧ stop ≤ start)
+    using inside
+    by (auto simp: in_range.def)
+  then have |stop - (start + step) + step| < |stop - start + step|
+    by omega
+  then show ?thesis
+    by (simp flip: of_nat_magnitude)
+qed
+
+/// The indices of a Sail `foreach` loop from `start` to `stop` by `step`, in
+/// the order the loop visits them.
+fun range_by : ℤ → ℤ → ℤ → list ℤ where
+  range_by start stop step =
+    (if in_range start stop step then start # range_by (start + step) stop step else [])
+termination relation (measure (λ(start, stop, step). magnitude (stop - start + step)))
+by (auto intro: measure_well_founded in_range_step)
+
+/// A range that includes its start continues from the next index.
+lemma range_by_in_range:
+  assumes inside: in_range start stop step = True
+    shows range_by start stop step = start # range_by (start + step) stop step
+proof -
+  have range_by start stop step =
+      (if in_range start stop step then start # range_by (start + step) stop step else [])
+    by (rule range_by.equations)
+  then show ?thesis
+    using inside
+    by simp
+qed
+
+/// A range that has passed its stop is empty.
+lemma range_by_out_of_range:
+  assumes outside: in_range start stop step = False
+    shows range_by start stop step = []
+proof -
+  have range_by start stop step =
+      (if in_range start stop step then start # range_by (start + step) stop step else [])
+    by (rule range_by.equations)
+  then show ?thesis
+    using outside
+    by simp
+qed
+
+/// A range by a zero step is empty.
+lemma range_by_zero_step [simp]:
+  shows range_by start stop 0 = []
+proof -
+  have in_range start stop 0 = False
+    by (simp add: in_range.def)
+  then show ?thesis
+    by (rule range_by_out_of_range)
+qed
+
+/// A `foreach` loop over a range establishes its postcondition from an
+/// invariant on the index: each iteration whose index lies in the range
+/// takes the invariant at that index to the invariant at the next one, and
+/// the invariant at the first index past the range gives the postcondition.
+lemma wp_for_each_range_by:
+    fixes H : relation (request μ ε) (response φ)
+      and body : ℤ → β → sail σ μ ε φ ξ β
+      and invariant : ℤ → β → set σ
+  assumes iteration: ∀index carried. in_range index stop step = True ⇒
+            invariant index carried ⊆ wp H (body index carried) (invariant (index + step)) R E
+      and finish: ∀index carried. in_range index stop step = False ⇒ invariant index carried ⊆ Q carried
+    shows invariant start carried ⊆ wp H (for_each (range_by start stop step) carried body) Q R E
+proof -
+  have visits: ∀index initial. indices = range_by index stop step ⇒
+      invariant index initial ⊆ wp H (for_each indices initial body) Q R E for indices
+  proof (induct indices)
+    case Nil
+    have outside: in_range index stop step = False
+      using Nil.prems range_by_in_range
+      by (cases in_range index stop step) auto
+    have invariant index initial ⊆ Q initial
+      using finish outside
+      by blast
+    then show ?case
+      by (simp add: wp_pure)
+  next
+    case (Cons x rest)
+    show ?case
+    proof
+      fix index : ℤ
+      show ∀initial. x # rest = range_by index stop step ⇒
+          invariant index initial ⊆ wp H (for_each (x # rest) initial body) Q R E
+      proof
+        fix initial : β
+        show x # rest = range_by index stop step ⇒
+            invariant index initial ⊆ wp H (for_each (x # rest) initial body) Q R E
+        proof
+          assume visited: x # rest = range_by index stop step
+          have inside: in_range index stop step = True
+            using visited range_by_out_of_range
+            by (cases in_range index stop step) auto
+          have unfolded: range_by index stop step = index # range_by (index + step) stop step
+            using inside
+            by (rule range_by_in_range)
+          have first: x = index
+            using visited unfolded
+            by simp
+          have following: rest = range_by (index + step) stop step
+            using visited unfolded
+            by simp
+          have entry: invariant index initial ⊆ wp H (body index initial) (invariant (index + step)) R E
+            using iteration inside
+            by blast
+          have later: ∀next. invariant (index + step) next ⊆ wp H (for_each rest next body) Q R E
+            using Cons.hyps following
+            by blast
+          have wp H (body index initial) (invariant (index + step)) R E ⊆
+              wp H (body index initial) (λnext. wp H (for_each rest next body) Q R E) R E
+            by (rule wp_mono) (auto simp: later)
+          then have combined: invariant index initial ⊆
+              wp H (body index initial) (λnext. wp H (for_each rest next body) Q R E) R E
+            using entry
+            by (blast intro: subset_trans)
+          show invariant index initial ⊆ wp H (for_each (x # rest) initial body) Q R E
+            by (simp add: wp_bind first combined)
+        qed
+      qed
+    qed
+  qed
+  then show ?thesis
+    by blast
+qed
+
+section Bounded loops
+
+/// A `while` loop allowed at most `limit` tests of its condition: while the
+/// condition holds, run the body on the loop's variables and test again;
+/// when the limit is reached, fault.
+fun bounded_while : ℕ → β → (β → sail σ μ ε φ ξ bool) → (β → sail σ μ ε φ ξ β) →
+    sail σ μ ε φ ξ β where
+  bounded_while Zero vars cond body = fail () |
+  bounded_while (Suc limit) vars cond body =
+    (let continues ← cond vars in
+     if continues then (let updated ← body vars in bounded_while limit updated cond body) else pure vars)
+
+/// An `until` loop allowed at most `limit` runs of its body: run the body
+/// on the loop's variables and stop once the condition holds of the result;
+/// when the limit is reached, fault.
+fun bounded_until : ℕ → β → (β → sail σ μ ε φ ξ bool) → (β → sail σ μ ε φ ξ β) →
+    sail σ μ ε φ ξ β where
+  bounded_until Zero vars cond body = fail () |
+  bounded_until (Suc limit) vars cond body =
+    (let updated ← body vars in
+     let finished ← cond updated in
+     if finished then pure updated else bounded_until limit updated cond body)
+
+/// Running a bounded `while` loop against memory runs each condition and
+/// body against the memory produced by the preceding iteration. A bound
+/// exhaustion remains a fault.
+lemma sequential_bounded_while:
+  fixes π : {dimension}
+    and cond : β → memory_sail σ ν π τ κ ε φ ξ bool
+    and body : β → memory_sail σ ν π τ κ ε φ ξ β
+  shows sequential (bounded_while limit vars cond body) =
+    bounded_while limit vars (sequential ∘ cond) (sequential ∘ body)
+proof -
+  have ∀vars. sequential (bounded_while limit vars cond body) =
+      bounded_while limit vars (sequential ∘ cond) (sequential ∘ body)
+    by (induct limit) (auto simp: sequential_bind sequential_if)
+  then show ?thesis
+    by auto
+qed
+
+/// Running a bounded `until` loop against memory threads the memory from
+/// every body execution into its condition and subsequent iterations.
+lemma sequential_bounded_until:
+  fixes π : {dimension}
+    and cond : β → memory_sail σ ν π τ κ ε φ ξ bool
+    and body : β → memory_sail σ ν π τ κ ε φ ξ β
+  shows sequential (bounded_until limit vars cond body) =
+    bounded_until limit vars (sequential ∘ cond) (sequential ∘ body)
+proof -
+  have ∀vars. sequential (bounded_until limit vars cond body) =
+      bounded_until limit vars (sequential ∘ cond) (sequential ∘ body)
+    by (induct limit) (auto simp: sequential_bind sequential_if)
+  then show ?thesis
+    by auto
+qed
+
+/// A Sail `while` loop with termination measure `variant`: a nonnegative
+/// measure `n` of the initial variables allows `n + 1` tests of the
+/// condition, and so at most `n` complete iterations, and a negative one
+/// faults at once.
+def while_loop : β → (β → ℤ) → (β → sail σ μ ε φ ξ bool) → (β → sail σ μ ε φ ξ β) →
+    sail σ μ ε φ ξ β where
+  while_loop vars variant cond body =
+    (if variant vars <? 0 then fail () else bounded_while (Suc (magnitude (variant vars))) vars cond body)
+
+/// A Sail `until` loop with termination measure `variant`: a nonnegative
+/// measure `n` of the initial variables allows `n + 1` runs of the body,
+/// and a negative one faults at once.
+def until_loop : β → (β → ℤ) → (β → sail σ μ ε φ ξ bool) → (β → sail σ μ ε φ ξ β) →
+    sail σ μ ε φ ξ β where
+  until_loop vars variant cond body =
+    (if variant vars <? 0 then fail () else bounded_until (Suc (magnitude (variant vars))) vars cond body)
+
+/// A measured `while` loop runs its condition and body against the threaded
+/// memory; a negative measure still faults without running either.
+lemma sequential_while_loop:
+  fixes π : {dimension}
+    and cond : β → memory_sail σ ν π τ κ ε φ ξ bool
+    and body : β → memory_sail σ ν π τ κ ε φ ξ β
+  shows sequential (while_loop vars variant cond body) =
+    while_loop vars variant (sequential ∘ cond) (sequential ∘ body)
+by (simp only: while_loop.def sequential_if sequential_fail sequential_bounded_while)
+
+/// A measured `until` loop runs its body and condition against the threaded
+/// memory; a negative measure still faults without running either.
+lemma sequential_until_loop:
+  fixes π : {dimension}
+    and cond : β → memory_sail σ ν π τ κ ε φ ξ bool
+    and body : β → memory_sail σ ν π τ κ ε φ ξ β
+  shows sequential (until_loop vars variant cond body) =
+    until_loop vars variant (sequential ∘ cond) (sequential ∘ body)
+by (simp only: until_loop.def sequential_if sequential_fail sequential_bounded_until)
+
+/// A `while` loop with a negative measure faults.
+lemma while_loop_negative:
+  assumes negative: variant vars < 0
+    shows while_loop vars variant cond body = fail ()
+proof -
+  have test: (variant vars <? 0) = True
+    using negative
+    by simp
+  show ?thesis
+    by (simp add: while_loop.def test)
+qed
+
+/// A `while` loop with a nonnegative measure `n` is bounded by `n + 1`
+/// tests of its condition.
+lemma while_loop_bounded:
+  assumes nonnegative: 0 ≤ variant vars
+    shows while_loop vars variant cond body = bounded_while (Suc (magnitude (variant vars))) vars cond body
+proof -
+  have test: (variant vars <? 0) = False
+    using nonnegative
+    by simp
+  show ?thesis
+    by (simp (no_asm) add: while_loop.def test)
+qed
+
+/// An `until` loop with a negative measure faults.
+lemma until_loop_negative:
+  assumes negative: variant vars < 0
+    shows until_loop vars variant cond body = fail ()
+proof -
+  have test: (variant vars <? 0) = True
+    using negative
+    by simp
+  show ?thesis
+    by (simp add: until_loop.def test)
+qed
+
+/// An `until` loop with a nonnegative measure `n` is bounded by `n + 1`
+/// runs of its body.
+lemma until_loop_bounded:
+  assumes nonnegative: 0 ≤ variant vars
+    shows until_loop vars variant cond body = bounded_until (Suc (magnitude (variant vars))) vars cond body
+proof -
+  have test: (variant vars <? 0) = False
+    using nonnegative
+    by simp
+  show ?thesis
+    by (simp (no_asm) add: until_loop.def test)
+qed
+
+/// A bounded `while` loop unfolds by one test of its condition: when the
+/// condition holds, the body runs and the loop continues with one fewer test.
+lemma wp_bounded_while_suc:
+  fixes H : relation (request μ ε) (response φ)
+    and cond : β → sail σ μ ε φ ξ bool
+    and body : β → sail σ μ ε φ ξ β
+  shows wp H (bounded_while (Suc limit) vars cond body) Q R E =
+    wp H (cond vars) (λcontinues. if continues
+      then wp H (body vars) (λupdated. wp H (bounded_while limit updated cond body) Q R E) R E
+      else Q vars) R E
+proof -
+  have branches: wp H (if continues then (let updated ← body vars in bounded_while limit updated cond body)
+        else pure vars) Q R E =
+      (if continues then wp H (body vars) (λupdated. wp H (bounded_while limit updated cond body) Q R E) R E
+        else Q vars) for continues
+    by (cases continues) (auto simp: wp_bind wp_pure)
+  show ?thesis
+    by (simp add: wp_bind branches)
+qed
+
+/// A bounded `until` loop unfolds by one run of its body: unless the
+/// condition then holds, the loop continues with one fewer run.
+lemma wp_bounded_until_suc:
+  fixes H : relation (request μ ε) (response φ)
+    and cond : β → sail σ μ ε φ ξ bool
+    and body : β → sail σ μ ε φ ξ β
+  shows wp H (bounded_until (Suc limit) vars cond body) Q R E =
+    wp H (body vars) (λupdated. wp H (cond updated) (λfinished. if finished
+      then Q updated
+      else wp H (bounded_until limit updated cond body) Q R E) R E) R E
+proof -
+  have branches: wp H (if finished then pure updated else bounded_until limit updated cond body) Q R E =
+      (if finished then Q updated else wp H (bounded_until limit updated cond body) Q R E)
+    for finished updated
+    by (cases finished) (auto simp: wp_pure)
+  show ?thesis
+    by (simp add: wp_bind branches)
+qed
+
+/// Weakening what a `while` loop's test must establish when the loop
+/// continues: a guard `P` and a precondition `X` of the rest of the loop
+/// may give way to any weaker precondition `Y`.
+lemma wp_while_test_mono:
+    fixes H : relation (request μ ε) (response φ)
+      and test : sail σ μ ε φ ξ bool
+  assumes continuing: X ⊆ Y
+    shows wp H test (λcontinues. if continues then {s | P ∧ s ∈ X} else Z) R E ⊆
+      wp H test (λcontinues. if continues then Y else Z) R E
+proof -
+  have narrowed: {s | P ∧ s ∈ X} ⊆ Y
+    using continuing
+    by auto
+  show ?thesis
+    by (rule wp_mono) (auto simp: if_distrib narrowed)
+qed
+
+/// Weakening what an `until` loop's test must establish when the loop
+/// continues.
+lemma wp_until_test_mono:
+    fixes H : relation (request μ ε) (response φ)
+      and test : sail σ μ ε φ ξ bool
+  assumes continuing: X ⊆ Y
+    shows wp H test (λfinished. if finished then Z else X) R E ⊆ wp H test (λfinished. if finished then Z else Y) R E
+by (rule wp_mono) (auto simp: if_distrib continuing)
+
+/// The invariant rule for a bounded `while` loop. Each test of the
+/// condition from the invariant either ends the loop in the postcondition
+/// or, with the measure still positive, leads to a run of the body that
+/// restores the invariant and decreases the measure. Then a loop whose
+/// measure starts at most `limit` establishes the postcondition within
+/// `limit + 1` tests, without reaching the fault at the bound.
+lemma wp_bounded_while:
+    fixes H : relation (request μ ε) (response φ)
+      and cond : β → sail σ μ ε φ ξ bool
+      and body : β → sail σ μ ε φ ξ β
+      and variant : β → ℤ
+      and invariant : β → set σ
+  assumes step: ∀vars. invariant vars ⊆ wp H (cond vars) (λcontinues. if continues
+            then {s | 0 < variant vars ∧
+              s ∈ wp H (body vars) (λupdated. {t | variant updated < variant vars ∧ t ∈ invariant updated}) R E}
+            else Q vars) R E
+    shows ∀vars. variant vars ≤ of_nat limit ⇒ invariant vars ⊆ wp H (bounded_while (Suc limit) vars cond body) Q R E
+proof (induct limit)
+  case Zero
+  have entry: invariant vars ⊆ wp H (cond vars) (λcontinues. if continues
+      then {s | 0 < variant vars ∧
+        s ∈ wp H (body vars) (λupdated. {t | variant updated < variant vars ∧ t ∈ invariant updated}) R E}
+      else Q vars) R E
+    using step
+    by blast
+  have bound: variant vars ≤ 0
+    using Zero.prems
+    by simp
+  have exhausted: ¬0 < variant vars
+    using bound
+    by omega
+  have weaker: wp H (cond vars) (λcontinues. if continues
+      then {s | 0 < variant vars ∧
+        s ∈ wp H (body vars) (λupdated. {t | variant updated < variant vars ∧ t ∈ invariant updated}) R E}
+      else Q vars) R E ⊆
+    wp H (cond vars) (λcontinues. if continues
+      then wp H (body vars) (λupdated. wp H (bounded_while Zero updated cond body) Q R E) R E
+      else Q vars) R E
+    by (rule wp_mono) (auto simp: if_distrib exhausted)
+  have invariant vars ⊆ wp H (cond vars) (λcontinues. if continues
+      then wp H (body vars) (λupdated. wp H (bounded_while Zero updated cond body) Q R E) R E
+      else Q vars) R E
+    using entry weaker
+    by (rule subset_trans)
+  then show ?case
+    by (simp only: wp_bounded_while_suc)
+next
+  case (Suc remaining)
+  show ?case
+  proof
+    fix vars : β
+    show variant vars ≤ of_nat (Suc remaining) ⇒
+        invariant vars ⊆ wp H (bounded_while (Suc (Suc remaining)) vars cond body) Q R E
+    proof
+      assume within: variant vars ≤ of_nat (Suc remaining)
+      have entry: invariant vars ⊆ wp H (cond vars) (λcontinues. if continues
+          then {s | 0 < variant vars ∧
+            s ∈ wp H (body vars) (λupdated. {t | variant updated < variant vars ∧ t ∈ invariant updated}) R E}
+          else Q vars) R E
+        using step
+        by blast
+      have bound: variant vars ≤ of_nat remaining + 1
+        using within
+        by (simp only: of_nat_suc)
+      have shrink: variant updated < variant vars ⇒ variant updated ≤ of_nat remaining for updated
+        using bound
+        by omega
+      have descent: {t | variant updated < variant vars ∧ t ∈ invariant updated} ⊆
+          wp H (bounded_while (Suc remaining) updated cond body) Q R E for updated
+      proof -
+        have variant updated < variant vars ⇒
+            invariant updated ⊆ wp H (bounded_while (Suc remaining) updated cond body) Q R E
+          using Suc.hyps shrink
+          by blast
+        then show ?thesis
+          by auto
+      qed
+      have inner: wp H (body vars) (λupdated. {t | variant updated < variant vars ∧ t ∈ invariant updated}) R E ⊆
+          wp H (body vars) (λupdated. wp H (bounded_while (Suc remaining) updated cond body) Q R E) R E
+        using descent
+        by (rule wp_mono) auto
+      have weaker: wp H (cond vars) (λcontinues. if continues
+          then {s | 0 < variant vars ∧
+            s ∈ wp H (body vars) (λupdated. {t | variant updated < variant vars ∧ t ∈ invariant updated}) R E}
+          else Q vars) R E ⊆
+        wp H (cond vars) (λcontinues. if continues
+          then wp H (body vars) (λupdated. wp H (bounded_while (Suc remaining) updated cond body) Q R E) R E
+          else Q vars) R E
+        using inner
+        by (rule wp_while_test_mono)
+      have invariant vars ⊆ wp H (cond vars) (λcontinues. if continues
+          then wp H (body vars) (λupdated. wp H (bounded_while (Suc remaining) updated cond body) Q R E) R E
+          else Q vars) R E
+        using entry weaker
+        by (rule subset_trans)
+      then show invariant vars ⊆ wp H (bounded_while (Suc (Suc remaining)) vars cond body) Q R E
+        by (simp only: wp_bounded_while_suc)
+    qed
+  qed
+qed
+
+/// The invariant rule for a bounded `until` loop. Each run of the body from
+/// the invariant, followed by the test, either ends the loop in the
+/// postcondition or, with the measure positive before the run, restores the
+/// invariant and decreases the measure. Then a loop whose measure starts at
+/// most `limit` establishes the postcondition within `limit + 1` runs.
+lemma wp_bounded_until:
+    fixes H : relation (request μ ε) (response φ)
+      and cond : β → sail σ μ ε φ ξ bool
+      and body : β → sail σ μ ε φ ξ β
+      and variant : β → ℤ
+      and invariant : β → set σ
+  assumes step: ∀vars. invariant vars ⊆ wp H (body vars) (λupdated. wp H (cond updated) (λfinished. if finished
+            then Q updated
+            else {s | 0 < variant vars ∧ variant updated < variant vars ∧ s ∈ invariant updated}) R E) R E
+    shows ∀vars. variant vars ≤ of_nat limit ⇒ invariant vars ⊆ wp H (bounded_until (Suc limit) vars cond body) Q R E
+proof (induct limit)
+  case Zero
+  have entry: invariant vars ⊆ wp H (body vars) (λupdated. wp H (cond updated) (λfinished. if finished
+      then Q updated
+      else {s | 0 < variant vars ∧ variant updated < variant vars ∧ s ∈ invariant updated}) R E) R E
+    using step
+    by blast
+  have bound: variant vars ≤ 0
+    using Zero.prems
+    by simp
+  have exhausted: ¬0 < variant vars
+    using bound
+    by omega
+  have weaker: wp H (body vars) (λupdated. wp H (cond updated) (λfinished. if finished
+      then Q updated
+      else {s | 0 < variant vars ∧ variant updated < variant vars ∧ s ∈ invariant updated}) R E) R E ⊆
+    wp H (body vars) (λupdated. wp H (cond updated) (λfinished. if finished
+      then Q updated
+      else wp H (bounded_until Zero updated cond body) Q R E) R E) R E
+    by (rule wp_mono) (auto intro: wp_mono simp: if_distrib exhausted)
+  have invariant vars ⊆ wp H (body vars) (λupdated. wp H (cond updated) (λfinished. if finished
+      then Q updated
+      else wp H (bounded_until Zero updated cond body) Q R E) R E) R E
+    using entry weaker
+    by (rule subset_trans)
+  then show ?case
+    by (simp only: wp_bounded_until_suc)
+next
+  case (Suc remaining)
+  show ?case
+  proof
+    fix vars : β
+    show variant vars ≤ of_nat (Suc remaining) ⇒
+        invariant vars ⊆ wp H (bounded_until (Suc (Suc remaining)) vars cond body) Q R E
+    proof
+      assume within: variant vars ≤ of_nat (Suc remaining)
+      have entry: invariant vars ⊆ wp H (body vars) (λupdated. wp H (cond updated) (λfinished. if finished
+          then Q updated
+          else {s | 0 < variant vars ∧ variant updated < variant vars ∧ s ∈ invariant updated}) R E) R E
+        using step
+        by blast
+      have bound: variant vars ≤ of_nat remaining + 1
+        using within
+        by (simp only: of_nat_suc)
+      have shrink: variant updated < variant vars ⇒ variant updated ≤ of_nat remaining for updated
+        using bound
+        by omega
+      have descent: {s | 0 < variant vars ∧ variant updated < variant vars ∧ s ∈ invariant updated} ⊆
+          wp H (bounded_until (Suc remaining) updated cond body) Q R E for updated
+      proof -
+        have variant updated < variant vars ⇒
+            invariant updated ⊆ wp H (bounded_until (Suc remaining) updated cond body) Q R E
+          using Suc.hyps shrink
+          by blast
+        then show ?thesis
+          by auto
+      qed
+      have tested: wp H (cond updated) (λfinished. if finished
+            then Q updated
+            else {s | 0 < variant vars ∧ variant updated < variant vars ∧ s ∈ invariant updated}) R E ⊆
+          wp H (cond updated) (λfinished. if finished
+            then Q updated
+            else wp H (bounded_until (Suc remaining) updated cond body) Q R E) R E for updated
+        using descent
+        by (rule wp_until_test_mono)
+      have weaker: wp H (body vars) (λupdated. wp H (cond updated) (λfinished. if finished
+          then Q updated
+          else {s | 0 < variant vars ∧ variant updated < variant vars ∧ s ∈ invariant updated}) R E) R E ⊆
+        wp H (body vars) (λupdated. wp H (cond updated) (λfinished. if finished
+          then Q updated
+          else wp H (bounded_until (Suc remaining) updated cond body) Q R E) R E) R E
+        using tested
+        by (rule wp_mono) auto
+      have invariant vars ⊆ wp H (body vars) (λupdated. wp H (cond updated) (λfinished. if finished
+          then Q updated
+          else wp H (bounded_until (Suc remaining) updated cond body) Q R E) R E) R E
+        using entry weaker
+        by (rule subset_trans)
+      then show invariant vars ⊆ wp H (bounded_until (Suc (Suc remaining)) vars cond body) Q R E
+        by (simp only: wp_bounded_until_suc)
+    qed
+  qed
+qed
+
+/// The invariant rule for a Sail `while` loop with a nonnegative measure:
+/// as for [`wp_bounded_while`], every test of the condition that continues
+/// the loop needs a positive measure and every run of the body decreases
+/// it, so the loop never reaches the fault at its bound.
+lemma wp_while_loop:
+    fixes H : relation (request μ ε) (response φ)
+      and cond : β → sail σ μ ε φ ξ bool
+      and body : β → sail σ μ ε φ ξ β
+      and variant : β → ℤ
+      and invariant : β → set σ
+  assumes step: ∀vars. invariant vars ⊆ wp H (cond vars) (λcontinues. if continues
+            then {s | 0 < variant vars ∧
+              s ∈ wp H (body vars) (λupdated. {t | variant updated < variant vars ∧ t ∈ invariant updated}) R E}
+            else Q vars) R E
+      and nonnegative: 0 ≤ variant vars
+    shows invariant vars ⊆ wp H (while_loop vars variant cond body) Q R E
+proof -
+  have below: variant vars ≤ |variant vars|
+    by omega
+  have bounded: variant vars ≤ of_nat (magnitude (variant vars))
+    by (simp add: of_nat_magnitude below)
+  have invariant vars ⊆ wp H (bounded_while (Suc (magnitude (variant vars))) vars cond body) Q R E
+    using wp_bounded_while[OF step] bounded
+    by blast
+  then show ?thesis
+    by (simp only: while_loop_bounded[OF nonnegative])
+qed
+
+/// A measured `while` loop run against memory satisfies a postcondition when
+/// the invariant over the full configuration is preserved by each sequential
+/// iteration and the variant decreases. Exception and fault postconditions
+/// remain explicit for the condition and body.
+lemma wp_sequential_while_loop:
+    fixes π : {dimension}
+      and H : relation (memory_request ν π τ κ ε) (response φ)
+      and cond : β → memory_sail σ ν π τ κ ε φ ξ bool
+      and body : β → memory_sail σ ν π τ κ ε φ ξ β
+      and variant : β → ℤ
+      and invariant : β → set (σ × memory π)
+  assumes step: ∀vars. invariant vars ⊆ wp H (sequential (cond vars)) (λcontinues. if continues
+            then {s | 0 < variant vars ∧
+              s ∈ wp H (sequential (body vars)) (λupdated. {t | variant updated < variant vars ∧
+                t ∈ invariant updated}) R E}
+            else Q vars) R E
+      and nonnegative: 0 ≤ variant vars
+    shows invariant vars ⊆ wp H (sequential (while_loop vars variant cond body)) Q R E
+proof -
+  have invariant vars ⊆ wp H
+      (while_loop vars variant (sequential ∘ cond) (sequential ∘ body)) Q R E
+    by (rule wp_while_loop; simp add: step nonnegative)
+  then show ?thesis
+    by (simp only: sequential_while_loop)
+qed
+
+/// A `while` loop with a negative measure satisfies a postcondition exactly
+/// where its fault does.
+lemma wp_while_loop_negative:
+    fixes H : relation (request μ ε) (response φ)
+  assumes negative: variant vars < 0
+    shows wp H (while_loop vars variant cond body : sail σ μ ε φ ξ β) Q R E = E ()
+by (simp add: while_loop_negative[OF negative] wp_fail)
+
+/// The invariant rule for a Sail `until` loop with a nonnegative measure:
+/// as for [`wp_bounded_until`], every run of the body that continues the
+/// loop starts with a positive measure and decreases it, so the loop never
+/// reaches the fault at its bound.
+lemma wp_until_loop:
+    fixes H : relation (request μ ε) (response φ)
+      and cond : β → sail σ μ ε φ ξ bool
+      and body : β → sail σ μ ε φ ξ β
+      and variant : β → ℤ
+      and invariant : β → set σ
+  assumes step: ∀vars. invariant vars ⊆ wp H (body vars) (λupdated. wp H (cond updated) (λfinished. if finished
+            then Q updated
+            else {s | 0 < variant vars ∧ variant updated < variant vars ∧ s ∈ invariant updated}) R E) R E
+      and nonnegative: 0 ≤ variant vars
+    shows invariant vars ⊆ wp H (until_loop vars variant cond body) Q R E
+proof -
+  have below: variant vars ≤ |variant vars|
+    by omega
+  have bounded: variant vars ≤ of_nat (magnitude (variant vars))
+    by (simp add: of_nat_magnitude below)
+  have invariant vars ⊆ wp H (bounded_until (Suc (magnitude (variant vars))) vars cond body) Q R E
+    using wp_bounded_until[OF step] bounded
+    by blast
+  then show ?thesis
+    by (simp only: until_loop_bounded[OF nonnegative])
+qed
+
+/// An `until` loop with a negative measure satisfies a postcondition
+/// exactly where its fault does.
+lemma wp_until_loop_negative:
+    fixes H : relation (request μ ε) (response φ)
+  assumes negative: variant vars < 0
+    shows wp H (until_loop vars variant cond body : sail σ μ ε φ ξ β) Q R E = E ()
+by (simp add: until_loop_negative[OF negative] wp_fail)
+
+section Measured recursion
+
+/// The order in which a Sail termination measure `variant` decreases: a state
+/// lies below another when its measure, counted from `-1` upwards as the
+/// natural number `natural_part (variant s + 1)`, is smaller. This is the
+/// count of the tests of a `while` loop's condition that the measure allows.
+def measured : (β → ℤ) → relation β β where
+  measured variant = measure (λs. natural_part (variant s + 1))
+
+/// A termination measure orders the states well.
+lemma measured_well_founded [simp]:
+  shows well_founded (measured variant)
+by (simp add: measured.def)
+
+/// A step from a state of nonnegative measure to one of smaller measure
+/// descends in the measured order. The smaller measure may be negative, as
+/// the measure of a loop's last state often is.
+lemma measured_decrease:
+  assumes nonnegative: 0 ≤ variant s
+      and decreases: variant t < variant s
+    shows measured variant t s
+proof -
+  have positive: 0 ≤ variant s + 1
+    using nonnegative
+    by arith
+  have above: of_nat (natural_part (variant s + 1)) = variant s + 1
+    by (simp only: natural_part_of_nonneg[OF positive] magnitude_of_nonneg[OF positive])
+  have of_nat (natural_part (variant t + 1)) < of_nat (natural_part (variant s + 1))
+  proof (cases 0 ≤ variant t + 1)
+    case True
+    have of_nat (natural_part (variant t + 1)) = variant t + 1
+      by (simp only: natural_part_of_nonneg[OF True] magnitude_of_nonneg[OF True])
+    then show ?thesis
+      using above decreases
+      by arith
+  next
+    case False
+    have nonpositive: variant t + 1 ≤ 0
+      using False
+      by arith
+    have of_nat (natural_part (variant t + 1)) = 0
+      by (simp add: natural_part_of_nonpos[OF nonpositive])
+    then show ?thesis
+      using above nonnegative
+      by arith
+  qed
+  then show ?thesis
+    by (simp add: measured.def)
+qed

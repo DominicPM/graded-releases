@@ -1,0 +1,298 @@
+/// Assertions: the formulas that an SMT-LIB script asserts, and the
+/// quantified facts that they cite.
+///
+/// An assertion `(assert t)` adds the node of the formula `t`
+/// ([`assert_formula`]). A formula annotated as a whole,
+/// `(! t … :named n …)`, also names the assertion `n`, so that an unsat
+/// core can name it ([`assertion_name`]). An assertion whose formula begins
+/// with quantifiers cites a fact to the engine instead
+/// (`Logic.SMT.Quantifiers.Fact`). The engine's refutations take the cited
+/// facts as hypotheses and assert only their atoms, so quantifiers are
+/// elaborated only in the prefix of an assertion. [`read_prefix`] reads
+/// that prefix through annotations, negations and quantifiers, and keeps
+/// track of the polarity:
+///
+/// - `forall` in positive position, and `exists` in negative position,
+///   bind universal variables: the nodes `Bound i` of their sorts,
+///   numbered in binder order.
+/// - `exists` in positive position, before every universal variable,
+///   binds fresh constants of the table. A refutation for every value of
+///   the constants refutes the existential formula, so nothing is chosen.
+///
+/// An existential variable after a universal one would need a Skolem
+/// function, and so a choice principle, and a negated universal formula
+/// would need classical logic to give an existential one, so such a
+/// quantifier ends the prefix. A quantifier further within the formula
+/// that binds universally where it occurs is elaborated in place
+/// (`Logic.SMT.SMTLIB.Elaboration.Terms.Machine.quantify`). Within the
+/// matrix of the assertion's fact it adds its variables to the fact's, and
+/// an `exists` in positive position over bit-vector and Boolean variables,
+/// such as one that ends the prefix, adds its variables to the fact's
+/// witness variables, which each instance of the fact eliminates at fresh
+/// constants (`Logic.SMT.SMTLIB.Elaboration.Terms.Machine.witnessing`).
+/// Elsewhere a `forall` in positive or mixed position cites a fact of its
+/// own, numbered before the assertion's, and so does a `forall` in
+/// negative position over bit-vector variables whose body meets no
+/// quantifier (`Logic.SMT.SMTLIB.Elaboration.Terms.Machine.refutable`), such
+/// as a negated goal. Any other quantifier in positive or negative position
+/// is weakened to $\top$ or $\bot$, and the assertion is recorded with the
+/// offsets of its weakened quantifiers and of its mixed and negative
+/// citations ([`record_weakening`]), so that its queries claim no model.
+///
+/// A prefix with universal variables whose body applies a definition with
+/// a quantifier in its body is not taken ([`takes_prefix`]): each
+/// application elaborates a definition's body in mixed polarity, and
+/// within the fact's matrix such a quantifier is outside the fragment. The
+/// formula is then elaborated as a whole, where its leading quantifiers
+/// are weakened.
+///
+/// The body after the prefix is elaborated with the variables bound, and is
+/// negated in negative position ([`assert_prefixed`]). With universal
+/// variables, it is the matrix of the next fact (the fact numbered `k`
+/// sits at position `k`), and the assertion is the fact's atom
+/// `Quantifier k`. Without them, the body itself is the assertion. Names
+/// that a quantified formula gives with `:named` are not bound, since they
+/// may name terms over its bound variables, but a name of the whole
+/// assertion still names the fact's atom. Its `:pattern` annotations are
+/// ignored, because the engine chooses the triggers of each fact.
+theory Logic.SMT.SMTLIB.Elaboration.Assertions where
+
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.Sum.Basic as Sum
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.Quantifiers.Fact as Facts
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Commands
+open import Logic.SMT.SMTLIB.Elaboration.Scope
+open import Logic.SMT.SMTLIB.Elaboration.Sorts
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Terms.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Terms.Machine
+open import Logic.SMT.SMTLIB.SExpression
+import Logic.SMT.SMTLIB.Token as Token
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Prefixes.
+section Prefixes
+
+/// The quantifier prefix of an asserted formula, as far as it has been
+/// read.
+structure quantifier_prefix = QuantifierPrefix
+  /// The names and sorts of the existential variables, in order.
+  existential_variables : list (list ℕ × sort),
+  /// The names and sorts of the universal variables, in order.
+  universal_variables : list (list ℕ × sort),
+  /// Whether the rest of the formula is in positive position.
+  positive_position : bool,
+  /// The rest of the formula.
+  prefix_rest : sexpr
+
+/// Whether a prefix binds a variable.
+def binds_variables : quantifier_prefix → bool where
+  binds_variables q =
+    (case (existential_variables q, universal_variables q) of ([], []) ⇒ False | _ ⇒ True)
+
+/// Whether a token is the symbol `not` of the core theory, unshadowed by
+/// the scope.
+def is_negation : Bytes.bytes → scope → Token.token → bool where
+  is_negation b s t =
+    (case symbol_name_of b t of
+       Just x ⇒ x == word "not" && notb (is_bound s x)
+     | Nothing ⇒ False)
+
+/// The prefix after a quantifier that binds the variables `vs` over `body`
+/// and is a `forall` exactly when `universal` holds, if the prefix can take
+/// it.
+def extend_prefix : quantifier_prefix → bool → list (list ℕ × sort) → sexpr →
+    maybe quantifier_prefix where
+  extend_prefix q universal vs body =
+    (let es = existential_variables q in
+     let us = universal_variables q in
+     let p = positive_position q in
+     case (universal, p, us) of
+       (True, True, _) ⇒ Just (QuantifierPrefix es (us ++ vs) p body)
+     | (False, False, _) ⇒ Just (QuantifierPrefix es (us ++ vs) p body)
+     | (False, True, []) ⇒ Just (QuantifierPrefix (es ++ vs) us p body)
+     | _ ⇒ Nothing)
+
+/// The prefix of a formula, read on from `q` in the scope `s` through at
+/// most `fuel` annotations, negations and quantifiers, with the scope
+/// after the sorts of its variables. A quantifier that the prefix cannot
+/// take ends it.
+fun read_prefix : ℕ → Bytes.bytes → scope → quantifier_prefix →
+    elaboration_error + (scope × quantifier_prefix) where
+  read_prefix Zero _ _ q = Inl (Unsupported (offset_of (prefix_rest q))) |
+  read_prefix (Suc fuel) b s q =
+    (case prefix_rest q of
+       Compound o (Atom l # args) ⇒
+         (let t = Token.token l in
+          let universal = Token.is_word b t (word "forall") in
+          if universal || Token.is_word b t (word "exists") then
+            (case args of
+               [Compound _ bindings; body] ⇒
+                 Sum.bind (sorted_variables b s bindings)
+                   (λ(s', vs).
+                      (case extend_prefix q universal vs body of
+                         Just q' ⇒ read_prefix fuel b s' q'
+                       | Nothing ⇒ Inr (s, q)))
+             | _ ⇒ Inl (Malformed o))
+          else if Token.is_word b t (word "!") then
+            (case args of
+               u # _ ⇒ read_prefix fuel b s (with_prefix_rest u q)
+             | [] ⇒ Inl (Malformed o))
+          else if is_negation b s t then
+            (case args of
+               [u] ⇒
+                 read_prefix fuel b s
+                   (with_prefix_rest u (with_positive_position (notb (positive_position q)) q))
+             | _ ⇒ Inr (s, q))
+          else Inr (s, q))
+     | _ ⇒ Inr (s, q))
+
+/// Variables.
+section Variables
+
+/// Bind each existential variable, in order, to a fresh constant of its
+/// sort in the global frame.
+fun bind_existentials : table → scope → list (list ℕ × sort) → table × scope where
+  bind_existentials t s [] = (t, s) |
+  bind_existentials t s ((x, a) # vs) =
+    (let (t', v) = fresh_constant t a in bind_existentials t' (bind_symbol s x (Local 0 v)) vs)
+
+/// Assertions.
+section Assertions
+
+/// The state with the node `v` of the table `t` asserted.
+def assert_node : script_state → table → ℕ → script_state where
+  assert_node st t v =
+    with_script_assertions (Vector.push (script_assertions st) v) (with_script_table t st)
+
+/// The state with the facts `fs` recorded in order, each the sorts of the
+/// universal variables of a fact, its matrix, a Boolean node, and the sorts
+/// of its witness variables, numbered on from the facts recorded before.
+def record_facts : script_state → list (list sort × ℕ × list sort) → script_state where
+  record_facts st fs =
+    (let push = (λcs (ss, m, rs). Vector.push cs (Facts.Fact (Vector.size cs) ss m rs)) in
+     with_script_facts (foldl push (script_facts st) fs) st)
+
+/// The state with the next fact cited, whose universal variables have the
+/// sorts `ss`, whose matrix is the Boolean node `m` of the table `t` and
+/// whose witness variables have the sorts `rs`, and with the fact's atom
+/// asserted.
+def cite_fact : script_state → table → list sort → ℕ → list sort → script_state where
+  cite_fact st t ss m rs =
+    (let (t', atom) = make_node t (Quantifier (Vector.size (script_facts st))) [] Boolean in
+     assert_node (record_facts st [(ss, m, rs)]) t' atom)
+
+/// The state with its latest assertion recorded as weakened at the
+/// quantifiers at the offsets `ws`, if there are any.
+def record_weakening : script_state → list ℕ → script_state where
+  record_weakening st ws =
+    (case (ws, Vector.last (script_assertions st)) of
+       (_ # _, Just v) ⇒ with_script_weakened ((v, ws) # script_weakened st) st
+     | _ ⇒ st)
+
+/// The state after asserting the formula `m` of the table `t`, whose
+/// quantifiers the binders `q` describe at the end of its elaboration: the
+/// facts they cited are recorded, within a fact the formula is that fact's
+/// matrix, and is cited as well, and the quantifiers they weakened are
+/// recorded.
+def assert_closed : script_state → table → ℕ → binders → script_state where
+  assert_closed st t m q =
+    (let st' = record_facts st (cited_facts q) in
+     let asserted =
+       (case q of Within _ _ ss rs _ ⇒ cite_fact st' t ss m rs | _ ⇒ assert_node st' t m) in
+     record_weakening asserted (weakened_quantifiers q))
+
+/// The state after asserting a formula whose prefix `q` binds variables:
+/// its existential variables are the next declared constants, and with
+/// universal variables it cites the next fact, which the quantifiers within
+/// its body that bind universally join. Without them, those quantifiers
+/// cite facts of their own.
+def assert_prefixed : script_state → quantifier_prefix → elaboration_error + script_state where
+  assert_prefixed st q =
+    (let es = existential_variables q in
+     let us = universal_variables q in
+     let body = prefix_rest q in
+     let positive = positive_position q in
+     let (t1, s1) = bind_existentials (script_table st) (script_scope st) es in
+     let (t2, s2, _) = bind_universals 0 0 t1 s1 us in
+     let k = Vector.size (script_facts st) in
+     let opened =
+       (case us of [] ⇒ Citing k [] [] | _ ⇒ Within k [] (List.map (λ(_, a). a) us) [] []) in
+     let p = (if positive then Positive else Negative) in
+     Sum.bind (elaborate_formula (script_setting st) term_task_limit t2 s2 opened p body)
+       (λ(t3, _, v, closed).
+          (if sort_of t3 v == Boolean then
+             (let (t4, m) = (if positive then (t3, v) else make_node t3 Not [v] Boolean) in
+              let named = foldl (λcs (x, _). Vector.push cs x) (script_constants st) es in
+              Inr (assert_closed (with_script_constants named st) t4 m closed))
+           else Inl (NotFormula (offset_of body)))))
+
+/// Whether an asserted formula with the prefix `q`, read in the scope `s`,
+/// is elaborated after its prefix: the prefix binds a variable, and if it
+/// binds universal ones, its body, elaborated in the global frame before
+/// any other is opened, applies no definition with a quantifier in its
+/// body (`Logic.SMT.SMTLIB.Elaboration.Terms.Machine.meets_binder`).
+def takes_prefix : setting → scope → quantifier_prefix → bool where
+  takes_prefix g s q =
+    binds_variables q &&
+      (case universal_variables q of
+         [] ⇒ True
+       | _ # _ ⇒ notb (meets_binder g s 0 0 False (prefix_rest q)))
+
+/// The state after asserting the formula `e`, whose prefix, if it is taken
+/// ([`takes_prefix`]), is elaborated by [`assert_prefixed`].
+def assert_expression : script_state → sexpr → elaboration_error + script_state where
+  assert_expression st e =
+    (let b = script (script_setting st) in
+     Sum.bind (read_prefix term_task_limit b (script_scope st) (QuantifierPrefix [] [] True e))
+       (λ(s, q).
+          (let sorted = with_script_scope s st in
+           if takes_prefix (script_setting st) s q then assert_prefixed sorted q
+           else
+             (let opened = Citing (Vector.size (script_facts st)) [] [] in
+              Sum.bind
+                (elaborate_formula (script_setting st) term_task_limit (script_table st) s opened
+                   Positive e)
+                (λ(t, s', v, closed).
+                   (if sort_of t v == Boolean then
+                      Inr (assert_closed (with_script_scope s' sorted) t v closed)
+                    else Inl (NotFormula (offset_of e))))))))
+
+/// The name that an asserted formula annotated as a whole,
+/// `(! t … :named n …)`, gives the assertion, if any.
+def assertion_name : Bytes.bytes → sexpr → maybe (list ℕ) where
+  assertion_name b e =
+    (case e of
+       Compound _ (Atom l # _ # attributes) ⇒
+         (if Token.is_word b (Token.token l) (word "!") then named_attribute b attributes
+          else Nothing)
+     | _ ⇒ Nothing)
+
+/// The state with its latest assertion named `x`, when a name is given.
+def name_assertion : script_state → maybe (list ℕ) → script_state where
+  name_assertion st n =
+    (case (n, Vector.last (script_assertions st)) of
+       (Just x, Just v) ⇒ with_script_names (Vector.push (script_names st) (v, x)) st
+     | _ ⇒ st)
+
+/// The state after `(assert t)` at offset `o`, given the s-expressions
+/// after its command word: `t` must be a formula.
+def assert_formula : script_state → ℕ → list sexpr → elaboration_error + script_state where
+  assert_formula st o args =
+    (case args of
+       [e] ⇒
+         Sum.map identity (λst'. name_assertion st' (assertion_name (script (script_setting st)) e))
+           (assert_expression st e)
+     | _ ⇒ Inl (Malformed o))

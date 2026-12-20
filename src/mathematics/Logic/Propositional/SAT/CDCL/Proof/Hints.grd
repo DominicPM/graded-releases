@@ -1,0 +1,1440 @@
+/// Checking proof chains for conflicts and implications by reverse
+/// unit propagation.
+///
+/// The chain walk of [`theory@Logic.Propositional.SAT.CDCL.Analyse.Chain`]
+/// starts at a conflict or implication and enters the reason of every
+/// variable it meets that is neither kept in the derived clause nor
+/// visited, listing each reason after the reasons of its own other
+/// literals, and the unit clause of every root variable of reason `0` where
+/// it meets it. The state of the walk ([`chain_walk_state`]) is a justified
+/// chain of the entries it has finished, newest first, the clauses it has
+/// interrupted ([`open_frames`]), and analysis marks that record exactly the
+/// variables met ([`marks_met`]) and keep the derived clause
+/// ([`marks_keep_before`]). Each literal of the clause being read before
+/// the current position is covered by the chain ([`chain_covers`]): it is in
+/// the derived clause, its complement is a chain literal, or it is the
+/// literal the clause implies.
+///
+/// The clause read is the starting clause or the reason of the variable entered
+/// last, and its literals fail at variables earlier on the trail than those
+/// whose reasons are open, apart from the implied literal
+/// ([`open_clause_literals`]). Every step of the walk keeps its state
+/// ([`walk_state_skip`], [`walk_state_unit`], [`walk_state_enter`],
+/// [`walk_state_close`]): the order of the trail makes a reason's other
+/// literals false before it is listed, so that the listed literal occurs in
+/// it once and all its other literals are covered. At the end of the
+/// walk the chain and its starting clause justify the derived clause
+/// ([`walk_state_rup`]), so a successful walk lists hints along which
+/// reverse unit propagation refutes its negation ([`walk_rup`],
+/// [`chain_rup`], [`chain_start_rup`]). The unit clauses of the root variables must be in the
+/// store with the arena's live clauses, as
+/// [`theory@Logic.Propositional.SAT.CDCL.Proof.Correct`] records.
+theory Logic.Propositional.SAT.CDCL.Proof.Hints where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.List.Count as Count
+open import Data.List.Distinct
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.Implication
+open import Logic.Propositional.CNF.Proof.Propagation as Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+import Logic.Propositional.SAT.CDCL.Analyse.Chain as Chain
+import Logic.Propositional.SAT.CDCL.Analyse.Touched as Touched
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+/// The flags of the analysis.
+section Flags
+
+/// Adding the flag `visited` keeps whether a variable is kept.
+lemma has_add_visited:
+  fixes m : ℕ
+  shows has (m + visited) kept = has m kept
+proof -
+  have blocks: 2 ⋅ (2 ⋅ 4 + m div 2) + m mod 2 = m + visited
+    using reconstruction[of 2 m]
+    by (simp add: visited.def; omega)
+  have m mod 2 < 2
+    by (rule remainder_less; simp)
+  then have halved: (m + visited) div 2 = 2 ⋅ 4 + m div 2
+    using divide_characterisation[OF blocks]
+    by simp
+  show ?thesis
+    by (simp only: has.def kept.def halved add_multiple_mod)
+qed
+
+/// Adding the flag `visited` to marks without it gives marks with it.
+lemma has_add_visited_self:
+  assumes fresh: has m visited = False
+    shows has (m + visited) visited = True
+proof -
+  have blocks: visited ⋅ Suc (m div visited) + m mod visited = m + visited
+    using reconstruction[of visited m]
+    by (simp only: mul_suc; omega)
+  have m mod visited < visited
+    by (rule remainder_less; simp add: visited.def)
+  then have quotient: (m + visited) div visited = Suc (m div visited)
+    using divide_characterisation[OF blocks]
+    by simp
+  have m div visited mod 2 < 2
+    by (rule remainder_less; simp)
+  then have even: m div visited mod 2 = 0
+    using fresh
+    by (simp add: has.def; omega)
+  show ?thesis
+    using even
+    by (simp add: has.def quotient suc_mod)
+qed
+
+/// The state of the hint walk.
+section Walk states
+
+/// Vivification stops at a conflict or at the reason for one
+/// literal of the shortened clause. All other retained literals
+/// fail on different variables from the implied literal.
+def vivification_reason : solver τ γ → ℕ → list ℕ → prop where
+  vivification_reason s c ls =
+    conflicting (values s) (arena s) c ∧ (∀l. l ∈ ls ⇒ Trail.value s l = Fails) ∨
+    ∃m. m ∈ ls ∧ Trail.value s m = Holds ∧ 2 ≤ c ∧ reason_of s (variable m) = c ∧
+      ∀l. l ∈ ls ⇒ l ≠ m ⇒ Trail.value s l = Fails ∧ variable l ≠ variable m
+
+/// A predecessor is earlier than every literal that holds in the
+/// starting clause. For a conflict there are no such literals.
+def chain_predecessor : solver τ γ → ℕ → ℕ → prop where
+  chain_predecessor s c v =
+    ∀y. y ∈ Arena.literals (arena s) c ⇒ Trail.value s y = Holds ⇒
+      position_of s v < position_of s (variable y)
+
+/// A starting clause can be a conflict or a reason whose implied
+/// literal belongs to the derived clause. Every other literal fails
+/// before that implication.
+def chain_start : solver τ γ → ℕ → clause ℕ → prop where
+  chain_start s c derived =
+    c ∈ Layout.references (arena s) ∧ ¬lift (Arena.garbage (arena s) c) ∧
+    ∀x. x ∈ Arena.literals (arena s) c ⇒
+      Trail.value s x = Fails ∧ chain_predecessor s c (variable x) ∨ read_literal x ∈ derived
+
+/// Every earlier assignment also precedes the implications of the
+/// starting clause.
+lemma predecessor_earlier:
+  assumes later: chain_predecessor s c v
+      and earlier: position_of s w < position_of s v
+    shows chain_predecessor s c w
+proof -
+  have before: position_of s w < position_of s (variable y)
+      if member: y ∈ Arena.literals (arena s) c
+     and holding: Trail.value s y = Holds for y
+  proof -
+    have position_of s v < position_of s (variable y)
+      using later member holding
+      by (simp add: chain_predecessor.def)
+    then show ?thesis
+      using earlier
+      by omega
+  qed
+  show ?thesis
+    using before
+    by (auto simp: chain_predecessor.def)
+qed
+
+/// A chain **covers** the literal code `x` of the clause at `r` for a
+/// derived clause when its literal is in the derived clause, its
+/// complement is a literal of the chain, or it is the literal that the
+/// clause at `r` implies: it holds and `r` is its variable's reason.
+def chain_covers : clause ℕ → list (literal ℕ × ℕ) → solver τ γ → ℕ → ℕ → prop where
+  chain_covers derived chain s r x =
+    (read_literal x ∈ derived ∨ negate_literal (read_literal x) ∈ [fst p | p ← chain] ∨
+     Trail.value s x = Holds ∧ reason_of s (variable x) = r)
+
+/// **The open clauses of the hint walk**: the clause at `r` being read, with
+/// the frames of the clauses it interrupted and the variables whose reasons
+/// the walk entered, innermost first. Without frames the clause is the
+/// starting clause `c`. Otherwise it is the reason of the first variable, whose
+/// literal in the interrupted clause, just before the frame's position,
+/// fails; the literals of that clause before it are covered; the variable
+/// precedes the remaining ones on the trail; and the interrupted clause is
+/// open in turn.
+fun open_frames : clause ℕ → list (literal ℕ × ℕ) → solver τ γ → ℕ → ℕ → list (ℕ × ℕ) →
+    list ℕ → prop where
+  open_frames derived chain s c r [] [] = (r = c) |
+  open_frames derived chain s c r ((r1, Suc k1) # frames) (u # pivots) =
+    reason_of s u = r ∧ 2 ≤ r ∧ variable (Arena.literal (arena s) r1 k1) = u ∧
+      Trail.value s (Arena.literal (arena s) r1 k1) = Fails ∧ chain_predecessor s c u ∧
+      (∀j < k1. chain_covers derived chain s r1 (Arena.literal (arena s) r1 j)) ∧
+      (∀w. w ∈ pivots ⇒ position_of s u < position_of s w) ∧
+      open_frames derived chain s c r1 frames pivots |
+  open_frames _ _ _ _ _ _ _ = ⊥
+
+/// The analysis marks keep the derived clause: a false literal whose
+/// variable is kept is in the derived clause, and the variable of every
+/// literal of the derived clause is kept.
+def marks_keep_derived : clause ℕ → solver τ γ → Array.array ℕ → prop where
+  marks_keep_derived derived s ms =
+    (∀x. has (mark_of ms (variable x)) kept = True ⇒ Trail.value s x = Fails ⇒ read_literal x ∈ derived) ∧
+      ∀y. y ∈ derived ⇒ has (mark_of ms (literal_index y)) kept = True
+
+/// For a walk starting at an implication the marks keep the implied
+/// literal. The condition on false literals
+/// therefore concerns only variables earlier than the implication.
+def marks_keep_before : clause ℕ → solver τ γ → ℕ → Array.array ℕ → prop where
+  marks_keep_before derived s c ms =
+    (∀x. has (mark_of ms (variable x)) kept = True ⇒ Trail.value s x = Fails ⇒
+      chain_predecessor s c (variable x) ⇒ read_literal x ∈ derived) ∧
+    ∀y. y ∈ derived ⇒ has (mark_of ms (literal_index y)) kept = True
+
+/// The analysis marks record the variables `met` by the hint walk: exactly
+/// they are visited, and none of them is kept.
+def marks_met : list ℕ → Array.array ℕ → prop where
+  marks_met met ms =
+    (∀u. u ∈ met ⇔ has (mark_of ms u) visited = True) ∧ ∀u. u ∈ met ⇒ has (mark_of ms u) kept = False
+
+/// The state of the hint walk for a clause `derived` from the starting clause
+/// `c`, at literal `k` of the clause at `r`: the chain of finished entries
+/// is justified, its variables are distinct and apart from those whose
+/// reasons are open, its literals hold, exactly these variables are
+/// visited, the marks keep the derived clause and cover the variables, the
+/// literals of the clause before `k` are covered, and the frames are open.
+def chain_walk_state : clause_store → clause ℕ → solver τ γ → ℕ → ℕ → ℕ → list (ℕ × ℕ) →
+    list (literal ℕ × ℕ) → list ℕ → Array.array ℕ → prop where
+  chain_walk_state store derived s c r k frames chain pivots ms =
+    (let indices = [literal_index (fst p) | p ← chain] in
+     justified_chain store derived chain ∧ distinct indices ∧ (∀w. w ∈ pivots ⇒ w ∉ indices) ∧
+     (∀p. p ∈ chain ⇒ Trail.value s (literal_code (fst p)) = Holds) ∧
+     marks_met (indices ++ pivots) ms ∧ marks_keep_before derived s c ms ∧ variables s ≤ Array.length ms ∧
+     (∀j < k. chain_covers derived chain s r (Arena.literal (arena s) r j)) ∧
+     open_frames derived chain s c r frames pivots)
+
+/// The variable whose reason the hint walk entered last is on the trail at
+/// the complement of its literal in the interrupted clause, which its
+/// reason explains.
+lemma open_pivot_explains:
+  assumes kept: trail_invariant s
+      and frames: open_frames derived chain s c r ((r1, Suc k1) # rest) (u # pivots)
+    shows ∃q < assigned s. trail_at s q = complement (Arena.literal (arena s) r1 k1) ∧
+      variable (trail_at s q) = u ∧ position_of s u = q ∧ explains s r q
+proof -
+  let ?x = Arena.literal (arena s) r1 k1
+  have opened: reason_of s u = r ∧ 2 ≤ r ∧ variable ?x = u ∧ Trail.value s ?x = Fails
+    using frames
+    by simp
+  have consistent: trail_consistent s
+    using kept
+    by (simp add: trail_invariant.def)
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have code: ?x < variables s + variables s
+    using value_code[OF agree] opened
+    by simp
+  have flipped: Trail.value s (complement ?x) = Holds
+    using value_complement[OF agree code] opened
+    by simp
+  obtain q where position: q < assigned s
+             and placed: trail_at s q = complement ?x
+    using holds_on_trail[OF consistent flipped]
+    by auto
+  have named: variable (trail_at s q) = u
+    using placed complement_code[of ?x] opened
+    by simp
+  have recorded: position_of s (variable (trail_at s q)) = q
+    using kept position
+    by (simp add: trail_invariant.def levels_recorded.def)
+  have 2 ≤ reason_of s (variable (trail_at s q))
+    using named opened
+    by simp
+  then have explains s (reason_of s (variable (trail_at s q))) q
+    using kept position
+    by (simp add: trail_invariant.def reasons_causal.def)
+  then have explains s r q
+    using named opened
+    by simp
+  then show ?thesis
+    using position placed named recorded
+    by (witness q; simp)
+qed
+
+/// A frame of the hint walk resumes after a literal, and has a variable
+/// whose reason is open.
+lemma open_frames_cons:
+  assumes opened: open_frames derived chain s c r (f # rest) pivots
+  obtains r1 k1 u later where f = (r1, Suc k1)
+      and pivots = u # later
+proof -
+  obtain r1 k where pair: f = (r1, k)
+    by (cases f; simp)
+  show ?thesis
+  proof (cases pivots)
+    case Nil
+    have ⊥
+      using opened pair Nil
+      by (cases k; simp)
+    then show ?thesis
+      by blast
+  next
+    case (Cons u later)
+    obtain k1 where step: k = Suc k1
+      using opened pair Cons
+      by (cases k; simp)
+    have f = (r1, Suc k1)
+      using pair step
+      by simp
+    then show ?thesis
+      using Cons
+      by (rule that)
+  qed
+qed
+
+/// A longer chain covers every literal that a chain covers.
+lemma chain_covers_extend:
+  assumes before: chain_covers derived chain s r x
+    shows chain_covers derived (e # chain) s r x
+using before
+by (auto simp: chain_covers.def)
+
+/// The frames of the hint walk stay open as the chain grows.
+lemma open_frames_extend:
+  assumes opened: open_frames derived chain s c r frames pivots
+    shows open_frames derived (e # chain) s c r frames pivots
+using opened
+proof (induct frames arbitrary: r pivots)
+  case (Nil r1 pivots1)
+  then show ?case
+    by (cases pivots1; simp)
+next
+  case (Cons f rest r1 pivots1)
+  obtain r2 k2 u later where pair: f = (r2, Suc k2)
+                         and split: pivots1 = u # later
+    by (rule open_frames_cons[OF Cons.prems])
+  have inner: open_frames derived (e # chain) s c r2 rest later
+    using Cons.hyps Cons.prems pair split
+    by auto
+  show ?case
+    using Cons.prems pair split inner chain_covers_extend
+    by auto
+qed
+
+/// The clause the hint walk reads is live, and each of its literals fails
+/// at a variable earlier on the trail than those whose reasons are open,
+/// or holds and is the literal it implies, at the variable whose reason was
+/// entered last or a literal already present in the derived clause.
+lemma open_clause_literals:
+  assumes kept: trail_invariant s
+      and conflict: chain_start s c derived
+      and frames: open_frames derived chain s c r frames pivots
+    shows r ∈ Layout.references (arena s) ∧ ¬lift (Arena.garbage (arena s) r) ∧
+      ∀x. x ∈ Arena.literals (arena s) r ⇒
+        Trail.value s x = Fails ∧ chain_predecessor s c (variable x) ∧
+        (∀w. w ∈ pivots ⇒ position_of s (variable x) < position_of s w) ∨
+        Trail.value s x = Holds ∧ reason_of s (variable x) = r ∧ variable x ∈ pivots ∨
+        read_literal x ∈ derived
+proof (cases frames)
+  case Nil
+  have base: r = c ∧ pivots = []
+    using frames Nil
+    by (cases pivots; simp)
+  show ?thesis
+    using conflict base
+    by (auto simp: chain_start.def)
+next
+  case (Cons f rest)
+  have opened_cons: open_frames derived chain s c r (f # rest) pivots
+    using frames Cons
+    by simp
+  obtain r1 k1 u later where pair: f = (r1, Suc k1)
+                         and split: pivots = u # later
+    by (rule open_frames_cons[OF opened_cons])
+  have opened: open_frames derived chain s c r ((r1, Suc k1) # rest) (u # later)
+    using frames Cons pair split
+    by simp
+  have reasoned: reason_of s u = r ∧ ∀w. w ∈ later ⇒ position_of s u < position_of s w
+    using opened
+    by simp
+  obtain q where below: q < assigned s
+             and named: variable (trail_at s q) = u
+             and placed: position_of s u = q
+             and explained: explains s r q
+    using open_pivot_explains[OF kept opened]
+    by auto
+  have live: r ∈ Layout.references (arena s) ∧ ¬lift (Arena.garbage (arena s) r)
+    using explained
+    by (simp add: explains.def reason_propagates.def)
+  have consistent: trail_consistent s
+    using kept
+    by (simp add: trail_invariant.def)
+  have holds: Trail.value s (trail_at s q) = Holds
+    using trail_at_holds[OF consistent below]
+    by simp
+  have each: Trail.value s x = Fails ∧ chain_predecessor s c (variable x) ∧
+        (∀w. w ∈ pivots ⇒ position_of s (variable x) < position_of s w) ∨
+      Trail.value s x = Holds ∧ reason_of s (variable x) = r ∧ variable x ∈ pivots ∨
+        read_literal x ∈ derived
+      if member: x ∈ Arena.literals (arena s) r for x
+  proof (cases (x = trail_at s q))
+    case True
+    show ?thesis
+      using True holds named reasoned split
+      by simp
+  next
+    case False
+    have other: Trail.value s x = Fails ∧ position_of s (variable x) < q
+      using explained member False
+      by (simp add: explains.def reason_propagates.def)
+    have earlier: position_of s (variable x) < position_of s w if listed: w ∈ pivots for w
+    proof (cases (w = u))
+      case True
+      show ?thesis
+        using True other placed
+        by simp
+    next
+      case False
+      have position_of s u < position_of s w
+        using reasoned listed split False
+        by auto
+      then show ?thesis
+        using other placed
+        by omega
+    qed
+    have previous: chain_predecessor s c u
+      using opened
+      by simp
+    have less: position_of s (variable x) < position_of s u
+      using placed other
+      by simp
+    show ?thesis
+      using other earlier predecessor_earlier[OF previous less]
+      by blast
+  qed
+  show ?thesis
+    using live each
+    by blast
+qed
+
+/// Visiting variables.
+section Visits
+
+/// Visiting a variable, adding `visited` to its marks, changes only its own
+/// marks.
+lemma mark_of_visit:
+  assumes room: v < Array.length ms
+    shows mark_of (Array.set ms v (mark_of ms v + visited)) u =
+      (if u == v then mark_of ms v + visited else mark_of ms u)
+proof (cases (u = v))
+  case True
+  show ?thesis
+    using True room
+    by (simp add: mark_of.def)
+next
+  case False
+  have apart: v ≠ u
+    using False
+    by auto
+  show ?thesis
+    using False Array.get_set_other[OF apart]
+    by (simp add: mark_of.def)
+qed
+
+/// The marks record the same variables met in any list with the same
+/// members.
+lemma marks_met_same:
+  assumes met: marks_met met ms
+      and same: ∀u. u ∈ met ⇔ u ∈ other
+    shows marks_met other ms
+using met same
+by (simp add: marks_met.def)
+
+/// Visiting a variable that is neither visited nor kept records it as met
+/// and keeps the derived clause.
+lemma marks_visit:
+  assumes room: v < Array.length ms
+      and fresh: has (mark_of ms v) visited = False
+      and unkept: has (mark_of ms v) kept = False
+      and met: marks_met met ms
+      and kept: marks_keep_before derived s c ms
+    shows marks_met (v # met) (Array.set ms v (mark_of ms v + visited)) ∧
+      marks_keep_before derived s c (Array.set ms v (mark_of ms v + visited))
+proof -
+  let ?ms = Array.set ms v (mark_of ms v + visited)
+  have same_kept: has (mark_of ?ms u) kept = has (mark_of ms u) kept for u
+    using mark_of_visit[OF room, of u] has_add_visited[of (mark_of ms v)]
+    by (cases (u = v); simp)
+  have visited_now: has (mark_of ?ms u) visited = True ⇔ u = v ∨ has (mark_of ms u) visited = True for u
+    using mark_of_visit[OF room, of u] has_add_visited_self[OF fresh]
+    by (cases (u = v); simp)
+  have met_now: marks_met (v # met) ?ms
+    using met visited_now same_kept unkept
+    by (auto simp: marks_met.def)
+  have kept_now: marks_keep_before derived s c ?ms
+    using kept same_kept
+    by (simp add: marks_keep_before.def)
+  show ?thesis
+    using met_now kept_now
+    by blast
+qed
+
+/// The steps of the hint walk.
+section Steps
+
+/// A chain literal that holds, at the variable of a false literal code, is
+/// the complement of that code's literal.
+lemma holding_complement:
+  assumes holds: Trail.value s (literal_code y) = Holds
+      and fails: Trail.value s x = Fails
+      and same: literal_index y = variable x
+    shows y = negate_literal (read_literal x)
+proof -
+  have variable (literal_code y) = variable x
+    using same literal_index_read[of (literal_code y)]
+    by simp
+  then have literal_code y = x ∨ literal_code y = complement x
+    by (rule same_variable_code)
+  then have literal_code y = complement x
+    using holds fails
+    by auto
+  then have read_literal (literal_code y) = read_literal (complement x)
+    by simp
+  then show ?thesis
+    using read_literal_complement[of x]
+    by simp
+qed
+
+/// The hint walk covers a literal of the clause it reads at a variable it
+/// has kept or visited.
+lemma walk_met_covered:
+  assumes kept: trail_invariant s
+      and conflict: chain_start s c derived
+      and state: chain_walk_state store derived s c r k frames chain pivots ms
+      and member: x ∈ Arena.literals (arena s) r
+      and met: (has (mark_of ms (variable x)) kept || has (mark_of ms (variable x)) visited) = True
+    shows chain_covers derived chain s r x
+proof -
+  let ?indices = [literal_index (fst p) | p ← chain]
+  have frames: open_frames derived chain s c r frames pivots
+   and marked: marks_met (?indices ++ pivots) ms
+   and keeping: marks_keep_before derived s c ms
+   and holding: ∀p. p ∈ chain ⇒ Trail.value s (literal_code (fst p)) = Holds
+    using state
+    by (auto simp: chain_walk_state.def let_in.def)
+  have either: Trail.value s x = Fails ∧ chain_predecessor s c (variable x) ∧
+        (∀w. w ∈ pivots ⇒ position_of s (variable x) < position_of s w) ∨
+      Trail.value s x = Holds ∧ reason_of s (variable x) = r ∧ variable x ∈ pivots ∨
+        read_literal x ∈ derived
+    using open_clause_literals[OF kept conflict frames] member
+    by blast
+  have failing: chain_covers derived chain s r x
+      if fails: Trail.value s x = Fails
+     and previous: chain_predecessor s c (variable x)
+     and earlier: ∀w. w ∈ pivots ⇒ position_of s (variable x) < position_of s w
+  proof (cases (has (mark_of ms (variable x)) kept))
+    case True
+    show ?thesis
+      using keeping True fails previous
+      by (simp add: marks_keep_before.def chain_covers.def)
+  next
+    case False
+    have visited_x: has (mark_of ms (variable x)) visited = True
+      using met False
+      by simp
+    have outside: variable x ∉ pivots
+      using earlier
+      by auto
+    have recorded: ∀u. u ∈ ?indices ++ pivots ⇔ has (mark_of ms u) visited = True
+      using marked
+      by (simp only: marks_met.def; blast)
+    have variable x ∈ ?indices ++ pivots
+      using recorded visited_x
+      by blast
+    then have variable x ∈ ?indices
+      using outside
+      by (simp only: member_append; blast)
+    then obtain p where listed: p ∈ chain
+                    and named: literal_index (fst p) = variable x
+      by auto
+    have fst p = negate_literal (read_literal x)
+      using holding_complement[of s (fst p) x] holding listed fails named
+      by simp
+    then show ?thesis
+      using listed
+      by (auto simp: chain_covers.def)
+  qed
+  show ?thesis
+    using either failing
+    by (auto simp: chain_covers.def)
+qed
+
+/// Covering the literal at `k` extends a covered prefix of a clause.
+lemma chain_covers_prefix:
+  assumes before: ∀j < k. chain_covers derived chain s r (Arena.literal (arena s) r j)
+      and now: chain_covers derived chain s r (Arena.literal (arena s) r k)
+    shows ∀j < Suc k. chain_covers derived chain s r (Arena.literal (arena s) r j)
+proof -
+  have each: chain_covers derived chain s r (Arena.literal (arena s) r j) if below: j < Suc k for j
+  proof (cases (j = k))
+    case True
+    show ?thesis
+      using True now
+      by simp
+  next
+    case False
+    have j < k
+      using below False
+      by omega
+    then show ?thesis
+      using before
+      by blast
+  qed
+  show ?thesis
+    using each
+    by blast
+qed
+
+/// The hint walk skips a literal of the clause it reads at a variable it
+/// has kept or visited, keeping its state.
+lemma walk_state_skip:
+  assumes kept: trail_invariant s
+      and conflict: chain_start s c derived
+      and state: chain_walk_state store derived s c r k frames chain pivots ms
+      and inside: k < Arena.size (arena s) r
+      and met: (has (mark_of ms (variable (Arena.literal (arena s) r k))) kept ||
+        has (mark_of ms (variable (Arena.literal (arena s) r k))) visited) = True
+    shows chain_walk_state store derived s c r (Suc k) frames chain pivots ms
+proof -
+  let ?x = Arena.literal (arena s) r k
+  have member: ?x ∈ Arena.literals (arena s) r
+    using inside
+    by (auto simp: member_literals)
+  have now: chain_covers derived chain s r ?x
+    by (rule walk_met_covered[OF kept conflict state member met])
+  have before: ∀j < k. chain_covers derived chain s r (Arena.literal (arena s) r j)
+    using state
+    by (simp add: chain_walk_state.def let_in.def)
+  show ?thesis
+    using state chain_covers_prefix[OF before now]
+    by (simp add: chain_walk_state.def let_in.def)
+qed
+
+/// A literal of the clause the hint walk reads at a variable neither kept
+/// nor visited fails, at a variable earlier on the trail than those whose
+/// reasons are open and apart from the chain's, with room in the marks.
+lemma walk_fresh_fails:
+  assumes kept: trail_invariant s
+      and conflict: chain_start s c derived
+      and state: chain_walk_state store derived s c r k frames chain pivots ms
+      and member: x ∈ Arena.literals (arena s) r
+      and fresh: (has (mark_of ms (variable x)) kept || has (mark_of ms (variable x)) visited) = False
+    shows Trail.value s x = Fails ∧ chain_predecessor s c (variable x) ∧
+      (∀w. w ∈ pivots ⇒ position_of s (variable x) < position_of s w) ∧
+      variable x ∉ [literal_index (fst p) | p ← chain] ∧ variable x ∉ pivots ∧
+      variable x < Array.length ms ∧ has (mark_of ms (variable x)) kept = False ∧
+      has (mark_of ms (variable x)) visited = False
+proof -
+  let ?indices = [literal_index (fst p) | p ← chain]
+  have frames: open_frames derived chain s c r frames pivots
+   and marked: marks_met (?indices ++ pivots) ms
+   and room: variables s ≤ Array.length ms
+    using state
+    by (auto simp: chain_walk_state.def let_in.def)
+  have recorded: ∀u. u ∈ ?indices ++ pivots ⇔ has (mark_of ms u) visited = True
+    using marked
+    by (simp only: marks_met.def; blast)
+  have unmarked: has (mark_of ms (variable x)) kept = False ∧ has (mark_of ms (variable x)) visited = False
+    using fresh
+    by (cases (has (mark_of ms (variable x)) kept); cases (has (mark_of ms (variable x)) visited); simp)
+  have unmet: variable x ∉ ?indices ++ pivots
+    using recorded unmarked
+    by auto
+  have either: Trail.value s x = Fails ∧ chain_predecessor s c (variable x) ∧
+        (∀w. w ∈ pivots ⇒ position_of s (variable x) < position_of s w) ∨
+      Trail.value s x = Holds ∧ reason_of s (variable x) = r ∧ variable x ∈ pivots ∨
+        read_literal x ∈ derived
+    using open_clause_literals[OF kept conflict frames] member
+    by blast
+  have keeping: marks_keep_before derived s c ms
+    using state
+    by (simp add: chain_walk_state.def let_in.def)
+  have absent: read_literal x ∉ derived
+  proof
+    assume listed: read_literal x ∈ derived
+    have has (mark_of ms (literal_index (read_literal x))) kept = True
+      using keeping listed
+      by (simp add: marks_keep_before.def)
+    then show ⊥
+      using unmarked literal_index_read[of x]
+      by simp
+  qed
+  have failing: Trail.value s x = Fails ∧ chain_predecessor s c (variable x) ∧
+      ∀w. w ∈ pivots ⇒ position_of s (variable x) < position_of s w
+    using either unmet absent
+    by auto
+  have consistent: trail_consistent s
+    using kept
+    by (simp add: trail_invariant.def)
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have x < variables s + variables s
+    using value_code[OF agree] failing
+    by simp
+  then have variable x < Array.length ms
+    using code_below[of x (variables s)] room
+    by (simp; omega)
+  then show ?thesis
+    using failing unmet unmarked
+    by auto
+qed
+
+/// The hint walk lists the unit clause of a root variable of reason `0`
+/// that it meets fresh in the clause it reads, keeping its state with the
+/// complement of the literal pushed on the chain.
+lemma walk_state_unit:
+  assumes kept: trail_invariant s
+      and conflict: chain_start s c derived
+      and stored: units_stored store s
+      and state: chain_walk_state store derived s c r k frames chain pivots ms
+      and inside: k < Arena.size (arena s) r
+      and named: Arena.literal (arena s) r k = x
+      and fresh: (has (mark_of ms (variable x)) kept || has (mark_of ms (variable x)) visited) = False
+      and root: level_of s (variable x) = 0
+      and unreasoned: reason_of s (variable x) = 0
+    shows chain_walk_state store derived s c r (Suc k) frames
+      ((negate_literal (read_literal x), unit_of s (variable x)) # chain) pivots
+      (Array.set ms (variable x) (mark_of ms (variable x) + visited))
+proof -
+  let ?v = variable x
+  let ?y = negate_literal (read_literal x)
+  let ?chain = (?y, unit_of s ?v) # chain
+  let ?indices = [literal_index (fst p) | p ← chain]
+  let ?marked = Array.set ms ?v (mark_of ms ?v + visited)
+  have member: x ∈ Arena.literals (arena s) r
+    using inside named
+    by (auto simp: member_literals)
+  have failing: Trail.value s x = Fails
+   and unlisted: ?v ∉ ?indices ∧ ?v ∉ pivots
+   and slot: ?v < Array.length ms
+   and unkept: has (mark_of ms ?v) kept = False
+   and unvisited: has (mark_of ms ?v) visited = False
+    using walk_fresh_fails[OF kept conflict state member fresh]
+    by auto
+  have justified: justified_chain store derived chain
+   and distinct_indices: distinct ?indices
+   and apart: ∀w. w ∈ pivots ⇒ w ∉ ?indices
+   and holding: ∀p. p ∈ chain ⇒ Trail.value s (literal_code (fst p)) = Holds
+   and marked: marks_met (?indices ++ pivots) ms
+   and keeping: marks_keep_before derived s c ms
+   and room: variables s ≤ Array.length ms
+   and before: ∀j < k. chain_covers derived chain s r (Arena.literal (arena s) r j)
+   and frames: open_frames derived chain s c r frames pivots
+    using state
+    by (auto simp: chain_walk_state.def let_in.def)
+  have consistent: trail_consistent s
+    using kept
+    by (simp add: trail_invariant.def)
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have unit: lookup_clause store (unit_of s ?v) = Just [?y]
+    by (rule unit_of_failing[OF consistent stored failing root unreasoned])
+  have justified_now: justified_chain store derived ?chain
+    using unit justified
+    by simp
+  have index: literal_index ?y = ?v
+    using literal_index_read[of x]
+    by simp
+  have distinct_now: distinct [literal_index (fst p) | p ← ?chain]
+    using distinct_indices unlisted index
+    by simp
+  have apart_now: ∀w. w ∈ pivots ⇒ w ∉ [literal_index (fst p) | p ← ?chain]
+    using apart unlisted index
+    by auto
+  have code: x < variables s + variables s
+    using value_code[OF agree] failing
+    by simp
+  have flipped: Trail.value s (literal_code ?y) = Holds
+    using value_complement[OF agree code] failing
+    by simp
+  have holding_now: ∀p. p ∈ ?chain ⇒ Trail.value s (literal_code (fst p)) = Holds
+    using holding flipped
+    by auto
+  have visit: marks_met (?v # ?indices ++ pivots) ?marked ∧ marks_keep_before derived s c ?marked
+    by (rule marks_visit[OF slot unvisited unkept marked keeping])
+  have now: chain_covers derived ?chain s r x
+    by (simp add: chain_covers.def)
+  have before_now: ∀j < k. chain_covers derived ?chain s r (Arena.literal (arena s) r j)
+    using before chain_covers_extend
+    by blast
+  have prefix: ∀j < Suc k. chain_covers derived ?chain s r (Arena.literal (arena s) r j)
+    using chain_covers_prefix[OF before_now] now named
+    by simp
+  have frames_now: open_frames derived ?chain s c r frames pivots
+    by (rule open_frames_extend[OF frames])
+  have chain_part: justified_chain store derived ?chain ∧ distinct [literal_index (fst p) | p ← ?chain] ∧
+      (∀w. w ∈ pivots ⇒ w ∉ [literal_index (fst p) | p ← ?chain]) ∧
+      ∀p. p ∈ ?chain ⇒ Trail.value s (literal_code (fst p)) = Holds
+    using justified_now distinct_now apart_now holding_now
+    by blast
+  show ?thesis
+    using chain_part visit room index prefix frames_now
+    by (simp add: chain_walk_state.def let_in.def)
+qed
+
+/// The hint walk enters the reason of a variable it meets fresh in the
+/// clause it reads, keeping its state with a frame to resume after the
+/// literal and the variable's reason open.
+lemma walk_state_enter:
+  assumes kept: trail_invariant s
+      and conflict: chain_start s c derived
+      and state: chain_walk_state store derived s c r k frames chain pivots ms
+      and inside: k < Arena.size (arena s) r
+      and named: Arena.literal (arena s) r k = x
+      and fresh: (has (mark_of ms (variable x)) kept || has (mark_of ms (variable x)) visited) = False
+      and reasoned: 2 ≤ reason_of s (variable x)
+    shows chain_walk_state store derived s c (reason_of s (variable x)) 0 ((r, Suc k) # frames) chain
+      (variable x # pivots) (Array.set ms (variable x) (mark_of ms (variable x) + visited))
+proof -
+  let ?v = variable x
+  let ?indices = [literal_index (fst p) | p ← chain]
+  let ?marked = Array.set ms ?v (mark_of ms ?v + visited)
+  have member: x ∈ Arena.literals (arena s) r
+    using inside named
+    by (auto simp: member_literals)
+  have failing: Trail.value s x = Fails
+   and previous: chain_predecessor s c ?v
+   and earlier: ∀w. w ∈ pivots ⇒ position_of s ?v < position_of s w
+   and unlisted: ?v ∉ ?indices
+   and slot: ?v < Array.length ms
+   and unkept: has (mark_of ms ?v) kept = False
+   and unvisited: has (mark_of ms ?v) visited = False
+    using walk_fresh_fails[OF kept conflict state member fresh]
+    by auto
+  have marked: marks_met (?indices ++ pivots) ms
+   and keeping: marks_keep_before derived s c ms
+   and before: ∀j < k. chain_covers derived chain s r (Arena.literal (arena s) r j)
+   and frames: open_frames derived chain s c r frames pivots
+    using state
+    by (auto simp: chain_walk_state.def let_in.def)
+  have visit: marks_met (?v # ?indices ++ pivots) ?marked ∧ marks_keep_before derived s c ?marked
+    by (rule marks_visit[OF slot unvisited unkept marked keeping])
+  have met_now: marks_met (?indices ++ ?v # pivots) ?marked
+    using marks_met_same[of (?v # ?indices ++ pivots) ?marked (?indices ++ ?v # pivots)] visit
+    by auto
+  have frames_now: open_frames derived chain s c (reason_of s ?v) ((r, Suc k) # frames) (?v # pivots)
+    using reasoned named failing previous earlier before frames
+    by simp
+  show ?thesis
+    using state unlisted visit met_now frames_now
+    by (simp add: chain_walk_state.def let_in.def)
+qed
+
+/// The literal that a live clause of fitting arena reads at a code of the
+/// clause occurs in its decoded clause exactly once.
+lemma decode_count_once:
+  assumes fit: clauses_fit (arena s) (variables s)
+      and listed: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and member: l ∈ Arena.literals (arena s) r
+    shows Count.count (read_literal l) (Proof.decode (Arena.literals (arena s) r)) = 1
+proof -
+  let ?ls = Arena.literals (arena s) r
+  have unique: distinct ?ls
+    using clauses_fit_clause[OF fit listed live]
+    by simp
+  have injective: ∀a b. read_literal a = read_literal b ⇒ a = b
+  proof -
+    have read_literal a = read_literal b ⇒ a = b for a b
+    proof -
+      assume same: read_literal a = read_literal b
+      have literal_code (read_literal a) = literal_code (read_literal b)
+        using same
+        by simp
+      then show a = b
+        by simp
+    qed
+    then show ?thesis
+      by blast
+  qed
+  have mapped: Count.count (read_literal l) (Proof.decode ?ls) = Count.count l ?ls
+    using Count.count_map_injective[of read_literal l ?ls] injective
+    by (simp add: Proof.decode.def)
+  have at_most: Count.count l ?ls ≤ 1
+    using Count.count_distinct[of ?ls] unique
+    by blast
+  have Count.count l ?ls ≠ 0
+    using Count.member_count[of l ?ls] member
+    by simp
+  then show ?thesis
+    using mapped at_most
+    by omega
+qed
+
+/// At the end of a reason, the hint walk lists it for the literal it
+/// implies, its other literals being covered, and resumes the interrupted
+/// clause after the pivot's literal, keeping its state.
+lemma walk_state_close:
+  assumes kept: trail_invariant s
+      and fit: clauses_fit (arena s) (variables s)
+      and listed: arena_stored store s
+      and state: chain_walk_state store derived s c r k ((r1, k1) # frames) chain (u # later) ms
+      and ended: Arena.size (arena s) r ≤ k
+    shows chain_walk_state store derived s c r1 k1 frames
+      ((read_literal (trail_at s (position_of s u)), Arena.identifier (arena s) r) # chain) later ms
+proof -
+  let ?a = arena s
+  let ?ls = Arena.literals ?a r
+  let ?indices = [literal_index (fst p) | p ← chain]
+  have justified: justified_chain store derived chain
+   and distinct_indices: distinct ?indices
+   and apart: ∀w. w ∈ u # later ⇒ w ∉ ?indices
+   and holding: ∀p. p ∈ chain ⇒ Trail.value s (literal_code (fst p)) = Holds
+   and marked: marks_met (?indices ++ u # later) ms
+   and keeping: marks_keep_before derived s c ms
+   and room: variables s ≤ Array.length ms
+   and before: ∀j < k. chain_covers derived chain s r (Arena.literal ?a r j)
+   and opened: open_frames derived chain s c r ((r1, k1) # frames) (u # later)
+    using state
+    by (auto simp: chain_walk_state.def let_in.def)
+  obtain j where step: k1 = Suc j
+    using opened
+    by (cases k1; auto)
+  have frames: open_frames derived chain s c r ((r1, Suc j) # frames) (u # later)
+    using opened step
+    by simp
+  have inner: (∀i < j. chain_covers derived chain s r1 (Arena.literal ?a r1 i)) ∧
+      (∀w. w ∈ later ⇒ position_of s u < position_of s w) ∧ open_frames derived chain s c r1 frames later
+    using frames
+    by simp
+  obtain q where below: q < assigned s
+             and placed: trail_at s q = complement (Arena.literal ?a r1 j)
+             and named: variable (trail_at s q) = u
+             and position: position_of s u = q
+             and explained: explains s r q
+    using open_pivot_explains[OF kept frames]
+    by auto
+  let ?l = trail_at s q
+  let ?y = read_literal ?l
+  have live: r ∈ Layout.references ?a ∧ ¬lift (Arena.garbage ?a r) ∧ ?l ∈ ?ls
+    using explained
+    by (simp add: explains.def reason_propagates.def)
+  obtain stored_clause
+    where clause: lookup_clause store (Arena.identifier ?a r) = Just stored_clause
+      and members: ∀x. x ∈ stored_clause ⇔ x ∈ Proof.decode ?ls
+      and counts: ∀x. Count.count x stored_clause = Count.count x (Proof.decode ?ls)
+    using arena_stored_members[of store s r] listed live
+    by auto
+  have Count.count ?y (Proof.decode ?ls) = 1
+    using decode_count_once[OF fit] live
+    by blast
+  then have once: Count.count ?y stored_clause = 1
+    using counts
+    by simp
+  have other_closed: z ∈ derived ∨ negate_literal z ∈ [fst p | p ← chain]
+      if member: z ∈ Proof.decode ?ls
+     and other: z ≠ ?y for z
+  proof -
+    obtain m where clause_member: m ∈ ?ls
+               and read: z = read_literal m
+      using member
+      by (auto simp: Proof.decode.def)
+    have apart_m: m ≠ ?l
+      using other read
+      by auto
+    have fails: Trail.value s m = Fails
+      using explained clause_member apart_m
+      by (simp add: explains.def reason_propagates.def)
+    obtain i where index: i < Arena.size ?a r
+               and located: m = Arena.literal ?a r i
+      using clause_member
+      by (auto simp: member_literals)
+    have i < k
+      using index ended
+      by omega
+    then have chain_covers derived chain s r (Arena.literal ?a r i)
+      using before
+      by blast
+    then show ?thesis
+      using fails read located
+      by (auto simp: chain_covers.def)
+  qed
+  have justified_now: justified_chain store derived ((?y, Arena.identifier ?a r) # chain)
+    using clause once other_closed members justified
+    by auto
+  have index: literal_index ?y = u
+    using literal_index_read[of ?l] named
+    by simp
+  have distinct_now: distinct (u # ?indices)
+    using distinct_indices apart
+    by simp
+  have later_apart: ∀w. w ∈ later ⇒ w ∉ u # ?indices
+    using apart inner
+    by auto
+  have consistent: trail_consistent s
+    using kept
+    by (simp add: trail_invariant.def)
+  have holds: Trail.value s ?l = Holds
+    using trail_at_holds[OF consistent below]
+    by simp
+  have met_now: marks_met ((u # ?indices) ++ later) ms
+    using marks_met_same[of (?indices ++ u # later) ms ((u # ?indices) ++ later)] marked
+    by auto
+  have pivot: negate_literal (read_literal (Arena.literal ?a r1 j)) = ?y
+    using placed read_literal_complement[of (Arena.literal ?a r1 j)]
+    by simp
+  have now: chain_covers derived ((?y, Arena.identifier ?a r) # chain) s r1 (Arena.literal ?a r1 j)
+    using pivot
+    by (simp add: chain_covers.def)
+  have before_now: ∀i < j. chain_covers derived ((?y, Arena.identifier ?a r) # chain) s r1 (Arena.literal ?a r1 i)
+    using inner chain_covers_extend
+    by blast
+  have prefix: ∀i < k1. chain_covers derived ((?y, Arena.identifier ?a r) # chain) s r1 (Arena.literal ?a r1 i)
+    using chain_covers_prefix[OF before_now now] step
+    by simp
+  have frames_now: open_frames derived ((?y, Arena.identifier ?a r) # chain) s c r1 frames later
+    using open_frames_extend inner
+    by blast
+  have chain_part: justified_chain store derived ((?y, Arena.identifier ?a r) # chain) ∧
+      distinct (u # ?indices) ∧ (∀w. w ∈ later ⇒ w ∉ u # ?indices) ∧
+      ∀p. p ∈ (?y, Arena.identifier ?a r) # chain ⇒ Trail.value s (literal_code (fst p)) = Holds
+    using justified_now distinct_now later_apart holding holds
+    by simp
+  have marks_part: marks_met ((u # ?indices) ++ later) ms ∧ marks_keep_before derived s c ms ∧
+      variables s ≤ Array.length ms
+    using met_now keeping room
+    by blast
+  show ?thesis
+    using chain_part marks_part index prefix frames_now position
+    by (simp add: chain_walk_state.def let_in.def)
+qed
+
+/// At the end of the walk, reverse unit propagation refutes the
+/// negation of the derived clause along the chain, oldest first,
+/// followed by the starting clause. This works for any assignment that
+/// falsifies it and covers the engine's variables.
+lemma walk_state_rup:
+  assumes kept: trail_invariant s
+      and conflict: chain_start s c derived
+      and listed: arena_stored store s
+      and state: chain_walk_state store derived s c r k [] chain pivots ms
+      and ended: Arena.size (arena s) r ≤ k
+      and falsified: status (Propagation.value checker) derived = Falsified
+      and room: variables s ≤ Array.length checker
+    shows rup store (Array.make (Array.length checker) Nothing) derived
+      (reverse (Arena.identifier (arena s) r # [snd p | p ← chain])) =
+      (True, Array.make (Array.length checker) Nothing)
+proof -
+  let ?a = arena s
+  let ?indices = [literal_index (fst p) | p ← chain]
+  have justified: justified_chain store derived chain
+   and distinct_indices: distinct ?indices
+   and holding: ∀p. p ∈ chain ⇒ Trail.value s (literal_code (fst p)) = Holds
+   and marked: marks_met (?indices ++ pivots) ms
+   and keeping: marks_keep_before derived s c ms
+   and before: ∀j < k. chain_covers derived chain s r (Arena.literal ?a r j)
+   and opened: open_frames derived chain s c r [] pivots
+    using state
+    by (auto simp: chain_walk_state.def let_in.def)
+  have base: r = c ∧ pivots = []
+    using opened
+    by (cases pivots; simp)
+  have consistent: trail_consistent s
+    using kept
+    by (simp add: trail_invariant.def)
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have each_bounded: literal_index (fst p) < Array.length checker if member: p ∈ chain for p
+  proof -
+    have literal_code (fst p) < variables s + variables s
+      using value_code[OF agree] holding member
+      by auto
+    then have variable (literal_code (fst p)) < variables s
+      using code_below[of (literal_code (fst p)) (variables s)]
+      by simp
+    then show ?thesis
+      using literal_index_read[of (literal_code (fst p))] room
+      by (simp; omega)
+  qed
+  have bounded: ∀p. p ∈ chain ⇒ literal_index (fst p) < Array.length checker
+    using each_bounded
+    by blast
+  have unkept: ∀u. u ∈ ?indices ++ pivots ⇒ has (mark_of ms u) kept = False
+    using marked
+    by (simp only: marks_met.def; blast)
+  have derived_kept: ∀y. y ∈ derived ⇒ has (mark_of ms (literal_index y)) kept = True
+    using keeping
+    by (simp only: marks_keep_before.def; blast)
+  have apart: ∀p. p ∈ chain ⇒ literal_index (fst p) ∉ [literal_index y | y ← derived]
+    using unkept derived_kept
+    by auto
+  have live: c ∈ Layout.references ?a ∧ ¬lift (Arena.garbage ?a c)
+    using conflict
+    by (simp add: chain_start.def)
+  obtain stored_clause
+    where clause: lookup_clause store (Arena.identifier ?a c) = Just stored_clause
+      and members: ∀x. x ∈ stored_clause ⇔ x ∈ Proof.decode (Arena.literals ?a c)
+    using arena_stored_members[of store s c] listed live
+    by auto
+  have each_closed: z ∈ derived ∨ negate_literal z ∈ [fst p | p ← chain]
+      if member: z ∈ Proof.decode (Arena.literals ?a c) for z
+  proof -
+    obtain m where clause_member: m ∈ Arena.literals ?a c
+               and read: z = read_literal m
+      using member
+      by (auto simp: Proof.decode.def)
+    have fails: Trail.value s m = Fails ∨ read_literal m ∈ derived
+      using conflict clause_member
+      by (auto simp: chain_start.def)
+    obtain i where index: i < Arena.size ?a c
+               and located: m = Arena.literal ?a c i
+      using clause_member
+      by (auto simp: member_literals)
+    have Arena.size ?a c ≤ k
+      using ended base
+      by simp
+    then have i < k
+      using index
+      by omega
+    then have chain_covers derived chain s r (Arena.literal ?a r i)
+      using before
+      by blast
+    then show ?thesis
+      using fails read located base
+      by (auto simp: chain_covers.def)
+  qed
+  have closed: ∀z. z ∈ stored_clause ⇒ z ∈ derived ∨ negate_literal z ∈ [fst p | p ← chain]
+    using each_closed members
+    by blast
+  have rup store (Array.make (Array.length checker) Nothing) derived
+      (reverse [snd p | p ← chain] ++ [Arena.identifier ?a c]) =
+      (True, Array.make (Array.length checker) Nothing)
+    by (rule justified_chain_rup[OF falsified justified distinct_indices bounded apart clause closed])
+  then show ?thesis
+    using base
+    by simp
+qed
+
+/// The hints that the walk lists.
+section Justified hints
+
+/// A step of the hint walk at a literal of the clause it reads, before its
+/// end, at a variable neither kept nor visited, keeps the derived clause
+/// justified when the remaining walk does from every state: it lists the
+/// variable's unit at the root, enters its reason above it, and otherwise
+/// fails.
+lemma walk_fresh_rup:
+  assumes kept: trail_invariant s
+      and conflict: chain_start s c derived
+      and stored: units_stored store s
+      and state: chain_walk_state store derived s c r k frames chain pivots ms
+      and test: (k <? Arena.size (arena s) r) = True
+      and named: Arena.literal (arena s) r k = x
+      and fresh: (has (mark_of ms (variable x)) kept || has (mark_of ms (variable x)) visited) = False
+      and later: ∀r1 k1 fs1 chain1 pivots1 ms1 t1. chain_walk_state store derived s c r1 k1 fs1 chain1 pivots1 ms1 ⇒
+        Chain.walk fuel (arena s) (levels s) (reasons s) (units s) r1 k1 fs1 [snd p | p ← chain1] ms1 t1 =
+          (ms', t', hints, True) ⇒
+        rup store (Array.make (Array.length checker) Nothing) derived hints =
+          (True, Array.make (Array.length checker) Nothing)
+      and walked: Chain.walk (Suc fuel) (arena s) (levels s) (reasons s) (units s) r k frames [snd p | p ← chain]
+        ms t = (ms', t', hints, True)
+    shows rup store (Array.make (Array.length checker) Nothing) derived hints =
+      (True, Array.make (Array.length checker) Nothing)
+proof -
+  let ?v = variable x
+  let ?lv = default 0 (Array.get (levels s) ?v)
+  let ?reason = default 0 (Array.get (reasons s) ?v)
+  let ?marked = Array.set ms ?v (mark_of ms ?v + visited)
+  let ?noted = (if mark_of ms ?v == 0 then Vector.push t ?v else t)
+  have inside: k < Arena.size (arena s) r
+    using test
+    by simp
+  show ?thesis
+  proof (cases (?lv == 0))
+    case True
+    have root: (?lv == 0) = True
+      using True
+      by simp
+    show ?thesis
+    proof (cases (?reason == 0))
+      case True
+      have unreasoned: (?reason == 0) = True
+        using True
+        by simp
+      have onward: Chain.walk fuel (arena s) (levels s) (reasons s) (units s) r (Suc k) frames
+          [snd p | p ← (negate_literal (read_literal x), unit_of s ?v) # chain] ?marked ?noted =
+          (ms', t', hints, True)
+        using named test fresh root unreasoned walked
+        by (simp add: unit_of.def)
+      have next_state: chain_walk_state store derived s c r (Suc k) frames
+          ((negate_literal (read_literal x), unit_of s ?v) # chain) pivots ?marked
+        using walk_state_unit[OF kept conflict stored state inside named fresh] root unreasoned
+        by (simp add: level_of.def reason_of.def)
+      show ?thesis
+        using later next_state onward
+        by blast
+    next
+      case False
+      have unjustified: (?reason == 0) = False
+        using False
+        by simp
+      have (?marked, ?noted, [], False) = (ms', t', hints, True)
+        using named test fresh root unjustified walked
+        by simp
+      then show ?thesis
+        by simp
+    qed
+  next
+    case False
+    have raised: (?lv == 0) = False
+      using False
+      by simp
+    show ?thesis
+    proof (cases (?reason ≤ 1))
+      case True
+      have stopped: (?reason ≤? 1) = True
+        using True
+        by simp
+      have (?marked, ?noted, [], False) = (ms', t', hints, True)
+        using named test fresh raised stopped walked
+        by simp
+      then show ?thesis
+        by simp
+    next
+      case False
+      have caused: 2 ≤ reason_of s ?v
+        using False
+        by (simp add: reason_of.def; omega)
+      have onward: Chain.walk fuel (arena s) (levels s) (reasons s) (units s) (reason_of s ?v) 0
+          ((r, Suc k) # frames) [snd p | p ← chain] ?marked ?noted = (ms', t', hints, True)
+        using named test fresh raised False walked
+        by (simp add: reason_of.def)
+      have next_state: chain_walk_state store derived s c (reason_of s ?v) 0 ((r, Suc k) # frames) chain
+          (?v # pivots) ?marked
+        by (rule walk_state_enter[OF kept conflict state inside named fresh caused])
+      show ?thesis
+        using later next_state onward
+        by blast
+    qed
+  qed
+qed
+
+/// **The hint walk justifies the clause it derives**: from a state of the
+/// walk, a walk that succeeds lists hints along which reverse unit
+/// propagation refutes the negation of the derived clause, from any
+/// assignment that falsifies it and covers the engine's variables.
+theorem walk_rup:
+  assumes kept: trail_invariant s
+      and conflict: chain_start s c derived
+      and fit: clauses_fit (arena s) (variables s)
+      and stored: units_stored store s
+      and listed: arena_stored store s
+      and falsified: status (Propagation.value checker) derived = Falsified
+      and room: variables s ≤ Array.length checker
+      and state: chain_walk_state store derived s c r k frames chain pivots ms
+      and walked: Chain.walk fuel (arena s) (levels s) (reasons s) (units s) r k frames [snd p | p ← chain] ms t =
+        (ms', t', hints, True)
+    shows rup store (Array.make (Array.length checker) Nothing) derived hints =
+      (True, Array.make (Array.length checker) Nothing)
+using state walked
+proof (induct fuel arbitrary: r k frames chain pivots ms t)
+  case (Zero r1 k1 frames1 chain1 pivots1 ms1 t1)
+  then show ?case
+    by simp
+next
+  case (Suc fuel1 r1 k1 frames1 chain1 pivots1 ms1 t1)
+  have state_1: chain_walk_state store derived s c r1 k1 frames1 chain1 pivots1 ms1
+   and walked_1: Chain.walk (Suc fuel1) (arena s) (levels s) (reasons s) (units s) r1 k1 frames1
+       [snd p | p ← chain1] ms1 t1 = (ms', t', hints, True)
+    using Suc.prems
+    by auto
+  have later: ∀r2 k2 fs2 chain2 pivots2 ms2 t2. chain_walk_state store derived s c r2 k2 fs2 chain2 pivots2 ms2 ⇒
+      Chain.walk fuel1 (arena s) (levels s) (reasons s) (units s) r2 k2 fs2 [snd p | p ← chain2] ms2 t2 =
+        (ms', t', hints, True) ⇒
+      rup store (Array.make (Array.length checker) Nothing) derived hints =
+        (True, Array.make (Array.length checker) Nothing)
+    using Suc.IH
+    by blast
+  show ?case
+  proof (cases (k1 < Arena.size (arena s) r1))
+    case True
+    let ?x = Arena.literal (arena s) r1 k1
+    let ?m = mark_of ms1 (variable ?x)
+    have inside: k1 < Arena.size (arena s) r1
+      using True
+      by simp
+    have test: (k1 <? Arena.size (arena s) r1) = True
+      using True
+      by simp
+    have named: Arena.literal (arena s) r1 k1 = ?x
+      by simp
+    show ?thesis
+    proof (cases (has ?m kept || has ?m visited))
+      case True
+      have met: (has ?m kept || has ?m visited) = True
+        using True
+        by simp
+      have onward: Chain.walk fuel1 (arena s) (levels s) (reasons s) (units s) r1 (Suc k1) frames1
+          [snd p | p ← chain1] ms1 t1 = (ms', t', hints, True)
+        using test met walked_1
+        by simp
+      have next_state: chain_walk_state store derived s c r1 (Suc k1) frames1 chain1 pivots1 ms1
+        by (rule walk_state_skip[OF kept conflict state_1 inside met])
+      show ?thesis
+        using later next_state onward
+        by blast
+    next
+      case False
+      have fresh: (has ?m kept || has ?m visited) = False
+        using False
+        by simp
+      show ?thesis
+        by (rule walk_fresh_rup[OF kept conflict stored state_1 test named fresh later walked_1])
+    qed
+  next
+    case False
+    have ended: Arena.size (arena s) r1 ≤ k1
+      using False
+      by omega
+    show ?thesis
+    proof (cases frames1)
+      case Nil
+      have finished: reverse (Arena.identifier (arena s) r1 # [snd p | p ← chain1]) = hints
+        using ended Nil walked_1
+        by (simp add: compare_less.def)
+      have state_nil: chain_walk_state store derived s c r1 k1 [] chain1 pivots1 ms1
+        using state_1 Nil
+        by simp
+      have rup store (Array.make (Array.length checker) Nothing) derived
+          (reverse (Arena.identifier (arena s) r1 # [snd p | p ← chain1])) =
+          (True, Array.make (Array.length checker) Nothing)
+        by (rule walk_state_rup[OF kept conflict listed state_nil ended falsified room])
+      then show ?thesis
+        using finished
+        by simp
+    next
+      case (Cons frame rest)
+      obtain r2 k2 where pair: frame = (r2, k2)
+        by (cases frame; simp)
+      obtain u others where split: pivots1 = u # others
+        using state_1 Cons pair
+        by (cases pivots1; cases k2; simp add: chain_walk_state.def let_in.def)
+      have onward: Chain.walk fuel1 (arena s) (levels s) (reasons s) (units s) r2 k2 rest
+          [snd p | p ← (read_literal (trail_at s (position_of s u)), Arena.identifier (arena s) r1) # chain1]
+          ms1 t1 = (ms', t', hints, True)
+        using ended Cons pair walked_1
+        by (simp add: compare_less.def)
+      have state_cons: chain_walk_state store derived s c r1 k1 ((r2, k2) # rest) chain1 (u # others) ms1
+        using state_1 Cons pair split
+        by simp
+      have next_state: chain_walk_state store derived s c r2 k2 rest
+          ((read_literal (trail_at s (position_of s u)), Arena.identifier (arena s) r1) # chain1) others ms1
+        by (rule walk_state_close[OF kept fit listed state_cons ended])
+      show ?thesis
+        using later next_state onward
+        by blast
+    qed
+  qed
+qed
+
+/// **The hints of a derived clause justify it**: when the chain walk from
+/// the starting clause at `c` succeeds, with no variable visited and the
+/// marks keeping the derived clause, reverse unit propagation refutes the
+/// negation of the derived clause along the hints, from any assignment
+/// that falsifies it and covers the engine's variables. The unit clauses
+/// of the root variables met must be in the store, as must the live
+/// clauses of the arena.
+theorem chain_start_rup:
+  assumes kept: trail_invariant s
+      and conflict: chain_start s c derived
+      and fit: clauses_fit (arena s) (variables s)
+      and stored: units_stored store s
+      and listed: arena_stored store s
+      and falsified: status (Propagation.value checker) derived = Falsified
+      and room: variables s ≤ Array.length checker
+      and marks_room: variables s ≤ Array.length (marks s)
+      and unvisited: ∀v. has (mark_of (marks s) v) visited = False
+      and keeping: marks_keep_before derived s c (marks s)
+      and chained: Chain.chain s c = (t, hints, True)
+    shows rup store (Array.make (Array.length checker) Nothing) derived hints =
+      (True, Array.make (Array.length checker) Nothing)
+proof -
+  let ?fuel = Arena.limit (arena s) + assigned s + 2
+  obtain ms' t' hs' found'
+    where outcome: Chain.walk ?fuel (arena s) (levels s) (reasons s) (units s) c 0 [] [] (marks s) (touched s) =
+        (ms', t', hs', found')
+    by (rule Touched.walk_outcome)
+  have result: Chain.chain s c =
+      (with_analysis ms' t' (level_stamps s) (level_counts s) (level_firsts s) s, hs', found')
+    by (simp only: Chain.chain.def let_in.def outcome; simp)
+  have listed_hints: hs' = hints
+   and succeeded: found' = True
+    using chained result
+    by auto
+  have walked: Chain.walk ?fuel (arena s) (levels s) (reasons s) (units s) c 0 []
+      [snd p | p ← ([] : list (literal ℕ × ℕ))] (marks s) (touched s) = (ms', t', hints, True)
+    using outcome
+    by (simp only: Data.List.Basic.map.simps listed_hints succeeded)
+  have met: marks_met [] (marks s)
+    using unvisited
+    by (simp add: marks_met.def)
+  have state: chain_walk_state store derived s c c 0 [] [] [] (marks s)
+    using met keeping marks_room
+    by (simp add: chain_walk_state.def let_in.def)
+  show ?thesis
+    by (rule walk_rup[OF kept conflict fit stored listed falsified room state walked])
+qed
+
+/// **The hints of a derived clause justify it**: when the chain walk from
+/// the conflicting clause at `c` succeeds, with no variable visited and the
+/// marks keeping the derived clause, reverse unit propagation refutes the
+/// negation of the derived clause along the hints, from any assignment
+/// that falsifies it and covers the engine's variables. The unit clauses
+/// of the root variables met must be in the store, as must the live
+/// clauses of the arena.
+theorem chain_rup:
+  assumes kept: trail_invariant s
+      and conflict: conflicting (values s) (arena s) c
+      and fit: clauses_fit (arena s) (variables s)
+      and stored: units_stored store s
+      and listed: arena_stored store s
+      and falsified: status (Propagation.value checker) derived = Falsified
+      and room: variables s ≤ Array.length checker
+      and marks_room: variables s ≤ Array.length (marks s)
+      and unvisited: ∀v. has (mark_of (marks s) v) visited = False
+      and keeping: marks_keep_derived derived s (marks s)
+      and chained: Chain.chain s c = (t, hints, True)
+    shows rup store (Array.make (Array.length checker) Nothing) derived hints =
+      (True, Array.make (Array.length checker) Nothing)
+proof -
+  have first: chain_start s c derived
+    using conflict
+    by (auto simp: chain_start.def chain_predecessor.def conflicting.def Trail.value.def truth_at.def)
+  have before: marks_keep_before derived s c (marks s)
+    using keeping
+    by (auto simp: marks_keep_before.def marks_keep_derived.def)
+  show ?thesis
+    by (rule chain_start_rup[OF kept first fit stored listed falsified room marks_room unvisited before chained])
+qed

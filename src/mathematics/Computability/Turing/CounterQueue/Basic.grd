@@ -1,0 +1,182 @@
+/// Finite assembly of native counter and FIFO instruction blocks.
+theory Computability.Turing.CounterQueue.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Computability.CounterQueue.Syntax as Source
+import Computability.Turing.Control.ReturnRouting as Return
+import Computability.Turing.Control.Tagged as Tagged
+import Computability.Turing.Counter.Instruction.Basic as Register
+import Computability.Turing.Counter.Tape as Registers
+open import Computability.Turing.Execution
+open import Computability.Turing.Machine as Machine
+import Computability.Turing.Queue as Queue
+import Computability.Turing.Reflection as Reflection
+open import Computability.Turing.Tape.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.List.Index
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Product.Basic
+import Data.Product.Equality
+open import Function.Basic
+import Function.PartialIteration as PartialIteration
+import Prelude.Nat as Nat
+
+/// The left FIFO and the right unary register store share the retained guard.
+def store : list ℕ → list bool → ℕ → ℕ → ℕ → tape ℕ where
+  store registers bits used queue_padding register_padding =
+    Queue.queue_tape used bits queue_padding (Registers.word registers ++ replicate register_padding Zero)
+
+/// Each source operation selects an actual finite native instruction body.
+fun body : Source.instruction → natural_machine where
+  body (Source.Register instruction) = Register.body instruction |
+  body (Source.Read on_false on_true on_empty) = Queue.reader |
+  body (Source.Emit bit target) = Queue.emit bit
+
+/// The source targets supply continuations for the operation's real local results.
+fun exits : (ℕ → ℕ) → Source.instruction → list (ℕ × ℕ) where
+  exits continuation (Source.Register instruction) = Register.exits continuation instruction |
+  exits continuation (Source.Read on_false on_true on_empty) =
+    [(Queue.read_label (Just False), continuation on_false);
+     (Queue.read_label (Just True), continuation on_true);
+     (Queue.read_label Nothing, continuation on_empty)] |
+  exits continuation (Source.Emit bit target) = [(3, continuation target)]
+
+/// Route each operation at the retained guard and charge a stationary handoff.
+def block : ℕ → (ℕ → ℕ) → Source.instruction → natural_machine where
+  block tag continuation instruction = Return.route tag 3 (body instruction) (exits continuation instruction)
+
+/// A present address is tagged by its successor. Inactive addresses share the reserved tag zero.
+def entry : Source.program → ℕ → ℕ where
+  entry program address =
+    (case nth program address of
+      Nothing ⇒ Tagged.state Zero address |
+      Just instruction ⇒ Tagged.state (Suc address) (Machine.initial (body instruction)))
+
+/// Select the routed block at a positive tag. Missing addresses have an empty table.
+def block_at : Source.program → ℕ → natural_machine where
+  block_at program tag =
+    (case nth program (Nat.pred tag) of
+      Nothing ⇒ mk_machine Zero Zero [] |
+      Just instruction ⇒ block tag (entry program) instruction)
+
+/// Tabulate exactly the finite positive tags corresponding to real source instructions.
+def blocks : Source.program → list (ℕ × natural_machine) where
+  blocks program = [(tag, block_at program tag) | tag ← [Suc Zero ..< Suc (length program)]]
+
+/// The assembled finite machine starts at the native entry of source position zero.
+def compile : Source.program → natural_machine where
+  compile program = Tagged.assemble Zero (entry program Zero) (blocks program)
+
+/// Native register blocks are reused exactly, including their charged return.
+lemma block_register:
+  shows block tag continuation (Source.Register instruction) = Register.block tag continuation instruction
+by (simp add: block.def Register.block.def)
+
+/// A present address supplies the exact native entry to its own operation.
+lemma entry_present:
+  assumes found: nth program address = Just instruction
+    shows entry program address = Tagged.state (Suc address) (Machine.initial (body instruction))
+using found
+by (simp add: entry.def)
+
+/// The alphabet and both orientations use common zero as the exterior blank.
+lemma blank_body [simp]:
+  fixes instruction : Source.instruction
+  shows Machine.blank (body instruction) = Zero
+by (cases instruction) (simp add: Queue.reader.def Queue.forward_read.def Queue.emit.def Queue.forward_emit.def Reflection.reflect_machine.def)
+
+/// The routed block preserves the same exterior blank.
+lemma blank_block [simp]:
+  shows Machine.blank (block tag continuation instruction) = Zero
+by (simp add: block.def)
+
+/// A routed instruction can never shadow a block with a distinct tag.
+lemma step_other_tag:
+  assumes distinct: tag ≠ other
+    shows step (block_at program tag) (Tagged.state other q, t) = Nothing
+proof (cases (nth program (Nat.pred tag)))
+  case Nothing
+  show ?thesis
+    using Nothing
+    by (simp add: block_at.def step.def)
+next
+  case (Just instruction)
+  show ?thesis
+    by (simp only: block_at.def Just maybe.case.simps block.def; rule Return.step_other_tag[OF distinct])
+qed
+
+/// In a catalogue, different positive tags retain their independent instruction domains.
+lemma inactive_blocks:
+  shows ∀routed ← blocks program. fst routed ≠ tag ⇒
+    (∀q t. step (snd routed) (Tagged.state tag q, t) = Nothing)
+by (auto simp: blocks.def list.every_member list.member_map intro: step_other_tag)
+
+/// Looking up the positive tag of a real instruction retrieves its actual routed block.
+lemma lookup_blocks_present:
+  assumes found: nth program address = Just instruction
+    shows lookup (Suc address) (blocks program) = Just (block (Suc address) (entry program) instruction)
+proof -
+  have index: address < length program
+    using nth_member_bound[OF found]
+    by simp
+  have listed: Suc address ∈ [Suc Zero ..< Suc (length program)]
+    using index
+    by (simp add: member_interval_list; omega)
+  have selected: lookup (Suc address) (blocks program) = Just (block_at program (Suc address))
+    by (simp only: blocks.def; rule lookup_tabulate[OF listed])
+  show ?thesis
+    using selected
+    by (simp add: block_at.def found)
+qed
+
+/// Assembly retains every successful local native prefix, including a final handoff.
+lemma iterate_compiled_block:
+  assumes found: nth program address = Just instruction
+      and run: PartialIteration.iterate ticks (step (block (Suc address) (entry program) instruction)) c = Just d
+    shows PartialIteration.iterate ticks (step (compile program)) c = Just d
+proof -
+  let ?M = block (Suc address) (entry program) instruction
+  have scoped: ∀x y. transition ?M x y ⇒ (∃q. fst x = Tagged.state (Suc address) q)
+  proof
+       fix x y : configuration ℕ ℕ
+    assume edge: transition ?M x y
+    have routed: transition (Return.route (Suc address) 3 (body instruction) (exits (entry program) instruction)) x y
+      using edge
+      by (simp only: block.def)
+    obtain q where local: fst x = Tagged.state (Suc address) q
+      by (rule Return.transition_tag[OF routed])
+    show ∃q. fst x = Tagged.state (Suc address) q
+      using local
+      by (iprover only: this)
+  qed
+  have blank: Zero = Machine.blank ?M
+    by simp
+  show ?thesis
+    by (simp only: compile.def; rule Tagged.assemble_iterate[OF lookup_blocks_present[OF found]
+      inactive_blocks blank scoped run])
+qed
+
+/// The reserved zero namespace is terminal on every tape in the compiled program.
+lemma step_reserved:
+  fixes program : Source.program
+    and address : ℕ
+    and t : tape ℕ
+  shows step (compile program) (Tagged.state Zero address, t) = Nothing
+proof -
+  have inactive: ∀routed ← blocks program. step (snd routed) (Tagged.state Zero address, t) = Nothing
+    by (auto simp: blocks.def list.every_member list.member_map member_interval_list intro: step_other_tag)
+  show ?thesis
+    by (simp only: compile.def; rule Tagged.assemble_step_missing[OF inactive])
+qed
+
+/// A missing source position gives a genuine terminal native configuration.
+lemma step_missing_entry:
+  assumes missing: nth program address = Nothing
+    shows step (compile program) (entry program address, t) = Nothing
+using missing
+by (simp add: entry.def step_reserved)

@@ -1,0 +1,707 @@
+/// Reading weighted conjunctive normal forms from the bytes of their text.
+///
+/// [`read`] parses the format of [`theory@Optimisation.MaxSAT.Format.Text`]
+/// directly from bytes. It locates lines and tokens with
+/// [`field_bounds`][`Data.Bytes.Scan.field_bounds`] and reads numerals in place
+/// with [`numeral_between`][`Data.Bytes.Scan.numeral_between`]. On failure it
+/// returns a [`wcnf_error`] with a byte offset. `Data.Bytes.Scan.position`
+/// converts the offset to a line and column.
+///
+/// The text reader is its specification: the bytes of a text read as a
+/// form exactly when the text does ([`read_of_string`]), and are refused
+/// exactly when the text is ([`read_of_string_refused`]). The format's
+/// separators and markers are ASCII, so the bytes of each line and token
+/// are the UTF-8 encoding of its text
+/// ([`fields_utf8`][`Data.Bytes.String.fields_utf8`]), and each token reads
+/// in place as its text does. In particular the bytes of a written form
+/// read back as the form ([`read_show_wcnf`]). Everything holds at grade
+/// $I$.
+theory Optimisation.MaxSAT.Format.Bytes where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+open import Data.Bytes.Fields
+open import Data.Bytes.Scan
+open import Data.Bytes.String
+open import Data.Char.Basic
+open import Data.List.Basic as List
+open import Data.List.Fields
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.String.Numeral
+open import Data.String.Tokens
+open import Data.Sum.Basic as Sum
+open import Data.Sum.Maybe
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Optimisation.MaxSAT.Basic
+open import Optimisation.MaxSAT.Format.Text
+open import Order.Linear
+
+/// Reading.
+section Reading
+
+/// Why a text is not a weighted normal form, with the byte offset where
+/// reading stopped.
+data wcnf_error
+  /// The token at the offset is not what its place in its line requires:
+  /// a weight or `h` first, then literals up to a closing `0` that ends the
+  /// line.
+  = UnexpectedToken ℕ
+  /// The line ending at the offset has no closing `0`.
+  | UnterminatedClause ℕ
+  deriving eq
+
+/// Read the token between two offsets as a token of a clause, a numeral
+/// with an optional minus sign (byte 45), as
+/// [`parse_entry`][`Optimisation.MaxSAT.Format.Text.parse_entry`] reads it.
+fun read_entry : bytes → ℕ × ℕ → maybe (maybe (literal ℕ)) where
+  read_entry b (j, k) =
+    (if code_at b j == 45 then Maybe.bind (numeral_between b (Suc j) k) (entry True)
+     else Maybe.bind (numeral_between b j k) (entry False))
+
+/// Read the tokens of a clause, given by their bounds, on the line ending at
+/// offset `e`: literals up to a closing `0` that ends the line.
+fun read_clause : bytes → ℕ → list (ℕ × ℕ) → wcnf_error + clause ℕ where
+  read_clause b e [] = Inl (UnterminatedClause e)
+| read_clause b e (t # ts) =
+    (case read_entry b t of
+       Nothing ⇒ Inl (UnexpectedToken (fst t))
+     | Just Nothing ⇒ (case ts of [] ⇒ Inr [] | u # us ⇒ Inl (UnexpectedToken (fst u)))
+     | Just (Just l) ⇒ Sum.map identity (Cons l) (read_clause b e ts))
+
+/// Read the first token of a line, between two offsets: `Just Nothing` for
+/// `h` (byte 104), and `Just (Just w)` for the weight $w$ of a soft clause.
+fun read_weight : bytes → ℕ × ℕ → maybe (maybe ℕ) where
+  read_weight b (j, k) =
+    (if code_at b j == 104 then (if k == Suc j then Just Nothing else Nothing)
+     else Maybe.map Just (numeral_between b j k))
+
+/// Read the tokens of the line ending at offset `e` as a clause with its
+/// weight, none for a hard clause.
+fun read_line : bytes → ℕ → list (ℕ × ℕ) → wcnf_error + (maybe ℕ × clause ℕ) where
+  read_line b e [] = Inl (UnterminatedClause e)
+| read_line b e (t # ts) =
+    (case read_weight b t of
+       Nothing ⇒ Inl (UnexpectedToken (fst t))
+     | Just weight ⇒ Sum.map identity (λc. (weight, c)) (read_clause b e ts))
+
+/// Whether a line, given by the bounds of its tokens, is skipped: it has no
+/// tokens, or its first token starts with `c` (byte 99).
+fun skipped : bytes → list (ℕ × ℕ) → bool where
+  skipped b [] = True
+| skipped b (t # ts) = (code_at b (fst t) == 99)
+
+/// Read the lines given by their bounds, skipping comments, after the
+/// clauses `A` already read, kept in reverse.
+fun read_lines : bytes → list (ℕ × ℕ) → wcnf ℕ → wcnf_error + wcnf ℕ where
+  read_lines b [] A = Inr (WCNF (reverse (hard A)) (reverse (soft A)))
+| read_lines b (line # rest) A =
+    (let tokens = field_bounds is_blank b (fst line) (snd line) in
+     if skipped b tokens then read_lines b rest A
+     else
+       (case read_line b (snd line) tokens of
+          Inl error ⇒ Inl error
+        | Inr clause ⇒ read_lines b rest (add_line clause A)))
+
+/// Read a weighted normal form from the bytes of its text.
+def read : bytes → wcnf_error + wcnf ℕ where
+  read b = read_lines b (field_bounds is_newline b 0 (size b)) (WCNF [] [])
+
+/// Agreement with the text reader.
+section Agreement
+
+/// The blanks are ASCII bytes.
+lemma blank_ascii:
+  assumes blank: is_blank y = True
+    shows y < 128
+proof -
+  have y = 32 ∨ y = 9 ∨ y = 13
+    using blank
+    by (simp only: is_blank.def true_iff lift_disjunction lift_equal)
+  then show ?thesis
+    by omega
+qed
+
+/// The line feed is an ASCII byte.
+lemma newline_ascii:
+  assumes newline: is_newline y = True
+    shows y < 128
+proof -
+  have y = 10
+    using newline
+    by (simp only: is_newline.def true_iff lift_equal)
+  then show ?thesis
+    by omega
+qed
+
+/// Reading the clause of a line after the clauses already read, kept in
+/// reverse, puts it after them.
+lemma add_line_reverse:
+  shows WCNF (reverse (hard (add_line found A)) ++ hard W) (reverse (soft (add_line found A)) ++ soft W) =
+        WCNF (reverse (hard A) ++ hard (add_line found W)) (reverse (soft A) ++ soft (add_line found W))
+proof -
+  obtain weight c where pair: found = (weight, c)
+    by (cases found) auto
+  show ?thesis
+    using pair
+    by (cases weight) auto
+qed
+
+/// The byte and text readers agree on an encoded clause token.
+lemma read_entry_utf8:
+  assumes split: drop j xs = encode (c # cs) ++ after
+    shows read_entry (of_list xs) (j, j + length (encode (c # cs))) = parse_entry (c # cs)
+proof (cases code c == 45)
+  case True
+  have minus: code c = 45
+    using True
+    by simp
+  have ascii: code c < 128
+    using minus
+    by omega
+  have drop (Suc j) xs = encode cs ++ after
+    using split ascii
+    by (rule drop_utf8_ascii)
+  then have numeral: numeral_between (of_list xs) (Suc j) (Suc j + length (encode cs)) = parse_natural cs
+    by (rule numeral_between_utf8)
+  have offset: j + length (encode (c # cs)) = Suc j + length (encode cs)
+    using utf8_ascii[OF ascii]
+    by simp
+  have (45 : ℕ) < 128
+    by omega
+  then have (code_at (of_list xs) j == 45) = (code c == 45)
+    by (rule code_at_utf8[OF split])
+  then have byte: (code_at (of_list xs) j == 45) = True
+    using True
+    by simp
+  show ?thesis
+    using byte numeral offset True
+    by (simp only: read_entry.simps parse_entry.simps bool.case.simps)
+next
+  case False
+  have (45 : ℕ) < 128
+    by omega
+  then have (code_at (of_list xs) j == 45) = (code c == 45)
+    by (rule code_at_utf8[OF split])
+  then have byte: (code_at (of_list xs) j == 45) = False
+    using False
+    by simp
+  have numeral: numeral_between (of_list xs) j (j + length (encode (c # cs))) = parse_natural (c # cs)
+    using split
+    by (rule numeral_between_utf8)
+  show ?thesis
+    using byte numeral False
+    by (simp only: read_entry.simps parse_entry.simps bool.case.simps)
+qed
+
+/// The byte and text readers agree on a clause weight or hard-clause marker.
+lemma read_weight_utf8:
+  assumes split: drop j xs = encode (c # cs) ++ after
+    shows read_weight (of_list xs) (j, j + length (encode (c # cs))) = parse_weight (c # cs)
+proof (cases code c == 104)
+  case True
+  have code c = 104
+    using True
+    by simp
+  then have ascii: code c < 128
+    by omega
+  have offset: j + length (encode (c # cs)) = Suc j + length (encode cs)
+    using utf8_ascii[OF ascii]
+    by simp
+  have (104 : ℕ) < 128
+    by omega
+  then have (code_at (of_list xs) j == 104) = (code c == 104)
+    by (rule code_at_utf8[OF split])
+  then have byte: (code_at (of_list xs) j == 104) = True
+    using True
+    by simp
+  show ?thesis
+  proof (cases cs)
+    case Nil
+    then have (j + length (encode (c # cs)) == Suc j) = True
+      using offset
+      by simp
+    then show ?thesis
+      using byte True Nil
+      by (simp only: read_weight.simps parse_weight.simps bool.case.simps list.case.simps)
+  next
+    case (Cons d ds)
+    obtain lead tail where first: utf8 (code d) = lead # tail
+                       and (code d < 128 ∧ lead = code d) ∨ (128 ≤ code d ∧ 192 ≤ lead)
+      by (rule utf8_first)
+    have 0 < length (encode cs)
+      using Cons first
+      by simp
+    then have (j + length (encode (c # cs)) == Suc j) = False
+      using offset
+      by (simp; omega)
+    then show ?thesis
+      using byte True Cons
+      by (simp only: read_weight.simps parse_weight.simps bool.case.simps list.case.simps)
+  qed
+next
+  case False
+  have (104 : ℕ) < 128
+    by omega
+  then have (code_at (of_list xs) j == 104) = (code c == 104)
+    by (rule code_at_utf8[OF split])
+  then have byte: (code_at (of_list xs) j == 104) = False
+    using False
+    by simp
+  have numeral: numeral_between (of_list xs) j (j + length (encode (c # cs))) = parse_natural (c # cs)
+    using split
+    by (rule numeral_between_utf8)
+  show ?thesis
+    using byte numeral False
+    by (simp only: read_weight.simps parse_weight.simps bool.case.simps)
+qed
+
+/// A line whose first token is read from the bytes of its encoding is
+/// skipped exactly when its text is a comment.
+lemma skipped_utf8:
+  assumes split: drop j xs = encode (c # cs) ++ after
+    shows skipped (of_list xs) ((j, k) # ts) = comment ((c # cs) # ws)
+proof -
+  have (99 : ℕ) < 128
+    by omega
+  then have (code_at (of_list xs) j == 99) = (code c == 99)
+    by (rule code_at_utf8[OF split])
+  then show ?thesis
+    by simp
+qed
+
+/// A token located between field bounds whose bytes are the encoding of a
+/// text is that encoding followed by the bytes after it, and its text is
+/// nonempty.
+lemma token_utf8:
+  assumes word: take (k - j) (drop j xs) = encode w
+      and located: drop j xs = take (k - j) (drop j xs) ++ drop k xs ∧ k = j + length (take (k - j) (drop j xs)) ∧ j < k
+    shows drop j xs = encode w ++ drop k xs ∧ k = j + length (encode w) ∧ w ≠ []
+proof -
+  have rejoined: drop j xs = take (k - j) (drop j xs) ++ drop k xs
+    using located
+    by blast
+  have size: k = j + length (take (k - j) (drop j xs))
+    using located
+    by blast
+  have order: j < k
+    using located
+    by blast
+  have drop j xs = take (k - j) (drop j xs) ++ drop k xs
+    by (rule rejoined)
+  also have ... = encode w ++ drop k xs
+    by (simp only: word)
+  finally have placed: drop j xs = encode w ++ drop k xs
+    by (exact this)
+  have counted: k = j + length (encode w)
+    using size
+    by (simp only: word)
+  have w ≠ []
+  proof
+    assume w = []
+    then have k = j
+      using counted
+      by simp
+    then show ⊥
+      using order
+      by omega
+  qed
+  then show ?thesis
+    using placed counted
+    by blast
+qed
+
+/// A token of a line, with bounds among field bounds, whose bytes are the
+/// encoding of a text reads as that text: as an entry of a clause, as the
+/// first token of a line, and as the start of a comment.
+lemma located_token:
+  assumes word: take (k - j) (drop j xs) = encode w
+      and located: drop j xs = take (k - j) (drop j xs) ++ drop k xs ∧ k = j + length (take (k - j) (drop j xs)) ∧ j < k
+    shows read_entry (of_list xs) (j, k) = parse_entry w ∧
+          read_weight (of_list xs) (j, k) = parse_weight w ∧
+          skipped (of_list xs) ((j, k) # ts) = comment (w # ws)
+proof -
+  have placed: drop j xs = encode w ++ drop k xs ∧ k = j + length (encode w) ∧ w ≠ []
+    using word located
+    by (rule token_utf8)
+  obtain c cs where text: w = c # cs
+    using placed
+    by (cases w) auto
+  have split: drop j xs = encode (c # cs) ++ drop k xs
+    using placed text
+    by simp
+  have bound: k = j + length (encode (c # cs))
+    using placed text
+    by simp
+  have read_entry (of_list xs) (j, j + length (encode (c # cs))) = parse_entry (c # cs)
+    using split
+    by (rule read_entry_utf8)
+  moreover have read_weight (of_list xs) (j, j + length (encode (c # cs))) = parse_weight (c # cs)
+    using split
+    by (rule read_weight_utf8)
+  moreover have skipped (of_list xs) ((j, k) # ts) = comment ((c # cs) # ws)
+    using split
+    by (rule skipped_utf8)
+  ultimately show ?thesis
+    using bound text
+    by simp
+qed
+
+/// The byte and text readers agree on the literals of a clause and its terminator.
+lemma read_clause_utf8:
+  assumes words: [take (k - j) (drop j xs) | (j, k) ← ts] = [encode w | w ← ws]
+      and located: ∀j k. (j, k) ∈ ts ⇒ drop j xs = take (k - j) (drop j xs) ++ drop k xs ∧ k = j + length (take (k - j) (drop j xs)) ∧ j < k
+    shows to_maybe (read_clause (of_list xs) e ts) = parse_clause ws
+using words located
+proof (induct ts arbitrary: ws)
+  case (Nil texts)
+  then have texts = []
+    by (cases texts) auto
+  then show ?case
+    by simp
+next
+  case (Cons t rest texts)
+  obtain j k where token: t = (j, k)
+    by (cases t) auto
+  obtain w vs where texts: texts = w # vs
+                and word: take (k - j) (drop j xs) = encode w
+                and others: [take (k - j) (drop j xs) | (j, k) ← rest] = [encode v | v ← vs]
+    using Cons.prems token
+    by (cases texts) auto
+  have here: drop j xs = take (k - j) (drop j xs) ++ drop k xs ∧ k = j + length (take (k - j) (drop j xs)) ∧ j < k
+    using Cons.prems token
+    by simp
+  have widened: ∀j k. (j, k) ∈ rest ⇒ (j, k) ∈ t # rest
+    by simp
+  have later: ∀j k. (j, k) ∈ rest ⇒ drop j xs = take (k - j) (drop j xs) ++ drop k xs ∧ k = j + length (take (k - j) (drop j xs)) ∧ j < k
+    using Cons.prems widened
+    by blast
+  have induction: to_maybe (read_clause (of_list xs) e rest) = parse_clause vs
+    using others later
+    by (rule Cons.IH)
+  have entry: read_entry (of_list xs) t = parse_entry w
+    using located_token[OF word here] token
+    by blast
+  show ?case
+  proof (cases parse_entry w)
+    case Nothing
+    then show ?thesis
+      using entry texts
+      by simp
+  next
+    case (Just found)
+    note read = Just
+    show ?thesis
+    proof (cases found)
+      case Nothing
+      then show ?thesis
+        using entry texts read others
+        by (cases rest; cases vs) auto
+    next
+      case (Just l)
+      then show ?thesis
+        using entry texts read induction to_maybe_map
+        by simp
+    qed
+  qed
+qed
+
+/// The tokens of a line read from the bytes between their bounds read as
+/// from their texts, and the line is skipped exactly when its text is a
+/// comment.
+lemma read_line_utf8:
+  assumes words: [take (k - j) (drop j xs) | (j, k) ← ts] = [encode w | w ← ws]
+      and located: ∀j k. (j, k) ∈ ts ⇒ drop j xs = take (k - j) (drop j xs) ++ drop k xs ∧ k = j + length (take (k - j) (drop j xs)) ∧ j < k
+    shows skipped (of_list xs) ts = comment ws ∧
+          to_maybe (read_line (of_list xs) e ts) = parse_line ws
+proof (cases ts)
+  case Nil
+  then have ws = []
+    using words
+    by (cases ws) auto
+  then show ?thesis
+    using Nil
+    by simp
+next
+  case (Cons t rest)
+  obtain j k where token: t = (j, k)
+    by (cases t) auto
+  obtain w vs where texts: ws = w # vs
+                and word: take (k - j) (drop j xs) = encode w
+                and others: [take (k - j) (drop j xs) | (j, k) ← rest] = [encode v | v ← vs]
+    using words Cons token
+    by (cases ws) auto
+  have here: drop j xs = take (k - j) (drop j xs) ++ drop k xs ∧ k = j + length (take (k - j) (drop j xs)) ∧ j < k
+    using located Cons token
+    by simp
+  have widened: ∀j k. (j, k) ∈ rest ⇒ (j, k) ∈ ts
+    using Cons
+    by simp
+  have later: ∀j k. (j, k) ∈ rest ⇒ drop j xs = take (k - j) (drop j xs) ++ drop k xs ∧ k = j + length (take (k - j) (drop j xs)) ∧ j < k
+    using located widened
+    by blast
+  have clause: to_maybe (read_clause (of_list xs) e rest) = parse_clause vs
+    using others later
+    by (rule read_clause_utf8)
+  have first: read_weight (of_list xs) (j, k) = parse_weight w ∧ skipped (of_list xs) ((j, k) # rest) = comment (w # vs)
+    using located_token[OF word here]
+    by blast
+  have to_maybe (read_line (of_list xs) e ts) = parse_line ws
+  proof (cases parse_weight w)
+    case Nothing
+    then show ?thesis
+      using first Cons token texts
+      by simp
+  next
+    case (Just weight)
+    then show ?thesis
+      using first Cons token texts clause to_maybe_map
+      by simp
+  qed
+  then show ?thesis
+    using first Cons token texts
+    by simp
+qed
+
+/// The lines read from the bytes between their bounds read as from their
+/// texts, after the clauses already read.
+lemma read_lines_utf8:
+  assumes lines: [take (e - i) (drop i xs) | (i, e) ← L] = [encode l | l ← ls]
+      and located: ∀i e. (i, e) ∈ L ⇒ drop i xs = take (e - i) (drop i xs) ++ drop e xs ∧ e = i + length (take (e - i) (drop i xs)) ∧ i < e
+      and inside: ∀i e. (i, e) ∈ L ⇒ e ≤ length xs
+    shows to_maybe (read_lines (of_list xs) L A) =
+          Maybe.map (λW. WCNF (reverse (hard A) ++ hard W) (reverse (soft A) ++ soft W)) (parse_lines [fields (is_blank ∘ code) l | l ← ls])
+using lines located inside
+proof (induct L arbitrary: ls A)
+  case (Nil texts start)
+  then have texts = []
+    by (cases texts) auto
+  then show ?case
+    by simp
+next
+  case (Cons line rest texts start)
+  obtain i e where bounds: line = (i, e)
+    by (cases line) auto
+  obtain l vs where texts: texts = l # vs
+                and text: take (e - i) (drop i xs) = encode l
+                and others: [take (e - i) (drop i xs) | (i, e) ← rest] = [encode v | v ← vs]
+    using Cons.prems bounds
+    by (cases texts) auto
+  have here: drop i xs = take (e - i) (drop i xs) ++ drop e xs ∧ e = i + length (take (e - i) (drop i xs)) ∧ i < e
+    using Cons.prems bounds
+    by simp
+  have widened: ∀i e. (i, e) ∈ rest ⇒ (i, e) ∈ line # rest
+    by simp
+  have later: ∀i e. (i, e) ∈ rest ⇒ drop i xs = take (e - i) (drop i xs) ++ drop e xs ∧ e = i + length (take (e - i) (drop i xs)) ∧ i < e
+    using Cons.prems widened
+    by blast
+  have within: ∀i e. (i, e) ∈ rest ⇒ e ≤ length xs
+    using Cons.prems widened
+    by blast
+  have last: e ≤ length xs
+    using Cons.prems bounds
+    by simp
+  have placed: drop i xs = encode l ++ drop e xs ∧ e = i + length (encode l) ∧ l ≠ []
+    using text here
+    by (rule token_utf8)
+  have split: drop i xs = encode l ++ drop e xs
+    using placed
+    by blast
+  have bytes: [take (k - j) (drop j xs) | (j, k) ← field_bounds is_blank (of_list xs) i (i + length (encode l))] = fields is_blank (encode l)
+    using split
+    by (rule field_bounds_of_list)
+  have ascii: ∀y. is_blank y = True ⇒ y < 128
+    using blank_ascii
+    by blast
+  have fields is_blank (encode l) = [encode w | w ← fields (is_blank ∘ code) l]
+    using ascii
+    by (rule fields_utf8)
+  then have words: [take (k - j) (drop j xs) | (j, k) ← field_bounds is_blank (of_list xs) i e] = [encode w | w ← fields (is_blank ∘ code) l]
+    using bytes placed
+    by simp
+  have tokens: ∀j k. (j, k) ∈ field_bounds is_blank (of_list xs) i e ⇒ drop j xs = take (k - j) (drop j xs) ++ drop k xs ∧ k = j + length (take (k - j) (drop j xs)) ∧ j < k
+    using member_field_bounds_of_list last
+    by blast
+  have reading: skipped (of_list xs) (field_bounds is_blank (of_list xs) i e) = comment (fields (is_blank ∘ code) l) ∧
+      to_maybe (read_line (of_list xs) e (field_bounds is_blank (of_list xs) i e)) = parse_line (fields (is_blank ∘ code) l)
+    using words tokens
+    by (rule read_line_utf8)
+  show ?case
+  proof (cases comment (fields (is_blank ∘ code) l))
+    case True
+    have to_maybe (read_lines (of_list xs) rest start) =
+        Maybe.map (λW. WCNF (reverse (hard start) ++ hard W) (reverse (soft start) ++ soft W)) (parse_lines [fields (is_blank ∘ code) v | v ← vs])
+      using others later within
+      by (rule Cons.IH)
+    then show ?thesis
+      using True reading bounds texts
+      by simp
+  next
+    case False
+    show ?thesis
+    proof (cases read_line (of_list xs) e (field_bounds is_blank (of_list xs) i e))
+      case (Inl error)
+      then have parse_line (fields (is_blank ∘ code) l) = Nothing
+        using reading
+        by simp
+      then show ?thesis
+        using False reading Inl bounds texts
+        by simp
+    next
+      case (Inr found)
+      then have parsed: parse_line (fields (is_blank ∘ code) l) = Just found
+        using reading
+        by simp
+      have to_maybe (read_lines (of_list xs) rest (add_line found start)) =
+          Maybe.map (λW. WCNF (reverse (hard (add_line found start)) ++ hard W) (reverse (soft (add_line found start)) ++ soft W)) (parse_lines [fields (is_blank ∘ code) v | v ← vs])
+        using others later within
+        by (rule Cons.IH)
+      then show ?thesis
+        using False reading Inr parsed bounds texts add_line_reverse
+        by (cases parse_lines [fields (is_blank ∘ code) v | v ← vs]) auto
+    qed
+  qed
+qed
+
+/// Reading a weighted normal form from the bytes of a text gives the form
+/// read from the text, and an error where that reading fails.
+lemma read_utf8:
+  shows to_maybe (read (of_string text)) = parse_wcnf text
+proof -
+  have whole: drop 0 (encode text) = encode text ++ []
+    by simp
+  have counted: size (of_list (encode text)) = 0 + length (encode text)
+    by (simp add: size.def of_list.def Array.length.simps)
+  have fits: size (of_list (encode text)) ≤ length (encode text)
+    using counted
+    by simp
+  have bytes: [take (e - i) (drop i (encode text)) | (i, e) ← field_bounds is_newline (of_list (encode text)) 0 (0 + length (encode text))] = fields is_newline (encode text)
+    using whole
+    by (rule field_bounds_of_list)
+  have ascii: ∀y. is_newline y = True ⇒ y < 128
+    using newline_ascii
+    by blast
+  have fields is_newline (encode text) = [encode l | l ← fields (is_newline ∘ code) text]
+    using ascii
+    by (rule fields_utf8)
+  then have lines: [take (e - i) (drop i (encode text)) | (i, e) ← field_bounds is_newline (of_list (encode text)) 0 (size (of_list (encode text)))] = [encode l | l ← fields (is_newline ∘ code) text]
+    using bytes counted
+    by simp
+  have bounded: e ≤ length (encode text) if member: (i, e) ∈ field_bounds is_newline (of_list (encode text)) 0 (size (of_list (encode text))) for i e
+  proof -
+    have 0 ≤ i ∧ i < e ∧ e ≤ size (of_list (encode text))
+      using member
+      by (rule member_field_bounds)
+    then show ?thesis
+      using counted
+      by simp
+  qed
+  have inside: ∀i e. (i, e) ∈ field_bounds is_newline (of_list (encode text)) 0 (size (of_list (encode text))) ⇒ e ≤ length (encode text)
+    using bounded
+    by blast
+  have placed: drop i (encode text) = take (e - i) (drop i (encode text)) ++ drop e (encode text) ∧ e = i + length (take (e - i) (drop i (encode text))) ∧ i < e
+    if member: (i, e) ∈ field_bounds is_newline (of_list (encode text)) 0 (size (of_list (encode text))) for i e
+    using member fits
+    by (rule member_field_bounds_of_list)
+  have located: ∀i e. (i, e) ∈ field_bounds is_newline (of_list (encode text)) 0 (size (of_list (encode text))) ⇒ drop i (encode text) = take (e - i) (drop i (encode text)) ++ drop e (encode text) ∧ e = i + length (take (e - i) (drop i (encode text))) ∧ i < e
+    using placed
+    by blast
+  have read: to_maybe (read_lines (of_list (encode text)) (field_bounds is_newline (of_list (encode text)) 0 (size (of_list (encode text)))) (WCNF [] [])) =
+      Maybe.map (λW. WCNF (reverse (hard (WCNF [] [])) ++ hard W) (reverse (soft (WCNF [] [])) ++ soft W)) (parse_lines [fields (is_blank ∘ code) l | l ← fields (is_newline ∘ code) text])
+    using lines located inside
+    by (rule read_lines_utf8)
+  have rebuilt: Maybe.map (λW. WCNF (reverse (hard (WCNF [] [])) ++ hard W) (reverse (soft (WCNF [] [])) ++ soft W)) m = m for m
+  proof (cases m)
+    case Nothing
+    then show ?thesis
+      by simp
+  next
+    case (Just W)
+    then show ?thesis
+      by (cases W) simp
+  qed
+  have unfolded: read (of_string text) = read_lines (of_list (encode text)) (field_bounds is_newline (of_list (encode text)) 0 (size (of_list (encode text)))) (WCNF [] [])
+    by (simp only: read.def of_string.def)
+  have parsed: parse_wcnf text = parse_lines [fields (is_blank ∘ code) l | l ← fields (is_newline ∘ code) text]
+    by (simp only: parse_wcnf.def token_lines.def)
+  show ?thesis
+    using read rebuilt unfolded parsed
+    by simp
+qed
+
+/// Agreement on UTF-8 input.
+section Specification
+
+/// The bytes of a text read as a weighted normal form exactly when the text
+/// does.
+theorem read_of_string:
+  shows read (of_string text) = Inr W ⇔ parse_wcnf text = Just W
+proof (cases read (of_string text))
+  case (Inl error)
+  then show ?thesis
+    using read_utf8[of text]
+    by simp
+next
+  case (Inr found)
+  have parsed: parse_wcnf text = Just found
+    using Inr read_utf8[of text]
+    by simp
+  show ?thesis
+    using Inr parsed
+    by auto
+qed
+
+/// The bytes of a text are refused exactly when the text is.
+theorem read_of_string_refused:
+  shows is_left (read (of_string text)) ⇔ parse_wcnf text = Nothing
+proof (cases read (of_string text))
+  case (Inl error)
+  then show ?thesis
+    using read_utf8[of text]
+    by simp
+next
+  case (Inr found)
+  have parsed: parse_wcnf text = Just found
+    using Inr read_utf8[of text]
+    by simp
+  show ?thesis
+    using Inr parsed
+    by simp
+qed
+
+/// The bytes of the text of a weighted normal form read back as the form.
+theorem read_show_wcnf:
+  shows read (of_string (show_wcnf W)) = Inr W
+proof -
+  have parse_wcnf (show_wcnf W) = Just W
+    by (rule parse_show_wcnf)
+  then show ?thesis
+    using read_of_string
+    by blast
+qed
+
+/// Examples.
+section Examples
+
+/// The bytes of the text of [`either`][`Optimisation.MaxSAT.Basic.either`]
+/// read back as it.
+example either_bytes:
+  shows read (of_string (show_wcnf either)) = Inr either
+by compute
+
+/// A clause without its closing `0` is refused at the end of its line.
+example unterminated_refused:
+  shows read (of_string "c three literals\nh 1 2\n") = Inl (UnterminatedClause 22)
+by compute
+
+/// The reader rejects `-0` at the start of that token.
+example negative_zero_refused:
+  shows read (of_string "h -0 0\n") = Inl (UnexpectedToken 2)
+by compute

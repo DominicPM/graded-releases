@@ -1,0 +1,304 @@
+/// Index-linked lists: lists of the naturals below a bound, held as rings
+/// in one array of successors, which join in constant time and come apart
+/// again exactly on backtracking.
+///
+/// The *elements* are the naturals below [`size`]. Every element lies on
+/// one *ring*: following [`successor`] from an element visits the other
+/// elements of its ring and comes back to it, and an element that has
+/// joined nothing is a ring of its own. [`join`] exchanges the successors
+/// of two elements, which makes one ring of two different rings, as the
+/// class lists of congruence closure and of the E-graphs of SMT solvers
+/// do; exchanging them again separates the rings, so a join is its own
+/// undo. A ring has no first element, so a list with a name is a ring with
+/// an *anchor*: for each *key* below [`key_count`], a code of
+/// `Data.Codec.OptionalNatural`, zero for the empty list and $x + 1$ for a
+/// list whose ring contains the element $x$. [`insert`] adds an element to
+/// the list of a key and [`append`] adds the list of one key to that of
+/// another, both in constant time. Clients number elements and keys as
+/// they need; $c$ kinds of list for each of the objects $0, 1, \ldots$ may
+/// use the element $c\,t + j$ for object $t$ on its list of kind $j$, and
+/// the key $c\,r + j$ for that list of the object $r$.
+///
+/// Changes made while a level is open are recorded on a [`log`], two
+/// words for each, and [`backtrack`] undoes those made since a level was
+/// opened, newest first. A join is undone by joining again, and an anchor
+/// is only written while its list is empty, so it is undone by emptying the
+/// list. Changes made with no level open are permanent and not recorded.
+/// A client keeping its own log of changes uses [`join_raw`] and
+/// [`insert_raw`], which record nothing, and reads [`anchor_code`] before
+/// an insertion to know whether it anchors the list.
+///
+/// Every operation is total. Elements and keys at or beyond the bounds are
+/// read as rings of their own and as empty lists, and operations on them
+/// change nothing; [`extend`] admits more of them. All tables hold
+/// naturals only, every operation takes the structure first and returns
+/// it, and every traversal is bounded by an explicit count.
+theory Data.Linked.Basic where
+
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+import Data.Array.Growth as Growth
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Linear
+
+/// The structure and its observations.
+section Rings
+
+/// The rings of the elements, the anchors of the lists of the keys, and the
+/// log that undoes their changes.
+structure linked = Linked
+  /// The successor of each element on its ring.
+  successors : Array.array ℕ,
+  /// For each key, zero when its list is empty and `x + 1` when the ring of
+  /// its list contains the element `x`.
+  anchors : Array.array ℕ,
+  /// The changes made while a level was open, two words each: `x + 1` and
+  /// `y` for an exchange of the successors of `x` and `y`, and zero and `k`
+  /// for the anchoring of the list of the key `k`.
+  log : vector ℕ,
+  /// The size of the log when each open level was opened, oldest first.
+  levels : vector ℕ
+
+/// No elements, keys or open levels.
+def empty : linked where
+  empty = Linked Array.empty Array.empty Vector.empty Vector.empty
+
+/// The number of elements: the elements are the naturals below it.
+def size : linked → ℕ where
+  size l = Array.length (successors l)
+
+/// The number of keys: the keys are the naturals below it.
+def key_count : linked → ℕ where
+  key_count l = Array.length (anchors l)
+
+/// The number of open levels.
+def level : linked → ℕ where
+  level l = Vector.size (levels l)
+
+/// The successor of an element in a table of successors: the element
+/// itself beyond the table.
+def follow : Array.array ℕ → ℕ → ℕ where
+  follow table x = default x (Array.get table x)
+
+/// The successor of an element on its ring.
+def successor : linked → ℕ → ℕ where
+  successor l x = follow (successors l) x
+
+/// The code of the anchor of a key's list: zero for the empty list, and
+/// beyond the keys.
+def anchor_code : linked → ℕ → ℕ where
+  anchor_code l k = default Zero (Array.get (anchors l) k)
+
+/// An element of the ring of a key's list, or `Nothing` for the empty list.
+def anchor : linked → ℕ → maybe ℕ where
+  anchor l k = Code.decode (anchor_code l k)
+
+/// The word of a log at an index: zero beyond its size.
+def word : vector ℕ → ℕ → ℕ where
+  word v i = default Zero (Vector.get v i)
+
+/// Traversals.
+section Traversals
+
+/// Combine the elements of a ring from the left, from `x` until the
+/// element before `start`, at most `remaining` of them.
+fun fold_from : (β → ℕ → β) → β → Array.array ℕ → ℕ → ℕ → ℕ → β where
+  fold_from f e table start x Zero = e |
+  fold_from f e table start x (Suc remaining) =
+    (let y = follow table x in
+     let e = f e x in
+     if y == start then e else fold_from f e table start y remaining)
+
+/// Combine at most `remaining` elements of the ring of `start` from the
+/// left, in ring order from `start`; a count of [`size`] or more combines
+/// the whole ring.
+def fold : (β → ℕ → β) → β → linked → ℕ → ℕ → β where
+  fold f e l start remaining = fold_from f e (successors l) start start remaining
+
+/// Combine at most `remaining` elements of the list of the key `k` from the
+/// left, in ring order from its anchor.
+def fold_list : (β → ℕ → β) → β → linked → ℕ → ℕ → β where
+  fold_list f e l k remaining =
+    (case anchor l k of
+       Nothing ⇒ e
+     | Just x ⇒ fold f e l x remaining)
+
+/// The first answer of `f` on the elements of a ring, in ring order from
+/// `x` until the element before `start`, at most `remaining` of them; the
+/// search stops at the first element that `f` answers.
+fun find_from : (ℕ → maybe β) → Array.array ℕ → ℕ → ℕ → ℕ → maybe β where
+  find_from f table start x Zero = Nothing |
+  find_from f table start x (Suc remaining) =
+    (case f x of
+       Just y ⇒ Just y
+     | Nothing ⇒
+         (let y = follow table x in
+          if y == start then Nothing else find_from f table start y remaining))
+
+/// The first answer of `f` on at most `remaining` elements of the ring of
+/// `start`, in ring order from `start`, as [`fold`] visits them.
+def find : (ℕ → maybe β) → linked → ℕ → ℕ → maybe β where
+  find f l start remaining = find_from f (successors l) start start remaining
+
+/// The first answer of `f` on at most `remaining` elements of the list of
+/// the key `k`, in ring order from its anchor, as [`fold_list`] visits them.
+def find_list : (ℕ → maybe β) → linked → ℕ → ℕ → maybe β where
+  find_list f l k remaining =
+    (case anchor l k of
+       Nothing ⇒ Nothing
+     | Just x ⇒ find f l x remaining)
+
+/// The elements of the ring of `x`, in ring order from `x`.
+def ring : linked → ℕ → list ℕ where
+  ring l x = reverse (fold (λxs y. y # xs) [] l x (Suc (size l)))
+
+/// The elements of the list of the key `k`, in ring order from its anchor.
+def contents : linked → ℕ → list ℕ where
+  contents l k =
+    (case anchor l k of
+       Nothing ⇒ []
+     | Just x ⇒ ring l x)
+
+/// Growth, joining and insertion.
+section Changes
+
+/// Extend a table of successors by `remaining` rings of their own, the
+/// elements from `x` upwards.
+fun singletons : Array.array ℕ → ℕ → ℕ → Array.array ℕ where
+  singletons table x Zero = table |
+  singletons table x (Suc remaining) = singletons (Array.push table x) (Suc x) remaining
+
+/// Admit the elements below `n`, each new one a ring of its own, and the
+/// keys below `k`, each new one with the empty list; smaller bounds change
+/// nothing. Each new element or key is one push, in amortised constant
+/// time.
+fun extend : linked → ℕ → ℕ → linked where
+  extend (Linked successors anchors log levels) n k =
+    (let m = Array.length successors in
+     let c = Array.length anchors in
+     Linked (singletons successors m (n - m)) (Growth.pad anchors (k - c) Zero) log levels)
+
+/// Exchange the successors of two elements of a table.
+def exchange : Array.array ℕ → ℕ → ℕ → Array.array ℕ where
+  exchange table x y =
+    (let a = follow table x in
+     let b = follow table y in
+     Array.set (Array.set table x b) y a)
+
+/// Add two words to a log when a level is open.
+def note : vector ℕ → bool → ℕ → ℕ → vector ℕ where
+  note log logging a b = (if logging then Vector.push (Vector.push log a) b else log)
+
+/// Exchange the successors of the elements `x` and `y`, recording nothing.
+/// Two elements of different rings come to lie on one ring, which runs
+/// from `x` round the former ring of `y` and back through the rest of the
+/// former ring of `x`; two different elements of one ring are separated,
+/// and exchanging again undoes either change. An element at or beyond the
+/// size changes nothing.
+fun join_raw : linked → ℕ → ℕ → linked where
+  join_raw (Linked successors anchors log levels) x y =
+    (let n = Array.length successors in
+     if x <? n && y <? n then Linked (exchange successors x y) anchors log levels
+     else Linked successors anchors log levels)
+
+/// Exchange the successors of the elements `x` and `y`, as [`join_raw`]
+/// does, recording the change when a level is open.
+fun join : linked → ℕ → ℕ → linked where
+  join (Linked successors anchors log levels) x y =
+    (let n = Array.length successors in
+     let logging = notb (Vector.is_empty levels) in
+     if x <? n && y <? n then
+       Linked (exchange successors x y) anchors (note log logging (Suc x) y) levels
+     else Linked successors anchors log levels)
+
+/// Add the element `x`, a ring of its own, to the list of the key `k`,
+/// recording nothing: anchor the empty list at `x`, or join `x` to the
+/// ring of the list. An element or key beyond the bounds changes nothing.
+/// An element already on a ring with others would bring them along.
+fun insert_raw : linked → ℕ → ℕ → linked where
+  insert_raw (Linked successors anchors log levels) k x =
+    (let code = default Zero (Array.get anchors k) in
+     if x <? Array.length successors && k <? Array.length anchors then
+       (case code of
+          Zero ⇒ Linked successors (Array.set anchors k (Suc x)) log levels
+        | Suc y ⇒ Linked (exchange successors y x) anchors log levels)
+     else Linked successors anchors log levels)
+
+/// Add the element `x` to the list of the key `k`, as [`insert_raw`] does,
+/// recording the change when a level is open.
+fun insert : linked → ℕ → ℕ → linked where
+  insert (Linked successors anchors log levels) k x =
+    (let code = default Zero (Array.get anchors k) in
+     let logging = notb (Vector.is_empty levels) in
+     if x <? Array.length successors && k <? Array.length anchors then
+       (case code of
+          Zero ⇒ Linked successors (Array.set anchors k (Suc x)) (note log logging Zero k) levels
+        | Suc y ⇒ Linked (exchange successors y x) anchors (note log logging (Suc y) x) levels)
+     else Linked successors anchors log levels)
+
+/// Add the list of the key `b` to the list of the key `a`, recording the
+/// change when a level is open: anchor an empty list of `a` where `b` is
+/// anchored, or join the two rings. The anchor of `b` is left as it is,
+/// so it reads the combined list too; the lists of two different keys must
+/// lie on different rings, since joining two elements of one ring
+/// separates them. An empty list of `b`, or a key `a` beyond the keys,
+/// changes nothing.
+fun append : linked → ℕ → ℕ → linked where
+  append (Linked successors anchors log levels) a b =
+    (let first = default Zero (Array.get anchors a) in
+     let second = default Zero (Array.get anchors b) in
+     let logging = notb (Vector.is_empty levels) in
+     case second of
+       Zero ⇒ Linked successors anchors log levels
+     | Suc y ⇒
+         (case first of
+            Zero ⇒
+              (if a <? Array.length anchors then
+                 Linked successors (Array.set anchors a second) (note log logging Zero a) levels
+               else Linked successors anchors log levels)
+          | Suc x ⇒ Linked (exchange successors x y) anchors (note log logging (Suc x) y) levels))
+
+/// Levels and backtracking.
+section Levels
+
+/// Open a level, marking the size of the log.
+fun open_level : linked → linked where
+  open_level (Linked successors anchors log levels) =
+    (let n = Vector.size log in
+     Linked successors anchors log (Vector.push levels n))
+
+/// Undo the changes recorded on the log above the size `mark`, newest
+/// first, at most `remaining` of them, and assemble the structure with the
+/// levels given.
+fun undo : Array.array ℕ → Array.array ℕ → vector ℕ → vector ℕ → ℕ → ℕ → linked where
+  undo successors anchors log levels mark Zero = Linked successors anchors log levels |
+  undo successors anchors log levels mark (Suc remaining) =
+    (let n = Vector.size log in
+     if n ≤? mark then Linked successors anchors log levels
+     else
+       (let tag = word log (n - 2) in
+        let y = word log (n - 1) in
+        let log = Vector.truncate log (n - 2) in
+        case tag of
+          Zero ⇒ undo successors (Array.set anchors y Zero) log levels mark remaining
+        | Suc x ⇒ undo (exchange successors x y) anchors log levels mark remaining))
+
+/// Return to the level `target`, zero being the level at which no level is
+/// open: undo the changes made since the level above it was opened, newest
+/// first, and close the levels above it. A target at or above the current
+/// level changes nothing.
+fun backtrack : linked → ℕ → linked where
+  backtrack (Linked successors anchors log levels) target =
+    (if Vector.size levels ≤? target then Linked successors anchors log levels
+     else
+       (let mark = word levels target in
+        let n = Vector.size log in
+        undo successors anchors log (Vector.truncate levels target) mark n))

@@ -1,0 +1,494 @@
+/// The interface between a theory solver and a Boolean search.
+///
+/// The search sees a theory only through its atoms. A theory's
+/// [`semantics`] names its models among candidate interpretations of type
+/// $\mu$, and gives each atom a truth value in each model. During the
+/// search the propositional assignment is a conjunction of literals over
+/// atoms, and the theory solver decides whether it is [`consistent`]: true
+/// in some model. It answers with a [`verdict`]: a model, a conflict clause
+/// with a certificate, or [`Unknown`]. A conflict clause consists of
+/// negations of assigned literals ([`conflicts`]) and is a
+/// [`theory_lemma`]: no model makes all its literals false. The search adds
+/// it as a clause, which blocks the assignment. A clause containing every
+/// literal of a theory lemma is one too ([`theory_lemma_weaken`]).
+///
+/// The solver is not trusted. Its answers are checked by functions the
+/// theory supplies: a validator of lemma certificates, which is
+/// [sound][`sound_validator`] when it accepts only theory lemmas, and tests
+/// of a returned model, which are [sound][`sound_model_test`] when they
+/// accept only genuine models and only literals true in them. A returned
+/// model is a concrete value, such as a rational assignment or a finite
+/// interpretation, and reaches the semantics through an embedding.
+///
+/// Truth of atoms is a proposition, not a Boolean, so that equality in an
+/// arbitrary domain is admitted, and a theory lemma is stated negatively,
+/// which is its constructive meaning. Every result holds at grade $I$.
+///
+/// Two theories [combine][`combine`] over the atoms of both: an
+/// interpretation is a pair of interpretations, one for each theory, and a
+/// model is a pair of models that satisfy a supplied agreement, such as
+/// giving shared terms one value. Each atom keeps the truth it has in its
+/// own theory. A clause whose atoms all belong to one theory is a theory
+/// lemma of the combination when it is one of that theory, so the
+/// [union][`validate_union`] of sound validators is sound
+/// ([`sound_validator_union`]). The [solver][`decide_union`] of a
+/// combination consults each theory's solver on the literals over its
+/// atoms and answers with a conflict of either or the pair of their
+/// models. Model tests of the two theories whose admitted models agree
+/// [test][`test_union`] models of the combination soundly
+/// ([`sound_model_test_union`]).
+theory Logic.SMT.Theory where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+open import Data.Product.Basic as Product
+open import Data.Sum.Basic
+open import Data.Sum.Maybe
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Verdict
+
+section Semantics, lemmas and conflicts
+
+/// The semantics of a theory over atoms of type `α`, with candidate
+/// interpretations of type `μ`.
+structure semantics μ α = Semantics
+  /// The interpretations that are models of the theory.
+  models : μ → prop,
+  /// The truth of each atom in an interpretation.
+  holds : μ → α → prop
+
+/// The truth of a literal, given the truth of each atom.
+fun literal_holds : (α → prop) → literal α → prop where
+  literal_holds truth (Positive a) = truth a |
+  literal_holds truth (Negative a) = ¬truth a
+
+/// A conjunction of literals holds when each of its literals does. The
+/// empty conjunction always holds.
+def conjunction_holds : (α → prop) → list (literal α) → prop where
+  conjunction_holds truth literals = ∀l ← literals. literal_holds truth l
+
+/// A conjunction of literals is consistent with a theory when it holds in
+/// some model.
+def consistent : semantics μ α → list (literal α) → prop where
+  consistent theory_semantics literals =
+    ∃M. models theory_semantics M ∧ conjunction_holds (holds theory_semantics M) literals
+
+/// A theory lemma is a clause that no model falsifies: the negations of
+/// its literals are inconsistent with the theory. The empty clause is a
+/// theory lemma only of a theory without models.
+def theory_lemma : semantics μ α → clause α → prop where
+  theory_lemma theory_semantics c = ¬consistent theory_semantics (List.map negate_literal c)
+
+/// A clause conflicts with a conjunction of literals when each of its
+/// literals negates a literal of the conjunction. Adding it to the search
+/// blocks every assignment extending the conjunction.
+def conflicts : clause α → list (literal α) → prop where
+  conflicts c literals = ∀l ← c. negate_literal l ∈ literals
+
+section Verdicts and their checks
+
+/// A validator of lemma certificates is sound when every clause it accepts
+/// is a theory lemma.
+def sound_validator : semantics μ α → (clause α → γ → bool) → prop where
+  sound_validator theory_semantics validate =
+    ∀c w. validate c w = True ⇒ theory_lemma theory_semantics c
+
+/// Tests of concrete models are sound, for an embedding of concrete models
+/// into interpretations, when every model that `admit` accepts embeds as a
+/// model of the theory and every literal that `test` accepts holds in the
+/// embedded interpretation. Admission is tested once per model, literals
+/// one at a time.
+def sound_model_test : semantics μ α → (ν → μ) → (ν → bool) →
+    (ν → literal α → bool) → prop where
+  sound_model_test theory_semantics embed admit test =
+    (∀m. admit m = True ⇒ models theory_semantics (embed m)) ∧
+     ∀m l. test m l = True ⇒ literal_holds (holds theory_semantics (embed m)) l
+
+section Laws
+
+/// The empty conjunction holds in every model.
+lemma conjunction_holds_nil [simp]:
+  shows conjunction_holds truth []
+  by (simp add: conjunction_holds.def)
+
+/// A conjunction with a first literal holds when that literal and the rest
+/// of the conjunction hold.
+lemma conjunction_holds_cons [simp]:
+  shows conjunction_holds truth (l # literals) ⇔
+        literal_holds truth l ∧ conjunction_holds truth literals
+  by (simp add: conjunction_holds.def)
+
+/// A concatenation of conjunctions holds when both parts hold.
+lemma conjunction_holds_append [simp]:
+  shows conjunction_holds truth (literals ++ others) ⇔
+        conjunction_holds truth literals ∧ conjunction_holds truth others
+  by (simp add: conjunction_holds.def)
+
+/// A conjunction holds exactly when each of its members holds.
+lemma conjunction_holds_iff:
+  shows conjunction_holds truth literals ⇔ ∀l. l ∈ literals ⇒ literal_holds truth l
+  by (simp add: conjunction_holds.def list.every_member)
+
+/// A literal and its negation never hold together.
+lemma literal_holds_negate:
+  assumes literal_holds truth (negate_literal l)
+    shows ¬literal_holds truth l
+using assms
+  by (cases l) auto
+
+/// A clause containing every literal of a theory lemma, in any order and
+/// beside others, is a theory lemma: a model falsifying the clause falsifies
+/// the lemma. Validators accept such weakened clauses.
+lemma theory_lemma_weaken:
+  assumes valid: theory_lemma theory_semantics d
+      and contained: ∀l. l ∈ d ⇒ l ∈ c
+    shows theory_lemma theory_semantics c
+using valid contained
+by (auto simp: theory_lemma.def consistent.def conjunction_holds_iff list.member_map)
+
+/// A theory lemma refutes every conjunction it conflicts with: a model of
+/// the conjunction would make every literal of the lemma false.
+proposition theory_lemma_conflicts:
+  assumes valid: theory_lemma theory_semantics c
+      and conflict: conflicts c literals
+    shows ¬consistent theory_semantics literals
+proof
+  assume consistent theory_semantics literals
+  then obtain M where model: models theory_semantics M
+                  and satisfied: conjunction_holds (holds theory_semantics M) literals
+    by (auto simp: consistent.def)
+  have conjunction_holds (holds theory_semantics M) (List.map negate_literal c)
+    using satisfied conflict
+    by (auto simp: conjunction_holds_iff conflicts.def list.every_member list.member_map)
+  then show ⊥
+    using valid model
+    by (auto simp: theory_lemma.def consistent.def)
+qed
+
+/// A conflict clause accepted by a sound validator refutes the conjunction
+/// it conflicts with.
+corollary validated_conflicts:
+  assumes sound: sound_validator theory_semantics validate
+      and accepted: validate c w = True
+      and conflict: conflicts c literals
+    shows ¬consistent theory_semantics literals
+proof -
+  have theory_lemma theory_semantics c
+    using sound accepted
+    by (auto simp: sound_validator.def)
+  then show ?thesis
+    using conflict
+    by (rule theory_lemma_conflicts)
+qed
+
+/// A model admitted by sound tests, in which every literal of a
+/// conjunction passes, witnesses that the conjunction is consistent.
+proposition tested_consistent:
+  assumes sound: sound_model_test theory_semantics embed admit test
+      and admitted: admit m = True
+      and passed: ∀l ← literals. test m l = True
+    shows consistent theory_semantics literals
+proof -
+  have models theory_semantics (embed m)
+    using sound admitted
+    by (auto simp: sound_model_test.def)
+  moreover have conjunction_holds (holds theory_semantics (embed m)) literals
+    using sound passed
+    by (auto simp: sound_model_test.def conjunction_holds_iff list.every_member)
+  ultimately show ?thesis
+    by (auto simp: consistent.def)
+qed
+
+/// Combining two theories.
+section Combination
+
+/// Whether an interpretation of each of two theories form a model of their
+/// combination: each is a model of its theory, and the two agree.
+fun combined_models : (μ → ν → prop) → semantics μ α → semantics ν β →
+    μ × ν → prop where
+  combined_models agreement first second (M, N) =
+    models first M ∧ models second N ∧ agreement M N
+
+/// The truth of an atom of a combination of two theories: an atom of the
+/// first theory in its interpretation, and an atom of the second in its.
+fun combined_holds : semantics μ α → semantics ν β → μ × ν → α + β → prop where
+  combined_holds first second (M, N) (Inl a) = holds first M a |
+  combined_holds first second (M, N) (Inr b) = holds second N b
+
+/// The combination of two theories, whose models agree as `agreement`
+/// requires, over the atoms of both.
+def combine : (μ → ν → prop) → semantics μ α → semantics ν β →
+    semantics (μ × ν) (α + β) where
+  combine agreement first second =
+    Semantics (combined_models agreement first second) (combined_holds first second)
+
+/// A model of a combination is a pair of models of its theories that agree.
+lemma models_combine [simp]:
+  shows models (combine agreement first second) (M, N) ⇔
+        models first M ∧ models second N ∧ agreement M N
+  by (simp add: combine.def)
+
+/// An atom of the first theory holds in a combination exactly when it
+/// holds in the first theory.
+lemma holds_combine_left [simp]:
+  shows holds (combine agreement first second) (M, N) (Inl a) ⇔ holds first M a
+  by (simp add: combine.def)
+
+/// An atom of the second theory holds in a combination exactly when it
+/// holds in the second theory.
+lemma holds_combine_right [simp]:
+  shows holds (combine agreement first second) (M, N) (Inr b) ⇔ holds second N b
+  by (simp add: combine.def)
+
+/// A conjunction of renamed literals holds exactly when the conjunction
+/// holds under the truth that the renaming pulls back.
+lemma conjunction_holds_rename:
+  assumes truths: ∀a. truth (f a) ⇔ other a
+    shows conjunction_holds truth (List.map (rename_literal f) literals) ⇔
+          conjunction_holds other literals
+proof (induct literals)
+  case (Cons l rest)
+  have literal_holds truth (rename_literal f l) ⇔ literal_holds other l
+    using truths by (cases l) simp
+  then show ?case
+    using Cons by simp
+qed simp
+
+/// A theory lemma of the first theory, over the atoms of a combination, is
+/// a theory lemma of the combination.
+lemma theory_lemma_left:
+  assumes valid: theory_lemma first d
+    shows theory_lemma (combine agreement first second) (List.map (rename_literal Inl) d)
+proof -
+  have ¬(models (combine agreement first second) (M, N) ∧
+         conjunction_holds (holds (combine agreement first second) (M, N))
+           (List.map negate_literal (List.map (rename_literal Inl) d))) for M N
+  proof
+    assume model: models (combine agreement first second) (M, N) ∧
+        conjunction_holds (holds (combine agreement first second) (M, N))
+          (List.map negate_literal (List.map (rename_literal Inl) d))
+    have ∀a. holds (combine agreement first second) (M, N) (Inl a) ⇔ holds first M a
+      by simp
+    then have conjunction_holds (holds (combine agreement first second) (M, N))
+        (List.map (rename_literal Inl) (List.map negate_literal d)) ⇔
+        conjunction_holds (holds first M) (List.map negate_literal d)
+      by (rule conjunction_holds_rename)
+    then have models first M ∧ conjunction_holds (holds first M) (List.map negate_literal d)
+      using model by (simp add: negate_rename_clause)
+    then show ⊥
+      using valid by (auto simp: theory_lemma.def consistent.def)
+  qed
+  then show ?thesis
+    by (auto simp: theory_lemma.def consistent.def)
+qed
+
+/// A theory lemma of the second theory, over the atoms of a combination,
+/// is a theory lemma of the combination.
+lemma theory_lemma_right:
+  assumes valid: theory_lemma second d
+    shows theory_lemma (combine agreement first second) (List.map (rename_literal Inr) d)
+proof -
+  have ¬(models (combine agreement first second) (M, N) ∧
+         conjunction_holds (holds (combine agreement first second) (M, N))
+           (List.map negate_literal (List.map (rename_literal Inr) d))) for M N
+  proof
+    assume model: models (combine agreement first second) (M, N) ∧
+        conjunction_holds (holds (combine agreement first second) (M, N))
+          (List.map negate_literal (List.map (rename_literal Inr) d))
+    have ∀b. holds (combine agreement first second) (M, N) (Inr b) ⇔ holds second N b
+      by simp
+    then have conjunction_holds (holds (combine agreement first second) (M, N))
+        (List.map (rename_literal Inr) (List.map negate_literal d)) ⇔
+        conjunction_holds (holds second N) (List.map negate_literal d)
+      by (rule conjunction_holds_rename)
+    then have models second N ∧ conjunction_holds (holds second N) (List.map negate_literal d)
+      using model by (simp add: negate_rename_clause)
+    then show ⊥
+      using valid by (auto simp: theory_lemma.def consistent.def)
+  qed
+  then show ?thesis
+    by (auto simp: theory_lemma.def consistent.def)
+qed
+
+/// A literal as a literal over the atoms that `side` recognises, when its
+/// atom is one of them. A clause projects literal by literal, by
+/// `traverse (project_literal side)`.
+fun project_literal : (γ → maybe α) → literal γ → maybe (literal α) where
+  project_literal side (Positive a) = Maybe.map Positive (side a) |
+  project_literal side (Negative a) = Maybe.map Negative (side a)
+
+/// A clause that projects onto the atoms that `side` recognises, as the
+/// images of an injection, is the renaming of its projection.
+lemma project_clause_rename:
+  assumes side: ∀a x. side a = Just x ⇒ a = injection x
+      and projected: traverse (project_literal side) c = Just d
+    shows c = List.map (rename_literal injection) d
+  using projected
+proof (induct c arbitrary: d)
+  case (Cons l rest)
+  then show ?case
+  proof (cases l)
+    case (Positive a)
+    then show ?thesis
+      using Cons side by (cases side a; cases (traverse (project_literal side) rest)) auto
+  next
+    case (Negative a)
+    then show ?thesis
+      using Cons side by (cases side a; cases (traverse (project_literal side) rest)) auto
+  qed
+qed auto
+
+/// A clause that projects onto the first theory's atoms is its
+/// projection, renamed into the combination.
+lemma project_clause_first:
+  assumes projected: traverse (project_literal left_to_maybe) c = Just d
+    shows c = List.map (rename_literal Inl) d
+proof -
+  have ∀a x. left_to_maybe a = Just x ⇒ a = Inl x
+    by (simp add: left_to_maybe_eq_just)
+  then show ?thesis
+    using projected by (rule project_clause_rename)
+qed
+
+/// A clause that projects onto the second theory's atoms is its
+/// projection, renamed into the combination.
+lemma project_clause_second:
+  assumes projected: traverse (project_literal to_maybe) c = Just d
+    shows c = List.map (rename_literal Inr) d
+proof -
+  have ∀a x. to_maybe a = Just x ⇒ a = Inr x
+    by (simp add: to_maybe_eq_just)
+  then show ?thesis
+    using projected by (rule project_clause_rename)
+qed
+
+/// The union of validators of two theories: a certificate of either theory
+/// validates a clause all of whose atoms belong to that theory.
+fun validate_union : (clause α → γ → bool) → (clause β → ε → bool) →
+    clause (α + β) → γ + ε → bool where
+  validate_union first second c (Inl w) =
+    (case traverse (project_literal left_to_maybe) c of Nothing ⇒ False | Just d ⇒ first d w) |
+  validate_union first second c (Inr w) =
+    (case traverse (project_literal to_maybe) c of Nothing ⇒ False | Just d ⇒ second d w)
+
+/// The union of sound validators of two theories is a sound validator of
+/// their combination, whatever the agreement of their models.
+theorem sound_validator_union:
+  assumes first_sound: sound_validator first validate_first
+      and second_sound: sound_validator second validate_second
+    shows sound_validator (combine agreement first second)
+            (validate_union validate_first validate_second)
+proof -
+  have theory_lemma (combine agreement first second) c
+    if accepted: validate_union validate_first validate_second c w = True for c w
+  proof (cases w)
+    case (Inl v)
+    then obtain d where projected: traverse (project_literal left_to_maybe) c = Just d
+                    and valid: validate_first d v = True
+      using accepted by (cases (traverse (project_literal left_to_maybe) c)) auto
+    have theory_lemma first d
+      using first_sound valid by (auto simp: sound_validator.def)
+    then show ?thesis
+      using project_clause_first[OF projected] by (simp add: theory_lemma_left)
+  next
+    case (Inr v)
+    then obtain d where projected: traverse (project_literal to_maybe) c = Just d
+                    and valid: validate_second d v = True
+      using accepted by (cases (traverse (project_literal to_maybe) c)) auto
+    have theory_lemma second d
+      using second_sound valid by (auto simp: sound_validator.def)
+    then show ?thesis
+      using project_clause_second[OF projected] by (simp add: theory_lemma_right)
+  qed
+  then show ?thesis
+    by (auto simp: sound_validator.def)
+qed
+
+/// The literals of a conjunction over the atoms that `side` recognises,
+/// projected onto them; the other literals are dropped.
+fun project_literals : (γ → maybe α) → list (literal γ) → list (literal α) where
+  project_literals side [] = [] |
+  project_literals side (l # literals) =
+    (case project_literal side l of
+       Nothing ⇒ project_literals side literals
+     | Just k ⇒ k # project_literals side literals)
+
+/// The solver of a combination of two theories: it consults each
+/// theory's solver on the literals over that theory's atoms, and answers
+/// with the first conflict, renamed into the combination and certified on
+/// that theory's side, or with the pair of their models.
+def decide_union : (list (literal α) → verdict ν α γ) → (list (literal β) → verdict ρ β ε) →
+    list (literal (α + β)) → verdict (ν × ρ) (α + β) (γ + ε) where
+  decide_union first second literals =
+    (case first (project_literals left_to_maybe literals) of
+       Consistent m ⇒
+         (case second (project_literals to_maybe literals) of
+            Consistent n ⇒ Consistent (m, n)
+          | Conflict c w ⇒ Conflict (List.map (rename_literal Inr) c) (Inr w)
+          | Unknown ⇒ Unknown)
+     | Conflict c w ⇒ Conflict (List.map (rename_literal Inl) c) (Inl w)
+     | Unknown ⇒ Unknown)
+
+/// The admission test of a combination: a model is admitted when both
+/// theories' admission tests accept it.
+def admit_union : (ν → bool) → (ν → bool) → ν → bool where
+  admit_union first second m = first m && second m
+
+/// The literal tests of a combination: a literal over an atom of either
+/// theory is tested by that theory's test.
+fun test_union : (ν → literal α → bool) → (ν → literal β → bool) →
+    ν → literal (α + β) → bool where
+  test_union first second m (Positive (Inl a)) = first m (Positive a) |
+  test_union first second m (Positive (Inr b)) = second m (Positive b) |
+  test_union first second m (Negative (Inl a)) = first m (Negative a) |
+  test_union first second m (Negative (Inr b)) = second m (Negative b)
+
+/// Sound model tests stay sound when the concrete models are first
+/// mapped by `f`.
+lemma sound_model_test_compose:
+  assumes sound: sound_model_test theory_semantics embed admit test
+    shows sound_model_test theory_semantics (embed ∘ f) (admit ∘ f) (test ∘ f)
+  using sound by (simp add: sound_model_test.def compose.def)
+
+/// Sound model tests of two theories, for concrete models whose admitted
+/// embeddings agree, give sound model tests of their combination: an
+/// admitted model embeds in each theory, and each literal is tested in
+/// its own theory.
+theorem sound_model_test_union:
+  assumes first_sound: sound_model_test first embed_first admit_first test_first
+      and second_sound: sound_model_test second embed_second admit_second test_second
+      and agreeing: ∀m. admit_first m = True ⇒ admit_second m = True ⇒
+                      agreement (embed_first m) (embed_second m)
+    shows sound_model_test (combine agreement first second) ⟨embed_first, embed_second⟩
+            (admit_union admit_first admit_second) (test_union test_first test_second)
+proof -
+  have models (combine agreement first second) (⟨embed_first, embed_second⟩ m)
+    if admitted: admit_union admit_first admit_second m = True for m
+    using admitted first_sound second_sound agreeing
+    by (auto simp: admit_union.def sound_model_test.def)
+  moreover have
+      literal_holds (holds (combine agreement first second) (⟨embed_first, embed_second⟩ m)) l
+    if passed: test_union test_first test_second m l = True for m l
+  proof -
+    have first_holds: ∀k. test_first m k = True ⇒ literal_holds (holds first (embed_first m)) k
+      using first_sound by (simp add: sound_model_test.def)
+    have second_holds:
+        ∀k. test_second m k = True ⇒ literal_holds (holds second (embed_second m)) k
+      using second_sound by (simp add: sound_model_test.def)
+    show ?thesis
+    proof (cases l)
+      case (Positive a)
+      then show ?thesis
+        using passed first_holds second_holds by (cases a; force)
+    next
+      case (Negative a)
+      then show ?thesis
+        using passed first_holds second_holds by (cases a; force)
+    qed
+  qed
+  ultimately show ?thesis
+    by (simp add: sound_model_test.def)
+qed

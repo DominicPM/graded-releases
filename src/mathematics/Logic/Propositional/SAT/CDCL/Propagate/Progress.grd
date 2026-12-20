@@ -1,0 +1,739 @@
+/// Coverage and trail support at the three stages of propagation.
+///
+/// Taking a literal advances the propagation pointer before its
+/// watches are visited. During either scan support is needed only up
+/// to the previous position. Once both scans have finished, their true
+/// blockers justify advancing the supported prefix by one.
+theory Logic.Propositional.SAT.CDCL.Propagate.Progress where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Parity
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.Vector.Pool.Basic
+open import Data.Vector.Pool.Laws
+open import Data.Vector.Pool.Pushing
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Blockers
+open import Logic.Propositional.SAT.CDCL.Propagate.Coverage
+open import Logic.Propositional.SAT.CDCL.Propagate.Long
+open import Logic.Propositional.SAT.CDCL.Propagate.Moving
+open import Logic.Propositional.SAT.CDCL.Propagate.Prefixes
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Saturation
+open import Logic.Propositional.SAT.CDCL.Propagate.Scan
+open import Logic.Propositional.SAT.CDCL.Propagate.Watching
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Coverage
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+section The current literal
+
+/// While scanning the watches of `k`, the pointer `p` is just past
+/// the entry that made `k` false. Earlier entries have propagated.
+def processing : solver τ γ → ℕ → ℕ → prop where
+  processing s p k =
+    0 < p ∧ p ≤ assigned s ∧ k = complement (trail_at s (p - 1)) ∧
+      prefixes_supported s (p - 1)
+
+/// The end of a vector in the storage of the watch pool.
+def vector_end : watches → ℕ → ℕ where
+  vector_end w v = start_of w v + size_of w v
+
+/// Coverage and support for ordinary propagation, with no clause
+/// ignored. The binary vector remains intact. The long scan maintains
+/// coverage outside the compaction gap and requires true blockers
+/// only for watches before the write offset.
+def scan_invariant : solver τ γ → ℕ → stage → ℕ → ℕ → ℕ → prop where
+  scan_invariant s p stage k i j =
+    let w = watches s in
+     let a = arena s in
+     let vs = values s in
+     4 ⋅ variables s ≤ count w ∧
+     (case stage of
+        Take ⇒ watches_complete a w ∧ prefixes_supported s p
+      | Binaries ⇒ processing s p k ∧ watches_complete a w ∧
+          blockers_before vs w (binaries k) i
+      | Longs ⇒ processing s p k ∧ scan_complete a w k j i ∧
+          blockers_before vs w (binaries k) (vector_end w (binaries k)) ∧
+          blockers_before vs w (longs k) j)
+
+/// Opening the binary scan advances the pointer, leaving the newly
+/// taken literal to be justified by its two scans.
+lemma scan_invariant_take:
+  assumes before: scan_invariant s p Take k i j
+      and pending: p < assigned s
+      and literal: l = complement (trail_at s p)
+    shows scan_invariant s (Suc p) Binaries l (start_of (watches s) (binaries l)) h
+proof -
+  have inside: Suc p ≤ assigned s
+    using pending
+    by omega
+  show ?thesis
+    using before inside literal blockers_start
+    by (simp add: scan_invariant.def processing.def)
+qed
+
+/// Once the binary scan reaches its end, all its blockers hold and
+/// the long scan starts with an empty processed prefix.
+lemma scan_invariant_switch:
+  assumes before: scan_invariant s p Binaries k i j
+      and done: vector_end (watches s) (binaries k) ≤ i
+    shows scan_invariant s p Longs k (start_of (watches s) (longs k))
+      (start_of (watches s) (longs k))
+proof -
+  let ?w = watches s
+  let ?v = binaries k
+  have complete: watches_complete (arena s) ?w
+      and previous: blockers_before (values s) ?w ?v i
+    using before
+    by (auto simp: scan_invariant.def)
+  have earlier: x < i if below: x < vector_end ?w ?v for x
+    using done below
+    by omega
+  have held: blockers_before (values s) ?w ?v (vector_end ?w ?v)
+    using previous earlier
+    by (auto simp: blockers_before.def)
+  show ?thesis
+    using before held scan_complete_start[OF complete] blockers_start
+    by (simp add: scan_invariant.def)
+qed
+
+section Extending the trail
+
+/// Every literal that already held still holds after an extension of
+/// a consistent trail.
+lemma holds_extended:
+  assumes previous: trail_consistent s
+      and current: trail_consistent u
+      and extension: extends_trail u s
+    shows ∀l. truth_at (values s) l = Holds ⇒ truth_at (values u) l = Holds
+proof
+     fix l
+  assume truth_at (values s) l = Holds
+  then have held: value s l = Holds
+    by (simp add: truth_at.def value.def)
+  obtain i where old: i < assigned s
+             and entry: trail_at s i = l
+    using holds_on_trail[OF previous held]
+    by auto
+  have larger: assigned s ≤ assigned u
+      and same: trail_at u i = trail_at s i
+    using extension old
+    by (auto simp: extends_trail.def)
+  have inside: i < assigned u
+    using larger old
+    by omega
+  show truth_at (values u) l = Holds
+    using trail_at_holds[OF current inside] same entry
+    by (simp add: truth_at.def value.def)
+qed
+
+/// Replaying saved assignments or propagating a new one leaves the
+/// previous supports and the true blockers intact.
+lemma scan_invariant_extend:
+  assumes before: scan_invariant s p stage k i j
+      and kept: trail_invariant s
+      and consistent: trail_consistent u
+      and extension: extends_trail u s
+      and stack: control u = control s
+      and depth: level u = level s
+      and same: arena u = arena s
+      and lists: watches u = watches s
+      and variables: variables u = variables s
+    shows scan_invariant u p stage k i j
+proof -
+  have previous: trail_consistent s
+      and ordered: levels_ordered s
+    using kept
+    by (simp add: trail_invariant.def)
+  have support: prefixes_supported u q if old: prefixes_supported s q for q
+    by (rule prefixes_extend[OF old ordered stack depth same extension])
+  have active: processing u p k if old: processing s p k
+  proof -
+    have positive: 0 < p
+        and upper: p ≤ assigned s
+        and position: k = complement (trail_at s (p - 1))
+        and prior: prefixes_supported s (p - 1)
+      using old
+      by (simp add: processing.def)
+    have early: p - 1 < assigned s
+      using positive upper
+      by omega
+    have growth: assigned s ≤ assigned u
+        and entry: trail_at u (p - 1) = trail_at s (p - 1)
+      using extension early
+      by (auto simp: extends_trail.def)
+    have inside: p ≤ assigned u
+      using upper growth
+      by omega
+    show ?thesis
+      using positive inside position entry support[OF prior]
+      by (simp add: processing.def)
+  qed
+  have retained: blockers_before (values u) w v h
+      if old: blockers_before (values s) w v h for w v h
+    by (rule blockers_preserved[OF old holds_extended[OF previous consistent extension]])
+  show ?thesis
+    using before same lists variables support active retained
+    by (cases stage) (auto simp: scan_invariant.def)
+qed
+
+section Passing a watch
+
+/// Visiting a binary entry whose blocker holds extends the processed
+/// part of the vector by one watch.
+lemma scan_invariant_pass:
+  assumes before: scan_invariant s p Binaries k i j
+      and whole: even (size_of (watches s) (binaries k))
+      and aligned: even (i - start_of (watches s) (binaries k))
+      and low: start_of (watches s) (binaries k) ≤ i
+      and high: i < vector_end (watches s) (binaries k)
+      and held: truth_at (values s) (watch_word (watches s) i) = Holds
+    shows scan_invariant s p Binaries k (i + 2) j
+proof -
+  let ?v = binaries k
+  let ?w = watches s
+  have old: blockers_before (values s) ?w ?v i
+    using before
+    by (simp add: scan_invariant.def)
+  have upper: i < start_of ?w ?v + size_of ?w ?v
+    using high
+    by (simp add: vector_end.def)
+  show ?thesis
+    using before blockers_pass[OF old whole aligned low upper held]
+    by (simp add: scan_invariant.def)
+qed
+
+/// Changing watch entries and clause positions leaves the variable
+/// count, assignment, trail and decision boundaries unchanged.
+def scan_frame : solver τ γ → solver τ γ → prop where
+  scan_frame s u =
+    variables u = variables s ∧ values u = values s ∧ assigned u = assigned s ∧
+      trail u = trail s ∧ control u = control s ∧ level u = level s
+
+/// After updates to the arena and watch lists the same literal is
+/// being processed if the earlier prefixes still have witnesses.
+lemma processing_frame:
+  assumes before: processing s p k
+      and frame: scan_frame s u
+      and prior: prefixes_supported u (p - 1)
+    shows processing u p k
+using before frame prior
+by (simp add: processing.def scan_frame.def trail_at.def)
+
+/// Saving a search position in a clause preserves the earlier
+/// witnesses as well as the current trail entry.
+lemma processing_metadata:
+  assumes before: processing s p k
+      and frame: scan_frame s u
+      and ordered: levels_ordered s
+      and same: Headers.same_clauses (arena s) (arena u)
+    shows processing u p k
+proof -
+  have prior: prefixes_supported s (p - 1)
+    using before
+    by (simp add: processing.def)
+  have stack: control u = control s
+      and depth: level u = level s
+      and length: assigned u = assigned s
+      and trail: trail u = trail s
+    using frame
+    by (simp add: scan_frame.def)
+  show ?thesis
+    by (rule processing_frame[OF before frame
+      prefixes_metadata[OF prior ordered stack depth length trail same]])
+qed
+
+/// Keeping a long watch records a true blocker at the write offset.
+/// It also preserves coverage, the support of earlier prefixes and all
+/// blockers in the completed binary vector.
+theorem scan_invariant_keep:
+  assumes before: scan_invariant s p Longs k i j
+      and scan: scanning (arena s) (watches s) k j i e
+      and visiting: i < e
+      and ordered: levels_ordered s
+      and frame: scan_frame s u
+      and same: Headers.same_clauses (arena s) (arena u)
+      and lists: watches u = keep (watches s) j d (watch_word (watches s) (Suc i))
+      and valid: d = watch_word (watches s) i ∨
+        d ∈ Arena.literals (arena s) (watch_word (watches s) (Suc i))
+      and held: truth_at (values s) d = Holds
+    shows scan_invariant u p Longs k (i + 2) (j + 2)
+proof -
+  let ?w = watches s
+  let ?v = longs k
+  let ?b = binaries k
+  let ?o = start_of ?w ?v
+  let ?r = watch_word ?w (Suc i)
+  let ?x = keep ?w j d ?r
+  have active: processing s p k
+      and covered: scan_complete (arena s) ?w k j i
+      and binary: blockers_before (values s) ?w ?b (vector_end ?w ?b)
+      and long: blockers_before (values s) ?w ?v j
+    using before
+    by (auto simp: scan_invariant.def)
+  have pool: well_formed ?w
+      and whole: even (size_of ?w ?v)
+      and ending: e = ?o + size_of ?w ?v
+      and lower: ?o ≤ j
+      and order: j ≤ i
+      and aligned: even (j - ?o)
+    using scan
+    by (auto simp: scanning.def)
+  have upper: j < ?o + size_of ?w ?v
+    using ending visiting order
+    by omega
+  obtain q where write: j = ?o + (q + q)
+             and within: Suc (q + q) < size_of ?w ?v
+    by (rule offset_watch[OF aligned lower upper whole])
+  have other: ?b ≠ ?v
+    using vectors_apart[of k k]
+    by simp
+  have complete: scan_complete (arena u) ?x k (j + 2) (i + 2)
+    by (rule scan_complete_same[OF scan_complete_keep[OF scan visiting covered valid] same])
+  have passed: blockers_before (values s) ?x ?v (j + 2)
+    by (rule blockers_keep[OF long pool whole aligned lower upper held])
+  have finished: blockers_before (values s) ?x ?b (vector_end ?w ?b)
+    by (rule blockers_keep_other[OF binary pool write within other])
+  have end_at: vector_end ?x ?b = vector_end ?w ?b
+      and count: count ?x = count ?w
+    by (simp add: vector_end.def keep.def)
+  have room: 4 ⋅ variables s ≤ count ?x
+    using before count
+    by (simp add: scan_invariant.def)
+  show ?thesis
+    using room frame lists complete passed finished end_at
+      processing_metadata[OF active frame ordered same]
+    by (simp add: scan_invariant.def scan_frame.def)
+qed
+
+/// Moving the watch to an unassigned literal preserves the earlier
+/// prefixes. The replacement blocks falsification on each of them,
+/// and its new vector is distinct from both vectors being scanned.
+theorem scan_invariant_move:
+  assumes before: scan_invariant s p Longs k i j
+      and scan: scanning (arena s) (watches s) k j i e
+      and visiting: i < e
+      and ordered: levels_ordered s
+      and frame: scan_frame s u
+      and consistent: trail_consistent s
+      and named: watch_word (watches s) (Suc i) = r
+      and others: keeps_others (arena s) (arena u) r
+      and previous: long_watch (arena s) o r
+      and apart: o ≠ k
+      and fresh: f ≠ k
+      and first: Arena.literal (arena u) r 0 = o
+      and second: Arena.literal (arena u) r 1 = f
+      and code: f < variables s + variables s
+      and unset: value s f = Unassigned
+      and lists: watches u = add (watches s) (longs f) o r
+    shows scan_invariant u p Longs k (i + 2) j
+proof -
+  let ?w = watches s
+  let ?v = longs k
+  let ?b = binaries k
+  let ?x = add ?w (longs f) o r
+  have room: 4 ⋅ variables s ≤ count ?w
+      and active: processing s p k
+      and covered: scan_complete (arena s) ?w k j i
+      and binary: blockers_before (values s) ?w ?b (vector_end ?w ?b)
+      and long: blockers_before (values s) ?w ?v j
+    using before
+    by (auto simp: scan_invariant.def)
+  have prior: prefixes_supported s (p - 1)
+    using active
+    by (simp add: processing.def)
+  have stack: control u = control s
+      and depth: level u = level s
+      and length: assigned u = assigned s
+      and trail: trail u = trail s
+    using frame
+    by (simp add: scan_frame.def)
+  have listed: r ∈ Layout.references (arena s)
+      and size: 2 ≤ Arena.size (arena s) r
+    using previous
+    by (auto simp: long_watch.def)
+  have large: 2 ≤ Arena.size (arena u) r
+    using size keeps_others_clause[OF others listed]
+    by simp
+  have watch: f ∈ take 2 (Arena.literals (arena u) r)
+    using second
+    by (simp add: first_two_literals[OF large])
+  have retained: prefixes_supported u (p - 1)
+    by (rule prefixes_move[OF prior ordered stack depth length trail consistent others watch unset])
+  have inside: longs f < count ?w
+    using watch_vectors[OF room code]
+    by simp
+  have complete: scan_complete (arena u) ?x k j (i + 2)
+    by (rule scan_complete_move[OF scan visiting covered named others previous apart fresh
+      first second inside])
+  have pool: well_formed ?w
+    using scan
+    by (simp add: scanning.def)
+  have other: ?b ≠ longs f
+      and distinct: ?v ≠ longs f
+    using vectors_apart[of k f] fresh
+    by auto
+  have passed: blockers_before (values s) ?x ?v j
+    by (rule blockers_add_other[OF long pool distinct])
+  have finished: blockers_before (values s) ?x ?b (vector_end ?w ?b)
+    by (rule blockers_add_other[OF binary pool other])
+  have start: start_of ?x ?b = start_of ?w ?b
+    using push_to_others[OF other, of ?w o] push_to_others[OF other, of (push_to ?w (longs f) o) r]
+    by (simp add: Watch.add.def)
+  have end_at: vector_end ?x ?b = vector_end ?w ?b
+    by (simp add: vector_end.def start add_size_other[OF other])
+  show ?thesis
+    using room frame lists complete passed finished end_at processing_frame[OF active frame retained]
+    by (simp add: scan_invariant.def scan_frame.def)
+qed
+
+section Closing a scan
+
+/// Truncating the long vector removes the compaction gap. All
+/// blockers in the two completed vectors hold.
+lemma scanned_truncate:
+  assumes before: scan_invariant s p Longs k e j
+      and scan: scanning (arena s) (watches s) k j e e
+    shows scanned_literal (values s)
+      (truncate_to (watches s) (longs k) (j - start_of (watches s) (longs k))) k
+proof -
+  let ?w = watches s
+  let ?v = longs k
+  let ?b = binaries k
+  let ?x = truncate_to ?w ?v (j - start_of ?w ?v)
+  have binary: blockers_before (values s) ?w ?b (vector_end ?w ?b)
+      and long: blockers_before (values s) ?w ?v j
+    using before
+    by (auto simp: scan_invariant.def)
+  have ending: e = start_of ?w ?v + size_of ?w ?v
+      and lower: start_of ?w ?v ≤ j
+      and order: j ≤ e
+    using scan
+    by (auto simp: scanning.def)
+  have upper: j ≤ start_of ?w ?v + size_of ?w ?v
+    using order ending
+    by simp
+  have other: ?b ≠ ?v
+    using vectors_apart[of k k]
+    by simp
+  have short: blockers_before (values s) ?x ?b (vector_end ?w ?b)
+    by (rule blockers_truncate_other[OF binary other])
+  have binary_end: start_of ?x ?b + size_of ?x ?b ≤ vector_end ?w ?b
+    using other
+    by (simp add: vector_end.def size_of_truncate_to)
+  have kept: blockers_before (values s) ?x ?v j
+      and long_end: start_of ?x ?v + size_of ?x ?v ≤ j
+    using blockers_truncate[OF long lower upper]
+    by simp
+  show ?thesis
+    by (rule scanned_literal_end[OF short binary_end kept long_end])
+qed
+
+/// After both scans the current literal has propagated. The blockers
+/// supply a witness for every clause whose second watch has just
+/// become false.
+theorem scan_invariant_finish:
+  assumes before: scan_invariant s p Longs k e j
+      and scan: scanning (arena s) (watches s) k j e e
+      and frame: scan_frame s u
+      and same: arena u = arena s
+      and lists: watches u =
+        truncate_to (watches s) (longs k) (j - start_of (watches s) (longs k))
+      and consistent: trail_consistent u
+      and fit: clauses_fit (arena u) n
+    shows scan_invariant u p Take 0 0 0
+proof -
+  have room: 4 ⋅ variables s ≤ count (watches s)
+      and active: processing s p k
+      and covered: scan_complete (arena s) (watches s) k j e
+    using before
+    by (auto simp: scan_invariant.def)
+  have complete: watches_complete (arena u) (watches u)
+    using same lists scan_complete_finish[OF scan covered]
+    by simp
+  have positive: 0 < p
+      and inside: p ≤ assigned s
+      and literal: k = complement (trail_at s (p - 1))
+      and prior: prefixes_supported s (p - 1)
+    using active
+    by (simp add: processing.def)
+  have step: Suc (p - 1) = p
+      and pending: p - 1 < assigned u
+    using positive inside frame
+    by (simp add: scan_frame.def; omega)
+  have scanned: scanned_literal (values u) (watches u) (complement (trail_at u (p - 1)))
+    using frame lists literal scanned_truncate[OF before scan]
+    by (simp add: scan_frame.def trail_at.def)
+  have retained: prefixes_supported u (p - 1)
+    using frame same prior
+    by (simp add: scan_frame.def prefixes_supported.def supported_levels.def supported.def
+      false_before.def trail_at.def level_start.def)
+  have after: prefixes_supported u p
+    using step prefixes_scanned[OF retained pending consistent complete fit scanned]
+    by simp
+  have space: 4 ⋅ variables u ≤ count (watches u)
+    using room frame lists
+    by (simp add: scan_frame.def)
+  show ?thesis
+    using space complete after
+    by (simp add: scan_invariant.def)
+qed
+
+section Preserving a fixed prefix
+
+/// During a trial propagation one clause may be ignored. The scan
+/// must still cover every watch and preserve the witnesses for the
+/// first m entries of the trail. No new witness is required for a
+/// clause that becomes false during the trial.
+def prefix_scan : solver τ γ → ℕ → stage → ℕ → ℕ → ℕ → prop where
+  prefix_scan s m stage k i j =
+    m ≤ assigned s ∧ supported s m m ∧ 4 ⋅ variables s ≤ count (watches s) ∧
+    (case stage of
+       Take ⇒ watches_complete (arena s) (watches s)
+     | Binaries ⇒ watches_complete (arena s) (watches s)
+     | Longs ⇒ scan_complete (arena s) (watches s) k j i)
+
+/// Ordinary propagation tracks each newly processed literal.
+/// A trial with a fixed prefix checks just that prefix throughout.
+def tracking : maybe ℕ → solver τ γ → ℕ → stage → ℕ → ℕ → ℕ → prop where
+  tracking cut s p stage k i j =
+    (case cut of
+       Nothing ⇒ scan_invariant s p stage k i j
+     | Just m ⇒ prefix_scan s m stage k i j)
+
+/// Starting a binary scan does not change either watch vector.
+lemma tracking_take:
+  assumes before: tracking cut s p Take k i j
+      and pending: p < assigned s
+      and literal: l = complement (trail_at s p)
+    shows tracking cut s (Suc p) Binaries l (start_of (watches s) (binaries l)) h
+using before
+by (cases cut; simp add: tracking.def prefix_scan.def; iprover only: scan_invariant_take pending literal)
+
+/// The gap in a long watch vector starts empty.
+lemma tracking_switch:
+  assumes before: tracking cut s p Binaries k i j
+      and done: vector_end (watches s) (binaries k) ≤ i
+    shows tracking cut s p Longs k (start_of (watches s) (longs k))
+      (start_of (watches s) (longs k))
+proof (cases cut)
+  case Nothing
+  show ?thesis
+    using before Nothing
+    by (simp add: tracking.def; iprover only: scan_invariant_switch done)
+next
+  case (Just m)
+  show ?thesis
+    using before Just
+    by (simp add: tracking.def prefix_scan.def; iprover only: scan_complete_start)
+qed
+
+/// Extending a trail does not disturb the witnesses in a fixed prefix.
+lemma tracking_extend:
+  assumes before: tracking cut s p stage k i j
+      and kept: trail_invariant s
+      and consistent: trail_consistent u
+      and extension: extends_trail u s
+      and stack: control u = control s
+      and depth: level u = level s
+      and same: arena u = arena s
+      and lists: watches u = watches s
+      and variables: variables u = variables s
+    shows tracking cut u p stage k i j
+proof (cases cut)
+  case Nothing
+  have old: scan_invariant s p stage k i j
+    using before Nothing
+    by (simp add: tracking.def)
+  show ?thesis
+    using scan_invariant_extend[OF old kept consistent extension stack depth same lists variables] Nothing
+    by (simp add: tracking.def)
+next
+  case (Just m)
+  have inside: m ≤ assigned s
+   and prior: supported s m m
+    using before Just
+    by (simp add: tracking.def prefix_scan.def)
+  have growth: assigned s ≤ assigned u
+    using extension
+    by (simp add: extends_trail.def)
+  have bound: m ≤ assigned u
+    using growth inside
+    by omega
+  have prefix: ∀q < m. trail_at u q = trail_at s q
+  proof
+       fix q
+    assume q < m
+    then have q < assigned s
+      using inside
+      by omega
+    then show trail_at u q = trail_at s q
+      using extension
+      by (auto simp: extends_trail.def)
+  qed
+  have after: supported u m m
+    by (rule supported_extend[OF prior prefix same]) simp
+  show ?thesis
+    using before Just after bound same lists variables
+    by (simp add: tracking.def prefix_scan.def)
+qed
+
+/// A watch on an ignored clause can be copied without a true
+/// blocker. Its position still has to be accounted for.
+theorem tracking_keep:
+  assumes before: tracking cut s p Longs k i j
+      and scan: scanning (arena s) (watches s) k j i e
+      and visiting: i < e
+      and ordered: levels_ordered s
+      and frame: scan_frame s u
+      and same: Headers.same_clauses (arena s) (arena u)
+      and lists: watches u = keep (watches s) j d (watch_word (watches s) (Suc i))
+      and valid: d = watch_word (watches s) i ∨
+        d ∈ Arena.literals (arena s) (watch_word (watches s) (Suc i))
+      and held: cut = Nothing ⇒ truth_at (values s) d = Holds
+    shows tracking cut u p Longs k (i + 2) (j + 2)
+proof (cases cut)
+  case Nothing
+  have old: scan_invariant s p Longs k i j
+   and true_blocker: truth_at (values s) d = Holds
+    using before held Nothing
+    by (simp add: tracking.def)
+  show ?thesis
+    using scan_invariant_keep[OF old scan visiting ordered frame same lists valid true_blocker] Nothing
+    by (simp add: tracking.def)
+next
+  case (Just m)
+  have prior: supported s m m
+   and covered: scan_complete (arena s) (watches s) k j i
+    using before Just
+    by (simp add: tracking.def prefix_scan.def)
+  have trail: trail u = trail s
+    using frame
+    by (simp add: scan_frame.def)
+  have complete: scan_complete (arena u) (watches u) k (j + 2) (i + 2)
+    using scan_complete_same[OF scan_complete_keep[OF scan visiting covered valid] same] lists
+    by simp
+  show ?thesis
+    using before Just complete supported_metadata[OF prior same trail] frame lists
+    by (simp add: tracking.def prefix_scan.def scan_frame.def keep.def)
+qed
+
+/// A new watch on an unassigned literal cannot make both watches
+/// false in any earlier prefix of the trail.
+theorem tracking_move:
+  assumes before: tracking cut s p Longs k i j
+      and scan: scanning (arena s) (watches s) k j i e
+      and visiting: i < e
+      and ordered: levels_ordered s
+      and frame: scan_frame s u
+      and consistent: trail_consistent s
+      and named: watch_word (watches s) (Suc i) = r
+      and others: keeps_others (arena s) (arena u) r
+      and previous: long_watch (arena s) o r
+      and apart: o ≠ k
+      and fresh: f ≠ k
+      and first: Arena.literal (arena u) r 0 = o
+      and second: Arena.literal (arena u) r 1 = f
+      and code: f < variables s + variables s
+      and unset: value s f = Unassigned
+      and lists: watches u = add (watches s) (longs f) o r
+    shows tracking cut u p Longs k (i + 2) j
+proof (cases cut)
+  case Nothing
+  have old: scan_invariant s p Longs k i j
+    using before Nothing
+    by (simp add: tracking.def)
+  show ?thesis
+    using scan_invariant_move[OF old scan visiting ordered frame consistent named others previous apart fresh
+      first second code unset lists] Nothing
+    by (simp add: tracking.def)
+next
+  case (Just m)
+  have room: 4 ⋅ variables s ≤ count (watches s)
+   and prior: supported s m m
+   and bound: m ≤ assigned s
+   and covered: scan_complete (arena s) (watches s) k j i
+    using before Just
+    by (simp add: tracking.def prefix_scan.def)
+  have listed: r ∈ Layout.references (arena s)
+   and size: 2 ≤ Arena.size (arena s) r
+    using previous
+    by (auto simp: long_watch.def)
+  have large: 2 ≤ Arena.size (arena u) r
+    using size keeps_others_clause[OF others listed]
+    by simp
+  have watch: f ∈ take 2 (Arena.literals (arena u) r)
+    using second
+    by (simp add: first_two_literals[OF large])
+  have trail: trail u = trail s
+    using frame
+    by (simp add: scan_frame.def)
+  have after: supported u m m
+    by (rule supported_move[OF prior consistent bound others trail watch unset])
+  have inside: longs f < count (watches s)
+    using watch_vectors[OF room code]
+    by simp
+  have complete: scan_complete (arena u) (watches u) k j (i + 2)
+    using scan_complete_move[OF scan visiting covered named others previous apart fresh first second inside] lists
+    by simp
+  show ?thesis
+    using Just complete frame lists bound room after
+    by (simp add: tracking.def prefix_scan.def scan_frame.def)
+qed
+
+/// Closing the compaction gap restores complete watch lists. A
+/// trial keeps its original prefix instead of advancing it.
+theorem tracking_finish:
+  assumes before: tracking cut s p Longs k e j
+      and scan: scanning (arena s) (watches s) k j e e
+      and frame: scan_frame s u
+      and same: arena u = arena s
+      and lists: watches u =
+        truncate_to (watches s) (longs k) (j - start_of (watches s) (longs k))
+      and consistent: trail_consistent u
+      and fit: clauses_fit (arena u) n
+    shows tracking cut u p Take 0 0 0
+proof (cases cut)
+  case Nothing
+  have old: scan_invariant s p Longs k e j
+    using before Nothing
+    by (simp add: tracking.def)
+  show ?thesis
+    using scan_invariant_finish[OF old scan frame same lists consistent fit] Nothing
+    by (simp add: tracking.def)
+next
+  case (Just m)
+  have prior: supported s m m
+   and covered: scan_complete (arena s) (watches s) k j e
+    using before Just
+    by (simp add: tracking.def prefix_scan.def)
+  have complete: watches_complete (arena u) (watches u)
+    using same lists scan_complete_finish[OF scan covered]
+    by simp
+  have trail: trail u = trail s
+    using frame
+    by (simp add: scan_frame.def)
+  show ?thesis
+    using before Just complete supported_same[OF prior trail same] frame lists
+    by (simp add: tracking.def prefix_scan.def scan_frame.def)
+qed

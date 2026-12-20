@@ -1,0 +1,336 @@
+/// Certificates of unsatisfiability and of objective bounds for constraint
+/// models: explained clauses refuted by a pseudo-Boolean proof log.
+///
+/// A solver that learns clauses lazily reasons about bound atoms
+/// $x \ge k$, explains each propagation by a clause that a constraint
+/// implies, and derives new clauses from them by unit propagation. Its
+/// [`certificate`] records this reasoning in three parts:
+///
+/// - the [`atom_table`], whose positions number the atoms it uses as the
+///   variables of a pseudo-Boolean proof log;
+/// - a list of [`reason`]s, each justifying a clause over atom numbers:
+///   `Explained i h c` when the clause, read through the table
+///   ([`translate_literal`]), explains the constraint at position $i$ of the model
+///   as the hint $h$ directs ([`explained`]), and `Ordered j k` for the
+///   clause $\lnot(x \ge u) \lor (x \ge \ell)$ between two atoms on one
+///   variable with $\ell \le u$;
+/// - a proof log of `Optimisation.PseudoBoolean.Log` refuting these
+///   clauses, which typically consists of the solver's learnt clauses as
+///   propagation steps.
+///
+/// [`refutes`] checks every reason and then the log over the justified
+/// clauses. Soundness ([`refutes_sound`]) reads a solution $a$ as the
+/// valuation giving each atom number the truth value of its atom under $a$
+/// ([`atom_valuation`]): every justified clause holds under it
+/// ([`reason_clauses_sound`]), so a refutation leaves no solution. An
+/// objective bound is a refutation of the model together with the
+/// objective at most $k$ ([`bounds`], [`bounds_sound`]). Everything holds
+/// at grade $I$.
+theory Optimisation.Constraint.Certificate where
+
+import Algebra.Group.Basic
+import Algebra.Monoid
+import Algebra.OrderedSemiring
+import Algebra.Ring.Basic
+import Algebra.Ring.Ordered
+import Algebra.Semiring
+open import Arithmetic.Integer.Basic
+import Arithmetic.Integer.Discrete
+import Arithmetic.Integer.Order as Integer
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Index
+open import Data.Maybe.Basic
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Logic.Propositional.CNF.Basic
+import Logic.Propositional.CNF.Semantics as CNF
+open import Optimisation.Constraint.Explanation
+open import Optimisation.Constraint.Model
+open import Optimisation.Constraint.Propagator
+import Optimisation.PseudoBoolean.Constraint as Pseudo
+import Optimisation.PseudoBoolean.Log as Log
+open import Order.Linear
+
+/// Numbered atoms.
+section Atoms
+
+/// The atoms of a certificate, numbered as pseudo-Boolean variables by
+/// their positions.
+alias atom_table = Array.array atom
+
+/// The valuation of numbered atoms under an assignment of integers: each
+/// number takes the truth value of its atom, and numbers beyond the table
+/// are false.
+def atom_valuation : atom_table → (ℕ → ℤ) → ℕ → bool where
+  atom_valuation atoms a j =
+    (case Array.get atoms j of
+       Nothing ⇒ False
+     | Just p ⇒ atom_holds a p)
+
+/// The literal over atoms that a literal over atom numbers stands for.
+fun translate_literal : atom_table → literal ℕ → maybe (literal atom) where
+  translate_literal atoms (Positive j) =
+    (case Array.get atoms j of
+       Nothing ⇒ Nothing
+     | Just p ⇒ Just (Positive p))
+| translate_literal atoms (Negative j) =
+    (case Array.get atoms j of
+       Nothing ⇒ Nothing
+     | Just p ⇒ Just (Negative p))
+
+/// A translated literal has the truth value of its numbered original.
+lemma translate_literal_sound:
+  assumes translated: translate_literal atoms l = Just m
+    shows evaluate_literal (atom_holds a) m = evaluate_literal (atom_valuation atoms a) l
+proof (cases l)
+  case (Positive j)
+  then show ?thesis
+    using translated
+    by (cases Array.get atoms j; auto simp: atom_valuation.def)
+next
+  case (Negative j)
+  then show ?thesis
+    using translated
+    by (cases Array.get atoms j; auto simp: atom_valuation.def)
+qed
+
+/// A translated clause has the truth value of its numbered original.
+lemma translate_sound:
+  assumes translated: traverse (translate_literal atoms) c = Just d
+    shows evaluate_clause (atom_holds a) d = evaluate_clause (atom_valuation atoms a) c
+using translated
+proof (induct c arbitrary: d)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest result)
+  obtain m ms where head: translate_literal atoms l = Just m
+                and tail: traverse (translate_literal atoms) rest = Just ms
+                and shape: result = m # ms
+    using Cons.prems
+    by (cases translate_literal atoms l; cases traverse (translate_literal atoms) rest; auto)
+  show ?case
+    using translate_literal_sound[OF head] Cons.IH[OF tail] shape
+    by simp
+qed
+
+/// Reasons for clauses.
+section Reasons
+
+/// The reason a certificate gives for a clause over atom numbers.
+data reason
+  = /// The clause explains the constraint at a position of the model,
+    /// counted from $0$, as the hint directs.
+    Explained ℕ hint (clause ℕ)
+  | /// The order of bounds on one variable: the atom numbered $k$,
+    /// $x \ge u$, implies the atom numbered $j$, $x \ge \ell$, when
+    /// $\ell \le u$; the clause is $\lnot k \lor j$.
+    Ordered ℕ ℕ
+
+/// The clause a reason justifies, when it checks against the model and the
+/// atom table.
+fun reason_clause : list constraint → atom_table → reason → maybe (clause ℕ) where
+  reason_clause model atoms (Explained i h c) =
+    (case (nth model i, traverse (translate_literal atoms) c) of
+       (Just C, Just d) ⇒ (if explained C h d then Just c else Nothing)
+     | _ ⇒ Nothing)
+| reason_clause model atoms (Ordered j k) =
+    (case (Array.get atoms j, Array.get atoms k) of
+       (Just (AtLeast x low), Just (AtLeast y high)) ⇒
+         (if (x == y) && (low ≤? high) then Just [Negative k; Positive j] else Nothing)
+     | _ ⇒ Nothing)
+
+/// Every clause justified by a reason holds under the atom valuation of a
+/// solution of the model.
+lemma reason_clause_sound:
+    fixes model : list constraint
+  assumes justified: reason_clause model atoms r = Just c
+      and solution: a ⊨ model
+    shows evaluate_clause (atom_valuation atoms a) c = True
+proof (cases r)
+  case (Explained i h e)
+  obtain C d where position: nth model i = Just C
+               and translated: traverse (translate_literal atoms) e = Just d
+               and accepted: explained C h d = True
+               and same: c = e
+    using justified Explained
+    by (cases nth model i; cases traverse (translate_literal atoms) e; auto; cases explained C h d; auto)
+  have a ⊨ C
+    using solution nth_member_bound[OF position]
+    by (auto intro: satisfies_all_member)
+  then have evaluate_clause (atom_holds a) d = True
+    using explained_sound[OF accepted]
+    by (simp add: explains.def)
+  then show ?thesis
+    using translate_sound[OF translated] same
+    by simp
+next
+  case (Ordered j k)
+  obtain x low y high where lower: Array.get atoms j = Just (AtLeast x low)
+                        and upper: Array.get atoms k = Just (AtLeast y high)
+                        and same_variable: x = y
+                        and ordered: low ≤ high
+                        and shape: c = [Negative k; Positive j]
+    using justified Ordered
+    by (cases Array.get atoms j; cases Array.get atoms k; auto)
+  show ?thesis
+    using lower upper same_variable ordered shape
+    by (cases high ≤ a y; auto simp: atom_valuation.def; omega)
+qed
+
+/// Every clause justified by checked reasons holds under the atom
+/// valuation of a solution.
+lemma reason_clauses_sound:
+    fixes model : list constraint
+  assumes justified: traverse (reason_clause model atoms) rs = Just cs
+      and solution: a ⊨ model
+      and member: c ∈ cs
+    shows evaluate_clause (atom_valuation atoms a) c = True
+using justified member
+proof (induct rs arbitrary: cs)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons r rest clauses)
+  obtain d ds where head: reason_clause model atoms r = Just d
+                and tail: traverse (reason_clause model atoms) rest = Just ds
+                and shape: clauses = d # ds
+    using Cons.prems
+    by (cases reason_clause model atoms r; cases traverse (reason_clause model atoms) rest; auto)
+  have c = d ∨ c ∈ ds
+    using Cons.prems shape
+    by simp
+  then show ?case
+    using reason_clause_sound[OF head solution] Cons.IH[OF tail]
+    by auto
+qed
+
+/// Refutations and bounds.
+section Certificates
+
+/// A certificate that a constraint model is unsatisfiable: the atoms it
+/// numbers, the reasons for clauses over them, and a pseudo-Boolean proof
+/// log refuting those clauses.
+structure certificate = Certificate
+  /// The bound atoms, numbered by position.
+  atoms : atom_table,
+  /// The reasons for the clauses that start the proof log.
+  reasons : list reason,
+  /// The proof log, over the clauses in the order of their reasons.
+  steps : list Log.step
+
+/// Accept a certificate refuting a model: every reason checks, and the
+/// proof log refutes the clauses they justify.
+def refutes : list constraint → certificate → bool where
+  refutes model cert =
+    (case traverse (reason_clause model (atoms cert)) (reasons cert) of
+       Nothing ⇒ False
+     | Just clauses ⇒ Log.refutes (Array.length (atoms cert)) [Pseudo.of_clause c | c ← clauses] (steps cert))
+
+/// The checker is sound: a model with an accepted certificate has no
+/// solution.
+theorem refutes_sound:
+    fixes model : list constraint
+  assumes accepted: refutes model cert = True
+    shows ¬satisfiable model
+proof
+  assume satisfiable model
+  then obtain a where solution: a ⊨ model
+    by (auto simp: satisfiable.def)
+  obtain clauses where justified: traverse (reason_clause model (atoms cert)) (reasons cert) = Just clauses
+                   and refuted: Log.refutes (Array.length (atoms cert)) [Pseudo.of_clause c | c ← clauses] (steps cert) = True
+    using accepted
+    by (cases traverse (reason_clause model (atoms cert)) (reasons cert); auto simp: refutes.def)
+  have ∀c. c ∈ clauses ⇒ evaluate_clause (atom_valuation (atoms cert) a) c = True
+    using reason_clauses_sound[OF justified solution]
+    by blast
+  then have CNF.satisfies (atom_valuation (atoms cert) a) clauses
+    by (simp add: CNF.satisfies_iff all_member CNF.satisfies_clause.def true_iff)
+  then have Pseudo.satisfies_all (atom_valuation (atoms cert) a) [Pseudo.of_clause c | c ← clauses]
+    by (simp add: Pseudo.satisfies_of_clauses)
+  then have Pseudo.satisfiable [Pseudo.of_clause c | c ← clauses]
+    by (auto simp: Pseudo.satisfiable.def)
+  then show ⊥
+    using Log.refutes_sound[OF refuted]
+    by simp
+qed
+
+/// Accept a certificate that every solution of a model makes the linear
+/// objective $\sum_i c_i x_i$ exceed $k$: it refutes the model with the
+/// objective at most $k$ appended, so that the positions of the model's
+/// constraints are unchanged.
+def bounds : list constraint → list (ℤ × ℕ) → ℤ → certificate → bool where
+  bounds model objective k cert = refutes (model ++ [Linear objective k]) cert
+
+/// Every solution of a model with an accepted bound makes the objective
+/// exceed it.
+theorem bounds_sound:
+    fixes model : list constraint
+  assumes accepted: bounds model objective k cert = True
+      and solution: a ⊨ model
+    shows k < linear_value a objective
+proof (cases linear_value a objective ≤ k)
+  case True
+  then have a ⊨ model ++ [Linear objective k]
+    using solution
+    by (simp add: satisfies_all.def)
+  then have satisfiable (model ++ [Linear objective k])
+    by (auto simp: satisfiable.def)
+  then show ?thesis
+    using refutes_sound accepted
+    by (auto simp: bounds.def)
+next
+  case False
+  then show ?thesis
+    by omega
+qed
+
+/// Examples.
+section Examples
+
+/// The model $x_0 + x_1 \le 1$, $x_0 \ge 1$, $x_1 \ge 1$.
+def crowded : list constraint where
+  crowded = [Linear [(1, 0); (1, 1)] 1; Linear [(-1, 0)] (-1); Linear [(-1, 1)] (-1)]
+
+/// The refutation of [`crowded`]: the atoms $x_0 \ge 1$ and $x_1 \ge 1$,
+/// one explanation from each constraint, and one propagation step.
+def crowded_certificate : certificate where
+  crowded_certificate =
+    Certificate (Array.Array [AtLeast 0 1; AtLeast 1 1])
+      [Explained 1 Direct [Positive 0]; Explained 2 Direct [Positive 1]; Explained 0 Direct [Negative 0; Negative 1]]
+      [Log.Rup (Pseudo.Constraint [] 1) [0; 1; 2]]
+
+/// The certificate checks.
+example crowded_refuted:
+  shows refutes crowded crowded_certificate = True
+by compute
+
+/// So [`crowded`] has no solution.
+corollary crowded_unsatisfiable:
+  shows ¬satisfiable crowded
+using crowded_refuted
+by (rule refutes_sound)
+
+/// A forged explanation is refused: $x_0 \le 0$ alone does not follow
+/// from $x_0 + x_1 \le 1$, since $x_1$ may be negative.
+example forged_explanation_refused:
+  shows refutes crowded
+      (Certificate (Array.Array [AtLeast 0 1; AtLeast 1 1])
+        [Explained 0 Direct [Negative 0]] [Log.Rup (Pseudo.Constraint [] 1) [0]]) = False
+by compute
+
+/// A forged order clause is refused: $x_0 \ge 1$ does not imply
+/// $x_1 \ge 1$, an atom on another variable.
+example forged_order_refused:
+  shows refutes crowded
+      (Certificate (Array.Array [AtLeast 0 1; AtLeast 1 1])
+        [Ordered 1 0] [Log.Rup (Pseudo.Constraint [] 1) [0]]) = False
+by compute

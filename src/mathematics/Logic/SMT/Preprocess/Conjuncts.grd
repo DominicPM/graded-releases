@@ -1,0 +1,165 @@
+/// Splitting the asserted formulas of an SMT problem into their top-level
+/// conjuncts, with the definitional lemmas that derive each conjunct.
+///
+/// An asserted conjunction asserts each of its arguments, a denied
+/// disjunction denies each of its arguments, a denied implication asserts
+/// its premise and denies its conclusion, and a negation denies its
+/// argument when it is asserted and asserts it when it is denied
+/// ([`literal_parts`]). [`split_conjuncts`] follows these steps from the
+/// asserted formulas, over literals of nodes, to the literals that do not
+/// split. An asserted conjunct is its own node, and a denied one the
+/// negation of its node, which it interns. Each step from a literal of the
+/// node `t` to a part is a definitional clause of `t`
+/// (`Logic.SMT.Preprocess.Tseitin.definitions`), such as $\neg t \lor a_i$
+/// for an argument $a_i$ of a conjunction $t$, certified by
+/// `Definition t k`, and the negation $n$ of a denied conjunct $t$ adds its
+/// clause $n \lor t$. So the unit clauses of the assertions and these
+/// lemmas give every conjunct by unit propagation, and a model of the
+/// conjuncts is a model of the assertions. Each literal is split once, and
+/// the conjuncts come in the order in which the split reaches them, each
+/// once; a literal that the split has no fuel left for stands as a
+/// conjunct, so no assertion is lost.
+///
+/// Value propagation and equation solving start from the conjuncts: an
+/// asserted literal or equation is then an assertion of its own, which
+/// rewriting under replacements keeps as the hypothesis of its replacement
+/// (`Logic.SMT.Preprocess.Rewrite.rewrite_under`).
+theory Logic.SMT.Preprocess.Conjuncts where
+
+open import Arithmetic.Natural.Basic
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.List.Index
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Tree.Basic as Tree
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.SMT.Preprocess.Certificate
+open import Logic.SMT.Preprocess.Check
+open import Logic.SMT.Preprocess.Tseitin
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Splitting.
+section Splitting
+
+/// The parts of a literal of a node of the operator `o` with the arguments
+/// `xs`, asserted when `positive` holds and denied otherwise, each with the
+/// position of the definitional clause of the node that derives it: the
+/// arguments of an asserted conjunction, the argument of a negation with
+/// the other polarity, the denied arguments of a denied disjunction, and
+/// the asserted premise and the denied conclusion of a denied implication.
+/// A literal of any other node has no parts.
+fun literal_parts : operator → list ℕ → bool → list ((ℕ × bool) × ℕ) where
+  literal_parts And xs True = zip [(x, True) | x ← xs] [0 ..< length xs] |
+  literal_parts Not [a] True = [((a, False), 0)] |
+  literal_parts Not [a] False = [((a, True), 1)] |
+  literal_parts Or ys False = zip [(y, False) | y ← ys] [1 ..< length ys + 1] |
+  literal_parts Implies [a; b] False = [((a, True), 1); ((b, False), 2)] |
+  literal_parts _ _ _ = []
+
+/// The parts of the literal of the node `t` with the polarity `positive`,
+/// when its definitional clauses define it
+/// (`Logic.SMT.Preprocess.Tseitin.defined`).
+def parts : table → ℕ → bool → list ((ℕ × bool) × ℕ) where
+  parts terms t positive =
+    (if defined terms t then literal_parts (operator_of terms t) (arguments_of terms t) positive
+     else [])
+
+/// The lemma of the definitional clause at the position `k` of the node
+/// `t`, certified by `Definition t k`.
+def part_lemma : table → ℕ → ℕ → clause ℕ × rewrite_lemma where
+  part_lemma terms t k = (default [] (nth (definitions terms t) k), Definition t k)
+
+/// Whether a literal has been split, given the asserted and the denied
+/// nodes split so far.
+fun split_seen : Array.array bool × Array.array bool → ℕ × bool → bool where
+  split_seen (asserted, _) (t, True) = default False (Array.get asserted t) |
+  split_seen (_, denied) (t, False) = default False (Array.get denied t)
+
+/// The asserted and the denied nodes split so far, with a literal added.
+fun mark_split :
+    Array.array bool × Array.array bool → ℕ × bool → Array.array bool × Array.array bool where
+  mark_split (asserted, denied) (t, True) = (Array.set asserted t True, denied) |
+  mark_split (asserted, denied) (t, False) = (asserted, Array.set denied t True)
+
+/// Split the literals `pending` in turn, at most `fuel` of them, given the
+/// literals `seen` split before: the literals that do not split, newest
+/// first, before `leaves`, and the lemmas of the parts, before `derived`.
+/// The literals left when the fuel runs out stand as they are.
+fun split_literals :
+    ℕ → table → list (ℕ × bool) → Array.array bool × Array.array bool → list (ℕ × bool) →
+    list (clause ℕ × rewrite_lemma) → list (ℕ × bool) × list (clause ℕ × rewrite_lemma) where
+  split_literals Zero _ pending _ leaves derived = (reverse pending ++ leaves, derived) |
+  split_literals (Suc _) _ [] _ leaves derived = (leaves, derived) |
+  split_literals (Suc fuel) terms (l # pending) seen leaves derived =
+    (if split_seen seen l then split_literals fuel terms pending seen leaves derived
+     else
+       (let (t, positive) = l in
+        let ps = parts terms t positive in
+        case ps of
+          [] ⇒ split_literals fuel terms pending (mark_split seen l) (l # leaves) derived
+        | _ # _ ⇒
+            split_literals fuel terms (List.map fst ps ++ pending) (mark_split seen l) leaves
+              ([part_lemma terms t k | (_, k) ← ps] ++ derived)))
+
+/// Add the conjunct of a literal that does not split: its node when it is
+/// asserted, and the interned negation $n$ of its node $t$ when it is
+/// denied, with the lemma $n \lor t$ of the negation.
+fun conjunct_node :
+    table × list ℕ × list (clause ℕ × rewrite_lemma) → ℕ × bool →
+    table × list ℕ × list (clause ℕ × rewrite_lemma) where
+  conjunct_node (terms, conjuncts, derived) (t, True) = (terms, t # conjuncts, derived) |
+  conjunct_node (terms, conjuncts, derived) (t, False) =
+    (let (terms', n) = intern terms (Node Not [t] Boolean) in
+     (terms', n # conjuncts, part_lemma terms' n 1 # derived))
+
+/// Split the assertions `roots` of the table `terms` into their top-level
+/// conjuncts: the table with the negations that the denied conjuncts need,
+/// the conjuncts in order, each once, and the definitional lemmas that
+/// derive them, with their certificates.
+def split_conjuncts : table → list ℕ → table × list ℕ × list (clause ℕ × rewrite_lemma) where
+  split_conjuncts terms roots =
+    (let n = size terms in
+     let fuel = foldl (λc k. c + 2 ⋅ length (arguments_of terms k)) (length roots + 1) [0 ..< n] in
+     let unseen = (Array.make n False, Array.make n False) in
+     let asserted = [(r, True) | r ← roots] in
+     let (leaves, derived) = split_literals fuel terms asserted unseen [] [] in
+     let (extended, conjuncts, found) = foldl conjunct_node (terms, [], derived) (reverse leaves) in
+     (extended, reverse conjuncts, reverse found))
+
+/// Examples.
+section Examples
+
+/// Boolean constants $a$, $b$ and $c$ at positions 2 to 4, after truth and
+/// falsity; $b \lor c$ at 5, $\neg(b \lor c)$ at 6 and
+/// $a \land \neg(b \lor c)$ at 7. The indices are left empty.
+def conjunction_table : table where
+  conjunction_table =
+    Table
+      (Vector.of_list
+         [Node Truth [] Boolean; Node Falsity [] Boolean; Node (Constant 0) [] Boolean;
+          Node (Constant 1) [] Boolean; Node (Constant 2) [] Boolean; Node Or [3; 4] Boolean;
+          Node Not [5] Boolean; Node And [2; 6] Boolean])
+      HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty 3
+
+/// The assertion $a \land \neg(b \lor c)$ splits into $a$, $\neg b$ and
+/// $\neg c$; the negations are interned at positions 8 and 9.
+example conjuncts_split:
+  shows fst (snd (split_conjuncts conjunction_table [7])) = [2; 8; 9]
+by compute
+
+/// The validator accepts every lemma of the split over the extended table.
+example conjunct_lemmas_accepted:
+  shows (case split_conjuncts conjunction_table [7] of
+           (t, _, derived) ⇒
+             length derived == 7 &&
+               allb (λ(c, r). validate_rewrite t c r) derived) = True
+by compute

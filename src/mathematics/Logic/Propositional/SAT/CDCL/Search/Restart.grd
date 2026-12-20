@@ -1,0 +1,116 @@
+/// Restarts of the CDCL engine: when the search returns towards the root,
+/// and how much of the trail it keeps.
+///
+/// Focused mode restarts when the glue of recent learned clauses rises
+/// above its long-run level: when the fast moving average of the glue
+/// exceeds the slow one by the margin of the option `restart_margin` (Biere
+/// and Fröhlich, *Evaluating CDCL restart schemes*, 2015). Both averages
+/// follow the clauses learned in focused mode, since each mode keeps its
+/// own, and count the glue as CaDiCaL does for this test, without the
+/// conflict level. Stable mode restarts on the reluctant-doubling schedule
+/// of [`theory@Logic.Propositional.SAT.CDCL.Mode`]. In either mode a
+/// restart waits for the option `restart_interval` of conflicts since the
+/// last one and needs two decision levels, as in CaDiCaL: restarting from
+/// the first level would take its decision again. Each switch to stable
+/// mode starts the reluctant-doubling sequence afresh. The common threshold
+/// for maintenance delays restarts across mode switches as well.
+///
+/// A restart keeps the decision levels whose decisions the heuristic would
+/// take again before its next choice (van der Tak, Ramos and Heule, *Reusing
+/// the assignment trail in CDCL solvers*, 2011): those decided on variables
+/// bumped later than the next variable of the queue, in focused mode, or of
+/// higher activity than it, in stable mode ([`reuse_level`]). Before
+/// backtracking the trail, which is free of conflict, is offered as target
+/// and best phases. Every backtrack below the level a conflict jumps to is
+/// such a restart.
+theory Logic.Propositional.SAT.CDCL.Search.Restart where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Decide.Activity as Activity
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+import Logic.Propositional.SAT.CDCL.Decide.Queue as Queue
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+import Statistics.Online.Average as Average
+
+/// When a restart is due.
+section Schedule
+
+/// Whether a restart is due: at the second decision level or above, at
+/// least `restart_interval` conflicts after the last restart, and by the
+/// glue averages in focused mode or the reluctant-doubling schedule in
+/// stable mode.
+def restart_due : solver τ γ → bool where
+  restart_due s =
+    let c = conflicts (counts s) in
+    let o = parameters s in
+    1 <? level s && restart_at (schedule s) ≤? c &&
+      if Mode.stable (mode s) then Mode.stable_restart_due (mode s) c
+      else Average.exceeds (fast_glue s) (slow_glue s) (restart_margin o) 100
+
+/// Reusing the trail.
+section Trail reuse
+
+/// The number of levels from `k` on, among the `n` above it, whose
+/// decisions were bumped later than stamp `limit`, in the queue `q`, or
+/// have activity above `limit`, in `a` when `stable`.
+fun reused_from : ℕ → solver τ γ → bool → Queue.queue → Activity.activity → ℕ → ℕ → ℕ where
+  reused_from Zero s stable q a limit k = k |
+  reused_from (Suc n) s stable q a limit k =
+    let d = variable (trail_at s (level_start s (Suc k))) in
+    let rank = (if stable then Activity.score a d else Queue.stamp_of q d) in
+    if limit <? rank then reused_from n s stable q a limit (Suc k) else k
+
+/// The level a restart keeps: the levels whose decisions come before the
+/// heuristic's next variable, all of them when no variable is free, and
+/// none when trail reuse is off. The heuristic's state moves past the
+/// variables it skipped, and the next variable waits again.
+def reuse_level : solver τ γ → solver τ γ × ℕ where
+  reuse_level s =
+    if notb (reuse_trail (parameters s)) then (s, 0)
+    else
+      let n = variables s in
+      let d = level s in
+      let stable = Mode.stable (mode s) in
+      let (s1, c) =
+        (if stable then
+           (let (a, v) = pop_free n (activity s) (values s) (active s) in
+            let a1 = (if v == 0 then a else Activity.reinsert a (v - 1)) in
+            (with_activity a1 s, v))
+         else
+           let (q, v) = Queue.candidate (queue s) (values s) (active s) in
+           (with_queue q s, v)) in
+      if c == 0 then (s1, d)
+      else
+        let limit =
+          (if stable then Activity.score (activity s1) (c - 1)
+           else Queue.stamp_of (queue s1) (c - 1)) in
+        let kept = reused_from d s1 stable (queue s1) (activity s1) limit 0 in
+        (s1, kept)
+
+/// Restarting.
+section Restarts
+
+/// Restart: offer the trail as target and best phases, return to the level
+/// that trail reuse keeps, and schedule the next restart.
+def restart : solver τ γ → solver τ γ where
+  restart s =
+    let s1 = record_phases s (assigned s) in
+    let (s2, keep) = reuse_level s1 in
+    let s3 = backtrack s2 keep in
+    let c = counts s3 in
+    let k = Suc (restarts c) in
+    let now = conflicts c in
+    let s4 = with_counts (with_reused (reused c + keep) (with_restarts k c)) s3 in
+    let next = now + restart_interval (parameters s4) in
+    let s5 = with_schedule (with_restart_at next (schedule s4)) s4 in
+    if Mode.stable (mode s5) then with_mode (Mode.restarted (mode s5) now) s5 else s5

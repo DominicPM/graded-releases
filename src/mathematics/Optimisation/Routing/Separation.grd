@@ -1,0 +1,332 @@
+/// Searching for capacity cuts and lower bounds on vehicle routing costs.
+///
+/// [`separate`] looks for cuts violated by a point of the relaxation in
+/// [`theory@Optimisation.Routing.Capacity`]. For positive vehicle capacity,
+/// [`vehicles`] divides the demand of a set of customers by that capacity
+/// and rounds up. A cut is violated if the total edge value across the
+/// boundary falls below twice this number.
+///
+/// The search tries two ways of finding sets of customers. [`components`]
+/// omits the depot and finds connected components, first using all edges
+/// of positive value and then only those with value above one half.
+/// [`grow`] starts at each customer in turn and repeatedly adds the customer
+/// most strongly connected to the current set. Neither test guarantees
+/// that all violated cuts will be found.
+///
+/// [`tighten`] adds cuts in rounds and reuses the previous simplex tableau.
+/// [`branch_cut`] then constrains the cost and looks for an integral point
+/// by branch and bound ([`theory@Optimisation.Integer.BranchBound`]). If the
+/// point violates a cut found by the search, the search can restart with
+/// the new cuts. Otherwise [`routes_of`] can propose routes from the point.
+///
+/// Costs are integers. To certify a lower bound $v$, [`cost_tree`] combines
+/// a refutation of costs at most $v-1$ with the complementary branch,
+/// where the cost constraint itself implies the bound. The checker filters
+/// cuts with [`cut_test`][`Optimisation.Routing.Capacity.cut_test`] and checks
+/// the tree with [`covers`][`Optimisation.Integer.Certificate.covers`].
+/// [`checked_capacity_bound`][`Optimisation.Routing.Capacity.checked_capacity_bound`]
+/// then gives the lower bound for every feasible fleet.
+theory Optimisation.Routing.Separation where
+
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Cast as NaturalCast
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.CharacteristicZero
+open import Arithmetic.Rational.Floor
+open import Arithmetic.Rational.Order
+open import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Cyclic
+open import Data.List.Deduplicate
+open import Data.List.Enumeration
+import Data.List.Equality
+import Data.List.Sort.By as Sort
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+import Data.Product.Equality
+import Data.UnionFind.Basic as UnionFind
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Optimisation.Basic
+import Optimisation.Integer.BranchBound as BranchBound
+open import Optimisation.Integer.Certificate
+import Optimisation.Integer.Model as Mixed
+import Optimisation.Linear.Certificate as LinearCertificate
+import Optimisation.Linear.Model as Linear
+import Optimisation.Linear.Simplex as Simplex
+open import Optimisation.Routing.Capacity
+open import Optimisation.Routing.Model
+open import Order.Linear
+
+context includes NaturalCast.Notation where
+
+  /// Points of the relaxation and the boundaries of sets of customers.
+  section Support
+
+  /// The edges at which a point of the relaxation is positive, each with
+  /// its value there.
+  def support : ℕ → (ℕ → ℚ) → list ((ℕ × ℕ) × ℚ) where
+    support n x = List.filter (λ(e, a). 0 <? a) [(e, x (slot e)) | e ← edges n]
+
+  /// The total value of the edges of `links` crossing the boundary of the
+  /// customers that `inside` marks.
+  def boundary : (ℕ → bool) → list ((ℕ × ℕ) × ℚ) → ℚ where
+    boundary inside links = List.foldl (λs (e, a). if crosses inside e then s + a else s) 0 links
+
+  /// For positive capacity, divide the total demand by the capacity and
+  /// round up. This gives a lower bound on the number of vehicles required.
+  def vehicles : (ℕ → ℕ) → ℕ → list ℕ → ℕ where
+    vehicles demand capacity S =
+      (let q = route_demand demand S in if q mod capacity == 0 then q div capacity else q div capacity + 1)
+
+  /// How far the edges of `links` exceed the cut `(S, k)`: their value
+  /// across the boundary of `S` less `2 ⋅ k`, negative when they violate
+  /// it.
+  def excess : list ((ℕ × ℕ) × ℚ) → list ℕ × ℕ → ℚ where
+    excess links cut = (let (S, k) = cut in boundary (among S) links - ↑(2 ⋅ k))
+
+  /// The entry of an array of lists at an index, empty beyond its end.
+  def bucket : array (list α) → ℕ → list α where
+    bucket g i = default [] (Array.get g i)
+
+  /// Whether an array of marks marks an index; nothing beyond its end.
+  def marked : array bool → ℕ → bool where
+    marked g i = default False (Array.get g i)
+
+  /// An array of values with `w` added at an index.
+  def bump : array ℚ → ℕ → ℚ → array ℚ where
+    bump g i w = Array.set g i (Simplex.entry g i + w)
+
+  /// The neighbours of each city below `n` along the edges of `links`,
+  /// with the values of the edges.
+  def neighbours : ℕ → list ((ℕ × ℕ) × ℚ) → array (list (ℕ × ℚ)) where
+    neighbours n links =
+      List.foldl
+        (λg ((a, b), w). (let h = Array.set g a ((b, w) # bucket g a) in Array.set h b ((a, w) # bucket h b)))
+        (Array.make n []) links
+
+  /// The total value of the edges at each city below `n`.
+  def degrees : ℕ → list ((ℕ × ℕ) × ℚ) → array ℚ where
+    degrees n links = List.foldl (λg ((a, b), w). bump (bump g a w) b w) (Array.make n 0) links
+
+  /// Sets of customers whose boundaries a point may violate.
+  section Candidates
+
+  /// The sets of customers below `n` joined by edges among customers
+  /// whose values exceed `threshold`, each in increasing order: the
+  /// components of the support graph without the depot.
+  def components : ℕ → ℚ → list ((ℕ × ℕ) × ℚ) → list (list ℕ) where
+    components n threshold links =
+      (let joined =
+         List.foldl (λu ((a, b), w). if (0 <? a) && (threshold <? w) then UnionFind.union u a b else u) (UnionFind.singletons n) links in
+       let groups =
+         List.foldr (λc g. (let r = UnionFind.find joined c in Array.set g r (c # bucket g r))) (Array.make n []) [1 ..< n] in
+       List.filter (λS. 0 <? List.length S) (Array.to_list groups))
+
+  /// The customer outside the set that `inside` marks most strongly
+  /// joined to it by the values `joined`, the first on a tie.
+  def strongest : ℕ → array bool → array ℚ → maybe ℕ where
+    strongest n inside joined =
+      List.foldl
+        (λbest c.
+           if marked inside c then best
+           else
+             (case best of
+                Nothing ⇒ Just c
+              | Just b ⇒ (if Simplex.entry joined b <? Simplex.entry joined c then Just c else best)))
+        Nothing [1 ..< n]
+
+  /// Grow a set of customers, marked by `inside`, for at most `steps`
+  /// steps, each adding the customer outside it most strongly joined to
+  /// it, and record each set reached whose boundary value, `crossing`,
+  /// falls short of twice the vehicles it needs, with that number.
+  /// `joined` holds the value of the edges from each city into the set.
+  fun grow : ℕ → ℕ → (ℕ → ℕ) → ℕ → array (list (ℕ × ℚ)) → array ℚ → array bool → array ℚ → ℚ →
+      list (list ℕ × ℕ) → list (list ℕ × ℕ) where
+    grow Zero n demand capacity adjacent degree inside joined crossing found = found
+  | grow (Suc steps) n demand capacity adjacent degree inside joined crossing found =
+      (case strongest n inside joined of
+         Nothing ⇒ found
+       | Just c ⇒
+           (let larger = Array.set inside c True in
+            let crossed = crossing + Simplex.entry degree c - 2 ⋅ Simplex.entry joined c in
+            let linked = List.foldl (λg (d, w). bump g d w) joined (bucket adjacent c) in
+            let S = List.filter (marked larger) [1 ..< n] in
+            let k = vehicles demand capacity S in
+            let recorded = (if crossed <? ↑(2 ⋅ k) then (S, k) # found else found) in
+            grow steps n demand capacity adjacent degree larger linked crossed recorded))
+
+  /// The sets recorded by growing a set from each customer in turn.
+  def growth : ℕ → (ℕ → ℕ) → ℕ → list ((ℕ × ℕ) × ℚ) → list (list ℕ × ℕ) where
+    growth n demand capacity links =
+      (let adjacent = neighbours n links in
+       let degree = degrees n links in
+       List.concat
+         [grow (n - 2) n demand capacity adjacent degree (Array.set (Array.make n False) s True)
+            (List.foldl (λg (d, w). bump g d w) (Array.make n 0) (bucket adjacent s)) (Simplex.entry degree s) [] |
+          s ← [1 ..< n]])
+
+  /// At most `limit` rounded capacity cuts that a point violates, none of
+  /// them among `known`, the most violated first: the components of its
+  /// support graph without the depot, those of its edges of value above
+  /// one half, and the sets that growth records, each with the vehicles
+  /// it needs.
+  def separate : ℕ → ℕ → (ℕ → ℕ) → ℕ → list (list ℕ × ℕ) → (ℕ → ℚ) → list (list ℕ × ℕ) where
+    separate limit n demand capacity known x =
+      (let links = support n x in
+       let sets = components n 0 links ++ components n (1 / 2) links in
+       let candidates = [(S, vehicles demand capacity S) | S ← sets] ++ growth n demand capacity links in
+       let violated =
+         List.filter (λcut. (excess links cut <? 0) && notb (contains cut known)) (deduplicate candidates) in
+       take limit (Sort.sort_by (λa b. excess links a ≤? excess links b) violated))
+
+  /// Routes read off a point.
+  section Routes
+
+  /// Follow unvisited customers from `c` for at most `fuel` steps. If fuel
+  /// runs out, include the final customer in the route without marking it
+  /// in the returned array.
+  fun trace : ℕ → array (list (ℕ × ℚ)) → array bool → ℕ → list ℕ → list ℕ × array bool where
+    trace Zero adjacent visited c route = (List.reverse (c # route), visited)
+  | trace (Suc fuel) adjacent visited c route =
+      (let seen = Array.set visited c True in
+       case List.find (λ(d, w). (0 <? d) && notb (marked seen d)) (bucket adjacent c) of
+         Nothing ⇒ (List.reverse (c # route), seen)
+       | Just (d, w) ⇒ trace fuel adjacent seen d (c # route))
+
+  /// The routes of a point of the relaxation for `n` cities: from each
+  /// customer joined to the depot and not yet on a route, along its
+  /// edges.
+  def routes_of : ℕ → (ℕ → ℚ) → list (list ℕ) where
+    routes_of n x =
+      (let adjacent = neighbours n (support n x) in
+       fst
+         (List.foldl
+            (λ(routes, visited) (c, w).
+               if marked visited c then (routes, visited)
+               else (let (route, seen) = trace n adjacent visited c [] in (routes ++ [route], seen)))
+            ([], Array.make n False) (bucket adjacent 0)))
+
+  /// The search for cuts and trees.
+  section Search
+
+  /// The cuts saying that every customer needs a vehicle.
+  def singleton_cuts : ℕ → list (list ℕ × ℕ) where
+    singleton_cuts n = [([c], 1) | c ← [1 ..< n]]
+
+  /// The cost of the relaxation as a form with integer coefficients.
+  def cost_form : ℕ → (ℕ → ℕ → ℕ) → sparse_form ℕ ℤ where
+    cost_form n dist = [(slot e, ↑(cheaper dist e)) | e ← edges n]
+
+  /// Allow ten simplex steps for each variable and constraint, plus ten more.
+  def fuel : Linear.programme ℕ ℚ → ℕ where
+    fuel L = 10 ⋅ Suc (Simplex.variables L + List.length (Linear.constraints L))
+
+  /// At most `rounds` rounds of cuts on the relaxation with the cuts
+  /// `cuts`, solved by the dual simplex method from the tableau `t` of its
+  /// first `k` constraints, each round adding at most `batch` cuts that
+  /// its optimum violates, with the tableau reached and the number of
+  /// constraints it covers.
+  fun tighten : ℕ → ℕ → ℕ → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → list (list ℕ × ℕ) → ℕ → Simplex.tableau ℚ →
+      list (list ℕ × ℕ) × ℕ × Simplex.tableau ℚ where
+    tighten Zero batch n dist demand capacity cuts k t = (cuts, k, t)
+  | tighten (Suc rounds) batch n dist demand capacity cuts k t =
+      (let L = relaxation n dist demand capacity cuts in
+       case Simplex.reoptimised (fuel L) L k t of
+         Nothing ⇒ (cuts, k, t)
+       | Just u ⇒
+           (let m = List.length (Linear.constraints L) in
+            case separate batch n demand capacity cuts (Simplex.entry (Simplex.values u)) of
+              [] ⇒ (cuts, m, u)
+            | fresh ⇒ tighten rounds batch n dist demand capacity (cuts ++ fresh) m u))
+
+  /// What branch and cut finds below a bound on the cost.
+  data finding
+    = /// Cuts, and a tree refuting every integral point of the relaxation
+      /// with them whose cost is at most the bound.
+      Exclusion (list (list ℕ × ℕ)) (tree ℕ ℚ)
+    | /// Cuts, and an integral point of the relaxation with them whose
+      /// cost is at most the bound and which violates no cut found.
+      Integral (list (list ℕ × ℕ)) (ℕ → ℚ)
+    | /// Nothing within the limits.
+      Inconclusive
+
+  /// Branch and bound for at most `restarts` rounds on the relaxation with
+  /// the cuts `cuts` and the cost at most `bound`, from the tableau `t` of
+  /// the relaxation's first `k` constraints, assessing at most `nodes`
+  /// nodes in each. The cost is dropped, so the first integral point
+  /// found ends a round; the cuts it violates are added for the next.
+  fun branch_cut : ℕ → ℕ → ℕ → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → list (list ℕ × ℕ) → ℤ → ℕ → Simplex.tableau ℚ →
+      finding where
+    branch_cut Zero nodes n dist demand capacity cuts bound k t = Inconclusive
+  | branch_cut (Suc restarts) nodes n dist demand capacity cuts bound k t =
+      (let L = Mixed.constrain (relaxation n dist demand capacity cuts) (Mixed.below (cost_form n dist) bound) in
+       case BranchBound.explore floor_by_division (fuel L) (List.map slot (edges n)) nodes (Linear.with_cost [] L) k t
+              (BranchBound.Frontier Nothing [] False) of
+         Just (tree, BranchBound.Frontier Nothing [] _) ⇒ Exclusion cuts tree
+       | Just (tree, BranchBound.Frontier (Just (x, w)) values _) ⇒
+           (case separate n n demand capacity cuts x of
+              [] ⇒ Integral cuts x
+            | fresh ⇒ branch_cut restarts nodes n dist demand capacity (cuts ++ fresh) bound k t)
+       | _ ⇒ Inconclusive)
+
+  /// The tree showing that every integral point of the relaxation with
+  /// the cuts `cuts` costs at least `v`: a branch on the cost at `v - 1`,
+  /// whose first part `refuting` refutes, and whose second part is
+  /// bounded by its last constraint alone.
+  def cost_tree : ℕ → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → list (list ℕ × ℕ) → ℕ → tree ℕ ℚ → tree ℕ ℚ where
+    cost_tree n dist demand capacity cuts v refuting =
+      Branch (cost_form n dist) (↑v - 1) refuting
+        (Bounded
+           (LinearCertificate.Weights
+              (replicate (List.length (Linear.constraints (relaxation n dist demand capacity cuts))) 0 ++ [1])))
+
+  /// How long the search may go on.
+  structure limits = Limits
+    /// The rounds of cuts before branching.
+    rounds : ℕ,
+    /// The most cuts a round adds.
+    batch : ℕ,
+    /// The maximum number of branch-and-bound runs, including the first.
+    restarts : ℕ,
+    /// The nodes each branch and bound may assess.
+    nodes : ℕ
+
+  /// Start with singleton cuts. Return the accumulated cuts, the number of
+  /// constraints covered by the latest tableau and the tableau itself.
+  /// The last round can add cuts that the tableau does not yet cover.
+  def root : limits → ℕ → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → list (list ℕ × ℕ) × ℕ × Simplex.tableau ℚ where
+    root effort n dist demand capacity =
+      (let L = relaxation n dist demand capacity (singleton_cuts n) in
+       tighten (rounds effort) (batch effort) n dist demand capacity (singleton_cuts n) 0
+         (Simplex.unconstrained (Simplex.variables L)))
+
+  /// Try to exclude costs at most $v-1$. On success, build a candidate
+  /// lower-bound certificate. Keep `heuristic` if it costs `v`, otherwise
+  /// try a second search up to cost `v` and read candidate routes from any
+  /// integral point returned. If the first search fails, return `heuristic`,
+  /// the root cuts and `Refuted []`.
+  def capacity_search : limits → ℕ → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → list (list ℕ) →
+      list (list ℕ) × list (list ℕ × ℕ) × tree ℕ ℚ where
+    capacity_search effort n dist demand capacity v heuristic =
+      (let (cuts, k, t) = root effort n dist demand capacity in
+       case branch_cut (restarts effort) (nodes effort) n dist demand capacity cuts (↑v - 1) k t of
+         Exclusion found refuting ⇒
+           (let routes =
+              (if fleet_cost dist heuristic == v then heuristic
+               else
+                 (case branch_cut (restarts effort) (nodes effort) n dist demand capacity found (↑v) k t of
+                    Integral more x ⇒ routes_of n x
+                  | _ ⇒ heuristic)) in
+            (routes, found, cost_tree n dist demand capacity found v refuting))
+       | _ ⇒ (heuristic, cuts, Refuted []))
+
+end

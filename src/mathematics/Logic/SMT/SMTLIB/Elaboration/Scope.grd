@@ -1,0 +1,452 @@
+/// Scopes: what the names of an SMT-LIB script denote.
+///
+/// A [`scope`] gives each name declared or bound by a script its
+/// [`binding`], each sort name its sort, or for a sort defined with
+/// parameters its [template][`sort_template`], or for a sort constructor
+/// its arity, and each declared datatype its constructors and their
+/// selectors ([`constructors_of`]), which `match` needs to take a value
+/// apart. Names are the codes of the bytes of symbols, as
+/// `Logic.SMT.SMTLIB.Elaboration.Basic.name_of` gives them. A `let` binds
+/// names over its body only, shadowing outer bindings of the same names,
+/// and SMT-LIB benchmarks nest lets by the hundred thousand, so each name
+/// keeps a stack of its bindings, innermost first: binding a name pushes
+/// onto its stack ([`bind_symbol`]), leaving the body pops it
+/// ([`unbind_symbol`]), and the binding in force is the top ([`resolve`]).
+/// Each of these is one hash-map step, whatever the number of names in
+/// scope. Theory symbols such as `and` are not bound in a scope; they are
+/// resolved when a scope binds nothing for a name.
+///
+/// A sort constructor, which `(declare-sort S n)` declares with a positive
+/// arity `n`, gives each list of `n` argument sorts an uninterpreted sort
+/// of its own: the next one, the first time a command applies it to them,
+/// and the same one at every later application ([`instantiate`]).
+/// Applications to different sorts give unrelated sorts, as no theory
+/// relates them. The uninterpreted sorts are numbered for the whole
+/// script, and the scope records how each is written
+/// ([`written_sort_of`]), so that a response prints an application as the
+/// script writes it. A parametric datatype, which `par` declares, is a
+/// sort constructor with a [template][`datatype_template`] of its
+/// constructors, and the names of its constructors and selectors are
+/// [overloaded][`Overloaded`] among its instances.
+///
+/// The body of a definition sees only its parameters and the global names,
+/// whatever is bound where the definition is applied. Each application of a
+/// definition opens a frame, the variables bound within it are local to it,
+/// and a name resolves in a frame to its innermost binding that is global
+/// or local to that frame ([`resolve_in`]).
+///
+/// A scope also records the global names it gives, the symbols bound
+/// globally and the sort names, in order ([`global_names`]), so that the
+/// names given since an earlier point can be forgotten again, the latest
+/// first ([`restore_globals`]), as popping an assertion level forgets the
+/// declarations and definitions made in it. Between the commands of a
+/// script no local binding is in force, so forgetting a symbol removes
+/// exactly the binding that gave it. The datatypes declared
+/// ([`declared_datatypes`]), their constructors and the uninterpreted sorts
+/// are kept, since all are numbered for the whole script.
+theory Logic.SMT.SMTLIB.Elaboration.Scope where
+
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+import Data.Hash.Basic
+open import Data.Hash.Map
+open import Data.List.Basic as List
+import Data.List.Container
+import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.String.Basic
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Datatypes.Signature
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.SExpression
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+
+/// Bindings.
+section Bindings
+
+/// What a name denotes.
+data binding
+  /// The global term with the given node in the table: a declared
+  /// constant, a definition without parameters or a named term.
+  = Term ℕ
+  /// The variable of a `let` or the parameter of a definition being
+  /// applied, bound in the frame with the first number to the node with the
+  /// second.
+  | Local ℕ ℕ
+  /// A declared symbol of fixed sorts: the operator of an uninterpreted
+  /// function, or of a datatype constructor or selector, with the sorts of
+  /// its arguments and of its result.
+  | Declared operator (list sort) sort
+  /// A definition with parameters: the names and sorts of its parameters,
+  /// the sort of its result and its body, which is elaborated anew at each
+  /// application with the parameters bound to the arguments.
+  | Defined (list (list ℕ × sort)) sort sexpr
+  /// A symbol declared with several signatures: a constructor or selector
+  /// of a parametric datatype, with the operator it is in each instance of
+  /// the datatype and the sorts of its arguments and of its result. The
+  /// sorts of the arguments of an application, or the sort that `as`
+  /// gives, choose among them.
+  | Overloaded (list (operator × list sort × sort))
+
+/// The signatures of a binding: the operator of a declared or overloaded
+/// symbol in each, with the sorts of its arguments and of its result; none
+/// for any other binding.
+def signatures : binding → list (operator × list sort × sort) where
+  signatures b = (case b of Declared f ss r ⇒ [(f, ss, r)] | Overloaded es ⇒ es | _ ⇒ [])
+
+/// A sort defined with parameters, as `(define-sort S (X…) T)` gives it:
+/// the sort `T` built by arrays and sort constructors from the
+/// parameters, numbered in order from zero, and from sorts in which no
+/// parameter occurs.
+data sort_template
+  /// The parameter with the given number.
+  = Parameter ℕ
+  /// A sort in which no parameter occurs.
+  | Fixed sort
+  /// The arrays from the sort of the first template to that of the
+  /// second.
+  | ArrayTemplate sort_template sort_template
+  /// The application of the sort constructor with the given name to the
+  /// templates of its arguments.
+  | Applied (list ℕ) (list sort_template)
+
+/// Declared datatypes.
+section Declared
+
+/// The datatypes a script has declared so far, with how each is written
+/// and the names of their constructors.
+structure declared_datatypes = DeclaredDatatypes
+  /// The description of each datatype, in the order of declaration.
+  datatype_descriptions : Vector.vector datatype_description,
+  /// The number of constructors declared.
+  constructors_declared : ℕ,
+  /// The number of selectors declared.
+  selectors_declared : ℕ,
+  /// How each datatype is written, by its number.
+  declared_datatype_names : Vector.vector written_sort,
+  /// The name of each constructor, by its number.
+  declared_constructor_names : Vector.vector (list ℕ)
+
+/// The datatypes of a script before its first declaration.
+def no_datatypes : declared_datatypes where
+  no_datatypes = DeclaredDatatypes Vector.empty 0 0 Vector.empty Vector.empty
+
+/// The datatypes with the next datatype written as `w`.
+def record_datatype_name : written_sort → declared_datatypes → declared_datatypes where
+  record_datatype_name w ds =
+    with_declared_datatype_names (Vector.push (declared_datatype_names ds) w) ds
+
+/// The datatypes with the name `x` given to the next constructor.
+def record_constructor_name : list ℕ → declared_datatypes → declared_datatypes where
+  record_constructor_name x ds =
+    with_declared_constructor_names (Vector.push (declared_constructor_names ds) x) ds
+
+/// The datatypes with the description of the next datatype recorded.
+def record_description : datatype_description → declared_datatypes → declared_datatypes where
+  record_description cs ds =
+    with_datatype_descriptions (Vector.push (datatype_descriptions ds) cs) ds
+
+/// A constructor of a parametric datatype: its name, and the name of the
+/// selector of each field with the template of the field's sort over the
+/// parameters of the datatype.
+structure constructor_template = ConstructorTemplate
+  /// The name of the constructor.
+  constructor_name : list ℕ,
+  /// The selector and sort template of each field, in order.
+  constructor_fields : list (list ℕ × sort_template)
+
+/// A parametric datatype, as `(declare-datatypes ((D n)…) ((par (X…) …)…))`
+/// declares it: the names of the datatypes declared with it, its own among
+/// them, in order, and its constructors.
+structure datatype_template = DatatypeTemplate
+  /// The names of the datatypes of its declaration, in order.
+  template_group : list (list ℕ),
+  /// Its constructors, in order.
+  template_constructors : list constructor_template
+
+/// Scopes.
+section Scopes
+
+/// A global name that a scope gives.
+data global_name
+  /// A symbol bound globally: declared, defined or named.
+  = GlobalSymbol (list ℕ)
+  /// A sort name.
+  | GlobalSort (list ℕ)
+
+/// The bindings of names and sort names.
+structure scope = Scope
+  /// The bindings of each name, innermost first.
+  symbols : hash_map (list ℕ) (list binding),
+  /// The sort each sort name denotes.
+  sorts : hash_map (list ℕ) sort,
+  /// The number of parameters and the template of each sort name defined
+  /// with parameters.
+  sort_definitions : hash_map (list ℕ) (ℕ × sort_template),
+  /// The arity of each sort constructor, with the sort that each list of
+  /// argument sorts has given it so far.
+  sort_constructors : hash_map (list ℕ) (ℕ × list (list sort × sort)),
+  /// The template of each sort constructor that is a parametric datatype.
+  datatype_templates : hash_map (list ℕ) datatype_template,
+  /// The constructors of each declared datatype, the datatype numbered
+  /// `d` at position `d`: the number of each constructor, in declaration
+  /// order, with the numbers of the selectors of its fields in order.
+  datatype_constructors : Vector.vector (list (ℕ × list ℕ)),
+  /// The datatypes declared.
+  datatype_declarations : declared_datatypes,
+  /// How each uninterpreted sort is written, the sort numbered `k` at
+  /// position `k`.
+  uninterpreted_sorts : Vector.vector written_sort,
+  /// The global names given, in order: each symbol bound by a binding
+  /// other than a local one, and each sort name.
+  global_names : Vector.vector global_name
+
+/// The name a word of the source spells: the codes of its UTF-8 bytes,
+/// as the bytes of a script spell names.
+def word : string → list ℕ where
+  word w = Bytes.to_list (Bytes.of_string w)
+
+/// The scope of a script before its first command: the sorts of the
+/// theories have their names, which a script cannot declare again, and
+/// nothing else is declared or bound. The parametric sorts `Array` and
+/// `(_ BitVec n)` are not names of sorts but constructions of them.
+def initial_scope : scope where
+  initial_scope =
+    Scope empty
+      (of_list
+         [(word "Bool", Boolean); (word "Int", Integer); (word "Real", Real);
+          (word "RegLan", RegularLanguage); (word "String", String)])
+      empty empty empty Vector.empty no_datatypes Vector.empty Vector.empty
+
+/// The binding of a name in force: the innermost.
+def resolve : scope → list ℕ → maybe binding where
+  resolve s x = Maybe.bind (lookup (symbols s) x) head
+
+/// Whether a binding is visible in the frame `k`: a global binding in every
+/// frame, a local one in its own.
+def visible_in : ℕ → binding → bool where
+  visible_in k b = (case b of Local j v ⇒ j == k | _ ⇒ True)
+
+/// The binding of a name in force in the frame `k`: the innermost binding
+/// visible there.
+def resolve_in : scope → ℕ → list ℕ → maybe binding where
+  resolve_in s k x = Maybe.bind (lookup (symbols s) x) (find (visible_in k))
+
+/// Whether a name has a binding in force.
+def is_bound : scope → list ℕ → bool where
+  is_bound s x = (case resolve s x of Just b ⇒ True | Nothing ⇒ False)
+
+/// Bind a name innermost, shadowing its outer bindings. A binding other
+/// than a local one gives a global name.
+def bind_symbol : scope → list ℕ → binding → scope where
+  bind_symbol s x b =
+    (let (e, m) = find_or_insert (symbols s) x [] in
+     let bs = default [] (value_at m e) in
+     let bound = with_symbols (set_value_at m e (b # bs)) s in
+     case b of
+       Local _ _ ⇒ bound
+     | _ ⇒ with_global_names (Vector.push (global_names s) (GlobalSymbol x)) bound)
+
+/// Remove the innermost binding of a name, so that the next outer one is
+/// in force again.
+def unbind_symbol : scope → list ℕ → scope where
+  unbind_symbol s x =
+    (let m = symbols s in
+     case index_of m x of
+       Just e ⇒
+         (let bs = default [] (value_at m e) in with_symbols (set_value_at m e (tail bs)) s)
+     | Nothing ⇒ s)
+
+/// Bind each name of a list to its binding, as a `let` binds its variables
+/// together.
+def bind_symbols : scope → list (list ℕ × binding) → scope where
+  bind_symbols s bindings = foldl (λt (x, b). bind_symbol t x b) s bindings
+
+/// Remove the innermost binding of each name of a list.
+def unbind_symbols : scope → list (list ℕ) → scope where
+  unbind_symbols s names = foldl unbind_symbol s names
+
+/// The scope in which the overloaded name `x` has the signature `entry`
+/// after those it had.
+def overload : scope → list ℕ → (operator × list sort × sort) → scope where
+  overload s x entry =
+    (let extend = (λb. (case b of Overloaded es ⇒ Overloaded (es ++ [entry]) | _ ⇒ b)) in
+     let m = symbols s in
+     case index_of m x of
+       Just e ⇒ with_symbols (set_value_at m e (List.map extend (default [] (value_at m e)))) s
+     | Nothing ⇒ s)
+
+/// The sort a sort name denotes, if any.
+def sort_named : scope → list ℕ → maybe sort where
+  sort_named s x = lookup (sorts s) x
+
+/// Give a sort name the sort it denotes.
+def name_sort : scope → list ℕ → sort → scope where
+  name_sort s x t =
+    with_global_names (Vector.push (global_names s) (GlobalSort x))
+      (with_sorts (insert (sorts s) x t) s)
+
+/// The number of parameters and the template of a sort name defined with
+/// parameters, if it is one.
+def sort_definition : scope → list ℕ → maybe (ℕ × sort_template) where
+  sort_definition s x = lookup (sort_definitions s) x
+
+/// Give a sort name the template `t` with `n` parameters.
+def define_sort_name : scope → list ℕ → ℕ → sort_template → scope where
+  define_sort_name s x n t =
+    with_global_names (Vector.push (global_names s) (GlobalSort x))
+      (with_sort_definitions (insert (sort_definitions s) x (n, t)) s)
+
+/// How a sort is written, given how each uninterpreted sort and each
+/// datatype is written, by its number.
+fun written_sort_of : Vector.vector written_sort → Vector.vector written_sort → sort →
+    written_sort where
+  written_sort_of _ _ Boolean = WrittenSymbol (word "Bool") |
+  written_sort_of _ _ Integer = WrittenSymbol (word "Int") |
+  written_sort_of _ _ Real = WrittenSymbol (word "Real") |
+  written_sort_of ws _ (Uninterpreted k) = default (WrittenSymbol []) (Vector.get ws k) |
+  written_sort_of _ _ (BitVector w) = WrittenBitVector w |
+  written_sort_of ws ds (ArraySort i e) =
+    WrittenApplication (word "Array") [written_sort_of ws ds i; written_sort_of ws ds e] |
+  written_sort_of _ ds (Datatype d) = default (WrittenSymbol []) (Vector.get ds d) |
+  written_sort_of _ _ String = WrittenSymbol (word "String") |
+  written_sort_of _ _ RegularLanguage = WrittenSymbol (word "RegLan")
+
+/// How a sort is written in a scope.
+def written_sort_in : scope → sort → written_sort where
+  written_sort_in s a =
+    written_sort_of (uninterpreted_sorts s) (declared_datatype_names (datatype_declarations s)) a
+
+/// Give the sort name `x` the next uninterpreted sort, written by its
+/// name.
+def declare_uninterpreted_sort : scope → list ℕ → scope where
+  declare_uninterpreted_sort s x =
+    (let ws = uninterpreted_sorts s in
+     name_sort (with_uninterpreted_sorts (Vector.push ws (WrittenSymbol x)) s) x
+       (Uninterpreted (Vector.size ws)))
+
+/// The arity of a sort constructor, if the name is one, with the sort that
+/// each list of argument sorts has given it so far.
+def sort_constructor : scope → list ℕ → maybe (ℕ × list (list sort × sort)) where
+  sort_constructor s x = lookup (sort_constructors s) x
+
+/// Give the sort name `x` a sort constructor of the arity `n`, applied to
+/// no sorts yet.
+def declare_sort_constructor : scope → list ℕ → ℕ → scope where
+  declare_sort_constructor s x n =
+    with_global_names (Vector.push (global_names s) (GlobalSort x))
+      (with_sort_constructors (insert (sort_constructors s) x (n, [])) s)
+
+/// The scope in which the sort constructor `x` is the parametric datatype
+/// with the template `t`.
+def record_template : scope → list ℕ → datatype_template → scope where
+  record_template s x t = with_datatype_templates (insert (datatype_templates s) x t) s
+
+/// The template of the parametric datatype `x`, if it is one.
+def template_of : scope → list ℕ → maybe datatype_template where
+  template_of s x = lookup (datatype_templates s) x
+
+/// The sort that the sort constructor `x` has given the argument sorts
+/// `args`, if it has given them one.
+def instance_of : scope → list ℕ → list sort → maybe sort where
+  instance_of s x args =
+    Maybe.bind (sort_constructor s x) (λ(_, instances). Data.List.Equality.lookup args instances)
+
+/// The scope in which the sort constructor `x` gives the argument sorts
+/// `args` the sort `a`.
+def record_instance : scope → list ℕ → list sort → sort → scope where
+  record_instance s x args a =
+    (case sort_constructor s x of
+       Just (n, instances) ⇒
+         with_sort_constructors (insert (sort_constructors s) x (n, (args, a) # instances)) s
+     | Nothing ⇒ s)
+
+/// The scope in which the sort constructor `x` has given the argument
+/// sorts `args` a sort: the one it gave them before, or else the next
+/// uninterpreted sort, written as the application. A parametric datatype
+/// gives none here: its instances are datatypes
+/// (`Logic.SMT.SMTLIB.Elaboration.Sorts.instantiate_group`).
+def instantiate : scope → list ℕ → list sort → scope where
+  instantiate s x args =
+    (case (sort_constructor s x, instance_of s x args, template_of s x) of
+       (Just _, Nothing, Nothing) ⇒
+         (let ws = uninterpreted_sorts s in
+          let written = WrittenApplication x (List.map (written_sort_in s) args) in
+          record_instance (with_uninterpreted_sorts (Vector.push ws written) s) x args
+            (Uninterpreted (Vector.size ws)))
+     | _ ⇒ s)
+
+/// Whether a sort name denotes a sort, a sort defined with parameters or a
+/// sort constructor.
+def is_sort_name : scope → list ℕ → bool where
+  is_sort_name s x =
+    (case (sort_named s x, sort_definition s x, sort_constructor s x) of
+       (Nothing, Nothing, Nothing) ⇒ False
+     | _ ⇒ True)
+
+/// The constructors of the datatype numbered `d`, each with the selectors
+/// of its fields; none for a datatype not declared.
+def constructors_of : scope → ℕ → list (ℕ × list ℕ) where
+  constructors_of s d = default [] (Vector.get (datatype_constructors s) d)
+
+/// Record the constructors of the next datatype declared, each with the
+/// selectors of its fields.
+def record_constructors : scope → list (ℕ × list ℕ) → scope where
+  record_constructors s cs =
+    with_datatype_constructors (Vector.push (datatype_constructors s) cs) s
+
+/// The scope with the datatypes it has declared updated by `f`.
+def update_datatypes : scope → (declared_datatypes → declared_datatypes) → scope where
+  update_datatypes s f = with_datatype_declarations (f (datatype_declarations s)) s
+
+/// The number of the next datatype that a scope declares.
+def next_datatype : scope → ℕ where
+  next_datatype s = Vector.size (datatype_descriptions (datatype_declarations s))
+
+/// Whether a declaration of datatypes is under way, so that the next
+/// datatype numbers are taken: a datatype has a name but no description
+/// yet.
+def declaring_datatypes : scope → bool where
+  declaring_datatypes s =
+    (let ds = datatype_declarations s in
+     notb (Vector.size (declared_datatype_names ds) == Vector.size (datatype_descriptions ds)))
+
+/// Global names.
+section Global names
+
+/// The number of global names a scope has given.
+def global_count : scope → ℕ where
+  global_count s = Vector.size (global_names s)
+
+/// The scope without the global name `g`: its symbol's innermost binding
+/// removed, or its sort name, with the sort, template, sort constructor or
+/// parametric datatype it denotes.
+def forget_global : scope → global_name → scope where
+  forget_global s g =
+    (case g of
+       GlobalSymbol x ⇒ unbind_symbol s x
+     | GlobalSort x ⇒
+         with_datatype_templates (delete (datatype_templates s) x)
+           (with_sort_constructors (delete (sort_constructors s) x)
+              (with_sort_definitions (delete (sort_definitions s) x)
+                 (with_sorts (delete (sorts s) x) s))))
+
+/// The scope without the latest `n` global names, forgotten the latest
+/// first.
+fun forget_latest_globals : ℕ → scope → scope where
+  forget_latest_globals Zero s = s |
+  forget_latest_globals (Suc n) s =
+    (case Vector.pop (global_names s) of
+       Just (g, rest) ⇒ forget_latest_globals n (forget_global (with_global_names rest s) g)
+     | Nothing ⇒ s)
+
+/// The scope as it was when it had given `k` global names: every global
+/// name given since is forgotten, and the constructors of the datatypes
+/// and the uninterpreted sorts are kept.
+def restore_globals : scope → ℕ → scope where
+  restore_globals s k = forget_latest_globals (global_count s - k) s

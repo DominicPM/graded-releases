@@ -1,0 +1,292 @@
+/// The possible outcomes of a core expression on a row.
+///
+/// [`evaluate`] `dialect env r e` is the set of outcomes of the expression
+/// `e` on the row `r` in the environment `env`. The subqueries of `e` are
+/// given by their meanings, of type [`meaning`]: the possible bags of a
+/// subquery in each environment. The core semantics of queries supplies
+/// them, so that expressions and queries are evaluated together without the
+/// expression layer depending on the query layer.
+///
+/// - Constants and columns have one outcome. A column `Column k i` reads the
+///   row at depth `k` ([`column_at`]).
+/// - The arguments of a function or operator are evaluated in any order
+///   ([`any_order`]), and the dialect's meaning of its name is applied to
+///   their values ([`invoke`]). A name the dialect does not define raises
+///   the failure `Raised name`.
+/// - `NOT` and `IS NULL` are those of the algebra ([`apply_unary`]).
+/// - `AND` and `OR` evaluate their operands in either order and may stop
+///   after the first: a false operand decides a conjunction and a true one a
+///   disjunction, whether or not the other operand fails
+///   ([`constant@conjunction`], [`constant@disjunction`]). So
+///   `FALSE AND 1/0` may give `FALSE` or fail with a division by zero.
+/// - `CASE` evaluates its condition, then only the branch it selects.
+/// - A subquery is evaluated with the current row entered as its innermost
+///   enclosing row ([`enter`]). A scalar subquery gives the datum of its
+///   only row, NULL when it has no row, and fails with `Cardinality` when it
+///   has several ([`single_datum`]). `EXISTS` tests whether it has a row.
+///   `e op ANY (q)` and `e op ALL (q)` compare the datum with each row's
+///   first column by the dialect's operator, in any order, and take the
+///   three-valued disjunction or conjunction of the comparisons
+///   ([`some_true`], [`all_true`]), which is false or true respectively
+///   when the subquery has no row. They may stop at a deciding comparison,
+///   a true one for `ANY` and `IN` and a false one for `ALL`, whether or
+///   not the comparisons with other rows fail ([`decide_any`]).
+///
+/// A subquery's own rows are computed in full before `EXISTS`, `ANY` or
+/// `ALL` inspects them: an engine that stops producing a subquery's rows
+/// early is not covered, which would need a semantics of partial
+/// evaluation.
+///
+/// Everything holds at grade `I`.
+theory Language.SQL.Core.Scalar where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.Maybe.Basic as Maybe
+open import Data.Multiset.Basic as Multiset
+open import Data.Multiset.Extremum
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Language.Outcome.Basic as Outcome
+open import Language.Outcome.Multiset
+open import Language.SQL.Algebra.Denotation
+import Language.SQL.Algebra.Syntax as Algebra
+open import Language.SQL.Core.Dialect
+open import Language.SQL.Core.Environment
+open import Language.SQL.Core.Syntax
+open import Language.SQL.Value.Basic
+open import Language.SQL.Value.Truth
+open import Logic.Propositional.ThreeValued
+open import Order.Linear
+open import Sets.Set.Basic
+
+/// Pieces of the evaluation.
+section Pieces
+
+/// The meaning of a subquery: its possible bags in each environment.
+alias meaning = environment → possible failure (multiset row)
+
+/// Apply the dialect's meaning of a name to argument data; a name the
+/// dialect does not define raises the failure `Raised name`.
+fun invoke : string → maybe function_spec → list datum → possible failure datum where
+  invoke name Nothing arguments = fail (Raised name) |
+  invoke name (Just f) arguments = call f arguments
+
+/// `a AND b` with `a` evaluated first: a false `a` may decide the result
+/// without evaluating `b`.
+def conjoin_first : possible failure datum → possible failure datum → possible failure datum where
+  conjoin_first m n =
+    Outcome.bind m (λx. {o | truth x = Falsehood ∧ o = Done x} ∪ map_result (apply_binary Algebra.And x) n)
+
+/// `a OR b` with `a` evaluated first: a true `a` may decide the result
+/// without evaluating `b`.
+def disjoin_first : possible failure datum → possible failure datum → possible failure datum where
+  disjoin_first m n =
+    Outcome.bind m (λx. {o | truth x = Truth ∧ o = Done x} ∪ map_result (apply_binary Algebra.Or x) n)
+
+/// Three-valued conjunction with its operands evaluated in either order.
+def conjunction : possible failure datum → possible failure datum → possible failure datum where
+  conjunction m n = conjoin_first m n ∪ conjoin_first n m
+
+/// Three-valued disjunction with its operands evaluated in either order.
+def disjunction : possible failure datum → possible failure datum → possible failure datum where
+  disjunction m n = disjoin_first m n ∪ disjoin_first n m
+
+/// The datum of a scalar subquery's bag: NULL for no row, the first column
+/// of the only row, or the failure `Cardinality` for several rows.
+def single_datum : multiset row → possible failure datum where
+  single_datum M =
+    {o | (M = Multiset.empty ∧ o = Done Nothing) ∨ (∃r. M = {#r#} ∧ o = Done (column_value r Zero)) ∨
+         (Suc (Suc Zero) ≤ size M ∧ o = Fail Cardinality)}
+
+/// The truth of comparing a datum with the first column of each row by the
+/// dialect's operator `name`, the rows taken in any order and possibly
+/// stopping at a comparison that `decides` holds of.
+def compare_rows : (truth_value → prop) → dialect → string → datum → multiset row → possible failure (multiset truth_value) where
+  compare_rows decides dialect name x M =
+    decide_any decides (λs. map_result truth (invoke name (operators dialect name) [x; column_value s Zero])) M
+
+/// The three-valued disjunction of a multiset of truth values: false when
+/// it is empty.
+def some_true : multiset truth_value → truth_value where
+  some_true N = Maybe.default Falsehood (maximum N)
+
+/// The three-valued conjunction of a multiset of truth values: true when it
+/// is empty.
+def all_true : multiset truth_value → truth_value where
+  all_true N = Maybe.default Truth (minimum N)
+
+/// Expressions.
+section Expressions
+
+/// The possible outcomes of an expression on the row `r` in the environment
+/// `env`, its subqueries given by their meanings.
+fun evaluate : dialect → environment → row → scalar meaning → possible failure datum where
+  evaluate dialect env r (Constant d) = pure d |
+  evaluate dialect env r (Column k i) = pure (column_at env r k i) |
+  evaluate dialect env r (Call name arguments) =
+    Outcome.bind (any_order (List.map (evaluate dialect env r) arguments)) (invoke name (functions dialect name)) |
+  evaluate dialect env r (Operator name operands) =
+    Outcome.bind (any_order (List.map (evaluate dialect env r) operands)) (invoke name (operators dialect name)) |
+  evaluate dialect env r (Not e) = map_result (apply_unary Algebra.Not) (evaluate dialect env r e) |
+  evaluate dialect env r (And a b) = conjunction (evaluate dialect env r a) (evaluate dialect env r b) |
+  evaluate dialect env r (Or a b) = disjunction (evaluate dialect env r a) (evaluate dialect env r b) |
+  evaluate dialect env r (IsNull e) = map_result (apply_unary Algebra.IsNull) (evaluate dialect env r e) |
+  evaluate dialect env r (If c a b) =
+    Outcome.bind (evaluate dialect env r c)
+      (λx. if truth x == Truth then evaluate dialect env r a else evaluate dialect env r b) |
+  evaluate dialect env r (Subquery q) = Outcome.bind (q (enter r env)) single_datum |
+  evaluate dialect env r (Exists q) =
+    map_result (λM. Just (BooleanValue (notb (size M == Zero)))) (q (enter r env)) |
+  evaluate dialect env r (CompareAny name e q) =
+    Outcome.bind (both (evaluate dialect env r e) (q (enter r env)))
+      (λ(x, M). map_result (λN. of_truth (some_true N)) (compare_rows (· = Truth) dialect name x M)) |
+  evaluate dialect env r (CompareAll name e q) =
+    Outcome.bind (both (evaluate dialect env r e) (q (enter r env)))
+      (λ(x, M). map_result (λN. of_truth (all_true N)) (compare_rows (· = Falsehood) dialect name x M))
+
+/// Laws of the pieces.
+section Laws
+
+/// A datum is false as a condition exactly when it is the Boolean `FALSE`.
+lemma truth_falsehood:
+  shows truth x = Falsehood ⇔ x = Just (BooleanValue False)
+proof (cases x)
+  case Nothing
+  then show ?thesis
+    by simp
+next
+  case (Just v)
+  then show ?thesis
+    by (cases v) (auto simp add: of_bool_equal_falsehood)
+qed
+
+/// A datum is true as a condition exactly when it is the Boolean `TRUE`.
+lemma truth_truth:
+  shows truth x = Truth ⇔ x = Just (BooleanValue True)
+proof (cases x)
+  case Nothing
+  then show ?thesis
+    by simp
+next
+  case (Just v)
+  then show ?thesis
+    by (cases v) (auto simp add: of_bool_equal_truth)
+qed
+
+/// A conjunction of single results has the single result of the algebra's
+/// conjunction: stopping early at a false operand gives the same value.
+lemma conjunction_pure [simp]:
+  shows conjunction (pure x) (pure y) = pure (apply_binary Algebra.And x y)
+proof -
+  have ∀o : outcome failure datum. o ∈ conjunction (pure x) (pure y) ⇔ o = Done (apply_binary Algebra.And x y)
+    by (cases truth x; cases truth y) (auto simp add: conjunction.def conjoin_first.def truth_falsehood)
+  then show ?thesis
+    by auto
+qed
+
+/// A disjunction of single results has the single result of the algebra's
+/// disjunction.
+lemma disjunction_pure [simp]:
+  shows disjunction (pure x) (pure y) = pure (apply_binary Algebra.Or x y)
+proof -
+  have ∀o : outcome failure datum. o ∈ disjunction (pure x) (pure y) ⇔ o = Done (apply_binary Algebra.Or x y)
+    by (cases truth x; cases truth y) (auto simp add: disjunction.def disjoin_first.def truth_truth)
+  then show ?thesis
+    by auto
+qed
+
+/// A scalar subquery without rows gives NULL.
+lemma single_datum_empty [simp]:
+  shows single_datum Multiset.empty = pure Nothing
+proof -
+  have ∀o : outcome failure datum. o ∈ single_datum Multiset.empty ⇔ o = Done Nothing
+    by (auto simp add: single_datum.def)
+  then show ?thesis
+    by auto
+qed
+
+/// A scalar subquery with one row gives the row's first column.
+lemma single_datum_singleton [simp]:
+  shows single_datum {#r#} = pure (column_value r Zero)
+proof -
+  have ∀o : outcome failure datum. o ∈ single_datum {#r#} ⇔ o = Done (column_value r Zero)
+    by (auto simp add: single_datum.def)
+  then show ?thesis
+    by auto
+qed
+
+/// A scalar subquery with several rows fails.
+lemma single_datum_several:
+  assumes several: Suc (Suc Zero) ≤ size M
+    shows single_datum M = fail Cardinality
+proof -
+  have ∀o : outcome failure datum. o ∈ single_datum M ⇔ o = Fail Cardinality
+    using several
+    by (auto simp add: single_datum.def)
+  then show ?thesis
+    by auto
+qed
+
+/// The disjunction of no comparisons is false.
+lemma some_true_empty [simp]:
+  shows some_true Multiset.empty = Falsehood
+proof -
+  have none: maximum (Multiset.empty : multiset truth_value) = Nothing
+    by simp
+  show ?thesis
+    by (simp add: some_true.def none)
+qed
+
+/// The conjunction of no comparisons is true.
+lemma all_true_empty [simp]:
+  shows all_true Multiset.empty = Truth
+proof -
+  have none: minimum (Multiset.empty : multiset truth_value) = Nothing
+    by simp
+  show ?thesis
+    by (simp add: all_true.def none)
+qed
+
+/// The disjunction of comparisons is true exactly when one of them is.
+lemma some_true_truth:
+  shows some_true N = Truth ⇔ Truth ∈# N
+proof -
+  have below: x ≤ Truth for x
+    using max_ge_left[of x Truth]
+    by simp
+  have none: maximum (Multiset.empty : multiset truth_value) = Nothing
+    by simp
+  have deciding: maximum N = Just Truth if present: Truth ∈# N
+    using present below
+    by (simp add: maximum_eq_just)
+  have found: Truth ∈# N if true: some_true N = Truth
+    using true none
+    by (cases maximum N) (auto simp add: some_true.def maximum_eq_just)
+  show ?thesis
+    using deciding found
+    by (auto simp add: some_true.def)
+qed
+
+/// The disjunction of comparisons is false exactly when every one is.
+lemma some_true_falsehood:
+  shows some_true N = Falsehood ⇔ (∀t ∈# N. t = Falsehood)
+proof (cases maximum N)
+  case Nothing
+  then have N = Multiset.empty
+    by simp
+  then show ?thesis
+    by simp
+next
+  case (Just m)
+  have least: x = Falsehood if below: x ≤ Falsehood for x
+    using below min_le_right[of Falsehood x] le_antisym[of x Falsehood]
+    by simp
+  show ?thesis
+    using Just least
+    by (auto simp add: some_true.def maximum_eq_just)
+qed

@@ -1,0 +1,1269 @@
+/// Equivalent literals: the strongly connected components of the binary
+/// implication graph, each with a representative.
+///
+/// A binary clause `a ∨ b` is the pair of implications `¬a → b` and
+/// `¬b → a`. Literals in one strongly connected component of the graph of
+/// these implications imply each other, so they are equivalent in every
+/// model, and equivalent-literal substitution replaces each of them by one
+/// representative. The graph is symmetric under complement: `x → y` exactly
+/// when `¬y → ¬x`. The components therefore come in dual pairs, and the
+/// representatives respect it: the representative of `¬x` is the complement
+/// of that of `x`.
+///
+/// The components are found by Tarjan's algorithm (*Depth-first search and
+/// linear graph algorithms*, 1972), run iteratively with an explicit stack of
+/// frames, each a literal and the position in its watch list where its
+/// search resumes ([`search`]). The successors of a literal `x` are the
+/// blocking literals of the binary watches of `¬x`
+/// ([`theory@Logic.Propositional.SAT.CDCL.Watch.Basic`]). Only open literals
+/// over active variables take part, and garbage clauses are skipped. When a
+/// component closes ([`close`]), its representative is the complement of
+/// that of its dual if the dual has closed already. Otherwise the
+/// representative is the least frozen literal of the component, or, without
+/// one, its least literal. A frozen variable must stay in the formula, so
+/// its literals represent themselves. A component containing a literal and
+/// its complement shows the clauses unsatisfiable; its literals represent
+/// themselves, and substitution leaves the contradiction to the search.
+/// Every literal is visited once and every binary watch read once.
+///
+/// When the watch lists are formed for the arena and its clauses fit the
+/// variables, the representative of every code of the variables is a code
+/// of the variables ([`representative_code`]). Every literal the search
+/// enters is a root code or the blocking literal of a binary watch, so a
+/// code ([`frames_read_code`]); the frames keep a code and an even
+/// position, the start of a watch, in each frame ([`frames_fit`]), and the
+/// stack keeps codes ([`stack_fits`]). A component closed therefore has
+/// members that are codes, and every representative recorded is a member,
+/// the literal that began the component, or the complement of a code
+/// ([`close_fits`]). These facts hold at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Equivalent where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Parity
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+import Data.Vector.Pool.Basic as Pool
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Views
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+/// Closing a component.
+section Components
+
+/// Whether literal `l` takes part in the graph: it is open and its variable
+/// active.
+def eligible : Array.array truth → Array.array bool → ℕ → bool where
+  eligible values active l =
+    truth_at values l == Unassigned && default False (Array.get active (variable l))
+
+/// Whether the variable of literal `l` is frozen.
+def is_frozen : Array.array ℕ → ℕ → bool where
+  is_frozen frozen l = notb (default 0 (Array.get frozen (variable l)) == 0)
+
+/// Pop the members of the component closing at literal `x` from the search
+/// stack, with fuel, onto `members`.
+fun pop_members : ℕ → ℕ → Vector.vector ℕ → list ℕ → Vector.vector ℕ × list ℕ where
+  pop_members Zero x stack members = (stack, members) |
+  pop_members (Suc fuel) x stack members =
+    (let n = Vector.size stack in
+     if n == 0 then (stack, members)
+     else
+       (let m = default 0 (Vector.get stack (n - 1)) in
+        let rest = Vector.truncate stack (n - 1) in
+        if m == x then (rest, m # members) else pop_members fuel x rest (m # members)))
+
+/// The representative of a fresh component, given the best candidate so far:
+/// the least frozen member, or the least member when none is frozen.
+fun choose : Array.array ℕ → list ℕ → ℕ → ℕ where
+  choose frozen [] best = best |
+  choose frozen (m # ms) best =
+    (let better =
+       (if is_frozen frozen m then notb (is_frozen frozen best) || m <? best
+        else notb (is_frozen frozen best) && m <? best) in
+     choose frozen ms (if better then m else best))
+
+/// Record representative `r` of the members, coded as `r + 1`, except that
+/// frozen members represent themselves.
+fun assign_members : Array.array ℕ → ℕ → list ℕ → Array.array ℕ → Array.array ℕ where
+  assign_members frozen r [] component = component |
+  assign_members frozen r (m # ms) component =
+    (let own = (if is_frozen frozen m then m else r) in
+     assign_members frozen r ms (Array.set component m (Suc own)))
+
+/// Record the members' representatives as the complements of those of their
+/// complements.
+fun assign_dual : list ℕ → Array.array ℕ → Array.array ℕ where
+  assign_dual [] component = component |
+  assign_dual (m # ms) component =
+    (let dual = default 0 (Array.get component (complement m)) - 1 in
+     assign_dual ms (Array.set component m (Suc (complement dual))))
+
+/// Make every member represent itself.
+fun assign_selves : list ℕ → Array.array ℕ → Array.array ℕ where
+  assign_selves [] component = component |
+  assign_selves (m # ms) component = assign_selves ms (Array.set component m (Suc m))
+
+/// Whether some member's complement has the same representative.
+fun contradictory : Array.array ℕ → list ℕ → bool where
+  contradictory component [] = False |
+  contradictory component (m # ms) =
+    (let own = default 0 (Array.get component m) in
+     let dual = default 0 (Array.get component (complement m)) in
+     own == dual || contradictory component ms)
+
+/// Close the component whose search began at literal `x`: pop its members
+/// and record their representatives.
+def close : Array.array ℕ → ℕ → ℕ → Array.array ℕ → Vector.vector ℕ →
+    Array.array ℕ × Vector.vector ℕ where
+  close frozen fuel x component stack =
+    (let (rest, members) = pop_members fuel x stack [] in
+     let dual = notb (default 0 (Array.get component (complement x)) == 0) in
+     if dual then (assign_dual members component, rest)
+     else
+       (let r = choose frozen members x in
+        let assigned = assign_members frozen r members component in
+        if contradictory assigned members then (assign_selves members assigned, rest)
+        else (assigned, rest)))
+
+/// The search.
+section Search
+
+/// Tarjan's search, with fuel, from the frames on its stack, each two words:
+/// a literal and the next word of its watch list to read. A literal's visit
+/// number is coded `n + 1` in `order`, `0` before its visit; `low` holds the
+/// least visit number reachable from it through literals still on the
+/// search stack, and `component` the code of its representative once its
+/// component has closed, `0` before. `counter` is the last visit number
+/// given.
+fun search : ℕ → Watch.watches → Arena.arena → Array.array truth → Array.array bool →
+    Array.array ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ → Vector.vector ℕ →
+    Vector.vector ℕ → ℕ →
+    Array.array ℕ × Array.array ℕ × Array.array ℕ × Vector.vector ℕ × ℕ where
+  search Zero w a values active frozen order low component stack frames counter =
+    (order, low, component, stack, counter) |
+  search (Suc fuel) w a values active frozen order low component stack frames counter =
+    (let depth = Vector.size frames in
+     if depth ≤? 1 then (order, low, component, stack, counter)
+     else
+       (let x = default 0 (Vector.get frames (depth - 2)) in
+        let i = default 0 (Vector.get frames (depth - 1)) in
+        let v = Watch.binaries (complement x) in
+        if i <? Pool.size_of w v then
+          (let y = default 0 (Pool.get_at w v i) in
+           let r = default 0 (Pool.get_at w v (Suc i)) in
+           let advanced = Vector.set frames (depth - 1) (i + 2) in
+           let seen = default 0 (Array.get order y) in
+           if Arena.garbage a r || notb (eligible values active y) then
+             search fuel w a values active frozen order low component stack advanced counter
+           else if seen == 0 then
+             (let c = Suc counter in
+              let entered = Vector.push (Vector.push advanced y) 0 in
+              search fuel w a values active frozen (Array.set order y c) (Array.set low y c)
+                component (Vector.push stack y) entered c)
+           else if default 0 (Array.get component y) == 0 then
+             (let reached = minimum (default 0 (Array.get low x)) seen in
+              search fuel w a values active frozen order (Array.set low x reached) component
+                stack advanced counter)
+           else search fuel w a values active frozen order low component stack advanced counter)
+        else
+          (let lx = default 0 (Array.get low x) in
+           let root = lx == default 0 (Array.get order x) in
+           let popped = Vector.truncate frames (depth - 2) in
+           let (closed, remaining) =
+             (if root then close frozen (Suc fuel) x component stack else (component, stack)) in
+           let above = Vector.size popped in
+           if above ≤? 1 then
+             search fuel w a values active frozen order low closed remaining popped counter
+           else
+             (let p = default 0 (Vector.get popped (above - 2)) in
+              let lp = default 0 (Array.get low p) in
+              search fuel w a values active frozen order (Array.set low p (minimum lp lx)) closed
+                remaining popped counter))))
+
+/// Search from every eligible literal not yet visited, from literal `l` on,
+/// `k` of them.
+fun search_from : ℕ → ℕ → Watch.watches → Arena.arena → Array.array truth → Array.array bool →
+    Array.array ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ → Vector.vector ℕ → ℕ → ℕ →
+    Array.array ℕ where
+  search_from Zero fuel w a values active frozen order low component stack counter l =
+    component |
+  search_from (Suc k) fuel w a values active frozen order low component stack counter l =
+    (if eligible values active l && default 0 (Array.get order l) == 0 then
+       (let c = Suc counter in
+        let frames = Vector.push (Vector.push Vector.empty l) 0 in
+        let (order1, low1, component1, stack1, counter1) =
+          search fuel w a values active frozen (Array.set order l c) (Array.set low l c)
+            component (Vector.push stack l) frames c in
+        search_from k fuel w a values active frozen order1 low1 component1 stack1 counter1
+          (Suc l))
+     else search_from k fuel w a values active frozen order low component stack counter (Suc l))
+
+/// Representatives.
+section Representatives
+
+/// The representative of literal `l` given the coded components: itself
+/// when it took no part.
+def representative : Array.array ℕ → ℕ → ℕ where
+  representative component l =
+    (let c = default 0 (Array.get component l) in
+     if c == 0 then l else c - 1)
+
+/// The coded components of the binary implication graph of the engine's
+/// open literals over active variables: `r + 1` for a literal represented by
+/// `r`, and `0` for a literal that takes no part.
+def components : solver τ γ → Array.array ℕ where
+  components s =
+    (let n = variables s in
+     let m = n + n in
+     let w = watches s in
+     let fuel = Pool.live w + m + m + 2 in
+     search_from m fuel w (arena s) (values s) (active s) (frozen s) (Array.make m 0)
+       (Array.make m 0) (Array.make m 0) Vector.empty 0 0)
+
+/// The representatives of codes.
+section Codes
+
+/// The coded components fit an engine of `n` variables: every code, `r + 1`
+/// for a representative `r`, is at most `n + n`, so every representative
+/// recorded is a code of the variables.
+def component_fits : ℕ → Array.array ℕ → prop where
+  component_fits n component = (∀l. default 0 (Array.get component l) ≤ n + n)
+
+/// The search stack fits an engine of `n` variables: it is a well-formed
+/// vector of codes of the variables.
+def stack_fits : ℕ → Vector.vector ℕ → prop where
+  stack_fits n stack =
+    (VectorLaws.well_formed stack ∧
+     (∀j. j < Vector.size stack ⇒ default 0 (Vector.get stack j) < n + n))
+
+/// The coded components and the search stack fit an engine of `n`
+/// variables.
+def search_fits : ℕ → Array.array ℕ → Vector.vector ℕ → prop where
+  search_fits n component stack = (component_fits n component ∧ stack_fits n stack)
+
+/// The frames of the search fit an engine of `n` variables: they form a
+/// well-formed vector of whole frames, the literal of each a code of the
+/// variables and the position of each even, at the start of a watch.
+def frames_fit : ℕ → Vector.vector ℕ → prop where
+  frames_fit n frames =
+    (VectorLaws.well_formed frames ∧ even (Vector.size frames) ∧
+     (∀j. j < Vector.size frames ⇒ even j ⇒ default 0 (Vector.get frames j) < n + n) ∧
+     (∀j. j < Vector.size frames ⇒ ¬even j ⇒ even (default 0 (Vector.get frames j))))
+
+/// Recording a code at most `n + n` keeps the coded components fitting.
+lemma component_fits_set:
+  assumes fits: component_fits n component
+      and small: c ≤ n + n
+    shows component_fits n (Array.set component l c)
+proof -
+  have read: default 0 (Array.get (Array.set component l c) k) ≤ n + n for k
+  proof -
+    have old: default 0 (Array.get component k) ≤ n + n
+      using fits
+      by (simp add: component_fits.def)
+    show ?thesis
+      using old small
+      by (cases (Array.get component k); cases (l == k); auto simp: Array.get_set)
+  qed
+  show ?thesis
+    using read
+    by (simp add: component_fits.def)
+qed
+
+/// The representative chosen among members that are all below `k`, from a
+/// candidate below `k`, is below `k`.
+lemma choose_below:
+  assumes members: ∀m. m ∈ ms ⇒ m < k
+      and best: b < k
+    shows choose fz ms b < k
+using members best
+by (induct ms arbitrary: b; auto)
+
+/// Recording one representative below `n + n` for members that are codes
+/// of the variables, except that frozen members represent themselves, keeps
+/// the coded components fitting.
+lemma assign_members_fits:
+  assumes fits: component_fits n component
+      and members: ∀m. m ∈ ms ⇒ m < n + n
+      and chosen: r < n + n
+    shows component_fits n (assign_members fz r ms component)
+using fits members
+proof (induct ms arbitrary: component)
+  case Nil
+  show ?case
+    using Nil.prems
+    by simp
+next
+  case (Cons m ms1 component0)
+  let ?own = (if is_frozen fz m then m else r)
+  have small: Suc ?own ≤ n + n
+    using Cons.prems(2) chosen
+    by (cases (is_frozen fz m); auto)
+  have rest: ∀k. k ∈ ms1 ⇒ k < n + n
+    using Cons.prems(2)
+    by auto
+  show ?case
+    using Cons.IH[OF component_fits_set[OF Cons.prems(1) small] rest]
+    by simp
+qed
+
+/// Recording for members that are codes of the variables the complements
+/// of the representatives of their complements keeps the coded components
+/// fitting: a recorded representative is a code, and so is its complement.
+lemma assign_dual_fits:
+  assumes fits: component_fits n component
+      and members: ∀m. m ∈ ms ⇒ m < n + n
+    shows component_fits n (assign_dual ms component)
+using fits members
+proof (induct ms arbitrary: component)
+  case Nil
+  show ?case
+    using Nil.prems
+    by simp
+next
+  case (Cons m ms1 component0)
+  let ?dual = default 0 (Array.get component0 (complement m)) - 1
+  have recorded: default 0 (Array.get component0 (complement m)) ≤ n + n
+    using Cons.prems(1)
+    by (simp add: component_fits.def)
+  have code: m < n + n
+    using Cons.prems(2)
+    by simp
+  have dual: ?dual < n + n
+    using recorded code
+    by omega
+  have small: Suc (complement ?dual) ≤ n + n
+    using code_below[OF dual]
+    by omega
+  have rest: ∀k. k ∈ ms1 ⇒ k < n + n
+    using Cons.prems(2)
+    by auto
+  show ?case
+    using Cons.IH[OF component_fits_set[OF Cons.prems(1) small] rest]
+    by simp
+qed
+
+/// Making members that are codes of the variables represent themselves
+/// keeps the coded components fitting.
+lemma assign_selves_fits:
+  assumes fits: component_fits n component
+      and members: ∀m. m ∈ ms ⇒ m < n + n
+    shows component_fits n (assign_selves ms component)
+using fits members
+proof (induct ms arbitrary: component)
+  case Nil
+  show ?case
+    using Nil.prems
+    by simp
+next
+  case (Cons m ms1 component0)
+  have small: Suc m ≤ n + n
+    using Cons.prems(2)
+    by auto
+  have rest: ∀k. k ∈ ms1 ⇒ k < n + n
+    using Cons.prems(2)
+    by auto
+  show ?case
+    using Cons.IH[OF component_fits_set[OF Cons.prems(1) small] rest]
+    by simp
+qed
+
+/// Keeping a prefix of a stack of codes leaves a stack of codes.
+lemma stack_fits_truncate:
+  assumes stacked: stack_fits n stack
+    shows stack_fits n (Vector.truncate stack k)
+proof -
+  have formed: VectorLaws.well_formed (Vector.truncate stack k)
+    using stacked VectorLaws.well_formed_truncate
+    by (simp add: stack_fits.def)
+  have read: default 0 (Vector.get (Vector.truncate stack k) j) < n + n
+      if inside: j < Vector.size (Vector.truncate stack k) for j
+  proof -
+    have below: j < Vector.size stack ∧ j < k ∨ j < Vector.size stack ∧ Vector.size stack ≤ k
+      using inside VectorLaws.size_truncate[of stack k]
+      by (cases (k <? Vector.size stack); auto)
+    have old: default 0 (Vector.get stack j) < n + n
+      using stacked below
+      by (auto simp: stack_fits.def)
+    have kept: j < k
+      using below
+      by omega
+    have decided: (j <? k) = True
+      using kept
+      by simp
+    show ?thesis
+      using old decided VectorLaws.get_truncate[of stack k j]
+      by simp
+  qed
+  show ?thesis
+    using formed read
+    by (simp add: stack_fits.def)
+qed
+
+/// Pushing a code onto a stack of codes leaves a stack of codes.
+lemma stack_fits_push:
+  assumes stacked: stack_fits n stack
+      and code: y < n + n
+    shows stack_fits n (Vector.push stack y)
+proof -
+  have formed: VectorLaws.well_formed stack
+    using stacked
+    by (simp add: stack_fits.def)
+  have read: default 0 (Vector.get (Vector.push stack y) j) < n + n
+      if inside: j < Vector.size (Vector.push stack y) for j
+  proof (cases (j == Vector.size stack))
+    case True
+    then show ?thesis
+      using code VectorLaws.get_push[OF formed, of y (Vector.size stack)]
+      by simp
+  next
+    case False
+    have below: j < Vector.size stack
+      using inside False
+      by (simp; omega)
+    then show ?thesis
+      using stacked False VectorLaws.get_push[OF formed, of y j]
+      by (auto simp: stack_fits.def)
+  qed
+  show ?thesis
+    using VectorLaws.well_formed_push[OF formed] read
+    by (simp add: stack_fits.def)
+qed
+
+/// Popping the members of a component from a stack of codes leaves a
+/// stack of codes.
+lemma pop_members_fits:
+  assumes stacked: stack_fits n stack
+      and popped: pop_members fuel x stack ms = (rest, ms1)
+    shows stack_fits n rest
+using stacked popped
+proof (induct fuel arbitrary: stack ms)
+  case (Zero stack0 ms0)
+  show ?case
+    using Zero.prems
+    by auto
+next
+  case (Suc fuel1 stack0 ms0)
+  let ?k = Vector.size stack0
+  let ?m = default 0 (Vector.get stack0 (?k - 1))
+  have shorter: stack_fits n (Vector.truncate stack0 (?k - 1))
+    by (rule stack_fits_truncate[OF Suc.prems(1)])
+  show ?case
+    using Suc.prems shorter Suc.IH[OF shorter, of (?m # ms0)]
+    by (cases (?k == 0); cases (?m == x); auto)
+qed
+
+/// Popping the members of a component from a stack of codes onto codes
+/// gives codes.
+lemma pop_members_codes:
+  assumes stacked: stack_fits n stack
+      and members: ∀m. m ∈ ms ⇒ m < n + n
+      and popped: pop_members fuel x stack ms = (rest, ms1)
+      and member: l ∈ ms1
+    shows l < n + n
+using stacked members popped
+proof (induct fuel arbitrary: stack ms)
+  case (Zero stack0 ms0)
+  show ?case
+    using Zero.prems member
+    by auto
+next
+  case (Suc fuel1 stack0 ms0)
+  let ?k = Vector.size stack0
+  have shorter: stack_fits n (Vector.truncate stack0 (?k - 1))
+    by (rule stack_fits_truncate[OF Suc.prems(1)])
+  show ?case
+  proof (cases (?k == 0))
+    case True
+    then show ?thesis
+      using Suc.prems member
+      by auto
+  next
+    case False
+    obtain t where top: default 0 (Vector.get stack0 (?k - 1)) = t
+      by auto
+    have inside: ?k - 1 < ?k
+      using False
+      by (simp; omega)
+    have entries: ∀j. j < ?k ⇒ default 0 (Vector.get stack0 j) < n + n
+      using Suc.prems(1)
+      by (simp add: stack_fits.def)
+    have code: t < n + n
+      using entries inside top
+      by blast
+    have more: ∀m. m ∈ t # ms0 ⇒ m < n + n
+      using code Suc.prems(2)
+      by auto
+    have shape: pop_members (Suc fuel1) x stack0 ms0 =
+        (if t == x then (Vector.truncate stack0 (?k - 1), t # ms0)
+         else pop_members fuel1 x (Vector.truncate stack0 (?k - 1)) (t # ms0))
+      using False top
+      by simp
+    show ?thesis
+    proof (cases (t == x))
+      case True
+      have listed: ms1 = t # ms0
+        using shape True Suc.prems(3)
+        by simp
+      show ?thesis
+        using listed more member
+        by blast
+    next
+      case False
+      have tail: pop_members fuel1 x (Vector.truncate stack0 (?k - 1)) (t # ms0) = (rest, ms1)
+        using shape False Suc.prems(3)
+        by simp
+      show ?thesis
+        by (rule Suc.IH[OF shorter more tail])
+    qed
+  qed
+qed
+
+/// Closing a component whose search began at a code, with coded components
+/// and a stack that fit, leaves coded components and a stack that fit.
+lemma close_fits:
+  assumes fits: component_fits n component
+      and stacked: stack_fits n stack
+      and code: x < n + n
+      and closed: close fz fuel x component stack = (component1, stack1)
+    shows search_fits n component1 stack1
+proof -
+  obtain rest members where popped: pop_members fuel x stack [] = (rest, members)
+    by (cases (pop_members fuel x stack []); auto)
+  have none: ∀m. m ∈ ([] : list ℕ) ⇒ m < n + n
+    by simp
+  have codes: ∀m. m ∈ members ⇒ m < n + n
+    using pop_members_codes[OF stacked none popped]
+    by blast
+  have rest_fits: stack_fits n rest
+    by (rule pop_members_fits[OF stacked popped])
+  let ?r = choose fz members x
+  have chosen: ?r < n + n
+    by (rule choose_below[OF codes code])
+  have assigned: component_fits n (assign_members fz ?r members component)
+    by (rule assign_members_fits[OF fits codes chosen])
+  have dual: component_fits n (assign_dual members component)
+    by (rule assign_dual_fits[OF fits codes])
+  have selves: component_fits n (assign_selves members (assign_members fz ?r members component))
+    by (rule assign_selves_fits[OF assigned codes])
+  show ?thesis
+    using closed popped rest_fits assigned dual selves
+    by (cases (default 0 (Array.get component (complement x)) == 0);
+      cases (contradictory (assign_members fz ?r members component) members);
+      auto simp: close.def search_fits.def)
+qed
+
+/// The literal of the frame on top of frames that fit, which hold one at
+/// least, is a code of the variables.
+lemma frames_top_code:
+  assumes framed: frames_fit n frames
+      and deep: ¬Vector.size frames ≤ 1
+    shows default 0 (Vector.get frames (Vector.size frames - 2)) < n + n
+proof -
+  obtain k where whole: Vector.size frames = k + k
+    using framed even_iff_double[of (Vector.size frames)]
+    by (auto simp: frames_fit.def)
+  have inside: Vector.size frames - 2 < Vector.size frames
+      and literal: Vector.size frames - 2 = (k - 1) + (k - 1)
+    using deep whole
+    by auto
+  have even (Vector.size frames - 2)
+    using literal
+    by simp
+  then show ?thesis
+    using framed inside
+    by (auto simp: frames_fit.def)
+qed
+
+/// The position of the frame on top of frames that fit, which hold one at
+/// least, is even.
+lemma frames_top_even:
+  assumes framed: frames_fit n frames
+      and deep: ¬Vector.size frames ≤ 1
+    shows even (default 0 (Vector.get frames (Vector.size frames - 1)))
+proof -
+  obtain k where whole: Vector.size frames = k + k
+    using framed even_iff_double[of (Vector.size frames)]
+    by (auto simp: frames_fit.def)
+  have inside: Vector.size frames - 1 < Vector.size frames
+      and position: Vector.size frames - 1 = Suc ((k - 1) + (k - 1))
+    using deep whole
+    by auto
+  have ¬even (Vector.size frames - 1)
+    using position
+    by simp
+  then show ?thesis
+    using framed inside
+    by (auto simp: frames_fit.def)
+qed
+
+/// Moving the position of the top frame of frames that fit, which hold one
+/// at least, to the next watch keeps them fitting.
+lemma frames_fit_advance:
+  assumes framed: frames_fit n frames
+      and deep: ¬Vector.size frames ≤ 1
+    shows frames_fit n (Vector.set frames (Vector.size frames - 1)
+      (default 0 (Vector.get frames (Vector.size frames - 1)) + 2))
+proof -
+  let ?p = Vector.size frames - 1
+  let ?i = default 0 (Vector.get frames ?p)
+  let ?f = Vector.set frames ?p (?i + 2)
+  have formed: VectorLaws.well_formed ?f
+    using framed VectorLaws.well_formed_set
+    by (simp add: frames_fit.def)
+  obtain k where whole: Vector.size frames = k + k
+    using framed even_iff_double[of (Vector.size frames)]
+    by (auto simp: frames_fit.def)
+  have position: ?p = Suc ((k - 1) + (k - 1))
+    using deep whole
+    by omega
+  have odd_p: ¬even ?p
+    using position
+    by simp
+  have even_i: even ?i
+    by (rule frames_top_even[OF framed deep])
+  have literal: default 0 (Vector.get ?f j) < n + n
+      if inside: j < Vector.size frames and even_j: even j for j
+  proof -
+    have other: (?p == j) = False
+      using odd_p even_j
+      by auto
+    show ?thesis
+      using framed inside even_j other VectorLaws.get_set[of frames ?p (?i + 2) j]
+      by (auto simp: frames_fit.def)
+  qed
+  have top: even (default 0 (Vector.get ?f ?p))
+  proof (cases (Vector.get frames ?p))
+    case Nothing
+    then show ?thesis
+      using VectorLaws.get_set[of frames ?p (?i + 2) ?p]
+      by simp
+  next
+    case (Just x1)
+    then show ?thesis
+      using even_i VectorLaws.get_set[of frames ?p (?i + 2) ?p]
+      by simp
+  qed
+  have counter: even (default 0 (Vector.get ?f j))
+      if inside: j < Vector.size frames and odd_j: ¬even j for j
+  proof (cases (?p == j))
+    case True
+    have same: j = ?p
+      using True
+      by simp
+    show ?thesis
+      using top same
+      by simp
+  next
+    case False
+    then show ?thesis
+      using framed inside odd_j VectorLaws.get_set[of frames ?p (?i + 2) j]
+      by (auto simp: frames_fit.def)
+  qed
+  show ?thesis
+    using framed formed literal counter
+    by (simp add: frames_fit.def)
+qed
+
+/// Pushing a frame of a code and position `0` onto frames that fit keeps
+/// them fitting.
+lemma frames_fit_enter:
+  assumes framed: frames_fit n frames
+      and code: y < n + n
+    shows frames_fit n (Vector.push (Vector.push frames y) 0)
+proof -
+  let ?g = Vector.push frames y
+  let ?f = Vector.push ?g 0
+  let ?k = Vector.size frames
+  have formed: VectorLaws.well_formed frames
+      and even_size: even ?k
+      and entries: ∀j. j < ?k ⇒ even j ⇒ default 0 (Vector.get frames j) < n + n
+      and positions: ∀j. j < ?k ⇒ ¬even j ⇒ even (default 0 (Vector.get frames j))
+    using framed
+    by (auto simp: frames_fit.def)
+  have formed_g: VectorLaws.well_formed ?g
+    by (rule VectorLaws.well_formed_push[OF formed])
+  have formed_f: VectorLaws.well_formed ?f
+    by (rule VectorLaws.well_formed_push[OF formed_g])
+  have read: Vector.get ?f j =
+      (if j == Suc ?k then Just 0 else if j == ?k then Just y else Vector.get frames j) for j
+    using VectorLaws.get_push[OF formed_g, of 0 j] VectorLaws.get_push[OF formed, of y j]
+    by simp
+  have literal: default 0 (Vector.get ?f j) < n + n
+      if inside: j < Suc (Suc ?k) and even_j: even j for j
+  proof (cases (j == ?k))
+    case True
+    have same: j = ?k
+      using True
+      by simp
+    have differ: (?k == Suc ?k) = False
+      by (simp; omega)
+    show ?thesis
+      using code same differ read[of j]
+      by simp
+  next
+    case False
+    have past: j ≠ Suc ?k
+      using even_size even_j
+      by auto
+    have below: j < ?k
+      using inside past False
+      by (simp; omega)
+    have old: default 0 (Vector.get frames j) < n + n
+      using entries below even_j
+      by blast
+    show ?thesis
+      using old past False read[of j]
+      by simp
+  qed
+  have counter: even (default 0 (Vector.get ?f j))
+      if inside: j < Suc (Suc ?k) and odd_j: ¬even j for j
+  proof (cases (j == Suc ?k))
+    case True
+    have same: j = Suc ?k
+      using True
+      by simp
+    show ?thesis
+      using same read[of j]
+      by simp
+  next
+    case False
+    have apart: j ≠ ?k
+      using even_size odd_j
+      by auto
+    have below: j < ?k
+      using inside apart False
+      by (simp; omega)
+    have old: even (default 0 (Vector.get frames j))
+      using positions below odd_j
+      by blast
+    show ?thesis
+      using old apart False read[of j]
+      by simp
+  qed
+  show ?thesis
+    using formed_f even_size literal counter
+    by (simp add: frames_fit.def)
+qed
+
+/// Popping the top frame of frames that fit keeps them fitting.
+lemma frames_fit_pop:
+  assumes framed: frames_fit n frames
+    shows frames_fit n (Vector.truncate frames (Vector.size frames - 2))
+proof -
+  let ?h = Vector.size frames - 2
+  let ?f = Vector.truncate frames ?h
+  have formed: VectorLaws.well_formed ?f
+    using framed VectorLaws.well_formed_truncate
+    by (simp add: frames_fit.def)
+  obtain k where whole: Vector.size frames = k + k
+    using framed even_iff_double[of (Vector.size frames)]
+    by (auto simp: frames_fit.def)
+  have entries: ∀j. j < Vector.size frames ⇒ even j ⇒ default 0 (Vector.get frames j) < n + n
+      and positions: ∀j. j < Vector.size frames ⇒ ¬even j ⇒
+        even (default 0 (Vector.get frames j))
+    using framed
+    by (auto simp: frames_fit.def)
+  have shrunk: Vector.size ?f = ?h
+  proof (cases (?h <? Vector.size frames))
+    case True
+    then show ?thesis
+      using VectorLaws.size_truncate[of frames ?h]
+      by simp
+  next
+    case False
+    then show ?thesis
+      using VectorLaws.size_truncate[of frames ?h]
+      by (simp; omega)
+  qed
+  have sized: Vector.size ?f = (k - 1) + (k - 1)
+    using shrunk whole
+    by omega
+  have inside: j < Vector.size frames if below: j < Vector.size ?f for j
+    using below sized whole
+    by omega
+  have decided: (j <? ?h) = True if below: j < Vector.size ?f for j
+    using below shrunk
+    by simp
+  have read: Vector.get ?f j = Vector.get frames j if below: j < Vector.size ?f for j
+    using decided[OF below] VectorLaws.get_truncate[of frames ?h j]
+    by simp
+  have literal: default 0 (Vector.get ?f j) < n + n
+      if below: j < Vector.size ?f and even_j: even j for j
+  proof -
+    have old: default 0 (Vector.get frames j) < n + n
+      using entries inside[OF below] even_j
+      by blast
+    show ?thesis
+      using old read[OF below]
+      by simp
+  qed
+  have counter: even (default 0 (Vector.get ?f j))
+      if below: j < Vector.size ?f and odd_j: ¬even j for j
+  proof -
+    have old: even (default 0 (Vector.get frames j))
+      using positions inside[OF below] odd_j
+      by blast
+    show ?thesis
+      using old read[OF below]
+      by simp
+  qed
+  show ?thesis
+    using formed sized literal counter
+    by (simp add: frames_fit.def)
+qed
+
+/// The frames of one code at position `0` fit.
+lemma frames_fit_start:
+  assumes code: l < n + n
+    shows frames_fit n (Vector.push (Vector.push Vector.empty l) 0)
+proof -
+  have formed: VectorLaws.well_formed (Vector.empty : Vector.vector ℕ)
+    by simp
+  have sized: Vector.size (Vector.empty : Vector.vector ℕ) = 0
+    by (simp add: Vector.empty.def)
+  have empty: frames_fit n (Vector.empty : Vector.vector ℕ)
+    using formed sized
+    by (simp add: frames_fit.def)
+  show ?thesis
+    by (rule frames_fit_enter[OF empty code])
+qed
+
+/// The watch read at the position of the top frame of frames that fit,
+/// which hold one at least, in a binary watch list of watch lists formed
+/// for an arena whose clauses fit, has a code as its blocking literal: the
+/// position is even, so it starts a watch.
+lemma frames_read_code:
+  assumes formed: watches_formed a w
+      and fit: clauses_fit a n
+      and framed: frames_fit n frames
+      and deep: ¬Vector.size frames ≤ 1
+      and position: default 0 (Vector.get frames (Vector.size frames - 1)) = i
+      and reading: i < Pool.size_of w (Watch.binaries m)
+    shows default 0 (Pool.get_at w (Watch.binaries m) i) < n + n
+proof -
+  have even_i: even i
+    using frames_top_even[OF framed deep] position
+    by simp
+  obtain t where half: i = t + t
+    using even_i even_iff_double[of i]
+    by auto
+  obtain k where whole: Pool.size_of w (Watch.binaries m) = k + k
+    using formed_pool[OF formed, of (Watch.binaries m)]
+      even_iff_double[of (Pool.size_of w (Watch.binaries m))]
+    by auto
+  have within: Suc (t + t) < Pool.size_of w (Watch.binaries m)
+    using reading half whole
+    by omega
+  show ?thesis
+    using formed_binary_code[OF formed fit within] half
+    by (simp add: blocker_at.def)
+qed
+
+/// A step of the search that reads a watch of the literal of the top frame
+/// keeps the coded components and goes on with a stack and frames that fit,
+/// for watch lists formed for an arena whose clauses fit.
+lemma search_read:
+  assumes formed: watches_formed a w
+      and fit: clauses_fit a n
+      and stacked: stack_fits n stack
+      and framed: frames_fit n frames
+      and deep: ¬Vector.size frames ≤ 1
+      and top: default 0 (Vector.get frames (Vector.size frames - 2)) = x
+      and position: default 0 (Vector.get frames (Vector.size frames - 1)) = i
+      and reading: i < Pool.size_of w (Watch.binaries (complement x))
+    shows ∃order1 low1 stack1 frames1 counter1. stack_fits n stack1 ∧ frames_fit n frames1 ∧
+      search (Suc fuel) w a vs act fz order low component stack frames counter =
+        search fuel w a vs act fz order1 low1 component stack1 frames1 counter1
+proof -
+  let ?v = Watch.binaries (complement x)
+  let ?y = default 0 (Pool.get_at w ?v i)
+  let ?r = default 0 (Pool.get_at w ?v (Suc i))
+  let ?advanced = Vector.set frames (Vector.size frames - 1) (i + 2)
+  have advanced: frames_fit n ?advanced
+    using frames_fit_advance[OF framed deep] position
+    by simp
+  have code: ?y < n + n
+    by (rule frames_read_code[OF formed fit framed deep position reading])
+  have going: (Vector.size frames ≤? 1) = False
+      and read: (i <? Pool.size_of w ?v) = True
+    using deep reading
+    by auto
+  show ?thesis
+  proof (cases (Arena.garbage a ?r || notb (eligible vs act ?y)))
+    case True
+    have step: search (Suc fuel) w a vs act fz order low component stack frames counter =
+        search fuel w a vs act fz order low component stack ?advanced counter
+      using True going read top position
+      by simp
+    show ?thesis
+      using step stacked advanced
+      by blast
+  next
+    case False
+    note taken = False
+    show ?thesis
+    proof (cases (default 0 (Array.get order ?y) == 0))
+      case True
+      have step: search (Suc fuel) w a vs act fz order low component stack frames counter =
+          search fuel w a vs act fz (Array.set order ?y (Suc counter))
+            (Array.set low ?y (Suc counter)) component (Vector.push stack ?y)
+            (Vector.push (Vector.push ?advanced ?y) 0) (Suc counter)
+        using taken True going read top position
+        by simp
+      show ?thesis
+        using step stack_fits_push[OF stacked code] frames_fit_enter[OF advanced code]
+        by blast
+    next
+      case False
+      note visited = False
+      let ?reached = minimum (default 0 (Array.get low x)) (default 0 (Array.get order ?y))
+      show ?thesis
+      proof (cases (default 0 (Array.get component ?y) == 0))
+        case True
+        have step: search (Suc fuel) w a vs act fz order low component stack frames counter =
+            search fuel w a vs act fz order (Array.set low x ?reached) component stack
+              ?advanced counter
+          using taken visited True going read top position
+          by simp
+        show ?thesis
+          using step stacked advanced
+          by blast
+      next
+        case False
+        have step: search (Suc fuel) w a vs act fz order low component stack frames counter =
+            search fuel w a vs act fz order low component stack ?advanced counter
+          using taken visited False going read top position
+          by simp
+        show ?thesis
+          using step stacked advanced
+          by blast
+      qed
+    qed
+  qed
+qed
+
+/// A step of the search that finds no further watch of the literal of the
+/// top frame pops that frame, and with coded components, a stack and frames
+/// that fit, it goes on with coded components and a stack that fit: a
+/// component closed there began at a code.
+lemma search_close:
+  assumes fits: search_fits n component stack
+      and framed: frames_fit n frames
+      and deep: ¬Vector.size frames ≤ 1
+      and top: default 0 (Vector.get frames (Vector.size frames - 2)) = x
+      and position: default 0 (Vector.get frames (Vector.size frames - 1)) = i
+      and finished: ¬i < Pool.size_of w (Watch.binaries (complement x))
+    shows ∃low1 component1 stack1. search_fits n component1 stack1 ∧
+      search (Suc fuel) w a vs act fz order low component stack frames counter =
+        search fuel w a vs act fz order low1 component1 stack1
+          (Vector.truncate frames (Vector.size frames - 2)) counter
+proof -
+  have code: x < n + n
+    using frames_top_code[OF framed deep] top
+    by simp
+  have fits_component: component_fits n component
+      and fits_stack: stack_fits n stack
+    using fits
+    by (auto simp: search_fits.def)
+  let ?root = default 0 (Array.get low x) == default 0 (Array.get order x)
+  let ?closing = (if ?root then close fz (Suc fuel) x component stack else (component, stack))
+  obtain component1 stack1 where closed: ?closing = (component1, stack1)
+    by (cases ?closing; auto)
+  have kept: search_fits n component1 stack1
+  proof (cases ?root)
+    case True
+    have run: close fz (Suc fuel) x component stack = (component1, stack1)
+      using closed True
+      by simp
+    show ?thesis
+      by (rule close_fits[OF fits_component fits_stack code run])
+  next
+    case False
+    show ?thesis
+      using closed False fits
+      by simp
+  qed
+  let ?popped = Vector.truncate frames (Vector.size frames - 2)
+  have going: (Vector.size frames ≤? 1) = False
+      and done: (i <? Pool.size_of w (Watch.binaries (complement x))) = False
+    using deep finished
+    by auto
+  show ?thesis
+  proof (cases (Vector.size ?popped ≤? 1))
+    case True
+    have step: search (Suc fuel) w a vs act fz order low component stack frames counter =
+        search fuel w a vs act fz order low component1 stack1 ?popped counter
+      using True going done top position closed
+      by simp
+    show ?thesis
+      using step kept
+      by blast
+  next
+    case False
+    let ?p = default 0 (Vector.get ?popped (Vector.size ?popped - 2))
+    let ?reached = minimum (default 0 (Array.get low ?p)) (default 0 (Array.get low x))
+    have step: search (Suc fuel) w a vs act fz order low component stack frames counter =
+        search fuel w a vs act fz order (Array.set low ?p ?reached) component1 stack1 ?popped
+          counter
+      using False going done top position closed
+      by simp
+    show ?thesis
+      using step kept
+      by blast
+  qed
+qed
+
+/// A step of the search from coded components, a stack and frames that fit,
+/// for watch lists formed for an arena whose clauses fit, either stops or
+/// goes on from coded components, a stack and frames that fit.
+lemma search_step:
+  assumes formed: watches_formed a w
+      and fit: clauses_fit a n
+      and fits: search_fits n component stack
+      and framed: frames_fit n frames
+    shows search (Suc fuel) w a vs act fz order low component stack frames counter =
+        (order, low, component, stack, counter) ∨
+      (∃order1 low1 component1 stack1 frames1 counter1. search_fits n component1 stack1 ∧
+        frames_fit n frames1 ∧
+        search (Suc fuel) w a vs act fz order low component stack frames counter =
+          search fuel w a vs act fz order1 low1 component1 stack1 frames1 counter1)
+proof (cases (Vector.size frames ≤ 1))
+  case True
+  have stopped: (Vector.size frames ≤? 1) = True
+    using True
+    by simp
+  show ?thesis
+    using stopped
+    by simp
+next
+  case False
+  note deep = False
+  obtain x where top: default 0 (Vector.get frames (Vector.size frames - 2)) = x
+    by auto
+  obtain i where position: default 0 (Vector.get frames (Vector.size frames - 1)) = i
+    by auto
+  have fits_component: component_fits n component
+      and fits_stack: stack_fits n stack
+    using fits
+    by (auto simp: search_fits.def)
+  show ?thesis
+  proof (cases (i < Pool.size_of w (Watch.binaries (complement x))))
+    case True
+    obtain order1 low1 stack1 frames1 counter1 where stacked: stack_fits n stack1
+        and framed_1: frames_fit n frames1
+        and step: search (Suc fuel) w a vs act fz order low component stack frames counter =
+          search fuel w a vs act fz order1 low1 component stack1 frames1 counter1
+      using search_read[OF formed fit fits_stack framed deep top position True]
+      by blast
+    have kept: search_fits n component stack1
+      using fits_component stacked
+      by (simp add: search_fits.def)
+    show ?thesis
+      using kept framed_1 step
+      by blast
+  next
+    case False
+    have finished: ¬i < Pool.size_of w (Watch.binaries (complement x))
+      using False
+      by simp
+    obtain low1 component1 stack1 where kept: search_fits n component1 stack1
+        and step: search (Suc fuel) w a vs act fz order low component stack frames counter =
+          search fuel w a vs act fz order low1 component1 stack1
+            (Vector.truncate frames (Vector.size frames - 2)) counter
+      using search_close[OF fits framed deep top position finished]
+      by blast
+    show ?thesis
+      using kept frames_fit_pop[OF framed] step
+      by blast
+  qed
+qed
+
+/// Tarjan's search from coded components, a stack and frames that fit, for
+/// watch lists formed for an arena whose clauses fit, ends with coded
+/// components and a stack that fit.
+lemma search_fits_search:
+  assumes formed: watches_formed a w
+      and fit: clauses_fit a n
+      and fits: search_fits n component stack
+      and framed: frames_fit n frames
+      and run: search fuel w a vs act fz order low component stack frames counter =
+        (order1, low1, component1, stack1, counter1)
+    shows search_fits n component1 stack1
+using fits framed run
+proof (induct fuel arbitrary: order low component stack frames counter)
+  case (Zero order0 low0 component0 stack0 frames0 counter0)
+  show ?case
+    using Zero.prems
+    by auto
+next
+  case (Suc fuel1 order0 low0 component0 stack0 frames0 counter0)
+  consider (stop)
+      search (Suc fuel1) w a vs act fz order0 low0 component0 stack0 frames0 counter0 =
+        (order0, low0, component0, stack0, counter0)
+    | (go) order2 low2 component2 stack2 frames2 counter2 where
+      search_fits n component2 stack2 ∧ frames_fit n frames2 ∧
+      search (Suc fuel1) w a vs act fz order0 low0 component0 stack0 frames0 counter0 =
+        search fuel1 w a vs act fz order2 low2 component2 stack2 frames2 counter2
+    using search_step[OF formed fit Suc.prems(1) Suc.prems(2)]
+    by blast
+  then show ?case
+  proof cases
+    case stop
+    show ?thesis
+      using stop Suc.prems
+      by auto
+  next
+    case go
+    have fits_2: search_fits n component2 stack2
+        and framed_2: frames_fit n frames2
+      using go
+      by auto
+    have run_2: search fuel1 w a vs act fz order2 low2 component2 stack2 frames2 counter2 =
+        (order1, low1, component1, stack1, counter1)
+      using go Suc.prems(3)
+      by simp
+    show ?thesis
+      by (rule Suc.IH[OF fits_2 framed_2 run_2])
+  qed
+qed
+
+/// Searching from `k` literals on from `l`, all codes of the variables, with
+/// coded components and a stack that fit, for watch lists formed for an
+/// arena whose clauses fit, ends with coded components that fit.
+lemma search_from_fits:
+  assumes formed: watches_formed a w
+      and fit: clauses_fit a n
+      and fits: search_fits n component stack
+      and room: l + k ≤ n + n
+    shows component_fits n (search_from k fuel w a vs act fz order low component stack counter l)
+using fits room
+proof (induct k arbitrary: order low component stack counter l)
+  case (Zero order0 low0 component0 stack0 counter0 l0)
+  show ?case
+    using Zero.prems
+    by (simp add: search_fits.def)
+next
+  case (Suc k1 order0 low0 component0 stack0 counter0 l0)
+  have code: l0 < n + n
+    using Suc.prems(2)
+    by omega
+  have later: Suc l0 + k1 ≤ n + n
+    using Suc.prems(2)
+    by omega
+  show ?case
+  proof (cases (eligible vs act l0 && default 0 (Array.get order0 l0) == 0))
+    case True
+    let ?c = Suc counter0
+    let ?frames = Vector.push (Vector.push Vector.empty l0) 0
+    let ?run = search fuel w a vs act fz (Array.set order0 l0 ?c) (Array.set low0 l0 ?c)
+      component0 (Vector.push stack0 l0) ?frames ?c
+    obtain r where named: ?run = r
+      by simp
+    obtain order1 low1 component1 stack1 counter1 where
+        split: r = (order1, low1, component1, stack1, counter1)
+      by (cases r; auto)
+    have run: ?run = (order1, low1, component1, stack1, counter1)
+      using named split
+      by simp
+    have fits_component: component_fits n component0
+        and fits_stack: stack_fits n stack0
+      using Suc.prems(1)
+      by (auto simp: search_fits.def)
+    have pushed: search_fits n component0 (Vector.push stack0 l0)
+      using fits_component stack_fits_push[OF fits_stack code]
+      by (simp add: search_fits.def)
+    have started: frames_fit n ?frames
+      by (rule frames_fit_start[OF code])
+    have fits_1: search_fits n component1 stack1
+      by (rule search_fits_search[OF formed fit pushed started run])
+    have step: search_from (Suc k1) fuel w a vs act fz order0 low0 component0 stack0 counter0 l0 =
+        search_from k1 fuel w a vs act fz order1 low1 component1 stack1 counter1 (Suc l0)
+      using True run
+      by simp
+    show ?thesis
+      using step Suc.IH[OF fits_1 later]
+      by simp
+  next
+    case False
+    have step: search_from (Suc k1) fuel w a vs act fz order0 low0 component0 stack0 counter0 l0 =
+        search_from k1 fuel w a vs act fz order0 low0 component0 stack0 counter0 (Suc l0)
+      using False
+      by simp
+    show ?thesis
+      using step Suc.IH[OF Suc.prems(1) later]
+      by simp
+  qed
+qed
+
+/// A representative recorded in coded components that fit `n` variables,
+/// for a code of the variables, is a code of the variables.
+lemma representative_fits:
+  assumes fits: component_fits n component
+      and code: l < n + n
+    shows representative component l < n + n
+proof -
+  have recorded: default 0 (Array.get component l) ≤ n + n
+    using fits
+    by (simp add: component_fits.def)
+  show ?thesis
+    using recorded code
+    by (cases (default 0 (Array.get component l) == 0); simp add: representative.def; omega)
+qed
+
+/// The coded components of an engine whose watch lists are formed for its
+/// arena, whose clauses fit its variables, fit them.
+lemma components_fit:
+  assumes formed: watches_formed (arena s) (watches s)
+      and fit: clauses_fit (arena s) (variables s)
+    shows component_fits (variables s) (components s)
+proof -
+  let ?n = variables s
+  let ?m = ?n + ?n
+  have zero: default 0 (Array.get (Array.make ?m (0 : ℕ)) l) = 0 for l
+    by (cases (l <? ?m); simp add: Array.get_make_eq)
+  have made: component_fits ?n (Array.make ?m 0)
+    by (simp add: component_fits.def zero)
+  have sized: Vector.size (Vector.empty : Vector.vector ℕ) = 0
+    by (simp add: Vector.empty.def)
+  have ready: search_fits ?n (Array.make ?m 0) Vector.empty
+    using made sized
+    by (simp add: search_fits.def stack_fits.def)
+  have room: 0 + ?m ≤ ?n + ?n
+    by simp
+  have result: component_fits ?n (search_from ?m (Pool.live (watches s) + ?m + ?m + 2) (watches s)
+      (arena s) (values s) (active s) (frozen s) (Array.make ?m 0) (Array.make ?m 0)
+      (Array.make ?m 0) Vector.empty 0 0)
+    by (rule search_from_fits[OF formed fit ready room])
+  show ?thesis
+    using result
+    by (simp add: components.def)
+qed
+
+/// **The representative of a code is a code.** Among the components of an
+/// engine whose watch lists are formed for its arena, whose clauses fit its
+/// variables, every code of the variables is represented by a code of the
+/// variables.
+theorem representative_code:
+  assumes formed: watches_formed (arena s) (watches s)
+      and fit: clauses_fit (arena s) (variables s)
+      and code: l < variables s + variables s
+    shows representative (components s) l < variables s + variables s
+by (rule representative_fits[OF components_fit[OF formed fit] code])

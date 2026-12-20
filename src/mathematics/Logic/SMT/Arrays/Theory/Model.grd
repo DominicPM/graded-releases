@@ -1,0 +1,278 @@
+/// The model that the array theory solver builds at a final check, kept
+/// symbolic over the classes of the E-graph.
+///
+/// A class of arrays holds, at each index class at which the
+/// weak-equivalence check (`Logic.SMT.Arrays.Theory.Weak`) reaches it, the
+/// element class it reaches it with: that of a read there or the value of
+/// a constant array, in the class or in a class joined to it by stores
+/// whose indices lie in other index classes. It holds its *default*
+/// everywhere else. A store $a[i \mapsto v]$ has the default of $a$, so the
+/// classes joined by stores form *default components*, kept in a
+/// union-find structure over their slot terms ([`components`]). A
+/// component containing a constant array of the value $v$ has the class of
+/// $v$ as its default. Every other component has a value of the element
+/// sort that the model uses nowhere else, one for the whole component
+/// ([`default_value`]): the class of the component's root slot term takes
+/// a fresh value, and every other class of the component takes the default
+/// of that class's value ([`array_value`]). Where the element sort has no
+/// fresh value, the core supplies a value it checks before reporting the
+/// model (`Logic.SMT.Core.Model.supply`).
+///
+/// Two constant arrays of one component whose values lie in different
+/// classes are a conflict ([`settle_components`]). No model in which the index
+/// sort is infinite has them both, while a finite index sort can still
+/// admit one, so the final check resolves or reports the conflict rather
+/// than refuting it.
+///
+/// Two classes of arrays of one sort are taken to coincide ([`agree`])
+/// when their defaults are the same value, any two fresh defaults counting
+/// as one, and each holds, at every index class at which the other holds
+/// an element class other than by its default, an element class of the
+/// same value. Element classes of another sort are the same value when
+/// they are one class, but the elements of an array of arrays are arrays,
+/// which may be the same value in different classes, so they are compared
+/// in the same way at the element sort ([`same_value`]). The value of a
+/// class ([`array_value`]) is its default updated at the values of those
+/// index classes with the values of the element classes held there.
+theory Logic.SMT.Arrays.Theory.Model where
+
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Hash.Basic
+import Data.Hash.Map as Hash
+import Data.Linked.Registry as Registry
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.Maybe.Combination
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Arrays.Theory.Lemmas
+open import Logic.SMT.Arrays.Theory.State
+open import Logic.SMT.EGraph.Basic
+import Logic.SMT.EGraph.Query as Query
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+
+/// Default components.
+section Components
+
+/// The default components of the slot terms, as a union-find structure.
+structure components = Components
+  /// The parent of each slot term, coded as zero for a root and as `p + 1`
+  /// for the parent `p`.
+  links : Array.array ℕ,
+  /// For each root, the constant array that fixes its component's default,
+  /// coded as zero for none and as `c + 1` for the constant array `c`.
+  fixed : Array.array ℕ
+
+/// The root of the component of `x`, following at most `remaining` links.
+fun component_from : Array.array ℕ → ℕ → ℕ → ℕ where
+  component_from _ x Zero = x |
+  component_from links x (Suc remaining) =
+    (case Query.entry links x of Zero ⇒ x | Suc p ⇒ component_from links p remaining)
+
+/// The root of the component of the slot term `x`.
+def component_of : components → ℕ → ℕ where
+  component_of c x = (let links = links c in component_from links x (Array.length links))
+
+/// Join the components of the slot terms `x` and `y`, linking the root of
+/// the first under the root of the second.
+fun unite : components → ℕ → ℕ → components where
+  unite (Components links fixed) x y =
+    (let n = Array.length links in
+     let rx = component_from links x n in
+     let ry = component_from links y n in
+     if rx == ry then Components links fixed
+     else Components (Array.set links rx (Suc ry)) fixed)
+
+/// Join the class of each store to the class of its base, for `remaining`
+/// registrations from the `i`-th.
+fun join_bases : components → Registry.registry → egraph → ℕ → ℕ → components where
+  join_bases c _ _ _ Zero = c |
+  join_bases c items g i (Suc remaining) =
+    (let base = (Registry.kind_of items i == kind.index Bases) in
+     let s = Query.slot_term g Arrays (Registry.value_of items i) in
+     let a = Query.slot_term g Arrays (Registry.owner_of items i) in
+     join_bases (if base then unite c s a else c) items g (Suc i) remaining)
+
+/// The value of the constant array `c`.
+def element : table → ℕ → ℕ where
+  element terms c = constant_value (arguments_of terms c)
+
+/// Fix the defaults of the components by the constant arrays among
+/// `remaining` registrations from the `i`-th, stopping at the first
+/// constant array whose component is already fixed by one of a value in
+/// another class, which it gives with that constant array.
+fun fix_defaults :
+    components → Registry.registry → egraph → table → ℕ → ℕ → components × maybe (ℕ × ℕ) where
+  fix_defaults c _ _ _ _ Zero = (c, Nothing) |
+  fix_defaults (Components links fixed) items g terms i (Suc remaining) =
+    (let x = Registry.value_of items i in
+     let r = component_from links (Query.slot_term g Arrays x) (Array.length links) in
+     let y = Query.entry fixed r in
+     if notb (Registry.kind_of items i == kind.index Constants) then
+       fix_defaults (Components links fixed) items g terms (Suc i) remaining
+     else
+       (case y of
+          Zero ⇒
+            fix_defaults (Components links (Array.set fixed r (Suc x))) items g terms (Suc i)
+              remaining
+        | Suc d ⇒
+            (if Query.same g (element terms x) (element terms d) then
+               fix_defaults (Components links fixed) items g terms (Suc i) remaining
+             else (Components links fixed, Just (x, d)))))
+
+/// The default components of the classes of arrays, with the first two
+/// constant arrays of one component whose values lie in different classes.
+def settle_components : array_state → egraph → table → components × maybe (ℕ × ℕ) where
+  settle_components state g terms =
+    (let items = lists state in
+     let n = Registry.item_count items in
+     let start = Components (Array.make (size terms) Zero) (Array.make (size terms) Zero) in
+     fix_defaults (join_bases start items g Zero n) items g terms Zero n)
+
+/// Values.
+section Values
+
+/// The model of the classes of arrays that a final check builds.
+structure array_model = ArrayModel
+  /// The default components.
+  defaults : components,
+  /// For each class of arrays, keyed by its slot term, the index classes at
+  /// which it holds an element class other than by its default, each with
+  /// that element class.
+  points : Hash.hash_map ℕ (list (ℕ × ℕ))
+
+/// The model of no classes.
+def empty_model : array_model where
+  empty_model = ArrayModel (Components (Array.make Zero Zero) (Array.make Zero Zero)) Hash.empty
+
+/// The default of a class of arrays.
+data default_value
+  /// The class with the given root, of the value of a constant array of
+  /// the component.
+  = Fixed ℕ
+  /// The value of the element sort, used nowhere else in the model, of the
+  /// component whose root is the given slot term.
+  | Fresh ℕ
+
+/// Whether two defaults are the same value, given whether two element
+/// classes, by their roots, are the same value. Two fresh defaults count as
+/// the same value, even of different components, so that the final check
+/// separates the classes that have them itself rather than relying on
+/// their fresh values to differ.
+fun same_default : (ℕ → ℕ → bool) → default_value → default_value → bool where
+  same_default same (Fixed u) (Fixed v) = same u v |
+  same_default _ (Fresh _) (Fresh _) = True |
+  same_default _ _ _ = False
+
+/// The default of the class of the array `x`.
+def default_of : components → egraph → table → ℕ → default_value where
+  default_of c g terms x =
+    (let r = component_of c (Query.slot_term g Arrays x) in
+     case Query.entry (fixed c) r of
+       Zero ⇒ Fresh r
+     | Suc d ⇒ Fixed (Query.find g (element terms d)))
+
+/// The index classes at which the class of the array `x` holds an element
+/// class other than by its default, each with that element class.
+def points_of : array_model → egraph → ℕ → list (ℕ × ℕ) where
+  points_of m g x = default [] (Hash.lookup (points m) (Query.slot_term g Arrays x))
+
+/// The element class that the class of the array `x` holds at the index
+/// class `j` other than by its default, coded as zero for none and as
+/// `u + 1` for the root `u`.
+def point_at : array_model → egraph → ℕ → ℕ → ℕ where
+  point_at m g x j =
+    foldl (λfound (k, u). if found == Zero && k == j then Suc u else found) Zero
+      (points_of m g x)
+
+/// Whether the class of the array `y` holds, at the index class `j`, an
+/// element class of the same value as the class with root `u`, given
+/// whether two element classes, by their roots, are the same value.
+def holds : (ℕ → ℕ → bool) → array_model → egraph → table → ℕ → ℕ → ℕ → bool where
+  holds same m g terms y j u =
+    (case point_at m g y j of
+       Zero ⇒ (case default_of (defaults m) g terms y of Fixed v ⇒ same v u | Fresh _ ⇒ False)
+     | Suc v ⇒ same v u)
+
+/// Whether the class of the array `y` holds the same values as the class
+/// of `x` holds other than by its default, given whether two element
+/// classes, by their roots, are the same value.
+def covers : (ℕ → ℕ → bool) → array_model → egraph → table → ℕ → ℕ → bool where
+  covers same m g terms x y =
+    foldl (λok (j, u). ok && holds same m g terms y j u) True (points_of m g x)
+
+/// Whether the classes of `x` and `y`, of the sort `s`, are the same value:
+/// one class, or, at an array sort, classes whose defaults are the same
+/// value and each of which holds the same values as the other holds other
+/// than by its default. The element classes are compared at the element
+/// sort, so the recursion follows the nesting of the sort and ends.
+fun same_value : array_model → egraph → table → sort → ℕ → ℕ → bool where
+  same_value m g terms (ArraySort _ e) x y =
+    (Query.same g x y
+       || (let same = λu v. same_value m g terms e u v in
+           let c = defaults m in
+           same_default same (default_of c g terms x) (default_of c g terms y)
+             && covers same m g terms x y && covers same m g terms y x)) |
+  same_value _ g _ _ x y = Query.same g x y
+
+/// Whether the classes of the arrays `x` and `y` are the same value: they
+/// have one sort, and are the same value at it ([`same_value`]).
+def agree : array_model → egraph → table → ℕ → ℕ → bool where
+  agree m g terms x y =
+    (let s = sort_of terms x in s == sort_of terms y && same_value m g terms s x y)
+
+/// The pairs of `x` with the terms `ys` in other classes whose values
+/// agree with its own, before `pairs`.
+fun agree_with :
+    array_model → egraph → table → ℕ → list ℕ → list (ℕ × ℕ) → list (ℕ × ℕ) where
+  agree_with _ _ _ _ [] pairs = pairs |
+  agree_with m g terms x (y # ys) pairs =
+    (let kept = notb (Query.same g x y) && agree m g terms x y in
+     agree_with m g terms x ys (if kept then (x, y) # pairs else pairs))
+
+/// The pairs of the terms `ts`, each before the other in the list, that lie
+/// in different classes whose values agree, before `pairs`.
+fun agreeing : array_model → egraph → table → list ℕ → list (ℕ × ℕ) → list (ℕ × ℕ) where
+  agreeing _ _ _ [] pairs = pairs |
+  agreeing m g terms (x # xs) pairs = agreeing m g terms xs (agree_with m g terms x xs pairs)
+
+/// The value `v` updated, in order, at the value of each index class of
+/// `points` with the value of its element class; nothing while one of
+/// them has no value, so that the class waits for it.
+fun update_all : (ℕ → maybe value) → value → list (ℕ × ℕ) → maybe value where
+  update_all _ v [] = Just v |
+  update_all valued v ((j, u) # points) =
+    (case (valued j, valued u) of
+       (Just x, Just y) ⇒ update_all valued (Update v x y) points
+     | _ ⇒ Nothing)
+
+/// The value of the class of the array `t`, given the values of the
+/// classes valued before it and the core's supplier of defaults; nothing
+/// for a term of another sort. The class of its component's root slot term
+/// takes the supplier's value of the element sort, or, where there is
+/// none, the value of the first element class it holds, and every other
+/// class of the component takes the default of that class's value. A class
+/// has no value until its default and every index and element class it
+/// holds have one.
+def array_value :
+    array_model → egraph → table → (ℕ → maybe value) → (sort → maybe value) → ℕ →
+    maybe value where
+  array_value m g terms valued fresh t =
+    (case sort_of terms t of
+       ArraySort _ e ⇒
+         (let base =
+            (case default_of (defaults m) g terms t of
+               Fixed u ⇒ valued u
+             | Fresh r ⇒
+                 (if Query.same g t r then
+                    or_else (fresh e)
+                      (case points_of m g t of [] ⇒ Nothing | (_, u) # _ ⇒ valued u)
+                  else (case valued r of Nothing ⇒ Nothing | Just v ⇒ base_element v))) in
+          case base of
+            Nothing ⇒ Nothing
+          | Just b ⇒ update_all valued (Uniform b) (points_of m g t))
+     | _ ⇒ Nothing)

@@ -1,0 +1,735 @@
+/// Learning while acting in a simulated environment.
+///
+/// For each state, action and draw, an [`environment`] returns a reward and
+/// either the next state or an indication that the episode has ended.
+/// In each [`episode`] the learner updates its state after every response.
+/// [`train`] carries this state between episodes. For example, [`q_learning_run`]
+/// chooses actions by the ε-greedy rule of
+/// [`theory@MachineLearning.Reinforcement.Exploration.Greedy`] and updates
+/// a table of action values by Q-learning.
+///
+/// Supplying one draw per step makes the run reproducible. An episode ends
+/// when the environment ends it, no action is available or the draws run out.
+/// If either of the last two conditions interrupts a non-empty episode, the
+/// last experience still has a next state and [`Returns.finished`] returns
+/// `False`. For an empty record it returns `True`.
+///
+/// The final table of a Q-learning run is what [`q_learning`] makes of the record of
+/// the run ([`q_learning_run_replays`]), although the actions were chosen from the
+/// changing table. Every fact about Q-learning from a list of experiences therefore
+/// holds of a run. The record of each episode is linked ([`episode_linked`]), so
+/// that its returns can be computed. If the rewards are bounded, so are the values
+/// learnt, at every share of exploration and for every list of draws
+/// ([`q_learning_run_bounded`]).
+///
+/// In a deterministic environment, with a well-formed table, every action
+/// listed and a learning rate in $[0,1]$, the maximum error relative to the
+/// optimal action values cannot increase
+/// ([`DecidableTabularDecisionProcess.q_learning_run_error`]). With random
+/// transitions a single unusual outcome can move an exact value away from
+/// the optimum.
+///
+/// [`exploration_draws_range`] bounds the draws made by [`exploration_draws`].
+/// It gives no guarantee that a run visits every state and action or that
+/// the learned values converge.
+///
+/// To run these definitions over $\mathbb{Q}$ by `compute`, import
+/// [`theory@Arithmetic.Rational.Order`] as well: without it fractions are not
+/// reduced and grow quickly.
+theory MachineLearning.Reinforcement.Exploration.Interaction where
+
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Absolute
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+open import Data.Hash.Map
+open import Data.Hash.Probing.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.Product.Basic as Product
+import Data.Product.Equality
+import Data.Random.Basic as Random
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import MachineLearning.Reinforcement.Basic
+open import MachineLearning.Reinforcement.Exploration.Greedy
+import MachineLearning.Reinforcement.Returns.Basic as Returns
+open import MachineLearning.Reinforcement.TemporalDifference.Basic
+open import MachineLearning.Reinforcement.TemporalDifference.Convergence
+open import MachineLearning.Reinforcement.TemporalDifference.QLearning
+open import Order.Linear
+open import Sets.Finite.Index
+import Sets.Finite.IndexInstances
+open import Topology.Metric.Coordinate
+
+/// Acting and learning in turn.
+section Episodes
+
+/// A simulated environment.
+structure environment σ τ β δ = Environment
+  /// The reward and the next state, or `Nothing` at the end of the episode, for a
+  /// state, an action and one draw.
+  respond : σ → τ → δ → β × maybe σ
+
+/// One episode from a state: the experiences in order and what was learnt. At each
+/// step `choose` picks an action from what was learnt so far, and `update` learns
+/// from the response. When the draws run out the episode is cut short.
+fun episode :
+    environment σ τ β δ → (γ → σ → δ → maybe τ) → (γ → experience (σ × τ) σ β → γ) →
+      γ → σ → list δ → list (experience (σ × τ) σ β) × γ where
+  episode world choose update learnt state [] = ([], learnt) |
+  episode world choose update learnt state (draw # later) =
+    case choose learnt state draw of
+      Nothing ⇒ ([], learnt) |
+      Just action ⇒
+        let (received, outcome) = respond world state action draw in
+        let step = Experience (state, action) received outcome in
+        let improved = update learnt step in
+        case outcome of
+          Nothing ⇒ ([step], improved) |
+          Just next_state ⇒
+            let (others, final) = episode world choose update improved next_state later in
+            (step # others, final)
+
+/// One episode after another, each from its own starting state and with its own
+/// draws: the list of their records, and what was learnt. A record is unfinished if
+/// the draws of its episode ran out.
+fun train :
+    environment σ τ β δ → (γ → σ → δ → maybe τ) → (γ → experience (σ × τ) σ β → γ) →
+      γ → list (σ × list δ) → list (list (experience (σ × τ) σ β)) × γ where
+  train world choose update learnt [] = ([], learnt) |
+  train world choose update learnt ((state, draws) # later) =
+    let (record, improved) = episode world choose update learnt state draws in
+    let (others, final) = train world choose update improved later in
+    (record # others, final)
+
+/// The record of a step, what was learnt and the rest of the episode, when the
+/// environment continues.
+lemma episode_continues:
+    fixes world : environment σ τ β δ
+      and update : γ → experience (σ × τ) σ β → γ
+  assumes chosen: choose learnt state draw = Just action
+      and answered: respond world state action draw = (received, Just next_state)
+    shows episode world choose update learnt state (draw # later) =
+      (Experience (state, action) received (Just next_state) #
+          fst (episode world choose update (update learnt (Experience (state, action) received (Just next_state)))
+            next_state later),
+        snd (episode world choose update (update learnt (Experience (state, action) received (Just next_state)))
+          next_state later))
+by (cases (episode world choose update (update learnt (Experience (state, action) received (Just next_state)))
+  next_state later)) (simp add: chosen answered let_in.def)
+
+/// The record of a step that ends the episode.
+lemma episode_ends:
+    fixes world : environment σ τ β δ
+      and update : γ → experience (σ × τ) σ β → γ
+  assumes chosen: choose learnt state draw = Just action
+      and answered: respond world state action draw = (received, Nothing)
+    shows episode world choose update learnt state (draw # later) =
+      ([Experience (state, action) received Nothing], update learnt (Experience (state, action) received Nothing))
+by (simp add: chosen answered let_in.def)
+
+/// Replaying the recorded experiences in order gives the same final learner
+/// state as running the episode.
+lemma episode_replays:
+  fixes world : environment σ τ β δ
+    and update : γ → experience (σ × τ) σ β → γ
+  shows snd (episode world choose update learnt state draws) =
+    foldl update learnt (fst (episode world choose update learnt state draws))
+proof (induct draws arbitrary: learnt state)
+  case (Nil known place)
+  show ?case
+    by simp
+next
+  case (Cons draw later known place)
+  show ?case
+  proof (cases (choose known place draw))
+    case Nothing
+    then show ?thesis
+      by simp
+  next
+    case (Just action)
+    have chosen: choose known place draw = Just action
+      by (rule Just)
+    obtain received outcome where answered: respond world place action draw = (received, outcome)
+      by (cases (respond world place action draw)) auto
+    show ?thesis
+    proof (cases outcome)
+      case Nothing
+      have ended: respond world place action draw = (received, Nothing)
+        by (simp add: answered Nothing)
+      show ?thesis
+        by (simp only: episode_ends[OF chosen ended]; simp)
+    next
+      case (Just next_state)
+      have continued: respond world place action draw = (received, Just next_state)
+        by (simp add: answered Just)
+      show ?thesis
+        using Cons.IH
+        by (simp only: episode_continues[OF chosen continued]; simp)
+    qed
+  qed
+qed
+
+/// **Learning while acting is learning from the record.** What a training run
+/// learns is what its records teach, read in order.
+theorem train_replays:
+  fixes world : environment σ τ β δ
+    and update : γ → experience (σ × τ) σ β → γ
+  shows snd (train world choose update learnt starts) =
+    foldl update learnt (concat (fst (train world choose update learnt starts)))
+proof (induct starts arbitrary: learnt)
+  case (Nil known)
+  show ?case
+    by simp
+next
+  case (Cons start later known)
+  obtain state draws where place: start = (state, draws)
+    by (cases start) auto
+  obtain record improved where first: episode world choose update known state draws = (record, improved)
+    by (cases (episode world choose update known state draws)) auto
+  obtain others final where rest: train world choose update improved later = (others, final)
+    by (cases (train world choose update improved later)) auto
+  have here: improved = foldl update known record
+    using episode_replays[where world = world and choose = choose and update = update and learnt = known
+      and state = state and draws = draws]
+    by (simp add: first)
+  have there: final = foldl update improved (concat others)
+    using Cons.IH[of improved]
+    by (simp add: rest)
+  show ?case
+    by (simp add: place first rest let_in.def; simp only: there here)
+qed
+
+/// An episode of a learner that carries more than it uses. If `read` forgets the
+/// rest, and choosing and learning agree with it while `valid` holds, the records
+/// are the same and so is what was learnt.
+lemma episode_projection:
+    fixes world : environment σ τ β δ
+      and choose : γ → σ → δ → maybe τ
+      and wide_choose : ε → σ → δ → maybe τ
+      and update : γ → experience (σ × τ) σ β → γ
+      and wide_update : ε → experience (σ × τ) σ β → ε
+      and read : ε → γ
+      and valid : ε → prop
+  assumes chooses: ∀wide state draw. valid wide ⇒ wide_choose wide state draw = choose (read wide) state draw
+      and learns: ∀wide step. valid wide ⇒
+        valid (wide_update wide step) ∧ read (wide_update wide step) = update (read wide) step
+      and start: valid wide
+    shows fst (episode world wide_choose wide_update wide state draws) =
+        fst (episode world choose update (read wide) state draws) ∧
+      read (snd (episode world wide_choose wide_update wide state draws)) =
+        snd (episode world choose update (read wide) state draws) ∧
+      valid (snd (episode world wide_choose wide_update wide state draws))
+using start
+proof (induct draws arbitrary: wide state)
+  case (Nil known place)
+  then show ?case
+    by simp
+next
+  case (Cons draw later known place)
+  have same: wide_choose known place draw = choose (read known) place draw
+    using chooses Cons.prems
+    by blast
+  show ?case
+  proof (cases (choose (read known) place draw))
+    case Nothing
+    then show ?thesis
+      using Cons.prems
+      by (simp add: same)
+  next
+    case (Just action)
+    have chosen: choose (read known) place draw = Just action
+      by (rule Just)
+    have wide_chosen: wide_choose known place draw = Just action
+      by (simp add: same chosen)
+    obtain received outcome where answered: respond world place action draw = (received, outcome)
+      by (cases (respond world place action draw)) auto
+    show ?thesis
+    proof (cases outcome)
+      case Nothing
+      have ended: respond world place action draw = (received, Nothing)
+        by (simp add: answered Nothing)
+      have learnt_here: valid (wide_update known (Experience (place, action) received Nothing)) ∧
+          read (wide_update known (Experience (place, action) received Nothing)) =
+            update (read known) (Experience (place, action) received Nothing)
+        using learns Cons.prems
+        by blast
+      show ?thesis
+        using learnt_here
+        by (simp only: episode_ends[OF chosen ended] episode_ends[OF wide_chosen ended]; simp)
+    next
+      case (Just next_state)
+      have continued: respond world place action draw = (received, Just next_state)
+        by (simp add: answered Just)
+      let ?step = Experience (place, action) received (Just next_state)
+      have valid_here: valid (wide_update known ?step)
+       and read_here: read (wide_update known ?step) = update (read known) ?step
+        using learns Cons.prems
+        by blast
+      have fst (episode world wide_choose wide_update (wide_update known ?step) next_state later) =
+            fst (episode world choose update (read (wide_update known ?step)) next_state later) ∧
+          read (snd (episode world wide_choose wide_update (wide_update known ?step) next_state later)) =
+            snd (episode world choose update (read (wide_update known ?step)) next_state later) ∧
+          valid (snd (episode world wide_choose wide_update (wide_update known ?step) next_state later))
+        by (rule Cons.IH[OF valid_here])
+      then show ?thesis
+        by (simp only: episode_continues[OF chosen continued] episode_continues[OF wide_chosen continued] read_here;
+          simp)
+    qed
+  qed
+qed
+
+/// The same for a training run.
+theorem train_projection:
+    fixes world : environment σ τ β δ
+      and choose : γ → σ → δ → maybe τ
+      and wide_choose : ε → σ → δ → maybe τ
+      and update : γ → experience (σ × τ) σ β → γ
+      and wide_update : ε → experience (σ × τ) σ β → ε
+      and read : ε → γ
+      and valid : ε → prop
+  assumes chooses: ∀wide state draw. valid wide ⇒ wide_choose wide state draw = choose (read wide) state draw
+      and learns: ∀wide step. valid wide ⇒
+        valid (wide_update wide step) ∧ read (wide_update wide step) = update (read wide) step
+      and start: valid wide
+    shows fst (train world wide_choose wide_update wide starts) = fst (train world choose update (read wide) starts) ∧
+      read (snd (train world wide_choose wide_update wide starts)) =
+        snd (train world choose update (read wide) starts)
+using start
+proof (induct starts arbitrary: wide)
+  case (Nil known)
+  show ?case
+    by simp
+next
+  case (Cons start later known)
+  obtain state draws where place: start = (state, draws)
+    by (cases start) auto
+  obtain record improved where first: episode world choose update (read known) state draws = (record, improved)
+    by (cases (episode world choose update (read known) state draws)) auto
+  obtain wide_record wide_improved where wide_first: episode world wide_choose wide_update known state draws =
+        (wide_record, wide_improved)
+    by (cases (episode world wide_choose wide_update known state draws)) auto
+  have same_record: wide_record = record
+   and read_wide: read wide_improved = improved
+   and valid_wide: valid wide_improved
+    using episode_projection[where world = world and state = state and draws = draws,
+      OF chooses learns Cons.prems]
+    by (auto simp: first wide_first)
+  obtain others final where rest: train world choose update improved later = (others, final)
+    by (cases (train world choose update improved later)) auto
+  obtain wide_others wide_final where wide_rest: train world wide_choose wide_update wide_improved later =
+        (wide_others, wide_final)
+    by (cases (train world wide_choose wide_update wide_improved later)) auto
+  have wide_others = others ∧ read wide_final = final
+    using Cons.IH[OF valid_wide]
+    by (simp add: read_wide rest wide_rest)
+  then show ?case
+    by (simp add: place first wide_first rest wide_rest same_record let_in.def)
+qed
+
+/// What was recorded.
+section Records
+
+/// Every experience of an episode is the response of the environment to an action
+/// chosen with one of the draws.
+lemma episode_responses:
+    fixes world : environment σ τ β δ
+      and update : γ → experience (σ × τ) σ β → γ
+  assumes recorded: step ∈ fst (episode world choose update learnt state draws)
+    shows ∃known place action draw. draw ∈ draws ∧ choose known place draw = Just action ∧
+      key step = (place, action) ∧ respond world place action draw = (gain step, arrival step)
+using recorded
+proof (induct draws arbitrary: learnt state)
+  case (Nil known place)
+  then show ?case
+    by simp
+next
+  case (Cons draw later known place)
+  show ?case
+  proof (cases (choose known place draw))
+    case Nothing
+    then show ?thesis
+      using Cons.prems
+      by simp
+  next
+    case (Just action)
+    have chosen: choose known place draw = Just action
+      by (rule Just)
+    obtain received outcome where answered: respond world place action draw = (received, outcome)
+      by (cases (respond world place action draw)) auto
+    let ?step = Experience (place, action) received outcome
+    have listed: draw ∈ draw # later
+      by simp
+    have parts: key ?step = (place, action) ∧ respond world place action draw = (gain ?step, arrival ?step)
+      by (simp add: answered)
+    have here: ∃known place action other. other ∈ draw # later ∧ choose known place other = Just action ∧
+        key ?step = (place, action) ∧ respond world place action other = (gain ?step, arrival ?step)
+      using parts listed chosen
+      by blast
+    show ?thesis
+    proof (cases outcome)
+      case Nothing
+      have ended: respond world place action draw = (received, Nothing)
+        by (simp add: answered Nothing)
+      have step = ?step
+        using Cons.prems
+        by (simp only: episode_ends[OF chosen ended] Nothing; simp)
+      then show ?thesis
+        using here
+        by simp
+    next
+      case (Just next_state)
+      have continued: respond world place action draw = (received, Just next_state)
+        by (simp add: answered Just)
+      have step = ?step ∨ step ∈ fst (episode world choose update (update known ?step) next_state later)
+        using Cons.prems
+        by (simp only: episode_continues[OF chosen continued] Just; simp)
+      then show ?thesis
+      proof
+        assume step = ?step
+        then show ?thesis
+          using here
+          by simp
+      next
+        assume step ∈ fst (episode world choose update (update known ?step) next_state later)
+        then show ?thesis
+          using Cons.IH[of (update known ?step) next_state]
+          by (simp; blast)
+      qed
+    qed
+  qed
+qed
+
+/// **Only responses are recorded.** Every experience of a training run is the
+/// response of the environment to an action chosen with one of the draws supplied.
+theorem train_responses:
+    fixes world : environment σ τ β δ
+      and update : γ → experience (σ × τ) σ β → γ
+  assumes recorded: step ∈ concat (fst (train world choose update learnt starts))
+    shows ∃start known place action draw. start ∈ starts ∧ draw ∈ snd start ∧
+      choose known place draw = Just action ∧ key step = (place, action) ∧
+      respond world place action draw = (gain step, arrival step)
+using recorded
+proof (induct starts arbitrary: learnt)
+  case (Nil known)
+  then show ?case
+    by simp
+next
+  case (Cons start later known)
+  obtain state draws where place: start = (state, draws)
+    by (cases start) auto
+  obtain record improved where first: episode world choose update known state draws = (record, improved)
+    by (cases (episode world choose update known state draws)) auto
+  obtain others final where rest: train world choose update improved later = (others, final)
+    by (cases (train world choose update improved later)) auto
+  have step ∈ record ∨ step ∈ concat others
+    using Cons.prems
+    by (simp add: place first rest let_in.def)
+  then show ?case
+  proof
+    assume step ∈ record
+    then have step ∈ fst (episode world choose update known state draws)
+      by (simp add: first)
+    then show ?thesis
+      using episode_responses[where step = step and world = world and choose = choose and update = update
+        and learnt = known and state = state and draws = draws]
+      by (simp add: place; blast)
+  next
+    assume step ∈ concat others
+    then have step ∈ concat (fst (train world choose update improved later))
+      by (simp add: rest)
+    then show ?thesis
+      using Cons.IH[of improved]
+      by (simp; blast)
+  qed
+qed
+
+/// The experience of a state alone, with the action forgotten, as the evaluation of
+/// states from a record needs it.
+def without_action : experience (σ × τ) σ β → experience σ σ β where
+  without_action step = Experience (fst (key step)) (gain step) (arrival step)
+
+/// **The record of an episode is linked**: each experience starts where the one
+/// before it arrived. So its returns
+/// ([`theory@MachineLearning.Reinforcement.Returns.Basic`]) and its Monte Carlo
+/// averages are those of one episode, which is unfinished if the draws ran out.
+theorem episode_linked:
+  fixes σ : {eq}
+    and world : environment σ τ β δ
+    and update : γ → experience (σ × τ) σ β → γ
+  shows lift (Returns.linked [without_action step | step ← fst (episode world choose update learnt state draws)]) ∧
+    ∀step later. fst (episode world choose update learnt state draws) = step # later ⇒ fst (key step) = state
+proof (induct draws arbitrary: learnt state)
+  case (Nil known place)
+  show ?case
+    by simp
+next
+  case (Cons draw later known place)
+  show ?case
+  proof (cases (choose known place draw))
+    case Nothing
+    then show ?thesis
+      by simp
+  next
+    case (Just action)
+    have chosen: choose known place draw = Just action
+      by (rule Just)
+    obtain received outcome where answered: respond world place action draw = (received, outcome)
+      by (cases (respond world place action draw)) auto
+    show ?thesis
+    proof (cases outcome)
+      case Nothing
+      have ended: respond world place action draw = (received, Nothing)
+        by (simp add: answered Nothing)
+      show ?thesis
+        by (simp only: episode_ends[OF chosen ended]; simp add: without_action.def)
+    next
+      case (Just next_state)
+      have continued: respond world place action draw = (received, Just next_state)
+        by (simp add: answered Just)
+      let ?step = Experience (place, action) received (Just next_state)
+      let ?others = fst (episode world choose update (update known ?step) next_state later)
+      have rest: lift (Returns.linked [without_action step | step ← ?others]) ∧
+          (∀step following. ?others = step # following ⇒ fst (key step) = next_state)
+        by (rule Cons.IH)
+      show ?thesis
+        using rest
+        by (simp only: episode_continues[OF chosen continued] fst_pair;
+          cases ?others; auto simp: without_action.def)
+    qed
+  qed
+qed
+
+/// Q-learning that acts by the ε-greedy rule.
+section Q-learning
+
+/// Q-learning while acting ε-greedily on the values learnt so far, exploring with
+/// probability `share` over the range of the first draw. Of each draw, `exploring`
+/// gives the pair that the ε-greedy rule uses; the environment sees the whole draw.
+/// With an environment that needs no draws, take the pairs themselves and the
+/// identity. A draw that explores at a position beyond the end of `actions` chooses
+/// nothing, and so cuts the episode short.
+def q_learning_run :
+    (eq σ, eq τ, hashable σ, hashable τ, ring β, decidable_order β) ⇒
+      environment σ τ β δ → (δ → ℕ × ℕ) → ℕ → β → β → list τ → hash_map (σ × τ) β → list (σ × list δ) →
+        list (list (experience (σ × τ) σ β)) × hash_map (σ × τ) β where
+  q_learning_run world exploring share rate discount actions table starts =
+    train world (λlearnt state draw. epsilon_greedy share actions (entry learnt) state (exploring draw))
+      (learn rate discount (best_value actions)) table starts
+
+/// **A run learns what Q-learning learns from its record.** The actions depend on
+/// the changing table, and yet the final table is that of [`q_learning`] on the
+/// experiences recorded, from the same starting table. Facts about
+/// [`q_learning`] on a list of experiences hold of the run.
+theorem q_learning_run_replays:
+  fixes σ τ : {eq, hashable}
+    and β : {ring, decidable_order}
+    and world : environment σ τ β δ
+  shows snd (q_learning_run world exploring share rate discount actions table starts) =
+    q_learning rate discount actions table
+      (concat (fst (q_learning_run world exploring share rate discount actions table starts)))
+by (simp only: q_learning_run.def q_learning.def learn_all.def; rule train_replays)
+
+/// Every experience of a run is the response of the environment to a listed action.
+corollary q_learning_run_responses:
+    fixes σ τ : {eq, hashable}
+      and β : {ring, decidable_order}
+      and world : environment σ τ β δ
+  assumes recorded: step ∈ concat (fst (q_learning_run world exploring share rate discount actions table starts))
+    shows ∃state action draw. action ∈ actions ∧ key step = (state, action) ∧
+      respond world state action draw = (gain step, arrival step)
+proof -
+  let ?choose = λ(learnt : hash_map (σ × τ) β) state draw.
+    epsilon_greedy share actions (entry learnt) state (exploring draw)
+  obtain known state action draw where chosen: ?choose known state draw = Just action
+                                   and place: key step = (state, action)
+                                   and answered: respond world state action draw = (gain step, arrival step)
+    using recorded train_responses[where step = step and world = world and choose = ?choose
+      and update = (learn rate discount (best_value actions)) and learnt = table and starts = starts]
+    by (simp only: q_learning_run.def; blast)
+  obtain u i where pair: exploring draw = (u, i)
+    by (cases (exploring draw)) auto
+  have action ∈ actions
+    using chosen
+    by (simp only: pair; rule epsilon_greedy_member)
+  then show ?thesis
+    using place answered
+    by blast
+qed
+
+/// Starting with an empty table, suppose the learning rate is in $[0,1]$,
+/// the discount satisfies $0\le\gamma<1$ and each reward has absolute value
+/// at most `largest`. Every learned value then has absolute value at most
+/// $\mathsf{largest}/(1-\gamma)$, whatever the draws.
+theorem q_learning_run_bounded:
+    fixes σ τ : {eq, hashable}
+      and β : {linear_ordered_field, decidable_order}
+      and rate discount largest : β
+      and world : environment σ τ β δ
+  assumes rate_nonnegative: 0 ≤ rate
+      and rate_at_most: rate ≤ 1
+      and discount_nonnegative: 0 ≤ discount
+      and discount_below: discount < 1
+      and largest_nonnegative: 0 ≤ largest
+      and rewards: ∀state action draw. |fst (respond world state action draw)| ≤ largest
+    shows |entry (snd (q_learning_run world exploring share rate discount actions empty starts)) k| ≤
+      largest / (1 - discount)
+proof -
+  have |gain step| ≤ largest
+      if step ∈ concat (fst (q_learning_run world exploring share rate discount actions empty starts)) for step
+  proof -
+    obtain state action draw where respond world state action draw = (gain step, arrival step)
+      using q_learning_run_responses[OF that]
+      by blast
+    then show ?thesis
+      using rewards[of state action draw]
+      by simp
+  qed
+  then show ?thesis
+    by (simp only: q_learning_run_replays; blast intro: q_learning_bounded[OF rate_nonnegative rate_at_most
+      discount_nonnegative discount_below largest_nonnegative])
+qed
+
+context DecidableTabularDecisionProcess where
+  /// An environment is deterministic, and plays this process, when its response to
+  /// every action is a certain outcome of the process, whatever the draw.
+  def deterministic : environment σ τ β δ → prop where
+    deterministic world =
+      ∀state action draw. certain_outcome state action (fst (respond world state action draw))
+        (snd (respond world state action draw))
+
+  /// A response of a deterministic environment is an observed experience.
+  lemma deterministic_observed:
+      fixes world : environment σ τ β δ
+        and step : experience (σ × τ) σ β
+    assumes certain: deterministic world
+        and place: key step = (state, action)
+        and answered: respond world state action draw = (gain step, arrival step)
+      shows observed step
+  proof -
+    have certain_outcome state action (fst (respond world state action draw))
+        (snd (respond world state action draw))
+      using certain
+      by (simp only: deterministic.def; blast)
+    then show ?thesis
+      by (simp add: observed.def place answered)
+  qed
+
+  /// **In a deterministic environment a run never increases the largest error**
+  /// from the optimal action values, at any rate from 0 to 1, for any share of
+  /// exploration and any draws. It need not decrease: that takes visits to every
+  /// state and action ([`q_learning_contraction`]).
+  ///
+  /// Without the assumption `certain` this is false: an unlikely outcome can move a
+  /// correct value away from the truth.
+  theorem q_learning_run_error:
+      fixes rate : β
+        and actions : list τ
+        and table : hash_map (σ × τ) β
+        and optimal : σ → β
+        and world : environment σ τ β δ
+    assumes certain: deterministic world
+        and formed: well_formed table
+        and rate_nonnegative: 0 ≤ rate
+        and rate_at_most: rate ≤ 1
+        and complete: ∀action. action ∈ actions
+        and fixed: bellman optimal = optimal
+      shows coordinate_distance
+          (entry (snd (q_learning_run world exploring share rate discount actions table starts)))
+          (uncurry (action_value optimal)) ≤
+        coordinate_distance (entry table) (uncurry (action_value optimal))
+  proof -
+    let ?steps = concat (fst (q_learning_run world exploring share rate discount actions table starts))
+    have agree: ∀step. step ∈ ?steps ⇒ observed step
+    proof intro
+         fix step : experience (σ × τ) σ β
+      assume recorded: step ∈ ?steps
+      obtain state action draw where place: key step = (state, action)
+                                 and answered: respond world state action draw = (gain step, arrival step)
+        using q_learning_run_responses[OF recorded]
+        by blast
+      show observed step
+        by (rule deterministic_observed[OF certain place answered])
+    qed
+    show ?thesis
+      by (simp only: q_learning_run_replays;
+        rule q_learning_error[OF formed rate_nonnegative rate_at_most complete fixed agree])
+  qed
+end
+
+/// Draws made by the library's generator.
+section Draws
+
+/// Draws for `steps` steps and the advanced generator: for each, a natural below
+/// `whole` and one below `choices`, the number of actions. Successive outputs of a
+/// generator are not independent, and nothing is claimed of their distribution.
+fun exploration_draws : ℕ → ℕ → ℕ → Random.generator → list (ℕ × ℕ) × Random.generator where
+  exploration_draws whole choices Zero source = ([], source) |
+  exploration_draws whole choices (Suc steps) source =
+    let (u, second) = Random.below source whole in
+    let (i, third) = Random.below second choices in
+    let (others, final) = exploration_draws whole choices steps third in
+    ((u, i) # others, final)
+
+/// As many draws are made as were asked for.
+lemma length_exploration_draws [simp]:
+  shows length (fst (exploration_draws whole choices steps source)) = steps
+proof (induct steps arbitrary: source)
+  case (Zero given)
+  show ?case
+    by simp
+next
+  case (Suc smaller given)
+  obtain u second where first: Random.below given whole = (u, second)
+    by (cases (Random.below given whole)) auto
+  obtain i third where next_draw: Random.below second choices = (i, third)
+    by (cases (Random.below second choices)) auto
+  obtain others final where rest: exploration_draws whole choices smaller third = (others, final)
+    by (cases (exploration_draws whole choices smaller third)) auto
+  have length others = smaller
+    using Suc.IH[of third whole choices]
+    by (simp add: rest)
+  then show ?case
+    by (simp add: first next_draw rest let_in.def)
+qed
+
+/// **The draws lie in their ranges**, so that each makes the ε-greedy rule choose an
+/// action ([`epsilon_greedy_some`]).
+theorem exploration_draws_range:
+  assumes whole_nonzero: whole ≠ 0
+      and some: choices ≠ 0
+      and drawn: (u, i) ∈ fst (exploration_draws whole choices steps source)
+    shows u < whole ∧ i < choices
+using drawn
+proof (induct steps arbitrary: source)
+  case (Zero given)
+  then show ?case
+    by simp
+next
+  case (Suc smaller given)
+  obtain v second where first: Random.below given whole = (v, second)
+    by (cases (Random.below given whole)) auto
+  obtain j third where next_draw: Random.below second choices = (j, third)
+    by (cases (Random.below second choices)) auto
+  have v_small: v < whole
+    using Random.below_less[OF whole_nonzero, of given]
+    by (simp add: first)
+  have j_small: j < choices
+    using Random.below_less[OF some, of second]
+    by (simp add: next_draw)
+  have u = v ∧ i = j ∨ (u, i) ∈ fst (exploration_draws whole choices smaller third)
+    using Suc.prems
+    by (cases (exploration_draws whole choices smaller third)) (simp add: first next_draw let_in.def)
+  then show ?case
+    using v_small j_small Suc.IH[of third]
+    by auto
+qed

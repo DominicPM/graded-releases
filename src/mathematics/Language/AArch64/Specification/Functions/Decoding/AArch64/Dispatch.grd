@@ -1,0 +1,2942 @@
+// Translated from the Arm architecture specification in Sail (sail-arm 7d058164),
+// which is derived from the Arm Exploration Tools and released under the
+// BSD-3-Clause-Clear licence: Copyright (c) 2024 Arm Limited and Contributors.
+// Tracked source matches repaired FloorPow2 measure digest: fd9cf31abf42fffbb175bf2f885a4adb.
+// Source tracking does not establish which measure declarations were active.
+// Named implementation integers: getNumBreakpoints, getNumCtxBreakpoints, getNumWatchpoints.
+// Finite width specialization selects execute_aarch32_instrs_VMOVL_Op_A_txt.
+// Diagnostic contract: sequential Lem no-op externals; OCaml output is not represented.
+// Square-root contract: Sail OCaml rational iteration on nonnegative arguments.
+// Signed integer slice contract: Sail Lem machine-word slices.
+
+/// The functions of the Arm architecture specification:
+/// Decoding.AArch64.Dispatch.
+theory Language.AArch64.Specification.Functions.Decoding.AArch64.Dispatch where
+
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Addition
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Computability.Imperative.Basic
+open import Data.Boolean.Basic
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Data.String.Basic
+open import Data.Word.Bit
+open import Data.Word.Bitwise
+open import Data.Word.Field
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Signed
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.Specification.Functions.Barriers
+open import Language.AArch64.Specification.Functions.Branch
+open import Language.AArch64.Specification.Functions.Decoding.AArch64.FloatingPoint
+open import Language.AArch64.Specification.Functions.Decoding.AArch64.Memory
+open import Language.AArch64.Specification.Functions.Decoding.AArch64.Registers
+open import Language.AArch64.Specification.Functions.Decoding.AArch64.SME
+open import Language.AArch64.Specification.Functions.Decoding.AArch64.SVE.Dispatch
+open import Language.AArch64.Specification.Functions.Exceptions
+open import Language.AArch64.Specification.Functions.Execution.Branch
+open import Language.AArch64.Specification.Functions.Execution.Integer
+open import Language.AArch64.Specification.Functions.Execution.System
+open import Language.AArch64.Specification.Functions.Features
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Registers
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.Functions.System.RegisterAccess.Shared
+open import Language.AArch64.Specification.State.Core
+open import Language.AArch64.Specification.State.Lenses.Direct
+open import Language.AArch64.Specification.State.Lenses.Groups.Control
+open import Language.AArch64.Specification.State.Lenses.Groups.ExternalDebug
+open import Language.AArch64.Specification.State.Lenses.Groups.Process
+open import Language.AArch64.Specification.Types
+open import Language.Sail.Basic
+open import Language.Sail.Register
+open import Order.Linear
+open import Sets.Finite.Dimension
+
+#[allow(missing_documentation)]
+def branch_target_exception : word 52 → machine unit where
+  branch_target_exception vaddress =
+    (let preferred_exception_return ← (this_instruction_address : machine (word 64)) in
+     let vect_offset = unsigned (0x0 : word 4) in
+     let except ← exception_syndrome ExceptionCauseBranchTarget in
+     let process_state ← read_register pstate in
+     let except = with_syndrome (syndrome except)[1 : 0 := branch_type_indicator process_state]
+                    except in
+     let except = with_syndrome (syndrome except)[24 : 2 := (zeros : word 23)] except in
+     let process_state ← read_register pstate in
+     let target_el ← (if unsigned el1 <? unsigned (exception_level process_state) then
+                        let process_state ← read_register pstate in
+                        pure (exception_level process_state)
+                      else
+                        let condition ←
+                          (let process_state ← read_register pstate in
+                           if exception_level process_state == el0 then
+                             let enabled ← el2_enabled in
+                             if enabled then
+                               let hcr ← read_register hcr_el2 in pure (hcr_el2_tge hcr)
+                             else
+                               pure False
+                           else
+                             pure False) in
+                        pure (if condition then el2 else el1) : machine (word 2)) in
+     aarch64_take_exception target_el except preferred_exception_return (of_nat vect_offset))
+
+#[allow(missing_documentation)]
+def executing_br_or_blr_or_ret_instr : machine bool where
+  executing_br_or_blr_or_ret_instr =
+    (let opc ← (unknown : machine (word 4)) in
+     let ext ← have_bti_ext in
+     if notb ext then
+       pure False
+     else
+       let instr ← this_instruction in
+       pure
+         (if (instr[31 : 25] : word 7) == 0b1101011 && (instr[20 : 16] : word 5) == 0b11111 then
+            let opc = (instr[24 : 21] : word 4) in opc ≠? 0b0101
+          else
+            False))
+
+#[allow(missing_documentation)]
+def executing_bti_instr : machine bool where
+  executing_bti_instr =
+    (let c_rm ← (unknown : machine (word 4)) in
+     let op2 ← (unknown : machine (word 3)) in
+     let ext ← have_bti_ext in
+     if notb ext then
+       pure False
+     else
+       let instr ← this_instruction in
+       pure
+         (if (instr[31 : 22] : word 10) == 0b1101010100 &&
+               (instr[21 : 12] : word 10) == 0b0000110010 &&
+               (instr[4 : 0] : word 5) == 0b11111 then
+            let c_rm = (instr[11 : 8] : word 4) in
+            let op2 = (instr[7 : 5] : word 3) in c_rm == 0b0100 && notb op2[0]
+          else
+            False))
+
+#[allow(missing_documentation)]
+def branch_target_check : machine unit where
+  branch_target_check =
+    (let ext ← have_bti_ext in
+     assert ext ≫
+     let aarch32 ← using_aarch32 in
+     assert (notb aarch32) ≫
+     let page ← read_register in_guarded_page in
+     when page
+       (let process_state ← read_register pstate in
+        when (branch_type_indicator process_state ≠? 0b00)
+          (let b_type_compatible ← read_register b_type_compatible in
+           when (notb b_type_compatible)
+             (let condition ← halted in
+              when (notb condition)
+                (let pc ← (this_instruction_address : machine (word 64)) in
+                 branch_target_exception pc[51 : 0])))) ≫
+     let branch_instr ← executing_br_or_blr_or_ret_instr in
+     let bti_instr ← executing_bti_instr in
+     when (notb (branch_instr || bti_instr)) (write_register b_type_next 0b00))
+
+#[allow(missing_documentation)]
+def check_transactional_system_access :
+    word 2 → word 3 → word 4 → word 4 → word 3 → word 1 → machine bool where
+  check_transactional_system_access op0 op1 crn crm op2 read =
+    if ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[16 : 7] : word 10) == 0b0000110100 &&
+         ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[2 : 1] : word 2) == 0b11 then
+      pure True
+    else if (resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17) == 0b00101101110100001 then
+      pure True
+    else if ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[16 : 1] : word 16) ==
+              0x6D08 then
+      pure True
+    else if ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[16 : 1] : word 16) ==
+              0x6D10 then
+      pure True
+    else
+      case (resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17) of
+        (0b01100001000110000 | 0b01101110011100100) ⇒ pure True |
+        0b11101100100101001 ⇒ (let process_state ← read_register pstate in
+                               pure (exception_level process_state == el0)) |
+        0b11100000100101001 ⇒ (let process_state ← read_register pstate in
+                               if exception_level process_state == el1 then
+                                 pure True
+                               else
+                                 let process_state ← read_register pstate in
+                                 if exception_level process_state == el2 then
+                                   let hcr ← read_register hcr_el2 in pure (hcr_el2_e2h hcr)
+                                 else
+                                   pure False) |
+        0b11110000100101001 ⇒ (let process_state ← read_register pstate in
+                               if exception_level process_state == el2 then
+                                 let hcr ← read_register hcr_el2 in pure (notb (hcr_el2_e2h hcr))
+                               else
+                                 pure False) |
+        0b11111000100101001 ⇒ (let process_state ← read_register pstate in
+                               pure (exception_level process_state == el3)) |
+        (0b00101101110111000 | 0b10101101110111001 | 0b00101101110111010 | 0b10101101110111011 |
+         0b00100001110111110) ⇒
+          pure True |
+        (0b11110100100101001 | 0b11100000100101010 | 0b11100000100101000 | 0b11110100100101000 |
+         0b11110000100101000 | 0b11111000100101000) ⇒
+          pure False |
+        _ ⇒ (if ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[16 : 14] : word 3) == 0b111 &&
+                  notb (resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[10] then
+               pure True
+             else if ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[16 : 14] : word 3) ==
+                       0b111 &&
+                       ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[10 : 8] : word 3) ==
+                         0b100 then
+               pure True
+             else if ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[16 : 14] : word 3) ==
+                       0b111 &&
+                       ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[10 : 7] : word 4) ==
+                         0xA then
+               pure True
+             else if ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[16 : 6] : word 11) ==
+                       0b11100011001 &&
+                       ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[4 : 0] : word 5) ==
+                         0b00010 then
+               pure True
+             else if (resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17) ==
+                       0b11100011001011011 then
+               pure True
+             else if ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[16 : 14] : word 3) ==
+                       0b111 &&
+                       ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[10 : 7] : word 4) ==
+                         0xD then
+               pure True
+             else if ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[16 : 14] : word 3) ==
+                       0b111 &&
+                       ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[10 : 7] : word 4) ==
+                         0xE then
+               pure True
+             else if (resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17) ==
+                       0b00101101110011111 then
+               pure True
+             else if ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[16 : 1] : word 16) ==
+                       0x2DCE then
+               pure True
+             else if ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[15 : 14] : word 2) ==
+                       0b11 &&
+                       (resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[10] &&
+                       ((resize (read ∥ op0 ∥ op1 ∥ crn ∥ crm ∥ op2) : word 17)[8 : 7] : word 2) ==
+                         0b11 then
+               impdef_boolean ""
+             else
+               pure False)
+
+#[allow(missing_documentation)]
+def check_system_access :
+    word 2 → word 3 → word 4 → word 4 → word 3 → word 5 → word 1 → machine unit where
+  check_system_access op0 op1 crn crm op2 rt read =
+    (let ext ← have_bti_ext in
+     when ext branch_target_check ≫
+     let tme ← have_tme in
+     when tme
+       (let transaction_state ← read_register transaction in
+        when (0 <? depth transaction_state)
+          (let access ← check_transactional_system_access op0 op1 crn crm op2 read in
+           when (notb access) (fail_transaction TransactionFailureError False))))
+
+#[allow(missing_documentation)]
+def b_type_compatible_bti : word 2 → machine bool where
+  b_type_compatible_bti hintcode =
+    case hintcode of
+      0b00 ⇒ pure False |
+      0b01 ⇒ (let process_state ← read_register pstate in
+              pure (branch_type_indicator process_state ≠? 0b11)) |
+      0b10 ⇒ (let process_state ← read_register pstate in
+              pure (branch_type_indicator process_state ≠? 0b10)) |
+      _ ⇒ pure True
+
+#[allow(missing_documentation)]
+def b_type_compatible_pacixsp : machine bool where
+  b_type_compatible_pacixsp =
+    (let index ← (unknown : machine ℤ) in
+     let process_state ← read_register pstate in
+     if branch_type_indicator process_state == 0b01 then
+       pure True
+     else
+       let process_state ← read_register pstate in
+       if branch_type_indicator process_state == 0b10 then
+         pure True
+       else
+         let process_state ← read_register pstate in
+         if branch_type_indicator process_state == 0b11 then
+           let process_state ← read_register pstate in
+           if exception_level process_state == el0 then
+             let current_sctlr ← read_current_sctlr in pure (notb current_sctlr[35])
+           else
+             let current_sctlr ← read_current_sctlr in pure (notb current_sctlr[36])
+         else
+           pure False)
+
+/// Set the branch-type compatibility state before fetching.
+def set_b_type_compatible : bool → machine unit where
+  set_b_type_compatible x = write_register b_type_compatible x
+
+#[allow(missing_documentation)]
+def decode_addg : word 5 → word 5 → word 4 → word 2 → word 6 → machine unit where
+  decode_addg xd xn uimm4 op3 uimm6 =
+    (let ext ← have_mte_ext in
+     when (notb ext) (throw ErrorUndefined) ≫
+     let d = unsigned xd in
+     let n = unsigned xn in
+     let offset = (resize uimm6 << log2_tag_granule : word 64) in
+     execute_mcaddtag True d n offset uimm4)
+
+#[allow(missing_documentation)]
+def decode_autia_hint : word 3 → word 4 → machine unit where
+  decode_autia_hint op2 c_rm =
+    (let n ← unknown in
+     let source_is_sp = False in
+     let (d, n, source_is_sp) ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0011100 ⇒ pure ((30 : ℕ), (31 : ℤ), source_is_sp) |
+          0b0011101 ⇒ pure ((30 : ℕ), n, True) |
+          _ ⇒ let (d, n) ←
+                (if (resize (c_rm ∥ op2) : word 7) == 0b0001100 then
+                   pure ((17 : ℕ), (16 : ℤ))
+                 else
+                   case (resize (c_rm ∥ op2) : word 7) of
+                     0b0001000 ⇒ throw (ErrorSee "PACIA") |
+                     0b0001010 ⇒ throw (ErrorSee "PACIB") |
+                     0b0001110 ⇒ throw (ErrorSee "AUTIB") |
+                     _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001100 then
+                            throw (ErrorSee "PACIA")
+                          else if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001101 then
+                            throw (ErrorSee "PACIB")
+                          else if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001111 then
+                            throw (ErrorSee "AUTIB")
+                          else if (resize (c_rm ∥ op2) : word 7) == 0b0000111 then
+                            throw (ErrorSee "XPACLRI")
+                          else
+                            throw (ErrorSee "HINT"))) in
+              pure (d, n, source_is_sp)) in
+     assert (0 ≤? n && n ≤? 31) ≫ execute_autia_dp_1src d (magnitude n) source_is_sp)
+
+#[allow(missing_documentation)]
+def decode_autib_hint : word 3 → word 4 → machine unit where
+  decode_autib_hint op2 c_rm =
+    (let n ← unknown in
+     let source_is_sp = False in
+     let (d, n, source_is_sp) ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0011110 ⇒ pure ((30 : ℕ), (31 : ℤ), source_is_sp) |
+          0b0011111 ⇒ pure ((30 : ℕ), n, True) |
+          _ ⇒ let (d, n) ←
+                (if (resize (c_rm ∥ op2) : word 7) == 0b0001110 then
+                   pure ((17 : ℕ), (16 : ℤ))
+                 else
+                   case (resize (c_rm ∥ op2) : word 7) of
+                     0b0001000 ⇒ throw (ErrorSee "PACIA") |
+                     0b0001010 ⇒ throw (ErrorSee "PACIB") |
+                     0b0001100 ⇒ throw (ErrorSee "AUTIA") |
+                     _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001100 then
+                            throw (ErrorSee "PACIA")
+                          else if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001101 then
+                            throw (ErrorSee "PACIB")
+                          else if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001110 then
+                            throw (ErrorSee "AUTIA")
+                          else if (resize (c_rm ∥ op2) : word 7) == 0b0000111 then
+                            throw (ErrorSee "XPACLRI")
+                          else
+                            throw (ErrorSee "HINT"))) in
+              pure (d, n, source_is_sp)) in
+     assert (0 ≤? n && n ≤? 31) ≫ execute_autib_dp_1src d (magnitude n) source_is_sp)
+
+#[allow(missing_documentation)]
+def decode_bc_condition : word 4 → word 19 → machine unit where
+  decode_bc_condition cond imm19 =
+    (let hbc ← have_feat_hbc in
+     when (notb hbc) (throw ErrorUndefined) ≫
+     let offset = (signed_resize (resize (imm19 ∥ (0b00 : word 2)) : word 21) : word 64) in
+     execute_hinted cond offset)
+
+#[allow(missing_documentation)]
+def decode_blra : word 5 → word 5 → word 1 → word 1 → word 2 → word 1 → machine unit where
+  decode_blra rm rn m_field a op z =
+    (let n = unsigned rn in
+     let branch_type ← (unknown : machine branch_type) in
+     let m = unsigned rm in
+     let pac = a == 1 in
+     let use_key_a = m_field == 0 in
+     let source_is_sp = z == 1 && m == 31 in
+     (if notb pac && m ≠? 0 then
+        throw ErrorUndefined
+      else
+        when pac (let ext ← have_pac_ext in when (notb ext) (throw ErrorUndefined))) ≫
+     let branch_type ←
+       (case op of
+          0b00 ⇒ pure BranchIndirect |
+          0b01 ⇒ pure BranchIndirectCall |
+          0b10 ⇒ pure BranchReturn |
+          _ ⇒ throw ErrorUndefined) in
+     let (n, source_is_sp) ←
+       (if pac then
+          when (z == 0 && m ≠? 31) (throw ErrorUndefined) ≫
+          if branch_type == BranchReturn then
+            when (n ≠? 31) (throw ErrorUndefined) ≫ pure ((30 : ℕ), True)
+          else
+            pure (n, source_is_sp)
+        else
+          pure (n, source_is_sp)) in
+     execute_unconditional_register branch_type m n pac source_is_sp use_key_a)
+
+#[allow(missing_documentation)]
+def decode_bra : word 5 → word 5 → word 1 → word 1 → word 2 → word 1 → machine unit where
+  decode_bra rm rn m_field a op z =
+    (let n = unsigned rn in
+     let branch_type ← (unknown : machine branch_type) in
+     let m = unsigned rm in
+     let pac = a == 1 in
+     let use_key_a = m_field == 0 in
+     let source_is_sp = z == 1 && m == 31 in
+     (if notb pac && m ≠? 0 then
+        throw ErrorUndefined
+      else
+        when pac (let ext ← have_pac_ext in when (notb ext) (throw ErrorUndefined))) ≫
+     let branch_type ←
+       (case op of
+          0b00 ⇒ pure BranchIndirect |
+          0b01 ⇒ pure BranchIndirectCall |
+          0b10 ⇒ pure BranchReturn |
+          _ ⇒ throw ErrorUndefined) in
+     let (n, source_is_sp) ←
+       (if pac then
+          when (z == 0 && m ≠? 31) (throw ErrorUndefined) ≫
+          if branch_type == BranchReturn then
+            when (n ≠? 31) (throw ErrorUndefined) ≫ pure ((30 : ℕ), True)
+          else
+            pure (n, source_is_sp)
+        else
+          pure (n, source_is_sp)) in
+     execute_unconditional_register branch_type m n pac source_is_sp use_key_a)
+
+#[allow(missing_documentation)]
+def decode_reta : word 5 → word 5 → word 1 → word 1 → word 2 → word 1 → machine unit where
+  decode_reta rm rn m_field a op z =
+    (let n = unsigned rn in
+     let branch_type ← (unknown : machine branch_type) in
+     let m = unsigned rm in
+     let pac = a == 1 in
+     let use_key_a = m_field == 0 in
+     let source_is_sp = z == 1 && m == 31 in
+     (if notb pac && m ≠? 0 then
+        throw ErrorUndefined
+      else
+        when pac (let ext ← have_pac_ext in when (notb ext) (throw ErrorUndefined))) ≫
+     let branch_type ←
+       (case op of
+          0b00 ⇒ pure BranchIndirect |
+          0b01 ⇒ pure BranchIndirectCall |
+          0b10 ⇒ pure BranchReturn |
+          _ ⇒ throw ErrorUndefined) in
+     let (n, source_is_sp) ←
+       (if pac then
+          when (z == 0 && m ≠? 31) (throw ErrorUndefined) ≫
+          if branch_type == BranchReturn then
+            when (n ≠? 31) (throw ErrorUndefined) ≫ pure ((30 : ℕ), True)
+          else
+            pure (n, source_is_sp)
+        else
+          pure (n, source_is_sp)) in
+     execute_unconditional_register branch_type m n pac source_is_sp use_key_a)
+
+#[allow(missing_documentation)]
+def decode_brk : word 16 → machine unit where
+  decode_brk imm16 =
+    (let ext ← have_bti_ext in when ext (set_b_type_compatible True) ≫ execute_breakpoint imm16)
+
+#[allow(missing_documentation)]
+def decode_bti : word 3 → word 4 → machine unit where
+  decode_bti op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_chkfeat : word 3 → word 4 → machine unit where
+  decode_chkfeat op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_clrbhb : word 3 → word 4 → machine unit where
+  decode_clrbhb op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_csdb : word 3 → word 4 → machine unit where
+  decode_csdb op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_dgh : word 3 → word 4 → machine unit where
+  decode_dgh op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_esb : word 3 → word 4 → machine unit where
+  decode_esb op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_gcsb : word 3 → word 4 → machine unit where
+  decode_gcsb op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_hint : word 3 → word 4 → machine unit where
+  decode_hint op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_nop : word 3 → word 4 → machine unit where
+  decode_nop op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_psb : word 3 → word 4 → machine unit where
+  decode_psb op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_sev : word 3 → word 4 → machine unit where
+  decode_sev op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_sevl : word 3 → word 4 → machine unit where
+  decode_sevl op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_tsb : word 3 → word 4 → machine unit where
+  decode_tsb op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_wfe : word 3 → word 4 → machine unit where
+  decode_wfe op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_wfi : word 3 → word 4 → machine unit where
+  decode_wfi op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_yield : word 3 → word 4 → machine unit where
+  decode_yield op2 c_rm =
+    (let op ← (unknown : machine system_hint_op) in
+     let op ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0000000 ⇒ pure SystemHintNop |
+          0b0000001 ⇒ pure SystemHintYield |
+          0b0000010 ⇒ pure SystemHintWfe |
+          0b0000011 ⇒ pure SystemHintWfi |
+          0b0000100 ⇒ pure SystemHintSev |
+          0b0000101 ⇒ pure SystemHintSevl |
+          0b0000110 ⇒ (let ext ← have_dgh_ext in
+                       when (notb ext) end_of_instruction ≫ pure SystemHintDgh) |
+          0b0000111 ⇒ throw (ErrorSee "XPACLRI") |
+          _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x1 then
+                 (case op2 of
+                    0b000 ⇒ throw (ErrorSee "PACIA1716") |
+                    0b010 ⇒ throw (ErrorSee "PACIB1716") |
+                    0b100 ⇒ throw (ErrorSee "AUTIA1716") |
+                    0b110 ⇒ throw (ErrorSee "AUTIB1716") |
+                    _ ⇒ end_of_instruction) ≫
+                 pure op
+               else
+                 case (resize (c_rm ∥ op2) : word 7) of
+                   0b0010000 ⇒ (let ext ← have_ras_ext in
+                                when (notb ext) end_of_instruction ≫ pure SystemHintEsb) |
+                   0b0010001 ⇒ (let profiling ← have_statistical_profiling in
+                                when (notb profiling) end_of_instruction ≫ pure SystemHintPsb) |
+                   0b0010010 ⇒ (let trace ← have_self_hosted_trace in
+                                when (notb trace) end_of_instruction ≫ pure SystemHintTsb) |
+                   0b0010011 ⇒ (let feature_implemented ← is_feature_implemented Gcs in
+                                when (notb feature_implemented) end_of_instruction ≫
+                                pure SystemHintGcsb) |
+                   0b0010100 ⇒ pure SystemHintCsdb |
+                   0b0010110 ⇒ (let clrbhb ← have_feat_clrbhb in
+                                when (notb clrbhb) end_of_instruction ≫ pure SystemHintClrbhb) |
+                   _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x3 then
+                          case op2 of
+                            0b000 ⇒ throw (ErrorSee "PACIAZ") |
+                            0b001 ⇒ throw (ErrorSee "PACIASP") |
+                            0b010 ⇒ throw (ErrorSee "PACIBZ") |
+                            0b011 ⇒ throw (ErrorSee "PACIBSP") |
+                            0b100 ⇒ throw (ErrorSee "AUTIAZ") |
+                            0b101 ⇒ throw (ErrorSee "AUTIASP") |
+                            0b110 ⇒ throw (ErrorSee "AUTIBZ") |
+                            _ ⇒ throw (ErrorSee "AUTIBSP")
+                        else if ((resize (c_rm ∥ op2) : word 7)[6 : 3] : word 4) == 0x4 &&
+                                  notb (resize (c_rm ∥ op2) : word 7)[0] then
+                          let bti ← b_type_compatible_bti op2[2 : 1] in
+                          set_b_type_compatible bti ≫ pure SystemHintBti
+                        else if (resize (c_rm ∥ op2) : word 7) == 0b0101000 then
+                          let feature_implemented ← is_feature_implemented Chk in
+                          when (notb feature_implemented) end_of_instruction ≫
+                          pure SystemHintChkfeat
+                        else
+                          end_of_instruction ≫ pure op))) in
+     execute_hints op)
+
+#[allow(missing_documentation)]
+def decode_clrex : word 4 → unit where
+  decode_clrex c_rm = execute_monitors
+
+#[allow(missing_documentation)]
+def decode_dcps1 : word 2 → word 16 → machine unit where
+  decode_dcps1 ll imm16 =
+    (when (ll == 0b00) (throw ErrorUndefined) ≫
+     let condition ← halted in when (notb condition) (throw ErrorUndefined) ≫ execute_exception ll)
+
+#[allow(missing_documentation)]
+def decode_dcps2 : word 2 → word 16 → machine unit where
+  decode_dcps2 ll imm16 =
+    (when (ll == 0b00) (throw ErrorUndefined) ≫
+     let condition ← halted in when (notb condition) (throw ErrorUndefined) ≫ execute_exception ll)
+
+#[allow(missing_documentation)]
+def decode_dcps3 : word 2 → word 16 → machine unit where
+  decode_dcps3 ll imm16 =
+    (when (ll == 0b00) (throw ErrorUndefined) ≫
+     let condition ← halted in when (notb condition) (throw ErrorUndefined) ≫ execute_exception ll)
+
+#[allow(missing_documentation)]
+def decode_drps : machine unit where
+  decode_drps =
+    (let condition ←
+       (let condition ← halted in
+        if notb condition then
+          pure True
+        else
+          let process_state ← read_register pstate in
+          pure (exception_level process_state == el0)) in
+     when condition (throw ErrorUndefined) ≫ execute_dret)
+
+#[allow(missing_documentation)]
+def decode_dsb_dsb : word 2 → word 4 → machine unit where
+  decode_dsb_dsb opc c_rm =
+    (let alias_value ← (unknown : machine dsb_alias) in
+     let alias_value =
+       (case c_rm of 0b0000 ⇒ DsbAliasSsbb | 0b0100 ⇒ DsbAliasPssbb | _ ⇒ DsbAliasDsb) in
+     let domain ← (unknown : machine barrier_domain) in
+     let domain =
+       (case (c_rm[3 : 2] : word 2) of
+          0b00 ⇒ BarrierDomainOuterShareable |
+          0b01 ⇒ BarrierDomainNonshareable |
+          0b10 ⇒ BarrierDomainInnerShareable |
+          _ ⇒ BarrierDomainFullSystem) in
+     let types ← (unknown : machine barrier_accesses) in
+     let (domain, types) =
+       (if (c_rm[1 : 0] : word 2) == 0b00 then
+          (BarrierDomainFullSystem, BarrierAccessesAll)
+        else
+          (domain,
+           case (c_rm[1 : 0] : word 2) of
+             0b01 ⇒ BarrierAccessesReads |
+             0b10 ⇒ BarrierAccessesWrites |
+             _ ⇒ BarrierAccessesAll)) in
+     execute_dsb alias_value domain False types)
+
+#[allow(missing_documentation)]
+def decode_dsb_nxs : word 2 → machine unit where
+  decode_dsb_nxs imm2 =
+    (let xs ← have_feat_xs in
+     when (notb xs) (throw ErrorUndefined) ≫
+     let domain ← (unknown : machine barrier_domain) in
+     let domain =
+       (case imm2 of
+          0b00 ⇒ BarrierDomainOuterShareable |
+          0b01 ⇒ BarrierDomainNonshareable |
+          0b10 ⇒ BarrierDomainInnerShareable |
+          _ ⇒ BarrierDomainFullSystem) in
+     execute_dsb DsbAliasDsb domain True BarrierAccessesAll)
+
+#[allow(missing_documentation)]
+def decode_eret : word 5 → word 5 → word 1 → word 1 → machine unit where
+  decode_eret op4 rn m a =
+    (let process_state ← read_register pstate in
+     when (exception_level process_state == el0) (throw ErrorUndefined) ≫
+     let pac = a == 1 in
+     let use_key_a = m == 0 in
+     (if notb pac && op4 ≠? 0b00000 then
+        throw ErrorUndefined
+      else
+        when pac
+          (let condition ←
+             (let ext ← have_pac_ext in if notb ext then pure True else pure (op4 ≠? 0b11111)) in
+           when condition (throw ErrorUndefined))) ≫
+     when (rn ≠? 0b11111) (throw ErrorUndefined) ≫ execute_eret pac use_key_a)
+
+#[allow(missing_documentation)]
+def decode_ereta : word 5 → word 5 → word 1 → word 1 → machine unit where
+  decode_ereta op4 rn m a =
+    (let process_state ← read_register pstate in
+     when (exception_level process_state == el0) (throw ErrorUndefined) ≫
+     let pac = a == 1 in
+     let use_key_a = m == 0 in
+     (if notb pac && op4 ≠? 0b00000 then
+        throw ErrorUndefined
+      else
+        when pac
+          (let condition ←
+             (let ext ← have_pac_ext in if notb ext then pure True else pure (op4 ≠? 0b11111)) in
+           when condition (throw ErrorUndefined))) ≫
+     when (rn ≠? 0b11111) (throw ErrorUndefined) ≫ execute_eret pac use_key_a)
+
+#[allow(missing_documentation)]
+def decode_hlt : word 16 → machine unit where
+  decode_hlt imm16 =
+    (let condition ←
+       (let edscr ← edscr_read in
+        if notb (edscr_hde edscr) then
+          pure True
+        else
+          let allowed ← halting_allowed in pure (notb allowed)) in
+     when condition (throw ErrorUndefined) ≫
+     let ext ← have_bti_ext in when ext (set_b_type_compatible True) ≫ execute_halt)
+
+#[allow(missing_documentation)]
+def decode_hvc : word 16 → machine unit where
+  decode_hvc = execute_hvc
+
+#[allow(missing_documentation)]
+def decode_isb : word 2 → word 4 → machine unit where
+  decode_isb opc c_rm = execute_isb
+
+#[allow(missing_documentation)]
+def decode_mrrs : word 5 → word 3 → word 4 → word 4 → word 3 → word 1 → word 1 → machine unit where
+  decode_mrrs rt op2 c_rm c_rn op1 o0 l =
+    (let reg128 ← have_sys_reg128 in
+     when (notb reg128) (throw ErrorUndefined) ≫
+     when rt[0] (throw ErrorUndefined) ≫
+     check_system_access (resize ((1 : word 1) ∥ o0)) op1 c_rn c_rm op2 rt l ≫
+     let t = unsigned rt in
+     let t2 = unsigned (rt + 1) in
+     let sys_op0 = 2 + unsigned o0 in
+     let sys_op1 = unsigned op1 in
+     let sys_op2 = unsigned op2 in
+     let sys_crn = unsigned c_rn in
+     let sys_crm = unsigned c_rm in
+     let read = l == 1 in execute_system_128 read sys_crm sys_crn sys_op0 sys_op1 sys_op2 t t2)
+
+#[allow(missing_documentation)]
+def decode_msrr : word 5 → word 3 → word 4 → word 4 → word 3 → word 1 → word 1 → machine unit where
+  decode_msrr rt op2 c_rm c_rn op1 o0 l =
+    (let reg128 ← have_sys_reg128 in
+     when (notb reg128) (throw ErrorUndefined) ≫
+     when rt[0] (throw ErrorUndefined) ≫
+     check_system_access (resize ((1 : word 1) ∥ o0)) op1 c_rn c_rm op2 rt l ≫
+     let t = unsigned rt in
+     let t2 = unsigned (rt + 1) in
+     let sys_op0 = 2 + unsigned o0 in
+     let sys_op1 = unsigned op1 in
+     let sys_op2 = unsigned op2 in
+     let sys_crn = unsigned c_rn in
+     let sys_crm = unsigned c_rm in
+     let read = l == 1 in execute_system_128 read sys_crm sys_crn sys_op0 sys_op1 sys_op2 t t2)
+
+#[allow(missing_documentation)]
+def decode_mrs : word 5 → word 3 → word 4 → word 4 → word 3 → word 1 → word 1 → machine unit where
+  decode_mrs rt op2 c_rm c_rn op1 o0 l =
+    (check_system_access (resize ((1 : word 1) ∥ o0)) op1 c_rn c_rm op2 rt l ≫
+     let t = unsigned rt in
+     let sys_op0 = 2 + unsigned o0 in
+     let sys_op1 = unsigned op1 in
+     let sys_op2 = unsigned op2 in
+     let sys_crn = unsigned c_rn in
+     let sys_crm = unsigned c_rm in
+     let read = l == 1 in execute_system read sys_crm sys_crn sys_op0 sys_op1 sys_op2 t)
+
+#[allow(missing_documentation)]
+def decode_msr_register :
+    word 5 → word 3 → word 4 → word 4 → word 3 → word 1 → word 1 → machine unit where
+  decode_msr_register rt op2 c_rm c_rn op1 o0 l =
+    (check_system_access (resize ((1 : word 1) ∥ o0)) op1 c_rn c_rm op2 rt l ≫
+     let t = unsigned rt in
+     let sys_op0 = 2 + unsigned o0 in
+     let sys_op1 = unsigned op1 in
+     let sys_op2 = unsigned op2 in
+     let sys_crn = unsigned c_rn in
+     let sys_crm = unsigned c_rm in
+     let read = l == 1 in execute_system read sys_crm sys_crn sys_op0 sys_op1 sys_op2 t)
+
+#[allow(missing_documentation)]
+def decode_msr_immediate : word 3 → word 4 → word 3 → machine unit where
+  decode_msr_immediate op2 c_rm op1 =
+    (when (op1 == 0b000 && op2 == 0b000) (throw (ErrorSee "CFINV")) ≫
+     when (op1 == 0b000 && op2 == 0b001) (throw (ErrorSee "XAFLAG")) ≫
+     when (op1 == 0b000 && op2 == 0b010) (throw (ErrorSee "AXFLAG")) ≫
+     check_system_access 0b00 op1 0b0100 c_rm op2 0b11111 0 ≫
+     let min_el ← (unknown : machine (word 2)) in
+     let need_secure = False in
+     let (min_el, need_secure) ←
+       (if (op1[2 : 1] : word 2) == 0b00 then
+          pure (el1, need_secure)
+        else
+          case op1 of
+            0b010 ⇒ pure (el1, need_secure) |
+            0b011 ⇒ pure (el0, need_secure) |
+            0b100 ⇒ pure (el2, need_secure) |
+            0b101 ⇒ (let ext ← have_virt_host_ext in
+                     when (notb ext) (throw ErrorUndefined) ≫ pure (el2, need_secure)) |
+            _ ⇒ pure (if op1 == 0b110 then (el3, need_secure) else (el1, True))) in
+     let condition ←
+       (let process_state ← read_register pstate in
+        if unsigned (exception_level process_state) <? unsigned min_el then
+          pure True
+        else if need_secure then
+          let current_security_state ← current_security_state in
+          pure (neq_any current_security_state SecurityStateSecure)
+        else
+          pure False) in
+     when condition (throw ErrorUndefined) ≫
+     let field ← (unknown : machine pstate_field) in
+     let field ←
+       (case (resize (op1 ∥ op2) : word 6) of
+          0b000011 ⇒ (let ext ← have_uao_ext in
+                      when (notb ext) (throw ErrorUndefined) ≫ pure PstateFieldUao) |
+          0b000100 ⇒ (let ext ← have_pan_ext in
+                      when (notb ext) (throw ErrorUndefined) ≫ pure PstateFieldPan) |
+          0b000101 ⇒ pure PstateFieldSp |
+          0b001000 ⇒ (if (c_rm[3 : 1] : word 3) == 0b000 then
+                        let nmi ← have_feat_nmi in
+                        when (notb nmi) (throw ErrorUndefined) ≫ pure PstateFieldAllint
+                      else if (c_rm[3 : 1] : word 3) == 0b001 then
+                        let ebep ← have_feat_ebep in
+                        when (notb ebep) (throw ErrorUndefined) ≫ pure PstateFieldPm
+                      else
+                        throw ErrorUndefined) |
+          0b011010 ⇒ (let ext ← have_dit_ext in
+                      when (notb ext) (throw ErrorUndefined) ≫ pure PstateFieldDit) |
+          0b011011 ⇒ (if (c_rm[3 : 1] : word 3) == 0b001 then
+                        let sme ← have_sme in
+                        when (notb sme) (throw ErrorUndefined) ≫ pure PstateFieldSvcrsm
+                      else if (c_rm[3 : 1] : word 3) == 0b010 then
+                        let sme ← have_sme in
+                        when (notb sme) (throw ErrorUndefined) ≫ pure PstateFieldSvcrza
+                      else if (c_rm[3 : 1] : word 3) == 0b011 then
+                        let sme ← have_sme in
+                        when (notb sme) (throw ErrorUndefined) ≫ pure PstateFieldSvcrsmza
+                      else
+                        throw ErrorUndefined) |
+          0b011100 ⇒ (let ext ← have_mte_ext in
+                      when (notb ext) (throw ErrorUndefined) ≫ pure PstateFieldTco) |
+          0b011110 ⇒ pure PstateFieldDaifSet |
+          0b011111 ⇒ pure PstateFieldDaifClr |
+          0b011001 ⇒ (let ext ← have_ssbs_ext in
+                      when (notb ext) (throw ErrorUndefined) ≫ pure PstateFieldSsbs) |
+          _ ⇒ throw ErrorUndefined) in
+     let process_state ← read_register pstate in
+     when
+       (exception_level process_state == el0 &&
+          (field == PstateFieldDaifSet || field == PstateFieldDaifClr))
+       (let condition ←
+          (let in_host ← is_in_host in
+           if in_host then
+             pure True
+           else
+             let sctlr ← read_register sctlr_el1 in pure (notb (sctlr_el1_uma sctlr))) in
+        when condition
+          (let enabled ← el2_enabled in
+           let condition ←
+             (if enabled then
+                let hcr ← read_register hcr_el2 in pure (hcr_el2_tge hcr)
+              else
+                pure False) in
+           if condition then
+             system_access_trap el2 (of_nat (unsigned (0x18 : word 8)))
+           else
+             system_access_trap el1 (of_nat (unsigned (0x18 : word 8))))) ≫
+     execute_cpsr field c_rm)
+
+#[allow(missing_documentation)]
+def decode_pacia_hint : word 3 → word 4 → machine unit where
+  decode_pacia_hint op2 c_rm =
+    (let n ← unknown in
+     let source_is_sp = False in
+     let (d, n, source_is_sp) ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0011000 ⇒ pure ((30 : ℕ), (31 : ℤ), source_is_sp) |
+          0b0011001 ⇒ (let ext ← have_bti_ext in
+                       when ext
+                         (let pacixsp ← b_type_compatible_pacixsp in
+                          set_b_type_compatible pacixsp) ≫
+                       pure ((30 : ℕ), n, True)) |
+          _ ⇒ let (d, n) ←
+                (if (resize (c_rm ∥ op2) : word 7) == 0b0001000 then
+                   pure ((17 : ℕ), (16 : ℤ))
+                 else
+                   case (resize (c_rm ∥ op2) : word 7) of
+                     0b0001010 ⇒ throw (ErrorSee "PACIB") |
+                     0b0001100 ⇒ throw (ErrorSee "AUTIA") |
+                     0b0001110 ⇒ throw (ErrorSee "AUTIB") |
+                     _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001101 then
+                            throw (ErrorSee "PACIB")
+                          else if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001110 then
+                            throw (ErrorSee "AUTIA")
+                          else if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001111 then
+                            throw (ErrorSee "AUTIB")
+                          else if (resize (c_rm ∥ op2) : word 7) == 0b0000111 then
+                            throw (ErrorSee "XPACLRI")
+                          else
+                            throw (ErrorSee "HINT"))) in
+              pure (d, n, source_is_sp)) in
+     assert (0 ≤? n && n ≤? 31) ≫ execute_pacia_dp_1src d (magnitude n) source_is_sp)
+
+#[allow(missing_documentation)]
+def decode_pacib_hint : word 3 → word 4 → machine unit where
+  decode_pacib_hint op2 c_rm =
+    (let n ← unknown in
+     let source_is_sp = False in
+     let (d, n, source_is_sp) ←
+       (case (resize (c_rm ∥ op2) : word 7) of
+          0b0011010 ⇒ pure ((30 : ℕ), (31 : ℤ), source_is_sp) |
+          0b0011011 ⇒ (let ext ← have_bti_ext in
+                       when ext
+                         (let pacixsp ← b_type_compatible_pacixsp in
+                          set_b_type_compatible pacixsp) ≫
+                       pure ((30 : ℕ), n, True)) |
+          _ ⇒ let (d, n) ←
+                (if (resize (c_rm ∥ op2) : word 7) == 0b0001010 then
+                   pure ((17 : ℕ), (16 : ℤ))
+                 else
+                   case (resize (c_rm ∥ op2) : word 7) of
+                     0b0001000 ⇒ throw (ErrorSee "PACIA") |
+                     0b0001100 ⇒ throw (ErrorSee "AUTIA") |
+                     0b0001110 ⇒ throw (ErrorSee "AUTIB") |
+                     _ ⇒ (if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001100 then
+                            throw (ErrorSee "PACIA")
+                          else if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001110 then
+                            throw (ErrorSee "AUTIA")
+                          else if ((resize (c_rm ∥ op2) : word 7)[6 : 1] : word 6) == 0b001111 then
+                            throw (ErrorSee "AUTIB")
+                          else if (resize (c_rm ∥ op2) : word 7) == 0b0000111 then
+                            throw (ErrorSee "XPACLRI")
+                          else
+                            throw (ErrorSee "HINT"))) in
+              pure (d, n, source_is_sp)) in
+     assert (0 ≤? n && n ≤? 31) ≫ execute_pacib_dp_1src d (magnitude n) source_is_sp)
+
+#[allow(missing_documentation)]
+def decode_smc : word 16 → machine unit where
+  decode_smc = execute_smc
+
+#[allow(missing_documentation)]
+def decode_subg : word 5 → word 5 → word 4 → word 2 → word 6 → machine unit where
+  decode_subg xd xn uimm4 op3 uimm6 =
+    (let ext ← have_mte_ext in
+     when (notb ext) (throw ErrorUndefined) ≫
+     let d = unsigned xd in
+     let n = unsigned xn in
+     let offset = (resize uimm6 << log2_tag_granule : word 64) in
+     execute_mcsubtag False d n offset uimm4)
+
+#[allow(missing_documentation)]
+def decode_svc : word 16 → machine unit where
+  decode_svc = execute_svc
+
+#[allow(missing_documentation)]
+def decode_sys : word 5 → word 3 → word 4 → word 4 → word 3 → word 1 → machine unit where
+  decode_sys rt op2 c_rm c_rn op1 l =
+    (check_system_access 0b01 op1 c_rn c_rm op2 rt l ≫
+     let t = unsigned rt in
+     let sys_op1 = unsigned op1 in
+     let sys_op2 = unsigned op2 in
+     let sys_crn = unsigned c_rn in
+     let sys_crm = unsigned c_rm in
+     let has_result = l == 1 in execute_sysops has_result sys_crm sys_crn 1 sys_op1 sys_op2 t)
+
+#[allow(missing_documentation)]
+def decode_sysl : word 5 → word 3 → word 4 → word 4 → word 3 → word 1 → machine unit where
+  decode_sysl rt op2 c_rm c_rn op1 l =
+    (check_system_access 0b01 op1 c_rn c_rm op2 rt l ≫
+     let t = unsigned rt in
+     let sys_op1 = unsigned op1 in
+     let sys_op2 = unsigned op2 in
+     let sys_crn = unsigned c_rn in
+     let sys_crm = unsigned c_rm in
+     let has_result = l == 1 in execute_sysops has_result sys_crm sys_crn 1 sys_op1 sys_op2 t)
+
+#[allow(missing_documentation)]
+def decode_sysp : word 5 → word 3 → word 4 → word 4 → word 3 → word 1 → machine unit where
+  decode_sysp rt op2 c_rm c_rn op1 l =
+    (let instr128 ← have_sys_instr128 in
+     when (notb instr128) (throw ErrorUndefined) ≫
+     when (rt[0] && rt ≠? 0b11111) (throw ErrorUndefined) ≫
+     check_system_access 0b01 op1 c_rn c_rm op2 rt l ≫
+     let t = unsigned rt in
+     let t2 = (if t == 31 then 31 else t + 1) in
+     let sys_op1 = unsigned op1 in
+     let sys_op2 = unsigned op2 in
+     let sys_crn = unsigned c_rn in
+     let sys_crm = unsigned c_rm in execute_sysops_128 sys_crm sys_crn 1 sys_op1 sys_op2 t t2)
+
+#[allow(missing_documentation)]
+def decode_tcancel : word 16 → machine unit where
+  decode_tcancel imm16 =
+    (let tme ← have_tme in
+     when (notb tme) (throw ErrorUndefined) ≫
+     let retry = imm16[15] in
+     let reason = (imm16[14 : 0] : word 15) in execute_tcancel reason retry)
+
+#[allow(missing_documentation)]
+def decode_tcommit : machine unit where
+  decode_tcommit = let tme ← have_tme in when (notb tme) (throw ErrorUndefined) ≫ execute_tcommit
+
+#[allow(missing_documentation)]
+def decode_tstart : word 5 → machine unit where
+  decode_tstart rt =
+    (let vl ← current_vl_read in
+     let tme ← have_tme in
+     when (notb tme) (throw ErrorUndefined) ≫
+     let t = unsigned rt in
+     if vl == 128 then
+       execute_tstart 128 t
+     else if vl == 256 then
+       execute_tstart 256 t
+     else if vl == 512 then
+       execute_tstart 512 t
+     else if vl == 1024 then
+       execute_tstart 1024 t
+     else
+       when (vl == 2048) (execute_tstart 2048 t))
+
+#[allow(missing_documentation)]
+def decode_ttest : word 5 → machine unit where
+  decode_ttest rt =
+    (let tme ← have_tme in
+     when (notb tme) (throw ErrorUndefined) ≫ let t = unsigned rt in execute_ttest t)
+
+#[allow(missing_documentation)]
+def decode_udf_perm_undef : word 16 → machine unit where
+  decode_udf_perm_undef imm16 = throw ErrorUndefined
+
+#[allow(missing_documentation)]
+def decode_wfet : word 5 → machine unit where
+  decode_wfet rd =
+    (let t ← have_feat_w_fx_t in
+     when (notb t) (throw ErrorUndefined) ≫ let d = unsigned rd in execute_wfet d)
+
+#[allow(missing_documentation)]
+def decode_wfit : word 5 → machine unit where
+  decode_wfit rd =
+    (let t ← have_feat_w_fx_t in
+     when (notb t) (throw ErrorUndefined) ≫ let d = unsigned rd in execute_wfit d)
+
+#[allow(missing_documentation)]
+def decode_xpac_hint : machine unit where
+  decode_xpac_hint = execute_strip_dp_1src 30 False
+
+#[allow(missing_documentation)]
+def decode_a64_reserved : ℤ → word 32 → machine unit where
+  decode_a64_reserved pc opcode =
+    (let condition ←
+       (if (opcode[31 : 16] : word 16) == 0x0000 then
+          let see ← read_register see in pure (see <? 1017)
+        else
+          pure False) in
+     if condition then
+       write_register see 1017 ≫ let imm16 = slice 0 opcode in decode_udf_perm_undef imm16
+     else
+       throw ErrorUndefined)
+
+#[allow(missing_documentation)]
+def decode_a64_unallocated1 : ℤ → word 32 → machine unit where
+  decode_a64_unallocated1 unused_argument_1 unused_argument_2 = throw ErrorUndefined
+
+#[allow(missing_documentation)]
+def decode_a64_unallocated2 : ℤ → word 32 → machine unit where
+  decode_a64_unallocated2 unused_argument_1 unused_argument_2 = throw ErrorUndefined
+
+/// Continue the search after the preceding alternatives have failed.
+def decode_a64_data_proc_imm_fallback_1 : ℤ → word 32 → machine unit where
+  decode_a64_data_proc_imm_fallback_1 pc opcode =
+    (let condition ←
+       (if (opcode[30 : 23] : word 8) == 0x25 then
+          let see ← read_register see in pure (see <? 697)
+        else
+          pure False) in
+     if condition then
+       write_register see 697 ≫
+       let rd = slice 0 opcode in
+       let imm16 = slice 5 opcode in
+       let hw = slice 21 opcode in
+       let opc = slice 29 opcode in let sf = slice 31 opcode in decode_movn rd imm16 hw opc sf
+     else
+       let condition ←
+         (if (opcode[30 : 23] : word 8) == 0xA5 then
+            let see ← read_register see in pure (see <? 698)
+          else
+            pure False) in
+       if condition then
+         write_register see 698 ≫
+         let rd = slice 0 opcode in
+         let imm16 = slice 5 opcode in
+         let hw = slice 21 opcode in
+         let opc = slice 29 opcode in let sf = slice 31 opcode in decode_movz rd imm16 hw opc sf
+       else
+         let condition ←
+           (if (opcode[30 : 18] : word 13) == 0b0010001110000 then
+              let see ← read_register see in pure (see <? 832)
+            else
+              pure False) in
+         if condition then
+           write_register see 832 ≫
+           let rd = slice 0 opcode in
+           let rn = slice 5 opcode in
+           let imm8 = slice 10 opcode in
+           let sf = slice 31 opcode in decode_smax_immediate rd rn imm8 sf
+         else
+           let condition ←
+             (if (opcode[30 : 18] : word 13) == 0b0010001110010 then
+                let see ← read_register see in pure (see <? 847)
+              else
+                pure False) in
+           if condition then
+             write_register see 847 ≫
+             let rd = slice 0 opcode in
+             let rn = slice 5 opcode in
+             let imm8 = slice 10 opcode in
+             let sf = slice 31 opcode in decode_smin_immediate rd rn imm8 sf
+           else
+             let condition ←
+               (if (opcode[31 : 22] : word 10) == 0b1101000110 &&
+                     (opcode[15 : 14] : word 2) == 0b00 then
+                  let see ← read_register see in pure (see <? 990)
+                else
+                  pure False) in
+             if condition then
+               write_register see 990 ≫
+               let xd = slice 0 opcode in
+               let xn = slice 5 opcode in
+               let uimm4 = slice 10 opcode in
+               let op3 = slice 14 opcode in
+               let uimm6 = slice 16 opcode in
+               if (opcode[14 : 14] : word 1) ≠? 0 || (opcode[15 : 15] : word 1) ≠? 0 then
+                 throw ErrorConstrainedUnpredictable
+               else
+                 decode_subg xd xn uimm4 op3 uimm6
+             else
+               let condition ←
+                 (if (opcode[30 : 18] : word 13) == 0b0010001110001 then
+                    let see ← read_register see in pure (see <? 1018)
+                  else
+                    pure False) in
+               if condition then
+                 write_register see 1018 ≫
+                 let rd = slice 0 opcode in
+                 let rn = slice 5 opcode in
+                 let imm8 = slice 10 opcode in
+                 let sf = slice 31 opcode in decode_umax_immediate rd rn imm8 sf
+               else
+                 let condition ←
+                   (if (opcode[30 : 18] : word 13) == 0b0010001110011 then
+                      let see ← read_register see in pure (see <? 1021)
+                    else
+                      pure False) in
+                 if condition then
+                   write_register see 1021 ≫
+                   let rd = slice 0 opcode in
+                   let rn = slice 5 opcode in
+                   let imm8 = slice 10 opcode in
+                   let sf = slice 31 opcode in decode_umin_immediate rd rn imm8 sf
+                 else
+                   throw ErrorUndefined)
+
+#[allow(missing_documentation)]
+def decode_a64_data_proc_imm : ℤ → word 32 → machine unit where
+  decode_a64_data_proc_imm pc opcode =
+    (let condition ←
+       (if (opcode[30 : 23] : word 8) == 0x22 then
+          let see ← read_register see in pure (see <? 18)
+        else
+          pure False) in
+     if condition then
+       write_register see 18 ≫
+       let rd = slice 0 opcode in
+       let rn = slice 5 opcode in
+       let imm12 = slice 10 opcode in
+       let sh = slice 22 opcode in
+       let s = slice 29 opcode in
+       let op = slice 30 opcode in
+       let sf = slice 31 opcode in decode_add_immediate rd rn imm12 sh s op sf
+     else
+       let condition ←
+         (if (opcode[30 : 23] : word 8) == 0x62 then
+            let see ← read_register see in pure (see <? 19)
+          else
+            pure False) in
+       if condition then
+         write_register see 19 ≫
+         let rd = slice 0 opcode in
+         let rn = slice 5 opcode in
+         let imm12 = slice 10 opcode in
+         let sh = slice 22 opcode in
+         let s = slice 29 opcode in
+         let op = slice 30 opcode in
+         let sf = slice 31 opcode in decode_adds_immediate rd rn imm12 sh s op sf
+       else
+         let condition ←
+           (if (opcode[30 : 23] : word 8) == 0xA2 then
+              let see ← read_register see in pure (see <? 20)
+            else
+              pure False) in
+         if condition then
+           write_register see 20 ≫
+           let rd = slice 0 opcode in
+           let rn = slice 5 opcode in
+           let imm12 = slice 10 opcode in
+           let sh = slice 22 opcode in
+           let s = slice 29 opcode in
+           let op = slice 30 opcode in
+           let sf = slice 31 opcode in decode_sub_immediate rd rn imm12 sh s op sf
+         else
+           let condition ←
+             (if (opcode[30 : 23] : word 8) == 0xE2 then
+                let see ← read_register see in pure (see <? 21)
+              else
+                pure False) in
+           if condition then
+             write_register see 21 ≫
+             let rd = slice 0 opcode in
+             let rn = slice 5 opcode in
+             let imm12 = slice 10 opcode in
+             let sh = slice 22 opcode in
+             let s = slice 29 opcode in
+             let op = slice 30 opcode in
+             let sf = slice 31 opcode in decode_subs_immediate rd rn imm12 sh s op sf
+           else
+             let condition ←
+               (if (opcode[31 : 22] : word 10) == 0b1001000110 &&
+                     (opcode[15 : 14] : word 2) == 0b00 then
+                  let see ← read_register see in pure (see <? 26)
+                else
+                  pure False) in
+             if condition then
+               write_register see 26 ≫
+               let xd = slice 0 opcode in
+               let xn = slice 5 opcode in
+               let uimm4 = slice 10 opcode in
+               let op3 = slice 14 opcode in
+               let uimm6 = slice 16 opcode in
+               if (opcode[14 : 14] : word 1) ≠? 0 || (opcode[15 : 15] : word 1) ≠? 0 then
+                 throw ErrorConstrainedUnpredictable
+               else
+                 decode_addg xd xn uimm4 op3 uimm6
+             else
+               let condition ←
+                 (if notb opcode[31] && (opcode[28 : 24] : word 5) == 0b10000 then
+                    let see ← read_register see in pure (see <? 34)
+                  else
+                    pure False) in
+               if condition then
+                 write_register see 34 ≫
+                 let rd = slice 0 opcode in
+                 let immhi = slice 5 opcode in
+                 let immlo = slice 29 opcode in
+                 let op = slice 31 opcode in decode_adr rd immhi immlo op
+               else
+                 let condition ←
+                   (if opcode[31] && (opcode[28 : 24] : word 5) == 0b10000 then
+                      let see ← read_register see in pure (see <? 35)
+                    else
+                      pure False) in
+                 if condition then
+                   write_register see 35 ≫
+                   let rd = slice 0 opcode in
+                   let immhi = slice 5 opcode in
+                   let immlo = slice 29 opcode in
+                   let op = slice 31 opcode in decode_adrp rd immhi immlo op
+                 else
+                   let condition ←
+                     (if (opcode[30 : 23] : word 8) == 0x24 then
+                        let see ← read_register see in pure (see <? 40)
+                      else
+                        pure False) in
+                   if condition then
+                     write_register see 40 ≫
+                     let rd = slice 0 opcode in
+                     let rn = slice 5 opcode in
+                     let imms = slice 10 opcode in
+                     let immr = slice 16 opcode in
+                     let n = slice 22 opcode in
+                     let opc = slice 29 opcode in
+                     let sf = slice 31 opcode in decode_and_immediate rd rn imms immr n opc sf
+                   else
+                     let condition ←
+                       (if (opcode[30 : 23] : word 8) == 0xE4 then
+                          let see ← read_register see in pure (see <? 41)
+                        else
+                          pure False) in
+                     if condition then
+                       write_register see 41 ≫
+                       let rd = slice 0 opcode in
+                       let rn = slice 5 opcode in
+                       let imms = slice 10 opcode in
+                       let immr = slice 16 opcode in
+                       let n = slice 22 opcode in
+                       let opc = slice 29 opcode in
+                       let sf = slice 31 opcode in decode_ands_immediate rd rn imms immr n opc sf
+                     else
+                       let condition ←
+                         (if (opcode[30 : 23] : word 8) == 0xA4 then
+                            let see ← read_register see in pure (see <? 42)
+                          else
+                            pure False) in
+                       if condition then
+                         write_register see 42 ≫
+                         let rd = slice 0 opcode in
+                         let rn = slice 5 opcode in
+                         let imms = slice 10 opcode in
+                         let immr = slice 16 opcode in
+                         let n = slice 22 opcode in
+                         let opc = slice 29 opcode in
+                         let sf = slice 31 opcode in decode_eor_immediate rd rn imms immr n opc sf
+                       else
+                         let condition ←
+                           (if (opcode[30 : 23] : word 8) == 0x64 then
+                              let see ← read_register see in pure (see <? 43)
+                            else
+                              pure False) in
+                         if condition then
+                           write_register see 43 ≫
+                           let rd = slice 0 opcode in
+                           let rn = slice 5 opcode in
+                           let imms = slice 10 opcode in
+                           let immr = slice 16 opcode in
+                           let n = slice 22 opcode in
+                           let opc = slice 29 opcode in
+                           let sf = slice 31 opcode in decode_orr_immediate rd rn imms immr n opc sf
+                         else
+                           let condition ←
+                             (if (opcode[30 : 23] : word 8) == 0x66 then
+                                let see ← read_register see in pure (see <? 76)
+                              else
+                                pure False) in
+                           if condition then
+                             write_register see 76 ≫
+                             let rd = slice 0 opcode in
+                             let rn = slice 5 opcode in
+                             let imms = slice 10 opcode in
+                             let immr = slice 16 opcode in
+                             let n = slice 22 opcode in
+                             let opc = slice 29 opcode in
+                             let sf = slice 31 opcode in decode_bfm rd rn imms immr n opc sf
+                           else
+                             let condition ←
+                               (if (opcode[30 : 23] : word 8) == 0x26 then
+                                  let see ← read_register see in pure (see <? 77)
+                                else
+                                  pure False) in
+                             if condition then
+                               write_register see 77 ≫
+                               let rd = slice 0 opcode in
+                               let rn = slice 5 opcode in
+                               let imms = slice 10 opcode in
+                               let immr = slice 16 opcode in
+                               let n = slice 22 opcode in
+                               let opc = slice 29 opcode in
+                               let sf = slice 31 opcode in decode_sbfm rd rn imms immr n opc sf
+                             else
+                               let condition ←
+                                 (if (opcode[30 : 23] : word 8) == 0xA6 then
+                                    let see ← read_register see in pure (see <? 78)
+                                  else
+                                    pure False) in
+                               if condition then
+                                 write_register see 78 ≫
+                                 let rd = slice 0 opcode in
+                                 let rn = slice 5 opcode in
+                                 let imms = slice 10 opcode in
+                                 let immr = slice 16 opcode in
+                                 let n = slice 22 opcode in
+                                 let opc = slice 29 opcode in
+                                 let sf = slice 31 opcode in decode_ubfm rd rn imms immr n opc sf
+                               else
+                                 let condition ←
+                                   (if (opcode[30 : 23] : word 8) == 0x27 && notb opcode[21] then
+                                      let see ← read_register see in pure (see <? 206)
+                                    else
+                                      pure False) in
+                                 if condition then
+                                   write_register see 206 ≫
+                                   let rd = slice 0 opcode in
+                                   let rn = slice 5 opcode in
+                                   let imms = slice 10 opcode in
+                                   let rm = slice 16 opcode in
+                                   let n = slice 22 opcode in
+                                   let sf = slice 31 opcode in decode_extr rd rn imms rm n sf
+                                 else
+                                   let condition ←
+                                     (if (opcode[30 : 23] : word 8) == 0xE5 then
+                                        let see ← read_register see in pure (see <? 696)
+                                      else
+                                        pure False) in
+                                   if condition then
+                                     write_register see 696 ≫
+                                     let rd = slice 0 opcode in
+                                     let imm16 = slice 5 opcode in
+                                     let hw = slice 21 opcode in
+                                     let opc = slice 29 opcode in
+                                     let sf = slice 31 opcode in decode_movk rd imm16 hw opc sf
+                                   else
+                                     decode_a64_data_proc_imm_fallback_1 pc opcode)
+
+/// Continue the search after the preceding alternatives have failed.
+def decode_a64_branch_exc_sys_fallback_4 : ℤ → word 32 → machine unit where
+  decode_a64_branch_exc_sys_fallback_4 pc opcode =
+    (let condition ←
+       (if (opcode[31 : 5] : word 27) == 0b110101010010001100110001011 then
+          let see ← read_register see in pure (see <? 1016)
+        else
+          pure False) in
+     if condition then
+       write_register see 1016 ≫ let rt = slice 0 opcode in decode_ttest rt
+     else
+       let condition ←
+         (if (opcode[31 : 5] : word 27) == 0b110101010000001100010000000 then
+            let see ← read_register see in pure (see <? 1028)
+          else
+            pure False) in
+       if condition then
+         write_register see 1028 ≫ let rd = slice 0 opcode in decode_wfet rd
+       else
+         let condition ←
+           (if (opcode[31 : 5] : word 27) == 0b110101010000001100010000001 then
+              let see ← read_register see in pure (see <? 1029)
+            else
+              pure False) in
+         if condition then
+           write_register see 1029 ≫ let rd = slice 0 opcode in decode_wfit rd
+         else
+           let see_value ← read_register see in
+           if see_value <? 1030 && opcode == 0b11010101000000000100000000111111 then
+             write_register see 1030 ≫
+             let c_rm = slice 8 opcode in
+             if (opcode[8 : 8] : word 1) ≠? 0 ||
+                  (opcode[9 : 9] : word 1) ≠? 0 ||
+                  (opcode[10 : 10] : word 1) ≠? 0 ||
+                  (opcode[11 : 11] : word 1) ≠? 0 then
+               throw ErrorConstrainedUnpredictable
+             else
+               decode_xaflag c_rm
+           else
+             let see_value ← read_register see in
+             if see_value <? 1033 && opcode == 0b11010101000000110010000011111111 then
+               write_register see 1033 ≫ decode_xpac_hint
+             else
+               throw ErrorUndefined)
+
+/// Continue the search after the preceding alternatives have failed.
+def decode_a64_branch_exc_sys_fallback_3 : ℤ → word 32 → machine unit where
+  decode_a64_branch_exc_sys_fallback_3 pc opcode =
+    (let condition ←
+       (if (opcode[31 : 20] : word 12) == 0xD53 then
+          let see ← read_register see in pure (see <? 701)
+        else
+          pure False) in
+     if condition then
+       write_register see 701 ≫
+       let rt = slice 0 opcode in
+       let op2 = slice 5 opcode in
+       let c_rm = slice 8 opcode in
+       let c_rn = slice 12 opcode in
+       let op1 = slice 16 opcode in
+       let o0 = slice 19 opcode in let l = slice 21 opcode in decode_mrs rt op2 c_rm c_rn op1 o0 l
+     else
+       let condition ←
+         (if (opcode[31 : 20] : word 12) == 0xD51 then
+            let see ← read_register see in pure (see <? 702)
+          else
+            pure False) in
+       if condition then
+         write_register see 702 ≫
+         let rt = slice 0 opcode in
+         let op2 = slice 5 opcode in
+         let c_rm = slice 8 opcode in
+         let c_rn = slice 12 opcode in
+         let op1 = slice 16 opcode in
+         let o0 = slice 19 opcode in
+         let l = slice 21 opcode in decode_msr_register rt op2 c_rm c_rn op1 o0 l
+       else
+         let condition ←
+           (if (opcode[31 : 19] : word 13) == 0b1101010100000 &&
+                 (opcode[15 : 12] : word 4) == 0x4 &&
+                 (opcode[4 : 0] : word 5) == 0b11111 then
+              let see ← read_register see in pure (see <? 703)
+            else
+              pure False) in
+         if condition then
+           write_register see 703 ≫
+           let op2 = slice 5 opcode in
+           let c_rm = slice 8 opcode in
+           let op1 = slice 16 opcode in decode_msr_immediate op2 c_rm op1
+         else
+           let condition ←
+             (if (opcode[31 : 10] : word 22) == 0b1101010100000011001000 &&
+                   (opcode[8 : 6] : word 3) == 0b100 &&
+                   (opcode[4 : 0] : word 5) == 0b11111 then
+                let see ← read_register see in pure (see <? 712)
+              else
+                pure False) in
+           if condition then
+             write_register see 712 ≫
+             let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_pacia_hint op2 c_rm
+           else
+             let condition ←
+               (if (opcode[31 : 10] : word 22) == 0b1101010100000011001000 &&
+                     (opcode[8 : 6] : word 3) == 0b101 &&
+                     (opcode[4 : 0] : word 5) == 0b11111 then
+                  let see ← read_register see in pure (see <? 714)
+                else
+                  pure False) in
+             if condition then
+               write_register see 714 ≫
+               let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_pacib_hint op2 c_rm
+             else
+               let see_value ← read_register see in
+               if see_value <? 768 && opcode == 0b11010101000000110011000011111111 then
+                 write_register see 768 ≫
+                 let opc = slice 5 opcode in
+                 let c_rm = slice 8 opcode in
+                 if (opcode[8 : 8] : word 1) ≠? 0 ||
+                      (opcode[9 : 9] : word 1) ≠? 0 ||
+                      (opcode[10 : 10] : word 1) ≠? 0 ||
+                      (opcode[11 : 11] : word 1) ≠? 0 then
+                   throw ErrorConstrainedUnpredictable
+                 else
+                   decode_sb opc c_rm
+               else
+                 let condition ←
+                   (if (opcode[31 : 21] : word 11) == 0b11010100000 &&
+                         (opcode[4 : 0] : word 5) == 0b00011 then
+                      let see ← read_register see in pure (see <? 846)
+                    else
+                      pure False) in
+                 if condition then
+                   write_register see 846 ≫ let imm16 = slice 5 opcode in decode_smc imm16
+                 else
+                   let condition ←
+                     (if (opcode[31 : 21] : word 11) == 0b11010100000 &&
+                           (opcode[4 : 0] : word 5) == 0b00001 then
+                        let see ← read_register see in pure (see <? 999)
+                      else
+                        pure False) in
+                   if condition then
+                     write_register see 999 ≫ let imm16 = slice 5 opcode in decode_svc imm16
+                   else
+                     let condition ←
+                       (if (opcode[31 : 19] : word 13) == 0b1101010100001 then
+                          let see ← read_register see in pure (see <? 1004)
+                        else
+                          pure False) in
+                     if condition then
+                       write_register see 1004 ≫
+                       let rt = slice 0 opcode in
+                       let op2 = slice 5 opcode in
+                       let c_rm = slice 8 opcode in
+                       let c_rn = slice 12 opcode in
+                       let op1 = slice 16 opcode in
+                       let l = slice 21 opcode in decode_sys rt op2 c_rm c_rn op1 l
+                     else
+                       let condition ←
+                         (if (opcode[31 : 19] : word 13) == 0b1101010100101 then
+                            let see ← read_register see in pure (see <? 1005)
+                          else
+                            pure False) in
+                       if condition then
+                         write_register see 1005 ≫
+                         let rt = slice 0 opcode in
+                         let op2 = slice 5 opcode in
+                         let c_rm = slice 8 opcode in
+                         let c_rn = slice 12 opcode in
+                         let op1 = slice 16 opcode in
+                         let l = slice 21 opcode in decode_sysl rt op2 c_rm c_rn op1 l
+                       else
+                         let condition ←
+                           (if (opcode[31 : 19] : word 13) == 0b1101010101001 then
+                              let see ← read_register see in pure (see <? 1006)
+                            else
+                              pure False) in
+                         if condition then
+                           write_register see 1006 ≫
+                           let rt = slice 0 opcode in
+                           let op2 = slice 5 opcode in
+                           let c_rm = slice 8 opcode in
+                           let c_rn = slice 12 opcode in
+                           let op1 = slice 16 opcode in
+                           let l = slice 21 opcode in decode_sysp rt op2 c_rm c_rn op1 l
+                         else
+                           let condition ←
+                             (if (opcode[30 : 24] : word 7) == 0b0110111 then
+                                let see ← read_register see in pure (see <? 1009)
+                              else
+                                pure False) in
+                           if condition then
+                             write_register see 1009 ≫
+                             let rt = slice 0 opcode in
+                             let imm14 = slice 5 opcode in
+                             let b40 = slice 19 opcode in
+                             let op = slice 24 opcode in
+                             let b5 = slice 31 opcode in decode_tbnz rt imm14 b40 op b5
+                           else
+                             let condition ←
+                               (if (opcode[30 : 24] : word 7) == 0b0110110 then
+                                  let see ← read_register see in pure (see <? 1010)
+                                else
+                                  pure False) in
+                             if condition then
+                               write_register see 1010 ≫
+                               let rt = slice 0 opcode in
+                               let imm14 = slice 5 opcode in
+                               let b40 = slice 19 opcode in
+                               let op = slice 24 opcode in
+                               let b5 = slice 31 opcode in decode_tbz rt imm14 b40 op b5
+                             else
+                               let condition ←
+                                 (if (opcode[31 : 21] : word 11) == 0b11010100011 &&
+                                       (opcode[4 : 0] : word 5) == 0b00000 then
+                                    let see ← read_register see in pure (see <? 1011)
+                                  else
+                                    pure False) in
+                               if condition then
+                                 write_register see 1011 ≫
+                                 let imm16 = slice 5 opcode in decode_tcancel imm16
+                               else
+                                 let see_value ← read_register see in
+                                 if see_value <? 1012 &&
+                                      opcode == 0b11010101000000110011000001111111 then
+                                   write_register see 1012 ≫ decode_tcommit
+                                 else
+                                   let condition ←
+                                     (if (opcode[31 : 5] : word 27) ==
+                                           0b110101010010001100110000011 then
+                                        let see ← read_register see in pure (see <? 1015)
+                                      else
+                                        pure False) in
+                                   if condition then
+                                     write_register see 1015 ≫
+                                     let rt = slice 0 opcode in decode_tstart rt
+                                   else
+                                     decode_a64_branch_exc_sys_fallback_4 pc opcode)
+
+/// Continue the search after the preceding alternatives have failed.
+def decode_a64_branch_exc_sys_fallback_2 : ℤ → word 32 → machine unit where
+  decode_a64_branch_exc_sys_fallback_2 pc opcode =
+    (let see_value ← read_register see in
+     if see_value <? 123 && opcode == 0b11010101000000000100000000011111 then
+       write_register see 123 ≫
+       let c_rm = slice 8 opcode in
+       if (opcode[8 : 8] : word 1) ≠? 0 ||
+            (opcode[9 : 9] : word 1) ≠? 0 ||
+            (opcode[10 : 10] : word 1) ≠? 0 ||
+            (opcode[11 : 11] : word 1) ≠? 0 then
+         throw ErrorConstrainedUnpredictable
+       else
+         decode_cfinv c_rm
+     else
+       let condition ←
+         (if (opcode[31 : 12] : word 20) == 0xD5033 && (opcode[7 : 0] : word 8) == 0x5F then
+            let see ← read_register see in pure (see <? 124)
+          else
+            pure False) in
+       if condition then
+         write_register see 124 ≫ pure (let c_rm = slice 8 opcode in decode_clrex c_rm)
+       else
+         let condition ←
+           (if (opcode[31 : 21] : word 11) == 0b11010100101 &&
+                 (opcode[4 : 0] : word 5) == 0b00001 then
+              let see ← read_register see in pure (see <? 192)
+            else
+              pure False) in
+         if condition then
+           write_register see 192 ≫
+           let ll = slice 0 opcode in let imm16 = slice 5 opcode in decode_dcps1 ll imm16
+         else
+           let condition ←
+             (if (opcode[31 : 21] : word 11) == 0b11010100101 &&
+                   (opcode[4 : 0] : word 5) == 0b00010 then
+                let see ← read_register see in pure (see <? 193)
+              else
+                pure False) in
+           if condition then
+             write_register see 193 ≫
+             let ll = slice 0 opcode in let imm16 = slice 5 opcode in decode_dcps2 ll imm16
+           else
+             let condition ←
+               (if (opcode[31 : 21] : word 11) == 0b11010100101 &&
+                     (opcode[4 : 0] : word 5) == 0b00011 then
+                  let see ← read_register see in pure (see <? 194)
+                else
+                  pure False) in
+             if condition then
+               write_register see 194 ≫
+               let ll = slice 0 opcode in let imm16 = slice 5 opcode in decode_dcps3 ll imm16
+             else
+               let condition ←
+                 (if (opcode[31 : 12] : word 20) == 0xD5033 && (opcode[7 : 0] : word 8) == 0xBF then
+                    let see ← read_register see in pure (see <? 195)
+                  else
+                    pure False) in
+               if condition then
+                 write_register see 195 ≫
+                 let opc = slice 5 opcode in let c_rm = slice 8 opcode in decode_dmb opc c_rm
+               else
+                 let see_value ← read_register see in
+                 if see_value <? 196 && opcode == 0b11010110101111110000001111100000 then
+                   write_register see 196 ≫ decode_drps
+                 else
+                   let condition ←
+                     (if (opcode[31 : 12] : word 20) == 0xD5033 &&
+                           (opcode[7 : 0] : word 8) == 0x9F then
+                        let see ← read_register see in pure (see <? 197)
+                      else
+                        pure False) in
+                   if condition then
+                     write_register see 197 ≫
+                     let opc = slice 5 opcode in
+                     let c_rm = slice 8 opcode in decode_dsb_dsb opc c_rm
+                   else
+                     let condition ←
+                       (if (opcode[31 : 12] : word 20) == 0xD5033 &&
+                             (opcode[9 : 0] : word 10) == 0b1000111111 then
+                          let see ← read_register see in pure (see <? 198)
+                        else
+                          pure False) in
+                     if condition then
+                       write_register see 198 ≫ let imm2 = slice 10 opcode in decode_dsb_nxs imm2
+                     else
+                       let see_value ← read_register see in
+                       if see_value <? 203 && opcode == 0b11010110100111110000001111100000 then
+                         write_register see 203 ≫
+                         let op4 = slice 0 opcode in
+                         let rn = slice 5 opcode in
+                         let m = slice 10 opcode in
+                         let a = slice 11 opcode in decode_eret op4 rn m a
+                       else
+                         let condition ←
+                           (if (opcode[31 : 11] : word 21) == 0b110101101001111100001 &&
+                                 (opcode[9 : 0] : word 10) == 0b1111111111 then
+                              let see ← read_register see in pure (see <? 204)
+                            else
+                              pure False) in
+                         if condition then
+                           write_register see 204 ≫
+                           let op4 = slice 0 opcode in
+                           let rn = slice 5 opcode in
+                           let m = slice 10 opcode in
+                           let a = slice 11 opcode in decode_ereta op4 rn m a
+                         else
+                           let condition ←
+                             (if (opcode[31 : 21] : word 11) == 0b11010100010 &&
+                                   (opcode[4 : 0] : word 5) == 0b00000 then
+                                let see ← read_register see in pure (see <? 478)
+                              else
+                                pure False) in
+                           if condition then
+                             write_register see 478 ≫ let imm16 = slice 5 opcode in decode_hlt imm16
+                           else
+                             let condition ←
+                               (if (opcode[31 : 21] : word 11) == 0b11010100000 &&
+                                     (opcode[4 : 0] : word 5) == 0b00010 then
+                                  let see ← read_register see in pure (see <? 479)
+                                else
+                                  pure False) in
+                             if condition then
+                               write_register see 479 ≫
+                               let imm16 = slice 5 opcode in decode_hvc imm16
+                             else
+                               let condition ←
+                                 (if (opcode[31 : 12] : word 20) == 0xD5033 &&
+                                       (opcode[7 : 0] : word 8) == 0xDF then
+                                    let see ← read_register see in pure (see <? 483)
+                                  else
+                                    pure False) in
+                               if condition then
+                                 write_register see 483 ≫
+                                 let opc = slice 5 opcode in
+                                 let c_rm = slice 8 opcode in decode_isb opc c_rm
+                               else
+                                 let condition ←
+                                   (if (opcode[31 : 20] : word 12) == 0xD57 then
+                                      let see ← read_register see in pure (see <? 699)
+                                    else
+                                      pure False) in
+                                 if condition then
+                                   write_register see 699 ≫
+                                   let rt = slice 0 opcode in
+                                   let op2 = slice 5 opcode in
+                                   let c_rm = slice 8 opcode in
+                                   let c_rn = slice 12 opcode in
+                                   let op1 = slice 16 opcode in
+                                   let o0 = slice 19 opcode in
+                                   let l = slice 21 opcode in decode_mrrs rt op2 c_rm c_rn op1 o0 l
+                                 else
+                                   let condition ←
+                                     (if (opcode[31 : 20] : word 12) == 0xD55 then
+                                        let see ← read_register see in pure (see <? 700)
+                                      else
+                                        pure False) in
+                                   if condition then
+                                     write_register see 700 ≫
+                                     let rt = slice 0 opcode in
+                                     let op2 = slice 5 opcode in
+                                     let c_rm = slice 8 opcode in
+                                     let c_rn = slice 12 opcode in
+                                     let op1 = slice 16 opcode in
+                                     let o0 = slice 19 opcode in
+                                     let l = slice 21 opcode in
+                                     decode_msrr rt op2 c_rm c_rn op1 o0 l
+                                   else
+                                     decode_a64_branch_exc_sys_fallback_3 pc opcode)
+
+/// Continue the search after the preceding alternatives have failed.
+def decode_a64_branch_exc_sys_fallback_1 : ℤ → word 32 → machine unit where
+  decode_a64_branch_exc_sys_fallback_1 pc opcode =
+    (let see_value ← read_register see in
+     if see_value <? 99 && opcode == 0b11010101000000110010001011011111 then
+       write_register see 99 ≫
+       let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_clrbhb op2 c_rm
+     else
+       let see_value ← read_register see in
+       if see_value <? 100 && opcode == 0b11010101000000110010001010011111 then
+         write_register see 100 ≫
+         let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_csdb op2 c_rm
+       else
+         let see_value ← read_register see in
+         if see_value <? 101 && opcode == 0b11010101000000110010000011011111 then
+           write_register see 101 ≫
+           let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_dgh op2 c_rm
+         else
+           let see_value ← read_register see in
+           if see_value <? 102 && opcode == 0b11010101000000110010001000011111 then
+             write_register see 102 ≫
+             let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_esb op2 c_rm
+           else
+             let see_value ← read_register see in
+             if see_value <? 103 && opcode == 0b11010101000000110010001001111111 then
+               write_register see 103 ≫
+               let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_gcsb op2 c_rm
+             else
+               let condition ←
+                 (if (opcode[31 : 12] : word 20) == 0xD5032 &&
+                       (opcode[4 : 0] : word 5) == 0b11111 then
+                    let see ← read_register see in pure (see <? 104)
+                  else
+                    pure False) in
+               if condition then
+                 write_register see 104 ≫
+                 let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_hint op2 c_rm
+               else
+                 let see_value ← read_register see in
+                 if see_value <? 105 && opcode == 0b11010101000000110010000000011111 then
+                   write_register see 105 ≫
+                   let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_nop op2 c_rm
+                 else
+                   let see_value ← read_register see in
+                   if see_value <? 106 && opcode == 0b11010101000000110010001000111111 then
+                     write_register see 106 ≫
+                     let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_psb op2 c_rm
+                   else
+                     let see_value ← read_register see in
+                     if see_value <? 107 && opcode == 0b11010101000000110010000010011111 then
+                       write_register see 107 ≫
+                       let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_sev op2 c_rm
+                     else
+                       let see_value ← read_register see in
+                       if see_value <? 108 && opcode == 0b11010101000000110010000010111111 then
+                         write_register see 108 ≫
+                         let op2 = slice 5 opcode in
+                         let c_rm = slice 8 opcode in decode_sevl op2 c_rm
+                       else
+                         let see_value ← read_register see in
+                         if see_value <? 109 && opcode == 0b11010101000000110010001001011111 then
+                           write_register see 109 ≫
+                           let op2 = slice 5 opcode in
+                           let c_rm = slice 8 opcode in decode_tsb op2 c_rm
+                         else
+                           let see_value ← read_register see in
+                           if see_value <? 110 && opcode == 0b11010101000000110010000001011111 then
+                             write_register see 110 ≫
+                             let op2 = slice 5 opcode in
+                             let c_rm = slice 8 opcode in decode_wfe op2 c_rm
+                           else
+                             let see_value ← read_register see in
+                             if see_value <? 111 &&
+                                  opcode == 0b11010101000000110010000001111111 then
+                               write_register see 111 ≫
+                               let op2 = slice 5 opcode in
+                               let c_rm = slice 8 opcode in decode_wfi op2 c_rm
+                             else
+                               let see_value ← read_register see in
+                               if see_value <? 112 &&
+                                    opcode == 0b11010101000000110010000000111111 then
+                                 write_register see 112 ≫
+                                 let op2 = slice 5 opcode in
+                                 let c_rm = slice 8 opcode in decode_yield op2 c_rm
+                               else
+                                 let condition ←
+                                   (if (opcode[30 : 24] : word 7) == 0b0110101 then
+                                      let see ← read_register see in pure (see <? 117)
+                                    else
+                                      pure False) in
+                                 if condition then
+                                   write_register see 117 ≫
+                                   let rt = slice 0 opcode in
+                                   let imm19 = slice 5 opcode in
+                                   let op = slice 24 opcode in
+                                   let sf = slice 31 opcode in decode_cbnz rt imm19 op sf
+                                 else
+                                   let condition ←
+                                     (if (opcode[30 : 24] : word 7) == 0b0110100 then
+                                        let see ← read_register see in pure (see <? 118)
+                                      else
+                                        pure False) in
+                                   if condition then
+                                     write_register see 118 ≫
+                                     let rt = slice 0 opcode in
+                                     let imm19 = slice 5 opcode in
+                                     let op = slice 24 opcode in
+                                     let sf = slice 31 opcode in decode_cbz rt imm19 op sf
+                                   else
+                                     decode_a64_branch_exc_sys_fallback_2 pc opcode)
+
+#[allow(missing_documentation)]
+def decode_a64_branch_exc_sys : ℤ → word 32 → machine unit where
+  decode_a64_branch_exc_sys pc opcode =
+    (let condition ←
+       (if (opcode[31 : 10] : word 22) == 0b1101010100000011001000 &&
+             (opcode[8 : 6] : word 3) == 0b110 &&
+             (opcode[4 : 0] : word 5) == 0b11111 then
+          let see ← read_register see in pure (see <? 63)
+        else
+          pure False) in
+     if condition then
+       write_register see 63 ≫
+       let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_autia_hint op2 c_rm
+     else
+       let condition ←
+         (if (opcode[31 : 10] : word 22) == 0b1101010100000011001000 &&
+               (opcode[8 : 6] : word 3) == 0b111 &&
+               (opcode[4 : 0] : word 5) == 0b11111 then
+            let see ← read_register see in pure (see <? 65)
+          else
+            pure False) in
+       if condition then
+         write_register see 65 ≫
+         let op2 = slice 5 opcode in let c_rm = slice 8 opcode in decode_autib_hint op2 c_rm
+       else
+         let see_value ← read_register see in
+         if see_value <? 66 && opcode == 0b11010101000000000100000001011111 then
+           write_register see 66 ≫
+           let c_rm = slice 8 opcode in
+           if (opcode[8 : 8] : word 1) ≠? 0 ||
+                (opcode[9 : 9] : word 1) ≠? 0 ||
+                (opcode[10 : 10] : word 1) ≠? 0 ||
+                (opcode[11 : 11] : word 1) ≠? 0 then
+             throw ErrorConstrainedUnpredictable
+           else
+             decode_axflag c_rm
+         else
+           let condition ←
+             (if (opcode[31 : 26] : word 6) == 0b000101 then
+                let see ← read_register see in pure (see <? 67)
+              else
+                pure False) in
+           if condition then
+             write_register see 67 ≫
+             let imm26 = slice 0 opcode in let op = slice 31 opcode in decode_b imm26 op
+           else
+             let condition ←
+               (if (opcode[31 : 26] : word 6) == 0b100101 then
+                  let see ← read_register see in pure (see <? 68)
+                else
+                  pure False) in
+             if condition then
+               write_register see 68 ≫
+               let imm26 = slice 0 opcode in let op = slice 31 opcode in decode_bl imm26 op
+             else
+               let condition ←
+                 (if (opcode[31 : 24] : word 8) == 0x54 && notb opcode[4] then
+                    let see ← read_register see in pure (see <? 69)
+                  else
+                    pure False) in
+               if condition then
+                 write_register see 69 ≫
+                 let cond = slice 0 opcode in
+                 let imm19 = slice 5 opcode in decode_b_condition cond imm19
+               else
+                 let condition ←
+                   (if (opcode[31 : 24] : word 8) == 0x54 && opcode[4] then
+                      let see ← read_register see in pure (see <? 70)
+                    else
+                      pure False) in
+                 if condition then
+                   write_register see 70 ≫
+                   let cond = slice 0 opcode in
+                   let imm19 = slice 5 opcode in decode_bc_condition cond imm19
+                 else
+                   let condition ←
+                     (if (opcode[31 : 10] : word 22) == 0b1101011000111111000000 &&
+                           (opcode[4 : 0] : word 5) == 0b00000 then
+                        let see ← read_register see in pure (see <? 90)
+                      else
+                        pure False) in
+                   if condition then
+                     write_register see 90 ≫
+                     let rm = slice 0 opcode in
+                     let rn = slice 5 opcode in
+                     let m = slice 10 opcode in
+                     let a = slice 11 opcode in
+                     let op = slice 21 opcode in
+                     let z = slice 24 opcode in decode_blr rm rn m a op z
+                   else
+                     let condition ←
+                       (if (opcode[31 : 25] : word 7) == 0b1101011 &&
+                             (opcode[23 : 11] : word 13) == 0b0011111100001 then
+                          let see ← read_register see in pure (see <? 91)
+                        else
+                          pure False) in
+                     if condition then
+                       write_register see 91 ≫
+                       let rm = slice 0 opcode in
+                       let rn = slice 5 opcode in
+                       let m = slice 10 opcode in
+                       let a = slice 11 opcode in
+                       let op = slice 21 opcode in
+                       let z = slice 24 opcode in decode_blra rm rn m a op z
+                     else
+                       let condition ←
+                         (if (opcode[31 : 10] : word 22) == 0b1101011000011111000000 &&
+                               (opcode[4 : 0] : word 5) == 0b00000 then
+                            let see ← read_register see in pure (see <? 92)
+                          else
+                            pure False) in
+                       if condition then
+                         write_register see 92 ≫
+                         let rm = slice 0 opcode in
+                         let rn = slice 5 opcode in
+                         let m = slice 10 opcode in
+                         let a = slice 11 opcode in
+                         let op = slice 21 opcode in
+                         let z = slice 24 opcode in decode_br rm rn m a op z
+                       else
+                         let condition ←
+                           (if (opcode[31 : 25] : word 7) == 0b1101011 &&
+                                 (opcode[23 : 11] : word 13) == 0b0001111100001 then
+                              let see ← read_register see in pure (see <? 93)
+                            else
+                              pure False) in
+                         if condition then
+                           write_register see 93 ≫
+                           let rm = slice 0 opcode in
+                           let rn = slice 5 opcode in
+                           let m = slice 10 opcode in
+                           let a = slice 11 opcode in
+                           let op = slice 21 opcode in
+                           let z = slice 24 opcode in decode_bra rm rn m a op z
+                         else
+                           let condition ←
+                             (if (opcode[31 : 10] : word 22) == 0b1101011001011111000000 &&
+                                   (opcode[4 : 0] : word 5) == 0b00000 then
+                                let see ← read_register see in pure (see <? 94)
+                              else
+                                pure False) in
+                           if condition then
+                             write_register see 94 ≫
+                             let rm = slice 0 opcode in
+                             let rn = slice 5 opcode in
+                             let m = slice 10 opcode in
+                             let a = slice 11 opcode in
+                             let op = slice 21 opcode in
+                             let z = slice 24 opcode in decode_ret rm rn m a op z
+                           else
+                             let condition ←
+                               (if (opcode[31 : 11] : word 21) == 0b110101100101111100001 &&
+                                     (opcode[9 : 0] : word 10) == 0b1111111111 then
+                                  let see ← read_register see in pure (see <? 95)
+                                else
+                                  pure False) in
+                             if condition then
+                               write_register see 95 ≫
+                               let rm = slice 0 opcode in
+                               let rn = slice 5 opcode in
+                               let m = slice 10 opcode in
+                               let a = slice 11 opcode in
+                               let op = slice 21 opcode in
+                               let z = slice 24 opcode in decode_reta rm rn m a op z
+                             else
+                               let condition ←
+                                 (if (opcode[31 : 21] : word 11) == 0b11010100001 &&
+                                       (opcode[4 : 0] : word 5) == 0b00000 then
+                                    let see ← read_register see in pure (see <? 96)
+                                  else
+                                    pure False) in
+                               if condition then
+                                 write_register see 96 ≫
+                                 let imm16 = slice 5 opcode in decode_brk imm16
+                               else
+                                 let condition ←
+                                   (if (opcode[31 : 8] : word 24) == 0xD50324 &&
+                                         (opcode[5 : 0] : word 6) == 0b011111 then
+                                      let see ← read_register see in pure (see <? 97)
+                                    else
+                                      pure False) in
+                                 if condition then
+                                   write_register see 97 ≫
+                                   let op2 = slice 5 opcode in
+                                   let c_rm = slice 8 opcode in decode_bti op2 c_rm
+                                 else
+                                   let see_value ← read_register see in
+                                   if see_value <? 98 &&
+                                        opcode == 0b11010101000000110010010100011111 then
+                                     write_register see 98 ≫
+                                     let op2 = slice 5 opcode in
+                                     let c_rm = slice 8 opcode in decode_chkfeat op2 c_rm
+                                   else
+                                     decode_a64_branch_exc_sys_fallback_1 pc opcode)
+
+#[allow(missing_documentation)]
+def decode_a64 : ℤ → word 32 → machine unit where
+  decode_a64 pc opcode =
+    if notb opcode[31] && (opcode[28 : 25] : word 4) == 0x0 then
+      decode_a64_reserved pc opcode
+    else if opcode[31] && (opcode[28 : 25] : word 4) == 0x0 then
+      decode_a64_sme pc opcode
+    else if (opcode[28 : 25] : word 4) == 0x1 then
+      decode_a64_unallocated1 pc opcode
+    else if (opcode[28 : 25] : word 4) == 0x2 then
+      decode_a64_sve pc opcode
+    else if (opcode[28 : 25] : word 4) == 0x3 then
+      decode_a64_unallocated2 pc opcode
+    else if (opcode[28 : 26] : word 3) == 0b100 then
+      decode_a64_data_proc_imm pc opcode
+    else if (opcode[28 : 26] : word 3) == 0b101 then
+      decode_a64_branch_exc_sys pc opcode
+    else if opcode[27] && notb opcode[25] then
+      decode_a64_load_store pc opcode
+    else if (opcode[27 : 25] : word 3) == 0b101 then
+      decode_a64_data_proc_reg pc opcode
+    else
+      decode_a64_data_proc_fpsimd pc opcode

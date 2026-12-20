@@ -1,0 +1,913 @@
+/// Why strengthening a reason leaves two watches available.
+///
+/// The first-UIP loop counts each new variable strictly between
+/// the root and the conflict level. The strengthening test can pass
+/// only if the candidate has two false literals at the conflict
+/// level. They come first in the strengthened clause.
+theory Logic.Propositional.SAT.CDCL.Analyse.Width where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+section Counting variables
+
+/// A list of distinct false literals names distinct variables.
+/// The other literal of the same variable would be true.
+lemma false_variables_distinct:
+  assumes agree: values_agree s
+      and unique: distinct ls
+      and failed: ∀l. l ∈ ls ⇒ value s l = Fails
+    shows distinct [variable l | l ← ls]
+proof -
+  have injective: m = l
+      if left: m ∈ ls
+     and right: l ∈ ls
+     and same: variable m = variable l for m l
+  proof -
+    have false_m: value s m = Fails
+        and false_l: value s l = Fails
+      using failed left right
+      by auto
+    have code: l < variables s + variables s
+      by (rule value_code[OF agree]) (simp add: false_l)
+    have opposite: value s (complement l) = Holds
+      using value_complement[OF agree code] false_l
+      by simp
+    show ?thesis
+      using same_variable_code[OF same] false_m opposite
+      by auto
+  qed
+  show ?thesis
+    by (rule distinct_map[OF unique]) (auto intro: injective)
+qed
+
+/// The lower-level variables marked so far fit in a list of
+/// length `w`. No ordering of that list is needed.
+def width_covers : solver τ γ → ℕ → Array.array ℕ → ℕ → prop where
+  width_covers s d ms w =
+    ∃vs. length vs = w ∧
+      ∀v. level_of s v ≠ 0 ⇒ level_of s v ≠ d ⇒ has (mark_of ms v) seen = True ⇒ v ∈ vs
+
+/// Marking a variable of the conflict level costs no lower-level slot.
+lemma width_current:
+  assumes before: width_covers s d ms w
+      and current: level_of s v = d
+    shows width_covers s d (Array.set ms v seen) w
+proof -
+  obtain vs where size: length vs = w
+              and cover: ∀u. level_of s u ≠ 0 ⇒ level_of s u ≠ d ⇒
+                has (mark_of ms u) seen = True ⇒ u ∈ vs
+    using before
+    by (auto simp: width_covers.def)
+  have kept: u ∈ vs
+      if raised: level_of s u ≠ 0
+     and lower: level_of s u ≠ d
+     and seen_now: has (mark_of (Array.set ms v seen) u) seen = True for u
+  proof -
+    have apart: v ≠ u
+      using current lower
+      by auto
+    have old: has (mark_of ms u) seen = True
+      using seen_now seen_set_other[OF apart]
+      by simp
+    show ?thesis
+      using cover raised lower old
+      by auto
+  qed
+  show ?thesis
+    using size kept
+    by (auto simp: width_covers.def)
+qed
+
+/// Another slot suffices to mark one more variable.
+lemma width_insert:
+  assumes before: width_covers s d ms w
+    shows width_covers s d (Array.set ms v seen) (Suc w)
+proof -
+  obtain vs where size: length vs = w
+              and cover: ∀u. level_of s u ≠ 0 ⇒ level_of s u ≠ d ⇒
+                has (mark_of ms u) seen = True ⇒ u ∈ vs
+    using before
+    by (auto simp: width_covers.def)
+  have kept: u ∈ v # vs
+      if raised: level_of s u ≠ 0
+     and lower: level_of s u ≠ d
+     and seen_now: has (mark_of (Array.set ms v seen) u) seen = True for u
+  proof (cases (v = u))
+    case True
+    then show ?thesis
+      by simp
+  next
+    case False
+    have old: has (mark_of ms u) seen = True
+      using seen_now seen_set_other[OF False]
+      by simp
+    show ?thesis
+      using cover raised lower old
+      by auto
+  qed
+  have sized: length (v # vs) = Suc w
+    using size
+    by simp
+  show ?thesis
+    by (simp only: width_covers.def; witness (v # vs); iprover only: sized kept)
+qed
+
+/// Every lower-level variable read from the current clause has
+/// been marked, provided it lies inside the array of marks.
+def lower_read : solver τ γ → ℕ → ℕ → ℕ → Array.array ℕ → prop where
+  lower_read s d r k ms =
+    ∀i < k. let v = variable (Arena.literal (arena s) r i) in
+      v < Array.length ms ⇒ level_of s v ≠ 0 ⇒ level_of s v ≠ d ⇒
+        has (mark_of ms v) seen = True
+
+/// Advancing without a new mark suffices for a root literal or
+/// one whose variable has already been visited.
+lemma lower_read_skip:
+  assumes before: lower_read s d r k ms
+      and name: v = variable (Arena.literal (arena s) r k)
+      and skip: level_of s v = 0 ∨ has (mark_of ms v) seen = True
+    shows lower_read s d r (Suc k) ms
+proof -
+  have earlier: i < k ∨ i = k if inside: i < Suc k for i
+    using inside
+    by omega
+  show ?thesis
+    using earlier before name skip
+    by (auto simp: lower_read.def let_in.def)
+qed
+
+/// Setting the next mark keeps all the earlier ones, even if the
+/// new variable is outside the array.
+lemma lower_read_set:
+  assumes before: lower_read s d r k ms
+      and name: v = variable (Arena.literal (arena s) r k)
+    shows lower_read s d r (Suc k) (Array.set ms v seen)
+proof -
+  have marked: has (mark_of (Array.set ms v seen) u) seen = True
+      if inside: i < Suc k
+     and named: u = variable (Arena.literal (arena s) r i)
+     and room: u < Array.length ms
+     and raised: level_of s u ≠ 0
+     and lower: level_of s u ≠ d for i u
+  proof (cases (v = u))
+    case True
+    show ?thesis
+      using True seen_set_same[OF room]
+      by simp
+  next
+    case False
+    have different: i ≠ k
+      using False named name
+      by auto
+    have early: i < k
+      using inside different
+      by omega
+    have old: has (mark_of ms u) seen = True
+      using before early named room raised lower
+      by (auto simp: lower_read.def let_in.def)
+    show ?thesis
+      using old seen_set_other[OF False]
+      by simp
+  qed
+  show ?thesis
+    using marked
+    by (auto simp: lower_read.def let_in.def)
+qed
+
+section The strengthening test
+
+/// The first list contains only literals at level `d`. Each literal
+/// in the second list has a non-zero level different from `d`.
+lemma false_literals_levels:
+  assumes listed: false_literals n s d r k highs rest = (highs', rest')
+      and first: ∀l. l ∈ highs ⇒ level_of s (variable l) = d
+      and second: ∀l. l ∈ rest ⇒ level_of s (variable l) ≠ 0 ∧
+        level_of s (variable l) ≠ d
+    shows (∀l. l ∈ highs' ⇒ level_of s (variable l) = d) ∧
+      ∀l. l ∈ rest' ⇒ level_of s (variable l) ≠ 0 ∧ level_of s (variable l) ≠ d
+using listed first second
+proof (induct n arbitrary: k highs rest)
+  case (Zero k1 highs1 rest1)
+  then show ?case
+    by simp
+next
+  case (Suc m k1 highs1 rest1)
+  let ?l = Arena.literal (arena s) r k1
+  let ?lv = level_of s (variable ?l)
+  show ?case
+  proof (cases (?lv = 0))
+    case True
+    have onward: false_literals m s d r (Suc k1) highs1 rest1 = (highs', rest')
+      using Suc.prems True
+      by simp
+    show ?thesis
+      by (rule Suc.IH[OF onward Suc.prems(2) Suc.prems(3)])
+  next
+    case False
+    have raised: ?lv ≠ 0
+      using False
+      by simp
+    show ?thesis
+    proof (cases (value s ?l == Fails))
+      case False
+      have unset: (value s ?l == Fails) = False
+        using False
+        by simp
+      have onward: false_literals m s d r (Suc k1) highs1 rest1 = (highs', rest')
+        using Suc.prems raised unset
+        by simp
+      show ?thesis
+        by (rule Suc.IH[OF onward Suc.prems(2) Suc.prems(3)])
+    next
+      case True
+      have fails: value s ?l = Fails
+        using True
+        by simp
+      show ?thesis
+      proof (cases (?lv == d))
+        case True
+        have onward: false_literals m s d r (Suc k1) (?l # highs1) rest1 = (highs', rest')
+          using Suc.prems raised fails True
+          by simp
+        have current: ∀l. l ∈ ?l # highs1 ⇒ level_of s (variable l) = d
+          using Suc.prems(2) True
+          by auto
+        show ?thesis
+          by (rule Suc.IH[OF onward current Suc.prems(3)])
+      next
+        case False
+        have onward: false_literals m s d r (Suc k1) highs1 (?l # rest1) = (highs', rest')
+          using Suc.prems raised fails False
+          by simp
+        have lower: ∀l. l ∈ ?l # rest1 ⇒ level_of s (variable l) ≠ 0 ∧
+            level_of s (variable l) ≠ d
+          using Suc.prems(3) raised False
+          by auto
+        show ?thesis
+          by (rule Suc.IH[OF onward Suc.prems(2) lower])
+      qed
+    qed
+  qed
+qed
+
+/// Each lower-level false literal in a scanned clause accounts for
+/// a distinct variable in the width of the current resolvent.
+lemma lower_width:
+  assumes agree: values_agree s
+      and covered: width_covers s d ms w
+      and read: lower_read s d r k ms
+      and room: variables s ≤ Array.length ms
+      and past: n ≤ k
+      and listed: false_literals n s d r 0 [] [] = (highs, rest)
+      and entries: ∀l. l ∈ rest ⇒ ∃j < n. l = Arena.literal (arena s) r j
+      and unique: distinct rest
+    shows length rest ≤ w
+proof -
+  have classified: ∀l. l ∈ rest ⇒ level_of s (variable l) ≠ 0 ∧
+      level_of s (variable l) ≠ d
+    using false_literals_levels[OF listed]
+    by simp
+  have failed: ∀l. l ∈ rest ⇒ value s l = Fails
+    using false_literals_fail[OF listed]
+    by auto
+  have spread: distinct [variable l | l ← rest]
+    by (rule false_variables_distinct[OF agree unique failed])
+  obtain vs where size: length vs = w
+              and cover: ∀v. level_of s v ≠ 0 ⇒ level_of s v ≠ d ⇒
+                has (mark_of ms v) seen = True ⇒ v ∈ vs
+    using covered
+    by (auto simp: width_covers.def)
+  have accounted: variable l ∈ vs if member: l ∈ rest for l
+  proof -
+    have nonzero: level_of s (variable l) ≠ 0
+        and lower: level_of s (variable l) ≠ d
+        and position: ∃j < n. l = Arena.literal (arena s) r j
+      using classified member entries
+      by auto
+    obtain j where below: j < n
+               and named: l = Arena.literal (arena s) r j
+      using position
+      by auto
+    have early: j < k
+      using below past
+      by omega
+    have set: value s l ≠ Unassigned
+      using failed member
+      by auto
+    have code: l < variables s + variables s
+      by (rule value_code[OF agree set])
+    have inside: variable l < Array.length ms
+      using room code_below[OF code]
+      by omega
+    have marked: has (mark_of ms (variable l)) seen = True
+      using read named early inside nonzero lower
+      by (auto simp: lower_read.def let_in.def)
+    show ?thesis
+      using cover nonzero lower marked
+      by auto
+  qed
+  have included: ∀v. v ∈ [variable l | l ← rest] ⇒ v ∈ vs
+    using accounted
+    by (auto simp: list.member_map)
+  have length [variable l | l ← rest] ≤ length vs
+    using distinct_length_le[of ([variable l | l ← rest]) vs] spread included
+    by auto
+  then show ?thesis
+    using size
+    by simp
+qed
+
+/// The strengthening test counts one more literal than the current
+/// resolvent contains. At most one non-root literal of a reason can
+/// be true. Since two or more variables are still pending, the false
+/// literals at the conflict level provide both watches.
+theorem candidate_watches:
+  assumes kept: trail_invariant s
+      and fit: clauses_fit (arena s) (variables s)
+      and conflict: conflicting (values s) (arena s) c
+      and current: resolving s c d r k n above i x
+      and covered: width_covers s d ms w
+      and read: lower_read s d r k ms
+      and room: variables s ≤ Array.length ms
+      and past: n ≤ k
+      and pending: 2 ≤ p
+      and test: p + w + 1 = above
+      and listed: false_literals (Arena.size (arena s) r) s d r 0 [] [] = (highs, rest)
+    shows 2 ≤ length highs
+proof -
+  have many: 3 ≤ above
+    using test pending
+    by omega
+  have chosen: strengthenable s c d r
+    by (rule resolving_found[OF current past many])
+  have unique: distinct rest
+    using strengthenable_literals[OF kept fit conflict chosen listed]
+    by simp
+  have agree: values_agree s
+    using kept
+    by (simp add: trail_invariant.def trail_consistent.def)
+  have size: Arena.size (arena s) r = n
+      and count: above + above_root (n - k) s r k = above_root n s r 0
+      and source: r = c ∨ reason_at_level s d r
+    using current
+    by (auto simp: resolving.def)
+  have done: n - k = 0
+    using past
+    by omega
+  have number: above_root (Arena.size (arena s) r) s r 0 = above
+    using size count done
+    by simp
+  have finished: Arena.size (arena s) r ≤ k
+    using size past
+    by simp
+  have member: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+    using strengthenable_live[OF kept conflict chosen]
+    by simp
+  have apart: distinct (Arena.literals (arena s) r)
+    using clauses_fit_clause[OF fit member live]
+    by simp
+  have inside: 0 + Arena.size (arena s) r ≤ Arena.size (arena s) r
+      and empty: ∀x. x ∈ [] ++ [] ⇒ ∃j < 0. x = Arena.literal (arena s) r j
+      and separate: distinct (([] : list ℕ) ++ [])
+    by simp
+  have entries: ∀l. l ∈ rest ⇒ ∃j < Arena.size (arena s) r. l = Arena.literal (arena s) r j
+    using false_literals_entries[OF apart inside empty separate listed]
+    by auto
+  have lower: length rest ≤ w
+    by (rule lower_width[OF agree covered read room finished listed entries unique])
+  have bound: above ≤ Suc (length highs + length rest)
+    using source
+  proof
+    assume same: r = c
+    have run: false_literals (Arena.size (arena s) c) s d c 0 [] [] = (highs, rest)
+      using listed same
+      by simp
+    show ?thesis
+      using false_literals_conflict[OF conflict run] same number
+      by (simp; omega)
+  next
+    assume reason: reason_at_level s d r
+    show ?thesis
+      using false_literals_reason[OF kept fit reason listed] number
+      by simp
+  qed
+  show ?thesis
+    using pending test lower bound
+    by omega
+qed
+
+section Reading a candidate
+
+/// A non-zero candidate has at least two false literals at the
+/// conflict level. Reference zero means that none has been selected.
+def two_watches : solver τ γ → ℕ → ℕ → prop where
+  two_watches s d r =
+    r = 0 ∨ ∀highs rest. false_literals (Arena.size (arena s) r) s d r 0 [] [] = (highs, rest) ⇒
+      2 ≤ length highs
+
+/// The width counts the marked lower variables throughout the scan.
+/// The current clause also records how many of its entries have
+/// been processed and how many of those lie above the root.
+def width_invariant : solver τ γ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Array.array ℕ → prop where
+  width_invariant s c d r k n a i w x ms =
+    resolving s c d r k n a i x ∧ width_covers s d ms w ∧ lower_read s d r k ms ∧
+      variables s ≤ Array.length ms ∧ two_watches s d x
+
+/// At the end of a scan, choosing the current clause preserves
+/// the guarantee on the candidate's first two watches.
+lemma counted_choice:
+  assumes kept: trail_invariant s
+      and fit: clauses_fit (arena s) (variables s)
+      and conflict: conflicting (values s) (arena s) c
+      and before: width_invariant s c d r k n a i w x ms
+      and past: n ≤ k
+      and pending: 2 ≤ p
+    shows two_watches s d (if p + w + 1 == a then r else x)
+proof (cases (p + w + 1 = a))
+  case True
+  have current: resolving s c d r k n a i x
+      and covered: width_covers s d ms w
+      and read: lower_read s d r k ms
+      and room: variables s ≤ Array.length ms
+    using before
+    by (auto simp: width_invariant.def)
+  have enough: 2 ≤ length highs
+      if listed: false_literals (Arena.size (arena s) r) s d r 0 [] [] = (highs, rest)
+      for highs rest
+    by (rule candidate_watches[OF kept fit conflict current covered read room past
+      pending True listed])
+  show ?thesis
+    using enough True
+    by (simp add: two_watches.def)
+next
+  case False
+  have different: (p + w + 1 == a) = False
+    using False
+    by (cases a; simp)
+  show ?thesis
+    using before different
+    by (simp add: width_invariant.def)
+qed
+
+/// Reading a literal advances the position and, unless it is a root
+/// literal, increases the count above the root. Depending on its
+/// mark and level the width either stays the same or increases by one.
+lemma counted_read:
+  assumes before: width_invariant s c d r k n a i w x ms
+      and inside: k < n
+      and name: v = variable (Arena.literal (arena s) r k)
+    shows (level_of s v = 0 ⇒ width_invariant s c d r (Suc k) n a i w x ms) ∧
+      (level_of s v ≠ 0 ⇒ has (mark_of ms v) seen = True ⇒
+        width_invariant s c d r (Suc k) n (Suc a) i w x ms) ∧
+      (level_of s v ≠ 0 ⇒ level_of s v = d ⇒
+        width_invariant s c d r (Suc k) n (Suc a) i w x (Array.set ms v seen)) ∧
+      (level_of s v ≠ 0 ⇒
+        width_invariant s c d r (Suc k) n (Suc a) i (Suc w) x (Array.set ms v seen))
+proof -
+  have current: resolving s c d r k n a i x
+      and covered: width_covers s d ms w
+      and read: lower_read s d r k ms
+    using before
+    by (auto simp: width_invariant.def)
+  have sum: a + above_root (n - k) s r k = above_root n s r 0
+    using current
+    by (simp add: resolving.def)
+  have step: above_root (n - k) s r k =
+      (if level_of s v == 0 then above_root (n - Suc k) s r (Suc k)
+       else Suc (above_root (n - Suc k) s r (Suc k)))
+    using above_root_step[OF inside, of s r] name
+    by simp
+  have skip: lower_read s d r (Suc k) ms
+      if test: level_of s v = 0 ∨ has (mark_of ms v) seen = True
+    by (rule lower_read_skip[OF read name test])
+  have marked: lower_read s d r (Suc k) (Array.set ms v seen)
+    by (rule lower_read_set[OF read name])
+  show ?thesis
+  proof (cases (level_of s v = 0))
+    case True
+    have a + above_root (n - Suc k) s r (Suc k) = above_root n s r 0
+      using sum step True
+      by (simp; omega)
+    then show ?thesis
+      using before True skip
+      by (auto simp: width_invariant.def resolving.def)
+  next
+    case False
+    have Suc a + above_root (n - Suc k) s r (Suc k) = above_root n s r 0
+      using sum step False
+      by (simp; omega)
+    then have next_clause: resolving s c d r (Suc k) n (Suc a) i x
+      using current
+      by (simp add: resolving.def)
+    have same: level_of s v = d ⇒ width_covers s d (Array.set ms v seen) w
+      by (intro; rule width_current[OF covered]; assumption)
+    have added: width_covers s d (Array.set ms v seen) (Suc w)
+      by (rule width_insert[OF covered])
+    show ?thesis
+      using next_clause False skip marked same added before
+      by (auto simp: width_invariant.def)
+  qed
+qed
+
+/// Starting a reason clause leaves the count of marked lower
+/// variables unchanged. Its first literal has yet to be visited.
+lemma counted_reason:
+  assumes kept: trail_invariant s
+      and fit: clauses_fit (arena s) (variables s)
+      and conflict: conflicting (values s) (arena s) c
+      and before: width_invariant s c d r k n a i w x ms
+      and past: n ≤ k
+      and pending: 2 ≤ p
+      and nonzero: i ≠ 0
+      and level: level_of s (variable (trail_at s (i - 1))) = d
+      and cause: z = reason_of s (variable (trail_at s (i - 1)))
+      and real: 2 ≤ z
+    shows width_invariant s c d z 0 (Arena.size (arena s) z) 0 (i - 1) w
+      (if p + w + 1 == a then r else x) ms
+proof -
+  let ?found = if p + w + 1 == a then r else x
+  have current: resolving s c d r k n a i x
+      and covered: width_covers s d ms w
+      and room: variables s ≤ Array.length ms
+    using before
+    by (auto simp: width_invariant.def)
+  have test: (k <? n) = False
+    using past
+    by simp
+  have found: ?found = 0 ∨ strengthenable s c d ?found
+    by (rule resolving_subsumed[OF current test pending])
+  have position: i - 1 < assigned s
+      and bound: i - 1 ≤ assigned s
+    using current nonzero
+    by (simp add: resolving.def; omega)
+  have reason: reason_at_level s d z
+    using position level cause real
+    by (auto simp: reason_at_level.def)
+  have started: resolving s c d z 0 (Arena.size (arena s) z) 0 (i - 1) ?found
+    using found bound reason
+    by (simp add: resolving.def)
+  show ?thesis
+    using started covered room counted_choice[OF kept fit conflict before past pending]
+    by (simp add: width_invariant.def lower_read.def)
+qed
+
+/// Reading one clause entry sends the updated width and marks
+/// together to the next recursive call.
+lemma resolve_width_read:
+  assumes before: width_invariant s c d r k n a i w x0 ms
+      and inside: k < n
+      and later: ∀r' k' n' a' i' p' w' g' l' x' ms' ts' sts' cs' fs'.
+        width_invariant s c d r' k' n' a' i' w' x' ms' ⇒
+        resolve e d stamp (arena s) (levels s) (reasons s) (positions s) (trail s) r' k' n' a' i'
+          p' w' g' l' x' ms' ts' sts' cs' fs' = (m, t, st, cn, f, ls, u, g, x, need) ⇒
+        two_watches s d x
+      and result: resolve (Suc e) d stamp (arena s) (levels s) (reasons s) (positions s) (trail s)
+        r k n a i p w gl l x0 ms ts sts cs fs = (m, t, st, cn, f, ls, u, g, x, need)
+    shows two_watches s d x
+proof -
+  let ?v = variable (Arena.literal (arena s) r k)
+  let ?lv = default 0 (Array.get (levels s) ?v)
+  have name: ?v = variable (Arena.literal (arena s) r k)
+    by simp
+  have choices: (?lv = 0 ⇒ width_invariant s c d r (Suc k) n a i w x0 ms) ∧
+      (?lv ≠ 0 ⇒ has (mark_of ms ?v) seen = True ⇒
+        width_invariant s c d r (Suc k) n (Suc a) i w x0 ms) ∧
+      (?lv ≠ 0 ⇒ ?lv = d ⇒
+        width_invariant s c d r (Suc k) n (Suc a) i w x0 (Array.set ms ?v seen)) ∧
+      (?lv ≠ 0 ⇒ width_invariant s c d r (Suc k) n (Suc a) i (Suc w) x0 (Array.set ms ?v seen))
+    using counted_read[OF before inside name]
+    by (auto simp: level_of.def)
+  have test: (k <? n) = True
+    using inside
+    by simp
+  show ?thesis
+  proof (cases (?lv = 0))
+    case True
+    have advance: width_invariant s c d r (Suc k) n a i w x0 ms
+      using choices True
+      by auto
+    have called: resolve e d stamp (arena s) (levels s) (reasons s) (positions s) (trail s)
+        r (Suc k) n a i p w gl l x0 ms ts sts cs fs =
+        (m, t, st, cn, f, ls, u, g, x, need)
+      using result True test
+      by simp
+    show ?thesis
+      using later advance called
+      by blast
+  next
+    case False
+    have raised: ?lv ≠ 0
+      using False
+      by simp
+    show ?thesis
+    proof (cases (has (mark_of ms ?v) seen))
+      case True
+      have advance: width_invariant s c d r (Suc k) n (Suc a) i w x0 ms
+        using choices raised True
+        by auto
+      have called: resolve e d stamp (arena s) (levels s) (reasons s) (positions s) (trail s)
+          r (Suc k) n (Suc a) i p w gl l x0 ms ts sts cs fs =
+          (m, t, st, cn, f, ls, u, g, x, need)
+        using result raised True test
+        by simp
+      show ?thesis
+        using later advance called
+        by blast
+    next
+      case False
+      have fresh: has (mark_of ms ?v) seen = False
+        using False
+        by simp
+      show ?thesis
+      proof (cases (?lv = d))
+        case True
+        have positive: d ≠ 0
+          using raised True
+          by auto
+        have advance: width_invariant s c d r (Suc k) n (Suc a) i w x0 (Array.set ms ?v seen)
+          using choices raised True
+          by auto
+        have called: resolve e d stamp (arena s) (levels s) (reasons s) (positions s) (trail s)
+            r (Suc k) n (Suc a) i (Suc p) w gl l x0 (Array.set ms ?v seen)
+            (Vector.push ts ?v) sts cs fs =
+            (m, t, st, cn, f, ls, u, g, x, need)
+          using result positive fresh True test
+          by simp
+        show ?thesis
+          using later advance called
+          by blast
+      next
+        case False
+        have advance: width_invariant s c d r (Suc k) n (Suc a) i (Suc w) x0 (Array.set ms ?v seen)
+          using choices raised
+          by auto
+        have onward: ∀p' g' l' ts' sts' cs' fs'.
+            resolve e d stamp (arena s) (levels s) (reasons s) (positions s) (trail s)
+              r (Suc k) n (Suc a) i p' (Suc w) g' l' x0 (Array.set ms ?v seen) ts' sts' cs' fs' =
+              (m, t, st, cn, f, ls, u, g, x, need) ⇒ two_watches s d x
+          using later advance
+          by blast
+        show ?thesis
+          using onward result raised fresh False test
+          by (cases (default 0 (Array.get sts ?lv) = stamp)) (simp; blast)
+      qed
+    qed
+  qed
+qed
+
+/// Walking down the trail either leaves the candidate unchanged or
+/// selects a fully scanned clause before following the next reason.
+lemma resolve_width_walk:
+  assumes kept: trail_invariant s
+      and fit: clauses_fit (arena s) (variables s)
+      and conflict: conflicting (values s) (arena s) c
+      and before: width_invariant s c d r k n a i w x0 ms
+      and past: n ≤ k
+      and later: ∀r' k' n' a' i' p' w' g' l' x' ms' ts' sts' cs' fs'.
+        width_invariant s c d r' k' n' a' i' w' x' ms' ⇒
+        resolve e d stamp (arena s) (levels s) (reasons s) (positions s) (trail s) r' k' n' a' i'
+          p' w' g' l' x' ms' ts' sts' cs' fs' = (m, t, st, cn, f, ls, u, g, x, need) ⇒
+        two_watches s d x
+      and result: resolve (Suc e) d stamp (arena s) (levels s) (reasons s) (positions s) (trail s)
+        r k n a i p w gl l x0 ms ts sts cs fs = (m, t, st, cn, f, ls, u, g, x, need)
+    shows two_watches s d x
+proof -
+  let ?v = variable (default 0 (Array.get (trail s) (i - 1)))
+  let ?z = default 0 (Array.get (reasons s) ?v)
+  let ?lv = default 0 (Array.get (levels s) ?v)
+  let ?found = if p + w + 1 == a then r else x0
+  have test: (k <? n) = False
+    using past
+    by simp
+  have previous: two_watches s d x0
+    using before
+    by (simp add: width_invariant.def)
+  show ?thesis
+  proof (cases (i = 0))
+    case True
+    show ?thesis
+      using result test True previous
+      by simp
+  next
+    case False
+    have nonzero: i ≠ 0
+      using False
+      by simp
+    show ?thesis
+    proof (cases (has (mark_of ms ?v) seen && ?lv == d))
+      case False
+      have back: width_invariant s c d r k n a (i - 1) w x0 ms
+        using before
+        by (simp add: width_invariant.def resolving.def; omega)
+      show ?thesis
+        using later back nonzero False test result
+        by (simp; blast)
+    next
+      case True
+      have current: has (mark_of ms ?v) seen = True
+          and level: ?lv = d
+        using True
+        by auto
+      show ?thesis
+      proof (cases (2 ≤ p))
+        case False
+        have p = 0 ∨ p = 1
+          using False
+          by omega
+        then show ?thesis
+          using result test nonzero current level previous
+          by auto
+      next
+        case True
+        have two: 2 ≤ p
+            and pending: p ≠ 0 ∧ p ≠ 1
+          using True
+          by omega
+        have selected: two_watches s d ?found
+          by (rule counted_choice[OF kept fit conflict before past two])
+        show ?thesis
+        proof (cases (2 ≤ ?z))
+          case False
+          have ?z = 0 ∨ ?z = 1
+            using False
+            by omega
+          then show ?thesis
+            using result test nonzero current level pending selected
+            by auto
+        next
+          case True
+          have nontrivial: ?z ≠ 0 ∧ ?z ≠ 1
+              and real: 2 ≤ ?z
+            using True
+            by omega
+          have cause: ?z = reason_of s (variable (trail_at s (i - 1)))
+              and high: level_of s (variable (trail_at s (i - 1))) = d
+            using level
+            by (simp add: level_of.def trail_at.def reason_of.def)
+          have advance: width_invariant s c d ?z 0 (Arena.size (arena s) ?z) 0 (i - 1) w ?found ms
+            by (rule counted_reason[OF kept fit conflict before past two nonzero high cause real])
+          have called: resolve e d stamp (arena s) (levels s) (reasons s) (positions s) (trail s)
+              ?z 0 (Arena.size (arena s) ?z) 0 (i - 1) (p - 1) w gl l ?found ms ts sts cs fs =
+              (m, t, st, cn, f, ls, u, g, x, need)
+            using result test nonzero current level pending nontrivial
+            by simp
+          show ?thesis
+            using later advance called
+            by blast
+        qed
+      qed
+    qed
+  qed
+qed
+
+/// The resolution loop only selects candidates whose two watches
+/// both lie at the conflict level after strengthening.
+theorem resolve_width:
+  assumes kept: trail_invariant s
+      and fit: clauses_fit (arena s) (variables s)
+      and conflict: conflicting (values s) (arena s) c
+      and before: width_invariant s c d r k n a i w x0 ms
+      and result: resolve e d stamp (arena s) (levels s) (reasons s) (positions s) (trail s)
+        r k n a i p w gl l x0 ms ts sts cs fs = (m, t, st, cn, f, ls, u, g, x, need)
+    shows two_watches s d x
+using before result
+proof (induct e arbitrary: r k n a i p w gl l x0 ms ts sts cs fs)
+  case (Zero r1 k1 n1 a1 i1 p1 w1 g1 l1 x1 ms1 ts1 sts1 cs1 fs1)
+  then show ?case
+    by (auto simp: width_invariant.def)
+next
+  case (Suc e1 r1 k1 n1 a1 i1 p1 w1 g1 l1 x1 ms1 ts1 sts1 cs1 fs1)
+  have valid: width_invariant s c d r1 k1 n1 a1 i1 w1 x1 ms1
+    using Suc.prems
+    by simp
+  have run: resolve (Suc e1) d stamp (arena s) (levels s) (reasons s) (positions s)
+      (trail s) r1 k1 n1 a1 i1 p1 w1 g1 l1 x1 ms1 ts1 sts1 cs1 fs1 =
+      (m, t, st, cn, f, ls, u, g, x, need)
+    using Suc.prems
+    by simp
+  have later: ∀r' k' n' a' i' p' w' g' l' x' ms' ts' sts' cs' fs'.
+      width_invariant s c d r' k' n' a' i' w' x' ms' ⇒
+      resolve e1 d stamp (arena s) (levels s) (reasons s) (positions s) (trail s) r' k' n' a' i'
+        p' w' g' l' x' ms' ts' sts' cs' fs' = (m, t, st, cn, f, ls, u, g, x, need) ⇒
+      two_watches s d x
+    using Suc.IH
+    by blast
+  show ?case
+  proof (cases (k1 < n1))
+    case True
+    show ?thesis
+      by (rule resolve_width_read[OF valid True later run])
+  next
+    case False
+    have past: n1 ≤ k1
+      using False
+      by omega
+    show ?thesis
+      by (rule resolve_width_walk[OF kept fit conflict valid past later run])
+  qed
+qed
+
+/// Starting from clear marks, any reason chosen by first-UIP
+/// analysis has two false literals at the current level.
+theorem analyse_width:
+  assumes kept: trail_invariant s
+      and fit: clauses_fit (arena s) (variables s)
+      and conflict: conflicting (values s) (arena s) c
+      and room: variables s ≤ Array.length (marks s)
+      and clear: ∀v. has (mark_of (marks s) v) seen = False
+      and analysed: analyse s c = (t, ls, g, x, need)
+    shows two_watches s (level s) x
+proof -
+  let ?fuel = assigned s + Arena.limit (arena s) + 2
+  obtain ms' ts' sts' cs' fs' ls' u' g' x' need' where
+      run: resolve ?fuel (level s) (Suc (conflicts (counts s))) (arena s) (levels s) (reasons s)
+        (positions s) (trail s) c 0 (Arena.size (arena s) c) 0 (assigned s) 0 0 1 [] 0 (marks s)
+        (touched s) (level_stamps s) (level_counts s) (level_firsts s) =
+        (ms', ts', sts', cs', fs', ls', u', g', x', need')
+    by (rule resolve_outcome)
+  have empty: width_covers s (level s) (marks s) 0
+    by (simp only: width_covers.def; witness ([]); simp add: clear)
+  have start: width_invariant s c (level s) c 0 (Arena.size (arena s) c) 0 (assigned s) 0 0
+      (marks s)
+    using empty room
+    by (simp add: width_invariant.def resolving.def lower_read.def two_watches.def)
+  have x' = x
+    using analysed analyse_result[OF run]
+    by simp
+  then show ?thesis
+    using resolve_width[OF kept fit conflict start run]
+    by simp
+qed
+
+/// A strengthened clause offers a false watch at the conflict level
+/// distinct from any proposed asserting variable. This watch becomes
+/// unassigned when search returns to a lower level.
+theorem strengthening_other_watch:
+    fixes v : ℕ
+  assumes agree: values_agree s
+      and selected: two_watches s (level s) r
+      and strengthened: strengthening s c r = (t, ls, hs)
+      and unique: distinct ls
+      and present: ls ≠ []
+    shows ∃l ← take 2 ls. value s l = Fails ∧ level_of s (variable l) = level s ∧ variable l ≠ v
+proof -
+  let ?scan = false_literals (Arena.size (arena s) r) s (level s) r 0 [] []
+  obtain highs rest where listed: ?scan = (highs, rest)
+    by (cases ?scan) auto
+  have nonzero: r ≠ 0
+      and split: ls = highs ++ rest
+    using strengthening_literals[OF strengthened] listed present
+    by auto
+  have two: 2 ≤ length highs
+    using selected listed nonzero
+    by (auto simp: two_watches.def)
+  obtain x xs where first: highs = x # xs
+    using two
+    by (cases highs) auto
+  obtain y ys where second: xs = y # ys
+    using two first
+    by (cases xs) auto
+  have shape: ls = x # y # (ys ++ rest)
+    using split first second
+    by simp
+  have failed: ∀l. l ∈ ls ⇒ value s l = Fails
+    using false_literals_fail[OF listed] split
+    by simp
+  have current: ∀l. l ∈ highs ⇒ level_of s (variable l) = level s
+    using false_literals_levels[OF listed]
+    by simp
+  have different: variable x ≠ variable y
+    using false_variables_distinct[OF agree unique failed] shape
+    by auto
+  show ?thesis
+    using shape first second failed current different
+    by (cases (variable x = v)) (auto simp: any_member)
+qed

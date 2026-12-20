@@ -1,0 +1,285 @@
+/// The settings, constants and heads of the elaboration of SMT-LIB terms.
+///
+/// Terms are elaborated under a [`setting`]: the bytes of the script, its
+/// theory symbols and the reserved words of terms ([`reserved_words`]) by
+/// name, and the sort of the numerals of its logic. A constant is the node
+/// of its literal ([`constant_node`]): a numeral at the sort of numerals, a
+/// decimal at the reals, a hexadecimal or binary literal at the bit-vectors
+/// of four or one bits per digit, and a string literal at the strings.
+///
+/// The head of an application, the operator it applies, is resolved before
+/// its arguments are elaborated ([`resolve_head`]): a declared function,
+/// datatype constructor or selector, a definition with parameters, a theory
+/// symbol, possibly indexed as `(_ name i…)` with numeral indices, the
+/// tester `(_ is C)` of a constructor `C`, or the constant arrays
+/// `(as const S)` of an array sort `S`. Names are resolved in the frame of
+/// the term (`Logic.SMT.SMTLIB.Elaboration.Scope.resolve_in`), so that the
+/// body of a definition sees only its parameters and the global names.
+///
+/// A constructor, selector or tester of a parametric datatype is
+/// overloaded: it has a signature in each instance of the datatype
+/// ([`OverloadedHead`]). The sorts of its arguments choose among them once
+/// they are elaborated, and `(as f S)` keeps those of the result sort `S`
+/// ([`qualified_head`]), as a nullary constructor such as
+/// `(as nil (List Int))` needs when the datatype has several instances.
+/// Before a command runs, the sorts that its qualified identifiers and the
+/// variables of its quantifiers write are given instances
+/// ([`instantiate_qualified`]), so that a term may write `(List Int)`
+/// though no earlier command has.
+theory Logic.SMT.SMTLIB.Elaboration.Terms.Basic where
+
+import Arithmetic.Integer.Order as IntegerOrder
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+import Data.Hash.Basic
+open import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.Sum.Basic as Sum
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Scope
+open import Logic.SMT.SMTLIB.Elaboration.Sorts
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Bits
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Resolution
+open import Logic.SMT.SMTLIB.Elaboration.Symbols.Text
+open import Logic.SMT.SMTLIB.SExpression
+import Logic.SMT.SMTLIB.Token as Token
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Settings.
+section Settings
+
+/// The reserved words that begin compound terms other than applications.
+data reserved
+  /// `let`, which binds variables over a body.
+  = LetWord
+  /// `!`, which annotates a term.
+  | AnnotationWord
+  /// `_`, which begins an indexed identifier.
+  | IndexWord
+  /// `as`, which qualifies an identifier by a sort.
+  | AsWord
+  /// `match`, which takes a value of a datatype apart.
+  | MatchWord
+  /// `forall`, `exists` and `lambda`, the binders that are outside the
+  /// fragment within a term.
+  | BinderWord
+  deriving eq
+
+/// The reserved words of terms by name.
+def reserved_words : list (list ℕ × reserved) where
+  reserved_words =
+    [(word "let", LetWord); (word "!", AnnotationWord); (word "_", IndexWord); (word "as", AsWord);
+     (word "match", MatchWord); (word "forall", BinderWord); (word "exists", BinderWord);
+     (word "lambda", BinderWord)]
+
+/// The setting of the elaboration of the terms of a script.
+structure setting = Setting
+  /// The bytes of the script.
+  script : Bytes.bytes,
+  /// The theory symbols by name.
+  vocabulary : hash_map (list ℕ) theory_symbol,
+  /// The reserved words of terms by name.
+  reserved_table : hash_map (list ℕ) reserved,
+  /// The sort of numerals in the script's logic.
+  numerals : sort
+
+/// The setting of a script whose numerals have the given sort.
+def setting_of : Bytes.bytes → sort → setting where
+  setting_of b s = Setting b theory_symbol_table (HashMap.of_list reserved_words) s
+
+/// The reserved word an s-expression is, if it is a simple symbol spelling
+/// one; a quoted symbol never is.
+def reserved_of : setting → sexpr → maybe reserved where
+  reserved_of g e =
+    (case e of
+       Atom l ⇒
+         (case Token.token l of
+            Token.Symbol i n ⇒ HashMap.lookup (reserved_table g) (Bytes.slice (script g) i n)
+          | _ ⇒ Nothing)
+     | Compound o es ⇒ Nothing)
+
+/// Constants.
+section Constants
+
+/// The node of the numeral $m / 10^k$ at a sort.
+def numeral_node : table → sort → ℕ → ℕ → table × ℕ where
+  numeral_node t s m k =
+    make_node t (Numeral (fraction (IntegerOrder.of_nat m, 10 ^ k - 1))) [] s
+
+/// The node of the literal a token writes, if it writes one.
+def constant_node : setting → table → Token.token → maybe (table × ℕ) where
+  constant_node g t a =
+    (case a of
+       Token.Numeral n ⇒ Just (numeral_node t (numerals g) n 0)
+     | Token.Decimal m k ⇒ Just (numeral_node t Real m k)
+     | Token.Hexadecimal v d ⇒ Just (bit_vector_literal t (4 ⋅ d) v)
+     | Token.Binary v d ⇒ Just (bit_vector_literal t d v)
+     | Token.String i n ⇒ Just (string_literal t (Token.string_codes (script g) i n))
+     | _ ⇒ Nothing)
+
+/// Heads.
+section Heads
+
+/// The operator of an application.
+data head
+  /// A theory symbol.
+  = TheoryHead theory_symbol
+  /// A declared symbol: the operator of an uninterpreted function, or of a
+  /// datatype constructor, selector or tester, with its argument sorts and
+  /// result sort.
+  | DeclaredHead operator (list sort) sort
+  /// A definition with the given parameters, result sort and body.
+  | DefinitionHead (list (list ℕ × sort)) sort sexpr
+  /// The constant arrays of the given sort.
+  | ConstantArrayHead sort
+  /// An overloaded symbol, with the operator, argument sorts and result sort
+  /// of each of its signatures, among which the sorts of its arguments
+  /// choose.
+  | OverloadedHead (list (operator × list sort × sort))
+
+/// The numerals of the indices of an indexed identifier, if every index is
+/// a numeral.
+fun numeral_indices : list sexpr → maybe (list ℕ) where
+  numeral_indices [] = Just [] |
+  numeral_indices (e # es) =
+    (case (e, numeral_indices es) of
+       (Atom l, Just ns) ⇒ (case Token.token l of Token.Numeral n ⇒ Just (n # ns) | _ ⇒ Nothing)
+     | _ ⇒ Nothing)
+
+/// The head a name denotes in the frame `k` of a scope, at offset `o`: a
+/// declared symbol or definition bound in the scope, or else a theory
+/// symbol.
+def named_head : setting → scope → ℕ → ℕ → list ℕ → elaboration_error + head where
+  named_head g s k o x =
+    (case resolve_in s k x of
+       Just (Declared f ss r) ⇒ Inr (DeclaredHead f ss r)
+     | Just (Defined ps r body) ⇒ Inr (DefinitionHead ps r body)
+     | Just (Overloaded es) ⇒ Inr (OverloadedHead es)
+     | Just _ ⇒ Inl (IllSorted o)
+     | Nothing ⇒
+         (case HashMap.lookup (vocabulary g) x of
+            Just y ⇒ Inr (TheoryHead y)
+          | Nothing ⇒ Inl (UnknownSymbol o)))
+
+/// The testers of the constructors among the signatures of an overloaded
+/// symbol: each tests a value of the constructor's datatype.
+def overloaded_testers : list (operator × list sort × sort) →
+    list (operator × list sort × sort) where
+  overloaded_testers es =
+    (let tester = (λ(f, _, r). (case f of Constructor c ⇒ [(Tester c, [r], Boolean)] | _ ⇒ [])) in
+     concat (List.map tester es))
+
+/// The head of the tester `(_ is C)` at offset `o` in the frame `k` of a
+/// scope, given the s-expressions after `is`: the test for the datatype
+/// constructor `C`, or for each of its instances if it is overloaded.
+def tester_head : setting → scope → ℕ → ℕ → list sexpr → elaboration_error + head where
+  tester_head g s k o rest =
+    (case rest of
+       [Atom l] ⇒
+         (case symbol_name_of (script g) (Token.token l) of
+            Just x ⇒
+              (case resolve_in s k x of
+                 Just (Declared (Constructor c) _ r) ⇒ Inr (DeclaredHead (Tester c) [r] Boolean)
+               | Just (Overloaded es) ⇒ Inr (OverloadedHead (overloaded_testers es))
+               | Just _ ⇒ Inl (IllSorted (Token.offset l))
+               | Nothing ⇒ Inl (UnknownSymbol (Token.offset l)))
+          | Nothing ⇒ Inl (Malformed (Token.offset l)))
+     | _ ⇒ Inl (Malformed o))
+
+/// The head `h` qualified as `(as … S)` by the sort expression `e`: an
+/// overloaded symbol keeps the signatures whose result sort is `S`, and
+/// any other head only restates its sort, which elaboration does not need.
+def qualified_head : Bytes.bytes → scope → sexpr → head → elaboration_error + head where
+  qualified_head b s e h =
+    (case h of
+       OverloadedHead es ⇒
+         Sum.map identity (λa. OverloadedHead (filter (λ(_, _, r). r == a) es))
+           (elaborate_sort b s e)
+     | _ ⇒ Inr h)
+
+/// The head an identifier denotes in the frame `k` of a scope: a name, an
+/// indexed identifier `(_ name i…)` or tester `(_ is C)`, or a qualified
+/// identifier `(as f S)`, whose sort selects the constant arrays
+/// `(as const S)` and otherwise qualifies the head of `f`
+/// ([`qualified_head`]).
+def resolve_head : setting → scope → ℕ → sexpr → elaboration_error + head where
+  resolve_head g s k e =
+    (let b = script g in
+     case e of
+       Atom l ⇒
+         (case symbol_name_of b (Token.token l) of
+            Just x ⇒ named_head g s k (Token.offset l) x
+          | Nothing ⇒ Inl (Malformed (Token.offset l)))
+     | Compound o es ⇒
+         (case es of
+            u # Atom n # rest ⇒
+              (case (reserved_of g u, symbol_name_of b (Token.token n)) of
+                 (Just IndexWord, Just x) ⇒
+                   (if x == word "is" then tester_head g s k o rest
+                    else
+                      (case numeral_indices rest of
+                         Just indices ⇒
+                           (case indexed_theory_symbol x indices of
+                              Just y ⇒ Inr (TheoryHead y)
+                            | Nothing ⇒ Inl (UnknownSymbol o))
+                       | Nothing ⇒ Inl (Unsupported o)))
+               | (Just AsWord, Just x) ⇒
+                   (case rest of
+                      [sort_expression] ⇒
+                        (if Token.is_word b (Token.token n) (word "const") then
+                           Sum.map identity ConstantArrayHead (elaborate_sort b s sort_expression)
+                         else
+                           Sum.bind (named_head g s k (Token.offset n) x)
+                             (qualified_head b s sort_expression))
+                    | _ ⇒ Inl (Malformed o))
+               | _ ⇒ Inl (Malformed o))
+          | _ ⇒ Inl (Malformed o)))
+
+/// Qualified sorts.
+section Qualified
+
+/// The sort expressions `S` of the sorted variables `(x S)` among `es`.
+def binding_sorts : list sexpr → list sexpr where
+  binding_sorts es = concat (List.map (λe. (case e of Compound _ [_; a] ⇒ [a] | _ ⇒ [])) es)
+
+/// The sort expressions `S` of the qualified identifiers `(as f S)` and of
+/// the variables `(x S)` of quantifiers among the s-expressions `es` and
+/// within them, in order, after those of `found`, which are in reverse,
+/// visiting at most `fuel` s-expressions.
+fun qualified_sorts : setting → ℕ → list sexpr → list sexpr → list sexpr where
+  qualified_sorts _ Zero found _ = reverse found |
+  qualified_sorts _ (Suc _) found [] = reverse found |
+  qualified_sorts g (Suc fuel) found (e # es) =
+    (case e of
+       Compound _ (u # rest) ⇒
+         (case (reserved_of g u, rest) of
+            (Just AsWord, [_; a]) ⇒ qualified_sorts g fuel (a # found) es
+          | (Just BinderWord, Compound _ bindings # body) ⇒
+              qualified_sorts g fuel (reverse (binding_sorts bindings) ++ found) (body ++ es)
+          | _ ⇒ qualified_sorts g fuel found ((u # rest) ++ es))
+     | _ ⇒ qualified_sorts g fuel found es)
+
+/// The scope in which each application of a sort constructor has a sort
+/// in the sorts that the qualified identifiers `(as f S)` and quantified
+/// variables `(x S)` among the s-expressions `es` of a command write, so
+/// that the command's terms find every sort they write. Each s-expression
+/// starts at its own byte of the script, so the script's size bounds those
+/// visited. A sort expression that denotes no sort is left for the
+/// elaboration of its term to diagnose.
+def instantiate_qualified : setting → scope → list sexpr → scope where
+  instantiate_qualified g s es =
+    (let b = script g in
+     let give = (λs' a. (case instantiate_sort b s' a of Inr (s'', _) ⇒ s'' | Inl _ ⇒ s')) in
+     foldl give s (qualified_sorts g (Suc (Bytes.size b)) [] es))

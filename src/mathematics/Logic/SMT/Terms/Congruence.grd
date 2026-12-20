@@ -1,0 +1,411 @@
+/// Congruence explanations over an SMT term table, and the soundness of
+/// their validator.
+///
+/// The E-graph of the SMT engine explains each equality it derives by a
+/// proof of [`theory@Logic.Congruence.Proof`] over the
+/// [congruence table][`congruence_table`] of the term table, whose node at
+/// each position applies the term's operator, at the term's sort, to its
+/// arguments. The validator reads that node from the term table itself
+/// ([`congruence_nodes`]), in constant time and without building the
+/// congruence table, whose map of nodes it is ([`congruence_table_get`]).
+/// An explanation justifies a clause: its hypotheses are the
+/// negations of the clause's literals, cited by position. An asserted
+/// equality atom equates its arguments, and a Boolean atom asserted or
+/// denied equates its node with truth, at position 0, or with falsity, at
+/// position 1 ([`hypothesis_equation`]); a denied equality atom is a
+/// disequation ([`hypothesis_disequation`]). The validator
+/// [`validate_congruence`] accepts an explanation whose last step concludes
+/// that truth equals falsity, or that the arguments of a denied equality
+/// atom are equal.
+///
+/// Every denotation that evaluates the term table evaluates its congruence
+/// table ([`congruence_table_evaluates`]), and in a model the equation of
+/// every true hypothesis holds ([`hypothesis_equation_holds`]); so the
+/// checker's soundness, `Logic.Congruence.Proof.check_sound`, makes every
+/// accepted clause a theory lemma of the table's semantics under any meaning
+/// of the theory operators ([`validate_congruence_sound`]). Every result
+/// holds at grade $I$.
+theory Logic.SMT.Terms.Congruence where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.List.Index
+open import Data.Map
+open import Data.Maybe.Basic
+import Data.Maybe.Equality
+import Data.Nat.Equality
+import Data.Product.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Congruence.Basic as Congruence
+import Logic.Congruence.Proof as Proof
+open import Logic.Propositional.CNF.Basic
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Semantics
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Theory
+open import Order.Linear
+
+/// The congruence table of a term table.
+section Congruence tables
+
+/// The congruence table of a term table: the node at each position applies
+/// the operator of the term there, at the term's sort, to its arguments, so
+/// that congruence identifies only applications of one operator at one sort.
+def congruence_table : table → Congruence.term_table (operator × sort) where
+  congruence_table t =
+    Array.Array
+      (tabulate (λk. Congruence.Apply (operator_of t k, sort_of t k) (arguments_of t k)) (size t))
+
+/// The node of the congruence table at a position, read from the term
+/// table: the operator of the term there, at the term's sort, applied to
+/// its arguments, and no node beyond the table.
+def congruence_nodes : table → ℕ ⇀ Congruence.node (operator × sort) where
+  congruence_nodes t k =
+    if k <? size t then Just (Congruence.Apply (operator_of t k, sort_of t k) (arguments_of t k))
+    else Nothing
+
+/// The nodes of the congruence table of a term table are those read from
+/// the term table.
+lemma congruence_table_get:
+  shows Array.get (congruence_table t) k = congruence_nodes t k
+by (cases (k <? size t)) (auto simp: congruence_nodes.def congruence_table.def true_iff nth_none_iff)
+
+/// A denotation that evaluates a term table evaluates its congruence table,
+/// with each operator at each sort meaning what the denotation applies.
+lemma congruence_table_evaluates:
+  assumes evaluation: evaluates t I
+    shows Congruence.evaluates (λf. apply I (fst f) (snd f)) (congruence_table t) (value I)
+proof -
+  have value I k = apply I (fst (Congruence.symbol n)) (snd (Congruence.symbol n))
+      (List.map (value I) (Congruence.arguments n))
+    if node: Array.get (congruence_table t) k = Just n for k n
+  proof -
+    have position: k < size t
+      using node Array.get_some_below[of (congruence_table t) k n]
+      by (simp add: congruence_table.def)
+    have n = Congruence.Apply (operator_of t k, sort_of t k) (arguments_of t k)
+      using node position
+      by (simp add: congruence_table.def)
+    then show ?thesis
+      using evaluation position
+      by (simp add: evaluates.def)
+  qed
+  then show ?thesis
+    by (simp add: Congruence.evaluates.def)
+qed
+
+/// Hypotheses of congruence explanations.
+section Hypotheses
+
+/// The two arguments of a list of exactly two.
+fun argument_pair : list ℕ → maybe (ℕ × ℕ) where
+  argument_pair [a; b] = Just (a, b) |
+  argument_pair _ = Nothing
+
+/// The arguments of an equality atom: a node of the table that applies
+/// equality to two arguments.
+def equality_arguments : table → ℕ → maybe (ℕ × ℕ) where
+  equality_arguments t p =
+    if p <? size t && operator_of t p == Equal then argument_pair (arguments_of t p)
+    else Nothing
+
+/// The equation of a hypothesis, the negation of a clause literal, by the
+/// convention of congruence explanations: an asserted equality atom equates
+/// its arguments, an asserted Boolean atom equates its node with truth and
+/// a denied Boolean atom equates its node with falsity. A denied equality
+/// atom is a disequation, and it, like a denied atom that is not a Boolean
+/// node of the table, gives the trivial equation of truth with itself, which
+/// keeps the hypotheses numbered by the clause's literals.
+fun hypothesis_equation : table → literal ℕ → ℕ × ℕ where
+  hypothesis_equation t (Positive p) =
+    (case equality_arguments t p of Just e ⇒ e | Nothing ⇒ (p, truth)) |
+  hypothesis_equation t (Negative p) =
+    (case equality_arguments t p of
+       Just e ⇒ (truth, truth)
+     | Nothing ⇒
+         if p <? size t && sort_of t p == Boolean then (p, falsity) else (truth, truth))
+
+/// The disequation of a hypothesis: a denied equality atom separates its
+/// arguments.
+fun hypothesis_disequation : table → literal ℕ → maybe (ℕ × ℕ) where
+  hypothesis_disequation t (Positive p) = Nothing |
+  hypothesis_disequation t (Negative p) = equality_arguments t p
+
+/// Whether a literal is over a node of the table.
+fun literal_within : table → literal ℕ → bool where
+  literal_within t (Positive p) = p <? size t |
+  literal_within t (Negative p) = p <? size t
+
+/// Whether every literal of a clause is over a node of the table. An
+/// extension of the table reads the hypotheses of such a clause alike.
+def clause_within : table → clause ℕ → bool where
+  clause_within t c = allb (literal_within t) c
+
+/// Whether a table holds truth at position 0 and falsity at position 1, as
+/// every table built from the empty one does.
+def anchored : table → bool where
+  anchored t =
+    falsity <? size t && operator_of t truth == Truth && arguments_of t truth == [] &&
+      operator_of t falsity == Falsity && arguments_of t falsity == []
+
+/// A list has the two arguments `a` and `b` exactly when it is `[a; b]`.
+lemma argument_pair_just [simp]:
+  shows argument_pair xs = Just (a, b) ⇔ xs = [a; b]
+by (induct xs rule: argument_pair.induct) auto
+
+/// An equality atom is an equality node of the table with two arguments.
+lemma equality_arguments_just:
+  assumes equality_arguments t p = Just (a, b)
+    shows p < size t ∧ operator_of t p = Equal ∧ arguments_of t p = [a; b]
+using assms
+by (auto simp: equality_arguments.def)
+
+/// In an anchored table, truth denotes truth and falsity denotes falsity.
+lemma anchored_values:
+  assumes models (table_theory sorting meaning t) I
+      and anchored t = True
+    shows value I truth = Proposition ⊤ ∧ value I falsity = Proposition ⊥
+proof -
+  have truth < size t
+    using assms
+    by (auto simp: anchored.def truth.def falsity.def)
+  then show ?thesis
+    using assms
+    by (auto simp: anchored.def intro: value_truth value_falsity)
+qed
+
+/// The equation of a hypothesis holds in every model in which the
+/// hypothesis does.
+lemma hypothesis_equation_holds:
+  assumes model: models (table_theory sorting meaning t) I
+      and anchors: anchored t = True
+      and hypothesis: literal_holds (holds (table_theory sorting meaning t) I) l
+      and equation: hypothesis_equation t l = (x, y)
+    shows value I x = value I y
+proof (cases l)
+  case (Positive p)
+  show ?thesis
+  proof (cases equality_arguments t p)
+    case Nothing
+    have value I p = Proposition ⊤
+      using hypothesis Positive
+      by (auto simp: table_theory.def intro: true_element)
+    then show ?thesis
+      using model anchors equation Positive Nothing anchored_values
+      by auto
+  next
+    case (Just e)
+    obtain a b where pair: e = (a, b)
+      by (cases e) auto
+    have p < size t ∧ operator_of t p = Equal ∧ arguments_of t p = [a; b]
+      using Just pair equality_arguments_just[of t p a b]
+      by simp
+    then show ?thesis
+      using model hypothesis equation Positive Just pair holds_equal
+      by auto
+  qed
+next
+  case (Negative p)
+  show ?thesis
+  proof (cases equality_arguments t p)
+    case Nothing
+    have falsity_node: falsity < size t ∧ operator_of t falsity = Falsity ∧
+        arguments_of t falsity = []
+      using anchors
+      by (auto simp: anchored.def)
+    have value I p = value I falsity if p < size t
+                                    and sort_of t p = Boolean
+      using model that hypothesis Negative falsity_node denied_iff_value_falsity
+      by auto
+    then show ?thesis
+      using equation Negative Nothing
+      by (cases (p <? size t && sort_of t p == Boolean)) auto
+  next
+    case (Just e)
+    then show ?thesis
+      using equation Negative
+      by simp
+  qed
+qed
+
+/// The disequation of a hypothesis holds in every model in which the
+/// hypothesis does.
+lemma hypothesis_disequation_holds:
+  assumes model: models (table_theory sorting meaning t) I
+      and hypothesis: literal_holds (holds (table_theory sorting meaning t) I) l
+      and disequation: hypothesis_disequation t l = Just (x, y)
+    shows value I x ≠ value I y
+proof (cases l)
+  case (Positive p)
+  then show ?thesis
+    using disequation
+    by simp
+next
+  case (Negative p)
+  have p < size t ∧ operator_of t p = Equal ∧ arguments_of t p = [x; y]
+    using disequation Negative equality_arguments_just[of t p x y]
+    by simp
+  then show ?thesis
+    using model hypothesis Negative holds_equal
+    by auto
+qed
+
+/// The validator of congruence explanations and its soundness.
+section Validation
+
+/// The equation that the last step of an explanation concludes, when every
+/// step is justified.
+def conclusion : eq σ ⇒ (ℕ ⇀ Congruence.node σ) → list (ℕ × ℕ) → list Proof.step →
+    maybe (ℕ × ℕ) where
+  conclusion symbols E steps =
+    (case Proof.replay symbols E Array.empty steps of
+       Nothing ⇒ Nothing
+     | Just proved ⇒
+         (case Array.length proved of Zero ⇒ Nothing | Suc last ⇒ Array.get proved last))
+
+/// An explanation that concludes an equation is accepted for it.
+lemma conclusion_check:
+    fixes σ : {eq}
+  assumes conclusion symbols E steps = Just (a, b)
+    shows Proof.check symbols E steps a b = True
+proof (cases Proof.replay symbols E Array.empty steps)
+  case Nothing
+  then show ?thesis
+    using assms
+    by (simp add: conclusion.def)
+next
+  case (Just proved)
+  then show ?thesis
+    using assms
+    by (cases Array.length proved) (auto simp: conclusion.def Proof.check.def)
+qed
+
+/// An explanation that concludes an equation under some nodes concludes it
+/// under more ([`Logic.Congruence.Proof.replay_submap`]).
+lemma conclusion_submap:
+    fixes σ : {eq}
+  assumes within: symbols ⊆ₘ symbols'
+      and concluded: conclusion symbols E steps = Just e
+    shows conclusion symbols' E steps = Just e
+proof -
+  obtain proved where replayed: Proof.replay symbols E Array.empty steps = Just proved
+    using concluded
+    by (cases Proof.replay symbols E Array.empty steps) (auto simp: conclusion.def)
+  show ?thesis
+    using concluded replayed Proof.replay_submap[OF within replayed]
+    by (simp add: conclusion.def)
+qed
+
+/// Accept a congruence explanation of a clause over an anchored table. The
+/// hypotheses are the negations of the clause's literals, and the steps cite
+/// their equations by position. The explanation is accepted when its last
+/// step concludes that truth equals falsity, or that the arguments of a
+/// denied equality atom among the hypotheses are equal. The steps read the
+/// nodes of the congruence table from the term table
+/// ([`congruence_nodes`]), so the validator takes time linear in the clause
+/// and the explanation.
+def validate_congruence : table → clause ℕ → list Proof.step → bool where
+  validate_congruence t c steps =
+    let hypotheses = List.map negate_literal c in
+    anchored t &&
+      (case conclusion (congruence_nodes t) (List.map (hypothesis_equation t) hypotheses) steps of
+         Nothing ⇒ False
+       | Just e ⇒
+           e == (truth, falsity) || anyb (λl. hypothesis_disequation t l == Just e) hypotheses)
+
+/// An accepted explanation concludes that truth equals falsity, or that the
+/// arguments of a denied equality atom among its hypotheses are equal.
+lemma validate_congruence_target:
+  assumes validate_congruence t c steps = True
+    shows anchored t = True ∧
+      ∃e. conclusion (congruence_nodes t)
+            (List.map (hypothesis_equation t) (List.map negate_literal c)) steps = Just e ∧
+        (e = (truth, falsity) ∨
+         ∃l. l ∈ List.map negate_literal c ∧ hypothesis_disequation t l = Just e)
+using assms
+by (auto simp: validate_congruence.def let_in.def true_iff anyb_member)
+
+/// An explanation that concludes, over an anchored table, that truth equals
+/// falsity, or that the arguments of a denied equality atom among its
+/// hypotheses are equal, is accepted.
+lemma validate_congruence_intro:
+  assumes anchors: anchored t = True
+      and concluded: conclusion (congruence_nodes t)
+          (List.map (hypothesis_equation t) (List.map negate_literal c)) steps = Just e
+      and target: e = (truth, falsity) ∨
+          ∃l. l ∈ List.map negate_literal c ∧ hypothesis_disequation t l = Just e
+    shows validate_congruence t c steps = True
+using anchors concluded target
+by (auto simp: validate_congruence.def let_in.def true_iff anyb_member)
+
+/// An accepted explanation refutes its hypotheses: no model satisfies them.
+/// The hypotheses' equations hold in a model, so congruence, which the
+/// table's evaluation respects, makes the two sides of the conclusion equal;
+/// but truth and falsity denote different propositions, and a denied
+/// equality atom separates its arguments.
+lemma validate_congruence_refutes:
+  assumes accepted: validate_congruence t c steps = True
+      and model: models (table_theory sorting meaning t) I
+      and hypotheses: conjunction_holds (holds (table_theory sorting meaning t) I)
+          (List.map negate_literal c)
+    shows ⊥
+proof -
+  define H where H = List.map negate_literal c
+  define E where E = List.map (hypothesis_equation t) H
+  obtain x y where anchors: anchored t = True
+               and concluded: conclusion (congruence_nodes t) E steps = Just (x, y)
+               and target: (x, y) = (truth, falsity) ∨
+                 (∃l. l ∈ H ∧ hypothesis_disequation t l = Just (x, y))
+    using accepted validate_congruence_target
+    by (auto simp: E_def H_def)
+  have evaluation:
+      Congruence.evaluates (λf. apply I (fst f) (snd f)) (congruence_table t) (value I)
+    using model
+    by (auto simp: table_theory.def intro: congruence_table_evaluates)
+  have equations: Congruence.satisfies (value I) E
+    using model anchors hypotheses hypothesis_equation_holds
+    by (auto simp: E_def H_def Congruence.satisfies.def conjunction_holds_iff)
+  have accepted_equation: Proof.check (congruence_nodes t) E steps x y = True
+    using concluded
+    by (rule conclusion_check)
+  have within: congruence_nodes t ⊆ₘ Array.get (congruence_table t)
+    by (auto simp: congruence_table_get)
+  have same: value I x = value I y
+    using evaluation within equations accepted_equation
+    by (rule Proof.check_sound)
+  show ?thesis
+    using target
+  proof
+    assume (x, y) = (truth, falsity)
+    then show ?thesis
+      using same model anchors anchored_values
+      by auto
+  next
+    assume ∃l. l ∈ H ∧ hypothesis_disequation t l = Just (x, y)
+    then obtain l where member: l ∈ H
+                    and separated: hypothesis_disequation t l = Just (x, y)
+      by auto
+    have literal_holds (holds (table_theory sorting meaning t) I) l
+      using hypotheses member
+      by (auto simp: H_def conjunction_holds_iff)
+    then show ?thesis
+      using model separated same hypothesis_disequation_holds
+      by auto
+  qed
+qed
+
+/// The congruence validator is sound for the semantics of every table under
+/// every sorting and every meaning of the theory operators: the clause of an
+/// accepted explanation is a theory lemma.
+theorem validate_congruence_sound:
+  shows sound_validator (table_theory sorting meaning t) (validate_congruence t)
+using validate_congruence_refutes
+by (auto simp: sound_validator.def theory_lemma.def consistent.def)

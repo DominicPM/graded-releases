@@ -1,0 +1,717 @@
+/// The steps of the OCaml module language: structures and their items,
+/// paths into modules, functors and their applications, first-class
+/// modules, the restriction of a module to a signature, recursive modules,
+/// and the linking of the compilation units of a program.
+///
+/// The steps come in the layers of
+/// [`theory@Language.OCaml.Semantics.Step.Core`]. A head step
+/// [`module_head_step`] changes only the control and the frames. An
+/// inspecting step [`module_inspecting_step`] may also read the memory, the
+/// slots of the predefined exceptions and the compilation units linked so
+/// far, as a path into a module does. An access step
+/// [`module_access_step`] is one access of the memory, allocating or
+/// initialising the block of a recursive module, and an extension step
+/// [`extension_step`] allocates the slot of a new extension constructor
+/// with the next identity of the state. The module step [`module_step`]
+/// lifts each layer to a thread in the shared state, and links a
+/// compilation unit when it returns; it starts no thread
+/// ([`module_step_forks`]) and is taken by no finished thread
+/// ([`module_step_unfinished`]). The rules are written in the notation
+/// of [`MachineNotation`] over the forms of
+/// [`theory@Language.OCaml.Syntax.Terms`], and [`ModuleStepNotation`] prints
+/// the relations of this theory in the same forms.
+///
+/// A structure evaluates its items in order, each binding the atoms it
+/// defines around the rest of its chain. An item defining components that
+/// exist at run time, values, modules and extension constructors, pushes
+/// an [`Export`] frame that adds them to the components the rest returns,
+/// when the rest is a chain of items; an item local to an expression adds
+/// none. The end of a chain returns no components, and types, module types,
+/// class types and attributes, having no run-time meaning, step to the
+/// rest. A path into a module resolves in one step, as [`resolve`] finds
+/// it, reading only components, which never change, and a module named by
+/// a path is the module that the path's value denotes. A functor evaluates to its closure, and
+/// an application, applicative or generative, evaluates the functor's body
+/// with its parameter bound to the argument. A constraint `(m : S)`
+/// restricts the module to the components that the type checker's
+/// coercion selects, and a first-class module is the module itself.
+///
+/// The modules of a `module rec` are allocated as blocks with a fixed cell
+/// left empty and bound to their names; their bodies are then evaluated in
+/// the order of the policy, each initialising its block's cell. A path
+/// that reaches a module whose cell is still empty is stuck. OCaml's type
+/// checker rejects the definitions that could do so, except that a
+/// function component of a module it accepts may be called before the
+/// module is initialised, which raises `Undefined_recursive_module` in
+/// OCaml and is stuck here.
+///
+/// A program runs its compilation units in order, each restricted to its
+/// interface when it has one and linked by its name for the units after
+/// it. Classes are evaluated by
+/// [`theory@Language.OCaml.Semantics.Step.Objects`], which fills the blocks
+/// of the classes of a `class … and …` with the [`FillBlock`] frames of
+/// this theory.
+///
+/// The module language claims the configurations its steps start from
+/// ([`module_claims`], [`module_step_claimed`]): the evaluation and
+/// combination of module expressions, paths and structure items, the
+/// definition of recursive values and modules, the binding of a structure
+/// item's definition, and returns into the frames of exporting,
+/// restriction, block filling and linking.
+theory Language.OCaml.Semantics.Step.Modules where
+
+open import Data.Boolean.Basic
+open import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Container
+open import Data.List.Deduplicate
+open import Data.List.Enumeration
+open import Data.List.Equality
+open import Data.List.Permutation
+import Data.List.Relation as Relation
+open import Data.Maybe.Basic
+open import Data.Product.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Declarations
+open import Language.OCaml.Syntax.Flags
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.Programs
+open import Language.OCaml.Syntax.References
+open import Language.OCaml.Syntax.Terms
+import Logic.Binding.Term as Named
+
+section Components
+
+/// A name space whose components exist at run time: values, modules,
+/// classes and extension constructors, but not types, module types or
+/// class types.
+fun runtime_space : name_space → prop where
+  runtime_space ValueNamespace = ⊤ |
+  runtime_space ModuleNamespace = ⊤ |
+  runtime_space ClassNamespace = ⊤ |
+  runtime_space ExtensionNamespace = ⊤ |
+  runtime_space space = ⊥
+
+/// The components `earlier` of a structure followed by the components
+/// `later` of the rest of it, a later component hiding an earlier one of
+/// the same name and name space.
+def shadow : components α → components α → components α where
+  shadow earlier later = filter (λ(key, v). notb contains key [key' | (key', w) ← later]) earlier ++ later
+
+/// The components among `cs` with the listed names, in order.
+def selected_components : list component_name → components α → components α where
+  selected_components keys cs = filter (λ(key, v). contains key keys) cs
+
+/// `opened cs keys xs binding`: opening a module with the components `cs`
+/// binds each atom of `xs` to the component of the corresponding name in
+/// `keys`, giving `binding`. An atom naming a type, a module type or a
+/// class type is left unbound, since it has no value.
+inductive opened : components α → list component_name → list α → environment α → prop where
+  opened cs [] [] [] |
+  runtime_space space ⇒ lookup (text, space) cs = Just v ⇒ opened cs keys xs binding ⇒
+    opened cs ((text, space) # keys) (x # xs) ((x, v) # binding) |
+  ¬runtime_space space ⇒ opened cs keys xs binding ⇒ opened cs ((text, space) # keys) (x # xs) binding
+
+section Items
+
+/// A chain of structure items, possibly with attributes, as the rest of an
+/// item is in a structure and is not in an item local to an expression.
+inductive item_chain : term α → prop where
+  item_chain (node (Item form) ts) |
+  item_chain r ⇒ item_chain (attributed attributes r)
+
+/// `exporting r cs K K'`: the frames `K'` under which the rest `r` of an
+/// item defining the components `cs` runs: an [`Export`] frame adding them
+/// to the components the rest returns, when the rest is a chain of items,
+/// or the frames `K` alone, when the rest is the expression of an item
+/// local to it.
+inductive exporting : term α → components α → stack α → stack α → prop where
+  item_chain r ⇒ exporting r cs K (Export cs # K) |
+  ¬item_chain r ⇒ exporting r cs K K
+
+/// `pattern_name p x text`: the pattern `p` binds the atom `x`, whose
+/// source name is `text`, as a variable or an alias.
+inductive pattern_name : term α → α → name → prop where
+  pattern_variable p x text ⇒ pattern_name p x text |
+  pattern_name (node (Pattern (AliasPattern text)) [p; Named.var x]) x text |
+  t ∈ ts ⇒ pattern_name t x text ⇒ pattern_name (node sym ts) x text
+
+/// `defined_values ps binding cs`: the bindings of the patterns `ps` of a
+/// `let` item define the values `cs` of the structure, each by the source
+/// name of its atom.
+inductive defined_values : list (term α) → environment α → components α → prop where
+  defined_values ps [] [] |
+  p ∈ ps ⇒ pattern_name p x text ⇒ defined_values ps binding cs ⇒
+    defined_values ps ((x, v) # binding) (((text, ValueNamespace), v) # cs)
+
+/// The frames under which a compilation unit with the given interface
+/// runs: a [`Restrict`] frame with its coercion, when it has one.
+fun restricting : maybe (term α × coercion) → stack α → stack α where
+  restricting Nothing K = K |
+  restricting (Just (signature, c)) K = Restrict c # K
+
+section Restriction
+
+/// `coerces M m c v v'`: restricting the module `v` by the coercion `c`
+/// gives `v'`; and `coerces_components M m selected cs cs'`: restricting
+/// the components `cs` to those `selected`, each by its own coercion, gives
+/// `cs'`, in the order of the selection.
+inductive coerces (M : machine_memory σ ν α) (m : σ) : coercion → value α → value α → prop
+    and coerces_components : component_coercions → components α → components α → prop where
+  coerces Keep v v |
+  module_value M m v = Just (ModuleComponents cs) ⇒ coerces_components selected cs cs' ⇒
+    coerces (Select selected) v (ModuleComponents cs') |
+  coerces_components [] cs [] |
+  lookup key cs = Just w ⇒ coerces c w w' ⇒ coerces_components selected cs cs' ⇒
+    coerces_components ((key, c) # selected) cs ((key, w') # cs')
+
+  /// Restriction is deterministic: a coercion restricts a module, and a
+  /// selection a list of components, in at most one way.
+  lemma coerces_functional:
+    fixes M : machine_memory σ ν α
+      and m : σ
+    shows (∀c v w. coerces M m c v w ⇒ ∀w'. coerces M m c v w' ⇒ w = w') ∧
+      ∀selected cs ds. coerces_components M m selected cs ds ⇒
+        ∀ds'. coerces_components M m selected cs ds' ⇒ ds = ds'
+  proof (induct rule: coerces.mutual_induct taking (M) (m) (λc v w. ∀w'. coerces M m c v w' ⇒ w = w')
+      (λselected cs ds. ∀ds'. coerces_components M m selected cs ds' ⇒ ds = ds'))
+    case (case1 v w')
+    show ?case
+      using case1 by (simp add: coerces.cases[of M m Keep v w'])
+  next
+    case (case2 v cs selected cs' w')
+    show ?case
+      using case2 by (auto simp: coerces.cases[of M m (Select selected) v w'])
+  next
+    case (case3 cs ds')
+    show ?case
+      using case3 by (simp add: coerces_components.cases[of M m ([]) cs ds'])
+  next
+    case (case4 key cs w c w' selected cs' ds')
+    show ?case
+      using case4 by (auto simp: coerces_components.cases[of M m ((key, c) # selected) cs ds'])
+  qed
+
+context includes MachineNotation where
+
+  /// The configuration that runs the compilation units of a program in
+  /// order under the frames `K`: each unit's implementation is evaluated,
+  /// restricted to its interface when it has one, and linked by its name;
+  /// after the last, `()` is returned. A program starts in
+  /// `running units []`.
+  fun running : program α → stack α → configuration α where
+    running [] K = ⟨Return unit_value; K⟩ |
+    running (u # units) K =
+      ⟨Evaluating (unit_implementation u) []; restricting (unit_interface u) (LinkUnit (unit_name u) units # K)⟩
+
+  section Head steps
+
+  /// `⟨c; K⟩ ⟶[module_head_step p] ⟨c'; K'⟩`: under the policy `p`, the
+  /// control `c` with the frames `K` may take a step of the module language
+  /// to `c'` with `K'`, whatever the memory and the state.
+  ///
+  /// The rules are:
+  /// - a structure evaluates its chain of items, and the end of a chain
+  ///   returns no components;
+  /// - an [`Export`] frame adds its components to those returned, hiding
+  ///   earlier ones of the same name;
+  /// - a functor returns its closure;
+  /// - a constraint evaluates its module under a [`Restrict`] frame;
+  /// - packing and unpacking a first-class module evaluate the module and
+  ///   the expression, and an item local to an expression evaluates the
+  ///   item;
+  /// - `;; e` continues with the rest once `e` is evaluated;
+  /// - a `let rec` item binds its functions and defines its other values as
+  ///   the expression does, defining the values of its names;
+  /// - an `external` item binds the primitive, with the [`result_kind`] of
+  ///   its type;
+  /// - a module binding binds the module returned;
+  /// - type definitions, the extension of a type by no more constructors,
+  ///   module type definitions, class types and floating attributes step
+  ///   to the rest;
+  /// - a `module rec` arranges its modules in the order of the policy for
+  ///   allocation, and once their blocks are allocated evaluates the first
+  ///   body into its block.
+  inductive module_head_step (p : policy α) : eq α ⇒ configuration_step α where
+    ⟨Evaluating (module_structure items) env; K⟩ ⟶[module_head_step] ⟨Evaluating items env; K⟩ |
+    ⟨Evaluating end_of_items env; K⟩ ⟶[module_head_step] ⟨Return (ModuleComponents []); K⟩ |
+    ⟨Return (ModuleComponents cs); Export earlier # K⟩ ⟶[module_head_step]
+      ⟨Return (ModuleComponents (shadow earlier cs)); K⟩ |
+    t = functor_module parameter_name signature body ∨ t = generative_functor body ⇒
+      ⟨Evaluating t env; K⟩ ⟶[module_head_step] ⟨Return (FunctorClosure (captured env t) t); K⟩ |
+    ⟨Evaluating (module_constraint c m signature) env; K⟩ ⟶[module_head_step] ⟨Evaluating m env; Restrict c # K⟩ |
+    ⟨Evaluating (pack_expression m) env; K⟩ ⟶[module_head_step] ⟨Evaluating m env; K⟩ |
+    ⟨Evaluating (unpack_module e) env; K⟩ ⟶[module_head_step] ⟨Evaluating e env; K⟩ |
+    ⟨Evaluating (local_item i) env; K⟩ ⟶[module_head_step] ⟨Evaluating i env; K⟩ |
+    ⟨Combining (evaluate_item e r) env [v]; K⟩ ⟶[module_head_step] ⟨Evaluating r env; K⟩ |
+    recursive_group xs ps es functions [] [] ⇒ binding = recursive_environment env functions [] [] [] [] ⇒
+      defined_values ps binding cs ⇒ exporting r cs K K' ⇒
+      ⟨Evaluating (recursive_definition locations (scope xs (ps ++ es ++ [r]))) env; K⟩ ⟶[module_head_step]
+        ⟨Evaluating r (env ++ binding); K'⟩ |
+    recursive_group xs ps es functions values others ⇒ values ++ others ≠ [] ⇒
+      ⟨Evaluating (recursive_definition locations (scope xs (ps ++ es ++ [r]))) env; K⟩ ⟶[module_head_step]
+        ⟨DefiningValues (recursive_definition locations (scope xs (ps ++ es ++ [r]))) env [] []; K⟩ |
+    recursive_group xs ps es functions values others ⇒ length allocated = length values ⇒
+      length computed = length others ⇒ zip allocated [definition | (y, definition) ← values] = (b, e) # left ⇒
+      binding = recursive_environment env functions values allocated others computed ⇒
+      defined_values ps binding cs ⇒ exporting r cs K K' ⇒
+      ⟨DefiningValues (recursive_definition locations (scope xs (ps ++ es ++ [r]))) env allocated computed; K⟩
+        ⟶[module_head_step]
+        ⟨Evaluating e (env ++ binding); Filling b # RecursiveValues left r (env ++ binding) # K'⟩ |
+    recursive_group xs ps es functions [] others ⇒ length computed = length others ⇒
+      binding = recursive_environment env functions [] [] others computed ⇒
+      defined_values ps binding cs ⇒ exporting r cs K K' ⇒
+      ⟨DefiningValues (recursive_definition locations (scope xs (ps ++ es ++ [r]))) env [] computed; K⟩
+        ⟶[module_head_step] ⟨Evaluating r (env ++ binding); K'⟩ |
+    result_kind value_type kind ⇒ exporting r [((text, ValueNamespace), External primitive kind)] K K' ⇒
+      ⟨Evaluating (value_item (value_description text (Just primitive) value_type) (Named.bind x r)) env; K⟩
+        ⟶[module_head_step] ⟨Evaluating r (env ++ [(x, External primitive kind)]); K'⟩ |
+    exporting r [((text, ModuleNamespace), v)] K K' ⇒
+      ⟨Combining (module_binding (Just text) m (Named.bind X r)) env [v]; K⟩ ⟶[module_head_step]
+        ⟨Evaluating r (env ++ [(X, v)]); K'⟩ |
+    ⟨Combining (module_binding Nothing m r) env [v]; K⟩ ⟶[module_head_step] ⟨Evaluating r env; K⟩ |
+    ⟨Evaluating (type_definitions (scope types (declarations ++ [r]))) env; K⟩ ⟶[module_head_step]
+      ⟨Evaluating r env; K⟩ |
+    ⟨Evaluating (nonrecursive_type_definitions declarations (scope types [r])) env; K⟩ ⟶[module_head_step]
+      ⟨Evaluating r env; K⟩ |
+    ⟨Evaluating (type_extension parameters visibility extended [] (scope [] [r])) env; K⟩ ⟶[module_head_step]
+      ⟨Evaluating r env; K⟩ |
+    ⟨Evaluating (module_type_definition text definition (Named.bind S r)) env; K⟩ ⟶[module_head_step]
+      ⟨Evaluating r env; K⟩ |
+    ⟨Evaluating (class_types (scope classes (declarations ++ [r]))) env; K⟩ ⟶[module_head_step]
+      ⟨Evaluating r env; K⟩ |
+    ⟨Evaluating (floating_attribute a r) env; K⟩ ⟶[module_head_step] ⟨Evaluating r env; K⟩ |
+    t = recursive_modules names (scope modules (signatures ++ bodies ++ [r])) ⇒
+      length modules = length names ⇒ length signatures = length names ⇒ length bodies = length names ⇒
+      evaluation_order p t [0 ..< length names] = order ⇒ permutation order [0 ..< length names] ⇒
+      Relation.related (λi entry. nth (zip (zip modules names) bodies) i = Just entry) order arranged ⇒
+      ⟨Evaluating t env; K⟩ ⟶[module_head_step]
+        ⟨DefiningModules [declared | (declared, body) ← arranged] [] [body | (declared, body) ← arranged] r env; K⟩ |
+    exporting r [((name', ModuleNamespace), Stored b') | (name', b') ← (text, b) # allocated] K K' ⇒
+      ⟨DefiningModules [] ((text, b) # allocated) (body # bodies) r env; K⟩ ⟶[module_head_step]
+        ⟨Evaluating body env; FillBlock b (zip [b' | (name', b') ← allocated] bodies) r env # K'⟩
+
+  section Inspecting steps
+
+  /// `⟨c; K⟩ ⟶[module_inspecting_step M m slots units] ⟨c'; K'⟩`: the
+  /// control `c` with the frames `K` may take a step of the module language
+  /// to `c'` with `K'` after reading the memory `m` of the model `M`, the
+  /// slots `slots` of the predefined exceptions and the modules `units` of
+  /// the compilation units linked so far, changing none of them.
+  ///
+  /// The rules are:
+  /// - a compilation unit and a component of a module return the value the
+  ///   path resolves to, and a module named by a path the module that value
+  ///   denotes;
+  /// - a [`Restrict`] frame restricts the module returned by its coercion;
+  /// - a functor applied to a module evaluates its body with its parameter
+  ///   bound to the module, and a generative functor applied to `()` its
+  ///   body;
+  /// - `open` binds the listed components of the module, and `include`
+  ///   also defines them;
+  /// - the rebinding of an exception or of an extension constructor binds
+  ///   the slot of the constructor its path resolves to;
+  /// - the search of the last binding of a `let` item evaluates the rest
+  ///   with the bindings of all its patterns, defining their values.
+  inductive module_inspecting_step (M : machine_memory σ ν α) (m : σ) (slots : exception_slots)
+      (units : linked_modules α) : eq α ⇒ configuration_step α where
+    resolve M m slots units env (compilation_unit_path text) = Just v ⇒
+      ⟨Evaluating (compilation_unit_path text) env; K⟩ ⟶[module_inspecting_step] ⟨Return v; K⟩ |
+    resolve M m slots units env (component_path space text path) = Just v ⇒
+      ⟨Evaluating (component_path space text path) env; K⟩ ⟶[module_inspecting_step] ⟨Return v; K⟩ |
+    resolve M m slots units env path = Just w ⇒ module_value M m w = Just v ⇒
+      ⟨Evaluating (module_name path) env; K⟩ ⟶[module_inspecting_step] ⟨Return v; K⟩ |
+    coerces M m c v v' ⇒ ⟨Return v; Restrict c # K⟩ ⟶[module_inspecting_step] ⟨Return v'; K⟩ |
+    module_value M m f = Just (FunctorClosure closure (functor_module (Just text) signature (Named.bind X body))) ⇒
+      ⟨Combining (module_application applied argument) env [f; v]; K⟩ ⟶[module_inspecting_step]
+        ⟨Evaluating body (closure ++ [(X, v)]); K⟩ |
+    module_value M m f = Just (FunctorClosure closure (functor_module Nothing signature body)) ⇒
+      ⟨Combining (module_application applied argument) env [f; v]; K⟩ ⟶[module_inspecting_step]
+        ⟨Evaluating body closure; K⟩ |
+    module_value M m f = Just (FunctorClosure closure (generative_functor body)) ⇒
+      ⟨Combining (generative_application applied) env [f]; K⟩ ⟶[module_inspecting_step] ⟨Evaluating body closure; K⟩ |
+    module_value M m w = Just (ModuleComponents cs) ⇒ opened cs keys xs binding ⇒
+      ⟨Combining (open_module overriding keys opened_module (scope xs [r])) env [w]; K⟩ ⟶[module_inspecting_step]
+        ⟨Evaluating r (env ++ binding); K⟩ |
+    module_value M m w = Just (ModuleComponents cs) ⇒ opened cs keys xs binding ⇒
+      exporting r (selected_components keys cs) K K' ⇒
+      ⟨Combining (include_module keys included (scope xs [r])) env [w]; K⟩ ⟶[module_inspecting_step]
+        ⟨Evaluating r (env ++ binding); K'⟩ |
+    resolve M m slots units env path = Just (ExtensionSlot b) ⇒
+      exporting r [((text, ExtensionNamespace), ExtensionSlot b)] K K' ⇒
+      ⟨Evaluating (exception_definition (rebind_extension text path) (Named.bind c r)) env; K⟩
+        ⟶[module_inspecting_step] ⟨Evaluating r (env ++ [(c, ExtensionSlot b)]); K'⟩ |
+    resolve M m slots units env path = Just (ExtensionSlot b) ⇒
+      ⟨Evaluating
+          (type_extension parameters visibility extended (rebind_extension text path # declarations)
+            (scope (c # constructors) [r])) env;
+        K⟩ ⟶[module_inspecting_step]
+        ⟨Evaluating (type_extension parameters visibility extended declarations (scope constructors [r]))
+            (env ++ [(c, ExtensionSlot b)]);
+          Export [((text, ExtensionNamespace), ExtensionSlot b)] # K⟩ |
+    selects (inspection_of M m slots units (search_environment search) loads) (search_cases search)
+        (search_scrutinee search) (Selected i ys binding Nothing e) ⇒
+      binding_symbol (search_symbol search) ⇒ group_symbol group = Item (Definition Nonrecursive locations) ⇒
+      defined_values (group_patterns group) (binds ++ binding) cs ⇒ exporting e cs K K' ⇒
+      ⟨Matching search loads; Binding group env binds [j] # K⟩
+        ⟶[module_inspecting_step] ⟨Evaluating e (env ++ binds ++ binding); K'⟩
+
+  section Access steps
+
+  /// `⟨c; K; m; V⟩ ⟶[module_access_step M] ⟨c'; K'; m'; V'⟩`: the control
+  /// `c` with the frames `K` may take a step of the module language to `c'`
+  /// with `K'` by exactly one access of the memory model `M`, from the
+  /// memory `m` and the thread's view `V` to `m'` and `V'`.
+  ///
+  /// The rules are:
+  /// - a module of a `module rec` is allocated a block with one fixed cell,
+  ///   left empty, and its atom is bound to the block;
+  /// - the module or class returned by the body of a module of a
+  ///   `module rec` or a class of a `class … and …` initialises the cell of
+  ///   its block; the next body is then evaluated, or the rest once none is
+  ///   left.
+  inductive module_access_step (M : machine_memory σ ν α) : eq α ⇒ access_relation α σ ν where
+    memory_step M m V (Allocate ModuleBlock [(Fixed, Nothing)]) m' V' (Allocated b) ⇒
+      ⟨DefiningModules ((X, text) # left) allocated bodies r env; K; m; V⟩ ⟶[module_access_step]
+        ⟨DefiningModules left (allocated ++ [(text, b)]) bodies r (env ++ [(X, Stored b)]); K; m'; V'⟩ |
+    memory_step M m V (Initialise (mk_location b 0) v) m' V' Done ⇒
+      ⟨Return v; FillBlock b ((b', body) # left) r env # K; m; V⟩ ⟶[module_access_step]
+        ⟨Evaluating body env; FillBlock b' left r env # K; m'; V'⟩ |
+    memory_step M m V (Initialise (mk_location b 0) v) m' V' Done ⇒
+      ⟨Return v; FillBlock b [] r env # K; m; V⟩ ⟶[module_access_step] ⟨Evaluating r env; K; m'; V'⟩
+
+  /// `⟨c; K; m; V⟩ ⟶[extension_step M n] ⟨c'; K'; m'; V'⟩`: the control
+  /// `c` with the frames `K` may step to `c'` with `K'` by allocating, in
+  /// the memory model `M`, the slot of a new extension constructor with the
+  /// identity `n`, from the memory `m` and the view `V` to `m'` and `V'`.
+  ///
+  /// The rules are:
+  /// - an exception, and each new constructor of an extension of a type,
+  ///   is allocated a slot of its name and the identity `n`, with no cells,
+  ///   and its atom is bound to the slot.
+  inductive extension_step (M : machine_memory σ ν α) (n : ℕ) : eq α ⇒ access_relation α σ ν where
+    memory_step M m V (Allocate (SlotBlock text n) []) m' V' (Allocated b) ⇒
+      exporting r [((text, ExtensionNamespace), ExtensionSlot b)] K K' ⇒
+      ⟨Evaluating
+          (exception_definition (constructor_declaration text existentials inline arguments result) (Named.bind c r))
+          env;
+        K; m; V⟩ ⟶[extension_step]
+        ⟨Evaluating r (env ++ [(c, ExtensionSlot b)]); K'; m'; V'⟩ |
+    memory_step M m V (Allocate (SlotBlock text n) []) m' V' (Allocated b) ⇒
+      ⟨Evaluating
+          (type_extension parameters visibility extended
+            (constructor_declaration text existentials inline arguments result # declarations)
+            (scope (c # constructors) [r])) env;
+        K; m; V⟩ ⟶[extension_step]
+        ⟨Evaluating (type_extension parameters visibility extended declarations (scope constructors [r]))
+            (env ++ [(c, ExtensionSlot b)]);
+          Export [((text, ExtensionNamespace), ExtensionSlot b)] # K; m'; V'⟩
+
+  section Module steps
+
+  /// `(t, s) ⟶[module_step p M] (t', s') ⊳ forks`: under the policy `p`
+  /// and the memory model `M`, the thread `t` in the state `s` may take a
+  /// step of the module language to the thread `t'` in the state `s'`,
+  /// starting the threads `forks`.
+  ///
+  /// A head step and an inspecting step change only the control and the
+  /// frames of the thread, an access step also its view and the memory, and
+  /// an extension step also the identity of the next extension constructor.
+  /// A compilation unit returning its module is linked by its name, and the
+  /// next unit runs. No step starts a thread.
+  inductive module_step (p : policy α) (M : machine_memory σ ν α) : eq α ⇒ thread_relation α σ ν where
+    ⟨c; K⟩ ⟶[module_head_step p] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[module_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K⟩ ⟶[module_inspecting_step M (state_memory s) (predefined_slots s) (linked_units s)] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[module_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K; state_memory s; V⟩ ⟶[module_access_step M] ⟨c'; K'; m'; V'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[module_step]
+        (mk_thread c' K' V' domain storage, with_state_memory m' s) ⊳ [] |
+    ⟨c; K; state_memory s; V⟩ ⟶[extension_step M (next_extension s)] ⟨c'; K'; m'; V'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[module_step]
+        (mk_thread c' K' V' domain storage,
+          with_next_extension (Suc (next_extension s)) (with_state_memory m' s)) ⊳ [] |
+    running units K = ⟨c; K'⟩ ⇒
+      (mk_thread (Return v) (LinkUnit text units # K) V domain storage, s) ⟶[module_step]
+        (mk_thread c K' V domain storage, with_linked_units (linked_units s ++ [(text, v)]) s) ⊳ []
+
+  section Properties
+
+  /// A step of the module language starts no thread.
+  lemma module_step_forks:
+      fixes α : {eq}
+    assumes (t, s) ⟶[module_step p M] (t', s') ⊳ forks
+      shows forks = []
+  using assms
+  by (auto simp: module_step.cases)
+
+  /// A head step of the module language starts from no finished control.
+  lemma module_head_step_unfinished:
+      fixes α : {eq}
+    assumes ⟨c; K⟩ ⟶[module_head_step p] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: module_head_step.cases finished.simps)
+
+  /// An inspecting step of the module language starts from no finished
+  /// control.
+  lemma module_inspecting_step_unfinished:
+      fixes α : {eq}
+    assumes ⟨c; K⟩ ⟶[module_inspecting_step M m slots units] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: module_inspecting_step.cases finished.simps)
+
+  /// An access step of the module language starts from no finished control.
+  lemma module_access_step_unfinished:
+      fixes α : {eq}
+    assumes ⟨c; K; m; V⟩ ⟶[module_access_step M] ⟨c'; K'; m'; V'⟩
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: module_access_step.cases finished.simps)
+
+  /// An extension step starts from no finished control.
+  lemma extension_step_unfinished:
+      fixes α : {eq}
+    assumes ⟨c; K; m; V⟩ ⟶[extension_step M n] ⟨c'; K'; m'; V'⟩
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: extension_step.cases finished.simps)
+
+  /// A finished thread takes no step of the module language.
+  lemma module_step_unfinished:
+      fixes α : {eq}
+    assumes (t, s) ⟶[module_step p M] (t', s') ⊳ forks
+      shows finished (thread_control t) (thread_frames t) = Nothing
+  using assms
+  by (auto simp: module_step.cases finished.simps
+    dest: module_head_step_unfinished module_inspecting_step_unfinished module_access_step_unfinished
+      extension_step_unfinished)
+
+  /// No head step of the module language returns a value into a `Restrict` frame.
+  lemma restrict_module_head:
+      fixes α : {eq}
+    assumes step: module_head_step p x y
+        and control: configuration_control x = Return v
+        and frames: configuration_frames x = Restrict c # K
+      shows ⊥
+  using step control frames
+  by (induct rule: module_head_step.induct) simp
+
+  /// The only inspecting step of the module language that returns a value
+  /// into a `Restrict` frame restricts the value by the frame's coercion.
+  lemma restrict_module_inspecting:
+      fixes α : {eq}
+    assumes step: module_inspecting_step M m slots units x y
+        and control: configuration_control x = Return v
+        and frames: configuration_frames x = Restrict c # K
+      shows ∃v'. coerces M m c v v' ∧ y = ⟨Return v'; K⟩
+  using step control frames
+  by (induct rule: module_inspecting_step.induct) auto
+
+  /// No access step of the module language returns a value into a `Restrict` frame.
+  lemma restrict_module_access:
+      fixes α : {eq}
+    assumes step: module_access_step M x m V y m' V'
+        and control: configuration_control x = Return v
+        and frames: configuration_frames x = Restrict c # K
+      shows ⊥
+  using step control frames
+  by (induct rule: module_access_step.induct) simp
+
+  /// No extension step returns a value into a `Restrict` frame.
+  lemma restrict_extension:
+      fixes α : {eq}
+    assumes step: extension_step M n x m V y m' V'
+        and control: configuration_control x = Return v
+        and frames: configuration_frames x = Restrict c # K
+      shows ⊥
+  using step control frames
+  by (induct rule: extension_step.induct) simp
+
+  /// The steps of the module language from a value returned into a
+  /// `Restrict` frame restrict it by the frame's coercion in the state's
+  /// memory, keeping the state and starting no thread.
+  lemma restrict_module_step:
+      fixes α : {eq}
+    assumes (mk_thread (Return v) (Restrict c # K) V domain storage, s) ⟶[module_step p M] (t', s') ⊳ forks
+      shows (∃v'. coerces M (state_memory s) c v v' ∧ t' = mk_thread (Return v') K V domain storage) ∧ s' = s ∧
+        forks = []
+  using assms
+  by (auto simp: module_step.cases dest: restrict_module_head restrict_module_inspecting restrict_module_access
+    restrict_extension)
+
+  /// A compilation unit returning to its linking frame takes no head step.
+  lemma link_excludes_head:
+      fixes α : {eq}
+    assumes step: module_head_step p x y
+        and control: configuration_control x = Return v
+        and frames: configuration_frames x = LinkUnit text units # K
+      shows ⊥
+  using step control frames
+  by (induct rule: module_head_step.induct) simp
+
+  /// A compilation unit returning to its linking frame takes no inspecting step.
+  lemma link_excludes_inspecting:
+      fixes α : {eq}
+    assumes step: module_inspecting_step M m slots linked x y
+        and control: configuration_control x = Return v
+        and frames: configuration_frames x = LinkUnit text units # K
+      shows ⊥
+  using step control frames
+  by (induct rule: module_inspecting_step.induct) simp
+
+  /// A compilation unit returning to its linking frame takes no access step.
+  lemma link_excludes_access:
+      fixes α : {eq}
+    assumes step: module_access_step M x m V y m' V'
+        and control: configuration_control x = Return v
+        and frames: configuration_frames x = LinkUnit text units # K
+      shows ⊥
+  using step control frames
+  by (induct rule: module_access_step.induct) simp
+
+  /// A compilation unit returning to its linking frame takes no extension step.
+  lemma link_excludes_extension:
+      fixes α : {eq}
+    assumes step: extension_step M n x m V y m' V'
+        and control: configuration_control x = Return v
+        and frames: configuration_frames x = LinkUnit text units # K
+      shows ⊥
+  using step control frames
+  by (induct rule: extension_step.induct) simp
+
+  /// A unit returning into its linking frame adds its module to the registry
+  /// and starts the remaining program, preserving the domain and its view.
+  lemma link_module_step:
+      fixes α : {eq}
+    assumes run: running units K = ⟨c; K'⟩
+        and moved: (mk_thread (Return v) (LinkUnit text units # K) V domain storage, s)
+          ⟶[module_step p M] (t', s') ⊳ forks
+      shows t' = mk_thread c K' V domain storage ∧
+        s' = with_linked_units (linked_units s ++ [(text, v)]) s ∧ forks = []
+  using moved run
+  by (auto simp: module_step.cases dest: link_excludes_head link_excludes_inspecting
+    link_excludes_access link_excludes_extension)
+
+  section Claims
+
+  /// The symbols of the module language that its steps evaluate or
+  /// combine: the module forms, structure items, compilation-unit and
+  /// dotted paths, first-class module packing and local items.
+  fun module_symbol : symbol → prop where
+    module_symbol (Module form) = ⊤ |
+    module_symbol (Item form) = ⊤ |
+    module_symbol (Path (Unit text)) = ⊤ |
+    module_symbol (Path (Dot space text)) = ⊤ |
+    module_symbol (Expression Pack) = ⊤ |
+    module_symbol (Expression LocalItem) = ⊤ |
+    module_symbol s = ⊥
+
+  /// `module_claims x`: the configuration `x` evaluates, combines or
+  /// defines the recursive values of a node of a [`module_symbol`], defines
+  /// recursive modules, matches the value of a definition bound by a
+  /// [`Binding`] frame of such a node in a search of a [`binding_symbol`],
+  /// or returns into an [`Export`], a [`Restrict`], a [`FillBlock`] or a
+  /// [`LinkUnit`] frame. These are the configurations that the module
+  /// language claims: its steps start from no other
+  /// ([`module_step_claimed`]).
+  def module_claims : configuration α → prop where
+    module_claims x =
+      (∃sym ts env. configuration_control x = Evaluating (node sym ts) env ∧ module_symbol sym) ∨
+        (∃sym ts env vs. configuration_control x = Combining (node sym ts) env vs ∧ module_symbol sym) ∨
+        (∃sym ts env allocated computed.
+          configuration_control x = DefiningValues (node sym ts) env allocated computed ∧ module_symbol sym) ∨
+        (∃declared allocated bodies r env.
+          configuration_control x = DefiningModules declared allocated bodies r env) ∨
+        (∃search loads group env binds order K.
+          x = ⟨Matching search loads; Binding group env binds order # K⟩ ∧ module_symbol (group_symbol group) ∧
+            binding_symbol (search_symbol search)) ∨
+        (∃v earlier K. x = ⟨Return v; Export earlier # K⟩) ∨
+        (∃v c K. x = ⟨Return v; Restrict c # K⟩) ∨
+        (∃v b fills r env K. x = ⟨Return v; FillBlock b fills r env # K⟩) ∨
+        ∃v text units K. x = ⟨Return v; LinkUnit text units # K⟩
+
+  /// Every head step of the module language starts from a configuration
+  /// that it claims.
+  lemma module_head_claimed:
+      fixes α : {eq}
+    assumes module_head_step p x y
+      shows module_claims x
+  using assms
+  by (induct rule: module_head_step.induct; safe; auto simp: module_claims.def module_structure.def
+    end_of_items.def functor_module.def generative_functor.def module_constraint.def pack_expression.def
+    unpack_module.def local_item.def recursive_definition.def value_item.def type_definitions.def
+    nonrecursive_type_definitions.def type_extension.def module_type_definition.simps class_types.def
+    floating_attribute.def recursive_modules.def evaluate_item.def module_binding.def)
+
+  /// Every inspecting step of the module language starts from a
+  /// configuration that it claims.
+  lemma module_inspecting_claimed:
+      fixes α : {eq}
+    assumes module_inspecting_step M m slots units x y
+      shows module_claims x
+  using assms
+  by (induct rule: module_inspecting_step.induct; safe; auto simp: module_claims.def compilation_unit_path.def
+    component_path.def module_name.def module_application.def generative_application.def open_module.def
+    include_module.def exception_definition.def type_extension.def nonrecursive_definition.def)
+
+  /// Every access step of the module language starts from a configuration
+  /// that it claims.
+  lemma module_access_claimed:
+      fixes α : {eq}
+    assumes module_access_step M x m V y m' V'
+      shows module_claims x
+  using assms
+  by (induct rule: module_access_step.induct; safe; simp add: module_claims.def)
+
+  /// Every step that defines an extension constructor starts from a
+  /// configuration that the module language claims.
+  lemma extension_claimed:
+      fixes α : {eq}
+    assumes extension_step M n x m V y m' V'
+      shows module_claims x
+  using assms
+  by (induct rule: extension_step.induct; safe; auto simp: module_claims.def exception_definition.def
+    type_extension.def)
+
+  /// Every step of the module language starts from a configuration that it
+  /// claims.
+  lemma module_step_claimed:
+      fixes α : {eq}
+    assumes (t, s) ⟶[module_step p M] (t', s') ⊳ forks
+      shows module_claims ⟨thread_control t; thread_frames t⟩
+  using assms
+  by (induct rule: module_step.induct)
+    (auto dest: module_head_claimed module_inspecting_claimed module_access_claimed extension_claimed
+      simp: module_claims.def)
+end
+
+/// The notation that prints the steps of this theory in the forms of
+/// [`MachineNotation`], with which it is read.
+bundle ModuleStepNotation where
+  notation (output) module_head_transition :
+      x:7 "⟶[" "module_head_step" p:1001 "]" y:7 at 6 = module_head_step p x y
+  notation (output) module_inspecting_transition :
+      x:7 "⟶[" "module_inspecting_step" M:1001 m:1001 slots:1001 units:1001 "]" y:7 at 6 =
+    module_inspecting_step M m slots units x y
+  notation (output) module_access_transition :
+      "⟨" c:0 ";" K:0 ";" m:0 ";" V:0 "⟩" "⟶[" "module_access_step" M:1001 "]"
+        "⟨" c':0 ";" K':0 ";" m':0 ";" V':0 "⟩" at 6 =
+    module_access_step M (mk_configuration c K) m V (mk_configuration c' K') m' V'
+  notation (output) extension_transition :
+      "⟨" c:0 ";" K:0 ";" m:0 ";" V:0 "⟩" "⟶[" "extension_step" M:1001 n:1001 "]"
+        "⟨" c':0 ";" K':0 ";" m':0 ";" V':0 "⟩" at 6 =
+    extension_step M n (mk_configuration c K) m V (mk_configuration c' K') m' V'
+  notation (output) module_transition :
+      "(" t:0 "," s:0 ")" "⟶[" "module_step" p:1001 M:1001 "]" "(" t':0 "," s':0 ")" "⊳" forks:7 at 6 =
+    module_step p M t s t' s' forks
+end

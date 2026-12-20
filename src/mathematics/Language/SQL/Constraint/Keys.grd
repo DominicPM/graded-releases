@@ -1,0 +1,519 @@
+/// Keys and functional dependencies: a UNIQUE key determines its row, and a
+/// table with a primary key has no duplicate rows.
+///
+/// A row whose key is present occurs once in a table with that UNIQUE key,
+/// and no other row shares its key ([`unique_split`]). Hence the key
+/// functionally determines every column ([`unique_functional_dependency`]),
+/// and a table with a primary key holds each row at most once, so
+/// `DISTINCT` leaves it unchanged ([`deduplicate_primary_key`]): under a
+/// catalog declaring a key of `t`, `SELECT DISTINCT * FROM TABLE t` is
+/// equivalent to `TABLE t` ([`distinct_table`]). More generally, rows with
+/// the same key are the same row, so a projection that keeps every key
+/// column creates no duplicates ([`deduplicate_project_key`]), and
+/// `DISTINCT` is redundant over a selection of a keyed table projected onto
+/// expressions including its key columns ([`distinct_project_key`]). A join
+/// in which each row of a table with a primary key has at most one partner
+/// keeps that key ([`join_primary_key`]).
+///
+/// A foreign key whose columns are NOT NULL, referencing UNIQUE columns,
+/// gives each referencing row exactly one partner
+/// ([`unique_filter_key`]), and a test passed only by rows sharing a present
+/// key keeps at most one row of a table with that UNIQUE key
+/// ([`unique_filter_size`]). A join of the referencing table to the
+/// referenced one on the key, projected onto the referencing table's
+/// columns, is therefore that projection of the referencing table alone
+/// ([`foreign_key_join`]). Under bag semantics the NOT NULL condition is
+/// needed: a row with a NULL referencing column has no partner, and the
+/// join drops it. Everything holds at grade `I`.
+theory Language.SQL.Constraint.Keys where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Equality
+open import Data.List.Relation as ListRelation
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+import Data.Multiset.Bind as Bind
+open import Data.Multiset.Count
+open import Data.Multiset.Deduplicate
+open import Data.Multiset.Difference
+open import Data.Multiset.Map as MultisetMap
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Algebra.Equivalence.Join
+open import Language.SQL.Algebra.Syntax
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Constraint.Basic
+open import Language.SQL.Constraint.Equivalence
+open import Language.SQL.Value.Basic
+open import Order.Linear
+
+/// Functional dependencies.
+section Dependencies
+
+/// The columns `determinant` functionally determine the columns `dependent`
+/// in `M`: rows of `M` that agree on the first agree on the second.
+def functional_dependency : list ℕ → list ℕ → multiset row → prop where
+  functional_dependency determinant dependent M =
+    (∀r s. r ∈# M ⇒ s ∈# M ⇒ key_of determinant r = key_of determinant s ⇒
+       key_of dependent r = key_of dependent s)
+
+/// Rows under a UNIQUE key.
+section Unique keys
+
+/// A row of a table with a UNIQUE key, whose key is present, occurs once,
+/// and no other row of the table shares its key.
+theorem unique_split:
+  assumes constrained: unique columns M
+      and stored: r ∈# M
+      and keyed: present (key_of columns r)
+  obtains N where M = union {#r#} N
+      and ∀s ∈# N. key_of columns s ≠ key_of columns r
+proof -
+  obtain N where split: M = union {#r#} N
+    using stored
+    by (rule member_decomposition)
+  have count (key_of columns r) (Multiset.map (key_of columns) M) ≤ 1
+    using constrained keyed
+    by (simp add: unique.def)
+  then have count (key_of columns r) (Multiset.map (key_of columns) N) = Zero
+    using split
+    by simp
+  then have ∀s ∈# N. key_of columns s ≠ key_of columns r
+    by (auto simp add: count_zero member_map)
+  then show ?thesis
+    using that split
+    by blast
+qed
+
+/// Two rows of a table with a UNIQUE key that share a present key are equal.
+corollary unique_key_equal:
+  assumes constrained: unique columns M
+      and first: r ∈# M
+      and second: s ∈# M
+      and keyed: present (key_of columns r)
+      and shared: key_of columns s = key_of columns r
+    shows s = r
+proof -
+  obtain N where split: M = union {#r#} N
+             and others: ∀s ∈# N. key_of columns s ≠ key_of columns r
+    using constrained first keyed
+    by (rule unique_split)
+  show ?thesis
+    using second split others shared
+    by auto
+qed
+
+/// A UNIQUE key that is present in every row determines every column.
+corollary unique_functional_dependency:
+  assumes constrained: unique columns M
+      and keyed: ∀r ∈# M. present (key_of columns r)
+    shows functional_dependency columns dependent M
+using unique_key_equal[OF constrained] keyed
+by (auto simp add: functional_dependency.def)
+
+/// A row whose key is present occurs at most once in a table with that
+/// UNIQUE key.
+corollary unique_count:
+  assumes constrained: unique columns M
+      and keyed: present (key_of columns r)
+    shows count r M ≤ 1
+proof (cases (count r M))
+  case Zero
+  then show ?thesis
+    by simp
+next
+  case (Suc n)
+  then have stored: r ∈# M
+    by (simp add: member_count)
+  obtain N where split: M = union {#r#} N
+             and others: ∀s ∈# N. key_of columns s ≠ key_of columns r
+    using constrained stored keyed
+    by (rule unique_split)
+  have count r N = Zero
+    using others
+    by (auto simp add: count_zero)
+  then show ?thesis
+    using split
+    by simp
+qed
+
+/// In a table with a UNIQUE key, a test passed exactly by the rows sharing
+/// the present key of one of its rows selects that row alone.
+lemma unique_filter_key:
+  assumes constrained: unique columns N
+      and stored: s ∈# N
+      and keyed: present (key_of columns s)
+      and selects: ∀t. lift (P t) ⇔ key_of columns t = key_of columns s
+    shows Multiset.filter P N = {#s#}
+proof -
+  obtain rest where decomposed: N = union {#s#} rest
+                and others: ∀t ∈# rest. key_of columns t ≠ key_of columns s
+    using constrained stored keyed
+    by (rule unique_split)
+  have rejected: P t = constant False t if member: t ∈# rest for t
+  proof -
+    have key_of columns t ≠ key_of columns s
+      using others member
+      by blast
+    then show ?thesis
+      using selects[of t]
+      by (cases (P t)) (auto simp: constant.def)
+  qed
+  have Multiset.filter P rest = Multiset.filter (constant False) rest
+    using rejected
+    by (rule MultisetMap.filter_congruence)
+  moreover have P s = True
+    using selects[of s]
+    by (cases (P s)) auto
+  ultimately show ?thesis
+    by (simp add: decomposed filter_union filter_singleton)
+qed
+
+/// Filtering a table with a UNIQUE key by a test that only rows sharing one
+/// present key pass keeps at most one row.
+lemma unique_filter_size:
+  assumes constrained: unique columns N
+      and keyed: ∀s. lift (P s) ⇒ present (key_of columns s)
+      and shared: ∀s t. lift (P s) ⇒ lift (P t) ⇒ key_of columns s = key_of columns t
+    shows size (Multiset.filter P N) ≤ 1
+proof (cases size (Multiset.filter P N))
+  case Zero
+  then show ?thesis
+    by simp
+next
+  case (Suc m)
+  then have Multiset.filter P N ≠ empty
+    by auto
+  then obtain s where kept: s ∈# Multiset.filter P N
+    using exists_member
+    by blast
+  have stored: s ∈# N
+    using kept
+    by (simp add: MultisetMap.member_filter)
+  have passes: lift (P s)
+    using kept
+    by (simp add: MultisetMap.member_filter)
+  have present_key: present (key_of columns s)
+    using keyed passes
+    by blast
+  obtain R where split: N = union {#s#} R
+             and others: ∀t ∈# R. key_of columns t ≠ key_of columns s
+    using constrained stored present_key
+    by (rule unique_split)
+  have rejected: P t = constant False t if listed: t ∈# R for t
+  proof (cases P t)
+    case True
+    then have key_of columns t = key_of columns s
+      using shared passes
+      by auto
+    then show ?thesis
+      using others listed
+      by auto
+  next
+    case False
+    then show ?thesis
+      by (simp add: constant.def)
+  qed
+  have Multiset.filter P R = empty
+    using MultisetMap.filter_congruence[OF rejected]
+    by simp
+  moreover have size (Multiset.filter P {#s#}) ≤ size {#s#}
+    by (rule MultisetMap.size_filter_le)
+  ultimately show ?thesis
+    using split
+    by (simp add: Multiset.filter_union)
+qed
+
+/// Primary keys and duplicates.
+section Primary keys
+
+/// The key of a row of a table with a primary key is present.
+lemma primary_key_present:
+  assumes constrained: primary_key columns M
+      and stored: r ∈# M
+    shows present (key_of columns r)
+using constrained stored
+by (auto simp add: primary_key.def not_null.def present.def key_of.def)
+
+/// A table with a primary key has no duplicate rows, so removing duplicates
+/// leaves it unchanged.
+theorem deduplicate_primary_key:
+  assumes constrained: primary_key columns M
+    shows deduplicate M = M
+proof (rule extensionality)
+  fix r : row
+  have count r M ≤ 1
+  proof (cases (count r M))
+    case Zero
+    then show ?thesis
+      by simp
+  next
+    case (Suc n)
+    then have stored: r ∈# M
+      by (simp add: member_count)
+    have present (key_of columns r)
+      using constrained stored
+      by (rule primary_key_present)
+    then show ?thesis
+      using constrained
+      by (auto simp add: primary_key.def intro: unique_count)
+  qed
+  then show count r (deduplicate M) = count r M
+    by (simp add: count_deduplicate)
+qed
+
+/// Projecting the rows of a table with a primary key onto expressions that
+/// include every key column creates no duplicates: rows with the same
+/// projection agree on the key, so they are the same row.
+lemma deduplicate_project_key:
+    fixes es : list scalar
+  assumes constrained: primary_key columns M
+      and kept: ∀column. column ∈ columns ⇒ Column column ∈ es
+    shows deduplicate (Multiset.map (project_row es) M) = Multiset.map (project_row es) M
+proof -
+  have injective: r = s
+      if first: r ∈# M and second: s ∈# M and projected: project_row es r = project_row es s
+      for r s
+  proof -
+    have column_value s column = column_value r column if column ∈ columns for column
+    proof -
+      have eval_scalar (Column column) s = eval_scalar (Column column) r
+        using projected kept that
+        by (auto simp add: project_row.def map_eq_iff_pointwise)
+      then show ?thesis
+        by simp
+    qed
+    then have key_of columns s = key_of columns r
+      by (simp add: key_of.def map_eq_iff_pointwise)
+    then show ?thesis
+      using constrained first second primary_key_present[OF constrained first]
+      by (auto simp add: primary_key.def intro: unique_key_equal)
+  qed
+  have deduplicate (Multiset.map (project_row es) M) = Multiset.map (project_row es) (deduplicate M)
+    using injective
+    by (auto intro: deduplicate_map_injective)
+  then show ?thesis
+    by (simp add: deduplicate_primary_key[OF constrained])
+qed
+
+/// A join in which each row of a table with a primary key has at most one
+/// partner keeps the primary key: a joined row reads the key of its left
+/// row, which occurs once, and that row contributes at most one joined row.
+lemma join_primary_key:
+  assumes keyed: primary_key columns A
+      and single: ∀r ∈# A. size (matches c r B) ≤ 1
+    shows primary_key columns (Bind.bind A (λr. matches c r B))
+proof -
+  have extended: key_of columns (r ++ s) = key_of columns r if stored: r ∈# A for r s
+  proof -
+    have present (key_of columns r)
+      using keyed stored
+      by (rule primary_key_present)
+    then show ?thesis
+      by (auto simp: present.def key_of.def column_value_append_present map_eq_iff_pointwise)
+  qed
+  have joined: ∃r ∈# A. ∃s. x = r ++ s if member: x ∈# Bind.bind A (λr. matches c r B) for x
+    using member
+    by (auto simp: Bind.member_bind matches.def MultisetMap.member_map)
+  have filled: not_null column (Bind.bind A (λr. matches c r B)) if listed: column ∈ columns for column
+  proof -
+    have column_value x column ≠ Nothing if member: x ∈# Bind.bind A (λr. matches c r B) for x
+    proof -
+      obtain r s where stored: r ∈# A
+                   and split: x = r ++ s
+        using joined[OF member]
+        by blast
+      have present (key_of columns r)
+        using keyed stored
+        by (rule primary_key_present)
+      then have column_value r column ≠ Nothing
+        using listed
+        by (auto simp: present.def key_of.def)
+      then show ?thesis
+        using split
+        by (simp add: column_value_append_present)
+    qed
+    then show ?thesis
+      by (simp add: not_null.def)
+  qed
+  have each: Multiset.map (key_of columns) (matches c r B) ⊆# {#key_of columns r#} if stored: r ∈# A for r
+  proof (rule submultiset_singleton)
+    show size (Multiset.map (key_of columns) (matches c r B)) ≤ 1
+      using single stored
+      by simp
+    show ∀y ∈# Multiset.map (key_of columns) (matches c r B). y = key_of columns r
+      using extended[OF stored]
+      by (auto simp: matches.def MultisetMap.member_map)
+  qed
+  have Bind.bind A (λr. Multiset.map (key_of columns) (matches c r B)) ⊆# Bind.bind A (λr. {#key_of columns r#})
+    using each
+    by (auto intro: bind_submultiset)
+  then have included:
+      Multiset.map (key_of columns) (Bind.bind A (λr. matches c r B)) ⊆# Multiset.map (key_of columns) A
+    by (simp add: Bind.map_bind Bind.bind_singleton_map)
+  have count key (Multiset.map (key_of columns) (Bind.bind A (λr. matches c r B))) ≤ 1
+      if keyed_entry: present key for key
+  proof -
+    have bound: count key (Multiset.map (key_of columns) A) ≤ 1
+      using keyed keyed_entry
+      by (simp add: primary_key.def unique.def)
+    have count key (Multiset.map (key_of columns) (Bind.bind A (λr. matches c r B))) ≤
+        count key (Multiset.map (key_of columns) A)
+      using included submultiset_iff_count
+      by blast
+    then show ?thesis
+      using bound
+      by omega
+  qed
+  then show ?thesis
+    using filled
+    by (simp add: primary_key.def unique.def)
+qed
+
+/// Keys declared by a catalog.
+section Declared keys
+
+/// In a legal instance, the key of every row is present in columns NOT NULL
+/// by the declarations.
+lemma declared_not_null_present:
+    fixes columns : list ℕ
+  assumes legal_instance: legal K D
+      and required: ∀column. column ∈ columns ⇒ declared_not_null K relation column
+      and stored: r ∈# D relation
+    shows present (key_of columns r)
+proof -
+  have not_null column (D relation) if column ∈ columns for column
+    using legal_instance required that
+    by (auto intro: declared_not_null_sound)
+  then show ?thesis
+    using stored
+    by (auto simp add: present.def key_of.def not_null.def)
+qed
+
+/// In a legal instance, every selection of a table with a declared key has
+/// that key as a primary key.
+lemma declared_key_filter:
+  assumes keyed: declared_key K relation columns
+      and legal_instance: legal K D
+    shows primary_key columns (Multiset.filter P (D relation))
+proof -
+  have primary_key columns (D relation)
+    using legal_instance keyed
+    by (rule declared_key_sound)
+  then show ?thesis
+    using filter_submultiset primary_key_submultiset
+    by blast
+qed
+
+context includes CatalogEquivalence SQLNotation where
+  /// Under a catalog declaring a key of a table, `DISTINCT` leaves the table
+  /// unchanged.
+  corollary distinct_table:
+    assumes keyed: declared_key K relation columns
+      shows SELECT DISTINCT * FROM TABLE relation ≡[K] TABLE relation
+  proof -
+    have deduplicate (D relation) = D relation if legal_instance: legal K D for D
+      using declared_key_sound[OF legal_instance keyed]
+      by (rule deduplicate_primary_key)
+    then show ?thesis
+      by (simp add: catalog_equivalent.def)
+  qed
+
+  /// Under a catalog declaring a key of a table, `DISTINCT` is redundant over
+  /// a selection of the table projected onto expressions that include every
+  /// key column.
+  theorem distinct_project_key:
+      fixes es : list scalar
+    assumes keyed: declared_key K relation columns
+        and kept: ∀column. column ∈ columns ⇒ Column column ∈ es
+      shows Distinct (Project es (SELECT * FROM TABLE relation WHERE c)) ≡[K]
+        Project es (SELECT * FROM TABLE relation WHERE c)
+  proof -
+    have deduplicate (Multiset.map (project_row es) (Multiset.filter (holds c) (D relation))) =
+        Multiset.map (project_row es) (Multiset.filter (holds c) (D relation))
+        if legal_instance: legal K D for D
+      using declared_key_filter[OF keyed legal_instance] kept
+      by (rule deduplicate_project_key)
+    then show ?thesis
+      by (simp add: catalog_equivalent.def)
+  qed
+end
+
+/// Joins along foreign keys.
+section Foreign keys
+
+context includes CatalogEquivalence QueryDenotation SQLNotation where
+  /// Joining a table to the table its foreign key references, on a
+  /// condition that equates the foreign key with the referenced columns,
+  /// and keeping only the first table's columns, is the first table alone.
+  /// The referenced columns must be UNIQUE, so a row has at most one
+  /// partner, and the referencing columns NOT NULL, so it has at least one:
+  /// without NOT NULL the join drops the rows with a NULL foreign key. The
+  /// condition need only agree with key equality on rows of the first
+  /// table's width whose key is present.
+  theorem foreign_key_join:
+      fixes columns : list ℕ
+        and es : list scalar
+    assumes referencing: ForeignKey relation columns target target_columns ∈ constraints K
+        and referenced: Unique target target_columns ∈ constraints K ∨
+                          PrimaryKey target target_columns ∈ constraints K
+        and required: ∀column. column ∈ columns ⇒ declared_not_null K relation column
+        and condition: ∀r s. length r = length (tables K relation) ⇒ present (key_of columns r) ⇒
+                         (lift (holds c (r ++ s)) ⇔ key_of target_columns s = key_of columns r)
+        and below: ∀e. e ∈ es ⇒ columns_below (length (tables K relation)) e
+      shows Project es (TABLE relation JOIN TABLE target ON c) ≡[K] Project es (TABLE relation)
+  proof -
+    have ⟦Project es (TABLE relation JOIN TABLE target ON c)⟧[D] = ⟦Project es (TABLE relation)⟧[D]
+        if legal_instance: legal K D for D
+    proof -
+      have satisfied: satisfies D d if d ∈ constraints K for d
+        using legal_instance that
+        by (simp add: legal.def)
+      have wide: length r = length (tables K relation) if stored: r ∈# D relation for r
+        using legal_instance stored
+        by (auto simp add: legal.def instance_of.def intro: ListRelation.length[symmetric])
+      have target_unique: unique target_columns (D target)
+        using referenced satisfied[of (Unique target target_columns)]
+          satisfied[of (PrimaryKey target target_columns)]
+        by (auto simp add: primary_key.def)
+      have single: ∃s. matches c r (D target) = {#r ++ s#} if stored: r ∈# D relation for r
+      proof -
+        have keyed: present (key_of columns r)
+          using legal_instance required stored
+          by (rule declared_not_null_present)
+        obtain s where partner: s ∈# D target
+                   and agrees: key_of target_columns s = key_of columns r
+          using satisfied[of (ForeignKey relation columns target target_columns)] referencing stored keyed
+          by (auto simp add: references.def)
+        have Multiset.filter (λt. holds c (r ++ t)) (D target) = {#s#}
+          using target_unique partner
+        proof (rule unique_filter_key)
+          show present (key_of target_columns s)
+            using keyed agrees
+            by simp
+          show ∀t. lift (holds c (r ++ t)) ⇔ key_of target_columns t = key_of target_columns s
+            using condition wide[OF stored] keyed agrees
+            by auto
+        qed
+        then show ?thesis
+          by (auto simp add: matches.def)
+      qed
+      have partners: ∀r ∈# ⟦TABLE relation⟧[D]. ∃s. matches c r ⟦TABLE target⟧[D] = {#r ++ s#}
+        using single
+        by simp
+      have narrow: ∀r ∈# ⟦TABLE relation⟧[D]. ∀e. e ∈ es ⇒ columns_below (length r) e
+        using wide below
+        by simp
+      show ?thesis
+        using partners narrow
+        by (rule join_single_partner)
+    qed
+    then show ?thesis
+      by (simp add: catalog_equivalent.def)
+  qed
+end

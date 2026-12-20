@@ -1,0 +1,458 @@
+/// Checking the quantifier-instance leaves of SMT refutations.
+///
+/// A leaf `Instance k terms []` certifies the clause
+/// $\lnot q_k \lor \varphi[x_0 := t_0, \ldots, x_{n-1} := t_{n-1}]$ of a
+/// fact without witness variables: the atom of the cited fact numbered $k$
+/// is false, or its matrix holds at the terms. The replay proves it by
+/// $\forall$-elimination of the cited fact at the terms, so the checker
+/// accepts the leaf exactly when the clause has that shape
+/// ([`validate_instance`]): its first literal negates the atom
+/// `Quantifier k`, the terms are nodes of the table that fit the binders of
+/// the fact ([`Logic.SMT.Quantifiers.Fact.fits`]), and the node of its second
+/// literal is a node of the table and the matrix with each bound variable
+/// replaced by its term ([`instance_of`]). A model of a table constrains only
+/// its nodes, so a position beyond it, whose default node is $\top$ and
+/// Boolean, could take any value; both range checks refuse such positions.
+///
+/// A leaf `Instance k terms ws` with witnesses certifies the clause
+/// $\lnot q_k \lor \varphi[\bar x := \bar t, \bar y := \bar w]$ of a fact
+/// $\forall \bar x.\, \exists \bar y.\, \varphi$ at fresh witness constants
+/// $\bar w$ ([`validate_witnessed`]). It is accepted at grade $I$: when the
+/// atom is true, the fact at the terms gives elements for the witnesses,
+/// and the replay eliminates the existential, by $\exists$-elimination, at
+/// each instance. The witnesses lie beyond the matrix and the terms; each
+/// witness sort is the sort of a node below them, so that it has a value;
+/// and the constants below them take no arguments, as for a Skolem leaf.
+///
+/// The comparison is structural, node by node, with operators, argument
+/// lists and sorts equal, because the checker extends the table by the
+/// refutation's nodes without interning them (`Logic.SMT.Certificate.Check`):
+/// an instance node need not be the one the engine interned, only a node of
+/// the same term.
+///
+/// A leaf `Skolem k ws` certifies the clause
+/// $q_k \lor \lnot\varphi[x_0 := w_0, \ldots, x_{n-1} := w_{n-1}]$ at
+/// fresh witness constants: the atom is true, or the matrix is false at the
+/// witnesses ([`validate_skolem`]). It is accepted at grade $I$: over
+/// bit-vector binders, finitely many, or for a matrix whose truth is stable
+/// under double negation ([`stable`]), such as a negation, or an
+/// implication to an equation between integers. Then a counterexample to a
+/// false fact cannot fail to exist, which is all that a refutation needs.
+/// Equality at an uninterpreted or array sort is not stable in this sense:
+/// its elements are those of an arbitrary type. The witnesses lie beyond the
+/// matrix; each binder's sort is the sort of a node up to the matrix, so
+/// that it has a value; and the constants up to the matrix take no
+/// arguments ([`nullary_constants`]), so that the matrix's value does not
+/// change with the constants' meanings.
+theory Logic.SMT.Quantifiers.Certificate where
+
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Extremum
+import Arithmetic.Natural.Modulus
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural
+import Data.Hash.Basic
+import Data.Hash.Map
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Maybe.Equality
+open import Data.Nat.Equality
+import Data.Vector.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.SMT.Quantifiers.Fact
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Instances.
+section Instances
+
+/// Whether the node `b` is the node `m` with its bound variables replaced,
+/// within the given fuel: `Bound i` by the `i`-th of the terms, and every
+/// other node by a node of the same operator and sort whose arguments are
+/// the replaced arguments in order.
+fun instance_of : ℕ → table → list ℕ → ℕ → ℕ → bool where
+  instance_of Zero t terms m b = False |
+  instance_of (Suc fuel) t terms m b =
+    (case operator_of t m of
+       Bound i ⇒ (nth terms i == Just b)
+     | _ ⇒
+         (let xs = arguments_of t m in
+          let ys = arguments_of t b in
+          operator_of t m == operator_of t b && sort_of t m == sort_of t b &&
+            length xs == length ys &&
+            allb (λ(x, y). instance_of fuel t terms x y) (zip xs ys)))
+
+/// Validate the leaf `Instance k terms []` of a clause over the nodes of a
+/// table, given the cited facts, the fact numbered `k` at position `k`: the
+/// fact has no witness variables, and the clause must be the atom of that
+/// fact false or the instance of its Boolean matrix at the terms true, the
+/// terms being nodes of the table that fit its binders and the instance a
+/// node of the table.
+def validate_instance : list fact → table → clause ℕ → ℕ → list ℕ → bool where
+  validate_instance facts t c k terms =
+    (case nth facts k of
+       Nothing ⇒ False
+     | Just q ⇒
+         number q == k && witness_sorts q == [] && allb (λx. x <? size t) terms && fits t q terms &&
+           sort_of t (matrix q) == Boolean &&
+           (case c of
+              [Negative a; Positive b] ⇒
+                b <? size t && node_at t a == Node (Quantifier k) [] Boolean &&
+                  instance_of (Suc (matrix q)) t terms (matrix q) b
+            | _ ⇒ False))
+
+/// Skolem witnesses.
+section Skolem witnesses
+
+/// Whether the constants among the first `n` nodes of a table take no
+/// arguments.
+def nullary_constants : table → ℕ → bool where
+  nullary_constants t n =
+    allb (λj. case operator_of t j of Constant _ ⇒ arguments_of t j == [] | _ ⇒ True) [0 ..< n]
+
+/// Whether the node `m` denotes an element of its sort at every list of
+/// elements of the binders' sorts `ss`, within the given fuel: a bound
+/// variable of its binder's sort, an application of a function symbol to
+/// such nodes, or a node without arguments, whose value a model fixes.
+fun sorted_shape : ℕ → table → list sort → ℕ → bool where
+  sorted_shape Zero _ _ _ = False |
+  sorted_shape (Suc fuel) t ss m =
+    (case operator_of t m of
+       Bound i ⇒ (case nth ss i of Nothing ⇒ False | Just s ⇒ s == sort_of t m)
+     | Function _ ⇒ allb (λa. sorted_shape fuel t ss a) (arguments_of t m)
+     | _ ⇒ arguments_of t m == [])
+
+/// Whether the truth of the node `m` is decidable at every list of elements
+/// of the binders' sorts `ss`, within the given fuel: truth and falsity,
+/// the connectives of decided nodes, and an equation whose first side is an
+/// arithmetic node of sorted shape ([`sorted_shape`]). That side denotes a
+/// number, and an equation with a number compares rationals.
+fun decided : ℕ → table → list sort → ℕ → bool where
+  decided Zero _ _ _ = False |
+  decided (Suc fuel) t ss m =
+    (case operator_of t m of
+       Truth ⇒ arguments_of t m == []
+     | Falsity ⇒ arguments_of t m == []
+     | Not ⇒ (case arguments_of t m of [a] ⇒ decided fuel t ss a | _ ⇒ False)
+     | And ⇒ allb (λa. decided fuel t ss a) (arguments_of t m)
+     | Or ⇒ allb (λa. decided fuel t ss a) (arguments_of t m)
+     | Xor ⇒
+         (case arguments_of t m of [a; b] ⇒ decided fuel t ss a && decided fuel t ss b | _ ⇒ False)
+     | Implies ⇒
+         (case arguments_of t m of [a; b] ⇒ decided fuel t ss a && decided fuel t ss b | _ ⇒ False)
+     | Iff ⇒
+         (case arguments_of t m of [a; b] ⇒ decided fuel t ss a && decided fuel t ss b | _ ⇒ False)
+     | Equal ⇒
+         (case arguments_of t m of
+            [a; _] ⇒ numeric (sort_of t a) && sorted_shape fuel t ss a
+          | _ ⇒ False)
+     | _ ⇒ False)
+
+/// Whether the node `m` is a connective whose truth is stable under double
+/// negation when its arguments that the test `P` accepts are: a negation,
+/// a conjunction of accepted arguments, an implication to one, or an
+/// equivalence of two.
+def stable_step : (ℕ → bool) → table → ℕ → bool where
+  stable_step P t m =
+    (case operator_of t m of
+       Not ⇒ length (arguments_of t m) == 1
+     | And ⇒ allb P (arguments_of t m)
+     | Implies ⇒ (case arguments_of t m of [_; b] ⇒ P b | _ ⇒ False)
+     | Iff ⇒ (case arguments_of t m of [a; b] ⇒ P a && P b | _ ⇒ False)
+     | _ ⇒ False)
+
+/// Whether the truth of the node `m` is stable under double negation at
+/// every list of elements of the binders' sorts `ss`, within the given
+/// fuel: a decided node ([`decided`]), or a connective of stable arguments
+/// ([`stable_step`]).
+fun stable : ℕ → table → list sort → ℕ → bool where
+  stable Zero _ _ _ = False |
+  stable (Suc fuel) t ss m =
+    (decided (Suc fuel) t ss m || stable_step (λa. stable fuel t ss a) t m)
+
+/// Whether the leaf `Skolem k ws` of the fact `q` can be accepted over the
+/// nodes of a table, whatever its clause and witnesses: the fact has no
+/// witness variables, the matrix is a Boolean node, each binder's sort is
+/// the sort of a node up to the matrix, the constants up to the matrix are
+/// nullary, and the binders are of bit-vector sorts or the matrix is stable
+/// ([`stable`]). The engine tests it before it chooses witnesses
+/// (`Logic.SMT.Quantifiers.Engine.skolem_due`).
+def skolem_ready : table → fact → bool where
+  skolem_ready t q =
+    (let m = matrix q in
+     witness_sorts q == [] && sort_of t m == Boolean &&
+       allb (λs. anyb (λj. sort_of t j == s) [0 ..< Suc m]) (sorts q) &&
+       nullary_constants t (Suc m) &&
+       (allb (λs. sort_family s == BitVectors) (sorts q) || stable (Suc m) t (sorts q) m))
+
+/// Validate the leaf `Skolem k ws` of a clause over the nodes of a table,
+/// given the cited facts: the clause must be the atom of the fact numbered
+/// `k` true or the instance of its Boolean matrix at the witnesses `ws`
+/// false. The witnesses are nodes of the table beyond the matrix that fit
+/// its binders, and the table must hold the leaf's other conditions
+/// ([`skolem_ready`]).
+def validate_skolem : list fact → table → clause ℕ → ℕ → list ℕ → bool where
+  validate_skolem facts t c k ws =
+    (case nth facts k of
+       Nothing ⇒ False
+     | Just q ⇒
+         (let m = matrix q in
+          number q == k && allb (λw. m <? w && w <? size t) ws && fits t q ws &&
+            skolem_ready t q &&
+            (case c of
+               [Positive a; Negative b] ⇒
+                 b <? size t && node_at t a == Node (Quantifier k) [] Boolean &&
+                   instance_of (Suc m) t ws m b
+             | _ ⇒ False)))
+
+/// Witnessed instances.
+section Witnessed instances
+
+/// The bound below which a witnessed instance of the matrix `m` at the
+/// terms `ts` reads the table: just above the matrix and every term.
+def witness_bound : ℕ → list ℕ → ℕ where
+  witness_bound m ts = Suc (foldl maximum m ts)
+
+/// A fold of maxima lies above its start and above every listed number.
+lemma fold_maximum_above:
+  fixes m : ℕ
+    and ns : list ℕ
+  shows m ≤ foldl maximum m ns ∧ (∀x ← ns. x ≤ foldl maximum m ns)
+proof (induct ns arbitrary: m)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons x rest low)
+  let ?top = foldl maximum (maximum low x) rest
+  have bounds: maximum low x ≤ ?top ∧ (∀y ← rest. y ≤ ?top)
+    by (rule Cons.IH)
+  have first: maximum low x ≤ ?top
+    using bounds
+    by blast
+  have others: ∀y ← rest. y ≤ ?top
+    using bounds
+    by blast
+  have low_below: low ≤ maximum low x
+    by simp
+  have x_below: x ≤ maximum low x
+    by simp
+  have left: low ≤ ?top
+    using first low_below
+    by omega
+  have right: x ≤ ?top
+    using first x_below
+    by omega
+  show ?case
+    using left right others
+    by simp
+qed
+
+/// The matrix and every term lie below their witness bound.
+lemma witness_bound_above:
+  shows m < witness_bound m ts ∧ (∀x ← ts. x < witness_bound m ts)
+using fold_maximum_above[of m ts]
+by (simp add: witness_bound.def list.every_member; auto)
+
+/// A fold of maxima of numbers below a bound lies below it.
+lemma fold_maximum_below:
+    fixes m k : ℕ
+      and ns : list ℕ
+  assumes start: m < k
+      and listed: ∀x ← ns. x < k
+    shows foldl maximum m ns < k
+using start listed
+proof (induct ns arbitrary: m)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons x rest low)
+  have maximum low x < k
+    using Cons.prems
+    by (cases (low ≤? x); simp add: maximum.def)
+  then show ?case
+    using Cons.IH Cons.prems
+    by simp
+qed
+
+/// The witness bound of a matrix and terms below a bound is at most it.
+lemma witness_bound_within:
+  assumes matrix_below: m < k
+    shows (∀x ← ts. x < k) ⇒ witness_bound m ts ≤ k
+using fold_maximum_below[OF matrix_below]
+by (simp add: witness_bound.def; auto)
+
+/// Validate the leaf `Instance k ts ws` with witnesses of a clause over the
+/// nodes of a table, given the cited facts: the clause must be the atom of
+/// the fact numbered `k` false or the instance of its Boolean matrix true
+/// at the terms `ts` for its universal variables and the witnesses `ws` for
+/// its witness variables. The terms are nodes of the table of the universal
+/// variables' sorts, in order; the witnesses are nodes of the table of the
+/// witness variables' sorts, in order, from the [`witness_bound`] of the
+/// matrix and the terms on; each witness sort is the sort of a node below
+/// the bound; and the constants below the bound take no arguments.
+def validate_witnessed : list fact → table → clause ℕ → ℕ → list ℕ → list ℕ → bool where
+  validate_witnessed facts t c k ts ws =
+    (case nth facts k of
+       Nothing ⇒ False
+     | Just q ⇒
+         (let m = matrix q in
+          let n = witness_bound m ts in
+          number q == k && allb (λx. x <? size t) ts && List.map (sort_of t) ts == sorts q &&
+            allb (λw. n ≤? w && w <? size t) ws && List.map (sort_of t) ws == witness_sorts q &&
+            sort_of t m == Boolean &&
+            allb (λs. anyb (λj. sort_of t j == s) [0 ..< n]) (witness_sorts q) &&
+            nullary_constants t n &&
+            (case c of
+               [Negative a; Positive b] ⇒
+                 b <? size t && node_at t a == Node (Quantifier k) [] Boolean &&
+                   instance_of (Suc m) t (ts ++ ws) m b
+             | _ ⇒ False)))
+
+/// Examples.
+section Examples
+
+/// The table of the fact $\forall x.\, f(g(x)) = x$, with its matrix at
+/// position 5 and its atom at 6, and of its instance $f(g(a)) = a$ at 10,
+/// for a constant $a$ at 7 of one uninterpreted sort.
+def certified_table : table where
+  certified_table =
+    foldl (λt n. (let (t1, _) = intern t n in t1)) empty
+      [Node (Bound 0) [] (Uninterpreted 0); Node (Function 1) [2] (Uninterpreted 0);
+       Node (Function 0) [3] (Uninterpreted 0); Node Equal [4; 2] Boolean;
+       Node (Quantifier 0) [] Boolean; Node (Constant 0) [] (Uninterpreted 0);
+       Node (Function 1) [7] (Uninterpreted 0); Node (Function 0) [8] (Uninterpreted 0);
+       Node Equal [9; 7] Boolean]
+
+/// The clause $\lnot q_0 \lor f(g(a)) = a$ is the instance at $a$.
+example instance_accepted:
+  shows lift (validate_instance [Fact 0 [Uninterpreted 0] 5 []] certified_table
+      [Negative 6; Positive 10] 0 [7])
+by compute
+
+/// At $g(a)$ the instance would be $f(g(g(a))) = g(a)$, which is not the
+/// node of the clause; the clause written the other way round, and a term
+/// of the wrong sort, are refused as well.
+example instances_refused:
+  shows ¬lift (validate_instance [Fact 0 [Uninterpreted 0] 5 []] certified_table
+      [Negative 6; Positive 10] 0 [8]) ∧
+    ¬lift (validate_instance [Fact 0 [Uninterpreted 0] 5 []] certified_table
+      [Positive 10; Negative 6] 0 [7]) ∧
+    ¬lift (validate_instance [Fact 0 [Uninterpreted 0] 5 []] certified_table
+      [Negative 6; Positive 10] 0 [6])
+by compute
+
+/// The table of the fact $\forall x : \mathrm{bool}.\, x = \top \lor x = \bot$,
+/// with its matrix at position 5 and its atom at 6, and of its instance at a
+/// position 20 beyond the table: the disjunction at 9 of the equations at 7
+/// and 8.
+def beyond_table : table where
+  beyond_table =
+    foldl (λt n. (let (t1, _) = intern t n in t1)) empty
+      [Node (Bound 0) [] Boolean; Node Equal [2; 0] Boolean; Node Equal [2; 1] Boolean;
+       Node Or [3; 4] Boolean; Node (Quantifier 0) [] Boolean; Node Equal [20; 0] Boolean;
+       Node Equal [20; 1] Boolean; Node Or [7; 8] Boolean]
+
+/// Terms and instance nodes beyond the table are refused, although the
+/// default node there is Boolean: the instance at position 20 fits the
+/// Boolean binder and has the shape of the matrix, and the matrix $\top$ of
+/// a second fact has the shape of the default node at position 20, but a
+/// model may make either clause false.
+example positions_beyond_table_refused:
+  shows ¬lift (validate_instance [Fact 0 [Boolean] 5 []] beyond_table
+      [Negative 6; Positive 9] 0 [20]) ∧
+    ¬lift (validate_instance [Fact 0 [Boolean] 0 []] beyond_table
+      [Negative 6; Positive 20] 0 [3])
+by compute
+
+/// The table of the fact $\forall x : \mathrm{bv}_8.\, x = x$, with its
+/// matrix at position 3 and its atom at 4, of a witness constant $w$ of the
+/// same sort at 5, and of the instance $w = w$ at 6.
+def skolem_table : table where
+  skolem_table =
+    foldl (λt n. (let (t1, _) = intern t n in t1)) empty
+      [Node (Bound 0) [] (BitVector 8); Node Equal [2; 2] Boolean;
+       Node (Quantifier 0) [] Boolean; Node (Constant 0) [] (BitVector 8);
+       Node Equal [5; 5] Boolean]
+
+/// The clause $q_0 \lor w \neq w$ is the Skolem clause at $w$. The clause
+/// written the other way round is refused, and so is the matrix's own bound
+/// variable as a witness, since it precedes the matrix.
+example skolem_validated:
+  shows lift (validate_skolem [Fact 0 [BitVector 8] 3 []] skolem_table
+      [Positive 4; Negative 6] 0 [5]) ∧
+    ¬lift (validate_skolem [Fact 0 [BitVector 8] 3 []] skolem_table
+      [Negative 6; Positive 4] 0 [5]) ∧
+    ¬lift (validate_skolem [Fact 0 [BitVector 8] 3 []] skolem_table
+      [Positive 4; Negative 3] 0 [2])
+by compute
+
+/// The table of the fact $\forall x : \mathrm{int}.\, x = c \Rightarrow f(x) = c$,
+/// with its matrix at position 7 and its atom at 8, of a witness constant
+/// $w$ at 9, and of the instance $w = c \Rightarrow f(w) = c$ at 13.
+def stable_table : table where
+  stable_table =
+    foldl (λt n. (let (t1, _) = intern t n in t1)) empty
+      [Node (Bound 0) [] Integer; Node (Constant 0) [] Integer; Node Equal [2; 3] Boolean;
+       Node (Function 0) [2] Integer; Node Equal [5; 3] Boolean; Node Implies [4; 6] Boolean;
+       Node (Quantifier 0) [] Boolean; Node (Constant 1) [] Integer; Node Equal [9; 3] Boolean;
+       Node (Function 0) [9] Integer; Node Equal [11; 3] Boolean; Node Implies [10; 12] Boolean]
+
+/// The table of the fact $\forall x.\, x = c$ over an uninterpreted sort,
+/// with its matrix at position 4 and its atom at 5, of a witness constant
+/// $w$ at 6, and of the instance $w = c$ at 7.
+def opaque_table : table where
+  opaque_table =
+    foldl (λt n. (let (t1, _) = intern t n in t1)) empty
+      [Node (Bound 0) [] (Uninterpreted 0); Node (Constant 0) [] (Uninterpreted 0);
+       Node Equal [2; 3] Boolean; Node (Quantifier 0) [] Boolean;
+       Node (Constant 1) [] (Uninterpreted 0); Node Equal [6; 3] Boolean]
+
+/// Over the integers, an implication to an equation is stable, so the
+/// clause $q_0 \lor \lnot(w = c \Rightarrow f(w) = c)$ is the Skolem clause
+/// at $w$. An equation at an uninterpreted sort is not, so its Skolem
+/// clause is refused.
+example stable_skolem_validated:
+  shows lift (stable 8 stable_table [Integer] 7) ∧
+    lift (validate_skolem [Fact 0 [Integer] 7 []] stable_table
+      [Positive 8; Negative 13] 0 [9]) ∧
+    ¬lift (stable 5 opaque_table [Uninterpreted 0] 4) ∧
+    ¬lift (validate_skolem [Fact 0 [Uninterpreted 0] 4 []] opaque_table
+      [Positive 5; Negative 7] 0 [6])
+by compute
+
+/// The table of the fact $\forall x : \mathrm{bv}_8.\, \exists y.\, y = x$,
+/// with its matrix at position 4 and its atom at 5, of a constant $a$ at 6
+/// and a witness constant $w$ at 7 of the same sort, and of the instance
+/// $w = a$ at 8.
+def witnessed_table : table where
+  witnessed_table =
+    foldl (λt n. (let (t1, _) = intern t n in t1)) empty
+      [Node (Bound 0) [] (BitVector 8); Node (Bound 1) [] (BitVector 8); Node Equal [3; 2] Boolean;
+       Node (Quantifier 0) [] Boolean; Node (Constant 0) [] (BitVector 8);
+       Node (Constant 1) [] (BitVector 8); Node Equal [7; 6] Boolean]
+
+/// The clause $\lnot q_0 \lor w = a$ is the instance at $a$ with the witness
+/// $w$. The constant $a$ itself is refused as the witness, since it lies
+/// below the bound, and so is an instance without witnesses at $a$ and $w$,
+/// which would read the witness variable as universal.
+example witnessed_validated:
+  shows lift (validate_witnessed [Fact 0 [BitVector 8] 4 [BitVector 8]] witnessed_table
+      [Negative 5; Positive 8] 0 [6] [7]) ∧
+    ¬lift (validate_witnessed [Fact 0 [BitVector 8] 4 [BitVector 8]] witnessed_table
+      [Negative 5; Positive 8] 0 [6] [6]) ∧
+    ¬lift (validate_instance [Fact 0 [BitVector 8] 4 [BitVector 8]] witnessed_table
+      [Negative 5; Positive 8] 0 [6; 7])
+by compute

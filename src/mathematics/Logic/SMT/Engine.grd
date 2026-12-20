@@ -1,0 +1,319 @@
+/// The assembled SMT engine: the core engine of
+/// [`theory@Logic.SMT.Core.Solver`] with every theory solver.
+///
+/// [`theories`] puts the theory solvers side by side with
+/// `Logic.SMT.Core.Theory.combine`: linear arithmetic over the integers and
+/// the reals, arrays, the datatypes of the problem's signature,
+/// bit-vectors, strings and the instantiation of the problem's quantified
+/// facts. Their families are disjoint, so each callback about a family
+/// reaches the solver that serves it. A callback about the core's own
+/// family, which no theory serves, reaches the last solver, the quantifier
+/// solver, whose answers to it are empty. The quantifier solver serves its
+/// family only when the problem cites a quantified fact
+/// ([`instantiation`]): the core encodes every formula in both polarities
+/// for a solver that instantiates facts, while the definitional clauses of
+/// a quantifier-free problem keep to the polarities of its assertions.
+///
+/// The [`limits`] of a search bound the steps of the CDCL loop, the
+/// requests of each consultation of the theories, the SAT variables that
+/// bit-blasting may use for wires, the width above which bit-vector
+/// multiplications and divisions are abstracted, whether bit-blasting is
+/// eager, the instances of quantified facts, the initial generation bound
+/// of instantiation, and whether the assertions are solved for their
+/// definitions; [`defaults`] gives the usual ones. [`search_problem`]
+/// proposes an answer to a problem: a model of its assertions, a
+/// refutation, or unknown; [`search_problem_with_refusals`] also counts the
+/// lemmas that the theories withheld because the checker's test refused
+/// them, each a defect of its theory. [`solve_problem`] keeps a refutation only when
+/// its certificate checks against the problem. [`model_by_elimination`]
+/// seeks a model of a problem through its reduction by unconstrained-term
+/// elimination (`Logic.SMT.Preprocess.Unconstrained.Elimination`): it
+/// searches the reduced problem, reconstructs a candidate model of the
+/// original from a model found, and keeps the candidate only when every
+/// assertion of the original evaluates to true in it
+/// (`Logic.SMT.Core.Evaluation.satisfies`). A refutation of the reduced
+/// problem is never used.
+///
+/// The queries of a script are solved incrementally, one engine kept
+/// across them (`Logic.SMT.Core.Incremental`): [`begin_script`] starts on a
+/// script's table, and [`solve_next`] answers each query in turn, as
+/// [`solve_problem`] answers it alone. The theories instantiate the facts
+/// that the queries cite, so a query citing other facts than the session's
+/// begins a new session for them. When the limits solve equations, so does
+/// every query once its session has prepared a formula. Solving eliminates
+/// a constant $x$ that a definition $x = t$ of a formula gives: $x$ reaches
+/// no theory, and the definition stays an atom outside the core, which the
+/// formula's clauses alone decide. A later query in the same session could
+/// assert a formula mentioning $x$ again; the core would then see $x$
+/// without its definition and could answer with a model that violates it.
+/// So a session that solves answers one query
+/// (`Logic.SMT.Core.Incremental.solves_query`), and its model gives $x$ the
+/// value of $t$ (`Logic.SMT.Core.Solver.complete_answer`). A script counts
+/// the sessions it has begun afresh ([`fresh_starts`]), and
+/// [`learned_so_far`] gives the clauses that the search of its session has
+/// learned, so that the queries of a script can be compared with their
+/// answers alone.
+///
+/// The theory holds definitions only. Evaluating the engine in the kernel
+/// is far too slow for examples of whole searches, so its end-to-end
+/// evidence comes from the extracted engine and from replaying its
+/// refutations in the kernel.
+theory Logic.SMT.Engine where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.List.Equality
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.Arrays.Theory.Solver as Arrays
+import Logic.SMT.BitVector.Theory.Solver as BitVector
+import Logic.SMT.Certificate.Basic as Certificate
+import Logic.SMT.Certificate.Check as Check
+import Logic.SMT.Core.Evaluation as Evaluation
+import Logic.SMT.Core.Incremental as Incremental
+open import Logic.SMT.Core.Model
+open import Logic.SMT.Core.Solver
+import Logic.SMT.Core.State as State
+open import Logic.SMT.Core.Theory
+import Logic.SMT.Datatypes.Solver as Datatypes
+import Logic.SMT.Datatypes.State as DatatypeState
+import Logic.SMT.Integer.Theory as Integer
+import Logic.SMT.Preprocess.Unconstrained.Elimination as Elimination
+import Logic.SMT.Preprocess.Unconstrained.Reconstruction as Reconstruction
+import Logic.SMT.Quantifiers.Engine as Quantifiers
+import Logic.SMT.Quantifiers.Fact as Facts
+import Logic.SMT.Strings.Theory.Solver.Final as Strings
+import Logic.SMT.Strings.Theory.Solver.State as StringState
+import Logic.SMT.Terms.Sort as Sort
+open import Logic.SMT.Terms.Table
+
+/// Limits.
+section Limits
+
+/// The limits of a search.
+structure limits = Limits
+  /// The steps of the CDCL loop.
+  steps : ℕ,
+  /// The requests that each consultation of the theories may queue.
+  request_budget : ℕ,
+  /// The SAT variables that bit-blasting may use for wires.
+  wire_budget : ℕ,
+  /// The width above which bit-vector multiplications and divisions with
+  /// no literal operand are abstracted.
+  abstraction_width : ℕ,
+  /// Whether bit-blasting is eager: the cone of a bit-vector atom is
+  /// blasted once the atom is registered, rather than once it is first
+  /// assigned.
+  eager_blasting : bool,
+  /// The instances of quantified facts that the search may emit.
+  instance_budget : ℕ,
+  /// The initial generation bound of instantiation: instances of a greater
+  /// generation wait until a round emits nothing.
+  generation_bound : ℕ,
+  /// Whether the assertions are solved for their definitions before they
+  /// are rewritten (`Logic.SMT.Preprocess.Solve`), when the problem cites
+  /// no quantified fact and observes no node. A refutation's certificate is
+  /// checked either way; a script that solves begins a new session for each
+  /// query after the first, so that each query's model is proposed from its
+  /// own formulas.
+  solve_equations : bool,
+  /// The final checks of each query that may submit lemmas about monomials
+  /// (`Logic.SMT.Integer.Theory.request_product_lemmas`). A query that the
+  /// lemmas do not settle spends them all before it gives up.
+  product_rounds : ℕ,
+  /// The most violated monomials whose lemmas one such final check
+  /// submits. More lemmas a round exclude more of a wrong model at once, so
+  /// that some queries settle in fewer rounds, but every lemma stays in the
+  /// problem that the search carries, and on some satisfiable queries a
+  /// larger budget hides the model from the search.
+  product_budget : ℕ
+
+/// The usual limits: a million steps of the loop, 64 requests at each
+/// consultation, a million wires, abstraction above width 8, lazy
+/// bit-blasting, a thousand instances, the generation bound 1, under which
+/// the instances over the problem's own terms are emitted at once, no
+/// solving of equations, and 64 rounds of lemmas about monomials, each for
+/// at most 8 monomials. The small budgets of lemmas make a nonlinear query
+/// that they do not settle give up early, as a proof method needs when an
+/// alternative may follow it.
+def defaults : limits where
+  defaults = Limits 1000000 64 1000000 8 False 1000 1 False 64 8
+
+/// The limits for SMT-LIB scripts: [`defaults`] with 1024 rounds of lemmas
+/// about monomials, each for at most 32 monomials. A query of a script that
+/// gives up is answered as one that runs out of time is, so a nonlinear
+/// query may search for longer. On the QF_NIA problems of the SMT-LIB
+/// benchmarks these budgets settle more queries than those of `defaults`,
+/// though the larger lemma budget hides the model of a few satisfiable
+/// queries that the smaller one settles.
+def script_defaults : limits where
+  script_defaults = with_product_budget 32 (with_product_rounds 1024 defaults)
+
+/// Theories.
+section Theories
+
+/// The states of the theory solvers of [`theories`].
+alias theory_states =
+  Integer.arithmetic_theory × Arrays.solver_state × DatatypeState.datatype_state ×
+    BitVector.solver_state × StringState.string_state × Quantifiers.quantifier_state
+
+/// The quantifier solver for the cited facts `facts`, serving its family
+/// only when there is a fact to instantiate.
+def instantiation : list Facts.fact → solver Quantifiers.quantifier_state where
+  instantiation facts =
+    let cited = (case facts of [] ⇒ False | _ # _ ⇒ True) in
+    with_serves (λf. cited && f == Sort.Quantifiers) (Quantifiers.quantifier_solver facts)
+
+/// The theory solvers for the problem `p`, side by side: arithmetic,
+/// arrays, the datatypes of its signature, bit-vectors, strings and the
+/// instantiation of its facts.
+def theories : Check.problem → solver theory_states where
+  theories p =
+    combine Integer.arithmetic_solver
+      (combine Arrays.array_solver
+         (combine (Datatypes.datatype_solver (Check.datatypes p))
+            (combine BitVector.bit_vectors
+               (combine Strings.string_solver (instantiation (Check.facts p))))))
+
+/// The initial states of [`theories`] under the limits `l`: nothing
+/// registered, the budgets of lemmas about monomials, the wire budget,
+/// abstraction width and eagerness of bit-blasting, and the instance budget
+/// and the generation bound.
+def initial_states : limits → theory_states where
+  initial_states l =
+    (Integer.initial_theory (product_rounds l) (product_budget l), Arrays.initial_state,
+     DatatypeState.empty_state,
+     BitVector.initial_state (wire_budget l) (abstraction_width l) (eager_blasting l),
+     StringState.empty_state,
+     Quantifiers.initial_state (instance_budget l) (generation_bound l))
+
+/// Solving.
+section Solving
+
+/// Search for an answer to the problem `p` under the limits `l` with every
+/// theory, as `Logic.SMT.Core.Solver.search` does. The answer is proposed:
+/// a refutation's certificate is not checked.
+def search_problem : Check.problem → limits → Certificate.outcome model node where
+  search_problem p l =
+    search (theories p) (initial_states l) p (steps l) (request_budget l) (solve_equations l)
+
+/// Search for an answer to the problem `p` under the limits `l` as
+/// [`search_problem`] does, with the number of lemmas that the theories
+/// withheld because the checker's test refused them
+/// (`Logic.SMT.Core.Solver.search_with_refusals`): each is a defect of its
+/// theory.
+def search_problem_with_refusals : Check.problem → limits → Certificate.outcome model node × ℕ where
+  search_problem_with_refusals p l =
+    search_with_refusals (theories p) (initial_states l) p (steps l) (request_budget l)
+      (solve_equations l)
+
+/// Solve the problem `p` under the limits `l` with every theory, as
+/// `Logic.SMT.Core.Solver.solve` does: a model of the assertions, a
+/// refutation whose certificate checks against the problem, or unknown.
+def solve_problem : Check.problem → limits → Certificate.outcome model node where
+  solve_problem p l =
+    solve (theories p) (initial_states l) p (steps l) (request_budget l) (solve_equations l)
+
+/// A model of the problem `p` under the limits `l` found through its
+/// reduction by unconstrained-term elimination: the candidate that a model
+/// of the reduced problem gives
+/// (`Logic.SMT.Preprocess.Unconstrained.Reconstruction.reconstruct`), when
+/// every assertion of `p` is true in it. Nothing when `p` cites a
+/// quantified fact, when a node of its table is not evaluated exactly
+/// (`Logic.SMT.Core.Evaluation.evaluates_exactly`), so that the check
+/// might accept a candidate that is not a model, when no application is
+/// eliminated, when the search finds no model of the reduced problem, or
+/// when the candidate makes an assertion false or valueless.
+def model_by_elimination : Check.problem → limits → maybe model where
+  model_by_elimination p l =
+    (case Check.facts p of
+       _ # _ ⇒ Nothing
+     | [] ⇒
+         if notb (Evaluation.evaluates_exactly (Check.terms p)) then Nothing
+         else
+           (case Elimination.eliminate p of
+              Nothing ⇒ Nothing
+            | Just r ⇒
+                (case search_problem (Elimination.reduced r) l of
+                   Certificate.Model m ⇒
+                     (let candidate = Reconstruction.reconstruct r m in
+                      if Evaluation.satisfies candidate (Check.assertions p) then Just candidate
+                      else Nothing)
+                 | _ ⇒ Nothing)))
+
+/// Scripts.
+section Scripts
+
+/// A script being solved incrementally: the state of its queries so far,
+/// the facts that its theories instantiate, and the number of times it has
+/// begun afresh.
+structure script = Script
+  /// The incremental state of the queries answered so far.
+  answered : Incremental.incremental theory_states,
+  /// The facts that the theories of the state instantiate.
+  instantiated : list Facts.fact,
+  /// The number of times a query has begun a new session: one citing other
+  /// facts than the script's theories instantiate, or one after the first
+  /// that prepares a formula when the limits solve equations.
+  fresh_starts : ℕ
+
+/// Whether two lists of facts are the same facts, in the same order: the
+/// same numbers, sorts of universal variables, matrices and sorts of witness
+/// variables.
+fun same_facts : list Facts.fact → list Facts.fact → bool where
+  same_facts [] [] = True |
+  same_facts (Facts.Fact k ss m rs # fs) (Facts.Fact k' ss' m' rs' # fs') =
+    k == k' && ss == ss' && m == m' && rs == rs' && same_facts fs fs' |
+  same_facts _ _ = False
+
+/// The script whose first query has the problem `p`, under the limits
+/// `l`: its theories instantiate the query's facts, and no query has been
+/// answered.
+def begin_script : Check.problem → limits → script where
+  begin_script p l =
+    Script (Incremental.begin_script (initial_states l) (Check.terms p)) (Check.facts p) Zero
+
+/// The number of clauses that the search of the script's current session
+/// has learned over its queries so far
+/// (`Logic.SMT.Core.Incremental.learned_so_far`); it starts again from zero
+/// when the script begins afresh.
+def learned_so_far : script → ℕ where
+  learned_so_far sc = Incremental.learned_so_far (answered sc)
+
+/// The incremental state `i` at the start of a query, with the per-query
+/// budgets of its theories restored: the arithmetic theory's rounds of
+/// lemmas about monomials (`Logic.SMT.Integer.Theory.restore_rounds`).
+def restore_budgets :
+    Incremental.incremental theory_states → Incremental.incremental theory_states where
+  restore_budgets i =
+    let e = Incremental.engine_of i in
+    let (arithmetic, others) = State.theories e in
+    Incremental.with_engine (State.with_theories (Integer.restore_rounds arithmetic, others) e) i
+
+/// Solve the next query of the script `sc`, whose problem `p` asserts its
+/// first `k` formulas and assumes the others, under the limits `l`, as
+/// `Logic.SMT.Core.Incremental.solve_query` does: a model, which values
+/// the nodes `observed` too, a refutation whose certificate checks against
+/// `p`, or unknown, with the script after the query. A query citing other
+/// facts than the script's theories instantiate begins the script afresh
+/// for its own, and so does a query whose session has prepared a formula
+/// when the limits solve equations, since a session that solves answers
+/// one query. Each counts as a fresh start. Every query begins with the
+/// per-query budgets of the theories restored ([`restore_budgets`]).
+def solve_next : script → Check.problem → ℕ → list ℕ → limits →
+    script × Certificate.outcome model node where
+  solve_next sc p k observed l =
+    let kept =
+      same_facts (instantiated sc) (Check.facts p) &&
+        (notb (solve_equations l) || Incremental.unprepared (answered sc)) in
+    let current =
+      (if kept then sc else with_fresh_starts (Suc (fresh_starts sc)) (begin_script p l)) in
+    case current of
+      Script previous facts starts ⇒
+        let (state, found) =
+          Incremental.solve_query (theories p) (steps l) (request_budget l) (solve_equations l)
+            (restore_budgets previous) p k observed in
+        (Script state facts starts, found)

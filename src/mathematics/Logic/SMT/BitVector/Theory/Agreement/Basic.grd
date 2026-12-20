@@ -1,0 +1,280 @@
+/// Facts about the reference bit-blaster of
+/// [`theory@Logic.SMT.BitVector.Theory.Blast.Telescope`] that the agreement
+/// of the engine's blaster with the checker's rests on.
+///
+/// The engine extends its telescope one entry at a time, blasting each entry
+/// with [`blast_entry`] after the blocks and frontier it holds, while the
+/// checker blasts the certificate's whole telescope at once. Blasting a
+/// telescope with one more entry is blasting the entry after the telescope
+/// ([`blast_snoc`]); blasting a telescope blasts each of its prefixes with the
+/// same blocks and gate clauses at their indices ([`blast_prefix`]). A leaf
+/// of a bit-blasting step reads its clause in a certificate by
+/// [`certificate_leaf`]; that reading survives every extension of the
+/// certificate ([`certificate_leaf_extends`]), and it is the clause that
+/// [`Checking.blast_valid`] reads in the checked certificate
+/// ([`checked_leaf_clause`], [`blast_valid_read`]).
+theory Logic.SMT.BitVector.Theory.Agreement.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.List.Index
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+import Logic.SMT.BitVector.Basic as Wire
+open import Logic.SMT.BitVector.Compilation.Basic
+open import Logic.SMT.BitVector.Theory.Blast.Certificate
+import Logic.SMT.BitVector.Theory.Blast.Check as Checking
+open import Logic.SMT.BitVector.Theory.Blast.Telescope
+
+/// Blasting a telescope in parts.
+section Parts
+
+/// Blasting the entries of a concatenation blasts the first part, then the
+/// second after it.
+lemma blast_entries_append:
+  shows blast_entries bounds before start (first ++ later) =
+    Maybe.bind (blast_entries bounds before start first)
+      (λmiddle. blast_entries bounds (Vector.push_list before first) middle later)
+by (induct first arbitrary: before start) (auto simp: Maybe.bind_assoc)
+
+/// Blasting further entries keeps the blocks of the entries before them and
+/// adds one block for each, and adds gates before the gates of the earlier
+/// entries, which are kept newest first.
+lemma blast_entries_grows:
+  assumes run: blast_entries bounds before state later = Just state'
+      and formed: VectorLaws.well_formed (blocks state)
+    shows VectorLaws.well_formed (blocks state') ∧
+      Vector.size (blocks state') = Vector.size (blocks state) + length later ∧
+      (∀i x. Vector.get (blocks state) i = Just x ⇒ Vector.get (blocks state') i = Just x) ∧
+      ∃new. gates state' = new ++ gates state
+using run formed
+proof (induct later arbitrary: before state)
+  case (Nil earlier current)
+  have same: state' = current
+    using Nil.prems(1)
+    by simp
+  have gates current = [] ++ gates current
+    by simp
+  then show ?case
+    using same Nil.prems(2)
+    by auto
+next
+  case (Cons e rest earlier current)
+  obtain result where tail: blast_entries bounds (Vector.push earlier e)
+                 (Blasted (Vector.push (blocks current) (wires result))
+                   (reverse (pending result) # gates current)
+                   ((entry_start e, next_wire result) # allocations current) (next_wire result)) rest =
+                 Just state'
+    using Cons.prems(1)
+    by (auto simp: Maybe.bind_eq_just)
+  have pushed: VectorLaws.well_formed (Vector.push (blocks current) (wires result))
+    using Cons.prems(2)
+    by (rule VectorLaws.well_formed_push)
+  have later: VectorLaws.well_formed (blocks state') ∧
+      Vector.size (blocks state') = Vector.size (Vector.push (blocks current) (wires result)) + length rest ∧
+      (∀i x. Vector.get (Vector.push (blocks current) (wires result)) i = Just x ⇒
+        Vector.get (blocks state') i = Just x) ∧
+      (∃new. gates state' = new ++ (reverse (pending result) # gates current))
+    using Cons.IH[OF tail] pushed
+    by simp
+  obtain new where grown: gates state' = new ++ (reverse (pending result) # gates current)
+    using later
+    by blast
+  have gates state' = (new ++ [reverse (pending result)]) ++ gates current
+    using grown
+    by simp
+  then show ?case
+    using later VectorLaws.get_push_kept[OF Cons.prems(2)]
+    by auto
+qed
+
+/// A blasted telescope with one more entry, given the entry's translation:
+/// its block pushed, its gates after the others in allocation order, and its
+/// allocation recorded.
+def append_entry : blasted → entry → translation → blasted where
+  append_entry r e result =
+    Blasted (Vector.push (blocks r) (wires result)) (gates r ++ [reverse (pending result)])
+      (allocations r ++ [(entry_start e, next_wire result)]) (next_wire result)
+
+/// The reference blaster blasts a telescope with one more entry by blasting
+/// the entry after the telescope's blocks and frontier.
+lemma blast_snoc:
+  assumes blasted: blast bounds first = Just r
+    shows blast bounds (first ++ [e]) =
+      Maybe.map (append_entry r e)
+        (blast_entry bounds (Vector.push_list Vector.empty first) (blocks r) (frontier r) e)
+proof -
+  obtain state where run: blast_entries bounds Vector.empty (Blasted Vector.empty [] [] 0) first = Just state
+                 and made: r = Blasted (blocks state) (reverse (gates state)) (reverse (allocations state))
+                             (frontier state)
+    using blasted
+    by (auto simp: blast.def Maybe.map_bind Maybe.bind_eq_just)
+  show ?thesis
+    using run made
+    by (cases (blast_entry bounds (Vector.push_list Vector.empty first) (blocks state) (frontier state) e))
+      (auto simp: blast.def blast_entries_append append_entry.def)
+qed
+
+/// Blasting a telescope blasts each of its prefixes, and the blocks and gate
+/// clauses of the prefix are those of the telescope at their indices.
+lemma blast_prefix:
+  assumes blasted: blast bounds (first ++ later) = Just r'
+  obtains r where blast bounds first = Just r
+      and ∀i x. Vector.get (blocks r) i = Just x ⇒ Vector.get (blocks r') i = Just x
+      and ∀k c. Vector.get (gate_clauses r) k = Just c ⇒ Vector.get (gate_clauses r') k = Just c
+proof -
+  obtain state state' where run: blast_entries bounds Vector.empty (Blasted Vector.empty [] [] 0) first = Just state
+                        and tail: blast_entries bounds (Vector.push_list Vector.empty first) state later = Just state'
+                        and made: r' = Blasted (blocks state') (reverse (gates state')) (reverse (allocations state'))
+                                    (frontier state')
+    using blasted
+    by (auto simp: blast.def blast_entries_append Maybe.map_bind Maybe.bind_eq_just)
+  have formed: VectorLaws.well_formed (blocks state)
+    using blast_entries_grows[OF run]
+    by simp
+  obtain new where grown: gates state' = new ++ gates state
+    using blast_entries_grows[OF tail formed]
+    by auto
+  let ?r = Blasted (blocks state) (reverse (gates state)) (reverse (allocations state)) (frontier state)
+  have first_blasted: blast bounds first = Just ?r
+    using run
+    by (simp add: blast.def)
+  have kept_blocks: ∀i x. Vector.get (blocks ?r) i = Just x ⇒ Vector.get (blocks r') i = Just x
+    using blast_entries_grows[OF tail formed] made
+    by simp
+  have kept_gates: Vector.get (gate_clauses r') k = Just c
+      if found: Vector.get (gate_clauses ?r) k = Just c
+      for k c
+  proof -
+    have old: nth (Wire.encode (concat (reverse (gates state)))) k = Just c
+      using found
+      by (simp add: gate_clauses.def)
+    have inside: k < length (Wire.encode (concat (reverse (gates state))))
+      using nth_member_bound[OF old]
+      by simp
+    show ?thesis
+      using made grown old nth_append_left[OF inside]
+      by (simp add: gate_clauses.def Wire.encode.def)
+  qed
+  show ?thesis
+    using that first_blasted kept_blocks kept_gates
+    by blast
+qed
+
+/// The gate clauses of a blasted telescope with one more entry: those of
+/// the telescope, then the entry's in allocation order.
+lemma gate_clauses_append_entry:
+  shows gate_clauses (append_entry r e result) =
+    Vector.of_list (Wire.encode (concat (gates r)) ++ Wire.encode (reverse (pending result)))
+by (simp add: gate_clauses.def append_entry.def Wire.encode.def)
+
+/// The blocks of a blasted telescope form a well-formed vector with one
+/// block for each entry.
+lemma blast_blocks:
+  assumes blasted: blast bounds first = Just r
+    shows VectorLaws.well_formed (blocks r) ∧ Vector.size (blocks r) = length first
+proof -
+  obtain state where run: blast_entries bounds Vector.empty (Blasted Vector.empty [] [] 0) first = Just state
+                 and made: r = Blasted (blocks state) (reverse (gates state)) (reverse (allocations state))
+                             (frontier state)
+    using blasted
+    by (auto simp: blast.def Maybe.map_bind Maybe.bind_eq_just)
+  have Vector.size (Vector.empty : Vector.vector (list ℕ)) = 0
+    by (simp add: Vector.empty.def)
+  then show ?thesis
+    using blast_entries_grows[OF run] made VectorLaws.well_formed_empty
+    by simp
+qed
+
+/// Reading leaves.
+section Leaves
+
+/// The clause that a bit-blasting leaf reads in a certificate: the clause of
+/// the gate or link it names in the telescope as the reference blaster
+/// blasts it within the certificate's wire bound, or nothing when the
+/// telescope does not blast or the leaf names a missing gate clause or link.
+def certificate_leaf : blast_certificate → blast_lemma → maybe (CNF.clause ℕ) where
+  certificate_leaf c l =
+    Maybe.bind (blast (Limits (wire_bound c) 0) (entries c)) (λr.
+      leaf_clause (Vector.of_list (links c)) r (gate_clauses r) l)
+
+/// **A leaf reads the same clause in every extension of a certificate**
+/// that blasts: one with further entries after the telescope and further
+/// links after its links, within the same wire bound. So a clause that the
+/// solver sends for a leaf of its telescope as it stands still reads as that
+/// clause in the certificate of every later state.
+lemma certificate_leaf_extends:
+  assumes read: certificate_leaf (BlastCertificate first joined bound) l = Just d
+      and blasted: blast (Limits bound 0) (first ++ later) = Just r'
+    shows certificate_leaf (BlastCertificate (first ++ later) (joined ++ added) bound) l = Just d
+proof -
+  obtain r where prefix: blast (Limits bound 0) first = Just r
+             and blocks_kept: ∀i x. Vector.get (blocks r) i = Just x ⇒ Vector.get (blocks r') i = Just x
+             and gates_kept: ∀k c. Vector.get (gate_clauses r) k = Just c ⇒ Vector.get (gate_clauses r') k = Just c
+    by (rule blast_prefix[OF blasted])
+  have clause: leaf_clause (Vector.of_list joined) r (gate_clauses r) l = Just d
+    using read prefix
+    by (simp add: certificate_leaf.def)
+  have leaf_clause (Vector.of_list (joined ++ added)) r' (gate_clauses r') l = Just d
+  proof (cases l)
+    case (Gate k)
+    have Vector.get (gate_clauses r) k = Just d
+      using clause Gate
+      by (simp add: leaf_clause.simps)
+    then show ?thesis
+      using gates_kept Gate
+      by (auto simp: leaf_clause.simps)
+  next
+    case (Link k forward)
+    obtain i a block where joined_link: nth joined k = Just (i, a)
+                       and found: Vector.get (blocks r) i = Just block
+                       and linked: link_clause block a forward = Just d
+      using clause Link
+      by (auto simp: leaf_clause.simps Maybe.bind_eq_just)
+    have inside: k < length joined
+      using nth_member_bound[OF joined_link]
+      by simp
+    have Vector.get (blocks r') i = Just block
+      using blocks_kept found
+      by blast
+    then show ?thesis
+      using Link joined_link linked nth_append_left[OF inside, of added]
+      by (simp add: leaf_clause.simps)
+  qed
+  then show ?thesis
+    using blasted
+    by (simp add: certificate_leaf.def)
+qed
+
+/// The checker reads a leaf in a checked certificate as the certificate
+/// reads it.
+lemma checked_leaf_clause:
+  assumes checked: Checking.blast_check t vs c = Just k
+    shows leaf_clause (Checking.link_vector k) (Checking.blasted_telescope k) (Checking.gate_vector k) l =
+      certificate_leaf c l
+using Checking.blast_check_just[OF checked]
+by (auto simp: certificate_leaf.def)
+
+/// **A leaf is valid in a checked certificate** for a clause containing
+/// the clause the certificate reads for it, when a gate clause so read
+/// names wires only.
+lemma blast_valid_read:
+  assumes checked: Checking.blast_check t vs c = Just k
+      and read: certificate_leaf c l = Just d
+      and contained: allb (λx. contains x clause) d = True
+      and wires: ∀j. l = Gate j ⇒ Checking.on_wires vs d = True
+    shows Checking.blast_valid k clause l = True
+proof -
+  have numbered: Checking.numbering k = vs
+    using Checking.blast_check_just[OF checked]
+    by auto
+  show ?thesis
+    using checked_leaf_clause[OF checked, of l] read contained wires numbered
+    by (cases l) (auto simp: Checking.blast_valid.def)
+qed

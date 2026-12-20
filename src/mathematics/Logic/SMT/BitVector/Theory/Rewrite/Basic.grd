@@ -1,0 +1,1315 @@
+/// Word-level rewriting of bit-vector terms: the simplification of a node of
+/// the term graph by an identity of its operator with constant or repeated
+/// operands, before the node is bit-blasted.
+///
+/// The rewriter reads the term graph through a [`node_view`], which gives the
+/// operator and arguments of each application node and the width of each
+/// bit-vector node. [`rewrite_node`] rewrites one application to a node below
+/// it, an operator applied to nodes below it, or a truth value. An
+/// application of literals is folded to its value by the reference semantics
+/// [`apply`] ([`fold_constants`]): a literal, or the truth value of a
+/// comparison. Any other application is rewritten by the first of the rules
+/// of [`word_rule`] that applies ([`rewrite_operator`]): the neutral and
+/// absorbing constants of the bitwise and arithmetic operations, an operation
+/// of a node with itself, double complement and negation, shifts of and by
+/// zero and logical shifts beyond the width, extractions from extractions,
+/// concatenations and extensions, extensions, repetitions and rotations that
+/// change nothing, and decided comparisons.
+///
+/// Rewriting keeps the value of the node under every assignment of
+/// bitvectors to nodes that [agrees][`agrees`] with the view
+/// ([`rewrite_node_sound`]); folding rests on the reference semantics, and
+/// each rule on an identity of `Data.Word.Bitvector.Identities`.
+///
+/// Rewriting an application reads the view only at its arguments and at the
+/// arguments of their applications, and rewrites it to nodes among those
+/// ([`rewrite_node_nodes`]). So two views that agree on the nodes below a
+/// bound, when the applications there have their arguments below it, rewrite
+/// the applications of those nodes alike ([`rewrite_node_agree`]), to nodes
+/// below the bound ([`rewrite_node_below`]).
+theory Logic.SMT.BitVector.Theory.Rewrite.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+open import Data.Word.Bitvector.Arithmetic
+open import Data.Word.Bitvector.Basic
+open import Data.Word.Bitvector.Bitwise
+open import Data.Word.Bitvector.Blocks
+open import Data.Word.Bitvector.Extraction
+open import Data.Word.Bitvector.Identities
+open import Data.Word.Bitvector.Resize
+open import Data.Word.Bitvector.Rotate
+open import Data.Word.Bitvector.Shift
+open import Foundations.DecidableEquality
+open import Logic.SMT.BitVector.Theory.Operator
+open import Logic.SMT.BitVector.Theory.Semantics
+open import Order.Linear
+
+/// What the rewriter reads of a term graph.
+section Views
+
+/// What the rewriter reads of the nodes of a term graph: the bit-vector
+/// operator and arguments of each node that applies one, and the width of
+/// each bit-vector node.
+structure node_view = NodeView
+  /// The operator and arguments of a node that applies a bit-vector operator,
+  /// or `Nothing` for any other node.
+  application_of : ℕ → maybe (operator × list ℕ),
+  /// The width of a bit-vector node, or `Nothing` for any other node.
+  width_of : ℕ → maybe ℕ
+
+/// The width and value of a literal, read from its application.
+fun literal_parts : maybe (operator × list ℕ) → maybe (ℕ × ℕ) where
+  literal_parts (Just (Constant n c, [])) = Just (n, c) |
+  literal_parts _ = Nothing
+
+/// Whether a node is the literal of width `w` and value `c`.
+def literal_at : node_view → ℕ → ℕ → ℕ → bool where
+  literal_at view w c k =
+    (case literal_parts (application_of view k) of
+       Just (n, d) ⇒ n == w && d == c
+     | Nothing ⇒ False)
+
+/// Whether a node is a literal of value zero, of any width.
+def zero_at : node_view → ℕ → bool where
+  zero_at view k =
+    (case literal_parts (application_of view k) of
+       Just (_, d) ⇒ d == 0
+     | Nothing ⇒ False)
+
+/// Whether a node is a literal of width `w` whose value, reduced modulo two to
+/// the width, is at least the width: a shift by it moves every bit out.
+def beyond_at : node_view → ℕ → ℕ → bool where
+  beyond_at view w k =
+    (case literal_parts (application_of view k) of
+       Just (n, d) ⇒ n == w && w ≤? d mod 2 ^ w
+     | Nothing ⇒ False)
+
+/// Whether a node has width `w`.
+def width_is : node_view → ℕ → ℕ → bool where
+  width_is view k w =
+    (case width_of view k of
+       Just n ⇒ n == w
+     | Nothing ⇒ False)
+
+/// Whether a node has a width above `i`.
+def width_above : node_view → ℕ → ℕ → bool where
+  width_above view k i =
+    (case width_of view k of
+       Just n ⇒ i <? n
+     | Nothing ⇒ False)
+
+/// The width two nodes share, if they have one.
+def common_width : node_view → ℕ → ℕ → maybe ℕ where
+  common_width view x y =
+    (case width_of view x of
+       Just n ⇒ (if width_is view y n then Just n else Nothing)
+     | Nothing ⇒ Nothing)
+
+/// The argument of a complement.
+fun complement_argument : maybe (operator × list ℕ) → maybe ℕ where
+  complement_argument (Just (Not, [z])) = Just z |
+  complement_argument _ = Nothing
+
+/// The argument of a negation.
+fun negation_argument : maybe (operator × list ℕ) → maybe ℕ where
+  negation_argument (Just (Negate, [z])) = Just z |
+  negation_argument _ = Nothing
+
+/// Whether an assignment of bitvectors to nodes agrees with a view: each
+/// application node has the value its operator gives its arguments' values,
+/// and each node of known width has a value of that width.
+def agrees : node_view → (ℕ → bitvector) → prop where
+  agrees view v =
+    (∀k f arguments. application_of view k = Just (f, arguments) ⇒
+        apply f (List.map v arguments) = Just (v k)) ∧
+    ∀k w. width_of view k = Just w ⇒ size (v k) = w
+
+/// What agreeing assignments give the nodes a view reads.
+section Reading
+
+/// Literal parts come only from the application of a literal.
+lemma literal_parts_just:
+  assumes parts: literal_parts m = Just (n, d)
+    shows m = Just (Constant n d, [])
+using parts
+by (induct m rule: literal_parts.induct) auto
+
+/// A node whose application has literal parts has the literal's value.
+lemma literal_parts_value:
+  assumes agreement: agrees view v
+      and parts: literal_parts (application_of view k) = Just (n, d)
+    shows v k = bitvector n d
+using agreement literal_parts_just[OF parts]
+by (auto simp: agrees.def)
+
+/// A node read as the literal of width `w` and value `c` has its value.
+lemma literal_at_value:
+  assumes agreement: agrees view v
+      and literal: literal_at view w c k = True
+    shows v k = bitvector w c
+proof (cases (literal_parts (application_of view k)))
+  case Nothing
+  then show ?thesis
+    using literal
+    by (simp add: literal_at.def)
+next
+  case (Just parts)
+  obtain n d where read: literal_parts (application_of view k) = Just (n, d)
+    using Just
+    by (cases parts) auto
+  have same: n = w ∧ d = c
+    using literal read
+    by (simp add: literal_at.def true_iff)
+  show ?thesis
+    using literal_parts_value[OF agreement read] same
+    by simp
+qed
+
+/// A node read as a literal of value zero has value zero.
+lemma zero_at_value:
+  assumes agreement: agrees view v
+      and zero: zero_at view k = True
+    shows value (v k) = 0
+proof (cases (literal_parts (application_of view k)))
+  case Nothing
+  then show ?thesis
+    using zero
+    by (simp add: zero_at.def)
+next
+  case (Just parts)
+  obtain n d where read: literal_parts (application_of view k) = Just (n, d)
+    using Just
+    by (cases parts) auto
+  have none: d = 0
+    using zero read
+    by (simp add: zero_at.def)
+  show ?thesis
+    using literal_parts_value[OF agreement read] none
+    by simp
+qed
+
+/// A node read as a literal of width `w` beyond the width has a value at
+/// least `w`, at width `w`.
+lemma beyond_at_value:
+  assumes agreement: agrees view v
+      and beyond: beyond_at view w k = True
+    shows size (v k) = w ∧ w ≤ value (v k)
+proof (cases (literal_parts (application_of view k)))
+  case Nothing
+  then show ?thesis
+    using beyond
+    by (simp add: beyond_at.def)
+next
+  case (Just parts)
+  obtain n d where read: literal_parts (application_of view k) = Just (n, d)
+    using Just
+    by (cases parts) auto
+  have large: n = w ∧ w ≤ d mod 2 ^ w
+    using beyond read
+    by (simp add: beyond_at.def true_iff)
+  show ?thesis
+    using literal_parts_value[OF agreement read] large
+    by simp
+qed
+
+/// A node of known width has a value of that width.
+lemma width_of_size:
+  assumes agreement: agrees view v
+      and width: width_of view k = Just w
+    shows size (v k) = w
+using agreement width
+by (auto simp: agrees.def)
+
+/// A node read to have width `w` has a value of that width.
+lemma width_is_size:
+  assumes agreement: agrees view v
+      and width: width_is view k w = True
+    shows size (v k) = w
+using agreement width
+by (cases (width_of view k)) (auto simp: width_is.def agrees.def)
+
+/// A node read to have a width above `i` has a value of greater size.
+lemma width_above_size:
+  assumes agreement: agrees view v
+      and width: width_above view k i = True
+    shows i < size (v k)
+using agreement width
+by (cases (width_of view k)) (auto simp: width_above.def agrees.def)
+
+/// Two nodes read to share a width have values of that size.
+lemma common_width_size:
+  assumes agreement: agrees view v
+      and common: common_width view x y = Just w
+    shows size (v x) = w ∧ size (v y) = w
+proof (cases (width_of view x))
+  case Nothing
+  then show ?thesis
+    using common
+    by (simp add: common_width.def)
+next
+  case (Just n)
+  have same: width_is view y n = True ∧ n = w
+    using common Just
+    by (cases (width_is view y n)) (auto simp: common_width.def)
+  show ?thesis
+    using agreement Just same width_is_size[OF agreement]
+    by (auto simp: agrees.def)
+qed
+
+/// A node read as an application has the value of its operator applied to
+/// its arguments' values.
+lemma application_value:
+  assumes agreement: agrees view v
+      and read: application_of view k = Just (f, arguments)
+    shows apply f (List.map v arguments) = Just (v k)
+proof -
+  have applications: ∀node op args. application_of view node = Just (op, args) ⇒
+      apply op (List.map v args) = Just (v node)
+    using agreement
+    by (simp only: agrees.def; iprover only: this)
+  show ?thesis
+    by (rule applications[OF read])
+qed
+
+/// The results of rewriting and the rules that give them.
+section Rules
+
+/// The term that a node rewrites to, over the nodes below it.
+data word_rewrite
+  /// A node below the rewritten one, which it equals.
+  = Subterm ℕ
+  /// An operator applied to nodes below the rewritten one.
+  | Composed operator (list ℕ)
+  /// A truth value, for a comparison.
+  | Decided bool
+
+/// The bitvector a rewritten term denotes, given the values of the nodes.
+fun evaluate_rewrite : (ℕ → bitvector) → word_rewrite → maybe bitvector where
+  evaluate_rewrite v (Subterm k) = Just (v k) |
+  evaluate_rewrite v (Composed f ks) = apply f (List.map v ks) |
+  evaluate_rewrite v (Decided p) = Just (of_bool p)
+
+/// The nodes that a rewritten term mentions: the node it equals, or the
+/// arguments of the operator it applies. A truth value mentions none.
+fun rewrite_nodes : word_rewrite → list ℕ where
+  rewrite_nodes (Subterm z) = [z] |
+  rewrite_nodes (Composed _ ys) = ys |
+  rewrite_nodes (Decided _) = []
+
+/// The word-level rewrite rules, each justified by an identity of
+/// `Data.Word.Bitvector.Identities` or of the operation theories.
+data word_rule
+  /// `x & 0 = 0` and `0 & x = 0`.
+  = AndZero
+  /// `x & ~0 = x` and `~0 & x = x`.
+  | AndOnes
+  /// `x & x = x`.
+  | AndSelf
+  /// `x | 0 = x` and `0 | x = x`.
+  | OrZero
+  /// `x | ~0 = ~0` and `~0 | x = ~0`.
+  | OrOnes
+  /// `x | x = x`.
+  | OrSelf
+  /// `x ^ 0 = x` and `0 ^ x = x`.
+  | XorZero
+  /// `x ^ ~0 = ~x` and `~0 ^ x = ~x`.
+  | XorOnes
+  /// `x ^ x = 0`.
+  | XorSelf
+  /// `~~x = x`.
+  | NotNot
+  /// `--x = x`.
+  | NegateNegate
+  /// `x + 0 = x` and `0 + x = x`.
+  | AddZero
+  /// `x - 0 = x`.
+  | SubtractZero
+  /// `x - x = 0`.
+  | SubtractSelf
+  /// `x * 0 = 0` and `0 * x = 0`.
+  | MultiplyZero
+  /// `x * 1 = x` and `1 * x = x`.
+  | MultiplyOne
+  /// A shift by zero.
+  | ShiftByZero
+  /// A shift of zero.
+  | ShiftOfZero
+  /// A logical shift by at least the width, which is zero.
+  | ShiftBeyond
+  /// The extraction of every bit.
+  | ExtractWhole
+  /// An extraction from an extraction.
+  | ExtractExtract
+  /// An extraction within one operand of a concatenation.
+  | ExtractConcatenate
+  /// An extraction below the original width of an extension.
+  | ExtractExtension
+  /// An extension by no bits.
+  | ExtendByZero
+  /// One copy.
+  | RepeatOnce
+  /// A rotation by a multiple of the width.
+  | RotateMultiple
+  /// An unsigned comparison with zero that is decided: `x <u 0` and `0 <=u x`.
+  | CompareZero
+  /// A comparison of a term with itself.
+  | CompareSelf
+  /// An application of literals, folded to its value.
+  | Fold
+
+/// Rewriting the bitwise and arithmetic operations of two nodes of one width.
+section Operations
+
+/// Rewriting a conjunction of two nodes of one width.
+def rewrite_and : node_view → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_and view x y =
+    (case common_width view x y of
+       Just w ⇒
+         (if literal_at view w 0 y then Just (AndZero, Subterm y)
+          else if literal_at view w 0 x then Just (AndZero, Subterm x)
+          else if literal_at view w (2 ^ w - 1) y then Just (AndOnes, Subterm x)
+          else if literal_at view w (2 ^ w - 1) x then Just (AndOnes, Subterm y)
+          else if x == y then Just (AndSelf, Subterm x)
+          else Nothing)
+     | Nothing ⇒ Nothing)
+
+/// Rewriting a conjunction keeps its value.
+lemma rewrite_and_sound:
+  assumes rewritten: rewrite_and view x y = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = Just (v x AND v y)
+proof (cases (common_width view x y))
+  case Nothing
+  then show ?thesis
+    using rewritten
+    by (simp add: rewrite_and.def)
+next
+  case (Just w)
+  have x_size: size (v x) = w
+    using common_width_size[OF agreement Just]
+    by blast
+  have y_size: size (v y) = w
+    using common_width_size[OF agreement Just]
+    by blast
+  have zero_y: literal_at view w 0 y = True ⇒ v x AND v y = v y
+    using literal_at_value[OF agreement, of w 0 y] x_size
+    by (auto simp: and_zero_bitvector)
+  have zero_x: literal_at view w 0 x = True ⇒ v x AND v y = v x
+    using literal_at_value[OF agreement, of w 0 x]
+    by (auto simp: zero_and_bitvector)
+  have ones_y: literal_at view w (2 ^ w - 1) y = True ⇒ v x AND v y = v x
+    using literal_at_value[OF agreement, of w (2 ^ w - 1) y] x_size
+    by (auto simp: ones_uniform and_ones_bitvector)
+  have ones_x: literal_at view w (2 ^ w - 1) x = True ⇒ v x AND v y = v y
+    using literal_at_value[OF agreement, of w (2 ^ w - 1) x] y_size
+    by (auto simp: ones_uniform ones_and_bitvector)
+  show ?thesis
+    using rewritten Just zero_y zero_x ones_y ones_x
+    by (auto simp: rewrite_and.def and_self_bitvector)
+qed
+
+/// Rewriting a disjunction of two nodes of one width.
+def rewrite_or : node_view → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_or view x y =
+    (case common_width view x y of
+       Just w ⇒
+         (if literal_at view w 0 y then Just (OrZero, Subterm x)
+          else if literal_at view w 0 x then Just (OrZero, Subterm y)
+          else if literal_at view w (2 ^ w - 1) y then Just (OrOnes, Subterm y)
+          else if literal_at view w (2 ^ w - 1) x then Just (OrOnes, Subterm x)
+          else if x == y then Just (OrSelf, Subterm x)
+          else Nothing)
+     | Nothing ⇒ Nothing)
+
+/// Rewriting a disjunction keeps its value.
+lemma rewrite_or_sound:
+  assumes rewritten: rewrite_or view x y = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = Just (v x OR v y)
+proof (cases (common_width view x y))
+  case Nothing
+  then show ?thesis
+    using rewritten
+    by (simp add: rewrite_or.def)
+next
+  case (Just w)
+  have x_size: size (v x) = w
+    using common_width_size[OF agreement Just]
+    by blast
+  have y_size: size (v y) = w
+    using common_width_size[OF agreement Just]
+    by blast
+  have zero_y: literal_at view w 0 y = True ⇒ v x OR v y = v x
+    using literal_at_value[OF agreement, of w 0 y]
+    by (auto simp: or_zero_bitvector)
+  have zero_x: literal_at view w 0 x = True ⇒ v x OR v y = v y
+    using literal_at_value[OF agreement, of w 0 x] y_size
+    by (auto simp: zero_or_bitvector)
+  have ones_y: literal_at view w (2 ^ w - 1) y = True ⇒ v x OR v y = v y
+    using literal_at_value[OF agreement, of w (2 ^ w - 1) y] x_size
+    by (auto simp: ones_uniform or_ones_bitvector)
+  have ones_x: literal_at view w (2 ^ w - 1) x = True ⇒ v x OR v y = v x
+    using literal_at_value[OF agreement, of w (2 ^ w - 1) x] y_size
+    by (auto simp: ones_uniform ones_or_bitvector)
+  show ?thesis
+    using rewritten Just zero_y zero_x ones_y ones_x
+    by (auto simp: rewrite_or.def or_self_bitvector)
+qed
+
+/// Rewriting an exclusive disjunction of two nodes of one width.
+def rewrite_xor : node_view → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_xor view x y =
+    (case common_width view x y of
+       Just w ⇒
+         (if literal_at view w 0 y then Just (XorZero, Subterm x)
+          else if literal_at view w 0 x then Just (XorZero, Subterm y)
+          else if literal_at view w (2 ^ w - 1) y then Just (XorOnes, Composed Not [x])
+          else if literal_at view w (2 ^ w - 1) x then Just (XorOnes, Composed Not [y])
+          else if x == y then Just (XorSelf, Composed (Constant w 0) [])
+          else Nothing)
+     | Nothing ⇒ Nothing)
+
+/// Rewriting an exclusive disjunction keeps its value.
+lemma rewrite_xor_sound:
+  assumes rewritten: rewrite_xor view x y = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = Just (v x XOR v y)
+proof (cases (common_width view x y))
+  case Nothing
+  then show ?thesis
+    using rewritten
+    by (simp add: rewrite_xor.def)
+next
+  case (Just w)
+  have x_size: size (v x) = w
+    using common_width_size[OF agreement Just]
+    by blast
+  have y_size: size (v y) = w
+    using common_width_size[OF agreement Just]
+    by blast
+  have zero_y: literal_at view w 0 y = True ⇒ v x XOR v y = v x
+    using literal_at_value[OF agreement, of w 0 y]
+    by (auto simp: xor_zero_bitvector)
+  have zero_x: literal_at view w 0 x = True ⇒ v x XOR v y = v y
+    using literal_at_value[OF agreement, of w 0 x] y_size
+    by (auto simp: zero_xor_bitvector)
+  have ones_y: literal_at view w (2 ^ w - 1) y = True ⇒ v x XOR v y = NOT (v x)
+    using literal_at_value[OF agreement, of w (2 ^ w - 1) y] x_size
+    by (auto simp: ones_uniform xor_ones_bitvector)
+  have ones_x: literal_at view w (2 ^ w - 1) x = True ⇒ v x XOR v y = NOT (v y)
+    using literal_at_value[OF agreement, of w (2 ^ w - 1) x] y_size
+    by (auto simp: ones_uniform ones_xor_bitvector)
+  have self: v x XOR v x = bitvector w 0
+    using x_size
+    by (simp add: xor_self_bitvector)
+  show ?thesis
+    using rewritten Just zero_y zero_x ones_y ones_x self
+    by (auto simp: rewrite_xor.def)
+qed
+
+/// Rewriting a sum of two nodes of one width.
+def rewrite_add : node_view → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_add view x y =
+    (case common_width view x y of
+       Just w ⇒
+         (if literal_at view w 0 y then Just (AddZero, Subterm x)
+          else if literal_at view w 0 x then Just (AddZero, Subterm y)
+          else Nothing)
+     | Nothing ⇒ Nothing)
+
+/// Rewriting a sum keeps its value.
+lemma rewrite_add_sound:
+  assumes rewritten: rewrite_add view x y = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = Just (v x + v y)
+proof (cases (common_width view x y))
+  case Nothing
+  then show ?thesis
+    using rewritten
+    by (simp add: rewrite_add.def)
+next
+  case (Just w)
+  have y_size: size (v y) = w
+    using common_width_size[OF agreement Just]
+    by blast
+  have zero_y: literal_at view w 0 y = True ⇒ v x + v y = v x
+    using literal_at_value[OF agreement, of w 0 y]
+    by (auto simp: add_zero_bitvector)
+  have zero_x: literal_at view w 0 x = True ⇒ v x + v y = v y
+    using literal_at_value[OF agreement, of w 0 x] y_size
+    by (auto simp: zero_add_bitvector)
+  show ?thesis
+    using rewritten Just zero_y zero_x
+    by (auto simp: rewrite_add.def)
+qed
+
+/// Rewriting a difference of two nodes of one width.
+def rewrite_subtract : node_view → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_subtract view x y =
+    (case common_width view x y of
+       Just w ⇒
+         (if literal_at view w 0 y then Just (SubtractZero, Subterm x)
+          else if x == y then Just (SubtractSelf, Composed (Constant w 0) [])
+          else Nothing)
+     | Nothing ⇒ Nothing)
+
+/// Rewriting a difference keeps its value.
+lemma rewrite_subtract_sound:
+  assumes rewritten: rewrite_subtract view x y = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = Just (v x - v y)
+proof (cases (common_width view x y))
+  case Nothing
+  then show ?thesis
+    using rewritten
+    by (simp add: rewrite_subtract.def)
+next
+  case (Just w)
+  have x_size: size (v x) = w
+    using common_width_size[OF agreement Just]
+    by blast
+  have zero_y: literal_at view w 0 y = True ⇒ v x - v y = v x
+    using literal_at_value[OF agreement, of w 0 y]
+    by (auto simp: subtract_zero_bitvector)
+  have self: v x - v x = bitvector w 0
+    using x_size
+    by (simp add: subtract_self_bitvector)
+  show ?thesis
+    using rewritten Just zero_y self
+    by (auto simp: rewrite_subtract.def)
+qed
+
+/// Rewriting a product of two nodes of one width.
+def rewrite_multiply : node_view → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_multiply view x y =
+    (case common_width view x y of
+       Just w ⇒
+         (if literal_at view w 0 y then Just (MultiplyZero, Subterm y)
+          else if literal_at view w 0 x then Just (MultiplyZero, Subterm x)
+          else if literal_at view w 1 y then Just (MultiplyOne, Subterm x)
+          else if literal_at view w 1 x then Just (MultiplyOne, Subterm y)
+          else Nothing)
+     | Nothing ⇒ Nothing)
+
+/// Rewriting a product keeps its value.
+lemma rewrite_multiply_sound:
+  assumes rewritten: rewrite_multiply view x y = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = Just (v x ⋅ v y)
+proof (cases (common_width view x y))
+  case Nothing
+  then show ?thesis
+    using rewritten
+    by (simp add: rewrite_multiply.def)
+next
+  case (Just w)
+  have x_size: size (v x) = w
+    using common_width_size[OF agreement Just]
+    by blast
+  have y_size: size (v y) = w
+    using common_width_size[OF agreement Just]
+    by blast
+  have zero_y: literal_at view w 0 y = True ⇒ v x ⋅ v y = v y
+    using literal_at_value[OF agreement, of w 0 y] x_size
+    by (auto simp: multiply_zero_bitvector)
+  have zero_x: literal_at view w 0 x = True ⇒ v x ⋅ v y = v x
+    using literal_at_value[OF agreement, of w 0 x]
+    by (auto simp: zero_multiply_bitvector)
+  have one_y: literal_at view w 1 y = True ⇒ v x ⋅ v y = v x
+    using literal_at_value[OF agreement, of w 1 y] x_size
+    by (auto simp: multiply_one_bitvector)
+  have one_x: literal_at view w 1 x = True ⇒ v x ⋅ v y = v y
+    using literal_at_value[OF agreement, of w 1 x] y_size
+    by (auto simp: one_multiply_bitvector)
+  show ?thesis
+    using rewritten Just zero_y zero_x one_y one_x
+    by (auto simp: rewrite_multiply.def)
+qed
+
+/// Rewriting shifts, extractions and rotations.
+section Rearrangements
+
+/// Rewriting a shift of a node by another of one width. A logical shift by at
+/// least the width gives zero, which `logical` enables.
+def rewrite_shift : node_view → bool → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_shift view logical x y =
+    (case common_width view x y of
+       Just w ⇒
+         (if literal_at view w 0 y then Just (ShiftByZero, Subterm x)
+          else if literal_at view w 0 x then Just (ShiftOfZero, Subterm x)
+          else if logical && beyond_at view w y then Just (ShiftBeyond, Composed (Constant w 0) [])
+          else Nothing)
+     | Nothing ⇒ Nothing)
+
+/// What rewriting a shift finds: a shift by zero, a shift of zero, or, for a
+/// logical shift, a shift by at least the width to zero.
+lemma rewrite_shift_cases:
+  assumes rewritten: rewrite_shift view logical x y = Just (rule, term)
+      and agreement: agrees view v
+    shows term = Subterm x ∧ value (v y) = 0 ∨
+      term = Subterm x ∧ (∃n. v x = bitvector n 0) ∨
+      logical = True ∧ term = Composed (Constant (size (v x)) 0) [] ∧
+        size (v x) ≤ value (v y)
+proof (cases (common_width view x y))
+  case Nothing
+  then show ?thesis
+    using rewritten
+    by (simp add: rewrite_shift.def)
+next
+  case (Just w)
+  have x_size: size (v x) = w
+    using common_width_size[OF agreement Just]
+    by blast
+  have by_zero: literal_at view w 0 y = True ⇒ value (v y) = 0
+    using literal_at_value[OF agreement, of w 0 y]
+    by auto
+  have of_zero: literal_at view w 0 x = True ⇒ ∃n. v x = bitvector n 0
+    using literal_at_value[OF agreement, of w 0 x]
+    by auto
+  have beyond: beyond_at view w y = True ⇒ size (v x) ≤ value (v y)
+    using beyond_at_value[OF agreement, of w y] x_size
+    by auto
+  show ?thesis
+    using rewritten Just x_size by_zero of_zero beyond
+    by (auto simp: rewrite_shift.def true_iff)
+qed
+
+/// Rewriting an extraction from `high` down to `low` of the application of a
+/// node: an extraction, a concatenation or an extension.
+fun extract_application : node_view → ℕ → ℕ → maybe (operator × list ℕ) →
+    maybe (word_rule × word_rewrite) where
+  extract_application _ high low (Just (Extract top bottom, [z])) when high <? top + 1 - bottom =
+    Just (ExtractExtract, Composed (Extract (bottom + high) (bottom + low)) [z]) |
+  extract_application view high low (Just (Concatenate, [a; c])) =
+    (case width_of view c of
+       Just n ⇒
+         (if high <? n then Just (ExtractConcatenate, Composed (Extract high low) [c])
+          else if n ≤? low && low ≤? high
+          then Just (ExtractConcatenate, Composed (Extract (high - n) (low - n)) [a])
+          else Nothing)
+     | Nothing ⇒ Nothing) |
+  extract_application view high low (Just (ZeroExtend _, [z])) when width_above view z high =
+    Just (ExtractExtension, Composed (Extract high low) [z]) |
+  extract_application view high low (Just (SignExtend _, [z])) when width_above view z high =
+    Just (ExtractExtension, Composed (Extract high low) [z]) |
+  extract_application _ _ _ _ = Nothing
+
+/// Rewriting an extraction from an application keeps the extraction from the
+/// application's value `b`.
+lemma extract_application_sound:
+  assumes rewritten: extract_application view high low m = Just (rule, term)
+      and agreement: agrees view v
+      and read: ∀f arguments. m = Just (f, arguments) ⇒ apply f (List.map v arguments) = Just b
+    shows evaluate_rewrite v term = Just b[high : low]
+using rewritten agreement read
+proof (induct view high low m rule: extract_application.induct)
+  case (eq1 reader upper lower top bottom z)
+  have whole: b = (v z)[top : bottom]
+    using eq1.prems(3)
+    by simp
+  show ?case
+    using eq1.hyps(1) eq1.prems(1) whole
+    by (auto simp: true_iff subrange_subrange_bitvector)
+next
+  case (eq2 reader upper lower a c)
+  have whole: b = v a ∥ v c
+    using eq2.prems(3)
+    by simp
+  show ?case
+  proof (cases (width_of reader c))
+    case Nothing
+    then show ?thesis
+      using eq2.prems(1)
+      by simp
+  next
+    case (Just n)
+    have c_size: size (v c) = n
+      by (rule width_of_size[OF eq2.prems(2) Just])
+    show ?thesis
+      using eq2.prems(1) Just whole c_size
+      by (auto simp: true_iff subrange_concatenate_low_bitvector
+        subrange_concatenate_high_bitvector)
+  qed
+next
+  case (eq3 reader upper lower k z)
+  have whole: b = zero_extend k (v z)
+    using eq3.prems(3)
+    by simp
+  show ?case
+    using eq3.hyps(1) eq3.prems(1) whole
+    by (auto simp: subrange_zero_extend_bitvector)
+next
+  case (eq4 reader upper lower k z)
+  have whole: b = sign_extend k (v z)
+    using eq4.prems(3)
+    by simp
+  have inside: width_above reader z upper = True ⇒ upper < size (v z)
+    by (rule width_above_size[OF eq4.prems(2)])
+  show ?case
+    using eq4.hyps(1) eq4.prems(1) whole inside
+    by (auto simp: subrange_sign_extend_bitvector)
+qed auto
+
+/// Rewriting an extraction from `high` down to `low` of a node.
+def rewrite_extract : node_view → ℕ → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_extract view high low x =
+    if low == 0 && width_is view x (high + 1) then Just (ExtractWhole, Subterm x)
+    else extract_application view high low (application_of view x)
+
+/// Rewriting an extraction keeps its value.
+lemma rewrite_extract_sound:
+  assumes rewritten: rewrite_extract view high low x = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = Just (v x)[high : low]
+proof -
+  have whole: width_is view x (high + 1) = True ⇒ (v x)[high : 0] = v x
+    using width_is_size[OF agreement, of x (high + 1)]
+    by (auto simp: subrange_whole_bitvector)
+  have read: ∀f arguments. application_of view x = Just (f, arguments) ⇒
+      apply f (List.map v arguments) = Just (v x)
+    using application_value[OF agreement]
+    by blast
+  have inner: extract_application view high low (application_of view x) = Just (rule, term) ⇒
+      evaluate_rewrite v term = Just ((v x)[high : low])
+    using extract_application_sound agreement read
+    by blast
+  show ?thesis
+    using rewritten whole inner
+    by (auto simp: rewrite_extract.def true_iff)
+qed
+
+/// Rewriting a rotation of a node by `k` places.
+def rewrite_rotate : node_view → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_rotate view k x =
+    (case width_of view x of
+       Just n ⇒ (if k mod n == 0 then Just (RotateMultiple, Subterm x) else Nothing)
+     | Nothing ⇒ Nothing)
+
+/// Rewriting a rotation keeps its value, in either direction.
+lemma rewrite_rotate_sound:
+  assumes rewritten: rewrite_rotate view k x = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = Just (rotate_left (v x) k) ∧
+      evaluate_rewrite v term = Just (rotate_right (v x) k)
+proof (cases (width_of view x))
+  case Nothing
+  then show ?thesis
+    using rewritten
+    by (simp add: rewrite_rotate.def)
+next
+  case (Just n)
+  have x_size: size (v x) = n
+    by (rule width_of_size[OF agreement Just])
+  show ?thesis
+    using rewritten Just x_size
+    by (auto simp: rewrite_rotate.def rotate_left_multiple_bitvector
+      rotate_right_multiple_bitvector)
+qed
+
+/// Rewriting comparisons that are decided.
+section Comparisons
+
+/// Rewriting an unsigned strict comparison: nothing is below zero.
+def rewrite_unsigned_less : node_view → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_unsigned_less view x y =
+    if zero_at view y then Just (CompareZero, Decided False)
+    else if x == y then Just (CompareSelf, Decided False)
+    else Nothing
+
+/// Rewriting an unsigned strict comparison keeps its value.
+lemma rewrite_unsigned_less_sound:
+  assumes rewritten: rewrite_unsigned_less view x y = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = Just (of_bool (value (v x) <? value (v y)))
+proof -
+  have zero_y: zero_at view y = True ⇒ (value (v x) <? value (v y)) = False
+    using zero_at_value[OF agreement, of y]
+    by auto
+  show ?thesis
+    using rewritten
+    by (auto simp: rewrite_unsigned_less.def zero_y)
+qed
+
+/// Rewriting an unsigned comparison: zero is below everything.
+def rewrite_unsigned_less_equal :
+    node_view → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_unsigned_less_equal view x y =
+    if zero_at view x then Just (CompareZero, Decided True)
+    else if x == y then Just (CompareSelf, Decided True)
+    else Nothing
+
+/// Rewriting an unsigned comparison keeps its value.
+lemma rewrite_unsigned_less_equal_sound:
+  assumes rewritten: rewrite_unsigned_less_equal view x y = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = Just (of_bool (value (v x) ≤? value (v y)))
+proof -
+  have zero_x: zero_at view x = True ⇒ (value (v x) ≤? value (v y)) = True
+    using zero_at_value[OF agreement, of x]
+    by auto
+  show ?thesis
+    using rewritten
+    by (auto simp: rewrite_unsigned_less_equal.def zero_x)
+qed
+
+/// Rewriting a comparison of a node with itself to the truth value `p`.
+def rewrite_self : bool → ℕ → ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_self p x y = if x == y then Just (CompareSelf, Decided p) else Nothing
+
+/// Rewriting a comparison of a node with itself compares a node with itself.
+lemma rewrite_self_cases:
+  assumes rewritten: rewrite_self p x y = Just (rule, term)
+    shows x = y ∧ term = Decided p
+using rewritten
+by (auto simp: rewrite_self.def)
+
+/// Folding applications of literals.
+section Folding
+
+/// The value of a literal argument, when the argument is a literal.
+def literal_value : node_view → ℕ → maybe bitvector where
+  literal_value view x = Maybe.map (λ(n, d). bitvector n d) (literal_parts (application_of view x))
+
+/// The rewrite of a folded value: the truth of the bit of a comparison, and
+/// the literal of the value otherwise.
+def folded_value : operator → bitvector → word_rewrite where
+  folded_value f d =
+    if comparison f then Decided (value d == 1) else Composed (Constant (size d) (value d)) []
+
+/// Folding an application of literals, at widths the width rule admits, to
+/// its value by the reference semantics. A literal itself, which has no
+/// arguments, is not folded.
+def fold_constants : node_view → operator → list ℕ → maybe (word_rule × word_rewrite) where
+  fold_constants view f xs =
+    (case traverse (literal_value view) xs of
+       Just (c # cs) ⇒
+         Maybe.bind (result_width f (List.map size (c # cs)))
+           (λ_. Maybe.map (λd. (Fold, folded_value f d)) (apply f (c # cs)))
+     | _ ⇒ Nothing)
+
+/// Literal arguments have their literals' values.
+lemma literal_values_value:
+  assumes agreement: agrees view v
+      and read: traverse (literal_value view) xs = Just cs
+    shows List.map v xs = cs
+using read
+proof (induct xs arbitrary: cs)
+  case (Nil values)
+  then show ?case
+    by simp
+next
+  case (Cons x others values)
+  obtain n d rest where parts: literal_parts (application_of view x) = Just (n, d)
+                    and later: traverse (literal_value view) others = Just rest
+                    and listed: values = bitvector n d # rest
+    using Cons.prems
+    by (cases (literal_parts (application_of view x))) (auto simp: literal_value.def Maybe.map_eq_just)
+  show ?case
+    using literal_parts_value[OF agreement parts] Cons.IH[OF later] listed
+    by simp
+qed
+
+/// The width rule gives a comparison one bit.
+lemma comparison_width:
+  assumes compared: comparison f = True
+      and admitted: result_width f ws = Just n
+    shows n = 1
+using compared admitted
+by (induct f ws rule: result_width.induct) auto
+
+/// A one-bit bitvector is the bitvector of whether its bit is set.
+lemma one_bit_of_bool:
+  assumes single: size c = 1
+    shows of_bool (value c == 1) = c
+proof (rule extensionality)
+  show size (of_bool (value c == 1)) = size c
+    using single
+    by simp
+next
+  have below: value c < 2
+    using value_less[of c] single
+    by simp
+  show value (of_bool (value c == 1)) = value c
+    using below
+    by (cases (value c == 1)) (auto simp: true_iff false_iff)
+qed
+
+/// Folding keeps the value of an application of literals.
+lemma fold_constants_sound:
+  assumes folded: fold_constants view f xs = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = apply f (List.map v xs)
+proof -
+  have parts: ∃cs n d. traverse (literal_value view) xs = Just cs ∧
+      result_width f (List.map size cs) = Just n ∧ apply f cs = Just d ∧ term = folded_value f d
+  proof (cases (traverse (literal_value view) xs))
+    case Nothing
+    then show ?thesis
+      using folded
+      by (simp add: fold_constants.def)
+  next
+    case (Just values)
+    show ?thesis
+    proof (cases values)
+      case Nil
+      then show ?thesis
+        using folded Just
+        by (simp add: fold_constants.def)
+    next
+      case (Cons c rest)
+      then show ?thesis
+        using folded Just
+        by (cases (result_width f (List.map size (c # rest))))
+          (auto simp: fold_constants.def Maybe.map_eq_just)
+    qed
+  qed
+  obtain cs n d where read: traverse (literal_value view) xs = Just cs
+                  and admitted: result_width f (List.map size cs) = Just n
+                  and applied: apply f cs = Just d
+                  and rewritten: term = folded_value f d
+    using parts
+    by blast
+  have arguments: List.map v xs = cs
+    by (rule literal_values_value[OF agreement read])
+  have sized: size d = n
+    by (rule size_apply[OF admitted applied])
+  show ?thesis
+  proof (cases (comparison f))
+    case True
+    have single: size d = 1
+      using comparison_width[OF True admitted] sized
+      by simp
+    show ?thesis
+      using rewritten True arguments applied one_bit_of_bool[OF single]
+      by (simp add: folded_value.def)
+  next
+    case False
+    show ?thesis
+      using rewritten False arguments applied
+      by (simp add: folded_value.def)
+  qed
+qed
+
+/// Rewriting a node by folding or by the first rule that applies.
+section Nodes
+
+/// A complement's argument comes only from a complement.
+lemma complement_argument_just:
+  assumes read: complement_argument m = Just z
+    shows m = Just (Not, [z])
+using read
+by (induct m rule: complement_argument.induct) auto
+
+/// A negation's argument comes only from a negation.
+lemma negation_argument_just:
+  assumes read: negation_argument m = Just z
+    shows m = Just (Negate, [z])
+using read
+by (induct m rule: negation_argument.induct) auto
+
+/// Rewriting a node, given its operator and arguments, by the first rule that
+/// applies, or `Nothing` when none does.
+fun rewrite_operator :
+    node_view → operator → list ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_operator view Not [x] =
+    (case complement_argument (application_of view x) of
+       Just z ⇒ Just (NotNot, Subterm z)
+     | Nothing ⇒ Nothing) |
+  rewrite_operator view Negate [x] =
+    (case negation_argument (application_of view x) of
+       Just z ⇒ Just (NegateNegate, Subterm z)
+     | Nothing ⇒ Nothing) |
+  rewrite_operator view (Extract high low) [x] = rewrite_extract view high low x |
+  rewrite_operator _ (ZeroExtend k) [x] when k == 0 = Just (ExtendByZero, Subterm x) |
+  rewrite_operator _ (SignExtend k) [x] when k == 0 = Just (ExtendByZero, Subterm x) |
+  rewrite_operator _ (Repeat k) [x] when k == 1 = Just (RepeatOnce, Subterm x) |
+  rewrite_operator view (RotateLeft k) [x] = rewrite_rotate view k x |
+  rewrite_operator view (RotateRight k) [x] = rewrite_rotate view k x |
+  rewrite_operator view And [x; y] = rewrite_and view x y |
+  rewrite_operator view Or [x; y] = rewrite_or view x y |
+  rewrite_operator view Xor [x; y] = rewrite_xor view x y |
+  rewrite_operator view Add [x; y] = rewrite_add view x y |
+  rewrite_operator view Subtract [x; y] = rewrite_subtract view x y |
+  rewrite_operator view Multiply [x; y] = rewrite_multiply view x y |
+  rewrite_operator view ShiftLeft [x; y] = rewrite_shift view True x y |
+  rewrite_operator view ShiftRight [x; y] = rewrite_shift view True x y |
+  rewrite_operator view ArithmeticShiftRight [x; y] = rewrite_shift view False x y |
+  rewrite_operator view UnsignedLess [x; y] = rewrite_unsigned_less view x y |
+  rewrite_operator view UnsignedLessEqual [x; y] = rewrite_unsigned_less_equal view x y |
+  rewrite_operator _ SignedLess [x; y] = rewrite_self False x y |
+  rewrite_operator _ SignedLessEqual [x; y] = rewrite_self True x y |
+  rewrite_operator _ _ _ = Nothing
+
+/// Rewriting a node by the rules keeps its value: under every assignment
+/// that agrees with the view, the rewritten term denotes what the node's
+/// operator gives its arguments' values.
+lemma rewrite_operator_sound:
+  assumes rewritten: rewrite_operator view f arguments = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = apply f (List.map v arguments)
+using rewritten agreement
+proof (induct view f arguments rule: rewrite_operator.induct)
+  case (eq1 reader x)
+  show ?case
+  proof (cases (complement_argument (application_of reader x)))
+    case Nothing
+    then show ?thesis
+      using eq1.prems(1)
+      by simp
+  next
+    case (Just z)
+    have complement: v x = NOT (v z)
+      using application_value[OF eq1.prems(2) complement_argument_just[OF Just]]
+      by simp
+    show ?thesis
+      using eq1.prems(1) Just complement
+      by (auto simp: not_not_bitvector)
+  qed
+next
+  case (eq2 reader x)
+  show ?case
+  proof (cases (negation_argument (application_of reader x)))
+    case Nothing
+    then show ?thesis
+      using eq2.prems(1)
+      by simp
+  next
+    case (Just z)
+    have negation: v x = -v z
+      using application_value[OF eq2.prems(2) negation_argument_just[OF Just]]
+      by simp
+    show ?thesis
+      using eq2.prems(1) Just negation
+      by (auto simp: negate_negate_bitvector)
+  qed
+qed (auto simp: zero_extend_by_zero_bitvector sign_extend_by_zero_bitvector
+  repeat_once_bitvector zero_shift_left_bitvector zero_shift_right_bitvector
+  zero_arithmetic_shift_right_bitvector shift_left_beyond_bitvector shift_right_beyond_bitvector
+  dest: rewrite_extract_sound rewrite_rotate_sound rewrite_and_sound rewrite_or_sound
+    rewrite_xor_sound rewrite_add_sound rewrite_subtract_sound rewrite_multiply_sound
+    rewrite_shift_cases rewrite_unsigned_less_sound rewrite_unsigned_less_equal_sound
+    rewrite_self_cases)
+
+/// Rewriting a node, given its operator and arguments: folding an
+/// application of literals, and otherwise the first rule that applies.
+def rewrite_node : node_view → operator → list ℕ → maybe (word_rule × word_rewrite) where
+  rewrite_node view f xs =
+    or_else (fold_constants view f xs) (rewrite_operator view f xs)
+
+/// Rewriting a node keeps its value: under every assignment that agrees with
+/// the view, the rewritten term denotes what the node's operator gives its
+/// arguments' values.
+lemma rewrite_node_sound:
+  assumes rewritten: rewrite_node view f xs = Just (rule, term)
+      and agreement: agrees view v
+    shows evaluate_rewrite v term = apply f (List.map v xs)
+proof (cases (fold_constants view f xs))
+  case Nothing
+  have inner: rewrite_operator view f xs = Just (rule, term)
+    using rewritten Nothing
+    by (simp add: rewrite_node.def)
+  show ?thesis
+    by (rule rewrite_operator_sound[OF inner agreement])
+next
+  case (Just folded)
+  have inner: fold_constants view f xs = Just (rule, term)
+    using rewritten Just
+    by (simp add: rewrite_node.def)
+  show ?thesis
+    by (rule fold_constants_sound[OF inner agreement])
+qed
+
+/// Rewriting over agreeing views.
+section Agreeing views
+
+/// The definitions of the rules that [`rewrite_operator`] applies to the
+/// operands of a node: those that read the operands' literals and widths, and
+/// the comparison of a node with itself.
+lemmas operand_rules =
+  rewrite_and.def
+  rewrite_or.def
+  rewrite_xor.def
+  rewrite_add.def
+  rewrite_subtract.def
+  rewrite_multiply.def
+  rewrite_shift.def
+  rewrite_rotate.def
+  rewrite_unsigned_less.def
+  rewrite_unsigned_less_equal.def
+  rewrite_self.def
+
+/// **An extraction from an application reads the view only at the
+/// application's arguments**: two views that give them the same widths
+/// rewrite it alike.
+lemma extract_application_agree:
+  assumes reads: ∀f xs a. application = Just (f, xs) ⇒ a ∈ xs ⇒ width_of view' a = width_of view a
+    shows extract_application view' high low application = extract_application view high low application
+using reads
+by (induct view high low application rule: extract_application.induct) (auto simp: width_above.def)
+
+/// **Rewriting an extraction from a node reads the view only at the node and
+/// at the arguments of its application**: two views that agree there rewrite
+/// it alike.
+lemma rewrite_extract_agree:
+  assumes application: application_of view' x = application_of view x
+      and width: width_of view' x = width_of view x
+      and reads: ∀f xs a. application_of view x = Just (f, xs) ⇒ a ∈ xs ⇒ width_of view' a = width_of view a
+    shows rewrite_extract view' high low x = rewrite_extract view high low x
+by (simp add: rewrite_extract.def width_is.def application width extract_application_agree[OF reads])
+
+/// **Rewriting a node by the rules reads the view only at its arguments and
+/// at the arguments of their applications**: two views that give the
+/// arguments the same applications and widths, and the arguments of their
+/// applications the same widths, rewrite it alike.
+lemma rewrite_operator_agree:
+  assumes applications: ∀a. a ∈ xs ⇒ application_of view' a = application_of view a
+      and widths: ∀a. a ∈ xs ⇒ width_of view' a = width_of view a
+      and inner: ∀a g ys b. a ∈ xs ⇒ application_of view a = Just (g, ys) ⇒ b ∈ ys ⇒
+        width_of view' b = width_of view b
+    shows rewrite_operator view' f xs = rewrite_operator view f xs
+using applications widths inner
+by (induct view f xs rule: rewrite_operator.induct)
+  (auto simp: operand_rules common_width.def literal_at.def zero_at.def beyond_at.def width_is.def
+    intro: rewrite_extract_agree)
+
+/// **Folding an application of literals reads the view only at its
+/// arguments**: two views that give them the same applications fold it
+/// alike.
+lemma fold_constants_agree:
+  assumes applications: ∀a. a ∈ xs ⇒ application_of view' a = application_of view a
+    shows fold_constants view' f xs = fold_constants view f xs
+proof -
+  have literals: ∀a. a ∈ xs ⇒ literal_value view' a = literal_value view a
+    using applications
+    by (simp add: literal_value.def)
+  show ?thesis
+    using traverse_cong[OF literals]
+    by (simp add: fold_constants.def)
+qed
+
+/// **Two views that agree on the nodes below a bound rewrite the
+/// applications of those nodes alike**, when each application that the view
+/// gives a node below the bound has its arguments below it.
+lemma rewrite_node_agree:
+  assumes agree: ∀j < n. application_of view' j = application_of view j ∧ width_of view' j = width_of view j
+      and closed: ∀j g ys a. j < n ⇒ application_of view j = Just (g, ys) ⇒ a ∈ ys ⇒ a < n
+      and below: ∀a. a ∈ xs ⇒ a < n
+    shows rewrite_node view' f xs = rewrite_node view f xs
+proof -
+  have applications: ∀a. a ∈ xs ⇒ application_of view' a = application_of view a
+    using agree below
+    by blast
+  have widths: ∀a. a ∈ xs ⇒ width_of view' a = width_of view a
+    using agree below
+    by blast
+  have inner: ∀a g ys b. a ∈ xs ⇒ application_of view a = Just (g, ys) ⇒ b ∈ ys ⇒
+      width_of view' b = width_of view b
+    using agree closed below
+    by blast
+  show ?thesis
+    using fold_constants_agree[OF applications] rewrite_operator_agree[OF applications widths inner]
+    by (simp add: rewrite_node.def)
+qed
+
+/// The nodes that rewriting yields.
+section Rewritten nodes
+
+/// An extraction from an application rewrites it to arguments of the
+/// application.
+lemma extract_application_nodes:
+  assumes rewritten: extract_application view high low application = Just (rule, term)
+    shows ∃g ys. application = Just (g, ys) ∧ ∀z. z ∈ rewrite_nodes term ⇒ z ∈ ys
+using rewritten
+proof (induct view high low application rule: extract_application.induct)
+  case (eq2 reader top bottom a c)
+  show ?case
+    using eq2.prems
+    by (cases (width_of reader c)) auto
+qed auto
+
+/// A folded application mentions no node: it is a literal or a truth value.
+lemma fold_constants_nodes:
+  assumes folded: fold_constants view f xs = Just (rule, term)
+    shows rewrite_nodes term = []
+proof (cases (traverse (literal_value view) xs))
+  case Nothing
+  then show ?thesis
+    using folded
+    by (simp add: fold_constants.def)
+next
+  case (Just cs)
+  show ?thesis
+    using folded Just
+    by (cases cs) (auto simp: fold_constants.def folded_value.def Maybe.bind_eq_just Maybe.map_eq_just)
+qed
+
+/// Rewriting a node by the rules yields its arguments or arguments of their
+/// applications: a double complement or negation, or an extraction from an
+/// extraction, a concatenation or an extension, reaches one level down.
+lemma rewrite_operator_nodes:
+  assumes rewritten: rewrite_operator view f xs = Just (rule, term)
+      and member: z ∈ rewrite_nodes term
+    shows z ∈ xs ∨ ∃x g ys. x ∈ xs ∧ application_of view x = Just (g, ys) ∧ z ∈ ys
+using rewritten member
+proof (induct view f xs rule: rewrite_operator.induct)
+  case (eq1 reader x)
+  show ?case
+    using eq1.prems complement_argument_just[of (application_of reader x)]
+    by (cases (complement_argument (application_of reader x))) auto
+next
+  case (eq2 reader x)
+  show ?case
+    using eq2.prems negation_argument_just[of (application_of reader x)]
+    by (cases (negation_argument (application_of reader x))) auto
+next
+  case (eq3 reader top bottom x)
+  show ?case
+    using eq3.prems extract_application_nodes[of reader top bottom (application_of reader x) rule term]
+    by (cases (bottom == 0 && width_is reader x (top + 1))) (auto simp: rewrite_extract.def)
+qed (auto simp: operand_rules)
+
+/// **Rewriting an application yields its arguments or arguments of their
+/// applications**: folding mentions no node, and each rule only the
+/// operands and the operands of their applications.
+lemma rewrite_node_nodes:
+  assumes rewritten: rewrite_node view f xs = Just (rule, term)
+      and member: z ∈ rewrite_nodes term
+    shows z ∈ xs ∨ ∃x g ys. x ∈ xs ∧ application_of view x = Just (g, ys) ∧ z ∈ ys
+proof (cases (fold_constants view f xs))
+  case Nothing
+  have operated: rewrite_operator view f xs = Just (rule, term)
+    using rewritten Nothing
+    by (simp add: rewrite_node.def)
+  show ?thesis
+    by (rule rewrite_operator_nodes[OF operated member])
+next
+  case (Just folded)
+  have constant: fold_constants view f xs = Just (rule, term)
+    using rewritten Just
+    by (simp add: rewrite_node.def)
+  show ?thesis
+    using fold_constants_nodes[OF constant] member
+    by simp
+qed
+
+/// Rewriting an application of nodes below a bound yields nodes below it,
+/// when each application that the view gives a node below the bound has its
+/// arguments below it.
+lemma rewrite_node_below:
+  assumes closed: ∀j g ys a. j < n ⇒ application_of view j = Just (g, ys) ⇒ a ∈ ys ⇒ a < n
+      and below: ∀a. a ∈ xs ⇒ a < n
+      and rewritten: rewrite_node view f xs = Just (rule, term)
+    shows ∀z. z ∈ rewrite_nodes term ⇒ z < n
+using closed below rewrite_node_nodes[OF rewritten]
+by blast

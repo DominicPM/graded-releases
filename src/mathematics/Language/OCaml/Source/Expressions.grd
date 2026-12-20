@@ -1,0 +1,293 @@
+/// Elaboration of ordinary OCaml expressions from their concrete parse trees.
+///
+/// Names are looked up in the supplied value environment. In particular,
+/// prefix `!` looks up the operator at its use site. Applications preserve
+/// the source order of their arguments, regardless of their evaluation order.
+/// The productions used here are the ordinary unqualified identifiers,
+/// unsuffixed decimal integers, positional applications, prefix `!`, sequencing,
+/// and single nonrecursive variable bindings of the pinned grammar.
+/// [`read_standard_reference`] reads a complete source expression with
+/// allocation, increment and dereference under their standard library names.
+theory Language.OCaml.Source.Expressions where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Computability.FormalLanguage.ContextFree.LR.Automaton
+open import Computability.FormalLanguage.ContextFree.ParseTree
+open import Data.Bytes.Basic
+import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Container
+import Data.List.Equality as Association
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Data.String.Numeral
+open import Data.Word.Saturation
+import Function.Update as Update
+import Language.OCaml.Source.Grammar as Grammar
+open import Language.OCaml.Source.Locations
+open import Language.OCaml.Source.Parse
+import Language.OCaml.Source.Tokens as Token
+open import Language.OCaml.Syntax.Derived
+open import Language.OCaml.Syntax.Literals
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Notation
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.Terms
+import Logic.Binding.Term as Named
+open import Sets.Set.Basic
+
+hide notation Sets.Set.Basic.intersection
+
+/// A tree built by the parser with the tokens and locations of the lexer.
+alias concrete_tree = parse_tree (Token.token × location) Grammar.nonterminal
+
+/// The value path of an unqualified lower-case identifier. Its text and
+/// location are the payload of the identifier token.
+def unqualified_value : name → location → concrete_tree where
+  unqualified_value x loc = Node Grammar.ValLongident
+    [Node Grammar.MkLongidentModLongidentValIdent [Node Grammar.ValIdent [Leaf (Token.LowercaseIdentifier x, loc)]]]
+
+/// The concrete production for one nonrecursive variable binding without
+/// attributes or parameters. The pattern consists of the identifier token.
+def variable_binding : name → location → location → location → list concrete_tree → concrete_tree where
+  variable_binding x keyword identifier equals rhs = Node Grammar.LetBindingsExt
+    [Leaf (Token.Let, keyword); Node Grammar.Ext []; Node Grammar.ListAttribute []; Node Grammar.RecFlag [];
+     Node Grammar.LetBindingBody [Node Grammar.LetBindingBodyNoPunning
+       [Node Grammar.ValIdent [Leaf (Token.LowercaseIdentifier x, identifier)];
+        Node Grammar.StrictBinding [Leaf (Token.Equal, equals); Node Grammar.SeqExpr rhs]]];
+     Node Grammar.ListPostItemAttribute []]
+
+/// The expression denoted by a production's left-hand side and children.
+/// The companion judgement reads the left-recursive list of positional
+/// arguments in source order. A decimal integer must fit the machine's
+/// signed 63-bit `int`. A variable binding reads its right-hand side in the
+/// surrounding environment. Its atom must be fresh for the values of the other
+/// names, so that binding it around the body cannot capture a free occurrence.
+inductive expression : (name → maybe (term α)) → Grammar.nonterminal → list concrete_tree → term α → prop
+    and arguments : (name → maybe (term α)) → list concrete_tree → list (term α) → prop where
+  resolve x = Just e ⇒ expression resolve Grammar.SimpleExpr [unqualified_value x loc] e |
+  parse_natural text = Just n ⇒ ¬signed_saturates 63 (of_nat n) ⇒
+    expression resolve Grammar.SimpleExpr [Node Grammar.Constant [Leaf (Token.IntegerLiteral text Nothing, loc)]]
+      (constant_expression (Int (of_nat n))) |
+  resolve "!" = Just f ⇒ expression resolve Grammar.SimpleExpr xs e ⇒
+    expression resolve Grammar.SimpleExpr [Leaf (Token.Bang, loc); Node Grammar.SimpleExpr xs]
+      (application f [unlabelled_argument e]) |
+  expression resolve Grammar.SimpleExpr xs e ⇒ expression resolve Grammar.FunExpr [Node Grammar.SimpleExpr xs] e |
+  expression resolve Grammar.SimpleExpr xs f ⇒ arguments resolve ys args ⇒
+    expression resolve Grammar.FunExpr [Node Grammar.SimpleExpr xs; Node Grammar.ReversedNonemptyLlistLabeledSimpleExpr ys]
+      (application f args) |
+  expression resolve Grammar.SeqExpr rhs e ⇒
+    (∀y t. y ≠ n ⇒ resolve y = Just t ⇒ x ∉ Named.free t) ⇒
+    expression (Update.update resolve n (Just (local_value x))) Grammar.SeqExpr body f ⇒
+    expression resolve Grammar.FunExpr
+      [variable_binding n keyword identifier equals rhs; Leaf (Token.In, delimiter); Node Grammar.SeqExpr body]
+      (variable_let (runtime_location identifier) n x e f) |
+  expression resolve Grammar.FunExpr xs e ⇒ expression resolve Grammar.FunSeqExpr [Node Grammar.FunExpr xs] e |
+  expression resolve Grammar.FunExpr xs e ⇒ expression resolve Grammar.FunSeqExpr [Node Grammar.FunExpr xs; Leaf (Token.Semicolon, loc)] e |
+  expression resolve Grammar.FunExpr xs e ⇒ expression resolve Grammar.SeqExpr ys f ⇒
+    expression resolve Grammar.FunSeqExpr [Node Grammar.FunExpr xs; Leaf (Token.Semicolon, loc); Node Grammar.SeqExpr ys]
+      (sequence e f) |
+  expression resolve Grammar.FunSeqExpr xs e ⇒ expression resolve Grammar.SeqExpr [Node Grammar.FunSeqExpr xs] e |
+  expression resolve Grammar.SimpleExpr xs e ⇒
+    arguments resolve [Node Grammar.LabeledSimpleExpr [Node Grammar.SimpleExpr xs]] [unlabelled_argument e] |
+  arguments resolve ys args ⇒ expression resolve Grammar.SimpleExpr xs e ⇒
+    arguments resolve [Node Grammar.ReversedNonemptyLlistLabeledSimpleExpr ys; Node Grammar.LabeledSimpleExpr [Node Grammar.SimpleExpr xs]]
+      (args ++ [unlabelled_argument e])
+
+/// The unqualified name denotes exactly the expression returned by lookup.
+lemma unqualified_value_iff:
+  fixes resolve : name → maybe (term α)
+    and x : name
+    and loc : location
+    and e : term α
+  shows expression resolve Grammar.SimpleExpr [unqualified_value x loc] e ⇔ resolve x = Just e
+by (simp only: expression.cases[of resolve Grammar.SimpleExpr (Cons (unqualified_value x loc) Nil) e];
+    auto simp: unqualified_value.def)
+
+/// A function name followed by a positional argument name elaborates to
+/// their application, with each resolved independently.
+lemma named_application:
+  assumes function: resolve x = Just f
+      and argument: resolve y = Just e
+    shows expression resolve Grammar.FunExpr
+      [Node Grammar.SimpleExpr [unqualified_value x l];
+       Node Grammar.ReversedNonemptyLlistLabeledSimpleExpr
+         [Node Grammar.LabeledSimpleExpr [Node Grammar.SimpleExpr [unqualified_value y m]]]]
+      (application f [unlabelled_argument e])
+using assms
+by (auto intro: expression.intros arguments.intros)
+
+/// The concrete tree of a file containing only a sequence expression.
+/// The start production wraps the implementation, ending at the supplied
+/// location with the end-of-input token.
+def expression_file : list concrete_tree → location → concrete_tree where
+  expression_file xs loc = Node Grammar.ImplementationStart
+    [Node Grammar.Implementation [Node Grammar.Structure [Node Grammar.SeqExpr xs;
+      Node Grammar.ListPostItemAttribute []; Node Grammar.ListStructureElement []]; Leaf (Token.EndOfInput, loc)]]
+
+/// Reading a single expression from the bytes of an implementation file
+/// and elaborating it in the supplied value environment.
+def reads_expression : (name → maybe (term α)) → bytes → list ℕ → term α → prop where
+  reads_expression resolve file bytes e =
+    ∃xs loc. parse_implementation file bytes = Parsed (Accepted (expression_file xs loc)) ∧
+      expression resolve Grammar.SeqExpr xs e
+
+/// Reading the bytes of `incr r` constructs the application of the two
+/// resolved names. Either name may be shadowed.
+theorem read_named_increment:
+    fixes file : bytes
+  assumes function: resolve "incr" = Just f
+      and argument: resolve "r" = Just e
+    shows reads_expression resolve file (encode "incr r") (application f [unlabelled_argument e])
+proof -
+  let ?pos = λn. Position file 1 0 n
+  let ?fn = unqualified_value "incr" (span (?pos 0) (?pos 4))
+  let ?arg = unqualified_value "r" (span (?pos 5) (?pos 6))
+  let ?children = [Node Grammar.SimpleExpr [?fn]; Node Grammar.ReversedNonemptyLlistLabeledSimpleExpr
+    [Node Grammar.LabeledSimpleExpr [Node Grammar.SimpleExpr [?arg]]]]
+  let ?body = [Node Grammar.FunSeqExpr [Node Grammar.FunExpr ?children]]
+  have read: parse_implementation file (encode "incr r") = Parsed (Accepted (expression_file ?body (span (?pos 6) (?pos 6))))
+    by compute
+  have application: expression resolve Grammar.FunExpr ?children (application f [unlabelled_argument e])
+    by (rule named_application[OF function argument])
+  have expression resolve Grammar.SeqExpr ?body (application f [unlabelled_argument e])
+    using application
+    by (auto intro: expression.intros)
+  then show ?thesis
+    using read
+    by (simp only: reads_expression.def; iprover)
+qed
+
+/// Reading a reference allocation, increment and dereference binds the
+/// pattern atom around both uses of the reference. The file name and byte
+/// column in the abstract binding come from the concrete pattern token.
+theorem read_reference_sequence:
+    fixes file : bytes
+      and resolve : name → maybe (term α)
+      and x : α
+  assumes allocate: resolve "ref" = Just alloc
+      and increment: resolve "incr" = Just inc
+      and dereference: resolve "!" = Just get
+      and fresh: ∀y t. y ≠ "r" ⇒ resolve y = Just t ⇒ x ∉ Named.free t
+    shows reads_expression resolve file (encode "let r = ref 0 in incr r; !r")
+      (variable_let (mk_source_location file 1 4) "r" x
+        (application alloc [unlabelled_argument (constant_expression (Int 0))])
+        (sequence (application inc [unlabelled_argument (local_value x)])
+          (application get [unlabelled_argument (local_value x)])))
+proof -
+  let ?pos = λn. Position file 1 0 n
+  let ?range = λa b. span (?pos a) (?pos b)
+  let ?simple = λs. Node Grammar.SimpleExpr [s]
+  let ?name = λn a b. unqualified_value n (?range a b)
+  let ?argument = λs. Node Grammar.ReversedNonemptyLlistLabeledSimpleExpr [Node Grammar.LabeledSimpleExpr [?simple s]]
+  let ?wrap = λxs. [Node Grammar.FunSeqExpr [Node Grammar.FunExpr xs]]
+  let ?zero = Node Grammar.Constant [Leaf (Token.IntegerLiteral "0" Nothing, ?range 12 13)]
+  let ?rhs = ?wrap [?simple (?name "ref" 8 11); ?argument ?zero]
+  let ?first = [?simple (?name "incr" 17 21); ?argument (?name "r" 22 23)]
+  let ?last = ?wrap [Node Grammar.SimpleExpr [Leaf (Token.Bang, ?range 25 26); ?simple (?name "r" 26 27)]]
+  let ?body = [Node Grammar.FunSeqExpr [Node Grammar.FunExpr ?first; Leaf (Token.Semicolon, ?range 23 24); Node Grammar.SeqExpr ?last]]
+  let ?items = ?wrap [variable_binding "r" (?range 0 3) (?range 4 5) (?range 6 7) ?rhs; Leaf (Token.In, ?range 14 16); Node Grammar.SeqExpr ?body]
+  let ?entry = local_value x
+  let ?env = Update.update resolve "r" (Just ?entry)
+  let ?allocate = application alloc [unlabelled_argument (constant_expression (Int 0))]
+  let ?increment = application inc [unlabelled_argument ?entry]
+  let ?dereference = application get [unlabelled_argument ?entry]
+  have read: parse_implementation file (encode "let r = ref 0 in incr r; !r") =
+      Parsed (Accepted (expression_file ?items (?range 27 27)))
+    by compute
+  have zero: parse_natural "0" = Just 0
+    by compute
+  have fits: ¬signed_saturates 63 (of_nat 0)
+    by compute
+  have literal: expression resolve Grammar.SimpleExpr [?zero] (constant_expression (Int (of_nat 0)))
+    by (rule expression.intros(2)[OF zero fits])
+  have cast: of_nat 0 = (0 : ℤ)
+    by compute
+  have operand: expression resolve Grammar.SimpleExpr [?zero] (constant_expression (Int 0))
+    using literal
+    by (simp only: cast)
+  have ref_name: expression resolve Grammar.SimpleExpr [?name "ref" 8 11] alloc
+    by (rule expression.intros(1)[OF allocate])
+  have arg: arguments resolve [Node Grammar.LabeledSimpleExpr [?simple ?zero]]
+      [unlabelled_argument (constant_expression (Int 0))]
+    by (rule arguments.intros(1)[OF operand])
+  have rhs: expression resolve Grammar.SeqExpr ?rhs ?allocate
+    by (rule expression.intros(10); rule expression.intros(7); rule expression.intros(5)[OF ref_name arg])
+  have incr_lookup: ?env "incr" = Just inc
+  proof -
+    have lookup: ?env "incr" = resolve "incr"
+      by compute
+    show ?thesis
+      by (simp only: lookup increment)
+  qed
+  have get_lookup: ?env "!" = Just get
+  proof -
+    have lookup: ?env "!" = resolve "!"
+      by compute
+    show ?thesis
+      by (simp only: lookup dereference)
+  qed
+  have local: ?env "r" = Just ?entry
+    by (rule Update.update_same)
+  have first: expression ?env Grammar.FunExpr ?first ?increment
+    by (rule named_application[OF incr_lookup local])
+  have last: expression ?env Grammar.SeqExpr ?last ?dereference
+    by (rule expression.intros(10); rule expression.intros(7); rule expression.intros(4);
+        rule expression.intros(3)[OF get_lookup]; rule expression.intros(1)[OF local])
+  have body: expression ?env Grammar.SeqExpr ?body (sequence ?increment ?dereference)
+    by (rule expression.intros(10); rule expression.intros(9)[OF first last])
+  have at_pattern: runtime_location (?range 4 5) = mk_source_location file 1 4
+    by compute
+  have expression resolve Grammar.SeqExpr ?items
+      (variable_let (runtime_location (?range 4 5)) "r" x ?allocate (sequence ?increment ?dereference))
+    by (rule expression.intros(10); rule expression.intros(7); rule expression.intros(6)[OF rhs fresh body])
+  then show ?thesis
+    using read at_pattern
+    by (simp only: reads_expression.def; iprover)
+qed
+
+/// The three value declarations from the standard library used by
+/// `let r = ref 0 in incr r; !r`, with their external names and declared types.
+def reference_bindings : list (name × term α) where
+  reference_bindings =
+    [("ref", standard_primitive "ref" "%makemutable" 1 reference_type);
+     ("incr", standard_primitive "incr" "%incr" 1 increment_type);
+     ("!", standard_primitive "!" "%field0" 1 dereference_type)]
+
+/// These declarations contain no free local atom. Binding a source
+/// variable cannot capture part of any of them.
+lemma reference_bindings_closed:
+  assumes found: Association.lookup n reference_bindings = Just e
+    shows x ∉ Named.free e
+proof -
+  have (n, e) ∈ reference_bindings
+    by (rule Association.lookup_member[OF found])
+  then show ?thesis
+    by (auto simp: reference_bindings.def standard_primitive.def primitive_expression.def standard_value.def
+        reference_type.def increment_type.def dereference_type.def standard_type.def arrow_type.def type_variable.def
+        constructed_type.def int_path.def unit_path.def predefined.def free_node)
+qed
+
+/// With their standard library meanings, the reference operations and
+/// the source variable elaborate to the term printed by the Typedtree exporter.
+theorem read_standard_reference:
+  fixes file : bytes
+  shows reads_expression (λn. Association.lookup n reference_bindings) file (encode "let r = ref 0 in incr r; !r")
+    (let_in (mk_source_location file 1 4) (variable_pattern "r") (make_reference (constant_expression (Int 0)))
+      (sequence (increment_reference (local_value "r")) (dereference (local_value "r"))))
+proof -
+  let ?env = λn. Association.lookup n (reference_bindings : list (name × term name))
+  have allocate: ?env "ref" = Just (standard_primitive "ref" "%makemutable" 1 reference_type)
+    by compute
+  have incr: ?env "incr" = Just (standard_primitive "incr" "%incr" 1 increment_type)
+    by compute
+  have get: ?env "!" = Just (standard_primitive "!" "%field0" 1 dereference_type)
+    by compute
+  have fresh: ∀y t. y ≠ "r" ⇒ ?env y = Just t ⇒ "r" ∉ Named.free t
+    by (iprover intro: reference_bindings_closed)
+  show ?thesis
+    using read_reference_sequence[where resolve = ?env and x = ("r") and file = file, OF allocate incr get fresh]
+    by (simp only: make_reference.def increment_reference.def dereference.def unary_primitive.def let_in.def
+        variable_pattern.def variable_let.def pattern_atoms.simps pattern_term.simps)
+qed

@@ -1,0 +1,727 @@
+/// Dynamic Ackermann lemmas: equations that the E-graph often derives by
+/// congruence or transitivity become atoms of the search.
+///
+/// The E-graph derives equations by congruence and transitivity from the
+/// literals that the search assigns, but a derived equation is no atom, so
+/// the search can neither decide it nor learn it. A chain or a diamond of
+/// equations whose ends meet only through such derivations then costs a
+/// search over every path. Following the dynamic Ackermann reduction of
+/// Bruttomesso, Cimatti, Franzén, Griggio, Santuari and Sebastiani, used by
+/// z3 and Yices 2, the core counts how often its explanations use each
+/// derived equation ([`bump`]), reading the derivations from the steps of
+/// each explanation ([`derivations`]). An explanation chains the literal
+/// equations along a path of the E-graph one at a time, and every two
+/// adjacent ones count as a transitivity, so that each middle node of a
+/// long chain is counted, not only its first. Once a count reaches a
+/// threshold, the core adds the derivation's lemma as a clause over
+/// equation atoms ([`count_explanation`]):
+/// - the congruence lemma ([`congruence_lemma`]) of two applications
+///   $f(\bar x)$ and $f(\bar y)$ of one operator at one sort, the clause
+///   $x_1 \ne y_1 \lor \dots \lor x_n \ne y_n \lor f(\bar x) = f(\bar y)$
+///   over the argument pairs that differ;
+/// - the transitivity lemma ([`transitivity_lemma`]) of $a = b$ and
+///   $b = c$, the clause $a \ne b \lor b \ne c \lor a = c$.
+///
+/// Each lemma is certified by a `Congruence` leaf, a proof of
+/// `Logic.Congruence.Proof` over the clause's hypotheses
+/// ([`congruence_proof`], [`transitivity_proof`]), and so is checked as the
+/// E-graph's own explanations are; a transitivity lemma is always accepted
+/// ([`transitivity_proof_validates`]), and so is a congruence lemma of
+/// applications with as many arguments ([`congruence_proof_validates`]).
+/// Its atoms are the canonical equation nodes of
+/// `Logic.SMT.Core.Workspace.equality`. A lemma is added once and is not
+/// forgettable. The counts below the threshold halve every
+/// [`decay_interval`] explanations ([`decay`]), so that equations no longer
+/// used lapse.
+theory Logic.SMT.Core.Ackermann where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+import Data.Hash.Map as HashMap
+open import Data.List.Basic as List
+import Data.List.Enumeration
+import Data.List.Equality
+import Data.List.Index
+open import Data.Maybe.Basic
+import Data.Maybe.Equality
+import Data.Nat.Equality
+import Data.Product.Equality
+import Data.Tree.Basic as Tree
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Congruence.Proof as Congruence
+import Logic.Propositional.CNF.Basic as CNF
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Workspace
+import Logic.SMT.Terms.Congruence as Explanations
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Counts.
+section Counts
+
+/// The counts of the derived equations, each by its pair of nodes in
+/// increasing order: a count below the threshold counts the explanations
+/// that used the equation, and a count at the threshold marks an equation
+/// whose lemma has been added.
+structure counters = Counters
+  /// The count of each pair of nodes.
+  counts : HashMap.hash_map (ℕ × ℕ) ℕ,
+  /// The explanations counted since the counts last decayed.
+  explained : ℕ
+
+/// No equation counted.
+def no_counts : counters where
+  no_counts = Counters HashMap.empty Zero
+
+/// The explanations between two decays of the counts, as z3 collects its
+/// dynamic Ackermann counts every 2000 conflicts.
+def decay_interval : ℕ where
+  decay_interval = 2000
+
+/// The pair of the nodes `x` and `y` in increasing order.
+def ordered : ℕ → ℕ → ℕ × ℕ where
+  ordered x y = (if x ≤? y then (x, y) else (y, x))
+
+/// Count one more use of the equation between `x` and `y` under the
+/// threshold `limit`, with whether its lemma is now due. A lemma is due
+/// once, when its count reaches the threshold; a threshold of zero makes
+/// none due.
+fun bump : counters → ℕ → ℕ → ℕ → counters × bool where
+  bump (Counters m explained) limit x y =
+    (let k = ordered x y in
+     let n = default Zero (HashMap.lookup m k) in
+     if limit ≤? n then (Counters m explained, False)
+     else (Counters (HashMap.insert m k (Suc n)) explained, limit ≤? Suc n))
+
+/// Halve the counts below the threshold `limit` of the entries from the
+/// index `i`, `remaining` of them.
+fun decay_from : HashMap.hash_map (ℕ × ℕ) ℕ → ℕ → ℕ → ℕ → HashMap.hash_map (ℕ × ℕ) ℕ where
+  decay_from m _ _ Zero = m |
+  decay_from m limit i (Suc remaining) =
+    (let n = default Zero (HashMap.value_at m i) in
+     let m' = (if n <? limit then HashMap.set_value_at m i (n div 2) else m) in
+     decay_from m' limit (Suc i) remaining)
+
+/// Halve every count below the threshold `limit`, so that equations no
+/// longer used lapse; an equation whose lemma has been added keeps its
+/// mark.
+fun decay : counters → ℕ → counters where
+  decay (Counters m _) limit = Counters (decay_from m limit Zero (HashMap.count m)) Zero
+
+/// Count one explanation, decaying the counts below the threshold `limit`
+/// once every [`decay_interval`] explanations.
+fun tick : counters → ℕ → counters where
+  tick (Counters m explained) limit =
+    (if Suc explained <? decay_interval then Counters m (Suc explained)
+     else decay (Counters m explained) limit)
+
+/// Proofs.
+section Proofs
+
+/// The steps proving $x = y$ from the hypothesis `h`, which equates `x`
+/// and `y` in increasing order, the steps starting at the index `n`, with
+/// the index of the step concluding $x = y$.
+def oriented : ℕ → ℕ → ℕ → ℕ → list Congruence.step × ℕ where
+  oriented x y h n =
+    (if x ≤? y then ([Congruence.Given h], n)
+     else ([Congruence.Given h; Congruence.Symmetric n], Suc n))
+
+/// The steps proving the arguments `xs` and `ys` equal pairwise, the steps
+/// starting at the index `n` and the hypotheses of the differing pairs at
+/// the index `h`: the differing pairs, the steps, and the index of the
+/// proof of each argument equation.
+fun argument_steps : list ℕ → list ℕ → ℕ → ℕ →
+    list (ℕ × ℕ) × list Congruence.step × list ℕ where
+  argument_steps (x # xs) (y # ys) n h =
+    (if x == y then
+       (let (pairs, steps, cited) = argument_steps xs ys (Suc n) h in
+        (pairs, Congruence.Reflexive x # steps, n # cited))
+     else
+       (let (own, last) = oriented x y h n in
+        let (pairs, steps, cited) = argument_steps xs ys (Suc last) (Suc h) in
+        ((x, y) # pairs, own ++ steps, last # cited))) |
+  argument_steps _ _ _ _ = ([], [], [])
+
+/// The congruence proof of $a = b$ for applications `a` and `b` of one
+/// operator at one sort in the table `t`: the argument pairs that differ,
+/// whose equations are the hypotheses from position 1 in order, and the
+/// steps, which end by congruence.
+def congruence_proof : table → ℕ → ℕ → list (ℕ × ℕ) × list Congruence.step where
+  congruence_proof t a b =
+    (let (pairs, steps, cited) = argument_steps (arguments_of t a) (arguments_of t b) Zero 1 in
+     (pairs, steps ++ [Congruence.Congruent a b cited]))
+
+/// The transitivity proof of $x = z$ from the hypotheses $x = b$ at
+/// position 1 and $b = z$ at position 2, each equating its nodes in
+/// increasing order.
+def transitivity_proof : ℕ → ℕ → ℕ → list Congruence.step where
+  transitivity_proof x b z =
+    (let (first, i) = oriented x b 1 Zero in
+     let (second, j) = oriented b z 2 (Suc i) in
+     first ++ second ++ [Congruence.Transitive i j])
+
+/// Validity.
+section Validity
+
+/// The steps of [`oriented`] end at an index no smaller than the one they
+/// start at.
+lemma oriented_index:
+  assumes steps: oriented x y h n = (own, k)
+    shows n ≤ k
+using steps
+by (cases x ≤? y) (auto simp: oriented.def)
+
+/// Replaying the steps of [`oriented`] after the `n` conclusions `proved`,
+/// from the hypothesis `h` that equates `x` and `y` in increasing order,
+/// adds conclusions up to $x = y$ at the index `k` and keeps the first `n`;
+/// any later steps replay from there.
+lemma oriented_replay:
+  assumes given: nth E h = Just (ordered x y)
+      and size: Array.length proved = n
+      and steps: oriented x y h n = (own, k)
+    shows ∃proved'.
+            (∀rest.
+               Congruence.replay (Explanations.congruence_nodes t) E proved (own ++ rest) =
+                 Congruence.replay (Explanations.congruence_nodes t) E proved' rest) ∧
+            Array.length proved' = Suc k ∧
+            Array.get proved' k = Just (x, y) ∧
+            (∀i. i < n ⇒ Array.get proved' i = Array.get proved i)
+proof (cases x ≤? y)
+  case True
+  have own = [Congruence.Given h] ∧ k = n
+    using steps True
+    by (simp add: oriented.def)
+  then show ?thesis
+    using given size True
+    by (witness (Array.push proved (x, y));
+        auto simp: ordered.def Array.get_push)
+next
+  case False
+  have own = [Congruence.Given h; Congruence.Symmetric n] ∧ k = Suc n
+    using steps False
+    by (simp add: oriented.def)
+  then show ?thesis
+    using given size False
+    by (witness (Array.push (Array.push proved (y, x)) (x, y));
+        auto simp: ordered.def Array.get_push
+          Arithmetic.Natural.Comparison.less_iff_suc_le)
+qed
+
+/// Replaying the steps of [`argument_steps`] for arguments `xs` and `ys` of
+/// equal length after the `n` conclusions `proved`, from hypotheses from
+/// the index `h` that equate the differing pairs in increasing order,
+/// reaches conclusions at the cited indices that prove the arguments
+/// pairwise equal, and keeps the first `n`; any later steps replay from
+/// there.
+lemma argument_steps_replay:
+  assumes steps: argument_steps xs ys n h = (pairs, steps, cited)
+      and size: Array.length proved = n
+      and lengths: length xs = length ys
+      and hypotheses: ∀j x y. nth pairs j = Just (x, y) ⇒ nth E (h + j) = Just (ordered x y)
+    shows ∃proved'.
+            (∀rest.
+               Congruence.replay (Explanations.congruence_nodes t) E proved (steps ++ rest) =
+                 Congruence.replay (Explanations.congruence_nodes t) E proved' rest) ∧
+            Congruence.arguments_match proved' cited xs ys = True ∧
+            (∀i. i < n ⇒ Array.get proved' i = Array.get proved i)
+using steps size lengths hypotheses
+proof (induct xs ys n h arbitrary: pairs steps cited proved rule: argument_steps.induct)
+  case (eq1 a rest b others m g found taken indices start)
+  have tails: length rest = length others
+    using eq1.prems
+    by simp
+  show ?case
+  proof (cases a == b)
+    case True
+    have equal: a = b
+      using True
+      by simp
+    obtain pairs' steps' cited'
+      where tail: argument_steps rest others (Suc m) g = (pairs', steps', cited')
+      by (cases (argument_steps rest others (Suc m) g)) auto
+    have shape: found = pairs' ∧ taken = Congruence.Reflexive a # steps' ∧ indices = m # cited'
+      using eq1.prems True tail
+      by auto
+    have first_size: Array.length (Array.push start (a, a)) = Suc m
+      using eq1.prems
+      by simp
+    have later: ∀j x y. nth pairs' j = Just (x, y) ⇒ nth E (g + j) = Just (ordered x y)
+      using eq1.prems shape
+      by auto
+    obtain final
+      where replays:
+              ∀more.
+                Congruence.replay (Explanations.congruence_nodes t) E
+                  (Array.push start (a, a)) (steps' ++ more) =
+                  Congruence.replay (Explanations.congruence_nodes t) E final more
+        and matched: Congruence.arguments_match final cited' rest others = True
+        and kept:
+              ∀i. i < Suc m ⇒
+                Array.get final i =
+                  Array.get (Array.push start (a, a)) i
+      using eq1.hyps(1)[OF True tail first_size tails later]
+      by blast
+    have own: Array.get final m = Just (a, a)
+      using kept eq1.prems
+      by auto
+    have replayed:
+        ∀more.
+          Congruence.replay (Explanations.congruence_nodes t) E start (taken ++ more) =
+            Congruence.replay (Explanations.congruence_nodes t) E final more
+      using shape replays
+      by simp
+    have matching: Congruence.arguments_match final indices (a # rest) (b # others) = True
+      using shape own matched equal
+      by simp
+    have unchanged: ∀i. i < m ⇒ Array.get final i = Array.get start i
+    proof
+      fix i
+      assume below: i < m
+      have i ≤ m
+        using below
+        by (rule Prelude.Order.less_le)
+      then have i < Suc m
+        by (simp add: Arithmetic.Natural.Comparison.less_suc_iff)
+      then have Array.get final i =
+          Array.get (Array.push start (a, a)) i
+        using kept
+        by blast
+      then show Array.get final i = Array.get start i
+        using below eq1.prems(2)
+        by (simp add: Array.get_push_below)
+    qed
+    show ?thesis
+      using replayed matching unchanged
+      by (witness final; simp)
+  next
+    case False
+    obtain own last where orient: oriented a b g m = (own, last)
+      by (cases (oriented a b g m)) auto
+    obtain pairs' steps' cited'
+      where tail: argument_steps rest others (Suc last) (Suc g) = (pairs', steps', cited')
+      by (cases (argument_steps rest others (Suc last) (Suc g))) auto
+    have shape: found = (a, b) # pairs' ∧ taken = own ++ steps' ∧ indices = last # cited'
+      using eq1.prems False orient tail
+      by auto
+    have first_pair: nth found 0 = Just (a, b)
+      using shape
+      by simp
+    have nth E (g + 0) = Just (ordered a b)
+      using eq1.prems(4) first_pair
+      by blast
+    then have given: nth E g = Just (ordered a b)
+      by simp
+    obtain first
+      where replays1:
+              ∀more.
+                Congruence.replay (Explanations.congruence_nodes t) E start (own ++ more) =
+                  Congruence.replay (Explanations.congruence_nodes t) E first more
+        and first_size: Array.length first = Suc last
+        and concluded: Array.get first last = Just (a, b)
+        and kept1: ∀i. i < m ⇒ Array.get first i = Array.get start i
+      using oriented_replay[OF given eq1.prems(2) orient]
+      by blast
+    have later: ∀j x y. nth pairs' j = Just (x, y) ⇒ nth E (Suc g + j) = Just (ordered x y)
+    proof
+      fix j x y
+      assume nth pairs' j = Just (x, y)
+      then have nth found (Suc j) = Just (x, y)
+        using shape
+        by simp
+      then have nth E (g + Suc j) = Just (ordered x y)
+        using eq1.prems
+        by blast
+      then show nth E (Suc g + j) = Just (ordered x y)
+        by simp
+    qed
+    obtain final
+      where replays2:
+              ∀more.
+                Congruence.replay (Explanations.congruence_nodes t) E first (steps' ++ more) =
+                  Congruence.replay (Explanations.congruence_nodes t) E final more
+        and matched: Congruence.arguments_match final cited' rest others = True
+        and kept2:
+              ∀i. i < Suc last ⇒ Array.get final i = Array.get first i
+      using eq1.hyps(2)[OF False tail first_size tails later]
+      by blast
+    have bound: m ≤ last
+      using orient
+      by (rule oriented_index)
+    have last_kept: Array.get final last = Just (a, b)
+      using kept2 concluded
+      by auto
+    have replayed:
+        ∀more.
+          Congruence.replay (Explanations.congruence_nodes t) E start (taken ++ more) =
+            Congruence.replay (Explanations.congruence_nodes t) E final more
+      using shape replays1 replays2
+      by simp
+    have matching: Congruence.arguments_match final indices (a # rest) (b # others) = True
+      using shape last_kept matched
+      by simp
+    have unchanged: ∀i. i < m ⇒ Array.get final i = Array.get start i
+    proof
+      fix i
+      assume below: i < m
+      have i ≤ last
+        using Prelude.Order.less_le_trans[OF below bound]
+        by (rule Prelude.Order.less_le)
+      then have i < Suc last
+        by (simp add: Arithmetic.Natural.Comparison.less_suc_iff)
+      then have Array.get final i = Array.get first i
+        using kept2
+        by blast
+      then show Array.get final i = Array.get start i
+        using kept1 below
+        by simp
+    qed
+    show ?thesis
+      using replayed matching unchanged
+      by (witness final; simp)
+  qed
+next
+  case (eq2_1 l m g found taken indices start)
+  have empty: l = []
+    using eq2_1.prems
+    by (cases l) auto
+  show ?case
+    using eq2_1.prems empty
+    by (witness start; auto)
+next
+  case (eq2_2 x rest m g found taken indices start)
+  then show ?case
+    by simp
+qed
+
+/// The congruence proof of applications `a` and `b` of one operator at one
+/// sort with as many arguments concludes $a = b$ from hypotheses from
+/// position 1 that equate the differing argument pairs, each in increasing
+/// order.
+lemma congruence_proof_concludes:
+  assumes steps: congruence_proof t a b = (pairs, steps)
+      and first: a < size t
+      and second: b < size t
+      and operators: operator_of t a = operator_of t b
+      and sorts: sort_of t a = sort_of t b
+      and lengths: length (arguments_of t a) = length (arguments_of t b)
+      and hypotheses: ∀j x y. nth pairs j = Just (x, y) ⇒ nth E (Suc j) = Just (ordered x y)
+    shows Explanations.conclusion (Explanations.congruence_nodes t) E steps = Just (a, b)
+proof -
+  obtain found inner cited
+    where arguments:
+            argument_steps (arguments_of t a) (arguments_of t b) Zero 1 = (found, inner, cited)
+    by (cases (argument_steps (arguments_of t a) (arguments_of t b) Zero 1)) auto
+  have shape: pairs = found ∧ steps = inner ++ [Congruence.Congruent a b cited]
+    using steps arguments
+    by (simp add: congruence_proof.def)
+  have shifted: ∀j x y. nth found j = Just (x, y) ⇒ nth E (1 + j) = Just (ordered x y)
+    using hypotheses shape
+    by simp
+  obtain proved
+    where replays:
+            ∀rest.
+              Congruence.replay (Explanations.congruence_nodes t) E Array.empty
+                (inner ++ rest) =
+                Congruence.replay (Explanations.congruence_nodes t) E proved rest
+      and matched:
+            Congruence.arguments_match proved cited (arguments_of t a) (arguments_of t b) = True
+    using argument_steps_replay[OF arguments Array.length_empty lengths shifted]
+    by blast
+  have last:
+      Congruence.replay (Explanations.congruence_nodes t) E proved
+        [Congruence.Congruent a b cited] =
+        Just (Array.push proved (a, b))
+  proof -
+    have (a <? size t) = True and (b <? size t) = True
+      using first second
+      by (auto simp: true_iff)
+    then show ?thesis
+      using operators sorts matched
+      by (simp add: Explanations.congruence_nodes.def)
+  qed
+  show ?thesis
+    using shape replays last
+    by (simp add: Explanations.conclusion.def)
+qed
+
+/// The clause $e \lor \neg e_1 \lor \dots \lor \neg e_k$ of a congruence
+/// lemma is accepted with the congruence proof of applications `a` and `b`
+/// of one operator at one sort with as many arguments, when the equation
+/// atom `e` equates `a` with `b` and each atom $e_j$ equates the $j$-th
+/// differing argument pair in increasing order, so that such a congruence
+/// lemma is never refused.
+lemma congruence_proof_validates:
+  assumes anchored: Explanations.anchored t = True
+      and steps: congruence_proof t a b = (pairs, steps)
+      and first: a < size t
+      and second: b < size t
+      and operators: operator_of t a = operator_of t b
+      and sorts: sort_of t a = sort_of t b
+      and lengths: length (arguments_of t a) = length (arguments_of t b)
+      and target: Explanations.equality_arguments t e = Just (a, b)
+      and atoms:
+            ∀j x y. nth pairs j = Just (x, y) ⇒
+              ∃d. nth ds j = Just d ∧ Explanations.equality_arguments t d = Just (ordered x y)
+    shows Explanations.validate_congruence t (CNF.Positive e # List.map CNF.Negative ds) steps =
+      True
+proof -
+  let ?E =
+    List.map (Explanations.hypothesis_equation t)
+      (List.map CNF.negate_literal (CNF.Positive e # List.map CNF.Negative ds))
+  have hypotheses: ∀j x y. nth pairs j = Just (x, y) ⇒ nth ?E (Suc j) = Just (ordered x y)
+  proof
+    fix j x y
+    assume pair: nth pairs j = Just (x, y)
+    obtain d
+      where atom: nth ds j = Just d
+        and arguments: Explanations.equality_arguments t d = Just (ordered x y)
+      using atoms pair
+      by blast
+    show nth ?E (Suc j) = Just (ordered x y)
+      using atom arguments
+      by simp
+  qed
+  have concluded: Explanations.conclusion (Explanations.congruence_nodes t) ?E steps = Just (a, b)
+    using steps first second operators sorts lengths hypotheses
+    by (rule congruence_proof_concludes)
+  show ?thesis
+    using anchored target concluded
+    by (simp add: Explanations.validate_congruence.def)
+qed
+
+/// The transitivity proof concludes $x = z$ from hypotheses at positions 1
+/// and 2 that equate `x` with `b` and `b` with `z`, each in increasing
+/// order, whatever the order of the three nodes.
+lemma transitivity_proof_concludes:
+  assumes nth E 1 = Just (ordered x b)
+      and nth E 2 = Just (ordered b z)
+    shows Explanations.conclusion (Explanations.congruence_nodes t) E (transitivity_proof x b z) =
+      Just (x, z)
+by (cases x ≤? b; cases b ≤? z;
+    auto simp: transitivity_proof.def oriented.def ordered.def Explanations.conclusion.def
+      Array.get_push assms)
+
+/// The clause $e \lor \neg e_1 \lor \neg e_2$ of a transitivity lemma, whose
+/// equation atoms equate `x` with `b`, `b` with `z` and `x` with `z`, is
+/// accepted with the transitivity proof, so that a transitivity lemma is
+/// never refused.
+lemma transitivity_proof_validates:
+  assumes anchored: Explanations.anchored t = True
+      and target: Explanations.equality_arguments t e = Just (x, z)
+      and first: Explanations.equality_arguments t e₁ = Just (ordered x b)
+      and second: Explanations.equality_arguments t e₂ = Just (ordered b z)
+    shows Explanations.validate_congruence t [CNF.Positive e; CNF.Negative e₁; CNF.Negative e₂]
+      (transitivity_proof x b z) = True
+proof -
+  have concluded: Explanations.conclusion (Explanations.congruence_nodes t)
+      [(truth, truth); ordered x b; ordered b z] (transitivity_proof x b z) = Just (x, z)
+    by (rule transitivity_proof_concludes; simp)
+  show ?thesis
+    by (simp add: Explanations.validate_congruence.def anchored target first second concluded)
+qed
+
+/// Lemmas.
+section Lemmas
+
+/// The literal codes denying the equations of the pairs `pairs`, with the
+/// workspace after interning their atoms.
+fun denials : workspace → list (ℕ × ℕ) → workspace × list ℕ where
+  denials ws [] = (ws, []) |
+  denials ws ((x, y) # rest) =
+    (let (ws1, eq) = equality ws x y in
+     let (ws2, l) = literal ws1 eq False in
+     let (ws3, ls) = denials ws2 rest in
+     (ws3, l # ls))
+
+/// Request the clause asserting the equation of `x` and `z`, for `x` below
+/// `z`, under the denied equations of `pairs`, certified by the congruence
+/// proof `steps`, when the core's test of congruence clauses accepts it
+/// (`Logic.SMT.Core.Workspace.congruence_test`), and its refusal otherwise.
+def request_lemma : workspace → ℕ → ℕ → list (ℕ × ℕ) → list Congruence.step → workspace where
+  request_lemma ws x z pairs steps =
+    let (ws1, eq) = equality ws x z in
+    let (ws2, conclusion) = literal ws1 eq True in
+    let (ws3, hypotheses) = denials ws2 pairs in
+    submit_checked congruence_test ws3 (conclusion # hypotheses)
+      (Certificate.Congruence steps) False
+
+/// Request the congruence lemma of the different applications `p` and `q`
+/// of one operator at one sort ([`congruence_proof`]), the application
+/// with the smaller node first, as in their equation atom.
+def congruence_lemma : workspace → ℕ → ℕ → workspace where
+  congruence_lemma ws p q =
+    (let (a, b) = ordered p q in
+     let (pairs, steps) = congruence_proof (terms ws) a b in
+     request_lemma ws a b pairs steps)
+
+/// Request the transitivity lemma of the equations of `a` with `b` and of
+/// `b` with `c`, for three different nodes ([`transitivity_proof`]), the
+/// chain turned to run from the smaller end of $a = c$.
+def transitivity_lemma : workspace → ℕ → ℕ → ℕ → workspace where
+  transitivity_lemma ws a b c =
+    (let (x, z) = ordered a c in
+     request_lemma ws x z [(x, b); (b, z)] (transitivity_proof x b z))
+
+/// Derivations.
+section Derivations
+
+/// A derivation that an explanation used: the congruence of two
+/// applications, or the transitivity of the equations of two literals,
+/// $a = b$ and $b = c$, between three different nodes.
+data derivation =
+    /// The congruence of the applications `a` and `b`.
+    ByCongruence ℕ ℕ
+  /// The transitivity of $a = b$ and $b = c$, the nodes in that order.
+  | ByTransitivity ℕ ℕ ℕ
+
+/// The usual threshold: an equation derived in ten explanations gets its
+/// lemma, as with z3's dynamic Ackermann reduction.
+def default_threshold : ℕ where
+  default_threshold = 10
+
+/// The derivations of the steps `steps` onto `acc`, the hypotheses'
+/// equations given by position in `hypotheses` and the earlier steps'
+/// conclusions in `proved`. Each conclusion `(a, b)` carries the first node
+/// `l` of the literal equation $l = b$ that ends it, if one does: `a` itself
+/// for a literal's equation or its reverse, and the middle node of a
+/// transitivity whose second premise is a literal's equation. A transitivity
+/// of a conclusion ending in $l = b$ with a literal's equation $b = c$ is
+/// the transitivity of those two literal equations.
+fun derivations_from : Vector.vector (ℕ × ℕ) → Vector.vector ((ℕ × ℕ) × maybe ℕ) →
+    list Congruence.step → list derivation → list derivation where
+  derivations_from _ _ [] acc = acc |
+  derivations_from hypotheses proved (Congruence.Given h # rest) acc =
+    (let (x, y) = default (truth, truth) (Vector.get hypotheses h) in
+     derivations_from hypotheses (Vector.push proved ((x, y), Just x)) rest acc) |
+  derivations_from hypotheses proved (Congruence.Reflexive x # rest) acc =
+    derivations_from hypotheses (Vector.push proved ((x, x), Nothing)) rest acc |
+  derivations_from hypotheses proved (Congruence.Symmetric i # rest) acc =
+    (let ((a, b), ending) = default ((truth, truth), Nothing) (Vector.get proved i) in
+     let reversed = (if ending == Just a then Just b else Nothing) in
+     derivations_from hypotheses (Vector.push proved ((b, a), reversed)) rest acc) |
+  derivations_from hypotheses proved (Congruence.Transitive i j # rest) acc =
+    (let ((a, b), ending) = default ((truth, truth), Nothing) (Vector.get proved i) in
+     let ((_, c), last) = default ((truth, truth), Nothing) (Vector.get proved j) in
+     let literal = (last == Just b) in
+     let acc' =
+       (case ending of
+          Just l ⇒
+            (if literal && notb (l == b) && notb (b == c) && notb (l == c) then
+               ByTransitivity l b c # acc
+             else acc)
+        | Nothing ⇒ acc) in
+     let ending' = (if literal then Just b else Nothing) in
+     derivations_from hypotheses (Vector.push proved ((a, c), ending')) rest acc') |
+  derivations_from hypotheses proved (Congruence.Congruent a b _ # rest) acc =
+    derivations_from hypotheses (Vector.push proved ((a, b), Nothing)) rest
+      (ByCongruence a b # acc)
+
+/// The derivations that the explanation `steps` uses, latest first, the
+/// equations of its hypotheses given by position in `hypotheses`. The
+/// hypotheses are indexed once, as a vector, so that each step that cites
+/// one reads it in constant time.
+def derivations : list (ℕ × ℕ) → list Congruence.step → list derivation where
+  derivations hypotheses steps =
+    derivations_from (Vector.of_list hypotheses) Vector.empty steps []
+
+/// Whether a derivation relates terms that are not Boolean in the
+/// table `t`. The E-graph equates Boolean atoms with truth or falsity, not
+/// with each other, so their derivations get no equation atoms.
+fun relates_terms : table → derivation → bool where
+  relates_terms t (ByCongruence p _) = notb (sort_of t p == Boolean) |
+  relates_terms t (ByTransitivity a _ _) = notb (sort_of t a == Boolean)
+
+/// Count the derivations `ds` under the threshold `limit`, requesting the
+/// lemma of each that becomes due; derivations between Boolean nodes are
+/// not counted ([`relates_terms`]). A transitivity is counted by its ends,
+/// so its lemma uses the middle node of the derivation that makes it due.
+fun record : counters → ℕ → workspace → list derivation → counters × workspace where
+  record c _ ws [] = (c, ws) |
+  record c limit ws (d # rest) =
+    (if notb (relates_terms (terms ws) d) then record c limit ws rest
+     else
+       (case d of
+          ByCongruence p q ⇒
+            (let (c1, due) = bump c limit p q in
+             record c1 limit (if due then congruence_lemma ws p q else ws) rest)
+        | ByTransitivity a b z ⇒
+            (let (c1, due) = bump c limit a z in
+             record c1 limit (if due then transitivity_lemma ws a b z else ws) rest)))
+
+/// Count the derivations `ds` of one explanation under the threshold
+/// `limit` ([`record`]), after counting the explanation ([`tick`]).
+def count_explanation : counters → ℕ → workspace → list derivation → counters × workspace where
+  count_explanation c limit ws ds = record (tick c limit) limit ws ds
+
+/// Examples.
+section Examples
+
+/// Constants $x$, $y$ and $z$ of an uninterpreted sort at positions 2 to 4,
+/// the applications $f(x, z)$ and $f(y, z)$ at 5 and 6, and the equations
+/// $x = y$, $f(x, z) = f(y, z)$, $x = z$ and $y = z$ at 7 to 10, after truth
+/// and falsity. The indices are left empty, as the validator reads only the
+/// nodes.
+def uninterpreted_table : table where
+  uninterpreted_table =
+    (let s = Uninterpreted 0 in
+     Table
+       (Vector.of_list
+          [Node Truth [] Boolean; Node Falsity [] Boolean; Node (Constant 0) [] s;
+           Node (Constant 1) [] s; Node (Constant 2) [] s; Node (Function 0) [2; 4] s;
+           Node (Function 0) [3; 4] s; Node Equal [2; 3] Boolean; Node Equal [5; 6] Boolean;
+           Node Equal [2; 4] Boolean; Node Equal [3; 4] Boolean])
+       HashMap.empty Tree.Leaf Tree.Leaf HashMap.empty 3)
+
+/// The congruence proof certifies $x \ne y \lor f(x, z) = f(y, z)$, the
+/// common argument $z$ proved by reflexivity.
+example congruence_proof_accepted:
+  shows (let (_, steps) = congruence_proof uninterpreted_table 5 6 in
+         Explanations.validate_congruence uninterpreted_table [CNF.Positive 8; CNF.Negative 7]
+           steps) = True
+by compute
+
+/// The transitivity proof certifies $x \ne y \lor x \ne z \lor y = z$ from
+/// $y = x$ and $x = z$, the first hypothesis turned round.
+example transitivity_proof_accepted:
+  shows Explanations.validate_congruence uninterpreted_table
+      [CNF.Positive 10; CNF.Negative 7; CNF.Negative 9] (transitivity_proof 3 2 4) = True
+by compute
+
+/// The transitivity proof uses one transitivity of two literal equations,
+/// the first turned round.
+example transitivity_proof_derivations:
+  shows derivations [(truth, truth); (2, 3); (2, 4)] (transitivity_proof 3 2 4) =
+      [ByTransitivity 3 2 4]
+by compute
+
+/// A chain of three literal equations, $2 = 3$, $3 = 4$ and $4 = 5$,
+/// chained one at a time, uses the transitivities of both adjacent pairs.
+example chain_derivations:
+  shows derivations [(truth, truth); (2, 3); (3, 4); (4, 5)]
+      [Congruence.Given 1; Congruence.Given 2; Congruence.Transitive 0 1; Congruence.Given 3;
+       Congruence.Transitive 2 3] =
+      [ByTransitivity 3 4 5; ByTransitivity 2 3 4]
+by compute
+
+/// The congruence proof uses one congruence, and its argument proofs no
+/// transitivity.
+example congruence_proof_derivations:
+  shows (let (_, steps) = congruence_proof uninterpreted_table 5 6 in
+         derivations [(truth, truth); (2, 3)] steps) = [ByCongruence 5 6]
+by compute
+
+/// The hypotheses must come in the order that the proof cites them.
+example transitivity_proof_order_refused:
+  shows Explanations.validate_congruence uninterpreted_table
+      [CNF.Positive 10; CNF.Negative 9; CNF.Negative 7] (transitivity_proof 3 2 4) = False
+by compute

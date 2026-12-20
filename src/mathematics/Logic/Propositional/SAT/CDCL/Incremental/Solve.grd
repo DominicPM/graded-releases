@@ -1,0 +1,246 @@
+/// Incremental calls under assumptions, with certified answers.
+///
+/// A call ([`solve_assuming`]) makes the given literals the assumptions of
+/// one search ([`theory@Logic.Propositional.SAT.CDCL.Incremental.Assumptions`]),
+/// runs it and releases the assumptions again, so that the engine is ready
+/// for more clauses ([`theory@Logic.Propositional.SAT.CDCL.Incremental.Clauses`])
+/// and the next call. Its answer is certified, as
+/// [`theory@Logic.Propositional.SAT.Certify`] certifies the answer of a single
+/// search, against the client's clauses `p`: the input clauses followed by
+/// the clauses added between calls, in order. With the answer come the list
+/// of assumptions that it is relative to and how the search ended
+/// ([`ending`]), which tells a search out of steps from one that gave up. A
+/// model makes the clauses and every assumption true; a refutation refutes
+/// the clauses extended by the unit clauses of a core of the assumptions,
+/// which is empty when the clauses alone are refuted ([`assuming`]). The
+/// model checker and the LRAT checker check both against that extension, so
+/// whatever the search does, a certified answer means what it says
+/// ([`solve_assuming_sat`], [`solve_assuming_unsat`]), at grade $I$.
+///
+/// The refutation of a core is read from the engine's log without changing
+/// it ([`core_refutation`]). The unit clauses of the core take the
+/// identifiers after those of `p`'s clauses, and the log is trimmed to the
+/// derivation of a clause that they falsify, numbered after them
+/// ([`theory@Logic.Propositional.SAT.CDCL.Proof.Trim`]); a last step derives
+/// the empty clause from the units and that clause. The clause is the clause
+/// of complements of the core that the search logged, or, for an assumption
+/// whose complement holds at the root level, the unit clause of that
+/// complement; a core holding a literal and its complement needs only the
+/// units. Refutations are always trimmed, since the original clauses added
+/// between calls are numbered after the input only by trimming; a
+/// refutation of the clauses alone is trimmed to the last empty clause that
+/// the log derives ([`refutation_of`]), as an inconsistent engine still logs
+/// the clauses added after it. The engine keeps its log, so that later calls
+/// are certified in the same way.
+///
+/// With a theory solver attached, a call ([`propose_with`]) searches with the
+/// theory's loop ([`theory@Logic.Propositional.SAT.CDCL.Search.Theory`]) and
+/// reads its answer in the same way, but only proposes it: the theory lemmas
+/// of a refutation need the theory's validator, and a model of the clauses
+/// is a model of the problem only as far as the theory accepts it.
+theory Logic.Propositional.SAT.CDCL.Incremental.Solve where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.Maybe.Basic
+import Data.Maybe.Equality
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Semantics
+import Logic.Propositional.CNF.Verification as Verification
+open import Logic.Propositional.SAT.CDCL.Incremental.Assumptions
+open import Logic.Propositional.SAT.CDCL.Incremental.Clauses
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+import Logic.Propositional.SAT.CDCL.Proof.Trim as Trim
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Propagator
+import Logic.Propositional.SAT.CDCL.Propagator.External as External
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+import Logic.Propositional.SAT.CDCL.Search.Theory as Theory
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.Certify
+open import Logic.Propositional.SAT.Problem
+
+/// Certificates of cores.
+section Certificates
+
+/// The clauses `p` followed by the unit clauses of the literals, over
+/// enough variables for them.
+def assuming : problem → list ℕ → problem where
+  assuming p literals =
+    mk_problem (bound_of literals (variable_count p))
+      (clause_list p ++ [Proof.decode [l] | l ← literals])
+
+/// The number of original clauses among the `remaining` records of a log
+/// from record `e` on, added to `found`.
+fun originals_from : ℕ → Proof.log γ → ℕ → ℕ → ℕ where
+  originals_from Zero _ _ found = found |
+  originals_from (Suc remaining) lg e found =
+    (let more = (if Proof.kind lg e == Just Proof.Original then Suc found else found) in
+     originals_from remaining lg (Suc e) more)
+
+/// The number of input clauses among the clauses `p`: those before the
+/// original clauses that the log adds.
+def inputs_of : Proof.log γ → problem → ℕ where
+  inputs_of lg p = length (clause_list p) - originals_from (Proof.count lg) lg 0 0
+
+/// The last of the first `e` records of a log that derives the empty
+/// clause, if any.
+fun empty_record : ℕ → Proof.log γ → maybe ℕ where
+  empty_record Zero _ = Nothing |
+  empty_record (Suc e) lg =
+    (let empty =
+       (case Proof.literals lg e of
+          [] ⇒ True
+        | _ # _ ⇒ False) in
+     if Proof.kind lg e == Just Proof.Derived && empty then Just e else empty_record e lg)
+
+/// The refutation of the clauses `p` in a log whose clause identifiers are
+/// below `bound`: the derivation of its last empty clause, trimmed. The
+/// original clauses logged after that clause are numbered with the others.
+def refutation_of : Proof.log γ → ℕ → problem → maybe (list (step γ)) where
+  refutation_of lg bound p =
+    (case empty_record (Proof.count lg) lg of
+       Nothing ⇒ Nothing
+     | Just e ⇒
+         (case Trim.trim_to lg (inputs_of lg p) bound e 0 of
+            Nothing ⇒ Nothing
+          | Just (steps, _, _) ⇒ Just steps))
+
+/// A refutation of the clauses `p` followed by the unit clauses of the
+/// literals `core`, from a log whose clause identifiers are below `bound`:
+/// the derivation of the clause of record `e`, which the unit clauses
+/// falsify, trimmed and numbered after them, then the empty clause from the
+/// units and that clause.
+def through_record : Proof.log γ → ℕ → problem → list ℕ → ℕ → maybe (list (step γ)) where
+  through_record lg bound p core e =
+    (let k = length core in
+     case Trim.trim_to lg (inputs_of lg p) bound e k of
+       Nothing ⇒ Nothing
+     | Just (steps, first, i) ⇒
+         (let last = first + k + length (introduced_identifiers steps) in
+          Just (steps ++ [Add last [] ([first ..< first + k] ++ [i])])))
+
+/// A refutation of the clauses `p` followed by the unit clauses of the core
+/// `core` of a search that found an assumption false, from its engine back
+/// at the root level, `last` being the last record of the log when the
+/// search stopped: from the unit clauses alone when the core is a literal
+/// and its complement, through the unit clause of the complement of
+/// a core literal false at the root level, and otherwise through the clause
+/// of complements of the core, which the search logged last.
+def core_refutation : solver τ γ → problem → list ℕ → ℕ → maybe (list (step γ)) where
+  core_refutation s p core last =
+    (let lg = log s in
+     let size = length (clause_list p) in
+     let k = length core in
+     let units = [size ..< size + k] in
+     let paired =
+       (case core of
+          l # m # _ ⇒ m == complement l
+        | _ ⇒ False) in
+     if paired then Just [Add (size + k) [] units]
+     else
+       (case filter (λl. value s l == Fails) core of
+          [] ⇒ through_record lg (next_id s) p core last
+        | a # _ ⇒
+            (let i = unit_of s (variable a) in
+             case Proof.record_of (Proof.count lg) lg i of
+               Nothing ⇒ Just [Add (size + k) [] (units ++ [i])]
+             | Just e ⇒ through_record lg (next_id s) p core e)))
+
+/// Incremental calls.
+section Calls
+
+/// How the search of a call ended, whatever its answer: a client that
+/// gets no answer can tell a search out of steps from one that gave up.
+data ending
+  /// With a model, a refutation or a false assumption; the answer is
+  /// `Unknown` only when no refutation could be read from the log.
+  = Concluded
+  /// With the steps run out.
+  | Spent
+  /// At a step that could not be justified, as when a theory gives up.
+  | Abandoned
+
+/// The refutation found, as an answer, or `Unknown` when none was.
+def refutation_answer : maybe (list (step γ)) → answer (list bool) γ where
+  refutation_answer found =
+    (case found of
+       Nothing ⇒ Unknown
+     | Just steps ⇒ Unsat steps)
+
+/// The proposed answer of a call under the assumptions `literals`, which
+/// searches by `search` and explains theory reasons by `explain`, for the
+/// clauses `p`: the engine with the assumptions released, the answer, the
+/// assumptions it is relative to, and how the search ended. A model is
+/// relative to every assumption, the refutation of a false assumption to
+/// its core, and a refutation of the clauses to none. After a false
+/// assumption the engine is back at the root level, every root-level
+/// literal with its unit clause, including those that chronological
+/// backtracking assigned out of order.
+def propose_assuming : (solver τ γ → outcome τ γ) → (solver τ γ → ℕ → solver τ γ) → problem →
+    solver τ γ → list ℕ → solver τ γ × answer (list bool) γ × list ℕ × ending where
+  propose_assuming search explain p s literals =
+    (case search (assume_literals s literals) of
+       Satisfied s1 ⇒
+         (let m = model s1 in
+          (release_assumptions s1, Sat m, literals, Concluded))
+     | Refuted s1 ⇒
+         (let found = refutation_of (log s1) (next_id s1) p in
+          (release_assumptions s1, refutation_answer found, [], Concluded))
+     | Exhausted s1 ⇒ (release_assumptions s1, Unknown, [], Spent)
+     | Failed s1 ⇒ (release_assumptions s1, Unknown, [], Abandoned)
+     | FalseAssumption s1 ⇒
+         (let c = core s1 in
+          let last = Proof.count (log s1) - 1 in
+          let s2 = derive_units explain (backtrack_keeping s1 0) in
+          let found = core_refutation s2 p c last in
+          (release_assumptions s2, refutation_answer found, c, Concluded)))
+
+/// A call under the assumptions `literals`, after at most `fuel` steps of
+/// search explaining theory reasons by `explain`, for the clauses `p`: the
+/// engine with the assumptions released, the proposed answer certified
+/// against the clauses followed by the unit clauses of the assumptions it
+/// is relative to, those assumptions, and how the search ended.
+def solve_assuming : ℕ → (solver τ γ → ℕ → solver τ γ) → problem → solver τ γ → list ℕ →
+    solver τ γ × answer (list bool) γ × list ℕ × ending where
+  solve_assuming fuel explain p s literals =
+    (let (s1, proposed, relative, ended) =
+       propose_assuming (run fuel explain) explain p s literals in
+     (s1, certify (assuming p relative) proposed, relative, ended))
+
+/// A call under the assumptions `literals` with the theory `t`, after at
+/// most `fuel` steps of the theory's search loop, the theory queuing at most
+/// `budget` requests at each consultation, for the clauses `p`: the engine
+/// with the assumptions released, the proposed answer, the assumptions it
+/// is relative to, and how the search ended. Theory reasons are explained
+/// by the theory.
+def propose_with : ℕ → Propagator.propagator τ γ → ℕ → problem → solver τ γ → list ℕ →
+    solver τ γ × answer (list bool) γ × list ℕ × ending where
+  propose_with fuel t budget p s literals =
+    propose_assuming (Theory.run fuel t budget) (External.materialise t) p s literals
+
+/// A model that a call returns makes the clauses true together with every
+/// assumption it is relative to.
+theorem solve_assuming_sat:
+  assumes solve_assuming fuel explain p s literals = (s', Sat m, relative, ended)
+    shows Verification.valuation m ⊨ clause_list (assuming p relative)
+using assms
+by (cases (propose_assuming (run fuel explain) explain p s literals))
+  (auto simp: solve_assuming.def intro: certify_sat)
+
+/// A refutation that a call returns refutes the clauses together with the
+/// unit clauses of the assumptions it is relative to.
+theorem solve_assuming_unsat:
+  assumes solve_assuming fuel explain p s literals = (s', Unsat steps, relative, ended)
+    shows unsatisfiable (clause_list (assuming p relative))
+using assms
+by (cases (propose_assuming (run fuel explain) explain p s literals))
+  (auto simp: solve_assuming.def intro: certify_unsat)

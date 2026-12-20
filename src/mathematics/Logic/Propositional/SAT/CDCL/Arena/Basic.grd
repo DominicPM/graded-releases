@@ -1,0 +1,294 @@
+/// The clause arena: every clause of the engine in one flat array of natural
+/// words.
+///
+/// The arena begins with two reserved words, so that no clause reference is
+/// `0` or `1`; the engine uses those two values as the reason sentinels
+/// "no clause" and "external". A clause stored at reference `r` occupies a
+/// header of [`header_words`] words followed by its literal slots:
+///
+/// | Word | Content |
+/// | --- | --- |
+/// | `r` | the clause's LRAT identifier |
+/// | `r + 1` | its size: the number of live literals |
+/// | `r + 2` | its capacity: the number of literal slots allocated |
+/// | `r + 3` | its glue: the number of decision levels when it was learned |
+/// | `r + 4` | its flags: the redundancy, garbage, vivification and hyper bits, and the use count |
+/// | `r + 5` | the saved position of the last replacement-watch search |
+/// | `r + 6 + k` | literal `k`, for `k` below the capacity |
+///
+/// The first `size` slots hold the clause's literal codes. A clause shrunk in
+/// place keeps its other slots, so the next clause always starts at [`next`]
+/// `r`, after all of them. A redundant clause was learned and may be deleted;
+/// an irredundant one belongs to the problem, is a lemma, or was learned and
+/// took the place of a clause that it subsumes. The flags word is
+/// $\mathit{redundant} + 2\,\mathit{garbage} + 4\,\mathit{vivified} + 8\,\mathit{hyper} +
+/// 16\,\mathit{used}$. The `used` count records recent use in conflict
+/// analysis, for reduction, and a clause marked vivified has been tried by
+/// vivification since the marks of its kind, learned or irredundant, were
+/// last cleared ([`unmark_vivified`]). A hyper clause is a hyper-binary
+/// resolvent that probing kept as a redundant binary clause; reduction
+/// deletes it, whatever its glue, once it goes unused ([`hyper`]). A garbage
+/// clause is no longer part of the formula; [`compact`] reclaims its words.
+/// Compaction keeps the order, header, literals and identifier of every live
+/// clause, and writes the new reference of each clause into its position
+/// word in the old arena ([`forwarded`]), through which the engine moves its
+/// reasons.
+///
+/// Reads outside the arena give `0` and writes outside it change nothing; the
+/// engine's invariants keep its references inside. Every operation threads the
+/// arena linearly, so an implementation updates it in place: every read of
+/// the arena happens before the operation that consumes it, and the inner
+/// loops of the engine pass the arena as a separate argument.
+theory Logic.Propositional.SAT.CDCL.Arena.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Linear
+
+section Layout
+
+/// The clause arena: reserved words, then each clause's header and literal
+/// slots.
+alias arena = Array.array ℕ
+
+/// The number of words of a clause header.
+def header_words : ℕ where
+  header_words = 6
+
+/// The reference of the first clause, after the two reserved words.
+def first : ℕ where
+  first = 2
+
+/// The arena without clauses.
+def empty : arena where
+  empty = Array.make 2 0
+
+/// The word at an index, or `0` outside the arena.
+def word : arena → ℕ → ℕ where
+  word a i = Maybe.default 0 (Array.get a i)
+
+/// The end of the arena, where the next clause is stored.
+def limit : arena → ℕ where
+  limit a = Array.length a
+
+section Headers
+
+/// The LRAT identifier of the clause at `r`.
+def identifier : arena → ℕ → ℕ where
+  identifier a r = word a r
+
+/// The number of live literals of the clause at `r`.
+def size : arena → ℕ → ℕ where
+  size a r = word a (r + 1)
+
+/// The number of literal slots of the clause at `r`.
+def capacity : arena → ℕ → ℕ where
+  capacity a r = word a (r + 2)
+
+/// The glue of the clause at `r`.
+def glue : arena → ℕ → ℕ where
+  glue a r = word a (r + 3)
+
+/// The flags word of the clause at `r`.
+def flags : arena → ℕ → ℕ where
+  flags a r = word a (r + 4)
+
+/// Whether the clause at `r` was learned and may be deleted.
+def redundant : arena → ℕ → bool where
+  redundant a r = (flags a r mod 2 == 1)
+
+/// Whether the clause at `r` is garbage.
+def garbage : arena → ℕ → bool where
+  garbage a r = (flags a r div 2 mod 2 == 1)
+
+/// Whether the clause at `r` has been tried by vivification since the marks
+/// were last cleared.
+def vivified : arena → ℕ → bool where
+  vivified a r = (flags a r div 4 mod 2 == 1)
+
+/// Whether the clause at `r` is a hyper-binary resolvent kept by probing.
+def hyper : arena → ℕ → bool where
+  hyper a r = (flags a r div 8 mod 2 == 1)
+
+/// The recent-use count of the clause at `r`: `0`, `1` or `2`.
+def used : arena → ℕ → ℕ where
+  used a r = flags a r div 16
+
+/// The literal position at which the last replacement-watch search of the
+/// clause at `r` stopped.
+def position : arena → ℕ → ℕ where
+  position a r = word a (r + 5)
+
+/// The number of words the clause at `r` occupies.
+def footprint : arena → ℕ → ℕ where
+  footprint a r = header_words + capacity a r
+
+/// The reference of the clause after the clause at `r`.
+def next : arena → ℕ → ℕ where
+  next a r = r + footprint a r
+
+/// Literal `k` of the clause at `r`.
+def literal : arena → ℕ → ℕ → ℕ where
+  literal a r k = word a (r + header_words + k)
+
+section Updates
+
+/// Give the clause at `r` a new LRAT identifier, after it has been rewritten.
+def set_identifier : arena → ℕ → ℕ → arena where
+  set_identifier a r i = Array.set a r i
+
+/// Record the glue of the clause at `r`.
+def set_glue : arena → ℕ → ℕ → arena where
+  set_glue a r g = Array.set a (r + 3) g
+
+/// Record the recent-use count of the clause at `r`, keeping its other flags.
+def set_used : arena → ℕ → ℕ → arena where
+  set_used a r u = (let f = flags a r in Array.set a (r + 4) (f mod 16 + 16 ⋅ u))
+
+/// Record the stopping position of a replacement-watch search.
+def set_position : arena → ℕ → ℕ → arena where
+  set_position a r k = Array.set a (r + 5) k
+
+/// Keep only the first `n` literals of the clause at `r`; its other slots stay
+/// allocated. A size larger than the clause's changes nothing.
+def shrink : arena → ℕ → ℕ → arena where
+  shrink a r n = (if n ≤? size a r then Array.set a (r + 1) n else a)
+
+/// Mark the clause at `r` as garbage. A clause already marked is unchanged.
+def mark_garbage : arena → ℕ → arena where
+  mark_garbage a r =
+    (let f = flags a r in
+     if garbage a r then a else Array.set a (r + 4) (f + 2))
+
+/// Mark the clause at `r` as a hyper-binary resolvent kept by probing. A
+/// clause already marked is unchanged.
+def mark_hyper : arena → ℕ → arena where
+  mark_hyper a r =
+    (let f = flags a r in
+     if hyper a r then a else Array.set a (r + 4) (f + 8))
+
+/// Make the clause at `r` irredundant, keeping its other flags, as when a
+/// learned clause takes the place of an irredundant clause that it subsumes.
+def make_irredundant : arena → ℕ → arena where
+  make_irredundant a r = (let f = flags a r in Array.set a (r + 4) (2 ⋅ (f div 2)))
+
+/// Mark the clause at `r` as tried by vivification, or clear the mark,
+/// keeping its other flags.
+def set_vivified : arena → ℕ → bool → arena where
+  set_vivified a r b =
+    (let f = flags a r in
+     let cleared = f mod 4 + 8 ⋅ (f div 8) in
+     Array.set a (r + 4) (if b then cleared + 4 else cleared))
+
+/// Clear the vivification marks of the learned clauses, or of the
+/// irredundant ones, as `learned` says, among at most `remaining` clauses
+/// from `r` on.
+fun unmark_from : ℕ → bool → arena → ℕ → arena where
+  unmark_from Zero _ a _ = a |
+  unmark_from (Suc remaining) learned a r =
+    (if limit a ≤? r then a
+     else
+       (let following = next a r in
+        let chosen = (if learned then redundant a r else notb (redundant a r)) in
+        let cleared = (if chosen then set_vivified a r False else a) in
+        unmark_from remaining learned cleared following))
+
+/// Clear the vivification marks of the learned clauses, or of the
+/// irredundant ones, as `learned` says. At most the arena's length of
+/// clauses is visited, since every clause occupies at least one word.
+def unmark_vivified : arena → bool → arena where
+  unmark_vivified a learned = unmark_from (limit a) learned a first
+
+/// Replace literal `k` of the clause at `r`.
+def set_literal : arena → ℕ → ℕ → ℕ → arena where
+  set_literal a r k l = Array.set a (r + header_words + k) l
+
+/// Exchange literals `i` and `j` of the clause at `r`.
+def swap : arena → ℕ → ℕ → ℕ → arena where
+  swap a r i j =
+    (let x = literal a r i in
+     let y = literal a r j in
+     set_literal (set_literal a r i y) r j x)
+
+section Allocation
+
+/// Append words in order.
+fun push_words : arena → list ℕ → arena where
+  push_words a [] = a |
+  push_words a (w # rest) = push_words (Array.push a w) rest
+
+/// Append the header of a clause with identifier `i`, `n` literal slots, all
+/// of them live, glue `g` and flags `f`, whose replacement-watch searches
+/// start at literal `2`.
+def push_header : arena → ℕ → ℕ → ℕ → ℕ → arena where
+  push_header a i n g f = push_words a [i; n; n; g; f; 2]
+
+/// Store a new clause with the given identifier, redundancy, glue and
+/// literals at the end of the arena, and return the arena and the clause's
+/// reference. The clause's size and capacity are its number of literals, it
+/// is unused, and its replacement-watch searches start at literal `2`.
+def allocate : arena → ℕ → bool → ℕ → list ℕ → arena × ℕ where
+  allocate a i learned g literals =
+    (let n = length literals in
+     let r = limit a in
+     (push_words (push_header a i n g (if learned then 1 else 0)) literals, r))
+
+/// The literals of the clause at `r` below `k`, in order, followed by `rest`.
+fun gather : ℕ → arena → ℕ → list ℕ → list ℕ where
+  gather Zero a r rest = rest |
+  gather (Suc k) a r rest = (let l = literal a r k in gather k a r (l # rest))
+
+/// The live literals of the clause at `r`, in order.
+def literals : arena → ℕ → list ℕ where
+  literals a r = gather (size a r) a r []
+
+section Compaction
+
+/// Append `remaining` words of the old arena, read from index `i`.
+fun copy_words : ℕ → arena → ℕ → arena → arena where
+  copy_words Zero old i a = a |
+  copy_words (Suc remaining) old i a =
+    (let w = word old i in copy_words remaining old (Suc i) (Array.push a w))
+
+/// Append the clause at `r` of the old arena, with its capacity cut to its
+/// size and its search position reset.
+def relocate : arena → ℕ → arena → arena where
+  relocate old r a =
+    (let n = size old r in
+     copy_words n old (r + header_words)
+       (push_header a (identifier old r) n (glue old r) (flags old r)))
+
+/// Compact the clauses from `r` on into `a`, recording in each old clause's
+/// position word its new reference, or `0` for a garbage clause. At most
+/// `remaining` clauses are visited; the arena's length suffices, since every
+/// clause occupies at least one word.
+fun compact_from : ℕ → arena → ℕ → arena → arena × arena where
+  compact_from Zero old r a = (old, a) |
+  compact_from (Suc remaining) old r a =
+    (if limit old ≤? r then (old, a)
+     else
+       (let following = next old r in
+        if garbage old r then compact_from remaining (set_position old r 0) following a
+        else
+          (let target = limit a in
+           let moved = relocate old r a in
+           compact_from remaining (set_position old r target) following moved)))
+
+/// Reclaim the words of garbage clauses. The result is the old arena, whose
+/// position words now hold the clauses' new references, and the compacted
+/// arena, holding the live clauses in their original order.
+def compact : arena → arena × arena where
+  compact a = compact_from (limit a) a first empty
+
+/// The new reference of the clause that was at `r`, read from an old arena
+/// returned by [`compact`]; `0` for a garbage clause.
+def forwarded : arena → ℕ → ℕ where
+  forwarded old r = position old r

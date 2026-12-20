@@ -1,0 +1,290 @@
+/// The E-matching machine: running code trees against the E-graph.
+///
+/// A code tree (`Logic.SMT.Quantifiers.CodeTree`) is run with registers
+/// holding nodes of the term table. Matching starts at an application of the
+/// first head of a trigger, whose arguments fill the first registers
+/// ([`match_at`]); the applications of a head are found in the list of its
+/// kind (`Logic.SMT.EGraph.Basic.head_kind_of`) and kept by their exact
+/// operator ([`fold_head`]). `Bind r f n o` then continues once for each
+/// application of `f` in the class of register `r`, `Join f n o` once for
+/// each active application of `f`, with that application's arguments in
+/// registers `o, …, o + n - 1`; `Check` and `Compare` continue only when
+/// their registers are known equal to the ground node or to each other;
+/// and `Yield q rs` reports the instantiation of fact `q` at the nodes in
+/// registers `rs`, of the generation those nodes give it
+/// (`Logic.SMT.Quantifiers.Instances`). The branches of a tree all continue
+/// from the registers of their shared prefix.
+///
+/// Matching is modulo the E-graph's equalities: an application is found in
+/// a class whichever member of the class a register holds, and the
+/// instantiation reports the argument nodes themselves, terms the E-graph
+/// already contains. A full round matches every tree at every active
+/// application of its first head ([`match_all`]). The work is bounded by
+/// the code and the sizes of the classes and application lists it visits.
+///
+/// Matching visits one application of each congruence class: the entry of
+/// its signature in the E-graph's congruence table ([`congruence_root`]).
+/// Every other active application of that signature lies in the entry's
+/// class once the merges are done, and its arguments are known equal to
+/// the entry's, so it would only repeat the entry's instantiations up to
+/// congruence, which the instance table refuses
+/// (`Logic.SMT.Quantifiers.Instances.offer`). Without this, a match
+/// through classes of several congruent applications is found once for
+/// each combination of them.
+///
+/// The ground applications of the table that take no part in the E-graph,
+/// such as the input's applications that preprocessing rewrote into other
+/// terms, are matched as well, each as the start of a tree
+/// ([`match_rewritten`]): preprocessing folds the zero extension of a
+/// numeral into a wider numeral, for instance, so that the trigger
+/// $\mathrm{zext}(x)$ would otherwise never meet the numerals that the
+/// input extended.
+/// Which instances are found affects only completeness: each instance is
+/// checked on its own when it is replayed.
+theory Logic.SMT.Quantifiers.Matching where
+
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division
+import Arithmetic.Natural.Extremum
+import Arithmetic.Natural.Modulus
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic
+import Data.Array.Growth
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural
+import Data.Hash.Basic
+import Data.Hash.Map
+import Data.Linked.Basic
+open import Data.List.Basic as List
+open import Data.List.Container
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.EGraph.Basic
+open import Logic.SMT.EGraph.Insert
+open import Logic.SMT.EGraph.Merge
+open import Logic.SMT.EGraph.Query
+open import Logic.SMT.Quantifiers.CodeTree
+open import Logic.SMT.Quantifiers.Instances
+open import Logic.SMT.Quantifiers.Pattern
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+import Order.Linear
+
+/// Registers.
+section Registers
+
+/// The node in a register; zero, the node of $\top$, for a register not
+/// yet filled.
+def register : list ℕ → ℕ → ℕ where
+  register registers r = default Zero (nth registers r)
+
+/// The registers with the arguments of an application in registers
+/// `o, …, o + n - 1` and none above them.
+def load : list ℕ → ℕ → list ℕ → list ℕ where
+  load registers o arguments = take o registers ++ arguments
+
+/// Whether the node `m` stands for its congruence class: it is the entry of
+/// its signature in the congruence table, or outside the table, as an
+/// application whose operator is no congruence operator is.
+def congruence_root : egraph → ℕ → bool where
+  congruence_root g m = (case entry (congruent (congruence g)) m of Zero ⇒ True | Suc c ⇒ c == m)
+
+/// Whether the node `m` is an active application of the head `f` to `n`
+/// arguments that stands for its congruence class.
+def applies : egraph → table → operator → ℕ → ℕ → bool where
+  applies g t f n m =
+    (flag (active g) m && congruence_root g m && operator_of t m == f &&
+       length (arguments_of t m) == n)
+
+/// Continue from the node `m` when it applies `f` to `n` arguments, with
+/// those arguments in registers from `o`; any other node adds nothing.
+def descend : egraph → table → operator → ℕ → ℕ → list ℕ → (list ℕ → β → β) → β → ℕ → β where
+  descend g t f n o registers proceed found m =
+    (if applies g t f n m then proceed (load registers o (arguments_of t m)) found else found)
+
+/// Combine with `step` the applications listed under the kind of the head
+/// `f`, among which are all active applications of `f`; a head without a
+/// kind lists none.
+def fold_head : (β → ℕ → β) → β → egraph → operator → β where
+  fold_head step e g f =
+    (case head_kind_of f of
+       Nothing ⇒ e
+     | Just h ⇒ fold_applications step e g h)
+
+/// The instantiation of fact `q` at the given terms, of the generation
+/// they give it.
+def report : egraph → ℕ → list ℕ → instantiation where
+  report g q terms = Instantiation q terms (instance_generation (generation_of g) terms)
+
+/// Running code trees.
+section Running
+
+/// Run a code tree from the given registers, adding the instantiations it
+/// reports to those found before.
+fun run : code_tree → egraph → table → list ℕ → list instantiation → list instantiation where
+  run (Step i children) =
+    (let continuations = List.map run children in
+     λg t registers found.
+       (let proceed =
+          λregisters' found'. foldl (λacc k. k g t registers' acc) found' continuations in
+        case i of
+          Start f n ⇒ proceed registers found
+        | Bind r f n o ⇒
+            fold_members (descend g t f n o registers proceed) found g (register registers r)
+        | Join f n o ⇒ fold_head (descend g t f n o registers proceed) found g f
+        | Check r k ⇒ (if same g (register registers r) k then proceed registers found else found)
+        | Compare r s ⇒
+            (if same g (register registers r) (register registers s) then proceed registers found
+             else found)
+        | Yield q rs ⇒ proceed registers (report g q (List.map (register registers) rs) # found)))
+
+/// The head and number of arguments with which a code tree starts, if it
+/// starts a match.
+fun start : code_tree → maybe (operator × ℕ) where
+  start (Step (Start f n) children) = Just (f, n) |
+  start _ = Nothing
+
+/// The instantiations found by the code trees that start at the
+/// application `a`: each tree starting with `Start f n`, where `a` applies
+/// `f` to `n` arguments, runs with those arguments as its registers.
+def match_at : list code_tree → egraph → table → ℕ → list instantiation where
+  match_at forest g t a =
+    foldl
+      (λfound tree.
+        case start tree of
+          Nothing ⇒ found
+        | Just (f, n) ⇒ descend g t f n Zero [] (run tree g t) found a)
+      [] forest
+
+/// A full round of matching: every code tree runs at every active
+/// application of the head it starts with.
+def match_all : list code_tree → egraph → table → list instantiation where
+  match_all forest g t =
+    foldl
+      (λfound tree.
+        case start tree of
+          Nothing ⇒ found
+        | Just (f, n) ⇒ fold_head (descend g t f n Zero [] (run tree g t)) found g f)
+      [] forest
+
+/// Rewritten applications.
+section Rewritten applications
+
+/// Whether each node of a table is ground, by position: a node is ground
+/// when it is no bound variable and its arguments, which come before it,
+/// are ground.
+def ground_flags : table → Vector.vector bool where
+  ground_flags t =
+    foldl
+      (λflags m.
+        Vector.push flags
+          ((case operator_of t m of Bound _ ⇒ False | _ ⇒ True) &&
+             allb (λa. default False (Vector.get flags a)) (arguments_of t m)))
+      Vector.empty [0 ..< size t]
+
+/// The instantiations found by the code trees at the ground applications
+/// of the table that take no part in the E-graph, such as the applications
+/// that preprocessing rewrote into other terms: each tree starting with
+/// `Start f n` runs at each such application of `f` to `n` arguments, with
+/// those arguments as its registers.
+def match_rewritten : list code_tree → egraph → table → list instantiation where
+  match_rewritten forest g t =
+    (let ground = ground_flags t in
+     foldl
+       (λfound m.
+         if notb (flag (active g) m) && default False (Vector.get ground m) then
+           foldl
+             (λacc tree.
+               case start tree of
+                 Nothing ⇒ acc
+               | Just (f, n) ⇒
+                   (if operator_of t m == f && length (arguments_of t m) == n then
+                      run tree g t (arguments_of t m) acc
+                    else acc))
+             found forest
+         else found)
+       [] [0 ..< size t])
+
+/// Examples.
+section Examples
+
+/// The table of the terms $g(a)$ at position 3 and $f(c)$ at position 5,
+/// for constants $a$ at 2 and $c$ at 4 of one uninterpreted sort.
+def match_table : table where
+  match_table =
+    foldl (λt n. fst (intern t n)) empty
+      [Node (Constant 0) [] (Uninterpreted 0); Node (Function 1) [2] (Uninterpreted 0);
+       Node (Constant 1) [] (Uninterpreted 0); Node (Function 0) [4] (Uninterpreted 0)]
+
+/// The E-graph in which every node of [`match_table`] is active and no two
+/// are known equal.
+def match_graph : egraph where
+  match_graph = foldl (λg k. activate g match_table k) empty_graph [0; 1; 2; 3; 4; 5]
+
+/// The code tree of the trigger $f(g(x))$ of fact 0.
+def match_code : list code_tree where
+  match_code = code_forest [compile 0 1 [Apply (Function 0) [Apply (Function 1) [Variable 0]]]]
+
+/// While $c$ and $g(a)$ are not known equal, $f(c)$ is no instance of
+/// $f(g(x))$.
+example unmatched_before_merge:
+  shows match_all match_code match_graph match_table = []
+by compute
+
+/// Once $c = g(a)$, the trigger matches $f(c)$ modulo that equality, with
+/// $x := a$; the instance has generation one, above the input's.
+example matched_modulo_equality:
+  shows match_all match_code (propagate (queue match_graph 4 3 1) match_table 10) match_table =
+    [Instantiation 0 [2] 1]
+by compute
+
+/// The multi-pattern trigger $f(x), g(y)$ of fact 1 joins the
+/// application $g(a)$ to the application $f(c)$.
+example joined_match:
+  shows match_all
+      (code_forest [compile 1 2 [Apply (Function 0) [Variable 0]; Apply (Function 1) [Variable 1]]])
+      match_graph match_table =
+    [Instantiation 1 [4; 2] 1]
+by compute
+
+/// The table of the terms $f(a)$ at position 3 and $f(b)$ at position 5,
+/// for constants $a$ at 2 and $b$ at 4 of one uninterpreted sort.
+def congruent_table : table where
+  congruent_table =
+    foldl (λt n. fst (intern t n)) empty
+      [Node (Constant 0) [] (Uninterpreted 0); Node (Function 0) [2] (Uninterpreted 0);
+       Node (Constant 1) [] (Uninterpreted 0); Node (Function 0) [4] (Uninterpreted 0)]
+
+/// The E-graph in which every node of [`congruent_table`] is active and no
+/// two are known equal.
+def congruent_graph : egraph where
+  congruent_graph = foldl (λg k. activate g congruent_table k) empty_graph [0; 1; 2; 3; 4; 5]
+
+/// Once $a = b$, the applications $f(a)$ and $f(b)$ are congruent, and
+/// the trigger $f(x)$ matches only the entry of their signature: one
+/// instantiation, where matching at both would find two equal up to
+/// congruence.
+example congruent_matched_once:
+  shows length
+      (match_all (code_forest [compile 0 1 [Apply (Function 0) [Variable 0]]])
+         (propagate (queue congruent_graph 2 4 1) congruent_table 10) congruent_table) =
+    1
+by compute
+
+/// [`match_table`] with the application $f(g(a))$ at position 6.
+def rewritten_table : table where
+  rewritten_table = fst (intern match_table (Node (Function 0) [3] (Uninterpreted 0)))
+
+/// The trigger $f(g(x))$ meets the application $f(g(a))$, which takes no
+/// part in the E-graph, with $x := a$.
+example rewritten_matched:
+  shows match_rewritten match_code match_graph rewritten_table = [Instantiation 0 [2] 1]
+by compute

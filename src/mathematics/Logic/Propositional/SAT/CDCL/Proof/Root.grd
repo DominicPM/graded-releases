@@ -1,0 +1,623 @@
+/// The engine's log stays checked through the root level, and a
+/// refutation from a root conflict logs a derivation of the empty clause.
+///
+/// At the root level the engine derives the unit clauses of the root-level
+/// literals before it refutes the problem
+/// ([`derive_units`][`Logic.Propositional.SAT.CDCL.State.Trail.derive_units`]),
+/// explaining theory literals first. Explanations come from the theory and
+/// may add clauses to the log, so they are required to keep the log
+/// [checked][`Logic.Propositional.SAT.CDCL.Proof.Correct.checked_log`], the
+/// marks clear and a conflicting clause conflicting
+/// ([`checked_explainer`]); changing nothing is such an explainer
+/// ([`checked_explainer_identity`]). An engine is [root checked][`root_checked`]
+/// against a problem over `n` variables when it has the invariants of the
+/// search at the root level, with clear marks, at most `n` variables and a
+/// checked log. Justifying a root literal and explaining one keep it so
+/// ([`justify_unit_root`], [`explain_root`]), and hence so does deriving the
+/// root units ([`derive_from_root`], [`derive_units_root`]), which also keeps
+/// a conflicting clause conflicting ([`derive_from_conflicting`],
+/// [`derive_units_conflicting`]).
+///
+/// Clear marks visit and keep no variable ([`marks_clear_has`]), so the
+/// hints that the chain walk lists from the conflict justify the empty
+/// clause by reverse unit propagation
+/// ([`chain_rup`][`Logic.Propositional.SAT.CDCL.Proof.Hints.chain_rup`]). A
+/// successful refutation therefore leaves a [refuted log][`refuted_log`]: it
+/// replays and its steps add the empty clause ([`refute_refutes`]). Such a
+/// log refutes the problem's clauses whenever the validator accepts each of
+/// its lemmas ([`refuted_log_refutes`]), and so does its trimmed refutation
+/// ([`refuted_log_trim_refutes`]).
+///
+/// Every result holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Proof.Root where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Partial
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Proof.Propagation as Propagation
+open import Logic.Propositional.CNF.Proof.RUP
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+import Logic.Propositional.SAT.CDCL.Analyse.Chain as Chain
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+import Logic.Propositional.SAT.CDCL.Analyse.Touched as Touched
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Hints
+open import Logic.Propositional.SAT.CDCL.Proof.Records
+open import Logic.Propositional.SAT.CDCL.Proof.Replay
+import Logic.Propositional.SAT.CDCL.Proof.Trim as Trim
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Fixed
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+/// Checked explainers.
+section Checked explainers
+
+/// **An explainer keeps the log checked** against a problem's clauses over
+/// `n` variables: explaining a variable of an engine with the invariants of
+/// the engine, a checked log and clear marks leaves a log checked with some
+/// store, which may hold the clauses the theory added, and clear marks, and
+/// keeps every conflicting clause conflicting. The search invariants and
+/// the number of variables that explaining keeps are those of an
+/// [explainer][`Logic.Propositional.SAT.CDCL.Search.Invariants.explainer`].
+def checked_explainer : ℕ → cnf ℕ → (solver τ γ → ℕ → solver τ γ) → prop where
+  checked_explainer n clauses explain =
+    (∀t v store. engine_invariant t ⇒ checked_log n clauses store t ⇒ marks_clear t ⇒
+       (∃store1. checked_log n clauses store1 (explain t v)) ∧ marks_clear (explain t v)) ∧
+    ∀t v c. engine_invariant t ⇒ conflicting (values t) (arena t) c ⇒
+      conflicting (values (explain t v)) (arena (explain t v)) c
+
+/// Explaining theory reasons by changing nothing keeps the log checked.
+lemma checked_explainer_identity:
+  shows checked_explainer n clauses (λt v. t)
+by (simp add: checked_explainer.def; blast)
+
+/// Root units.
+section Root units
+
+/// **An engine is root checked** against a problem's clauses over `n`
+/// variables when it has the invariants of the search at the root level,
+/// its marks are clear, it has at most `n` variables and its log is
+/// checked with some store.
+def root_checked : ℕ → cnf ℕ → solver τ γ → prop where
+  root_checked n clauses s =
+    search_invariant s ∧ level s = 0 ∧ marks_clear s ∧ variables s ≤ n ∧
+      ∃store. checked_log n clauses store s
+
+/// **Justifying a root literal keeps the log checked at the root level**:
+/// deriving its unit clause is justified by reverse unit propagation
+/// ([`derive_unit_checked`]), and giving its variable the reason `1`
+/// changes nothing the checked log reads but that variable's reason.
+lemma justify_unit_root:
+  assumes checked: root_checked n clauses s
+      and below: q < assigned s
+      and placed: trail_at s q = l
+      and reasoned: reason_of s (variable l) = r
+      and clause: 2 ≤ r
+    shows root_checked n clauses (justify_unit s l r)
+proof -
+  obtain store where logged: checked_log n clauses store s
+    using checked
+    by (auto simp: root_checked.def)
+  have ready: search_invariant s
+   and root: level s = 0
+   and clear: marks_clear s
+   and bound: variables s ≤ n
+    using checked
+    by (auto simp: root_checked.def)
+  have kept: trail_invariant s
+   and room: variables s ≤ Array.length (marks s)
+   and fit: clauses_fit (arena s) (variables s)
+    using ready
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have same: level (justify_unit s l r) = 0 ∧ variables (justify_unit s l r) = variables s ∧
+      marks (justify_unit s l r) = marks s
+    using root
+    by (simp add: justify_unit.def derive_unit_updates if_distrib[of level] if_distrib[of variables]
+      if_distrib[of marks])
+  have logged_u: ∃store1. checked_log n clauses store1 (justify_unit s l r)
+  proof (cases (units_recorded (reasons s) (variable l) (Arena.literals (arena s) r)))
+    case True
+    have checked_log n clauses (Array.push store (Just [read_literal l])) (derive_unit s l r)
+      by (rule derive_unit_checked[OF logged kept root clear room fit below placed reasoned clause True bound])
+    then show ?thesis
+      using True
+      by (simp add: justify_unit.def; blast)
+  next
+    case False
+    have checked_log n clauses store (with_reasons (Array.set (reasons s) (variable l) 1) s)
+      using logged units_stored_settle_reason[of store s 1 (variable l)]
+      by (simp add: checked_log.def arena_stored.def)
+    then show ?thesis
+      using False
+      by (simp add: justify_unit.def; blast)
+  qed
+  show ?thesis
+    using justify_unit_search[OF ready root, of l r] same clear bound logged_u
+    by (simp add: root_checked.def marks_clear.def)
+qed
+
+/// **Explaining at the root level keeps the log checked**, when theory
+/// reasons are explained by a checked explainer: the explainer keeps the
+/// invariants of the search, the level and the number of variables, and
+/// the checked explainer keeps a checked log and clear marks.
+lemma explain_root:
+  assumes checked: root_checked n clauses s
+      and explaining: explainer explain
+      and logging: checked_explainer n clauses explain
+    shows root_checked n clauses (explain s v)
+proof -
+  obtain store where logged: checked_log n clauses store s
+    using checked
+    by (auto simp: root_checked.def)
+  have ready: search_invariant s
+   and root: level s = 0
+   and clear: marks_clear s
+   and bound: variables s ≤ n
+    using checked
+    by (auto simp: root_checked.def)
+  have engine: engine_invariant s
+    using ready
+    by (simp add: search_invariant.def idle_invariant.def)
+  have explained: search_invariant (explain s v) ∧ level (explain s v) = 0 ∧
+      variables (explain s v) = variables s
+    using explaining ready root
+    by (simp add: explainer.def keeps_variables.def)
+  have preserving: ∀t w st. engine_invariant t ⇒ checked_log n clauses st t ⇒ marks_clear t ⇒
+      (∃store1. checked_log n clauses store1 (explain t w)) ∧ marks_clear (explain t w)
+    using logging
+    by (simp add: checked_explainer.def)
+  have logged_u: (∃store1. checked_log n clauses store1 (explain s v)) ∧ marks_clear (explain s v)
+    using preserving[of s v store] engine logged clear
+    by simp
+  show ?thesis
+    using explained logged_u bound
+    by (simp add: root_checked.def)
+qed
+
+/// **Deriving the unit clauses of trail literals keeps the log checked at
+/// the root level**, from position `p` for `k` literals within the trail,
+/// when theory reasons are explained by a checked explainer: a literal of
+/// reason `0` is skipped, one of reason `1` is explained first, and the
+/// others are justified ([`explain_root`], [`justify_unit_root`]), none of
+/// which moves the trail.
+lemma derive_from_root:
+  assumes checked: root_checked n clauses s
+      and inside: p + k ≤ assigned s
+      and explaining: explainer explain
+      and logging: checked_explainer n clauses explain
+    shows root_checked n clauses (derive_from k explain s p)
+proof -
+  have local: local_explanation explain
+    using explaining
+    by (simp add: explainer.def)
+  show ?thesis
+    using checked inside
+  proof (induct k arbitrary: s p)
+    case (Zero s1 p1)
+    then show ?case
+      by simp
+  next
+    case (Suc k1 s1 p1)
+    let ?l = trail_at s1 p1
+    let ?v = variable ?l
+    let ?r = reason_of s1 ?v
+    have checked_1: root_checked n clauses s1
+     and inside_1: p1 + Suc k1 ≤ assigned s1
+      using Suc.prems
+      by auto
+    have below: p1 < assigned s1
+      using inside_1
+      by omega
+    have onward: root_checked n clauses (derive_from k1 explain t (Suc p1))
+        if checked_t: root_checked n clauses t
+       and same: assigned t = assigned s1 for t
+    proof -
+      have Suc p1 + k1 ≤ assigned t
+        using inside_1 same
+        by omega
+      then show ?thesis
+        using Suc.IH checked_t
+        by blast
+    qed
+    have justified: root_checked n clauses
+        (derive_from k1 explain (justify_unit t ?l (reason_of t ?v)) (Suc p1))
+        if checked_t: root_checked n clauses t
+       and same: assigned t = assigned s1 ∧ trail_at t p1 = ?l
+       and clause: 2 ≤ reason_of t ?v for t
+    proof -
+      have below_t: p1 < assigned t
+        using below same
+        by simp
+      have placed_t: trail_at t p1 = ?l
+        using same
+        by simp
+      have reasoned: reason_of t (variable ?l) = reason_of t ?v
+        by simp
+      have unit: root_checked n clauses (justify_unit t ?l (reason_of t ?v))
+        by (rule justify_unit_root[OF checked_t below_t placed_t reasoned clause])
+      have assigned (justify_unit t ?l (reason_of t ?v)) = assigned s1
+        using same
+        by (simp add: justify_unit.def derive_unit_updates if_distrib[of assigned])
+      then show ?thesis
+        by (rule onward[OF unit])
+    qed
+    have same_1: assigned s1 = assigned s1 ∧ trail_at s1 p1 = ?l
+      by simp
+    have onward_1: root_checked n clauses (derive_from k1 explain s1 (Suc p1))
+      by (rule onward[OF checked_1]; simp)
+    show ?case
+    proof (cases (?r = 0))
+      case True
+      have derive_from (Suc k1) explain s1 p1 = derive_from k1 explain s1 (Suc p1)
+        using True
+        by (simp add: let_in.def)
+      then show ?thesis
+        using onward_1
+        by simp
+    next
+      case False
+      have nonzero: ?r ≠ 0
+        using False
+        by simp
+      show ?thesis
+      proof (cases (?r = 1))
+        case True
+        have one: ?r = 1
+          using True
+          by simp
+        let ?u = explain s1 ?v
+        let ?r1 = reason_of ?u ?v
+        have checked_u: root_checked n clauses ?u
+          by (rule explain_root[OF checked_1 explaining logging])
+        have same_u: assigned ?u = assigned s1 ∧ trail_at ?u p1 = ?l
+          using local
+          by (simp add: local_explanation.def trail_at.def)
+        show ?thesis
+        proof (cases (?r1 ≤ 1))
+          case True
+          have derive_from (Suc k1) explain s1 p1 = derive_from k1 explain ?u (Suc p1)
+            using True one
+            by (simp add: let_in.def)
+          then show ?thesis
+            using onward[OF checked_u] same_u
+            by simp
+        next
+          case False
+          have clause: 2 ≤ ?r1
+            using False
+            by omega
+          have derive_from (Suc k1) explain s1 p1 =
+              derive_from k1 explain (justify_unit ?u ?l ?r1) (Suc p1)
+            using False one
+            by (simp add: let_in.def)
+          then show ?thesis
+            using justified[OF checked_u same_u clause]
+            by simp
+        qed
+      next
+        case False
+        have clause: 2 ≤ ?r
+          using False nonzero
+          by omega
+        have derive_from (Suc k1) explain s1 p1 = derive_from k1 explain (justify_unit s1 ?l ?r) (Suc p1)
+          using False nonzero
+          by (simp add: let_in.def)
+        then show ?thesis
+          using justified[OF checked_1 same_1 clause]
+          by simp
+      qed
+    qed
+  qed
+qed
+
+/// **Deriving the unit clauses of trail literals keeps a conflicting clause
+/// conflicting** at the root level, when theory reasons are explained by a
+/// checked explainer: justifying a literal changes neither the values nor
+/// the arena.
+lemma derive_from_conflicting:
+  assumes ready: search_invariant s
+      and root: level s = 0
+      and conflict: conflicting (values s) (arena s) c
+      and explaining: explainer explain
+      and logging: checked_explainer n clauses explain
+    shows conflicting (values (derive_from k explain s p)) (arena (derive_from k explain s p)) c
+proof -
+  have keeping: ∀t v c1. engine_invariant t ⇒ conflicting (values t) (arena t) c1 ⇒
+      conflicting (values (explain t v)) (arena (explain t v)) c1
+    using logging
+    by (simp add: checked_explainer.def)
+  have explained: search_invariant (explain t v) ∧ level (explain t v) = 0 ∧
+      conflicting (values (explain t v)) (arena (explain t v)) c
+      if ready_t: search_invariant t
+     and root_t: level t = 0
+     and conflict_t: conflicting (values t) (arena t) c for t v
+  proof -
+    have engine_invariant t
+      using ready_t
+      by (simp add: search_invariant.def idle_invariant.def)
+    then show ?thesis
+      using explaining ready_t root_t keeping[of t v c] conflict_t
+      by (simp add: explainer.def)
+  qed
+  have unit: search_invariant (justify_unit t l r) ∧ level (justify_unit t l r) = 0 ∧
+      conflicting (values (justify_unit t l r)) (arena (justify_unit t l r)) c
+      if ready_t: search_invariant t
+     and root_t: level t = 0
+     and conflict_t: conflicting (values t) (arena t) c for t l r
+  proof -
+    have values (justify_unit t l r) = values t ∧ arena (justify_unit t l r) = arena t
+      by (simp add: justify_unit.def derive_unit_updates if_distrib[of values] if_distrib[of arena])
+    then show ?thesis
+      using justify_unit_search[OF ready_t root_t, of l r] justify_unit_level[of t l r] root_t conflict_t
+      by simp
+  qed
+  show ?thesis
+    using ready root conflict
+  proof (induct k arbitrary: s p)
+    case (Zero s1 p1)
+    then show ?case
+      by simp
+  next
+    case (Suc k1 s1 p1)
+    let ?u = explain s1 (variable (trail_at s1 p1))
+    have ready_u: search_invariant ?u ∧ level ?u = 0 ∧ conflicting (values ?u) (arena ?u) c
+      using explained Suc.prems
+      by blast
+    show ?case
+      using Suc.IH Suc.prems ready_u unit[of s1] unit[of ?u]
+      by auto
+  qed
+qed
+
+/// **Deriving the unit clauses of the root-level literals keeps an engine
+/// root checked**, when theory reasons are explained by a checked
+/// explainer: the literals since the last fixed one lie within the trail,
+/// and recording the trail as fixed changes nothing the checked log reads.
+lemma derive_units_root:
+  assumes checked: root_checked n clauses s
+      and explaining: explainer explain
+      and logging: checked_explainer n clauses explain
+    shows root_checked n clauses (derive_units explain s)
+proof -
+  let ?t = derive_from (assigned s - fixed s) explain s (fixed s)
+  have root: level s = 0
+   and ready: search_invariant s
+    using checked
+    by (auto simp: root_checked.def)
+  have settled: fixed s ≤ assigned s
+    using ready
+    by (simp add: search_invariant.def fixed_invariant.def)
+  have inside: fixed s + (assigned s - fixed s) ≤ assigned s
+    using settled
+    by omega
+  have derived: root_checked n clauses ?t
+    by (rule derive_from_root[OF checked inside explaining logging])
+  have fixing: derive_units explain s = with_fixed (assigned s) ?t
+    using root
+    by (simp add: derive_units.def)
+  have ready_u: search_invariant (derive_units explain s)
+    by (rule derive_units_search[OF ready explaining])
+  show ?thesis
+    using derived fixing ready_u
+    by (simp add: root_checked.def checked_log.def units_stored.def arena_stored.def marks_clear.def
+      trail_at.def level_of.def reason_of.def unit_of.def)
+qed
+
+/// **Deriving the unit clauses of the root-level literals keeps a
+/// conflicting clause conflicting**, when theory reasons are explained by a
+/// checked explainer.
+lemma derive_units_conflicting:
+  assumes ready: search_invariant s
+      and conflict: conflicting (values s) (arena s) c
+      and explaining: explainer explain
+      and logging: checked_explainer n clauses explain
+    shows conflicting (values (derive_units explain s)) (arena (derive_units explain s)) c
+proof (cases (level s = 0))
+  case True
+  show ?thesis
+    using derive_from_conflicting[OF ready True conflict explaining logging, of (assigned s - fixed s) (fixed s)]
+      True
+    by (simp add: derive_units.def)
+next
+  case False
+  show ?thesis
+    using conflict False
+    by (simp add: derive_units.def)
+qed
+
+/// Refutations.
+section Refutations
+
+/// **Clear marks carry no flag.**
+lemma marks_clear_has:
+  assumes clear: marks_clear s
+    shows has (mark_of (marks s) v) f = False
+using clear
+by (simp add: marks_clear.def mark_of.def has.def)
+
+/// **A log is refuted** for a problem's clauses over `n` variables when it
+/// replays to some store, whose identifiers lie below the engine's next
+/// identifier, and one of its steps adds the empty clause, justified by
+/// reverse unit propagation or as a theory lemma.
+def refuted_log : ℕ → cnf ℕ → solver τ γ → prop where
+  refuted_log n clauses s =
+    ∃store ss event. replays n clauses (log s) store ∧ Array.length store ≤ next_id s ∧
+      Proof.steps (log s) = Just ss ∧ event ∈ ss ∧ adds_empty event
+
+/// **Refuting the problem from a root conflict leaves a refuted log**, when
+/// theory reasons are explained by a checked explainer. Deriving the root
+/// units keeps the engine root checked and the clause at `c` conflicting;
+/// with clear marks the chain walk visits and keeps nothing, so its hints
+/// justify the empty clause by reverse unit propagation
+/// ([`chain_rup`][`Logic.Propositional.SAT.CDCL.Proof.Hints.chain_rup`]), and
+/// logging it under the next identifier appends its step to a log that
+/// replays.
+theorem refute_refutes:
+  assumes checked: root_checked n clauses s
+      and conflict: conflicting (values s) (arena s) c
+      and explaining: explainer explain
+      and logging: checked_explainer n clauses explain
+      and refuted: refute explain s c = (u, True)
+    shows refuted_log n clauses u
+proof -
+  let ?s1 = derive_units explain s
+  have ready: search_invariant s
+    using checked
+    by (simp add: root_checked.def)
+  have checked_1: root_checked n clauses ?s1
+    by (rule derive_units_root[OF checked explaining logging])
+  have conflict_1: conflicting (values ?s1) (arena ?s1) c
+    by (rule derive_units_conflicting[OF ready conflict explaining logging])
+  have ready_1: search_invariant ?s1
+   and clear_1: marks_clear ?s1
+   and bound_1: variables ?s1 ≤ n
+    using checked_1
+    by (auto simp: root_checked.def)
+  obtain store where logged: checked_log n clauses store ?s1
+    using checked_1
+    by (auto simp: root_checked.def)
+  have kept: trail_invariant ?s1
+   and marks_room: variables ?s1 ≤ Array.length (marks ?s1)
+   and fit: clauses_fit (arena ?s1) (variables ?s1)
+    using ready_1
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def)
+  have replayed: replays n clauses (log ?s1) store
+   and fresh: next_id ?s1 = Array.length store
+   and stored: units_stored store ?s1
+   and listed: arena_stored store ?s1
+    using logged
+    by (auto simp: checked_log.def)
+  obtain ms ts hs found
+    where walked: Chain.walk (Arena.limit (arena ?s1) + assigned ?s1 + 2) (arena ?s1) (levels ?s1)
+        (reasons ?s1) (units ?s1) c 0 [] [] (marks ?s1) (touched ?s1) = (ms, ts, hs, found)
+    by (rule Touched.walk_outcome)
+  let ?s2 = with_analysis ms ts (level_stamps ?s1) (level_counts ?s1) (level_firsts ?s1) ?s1
+  have chained: Chain.chain ?s1 c = (?s2, hs, found)
+    by (simp only: Chain.chain.def let_in.def walked; simp)
+  have succeeded: found = True
+    using refuted chained
+    by (cases found; simp add: refute.def let_in.def)
+  have falsified: status (Propagation.value (Array.make n Nothing)) [] = Falsified
+    by simp
+  have room: variables ?s1 ≤ Array.length (Array.make n (Nothing : maybe bool))
+    using bound_1
+    by simp
+  have unvisited: ∀v. has (mark_of (marks ?s1) v) visited = False
+    using marks_clear_has[OF clear_1]
+    by blast
+  have keeping: marks_keep_derived [] ?s1 (marks ?s1)
+    using marks_clear_has[OF clear_1]
+    by (simp add: marks_keep_derived.def)
+  have chained_true: Chain.chain ?s1 c = (?s2, hs, True)
+    using chained succeeded
+    by simp
+  have rup store (Array.make (Array.length (Array.make n (Nothing : maybe bool))) Nothing) [] hs =
+      (True, Array.make (Array.length (Array.make n (Nothing : maybe bool))) Nothing)
+    by (rule chain_rup[OF kept conflict_1 fit stored listed falsified room marks_room unvisited keeping
+      chained_true])
+  then have justified: rup store (Array.make n Nothing) (Proof.decode []) hs = (True, Array.make n Nothing)
+    by (simp add: Proof.decode.def)
+  have added: replays n clauses (Proof.add_derived (log ?s1) (Array.length store) [] hs)
+      (Array.push store (Just (Proof.decode [])))
+    by (rule add_derived_replays[OF replayed justified])
+  have result: fst (refute explain s c) = u
+    using refuted
+    by simp
+  have log (fst (refute explain s c)) = Proof.add_derived (log ?s1) (Array.length store) [] hs
+    using chained succeeded fresh
+    by (simp add: refute.def let_in.def clear_analysis.def with_analysis.def)
+  then have logged_u: log u = Proof.add_derived (log ?s1) (Array.length store) [] hs
+    using result
+    by simp
+  have next_id (fst (refute explain s c)) = Suc (Array.length store)
+    using chained succeeded fresh
+    by (simp add: refute.def let_in.def clear_analysis.def with_analysis.def)
+  then have numbered_u: Array.length (Array.push store (Just (Proof.decode []))) ≤ next_id u
+    using result
+    by simp
+  obtain ss where settled: settled (log ?s1)
+              and stepped_1: Proof.steps (log ?s1) = Just ss
+    using replayed
+    by (auto simp: replays.def)
+  have Proof.steps (Proof.add_derived (log ?s1) (Array.length store) [] hs) =
+      Just (ss ++ [Add (Array.length store) (Proof.decode []) hs])
+    using add_derived_steps[OF settled stepped_1]
+    by simp
+  then have stepped: Proof.steps (log u) = Just (ss ++ [Add (Array.length store) [] hs])
+    using logged_u
+    by (simp add: Proof.decode.def)
+  have member: Add (Array.length store) [] hs ∈ ss ++ [Add (Array.length store) [] hs]
+    by simp
+  have empty: adds_empty (Add (Array.length store) [] hs)
+    by simp
+  show ?thesis
+    using added numbered_u logged_u stepped member empty
+    by (simp add: refuted_log.def Proof.decode.def; blast)
+qed
+
+/// **A refuted log refutes the problem's clauses**, with the validator
+/// `validate`, when the validator accepts each of its lemmas: its steps
+/// are a checked history that adds the empty clause
+/// ([`replays_refutes`][`Logic.Propositional.SAT.CDCL.Proof.Replay.replays_refutes`]).
+theorem refuted_log_refutes:
+  assumes refuted: refuted_log n clauses s
+      and listed: Proof.steps (log s) = Just ss
+      and accepted: lemmas_satisfy (λls g. validate (Proof.decode ls) g = True) (log s)
+    shows refutes_modulo validate n clauses ss = True
+proof -
+  obtain store ss1 event where replayed: replays n clauses (log s) store
+                           and stepped: Proof.steps (log s) = Just ss1
+                           and refuting: event ∈ ss1
+                           and empty: adds_empty event
+    using refuted
+    by (auto simp: refuted_log.def)
+  have member: event ∈ ss
+    using stepped listed refuting
+    by simp
+  show ?thesis
+    by (rule replays_refutes[OF replayed listed member empty accepted])
+qed
+
+/// **A trimmed refuted log refutes the problem's clauses**, with the
+/// validator `validate`, when the validator accepts each of its lemmas:
+/// the steps that trimming keeps, renumbered after the input clauses, are a
+/// checked history that adds the empty clause
+/// ([`trim_refutes`][`Logic.Propositional.SAT.CDCL.Proof.Replay.trim_refutes`]).
+theorem refuted_log_trim_refutes:
+  assumes refuted: refuted_log n clauses s
+      and trimmed: Trim.trim (log s) (length clauses) (next_id s) = Just ss
+      and accepted: lemmas_satisfy (λls g. validate (Proof.decode ls) g = True) (log s)
+    shows refutes_modulo validate n clauses ss = True
+proof -
+  obtain store where replayed: replays n clauses (log s) store
+                 and bounded: Array.length store ≤ next_id s
+    using refuted
+    by (auto simp: refuted_log.def)
+  show ?thesis
+    by (rule trim_refutes[OF replayed bounded trimmed accepted])
+qed

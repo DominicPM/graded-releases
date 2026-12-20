@@ -1,0 +1,939 @@
+/// The affine forms of the numeric terms of an SMT term table, and the
+/// linear constraints of its comparison atoms.
+///
+/// A numeric node built by a linear operator denotes an affine function of
+/// other nodes: a rational numeral, a sum, a negation, a difference of two
+/// or more terms, a product in which at most one factor is not a numeral, a
+/// quotient by nonzero numerals, or an integer read as a real. Every other
+/// numeric node is a leaf, such as an uninterpreted constant, a conditional
+/// term, an array read or a selector. An arithmetic operation that linear
+/// arithmetic does not interpret is a leaf as well: a product of two terms,
+/// a quotient by a term or by zero, integer division, the remainder, the
+/// absolute value and the integer part. [`operator_affine`] answers nothing
+/// for such a node, so a solver can tell that it treats the node as
+/// uninterpreted. A node with an argument that is not numeric is a leaf
+/// too: the arithmetic meaning of an operator fixes its value only at
+/// numbers, and only an argument of numeric sort is sure to denote one.
+///
+/// An [`affine`] form $\sum_i a_i t_i + c$ is a sparse linear form over
+/// leaf nodes $t_i$, sorted by increasing node and free of zero
+/// coefficients, with a rational constant $c$. The arguments of a node
+/// precede it in the table, so one pass in table order gives every node its
+/// form from the forms of its arguments ([`affines`]), and the pass extends
+/// as the table grows; [`table_forms`] gives the forms of a whole table.
+/// The comparison $x \le y$, $x < y$, $x \ge y$ or $x > y$ of two numeric
+/// terms asserts the
+/// [constraint][`type@Algebra.LinearInequalities.Sparse.Certificate.constraint`]
+/// $p_x - p_y \le c_y - c_x$, strictly for the strict comparisons and with
+/// the sides exchanged for $\ge$ and $>$ ([`comparison`]), while a
+/// comparison with an argument of another sort asserts none; the negation
+/// of a comparison asserts the complement ([`literal_comparison`]). The
+/// hypotheses of a lemma clause are the constraints that the negations of
+/// its literals assert, in clause order ([`negated_comparison`]).
+///
+/// The comparisons read forms through a partial map from nodes to forms,
+/// and assert nothing when it lacks the form of an argument, so that a
+/// reader may supply the forms of only the nodes it needs. The forms of a
+/// whole table are its array of forms read by position,
+/// `get (table_forms t)`. A partial map that keeps every form of another
+/// keeps every constraint read through it ([`negated_comparison_mono`]).
+/// An acyclic extension of a table keeps the forms of its nodes
+/// ([`table_forms_extends`], [`table_forms_submap`]), and so the
+/// constraints of its comparisons ([`negated_comparison_extends`]) and its
+/// integer leaves ([`integral_leaf_extends`]).
+///
+/// These forms are the single reading of arithmetic terms: the arithmetic
+/// solver registers its variables, slack variables and bound atoms through
+/// them, and the validators of Farkas–Motzkin, integer and product leaves
+/// read the hypotheses of a lemma through them. The arithmetic nodes that
+/// a lemma may add to a table are those whose value its arguments fix
+/// ([`defined_arithmetic`]): comparisons of two terms of one numeric sort,
+/// sums, products, negations and differences at their arguments' sort,
+/// integer terms read as reals, and numerals, integral at the integers.
+///
+/// Fixed axioms determine the values of some arithmetic nodes that linear
+/// arithmetic does not interpret ([`axiomatised`]): the integer quotient
+/// and remainder of an integer by a positive integer numeral, the absolute
+/// value, the integer part of a real, the tests whether a real is an
+/// integer and whether an integer is divisible by a positive natural, and
+/// the quotient of reals and the integer quotient and remainder by a
+/// divisor term ([`term_divisor`]). The quotient $q$ of $x$ by $k$, for
+/// instance, is the integer with $0 \le x - k q \le k - 1$. The axioms of a
+/// quotient by a divisor term $y$ are guarded by the sign of $y$ and cite
+/// the product of $y$ with the quotient, a monomial: the quotient $t$ of
+/// reals has $t y = x$ wherever $y$ is not $0$. A negative or zero numeral
+/// is a divisor term too, and a quotient by $0$ is left free, as SMT-LIB
+/// leaves it.
+theory Logic.SMT.Linear.Terms where
+
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Induction
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.Equality
+import Arithmetic.Rational.Order
+open import Arithmetic.Rational.Reduction
+open import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Map
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Affine forms.
+section Affine forms
+
+/// An affine form over the leaf nodes of a table.
+structure affine = Affine
+  /// The linear part $\sum_i a_i t_i$, sorted by increasing node and free
+  /// of zero coefficients.
+  linear_part : sparse_form ℕ ℚ,
+  /// The constant $c$.
+  constant_part : ℚ
+
+/// The form of the leaf node `t`: the node itself.
+def leaf_form : ℕ → affine where
+  leaf_form t = Affine [(t, 1)] 0
+
+/// The sum of two affine forms.
+fun plus_affine : affine → affine → affine where
+  plus_affine (Affine p c) (Affine q d) = Affine (drop_zeros (plus_form p q)) (c + d)
+
+/// An affine form multiplied by the rational `a`.
+fun scale_affine : ℚ → affine → affine where
+  scale_affine a (Affine p c) = Affine (drop_zeros (scale_form a p)) (a ⋅ c)
+
+/// The sum of a list of affine forms.
+fun sum_affine : list affine → affine where
+  sum_affine [] = Affine [] 0 |
+  sum_affine (x # xs) = plus_affine x (sum_affine xs)
+
+/// The product of two affine forms when one of them is a constant.
+fun multiply_affine : affine → affine → maybe affine where
+  multiply_affine (Affine [] c) y = Just (scale_affine c y) |
+  multiply_affine x (Affine [] d) = Just (scale_affine d x) |
+  multiply_affine _ _ = Nothing
+
+/// The product of a list of affine forms when at most one of them is not a
+/// constant.
+fun product_affine : list affine → maybe affine where
+  product_affine [] = Just (Affine [] 1) |
+  product_affine (x # xs) =
+    (case product_affine xs of
+       Nothing ⇒ Nothing
+     | Just y ⇒ multiply_affine x y)
+
+/// The affine form `x` divided by each of a list of nonzero constants in
+/// turn, or nothing when a divisor is not a nonzero constant.
+fun divide_affine : affine → list affine → maybe affine where
+  divide_affine x [] = Just x |
+  divide_affine x (Affine [] d # ds) =
+    if d == 0 then Nothing else divide_affine (scale_affine d⁻¹ x) ds |
+  divide_affine _ (_ # _) = Nothing
+
+/// Nodes.
+section Nodes
+
+/// The affine form of a node of the operator `o` whose arguments have the
+/// forms `xs`, or nothing when `o` is not a linear operator applied as
+/// linear arithmetic interprets it.
+fun operator_affine : operator → list affine → maybe affine where
+  operator_affine (Numeral q) [] = Just (Affine [] q) |
+  operator_affine Add xs = Just (sum_affine xs) |
+  operator_affine Negate [x] = Just (scale_affine (-1) x) |
+  operator_affine Subtract (x # y # ys) =
+    Just (plus_affine x (scale_affine (-1) (sum_affine (y # ys)))) |
+  operator_affine Multiply xs = product_affine xs |
+  operator_affine Divide (x # ds) = divide_affine x ds |
+  operator_affine ToReal [x] = Just x |
+  operator_affine _ _ = Nothing
+
+/// The form of the node `t` in the forms `forms` of the first nodes of a
+/// table: the leaf form when `t` lies beyond them.
+def form_at : array affine → ℕ → affine where
+  form_at forms t = default (leaf_form t) (get forms t)
+
+/// Whether the node `t` and its arguments are numeric, so that its
+/// operator may give it a form from its arguments' forms.
+def numeric_node : table → ℕ → bool where
+  numeric_node terms t =
+    numeric (sort_of terms t) && allb (λa. numeric (sort_of terms a)) (arguments_of terms t)
+
+/// The affine form of the node `t` whose arguments have the forms `xs`: a
+/// numeric node of a linear operator whose arguments are numeric has the
+/// form that the operator gives its arguments' forms, and every other node
+/// is a leaf.
+def node_form : table → ℕ → list affine → affine where
+  node_form terms t xs =
+    if numeric_node terms t then default (leaf_form t) (operator_affine (operator_of terms t) xs)
+    else leaf_form t
+
+/// The form of the node `a` as the node `k` reads it from the forms
+/// `forms` that the pass in table order has reached at `k`: the form of
+/// `a` when it lies before `k`, and the leaf form of `a` otherwise.
+def form_before : array affine → ℕ → ℕ → affine where
+  form_before forms k a = if a <? k then form_at forms a else leaf_form a
+
+/// The affine form of the node `t`, from the forms `forms` of the nodes
+/// before it ([`node_form`]).
+def node_affine : table → array affine → ℕ → affine where
+  node_affine terms forms t = node_form terms t (List.map (form_at forms) (arguments_of terms t))
+
+/// The forms `forms` of the first nodes of a table extended by the forms
+/// of the next nodes, at most `fuel` of them, up to the size of the table.
+fun extend_affines : table → ℕ → array affine → array affine where
+  extend_affines _ Zero forms = forms |
+  extend_affines terms (Suc fuel) forms =
+    let t = Array.length forms in
+    if t <? size terms then
+      (let x = node_affine terms forms t in extend_affines terms fuel (push forms x))
+    else forms
+
+/// The affine forms of all nodes of a table, extending the forms `forms`
+/// of its first nodes.
+def affines : table → array affine → array affine where
+  affines terms forms = extend_affines terms (size terms) forms
+
+/// The affine forms of all nodes of a table.
+def table_forms : table → array affine where
+  table_forms terms = affines terms Array.empty
+
+/// Comparisons.
+section Comparisons
+
+/// The constraint $x \le y$, or $x < y$ when `strict` holds, between two
+/// affine forms: $p_x - p_y \le c_y - c_x$.
+fun at_most_affine : affine → affine → bool → constraint ℕ ℚ where
+  at_most_affine (Affine p c) (Affine q d) strict =
+    Constraint (drop_zeros (plus_form p (scale_form (-1) q))) strict (d - c)
+
+/// The constraint that a comparison by the operator `o` of two terms with
+/// the forms `x` and `y` asserts, or nothing when `o` is not a comparison.
+fun compare_affine : operator → affine → affine → maybe (constraint ℕ ℚ) where
+  compare_affine LessEqual x y = Just (at_most_affine x y False) |
+  compare_affine Less x y = Just (at_most_affine x y True) |
+  compare_affine GreaterEqual x y = Just (at_most_affine y x False) |
+  compare_affine Greater x y = Just (at_most_affine y x True) |
+  compare_affine _ _ _ = Nothing
+
+/// The constraint that a node of the operator `o` with the arguments `xs`
+/// asserts, when it compares two terms whose forms `forms` gives.
+fun comparison_of : (ℕ ⇀ affine) → operator → list ℕ → maybe (constraint ℕ ℚ) where
+  comparison_of forms o [a; b] = Maybe.bind (forms a) (λx. Maybe.bind (forms b) (compare_affine o x)) |
+  comparison_of _ _ _ = Nothing
+
+/// The constraint over the leaf nodes that the comparison node `t`
+/// asserts, given the affine forms `forms` of the nodes, or nothing when
+/// `t` is not a comparison of two numeric terms, or `forms` lacks the form
+/// of an argument. The meaning of a comparison fixes it only on numbers,
+/// so a comparison with an argument of another sort asserts no constraint.
+def comparison : table → (ℕ ⇀ affine) → ℕ → maybe (constraint ℕ ℚ) where
+  comparison terms forms t =
+    let xs = arguments_of terms t in
+    if allb (λa. numeric (sort_of terms a)) xs then comparison_of forms (operator_of terms t) xs
+    else Nothing
+
+/// The constraint that a literal over the comparison node `t` asserts: the
+/// constraint of `t` when `positive` holds, and its complement otherwise.
+def literal_comparison : table → (ℕ ⇀ affine) → ℕ → bool → maybe (constraint ℕ ℚ) where
+  literal_comparison terms forms t positive =
+    (case comparison terms forms t of
+       Nothing ⇒ Nothing
+     | Just c ⇒ Just (if positive then c else complement c))
+
+/// The constraint that the negation of a literal over a comparison node
+/// asserts: the complement of the comparison for a positive literal, and
+/// the comparison for a negative one.
+fun negated_comparison : table → (ℕ ⇀ affine) → literal ℕ → maybe (constraint ℕ ℚ) where
+  negated_comparison terms forms (Positive t) = literal_comparison terms forms t False |
+  negated_comparison terms forms (Negative t) = literal_comparison terms forms t True
+
+/// Whether the leaf node `t` takes integer values: whether its sort is the
+/// integers.
+def integral_leaf : table → ℕ → bool where
+  integral_leaf terms t = (sort_of terms t == Integer)
+
+/// The forms and comparisons of a table are those of its acyclic
+/// extensions.
+section Extensions
+
+/// Whether every argument has a numeric sort agrees in two tables that
+/// give the arguments the same sorts.
+lemma numeric_arguments_agree:
+  assumes same: ∀a. a ∈ xs ⇒ sort_of t' a = sort_of t a
+    shows allb (λa. numeric (sort_of t' a)) xs = allb (λa. numeric (sort_of t a)) xs
+using same
+by (induct xs) auto
+
+/// The form of a node from the forms of its arguments is the same in two
+/// tables that hold the node and give its arguments the same sorts.
+lemma node_form_agree:
+  assumes node: node_at t' k = node_at t k
+      and sorts: ∀a. a ∈ arguments_of t k ⇒ sort_of t' a = sort_of t a
+    shows node_form t' k xs = node_form t k xs
+proof -
+  have numeric_node t' k = numeric_node t k
+    using node numeric_arguments_agree[OF sorts]
+    by (simp add: numeric_node.def sort_of.def arguments_of.def)
+  then show ?thesis
+    using node
+    by (simp add: node_form.def operator_of.def)
+qed
+
+/// The form of a node is the same in two tables that hold the node and
+/// give its arguments the same sorts and forms.
+lemma node_affine_agree:
+  assumes node: node_at t' k = node_at t k
+      and sorts: ∀a. a ∈ arguments_of t k ⇒ sort_of t' a = sort_of t a
+      and agreeing: ∀a. a ∈ arguments_of t k ⇒ form_at forms' a = form_at forms a
+    shows node_affine t' forms' k = node_affine t forms k
+proof -
+  have mapped: List.map (form_at forms') (arguments_of t k) = List.map (form_at forms) (arguments_of t k)
+    using agreeing
+    by (simp add: map_eq_iff_pointwise)
+  show ?thesis
+    using node_form_agree[OF node sorts] node mapped
+    by (simp add: node_affine.def arguments_of.def)
+qed
+
+/// Extending the forms of the first nodes of an acyclic table keeps every
+/// form the form that its node has over them.
+lemma extend_affines_consistent:
+  assumes ordered: acyclic terms
+      and consistent: ∀j < Array.length forms. get forms j = Just (node_affine terms forms j)
+    shows ∀j < Array.length (extend_affines terms fuel forms).
+      get (extend_affines terms fuel forms) j = Just (node_affine terms (extend_affines terms fuel forms) j)
+using consistent
+proof (induct fuel arbitrary: forms)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc n previous)
+  show ?case
+  proof (cases (Array.length previous <? size terms))
+    case False
+    then show ?thesis
+      using Suc.prems
+      by simp
+  next
+    case True
+    let ?x = node_affine terms previous (Array.length previous)
+    let ?pushed = push previous ?x
+    have room: Array.length previous < size terms
+      using True
+      by (simp add: true_iff)
+    have kept: node_affine terms ?pushed i = node_affine terms previous i
+        if below: i ≤ Array.length previous
+        for i
+    proof -
+      have position: i < size terms
+        using below room
+        by omega
+      have earlier: form_at ?pushed a = form_at previous a if argument: a ∈ arguments_of terms i for a
+      proof -
+        have a < i
+          using ordered position argument
+          by (auto simp: acyclic.def)
+        then have a < Array.length previous
+          using below
+          by omega
+        then show ?thesis
+          by (simp add: form_at.def get_push_below)
+      qed
+      show ?thesis
+        by (rule node_affine_agree) (auto simp: earlier)
+    qed
+    have entry: get ?pushed i = Just (node_affine terms ?pushed i)
+        if inside: i < Array.length ?pushed
+        for i
+    proof (cases (i < Array.length previous))
+      case True
+      then have i ≤ Array.length previous
+        by omega
+      then show ?thesis
+        using Suc.prems True kept[OF this]
+        by (simp add: get_push_below)
+    next
+      case False
+      have i ≤ Array.length previous
+        using inside
+        by simp
+      then have i = Array.length previous
+        using False
+        by omega
+      then show ?thesis
+        using kept[of i]
+        by simp
+    qed
+    have pushed: ∀i < Array.length ?pushed. get ?pushed i = Just (node_affine terms ?pushed i)
+      using entry
+      by blast
+    have unfolded: extend_affines terms (Suc n) previous = extend_affines terms n ?pushed
+      using True
+      by simp
+    show ?thesis
+      using Suc.IH[OF pushed] Suc.prems unfolded
+      by simp
+  qed
+qed
+
+/// Two arrays that each give the nodes of a table and of an acyclic
+/// extension their forms agree on the nodes of the table: by strong
+/// induction, a node's arguments precede it and have the same sorts and,
+/// by induction, the same forms.
+lemma consistent_forms_agree:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and old: ∀j < Array.length forms. get forms j = Just (node_affine t forms j)
+      and new: ∀j < Array.length forms'. get forms' j = Just (node_affine t' forms' j)
+      and covered: size t ≤ Array.length forms
+      and covered': size t ≤ Array.length forms'
+      and below: k < size t
+    shows get forms' k = get forms k
+using below
+proof (induct k rule: strong_induction)
+     fix n : ℕ
+  assume smaller: ∀j < n. j < size t ⇒ get forms' j = get forms j
+     and position: n < size t
+  have node: node_at t' n = node_at t n
+    using extended position
+    by (simp add: extends.def)
+  have sorts: sort_of t' a = sort_of t a if argument: a ∈ arguments_of t n for a
+    using extends_reads[OF extended acyclic_prefix_bound[OF extended ordered position argument]]
+    by blast
+  have agreeing: form_at forms' a = form_at forms a if argument: a ∈ arguments_of t n for a
+    using smaller acyclic_prefix_entry[OF extended ordered position argument]
+      acyclic_prefix_bound[OF extended ordered position argument]
+    by (simp add: form_at.def)
+  have formed: node_affine t' forms' n = node_affine t forms n
+    using node sorts agreeing
+    by (rule node_affine_agree)
+  have inside: n < Array.length forms
+    using position covered
+    by omega
+  have inside': n < Array.length forms'
+    using position covered'
+    by omega
+  show get forms' n = get forms n
+    using old inside new inside' formed
+    by simp
+qed
+
+/// Extending forms up to the size of a table with fuel enough gives one
+/// form for every node.
+lemma length_extend_affines:
+  assumes within: Array.length forms ≤ size terms
+      and enough: size terms ≤ Array.length forms + fuel
+    shows Array.length (extend_affines terms fuel forms) = size terms
+using within enough
+proof (induct fuel arbitrary: forms)
+  case Zero
+  then show ?case
+    by (simp; omega)
+next
+  case (Suc n previous)
+  show ?case
+  proof (cases (Array.length previous <? size terms))
+    case False
+    then show ?thesis
+      using Suc.prems
+      by (simp add: true_iff; omega)
+  next
+    case True
+    let ?pushed = push previous (node_affine terms previous (Array.length previous))
+    have room: Array.length previous < size terms
+      using True
+      by (simp add: true_iff)
+    have fits: Array.length ?pushed ≤ size terms
+      using room
+      by (simp; omega)
+    have enough': size terms ≤ Array.length ?pushed + n
+      using Suc.prems
+      by (simp; omega)
+    show ?thesis
+      using Suc.IH[OF fits enough'] True
+      by simp
+  qed
+qed
+
+/// A table has one form for each of its nodes.
+lemma length_table_forms:
+  shows Array.length (table_forms terms) = size terms
+by (simp add: table_forms.def affines.def length_extend_affines)
+
+/// Extending the forms of the first nodes of a table keeps every form the
+/// form of its node over the forms that the extension had reached at the
+/// node ([`form_before`]). Unlike [`extend_affines_consistent`], this
+/// needs no acyclicity: an argument at or after its node reads as a leaf.
+lemma extend_affines_entries:
+  assumes entries: ∀j < Array.length forms.
+      get forms j = Just (node_form terms j (List.map (form_before forms j) (arguments_of terms j)))
+    shows ∀j < Array.length (extend_affines terms fuel forms).
+      get (extend_affines terms fuel forms) j =
+        Just (node_form terms j
+                (List.map (form_before (extend_affines terms fuel forms) j) (arguments_of terms j)))
+using entries
+proof (induct fuel arbitrary: forms)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc n previous)
+  show ?case
+  proof (cases (Array.length previous <? size terms))
+    case False
+    then show ?thesis
+      using Suc.prems
+      by simp
+  next
+    case True
+    let ?x = node_affine terms previous (Array.length previous)
+    let ?pushed = push previous ?x
+    have before: form_before ?pushed i a = form_before previous i a
+        if below: i ≤ Array.length previous
+        for i a
+    proof (cases (a <? i))
+      case True
+      then have a < Array.length previous
+        using below
+        by (simp add: true_iff; omega)
+      then show ?thesis
+        by (simp add: form_before.def form_at.def get_push_below)
+    next
+      case False
+      then show ?thesis
+        by (simp add: form_before.def)
+    qed
+    have last: form_at previous a = form_before previous (Array.length previous) a for a
+    proof (cases (a <? Array.length previous))
+      case True
+      then show ?thesis
+        by (simp add: form_before.def)
+    next
+      case False
+      then have get previous a = Nothing
+        by (simp add: get_none_iff true_iff; omega)
+      then show ?thesis
+        using False
+        by (simp add: form_before.def form_at.def)
+    qed
+    have entry: get ?pushed i =
+        Just (node_form terms i (List.map (form_before ?pushed i) (arguments_of terms i)))
+        if inside: i < Array.length ?pushed
+        for i
+    proof (cases (i < Array.length previous))
+      case True
+      have i ≤ Array.length previous
+        using True
+        by omega
+      then have kept: List.map (form_before ?pushed i) (arguments_of terms i) =
+          List.map (form_before previous i) (arguments_of terms i)
+        using before
+        by (simp add: map_eq_iff_pointwise)
+      show ?thesis
+        using Suc.prems True kept
+        by (simp add: get_push_below)
+    next
+      case False
+      have i ≤ Array.length previous
+        using inside
+        by simp
+      then have position: i = Array.length previous
+        using False
+        by omega
+      have read: List.map (form_before ?pushed i) (arguments_of terms i) =
+          List.map (form_at previous) (arguments_of terms i)
+        using before last position
+        by (simp add: map_eq_iff_pointwise)
+      show ?thesis
+        using position read
+        by (simp add: get_push node_affine.def)
+    qed
+    have pushed: ∀i < Array.length ?pushed.
+        get ?pushed i = Just (node_form terms i (List.map (form_before ?pushed i) (arguments_of terms i)))
+      using entry
+      by blast
+    have unfolded: extend_affines terms (Suc n) previous = extend_affines terms n ?pushed
+      using True
+      by simp
+    show ?thesis
+      using Suc.IH[OF pushed] Suc.prems unfolded
+      by simp
+  qed
+qed
+
+/// **The form of every node of a table is the form of its node over the
+/// forms of the nodes before it**, with every argument at or after the
+/// node read as a leaf. This holds in every table, acyclic or not, so a
+/// reader may compute the form of a node from the forms of only the
+/// arguments before it.
+theorem table_forms_entry:
+  assumes inside: k < size terms
+    shows get (table_forms terms) k =
+      Just (node_form terms k (List.map (form_before (table_forms terms) k) (arguments_of terms k)))
+proof -
+  have start: ∀j < Array.length (Array.empty : array affine).
+      get Array.empty j = Just (node_form terms j (List.map (form_before Array.empty j) (arguments_of terms j)))
+    by simp
+  have entries: ∀j < Array.length (table_forms terms).
+      get (table_forms terms) j =
+        Just (node_form terms j (List.map (form_before (table_forms terms) j) (arguments_of terms j)))
+    using extend_affines_entries[OF start, of (size terms)]
+    by (simp add: table_forms.def affines.def)
+  show ?thesis
+    using entries inside
+    by (simp add: length_table_forms)
+qed
+
+/// The forms of an acyclic table give each node the form it has over them.
+lemma table_forms_consistent:
+  assumes ordered: acyclic terms
+    shows ∀j < Array.length (table_forms terms).
+      get (table_forms terms) j = Just (node_affine terms (table_forms terms) j)
+using extend_affines_consistent[OF ordered, of Array.empty (size terms)]
+by (simp add: table_forms.def affines.def)
+
+/// **An acyclic extension keeps the forms of a table's nodes.**
+theorem table_forms_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and below: k < size t
+    shows get (table_forms t') k = get (table_forms t) k
+proof -
+  have grown: size t ≤ size t'
+    using extended
+    by (simp add: extends.def)
+  have covered: size t ≤ Array.length (table_forms t)
+    by (simp add: length_table_forms)
+  have covered': size t ≤ Array.length (table_forms t')
+    using grown
+    by (simp add: length_table_forms)
+  have prefix: acyclic t
+    by (rule acyclic_prefix[OF extended ordered])
+  show ?thesis
+    by (rule consistent_forms_agree[OF extended ordered table_forms_consistent[OF prefix]
+      table_forms_consistent[OF ordered] covered covered' below])
+qed
+
+/// **An acyclic extension keeps the forms of a table's nodes**, read as a
+/// partial map: the forms of the table are a submap of the extension's.
+corollary table_forms_submap:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+    shows get (table_forms t) ⊆ₘ get (table_forms t')
+proof -
+  have get (table_forms t') k = Just x if read: get (table_forms t) k = Just x for k x
+  proof -
+    have k < size t
+      using get_some_below[OF read]
+      by (simp add: length_table_forms)
+    then show ?thesis
+      using read table_forms_extends[OF extended ordered]
+      by simp
+  qed
+  then show ?thesis
+    by (auto simp: submap.def)
+qed
+
+/// An acyclic extension keeps the form of every node of the table, as
+/// [`form_at`] reads it.
+corollary form_at_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and below: k < size t
+    shows form_at (table_forms t') k = form_at (table_forms t) k
+using table_forms_extends[OF extended ordered below]
+by (simp add: form_at.def)
+
+/// A node that asserts a constraint lies in the table: beyond it every
+/// position holds $\top$, which compares nothing.
+lemma comparison_inside:
+  assumes compared: comparison terms forms k = Just h
+    shows k < size terms
+proof (cases (k < size terms))
+  case True
+  then show ?thesis
+    by assumption
+next
+  case False
+  then have size terms ≤ k
+    by omega
+  then have node_at terms k = Node Truth [] Boolean
+    by (rule node_beyond)
+  then show ?thesis
+    using compared
+    by (simp add: comparison.def arguments_of.def operator_of.def)
+qed
+
+/// The constraint of a comparison stays the same over forms that keep
+/// every form given.
+lemma comparison_of_mono:
+  assumes below: forms ⊆ₘ forms'
+      and compared: comparison_of forms operation xs = Just h
+    shows comparison_of forms' operation xs = Just h
+using compared below
+by (induct forms operation xs rule: comparison_of.induct) (auto simp: submap.def)
+
+/// **The constraint of a comparison node stays the same over forms that
+/// keep every form given.**
+lemma comparison_mono:
+  assumes below: forms ⊆ₘ forms'
+      and compared: comparison terms forms k = Just h
+    shows comparison terms forms' k = Just h
+using compared comparison_of_mono[OF below]
+by (auto simp: comparison.def)
+
+/// The constraint of a literal stays the same over forms that keep every
+/// form given.
+lemma literal_comparison_mono:
+  assumes below: forms ⊆ₘ forms'
+      and compared: literal_comparison terms forms k polarity = Just h
+    shows literal_comparison terms forms' k polarity = Just h
+proof (cases (comparison terms forms k))
+  case Nothing
+  then show ?thesis
+    using compared
+    by (simp add: literal_comparison.def)
+next
+  case (Just c)
+  then show ?thesis
+    using compared comparison_mono[OF below Just]
+    by (simp add: literal_comparison.def)
+qed
+
+/// **The constraint that the negation of a literal asserts stays the same
+/// over forms that keep every form given.**
+lemma negated_comparison_mono:
+  assumes below: forms ⊆ₘ forms'
+      and compared: negated_comparison terms forms l = Just h
+    shows negated_comparison terms forms' l = Just h
+using compared literal_comparison_mono[OF below]
+by (cases l) auto
+
+/// **An acyclic extension keeps the constraint of a comparison node**: the
+/// node lies in the table, its arguments keep their sorts, and the forms
+/// of the extension keep those of the table.
+theorem comparison_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and compared: comparison t (get (table_forms t)) k = Just h
+    shows comparison t' (get (table_forms t')) k = Just h
+proof -
+  have position: k < size t
+    by (rule comparison_inside[OF compared])
+  have node: node_at t' k = node_at t k
+    using extended position
+    by (simp add: extends.def)
+  have sorts: sort_of t' a = sort_of t a if argument: a ∈ arguments_of t k for a
+    using extends_reads[OF extended acyclic_prefix_bound[OF extended ordered position argument]]
+    by blast
+  have comparison t (get (table_forms t')) k = Just h
+    by (rule comparison_mono[OF table_forms_submap[OF extended ordered] compared])
+  then show ?thesis
+    using node numeric_arguments_agree[OF sorts]
+    by (simp add: comparison.def arguments_of.def operator_of.def)
+qed
+
+/// **An acyclic extension keeps the constraint that the negation of a
+/// literal asserts.**
+theorem negated_comparison_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and compared: negated_comparison t (get (table_forms t)) l = Just h
+    shows negated_comparison t' (get (table_forms t')) l = Just h
+proof -
+  have literal: literal_comparison t' (get (table_forms t')) k positive = Just h
+      if before: literal_comparison t (get (table_forms t)) k positive = Just h
+      for k positive
+  proof (cases (comparison t (get (table_forms t)) k))
+    case Nothing
+    then show ?thesis
+      using before
+      by (simp add: literal_comparison.def)
+  next
+    case (Just c)
+    then show ?thesis
+      using before comparison_extends[OF extended ordered Just]
+      by (simp add: literal_comparison.def)
+  qed
+  show ?thesis
+    using compared literal
+    by (cases l) auto
+qed
+
+/// An extension keeps every integer leaf an integer leaf: a node of the
+/// table keeps its sort, and a position beyond it holds a Boolean node.
+lemma integral_leaf_extends:
+  assumes extended: extends t t'
+      and integral: integral_leaf t k = True
+    shows integral_leaf t' k = True
+proof (cases (k < size t))
+  case True
+  then show ?thesis
+    using extends_reads[OF extended True] integral
+    by (simp add: integral_leaf.def)
+next
+  case False
+  then have size t ≤ k
+    by omega
+  then show ?thesis
+    using node_beyond[of t k] integral
+    by (simp add: integral_leaf.def sort_of.def)
+qed
+
+/// The arithmetic nodes that a lemma may add.
+section Admitted nodes
+
+/// Whether the numeral `q` may stand at a node of the sort `s`: any value
+/// at the reals, and at the integers only an integer, whose code $(a, d)$
+/// in lowest terms, standing for $a / (d + 1)$, has $d = 0$.
+fun admitted_numeral : sort → ℚ → bool where
+  admitted_numeral Integer q =
+    let (_, d) = lowest_code q in d == 0 |
+  admitted_numeral Real _ = True |
+  admitted_numeral _ _ = False
+
+/// Whether every one of the nodes `xs` has the sort `s`.
+def all_of_sort : table → sort → list ℕ → bool where
+  all_of_sort terms s xs = allb (λa. sort_of terms a == s) xs
+
+/// Whether every node has a sort agrees in two tables that give the nodes
+/// the same sorts.
+lemma all_of_sort_agree:
+  assumes same: ∀a. a ∈ xs ⇒ sort_of t' a = sort_of t a
+    shows all_of_sort t' s xs = all_of_sort t s xs
+using same
+by (induct xs) (auto simp: all_of_sort.def)
+
+/// Whether a node of the sort `s` compares the nodes `xs`: whether it is
+/// Boolean and they are two terms of one numeric sort.
+fun comparable_arguments : table → sort → list ℕ → bool where
+  comparable_arguments terms s [a; b] =
+    s == Boolean && numeric (sort_of terms a) && sort_of terms a == sort_of terms b |
+  comparable_arguments _ _ _ = False
+
+/// Whether a node of the operator `o` and the sort `s` with the arguments
+/// `xs` is fixed by its arguments, as the arithmetic meaning of `o` fixes
+/// it: a comparison of two terms of one numeric sort; a sum, a product, a
+/// negation of one term or a difference of two or more terms, of numeric
+/// sort with its arguments at that sort; an integer term read as a real;
+/// the integer part of a real term, its floor; or a numeral of its sort.
+fun admitted_operator : table → operator → sort → list ℕ → bool where
+  admitted_operator _ (Numeral q) s [] = admitted_numeral s q |
+  admitted_operator terms Add s xs = numeric s && all_of_sort terms s xs |
+  admitted_operator terms Negate s [x] = numeric s && all_of_sort terms s [x] |
+  admitted_operator terms Subtract s (x # y # ys) =
+    numeric s && all_of_sort terms s (x # y # ys) |
+  admitted_operator terms Multiply s xs = numeric s && all_of_sort terms s xs |
+  admitted_operator terms ToReal s [x] = s == Real && sort_of terms x == Integer |
+  admitted_operator terms ToInteger s [x] = s == Integer && sort_of terms x == Real |
+  admitted_operator terms LessEqual s xs = comparable_arguments terms s xs |
+  admitted_operator terms Less s xs = comparable_arguments terms s xs |
+  admitted_operator terms GreaterEqual s xs = comparable_arguments terms s xs |
+  admitted_operator terms Greater s xs = comparable_arguments terms s xs |
+  admitted_operator _ _ _ _ = False
+
+/// Whether a node of the operator `o` and the sort `s` with the arguments
+/// `xs` is an integer quotient or remainder of two integers. Its arguments
+/// fix it only by a nonzero divisor, but it is an integer by any divisor.
+fun quotient_operator : table → operator → sort → list ℕ → bool where
+  quotient_operator terms IntegerDivide s [x; d] =
+    s == Integer && all_of_sort terms Integer [x; d] |
+  quotient_operator terms Modulo s [x; d] = s == Integer && all_of_sort terms Integer [x; d] |
+  quotient_operator _ _ _ _ = False
+
+/// Whether the node `t` is an arithmetic node that a lemma may add to a
+/// table: one whose value its arguments fix ([`admitted_operator`]), such
+/// as the integer part that the axioms of an integer test cite, or an
+/// integer quotient or remainder ([`quotient_operator`]), such as the
+/// quotient that the axiom of a remainder cites.
+def defined_arithmetic : table → ℕ → bool where
+  defined_arithmetic terms t =
+    let n = node_at terms t in
+    admitted_operator terms (operator n) (sort n) (arguments n) ||
+      quotient_operator terms (operator n) (sort n) (arguments n)
+
+/// The arithmetic nodes that fixed axioms determine.
+section Axiomatised nodes
+
+/// The value $k$ of the node `d` when it is a positive integer numeral of
+/// integer sort without arguments, the divisor of an integer quotient or
+/// remainder that the axioms determine: the arithmetic meaning fixes a
+/// numeral only when it has no arguments.
+def numeral_divisor : table → ℕ → maybe ℚ where
+  numeral_divisor terms d =
+    (case node_at terms d of
+       Node (Numeral k) [] Integer ⇒
+         (if admitted_numeral Integer k && 0 <? k then Just k else Nothing)
+     | _ ⇒ Nothing)
+
+/// Whether a node of the sort `s` with the arguments `x` and `d` is an
+/// integer quotient or remainder that the axioms determine: an integer
+/// node of an integer `x` by a positive integer numeral `d`
+/// ([`numeral_divisor`]).
+def integer_division : table → sort → ℕ → ℕ → bool where
+  integer_division terms s x d =
+    s == Integer && sort_of terms x == Integer &&
+      default False (Maybe.map (λ_. True) (numeral_divisor terms d))
+
+/// Whether the node `d` is a divisor term of the sort `s`: a node of that
+/// sort other than a positive integer numeral, by which the integer
+/// quotient has linear axioms ([`numeral_divisor`]), and other than a
+/// nonzero real numeral, by which the quotient of reals is affine. Each
+/// axiom of a quotient by such a divisor is a clause guarded by $d \le 0$,
+/// for the case $d > 0$, or by $d \ge 0$, for the case $d < 0$, and cites
+/// the product of $d$ with the quotient. The axioms fix the quotient
+/// wherever $d$ is not $0$. At $d = 0$ both guards hold, so every axiom
+/// holds whatever the quotient and remainder, which are left free.
+def term_divisor : table → sort → ℕ → bool where
+  term_divisor terms s d =
+    sort_of terms d == s &&
+      if s == Integer then default True (Maybe.map (λ_. False) (numeral_divisor terms d))
+      else (case node_at terms d of Node (Numeral k) [] _ ⇒ k == 0 | _ ⇒ True)
+
+/// Whether a node of the sort `s` with the arguments `x` and `d` is an
+/// integer quotient or remainder of an integer `x` by a divisor term `d`
+/// ([`term_divisor`]).
+def term_division : table → sort → ℕ → ℕ → bool where
+  term_division terms s x d =
+    s == Integer && sort_of terms x == Integer && term_divisor terms Integer d
+
+/// Whether a node of the operator `o` and the sort `s` with the arguments
+/// `xs` is an arithmetic node whose value fixed axioms determine: the
+/// quotient of two reals by a divisor term ([`term_divisor`]); an integer
+/// quotient or remainder by a positive integer numeral
+/// ([`integer_division`]) or by a divisor term ([`term_division`]); the
+/// absolute value of a term at its numeric sort; the integer part of a
+/// real; whether a real is an integer; or whether an integer is divisible
+/// by a positive natural.
+fun axiomatised_operator : table → operator → sort → list ℕ → bool where
+  axiomatised_operator terms Divide s [x; y] =
+    s == Real && sort_of terms x == Real && term_divisor terms Real y |
+  axiomatised_operator terms IntegerDivide s [x; d] =
+    integer_division terms s x d || term_division terms s x d |
+  axiomatised_operator terms Modulo s [x; d] =
+    integer_division terms s x d || term_division terms s x d |
+  axiomatised_operator terms Absolute s [x] = numeric s && sort_of terms x == s |
+  axiomatised_operator terms ToInteger s [x] = s == Integer && sort_of terms x == Real |
+  axiomatised_operator terms IsInteger s [x] = s == Boolean && sort_of terms x == Real |
+  axiomatised_operator terms (Divisible k) s [x] =
+    s == Boolean && sort_of terms x == Integer && 0 <? k |
+  axiomatised_operator _ _ _ _ = False
+
+/// Whether the node `t` is an arithmetic node whose value fixed axioms
+/// determine ([`axiomatised_operator`]).
+def axiomatised : table → ℕ → bool where
+  axiomatised terms t =
+    let n = node_at terms t in axiomatised_operator terms (operator n) (sort n) (arguments n)

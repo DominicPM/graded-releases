@@ -1,0 +1,410 @@
+/// Monomials: the products of non-constant arithmetic terms, which linear
+/// arithmetic reads as leaves, and the test that a model values each at
+/// the product of its factors.
+///
+/// [`theory@Logic.SMT.Linear.Terms`] reads a product as an affine form when
+/// at most one of its factors is not a numeral, and as a leaf otherwise. A
+/// [`product_monomial`] is such a leaf with exactly two factors that are not
+/// constants: the node $m$ of the product $c \cdot A \cdot B$, where $c$ is
+/// the product of the constant factors and $A$ and $B$ are the affine forms
+/// of the others ([`monomial_of`]). A square $x \cdot x$ has $A = B$, and a
+/// factor may be a monomial itself. A product of three or more non-constant
+/// factors $y_1, \ldots, y_k$ is the monomial $c \cdot A \cdot B$ with $A$ the
+/// form of $y_1$ and $B$ the leaf of its tail, the product of
+/// $y_2, \ldots, y_k$ ([`product_tail`]), at the position that a resolver
+/// of tails gives; the tail is a monomial in turn. The engine resolves a
+/// tail by a lookup in the table that it checks against the nodes, and a
+/// certificate validator by the positions that the certificate lists, so
+/// that the definition of a product never rests on the table's index
+/// ([`resolves_tails`]). A product whose arguments do not all
+/// have its numeric sort is not a monomial: certificates about a monomial
+/// add facts at one sort.
+///
+/// Linear arithmetic gives $m$ a variable of its own, so its models value
+/// $m$ independently of $A$ and $B$; every linear conflict about $m$ holds
+/// of the product as well. A model of the linear constraints is a model of
+/// the products exactly when it values every monomial at
+/// $c \cdot \llbracket A \rrbracket \cdot \llbracket B \rrbracket$
+/// ([`monomials_hold`]).
+///
+/// An acyclic extension of the table keeps every monomial, given a resolver
+/// in the extension that keeps the tails resolved
+/// ([`monomial_of_extends`]).
+theory Logic.SMT.Nonlinear.Monomials where
+
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Equality
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Map
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.Linear.Terms
+open import Logic.SMT.Terms.Extension
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Monomials of a term table.
+section Monomials
+
+/// A product $c \cdot A \cdot B$ of two non-constant terms, at a leaf node.
+structure product_monomial = ProductMonomial
+  /// The product node $m$.
+  product_node : ℕ,
+  /// The product $c$ of the constant factors.
+  factor_scale : ℚ,
+  /// The affine form $A$ of the first non-constant factor.
+  left_factor : affine,
+  /// The affine form $B$ of the second non-constant factor.
+  right_factor : affine
+
+/// The product of the constants among the forms of the arguments `xs` of
+/// a product, and the arguments whose forms are not constants, in order:
+/// nothing when `forms` lacks the form of an argument.
+fun split_arguments : (ℕ ⇀ affine) → list ℕ → maybe (ℚ × list ℕ) where
+  split_arguments _ [] = Just (1, []) |
+  split_arguments forms (x # xs) =
+    Maybe.bind (forms x)
+      (λu. Maybe.map
+         (λ(c, rest).
+            case u of
+              Affine [] d ⇒ (d ⋅ c, rest)
+            | _ ⇒ (c, x # rest))
+         (split_arguments forms xs))
+
+/// The product of the constant factors and the non-constant arguments of
+/// the node `t`, when it is a product of numeric sort whose arguments have
+/// its sort.
+def product_arguments : table → (ℕ ⇀ affine) → ℕ → maybe (ℚ × list ℕ) where
+  product_arguments terms forms t =
+    let n = node_at terms t in
+    if operator n == Multiply && numeric (sort n) && all_of_sort terms (sort n) (arguments n) then
+      split_arguments forms (arguments n)
+    else Nothing
+
+/// The tail of a product of the sort `s` with the non-constant arguments
+/// `ys`, when there are three or more: the product of all but the first.
+fun tail_node : sort → list ℕ → maybe node where
+  tail_node s (_ # y # z # more) = Just (Node Multiply (y # z # more) s) |
+  tail_node _ _ = Nothing
+
+/// The tail of the node `t` when it is a product of three or more
+/// non-constant factors: the product of its non-constant arguments after
+/// the first, at its sort.
+def product_tail : table → (ℕ ⇀ affine) → ℕ → maybe node where
+  product_tail terms forms t =
+    Maybe.bind (product_arguments terms forms t) (λ(_, ys). tail_node (sort_of terms t) ys)
+
+/// The monomial of the product node `t` with the scale `c` and the
+/// non-constant arguments `ys`: their two forms, or the form of the first
+/// and that of the tail at the position that the resolver `tail_at` gives
+/// the tail's node; nothing when it gives none, or `forms` lacks a form.
+fun factor_monomial :
+    (node → maybe ℕ) → table → (ℕ ⇀ affine) → ℕ → ℚ → list ℕ → maybe product_monomial where
+  factor_monomial _ _ forms t c [x; y] =
+    Maybe.bind (forms x) (λu. Maybe.map (ProductMonomial t c u) (forms y)) |
+  factor_monomial tail_at terms forms t c (x # y # z # more) =
+    Maybe.bind (tail_at (Node Multiply (y # z # more) (sort_of terms t)))
+      (λp. Maybe.bind (forms x) (λu. Maybe.map (ProductMonomial t c u) (forms p))) |
+  factor_monomial _ _ _ _ _ _ = Nothing
+
+/// The monomial of the node `t`, given the forms `forms` of the nodes of
+/// the table and the resolver `tail_at` of tails: a product of numeric sort
+/// whose arguments have its sort, with two non-constant arguments, or with
+/// three or more and its tail resolved ([`product_tail`]).
+def monomial_of : (node → maybe ℕ) → table → (ℕ ⇀ affine) → ℕ → maybe product_monomial where
+  monomial_of tail_at terms forms t =
+    Maybe.bind (product_arguments terms forms t)
+      (λ(c, ys). factor_monomial tail_at terms forms t c ys)
+
+/// Whether the resolver `tail_at` answers only positions at which the
+/// table `t` holds the node asked. A product's definition is sound for every
+/// such resolver: a lookup in the table that is checked against the nodes
+/// is one ([`checked_lookup_resolves`]), whatever the table's index says.
+def resolves_tails : table → (node → maybe ℕ) → prop where
+  resolves_tails t tail_at = ∀n k. tail_at n = Just k ⇒ node_at t k = n
+
+/// A lookup checked against the nodes resolves tails.
+lemma checked_lookup_resolves:
+  shows resolves_tails t (checked_lookup t)
+using checked_lookup_node
+by (auto simp: resolves_tails.def)
+
+/// The factors of a monomial: the forms of its two non-constant
+/// arguments, or the form of the first and that of the resolved node of
+/// the product of the others.
+lemma factor_monomial_cases:
+  assumes factored: factor_monomial tail_at t forms m c ys = Just (ProductMonomial n c' u w)
+    shows n = m ∧ c' = c ∧
+      ((∃a b. ys = [a; b] ∧ forms a = Just u ∧ forms b = Just w) ∨
+       ∃a y z more p. ys = a # y # z # more ∧
+         tail_at (Node Multiply (y # z # more) (sort_of t m)) = Just p ∧
+         forms a = Just u ∧ forms p = Just w)
+using factored
+by (induct tail_at t forms m c ys rule: factor_monomial.induct) auto
+
+/// Whether the node `t` is the product node of one of the monomials `ms`.
+def has_monomial : list product_monomial → ℕ → bool where
+  has_monomial ms t = anyb (λm. product_node m == t) ms
+
+/// Extensions of the table.
+section Extensions
+
+/// The non-constant arguments of a product are among its arguments.
+lemma split_arguments_members:
+  assumes split: split_arguments forms xs = Just (c, ys)
+      and member: a ∈ ys
+    shows a ∈ xs
+using split member
+proof (induct xs arbitrary: c ys)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons x rest k zs)
+  obtain u where form: forms x = Just u
+    using Cons.prems(1)
+    by (cases (forms x)) auto
+  obtain c' ys' where later: split_arguments forms rest = Just (c', ys')
+    using Cons.prems(1) form
+    by (cases (split_arguments forms rest)) auto
+  obtain p d where shape: u = Affine p d
+    by (cases u) auto
+  have zs = ys' ∨ zs = x # ys'
+    using Cons.prems(1) form later shape
+    by (cases p) auto
+  then show ?case
+    using Cons.IH later Cons.prems(2)
+    by auto
+qed
+
+/// Splitting the arguments of a product gives the same split over forms
+/// that keep every form given.
+lemma split_arguments_mono:
+  assumes below: forms ⊆ₘ forms'
+      and split: split_arguments forms xs = Just r
+    shows split_arguments forms' xs = Just r
+using split
+proof (induct xs arbitrary: r)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons x rest result)
+  obtain u where form: forms x = Just u
+    using Cons.prems
+    by (cases (forms x)) auto
+  obtain r' where later: split_arguments forms rest = Just r'
+    using Cons.prems form
+    by (cases (split_arguments forms rest)) auto
+  have forms' x = Just u
+    using below form
+    by (auto simp: submap.def)
+  then show ?case
+    using Cons.prems form later Cons.IH[OF later]
+    by simp
+qed
+
+/// A node read as a product lies in the table: beyond it every position
+/// holds $\top$.
+lemma product_arguments_inside:
+  assumes read: product_arguments terms forms m = Just r
+    shows m < size terms
+proof (cases (m < size terms))
+  case True
+  then show ?thesis
+    by assumption
+next
+  case False
+  then have size terms ≤ m
+    by omega
+  then have node_at terms m = Node Truth [] Boolean
+    by (rule node_beyond)
+  then show ?thesis
+    using read
+    by (simp add: product_arguments.def)
+qed
+
+/// A product node is read the same in a table that holds it and gives its
+/// arguments the same sorts, over forms that keep every form given.
+lemma product_arguments_refines:
+  assumes node: node_at t' m = node_at t m
+      and sorts: ∀a. a ∈ arguments_of t m ⇒ sort_of t' a = sort_of t a
+      and below: forms ⊆ₘ forms'
+      and read: product_arguments t forms m = Just r
+    shows product_arguments t' forms' m = Just r
+proof (cases (operator (node_at t m) == Multiply && numeric (sort (node_at t m)) &&
+    all_of_sort t (sort (node_at t m)) (arguments (node_at t m))))
+  case True
+  have split_arguments forms (arguments (node_at t m)) = Just r
+    using read True
+    by (simp add: product_arguments.def)
+  then have split_arguments forms' (arguments (node_at t m)) = Just r
+    by (rule split_arguments_mono[OF below])
+  then show ?thesis
+    using True node all_of_sort_agree[OF sorts]
+    by (simp add: product_arguments.def arguments_of.def)
+next
+  case False
+  then show ?thesis
+    using read
+    by (simp add: product_arguments.def)
+qed
+
+/// **A product node is read the same over forms that keep every form
+/// given.**
+corollary product_arguments_mono:
+  assumes below: forms ⊆ₘ forms'
+      and read: product_arguments t forms m = Just r
+    shows product_arguments t forms' m = Just r
+proof -
+  have node: node_at t m = node_at t m
+    by simp
+  have sorts: ∀a. a ∈ arguments_of t m ⇒ sort_of t a = sort_of t a
+    by simp
+  show ?thesis
+    by (rule product_arguments_refines[OF node sorts below read])
+qed
+
+/// **An acyclic extension keeps the reading of a product node**: the node
+/// lies in the table, its arguments, which precede it, keep their sorts,
+/// and the forms of the extension keep those of the table.
+theorem product_arguments_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and read: product_arguments t (get (table_forms t)) m = Just r
+    shows product_arguments t' (get (table_forms t')) m = Just r
+proof -
+  have position: m < size t
+    by (rule product_arguments_inside[OF read])
+  have node: node_at t' m = node_at t m
+    using extended position
+    by (simp add: extends.def)
+  have sorts: ∀a. a ∈ arguments_of t m ⇒ sort_of t' a = sort_of t a
+    using extends_reads[OF extended] acyclic_prefix_bound[OF extended ordered position]
+    by blast
+  show ?thesis
+    by (rule product_arguments_refines[OF node sorts table_forms_submap[OF extended ordered] read])
+qed
+
+/// A resolved tail lies in the table: it holds a product node there.
+lemma resolved_tail_inside:
+  assumes resolved: resolves_tails t tail_at
+      and found: tail_at (Node Multiply ys s) = Just k
+    shows k < size t
+proof (cases (k < size t))
+  case True
+  then show ?thesis
+    by assumption
+next
+  case False
+  then have size t ≤ k
+    by omega
+  then have node_at t k = Node Truth [] Boolean
+    by (rule node_beyond)
+  moreover have node_at t k = Node Multiply ys s
+    using resolved found
+    by (auto simp: resolves_tails.def)
+  ultimately show ?thesis
+    by simp
+qed
+
+/// A monomial is read the same in a table that holds its product node and
+/// gives its arguments the same sorts, over forms that keep every form
+/// given and with a resolver that keeps every tail resolved.
+lemma monomial_of_refines:
+  assumes node: node_at t' m = node_at t m
+      and sorts: ∀a. a ∈ arguments_of t m ⇒ sort_of t' a = sort_of t a
+      and below: forms ⊆ₘ forms'
+      and kept: ∀ys s k. tail_at (Node Multiply ys s) = Just k ⇒ tail_at' (Node Multiply ys s) = Just k
+      and found: monomial_of tail_at t forms m = Just monomial
+    shows monomial_of tail_at' t' forms' m = Just monomial
+proof -
+  obtain n c u w where parts: monomial = ProductMonomial n c u w
+    by (cases monomial) auto
+  obtain c0 ys where read: product_arguments t forms m = Just (c0, ys)
+                 and factored: factor_monomial tail_at t forms m c0 ys = Just (ProductMonomial n c u w)
+    using found parts
+    by (cases (product_arguments t forms m)) (auto simp: monomial_of.def)
+  have sort: sort_of t' m = sort_of t m
+    using node
+    by (simp add: sort_of.def)
+  have form: forms' a = Just x if given: forms a = Just x for a x
+    using below given
+    by (auto simp: submap.def)
+  have shape: n = m ∧ c = c0 ∧
+      ((∃a b. ys = [a; b] ∧ forms a = Just u ∧ forms b = Just w) ∨
+       ∃a y z more p. ys = a # y # z # more ∧
+         tail_at (Node Multiply (y # z # more) (sort_of t m)) = Just p ∧
+         forms a = Just u ∧ forms p = Just w)
+    by (rule factor_monomial_cases[OF factored])
+  have factor_monomial tail_at' t' forms' m c0 ys = Just (ProductMonomial n c u w)
+    using shape form kept sort
+    by auto
+  then show ?thesis
+    using product_arguments_refines[OF node sorts below read] parts
+    by (simp add: monomial_of.def)
+qed
+
+/// **A monomial is read the same over forms that keep every form given**,
+/// with a resolver that keeps every tail resolved.
+corollary monomial_of_mono:
+  assumes below: forms ⊆ₘ forms'
+      and kept: ∀ys s k. tail_at (Node Multiply ys s) = Just k ⇒ tail_at' (Node Multiply ys s) = Just k
+      and found: monomial_of tail_at t forms m = Just monomial
+    shows monomial_of tail_at' t forms' m = Just monomial
+proof -
+  have node: node_at t m = node_at t m
+    by simp
+  have sorts: ∀a. a ∈ arguments_of t m ⇒ sort_of t a = sort_of t a
+    by simp
+  show ?thesis
+    by (rule monomial_of_refines[OF node sorts below kept found])
+qed
+
+/// **An acyclic extension keeps every monomial** of the table, read with a
+/// resolver in the extension that resolves every product tail as the
+/// table's resolver does.
+theorem monomial_of_extends:
+  assumes extended: extends t t'
+      and ordered: acyclic t'
+      and kept: ∀ys s k. tail_at (Node Multiply ys s) = Just k ⇒ tail_at' (Node Multiply ys s) = Just k
+      and found: monomial_of tail_at t (get (table_forms t)) m = Just monomial
+    shows monomial_of tail_at' t' (get (table_forms t')) m = Just monomial
+proof -
+  obtain r where read: product_arguments t (get (table_forms t)) m = Just r
+    using found
+    by (cases (product_arguments t (get (table_forms t)) m)) (auto simp: monomial_of.def)
+  have position: m < size t
+    by (rule product_arguments_inside[OF read])
+  have node: node_at t' m = node_at t m
+    using extended position
+    by (simp add: extends.def)
+  have sorts: ∀a. a ∈ arguments_of t m ⇒ sort_of t' a = sort_of t a
+    using extends_reads[OF extended] acyclic_prefix_bound[OF extended ordered position]
+    by blast
+  show ?thesis
+    by (rule monomial_of_refines[OF node sorts table_forms_submap[OF extended ordered] kept found])
+qed
+
+/// Models of monomials.
+section Models
+
+/// Whether a valuation of affine forms values the monomial `m` at the
+/// product of its factors: $\llbracket m \rrbracket = c \cdot
+/// \llbracket A \rrbracket \cdot \llbracket B \rrbracket$.
+def monomial_holds : (affine → ℚ) → product_monomial → bool where
+  monomial_holds value m =
+    (value (leaf_form (product_node m)) ==
+       factor_scale m ⋅ value (left_factor m) ⋅ value (right_factor m))
+
+/// Whether a valuation of affine forms values every monomial of a list at
+/// the product of its factors.
+def monomials_hold : (affine → ℚ) → list product_monomial → bool where
+  monomials_hold value ms = allb (monomial_holds value) ms

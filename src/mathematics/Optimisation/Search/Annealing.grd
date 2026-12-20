@@ -1,0 +1,432 @@
+/// Simulated annealing, and walks that keep the best state they meet.
+///
+/// Annealing proposes a change of the current state and decides by an acceptance
+/// test whether to make it. Changes that raise the cost are sometimes accepted, so
+/// the walk can leave a local minimum, and its last state need not be its best.
+/// [`best_visited`] therefore remembers the best state of any walk while making it:
+/// the state returned was met ([`best_visited_member`]) and no state met, the start
+/// included, costs less ([`best_visited_least`]). [`anneal`] is annealing with this
+/// memory, and [`anneal_best`] holds for every proposal and every acceptance test.
+///
+/// The Metropolis rule used by Kirkpatrick, Gelatt and Vecchi
+/// (*Optimization by simulated annealing*, 1983) accepts a cost increase
+/// $k$ with probability $e^{-k/T}$ at temperature $T$. For natural costs,
+/// [`metropolis_accept`] takes a factor $q$ representing $e^{-1/T}$ and
+/// compares a supplied draw with $q^k$. This avoids evaluating an
+/// exponential. For draws in $[0,1)$, a factor of zero rules out all
+/// increases ([`metropolis_accept_zero`]) and a factor of one accepts every
+/// proposal. Squaring $q$ corresponds to halving $T$.
+///
+/// [`threshold_accept`] implements the deterministic rule of Dueck and
+/// Scheuer (*Threshold accepting*, 1990). It allows increases up to a
+/// specified amount.
+///
+/// [`random_steps`] supplies proposal generators and acceptance draws. In a
+/// linearly ordered field the draws are multiples of $2^{-64}$ in $[0,1)$.
+/// Even for ideal uniform words, this limits the precision of acceptance
+/// probabilities. The results here concern the states visited in a given
+/// run. They give no convergence or approximation guarantee.
+theory Optimisation.Search.Annealing where
+
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Cast as NaturalCast
+open import Arithmetic.Natural.Cast.Order
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Index
+open import Data.Maybe.Basic
+import Data.Random.Basic as Random
+open import Function.Basic
+open import Order.Linear
+
+/// Walks that keep the best state.
+section Best states
+
+/// The states met by the walk that takes one step for each draw, from the start
+/// to the last state.
+fun visited : (α → ρ → α) → α → list ρ → list α where
+  visited step state [] = [state] |
+  visited step state (draw # rest) = state # visited step (step state draw) rest
+
+/// The walk from a state with the best state met so far. A later state replaces
+/// the best only if it costs strictly less.
+fun best_from : decidable_order β ⇒ (α → β) → (α → ρ → α) → α → α → list ρ → α where
+  best_from cost step best state [] = best |
+  best_from cost step best state (draw # rest) =
+    let following = step state draw in
+      best_from cost step (if cost following <? cost best then following else best) following rest
+
+/// A state of least cost among those met by the walk from a start.
+def best_visited : decidable_order β ⇒ (α → β) → (α → ρ → α) → α → list ρ → α where
+  best_visited cost step start draws = best_from cost step start start draws
+
+/// The start is met.
+lemma visited_start [simp]:
+  shows state ∈ visited step state draws
+by (cases draws) auto
+
+/// The state returned is the best given or one met later.
+lemma best_from_member:
+  fixes β : {decidable_order}
+    and cost : α → β
+    and step : α → ρ → α
+  shows best_from cost step best state draws = best ∨ best_from cost step best state draws ∈ visited step state draws
+proof (induct draws arbitrary: best state)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons draw rest earlier current)
+  let ?following = step current draw
+  show ?case
+    using Cons.IH[of earlier ?following] Cons.IH[of ?following ?following]
+    by (cases (cost ?following <? cost earlier)) (auto simp: let_in.def)
+qed
+
+/// The state returned costs no more than the best given or any state met, if the
+/// best given costs no more than the first of them.
+lemma best_from_least:
+    fixes β : {decidable_order}
+      and cost : α → β
+      and step : α → ρ → α
+  assumes first: cost best ≤ cost state
+    shows cost (best_from cost step best state draws) ≤ cost best ∧
+      ∀other. other ∈ visited step state draws ⇒ cost (best_from cost step best state draws) ≤ cost other
+using first
+proof (induct draws arbitrary: best state)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons draw rest earlier current)
+  let ?following = step current draw
+  show ?case
+  proof (cases (cost ?following <? cost earlier))
+    case True
+    have cheaper: cost ?following ≤ cost earlier
+      using True
+      by (simp add: less_le)
+    have bound: cost (best_from cost step ?following ?following rest) ≤ cost ?following ∧
+        ∀other. other ∈ visited step ?following rest ⇒
+          cost (best_from cost step ?following ?following rest) ≤ cost other
+      by (rule Cons.IH; simp)
+    show ?thesis
+      using bound cheaper Cons.prems
+      by (auto simp: let_in.def True intro: le_trans)
+  next
+    case False
+    have kept: cost earlier ≤ cost ?following
+      using False
+      by simp
+    show ?thesis
+      using Cons.IH[OF kept] Cons.prems
+      by (auto simp: let_in.def False intro: le_trans)
+  qed
+qed
+
+/// The best state was met by the walk.
+theorem best_visited_member:
+  fixes β : {decidable_order}
+    and cost : α → β
+    and step : α → ρ → α
+  shows best_visited cost step start draws ∈ visited step start draws
+using best_from_member[of cost step start start draws]
+by (auto simp: best_visited.def)
+
+/// **No state met by the walk costs less than the best one.**
+theorem best_visited_least:
+    fixes β : {decidable_order}
+      and cost : α → β
+      and step : α → ρ → α
+  assumes met: state ∈ visited step start draws
+    shows cost (best_visited cost step start draws) ≤ cost state
+using best_from_least[where cost = cost and best = start and state = start and step = step and draws = draws] met
+by (simp add: best_visited.def)
+
+/// A property of the start that every step keeps holds of every state met.
+lemma visited_invariant:
+    fixes step : α → ρ → α
+  assumes initial: P start
+      and kept: ∀x draw. P x ⇒ P (step x draw)
+      and met: state ∈ visited step start draws
+    shows P state
+using initial met
+proof (induct draws arbitrary: start)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons draw rest current)
+  then show ?case
+    using kept
+    by auto
+qed
+
+/// A property of the start that every step keeps holds of the best state.
+lemma best_visited_invariant:
+    fixes β : {decidable_order}
+      and cost : α → β
+      and step : α → ρ → α
+  assumes initial: P start
+      and kept: ∀x draw. P x ⇒ P (step x draw)
+    shows P (best_visited cost step start draws)
+by (rule visited_invariant[OF initial kept best_visited_member])
+
+/// Proposals and acceptance tests.
+section Annealing
+
+/// One step of annealing: propose a state from the current one and a draw, and
+/// move there if the test accepts the change from the current cost to the
+/// proposed one.
+fun annealing_step : (α → β) → (α → ρ → α) → (τ → β → β → bool) → α → ρ × τ → α where
+  annealing_step cost propose accept state (draw, test) =
+    let candidate = propose state draw in
+      if accept test (cost state) (cost candidate) then candidate else state
+
+/// The same step on a state kept with its cost, so that only the proposed state's
+/// cost is computed.
+fun scored_step : (α → β) → (α → ρ → α) → (τ → β → β → bool) → α × β → ρ × τ → α × β where
+  scored_step cost propose accept (state, value) (draw, test) =
+    let candidate = propose state draw in
+      let proposed = cost candidate in
+        if accept test value proposed then (candidate, proposed) else (state, value)
+
+/// Annealing from a start: one step for each supplied pair of a draw for the
+/// proposal and the data of the acceptance test. The result is the best state met
+/// and its cost. The cost of each proposed state is computed once.
+def anneal : decidable_order β ⇒
+    (α → β) → (α → ρ → α) → (τ → β → β → bool) → α → list (ρ × τ) → α × β where
+  anneal cost propose accept start steps =
+    best_visited snd (scored_step cost propose accept) (start, cost start) steps
+
+/// Keeping costs with the states does not change the states met.
+lemma visited_scored_step:
+  fixes cost : α → β
+  shows visited (scored_step cost propose accept) (start, cost start) steps =
+    [(state, cost state) | state ← visited (annealing_step cost propose accept) start steps]
+proof (induct steps arbitrary: start)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons first rest current)
+  obtain draw test where parts: first = (draw, test)
+    by (cases first) auto
+  show ?case
+    using Cons.IH
+    by (cases (accept test (cost current) (cost (propose current draw)))) (auto simp: parts let_in.def)
+qed
+
+/// **Annealing returns the best state it met, with its cost.** This holds for
+/// every way of proposing states and every acceptance test.
+theorem anneal_best:
+    fixes β : {decidable_order}
+      and cost : α → β
+      and propose : α → ρ → α
+      and accept : τ → β → β → bool
+  assumes result: anneal cost propose accept start steps = (state, value)
+    shows value = cost state ∧ state ∈ visited (annealing_step cost propose accept) start steps ∧
+      ∀other. other ∈ visited (annealing_step cost propose accept) start steps ⇒ cost state ≤ cost other
+proof -
+  let ?step = scored_step cost propose accept
+  have best: best_visited snd ?step (start, cost start) steps = (state, value)
+    using result
+    by (simp add: anneal.def)
+  have (state, value) ∈ visited ?step (start, cost start) steps
+    using best_visited_member[of snd ?step (start, cost start) steps]
+    by (simp only: best)
+  then have met: value = cost state ∧ state ∈ visited (annealing_step cost propose accept) start steps
+    by (auto simp: visited_scored_step list.member_map)
+  have least: cost state ≤ cost other
+      if member: other ∈ visited (annealing_step cost propose accept) start steps for other
+  proof -
+    have (other, cost other) ∈ visited ?step (start, cost start) steps
+      using member
+      by (auto simp: visited_scored_step list.member_map)
+    then have snd (best_visited snd ?step (start, cost start) steps) ≤ snd (other, cost other)
+      by (rule best_visited_least)
+    then show ?thesis
+      using met
+      by (simp add: best)
+  qed
+  show ?thesis
+    using met least
+    by blast
+qed
+
+/// The result costs no more than the start.
+corollary anneal_start:
+    fixes β : {decidable_order}
+      and cost : α → β
+      and propose : α → ρ → α
+      and accept : τ → β → β → bool
+  assumes result: anneal cost propose accept start steps = (state, value)
+    shows value ≤ cost start
+using anneal_best[OF result] visited_start[of start (annealing_step cost propose accept) steps]
+by auto
+
+/// Acceptance tests with exact arithmetic.
+section Acceptance
+
+/// Threshold accepting: accept a change unless it raises the cost by more than
+/// the allowance.
+def threshold_accept : (decidable_order β, plus β) ⇒ β → β → β → bool where
+  threshold_accept allowance value proposed = proposed ≤? value + allowance
+
+/// The Metropolis rule for natural costs: accept a rise of the cost by $k$ when the
+/// uniform draw is below $q^k$ for the factor $q$, which stands for $e^{-1/T}$ at
+/// temperature $T$. The truncated subtraction gives $k = 0$ when the cost does not
+/// rise.
+fun metropolis_accept : (decidable_order γ, one γ, times γ) ⇒ γ × γ → ℕ → ℕ → bool where
+  metropolis_accept (uniform, factor) value proposed = uniform <? factor ^ (proposed - value)
+
+/// A draw below one accepts every change that does not raise the cost.
+lemma metropolis_accept_improvement:
+    fixes γ : {decidable_order, one, times}
+      and uniform factor : γ
+  assumes below: uniform < 1
+      and improves: proposed ≤ value
+    shows metropolis_accept (uniform, factor) value proposed = True
+proof -
+  have proposed - value = 0
+    using improves
+    by omega
+  then show ?thesis
+    using below
+    by simp
+qed
+
+/// For a draw in $[0,1)$, factor zero accepts exactly the proposals that
+/// do not raise the cost.
+lemma metropolis_accept_zero:
+    fixes γ : {decidable_order, semiring}
+      and uniform : γ
+  assumes nonnegative: 0 ≤ uniform
+      and below: uniform < 1
+    shows metropolis_accept (uniform, 0) value proposed = True ⇔ proposed ≤ value
+proof (cases (proposed ≤? value))
+  case True
+  then show ?thesis
+    using metropolis_accept_improvement[OF below, where proposed = proposed and value = value and factor = 0]
+    by simp
+next
+  case False
+  have worse: ¬proposed ≤ value
+    using False
+    by (simp add: not_le_iff)
+  then have proposed - value ≠ 0
+    by omega
+  then obtain k where rise: proposed - value = Suc k
+    by (cases (proposed - value)) auto
+  have rejected: ¬uniform < 0
+    using nonnegative
+    by (simp add: not_less_iff)
+  show ?thesis
+    by (simp add: rise rejected worse)
+qed
+
+/// The balance of the Metropolis rule: the weight $q^a$ of a state of cost $a$ times
+/// the bound for moving from cost $a$ to $b$ is the same with $a$ and $b$ exchanged.
+lemma metropolis_balance:
+  fixes γ : {multiplicative_monoid}
+    and factor : γ
+    and a b : ℕ
+  shows factor ^ a ⋅ factor ^ (b - a) = factor ^ b ⋅ factor ^ (a - b)
+proof -
+  have larger: a + (b - a) = b + (a - b)
+    by omega
+  have factor ^ a ⋅ factor ^ (b - a) = factor ^ (a + (b - a))
+    by (simp only: power_add)
+  also have ... = factor ^ b ⋅ factor ^ (a - b)
+    by (simp only: larger power_add)
+  finally show ?thesis
+    by (exact this)
+qed
+
+/// Draws from the library's generator.
+section Drawing the steps
+
+/// A neighbour of a state chosen by one draw of a generator, or the state itself
+/// if it has none. The generator is data here: annealing steps are supplied with
+/// the generator to draw from.
+def random_neighbour : (α → list α) → α → Random.generator → α where
+  random_neighbour neighbours state source =
+    let others = neighbours state in default state (nth others (fst (Random.below source (length others))))
+
+/// The choice is a neighbour of the state or the state itself.
+lemma random_neighbour_member:
+  fixes neighbours : α → list α
+  shows random_neighbour neighbours state source = state ∨
+    random_neighbour neighbours state source ∈ neighbours state
+by (cases (nth (neighbours state) (fst (Random.below source (length (neighbours state))))))
+  (auto simp: random_neighbour.def let_in.def dest: nth_member_bound)
+
+context includes NaturalCast.Notation where
+
+  /// For each schedule factor, supply the generator state for the proposal
+  /// and use the next word after the first for the acceptance test. Divide
+  /// that word by $2^{64}$ to obtain a draw in $[0,1)$ over a linearly
+  /// ordered field.
+  fun random_steps : field γ ⇒ Random.generator → list γ → list (Random.generator × γ × γ) where
+    random_steps source [] = [] |
+    random_steps source (factor # rest) =
+      let (_, second) = Random.next source in
+        let (uniform, third) = Random.next second in
+          (source, ↑uniform / ↑Random.word_bound, factor) # random_steps third rest
+
+  /// There is one step for each factor.
+  lemma length_random_steps [simp]:
+    fixes γ : {field}
+      and factors : list γ
+    shows length (random_steps source factors) = length factors
+  by (induct factors arbitrary: source) (auto simp: let_in.def Random.next.def)
+
+  /// Every uniform draw is at least zero and below one.
+  lemma random_steps_uniform:
+      fixes γ : {linear_ordered_field}
+        and factors : list γ
+    assumes listed: (origin, uniform, factor) ∈ random_steps source factors
+      shows 0 ≤ uniform ∧ uniform < 1
+  using listed
+  proof (induct factors arbitrary: source)
+    case Nil
+    then show ?case
+      by simp
+  next
+    case (Cons head rest current)
+    let ?second = snd (Random.next current)
+    let ?draw = fst (Random.next ?second)
+    have small: fst (Random.next ?second) < Random.word_bound
+      by (rule Random.next_below)
+    have nonzero: 0 < Random.word_bound
+      using small
+      by omega
+    have scale: (0 : γ) < ↑Random.word_bound
+      by (rule cast_positive[OF nonzero])
+    have below: (↑?draw : γ) / ↑Random.word_bound < 1
+      by (simp only: fraction_less_iff[OF scale] multiplicative_monoid.left_one;
+        rule cast_strictly_monotone[OF small])
+    have unit: (0 : γ) ≤ ↑?draw / ↑Random.word_bound ∧ (↑?draw : γ) / ↑Random.word_bound < 1
+      using below divide_nonneg[OF cast_nonnegative less_le[OF scale]]
+      by blast
+    have (origin, uniform, factor) = (current, ↑?draw / ↑Random.word_bound, head) ∨
+        (origin, uniform, factor) ∈ random_steps (snd (Random.next ?second)) rest
+      using Cons.prems
+      by (simp add: let_in.def Random.next.def)
+    then show ?case
+      using unit Cons.IH
+      by auto
+  qed
+end

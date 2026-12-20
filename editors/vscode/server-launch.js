@@ -1,0 +1,198 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+/** A setting with ${workspaceFolder} replaced by the workspace directory. */
+function expand(value, workspace) {
+  return String(value ?? '').trim().replaceAll('${workspaceFolder}', workspace);
+}
+
+/** A command name stays for PATH lookup; a relative path resolves against the workspace. */
+function resolveCommand(value, workspace) {
+  const command = expand(value, workspace);
+  return !path.isAbsolute(command) && /[/\\]/.test(command) ? path.resolve(workspace, command) : command;
+}
+
+/**
+ * Prefer a workspace build or its nearest enclosing Dune project's build,
+ * and otherwise graded_lsp on PATH. Only when no build is found are the
+ * places looked in passed to [trace], since that is when they explain
+ * something.
+ */
+function serverCommand(configured, workspace, trace = () => {}) {
+  if (expand(configured, workspace)) return resolveCommand(configured, workspace);
+  const attempts = [];
+  for (let directory = path.resolve(workspace); ; directory = path.dirname(directory)) {
+    const project = fs.existsSync(path.join(directory, 'dune-project'));
+    if (directory === path.resolve(workspace) || project) {
+      const built = path.join(directory, '_build', 'default', 'bin', 'graded_lsp.exe');
+      try {
+        fs.accessSync(built, fs.constants.X_OK);
+        if (fs.statSync(built).isFile()) return built;
+        attempts.push(`${built}: not a file`);
+      } catch (error) { attempts.push(`${built}: ${error.message}`); }
+    }
+    if (project || path.dirname(directory) === directory) break;
+  }
+  for (const attempt of attempts) trace(`Server discovery: ${attempt}`);
+  return 'graded_lsp';
+}
+
+/**
+ * The executable a command runs: a path as it is, and a bare name as found
+ * on [environment]'s PATH, with Windows' executable extensions; undefined
+ * when there is none.
+ */
+function executablePath(command, environment = process.env, platform = process.platform) {
+  const executable = file => {
+    try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch (_) { return false; }
+  };
+  if (/[/\\]/.test(command)) return executable(command) ? command : undefined;
+  const windows = platform === 'win32';
+  const search = (windows ? environment.Path ?? environment.PATH : environment.PATH) ?? '';
+  const extensions = windows ? ['', ...(environment.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';')] : [''];
+  for (const directory of search.split(windows ? ';' : ':').filter(Boolean)) {
+    for (const extension of extensions) {
+      const file = path.join(directory, command + extension);
+      if (executable(file)) return file;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The server a workspace runs, resolved from its settings once, so that
+ * launching and Show Setup Diagnostics report the same paths. [get] reads
+ * one setting with a fallback, as a VS Code configuration does.
+ */
+function serverSettings(get, workspace, trace = () => {}) {
+  const sdk = expand(get('mlSdk', ''), workspace);
+  const cache = expand(get('artefactCache', ''), workspace);
+  return {
+    configured: get('serverPath', ''),
+    jobs: get('jobs', 0),
+    memoryLimit: get('memoryLimit', null),
+    artefacts: get('artefacts', 'cache'),
+    artefactCache: cache ? path.resolve(workspace, cache) : undefined,
+    command: serverCommand(get('serverPath', ''), workspace, trace),
+    root: path.resolve(workspace, expand(get('theoryRoot', '.'), workspace) || '.'),
+    ocamlc: resolveCommand(get('ocamlc', ''), workspace) || undefined,
+    sdk: sdk ? path.resolve(workspace, sdk) : undefined
+  };
+}
+
+/** The resolved server settings of a workspace [folder], read through VS Code's API. */
+function folderSettings(vscode, folder, trace) {
+  const config = vscode.workspace.getConfiguration('graded', folder.uri);
+  return serverSettings((name, fallback) => config.get(name, fallback), folder.uri.fsPath, trace);
+}
+
+/** The server's command-line arguments for resolved settings. */
+function serverArguments(settings) {
+  const args = ['--root', settings.root];
+  if (settings.ocamlc) args.push('--ocamlc', settings.ocamlc);
+  if (!Number.isSafeInteger(settings.jobs) || settings.jobs < 0) {
+    throw new Error(`The setting graded.jobs is ${JSON.stringify(settings.jobs)}, but it must be a nonnegative integer (0 uses the available CPU domains).`);
+  }
+  if (settings.jobs > 0) args.push('--jobs', String(settings.jobs));
+  if (settings.memoryLimit != null) {
+    if (!Number.isSafeInteger(settings.memoryLimit) || settings.memoryLimit < 0) {
+      throw new Error(`The setting graded.memoryLimit is ${JSON.stringify(settings.memoryLimit)}, but it must be a nonnegative integer in MiB or null (0 sets no budget).`);
+    }
+    args.push('--memory-limit', String(settings.memoryLimit));
+  }
+  const mode = settings.artefacts ?? 'cache';
+  if (!['off', 'cache', 'verify'].includes(mode)) {
+    throw new Error(`The setting graded.artefacts is ${JSON.stringify(mode)}, but it must be cache, off or verify.`);
+  }
+  if (settings.sdk) args.push('--ml-sdk', settings.sdk);
+  // The server's own default is the cache, so the editor always states its mode.
+  // Without a configured directory the server keeps its default store, in the
+  // project containing the theory root, wherever the workspace folder is.
+  args.push('--artefacts', mode);
+  if (mode !== 'off' && settings.artefactCache) args.push('--artefact-cache', settings.artefactCache);
+  return args;
+}
+
+/** Include the attempted executable and an actionable remedy in startup failures. */
+function startupFailure(command, error) {
+  const detail = error.message || String(error);
+  const remedy = /ENOENT/.test(detail)
+    ? 'Build Graded with dune build @all in its checkout, or set graded.serverPath to the built executable.'
+    : 'Check the Graded output channel and graded.serverPath.';
+  return `Could not start Graded server "${command}". ${detail}\n${remedy} Then run Graded: Restart Server.`;
+}
+
+/**
+ * A server that started but speaks another version of the proof protocol,
+ * with the remedy for whichever of the two is older.
+ */
+function protocolMismatch(command, version, expected) {
+  const spoken = Number.isSafeInteger(version) ? `proof protocol ${version}` : 'no proof protocol';
+  const remedy = Number.isSafeInteger(version) && version > expected
+    ? 'The extension is older than the server: build it with make editor-package in the Graded checkout, install '
+      + 'editors/vscode/graded-theories.vsix with Extensions: Install from VSIX, then reload the window.'
+    : 'The server is older than the extension: rebuild it with dune build @all in its checkout, then run Graded: Restart Server.';
+  return `The Graded server "${command}" speaks ${spoken}, but this extension requires proof protocol ${expected}. ${remedy}`;
+}
+
+/**
+ * Restart a crashed server at most [limit] times within [window]
+ * milliseconds; [restart] records a crash and answers whether to restart.
+ */
+function restartPolicy(limit = 4, window = 3 * 60 * 1000, now = Date.now) {
+  const crashes = [];
+  return {
+    limit, window,
+    restart() {
+      crashes.push(now());
+      if (crashes.length <= limit) return true;
+      if (crashes.at(-1) - crashes[0] <= window) return false;
+      crashes.shift();
+      return true;
+    }
+  };
+}
+
+/**
+ * What Show Setup Diagnostics says about a workspace [folder]'s server,
+ * line by line: the settings it starts with, [state], what its session says
+ * of it, and [protocolVersion], the proof protocol this extension speaks.
+ * [runtime] comes from the current server's initialisation response.
+ */
+function setupDiagnostics(vscode, folder, state, protocolVersion, runtime) {
+  const settings = folderSettings(vscode, folder);
+  // The executable that runs, which for a bare name is the one PATH finds.
+  const { command } = settings;
+  const found = executablePath(command);
+  const server = found === command ? command : found ? `${command}, found at ${found}`
+    : `${command}, which ${/[/\\]/.test(command) ? 'is not an executable file' : 'is not on PATH'}`;
+  let launched;
+  try { launched = serverArguments(settings).join(' '); } catch (error) { launched = error.message; }
+  const active = [];
+  if (typeof runtime?.build === 'string' && /^[0-9a-f]{64}$/.test(runtime.build)) active.push(`Running build: ${runtime.build}`);
+  if (typeof runtime?.frontendIdentity === 'string' && /^[0-9a-f]{64}$/.test(runtime.frontendIdentity)) active.push(`Running frontend: ${runtime.frontendIdentity}`);
+  if (runtime?.proofCache === null) active.push('Running proof cache: inactive');
+  else if (typeof runtime?.proofCache === 'string') active.push(`Running proof cache: ${JSON.stringify(runtime.proofCache)}`);
+  return [
+    `Workspace: ${folder.uri.fsPath}`,
+    `Server: ${server}`,
+    `Server arguments: ${launched}`,
+    `Server state: ${state}`,
+    ...active,
+    `Proof protocol: this extension speaks ${protocolVersion}`,
+    `Theory root: ${settings.root}`,
+    `OCaml compiler: ${settings.ocamlc || 'the one that built the worker SDK'}`,
+    `Theory checks: ${settings.jobs === 0 ? 'automatic (available CPU domains)' : settings.jobs}`,
+    `Shared major-heap budget: ${settings.memoryLimit == null ? 'GRADED_MEMORY_LIMIT_MB, otherwise none' : settings.memoryLimit === 0 ? 'disabled' : `${settings.memoryLimit} MiB`}`,
+    `Proof artefacts: ${settings.artefacts}`,
+    `Proof cache: ${settings.artefactCache || 'the server default'}${settings.artefacts === 'off' ? ' (inactive)' : ''}`,
+    `Worker SDK: ${settings.sdk || 'beside the server executable'}`,
+    'A theory Demo.Example must be Demo/Example.grd beneath the theory root.',
+    'Run Graded: Restart Server after changing these settings.'
+  ];
+}
+
+module.exports = { serverCommand, executablePath, serverSettings, folderSettings, serverArguments, startupFailure, protocolMismatch, restartPolicy,
+  setupDiagnostics };

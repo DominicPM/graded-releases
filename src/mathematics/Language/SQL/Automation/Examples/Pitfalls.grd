@@ -1,0 +1,171 @@
+/// Plausible rewrites that change a query's result, refuted by the method
+/// `sql_refutation`.
+///
+/// Each example states that two queries over the order-processing schema
+/// [`Language.SQL.Automation.Examples.Schemas.Sales.sales`] are not equivalent:
+/// the second is a rewrite that looks sound, and in some cases is sound
+/// under extra assumptions, but differs on some instance. The method finds
+/// such an instance by evaluating the two queries on small instances of the
+/// schema, built from sample values and the queries' constants
+/// ([`theory@Language.SQL.Algebra.Equivalence.Decision.Refutation`]),
+/// so each refutation is checked by computation alone.
+///
+/// The separating instances are an empty correlated subquery (the COUNT bug
+/// of decorrelation), a NULL in the column a `NOT IN` compares, a customer
+/// without orders under a `LEFT JOIN` whose filter accepts NULL, a line
+/// item failing the condition of a `LEFT JOIN`, a value in both summands of
+/// a union, a row duplicated beside one row of every other table (a
+/// grouping moved past a join without a key, a redundant table dropped
+/// without `DISTINCT`, and `EXCEPT ALL` for an anti-join), two line items
+/// of one order made equal under `DISTINCT` by a projection dropping their
+/// key, a row a subtraction removes from the wrong summand, and a total at
+/// the end of a range.
+theory Language.SQL.Automation.Examples.Pitfalls where
+
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Basic
+open import Algebra.Semiring
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Discrete
+open import Arithmetic.Integer.Order
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Language.SQL.Algebra.Equivalence.Basic
+open import Language.SQL.Algebra.Syntax
+open import Language.SQL.Automation.Examples.Schemas.Sales
+open import Language.SQL.Automation.Method
+open import Language.SQL.Value.Basic
+open import Logic.Propositional.ThreeValued
+
+/// NULLs and missing partners.
+section Nulls and missing partners
+
+context includes QueryEquivalence SQLNotation where
+  /// The customers with fewer than two orders, written in SQL with a
+  /// correlated subquery `(SELECT COUNT(*) FROM Orders o WHERE o.customer =
+  /// c.customer) < 2`. Decorrelated correctly, the counts per customer are
+  /// joined with a `LEFT JOIN` and a missing count read as zero. Joining
+  /// them with an inner join instead, the rewrite of Kim's 1982 unnesting
+  /// algorithm, loses every customer without orders: there `COUNT(*)` is
+  /// zero, but the grouping has no row to join.
+  example count_bug:
+    shows ¬((SELECT $0 FROM TABLE Customers LEFT JOIN (SELECT COUNT(*) FROM TABLE Orders GROUP BY $1) ON $0 = $3
+        WITH 2 NULLS WHERE COALESCE($4, 0) < 2) ≡[sales]
+      (SELECT $0 FROM TABLE Customers JOIN (SELECT COUNT(*) FROM TABLE Orders GROUP BY $1) ON $0 = $3 WHERE $4 < 2))
+  by sql_refutation
+
+  /// The orders whose total is not the balance of any customer of region 1.
+  /// With `NOT IN`, a customer of the region with an unknown balance makes
+  /// every comparison unknown, and no order qualifies; with `NOT EXISTS`
+  /// that customer never matches, and every order does. The subquery joins
+  /// customers to their nations, so the NULL is found through a join.
+  example not_in_through_join:
+    shows ¬((SELECT $0 FROM TABLE Orders NULL AWARE ANTI JOIN
+          (SELECT $2 FROM TABLE Customers JOIN TABLE Nations ON $1 = $3 WHERE $4 = 1) ON $2 = $3) ≡[sales]
+      (SELECT $0 FROM TABLE Orders LEFT ANTI JOIN
+          (SELECT $2 FROM TABLE Customers JOIN TABLE Nations ON $1 = $3 WHERE $4 = 1) ON $2 = $3))
+  by sql_refutation
+
+  /// A `LEFT JOIN` may become an inner join when the filter above it
+  /// rejects the NULLs it pads with. `COALESCE($5, 0) < 100` does not: a
+  /// customer without orders is padded with a NULL total, read as zero and
+  /// kept by the outer join, while the inner join drops the customer.
+  example outer_join_filter_accepts_null:
+    shows ¬((SELECT $0, $5 FROM TABLE Customers LEFT JOIN TABLE Orders ON $0 = $4 WITH 3 NULLS
+        WHERE COALESCE($5, 0) < 100) ≡[sales]
+      (SELECT $0, $5 FROM TABLE Customers JOIN TABLE Orders ON $0 = $4 WHERE COALESCE($5, 0) < 100))
+  by sql_refutation
+
+  /// A condition on the left table in the `ON` clause of a `LEFT JOIN` is
+  /// not a `WHERE` condition: a line item failing it finds no order but is
+  /// still kept, padded with NULLs. Under an inner join the condition could
+  /// move onto the line items; under the outer join it only decides which
+  /// line items are matched with their order.
+  example outer_join_condition_is_not_a_filter:
+    shows ¬((SELECT $0, $1 FROM TABLE LineItems LEFT JOIN TABLE Orders ON $0 = $4 AND 5 < $2 WITH 3 NULLS)
+      ≡[sales] (SELECT $0, $1 FROM TABLE LineItems WHERE 5 < $2))
+  by sql_refutation
+end
+
+/// Duplicates.
+section Duplicates
+
+context includes QueryEquivalence SQLNotation where
+  /// `DISTINCT` over a `UNION ALL` is not the `UNION ALL` of the two
+  /// `DISTINCT` queries: an order with a total between 50 and 100 puts its
+  /// customer in both summands, and only the first query removes the second
+  /// copy.
+  example distinct_through_union_all:
+    shows ¬((SELECT DISTINCT * FROM
+          ((SELECT $1 FROM TABLE Orders WHERE $2 < 100) UNION ALL (SELECT $1 FROM TABLE Orders WHERE 50 < $2)))
+        ≡[sales]
+      ((SELECT DISTINCT $1 FROM TABLE Orders WHERE $2 < 100) UNION ALL
+        (SELECT DISTINCT $1 FROM TABLE Orders WHERE 50 < $2)))
+  by sql_refutation
+
+  /// `DISTINCT` is redundant over a join to a primary key only while the
+  /// projection keeps the key of the left table. Projected onto the order
+  /// and its total, two line items of the same order give the same row, and
+  /// `DISTINCT` removes one.
+  example distinct_through_join_without_left_key:
+    shows ¬((SELECT DISTINCT $0, $6 FROM TABLE LineItems JOIN TABLE Orders ON $0 = $4) ≡[sales]
+      (SELECT $0, $6 FROM TABLE LineItems JOIN TABLE Orders ON $0 = $4))
+  by sql_refutation
+
+  /// Totalling each customer's orders before joining the customers, rather
+  /// than after, is sound only when the customer key is unique. A customer
+  /// listed twice with one order doubles the total in the first query, while
+  /// the second joins the single total to each copy and returns it twice.
+  example grouping_before_join_without_key:
+    shows ¬((SELECT SUM($5) FROM TABLE Customers JOIN TABLE Orders ON $0 = $4 GROUP BY $0) ≡[sales]
+      (SELECT $0, $1 FROM (SELECT SUM($2) FROM TABLE Orders GROUP BY $1) JOIN TABLE Customers ON $0 = $2))
+  by sql_refutation
+
+  /// Dropping the second copy of `Orders` from a join with the orders of the
+  /// same customer is sound only under `DISTINCT`, as in
+  /// [`theory@Language.SQL.Automation.Examples.Minimisation`]: in bags, a
+  /// customer with a duplicated order appears once for each pair of the
+  /// order's copies.
+  example duplicate_join_in_bags:
+    shows ¬((SELECT $0 FROM TABLE Customers CROSS JOIN TABLE Orders CROSS JOIN TABLE Orders WHERE $0 = $4 AND $0 = $7)
+        ≡[sales]
+      (SELECT $0 FROM TABLE Customers JOIN TABLE Orders ON $0 = $4))
+  by sql_refutation
+
+  /// The customers without orders, by subtracting the ordering customers
+  /// with `EXCEPT ALL` and by an anti-join: a customer listed twice with one
+  /// order keeps one copy under the subtraction and none under the
+  /// anti-join.
+  example except_all_for_anti_join:
+    shows ¬(((SELECT $0 FROM TABLE Customers) EXCEPT ALL (SELECT $1 FROM TABLE Orders)) ≡[sales]
+      (SELECT $0 FROM TABLE Customers LEFT ANTI JOIN TABLE Orders ON $0 = $4))
+  by sql_refutation
+
+  /// `EXCEPT ALL` does not reassociate with `UNION ALL`: subtracting the
+  /// customers of small orders from a union subtracts them from either
+  /// summand, but subtracting them from the second summand alone leaves the
+  /// first untouched. One order below 50 tells them apart.
+  example except_all_reassociated:
+    shows ¬(((SELECT $1 FROM TABLE Orders) UNION ALL (SELECT $0 FROM TABLE Customers) EXCEPT ALL
+          (SELECT $1 FROM TABLE Orders WHERE $2 < 50)) ≡[sales]
+      ((SELECT $1 FROM TABLE Orders) UNION ALL
+        ((SELECT $0 FROM TABLE Customers) EXCEPT ALL (SELECT $1 FROM TABLE Orders WHERE $2 < 50))))
+  by sql_refutation
+end
+
+/// Ranges.
+section Ranges
+
+context includes QueryEquivalence SQLNotation where
+  /// `BETWEEN 10 AND 20` includes both ends, so a half-open range differs
+  /// on an order whose total is exactly 20.
+  example between_is_closed:
+    shows ¬((SELECT $0 FROM TABLE Orders WHERE 10 ≤ $2 AND $2 < 20) ≡[sales]
+      (SELECT $0 FROM TABLE Orders WHERE 10 ≤ $2 AND $2 ≤ 20))
+  by sql_refutation
+end

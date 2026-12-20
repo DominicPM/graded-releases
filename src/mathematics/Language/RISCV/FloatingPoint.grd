@@ -1,0 +1,761 @@
+/// RISC-V floating-point comparisons, conversions and exception flags.
+///
+/// The Sail SoftFloat interface returns the five exception bits alongside the
+/// comparison result. A NaN makes the comparison false. A signalling NaN
+/// raises invalid for every comparison, and a quiet NaN raises invalid for
+/// the signalling forms of less-than and less-than-or-equal.
+///
+/// Addition, subtraction, multiplication, division and fused multiply-add
+/// round the exact results [`exact_sum`], [`exact_product`] and
+/// [`exact_quotient`] once, encoding an infinity or the canonical NaN; the
+/// invalid and divide-by-zero flags are computed here from the operands and
+/// those exact results.
+theory Language.RISCV.FloatingPoint where
+
+open import Algebra.Field.Basic
+open import Algebra.Group.Basic
+open import Algebra.Semiring
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Integer.Division
+open import Arithmetic.Integer.Equality
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Floor
+import Data.BFloat.Narrowing as BFloat
+import Data.BFloat.Type as BFloatType
+open import Data.Boolean.Basic
+open import Data.Boolean.Equality
+open import Data.Float.Arithmetic
+open import Data.Float.Binary.Basic
+open import Data.Float.Binary.Value
+open import Data.Float.Comparison
+open import Data.Float.Fields
+open import Data.Float.Format
+open import Data.Float.Quantisation
+open import Data.Float.Rounding
+open import Data.Float.Type
+open import Data.Float.Value
+open import Data.Float.Widening
+open import Data.Float.Zero
+open import Data.Maybe.Basic
+open import Data.Word.Order
+open import Data.Word.Ring
+open import Data.Word.Signed
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Order.Comparison
+open import Order.Linear
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// Whether the operand is encoded as a signalling NaN.
+def signals_nan : float_format α ⇒ float α → bool where
+  signals_nan value =
+    (case classification value of FloatingSignallingNaN ⇒ True | _ ⇒ False)
+
+/// An ordered comparison returns no flags and tests its selected outcomes.
+/// For an unordered comparison, bit 4 records invalid when the operation
+/// signals on all NaNs or either operand is a signalling NaN.
+def floating_comparison : float_format α ⇒
+  bool → (floating_order → bool) → word α → word α → word 5 × bool where
+  floating_comparison signalling accepts left right =
+    (let first = mk_float left in
+     let second = mk_float right in
+     let order = compare_float first second in
+     case order of
+       FloatUnordered ⇒ (if signalling || signals_nan first || signals_nan second then 0b10000 else 0, False) |
+       _ ⇒ (0, accepts order))
+
+/// Equality signals invalid only for a signalling NaN.
+def floating_equal : float_format α ⇒ word α → word α → word 5 × bool where
+  floating_equal = floating_comparison False
+    (λorder. case order of FloatEqual ⇒ True | _ ⇒ False)
+
+/// Less-than signals invalid for either kind of NaN.
+def floating_less : float_format α ⇒ word α → word α → word 5 × bool where
+  floating_less = floating_comparison True
+    (λorder. case order of FloatLess ⇒ True | _ ⇒ False)
+
+/// Quiet less-than signals invalid only for a signalling NaN.
+def floating_less_quiet : float_format α ⇒ word α → word α → word 5 × bool where
+  floating_less_quiet = floating_comparison False
+    (λorder. case order of FloatLess ⇒ True | _ ⇒ False)
+
+/// Less-than-or-equal signals invalid for either kind of NaN.
+def floating_less_equal : float_format α ⇒ word α → word α → word 5 × bool where
+  floating_less_equal = floating_comparison True
+    (λorder. case order of (FloatLess | FloatEqual) ⇒ True | _ ⇒ False)
+
+/// Quiet less-than-or-equal signals invalid only for a signalling NaN.
+def floating_less_equal_quiet : float_format α ⇒ word α → word α → word 5 × bool where
+  floating_less_equal_quiet = floating_comparison False
+    (λorder. case order of (FloatLess | FloatEqual) ⇒ True | _ ⇒ False)
+
+/// The positive canonical quiet NaN of the selected IEEE format.
+def canonical_nan_bits : float_format α ⇒ word α where
+  canonical_nan_bits =
+    let e = maximum_exponent (exponent_width (univ : set α)) in
+    let f = 2 ^ (fraction_width (univ : set α) - 1) in
+    encoding (from_fields False e f : float α)
+
+/// Convert the special values common to widening and narrowing. NaNs
+/// become the positive canonical NaN, with invalid set for a signalling
+/// input. Infinity and both zeros retain their signs.
+def floating_format_conversion : (float_format α, float_format β) ⇒
+  (float α → word 5 × word β) → word α → word 5 × word β where
+  floating_format_conversion convert_finite input =
+    (let source = mk_float input in
+     let target_exponent_width = exponent_width (univ : set β) in
+     let special_exponent = maximum_exponent target_exponent_width in
+     case classification source of
+       FloatingSignallingNaN ⇒ (0b10000, canonical_nan_bits) |
+       FloatingQuietNaN ⇒ (0, canonical_nan_bits) |
+       FloatingInfinity ⇒ (0, encoding (from_fields (negative source) special_exponent 0 : float β)) |
+       FloatingZero ⇒ (0, encoding (from_fields (negative source) 0 0 : float β)) |
+       _ ⇒ convert_finite source)
+
+/// Widen into a format that represents every nonzero finite input as a
+/// normal. The finite result is exact and retains the source sign.
+def floating_widen : (float_format α, float_format β) ⇒ word α → word 5 × word β where
+  floating_widen = floating_format_conversion (λsource. (0, encoding (widen_finite source : float β)))
+
+/// Binary16 to binary32 is exact, independently of the supplied rounding mode.
+def widen_f16_to_f32 : word 3 → word 16 → word 5 × word 32 where
+  widen_f16_to_f32 mode input = floating_widen input
+
+/// Binary16 to binary64 is exact, independently of the supplied rounding mode.
+def widen_f16_to_f64 : word 3 → word 16 → word 5 × word 64 where
+  widen_f16_to_f64 mode input = floating_widen input
+
+/// Binary32 to binary64 is exact, independently of the supplied rounding mode.
+def widen_f32_to_f64 : word 3 → word 32 → word 5 × word 64 where
+  widen_f32_to_f64 mode input = floating_widen input
+
+/// Widening binary16 preserves negative zero and negative infinity.
+example widen_f16_special_values:
+  shows widen_f16_to_f32 0 0x8000 = (0, 0x80000000) ∧
+    widen_f16_to_f64 0 0xFC00 = (0, 0xFFF0000000000000)
+by (compute add: widen_f16_to_f32.def widen_f16_to_f64.def floating_widen.def floating_format_conversion.def canonical_nan_bits.def
+  widen_finite.def from_fields.def encode_fields.def classification.def negative.def
+  exponent.def Data.Float.Fields.fraction.def classify_encoding.def sign_field.def exponent_field.def
+  fraction_field.def maximum_exponent.def exponent_bias.def width.def)
+
+/// A signalling binary32 NaN widens to the canonical binary64 NaN with invalid set.
+example widen_f32_signalling_nan:
+  shows widen_f32_to_f64 0 0x7F800001 = (0b10000, 0x7FF8000000000000)
+by (compute add: widen_f32_to_f64.def floating_widen.def floating_format_conversion.def canonical_nan_bits.def from_fields.def encode_fields.def
+  classification.def classify_encoding.def quiet_field.def sign_field.def exponent_field.def
+  fraction_field.def maximum_exponent.def width.def)
+
+/// Widening keeps a normal significand and normalises a subnormal exactly.
+example widen_finite_encodings:
+  shows widen_f16_to_f32 0 0x3E00 = (0, 0x3FC00000) ∧
+    widen_f32_to_f64 0 0x00000001 = (0, 0x36A0000000000000)
+by (compute add: widen_f16_to_f32.def widen_f32_to_f64.def floating_widen.def floating_format_conversion.def canonical_nan_bits.def
+  widen_finite.def from_fields.def encode_fields.def classification.def negative.def
+  exponent.def Data.Float.Fields.fraction.def classify_encoding.def sign_field.def exponent_field.def
+  fraction_field.def maximum_exponent.def exponent_bias.def width.def)
+
+/// Convert a floating-point operand to a signed or unsigned integer at
+/// the destination word width. Check the range after rounding. Invalid
+/// results saturate at the appropriate endpoint, including the maximum
+/// for either kind of NaN. An in-range result reports inexact precisely
+/// when it differs from the input's rational value.
+def floating_integer_conversion : (float_format α, dimension β) ⇒
+  bool → (ℚ → ℤ) → word α → word 5 × word β where
+  floating_integer_conversion signed_result round input =
+    (let source = mk_float input in
+     let width = dimension_of (univ : set β) in
+     let limit = (of_nat (2 ^ if signed_result then width - 1 else width) : ℤ) in
+     let minimum = if signed_result then -limit else 0 in
+     let maximum = limit - 1 in
+     case value source of
+       Just exact ⇒
+         let rounded = round exact in
+         if rounded <? minimum then (0b10000, of_int minimum)
+         else if maximum <? rounded then (0b10000, of_int maximum)
+         else (if of_int rounded == exact then 0 else 1, of_int rounded) |
+       Nothing ⇒
+         (case classification source of
+            FloatingInfinity ⇒ (0b10000, of_int (if negative source then minimum else maximum)) |
+            _ ⇒ (0b10000, of_int maximum)))
+
+/// Convert using a named IEEE rounding direction.
+def floating_to_integer : (float_format α, dimension β) ⇒
+  bool → rounding_direction → word α → word 5 × word β where
+  floating_to_integer signed_result direction input =
+    floating_integer_conversion signed_result (round_integer direction) input
+
+/// Unsigned conversion tests the rounded integer before choosing the flags.
+example floating_to_unsigned_negative_fraction:
+  shows (floating_to_integer False NearestEven (0xB400 : word 16) : word 5 × word 32) = (1, 0) ∧
+        (floating_to_integer False TowardsNegative (0xB400 : word 16) : word 5 × word 32) = (0b10000, 0)
+by (compute add: floating_to_integer.def floating_integer_conversion.def value.def binary_value.def binary_rational.def
+  binary_magnitude.def integer_significand.def effective_exponent.def exponent_bias.def
+  classify_encoding.def exponent_field.def fraction_field.def sign_field.def maximum_exponent.def
+  round_integer.def ceiling_by_division.def floor_by_division.spec)
+
+/// Negative infinity saturates at the signed minimum, and NaN at the maximum.
+example floating_to_signed_invalid:
+  shows (floating_to_integer True NearestEven (0xFC00 : word 16) : word 5 × word 32) =
+          (0b10000, 0x80000000) ∧
+        (floating_to_integer True NearestEven (0x7E00 : word 16) : word 5 × word 32) =
+          (0b10000, 0x7FFFFFFF)
+by (compute add: floating_to_integer.def floating_integer_conversion.def value.def binary_value.def classification.def negative.def
+  classify_encoding.def sign_field.def exponent_field.def fraction_field.def maximum_exponent.def
+  quiet_field.def)
+
+/// Decode the SoftFloat conversion ABI. Codes 5 and 7 use the
+/// library's truncating path. Code 6 uses its integer round-to-odd
+/// path, which floors before setting the low bit of an inexact result.
+def softfloat_round_integer : word 3 → ℚ → ℤ where
+  softfloat_round_integer mode input =
+    (case mode of
+       0 ⇒ round_integer NearestEven input |
+       2 ⇒ round_integer TowardsNegative input |
+       3 ⇒ round_integer TowardsPositive input |
+       4 ⇒ round_integer NearestAway input |
+       6 ⇒
+         let below = round_integer TowardsNegative input in
+         if of_int below == input || below mod 2 ≠? 0 then below else below + 1 |
+       _ ⇒ round_integer TowardsZero input)
+
+/// Use the rounding code passed to the Sail SoftFloat external, then
+/// produce the exception flags and integer word.
+def softfloat_to_integer : (float_format α, dimension β) ⇒
+  bool → word 3 → word α → word 5 × word β where
+  softfloat_to_integer signed_result mode input =
+    floating_integer_conversion signed_result (softfloat_round_integer mode) input
+
+/// SoftFloat mode six rounds the signed value to an odd integer.
+example softfloat_integer_odd:
+  shows (softfloat_to_integer True 6 (0xC100 : word 16) : word 5 × word 32) = (1, 0xFFFFFFFD) ∧
+        (softfloat_to_integer False 6 (0xB400 : word 16) : word 5 × word 32) = (0b10000, 0)
+by (compute add: softfloat_to_integer.def softfloat_round_integer.def floating_integer_conversion.def
+  value.def binary_value.def binary_rational.def binary_magnitude.def integer_significand.def
+  effective_exponent.def exponent_bias.def classify_encoding.def exponent_field.def fraction_field.def
+  sign_field.def maximum_exponent.def round_integer.def ceiling_by_division.def floor_by_division.spec)
+
+/// Convert binary16 to a signed 32-bit integer using the SoftFloat ABI.
+def convert_f16_to_i32 : word 3 → word 16 → word 5 × word 32 where
+  convert_f16_to_i32 = softfloat_to_integer True
+
+/// Convert binary16 to an unsigned 32-bit integer using the SoftFloat ABI.
+def convert_f16_to_ui32 : word 3 → word 16 → word 5 × word 32 where
+  convert_f16_to_ui32 = softfloat_to_integer False
+
+/// Convert binary16 to a signed 64-bit integer using the SoftFloat ABI.
+def convert_f16_to_i64 : word 3 → word 16 → word 5 × word 64 where
+  convert_f16_to_i64 = softfloat_to_integer True
+
+/// Convert binary16 to an unsigned 64-bit integer using the SoftFloat ABI.
+def convert_f16_to_ui64 : word 3 → word 16 → word 5 × word 64 where
+  convert_f16_to_ui64 = softfloat_to_integer False
+
+/// Convert binary32 to a signed 32-bit integer using the SoftFloat ABI.
+def convert_f32_to_i32 : word 3 → word 32 → word 5 × word 32 where
+  convert_f32_to_i32 = softfloat_to_integer True
+
+/// Convert binary32 to an unsigned 32-bit integer using the SoftFloat ABI.
+def convert_f32_to_ui32 : word 3 → word 32 → word 5 × word 32 where
+  convert_f32_to_ui32 = softfloat_to_integer False
+
+/// Convert binary32 to a signed 64-bit integer using the SoftFloat ABI.
+def convert_f32_to_i64 : word 3 → word 32 → word 5 × word 64 where
+  convert_f32_to_i64 = softfloat_to_integer True
+
+/// Convert binary32 to an unsigned 64-bit integer using the SoftFloat ABI.
+def convert_f32_to_ui64 : word 3 → word 32 → word 5 × word 64 where
+  convert_f32_to_ui64 = softfloat_to_integer False
+
+/// Convert binary64 to a signed 32-bit integer using the SoftFloat ABI.
+def convert_f64_to_i32 : word 3 → word 64 → word 5 × word 32 where
+  convert_f64_to_i32 = softfloat_to_integer True
+
+/// Convert binary64 to an unsigned 32-bit integer using the SoftFloat ABI.
+def convert_f64_to_ui32 : word 3 → word 64 → word 5 × word 32 where
+  convert_f64_to_ui32 = softfloat_to_integer False
+
+/// Convert binary64 to a signed 64-bit integer using the SoftFloat ABI.
+def convert_f64_to_i64 : word 3 → word 64 → word 5 × word 64 where
+  convert_f64_to_i64 = softfloat_to_integer True
+
+/// Convert binary64 to an unsigned 64-bit integer using the SoftFloat ABI.
+def convert_f64_to_ui64 : word 3 → word 64 → word 5 × word 64 where
+  convert_f64_to_ui64 = softfloat_to_integer False
+
+/// Interpret the SoftFloat rounding code for a floating-point result.
+def softfloat_quantisation_rule : word 3 → quantisation_rule where
+  softfloat_quantisation_rule mode =
+    (case mode of
+       0 ⇒ RoundIEEE NearestEven |
+       2 ⇒ RoundIEEE TowardsNegative |
+       3 ⇒ RoundIEEE TowardsPositive |
+       4 ⇒ RoundIEEE NearestAway |
+       6 ⇒ RoundOdd |
+       _ ⇒ RoundIEEE TowardsZero)
+
+/// Encode overflow, underflow and inexactness in the RISC-V flag word.
+def quantisation_flags : bool → bool → bool → word 5 where
+  quantisation_flags overflow underflow inexact =
+    (if overflow then 0b00100 else 0) +
+      (if underflow then 0b00010 else 0) + if inexact then 1 else 0
+
+/// Return the encoded result and its RISC-V quantisation flags.
+def quantisation_result : float_format α ⇒ quantisation α → word 5 × word α where
+  quantisation_result result =
+    case result of
+      Quantised number overflow underflow inexact ⇒
+        (quantisation_flags overflow underflow inexact, encoding number)
+
+/// Round the signed or unsigned integer value to the destination format.
+/// An integer zero becomes a positive floating-point zero.
+def softfloat_from_integer : (dimension α, float_format β) ⇒
+  bool → word 3 → word α → word 5 × word β where
+  softfloat_from_integer signed_source mode input =
+    let integer = if signed_source then signed input else of_nat (unsigned input) in
+    quantisation_result (quantise_rational (softfloat_quantisation_rule mode) False (of_int integer))
+
+/// Signed and unsigned interpretation of the same bits differ.
+/// Directed rounding can return the largest finite magnitude on overflow.
+example softfloat_from_integer_binary16:
+  shows (softfloat_from_integer True 0 (0xFFFFF7FF : word 32) : word 5 × word 16) =
+          (1, 0xE800) ∧
+        (softfloat_from_integer False 0 (0xFFFFF7FF : word 32) : word 5 × word 16) =
+          (5, 0x7C00) ∧
+        (softfloat_from_integer False 1 (65536 : word 32) : word 5 × word 16) =
+          (5, 0x7BFF)
+by (compute add: softfloat_from_integer.def signed.def quantisation_result.def quantisation_flags.def
+  softfloat_quantisation_rule.def quantise_rational.def quantise_magnitude.def
+  comparison.def greatest_admitted_code.simps
+  binary_magnitude.def integer_significand.def effective_exponent.def exponent_bias.def
+  exponent_field.def fraction_field.def maximum_exponent.def from_fields.def encode_fields.def width.def)
+
+/// Convert a signed 32-bit integer to binary16 using the SoftFloat ABI.
+def convert_i32_to_f16 : word 3 → word 32 → word 5 × word 16 where
+  convert_i32_to_f16 = softfloat_from_integer True
+
+/// Convert an unsigned 32-bit integer to binary16 using the SoftFloat ABI.
+def convert_ui32_to_f16 : word 3 → word 32 → word 5 × word 16 where
+  convert_ui32_to_f16 = softfloat_from_integer False
+
+/// Convert a signed 64-bit integer to binary16 using the SoftFloat ABI.
+def convert_i64_to_f16 : word 3 → word 64 → word 5 × word 16 where
+  convert_i64_to_f16 = softfloat_from_integer True
+
+/// Convert an unsigned 64-bit integer to binary16 using the SoftFloat ABI.
+def convert_ui64_to_f16 : word 3 → word 64 → word 5 × word 16 where
+  convert_ui64_to_f16 = softfloat_from_integer False
+
+/// Convert a signed 32-bit integer to binary32 using the SoftFloat ABI.
+def convert_i32_to_f32 : word 3 → word 32 → word 5 × word 32 where
+  convert_i32_to_f32 = softfloat_from_integer True
+
+/// Convert an unsigned 32-bit integer to binary32 using the SoftFloat ABI.
+def convert_ui32_to_f32 : word 3 → word 32 → word 5 × word 32 where
+  convert_ui32_to_f32 = softfloat_from_integer False
+
+/// Convert a signed 64-bit integer to binary32 using the SoftFloat ABI.
+def convert_i64_to_f32 : word 3 → word 64 → word 5 × word 32 where
+  convert_i64_to_f32 = softfloat_from_integer True
+
+/// Convert an unsigned 64-bit integer to binary32 using the SoftFloat ABI.
+def convert_ui64_to_f32 : word 3 → word 64 → word 5 × word 32 where
+  convert_ui64_to_f32 = softfloat_from_integer False
+
+/// Convert a signed 32-bit integer to binary64 using the SoftFloat ABI.
+def convert_i32_to_f64 : word 3 → word 32 → word 5 × word 64 where
+  convert_i32_to_f64 = softfloat_from_integer True
+
+/// Convert an unsigned 32-bit integer to binary64 using the SoftFloat ABI.
+def convert_ui32_to_f64 : word 3 → word 32 → word 5 × word 64 where
+  convert_ui32_to_f64 = softfloat_from_integer False
+
+/// Convert a signed 64-bit integer to binary64 using the SoftFloat ABI.
+def convert_i64_to_f64 : word 3 → word 64 → word 5 × word 64 where
+  convert_i64_to_f64 = softfloat_from_integer True
+
+/// Convert an unsigned 64-bit integer to binary64 using the SoftFloat ABI.
+def convert_ui64_to_f64 : word 3 → word 64 → word 5 × word 64 where
+  convert_ui64_to_f64 = softfloat_from_integer False
+
+/// Narrow a finite operand by rounding its exact value once to the
+/// destination format. A zero result retains the sign of the source.
+def floating_narrow : (float_format α, float_format β) ⇒ word 3 → word α → word 5 × word β where
+  floating_narrow mode = floating_format_conversion (λsource.
+    let exact = binary_rational (exponent_width (univ : set α))
+      (fraction_width (univ : set α)) (unsigned (encoding source)) in
+    quantisation_result (quantise_rational (softfloat_quantisation_rule mode) (negative source) exact))
+
+/// Narrow binary32 to binary16 using the SoftFloat rounding code.
+def narrow_f32_to_f16 : word 3 → word 32 → word 5 × word 16 where
+  narrow_f32_to_f16 = floating_narrow
+
+/// Narrow binary64 to binary16 using the SoftFloat rounding code.
+def narrow_f64_to_f16 : word 3 → word 64 → word 5 × word 16 where
+  narrow_f64_to_f16 = floating_narrow
+
+/// Narrow binary64 to binary32 using the SoftFloat rounding code.
+def narrow_f64_to_f32 : word 3 → word 64 → word 5 × word 32 where
+  narrow_f64_to_f32 = floating_narrow
+
+/// Narrowing preserves the signs of infinity and zero and canonicalizes NaNs.
+/// Only the signalling NaN raises invalid.
+example narrow_f32_special_values:
+  shows narrow_f32_to_f16 0 0xFF800000 = (0, 0xFC00) ∧
+        narrow_f32_to_f16 0 0x80000000 = (0, 0x8000) ∧
+        narrow_f32_to_f16 0 0xFFC00123 = (0, 0x7E00) ∧
+        narrow_f32_to_f16 0 0x7F800001 = (0b10000, 0x7E00)
+by (compute add: narrow_f32_to_f16.def floating_narrow.def floating_format_conversion.def canonical_nan_bits.def
+  quantisation_result.def quantisation_flags.def softfloat_quantisation_rule.def
+  quantise_rational.def quantise_magnitude.def
+  comparison.def greatest_admitted_code.simps
+  classification.def classify_encoding.def negative.def binary_rational.def binary_magnitude.def
+  integer_significand.def effective_exponent.def exponent_bias.def exponent_field.def fraction_field.def
+  sign_field.def quiet_field.def maximum_exponent.def from_fields.def encode_fields.def width.def)
+
+/// Return the rounded square root, with the RISC-V exception flags.
+/// A negative nonzero value or signalling NaN raises invalid. Zero
+/// retains its sign and positive infinity remains infinite.
+def softfloat_square_root : float_format α ⇒ word 3 → word α → word 5 × word α where
+  softfloat_square_root mode input =
+    (let source = mk_float input in
+     case classification source of
+       FloatingSignallingNaN ⇒ (0b10000, canonical_nan_bits) |
+       FloatingQuietNaN ⇒ (0, canonical_nan_bits) |
+       FloatingZero ⇒ (0, input) |
+       _ ⇒ if negative source then (0b10000, canonical_nan_bits)
+            else (case value source of
+              Just exact ⇒ quantisation_result (quantise_square_root (softfloat_quantisation_rule mode) exact) |
+              Nothing ⇒ (0, input)))
+
+/// Binary16 square root using the SoftFloat rounding code.
+def square_root_f16 : word 3 → word 16 → word 5 × word 16 where
+  square_root_f16 = softfloat_square_root
+
+/// Binary32 square root using the SoftFloat rounding code.
+def square_root_f32 : word 3 → word 32 → word 5 × word 32 where
+  square_root_f32 = softfloat_square_root
+
+/// Binary64 square root using the SoftFloat rounding code.
+def square_root_f64 : word 3 → word 64 → word 5 × word 64 where
+  square_root_f64 = softfloat_square_root
+
+/// Negative zero remains negative. A negative nonzero operand raises
+/// invalid. The positive square root of two raises inexact.
+example square_root_f16_cases:
+  shows square_root_f16 0 0x8000 = (0, 0x8000) ∧
+        square_root_f16 0 0xBC00 = (0b10000, 0x7E00) ∧
+        square_root_f16 0 0x4000 = (1, 0x3DA8)
+by (compute add: square_root_f16.def softfloat_square_root.def canonical_nan_bits.def
+  quantisation_result.def quantisation_flags.def softfloat_quantisation_rule.def quantise_square_root.def
+  quantise_magnitude.def comparison.def greatest_admitted_code.simps value.def binary_value.def
+  classification.def classify_encoding.def negative.def binary_rational.def binary_magnitude.def
+  integer_significand.def effective_exponent.def exponent_bias.def exponent_field.def fraction_field.def
+  sign_field.def maximum_exponent.def from_fields.def encode_fields.def width.def)
+
+/// Return an integral value in the input format. The exact switch controls
+/// the inexact flag. A signalling NaN always raises invalid, and a zero
+/// result retains the source sign.
+def softfloat_round_to_integral : float_format α ⇒ word 3 → word α → bool → word 5 × word α where
+  softfloat_round_to_integral mode input report_inexact =
+    (let source = mk_float input in
+     case classification source of
+       FloatingSignallingNaN ⇒ (0b10000, canonical_nan_bits) |
+       FloatingQuietNaN ⇒ (0, canonical_nan_bits) |
+       FloatingInfinity ⇒ (0, input) |
+       FloatingZero ⇒ (0, input) |
+       _ ⇒
+         let e = exponent_width (univ : set α) in
+         let f = fraction_width (univ : set α) in
+         if exponent_bias e + f ≤? exponent source then (0, input)
+         else
+           let exact = binary_rational e f (unsigned input) in
+           let integer = softfloat_round_integer mode exact in
+           let rounded = (of_int integer : ℚ) in
+           if exact == rounded then (0, input)
+           else
+             case round_rational NearestEven (negative source) rounded of
+               Quantised number _ _ _ ⇒
+                 (if report_inexact then 1 else 0, encoding number))
+
+/// Round binary16 to an integral value in binary16.
+def round_to_integral_f16 : word 3 → word 16 → bool → word 5 × word 16 where
+  round_to_integral_f16 = softfloat_round_to_integral
+
+/// Round binary32 to an integral value in binary32.
+def round_to_integral_f32 : word 3 → word 32 → bool → word 5 × word 32 where
+  round_to_integral_f32 = softfloat_round_to_integral
+
+/// Round binary64 to an integral value in binary64.
+def round_to_integral_f64 : word 3 → word 64 → bool → word 5 × word 64 where
+  round_to_integral_f64 = softfloat_round_to_integral
+
+/// A negative fraction rounds to negative zero. Suppressing inexact leaves
+/// the result unchanged. The odd rule truncates before setting the low bit.
+example round_to_integral_f16_fractional:
+  shows round_to_integral_f16 0 0xB400 True = (1, 0x8000) ∧
+        round_to_integral_f16 0 0xB400 False = (0, 0x8000) ∧
+        round_to_integral_f16 6 0xC100 True = (1, 0xC200)
+by (compute add: round_to_integral_f16.def softfloat_round_to_integral.def
+  softfloat_round_integer.def round_integer.def ceiling_by_division.def
+  floor_by_division.spec round_rational.def quantise_rational.def quantise_magnitude.def comparison.def
+  greatest_admitted_code.simps classification.def classify_encoding.def exponent.def negative.def
+  binary_rational.def binary_magnitude.def integer_significand.def effective_exponent.def exponent_bias.def
+  exponent_field.def fraction_field.def sign_field.def maximum_exponent.def from_fields.def encode_fields.def width.def)
+
+/// A signalling NaN raises invalid even when inexact is suppressed.
+/// An already integral value keeps its encoding and raises no flags.
+example round_to_integral_f64_exact:
+  shows round_to_integral_f64 0 0x7FF0000000000001 False = (0b10000, 0x7FF8000000000000) ∧
+        round_to_integral_f64 0 0x4330000000000000 True = (0, 0x4330000000000000)
+by (compute add: round_to_integral_f64.def softfloat_round_to_integral.def canonical_nan_bits.def
+  classification.def classify_encoding.def exponent.def exponent_bias.def exponent_field.def
+  fraction_field.def quiet_field.def maximum_exponent.def from_fields.def encode_fields.def width.def)
+
+/// Narrow binary32 to bfloat16 with the RISC-V canonical NaN and flags.
+def narrow_f32_to_bfloat16 : word 3 → word 32 → word 5 × word 16 where
+  narrow_f32_to_bfloat16 mode input =
+    case BFloat.narrow_binary32 (softfloat_quantisation_rule mode)
+      (BFloatType.mk_bfloat 0x7FC0) (mk_float input) of
+        BFloat.Narrowed number invalid overflow underflow inexact ⇒
+          ((if invalid then 0b10000 else 0) + quantisation_flags overflow underflow inexact,
+           BFloatType.encoding number)
+
+/// A signalling NaN raises invalid. Tininess and inexactness are both
+/// reported at a tie that rounds up to the smallest normal.
+example narrow_bfloat16_flags:
+  shows narrow_f32_to_bfloat16 0 0x7F800001 = (0b10000, 0x7FC0) ∧
+        narrow_f32_to_bfloat16 0 0x007F8000 = (0b00011, 0x0080)
+by (compute add: narrow_f32_to_bfloat16.def BFloat.narrow_binary32.def
+  quantisation_flags.def softfloat_quantisation_rule.def classification.def classify_encoding.def
+  exponent_field.def fraction_field.def quiet_field.def maximum_exponent.def)
+
+/// Whether a word encodes a NaN, quiet or signalling.
+def encodes_nan : float_format α ⇒ word α → bool where
+  encodes_nan bits = nan_class (classification (mk_float bits))
+
+/// The invalid flag of an operation on two operands with the exact result
+/// `result`: either operand is a signalling NaN, or neither is a NaN and
+/// the result is, as for infinities of opposite signs added, zero times an
+/// infinity, zero over zero or an infinity over an infinity.
+def binary_invalid : float_format α ⇒ word α → word α → exact_float → bool where
+  binary_invalid left right result =
+    signals_nan (mk_float left) || signals_nan (mk_float right) ||
+      notb encodes_nan left && notb encodes_nan right && exact_nan result
+
+/// The divide-by-zero flag of a quotient: a nonzero finite value over zero.
+fun divides_by_zero : exact_float → exact_float → bool where
+  divides_by_zero (ExactFinite x a) (ExactFinite y b) = notb x == 0 && y == 0 |
+  divides_by_zero dividend divisor = False
+
+/// Encode a special value or round an exact finite result once, with the
+/// invalid and divide-by-zero flags of the operation: an infinity reports
+/// divide-by-zero when it is raised and a NaN, the canonical NaN, reports
+/// invalid when it is raised.
+def finish_exact_float : float_format α ⇒ quantisation_rule → bool → bool → exact_float → word 5 × word α where
+  finish_exact_float rule invalid divide_by_zero result =
+    case result of
+      ExactFinite value sign ⇒ quantisation_result (quantise_rational rule sign value) |
+      ExactInfinity sign ⇒ (if divide_by_zero then 0b01000 else 0, encoding (float_infinity sign : float α)) |
+      ExactNaN ⇒ (if invalid then 0b10000 else 0, canonical_nan_bits)
+
+/// The IEEE direction used to choose a zero sum. Round-to-odd truncates
+/// before setting the least significant bit and shares truncation's zero sign.
+fun exact_sum_direction : quantisation_rule → rounding_direction where
+  exact_sum_direction (RoundIEEE direction) = direction |
+  exact_sum_direction RoundOdd = TowardsZero
+
+/// Add, or subtract by reversing the second operand's sign.
+def softfloat_sum : float_format α ⇒ bool → word 3 → word α → word α → word 5 × word α where
+  softfloat_sum subtract mode left right =
+    let rule = softfloat_quantisation_rule mode in
+    let other = exact_operand (mk_float right) in
+    let result = exact_sum (exact_sum_direction rule) (exact_operand (mk_float left))
+      (if subtract then exact_negate other else other) in
+    finish_exact_float rule (binary_invalid left right result) False result
+
+/// Multiply and round once.
+def softfloat_multiply : float_format α ⇒ word 3 → word α → word α → word 5 × word α where
+  softfloat_multiply mode left right =
+    let result = exact_product (exact_operand (mk_float left)) (exact_operand (mk_float right)) in
+    finish_exact_float (softfloat_quantisation_rule mode) (binary_invalid left right result) False result
+
+/// Divide and round once.
+def softfloat_divide : float_format α ⇒ word 3 → word α → word α → word 5 × word α where
+  softfloat_divide mode left right =
+    let dividend = exact_operand (mk_float left) in
+    let divisor = exact_operand (mk_float right) in
+    let result = exact_quotient dividend divisor in
+    finish_exact_float (softfloat_quantisation_rule mode) (binary_invalid left right result)
+      (divides_by_zero dividend divisor) result
+
+/// Add the third operand to the exact product, then round once. An invalid
+/// product still raises invalid when the addend is a quiet NaN.
+def softfloat_fused_multiply_add : float_format α ⇒ word 3 → word α → word α → word α → word 5 × word α where
+  softfloat_fused_multiply_add mode left right addend =
+    let rule = softfloat_quantisation_rule mode in
+    let product = exact_product (exact_operand (mk_float left)) (exact_operand (mk_float right)) in
+    let result = exact_sum (exact_sum_direction rule) product (exact_operand (mk_float addend)) in
+    let invalid = binary_invalid left right product || signals_nan (mk_float addend) ||
+      notb exact_nan product && notb encodes_nan addend && exact_nan result in
+    finish_exact_float rule invalid False result
+
+/// Add two binary16 operands using the SoftFloat rounding code.
+def add_f16 : word 3 → word 16 → word 16 → word 5 × word 16 where
+  add_f16 = softfloat_sum False
+
+/// Subtract two binary16 operands using the SoftFloat rounding code.
+def subtract_f16 : word 3 → word 16 → word 16 → word 5 × word 16 where
+  subtract_f16 = softfloat_sum True
+
+/// Multiply two binary16 operands using the SoftFloat rounding code.
+def multiply_f16 : word 3 → word 16 → word 16 → word 5 × word 16 where
+  multiply_f16 = softfloat_multiply
+
+/// Divide two binary16 operands using the SoftFloat rounding code.
+def divide_f16 : word 3 → word 16 → word 16 → word 5 × word 16 where
+  divide_f16 = softfloat_divide
+
+/// Multiply and add binary16 operands using the SoftFloat rounding code.
+def fused_multiply_add_f16 : word 3 → word 16 → word 16 → word 16 → word 5 × word 16 where
+  fused_multiply_add_f16 = softfloat_fused_multiply_add
+
+/// Add two binary32 operands using the SoftFloat rounding code.
+def add_f32 : word 3 → word 32 → word 32 → word 5 × word 32 where
+  add_f32 = softfloat_sum False
+
+/// Subtract two binary32 operands using the SoftFloat rounding code.
+def subtract_f32 : word 3 → word 32 → word 32 → word 5 × word 32 where
+  subtract_f32 = softfloat_sum True
+
+/// Multiply two binary32 operands using the SoftFloat rounding code.
+def multiply_f32 : word 3 → word 32 → word 32 → word 5 × word 32 where
+  multiply_f32 = softfloat_multiply
+
+/// Divide two binary32 operands using the SoftFloat rounding code.
+def divide_f32 : word 3 → word 32 → word 32 → word 5 × word 32 where
+  divide_f32 = softfloat_divide
+
+/// Multiply and add binary32 operands using the SoftFloat rounding code.
+def fused_multiply_add_f32 : word 3 → word 32 → word 32 → word 32 → word 5 × word 32 where
+  fused_multiply_add_f32 = softfloat_fused_multiply_add
+
+/// Add two binary64 operands using the SoftFloat rounding code.
+def add_f64 : word 3 → word 64 → word 64 → word 5 × word 64 where
+  add_f64 = softfloat_sum False
+
+/// Subtract two binary64 operands using the SoftFloat rounding code.
+def subtract_f64 : word 3 → word 64 → word 64 → word 5 × word 64 where
+  subtract_f64 = softfloat_sum True
+
+/// Multiply two binary64 operands using the SoftFloat rounding code.
+def multiply_f64 : word 3 → word 64 → word 64 → word 5 × word 64 where
+  multiply_f64 = softfloat_multiply
+
+/// Divide two binary64 operands using the SoftFloat rounding code.
+def divide_f64 : word 3 → word 64 → word 64 → word 5 × word 64 where
+  divide_f64 = softfloat_divide
+
+/// Multiply and add binary64 operands using the SoftFloat rounding code.
+def fused_multiply_add_f64 : word 3 → word 64 → word 64 → word 64 → word 5 × word 64 where
+  fused_multiply_add_f64 = softfloat_fused_multiply_add
+
+/// Exact cancellation selects the rounding direction's zero sign.
+/// Subtracting like infinities raises invalid.
+example add_subtract_f16_special:
+  shows add_f16 0 0x3C00 0xBC00 = (0, 0x0000) ∧
+        add_f16 2 0x3C00 0xBC00 = (0, 0x8000) ∧
+        subtract_f16 0 0x7C00 0x7C00 = (0b10000, 0x7E00)
+by (compute add: add_f16.def subtract_f16.def softfloat_sum.def exact_operand.def
+  exact_negate.simps exact_sum.simps exact_sum_direction.simps sum_zero_negative.def
+  exact_zero_negative.simps finish_exact_float.def softfloat_quantisation_rule.def canonical_nan_bits.def
+  quantisation_result.def quantisation_flags.def quantise_rational.def value.def binary_value.def
+  classification.def classify_encoding.def negative.def binary_rational.def binary_magnitude.def
+  integer_significand.def effective_exponent.def exponent_bias.def exponent_field.def fraction_field.def
+  sign_field.def maximum_exponent.def from_fields.def encode_fields.def width.def
+  binary_invalid.def encodes_nan.def exact_nan.simps nan_class.simps signals_nan.def quiet_field.def)
+
+/// Division by signed zero returns a signed infinity. Zero over zero is invalid.
+example divide_f16_special:
+  shows divide_f16 0 0x3C00 0x8000 = (0b01000, 0xFC00) ∧
+        divide_f16 0 0x0000 0x0000 = (0b10000, 0x7E00)
+by (compute add: divide_f16.def softfloat_divide.def exact_operand.def exact_quotient.simps
+  finish_exact_float.def canonical_nan_bits.def value.def binary_value.def classification.def
+  classify_encoding.def negative.def binary_rational.def binary_magnitude.def integer_significand.def
+  effective_exponent.def exponent_bias.def exponent_field.def fraction_field.def sign_field.def
+  maximum_exponent.def from_fields.def encode_fields.def width.def
+  binary_invalid.def encodes_nan.def exact_nan.simps nan_class.simps signals_nan.def quiet_field.def divides_by_zero.simps float_infinity.def)
+
+/// The exact product differs from one by a subnormal amount. The fused
+/// operation preserves that difference and raises no inexact flag.
+example fused_multiply_add_f16_single_rounding:
+  shows fused_multiply_add_f16 0 0x3C01 0x3BFE 0xBC00 = (0, 0x8010)
+by (compute add: fused_multiply_add_f16.def softfloat_fused_multiply_add.def exact_operand.def
+  exact_product.simps exact_sum.simps exact_sum_direction.simps sum_zero_negative.def
+  exact_zero_negative.simps finish_exact_float.def softfloat_quantisation_rule.def quantisation_result.def
+  quantisation_flags.def quantise_rational.def quantise_magnitude.def comparison.def greatest_admitted_code.simps
+  value.def binary_value.def classification.def classify_encoding.def negative.def binary_rational.def
+  binary_magnitude.def integer_significand.def effective_exponent.def exponent_bias.def exponent_field.def
+  fraction_field.def sign_field.def maximum_exponent.def from_fields.def encode_fields.def width.def
+  binary_invalid.def encodes_nan.def exact_nan.simps nan_class.simps signals_nan.def quiet_field.def)
+
+/// Finite division reports inexact when the quotient needs rounding.
+example divide_f16_third:
+  shows divide_f16 0 0x3C00 0x4200 = (1, 0x3555)
+by (compute add: divide_f16.def softfloat_divide.def exact_operand.def exact_quotient.simps
+  finish_exact_float.def softfloat_quantisation_rule.def quantisation_result.def quantisation_flags.def
+  quantise_rational.def quantise_magnitude.def comparison.def greatest_admitted_code.simps value.def
+  binary_value.def classify_encoding.def negative.def binary_rational.def binary_magnitude.def
+  integer_significand.def effective_exponent.def exponent_bias.def exponent_field.def fraction_field.def
+  sign_field.def maximum_exponent.def from_fields.def encode_fields.def width.def
+  binary_invalid.def encodes_nan.def exact_nan.simps nan_class.simps signals_nan.def quiet_field.def divides_by_zero.simps)
+
+/// A quiet NaN addend preserves an invalid zero-times-infinity product.
+example fused_multiply_add_f16_invalid_product:
+  shows fused_multiply_add_f16 0 0x0000 0x7C00 0x7E00 = (0b10000, 0x7E00)
+by (compute add: fused_multiply_add_f16.def softfloat_fused_multiply_add.def exact_operand.def
+  exact_product.simps exact_sum.simps finish_exact_float.def signals_nan.def
+  canonical_nan_bits.def value.def binary_value.def classification.def classify_encoding.def negative.def
+  binary_rational.def binary_magnitude.def integer_significand.def effective_exponent.def exponent_bias.def
+  exponent_field.def fraction_field.def sign_field.def quiet_field.def maximum_exponent.def
+  from_fields.def encode_fields.def width.def
+  binary_invalid.def encodes_nan.def exact_nan.simps nan_class.simps)
+
+/// A signalling NaN raises invalid for any comparison and returns false.
+lemma floating_comparison_signalling_nan:
+    fixes α : {float_format}
+      and left right : word α
+  assumes first: classification (mk_float left) = FloatingSignallingNaN
+    shows floating_comparison signalling accepts left right = (0b10000, False)
+proof -
+  have unordered: compare_float (mk_float left) (mk_float right) = FloatUnordered
+    by (rule compare_float_nan; simp only: first nan_class.simps true_disjunction)
+  show ?thesis
+    by (simp only: floating_comparison.def let_in.def unordered floating_order.case.simps
+      signals_nan.def first floating_class.case.simps disjunction_true true_disjunction bool.case.simps)
+qed
+
+/// A quiet NaN makes a quiet comparison false without raising invalid,
+/// provided the other operand is not a signalling NaN.
+lemma floating_comparison_quiet_nan:
+    fixes α : {float_format}
+      and left right : word α
+  assumes first: classification (mk_float left) = FloatingQuietNaN
+      and second: signals_nan (mk_float right) = False
+    shows floating_comparison False accepts left right = (0, False)
+proof -
+  have unordered: compare_float (mk_float left) (mk_float right) = FloatUnordered
+    by (rule compare_float_nan; simp only: first nan_class.simps true_disjunction)
+  have first_clear: signals_nan (mk_float left) = False
+    by (simp only: signals_nan.def first floating_class.case.simps)
+  show ?thesis
+    by (simp only: floating_comparison.def let_in.def unordered floating_order.case.simps
+      first_clear second false_disjunction bool.case.simps)
+qed

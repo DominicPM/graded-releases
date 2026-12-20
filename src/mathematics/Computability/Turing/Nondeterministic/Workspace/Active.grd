@@ -1,0 +1,915 @@
+/// The active phase of the midpoint search.
+///
+/// Native entry controls distinguish an active query, the inspection of a
+/// candidate and the delivery of a completed Boolean result. The active fields
+/// share the layout of a suspended frame, and each abstract transition
+/// (subdivision, resumption after a failed half, delivery, and retirement of an
+/// exhausted inspection) has a native realisation within the charged window.
+theory Computability.Turing.Nondeterministic.Workspace.Active where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Subtraction
+import Computability.Turing.Alphabet.Machine as Mapping
+import Computability.Turing.Alphabet.Space as AlphabetSpace
+import Computability.Turing.Alphabet.Tape as TapeSymbols
+import Computability.Turing.Control.Calls as Calls
+import Computability.Turing.Control.Relabel as Relabel
+import Computability.Turing.Control.Tagged as Tagged
+import Computability.Turing.Machine as Machine
+open import Computability.Turing.Nondeterministic.Basic
+open import Computability.Turing.Nondeterministic.Time
+open import Computability.Turing.Nondeterministic.Workspace.Basic
+open import Computability.Turing.Nondeterministic.Workspace.Probe
+open import Computability.Turing.Nondeterministic.Workspace.Rank.Scan
+open import Computability.Turing.Nondeterministic.Workspace.Stack
+import Computability.Turing.Routines.Scan.Copy as Copy
+import Computability.Turing.Routines.Scan.Crossing as Crossing
+import Computability.Turing.Routines.Scan.Left as LeftScan
+import Computability.Turing.Space as Space
+import Computability.Turing.Tape.Basic as Tape
+import Computability.Turing.Time as Time
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+import Data.Codec.NaturalBit as Bit
+open import Data.List.Basic as List
+open import Data.List.Equality
+import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Product.Basic as Product
+import Data.Product.Equality
+import Data.Word.Binary as Binary
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Relation.FiniteClosure
+open import Sets.Finite.Finiteness
+open import Sets.Set.Basic
+
+/// Native entry controls distinguish an active query, pivot inspection and
+/// delivery of a completed Boolean result.
+data workspace_mode
+  /// Test or subdivide the current two-endpoint query.
+  = QueryMode
+  /// Read the next candidate in the current rank prefix.
+  | InspectMode
+  /// Return a Boolean to the suspended query or halt.
+  | DeliverMode bool
+  deriving eq
+
+/// An active query or inspection uses the same field layout as a
+/// suspended query. Its pivot field is temporary storage and does not
+/// determine the active phase. Delivery needs only the existing stack.
+fun phase_layout : ℕ → Maybe.maybe (Machine.configuration σ α) →
+    midpoint_phase (Machine.configuration σ α) → workspace_mode × list (workspace_symbol σ α) where
+  phase_layout width scratch (Query depth source target) =
+    (QueryMode, encode_frame width (mk_midpoint_frame depth Zero source target scratch)) |
+  phase_layout width scratch (Inspect depth rank source target) =
+    (InspectMode, encode_frame width (mk_midpoint_frame depth rank source target scratch)) |
+  phase_layout width scratch (Deliver result) = (DeliverMode result, [])
+
+/// A newly loaded phase uses an empty scratch field.
+def encode_phase : ℕ → midpoint_phase (Machine.configuration σ α) →
+    workspace_mode × list (workspace_symbol σ α) where
+  encode_phase width = phase_layout width Maybe.Nothing
+
+/// Interpret a work tape at a native entry control. Modes distinguish the
+/// meaning of an active frame, and the decoder leaves the suspended stack
+/// at the front of the unconsumed input.
+fun decode_phase : ℕ → workspace_mode → list (workspace_symbol σ α) →
+    Maybe.maybe (midpoint_phase (Machine.configuration σ α) × list (workspace_symbol σ α)) where
+  decode_phase width QueryMode storage =
+    Maybe.map (λ(frame, rest). (Query (frame_depth frame) (frame_source frame) (frame_target frame), rest))
+      (decode_frame width storage) |
+  decode_phase width InspectMode storage =
+    Maybe.map (λ(frame, rest).
+      (Inspect (frame_depth frame) (frame_ranks frame) (frame_source frame) (frame_target frame), rest))
+      (decode_frame width storage) |
+  decode_phase width (DeliverMode result) storage = Maybe.Just (Deliver result, storage)
+
+/// The active phase uses one frame exactly when it carries query fields.
+/// At every entry the tape is positioned at the first active or saved frame.
+def encode_state : ℕ → workspace_symbol σ α → midpoint_state (Machine.configuration σ α) →
+    Machine.configuration workspace_mode (workspace_symbol σ α) where
+  encode_state width blank state =
+    let (phase, stack) = state
+     in let (mode, fields) = encode_phase width phase
+     in (mode, Tape.load blank (fields ++ encode_stack width stack))
+
+/// A native cursor can represent the active phase and stack with arbitrary
+/// retained cells on either side. The explicit allowance bounds that whole
+/// stored window, including inactive cells.
+def workspace_represents : ℕ → ℕ → workspace_symbol σ α → (workspace_mode → τ) →
+    midpoint_state (Machine.configuration σ α) →
+    Machine.configuration τ (workspace_symbol σ α) → prop where
+  workspace_represents width allowance blank entry state c =
+    Space.window_size (snd c) ≤ allowance ∧
+      ∃scratch left_frame suffix.
+        let layout = phase_layout width scratch (fst state)
+        in fst c = entry (fst layout) ∧ snd c = Tape.load_at blank left_frame
+          (snd layout ++ encode_stack width (snd state) ++ suffix)
+
+/// Every active query at an actual midpoint prefix can use the common
+/// fixed-width counter representation.
+lemma phase_depth:
+  assumes budget: midpoint_stack_within depth (phase, stack)
+    shows midpoint_phase_depth phase ≤ depth
+using budget
+by (simp only: midpoint_stack_within.def fst_pair snd_pair; arith)
+
+/// The active fields decode to the same phase and leave the entire
+/// suspended stack untouched. Depth and rank share the same bit width.
+lemma decode_phase_layout:
+    fixes V : set (Machine.configuration σ α)
+  assumes depth: midpoint_phase_depth phase < (2 : ℕ) ^ width
+      and supported: midpoint_phase_supported V count phase
+      and ranks: count < (2 : ℕ) ^ width
+    shows decode_phase width (fst (phase_layout width scratch phase))
+      (snd (phase_layout width scratch phase) ++ suffix) = Maybe.Just (phase, suffix)
+proof (cases phase)
+  case (Query d source target)
+  have d_fits: d < (2 : ℕ) ^ width
+    using Query depth
+    by simp
+  have zero_fits: Zero < (2 : ℕ) ^ width
+    using d_fits
+    by arith
+  show ?thesis
+    using Query d_fits zero_fits
+    by (simp add: decode_frame_encode)
+next
+  case (Inspect d rank source target)
+  have d_fits: d < (2 : ℕ) ^ width
+    using Inspect depth
+    by (simp; arith)
+  have rank_fits: rank < (2 : ℕ) ^ width
+    using Inspect supported ranks
+    by (simp; arith)
+  show ?thesis
+    using Inspect d_fits rank_fits
+    by (simp add: decode_frame_encode)
+next
+  case (Deliver result)
+  show ?thesis
+    using Deliver
+    by simp
+qed
+
+/// The canonical active layout round-trips with its empty scratch field.
+lemma decode_phase_encode:
+    fixes V : set (Machine.configuration σ α)
+  assumes depth: midpoint_phase_depth phase < (2 : ℕ) ^ width
+      and supported: midpoint_phase_supported V count phase
+      and ranks: count < (2 : ℕ) ^ width
+    shows decode_phase width (fst (encode_phase width phase))
+      (snd (encode_phase width phase) ++ suffix) = Maybe.Just (phase, suffix)
+using decode_phase_layout[OF depth supported ranks, where scratch = Maybe.Nothing]
+by (simp only: encode_phase.def)
+
+/// A bounded pair of active endpoints occupies at most one suspended
+/// frame's allowance. A delivered result occupies only the control state.
+lemma length_encode_phase:
+    fixes states : list σ
+      and alphabet : list α
+  assumes supported: midpoint_phase_supported (of_list (Space.bounded_configurations states alphabet bound)) count phase
+    shows length (snd (encode_phase width phase)) ≤ workspace_frame_width bound width
+proof (cases phase)
+  case (Query d source target)
+  have fits: frame_within bound (mk_midpoint_frame d Zero source target Maybe.Nothing)
+    using Query supported
+    by (simp only: midpoint_phase_supported.simps frame_within.def in_of_list
+      Space.member_bounded_configurations; simp; iprover)
+  show ?thesis
+    using Query length_encode_frame[OF fits, where width = width]
+    by (simp add: encode_phase.def)
+next
+  case (Inspect d rank source target)
+  have fits: frame_within bound (mk_midpoint_frame d rank source target Maybe.Nothing)
+    using Inspect supported
+    by (simp only: midpoint_phase_supported.simps frame_within.def in_of_list
+      Space.member_bounded_configurations; simp; iprover)
+  show ?thesis
+    using Inspect length_encode_frame[OF fits, where width = width]
+    by (simp add: encode_phase.def)
+next
+  case (Deliver result)
+  show ?thesis
+    using Deliver
+    by (simp add: encode_phase.def)
+qed
+
+/// The current phase and suspended queries have a combined physical bound.
+/// Only the current query contributes an extra frame to the stack allowance.
+lemma window_size_encode_state:
+    fixes states : list σ
+      and alphabet : list α
+      and state : midpoint_state (Machine.configuration σ α)
+  assumes supported: midpoint_state_supported (of_list (Space.bounded_configurations states alphabet bound)) count state
+      and budget: midpoint_stack_within depth state
+    shows Space.window_size (snd (encode_state width blank state)) ≤
+      Suc depth ⋅ workspace_frame_width bound width + 2
+proof -
+  let ?fields = snd (encode_phase width (fst state))
+  let ?stack = encode_stack width (snd state)
+  let ?frame_width = workspace_frame_width bound width
+  have phase: midpoint_phase_supported (of_list (Space.bounded_configurations states alphabet bound)) count (fst state)
+    using supported
+    by (simp only: midpoint_state_supported.def; iprover)
+  have fit: ∀frame. frame ∈ snd state ⇒ frame_within bound frame
+    using supported
+    by (simp only: midpoint_state_supported.def midpoint_frame_supported.def in_of_list
+      Space.member_bounded_configurations frame_within.def; iprover)
+  have remaining: midpoint_frames_within depth (snd state)
+    using budget
+    by (simp only: midpoint_stack_within.def; iprover)
+  have depth_bound: length (snd state) ≤ depth
+    by (rule midpoint_frames_within_length[OF remaining])
+  have stack_size: length ?stack ≤ length (snd state) ⋅ ?frame_width + 1
+    by (rule length_encode_stack[OF fit])
+  have depth_size: length (snd state) ⋅ ?frame_width ≤ depth ⋅ ?frame_width
+    by (rule mul_le_mono[OF depth_bound]; simp)
+  have active_size: length ?fields ≤ ?frame_width
+    by (rule length_encode_phase[OF phase])
+  have loaded: Space.window_size (Tape.load blank (?fields ++ ?stack)) ≤ Suc (length (?fields ++ ?stack))
+    by (rule Space.window_size_load_le)
+  obtain control phase_fields where represented: encode_phase width (fst state) = (control, phase_fields)
+    by (cases (encode_phase width (fst state))) auto
+  have tape: snd (encode_state width blank state) = Tape.load blank (?fields ++ ?stack)
+    using represented
+    by (cases state) (simp add: encode_state.def let_apply)
+  show ?thesis
+    using loaded active_size stack_size depth_size
+    by (simp only: tape length_append suc_mul; arith)
+qed
+
+/// Loading an active phase and stack starts in its corresponding native
+/// entry mode and satisfies the combined stored-window allowance.
+lemma represents_encode_state:
+    fixes states : list σ
+      and alphabet : list α
+      and state : midpoint_state (Machine.configuration σ α)
+  assumes supported: midpoint_state_supported (of_list (Space.bounded_configurations states alphabet bound)) count state
+      and budget: midpoint_stack_within depth state
+    shows workspace_represents width (Suc depth ⋅ workspace_frame_width bound width + 2) blank identity state
+      (encode_state width blank state)
+proof -
+  let ?layout = encode_phase width (fst state)
+  obtain mode fields where encoded: ?layout = (mode, fields)
+    by (cases ?layout) auto
+  have shape: encode_state width blank state =
+      (mode, Tape.load blank (fields ++ encode_stack width (snd state)))
+    using encoded
+    by (cases state) (simp add: encode_state.def let_apply)
+  have width: Space.window_size (snd (encode_state width blank state)) ≤
+      Suc depth ⋅ workspace_frame_width bound width + 2
+    by (rule window_size_encode_state[OF supported budget])
+  have loaded: ∃scratch left_frame suffix.
+      (let layout = phase_layout width scratch (fst state)
+       in fst (encode_state width blank state) = identity (fst layout) ∧
+         snd (encode_state width blank state) =
+           Tape.load_at blank left_frame (snd layout ++ encode_stack width (snd state) ++ suffix))
+    using encoded
+    by (witness Maybe.Nothing; witness ([]); witness ([]);
+      simp only: encode_phase.def let_apply shape fst_pair snd_pair append_nil Tape.load_at_empty_left identity_apply)
+  show ?thesis
+    using width loaded
+    by (simp only: workspace_represents.def; iprover)
+qed
+
+/// At a delivery entry the scanned active region starts with the suspended
+/// stack. A native implementation can retain both outer storage frames.
+lemma represents_delivery_iff:
+  fixes width allowance : ℕ
+    and blank : workspace_symbol σ α
+    and entry : workspace_mode → τ
+    and result : bool
+    and stack : list (midpoint_frame (Machine.configuration σ α))
+    and q : τ
+    and tape : Tape.tape (workspace_symbol σ α)
+  shows workspace_represents width allowance blank entry (Deliver result, stack) (q, tape) ⇔
+    q = entry (DeliverMode result) ∧ Space.window_size tape ≤ allowance ∧
+      ∃left_frame suffix. tape = Tape.load_at blank left_frame (encode_stack width stack ++ suffix)
+proof
+  assume represented: workspace_represents width allowance blank entry (Deliver result, stack) (q, tape)
+  show q = entry (DeliverMode result) ∧ Space.window_size tape ≤ allowance ∧
+      (∃left_frame suffix. tape = Tape.load_at blank left_frame (encode_stack width stack ++ suffix))
+    using represented
+    by (simp only: workspace_represents.def let_apply fst_pair snd_pair phase_layout.simps append.simps; iprover)
+next
+  assume layout: q = entry (DeliverMode result) ∧ Space.window_size tape ≤ allowance ∧
+      (∃left_frame suffix. tape = Tape.load_at blank left_frame (encode_stack width stack ++ suffix))
+  obtain left_frame suffix where stored: tape =
+      Tape.load_at blank left_frame (encode_stack width stack ++ suffix)
+    using layout
+    by iprover
+  have fields: ∃scratch left_frame suffix.
+      (let layout = phase_layout width scratch (Deliver result)
+       in q = entry (fst layout) ∧ tape =
+         Tape.load_at blank left_frame (snd layout ++ encode_stack width stack ++ suffix))
+    using layout stored
+    by (witness Maybe.Nothing; witness left_frame; witness suffix; simp add: let_apply)
+  show workspace_represents width allowance blank entry (Deliver result, stack) (q, tape)
+    using layout fields
+    by (simp only: workspace_represents.def fst_pair snd_pair; iprover)
+qed
+
+/// The finite positive-query block realises the abstract subdivision at
+/// its original frame entry. The two packed counters are situated in
+/// front of both unchanged configurations and the retained stack.
+theorem evaluates_subdivide_state:
+    fixes σ α : {eq}
+      and exterior start_marker depth_marker rank_marker : workspace_symbol σ α × workspace_symbol σ α
+      and starts middles ends letters rewind_letters cells ls rs : list (workspace_symbol σ α × workspace_symbol σ α)
+      and passive spectators : list (workspace_symbol σ α)
+      and entry : workspace_mode → ℕ
+  assumes size: length passive = width
+      and fits: Suc depth < (2 : ℕ) ^ width
+      and first_key: start_marker ∈ starts
+      and middle_key: depth_marker ∈ middles
+      and last_key: rank_marker ∈ ends
+      and begin_frame: snd start_marker = FrameStart
+      and depth_end: snd depth_marker = FieldEnd
+      and rank_end: snd rank_marker = FieldEnd
+      and blank: fst exterior ∈ spectators
+      and supported: Tape.uses_symbols spectators (TapeSymbols.map_symbols fst
+        (Tape.mk_tape ls start_marker
+          (paired_counter width (Suc depth) passive ++ depth_marker # (cells ++ rank_marker # rs))))
+      and staged: List.map fst cells = List.map CounterBit (Binary.bits width count)
+      and rank_initial: List.map snd cells = List.map CounterBit (Binary.bits width Zero)
+      and letters: ∀cell. cell ∈ cells ⇒ cell ∈ letters
+      and delimiter: rank_marker ∉ letters
+      and rewind_cells: ∀cell. cell ∈ List.map (Copy.copy_cell identity) cells ++ depth_marker #
+          paired_counter width depth passive ⇒ cell ∈ rewind_letters
+      and rewind_boundary: start_marker ∉ rewind_letters
+      and rest: List.map snd rs =
+        encode_configuration source ++
+          encode_configuration target ++
+            encode_pivot scratch ++ encode_stack width stack ++ suffix
+      and input_budget: Space.window_size (Tape.mk_tape ls start_marker
+        (paired_counter width (Suc depth) passive ++ depth_marker # (cells ++ rank_marker # rs))) ≤ allowance
+      and input_entry: Machine.initial
+        (subdivide_query exterior spectators starts middles ends letters rewind_letters) = entry QueryMode
+      and exit_entry: Tagged.state (Suc Zero) (Tagged.state (Suc Zero) Zero) = entry InspectMode
+  obtains input output where
+      workspace_represents width allowance (snd exterior) entry (Query (Suc depth) source target, stack)
+        (Mapping.map_configuration_symbols snd (Machine.start
+          (subdivide_query exterior spectators starts middles ends letters rewind_letters) input))
+      and Time.evaluates_in (subdivide_query exterior spectators starts middles ends letters rewind_letters)
+        (4 ⋅ width + 6)
+        (Machine.start (subdivide_query exterior spectators starts middles ends letters rewind_letters) input)
+        (entry InspectMode, output)
+      and workspace_represents width allowance (snd exterior) entry (Inspect depth count source target, stack)
+        (Mapping.map_configuration_symbols snd (entry InspectMode, output))
+      and Space.space_within (subdivide_query exterior spectators starts middles ends letters rewind_letters)
+        allowance
+        (Machine.start (subdivide_query exterior spectators starts middles ends letters rewind_letters) input)
+proof -
+  let ?program = subdivide_query exterior spectators starts middles ends letters rewind_letters
+  let ?old = (paired_counter width (Suc depth) passive :
+    list (workspace_symbol σ α × workspace_symbol σ α))
+  let ?new = (paired_counter width depth passive : list (workspace_symbol σ α × workspace_symbol σ α))
+  let ?cells = List.map (Copy.copy_cell identity) cells
+  let ?input = Tape.mk_tape ls start_marker (?old ++ depth_marker # (cells ++ rank_marker # rs))
+  let ?output = Tape.mk_tape ls start_marker (?new ++ depth_marker # (?cells ++ rank_marker # rs))
+  let ?old_frame = mk_midpoint_frame (Suc depth) Zero source target scratch
+  let ?new_frame = mk_midpoint_frame depth count source target scratch
+  let ?suffix = encode_stack width stack ++ suffix
+  have positive: Zero < Suc depth
+    by simp
+  have subtracted: Suc depth - 1 = depth
+    by simp
+  have possible: ∀cell. cell ∈ ?cells ++ depth_marker # paired_counter width (Suc depth - 1) passive ⇒
+      cell ∈ rewind_letters
+    using rewind_cells
+    by (simp only: subtracted)
+  have run: Time.evaluates_in ?program (4 ⋅ width + 6)
+      (Machine.start ?program ?input) (entry InspectMode, ?output)
+   and safe: Space.space_within ?program (Space.window_size ?input) (Machine.start ?program ?input)
+    using evaluates_subdivide_query[OF size positive fits first_key middle_key last_key depth_end blank
+      supported staged letters delimiter possible rewind_boundary]
+    by (simp only: subtracted exit_entry)
+  have window: Space.space_within ?program allowance (Machine.start ?program ?input)
+    by (rule Space.space_within_mono[OF safe input_budget])
+  have native_width: Space.window_size ?output ≤ allowance
+    using Space.space_within_prefix[OF window Time.evaluates_in_steps[OF run]]
+    by (simp only: snd_pair)
+  have old_depth: List.map snd ?old = List.map CounterBit (Binary.bits width (Suc depth))
+    using paired_counter_projections[OF size, where value = (Suc depth)]
+    by (simp add: List.unzip.def)
+  have new_depth: List.map snd ?new = List.map CounterBit (Binary.bits width depth)
+    using paired_counter_projections[OF size, where value = depth]
+    by (simp add: List.unzip.def)
+  have copied: List.map snd ?cells = List.map fst cells
+    by (induct cells) (simp add: Copy.copy_cell.def)
+  have initial_track: TapeSymbols.map_symbols snd ?input =
+      Tape.load_at (snd exterior) (List.map snd ls) (encode_frame width ?old_frame ++ ?suffix)
+    by (simp only: TapeSymbols.map_symbols_mk List.map_append List.map.simps begin_frame depth_end rank_end old_depth
+      rank_initial rest encode_frame.def encode_frame_payload.def encode_counter.def append_assoc
+      append.simps Tape.load_at.simps; simp)
+  have final_track: TapeSymbols.map_symbols snd ?output =
+      Tape.load_at (snd exterior) (List.map snd ls) (encode_frame width ?new_frame ++ ?suffix)
+    by (simp only: TapeSymbols.map_symbols_mk List.map_append List.map.simps begin_frame depth_end rank_end new_depth
+      copied staged rest encode_frame.def encode_frame_payload.def encode_counter.def append_assoc
+      append.simps Tape.load_at.simps; simp)
+  have input_charge: Space.window_size (TapeSymbols.map_symbols snd ?input) ≤ allowance
+    using input_budget
+    by (simp only: AlphabetSpace.map_symbols_window_size)
+  have output_charge: Space.window_size (TapeSymbols.map_symbols snd ?output) ≤ allowance
+    using native_width
+    by (simp only: AlphabetSpace.map_symbols_window_size)
+  have first: workspace_represents width allowance (snd exterior) entry (Query (Suc depth) source target, stack)
+      (Mapping.map_configuration_symbols snd (Machine.start ?program ?input))
+  proof -
+    have described: ∃temporary left_frame suffix.
+        (let layout = phase_layout width temporary (Query (Suc depth) source target)
+         in entry QueryMode = entry (fst layout) ∧
+           TapeSymbols.map_symbols snd ?input = Tape.load_at (snd exterior) left_frame
+             (snd layout ++ encode_stack width stack ++ suffix))
+      using initial_track
+      by (witness scratch; witness (List.map snd ls); witness suffix; simp add: let_apply)
+    show ?thesis
+      using described input_charge
+      by (simp only: workspace_represents.def fst_pair snd_pair Machine.start.def
+        Mapping.map_configuration_symbols.simps input_entry; iprover)
+  qed
+  have second: workspace_represents width allowance (snd exterior) entry (Inspect depth count source target, stack)
+      (Mapping.map_configuration_symbols snd (entry InspectMode, ?output))
+  proof -
+    have described: ∃temporary left_frame suffix.
+        (let layout = phase_layout width temporary (Inspect depth count source target)
+         in entry InspectMode = entry (fst layout) ∧
+           TapeSymbols.map_symbols snd ?output = Tape.load_at (snd exterior) left_frame
+             (snd layout ++ encode_stack width stack ++ suffix))
+      using final_track
+      by (witness scratch; witness (List.map snd ls); witness suffix; simp add: let_apply)
+    show ?thesis
+      using described output_charge
+      by (simp only: workspace_represents.def fst_pair snd_pair Mapping.map_configuration_symbols.simps; iprover)
+  qed
+  show thesis
+    by (rule that[OF first run second window])
+qed
+
+/// A failed left or right half resumes inspection of the suspended query at
+/// the frame already under the head.
+def resume_failed : workspace_symbol σ α → Machine.machine workspace_mode (workspace_symbol σ α) where
+  resume_failed blank = Machine.mk_machine blank (DeliverMode False)
+    [((DeliverMode False, FrameStart), Machine.Instruction InspectMode FrameStart Machine.Stay)]
+
+/// Reusing the saved frame needs only a stationary control transfer. The old
+/// cached pivot remains in the scratch field while inspection continues.
+theorem evaluates_resume_failed:
+    fixes σ α : {eq}
+      and tape : Tape.tape (workspace_symbol σ α)
+  assumes represented: workspace_represents width allowance blank identity
+      (Deliver False, frame # stack) (DeliverMode False, tape)
+    shows Time.evaluates_in (resume_failed blank) (Suc Zero)
+      (DeliverMode False, tape) (InspectMode, tape) ∧
+      workspace_represents width allowance blank identity
+        (Inspect (frame_depth frame) (frame_ranks frame) (frame_source frame) (frame_target frame), stack)
+        (InspectMode, tape) ∧
+      Space.space_within (resume_failed blank) allowance (DeliverMode False, tape)
+proof -
+  let ?program = resume_failed blank
+  obtain depth rank source target scratch where frame: frame = mk_midpoint_frame depth rank source target scratch
+    by (cases frame) auto
+  have within: Space.window_size tape ≤ allowance
+    using represented
+    by (simp only: represents_delivery_iff; iprover)
+  obtain left_frame suffix where layout: tape = Tape.load_at blank left_frame
+      (encode_frame width frame ++ encode_stack width stack ++ suffix)
+    using represented
+    by (simp only: represents_delivery_iff encode_stack.simps append_assoc; iprover)
+  have marker: Tape.read tape = FrameStart
+    by (simp only: layout encode_frame.def append.simps Tape.load_at.simps Tape.read.simps)
+  have first: Machine.step ?program (DeliverMode False, tape) = Maybe.Just (InspectMode, tape)
+    using Tape.write_read[where t = tape] marker
+    by (simp add: resume_failed.def Machine.step.def)
+  have terminal: Time.evaluates_in ?program Zero (InspectMode, tape) (InspectMode, tape)
+    by (simp add: Time.evaluates_in_zero resume_failed.def Machine.step.def)
+  have run: Time.evaluates_in ?program (Suc Zero) (DeliverMode False, tape) (InspectMode, tape)
+    by (rule Time.evaluates_in_step[OF first terminal])
+  have bound: Space.space_within ?program (Space.window_size tape) (DeliverMode False, tape)
+    using Space.space_within_evaluates_in_final[OF run]
+    by (simp only: snd_pair)
+  have safe: Space.space_within ?program allowance (DeliverMode False, tape)
+    by (rule Space.space_within_mono[OF bound within])
+  have fields: ∃pivot left_frame suffix.
+      (let layout = phase_layout width pivot (Inspect depth rank source target)
+       in InspectMode = identity (fst layout) ∧ tape =
+         Tape.load_at blank left_frame (snd layout ++ encode_stack width stack ++ suffix))
+    using layout
+    by (witness scratch; witness left_frame; witness suffix; simp add: frame let_apply)
+  have rep: workspace_represents width allowance blank identity
+      (Inspect depth rank source target, stack) (InspectMode, tape)
+    using within fields
+    by (simp only: workspace_represents.def fst_pair snd_pair; iprover)
+  show ?thesis
+    using run rep safe
+    by (simp add: frame; iprover)
+qed
+
+/// Popping a delivered frame changes the cursor and its local return
+/// control without consuming any further tape. The removed cells remain
+/// before the cursor, outside the live suffix.
+theorem evaluates_pop_delivery:
+    fixes σ α : {eq}
+      and exterior : workspace_symbol σ α
+  assumes represented: workspace_represents width allowance exterior (constant False)
+      (Deliver result, frame # stack) (False, tape)
+      and supported: ∀symbol. symbol ∈ encode_frame_payload width frame ⇒
+        symbol ∈ payload_alphabet states alphabet
+  obtains output where
+      Time.evaluates_in (cursor_program exterior states alphabet) (length (encode_frame width frame))
+        (False, tape) (True, output)
+      and workspace_represents width allowance exterior (constant True) (Deliver result, stack) (True, output)
+      and Space.space_within (cursor_program exterior states alphabet) allowance (False, tape)
+proof -
+  let ?program = cursor_program exterior states alphabet
+  let ?saved = encode_frame width frame
+  let ?stack = encode_stack width stack
+  have allowance: Space.window_size tape ≤ allowance
+    using represented
+    by (simp only: represents_delivery_iff constant_apply; iprover)
+  obtain left_frame suffix where loaded: tape =
+      Tape.load_at exterior left_frame (encode_stack width (frame # stack) ++ suffix)
+    using represented
+    by (simp only: represents_delivery_iff constant_apply; iprover)
+  let ?output = Tape.load_at exterior (reverse ?saved ++ left_frame) (?stack ++ suffix)
+  have evaluated: Time.evaluates_in ?program (length ?saved) (False, tape) (True, ?output)
+    using evaluates_pop[OF supported, where exterior = exterior and ls = left_frame
+      and stack = stack and suffix = suffix]
+    by (simp only: loaded)
+  have same_width: Space.window_size ?output = Space.window_size tape
+    using window_size_cursor[where width = width and exterior = exterior and ls = left_frame
+      and frame = frame and stack = stack and suffix = suffix]
+    by (simp only: loaded)
+  have reached: ∃left_frame suffix. ?output = Tape.load_at exterior left_frame (?stack ++ suffix)
+    by (witness (reverse ?saved ++ left_frame); witness suffix) simp
+  have result: workspace_represents width allowance exterior (constant True)
+      (Deliver result, stack) (True, ?output)
+    using reached same_width allowance
+    by (simp only: represents_delivery_iff constant_apply; iprover)
+  have final_space: Space.space_within ?program (Space.window_size ?output) (False, tape)
+    using Space.space_within_evaluates_in_final[OF evaluated]
+    by (simp only: snd_pair)
+  have bounded: Space.space_within ?program allowance (False, tape)
+    using final_space allowance
+    by (simp only: same_width; iprover only: Space.space_within_mono)
+  show thesis
+    by (rule that[OF evaluated result bounded])
+qed
+
+/// The native successful-right continuation realises the corresponding
+/// midpoint-stack transition within the original charged window.
+///
+/// An absent pivot records that the right half has finished. The program
+/// checks that field before discarding the suspended frame, preserves the
+/// physical exterior, and delivers success to the remaining stack.
+theorem evaluates_deliver_right_state:
+    fixes σ α : {eq}
+      and exterior : workspace_symbol σ α
+  assumes represented: workspace_represents width allowance exterior
+        (constant (Machine.initial (deliver_right_program exterior states alphabet)))
+        (Deliver True, frame # stack)
+        (Machine.start (deliver_right_program exterior states alphabet) tape)
+      and supported: ∀symbol. symbol ∈ encode_frame_payload width frame ⇒
+        symbol ∈ payload_alphabet states alphabet
+      and returned: frame_pivot frame = Maybe.Nothing
+  obtains output where
+      Time.evaluates_in (deliver_right_program exterior states alphabet)
+        (Suc (Suc (length (encode_frame width frame)) +
+          Suc (length (encode_frame_payload width frame))) +
+          length (encode_frame width frame))
+        (Machine.start (deliver_right_program exterior states alphabet) tape)
+        (Tagged.state (Suc Zero) 1, output)
+      and workspace_represents width allowance exterior
+        (constant (Tagged.state (Suc Zero) 1)) (Deliver True, stack)
+        (Tagged.state (Suc Zero) 1, output)
+      and Space.space_within (deliver_right_program exterior states alphabet)
+        allowance (Machine.start (deliver_right_program exterior states alphabet) tape)
+      and midpoint_step same edge read count (Deliver True, frame # stack) =
+        Maybe.Just (Deliver True, stack)
+proof -
+  let ?program = deliver_right_program exterior states alphabet
+  let ?saved = encode_frame width frame
+  have within: Space.window_size tape ≤ allowance
+    using represented
+    by (simp only: Machine.start.def represents_delivery_iff constant_apply; iprover)
+  obtain left_frame suffix where layout: tape =
+      Tape.load_at exterior left_frame (encode_stack width (frame # stack) ++ suffix)
+    using represented
+    by (simp only: Machine.start.def represents_delivery_iff constant_apply; iprover)
+  let ?output = Tape.load_at exterior (reverse ?saved ++ left_frame)
+    (encode_stack width stack ++ suffix)
+  have run: Time.evaluates_in ?program
+      (Suc (Suc (length ?saved) + Suc (length (encode_frame_payload width frame))) + length ?saved)
+      (Machine.start ?program tape) (Tagged.state (Suc Zero) 1, ?output)
+      and space: Space.space_within ?program (Space.window_size tape) (Machine.start ?program tape)
+    using evaluates_deliver_right[OF supported returned, where exterior = exterior
+      and ls = left_frame and stack = stack and suffix = suffix]
+    by (simp only: layout; iprover)
+  have same_width: Space.window_size ?output = Space.window_size tape
+    using window_size_cursor[where width = width and exterior = exterior and ls = left_frame
+      and frame = frame and stack = stack and suffix = suffix]
+    by (simp only: layout)
+  have stored: ∃left_frame suffix. ?output =
+      Tape.load_at exterior left_frame (encode_stack width stack ++ suffix)
+    by (witness (reverse ?saved ++ left_frame); witness suffix) simp
+  have result: workspace_represents width allowance exterior
+      (constant (Tagged.state (Suc Zero) 1)) (Deliver True, stack)
+      (Tagged.state (Suc Zero) 1, ?output)
+    using stored same_width within
+    by (simp only: represents_delivery_iff constant_apply; iprover)
+  have bounded: Space.space_within ?program allowance (Machine.start ?program tape)
+    by (rule Space.space_within_mono[OF space within])
+  have transition: midpoint_step same edge read count (Deliver True, frame # stack) =
+      Maybe.Just (Deliver True, stack)
+    using returned
+    by (cases frame) simp
+  show thesis
+    by (rule that[OF run result bounded transition])
+qed
+
+/// Retire an active inspection whose candidate prefix is exhausted.
+/// The unchanged frame joins the retained left window for later reuse.
+def inspection_exhausted : workspace_symbol σ α → list σ → list α →
+    Machine.machine workspace_mode (workspace_symbol σ α) where
+  inspection_exhausted exterior states alphabet =
+    Relabel.relabel (λdone. if done then DeliverMode False else InspectMode)
+      (cursor_program exterior states alphabet)
+
+/// An exhausted inspection performs the abstract false-return transition
+/// by a finite native scan. The input and output represent the two phases
+/// under the same charged allowance, including all retained exterior cells.
+/// This continuation is entered after the rank dispatcher establishes zero.
+theorem evaluates_inspection_exhausted:
+    fixes σ α : {eq}
+      and exterior : workspace_symbol σ α
+  assumes supported: ∀symbol. symbol ∈ encode_frame_payload width frame ⇒
+        symbol ∈ payload_alphabet states alphabet
+      and exhausted: frame_ranks frame = Zero
+      and allowance: Space.window_size (Tape.load_at exterior ls
+        (encode_stack width (frame # stack) ++ suffix)) ≤ allowance
+  obtains output where
+      Time.evaluates_in (inspection_exhausted exterior states alphabet)
+        (length (encode_frame width frame))
+        (InspectMode, Tape.load_at exterior ls (encode_stack width (frame # stack) ++ suffix))
+        (DeliverMode False, output)
+      and workspace_represents width allowance exterior identity
+        (Inspect (frame_depth frame) Zero (frame_source frame) (frame_target frame), stack)
+        (InspectMode, Tape.load_at exterior ls (encode_stack width (frame # stack) ++ suffix))
+      and workspace_represents width allowance exterior identity
+        (Deliver False, stack) (DeliverMode False, output)
+      and Space.space_within (inspection_exhausted exterior states alphabet)
+        allowance (InspectMode, Tape.load_at exterior ls (encode_stack width (frame # stack) ++ suffix))
+      and midpoint_step same edge read count
+        (Inspect (frame_depth frame) Zero (frame_source frame) (frame_target frame), stack) =
+        Maybe.Just (Deliver False, stack)
+proof -
+  let ?code = λdone. if done then DeliverMode False else InspectMode
+  let ?program = inspection_exhausted exterior states alphabet
+  let ?initial = Tape.load_at exterior ls (encode_stack width (frame # stack) ++ suffix)
+  let ?output = Tape.load_at exterior (reverse (encode_frame width frame) ++ ls)
+    (encode_stack width stack ++ suffix)
+  have coding: injective ?code
+  proof (rule injective_intro)
+       fix a b
+    assume equal: ?code a = ?code b
+    show a = b
+      using equal
+      by (cases a; cases b) auto
+  qed
+  have cursor: Time.evaluates_in (cursor_program exterior states alphabet)
+      (length (encode_frame width frame)) (False, ?initial) (True, ?output)
+    by (rule evaluates_pop[OF supported])
+  have renamed: Time.evaluates_in (Relabel.relabel ?code (cursor_program exterior states alphabet))
+      (length (encode_frame width frame))
+      (Relabel.relabel_configuration ?code (False, ?initial))
+      (Relabel.relabel_configuration ?code (True, ?output))
+    using cursor
+    by (simp only: Relabel.evaluates_in_relabel[OF coding])
+  have run: Time.evaluates_in ?program (length (encode_frame width frame))
+      (InspectMode, ?initial) (DeliverMode False, ?output)
+    using renamed
+    by (simp add: inspection_exhausted.def Relabel.relabel_configuration.simps)
+  have fields: ∃scratch left_frame suffix.
+      (let layout = phase_layout width scratch
+          (Inspect (frame_depth frame) Zero (frame_source frame) (frame_target frame))
+       in InspectMode = identity (fst layout) ∧ ?initial =
+         Tape.load_at exterior left_frame (snd layout ++ encode_stack width stack ++ suffix))
+    using exhausted
+    by (witness (frame_pivot frame); witness ls; witness suffix;
+      cases frame; simp add: let_apply encode_frame.def append_assoc)
+  have before: workspace_represents width allowance exterior identity
+      (Inspect (frame_depth frame) Zero (frame_source frame) (frame_target frame), stack)
+      (InspectMode, ?initial)
+    using allowance fields
+    by (simp only: workspace_represents.def fst_pair snd_pair; iprover)
+  have same_width: Space.window_size ?output = Space.window_size ?initial
+    by (rule window_size_cursor)
+  have stored: ∃left_frame suffix. ?output =
+      Tape.load_at exterior left_frame (encode_stack width stack ++ suffix)
+    by (witness (reverse (encode_frame width frame) ++ ls); witness suffix) simp
+  have after: workspace_represents width allowance exterior identity
+      (Deliver False, stack) (DeliverMode False, ?output)
+    using allowance same_width stored
+    by (simp only: represents_delivery_iff identity_apply; iprover)
+  have bound: Space.space_within ?program (Space.window_size ?initial) (InspectMode, ?initial)
+    using Space.space_within_evaluates_in_final[OF run]
+    by (simp only: snd_pair same_width)
+  have safe: Space.space_within ?program allowance (InspectMode, ?initial)
+    by (rule Space.space_within_mono[OF bound allowance])
+  have transition: midpoint_step same edge read count
+      (Inspect (frame_depth frame) Zero (frame_source frame) (frame_target frame), stack) =
+      Maybe.Just (Deliver False, stack)
+    by simp
+  show thesis
+    by (rule that[OF run before after safe transition])
+qed
+
+/// Dispatch an exhausted inspection to native frame retirement. The
+/// decrement's pending borrow selects this continuation; a positive rank
+/// returns at the separate nonborrow control of the decrement program.
+def zero_inspection : (eq σ, eq α) ⇒ workspace_symbol σ α → list σ → list α →
+    Machine.machine ℕ (workspace_symbol σ α) where
+  zero_inspection exterior states alphabet =
+    let letters = [CounterBit False; CounterBit True; FieldEnd]
+     in let rewind = LeftScan.compiled_rewrite_scan exterior [Zero] letters identity (λq cell. (q, cell)) Zero
+     in let returned = Calls.enter_by_move Machine.Left [FieldEnd] rewind
+     in let dispatch = Calls.sequence_at_symbol (decrement_rank exterior)
+       (Tagged.state (Suc Zero) 1) FieldEnd returned
+     in let pop = Relabel.relabel (λflag. Bit.encode (Zero, flag))
+       (cursor_program exterior states alphabet)
+     in Calls.sequence_at_symbol dispatch (Tagged.state (Suc Zero) (Tagged.state (Suc Zero) Zero)) FrameStart pop
+
+/// An actual zero-rank test, rewind and pop returns false without retaining
+/// the retired frame as an active query. Its wrapped counter remains only
+/// in the inactive left exterior, and every prefix fits the original window.
+theorem evaluates_zero_inspection:
+    fixes σ α : {eq}
+      and exterior : workspace_symbol σ α
+  assumes supported: ∀symbol. symbol ∈ encode_frame_payload width
+        (mk_midpoint_frame depth Zero source target scratch) ⇒
+        symbol ∈ payload_alphabet states alphabet
+  obtains output where
+      Time.evaluates_in (zero_inspection exterior states alphabet)
+        (4 ⋅ width + 7 + length (encode_frame width
+          (mk_midpoint_frame depth ((2 : ℕ) ^ width - 1) source target scratch)))
+        (Machine.start (zero_inspection exterior states alphabet)
+          (Tape.load_at exterior ls (encode_stack width
+            (mk_midpoint_frame depth Zero source target scratch # stack) ++ suffix)))
+        (Tagged.state (Suc Zero) 1, output)
+      and workspace_represents width
+        (Space.window_size (Tape.load_at exterior ls (encode_stack width
+          (mk_midpoint_frame depth Zero source target scratch # stack) ++ suffix)))
+        exterior (constant (Tagged.state (Suc Zero) 1))
+        (Deliver False, stack) (Tagged.state (Suc Zero) 1, output)
+      and Space.space_within (zero_inspection exterior states alphabet)
+        (Space.window_size (Tape.load_at exterior ls (encode_stack width
+          (mk_midpoint_frame depth Zero source target scratch # stack) ++ suffix)))
+        (Machine.start (zero_inspection exterior states alphabet)
+          (Tape.load_at exterior ls (encode_stack width
+            (mk_midpoint_frame depth Zero source target scratch # stack) ++ suffix)))
+proof -
+  let ?old = mk_midpoint_frame depth Zero source target scratch
+  let ?retired = mk_midpoint_frame depth ((2 : ℕ) ^ width - 1) source target scratch
+  let ?tail = encode_configuration source ++ encode_configuration target ++
+    encode_pivot scratch ++ encode_stack width stack ++ suffix
+  let ?initial = Tape.load_at exterior ls (encode_stack width (?old # stack) ++ suffix)
+  let ?middle_word = (reverse (List.map CounterBit (Binary.bits width ((2 : ℕ) ^ width - 1))) ++
+    FieldEnd # reverse (List.map CounterBit (Binary.bits width depth)) : list (workspace_symbol σ α))
+  let ?middle = Tape.mk_tape (?middle_word ++ FrameStart # ls) FieldEnd ?tail
+  let ?rewound = Tape.load_at exterior ls (encode_stack width (?retired # stack) ++ suffix)
+  let ?output = Tape.load_at exterior (reverse (encode_frame width ?retired) ++ ls)
+    (encode_stack width stack ++ suffix)
+  let ?letters = ([CounterBit False; CounterBit True; FieldEnd] : list (workspace_symbol σ α))
+  let ?update = (λq cell. (q, cell) : ℕ → workspace_symbol σ α → ℕ × workspace_symbol σ α)
+  let ?scan = LeftScan.compiled_rewrite_scan exterior [Zero] ?letters identity ?update Zero
+  let ?return = Calls.enter_by_move Machine.Left [FieldEnd] ?scan
+  let ?rank = decrement_rank exterior
+  let ?dispatch = Calls.sequence_at_symbol ?rank (Tagged.state (Suc Zero) 1) FieldEnd ?return
+  let ?code = λflag. Bit.encode (Zero, flag)
+  let ?pop = Relabel.relabel ?code (cursor_program exterior states alphabet)
+  let ?program = zero_inspection exterior states alphabet
+  have rewritten_support: ∀symbol. symbol ∈ encode_frame_payload width ?retired ⇒
+      symbol ∈ payload_alphabet states alphabet
+    using supported counter_uses_payload
+    by (auto simp: encode_frame_payload.def)
+  have rank: Time.evaluates_in ?rank (Suc (Suc (Suc width)) + width)
+      (Machine.start ?rank ?initial) (Tagged.state (Suc Zero) 1, ?middle)
+    using evaluates_zero_rank[where exterior = exterior and depth = depth and width = width and ls = ls and suffix = (?tail)]
+    by (simp add: encode_frame.def encode_frame_payload.def encode_counter.def append_assoc reverse_append)
+  have entry: Zero ∈ [Zero]
+    by simp
+  have closed: ∀q cell. q ∈ [Zero] ⇒ cell ∈ ?letters ⇒ fst (?update q cell) ∈ [Zero]
+    by simp
+  have bit_letter: CounterBit bit ∈ ?letters for bit
+    by (cases bit) simp
+  have letters: ∀cell. cell ∈ ?middle_word ⇒ cell ∈ ?letters
+    using bit_letter
+    by (auto simp: list.member_map member_reverse)
+  have codes: ∀a b. a ∈ ?letters ⇒ b ∈ ?letters ⇒ identity b = identity a ⇒ b = a
+    by simp
+  have boundary: ∀cell. cell ∈ ?letters ⇒ FrameStart ≠ identity cell
+    by auto
+  have restored: reverse ?middle_word ++ FieldEnd # ?tail =
+      encode_frame_payload width ?retired ++ encode_stack width stack ++ suffix
+    by (simp add: encode_frame_payload.def encode_counter.def reverse_append append_assoc)
+  have start_scan: Machine.start ?scan tape = (Zero, tape) for tape
+    by (simp only: Machine.start.def LeftScan.compiled_rewrite_scan.def Machine.initial.simps)
+  have identity_word: List.map identity word = word for word : list (workspace_symbol σ α)
+    by (induct word) (simp add: identity_apply)
+  have scan: Time.evaluates_in ?scan (length ?middle_word)
+      (Machine.start ?scan (Tape.move_left exterior ?middle)) (Zero, ?rewound)
+    using LeftScan.evaluates_in_compiled_rewrite_scan[OF entry closed letters codes boundary,
+      where exterior = exterior and ls = ls and anchor = FieldEnd and rs = (?tail)]
+    by (simp add: start_scan LeftScan.scan_result_identity identity_word restored
+      encode_frame.def encode_frame_payload.def encode_counter.def append_assoc)
+  have entered: Tape.read ?middle ∈ [FieldEnd]
+    by simp
+  have scan_blank: Machine.blank ?scan = exterior
+    by (simp only: LeftScan.compiled_rewrite_scan.def Machine.blank.simps)
+  have motion: Machine.move (Machine.blank ?scan) Machine.Left ?middle = Tape.move_left exterior ?middle
+    by (simp only: scan_blank Machine.move.simps)
+  have returned: Time.evaluates_in ?return (Suc (length ?middle_word)) (Machine.start ?return ?middle)
+      (Tagged.state (Suc Zero) Zero, ?rewound)
+    using Calls.evaluates_enter_by_move[OF entered, where motion = Machine.Left and M = (?scan)
+      and d = (Zero, ?rewound)] scan
+    by (simp only: motion Tagged.tag_configuration_pair; iprover)
+  have rank_blank: Machine.blank ?rank = exterior
+    by (simp only: decrement_rank.def Calls.blank_sequence_on_symbols
+      cross_counter.def Crossing.crossing.def Machine.blank.simps)
+  have blanks: Machine.blank ?rank = Machine.blank ?return
+    by (simp only: rank_blank Calls.blank_enter_by_move scan_blank)
+  have inspected: Tape.read ?middle = FieldEnd
+    by simp
+  have count: Suc (Suc (Suc (Suc width)) + width) + Suc (length ?middle_word) = 4 ⋅ width + 6
+    by (simp only: length_append length_reverse length_map Binary.length_bits length.simps; arith)
+  have dispatched: Time.evaluates_in ?dispatch (4 ⋅ width + 6) (Machine.start ?dispatch ?initial)
+      (Tagged.state (Suc Zero) (Tagged.state (Suc Zero) Zero), ?rewound)
+    using Calls.evaluates_sequence_at_symbol[OF blanks rank inspected returned]
+    by (simp only: Tagged.tag_configuration_pair count)
+  have code: injective ?code
+    by (rule injective_intro) (simp add: injective_eq[OF Bit.encode_injective])
+  have pop_run: Time.evaluates_in (cursor_program exterior states alphabet)
+      (length (encode_frame width ?retired))
+      (Machine.start (cursor_program exterior states alphabet) ?rewound) (True, ?output)
+    using evaluates_pop[OF rewritten_support, where exterior = exterior and ls = ls and stack = stack and suffix = suffix]
+    by (simp add: Machine.start.def cursor_program.def)
+  have renamed: Time.evaluates_in ?pop (length (encode_frame width ?retired))
+      (Machine.start ?pop ?rewound) (Relabel.relabel_configuration ?code (True, ?output))
+    using pop_run
+    by (simp only: Relabel.start_relabel Relabel.evaluates_in_relabel[OF code])
+  have popped: Time.evaluates_in ?pop (length (encode_frame width ?retired))
+      (Machine.start ?pop ?rewound) (1, ?output)
+    using renamed
+    by (simp add: Relabel.relabel_configuration.simps Bit.encode.simps)
+  have pop_blank: Machine.blank ?pop = exterior
+    by (simp only: Relabel.relabel.def cursor_program.def Machine.blank.simps)
+  have next_blanks: Machine.blank ?dispatch = Machine.blank ?pop
+    by (simp only: Calls.blank_sequence_at_symbol rank_blank pop_blank)
+  have next_marker: Tape.read ?rewound = FrameStart
+    by (simp add: encode_frame.def)
+  have run: Time.evaluates_in ?program
+      (4 ⋅ width + 7 + length (encode_frame width ?retired))
+      (Machine.start ?program ?initial) (Tagged.state (Suc Zero) 1, ?output)
+    using Calls.evaluates_sequence_at_symbol[OF next_blanks dispatched next_marker popped]
+    by (simp only: zero_inspection.def let_apply Tagged.tag_configuration_pair; simp)
+  have old_nonempty: encode_stack width (?old # stack) ++ suffix ≠ []
+    by (simp add: encode_frame.def)
+  have new_nonempty: encode_stack width (?retired # stack) ++ suffix ≠ []
+    by (simp add: encode_frame.def)
+  have frame_size: length (encode_frame width ?retired) = length (encode_frame width ?old)
+    by (simp only: encode_frame.def encode_frame_payload.def
+      frame_depth.simps frame_ranks.simps frame_source.simps frame_target.simps frame_pivot.simps
+      length.simps length_append length_encode_counter)
+  have old_size: Space.window_size ?initial = length ls + length (encode_stack width (?old # stack) ++ suffix)
+    by (rule Space.window_size_load_at_nonempty[OF old_nonempty])
+  have new_size: Space.window_size ?rewound = length ls + length (encode_stack width (?retired # stack) ++ suffix)
+    by (rule Space.window_size_load_at_nonempty[OF new_nonempty])
+  have lengths: length (encode_stack width (?retired # stack) ++ suffix) =
+      length (encode_stack width (?old # stack) ++ suffix)
+    by (simp only: encode_stack.simps length_append frame_size)
+  have Space.window_size ?output = Space.window_size ?rewound
+    by (rule window_size_cursor)
+  also have ... = Space.window_size ?initial
+    using old_size new_size
+    by (simp only: lengths; iprover)
+  finally have same_width: Space.window_size ?output = Space.window_size ?initial
+    by (exact this)
+  have stored: ∃left_frame suffix. ?output = Tape.load_at exterior left_frame
+      (encode_stack width stack ++ suffix)
+    by (witness (reverse (encode_frame width ?retired) ++ ls); witness suffix) simp
+  have within: Space.window_size ?output ≤ Space.window_size ?initial
+    by (simp only: same_width; simp)
+  have result: workspace_represents width (Space.window_size ?initial) exterior
+      (constant (Tagged.state (Suc Zero) 1)) (Deliver False, stack) (Tagged.state (Suc Zero) 1, ?output)
+    using within stored
+    by (simp only: represents_delivery_iff constant_apply; iprover only: within stored)
+  have bounded: Space.space_within ?program (Space.window_size ?initial) (Machine.start ?program ?initial)
+    using Space.space_within_evaluates_in_final[OF run]
+    by (simp only: snd_pair same_width)
+  show thesis
+    by (rule that[OF run result bounded])
+qed

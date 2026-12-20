@@ -1,0 +1,968 @@
+/// The steps of OCaml's classes and objects: class expressions, the
+/// definitions of classes, the creation of objects by `new` and by
+/// immediate objects, method calls, public, of `self` and of an ancestor,
+/// and the instance variables of an object.
+///
+/// The steps come in the layers of
+/// [`theory@Language.OCaml.Semantics.Step.Core`]. A head step
+/// [`object_head_step`] changes only the control and the frames. An
+/// inspecting step [`object_inspecting_step`] may also read the memory, as
+/// a call reading an object's methods does. An access step
+/// [`object_access_step`] is one access of the memory: allocating an
+/// object or the block of a class, or reading or claiming an instance
+/// variable. A creation step [`creation_step`] gives a new object the next
+/// identity of the state. The object step [`object_step`] lifts each layer
+/// to a thread in the shared state; it starts no thread
+/// ([`object_step_forks`]) and is taken by no finished thread
+/// ([`object_step_unfinished`]). The rules are written in the notation of
+/// [`MachineNotation`] over the forms of
+/// [`theory@Language.OCaml.Syntax.Terms`], and [`ObjectStepNotation`]
+/// prints the relations of this theory in the same forms.
+///
+/// A class body evaluates to its [`ClassClosure`], and a class function to
+/// the closure of its function, which an application of the class applies
+/// as the core language applies any function; a class named by a path is
+/// the class that the path's value denotes, and a constraint on a class is
+/// the class itself. The classes of a `class … and …` are allocated as
+/// blocks with a fixed cell left empty and bound to their names, and their
+/// bodies are then evaluated in order, each initialising its block's cell,
+/// as the modules of a `module rec` are.
+///
+/// `new c` of a class body, and an immediate object `object … end`, create
+/// an object at once, while `new c` of a class with parameters is the
+/// function [`ObjectConstructor`] that creates one of the class its
+/// arguments give. An object is created in OCaml's order: it takes its
+/// identity first; then the fields of its class are walked in order, an
+/// instance variable's expression evaluated for its initial value and an
+/// `inherit` walking the fields of the class it inherits, so that a later
+/// instance variable or method of the same name replaces an earlier one.
+/// Methods are closures of functions of the object, closed once the walk
+/// of their class body is done, when the methods of each ancestor named by
+/// `inherit … as super` are bound for `super#m`. The object is then
+/// allocated as a block of its identity, the names of its instance
+/// variables and its methods, whose cells hold the instance variables, an
+/// immutable one in a fixed cell; and its initialisers run in order, an
+/// inherited class's before its heir's, with the object bound to the self
+/// pattern of their class body.
+///
+/// A method call `e#m`, and a call `self#m` from a method of the object,
+/// apply the object's method of that name to the object, and `super#m`
+/// applies the ancestor's method bound for it. An instance variable is read
+/// from its cell, directly when it is immutable, and assigned as a mutable
+/// field is, by a nonatomic store. The copy `{< x₁ = e₁; … >}` of an
+/// object runs as OCaml's `Oo.copy` and the stores that follow it: the
+/// cells of the object are loaded one at a time in the control
+/// [`Copying`], the copy takes the next identity, and the expressions
+/// `e₁`, … are then evaluated in order, each value replacing that of its
+/// instance variable, before the copy is allocated with the object's
+/// methods. Allocating it last is not observable, as nothing else can
+/// reach the copy before it is returned, and lets an immutable instance
+/// variable be overridden in a fixed cell.
+///
+/// Objects claim the configurations their steps start from
+/// ([`object_claims`], [`object_step_claimed`]): the evaluation of class
+/// expressions and definitions, the combination of method calls,
+/// instantiation, instance variables and copies, object constructors,
+/// construction, class definition, copying, and returns into the frames of
+/// construction and copying.
+theory Language.OCaml.Semantics.Step.Objects where
+
+open import Data.Boolean.Basic
+open import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Container
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.List.Equality
+open import Data.List.Index
+open import Data.Maybe.Basic
+open import Data.Product.Equality
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Language.Memory.Basic
+open import Language.Memory.Sequential
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Step.Modules
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Flags
+open import Language.OCaml.Syntax.Names
+open import Language.OCaml.Syntax.Terms
+
+section Classes
+
+/// The content of the cell of a block, given with its header and size,
+/// when the block is that of a class of a `class … and …`.
+fun class_cell : maybe (block_header α × ℕ) → maybe (value α) → maybe (value α) where
+  class_cell (Just (ClassBlock, n)) content = content |
+  class_cell h content = Nothing
+
+/// The class that a value denotes in the memory `m`: a class body or the
+/// closure of a class function is itself, and the block of a class of a
+/// `class … and …` denotes the class its cell holds once initialised.
+fun class_value : machine_memory σ ν α → σ → value α → maybe (value α) where
+  class_value M m (ClassClosure env t) = Just (ClassClosure env t) |
+  class_value M m (Closure env t) = Just (Closure env t) |
+  class_value M m (Stored b) = class_cell (header M m b) (fixed_content M m (mk_location b 0)) |
+  class_value M m v = Nothing
+
+/// `class_bodies definitions names bodies`: the definitions of a
+/// `class … and …` define the classes of the source names `names` by the
+/// class expressions `bodies`, in order.
+inductive class_bodies : list (term α) → list name → list (term α) → prop where
+  class_bodies [] [] [] |
+  class_bodies definitions names bodies ⇒
+    class_bodies (class_definition text virtual_flag parameters body # definitions) (text # names) (body # bodies)
+
+section Construction
+
+/// The fields of a class with no run-time meaning: virtual instance
+/// variables, virtual methods and type constraints, which the walk of a
+/// class body passes over.
+inductive static_field : term α → prop where
+  static_field (virtual_instance_value text mutability x annotation) |
+  static_field (virtual_method text visibility annotation) |
+  static_field (field_constraint lower upper)
+
+/// The definitions `entries`, by name, with the one of the name `text`
+/// replaced by `x` in its place, or with `x` added last when none has the
+/// name: a later instance variable or method replacing an earlier one.
+fun redefine : list (string × β) → string → β → list (string × β) where
+  redefine [] text x = [(text, x)] |
+  redefine ((text', y) # entries) text x =
+    if text' == text then (text, x) # entries else (text', y) # redefine entries text x
+
+/// A lookup after a definition of the same name finds the new value,
+/// including when the table previously contained duplicate names.
+lemma lookup_redefine:
+  shows lookup text (redefine entries text v) = Just v
+proof (induct entries)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons entry rest)
+  obtain key old where pair: entry = (key, old)
+    by (cases entry) auto
+  show ?case
+    using Cons pair
+    by (cases (key == text)) (auto simp: true_iff false_iff)
+qed
+
+/// The discipline of the cell of an instance variable: fixed when it is
+/// immutable, ordinary when it is mutable.
+fun cell_discipline : mutability → discipline where
+  cell_discipline Immutable = Fixed |
+  cell_discipline Mutable = Ordinary
+
+/// The methods `methods` with those of a class body defined, each closing
+/// the chain of its function of the object in the body's environment `env`.
+fun close_methods : eq α ⇒ environment α → list (string × value α) → list (string × term α) → list (string × value α) where
+  close_methods env methods [] = methods |
+  close_methods env methods ((text, chain) # pending) =
+    close_methods env (redefine methods text (function_closure env chain)) pending
+
+/// The methods `pending` that a class body defined before an `inherit`
+/// field and that survive it: those the inherited class, with the methods
+/// `inherited`, does not define again.
+def surviving : list (string × term α) → list (string × α) → list (string × term α) where
+  surviving pending inherited =
+    filter (λ(text, chain). notb contains text [text' | (text', x) ← inherited]) pending
+
+/// `ancestor_bindings methods inherited binding`: binding each atom of the
+/// inherited methods `inherited` to the method of its name among `methods`
+/// gives `binding`, the methods that `super#m` calls.
+inductive ancestor_bindings : list (string × value α) → list (string × α) → environment α → prop where
+  ancestor_bindings methods [] [] |
+  lookup text methods = Just f ⇒ ancestor_bindings methods inherited binding ⇒
+    ancestor_bindings methods ((text, x) # inherited) ((x, f) # binding)
+
+/// An overriding method changes ordinary dispatch while the ancestor's
+/// saved binding still denotes the original closure for a call of `super#m`.
+lemma overriding_method_dispatch:
+    fixes α : {eq}
+  assumes inherited: lookup text methods = Just (base : value α)
+    shows ancestor_bindings methods [(text, atom)] [(atom, base)] ∧
+      lookup text (close_methods env methods [(text, chain)]) = Just (function_closure env chain)
+  using inherited
+  by (auto simp: lookup_redefine intro: ancestor_bindings.intros)
+
+/// `walking c w f`: the construction `c` is walking the class body `w`,
+/// its innermost, whose next field is `f`.
+inductive walking : construction α → field_walk α → term α → prop where
+  construction_walks c = w # walks ⇒ walk_fields w = f # fields ⇒ walking c w f
+
+/// `returning c w`: the construction `c` has walked every field of the
+/// inherited class body `w`, its innermost, and returns to the body that
+/// inherits it.
+inductive returning : construction α → field_walk α → prop where
+  construction_walks c = w # heir # walks ⇒ walk_fields w = [] ⇒ returning c w
+
+/// `complete c w`: the construction `c` has walked every field of the
+/// class body `w` of the object's own class, the last body left.
+inductive complete : construction α → field_walk α → prop where
+  construction_walks c = [w] ⇒ walk_fields w = [] ⇒ complete c w
+
+/// The walks `walks` with the innermost changed by `f`.
+fun change_innermost : (field_walk α → field_walk α) → list (field_walk α) → list (field_walk α) where
+  change_innermost f [] = [] |
+  change_innermost f (w # walks) = f w # walks
+
+/// The construction `c` past the field its innermost class body walks
+/// next.
+def advance : construction α → construction α where
+  advance c =
+    with_construction_walks (change_innermost (λw. with_walk_fields (tail (walk_fields w)) w) (construction_walks c)) c
+
+/// The construction `c` with the instance variable `text` defined, in a
+/// cell of the discipline `d`, with the initial value `v`.
+def define_variable : string → discipline → value α → construction α → construction α where
+  define_variable text d v c = with_construction_variables (redefine (construction_variables c) text (d, v)) c
+
+/// The construction `c` with the method `text` of its innermost class body
+/// defined by the chain of its function of the object, to be closed once
+/// the body's walk is done.
+def pend_method : string → term α → construction α → construction α where
+  pend_method text chain c =
+    with_construction_walks
+      (change_innermost (λw. with_walk_methods (walk_methods w ++ [(text, chain)]) w) (construction_walks c)) c
+
+/// The construction `c` with the initialiser `e` of the class body `w`,
+/// to run in the body's environment with the object bound to its self
+/// pattern.
+def add_initialiser : term α → field_walk α → construction α → construction α where
+  add_initialiser e w c =
+    with_construction_initialisers (construction_initialisers c ++ [(e, walk_environment w, walk_self w)]) c
+
+/// The construction `c` entering the class body with the self pattern
+/// `self_pattern` and the fields `fields` in the environment `env`, which
+/// the innermost body inherits with the methods `inherited`.
+def enter_class : environment α → term α → list (term α) → list (string × α) → construction α → construction α where
+  enter_class env self_pattern fields inherited c =
+    with_construction_walks (mk_field_walk fields [] env self_pattern inherited # construction_walks c) c
+
+/// The methods of the construction `c` once the methods its class body
+/// `w` defines are closed in the body's environment.
+def closed_methods : eq α ⇒ construction α → field_walk α → list (string × value α) where
+  closed_methods c w = close_methods (walk_environment w) (construction_methods c) (walk_methods w)
+
+/// The construction `c` returning from the inherited class body `w` to its
+/// heir: the methods of `w` are closed, the heir's environment gains the
+/// bindings `binding` of the ancestor's methods for `super#m`, and the
+/// heir's earlier methods that `w` defines again are dropped.
+def leave_class : eq α ⇒ field_walk α → environment α → construction α → construction α where
+  leave_class w binding c =
+    with_construction_walks
+      (change_innermost
+        (λheir. with_walk_environment (walk_environment heir ++ binding)
+          (with_walk_methods (surviving (walk_methods heir) (walk_inherited w)) heir))
+        (tail (construction_walks c)))
+      (with_construction_methods (closed_methods c w) c)
+
+/// The construction of an object with the identity `n` of the class body
+/// with the self pattern `self_pattern` and the fields `fields` in the
+/// environment `env`, before any field is walked.
+def construction_start : ℕ → environment α → term α → list (term α) → construction α where
+  construction_start n env self_pattern fields = enter_class env self_pattern fields [] (mk_construction n [] [] [] [])
+
+/// The instance variables of the construction `c` by name, in the order
+/// of their cells, each with the discipline of its cell.
+def variable_layout : construction α → list (string × discipline) where
+  variable_layout c = [(text, d) | (text, d, v) ← construction_variables c]
+
+/// The initial cells of the instance variables of the construction `c`.
+def variable_cells : construction α → list (discipline × maybe (value α)) where
+  variable_cells c = [(d, Just v) | (text, d, v) ← construction_variables c]
+
+/// `self_bound M m slots units v initialisers run`: binding the object `v`
+/// to the self pattern of the class body of each initialiser, in the
+/// memory `m` of the model `M` with the slots `slots` of the predefined
+/// exceptions and the modules `units` linked so far, gives the initialisers
+/// `run` with their environments.
+inductive self_bound (M : machine_memory σ ν α) (m : σ) (slots : exception_slots) (units : linked_modules α)
+    (v : value α) : eq α ⇒ list (term α × environment α × term α) → list (term α × environment α) → prop where
+  self_bound [] [] |
+  matches (inspection_of M m slots units env []) self_pattern (Normal v) (Matched binding) ⇒
+    self_bound initialisers run ⇒
+    self_bound ((e, env, self_pattern) # initialisers) ((e, env ++ binding) # run)
+
+/// The copy `c` of an object with the value of the instance variable named
+/// `text` overridden by `v`.
+def override_variable : string → value α → object_copy α → object_copy α where
+  override_variable text v c =
+    with_copy_values [if name == text then v else w | ((name, d), w) ← zip (copy_variables c) (copy_values c)] c
+
+/// The cells of the copy `c` of an object.
+def copy_cells : object_copy α → list (discipline × maybe (value α)) where
+  copy_cells c = [(d, Just v) | ((name, d), v) ← zip (copy_variables c) (copy_values c)]
+
+context includes MachineNotation where
+
+  section Head steps
+
+  /// `⟨c; K⟩ ⟶[object_head_step] ⟨c'; K'⟩`: the control `c` with the
+  /// frames `K` may take a step of classes and objects to `c'` with `K'`,
+  /// whatever the memory and the state.
+  ///
+  /// The rules are:
+  /// - a class body returns its closure, and a constraint on a class
+  ///   evaluates the class;
+  /// - an immediate object evaluates its class body under an
+  ///   [`Instantiate`] frame, and applying an [`ObjectConstructor`] applies
+  ///   its class function under one; an [`Instantiate`] frame given the
+  ///   closure of a class function still taking parameters returns the
+  ///   constructor of it;
+  /// - `super#m` applies the ancestor's method bound for it to the object;
+  /// - the walk of a class body evaluates the expression of an instance
+  ///   variable and the class of an `inherit` under a [`FieldValue`] frame,
+  ///   records a method and an initialiser, and passes over a field with no
+  ///   run-time meaning; the frame defines the instance variable with the
+  ///   value returned, or walks the body of the class returned;
+  /// - when the walk of an inherited class body is done, its methods are
+  ///   closed and bound for `super#m` in the body inheriting it, whose
+  ///   methods defined earlier that the inherited class defines again are
+  ///   dropped;
+  /// - a [`RunInitialisers`] frame evaluates the initialisers left in
+  ///   order, and then returns the object;
+  /// - a `class … and …` arranges its classes in order for allocation, and
+  ///   once their blocks are allocated evaluates the first body into its
+  ///   block;
+  /// - an [`Overriding`] frame evaluates the expression of the next
+  ///   instance variable it overrides under an [`Overridden`] frame, which
+  ///   replaces the variable's value in the copy with the value returned.
+  inductive object_head_step : eq α ⇒ configuration_step α where
+    ⟨Evaluating (class_structure body) env; K⟩ ⟶[object_head_step]
+      ⟨Return (ClassClosure (captured env (class_structure body)) (class_structure body)); K⟩ |
+    ⟨Evaluating (class_constraint values methods c class_type) env; K⟩ ⟶[object_head_step] ⟨Evaluating c env; K⟩ |
+    ⟨Evaluating (object_expression s) env; K⟩ ⟶[object_head_step] ⟨Evaluating s env; Instantiate # K⟩ |
+    ⟨Applying (ObjectConstructor f) vs; K⟩ ⟶[object_head_step] ⟨Applying f vs; Instantiate # K⟩ |
+    ⟨Return (Closure env t); Instantiate # K⟩ ⟶[object_head_step] ⟨Return (ObjectConstructor (Closure env t)); K⟩ |
+    ⟨Combining (ancestor_send text e method_atom c) env [v; f]; K⟩ ⟶[object_head_step] ⟨Applying f [v]; K⟩ |
+    walking c w (instance_value text mutability overriding x e) ⇒
+      ⟨Constructing c; K⟩ ⟶[object_head_step]
+        ⟨Evaluating e (walk_environment w); FieldValue (advance c) (instance_value text mutability overriding x e) # K⟩ |
+    ⟨Return v; FieldValue c (instance_value text mutability overriding x e) # K⟩ ⟶[object_head_step]
+      ⟨Constructing (define_variable text (cell_discipline mutability) v c); K⟩ |
+    walking c w (inherit_field overriding ancestor values inherited cl) ⇒
+      ⟨Constructing c; K⟩ ⟶[object_head_step]
+        ⟨Evaluating cl (walk_environment w); FieldValue (advance c) (inherit_field overriding ancestor values inherited cl) # K⟩ |
+    ⟨Return (ClassClosure env (class_structure (scope xs (self_pattern # fields))));
+      FieldValue c (inherit_field overriding ancestor values inherited cl) # K⟩ ⟶[object_head_step]
+      ⟨Constructing (enter_class env self_pattern fields inherited c); K⟩ |
+    walking c w (method_field text visibility overriding method_atom (function_expression chain)) ⇒
+      ⟨Constructing c; K⟩ ⟶[object_head_step] ⟨Constructing (pend_method text chain (advance c)); K⟩ |
+    walking c w (initialiser_field e) ⇒
+      ⟨Constructing c; K⟩ ⟶[object_head_step] ⟨Constructing (add_initialiser e w (advance c)); K⟩ |
+    walking c w f ⇒ static_field f ⇒ ⟨Constructing c; K⟩ ⟶[object_head_step] ⟨Constructing (advance c); K⟩ |
+    returning c w ⇒ ancestor_bindings (closed_methods c w) (walk_inherited w) binding ⇒
+      ⟨Constructing c; K⟩ ⟶[object_head_step] ⟨Constructing (leave_class w binding c); K⟩ |
+    ⟨Return v; RunInitialisers created ((e, env) # run) # K⟩ ⟶[object_head_step]
+      ⟨Evaluating e env; RunInitialisers created run # K⟩ |
+    ⟨Return v; RunInitialisers created [] # K⟩ ⟶[object_head_step] ⟨Return created; K⟩ |
+    class_bodies definitions names bodies ⇒ length classes = length names ⇒
+      ⟨Evaluating (class_definitions (scope classes (definitions ++ [r]))) env; K⟩ ⟶[object_head_step]
+        ⟨DefiningClasses (zip classes names) [] bodies r env; K⟩ |
+    exporting r [((name', ClassNamespace), Stored b') | (name', b') ← (text, b) # allocated] K K' ⇒
+      ⟨DefiningClasses [] ((text, b) # allocated) (body # bodies) r env; K⟩ ⟶[object_head_step]
+        ⟨Evaluating body env; FillBlock b (zip [b' | (name', b') ← allocated] bodies) r env # K'⟩ |
+    ⟨Return u; Overriding c ((text, e) # overrides) env # K⟩ ⟶[object_head_step]
+      ⟨Evaluating e env; Overridden c text overrides env # K⟩ |
+    ⟨Return v; Overridden c text overrides env # K⟩ ⟶[object_head_step]
+      ⟨Return unit_value; Overriding (override_variable text v c) overrides env # K⟩
+
+  section Inspecting steps
+
+  /// `⟨c; K⟩ ⟶[object_inspecting_step M m slots units] ⟨c'; K'⟩`: the
+  /// control `c` with the frames `K` may take a step of classes and objects
+  /// to `c'` with `K'` after reading the memory `m` of the model `M`, the
+  /// slots `slots` of the predefined exceptions and the modules `units` of
+  /// the compilation units linked so far, changing none of them.
+  ///
+  /// The rules are:
+  /// - a class named by a path returns the class that the path's value
+  ///   denotes, and `new c` returns the class that `c` denotes under an
+  ///   [`Instantiate`] frame;
+  /// - a method call, public or of `self`, applies the object's method of
+  ///   its name to the object;
+  /// - an immutable instance variable returns the content of its fixed
+  ///   cell;
+  /// - the copy `{< x₁ = e₁; … >}` of an object loads its cells in the
+  ///   control [`Copying`], to copy the object's instance variables and
+  ///   methods overriding the variables named with the values of their
+  ///   expressions.
+  inductive object_inspecting_step (M : machine_memory σ ν α) (m : σ) (slots : exception_slots)
+      (units : linked_modules α) : eq α ⇒ configuration_step α where
+    resolve M m slots units env path = Just w ⇒ class_value M m w = Just v ⇒
+      ⟨Evaluating (class_name path arguments) env; K⟩ ⟶[object_inspecting_step] ⟨Return v; K⟩ |
+    class_value M m v = Just w ⇒
+      ⟨Combining (new_object c) env [v]; K⟩ ⟶[object_inspecting_step] ⟨Return w; Instantiate # K⟩ |
+    header M m b = Just (ObjectBlock i variables methods, n) ⇒ lookup text methods = Just f ⇒
+      t = send_expression text e ∨ t = self_send text e method_atom ⇒
+      ⟨Combining t env [Reference b]; K⟩ ⟶[object_inspecting_step] ⟨Applying f [Reference b]; K⟩ |
+    header M m b = Just (ObjectBlock i variables methods, n) ⇒ nth variables k = Just (text, d) ⇒
+      fixed_content M m (mk_location b k) = Just v ⇒
+      ⟨Combining (instance_variable text self_atom x) env [Reference b]; K⟩ ⟶[object_inspecting_step] ⟨Return v; K⟩ |
+    header M m b = Just (ObjectBlock i variables methods, n) ⇒
+      ⟨Combining (object_copy texts self_atom replaced) env [Reference b]; K⟩ ⟶[object_inspecting_step]
+        ⟨Copying (block_cells b 0 n) [] (CopyObject variables methods (zip texts [e | (x, e) ← replaced]) env); K⟩
+
+  section Access steps
+
+  /// `⟨c; K; m; V⟩ ⟶[object_access_step M slots units] ⟨c'; K'; m'; V'⟩`:
+  /// the control `c` with the frames `K` may take a step of classes and
+  /// objects to `c'` with `K'` by exactly one access of the memory model
+  /// `M`, from the memory `m` and the thread's view `V` to `m'` and `V'`,
+  /// with the slots `slots` of the predefined exceptions and the modules
+  /// `units` linked so far.
+  ///
+  /// The rules are:
+  /// - an object whose walk is done is allocated a block of its identity,
+  ///   the names of its instance variables and its methods, with a cell
+  ///   for each instance variable holding its initial value, and its
+  ///   initialisers then run under a [`RunInitialisers`] frame;
+  /// - a mutable instance variable is loaded from its cell, and an
+  ///   assignment to one claims the cell and then completes the store;
+  /// - a class of a `class … and …` is allocated a block with one fixed
+  ///   cell, left empty, and its atom is bound to the block;
+  /// - the copy of an object whose instance variables are all overridden is
+  ///   allocated a block of its identity, instance variables and methods,
+  ///   with cells holding its values, and returned.
+  inductive object_access_step (M : machine_memory σ ν α) (slots : exception_slots) (units : linked_modules α) :
+      eq α ⇒ access_relation α σ ν where
+    complete c w ⇒
+      memory_step M m V
+          (Allocate (ObjectBlock (construction_identity c) (variable_layout c) (closed_methods c w)) (variable_cells c))
+          m' V' (Allocated b) ⇒
+      self_bound M m slots units (Reference b) (construction_initialisers c) run ⇒
+      ⟨Constructing c; K; m; V⟩ ⟶[object_access_step] ⟨Return unit_value; RunInitialisers (Reference b) run # K; m'; V'⟩ |
+    header M m b = Just (ObjectBlock i variables methods, n) ⇒ nth variables k = Just (text, d) ⇒
+      memory_step M m V (Load Nonatomic (mk_location b k)) m' V' (Loaded v) ⇒
+      ⟨Combining (instance_variable text self_atom x) env [Reference b]; K; m; V⟩ ⟶[object_access_step]
+        ⟨Return v; K; m'; V'⟩ |
+    header M m b = Just (ObjectBlock i variables methods, n) ⇒ nth variables k = Just (text, d) ⇒
+      memory_step M m V (Claim (mk_location b k)) m' V' Done ⇒
+      ⟨Combining (set_instance_variable text self_atom x e) env [Reference b; v]; K; m; V⟩ ⟶[object_access_step]
+        ⟨Storing (mk_location b k) v; K; m'; V'⟩ |
+    memory_step M m V (Allocate ClassBlock [(Fixed, Nothing)]) m' V' (Allocated b) ⇒
+      ⟨DefiningClasses ((c, text) # left) allocated bodies r env; K; m; V⟩ ⟶[object_access_step]
+        ⟨DefiningClasses left (allocated ++ [(text, b)]) bodies r (env ++ [(c, Stored b)]); K; m'; V'⟩ |
+    memory_step M m V (Allocate (ObjectBlock (copy_identity c) (copy_variables c) (copy_methods c)) (copy_cells c))
+        m' V' (Allocated b) ⇒
+      ⟨Return u; Overriding c [] env # K; m; V⟩ ⟶[object_access_step] ⟨Return (Reference b); K; m'; V'⟩
+
+  section Creation steps
+
+  /// `⟨c; K⟩ ⟶[creation_step n] ⟨c'; K'⟩`: the control `c` with the frames
+  /// `K` may step to `c'` with `K'` by creating an object with the identity
+  /// `n`.
+  ///
+  /// The rules are:
+  /// - an [`Instantiate`] frame given a class body starts the construction
+  ///   of an object of it with the identity `n`, walking its fields in the
+  ///   class's environment;
+  /// - a copy of an object whose cells are all loaded gives the copy the
+  ///   identity `n`, and then overrides its instance variables under an
+  ///   [`Overriding`] frame.
+  inductive creation_step (n : ℕ) : configuration_step α where
+    ⟨Return (ClassClosure env (class_structure (scope xs (self_pattern # fields)))); Instantiate # K⟩
+      ⟶[creation_step] ⟨Constructing (construction_start n env self_pattern fields); K⟩ |
+    ⟨Copying [] vs (CopyObject variables methods overrides env); K⟩ ⟶[creation_step]
+      ⟨Return unit_value; Overriding (mk_object_copy n variables methods vs) overrides env # K⟩
+
+  section Object steps
+
+  /// `(t, s) ⟶[object_step p M] (t', s') ⊳ forks`: under the policy `p`
+  /// and the memory model `M`, the thread `t` in the state `s` may take a
+  /// step of classes and objects to the thread `t'` in the state `s'`,
+  /// starting the threads `forks`.
+  ///
+  /// A head step and an inspecting step change only the control and the
+  /// frames of the thread, an access step also its view and the memory, and
+  /// a creation step also the identity of the next object. No step starts
+  /// a thread.
+  inductive object_step (p : policy α) (M : machine_memory σ ν α) : eq α ⇒ thread_relation α σ ν where
+    ⟨c; K⟩ ⟶[object_head_step] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[object_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K⟩ ⟶[object_inspecting_step M (state_memory s) (predefined_slots s) (linked_units s)] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[object_step] (mk_thread c' K' V domain storage, s) ⊳ [] |
+    ⟨c; K; state_memory s; V⟩ ⟶[object_access_step M (predefined_slots s) (linked_units s)] ⟨c'; K'; m'; V'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[object_step]
+        (mk_thread c' K' V' domain storage, with_state_memory m' s) ⊳ [] |
+    ⟨c; K⟩ ⟶[creation_step (next_object s)] ⟨c'; K'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[object_step]
+        (mk_thread c' K' V domain storage, with_next_object (Suc (next_object s)) s) ⊳ []
+
+  section Properties
+
+  /// A step of classes and objects starts no thread.
+  lemma object_step_forks:
+      fixes α : {eq}
+    assumes (t, s) ⟶[object_step p M] (t', s') ⊳ forks
+      shows forks = []
+  using assms
+  by (auto simp: object_step.cases)
+
+  /// A head step of classes and objects starts from no finished control.
+  lemma object_head_step_unfinished:
+      fixes α : {eq}
+    assumes ⟨c; K⟩ ⟶[object_head_step] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: object_head_step.cases finished.simps)
+
+  /// An inspecting step of classes and objects starts from no finished
+  /// control.
+  lemma object_inspecting_step_unfinished:
+      fixes α : {eq}
+    assumes ⟨c; K⟩ ⟶[object_inspecting_step M m slots units] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: object_inspecting_step.cases finished.simps)
+
+  /// An access step of classes and objects starts from no finished
+  /// control.
+  lemma object_access_step_unfinished:
+      fixes α : {eq}
+    assumes ⟨c; K; m; V⟩ ⟶[object_access_step M slots units] ⟨c'; K'; m'; V'⟩
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: object_access_step.cases finished.simps)
+
+  /// A creation step starts from no finished control.
+  lemma creation_step_unfinished:
+    assumes ⟨c; K⟩ ⟶[creation_step n] y
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: creation_step.cases finished.simps)
+
+  /// A finished thread takes no step of classes and objects.
+  lemma object_step_unfinished:
+      fixes α : {eq}
+    assumes (t, s) ⟶[object_step p M] (t', s') ⊳ forks
+      shows finished (thread_control t) (thread_frames t) = Nothing
+  using assms
+  by (auto simp: object_step.cases
+    dest: object_head_step_unfinished object_inspecting_step_unfinished object_access_step_unfinished
+      creation_step_unfinished)
+
+  section Method calls and instance variables
+
+  /// The only combination a head step of classes and objects starts from is
+  /// that of `super#m`.
+  lemma combining_object_head:
+      fixes α : {eq}
+    assumes step: object_head_step x y
+        and control: configuration_control x = Combining t env vs
+      shows ∃text e a c. t = ancestor_send text e a c
+  using step control
+  by (induct rule: object_head_step.induct) auto
+
+  /// A method call, public or of `self`, on an object whose method of that
+  /// name is `f` inspects only to apply `f` to the object.
+  lemma send_object_inspecting:
+      fixes α : {eq}
+    assumes step: object_inspecting_step M m slots units x y
+        and control: configuration_control x = Combining t env [Reference b]
+        and send: t = send_expression text e ∨ t = self_send text e a
+        and header: header M m b = Just (ObjectBlock i layout methods, n)
+        and found: lookup text methods = Just f
+      shows y = ⟨Applying f [Reference b]; configuration_frames x⟩
+  using step control send header found
+  by (induct rule: object_inspecting_step.induct; safe; auto simp: send_expression.def self_send.def
+    class_name.def new_object.def instance_variable.def Language.OCaml.Syntax.Terms.object_copy.def)
+
+  /// No access step of classes and objects starts from a method call.
+  lemma send_object_access:
+      fixes α : {eq}
+    assumes step: object_access_step M slots units x m V y m' V'
+        and control: configuration_control x = Combining t env vs
+        and send: t = send_expression text e ∨ t = self_send text e a
+      shows ⊥
+  using step control send
+  by (induct rule: object_access_step.induct; safe; auto simp: send_expression.def self_send.def
+    instance_variable.def set_instance_variable.def)
+
+  /// No creation step starts from a combination.
+  lemma combining_creation:
+    assumes step: creation_step n x y
+        and control: configuration_control x = Combining t env vs
+      shows ⊥
+  using step control
+  by (induct rule: creation_step.induct) simp
+
+  /// A method call, public or of `self`, on an object whose method of that
+  /// name is `f` takes exactly one step of classes and objects: it applies
+  /// `f` to the object.
+  lemma send_object_step:
+      fixes α : {eq}
+    assumes header: header M (state_memory s) b = Just (ObjectBlock i layout methods, n)
+        and found: lookup text methods = Just f
+        and send: t = send_expression text e ∨ t = self_send text e a
+      shows (mk_thread (Combining t env [Reference b]) K V domain storage, s) ⟶[object_step p M] (t', s') ⊳ forks ⇔
+        t' = mk_thread (Applying f [Reference b]) K V domain storage ∧ s' = s ∧ forks = []
+  proof
+    assume stepped: (mk_thread (Combining t env [Reference b]) K V domain storage, s)
+      ⟶[object_step p M] (t', s') ⊳ forks
+    note call_shapes = ancestor_send.def send_expression.def self_send.def node_eq_iff list.injective list.distinct
+    show t' = mk_thread (Applying f [Reference b]) K V domain storage ∧ s' = s ∧ forks = []
+      using stepped header found send
+      by (auto simp only: object_step.cases thread.injective configuration.injective configuration_control.simps
+        configuration_frames.simps call_shapes dest: combining_object_head send_object_inspecting send_object_access
+        combining_creation)
+  next
+    assume moved: t' = mk_thread (Applying f [Reference b]) K V domain storage ∧ s' = s ∧ forks = []
+    have ⟨Combining t env [Reference b]; K⟩
+        ⟶[object_inspecting_step M (state_memory s) (predefined_slots s) (linked_units s)]
+        ⟨Applying f [Reference b]; K⟩
+      using header found send
+      by (auto intro: object_inspecting_step.intros)
+    then show (mk_thread (Combining t env [Reference b]) K V domain storage, s) ⟶[object_step p M] (t', s') ⊳ forks
+      using moved
+      by (auto intro: object_step.intros)
+  qed
+
+  /// In a layout whose names are distinct, a name has one position.
+  lemma layout_position_unique:
+    assumes distinct: distinct [label | (label, d) ← layout]
+        and first: nth layout j = Just (text, d)
+        and second: nth layout k = Just (text, d')
+      shows j = k
+  using distinct_nth[OF distinct] first second
+  by auto
+
+  /// In sequentially consistent memory, an instance variable at its only
+  /// position `k` in the layout of an object, whose cell holds `v`,
+  /// inspects only to return `v`, whatever its discipline.
+  lemma variable_object_inspecting:
+      fixes α : {eq}
+    assumes step: object_inspecting_step sequential_model m slots units x y
+        and control: configuration_control x = Combining (instance_variable text self z) env [Reference b]
+        and header: sequential_header m b = Just (ObjectBlock i layout methods, n)
+        and named: nth layout k = Just (text, d)
+        and distinct: distinct [label | (label, d) ← layout]
+        and cell: cell_at m (mk_location b k) = Just (mk_cell d' (Just v) False)
+      shows y = ⟨Return v; configuration_frames x⟩
+  using step control header named distinct cell
+  by (induct rule: object_inspecting_step.induct; simp add: send_expression.def self_send.def new_object.def
+    instance_variable.def Language.OCaml.Syntax.Terms.object_copy.def sequential_model.def;
+    auto simp: sequential_fixed.def dest: layout_position_unique)
+
+  /// In sequentially consistent memory, loading such an instance variable
+  /// returns `v` and changes no memory.
+  lemma variable_object_access:
+      fixes α : {eq}
+    assumes step: object_access_step sequential_model slots units x m V y m' V'
+        and control: configuration_control x = Combining (instance_variable text self z) env [Reference b]
+        and header: sequential_header m b = Just (ObjectBlock i layout methods, n)
+        and named: nth layout k = Just (text, d)
+        and distinct: distinct [label | (label, d) ← layout]
+        and cell: cell_at m (mk_location b k) = Just (mk_cell d' (Just v) False)
+      shows y = ⟨Return v; configuration_frames x⟩ ∧ m' = m
+  using step control header named distinct cell
+  by (induct rule: object_access_step.induct; safe; auto simp: instance_variable.def set_instance_variable.def
+    sequential_model.def sequential_step.cases dest: layout_position_unique)
+
+  /// In sequentially consistent memory, an instance variable at its only
+  /// position in the layout of an object, whose cell holds `v` unclaimed,
+  /// takes exactly one step of classes and objects: it returns `v`,
+  /// changing nothing else.
+  lemma variable_object_step:
+      fixes α : {eq}
+    assumes header: sequential_header (state_memory s) b = Just (ObjectBlock i layout methods, n)
+        and named: nth layout k = Just (text, d)
+        and distinct: distinct [label | (label, d) ← layout]
+        and cell: cell_at (state_memory s) (mk_location b k) = Just (mk_cell d' (Just v) False)
+      shows (mk_thread (Combining (instance_variable text self z) env [Reference b]) K V domain storage, s)
+          ⟶[object_step p sequential_model] (t', s') ⊳ forks ⇔
+        t' = mk_thread (Return v) K V domain storage ∧ s' = s ∧ forks = []
+  proof
+    assume (mk_thread (Combining (instance_variable text self z) env [Reference b]) K V domain storage, s)
+        ⟶[object_step p sequential_model] (t', s') ⊳ forks
+    then show t' = mk_thread (Return v) K V domain storage ∧ s' = s ∧ forks = []
+      using header named distinct cell
+      by (auto simp: object_step.cases ancestor_send.def instance_variable.def dest: combining_object_head
+        variable_object_inspecting variable_object_access combining_creation)
+  next
+    assume moved: t' = mk_thread (Return v) K V domain storage ∧ s' = s ∧ forks = []
+    have ⟨Combining (instance_variable text self z) env [Reference b]; K; state_memory s; V⟩
+        ⟶[object_access_step sequential_model (predefined_slots s) (linked_units s)]
+        ⟨Return v; K; state_memory s; V⟩
+      using header named cell
+      by (auto simp: sequential_model.def intro: object_access_step.intros sequential_step.intros)
+    then have (mk_thread (Combining (instance_variable text self z) env [Reference b]) K V domain storage, s)
+        ⟶[object_step p sequential_model]
+        (mk_thread (Return v) K V domain storage, with_state_memory (state_memory s) s) ⊳ []
+      by (rule object_step.intros(3))
+    then show (mk_thread (Combining (instance_variable text self z) env [Reference b]) K V domain storage, s)
+        ⟶[object_step p sequential_model] (t', s') ⊳ forks
+      using moved
+      by (cases s) simp
+  qed
+
+  /// No inspecting step starts from an assignment to an instance variable.
+  lemma assignment_object_inspecting:
+      fixes α : {eq}
+    assumes step: object_inspecting_step M m slots units x y
+        and control: configuration_control x = Combining (set_instance_variable text self z e) env vs
+      shows ⊥
+  using step control
+  by (induct rule: object_inspecting_step.induct; simp add: send_expression.def self_send.def new_object.def
+    instance_variable.def set_instance_variable.def Language.OCaml.Syntax.Terms.object_copy.def)
+
+  /// In sequentially consistent memory, an assignment to an instance
+  /// variable at its only position `k` in the layout of an object claims the
+  /// variable's cell, to store the value assigned.
+  lemma assignment_object_access:
+      fixes α : {eq}
+    assumes step: object_access_step sequential_model slots units x m V y m' V'
+        and control: configuration_control x = Combining (set_instance_variable text self z e) env [Reference b; w]
+        and header: sequential_header m b = Just (ObjectBlock i layout methods, n)
+        and named: nth layout k = Just (text, d)
+        and distinct: distinct [label | (label, d) ← layout]
+      shows y = ⟨Storing (mk_location b k) w; configuration_frames x⟩ ∧
+        sequential_step m (Claim (mk_location b k)) m' Done
+  using step control header named distinct
+  by (induct rule: object_access_step.induct; simp add: instance_variable.def set_instance_variable.def
+    sequential_model.def; auto dest: layout_position_unique)
+
+  /// In sequentially consistent memory, the steps of classes and objects of
+  /// an assignment to an instance variable at its only position `k` in the
+  /// layout of an object are exactly the claims of its cell, each going on
+  /// to store the value assigned.
+  lemma assignment_object_step:
+      fixes α : {eq}
+    assumes header: sequential_header (state_memory s) b = Just (ObjectBlock i layout methods, n)
+        and named: nth layout k = Just (text, d)
+        and distinct: distinct [label | (label, d) ← layout]
+      shows (mk_thread (Combining (set_instance_variable text self z e) env [Reference b; w]) K V domain storage, s)
+          ⟶[object_step p sequential_model] (t', s') ⊳ forks ⇔
+        ∃m'. sequential_step (state_memory s) (Claim (mk_location b k)) m' Done ∧
+          t' = mk_thread (Storing (mk_location b k) w) K V domain storage ∧ s' = with_state_memory m' s ∧ forks = []
+  proof
+    assume (mk_thread (Combining (set_instance_variable text self z e) env [Reference b; w]) K V domain storage, s)
+        ⟶[object_step p sequential_model] (t', s') ⊳ forks
+    then show ∃m'. sequential_step (state_memory s) (Claim (mk_location b k)) m' Done ∧
+        t' = mk_thread (Storing (mk_location b k) w) K V domain storage ∧ s' = with_state_memory m' s ∧ forks = []
+      using header named distinct
+      by (auto simp: object_step.cases ancestor_send.def set_instance_variable.def dest: combining_object_head
+        assignment_object_inspecting assignment_object_access combining_creation)
+  next
+    assume ∃m'. sequential_step (state_memory s) (Claim (mk_location b k)) m' Done ∧
+        t' = mk_thread (Storing (mk_location b k) w) K V domain storage ∧ s' = with_state_memory m' s ∧ forks = []
+    then obtain m' where claim: sequential_step (state_memory s) (Claim (mk_location b k)) m' Done
+        and moved: t' = mk_thread (Storing (mk_location b k) w) K V domain storage ∧ s' = with_state_memory m' s ∧
+          forks = []
+      by blast
+    have ⟨Combining (set_instance_variable text self z e) env [Reference b; w]; K; state_memory s; V⟩
+        ⟶[object_access_step sequential_model (predefined_slots s) (linked_units s)]
+        ⟨Storing (mk_location b k) w; K; m'; V⟩
+      using header named claim
+      by (auto simp: sequential_model.def intro: object_access_step.intros)
+    then show (mk_thread (Combining (set_instance_variable text self z e) env [Reference b; w]) K V domain storage, s)
+        ⟶[object_step p sequential_model] (t', s') ⊳ forks
+      using moved
+      by (auto intro: object_step.intros)
+  qed
+
+  /// A head step of `super#m` applies the method bound for it to the
+  /// object.
+  lemma ancestor_object_head:
+      fixes α : {eq}
+    assumes step: object_head_step x y
+        and control: configuration_control x = Combining (ancestor_send text e a c) env [v; f]
+      shows y = ⟨Applying f [v]; configuration_frames x⟩
+  using step control
+  by (induct rule: object_head_step.induct) (auto simp: ancestor_send.def)
+
+  /// No inspecting step starts from `super#m`.
+  lemma ancestor_object_inspecting:
+      fixes α : {eq}
+    assumes step: object_inspecting_step M m slots units x y
+        and control: configuration_control x = Combining (ancestor_send text e a c) env vs
+      shows ⊥
+  using step control
+  by (induct rule: object_inspecting_step.induct; simp add: ancestor_send.def send_expression.def self_send.def
+    new_object.def instance_variable.def Language.OCaml.Syntax.Terms.object_copy.def)
+
+  /// No access step starts from `super#m`.
+  lemma ancestor_object_access:
+      fixes α : {eq}
+    assumes step: object_access_step M slots units x m V y m' V'
+        and control: configuration_control x = Combining (ancestor_send text e a c) env vs
+      shows ⊥
+  using step control
+  by (induct rule: object_access_step.induct; simp add: ancestor_send.def instance_variable.def
+    set_instance_variable.def)
+
+  /// A call `super#m` of the ancestor's method `f` on the object `v` takes
+  /// exactly one step of classes and objects: it applies `f` to `v`.
+  lemma ancestor_object_step:
+    fixes α : {eq}
+    shows (mk_thread (Combining (ancestor_send text e a c) env [v; f]) K V domain storage, s)
+        ⟶[object_step p M] (t', s') ⊳ forks ⇔
+      t' = mk_thread (Applying f [v]) K V domain storage ∧ s' = s ∧ forks = []
+  proof
+    assume (mk_thread (Combining (ancestor_send text e a c) env [v; f]) K V domain storage, s)
+        ⟶[object_step p M] (t', s') ⊳ forks
+    then show t' = mk_thread (Applying f [v]) K V domain storage ∧ s' = s ∧ forks = []
+      by (auto simp: object_step.cases dest: ancestor_object_head ancestor_object_inspecting ancestor_object_access
+        combining_creation)
+  next
+    assume moved: t' = mk_thread (Applying f [v]) K V domain storage ∧ s' = s ∧ forks = []
+    have ⟨Combining (ancestor_send text e a c) env [v; f]; K⟩ ⟶[object_head_step] ⟨Applying f [v]; K⟩
+      by (rule object_head_step.intros(6))
+    then show (mk_thread (Combining (ancestor_send text e a c) env [v; f]) K V domain storage, s)
+        ⟶[object_step p M] (t', s') ⊳ forks
+      using moved
+      by (auto intro: object_step.intros)
+  qed
+
+  /// The only inspecting step of `new c` on a class `v` returns the class
+  /// that `v` denotes, under an [`Instantiate`] frame.
+  lemma new_object_inspecting:
+      fixes α : {eq}
+    assumes step: object_inspecting_step M m slots units x y
+        and control: configuration_control x = Combining (new_object c) env [v]
+      shows ∃w. class_value M m v = Just w ∧ y = ⟨Return w; Instantiate # configuration_frames x⟩
+  using step control
+  by (induct rule: object_inspecting_step.induct; simp add: new_object.def send_expression.def self_send.def
+    instance_variable.def Language.OCaml.Syntax.Terms.object_copy.def)
+
+  /// No access step starts from `new c`.
+  lemma new_object_access:
+      fixes α : {eq}
+    assumes step: object_access_step M slots units x m V y m' V'
+        and control: configuration_control x = Combining (new_object c) env vs
+      shows ⊥
+  using step control
+  by (induct rule: object_access_step.induct; simp add: new_object.def instance_variable.def
+    set_instance_variable.def)
+
+  /// The steps of classes and objects of `new c` on a class `v` are exactly
+  /// those that return the class `v` denotes in the memory of the state,
+  /// under an [`Instantiate`] frame, keeping the state.
+  lemma new_object_step:
+    fixes α : {eq}
+    shows (mk_thread (Combining (new_object c) env [v]) K V domain storage, s) ⟶[object_step p M] (t', s') ⊳ forks ⇔
+      (∃w. class_value M (state_memory s) v = Just w ∧ t' = mk_thread (Return w) (Instantiate # K) V domain storage) ∧
+        s' = s ∧ forks = []
+  proof
+    assume (mk_thread (Combining (new_object c) env [v]) K V domain storage, s) ⟶[object_step p M] (t', s') ⊳ forks
+    then show (∃w. class_value M (state_memory s) v = Just w ∧
+        t' = mk_thread (Return w) (Instantiate # K) V domain storage) ∧ s' = s ∧ forks = []
+      by (auto simp: object_step.cases new_object.def ancestor_send.def dest: combining_object_head
+        new_object_inspecting new_object_access combining_creation)
+  next
+    assume moved: (∃w. class_value M (state_memory s) v = Just w ∧
+        t' = mk_thread (Return w) (Instantiate # K) V domain storage) ∧ s' = s ∧ forks = []
+    then obtain w where denoted: class_value M (state_memory s) v = Just w
+        and thread: t' = mk_thread (Return w) (Instantiate # K) V domain storage
+      by blast
+    have ⟨Combining (new_object c) env [v]; K⟩
+        ⟶[object_inspecting_step M (state_memory s) (predefined_slots s) (linked_units s)] ⟨Return w; Instantiate # K⟩
+      using denoted
+      by (rule object_inspecting_step.intros(2))
+    then show (mk_thread (Combining (new_object c) env [v]) K V domain storage, s) ⟶[object_step p M] (t', s') ⊳ forks
+      using moved thread
+      by (auto intro: object_step.intros)
+  qed
+
+  section Claims
+
+  /// The symbols of the class expressions and definitions that objects
+  /// evaluate: the class forms, `object … end` and groups of classes.
+  fun class_symbol : symbol → prop where
+    class_symbol (Class form) = ⊤ |
+    class_symbol (Expression Object) = ⊤ |
+    class_symbol (Item Classes) = ⊤ |
+    class_symbol s = ⊥
+
+  /// `object_claims x`: the configuration `x` evaluates a class expression
+  /// or definition, combines the evaluated subexpressions of a node of an
+  /// [`object_symbol`], applies an object constructor, constructs an
+  /// object, defines classes, has copied the cells of an object to copy, or
+  /// returns into a frame of object construction or copying. These are the
+  /// configurations that objects claim: their steps start from no other
+  /// ([`object_step_claimed`]).
+  def object_claims : configuration α → prop where
+    object_claims x =
+      (∃sym ts env. configuration_control x = Evaluating (node sym ts) env ∧ class_symbol sym) ∨
+        (∃sym ts env vs. configuration_control x = Combining (node sym ts) env vs ∧ object_symbol sym) ∨
+        (∃f vs. configuration_control x = Applying (ObjectConstructor f) vs) ∨
+        (∃c. configuration_control x = Constructing c) ∨
+        (∃classes allocated bodies r env. configuration_control x = DefiningClasses classes allocated bodies r env) ∨
+        (∃vs variables methods overrides env.
+          configuration_control x = Copying [] vs (CopyObject variables methods overrides env)) ∨
+        (∃v K. x = ⟨Return v; Instantiate # K⟩) ∨
+        (∃v c field K. x = ⟨Return v; FieldValue c field # K⟩) ∨
+        (∃v created run K. x = ⟨Return v; RunInitialisers created run # K⟩) ∨
+        (∃v c overrides env K. x = ⟨Return v; Overriding c overrides env # K⟩) ∨
+        ∃v c text overrides env K. x = ⟨Return v; Overridden c text overrides env # K⟩
+
+  /// Every head step of objects starts from a configuration that they
+  /// claim.
+  lemma object_head_claimed:
+      fixes α : {eq}
+    assumes object_head_step x y
+      shows object_claims x
+  using assms
+  by (induct rule: object_head_step.induct; safe; auto simp: object_claims.def class_structure.def
+    class_constraint.simps object_expression.def ancestor_send.def class_definitions.def)
+
+  /// Every inspecting step of objects starts from a configuration that
+  /// they claim.
+  lemma object_inspecting_claimed:
+      fixes α : {eq}
+    assumes object_inspecting_step M m slots units x y
+      shows object_claims x
+  using assms
+  by (induct rule: object_inspecting_step.induct; safe; auto simp: object_claims.def class_name.def
+    new_object.def send_expression.def self_send.def instance_variable.def
+    Language.OCaml.Syntax.Terms.object_copy.def)
+
+  /// Every access step of objects starts from a configuration that they
+  /// claim.
+  lemma object_access_claimed:
+      fixes α : {eq}
+    assumes object_access_step M slots units x m V y m' V'
+      shows object_claims x
+  using assms
+  by (induct rule: object_access_step.induct; safe; auto simp: object_claims.def instance_variable.def
+    set_instance_variable.def)
+
+  /// Every creation step starts from a configuration that objects claim.
+  lemma creation_claimed:
+    assumes creation_step n x y
+      shows object_claims x
+  using assms
+  by (induct rule: creation_step.induct; safe; simp add: object_claims.def)
+
+  /// Every step of objects starts from a configuration that they claim.
+  lemma object_step_claimed:
+      fixes α : {eq}
+    assumes (t, s) ⟶[object_step p M] (t', s') ⊳ forks
+      shows object_claims ⟨thread_control t; thread_frames t⟩
+  using assms
+  by (induct rule: object_step.induct)
+    (auto dest: object_head_claimed object_inspecting_claimed object_access_claimed creation_claimed)
+end
+
+/// The notation that prints the steps of this theory in the forms of
+/// [`MachineNotation`], with which it is read.
+bundle ObjectStepNotation where
+  notation (output) object_head_transition :
+      x:7 "⟶[" "object_head_step" "]" y:7 at 6 = object_head_step x y
+  notation (output) object_inspecting_transition :
+      x:7 "⟶[" "object_inspecting_step" M:1001 m:1001 slots:1001 units:1001 "]" y:7 at 6 =
+    object_inspecting_step M m slots units x y
+  notation (output) object_access_transition :
+      "⟨" c:0 ";" K:0 ";" m:0 ";" V:0 "⟩" "⟶[" "object_access_step" M:1001 slots:1001 units:1001 "]"
+        "⟨" c':0 ";" K':0 ";" m':0 ";" V':0 "⟩" at 6 =
+    object_access_step M slots units (mk_configuration c K) m V (mk_configuration c' K') m' V'
+  notation (output) creation_transition :
+      x:7 "⟶[" "creation_step" n:1001 "]" y:7 at 6 = creation_step n x y
+  notation (output) object_transition :
+      "(" t:0 "," s:0 ")" "⟶[" "object_step" p:1001 M:1001 "]" "(" t':0 "," s':0 ")" "⊳" forks:7 at 6 =
+    object_step p M t s t' s' forks
+end

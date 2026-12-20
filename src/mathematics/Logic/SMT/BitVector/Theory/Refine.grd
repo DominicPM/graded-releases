@@ -1,0 +1,167 @@
+/// Lazy refinement of the applications that the `QF_BV` theory solver
+/// abstracts. A wide multiplication, division, remainder or modulo of
+/// non-constant arguments is blasted at first as a free block, and its
+/// argument and output wires are observed (see
+/// [`theory@Logic.SMT.BitVector.Theory.State`]).
+///
+/// At a complete assignment the final check values every node by the
+/// reference semantics from the reported values of the opaque blocks
+/// (`Logic.SMT.BitVector.Theory.Model.node_values`). When these values are
+/// a model of the atoms ([`model_of_atoms`]), the assignment is accepted as
+/// it is: an abstract block whose reported value is not its operator's
+/// stays abstracted, since every atom agrees with the operator's value.
+/// Otherwise the final check refines the violated applications in the
+/// cones of the atoms that disagree ([`mark_cones`]): an application is
+/// violated when its block's reported value differs from its operator's
+/// value on the reported values of its arguments, by [`apply`]. A `Refine`
+/// entry blasts the operator's circuit by [`blast_entry`] and equates its
+/// output with the abstract block, so that the SAT engine must revise the
+/// assignment. An atom that disagrees has a violated application in its
+/// cone, since the circuits force every other blasted block to its
+/// operator's value and an atom to the value of its term's block; when none
+/// is violated, as when a block has no reported value yet, every violated
+/// abstracted application is refined, and the assignment is accepted only
+/// if none is. Refined gate clauses are queued like the others, so `Gate k`
+/// still names the `k`-th gate clause of the reference blaster.
+theory Logic.SMT.BitVector.Theory.Refine where
+
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+open import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Data.Word.Bitvector.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.SMT.BitVector.Compilation.Basic
+open import Logic.SMT.BitVector.Theory.Blast.Certificate
+open import Logic.SMT.BitVector.Theory.Blast.Telescope
+open import Logic.SMT.BitVector.Theory.Model
+open import Logic.SMT.BitVector.Theory.Semantics
+open import Logic.SMT.BitVector.Theory.State
+open import Order.Linear
+
+/// The values of blocks under the reported values of their wires.
+section Values
+
+/// The bitvector of the block of a node under the reported values, or
+/// `Nothing` when a wire of the block has no reported value.
+def block_word : state → ℕ → maybe bitvector where
+  block_word s n =
+    let block = block_of s n in
+    Maybe.map (bitvector (length block)) (block_value (values s) block)
+
+/// Whether the reported values satisfy an abstracted node: its operator
+/// applied to the values of its arguments gives the value of its block. A
+/// node with a wire that has no reported value is not satisfied.
+def satisfied : state → ℕ → bool where
+  satisfied s n =
+    (case Vector.get (shapes s) n of
+       Just (Application f) ⇒
+         default False
+           (Maybe.bind (Maybe.bind (traverse (block_word s) (argument_nodes s n)) (apply f)) (λresult.
+              Maybe.map (value result == ·) (block_value (values s) (block_of s n))))
+     | other ⇒ False)
+
+/// Checking the values of the nodes against the atoms.
+section Checking
+
+/// Whether the values of the nodes, by node, are a model of the atoms:
+/// the reported values determine every node, and every node agrees with
+/// the reported truth of its atom.
+def model_of_atoms : state → Vector.vector bitvector → bool where
+  model_of_atoms s computed =
+    allb (λn. determined s n && agrees s computed n) [0 ..< Vector.size (terms s)]
+
+/// The nodes that disagree with the reported truths of their atoms, given
+/// the values of the nodes.
+def disagreeing : state → Vector.vector bitvector → list ℕ where
+  disagreeing s computed =
+    filter (λn. notb (agrees s computed n)) [0 ..< Vector.size (terms s)]
+
+/// Mark the nodes of the cones of the nodes on a stack, arguments below
+/// their applications. Every step spends one unit of fuel.
+fun mark_cones : ℕ → list ℕ → state → Vector.vector bool → Vector.vector bool where
+  mark_cones Zero stack s marks = marks |
+  mark_cones (Suc fuel) [] s marks = marks |
+  mark_cones (Suc fuel) (n # rest) s marks =
+    if default True (Vector.get marks n) then mark_cones fuel rest s marks
+    else mark_cones fuel (argument_nodes s n ++ rest) s (Vector.set marks n True)
+
+/// The marks of the nodes in the cones of some nodes. The fuel covers a
+/// visit of every node and argument.
+def cones : state → list ℕ → Vector.vector bool where
+  cones s roots =
+    let count = Vector.size (terms s) in
+    let fuel = Suc (length roots + count + Vector.size (operands s)) in
+    mark_cones fuel roots s (Vector.make count False)
+
+/// Refinement of violated abstractions.
+section Refinement
+
+/// Refine an abstracted node from a first wire, giving the next free wire:
+/// blast its operator's circuit equated with its abstract block, and queue
+/// the gate clauses. A circuit beyond the wire budget leaves the state
+/// exhausted, and one whose next free wire falls below its first wire is
+/// refused. The circuits that the compiler builds never fall below it; the
+/// test exists so that the correctness of the solver's certificate needs no
+/// induction over the circuits.
+def refine_node : state → ℕ → ℕ → state × ℕ where
+  refine_node s n start =
+    (let e = Refine (read (node_entries s) n - 1) start in
+     case blast_entry (Limits (wire_budget s) 0) (earlier s) (known s) (frontier_wire s) e of
+       Nothing ⇒ (with_exhausted True s, start)
+     | Just result ⇒
+         if start ≤? next_wire result then (push_entry s e result, next_wire result)
+         else (refuse s, start))
+
+/// Refine the violated nodes of a list of abstracted nodes that a test
+/// chooses, from a first wire, accumulating the nodes that stay abstracted
+/// in reverse; gives the next free wire. Once the state is exhausted no
+/// node is refined.
+fun refine_violated : (ℕ → bool) → list ℕ → list ℕ → state → ℕ → state × ℕ where
+  refine_violated chosen kept [] s next = (with_abstracted (reverse kept) s, next) |
+  refine_violated chosen kept (n # rest) s next =
+    if exhausted s || notb (chosen n) || satisfied s n then
+      refine_violated chosen (n # kept) rest s next
+    else
+      let (later, after) = refine_node s n next in
+      refine_violated chosen (if exhausted later then n # kept else kept) rest later after
+
+/// Refine every violated abstracted node from a first wire, giving the
+/// next free wire and whether the assignment is accepted, which it is when
+/// the state is not exhausted and every node stays abstracted.
+def refine_all : state → ℕ → state × ℕ × bool where
+  refine_all s start =
+    let nodes = abstracted s in
+    let (later, after) = refine_violated (constant True) [] nodes s start in
+    (later, after, notb (exhausted later) && length (abstracted later) == length nodes)
+
+/// The final check at a complete assignment, from a first wire. Without
+/// abstracted nodes the assignment is accepted unless the state is
+/// exhausted. Otherwise it is accepted as it is when the values of the
+/// nodes are a model of the atoms; when they are not, the violated nodes in
+/// the cones of the atoms that disagree are refined, and when none of
+/// these is violated, every violated node is, as [`refine_all`] does.
+/// Gives the next free wire and whether the assignment is accepted; a
+/// rejected assignment has its refinements queued, unless the state is
+/// exhausted.
+def final_check : state → ℕ → state × ℕ × bool where
+  final_check s start =
+    (case abstracted s of
+       [] ⇒ (s, start, notb (exhausted s))
+     | nodes ⇒
+         let computed = node_values s in
+         if model_of_atoms s computed then (s, start, notb (exhausted s))
+         else
+           let marks = cones s (disagreeing s computed) in
+           let chosen = (λn. default False (Vector.get marks n)) in
+           let (later, after) = refine_violated chosen [] nodes s start in
+           if exhausted later || notb (length (abstracted later) == length nodes) then
+             (later, after, False)
+           else refine_all s start)

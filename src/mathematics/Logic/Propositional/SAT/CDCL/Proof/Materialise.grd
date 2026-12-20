@@ -1,0 +1,1061 @@
+/// Making a theory's explanation the reason of a variable keeps the engine
+/// checked.
+///
+/// The theory loop explains a literal that the theory propagated, whose
+/// reason is `1`, by asking the theory for a clause
+/// ([`Logic.Propositional.SAT.CDCL.Propagator.External.materialise`]).
+/// Through a propagator whose lemmas have distinct literals
+/// ([`Logic.Propositional.SAT.CDCL.Propagator.Frame.distinct_lemmas`]),
+/// explaining has three outcomes ([`materialise_explained_cases`],
+/// [`materialise_cases`]): nothing the log depends on changes, or the
+/// clause is logged as a lemma and becomes either the root-level unit
+/// clause of the literal or, arranged to watch the literal and a false
+/// literal, its reason. Explaining changes only the
+/// reason of the variable among the fields that the analysis of a conflict
+/// reads ([`materialise_local`]), keeps the invariants of the engine
+/// ([`materialise_invariant`]), and so is an explainer
+/// ([`materialise_explainer`]). The arranged reason is a permutation of the
+/// clause logged, which the store holds up to order, so explaining keeps
+/// the log checked ([`materialise_checked_log`],
+/// [`materialise_checked_explainer`]).
+///
+/// Logging a theory lemma and storing it as a unit clause or, arranged to
+/// watch two of its literals, as a reason keeps the log checked
+/// ([`log_unit_checked`], [`store_watching_checked`]) and the invariants of
+/// the engine ([`store_watching_invariants`]).
+///
+/// Every result holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Proof.Materialise where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Encoding
+import Logic.Propositional.CNF.Proof.Propagation as Propagation
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Touched
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Learn
+open import Logic.Propositional.SAT.CDCL.Proof.Root
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Basic
+open import Logic.Propositional.SAT.CDCL.Propagator.External
+open import Logic.Propositional.SAT.CDCL.Propagator.Frame
+open import Logic.Propositional.SAT.CDCL.Propagator.Lemma
+open import Logic.Propositional.SAT.CDCL.Propagator.Notify
+open import Logic.Propositional.SAT.CDCL.Search.Eager
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.State.Basic
+import Logic.Propositional.SAT.CDCL.State.Clauses as Clauses
+open import Logic.Propositional.SAT.CDCL.State.Fixed
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+/// Storing theory lemmas.
+section Storing theory lemmas
+
+/// **Logging a theory unit keeps the log checked**: logging the unit clause
+/// of a literal `l` that does not fail, whose variable has the theory's
+/// reason `1`, as a lemma under the next identifier, and recording it as
+/// the unit clause of the variable with reason `0`, keeps the log checked
+/// with the store that holds the lemma.
+lemma log_unit_checked:
+  assumes checked: checked_log n clauses store w
+      and invariant: engine_invariant w
+      and named: variable l = v
+      and unfailed: value w l ≠ Fails
+      and theory_reason: reason_of w v = 1
+    shows checked_log n clauses (Array.push store (Just (Proof.decode [l])))
+      (with_reasons (Array.set (reasons w) v 0)
+        (with_units (Array.set (units w) v (next_id w))
+          (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) [l] g) w))))
+proof -
+  let ?store = Array.push store (Just (Proof.decode [l]))
+  let ?s3 = with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) [l] g) w)
+  let ?m = with_reasons (Array.set (reasons w) v 0) (with_units (Array.set (units w) v (next_id w)) ?s3)
+  have checked_s3: checked_log n clauses ?store ?s3
+    by (rule add_lemma_checked[OF checked])
+  have fresh: next_id w = Array.length store
+   and room: variables w ≤ Array.length (units w)
+    using checked
+    by (auto simp: checked_log.def)
+  have units_s3: units_stored ?store ?s3
+    using checked_s3
+    by (simp add: checked_log.def)
+  have consistent: trail_consistent w
+   and recorded: levels_recorded w
+    using invariant
+    by (auto simp: engine_invariant.def trail_invariant.def)
+  have set: reason_of w v ≠ 0
+    using theory_reason
+    by simp
+  have below: v < variables w
+    by (rule reason_variable_below[OF recorded set])
+  have inside: v < Array.length (units w)
+    using below room
+    by omega
+  have each: Propagation.lookup_clause ?store (unit_of ?m (variable (trail_at ?m q))) =
+      Just [read_literal (trail_at ?m q)]
+      if here: q < assigned ?m
+     and rooted: level_of ?m (variable (trail_at ?m q)) = 0
+     and decided: reason_of ?m (variable (trail_at ?m q)) = 0 for q
+  proof (cases (variable (trail_at w q) = v))
+    case True
+    have here_w: q < assigned w
+      using here
+      by simp
+    have same_variable: variable (trail_at w q) = variable l
+      using True named
+      by simp
+    have literal: trail_at w q = l
+      by (rule trail_at_variable_unfailed[OF consistent here_w same_variable unfailed])
+    have unit_v: unit_of ?m v = next_id w
+      using inside
+      by (simp add: unit_of.def)
+    show ?thesis
+      using literal unit_v True fresh
+      by (simp add: trail_at.def Proof.decode.def)
+  next
+    case False
+    have apart: v ≠ variable (trail_at w q)
+      using False
+      by auto
+    have old: reason_of ?m (variable (trail_at w q)) = reason_of ?s3 (variable (trail_at w q)) ∧
+        unit_of ?m (variable (trail_at w q)) = unit_of ?s3 (variable (trail_at w q))
+      using apart
+      by (simp add: reason_of.def unit_of.def)
+    have q < assigned ?s3 ∧ level_of ?s3 (variable (trail_at ?s3 q)) = 0 ∧
+        reason_of ?s3 (variable (trail_at ?s3 q)) = 0
+      using here rooted decided old
+      by (simp add: trail_at.def level_of.def)
+    then have Propagation.lookup_clause ?store (unit_of ?s3 (variable (trail_at ?s3 q))) =
+        Just [read_literal (trail_at ?s3 q)]
+      using units_s3
+      by (simp add: units_stored.def Function.Basic.let_in.def)
+    then show ?thesis
+      using old
+      by (simp add: trail_at.def)
+  qed
+  have units_m: units_stored ?store ?m
+    using each
+    by (simp add: units_stored.def Function.Basic.let_in.def)
+  show ?thesis
+    using checked_s3 units_m
+    by (simp add: checked_log.def arena_stored.def fresh)
+qed
+
+/// **Storing a theory lemma as a reason keeps the log checked**: logging a
+/// clause `c` of distinct literals as a lemma under the next identifier
+/// and storing it arranged to watch two of its literals `l` and `f`, with
+/// the stored clause as the reason of a variable, keeps the log checked
+/// with the store that holds the lemma, since the store holds clauses up
+/// to order.
+lemma store_watching_checked:
+  assumes checked: checked_log n clauses store w
+      and invariant: engine_invariant w
+      and unique: distinct c
+      and member: l ∈ c
+      and other: f ∈ c
+      and apart: f ≠ l
+      and stored: Clauses.store (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w))
+        (next_id w) True k (watching c l f) = (u, r)
+    shows checked_log n clauses (Array.push store (Just (Proof.decode c)))
+      (with_reasons (Array.set (reasons u) v r) u)
+proof -
+  let ?store = Array.push store (Just (Proof.decode c))
+  let ?s3 = with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w)
+  have checked_s3: checked_log n clauses ?store ?s3
+    by (rule add_lemma_checked[OF checked])
+  have fresh: next_id w = Array.length store
+   and listed_w: arena_stored store w
+    using checked
+    by (auto simp: checked_log.def)
+  have laid: Layout.well_formed (arena ?s3)
+    using invariant
+    by (simp add: engine_invariant.def)
+  have distinguished: l ≠ f
+    using apart
+    by auto
+  have permuted: Permutation.permutation (watching c l f) c
+    using watching_permutation[OF unique member other distinguished]
+    by blast
+  have reordered: Permutation.permutation (Proof.decode c) (Proof.decode (watching c l f))
+    using Permutation.map Permutation.sym permuted
+    by (simp add: Proof.decode.def)
+  have found: Propagation.lookup_clause ?store (next_id w) = Just (Proof.decode c)
+    using fresh
+    by simp
+  have recorded_c: stores_clause ?store (next_id w) (Proof.decode (watching c l f))
+    by (rule stores_clause_permutation[OF stores_clause_lookup[OF found] reordered])
+  have older: ∀d. d ∈ Layout.references (arena ?s3) ⇒ ¬lift (Arena.garbage (arena ?s3) d) ⇒
+      Arena.identifier (arena ?s3) d < next_id w
+    using arena_stored_below[OF listed_w] fresh
+    by simp
+  have unused: ∀d. d ∈ Layout.references (arena ?s3) ⇒ ¬lift (Arena.garbage (arena ?s3) d) ⇒
+      Arena.identifier (arena ?s3) d ≠ next_id w
+    using older
+    by (blast dest: less_ne)
+  have checked_u: checked_log n clauses ?store u
+    by (rule store_checked[OF checked_s3 laid recorded_c unused stored])
+  have arranged: Layout.well_formed (arena u) ∧ Layout.references (arena u) = Layout.references (arena ?s3) ++ [r]
+    by (rule store_references[OF laid stored])
+  have laid_u: Layout.well_formed (arena u)
+   and listed_r: r ∈ Layout.references (arena u)
+    using arranged
+    by auto
+  have nonzero: r ≠ 0
+  proof -
+    have 2 ≤ r
+      using Layout.reference_inside[OF laid_u] listed_r
+      by (simp add: Arena.first.def)
+    then show ?thesis
+      by omega
+  qed
+  have units_u: units_stored ?store u
+    using checked_u
+    by (simp add: checked_log.def)
+  have units_m: units_stored ?store (with_reasons (Array.set (reasons u) v r) u)
+    by (rule units_stored_settle_reason[OF units_u nonzero])
+  show ?thesis
+    using checked_u units_m
+    by (simp add: checked_log.def arena_stored.def)
+qed
+
+/// **Storing a theory lemma as a reason keeps the invariants of the
+/// engine.** A clause `c` of distinct literals, arranged to watch its
+/// literal `l`, which does not fail and whose variable has the theory's
+/// reason `1`, and a second literal `f`, where every literal other than
+/// `l` fails at no higher level and an earlier trail position than `l`,
+/// and `l` lies at or after the fixed prefix of the trail, is stored as the
+/// reason of the variable of `l`. This keeps the invariants of the engine
+/// and its live clauses, every conflicting clause conflicting, and the
+/// reasons fixed.
+lemma store_watching_invariants:
+  assumes invariant: engine_invariant s
+      and unique: distinct c
+      and member: l ∈ c
+      and other: f ∈ c
+      and apart: f ≠ l
+      and theory_reason: reason_of s (variable l) = 1
+      and unfailed: value s l ≠ Fails
+      and others: ∀m. m ∈ c ⇒ m ≠ l ⇒ value s m = Fails ∧
+        level_of s (variable m) ≤ level_of s (variable l) ∧ position_of s (variable m) < position_of s (variable l)
+      and placed: fixed s ≤ position_of s (variable l)
+      and stored: Clauses.store s i e k (watching c l f) = (u, r)
+    shows engine_invariant (with_reasons (Array.set (reasons u) (variable l) r) u) ∧
+      keeps_clauses (with_reasons (Array.set (reasons u) (variable l) r) u) s ∧
+      (∀d. conflicting (values s) (arena s) d ⇒
+         conflicting (values (with_reasons (Array.set (reasons u) (variable l) r) u))
+           (arena (with_reasons (Array.set (reasons u) (variable l) r) u)) d) ∧
+      (reasons_fixed s ⇒ reasons_fixed (with_reasons (Array.set (reasons u) (variable l) r) u))
+proof -
+  let ?m = with_reasons (Array.set (reasons u) (variable l) r) u
+  obtain b ws where shaped: u = with_watches ws (with_arena b s)
+    by (rule store_frame[OF stored])
+  have recorded: levels_recorded s
+    using invariant
+    by (simp add: engine_invariant.def trail_invariant.def)
+  have set: reason_of s (variable l) ≠ 0
+    using theory_reason
+    by simp
+  have below: variable l < variables s
+    by (rule reason_variable_below[OF recorded set])
+  have code: l < variables s + variables s
+    using code_below_iff[of l (variables s)] below
+    by simp
+  have distinguished: l ≠ f
+    using apart
+    by auto
+  have watched_facts: distinct (watching c l f) ∧ Permutation.permutation (watching c l f) c ∧
+      (∀x. x ∈ watching c l f ⇔ x ∈ c) ∧ take 2 (watching c l f) = [l; f] ∧ 2 ≤ length (watching c l f)
+    by (rule watching_permutation[OF unique member other distinguished])
+  have unique_w: distinct (watching c l f)
+   and long: 2 ≤ length (watching c l f)
+   and watched: l ∈ take 2 (watching c l f)
+    using watched_facts
+    by auto
+  have others_w: ∀m. m ∈ watching c l f ⇒ m ≠ l ⇒ value s m = Fails ∧
+      level_of s (variable m) ≤ level_of s (variable l) ∧ position_of s (variable m) < position_of s (variable l)
+    using others watched_facts
+    by blast
+  have stored_facts: engine_invariant ?m ∧ 2 ≤ r ∧ r ∈ Layout.references (arena u) ∧
+      ¬lift (Arena.garbage (arena u) r) ∧ Arena.literals (arena u) r = watching c l f
+    by (rule store_reason_invariants[OF invariant unique_w long watched code unfailed others_w stored])
+  have laid: Layout.well_formed (arena s)
+    using invariant
+    by (simp add: engine_invariant.def)
+  have kept_refs: d ∈ Layout.references (arena u) if listed: d ∈ Layout.references (arena s) for d
+    using store_keeps[OF laid stored listed]
+    by blast
+  have clauses_m: keeps_clauses ?m s
+    using kept_refs shaped
+    by (simp add: keeps_clauses.def)
+  have conflict_m: conflicting (values ?m) (arena ?m) d if conflict: conflicting (values s) (arena s) d for d
+    using store_conflicting[OF laid stored conflict]
+    by simp
+  have fixed_m: reasons_fixed ?m if fixed_s: reasons_fixed s
+  proof -
+    have fixed_u: reasons_fixed u
+      using fixed_s shaped
+      by (simp add: reasons_fixed.def reason_of.def trail_at.def)
+    have recorded_u: levels_recorded u
+      using recorded shaped
+      by (simp add: levels_recorded.def level_of.def position_of.def trail_at.def level_start.def)
+    have allowed: r ≤ 1 ∨ fixed u ≤ position_of u (variable l)
+      using placed shaped
+      by (simp add: position_of.def)
+    show ?thesis
+      by (rule reasons_fixed_set_reason[OF fixed_u recorded_u allowed])
+  qed
+  show ?thesis
+    using stored_facts clauses_m conflict_m fixed_m
+    by blast
+qed
+
+/// The outcomes of explaining.
+section Explaining
+
+/// The causality check of a theory's explanation: when it passes, the
+/// variable lies at or after the fixed prefix of the trail, and every other
+/// literal of the clause has a variable at an earlier trail position.
+lemma earlier_positions:
+  assumes causal: earlier s v l c = True
+    shows fixed s ≤ position_of s v ∧
+      ∀m. m ∈ c ⇒ m ≠ l ⇒ position_of s (variable m) < position_of s v
+proof -
+  have split: fixed s ≤ position_of s v ∧
+      allb (λm. m == l || position_of s (variable m) <? position_of s v) c = True
+    using causal
+    by (cases (fixed s ≤? position_of s v); simp add: earlier.def)
+  have each: position_of s (variable m) < position_of s v
+      if inside: m ∈ c
+     and apart: m ≠ l for m
+    using split allb_member[of (λm. m == l || position_of s (variable m) <? position_of s v) c] inside apart
+    by auto
+  show ?thesis
+    using split each
+    by auto
+qed
+
+/// **The outcomes of explaining by the theory's explanation.** When the
+/// theory explains the literal `l` of `v` by a clause `c`, from the engine
+/// `w` brought up to date with the trail, explaining either leaves `w`,
+/// counts the explanation as unexplained, records `c` as the root-level
+/// unit clause of `l`, or stores `c`, arranged to watch `l` and a false
+/// literal `f`, as the reason of `v`, each time after logging `c` as a
+/// lemma.
+lemma materialise_explained_cases:
+  assumes distinct_explained: distinct_lemmas p
+      and chosen: l = (if value t (positive v) == Holds then positive v else negative v)
+      and explained: Basic.explain p (theory (synchronise p t)) l = (t1, Just (c, g))
+      and theory_state: w = with_theory t1 (synchronise p t)
+  obtains (unchanged) where materialise p t v = w
+    | (counted) k where materialise p t v = with_counts k w
+    | (unit) where value w l ≠ Fails
+      and reason_of w v = 1
+      and level_of w v = 0
+      and c = [l]
+      and materialise p t v = with_reasons (Array.set (reasons w) v 0)
+        (with_units (Array.set (units w) v (next_id w))
+          (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w)))
+    | (reason) f n u r where value w l ≠ Fails
+      and reason_of w v = 1
+      and distinct c
+      and l ∈ c
+      and f ∈ c
+      and f ≠ l
+      and ∀m. m ∈ c ⇒ m ≠ l ⇒ value w m = Fails ∧ level_of w (variable m) ≤ level_of w v ∧
+        position_of w (variable m) < position_of w v
+      and fixed w ≤ position_of w v
+      and Clauses.store (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w))
+        (next_id w) True n (watching c l f) = (u, r)
+      and materialise p t v = with_reasons (Array.set (reasons u) v r) u
+proof -
+  let ?sum = summarise c (values w) (levels w) nothing
+  let ?unit = free ?sum == 1 && falses ?sum == 0 && level_of w v == 0
+  let ?reason = free ?sum == 1 && 1 ≤? falses ?sum && first_level ?sum ≤? level_of w v
+  let ?usable = reason_of w v == 1 && first_free ?sum == l && (?unit || ?reason)
+  have setup: l = (if value t (positive v) == Holds then positive v else negative v) ∧
+      Basic.explain p (theory (synchronise p t)) l = (t1, Just (c, g)) ∧ w = with_theory t1 (synchronise p t)
+    using chosen explained theory_state
+    by blast
+  have unusable_case: thesis if unusable: ?usable = False
+  proof -
+    have materialise p t v = w
+      using setup unusable
+      by (simp add: materialise.def Function.Basic.let_in.def)
+    then show thesis
+      by (rule unchanged)
+  qed
+  have uncaused_case: thesis
+      if usable: ?usable = True
+     and not_unit: ?unit = False
+     and uncaused: earlier w v l c = False
+  proof -
+    have theory_reason: reason_of w v = 1
+     and first: first_free ?sum = l
+     and is_reason: ?reason = True
+      using usable not_unit
+      by auto
+    have materialise p t v = with_counts (with_unexplained (Suc (unexplained (counts w))) (counts w)) w
+      using setup usable not_unit uncaused theory_reason first is_reason
+      by (simp add: materialise.def Function.Basic.let_in.def)
+    then show thesis
+      by (rule counted)
+  qed
+  have unit_case: thesis
+      if usable: ?usable = True
+     and is_unit: ?unit = True
+  proof -
+    have single: free ?sum = 1
+     and none: falses ?sum = 0
+     and root: level_of w v = 0
+      using is_unit
+      by auto
+    have theory_reason: reason_of w v = 1
+     and first: first_free ?sum = l
+      using usable
+      by auto
+    have result: materialise p t v = with_reasons (Array.set (reasons w) v 0)
+        (with_units (Array.set (units w) v (next_id w))
+          (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w)))
+      using setup usable is_unit theory_reason first
+      by (simp add: materialise.def Function.Basic.let_in.def)
+    have shape: c = [l]
+      using summarise_unit[OF single none]
+      by (simp only: first)
+    have unfailed: value w l ≠ Fails
+      using summarise_one_free[OF single]
+      by (simp only: first value.def)
+    show thesis
+      by (rule unit[OF unfailed theory_reason root shape result])
+  qed
+  have reason_case: thesis
+      if usable: ?usable = True
+     and not_unit: ?unit = False
+     and caused: earlier w v l c = True
+  proof -
+    have parts: reason_of w v = 1 ∧ first_free ?sum = l ∧ free ?sum = 1 ∧
+        (falses ?sum = 0 ∧ level_of w v = 0 ∨ 1 ≤ falses ?sum ∧ first_level ?sum ≤ level_of w v)
+      using usable
+      by auto
+    have not_root_unit: ¬(falses ?sum = 0 ∧ level_of w v = 0)
+      using not_unit parts
+      by auto
+    have theory_reason: reason_of w v = 1
+     and first: first_free ?sum = l
+     and single: free ?sum = 1
+     and one_false: 1 ≤ falses ?sum
+     and low: first_level ?sum ≤ level_of w v
+      using parts not_root_unit
+      by auto
+    have some_false: 0 < falses ?sum
+      using one_false
+      by omega
+    have counts: reason_of w v = 1 ∧ first_free ?sum = l ∧ free ?sum = 1 ∧ 1 ≤ falses ?sum ∧
+        first_level ?sum ≤ level_of w v ∧ (falses ?sum == 0) = False
+      using theory_reason first single one_false low
+      by (cases (falses ?sum); simp)
+    let ?f = first_false ?sum
+    let ?n = free ?sum + falses ?sum
+    let ?s3 = with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w)
+    obtain u r where stored: Clauses.store ?s3 (next_id w) True ?n (watching c l ?f) = (u, r)
+      by (cases (Clauses.store ?s3 (next_id w) True ?n (watching c l ?f))) auto
+    have result: materialise p t v = with_reasons (Array.set (reasons u) v r) u
+      using setup usable not_unit caused counts stored
+      by (simp add: materialise.def Function.Basic.let_in.def)
+    have unique: distinct c
+      using distinct_explained explained
+      by (auto simp: distinct_lemmas.def)
+    have summary: l ∈ c ∧ value w l ≠ Fails ∧ ?f ∈ c ∧ ?f ≠ l ∧
+        (∀m. m ∈ c ⇒ m ≠ l ⇒ value w m = Fails ∧ level_of w (variable m) ≤ level_of w v)
+      using summarise_reason[OF single some_false low]
+      by (simp only: first value.def level_of.def)
+    have positions: fixed w ≤ position_of w v ∧
+        ∀m. m ∈ c ⇒ m ≠ l ⇒ position_of w (variable m) < position_of w v
+      by (rule earlier_positions[OF caused])
+    have member: l ∈ c
+     and unfailed: value w l ≠ Fails
+     and other: ?f ∈ c
+     and apart: ?f ≠ l
+     and placed: fixed w ≤ position_of w v
+      using summary positions
+      by auto
+    have others: ∀m. m ∈ c ⇒ m ≠ l ⇒ value w m = Fails ∧ level_of w (variable m) ≤ level_of w v ∧
+        position_of w (variable m) < position_of w v
+      using summary positions
+      by blast
+    show thesis
+      by (rule reason[of ?f ?n u r, OF unfailed theory_reason unique member other apart others placed stored
+        result])
+  qed
+  have usable_case: thesis if usable: ?usable = True
+  proof (cases ?unit)
+    case True
+    show thesis
+      using unit_case[OF usable] True
+      by simp
+  next
+    case False
+    show thesis
+      using uncaused_case[OF usable] reason_case[OF usable] False
+      by (cases (earlier w v l c); simp)
+  qed
+  show thesis
+    using unusable_case usable_case
+    by (cases ?usable; simp)
+qed
+
+/// **The three outcomes of making a theory's explanation the reason of a
+/// variable.** Through a propagator of distinct lemmas, explaining `v`
+/// either keeps everything the log checking depends on (`kept`: no
+/// explanation, an unusable one, or one that fails the causality check and
+/// is only counted), or logs the explanation `c` as a lemma under the next
+/// identifier and then either records it as the root-level unit clause of
+/// the literal `l` of `v` (`unit`), or stores it, arranged to watch `l` and
+/// a false literal `f`, as the reason of `v` (`reason`). In each case the
+/// engine before the lemma keeps what the log checking depends on, the
+/// marks, the touched variables and the active variables, and `v` had the
+/// theory's reason `1`.
+lemma materialise_cases:
+  assumes distinct_explained: distinct_lemmas p
+  obtains (kept) where keeps_checked (materialise p t v) t
+      and marks (materialise p t v) = marks t
+      and touched (materialise p t v) = touched t
+    | (unit) w l c g where keeps_checked w t
+      and marks w = marks t
+      and touched w = touched t
+      and variable l = v
+      and value w l ≠ Fails
+      and reason_of w v = 1
+      and level_of w v = 0
+      and c = [l]
+      and materialise p t v = with_reasons (Array.set (reasons w) v 0)
+        (with_units (Array.set (units w) v (next_id w))
+          (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w)))
+    | (reason) w l c g f n u r where keeps_checked w t
+      and marks w = marks t
+      and touched w = touched t
+      and variable l = v
+      and value w l ≠ Fails
+      and reason_of w v = 1
+      and distinct c
+      and l ∈ c
+      and f ∈ c
+      and f ≠ l
+      and ∀m. m ∈ c ⇒ m ≠ l ⇒ value w m = Fails ∧ level_of w (variable m) ≤ level_of w v ∧
+        position_of w (variable m) < position_of w v
+      and fixed w ≤ position_of w v
+      and Clauses.store (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w))
+        (next_id w) True n (watching c l f) = (u, r)
+      and materialise p t v = with_reasons (Array.set (reasons u) v r) u
+proof -
+  let ?l = (if value t (positive v) == Holds then positive v else negative v)
+  let ?s1 = synchronise p t
+  obtain t1 answer where explained: Basic.explain p (theory ?s1) ?l = (t1, answer)
+    by (cases (Basic.explain p (theory ?s1) ?l)) auto
+  let ?w = with_theory t1 ?s1
+  have common: keeps_checked ?w t ∧ marks ?w = marks t ∧ touched ?w = touched t
+    using synchronise_keeps_checked[of p t]
+    by (simp add: synchronise.def Function.Basic.let_in.def Prelude.Product.uncurry.def keeps_checked.def
+      keeps_engine.def)
+  have counted: keeps_checked (with_counts k ?w) t ∧ marks (with_counts k ?w) = marks t ∧
+      touched (with_counts k ?w) = touched t for k
+    using common
+    by (simp add: keeps_checked.def keeps_engine.def)
+  have named: variable ?l = v
+    by (cases (value t (positive v) == Holds); simp)
+  have nothing_case: thesis if none: answer = Nothing
+  proof -
+    have materialise p t v = ?w
+      using explained none
+      by (simp add: materialise.def Function.Basic.let_in.def)
+    then show thesis
+      using kept common
+      by simp
+  qed
+  have keeps: keeps_checked ?w t
+   and marked: marks ?w = marks t
+   and untouched: touched ?w = touched t
+    using common
+    by auto
+  have just_case: thesis if some: answer = Just (c, g) for c g
+  proof -
+    have found: Basic.explain p (theory ?s1) ?l = (t1, Just (c, g))
+      using explained some
+      by simp
+    have chosen: ?l = ?l
+     and state: ?w = ?w
+      by auto
+    show thesis
+    proof (rule materialise_explained_cases[OF distinct_explained chosen found state])
+      assume materialise p t v = ?w
+      then show thesis
+        using kept common
+        by simp
+    next
+         fix k
+      assume materialise p t v = with_counts k ?w
+      then show thesis
+        using kept counted[of k]
+        by simp
+    next
+      assume unfailed: value ?w ?l ≠ Fails
+         and theory_reason: reason_of ?w v = 1
+         and root: level_of ?w v = 0
+         and shape: c = [?l]
+         and result: materialise p t v = with_reasons (Array.set (reasons ?w) v 0)
+            (with_units (Array.set (units ?w) v (next_id ?w))
+              (with_next_id (Suc (next_id ?w)) (with_log (Proof.add_lemma (log ?w) (next_id ?w) c g) ?w)))
+      show thesis
+        by (rule unit[OF keeps marked untouched named unfailed theory_reason root shape result])
+    next
+         fix f n u r
+      assume unfailed: value ?w ?l ≠ Fails
+         and theory_reason: reason_of ?w v = 1
+         and unique: distinct c
+         and member: ?l ∈ c
+         and other: f ∈ c
+         and apart: f ≠ ?l
+         and others: ∀m. m ∈ c ⇒ m ≠ ?l ⇒ value ?w m = Fails ∧
+            level_of ?w (variable m) ≤ level_of ?w v ∧ position_of ?w (variable m) < position_of ?w v
+         and placed: fixed ?w ≤ position_of ?w v
+         and stored: Clauses.store
+            (with_next_id (Suc (next_id ?w)) (with_log (Proof.add_lemma (log ?w) (next_id ?w) c g) ?w))
+            (next_id ?w) True n (watching c ?l f) = (u, r)
+         and result: materialise p t v = with_reasons (Array.set (reasons u) v r) u
+      show thesis
+        by (rule reason[OF keeps marked untouched named unfailed theory_reason unique member other apart others
+          placed stored result])
+    qed
+  qed
+  show thesis
+  proof (cases answer)
+    case Nothing
+    show thesis
+      by (rule nothing_case[OF Nothing])
+  next
+    case (Just found)
+    obtain c g where pair: found = (c, g)
+      by (cases found) auto
+    show thesis
+      by (rule just_case[of c g]; simp add: Just pair)
+  qed
+qed
+
+/// Making a theory's explanation the reason of `v` changes only the
+/// reason of `v` among the fields the explanation of a conflict reads: the
+/// trail, the assignment, the levels and the positions, the variables, the
+/// control stack and the level, the assumptions, the recent clauses, the
+/// saved trail, the marks, the touched variables and the active variables
+/// stay the same.
+lemma materialise_local:
+  assumes distinct_explained: distinct_lemmas p
+    shows trail (materialise p t v) = trail t ∧ assigned (materialise p t v) = assigned t ∧
+      fixed (materialise p t v) = fixed t ∧
+      Array.length (reasons (materialise p t v)) = Array.length (reasons t) ∧
+      (∀u. u ≠ v ⇒ reason_of (materialise p t v) u = reason_of t u) ∧
+      values (materialise p t v) = values t ∧ levels (materialise p t v) = levels t ∧
+      positions (materialise p t v) = positions t ∧ variables (materialise p t v) = variables t ∧
+      control (materialise p t v) = control t ∧ level (materialise p t v) = level t ∧
+      assumptions (materialise p t v) = assumptions t ∧ recent (materialise p t v) = recent t ∧
+      saved (materialise p t v) = saved t ∧ marks (materialise p t v) = marks t ∧
+      touched (materialise p t v) = touched t ∧ active (materialise p t v) = active t
+proof (rule materialise_cases[OF distinct_explained, of t v])
+  assume checked: keeps_checked (materialise p t v) t
+     and marked: marks (materialise p t v) = marks t
+     and untouched: touched (materialise p t v) = touched t
+  show ?thesis
+    using checked marked untouched
+    by (simp add: keeps_checked.def keeps_engine.def reason_of.def)
+next
+     fix w l c g
+  assume checked: keeps_checked w t
+     and marked: marks w = marks t
+     and untouched: touched w = touched t
+     and named: variable l = v
+     and unfailed: value w l ≠ Fails
+     and theory_reason: reason_of w v = 1
+     and level_of w v = 0
+     and c = [l]
+     and result: materialise p t v = with_reasons (Array.set (reasons w) v 0)
+        (with_units (Array.set (units w) v (next_id w))
+          (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w)))
+  have others: reason_of (materialise p t v) x = reason_of t x if apart: x ≠ v for x
+  proof -
+    have v ≠ x
+      using apart
+      by auto
+    then show ?thesis
+      using checked result
+      by (simp add: keeps_checked.def keeps_engine.def reason_of.def)
+  qed
+  show ?thesis
+    using checked marked untouched result others
+    by (simp add: keeps_checked.def keeps_engine.def)
+next
+     fix w l c g f n u r
+  assume checked: keeps_checked w t
+     and marked: marks w = marks t
+     and untouched: touched w = touched t
+     and named: variable l = v
+     and unfailed: value w l ≠ Fails
+     and theory_reason: reason_of w v = 1
+     and distinct c
+     and l ∈ c
+     and f ∈ c
+     and apart: f ≠ l
+     and ∀m. m ∈ c ⇒ m ≠ l ⇒ value w m = Fails ∧ level_of w (variable m) ≤ level_of w v ∧
+        position_of w (variable m) < position_of w v
+     and fixed w ≤ position_of w v
+     and stored: Clauses.store (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w))
+        (next_id w) True n (watching c l f) = (u, r)
+     and result: materialise p t v = with_reasons (Array.set (reasons u) v r) u
+  obtain b ws where shaped: u = with_watches ws (with_arena b
+      (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w)))
+    by (rule store_frame[OF stored])
+  have others: reason_of (materialise p t v) x = reason_of t x if distinct_variable: x ≠ v for x
+  proof -
+    have v ≠ x
+      using distinct_variable
+      by auto
+    then show ?thesis
+      using checked result shaped
+      by (simp add: keeps_checked.def keeps_engine.def reason_of.def)
+  qed
+  show ?thesis
+    using checked marked untouched result shaped others
+    by (simp add: keeps_checked.def keeps_engine.def)
+qed
+
+/// The invariants of the engine.
+section Invariants
+
+/// **Making a theory's explanation the reason of a variable keeps the
+/// invariants of the engine** and its live clauses, keeps every
+/// conflicting clause conflicting, and keeps the reasons fixed.
+lemma materialise_invariant:
+  assumes distinct_explained: distinct_lemmas p
+      and invariant: engine_invariant t
+    shows engine_invariant (materialise p t v) ∧ keeps_clauses (materialise p t v) t ∧
+      (∀c. conflicting (values t) (arena t) c ⇒
+         conflicting (values (materialise p t v)) (arena (materialise p t v)) c) ∧
+      (reasons_fixed t ⇒ reasons_fixed (materialise p t v))
+proof (rule materialise_cases[OF distinct_explained, of t v])
+  assume checked: keeps_checked (materialise p t v) t
+     and marks (materialise p t v) = marks t
+     and touched (materialise p t v) = touched t
+  have same: keeps_engine (materialise p t v) t
+    using checked
+    by (simp add: keeps_checked.def)
+  have engine: engine_invariant (materialise p t v)
+    by (rule keeps_engine_invariants[OF same invariant])
+  show ?thesis
+    using same engine
+    by (simp add: keeps_engine.def keeps_clauses.def reasons_fixed.def reason_of.def trail_at.def)
+next
+     fix w l c g
+  assume checked: keeps_checked w t
+     and marks w = marks t
+     and touched w = touched t
+     and variable l = v
+     and value w l ≠ Fails
+     and reason_of w v = 1
+     and root: level_of w v = 0
+     and c = [l]
+     and result: materialise p t v = with_reasons (Array.set (reasons w) v 0)
+        (with_units (Array.set (units w) v (next_id w))
+          (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w)))
+  let ?s1 = with_units (Array.set (units w) v (next_id w))
+    (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w))
+  have same: keeps_engine ?s1 t
+    using checked
+    by (simp add: keeps_checked.def keeps_engine.def)
+  have engine_s1: engine_invariant ?s1
+    by (rule keeps_engine_invariants[OF same invariant])
+  have rooted: level_of ?s1 v = 0
+    using root
+    by (simp add: level_of.def)
+  have shaped: materialise p t v = with_reasons (Array.set (reasons ?s1) v 0) ?s1
+    using result
+    by simp
+  have engine_m: engine_invariant (materialise p t v)
+    using engine_invariant_set_root_reason[OF engine_s1 rooted] shaped
+    by simp
+  have recorded: levels_recorded ?s1
+    using engine_s1
+    by (simp add: engine_invariant.def trail_invariant.def)
+  have fixed_m: reasons_fixed (materialise p t v) if fixed_t: reasons_fixed t
+  proof -
+    have fixed_s1: reasons_fixed ?s1
+      using fixed_t same
+      by (simp add: keeps_engine.def reasons_fixed.def reason_of.def trail_at.def)
+    have allowed: (0 : ℕ) ≤ 1 ∨ fixed ?s1 ≤ position_of ?s1 v
+      by simp
+    show ?thesis
+      using reasons_fixed_set_reason[OF fixed_s1 recorded allowed] shaped
+      by simp
+  qed
+  have clauses_m: keeps_clauses (materialise p t v) t
+    using shaped same
+    by (simp add: keeps_engine.def keeps_clauses.def)
+  have conflict_m: ∀d. conflicting (values t) (arena t) d ⇒
+      conflicting (values (materialise p t v)) (arena (materialise p t v)) d
+    using shaped same
+    by (simp add: keeps_engine.def)
+  show ?thesis
+    using engine_m clauses_m conflict_m fixed_m
+    by blast
+next
+     fix w l c g f n u r
+  assume checked: keeps_checked w t
+     and marks w = marks t
+     and touched w = touched t
+     and named: variable l = v
+     and unfailed: value w l ≠ Fails
+     and theory_reason: reason_of w v = 1
+     and unique: distinct c
+     and member: l ∈ c
+     and other: f ∈ c
+     and apart: f ≠ l
+     and falsified: ∀m. m ∈ c ⇒ m ≠ l ⇒ value w m = Fails ∧ level_of w (variable m) ≤ level_of w v ∧
+        position_of w (variable m) < position_of w v
+     and placed: fixed w ≤ position_of w v
+     and stored: Clauses.store (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w))
+        (next_id w) True n (watching c l f) = (u, r)
+     and result: materialise p t v = with_reasons (Array.set (reasons u) v r) u
+  let ?s3 = with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w)
+  have same: keeps_engine ?s3 t
+    using checked
+    by (simp add: keeps_checked.def keeps_engine.def)
+  have engine_s3: engine_invariant ?s3
+    by (rule keeps_engine_invariants[OF same invariant])
+  have theory_s3: reason_of ?s3 (variable l) = 1
+    using theory_reason named
+    by (simp add: reason_of.def)
+  have unfailed_s3: value ?s3 l ≠ Fails
+    using unfailed
+    by (simp add: value.def)
+  have others_s3: ∀m. m ∈ c ⇒ m ≠ l ⇒ value ?s3 m = Fails ∧
+      level_of ?s3 (variable m) ≤ level_of ?s3 (variable l) ∧
+      position_of ?s3 (variable m) < position_of ?s3 (variable l)
+    using falsified named
+    by (simp add: value.def level_of.def position_of.def)
+  have placed_s3: fixed ?s3 ≤ position_of ?s3 (variable l)
+    using placed named
+    by (simp add: position_of.def)
+  have stored_facts: engine_invariant (materialise p t v) ∧ keeps_clauses (materialise p t v) ?s3 ∧
+      (∀d. conflicting (values ?s3) (arena ?s3) d ⇒
+         conflicting (values (materialise p t v)) (arena (materialise p t v)) d) ∧
+      (reasons_fixed ?s3 ⇒ reasons_fixed (materialise p t v))
+    using store_watching_invariants[OF engine_s3 unique member other apart theory_s3 unfailed_s3 others_s3
+        placed_s3 stored] result named
+    by simp
+  have clauses_s3: keeps_clauses ?s3 t
+    using same
+    by (simp add: keeps_engine.def keeps_clauses.def)
+  have clauses_m: keeps_clauses (materialise p t v) t
+    using keeps_clauses_transitive[OF clauses_s3] stored_facts
+    by blast
+  have conflict_s3: conflicting (values ?s3) (arena ?s3) d if conflict: conflicting (values t) (arena t) d for d
+    using conflict same
+    by (simp add: keeps_engine.def)
+  have fixed_s3: reasons_fixed ?s3 if fixed_t: reasons_fixed t
+    using fixed_t same
+    by (simp add: keeps_engine.def reasons_fixed.def reason_of.def trail_at.def)
+  show ?thesis
+    using stored_facts clauses_m conflict_s3 fixed_s3
+    by blast
+qed
+
+/// **Making a theory's explanation the reason of a variable is an
+/// [explainer][`Logic.Propositional.SAT.CDCL.Search.Invariants.explainer`]**
+/// for a propagator of distinct lemmas.
+theorem materialise_explainer:
+  assumes distinct_explained: distinct_lemmas p
+    shows explainer (materialise p)
+proof -
+  have fields: trail (materialise p t v) = trail t ∧ assigned (materialise p t v) = assigned t ∧
+      fixed (materialise p t v) = fixed t ∧
+      Array.length (reasons (materialise p t v)) = Array.length (reasons t) ∧
+      (∀u. u ≠ v ⇒ reason_of (materialise p t v) u = reason_of t u) ∧
+      values (materialise p t v) = values t ∧ levels (materialise p t v) = levels t ∧
+      positions (materialise p t v) = positions t ∧ variables (materialise p t v) = variables t ∧
+      control (materialise p t v) = control t ∧ level (materialise p t v) = level t ∧
+      assumptions (materialise p t v) = assumptions t ∧ recent (materialise p t v) = recent t ∧
+      saved (materialise p t v) = saved t ∧ marks (materialise p t v) = marks t ∧
+      touched (materialise p t v) = touched t ∧ active (materialise p t v) = active t for t v
+    by (rule materialise_local[OF distinct_explained])
+  have kept: engine_invariant (materialise p t v) ∧ keeps_clauses (materialise p t v) t ∧
+      (∀c. conflicting (values t) (arena t) c ⇒
+         conflicting (values (materialise p t v)) (arena (materialise p t v)) c) ∧
+      (reasons_fixed t ⇒ reasons_fixed (materialise p t v)) if invariant: engine_invariant t for t v
+    by (rule materialise_invariant[OF distinct_explained invariant])
+  have explaining: explainable (materialise p t v) ∧ keeps_clauses (materialise p t v) t
+      if ready: explainable t for t v
+  proof -
+    have invariant: engine_invariant t
+      using ready
+      by (simp add: explainable.def)
+    show ?thesis
+      using ready kept[OF invariant, of v] fields[of t v]
+      by (simp add: explainable.def touched_assigned.def trail_at.def)
+  qed
+  have conflicted: conflicting (values (materialise p t v)) (arena (materialise p t v)) c
+      if ready: explainable t
+     and conflict: conflicting (values t) (arena t) c for t c v
+  proof -
+    have invariant: engine_invariant t
+      using ready
+      by (simp add: explainable.def)
+    show ?thesis
+      using kept[OF invariant, of v] conflict
+      by blast
+  qed
+  have rooted: search_invariant (materialise p t v) ∧ level (materialise p t v) = 0
+      if ready: search_invariant t
+     and root: level t = 0 for t v
+  proof -
+    have invariant: engine_invariant t
+      using ready
+      by (simp add: search_invariant.def idle_invariant.def)
+    have facts: engine_invariant (materialise p t v) ∧ keeps_clauses (materialise p t v) t ∧
+        (reasons_fixed t ⇒ reasons_fixed (materialise p t v))
+      using kept[OF invariant, of v]
+      by blast
+    have recent_kept: d ∈ Layout.references (arena (materialise p t v))
+        if listed: d ∈ ring_references (recent (materialise p t v)) for d
+    proof -
+      have d ∈ Layout.references (arena t)
+        using ready listed fields[of t v]
+        by (simp add: search_invariant.def)
+      then show ?thesis
+        using facts
+        by (simp add: keeps_clauses.def)
+    qed
+    show ?thesis
+      using ready root facts recent_kept fields[of t v]
+      by (simp add: search_invariant.def idle_invariant.def fixed_invariant.def assumptions_fit.def
+        level_start.def)
+  qed
+  have localised: local_explanation (materialise p)
+    using fields
+    by (simp add: local_explanation.def)
+  show ?thesis
+    using explaining conflicted rooted localised fields
+    by (simp add: explainer.def keeps_variables.def)
+qed
+
+/// The log.
+section Checking the log
+
+/// **Making a theory's explanation the reason of a variable keeps the log
+/// checked**, with the store that holds the explanation when it is logged.
+/// A stored reason is the explanation arranged to watch its literal, a
+/// permutation of the clause logged, which the store holds up to order.
+lemma materialise_checked_log:
+  assumes distinct_explained: distinct_lemmas p
+      and invariant: engine_invariant t
+      and checked: checked_log n clauses store t
+    shows ∃store1. checked_log n clauses store1 (materialise p t v)
+proof (rule materialise_cases[OF distinct_explained, of t v])
+  assume same: keeps_checked (materialise p t v) t
+     and marks (materialise p t v) = marks t
+     and touched (materialise p t v) = touched t
+  show ?thesis
+    using checked_log_keeps[OF same checked]
+    by blast
+next
+     fix w l c g
+  assume same: keeps_checked w t
+     and marks w = marks t
+     and touched w = touched t
+     and named: variable l = v
+     and unfailed: value w l ≠ Fails
+     and theory_reason: reason_of w v = 1
+     and level_of w v = 0
+     and shape: c = [l]
+     and result: materialise p t v = with_reasons (Array.set (reasons w) v 0)
+        (with_units (Array.set (units w) v (next_id w))
+          (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w)))
+  have checked_w: checked_log n clauses store w
+    by (rule checked_log_keeps[OF same checked])
+  have engine_w: engine_invariant w
+    using keeps_engine_invariants[of w t] same invariant
+    by (simp add: keeps_checked.def)
+  show ?thesis
+    using log_unit_checked[OF checked_w engine_w named unfailed theory_reason, of g] result shape
+    by auto
+next
+     fix w l c g f k u r
+  assume same: keeps_checked w t
+     and marks w = marks t
+     and touched w = touched t
+     and variable l = v
+     and value w l ≠ Fails
+     and reason_of w v = 1
+     and unique: distinct c
+     and member: l ∈ c
+     and other: f ∈ c
+     and apart: f ≠ l
+     and ∀m. m ∈ c ⇒ m ≠ l ⇒ value w m = Fails ∧ level_of w (variable m) ≤ level_of w v ∧
+        position_of w (variable m) < position_of w v
+     and fixed w ≤ position_of w v
+     and stored: Clauses.store (with_next_id (Suc (next_id w)) (with_log (Proof.add_lemma (log w) (next_id w) c g) w))
+        (next_id w) True k (watching c l f) = (u, r)
+     and result: materialise p t v = with_reasons (Array.set (reasons u) v r) u
+  have checked_w: checked_log n clauses store w
+    by (rule checked_log_keeps[OF same checked])
+  have engine_w: engine_invariant w
+    using keeps_engine_invariants[of w t] same invariant
+    by (simp add: keeps_checked.def)
+  show ?thesis
+    using store_watching_checked[OF checked_w engine_w unique member other apart stored, of v] result
+    by auto
+qed
+
+/// **Making a theory's explanation the reason of a variable keeps the log
+/// checked** ([`checked_explainer`]) for a propagator of distinct lemmas.
+theorem materialise_checked_explainer:
+  assumes distinct_explained: distinct_lemmas p
+    shows checked_explainer n clauses (materialise p)
+proof -
+  have logged: (∃store1. checked_log n clauses store1 (materialise p t v)) ∧ marks_clear (materialise p t v)
+      if invariant: engine_invariant t
+     and checked: checked_log n clauses store t
+     and clear: marks_clear t for t v store
+  proof -
+    have marks (materialise p t v) = marks t
+      using materialise_local[of p t v, OF distinct_explained]
+      by blast
+    then show ?thesis
+      using materialise_checked_log[OF distinct_explained invariant checked, of v] clear
+      by (simp add: marks_clear.def)
+  qed
+  have conflicted: conflicting (values (materialise p t v)) (arena (materialise p t v)) c
+      if invariant: engine_invariant t
+     and conflict: conflicting (values t) (arena t) c for t v c
+    using materialise_invariant[OF distinct_explained invariant, of v] conflict
+    by blast
+  show ?thesis
+    using logged conflicted
+    by (simp add: checked_explainer.def)
+qed

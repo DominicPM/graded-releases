@@ -1,0 +1,860 @@
+/// Garbage collection keeps the invariants of the trail.
+///
+/// Collection compacts the arena and moves the reason of every trail literal
+/// propagated by a clause to the clause's new reference
+/// ([`theory@Logic.Propositional.SAT.CDCL.Search.Collect.Basic`]). Each reason is
+/// moved once, since the trail lists each variable once, and a reason `0` or
+/// `1` stays as it is ([`reason_collect`]). A causal reason clause is live,
+/// so compaction copies it to its forwarded reference, a live clause of the
+/// compacted arena with the same literals ([`forwarded_live_clause`]).
+/// Collecting a well-formed arena therefore keeps the reasons causal
+/// ([`reasons_causal_collect`]) and watched ([`reasons_watched_collect`])
+/// and, since a live clause is never forwarded to `0`, keeps decisions
+/// first ([`decisions_first_collect`]); it keeps the
+/// values, the trail and the levels, and so the consistency of the trail and
+/// the order and records of the levels. The reason clauses keep their
+/// literals, so causal reasons stay levelled ([`reasons_levelled_collect`]),
+/// and a reason `0` or `1` stays, so fixed reasons stay fixed
+/// ([`reasons_fixed_collect`]). Compaction keeps the clauses fitting
+/// ([`clauses_fit_collect`]), so the watch lists rebuilt from the compacted
+/// arena are formed ([`watches_formed_collect`]), and the saved trail is
+/// forgotten, so it fits ([`saved_fits_collect`]). Each nonzero entry of the
+/// ring of recent clauses that is a reference of the arena is moved to a
+/// reference of the compacted arena or cleared ([`recent_collect`]).
+/// Everything holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Search.Collect.Invariants where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Index
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Compaction as Compaction
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+import Logic.Propositional.SAT.CDCL.Propagate.Saved as Saved
+open import Logic.Propositional.SAT.CDCL.Search.Collect.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Fixed
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.State.Watched
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+/// Moving the reasons.
+section Moving reasons
+
+/// The reason that collection gives a variable whose reason was `r`, with
+/// the old arena `a` recording the new references: a reason `0` or `1` is
+/// kept, and a clause reference is forwarded.
+def forward_reason : Arena.arena → ℕ → ℕ where
+  forward_reason a r = (if r ≤? 1 then r else Arena.forwarded a r)
+
+/// Moving the reasons of trail literals keeps the reason of every variable
+/// that none of them has.
+lemma forward_reasons_untouched:
+    fixes k p v : ℕ
+      and ts rs : Array.array ℕ
+      and a : Arena.arena
+  assumes away: ∀q. p ≤ q ⇒ q < p + k ⇒ variable (Maybe.default 0 (Array.get ts q)) ≠ v
+    shows Array.get (forward_reasons k ts a rs p) v = Array.get rs v
+using away
+proof (induct k arbitrary: rs p)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc n table start)
+  have inside: start ≤ start ∧ start < start + Suc n
+    by omega
+  have first: variable (Maybe.default 0 (Array.get ts start)) ≠ v
+    using inside Suc.prems
+    by blast
+  have rest: variable (Maybe.default 0 (Array.get ts q)) ≠ v
+      if lower: Suc start ≤ q and upper: q < Suc start + n for q
+  proof -
+    have start ≤ q ∧ q < start + Suc n
+      using lower upper
+      by omega
+    then show ?thesis
+      using Suc.prems
+      by blast
+  qed
+  show ?case
+    using Suc.IH[OF rest] first
+    by (auto simp: Array.get_set_other)
+qed
+
+/// Trail positions from `p` on with distinct variables have, from `p + 1`
+/// on, distinct variables that differ from the variable at `p`.
+lemma apart_after_first:
+    fixes n p : ℕ
+      and ts : Array.array ℕ
+  assumes apart: ∀q1 q2. p ≤ q1 ⇒ q1 < p + Suc n ⇒ p ≤ q2 ⇒ q2 < p + Suc n ⇒ q1 ≠ q2 ⇒
+        variable (Maybe.default 0 (Array.get ts q1)) ≠ variable (Maybe.default 0 (Array.get ts q2))
+    shows (∀q1 q2. Suc p ≤ q1 ⇒ q1 < Suc p + n ⇒ Suc p ≤ q2 ⇒ q2 < Suc p + n ⇒ q1 ≠ q2 ⇒
+        variable (Maybe.default 0 (Array.get ts q1)) ≠
+          variable (Maybe.default 0 (Array.get ts q2))) ∧
+      (∀j. Suc p ≤ j ⇒ j < Suc p + n ⇒
+        variable (Maybe.default 0 (Array.get ts j)) ≠ variable (Maybe.default 0 (Array.get ts p)))
+proof -
+  have widen: p ≤ q ∧ q < p + Suc n ∧ q ≠ p if lower: Suc p ≤ q and upper: q < Suc p + n for q
+    using lower upper
+    by omega
+  have first: p ≤ p ∧ p < p + Suc n
+    by omega
+  show ?thesis
+    using apart widen first
+    by blast
+qed
+
+/// Forwarding the reason of a variable whose reason is a clause stores the
+/// forwarded reference, and a reason `0` or `1` stays as it is.
+lemma forward_reason_stored:
+  fixes v : ℕ
+    and table : Array.array ℕ
+    and a : Arena.arena
+  shows Maybe.default 0 (Array.get
+      (if Maybe.default 0 (Array.get table v) ≤? 1 then table
+       else Array.set table v (Arena.forwarded a (Maybe.default 0 (Array.get table v)))) v) =
+    forward_reason a (Maybe.default 0 (Array.get table v))
+proof (cases (Maybe.default 0 (Array.get table v) ≤? 1))
+  case True
+  then show ?thesis
+    by (simp add: forward_reason.def)
+next
+  case False
+  have Array.get table v ≠ Nothing
+    using False
+    by auto
+  then have v < Array.length table
+    using Array.get_none_iff[of table v]
+    by (simp; omega)
+  then show ?thesis
+    using False
+    by (simp add: forward_reason.def)
+qed
+
+/// Moving the reasons of trail literals of distinct variables forwards the
+/// reason of each of them once.
+lemma forward_reasons_moved:
+    fixes k p q : ℕ
+      and ts rs : Array.array ℕ
+      and a : Arena.arena
+  assumes apart: ∀q1 q2. p ≤ q1 ⇒ q1 < p + k ⇒ p ≤ q2 ⇒ q2 < p + k ⇒ q1 ≠ q2 ⇒
+        variable (Maybe.default 0 (Array.get ts q1)) ≠ variable (Maybe.default 0 (Array.get ts q2))
+      and lower: p ≤ q
+      and upper: q < p + k
+    shows Maybe.default 0
+        (Array.get (forward_reasons k ts a rs p) (variable (Maybe.default 0 (Array.get ts q)))) =
+      forward_reason a
+        (Maybe.default 0 (Array.get rs (variable (Maybe.default 0 (Array.get ts q)))))
+using apart lower upper
+proof (induct k arbitrary: rs p)
+  case Zero
+  then show ?case
+    by omega
+next
+  case (Suc n table start)
+  let ?v = variable (Maybe.default 0 (Array.get ts start))
+  let ?r = Maybe.default 0 (Array.get table ?v)
+  let ?moved = (if ?r ≤? 1 then table else Array.set table ?v (Arena.forwarded a ?r))
+  have step: forward_reasons (Suc n) ts a table start = forward_reasons n ts a ?moved (Suc start)
+    by (cases (?r ≤? 1); auto)
+  have rest_apart: ∀q1 q2. Suc start ≤ q1 ⇒ q1 < Suc start + n ⇒ Suc start ≤ q2 ⇒
+        q2 < Suc start + n ⇒ q1 ≠ q2 ⇒
+        variable (Maybe.default 0 (Array.get ts q1)) ≠ variable (Maybe.default 0 (Array.get ts q2))
+      and away: ∀j. Suc start ≤ j ⇒ j < Suc start + n ⇒
+        variable (Maybe.default 0 (Array.get ts j)) ≠ ?v
+    using apart_after_first[OF Suc.prems(1)]
+    by auto
+  show ?case
+  proof (cases (q = start))
+    case True
+    have kept: Array.get (forward_reasons n ts a ?moved (Suc start)) ?v = Array.get ?moved ?v
+      by (rule forward_reasons_untouched[OF away])
+    have placed: Maybe.default 0 (Array.get ?moved ?v) = forward_reason a ?r
+      by (rule forward_reason_stored)
+    show ?thesis
+      using True step kept placed
+      by simp
+  next
+    case False
+    have later: Suc start ≤ q ∧ q < Suc start + n
+      using Suc.prems(2) Suc.prems(3) False
+      by omega
+    have apart_start: ?v ≠ variable (Maybe.default 0 (Array.get ts q))
+      using away later
+      by auto
+    have same: Array.get ?moved (variable (Maybe.default 0 (Array.get ts q))) =
+        Array.get table (variable (Maybe.default 0 (Array.get ts q)))
+      using apart_start
+      by (auto simp: Array.get_set_other)
+    have Maybe.default 0 (Array.get (forward_reasons n ts a ?moved (Suc start))
+        (variable (Maybe.default 0 (Array.get ts q)))) =
+        forward_reason a
+          (Maybe.default 0 (Array.get ?moved (variable (Maybe.default 0 (Array.get ts q)))))
+      using Suc.IH[OF rest_apart] later
+      by simp
+    then show ?thesis
+      using step same
+      by simp
+  qed
+qed
+
+/// Moving the reasons keeps the length of the reason array.
+lemma length_forward_reasons [simp]:
+  fixes k p : ℕ
+    and ts rs : Array.array ℕ
+    and a : Arena.arena
+  shows Array.length (forward_reasons k ts a rs p) = Array.length rs
+proof (induct k arbitrary: rs p)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc n table start)
+  then show ?case
+    by (cases (Maybe.default 0 (Array.get table (variable (Maybe.default 0 (Array.get ts start))))
+      ≤? 1)) auto
+qed
+
+/// Collecting.
+section Collecting
+
+/// Collection keeps the values, the positions and the trail, installs the
+/// compacted arena and moves the reasons of the trail literals.
+lemma collect_fields:
+  assumes run: Arena.compact (arena s) = (a, b)
+    shows values (collect s) = values s ∧ positions (collect s) = positions s ∧
+      trail (collect s) = trail s ∧ assigned (collect s) = assigned s ∧ arena (collect s) = b ∧
+      reasons (collect s) = forward_reasons (assigned s) (trail s) a (reasons s) 0
+using run
+by (simp add: collect.def)
+
+/// Collection keeps the levels, the control stack and the number of
+/// variables.
+lemma collect_levels:
+  shows levels (collect s) = levels s ∧ control (collect s) = control s ∧
+    level (collect s) = level s ∧ variables (collect s) = variables s
+by (cases (Arena.compact (arena s)); simp add: collect.def)
+
+/// Collection keeps the marks, the touched variables, the number of fixed
+/// literals and the assumptions.
+lemma collect_frame:
+  shows marks (collect s) = marks s ∧ touched (collect s) = touched s ∧
+    fixed (collect s) = fixed s ∧ assumptions (collect s) = assumptions s
+by (cases (Arena.compact (arena s)); simp add: collect.def)
+
+/// With recorded levels, collection forwards the reason of each trail
+/// literal once.
+lemma reason_collect:
+  assumes recorded: levels_recorded s
+      and run: Arena.compact (arena s) = (a, b)
+      and below: q < assigned s
+    shows reason_of (collect s) (variable (trail_at s q)) =
+      forward_reason a (reason_of s (variable (trail_at s q)))
+proof -
+  have fields: values (collect s) = values s ∧ positions (collect s) = positions s ∧
+      trail (collect s) = trail s ∧ assigned (collect s) = assigned s ∧ arena (collect s) = b ∧
+      reasons (collect s) = forward_reasons (assigned s) (trail s) a (reasons s) 0
+    by (rule collect_fields[OF run])
+  have placed: position_of s (variable (trail_at s j)) = j if inside: j < assigned s for j
+    using recorded inside
+    by (simp add: levels_recorded.def)
+  have apart_trail: variable (trail_at s q1) ≠ variable (trail_at s q2)
+      if one: q1 < assigned s and two: q2 < assigned s and other: q1 ≠ q2 for q1 q2
+  proof
+    assume same: variable (trail_at s q1) = variable (trail_at s q2)
+    have position_of s (variable (trail_at s q1)) = position_of s (variable (trail_at s q2))
+      by (simp only: same)
+    then show ⊥
+      using placed[OF one] placed[OF two] other
+      by omega
+  qed
+  have apart: ∀q1 q2. 0 ≤ q1 ⇒ q1 < 0 + assigned s ⇒ 0 ≤ q2 ⇒ q2 < 0 + assigned s ⇒ q1 ≠ q2 ⇒
+      variable (Maybe.default 0 (Array.get (trail s) q1)) ≠
+        variable (Maybe.default 0 (Array.get (trail s) q2))
+    using apart_trail
+    by (simp add: trail_at.def)
+  have inside: 0 ≤ q ∧ q < 0 + assigned s
+    using below
+    by omega
+  show ?thesis
+    using forward_reasons_moved[OF apart, of q (reasons s) a] inside fields
+    by (simp add: reason_of.def trail_at.def)
+qed
+
+/// Compacting a well-formed arena copies each live clause to a live clause
+/// of the compacted arena with the same literals.
+lemma forwarded_live_clause:
+  assumes formed: Layout.well_formed c
+      and run: Arena.compact c = (a, b)
+      and listed: r ∈ Layout.references c
+      and alive: ¬lift (Arena.garbage c r)
+    shows Arena.forwarded a r ∈ Layout.references b ∧
+      ¬lift (Arena.garbage b (Arena.forwarded a r)) ∧
+      Arena.literals b (Arena.forwarded a r) = Arena.literals c r
+proof -
+  have copy: Compaction.copied c r b (Arena.forwarded a r)
+    by (rule Compaction.forwarded_live[OF formed run listed alive])
+  have living: r ∈ Compaction.live c
+    using listed alive
+    by (simp add: Compaction.live.def)
+  have Arena.forwarded a r ∈ Layout.references b
+    using Compaction.well_formed_compact[OF formed run] living list.member_map
+    by auto
+  then show ?thesis
+    using copy alive
+    by (simp add: Compaction.copied.def Arena.garbage.def)
+qed
+
+/// With causal reasons and recorded levels, a trail literal whose reason
+/// after collecting a well-formed arena is a clause had a clause reason
+/// before, and collection forwards it to a live copy of that clause.
+lemma reason_collect_clause:
+  assumes causal: reasons_causal s
+      and recorded: levels_recorded s
+      and formed: Layout.well_formed (arena s)
+      and run: Arena.compact (arena s) = (a, b)
+      and below: q < assigned s
+      and caused: 2 ≤ reason_of (collect s) (variable (trail_at s q))
+    shows 2 ≤ reason_of s (variable (trail_at s q)) ∧
+      reason_of (collect s) (variable (trail_at s q)) =
+        Arena.forwarded a (reason_of s (variable (trail_at s q))) ∧
+      Arena.forwarded a (reason_of s (variable (trail_at s q))) ∈ Layout.references b ∧
+      ¬lift (Arena.garbage b (Arena.forwarded a (reason_of s (variable (trail_at s q))))) ∧
+      Arena.literals b (Arena.forwarded a (reason_of s (variable (trail_at s q)))) =
+        Arena.literals (arena s) (reason_of s (variable (trail_at s q)))
+proof -
+  have moved: reason_of (collect s) (variable (trail_at s q)) =
+      forward_reason a (reason_of s (variable (trail_at s q)))
+    by (rule reason_collect[OF recorded run below])
+  have new: 2 ≤ forward_reason a (reason_of s (variable (trail_at s q)))
+    using caused moved
+    by simp
+  have old_caused: 2 ≤ reason_of s (variable (trail_at s q)) ∧
+      forward_reason a (reason_of s (variable (trail_at s q))) =
+        Arena.forwarded a (reason_of s (variable (trail_at s q)))
+  proof (cases (reason_of s (variable (trail_at s q)) ≤? 1))
+    case True
+    then show ?thesis
+      using new
+      by (simp add: forward_reason.def; omega)
+  next
+    case False
+    then show ?thesis
+      by (simp add: forward_reason.def; omega)
+  qed
+  have live: reason_of s (variable (trail_at s q)) ∈ Layout.references (arena s) ∧
+      ¬lift (Arena.garbage (arena s) (reason_of s (variable (trail_at s q))))
+    using reason_clause_live[OF causal below] old_caused
+    by simp
+  show ?thesis
+    using forwarded_live_clause[OF formed run] live old_caused moved
+    by simp
+qed
+
+/// Collection keeps the views and the consistency of the trail.
+lemma views_collect:
+  fixes s : solver τ γ
+  shows assignment (collect s) = assignment s ∧ trail_literals (collect s) = trail_literals s ∧
+    (trail_consistent (collect s) ⇔ trail_consistent s)
+proof -
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s)); auto)
+  have same: values (collect s) = values s ∧ trail (collect s) = trail s ∧
+      assigned (collect s) = assigned s ∧ variables (collect s) = variables s
+    using collect_fields[OF run] collect_levels[of s]
+    by simp
+  show ?thesis
+    by (rule views_same[OF same])
+qed
+
+/// Collection keeps the levels ordered.
+lemma levels_ordered_collect:
+  assumes ordered: levels_ordered s
+    shows levels_ordered (collect s)
+proof -
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s)); auto)
+  show ?thesis
+    using ordered levels_ordered_same[of (collect s) s] collect_fields[OF run] collect_levels[of s]
+    by simp
+qed
+
+/// Collection keeps the levels recorded.
+lemma levels_recorded_collect:
+  assumes recorded: levels_recorded s
+    shows levels_recorded (collect s)
+proof -
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s)); auto)
+  have fields: values (collect s) = values s ∧ positions (collect s) = positions s ∧
+      trail (collect s) = trail s ∧ assigned (collect s) = assigned s ∧ arena (collect s) = b ∧
+      reasons (collect s) = forward_reasons (assigned s) (trail s) a (reasons s) 0
+    by (rule collect_fields[OF run])
+  show ?thesis
+    using recorded fields collect_levels[of s]
+    by (simp add: levels_recorded.def level_of.def position_of.def trail_at.def level_start.def)
+qed
+
+/// Collecting a well-formed arena keeps the reasons causal: each reason
+/// clause is forwarded to a live copy of it.
+theorem reasons_causal_collect:
+  assumes causal: reasons_causal s
+      and recorded: levels_recorded s
+      and formed: Layout.well_formed (arena s)
+    shows reasons_causal (collect s)
+proof -
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s)); auto)
+  have fields: values (collect s) = values s ∧ positions (collect s) = positions s ∧
+      trail (collect s) = trail s ∧ assigned (collect s) = assigned s ∧ arena (collect s) = b ∧
+      reasons (collect s) = forward_reasons (assigned s) (trail s) a (reasons s) 0
+    by (rule collect_fields[OF run])
+  have every: explains (collect s) (reason_of (collect s) (variable (trail_at (collect s) q))) q
+      if below: q < assigned s
+      and caused: 2 ≤ reason_of (collect s) (variable (trail_at (collect s) q)) for q
+  proof -
+    have read_trail: trail_at (collect s) q = trail_at s q
+      using fields
+      by (simp add: trail_at.def)
+    have caused_trail: 2 ≤ reason_of (collect s) (variable (trail_at s q))
+      using caused read_trail
+      by simp
+    note copy = reason_collect_clause[OF causal recorded formed run below caused_trail]
+    have explained: explains s (reason_of s (variable (trail_at s q))) q
+      using causal below copy
+      by (simp add: reasons_causal.def)
+    show ?thesis
+      using explained copy read_trail fields
+      by (simp add: explains.def reason_propagates.def value.def position_of.def)
+  qed
+  show ?thesis
+    using every fields
+    by (simp add: reasons_causal.def)
+qed
+
+/// Collecting a well-formed arena keeps causal reasons watched: each reason
+/// clause is forwarded to a copy with the same literals.
+theorem reasons_watched_collect:
+  assumes watched: reasons_watched s
+      and causal: reasons_causal s
+      and recorded: levels_recorded s
+      and formed: Layout.well_formed (arena s)
+    shows reasons_watched (collect s)
+proof -
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s)); auto)
+  have fields: values (collect s) = values s ∧ positions (collect s) = positions s ∧
+      trail (collect s) = trail s ∧ assigned (collect s) = assigned s ∧ arena (collect s) = b ∧
+      reasons (collect s) = forward_reasons (assigned s) (trail s) a (reasons s) 0
+    by (rule collect_fields[OF run])
+  have every: trail_at (collect s) q ∈
+      take 2 (Arena.literals b (reason_of (collect s) (variable (trail_at (collect s) q))))
+      if below: q < assigned s
+      and caused: 2 ≤ reason_of (collect s) (variable (trail_at (collect s) q)) for q
+  proof -
+    have read_trail: trail_at (collect s) q = trail_at s q
+      using fields
+      by (simp add: trail_at.def)
+    have caused_trail: 2 ≤ reason_of (collect s) (variable (trail_at s q))
+      using caused read_trail
+      by simp
+    note copy = reason_collect_clause[OF causal recorded formed run below caused_trail]
+    have trail_at s q ∈ take 2 (Arena.literals (arena s) (reason_of s (variable (trail_at s q))))
+      using watched below copy
+      by (simp add: reasons_watched.def)
+    then show ?thesis
+      using copy read_trail
+      by simp
+  qed
+  show ?thesis
+    using every fields
+    by (simp add: reasons_watched.def)
+qed
+
+/// Collecting a well-formed arena keeps decisions first: a live reason
+/// clause is forwarded to a reference of the compacted arena, never to `0`.
+theorem decisions_first_collect:
+  assumes decided: decisions_first s
+      and causal: reasons_causal s
+      and recorded: levels_recorded s
+      and formed: Layout.well_formed (arena s)
+    shows decisions_first (collect s)
+proof -
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s)); auto)
+  have fields: values (collect s) = values s ∧ positions (collect s) = positions s ∧
+      trail (collect s) = trail s ∧ assigned (collect s) = assigned s ∧ arena (collect s) = b ∧
+      reasons (collect s) = forward_reasons (assigned s) (trail s) a (reasons s) 0
+    by (rule collect_fields[OF run])
+  have compacted: Layout.well_formed b
+    using Compaction.well_formed_compact[OF formed run]
+    by simp
+  have kept_reason: reason_of (collect s) (variable (trail_at s q)) ≠ 0
+      if below: q < assigned s and given: reason_of s (variable (trail_at s q)) ≠ 0 for q
+  proof (cases (reason_of s (variable (trail_at s q)) ≤? 1))
+    case True
+    then show ?thesis
+      using reason_collect[OF recorded run below] given
+      by (simp add: forward_reason.def)
+  next
+    case False
+    have caused: 2 ≤ reason_of s (variable (trail_at s q))
+      using False
+      by (simp; omega)
+    have live: reason_of s (variable (trail_at s q)) ∈ Layout.references (arena s) ∧
+        ¬lift (Arena.garbage (arena s) (reason_of s (variable (trail_at s q))))
+      using causal below caused
+      by (simp add: reasons_causal.def explains.def reason_propagates.def)
+    have listed: Arena.forwarded a (reason_of s (variable (trail_at s q))) ∈ Layout.references b
+      using forwarded_live_clause[OF formed run] live
+      by simp
+    have Arena.first ≤ Arena.forwarded a (reason_of s (variable (trail_at s q)))
+      using Layout.reference_inside[OF compacted listed]
+      by simp
+    then show ?thesis
+      using reason_collect[OF recorded run below] False
+      by (simp add: forward_reason.def Arena.first.def; omega)
+  qed
+  have every: level_start s (level_of s (variable (trail_at s q))) ≤ q ∧
+      (0 < level_of s (variable (trail_at s q)) ⇒
+        level_start s (level_of s (variable (trail_at s q))) < q ⇒
+        reason_of (collect s) (variable (trail_at s q)) ≠ 0) if below: q < assigned s for q
+  proof -
+    have level_start s (level_of s (variable (trail_at s q))) ≤ q ∧
+        (0 < level_of s (variable (trail_at s q)) ⇒
+          level_start s (level_of s (variable (trail_at s q))) < q ⇒
+          reason_of s (variable (trail_at s q)) ≠ 0)
+      using decided below
+      by (simp add: decisions_first.def)
+    then show ?thesis
+      using kept_reason[OF below]
+      by auto
+  qed
+  show ?thesis
+    using every fields collect_levels[of s]
+    by (simp add: decisions_first.def level_of.def trail_at.def level_start.def)
+qed
+
+/// Collecting a well-formed arena keeps causal reasons levelled: each
+/// reason clause is forwarded to a copy with the same literals, and the
+/// levels are kept.
+theorem reasons_levelled_collect:
+  assumes levelled: reasons_levelled s
+      and causal: reasons_causal s
+      and recorded: levels_recorded s
+      and formed: Layout.well_formed (arena s)
+    shows reasons_levelled (collect s)
+proof -
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s)); auto)
+  have fields: values (collect s) = values s ∧ positions (collect s) = positions s ∧
+      trail (collect s) = trail s ∧ assigned (collect s) = assigned s ∧ arena (collect s) = b ∧
+      reasons (collect s) = forward_reasons (assigned s) (trail s) a (reasons s) 0
+    by (rule collect_fields[OF run])
+  have read_levels: level_of (collect s) v = level_of s v for v
+    using collect_levels[of s]
+    by (simp add: level_of.def)
+  have every: level_of (collect s) (variable m) ≤
+      level_of (collect s) (variable (trail_at (collect s) q))
+      if below: q < assigned s
+      and caused: 2 ≤ reason_of (collect s) (variable (trail_at (collect s) q))
+      and member: m ∈ Arena.literals b (reason_of (collect s) (variable (trail_at (collect s) q)))
+      and other: m ≠ trail_at (collect s) q for q m
+  proof -
+    have read_trail: trail_at (collect s) q = trail_at s q
+      using fields
+      by (simp add: trail_at.def)
+    have caused_trail: 2 ≤ reason_of (collect s) (variable (trail_at s q))
+      using caused read_trail
+      by simp
+    note copy = reason_collect_clause[OF causal recorded formed run below caused_trail]
+    have old_caused: 2 ≤ reason_of s (variable (trail_at s q))
+      using copy
+      by simp
+    have inside: m ∈ Arena.literals (arena s) (reason_of s (variable (trail_at s q)))
+      using member copy read_trail
+      by simp
+    have other_trail: m ≠ trail_at s q
+      using other read_trail
+      by simp
+    show ?thesis
+      using reason_levels[OF levelled below old_caused inside other_trail] read_trail read_levels
+      by simp
+  qed
+  show ?thesis
+    using every fields
+    by (simp add: reasons_levelled.def)
+qed
+
+/// Collection keeps the reasons of the fixed literals fixed, when the
+/// levels are recorded: a reason `0` or `1` stays as it is.
+theorem reasons_fixed_collect:
+  assumes fixed_reasons: reasons_fixed s
+      and recorded: levels_recorded s
+    shows reasons_fixed (collect s)
+proof -
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s)); auto)
+  have fields: assigned (collect s) = assigned s ∧ fixed (collect s) = fixed s ∧
+      trail (collect s) = trail s
+    using collect_fields[OF run] collect_frame[of s]
+    by simp
+  have every: reason_of (collect s) (variable (trail_at (collect s) q)) ≤ 1
+      if early: q < fixed s and below: q < assigned s for q
+  proof -
+    have read_trail: trail_at (collect s) q = trail_at s q
+      using fields
+      by (simp add: trail_at.def)
+    have root: reason_of s (variable (trail_at s q)) ≤ 1
+      using fixed_reasons early below
+      by (simp add: reasons_fixed.def)
+    have stays: forward_reason a (reason_of s (variable (trail_at s q))) =
+        reason_of s (variable (trail_at s q))
+      using root
+      by (simp add: forward_reason.def)
+    show ?thesis
+      using reason_collect[OF recorded run below] root read_trail stays
+      by simp
+  qed
+  show ?thesis
+    using every fields
+    by (simp add: reasons_fixed.def)
+qed
+
+/// Fitting clauses, formed watch lists and the saved trail.
+section Clauses and watches
+
+/// Collecting a well-formed arena whose clauses fit leaves them fitting.
+theorem clauses_fit_collect:
+  assumes formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) n
+    shows clauses_fit (arena (collect s)) n
+proof -
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s)); auto)
+  show ?thesis
+    using Compaction.clauses_fit_compact[OF formed fit run] collect_fields[OF run]
+    by simp
+qed
+
+/// Collecting a well-formed arena whose clauses fit forms the watch lists:
+/// they are rebuilt from the compacted arena, whose clauses fit.
+theorem watches_formed_collect:
+  assumes formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) n
+    shows watches_formed (arena (collect s)) (watches (collect s))
+proof -
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s)); auto)
+  have placed: arena (collect s) = b
+    using collect_fields[OF run]
+    by simp
+  have rebuilt: watches (collect s) = Watch.rebuild (variables s) b
+    using run
+    by (simp add: collect.def)
+  have compacted: Layout.well_formed b
+    using Compaction.well_formed_compact[OF formed run]
+    by simp
+  have fit_b: clauses_fit b n
+    using clauses_fit_collect[OF formed fit] placed
+    by simp
+  show ?thesis
+    using watches_formed_fit[OF compacted fit_b, of (variables s)] placed rebuilt
+    by simp
+qed
+
+/// Collection forgets the saved trail, so the saved trail fits every arena.
+lemma saved_fits_collect:
+  shows saved_fits a n (saved (collect s))
+proof -
+  obtain old b where run: Arena.compact (arena s) = (old, b)
+    by (cases (Arena.compact (arena s)); auto)
+  have forgotten: saved (collect s) = Saved.clear (saved s)
+    using run
+    by (simp add: collect.def)
+  show ?thesis
+    using forgotten saved_fits_clear[of a n (saved s)]
+    by simp
+qed
+
+/// Moving the ring of recent clauses.
+section The recent clauses
+
+/// The entry that collection gives a slot of the ring of recent clauses
+/// holding `r`, with the old arena `a` recording the new references: an
+/// empty slot `0` stays empty, and a clause reference is forwarded.
+def forward_entry : Arena.arena → ℕ → ℕ where
+  forward_entry a r = (if r == 0 then 0 else Arena.forwarded a r)
+
+/// Moving the entries of a ring keeps its length.
+lemma length_forward_recent [simp]:
+  fixes k i : ℕ
+    and old : Arena.arena
+    and ring : Array.array ℕ
+  shows Array.length (forward_recent k old ring i) = Array.length ring
+by (induct k arbitrary: ring i; auto)
+
+/// Moving the entries of a ring from index `i` on keeps every entry before
+/// `i`.
+lemma forward_recent_before:
+    fixes i j k : ℕ
+      and old : Arena.arena
+      and ring : Array.array ℕ
+  assumes before: j < i
+    shows Array.get (forward_recent k old ring i) j = Array.get ring j
+using before
+proof (induct k arbitrary: ring i)
+  case (Zero table start)
+  show ?case
+    by simp
+next
+  case (Suc n table start)
+  have later: j < Suc start
+    using Suc.prems
+    by omega
+  have apart: start ≠ j
+    using Suc.prems
+    by omega
+  show ?case
+    using Suc.IH[OF later] apart
+    by simp
+qed
+
+/// Moving the `k` entries of a ring from index `i` on forwards each of
+/// them.
+lemma forward_recent_moved:
+    fixes i j k : ℕ
+      and ring : Array.array ℕ
+      and old : Arena.arena
+  assumes lower: i ≤ j
+      and upper: j < i + k
+      and inside: j < Array.length ring
+    shows Array.get (forward_recent k old ring i) j =
+      Just (forward_entry old (Maybe.default 0 (Array.get ring j)))
+using lower upper inside
+proof (induct k arbitrary: ring i)
+  case (Zero table start)
+  then show ?case
+    by omega
+next
+  case (Suc n table start)
+  let ?moved = forward_entry old (Maybe.default 0 (Array.get table start))
+  let ?written = Array.set table start ?moved
+  have step: forward_recent (Suc n) old table start = forward_recent n old ?written (Suc start)
+    by (simp add: forward_entry.def)
+  show ?case
+  proof (cases (j = start))
+    case True
+    have early: start < Suc start
+      by omega
+    have kept: Array.get (forward_recent n old ?written (Suc start)) start =
+        Array.get ?written start
+      by (rule forward_recent_before[OF early])
+    have stored: Array.get ?written start = Just ?moved
+      using Suc.prems True
+      by simp
+    show ?thesis
+      using True step kept stored
+      by simp
+  next
+    case False
+    have later: Suc start ≤ j
+        and below: j < Suc start + n
+      using Suc.prems False
+      by auto
+    have apart: start ≠ j
+      using False
+      by auto
+    have room: j < Array.length ?written
+      using Suc.prems
+      by simp
+    have Array.get (forward_recent n old ?written (Suc start)) j =
+        Just (forward_entry old (Maybe.default 0 (Array.get ?written j)))
+      by (rule Suc.IH[OF later below room])
+    then show ?thesis
+      using step apart
+      by simp
+  qed
+qed
+
+/// Collecting a well-formed arena moves every nonzero entry of the ring of
+/// recent clauses that is a reference of the arena to a reference of the
+/// compacted arena, or clears it: a live clause is forwarded to its copy
+/// and a garbage clause to `0`.
+theorem recent_collect:
+  assumes formed: Layout.well_formed (arena s)
+      and listed: ∀r. r ∈ Array.to_list (recent s) ⇒ r ≠ 0 ⇒ r ∈ Layout.references (arena s)
+      and member: d ∈ Array.to_list (recent (collect s))
+      and nonzero: d ≠ 0
+    shows d ∈ Layout.references (arena (collect s))
+proof -
+  let ?ring = recent s
+  obtain a b where run: Arena.compact (arena s) = (a, b)
+    by (cases (Arena.compact (arena s)); auto)
+  have moved: recent (collect s) = forward_recent (Array.length ?ring) a ?ring 0 ∧
+      arena (collect s) = b
+    using run
+    by (simp add: collect.def)
+  obtain j where found_list: nth (Array.to_list (recent (collect s))) j = Just d
+    using member_nth[OF member]
+    by blast
+  have found: Array.get (recent (collect s)) j = Just d
+    using found_list Array.get_to_list[of (recent (collect s)) j]
+    by simp
+  have inside: j < Array.length ?ring
+    using Array.get_some_below[OF found] moved
+    by simp
+  obtain r where entry: Array.get ?ring j = Just r
+    using Array.get_exists[OF inside]
+    by blast
+  have lower: 0 ≤ j
+    by omega
+  have upper: j < 0 + Array.length ?ring
+    using inside
+    by omega
+  have forwarded: d = forward_entry a r
+    using forward_recent_moved[OF lower upper inside, of a] found moved entry
+    by simp
+  have nonzero_r: r ≠ 0
+  proof
+    assume zero: r = 0
+    show ⊥
+      using forwarded zero nonzero
+      by (simp add: forward_entry.def)
+  qed
+  have entry_list: nth (Array.to_list ?ring) j = Just r
+    using entry Array.get_to_list[of ?ring j]
+    by simp
+  have listed_r: r ∈ Layout.references (arena s)
+    using listed nth_member_bound[OF entry_list] nonzero_r
+    by blast
+  have alive: ¬lift (Arena.garbage (arena s) r)
+  proof
+    assume waste: lift (Arena.garbage (arena s) r)
+    have Arena.forwarded a r = 0
+      by (rule Compaction.forwarded_garbage[OF formed run listed_r waste])
+    then show ⊥
+      using forwarded nonzero nonzero_r
+      by (simp add: forward_entry.def)
+  qed
+  show ?thesis
+    using forwarded_live_clause[OF formed run listed_r alive] forwarded nonzero_r moved
+    by (simp add: forward_entry.def)
+qed

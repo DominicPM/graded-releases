@@ -1,0 +1,885 @@
+/// The `milp` proof method for mixed integer programmes.
+///
+/// A question pairs a programme with a [`claim`][`Optimisation.Basic.claim`].
+/// [`holds`] interprets the claim. The search supplies [`evidence`] as data.
+///
+/// - For optimality, feasibility with a bound or an optimum value, supply a
+///   point, the values of its integer coordinates and a branch and bound tree.
+/// - For infeasibility, supply a refutation tree.
+/// - For unboundedness, supply a feasible point and an improving direction,
+///   together with their values at the integer coordinates.
+///
+/// A [`node`] records a split on an integer linear form, a cut or a leaf.
+/// Bounding leaves store numerators of dual weights over a common positive
+/// denominator. Refuting leaves store Farkas weights. [`spread`] fills gaps
+/// between the recorded positions with zeros. If a supplied assignment
+/// includes integer variables beyond the stored coordinates, [`integer_witness`]
+/// recovers the missing integers by rounding. The checker compares them
+/// with the exact values in the assignment.
+///
+/// [`certifies`] checks a tree with [`check`][`Optimisation.Integer.Certificate.check`].
+/// For an optimum value it also checks the cost with
+/// [`attains`][`Optimisation.Linear.Certificate.attains`]. For unboundedness
+/// it uses [`lattice_ray_test`][`Optimisation.Integer.Certificate.lattice_ray_test`].
+/// [`certifies_sound`] says that accepted evidence makes the claim true
+/// over every Archimedean field, whatever the rounding function.
+///
+/// [`search`] uses cuts and branch and bound
+/// ([`theory@Optimisation.Integer.BranchBound`]). If this returns `Unknown`,
+/// it looks for a lattice ray ([`escape`][`Optimisation.Integer.BranchBound.escape`]).
+/// At the method's limits, [`search_checked`] transfers every definite status
+/// from the checked solver. If the solver finds an optimum, [`search_optimum`]
+/// shows that the method certifies precisely its value. A checked improving
+/// ray also survives conversion to lists ([`search_escape`]).
+///
+/// The registration [`reflection@mixed_programmes`] lets `milp` try goals
+/// over the rationals of the forms `reports (problem P) s`, `optimal (problem P) x`,
+/// `optimum (problem P) v`, `infeasible (problem P)` and `unbounded (problem P)`.
+///
+/// For a programme with string variable names, [`number`][`Optimisation.Integer.Format.number`]
+/// replaces names with indices. Proofs of an optimum, infeasibility or
+/// unboundedness transfer back to the original programme ([`named_optimum`],
+/// [`named_infeasible`], [`named_unbounded`]). For MPS input the method computes
+/// [`numbered_mps`][`Optimisation.Integer.Format.numbered_mps`] and uses
+/// [`text_optimum`] to establish the optimum. Everything holds at grade `I`.
+theory Optimisation.Integer.Reflection where
+
+open import Algebra.BigOperators.List
+open import Algebra.Field.Floor
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+import Algebra.LinearInequalities.Sparse.Certificate as Inequalities
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.CharacteristicZero
+open import Arithmetic.Rational.Floor
+import Arithmetic.Rational.Order
+open import Data.Boolean.Basic
+import Data.Char.Equality
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.List.Index
+open import Data.Maybe.Basic
+open import Data.Nat.Equality
+open import Data.String.Basic
+open import Function.Basic
+open import Optimisation.Basic
+import Optimisation.Integer.BranchBound as BranchBound
+open import Optimisation.Integer.Certificate
+import Optimisation.Integer.Format as Format
+open import Optimisation.Integer.Model
+import Optimisation.Linear.Certificate as LinearCertificate
+import Optimisation.Linear.Duality as Duality
+import Optimisation.Linear.Format.Basic as LinearFormat
+import Optimisation.Linear.Model as Linear
+import Optimisation.Linear.Reflection as LinearReflection
+import Optimisation.Linear.Simplex as Simplex
+open import Order.Linear
+
+/// Evidence for claims about mixed integer programmes.
+section Checking
+
+/// A branch and bound tree as first-order data.
+data node α
+  = /// A division on a form with integer coefficients at the integer
+    /// $k$.
+    Split (list (ℕ × ℤ)) ℤ (node α) (node α)
+  | /// A cut, its justification and the node with the cut added.
+    Cuts (Inequalities.constraint ℕ α) (node α) (node α)
+  | /// Farkas weights on the constraints of the node, each with the
+    /// position of its constraint.
+    Refutes (list (ℕ × α))
+  | /// Numerators of dual weights on the constraints of the node, each
+    /// with the position of its constraint, over a positive denominator.
+    Bounds (list (ℕ × α)) α
+
+/// The weights on constraints in order from the position `i` on, given
+/// the weights at increasing positions: zero at a position not given.
+/// A weight given out of order is laid out at the next position, and the
+/// constraints past the last weight take none; either way the checker
+/// tests the weights laid out.
+fun spread : zero α ⇒ ℕ → list (ℕ × α) → list α where
+  spread i [] = []
+| spread i ((j, a) # rest) = replicate (j - i) 0 ++ a # spread (Suc j) rest
+
+/// The branch and bound tree that a node of evidence describes.
+fun tree_of : zero α ⇒ node α → tree ℕ α where
+  tree_of (Split p k left right) = Branch p k (tree_of left) (tree_of right)
+| tree_of (Cuts c reason rest) = Cut c (tree_of reason) (tree_of rest)
+| tree_of (Refutes y) = Refuted (spread 0 y)
+| tree_of (Bounds w d) = Bounded (LinearCertificate.Scaled (spread 0 w) d)
+
+/// The evidence for a claim about a mixed integer programme.
+data evidence α
+  = /// A point and the integers its integer variables take, by their
+    /// coordinates, with a tree bounding the programme.
+    Solved (list α) (list ℤ) (node α)
+  | /// A tree refuting every integral assignment.
+    Refuting (node α)
+  | /// An integral feasible point and an improving direction, integral at
+    /// the integer variables, by their coordinates, each with the integers
+    /// its integer variables take.
+    Escape (list α) (list ℤ) (list α) (list ℤ)
+
+/// An integer variable can be absent from the cost and all constraints.
+/// The solver need not store a witness beyond the last programme column.
+/// For a supplied assignment recover a missing witness by rounding its
+/// coordinate, just as branch and bound does. The checker still compares
+/// the resulting integer with the exact coordinate.
+def integer_witness : (α → ℤ) → status (ℕ → α) α → list ℤ → ℕ → ℤ where
+  integer_witness round s z j =
+    (case nth z j of
+       Just a ⇒ a
+     | Nothing ⇒
+         (case s of
+            Optimal x ⇒ round (x j)
+          | Feasible x v ⇒ round (x j)
+          | _ ⇒ 0))
+
+/// Storing any initial segment of the rounded coordinates suffices to
+/// recover the solver's entire integer witness.
+lemma integer_witness_tabulate:
+  assumes given: s = Optimal x ∨ ∃v. s = Feasible x v
+    shows integer_witness round s (tabulate (λj. round (x j)) n) = (λj. round (x j))
+proof ext
+  fix j
+  show integer_witness round s (tabulate (λj. round (x j)) n) j = round (x j)
+  proof (cases j < n)
+    case True
+    then show ?thesis
+      by (simp add: integer_witness.def)
+  next
+    case False
+    then have nth (tabulate (λj. round (x j)) n) j = Nothing
+      by (simp add: nth_none_iff; omega)
+    then show ?thesis
+      using given
+      by (auto simp: integer_witness.def)
+  qed
+qed
+
+/// Whether evidence certifies a claim about a mixed integer programme. A
+/// status needs the certificate its tree gives, with the point's integers
+/// for an incumbent, to pass
+/// [`check`][`Optimisation.Integer.Certificate.check`], and unboundedness
+/// may instead have a lattice ray passing
+/// [`lattice_ray_test`][`Optimisation.Integer.Certificate.lattice_ray_test`];
+/// an optimum value needs a point that the evidence shows optimal and
+/// whose cost is the value. The checker decides integer values with
+/// `round`.
+fun certifies : (linear_ordered_field α, decidable_order α) ⇒
+    (α → ℤ) → programme ℕ α × claim (ℕ → α) α → evidence α → prop where
+  certifies round (P, Holds s) (Solved p z n) =
+    lift (check round P s (Incumbent (integer_witness round s z) (tree_of n)))
+| certifies round (P, Holds s) (Refuting n) = lift (check round P s (Refutation (tree_of n)))
+| certifies round (P, Holds Unbounded) (Escape p z r w) =
+    lift
+      (lattice_ray_test P (LinearReflection.coordinates p) (LinearReflection.coordinates z)
+         (LinearReflection.coordinates r) (LinearReflection.coordinates w))
+| certifies round (P, Holds s) (Escape p z r w) = ⊥
+| certifies round (P, Attains v) (Solved p z n) =
+    lift
+      (check round P (Optimal (LinearReflection.coordinates p))
+         (Incumbent (LinearReflection.coordinates z) (tree_of n))) ∧
+    lift (LinearCertificate.attains (relaxation P) (Optimal (LinearReflection.coordinates p)) v)
+| certifies round (P, Attains v) e = ⊥
+
+/// What a claim about a mixed integer programme states.
+fun holds : (linear_ordered_field α, decidable_order α) ⇒ programme ℕ α × claim (ℕ → α) α → prop where
+  holds (P, c) = valid (problem P) c
+
+/// A status whose certificate passes the checker holds.
+lemma check_holds:
+    fixes α : {linear_ordered_field, decidable_order}
+  assumes accepted: lift (check round P s e)
+    shows holds (P, Holds s)
+proof -
+  have check round P s e = True
+    using accepted
+    by (simp only: true_iff)
+  then have reports (problem P) s
+    by (rule check_sound)
+  then show ?thesis
+    by simp
+qed
+
+/// Accepted evidence makes its claim true over an Archimedean field:
+/// unboundedness by
+/// [`lattice_ray_test_sound`][`Optimisation.Integer.Certificate.lattice_ray_test_sound`],
+/// another status by
+/// [`check_sound`][`Optimisation.Integer.Certificate.check_sound`], and an
+/// optimum value because the point it certifies optimal attains it.
+theorem certifies_sound:
+    fixes α : {archimedean_field, decidable_order}
+      and q : programme ℕ α × claim (ℕ → α) α
+  assumes accepted: certifies round q e
+    shows holds q
+using accepted
+proof (induct round q e rule: certifies.induct)
+  case (eq1 r P s p z n)
+  then have lift (check r P s (Incumbent (integer_witness r s z) (tree_of n)))
+    by (simp only: certifies.simps)
+  then show ?case
+    by (rule check_holds)
+next
+  case (eq2 r P s n)
+  then have lift (check r P s (Refutation (tree_of n)))
+    by (simp only: certifies.simps)
+  then show ?case
+    by (rule check_holds)
+next
+  case (eq3 r P p z d w)
+  have lattice_ray_test P (LinearReflection.coordinates p) (LinearReflection.coordinates z)
+      (LinearReflection.coordinates d) (LinearReflection.coordinates w) = True
+    using eq3
+    by (simp only: certifies.simps true_iff)
+  then have unbounded (problem P)
+    by (rule lattice_ray_test_sound)
+  then show ?case
+    by simp
+next
+  case (eq5 r P v p z n)
+  have both:
+      lift
+        (check r P (Optimal (LinearReflection.coordinates p))
+           (Incumbent (LinearReflection.coordinates z) (tree_of n))) ∧
+      lift (LinearCertificate.attains (relaxation P) (Optimal (LinearReflection.coordinates p)) v)
+    using eq5
+    by (simp only: certifies.simps)
+  have checked:
+      check r P (Optimal (LinearReflection.coordinates p)) (Incumbent (LinearReflection.coordinates z) (tree_of n)) =
+        True
+    using both
+    by (simp only: true_iff)
+  have attained: LinearCertificate.attains (relaxation P) (Optimal (LinearReflection.coordinates p)) v = True
+    using both
+    by (simp only: true_iff)
+  have reports (problem P) (Optimal (LinearReflection.coordinates p))
+    using checked
+    by (rule check_sound)
+  then show ?case
+    using attained
+    by (auto intro: optimum_of_attains)
+qed auto
+
+/// The untrusted search for evidence.
+section Search
+
+/// The nonzero weights of a list, each with its position.
+def sparse : (zero α, decidable_order α) ⇒ list α → list (ℕ × α) where
+  sparse y = filter (λ(i, a). a <? 0 || 0 <? a) (zip [0 ..< length y] y)
+
+/// Decoding the nonzero weights restores the original list up to trailing
+/// zeros. The same argument works from any position $k$ at or before the
+/// first index $i$, with zeros filling the gap.
+lemma spread_sparse:
+  fixes α : {zero, decidable_order}
+    and y : list α
+  shows ∃n. y = spread 0 (sparse y) ++ replicate n 0
+proof -
+  let ?entries = λi (xs : list α). filter (λ(j, a). a <? 0 || 0 <? a) (zip [i ..< i + length xs] xs)
+  have restored: ∃n. replicate (i - k) 0 ++ xs = spread k (?entries i xs) ++ replicate n 0
+    if before: k ≤ i for xs : list α
+                     and i k : ℕ
+    using before
+  proof (induct xs arbitrary: i k)
+    case (Nil j h)
+    show ?case
+      by (witness (j - h); simp)
+  next
+    case (Cons a rest j h)
+    have positive: j < j + length (a # rest)
+      by (simp; omega)
+    have starts: [j ..< j + length (a # rest)] = j # [Suc j ..< Suc j + length rest]
+      using interval_list_cons[OF positive]
+      by simp
+    show ?case
+    proof (cases (a <? 0 || 0 <? a))
+      case True
+      have Suc j ≤ Suc j
+        by simp
+      then obtain n where tail: rest = spread (Suc j) (?entries (Suc j) rest) ++ replicate n 0
+        using Cons.IH[of (Suc j) (Suc j)]
+        by auto
+      show ?thesis
+        using tail True starts
+        by (witness n; simp)
+    next
+      case False
+      then have zero: a = 0
+        by (auto intro: le_antisym)
+      have order: h ≤ Suc j
+       and gap: Suc j - h = Suc (j - h)
+        using Cons.prems
+        by omega
+      obtain n where tail: replicate (Suc j - h) 0 ++ rest =
+          spread h (?entries (Suc j) rest) ++ replicate n 0
+        using Cons.IH[OF order]
+        by auto
+      have advance: replicate (j - h) 0 ++ a # rest = replicate (Suc j - h) 0 ++ rest
+      proof -
+        have replicate (j - h) 0 ++ a # rest = (replicate (j - h) 0 ++ [0]) ++ rest
+          using zero
+          by simp
+        also have ... = replicate (Suc j - h) 0 ++ rest
+          by (simp only: gap replicate_snoc)
+        finally show ?thesis
+          by (exact this)
+      qed
+      show ?thesis
+        using tail advance False starts
+        by (witness n; simp)
+    qed
+  qed
+  show ?thesis
+    using restored[where xs = y and k = 0 and i = 0]
+    by (simp add: sparse.def)
+qed
+
+/// Trailing zero weights contribute neither a constraint to the Farkas
+/// combination nor a term to the dual objective.
+lemma zero_padding:
+  fixes α : {linear_ordered_domain, decidable_order}
+    and w : list α
+    and cs : list (Inequalities.constraint κ α)
+    and n : ℕ
+  shows Inequalities.significant (zip (w ++ replicate n 0) cs) = Inequalities.significant (zip w cs) ∧
+    Duality.weighted_bounds (w ++ replicate n 0) cs = Duality.weighted_bounds w cs
+proof (induct w arbitrary: cs)
+  case (Nil rows)
+  show ?case
+  proof (induct n arbitrary: rows)
+    case Zero
+    show ?case
+      by simp
+  next
+    case (Suc m constraints)
+    then show ?case
+      by (cases constraints) (auto simp: Inequalities.significant.def Duality.weighted_bounds.def)
+  qed
+next
+  case (Cons a rest rows)
+  then show ?case
+    by (cases rows) (auto simp: Inequalities.significant.def Duality.weighted_bounds.def)
+qed
+
+/// Decoding the nonzero weights preserves all three quantities used by
+/// the leaf tests, including whether every weight is nonnegative.
+lemma sparse_weights:
+  fixes α : {linear_ordered_domain, decidable_order}
+    and w : list α
+    and L : Linear.programme κ α
+  shows Inequalities.significant (zip (spread 0 (sparse w)) (Linear.constraints L)) =
+      Inequalities.significant (zip w (Linear.constraints L)) ∧
+    objective (Duality.dual L) (spread 0 (sparse w)) = objective (Duality.dual L) w ∧
+    allb (0 ≤? ·) (spread 0 (sparse w)) = allb (0 ≤? ·) w
+proof -
+  have padded: Inequalities.significant (zip y (Linear.constraints L)) =
+        Inequalities.significant (zip (y ++ replicate n 0) (Linear.constraints L)) ∧
+      objective (Duality.dual L) y = objective (Duality.dual L) (y ++ replicate n 0) ∧
+      allb (0 ≤? ·) y = allb (0 ≤? ·) (y ++ replicate n 0) for y n
+  proof -
+    have positive: allb (0 ≤? ·) (replicate n (0 : α)) = True
+      by (induct n) auto
+    show ?thesis
+      using zero_padding[where w = y and n = n and cs = Linear.constraints L] positive
+      by (simp add: Duality.dual.def)
+  qed
+  obtain n where decoded: w = spread 0 (sparse w) ++ replicate n 0
+    using spread_sparse[of w]
+    by auto
+  show ?thesis
+    using padded[of (spread 0 (sparse w)) n]
+    by (simp only: decoded[symmetric])
+qed
+
+/// The node of evidence describing a tree, with each bounding certificate
+/// as numerators over a denominator and the weights of each leaf sparse; a
+/// ray, which bounds nothing, becomes a refutation without weights, which
+/// the checker refuses.
+fun node_of : (zero α, one α, decidable_order α) ⇒ tree ℕ α → node α where
+  node_of (Branch p k left right) = Split p k (node_of left) (node_of right)
+| node_of (Cut c reason rest) = Cuts c (node_of reason) (node_of rest)
+| node_of (Refuted y) = Refutes (sparse y)
+| node_of (Bounded (LinearCertificate.Weights y)) = Bounds (sparse y) 1
+| node_of (Bounded (LinearCertificate.Scaled w d)) = Bounds (sparse w) d
+| node_of (Bounded (LinearCertificate.Ray x r)) = Refutes []
+
+/// The reconstructed tree passes the same checks as the original.
+/// A leaf with unscaled weights acquires denominator one. Neither a
+/// bounding ray nor its empty replacement can close a node.
+theorem covers_node:
+  fixes α : {linear_ordered_domain, decidable_order}
+    and L : Linear.programme ℕ α
+    and t : tree ℕ α
+    and b : maybe α
+    and I : list ℕ
+    and integral : bool
+  shows covers I L b integral (tree_of (node_of t)) = covers I L b integral t
+proof (induct t arbitrary: L b)
+  case (Branch p k left right M d)
+  then show ?case
+    by simp
+next
+  case (Cut c reason rest M d)
+  then show ?case
+    by simp
+next
+  case (Refuted y M d)
+  show ?case
+    using sparse_weights[where w = y and L = M]
+    by simp
+next
+  case (Bounded e M d)
+  show ?case
+  proof (cases e)
+    case (Weights y)
+    have positive: ((0 : α) <? 1) = True
+      by simp
+    have same: LinearCertificate.scaled_dual_test M (spread 0 (sparse y)) 1 = LinearCertificate.dual_test M y
+      using sparse_weights[where w = y and L = M]
+      by (simp add: LinearCertificate.scaled_dual_test.def LinearCertificate.dual_test.def positive)
+    show ?thesis
+      using Weights same sparse_weights[where w = y and L = M]
+      by (cases d) simp
+  next
+    case (Scaled w denominator)
+    then show ?thesis
+      using sparse_weights[where w = w and L = M]
+      by (cases d) (simp add: LinearCertificate.scaled_dual_test.def)
+  next
+    case (Ray x r)
+    then show ?thesis
+      by (cases d) (simp add: Inequalities.check.def Inequalities.significant.def)
+  qed
+qed
+
+/// The evidence for an answer of branch and bound on a programme with `n`
+/// variables: the coordinates of its point and the integers its integer
+/// variables take, with its tree, or its refuting tree.
+fun evidence_of : (zero α, one α, decidable_order α) ⇒
+    ℕ → status (ℕ → α) α × certificate ℕ α → evidence α where
+  evidence_of n (Optimal x, Incumbent z t) = Solved (List.map x [0 ..< n]) (List.map z [0 ..< n]) (node_of t)
+| evidence_of n (Feasible x v, Incumbent z t) = Solved (List.map x [0 ..< n]) (List.map z [0 ..< n]) (node_of t)
+| evidence_of n (s, Refutation t) = Refuting (node_of t)
+| evidence_of n (s, e) = Refuting (Refutes [])
+
+/// Search the rational programme independently of the claim. For $n$ variable
+/// positions, $m$ constraints and $r$ entries in the integer variable list,
+/// allow $10(n+m+1)$ simplex steps per solve, $r$ cutting rounds and
+/// $100(r+1)$ nodes. If branch and bound returns `Unknown`, try
+/// [`escape`][`Optimisation.Integer.BranchBound.escape`] with the same limits.
+fun search : programme ℕ ℚ × claim (ℕ → ℚ) ℚ → evidence ℚ where
+  search (P, c) =
+    (let L = relaxation P in
+     let n = Simplex.variables L in
+     let fuel = 10 ⋅ Suc (n + length (Linear.constraints L)) in
+     let rounds = length (integers P) in
+     let nodes = 100 ⋅ Suc (length (integers P)) in
+     let positions = [0 ..< n] in
+     case BranchBound.search floor_by_division fuel rounds nodes P of
+       (Unknown, e) ⇒
+         (case BranchBound.escape floor_by_division fuel rounds nodes P of
+            Just (x, z, d, w) ⇒
+              Escape (List.map x positions) (List.map z positions) (List.map d positions) (List.map w positions)
+          | Nothing ⇒ evidence_of n (Unknown, e))
+     | answer ⇒ evidence_of n answer)
+
+/// Passing from assignments to lists.
+section Coordinates
+
+/// The integer test compares the proposed values with the exact
+/// coordinates, including variables absent from the relaxation.
+lemma integers_test_iff:
+  fixes α : {ring, decidable_order}
+    and x : κ → α
+  shows integers_test I x z = True ⇔ ∀j. j ∈ I ⇒ x j = of_int (z j)
+by (auto simp: integers_test.def true_iff allb_member intro: le_antisym)
+
+/// An integer test that passes with a complete witness also passes after
+/// recovering omitted coordinates by any rounding map that fixes integers.
+lemma integers_witness:
+    fixes α : {ring, decidable_order}
+      and x : ℕ → α
+      and round : α → ℤ
+  assumes fixes_integers: ∀k. round (of_int k) = k
+      and given: s = Optimal x ∨ ∃v. s = Feasible x v
+      and passed: integers_test I x z = True
+    shows integers_test I x (integer_witness round s (tabulate z n)) = True
+proof -
+  have same: x j = of_int (z j) if listed: j ∈ I for j
+    using passed listed
+    by (auto simp: integers_test_iff)
+  have integer_witness round s (tabulate z n) j = z j if listed: j ∈ I for j
+  proof (cases j < n)
+    case True
+    then show ?thesis
+      by (simp add: integer_witness.def)
+  next
+    case False
+    then have absent: nth (tabulate z n) j = Nothing
+      by (simp add: nth_none_iff; omega)
+    have round (x j) = z j
+      using same[OF listed] fixes_integers
+      by simp
+    then show ?thesis
+      using given absent
+      by (auto simp: integer_witness.def)
+  qed
+  then show ?thesis
+    using same
+    by (auto simp: integers_test_iff)
+qed
+
+/// Every stored coordinate recovers the corresponding assignment value.
+lemma read_tabulate:
+    fixes α : {zero}
+      and x : ℕ → α
+  assumes inside: j < n
+    shows LinearReflection.coordinates (tabulate x n) j = x j
+by (simp add: LinearReflection.coordinates.def inside)
+
+/// Every coordinate beyond the stored range reads as zero.
+lemma read_outside:
+    fixes α : {zero}
+      and x : ℕ → α
+  assumes outside: ¬j < n
+    shows LinearReflection.coordinates (tabulate x n) j = 0
+proof -
+  have nth (tabulate x n) j = Nothing
+    using outside
+    by (simp add: nth_none_iff; omega)
+  then show ?thesis
+    by (simp add: LinearReflection.coordinates.def)
+qed
+
+/// Truncating the point and its integer witness together preserves
+/// integrality even when an integer variable lies beyond the stored
+/// coordinates. Both values at that variable become zero.
+lemma integers_tabulate:
+    fixes α : {ring, decidable_order}
+      and x : ℕ → α
+  assumes passed: integers_test I x z = True
+    shows integers_test I (LinearReflection.coordinates (tabulate x n))
+      (LinearReflection.coordinates (tabulate z n)) = True
+proof -
+  have LinearReflection.coordinates (tabulate x n) j =
+      of_int (LinearReflection.coordinates (tabulate z n) j) if listed: j ∈ I for j
+  proof -
+    have x j = of_int (z j)
+      using passed listed
+      by (auto simp: integers_test_iff)
+    then show ?thesis
+      by (cases j < n) (simp add: read_tabulate read_outside)
+  qed
+  then show ?thesis
+    by (auto simp: integers_test_iff)
+qed
+
+/// A checked branch and bound status remains certified after
+/// conversion to lists and sparse leaves.
+theorem evidence_status:
+    fixes α : {linear_ordered_field, decidable_order}
+      and P : programme ℕ α
+      and round : α → ℤ
+  assumes fixes_integers: ∀k. round (of_int k) = k
+      and checked: check round P s e = True
+    shows certifies round (P, Holds s) (evidence_of n (s, e))
+using checked fixes_integers
+proof (induct round P s e rule: check.induct)
+  case (eq1 r Q x z t)
+  have restored: integers_test (integers Q) x (integer_witness r (Optimal x) (tabulate z n)) = True
+    using eq1
+    by (auto intro: integers_witness)
+  show ?case
+    using restored eq1
+    by (auto simp: true_iff covers_node tabulate.def)
+next
+  case (eq2 r Q x v z t)
+  have restored: integers_test (integers Q) x (integer_witness r (Feasible x v) (tabulate z n)) = True
+    using eq2
+    by (auto intro: integers_witness)
+  show ?case
+    using restored eq2
+    by (auto simp: true_iff covers_node tabulate.def)
+next
+  case (eq3 r Q t)
+  then show ?case
+    by (simp add: true_iff covers_node)
+next
+  case (eq4 r Q cert)
+  show ?case
+    by (cases cert) simp
+qed auto
+
+/// The stored coordinates still give an optimal point of the same cost,
+/// even if some unused integer variables now have value zero.
+theorem evidence_attains:
+    fixes α : {linear_ordered_field, decidable_order}
+      and P : programme ℕ α
+  assumes checked: check round P (Optimal x) e = True
+    shows certifies round (P, Attains v) (evidence_of (Simplex.variables (relaxation P)) (Optimal x, e)) ⇔
+      LinearCertificate.attains (relaxation P) (Optimal x) v = True
+proof (cases e)
+  case (Refutation t)
+  then show ?thesis
+    using checked
+    by simp
+next
+  case (Incumbent z t)
+  let ?L = relaxation P
+  let ?n = Simplex.variables ?L
+  let ?point = LinearReflection.coordinates (tabulate x ?n)
+  have agrees: ∀j < ?n. ?point j = x j
+    by (auto intro: read_tabulate)
+  have passed: integers_test (integers P) x z = True
+    using checked Incumbent
+    by auto
+  have restored: integers_test (integers P) ?point (LinearReflection.coordinates (tabulate z ?n)) = True
+    by (rule integers_tabulate[OF passed])
+  show ?thesis
+    using checked Incumbent restored LinearReflection.feasible_agree[OF agrees] LinearReflection.cost_agree[OF agrees]
+    by (auto simp: tabulate.def covers_node true_iff LinearCertificate.attains.def)
+qed
+
+/// Storing the point, the direction and both integer witnesses preserves
+/// a checked improving lattice ray.
+lemma lattice_ray_tabulate:
+    fixes α : {linear_ordered_field, decidable_order}
+      and P : programme ℕ α
+  assumes accepted: lattice_ray_test P x z d w = True
+    shows certifies round (P, Holds Unbounded)
+      (Escape (tabulate x (Simplex.variables (relaxation P))) (tabulate z (Simplex.variables (relaxation P)))
+        (tabulate d (Simplex.variables (relaxation P))) (tabulate w (Simplex.variables (relaxation P))))
+proof -
+  let ?L = relaxation P
+  let ?n = Simplex.variables ?L
+  have base: ∀j < ?n. LinearReflection.coordinates (tabulate x ?n) j = x j
+   and step: ∀j < ?n. LinearReflection.coordinates (tabulate d ?n) j = d j
+    by (auto intro: read_tabulate)
+  have ray: LinearCertificate.ray_test ?L x d = True
+   and point: integers_test (integers P) x z = True
+   and direction: integers_test (integers P) d w = True
+    using accepted
+    by (auto simp: lattice_ray_test.def)
+  show ?thesis
+    using ray LinearReflection.ray_agree[OF base step] integers_tabulate[OF point, where n = ?n]
+      integers_tabulate[OF direction, where n = ?n]
+    by (simp add: lattice_ray_test.def true_iff)
+qed
+
+/// The production search.
+section Solver answers
+
+/// A definite checked answer retains the status and certificate that
+/// branch and bound produced.
+lemma solve_definite:
+    fixes α : {linear_ordered_field, decidable_order}
+      and P : programme ℕ α
+  assumes result: BranchBound.solve round fuel rounds nodes P = (s, e)
+      and definite: s ≠ Unknown
+    shows BranchBound.search round fuel rounds nodes P = (s, e) ∧ check round P s e = True
+proof -
+  obtain status cert where run: BranchBound.search round fuel rounds nodes P = (status, cert)
+    by (cases BranchBound.search round fuel rounds nodes P) auto
+  show ?thesis
+    using result definite run
+    by (cases check round P status cert) (auto simp: BranchBound.solve.def BranchBound.accept.def)
+qed
+
+/// At the limits used by `milp`, the search returns the evidence for
+/// every definite answer of the checked branch and bound solver.
+lemma search_definite:
+  assumes fuel: fuel = 10 ⋅ Suc (Simplex.variables (relaxation P) + length (Linear.constraints (relaxation P)))
+      and rounds: rounds = length (integers P)
+      and nodes: nodes = 100 ⋅ Suc rounds
+      and result: BranchBound.solve floor_by_division fuel rounds nodes P = (s, e)
+      and definite: s ≠ Unknown
+    shows search (P, c) = evidence_of (Simplex.variables (relaxation P)) (s, e)
+proof -
+  have found: BranchBound.search floor_by_division fuel rounds nodes P = (s, e)
+    using solve_definite[OF result definite]
+    by auto
+  show ?thesis
+    using found definite
+    by (cases s)
+      (simp only: search.simps let_in.def fuel[symmetric] rounds[symmetric] nodes[symmetric]
+        uncurry_pair status.case.simps; auto)
+qed
+
+/// Every definite status reported by the checked solver at the limits of
+/// `milp` is certified by the evidence the method actually returns.
+theorem search_checked:
+  assumes fuel: fuel = 10 ⋅ Suc (Simplex.variables (relaxation P) + length (Linear.constraints (relaxation P)))
+      and rounds: rounds = length (integers P)
+      and nodes: nodes = 100 ⋅ Suc rounds
+      and result: BranchBound.solve floor_by_division fuel rounds nodes P = (s, e)
+      and definite: s ≠ Unknown
+    shows certifies floor_by_division (P, Holds s) (search (P, Holds s))
+proof -
+  have fixes_integers: ∀k. floor_by_division (of_int k) = k
+    by (simp add: floor_by_division_floor)
+  have checked: check floor_by_division P s e = True
+    using solve_definite[OF result definite]
+    by auto
+  show ?thesis
+    using evidence_status[OF fixes_integers checked, where n = Simplex.variables (relaxation P)]
+    by (simp only: search_definite[OF fuel rounds nodes result definite])
+qed
+
+/// When branch and bound returns a checked optimum, the search certifies
+/// a proposed objective value exactly when it is the optimum.
+theorem search_optimum:
+  assumes fuel: fuel = 10 ⋅ Suc (Simplex.variables (relaxation P) + length (Linear.constraints (relaxation P)))
+      and rounds: rounds = length (integers P)
+      and nodes: nodes = 100 ⋅ Suc rounds
+      and result: BranchBound.solve floor_by_division fuel rounds nodes P = (Optimal x, e)
+    shows certifies floor_by_division (P, Attains v) (search (P, Attains v)) ⇔ optimum (problem P) v
+proof -
+  have definite: Optimal x ≠ Unknown
+    by simp
+  have checked: check floor_by_division P (Optimal x) e = True
+    using solve_definite[OF result definite]
+    by auto
+  have reported: reports (problem P) (Optimal x)
+    by (rule check_sound[OF checked])
+  have best: optimal (problem P) x
+    using reported
+    by simp
+  have actual: optimum (problem P) (objective (problem P) x)
+    by (rule optimum_of_optimal[OF best])
+  have attained: LinearCertificate.attains (relaxation P) (Optimal x) v = True ⇔ optimum (problem P) v
+  proof
+    assume LinearCertificate.attains (relaxation P) (Optimal x) v = True
+    then show optimum (problem P) v
+      by (rule optimum_of_attains[OF reported])
+  next
+    assume optimum (problem P) v
+    then have v = objective (problem P) x
+      using actual
+      by (rule optimum_unique)
+    then show LinearCertificate.attains (relaxation P) (Optimal x) v = True
+      by (simp add: LinearCertificate.attains.def)
+  qed
+  show ?thesis
+    by (simp only: search_definite[OF fuel rounds nodes result definite] evidence_attains[OF checked] attained)
+qed
+
+/// If branch and bound gives no answer and the fallback finds a checked
+/// improving lattice ray, the evidence returned by `milp` proves
+/// unboundedness.
+theorem search_escape:
+  assumes fuel: fuel = 10 ⋅ Suc (Simplex.variables (relaxation P) + length (Linear.constraints (relaxation P)))
+      and rounds: rounds = length (integers P)
+      and nodes: nodes = 100 ⋅ Suc rounds
+      and unknown: BranchBound.search floor_by_division fuel rounds nodes P = (Unknown, e)
+      and found: BranchBound.escape floor_by_division fuel rounds nodes P = Just (x, z, d, w)
+      and checked: lattice_ray_test P x z d w = True
+    shows certifies floor_by_division (P, Holds Unbounded) (search (P, Holds Unbounded))
+proof -
+  let ?positions = [0 ..< Simplex.variables (relaxation P)]
+  have evidence: search (P, Holds Unbounded) =
+      Escape (List.map x ?positions) (List.map z ?positions) (List.map d ?positions) (List.map w ?positions)
+    by (simp only: search.simps let_in.def fuel[symmetric] rounds[symmetric] nodes[symmetric]
+      unknown found uncurry_pair status.case.simps maybe.case.simps)
+  show ?thesis
+    using lattice_ray_tabulate[OF checked, where round = floor_by_division]
+    by (simp only: evidence tabulate.def)
+qed
+
+/// The registration for programmes over the rationals.
+section Rational programmes
+
+/// [`certifies_sound`] over the rationals, in the closed form a
+/// registration states.
+lemma mixed_sound:
+  shows ∀(q : programme ℕ ℚ × claim (ℕ → ℚ) ℚ) e. certifies floor_by_division q e ⇒ holds q
+by (intro; rule certifies_sound; assumption)
+
+/// A certified status is reported.
+lemma mixed_reports:
+  shows ∀(P : programme ℕ ℚ) s. holds (P, Holds s) ⇒ reports (problem P) s
+by auto
+
+/// A certified optimal assignment is optimal.
+lemma mixed_optimal:
+  shows ∀(P : programme ℕ ℚ) x. holds (P, Holds (Optimal x)) ⇒ optimal (problem P) x
+by auto
+
+/// A certified optimum value is the optimum.
+lemma mixed_optimum:
+  shows ∀(P : programme ℕ ℚ) v. holds (P, Attains v) ⇒ optimum (problem P) v
+by auto
+
+/// A programme certified infeasible has no integral feasible assignment.
+lemma mixed_infeasible:
+  shows ∀(P : programme ℕ ℚ). holds (P, Holds Infeasible) ⇒ infeasible (problem P)
+by auto
+
+/// A programme certified unbounded is unbounded.
+lemma mixed_unbounded:
+  shows ∀(P : programme ℕ ℚ). holds (P, Holds Unbounded) ⇒ unbounded (problem P)
+by auto
+
+/// A certified optimum of a programme numbered by the names of the
+/// variables of its relaxation is the optimum of the programme
+/// ([`optimum_number`][`Optimisation.Integer.Format.optimum_number`]).
+lemma named_optimum:
+  shows ∀(P : programme string ℚ) v.
+          holds (Format.number (LinearFormat.names (relaxation P)) P, Attains v) ⇒ optimum (problem P) v
+by (auto simp add: Format.optimum_number)
+
+/// A programme certified infeasible once numbered by the names of the
+/// variables of its relaxation has no integral feasible assignment
+/// ([`infeasible_number`][`Optimisation.Integer.Format.infeasible_number`]).
+lemma named_infeasible:
+  shows ∀(P : programme string ℚ).
+          holds (Format.number (LinearFormat.names (relaxation P)) P, Holds Infeasible) ⇒ infeasible (problem P)
+by (auto simp add: Format.infeasible_number)
+
+/// A programme certified unbounded once numbered by the names of the
+/// variables of its relaxation is unbounded
+/// ([`unbounded_number`][`Optimisation.Integer.Format.unbounded_number`]).
+lemma named_unbounded:
+  shows ∀(P : programme string ℚ).
+          holds (Format.number (LinearFormat.names (relaxation P)) P, Holds Unbounded) ⇒ unbounded (problem P)
+by (auto intro: Format.unbounded_number)
+
+/// A certified optimum of the numbered programme of an MPS text is the
+/// optimum of the mixed integer programme the text states
+/// ([`has_optimum_numbered`][`Optimisation.Integer.Format.has_optimum_numbered`]).
+lemma text_optimum:
+  shows ∀text v. holds (Format.numbered_mps text, Attains v) ⇒ Format.has_optimum text v
+by (auto intro: Format.has_optimum_numbered)
+
+/// Register the checker for branch and bound trees and lattice rays over the rationals.
+reflection mixed_programmes : programme ℕ ℚ × claim (ℕ → ℚ) ℚ by certify where {
+  checker = (certifies floor_by_division : programme ℕ ℚ × claim (ℕ → ℚ) ℚ → evidence ℚ → prop),
+  interpretation = (holds : programme ℕ ℚ × claim (ℕ → ℚ) ℚ → prop),
+  soundness = mixed_sound,
+  term search = (search : programme ℕ ℚ × claim (ℕ → ℚ) ℚ → evidence ℚ),
+  fact claim_reports = mixed_reports,
+  fact claim_optimal = mixed_optimal,
+  fact claim_optimum = mixed_optimum,
+  fact claim_infeasible = mixed_infeasible,
+  fact claim_unbounded = mixed_unbounded,
+  fact claim_named_optimum = named_optimum,
+  fact claim_named_infeasible = named_infeasible,
+  fact claim_named_unbounded = named_unbounded,
+  fact claim_text_optimum = text_optimum
+}
+
+/// Try to prove an optimum value, optimality of an assignment, a reported
+/// status, infeasibility or unboundedness for a rational mixed integer programme.
+method milp = certify mixed_programmes

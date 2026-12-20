@@ -1,0 +1,848 @@
+/// Branch and bound for mixed integer programmes with checked certificates.
+///
+/// [`assess`] calls [`resolve`][`Optimisation.Linear.Simplex.resolve`] to solve
+/// the relaxation at a node. When available, the parent’s optimal tableau
+/// provides a starting point. An infeasibility certificate closes the node.
+/// A dual bound closes it too if no improvement on the best known feasible
+/// assignment (the incumbent) is possible. An improving solution that meets
+/// the integrality requirements becomes the new incumbent. Otherwise the
+/// search splits on the first fractional integer variable $x_j$ at its floor
+/// $k$, adding $x_j \le k$ to one child and $x_j \ge k+1$ to the other.
+///
+/// When every variable with a nonzero cost is an integer variable with an
+/// integer cost, as
+/// [`integral_form_test`][`Optimisation.Integer.Certificate.integral_form_test`]
+/// decides, the cost of every integral assignment is an integer. A node
+/// then improves on an incumbent of cost $w$ only when its relaxation
+/// value is at least one better than $w$, and the checker accepts the
+/// leaf of any other node by
+/// [`strict_bound_test`][`Optimisation.Linear.Certificate.strict_bound_test`]:
+/// its integral costs are no better than $w$.
+///
+/// Each child inherits its parent’s dual certificate. Giving the extra
+/// constraint weight zero preserves the bound. [`best_first`] selects the
+/// node with the most promising inherited bound ([`take_best`]). If that
+/// bound rules out an improvement, the search closes the node without
+/// solving its relaxation. When the budget runs out, [`close`] uses inherited
+/// bounds for the remaining leaves and records those that still allow an
+/// improvement. The root has no inherited bound. [`assemble`] reconstructs
+/// the tree from the recorded decisions, with the root at position $1$ and
+/// the children of node $i$ at $2i$ and $2i+1$.
+///
+/// Before branching, [`sharpen`] may tighten the root by rounds of Gomory
+/// mixed-integer cuts. When the integer variable $x_j$ is basic in the
+/// optimal tableau and every other variable of its row rests at a limit,
+/// the row reads $x_j = \sum_v a_v s_v$ in the forms $s_v$ of the
+/// constraints $s_v \le b_v$ those limits come from, at their bounds: a
+/// variable limited by $e\,x\le b$ is $s_v/e$. The distances
+/// $y_v = b_v - s_v \ge 0$ give $x_j = \beta - \sum_v a_v y_v$ with
+/// $\beta = \sum_v a_v b_v$. When $\beta$ has fractional part $f > 0$,
+/// subtracting integer multiples $k_v y_v$ of the distances that take
+/// integer values ([`split_multiple`]) leaves an integer
+/// $\pi = x_j - \sum_v k_v y_v$, and both $\pi \le \lfloor\beta\rfloor$ and
+/// $\pi \ge \lfloor\beta\rfloor + 1$ imply the cut $\sum_v c_v y_v \ge 1$,
+/// with $c_v$ the larger of $-g_v/f$ and $g_v/(1 - f)$ for
+/// $g_v = -a_v - k_v$ ([`cut_coefficient`], [`gomory_row`]). The current
+/// optimum, where every $y_v$ is zero, violates it. The cut enters the tree
+/// as a cut node justified by the split on the form of $\pi$, both of whose
+/// parts are refuted with the cut negated ([`justify`]): the simplex
+/// method maximises the cut's form over each part, and the dual
+/// certificate of a maximum within the cut's bound refutes the part with
+/// the strict negation of the cut ([`refute_part`]); a cut it cannot
+/// justify is dropped.
+///
+/// Cuts from single constraints of the programme are sought beside them
+/// ([`row_cuts`]), and are justified the same way. A constraint
+/// $\sum_j a_jx_j\le b$ over binary variables, those of `I` bounded by
+/// $x_j\le1$ and $x_j\ge0$ ([`binary`]), is a knapsack over its
+/// [`items`]: an item $x_j$ of weight $a_j$ for $a_j>0$, and the
+/// complement $1-x_j$ of weight $-a_j$ for $a_j<0$, within the capacity
+/// $b-\sum_{a_j<0}a_j$ ([`capacity`]). The [`cover`] $C$ takes items in
+/// increasing order of the ratio of their shortfall from 1 to their weight,
+/// stopping when the total weight exceeds capacity. Extend $C$ to $E$ by
+/// including other items at least as heavy as its heaviest member. The
+/// extended cover cut says that the items of $E$
+/// counted with $x_j$ or $1-x_j$ sum to at most $|C|-1$
+/// ([`cover_cut`]). Its split is the cut itself and the packing of $|C|$
+/// items of $E$, which weigh at least those of $C$ and so contradict the
+/// knapsack. A constraint over nonnegative variables, divided by a
+/// positive $\delta$, gives the mixed-integer rounding cut
+/// ([`rounding_cut`]): with $f$ and $f_j$ the fractional parts of
+/// $b/\delta$ and $a_j/\delta$, each integer variable takes the
+/// coefficient $\lfloor a_j/\delta\rfloor+\max(0,f_j-f)/(1-f)$, each
+/// continuous one with $a_j<0$ the coefficient $a_j/(\delta(1-f))$ and
+/// the others none, and the bound is $\lfloor b/\delta\rfloor$, split on
+/// $\sum_{j\in I}\lfloor a_j/\delta\rfloor x_j$ at that bound. The
+/// divisors tried are 1 and the positive coefficients of integer
+/// variables. [`separate`] tries violated single-row cuts first, then a
+/// Gomory cut. It keeps the first cut that the simplex method justifies.
+/// [`row_cuts`] uses only the original constraints. A Gomory cut may also
+/// use bounds from earlier cuts whose slacks pass [`integral_slack`]. This
+/// restriction limits the growth of denominators across successive cuts.
+///
+/// Two heuristics look for an incumbent. [`round_incumbent`] tries rounding
+/// the integer variables to their nearest integers and, independently,
+/// rounding them down. It keeps feasible improvements. Before the main
+/// search, [`dive`] follows one path from the root, trying both roundings
+/// at each improving fractional optimum. It branches towards the nearest
+/// integer on the fractional variable closest to an integer ([`nearest_bound`]).
+/// The dive stops at an integral optimum, a failed solve, a bound ruling out
+/// improvement or the depth limit.
+///
+/// [`solve`] checks the answer proposed by [`search`]. A verified tree can
+/// establish optimality, feasibility with a bound or infeasibility. Without
+/// such a certificate the solver returns `Unknown`. The separate [`escape`]
+/// search proposes an improving lattice ray when the relaxation is unbounded.
+/// The floor
+/// of a scalar is a parameter, `floor_by_division` of
+/// [`theory@Arithmetic.Rational.Floor`] over the rationals. Nothing about
+/// the search is trusted: [`solve_sound`] holds because only answers that
+/// [`check`][`Optimisation.Integer.Certificate.check`] accepts are kept,
+/// for any floor function, fuel, number of cut rounds and node budget.
+/// Everything holds at grade `I` over every linearly ordered field with
+/// decidable comparisons.
+theory Optimisation.Integer.BranchBound where
+
+open import Algebra.Field.Ordered
+open import Algebra.LinearInequalities.Sparse.Basic
+import Algebra.LinearInequalities.Sparse.Certificate as Inequalities
+open import Algebra.Ring.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Deduplicate
+open import Data.List.Enumeration
+open import Data.List.Extremum
+import Data.List.Sort.By as Sort
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Lists
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Optimisation.Basic
+open import Optimisation.Integer.Certificate
+open import Optimisation.Integer.Model
+import Optimisation.Linear.Certificate as LinearCertificate
+import Optimisation.Linear.Duality as Duality
+import Optimisation.Linear.Model as Linear
+import Optimisation.Linear.Presolve as Presolve
+import Optimisation.Linear.Simplex as Simplex
+open import Order.Linear
+
+context includes FormNotation where
+
+  /// The search.
+  section Search
+
+  /// The progress of a search: the incumbent, the best integral
+  /// assignment found so far with its cost, the values of the nodes left
+  /// open, and whether every integral cost is an integer.
+  structure frontier α = Frontier
+    /// The best integral assignment found so far, with its cost.
+    incumbent : maybe ((ℕ → α) × α),
+    /// The relaxation values of the nodes left open.
+    open_values : list α,
+    /// Whether the cost takes integer values at every assignment integral
+    /// at the integer variables.
+    integral_cost : bool
+
+  /// The variables of `I` whose values $x_j$ are not integers, each with
+  /// the floor $k$ of its value and its fractional part $x_j - k$.
+  def fractions : (ring α, decidable_order α) ⇒ (α → ℤ) → list ℕ → (ℕ → α) → list (ℕ × ℤ × α) where
+    fractions floor I x =
+      List.filter (λ(j, k, r). 0 <? r) (List.map (λj. (let k = floor (x j) in (j, k, x j - of_int k))) I)
+
+  /// The distance to the nearest integer of a value with fractional part
+  /// $r$: the lesser of $r$ and $1 - r$.
+  def integer_distance : (ring α, decidable_order α) ⇒ α → α where
+    integer_distance r = (if r ≤? 1 - r then r else 1 - r)
+
+  /// The first variable of `I` whose value is not an integer, with the
+  /// floor of its value, when there is one.
+  def fractional : (ring α, decidable_order α) ⇒ (α → ℤ) → list ℕ → (ℕ → α) → maybe (ℕ × ℤ) where
+    fractional floor I x = (case fractions floor I x of [] ⇒ Nothing | (j, k, r) # rest ⇒ Just (j, k))
+
+  /// Whether a value is strictly better, in a sense, than the cost of the
+  /// incumbent, and when every integral cost is an integer at least as
+  /// good as the value one step beyond it; every value is better than no
+  /// incumbent.
+  def improves : (ring α, decidable_order α) ⇒ sense → frontier α → α → bool where
+    improves s f v =
+      (case incumbent f of
+         Nothing ⇒ True
+       | Just (x, w) ⇒
+           (if integral_cost f then prefers_test s v (w - Duality.signed s 1)
+            else negate (prefers_test s w v)))
+
+  /// The nearest integer to a value, the greater on a tie.
+  def nearest : (linear_ordered_field α, decidable_order α) ⇒ (α → ℤ) → α → ℤ where
+    nearest floor a = floor (a + 1 / (1 + 1))
+
+  /// An assignment with its variables of `I` rounded by `round`.
+  def rounded : ring α ⇒ (α → ℤ) → list ℕ → (ℕ → α) → ℕ → α where
+    rounded round I x j = (if contains j I then of_int (round (x j)) else x j)
+
+  /// The progress after rounding the relaxation optimum `x` of a node of
+  /// `L`: the rounding of its variables of `I` to the nearest integers, and
+  /// then the rounding down, each becomes the incumbent when it is
+  /// feasible for `L` and improves on the incumbent.
+  def round_incumbent : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → list ℕ → Linear.programme ℕ α → (ℕ → α) → frontier α → frontier α where
+    round_incumbent floor I L x f =
+      List.foldl
+        (λg y.
+           (let v = ⟦Linear.cost L⟧ y in
+            if Linear.feasible_test L y && improves (Linear.direction L) g v then
+              Frontier (Just (y, v)) (open_values g) (integral_cost g)
+            else g))
+        f [rounded (nearest floor) I x; rounded floor I x]
+
+  /// What becomes of a node: a leaf and the progress after it, a division
+  /// of its fractional variable `j` at `k` with the certificate and value
+  /// of its relaxation, or nothing found.
+  data verdict α
+    = /// A leaf and the progress after it.
+      Leaf (tree ℕ α) (frontier α)
+    | /// The variable to divide, its floor, the relaxation's certificate
+      /// and value, and the progress after rounding its optimum.
+      Divide ℕ ℤ (LinearCertificate.certificate ℕ α) α (frontier α)
+    | /// The relaxation was not solved.
+      Failed
+
+  /// Assess a node from the tableau `t` of the first `k` constraints of
+  /// its relaxation `L`.
+  def assess : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → ℕ → list ℕ → Linear.programme ℕ α → ℕ → Simplex.tableau α → frontier α → verdict α where
+    assess floor fuel I L k t f =
+      (case Simplex.resolve fuel L k t of
+         (Optimal x, e) ⇒
+           (let v = ⟦Linear.cost L⟧ x in
+            if improves (Linear.direction L) f v then
+              (case fractional floor I x of
+                 Nothing ⇒ Leaf (Bounded e) (Frontier (Just (x, v)) (open_values f) (integral_cost f))
+               | Just (j, m) ⇒ Divide j m e v (round_incumbent floor I L x f))
+            else Leaf (Bounded e) f)
+       | (Infeasible, LinearCertificate.Weights y) ⇒ Leaf (Refuted y) f
+       | _ ⇒ Failed)
+
+  /// The tableau a child of a node starts from, with the number of
+  /// constraints it covers: the node's optimal tableau when the dual and
+  /// primal phases reach it, and otherwise the node's own start.
+  def warm : (linear_ordered_field α, decidable_order α) ⇒
+      ℕ → Linear.programme ℕ α → ℕ → Simplex.tableau α → ℕ × Simplex.tableau α where
+    warm fuel L k t =
+      (case Simplex.reoptimised fuel L k t of
+         Just u ⇒ (List.length (Linear.constraints L), u)
+       | Nothing ⇒ (k, t))
+
+  /// A node waiting to be assessed: its place in the tree, its
+  /// relaxation, the start of its re-solve, the tableau of that many
+  /// constraints, and its parent's relaxation value and dual certificate,
+  /// which the root lacks.
+  structure pending α = Pending
+    /// The place of the node in the tree.
+    place : ℕ,
+    /// The relaxation of the node.
+    node_relaxation : Linear.programme ℕ α,
+    /// The number of constraints the starting tableau covers.
+    covered : ℕ,
+    /// The tableau the node's re-solve starts from.
+    warm_start : Simplex.tableau α,
+    /// The parent's relaxation value and certificate.
+    inherited : maybe (α × LinearCertificate.certificate ℕ α)
+
+  /// What became of the node at a place: a leaf, or a division on a form
+  /// at an integer.
+  data decision α
+    = /// A leaf of the tree.
+      Settled (tree ℕ α)
+    | /// A division, whose parts are at the places $2i$ and $2i+1$.
+      Divided (sparse_form ℕ ℤ) ℤ
+
+  /// Whether a node comes before another in best-first order: the root
+  /// first, and otherwise the node whose parent's value is preferred.
+  def ahead : decidable_order α ⇒ sense → pending α → pending α → bool where
+    ahead s a b =
+      (case inherited a of
+         Nothing ⇒ True
+       | Just (v, e) ⇒ (case inherited b of Nothing ⇒ False | Just (w, d) ⇒ prefers_test s v w))
+
+  /// The node of a queue that comes first in best-first order, the
+  /// earliest on a tie, with the others.
+  fun take_best : decidable_order α ⇒ sense → pending α → list (pending α) → pending α × list (pending α) where
+    take_best s a [] = (a, [])
+  | take_best s a (b # queue) =
+      (let (best, rest) = take_best s b queue in if ahead s a best then (a, best # rest) else (best, a # rest))
+
+  /// The certificate settling a node without solving it: its parent's,
+  /// when the parent's value no longer improves on the incumbent.
+  def dominated : (ring α, decidable_order α) ⇒
+      sense → frontier α → pending α → maybe (LinearCertificate.certificate ℕ α) where
+    dominated s f a = (case inherited a of Just (v, e) ⇒ (if improves s f v then Nothing else Just e) | Nothing ⇒ Nothing)
+
+  /// The leaves of the nodes still waiting when the budget is spent, each
+  /// bounded by its parent's certificate, and the progress with the value
+  /// of each that still improves on the incumbent left open; the root
+  /// cannot wait.
+  fun close : (ring α, decidable_order α) ⇒
+      sense → list (pending α) → list (ℕ × decision α) → frontier α →
+      maybe (list (ℕ × decision α) × frontier α) where
+    close s [] results f = Just (results, f)
+  | close s (a # queue) results f =
+      (case inherited a of
+         Nothing ⇒ Nothing
+       | Just (v, e) ⇒
+           (let g = (if improves s f v then Frontier (incumbent f) (v # open_values f) (integral_cost f) else f) in
+            close s queue ((place a, Settled (Bounded e)) # results) g))
+
+  /// Best-first branch and bound over a queue of nodes, assessing at most
+  /// `nodes` of them, with the decisions made so far and the progress. A
+  /// node whose relaxation is not solved stays open, bounded by its
+  /// parent's certificate, as when the budget is spent; only the root's
+  /// failure ends the search without an answer.
+  fun best_first : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → ℕ → list ℕ → sense → ℕ → list (pending α) → list (ℕ × decision α) → frontier α →
+      maybe (list (ℕ × decision α) × frontier α) where
+    best_first floor fuel I s nodes [] results f = Just (results, f)
+  | best_first floor fuel I s Zero (a # queue) results f = close s (a # queue) results f
+  | best_first floor fuel I s (Suc nodes) (a # queue) results f =
+      (let (b, rest) = take_best s a queue in
+       let L = node_relaxation b in
+       case dominated s f b of
+         Just e ⇒ best_first floor fuel I s nodes rest ((place b, Settled (Bounded e)) # results) f
+       | Nothing ⇒
+           (case assess floor fuel I L (covered b) (warm_start b) f of
+              Leaf leaf g ⇒ best_first floor fuel I s nodes rest ((place b, Settled leaf) # results) g
+            | Divide j m d w g ⇒
+                (let (start, u) = warm fuel L (covered b) (warm_start b) in
+                 let low = Pending (2 ⋅ place b) (constrain L (below [(j, 1)] m)) start u (Just (w, d)) in
+                 let high = Pending (2 ⋅ place b + 1) (constrain L (above [(j, 1)] m)) start u (Just (w, d)) in
+                 best_first floor fuel I s nodes (rest ++ [low; high]) ((place b, Divided [(j, 1)] m) # results) g)
+            | Failed ⇒
+                (case close s [b] results f of
+                   Nothing ⇒ Nothing
+                 | Just (settled, g) ⇒ best_first floor fuel I s nodes rest settled g)))
+
+  /// The tree below the place `i`, at most `depth` levels deep, from the
+  /// decisions made at the places.
+  fun assemble : ℕ → list (ℕ × decision α) → ℕ → tree ℕ α where
+    assemble Zero results i = Refuted []
+  | assemble (Suc depth) results i =
+      (case List.find (λ(j, a). j == i) results of
+         Just (j, Settled leaf) ⇒ leaf
+       | Just (j, Divided p m) ⇒ Branch p m (assemble depth results (2 ⋅ i)) (assemble depth results (2 ⋅ i + 1))
+       | Nothing ⇒ Refuted [])
+
+  /// Best-first branch and bound from the root `L`, solved from the
+  /// tableau `t` of its first `k` constraints, assessing at most `nodes`
+  /// nodes, with its tree and the progress.
+  def explore : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → ℕ → list ℕ → ℕ → Linear.programme ℕ α → ℕ → Simplex.tableau α → frontier α →
+      maybe (tree ℕ α × frontier α) where
+    explore floor fuel I nodes L k t f =
+      (case best_first floor fuel I (Linear.direction L) nodes [Pending 1 L k t Nothing] [] f of
+         Nothing ⇒ Nothing
+       | Just (results, g) ⇒ Just (assemble (Suc nodes) results 1, g))
+
+  /// Diving towards an incumbent.
+  section Diving
+
+  /// The bound moving the fractional variable of `I` whose value is
+  /// nearest an integer to that integer, the first such on a tie:
+  /// $x_j\le k$ for a value just above $k$, and $x_j\ge k+1$ for one just
+  /// below $k+1$.
+  def nearest_bound : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → list ℕ → (ℕ → α) → maybe (Inequalities.constraint ℕ α) where
+    nearest_bound floor I x =
+      Maybe.map (λ(j, k, r). if r ≤? 1 - r then below [(j, 1)] k else above [(j, 1)] k)
+        (select_minimum (λ(i, m, r) (j, k, s). integer_distance r ≤? integer_distance s) (fractions floor I x))
+
+  /// Dive from a node of `L`, solved from the tableau `t` of its first `k`
+  /// constraints, for at most `depth` re-solves: an integral optimum that
+  /// improves on the incumbent replaces it, and a fractional one is
+  /// rounded and then moved by its [`nearest_bound`].
+  fun dive : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → ℕ → list ℕ → ℕ → Linear.programme ℕ α → ℕ → Simplex.tableau α → frontier α → frontier α where
+    dive floor fuel I Zero L k t f = f
+  | dive floor fuel I (Suc depth) L k t f =
+      (case Simplex.resolve fuel L k t of
+         (Optimal x, e) ⇒
+           (let v = ⟦Linear.cost L⟧ x in
+            if improves (Linear.direction L) f v then
+              (case nearest_bound floor I x of
+                 Nothing ⇒ Frontier (Just (x, v)) (open_values f) (integral_cost f)
+               | Just side ⇒
+                   (let (start, u) = warm fuel L k t in
+                    dive floor fuel I depth (constrain L side) start u (round_incumbent floor I L x f)))
+            else f)
+       | _ ⇒ f)
+
+  /// Gomory mixed-integer cuts.
+  section Cuts
+
+  /// The term of an entry of a row of the tableau `t` of a programme with
+  /// the constraints `C`, in the form of the constraint its variable rests
+  /// at: a variable with coefficient $a$ resting at a limit with the rate
+  /// $e$ is $1/e$ times the form of the limit's constraint, so that
+  /// constraint takes the coefficient $a/e$. Nothing comes when the
+  /// variable rests at no limit or the constraint fails `usable` with its
+  /// position.
+  fun slack_term : (linear_ordered_field α, decidable_order α) ⇒
+      (ℕ → Inequalities.constraint ℕ α → bool) → list (Inequalities.constraint ℕ α) →
+      Simplex.tableau α → ℕ × α → maybe (Inequalities.constraint ℕ α × α) where
+    slack_term usable C t (v, a) =
+      (case Simplex.resting_limit t v of
+         Nothing ⇒ Nothing
+       | Just l ⇒
+           (case nth C (Simplex.source l) of
+              Nothing ⇒ Nothing
+            | Just c ⇒ (if usable (Simplex.source l) c then Just (c, a / Simplex.rate l) else Nothing)))
+
+  /// Whether the slack variable of a constraint, and so its distance from
+  /// the bound, takes integer values at every assignment integral on `I`:
+  /// its bound and coefficients are integers and its variables lie in `I`.
+  def integral_slack : (ring α, decidable_order α) ⇒
+      (α → ℤ) → list ℕ → Inequalities.constraint ℕ α → bool where
+    integral_slack floor I c =
+      (integer_test floor (Inequalities.bound c) &&
+       allb (λ(j, e). contains j I && integer_test floor e) (Inequalities.form c))
+
+  /// The coefficient of a distance in the cut from a row whose value has
+  /// fractional part `f`, when the distance enters the split with the
+  /// remainder `g`: the larger of $-g/f$ and $g/(1 - f)$.
+  def cut_coefficient : (linear_ordered_field α, decidable_order α) ⇒ α → α → α where
+    cut_coefficient f g = (let low = -g / f in let high = g / (1 - f) in if low ≤? high then high else low)
+
+  /// The integer multiple of a distance with coefficient `a` that the split
+  /// subtracts, from a row whose value has fractional part `f`: zero for a
+  /// distance that need not be an integer, and otherwise the floor of `a`
+  /// or the next integer, whichever gives the smaller cut coefficient.
+  def split_multiple : (linear_ordered_field α, decidable_order α) ⇒ (α → ℤ) → bool → α → α → ℤ where
+    split_multiple floor integral f a =
+      (if integral then
+         (let k = floor a in
+          if cut_coefficient f (a - of_int k) ≤? cut_coefficient f (a - of_int (k + 1)) then k else k + 1)
+       else 0)
+
+  /// The Gomory mixed-integer cut from the row of the integer variable `j`
+  /// with the slack terms `terms`, with the form and the integer at which
+  /// its split divides, when the row's value at the bounds is not an
+  /// integer.
+  def gomory_row : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → list ℕ → ℕ → list (Inequalities.constraint ℕ α × α) →
+      maybe (Inequalities.constraint ℕ α × sparse_form ℕ ℤ × ℤ) where
+    gomory_row floor I j terms =
+      (let value = List.foldr (λ(c, a) total. a ⋅ Inequalities.bound c + total) 0 terms in
+       let m = floor value in
+       let f = value - of_int m in
+       let parts =
+         List.map
+           (λ(c, a).
+              (let integral = integral_slack floor I c in
+               let k = split_multiple floor integral f (-a) in
+               (c, integral, k, cut_coefficient f (-a - of_int k))))
+           terms in
+       let cut =
+         Linear.at_most
+           (collect (List.concat (List.map (λ(c, integral, k, e). scale_form e (Inequalities.form c)) parts)))
+           (List.foldr (λ(c, integral, k, e) total. e ⋅ Inequalities.bound c + total) 0 parts - 1) in
+       let split =
+         collect ((j, 1) #
+           List.concat
+             (List.map
+                (λ(c, integral, k, e).
+                   if integral then List.map (λ(i, d). (i, k ⋅ floor d)) (Inequalities.form c) else [])
+                parts)) in
+       let level =
+         m + List.foldr
+               (λ(c, integral, k, e) total. (if integral then k ⋅ floor (Inequalities.bound c) else 0) + total)
+               0 parts in
+       if f ≤? 0 then Nothing else Just (cut, split, level))
+
+  /// The row of a tableau defining a variable, if the variable is basic:
+  /// its nonzero entries over the tableau's denominator.
+  def defining_row : (linear_ordered_field α, decidable_order α) ⇒
+      Simplex.tableau α → ℕ → maybe (sparse_form ℕ α) where
+    defining_row t j =
+      List.foldl
+        (λfound (i, b, row).
+           if b == j then
+             (let entries = zip [0 ..< Array.length row] (Array.to_list row) in
+              Just [(v, a / Simplex.scale t) | (v, a) ← entries, a <? 0 || 0 <? a])
+           else found)
+        Nothing (Simplex.indexed t)
+
+  /// The first Gomory mixed-integer cut, with its split, from the row of a
+  /// variable of `J` in the tableau `u` of the programme `L` with the
+  /// integer variables `I`, among the rows resting only at limits from
+  /// the first `base` constraints of `L` and from later ones whose slack
+  /// variables are integers ([`integral_slack`]).
+  fun first_cut : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → list ℕ → ℕ → list ℕ → Linear.programme ℕ α → Simplex.tableau α →
+      maybe (Inequalities.constraint ℕ α × sparse_form ℕ ℤ × ℤ) where
+    first_cut floor I base [] L u = Nothing
+  | first_cut floor I base (j # J) L u =
+      (let found =
+         (case defining_row u j of
+            Nothing ⇒ Nothing
+          | Just d ⇒
+              (let usable = λi c. i <? base || integral_slack floor I c in
+               case traverse (slack_term usable (Linear.constraints L) u) d of
+                 Nothing ⇒ Nothing
+               | Just terms ⇒ gomory_row floor I j terms)) in
+       case found of
+         Nothing ⇒ first_cut floor I base J L u
+       | Just cut ⇒ Just cut)
+
+  /// Farkas weights refuting the constraints of `L`, the negation of the
+  /// cut `c` and then `side`, found by maximising the form of `c` over `L`
+  /// with `side` from the tableau `t` of the first `k` constraints: dual
+  /// numerators $w$ over $d$ of a maximum within the cut's bound weigh the
+  /// constraints by $w$ and the negated cut by $d$, and Farkas weights of
+  /// an infeasible part give the negated cut weight zero. For a non-strict
+  /// cut its negation is strict, which matters if the maximum equals the bound.
+  def refute_part : (linear_ordered_field α, decidable_order α) ⇒
+      ℕ → Linear.programme ℕ α → ℕ → Simplex.tableau α → Inequalities.constraint ℕ α →
+      Inequalities.constraint ℕ α → maybe (list α) where
+    refute_part fuel L k t c side =
+      (let n = List.length (Linear.constraints L) in
+       let within = λv. (if Inequalities.strict c then v <? Inequalities.bound c else v ≤? Inequalities.bound c) in
+       let M = Linear.Programme (Linear.constraints L ++ [side]) (Inequalities.form c) Maximise in
+       case Simplex.resolve fuel M k t of
+         (Optimal x, LinearCertificate.Scaled w d) ⇒
+           (if within (⟦Inequalities.form c⟧ x) then Just (take n w ++ d # drop n w) else Nothing)
+       | (Optimal x, LinearCertificate.Weights w) ⇒
+           (if within (⟦Inequalities.form c⟧ x) then Just (take n w ++ 1 # drop n w) else Nothing)
+       | (Infeasible, LinearCertificate.Weights y) ⇒ Just (take n y ++ 0 # drop n y)
+       | _ ⇒ Nothing)
+
+  /// The tree justifying the cut `c` for the programme `L`: the split on
+  /// `p` at `m`, both of whose parts, with the cut negated, are refuted by
+  /// [`refute_part`] from the tableau `t` of the first `k` constraints.
+  def justify : (linear_ordered_field α, decidable_order α) ⇒
+      ℕ → Linear.programme ℕ α → ℕ → Simplex.tableau α → Inequalities.constraint ℕ α → sparse_form ℕ ℤ → ℤ →
+      maybe (tree ℕ α) where
+    justify fuel L k t c p m =
+      (case refute_part fuel L k t c (below p m) of
+         Nothing ⇒ Nothing
+       | Just y ⇒
+           (case refute_part fuel L k t c (above p m) of
+              Nothing ⇒ Nothing
+            | Just z ⇒ Just (Branch p m (Refuted y) (Refuted z))))
+
+  /// Cuts from single constraints.
+  section Cover and rounding cuts
+
+  /// Whether `j` is a binary variable of `L`: one of `I`, with constraints
+  /// $x_j\le1$ and $x_j\ge0$.
+  def binary : (linear_ordered_field α, decidable_order α) ⇒ list ℕ → Linear.programme ℕ α → ℕ → bool where
+    binary I L j =
+      (contains j I && anyb (Presolve.caps j 1) (Linear.constraints L) &&
+       anyb (Presolve.floors j 0) (Linear.constraints L))
+
+  /// Whether every variable of a form has a constraint $x_j\ge0$ in `L`.
+  def nonnegative : (linear_ordered_field α, decidable_order α) ⇒
+      Linear.programme ℕ α → sparse_form ℕ α → bool where
+    nonnegative L p = allb (λ(j, a). anyb (Presolve.floors j 0) (Linear.constraints L)) p
+
+  /// An item of a knapsack: a binary variable, or its complement $1-x_j$,
+  /// with its weight and its value at a point.
+  structure item α = Item
+    /// The variable.
+    variable : ℕ,
+    /// Whether the item is the complement $1-x_j$.
+    complemented : bool,
+    /// The weight of the item.
+    weight : α,
+    /// The value of the item at the point.
+    worth : α
+
+  /// The items of a constraint at the point `x`: $x_j$ of weight $a_j$
+  /// for each coefficient $a_j>0$, and $1-x_j$ of weight $-a_j$ for each
+  /// $a_j<0$.
+  def items : (linear_ordered_field α, decidable_order α) ⇒
+      (ℕ → α) → Inequalities.constraint ℕ α → list (item α) where
+    items x c =
+      [(if a <? 0 then Item j True (-a) (1 - x j) else Item j False a (x j)) |
+         (j, a) ← Inequalities.form c, a <? 0 || 0 <? a]
+
+  /// The capacity of a constraint as a knapsack over its items: its bound
+  /// with the weights of the complemented items added.
+  def capacity : (linear_ordered_field α, decidable_order α) ⇒ Inequalities.constraint ℕ α → α where
+    capacity c = Inequalities.bound c - List.foldr (λ(j, a) total. (if a <? 0 then a else 0) + total) 0 (Inequalities.form c)
+
+  /// Items whose weights together exceed the capacity `b`, if they do,
+  /// taken by increasing ratio of the distance of their values from 1 to
+  /// their weights, the heavier first on a tie.
+  def cover : (linear_ordered_field α, decidable_order α) ⇒ α → list (item α) → maybe (list (item α)) where
+    cover b stock =
+      (let earlier = (λi k.
+                        (let left = (1 - worth i) ⋅ weight k in
+                         let right = (1 - worth k) ⋅ weight i in
+                         left <? right || (left ≤? right && weight k ≤? weight i))) in
+       let (taken, total) =
+         List.foldl (λ(taken, total) i. if b <? total then (taken, total) else (i # taken, total + weight i))
+           ([], 0) (Sort.sort_by earlier stock) in
+       if b <? total then Just taken else Nothing)
+
+  /// The extended cover cut from a constraint of `L` over binary variables
+  /// of `I` with the cover $C$: the items of $C$ and the other items of at
+  /// least the greatest weight in $C$, counted with $x_j$ or $1-x_j$, sum to
+  /// at most $|C|-1$. It is given with its split on the same form, when the
+  /// point `x` violates it.
+  def cover_cut : (linear_ordered_field α, decidable_order α) ⇒
+      (ℕ → α) → list ℕ → Linear.programme ℕ α → Inequalities.constraint ℕ α →
+      maybe (Inequalities.constraint ℕ α × sparse_form ℕ ℤ × ℤ) where
+    cover_cut x I L c =
+      (if Inequalities.strict c || notb (allb (λ(j, a). binary I L j) (Inequalities.form c)) then
+         Nothing
+       else
+         (let stock = items x c in
+          case cover (capacity c) stock of
+            Nothing ⇒ Nothing
+          | Just C ⇒
+              (let heaviest = List.foldr (λi w. if w <? weight i then weight i else w) 0 C in
+               let E = C ++ [i | i ← stock, notb (contains (variable i) (List.map variable C)) && heaviest ≤? weight i] in
+               let p = List.map (λi. (variable i, if complemented i then -1 else 1)) E in
+               let m = List.foldr (λi k. k + 1) (-1) C - List.foldr (λi k. if complemented i then k + 1 else k) 0 E in
+               if of_int m <? List.foldr (λi total. (if complemented i then -(x (variable i)) else x (variable i)) + total) 0 E
+               then Just (below p m, p, m)
+               else Nothing)))
+
+  /// The coefficient in a mixed-integer rounding cut of a variable `j`
+  /// with the coefficient `a` in the divided constraint, whose divided
+  /// bound has the fractional part `f`: $\lfloor a\rfloor+\max(0,g)/(1-f)$
+  /// for an integer variable, where $g$ is the fractional part of $a$ less
+  /// $f$, $a/(1-f)$ for a continuous variable with $a<0$, and otherwise 0.
+  def rounding_coefficient : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → list ℕ → α → ℕ → α → α where
+    rounding_coefficient floor I f j a =
+      (if contains j I then
+         (let g = a - of_int (floor a) - f in of_int (floor a) + (if 0 <? g then g / (1 - f) else 0))
+       else if a <? 0 then a / (1 - f)
+       else 0)
+
+  /// The mixed-integer rounding cut from a constraint over nonnegative
+  /// variables divided by `divisor`, with its split, when the bound
+  /// divided by it is not an integer.
+  def rounding_cut : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → list ℕ → Inequalities.constraint ℕ α → α →
+      maybe (Inequalities.constraint ℕ α × sparse_form ℕ ℤ × ℤ) where
+    rounding_cut floor I c divisor =
+      (let b = Inequalities.bound c / divisor in
+       let m = floor b in
+       let f = b - of_int m in
+       let terms = List.map (λ(j, a). (j, a / divisor)) (Inequalities.form c) in
+       let cut =
+         Linear.at_most (collect (List.map (λ(j, a). (j, rounding_coefficient floor I f j a)) terms)) (of_int m) in
+       let split = collect [(j, floor a) | (j, a) ← terms, contains j I] in
+       if f ≤? 0 then Nothing else Just (cut, split, m))
+
+  /// The cover and mixed-integer rounding cuts from the constraints `C` of
+  /// `L` that the point `x` violates, dividing each constraint over
+  /// nonnegative variables by 1 and by each positive coefficient of an
+  /// integer variable.
+  def row_cuts : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → list ℕ → Linear.programme ℕ α → list (Inequalities.constraint ℕ α) → (ℕ → α) →
+      list (Inequalities.constraint ℕ α × sparse_form ℕ ℤ × ℤ) where
+    row_cuts floor I L C x =
+      List.concat
+        (List.map
+           (λc.
+              (case cover_cut x I L c of Nothing ⇒ [] | Just cut ⇒ [cut]) ++
+              (if Inequalities.strict c || notb (nonnegative L (Inequalities.form c)) then []
+               else
+                 List.concat
+                   (List.map
+                      (λdivisor.
+                         (case rounding_cut floor I c divisor of
+                            Nothing ⇒ []
+                          | Just (cut, p, m) ⇒
+                              (if Inequalities.bound cut <? ⟦Inequalities.form cut⟧ x then [(cut, p, m)] else [])))
+                      (1 # [a | (j, a) ← Inequalities.form c, contains j I && 0 <? a]))))
+           C)
+
+  /// The first of the cuts with their splits that the simplex method
+  /// justifies for `L` from the tableau `u` of its first `k` constraints,
+  /// with its justification.
+  fun first_justified : (linear_ordered_field α, decidable_order α) ⇒
+      ℕ → Linear.programme ℕ α → ℕ → Simplex.tableau α → list (Inequalities.constraint ℕ α × sparse_form ℕ ℤ × ℤ) →
+      maybe (Inequalities.constraint ℕ α × tree ℕ α) where
+    first_justified fuel L k u [] = Nothing
+  | first_justified fuel L k u ((c, p, m) # cuts) =
+      (case justify fuel L k u c p m of
+         Nothing ⇒ first_justified fuel L k u cuts
+       | Just reason ⇒ Just (c, reason))
+
+  /// Return the first justified cut together with its proof and the optimal
+  /// tableau of `L`. Try violated cover and rounding cuts from the first `base`
+  /// constraints before the Gomory cut proposed by [`first_cut`].
+  def separate : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → ℕ → list ℕ → ℕ → Linear.programme ℕ α → ℕ → Simplex.tableau α →
+      maybe (Inequalities.constraint ℕ α × tree ℕ α × Simplex.tableau α) where
+    separate floor fuel I base L k t =
+      (case Simplex.reoptimised fuel L k t of
+         Nothing ⇒ Nothing
+       | Just u ⇒
+           (let x = Simplex.entry (Simplex.values u) in
+            let cuts =
+              row_cuts floor I L (take base (Linear.constraints L)) x ++
+              (case first_cut floor I base I L u of Nothing ⇒ [] | Just cut ⇒ [cut]) in
+            case first_justified fuel L (List.length (Linear.constraints L)) u cuts of
+              Nothing ⇒ Nothing
+            | Just (c, reason) ⇒ Just (c, reason, u)))
+
+  /// Rounds of cuts.
+  section Cut rounds
+
+  /// Add at most `rounds` cuts from [`separate`], one per round, before assessing
+  /// at most `nodes` nodes by branch and bound.
+  fun sharpen : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → ℕ → list ℕ → ℕ → ℕ → ℕ → Linear.programme ℕ α → ℕ → Simplex.tableau α → frontier α →
+      maybe (tree ℕ α × frontier α) where
+    sharpen floor fuel I base Zero nodes L k t f = explore floor fuel I nodes L k t f
+  | sharpen floor fuel I base (Suc rounds) nodes L k t f =
+      (case separate floor fuel I base L k t of
+         Nothing ⇒ explore floor fuel I nodes L k t f
+       | Just (c, reason, u) ⇒
+           (case sharpen floor fuel I base rounds nodes (constrain L c) (List.length (Linear.constraints L)) u f of
+              Nothing ⇒ Nothing
+            | Just (rest, g) ⇒ Just (Cut c reason rest, g)))
+
+  /// Answers.
+  section Answers
+
+  /// The value of a list preferred, in a sense, to all the others and to
+  /// `w`.
+  def strongest : decidable_order α ⇒ sense → α → list α → α where
+    strongest s w vs = List.foldl (λa b. if prefers_test s b a then b else a) w vs
+
+  /// Start with a dive of depth one greater than the number of integer variable
+  /// entries. After cuts and branching, propose the incumbent as optimal if no
+  /// open bound allows an improvement. Otherwise report it as feasible with the
+  /// least remaining lower bound for minimisation or greatest upper bound for
+  /// maximisation. Without an incumbent, propose infeasibility if every node
+  /// closed. Return `Unknown` if the tree is missing or inconclusive.
+  def search : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → ℕ → ℕ → ℕ → programme ℕ α → status (ℕ → α) α × certificate ℕ α where
+    search floor fuel rounds nodes P =
+      (let L = relaxation P in
+       let I = integers P in
+       let start = Simplex.unconstrained (Simplex.variables L) in
+       let seed = Frontier Nothing [] (integral_form_test floor I (Linear.cost L)) in
+       let first = dive floor fuel I (Suc (List.length I)) L 0 start seed in
+       case sharpen floor fuel I (List.length (Linear.constraints L)) rounds nodes L 0 start first of
+         Nothing ⇒ (Unknown, Refutation (Refuted []))
+       | Just (t, f) ⇒
+           (case (incumbent f, List.filter (improves (Linear.direction L) f) (open_values f)) of
+              (Just (x, w), []) ⇒ (Optimal x, Incumbent (λj. floor (x j)) t)
+            | (Just (x, w), vs) ⇒ (Feasible x (strongest (Linear.direction L) w vs), Incumbent (λj. floor (x j)) t)
+            | (Nothing, []) ⇒ (Infeasible, Refutation t)
+            | _ ⇒ (Unknown, Refutation (Refuted []))))
+
+  /// Unbounded programmes.
+  section Rays
+
+  /// Run at most `fuel` steps of Euclid’s algorithm. With an exact floor and
+  /// enough steps, inputs 1 and a rational $0 \le q < 1$ give the reciprocal
+  /// of the denominator of $q$ in lowest terms. If the step limit intervenes,
+  /// return the current first argument.
+  fun common_measure : (linear_ordered_field α, decidable_order α) ⇒ (α → ℤ) → ℕ → α → α → α where
+    common_measure floor Zero a b = a
+  | common_measure floor (Suc fuel) a b =
+      (if 0 <? b then common_measure floor fuel b (a - of_int (floor (a / b)) ⋅ b) else a)
+
+  /// Try to clear the denominators of the direction’s coordinates in `I`.
+  /// For each scaled coordinate, divide the current factor by the result of
+  /// [`common_measure`] on 1 and its fractional part. The step limit can leave
+  /// some coordinates nonintegral.
+  def integral_factor : (linear_ordered_field α, decidable_order α) ⇒ (α → ℤ) → ℕ → list ℕ → (ℕ → α) → α where
+    integral_factor floor fuel I d =
+      List.foldl (λs j. (let a = s ⋅ d j in s / common_measure floor fuel 1 (a - of_int (floor a)))) 1 I
+
+  /// Propose an improving lattice ray. If the relaxation is unbounded, drop
+  /// the cost and look for an integral feasible point using branch and bound.
+  /// Scale the improving direction by [`integral_factor`]. The caller can check
+  /// the resulting point and direction with
+  /// [`lattice_ray_test`][`Optimisation.Integer.Certificate.lattice_ray_test`].
+  def escape : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → ℕ → ℕ → ℕ → programme ℕ α → maybe ((ℕ → α) × (ℕ → ℤ) × (ℕ → α) × (ℕ → ℤ)) where
+    escape floor fuel rounds nodes P =
+      (let L = relaxation P in
+       case Simplex.search fuel L of
+         (Unbounded, LinearCertificate.Ray x r) ⇒
+           (case search floor fuel rounds nodes (with_relaxation (Linear.with_cost [] L) P) of
+              (Optimal y, Incumbent z t) ⇒
+                (let s = integral_factor floor fuel (integers P) r in
+                 let d = (λj. s ⋅ r j) in
+                 Just (y, z, d, λj. floor (d j)))
+            | _ ⇒ Nothing)
+       | _ ⇒ Nothing)
+
+  /// Solving with checked answers.
+  section Solving
+
+  /// Keep an answer only when its certificate checks, with integer values
+  /// decided by `floor`, and otherwise report `Unknown` with the rejected
+  /// evidence.
+  def accept : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → programme ℕ α → status (ℕ → α) α × certificate ℕ α → status (ℕ → α) α × certificate ℕ α where
+    accept floor P a = (let (s, e) = a in if check floor P s e then (s, e) else (Unknown, e))
+
+  /// Every status that survives [`accept`] is true of the programme,
+  /// whatever produced the answer.
+  lemma accept_sound:
+    fixes α : {linear_ordered_field, decidable_order}
+      and P : programme ℕ α
+      and floor : α → ℤ
+    shows reports (problem P) (fst (accept floor P a))
+  proof -
+    obtain s e where parts: a = (s, e)
+      by (cases a) auto
+    have check floor P (fst (accept floor P a)) (snd (accept floor P a)) = True
+      using parts
+      by (cases check floor P s e) (auto simp add: accept.def)
+    then show ?thesis
+      by (rule check_sound)
+  qed
+
+  /// Solve a mixed integer programme by at most `rounds` cuts and then
+  /// branch and bound assessing at most `nodes` nodes, with `fuel`
+  /// tableaux for each re-solve, and keep the answer only when its
+  /// certificate checks.
+  def solve : (linear_ordered_field α, decidable_order α) ⇒
+      (α → ℤ) → ℕ → ℕ → ℕ → programme ℕ α → status (ℕ → α) α × certificate ℕ α where
+    solve floor fuel rounds nodes P = accept floor P (search floor fuel rounds nodes P)
+
+  /// Every status that branch and bound reports is true of the programme.
+  theorem solve_sound:
+    fixes α : {linear_ordered_field, decidable_order}
+      and P : programme ℕ α
+      and floor : α → ℤ
+    shows reports (problem P) (fst (solve floor fuel rounds nodes P))
+  by (simp add: solve.def accept_sound)
+
+  /// An optimum value that branch and bound attains is the optimum of the
+  /// programme, so computing
+  /// [`attains`][`Optimisation.Linear.Certificate.attains`] on its answer
+  /// proves the optimum of a concrete programme.
+  corollary solve_optimum:
+      fixes α : {linear_ordered_field, decidable_order}
+        and P : programme ℕ α
+        and floor : α → ℤ
+    assumes attained: LinearCertificate.attains (relaxation P) (fst (solve floor fuel rounds nodes P)) v = True
+      shows optimum (problem P) v
+  proof -
+    have reported: reports (problem P) (fst (solve floor fuel rounds nodes P))
+      by (rule solve_sound)
+    show ?thesis
+      using reported attained
+      by (rule optimum_of_attains)
+  qed
+
+end

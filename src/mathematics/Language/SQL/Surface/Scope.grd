@@ -1,0 +1,268 @@
+/// Names in scope, and the resolution of the names of surface queries to
+/// positions.
+///
+/// A [`named_catalog`] names the tables of a catalog and their columns. The
+/// columns of a row of a `FROM` clause are listed in its [`heading`], each
+/// with the correlation name of its table; a column of a `SELECT` list has
+/// no qualifier. A [`scope`] lists the headings of the rows around an
+/// expression, innermost first, and the common table expressions in scope,
+/// innermost first, each with the names of its columns.
+///
+/// A column reference [resolves][`resolve`] in the innermost heading in
+/// which it names some column: to the depth of that heading and the
+/// position of the column, as the core's `Column depth position` addresses
+/// columns. As in SQL, an unqualified name matches a column of that name
+/// of any table, and a qualified one only the column of the table so named.
+/// Resolution fails with an explicit [`resolution_error`] when no heading
+/// has the name, when the innermost one that has it has it twice, or, in a
+/// grouped block, when it names a column of the `FROM` clause that is not
+/// a grouping key. A table name [resolves][`resolve_table`] to the
+/// innermost common table expression of that name, as its de Bruijn index,
+/// or else to the catalog's table of that name.
+///
+/// A grouped block reads a row of its grouping keys followed by the values
+/// of its aggregates ([`grouped_heading`]): a key keeps its column's name,
+/// an aggregate is found by the aggregate itself ([`Summary`]), and the
+/// remaining columns of the `FROM` clause are listed after them as
+/// [`Ungrouped`] columns, which resolution refuses. A name that the
+/// `FROM` clause has twice but the keys have once reads that key.
+/// Everything holds at grade `I`.
+theory Language.SQL.Surface.Scope where
+
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.Char.Basic
+import Data.Char.Equality
+open import Data.List.Basic as List
+open import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+import Data.Product.Basic as Product
+open import Data.String.Basic
+open import Data.Sum.Basic as Sum
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.SQL.Constraint.Basic
+open import Language.SQL.Surface.Syntax
+
+/// Named catalogs.
+section Catalogs
+
+/// A catalog whose tables and columns have names, as SQL text refers to
+/// them.
+structure named_catalog τ = NamedCatalog
+  /// The column types and constraints of the tables.
+  catalog : catalog τ,
+  /// The table a name denotes, if any.
+  table : string → maybe τ,
+  /// The names of the columns of each table, in order.
+  columns : τ → list string
+
+/// Headings and scopes.
+section Scopes
+
+/// The name of a column of a row.
+data column_name
+  /// A column, with the correlation name of its table if it has one.
+  = Column (maybe string) string
+  /// The value of an aggregate in a row of a grouped block.
+  | Summary aggregate
+  /// A column of the `FROM` clause of a grouped block that is not a
+  /// grouping key, which may not be read there.
+  | Ungrouped (maybe string) string
+  deriving eq
+
+/// The names of the columns of a row, in order.
+alias heading = list column_name
+
+/// The heading of the rows of a table or derived table with the
+/// correlation name `x`: its columns, qualified by `x`.
+def qualify : string → list string → heading where
+  qualify x names = List.map (Column (Just x)) names
+
+/// The heading of the rows of a query: its output columns, unqualified.
+def unqualified : list string → heading where
+  unqualified names = List.map (Column Nothing) names
+
+/// The names in scope around an expression: the headings of the enclosing
+/// rows and the common table expressions, each innermost first.
+structure scope = Scope
+  /// The headings of the rows around an expression, the current row's
+  /// first.
+  rows : list heading,
+  /// The common table expressions with the names of their columns.
+  tables : list (string × list string)
+
+/// The scope of a query that no other query encloses.
+def empty_scope : scope where
+  empty_scope = Scope [] []
+
+/// The scope inside a row with heading `h`: its columns become the
+/// innermost ones.
+def enter_scope : heading → scope → scope where
+  enter_scope h sc = Scope (h # rows sc) (tables sc)
+
+/// The scope inside `WITH x AS (…)`: the common table expression `x`, with
+/// the column names `names`, becomes the innermost one.
+def bind_scope : string → list string → scope → scope where
+  bind_scope x names sc = Scope (rows sc) ((x, names) # tables sc)
+
+/// Columns named by a reference.
+section Matching
+
+/// Whether a column reference names a column that may be read: an
+/// unqualified reference any column of that name, a qualified one only a
+/// column of that name and qualifier.
+fun answers : column_reference → column_name → bool where
+  answers (Unqualified n) (Column q m) = (n == m) |
+  answers (Qualified x n) (Column q m) = (q == Just x && n == m) |
+  answers r (Summary a) = False |
+  answers r (Ungrouped q m) = False
+
+/// Whether a column reference names a column of the `FROM` clause of a
+/// grouped block that is not a grouping key.
+fun blocks : column_reference → column_name → bool where
+  blocks (Unqualified n) (Ungrouped q m) = (n == m) |
+  blocks (Qualified x n) (Ungrouped q m) = (q == Just x && n == m) |
+  blocks r (Column q m) = False |
+  blocks r (Summary a) = False
+
+/// The positions in a heading of the columns a reference names.
+fun matching : column_reference → heading → list ℕ where
+  matching r [] = [] |
+  matching r (c # h) = (if answers r c then Zero # List.map Suc (matching r h) else List.map Suc (matching r h))
+
+/// Whether a reference names an ungrouped column of a heading.
+def blocked : column_reference → heading → bool where
+  blocked r h = List.anyb (blocks r) h
+
+/// Resolution.
+section Resolution
+
+/// The ways a name can fail to resolve.
+data resolution_error
+  /// No column in scope has the name.
+  = UnknownColumn column_reference
+  /// The innermost heading with the name has it more than once.
+  | AmbiguousColumn column_reference
+  /// The name is a column of a grouped block's `FROM` clause that is not
+  /// a grouping key.
+  | UngroupedColumn column_reference
+  /// An aggregate outside the `SELECT` list and `HAVING` of a grouped
+  /// block.
+  | MisplacedAggregate aggregate
+  /// No common table expression in scope and no table of the catalog has
+  /// the name.
+  | UnknownTable string
+  /// A derived table, with this correlation name, that stores column names
+  /// other than its query's.
+  | RenamedColumns string
+
+/// The resolution of a reference in one heading, given the positions of
+/// the columns it names there and its resolution further out.
+fun found : column_reference → heading → list ℕ → resolution_error + ℕ × ℕ → resolution_error + ℕ × ℕ where
+  found r h [] further = (if blocked r h then Inl (UngroupedColumn r) else further) |
+  found r h [i] further = Inr (Zero, i) |
+  found r h (i # j # rest) further = Inl (AmbiguousColumn r)
+
+/// The depth and position of the column a reference names: in the
+/// innermost heading that has the name, which must have it once.
+fun resolve : column_reference → list heading → resolution_error + ℕ × ℕ where
+  resolve r [] = Inl (UnknownColumn r) |
+  resolve r (h # hs) = found r h (matching r h) (Sum.map identity (Product.map Suc identity) (resolve r hs))
+
+/// The position of the column a reference names in a single heading, such
+/// as a grouping key or an aggregate's argument in the `FROM` clause.
+fun locate_in : column_reference → list ℕ → resolution_error + ℕ where
+  locate_in r [] = Inl (UnknownColumn r) |
+  locate_in r [i] = Inr i |
+  locate_in r (i # j # rest) = Inl (AmbiguousColumn r)
+
+/// The position of the column a reference names in a heading.
+def locate : column_reference → heading → resolution_error + ℕ where
+  locate r h = locate_in r (matching r h)
+
+/// The position of an aggregate's value in a grouped row, the first if it
+/// occurs more than once.
+fun summary_in : aggregate → list ℕ → resolution_error + ℕ where
+  summary_in a [] = Inl (MisplacedAggregate a) |
+  summary_in a (i # rest) = Inr i
+
+/// The position of an aggregate's value in the heading of a grouped row.
+def locate_summary : aggregate → heading → resolution_error + ℕ where
+  locate_summary a h = summary_in a (positions (Summary a) h)
+
+/// Tables.
+section Tables
+
+/// The innermost common table expression named `x`, with its de Bruijn
+/// index: zero for the innermost.
+fun common_table : string → list (string × β) → maybe (ℕ × β) where
+  common_table x [] = Nothing |
+  common_table x ((y, v) # rest) =
+    (if x == y then Just (Zero, v) else Maybe.map (Product.map Suc identity) (common_table x rest))
+
+/// What a table name in a `FROM` clause denotes.
+data table_target τ
+  /// The common table expression with the de Bruijn index.
+  = CommonTable ℕ
+  /// The table of the catalog.
+  | BaseTable τ
+
+/// A table of the catalog and the names of its columns, or the failure to
+/// find one.
+fun catalog_table : named_catalog τ → string → maybe τ → resolution_error + table_target τ × list string where
+  catalog_table N t Nothing = Inl (UnknownTable t) |
+  catalog_table N t (Just u) = Inr (BaseTable u, columns N u)
+
+/// A table name's target: the common table expression found, or else the
+/// catalog's table.
+fun found_table : named_catalog τ → string → maybe (ℕ × list string) →
+    resolution_error + table_target τ × list string where
+  found_table N t (Just (i, names)) = Inr (CommonTable i, names) |
+  found_table N t Nothing = catalog_table N t (table N t)
+
+/// The target of a table name and the names of its columns: the innermost
+/// common table expression of that name, or else the catalog's table.
+def resolve_table : named_catalog τ → scope → string → resolution_error + table_target τ × list string where
+  resolve_table N sc t = found_table N t (common_table t (tables sc))
+
+/// Grouping.
+section Grouping
+
+/// A column of the `FROM` clause of a grouped block as it is listed after
+/// the keys and the aggregates.
+fun ungroup : column_name → column_name where
+  ungroup (Column q n) = Ungrouped q n |
+  ungroup (Summary a) = Summary a |
+  ungroup (Ungrouped q n) = Ungrouped q n
+
+/// The heading of the rows of a grouped block, given the heading `h` of its
+/// `FROM` clause, the positions of its keys there and its aggregates: the
+/// keys' columns, the aggregates' values, and the columns of `h` as
+/// ungrouped columns.
+def grouped_heading : heading → list ℕ → list aggregate → heading where
+  grouped_heading h keys summaries =
+    [Maybe.default (Ungrouped Nothing []) (List.nth h i) | i ← keys] ++ List.map Summary summaries ++
+      List.map ungroup h
+
+/// Resolution in examples.
+section Examples
+
+/// In a self-join, an unqualified name of both copies is ambiguous.
+example self_join_ambiguous:
+  shows resolve (Unqualified "id") [qualify "e" ["id"; "manager"] ++ qualify "m" ["id"; "manager"]] =
+    Inl (AmbiguousColumn (Unqualified "id"))
+by (simp add: qualify.def)
+
+/// In a self-join, a qualified name resolves to the copy it names.
+example self_join_qualified:
+  shows resolve (Qualified "m" "id") [qualify "e" ["id"; "manager"] ++ qualify "m" ["id"; "manager"]] =
+    Inr (Zero, Suc (Suc Zero))
+by (simp add: qualify.def)
+
+/// A name missing from the current row resolves in the enclosing one, one
+/// level out.
+example correlated_name:
+  shows resolve (Unqualified "dept") [qualify "e" ["id"]; qualify "d" ["dept"]] = Inr (Suc Zero, Zero)
+by (simp add: qualify.def blocked.def anyb.def)

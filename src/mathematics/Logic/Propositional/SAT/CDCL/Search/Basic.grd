@@ -1,0 +1,295 @@
+/// The search loop of the CDCL engine.
+///
+/// Each step of the loop first propagates the trail
+/// ([`theory@Logic.Propositional.SAT.CDCL.Propagate.Basic`]). A conflict
+/// above the root level is learned from, and a conflict at the root level
+/// refutes the problem ([`resolve`],
+/// [`theory@Logic.Propositional.SAT.CDCL.Analyse.Learn`]); a learned clause
+/// then deletes the clauses learned last that it subsumes
+/// ([`theory@Logic.Propositional.SAT.CDCL.Search.Eager`]). Without a
+/// conflict, the unit clauses of new root-level literals are derived, so
+/// that later derivations can cite them, and the work that is due is done,
+/// one item per step ([`maintain`]): a switch between focused and stable
+/// mode, a restart, a reduction of the learned clauses, an inprocessing
+/// round ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Schedule`]) or a
+/// rephasing. After each such action a common conflict threshold delays
+/// the next one. The minimum gap grows logarithmically, independently of
+/// how many propagation ticks a single round takes.
+/// Otherwise the engine decides: first the assumptions of an incremental
+/// call, in order, and then by its own heuristics
+/// ([`theory@Logic.Propositional.SAT.CDCL.Incremental.Assumptions`]). A
+/// false assumption ends the search with its core flagged; when every
+/// active variable is assigned, the trail is fully propagated without
+/// conflict and the problem is satisfied.
+///
+/// Mode switches follow the schedule of
+/// [`theory@Logic.Propositional.SAT.CDCL.Mode`] when the option `stable`
+/// enables stable mode. Focused mode keeps every unassigned variable in its
+/// queue, and stable mode lets unassigned variables wait in the activity
+/// heap only while it is in use, so entering stable mode refills the heap.
+/// Inprocessing rounds, when the option `inprocessing` enables them, are
+/// due at intervals of conflicts that grow linearly, like reductions, and
+/// each has the fraction `inprocess_effort`, in thousandths, of the
+/// propagation ticks since the previous round as its budget.
+///
+/// The loop runs for a given number of steps and keeps the engine in its
+/// [`outcome`], so that a caller can read a model or a proof from it, or
+/// continue the search. A step that cannot be justified, because a theory
+/// reason is not explained or a chain of hints is not found, fails the
+/// search rather than guess. Theory reasons are explained by a hook
+/// `explain`, as in conflict analysis; a search without theories passes
+/// one that changes nothing.
+theory Logic.Propositional.SAT.CDCL.Search.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Population
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Analyse.Basic as Analyse
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+import Logic.Propositional.SAT.CDCL.Decide.Activity as Activity
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+open import Logic.Propositional.SAT.CDCL.Decide.Rephase
+import Logic.Propositional.SAT.CDCL.Incremental.Assumptions as Assumptions
+open import Logic.Propositional.SAT.CDCL.Inprocess.Schedule
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Eager
+open import Logic.Propositional.SAT.CDCL.Search.Reduce.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Restart
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+/// The outcomes of a search and of its steps.
+section Outcomes
+
+/// How a search ends, with the engine as it ends.
+data outcome τ γ
+  /// Every active variable is assigned, the trail is fully propagated and
+  /// no clause is false.
+  = Satisfied (solver τ γ)
+  /// The log ends with the derivation of the empty clause.
+  | Refuted (solver τ γ)
+  /// The steps ran out.
+  | Exhausted (solver τ γ)
+  /// A step could not be justified.
+  | Failed (solver τ γ)
+  /// An assumption of an incremental call is false: the clauses refute the
+  /// assumptions, and those flagged failed form a core.
+  | FalseAssumption (solver τ γ)
+
+/// What a step leaves: the engine to continue with, or the outcome that
+/// ends the search.
+data turn τ γ
+  /// The search goes on from this engine.
+  = Next (solver τ γ)
+  /// The search ends.
+  | Done (outcome τ γ)
+
+/// Switching between focused and stable mode.
+section Mode switches
+
+/// Whether the mode switches: stable mode is enabled, the search does not
+/// stay stable throughout, and the current phase of the mode schedule is
+/// over.
+def mode_switch_due : solver τ γ → bool where
+  mode_switch_due s =
+    let c = counts s in
+    let o = parameters s in
+    stable o && notb (stable_only o) && Mode.switch_due (mode s) (conflicts c) (ticks c)
+
+/// Switch to the other mode, setting aside the glue averages of the mode
+/// left and resuming those of the mode entered, and refilling the activity
+/// heap on entering stable mode.
+def switch_mode : solver τ γ → solver τ γ where
+  switch_mode s =
+    let c = counts s in
+    let m = Mode.switch (mode s) (conflicts c) (ticks c) in
+    let s0 = with_slow_glue (Mode.other_slow m) (with_fast_glue (Mode.other_fast m) s) in
+    let m1 = Mode.with_other_slow (slow_glue s) (Mode.with_other_fast (fast_glue s) m) in
+    let s1 = with_mode m1 s0 in
+    if Mode.stable m then with_activity (Activity.refill (activity s1)) s1 else s1
+
+/// Scheduling inprocessing rounds.
+section Inprocessing
+
+/// Whether an inprocessing round is due.
+def inprocess_due : solver τ γ → bool where
+  inprocess_due s =
+    inprocessing (parameters s) && inprocess_at (schedule s) ≤? conflicts (counts s)
+
+/// Run an inprocessing round, with a budget of `inprocess_effort`
+/// thousandths of the ticks since the previous round, and schedule the next.
+def inprocess_round : solver τ γ → solver τ γ where
+  inprocess_round s =
+    let c = counts s in
+    let o = parameters s in
+    let budget = (ticks c - inprocess_ticks c) ⋅ inprocess_effort o div 1000 in
+    let s1 = inprocess s budget in
+    let c1 = counts s1 in
+    let k = Suc (inprocessings c1) in
+    let s2 = with_counts (with_inprocess_ticks (ticks c1) (with_inprocessings k c1)) s1 in
+    let next = conflicts c1 + inprocess_interval o ⋅ Suc k in
+    with_schedule (with_inprocess_at next (schedule s2)) s2
+
+/// The search loop.
+section Loop
+
+/// Do the first item of work that is due: a mode switch, a restart, a
+/// reduction, an inprocessing round or a rephasing. The flag tells whether
+/// one was done.
+def scheduled : solver τ γ → solver τ γ × bool where
+  scheduled s =
+    if mode_switch_due s then (switch_mode s, True)
+    else if restart_due s then (restart s, True)
+    else if reduce_due s then (reduce s, True)
+    else if inprocess_due s then (inprocess_round s, True)
+    else if rephase_due s then (rephase s, True)
+    else (s, False)
+
+/// Raise the common threshold after a maintenance action. The next action
+/// must wait for at least as many further conflicts as there are binary
+/// digits in the old threshold. Even at zero the threshold advances.
+def postpone : ℕ → solver τ γ → solver τ γ where
+  postpone old s =
+    with_schedule (with_maintenance_at
+      (maximum (Suc old) (conflicts (counts s) + bit_length old)) (schedule s)) s
+
+/// Run at most one maintenance action when the common threshold permits
+/// it. A mode switch does not reset this threshold.
+def maintain : solver τ γ → solver τ γ × bool where
+  maintain s =
+    let old = maintenance_at (schedule s) in
+    if old ≤? conflicts (counts s) then
+      (let (t, busy) = scheduled s in
+       if busy then (postpone old t, True) else (t, False))
+    else (s, False)
+
+/// When no maintenance action is due the engine is unchanged.
+lemma scheduled_idle:
+  assumes idle: scheduled s = (t, False)
+    shows t = s
+proof (cases (mode_switch_due s))
+  case True
+  then show ?thesis
+    using idle
+    by (simp add: scheduled.def)
+next
+  case False
+  then show ?thesis
+    using idle
+    by (cases (restart_due s); cases (reduce_due s); auto simp: scheduled.def)
+qed
+
+/// Maintenance either leaves the engine untouched or schedules the next
+/// opportunity after the action it selected.
+lemma maintain_cases:
+  shows maintain s = (s, False) ∨
+    maintenance_at (schedule s) ≤ conflicts (counts s) ∧
+      maintain s = (postpone (maintenance_at (schedule s)) (fst (scheduled s)), True)
+proof -
+  obtain t busy where chosen: scheduled s = (t, busy)
+    by (cases (scheduled s)) auto
+  show ?thesis
+  proof (cases busy)
+    case False
+    have same: t = s
+      using chosen False
+      by (auto intro: scheduled_idle)
+    show ?thesis
+      using chosen False same
+      by (simp add: maintain.def let_in.def)
+  next
+    case True
+    then show ?thesis
+      using chosen
+      by (auto simp: maintain.def let_in.def)
+  qed
+qed
+
+/// Every maintenance action raises the common threshold and protects
+/// the following search interval, whatever the action did to the counts.
+theorem maintain_progress:
+  assumes done: maintain s = (t, True)
+    shows Suc (maintenance_at (schedule s)) ≤ maintenance_at (schedule t) ∧
+      conflicts (counts t) + bit_length (maintenance_at (schedule s)) ≤ maintenance_at (schedule t)
+proof -
+  have selected: t = postpone (maintenance_at (schedule s)) (fst (scheduled s))
+    using maintain_cases[of s] done
+    by auto
+  show ?thesis
+    by (simp add: selected postpone.def)
+qed
+
+/// After maintenance the new threshold excludes another action until
+/// the protected number of conflicts has elapsed.
+theorem maintain_interval:
+  assumes done: maintain s = (t, True)
+      and same: maintenance_at (schedule u) = maintenance_at (schedule t)
+      and early: conflicts (counts u) < conflicts (counts t) + bit_length (maintenance_at (schedule s))
+    shows maintain u = (u, False)
+proof -
+  have gap: conflicts (counts t) + bit_length (maintenance_at (schedule s)) ≤ maintenance_at (schedule t)
+    using maintain_progress[OF done]
+    by simp
+  have not_due: ¬maintenance_at (schedule u) ≤ conflicts (counts u)
+    using early gap same
+    by omega
+  show ?thesis
+    using maintain_cases[of u] not_due
+    by blast
+qed
+
+/// Resolve a conflict on the clause at `c`, explaining theory reasons by
+/// `explain`: refute the problem when the conflict is at the root level,
+/// after returning there with the root-level literals that chronological
+/// backtracking assigned above it, whose unit clauses the refutation cites;
+/// and learn from it otherwise, subsuming the clauses learned last eagerly.
+/// A step that cannot be justified ends the search as failed.
+def resolve : (solver τ γ → ℕ → solver τ γ) → solver τ γ → ℕ → turn τ γ where
+  resolve explain s c =
+    if Analyse.conflict_level s c == 0 then
+      (let (s1, refuted) = refute explain (backtrack_keeping s 0) c in
+       if refuted then Done (Refuted s1) else Done (Failed s1))
+    else
+      let (s1, learned) = learn explain s c in
+      if learned then Next (subsume_learned s1) else Done (Failed s1)
+
+/// Search for at most `k` steps, explaining theory reasons by `explain`.
+/// A decision that would open a level without an entry on the control stack
+/// fails the search, with the state that decision leaves, which distinct
+/// assumptions rule out: the stack has an entry for the root and for each
+/// variable, and there are never more decision levels than variables.
+fun run : ℕ → (solver τ γ → ℕ → solver τ γ) → solver τ γ → outcome τ γ where
+  run Zero explain s = Exhausted s |
+  run (Suc k) explain s =
+    if inconsistent s then Refuted s
+    else
+      let (s1, c) = propagate s 0 in
+      if 0 <? c then
+        (case resolve explain s1 c of
+           Next s2 ⇒ run k explain s2
+         | Done o ⇒ o)
+      else
+        let s2 = derive_units explain s1 in
+        let (s3, busy) = maintain s2 in
+        if busy then run k explain s3
+        else
+          (let room = Suc (level s3) <? Array.length (control s3) in
+           case Assumptions.next_assumption explain s3 of
+             Assumptions.Assumed s4 ⇒ (if room then run k explain s4 else Failed s4)
+           | Assumptions.Contradicted s4 ⇒ FalseAssumption s4
+           | Assumptions.AllHold s4 ⇒
+               let (s5, decided) = decide s4 in
+               if notb decided then Satisfied s5
+               else if room then run k explain s5
+               else Failed s5)

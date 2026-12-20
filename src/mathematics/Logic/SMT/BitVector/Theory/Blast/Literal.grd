@@ -1,0 +1,1424 @@
+/// Bit-blasting multiplication and unsigned division by a literal.
+///
+/// A multiplication by a literal needs no multiplier: the shift-and-add
+/// circuit [`scale_block`] adds the block shifted left by `k` for every set
+/// digit `k` of the literal, least significant first, so it costs one
+/// addition for each set digit after the first. Its value is the product of
+/// the block's value and the literal's digits modulo two to the block's width
+/// ([`scale_block_sound`]).
+///
+/// An unsigned quotient by a nonzero literal `c` needs no divider either. The
+/// circuit [`literal_division`] allocates a fresh block `q` for the quotient,
+/// widens it by as many false wires as `c` has digits, multiplies it by the
+/// digits of `c` without wrapping, and subtracts the low half of the product
+/// from the dividend `x`, giving the remainder `r`. Three constants then
+/// force `q` to be the quotient: the high half of the product is zero, the
+/// subtraction does not borrow, and `r < c`. Under these constraints
+/// `x = c ⋅ q + r` with `r < c`, so `q` and `r` are the quotient and the
+/// remainder of `x` by `c` ([`literal_division_sound`],
+/// [`literal_division_bitvectors`]); conversely, setting
+/// `q` to the quotient satisfies them ([`literal_division_constants`]), which
+/// is how every assignment realising the dividend extends to one realising
+/// the circuit ([`literal_division_realises`]). The divisor's literal enters
+/// only through its digits and the comparison with its block, so a literal
+/// with few significant digits gives a small product. When the quotient of
+/// the same dividend by the same literal is already blasted,
+/// [`literal_remainder`] gives the remainder as the dividend less the product
+/// of the quotient block and the literal, without a second divider
+/// ([`literal_remainder_sound`]).
+///
+/// Each circuit also keeps the constraints before it (`*_prior_holds`),
+/// keeps a compatible stack compatible (`*_compatible`), and has the width of
+/// its multiplicand or dividend (`*_width`), as the dispatch of
+/// [`theory@Logic.SMT.BitVector.Theory.Blast.Operation`] requires.
+theory Logic.SMT.BitVector.Theory.Blast.Literal where
+
+open import Algebra.Repetition
+import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.List.Padding
+open import Data.Maybe.Basic as Maybe
+open import Data.Nat.Equality
+open import Data.Word.Binary
+open import Data.Word.Bitvector.Arithmetic
+open import Data.Word.Bitvector.Basic
+open import Data.Word.Bitvector.Blocks
+open import Data.Word.Bitvector.Division
+open import Data.Word.Bitvector.Order
+open import Data.Word.Bitvector.Shift
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Partial as Partial
+open import Logic.Propositional.Circuit.Clauses.Vector
+import Logic.SMT.BitVector.Basic as Wire
+open import Logic.SMT.BitVector.Compilation.Basic
+open import Logic.SMT.BitVector.Compilation.Models
+open import Logic.SMT.BitVector.Theory.Blast.Comparison
+open import Order.Linear
+
+/// Multiplying a block by the digits of a literal with shifts and additions.
+section Multiplication by a literal
+
+/// The remaining stages of multiplying the block `multiplicand` by the
+/// digits `digits` of a literal, least significant first, from the digit of
+/// weight two to the `place`: each set digit adds the multiplicand shifted
+/// left by its place, filling with the false wire `filler`, to the block
+/// `accumulated` summed so far, and the output is the final sum.
+fun scale_steps : limits → ℕ → ℕ → list ℕ → list ℕ → list bool → translation →
+    maybe translation where
+  scale_steps bounds filler place multiplicand accumulated [] state =
+    Just (with_output accumulated state) |
+  scale_steps bounds filler place multiplicand accumulated (digit # digits) state =
+    if digit then
+      Maybe.bind (join_addition bounds accumulated
+          (with_output (shift_left_wiring filler place multiplicand) state))
+        (λsum. scale_steps bounds filler (Suc place) multiplicand (wires sum) digits sum)
+    else scale_steps bounds filler (Suc place) multiplicand accumulated digits state
+
+/// The multiple of the block `multiplicand` by the digits `digits` of a
+/// literal, least significant first, from the digit of weight two to the
+/// `place`: the first set digit starts the sum with the shifted multiplicand
+/// and needs no adder, and with no set digit the multiple is a block of the
+/// false wire `filler`.
+fun scale_start : limits → ℕ → ℕ → list ℕ → list bool → translation →
+    maybe translation where
+  scale_start bounds filler place multiplicand [] state =
+    Just (with_output (replicate (length multiplicand) filler) state) |
+  scale_start bounds filler place multiplicand (digit # digits) state =
+    if digit then
+      scale_steps bounds filler (Suc place) multiplicand
+        (shift_left_wiring filler place multiplicand) digits state
+    else scale_start bounds filler (Suc place) multiplicand digits state
+
+/// Multiply a block by the digits of a literal, least significant first,
+/// with one wire fixed to false filling the shifted copies: the product modulo
+/// two to the width of the block, with one adder for each set digit after the
+/// first.
+def scale_block : limits → list ℕ → list bool → translation → maybe translation where
+  scale_block bounds multiplicand digits state =
+    Maybe.bind (false_wire bounds state) (λzero.
+      scale_start bounds (next_wire state) 0 multiplicand digits zero)
+
+/// The stages of a multiplication by a literal keep the constraints before
+/// them.
+lemma scale_steps_preserves:
+  assumes run: scale_steps bounds filler place multiplicand accumulated digits state = Just result
+      and present: c ∈ pending state
+    shows c ∈ pending result
+using run present
+by (induct digits arbitrary: place accumulated state result)
+  (auto simp: scale_steps.simps with_output.def join_addition.def join_ripple.def
+    Maybe.bind_eq_just)
+
+/// A multiplication by a literal keeps the constraints before it.
+lemma scale_start_preserves:
+  assumes run: scale_start bounds filler place multiplicand digits state = Just result
+      and present: c ∈ pending state
+    shows c ∈ pending result
+using run present
+by (induct digits arbitrary: place state result)
+  (auto simp: scale_start.simps with_output.def dest: scale_steps_preserves)
+
+/// The stages of a multiplication by a literal have the width of the
+/// multiplicand.
+lemma scale_steps_width:
+  assumes run: scale_steps bounds filler place multiplicand accumulated digits state = Just result
+      and width: length accumulated = length multiplicand
+    shows length (wires result) = length multiplicand
+using run width
+by (induct digits arbitrary: place accumulated state result)
+  (auto simp: scale_steps.simps with_output.def Maybe.bind_eq_just
+    dest: join_addition_width)
+
+/// A multiplication by a literal has the width of the multiplicand.
+lemma scale_start_width:
+  assumes run: scale_start bounds filler place multiplicand digits state = Just result
+    shows length (wires result) = length multiplicand
+using run
+by (induct digits arbitrary: place state result)
+  (auto simp: scale_start.simps with_output.def dest: scale_steps_width)
+
+/// The stages of a multiplication by a literal add the multiplicand times
+/// the remaining digits' value, at their place, to the sum so far, modulo two
+/// to the width of the multiplicand, under every assignment satisfying them
+/// that makes the filler false.
+lemma scale_steps_sound:
+  assumes clear: v filler = False
+      and width: length accumulated = length multiplicand
+      and run: scale_steps bounds filler place multiplicand accumulated digits state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows value (decode v (wires result)) =
+      (value (decode v accumulated) +
+        value (decode v multiplicand) ⋅ 2 ^ place ⋅ from_bits digits) mod 2 ^ length multiplicand
+using width run holds
+proof (induct digits arbitrary: place accumulated state result)
+  case (Nil level total current final)
+  have output: wires final = total
+    using Nil.prems(2)
+    by (auto simp: scale_steps.simps with_output.def)
+  have bounded: value (decode v total) < 2 ^ length multiplicand
+    using value_less[of (decode v total)] Nil.prems(1)
+    by (simp only: size_decode)
+  show ?case
+    using bounded
+    by (simp add: output from_bits.simps)
+next
+  case (Cons digit later level total current final)
+  show ?case
+  proof (cases digit)
+    case True
+    obtain sum where added: join_addition bounds total
+          (with_output (shift_left_wiring filler level multiplicand) current) = Just sum
+                 and stages: scale_steps bounds filler (Suc level) multiplicand (wires sum) later sum =
+                   Just final
+      using Cons.prems(2) True
+      by (auto simp: scale_steps.simps Maybe.bind_eq_just)
+    have sum_holds: ∀c. c ∈ pending sum ⇒ Wire.holds v c
+      using Cons.prems(3) scale_steps_preserves[OF stages]
+      by blast
+    have summed: decode v (wires sum) = decode v total + decode v multiplicand << level
+      using join_addition_sound[OF added sum_holds] decode_shift_left_wiring[OF clear]
+      by (simp add: with_output.def)
+    have sum_length: length (wires sum) = length multiplicand
+      using join_addition_width[OF added] Cons.prems(1)
+      by simp
+    have step: value (decode v (wires sum)) =
+        (value (decode v total) + value (decode v multiplicand) ⋅ 2 ^ level) mod
+          2 ^ length multiplicand
+      using Cons.prems(1)
+      by (simp only: summed value_add size_decode value_shift_left add_mod_right)
+    have later_output: value (decode v (wires final)) =
+        (value (decode v (wires sum)) +
+          value (decode v multiplicand) ⋅ 2 ^ Suc level ⋅ from_bits later) mod
+            2 ^ length multiplicand
+      by (rule Cons.IH[OF sum_length stages Cons.prems(3)])
+    have places: value (decode v multiplicand) ⋅ 2 ^ level +
+          value (decode v multiplicand) ⋅ 2 ^ Suc level ⋅ from_bits later =
+        value (decode v multiplicand) ⋅ 2 ^ level ⋅ from_bits (digit # later)
+      using True
+      by (simp add: from_bits.simps pow.simps; ring)
+    show ?thesis
+      by (simp only: later_output step add_mod_left add_assoc places)
+  next
+    case False
+    have stages: scale_steps bounds filler (Suc level) multiplicand total later current = Just final
+      using Cons.prems(2) False
+      by (simp add: scale_steps.simps)
+    have later_output: value (decode v (wires final)) =
+        (value (decode v total) +
+          value (decode v multiplicand) ⋅ 2 ^ Suc level ⋅ from_bits later) mod
+            2 ^ length multiplicand
+      by (rule Cons.IH[OF Cons.prems(1) stages Cons.prems(3)])
+    have places: value (decode v multiplicand) ⋅ 2 ^ Suc level ⋅ from_bits later =
+        value (decode v multiplicand) ⋅ 2 ^ level ⋅ from_bits (digit # later)
+      using False
+      by (simp add: from_bits.simps pow.simps; ring)
+    show ?thesis
+      by (simp only: later_output places)
+  qed
+qed
+
+/// A multiplication by a literal spells the multiplicand times the digits'
+/// value at their place, modulo two to the width of the multiplicand, under
+/// every assignment satisfying it that makes the filler false.
+lemma scale_start_sound:
+  assumes clear: v filler = False
+      and run: scale_start bounds filler place multiplicand digits state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows value (decode v (wires result)) =
+      value (decode v multiplicand) ⋅ 2 ^ place ⋅ from_bits digits mod 2 ^ length multiplicand
+using run holds
+proof (induct digits arbitrary: place state result)
+  case (Nil level current final)
+  have output: wires final = replicate (length multiplicand) filler
+    using Nil.prems(1)
+    by (auto simp: scale_start.simps with_output.def)
+  show ?case
+    by (simp add: output value_decode map_replicate clear from_bits.simps)
+next
+  case (Cons digit later level current final)
+  show ?case
+  proof (cases digit)
+    case True
+    have stages: scale_steps bounds filler (Suc level) multiplicand
+        (shift_left_wiring filler level multiplicand) later current = Just final
+      using Cons.prems(1) True
+      by (simp add: scale_start.simps)
+    have later_output: value (decode v (wires final)) =
+        (value (decode v (shift_left_wiring filler level multiplicand)) +
+          value (decode v multiplicand) ⋅ 2 ^ Suc level ⋅ from_bits later) mod
+            2 ^ length multiplicand
+      by (rule scale_steps_sound[OF clear length_shift_left_wiring stages Cons.prems(2)])
+    have first: value (decode v (shift_left_wiring filler level multiplicand)) =
+        value (decode v multiplicand) ⋅ 2 ^ level mod 2 ^ length multiplicand
+      by (simp only: decode_shift_left_wiring[OF clear] value_shift_left size_decode)
+    have places: value (decode v multiplicand) ⋅ 2 ^ level +
+          value (decode v multiplicand) ⋅ 2 ^ Suc level ⋅ from_bits later =
+        value (decode v multiplicand) ⋅ 2 ^ level ⋅ from_bits (digit # later)
+      using True
+      by (simp add: from_bits.simps pow.simps; ring)
+    show ?thesis
+      by (simp only: later_output first add_mod_left places)
+  next
+    case False
+    have stages: scale_start bounds filler (Suc level) multiplicand later current = Just final
+      using Cons.prems(1) False
+      by (simp add: scale_start.simps)
+    have places: value (decode v multiplicand) ⋅ 2 ^ Suc level ⋅ from_bits later =
+        value (decode v multiplicand) ⋅ 2 ^ level ⋅ from_bits (digit # later)
+      using False
+      by (simp add: from_bits.simps pow.simps; ring)
+    show ?thesis
+      using Cons.IH[OF stages Cons.prems(2)]
+      by (simp only: places)
+  qed
+qed
+
+/// A multiplication by a literal fixes one wire to false and starts the
+/// shift-and-add circuit with it as the filler.
+lemma scale_block_parts:
+  assumes run: scale_block bounds multiplicand digits state = Just result
+    shows ∃zero. false_wire bounds state = Just zero ∧
+      scale_start bounds (next_wire state) 0 multiplicand digits zero = Just result
+using run
+by (auto simp: scale_block.def Maybe.bind_eq_just)
+
+/// A multiplication by a literal has the width of the multiplicand.
+lemma scale_block_width:
+  assumes run: scale_block bounds multiplicand digits state = Just result
+    shows length (wires result) = length multiplicand
+using scale_block_parts[OF run]
+by (auto dest: scale_start_width)
+
+/// A multiplication by a literal keeps the constraints before it.
+lemma scale_block_prior_holds:
+  assumes run: scale_block bounds multiplicand digits state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  obtain zero where fixed: false_wire bounds state = Just zero
+                and scaled: scale_start bounds (next_wire state) 0 multiplicand digits zero =
+                  Just result
+    using scale_block_parts[OF run]
+    by blast
+  have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+    using holds scale_start_preserves[OF scaled]
+    by blast
+  show ?thesis
+    by (rule false_wire_prior_holds[OF fixed zero_holds])
+qed
+
+/// A multiplication by a literal spells the product of the multiplicand's
+/// bitvector and the bitvector of the digits, at the multiplicand's width,
+/// under every assignment satisfying it.
+lemma scale_block_sound:
+  assumes run: scale_block bounds multiplicand digits state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = decode v multiplicand ⋅ decode identity digits
+proof -
+  obtain zero where fixed: false_wire bounds state = Just zero
+                and scaled: scale_start bounds (next_wire state) 0 multiplicand digits zero =
+                  Just result
+    using scale_block_parts[OF run]
+    by blast
+  have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+    using holds scale_start_preserves[OF scaled]
+    by blast
+  have clear: v (next_wire state) = False
+    by (rule false_wire_clear[OF fixed zero_holds])
+  have calculated: value (decode v (wires result)) =
+      value (decode v multiplicand) ⋅ 2 ^ 0 ⋅ from_bits digits mod 2 ^ length multiplicand
+    by (rule scale_start_sound[OF clear scaled holds])
+  show ?thesis
+  proof (rule extensionality)
+    show size (decode v (wires result)) = size (decode v multiplicand ⋅ decode identity digits)
+      using scale_start_width[OF scaled]
+      by simp
+  next
+    show value (decode v (wires result)) = value (decode v multiplicand ⋅ decode identity digits)
+      using calculated
+      by (simp add: list.map_identity)
+  qed
+qed
+
+/// The stages of a multiplication by a literal extend every assignment that
+/// realises the state and holds the multiplicand, the sum so far and the
+/// filler.
+lemma scale_steps_realises:
+  assumes run: scale_steps bounds filler place multiplicand accumulated digits state = Just result
+      and model: realizes prefix state
+      and multiplicand_inside: ∀i. i ∈ multiplicand ⇒ i < length prefix
+      and accumulated_inside: ∀i. i ∈ accumulated ⇒ i < length prefix
+      and filler_inside: filler < length prefix
+      and width: length accumulated = length multiplicand
+    shows ∃suffix. realizes (prefix ++ suffix) result
+using run model multiplicand_inside accumulated_inside filler_inside width
+proof (induct digits arbitrary: place accumulated state prefix result)
+  case (Nil level total current stored final)
+  have returned: final = with_output total current
+    using Nil.prems(1)
+    by (simp add: scale_steps.simps)
+  show ?case
+    using with_output_realizes[OF Nil.prems(2) Nil.prems(4)] returned
+    by (witness ([])) simp
+next
+  case (Cons digit later level total current stored final)
+  show ?case
+  proof (cases digit)
+    case True
+    obtain sum where added: join_addition bounds total
+          (with_output (shift_left_wiring filler level multiplicand) current) = Just sum
+                 and stages: scale_steps bounds filler (Suc level) multiplicand (wires sum) later sum =
+                   Just final
+      using Cons.prems(1) True
+      by (auto simp: scale_steps.simps Maybe.bind_eq_just)
+    have shifted_inside: ∀i. i ∈ shift_left_wiring filler level multiplicand ⇒ i < length stored
+      using Cons.prems(3) Cons.prems(5)
+      by (auto dest: member_shift_left_wiring)
+    obtain added_digits where sum_model: realizes (stored ++ added_digits) sum
+      using join_addition_realizes[OF added with_output_realizes[OF Cons.prems(2) shifted_inside]
+        Cons.prems(4)]
+      by blast
+    have sum_inside: ∀i. i ∈ wires sum ⇒ i < length (stored ++ added_digits)
+      using sum_model
+      by (simp only: realizes.def; blast)
+    have sum_length: length (wires sum) = length multiplicand
+      using join_addition_width[OF added] Cons.prems(6)
+      by simp
+    have filler_extended: filler < length (stored ++ added_digits)
+      using Cons.prems(5)
+      by (simp only: length_append; omega)
+    obtain later_digits where realizes ((stored ++ added_digits) ++ later_digits) final
+      using Cons.IH[OF stages sum_model wires_inside_append[OF Cons.prems(3)] sum_inside
+        filler_extended sum_length]
+      by blast
+    then show ?thesis
+      by (witness (added_digits ++ later_digits)) (simp only: append_assoc)
+  next
+    case False
+    have stages: scale_steps bounds filler (Suc level) multiplicand total later current = Just final
+      using Cons.prems(1) False
+      by (simp add: scale_steps.simps)
+    show ?thesis
+      by (rule Cons.IH[OF stages Cons.prems(2) Cons.prems(3) Cons.prems(4) Cons.prems(5)
+        Cons.prems(6)])
+  qed
+qed
+
+/// A multiplication by a literal extends every assignment that realises the
+/// state and holds the multiplicand and the filler.
+lemma scale_start_realises:
+  assumes run: scale_start bounds filler place multiplicand digits state = Just result
+      and model: realizes prefix state
+      and multiplicand_inside: ∀i. i ∈ multiplicand ⇒ i < length prefix
+      and filler_inside: filler < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+using run
+proof (induct digits arbitrary: place result)
+  case (Nil level final)
+  have returned: final = with_output (replicate (length multiplicand) filler) state
+    using Nil.prems
+    by (simp add: scale_start.simps)
+  have zero_inside: ∀i. i ∈ replicate (length multiplicand) filler ⇒ i < length prefix
+    using filler_inside
+    by auto
+  show ?case
+    using with_output_realizes[OF model zero_inside] returned
+    by (witness ([])) simp
+next
+  case (Cons digit later level final)
+  show ?case
+  proof (cases digit)
+    case True
+    have stages: scale_steps bounds filler (Suc level) multiplicand
+        (shift_left_wiring filler level multiplicand) later state = Just final
+      using Cons.prems True
+      by (simp add: scale_start.simps)
+    have shifted_inside: ∀i. i ∈ shift_left_wiring filler level multiplicand ⇒ i < length prefix
+      using multiplicand_inside filler_inside
+      by (auto dest: member_shift_left_wiring)
+    show ?thesis
+      by (rule scale_steps_realises[OF stages model multiplicand_inside shifted_inside
+        filler_inside length_shift_left_wiring])
+  next
+    case False
+    have stages: scale_start bounds filler (Suc level) multiplicand later state = Just final
+      using Cons.prems False
+      by (simp add: scale_start.simps)
+    show ?thesis
+      by (rule Cons.IH[OF stages])
+  qed
+qed
+
+/// A multiplication by a literal extends every assignment that realises the
+/// state and holds the multiplicand.
+lemma scale_block_realises:
+  assumes run: scale_block bounds multiplicand digits state = Just result
+      and model: realizes prefix state
+      and inside: ∀i. i ∈ multiplicand ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  obtain zero where fixed: false_wire bounds state = Just zero
+                and scaled: scale_start bounds (next_wire state) 0 multiplicand digits zero =
+                  Just result
+    using scale_block_parts[OF run]
+    by blast
+  obtain inner where zero_model: realizes (prefix ++ inner) zero
+    using false_wire_realizes[OF fixed model]
+    by blast
+  have filler_inside: next_wire state < length (prefix ++ inner)
+    using zero_model false_wire_single[OF fixed]
+    by (simp add: realizes.def)
+  obtain outer where realizes ((prefix ++ inner) ++ outer) result
+    using scale_start_realises[OF scaled zero_model wires_inside_append[OF inside] filler_inside]
+    by blast
+  then show ?thesis
+    by (witness (inner ++ outer)) (simp only: append_assoc)
+qed
+
+/// The stages of a multiplication by a literal keep a compatible stack
+/// compatible.
+lemma scale_steps_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: scale_steps bounds filler place multiplicand accumulated digits state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+using prior run
+proof (induct digits arbitrary: place accumulated state result)
+  case (Nil level total current final)
+  then show ?case
+    by (auto simp: scale_steps.simps with_output.def)
+next
+  case (Cons digit later level total current final)
+  show ?case
+  proof (cases digit)
+    case True
+    obtain sum where added: join_addition bounds total
+          (with_output (shift_left_wiring filler level multiplicand) current) = Just sum
+                 and stages: scale_steps bounds filler (Suc level) multiplicand (wires sum) later sum =
+                   Just final
+      using Cons.prems(2) True
+      by (auto simp: scale_steps.simps Maybe.bind_eq_just)
+    have shifted: ∀c. c ∈ pending (with_output (shift_left_wiring filler level multiplicand) current) ⇒
+        Wire.compatible c = True
+      using Cons.prems(1)
+      by (simp add: with_output.def)
+    show ?thesis
+      by (rule Cons.IH[OF join_addition_compatible[OF shifted added] stages])
+  next
+    case False
+    have stages: scale_steps bounds filler (Suc level) multiplicand total later current = Just final
+      using Cons.prems(2) False
+      by (simp add: scale_steps.simps)
+    show ?thesis
+      by (rule Cons.IH[OF Cons.prems(1) stages])
+  qed
+qed
+
+/// A multiplication by a literal from a filler keeps a compatible stack
+/// compatible.
+lemma scale_start_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: scale_start bounds filler place multiplicand digits state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+using run
+by (induct digits arbitrary: place result)
+  (auto simp: scale_start.simps with_output.def prior dest: scale_steps_compatible[OF prior])
+
+/// A multiplication by a literal keeps a compatible stack compatible.
+lemma scale_block_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: scale_block bounds multiplicand digits state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  obtain zero where fixed: false_wire bounds state = Just zero
+                and scaled: scale_start bounds (next_wire state) 0 multiplicand digits zero =
+                  Just result
+    using scale_block_parts[OF run]
+    by blast
+  show ?thesis
+    by (rule scale_start_compatible[OF false_wire_compatible[OF prior fixed] scaled])
+qed
+
+/// Dividing a block by a literal with a free quotient constrained by a product.
+section Division by a literal
+
+/// The binary digits without their high false digits, least significant
+/// first: the shortest list of digits with the same value, which keeps the
+/// product of a literal divider small.
+fun significant_bits : list bool → list bool where
+  significant_bits [] = [] |
+  significant_bits (digit # rest) =
+    (case significant_bits rest of
+       [] ⇒ if digit then [True] else []
+     | high ⇒ digit # high)
+
+/// Dropping the high false digits keeps the value.
+lemma from_bits_significant_bits [simp]:
+  shows from_bits (significant_bits digits) = from_bits digits
+proof (induct digits)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons digit rest)
+  show ?case
+  proof (cases significant_bits rest)
+    case Nil
+    then show ?thesis
+      using Cons.IH
+      by (cases digit) simp
+  next
+    case (Cons high higher)
+    then show ?thesis
+      using Cons.IH
+      by simp
+  qed
+qed
+
+/// The significant digits of a bitvector assemble to its value.
+lemma from_bits_significant_value:
+  shows from_bits (significant_bits (bits (size word) (value word))) = value word
+by (simp add: from_bits_bits)
+
+/// Allocate a block of `width` fresh wires with no constraint, within the
+/// wire limit: the wires of a value that later constraints determine.
+def free_block : limits → ℕ → translation → maybe translation where
+  free_block bounds width state =
+    let start = next_wire state in
+    if start + width ≤? wire_limit bounds then
+      Just (Translation [start ..< start + width] (pending state) (start + width)
+        (visited_nodes state))
+    else Nothing
+
+/// Divide the block `dividend` by the literal whose digits, least significant
+/// first, are `digits`, and whose wires are `divisor`, returning the wires of
+/// the quotient and the circuit, whose output is the remainder. A fresh block
+/// `q` for the quotient, widened by false wires, is multiplied by the digits
+/// without wrapping, and the low half of the product is subtracted from the
+/// dividend. Three constants fix the high half of the product to zero, the
+/// subtraction's final carry to one, so that it does not borrow, and the
+/// comparison of the remainder below the divisor to one.
+def literal_division : limits → list ℕ → list ℕ → list bool → translation →
+    maybe (list ℕ × translation) where
+  literal_division bounds dividend divisor digits state =
+    Maybe.bind (false_wire bounds state) (λzero.
+      Maybe.bind (free_block bounds (length dividend) zero) (λcandidate.
+        Maybe.bind (scale_start bounds (next_wire state) 0
+            (wires candidate ++ replicate (length digits) (next_wire state)) digits candidate)
+          (λproduct.
+            Maybe.bind (join_subtraction bounds dividend
+                (with_output (take (length dividend) (wires product)) product)) (λremainder.
+              Maybe.bind (less_wire bounds (wires remainder) divisor remainder) (λbelow.
+                Just (wires candidate,
+                  Translation (wires remainder)
+                    (Wire.Constant (drop (length dividend) (wires product))
+                       (replicate (length digits) False) #
+                     Wire.Constant [next_wire remainder - 1] [True] #
+                     Wire.Constant (wires below) [True] # pending below)
+                    (next_wire below) (visited_nodes below)))))))
+
+/// A free block extends every assignment that realises the state by the
+/// digits of any bitvector of its width, and every extension of that
+/// assignment decodes the bitvector from the block.
+lemma free_block_realises:
+  assumes run: free_block bounds (size word) state = Just result
+      and model: realizes prefix state
+    shows realizes (prefix ++ bits (size word) (value word)) result ∧
+      ∀v. Partial.extends v (nth (prefix ++ bits (size word) (value word))) ⇒
+        decode v (wires result) = word
+proof -
+  have frontier: length prefix = next_wire state
+      and prior: forces prefix (pending state)
+    using model
+    by (auto simp only: realizes.def)
+  have shape: result = Translation [next_wire state ..< next_wire state + size word] (pending state)
+      (next_wire state + size word) (visited_nodes state)
+    using run
+    by (auto simp: free_block.def let_in.def)
+  have extended_length: length (prefix ++ bits (size word) (value word)) = next_wire state + size word
+    using frontier
+    by (simp add: length_bits)
+  have decoded: decode v (wires result) = word
+      if assigned: Partial.extends v (nth (prefix ++ bits (size word) (value word))) for v
+    using decode_extends_appended_word[OF assigned] frontier
+    by (simp add: shape)
+  show ?thesis
+    using extended_length forces_append[OF prior] decoded
+    by (simp add: shape realizes.def member_interval_list)
+qed
+
+/// The parts of a division by a literal: a false filler, a free quotient
+/// block, its product with the digits, the subtraction of the product's low
+/// half from the dividend, and the comparison of the difference with the
+/// divisor, under the three constants.
+lemma literal_division_parts:
+  assumes run: literal_division bounds dividend divisor digits state = Just (ratio, result)
+    shows ∃zero candidate product remainder below.
+      false_wire bounds state = Just zero ∧
+      free_block bounds (length dividend) zero = Just candidate ∧
+      scale_start bounds (next_wire state) 0
+        (wires candidate ++ replicate (length digits) (next_wire state)) digits
+        candidate = Just product ∧
+      join_subtraction bounds dividend
+        (with_output (take (length dividend) (wires product)) product) = Just remainder ∧
+      less_wire bounds (wires remainder) divisor remainder = Just below ∧
+      ratio = wires candidate ∧
+      result = Translation (wires remainder)
+        (Wire.Constant (drop (length dividend) (wires product)) (replicate (length digits) False) #
+         Wire.Constant [next_wire remainder - 1] [True] #
+         Wire.Constant (wires below) [True] # pending below)
+        (next_wire below) (visited_nodes below)
+using run
+by (auto simp: literal_division.def Maybe.bind_eq_just)
+
+/// The product block of the literal divider spells the candidate quotient
+/// times the digits' value exactly, without wrapping: the product of a number
+/// below two to the `n` and one below two to the `k` is below two to the
+/// `n + k`. Its low `n` wires therefore spell the product modulo two to the
+/// `n`, and its high wires the product divided by two to the `n`.
+lemma literal_division_product:
+  assumes fixed: false_wire bounds state = Just zero
+      and free: free_block bounds (length dividend) zero = Just candidate
+      and scaled: scale_start bounds (next_wire state) 0
+        (wires candidate ++ replicate (length digits) (next_wire state)) digits candidate = Just product
+      and holds: ∀c. c ∈ pending product ⇒ Wire.holds v c
+    shows length (wires candidate) = length dividend ∧
+      length (wires product) = length dividend + length digits ∧
+      value (decode v (take (length dividend) (wires product))) =
+        value (decode v (wires candidate)) ⋅ from_bits digits mod 2 ^ length dividend ∧
+      from_bits (List.map v (drop (length dividend) (wires product))) =
+        value (decode v (wires candidate)) ⋅ from_bits digits div 2 ^ length dividend
+proof -
+  have candidate_holds: ∀c. c ∈ pending candidate ⇒ Wire.holds v c
+    using holds scale_start_preserves[OF scaled]
+    by blast
+  have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+    using candidate_holds free
+    by (auto simp: free_block.def)
+  have clear: v (next_wire state) = False
+    by (rule false_wire_clear[OF fixed zero_holds])
+  have candidate_width: length (wires candidate) = length dividend
+    using free
+    by (auto simp: free_block.def length_interval_list)
+  have product_width: length (wires product) = length dividend + length digits
+    using scale_start_width[OF scaled] candidate_width
+    by simp
+  have widened: value (decode v (wires candidate ++ replicate (length digits) (next_wire state))) =
+      value (decode v (wires candidate))
+    by (simp add: map_append map_replicate clear from_bits_append)
+  have computed: value (decode v (wires product)) =
+      value (decode v (wires candidate)) ⋅ 2 ^ 0 ⋅ from_bits digits mod
+        2 ^ (length dividend + length digits)
+    using scale_start_sound[OF clear scaled holds] widened candidate_width
+    by simp
+  have candidate_less: Suc (value (decode v (wires candidate))) ≤ 2 ^ length dividend
+    using value_less[of (decode v (wires candidate))] candidate_width
+    by (simp only: size_decode; omega)
+  have digits_less: Suc (from_bits digits) ≤ 2 ^ length digits
+    using from_bits_less[of digits]
+    by omega
+  have successors: Suc (value (decode v (wires candidate))) ⋅ Suc (from_bits digits) ≤
+      2 ^ length dividend ⋅ 2 ^ length digits
+    by (rule mul_le_mono[OF candidate_less digits_less])
+  have expanded: Suc (value (decode v (wires candidate))) ⋅ Suc (from_bits digits) =
+      value (decode v (wires candidate)) ⋅ from_bits digits +
+        (value (decode v (wires candidate)) + from_bits digits + 1)
+    by ring
+  have power: (2 : ℕ) ^ (length dividend + length digits) = 2 ^ length dividend ⋅ 2 ^ length digits
+    by (rule power_add)
+  have bounded: value (decode v (wires candidate)) ⋅ from_bits digits <
+      2 ^ (length dividend + length digits)
+    using successors expanded power
+    by omega
+  have product_value: value (decode v (wires product)) =
+      value (decode v (wires candidate)) ⋅ from_bits digits
+    using computed bounded
+    by simp
+  have low: value (decode v (take (length dividend) (wires product))) =
+      value (decode v (wires product)) mod 2 ^ length dividend
+    by (simp add: from_bits_take flip: take_map)
+  have high: from_bits (List.map v (drop (length dividend) (wires product))) =
+      value (decode v (wires product)) div 2 ^ length dividend
+    by (simp add: from_bits_drop flip: drop_map)
+  show ?thesis
+    using candidate_width product_width low high
+    by (simp only: product_value)
+qed
+
+/// A division by a literal spells the quotient and the remainder of the
+/// dividend by the digits' value under every assignment satisfying it in
+/// which the divisor block spells that value: the constants give
+/// `x = c ⋅ q + r` with `r < c`, which characterises the quotient `q` and
+/// the remainder `r`. A zero value leaves the constraints unsatisfiable.
+lemma literal_division_sound:
+  assumes run: literal_division bounds dividend divisor digits state = Just (ratio, result)
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+      and divisor_value: value (decode v divisor) = from_bits digits
+    shows value (decode v ratio) = value (decode v dividend) div from_bits digits ∧
+      value (decode v (wires result)) = value (decode v dividend) mod from_bits digits
+proof -
+  obtain zero candidate product remainder below
+    where fixed: false_wire bounds state = Just zero
+      and free: free_block bounds (length dividend) zero = Just candidate
+      and scaled: scale_start bounds (next_wire state) 0
+        (wires candidate ++ replicate (length digits) (next_wire state)) digits candidate = Just product
+      and subtracted: join_subtraction bounds dividend
+        (with_output (take (length dividend) (wires product)) product) = Just remainder
+      and compared: less_wire bounds (wires remainder) divisor remainder = Just below
+      and output: ratio = wires candidate
+      and returned: result = Translation (wires remainder)
+        (Wire.Constant (drop (length dividend) (wires product)) (replicate (length digits) False) #
+         Wire.Constant [next_wire remainder - 1] [True] #
+         Wire.Constant (wires below) [True] # pending below)
+        (next_wire below) (visited_nodes below)
+    using literal_division_parts[OF run]
+    by blast
+  have high: Wire.holds v (Wire.Constant (drop (length dividend) (wires product))
+        (replicate (length digits) False))
+      and carry: Wire.holds v (Wire.Constant [next_wire remainder - 1] [True])
+      and less: Wire.holds v (Wire.Constant (wires below) [True])
+      and below_holds: ∀c. c ∈ pending below ⇒ Wire.holds v c
+    using holds returned
+    by auto
+  have remainder_holds: ∀c. c ∈ pending remainder ⇒ Wire.holds v c
+    by (rule less_wire_prior_holds[OF compared below_holds])
+  have product_holds: ∀c. c ∈ pending product ⇒ Wire.holds v c
+    using join_subtraction_prior_holds[OF subtracted remainder_holds]
+    by (simp add: with_output.def)
+  have low: value (decode v (take (length dividend) (wires product))) =
+      value (decode v (wires candidate)) ⋅ from_bits digits mod 2 ^ length dividend
+    and high_split: from_bits (List.map v (drop (length dividend) (wires product))) =
+      value (decode v (wires candidate)) ⋅ from_bits digits div 2 ^ length dividend
+    using literal_division_product[OF fixed free scaled product_holds]
+    by auto
+  have high_value: from_bits (List.map v (drop (length dividend) (wires product))) = 0
+  proof -
+    have value (decode v (drop (length dividend) (wires product))) =
+        value (decode identity (replicate (length digits) False))
+      using high
+      by (simp only: Wire.holds.simps)
+    then show ?thesis
+      by (simp add: map_replicate)
+  qed
+  have rebuilt: 2 ^ length dividend ⋅
+        (value (decode v (wires candidate)) ⋅ from_bits digits div 2 ^ length dividend) +
+      value (decode v (wires candidate)) ⋅ from_bits digits mod 2 ^ length dividend =
+    value (decode v (wires candidate)) ⋅ from_bits digits
+    by (rule reconstruction)
+  have low_value: value (decode v (take (length dividend) (wires product))) =
+      value (decode v (wires candidate)) ⋅ from_bits digits
+    using low high_split high_value rebuilt
+    by simp
+  have carry_set: v (next_wire remainder - 1) = True
+    by (rule constant_wire[OF carry])
+  have no_borrow: value (decode v (take (length dividend) (wires product))) ≤
+      value (decode v dividend)
+    using join_subtraction_borrow[OF subtracted remainder_holds] carry_set
+    by (simp add: with_output.def)
+  have difference: decode v (wires remainder) =
+      decode v dividend - decode v (take (length dividend) (wires product))
+    using join_subtraction_sound[OF subtracted remainder_holds]
+    by (simp add: with_output.def)
+  have dividend_less: value (decode v dividend) < 2 ^ length dividend
+    using value_less[of (decode v dividend)]
+    by (simp only: size_decode)
+  have rearranged: value (decode v dividend) +
+        (2 ^ length dividend - value (decode v (take (length dividend) (wires product)))) =
+      2 ^ length dividend ⋅ 1 +
+        (value (decode v dividend) - value (decode v (take (length dividend) (wires product))))
+    using no_borrow dividend_less
+    by omega
+  have small: value (decode v dividend) -
+      value (decode v (take (length dividend) (wires product))) < 2 ^ length dividend
+    using dividend_less
+    by omega
+  have remainder_value: value (decode v (wires remainder)) =
+      value (decode v dividend) - value (decode v (take (length dividend) (wires product)))
+    by (simp only: difference value_subtract size_decode rearranged add_multiple_mod
+      mod_less[OF small])
+  have truth: decode identity [True] = of_bool True
+    by (simp add: of_bool.def decode.def)
+  have tested: of_bool (value (decode v (wires remainder)) <? value (decode v divisor)) =
+      of_bool True
+    using less_wire_sound[OF compared below_holds] less truth
+    by (simp only: Wire.holds.simps)
+  have below_value: value (decode v (wires remainder)) < from_bits digits
+    using of_bool_injective[OF tested] divisor_value
+    by simp
+  have commuted: from_bits digits ⋅ value (decode v (wires candidate)) =
+      value (decode v (wires candidate)) ⋅ from_bits digits
+    by ring
+  have reconstructed: from_bits digits ⋅ value (decode v (wires candidate)) +
+      value (decode v (wires remainder)) = value (decode v dividend)
+    using commuted low_value remainder_value no_borrow
+    by omega
+  show ?thesis
+    using divide_characterisation[OF reconstructed below_value] output returned
+    by simp
+qed
+
+/// The quotient and the remainder of a division by a literal have the width
+/// of the dividend.
+lemma literal_division_width:
+  assumes run: literal_division bounds dividend divisor digits state = Just (ratio, result)
+    shows length ratio = length dividend ∧ length (wires result) = length dividend
+proof -
+  obtain zero candidate product remainder below
+    where free: free_block bounds (length dividend) zero = Just candidate
+      and subtracted: join_subtraction bounds dividend
+        (with_output (take (length dividend) (wires product)) product) = Just remainder
+      and output: ratio = wires candidate
+      and returned: result = Translation (wires remainder)
+        (Wire.Constant (drop (length dividend) (wires product)) (replicate (length digits) False) #
+         Wire.Constant [next_wire remainder - 1] [True] #
+         Wire.Constant (wires below) [True] # pending below)
+        (next_wire below) (visited_nodes below)
+    using literal_division_parts[OF run]
+    by blast
+  have candidate_width: length (wires candidate) = length dividend
+    using free
+    by (auto simp: free_block.def length_interval_list)
+  show ?thesis
+    using candidate_width join_subtraction_width[OF subtracted]
+    by (simp add: output returned)
+qed
+
+/// A division by a literal spells the unsigned quotient and the unsigned
+/// remainder of the dividend's bitvector by the divisor's, under every
+/// assignment satisfying it in which the divisor block spells the digits'
+/// value. Neither exceeds the dividend, so neither wraps at its width.
+lemma literal_division_bitvectors:
+  assumes run: literal_division bounds dividend divisor digits state = Just (ratio, result)
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+      and divisor_value: value (decode v divisor) = from_bits digits
+    shows decode v ratio = unsigned_divide (decode v dividend) (decode v divisor) ∧
+      decode v (wires result) = unsigned_remainder (decode v dividend) (decode v divisor)
+proof -
+  have quotient: value (decode v ratio) = value (decode v dividend) div from_bits digits
+      and modulus: value (decode v (wires result)) = value (decode v dividend) mod from_bits digits
+    using literal_division_sound[OF run holds divisor_value]
+    by auto
+  have ratio_width: length ratio = length dividend
+      and remainder_width: length (wires result) = length dividend
+    using literal_division_width[OF run]
+    by auto
+  have dividend_less: value (decode v dividend) < 2 ^ length dividend
+    using value_less[of (decode v dividend)]
+    by (simp only: size_decode)
+  have quotient_less: value (decode v dividend) div from_bits digits < 2 ^ length dividend
+    using div_le_self[of (value (decode v dividend)) (from_bits digits)] dividend_less
+    by omega
+  have rebuilt: from_bits digits ⋅ (value (decode v dividend) div from_bits digits) +
+      value (decode v dividend) mod from_bits digits = value (decode v dividend)
+    by (rule reconstruction)
+  have modulus_less: value (decode v dividend) mod from_bits digits < 2 ^ length dividend
+    using rebuilt dividend_less
+    by omega
+  have divided: decode v ratio = unsigned_divide (decode v dividend) (decode v divisor)
+  proof (rule extensionality)
+    show size (decode v ratio) = size (unsigned_divide (decode v dividend) (decode v divisor))
+      using ratio_width
+      by (simp add: unsigned_divide.def)
+  next
+    show value (decode v ratio) = value (unsigned_divide (decode v dividend) (decode v divisor))
+      using quotient quotient_less divisor_value
+      by (simp add: unsigned_divide.def)
+  qed
+  have reduced: decode v (wires result) = unsigned_remainder (decode v dividend) (decode v divisor)
+  proof (rule extensionality)
+    show size (decode v (wires result)) =
+        size (unsigned_remainder (decode v dividend) (decode v divisor))
+      using remainder_width
+      by (simp add: unsigned_remainder.def)
+  next
+    show value (decode v (wires result)) =
+        value (unsigned_remainder (decode v dividend) (decode v divisor))
+      using modulus modulus_less divisor_value
+      by (simp add: unsigned_remainder.def)
+  qed
+  show ?thesis
+    using divided reduced
+    by blast
+qed
+
+/// A division by a literal keeps the constraints before it.
+lemma literal_division_prior_holds:
+  assumes run: literal_division bounds dividend divisor digits state = Just (ratio, result)
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  obtain zero candidate product remainder below
+    where fixed: false_wire bounds state = Just zero
+      and free: free_block bounds (length dividend) zero = Just candidate
+      and scaled: scale_start bounds (next_wire state) 0
+        (wires candidate ++ replicate (length digits) (next_wire state)) digits candidate = Just product
+      and subtracted: join_subtraction bounds dividend
+        (with_output (take (length dividend) (wires product)) product) = Just remainder
+      and compared: less_wire bounds (wires remainder) divisor remainder = Just below
+      and returned: result = Translation (wires remainder)
+        (Wire.Constant (drop (length dividend) (wires product)) (replicate (length digits) False) #
+         Wire.Constant [next_wire remainder - 1] [True] #
+         Wire.Constant (wires below) [True] # pending below)
+        (next_wire below) (visited_nodes below)
+    using literal_division_parts[OF run]
+    by blast
+  have below_holds: ∀c. c ∈ pending below ⇒ Wire.holds v c
+    using holds
+    by (simp add: returned)
+  have remainder_holds: ∀c. c ∈ pending remainder ⇒ Wire.holds v c
+    by (rule less_wire_prior_holds[OF compared below_holds])
+  have product_holds: ∀c. c ∈ pending product ⇒ Wire.holds v c
+    using join_subtraction_prior_holds[OF subtracted remainder_holds]
+    by (simp add: with_output.def)
+  have candidate_holds: ∀c. c ∈ pending candidate ⇒ Wire.holds v c
+    using product_holds scale_start_preserves[OF scaled]
+    by blast
+  have zero_holds: ∀c. c ∈ pending zero ⇒ Wire.holds v c
+    using candidate_holds free
+    by (auto simp: free_block.def)
+  show ?thesis
+    by (rule false_wire_prior_holds[OF fixed zero_holds])
+qed
+
+/// The three constants of a division by a positive literal hold under every
+/// assignment satisfying the rest of the circuit, in which the divisor block
+/// spells the digits' value and the quotient block the quotient: the product
+/// of the quotient and the divisor is at most the dividend, so it fits below
+/// the dividend's width and the subtraction does not borrow, and the
+/// difference is the remainder, below the divisor.
+lemma literal_division_constants:
+    fixes product remainder : translation
+  assumes fixed: false_wire bounds state = Just zero
+      and free: free_block bounds (length dividend) zero = Just candidate
+      and scaled: scale_start bounds (next_wire state) 0
+        (wires candidate ++ replicate (length digits) (next_wire state)) digits candidate = Just product
+      and subtracted: join_subtraction bounds dividend
+        (with_output (take (length dividend) (wires product)) product) = Just remainder
+      and compared: less_wire bounds (wires remainder) divisor remainder = Just below
+      and below_holds: ∀c. c ∈ pending below ⇒ Wire.holds v c
+      and divisor_value: value (decode v divisor) = from_bits digits
+      and positive: from_bits digits ≠ 0
+      and quotient: value (decode v (wires candidate)) = value (decode v dividend) div from_bits digits
+    shows Wire.holds v (Wire.Constant (drop (length dividend) (wires product))
+        (replicate (length digits) False)) ∧
+      Wire.holds v (Wire.Constant [next_wire remainder - 1] [True]) ∧
+      Wire.holds v (Wire.Constant (wires below) [True])
+proof -
+  have remainder_holds: ∀c. c ∈ pending remainder ⇒ Wire.holds v c
+    by (rule less_wire_prior_holds[OF compared below_holds])
+  have product_holds: ∀c. c ∈ pending product ⇒ Wire.holds v c
+    using join_subtraction_prior_holds[OF subtracted remainder_holds]
+    by (simp add: with_output.def)
+  have product_width: length (wires product) = length dividend + length digits
+    and low: value (decode v (take (length dividend) (wires product))) =
+      value (decode v (wires candidate)) ⋅ from_bits digits mod 2 ^ length dividend
+    and high: from_bits (List.map v (drop (length dividend) (wires product))) =
+      value (decode v (wires candidate)) ⋅ from_bits digits div 2 ^ length dividend
+    using literal_division_product[OF fixed free scaled product_holds]
+    by auto
+  have dividend_less: value (decode v dividend) < 2 ^ length dividend
+    using value_less[of (decode v dividend)]
+    by (simp only: size_decode)
+  have multiple: from_bits digits ⋅ value (decode v (wires candidate)) ≤ value (decode v dividend)
+    using quotient mul_div_le[of (value (decode v dividend)) (from_bits digits)]
+    by simp
+  have commuted: from_bits digits ⋅ value (decode v (wires candidate)) =
+      value (decode v (wires candidate)) ⋅ from_bits digits
+    by ring
+  have product_small: value (decode v (wires candidate)) ⋅ from_bits digits < 2 ^ length dividend
+    using multiple commuted dividend_less
+    by omega
+  have low_value: value (decode v (take (length dividend) (wires product))) =
+      value (decode v (wires candidate)) ⋅ from_bits digits
+    using low product_small
+    by simp
+  have high_value: from_bits (List.map v (drop (length dividend) (wires product))) = 0
+    using high product_small
+    by simp
+  have high_holds: Wire.holds v (Wire.Constant (drop (length dividend) (wires product))
+      (replicate (length digits) False))
+  proof -
+    have decode v (drop (length dividend) (wires product)) =
+        decode identity (replicate (length digits) False)
+    proof (rule extensionality)
+      show size (decode v (drop (length dividend) (wires product))) =
+          size (decode identity (replicate (length digits) False))
+        using product_width
+        by simp
+    next
+      show value (decode v (drop (length dividend) (wires product))) =
+          value (decode identity (replicate (length digits) False))
+        using high_value
+        by (simp add: map_replicate)
+    qed
+    then show ?thesis
+      by (simp only: Wire.holds.simps)
+  qed
+  have truth: decode identity [True] = of_bool True
+    by (simp add: of_bool.def decode.def)
+  have carry_set: v (next_wire remainder - 1) = True
+    using join_subtraction_borrow[OF subtracted remainder_holds] low_value commuted multiple
+    by (simp add: with_output.def)
+  have carry: Wire.holds v (Wire.Constant [next_wire remainder - 1] [True])
+    using carry_set truth
+    by (simp add: Wire.holds.simps)
+  have difference: decode v (wires remainder) =
+      decode v dividend - decode v (take (length dividend) (wires product))
+    using join_subtraction_sound[OF subtracted remainder_holds]
+    by (simp add: with_output.def)
+  have no_borrow: value (decode v (take (length dividend) (wires product))) ≤
+      value (decode v dividend)
+    using low_value commuted multiple
+    by omega
+  have rearranged: value (decode v dividend) +
+        (2 ^ length dividend - value (decode v (take (length dividend) (wires product)))) =
+      2 ^ length dividend ⋅ 1 +
+        (value (decode v dividend) - value (decode v (take (length dividend) (wires product))))
+    using no_borrow dividend_less
+    by omega
+  have small: value (decode v dividend) -
+      value (decode v (take (length dividend) (wires product))) < 2 ^ length dividend
+    using dividend_less
+    by omega
+  have remainder_value: value (decode v (wires remainder)) =
+      value (decode v dividend) - value (decode v (take (length dividend) (wires product)))
+    by (simp only: difference value_subtract size_decode rearranged add_multiple_mod
+      mod_less[OF small])
+  have recombined: from_bits digits ⋅ value (decode v (wires candidate)) +
+      value (decode v dividend) mod from_bits digits = value (decode v dividend)
+    by (simp only: quotient reconstruction)
+  have modulus_less: value (decode v dividend) mod from_bits digits < from_bits digits
+    using positive
+    by (simp add: remainder_less)
+  have remainder_less_divisor: value (decode v (wires remainder)) < value (decode v divisor)
+    using remainder_value low_value commuted recombined divisor_value modulus_less
+    by omega
+  have decided: (value (decode v (wires remainder)) <? value (decode v divisor)) = True
+    using remainder_less_divisor
+    by (simp only: compare_less_true)
+  have less: Wire.holds v (Wire.Constant (wires below) [True])
+    by (simp only: Wire.holds.simps less_wire_sound[OF compared below_holds] decided truth)
+  show ?thesis
+    using high_holds carry less
+    by blast
+qed
+
+/// A division by a positive literal extends every assignment that realises
+/// the state and holds the dividend and the divisor, when every extension
+/// spells the digits' value on the divisor: the quotient block takes the
+/// digits of the quotient, the gadgets after it extend in turn, and the
+/// constants hold by [`literal_division_constants`]. The extension also holds
+/// the quotient's wires.
+lemma literal_division_realises:
+  assumes run: literal_division bounds dividend divisor digits state = Just (ratio, result)
+      and model: realizes prefix state
+      and dividend_inside: ∀i. i ∈ dividend ⇒ i < length prefix
+      and divisor_inside: ∀i. i ∈ divisor ⇒ i < length prefix
+      and divisor_value: ∀v. Partial.extends v (nth prefix) ⇒
+        value (decode v divisor) = from_bits digits
+      and positive: from_bits digits ≠ 0
+    shows ∃suffix. realizes (prefix ++ suffix) result ∧
+      ∀i. i ∈ ratio ⇒ i < length (prefix ++ suffix)
+proof -
+  obtain zero candidate product remainder below
+    where fixed: false_wire bounds state = Just zero
+      and free: free_block bounds (length dividend) zero = Just candidate
+      and scaled: scale_start bounds (next_wire state) 0
+        (wires candidate ++ replicate (length digits) (next_wire state)) digits candidate = Just product
+      and subtracted: join_subtraction bounds dividend
+        (with_output (take (length dividend) (wires product)) product) = Just remainder
+      and compared: less_wire bounds (wires remainder) divisor remainder = Just below
+      and output: ratio = wires candidate
+      and returned: result = Translation (wires remainder)
+        (Wire.Constant (drop (length dividend) (wires product)) (replicate (length digits) False) #
+         Wire.Constant [next_wire remainder - 1] [True] #
+         Wire.Constant (wires below) [True] # pending below)
+        (next_wire below) (visited_nodes below)
+    using literal_division_parts[OF run]
+    by blast
+  obtain inner where zero_model: realizes (prefix ++ inner) zero
+    using false_wire_realizes[OF fixed model]
+    by blast
+  have filler_inside: next_wire state < length (prefix ++ inner)
+    using zero_model false_wire_single[OF fixed]
+    by (simp add: realizes.def)
+  obtain word where chosen: word = bitvector (length dividend)
+      (value (decode (padded_nth False prefix) dividend) div from_bits digits)
+    by simp
+  have free_word: free_block bounds (size word) zero = Just candidate
+    using free chosen
+    by simp
+  have candidate_model: realizes ((prefix ++ inner) ++ bits (size word) (value word)) candidate
+      and candidate_word: ∀v. Partial.extends v (nth ((prefix ++ inner) ++ bits (size word) (value word))) ⇒
+        decode v (wires candidate) = word
+    using free_block_realises[OF free_word zero_model]
+    by auto
+  have candidate_inside: ∀i. i ∈ wires candidate ⇒
+      i < length ((prefix ++ inner) ++ bits (size word) (value word))
+    using candidate_model
+    by (simp only: realizes.def)
+  have filler_settled: next_wire state < length ((prefix ++ inner) ++ bits (size word) (value word))
+    using filler_inside
+    by (simp only: length_append; omega)
+  have multiplicand_inside: ∀i. i ∈ wires candidate ++ replicate (length digits) (next_wire state) ⇒
+      i < length ((prefix ++ inner) ++ bits (size word) (value word))
+    using candidate_inside filler_settled
+    by (auto simp: member_append member_replicate)
+  obtain scaling where product_model:
+      realizes (((prefix ++ inner) ++ bits (size word) (value word)) ++ scaling) product
+    using scale_start_realises[OF scaled candidate_model multiplicand_inside filler_settled]
+    by blast
+  have low_inside: ∀i. i ∈ take (length dividend) (wires product) ⇒
+      i < length (((prefix ++ inner) ++ bits (size word) (value word)) ++ scaling)
+    using product_model
+    by (auto simp: realizes.def dest: member_take)
+  have dividend_candidate: ∀i. i ∈ dividend ⇒
+      i < length ((prefix ++ inner) ++ bits (size word) (value word))
+    by (rule wires_inside_append[OF wires_inside_append[OF dividend_inside]])
+  have dividend_settled: ∀i. i ∈ dividend ⇒
+      i < length (((prefix ++ inner) ++ bits (size word) (value word)) ++ scaling)
+    by (rule wires_inside_append[OF dividend_candidate])
+  obtain subtraction where remainder_model:
+      realizes ((((prefix ++ inner) ++ bits (size word) (value word)) ++ scaling) ++ subtraction)
+        remainder
+    using join_subtraction_realizes[OF subtracted with_output_realizes[OF product_model low_inside]
+      dividend_settled]
+    by blast
+  have remainder_inside: ∀i. i ∈ wires remainder ⇒
+      i < length ((((prefix ++ inner) ++ bits (size word) (value word)) ++ scaling) ++ subtraction)
+    using remainder_model
+    by (simp only: realizes.def)
+  have divisor_candidate: ∀i. i ∈ divisor ⇒
+      i < length ((prefix ++ inner) ++ bits (size word) (value word))
+    by (rule wires_inside_append[OF wires_inside_append[OF divisor_inside]])
+  have divisor_settled: ∀i. i ∈ divisor ⇒
+      i < length ((((prefix ++ inner) ++ bits (size word) (value word)) ++ scaling) ++ subtraction)
+    by (rule wires_inside_append[OF wires_inside_append[OF divisor_candidate]])
+  obtain comparing where below_model:
+      realizes (((((prefix ++ inner) ++ bits (size word) (value word)) ++ scaling) ++ subtraction) ++
+        comparing) below
+    using less_wire_realizes[OF compared remainder_model remainder_inside divisor_settled]
+    by blast
+  let ?full = ((((prefix ++ inner) ++ bits (size word) (value word)) ++ scaling) ++ subtraction) ++
+    comparing
+  have frontier: length ?full = next_wire below
+      and below_forces: forces ?full (pending below)
+    using below_model
+    by (auto simp only: realizes.def)
+  have remainder_settled: ∀i. i ∈ wires remainder ⇒ i < length ?full
+    by (rule wires_inside_append[OF remainder_inside])
+  have candidate_settled: ∀i. i ∈ wires candidate ⇒
+      i < length ((((prefix ++ inner) ++ bits (size word) (value word)) ++ scaling) ++ subtraction)
+    by (rule wires_inside_append[OF wires_inside_append[OF candidate_inside]])
+  have ratio_inside: ∀i. i ∈ ratio ⇒ i < length ?full
+    using wires_inside_append[OF candidate_settled]
+    by (simp only: output)
+  have holds_result: ∀v. Partial.extends v (nth ?full) ⇒ ∀c. c ∈ pending result ⇒ Wire.holds v c
+  proof
+       fix v : ℕ → bool
+    assume assigned: Partial.extends v (nth ?full)
+    have below_holds: ∀c. c ∈ pending below ⇒ Wire.holds v c
+      using below_forces assigned
+      by (simp only: forces.def)
+    have product_assigned:
+        Partial.extends v (nth (((prefix ++ inner) ++ bits (size word) (value word)) ++ scaling))
+      by (rule Partial.extends_nth_append[OF Partial.extends_nth_append[OF assigned]])
+    have candidate_assigned: Partial.extends v (nth ((prefix ++ inner) ++ bits (size word) (value word)))
+      by (rule Partial.extends_nth_append[OF product_assigned])
+    have prefix_assigned: Partial.extends v (nth prefix)
+      by (rule Partial.extends_nth_append[OF Partial.extends_nth_append[OF candidate_assigned]])
+    have candidate_spelled: decode v (wires candidate) = word
+      using candidate_word candidate_assigned
+      by blast
+    have dividend_word: decode v dividend = decode (padded_nth False prefix) dividend
+      by (rule decode_extends[OF prefix_assigned dividend_inside])
+    have dividend_less: value (decode v dividend) < 2 ^ length dividend
+      using value_less[of (decode v dividend)]
+      by (simp only: size_decode)
+    have quotient_less: value (decode v dividend) div from_bits digits < 2 ^ length dividend
+      using div_le_self[of (value (decode v dividend)) (from_bits digits)] dividend_less
+      by omega
+    have quotient: value (decode v (wires candidate)) = value (decode v dividend) div from_bits digits
+      using quotient_less
+      by (simp add: candidate_spelled chosen dividend_word mod_less)
+    have divisor_known: value (decode v divisor) = from_bits digits
+      using divisor_value prefix_assigned
+      by blast
+    have forced: Wire.holds v (Wire.Constant (drop (length dividend) (wires product))
+          (replicate (length digits) False)) ∧
+        Wire.holds v (Wire.Constant [next_wire remainder - 1] [True]) ∧
+        Wire.holds v (Wire.Constant (wires below) [True])
+      by (rule literal_division_constants[OF fixed free scaled subtracted compared below_holds
+        divisor_known positive quotient])
+    show ∀c. c ∈ pending result ⇒ Wire.holds v c
+      using forced below_holds
+      by (simp add: returned)
+  qed
+  have realized: realizes ?full result
+    using frontier holds_result remainder_settled
+    by (simp add: returned realizes.def forces.def)
+  show ?thesis
+    using realized ratio_inside
+    by (witness (inner ++ bits (size word) (value word) ++ scaling ++ subtraction ++ comparing))
+      (simp only: append_assoc)
+qed
+
+/// A division by a literal keeps a compatible stack compatible: each constant
+/// has as many digits as wires.
+lemma literal_division_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: literal_division bounds dividend divisor digits state = Just (ratio, result)
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  obtain zero candidate product remainder below
+    where fixed: false_wire bounds state = Just zero
+      and free: free_block bounds (length dividend) zero = Just candidate
+      and scaled: scale_start bounds (next_wire state) 0
+        (wires candidate ++ replicate (length digits) (next_wire state)) digits candidate = Just product
+      and subtracted: join_subtraction bounds dividend
+        (with_output (take (length dividend) (wires product)) product) = Just remainder
+      and compared: less_wire bounds (wires remainder) divisor remainder = Just below
+      and returned: result = Translation (wires remainder)
+        (Wire.Constant (drop (length dividend) (wires product)) (replicate (length digits) False) #
+         Wire.Constant [next_wire remainder - 1] [True] #
+         Wire.Constant (wires below) [True] # pending below)
+        (next_wire below) (visited_nodes below)
+    using literal_division_parts[OF run]
+    by blast
+  have zero_compatible: ∀c. c ∈ pending zero ⇒ Wire.compatible c = True
+    by (rule false_wire_compatible[OF prior fixed])
+  have candidate_compatible: ∀c. c ∈ pending candidate ⇒ Wire.compatible c = True
+    using zero_compatible free
+    by (auto simp: free_block.def)
+  have candidate_width: length (wires candidate) = length dividend
+    using free
+    by (auto simp: free_block.def length_interval_list)
+  have product_width: length (wires product) = length dividend + length digits
+    using scale_start_width[OF scaled] candidate_width
+    by simp
+  have product_compatible: ∀c. c ∈ pending product ⇒ Wire.compatible c = True
+    by (rule scale_start_compatible[OF candidate_compatible scaled])
+  have low_compatible:
+      ∀c. c ∈ pending (with_output (take (length dividend) (wires product)) product) ⇒
+        Wire.compatible c = True
+    using product_compatible
+    by (simp add: with_output.def)
+  have remainder_compatible: ∀c. c ∈ pending remainder ⇒ Wire.compatible c = True
+    by (rule join_subtraction_compatible[OF low_compatible subtracted])
+  have below_compatible: ∀c. c ∈ pending below ⇒ Wire.compatible c = True
+    by (rule less_wire_compatible[OF remainder_compatible compared])
+  have below_single: length (wires below) = 1
+    by (rule less_wire_width[OF compared])
+  show ?thesis
+    using below_compatible below_single product_width
+    by (simp add: returned Wire.compatible.simps)
+qed
+
+/// The remainder from a known quotient.
+section Remainder from a quotient
+
+/// The remainder of a dividend by a literal whose quotient is already
+/// blasted: the dividend less the product of the quotient block and the
+/// literal's digits, least significant first. Once the quotient block spells
+/// the unsigned quotient, the product does not exceed the dividend, so the
+/// difference is the remainder, and no second divider is built.
+def literal_remainder : limits → list ℕ → list ℕ → list bool → translation → maybe translation where
+  literal_remainder bounds dividend ratio digits state =
+    Maybe.bind (scale_block bounds ratio digits state) (join_subtraction bounds dividend)
+
+/// A remainder from a quotient scales the quotient block by the digits and
+/// subtracts the product from the dividend.
+lemma literal_remainder_parts:
+  assumes run: literal_remainder bounds dividend ratio digits state = Just result
+    shows ∃product. scale_block bounds ratio digits state = Just product ∧
+      join_subtraction bounds dividend product = Just result
+using run
+by (auto simp: literal_remainder.def Maybe.bind_eq_just)
+
+/// A remainder from a quotient has the dividend's width.
+lemma literal_remainder_width:
+  assumes run: literal_remainder bounds dividend ratio digits state = Just result
+    shows length (wires result) = length dividend
+using literal_remainder_parts[OF run] join_subtraction_width
+by blast
+
+/// A remainder from a quotient keeps the constraints before it.
+lemma literal_remainder_prior_holds:
+  assumes run: literal_remainder bounds dividend ratio digits state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+proof -
+  obtain product where scaled: scale_block bounds ratio digits state = Just product
+                   and subtracted: join_subtraction bounds dividend product = Just result
+    using literal_remainder_parts[OF run]
+    by blast
+  show ?thesis
+    by (rule scale_block_prior_holds[OF scaled join_subtraction_prior_holds[OF subtracted holds]])
+qed
+
+/// Under an assignment satisfying a remainder from a quotient, its output
+/// spells the dividend less the product of the quotient and the digits.
+lemma literal_remainder_sound:
+  assumes run: literal_remainder bounds dividend ratio digits state = Just result
+      and holds: ∀c. c ∈ pending result ⇒ Wire.holds v c
+    shows decode v (wires result) = decode v dividend - decode v ratio ⋅ decode identity digits
+proof -
+  obtain product where scaled: scale_block bounds ratio digits state = Just product
+                   and subtracted: join_subtraction bounds dividend product = Just result
+    using literal_remainder_parts[OF run]
+    by blast
+  have product_holds: ∀c. c ∈ pending product ⇒ Wire.holds v c
+    by (rule join_subtraction_prior_holds[OF subtracted holds])
+  show ?thesis
+    using join_subtraction_sound[OF subtracted holds] scale_block_sound[OF scaled product_holds]
+    by simp
+qed
+
+/// A remainder from a quotient extends every assignment realising the
+/// translation before it, once the dividend and quotient blocks are
+/// assigned.
+lemma literal_remainder_realises:
+  assumes run: literal_remainder bounds dividend ratio digits state = Just result
+      and model: realizes prefix state
+      and dividend_inside: ∀i. i ∈ dividend ⇒ i < length prefix
+      and ratio_inside: ∀i. i ∈ ratio ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) result
+proof -
+  obtain product where scaled: scale_block bounds ratio digits state = Just product
+                   and subtracted: join_subtraction bounds dividend product = Just result
+    using literal_remainder_parts[OF run]
+    by blast
+  obtain more where product_model: realizes (prefix ++ more) product
+    using scale_block_realises[OF scaled model ratio_inside]
+    by blast
+  have dividend_later: ∀i. i ∈ dividend ⇒ i < length (prefix ++ more)
+    by (rule wires_inside_append[OF dividend_inside])
+  obtain rest where realized: realizes ((prefix ++ more) ++ rest) result
+    using join_subtraction_realizes[OF subtracted product_model dividend_later]
+    by blast
+  show ?thesis
+    using realized
+    by (witness (more ++ rest)) (simp only: append_assoc)
+qed
+
+/// The gates of a remainder from a quotient are compatible.
+lemma literal_remainder_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: literal_remainder bounds dividend ratio digits state = Just result
+    shows ∀c. c ∈ pending result ⇒ Wire.compatible c = True
+proof -
+  obtain product where scaled: scale_block bounds ratio digits state = Just product
+                   and subtracted: join_subtraction bounds dividend product = Just result
+    using literal_remainder_parts[OF run]
+    by blast
+  show ?thesis
+    by (rule join_subtraction_compatible[OF scale_block_compatible[OF prior scaled] subtracted])
+qed

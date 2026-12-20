@@ -1,0 +1,1357 @@
+/// The reasons of the trail literals and the clauses that cause them.
+///
+/// A literal whose reason is an arena reference `r ≥ 2` was propagated by
+/// the clause at `r`. That clause [propagates][`reason_propagates`] a code when it
+/// is a live clause of the arena, the code is one of its literals and every
+/// other literal fails; it [explains][`explains`] the trail literal at a
+/// position when it propagates that literal and the variables of its other
+/// literals were assigned at earlier positions. The reasons are
+/// [causal][`reasons_causal`] when the clause of every reason reference
+/// explains its literal. Decisions, root-level units and literals of a
+/// theory have reasons `0` and `1` and need no clause. Assigning an
+/// unassigned literal with a reason clause that propagates it keeps the
+/// reasons causal ([`reasons_causal_assign_at`]), as do opening a level,
+/// deciding and backtracking, which keeps exactly the literals before the
+/// start of the next level ([`reasons_causal_backtrack`]). A new arena keeps
+/// them causal when it [keeps][`reason_kept`] each reason clause live with
+/// its literal and no new literals ([`reasons_causal_with_arena`]): so do
+/// rewriting heuristic header words, allocating a clause, swapping two
+/// literals of a clause and marking as garbage a clause that is no reason.
+/// [Decisions come first][`decisions_first`] in their levels: every trail
+/// literal lies at or after the start of its level, and every literal after
+/// the start of a level above the root has a reason. Assigning a literal
+/// with a reason, or at the start of its level, opening a level, deciding
+/// and backtracking keep this ([`decisions_first_decide`]). The reasons are
+/// [levelled][`reasons_levelled`] when no other literal of the reason clause
+/// of a trail literal has a higher level. Assigning a code at a level no
+/// lower than those of the other literals of its reason clause keeps causal
+/// reasons levelled ([`reasons_levelled_assign_at`]); at the current level
+/// that always holds, since the other literals of a clause that propagates
+/// a code are assigned ([`propagates_levels`]). Opening a level, deciding
+/// and backtracking keep them levelled ([`reasons_levelled_decide`],
+/// [`reasons_levelled_backtrack`]), and so does a new arena that keeps each
+/// reason clause with no new literals ([`reasons_levelled_with_arena`]).
+/// Everything holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.State.Reasons where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Allocation as Allocation
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+import Logic.Propositional.SAT.CDCL.Arena.Slots as Slots
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Order.Linear
+
+/// Reason clauses.
+section Causality
+
+/// The clause at arena reference `r` propagates the code `l`: it is a live
+/// clause of the arena, `l` is one of its literals and every other literal
+/// fails.
+def reason_propagates : solver τ γ → ℕ → ℕ → prop where
+  reason_propagates s r l =
+    (r ∈ Layout.references (arena s) ∧ ¬lift (Arena.garbage (arena s) r) ∧
+     l ∈ Arena.literals (arena s) r ∧
+     (∀m. m ∈ Arena.literals (arena s) r ⇒ m ≠ l ⇒ value s m = Fails))
+
+/// The clause at `r` explains the trail literal at position `q`: it
+/// propagates that literal, and the variable of each of its other literals
+/// records an earlier position.
+def explains : solver τ γ → ℕ → ℕ → prop where
+  explains s r q =
+    (reason_propagates s r (trail_at s q) ∧
+     (∀m. m ∈ Arena.literals (arena s) r ⇒ m ≠ trail_at s q ⇒ position_of s (variable m) < q))
+
+/// The reasons are causal: the clause of every trail literal whose reason
+/// is an arena reference explains that literal.
+def reasons_causal : solver τ γ → prop where
+  reasons_causal s =
+    (∀q. q < assigned s ⇒ 2 ≤ reason_of s (variable (trail_at s q)) ⇒
+       explains s (reason_of s (variable (trail_at s q))) q)
+
+/// The engine without assignments has causal reasons.
+lemma reasons_causal_initial:
+  fixes o : options
+    and n i : ℕ
+    and t : τ
+  shows reasons_causal (initial o n i t : solver τ γ)
+by (simp add: reasons_causal.def initial.def)
+
+/// Whether the reasons are causal depends only on the values, the reasons,
+/// the positions, the trail and the arena.
+lemma reasons_causal_same:
+  assumes same: values t = values s ∧ reasons t = reasons s ∧ positions t = positions s ∧
+      trail t = trail s ∧ assigned t = assigned s ∧ arena t = arena s
+    shows reasons_causal t ⇔ reasons_causal s
+using same
+by (simp add: reasons_causal.def explains.def reason_propagates.def value.def reason_of.def
+      position_of.def trail_at.def)
+
+/// Assigning literals.
+section Assigning
+
+/// Assigning at a level keeps the arena and makes the literal hold and its
+/// complement fail.
+lemma assign_at_arena:
+  shows arena (assign_at s l r d) = arena s ∧
+    values (assign_at s l r d) = Array.set (Array.set (values s) l Holds) (complement l) Fails
+by (simp add: assign_at.def)
+
+/// Assigning an unassigned code keeps the value of every literal with a
+/// value.
+lemma value_assign_at_set:
+  assumes agree: values_agree s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and set: value s m ≠ Unassigned
+    shows value (assign_at s l r d) m = value s m
+proof -
+  have apart: variable m ≠ variable l
+    by (rule variable_apart_unassigned[OF agree code unset set])
+  have away: complement l ≠ m ∧ l ≠ m
+    using apart complement_code[of l]
+    by auto
+  show ?thesis
+    using assign_at_arena[of s l r d] away
+    by (simp add: value.def)
+qed
+
+/// Assigning an unassigned code keeps every clause propagating what it
+/// propagated.
+lemma propagates_assign_at:
+  assumes propagating: reason_propagates s c k
+      and agree: values_agree s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+    shows reason_propagates (assign_at s l r d) c k
+proof -
+  have kept: value (assign_at s l r d) m = Fails if failing: value s m = Fails for m
+    using value_assign_at_set[OF agree code unset, of m r d] failing
+    by simp
+  show ?thesis
+    using propagating kept assign_at_arena[of s l r d]
+    by (auto simp: reason_propagates.def)
+qed
+
+/// Assigning an unassigned code keeps every clause explaining the trail
+/// literal it explained.
+lemma explains_assign_at:
+  assumes explained: explains s c q
+      and below: q < assigned s
+      and agree: values_agree s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+    shows explains (assign_at s l r d) c q
+proof -
+  have fields: arena (assign_at s l r d) = arena s ∧
+      positions (assign_at s l r d) = Array.set (positions s) (variable l) (assigned s) ∧
+      trail (assign_at s l r d) = Array.set (trail s) (assigned s) l
+    by (simp add: assign_at.def)
+  have earlier: trail_at (assign_at s l r d) q = trail_at s q
+  proof -
+    have assigned s ≠ q
+      using below
+      by omega
+    then show ?thesis
+      using fields
+      by (simp add: trail_at.def)
+  qed
+  have old_propagating: reason_propagates s c (trail_at s q)
+    using explained
+    by (simp add: explains.def)
+  have propagating: reason_propagates (assign_at s l r d) c (trail_at s q)
+    by (rule propagates_assign_at[OF old_propagating agree code unset])
+  have placed: position_of (assign_at s l r d) (variable m) < q
+      if member: m ∈ Arena.literals (arena s) c and other: m ≠ trail_at s q for m
+  proof -
+    have failing: value s m = Fails
+      using explained member other
+      by (simp add: explains.def reason_propagates.def)
+    have apart: variable l ≠ variable m
+      using variable_apart_unassigned[OF agree code unset, of m] failing
+      by auto
+    have position_of s (variable m) < q
+      using explained member other
+      by (simp add: explains.def)
+    then show ?thesis
+      using apart fields
+      by (simp add: position_of.def)
+  qed
+  show ?thesis
+    using propagating placed earlier fields
+    by (simp add: explains.def)
+qed
+
+/// Assigning an unassigned code at any level, with no clause reason or with
+/// a reason clause that propagates it, keeps the reasons of a consistent
+/// trail with recorded levels causal.
+theorem reasons_causal_assign_at:
+  assumes causal: reasons_causal s
+      and recorded: levels_recorded s
+      and consistent: trail_consistent s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and reason: 2 ≤ r ⇒ reason_propagates s r l
+    shows reasons_causal (assign_at s l r d)
+proof -
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have small: variable l < variables s
+    using code_below[OF code]
+    by simp
+  have sizes: Array.length (reasons s) = variables s ∧ Array.length (positions s) = variables s
+    using recorded
+    by (simp add: levels_recorded.def)
+  have room: assigned s < Array.length (trail s)
+    by (rule trail_room[OF consistent code unset])
+  have fields: reasons (assign_at s l r d) = Array.set (reasons s) (variable l) r ∧
+      positions (assign_at s l r d) = Array.set (positions s) (variable l) (assigned s) ∧
+      trail (assign_at s l r d) = Array.set (trail s) (assigned s) l ∧
+      assigned (assign_at s l r d) = Suc (assigned s)
+    by (simp add: assign_at.def)
+  have at_end: trail_at (assign_at s l r d) (assigned s) = l
+    using fields room
+    by (simp add: trail_at.def)
+  have own: reason_of (assign_at s l r d) (variable l) = r
+    using fields sizes small
+    by (simp add: reason_of.def)
+  have earlier: trail_at (assign_at s l r d) q = trail_at s q if below: q < assigned s for q
+  proof -
+    have assigned s ≠ q
+      using below
+      by omega
+    then show ?thesis
+      using fields
+      by (simp add: trail_at.def)
+  qed
+  have old: explains (assign_at s l r d) (reason_of (assign_at s l r d)
+      (variable (trail_at (assign_at s l r d) q))) q
+      if below: q < assigned s and caused: 2 ≤ reason_of (assign_at s l r d)
+        (variable (trail_at (assign_at s l r d) q)) for q
+  proof -
+    have apart: variable l ≠ variable (trail_at s q)
+      using trail_variable_unassigned[OF consistent below unset]
+      by auto
+    have same_reason: reason_of (assign_at s l r d) (variable (trail_at (assign_at s l r d) q)) =
+        reason_of s (variable (trail_at s q))
+      using earlier[OF below] apart fields
+      by (simp add: reason_of.def)
+    have explained: explains s (reason_of s (variable (trail_at s q))) q
+      using causal below caused same_reason
+      by (simp add: reasons_causal.def)
+    show ?thesis
+      using explains_assign_at[OF explained below agree code unset, of r d] same_reason
+      by simp
+  qed
+  have new: explains (assign_at s l r d) r (assigned s) if caused: 2 ≤ r
+  proof -
+    have propagating: reason_propagates s r l
+      by (rule reason[OF caused])
+    have propagated: reason_propagates (assign_at s l r d) r l
+      by (rule propagates_assign_at[OF propagating agree code unset])
+    have placed: position_of (assign_at s l r d) (variable m) < assigned s
+        if member: m ∈ Arena.literals (arena (assign_at s l r d)) r and other: m ≠ l for m
+    proof -
+      have failing: value s m = Fails
+        using propagating member other assign_at_arena[of s l r d]
+        by (simp add: reason_propagates.def)
+      have set: value s m ≠ Unassigned
+        using failing
+        by simp
+      have apart: variable l ≠ variable m
+        using variable_apart_unassigned[OF agree code unset set]
+        by auto
+      have position_of s (variable m) < assigned s
+        using position_assigned[OF recorded consistent set]
+        by simp
+      then show ?thesis
+        using apart fields
+        by (simp add: position_of.def)
+    qed
+    show ?thesis
+      using propagated placed at_end
+      by (simp add: explains.def)
+  qed
+  have every: explains (assign_at s l r d) (reason_of (assign_at s l r d)
+      (variable (trail_at (assign_at s l r d) q))) q
+      if below: q < Suc (assigned s) and caused: 2 ≤ reason_of (assign_at s l r d)
+        (variable (trail_at (assign_at s l r d) q)) for q
+  proof (cases (q = assigned s))
+    case True
+    then show ?thesis
+      using new at_end own caused
+      by simp
+  next
+    case False
+    have older: q < assigned s
+      using below False
+      by omega
+    show ?thesis
+      by (rule old[OF older caused])
+  qed
+  show ?thesis
+    using every fields
+    by (simp add: reasons_causal.def)
+qed
+
+/// Opening and deciding.
+section Deciding
+
+/// Opening a level keeps the reasons, the positions and the arena.
+lemma open_level_reasons:
+  shows reasons (open_level s) = reasons s ∧ positions (open_level s) = positions s ∧
+    arena (open_level s) = arena s
+by (simp add: open_level.def)
+
+/// Opening a level keeps the reasons causal.
+lemma reasons_causal_open_level:
+  assumes causal: reasons_causal s
+    shows reasons_causal (open_level s)
+using causal reasons_causal_same[of (open_level s) s] open_level_fields[of s]
+  open_level_reasons[of s]
+by simp
+
+/// Deciding a literal leaves the arena as assigning it at a newly opened
+/// level does.
+lemma decide_arena:
+  shows arena (decide_literal s l) = arena (assign (open_level s) l 0)
+by (simp add: decide_literal.def)
+
+/// Deciding an unassigned literal with room on the control stack keeps the
+/// reasons causal.
+theorem reasons_causal_decide:
+  assumes causal: reasons_causal s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and consistent: trail_consistent s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and room: Suc (level s) < Array.length (control s)
+    shows reasons_causal (decide_literal s l)
+proof -
+  have opened: values (open_level s) = values s ∧ variables (open_level s) = variables s
+    by (simp add: open_level_fields)
+  have causal_opened: reasons_causal (open_level s)
+    by (rule reasons_causal_open_level[OF causal])
+  have recorded_opened: levels_recorded (open_level s)
+    by (rule levels_recorded_open_level[OF recorded ordered room])
+  have consistent_opened: trail_consistent (open_level s)
+    using views_open_level[of s] consistent
+    by simp
+  have code_opened: l < variables (open_level s) + variables (open_level s)
+    using code opened
+    by simp
+  have unset_opened: value (open_level s) l = Unassigned
+    using unset opened
+    by (simp add: value.def)
+  have decision: (2 : ℕ) ≤ 0 ⇒ reason_propagates (open_level s) 0 l
+    by simp
+  have assigned_causal: reasons_causal (assign_at (open_level s) l 0 (level (open_level s)))
+    by (rule reasons_causal_assign_at[OF causal_opened recorded_opened consistent_opened code_opened
+        unset_opened decision])
+  have same: values (decide_literal s l) = values (assign (open_level s) l 0) ∧
+      reasons (decide_literal s l) = reasons (assign (open_level s) l 0) ∧
+      positions (decide_literal s l) = positions (assign (open_level s) l 0) ∧
+      trail (decide_literal s l) = trail (assign (open_level s) l 0) ∧
+      assigned (decide_literal s l) = assigned (assign (open_level s) l 0) ∧
+      arena (decide_literal s l) = arena (assign (open_level s) l 0)
+    using decide_fields[of s l] decide_records[of s l] decide_arena[of s l]
+    by simp
+  show ?thesis
+    using reasons_causal_same[OF same] assigned_causal
+    by (simp add: assign.def)
+qed
+
+/// Backtracking.
+section Backtracking
+
+/// Backtracking keeps the arena.
+lemma backtrack_arena:
+  shows arena (backtrack s k) = arena s
+by (cases (Mode.stable (mode s))) (auto simp: backtrack.def)
+
+/// Backtracking keeps the reasons causal: the literals it keeps lie before
+/// the start of the next level, and so do the literals that their reason
+/// clauses falsify, which keep their values.
+theorem reasons_causal_backtrack:
+  assumes causal: reasons_causal s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+    shows reasons_causal (backtrack s k)
+proof (cases (k < level s))
+  case False
+  have level s ≤ k
+    using False
+    by omega
+  then show ?thesis
+    using causal backtrack_above
+    by simp
+next
+  case True
+  have records: reasons (backtrack s k) = reasons s ∧ positions (backtrack s k) = positions s
+    using backtrack_records[OF True]
+    by simp
+  have fields: trail (backtrack s k) = trail s ∧ assigned (backtrack s k) = level_start s (Suc k)
+    using backtrack_fields[OF True]
+    by simp
+  have started: level_start s (Suc k) ≤ assigned s
+  proof -
+    have Suc k ≤ level s
+      using True
+      by omega
+    then show ?thesis
+      by (rule level_start_assigned[OF ordered])
+  qed
+  have read: reason_of (backtrack s k) v = reason_of s v ∧
+      position_of (backtrack s k) v = position_of s v for v
+    using records
+    by (simp add: reason_of.def position_of.def)
+  have read_trail: trail_at (backtrack s k) q = trail_at s q for q
+    using fields
+    by (simp add: trail_at.def)
+  have kept_value: value (backtrack s k) m = value s m
+      if earlier: position_of s (variable m) < level_start s (Suc k) for m
+  proof -
+    have apart: variable m ≠ variable (trail_at s q)
+        if after: level_start s (Suc k) ≤ q and before: q < assigned s for q
+    proof
+      assume same: variable m = variable (trail_at s q)
+      have position_of s (variable (trail_at s q)) = q
+        using recorded before
+        by (simp add: levels_recorded.def)
+      then have q < level_start s (Suc k)
+        using earlier same
+        by simp
+      then show ⊥
+        using after
+        by omega
+    qed
+    show ?thesis
+      using value_backtrack_kept[OF True started] apart
+      by auto
+  qed
+  have explained_after: explains (backtrack s k) c q
+      if explained: explains s c q and cut: q < level_start s (Suc k) for c q
+  proof -
+    have placed: value (backtrack s k) m = Fails ∧ position_of (backtrack s k) (variable m) < q
+        if member: m ∈ Arena.literals (arena s) c and other: m ≠ trail_at s q for m
+    proof -
+      have old: value s m = Fails ∧ position_of s (variable m) < q
+        using explained member other
+        by (simp add: explains.def reason_propagates.def)
+      have position_of s (variable m) < level_start s (Suc k)
+        using old cut
+        by omega
+      then show ?thesis
+        using kept_value old read
+        by simp
+    qed
+    show ?thesis
+      using explained placed read_trail backtrack_arena[of s k]
+      by (auto simp: explains.def reason_propagates.def)
+  qed
+  have every: explains (backtrack s k) (reason_of (backtrack s k)
+      (variable (trail_at (backtrack s k) q))) q
+      if cut: q < level_start s (Suc k) and caused: 2 ≤ reason_of (backtrack s k)
+        (variable (trail_at (backtrack s k) q)) for q
+  proof -
+    have older: q < assigned s
+      using cut started
+      by omega
+    have explained: explains s (reason_of s (variable (trail_at s q))) q
+      using causal older caused read read_trail
+      by (simp add: reasons_causal.def)
+    show ?thesis
+      using explained_after[OF explained cut] read read_trail
+      by simp
+  qed
+  show ?thesis
+    using every fields
+    by (simp add: reasons_causal.def)
+qed
+
+/// Changing the arena.
+section Arena changes
+
+/// The arena `b` keeps the clause at `r` of the arena `a` as a reason for
+/// `l`: the clause is live in `b`, holds `l` there, and has no literals there
+/// that it did not have in `a`.
+def reason_kept : Arena.arena → Arena.arena → ℕ → ℕ → prop where
+  reason_kept a b r l =
+    (r ∈ Layout.references b ∧ ¬lift (Arena.garbage b r) ∧ l ∈ Arena.literals b r ∧
+     (∀m. m ∈ Arena.literals b r ⇒ m ∈ Arena.literals a r))
+
+/// A clause kept as the reason for the trail literal it explains still
+/// explains it in the new arena.
+lemma explains_with_arena:
+  assumes explained: explains s r q
+      and kept: reason_kept (arena s) b r (trail_at s q)
+    shows explains (with_arena b s) r q
+using explained kept
+by (auto simp: explains.def reason_propagates.def reason_kept.def value.def position_of.def
+      trail_at.def)
+
+/// A new arena that keeps the reason clause of every trail literal propagated
+/// by a clause keeps the reasons causal.
+theorem reasons_causal_with_arena:
+  assumes causal: reasons_causal s
+      and kept: ∀q. q < assigned s ⇒ 2 ≤ reason_of s (variable (trail_at s q)) ⇒
+        reason_kept (arena s) b (reason_of s (variable (trail_at s q))) (trail_at s q)
+    shows reasons_causal (with_arena b s)
+proof -
+  have every: explains (with_arena b s) (reason_of s (variable (trail_at s q))) q
+      if below: q < assigned s and caused: 2 ≤ reason_of s (variable (trail_at s q)) for q
+  proof -
+    have explained: explains s (reason_of s (variable (trail_at s q))) q
+      using causal below caused
+      by (simp add: reasons_causal.def)
+    show ?thesis
+      using explains_with_arena[OF explained] kept below caused
+      by simp
+  qed
+  show ?thesis
+    using every
+    by (simp add: reasons_causal.def reason_of.def trail_at.def)
+qed
+
+/// With causal reasons, the reason clause of a trail literal propagated by a
+/// clause is a live clause holding it.
+lemma reason_clause_live:
+  assumes causal: reasons_causal s
+      and below: q < assigned s
+      and caused: 2 ≤ reason_of s (variable (trail_at s q))
+    shows reason_of s (variable (trail_at s q)) ∈ Layout.references (arena s) ∧
+      ¬lift (Arena.garbage (arena s) (reason_of s (variable (trail_at s q)))) ∧
+      trail_at s q ∈ Arena.literals (arena s) (reason_of s (variable (trail_at s q)))
+using causal below caused
+by (simp add: reasons_causal.def explains.def reason_propagates.def)
+
+/// An arena keeps each of its live clauses as a reason for its literals.
+lemma reason_kept_self:
+  assumes listed: r ∈ Layout.references a
+      and alive: ¬lift (Arena.garbage a r)
+      and member: l ∈ Arena.literals a r
+    shows reason_kept a a r l
+using listed alive member
+by (simp add: reason_kept.def)
+
+/// Keeping a reason clause composes.
+lemma reason_kept_transitive:
+  assumes first: reason_kept a b r l
+      and second: reason_kept b c r l
+    shows reason_kept a c r l
+using first second
+by (simp add: reason_kept.def)
+
+/// An arena with the same clauses keeps every live clause as a reason for
+/// its literals.
+lemma reason_kept_same_clauses:
+  assumes same: Headers.same_clauses a b
+      and listed: r ∈ Layout.references a
+      and alive: ¬lift (Arena.garbage a r)
+      and member: l ∈ Arena.literals a r
+    shows reason_kept a b r l
+using same listed alive member
+by (simp add: Headers.same_clauses.def reason_kept.def)
+
+/// An arena with the same clauses, such as one with rewritten glue, use
+/// counts or search positions, keeps the reasons causal.
+theorem reasons_causal_same_clauses:
+  assumes causal: reasons_causal s
+      and same: Headers.same_clauses (arena s) b
+    shows reasons_causal (with_arena b s)
+proof -
+  have kept: reason_kept (arena s) b (reason_of s (variable (trail_at s q))) (trail_at s q)
+      if below: q < assigned s and caused: 2 ≤ reason_of s (variable (trail_at s q)) for q
+    using reason_clause_live[OF causal below caused] reason_kept_same_clauses[OF same]
+    by simp
+  show ?thesis
+    using reasons_causal_with_arena[OF causal] kept
+    by simp
+qed
+
+/// Allocating a clause in a well-formed arena keeps every live clause as a
+/// reason for its literals.
+lemma reason_kept_allocate:
+  assumes formed: Layout.well_formed a
+      and allocated: Arena.allocate a i e g ls = (b, c)
+      and listed: r ∈ Layout.references a
+      and alive: ¬lift (Arena.garbage a r)
+      and member: l ∈ Arena.literals a r
+    shows reason_kept a b r l
+proof -
+  have old: Arena.flags b r = Arena.flags a r ∧ Arena.literals b r = Arena.literals a r
+    using Allocation.allocate_old[OF formed allocated listed]
+    by simp
+  have references: Layout.references b = Layout.references a ++ [c]
+    using Allocation.well_formed_allocate[OF formed allocated]
+    by simp
+  show ?thesis
+    using old references listed alive member
+    by (simp add: reason_kept.def Arena.garbage.def)
+qed
+
+/// Allocating a clause in a well-formed arena keeps the reasons causal.
+theorem reasons_causal_allocate:
+  assumes causal: reasons_causal s
+      and formed: Layout.well_formed (arena s)
+      and allocated: Arena.allocate (arena s) i e g ls = (b, c)
+    shows reasons_causal (with_arena b s)
+proof -
+  have kept: reason_kept (arena s) b (reason_of s (variable (trail_at s q))) (trail_at s q)
+      if below: q < assigned s and caused: 2 ≤ reason_of s (variable (trail_at s q)) for q
+    using reason_clause_live[OF causal below caused] reason_kept_allocate[OF formed allocated]
+    by simp
+  show ?thesis
+    using reasons_causal_with_arena[OF causal] kept
+    by simp
+qed
+
+/// Swapping two literals of a clause of a well-formed arena keeps every live
+/// clause as a reason for its literals: the swapped clause keeps its
+/// literals in another order.
+lemma reason_kept_swap:
+  assumes formed: Layout.well_formed a
+      and swapped: c ∈ Layout.references a
+      and left: i < Arena.size a c
+      and right: j < Arena.size a c
+      and listed: r ∈ Layout.references a
+      and alive: ¬lift (Arena.garbage a r)
+      and member: l ∈ Arena.literals a r
+    shows reason_kept a (Arena.swap a c i j) r l
+proof -
+  have kept: Layout.references (Arena.swap a c i j) = Layout.references a ∧
+      Arena.flags (Arena.swap a c i j) r = Arena.flags a r ∧
+      (r ≠ c ⇒ Arena.literals (Arena.swap a c i j) r = Arena.literals a r)
+    using Slots.swap_keeps[OF formed swapped left right listed]
+    by simp
+  have same_members: m ∈ Arena.literals (Arena.swap a c i j) r ⇔ m ∈ Arena.literals a r for m
+  proof (cases (r = c))
+    case True
+    have Permutation.permutation (Arena.literals (Arena.swap a c i j) c) (Arena.literals a c)
+      by (rule Slots.permutation_literals_swap[OF formed swapped left right])
+    then show ?thesis
+      using True Permutation.member
+      by auto
+  next
+    case False
+    then show ?thesis
+      using kept
+      by simp
+  qed
+  show ?thesis
+    using kept same_members listed alive member
+    by (simp add: reason_kept.def Arena.garbage.def)
+qed
+
+/// Swapping two literals of a clause of a well-formed arena keeps the
+/// reasons causal.
+theorem reasons_causal_swap:
+  assumes causal: reasons_causal s
+      and formed: Layout.well_formed (arena s)
+      and swapped: c ∈ Layout.references (arena s)
+      and left: i < Arena.size (arena s) c
+      and right: j < Arena.size (arena s) c
+    shows reasons_causal (with_arena (Arena.swap (arena s) c i j) s)
+proof -
+  have kept: reason_kept (arena s) (Arena.swap (arena s) c i j)
+      (reason_of s (variable (trail_at s q))) (trail_at s q)
+      if below: q < assigned s and caused: 2 ≤ reason_of s (variable (trail_at s q)) for q
+    using reason_clause_live[OF causal below caused]
+      reason_kept_swap[OF formed swapped left right]
+    by simp
+  show ?thesis
+    using reasons_causal_with_arena[OF causal] kept
+    by simp
+qed
+
+/// Marking a clause of a well-formed arena as garbage keeps every other live
+/// clause as a reason for its literals.
+lemma reason_kept_mark_garbage:
+  assumes formed: Layout.well_formed a
+      and marked: c ∈ Layout.references a
+      and listed: r ∈ Layout.references a
+      and apart: r ≠ c
+      and alive: ¬lift (Arena.garbage a r)
+      and member: l ∈ Arena.literals a r
+    shows reason_kept a (Arena.mark_garbage a c) r l
+using Headers.mark_garbage_keeps[OF formed marked listed]
+  Headers.garbage_mark_garbage[OF formed marked listed] apart alive member listed
+by (simp add: reason_kept.def)
+
+/// Marking as garbage a clause of a well-formed arena that is the reason of
+/// no trail literal keeps the reasons causal.
+theorem reasons_causal_mark_garbage:
+  assumes causal: reasons_causal s
+      and formed: Layout.well_formed (arena s)
+      and marked: c ∈ Layout.references (arena s)
+      and unlocked: ∀q. q < assigned s ⇒ reason_of s (variable (trail_at s q)) ≠ c
+    shows reasons_causal (with_arena (Arena.mark_garbage (arena s) c) s)
+proof -
+  have kept: reason_kept (arena s) (Arena.mark_garbage (arena s) c)
+      (reason_of s (variable (trail_at s q))) (trail_at s q)
+      if below: q < assigned s and caused: 2 ≤ reason_of s (variable (trail_at s q)) for q
+  proof -
+    have apart: reason_of s (variable (trail_at s q)) ≠ c
+      using unlocked below
+      by simp
+    have live: reason_of s (variable (trail_at s q)) ∈ Layout.references (arena s) ∧
+        ¬lift (Arena.garbage (arena s) (reason_of s (variable (trail_at s q)))) ∧
+        trail_at s q ∈ Arena.literals (arena s) (reason_of s (variable (trail_at s q)))
+      by (rule reason_clause_live[OF causal below caused])
+    show ?thesis
+      using live apart
+        reason_kept_mark_garbage[OF formed marked, of (reason_of s (variable (trail_at s q)))]
+      by simp
+  qed
+  show ?thesis
+    using reasons_causal_with_arena[OF causal] kept
+    by simp
+qed
+
+/// Decisions at the start of their levels.
+section Decisions
+
+/// Decisions come first in their levels: every trail literal lies at or
+/// after the start of its level, and every trail literal after the start of
+/// a level above the root has a reason, so a literal without one above the
+/// root is the decision that begins its level.
+def decisions_first : solver τ γ → prop where
+  decisions_first s =
+    (∀q. q < assigned s ⇒
+       level_start s (level_of s (variable (trail_at s q))) ≤ q ∧
+       (0 < level_of s (variable (trail_at s q)) ⇒
+          level_start s (level_of s (variable (trail_at s q))) < q ⇒
+          reason_of s (variable (trail_at s q)) ≠ 0))
+
+/// Whether decisions come first depends only on the levels, the reasons, the
+/// trail and the control stack.
+lemma decisions_first_same:
+  assumes same: levels t = levels s ∧ reasons t = reasons s ∧ trail t = trail s ∧
+      assigned t = assigned s ∧ control t = control s
+    shows decisions_first t ⇔ decisions_first s
+using same
+by (simp add: decisions_first.def level_of.def reason_of.def trail_at.def level_start.def)
+
+/// In the engine without assignments, decisions come first.
+lemma decisions_first_initial:
+  fixes o : options
+    and n i : ℕ
+    and t : τ
+  shows decisions_first (initial o n i t : solver τ γ)
+by (simp add: decisions_first.def initial.def)
+
+/// Assigning an unassigned literal at a level no higher than the current
+/// one, with a reason unless it begins that level, keeps decisions first.
+theorem decisions_first_assign_at:
+  assumes first: decisions_first s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and consistent: trail_consistent s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and low: d ≤ level s
+      and decision: 0 < d ⇒ level_start s d < assigned s ⇒ r ≠ 0
+    shows decisions_first (assign_at s l r d)
+proof -
+  have small: variable l < variables s
+    using code_below[OF code]
+    by simp
+  have sizes: Array.length (levels s) = variables s ∧ Array.length (reasons s) = variables s
+    using recorded
+    by (simp add: levels_recorded.def)
+  have room: assigned s < Array.length (trail s)
+    by (rule trail_room[OF consistent code unset])
+  have fields: levels (assign_at s l r d) = Array.set (levels s) (variable l) d ∧
+      reasons (assign_at s l r d) = Array.set (reasons s) (variable l) r ∧
+      trail (assign_at s l r d) = Array.set (trail s) (assigned s) l ∧
+      assigned (assign_at s l r d) = Suc (assigned s)
+    by (simp add: assign_at.def)
+  have starts: level_start (assign_at s l r d) j = level_start s j for j
+    using assign_at_levels[of s l r d]
+    by (simp add: level_start.def)
+  have at_end: trail_at (assign_at s l r d) (assigned s) = l
+    using fields room
+    by (simp add: trail_at.def)
+  have own: level_of (assign_at s l r d) (variable l) = d ∧
+      reason_of (assign_at s l r d) (variable l) = r
+    using fields sizes small
+    by (simp add: level_of.def reason_of.def)
+  have begun: level_start s d ≤ assigned s
+    by (rule level_start_assigned[OF ordered low])
+  have old: level_start s (level_of s (variable (trail_at s q))) ≤ q ∧
+      (0 < level_of s (variable (trail_at s q)) ⇒
+        level_start s (level_of s (variable (trail_at s q))) < q ⇒
+        reason_of s (variable (trail_at s q)) ≠ 0) if below: q < assigned s for q
+    using first below
+    by (simp add: decisions_first.def)
+  have earlier: trail_at (assign_at s l r d) q = trail_at s q ∧
+      level_of (assign_at s l r d) (variable (trail_at s q)) =
+        level_of s (variable (trail_at s q)) ∧
+      reason_of (assign_at s l r d) (variable (trail_at s q)) =
+        reason_of s (variable (trail_at s q))
+      if below: q < assigned s for q
+  proof -
+    have apart: assigned s ≠ q ∧ variable l ≠ variable (trail_at s q)
+      using below trail_variable_unassigned[OF consistent below unset]
+      by auto
+    then show ?thesis
+      using fields
+      by (simp add: trail_at.def level_of.def reason_of.def)
+  qed
+  have every: level_start (assign_at s l r d)
+        (level_of (assign_at s l r d) (variable (trail_at (assign_at s l r d) q))) ≤ q ∧
+      (0 < level_of (assign_at s l r d) (variable (trail_at (assign_at s l r d) q)) ⇒
+        level_start (assign_at s l r d)
+          (level_of (assign_at s l r d) (variable (trail_at (assign_at s l r d) q))) < q ⇒
+        reason_of (assign_at s l r d) (variable (trail_at (assign_at s l r d) q)) ≠ 0)
+      if below: q < Suc (assigned s) for q
+  proof (cases (q = assigned s))
+    case True
+    then show ?thesis
+      using at_end own starts begun decision
+      by simp
+  next
+    case False
+    have older: q < assigned s
+      using below False
+      by omega
+    show ?thesis
+      using old[OF older] earlier[OF older] starts
+      by simp
+  qed
+  show ?thesis
+    using every fields
+    by (simp add: decisions_first.def)
+qed
+
+/// Opening a level with room on the control stack keeps decisions first.
+lemma decisions_first_open_level:
+  assumes first: decisions_first s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and room: Suc (level s) < Array.length (control s)
+    shows decisions_first (open_level s)
+proof -
+  have records: levels (open_level s) = levels s ∧ reasons (open_level s) = reasons s ∧
+      trail (open_level s) = trail s ∧ assigned (open_level s) = assigned s
+    by (simp add: open_level.def)
+  have read: level_of (open_level s) v = level_of s v ∧ reason_of (open_level s) v = reason_of s v
+      for v
+    using records
+    by (simp add: level_of.def reason_of.def)
+  have read_trail: trail_at (open_level s) q = trail_at s q for q
+    using records
+    by (simp add: trail_at.def)
+  have starts: ∀k. k ≤ level s ⇒ level_start (open_level s) k = level_start s k
+    using levels_ordered_open_level[OF ordered room]
+    by simp
+  have every: level_start (open_level s) (level_of s (variable (trail_at s q))) ≤ q ∧
+      (0 < level_of s (variable (trail_at s q)) ⇒
+        level_start (open_level s) (level_of s (variable (trail_at s q))) < q ⇒
+        reason_of s (variable (trail_at s q)) ≠ 0) if below: q < assigned s for q
+  proof -
+    have low: level_of s (variable (trail_at s q)) ≤ level s
+      using recorded below
+      by (simp add: levels_recorded.def)
+    have level_start s (level_of s (variable (trail_at s q))) ≤ q ∧
+        (0 < level_of s (variable (trail_at s q)) ⇒
+          level_start s (level_of s (variable (trail_at s q))) < q ⇒
+          reason_of s (variable (trail_at s q)) ≠ 0)
+      using first below
+      by (simp add: decisions_first.def)
+    then show ?thesis
+      using starts low
+      by simp
+  qed
+  show ?thesis
+    using every records read read_trail
+    by (simp add: decisions_first.def)
+qed
+
+/// Deciding an unassigned literal with room on the control stack keeps
+/// decisions first: the decision begins the new level.
+theorem decisions_first_decide:
+  assumes first: decisions_first s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and consistent: trail_consistent s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and room: Suc (level s) < Array.length (control s)
+    shows decisions_first (decide_literal s l)
+proof -
+  have opened: values (open_level s) = values s ∧ variables (open_level s) = variables s ∧
+      assigned (open_level s) = assigned s ∧ level (open_level s) = Suc (level s)
+    by (simp add: open_level_fields)
+  have first_opened: decisions_first (open_level s)
+    by (rule decisions_first_open_level[OF first recorded ordered room])
+  have recorded_opened: levels_recorded (open_level s)
+    by (rule levels_recorded_open_level[OF recorded ordered room])
+  have levels_opened: levels_ordered (open_level s) ∧
+      level_start (open_level s) (Suc (level s)) = assigned s
+    using levels_ordered_open_level[OF ordered room]
+    by simp
+  have ordered_opened: levels_ordered (open_level s)
+    using levels_opened
+    by simp
+  have consistent_opened: trail_consistent (open_level s)
+    using views_open_level[of s] consistent
+    by simp
+  have code_opened: l < variables (open_level s) + variables (open_level s)
+    using code opened
+    by simp
+  have unset_opened: value (open_level s) l = Unassigned
+    using unset opened
+    by (simp add: value.def)
+  have current: level (open_level s) ≤ level (open_level s)
+    by simp
+  have decision: 0 < level (open_level s) ⇒
+      level_start (open_level s) (level (open_level s)) < assigned (open_level s) ⇒ (0 : ℕ) ≠ 0
+    using levels_opened opened
+    by simp
+  have assigned_first: decisions_first (assign_at (open_level s) l 0 (level (open_level s)))
+    by (rule decisions_first_assign_at[OF first_opened recorded_opened ordered_opened
+        consistent_opened code_opened unset_opened current decision])
+  have same: levels (decide_literal s l) = levels (assign (open_level s) l 0) ∧
+      reasons (decide_literal s l) = reasons (assign (open_level s) l 0) ∧
+      trail (decide_literal s l) = trail (assign (open_level s) l 0) ∧
+      assigned (decide_literal s l) = assigned (assign (open_level s) l 0) ∧
+      control (decide_literal s l) = control (assign (open_level s) l 0)
+    using decide_fields[of s l] decide_records[of s l]
+    by simp
+  show ?thesis
+    using decisions_first_same[OF same] assigned_first
+    by (simp add: assign.def)
+qed
+
+/// Backtracking keeps decisions first.
+theorem decisions_first_backtrack:
+  assumes first: decisions_first s
+      and ordered: levels_ordered s
+    shows decisions_first (backtrack s k)
+proof (cases (k < level s))
+  case False
+  have level s ≤ k
+    using False
+    by omega
+  then show ?thesis
+    using first backtrack_above
+    by simp
+next
+  case True
+  have records: levels (backtrack s k) = levels s ∧ reasons (backtrack s k) = reasons s
+    using backtrack_records[OF True]
+    by simp
+  have fields: trail (backtrack s k) = trail s ∧ assigned (backtrack s k) = level_start s (Suc k)
+    using backtrack_fields[OF True]
+    by simp
+  have levels: control (backtrack s k) = control s
+    using backtrack_levels[OF True]
+    by simp
+  have started: level_start s (Suc k) ≤ assigned s
+  proof -
+    have Suc k ≤ level s
+      using True
+      by omega
+    then show ?thesis
+      by (rule level_start_assigned[OF ordered])
+  qed
+  have every: level_start s (level_of s (variable (trail_at s q))) ≤ q ∧
+      (0 < level_of s (variable (trail_at s q)) ⇒
+        level_start s (level_of s (variable (trail_at s q))) < q ⇒
+        reason_of s (variable (trail_at s q)) ≠ 0) if cut: q < level_start s (Suc k) for q
+  proof -
+    have q < assigned s
+      using cut started
+      by omega
+    then show ?thesis
+      using first
+      by (simp add: decisions_first.def)
+  qed
+  show ?thesis
+    using every records fields levels
+    by (simp add: decisions_first.def level_of.def reason_of.def trail_at.def level_start.def)
+qed
+
+/// Levels of reason clauses.
+section Levelled reasons
+
+/// The reasons are levelled: no literal of the reason clause of a trail
+/// literal, other than that literal, has a higher level, so returning to a
+/// level keeps every other literal of the reason of a trail literal of that
+/// level or below assigned.
+def reasons_levelled : solver τ γ → prop where
+  reasons_levelled s =
+    (∀q. q < assigned s ⇒ 2 ≤ reason_of s (variable (trail_at s q)) ⇒
+       (∀m. m ∈ Arena.literals (arena s) (reason_of s (variable (trail_at s q))) ⇒
+          m ≠ trail_at s q ⇒ level_of s (variable m) ≤ level_of s (variable (trail_at s q))))
+
+/// The engine without assignments has levelled reasons.
+lemma reasons_levelled_initial:
+  fixes o : options
+    and n i : ℕ
+    and t : τ
+  shows reasons_levelled (initial o n i t : solver τ γ)
+by (simp add: reasons_levelled.def initial.def)
+
+/// Whether the reasons are levelled depends only on the levels, the
+/// reasons, the trail and the arena.
+lemma reasons_levelled_same:
+  assumes same: levels t = levels s ∧ reasons t = reasons s ∧ trail t = trail s ∧
+      assigned t = assigned s ∧ arena t = arena s
+    shows reasons_levelled t ⇔ reasons_levelled s
+using same
+by (simp add: reasons_levelled.def level_of.def reason_of.def trail_at.def)
+
+/// Another literal of the reason clause of a trail literal has no higher
+/// level when the reasons are levelled.
+lemma reason_levels:
+  assumes levelled: reasons_levelled s
+      and below: q < assigned s
+      and caused: 2 ≤ reason_of s (variable (trail_at s q))
+      and member: m ∈ Arena.literals (arena s) (reason_of s (variable (trail_at s q)))
+      and other: m ≠ trail_at s q
+    shows level_of s (variable m) ≤ level_of s (variable (trail_at s q))
+using levelled below caused member other
+by (auto simp: reasons_levelled.def)
+
+/// The other literals of a clause that propagates a code fail, so their
+/// variables lie on the trail, with levels no higher than the current one.
+lemma propagates_levels:
+  assumes propagating: reason_propagates s r l
+      and recorded: levels_recorded s
+      and consistent: trail_consistent s
+      and member: m ∈ Arena.literals (arena s) r
+      and other: m ≠ l
+    shows level_of s (variable m) ≤ level s
+proof -
+  have set: value s m ≠ Unassigned
+    using propagating member other
+    by (simp add: reason_propagates.def)
+  have placed: position_of s (variable m) < assigned s ∧
+      variable (trail_at s (position_of s (variable m))) = variable m
+    by (rule position_assigned[OF recorded consistent set])
+  have level_of s (variable (trail_at s (position_of s (variable m)))) ≤ level s
+    using recorded placed
+    by (auto simp: levels_recorded.def)
+  then show ?thesis
+    using placed
+    by simp
+qed
+
+/// Assigning at a level keeps the trail literals before the new one.
+lemma assign_at_earlier:
+  assumes below: q < assigned s
+    shows trail_at (assign_at s l r d) q = trail_at s q
+proof -
+  have assigned s ≠ q
+    using below
+    by omega
+  then show ?thesis
+    by (simp add: assign_at.def trail_at.def)
+qed
+
+/// Assigning a code at a level keeps the level and the reason of every other
+/// variable.
+lemma assign_at_other:
+  assumes apart: variable l ≠ v
+    shows level_of (assign_at s l r d) v = level_of s v ∧
+      reason_of (assign_at s l r d) v = reason_of s v
+using apart
+by (simp add: assign_at.def level_of.def reason_of.def)
+
+/// Assigning an unassigned code keeps every other literal of the reason
+/// clause of an earlier trail literal at no higher level than that literal,
+/// when the reasons are causal and levelled.
+lemma levelled_assign_at_earlier:
+  assumes levelled: reasons_levelled s
+      and causal: reasons_causal s
+      and consistent: trail_consistent s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and below: q < assigned s
+      and caused: 2 ≤ reason_of (assign_at s l r d) (variable (trail_at (assign_at s l r d) q))
+      and member: m ∈ Arena.literals (arena (assign_at s l r d))
+        (reason_of (assign_at s l r d) (variable (trail_at (assign_at s l r d) q)))
+      and other: m ≠ trail_at (assign_at s l r d) q
+    shows level_of (assign_at s l r d) (variable m) ≤
+      level_of (assign_at s l r d) (variable (trail_at (assign_at s l r d) q))
+proof -
+  let ?t = assign_at s l r d
+  let ?c = reason_of s (variable (trail_at s q))
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have literal_apart: variable l ≠ variable (trail_at s q)
+    using trail_variable_unassigned[OF consistent below unset]
+    by auto
+  have same: trail_at ?t q = trail_at s q ∧ reason_of ?t (variable (trail_at s q)) = ?c ∧
+      level_of ?t (variable (trail_at s q)) = level_of s (variable (trail_at s q))
+    using assign_at_earlier[OF below] assign_at_other[OF literal_apart]
+    by simp
+  have caused_here: 2 ≤ ?c
+    using caused same
+    by simp
+  have inside: m ∈ Arena.literals (arena s) ?c
+    using member same assign_at_arena[of s l r d]
+    by simp
+  have apart_here: m ≠ trail_at s q
+    using other same
+    by simp
+  have explained: explains s ?c q
+    using causal below caused_here
+    by (simp add: reasons_causal.def)
+  have failing: value s m = Fails
+    using explained inside apart_here
+    by (simp add: explains.def reason_propagates.def)
+  have member_apart: variable l ≠ variable m
+    using variable_apart_unassigned[OF agree code unset, of m] failing
+    by auto
+  show ?thesis
+    using reason_levels[OF levelled below caused_here inside apart_here] same
+      assign_at_other[OF member_apart]
+    by simp
+qed
+
+/// Assigning an unassigned code at level `d` with a reason clause that
+/// propagates it, whose other literals have levels no higher than `d`, keeps
+/// causal reasons levelled.
+theorem reasons_levelled_assign_at:
+  assumes levelled: reasons_levelled s
+      and causal: reasons_causal s
+      and recorded: levels_recorded s
+      and consistent: trail_consistent s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and reason: 2 ≤ r ⇒ reason_propagates s r l
+      and low: 2 ≤ r ⇒ (∀m. m ∈ Arena.literals (arena s) r ⇒ m ≠ l ⇒ level_of s (variable m) ≤ d)
+    shows reasons_levelled (assign_at s l r d)
+proof -
+  let ?t = assign_at s l r d
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have small: variable l < variables s
+    using code_below[OF code]
+    by simp
+  have sizes: Array.length (levels s) = variables s ∧ Array.length (reasons s) = variables s
+    using recorded
+    by (simp add: levels_recorded.def)
+  have room: assigned s < Array.length (trail s)
+    by (rule trail_room[OF consistent code unset])
+  have at_end: trail_at ?t (assigned s) = l
+    using room
+    by (simp add: assign_at.def trail_at.def)
+  have own: level_of ?t (variable l) = d ∧ reason_of ?t (variable l) = r
+    using sizes small
+    by (simp add: assign_at.def level_of.def reason_of.def)
+  have new: level_of ?t (variable m) ≤ d
+      if caused: 2 ≤ r and member: m ∈ Arena.literals (arena s) r and other: m ≠ l for m
+  proof -
+    have value s m = Fails
+      using reason[OF caused] member other
+      by (simp add: reason_propagates.def)
+    then have member_apart: variable l ≠ variable m
+      using variable_apart_unassigned[OF agree code unset, of m]
+      by auto
+    show ?thesis
+      using low[OF caused] member other assign_at_other[OF member_apart]
+      by auto
+  qed
+  have every: level_of ?t (variable m) ≤ level_of ?t (variable (trail_at ?t q))
+      if below: q < Suc (assigned s)
+      and caused: 2 ≤ reason_of ?t (variable (trail_at ?t q))
+      and member: m ∈ Arena.literals (arena ?t) (reason_of ?t (variable (trail_at ?t q)))
+      and other: m ≠ trail_at ?t q
+      for q m
+  proof (cases (q = assigned s))
+    case True
+    have caused_new: 2 ≤ r
+      using caused True at_end own
+      by simp
+    have inside: m ∈ Arena.literals (arena s) r
+      using member True at_end own assign_at_arena[of s l r d]
+      by simp
+    have apart: m ≠ l
+      using other True at_end
+      by simp
+    show ?thesis
+      using new[OF caused_new inside apart] True at_end own
+      by simp
+  next
+    case False
+    have older: q < assigned s
+      using below False
+      by omega
+    show ?thesis
+      by (rule levelled_assign_at_earlier[OF levelled causal consistent code unset older caused
+        member other])
+  qed
+  show ?thesis
+    using every assign_at_levels[of s l r d] assign_at_arena[of s l r d]
+    by (simp add: reasons_levelled.def)
+qed
+
+/// Opening a level keeps the reasons levelled.
+lemma reasons_levelled_open_level:
+  assumes levelled: reasons_levelled s
+    shows reasons_levelled (open_level s)
+using levelled reasons_levelled_same[of (open_level s) s]
+by (simp add: open_level.def)
+
+/// Deciding an unassigned literal with room on the control stack keeps
+/// causal reasons levelled: a decision has no reason clause.
+theorem reasons_levelled_decide:
+  assumes levelled: reasons_levelled s
+      and causal: reasons_causal s
+      and recorded: levels_recorded s
+      and ordered: levels_ordered s
+      and consistent: trail_consistent s
+      and code: l < variables s + variables s
+      and unset: value s l = Unassigned
+      and room: Suc (level s) < Array.length (control s)
+    shows reasons_levelled (decide_literal s l)
+proof -
+  let ?o = open_level s
+  have opened: values ?o = values s ∧ variables ?o = variables s
+    by (simp add: open_level_fields)
+  have levelled_opened: reasons_levelled ?o
+    by (rule reasons_levelled_open_level[OF levelled])
+  have causal_opened: reasons_causal ?o
+    by (rule reasons_causal_open_level[OF causal])
+  have recorded_opened: levels_recorded ?o
+    by (rule levels_recorded_open_level[OF recorded ordered room])
+  have consistent_opened: trail_consistent ?o
+    using views_open_level[of s] consistent
+    by simp
+  have code_opened: l < variables ?o + variables ?o
+    using code opened
+    by simp
+  have unset_opened: value ?o l = Unassigned
+    using unset opened
+    by (simp add: value.def)
+  have decision: (2 : ℕ) ≤ 0 ⇒ reason_propagates ?o 0 l
+    by simp
+  have unreasoned: (2 : ℕ) ≤ 0 ⇒ (∀m. m ∈ Arena.literals (arena ?o) 0 ⇒ m ≠ l ⇒
+      level_of ?o (variable m) ≤ level ?o)
+    by simp
+  have assigned_levelled: reasons_levelled (assign_at ?o l 0 (level ?o))
+    by (rule reasons_levelled_assign_at[OF levelled_opened causal_opened recorded_opened
+        consistent_opened code_opened unset_opened decision unreasoned])
+  have same: levels (decide_literal s l) = levels (assign ?o l 0) ∧
+      reasons (decide_literal s l) = reasons (assign ?o l 0) ∧
+      trail (decide_literal s l) = trail (assign ?o l 0) ∧
+      assigned (decide_literal s l) = assigned (assign ?o l 0) ∧
+      arena (decide_literal s l) = arena (assign ?o l 0)
+    using decide_fields[of s l] decide_records[of s l] decide_arena[of s l]
+    by simp
+  show ?thesis
+    using reasons_levelled_same[OF same] assigned_levelled
+    by (simp add: assign.def)
+qed
+
+/// Backtracking keeps the reasons levelled: it keeps the trail before the
+/// start of the next level, every level and reason, and the arena.
+theorem reasons_levelled_backtrack:
+  assumes levelled: reasons_levelled s
+      and ordered: levels_ordered s
+    shows reasons_levelled (backtrack s k)
+proof (cases (k < level s))
+  case False
+  have level s ≤ k
+    using False
+    by omega
+  then show ?thesis
+    using levelled backtrack_above
+    by simp
+next
+  case True
+  have records: levels (backtrack s k) = levels s ∧ reasons (backtrack s k) = reasons s
+    using backtrack_records[OF True]
+    by simp
+  have fields: trail (backtrack s k) = trail s ∧ assigned (backtrack s k) = level_start s (Suc k)
+    using backtrack_fields[OF True]
+    by simp
+  have started: level_start s (Suc k) ≤ assigned s
+  proof -
+    have Suc k ≤ level s
+      using True
+      by omega
+    then show ?thesis
+      by (rule level_start_assigned[OF ordered])
+  qed
+  have every: level_of s (variable m) ≤ level_of s (variable (trail_at s q))
+      if cut: q < level_start s (Suc k) and caused: 2 ≤ reason_of s (variable (trail_at s q))
+      and member: m ∈ Arena.literals (arena s) (reason_of s (variable (trail_at s q)))
+      and other: m ≠ trail_at s q
+      for q m
+  proof -
+    have older: q < assigned s
+      using cut started
+      by omega
+    show ?thesis
+      by (rule reason_levels[OF levelled older caused member other])
+  qed
+  show ?thesis
+    using every records fields backtrack_arena[of s k]
+    by (simp add: reasons_levelled.def level_of.def reason_of.def trail_at.def)
+qed
+
+/// A new arena that keeps each reason clause with no new literals keeps the
+/// reasons levelled.
+theorem reasons_levelled_with_arena:
+  assumes levelled: reasons_levelled s
+      and kept: ∀q. q < assigned s ⇒ 2 ≤ reason_of s (variable (trail_at s q)) ⇒
+        reason_kept (arena s) b (reason_of s (variable (trail_at s q))) (trail_at s q)
+    shows reasons_levelled (with_arena b s)
+proof -
+  have every: level_of s (variable m) ≤ level_of s (variable (trail_at s q))
+      if below: q < assigned s and caused: 2 ≤ reason_of s (variable (trail_at s q))
+      and member: m ∈ Arena.literals b (reason_of s (variable (trail_at s q)))
+      and other: m ≠ trail_at s q
+      for q m
+  proof -
+    have inside: m ∈ Arena.literals (arena s) (reason_of s (variable (trail_at s q)))
+      using kept below caused member
+      by (auto simp: reason_kept.def)
+    show ?thesis
+      by (rule reason_levels[OF levelled below caused inside other])
+  qed
+  show ?thesis
+    using every
+    by (simp add: reasons_levelled.def level_of.def reason_of.def trail_at.def)
+qed
+
+/// A new arena with the same clauses keeps causal reasons levelled.
+theorem reasons_levelled_same_clauses:
+  assumes levelled: reasons_levelled s
+      and causal: reasons_causal s
+      and same: Headers.same_clauses (arena s) b
+    shows reasons_levelled (with_arena b s)
+proof -
+  have kept: reason_kept (arena s) b (reason_of s (variable (trail_at s q))) (trail_at s q)
+      if below: q < assigned s and caused: 2 ≤ reason_of s (variable (trail_at s q)) for q
+    using reason_clause_live[OF causal below caused] reason_kept_same_clauses[OF same]
+    by simp
+  show ?thesis
+    using reasons_levelled_with_arena[OF levelled] kept
+    by simp
+qed

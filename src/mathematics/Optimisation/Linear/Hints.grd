@@ -1,0 +1,181 @@
+/// Floating-point hints for the simplex method, and their exact repair.
+///
+/// An untrusted solver can suggest approximate Farkas weights or identify
+/// constraints likely to be tight at an optimum. The oracle [`hint`] marks
+/// every constraint and supplies no weights by default. An export can replace
+/// it with a floating-point solver.
+///
+/// [`repaired`] replaces negative weights by zero and tries to cancel the
+/// residual $r=\sum_i y_i a_i$ exactly. Starting with the largest index $j$
+/// with $r_j \ne 0$, [`canceller`] seeks a constraint whose largest index is
+/// $j$ and whose coefficient $e$ there has the opposite sign to $r_j$.
+/// Adding weight $-r_j/e$ cancels that entry without affecting larger
+/// indices. If [`cancel`] cannot eliminate a residual, repair fails.
+/// [`confirmed`] keeps the resulting weights only if
+/// [`check`][`Optimisation.Linear.Certificate.check`] accepts them.
+///
+/// [`hinted`] first solves the problem on the marked constraints. When it
+/// finds an optimum, it adds constraints whose forms exceed their bounds
+/// and tries the dual simplex method again. Original row indices let the
+/// checker use the resulting weights on the full programme. This search
+/// treats strict inequalities as weak. The final checker tests the original
+/// constraints. The oracle [`route`] lets an export report which search
+/// produced the answer.
+theory Optimisation.Linear.Hints where
+
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Algebra.LinearInequalities.Sparse.Certificate as Inequalities
+open import Algebra.Ring.Basic
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Decision
+open import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.Maybe.Basic as Maybe
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Optimisation.Basic
+open import Optimisation.Linear.Certificate as Certificate
+open import Optimisation.Linear.Model
+import Optimisation.Linear.Simplex as Simplex
+open import Order.Linear
+
+/// The oracles a search consults.
+section Oracles
+
+/// Suggest which constraints $a_k\cdot x\le b_k$ of a programme carry its
+/// certificate, from their forms and bounds and the cost to minimise: a
+/// mark for each constraint, and approximate Farkas weights on the
+/// constraints, or none. An oracle: its definition marks every constraint
+/// and gives no weights, and an export may replace it by any code of its
+/// type, such as a floating-point simplex method.
+def hint [oracle] : list (sparse_form ℕ α × α) → sparse_form ℕ α → list bool × list α where
+  hint rows cost = (replicate (List.length rows) True, [])
+
+/// A search's answer `x`, which took the route `k`: 0 for repaired
+/// weights, 1 for the hinted constraints and any other for the whole
+/// programme. An oracle whose definition is the answer itself, which an
+/// export may replace by code that also reports the route.
+def route [oracle] : ℕ → α → α where
+  route k x = x
+
+/// Approximate Farkas weights made exact.
+section Repair
+
+/// The constraint of a programme that cancels the residual `r` of the
+/// variable `j`, with its position and its coefficient of `j`, by the
+/// triangular rule: among the constraints whose largest variable is `j`,
+/// with a coefficient there of the opposite sign to `r`, the one with the
+/// fewest terms, the first on a tie. A bound on `j` alone is such a
+/// constraint, and the one preferred whenever there is one; the others
+/// mention only smaller variables besides `j`, whose residuals are
+/// cancelled later.
+def canceller : (field α, decidable_order α) ⇒
+    programme ℕ α → ℕ → α → maybe (ℕ × constraint ℕ α × α) where
+  canceller L j r =
+    (let fits = λ(k, c).
+       (let e = coefficient (form c) j in
+        if Simplex.width (form c) 0 == Suc j && (if 0 <? r then e <? 0 else 0 <? e)
+        then [(List.length (form c), k, c, e)]
+        else []) in
+     let fewer = λbest (s, k, c, e).
+       (case best of
+          Nothing ⇒ Just (s, k, c, e)
+        | Just (s', k', c', e') ⇒ (if s <? s' then Just (s, k, c, e) else best)) in
+     let indexed = zip [0 ..< List.length (constraints L)] (constraints L) in
+     Maybe.map (λ(s, k, c, e). (k, c, e)) (List.foldl fewer Nothing (concat (List.map fits indexed))))
+
+/// Cancel the residual `r`, a sorted form, from its largest variable with
+/// a nonzero coefficient down, adding the weight of each cancelling
+/// constraint ([`canceller`]) to the weights `y`, in at most `fuel` steps;
+/// nothing when some residual has no constraint to cancel it. A step leaves
+/// the larger variables cancelled, since the constraint it adds has no
+/// larger variable.
+fun cancel : (field α, decidable_order α) ⇒
+    ℕ → programme ℕ α → sparse_form ℕ α → array α → maybe (array α) where
+  cancel Zero L r y = Nothing
+| cancel (Suc fuel) L r y =
+    (let left = filter (λ(i, a). 0 <? a || a <? 0) r in
+     case reverse left of
+       [] ⇒ Just y
+     | (j, a) # rest ⇒
+         (case canceller L j a of
+            Nothing ⇒ Nothing
+          | Just (k, c, e) ⇒
+              (let t = -a / e in
+               cancel fuel L (plus_form left (collect (scale_form t (form c))))
+                 (Array.set y k (Simplex.entry y k + t)))))
+
+/// Propose Farkas weights by setting negative weights to zero and cancelling
+/// the residual ([`cancel`]). Return `Nothing` for an empty list or a failed
+/// cancellation. [`confirmed`] checks whether the result proves infeasibility.
+def repaired : (field α, decidable_order α) ⇒ programme ℕ α → list α → maybe (list α) where
+  repaired L y =
+    (case y of
+       [] ⇒ Nothing
+     | w # ws ⇒
+         (let clamped =
+            [let v = default 0 (nth y k) in if v <? 0 then 0 else v | k ← [0 ..< List.length (constraints L)]] in
+          let residual = collect (concat [scale_form v (form c) | (v, c) ← zip clamped (constraints L)]) in
+          Maybe.map to_list (cancel (Suc (Simplex.variables L)) L residual (Array clamped))))
+
+/// Repaired weights ([`repaired`]) that
+/// [`check`][`Optimisation.Linear.Certificate.check`] accepts as a Farkas
+/// combination of the programme.
+def confirmed : (linear_ordered_field α, decidable_order α) ⇒
+    programme ℕ α → list α → maybe (list α) where
+  confirmed L y =
+    (case repaired L y of
+       Nothing ⇒ Nothing
+     | Just w ⇒ (if Certificate.check L Infeasible (Weights w) then Just w else Nothing))
+
+/// The simplex method on the hinted constraints.
+section Separation
+
+/// List each constraint whose form exceeds its bound, together with its
+/// position. Equality at a strict bound does not trigger this test.
+def violations : (field α, decidable_order α) ⇒
+    programme ℕ α → array α → list (ℕ × constraint ℕ α) where
+  violations L x =
+    filter (λ(k, c). Inequalities.bound c <? evaluate (form c) (Simplex.entry x))
+      (zip [0 ..< List.length (constraints L)] (constraints L))
+
+/// Add the constraints that an optimum violates and re-solve by the dual
+/// simplex method ([`dual_repair`][`Optimisation.Linear.Simplex.dual_repair`])
+/// for the cost `c`, until none is violated, in at most `rounds` rounds
+/// of at most `fuel` tableaux each.
+fun separate : (field α, decidable_order α) ⇒
+    ℕ → ℕ → programme ℕ α → array α → Simplex.outcome α → Simplex.outcome α where
+  separate Zero fuel L c o = Simplex.Exhausted
+| separate (Suc rounds) fuel L c o =
+    (case o of
+       Simplex.Optimised t z ⇒
+         (case violations L (Simplex.values t) of
+            [] ⇒ o
+          | v # vs ⇒ separate rounds fuel L c (Simplex.dual_repair fuel c (List.foldl Simplex.extend t (v # vs))))
+     | Simplex.Unlimited t j rising ⇒ o
+     | Simplex.Refuted t r ⇒ o
+     | Simplex.Exhausted ⇒ o)
+
+/// The simplex method on the marked constraints of a programme, each kept
+/// at its position, with the constraints its optimum violates added until
+/// none is ([`separate`]), examining at most `fuel` tableaux in each
+/// round.
+def hinted : (field α, decidable_order α) ⇒ ℕ → programme ℕ α → list bool → Simplex.outcome α where
+  hinted fuel L marks =
+    (let m = List.length (constraints L) in
+     let selected = filter (λ(k, c). default False (nth marks k)) (zip [0 ..< m] (constraints L)) in
+     let c = Simplex.costs L in
+     separate (Suc m) fuel L c
+       (Simplex.repair fuel c (List.foldl Simplex.extend (Simplex.unconstrained (Simplex.variables L)) selected)))
+
+/// The hint ([`hint`]) for a programme: its constraints' forms and bounds,
+/// and its signed cost.
+def suggested : field α ⇒ programme ℕ α → list bool × list α where
+  suggested L =
+    hint [(form c, Inequalities.bound c) | c ← constraints L] (Simplex.signed_cost L)

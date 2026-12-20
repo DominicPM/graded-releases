@@ -1,0 +1,451 @@
+/// Learning from a conflict: the conflict step of the CDCL engine.
+///
+/// A conflict on a clause at decision level `d > 0` is analysed into its
+/// first-UIP clause ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Basic`]),
+/// which is shrunk when the option `shrink` is set
+/// ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Shrink`]) and minimised
+/// ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Minimise`]), and whose LRAT
+/// hints come from the reasons on the trail
+/// ([`theory@Logic.Propositional.SAT.CDCL.Analyse.Chain`]). Before the marks
+/// are cleared, the step uses what the analysis met:
+///
+/// - the reason clauses resolved at the conflict level, and the conflicting
+///   clause, count as recently used, which keeps learned clauses of low
+///   glue through the next reduction ([`mark_used`]). As in CaDiCaL and
+///   Kissat, the glue of a learned one above the core bound is recomputed
+///   first and lowered when it has dropped, which can promote the clause to
+///   a lower tier ([`use_clause`]);
+/// - every variable met is bumped, to the end of the decision queue in
+///   focused mode or by activity in stable mode ([`bump_analysed`]);
+/// - so are the *reason-side* variables, as in CaDiCaL and Kissat: those of
+///   the reasons of the learned clause's literals that the analysis did not
+///   meet, at most `bump_reasons` of them for each literal of the clause
+///   ([`flag_reason_side`]);
+/// - in focused mode, the variables bumped move to the end of the queue in
+///   the order of their stamps, as in CaDiCaL ([`bump_in_order`]): they keep
+///   their order among themselves, so the decisions among them stay ahead
+///   of the variables bumped less recently, and restarts can reuse the
+///   trail;
+/// - the glue, counted without the conflict level as CaDiCaL counts it,
+///   enters the fast and slow moving averages that schedule focused
+///   restarts ([`average_glue`]).
+///
+/// The conflict-free part of the trail, the levels below `d`, is offered as
+/// target and best phases. The engine then jumps back to the second-highest
+/// level of the learned clause, logs the clause, and asserts its first
+/// literal, which is unit there: a unit clause becomes a root-level unit
+/// with the clause as its unit clause, and a longer one is stored as
+/// redundant with its glue and becomes the literal's reason. When that
+/// level lies more than the option `chrono` levels below `d`, the engine
+/// backtracks chronologically, to level `d - 1` only, and asserts the
+/// literal there out of order, at the clause's second-highest level (Nadel
+/// and Ryvchin, *Chronological backtracking*, 2018); a unit clause still
+/// jumps back to the root level. A conflict that such backtracking left
+/// below the current level is analysed at its own level, to which the
+/// engine first returns. When the option `trail_saving` is set, the literals
+/// that the jump or the chronological backtrack unassigns are first saved
+/// with their reasons, for propagation to replay ([`save_trail`]).
+///
+/// A reason that the analysis found to strengthen on the fly, when the
+/// option `strengthen_reasons` enables it, is replaced by the resolvent that
+/// subsumes it, a clause with at least two literals of level `d`, all false.
+/// Its hints come from the trail before the jump ([`strengthening`]); it is
+/// logged after the learned clause, once the jump has unassigned the literal
+/// that the old clause implied, and the old clause is deleted
+/// ([`replace_reason`]). When the learned clause subsumes the resolvent and
+/// the old clause is learned too, the old clause is only deleted.
+///
+/// A reason assigned by a theory and not yet explained is explained by the
+/// supplied hook, and the conflict is analysed again; each explanation turns
+/// such a reason into a clause, so at most `n` attempts are needed. A
+/// conflict that cannot be analysed or explained leaves the engine unchanged
+/// apart from its marks and is reported, and the search then gives up.
+///
+/// A conflict at the root level is not analysed: it refutes the problem
+/// ([`refute`]). The unit clauses of the root-level literals are derived,
+/// and with the conflicting clause they derive the empty clause.
+theory Logic.Propositional.SAT.CDCL.Analyse.Learn where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Sort.By
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Chain
+open import Logic.Propositional.SAT.CDCL.Analyse.Minimise
+open import Logic.Propositional.SAT.CDCL.Analyse.Shrink
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Decide.Activity as Activity
+import Logic.Propositional.SAT.CDCL.Decide.Queue as Queue
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+import Logic.Propositional.SAT.CDCL.Propagate.Saved as Saved
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+import Statistics.Online.Average as Average
+
+/// What the step takes from the analysed variables before clearing them.
+section Use of the analysis
+
+/// The recent-use count of a used clause of glue `g`: `2` when the glue is
+/// at most the tier bound, `1` otherwise.
+def use_count : ℕ → ℕ → ℕ where
+  use_count g tier = (if g ≤? tier then 2 else 1)
+
+/// Stamp with `stamp` the levels above the root of the `k` literals of the
+/// clause at `r` from literal `i` on.
+fun stamp_levels : ℕ → Arena.arena → Array.array ℕ → ℕ → ℕ → ℕ → Array.array ℕ →
+    Array.array ℕ where
+  stamp_levels Zero _ _ _ _ _ stamps = stamps |
+  stamp_levels (Suc k) a levels r i stamp stamps =
+    (let lv = Maybe.default 0 (Array.get levels (variable (Arena.literal a r i))) in
+     if lv == 0 then stamp_levels k a levels r (Suc i) stamp stamps
+     else stamp_levels k a levels r (Suc i) stamp (Array.set stamps lv stamp))
+
+/// Count onto `g` the levels above the root of the `k` literals of the
+/// clause at `r` from literal `i` on that are stamped `stamp`, unstamping
+/// each, to `0`, as it is counted, so that a level is counted once.
+fun count_levels : ℕ → Arena.arena → Array.array ℕ → ℕ → ℕ → ℕ → Array.array ℕ → ℕ →
+    Array.array ℕ × ℕ where
+  count_levels Zero _ _ _ _ _ stamps g = (stamps, g) |
+  count_levels (Suc k) a levels r i stamp stamps g =
+    (let lv = Maybe.default 0 (Array.get levels (variable (Arena.literal a r i))) in
+     if (0 <? lv) && (Maybe.default 0 (Array.get stamps lv) == stamp) then
+       count_levels k a levels r (Suc i) stamp (Array.set stamps lv 0) (Suc g)
+     else count_levels k a levels r (Suc i) stamp stamps g)
+
+/// The glue of the clause at `r` under the current assignment: the number
+/// of distinct levels above the root of its literals, which must all be
+/// assigned. The per-level stamps, which the analysis no longer needs, are
+/// the scratch space: the clause's levels are stamped with the nonzero
+/// `stamp` and then counted and unstamped, so the result is right whatever
+/// the stamps were, in time linear in the clause's size.
+def recompute_glue : Arena.arena → Array.array ℕ → ℕ → Array.array ℕ → ℕ → Array.array ℕ × ℕ where
+  recompute_glue a levels stamp stamps r =
+    (let n = Arena.size a r in
+     count_levels n a levels r 0 stamp (stamp_levels n a levels r 0 stamp stamps) 0)
+
+/// Mark the clause at `r` as recently used when it is redundant. A glue
+/// above the core bound `core` is first recomputed, and lowered when that is
+/// smaller, which can move the clause to a lower tier, as in CaDiCaL and
+/// Kissat. The count then follows the clause's glue and the tier bound
+/// `tier` ([`use_count`]).
+def use_clause : Arena.arena → Array.array ℕ → ℕ → ℕ → ℕ → Array.array ℕ → ℕ →
+    Arena.arena × Array.array ℕ where
+  use_clause a levels core tier stamp stamps r =
+    (if notb (Arena.redundant a r) then (a, stamps)
+     else
+       (let g = Arena.glue a r in
+        if g ≤? core then (Arena.set_used a r (use_count g tier), stamps)
+        else
+          (let (stamped, h) = recompute_glue a levels stamp stamps r in
+           if h <? g then (Arena.set_used (Arena.set_glue a r h) r (use_count h tier), stamped)
+           else (Arena.set_used a r (use_count g tier), stamped))))
+
+/// Mark as used the reasons of the `k` touched variables from index `i` on
+/// that are assigned at level `d` by a clause.
+fun use_reasons : ℕ → Vector.vector ℕ → Array.array ℕ → Array.array ℕ → ℕ → ℕ → ℕ → ℕ →
+    Arena.arena → Array.array ℕ → ℕ → Arena.arena × Array.array ℕ where
+  use_reasons Zero _ _ _ _ _ _ _ a stamps _ = (a, stamps) |
+  use_reasons (Suc k) touched levels reasons d core tier stamp a stamps i =
+    (let v = Maybe.default 0 (Vector.get touched i) in
+     let r = Maybe.default 0 (Array.get reasons v) in
+     if (Maybe.default 0 (Array.get levels v) == d) && (2 ≤? r) then
+       (let (used, stamped) = use_clause a levels core tier stamp stamps r in
+        use_reasons k touched levels reasons d core tier stamp used stamped (Suc i))
+     else use_reasons k touched levels reasons d core tier stamp a stamps (Suc i))
+
+/// Mark the conflicting clause at `c` and the reasons resolved at the
+/// current level as recently used, recomputing their glues. The step comes
+/// after the hints are chained, when the analysis no longer reads its
+/// per-level stamps, counts and least positions.
+def mark_used : solver τ γ → ℕ → solver τ γ where
+  mark_used s c =
+    (let t = touched s in
+     let o = parameters s in
+     let core = core_glue o in
+     let tier = tier_glue o in
+     let stamp = Suc (conflicts (counts s)) in
+     let (used, stamps) =
+       use_reasons (Vector.size t) t (levels s) (reasons s) (level s) core tier stamp (arena s)
+         (level_stamps s) 0 in
+     let (a, stamped) = use_clause used (levels s) core tier stamp stamps c in
+     with_use a stamped s)
+
+/// Flag as reason-side the variables of the literals of the reason `r` of
+/// variable `v`, at most `n` of them from literal `k` on, while the
+/// allowance `left` lasts: those other than `v`, not of the root level, not
+/// met by the analysis and not yet flagged. The allowance that remains is
+/// returned.
+fun flag_reason : ℕ → Arena.arena → Array.array ℕ → ℕ → ℕ → ℕ → ℕ → Array.array ℕ →
+    Vector.vector ℕ → Array.array ℕ × Vector.vector ℕ × ℕ where
+  flag_reason Zero a levels v r k left marks touched = (marks, touched, left) |
+  flag_reason (Suc n) a levels v r k left marks touched =
+    (if left == 0 then (marks, touched, 0)
+     else
+       (let w = variable (Arena.literal a r k) in
+        let lw = Maybe.default 0 (Array.get levels w) in
+        let m = mark_of marks w in
+        if (w == v) || (lw == 0) || has m seen || has m reason_side then
+          flag_reason n a levels v r (Suc k) left marks touched
+        else
+          (let (marked, noted) = note marks touched w reason_side in
+           flag_reason n a levels v r (Suc k) (left - 1) marked noted)))
+
+/// Flag the reason-side variables of the clause reasons of the literals,
+/// while the allowance `left` lasts.
+fun flag_reasons : list ℕ → Arena.arena → Array.array ℕ → Array.array ℕ → ℕ → Array.array ℕ →
+    Vector.vector ℕ → Array.array ℕ × Vector.vector ℕ where
+  flag_reasons [] a levels reasons left marks touched = (marks, touched) |
+  flag_reasons (l # ls) a levels reasons left marks touched =
+    (let v = variable l in
+     let r = Maybe.default 0 (Array.get reasons v) in
+     if r ≤? 1 then flag_reasons ls a levels reasons left marks touched
+     else
+       (let (m, t, remaining) = flag_reason (Arena.size a r) a levels v r 0 left marks touched in
+        flag_reasons ls a levels reasons remaining m t))
+
+/// Flag the reason-side variables of the learned clause, at most the option
+/// `bump_reasons` times as many as the clause has literals.
+def flag_reason_side : solver τ γ → list ℕ → solver τ γ where
+  flag_reason_side s clause =
+    (let left = bump_reasons (parameters s) ⋅ length clause in
+     if left == 0 then s
+     else
+       (let a = arena s in
+        let (m, t) = flag_reasons clause a (levels s) (reasons s) left (marks s) (touched s) in
+        with_analysis m t (level_stamps s) (level_counts s) (level_firsts s) s))
+
+/// The variables among the `k` touched ones from index `i` on that the
+/// analysis met or flagged on the reason side, the last first, before `vs`.
+fun bumped_variables : ℕ → Vector.vector ℕ → Array.array ℕ → ℕ → list ℕ → list ℕ where
+  bumped_variables Zero touched marks i vs = vs |
+  bumped_variables (Suc k) touched marks i vs =
+    (let v = Maybe.default 0 (Vector.get touched i) in
+     let m = mark_of marks v in
+     bumped_variables k touched marks (Suc i)
+       (if has m seen || has m reason_side then v # vs else vs))
+
+/// Move the variables `vs` to the end of the decision queue `q` in the order
+/// of their stamps, so that they keep their order among themselves, as
+/// CaDiCaL bumps them.
+def bump_in_order : Queue.queue → list ℕ → Queue.queue where
+  bump_in_order q vs =
+    foldl (λr v. Queue.bump r v False) q
+      (sort_by (λu v. Queue.stamp_of q u ≤? Queue.stamp_of q v) vs)
+
+/// Raise the activity of the variables flagged `f` among the `k` touched
+/// ones from index `i` on.
+fun bump_activity : ℕ → Vector.vector ℕ → Array.array ℕ → ℕ → Activity.activity → ℕ →
+    Activity.activity where
+  bump_activity Zero touched marks f a i = a |
+  bump_activity (Suc k) touched marks f a i =
+    (let v = Maybe.default 0 (Vector.get touched i) in
+     if has (mark_of marks v) f then
+       bump_activity k touched marks f (Activity.bump a v) (Suc i)
+     else bump_activity k touched marks f a (Suc i))
+
+/// Bump the variables the analysis met and the reason-side ones: in the
+/// decision queue in the order of their stamps in focused mode, and by
+/// activity, the reason-side ones first, which then decays, in stable mode.
+def bump_analysed : solver τ γ → solver τ γ where
+  bump_analysed s =
+    (let t = touched s in
+     let n = Vector.size t in
+     let m = marks s in
+     if Mode.stable (mode s) then
+       (let sided = bump_activity n t m reason_side (activity s) 0 in
+        with_activity (Activity.decay (bump_activity n t m seen sided 0)) s)
+     else with_queue (bump_in_order (queue s) (bumped_variables n t m 0 [])) s)
+
+/// Include the glue `g` of a learned clause in the moving averages as
+/// CaDiCaL counts it for restarts, without the conflict level: as `g - 1`,
+/// the number of lower levels of the clause.
+def average_glue : solver τ γ → ℕ → solver τ γ where
+  average_glue s g =
+    (let h = g - 1 in
+     let s1 = with_fast_glue (Average.update (fast_glue s) h) s in
+     with_slow_glue (Average.update (slow_glue s1) h) s1)
+
+/// Count a conflict and a learned clause.
+def count_conflict : solver τ γ → solver τ γ where
+  count_conflict s =
+    (let c = counts s in
+     with_counts (with_learned (Suc (learned c)) (with_conflicts (Suc (conflicts c)) c)) s)
+
+/// Strengthening the reason found on the fly.
+section Strengthening reasons
+
+/// The literals among the `n` literals of the clause at `r` from literal
+/// `k` on that are false above the root level, those of level `d` and the
+/// others apart, each latest first.
+fun false_literals : ℕ → solver τ γ → ℕ → ℕ → ℕ → list ℕ → list ℕ → list ℕ × list ℕ where
+  false_literals Zero _ _ _ _ top rest = (top, rest) |
+  false_literals (Suc n) s d r k top rest =
+    (let l = Arena.literal (arena s) r k in
+     let lv = level_of s (variable l) in
+     if (lv == 0) || notb (value s l == Fails) then false_literals n s d r (Suc k) top rest
+     else if lv == d then false_literals n s d r (Suc k) (l # top) rest
+     else false_literals n s d r (Suc k) top (l # rest))
+
+/// The strengthening of the reason at `r` that the analysis of the conflict
+/// on the clause at `c` found, when the option `strengthen_reasons` enables
+/// it: the reason's literals false above the root level, which leave out
+/// its implied literal, those of the current level first, and the hints
+/// that derive them from the conflict and the reasons on the trail. There
+/// are no literals when `r` is `0` or the hints cannot be found. The marks
+/// must be clear, and are cleared again.
+def strengthening : solver τ γ → ℕ → ℕ → solver τ γ × list ℕ × list ℕ where
+  strengthening s c r =
+    (if (r == 0) || notb (strengthen_reasons (parameters s)) then (s, [], [])
+     else
+       (let (top, rest) = false_literals (Arena.size (arena s) r) s (level s) r 0 [] [] in
+        let literals = top ++ rest in
+        let (s1, hints, found) = chain (keep_clause s literals) c in
+        let s2 = clear_analysis s1 in
+        if found then (s2, literals, hints) else (s2, [], [])))
+
+/// The number `n` plus the number of the literals whose variables are
+/// marked with their signs.
+fun count_marked : list ℕ → Array.array ℕ → ℕ → ℕ where
+  count_marked [] _ n = n |
+  count_marked (l # ls) marks n =
+    (let marked = (Maybe.default 0 (Array.get marks (variable l)) == sign_mark l) in
+     count_marked ls marks (if marked then Suc n else n))
+
+/// Replace the reason at `r` by the clause of its strengthened `literals`,
+/// logged under the next identifier with their `hints`, once the engine has
+/// jumped back below the conflict level and learned the clause `learned`.
+/// The new clause keeps the old one's redundancy, glue and use, and is
+/// watched on its first two literals, which the jump has unassigned. When
+/// the old clause is learned and `learned` subsumes the new one, the old
+/// clause is only deleted. Nothing changes without literals. The marks must
+/// be clear, and are cleared again.
+def replace_reason : solver τ γ → ℕ → list ℕ → list ℕ → list ℕ → solver τ γ where
+  replace_reason s r learned literals hints =
+    (case literals of
+       [] ⇒ s
+     | _ # _ ⇒
+         (let a = arena s in
+          let redundant = Arena.redundant a r in
+          let g = Arena.glue a r in
+          let u = Arena.used a r in
+          let s1 = with_marks (mark_literals learned (marks s)) s in
+          let covered = (count_marked literals (marks s1) 0 == length learned) in
+          let s2 = with_marks (clear_marks learned (marks s1)) s1 in
+          if redundant && covered then discard s2 r
+          else
+            (let i = next_id s2 in
+             let s3 = with_log (Proof.add_derived (log s2) i literals hints) s2 in
+             let (s4, q) = store (with_next_id (Suc i) s3) i redundant g literals in
+             discard (with_arena (Arena.set_used (arena s4) q u) s4) r)))
+
+/// Logging, jumping back and asserting.
+section Learning
+
+/// Save the literals of the levels above `k` with their reasons when the
+/// option `trail_saving` is set, before the engine jumps back to level `k`.
+def save_trail : solver τ γ → ℕ → solver τ γ where
+  save_trail s k =
+    (if notb (trail_saving (parameters s)) then s
+     else
+       (let start = level_start s (Suc k) in
+        let t = Saved.save (assigned s - start) (trail s) (reasons s) start (saved s) in
+        with_saved t s))
+
+/// Jump back to level `jump`, or backtrack chronologically, saving the
+/// unassigned literals, log the arranged learned clause with its hints and
+/// glue, and assert its first literal at level `jump`.
+def assert_learned : solver τ γ → list ℕ → ℕ → ℕ → list ℕ → solver τ γ where
+  assert_learned s clause jump g hints =
+    (let d = level s in
+     let limit = chrono (parameters s) in
+     let chronological = (0 <? jump) && (0 <? limit) && (limit <? d - jump) in
+     let target = (if chronological then d - 1 else jump) in
+     let s1 = backtrack_keeping (save_trail s target) target in
+     let i = next_id s1 in
+     let s2 = with_log (Proof.add_derived (log s1) i clause hints) s1 in
+     let s3 = count_conflict (with_next_id (Suc i) s2) in
+     case clause of
+       [] ⇒ with_inconsistent True s3
+     | u # rest ⇒
+         (case rest of
+            [] ⇒
+              (let s4 = assign s3 u 0 in
+               with_units (Array.set (units s4) (variable u) i) s4)
+          | l # more ⇒
+              (let (s4, r) = store s3 i True g clause in
+               assign_at s4 u r jump)))
+
+/// Learn from the conflict on the clause at `c`, given the analysed clause,
+/// its glue, which shrinking and minimisation keep, and the reason found to
+/// strengthen, or `0`; `False` when the hints of the final clause cannot be
+/// found.
+def conclude : solver τ γ → ℕ → list ℕ → ℕ → ℕ → solver τ γ × bool where
+  conclude s c clause g candidate =
+    (let shrinking = shrink (parameters s) in
+     let (s0, shrunk) = (if shrinking then shrink_clause s clause else (s, clause)) in
+     let (s1, minimised) = minimise s0 shrunk in
+     let (s2, hints, found) = chain (keep_clause s1 minimised) c in
+     if notb found then (clear_analysis s2, False)
+     else
+       (let s3 = clear_analysis (bump_analysed (flag_reason_side (mark_used s2 c) minimised)) in
+        let (s4, stronger, support) = strengthening s3 c candidate in
+        let s5 = average_glue s4 g in
+        let s6 = record_phases s5 (level_start s5 (level s5)) in
+        let (arranged, jump) = arrange (levels s6) minimised in
+        let s7 = assert_learned s6 arranged jump g hints in
+        (replace_reason s7 candidate minimised stronger support, True)))
+
+/// Learn from the conflict on the clause at `c` within `k` analyses,
+/// explaining theory reasons by `explain`; `False` when the conflict cannot
+/// be learned from.
+fun learn_within : ℕ → (solver τ γ → ℕ → solver τ γ) → solver τ γ → ℕ → solver τ γ × bool where
+  learn_within Zero _ s _ = (s, False) |
+  learn_within (Suc k) explain s c =
+    (let (s1, clause, g, candidate, status) = analyse s c in
+     case status of
+       Learned ⇒ conclude s1 c clause g candidate
+     | Unanalysable ⇒ (clear_analysis s1, False)
+     | Explain v ⇒
+         (let s2 = explain (clear_analysis s1) v in
+          if reason_of s2 v ≤? 1 then (s2, False) else learn_within k explain s2 c))
+
+/// Learn from the conflict on the clause at `c` at a decision level above
+/// `0`, explaining theory reasons by `explain`, after returning to the
+/// conflict's level.
+def learn : (solver τ γ → ℕ → solver τ γ) → solver τ γ → ℕ → solver τ γ × bool where
+  learn explain s c =
+    (let n = variables s in
+     let d = conflict_level s c in
+     learn_within (Suc n) explain (backtrack_keeping s d) c)
+
+/// Refuting the problem from a conflict at the root level.
+section Refutation
+
+/// Refute the problem from a conflict on the clause at `c` at the root
+/// level: derive the unit clauses of the root-level literals, explaining
+/// theory assignments by `explain`, then the empty clause from them and the
+/// conflicting clause, and make the engine inconsistent. `False` when the
+/// hints cannot be found.
+def refute : (solver τ γ → ℕ → solver τ γ) → solver τ γ → ℕ → solver τ γ × bool where
+  refute explain s c =
+    (let s1 = derive_units explain s in
+     let (s2, hints, found) = chain s1 c in
+     let s3 = clear_analysis s2 in
+     if notb found then (s3, False)
+     else
+       (let i = next_id s3 in
+        let s4 = with_log (Proof.add_derived (log s3) i [] hints) s3 in
+        (with_inconsistent True (with_next_id (Suc i) s4), True)))

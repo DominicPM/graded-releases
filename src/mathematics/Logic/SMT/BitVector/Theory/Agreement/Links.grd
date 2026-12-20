@@ -1,0 +1,1147 @@
+/// The links of the bit-vector solver's state fit the engine's workspace:
+/// every Boolean node that the solver links to a wire is an atom of the
+/// workspace, and every wire it links is a private variable of the
+/// workspace that is not an atom, so the numbering of the workspace's
+/// variables decodes each link as the checker's link test expects.
+///
+/// A state's links [fit][`links_fit`] a table and a test of wires when the
+/// earlier entry of each link names a Boolean node of the table, the
+/// linked variable is that node's atom, and the entry blasts to the single
+/// wire that the test accepts. Its atoms are [named][`atoms_named`] when
+/// every atom it records is the workspace's atom of its node. Blasting
+/// links a fresh wire, from the first free wire on, to each atom it
+/// commits ([`commit_links`]); blasting a node, a cone and the scheduled
+/// roots keeps the links fitting with the wires of the run
+/// ([`blast_node_links`], [`blast_cone_links`], [`blast_roots_links`]),
+/// and refinement and the final check push entries without links
+/// ([`refine_node_links`], [`final_check_links`]).
+///
+/// Flushing a run allocates its wires as the workspace's next private
+/// variables ([`fresh_wires`]), so the links of the run name wires of the
+/// workspace ([`flush_links`]). Every gate clause that the solver requests
+/// names wires only, since a gate clause on another variable is refused
+/// ([`blast_request_wired`]), so the workspace's gate clauses
+/// [stay on wires][`gates_wired`].
+///
+/// Registering a term keeps the atoms named and the links fitting in the
+/// workspace's table, the workspace keeping its gate clauses on wires and
+/// the alignment of its atom tables ([`registered`]): the atom that a
+/// Boolean node of the table gets is the workspace's atom of the node
+/// ([`register_atom_named`], [`register_term_links`]).
+theory Logic.SMT.BitVector.Theory.Agreement.Links where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+import Data.Array.Growth as ArrayGrowth
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.Maybe.Lists
+open import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+import Logic.SMT.BitVector.Basic as Wire
+open import Logic.SMT.BitVector.Compilation.Basic
+open import Logic.SMT.BitVector.Theory.Agreement.Fitting
+open import Logic.SMT.BitVector.Theory.Agreement.Refine
+import Logic.SMT.BitVector.Theory.Agreement.Solver as Agreed
+open import Logic.SMT.BitVector.Theory.Agreement.State
+import Logic.SMT.BitVector.Theory.Blast.Certificate as Blast
+open import Logic.SMT.BitVector.Theory.Blast.Telescope
+open import Logic.SMT.BitVector.Theory.Meaning
+import Logic.SMT.BitVector.Theory.Model as Model
+open import Logic.SMT.BitVector.Theory.Refine
+import Logic.SMT.BitVector.Theory.Rewrite.Table as Words
+open import Logic.SMT.BitVector.Theory.Solver
+open import Logic.SMT.BitVector.Theory.State
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Interning
+open import Logic.SMT.Core.Readback
+import Logic.SMT.Core.Workspace as Workspace
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Whether a variable is a wire of a workspace: an allocated variable that
+/// is not the atom of a node.
+def wire_variable : Workspace.workspace → ℕ → prop where
+  wire_variable ws w = w < Workspace.next_variable ws ∧ Workspace.node_of_variable ws w = 0
+
+/// A literal code passes the test of naming a wire exactly when its
+/// variable is a wire.
+lemma wire_code_variable:
+  shows wire_code ws c = True ⇔ wire_variable ws (Literal.variable c)
+by (simp add: wire_code.def wire_variable.def Workspace.node_of_literal.def true_iff)
+
+/// A workspace that keeps the variables of another keeps its wires.
+lemma kept_wire:
+  assumes kept: keeps_variables ws ws'
+      and wire: wire_variable ws w
+    shows wire_variable ws' w
+proof -
+  obtain x where found: Array.get (Workspace.node_of (Workspace.atoms ws)) w = Just x
+    using Array.get_exists wire
+    by (auto simp: wire_variable.def Workspace.next_variable.def)
+  have Array.get (Workspace.node_of (Workspace.atoms ws')) w = Just x
+    using kept found
+    by (auto simp: keeps_variables.def)
+  then show ?thesis
+    using wire variable_kept[OF kept] Array.get_some_below
+    by (auto simp: wire_variable.def Workspace.next_variable.def)
+qed
+
+/// The entry of a node names the node's term.
+lemma node_entry_names:
+  assumes entry: node_entry s n start = Just e
+    shows entry_node e = Just (read (terms s) n)
+proof (cases (Vector.get (shapes s) n))
+  case Nothing
+  then show ?thesis
+    using entry
+    by (simp add: node_entry.def)
+next
+  case (Just form)
+  then show ?thesis
+    using entry
+    by (cases form) (auto simp: node_entry.def)
+qed
+
+/// Whether the atom of every node of the state is the workspace's atom of
+/// the node's term, a Boolean node of the table.
+def atoms_named : table → state → Workspace.workspace → prop where
+  atoms_named t s ws =
+    ∀n a. read (atoms s) n = Suc a ⇒
+      read (terms s) n < size t ∧ sort_of t (read (terms s) n) = Boolean ∧
+      Workspace.node_of_variable ws a = Suc (read (terms s) n)
+
+/// Whether every link of the state fits a table and a workspace, with the
+/// output wire satisfying `wire`: the link `(i, a)` names an entry for a
+/// Boolean node `u` of the table, `a` is the workspace's atom of `u`, and
+/// the entry's block is one wire.
+def links_fit : table → (ℕ → prop) → state → Workspace.workspace → prop where
+  links_fit t wire s ws =
+    ∀i a. (i, a) ∈ atom_links s ⇒
+      ∃e u w. Vector.get (earlier s) i = Just e ∧ entry_node e = Just u ∧ u < size t ∧ sort_of t u = Boolean ∧
+        Workspace.node_of_variable ws a = Suc u ∧ Vector.get (known s) i = Just [w] ∧ wire w
+
+/// The fields of a state after an entry is committed that its links read.
+lemma commit_link_fields:
+  fixes s : state
+    and n : ℕ
+    and e : Blast.entry
+    and result : translation
+  shows earlier (commit s n e result) = Vector.push (earlier s) e ∧
+    known (commit s n e result) = Vector.push (known s) (wires result) ∧
+    atom_links (commit s n e result) =
+      (if read (atoms s) n == 0 then atom_links s
+       else (Vector.size (earlier s), read (atoms s) n - 1) # atom_links s)
+by (cases (queue_gates (gate_count s) (Wire.encode (reverse (pending result))) (clauses s)); cases e)
+  (auto simp: commit.def push_entry.def link_node.def observe_entry.def)
+
+/// The telescope and the blocks of an agreeing state are well formed.
+lemma agrees_formed:
+  assumes agreeing: agrees s
+    shows VectorLaws.well_formed (earlier s) ∧ VectorLaws.well_formed (known s)
+proof -
+  obtain telescope where listed: earlier s = Vector.push_list Vector.empty telescope
+    using agreeing
+    by (simp add: agrees.def; blast)
+  have formed: VectorLaws.well_formed (earlier s)
+    using listed VectorLaws.well_formed_push_list[OF VectorLaws.well_formed_empty, of telescope]
+    by simp
+  show ?thesis
+    using formed agrees_known[OF agreeing]
+    by simp
+qed
+
+/// Pushing an entry and its block onto an agreeing state keeps its links
+/// fitting: a link reads an entry and a block below the old size.
+lemma push_links:
+  assumes agreeing: agrees s
+      and linked: links_fit t wire s ws
+      and pushed: earlier s' = Vector.push (earlier s) e
+      and blocks: known s' = Vector.push (known s) block
+    shows links_fit t wire (with_atom_links (atom_links s) s') ws
+proof -
+  have formed: VectorLaws.well_formed (earlier s) ∧ VectorLaws.well_formed (known s)
+    by (rule agrees_formed[OF agreeing])
+  have kept: Vector.get (earlier s') i = Just x ∧ Vector.get (known s') i = Just y
+      if found: Vector.get (earlier s) i = Just x ∧ Vector.get (known s) i = Just y for i x y
+    using found formed pushed blocks VectorLaws.get_push_kept
+    by auto
+  show ?thesis
+    using linked kept
+    by (simp add: links_fit.def; blast)
+qed
+
+/// The circuit of a node with an atom that keeps to its fresh wires has a
+/// block of one wire, from the first wire on and below its next free wire.
+lemma wired_atom:
+  assumes wiring: wired s n start result = True
+      and atomic: read (atoms s) n ≠ 0
+    shows ∃w. wires result = [w] ∧ start ≤ w ∧ w < next_wire result
+proof (cases (wires result))
+  case Nil
+  then show ?thesis
+    using wiring atomic
+    by (simp add: wired.def)
+next
+  case (Cons w rest)
+  then show ?thesis
+    using wiring atomic
+    by (cases rest) (auto simp: wired.def true_iff)
+qed
+
+/// **Committing the entry of a node keeps the links fitting** when its
+/// circuit keeps to its fresh wires ([`wired`]): the link of a node with an
+/// atom names the node's entry, whose block is one wire from the first wire
+/// `start` below the circuit's next free wire, which `wire'` admits.
+lemma commit_links:
+  assumes agreeing: agrees s
+      and linked: links_fit t wire s ws
+      and named: atoms_named t s ws
+      and entry: node_entry s n start = Just e
+      and wiring: wired s n start result = True
+      and widened: ∀w. wire w ⇒ wire' w
+      and fresh: ∀w ≥ start. w < next_wire result ⇒ wire' w
+    shows links_fit t wire' (commit s n e result) ws
+proof -
+  let ?s' = commit s n e result
+  let ?index = Vector.size (earlier s)
+  have fields: earlier ?s' = Vector.push (earlier s) e ∧ known ?s' = Vector.push (known s) (wires result) ∧
+      atom_links ?s' = (if read (atoms s) n == 0 then atom_links s else (?index, read (atoms s) n - 1) # atom_links s)
+    by (rule commit_link_fields)
+  have old: links_fit t wire' (with_atom_links (atom_links s) ?s') ws
+    using push_links[OF agreeing linked] fields linked widened
+    by (simp add: links_fit.def; blast)
+  show ?thesis
+  proof (cases (read (atoms s) n))
+    case Zero
+    then show ?thesis
+      using old fields
+      by (simp add: links_fit.def)
+  next
+    case (Suc a)
+    obtain w where single: wires result = [w]
+               and below: start ≤ w ∧ w < next_wire result
+      using wired_atom[OF wiring] Suc
+      by auto
+    have formed: VectorLaws.well_formed (earlier s) ∧ VectorLaws.well_formed (known s)
+      by (rule agrees_formed[OF agreeing])
+    have sized: Vector.size (known s) = ?index
+      using agrees_known[OF agreeing]
+      by blast
+    have found: Vector.get (earlier ?s') ?index = Just e ∧ Vector.get (known ?s') ?index = Just [w]
+      using fields formed sized single VectorLaws.get_push
+      by simp
+    have node: read (terms s) n < size t ∧ sort_of t (read (terms s) n) = Boolean ∧
+        Workspace.node_of_variable ws a = Suc (read (terms s) n)
+      using named Suc
+      by (simp add: atoms_named.def; blast)
+    have new: ∃e' u w'. Vector.get (earlier ?s') ?index = Just e' ∧ entry_node e' = Just u ∧ u < size t ∧
+        sort_of t u = Boolean ∧ Workspace.node_of_variable ws a = Suc u ∧
+        Vector.get (known ?s') ?index = Just [w'] ∧ wire' w'
+      using found node node_entry_names[OF entry] fresh below
+      by blast
+    show ?thesis
+      using old new fields Suc
+      by (simp add: links_fit.def; blast)
+  qed
+qed
+
+/// Links that fit with the wires that one test admits fit with every
+/// weaker test.
+lemma links_fit_weaken:
+  assumes linked: links_fit t wire s ws
+      and widened: ∀w. wire w ⇒ wire' w
+    shows links_fit t wire' s ws
+using linked widened
+by (simp add: links_fit.def; blast)
+
+/// A state that keeps the nodes of another keeps their atoms named.
+lemma atoms_named_keeps:
+  assumes named: atoms_named t s ws
+      and kept: keeps_nodes s s'
+    shows atoms_named t s' ws
+using named kept
+by (simp add: atoms_named.def keeps_nodes.def)
+
+/// **Blasting a node keeps the links fitting**, the new link's wire lying
+/// from the first wire on and below the next free wire that blasting
+/// gives, which is not below the first.
+lemma blast_node_links:
+  assumes agreeing: agrees s
+      and linked: links_fit t wire s ws
+      and named: atoms_named t s ws
+    shows links_fit t (λw. wire w ∨ start ≤ w ∧ w < snd (blast_node s n start))
+        (fst (blast_node s n start)) ws ∧
+      start ≤ snd (blast_node s n start)
+proof -
+  let ?wire = λafter w. wire w ∨ start ≤ w ∧ w < after
+  have halted: links_fit t (?wire start) (with_exhausted True s) ws ∧ links_fit t (?wire start) (refuse s) ws
+    using linked
+    by (simp add: links_fit.def refuse.def; blast)
+  show ?thesis
+  proof (cases (node_entry s n start))
+    case Nothing
+    then show ?thesis
+      using halted
+      by (simp add: blast_node.def)
+  next
+    case (Just e)
+    have entry: node_entry s n start = Just e
+      using Just
+      by simp
+    show ?thesis
+    proof (cases (blast_entry (Limits (wire_budget s) 0) (earlier s) (known s) (frontier_wire s) e))
+      case Nothing
+      then show ?thesis
+        using halted Just
+        by (simp add: blast_node.def)
+    next
+      case (Just result)
+      have committed: links_fit t (?wire (next_wire result)) (commit s n e result) ws ∧ start ≤ next_wire result
+          if wiring: wired s n start result = True
+      proof -
+        have advanced: start ≤ next_wire result
+          using wiring
+          by (simp add: wired.def true_iff)
+        show ?thesis
+          using commit_links[OF agreeing linked named entry wiring, of (?wire (next_wire result))] advanced
+          by simp
+      qed
+      show ?thesis
+        using halted committed Just entry
+        by (cases (wired s n start result)) (auto simp: blast_node.def)
+    qed
+  qed
+qed
+
+/// **Blasting the cones of a stack keeps the links fitting**: the wire of
+/// every link made lies from the first wire `low` on and below the next
+/// free wire that blasting gives, which is not below the wire it starts
+/// from.
+lemma blast_cone_links:
+  assumes agreeing: agrees s
+      and linked: links_fit t (λw. wire w ∨ low ≤ w ∧ w < next) s ws
+      and named: atoms_named t s ws
+      and above: low ≤ next
+    shows links_fit t (λw. wire w ∨ low ≤ w ∧ w < snd (blast_cone fuel stack s next))
+        (fst (blast_cone fuel stack s next)) ws ∧
+      next ≤ snd (blast_cone fuel stack s next)
+using agreeing linked named above
+proof (induct fuel arbitrary: stack s next)
+  case (Zero stack' current next')
+  then show ?case
+    by (simp add: links_fit.def)
+next
+  case (Suc spent stack' current next')
+  have agreeing': agrees current
+    using Suc.prems
+    by blast
+  have linked': links_fit t (λw. wire w ∨ low ≤ w ∧ w < next') current ws
+    using Suc.prems
+    by blast
+  have named': atoms_named t current ws
+    using Suc.prems
+    by blast
+  have above': low ≤ next'
+    using Suc.prems
+    by blast
+  show ?case
+  proof (cases stack')
+    case Nil
+    then show ?thesis
+      using linked'
+      by simp
+  next
+    case (Cons n rest)
+    obtain later after where blasted: blast_node current n next' = (later, after)
+      by (cases (blast_node current n next')) simp
+    have node: links_fit t (λw. (wire w ∨ low ≤ w ∧ w < next') ∨ next' ≤ w ∧ w < after) later ws
+      using blast_node_links[OF agreeing' linked' named', of next' n] blasted
+      by simp
+    have advanced: next' ≤ after
+      using blast_node_links[OF agreeing' linked' named', of next' n] blasted
+      by simp
+    have widened: wire w ∨ low ≤ w ∧ w < after
+        if old: (wire w ∨ low ≤ w ∧ w < next') ∨ next' ≤ w ∧ w < after for w
+      using old above' advanced
+      by (auto intro: le_trans less_le_trans)
+    have agreeing'': agrees later
+      using blast_node_agrees[OF agreeing', of n next'] blasted
+      by simp
+    have linked'': links_fit t (λw. wire w ∨ low ≤ w ∧ w < after) later ws
+      using links_fit_weaken[OF node] widened
+      by blast
+    have named'': atoms_named t later ws
+      using atoms_named_keeps[OF named'] blast_node_keeps[of current n next'] blasted
+      by simp
+    have above'': low ≤ after
+      using above' advanced
+      by (rule le_trans)
+    have stepped: links_fit t (λw. wire w ∨ low ≤ w ∧ w < snd (blast_cone spent rest later after))
+        (fst (blast_cone spent rest later after)) ws ∧ next' ≤ snd (blast_cone spent rest later after)
+      using Suc.IH[OF agreeing'' linked'' named'' above''] advanced
+      by (auto intro: le_trans)
+    show ?thesis
+    proof (cases (first_unblasted current (argument_nodes current n)))
+      case Nothing
+      then show ?thesis
+        using Cons linked' Suc.IH[OF Suc.prems] stepped blasted
+        by auto
+    next
+      case (Just m)
+      then show ?thesis
+        using Cons linked' Suc.IH[OF Suc.prems]
+        by auto
+    qed
+  qed
+qed
+
+/// Blasting the scheduled roots keeps the links fitting, the wire of every
+/// link made lying from the first wire on and below the next free wire
+/// that blasting gives, which is not below the first.
+lemma blast_roots_links:
+  assumes agreeing: agrees s
+      and linked: links_fit t wire s ws
+      and named: atoms_named t s ws
+    shows links_fit t (λw. wire w ∨ start ≤ w ∧ w < snd (blast_roots s start)) (fst (blast_roots s start)) ws ∧
+      start ≤ snd (blast_roots s start)
+proof -
+  let ?s = with_roots [] s
+  have agreeing': agrees ?s
+    using keeps_telescope_agrees[OF agreeing roots_keeps_telescope]
+    by blast
+  have linked': links_fit t (λw. wire w ∨ start ≤ w ∧ w < start) ?s ws
+    using linked
+    by (simp add: links_fit.def; blast)
+  have named': atoms_named t ?s ws
+    using named
+    by (simp add: atoms_named.def)
+  show ?thesis
+    using blast_cone_links[OF agreeing' linked' named' le_refl]
+    by (simp add: blast_roots.def)
+qed
+
+/// Pushing an entry onto an agreeing state keeps its links fitting.
+lemma push_entry_links:
+  assumes agreeing: agrees s
+      and linked: links_fit t wire s ws
+    shows links_fit t wire (push_entry s e result) ws
+proof -
+  let ?s' = push_entry s e result
+  have fields: earlier ?s' = Vector.push (earlier s) e ∧ known ?s' = Vector.push (known s) (wires result) ∧
+      atom_links ?s' = atom_links s
+    by (cases (queue_gates (gate_count s) (Wire.encode (reverse (pending result))) (clauses s)))
+      (simp add: push_entry.def)
+  show ?thesis
+    using push_links[OF agreeing linked, of ?s' e (wires result)] fields
+    by (simp add: links_fit.def)
+qed
+
+/// Refining a node keeps the links fitting, giving a next free wire that
+/// is not below the first.
+lemma refine_node_links:
+  assumes agreeing: agrees s
+      and linked: links_fit t wire s ws
+    shows links_fit t wire (fst (refine_node s n start)) ws ∧ start ≤ snd (refine_node s n start)
+proof (cases (blast_entry (Limits (wire_budget s) 0) (earlier s) (known s) (frontier_wire s)
+    (Blast.Refine (read (node_entries s) n - 1) start)))
+  case Nothing
+  then show ?thesis
+    using linked
+    by (simp add: refine_node.def links_fit.def)
+next
+  case (Just result)
+  then show ?thesis
+    using linked push_entry_links[OF agreeing linked]
+    by (cases (start ≤? next_wire result)) (auto simp: refine_node.def links_fit.def refuse.def true_iff)
+qed
+
+/// Refining the violated nodes of a list keeps the links fitting, giving a
+/// next free wire that is not below the first.
+lemma refine_violated_links:
+  assumes agreeing: agrees s
+      and linked: links_fit t wire s ws
+    shows links_fit t wire (fst (refine_violated chosen kept waiting s next)) ws ∧
+      next ≤ snd (refine_violated chosen kept waiting s next)
+using agreeing linked
+proof (induct waiting arbitrary: kept s next)
+  case (Nil kept' current next')
+  then show ?case
+    by (simp add: links_fit.def)
+next
+  case (Cons n rest kept' current next')
+  have agreeing': agrees current
+    using Cons.prems
+    by blast
+  have linked': links_fit t wire current ws
+    using Cons.prems
+    by blast
+  obtain later after where refined: refine_node current n next' = (later, after)
+    by (cases (refine_node current n next')) simp
+  have node: links_fit t wire later ws ∧ next' ≤ after
+    using refine_node_links[OF agreeing' linked', of n next'] refined
+    by simp
+  have agreeing'': agrees later
+    using refine_node_agrees[OF agreeing', of n next'] refined
+    by simp
+  have stepped: links_fit t wire (fst (refine_violated chosen kept'' rest later after)) ws ∧
+      next' ≤ snd (refine_violated chosen kept'' rest later after) for kept''
+    using Cons.IH[OF agreeing''] node
+    by (auto intro: le_trans)
+  show ?case
+    using Cons.IH[OF agreeing' linked'] stepped refined
+    by auto
+qed
+
+/// Refining every violated node keeps the links fitting, giving a next
+/// free wire that is not below the first.
+lemma refine_all_links:
+  assumes agreeing: agrees s
+      and linked: links_fit t wire s ws
+    shows links_fit t wire (fst (refine_all s start)) ws ∧ start ≤ fst (snd (refine_all s start))
+proof -
+  obtain later after where refined: refine_violated (constant True) [] (abstracted s) s start = (later, after)
+    by (cases (refine_violated (constant True) [] (abstracted s) s start)) simp
+  show ?thesis
+    using refine_violated_links[OF agreeing linked, of (constant True) Nil (abstracted s) start] refined
+    by (simp add: refine_all.def)
+qed
+
+/// **The final check keeps the links fitting**, giving a next free wire
+/// that is not below the first.
+lemma final_check_links:
+  assumes agreeing: agrees s
+      and linked: links_fit t wire s ws
+    shows links_fit t wire (fst (final_check s start)) ws ∧ start ≤ fst (snd (final_check s start))
+proof -
+  let ?chosen = λn. default False (Vector.get (cones s (disagreeing s (Model.node_values s))) n)
+  obtain later after where refined: refine_violated ?chosen [] (abstracted s) s start = (later, after)
+    by (cases (refine_violated ?chosen [] (abstracted s) s start)) simp
+  have violated: links_fit t wire later ws ∧ start ≤ after
+    using refine_violated_links[OF agreeing linked, of ?chosen Nil (abstracted s) start] refined
+    by simp
+  show ?thesis
+    using linked violated refine_all_links[OF agreeing linked, of start] refined
+    by (cases (abstracted s)) (auto simp: final_check.def)
+qed
+
+/// A workspace that keeps the variables of another keeps the atom of a
+/// node.
+lemma kept_atom:
+  assumes kept: keeps_variables ws ws'
+      and atomic: Workspace.node_of_variable ws a = Suc u
+    shows Workspace.node_of_variable ws' a = Suc u
+using variable_kept[OF kept variable_below[OF atomic]] atomic
+by simp
+
+/// Workspaces with the same atom table have the same wires.
+lemma same_atoms_wire:
+  assumes same: Workspace.atoms ws' = Workspace.atoms ws
+    shows wire_variable ws' w = wire_variable ws w
+using same
+by (simp add: wire_variable.def Workspace.next_variable.def Workspace.node_of_variable.def)
+
+/// Links that fit a workspace fit every workspace that keeps its
+/// variables, with the wires of a weaker test.
+lemma links_fit_variables:
+  assumes linked: links_fit t wire s ws
+      and kept: keeps_variables ws ws'
+      and widened: ∀w. wire w ⇒ wire' w
+    shows links_fit t wire' s ws'
+using linked kept_atom[OF kept] widened
+by (simp add: links_fit.def; blast)
+
+/// Atoms named in a workspace are named in every workspace that keeps its
+/// variables.
+lemma atoms_named_variables:
+  assumes named: atoms_named t s ws
+      and kept: keeps_variables ws ws'
+    shows atoms_named t s ws'
+using named kept_atom[OF kept]
+by (simp add: atoms_named.def; blast)
+
+/// The variables that private variables are allocated from on are wires
+/// of the workspace that allocates them.
+lemma fresh_wires:
+  assumes low: Workspace.next_variable ws ≤ w
+      and high: w < Workspace.next_variable ws + k
+    shows wire_variable (fst (Workspace.fresh ws f k)) w
+proof (cases ws)
+  case (Workspace u xs rs g)
+  let ?j = w - Workspace.next_variable ws
+  have offset: w = Workspace.next_variable ws + ?j
+    using low
+    by omega
+  have inside: (?j <? k) = True
+    using low high
+    by (simp add: true_iff; omega)
+  show ?thesis
+  proof (cases xs)
+    case (Atoms nodes vars owners)
+    have Array.get (ArrayGrowth.pad nodes k Zero) (Array.length nodes + ?j) = Just Zero
+      using ArrayGrowth.get_pad_added[of nodes k Zero ?j] inside
+      by simp
+    then show ?thesis
+      using Workspace Atoms offset high
+      by (simp add: wire_variable.def Workspace.next_variable.def Workspace.node_of_variable.def)
+  qed
+qed
+
+/// Whether a request that is a gate clause names wires of a workspace
+/// only. Every other request does.
+def request_wired : Workspace.workspace → Workspace.request → prop where
+  request_wired ws r =
+    ∀codes k f. r = Workspace.Clause codes (Certificate.Blast (Blast.Gate k)) f ⇒
+      ∀c. c ∈ codes ⇒ wire_variable ws (Literal.variable c)
+
+/// Whether every gate clause that a workspace requests names its wires
+/// only.
+def gates_wired : Workspace.workspace → prop where
+  gates_wired ws = ∀r. r ∈ Workspace.requests ws ⇒ request_wired ws r
+
+/// A workspace that keeps the variables of another, with the same
+/// requests, keeps its gate clauses on wires.
+lemma gates_wired_variables:
+  assumes wired: gates_wired ws
+      and kept: keeps_variables ws ws'
+      and same: Workspace.requests ws' = Workspace.requests ws
+    shows gates_wired ws'
+using wired same kept_wire[OF kept]
+by (simp add: gates_wired.def request_wired.def; blast)
+
+/// Submitting a request whose gate clause names wires keeps the gate
+/// clauses on wires.
+lemma submit_wired:
+  assumes wired: gates_wired ws
+      and request: request_wired ws r
+    shows gates_wired (Workspace.submit ws r) ∧ Workspace.atoms (Workspace.submit ws r) = Workspace.atoms ws
+proof -
+  have same: wire_variable (Workspace.submit ws r) w = wire_variable ws w for w
+    by (rule same_atoms_wire[OF submit_atoms])
+  show ?thesis
+    using wired request same submit_atoms submit_requests
+    by (simp add: gates_wired.def request_wired.def; blast)
+qed
+
+/// The request of a blasting clause names wires when it is a gate clause:
+/// a gate clause naming a variable that is not a wire is refused.
+lemma blast_request_wired:
+  shows request_wired ws (blast_request ws codes leaf)
+proof (cases leaf)
+  case (Gate j)
+  have wires: wire_variable ws (Literal.variable c) if listed: allb (wire_code ws) codes = True
+                                                   and member: c ∈ codes
+      for c
+    using listed member allb_member[of (wire_code ws) codes] wire_code_variable[of ws c]
+    by (auto simp: true_iff)
+  show ?thesis
+    using Gate wires
+    by (cases (allb (wire_code ws) codes)) (auto simp: request_wired.def)
+next
+  case (Link j positive)
+  then show ?thesis
+    by (simp add: request_wired.def)
+qed
+
+/// Submitting observations keeps the gate clauses on wires and the atom
+/// table.
+lemma submit_observations_wired:
+  assumes wired: gates_wired ws
+    shows gates_wired (submit_observations ws observed) ∧
+      Workspace.atoms (submit_observations ws observed) = Workspace.atoms ws
+using wired
+proof (induct observed arbitrary: ws)
+  case (Nil ws')
+  then show ?case
+    by simp
+next
+  case (Cons v rest ws')
+  have gates_wired (Workspace.submit ws' (Workspace.Observe v)) ∧
+      Workspace.atoms (Workspace.submit ws' (Workspace.Observe v)) = Workspace.atoms ws'
+    using submit_wired[OF Cons.prems]
+    by (simp add: request_wired.def)
+  then show ?case
+    using Cons.IH
+    by simp
+qed
+
+/// Submitting blasting clauses keeps the gate clauses on wires and the
+/// atom table.
+lemma submit_clauses_wired:
+  assumes wired: gates_wired ws
+    shows gates_wired (submit_clauses ws queued) ∧ Workspace.atoms (submit_clauses ws queued) = Workspace.atoms ws
+using wired
+proof (induct queued arbitrary: ws)
+  case (Nil ws')
+  then show ?case
+    by simp
+next
+  case (Cons p rest ws')
+  obtain codes leaf where pair: p = (codes, leaf)
+    by (cases p) simp
+  have gates_wired (Workspace.submit ws' (blast_request ws' codes leaf)) ∧
+      Workspace.atoms (Workspace.submit ws' (blast_request ws' codes leaf)) = Workspace.atoms ws'
+    by (rule submit_wired[OF Cons.prems blast_request_wired])
+  then show ?case
+    using Cons.IH pair
+    by simp
+qed
+
+/// Submitting refusals keeps the gate clauses on wires and the atom table.
+lemma submit_refusals_wired:
+  assumes wired: gates_wired ws
+    shows gates_wired (submit_refusals ws n) ∧ Workspace.atoms (submit_refusals ws n) = Workspace.atoms ws
+using wired
+proof (induct n arbitrary: ws)
+  case (Zero ws')
+  then show ?case
+    by simp
+next
+  case (Suc m ws')
+  have gates_wired (Workspace.submit ws' Workspace.Refused) ∧
+      Workspace.atoms (Workspace.submit ws' Workspace.Refused) = Workspace.atoms ws'
+    using submit_wired[OF Suc.prems]
+    by (simp add: request_wired.def)
+  then show ?case
+    using Suc.IH
+    by simp
+qed
+
+/// Submitting the queued requests keeps the gate clauses on wires and the
+/// atom table.
+lemma submit_queued_wired:
+  assumes wired: gates_wired ws
+    shows gates_wired (submit_refusals (submit_clauses (submit_observations ws observed) queued) refused) ∧
+      Workspace.atoms (submit_refusals (submit_clauses (submit_observations ws observed) queued) refused) =
+        Workspace.atoms ws
+proof -
+  have observations: gates_wired (submit_observations ws observed) ∧
+      Workspace.atoms (submit_observations ws observed) = Workspace.atoms ws
+    by (rule submit_observations_wired[OF wired])
+  have clauses: gates_wired (submit_clauses (submit_observations ws observed) queued) ∧
+      Workspace.atoms (submit_clauses (submit_observations ws observed) queued) = Workspace.atoms ws
+    using submit_clauses_wired[of (submit_observations ws observed) queued] observations
+    by simp
+  show ?thesis
+    using submit_refusals_wired[of (submit_clauses (submit_observations ws observed) queued) refused] clauses
+    by simp
+qed
+
+/// The workspace that allocates the wires of a blasting run from its next
+/// variable on keeps its gate clauses on wires, keeps its variables, and
+/// has every wire of the run among its wires.
+lemma allocate_wires:
+  assumes first: start = Workspace.next_variable ws
+      and wired: gates_wired ws
+    shows gates_wired (if start <? after then fst (Workspace.fresh ws BitVectors (after - start)) else ws) ∧
+      keeps_variables ws (if start <? after then fst (Workspace.fresh ws BitVectors (after - start)) else ws) ∧
+      ∀w. wire_variable ws w ∨ start ≤ w ∧ w < after ⇒
+        wire_variable (if start <? after then fst (Workspace.fresh ws BitVectors (after - start)) else ws) w
+proof (cases (start <? after))
+  case True
+  let ?ws1 = fst (Workspace.fresh ws BitVectors (after - start))
+  have kept: keeps_variables ws ?ws1
+    by (rule fresh_keeps_variables)
+  have fresh: wire_variable ?ws1 w if low: start ≤ w
+                                  and high: w < after for w
+  proof -
+    have above: Workspace.next_variable ws ≤ w
+      using first low
+      by simp
+    have below: w < Workspace.next_variable ws + (after - start)
+      using first low high
+      by omega
+    show ?thesis
+      by (rule fresh_wires[OF above below])
+  qed
+  show ?thesis
+    using True gates_wired_variables[OF wired kept Agreed.fresh_requests] kept_wire[OF kept] fresh kept
+    by auto
+next
+  case False
+  have empty: ¬ (start ≤ w ∧ w < after) for w
+    using False
+    by (simp add: false_iff; omega)
+  show ?thesis
+    using False wired keeps_variables_refl[of ws] empty
+    by auto
+qed
+
+/// **Flushing a blasting run keeps the links fitting**: once its wires
+/// are allocated from the workspace's next variable on, every link of the
+/// run names a wire of the workspace, the atoms stay named, the gate
+/// clauses stay on wires and the variables are kept.
+lemma flush_links:
+  assumes result: flush s start after ws = (s', ws')
+      and first: start = Workspace.next_variable ws
+      and linked: links_fit t (λw. wire_variable ws w ∨ start ≤ w ∧ w < after) s ws
+      and named: atoms_named t s ws
+      and wired: gates_wired ws
+    shows links_fit t (wire_variable ws') s' ws' ∧ atoms_named t s' ws' ∧ gates_wired ws' ∧ keeps_variables ws ws'
+proof -
+  let ?ws1 = if start <? after then fst (Workspace.fresh ws BitVectors (after - start)) else ws
+  have allocated: gates_wired ?ws1 ∧ keeps_variables ws ?ws1 ∧
+      ∀w. wire_variable ws w ∨ start ≤ w ∧ w < after ⇒ wire_variable ?ws1 w
+    by (rule allocate_wires[OF first wired])
+  let ?s3 = with_refusals 0 (with_clauses [] (with_observations [] s))
+  let ?ws2 = submit_refusals (submit_clauses (submit_observations ?ws1 (reverse (observations s)))
+    (reverse (clauses s))) (refusals s)
+  have submitted: gates_wired ?ws2 ∧ Workspace.atoms ?ws2 = Workspace.atoms ?ws1
+    using submit_queued_wired[of ?ws1] allocated
+    by blast
+  have flushed: s' = ?s3 ∧ ws' = ?ws2
+    using result
+    by (simp add: flush.def let_in.def take_observations.def take_clauses.def take_refusals.def)
+  have kept: keeps_variables ws ws'
+    using keeps_variables_trans[of ws ?ws1 ?ws2] keeps_variables_same[of ?ws2 ?ws1] allocated submitted flushed
+    by simp
+  have wires: wire_variable ws w ∨ start ≤ w ∧ w < after ⇒ wire_variable ws' w for w
+    using allocated same_atoms_wire[of ?ws2 ?ws1 w] submitted flushed
+    by simp
+  have linked': links_fit t (wire_variable ws') s ws'
+    using links_fit_variables[OF linked kept] wires
+    by blast
+  have named': atoms_named t s ws'
+    by (rule atoms_named_variables[OF named kept])
+  show ?thesis
+    using linked' named' submitted flushed kept
+    by (simp add: links_fit.def atoms_named.def)
+qed
+
+/// A state that keeps the telescope of another keeps its links.
+lemma links_fit_telescope:
+  assumes linked: links_fit t wire s ws
+      and kept: keeps_telescope s s'
+    shows links_fit t wire s' ws
+using linked kept
+by (simp add: links_fit.def keeps_telescope.def)
+
+/// A code that a formed vector reads as nonzero lies inside it.
+lemma read_inside:
+  assumes formed: VectorLaws.well_formed codes
+      and nonzero: read codes i ≠ 0
+    shows i < Vector.size codes
+proof (cases (i <? Vector.size codes))
+  case True
+  then show ?thesis
+    by (simp add: true_iff)
+next
+  case False
+  have beyond: Vector.size codes ≤ i
+    using False
+    by (simp add: false_iff; omega)
+  show ?thesis
+    using read_beyond[OF formed beyond] nonzero
+    by simp
+qed
+
+/// Adding a node keeps the atoms named: the new node has no atom.
+lemma add_node_named:
+  assumes laid: laid_out s
+      and named: atoms_named t s ws
+    shows atoms_named t (add_node s u form operand_nodes width) ws
+proof -
+  let ?s' = add_node s u form operand_nodes width
+  have formed: VectorLaws.well_formed (atoms s) ∧ VectorLaws.well_formed (terms s) ∧
+      Vector.size (atoms s) = Vector.size (terms s)
+    using laid
+    by (simp add: laid_out.def vectors_formed.def)
+  have same: read (atoms ?s') n = read (atoms s) n for n
+    using read_push_zero[of (atoms s) n] formed add_node_fields[of s u form operand_nodes width]
+    by simp
+  have kept: read (atoms s) n ≠ 0 ⇒ read (terms ?s') n = read (terms s) n for n
+  proof -
+    assume atomic: read (atoms s) n ≠ 0
+    have inside: n < Vector.size (terms s)
+      using read_inside[of (atoms s) n] formed atomic
+      by simp
+    show read (terms ?s') n = read (terms s) n
+      using read_push_below[of (terms s) n u] formed inside add_node_fields[of s u form operand_nodes width]
+      by simp
+  qed
+  show ?thesis
+    using named same kept
+    by (auto simp: atoms_named.def)
+qed
+
+/// Registering a term keeps the atoms named.
+lemma register_named:
+  assumes laid: laid_out s
+      and named: atoms_named t s ws
+    shows atoms_named t (register s u form argument_terms width) ws
+using named add_node_named[OF laid named]
+by (auto simp: register.def)
+
+/// The codes of a list of terms that are all nonzero are nonzero codes of
+/// each term.
+lemma codes_registered:
+  shows allb (λcode. notb (code == 0)) [read codes a | a ← xs] = True ⇒ ∀a. a ∈ xs ⇒ read codes a ≠ 0
+by (induct xs) auto
+
+/// Registering a term keeps the state laid out.
+lemma register_laid_out:
+  assumes laid: laid_out s
+    shows laid_out (register s u form argument_terms width)
+proof -
+  let ?codes = [read (node_of_term s) a | a ← argument_terms]
+  have listed: ∀m. m ∈ [code - 1 | code ← ?codes] ⇒ m < Vector.size (terms s)
+      if nonzero: allb (λcode. notb (code == 0)) ?codes = True
+    using registered_nodes[OF laid, of argument_terms] codes_registered[of (node_of_term s) argument_terms] nonzero
+    by simp
+  have empty: laid_out (add_node s u Opaque Nil width)
+    using add_node_laid_out[OF laid, of Nil u Opaque width]
+    by simp
+  show ?thesis
+    using laid add_node_laid_out[OF laid] listed empty
+    by (auto simp: register.def)
+qed
+
+/// Registering opaque terms keeps the state laid out and the atoms named.
+lemma register_opaque_named:
+  assumes laid: laid_out s
+      and named: atoms_named t s ws
+    shows laid_out (register_opaque s term_table xs) ∧ atoms_named t (register_opaque s term_table xs) ws
+using laid named
+proof (induct xs arbitrary: s)
+  case (Nil s')
+  then show ?case
+    by simp
+next
+  case (Cons a rest s')
+  have laid': laid_out s'
+    using Cons.prems
+    by blast
+  have named': atoms_named t s' ws
+    using Cons.prems
+    by blast
+  let ?s1 = if bit_vector_sort (sort_of term_table a) then register s' a Opaque [] (sort_width (sort_of term_table a))
+            else s'
+  have first: laid_out ?s1 ∧ atoms_named t ?s1 ws
+    using laid' named' register_laid_out[OF laid'] register_named[OF laid' named']
+    by (cases (bit_vector_sort (sort_of term_table a))) auto
+  show ?case
+    using Cons.IH[of ?s1] first
+    by (simp add: let_in.def)
+qed
+
+/// Recording the atom of a registered Boolean node of the table, the
+/// workspace's atom of the node, keeps the atoms named.
+lemma register_atom_named:
+  assumes laid: laid_out s
+      and named: atoms_named t s ws
+      and inside: u < size t
+      and boolean: sort_of t u = Boolean
+      and atomic: Workspace.node_of_variable ws v = Suc u
+    shows atoms_named t (register_atom s u v) ws
+proof (cases (read (node_of_term s) u))
+  case Zero
+  then show ?thesis
+    using named
+    by (simp add: register_atom.def)
+next
+  case (Suc n)
+  have found: n < Vector.size (terms s) ∧ read (terms s) n = u
+    using laid Suc
+    by (simp add: laid_out.def; blast)
+  have formed: VectorLaws.well_formed (atoms s) ∧ Vector.size (atoms s) = Vector.size (terms s)
+    using laid
+    by (simp add: laid_out.def vectors_formed.def)
+  have fields: terms (register_atom s u v) = terms s ∧ atoms (register_atom s u v) = Vector.set (atoms s) n (Suc v)
+    using register_atom_fields[OF Suc, of v]
+    by simp
+  have reads: read (atoms (register_atom s u v)) m = (if n == m then Suc v else read (atoms s) m) for m
+    using read_set[of (atoms s) n (Suc v) m] formed found fields
+    by simp
+  have each: read (terms (register_atom s u v)) m < size t ∧
+      sort_of t (read (terms (register_atom s u v)) m) = Boolean ∧
+      Workspace.node_of_variable ws a = Suc (read (terms (register_atom s u v)) m)
+      if recorded: read (atoms (register_atom s u v)) m = Suc a for m a
+  proof (cases (n == m))
+    case True
+    then show ?thesis
+      using recorded reads fields found inside boolean atomic
+      by auto
+  next
+    case False
+    then show ?thesis
+      using recorded reads fields named
+      by (auto simp: atoms_named.def)
+  qed
+  show ?thesis
+    using each
+    by (auto simp: atoms_named.def)
+qed
+
+/// Sending a clause through a test, with a leaf that is no gate leaf,
+/// keeps the gate clauses on wires and the atom table.
+lemma submit_checked_wired:
+  assumes wired: gates_wired ws
+      and other: ∀k. g ≠ Certificate.Blast (Blast.Gate k)
+    shows gates_wired (Workspace.submit_checked V ws cs g f) ∧
+      Workspace.atoms (Workspace.submit_checked V ws cs g f) = Workspace.atoms ws ∧
+      Workspace.terms (Workspace.submit_checked V ws cs g f) = Workspace.terms ws
+proof -
+  have clause: request_wired ws (Workspace.Clause cs g f)
+    using other
+    by (simp add: request_wired.def)
+  have refused: request_wired ws Workspace.Refused
+    by (simp add: request_wired.def)
+  show ?thesis
+    using submit_wired[OF wired clause] submit_wired[OF wired refused] submit_terms
+    by (cases (traverse (Workspace.code_literal ws) cs)) (auto simp: Workspace.submit_checked.def)
+qed
+
+/// Taking the atom of a node keeps the gate clauses on wires, the
+/// alignment of the atom tables, the variables and the table, and gives
+/// the workspace's atom of the node.
+lemma atom_wired:
+  assumes wired: gates_wired ws
+      and aligned: atoms_aligned ws
+      and result: Workspace.atom ws u = (ws', v)
+    shows gates_wired ws' ∧ atoms_aligned ws' ∧ keeps_variables ws ws' ∧
+      Workspace.node_of_variable ws' v = Suc u ∧ Workspace.terms ws' = Workspace.terms ws
+proof -
+  have kept: keeps_variables ws ws'
+    by (rule atom_keeps_variables[OF result])
+  have same: Workspace.requests ws' = Workspace.requests ws
+    by (rule atom_requests[OF result])
+  have node: Workspace.node_of_variable ws' v = Suc u
+    using atom_node[OF aligned result]
+    by (simp add: Workspace.node_of_variable.def)
+  show ?thesis
+    using gates_wired_variables[OF wired kept same] atom_aligned[OF aligned result] kept node atom_terms[OF result]
+    by simp
+qed
+
+/// The atoms, links and workspace facts that a registered state keeps.
+def registered : table → State.state → Workspace.workspace → prop where
+  registered t s ws =
+    atoms_named t s ws ∧ links_fit t (wire_variable ws) s ws ∧ gates_wired ws ∧ atoms_aligned ws
+
+/// Registering the Boolean node `u` of the workspace's table with its
+/// atom, possibly sending the unit clause of its truth, keeps the atoms,
+/// the links and the workspace facts.
+lemma register_boolean:
+  assumes laid: laid_out s
+      and kept: registered (Workspace.terms ws) s ws
+      and inside: u < size (Workspace.terms ws)
+      and boolean: sort_of (Workspace.terms ws) u = Boolean
+      and result: Workspace.atom ws u = (ws1, v)
+    shows registered (Workspace.terms ws) s ws1 ∧ registered (Workspace.terms ws) (register_atom s u v) ws1 ∧
+      registered (Workspace.terms ws) s (Workspace.submit_checked V ws1 cs Certificate.WordEquation f) ∧
+      keeps_variables ws ws1 ∧
+      keeps_variables ws (Workspace.submit_checked V ws1 cs Certificate.WordEquation f) ∧
+      Workspace.terms ws1 = Workspace.terms ws ∧
+      Workspace.terms (Workspace.submit_checked V ws1 cs Certificate.WordEquation f) = Workspace.terms ws
+proof -
+  let ?table = Workspace.terms ws
+  let ?ws2 = Workspace.submit_checked V ws1 cs Certificate.WordEquation f
+  have wired: gates_wired ws
+    using kept
+    by (simp add: registered.def)
+  have aligned: atoms_aligned ws
+    using kept
+    by (simp add: registered.def)
+  have atomed: gates_wired ws1 ∧ atoms_aligned ws1 ∧ keeps_variables ws ws1 ∧
+      Workspace.node_of_variable ws1 v = Suc u ∧ Workspace.terms ws1 = ?table
+    by (rule atom_wired[OF wired aligned result])
+  have named1: atoms_named ?table s ws1
+    using atoms_named_variables[of ?table s ws ws1] kept atomed
+    by (simp add: registered.def)
+  have linked1: links_fit ?table (wire_variable ws1) s ws1
+    using links_fit_variables[of ?table (wire_variable ws) s ws ws1 (wire_variable ws1)] kept atomed kept_wire
+    by (simp add: registered.def; blast)
+  have first: registered ?table s ws1
+    using named1 linked1 atomed
+    by (simp add: registered.def)
+  have atomic: registered ?table (register_atom s u v) ws1
+    using register_atom_named[OF laid named1 inside boolean] atomed
+      links_fit_telescope[OF linked1 register_atom_keeps_telescope]
+    by (simp add: registered.def)
+  have checked: gates_wired ?ws2 ∧ Workspace.atoms ?ws2 = Workspace.atoms ws1 ∧
+      Workspace.terms ?ws2 = Workspace.terms ws1
+    using submit_checked_wired[of ws1 Certificate.WordEquation V cs f] atomed
+    by simp
+  have kept2: keeps_variables ws1 ?ws2
+    using keeps_variables_same[of ?ws2 ws1] checked
+    by simp
+  have same: wire_variable ?ws2 w = wire_variable ws1 w for w
+    using same_atoms_wire[of ?ws2 ws1 w] checked
+    by simp
+  have second: registered ?table s ?ws2
+    using first checked same atoms_named_variables[OF named1 kept2]
+    by (simp add: registered.def links_fit.def atoms_aligned.def Workspace.node_of_variable.def)
+  show ?thesis
+    using first atomic second atomed kept2 keeps_variables_trans[of ws ws1 ?ws2] checked
+    by simp
+qed
+
+/// **Registering a term keeps the atoms named and the links fitting** in
+/// the workspace's table: the atom that a Boolean node gets is the
+/// workspace's atom of the node, and the workspace keeps its gate clauses
+/// on wires, the alignment of its atom tables, its variables and its
+/// table.
+lemma register_term_links:
+  assumes laid: laid_out (bits s)
+      and kept: registered (Workspace.terms ws) (bits s) ws
+      and inside: u < size (Workspace.terms ws)
+      and result: register_term s u ws = (s', ws')
+    shows registered (Workspace.terms ws) (bits s') ws' ∧ keeps_variables ws ws' ∧
+      Workspace.terms ws' = Workspace.terms ws
+proof -
+  let ?table = Workspace.terms ws
+  let ?shape = node_shape ?table u
+  let ?listed = if opaque_shape ?shape then [] else arguments_of ?table u
+  let ?s1 = register_opaque (bits s) ?table (arguments_of ?table u)
+  let ?s2 = register ?s1 u ?shape ?listed (sort_width (sort_of ?table u))
+  have named: atoms_named ?table (bits s) ws
+    using kept
+    by (simp add: registered.def)
+  have first: laid_out ?s1 ∧ atoms_named ?table ?s1 ws
+    by (rule register_opaque_named[OF laid named])
+  have laid2: laid_out ?s2
+    using register_laid_out[of ?s1] first
+    by blast
+  have kept2: keeps_telescope (bits s) ?s2
+    using Agreed.keeps_telescope_trans[OF Agreed.register_opaque_keeps_telescope register_keeps_telescope]
+    by blast
+  have linked: links_fit ?table (wire_variable ws) (bits s) ws
+    using kept
+    by (simp add: registered.def)
+  have second: registered ?table ?s2 ws
+    using register_named[of ?s1] first kept links_fit_telescope[OF linked kept2]
+    by (simp add: registered.def; blast)
+  obtain ws1 v where atomed: Workspace.atom ws u = (ws1, v)
+    by (cases (Workspace.atom ws u)) simp
+  show ?thesis
+  proof (cases (sort_of ?table u == Boolean))
+    case False
+    then show ?thesis
+      using result second keeps_variables_refl[of ws]
+      by (auto simp: register_term.def let_in.def)
+  next
+    case True
+    have boolean: sort_of ?table u = Boolean
+      using True
+      by simp
+    have facts: registered ?table ?s2 ws1 ∧ registered ?table (register_atom ?s2 u v) ws1 ∧
+        registered ?table ?s2 (Workspace.submit_checked word_test ws1 cs Certificate.WordEquation False) ∧
+        keeps_variables ws ws1 ∧
+        keeps_variables ws (Workspace.submit_checked word_test ws1 cs Certificate.WordEquation False) ∧
+        Workspace.terms ws1 = ?table ∧
+        Workspace.terms (Workspace.submit_checked word_test ws1 cs Certificate.WordEquation False) = ?table for cs
+      by (rule register_boolean[OF laid2 second inside boolean atomed])
+    show ?thesis
+      using result True atomed facts
+      by (cases (Words.equation_truth ?table u)) (auto simp: register_term.def let_in.def)
+  qed
+qed

@@ -1,0 +1,538 @@
+/// Retaining the model and propagation invariants during search maintenance.
+///
+/// Pruning removes only redundant clauses. Compaction copies the
+/// surviving clauses and rebuilds the watch lists. Both operations must
+/// preserve the witnesses that a processed trail prefix provides for
+/// the watched literals, including at every saved decision boundary.
+theory Logic.Propositional.SAT.CDCL.Search.Retention where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Vector.Pool.Accounting
+open import Data.Vector.Pool.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Compaction as Compaction
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+import Logic.Propositional.SAT.CDCL.Decide.Queue as Queue
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+open import Logic.Propositional.SAT.CDCL.Propagate.Prefixes
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Saturation
+open import Logic.Propositional.SAT.CDCL.Search.Accounting
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Collect.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Collect.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Propagation
+open import Logic.Propositional.SAT.CDCL.Search.Reduce.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Reduce.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Restart
+open import Logic.Propositional.SAT.CDCL.Search.Roots
+open import Logic.Propositional.SAT.CDCL.Search.Support
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.Watch.Accounting
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Coverage
+open import Order.Linear
+
+/// Maintenance preserves the input, activity flags and reconstruction
+/// stack and leaves the propagation cursor and watch lists ready for
+/// another round.
+def retained : solver τ γ → solver τ γ → prop where
+  retained s t =
+    preserves_input s t ∧ keeps_variables t s ∧ extension t = extension s ∧
+    scan_bounds t ∧ propagation_ready t
+
+/// Two consecutive maintenance steps preserve the same information.
+lemma retained_transitive:
+  assumes first: retained s t
+      and second: retained t u
+    shows retained s u
+using first second preserves_input_transitive[of s t u]
+by (auto simp: retained.def keeps_variables.def)
+
+/// The literals of every live clause in the new arena are those of a
+/// live clause in the old arena, in the same order. In particular, the
+/// first two literals are still the watched pair.
+def copies_live : Arena.arena → Arena.arena → prop where
+  copies_live a b =
+    ∀r. r ∈ Layout.references b ⇒ ¬lift (Arena.garbage b r) ⇒
+      ∃d. d ∈ Layout.references a ∧ ¬lift (Arena.garbage a d) ∧
+        Arena.literals b r = Arena.literals a d ∧ Arena.redundant b r = Arena.redundant a d
+
+/// Any restriction on the literals of live irredundant clauses still
+/// holds after copying the survivors.
+lemma irredundant_copies:
+  assumes copied: copies_live a b
+      and before: irredundant_literals a P
+    shows irredundant_literals b P
+using copied before
+by (auto simp: copies_live.def irredundant_literals.def)
+
+/// Changing only heuristic data leaves every input witness and every
+/// propagation boundary intact.
+lemma retained_keeps:
+  assumes bounds: scan_bounds s
+      and ready: propagation_ready s
+      and same: keeps_engine t s
+      and cursor: propagated t = propagated s
+      and stack: extension t = extension s
+    shows retained s t
+proof -
+  note definitions = supported_levels.def supported.def false_before.def level_start.def trail_at.def
+  have prepared: propagation_ready t
+    using ready same cursor
+    by (simp add: propagation_ready.def prefixes_supported.def keeps_engine.def definitions)
+  have counted: scan_bounds t
+      and variables: keeps_variables t s
+    using same cursor bounds
+    by (simp add: keeps_engine.def scan_bounds.def watch_counts.def keeps_variables.def)
+  show ?thesis
+    using preserves_input_keeps[OF same] counted variables stack prepared
+    by (simp add: retained.def)
+qed
+
+/// Updating the counters or heuristics after a maintenance step leaves
+/// its effect on the clauses and propagation unchanged.
+lemma retained_finish:
+  assumes first: retained s u
+      and same: keeps_engine t u
+      and cursor: propagated t = propagated u
+      and stack: extension t = extension u
+    shows retained s t
+proof -
+  have bounds: scan_bounds u
+      and ready: propagation_ready u
+    using first
+    by (simp add: retained.def)
+  show ?thesis
+    by (rule retained_transitive[OF first retained_keeps[OF bounds ready same cursor stack]])
+qed
+
+/// A witness in the trail for two failed watches is also a witness for
+/// the copy of their clause.
+lemma supported_copies:
+  assumes copied: copies_live (arena s) (arena t)
+      and entries: trail t = trail s
+      and before: supported s p q
+    shows supported t p q
+proof -
+  have witness: ∃i < q. trail_at t i ∈ Arena.literals (arena t) r
+      if listed: r ∈ Layout.references (arena t)
+     and live: ¬lift (Arena.garbage (arena t) r)
+     and both: ∀l ← take 2 (Arena.literals (arena t) r). false_before t p l for r
+  proof -
+    obtain d where old: d ∈ Layout.references (arena s)
+               and alive: ¬lift (Arena.garbage (arena s) d)
+               and same: Arena.literals (arena t) r = Arena.literals (arena s) d
+      using copied listed live
+      by (auto simp: copies_live.def)
+    have failed: ∀l ← take 2 (Arena.literals (arena s) d). false_before s p l
+      using both entries same
+      by (simp add: false_before.def trail_at.def)
+    have ∃i < q. trail_at s i ∈ Arena.literals (arena s) d
+      using before old alive failed
+      by (auto simp: supported.def)
+    then show ?thesis
+      using same entries
+      by (simp add: trail_at.def)
+  qed
+  show ?thesis
+    using witness
+    by (auto simp: supported.def)
+qed
+
+/// Copying surviving clauses preserves all supported prefixes when the
+/// trail and the decision boundaries remain in place.
+lemma prefixes_copies:
+  assumes copied: copies_live (arena s) (arena t)
+      and entries: trail t = trail s
+      and count: assigned t = assigned s
+      and stack: control t = control s
+      and depth: level t = level s
+      and before: prefixes_supported s p
+    shows prefixes_supported t p
+proof -
+  have current: supported s p (assigned s)
+      and prior: supported_levels s
+      and below: p ≤ assigned s
+    using before
+    by (simp add: prefixes_supported.def)
+  have cuts: supported_levels t
+    using prior stack depth supported_copies[OF copied entries]
+    by (auto simp: supported_levels.def level_start.def)
+  show ?thesis
+    using cuts below count supported_copies[OF copied entries current]
+    by (simp add: prefixes_supported.def)
+qed
+
+section Collection
+
+/// Every reference in the compacted arena comes from a live clause.
+/// Compaction copies its literals and all its flags.
+lemma compact_copies:
+  assumes formed: Layout.well_formed a
+      and run: Arena.compact a = (old, b)
+    shows copies_live a b
+proof -
+  have origin: ∃d. d ∈ Layout.references a ∧ ¬lift (Arena.garbage a d) ∧
+      Arena.literals b r = Arena.literals a d ∧ Arena.redundant b r = Arena.redundant a d
+      if listed: r ∈ Layout.references b for r
+  proof -
+    obtain d where present: d ∈ Layout.references a
+               and live: ¬lift (Arena.garbage a d)
+               and moved: r = Arena.forwarded old d
+      using listed Compaction.well_formed_compact[OF formed run]
+      by (auto simp: Compaction.live.def list.member_map)
+    have same: Arena.literals b r = Arena.literals a d ∧ Arena.redundant b r = Arena.redundant a d
+      using Compaction.forwarded_live[OF formed run present live] moved
+      by (simp add: Compaction.copied.def Arena.redundant.def)
+    show ?thesis
+      using present live same
+      by blast
+  qed
+  show ?thesis
+    using origin
+    by (auto simp: copies_live.def)
+qed
+
+/// A clause witnessing coverage is live and irredundant, so compaction
+/// leaves an identical witness at its new reference.
+lemma represented_compact:
+  assumes formed: Layout.well_formed a
+      and run: Arena.compact a = (old, b)
+      and before: represented a ls
+    shows represented b ls
+proof -
+  obtain r where listed: r ∈ Layout.references a
+             and live: ¬lift (Arena.garbage a r)
+             and original: Arena.redundant a r = False
+             and subset: ∀l. l ∈ Arena.literals a r ⇒ l ∈ ls
+    using before
+    by (auto simp: represented.def)
+  have flag: Arena.redundant b (Arena.forwarded old r) = False
+    using original Compaction.forwarded_live[OF formed run listed live]
+    by (simp add: Compaction.copied.def Arena.redundant.def)
+  show ?thesis
+    using flag subset forwarded_live_clause[OF formed run listed live]
+    by (auto simp: represented.def)
+qed
+
+/// Rebuilding the watches after collection restores both their
+/// coverage of live clauses and the counts used for propagation fuel.
+lemma retained_collect:
+  assumes formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and previous: prefixes_supported s (propagated s)
+    shows retained s (collect s)
+proof -
+  let ?t = collect s
+  obtain old b where run: Arena.compact (arena s) = (old, b)
+    by (cases (Arena.compact (arena s))) auto
+  have fields: trail ?t = trail s
+      and size: assigned ?t = assigned s
+      and stack: control ?t = control s
+      and depth: level ?t = level s
+      and arena: arena ?t = b
+    using collect_fields[OF run] collect_levels[of s]
+    by simp
+  have copied: copies_live (arena s) (arena ?t)
+    using arena compact_copies[OF formed run]
+    by simp
+  have cursor: propagated ?t = propagated s
+      and rebuilt: watches ?t = Watch.rebuild (variables s) b
+      and variables: keeps_variables ?t s
+      and reconstruction: extension ?t = extension s
+    using run
+    by (simp add: collect.def keeps_variables.def)
+  have covered: ∀ls. covered s ls ⇒ covered ?t ls
+    using collect_fields[OF run] collect_levels[of s] represented_compact[OF formed run]
+    by (auto simp: covered.def value.def level_of.def)
+  have input: preserves_input s ?t
+    using covered irredundant_copies[OF copied]
+    by (auto simp: preserves_input.def)
+  have prefixes: prefixes_supported ?t (propagated ?t)
+    using cursor prefixes_copies[OF copied fields size stack depth previous]
+    by simp
+  have layout: Layout.well_formed b
+      and fitting: clauses_fit b (variables s)
+    using Compaction.well_formed_compact[OF formed run] clauses_fit_collect[OF formed fit] arena
+    by simp
+  have complete: watches_complete (arena ?t) (watches ?t)
+    using watches_complete_rebuild[OF layout fitting] arena rebuilt
+    by simp
+  have bounds: scan_bounds ?t
+    using rebuilt variables rebuild_accounting[of (variables s) b] prefixes
+    by (simp add: scan_bounds.def watch_counts.def keeps_variables.def prefixes_supported.def)
+  show ?thesis
+    using input variables reconstruction bounds complete prefixes
+    by (simp add: retained.def propagation_ready.def)
+qed
+
+section Reduction
+
+/// Pruning never revives a discarded clause. Every survivor occurs
+/// at the original reference with the same literals and redundancy.
+lemma prune_copies:
+  assumes spared: spares vs rs a b
+      and retained: retains_irredundant a b
+    shows copies_live a b
+proof -
+  have old: r ∈ Layout.references a ∧ ¬lift (Arena.garbage a r) ∧
+      Arena.literals b r = Arena.literals a r ∧ Arena.redundant b r = Arena.redundant a r
+      if listed: r ∈ Layout.references b
+     and live: ¬lift (Arena.garbage b r) for r
+    using spared retained listed live
+    by (auto simp: spares.def retains_irredundant.def)
+  show ?thesis
+    using old
+    by (auto simp: copies_live.def)
+qed
+
+/// An irredundant subclause remains a witness at the same reference
+/// because pruning leaves its garbage and redundancy flags untouched.
+lemma represented_prune:
+  assumes spared: spares vs rs a b
+      and retained: retains_irredundant a b
+      and before: represented a ls
+    shows represented b ls
+proof -
+  obtain r where listed: r ∈ Layout.references a
+             and live: ¬lift (Arena.garbage a r)
+             and original: Arena.redundant a r = False
+             and subset: ∀l. l ∈ Arena.literals a r ⇒ l ∈ ls
+    using before
+    by (auto simp: represented.def)
+  have present: r ∈ Layout.references b
+      and alive: ¬lift (Arena.garbage b r)
+      and flag: Arena.redundant b r = False
+      and same: Arena.literals b r = Arena.literals a r
+    using spared retained listed live original
+    by (auto simp: spares.def retains_irredundant.def)
+  show ?thesis
+    using present alive flag same subset
+    by (auto simp: represented.def)
+qed
+
+/// Before compaction the surviving clauses still have their old
+/// watches. Rebuilding after compaction restores a complete watch pool.
+theorem retained_reduce:
+  assumes ready: search_invariant s
+      and before: propagation_ready s
+    shows retained s (reduce s)
+proof -
+  have formed: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and previous: prefixes_supported s (propagated s)
+    using ready before
+    by (auto simp: search_invariant.def idle_invariant.def engine_invariant.def propagation_ready.def)
+  obtain b l c h where spared: spares (values s) (reasons s) (arena s) b
+                   and flags: retains_irredundant (arena s) b
+                   and shape: reduce s =
+                     with_schedule h (with_counts c (collect (with_log l (with_arena b s))))
+    by (rule reduce_retains[OF formed])
+  let ?u = with_log l (with_arena b s)
+  have copied: copies_live (arena s) (arena ?u)
+    using prune_copies[OF spared flags]
+    by simp
+  have input: preserves_input s ?u
+    using represented_prune[OF spared flags] irredundant_copies[OF copied]
+    by (auto simp: preserves_input.def covered.def value.def level_of.def)
+  have layout: Layout.well_formed (arena ?u)
+      and fitting: clauses_fit (arena ?u) (variables ?u)
+    using spared clauses_fit_spares[OF spared fit]
+    by (simp add: spares.def)
+  have prefixes: prefixes_supported ?u (propagated s)
+    by (rule prefixes_copies[OF copied]) (simp add: previous)
+  have restored: retained ?u (collect ?u)
+    by (rule retained_collect[OF layout fitting]) (simp add: prefixes)
+  have last: preserves_input ?u (collect ?u)
+    using restored
+    by (simp add: retained.def)
+  have result: retained s (collect ?u)
+    using restored preserves_input_transitive[OF input last]
+    by (simp add: retained.def keeps_variables.def)
+  show ?thesis
+    by (rule retained_finish[OF result]) (simp add: shape keeps_engine.def)
+qed
+
+section Restarts
+
+/// Once the solver has recorded every root unit, a true root literal
+/// witnessing coverage must lie in the fixed prefix.
+lemma root_coverage:
+  assumes ready: search_invariant s
+      and roots: roots_fixed s
+      and before: covered s ls
+    shows fixed_coverage s ls
+proof -
+  have consistent: trail_consistent s
+    using ready
+    by (simp add: search_invariant.def idle_invariant.def engine_invariant.def trail_invariant.def)
+  have witness: ∃q < fixed s. trail_at s q ∈ ls
+      if member: l ∈ ls
+     and held: value s l = Holds
+     and root: level_of s (variable l) = 0 for l
+  proof -
+    obtain q where below: q < assigned s
+               and entry: trail_at s q = l
+      using holds_on_trail[OF consistent held]
+      by blast
+    have q < fixed s
+      using below entry root roots
+      by (simp add: roots_fixed.def)
+    then show ?thesis
+      using entry member
+      by blast
+  qed
+  show ?thesis
+    using before witness
+    by (auto simp: covered.def fixed_coverage.def)
+qed
+
+/// Backtracking leaves the fixed root prefix and every live clause in
+/// place. If the level drops, the saved decision boundary supplies the
+/// propagation witnesses for the shorter trail.
+lemma retained_backtrack:
+  assumes ready: search_invariant s
+      and roots: roots_fixed s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+    shows retained s (backtrack s k)
+proof -
+  let ?u = backtrack s k
+  have valid: search_invariant ?u
+    by (rule backtrack_search[OF ready])
+  have cover: covered ?u ls if old: covered s ls for ls
+  proof -
+    have prior: fixed_coverage s ls
+      by (rule root_coverage[OF ready roots old])
+    show ?thesis
+      by (rule covered_fixed[OF valid fixed_coverage_backtrack[OF prior]])
+  qed
+  have arena: arena ?u = arena s
+      and lists: watches ?u = watches s
+      and variables: keeps_variables ?u s
+      and stack: extension ?u = extension s
+    by (cases (level s ≤ k); cases (Mode.stable (mode s))) (simp add: backtrack.def keeps_variables.def)
+  have input: preserves_input s ?u
+    using cover arena
+    by (auto simp: preserves_input.def)
+  have complete: watches_complete (arena ?u) (watches ?u)
+      and previous: supported_levels s
+    using before arena lists
+    by (simp add: propagation_ready.def prefixes_supported.def)
+  have prefixes: prefixes_supported ?u (propagated ?u)
+  proof (cases (k < level s))
+    case True
+    then show ?thesis
+      by (rule prefixes_backtrack[OF previous])
+  next
+    case False
+    have level s ≤ k
+      using False
+      by omega
+    then show ?thesis
+      using before
+      by (simp add: backtrack_above propagation_ready.def)
+  qed
+  show ?thesis
+    using input variables stack scan_bounds_backtrack[OF bounds, of k] complete prefixes
+    by (simp add: retained.def propagation_ready.def)
+qed
+
+/// Selecting the restart level changes only the heap or queue of
+/// decision variables.
+lemma retained_reuse:
+  assumes ready: search_invariant s
+      and roots: roots_fixed s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and reused: reuse_level (record_phases s n) = (u, k)
+    shows retained s u ∧ search_invariant u ∧ roots_fixed u
+proof -
+  let ?t = record_phases s n
+  obtain a v where popped: pop_free (variables ?t) (activity ?t) (values ?t) (active ?t) = (a, v)
+    by (cases (pop_free (variables ?t) (activity ?t) (values ?t) (active ?t))) auto
+  obtain q c where offered: Queue.candidate (queue ?t) (values ?t) (active ?t) = (q, c)
+    by (cases (Queue.candidate (queue ?t) (values ?t) (active ?t))) auto
+  have cursor: propagated u = propagated s
+      and stack: extension u = extension s
+    using reused popped offered
+    by (cases (reuse_trail (parameters ?t)); cases (Mode.stable (mode ?t));
+      auto simp: reuse_level.def record_phases.def)
+  have selected: keeps_engine u ?t
+      and marked: Array.length (marks u) = Array.length (marks s)
+      and untouched: touched u = touched s
+    using reuse_level_keeps[OF reused]
+    by (simp add: record_phases.def)
+  have same: keeps_engine u s
+    by (rule keeps_engine_transitive[OF record_phases_keeps selected])
+  show ?thesis
+    using retained_keeps[OF bounds before same cursor stack]
+      keeps_engine_search[OF same marked untouched ready] roots_fixed_keeps[OF same roots]
+    by simp
+qed
+
+/// Restarting selects a reusable trail prefix, backtracks to it and
+/// updates the restart statistics.
+theorem retained_restart:
+  assumes ready: search_invariant s
+      and roots: roots_fixed s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+    shows retained s (restart s)
+proof -
+  let ?t = record_phases s (assigned s)
+  obtain u k where reused: reuse_level ?t = (u, k)
+    by (cases (reuse_level ?t)) auto
+  have first: retained s u
+      and valid: search_invariant u
+      and fixed: roots_fixed u
+      and counted: scan_bounds u
+      and prepared: propagation_ready u
+    using retained_reuse[OF ready roots bounds before reused]
+    by (auto simp: retained.def)
+  let ?v = backtrack u k
+  have second: retained s ?v
+    by (rule retained_transitive[OF first retained_backtrack[OF valid fixed counted prepared]])
+  have same: keeps_engine (restart s) ?v
+      and cursor: propagated (restart s) = propagated ?v
+      and stack: extension (restart s) = extension ?v
+    using reused
+    by (cases (Mode.stable (mode ?v))) (simp add: restart.def keeps_engine.def)
+  show ?thesis
+    by (rule retained_finish[OF second same cursor stack])
+qed
+
+/// Switching between focused and stable search affects only the
+/// decision heuristic and schedule.
+theorem retained_switch:
+  assumes bounds: scan_bounds s
+      and before: propagation_ready s
+    shows retained s (switch_mode s)
+proof -
+  let ?m = Mode.switch (mode s) (conflicts (counts s)) (ticks (counts s))
+  show ?thesis
+    by (rule retained_keeps[OF bounds before]; cases (Mode.stable ?m);
+      simp add: switch_mode.def keeps_engine.def)
+qed

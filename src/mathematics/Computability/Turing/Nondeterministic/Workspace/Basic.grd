@@ -1,0 +1,406 @@
+/// Physical storage for suspended midpoint queries.
+///
+/// The native midpoint search keeps its whole state on one work tape over the
+/// finite [`workspace_symbol`] alphabet of the source machine. This theory
+/// encodes a configuration by its state, marked tape cells and end marker; a
+/// natural by its fixed-width binary digits, least significant first; an
+/// optional pending pivot; a suspended frame by its two counters and three
+/// bounded configuration fields; and the stack of frames, topmost first, above
+/// one bottom marker. Each decoder reads exactly its own field and leaves any
+/// physical suffix, and each encoding has an exact charged length, so a stack
+/// of frames fits the window its frame allowance predicts.
+theory Computability.Turing.Nondeterministic.Workspace.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Division
+import Computability.Turing.Machine as Machine
+open import Computability.Turing.Nondeterministic.Basic
+open import Computability.Turing.Nondeterministic.Time
+import Computability.Turing.Space as Space
+import Computability.Turing.Tape.Basic as Tape
+import Computability.Turing.Track.Basic as Track
+import Computability.Turing.Track.Decoding as TrackDecode
+open import Data.Boolean.Basic
+import Data.Boolean.Equality
+open import Data.List.Basic as List
+import Data.Maybe.Basic as Maybe
+open import Data.Product.Basic as Product
+import Data.Product.Equality
+import Data.Word.Binary as Binary
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Relation.FiniteClosure
+open import Sets.Set.Basic
+
+/// The native renderer enumerates configurations through an explicit
+/// reversal of stored left positions. The raw packed decoder is retained;
+/// every resulting tape still uses the usual nearest-first convention.
+def workspace_configuration_at_rank : list σ → list α → ℕ → ℕ →
+    Maybe.maybe (Machine.configuration σ α) where
+  workspace_configuration_at_rank states alphabet bound rank =
+    Maybe.map (Product.map identity Tape.reverse_left) (Space.configuration_at_rank states alphabet bound rank)
+
+/// The enumeration permutation preserves and reflects absent entries.
+lemma workspace_configuration_at_rank_missing:
+  shows workspace_configuration_at_rank states alphabet bound rank = Maybe.Nothing ⇔
+    Space.configuration_at_rank states alphabet bound rank = Maybe.Nothing
+by (simp only: workspace_configuration_at_rank.def Maybe.map_eq_nothing)
+
+/// Every successful native index lies in the original bounded configuration
+/// carrier, with the same state, alphabet support and charged allowance.
+lemma workspace_configuration_at_rank_sound:
+  assumes decoded: workspace_configuration_at_rank states alphabet bound rank = Maybe.Just c
+    shows c ∈ Space.bounded_configurations states alphabet bound
+proof -
+  obtain original where raw: Space.configuration_at_rank states alphabet bound rank = Maybe.Just original
+                    and same: Product.map identity Tape.reverse_left original = c
+    using decoded
+    by (simp only: workspace_configuration_at_rank.def Maybe.map_eq_just; iprover)
+  have supported: Product.map identity Tape.reverse_left original ∈ Space.bounded_configurations states alphabet bound
+    using Space.configuration_at_rank_sound[OF raw]
+    by (simp only: Space.member_bounded_configurations_reverse_left)
+  show ?thesis
+    using supported
+    by (simp only: same)
+qed
+
+/// Every bounded configuration has a native index below the original count.
+/// The raw completeness witness is chosen for its explicit involutive
+/// partner, so coverage follows pointwise rather than from equal counts.
+theorem workspace_configuration_at_rank_complete:
+  assumes listed: c ∈ Space.bounded_configurations states alphabet bound
+    shows ∃rank < Space.configuration_rank_count states alphabet bound.
+      workspace_configuration_at_rank states alphabet bound rank = Maybe.Just c
+proof -
+  have partner: Product.map identity Tape.reverse_left c ∈ Space.bounded_configurations states alphabet bound
+    by (simp only: Space.member_bounded_configurations_reverse_left listed)
+  obtain rank where below: rank < Space.configuration_rank_count states alphabet bound
+                and raw: Space.configuration_at_rank states alphabet bound rank = Maybe.Just (Product.map identity Tape.reverse_left c)
+    using Space.configuration_at_rank_complete[OF partner]
+    by iprover
+  have involution: Product.map identity Tape.reverse_left (Product.map identity Tape.reverse_left c) = c
+    by (cases c) (simp only: Product.map_pair identity_apply Tape.reverse_left_involution)
+  have found: workspace_configuration_at_rank states alphabet bound rank = Maybe.Just c
+    by (simp only: workspace_configuration_at_rank.def raw Maybe.map.simps involution)
+  show ?thesis
+    by (iprover only: below found)
+qed
+
+/// The complete pointwise bridge reverses exactly the decoded left word,
+/// retaining the state, head, right word and width-validation outcome.
+lemma workspace_configuration_at_rank_sides:
+    fixes left right : list α
+      and a : α
+  assumes raw: Space.configuration_at_rank states alphabet bound rank =
+      Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound left a right)
+    shows workspace_configuration_at_rank states alphabet bound rank =
+      Maybe.map (λt. (q, t)) (Space.tape_of_bounded_width bound (List.reverse left) a right)
+proof -
+  have commute: Maybe.map (Product.map identity Tape.reverse_left) (Maybe.map (λt. (q, t)) tape) =
+      Maybe.map (λt. (q, t)) (Maybe.map Tape.reverse_left tape) for tape : Maybe.maybe (Tape.tape α)
+    by (cases tape) (simp only: Maybe.map.simps Product.map_pair identity_apply)
+  show ?thesis
+    by (simp only: workspace_configuration_at_rank.def raw commute Space.tape_of_bounded_width_reverse_left)
+qed
+
+/// A physical workspace separates counters, state tags, marked tape symbols
+/// and field boundaries. For a fixed machine only its finite state and
+/// symbol supports are needed for the corresponding tagged payloads.
+data workspace_symbol σ α
+  /// The start of a suspended query.
+  = FrameStart
+  /// One binary counter digit.
+  | CounterBit bool
+  /// The state prefix of a stored configuration.
+  | StoredState σ
+  /// One logical tape cell and its scanned-cell marker.
+  | StoredCell (α × bool)
+  /// A pending pivot is present and a configuration field follows.
+  | PivotPresent
+  /// The end of a tape field or an absent optional configuration.
+  | FieldEnd
+  /// The physical boundary below all suspended queries.
+  | StackBottom
+  deriving eq
+
+/// The workspace alphabet of a fixed source machine is given by its finite
+/// state and tape-symbol lists and the finitely many control tags.
+def workspace_alphabet : list σ → list α → list (workspace_symbol σ α) where
+  workspace_alphabet states alphabet =
+    [FrameStart; PivotPresent; FieldEnd; StackBottom; CounterBit False; CounterBit True] ++
+      List.map StoredState states ++ [StoredCell (a, marked) | a ← alphabet, marked ← [False; True]]
+
+/// Represent a configuration by its state, marked tape cells and end marker.
+def encode_configuration : Machine.configuration σ α → list (workspace_symbol σ α) where
+  encode_configuration c =
+    StoredState (fst c) # (List.map StoredCell (Track.encode (snd c)) ++ [FieldEnd])
+
+/// Collect storage cells up to the first symbol of another kind.
+fun take_cells : list (workspace_symbol σ α) →
+    list (α × bool) × list (workspace_symbol σ α) where
+  take_cells [] = ([], []) |
+  take_cells (symbol # residual) =
+    (case symbol of StoredCell cell ⇒
+      (let (cells, suffix) = take_cells residual in (cell # cells, suffix)) |
+      _ ⇒ ([], symbol # residual))
+
+/// Every encoded tape field leaves its delimiter and tail available for the caller.
+lemma take_cells_encode:
+  shows take_cells (List.map StoredCell cells ++ FieldEnd # suffix) = (cells, FieldEnd # suffix)
+by (induct cells) (simp add: let_apply)
+
+/// Decode one finite tape field without consuming the following physical suffix.
+fun decode_configuration : list (workspace_symbol σ α) →
+    Maybe.maybe (Machine.configuration σ α × list (workspace_symbol σ α)) where
+  decode_configuration (StoredState q # residual) =
+    (let (cells, tail) = take_cells residual in
+      case tail of FieldEnd # suffix ⇒ Maybe.map (λt. ((q, t), suffix)) (TrackDecode.decode cells) |
+      _ ⇒ Maybe.Nothing) |
+  decode_configuration _ = Maybe.Nothing
+
+/// A stored configuration and arbitrary physical suffix recover exactly.
+lemma decode_configuration_encode:
+  shows decode_configuration (encode_configuration c ++ suffix) = Maybe.Just (c, suffix)
+by (cases c) (simp add: encode_configuration.def append_assoc let_apply
+  take_cells_encode TrackDecode.decode_encode)
+
+/// A complete configuration field charges its real tape window and two boundary cells.
+lemma length_encode_configuration:
+  shows length (encode_configuration c) = Space.window_size (snd c) + 2
+by (simp add: encode_configuration.def Track.length_encode Space.window_size.def; arith)
+
+/// A supported logical configuration uses only the corresponding finite
+/// workspace alphabet, including its marked versions of the logical symbols.
+lemma configuration_uses_symbols:
+    fixes states : list σ
+  assumes state: fst c ∈ states
+      and stored: Tape.uses_symbols alphabet (snd c)
+      and member: symbol ∈ encode_configuration c
+    shows symbol ∈ workspace_alphabet states alphabet
+proof -
+  have supported: fst cell ∈ alphabet if cell ∈ Track.encode (snd c) for cell
+  proof -
+    have fst cell ∈ List.map fst (Track.encode (snd c))
+      using that
+      by (auto simp: list.member_map)
+    then show ?thesis
+      using stored
+      by (simp only: Track.symbols_encode Tape.uses_symbols.def; iprover)
+  qed
+  have encoded: StoredCell cell ∈ workspace_alphabet states alphabet
+      if cell ∈ Track.encode (snd c) for cell
+  proof -
+    have letter: fst cell ∈ alphabet
+      using that
+      by (rule supported)
+    have mark: snd cell ∈ [False; True]
+      by (cases (snd cell)) simp
+    show ?thesis
+      using letter mark
+      by (cases cell) (auto simp: workspace_alphabet.def member_bind list.member_map)
+  qed
+  show ?thesis
+    using state member encoded
+    by (auto simp: encode_configuration.def workspace_alphabet.def list.member_map)
+qed
+
+/// Represent a natural by its low binary digits, least significant first,
+/// followed by a delimiter outside the binary alphabet.
+def encode_counter : ℕ → ℕ → list (workspace_symbol σ α) where
+  encode_counter width value = List.map CounterBit (Binary.bits width value) ++ [FieldEnd]
+
+/// Both counter digits use the fixed marker part of every workspace alphabet.
+lemma counter_uses_symbols:
+  assumes member: symbol ∈ encode_counter width value
+    shows symbol ∈ workspace_alphabet states alphabet
+proof -
+  consider (delimiter) symbol = FieldEnd | (digit) bit where symbol = CounterBit bit
+    using member
+    by (auto simp: encode_counter.def list.member_map)
+  then show ?thesis
+  proof cases
+    case delimiter
+    show ?thesis
+      using delimiter
+      by (simp add: workspace_alphabet.def)
+  next
+    case (digit bit)
+    show ?thesis
+      using digit
+      by (cases bit) (simp add: workspace_alphabet.def)
+  qed
+qed
+
+/// Decode exactly the requested number of consecutive workspace counter digits.
+fun decode_counter : ℕ → list (workspace_symbol σ α) →
+    Maybe.maybe (ℕ × list (workspace_symbol σ α)) where
+  decode_counter Zero (FieldEnd # suffix) = Maybe.Just (Zero, suffix) |
+  decode_counter Zero _ = Maybe.Nothing |
+  decode_counter (Suc width) (CounterBit digit # residual) =
+    Maybe.map (λ(value, suffix). ((if digit then 1 else 0) + 2 ⋅ value, suffix))
+      (decode_counter width residual) |
+  decode_counter (Suc width) _ = Maybe.Nothing
+
+/// Consuming a tagged digit word leaves its arbitrary physical suffix unchanged.
+lemma decode_counter_digits:
+  shows decode_counter (length digits) (List.map CounterBit digits ++ FieldEnd # suffix) =
+    Maybe.Just (Binary.from_bits digits, suffix)
+by (induct digits) (simp add: Binary.from_bits.simps)
+
+/// Reading the fixed-width counter recovers its full value when it fits.
+lemma decode_counter_encode:
+  assumes fits: value < (2 : ℕ) ^ width
+    shows decode_counter width (encode_counter width value ++ suffix) =
+      Maybe.Just (value, suffix)
+using decode_counter_digits[where digits = (Binary.bits width value)]
+by (simp add: encode_counter.def append_assoc Binary.length_bits Binary.from_bits_bits mod_less[OF fits])
+
+/// Each digit and the trailing delimiter occupy one physical cell apiece.
+lemma length_encode_counter:
+  shows length (encode_counter width value) = Suc width
+by (simp add: encode_counter.def Binary.length_bits)
+
+/// An absent pending pivot occupies one end marker.
+fun encode_pivot : Maybe.maybe (Machine.configuration σ α) →
+    list (workspace_symbol σ α) where
+  encode_pivot Maybe.Nothing = [FieldEnd] |
+  encode_pivot (Maybe.Just pivot) = PivotPresent # encode_configuration pivot
+
+/// Read the optional pending pivot while retaining all following fields.
+fun decode_pivot : list (workspace_symbol σ α) →
+    Maybe.maybe (Maybe.maybe (Machine.configuration σ α) × list (workspace_symbol σ α)) where
+  decode_pivot (FieldEnd # suffix) = Maybe.Just (Maybe.Nothing, suffix) |
+  decode_pivot (PivotPresent # storage) =
+    Maybe.map (λ(pivot, suffix). (Maybe.Just pivot, suffix))
+      (decode_configuration storage) |
+  decode_pivot _ = Maybe.Nothing
+
+/// The optional configuration decoder consumes exactly its own field.
+lemma decode_pivot_encode:
+  shows decode_pivot (encode_pivot pivot ++ suffix) = Maybe.Just (pivot, suffix)
+by (cases pivot) (simp add: decode_configuration_encode)
+
+/// Encode the fields of a suspended frame without its leading frame marker.
+def encode_frame_payload : ℕ → midpoint_frame (Machine.configuration σ α) →
+    list (workspace_symbol σ α) where
+  encode_frame_payload width frame =
+    encode_counter width (frame_depth frame) ++
+      encode_counter width (frame_ranks frame) ++
+      encode_configuration (frame_source frame) ++
+      encode_configuration (frame_target frame) ++
+      encode_pivot (frame_pivot frame)
+
+/// Distinguish a complete saved frame from the bottom marker.
+def encode_frame : ℕ → midpoint_frame (Machine.configuration σ α) →
+    list (workspace_symbol σ α) where
+  encode_frame width frame =
+    FrameStart # encode_frame_payload width frame
+
+/// Read one suspended frame. Each successful field reader hands exactly the
+/// unconsumed suffix to the next reader.
+fun decode_frame : ℕ → list (workspace_symbol σ α) →
+    Maybe.maybe (midpoint_frame (Machine.configuration σ α) × list (workspace_symbol σ α)) where
+  decode_frame width (FrameStart # storage) =
+    Maybe.bind (decode_counter width storage) (λ(depth, after_depth).
+      Maybe.bind (decode_counter width after_depth) (λ(ranks, after_ranks).
+        Maybe.bind (decode_configuration after_ranks) (λ(source, after_source).
+          Maybe.bind (decode_configuration after_source) (λ(target, after_target).
+            Maybe.map (λ(pivot, suffix). (mk_midpoint_frame depth ranks source target pivot, suffix))
+              (decode_pivot after_target))))) |
+  decode_frame width _ = Maybe.Nothing
+
+/// Both binary fields and all stored windows round-trip, regardless of what
+/// follows the frame.
+theorem decode_frame_encode:
+  assumes depth: frame_depth frame < (2 : ℕ) ^ width
+      and ranks: frame_ranks frame < (2 : ℕ) ^ width
+    shows decode_frame width (encode_frame width frame ++ suffix) =
+      Maybe.Just (frame, suffix)
+using depth ranks
+by (cases frame) (simp add: encode_frame.def encode_frame_payload.def append_assoc decode_counter_encode
+  decode_configuration_encode decode_pivot_encode)
+
+/// A logical endpoint or pivot must fit in the supplied charged width.
+def frame_within : ℕ → midpoint_frame (Machine.configuration σ α) → prop where
+  frame_within bound frame =
+    Space.window_size (snd (frame_source frame)) ≤ bound ∧
+      Space.window_size (snd (frame_target frame)) ≤ bound ∧
+      ∀pivot. frame_pivot frame = Maybe.Just pivot ⇒ Space.window_size (snd pivot) ≤ bound
+
+/// The capacity of one suspended frame over the charged tape width and counter width.
+def workspace_frame_width : ℕ → ℕ → ℕ where
+  workspace_frame_width bound width = 2 ⋅ Suc width + 3 ⋅ (bound + 2) + 2
+
+/// Two fixed-width counters, three bounded configuration fields and two control
+/// markers suffice for a suspended query, even during evaluation of its left half.
+lemma length_encode_frame:
+  assumes fits: frame_within bound frame
+    shows length (encode_frame width frame) ≤ workspace_frame_width bound width
+proof -
+  have source_size: Space.window_size (snd (frame_source frame)) ≤ bound
+   and target_size: Space.window_size (snd (frame_target frame)) ≤ bound
+    using fits
+    by (simp only: frame_within.def; iprover)
+  have pivot: length (encode_pivot (frame_pivot frame)) ≤ bound + 3
+    using fits
+    by (cases (frame_pivot frame))
+      (simp add: frame_within.def length_encode_configuration; arith)
+  show ?thesis
+    using source_size target_size pivot
+    by (simp add: encode_frame.def encode_frame_payload.def length_encode_counter
+      length_encode_configuration workspace_frame_width.def mul_suc; arith)
+qed
+
+/// List the topmost frame first and place one bottom marker after all frames.
+fun encode_stack : ℕ → list (midpoint_frame (Machine.configuration σ α)) →
+    list (workspace_symbol σ α) where
+  encode_stack width [] = [StackBottom] |
+  encode_stack width (frame # rest) =
+    encode_frame width frame ++ encode_stack width rest
+
+/// The stack uses the number of frames times the charged frame allowance,
+/// with one further cell for its bottom marker.
+lemma length_encode_stack:
+    fixes frames : list (midpoint_frame (Machine.configuration σ α))
+  assumes fits: ∀frame. frame ∈ frames ⇒ frame_within bound frame
+    shows length (encode_stack width frames) ≤
+      length frames ⋅ workspace_frame_width bound width + 1
+using fits
+proof (induct frames)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons frame rest)
+  have first: frame_within bound frame
+    using Cons.prems
+    by simp
+  have remaining: ∀f. f ∈ rest ⇒ frame_within bound f
+    using Cons.prems
+    by (simp only: member_cons; iprover)
+  have frame_size: length (encode_frame width frame) ≤ workspace_frame_width bound width
+    by (rule length_encode_frame[OF first])
+  show ?case
+    using frame_size Cons.IH[OF remaining]
+    by (simp add: suc_mul; arith)
+qed
+
+/// The actual loaded native tape charges no more than the framed stack
+/// representation plus the loader's head-cell allowance.
+lemma window_size_load_stack:
+    fixes frames : list (midpoint_frame (Machine.configuration σ α))
+  assumes fits: ∀frame. frame ∈ frames ⇒ frame_within bound frame
+    shows Space.window_size (Tape.load blank (encode_stack width frames)) ≤
+      length frames ⋅ workspace_frame_width bound width + 2
+using Space.window_size_load_le[where xs = (encode_stack width frames) and b = blank]
+  length_encode_stack[OF fits, where width = width]
+by arith
+
+/// Enter a stored counter field from its right delimiter. The nearest left
+/// cell is its most significant digit, or the preceding delimiter at width zero.
+def counter_tape : workspace_symbol σ α → ℕ → ℕ → list (workspace_symbol σ α) →
+    workspace_symbol σ α → list (workspace_symbol σ α) → Tape.tape (workspace_symbol σ α) where
+  counter_tape exterior width value ls boundary suffix =
+    Tape.move_left exterior (Tape.mk_tape
+      (reverse (List.map CounterBit (Binary.bits width value)) ++ boundary # ls) FieldEnd suffix)

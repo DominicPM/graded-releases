@@ -1,0 +1,558 @@
+/// The logical instructions with a bitmask immediate, with the immediate in closed form.
+///
+/// [Immediate][`theory@Language.AArch64.ProgramLogic.Instructions.Logical.Immediate`] gives the
+/// rules of AND, ORR, EOR, ANDS and TST (immediate) with the immediate as a premise: the pure
+/// value that `decode_bit_masks` yields for the fields. A rule for a listing needs the premise
+/// discharged and the conclusion in terms of the fields, so that `backchain` selects it by the
+/// decoder's literal operation, width and N bit alone. This theory restates the rules with the
+/// masks of
+/// [DecodeBitMasks][`theory@Language.AArch64.ProgramLogic.Instructions.DecodeBitMasks`] in
+/// closed form, and the immediate as a function of the fields:
+///
+/// - [`bitmask_wide_immediate`] is the immediate of the X forms with `N = 1`: the run of
+///   `imms + 1` ones, rotated right by `immr` in 64 bits. Every pair of six-bit fields is
+///   accepted whose run length is below 63; the all-ones run length is not allocated by the
+///   architecture.
+/// - [`bitmask_narrow_immediate`] is the immediate of the W forms whose elements are 32 bits:
+///   the same run, rotated in 32 bits. The run length must be below 31, which clears its top
+///   bit and excludes the unallocated `0b011111`, and the rotation must have a clear top bit,
+///   which is the case of every rotation that the assembler widens from five bits.
+///
+/// The immediates of narrower elements (a pattern of 2, 4, 8 or 16 bits replicated) are covered
+/// by the rules of the theory above, which take the masks as a premise. Each decoded rule for
+/// AND, ORR, EOR and ANDS is stated for destinations other than the register 31, as the rules of
+/// the other instruction families are, and TST has the register 31 as its destination.
+theory Language.AArch64.ProgramLogic.Instructions.Logical.Bitmask where
+
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.Numeral
+open import Algebra.Ring.Basic
+open import Algebra.Semiring
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Word.Bitwise
+open import Data.Word.Digits
+open import Data.Word.Field
+open import Data.Word.Mask
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Instructions.Bitfield.Basic
+open import Language.AArch64.ProgramLogic.Instructions.DecodeBitMasks
+open import Language.AArch64.ProgramLogic.Instructions.Logical.Basic
+open import Language.AArch64.ProgramLogic.Instructions.Logical.Immediate
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Support
+import Language.AArch64.Specification.Types as Types
+open import Language.Sail.Basic
+open import Language.Sail.Sequential
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The immediate that a logical instruction with `N = 1` takes from the run length `imms` and the
+/// rotation `immr`: the run of `imms + 1` ones, rotated right by `immr` within the 64 bits of an
+/// element.
+def bitmask_wide_immediate : word 6 → word 6 → word 64 where
+  bitmask_wide_immediate imms immr =
+    repeat_digits_from 64
+      (ror_bounded 64 (mask (unsigned imms + 1) : word 64) (unsigned immr))
+
+/// The immediate that a W logical instruction with `N = 0` takes from the run length `imms` and
+/// the rotation `immr`, when the elements are 32 bits: the run of `imms + 1` ones, rotated right
+/// by `immr` within the 32 bits of an element.
+def bitmask_narrow_immediate : word 6 → word 6 → word 32 where
+  bitmask_narrow_immediate imms immr =
+    repeat_digits_from 32
+      (ror_bounded 32 (mask (unsigned imms + 1) : word 64) (unsigned immr))
+
+/// A run length below 63 is not all ones, so it satisfies the check that the immediate form of
+/// `decode_bit_masks` makes of 64-bit elements.
+lemma bitmask_wide_proper:
+    fixes imms : word 6
+  assumes run: imms < 63
+    shows (True && imms == 0b111111) = False
+proof -
+  have proper: imms ≠ 0b111111
+    using run
+    by auto
+  show ?thesis
+    by (simp only: equal_other[OF proper]; simp)
+qed
+
+/// A run length below 31 is below 32, so it selects 32-bit elements.
+lemma bitmask_narrow_small:
+    fixes imms : word 6
+  assumes run: imms < 31
+    shows unsigned imms < 32
+proof -
+  have thirty_one: unsigned (31 : word 6) = 31
+    by (simp only: unsigned_numeral dimension_unit dimension_double dimension_double_successor;
+      evaluate; omega)
+  show ?thesis
+    using run thirty_one
+    by (simp only: unsigned_less_iff; omega)
+qed
+
+/// A run length below 31 is not `0b011111`, so it satisfies the check that the immediate form of
+/// `decode_bit_masks` makes of 32-bit elements.
+lemma bitmask_narrow_proper:
+    fixes imms : word 6
+  assumes run: imms < 31
+    shows (True && imms == 0b011111) = False
+proof -
+  have proper: imms ≠ 0b011111
+    using run
+    by auto
+  show ?thesis
+    by (simp only: equal_other[OF proper]; simp)
+qed
+
+context ResourceHeap where
+  include Notation
+
+  /// AND Xd, Xn, #N, #immr, #imms with `N = 1`: from a precondition that forces the source to
+  /// `first`, an instruction with destination `rd ≠ 31` needs the exclusively owned destination
+  /// and the postcondition once it holds the conjunction of the source and
+  /// [`bitmask_wide_immediate`].
+  lemma wp_decode_and_immediate_x_closed:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and old first : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and run: imms < 63
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] (first AND bitmask_wide_immediate imms immr) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_and_immediate rd rn imms immr 1 0 1) {Q}
+  proof -
+    have wide: (1 : word 1) = 1
+      by simp
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (logical_operation Types.LogicalAnd False first
+          (repeat_digits_from 64 (ror_bounded 64 (mask (unsigned imms + 1) : word 64)
+            (unsigned immr)))) −∗ Q ())
+      using consumed
+      by (simp only: bitmask_wide_immediate.def[symmetric] logical_operation_values resize_self)
+    show ?thesis
+      by (rule wp_decode_logical_immediate_x[OF answers exclusive destination wide
+          immediate_operation_and decode_bit_masks_wide[OF bitmask_wide_proper[OF run]]
+          read_first replaced])
+  qed
+
+  /// ORR Xd, Xn, #N, #immr, #imms with `N = 1`: the disjunction of the source and
+  /// [`bitmask_wide_immediate`].
+  lemma wp_decode_orr_immediate_x_closed:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and old first : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and run: imms < 63
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] (first OR bitmask_wide_immediate imms immr) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_orr_immediate rd rn imms immr 1 1 1) {Q}
+  proof -
+    have wide: (1 : word 1) = 1
+      by simp
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (logical_operation Types.LogicalOrr False first
+          (repeat_digits_from 64 (ror_bounded 64 (mask (unsigned imms + 1) : word 64)
+            (unsigned immr)))) −∗ Q ())
+      using consumed
+      by (simp only: bitmask_wide_immediate.def[symmetric] logical_operation_values resize_self)
+    show ?thesis
+      by (simp only: decode_orr_immediate_and;
+        rule wp_decode_logical_immediate_x[OF answers exclusive destination wide
+          immediate_operation_orr decode_bit_masks_wide[OF bitmask_wide_proper[OF run]]
+          read_first replaced])
+  qed
+
+  /// EOR Xd, Xn, #N, #immr, #imms with `N = 1`: the exclusive disjunction of the source and
+  /// [`bitmask_wide_immediate`].
+  lemma wp_decode_eor_immediate_x_closed:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and old first : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and run: imms < 63
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] (first XOR bitmask_wide_immediate imms immr) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_eor_immediate rd rn imms immr 1 2 1) {Q}
+  proof -
+    have wide: (1 : word 1) = 1
+      by simp
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (logical_operation Types.LogicalEor False first
+          (repeat_digits_from 64 (ror_bounded 64 (mask (unsigned imms + 1) : word 64)
+            (unsigned immr)))) −∗ Q ())
+      using consumed
+      by (simp only: bitmask_wide_immediate.def[symmetric] logical_operation_values resize_self)
+    show ?thesis
+      by (simp only: decode_eor_immediate_and;
+        rule wp_decode_logical_immediate_x[OF answers exclusive destination wide
+          immediate_operation_eor decode_bit_masks_wide[OF bitmask_wide_proper[OF run]]
+          read_first replaced])
+  qed
+
+  /// ANDS Xd, Xn, #N, #immr, #imms with `N = 1`: from a precondition that forces the source to
+  /// `first`, an instruction with destination `rd ≠ 31` needs the exclusively owned destination
+  /// and flags and the postcondition once they hold the conjunction of the source and
+  /// [`bitmask_wide_immediate`] and its flags: `N` from its top bit, `Z` from its being zero,
+  /// ANDS Xd, Xn, #N, #immr, #imms with `N = 1`: from a precondition that forces the source to
+  /// `first`, an instruction with destination `rd ≠ 31` needs the exclusively owned destination
+  /// and flags and the postcondition once they hold the conjunction `result` of the source and
+  /// [`bitmask_wide_immediate`] and its `flags`: `N` from its top bit, `Z` from its being zero,
+  /// and `C` and `V` clear. Symbolic execution fixes the named result and flags by
+  /// unification and reflexivity.
+  lemma wp_decode_ands_immediate_x_closed:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and old first result : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and run: imms < 63
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and conjunction: first AND bitmask_wide_immediate imms immr = result
+        and flagged: condition_flags result[63 : 63] (is_zero_bit result) 0 0 = flags
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] result ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ands_immediate rd rn imms immr 1 3 1) {Q}
+  proof -
+    have wide: (1 : word 1) = 1
+      by simp
+    have replaced: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+        (let result = logical_operation Types.LogicalAnd False first
+           (repeat_digits_from 64 (ror_bounded 64 (mask (unsigned imms + 1) : word 64)
+             (unsigned immr))) in
+         X rd ↦[full] resize result ⋆
+           NZCV ↦[full] condition_flags result[width result - 1 : width result - 1]
+             (is_zero_bit result) 0 0 −∗ Q ())
+      using consumed conjunction flagged
+      by (simp only: bitmask_wide_immediate.def[symmetric] logical_operation_values let_in.def
+        width.def resize_self conjunction; simp add: flagged)
+    show ?thesis
+      by (simp only: decode_ands_immediate_and;
+        rule wp_decode_logical_immediate_flags_x[OF answers exclusive destination wide
+          immediate_operation_ands decode_bit_masks_wide[OF bitmask_wide_proper[OF run]]
+          read_first replaced])
+  qed
+
+  /// TST Xn, #N, #immr, #imms with `N = 1`, ANDS with the zero register as destination: from a
+  /// precondition that forces the source to `first`, the instruction needs only the exclusively
+  /// owned flags and the postcondition once they hold the flags of the conjunction of the source
+  /// TST Xn, #N, #immr, #imms with `N = 1`, ANDS with the zero register as destination: from a
+  /// precondition that forces the source to `first`, the instruction needs only the exclusively
+  /// owned flags and the postcondition once they hold the `flags` of the conjunction `result` of
+  /// the source and [`bitmask_wide_immediate`], which is discarded.
+  lemma wp_decode_tst_immediate_x_closed:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and imms immr : word 6
+        and first result : word 64
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and run: imms < 63
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and conjunction: first AND bitmask_wide_immediate imms immr = result
+        and flagged: condition_flags result[63 : 63] (is_zero_bit result) 0 0 = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ands_immediate 31 rn imms immr 1 3 1) {Q}
+  proof -
+    have wide: (1 : word 1) = 1
+      by simp
+    have replaced: P ⊢ NZCV ↦[full] nzcv ⋆
+        (let result = logical_operation Types.LogicalAnd False first
+           (repeat_digits_from 64 (ror_bounded 64 (mask (unsigned imms + 1) : word 64)
+             (unsigned immr))) in
+         NZCV ↦[full] condition_flags result[width result - 1 : width result - 1]
+           (is_zero_bit result) 0 0 −∗ Q ())
+      using consumed conjunction flagged
+      by (simp only: bitmask_wide_immediate.def[symmetric] logical_operation_values let_in.def
+        width.def conjunction; simp add: flagged)
+    show ?thesis
+      by (simp only: decode_ands_immediate_and;
+        rule wp_decode_logical_immediate_test_x[OF answers exclusive wide
+          immediate_operation_ands decode_bit_masks_wide[OF bitmask_wide_proper[OF run]]
+          read_first replaced])
+  qed
+
+  /// AND Wd, Wn, #immr, #imms with 32-bit elements: from a precondition that forces the source
+  /// to `first`, an instruction with destination `rd ≠ 31` needs the exclusively owned
+  /// destination and the postcondition once it holds, zero-extended, the conjunction of the
+  /// source and [`bitmask_narrow_immediate`]. The top bits of the run length and the rotation
+  /// are clear.
+  lemma wp_decode_and_immediate_w_closed:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and old : word 64
+        and first : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and rotate_top: immr[5 : 5] = (0 : word 1)
+        and run: imms < 31
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (first AND bitmask_narrow_immediate imms immr) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_and_immediate rd rn imms immr 0 0 0) {Q}
+  proof -
+    have narrow: (0 : word 1) = 0
+      by simp
+    have rotation_small: unsigned immr < 32
+      using narrow_field_below[OF rotate_top]
+      by simp
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (logical_operation Types.LogicalAnd False first
+          (repeat_digits_from 32 (ror_bounded 32 (mask (unsigned imms + 1) : word 64)
+            (unsigned immr)))) −∗ Q ())
+      using consumed
+      by (simp only: bitmask_narrow_immediate.def[symmetric] logical_operation_values)
+    show ?thesis
+      by (rule wp_decode_logical_immediate_w[OF answers exclusive destination narrow narrow
+          immediate_operation_and
+          decode_bit_masks_narrow[OF bitmask_narrow_small[OF run] rotation_small
+            bitmask_narrow_proper[OF run]]
+          read_first replaced])
+  qed
+
+  /// ORR Wd, Wn, #immr, #imms with 32-bit elements: the disjunction of the source and
+  /// [`bitmask_narrow_immediate`].
+  lemma wp_decode_orr_immediate_w_closed:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and old : word 64
+        and first : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and rotate_top: immr[5 : 5] = (0 : word 1)
+        and run: imms < 31
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (first OR bitmask_narrow_immediate imms immr) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_orr_immediate rd rn imms immr 0 1 0) {Q}
+  proof -
+    have narrow: (0 : word 1) = 0
+      by simp
+    have rotation_small: unsigned immr < 32
+      using narrow_field_below[OF rotate_top]
+      by simp
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (logical_operation Types.LogicalOrr False first
+          (repeat_digits_from 32 (ror_bounded 32 (mask (unsigned imms + 1) : word 64)
+            (unsigned immr)))) −∗ Q ())
+      using consumed
+      by (simp only: bitmask_narrow_immediate.def[symmetric] logical_operation_values)
+    show ?thesis
+      by (simp only: decode_orr_immediate_and;
+        rule wp_decode_logical_immediate_w[OF answers exclusive destination narrow narrow
+          immediate_operation_orr
+          decode_bit_masks_narrow[OF bitmask_narrow_small[OF run] rotation_small
+            bitmask_narrow_proper[OF run]]
+          read_first replaced])
+  qed
+
+  /// EOR Wd, Wn, #immr, #imms with 32-bit elements: the exclusive disjunction of the source and
+  /// [`bitmask_narrow_immediate`].
+  lemma wp_decode_eor_immediate_w_closed:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and old : word 64
+        and first : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and rotate_top: immr[5 : 5] = (0 : word 1)
+        and run: imms < 31
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (first XOR bitmask_narrow_immediate imms immr) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_eor_immediate rd rn imms immr 0 2 0) {Q}
+  proof -
+    have narrow: (0 : word 1) = 0
+      by simp
+    have rotation_small: unsigned immr < 32
+      using narrow_field_below[OF rotate_top]
+      by simp
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (logical_operation Types.LogicalEor False first
+          (repeat_digits_from 32 (ror_bounded 32 (mask (unsigned imms + 1) : word 64)
+            (unsigned immr)))) −∗ Q ())
+      using consumed
+      by (simp only: bitmask_narrow_immediate.def[symmetric] logical_operation_values)
+    show ?thesis
+      by (simp only: decode_eor_immediate_and;
+        rule wp_decode_logical_immediate_w[OF answers exclusive destination narrow narrow
+          immediate_operation_eor
+          decode_bit_masks_narrow[OF bitmask_narrow_small[OF run] rotation_small
+            bitmask_narrow_proper[OF run]]
+          read_first replaced])
+  qed
+
+  /// ANDS Wd, Wn, #immr, #imms with 32-bit elements: the destination and flags hold,
+  /// zero-extended, the conjunction of the source and [`bitmask_narrow_immediate`] and its
+  /// ANDS Wd, Wn, #immr, #imms with 32-bit elements: the destination and flags hold,
+  /// zero-extended, the conjunction `result` of the source and [`bitmask_narrow_immediate`] and
+  /// its `flags`: `N` from its top bit, `Z` from its being zero, and `C` and `V` clear.
+  lemma wp_decode_ands_immediate_w_closed:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn : word 5
+        and imms immr : word 6
+        and old : word 64
+        and first result : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and rotate_top: immr[5 : 5] = (0 : word 1)
+        and run: imms < 31
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and conjunction: first AND bitmask_narrow_immediate imms immr = result
+        and flagged: condition_flags result[31 : 31] (is_zero_bit result) 0 0 = flags
+        and consumed: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+          (X rd ↦[full] resize result ⋆ NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ands_immediate rd rn imms immr 0 3 0) {Q}
+  proof -
+    have narrow: (0 : word 1) = 0
+      by simp
+    have rotation_small: unsigned immr < 32
+      using narrow_field_below[OF rotate_top]
+      by simp
+    have replaced: P ⊢ X rd ↦[full] old ⋆ NZCV ↦[full] nzcv ⋆
+        (let result = logical_operation Types.LogicalAnd False first
+           (repeat_digits_from 32 (ror_bounded 32 (mask (unsigned imms + 1) : word 64)
+             (unsigned immr))) in
+         X rd ↦[full] resize result ⋆
+           NZCV ↦[full] condition_flags result[width result - 1 : width result - 1]
+             (is_zero_bit result) 0 0 −∗ Q ())
+      using consumed conjunction flagged
+      by (simp only: bitmask_narrow_immediate.def[symmetric] logical_operation_values let_in.def
+        width.def conjunction; simp add: flagged)
+    show ?thesis
+      by (simp only: decode_ands_immediate_and;
+        rule wp_decode_logical_immediate_flags_w[OF answers exclusive destination narrow narrow
+          immediate_operation_ands
+          decode_bit_masks_narrow[OF bitmask_narrow_small[OF run] rotation_small
+            bitmask_narrow_proper[OF run]]
+          read_first replaced])
+  qed
+
+  /// TST Wn, #immr, #imms with 32-bit elements, ANDS with the zero register as destination: the
+  /// flags hold the flags of the conjunction of the source and [`bitmask_narrow_immediate`],
+  /// TST Wn, #immr, #imms with 32-bit elements, ANDS with the zero register as destination: the
+  /// flags hold the `flags` of the conjunction `result` of the source and
+  /// [`bitmask_narrow_immediate`], which is discarded.
+  lemma wp_decode_tst_immediate_w_closed:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rn : word 5
+        and imms immr : word 6
+        and first result : word 32
+        and nzcv flags : word 4
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and rotate_top: immr[5 : 5] = (0 : word 1)
+        and run: imms < 31
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and conjunction: first AND bitmask_narrow_immediate imms immr = result
+        and flagged: condition_flags result[31 : 31] (is_zero_bit result) 0 0 = flags
+        and consumed: P ⊢ NZCV ↦[full] nzcv ⋆ (NZCV ↦[full] flags −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (decode_ands_immediate 31 rn imms immr 0 3 0) {Q}
+  proof -
+    have narrow: (0 : word 1) = 0
+      by simp
+    have rotation_small: unsigned immr < 32
+      using narrow_field_below[OF rotate_top]
+      by simp
+    have replaced: P ⊢ NZCV ↦[full] nzcv ⋆
+        (let result = logical_operation Types.LogicalAnd False first
+           (repeat_digits_from 32 (ror_bounded 32 (mask (unsigned imms + 1) : word 64)
+             (unsigned immr))) in
+         NZCV ↦[full] condition_flags result[width result - 1 : width result - 1]
+           (is_zero_bit result) 0 0 −∗ Q ())
+      using consumed conjunction flagged
+      by (simp only: bitmask_narrow_immediate.def[symmetric] logical_operation_values let_in.def
+        width.def conjunction; simp add: flagged)
+    show ?thesis
+      by (simp only: decode_ands_immediate_and;
+        rule wp_decode_logical_immediate_test_w[OF answers exclusive narrow narrow
+          immediate_operation_ands
+          decode_bit_masks_narrow[OF bitmask_narrow_small[OF run] rotation_small
+            bitmask_narrow_proper[OF run]]
+          read_first replaced])
+  qed
+end

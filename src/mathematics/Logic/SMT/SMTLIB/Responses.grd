@@ -1,0 +1,604 @@
+/// Responses: what an SMT-LIB script prints, given the engine's answers to
+/// its queries.
+///
+/// Each command that asks for a response
+/// (`Logic.SMT.SMTLIB.Elaboration.Basic.script_request`) gets one, in the
+/// order of the script ([`script_responses`]): `sat`, `unsat` or `unknown`
+/// for a query, the names of the named assertions in the core of a
+/// refutation, the assumed formulas in it, as written, the model of a
+/// satisfied query and the values of terms in it, and the string literal
+/// of `echo`. A request that the answers cannot meet, such as the unsat
+/// core of a query that the engine did not refute, gets the error
+/// response `(error "…")` that SMT-LIB gives it. A response is the codes of
+/// its bytes, without a line break.
+///
+/// A name is printed as a simple symbol when it is one, and between bars
+/// otherwise ([`symbol_text`]). A formula is printed as the script writes
+/// it, each atom as in the source and each compound between parentheses,
+/// with single spaces between its items ([`sexpr_text`]).
+///
+/// A value of a model is printed as the SMT-LIB term of its sort
+/// ([`value_text`]): `true` or `false`, an integer numeral, negated as
+/// `(- n)` below zero, a real in lowest terms as `n.0` or `(/ n.0 d.0)`
+/// (`Arithmetic.Rational.Reduction.lowest_code`), a bit-vector as `#b…`
+/// with one digit for each bit of its width, a string literal with every
+/// character outside printable ASCII escaped as `\u{h…}`, a construction
+/// by the name of its constructor applied to its fields, and an array as
+/// `((as const S) v)` updated by `store`. The element numbered `k` of an
+/// uninterpreted sort `S` is the abstract value `(as @k S)`; SMT-LIB
+/// reserves symbols beginning with `@` for solvers, so it names no symbol
+/// of the script. Sorts are printed by their SMT-LIB names and the names a
+/// script declares for its sorts and datatypes ([`sort_text`]).
+///
+/// `get-model` lists `(define-fun x () S v)` for each declared constant
+/// that a name refers to, and `(define-fun f ((@x0 S₀)…) R body)` for each
+/// declared function, whose body chooses by `ite` among the values of its
+/// applications in the model and is a free value of `R` elsewhere
+/// ([`model_text`]). A constant that the query leaves free, such as one
+/// that none of its assertions mentions, has no value in the engine's
+/// model, and gets the free value of its sort: the core's first fresh
+/// value, or for a datatype the first construction from free values
+/// ([`free_datatype_values`]). `get-value` lists each term as written
+/// with its value ([`values_text`]). `solve_script` asks the engine to
+/// value those terms (`Logic.SMT.SMTLIB.Solve.observed_nodes`); in a model
+/// found without asking, a term that is no constant and that no assertion
+/// of the query mentions has no value, and gets an error response.
+///
+/// `get-info` answers `:name`, `:error-behavior`, `:assertion-stack-levels`
+/// and `:reason-unknown` ([`info_text`]), and `get-option` gives the value
+/// of an option as the script set it, or the defaults of
+/// `:global-declarations` and `:print-success`, both `false`, since no
+/// command prints `success` ([`option_text`]). Any other information or
+/// option, and a command outside the fragment such as `get-proof`, gets
+/// the response `unsupported`. While `:print-success` is true, each other
+/// command gets the response `success`.
+///
+/// [`script_output`] is what a solver prints for a whole script: the
+/// script solved in turn on one engine, and each response on a line of its
+/// own. A script that does not elaborate prints only the response to its
+/// error, which gives the line and column of the construct at fault and
+/// what is wrong with it ([`elaboration_error_text`]): the script is
+/// elaborated as a whole before any query is solved, so no response
+/// precedes the error.
+theory Logic.SMT.SMTLIB.Responses where
+
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Subtraction
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Reduction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+import Data.Bytes.Basic as Bytes
+import Data.Bytes.Scan as Scan
+open import Data.List.Basic as List
+import Data.List.Container
+open import Data.List.Enumeration
+import Data.List.Equality
+open import Data.Maybe.Basic as Maybe
+open import Data.Maybe.Combination
+open import Data.Maybe.Lists
+import Data.Nat.Equality
+open import Data.String.Basic
+open import Data.Sum.Basic
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Model
+open import Logic.SMT.Datatypes.Signature
+import Logic.SMT.Engine as Engine
+open import Logic.SMT.SMTLIB.Elaboration.Basic
+open import Logic.SMT.SMTLIB.Elaboration.Scope
+open import Logic.SMT.SMTLIB.Lexer
+open import Logic.SMT.SMTLIB.SExpression
+open import Logic.SMT.SMTLIB.Solve
+import Logic.SMT.SMTLIB.Token as Token
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Logic.SMT.Terms.Value
+open import Numbers.Positional.Basic
+open import Order.Linear
+
+/// Text.
+section Text
+
+/// Items separated by single spaces.
+fun spaced_text : list (list ℕ) → list ℕ where
+  spaced_text [] = [] |
+  spaced_text [x] = x |
+  spaced_text (x # y # rest) = x ++ (32 # spaced_text (y # rest))
+
+/// Items separated by single spaces, between parentheses.
+def parenthesised_text : list (list ℕ) → list ℕ where
+  parenthesised_text items = 40 # (spaced_text items ++ [41])
+
+/// Whether a byte is a decimal digit.
+def digit_byte : ℕ → bool where
+  digit_byte c = 47 <? c && c <? 58
+
+/// Whether a byte may occur in a simple symbol: a letter, a digit or one
+/// of `~!@$%^&*_-+=<>.?/`.
+def symbol_byte : ℕ → bool where
+  symbol_byte c =
+    digit_byte c || (64 <? c && c <? 91) || (96 <? c && c <? 123) ||
+      anyb (λd. d == c) (word "~!@$%^&*_-+=<>.?/")
+
+/// The text of a name as a symbol: the name itself when it is a simple
+/// symbol, which is not empty and begins with no digit, and the name
+/// between bars otherwise.
+def symbol_text : list ℕ → list ℕ where
+  symbol_text x =
+    (case x of
+       c # _ ⇒ (if allb symbol_byte x && negate (digit_byte c) then x else 124 # (x ++ [124]))
+     | [] ⇒ [124; 124])
+
+/// Whether a byte ends an atom in the source: white space, a parenthesis,
+/// a quote, a bar or a semicolon.
+def delimiter_byte : ℕ → bool where
+  delimiter_byte c = anyb (λd. d == c) [9; 10; 13; 32; 34; 40; 41; 59; 124]
+
+/// The number of bytes of the source `b` from offset `i` before a
+/// delimiter or its end, looking at `fuel` bytes at most.
+fun atom_extent : Bytes.bytes → ℕ → ℕ → ℕ where
+  atom_extent _ _ Zero = Zero |
+  atom_extent b i (Suc fuel) =
+    (if i <? Bytes.size b && negate (delimiter_byte (Bytes.code_at b i)) then
+       Suc (atom_extent b (Suc i) fuel)
+     else Zero)
+
+/// The text of an atom as the source `b` writes it: a string literal or
+/// quoted symbol up to its closing quote or bar, and any other atom up to
+/// the next delimiter.
+def atom_text : Bytes.bytes → Token.lexeme → list ℕ where
+  atom_text b l =
+    (let o = Token.offset l in
+     case Token.token l of
+       Token.String i n ⇒ Bytes.slice b o (i + n + 1 - o)
+     | Token.QuotedSymbol i n ⇒ Bytes.slice b o (i + n + 1 - o)
+     | _ ⇒ Bytes.slice b o (atom_extent b o (Bytes.size b)))
+
+/// The text of an s-expression of the source `b`: its atoms as written,
+/// and each compound between parentheses, with single spaces between its
+/// items.
+fun sexpr_text : Bytes.bytes → sexpr → list ℕ where
+  sexpr_text b (Atom l) = atom_text b l |
+  sexpr_text b (Compound _ es) = parenthesised_text (List.map (sexpr_text b) es)
+
+/// The response `(error "t")` with the text `t`, which has no quote.
+def error_text : list ℕ → list ℕ where
+  error_text t = parenthesised_text [word "error"; 34 # (t ++ [34])]
+
+/// The response `(error "m")`.
+def error_response : string → list ℕ where
+  error_response m = error_text (word m)
+
+/// Values.
+section Values
+
+/// The numeral of a natural in the base `b`, most significant digit first,
+/// with the lowercase letters for the digits from ten.
+def numeral_text : ℕ → ℕ → list ℕ where
+  numeral_text b n =
+    (case reverse (digits b n) of
+       [] ⇒ [48]
+     | ds ⇒ List.map (λd. if d <? 10 then 48 + d else 87 + d) ds)
+
+/// The SMT-LIB term of an integer: its numeral, negated as `(- n)` below
+/// zero.
+def integer_text : ℤ → list ℕ where
+  integer_text a =
+    (let n = numeral_text 10 (magnitude a) in
+     if 0 ≤? a then n else parenthesised_text [word "-"; n])
+
+/// The SMT-LIB term of a rational of the sort `Real`, in lowest terms: the
+/// decimal `n.0` of an integer and the quotient `(/ n.0 d.0)` otherwise,
+/// negated as `(- …)` below zero.
+def real_text : ℚ → list ℕ where
+  real_text q =
+    (let (a, e) = lowest_code q in
+     let decimal = (λn. numeral_text 10 n ++ word ".0") in
+     let r =
+       (case e of
+          Zero ⇒ decimal (magnitude a)
+        | Suc _ ⇒ parenthesised_text [word "/"; decimal (magnitude a); decimal (Suc e)]) in
+     if 0 ≤? a then r else parenthesised_text [word "-"; r])
+
+/// The SMT-LIB term `#b…` of the bit-vector of width `w` with the value
+/// `x`, one binary digit for each bit.
+def binary_text : ℕ → ℕ → list ℕ where
+  binary_text w x =
+    (let bits = numeral_text 2 x in word "#b" ++ replicate (w - length bits) 48 ++ bits)
+
+/// The text of a character code in an SMT-LIB string literal: a printable
+/// ASCII character itself, a quote doubled, and any other character, the
+/// backslash that would begin an escape among them, as `\u{h…}`.
+def character_text : ℕ → list ℕ where
+  character_text c =
+    (if c == 34 then [34; 34]
+     else if 31 <? c && c <? 127 && negate (c == 92) then [c]
+     else [92; 117; 123] ++ numeral_text 16 c ++ [125])
+
+/// The SMT-LIB string literal of the character codes `cs`.
+def string_text : list ℕ → list ℕ where
+  string_text cs = 34 # (concat (List.map character_text cs) ++ [34])
+
+/// The name of a constructor by its number in the table of names of a
+/// problem, as a symbol.
+def numbered_name_text : Vector.vector (list ℕ) → ℕ → list ℕ where
+  numbered_name_text names k = symbol_text (default [] (Vector.get names k))
+
+/// The SMT-LIB text of a written sort.
+fun written_sort_text : written_sort → list ℕ where
+  written_sort_text (WrittenSymbol x) = symbol_text x |
+  written_sort_text (WrittenBitVector w) =
+    parenthesised_text [word "_"; word "BitVec"; numeral_text 10 w] |
+  written_sort_text (WrittenApplication x ws) =
+    parenthesised_text (symbol_text x # List.map written_sort_text ws)
+
+/// How a sort of the problem `p` is written.
+def written_sort_at : problem → sort → written_sort where
+  written_sort_at p s = written_sort_of (sort_names p) (datatype_names p) s
+
+/// The SMT-LIB name of a sort of the problem `p`.
+def sort_text : problem → sort → list ℕ where
+  sort_text p s = written_sort_text (written_sort_at p s)
+
+/// The sorts of the indices and the elements of an array sort, and the
+/// sort itself for both otherwise.
+def array_sorts : sort → sort × sort where
+  array_sorts s = (case s of ArraySort i e ⇒ (i, e) | _ ⇒ (s, s))
+
+/// The sorts of the fields of the constructor `c` of a signature, in order.
+def constructor_field_sorts : signature → ℕ → list sort where
+  constructor_field_sorts g c =
+    concat
+      [(case field_sort_at g c k of Just s ⇒ [s] | Nothing ⇒ [])
+       | k ← [0 ..< constructor_arity g c]]
+
+/// The SMT-LIB term of the value `v` of the sort `s` in a model of the
+/// problem `p`, nested at most `fuel` deep. A constructor without fields of
+/// an instance of a parametric datatype is qualified by its sort, as in
+/// `(as nil (List Int))`, since its name has a reading in each instance.
+fun value_text_within : problem → ℕ → sort → value → list ℕ where
+  value_text_within _ Zero _ _ = [] |
+  value_text_within p (Suc fuel) s v =
+    (case v of
+       Logical b ⇒ (if b then word "true" else word "false")
+     | Number q ⇒
+         (if s == Real then real_text q else (let (a, _) = lowest_code q in integer_text a))
+     | Element k ⇒ parenthesised_text [word "as"; 64 # numeral_text 10 k; sort_text p s]
+     | Word w x ⇒ binary_text w x
+     | Characters cs ⇒ string_text cs
+     | Construction c vs ⇒
+         (let name = numbered_name_text (constructor_names p) c in
+          let fields = zip (constructor_field_sorts (datatypes p) c) vs in
+          case (vs, written_sort_at p s) of
+            ([], WrittenApplication _ _) ⇒ parenthesised_text [word "as"; name; sort_text p s]
+          | ([], _) ⇒ name
+          | _ ⇒ parenthesised_text (name # List.map (λ(t, u). value_text_within p fuel t u) fields))
+     | Uniform u ⇒
+         (let (_, element) = array_sorts s in
+          parenthesised_text
+            [parenthesised_text [word "as"; word "const"; sort_text p s];
+             value_text_within p fuel element u])
+     | Update a i e ⇒
+         (let (index, element) = array_sorts s in
+          parenthesised_text
+            [word "store"; value_text_within p fuel s a; value_text_within p fuel index i;
+             value_text_within p fuel element e]))
+
+/// The SMT-LIB term of the value `v` of the sort `s` in a model of the
+/// problem `p`.
+def value_text : problem → sort → value → list ℕ where
+  value_text p s v = value_text_within p (value_size v) s v
+
+/// Models.
+section Models
+
+/// The value of the sort `s` for a symbol that a model leaves free, given
+/// the free values `found` of the datatypes found so far: the core's
+/// fresh value from an empty stock (`Logic.SMT.Core.Model.fresh_value`),
+/// the constant array of a free element, and the free value of a
+/// datatype.
+fun free_value_with : Array.array (maybe value) → sort → maybe value where
+  free_value_with found (Datatype d) = join (Array.get found d) |
+  free_value_with found (ArraySort _ e) = Maybe.map Uniform (free_value_with found e) |
+  free_value_with _ s = fresh_value empty_stock s
+
+/// The first construction by one of the `n` constructors of the signature
+/// `g` from `c` whose fields all have free values, given the free values
+/// `found` of the datatypes found so far.
+fun first_construction : signature → Array.array (maybe value) → ℕ → ℕ → maybe value where
+  first_construction _ _ _ Zero = Nothing |
+  first_construction g found c (Suc n) =
+    (case all_present (List.map (free_value_with found) (constructor_field_sorts g c)) of
+       Just vs ⇒ Just (Construction c vs)
+     | Nothing ⇒ first_construction g found (Suc c) n)
+
+/// The free values found after a sweep over the `n` datatypes of the
+/// signature `g` from `d`: each one without a free value gets its first
+/// construction from free values, if it has one yet.
+fun free_sweep : signature → ℕ → ℕ → Array.array (maybe value) → Array.array (maybe value) where
+  free_sweep _ _ Zero found = found |
+  free_sweep g d (Suc n) found =
+    (case join (Array.get found d) of
+       Just _ ⇒ free_sweep g (Suc d) n found
+     | Nothing ⇒
+         (let v = first_construction g found (first_constructor g d) (constructor_count g d) in
+          free_sweep g (Suc d) n (Array.set found d v)))
+
+/// The free values found after `k` sweeps over the datatypes of `g`.
+fun free_sweeps : signature → ℕ → Array.array (maybe value) → Array.array (maybe value) where
+  free_sweeps _ Zero found = found |
+  free_sweeps g (Suc k) found = free_sweeps g k (free_sweep g 0 (datatype_count g) found)
+
+/// The free value of each datatype of the signature `g`, by its number: a
+/// construction from free values of its fields. Each sweep finds those
+/// built one level deeper, so as many sweeps as there are datatypes find
+/// one for every datatype that has a value, as every datatype of a script
+/// does.
+def free_datatype_values : signature → Array.array (maybe value) where
+  free_datatype_values g = (let n = datatype_count g in free_sweeps g n (Array.make n Nothing))
+
+/// The value of the node `t` in the model `m` of a query of the problem
+/// `p`, given the free values `found` of its datatypes: the model's, and
+/// for an uninterpreted constant that the query leaves free the free value
+/// of its sort.
+def model_value : problem → Array.array (maybe value) → model → ℕ → maybe value where
+  model_value p found m t =
+    or_else (value_at m t)
+      (case node_at (terms p) t of
+         Node (Constant _) [] s ⇒ free_value_with found s
+       | _ ⇒ Nothing)
+
+/// The definition `(define-fun x () S v)` of the constant named `x` at the
+/// node `t` in the model `m`, if it has a value.
+def constant_definition :
+    problem → Array.array (maybe value) → model → list ℕ × ℕ → list (list ℕ) where
+  constant_definition p found m constant =
+    (let (x, t) = constant in
+     let s = sort_of (terms p) t in
+     case model_value p found m t of
+       Just v ⇒
+         [parenthesised_text
+            [word "define-fun"; symbol_text x; parenthesised_text []; sort_text p s;
+             value_text p s v]]
+     | Nothing ⇒ [])
+
+/// The `k`-th parameter `@xk` of a function's definition.
+def parameter_text : ℕ → list ℕ where
+  parameter_text k = 64 # (120 # numeral_text 10 k)
+
+/// The applications of the function numbered `k`, with arguments of the
+/// sorts `ss` and a result of the sort `r`, that the model `m` values,
+/// each with the texts of the values of its arguments and its own.
+def function_entries :
+    problem → model → ℕ → list sort → sort → list (list (list ℕ) × list ℕ) where
+  function_entries p m k ss r =
+    (let t = terms p in
+     concat
+       [(case (all_present (List.map (value_at m) (arguments_of t a)), value_at m a) of
+           (Just vs, Just v) ⇒
+             [(List.map (λ(s, u). value_text p s u) (zip ss vs), value_text p r v)]
+         | _ ⇒ [])
+        | a ← filter (λn. operator_of t n == Function k) [0 ..< size t]])
+
+/// The body of a function's definition: the value of the first of the
+/// entries whose arguments the parameters equal, and `otherwise` if none.
+fun function_body : list (list (list ℕ) × list ℕ) → list ℕ → list ℕ where
+  function_body [] otherwise = otherwise |
+  function_body ((arguments, v) # rest) otherwise =
+    (let tests =
+       List.map (λ(k, u). parenthesised_text [word "="; parameter_text k; u])
+         (zip [0 ..< length arguments] arguments) in
+     let condition = (case tests of [test] ⇒ test | _ ⇒ parenthesised_text (word "and" # tests)) in
+     parenthesised_text [word "ite"; condition; v; function_body rest otherwise])
+
+/// The definition `(define-fun f ((@x0 S₀)…) R body)` of the function
+/// named `f`, numbered `k`, in the model `m`, if its result sort has a
+/// free value.
+def function_definition :
+    problem → Array.array (maybe value) → model → list ℕ × ℕ × list sort × sort →
+    list (list ℕ) where
+  function_definition p found m function =
+    (let (f, k, ss, r) = function in
+     let parameters =
+       List.map (λ(j, s). parenthesised_text [parameter_text j; sort_text p s])
+         (zip [0 ..< length ss] ss) in
+     case free_value_with found r of
+       Just u ⇒
+         [parenthesised_text
+            [word "define-fun"; symbol_text f; parenthesised_text parameters; sort_text p r;
+             function_body (function_entries p m k ss r) (value_text p r u)]]
+     | Nothing ⇒ [])
+
+/// The response to `get-model` in the model `m`: the definitions of the
+/// constants `cs` and then of the functions `fs`.
+def model_text :
+    problem → model → list (list ℕ × ℕ) → list (list ℕ × ℕ × list sort × sort) → list ℕ where
+  model_text p m cs fs =
+    (let found = free_datatype_values (datatypes p) in
+     parenthesised_text
+       (concat (List.map (constant_definition p found m) cs) ++
+        concat (List.map (function_definition p found m) fs)))
+
+/// The response to `get-value` in the model `m` for the terms of the
+/// source `b`, each node with the term as written: each term with its
+/// value, or an error when the model gives one none.
+def values_text : Bytes.bytes → problem → model → list (ℕ × sexpr) → list ℕ where
+  values_text b p m vs =
+    (let found = free_datatype_values (datatypes p) in
+     let valued =
+       (λ(t, e).
+          Maybe.map (λv. parenthesised_text [sexpr_text b e; value_text p (sort_of (terms p) t) v])
+            (model_value p found m t)) in
+     case all_present (List.map valued vs) of
+       Just pairs ⇒ parenthesised_text pairs
+     | Nothing ⇒ error_response "the model gives a term no value")
+
+/// Responses.
+section Responses
+
+/// The response to a query with the outcome `r`: `sat` for a model,
+/// `unsat` for a refutation, and `unknown` otherwise.
+def answer_text : Certificate.outcome model node → list ℕ where
+  answer_text r =
+    (case r of
+       Certificate.Model _ ⇒ word "sat"
+     | Certificate.Refuted _ ⇒ word "unsat"
+     | Certificate.Unknown _ ⇒ word "unknown")
+
+/// The query numbered `k` of an answer, with the outcome it claims
+/// (`Logic.SMT.SMTLIB.Solve.claimed_outcome`), if the answer has it.
+def answered_query :
+    script_answer → ℕ → maybe (check_query × Certificate.outcome model node) where
+  answered_query a k =
+    Maybe.bind (nth (queries (answered_problem a)) k)
+      (λq. Maybe.map (λr. (q, claimed_outcome q r)) (nth (answered_outcomes a) k))
+
+/// The response to a request about the query numbered `k`, if there is
+/// one, that `response_of` gives from the query and its outcome, or the
+/// error `missing` when it gives none.
+def query_response : script_answer → maybe ℕ → string →
+    (check_query → Certificate.outcome model node → maybe (list ℕ)) → list ℕ where
+  query_response a k missing response_of =
+    (case k of
+       Just j ⇒
+         (case answered_query a j of
+            Just (q, r) ⇒
+              (case response_of q r of
+                 Just text ⇒ text
+               | Nothing ⇒ error_response missing)
+          | Nothing ⇒ error_response "the query is not answered")
+     | Nothing ⇒ error_response "no query precedes the request")
+
+/// The reason that the outcome `r` of a query is unknown, for
+/// `:reason-unknown`: `resourceout` when a budget of the search ran out,
+/// and `incomplete` when the engine cannot decide the problem.
+def reason_text : Certificate.outcome model node → maybe (list ℕ) where
+  reason_text r =
+    (case r of
+       Certificate.Unknown (Certificate.Budget _) ⇒ Just (word "resourceout")
+     | Certificate.Unknown _ ⇒ Just (word "incomplete")
+     | _ ⇒ Nothing)
+
+/// The response to `get-info` of the keyword named `x`, given the latest
+/// query `k` and the number of open assertion levels: the keyword with
+/// its value, the error response when the latest query is not unknown for
+/// `:reason-unknown`, or `unsupported`.
+def info_text : script_answer → maybe ℕ → ℕ → list ℕ → list ℕ where
+  info_text a k levels x =
+    (let keyword = 58 # x in
+     if x == word "name" then parenthesised_text [keyword; 34 # (word "Graded" ++ [34])]
+     else if x == word "error-behavior" then parenthesised_text [keyword; word "immediate-exit"]
+     else if x == word "assertion-stack-levels" then
+       parenthesised_text [keyword; numeral_text 10 levels]
+     else if x == word "reason-unknown" then
+       query_response a k "the query is not unknown"
+         (λ_ r. Maybe.map (λreason. parenthesised_text [keyword; reason]) (reason_text r))
+     else word "unsupported")
+
+/// The response to `get-option` of the option named `x` of the script `b`,
+/// given the value `v` that the script set, if any: the value as written,
+/// the default `false` of `:global-declarations` and `:print-success`, or
+/// `unsupported`.
+def option_text : Bytes.bytes → list ℕ → maybe sexpr → list ℕ where
+  option_text b x v =
+    (case v of
+       Just e ⇒ sexpr_text b e
+     | Nothing ⇒
+         (if x == word "global-declarations" || x == word "print-success" then word "false"
+          else word "unsupported"))
+
+/// The response to a request of the script `b`, given its answer `a`.
+def request_response : Bytes.bytes → script_answer → script_request → list ℕ where
+  request_response b a request =
+    (let p = answered_problem a in
+     case request of
+       AnswerRequest k ⇒
+         (case answered_query a k of
+            Just (_, r) ⇒ answer_text r
+          | Nothing ⇒ error_response "the query is not answered")
+     | UnsatCoreRequest k ⇒
+         query_response a k "the query is not refuted"
+           (λq r.
+              Maybe.map (λnames. parenthesised_text (List.map symbol_text names))
+                (unsat_core p q r))
+     | UnsatAssumptionsRequest k ⇒
+         query_response a k "the query is not refuted"
+           (λq r.
+              Maybe.map (λes. parenthesised_text (List.map (sexpr_text b) es))
+                (unsat_assumptions p q r))
+     | EchoRequest literal ⇒ literal
+     | ModelRequest k cs fs ⇒
+         query_response a k "the query has no model"
+           (λ_ r. (case r of Certificate.Model m ⇒ Just (model_text p m cs fs) | _ ⇒ Nothing))
+     | ValueRequest k vs ⇒
+         query_response a k "the query has no model"
+           (λ_ r. (case r of Certificate.Model m ⇒ Just (values_text b p m vs) | _ ⇒ Nothing))
+     | InfoRequest k levels x ⇒ info_text a k levels x
+     | OptionRequest x v ⇒ option_text b x v
+     | UnsupportedRequest ⇒ word "unsupported"
+     | SuccessRequest ⇒ word "success")
+
+/// The responses of the script `b` to its requests, in order, given its
+/// answer `a`.
+def script_responses : Bytes.bytes → script_answer → list (list ℕ) where
+  script_responses b a = List.map (request_response b a) (requests (answered_problem a))
+
+/// The output a solver prints for a whole script.
+section Output
+
+/// The offset of a syntax error and what is wrong there.
+def syntax_error_message : syntax_error → ℕ × string where
+  syntax_error_message e =
+    (case e of
+       Lexical (UnexpectedByte o) ⇒ (o, "no token starts here")
+     | Lexical (UnterminatedString o) ⇒ (o, "the string literal is not closed")
+     | Lexical (UnterminatedSymbol o) ⇒ (o, "the quoted symbol is not closed")
+     | Lexical (MalformedNumber o) ⇒ (o, "the number is malformed")
+     | Lexical (EmptyKeyword o) ⇒ (o, "the keyword has no name")
+     | Unclosed o ⇒ (o, "the parenthesis is never closed")
+     | Unopened o ⇒ (o, "the parenthesis was never opened"))
+
+/// The offset of an elaboration error and what is wrong there.
+def elaboration_error_message : elaboration_error → ℕ × string where
+  elaboration_error_message e =
+    (case e of
+       Syntax s ⇒ syntax_error_message s
+     | UnknownSymbol o ⇒ (o, "the symbol is not declared")
+     | UnknownSort o ⇒ (o, "the sort is not declared")
+     | IllSorted o ⇒ (o, "no reading of the application fits the sorts of its arguments")
+     | Ambiguous o ⇒ (o, "several readings of the symbol fit; qualify it with as")
+     | Redeclared o ⇒ (o, "the name is already declared")
+     | Uninhabited o ⇒ (o, "the datatype has no value")
+     | Inexhaustive o ⇒ (o, "the match has no case for some constructor")
+     | Unbalanced o ⇒ (o, "the pop closes more levels than are open")
+     | NotFormula o ⇒ (o, "the term is not a formula")
+     | Unsupported o ⇒ (o, "the construct is not supported")
+     | Malformed o ⇒ (o, "the command or term does not have its SMT-LIB shape"))
+
+/// The response to the elaboration error `err` of the script `b`:
+/// `(error "line l column c: m")`, with the line and column, counted from
+/// one, of the construct at fault.
+def elaboration_error_text : Bytes.bytes → elaboration_error → list ℕ where
+  elaboration_error_text b err =
+    (let (o, m) = elaboration_error_message err in
+     let (line, column) = Scan.position b o in
+     error_text
+       (word "line " ++ numeral_text 10 line ++ word " column " ++ numeral_text 10 column ++
+          word ": " ++ word m))
+
+/// The output of the script `b` under the limits `l`: its responses, each
+/// followed by a line break, once its queries are solved in turn on one
+/// engine (`Logic.SMT.SMTLIB.Solve.solve_script`), or the response to the
+/// error that stops its elaboration.
+def script_output : Bytes.bytes → Engine.limits → list ℕ where
+  script_output b l =
+    (case solve_script b l of
+       Inr a ⇒ concat (List.map (λr. r ++ [10]) (script_responses b a))
+     | Inl err ⇒ elaboration_error_text b err ++ [10])

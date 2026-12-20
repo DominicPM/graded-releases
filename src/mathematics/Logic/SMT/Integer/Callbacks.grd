@@ -1,0 +1,968 @@
+/// The callbacks of the arithmetic solver make checked steps for its
+/// leaves.
+///
+/// The arithmetic solver acts on the workspace of the engine only by
+/// taking the atoms and literals of nodes, interning nodes, submitting
+/// requests that are no clauses, and sending lemmas certified by the leaves
+/// of [`arithmetic_leaf`] (Farkas–Motzkin weights, integer branch trees and
+/// degree-two products) through a test that refines the checker's test of
+/// the arithmetic lemmas (`Logic.SMT.Integer.Validation.arithmetic_test`):
+/// the same validators over the forms of the nodes that the lemma cites
+/// ([`cited_test_refines`]). Every node it
+/// interns is internable, its numerals being at numeric sorts
+/// ([`numeral_internable`]). So each of these operations is a checked step
+/// (`Logic.SMT.Core.Validity.checked_step`) that submits no lemma
+/// unchecked, and so are registering a node ([`register_node_step`]),
+/// asserting a literal and merging two classes ([`assign_step`],
+/// [`merge_terms_step`]), and the partial and final checks
+/// ([`propagate_theory_step`], [`final_check_step`]). Every explanation is
+/// given through the test as well. **The callbacks of the arithmetic solver
+/// therefore make checked steps for its leaves**
+/// ([`arithmetic_solver_steps`]). They extend the atoms of every workspace
+/// ([`arithmetic_solver_keeps_atoms`]). The test is stable: a clause that it
+/// accepts in a table it accepts in every acyclic table that extends it
+/// ([`arithmetic_test_stable`]). So the callbacks keep workspaces valid for
+/// the requests that the test checks ([`arithmetic_solver_keeps_checked`]),
+/// and, since every explanation is certified by an arithmetic leaf
+/// ([`explain_literal_leaf`]), for every monotone property of requests that
+/// accepts these leaves ([`arithmetic_solver_keeps_valid`]). Every result
+/// holds at grade $I$.
+theory Logic.SMT.Integer.Callbacks where
+
+import Algebra.LinearInequalities.Integer.Split
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Rational.Basic
+import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Order
+open import Data.Array.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+import Data.List.Deduplicate as Deduplicate
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.SMT.Certificate.Basic as Certificate
+open import Logic.SMT.Core.Invariants
+import Logic.SMT.Core.Theory as Theory
+open import Logic.SMT.Core.Validity
+open import Logic.SMT.Core.Workspace
+import Logic.SMT.Integer.Certificate
+open import Logic.SMT.Integer.Check
+open import Logic.SMT.Integer.Solver
+open import Logic.SMT.Integer.Theory
+open import Logic.SMT.Integer.Validation
+open import Logic.SMT.Linear.Terms
+open import Logic.SMT.Nonlinear.Certificate
+open import Logic.SMT.Nonlinear.Lemmas
+open import Logic.SMT.Nonlinear.Monomials
+open import Logic.SMT.Terms.Interning
+open import Logic.SMT.Terms.Operator
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+open import Order.Linear
+
+/// Registering nodes.
+section Registration
+
+/// **The leaves of the arithmetic solver's clauses**: Farkas–Motzkin
+/// weights, integer branch trees and degree-two products.
+def arithmetic_leaf : Certificate.leaf → prop where
+  arithmetic_leaf g =
+    (∃w. g = Certificate.Farkas w) ∨ (∃t. g = Certificate.Integer t) ∨
+    ∃p. g = Certificate.Product p
+
+/// **The checker's test of the arithmetic lemmas is stable**: a clause
+/// that it accepts in a table it accepts in every acyclic table that
+/// extends it (`Logic.SMT.Integer.Validation.arithmetic_test_extends`).
+theorem arithmetic_test_stable:
+  shows stable_test arithmetic_test
+using arithmetic_test_extends
+by (auto simp: stable_test.def)
+
+/// **The test over the forms of the cited nodes refines the checker's
+/// test of the arithmetic lemmas** in every table
+/// (`Logic.SMT.Integer.Validation.cited_test_accepted`).
+lemma cited_test_refines:
+  shows refines_test cited_test arithmetic_test t
+using cited_test_accepted
+by (auto simp: refines_test.def)
+
+/// Sending a lemma certified by an arithmetic leaf is a checked step: the
+/// test it is sent through refines the checker's.
+lemma send_lemma_step:
+  assumes leaf: arithmetic_leaf g
+    shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (send_lemma ws cs g f)
+using submit_refined_step[OF cited_test_refines leaf]
+by (simp add: send_lemma.def)
+
+/// A numeral at a numeric sort is internable.
+lemma numeral_internable:
+  assumes sorted: numeric s = True
+    shows internable (Node (Numeral c) [] s)
+using sorted
+by (cases s) (auto simp: internable.def)
+
+/// Interning the comparisons of an equation is a solver step.
+lemma intern_comparisons_step:
+  fixes ws : workspace
+    and xs : list ℕ
+  shows solver_step K ws (intern_comparisons ws xs)
+proof (induct ws xs rule: intern_comparisons.induct)
+  case (eq1 w x y)
+  obtain w1 t where first: intern_node w (Node LessEqual [x; y] Boolean) = (w1, t)
+    by (cases (intern_node w (Node LessEqual [x; y] Boolean))) auto
+  obtain w2 u where second: intern_node w1 (Node GreaterEqual [x; y] Boolean) = (w2, u)
+    by (cases (intern_node w1 (Node GreaterEqual [x; y] Boolean))) auto
+  have less: internable (Node LessEqual [x; y] Boolean)
+    and greater: internable (Node GreaterEqual [x; y] Boolean)
+    by (auto simp: internable.def)
+  show ?case
+    using solver_step_trans[OF intern_node_solver_step[OF less first]
+      intern_node_solver_step[OF greater second]] first second
+    by (simp add: let_in.def)
+qed (auto simp: solver_step_refl)
+
+/// Asking for the splits of the equations of pairs of terms is a solver
+/// step: it interns their comparisons and submits their equations.
+lemma split_pairs_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+    and ps : list (ℕ × ℕ)
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (split_pairs s ws ps))
+proof (induct s ws ps rule: split_pairs.induct)
+  case (eq1 r w)
+  then show ?case
+    by (simp add: checked_step_refl)
+next
+  case (eq2 r w a b qs)
+  have sent:
+      checked_step (λg. ⊥) arithmetic_leaf arithmetic_test (intern_comparisons w [a; b])
+        (submit (intern_comparisons w [a; b]) (Equality a b))
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  have interned: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w (intern_comparisons w [a; b])
+    by (rule solver_checked_step[OF intern_comparisons_step])
+  show ?case
+    using checked_step_trans[OF checked_step_trans[OF interned sent] eq2]
+    by simp
+qed
+
+/// The tail of a product is internable: it is a product node.
+lemma product_tail_internable:
+  assumes found: product_tail u forms t = Just m
+    shows internable m
+proof -
+  have product: internable n if made: tail_node s ys = Just n for s ys n
+    using made
+    by (induct s ys rule: tail_node.induct) (auto simp: internable.def)
+  show ?thesis
+    using found product
+    by (cases (product_arguments u forms t)) (auto simp: product_tail.def)
+qed
+
+/// Registering the monomial of a leaf is a solver step.
+lemma register_product_step:
+  assumes result: register_product a r ws t = (a', r', ws')
+    shows solver_step K ws ws'
+proof (cases (product_tail (terms ws) (get (term_forms r)) t))
+  case Nothing
+  then show ?thesis
+    using result solver_step_refl[of K ws]
+    by (auto simp: register_product.def let_in.def)
+next
+  case (Just tail)
+  obtain w1 k where interned: intern_node ws tail = (w1, k)
+    by (cases (intern_node ws tail)) auto
+  show ?thesis
+    using intern_node_solver_step[OF product_tail_internable[OF Just] interned] result Just
+      interned
+    by (auto simp: register_product.def let_in.def)
+qed
+
+/// Registering a comparison as a bound is a solver step: a constant
+/// comparison submits the unit clause of its true literal with Farkas
+/// weights.
+lemma register_bound_step:
+    fixes strictly : bool
+      and k : ℚ
+  assumes result: register_bound a r ws t p strictly k = (a', r', ws')
+    shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws ws'
+proof (cases p)
+  case Nil
+  obtain w1 l where coded: literal ws t (if strictly then 0 <? k else 0 ≤? k) = (w1, l)
+    by (cases (literal ws t (if strictly then 0 <? k else 0 ≤? k))) auto
+  have taken: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws w1
+    by (rule solver_checked_step[OF literal_solver_step[OF coded]])
+  have unit: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w1 (send_lemma w1 [l] (Certificate.Farkas w) False)
+      for w
+    by (rule send_lemma_step) (simp add: arithmetic_leaf.def)
+  show ?thesis
+    using checked_step_trans[OF taken unit] result Nil coded
+    by (auto simp: register_bound.def let_in.def)
+next
+  case (Cons first rest)
+  obtain w1 s where atomic: atom ws t = (w1, s)
+    by (cases (atom ws t)) auto
+  show ?thesis
+    using solver_checked_step[OF atom_solver_step[OF atomic]] result Cons atomic
+    by (cases first) (auto simp: register_bound.def let_in.def)
+qed
+
+/// The literals of new atoms.
+section Literals
+
+/// Reading a leaf at a sort is a solver step.
+lemma cast_leaf_step:
+  assumes result: cast_leaf ws s t = (ws', x)
+    shows solver_step K ws ws'
+proof -
+  have real: internable (Node ToReal [t] Real)
+    by (simp add: internable.def)
+  show ?thesis
+    using result intern_node_solver_step[OF real] solver_step_refl[of K ws]
+    by (auto simp: cast_leaf.def)
+qed
+
+/// Interning the products of the coefficients of a form with its leaves,
+/// at a numeric sort, is a solver step.
+lemma product_terms_step:
+  assumes numeric s = True
+      and product_terms ws s p = (ws', ts)
+    shows solver_step K ws ws'
+using assms proof (induct ws s p arbitrary: ws' ts rule: product_terms.induct)
+  case (eq1 w u w' us)
+  then show ?case
+    using solver_step_refl[of K w]
+    by auto
+next
+  case (eq2 w u t c rest w' us)
+  obtain w1 x where cast: cast_leaf w u t = (w1, x)
+    by (cases (cast_leaf w u t)) auto
+  obtain w2 numeral where counted: intern_node w1 (Node (Numeral c) [] u) = (w2, numeral)
+    by (cases (intern_node w1 (Node (Numeral c) [] u))) auto
+  obtain w3 product where multiplied: intern_node w2 (Node Multiply [numeral; x] u) = (w3, product)
+    by (cases (intern_node w2 (Node Multiply [numeral; x] u))) auto
+  obtain w4 later where rested: product_terms w3 u rest = (w4, later)
+    by (cases (product_terms w3 u rest)) auto
+  have constant: internable (Node (Numeral c) [] u)
+    by (rule numeral_internable[OF eq2.prems(1)])
+  have times: internable (Node Multiply [numeral; x] u)
+    by (simp add: internable.def)
+  have first: solver_step K w w2
+    by (rule solver_step_trans[OF cast_leaf_step[OF cast]
+      intern_node_solver_step[OF constant counted]])
+  have second: solver_step K w2 w4
+    using solver_step_trans[OF intern_node_solver_step[OF times multiplied]] eq2.IH
+      eq2.prems(1) rested
+    by blast
+  show ?case
+    using solver_step_trans[OF first second] eq2.prems(2) cast counted multiplied rested
+    by (auto simp: let_in.def)
+qed
+
+/// Interning the sum of the products of the coefficients of a form with
+/// its leaves, at a numeric sort, is a solver step.
+lemma sum_step:
+  assumes sorted: numeric s = True
+      and summed: (let (w1, summands) = product_terms ws s p in
+        intern_node w1 (Node Add summands s)) = (ws', x)
+    shows solver_step K ws ws'
+proof -
+  obtain w1 summands where products: product_terms ws s p = (w1, summands)
+    by (cases (product_terms ws s p)) auto
+  have added: intern_node w1 (Node Add summands s) = (ws', x)
+    using summed products
+    by (simp add: let_in.def)
+  have plus: internable (Node Add summands s)
+    by (simp add: internable.def)
+  show ?thesis
+    by (rule solver_step_trans[OF product_terms_step[OF sorted products]
+      intern_node_solver_step[OF plus added]])
+qed
+
+/// Interning the term of a form at a numeric sort is a solver step.
+lemma form_term_step:
+  assumes numeric s = True
+      and form_term ws s p = (ws', x)
+    shows solver_step K ws ws'
+using assms proof (induct ws s p arbitrary: ws' x rule: form_term.induct)
+  case (eq1 w u t c w' y)
+  show ?case
+  proof (cases (c == 1))
+    case True
+    have cast_leaf w u t = (w', y)
+      using eq1.prems(2) True
+      by simp
+    then show ?thesis
+      by (rule cast_leaf_step)
+  next
+    case False
+    have (let (w1, summands) = product_terms w u [(t, c)] in
+        intern_node w1 (Node Add summands u)) = (w', y)
+      using eq1.prems(2) False
+      by simp
+    then show ?thesis
+      by (rule sum_step[OF eq1.prems(1)])
+  qed
+next
+  case (eq2_1 w u w' y)
+  have added: intern_node w (Node Add [] u) = (w', y)
+    using eq2_1.prems(2)
+    by simp
+  have plus: internable (Node Add [] u)
+    by (simp add: internable.def)
+  show ?case
+    by (rule intern_node_solver_step[OF plus added])
+next
+  case (eq2_2 w u t c q rest w' y)
+  have (let (w1, summands) = product_terms w u ((t, c) # q # rest) in
+      intern_node w1 (Node Add summands u)) = (w', y)
+    using eq2_2.prems(2)
+    by (simp only: form_term.simps)
+  then show ?case
+    by (rule sum_step[OF eq2_2.prems(1)])
+qed
+
+/// Taking the literal of a new atom comparing a form with a bound, at a
+/// numeric sort and by an operator that is no numeral, is a solver step.
+lemma atom_literal_step:
+  assumes sorted: numeric s = True
+      and compared: ∀q. o ≠ Numeral q
+      and result: atom_literal ws s o p k = (ws', l)
+    shows solver_step K ws ws'
+proof -
+  obtain w1 x where formed: form_term ws s p = (w1, x)
+    by (cases (form_term ws s p)) auto
+  obtain w2 bound where counted: intern_node w1 (Node (Numeral k) [] s) = (w2, bound)
+    by (cases (intern_node w1 (Node (Numeral k) [] s))) auto
+  obtain w3 n where comparing: intern_node w2 (Node o [x; bound] Boolean) = (w3, n)
+    by (cases (intern_node w2 (Node o [x; bound] Boolean))) auto
+  have coded: literal w3 n True = (ws', l)
+    using result formed counted comparing
+    by (simp add: atom_literal.def let_in.def)
+  have comparison: internable (Node o [x; bound] Boolean)
+    using compared
+    by (simp add: internable.def)
+  have first: solver_step K ws w2
+    by (rule solver_step_trans[OF form_term_step[OF sorted formed]
+      intern_node_solver_step[OF numeral_internable[OF sorted] counted]])
+  have second: solver_step K w2 ws'
+    by (rule solver_step_trans[OF intern_node_solver_step[OF comparison comparing]
+      literal_solver_step[OF coded]])
+  show ?thesis
+    by (rule solver_step_trans[OF first second])
+qed
+
+/// Taking the literal of a new comparison by an operator that is no numeral
+/// is a solver step: it compares at the integers or at the reals.
+lemma comparison_literal_step:
+  assumes compared: ∀q. o ≠ Numeral q
+      and result: comparison_literal ws o p k = (ws', l)
+    shows solver_step K ws ws'
+proof -
+  have sorted: numeric (if b then Integer else Real) = True for b
+    by (cases b) auto
+  show ?thesis
+    using result atom_literal_step[OF sorted compared]
+    by (simp add: comparison_literal.def let_in.def; blast)
+qed
+
+/// Taking the literal of a new comparison by an operator that is no
+/// numeral and then making a checked step is a checked step.
+lemma comparison_request_step:
+  assumes compared: ∀q. o ≠ Numeral q
+      and comparing: comparison_literal ws o p k = (w1, l)
+      and sent: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w1 w2
+    shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws w2
+proof -
+  have taken: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws w1
+    by (rule solver_checked_step[OF comparison_literal_step[OF compared comparing]])
+  show ?thesis
+    by (rule checked_step_trans[OF taken sent])
+qed
+
+/// Divided comparisons and nodes.
+section Nodes
+
+/// Registering a comparison by its divided atom is a solver step: it takes
+/// the literals of the new atom and of the node, and submits two clauses,
+/// certified by an integer branch tree and by Farkas–Motzkin weights.
+lemma register_divided_step:
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (register_divided ws t g q strictly k)
+proof -
+  obtain w1 c where atomic:
+      atom_literal ws Integer LessEqual (rational_form q) (rational (divided_bound strictly k g)) =
+        (w1, c)
+    by (cases (atom_literal ws Integer LessEqual (rational_form q)
+      (rational (divided_bound strictly k g)))) auto
+  obtain w2 l where coded: literal w1 t True = (w2, l)
+    by (cases (literal w1 t True)) auto
+  have sorted: numeric Integer = True
+    by simp
+  have compared: ∀r. LessEqual ≠ Numeral r
+    by simp
+  have atomic_step: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws w1
+    by (rule solver_checked_step[OF atom_literal_step[OF sorted compared atomic]])
+  have coded_step: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w1 w2
+    by (rule solver_checked_step[OF literal_solver_step[OF coded]])
+  have taken: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws w2
+    by (rule checked_step_trans[OF atomic_step coded_step])
+  have integer:
+      checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w (send_lemma w cs (Certificate.Integer tree) False)
+      for w cs tree
+    by (rule send_lemma_step) (simp add: arithmetic_leaf.def)
+  have farkas:
+      checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w (send_lemma w cs (Certificate.Farkas weights) False)
+      for w cs weights
+    by (rule send_lemma_step) (simp add: arithmetic_leaf.def)
+  show ?thesis
+    using checked_step_trans[OF taken checked_step_trans[OF integer farkas]] atomic coded
+    by (simp add: register_divided.def let_in.def)
+qed
+
+/// **Registering a node is a solver step**: a comparison is registered as a
+/// bound or by its divided atom, an equation interns its comparisons, and a
+/// leaf registers its monomial.
+theorem register_node_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+    and t : ℕ
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (register_node s ws t))
+proof -
+  have product: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w w'
+      if registered: register_product a r w u = (a', r', w')
+      for a r w u a' r' w'
+    by (rule solver_checked_step[OF register_product_step[OF registered]])
+  show ?thesis
+  proof (cases (comparison (terms ws) (get (affines (terms ws) (term_forms (known s)))) t))
+    case Nothing
+    then show ?thesis
+      using solver_checked_step[OF intern_comparisons_step[of ws (arguments (node_at (terms ws) t))]]
+        checked_step_refl[of (λg. ⊥) arithmetic_leaf arithmetic_test ws] product
+      by (auto simp: register_node.def let_in.def)
+  next
+    case (Just c)
+    then show ?thesis
+      using checked_step_refl[of (λg. ⊥) arithmetic_leaf arithmetic_test ws] register_bound_step
+        register_divided_step product
+      by (auto simp: register_node.def let_in.def)
+  qed
+qed
+
+/// Asserting literals and merging classes.
+section Assertions
+
+/// The lemma that certifies the clause of weighted reasons is an
+/// arithmetic leaf: Farkas weights for a leaf of the branch tree, and the
+/// tree itself otherwise.
+lemma certified_leaf:
+  assumes made: certified ws r reasons tree = (cs, g)
+    shows arithmetic_leaf g
+using made
+by (cases tree) (auto simp: certified.def arithmetic_leaf.def let_in.def)
+
+/// Submitting the recorded conflict is a solver step.
+lemma submit_conflict_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (submit_conflict s ws)
+proof (cases (conflict (decider s)))
+  case Nil
+  then show ?thesis
+    using checked_step_refl[of (λg. ⊥) arithmetic_leaf arithmetic_test ws]
+    by (simp add: submit_conflict.def)
+next
+  case (Cons first rest)
+  obtain x tree where refuted: conflict_lemma (decider s) = (x, tree)
+    by (cases (conflict_lemma (decider s))) auto
+  obtain clause leaf where made: certified ws (known s) (first # rest) tree = (clause, leaf)
+    by (cases (certified ws (known s) (first # rest) tree)) auto
+  have sent: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (send_lemma ws clause leaf False)
+    by (rule send_lemma_step[OF certified_leaf[OF made]])
+  show ?thesis
+    using Cons refuted made sent
+    by (simp add: submit_conflict.def let_in.def)
+qed
+
+/// Asserting a literal is a solver step.
+lemma assign_step:
+  fixes s : arithmetic_theory
+    and l : ℕ
+    and ws : workspace
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (assign s l ws))
+using checked_step_refl[of (λg. ⊥) arithmetic_leaf arithmetic_test ws] submit_conflict_step
+by (cases (conflict (decider s))) (auto simp: assign.def let_in.def)
+
+/// Recording the merge of two classes is a solver step.
+lemma merge_terms_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+    and x y : ℕ
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (merge_terms s ws x y))
+proof -
+  have merged: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (submit ws (Equality x y))
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  show ?thesis
+    using merged checked_step_refl[of (λg. ⊥) arithmetic_leaf arithmetic_test ws]
+    by (auto simp: merge_terms.def)
+qed
+
+/// The partial check.
+section Propagation
+
+/// Submitting the implications of literals is a solver step.
+lemma submit_implied_step:
+  fixes r : registry
+    and ws : workspace
+    and literals : list ℕ
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws
+      (foldl (λw l. submit w (Imply (solver_literal r l))) ws literals)
+proof (rule foldl_checked_step)
+  have implied: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w (submit w (Imply (solver_literal r l)))
+      for w l
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  show ∀w l. checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w (submit w (Imply (solver_literal r l)))
+    using implied
+    by blast
+qed
+
+/// Reporting the implied literals is a solver step.
+lemma report_implied_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (report_implied s ws))
+using submit_implied_step
+by (cases (take_implied (decider s))) (auto simp: report_implied.def let_in.def)
+
+/// Propagating along rows is a solver step.
+lemma propagate_along_rows_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (propagate_along_rows s ws))
+using submit_implied_step
+by (auto simp: propagate_along_rows.def let_in.def)
+
+/// Repairing the values is a solver step.
+lemma repair_with_step:
+  fixes s : arithmetic_theory
+    and integral : bool
+    and fuel : ℕ
+    and ws : workspace
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (snd (repair_with s integral fuel ws)))
+proof (cases (conflict (decider s)))
+  case Nil
+  obtain a1 verdict where checked:
+      (if integral then check (decider s) fuel else check_bounds (decider s) fuel) = (a1, verdict)
+    by (cases (if integral then check (decider s) fuel else check_bounds (decider s) fuel)) auto
+  show ?thesis
+    using Nil checked checked_step_refl[of (λg. ⊥) arithmetic_leaf arithmetic_test ws] submit_conflict_step
+    by (cases verdict) (auto simp: repair_with.def let_in.def)
+next
+  case (Cons first rest)
+  then show ?thesis
+    by (simp add: repair_with.def checked_step_refl)
+qed
+
+/// **The partial check is a solver step**: an idle check returns the
+/// workspace, and any other reports the implied literals, repairs the
+/// values and propagates along rows.
+theorem propagate_theory_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (propagate_theory s ws))
+proof (cases (idle s))
+  case True
+  then show ?thesis
+    by (simp add: propagate_theory.def checked_step_refl)
+next
+  case False
+  note busy = False
+  obtain s1 w1 where reported: report_implied s ws = (s1, w1)
+    by (cases (report_implied s ws)) auto
+  obtain s2 verdict w2 where repaired: repair_with s1 False partial_budget w1 = (s2, verdict, w2)
+    by (cases (repair_with s1 False partial_budget w1)) auto
+  have first: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws w1
+    using report_implied_step[of s ws] reported
+    by simp
+  have second: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w1 w2
+    using repair_with_step[of s1 False partial_budget w1] repaired
+    by simp
+  have both: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws w2
+    by (rule checked_step_trans[OF first second])
+  show ?thesis
+    using busy reported repaired both
+      checked_step_trans[OF both propagate_along_rows_step]
+    by (cases verdict) (auto simp: propagate_theory.def let_in.def)
+qed
+
+/// Branches, cuts and the conflicts of integrality.
+section Integrality
+
+/// Asking for a branch is a solver step.
+lemma request_branch_step:
+  fixes ws : workspace
+    and k : ℤ
+    and s d : ℚ
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (request_branch ws p k s d)
+proof -
+  obtain w1 l where comparing: comparison_literal ws LessEqual p (rational k) = (w1, l)
+    by (cases (comparison_literal ws LessEqual p (rational k))) auto
+  have compared: ∀q. LessEqual ≠ Numeral q
+    by simp
+  have hinted: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w1 (submit w1 (Hint h))
+      for h
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  show ?thesis
+    using comparison_request_step[OF compared comparing hinted] comparing
+    by (simp add: request_branch.def let_in.def)
+qed
+
+/// Submitting a Gomory cut is a solver step.
+lemma submit_cut_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (submit_cut s ws g)
+proof -
+  have sent: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w (send_lemma w cs (Certificate.Integer tree) True)
+      for w cs tree
+    by (rule send_lemma_step) (simp add: arithmetic_leaf.def)
+  have compared: ∀q. GreaterEqual ≠ Numeral q
+    by simp
+  have chained:
+      checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (send_lemma w1 cs (Certificate.Integer tree) True)
+      if comparing: comparison_literal ws GreaterEqual p k = (w1, c)
+      for p k w1 c cs tree
+    by (rule comparison_request_step[OF compared comparing sent])
+  show ?thesis
+    using chained
+    by (auto simp: submit_cut.def let_in.def)
+qed
+
+/// Submitting Gomory cuts is a solver step.
+lemma request_cuts_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (fst (request_cuts s ws))
+proof -
+  have each: ∀w g. checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w (submit_cut s w g)
+    using submit_cut_step
+    by blast
+  have later: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (foldl (submit_cut s) (submit_cut s ws g) gs)
+      for g gs
+    using checked_step_trans[OF submit_cut_step foldl_checked_step[OF each]]
+    by blast
+  show ?thesis
+    using later checked_step_refl[of (λg. ⊥) arithmetic_leaf arithmetic_test ws]
+    by (auto simp: request_cuts.def let_in.def)
+qed
+
+/// Submitting the conflict of an equation that no integers satisfy is a
+/// solver step.
+lemma submit_integer_conflict_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (submit_integer_conflict s ws c)
+proof -
+  have sent: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (send_lemma ws cs (Certificate.Integer t) False)
+      for cs t
+    by (rule send_lemma_step) (simp add: arithmetic_leaf.def)
+  show ?thesis
+    using sent
+    by (cases c) (simp add: submit_integer_conflict.def let_in.def)
+qed
+
+/// Resolving a fractional integer variable by cuts or a branch is a solver
+/// step.
+lemma resolve_fractional_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+    and v : ℕ
+    and k : ℤ
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (resolve_fractional s ws v k))
+proof -
+  let ?s1 = with_cut_next (notb cut_next s) s
+  obtain w1 cut where cuts: (if cut_next s then request_cuts ?s1 ws else (ws, False)) = (w1, cut)
+    by (cases (if cut_next s then request_cuts ?s1 ws else (ws, False))) auto
+  have first: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws w1
+    using cuts request_cuts_step[of ?s1 ws] checked_step_refl[of (λg. ⊥) arithmetic_leaf arithmetic_test ws]
+    by (cases (cut_next s)) auto
+  show ?thesis
+    using cuts first checked_step_trans[OF first request_branch_step]
+    by (auto simp: resolve_fractional.def let_in.def)
+qed
+
+/// The final check of a fractional integer variable is a solver step.
+lemma integer_check_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+    and v : ℕ
+    and k : ℤ
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (integer_check s ws v k))
+using submit_integer_conflict_step
+  resolve_fractional_step request_branch_step
+by (auto simp: integer_check.def let_in.def)
+
+/// Lemmas about monomials.
+section Monomials
+
+/// Taking the literal of a lemma's hypothesis at a numeric sort is a solver
+/// step.
+lemma hypothesis_literal_step:
+  assumes sorted: numeric s = True
+      and result: hypothesis_literal ws s c = (ws', l)
+    shows solver_step K ws ws'
+using result atom_literal_step[OF sorted]
+by (auto simp: hypothesis_literal.def let_in.def)
+
+/// Taking the literals of a lemma's hypotheses at a numeric sort is a
+/// solver step.
+lemma hypothesis_literals_step:
+  assumes numeric s = True
+      and hypothesis_literals ws s cs = (ws', ls)
+    shows solver_step K ws ws'
+using assms proof (induct ws s cs arbitrary: ws' ls rule: hypothesis_literals.induct)
+  case (eq1 w u w' us)
+  then show ?case
+    using solver_step_refl[of K w]
+    by auto
+next
+  case (eq2 w u c rest w' us)
+  obtain w1 l where first: hypothesis_literal w u c = (w1, l)
+    by (cases (hypothesis_literal w u c)) auto
+  obtain w2 later where rested: hypothesis_literals w1 u rest = (w2, later)
+    by (cases (hypothesis_literals w1 u rest)) auto
+  have tail: solver_step K w1 w2
+    using eq2.IH eq2.prems(1) rested
+    by blast
+  show ?case
+    using solver_step_trans[OF hypothesis_literal_step[OF eq2.prems(1) first] tail]
+      eq2.prems(2) first rested
+    by (auto simp: let_in.def)
+qed
+
+/// Submitting the lemmas about monomials, each at a numeric sort, is a
+/// solver step.
+lemma submit_product_lemmas_step:
+  assumes ∀u l. (u, l) ∈ ps ⇒ numeric u = True
+      and submit_product_lemmas forms ws ps = (ws', submitted)
+    shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws ws'
+using assms proof (induct forms ws ps arbitrary: ws' submitted rule: submit_product_lemmas.induct)
+  case (eq1 f w w' b)
+  then show ?case
+    using checked_step_refl[of (λg. ⊥) arithmetic_leaf arithmetic_test w]
+    by auto
+next
+  case (eq2 f w u l rest w' b)
+  have sorted: numeric u = True
+    and rest_sorted: ∀v m. (v, m) ∈ rest ⇒ numeric v = True
+    using eq2.prems(1)
+    by auto
+  obtain w1 clause where literals: hypothesis_literals w u (lemma_hypotheses l) = (w1, clause)
+    by (cases (hypothesis_literals w u (lemma_hypotheses l))) auto
+  let ?q = lemma_certificate l
+  let ?leaf = Certificate.Product (ProductLeaf ?q (product_tails (terms w1) f ?q))
+  let ?w2 = (if Deduplicate.distinct_test clause then send_lemma w1 clause ?leaf True else w1)
+  obtain w3 later where rested: submit_product_lemmas f ?w2 rest = (w3, later)
+    by (cases (submit_product_lemmas f ?w2 rest)) auto
+  have hypotheses: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w w1
+    by (rule solver_checked_step[OF hypothesis_literals_step[OF sorted literals]])
+  have product: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w1 (send_lemma w1 clause ?leaf True)
+    by (rule send_lemma_step) (simp add: arithmetic_leaf.def)
+  have first: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w ?w2
+    using checked_step_trans[OF hypotheses product] hypotheses
+    by (cases (Deduplicate.distinct_test clause)) auto
+  have second: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ?w2 w3
+    using eq2.IH rest_sorted rested
+    by blast
+  have w' = w3
+    using eq2.prems(2) literals rested
+    by (simp add: let_in.def)
+  then show ?case
+    using checked_step_trans[OF first second]
+    by simp
+qed
+
+/// The explanation of an implied literal is a clause certified by an
+/// arithmetic leaf.
+lemma explain_literal_leaf:
+  assumes explained: explain_literal s ws l = Just (cs, g)
+    shows arithmetic_leaf g
+proof -
+  have farkas: arithmetic_leaf (Certificate.Farkas w) for w
+    by (simp add: arithmetic_leaf.def)
+  show ?thesis
+    using explained farkas certified_leaf
+    by (auto simp: explain_literal.def let_in.def)
+qed
+
+/// Every lemma about the monomials of a list has the sort of the product
+/// node of one of them.
+lemma violated_lemmas_sorts:
+  shows (v, x) ∈ violated_lemmas f g u ns n ms ⇒ ∃m. m ∈ ms ∧ v = sort_of u (product_node m)
+by (induct f g u ns n ms rule: violated_lemmas.induct) (auto simp: let_in.def)
+
+/// **Asking for the lemmas that exclude a model of the monomials is a
+/// solver step**: each lemma is at the sort of a monomial of numeric sort,
+/// and a final check without a lemma to submit admits that it cannot
+/// conclude.
+lemma request_product_lemmas_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+    and e : ℚ
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (request_product_lemmas s ws e))
+proof (cases (rounds_left s))
+  case Zero
+  have given_up: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (submit ws Inconclusive)
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  then show ?thesis
+    using Zero
+    by (simp add: request_product_lemmas.def)
+next
+  case (Suc n)
+  let ?ms = filter (λm. numeric (sort_of (terms ws) (product_node m))) (monomials (known s))
+  let ?ps = violated_lemmas (form_value s e) (factor_range s) (terms ws) ?ms (product_budget s) ?ms
+  have numeric_sorts: ∀m. m ∈ ?ms ⇒ numeric (sort_of (terms ws) (product_node m)) = True
+  proof
+       fix m
+    assume member: m ∈ ?ms
+    show numeric (sort_of (terms ws) (product_node m)) = True
+      using member
+      by (cases (numeric (sort_of (terms ws) (product_node m)))) auto
+  qed
+  have sorted: ∀u l. (u, l) ∈ ?ps ⇒ numeric u = True
+    using violated_lemmas_sorts numeric_sorts
+    by blast
+  obtain w1 b where result: submit_product_lemmas (term_forms (known s)) ws ?ps = (w1, b)
+    by (cases (submit_product_lemmas (term_forms (known s)) ws ?ps)) auto
+  have submitted: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws w1
+    by (rule submit_product_lemmas_step[OF sorted result])
+  have given_up: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w1 (submit w1 Inconclusive)
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  have checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (if b then w1 else submit w1 Inconclusive)
+    using submitted checked_step_trans[OF submitted given_up]
+    by (cases b) auto
+  then show ?thesis
+    using Suc result
+    by (simp add: request_product_lemmas.def let_in.def)
+qed
+
+/// The final check and the solver.
+section Solver
+
+/// **Accepting an assignment is a solver step**: it submits the splits of
+/// violated disequations or the lemmas about monomials, or admits that it
+/// cannot conclude, or keeps the workspace.
+lemma accept_point_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (accept_point s ws))
+proof -
+  have given_up: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (submit ws Inconclusive)
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  show ?thesis
+    using given_up split_pairs_step request_product_lemmas_step checked_step_refl
+    by (auto simp: accept_point.def let_in.def)
+qed
+
+/// **The final check is a solver step**: it repairs the values, and then
+/// submits a conflict, a lemma of integrality or a branch, or accepts an
+/// assignment ([`accept_point_step`]), or admits that it cannot conclude.
+theorem final_check_step:
+  fixes s : arithmetic_theory
+    and ws : workspace
+  shows checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws (snd (final_check s ws))
+proof -
+  obtain s1 verdict w1 where repaired: repair_with s True final_budget ws = (s1, verdict, w1)
+    by (cases (repair_with s True final_budget ws)) auto
+  have first: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws w1
+    using repair_with_step[of s True final_budget ws] repaired
+    by simp
+  have given_up: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test w1 (submit w1 Inconclusive)
+    by (rule solver_checked_step; rule submit_solver_step) simp
+  obtain s2 passed where tested: cube_test s1 = (s2, passed)
+    by (cases (cube_test s1)) auto
+  show ?thesis
+    using repaired tested first checked_step_trans[OF first given_up]
+      checked_step_trans[OF first integer_check_step]
+      checked_step_trans[OF first accept_point_step]
+    by (cases verdict) (auto simp: final_check.def let_in.def)
+qed
+
+/// **The callbacks of the arithmetic solver make checked steps for its
+/// leaves**: registering a node, asserting a literal, merging two classes
+/// and the partial and final checks are checked steps, giving an
+/// explanation through the test is one, and every other callback returns
+/// the workspace it was given.
+theorem arithmetic_solver_steps:
+  shows keeps_workspace (checked_step (λg. ⊥) arithmetic_leaf arithmetic_test) arithmetic_solver
+proof -
+  have explained: checked_step (λg. ⊥) arithmetic_leaf arithmetic_test ws
+      (fst (explain_checked cited_test ws r))
+      for ws r
+    by (rule explain_checked_step)
+  show ?thesis
+    using explained
+    by (simp add: keeps_workspace.def arithmetic_solver.def register_node_step assign_step
+      merge_terms_step propagate_theory_step final_check_step checked_step_refl let_in.def)
+qed
+
+/// An explanation that the arithmetic solver gives is the explanation of
+/// the implied literal, given through the test over the forms of the cited
+/// nodes.
+lemma arithmetic_explanation:
+  assumes given: Theory.explained_reason (Theory.explain arithmetic_solver s g f l ws) = Just (cs, reason)
+    shows snd (explain_checked cited_test ws (explain_literal s ws l)) = Just (cs, reason)
+using given
+by (simp add: arithmetic_solver.def let_in.def)
+
+/// **The callbacks of the arithmetic solver extend the atoms of every
+/// workspace.**
+theorem arithmetic_solver_keeps_atoms:
+  shows keeps_workspace extends_atoms arithmetic_solver
+by (rule checked_steps_keep_atoms[OF arithmetic_solver_steps])
+
+/// **The callbacks of the arithmetic solver keep workspaces valid for the
+/// requests that the checker's test of the arithmetic lemmas checks**:
+/// they make checked steps for the stable test
+/// ([`arithmetic_test_stable`]), and every explanation is given through a
+/// test that refines it ([`cited_test_refines`]).
+/// So every arithmetic lemma that the solver sends reads as a clause that
+/// the checker accepts in every acyclic table that extends the
+/// workspace's.
+theorem arithmetic_solver_keeps_checked:
+  shows keeps_valid (checked_request arithmetic_leaf arithmetic_test) arithmetic_solver
+proof -
+  have explained: checked_request arithmetic_leaf arithmetic_test
+        (Theory.explained_workspace (Theory.explain arithmetic_solver s g f l ws)) (Clause cs reason True)
+      if given: Theory.explained_reason (Theory.explain arithmetic_solver s g f l ws) = Just (cs, reason)
+      for s g f l ws cs reason
+  proof -
+    have checked: snd (explain_checked cited_test ws (explain_literal s ws l)) = Just (cs, reason)
+      by (rule arithmetic_explanation[OF given])
+    show ?thesis
+      using explain_refined_checked[OF arithmetic_test_stable cited_test_refines checked]
+      by (simp add: arithmetic_solver.def let_in.def)
+  qed
+  show ?thesis
+    by (rule checked_explanations_keep_checked[OF arithmetic_test_stable
+      accepts_none[OF checked_request_others] arithmetic_solver_steps explained])
+qed
+
+/// **The callbacks of the arithmetic solver keep workspaces valid** for a
+/// monotone property of requests that accepts its leaves: they make
+/// checked steps for them, and every explanation is a clause certified by
+/// Farkas weights or an integer branch tree.
+theorem arithmetic_solver_keeps_valid:
+  assumes monotone: monotone_requests Q
+      and others: accepts arithmetic_leaf Q
+    shows keeps_valid Q arithmetic_solver
+proof -
+  have explained: arithmetic_leaf reason
+      if given: Theory.explained_reason (Theory.explain arithmetic_solver s g f l ws) = Just (cs, reason)
+      for s g f l ws cs reason
+    using explain_checked_given[OF arithmetic_explanation[OF given]]
+    by (rule explain_literal_leaf)
+  show ?thesis
+    by (rule checked_steps_keep_valid[OF monotone others accepts_none[OF others]
+      arithmetic_solver_steps explained])
+qed

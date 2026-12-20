@@ -1,0 +1,319 @@
+/// Refuting equivalences by a bounded search for a counterexample instance.
+///
+/// Two queries are not equivalent under a schema when some instance of the
+/// schema gives them different denotations. [`refutable`] searches a finite
+/// list of small instances, [`candidate_instances`], for one that
+/// [`separates`] the queries, and [`refutable_sound`] proves that a
+/// successful search refutes the equivalence. The search is a Boolean
+/// computation on closed data: for concrete queries and a concrete schema
+/// `compute` evaluates it, multisets included, so the refutation is checked
+/// by evaluation alone.
+///
+/// The candidate instances fill the tables the queries read with rows drawn
+/// from a pool of sample values ([`sample_values`]): the decimals zero and
+/// one, the integers zero and one, both Booleans, the empty text and day
+/// zero, and the constants of the two queries with their integer and date
+/// neighbours, so that a comparison with a constant can fall on either side.
+/// A nullable column also takes NULL. A decimal column takes the decimal
+/// zero, and one when its scale is below its precision
+/// ([`Data.Decimal.Fixed.fits_one`]); the decimal constants of the queries
+/// are not used as samples. The candidates are, in order: one row in
+/// one table, the same row twice in one table, one row in every table, one
+/// row in every table with one table's row listed twice, and two different
+/// rows in one table. The doubled rows over every table expose the
+/// duplicates a join multiplies, as when a grouping is moved past a join
+/// without a key or a redundant copy of a table is dropped without
+/// `DISTINCT`.
+///
+/// The search is sound and incomplete: a pair it does not separate may still
+/// differ on a larger instance or on values outside the pool.
+theory Language.SQL.Algebra.Equivalence.Decision.Refutation where
+
+open import Arithmetic.Integer.Basic
+import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Comparison
+import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.Decimal.Basic
+open import Data.Decimal.Fixed
+open import Data.Decimal.Ring
+open import Data.List.Basic as List
+import Data.List.Deduplicate as ListDeduplicate
+import Data.List.Equality as ListEquality
+open import Data.List.OrderedPairs
+open import Data.List.Relation as ListRelation
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Equality
+open import Data.Multiset.Basic as Multiset
+import Data.Multiset.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.SQL.Algebra.Denotation
+open import Language.SQL.Algebra.Equivalence.Basic
+open import Language.SQL.Algebra.Syntax
+open import Language.SQL.Algebra.Typing
+open import Language.SQL.Value.Basic
+open import Order.Linear
+
+/// The tables and constants a query mentions.
+section Mentions
+
+/// The constant values of an expression, in order of occurrence; NULL is
+/// not a value.
+fun scalar_constants : scalar → list value where
+  scalar_constants (Constant Nothing) = [] |
+  scalar_constants (Constant (Just v)) = [v] |
+  scalar_constants (Column i) = [] |
+  scalar_constants (Unary op e) = scalar_constants e |
+  scalar_constants (Binary op e f) = scalar_constants e ++ scalar_constants f |
+  scalar_constants (If c a b) = scalar_constants c ++ scalar_constants a ++ scalar_constants b
+
+/// The constant values of an aggregate's argument.
+fun aggregate_constants : aggregate → list value where
+  aggregate_constants CountRows = [] |
+  aggregate_constants (Count e) = scalar_constants e |
+  aggregate_constants (CountDistinct e) = scalar_constants e |
+  aggregate_constants (Sum e) = scalar_constants e |
+  aggregate_constants (Min e) = scalar_constants e |
+  aggregate_constants (Max e) = scalar_constants e
+
+/// The constant values of a query: those of its expressions, aggregates and
+/// literal rows.
+fun query_constants : query τ → list value where
+  query_constants (Table t) = [] |
+  query_constants (Literal rs) =
+    concat [concat [Maybe.default [] (Maybe.map (λv. [v]) d) | d ← r] | r ← rs] |
+  query_constants (Project es q) = concat (List.map scalar_constants es) ++ query_constants q |
+  query_constants (Where c q) = scalar_constants c ++ query_constants q |
+  query_constants (Cross a b) = query_constants a ++ query_constants b |
+  query_constants (LeftJoin n c a b) =
+    scalar_constants c ++ query_constants a ++ query_constants b |
+  query_constants (SemiJoin c a b) =
+    scalar_constants c ++ query_constants a ++ query_constants b |
+  query_constants (AntiJoin m c a b) =
+    scalar_constants c ++ query_constants a ++ query_constants b |
+  query_constants (Distinct q) = query_constants q |
+  query_constants (UnionAll a b) = query_constants a ++ query_constants b |
+  query_constants (IntersectAll a b) = query_constants a ++ query_constants b |
+  query_constants (ExceptAll a b) = query_constants a ++ query_constants b |
+  query_constants (Aggregate ks as q) =
+    concat (List.map scalar_constants ks) ++ concat (List.map aggregate_constants as) ++
+      query_constants q
+
+/// The tables a query reads, in order of occurrence.
+fun query_tables : query τ → list τ where
+  query_tables (Table t) = [t] |
+  query_tables (Literal rs) = [] |
+  query_tables (Project es q) = query_tables q |
+  query_tables (Where c q) = query_tables q |
+  query_tables (Cross a b) = query_tables a ++ query_tables b |
+  query_tables (LeftJoin n c a b) = query_tables a ++ query_tables b |
+  query_tables (SemiJoin c a b) = query_tables a ++ query_tables b |
+  query_tables (AntiJoin m c a b) = query_tables a ++ query_tables b |
+  query_tables (Distinct q) = query_tables q |
+  query_tables (UnionAll a b) = query_tables a ++ query_tables b |
+  query_tables (IntersectAll a b) = query_tables a ++ query_tables b |
+  query_tables (ExceptAll a b) = query_tables a ++ query_tables b |
+  query_tables (Aggregate ks as q) = query_tables q
+
+/// Small instances built from sample values.
+section Candidates
+
+/// A constant with its neighbours: an integer or a date with the values one
+/// below and one above, any other value alone.
+fun nearby_values : value → list value where
+  nearby_values (IntegerValue n) = [IntegerValue (n - 1); IntegerValue n; IntegerValue (n + 1)] |
+  nearby_values (DateValue n) = [DateValue (n - 1); DateValue n; DateValue (n + 1)] |
+  nearby_values v = [v]
+
+/// Whether a sample value may fill a column of a base type: a value of the
+/// type's kind, where a decimal must be zero, or one in a format whose
+/// scale is below its precision.
+fun sample_fits : base_type → value → bool where
+  sample_fits IntegerType (IntegerValue n) = True |
+  sample_fits BooleanType (BooleanValue b) = True |
+  sample_fits TextType (TextValue s) = True |
+  sample_fits (DecimalType precision scale) (DecimalValue d) =
+    (d == 0 || (d == 1 && scale <? precision)) |
+  sample_fits DateType (DateValue d) = True |
+  sample_fits b v = False
+
+/// The sample values for queries with the given constants: the decimals
+/// zero and one, then without repetition the integers zero and one, both
+/// Booleans, the empty text, day zero, and the constants with their
+/// neighbours.
+def sample_values : list value → list value where
+  sample_values vs =
+    DecimalValue 0 # DecimalValue 1 #
+      ListDeduplicate.deduplicate
+        (IntegerValue 0 # IntegerValue 1 # BooleanValue True # BooleanValue False # TextValue [] #
+          DateValue 0 # concat (List.map nearby_values vs))
+
+/// The sample data for a column: the samples fitting its base type, and
+/// NULL first when the column is nullable.
+def column_samples : list value → column_type → list datum where
+  column_samples pool c =
+    (let present = List.map Just (List.filter (sample_fits (base c)) pool) in
+     if nullable c then Nothing # present else present)
+
+/// The sample rows for a list of column types: every combination of the
+/// columns' sample data.
+fun sample_rows : list value → list column_type → list row where
+  sample_rows pool [] = [[]] |
+  sample_rows pool (c # cs) =
+    concat [[d # x | x ← sample_rows pool cs] | d ← column_samples pool c]
+
+/// The instance listing the rows of each table in a list of entries: the
+/// rows of the table's first entry, and none for a table without an entry.
+def listed_instance : eq τ ⇒ list (τ × list row) → τ → multiset row where
+  listed_instance e t = of_list (Maybe.default [] (ListEquality.lookup t e))
+
+/// The entries giving every table one row, in every combination of the
+/// tables' rows.
+fun one_row_each : (τ → list row) → list τ → list (list (τ × list row)) where
+  one_row_each rows [] = [[]] |
+  one_row_each rows (t # ts) =
+    concat [[(t, [r]) # y | y ← one_row_each rows ts] | r ← rows t]
+
+/// The entries with the rows of one of their tables listed twice, one list
+/// of entries for each table, in order.
+fun doubled_entries : list (τ × list row) → list (list (τ × list row)) where
+  doubled_entries [] = [] |
+  doubled_entries ((t, rs) # e) = ((t, rs ++ rs) # e) # [(t, rs) # x | x ← doubled_entries e]
+
+/// The candidate instances for two queries, as entries over the tables they
+/// read with sample rows of the schema's column types: one row in one table,
+/// the same row twice in one table, one row in every table, one row in
+/// every table with one table's row twice, and two different rows in one
+/// table.
+def candidate_instances :
+    eq τ ⇒ schema τ → query τ → query τ → list (list (τ × list row)) where
+  candidate_instances S q q' =
+    (let pool = sample_values (query_constants q ++ query_constants q') in
+     let tables = ListDeduplicate.deduplicate (query_tables q ++ query_tables q') in
+     let rows = (λt. sample_rows pool (S t)) in
+     concat [[[(t, [r])] | r ← rows t] | t ← tables] ++
+     concat [[[(t, [r; r])] | r ← rows t] | t ← tables] ++
+     one_row_each rows tables ++
+     concat (List.map doubled_entries (one_row_each rows tables)) ++
+     concat [[[(t, [r; r'])] | (r, r') ← ordered_pairs (rows t)] | t ← tables])
+
+/// Whether the instance listing some entries gives two queries different
+/// denotations.
+def separates : eq τ ⇒ query τ → query τ → list (τ × list row) → bool where
+  separates q q' e = notb (eval (listed_instance e) q == eval (listed_instance e) q')
+
+/// Whether some candidate instance separates two queries.
+def refutable : eq τ ⇒ schema τ → query τ → query τ → bool where
+  refutable S q q' = anyb (separates q q') (candidate_instances S q q')
+
+/// The candidates are instances of the schema.
+section Typing of the candidates
+
+/// A value admitted as a sample for a base type has that type.
+lemma sample_fits_has_type:
+  assumes fits: lift (sample_fits b v)
+    shows value_has_type b v
+using fits
+by (cases b; cases v) (auto simp: fits_zero intro: fits_one)
+
+/// The sample data for a column fit its type.
+lemma column_samples_have_type:
+  assumes listed: d ∈ column_samples pool c
+    shows datum_has_type c d
+using listed
+by (cases (nullable c))
+  (auto simp: column_samples.def let_in.def list.member_map dest: sample_fits_has_type)
+
+/// The sample rows for a list of column types fit them.
+lemma sample_rows_have_type:
+  shows ∀r. r ∈ sample_rows pool cs ⇒ related datum_has_type cs r
+by (induct cs) (auto simp: member_concat list.member_map dest: column_samples_have_type)
+
+/// The rows listed for a table by entries whose rows fit their tables'
+/// types fit the table's type.
+lemma listed_rows_have_type:
+    fixes τ : {eq}
+      and e : list (τ × list row)
+  assumes typed: ∀(u, rs) ← e. ∀r ← rs. related datum_has_type (S u) r
+      and found: r ∈ Maybe.default [] (ListEquality.lookup t e)
+    shows related datum_has_type (S t) r
+proof (cases (ListEquality.lookup t e))
+  case Nothing
+  then show ?thesis
+    using found
+    by simp
+next
+  case (Just rs)
+  have (t, rs) ∈ e
+    using Just
+    by (rule ListEquality.lookup_member)
+  then show ?thesis
+    using typed found Just
+    by (auto simp: list.every_member)
+qed
+
+/// Entries whose rows fit their tables' types list an instance of the
+/// schema.
+lemma listed_instance_of:
+    fixes τ : {eq}
+      and e : list (τ × list row)
+  assumes typed: ∀(u, rs) ← e. ∀r ← rs. related datum_has_type (S u) r
+    shows instance_of S (listed_instance e)
+using listed_rows_have_type[OF typed]
+by (simp add: instance_of.def listed_instance.def)
+
+/// Giving every table one row draws each table's row from its own rows.
+lemma one_row_each_drawn:
+  shows ∀e. e ∈ one_row_each rows ts ⇒ (∀(u, rs) ← e. ∀r ← rs. r ∈ rows u)
+by (induct ts) (auto simp: member_concat list.member_map)
+
+/// Listing the rows of a table twice draws no new rows.
+lemma doubled_entries_drawn:
+  fixes rows : τ → list row
+  shows ∀e'. e' ∈ doubled_entries e ⇒ (∀(u, rs) ← e. ∀r ← rs. r ∈ rows u) ⇒ (∀(u, rs) ← e'. ∀r ← rs. r ∈ rows u)
+by (induct e rule: doubled_entries.induct) (auto simp: list.member_map member_append)
+
+/// The rows of every candidate instance fit their tables' types.
+lemma candidate_instances_have_type:
+    fixes τ : {eq}
+  assumes listed: e ∈ candidate_instances S q q'
+    shows ∀(u, rs) ← e. ∀r ← rs. related datum_has_type (S u) r
+proof -
+  let ?rows = λt. sample_rows (sample_values (query_constants q ++ query_constants q')) (S t)
+  have drawn: ∀(u, rs) ← e. ∀r ← rs. r ∈ ?rows u
+    using listed one_row_each_drawn[of ?rows] doubled_entries_drawn[of ?rows] ordered_pairs_member
+    by (auto simp: candidate_instances.def let_in.def member_concat list.member_map)
+  show ?thesis
+    using drawn sample_rows_have_type
+    by (auto simp: list.every_member)
+qed
+
+/// Soundness.
+section Soundness
+
+context includes QueryEquivalence where
+  /// Queries separated by a candidate instance are not equivalent under the
+  /// schema.
+  theorem refutable_sound:
+      fixes τ : {eq}
+        and q q' : query τ
+    assumes found: lift (refutable S q q')
+      shows ¬(q ≡[S] q')
+  proof
+    assume equivalent: q ≡[S] q'
+    obtain e where listed: e ∈ candidate_instances S q q'
+        and separated: lift (separates q q' e)
+      using found
+      by (auto simp: refutable.def anyb_member)
+    have instance_of S (listed_instance e)
+      using candidate_instances_have_type[OF listed]
+      by (rule listed_instance_of)
+    then have eval (listed_instance e) q = eval (listed_instance e) q'
+      using equivalent
+      by (simp add: query_equivalent.def)
+    then show ⊥
+      using separated
+      by (simp add: separates.def)
+  qed
+end

@@ -1,0 +1,907 @@
+/// The steps of OCaml's channels: opening, reading, writing, flushing and
+/// closing them, and opening files, over the external world of
+/// [`theory@Language.OCaml.Semantics.World`].
+///
+/// `open_in`, `open_out`, `input_line`, `print_string`, `close_out` and the
+/// rest of the channel functions of `Stdlib`, `In_channel` and
+/// `Out_channel` are OCaml source in the standard library of OCaml 5.5.1,
+/// over the primitives of the runtime's `io.c` that this theory gives
+/// meaning to:
+///
+/// | Primitive | Meaning |
+/// | --- | --- |
+/// | `caml_ml_open_descriptor_in`, `caml_ml_open_descriptor_out` | a channel on a descriptor |
+/// | `caml_sys_open` | a descriptor on a file |
+/// | `caml_ml_set_channel_name` | nothing the program observes |
+/// | `caml_ml_output`, `caml_ml_output_bytes`, `caml_ml_output_char` | buffered output of a string, a byte sequence's bytes or a byte |
+/// | `caml_ml_flush` | writing the buffer out |
+/// | `caml_ml_set_buffered`, `caml_ml_is_buffered` | whether every output is flushed at once |
+/// | `caml_ml_set_binary_mode`, `caml_ml_is_binary_mode` | binary mode, the only mode on Unix |
+/// | `caml_ml_input`, `caml_ml_input_char`, `caml_ml_input_scan_line` | buffered input into a byte sequence, of a byte, or of a line's length |
+/// | `caml_ml_pos_in`, `caml_ml_pos_out` and their `_64` forms | the position in the file |
+/// | `caml_ml_seek_in`, `caml_ml_seek_out` and their `_64` forms | moving to a position in the file |
+/// | `caml_ml_channel_size`, `caml_ml_channel_size_64` | the length of the file |
+/// | `caml_ml_out_channels_list` | the output channels not yet closed |
+/// | `caml_ml_output_int`, `caml_ml_input_int` | a 32-bit word, most significant byte first |
+/// | `caml_ml_close_channel` | closing the channel and its descriptor |
+///
+/// A channel is a block of the memory that the runtime owns,
+/// `RuntimeBlock "channel"`, with no cells, and its state is in the world
+/// ([`channel`]). Each step makes at most one system call, as the runtime
+/// does in `io.c`: output is appended to the buffer while it fits, and a
+/// buffer that fills is written out once, after which the output goes on
+/// with what is left ([`writes`]); `flush` writes until the buffer is
+/// empty; input comes from the buffer and, when the buffer is empty, from
+/// one read of as much as it holds ([`reads`]). `input_char` raises
+/// `End_of_file` at the end of the input, and `input_scan_line` answers
+/// the length of the line in the buffer, newline included, or minus the
+/// bytes buffered at the end of the input or when the buffer is full
+/// without a newline, reading until one of these. The runtime holds a
+/// channel's lock for the whole of a primitive, while the machine
+/// releases it between system calls, which only adds interleavings of
+/// other domains' operations on the same channel.
+///
+/// A closed channel, or a descriptor that is not in use or does not allow
+/// the access, raises `Sys_error "Bad file descriptor"` as `EBADF` does,
+/// except that flushing or closing a closed channel does nothing; closing a
+/// channel discards what its buffer holds, so `close_out` flushes first.
+/// A write that the descriptor refuses also discards the buffer, as the
+/// runtime does before it raises.
+/// Opening a file raises `Sys_error` with the path and the reason when the
+/// world refuses ([`open_refused`]).
+///
+/// `output` copies the bytes it writes out of their byte sequence one load
+/// at a time ([`Copying`]) and writes the text ([`Outputting`]); `input`
+/// takes what the buffer holds, at most what was asked, reading once when
+/// the buffer is empty, and stores the bytes into the byte sequence one at a
+/// time ([`Writing`]), answering their number, zero at the end of the input.
+/// An input channel keeps the bytes of its buffer already consumed
+/// ([`channel_consumed`]): `seek_in` to a position that the buffer holds
+/// moves within it, as the runtime does, and otherwise moves the
+/// descriptor ([`seeks`]) and empties the buffer; `seek_out` flushes
+/// first. A seek raises `Sys_error` with `lseek`'s reason
+/// ([`seek_refused`]). `channel_size` answers the length of the file
+/// ([`file_length`]) and leaves the descriptor where the channel is; for
+/// a length above `max_int` it raises `Sys_error` with the reason of
+/// `EOVERFLOW`, `"Value too large for defined data type"` as Linux words
+/// it, after moving the descriptor back, while `channel_size_64` answers
+/// every length.
+/// `out_channels_list` answers the output channels not yet closed, the
+/// latest opened first; the runtime answers a fresh block for each, which
+/// is equal to the channel but not physically equal, and the machine
+/// answers the channel itself.
+///
+/// `output_binary_int` puts the four bytes of the low 32 bits of its
+/// argument, most significant first, one at a time as `caml_putword` does
+/// ([`Putting`], [`word_bytes`]), writing the buffer out whenever it is
+/// full, and flushes an unbuffered channel only after the last byte;
+/// `input_binary_int` reads four bytes as `input_char` does ([`Getting`])
+/// and answers the word they make, sign-extended from 32 bits
+/// ([`sign_extended`]). `End_of_file` part of the way through leaves the
+/// bytes read consumed, as in the runtime.
+///
+/// `output_byte` puts the low eight bits of its `int`, as the runtime's
+/// cast to a byte does ([`output_code`]). `input_byte` and `input_char`
+/// both call `caml_ml_input_char`, which answers the byte as a `char`; the
+/// [`Declaring`] frame of a primitive declared to answer an `int` turns it
+/// into its code, so `input_byte` answers an `int` as in the runtime.
+///
+/// The machine follows the runtime on Unix, where every descriptor is in
+/// binary mode: `set_binary_mode` changes nothing and `is_binary_mode`
+/// answers `true`, so no channel translates line endings.
+///
+/// Not yet given steps: marshalling.
+///
+/// The steps come in the layers of
+/// [`theory@Language.OCaml.Semantics.Step.Core`]: access steps
+/// [`channel_access_step`] allocate a channel's block, world steps
+/// [`channel_world_step`] change only the control, the frames and the
+/// world, and [`channel_step`] lifts them to threads. The bundle
+/// [`ChannelStepNotation`] prints them in the forms of [`MachineNotation`].
+///
+/// Channels claim the configurations their steps start from
+/// ([`channel_claims`], [`channel_step_claimed`]): calls of the primitives
+/// that [`channel_primitives`] names, and returns into the frames that
+/// register a channel, write text, or put or get the bytes of a word.
+theory Language.OCaml.Semantics.Step.Channels where
+
+open import Arithmetic.Integer.Absolute
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Floored
+import Arithmetic.Integer.Order as IntegerOrder
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Cast
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Bytes.Basic
+open import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Equality
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Memory.Basic
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Semantics.World
+open import Language.OCaml.Syntax.Predefined
+open import Language.OCaml.Syntax.References
+open import Order.Linear
+
+section Channels, requests and errors
+
+/// A step relation between configurations that also changes the external
+/// world.
+alias world_relation α = configuration α × world → configuration α × world → prop
+
+/// The channel `c` after the first `n` bytes of its buffer have been
+/// written to its descriptor, which has moved on by `n`.
+def drained : channel → ℕ → channel where
+  drained c n = with_channel_buffer (drop n (channel_buffer c)) (with_channel_offset (channel_offset c + of_nat n) c)
+
+/// The channel `c` after `bytes` have been read from its descriptor into
+/// its buffer, the descriptor having moved on by their number.
+def refilled : channel → octets → channel where
+  refilled c bytes =
+    with_channel_consumed []
+      (with_channel_buffer (channel_buffer c ++ bytes) (with_channel_offset (channel_offset c + of_nat (length bytes)) c))
+
+/// The channel `c` closed: it has no descriptor and its buffer is
+/// discarded.
+def closed : channel → channel where
+  closed c = with_channel_consumed [] (with_channel_buffer [] (with_channel_descriptor Nothing c))
+
+/// What one flag of `Stdlib.open_flag`, by its constructor's name, asks of
+/// a request: `Open_wronly` writing alone, `Open_append` writing alone at
+/// the end, `Open_creat`, `Open_trunc` and `Open_excl` creation,
+/// truncation and exclusive creation; the others, `Open_rdonly` among
+/// them, nothing on a POSIX system.
+def flag_request : string → open_request → open_request where
+  flag_request flag request =
+    let access = requested_access request in
+    if flag == "Open_wronly" then
+      with_requested_access (mk_file_access False True (appending access)) request
+    else if flag == "Open_append" then with_requested_access (mk_file_access False True True) request
+    else if flag == "Open_creat" then with_creating True request
+    else if flag == "Open_trunc" then with_truncating True request
+    else if flag == "Open_excl" then with_exclusive True request
+    else request
+
+/// `requests flags request`: the list `flags` of constant constructors of
+/// `Stdlib.open_flag` asks for `request`, starting from reading alone.
+inductive requests : value α → open_request → prop where
+  requests (Structured (ConstructorShape nil_constructor) [])
+    (mk_open_request (mk_file_access True False False) False False False) |
+  requests rest request ⇒
+    requests (Structured (ConstructorShape cons_constructor) [Structured (ConstructorShape flag) []; rest])
+      (flag_request (constructor_name flag) request)
+
+/// `e` is `Sys_error message`, with the slots `slots` of the predefined
+/// exceptions.
+def system_failure : exception_slots → octets → value α → prop where
+  system_failure slots message e =
+    ∃b. lookup "Sys_error" slots = Just b ∧ e = Structured (ExtensionShape b) [Text (of_list message)]
+
+/// `e` is `Sys_error "Bad file descriptor"`, as the runtime raises for
+/// `EBADF`.
+def bad_descriptor : exception_slots → value α → prop where
+  bad_descriptor slots e = system_failure slots (encode "Bad file descriptor") e
+
+/// `e` is `End_of_file`.
+def end_of_file : exception_slots → value α → prop where
+  end_of_file slots e = ∃b. lookup "End_of_file" slots = Just b ∧ e = Structured (ExtensionShape b) []
+
+/// The newline character, code `10`, which ends a line.
+def newline : ℕ where
+  newline = 10
+
+/// The control after output to the channel of the block `b`: a flush when
+/// the channel is unbuffered, and `()` otherwise.
+def after_output : channel → block → control α where
+  after_output c b = if channel_unbuffered c then Calling "caml_ml_flush" [Reference b] else Return unit_value
+
+/// A seek of an input channel to the offset `dest` leaves its buffer: the
+/// buffer, read from the offsets just before the channel's offset, does not
+/// hold `dest`, so the runtime moves the descriptor instead.
+def outside_buffer : channel → ℤ → prop where
+  outside_buffer c dest =
+    dest < channel_offset c - of_nat (length (channel_consumed c ++ channel_buffer c)) ∨ channel_offset c < dest
+
+/// The byte that `caml_ml_output_char` puts for a value: the code of a
+/// `char`, or the low eight bits of an `int`, as the runtime's cast to an
+/// `unsigned char` keeps them.
+fun output_code : value α → maybe ℕ where
+  output_code (Char code) = Just code |
+  output_code (Integer n) = Just (magnitude (floored_remainder n 256)) |
+  output_code v = Nothing
+
+/// The four bytes of the low 32 bits of an integer, most significant
+/// first, as `caml_putword` puts the `uint32_t` cast of an `int`.
+def word_bytes : ℤ → list ℕ where
+  word_bytes n =
+    let word = magnitude (floored_remainder n (2 ^ 32)) in
+    [word div 2 ^ 24 mod 256; word div 2 ^ 16 mod 256; word div 2 ^ 8 mod 256; word mod 256]
+
+/// The integer that a 32-bit word denotes in two's complement, as
+/// `caml_ml_input_int` sign-extends the word that `caml_getword` reads.
+def sign_extended : ℕ → ℤ where
+  sign_extended word = if word <? 2 ^ 31 then of_nat word else of_nat word - 2 ^ 32
+
+/// Whether a natural is at most `max_int`, $2^{62} - 1$, and so the
+/// value of an `int`.
+def at_most_max_int : ℕ → prop where
+  at_most_max_int n = n < 2 ^ 62
+
+/// Whether a registered channel is an output channel not yet closed, as
+/// `caml_ml_out_channels_list` lists them.
+fun open_output : maybe channel → bool where
+  open_output (Just c) = channel_output c && is_justb (channel_descriptor c) |
+  open_output Nothing = False
+
+context includes MachineNotation where
+
+  section Access steps
+
+  /// `⟨c; K; m; V⟩ ⟶[channel_access_step M] ⟨c'; K'; m'; V'⟩`: the control
+  /// `c` with the frames `K` may take a step of a channel primitive to
+  /// `c'` with `K'` by exactly one access of the memory model `M`, from the
+  /// memory `m` and the thread's view `V` to `m'` and `V'`.
+  ///
+  /// The rules are:
+  /// - `caml_ml_open_descriptor_in` and `caml_ml_open_descriptor_out`
+  ///   allocate the block of a channel on a descriptor, to be registered
+  ///   as an input or an output channel by a [`Registering`] frame.
+  inductive channel_access_step (M : machine_memory σ ν α) : access_relation α σ ν where
+    memory_step M m V (Allocate (RuntimeBlock "channel") []) m' V' (Allocated b) ⇒
+      ⟨Calling "caml_ml_open_descriptor_in" [Integer (of_nat d)]; K; m; V⟩ ⟶[channel_access_step]
+        ⟨Return (Reference b); Registering False d # K; m'; V'⟩ |
+    memory_step M m V (Allocate (RuntimeBlock "channel") []) m' V' (Allocated b) ⇒
+      ⟨Calling "caml_ml_open_descriptor_out" [Integer (of_nat d)]; K; m; V⟩ ⟶[channel_access_step]
+        ⟨Return (Reference b); Registering True d # K; m'; V'⟩
+
+  section World steps
+
+  /// `(⟨c; K⟩, w) ⟶[channel_world_step slots] (⟨c'; K'⟩, w')`: the control
+  /// `c` with the frames `K` may take a step of a channel primitive to
+  /// `c'` with `K'`, making at most one system call, from the world `w` to
+  /// `w'`, the predefined exceptions having their slots among `slots`.
+  ///
+  /// The rules are:
+  /// - a [`Registering`] frame registers the channel returned on its
+  ///   descriptor, and `caml_ml_set_channel_name` returns `()`;
+  /// - `caml_sys_open` opens a file as its flags ask, answering the
+  ///   descriptor, or raises `Sys_error` when the world refuses;
+  /// - `caml_ml_output` of a string's bytes from an offset returns `()` for
+  ///   no bytes; on an open channel it appends them to the buffer when they
+  ///   fit, and otherwise fills the buffer, writes it once and goes on with
+  ///   the bytes left; `caml_ml_output_char` appends a byte when the buffer
+  ///   has room, and otherwise writes the buffer once and tries again; an
+  ///   unbuffered channel is then flushed;
+  /// - `caml_ml_output_bytes` copies the bytes from a byte sequence's
+  ///   offset, one load at a time, and an [`Outputting`] frame writes them
+  ///   as `caml_ml_output` does;
+  /// - `caml_ml_flush` does nothing on a closed channel or an empty buffer,
+  ///   and otherwise writes the buffer once and flushes again;
+  /// - `caml_ml_set_buffered` sets whether the channel is buffered,
+  ///   flushing it when it becomes unbuffered, and `caml_ml_is_buffered`
+  ///   answers it;
+  /// - `caml_ml_set_binary_mode` returns `()` and `caml_ml_is_binary_mode`
+  ///   answers `true`, as on Unix;
+  /// - `caml_ml_input_char` answers the first byte of the buffer, and on an
+  ///   empty buffer of an open channel reads once into it, raising
+  ///   `End_of_file` when nothing comes;
+  /// - `caml_ml_input` of at most `n` bytes into a byte sequence from an
+  ///   offset takes them from the buffer, or as many as it holds; on an
+  ///   empty buffer of an open channel it reads once into the buffer and
+  ///   takes at most `n` of the bytes read; it stores the bytes taken into
+  ///   the byte sequence one at a time and answers their number, which is
+  ///   zero at the end of the input;
+  /// - `caml_ml_input_scan_line` answers the length of the first line in
+  ///   the buffer with its newline, or minus the bytes buffered when the
+  ///   buffer is full or a read gives nothing, and otherwise reads once
+  ///   into the rest of the buffer and scans again;
+  /// - `caml_ml_pos_in` and `caml_ml_pos_out` answer the descriptor's
+  ///   offset less or plus the bytes buffered, as an `int`, and their
+  ///   `_64` forms as an `int64`;
+  /// - `caml_ml_seek_in` to an offset that the bytes consumed and buffered
+  ///   cover moves within the buffer, and otherwise moves the descriptor
+  ///   and empties the buffer; `caml_ml_seek_out` writes the buffer out,
+  ///   one write at a time, and then moves the descriptor; both raise `Sys_error`
+  ///   with `lseek`'s reason when it refuses, and their `_64` forms take an
+  ///   `int64`;
+  /// - `caml_ml_channel_size` answers the length of the file when it is
+  ///   at most `max_int` ([`at_most_max_int`]) and otherwise raises
+  ///   `Sys_error` for `EOVERFLOW`, and its `_64` form answers any length
+  ///   as an `int64`, each moving the descriptor back to the channel's
+  ///   offset;
+  /// - `caml_ml_out_channels_list` answers the list of the output channels
+  ///   not yet closed, the latest opened first;
+  /// - `caml_ml_output_int` puts the bytes of a word under a [`Putting`]
+  ///   frame, which appends each byte when the buffer has room, and
+  ///   otherwise writes the buffer once and tries again, and then flushes
+  ///   an unbuffered channel;
+  /// - `caml_ml_input_int` calls `caml_ml_input_char` four times under a
+  ///   [`Getting`] frame, which answers the word the bytes make,
+  ///   sign-extended;
+  /// - `caml_ml_close_channel` does nothing on a closed channel, and
+  ///   otherwise closes the channel and its descriptor;
+  /// - each of these raises `Sys_error "Bad file descriptor"` where the
+  ///   system call meets a closed channel, a descriptor not in use, or one
+  ///   that does not allow the access, and a write refused discards the
+  ///   buffer.
+  inductive channel_world_step (slots : exception_slots) : world_relation α where
+    (⟨Return (Reference b); Registering output d # K⟩, w) ⟶[channel_world_step]
+      (⟨Return (Reference b); K⟩, with_registered_channel w b (new_channel w output d)) |
+    (⟨Calling "caml_ml_output_bytes" [Reference b; Reference source; Integer (of_nat start); Integer (of_nat count)]; K⟩, w)
+        ⟶[channel_world_step]
+      (⟨Copying (block_cells source start count) [] ToText; Outputting (Reference b) # K⟩, w) |
+    (⟨Return (Text text); Outputting (Reference b) # K⟩, w) ⟶[channel_world_step]
+      (⟨Calling "caml_ml_output" [Reference b; Text text; Integer 0; Integer (of_nat (size text))]; K⟩, w) |
+    world_channels w b = Just c ⇒
+      count ≤ length (channel_buffer c) ⇒
+      (⟨Calling "caml_ml_input" [Reference b; Reference target; Integer (of_nat start); Integer (of_nat count)]; K⟩, w)
+        ⟶[channel_world_step]
+        (⟨Return unit_value; Writing target start [Char code | code ← take count (channel_buffer c)] (Integer (of_nat count)) # K⟩,
+          with_channel w b
+            (with_channel_consumed (channel_consumed c ++ take count (channel_buffer c))
+              (with_channel_buffer (drop count (channel_buffer c)) c))) |
+    world_channels w b = Just c ⇒
+      channel_buffer c ≠ [] ⇒
+      length (channel_buffer c) < count ⇒
+      (⟨Calling "caml_ml_input" [Reference b; Reference target; Integer (of_nat start); Integer (of_nat count)]; K⟩, w)
+        ⟶[channel_world_step]
+        (⟨Return unit_value;
+            Writing target start [Char code | code ← channel_buffer c] (Integer (of_nat (length (channel_buffer c)))) # K⟩,
+          with_channel w b (with_channel_consumed (channel_consumed c ++ channel_buffer c) (with_channel_buffer [] c))) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c = [] ⇒
+      0 < count ⇒
+      reads w d io_buffer_size input w' ⇒
+      (⟨Calling "caml_ml_input" [Reference b; Reference target; Integer (of_nat start); Integer (of_nat count)]; K⟩, w)
+        ⟶[channel_world_step]
+        (⟨Return unit_value;
+            Writing target start [Char code | code ← take count input] (Integer (of_nat (length (take count input)))) # K⟩,
+          with_channel w' b (with_channel_consumed (take count input) (with_channel_buffer (drop count input) (refilled c input)))) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ⇒
+      channel_buffer c = [] ⇒
+      0 < count ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_input" [Reference b; Reference target; Integer (of_nat start); Integer (of_nat count)]; K⟩, w)
+        ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c = [] ⇒
+      0 < count ⇒
+      readable_endpoint (world_descriptors w d) = False ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_input" [Reference b; Reference target; Integer (of_nat start); Integer (of_nat count)]; K⟩, w)
+        ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    (⟨Calling "caml_ml_set_channel_name" [channel; name]; K⟩, w) ⟶[channel_world_step]
+      (⟨Return unit_value; K⟩, w) |
+    requests flags request ⇒
+      opens w (to_list path) request d w' ⇒
+      (⟨Calling "caml_sys_open" [Text path; flags; permissions]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return (Integer (of_nat d)); K⟩, w') |
+    requests flags request ⇒
+      open_refused w (to_list path) request message ⇒
+      system_failure slots message e ⇒
+      (⟨Calling "caml_sys_open" [Text path; flags; permissions]; K⟩, w) ⟶[channel_world_step]
+        (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      (⟨Calling "caml_ml_output" [Reference b; Text text; Integer (of_nat start); Integer 0]; K⟩, w)
+        ⟶[channel_world_step] (⟨Return unit_value; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ⇒
+      0 < count ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_output" [Reference b; Text text; Integer (of_nat start); Integer (of_nat count)]; K⟩, w)
+        ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      0 < count ⇒
+      count < io_buffer_size - length (channel_buffer c) ⇒
+      start + count ≤ size text ⇒
+      c' = with_channel_buffer (channel_buffer c ++ slice text start count) c ⇒
+      (⟨Calling "caml_ml_output" [Reference b; Text text; Integer (of_nat start); Integer (of_nat count)]; K⟩, w)
+        ⟶[channel_world_step] (⟨after_output c' b; K⟩, with_channel w b c') |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      0 < count ⇒
+      room = io_buffer_size - length (channel_buffer c) ⇒
+      room ≤ count ⇒
+      start + count ≤ size text ⇒
+      writes w d (channel_buffer c ++ slice text start room) n w' ⇒
+      (⟨Calling "caml_ml_output" [Reference b; Text text; Integer (of_nat start); Integer (of_nat count)]; K⟩, w)
+        ⟶[channel_world_step]
+        (⟨Calling "caml_ml_output" [Reference b; Text text; Integer (of_nat (start + room)); Integer (of_nat (count - room))];
+            K⟩,
+          with_channel w' b (drained (with_channel_buffer (channel_buffer c ++ slice text start room) c) n)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      0 < count ⇒
+      room = io_buffer_size - length (channel_buffer c) ⇒
+      room ≤ count ⇒
+      start + count ≤ size text ⇒
+      writable_endpoint (world_descriptors w d) = False ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_output" [Reference b; Text text; Integer (of_nat start); Integer (of_nat count)]; K⟩, w)
+        ⟶[channel_world_step] (⟨Raise e; K⟩, with_channel w b (with_channel_buffer [] c)) |
+    output_code byte = Just code ⇒
+      world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_output_char" [Reference b; byte]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    output_code byte = Just code ⇒
+      world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      length (channel_buffer c) < io_buffer_size ⇒
+      c' = with_channel_buffer (channel_buffer c ++ [code]) c ⇒
+      (⟨Calling "caml_ml_output_char" [Reference b; byte]; K⟩, w) ⟶[channel_world_step]
+        (⟨after_output c' b; K⟩, with_channel w b c') |
+    output_code byte = Just code ⇒
+      world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      length (channel_buffer c) = io_buffer_size ⇒
+      writes w d (channel_buffer c) n w' ⇒
+      (⟨Calling "caml_ml_output_char" [Reference b; byte]; K⟩, w) ⟶[channel_world_step]
+        (⟨Calling "caml_ml_output_char" [Reference b; byte]; K⟩, with_channel w' b (drained c n)) |
+    output_code byte = Just code ⇒
+      world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      length (channel_buffer c) = io_buffer_size ⇒
+      writable_endpoint (world_descriptors w d) = False ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_output_char" [Reference b; byte]; K⟩, w) ⟶[channel_world_step]
+        (⟨Raise e; K⟩, with_channel w b (with_channel_buffer [] c)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ∨ channel_buffer c = [] ⇒
+      (⟨Calling "caml_ml_flush" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Return unit_value; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c ≠ [] ⇒
+      writes w d (channel_buffer c) n w' ⇒
+      (⟨Calling "caml_ml_flush" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Calling "caml_ml_flush" [Reference b]; K⟩, with_channel w' b (drained c n)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c ≠ [] ⇒
+      writable_endpoint (world_descriptors w d) = False ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_flush" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Raise e; K⟩, with_channel w b (with_channel_buffer [] c)) |
+    world_channels w b = Just c ⇒
+      (⟨Calling "caml_ml_set_buffered" [Reference b; boolean_value True]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return unit_value; K⟩, with_channel w b (with_channel_unbuffered False c)) |
+    world_channels w b = Just c ⇒
+      (⟨Calling "caml_ml_set_buffered" [Reference b; boolean_value False]; K⟩, w) ⟶[channel_world_step]
+        (⟨Calling "caml_ml_flush" [Reference b]; K⟩, with_channel w b (with_channel_unbuffered True c)) |
+    world_channels w b = Just c ⇒
+      (⟨Calling "caml_ml_is_buffered" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return (boolean_value (notb channel_unbuffered c)); K⟩, w) |
+    world_channels w b = Just c ⇒
+      (⟨Calling "caml_ml_set_binary_mode" [Reference b; boolean_value binary]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return unit_value; K⟩, w) |
+    world_channels w b = Just c ⇒
+      (⟨Calling "caml_ml_is_binary_mode" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return (boolean_value True); K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_buffer c = code # rest ⇒
+      (⟨Calling "caml_ml_input_char" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return (Char code); K⟩,
+          with_channel w b (with_channel_consumed (channel_consumed c ++ [code]) (with_channel_buffer rest c))) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ⇒
+      channel_buffer c = [] ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_input_char" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c = [] ⇒
+      reads w d io_buffer_size (code # rest) w' ⇒
+      (⟨Calling "caml_ml_input_char" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return (Char code); K⟩,
+          with_channel w' b (with_channel_consumed [code] (with_channel_buffer rest (refilled c (code # rest))))) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c = [] ⇒
+      reads w d io_buffer_size [] w' ⇒
+      end_of_file slots e ⇒
+      (⟨Calling "caml_ml_input_char" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w') |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c = [] ⇒
+      readable_endpoint (world_descriptors w d) = False ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_input_char" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_buffer c = line ++ [newline] ++ rest ⇒
+      newline ∉ line ⇒
+      (⟨Calling "caml_ml_input_scan_line" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return (Integer (of_nat (Suc (length line)))); K⟩, w) |
+    world_channels w b = Just c ⇒
+      newline ∉ channel_buffer c ⇒
+      length (channel_buffer c) = io_buffer_size ⇒
+      (⟨Calling "caml_ml_input_scan_line" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return (Integer (-of_nat (length (channel_buffer c)))); K⟩, with_channel w b (with_channel_consumed [] c)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ⇒
+      newline ∉ channel_buffer c ⇒
+      length (channel_buffer c) < io_buffer_size ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_input_scan_line" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      newline ∉ channel_buffer c ⇒
+      length (channel_buffer c) < io_buffer_size ⇒
+      reads w d (io_buffer_size - length (channel_buffer c)) [] w' ⇒
+      (⟨Calling "caml_ml_input_scan_line" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return (Integer (-of_nat (length (channel_buffer c)))); K⟩, with_channel w' b (with_channel_consumed [] c)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      newline ∉ channel_buffer c ⇒
+      length (channel_buffer c) < io_buffer_size ⇒
+      reads w d (io_buffer_size - length (channel_buffer c)) (code # rest) w' ⇒
+      (⟨Calling "caml_ml_input_scan_line" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Calling "caml_ml_input_scan_line" [Reference b]; K⟩, with_channel w' b (refilled c (code # rest))) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      newline ∉ channel_buffer c ⇒
+      length (channel_buffer c) < io_buffer_size ⇒
+      readable_endpoint (world_descriptors w d) = False ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_input_scan_line" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Raise e; K⟩, with_channel w b (with_channel_consumed [] c)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      position = channel_offset c - of_nat (length (channel_buffer c)) ⇒
+      (⟨Calling "caml_ml_pos_in" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Return (Integer position); K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      position = channel_offset c - of_nat (length (channel_buffer c)) ⇒
+      (⟨Calling "caml_ml_pos_in_64" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return (Integer64 position); K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      position = channel_offset c + of_nat (length (channel_buffer c)) ⇒
+      (⟨Calling "caml_ml_pos_out" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Return (Integer position); K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      position = channel_offset c + of_nat (length (channel_buffer c)) ⇒
+      (⟨Calling "caml_ml_pos_out_64" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return (Integer64 position); K⟩, w) |
+    world_channels w b = Just c ⇒
+      whole = channel_consumed c ++ channel_buffer c ⇒
+      channel_offset c - dest = of_nat back ⇒
+      back ≤ length whole ⇒
+      kept = length whole - back ⇒
+      (⟨Calling "caml_ml_seek_in" [Reference b; Integer dest]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return unit_value; K⟩,
+          with_channel w b (with_channel_consumed (take kept whole) (with_channel_buffer (drop kept whole) c))) |
+    world_channels w b = Just c ⇒
+      whole = channel_consumed c ++ channel_buffer c ⇒
+      channel_offset c - dest = of_nat back ⇒
+      back ≤ length whole ⇒
+      kept = length whole - back ⇒
+      (⟨Calling "caml_ml_seek_in_64" [Reference b; Integer64 dest]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return unit_value; K⟩,
+          with_channel w b (with_channel_consumed (take kept whole) (with_channel_buffer (drop kept whole) c))) |
+    world_channels w b = Just c ⇒
+      outside_buffer c dest ⇒
+      channel_descriptor c = Just d ⇒
+      dest = of_nat target ⇒
+      seeks w d target w' ⇒
+      (⟨Calling "caml_ml_seek_in" [Reference b; Integer dest]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return unit_value; K⟩,
+          with_channel w' b (with_channel_offset dest (with_channel_consumed [] (with_channel_buffer [] c)))) |
+    world_channels w b = Just c ⇒
+      outside_buffer c dest ⇒
+      channel_descriptor c = Just d ⇒
+      dest = of_nat target ⇒
+      seeks w d target w' ⇒
+      (⟨Calling "caml_ml_seek_in_64" [Reference b; Integer64 dest]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return unit_value; K⟩,
+          with_channel w' b (with_channel_offset dest (with_channel_consumed [] (with_channel_buffer [] c)))) |
+    world_channels w b = Just c ⇒
+      outside_buffer c dest ⇒
+      channel_descriptor c = Just d ⇒
+      seek_refused w d dest message ⇒
+      system_failure slots message e ⇒
+      (⟨Calling "caml_ml_seek_in" [Reference b; Integer dest]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      outside_buffer c dest ⇒
+      channel_descriptor c = Just d ⇒
+      seek_refused w d dest message ⇒
+      system_failure slots message e ⇒
+      (⟨Calling "caml_ml_seek_in_64" [Reference b; Integer64 dest]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      outside_buffer c dest ⇒
+      channel_descriptor c = Nothing ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_seek_in" [Reference b; Integer dest]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      outside_buffer c dest ⇒
+      channel_descriptor c = Nothing ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_seek_in_64" [Reference b; Integer64 dest]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_seek_out" [Reference b; Integer dest]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_seek_out_64" [Reference b; Integer64 dest]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c ≠ [] ⇒
+      writes w d (channel_buffer c) n w' ⇒
+      (⟨Calling "caml_ml_seek_out" [Reference b; Integer dest]; K⟩, w) ⟶[channel_world_step]
+        (⟨Calling "caml_ml_seek_out" [Reference b; Integer dest]; K⟩, with_channel w' b (drained c n)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c ≠ [] ⇒
+      writes w d (channel_buffer c) n w' ⇒
+      (⟨Calling "caml_ml_seek_out_64" [Reference b; Integer64 dest]; K⟩, w) ⟶[channel_world_step]
+        (⟨Calling "caml_ml_seek_out_64" [Reference b; Integer64 dest]; K⟩, with_channel w' b (drained c n)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c ≠ [] ⇒
+      writable_endpoint (world_descriptors w d) = False ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_seek_out" [Reference b; Integer dest]; K⟩, w) ⟶[channel_world_step]
+        (⟨Raise e; K⟩, with_channel w b (with_channel_buffer [] c)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c ≠ [] ⇒
+      writable_endpoint (world_descriptors w d) = False ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_seek_out_64" [Reference b; Integer64 dest]; K⟩, w) ⟶[channel_world_step]
+        (⟨Raise e; K⟩, with_channel w b (with_channel_buffer [] c)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c = [] ⇒
+      dest = of_nat target ⇒
+      seeks w d target w' ⇒
+      (⟨Calling "caml_ml_seek_out" [Reference b; Integer dest]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return unit_value; K⟩, with_channel w' b (with_channel_offset dest c)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c = [] ⇒
+      dest = of_nat target ⇒
+      seeks w d target w' ⇒
+      (⟨Calling "caml_ml_seek_out_64" [Reference b; Integer64 dest]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return unit_value; K⟩, with_channel w' b (with_channel_offset dest c)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c = [] ⇒
+      seek_refused w d dest message ⇒
+      system_failure slots message e ⇒
+      (⟨Calling "caml_ml_seek_out" [Reference b; Integer dest]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      channel_buffer c = [] ⇒
+      seek_refused w d dest message ⇒
+      system_failure slots message e ⇒
+      (⟨Calling "caml_ml_seek_out_64" [Reference b; Integer64 dest]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      file_length w d n ⇒
+      at_most_max_int n ⇒
+      channel_offset c = of_nat here ⇒
+      seeks w d here w' ⇒
+      (⟨Calling "caml_ml_channel_size" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Return (Integer (of_nat n)); K⟩, w') |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      file_length w d n ⇒
+      ¬at_most_max_int n ⇒
+      channel_offset c = of_nat here ⇒
+      seeks w d here w' ⇒
+      system_failure slots (encode "Value too large for defined data type") e ⇒
+      (⟨Calling "caml_ml_channel_size" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w') |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      file_length w d n ⇒
+      channel_offset c = of_nat here ⇒
+      seeks w d here w' ⇒
+      (⟨Calling "caml_ml_channel_size_64" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return (Integer64 (of_nat n)); K⟩, w') |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      seek_refused w d 0 message ⇒
+      system_failure slots message e ⇒
+      (⟨Calling "caml_ml_channel_size" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      seek_refused w d 0 message ⇒
+      system_failure slots message e ⇒
+      (⟨Calling "caml_ml_channel_size_64" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_channel_size" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_channel_size_64" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    (⟨Calling "caml_ml_output_int" [Reference b; Integer n]; K⟩, w) ⟶[channel_world_step]
+      (⟨Return unit_value; Putting (Reference b) (word_bytes n) # K⟩, w) |
+    world_channels w b = Just c ⇒
+      (⟨Return unit_value; Putting (Reference b) [] # K⟩, w) ⟶[channel_world_step] (⟨after_output c b; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ⇒
+      bad_descriptor slots e ⇒
+      (⟨Return unit_value; Putting (Reference b) (code # rest) # K⟩, w) ⟶[channel_world_step] (⟨Raise e; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      length (channel_buffer c) < io_buffer_size ⇒
+      (⟨Return unit_value; Putting (Reference b) (code # rest) # K⟩, w) ⟶[channel_world_step]
+        (⟨Return unit_value; Putting (Reference b) rest # K⟩,
+          with_channel w b (with_channel_buffer (channel_buffer c ++ [code]) c)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      length (channel_buffer c) = io_buffer_size ⇒
+      writes w d (channel_buffer c) n w' ⇒
+      (⟨Return unit_value; Putting (Reference b) (code # rest) # K⟩, w) ⟶[channel_world_step]
+        (⟨Return unit_value; Putting (Reference b) (code # rest) # K⟩, with_channel w' b (drained c n)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      length (channel_buffer c) = io_buffer_size ⇒
+      writable_endpoint (world_descriptors w d) = False ⇒
+      bad_descriptor slots e ⇒
+      (⟨Return unit_value; Putting (Reference b) (code # rest) # K⟩, w) ⟶[channel_world_step]
+        (⟨Raise e; K⟩, with_channel w b (with_channel_buffer [] c)) |
+    (⟨Calling "caml_ml_input_int" [channel]; K⟩, w) ⟶[channel_world_step]
+      (⟨Calling "caml_ml_input_char" [channel]; Getting channel 3 0 # K⟩, w) |
+    (⟨Return (Char code); Getting channel (Suc left) word # K⟩, w) ⟶[channel_world_step]
+      (⟨Calling "caml_ml_input_char" [channel]; Getting channel left (256 ⋅ word + code) # K⟩, w) |
+    (⟨Return (Char code); Getting channel 0 word # K⟩, w) ⟶[channel_world_step]
+      (⟨Return (Integer (sign_extended (256 ⋅ word + code))); K⟩, w) |
+    (⟨Calling "caml_ml_out_channels_list" [argument]; K⟩, w) ⟶[channel_world_step]
+      (⟨Return (list_value [Reference b | b ← filter (λb. open_output (world_channels w b)) (world_opened w)]); K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Nothing ⇒
+      (⟨Calling "caml_ml_close_channel" [Reference b]; K⟩, w) ⟶[channel_world_step] (⟨Return unit_value; K⟩, w) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      world_descriptors w d ≠ Nothing ⇒
+      (⟨Calling "caml_ml_close_channel" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Return unit_value; K⟩, with_channel (without_descriptor w d) b (closed c)) |
+    world_channels w b = Just c ⇒
+      channel_descriptor c = Just d ⇒
+      world_descriptors w d = Nothing ⇒
+      bad_descriptor slots e ⇒
+      (⟨Calling "caml_ml_close_channel" [Reference b]; K⟩, w) ⟶[channel_world_step]
+        (⟨Raise e; K⟩, with_channel w b (closed c))
+
+  section Channel steps
+
+  /// `(t, s) ⟶[channel_step p M] (t', s') ⊳ forks`: under the policy `p`
+  /// and the memory model `M`, the thread `t` in the state `s` may take a
+  /// step of a channel primitive to the thread `t'` in the state `s'`,
+  /// starting the threads `forks`.
+  ///
+  /// An access step changes the memory of the state and the thread's view,
+  /// and a world step the world of the state.
+  inductive channel_step (p : policy α) (M : machine_memory σ ν α) : thread_relation α σ ν where
+    ⟨c; K; state_memory s; V⟩ ⟶[channel_access_step M] ⟨c'; K'; m'; V'⟩ ⇒
+      (mk_thread c K V domain storage, s) ⟶[channel_step]
+        (mk_thread c' K' V' domain storage, with_state_memory m' s) ⊳ [] |
+    (⟨c; K⟩, state_world s) ⟶[channel_world_step (predefined_slots s)] (⟨c'; K'⟩, w') ⇒
+      (mk_thread c K V domain storage, s) ⟶[channel_step]
+        (mk_thread c' K' V domain storage, with_state_world w' s) ⊳ []
+
+  section Properties
+
+  /// A step of a channel primitive starts no thread.
+  lemma channel_step_forks:
+    assumes (t, s) ⟶[channel_step p M] (t', s') ⊳ forks
+      shows forks = []
+  using assms
+  by (auto simp: channel_step.cases)
+
+  /// An access step of a channel primitive starts from no finished control.
+  lemma channel_access_step_unfinished:
+    assumes ⟨c; K; m; V⟩ ⟶[channel_access_step M] ⟨c'; K'; m'; V'⟩
+      shows finished c K = Nothing
+  using assms
+  by (auto simp: channel_access_step.cases finished.simps)
+
+  /// The configuration that a world step of a channel primitive starts from
+  /// has not finished.
+  lemma channel_world_step_source:
+    assumes channel_world_step slots x y
+      shows finished (configuration_control (fst x)) (configuration_frames (fst x)) = Nothing
+  using assms
+  by (induct rule: channel_world_step.induct; safe; simp add: finished.simps)
+
+  /// A world step of a channel primitive starts from no finished control.
+  lemma channel_world_step_unfinished:
+    assumes (⟨c; K⟩, w) ⟶[channel_world_step slots] y
+      shows finished c K = Nothing
+  using assms channel_world_step_source[of slots (⟨c; K⟩, w) y]
+  by simp
+
+  /// A finished thread takes no step of a channel primitive.
+  lemma channel_step_unfinished:
+    assumes (t, s) ⟶[channel_step p M] (t', s') ⊳ forks
+      shows finished (thread_control t) (thread_frames t) = Nothing
+  using assms
+  by (auto simp: channel_step.cases dest: channel_access_step_unfinished channel_world_step_unfinished)
+
+  section Claims
+
+  /// The names of the primitives of channels: those that
+  /// [`channel_access_step`] and [`channel_world_step`] call.
+  def channel_primitives : list string where
+    channel_primitives =
+      ["caml_ml_open_descriptor_in"; "caml_ml_open_descriptor_out"; "caml_ml_close_channel"; "caml_ml_flush";
+        "caml_ml_input"; "caml_ml_input_char"; "caml_ml_input_int"; "caml_ml_input_scan_line";
+        "caml_ml_is_binary_mode"; "caml_ml_is_buffered"; "caml_ml_output"; "caml_ml_output_bytes";
+        "caml_ml_output_char"; "caml_ml_output_int"; "caml_ml_pos_in"; "caml_ml_pos_in_64"; "caml_ml_pos_out";
+        "caml_ml_pos_out_64"; "caml_ml_seek_in"; "caml_ml_seek_in_64"; "caml_ml_seek_out"; "caml_ml_seek_out_64";
+        "caml_ml_channel_size"; "caml_ml_channel_size_64"; "caml_ml_out_channels_list"; "caml_ml_set_binary_mode";
+        "caml_ml_set_buffered"; "caml_ml_set_channel_name"; "caml_sys_open"]
+
+  /// `channel_claims x`: the configuration `x` calls a primitive of
+  /// channels, or returns into a [`Registering`], [`Outputting`],
+  /// [`Putting`] or [`Getting`] frame. These are the configurations that channels claim: their steps
+  /// start from no other ([`channel_step_claimed`]).
+  def channel_claims : configuration α → prop where
+    channel_claims x =
+      (∃text vs. configuration_control x = Calling text vs ∧ text ∈ channel_primitives) ∨
+        (∃v output d K. x = ⟨Return v; Registering output d # K⟩) ∨
+        (∃v channel K. x = ⟨Return v; Outputting channel # K⟩) ∨
+        (∃v channel bytes K. x = ⟨Return v; Putting channel bytes # K⟩) ∨
+        ∃v channel left word K. x = ⟨Return v; Getting channel left word # K⟩
+
+  /// Every access step of channels starts from a configuration that they
+  /// claim.
+  lemma channel_access_claimed:
+    assumes channel_access_step M x m V y m' V'
+      shows channel_claims x
+  using assms
+  by (induct rule: channel_access_step.induct; safe; simp add: channel_claims.def;
+    compute add: channel_primitives.def)
+
+  /// Every world step of channels starts from a configuration that they
+  /// claim.
+  lemma channel_world_claimed:
+    assumes channel_world_step slots (x, w) (y, w')
+      shows channel_claims x
+  proof -
+    have general: channel_claims (fst p) if channel_world_step slots p q for p q
+      using that
+      by (induct rule: channel_world_step.induct; safe; simp add: channel_claims.def;
+        compute add: channel_primitives.def)
+    show ?thesis
+      using general[OF assms] by simp
+  qed
+
+  /// Every step of channels starts from a configuration that they claim.
+  lemma channel_step_claimed:
+    assumes (t, s) ⟶[channel_step p M] (t', s') ⊳ forks
+      shows channel_claims ⟨thread_control t; thread_frames t⟩
+  using assms
+  by (induct rule: channel_step.induct) (auto dest: channel_access_claimed channel_world_claimed)
+end
+
+/// The notation that prints the steps of channels in the forms of
+/// [`MachineNotation`].
+bundle ChannelStepNotation where
+  notation (output) channel_access_transition :
+      "⟨" c:0 ";" K:0 ";" m:0 ";" V:0 "⟩" "⟶[" "channel_access_step" M:1001 "]"
+        "⟨" c':0 ";" K':0 ";" m':0 ";" V':0 "⟩" at 6 =
+    channel_access_step M (mk_configuration c K) m V (mk_configuration c' K') m' V'
+  notation (output) channel_world_transition :
+      x:7 "⟶[" "channel_world_step" slots:1001 "]" y:7 at 6 = channel_world_step slots x y
+  notation (output) channel_transition :
+      "(" t:0 "," s:0 ")" "⟶[" "channel_step" p:1001 M:1001 "]" "(" t':0 "," s':0 ")" "⊳" forks:7 at 6 =
+    channel_step p M t s t' s' forks
+end

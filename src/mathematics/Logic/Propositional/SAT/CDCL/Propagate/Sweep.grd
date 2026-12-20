@@ -1,0 +1,2604 @@
+/// Soundness and progress of watched-literal propagation.
+///
+/// Each call to the propagation loop extends the trail and preserves the
+/// invariants of the trail, the arena and the watch lists. If it reports
+/// a conflict, every literal of the reported clause is false. These
+/// guarantees hold even when the loop runs out of fuel.
+///
+/// A [sweeping state][`sweeping`] records which watch list is being
+/// scanned. For binary watches the list stays intact. For long watches
+/// the loop keeps two offsets into one vector. The entries between the
+/// write and read offsets are no longer in use. If a conflict or fuel
+/// exhaustion interrupts the scan, the loop closes this gap before it
+/// returns ([`sweep_long_conflict`], [`sweep_exhausted`]).
+///
+/// Each recursive call either takes a trail literal, replays saved
+/// assignments, visits a watch or ends a scan. Induction on the fuel
+/// proves that every result [settles][`settles`] the engine
+/// ([`sweep_settled`], [`propagate_settles`]).
+///
+/// If the initial propagation pointer is within the trail and the pool's
+/// live count is exact, the production budget suffices. Each recursive
+/// call consumes one step and reduces the remaining cost ([`sweep_step`]).
+/// Unless a conflict intervenes, the loop reaches the end of the trail
+/// ([`sweep_finished`], [`propagate_finished`]).
+///
+/// With no ignored clause, a scan preserves a watch for each watched
+/// literal and records true blockers as it proceeds. If the earlier
+/// trail entries have witnesses, returning without a conflict means
+/// that no live clause is false ([`propagate_complete`]).
+theory Logic.Propositional.SAT.CDCL.Propagate.Sweep where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Parity
+import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Data.Vector.Pool.Accounting
+open import Data.Vector.Pool.Basic
+open import Data.Vector.Pool.Laws
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.CNF.Proof.Propagation as Propagation
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Coverage
+open import Logic.Propositional.SAT.CDCL.Propagate.Fuel
+open import Logic.Propositional.SAT.CDCL.Propagate.Long
+open import Logic.Propositional.SAT.CDCL.Propagate.Moving
+open import Logic.Propositional.SAT.CDCL.Propagate.Prefixes
+open import Logic.Propositional.SAT.CDCL.Propagate.Progress
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+open import Logic.Propositional.SAT.CDCL.Propagate.Saturation
+import Logic.Propositional.SAT.CDCL.Propagate.Saved as Saved
+open import Logic.Propositional.SAT.CDCL.Propagate.Scan
+open import Logic.Propositional.SAT.CDCL.Propagate.Watching
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Coverage
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+/// Conflicting clauses.
+section Conflicts
+
+/// The clause at `c` conflicts with the literal values `vs`: it is a live
+/// clause of the arena `a` all of whose literals are false.
+def conflicting : Array.array truth → Arena.arena → ℕ → prop where
+  conflicting vs a c =
+    c ∈ Layout.references a ∧ ¬lift (Arena.garbage a c) ∧
+    ∀m. m ∈ Arena.literals a c ⇒ truth_at vs m = Fails
+
+/// If propagation has reached the end of the trail with both false
+/// watches supported, no live clause conflicts.
+theorem supported_no_conflict:
+  assumes consistent: trail_consistent s
+      and support: supported s (propagated s) (assigned s)
+      and drained: propagated s = assigned s
+    shows ∀r. ¬conflicting (values s) (arena s) r
+proof
+  fix r
+  show ¬conflicting (values s) (arena s) r
+  proof
+    assume conflict: conflicting (values s) (arena s) r
+    have listed: r ∈ Layout.references (arena s)
+        and live: ¬lift (Arena.garbage (arena s) r)
+        and failed: ∀l. l ∈ Arena.literals (arena s) r ⇒ value s l = Fails
+      using conflict
+      by (simp add: conflicting.def truth_at.def value.def)
+    have both: ∀l ← take 2 (Arena.literals (arena s) r). false_before s (propagated s) l
+      using failed drained fails_before_end[OF consistent] member_take
+      by (auto simp: all_member)
+    obtain i where position: i < assigned s
+               and witness: trail_at s i ∈ Arena.literals (arena s) r
+      using support listed live both
+      by (auto simp: supported.def)
+    show ⊥
+      using trail_at_holds[OF consistent position] witness failed
+      by auto
+  qed
+qed
+
+/// A saved reason of the arena that implies a false literal conflicts with
+/// the literal values.
+lemma implies_conflicts:
+  assumes implied: lift (implies vs a ignore r q)
+      and false: truth_at vs q = Fails
+      and listed: r ∈ Layout.references a
+    shows conflicting vs a r
+proof -
+  have reason: ¬lift (Arena.garbage a r) ∧
+      (∀i < Arena.size a r. Arena.literal a r i ≠ q ⇒ truth_at vs (Arena.literal a r i) = Fails)
+    using implies_reason[OF implied]
+    by simp
+  have fails: truth_at vs l = Fails if member: l ∈ Arena.literals a r for l
+  proof -
+    obtain i where below: i < Arena.size a r
+               and located: l = Arena.literal a r i
+      using member member_literals
+      by blast
+    show ?thesis
+      using reason below located false
+      by (cases (l = q); auto)
+  qed
+  show ?thesis
+    using listed reason fails
+    by (simp add: conflicting.def)
+qed
+
+/// Replaying the saved trail gives literal values and counters, the entry
+/// at which it stopped, ticks and a conflicting clause.
+lemma replay_outcome:
+  obtains vs' ls' rs' ps' ts' n' x' t' c where
+      replay m ignore d st x vs ls rs ps ts n a t = (vs', ls', rs', ps', ts', n', x', t', c)
+proof -
+  let ?r = replay m ignore d st x vs ls rs ps ts n a t
+  let ?r1 = snd ?r
+  let ?r2 = snd ?r1
+  let ?r3 = snd ?r2
+  let ?r4 = snd ?r3
+  let ?r5 = snd ?r4
+  let ?r6 = snd ?r5
+  let ?r7 = snd ?r6
+  show thesis
+    using that[of (fst ?r) (fst ?r1) (fst ?r2) (fst ?r3) (fst ?r4) (fst ?r5) (fst ?r6) (fst ?r7)
+      (snd ?r7)]
+    by simp
+qed
+
+/// A conflict met by replaying a saved trail that fits the arena conflicts
+/// with the literal values replayed.
+theorem replay_conflicts:
+  assumes fits: saved_fits a m st
+      and result: replay k ignore d st x vs ls rs ps ts n a t =
+        (vs', ls', rs', ps', ts', n', x', t', c)
+      and found: c ≠ 0
+    shows conflicting vs' a c
+using result
+proof (induct k arbitrary: x vs ls rs ps ts n t)
+  case (Zero x0 vs0 ls0 rs0 ps0 ts0 n0 t0)
+  then show ?case
+    using found
+    by auto
+next
+  case (Suc j x0 vs0 ls0 rs0 ps0 ts0 n0 t0)
+  let ?q = Saved.literal st x0
+  let ?r = Saved.reason st x0
+  show ?case
+  proof (cases (truth_at vs0 ?q))
+    case Holds
+    have rest: replay j ignore d st (Suc x0) vs0 ls0 rs0 ps0 ts0 n0 a t0 =
+        (vs', ls', rs', ps', ts', n', x', t', c)
+      using Suc.prems Holds
+      by simp
+    show ?thesis
+      by (rule Suc.IH[OF rest])
+  next
+    case Fails
+    show ?thesis
+    proof (cases (implies vs0 a ignore ?r ?q))
+      case False
+      then show ?thesis
+        using Suc.prems Fails found
+        by auto
+    next
+      case True
+      have implied: lift (implies vs0 a ignore ?r ?q)
+        using True
+        by simp
+      have listed: ?r ∈ Layout.references a
+        using fits implies_reason[OF implied]
+        by (simp add: saved_fits.def)
+      have vs' = vs0 ∧ c = ?r
+        using Suc.prems Fails True
+        by simp
+      then show ?thesis
+        using implies_conflicts[OF implied Fails listed]
+        by simp
+    qed
+  next
+    case Unassigned
+    show ?thesis
+    proof (cases (implies vs0 a ignore ?r ?q))
+      case False
+      then show ?thesis
+        using Suc.prems Unassigned found
+        by auto
+    next
+      case True
+      have rest: replay j ignore d st (Suc x0)
+          (Array.set (Array.set vs0 ?q Holds) (complement ?q) Fails)
+          (Array.set ls0 (variable ?q) d) (Array.set rs0 (variable ?q) ?r)
+          (Array.set ps0 (variable ?q) n0) (Array.set ts0 n0 ?q) (Suc n0) a (Suc t0) =
+        (vs', ls', rs', ps', ts', n', x', t', c)
+        using Suc.prems Unassigned True
+        by simp
+      show ?thesis
+        by (rule Suc.IH[OF rest])
+    qed
+  qed
+qed
+
+/// The invariants of the propagation loop.
+section Invariants
+
+/// The arrays `vs`, `ls`, `rs`, `ps` and `ts`, the number `n` of assigned
+/// literals, the number `p` of propagated ones, the arena `a` and the watch
+/// lists `w` of propagation at level `d` with the saved trail `st` are
+/// propagating for the engine `s`: written back, they keep the invariants of
+/// the trail and extend the engine's trail, the level is the engine's, and
+/// the arena is well formed with fitting clauses that the saved trail fits,
+/// and with the references of the engine's arena, whose clauses it
+/// [reorders][`reorders`].
+def propagating : solver τ γ → ℕ → Saved.saved → Array.array truth → Array.array ℕ →
+    Array.array ℕ → Array.array ℕ → Array.array ℕ → ℕ → ℕ → Arena.arena → Watch.watches →
+    prop where
+  propagating s d st vs ls rs ps ts n p a w =
+    trail_invariant (with_propagation vs ls rs ps ts n p a w st s) ∧
+    extends_trail (with_propagation vs ls rs ps ts n p a w st s) s ∧ level s = d ∧
+    Layout.well_formed a ∧ clauses_fit a (variables s) ∧ saved_fits a (variables s) st ∧
+    Layout.references a = Layout.references (arena s) ∧ reorders (arena s) a
+
+/// The binary watches of `k` from offset `i` on, below the end `e` of its
+/// vector, are still to visit, in formed watch lists.
+def binary_scanning : Arena.arena → Watch.watches → ℕ → ℕ → ℕ → prop where
+  binary_scanning a w k i e =
+    let o = start_of w (binaries k) in
+    watches_formed a w ∧ e = o + size_of w (binaries k) ∧ o ≤ i ∧ even (i - o)
+
+/// The arguments of the propagation loop at stage `stage` are sweeping for
+/// the engine `s`: they are propagating, the watch lists are formed when a
+/// trail literal is to be taken, and otherwise the binary or long watches of
+/// the false literal `k` are being scanned.
+def sweeping : solver τ γ → ℕ → Saved.saved → stage → ℕ → ℕ → ℕ → ℕ → Array.array truth →
+    Array.array ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ → ℕ → ℕ → Arena.arena →
+    Watch.watches → prop where
+  sweeping s d st stage k i j e vs ls rs ps ts n p a w =
+    propagating s d st vs ls rs ps ts n p a w ∧
+    (case stage of
+       Take ⇒ watches_formed a w
+     | Binaries ⇒ binary_scanning a w k i e ∧ truth_at vs k = Fails
+     | Longs ⇒ scanning a w k j i e ∧ truth_at vs k = Fails)
+
+/// A sweep settles the engine if writing back its result preserves the
+/// trail invariants, extends the trail and leaves the watch lists and
+/// arena well formed. The arena retains its clause references and may
+/// [reorder][`reorders`] literals. A non-zero result identifies a
+/// conflicting clause.
+def settles : solver τ γ → Saved.saved →
+    Array.array truth × Array.array ℕ × Array.array ℕ × Array.array ℕ × Array.array ℕ × ℕ × ℕ ×
+      Arena.arena × Watch.watches × ℕ × ℕ × ℕ → prop where
+  settles s st result =
+    let (vs, ls, rs, ps, ts, n, p, a, w, _, _, c) = result in
+    trail_invariant (with_propagation vs ls rs ps ts n p a w st s) ∧
+    extends_trail (with_propagation vs ls rs ps ts n p a w st s) s ∧ Layout.well_formed a ∧
+    clauses_fit a (variables s) ∧ saved_fits a (variables s) st ∧
+    Layout.references a = Layout.references (arena s) ∧ reorders (arena s) a ∧
+    watches_formed a w ∧ (c ≠ 0 ⇒ conflicting vs a c)
+
+/// A completed scan retains the watch vectors and keeps the recorded
+/// live count exact. The propagation pointer never goes backwards or
+/// passes the end of the trail. Only a conflict can leave literals pending.
+def drained : ℕ → ℕ →
+    Array.array truth × Array.array ℕ × Array.array ℕ × Array.array ℕ × Array.array ℕ × ℕ × ℕ ×
+      Arena.arena × Watch.watches × ℕ × ℕ × ℕ → prop where
+  drained p vectors result =
+    let (_, _, _, _, _, n', p', _, w', _, _, c) = result in
+    live_exact w' ∧ count w' = vectors ∧ p ≤ p' ∧ p' ≤ n' ∧ (c = 0 ⇒ p' = n')
+
+/// Writing back a sweep installs its watch pool, trail and assigned
+/// count without changing the decision boundaries.
+lemma sweep_fields [simp]:
+  shows watches (with_propagation vs ls rs ps ts n p a w t s) = w ∧
+    trail (with_propagation vs ls rs ps ts n p a w t s) = ts ∧
+    assigned (with_propagation vs ls rs ps ts n p a w t s) = n ∧
+    control (with_propagation vs ls rs ps ts n p a w t s) = control s
+by (simp add: with_propagation.def)
+
+/// Every scan preserves watch coverage, even on conflict. Ordinary
+/// propagation preserves witnesses at all earlier levels and, on
+/// success, at the new propagation pointer. A trial preserves them
+/// at the chosen cut in the trail.
+def scan_finished : maybe ℕ → solver τ γ → Saved.saved →
+    Array.array truth × Array.array ℕ × Array.array ℕ × Array.array ℕ × Array.array ℕ × ℕ × ℕ ×
+      Arena.arena × Watch.watches × ℕ × ℕ × ℕ → prop where
+  scan_finished cut s st result =
+    let (vs, ls, rs, ps, ts, n, p, a, w, _, _, c) = result in
+    let u = with_propagation vs ls rs ps ts n p a w st s in
+    watches_complete a w ∧
+      (case cut of
+         Nothing ⇒ supported_levels u ∧ (c = 0 ⇒ prefixes_supported u p)
+       | Just m ⇒ supported u m m)
+
+/// A call preserves the propagation invariants for every allowance.
+/// With a valid starting pointer and enough steps it also finishes
+/// the scan unless a conflict intervenes. Only a trial with a fixed
+/// prefix may skip a clause.
+def sweep_result : solver τ γ → Saved.saved → maybe ℕ → ℕ → ℕ → stage → ℕ → ℕ → ℕ → ℕ →
+    Array.array truth → Array.array ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ →
+    ℕ → ℕ → Arena.arena → Watch.watches → ℕ →
+    Array.array truth × Array.array ℕ × Array.array ℕ × Array.array ℕ × Array.array ℕ × ℕ × ℕ ×
+      Arena.arena × Watch.watches × ℕ × ℕ × ℕ → prop where
+  sweep_result s st cut ignore fuel stage k i j e vs ls rs ps ts n p a w x result =
+    settles s st result ∧
+    ∀m. p ≤ n ⇒ enough_steps fuel (variables s) m stage i j e p w
+      (x <? Saved.length st && Saved.literal st x == default 0 (Array.get ts p)) ⇒
+      drained p (count w) result ∧
+      ((cut = Nothing ⇒ ignore = 0) ⇒ tracking cut (with_propagation vs ls rs ps ts n p a w st s) p stage k i j ⇒
+        scan_finished cut s st result)
+
+/// The propagation loop with fuel `fuel`, treating the clause at `ignore` as
+/// absent, at level `d` with the saved trail `st`, settles the engine `s`
+/// from every sweeping state. Given enough steps it also finishes
+/// every pending literal or reports a conflict.
+def sweep_sound : ℕ → ℕ → ℕ → Saved.saved → solver τ γ → maybe ℕ → prop where
+  sweep_sound fuel ignore d st s cut =
+    ∀stage k i j e vs ls rs ps ts n p a w x t.
+      sweeping s d st stage k i j e vs ls rs ps ts n p a w ⇒
+      sweep_result s st cut ignore fuel stage k i j e vs ls rs ps ts n p a w x
+        (sweep fuel ignore d st stage k i j e vs ls rs ps ts n p a w x t)
+
+/// The loop returns its literal values and counters, the number of
+/// propagated literals, its arena and watch lists, the next saved entry, its
+/// ticks and a conflicting clause.
+lemma sweep_outcome:
+  obtains vs' ls' rs' ps' ts' n' p' a' w' x' t' c where
+      sweep fuel ignore d st stage k i j e vs ls rs ps ts n p a w x t =
+        (vs', ls', rs', ps', ts', n', p', a', w', x', t', c)
+proof -
+  let ?r = sweep fuel ignore d st stage k i j e vs ls rs ps ts n p a w x t
+  let ?r1 = snd ?r
+  let ?r2 = snd ?r1
+  let ?r3 = snd ?r2
+  let ?r4 = snd ?r3
+  let ?r5 = snd ?r4
+  let ?r6 = snd ?r5
+  let ?r7 = snd ?r6
+  let ?r8 = snd ?r7
+  let ?r9 = snd ?r8
+  let ?r10 = snd ?r9
+  show thesis
+    using that[of (fst ?r) (fst ?r1) (fst ?r2) (fst ?r3) (fst ?r4) (fst ?r5) (fst ?r6) (fst ?r7)
+      (fst ?r8) (fst ?r9) (fst ?r10) (snd ?r10)]
+    by simp
+qed
+
+/// A valid propagation pointer and sufficient fuel give the stronger
+/// conclusion of the sweep invariant.
+lemma sweep_drained:
+  assumes valid: sweep_result s st cut ignore fuel stage k i j e vs ls rs ps ts n p a w x result
+      and inside: p ≤ n
+      and budget: enough_steps fuel (variables s) m stage i j e p w
+        (x <? Saved.length st && Saved.literal st x == default 0 (Array.get ts p))
+    shows drained p (count w) result ∧
+      ((cut = Nothing ⇒ ignore = 0) ⇒ tracking cut (with_propagation vs ls rs ps ts n p a w st s) p stage k i j ⇒
+        scan_finished cut s st result)
+proof -
+  have complete: ∀h. enough_steps fuel (variables s) h stage i j e p w
+      (x <? Saved.length st && Saved.literal st x == default 0 (Array.get ts p)) ⇒
+      drained p (count w) result ∧
+      ((cut = Nothing ⇒ ignore = 0) ⇒ tracking cut (with_propagation vs ls rs ps ts n p a w st s) p stage k i j ⇒
+        scan_finished cut s st result)
+    using valid inside
+    by (simp add: sweep_result.def)
+  show ?thesis
+    using complete budget
+    by blast
+qed
+
+/// One recursive call preserves the postcondition provided that it
+/// advances neither pointer past the next trail's end and that its
+/// remaining budget suffices.
+lemma sweep_step:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and recursive: sweeping s d st stage' k' i' j' e' vs' ls' rs' ps' ts' n' p' a' w'
+      and step: result =
+        sweep fuel ignore d st stage' k' i' j' e' vs' ls' rs' ps' ts' n' p' a' w' x' t'
+      and progress: (cut = Nothing ⇒ ignore = 0) ⇒
+        tracking cut (with_propagation vs ls rs ps ts n p a w st s) p stage k i j ⇒
+        tracking cut (with_propagation vs' ls' rs' ps' ts' n' p' a' w' st s) p' stage' k' i' j'
+      and ahead: p ≤ p'
+      and inside: p ≤ n ⇒ p' ≤ n'
+      and vectors: count w' = count w
+      and decrease: ∀m. enough_steps (Suc fuel) (variables s) m stage i j e p w
+        (x <? Saved.length st && Saved.literal st x == default 0 (Array.get ts p)) ⇒
+        enough_steps fuel (variables s) m stage' i' j' e' p' w'
+          (x' <? Saved.length st && Saved.literal st x' == default 0 (Array.get ts' p'))
+    shows sweep_result s st cut ignore (Suc fuel) stage k i j e vs ls rs ps ts n p a w x result
+proof -
+  have invoked: sweep_result s st cut ignore fuel stage' k' i' j' e' vs' ls' rs' ps' ts' n' p' a' w' x'
+      (sweep fuel ignore d st stage' k' i' j' e' vs' ls' rs' ps' ts' n' p' a' w' x' t')
+    using recursive sound
+    by (simp add: sweep_sound.def)
+  have later: sweep_result s st cut ignore fuel stage' k' i' j' e' vs' ls' rs' ps' ts' n' p'
+      a' w' x' result
+    by (simp only: step invoked)
+  have valid: settles s st result
+    using later
+    by (simp add: sweep_result.def)
+  have completed: drained p (count w) result ∧
+      ((cut = Nothing ⇒ ignore = 0) ⇒ tracking cut (with_propagation vs ls rs ps ts n p a w st s) p stage k i j ⇒
+        scan_finished cut s st result)
+      if bound: p ≤ n
+     and enough: enough_steps (Suc fuel) (variables s) m stage i j e p w
+        (x <? Saved.length st && Saved.literal st x == default 0 (Array.get ts p))
+      for m
+  proof -
+    have remaining: enough_steps fuel (variables s) m stage' i' j' e' p' w'
+        (x' <? Saved.length st && Saved.literal st x' == default 0 (Array.get ts' p'))
+      using decrease enough
+      by simp
+    have position: p' ≤ n'
+      using inside bound
+      by simp
+    have finished: drained p' (count w') result
+        and retained: (cut = Nothing ⇒ ignore = 0) ⇒
+          tracking cut (with_propagation vs' ls' rs' ps' ts' n' p' a' w' st s)
+            p' stage' k' i' j' ⇒
+          scan_finished cut s st result
+      using sweep_drained[OF later position remaining]
+      by auto
+    have safe: (cut = Nothing ⇒ ignore = 0) ⇒
+        tracking cut (with_propagation vs ls rs ps ts n p a w st s) p stage k i j ⇒
+        scan_finished cut s st result
+      using retained progress
+      by blast
+    obtain ys zs hs gs us len q b u y t c where outcome:
+        sweep fuel ignore d st stage' k' i' j' e' vs' ls' rs' ps' ts' n' p' a' w' x' t' =
+          (ys, zs, hs, gs, us, len, q, b, u, y, t, c)
+      by (rule sweep_outcome)
+    have shape: result = (ys, zs, hs, gs, us, len, q, b, u, y, t, c)
+      by (simp only: step outcome)
+    show ?thesis
+      using ahead finished shape vectors safe
+      by (simp add: drained.def; omega)
+  qed
+  show ?thesis
+    using completed valid
+    by (simp add: sweep_result.def)
+qed
+
+/// Visiting a watch can extend the trail, but leaves the propagation
+/// pointer in place. The budget for the rest of the scan is independent
+/// of the next replay test.
+lemma sweep_scan_step:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and recursive: sweeping s d st stage k i' j' e vs' ls' rs' ps' ts' n' p a' w'
+      and step: result =
+        sweep fuel ignore d st stage k i' j' e vs' ls' rs' ps' ts' n' p a' w' x t'
+      and decrease: ∀m b c. enough_steps (Suc fuel) (variables s) m stage i j e p w b ⇒
+        enough_steps fuel (variables s) m stage i' j' e p w' c
+      and progress: (cut = Nothing ⇒ ignore = 0) ⇒
+        tracking cut (with_propagation vs ls rs ps ts n p a w st s) p stage k i j ⇒
+        tracking cut (with_propagation vs' ls' rs' ps' ts' n' p a' w' st s) p stage k i' j'
+      and extended: n ≤ n'
+      and vectors: count w' = count w
+    shows sweep_result s st cut ignore (Suc fuel) stage k i j e vs ls rs ps ts n p a w x result
+proof -
+  have fixed: p ≤ p
+    by simp
+  have inside: p ≤ n ⇒ p ≤ n'
+    using extended
+    by omega
+  show ?thesis
+    by (rule sweep_step[OF sound recursive step progress fixed inside vectors];
+      blast intro: decrease)
+qed
+
+/// Propagating states.
+section Propagating states
+
+/// Whether the arrays written back extend a trail does not depend on the
+/// number of propagated literals, the arena, the watch lists or the saved
+/// trail written back with them.
+lemma extends_trail_written_back:
+  assumes old: extends_trail (with_propagation vs ls rs ps ts n p a w st s) u
+    shows extends_trail (with_propagation vs ls rs ps ts n p' b w' st' s) u
+proof -
+  have same: trail (with_propagation vs ls rs ps ts n p' b w' st' s) =
+        trail (with_propagation vs ls rs ps ts n p a w st s) ∧
+      levels (with_propagation vs ls rs ps ts n p' b w' st' s) =
+        levels (with_propagation vs ls rs ps ts n p a w st s) ∧
+      reasons (with_propagation vs ls rs ps ts n p' b w' st' s) =
+        reasons (with_propagation vs ls rs ps ts n p a w st s) ∧
+      assigned (with_propagation vs ls rs ps ts n p' b w' st' s) =
+        assigned (with_propagation vs ls rs ps ts n p a w st s) ∧
+      fixed (with_propagation vs ls rs ps ts n p' b w' st' s) =
+        fixed (with_propagation vs ls rs ps ts n p a w st s) ∧
+      level (with_propagation vs ls rs ps ts n p' b w' st' s) =
+        level (with_propagation vs ls rs ps ts n p a w st s)
+    by (simp add: with_propagation.def)
+  show ?thesis
+    using extends_trail_same[OF same] old
+    by simp
+qed
+
+/// Propagating arguments do not depend on the number of propagated literals
+/// or the watch lists.
+lemma propagating_frame:
+  assumes common: propagating s d st vs ls rs ps ts n p a w
+    shows propagating s d st vs ls rs ps ts n p' a w'
+proof -
+  have kept: trail_invariant (with_propagation vs ls rs ps ts n p a w st s)
+    using common
+    by (simp add: propagating.def)
+  have old: extends_trail (with_propagation vs ls rs ps ts n p a w st s) s
+    using common
+    by (simp add: propagating.def)
+  have extended: extends_trail (with_propagation vs ls rs ps ts n p' a w' st s) s
+    by (rule extends_trail_written_back[OF old])
+  show ?thesis
+    using common trail_invariant_frame[OF kept] extended
+    by (simp add: propagating.def)
+qed
+
+/// A loop stopped without a conflict settles the engine, when the watch
+/// lists it returns are formed.
+lemma settles_stop:
+  assumes common: propagating s d st vs ls rs ps ts n p a w
+      and formed: watches_formed a w'
+    shows settles s st (vs, ls, rs, ps, ts, n, p, a, w', x, t, 0)
+proof -
+  have kept: trail_invariant (with_propagation vs ls rs ps ts n p a w st s)
+      and fitting: Layout.well_formed a ∧ clauses_fit a (variables s) ∧
+        saved_fits a (variables s) st ∧ Layout.references a = Layout.references (arena s) ∧
+        reorders (arena s) a
+    using common
+    by (auto simp: propagating.def)
+  have kept_w: trail_invariant (with_propagation vs ls rs ps ts n p a w' st s)
+    using kept trail_invariant_same[of (with_propagation vs ls rs ps ts n p a w' st s)
+        (with_propagation vs ls rs ps ts n p a w st s)]
+    by (simp add: with_propagation.def)
+  have extended: extends_trail (with_propagation vs ls rs ps ts n p a w' st s) s
+    using propagating_frame[OF common, of p w']
+    by (simp add: propagating.def)
+  show ?thesis
+    using kept_w extended fitting formed
+    by (simp add: settles.def)
+qed
+
+/// A loop stopped at a conflicting clause settles the engine, when the
+/// watch lists it returns are formed.
+lemma settles_conflict:
+  assumes common: propagating s d st vs ls rs ps ts n p a w
+      and conflict: conflicting vs a c
+      and formed: watches_formed a w'
+    shows settles s st (vs, ls, rs, ps, ts, n, p', a, w', x, t, c)
+using propagating_frame[OF common, of p' w'] conflict formed
+by (simp add: propagating.def settles.def)
+
+/// A conflicting watch terminates the sweep without advancing the trail
+/// pointer. Its clause reference is non-zero because the arena reserves
+/// its first two words.
+lemma sweep_conflict:
+  assumes common: propagating s d st vs ls rs ps ts n p a w
+      and conflict: conflicting vs a c
+      and formed: watches_formed a w'
+      and updated: live_exact w ⇒ live_exact w'
+      and vectors: count w' = count w
+      and retained: tracking cut (with_propagation vs ls rs ps ts n p a w st s) p stage k i j ⇒
+        watches_complete a w' ∧
+          (case cut of
+             Nothing ⇒ supported_levels (with_propagation vs ls rs ps ts n p a w' st s)
+           | Just m ⇒ supported (with_propagation vs ls rs ps ts n p a w' st s) m m)
+    shows sweep_result s st cut ignore fuel stage k i j e vs ls rs ps ts n p a w x
+      (vs, ls, rs, ps, ts, n, p, a, w', x, t, c)
+proof -
+  have laid: Layout.well_formed a
+    using common
+    by (simp add: propagating.def)
+  have listed: c ∈ Layout.references a
+    using conflict
+    by (simp add: conflicting.def)
+  have nonzero: c ≠ 0
+    using reference_reason[OF laid listed]
+    by omega
+  show ?thesis
+    using settles_conflict[OF common conflict formed] nonzero updated vectors retained
+    by (cases cut; auto simp: sweep_result.def drained.def enough_steps.def scan_finished.def)
+qed
+
+/// The complement of a trail literal of propagating arrays is false.
+lemma complement_fails:
+  assumes common: propagating s d st vs ls rs ps ts n p a w
+      and pending: p < n
+    shows truth_at vs (complement (default 0 (Array.get ts p))) = Fails
+proof -
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  have consistent: trail_consistent ?s
+    using common
+    by (simp add: propagating.def trail_invariant.def)
+  have position: p < assigned ?s
+    using pending
+    by (simp add: with_propagation.def)
+  have read: trail_at ?s p = default 0 (Array.get ts p)
+    by (simp add: trail_at.def with_propagation.def)
+  have holds: trail_at ?s p < variables ?s + variables ?s ∧ value ?s (trail_at ?s p) = Holds
+    by (rule trail_at_holds[OF consistent position])
+  have agree: values_agree ?s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have value ?s (complement (trail_at ?s p)) = opposite (value ?s (trail_at ?s p))
+    using value_complement[OF agree] holds
+    by simp
+  then show ?thesis
+    using holds read
+    by simp
+qed
+
+/// Writing back an assignment of an unassigned code with a clause reason
+/// that propagates it and holds it among its first two literals keeps the
+/// arguments propagating.
+lemma propagating_written:
+  assumes common: propagating s d st vs ls rs ps ts n p a w
+      and code: l < variables s + variables s
+      and unset: truth_at vs l = Unassigned
+      and clause: 2 ≤ r
+      and propagates: reason_propagates (with_propagation vs ls rs ps ts n p a w st s) r l
+      and watches: l ∈ take 2 (Arena.literals a r)
+    shows propagating s d st (Array.set (Array.set vs l Holds) (complement l) Fails)
+      (Array.set ls (variable l) d) (Array.set rs (variable l) r) (Array.set ps (variable l) n)
+      (Array.set ts n l) (Suc n) p a w
+proof -
+  have kept: trail_invariant (with_propagation vs ls rs ps ts n p a w st s)
+      and extended: extends_trail (with_propagation vs ls rs ps ts n p a w st s) s
+      and current: level s = d
+    using common
+    by (auto simp: propagating.def)
+  show ?thesis
+    using trail_invariant_written[OF kept code unset current clause propagates watches] common
+      extends_trail_transitive[OF extended extends_trail_written[OF kept code unset clause current]]
+    by (simp add: propagating.def)
+qed
+
+/// Writing back an assignment of an unassigned code keeps the value of every
+/// literal with a value.
+lemma truth_written:
+  assumes common: propagating s d st vs ls rs ps ts n p a w
+      and code: l < variables s + variables s
+      and unset: truth_at vs l = Unassigned
+      and set: truth_at vs m ≠ Unassigned
+    shows truth_at (Array.set (Array.set vs l Holds) (complement l) Fails) m = truth_at vs m
+proof -
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  have agree: values_agree ?s
+    using common
+    by (simp add: propagating.def trail_invariant.def trail_consistent.def)
+  have value (assign_at ?s l 0 d) m = value ?s m
+    using value_assign_at_set[OF agree] code unset set
+    by simp
+  then show ?thesis
+    using assign_at_arena[of ?s l 0 d]
+    by (simp add: value.def truth_at.def)
+qed
+
+/// A propagated assignment extends the support and blocker invariant
+/// and makes its literal available as a new blocker.
+lemma scan_written:
+  assumes common: propagating s d st vs ls rs ps ts n p a w
+      and before: tracking cut (with_propagation vs ls rs ps ts n p a w st s) p stage k i j
+      and code: l < variables s + variables s
+      and unset: truth_at vs l = Unassigned
+      and clause: 2 ≤ r
+      and written: propagating s d st (Array.set (Array.set vs l Holds) (complement l) Fails)
+        (Array.set ls (variable l) d) (Array.set rs (variable l) r) (Array.set ps (variable l) n)
+        (Array.set ts n l) (Suc n) p a w
+    shows tracking cut (with_propagation (Array.set (Array.set vs l Holds) (complement l) Fails)
+      (Array.set ls (variable l) d) (Array.set rs (variable l) r) (Array.set ps (variable l) n)
+      (Array.set ts n l) (Suc n) p a w st s) p stage k i j ∧
+      truth_at (Array.set (Array.set vs l Holds) (complement l) Fails) l = Holds
+proof -
+  let ?u = with_propagation vs ls rs ps ts n p a w st s
+  let ?vs = Array.set (Array.set vs l Holds) (complement l) Fails
+  let ?v = with_propagation ?vs (Array.set ls (variable l) d) (Array.set rs (variable l) r)
+    (Array.set ps (variable l) n) (Array.set ts n l) (Suc n) p a w st s
+  have kept: trail_invariant ?u
+    using common
+    by (simp add: propagating.def)
+  have consistent: trail_consistent ?v
+    using written
+    by (simp add: propagating.def trail_invariant.def)
+  have current: level s = d
+    using common
+    by (simp add: propagating.def)
+  have after: tracking cut ?v p stage k i j
+    by (rule tracking_extend[OF before kept consistent
+      extends_trail_written[OF kept code unset clause current]]; simp)
+  have inside: l < Array.length vs
+    using code kept
+    by (simp add: trail_invariant.def trail_consistent.def values_agree.def)
+  have apart: complement l ≠ l
+    using complement_code
+    by simp
+  show ?thesis
+    using after inside apart
+    by (simp add: truth_at.def)
+qed
+
+/// Recording a saved search position of at least `2` of a clause keeps the
+/// arguments propagating, with the same clauses.
+lemma propagating_place:
+  assumes common: propagating s d st vs ls rs ps ts n p a w
+      and listed: r ∈ Layout.references a
+      and past: 2 ≤ q
+    shows propagating s d st vs ls rs ps ts n p (Arena.set_position a r q) w ∧
+      Headers.same_clauses a (Arena.set_position a r q)
+proof -
+  have kept: trail_invariant (with_propagation vs ls rs ps ts n p a w st s)
+      and arena: Layout.well_formed a
+      and fit: clauses_fit a (variables s)
+      and fits: saved_fits a (variables s) st
+      and reordered: reorders (arena s) a
+      and engine_references: Layout.references a = Layout.references (arena s)
+    using common
+    by (auto simp: propagating.def)
+  have same: Headers.same_clauses a (Arena.set_position a r q)
+    by (rule Headers.same_clauses_set_position[OF arena listed])
+  have formed: Layout.well_formed (Arena.set_position a r q)
+      and references: Layout.references (Arena.set_position a r q) = Layout.references a
+    using same
+    by (auto simp: Headers.same_clauses.def)
+  have old: extends_trail (with_propagation vs ls rs ps ts n p a w st s) s
+    using common
+    by (simp add: propagating.def)
+  have extended: extends_trail (with_propagation vs ls rs ps ts n p (Arena.set_position a r q) w
+      st s) s
+    by (rule extends_trail_written_back[OF old])
+  have reorders (arena s) (Arena.set_position a r q)
+    by (rule reorders_transitive[OF reordered same_clauses_reorders[OF same] engine_references])
+  then show ?thesis
+    using trail_invariant_place[OF kept arena listed]
+      clauses_fit_set_position[OF fit arena listed past] saved_fits_place[OF fits arena listed]
+      formed references same common extended
+    by (simp add: propagating.def)
+qed
+
+/// An arena that keeps the clauses other than one with an unassigned
+/// literal, with fitting clauses, keeps the arguments propagating.
+lemma propagating_move:
+  assumes common: propagating s d st vs ls rs ps ts n p a w
+      and others: keeps_others a b r
+      and fit: clauses_fit b (variables s)
+      and clause: 2 ≤ r
+      and member: m ∈ Arena.literals a r
+      and unset: truth_at vs m = Unassigned
+    shows propagating s d st vs ls rs ps ts n p b w
+proof -
+  have kept: trail_invariant (with_propagation vs ls rs ps ts n p a w st s)
+      and fits: saved_fits a (variables s) st
+      and reordered: reorders (arena s) a
+      and engine_references: Layout.references a = Layout.references (arena s)
+    using common
+    by (auto simp: propagating.def)
+  have formed: Layout.well_formed b
+      and references: Layout.references b = Layout.references a
+      and moved: reorders a b
+    using others
+    by (auto simp: keeps_others.def)
+  have reordered_b: reorders (arena s) b
+    by (rule reorders_transitive[OF reordered moved engine_references])
+  have old: extends_trail (with_propagation vs ls rs ps ts n p a w st s) s
+    using common
+    by (simp add: propagating.def)
+  have extended: extends_trail (with_propagation vs ls rs ps ts n p b w st s) s
+    by (rule extends_trail_written_back[OF old])
+  show ?thesis
+    using trail_invariant_keeps_others[OF kept others clause member unset]
+      saved_fits_keeps_others[OF fits others] formed references fit common extended reordered_b
+    by (simp add: propagating.def)
+qed
+
+/// Taking trail literals.
+section Taking literals
+
+/// Replaying the saved trail from the entry of the trail literal taken
+/// keeps the loop sweeping, or stops it at a conflicting clause.
+lemma sweep_replay:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Take k i j e vs ls rs ps ts n p a w
+      and pending: p < n
+      and matched: (x <? Saved.length st &&
+        Saved.literal st x == default 0 (Array.get ts p)) = True
+    shows sweep_result s st cut ignore (Suc fuel) Take k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Take k i j e vs ls rs ps ts n p a w x t)
+proof -
+  obtain vs' ls' rs' ps' ts' n' x' t' c where run:
+      replay (Saved.length st - Suc x) ignore d st (Suc x) vs ls rs ps ts n a t =
+        (vs', ls', rs', ps', ts', n', x', t', c)
+    by (rule replay_outcome)
+  have going: (n ≤? p) = False
+    using pending
+    by simp
+  have step: sweep (Suc fuel) ignore d st Take k i j e vs ls rs ps ts n p a w x t =
+      (if c == 0 then sweep fuel ignore d st Take 0 0 0 0 vs' ls' rs' ps' ts' n' p a w x' t'
+       else (vs', ls', rs', ps', ts', n', p, a, w, x', t', c))
+    using going matched run
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and formed: watches_formed a w
+    using invariant
+    by (auto simp: sweeping.def)
+  have kept: trail_invariant (with_propagation vs ls rs ps ts n p a w st s)
+      and current: level s = d
+      and fits: saved_fits a (variables s) st
+    using common
+    by (auto simp: propagating.def)
+  have extended: extends_trail (with_propagation vs ls rs ps ts n p a w st s) s
+    using common
+    by (simp add: propagating.def)
+  have replayed: propagating s d st vs' ls' rs' ps' ts' n' p a w
+    using trail_invariant_replay[OF kept fits current run] common
+      extends_trail_transitive[OF extended extends_trail_replay[OF kept fits current run]]
+    by (simp add: propagating.def)
+  have longer: n ≤ n'
+    using extends_trail_replay[OF kept fits current run]
+    by (simp add: extends_trail.def with_propagation.def)
+  let ?old = with_propagation vs ls rs ps ts n p a w st s
+  let ?new = with_propagation vs' ls' rs' ps' ts' n' p a w st s
+  have safe: trail_consistent ?new
+    using replayed
+    by (simp add: propagating.def trail_invariant.def)
+  have progress: tracking cut ?new p Take 0 0 0
+      if before: tracking cut ?old p Take k i j
+  proof -
+    have after: tracking cut ?new p Take k i j
+      by (rule tracking_extend[OF before kept safe
+        extends_trail_replay[OF kept fits current run]]; simp)
+    show ?thesis
+      using after
+      by (cases cut; simp add: tracking.def prefix_scan.def scan_invariant.def)
+  qed
+  show ?thesis
+  proof (cases (c = 0))
+    case True
+    have recursive: sweeping s d st Take 0 0 0 0 vs' ls' rs' ps' ts' n' p a w
+      using replayed formed
+      by (simp add: sweeping.def)
+    have advance: sweep (Suc fuel) ignore d st Take k i j e vs ls rs ps ts n p a w x t =
+        sweep fuel ignore d st Take 0 0 0 0 vs' ls' rs' ps' ts' n' p a w x' t'
+      using step True
+      by simp
+    let ?s = with_propagation vs' ls' rs' ps' ts' n' p a w st s
+    have consistent: trail_consistent ?s
+      using replayed
+      by (simp add: propagating.def trail_invariant.def)
+    have position: p < assigned ?s
+      using pending longer
+      by (simp add: with_propagation.def; omega)
+    have held: truth_at vs' (default 0 (Array.get ts' p)) = Holds
+      using trail_at_holds[OF consistent position]
+      by (simp add: trail_at.def with_propagation.def value.def truth_at.def)
+    have unmatched: (x' <? Saved.length st &&
+        Saved.literal st x' == default 0 (Array.get ts' p)) = False
+      by (rule replay_no_repeat[OF run held])
+    have inside: p ≤ n ⇒ p ≤ n'
+      using longer
+      by omega
+    show ?thesis
+      by (rule sweep_step[OF sound recursive advance])
+        (auto simp: matched unmatched intro: enough_steps_replay inside progress)
+  next
+    case False
+    have unequal: (c == 0) = False
+      using False
+      by simp
+    have conflict: conflicting vs' a c
+      by (rule replay_conflicts[OF fits run False])
+    have retained: tracking cut ?old p Take k i j ⇒
+        scan_finished cut s st (vs', ls', rs', ps', ts', n', p, a, w, x', t', c)
+      using progress False
+      by (cases cut; auto simp: tracking.def prefix_scan.def scan_invariant.def
+        scan_finished.def prefixes_supported.def)
+    show ?thesis
+      using settles_conflict[OF replayed conflict formed] step unequal False longer retained
+      by (simp add: sweep_result.def drained.def enough_steps.def; intro; omega)
+  qed
+qed
+
+/// Taking a trail literal that the saved trail does not replay starts the
+/// scan of the binary watches of its complement.
+lemma sweep_next:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Take k i j e vs ls rs ps ts n p a w
+      and pending: p < n
+      and unsaved: (x <? Saved.length st &&
+        Saved.literal st x == default 0 (Array.get ts p)) = False
+    shows sweep_result s st cut ignore (Suc fuel) Take k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Take k i j e vs ls rs ps ts n p a w x t)
+proof -
+  let ?c = complement (default 0 (Array.get ts p))
+  let ?o = start_of w (binaries ?c)
+  let ?e = ?o + size_of w (binaries ?c)
+  have going: (n ≤? p) = False
+    using pending
+    by simp
+  have step: sweep (Suc fuel) ignore d st Take k i j e vs ls rs ps ts n p a w x t =
+      sweep fuel ignore d st Binaries ?c ?o ?o ?e vs ls rs ps ts n (Suc p) a w x (Suc t)
+    using going unsaved
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and formed: watches_formed a w
+    using invariant
+    by (auto simp: sweeping.def)
+  have binary_scanning a w ?c ?o ?e
+    using formed
+    by (simp add: binary_scanning.def)
+  then have recursive: sweeping s d st Binaries ?c ?o ?o ?e vs ls rs ps ts n (Suc p) a w
+    using propagating_frame[OF common] complement_fails[OF common pending]
+    by (simp add: sweeping.def)
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  have listed: Propagation.consistent_trail (assignment ?s) (trail_literals ?s)
+    using common
+    by (simp add: propagating.def trail_invariant.def trail_consistent.def)
+  have bound: n ≤ variables s
+    using Propagation.consistent_trail_length[OF listed]
+    by (simp add: trail_literals.def with_propagation.def)
+  have remaining: p < variables s
+    using pending bound
+    by omega
+  have inside: p ≤ n ⇒ Suc p ≤ n
+    using pending
+    by omega
+  let ?u = with_propagation vs ls rs ps ts n (Suc p) a w st s
+  have progress: tracking cut ?u (Suc p) Binaries ?c ?o ?o
+      if before: tracking cut ?s p Take k i j
+  proof -
+    have ready: tracking cut ?u p Take k i j
+      using before
+      by (cases cut; simp add: tracking.def prefix_scan.def scan_invariant.def
+        prefixes_supported.def supported_levels.def supported.def false_before.def trail_at.def level_start.def)
+    show ?thesis
+      using tracking_take[OF ready] pending
+      by (simp add: trail_at.def)
+  qed
+  show ?thesis
+    by (rule sweep_step[OF sound recursive step])
+      (auto simp: unsaved intro: enough_steps_take remaining inside progress)
+qed
+
+/// A step of the loop taking a trail literal settles the engine.
+lemma sweep_take:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Take k i j e vs ls rs ps ts n p a w
+    shows sweep_result s st cut ignore (Suc fuel) Take k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Take k i j e vs ls rs ps ts n p a w x t)
+proof (cases (n ≤ p))
+  case True
+  have finished: (n ≤? p) = True
+    using True
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and formed: watches_formed a w
+    using invariant
+    by (auto simp: sweeping.def)
+  have retained: tracking cut (with_propagation vs ls rs ps ts n q a w st s) q Take k i j ⇒
+      scan_finished cut s st (vs, ls, rs, ps, ts, n, q, a, w, x, t, 0) for q
+    by (cases cut; auto simp: tracking.def prefix_scan.def scan_invariant.def
+        scan_finished.def prefixes_supported.def)
+  show ?thesis
+    using settles_stop[OF common formed, of x t] finished True retained
+    by (simp add: sweep_result.def drained.def enough_steps.def; intro; omega)
+next
+  case False
+  have pending: p < n
+    using False
+    by omega
+  let ?l = default 0 (Array.get ts p)
+  show ?thesis
+  proof (cases (x <? Saved.length st && Saved.literal st x == ?l))
+    case True
+    show ?thesis
+      by (rule sweep_replay[OF sound invariant pending True])
+  next
+    case False
+    have unsaved: (x <? Saved.length st && Saved.literal st x == ?l) = False
+      using False
+      by simp
+    show ?thesis
+      by (rule sweep_next[OF sound invariant pending unsaved])
+  qed
+qed
+
+/// Visiting binary watches.
+section Binary watches
+
+/// The watch at the visited offset of a binary scan is a binary watch of
+/// the scanned literal, and the scan continues past it.
+lemma binary_visit:
+  assumes scan: binary_scanning a w k i e
+      and visiting: i < e
+    shows binary_watch a k (watch_word w i) (watch_word w (Suc i)) ∧
+      binary_scanning a w k (i + 2) e ∧ i + 2 ≤ e
+proof -
+  let ?v = binaries k
+  let ?o = start_of w ?v
+  have formed: watches_formed a w
+      and ending: e = ?o + size_of w ?v
+      and low: ?o ≤ i
+      and aligned: even (i - ?o)
+    using scan
+    by (simp add: binary_scanning.def)
+  have whole: even (size_of w ?v)
+    using formed_pool[OF formed]
+    by simp
+  have below: i < ?o + size_of w ?v
+    using visiting ending
+    by simp
+  obtain m where placed: i = ?o + (m + m)
+             and within: Suc (m + m) < size_of w ?v
+    by (rule offset_watch[OF aligned low below whole])
+  have binary_watch a k (watch_word w i) (watch_word w (Suc i))
+    using formed_binary[OF formed within] watch_words[OF within] placed
+    by simp
+  moreover have binary_scanning a w k (i + 2) e
+    using formed ending low aligned_step[OF aligned low]
+    by (simp add: binary_scanning.def; omega)
+  moreover have i + 2 ≤ e
+    using placed within ending
+    by omega
+  ultimately show ?thesis
+    by simp
+qed
+
+/// Once every binary watch has been visited, the loop scans the long watches
+/// of the literal from the start of their vector.
+lemma sweep_binary_end:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Binaries k i j e vs ls rs ps ts n p a w
+      and ending: e ≤ i
+    shows sweep_result s st cut ignore (Suc fuel) Binaries k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Binaries k i j e vs ls rs ps ts n p a w x t)
+proof -
+  let ?o = start_of w (longs k)
+  let ?e = ?o + size_of w (longs k)
+  have finished: (e ≤? i) = True
+    using ending
+    by simp
+  have step: sweep (Suc fuel) ignore d st Binaries k i j e vs ls rs ps ts n p a w x t =
+      sweep fuel ignore d st Longs k ?o ?o ?e vs ls rs ps ts n p a w x t
+    using finished
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and scan: binary_scanning a w k i e
+      and false: truth_at vs k = Fails
+    using invariant
+    by (auto simp: sweeping.def)
+  have formed: watches_formed a w
+    using scan
+    by (simp add: binary_scanning.def)
+  have recursive: sweeping s d st Longs k ?o ?o ?e vs ls rs ps ts n p a w
+    using common scanning_start[OF formed, of k] false
+    by (simp add: sweeping.def)
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  have done: vector_end (watches ?s) (binaries k) ≤ i
+    using scan ending
+    by (simp add: vector_end.def binary_scanning.def)
+  have progress: tracking cut ?s p Longs k ?o ?o
+      if cut = Nothing ⇒ ignore = 0
+     and before: tracking cut ?s p Binaries k i j
+    using tracking_switch[OF before done]
+    by simp
+  show ?thesis
+    by (rule sweep_step[OF sound recursive step progress]) (auto intro: enough_steps_switch)
+qed
+
+/// Once a binary blocker holds, advancing the read offset
+/// preserves support for the scanned part of the vector.
+lemma scan_binary_pass:
+  assumes before: tracking cut s p Binaries k i j
+      and scan: binary_scanning (arena s) (watches s) k i e
+      and visiting: i < e
+      and held: cut = Nothing ⇒ truth_at (values s) (watch_word (watches s) i) = Holds
+    shows tracking cut s p Binaries k (i + 2) j
+proof -
+  have formed: watches_formed (arena s) (watches s)
+      and aligned: even (i - start_of (watches s) (binaries k))
+      and low: start_of (watches s) (binaries k) ≤ i
+      and ending: e = vector_end (watches s) (binaries k)
+    using scan
+    by (auto simp: binary_scanning.def vector_end.def)
+  have whole: even (size_of (watches s) (binaries k))
+    using formed_pool[OF formed]
+    by simp
+  have high: i < vector_end (watches s) (binaries k)
+    using visiting ending
+    by simp
+  show ?thesis
+  proof (cases cut)
+    case Nothing
+    have prior: scan_invariant s p Binaries k i j
+     and true_blocker: truth_at (values s) (watch_word (watches s) i) = Holds
+      using before held Nothing
+      by (simp add: tracking.def)
+    show ?thesis
+      using scan_invariant_pass[OF prior whole aligned low high true_blocker] Nothing
+      by (simp add: tracking.def)
+  next
+    case (Just m)
+    show ?thesis
+      using before Just
+      by (simp add: tracking.def prefix_scan.def)
+  qed
+qed
+
+/// Passing a binary watch whose blocking literal is true, or whose clause is
+/// ignored, keeps the loop sweeping.
+lemma sweep_binary_pass:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Binaries k i j e vs ls rs ps ts n p a w
+      and visiting: i < e
+      and passed: truth_at vs (watch_word w i) = Holds ∨ watch_word w (Suc i) = ignore
+    shows sweep_result s st cut ignore (Suc fuel) Binaries k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Binaries k i j e vs ls rs ps ts n p a w x t)
+proof -
+  have early: (e ≤? i) = False
+    using visiting
+    by simp
+  have step: sweep (Suc fuel) ignore d st Binaries k i j e vs ls rs ps ts n p a w x t =
+      sweep fuel ignore d st Binaries k (i + 2) j e vs ls rs ps ts n p a w x t
+    using early passed
+    by (cases (truth_at vs (watch_word w i)); auto)
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and scan: binary_scanning a w k i e
+      and false: truth_at vs k = Fails
+    using invariant
+    by (auto simp: sweeping.def)
+  have recursive: sweeping s d st Binaries k (i + 2) j e vs ls rs ps ts n p a w
+    using common binary_visit[OF scan visiting] false
+    by (simp add: sweeping.def)
+  have unread: i + 2 ≤ e
+    using binary_visit[OF scan visiting]
+    by simp
+  have decrease: ∀m b c. enough_steps (Suc fuel) (variables s) m Binaries i j e p w b ⇒
+      enough_steps fuel (variables s) m Binaries (i + 2) j e p w c
+    by (intro; rule enough_steps_binary; simp only: unread)
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  have arena: Layout.well_formed a
+    using common
+    by (simp add: propagating.def)
+  have listed: watch_word w (Suc i) ∈ Layout.references a
+    using binary_visit[OF scan visiting]
+    by (simp add: binary_watch.def)
+  have progress: tracking cut ?s p Binaries k (i + 2) j
+      if ordinary: cut = Nothing ⇒ ignore = 0
+     and before: tracking cut ?s p Binaries k i j
+  proof -
+    have nonzero: watch_word w (Suc i) ≠ ignore if cut = Nothing
+      using reference_reason[OF arena listed] ordinary[OF that]
+      by omega
+    have held: truth_at vs (watch_word w i) = Holds if cut = Nothing
+      using passed nonzero[OF that]
+      by auto
+    show ?thesis
+      by (rule scan_binary_pass[OF before, where e = e]; simp add: scan visiting held)
+  qed
+  show ?thesis
+    by (rule sweep_scan_step[OF sound recursive step decrease progress]) simp
+qed
+
+/// A binary watch whose blocking literal is false stops the loop at its
+/// clause, which conflicts.
+lemma sweep_binary_conflict:
+  assumes invariant: sweeping s d st Binaries k i j e vs ls rs ps ts n p a w
+      and visiting: i < e
+      and blocked: truth_at vs (watch_word w i) = Fails
+      and counted: watch_word w (Suc i) ≠ ignore
+    shows sweep_result s st cut ignore (Suc fuel) Binaries k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Binaries k i j e vs ls rs ps ts n p a w x t)
+proof -
+  let ?b = watch_word w i
+  let ?r = watch_word w (Suc i)
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  have early: (e ≤? i) = False
+    using visiting
+    by simp
+  have present: (?r == ignore) = False
+    using counted
+    by simp
+  have step: sweep (Suc fuel) ignore d st Binaries k i j e vs ls rs ps ts n p a w x t =
+      (vs, ls, rs, ps, ts, n, p, a, w, x, t, ?r)
+    using early blocked present
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and scan: binary_scanning a w k i e
+      and false: truth_at vs k = Fails
+    using invariant
+    by (auto simp: sweeping.def)
+  have watch: binary_watch (arena ?s) k ?b ?r
+    using binary_visit[OF scan visiting]
+    by simp
+  have conflict: conflicting vs a ?r
+    using binary_conflicts[OF watch] false blocked
+    by (simp add: conflicting.def)
+  have formed: watches_formed a w
+    using scan
+    by (simp add: binary_scanning.def)
+  have retained: tracking cut ?s p Binaries k i j ⇒
+      watches_complete a w ∧ (case cut of Nothing ⇒ supported_levels ?s | Just m ⇒ supported ?s m m)
+    by (cases cut; simp add: tracking.def prefix_scan.def scan_invariant.def processing.def prefixes_supported.def)
+  show ?thesis
+    by (simp only: step; rule sweep_conflict[OF common conflict formed]; simp add: retained)
+qed
+
+/// A binary watch whose blocking literal is unassigned assigns it with the
+/// watch's clause as reason, and keeps the loop sweeping.
+lemma sweep_binary_assign:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Binaries k i j e vs ls rs ps ts n p a w
+      and visiting: i < e
+      and unset: truth_at vs (watch_word w i) = Unassigned
+      and counted: watch_word w (Suc i) ≠ ignore
+    shows sweep_result s st cut ignore (Suc fuel) Binaries k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Binaries k i j e vs ls rs ps ts n p a w x t)
+proof -
+  let ?b = watch_word w i
+  let ?r = watch_word w (Suc i)
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  let ?vs = Array.set (Array.set vs ?b Holds) (complement ?b) Fails
+  let ?ls = Array.set ls (variable ?b) d
+  let ?rs = Array.set rs (variable ?b) ?r
+  let ?ps = Array.set ps (variable ?b) n
+  let ?ts = Array.set ts n ?b
+  have early: (e ≤? i) = False
+    using visiting
+    by simp
+  have present: (?r == ignore) = False
+    using counted
+    by simp
+  have step: sweep (Suc fuel) ignore d st Binaries k i j e vs ls rs ps ts n p a w x t =
+      sweep fuel ignore d st Binaries k (i + 2) j e ?vs ?ls ?rs ?ps ?ts (Suc n) p a w x t
+    using early unset present
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and scan: binary_scanning a w k i e
+      and false: truth_at vs k = Fails
+    using invariant
+    by (auto simp: sweeping.def)
+  have arena: Layout.well_formed (arena ?s)
+      and fit: clauses_fit a (variables s)
+    using common
+    by (auto simp: propagating.def)
+  have visit: binary_watch a k ?b ?r ∧ binary_scanning a w k (i + 2) e ∧ i + 2 ≤ e
+    by (rule binary_visit[OF scan visiting])
+  have watch: binary_watch (arena ?s) k ?b ?r
+    using visit
+    by simp
+  have reason: 2 ≤ ?r ∧ reason_propagates ?s ?r ?b ∧ ?b ∈ take 2 (Arena.literals a ?r)
+    using binary_propagates[OF arena watch] false
+    by simp
+  have listed: ?r ∈ Layout.references a
+      and live: ¬lift (Arena.garbage a ?r)
+    using visit
+    by (auto simp: binary_watch.def)
+  have code: ?b < variables s + variables s
+    using clauses_fit_clause[OF fit listed live] reason member_take
+    by blast
+  have written: propagating s d st ?vs ?ls ?rs ?ps ?ts (Suc n) p a w
+    using propagating_written[OF common code unset] reason
+    by simp
+  have truth_at ?vs k = Fails
+    using truth_written[OF common code unset] false
+    by simp
+  then have recursive: sweeping s d st Binaries k (i + 2) j e ?vs ?ls ?rs ?ps ?ts (Suc n) p a w
+    using written visit
+    by (simp add: sweeping.def)
+  have unread: i + 2 ≤ e
+    using binary_visit[OF scan visiting]
+    by simp
+  have decrease: ∀m b c. enough_steps (Suc fuel) (variables s) m Binaries i j e p w b ⇒
+      enough_steps fuel (variables s) m Binaries (i + 2) j e p w c
+    by (intro; rule enough_steps_binary; simp only: unread)
+  let ?u = with_propagation ?vs ?ls ?rs ?ps ?ts (Suc n) p a w st s
+  have progress: tracking cut ?u p Binaries k (i + 2) j
+      if cut = Nothing ⇒ ignore = 0
+     and before: tracking cut ?s p Binaries k i j
+  proof -
+    have clause: 2 ≤ ?r
+      using reason
+      by simp
+    have after: tracking cut ?u p Binaries k i j
+        and held: truth_at ?vs ?b = Holds
+      using scan_written[OF common before code unset clause written]
+      by simp
+    show ?thesis
+      by (rule scan_binary_pass[OF after, where e = e]; simp add: scan visiting held)
+  qed
+  show ?thesis
+    by (rule sweep_scan_step[OF sound recursive step decrease progress]) simp
+qed
+
+/// A step of the loop visiting a binary watch settles the engine.
+lemma sweep_binary:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Binaries k i j e vs ls rs ps ts n p a w
+    shows sweep_result s st cut ignore (Suc fuel) Binaries k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Binaries k i j e vs ls rs ps ts n p a w x t)
+proof (cases (e ≤ i))
+  case True
+  show ?thesis
+    by (rule sweep_binary_end[OF sound invariant True])
+next
+  case False
+  have visiting: i < e
+    using False
+    by omega
+  show ?thesis
+  proof (cases (truth_at vs (watch_word w i) = Holds ∨ watch_word w (Suc i) = ignore))
+    case True
+    show ?thesis
+      by (rule sweep_binary_pass[OF sound invariant visiting True])
+  next
+    case False
+    have unblocked: truth_at vs (watch_word w i) ≠ Holds
+        and counted: watch_word w (Suc i) ≠ ignore
+      using False
+      by auto
+    show ?thesis
+    proof (cases (truth_at vs (watch_word w i)))
+      case Holds
+      then show ?thesis
+        using unblocked
+        by simp
+    next
+      case Fails
+      show ?thesis
+        by (rule sweep_binary_conflict[OF invariant visiting Fails counted])
+    next
+      case Unassigned
+      show ?thesis
+        by (rule sweep_binary_assign[OF sound invariant visiting Unassigned counted])
+    qed
+  qed
+qed
+
+/// Visiting long watches.
+section Long watches
+
+/// The other watched literal of the clause at `r`, as the loop computes it.
+lemma other_code:
+  shows (if Arena.literal a r 0 == k then Arena.literal a r 1 else Arena.literal a r 0) =
+    other_watched a r k
+by (simp add: other_watched.def)
+
+/// The clause of the watch that a scan of the long watches of a false
+/// literal visits is a live clause watching it, whose literals are distinct
+/// codes of the variables, and whose saved search position is at least `2`.
+lemma long_visit:
+  assumes invariant: sweeping s d st Longs k i j e vs ls rs ps ts n p a w
+      and visiting: i < e
+    shows propagating s d st vs ls rs ps ts n p a w ∧ scanning a w k j i e ∧
+      truth_at vs k = Fails ∧ long_watch a k (watch_word w (Suc i)) ∧
+      distinct (Arena.literals a (watch_word w (Suc i))) ∧
+      (∀m. m ∈ Arena.literals a (watch_word w (Suc i)) ⇒ m < variables s + variables s) ∧
+      2 ≤ Arena.position a (watch_word w (Suc i))
+proof -
+  let ?r = watch_word w (Suc i)
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and scan: scanning a w k j i e
+      and false: truth_at vs k = Fails
+    using invariant
+    by (auto simp: sweeping.def)
+  have fit: clauses_fit a (variables s)
+    using common
+    by (simp add: propagating.def)
+  have watch: long_watch a k ?r
+    using scanning_visit[OF scan visiting]
+    by simp
+  have listed: ?r ∈ Layout.references a
+      and live: ¬lift (Arena.garbage a ?r)
+    using watch
+    by (auto simp: long_watch.def)
+  show ?thesis
+    using common scan false watch clauses_fit_clause[OF fit listed live]
+    by simp
+qed
+
+/// Keeping the visited watch of a scan of the long watches of a false
+/// literal, in an arena with the same clauses for which the arguments are
+/// propagating, keeps the loop sweeping.
+lemma sweeping_keep:
+  assumes scan: scanning a w k j i e
+      and visiting: i < e
+      and same: Headers.same_clauses a a'
+      and false: truth_at vs k = Fails
+      and common: propagating s d st vs ls rs ps ts n p a' w'
+    shows sweeping s d st Longs k (i + 2) (j + 2) e vs ls rs ps ts n p a'
+      (keep w j b (watch_word w (Suc i)))
+using propagating_frame[OF common] scanning_keep[OF scan visiting same] false
+by (simp add: sweeping.def)
+
+/// Moving the visited watch of a scan of the long watches of `k` to a
+/// replacement other than `k` at position `q` of its clause, past the first
+/// two of its distinct literals, in an arena that keeps the other clauses and
+/// makes the other watched literal and the replacement the first two, keeps
+/// the lists scanning.
+lemma scanning_replace:
+  assumes scan: scanning a w k j i e
+      and visiting: i < e
+      and named: watch_word w (Suc i) = r
+      and watch: long_watch a k r
+      and unique: distinct (Arena.literals a r)
+      and past: 2 ≤ q
+      and below: q < Arena.size a r
+      and apart: Arena.literal a r q ≠ k
+      and others: keeps_others a b r
+      and first: Arena.literal b r 0 = other_watched a r k
+      and second: Arena.literal b r 1 = Arena.literal a r q
+    shows scanning b (add w (longs (Arena.literal a r q)) c r) k j (i + 2) e
+proof -
+  let ?f = Arena.literal a r q
+  have watching: Arena.literal a r 0 = k ∨ Arena.literal a r 1 = k
+    using watch
+    by (simp add: long_watch.def)
+  have zero: 0 < Arena.size a r
+      and one: 1 < Arena.size a r
+      and long_clause: 2 < Arena.size a r
+    using past below
+    by omega
+  have fresh: Arena.literal a r 0 ≠ ?f ∧ Arena.literal a r 1 ≠ ?f
+    using literal_injective[OF unique zero below] literal_injective[OF unique one below] past
+    by auto
+  have firsts: ∀m. m ≠ k ⇒ (Arena.literal a r 0 = m ∨ Arena.literal a r 1 = m) ⇒
+      (Arena.literal b r 0 = m ∨ Arena.literal b r 1 = m)
+    using first_two_other[OF watching] first
+    by auto
+  have watching_b: Arena.literal b r 0 = ?f ∨ Arena.literal b r 1 = ?f
+    using second
+    by simp
+  show ?thesis
+    by (rule scanning_move[OF scan visiting named others long_clause firsts fresh watching_b apart])
+qed
+
+/// The other watch still refers to this clause and is available
+/// as its blocker.
+lemma other_in_clause:
+  assumes watch: long_watch a k r
+    shows long_watch a (other_watched a r k) r ∧ other_watched a r k ∈ Arena.literals a r
+proof -
+  have watching: Arena.literal a r 0 = k ∨ Arena.literal a r 1 = k
+      and long: 2 ≤ Arena.size a r
+    using watch
+    by (auto simp: long_watch.def)
+  show ?thesis
+    using watch first_two_other[OF watching] watched_members[OF long]
+    by (auto simp: long_watch.def)
+qed
+
+/// Retaining a watch copies a true blocker into the next free
+/// position. Recording the last search position in the clause is
+/// permitted at the same time.
+lemma scan_long_keep:
+  assumes common: propagating s d st vs ls rs ps ts n p a w
+      and before: tracking cut (with_propagation vs ls rs ps ts n p a w st s) p Longs k i j
+      and scan: scanning a w k j i e
+      and visiting: i < e
+      and same: Headers.same_clauses a b
+      and valid: l = watch_word w i ∨ l ∈ Arena.literals a (watch_word w (Suc i))
+      and held: cut = Nothing ⇒ truth_at vs l = Holds
+    shows tracking cut (with_propagation vs ls rs ps ts n p b
+      (keep w j l (watch_word w (Suc i))) st s) p Longs k (i + 2) (j + 2)
+proof -
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  have ordered: levels_ordered ?s
+    using common
+    by (simp add: propagating.def trail_invariant.def)
+  have current: scanning (arena ?s) (watches ?s) k j i e
+    using scan
+    by simp
+  show ?thesis
+    by (rule tracking_keep[OF before current visiting ordered, where d = l];
+      simp add: scan_frame.def same valid held)
+qed
+
+/// Once every long watch has been visited, the loop truncates the vector to
+/// the kept watches, forming the lists, and takes the next trail literal.
+lemma sweep_long_end:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Longs k i j e vs ls rs ps ts n p a w
+      and ending: e ≤ i
+    shows sweep_result s st cut ignore (Suc fuel) Longs k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t)
+proof -
+  let ?w = truncate_to w (longs k) (j - start_of w (longs k))
+  have finished: (e ≤? i) = True
+    using ending
+    by simp
+  have step: sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t =
+      sweep fuel ignore d st Take 0 0 0 0 vs ls rs ps ts n p a ?w x t
+    using finished
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and scan: scanning a w k j i e
+    using invariant
+    by (auto simp: sweeping.def)
+  have done: i = e
+    using scan ending
+    by (simp add: scanning.def; omega)
+  then have finished_scan: scanning a w k j e e
+    using scan
+    by simp
+  have watches_formed a ?w
+    by (rule scanning_finish[OF finished_scan])
+  then have recursive: sweeping s d st Take 0 0 0 0 vs ls rs ps ts n p a ?w
+    using propagating_frame[OF common]
+    by (simp add: sweeping.def)
+  have end_offset: e = start_of w (longs k) + size_of w (longs k)
+      and lower: start_of w (longs k) ≤ j
+    using finished_scan
+    by (auto simp: scanning.def)
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  let ?u = with_propagation vs ls rs ps ts n p a ?w st s
+  have progress: tracking cut ?u p Take 0 0 0
+      if before: tracking cut ?s p Longs k e j
+  proof -
+    have consistent: trail_consistent ?u
+        and fit: clauses_fit a (variables s)
+      using recursive
+      by (simp add: sweeping.def propagating.def trail_invariant.def)
+    have current: scanning (arena ?s) (watches ?s) k j e e
+      using finished_scan
+      by simp
+    show ?thesis
+      by (rule tracking_finish[OF before current, where n = variables s];
+        simp add: scan_frame.def consistent fit)
+  qed
+  show ?thesis
+    by (rule sweep_step[OF sound recursive step])
+      (auto simp: done intro: enough_steps_finish end_offset lower progress)
+qed
+
+/// Keeping a long watch whose blocking literal is true, or whose clause is
+/// ignored, keeps the loop sweeping.
+lemma sweep_long_skip:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Longs k i j e vs ls rs ps ts n p a w
+      and visiting: i < e
+      and passed: truth_at vs (watch_word w i) = Holds ∨ watch_word w (Suc i) = ignore
+    shows sweep_result s st cut ignore (Suc fuel) Longs k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t)
+proof -
+  let ?b = watch_word w i
+  let ?r = watch_word w (Suc i)
+  have early: (e ≤? i) = False
+    using visiting
+    by simp
+  have chosen: (truth_at vs ?b == Holds || ?r == ignore) = True
+    using passed
+    by auto
+  have step: sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t =
+      sweep fuel ignore d st Longs k (i + 2) (j + 2) e vs ls rs ps ts n p a (keep w j ?b ?r) x t
+    using early chosen
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and scan: scanning a w k j i e
+      and false: truth_at vs k = Fails
+    using invariant
+    by (auto simp: sweeping.def)
+  have arena: Layout.well_formed a
+    using common
+    by (simp add: propagating.def)
+  have recursive: sweeping s d st Longs k (i + 2) (j + 2) e vs ls rs ps ts n p a (keep w j ?b ?r)
+    by (rule sweeping_keep[OF scan visiting Headers.same_clauses_reflexive[OF arena] false common])
+  have unread: i + 2 ≤ e
+    using scanning_visit[OF scan visiting]
+    by simp
+  have decrease: ∀m b c. enough_steps (Suc fuel) (variables s) m Longs i j e p w b ⇒
+      enough_steps fuel (variables s) m Longs (i + 2) (j + 2) e p (keep w j ?b ?r) c
+    by (intro; rule enough_steps_keep; simp only: unread)
+  have listed: ?r ∈ Layout.references a
+    using long_visit[OF invariant visiting]
+    by (simp add: long_watch.def)
+  have progress: tracking cut (with_propagation vs ls rs ps ts n p a (keep w j ?b ?r) st s)
+        p Longs k (i + 2) (j + 2)
+      if ordinary: cut = Nothing ⇒ ignore = 0
+     and before: tracking cut (with_propagation vs ls rs ps ts n p a w st s) p Longs k i j
+  proof -
+    have nonzero: ?r ≠ ignore if cut = Nothing
+      using reference_reason[OF arena listed] ordinary[OF that]
+      by omega
+    have held: truth_at vs ?b = Holds if cut = Nothing
+      using passed nonzero[OF that]
+      by auto
+    show ?thesis
+      by (rule scan_long_keep[OF common before scan visiting
+        Headers.same_clauses_reflexive[OF arena]];
+        simp add: held)
+  qed
+  show ?thesis
+    by (rule sweep_scan_step[OF sound recursive step decrease progress]) (simp add: keep.def)
+qed
+
+/// Keeping a long watch whose other watched literal is true, as its new
+/// blocking literal, keeps the loop sweeping.
+lemma sweep_long_watched:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Longs k i j e vs ls rs ps ts n p a w
+      and visiting: i < e
+      and unblocked: truth_at vs (watch_word w i) ≠ Holds
+      and counted: watch_word w (Suc i) ≠ ignore
+      and watched: truth_at vs (other_watched a (watch_word w (Suc i)) k) = Holds
+    shows sweep_result s st cut ignore (Suc fuel) Longs k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t)
+proof -
+  let ?r = watch_word w (Suc i)
+  let ?o = other_watched a ?r k
+  have early: (e ≤? i) = False
+    using visiting
+    by simp
+  have chosen: (truth_at vs (watch_word w i) == Holds || ?r == ignore) = False
+    using unblocked counted
+    by simp
+  have step: sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t =
+      sweep fuel ignore d st Longs k (i + 2) (j + 2) e vs ls rs ps ts n p a (keep w j ?o ?r)
+        x (Suc t)
+    using early chosen watched other_code
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and scan: scanning a w k j i e
+      and false: truth_at vs k = Fails
+    using invariant
+    by (auto simp: sweeping.def)
+  have arena: Layout.well_formed a
+    using common
+    by (simp add: propagating.def)
+  have recursive: sweeping s d st Longs k (i + 2) (j + 2) e vs ls rs ps ts n p a (keep w j ?o ?r)
+    by (rule sweeping_keep[OF scan visiting Headers.same_clauses_reflexive[OF arena] false common])
+  have unread: i + 2 ≤ e
+    using scanning_visit[OF scan visiting]
+    by simp
+  have decrease: ∀m b c. enough_steps (Suc fuel) (variables s) m Longs i j e p w b ⇒
+      enough_steps fuel (variables s) m Longs (i + 2) (j + 2) e p (keep w j ?o ?r) c
+    by (intro; rule enough_steps_keep; simp only: unread)
+  have watch: long_watch a k ?r
+    using long_visit[OF invariant visiting]
+    by simp
+  have valid: ?o = watch_word w i ∨ ?o ∈ Arena.literals a ?r
+    using other_in_clause[OF watch]
+    by simp
+  have progress: tracking cut (with_propagation vs ls rs ps ts n p a (keep w j ?o ?r) st s)
+        p Longs k (i + 2) (j + 2)
+      if cut = Nothing ⇒ ignore = 0
+     and before: tracking cut (with_propagation vs ls rs ps ts n p a w st s) p Longs k i j
+    by (rule scan_long_keep[OF common before scan visiting Headers.same_clauses_reflexive[OF arena]
+      valid]; simp add: watched)
+  have vectors: count (keep w j ?o ?r) = count w
+    by (simp add: keep.def)
+  show ?thesis
+    by (rule sweep_scan_step[OF sound recursive step decrease progress]) (simp add: vectors)
+qed
+
+/// A long watch without a replacement whose other watched literal is
+/// unassigned assigns that literal with the watch's clause as reason, keeps
+/// the watch, and keeps the loop sweeping.
+lemma sweep_long_assign:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Longs k i j e vs ls rs ps ts n p a w
+      and visiting: i < e
+      and unblocked: truth_at vs (watch_word w i) ≠ Holds
+      and counted: watch_word w (Suc i) ≠ ignore
+      and unset: truth_at vs (other_watched a (watch_word w (Suc i)) k) = Unassigned
+      and none: replacement vs a (watch_word w (Suc i)) = 0
+    shows sweep_result s st cut ignore (Suc fuel) Longs k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t)
+proof -
+  let ?r = watch_word w (Suc i)
+  let ?o = other_watched a ?r k
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  let ?vs = Array.set (Array.set vs ?o Holds) (complement ?o) Fails
+  let ?ls = Array.set ls (variable ?o) d
+  let ?rs = Array.set rs (variable ?o) ?r
+  let ?ps = Array.set ps (variable ?o) n
+  let ?ts = Array.set ts n ?o
+  have early: (e ≤? i) = False
+    using visiting
+    by simp
+  have chosen: (truth_at vs (watch_word w i) == Holds || ?r == ignore) = False
+    using unblocked counted
+    by simp
+  have step: sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t =
+      sweep fuel ignore d st Longs k (i + 2) (j + 2) e ?vs ?ls ?rs ?ps ?ts (Suc n) p a
+        (keep w j ?o ?r) x (Suc t)
+    using early chosen unset none other_code
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and scan: scanning a w k j i e
+      and false: truth_at vs k = Fails
+      and watch: long_watch a k ?r
+      and codes: ∀m. m ∈ Arena.literals a ?r ⇒ m < variables s + variables s
+      and saved: 2 ≤ Arena.position a ?r
+    using long_visit[OF invariant visiting]
+    by auto
+  have arena: Layout.well_formed a
+    using common
+    by (simp add: propagating.def)
+  have reason: 2 ≤ ?r ∧ reason_propagates ?s ?r ?o ∧ ?o ∈ take 2 (Arena.literals a ?r)
+    using long_propagates[of ?s k ?r] arena watch saved false none
+    by simp
+  have code: ?o < variables s + variables s
+    using codes reason member_take
+    by blast
+  have written: propagating s d st ?vs ?ls ?rs ?ps ?ts (Suc n) p a w
+    using propagating_written[OF common code unset] reason
+    by simp
+  have kept_false: truth_at ?vs k = Fails
+    using truth_written[OF common code unset] false
+    by simp
+  have recursive: sweeping s d st Longs k (i + 2) (j + 2) e ?vs ?ls ?rs ?ps ?ts (Suc n) p a
+      (keep w j ?o ?r)
+    by (rule sweeping_keep[OF scan visiting Headers.same_clauses_reflexive[OF arena] kept_false
+      written])
+  have unread: i + 2 ≤ e
+    using scanning_visit[OF scan visiting]
+    by simp
+  have decrease: ∀m b c. enough_steps (Suc fuel) (variables s) m Longs i j e p w b ⇒
+      enough_steps fuel (variables s) m Longs (i + 2) (j + 2) e p (keep w j ?o ?r) c
+    by (intro; rule enough_steps_keep; simp only: unread)
+  have progress: tracking cut (with_propagation ?vs ?ls ?rs ?ps ?ts (Suc n) p a
+        (keep w j ?o ?r) st s) p Longs k (i + 2) (j + 2)
+      if cut = Nothing ⇒ ignore = 0
+     and before: tracking cut ?s p Longs k i j
+  proof -
+    have clause: 2 ≤ ?r
+      using reason
+      by simp
+    have after: tracking cut (with_propagation ?vs ?ls ?rs ?ps ?ts (Suc n) p a w st s)
+          p Longs k i j
+        and held: truth_at ?vs ?o = Holds
+      using scan_written[OF common before code unset clause written]
+      by auto
+    have valid: ?o = watch_word w i ∨ ?o ∈ Arena.literals a ?r
+      using other_in_clause[OF watch]
+      by simp
+    show ?thesis
+      by (rule scan_long_keep[OF written after scan visiting
+        Headers.same_clauses_reflexive[OF arena] valid]; simp add: held)
+  qed
+  have vectors: count (keep w j ?o ?r) = count w
+    by (simp add: keep.def)
+  show ?thesis
+    by (rule sweep_scan_step[OF sound recursive step decrease progress]) (simp add: vectors)
+qed
+
+/// A long watch without a replacement whose other watched literal is false
+/// stops the loop at its clause, which conflicts.
+lemma sweep_long_conflict:
+  assumes invariant: sweeping s d st Longs k i j e vs ls rs ps ts n p a w
+      and visiting: i < e
+      and unblocked: truth_at vs (watch_word w i) ≠ Holds
+      and counted: watch_word w (Suc i) ≠ ignore
+      and blocked: truth_at vs (other_watched a (watch_word w (Suc i)) k) = Fails
+      and none: replacement vs a (watch_word w (Suc i)) = 0
+    shows sweep_result s st cut ignore (Suc fuel) Longs k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t)
+proof -
+  let ?r = watch_word w (Suc i)
+  let ?o = other_watched a ?r k
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  let ?kept = shift (e - (i + 2)) (keep w j ?o ?r) (i + 2) (j + 2)
+  let ?w = truncate_to ?kept (longs k) (j + 2 + (e - (i + 2)) - start_of w (longs k))
+  have early: (e ≤? i) = False
+    using visiting
+    by simp
+  have chosen: (truth_at vs (watch_word w i) == Holds || ?r == ignore) = False
+    using unblocked counted
+    by simp
+  have step: sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t =
+      (vs, ls, rs, ps, ts, n, p, a, ?w, x, Suc t, ?r)
+    using early chosen blocked none other_code
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and false: truth_at vs k = Fails
+      and watch: long_watch a k ?r
+      and saved: 2 ≤ Arena.position a ?r
+    using long_visit[OF invariant visiting]
+    by auto
+  have conflict: conflicting vs a ?r
+    using long_conflicts[of ?s k ?r] watch saved false none blocked
+    by (simp add: conflicting.def)
+  have scan: scanning a w k j i e
+    using invariant
+    by (simp add: sweeping.def)
+  have laid: Layout.well_formed a
+    using common
+    by (simp add: propagating.def)
+  have kept: scanning a (keep w j ?o ?r) k (j + 2) (i + 2) e
+    by (rule scanning_keep[OF scan visiting Headers.same_clauses_reflexive[OF laid]])
+  have started: start_of (keep w j ?o ?r) (longs k) = start_of w (longs k)
+    by (simp add: keep.def set_watch_word.def start_of.def)
+  have formed: watches_formed a ?w
+    using scanning_shift_finish[OF kept] started
+    by simp
+  have updated: live_exact ?w if exact: live_exact w
+  proof -
+    have kept_count: live_exact (keep w j ?o ?r)
+      using live_exact_keep[OF exact, of j ?o ?r]
+      by simp
+    have shifted: live_exact ?kept
+      using live_exact_shift[OF kept_count, where k = e - (i + 2) and i = i + 2 and j = j + 2]
+      by simp
+    show ?thesis
+      by (rule live_exact_truncate_to[OF shifted])
+  qed
+  have pool: well_formed (keep w j ?o ?r)
+    using kept
+    by (simp add: scanning.def)
+  have vectors: count ?w = count w
+    using shift_shape[OF pool, where m = e - (i + 2) and i = i + 2 and j = j + 2]
+    by (simp add: keep.def)
+  have retained: watches_complete a ?w ∧
+        (case cut of
+           Nothing ⇒ supported_levels (with_propagation vs ls rs ps ts n p a ?w st s)
+         | Just m ⇒ supported (with_propagation vs ls rs ps ts n p a ?w st s) m m)
+      if before: tracking cut ?s p Longs k i j
+  proof -
+    have covered: scan_complete a w k j i
+        and levels: (case cut of Nothing ⇒ supported_levels ?s | Just m ⇒ supported ?s m m)
+      using before
+      by (cases cut; auto simp: tracking.def prefix_scan.def scan_invariant.def processing.def prefixes_supported.def)
+    have valid: ?o = watch_word w i ∨ ?o ∈ Arena.literals a ?r
+      using other_in_clause[OF watch]
+      by simp
+    have copied: scan_complete a (keep w j ?o ?r) k (j + 2) (i + 2)
+      by (rule scan_complete_keep[OF scan visiting covered valid])
+    have complete: watches_complete a ?w
+      using scan_complete_interrupted[OF kept copied] started
+      by simp
+    show ?thesis
+      using complete levels
+      by (cases cut; simp add: supported_levels.def supported.def false_before.def trail_at.def level_start.def)
+  qed
+  show ?thesis
+    by (simp only: step; rule sweep_conflict[OF common conflict formed updated vectors retained])
+qed
+
+/// A long watch with a true replacement records the replacement's position
+/// as the clause's saved search position, keeps the watch with the
+/// replacement as blocking literal, and keeps the loop sweeping.
+lemma sweep_long_place:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Longs k i j e vs ls rs ps ts n p a w
+      and visiting: i < e
+      and unblocked: truth_at vs (watch_word w i) ≠ Holds
+      and counted: watch_word w (Suc i) ≠ ignore
+      and other_open: truth_at vs (other_watched a (watch_word w (Suc i)) k) ≠ Holds
+      and found: replacement vs a (watch_word w (Suc i)) = q
+      and nonzero: q ≠ 0
+      and satisfied: truth_at vs (Arena.literal a (watch_word w (Suc i)) q) = Holds
+    shows sweep_result s st cut ignore (Suc fuel) Longs k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t)
+proof -
+  let ?r = watch_word w (Suc i)
+  let ?f = Arena.literal a ?r q
+  let ?b = Arena.set_position a ?r q
+  have early: (e ≤? i) = False
+    using visiting
+    by simp
+  have tests: (truth_at vs (watch_word w i) == Holds || ?r == ignore) = False ∧
+      (truth_at vs (other_watched a ?r k) == Holds) = False ∧ (q == 0) = False
+    using unblocked counted other_open nonzero
+    by simp
+  have step: sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t =
+      sweep fuel ignore d st Longs k (i + 2) (j + 2) e vs ls rs ps ts n p ?b (keep w j ?f ?r)
+        x (Suc t)
+    using early tests found satisfied other_code
+    by simp
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and scan: scanning a w k j i e
+      and false: truth_at vs k = Fails
+      and watch: long_watch a k ?r
+      and saved: 2 ≤ Arena.position a ?r
+    using long_visit[OF invariant visiting]
+    by auto
+  have listed: ?r ∈ Layout.references a
+    using watch
+    by (simp add: long_watch.def)
+  have past: 2 ≤ q
+    using replacement_found[OF saved found nonzero]
+    by simp
+  have placed: propagating s d st vs ls rs ps ts n p ?b w
+      and same: Headers.same_clauses a ?b
+    using propagating_place[OF common listed past]
+    by auto
+  have recursive: sweeping s d st Longs k (i + 2) (j + 2) e vs ls rs ps ts n p ?b (keep w j ?f ?r)
+    by (rule sweeping_keep[OF scan visiting same false placed])
+  have unread: i + 2 ≤ e
+    using scanning_visit[OF scan visiting]
+    by simp
+  have decrease: ∀m b c. enough_steps (Suc fuel) (variables s) m Longs i j e p w b ⇒
+      enough_steps fuel (variables s) m Longs (i + 2) (j + 2) e p (keep w j ?f ?r) c
+    by (intro; rule enough_steps_keep; simp only: unread)
+  have below: q < Arena.size a ?r
+    using replacement_found[OF saved found nonzero]
+    by simp
+  have valid: ?f = watch_word w i ∨ ?f ∈ Arena.literals a ?r
+    using below member_literals
+    by blast
+  have progress: tracking cut (with_propagation vs ls rs ps ts n p ?b (keep w j ?f ?r) st s)
+        p Longs k (i + 2) (j + 2)
+      if cut = Nothing ⇒ ignore = 0
+     and before: tracking cut (with_propagation vs ls rs ps ts n p a w st s) p Longs k i j
+    by (rule scan_long_keep[OF common before scan visiting same valid]; simp add: satisfied)
+  have vectors: count (keep w j ?f ?r) = count w
+    by (simp add: keep.def)
+  show ?thesis
+    by (rule sweep_scan_step[OF sound recursive step decrease progress]) (simp add: vectors)
+qed
+
+/// A long watch with an unassigned replacement records the replacement's
+/// position as the clause's saved search position, moves the watch to the
+/// replacement, and keeps the loop sweeping.
+lemma sweep_long_move:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Longs k i j e vs ls rs ps ts n p a w
+      and visiting: i < e
+      and unblocked: truth_at vs (watch_word w i) ≠ Holds
+      and counted: watch_word w (Suc i) ≠ ignore
+      and other_open: truth_at vs (other_watched a (watch_word w (Suc i)) k) ≠ Holds
+      and found: replacement vs a (watch_word w (Suc i)) = q
+      and nonzero: q ≠ 0
+      and unsatisfied: truth_at vs (Arena.literal a (watch_word w (Suc i)) q) ≠ Holds
+    shows sweep_result s st cut ignore (Suc fuel) Longs k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t)
+proof -
+  let ?r = watch_word w (Suc i)
+  let ?o = other_watched a ?r k
+  let ?f = Arena.literal a ?r q
+  let ?a = moved (Arena.set_position a ?r q) ?r q k ?o ?f
+  let ?w = add w (longs ?f) ?o ?r
+  have early: (e ≤? i) = False
+    using visiting
+    by simp
+  have tests: (truth_at vs (watch_word w i) == Holds || ?r == ignore) = False ∧
+      (truth_at vs ?o == Holds) = False ∧ (q == 0) = False ∧ (truth_at vs ?f == Holds) = False
+    using unblocked counted other_open nonzero unsatisfied
+    by simp
+  have step: sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t =
+      sweep fuel ignore d st Longs k (i + 2) j e vs ls rs ps ts n p ?a ?w x (Suc t)
+    using early tests found other_code
+    by (simp add: moved.def)
+  have common: propagating s d st vs ls rs ps ts n p a w
+      and scan: scanning a w k j i e
+      and false: truth_at vs k = Fails
+      and watch: long_watch a k ?r
+      and unique: distinct (Arena.literals a ?r)
+      and saved: 2 ≤ Arena.position a ?r
+    using long_visit[OF invariant visiting]
+    by auto
+  have arena: Layout.well_formed a
+      and fit: clauses_fit a (variables s)
+    using common
+    by (auto simp: propagating.def)
+  have listed: ?r ∈ Layout.references a
+      and watching: Arena.literal a ?r 0 = k ∨ Arena.literal a ?r 1 = k
+    using watch
+    by (auto simp: long_watch.def)
+  have past: 2 ≤ q
+      and below: q < Arena.size a ?r
+      and alive: truth_at vs ?f ≠ Fails
+    using replacement_found[OF saved found nonzero]
+    by auto
+  have unset: truth_at vs ?f = Unassigned
+    using alive unsatisfied
+    by (cases (truth_at vs ?f); simp)
+  have others: keeps_others a ?a ?r
+      and fit_a: clauses_fit ?a (variables s)
+      and first: Arena.literal ?a ?r 0 = ?o
+      and second: Arena.literal ?a ?r 1 = ?f
+    using move_placed[OF arena fit listed watching past below]
+    by auto
+  have member: ?f ∈ Arena.literals a ?r
+    using below member_literals
+    by blast
+  have apart: ?f ≠ k
+    using alive false
+    by auto
+  have named: watch_word w (Suc i) = ?r
+    by simp
+  have moving: propagating s d st vs ls rs ps ts n p ?a w
+    by (rule propagating_move[OF common others fit_a reference_reason[OF arena listed] member
+      unset])
+  have scanning ?a ?w k j (i + 2) e
+    by (rule scanning_replace[OF scan visiting named watch unique past below apart others first
+      second])
+  then have recursive: sweeping s d st Longs k (i + 2) j e vs ls rs ps ts n p ?a ?w
+    using propagating_frame[OF moving] false
+    by (simp add: sweeping.def)
+  have unread: i + 2 ≤ e
+    using scanning_visit[OF scan visiting]
+    by simp
+  have ordered: j ≤ i
+    using scan
+    by (simp add: scanning.def)
+  have decrease: ∀m b c. enough_steps (Suc fuel) (variables s) m Longs i j e p w b ⇒
+      enough_steps fuel (variables s) m Longs (i + 2) j e p ?w c
+    by (intro; rule enough_steps_move; simp only: unread ordered)
+  let ?s = with_propagation vs ls rs ps ts n p a w st s
+  let ?u = with_propagation vs ls rs ps ts n p ?a ?w st s
+  have progress: tracking cut ?u p Longs k (i + 2) j
+      if cut = Nothing ⇒ ignore = 0
+     and before: tracking cut ?s p Longs k i j
+  proof -
+    have levels: levels_ordered ?s
+        and consistent: trail_consistent ?s
+      using common
+      by (simp add: propagating.def trail_invariant.def)
+    have frame: scan_frame ?s ?u
+      by (simp add: scan_frame.def)
+    have current: scanning (arena ?s) (watches ?s) k j i e
+      using scan
+      by simp
+    have zero: 0 < Arena.size a ?r
+        and one: 1 < Arena.size a ?r
+      using past below
+      by omega
+    have distinct: Arena.literal a ?r 0 ≠ Arena.literal a ?r 1
+      using literal_injective[OF unique zero one]
+      by auto
+    have different: ?o ≠ k
+      using watching distinct
+      by (cases (Arena.literal a ?r 0 == k); auto simp: other_watched.def)
+    have previous: long_watch a ?o ?r
+      using other_in_clause[OF watch]
+      by simp
+    have code: ?f < variables s + variables s
+      using long_visit[OF invariant visiting] member
+      by blast
+    show ?thesis
+      by (rule tracking_move[OF before current visiting levels frame consistent,
+        where r = ?r and o = ?o and f = ?f];
+        simp add: others previous different apart first second code unset)
+  qed
+  show ?thesis
+    by (rule sweep_scan_step[OF sound recursive step decrease progress]) simp
+qed
+
+/// A step of the loop visiting a long watch with a replacement settles the
+/// engine.
+lemma sweep_long_replace:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Longs k i j e vs ls rs ps ts n p a w
+      and visiting: i < e
+      and unblocked: truth_at vs (watch_word w i) ≠ Holds
+      and counted: watch_word w (Suc i) ≠ ignore
+      and other_open: truth_at vs (other_watched a (watch_word w (Suc i)) k) ≠ Holds
+      and found: replacement vs a (watch_word w (Suc i)) = q
+      and nonzero: q ≠ 0
+    shows sweep_result s st cut ignore (Suc fuel) Longs k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t)
+proof (cases (truth_at vs (Arena.literal a (watch_word w (Suc i)) q) = Holds))
+  case True
+  show ?thesis
+    by (rule sweep_long_place[OF sound invariant visiting unblocked counted other_open found nonzero
+      True])
+next
+  case False
+  show ?thesis
+    by (rule sweep_long_move[OF sound invariant visiting unblocked counted other_open found nonzero
+      False])
+qed
+
+/// A step of the loop visiting a long watch settles the engine.
+lemma sweep_long:
+  assumes sound: sweep_sound fuel ignore d st s cut
+      and invariant: sweeping s d st Longs k i j e vs ls rs ps ts n p a w
+    shows sweep_result s st cut ignore (Suc fuel) Longs k i j e vs ls rs ps ts n p a w x
+      (sweep (Suc fuel) ignore d st Longs k i j e vs ls rs ps ts n p a w x t)
+proof (cases (e ≤ i))
+  case True
+  show ?thesis
+    by (rule sweep_long_end[OF sound invariant True])
+next
+  case False
+  have visiting: i < e
+    using False
+    by omega
+  let ?r = watch_word w (Suc i)
+  let ?o = other_watched a ?r k
+  obtain q where found: replacement vs a ?r = q
+    by blast
+  show ?thesis
+  proof (cases (truth_at vs (watch_word w i) = Holds ∨ ?r = ignore))
+    case True
+    show ?thesis
+      by (rule sweep_long_skip[OF sound invariant visiting True])
+  next
+    case False
+    have unblocked: truth_at vs (watch_word w i) ≠ Holds
+        and counted: ?r ≠ ignore
+      using False
+      by auto
+    show ?thesis
+    proof (cases (truth_at vs ?o))
+      case Holds
+      show ?thesis
+        by (rule sweep_long_watched[OF sound invariant visiting unblocked counted Holds])
+    next
+      case Unassigned
+      have other_open: truth_at vs ?o ≠ Holds
+        using Unassigned
+        by simp
+      show ?thesis
+      proof (cases (q = 0))
+        case True
+        have none: replacement vs a ?r = 0
+          using found True
+          by simp
+        show ?thesis
+          by (rule sweep_long_assign[OF sound invariant visiting unblocked counted Unassigned none])
+      next
+        case False
+        have nonzero: q ≠ 0
+          using False
+          by auto
+        show ?thesis
+          by (rule sweep_long_replace[OF sound invariant visiting unblocked counted other_open found
+            nonzero])
+      qed
+    next
+      case Fails
+      have other_open: truth_at vs ?o ≠ Holds
+        using Fails
+        by simp
+      show ?thesis
+      proof (cases (q = 0))
+        case True
+        have none: replacement vs a ?r = 0
+          using found True
+          by simp
+        show ?thesis
+          by (rule sweep_long_conflict[OF invariant visiting unblocked counted Fails none])
+      next
+        case False
+        have nonzero: q ≠ 0
+          using False
+          by auto
+        show ?thesis
+          by (rule sweep_long_replace[OF sound invariant visiting unblocked counted other_open found
+            nonzero])
+      qed
+    qed
+  qed
+qed
+
+/// The loop by induction on its fuel.
+section Induction
+
+/// A loop whose fuel has run out settles the engine from a sweeping state:
+/// in the middle of a scan of long watches it finishes the scan, which
+/// forms the watch lists, and otherwise they are formed already.
+lemma sweep_exhausted:
+  assumes invariant: sweeping s d st stage k i j e vs ls rs ps ts n p a w
+    shows settles s st (sweep Zero ignore d st stage k i j e vs ls rs ps ts n p a w x t)
+proof -
+  have common: propagating s d st vs ls rs ps ts n p a w
+    using invariant
+    by (simp add: sweeping.def)
+  show ?thesis
+  proof (cases stage)
+    case Take
+    have formed: watches_formed a w
+      using invariant Take
+      by (simp add: sweeping.def)
+    show ?thesis
+      using settles_stop[OF common formed, of x t] Take
+      by simp
+  next
+    case Binaries
+    have formed: watches_formed a w
+      using invariant Binaries
+      by (simp add: sweeping.def binary_scanning.def)
+    show ?thesis
+      using settles_stop[OF common formed, of x t] Binaries
+      by simp
+  next
+    case Longs
+    have scan: scanning a w k j i e
+      using invariant Longs
+      by (simp add: sweeping.def)
+    have formed: watches_formed a (truncate_to (shift (e - i) w i j) (longs k)
+        (j + (e - i) - start_of w (longs k)))
+      by (rule scanning_shift_finish[OF scan])
+    show ?thesis
+      using settles_stop[OF common formed, of x t] Longs
+      by simp
+  qed
+qed
+
+/// No call with exhausted fuel can meet the strict budget inequality.
+lemma sweep_zero:
+  assumes invariant: sweeping s d st stage k i j e vs ls rs ps ts n p a w
+    shows sweep_result s st cut ignore Zero stage k i j e vs ls rs ps ts n p a w x
+      (sweep Zero ignore d st stage k i j e vs ls rs ps ts n p a w x t)
+proof -
+  have impossible: ¬enough_steps Zero (variables s) m stage i j e p w matched for m matched
+    by (simp add: enough_steps.def)
+  show ?thesis
+    using sweep_exhausted[OF invariant, where ignore = ignore and x = x and t = t]
+    by (simp add: sweep_result.def impossible)
+qed
+
+/// The propagation loop settles the engine from every sweeping state,
+/// whatever its fuel.
+theorem sweep_settles:
+  shows sweep_sound fuel ignore d st s cut
+proof (induct fuel)
+  case Zero
+  show ?case
+    using sweep_zero
+    by (simp only: sweep_sound.def; blast)
+next
+  case (Suc m ignore d st s cut)
+  have sound: sweep_sound m ignore d st s cut
+    by (exact Suc.IH[of ignore d st s cut])
+  have step: sweep_result s st cut ignore (Suc m) stage k i j e vs ls rs ps ts n p a w x
+        (sweep (Suc m) ignore d st stage k i j e vs ls rs ps ts n p a w x t)
+      if invariant: sweeping s d st stage k i j e vs ls rs ps ts n p a w
+      for stage k i j e vs ls rs ps ts n p a w x t
+  proof (cases stage)
+    case Take
+    have taking: sweeping s d st Take k i j e vs ls rs ps ts n p a w
+      using invariant Take
+      by simp
+    show ?thesis
+      using sweep_take[OF sound taking] Take
+      by simp
+  next
+    case Binaries
+    have binary: sweeping s d st Binaries k i j e vs ls rs ps ts n p a w
+      using invariant Binaries
+      by simp
+    show ?thesis
+      using sweep_binary[OF sound binary] Binaries
+      by simp
+  next
+    case Longs
+    have long: sweeping s d st Longs k i j e vs ls rs ps ts n p a w
+      using invariant Longs
+      by simp
+    show ?thesis
+      using sweep_long[OF sound long] Longs
+      by simp
+  qed
+  show ?case
+    using step
+    by (auto simp: sweep_sound.def)
+qed
+
+/// The induction applies to the actual result of a sweep, including the
+/// call that uses the production allowance.
+lemma sweep_run:
+  assumes invariant: sweeping s d st stage k i j e vs ls rs ps ts n p a w
+      and run: sweep fuel ignore d st stage k i j e vs ls rs ps ts n p a w x t = r
+    shows sweep_result s st cut ignore fuel stage k i j e vs ls rs ps ts n p a w x r
+proof -
+  have sweep_result s st cut ignore fuel stage k i j e vs ls rs ps ts n p a w x
+      (sweep fuel ignore d st stage k i j e vs ls rs ps ts n p a w x t)
+    using sweep_settles[of fuel ignore d st s cut] invariant
+    by (auto simp: sweep_sound.def)
+  then show ?thesis
+    using run
+    by simp
+qed
+
+/// The propagation loop preserves the engine invariants for any fuel.
+lemma sweep_settled:
+  assumes invariant: sweeping s d st stage k i j e vs ls rs ps ts n p a w
+      and run: sweep fuel ignore d st stage k i j e vs ls rs ps ts n p a w x t = r
+    shows settles s st r
+using sweep_run[OF invariant run, where cut = Nothing]
+by (simp add: sweep_result.def)
+
+/// Starting at the next trail literal with the production fuel bound
+/// completes the scan unless a conflict intervenes.
+lemma sweep_finished:
+  assumes invariant: sweeping s d st Take 0 0 0 0 vs ls rs ps ts n p a w
+      and inside: p ≤ n
+      and exact: live_exact w
+      and run: sweep (Suc (variables s) ⋅ (4 + live w)) ignore d st Take 0 0 0 0
+        vs ls rs ps ts n p a w x t = result
+    shows drained p (count w) result ∧
+      ((cut = Nothing ⇒ ignore = 0) ⇒ tracking cut (with_propagation vs ls rs ps ts n p a w st s) p Take 0 0 0 ⇒
+        scan_finished cut s st result)
+proof -
+  let ?fuel = Suc (variables s) ⋅ (4 + live w)
+  let ?matched = x <? Saved.length st && Saved.literal st x == default 0 (Array.get ts p)
+  have budget: enough_steps ?fuel (variables s) (live w) Take 0 0 0 p w ?matched
+    by (rule enough_steps_initial[OF exact])
+  have valid: sweep_result s st cut ignore ?fuel Take 0 0 0 0 vs ls rs ps ts n p a w x result
+    by (rule sweep_run[OF invariant run])
+  show ?thesis
+    by (rule sweep_drained[OF valid inside budget])
+qed
+
+/// Propagating the engine.
+section Propagation
+
+/// Propagation writes the outcome of its loop back to the engine, adds the
+/// literals it propagated to the count of propagations and records the ticks
+/// the loop spent.
+lemma propagate_result:
+  assumes run: sweep (Suc (variables s) ⋅ (4 + live (watches s))) ignore (level s) (saved s) Take 0
+        0 0 0 (values s) (levels s) (reasons s) (positions s) (trail s) (assigned s) (propagated s)
+        (arena s) (watches s) (Saved.replayed (saved s)) (ticks (counts s)) =
+        (vs, ls, rs, ps, ts, n, p, a, w, x, t, c)
+    shows propagate s ignore =
+      (with_counts (with_ticks t (with_propagations (propagations (counts s) + (p - propagated s))
+         (counts s))) (with_propagation vs ls rs ps ts n p a w (Saved.with_replayed x (saved s)) s),
+       c)
+by (simp only: propagate.def let_in.def run; simp)
+
+/// Propagation from an engine with the invariants of the trail, formed watch
+/// lists and a well-formed arena with fitting clauses that the saved trail
+/// fits keeps the invariants of the trail, the well-formed arena with its
+/// references, its fitting clauses, the saved trail fitting it and formed
+/// watch lists, extends the trail, [reorders][`reorders`] the clauses of the
+/// arena, and a conflict it reports conflicts with the literal values,
+/// whatever the number of steps its fuel allows.
+theorem propagate_settles:
+  assumes kept: trail_invariant s
+      and formed: watches_formed (arena s) (watches s)
+      and arena: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and fits: saved_fits (arena s) (variables s) (saved s)
+      and result: propagate s ignore = (s', c)
+    shows trail_invariant s' ∧ Layout.well_formed (arena s') ∧
+      clauses_fit (arena s') (variables s') ∧ saved_fits (arena s') (variables s') (saved s') ∧
+      Layout.references (arena s') = Layout.references (arena s) ∧
+      watches_formed (arena s') (watches s') ∧ extends_trail s' s ∧
+      (c ≠ 0 ⇒ conflicting (values s') (arena s') c) ∧ reorders (arena s) (arena s')
+proof -
+  let ?st = saved s
+  let ?fuel = Suc (variables s) ⋅ (4 + live (watches s))
+  let ?run = sweep ?fuel ignore (level s) ?st Take 0 0 0 0 (values s) (levels s) (reasons s)
+    (positions s) (trail s) (assigned s) (propagated s) (arena s) (watches s) (Saved.replayed ?st)
+    (ticks (counts s))
+  obtain vs ls rs ps ts n p a w x t c' where run: ?run = (vs, ls, rs, ps, ts, n, p, a, w, x, t, c')
+    by (rule sweep_outcome)
+  have propagating s (level s) ?st (values s) (levels s) (reasons s) (positions s) (trail s)
+      (assigned s) (propagated s) (arena s) (watches s)
+    using kept arena fit fits with_propagation_self[of s] extends_trail_reflexive[of s]
+      reorders_reflexive[of (arena s)]
+    by (simp add: propagating.def)
+  then have start: sweeping s (level s) ?st Take 0 0 0 0 (values s) (levels s) (reasons s)
+      (positions s) (trail s) (assigned s) (propagated s) (arena s) (watches s)
+    using formed
+    by (simp add: sweeping.def)
+  have settled: trail_invariant (with_propagation vs ls rs ps ts n p a w ?st s) ∧
+      extends_trail (with_propagation vs ls rs ps ts n p a w ?st s) s ∧
+      Layout.well_formed a ∧ clauses_fit a (variables s) ∧ saved_fits a (variables s) ?st ∧
+      Layout.references a = Layout.references (arena s) ∧ reorders (arena s) a ∧
+      watches_formed a w ∧ (c' ≠ 0 ⇒ conflicting vs a c')
+    using sweep_settled[OF start run]
+    by (simp add: settles.def)
+  let ?s = with_propagation vs ls rs ps ts n p a w (Saved.with_replayed x ?st) s
+  let ?c = with_ticks t
+    (with_propagations (propagations (counts s) + (p - propagated s)) (counts s))
+  have engine: s' = with_counts ?c ?s ∧ c = c'
+    using result propagate_result[OF run]
+    by simp
+  have fields: values s' = vs ∧ arena s' = a ∧ watches s' = w ∧ variables s' = variables s ∧
+      saved s' = Saved.with_replayed x ?st
+    using engine
+    by (simp add: with_propagation.def)
+  have kept_run: trail_invariant (with_propagation vs ls rs ps ts n p a w ?st s)
+    using settled
+    by simp
+  have trail_invariant ?s
+    by (rule trail_invariant_frame[OF kept_run])
+  then have kept_s: trail_invariant s'
+    using trail_invariant_counts engine
+    by simp
+  have extended_run: extends_trail (with_propagation vs ls rs ps ts n p a w ?st s) s
+    using settled
+    by simp
+  have extended_s: extends_trail ?s s
+    by (rule extends_trail_written_back[OF extended_run])
+  have same_s: trail s' = trail ?s ∧ levels s' = levels ?s ∧ reasons s' = reasons ?s ∧
+      assigned s' = assigned ?s ∧ fixed s' = fixed ?s ∧ level s' = level ?s
+    using engine
+    by simp
+  have extended: extends_trail s' s
+    using extends_trail_same[OF same_s] extended_s
+    by simp
+  show ?thesis
+    using kept_s extended settled engine fields saved_fits_replayed
+    by simp
+qed
+
+/// The loop drains the queue or reports a conflict. When no clause
+/// is ignored it also preserves coverage of all live watches and the
+/// witnesses on which backtracking relies.
+lemma propagate_tracking:
+  assumes kept: trail_invariant s
+      and formed: watches_formed (arena s) (watches s)
+      and arena: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and fits: saved_fits (arena s) (variables s) (saved s)
+      and exact: live_exact (watches s)
+      and inside: propagated s ≤ assigned s
+      and result: propagate s ignore = (s', c)
+    shows live_exact (watches s') ∧ count (watches s') = count (watches s) ∧
+      propagated s ≤ propagated s' ∧ propagated s' ≤ assigned s' ∧
+      (c = 0 ⇒ propagated s' = assigned s') ∧
+      ((cut = Nothing ⇒ ignore = 0) ⇒ tracking cut s (propagated s) Take 0 0 0 ⇒
+        watches_complete (arena s') (watches s') ∧
+        case cut of
+           Nothing ⇒ supported_levels s' ∧ (c = 0 ⇒ prefixes_supported s' (propagated s'))
+         | Just m ⇒ supported s' m m)
+proof -
+  let ?st = saved s
+  let ?fuel = Suc (variables s) ⋅ (4 + live (watches s))
+  let ?run = sweep ?fuel ignore (level s) ?st Take 0 0 0 0 (values s) (levels s) (reasons s)
+    (positions s) (trail s) (assigned s) (propagated s) (arena s) (watches s) (Saved.replayed ?st)
+    (ticks (counts s))
+  obtain vs ls rs ps ts n p a w x t c' where run: ?run = (vs, ls, rs, ps, ts, n, p, a, w, x, t, c')
+    by (rule sweep_outcome)
+  have propagating s (level s) ?st (values s) (levels s) (reasons s) (positions s) (trail s)
+      (assigned s) (propagated s) (arena s) (watches s)
+    using kept arena fit fits with_propagation_self[of s] extends_trail_reflexive[of s]
+      reorders_reflexive[of (arena s)]
+    by (simp add: propagating.def)
+  then have start: sweeping s (level s) ?st Take 0 0 0 0 (values s) (levels s) (reasons s)
+      (positions s) (trail s) (assigned s) (propagated s) (arena s) (watches s)
+    using formed
+    by (simp add: sweeping.def)
+  let ?out = (vs, ls, rs, ps, ts, n, p, a, w, x, t, c')
+  have completed: drained (propagated s) (count (watches s)) ?out
+      and retained: (cut = Nothing ⇒ ignore = 0) ⇒ tracking cut s (propagated s) Take 0 0 0 ⇒
+        scan_finished cut s ?st ?out
+    using sweep_finished[OF start inside exact run, where cut = cut] with_propagation_self[of s]
+    by simp
+  let ?s = with_propagation vs ls rs ps ts n p a w (Saved.with_replayed x ?st) s
+  let ?c = with_ticks t
+    (with_propagations (propagations (counts s) + (p - propagated s)) (counts s))
+  have engine: s' = with_counts ?c ?s ∧ c = c'
+    using result propagate_result[OF run]
+    by simp
+  have fields: watches s' = w ∧ propagated s' = p ∧ assigned s' = n ∧ c = c'
+    using engine
+    by (simp add: with_propagation.def)
+  have safe: watches_complete (arena s') (watches s') ∧
+        (case cut of
+           Nothing ⇒ supported_levels s' ∧ (c = 0 ⇒ prefixes_supported s' (propagated s'))
+         | Just m ⇒ supported s' m m)
+      if ordinary: cut = Nothing ⇒ ignore = 0
+     and before: tracking cut s (propagated s) Take 0 0 0
+  proof -
+    have finished: scan_finished cut s ?st ?out
+      using retained ordinary before
+      by simp
+    show ?thesis
+      using finished engine
+      by (cases cut; simp add: scan_finished.def prefixes_supported.def supported_levels.def supported.def
+        false_before.def trail_at.def level_start.def with_propagation.def)
+  qed
+  show ?thesis
+    using completed fields safe
+    by (auto simp: drained.def)
+qed
+
+/// Without an ignored clause the scan supports every completed level.
+lemma propagate_scanned:
+  assumes kept: trail_invariant s
+      and formed: watches_formed (arena s) (watches s)
+      and arena: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and fits: saved_fits (arena s) (variables s) (saved s)
+      and exact: live_exact (watches s)
+      and inside: propagated s ≤ assigned s
+      and result: propagate s ignore = (s', c)
+    shows live_exact (watches s') ∧ count (watches s') = count (watches s) ∧
+      propagated s ≤ propagated s' ∧ propagated s' ≤ assigned s' ∧
+      (c = 0 ⇒ propagated s' = assigned s') ∧
+      (ignore = 0 ⇒ scan_invariant s (propagated s) Take 0 0 0 ⇒
+        watches_complete (arena s') (watches s') ∧ supported_levels s' ∧
+          (c = 0 ⇒ prefixes_supported s' (propagated s')))
+using propagate_tracking[OF kept formed arena fit fits exact inside result, where cut = Nothing]
+by (simp add: tracking.def)
+
+/// Even when a clause is ignored, propagation maintains the watch
+/// lists and the witnesses for a previously propagated prefix.
+theorem propagate_prefix:
+  assumes kept: trail_invariant s
+      and formed: watches_formed (arena s) (watches s)
+      and arena: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and fits: saved_fits (arena s) (variables s) (saved s)
+      and exact: live_exact (watches s)
+      and inside: propagated s ≤ assigned s
+      and result: propagate s ignore = (s', c)
+      and room: 4 ⋅ variables s ≤ count (watches s)
+      and complete: watches_complete (arena s) (watches s)
+      and bound: m ≤ propagated s
+      and root: supported s m m
+    shows watches_complete (arena s') (watches s') ∧ supported s' m m
+proof -
+  have within: m ≤ assigned s
+    using bound inside
+    by omega
+  have start: tracking (Just m) s (propagated s) Take 0 0 0
+    using within root room complete
+    by (simp add: tracking.def prefix_scan.def)
+  show ?thesis
+    using propagate_tracking[OF kept formed arena fit fits exact inside result, where cut = Just m] start
+    by simp
+qed
+
+/// The propagation budget covers the scan from any valid starting
+/// position. If no conflict occurs, every assigned literal is visited.
+theorem propagate_finished:
+  assumes kept: trail_invariant s
+      and formed: watches_formed (arena s) (watches s)
+      and arena: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and fits: saved_fits (arena s) (variables s) (saved s)
+      and exact: live_exact (watches s)
+      and inside: propagated s ≤ assigned s
+      and result: propagate s ignore = (s', c)
+    shows live_exact (watches s') ∧ count (watches s') = count (watches s) ∧
+      propagated s ≤ propagated s' ∧ propagated s' ≤ assigned s' ∧
+      (c = 0 ⇒ propagated s' = assigned s')
+using propagate_scanned[OF kept formed arena fit fits exact inside result]
+by simp
+
+/// Ordinary propagation cannot overlook a conflicting clause. On
+/// success each live clause has either a watch that is not false or
+/// a true literal on the trail. Even on conflict the watch lists
+/// still cover the arena and the earlier levels retain their witnesses.
+theorem propagate_complete:
+  assumes kept: trail_invariant s
+      and formed: watches_formed (arena s) (watches s)
+      and arena: Layout.well_formed (arena s)
+      and fit: clauses_fit (arena s) (variables s)
+      and fits: saved_fits (arena s) (variables s) (saved s)
+      and exact: live_exact (watches s)
+      and room: 4 ⋅ variables s ≤ count (watches s)
+      and complete: watches_complete (arena s) (watches s)
+      and before: prefixes_supported s (propagated s)
+      and result: propagate s 0 = (s', c)
+    shows watches_complete (arena s') (watches s') ∧ supported_levels s' ∧
+      (c = 0 ⇒ prefixes_supported s' (propagated s') ∧
+        ∀r. ¬conflicting (values s') (arena s') r)
+proof -
+  have inside: propagated s ≤ assigned s
+    using before
+    by (simp add: prefixes_supported.def)
+  have ready: scan_invariant s (propagated s) Take 0 0 0
+    using room complete before
+    by (simp add: scan_invariant.def)
+  have covered: watches_complete (arena s') (watches s')
+      and levels: supported_levels s'
+      and after: c = 0 ⇒ prefixes_supported s' (propagated s')
+      and done: c = 0 ⇒ propagated s' = assigned s'
+    using propagate_scanned[OF kept formed arena fit fits exact inside result] ready
+    by auto
+  have consistent: trail_consistent s'
+    using propagate_settles[OF kept formed arena fit fits result]
+    by (simp add: trail_invariant.def)
+  have safe: ∀r. ¬conflicting (values s') (arena s') r if clear: c = 0
+  proof -
+    have witnesses: supported s' (propagated s') (assigned s')
+        and drained: propagated s' = assigned s'
+      using clear after done
+      by (simp add: prefixes_supported.def)
+    show ?thesis
+      by (rule supported_no_conflict[OF consistent witnesses drained])
+  qed
+  show ?thesis
+    using covered levels after safe
+    by auto
+qed

@@ -1,0 +1,309 @@
+/// The workspace through which the theory solvers act on the SMT engine.
+///
+/// Every variable of the propositional search is either the atom of a
+/// Boolean node of the term table or a private variable of one family of
+/// reasoning, such as a wire of a bit-blasted circuit. Literals are coded as
+/// [the search codes them][`Logic.Propositional.SAT.CDCL.Literal.positive`]:
+/// $2v$ for the variable $v$ and $2v + 1$ for its negation. An
+/// [`atom_table`] records the node of each atom, the atom of each node and
+/// the family that owns each variable.
+///
+/// A theory callback receives the [`workspace`] and returns it changed. It may
+/// intern nodes ([`intern_node`]), take new constants ([`new_constant`]),
+/// obtain the atoms and literals of Boolean nodes ([`atom`], [`literal`]) and
+/// of equations between terms ([`equality`]), allocate blocks of private
+/// variables ([`fresh`]), and submit [`request`]s to the engine: clauses with
+/// their certificates, implied literals, equations to justify on the trail,
+/// variables to observe, decisions to make, the admission that a final check
+/// cannot conclude, or the refusal of a lemma that the checker's test would
+/// not accept. A theory sends a lemma checked ([`submit_checked`]) by reading
+/// its literal codes back as a clause over nodes ([`code_literal`]) and
+/// submitting it only when the test accepts that clause in the current table;
+/// otherwise it submits a refusal ([`Refused`]), which the engine counts as a
+/// defect of the theory. It gives an explanation checked
+/// ([`explain_checked`]) in the same way: the explanation when the test
+/// accepts its clause, and no explanation, with a refusal, otherwise. A
+/// decision is suggested in one of two strengths: a [`Hint`]
+/// is taken once, for the next decision, while a [`Split`] also keeps its
+/// variable first in the search's decision order after backtracking unassigns
+/// it, as a case split the theory needs must be decided before the variables of
+/// an assignment it has refused. The engine internalises the nodes interned
+/// during a callback, then serves the requests in the order of submission
+/// ([`drain`]).
+///
+/// Variables are numbered densely in order of allocation, so the block
+/// that [`fresh`] hands out runs consecutively from [`next_variable`].
+/// Nodes, atoms and variables are never removed, so positions, atoms and
+/// literal codes stay valid across backtracking.
+theory Logic.SMT.Core.Workspace where
+
+open import Arithmetic.Natural.Basic
+import Data.Array.Basic as Array
+import Data.Array.Growth as Growth
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic
+open import Data.Maybe.Lists
+open import Function.Basic
+import Logic.Propositional.CNF.Basic as CNF
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+import Logic.SMT.Certificate.Basic as Certificate
+import Logic.SMT.Terms.Congruence as Explanations
+open import Logic.SMT.Terms.Operator
+import Logic.SMT.Terms.Shape as Shape
+open import Logic.SMT.Terms.Sort
+open import Logic.SMT.Terms.Table
+
+/// Atoms and private variables.
+section Atoms
+
+/// The variables of the propositional search, with the nodes and families
+/// they belong to.
+structure atom_table = Atoms
+  /// For each variable, zero for a private variable and `t + 1` for the
+  /// atom of the node `t`.
+  node_of : Array.array ℕ,
+  /// For each node, zero when it has no atom and `v + 1` for its atom `v`;
+  /// nodes beyond the end have no atom.
+  variable_of : Array.array ℕ,
+  /// For each variable, the family that reasons about it: the owner of its
+  /// node's operator for an atom, the allocating family for a private
+  /// variable.
+  owners : Array.array family
+
+/// The table of no variables.
+def no_atoms : atom_table where
+  no_atoms = Atoms Array.empty Array.empty Array.empty
+
+/// A new atom for the node `t`, owned by the family `f`, with the variable
+/// it receives: the next one.
+fun add_atom : atom_table → ℕ → family → atom_table × ℕ where
+  add_atom (Atoms node_of variable_of owners) t f =
+    let v = Array.length node_of in
+    (Atoms (Array.push node_of (Suc t)) (Array.set (Growth.cover variable_of t Zero) t (Suc v))
+       (Array.push owners f), v)
+
+/// The table with `n` new private variables, owned by the family `f`.
+fun allocate : atom_table → ℕ → family → atom_table where
+  allocate (Atoms node_of variable_of owners) n f =
+    Atoms (Growth.pad node_of n Zero) variable_of (Growth.pad owners n f)
+
+/// Requests.
+section Requests
+
+/// A request from a theory to the engine.
+data request
+  /// Add a clause, given by its literal codes and certified by a lemma
+  /// leaf; a clause flagged `True` is forgettable. A conflict and a theory
+  /// lemma alike are clauses; they may use atoms created by the callback.
+  = Clause (list ℕ) Certificate.leaf bool
+  /// The theory implies this literal under the current assignment; the
+  /// engine asks for its reason only when conflict analysis needs it.
+  | Imply ℕ
+  /// Put the equation between two terms, which the E-graph has made equal
+  /// or separated, on the trail as the literal of its atom, justified by
+  /// the E-graph's explanation, so that a theory clause may cite it.
+  | Equality ℕ ℕ
+  /// Report the assignments of this variable to its owner.
+  | Observe ℕ
+  /// Decide this literal next, once, as a combination guess or a suggested
+  /// polarity; after backtracking the search orders its variable as any
+  /// other.
+  | Hint ℕ
+  /// Decide this literal next, and keep its variable first in the decision
+  /// order until conflicts pass it: a case split that the theory needs
+  /// before it can accept an assignment. Unlike a [`Hint`], the placement
+  /// lasts when backtracking unassigns the variable.
+  | Split ℕ
+  /// The final check cannot conclude: the search answers that it does not
+  /// know.
+  | Inconclusive
+  /// The theory withheld a lemma that the checker's test refused
+  /// ([`submit_checked`]); the engine counts it, as a defect of the theory.
+  | Refused
+
+/// Workspaces.
+section Workspaces
+
+/// The state a theory callback reads and changes.
+structure workspace = Workspace
+  /// The term table.
+  terms : table,
+  /// The variables of the search.
+  atoms : atom_table,
+  /// The requests submitted and not yet served, newest first.
+  requests : list request,
+  /// The generation of the nodes interned now: zero for the input, and one
+  /// more than the generations of the terms matched for a quantifier
+  /// instance.
+  generation : ℕ
+
+/// The workspace over a term table, with no variables, no requests and
+/// generation zero.
+def initial : table → workspace where
+  initial terms = Workspace terms no_atoms [] Zero
+
+/// The variable that [`fresh`] hands out first now: the number of
+/// variables.
+def next_variable : workspace → ℕ where
+  next_variable ws = Array.length (node_of (atoms ws))
+
+/// The atom of the node `t`, encoded as zero when it has none and as
+/// `v + 1` for the variable `v`.
+def atom_code : workspace → ℕ → ℕ where
+  atom_code ws t = default Zero (Array.get (variable_of (atoms ws)) t)
+
+/// The node of the variable `v`, encoded as zero for a private variable
+/// and as `t + 1` for the atom of the node `t`.
+def node_of_variable : workspace → ℕ → ℕ where
+  node_of_variable ws v = default Zero (Array.get (node_of (atoms ws)) v)
+
+/// The node of the variable of a literal code, encoded as in
+/// [`node_of_variable`].
+def node_of_literal : workspace → ℕ → ℕ where
+  node_of_literal ws l = node_of_variable ws (Literal.variable l)
+
+/// The family that reasons about the variable `v`.
+def owner_of : workspace → ℕ → family where
+  owner_of ws v = default Core (Array.get (owners (atoms ws)) v)
+
+/// The literal over nodes that a literal code reads as in the workspace: the
+/// atom of the node of its variable, asserted for a positive code and denied
+/// for a negative one, and nothing for a private variable.
+def code_literal : workspace → ℕ → maybe (CNF.literal ℕ) where
+  code_literal ws c =
+    (case node_of_literal ws c of
+       Zero ⇒ Nothing
+     | Suc t ⇒ Just (Shape.truth_literal (notb Literal.is_negative c) t))
+
+/// Callbacks.
+section Callbacks
+
+/// The position of a node in the term table, interning it when new.
+fun intern_node : workspace → node → workspace × ℕ where
+  intern_node (Workspace terms atoms requests generation) n =
+    let (terms', t) = intern terms n in (Workspace terms' atoms requests generation, t)
+
+/// A new uninterpreted constant of a sort, numbered above every constant
+/// of the table.
+fun new_constant : workspace → sort → workspace × ℕ where
+  new_constant (Workspace terms atoms requests generation) s =
+    let (terms', t) = fresh_constant terms s in (Workspace terms' atoms requests generation, t)
+
+/// The variable of the Boolean node `t`, created when the node has no atom
+/// yet and owned by the family of its operator.
+fun atom : workspace → ℕ → workspace × ℕ where
+  atom (Workspace terms atoms requests generation) t =
+    (let c = default Zero (Array.get (variable_of atoms) t) in
+     let f = owner (operator_of terms t) in
+     case c of
+       Zero ⇒
+         (let (atoms', v) = add_atom atoms t f in (Workspace terms atoms' requests generation, v))
+     | Suc v ⇒ (Workspace terms atoms requests generation, v))
+
+/// The literal code asserting the Boolean node `t` when `positive`, and
+/// its negation otherwise, in the encoding of the propositional search.
+def literal : workspace → ℕ → bool → workspace × ℕ where
+  literal ws t positive =
+    let (ws', v) = atom ws t in
+    (ws', if positive then Literal.positive v else Literal.negative v)
+
+/// The node of the equation between the terms `x` and `y`, with its
+/// arguments in increasing order ([`equation_node`]), so that both orders
+/// give one node.
+def equality : workspace → ℕ → ℕ → workspace × ℕ where
+  equality ws x y = intern_node ws (equation_node x y)
+
+/// A block of `n` new private variables, owned by the family `f`, with the
+/// first of them; the block runs consecutively from [`next_variable`].
+fun fresh : workspace → family → ℕ → workspace × ℕ where
+  fresh (Workspace terms atoms requests generation) f n =
+    let v = Array.length (node_of atoms) in
+    (Workspace terms (allocate atoms n f) requests generation, v)
+
+/// Submit a request to the engine.
+fun submit : workspace → request → workspace where
+  submit (Workspace terms atoms requests generation) r =
+    Workspace terms atoms (r # requests) generation
+
+/// Submit the clause of the literal codes `cs`, certified by the leaf `g`
+/// and forgettable when `f`, when the workspace reads the codes as a clause
+/// over nodes ([`code_literal`]) that the checker's test `V` accepts in its
+/// table, and submit its refusal ([`Refused`]) otherwise. A test that keeps
+/// accepting a clause in the acyclic tables that extend the table
+/// (`Logic.SMT.Core.Validity.stable_test`) then accepts every clause sent so
+/// in the checker's table (`Logic.SMT.Core.Validity.submit_checked_valid`).
+def submit_checked : (table → CNF.clause ℕ → Certificate.leaf → bool) → workspace → list ℕ →
+    Certificate.leaf → bool → workspace where
+  submit_checked V ws cs g f =
+    (case traverse (code_literal ws) cs of
+       Just c ⇒ (if V (terms ws) c g then submit ws (Clause cs g f) else submit ws Refused)
+     | Nothing ⇒ submit ws Refused)
+
+/// The explanation `r`, a clause of literal codes with its leaf, given only
+/// when the workspace reads its codes as a clause over nodes
+/// ([`code_literal`]) that the checker's test `V` accepts for its leaf in
+/// the table; otherwise no explanation, with its refusal ([`Refused`])
+/// submitted. The workspace is unchanged when the explanation is given or
+/// there is none. A test that keeps accepting a clause in the acyclic tables
+/// that extend the table (`Logic.SMT.Core.Validity.stable_test`) then
+/// accepts every explanation given so in the checker's table
+/// (`Logic.SMT.Core.Validity.explain_checked_checked`).
+def explain_checked : (table → CNF.clause ℕ → Certificate.leaf → bool) → workspace →
+    maybe (list ℕ × Certificate.leaf) → workspace × maybe (list ℕ × Certificate.leaf) where
+  explain_checked V ws r =
+    (case r of
+       Nothing ⇒ (ws, Nothing)
+     | Just (cs, g) ⇒
+         (case traverse (code_literal ws) cs of
+            Just c ⇒ (if V (terms ws) c g then (ws, Just (cs, g)) else (submit ws Refused, Nothing))
+          | Nothing ⇒ (submit ws Refused, Nothing)))
+
+/// Whether the workspace reads the literal codes `cs` as a clause over
+/// nodes ([`code_literal`]) that the checker's test `V` accepts for the
+/// leaf `g` in its table.
+def passes : (table → CNF.clause ℕ → Certificate.leaf → bool) → workspace → list ℕ →
+    Certificate.leaf → bool where
+  passes V ws cs g =
+    (case traverse (code_literal ws) cs of
+       Just c ⇒ V (terms ws) c g
+     | Nothing ⇒ False)
+
+/// **The core's test of its congruence clauses**: a clause certified by a
+/// congruence leaf passes when each of its literals is over a node of the
+/// table (`Logic.SMT.Terms.Congruence.clause_within`) and the checker's
+/// validator accepts its explanation there
+/// (`Logic.SMT.Terms.Congruence.validate_congruence`). The bound keeps the
+/// test stable as the table grows
+/// (`Logic.SMT.Core.Validity.congruence_test_stable`): a literal beyond the
+/// table reads a default hypothesis, which an extension may change. Every
+/// other leaf passes it.
+def congruence_test : table → CNF.clause ℕ → Certificate.leaf → bool where
+  congruence_test t c g =
+    (case g of
+       Certificate.Congruence steps ⇒
+         Explanations.clause_within t c && Explanations.validate_congruence t c steps
+     | _ ⇒ True)
+
+/// The submitted requests, in the order of submission, leaving none.
+fun drain : workspace → workspace × list request where
+  drain (Workspace terms atoms requests generation) =
+    (Workspace terms atoms [] generation, reverse requests)
+
+/// Laws.
+section Laws
+
+/// Allocating private variables adds them to the variables.
+lemma length_allocate [simp]:
+  shows Array.length (node_of (allocate a n f)) = Array.length (node_of a) + n
+by (cases a) simp
+
+/// The block [`fresh`] hands out starts at [`next_variable`].
+lemma fresh_first [simp]:
+  shows snd (fresh ws f n) = next_variable ws
+by (cases ws) (simp add: next_variable.def)
+
+/// A block of `n` variables moves [`next_variable`] on by `n`.
+lemma next_variable_fresh [simp]:
+  shows next_variable (fst (fresh ws f n)) = next_variable ws + n
+by (cases ws) (simp add: next_variable.def)

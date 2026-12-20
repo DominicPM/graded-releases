@@ -1,0 +1,154 @@
+/// Transitive reduction of the binary implication graph.
+///
+/// A binary clause `a ∨ b` is the pair of implications `¬a → b` and
+/// `¬b → a`, and the binary clauses form the *binary implication graph* over
+/// the literals. When `b` is also reachable from `¬a` along other binary
+/// clauses, the clause follows from them by resolution and can go, which
+/// shortens the watch lists that propagation scans (Van Gelder, *Toward
+/// leaner binary-clause reasoning in a satisfiability solver*, 2005; Heule,
+/// Järvisalo and Biere, *Efficient CNF simplification based on binary
+/// implication graphs*, 2011). An irredundant clause is only removed along
+/// a path of irredundant clauses, since learned clauses may themselves rest
+/// on it and may be deleted later; a learned clause can be removed along
+/// any path.
+///
+/// A round ([`transitive`]) visits the live binary clauses in arena order.
+/// For each, a breadth-first search from the complement of its first literal
+/// follows the binary watches
+/// ([`theory@Logic.Propositional.SAT.CDCL.Watch.Basic`]): the binary watches
+/// of a literal `k` list the clauses `k ∨ y` with `y` as blocking literal, so
+/// the literals implied by `x` are the blocking literals listed for `¬x`.
+/// The search skips the clause itself and every garbage clause, so two copies
+/// of a clause never justify each other's removal. Its queue and marks are
+/// reused from one search to the next, the marks being reset in constant
+/// time. A round stops when its effort, counted in watches read, is spent.
+///
+/// Removal preserves the formula's models and is a deletion in the LRAT log;
+/// the watch lists are rebuilt at the end of the round. A search from `¬a`
+/// that reaches `a` would show `a` to be a root-level unit; finding such
+/// units is left to failed-literal probing.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Transitive.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+import Data.IndexSet.Stamp as Stamp
+open import Data.List.Basic
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Pool.Basic as Pool
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.State.Basic
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// Searching the binary implication graph.
+section Search
+
+/// Word `j` of the watch vector `v`; zero beyond its end.
+def watch_entry : Watch.watches → ℕ → ℕ → ℕ where
+  watch_entry w v j = default 0 (Pool.get_at w v j)
+
+/// Literal `i` of the search queue; zero beyond its end.
+def queued : Vector.vector ℕ → ℕ → ℕ where
+  queued queue i = default 0 (Vector.get queue i)
+
+/// Whether the search may follow the binary clause at `r`: it is not the
+/// clause at `excluded`, it is live, and it is irredundant when `strict`.
+def usable : Arena.arena → ℕ → bool → ℕ → bool where
+  usable a excluded strict r =
+    notb (r == excluded) && notb (Arena.garbage a r) && (notb strict || notb (Arena.redundant a r))
+
+/// Breadth-first search for `target`, with fuel: the queue holds the
+/// literals reached, those from index `i` on still to expand, and the
+/// expansion of literal `i` has read its binary watches up to word `j`. Each
+/// watch read costs one unit of `effort`. The result is whether `target` was
+/// reached, the marks, the queue and the effort left.
+fun reach : ℕ → Watch.watches → Arena.arena → ℕ → ℕ → bool → Stamp.stamps → Vector.vector ℕ →
+    ℕ → ℕ → ℕ → bool × Stamp.stamps × Vector.vector ℕ × ℕ where
+  reach Zero w a target excluded strict marks queue i j effort = (False, marks, queue, effort) |
+  reach (Suc fuel) w a target excluded strict marks queue i j effort =
+    (if Vector.size queue ≤? i || effort == 0 then (False, marks, queue, effort)
+     else
+       (let x = queued queue i in
+        let v = Watch.binaries (complement x) in
+        if Pool.size_of w v ≤? j then
+          reach fuel w a target excluded strict marks queue (Suc i) 0 effort
+        else
+          (let y = watch_entry w v j in
+           let r = watch_entry w v (Suc j) in
+           let followed = usable a excluded strict r in
+           let left = effort - 1 in
+           if followed && y == target then (True, marks, queue, left)
+           else if followed && notb (Stamp.marked marks y) then
+             (let marked = Stamp.mark marks y in
+              let grown = Vector.push queue y in
+              reach fuel w a target excluded strict marked grown i (j + 2) left)
+           else reach fuel w a target excluded strict marks queue i (j + 2) left)))
+
+/// Whether the second literal of the binary clause at `r` is reachable from
+/// the complement of its first without the clause itself, with the marks,
+/// the queue and the effort left. Every search step either reads a watch or
+/// finishes a queued literal, of which there are at most `2n` for `n`
+/// variables, so the fuel suffices.
+def implied : Watch.watches → Arena.arena → ℕ → Stamp.stamps → Vector.vector ℕ → ℕ → ℕ →
+    bool × Stamp.stamps × Vector.vector ℕ × ℕ where
+  implied w a n marks queue effort r =
+    (let start = complement (Arena.literal a r 0) in
+     let target = Arena.literal a r 1 in
+     let strict = notb (Arena.redundant a r) in
+     let seeded = Vector.push (Vector.clear queue) start in
+     let marked = Stamp.mark (Stamp.reset marks) start in
+     reach (Suc (effort + n + n)) w a target r strict marked seeded 0 0 effort)
+
+/// One round over the binary clauses.
+section Rounds
+
+/// Remove every live binary clause from the reference `r` on that the other
+/// binary clauses imply, visiting at most `remaining` clauses, while `effort`
+/// lasts. The result is the arena and the log.
+fun reduce_from : ℕ → Watch.watches → Arena.arena → ℕ → Stamp.stamps → Vector.vector ℕ →
+    Proof.log γ → ℕ → ℕ → Arena.arena × Proof.log γ where
+  reduce_from Zero w a n marks queue lg effort r = (a, lg) |
+  reduce_from (Suc remaining) w a n marks queue lg effort r =
+    (if Arena.limit a ≤? r || effort == 0 then (a, lg)
+     else
+       (let following = Arena.next a r in
+        if Arena.garbage a r || notb (Arena.size a r == 2) then
+          reduce_from remaining w a n marks queue lg effort following
+        else
+          (let (found, marks1, queue1, left) = implied w a n marks queue effort r in
+           if found then
+             (let old = Arena.identifier a r in
+              let removed = Arena.mark_garbage a r in
+              let logged = Proof.add_deletion lg [old] in
+              reduce_from remaining w removed n marks1 queue1 logged left following)
+           else reduce_from remaining w a n marks1 queue1 lg left following)))
+
+/// Remove the binary clauses implied by other binary clauses, reading at
+/// most about `effort` watches, and rebuild the watch lists. Nothing changes
+/// unless the engine is consistent, at the root level, at the propagation
+/// fixpoint, and every root-level literal has its unit clause in the log, so
+/// that no clause is a reason.
+def transitive : solver τ γ → ℕ → solver τ γ where
+  transitive s effort =
+    (let ready =
+       notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+         fixed s == assigned s in
+     if notb ready then s
+     else
+       (let n = variables s in
+        let m = Arena.limit (arena s) in
+        let marks = Stamp.make_stamps (n + n) in
+        let (a, lg) =
+          reduce_from m (watches s) (arena s) n marks Vector.empty (log s) effort Arena.first in
+        let s1 = with_arena a s in
+        let s2 = with_log lg s1 in
+        let w = Watch.rebuild n (arena s2) in
+        with_watches w s2))

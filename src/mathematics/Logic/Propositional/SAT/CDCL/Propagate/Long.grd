@@ -1,0 +1,1152 @@
+/// The scan of the long watches of a false literal: the watches kept so far
+/// and those still to visit.
+///
+/// The sweep visits the long watches of a false literal `k` by their offsets
+/// in the storage of the watch pool. The watches it keeps are written from
+/// the start `o` of the vector up to offset `j`, and those still to visit
+/// lie from offset `i` up to the end `e` of the vector ([`scanned`]); the
+/// words between are stale. The lists are [scanning][`scanning`] when they
+/// are formed with that vector cleared and every kept or unvisited watch is
+/// a long watch of `k`, with no clause twice. Scanning starts from formed
+/// lists ([`scanning_start`]). Keeping the visited watch, perhaps with a new
+/// blocking literal in an arena with the same clauses, keeps the lists
+/// scanning ([`scanning_keep`]), and so does moving it to the vector of
+/// another literal of its clause when the clause's other watches stay
+/// watches ([`scanning_move`]). Once every watch has been visited,
+/// truncating the vector to the kept watches forms the lists
+/// ([`scanning_finish`]). Moving the watches still to visit down after those
+/// kept leaves every watch visited ([`scanning_shift`]), so a scan stopped
+/// early is finished by moving them and truncating
+/// ([`scanning_shift_finish`]). Everything holds at grade $I$.
+theory Logic.Propositional.SAT.CDCL.Propagate.Long where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Parity
+import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Laws as VectorLaws
+open import Data.Vector.Pool.Basic
+open import Data.Vector.Pool.Laws
+open import Data.Vector.Pool.Pushing
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Moving
+open import Logic.Propositional.SAT.CDCL.Propagate.Scan
+open import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Order.Linear
+
+/// The offsets of a scan.
+section Offsets
+
+/// Offset `x` holds a watch of the scan of a vector from offset `o`: an even
+/// distance from `o`, either among the kept watches below `j` or among those
+/// still to visit from `i` below `e`.
+def scanned : ℕ → ℕ → ℕ → ℕ → ℕ → prop where
+  scanned o j i e x = (even (x - o) ∧ ((o ≤ x ∧ x < j) ∨ (i ≤ x ∧ x < e)))
+
+/// An offset at an even distance inside a vector holding whole watches is
+/// the offset of the blocking literal of one of its watches.
+lemma offset_watch:
+  assumes aligned: even (x - o)
+      and above: o ≤ x
+      and below: x < o + n
+      and whole: even n
+  obtains m where x = o + (m + m)
+      and Suc (m + m) < n
+proof -
+  obtain m where double: x - o = m + m
+    using aligned even_iff_double
+    by auto
+  obtain c where halves: n = c + c
+    using whole even_iff_double
+    by auto
+  have placed: x = o + (m + m)
+    using double above
+    by omega
+  have Suc (m + m) < n
+    using double above below halves
+    by omega
+  then show thesis
+    by (rule that[OF placed])
+qed
+
+/// A scanned offset of a vector holding whole watches is the offset of the
+/// blocking literal of one of its watches, whose clause reference is the
+/// next word.
+lemma scanned_watch:
+  assumes seen: scanned (start_of w v) j i e x
+      and low: start_of w v ≤ i
+      and bounded: j ≤ e
+      and ending: e = start_of w v + size_of w v
+      and whole: even (size_of w v)
+  obtains m where x = start_of w v + (m + m)
+      and Suc (m + m) < size_of w v
+      and watch_word w (Suc x) = clause_at w v m
+proof -
+  have aligned: even (x - start_of w v)
+      and above: start_of w v ≤ x
+      and below: x < start_of w v + size_of w v
+    using seen low bounded ending
+    by (auto simp: scanned.def; omega)
+  obtain m where placed: x = start_of w v + (m + m)
+      and within: Suc (m + m) < size_of w v
+    by (rule offset_watch[OF aligned above below whole])
+  have watch_word w (Suc x) = clause_at w v m
+    using watch_words[OF within] placed
+    by simp
+  then show thesis
+    by (rule that[OF placed within])
+qed
+
+/// Offsets at even distances from a common start are not adjacent.
+lemma aligned_apart:
+  assumes left: even (x - o)
+      and right: even (j - o)
+      and above: o ≤ x
+      and after: o ≤ j
+    shows Suc x ≠ j
+proof -
+  obtain m where double_x: x - o = m + m
+    using left even_iff_double
+    by auto
+  obtain n where double_j: j - o = n + n
+    using right even_iff_double
+    by auto
+  show ?thesis
+    using double_x double_j above after
+    by omega
+qed
+
+/// Stepping an aligned offset past one watch keeps it aligned.
+lemma aligned_step:
+  assumes aligned: even (x - o)
+      and above: o ≤ x
+    shows even (x + 2 - o)
+proof -
+  have x + 2 - o = (x - o) + 2
+    using above
+    by omega
+  then show ?thesis
+    using aligned
+    by simp
+qed
+
+/// An offset of the scan after keeping the visited watch at offset `j` is
+/// that offset, or an offset of the scan before other than the visited one,
+/// at no odd distance from `j`.
+lemma scanned_keep:
+  assumes seen: scanned o (j + 2) (i + 2) e x
+      and aligned: even (j - o)
+      and low: o ≤ j
+      and order: j ≤ i
+    shows x = j ∨ (scanned o j i e x ∧ x ≠ i ∧ Suc x ≠ j ∧ x ≠ Suc j)
+proof -
+  have even_x: even (x - o)
+      and above: o ≤ x
+    using seen low order
+    by (auto simp: scanned.def; omega)
+  have apart_before: Suc x ≠ j
+    by (rule aligned_apart[OF even_x aligned above low])
+  have apart_after: Suc j ≠ x
+    by (rule aligned_apart[OF aligned even_x low above])
+  show ?thesis
+    using seen apart_before apart_after order even_x
+    by (auto simp: scanned.def; omega)
+qed
+
+/// An offset of the scan after moving the visited watch away is an offset
+/// of the scan before other than the visited one.
+lemma scanned_skip:
+  assumes seen: scanned o j (i + 2) e x
+      and order: j ≤ i
+    shows scanned o j i e x ∧ x ≠ i
+using seen order
+by (auto simp: scanned.def; omega)
+
+/// An offset of the scan after the watches still to visit move down to the
+/// kept offset `j` is a kept offset of the scan before, with its next word,
+/// or lies as far above `j` as the offset still to visit it came from lies
+/// above `i`.
+lemma scanned_shift:
+  assumes seen: scanned o (j + (e - i)) e e x
+      and aligned_j: even (j - o)
+      and aligned_i: even (i - o)
+      and aligned_e: even (e - o)
+      and low: o ≤ j
+      and order: j ≤ i
+    shows (Suc x < j ∧ scanned o j i e x) ∨
+      (j ≤ x ∧ Suc x < j + (e - i) ∧ scanned o j i e (x - j + i))
+proof -
+  have even_x: even (x - o)
+      and above: o ≤ x
+      and below: x < j + (e - i)
+    using seen
+    by (auto simp: scanned.def)
+  obtain p where double_x: x - o = p + p
+    using even_x even_iff_double
+    by auto
+  obtain q where double_j: j - o = q + q
+    using aligned_j even_iff_double
+    by auto
+  obtain r where double_i: i - o = r + r
+    using aligned_i even_iff_double
+    by auto
+  obtain t where double_e: e - o = t + t
+    using aligned_e even_iff_double
+    by auto
+  show ?thesis
+  proof (cases (x < j))
+    case True
+    have Suc x < j
+      using True double_x double_j above
+      by omega
+    then show ?thesis
+      using True even_x above
+      by (simp add: scanned.def)
+  next
+    case False
+    have later: Suc x < j + (e - i)
+      using False below double_x double_j double_i double_e above low order
+      by omega
+    have doubled: x - j + i - o = (p - q + r) + (p - q + r)
+      using False double_x double_j double_i above low order
+      by omega
+    have even (x - j + i - o)
+      using doubled even_iff_double
+      by blast
+    then show ?thesis
+      using False later below order
+      by (simp add: scanned.def; omega)
+  qed
+qed
+
+/// The invariant of the scan.
+section Scanning
+
+/// The long vector of `k` is being scanned, with the kept watches below
+/// offset `j` and those still to visit from `i` to its end `e`: the lists
+/// are formed with that vector cleared, the pool is well formed, the vector
+/// holds whole watches, the offsets are ordered at even distances from its
+/// start, and every kept or unvisited watch is a long watch of `k`, with no
+/// clause twice.
+def scanning : Arena.arena → Watch.watches → ℕ → ℕ → ℕ → ℕ → prop where
+  scanning a w k j i e =
+    (let o = start_of w (longs k) in
+     watches_formed a (clear_at w (longs k)) ∧ well_formed w ∧ even (size_of w (longs k)) ∧
+     e = o + size_of w (longs k) ∧ o ≤ j ∧ j ≤ i ∧ i ≤ e ∧ even (j - o) ∧ even (i - o) ∧
+     (∀x. scanned o j i e x ⇒ long_watch a k (watch_word w (Suc x))) ∧
+     (∀x y. scanned o j i e x ⇒ scanned o j i e y ⇒
+        watch_word w (Suc x) = watch_word w (Suc y) ⇒ x = y))
+
+/// Formed watch lists are scanning the long vector of any literal from its
+/// start, with no watch kept yet.
+lemma scanning_start:
+  assumes formed: watches_formed a w
+    shows scanning a w k (start_of w (longs k)) (start_of w (longs k))
+      (start_of w (longs k) + size_of w (longs k))
+proof -
+  let ?v = longs k
+  let ?o = start_of w ?v
+  let ?e = ?o + size_of w ?v
+  have pool: well_formed w
+      and whole: ∀u. even (size_of w u)
+    using formed_pool[OF formed]
+    by auto
+  have even_size: even (size_of w ?v)
+    using whole
+    by blast
+  have low: ?o ≤ ?o
+    by simp
+  have bounded: ?o ≤ ?e
+    by omega
+  have ending: ?e = ?o + size_of w ?v
+    by simp
+  have watched: long_watch a k (watch_word w (Suc x)) if seen: scanned ?o ?o ?o ?e x for x
+  proof -
+    obtain m where placed: x = ?o + (m + m)
+        and within: Suc (m + m) < size_of w ?v
+        and read: watch_word w (Suc x) = clause_at w ?v m
+      by (rule scanned_watch[OF seen low bounded ending even_size])
+    show ?thesis
+      using formed_long[OF formed within] read
+      by simp
+  qed
+  have once: x = y
+      if seen_x: scanned ?o ?o ?o ?e x and seen_y: scanned ?o ?o ?o ?e y
+      and same: watch_word w (Suc x) = watch_word w (Suc y) for x y
+  proof -
+    obtain m where placed_x: x = ?o + (m + m)
+        and within_x: Suc (m + m) < size_of w ?v
+        and read_x: watch_word w (Suc x) = clause_at w ?v m
+      by (rule scanned_watch[OF seen_x low bounded ending even_size])
+    obtain n where placed_y: y = ?o + (n + n)
+        and within_y: Suc (n + n) < size_of w ?v
+        and read_y: watch_word w (Suc y) = clause_at w ?v n
+      by (rule scanned_watch[OF seen_y low bounded ending even_size])
+    have step: clause_at w ?v m = watch_word w (Suc y)
+      using read_x same
+      by simp
+    have clause_at w ?v m = clause_at w ?v n
+      using step read_y
+      by simp
+    then have m = n
+      by (rule formed_apart[OF formed within_x within_y])
+    then show ?thesis
+      using placed_x placed_y
+      by simp
+  qed
+  show ?thesis
+    using watches_formed_clear[OF formed] pool even_size bounded watched once
+    by (simp add: scanning.def)
+qed
+
+/// The watch at the visited offset of a scan is a long watch of the
+/// scanned literal, and the next watch starts within the vector.
+lemma scanning_visit:
+  assumes scan: scanning a w k j i e
+      and visiting: i < e
+    shows long_watch a k (watch_word w (Suc i)) ∧ i + 2 ≤ e ∧ j + 2 ≤ e
+proof -
+  let ?o = start_of w (longs k)
+  have facts: even (size_of w (longs k)) ∧ e = ?o + size_of w (longs k) ∧ ?o ≤ j ∧ j ≤ i ∧
+      even (i - ?o) ∧ (∀x. scanned ?o j i e x ⇒ long_watch a k (watch_word w (Suc x)))
+    using scan
+    by (simp add: scanning.def)
+  have seen: scanned ?o j i e i
+    using facts visiting
+    by (simp add: scanned.def)
+  obtain m where placed: i - ?o = m + m
+    using facts even_iff_double
+    by auto
+  obtain c where halves: size_of w (longs k) = c + c
+    using facts even_iff_double
+    by auto
+  have i + 2 ≤ e
+    using placed halves facts visiting
+    by omega
+  then show ?thesis
+    using facts seen
+    by auto
+qed
+
+/// Keeping a watch.
+section Keeping
+
+/// Keeping a watch at an offset inside the live entries of a vector of a
+/// well-formed pool writes its clause reference at the next offset, keeps
+/// every other word but the blocking literal's, and keeps the reads of
+/// every other vector.
+lemma keep_words:
+  assumes pool: well_formed w
+      and placed: j = start_of w v + (q + q)
+      and within: Suc (q + q) < size_of w v
+    shows watch_word (keep w j b r) (Suc j) = r ∧
+      (∀x. x ≠ j ⇒ x ≠ Suc j ⇒ watch_word (keep w j b r) x = watch_word w x) ∧
+      (∀u t. u ≠ v ⇒ get_at (keep w j b r) u t = get_at w u t)
+proof -
+  have storage: VectorLaws.well_formed (words w)
+    using pool
+    by (simp add: well_formed.def)
+  have inside: Suc j < Vector.size (words w)
+    using block_bounds[OF pool, of v] placed within
+    by omega
+  have written: VectorLaws.well_formed (words (set_watch_word w j b))
+    using storage
+    by (simp add: set_watch_word.def VectorLaws.well_formed_set)
+  have last: watch_word (keep w j b r) (Suc j) = r
+    using watch_word_set_same[OF written, of (Suc j) r] inside
+    by (simp add: keep.def)
+  have others: watch_word (keep w j b r) x = watch_word w x
+      if first: x ≠ j and second: x ≠ Suc j for x
+  proof -
+    have apart_first: j ≠ x
+        and apart_second: Suc j ≠ x
+      using first second
+      by auto
+    show ?thesis
+      using watch_word_set_other[OF apart_second, of (set_watch_word w j b) r]
+        watch_word_set_other[OF apart_first, of w b]
+      by (simp add: keep.def)
+  qed
+  have early: q + q < size_of w v
+    using within
+    by omega
+  have once: well_formed (set_at w v (q + q) b)
+    by (rule well_formed_set_at[OF pool])
+  have later: Suc (q + q) < size_of (set_at w v (q + q) b) v
+    using within
+    by simp
+  have reads: get_at (keep w j b r) u t = get_at w u t if other: u ≠ v for u t
+  proof -
+    have apart: u ≠ v ∨ t ≠ q + q
+        and apart_later: u ≠ v ∨ t ≠ Suc (q + q)
+      using other
+      by auto
+    show ?thesis
+      using keep_at[OF within, of b r] placed get_at_set_at_apart[OF once later apart_later, of r]
+        get_at_set_at_apart[OF pool early apart, of b]
+      by simp
+  qed
+  show ?thesis
+    using last others reads
+    by blast
+qed
+
+/// After the visited clause is written just after the kept offset `j` of a
+/// scan, with every other word but the blocking literal's there kept, an
+/// offset of the scan is either `j`, holding the visited clause, or an
+/// offset of the scan before other than the visited one, holding its old
+/// clause.
+lemma keep_read:
+  assumes written: watch_word w' (Suc j) = watch_word w (Suc i)
+      and others: ∀y. y ≠ j ⇒ y ≠ Suc j ⇒ watch_word w' y = watch_word w y
+      and aligned: even (j - o)
+      and low: o ≤ j
+      and order: j ≤ i
+      and seen: scanned o (j + 2) (i + 2) e y
+    shows (y = j ∧ watch_word w' (Suc y) = watch_word w (Suc i)) ∨
+      (y ≠ j ∧ watch_word w' (Suc y) = watch_word w (Suc y) ∧ scanned o j i e y ∧ y ≠ i)
+proof (cases (y = j))
+  case True
+  then show ?thesis
+    using written
+    by simp
+next
+  case False
+  have old: scanned o j i e y ∧ y ≠ i ∧ Suc y ≠ j ∧ y ≠ Suc j
+    using scanned_keep[OF seen aligned low order] False
+    by blast
+  have Suc y ≠ Suc j
+    using False
+    by simp
+  then have watch_word w' (Suc y) = watch_word w (Suc y)
+    using others old
+    by blast
+  then show ?thesis
+    using old False
+    by simp
+qed
+
+/// Writing the visited clause just after the kept offset `j` of a scan, and
+/// keeping every other word but the blocking literal's there, keeps every
+/// kept or unvisited watch a long watch of `k` with no clause twice.
+lemma scanned_keep_watches:
+  assumes written: watch_word w' (Suc j) = watch_word w (Suc i)
+      and others: ∀y. y ≠ j ⇒ y ≠ Suc j ⇒ watch_word w' y = watch_word w y
+      and aligned_j: even (j - o)
+      and aligned_i: even (i - o)
+      and low: o ≤ j
+      and order: j ≤ i
+      and visiting: i < e
+      and watched: ∀y. scanned o j i e y ⇒ long_watch a k (watch_word w (Suc y))
+      and once: ∀y z. scanned o j i e y ⇒ scanned o j i e z ⇒
+        watch_word w (Suc y) = watch_word w (Suc z) ⇒ y = z
+    shows (∀y. scanned o (j + 2) (i + 2) e y ⇒ long_watch a k (watch_word w' (Suc y))) ∧
+      (∀y z. scanned o (j + 2) (i + 2) e y ⇒ scanned o (j + 2) (i + 2) e z ⇒
+         watch_word w' (Suc y) = watch_word w' (Suc z) ⇒ y = z)
+proof -
+  have visited: scanned o j i e i
+    using aligned_i order visiting
+    by (simp add: scanned.def)
+  have long: long_watch a k (watch_word w' (Suc y)) if seen: scanned o (j + 2) (i + 2) e y for y
+    using keep_read[OF written others aligned_j low order seen] watched visited
+    by auto
+  have mixed: ⊥
+      if seen_y: scanned o (j + 2) (i + 2) e y and seen_z: scanned o (j + 2) (i + 2) e z
+      and kept_y: y = j and moved_z: z ≠ j
+      and same: watch_word w' (Suc y) = watch_word w' (Suc z) for y z
+  proof -
+    have old_z: watch_word w' (Suc z) = watch_word w (Suc z) ∧ scanned o j i e z ∧ z ≠ i
+      using keep_read[OF written others aligned_j low order seen_z] moved_z
+      by blast
+    have step: watch_word w (Suc i) = watch_word w' (Suc z)
+      using written kept_y same
+      by simp
+    have watch_word w (Suc i) = watch_word w (Suc z)
+      using step old_z
+      by simp
+    then have i = z
+      using once visited old_z
+      by blast
+    then show ⊥
+      using old_z
+      by simp
+  qed
+  have apart: y = z
+      if seen_y: scanned o (j + 2) (i + 2) e y and seen_z: scanned o (j + 2) (i + 2) e z
+      and same: watch_word w' (Suc y) = watch_word w' (Suc z) for y z
+  proof (cases (y = j))
+    case True
+    then show ?thesis
+      using mixed[OF seen_y seen_z True] same
+      by (cases (z = j); auto)
+  next
+    case False
+    note moved_y = False
+    have swapped: watch_word w' (Suc z) = watch_word w' (Suc y)
+      using same
+      by simp
+    show ?thesis
+    proof (cases (z = j))
+      case True
+      then show ?thesis
+        using mixed[OF seen_z seen_y True moved_y swapped]
+        by blast
+    next
+      case False
+      then show ?thesis
+        using keep_read[OF written others aligned_j low order seen_y]
+          keep_read[OF written others aligned_j low order seen_z] moved_y same once
+        by auto
+    qed
+  qed
+  show ?thesis
+    using long apart
+    by blast
+qed
+
+/// Keeping the visited watch at the kept offset of a scan keeps the watch
+/// lists formed with the scanned vector cleared.
+lemma keep_cleared:
+  assumes cleared: watches_formed a (clear_at w v)
+      and pool: well_formed w
+      and placed: j = start_of w v + (q + q)
+      and within: Suc (q + q) < size_of w v
+    shows watches_formed a (clear_at (keep w j b r) v)
+proof -
+  have reads: ∀u t. u ≠ v ⇒ get_at (keep w j b r) u t = get_at w u t
+    using keep_words[OF pool placed within, of b r]
+    by blast
+  have shape: well_formed (keep w j b r) ∧ size_of (keep w j b r) u = size_of w u for u
+    using keep_shape[OF pool, of j b r u]
+    by simp
+  have pool_kept: well_formed (clear_at (keep w j b r) v)
+    using well_formed_clear_at shape
+    by blast
+  have sizes: ∀u. size_of (clear_at (keep w j b r) v) u = size_of (clear_at w v) u
+    using shape
+    by (simp add: size_of_clear_at)
+  have same: get_at (clear_at (keep w j b r) v) u t = get_at (clear_at w v) u t for u t
+  proof (cases (u = v))
+    case True
+    then show ?thesis
+      by (simp add: get_at_clear_at)
+  next
+    case False
+    have (u == v) = False
+      using False
+      by simp
+    then show ?thesis
+      using reads False
+      by (simp add: get_at_clear_at)
+  qed
+  show ?thesis
+    using watches_formed_reads[OF cleared pool_kept sizes] same
+    by blast
+qed
+
+/// Shifting words inside the block of the scanned vector keeps the watch
+/// lists formed with that vector cleared.
+lemma shift_cleared:
+  assumes cleared: watches_formed a (clear_at w v)
+      and pool: well_formed w
+      and low: start_of w v ≤ j
+      and high: j + m ≤ start_of w v + capacity_of w v
+    shows watches_formed a (clear_at (shift m w i j) v)
+proof -
+  let ?w = shift m w i j
+  have shape: well_formed ?w ∧ size_of ?w u = size_of w u for u
+    using shift_shape[OF pool, of m i j u]
+    by simp
+  have pool_shifted: well_formed (clear_at ?w v)
+    using well_formed_clear_at shape
+    by blast
+  have sizes: ∀u. size_of (clear_at ?w v) u = size_of (clear_at w v) u
+    using shape
+    by (simp add: size_of_clear_at)
+  have same: get_at (clear_at ?w v) u t = get_at (clear_at w v) u t for u t
+  proof (cases (u = v))
+    case True
+    then show ?thesis
+      by (simp add: get_at_clear_at)
+  next
+    case False
+    have (u == v) = False
+      using False
+      by simp
+    then show ?thesis
+      using shift_reads[OF pool low high False, of i t]
+      by (simp add: get_at_clear_at)
+  qed
+  show ?thesis
+    using watches_formed_reads[OF cleared pool_shifted sizes] same
+    by blast
+qed
+
+/// Keeping the visited watch of a scan, with any blocking literal, in an
+/// arena with the same clauses keeps the lists scanning, with one more kept
+/// watch and the next watch to visit.
+lemma scanning_keep:
+  assumes scan: scanning a w k j i e
+      and visiting: i < e
+      and same: Headers.same_clauses a a'
+    shows scanning a' (keep w j b (watch_word w (Suc i))) k (j + 2) (i + 2) e
+proof -
+  let ?v = longs k
+  let ?o = start_of w ?v
+  let ?r = watch_word w (Suc i)
+  let ?w = keep w j b ?r
+  have cleared: watches_formed a (clear_at w ?v)
+      and pool: well_formed w
+      and whole: even (size_of w ?v)
+      and ending: e = ?o + size_of w ?v
+      and low: ?o ≤ j
+      and order: j ≤ i
+      and aligned_j: even (j - ?o)
+      and aligned_i: even (i - ?o)
+      and watched: ∀x. scanned ?o j i e x ⇒ long_watch a k (watch_word w (Suc x))
+      and once: ∀x y. scanned ?o j i e x ⇒ scanned ?o j i e y ⇒
+        watch_word w (Suc x) = watch_word w (Suc y) ⇒ x = y
+    using scan
+    by (auto simp: scanning.def)
+  have visit: long_watch a k ?r ∧ i + 2 ≤ e ∧ j + 2 ≤ e
+    by (rule scanning_visit[OF scan visiting])
+  have below_j: j < ?o + size_of w ?v
+    using visit ending
+    by omega
+  obtain q where placed: j = ?o + (q + q)
+      and within: Suc (q + q) < size_of w ?v
+    by (rule offset_watch[OF aligned_j low below_j whole])
+  have words: watch_word ?w (Suc j) = ?r ∧
+      (∀x. x ≠ j ⇒ x ≠ Suc j ⇒ watch_word ?w x = watch_word w x) ∧
+      (∀u t. u ≠ ?v ⇒ get_at ?w u t = get_at w u t)
+    by (rule keep_words[OF pool placed within])
+  have shape: well_formed ?w ∧ start_of ?w ?v = ?o ∧ size_of ?w u = size_of w u for u
+    using keep_shape[OF pool, of j b ?r u] keep_shape[OF pool, of j b ?r ?v]
+    by simp
+  have cleared_kept: watches_formed a (clear_at ?w ?v)
+    by (rule keep_cleared[OF cleared pool placed within])
+  have above: ?o ≤ i
+    using low order
+    by omega
+  have kept: (∀x. scanned ?o (j + 2) (i + 2) e x ⇒ long_watch a k (watch_word ?w (Suc x))) ∧
+      (∀x y. scanned ?o (j + 2) (i + 2) e x ⇒ scanned ?o (j + 2) (i + 2) e y ⇒
+         watch_word ?w (Suc x) = watch_word ?w (Suc y) ⇒ x = y)
+  proof -
+    have written: watch_word ?w (Suc j) = watch_word w (Suc i)
+        and others: ∀y. y ≠ j ⇒ y ≠ Suc j ⇒ watch_word ?w y = watch_word w y
+      using words
+      by auto
+    show ?thesis
+      by (rule scanned_keep_watches[OF written others aligned_j aligned_i low order visiting
+        watched once])
+  qed
+  have watched_kept: long_watch a' k (watch_word ?w (Suc x))
+      if seen: scanned ?o (j + 2) (i + 2) e x for x
+    using kept seen watch_same_clauses[OF same]
+    by blast
+  show ?thesis
+    using watches_formed_same_clauses[OF cleared_kept same] shape whole ending low order
+      aligned_step[OF aligned_j low] aligned_step[OF aligned_i above] visit watched_kept kept
+    by (simp add: scanning.def; omega)
+qed
+
+/// Moving a watch.
+section Moving watches
+
+/// Adding a watch to one vector of a well-formed pool keeps the words of
+/// the block of every other vector.
+lemma add_block_words:
+  assumes pool: well_formed w
+      and other: u ≠ v
+      and inside: in_block w u o
+    shows watch_word (add w v b r) o = watch_word w o
+proof -
+  let ?p = push_to w v b
+  have outside: ¬in_block w v o
+    by (rule blocks_apart[OF pool other inside])
+  have early: o < Vector.size (words w)
+    using inside block_bounds[OF pool, of u]
+    by (simp add: in_block.def; omega)
+  have first: Vector.get (words ?p) o = Vector.get (words w) o
+    by (rule words_push_to[OF pool early outside])
+  have pool_p: well_formed ?p
+    by (rule well_formed_push_to[OF pool])
+  have inside_p: in_block ?p u o
+    using inside push_to_others[OF other, of w b]
+    by (simp add: in_block.def)
+  have outside_p: ¬in_block ?p v o
+    by (rule blocks_apart[OF pool_p other inside_p])
+  have early_p: o < Vector.size (words ?p)
+    using inside_p block_bounds[OF pool_p, of u]
+    by (simp add: in_block.def; omega)
+  have Vector.get (words (push_to ?p v r)) o = Vector.get (words ?p) o
+    by (rule words_push_to[OF pool_p early_p outside_p])
+  then show ?thesis
+    using first
+    by (simp add: watch_word.def Watch.add.def)
+qed
+
+/// Moving a long watch of `k` on the clause at `r` from the cleared long
+/// vector of `k` to the long vector of a literal `f` that was not among the clause's first
+/// two literals but is afterwards keeps the lists formed with that vector
+/// cleared, in an arena that keeps the other clauses, when the clause has
+/// more than two literals and its first two literals other than `k` stay
+/// among its first two.
+lemma move_cleared:
+  assumes cleared: watches_formed a (clear_at w (longs k))
+      and pool: well_formed w
+      and others: keeps_others a a' r
+      and watch: long_watch a k r
+      and long_clause: 2 < Arena.size a r
+      and firsts: ∀m. m ≠ k ⇒ (Arena.literal a r 0 = m ∨ Arena.literal a r 1 = m) ⇒
+        (Arena.literal a' r 0 = m ∨ Arena.literal a' r 1 = m)
+      and fresh: Arena.literal a r 0 ≠ f ∧ Arena.literal a r 1 ≠ f
+      and watching: Arena.literal a' r 0 = f ∨ Arena.literal a' r 1 = f
+      and apart: f ≠ k
+    shows watches_formed a' (clear_at (add w (longs f) b r) (longs k))
+proof -
+  let ?c = clear_at w (longs k)
+  have listed: r ∈ Layout.references a
+      and live: ¬lift (Arena.garbage a r)
+    using watch
+    by (auto simp: long_watch.def)
+  have kept_r: r ∈ Layout.references a' ∧ Arena.size a' r = Arena.size a r ∧
+      Arena.garbage a' r = Arena.garbage a r
+    using keeps_others_clause[OF others listed]
+    by simp
+  have binary: ∀m t. Suc (t + t) < size_of ?c (binaries m) ⇒ clause_at ?c (binaries m) t = r ⇒
+      binary_watch a' m (blocker_at ?c (binaries m) t) r
+    using formed_binary[OF cleared] long_clause
+    by (auto simp: binary_watch.def)
+  have long_kept: long_watch a' m r
+      if within: Suc (t + t) < size_of ?c (longs m) and named: clause_at ?c (longs m) t = r for m t
+  proof -
+    have other: m ≠ k
+      using within size_of_clear_at[of w (longs k) (longs k)]
+      by (cases (m = k); simp)
+    have long_watch a m r
+      using formed_long[OF cleared within] named
+      by simp
+    then show ?thesis
+      using firsts other kept_r
+      by (auto simp: long_watch.def)
+  qed
+  have cleared': watches_formed a' ?c
+    using watches_formed_keeps_others[OF cleared others binary] long_kept
+    by blast
+  have watch_f: long_watch a' f r
+    using kept_r listed live long_clause watching
+    by (simp add: long_watch.def; omega)
+  have fresh': ∀t. Suc (t + t) < size_of ?c (longs f) ⇒ clause_at ?c (longs f) t ≠ r
+    using formed_long[OF cleared] fresh
+    by (auto simp: long_watch.def)
+  have added: watches_formed a' (add ?c (longs f) b r)
+    by (rule watches_formed_add_long[OF cleared' watch_f fresh'])
+  have vectors: longs k ≠ longs f
+    using apart vectors_apart[of k f]
+    by auto
+  have pool_c: well_formed (clear_at (add w (longs f) b r) (longs k))
+    by (rule well_formed_clear_at[OF well_formed_add[OF pool]])
+  show ?thesis
+    using watches_formed_reads[OF added pool_c] add_clear_reads[OF pool vectors, of b r]
+    by blast
+qed
+
+/// Adding a watch to a vector other than the scanned one keeps the clause
+/// words of the kept and unvisited watches of a scan.
+lemma move_words:
+  assumes pool: well_formed w
+      and other: longs k ≠ v
+      and whole: even (size_of w (longs k))
+      and ending: e = start_of w (longs k) + size_of w (longs k)
+      and low: start_of w (longs k) ≤ j
+      and order: j ≤ i
+      and bounded: i ≤ e
+      and seen: scanned (start_of w (longs k)) j i e x
+    shows watch_word (add w v b r) (Suc x) = watch_word w (Suc x)
+proof -
+  let ?o = start_of w (longs k)
+  have even_x: even (x - ?o)
+      and above: ?o ≤ x
+      and below: x < e
+    using seen low order bounded
+    by (auto simp: scanned.def; omega)
+  have aligned_e: even (e - ?o)
+    using whole ending
+    by simp
+  have after: ?o ≤ e
+    using ending
+    by omega
+  have Suc x ≠ e
+    by (rule aligned_apart[OF even_x aligned_e above after])
+  then have inside: in_block w (longs k) (Suc x)
+    using above below ending block_bounds[OF pool, of (longs k)]
+    by (simp add: in_block.def; omega)
+  show ?thesis
+    by (rule add_block_words[OF pool other inside])
+qed
+
+/// Moving the visited watch of a scan of the long vector of `k`, on the
+/// clause at `r`, to the long vector of a literal `f` of the clause keeps the
+/// lists scanning, with the next watch to visit, in an arena that keeps the
+/// other clauses, when the clause has more than two literals, its first two
+/// literals other than `k` stay among its first two, and `f`, not among
+/// them before, is afterwards.
+lemma scanning_move:
+  assumes scan: scanning a w k j i e
+      and visiting: i < e
+      and named: watch_word w (Suc i) = r
+      and others: keeps_others a a' r
+      and long_clause: 2 < Arena.size a r
+      and firsts: ∀m. m ≠ k ⇒ (Arena.literal a r 0 = m ∨ Arena.literal a r 1 = m) ⇒
+        (Arena.literal a' r 0 = m ∨ Arena.literal a' r 1 = m)
+      and fresh: Arena.literal a r 0 ≠ f ∧ Arena.literal a r 1 ≠ f
+      and watching: Arena.literal a' r 0 = f ∨ Arena.literal a' r 1 = f
+      and apart: f ≠ k
+    shows scanning a' (add w (longs f) b r) k j (i + 2) e
+proof -
+  let ?v = longs k
+  let ?o = start_of w ?v
+  let ?w = add w (longs f) b r
+  have cleared: watches_formed a (clear_at w ?v)
+      and pool: well_formed w
+      and whole: even (size_of w ?v)
+      and ending: e = ?o + size_of w ?v
+      and low: ?o ≤ j
+      and order: j ≤ i
+      and bounded: i ≤ e
+      and aligned_j: even (j - ?o)
+      and aligned_i: even (i - ?o)
+      and watched: ∀x. scanned ?o j i e x ⇒ long_watch a k (watch_word w (Suc x))
+      and once: ∀x y. scanned ?o j i e x ⇒ scanned ?o j i e y ⇒
+        watch_word w (Suc x) = watch_word w (Suc y) ⇒ x = y
+    using scan
+    by (simp add: scanning.def)
+  have watch: long_watch a k r
+      and steps: i + 2 ≤ e ∧ j + 2 ≤ e
+    using scanning_visit[OF scan visiting] named
+    by auto
+  have cleared_moved: watches_formed a' (clear_at ?w ?v)
+    by (rule move_cleared[OF cleared pool others watch long_clause firsts fresh watching apart])
+  have other: ?v ≠ longs f
+    using apart vectors_apart[of k f]
+    by auto
+  have shape: start_of ?w ?v = ?o ∧ size_of ?w ?v = size_of w ?v ∧ well_formed ?w
+    using push_to_others[OF other, of w b] push_to_others[OF other, of (push_to w (longs f) b) r]
+      add_size_other[OF other, of w b r] well_formed_add[OF pool]
+    by (simp add: Watch.add.def)
+  have visited: scanned ?o j i e i
+    using aligned_i order visiting
+    by (simp add: scanned.def)
+  have old: scanned ?o j i e x ∧ x ≠ i ∧ watch_word ?w (Suc x) = watch_word w (Suc x)
+      if seen: scanned ?o j (i + 2) e x for x
+    using scanned_skip[OF seen order]
+      move_words[OF pool other whole ending low order bounded, of x b r]
+    by auto
+  have watched_moved: long_watch a' k (watch_word ?w (Suc x))
+      if seen: scanned ?o j (i + 2) e x for x
+  proof -
+    have apart_r: watch_word w (Suc x) ≠ r
+      using once old[OF seen] visited named
+      by blast
+    show ?thesis
+      using watch_keeps_others[OF others apart_r] watched old[OF seen]
+      by auto
+  qed
+  have once_moved: x = y
+      if seen_x: scanned ?o j (i + 2) e x and seen_y: scanned ?o j (i + 2) e y
+      and same: watch_word ?w (Suc x) = watch_word ?w (Suc y) for x y
+  proof -
+    have watch_word w (Suc x) = watch_word w (Suc y)
+      using old[OF seen_x] old[OF seen_y] same
+      by simp
+    then show ?thesis
+      using once old[OF seen_x] old[OF seen_y]
+      by blast
+  qed
+  have above: ?o ≤ i
+    using low order
+    by omega
+  show ?thesis
+    using cleared_moved shape whole ending low order aligned_j aligned_step[OF aligned_i above]
+      steps watched_moved once_moved
+    by (simp add: scanning.def; omega)
+qed
+
+/// Finishing a scan.
+section Finishing
+
+/// Once every watch of a scan has been visited, truncating the vector to
+/// the kept watches forms the watch lists.
+lemma scanning_finish:
+  assumes scan: scanning a w k j e e
+    shows watches_formed a (truncate_to w (longs k) (j - start_of w (longs k)))
+proof -
+  let ?v = longs k
+  let ?o = start_of w ?v
+  let ?x = truncate_to w ?v (j - ?o)
+  have cleared: watches_formed a (clear_at w ?v)
+      and pool: well_formed w
+      and whole: even (size_of w ?v)
+      and ending: e = ?o + size_of w ?v
+      and low: ?o ≤ j
+      and order: j ≤ e
+      and aligned_j: even (j - ?o)
+      and watched: ∀x. scanned ?o j e e x ⇒ long_watch a k (watch_word w (Suc x))
+      and once: ∀x y. scanned ?o j e e x ⇒ scanned ?o j e e y ⇒
+        watch_word w (Suc x) = watch_word w (Suc y) ⇒ x = y
+    using scan
+    by (simp add: scanning.def)
+  have pool_x: well_formed ?x
+    by (rule well_formed_truncate_to[OF pool])
+  have sized: size_of ?x ?v = j - ?o
+    using size_of_truncate_to[of w ?v (j - ?o) ?v] ending order low
+    by (cases (j - ?o <? size_of w ?v); simp; omega)
+  have cleared_x: watches_formed a (clear_at ?x ?v)
+    by (rule watches_formed_clear_truncate[OF cleared pool])
+  have read: scanned ?o j e e (?o + (m + m)) ∧
+      clause_at ?x ?v m = watch_word w (Suc (?o + (m + m)))
+      if within: Suc (m + m) < size_of ?x ?v for m
+  proof -
+    have early: Suc (m + m) < size_of w ?v
+      using within sized ending order
+      by omega
+    have (j - ?o ≤? Suc (m + m)) = False
+      using within sized
+      by simp
+    then have get_at ?x ?v (Suc (m + m)) = get_at w ?v (Suc (m + m))
+      using get_at_truncate_to[of w ?v (j - ?o) ?v (Suc (m + m))]
+      by simp
+    then have clause_at ?x ?v m = watch_word w (Suc (?o + (m + m)))
+      using watch_words[OF early]
+      by (simp add: clause_at.def)
+    then show ?thesis
+      using within sized
+      by (simp add: scanned.def; omega)
+  qed
+  have whole_x: even (size_of ?x ?v)
+    using sized aligned_j
+    by simp
+  have watched_x: long_watch a k (clause_at ?x ?v m) if within: Suc (m + m) < size_of ?x ?v for m
+  proof -
+    have long_watch a k (watch_word w (Suc (?o + (m + m))))
+      using read[OF within] watched
+      by blast
+    then show ?thesis
+      using read[OF within]
+      by simp
+  qed
+  have once_x: m = n
+      if first: Suc (m + m) < size_of ?x ?v and second: Suc (n + n) < size_of ?x ?v
+      and same: clause_at ?x ?v m = clause_at ?x ?v n for m n
+  proof -
+    have words: watch_word w (Suc (?o + (m + m))) = watch_word w (Suc (?o + (n + n)))
+      using read[OF first] read[OF second] same
+      by simp
+    have ?o + (m + m) = ?o + (n + n)
+      using once read[OF first] read[OF second] words
+      by blast
+    then show ?thesis
+      by omega
+  qed
+  show ?thesis
+    using watches_formed_restore[OF cleared_x pool_x whole_x] watched_x once_x
+    by blast
+qed
+
+/// Offsets at even distances from `o` leave the kept offset after the
+/// watches still to visit move down at an even distance too.
+lemma aligned_shift:
+  assumes aligned_j: even (j - o)
+      and aligned_i: even (i - o)
+      and aligned_e: even (e - o)
+      and low: o ≤ j
+      and order: j ≤ i
+      and inner: i ≤ e
+    shows even (j + (e - i) - o)
+proof -
+  obtain q where double_j: j - o = q + q
+    using aligned_j even_iff_double
+    by auto
+  obtain r where double_i: i - o = r + r
+    using aligned_i even_iff_double
+    by auto
+  obtain t where double_e: e - o = t + t
+    using aligned_e even_iff_double
+    by auto
+  have j + (e - i) - o = (q + t - r) + (q + t - r)
+    using double_j double_i double_e low order inner
+    by omega
+  then show ?thesis
+    using even_iff_double
+    by blast
+qed
+
+/// After the watches still to visit move down to the kept offset `j`, the
+/// clause word at an offset of the scan is that at the offset of the scan
+/// before it came from: itself below `j`, and the offset as far above `i`
+/// as it lies above `j` otherwise.
+lemma scanning_shift_read:
+  assumes scan: scanning a w k j i e
+      and seen: scanned (start_of w (longs k)) (j + (e - i)) e e x
+    shows ∃z. scanned (start_of w (longs k)) j i e z ∧
+      watch_word (shift (e - i) w i j) (Suc x) = watch_word w (Suc z) ∧
+      (x < j ⇒ z = x) ∧ (j ≤ x ⇒ z = x - j + i)
+proof -
+  let ?v = longs k
+  let ?o = start_of w ?v
+  let ?m = e - i
+  let ?w = shift ?m w i j
+  have pool: well_formed w
+      and whole: even (size_of w ?v)
+      and ending: e = ?o + size_of w ?v
+      and low: ?o ≤ j
+      and order: j ≤ i
+      and inner: i ≤ e
+      and aligned_j: even (j - ?o)
+      and aligned_i: even (i - ?o)
+    using scan
+    by (simp add: scanning.def)
+  have aligned_e: even (e - ?o)
+    using whole ending
+    by simp
+  have storage: VectorLaws.well_formed (words w)
+    using pool
+    by (simp add: well_formed.def)
+  have fits: i + ?m ≤ Vector.size (words w)
+    using block_bounds[OF pool, of ?v] ending inner
+    by omega
+  have (Suc x < j ∧ scanned ?o j i e x) ∨
+      (j ≤ x ∧ Suc x < j + ?m ∧ scanned ?o j i e (x - j + i))
+    by (rule scanned_shift[OF seen aligned_j aligned_i aligned_e low order])
+  then show ?thesis
+  proof
+    assume kept: Suc x < j ∧ scanned ?o j i e x
+    have word: watch_word ?w (Suc x) = watch_word w (Suc x)
+      using kept shift_kept[of (Suc x) j ?m w i]
+      by simp
+    have early: ¬j ≤ x
+      using kept
+      by omega
+    show ?thesis
+      using kept word early
+      by blast
+  next
+    assume moved: j ≤ x ∧ Suc x < j + ?m ∧ scanned ?o j i e (x - j + i)
+    have up: j ≤ Suc x
+        and index: Suc x - j + i = Suc (x - j + i)
+      using moved
+      by omega
+    have word: watch_word ?w (Suc x) = watch_word w (Suc (x - j + i))
+      using moved up index shift_moved[OF storage order fits, of (Suc x)]
+      by simp
+    have late: ¬x < j
+      using moved
+      by omega
+    show ?thesis
+      using moved word late
+      by blast
+  qed
+qed
+
+/// Moving the watches still to visit down after those kept keeps the lists
+/// scanning, with every watch visited: each kept watch stays, and each
+/// watch still to visit moves as far above `j` as it lay above `i`.
+lemma scanning_shift:
+  assumes scan: scanning a w k j i e
+    shows scanning a (shift (e - i) w i j) k (j + (e - i)) e e
+proof -
+  let ?v = longs k
+  let ?o = start_of w ?v
+  let ?m = e - i
+  let ?w = shift ?m w i j
+  have cleared: watches_formed a (clear_at w ?v)
+      and pool: well_formed w
+      and whole: even (size_of w ?v)
+      and ending: e = ?o + size_of w ?v
+      and low: ?o ≤ j
+      and order: j ≤ i
+      and inner: i ≤ e
+      and aligned_j: even (j - ?o)
+      and aligned_i: even (i - ?o)
+      and watched: ∀x. scanned ?o j i e x ⇒ long_watch a k (watch_word w (Suc x))
+      and once: ∀x y. scanned ?o j i e x ⇒ scanned ?o j i e y ⇒
+        watch_word w (Suc x) = watch_word w (Suc y) ⇒ x = y
+    using scan
+    by (simp add: scanning.def)
+  have shape: well_formed ?w ∧ start_of ?w ?v = ?o ∧ size_of ?w ?v = size_of w ?v
+    using shift_shape[OF pool, of ?m i j ?v]
+    by simp
+  have high: j + ?m ≤ ?o + capacity_of w ?v
+    using block_bounds[OF pool, of ?v] ending order inner
+    by omega
+  have cleared_w: watches_formed a (clear_at ?w ?v)
+    by (rule shift_cleared[OF cleared pool low high])
+  have aligned_e: even (e - ?o)
+    using whole ending
+    by simp
+  have watched_w: long_watch a k (watch_word ?w (Suc x))
+      if seen: scanned ?o (j + ?m) e e x for x
+    using scanning_shift_read[OF scan seen] watched
+    by auto
+  have once_w: x = y
+      if seen_x: scanned ?o (j + ?m) e e x and seen_y: scanned ?o (j + ?m) e e y
+      and same: watch_word ?w (Suc x) = watch_word ?w (Suc y) for x y
+  proof -
+    obtain z where source: scanned ?o j i e z
+        and word: watch_word ?w (Suc x) = watch_word w (Suc z)
+        and below: x < j ⇒ z = x
+        and above: j ≤ x ⇒ z = x - j + i
+      using scanning_shift_read[OF scan seen_x]
+      by blast
+    obtain z' where source': scanned ?o j i e z'
+        and word': watch_word ?w (Suc y) = watch_word w (Suc z')
+        and below': y < j ⇒ z' = y
+        and above': j ≤ y ⇒ z' = y - j + i
+      using scanning_shift_read[OF scan seen_y]
+      by blast
+    have z = z'
+      using once source source' word word' same
+      by auto
+    then show ?thesis
+      using below above below' above' order
+      by (cases (x < j); cases (y < j); simp; omega)
+  qed
+  have arranged: ?o ≤ j + ?m ∧ j + ?m ≤ e
+    using low order inner
+    by omega
+  show ?thesis
+    using cleared_w shape whole ending arranged aligned_e watched_w once_w
+      aligned_shift[OF aligned_j aligned_i aligned_e low order inner]
+    by (simp add: scanning.def)
+qed
+
+/// Finishing a scan by moving the watches still to visit down after those
+/// kept, and truncating the vector to them, forms the watch lists.
+lemma scanning_shift_finish:
+  assumes scan: scanning a w k j i e
+    shows watches_formed a
+      (truncate_to (shift (e - i) w i j) (longs k) (j + (e - i) - start_of w (longs k)))
+proof -
+  have pool: well_formed w
+    using scan
+    by (simp add: scanning.def)
+  have started: start_of (shift (e - i) w i j) (longs k) = start_of w (longs k)
+    using shift_shape[OF pool, of (e - i) i j (longs k)]
+    by simp
+  show ?thesis
+    using scanning_finish[OF scanning_shift[OF scan]] started
+    by simp
+qed

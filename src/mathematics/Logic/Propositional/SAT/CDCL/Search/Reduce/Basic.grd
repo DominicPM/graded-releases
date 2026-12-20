@@ -1,0 +1,176 @@
+/// Reduction of the learned clauses of the CDCL engine.
+///
+/// Learned clauses accumulate with every conflict, and most are never used
+/// again. A reduction, due every few hundred conflicts with intervals that
+/// grow linearly, deletes most of the learned clauses that are unlikely to
+/// help, in three tiers by glue as in CaDiCaL and Kissat:
+///
+/// - clauses of glue at most `core_glue` are kept for ever;
+/// - a clause used in conflict analysis since the last reduction survives
+///   it, and its recent-use count drops by one; analysis gives clauses of
+///   glue at most `tier_glue` a count of two and others one, so the middle
+///   tier survives two reductions without use;
+/// - of the remaining learned clauses, those that are not the reason of an
+///   assigned literal are candidates, and the fraction `reduce_fraction`
+///   of them with the highest glue is deleted.
+///
+/// The hyper-binary resolvents that probing kept, marked
+/// [hyper][`Logic.Propositional.SAT.CDCL.Arena.Basic.hyper`], stand apart,
+/// as in CaDiCaL: whatever their glue, each one that analysis has not used
+/// since the last reduction and that is not the reason of an assigned
+/// literal is deleted ([`useless_hyper`]).
+///
+/// The candidates are counted by glue ([`survey`]), the counts give the
+/// glue at which deletion stops and how many clauses of that glue go
+/// ([`cutoff`]), and a second pass deletes them ([`prune`]), so a reduction
+/// takes time linear in the arena without sorting. Original clauses and
+/// lemmas are never deleted here. The deletions are logged in one record,
+/// and the arena is collected at once
+/// ([`theory@Logic.Propositional.SAT.CDCL.Search.Collect.Basic`]), since
+/// the watch lists still name the deleted clauses. The trail is unchanged:
+/// no reason is deleted.
+theory Logic.Propositional.SAT.CDCL.Search.Reduce.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Search.Collect.Basic
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Order.Linear
+
+/// The schedule and the candidates of a reduction.
+section Candidates
+
+/// Whether a reduction is due.
+def reduce_due : solver τ γ → bool where
+  reduce_due s = reduce_at (schedule s) ≤? conflicts (counts s)
+
+/// The number of glue counts; greater glues share the last.
+def glue_buckets : ℕ where
+  glue_buckets = 32
+
+/// The glue count a clause of glue `g` is counted under.
+def bucket : ℕ → ℕ where
+  bucket g = minimum g (glue_buckets - 1)
+
+/// Whether the clause at `r` is the reason of literal `l`: the literal is
+/// true and its variable's reason is the clause.
+def reason_for : Array.array truth → Array.array ℕ → ℕ → ℕ → bool where
+  reason_for values reasons r l =
+    (Maybe.default Unassigned (Array.get values l) == Holds) &&
+      (Maybe.default 0 (Array.get reasons (variable l)) == r)
+
+/// Whether the clause at `r` is the reason of one of its two watched
+/// literals, which propagation keeps first; such a clause is locked.
+def locked : Array.array truth → Array.array ℕ → Arena.arena → ℕ → bool where
+  locked values reasons a r =
+    (let first = Arena.literal a r 0 in
+     let second = Arena.literal a r 1 in
+     reason_for values reasons r first || reason_for values reasons r second)
+
+/// Whether the clause at `r` is a candidate: learned, live, not a kept
+/// hyper-binary resolvent, of glue above the core bound, unused since the
+/// last reduction and not locked.
+def candidate : Array.array truth → Array.array ℕ → Arena.arena → ℕ → ℕ → bool where
+  candidate values reasons a core r =
+    Arena.redundant a r && notb (Arena.garbage a r) && notb (Arena.hyper a r) &&
+      (core <? Arena.glue a r) && (Arena.used a r == 0) && notb (locked values reasons a r)
+
+/// Whether the clause at `r` is a hyper-binary resolvent kept by probing
+/// that goes at this reduction: learned, live, unused since the last
+/// reduction and not locked.
+def useless_hyper : Array.array truth → Array.array ℕ → Arena.arena → ℕ → bool where
+  useless_hyper values reasons a r =
+    Arena.redundant a r && notb (Arena.garbage a r) && Arena.hyper a r &&
+      (Arena.used a r == 0) && notb (locked values reasons a r)
+
+/// Count the candidates among the clauses from `r` on, at most `k` of them,
+/// by glue.
+fun survey : ℕ → Array.array truth → Array.array ℕ → Arena.arena → ℕ → ℕ → Array.array ℕ →
+    Array.array ℕ where
+  survey Zero values reasons a core r histogram = histogram |
+  survey (Suc k) values reasons a core r histogram =
+    (if Arena.limit a ≤? r then histogram
+     else
+       (let following = Arena.next a r in
+        if candidate values reasons a core r then
+          (let b = bucket (Arena.glue a r) in
+           let c = Maybe.default 0 (Array.get histogram b) in
+           survey k values reasons a core following (Array.set histogram b (Suc c)))
+        else survey k values reasons a core following histogram))
+
+/// From glue count `b` down, find where deleting `quota` more clauses stops:
+/// the glue count and the number of its clauses to delete.
+fun cutoff : ℕ → Array.array ℕ → ℕ → ℕ → ℕ × ℕ where
+  cutoff Zero histogram b quota = (0, quota) |
+  cutoff (Suc k) histogram b quota =
+    (let c = Maybe.default 0 (Array.get histogram b) in
+     if quota ≤? c then (b, quota)
+     else if b == 0 then (0, c) else cutoff k histogram (b - 1) (quota - c))
+
+/// Deleting the chosen clauses.
+section Pruning
+
+/// Visit the clauses from `r` on, at most `k` of them: lower the recent-use
+/// count of the used learned clauses, delete the useless hyper-binary
+/// resolvents, and delete the candidates above glue count `g`, and `quota`
+/// of those at it. The result is the arena and the identifiers of the
+/// deleted clauses before `ids`.
+fun prune : ℕ → Array.array truth → Array.array ℕ → Arena.arena → ℕ → ℕ → ℕ → ℕ → list ℕ →
+    Arena.arena × list ℕ where
+  prune Zero values reasons a core g quota r ids = (a, ids) |
+  prune (Suc k) values reasons a core g quota r ids =
+    (if Arena.limit a ≤? r then (a, ids)
+     else
+       (let following = Arena.next a r in
+        let u = Arena.used a r in
+        if Arena.redundant a r && notb (Arena.garbage a r) && (0 <? u) then
+          prune k values reasons (Arena.set_used a r (u - 1)) core g quota following ids
+        else if useless_hyper values reasons a r then
+          (let i = Arena.identifier a r in
+           prune k values reasons (Arena.mark_garbage a r) core g quota following (i # ids))
+        else if candidate values reasons a core r then
+          (let b = bucket (Arena.glue a r) in
+           let i = Arena.identifier a r in
+           if g <? b then
+             prune k values reasons (Arena.mark_garbage a r) core g quota following (i # ids)
+           else if (b == g) && (0 <? quota) then
+             prune k values reasons (Arena.mark_garbage a r) core g (quota - 1) following (i # ids)
+           else prune k values reasons a core g quota following ids)
+        else prune k values reasons a core g quota following ids))
+
+/// Reduce the learned clauses, log the deletions, collect the arena and
+/// schedule the next reduction.
+def reduce : solver τ γ → solver τ γ where
+  reduce s =
+    (let o = parameters s in
+     let core = core_glue o in
+     let a = arena s in
+     let n = Arena.limit a in
+     let histogram =
+       survey n (values s) (reasons s) a core Arena.first (Array.make glue_buckets 0) in
+     let total = Array.fold (λx y. x + y) 0 histogram in
+     let quota = (total ⋅ reduce_fraction o) div 100 in
+     let (g, partial) = cutoff glue_buckets histogram (glue_buckets - 1) quota in
+     let (pruned, ids) =
+       prune n (values s) (reasons s) (arena s) core g partial Arena.first [] in
+     let s1 = with_arena pruned s in
+     let s2 = with_log (Proof.add_deletion (log s1) ids) s1 in
+     let s3 = collect s2 in
+     let c = counts s3 in
+     let k = Suc (reductions c) in
+     let s4 = with_counts (with_reductions k c) s3 in
+     let next = conflicts c + reduce_interval o ⋅ Suc k in
+     with_schedule (with_reduce_at next (schedule s4)) s4)

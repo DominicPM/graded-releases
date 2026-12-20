@@ -1,0 +1,173 @@
+/// The variable-move-to-front decision queue of the focused search mode.
+///
+/// Variable move-to-front (VMTF; Ryan, 2004, and Biere and Fröhlich, *Evaluating
+/// CDCL variable scoring schemes*, 2015) keeps the variables in a doubly linked
+/// list ordered by when they were last *bumped*: conflict analysis moves every
+/// variable it meets to the end, and decisions take the most recently bumped
+/// variable that is still unassigned. Each bump gives the variable a new
+/// stamp. A variable added during the search joins the front of the list
+/// unstamped, with stamp `0`, so that it is decided after every variable
+/// already there: the unstamped variables come first, the later added
+/// nearer the front, and the bumped ones follow in the order of their
+/// stamps.
+///
+/// Searching from the end each time would revisit the assigned tail again and
+/// again. As in CaDiCaL, the queue keeps a [`search`] cursor such that every
+/// variable after it is assigned or inactive: a decision walks backwards from
+/// the cursor and leaves it at the variable found, unassigning a variable
+/// moves the cursor to it when it lies later in the list, and bumping an
+/// unassigned variable moves the cursor to the end. An added variable lies
+/// before the cursor, which stays where it is unless no variable was free. A
+/// decision therefore costs amortised constant time per assignment.
+///
+/// Links and cursors are optional variables encoded as naturals by
+/// `Data.Codec.OptionalNatural`: `0` is none and `v + 1` is variable `v`, so
+/// the arrays hold immediates. The walk is bounded by the number of
+/// variables, so a malformed list ends it rather than looping.
+theory Logic.Propositional.SAT.CDCL.Decide.Queue where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Order.Linear
+
+section Queue
+
+/// The decision queue over the variables `0`, …, `n - 1`.
+structure queue = Queue
+  /// The code of each variable's predecessor in the list.
+  previous : Array.array ℕ,
+  /// The code of each variable's successor in the list.
+  following : Array.array ℕ,
+  /// The stamp of each variable's last bump; `0` for a variable added and
+  /// not bumped since.
+  stamps : Array.array ℕ,
+  /// The code of the first variable in the list.
+  first : ℕ,
+  /// The code of the last variable in the list: the most recently bumped
+  /// one, if any has been bumped.
+  last : ℕ,
+  /// The code of the variable from which decisions search backwards; every
+  /// variable after it is assigned or inactive.
+  search : ℕ,
+  /// The latest stamp given.
+  stamp : ℕ
+
+/// The entry of a natural array at an index, `0` outside it.
+def entry : Array.array ℕ → ℕ → ℕ where
+  entry table i = Maybe.default 0 (Array.get table i)
+
+/// The queue of `n` variables in index order, each stamped with its code, so
+/// that the last variable is decided first.
+def make : ℕ → queue where
+  make n =
+    Queue (Array.Array [v | v ← [0 ..< n]])
+      (Array.Array [(if Suc v == n then 0 else v + 2) | v ← [0 ..< n]])
+      (Array.Array [Suc v | v ← [0 ..< n]]) (if n == 0 then 0 else 1) n n n
+
+/// The stamp of variable `v`.
+def stamp_of : queue → ℕ → ℕ where
+  stamp_of q v = entry (stamps q) v
+
+section Moving variables
+
+/// Remove variable `v` from the list.
+def unlink : queue → ℕ → queue where
+  unlink q v =
+    (let p = entry (previous q) v in
+     let s = entry (following q) v in
+     let q' =
+       (if p == 0 then with_first s q
+        else with_following (Array.set (following q) (p - 1) s) q) in
+     if s == 0 then with_last p q' else with_previous (Array.set (previous q') (s - 1) p) q')
+
+/// Put variable `v`, not in the list, at its end with a new stamp.
+def append : queue → ℕ → queue where
+  append q v =
+    (let l = last q in
+     let t = Suc (stamp q) in
+     let q' =
+       (if l == 0 then with_first (Suc v) q
+        else with_following (Array.set (following q) (l - 1) (Suc v)) q) in
+     Queue (Array.set (previous q') v l) (Array.set (following q') v 0) (Array.set (stamps q') v t)
+       (first q') (Suc v) (search q') t)
+
+/// Move variable `v` to the end of the list. A bumped variable that is
+/// unassigned becomes the search cursor; the most recent variable stays.
+def bump : queue → ℕ → bool → queue where
+  bump q v unassigned =
+    (if last q == Suc v then q
+     else
+       (let q' = append (unlink q v) v in
+        if unassigned then with_search (Suc v) q' else q'))
+
+/// Whether variable `v` lies later in the list than variable `u`: `v` was
+/// bumped later, or neither has been bumped since it was added and `v`,
+/// added earlier, lies further from the front.
+def later : queue → ℕ → ℕ → bool where
+  later q u v =
+    (let su = stamp_of q u in
+     let sv = stamp_of q v in
+     (su <? sv) || ((su == 0) && (sv == 0) && (v <? u)))
+
+/// Restore the cursor invariant after variable `v` becomes unassigned: the
+/// cursor moves to `v` when `v` lies later.
+def unassigned : queue → ℕ → queue where
+  unassigned q v =
+    (let c = search q in
+     if c == 0 then with_search (Suc v) q
+     else if later q (c - 1) v then with_search (Suc v) q
+     else q)
+
+section Decisions
+
+/// Whether variable `v` may be decided: both its literals are unassigned
+/// under the literal values and it is active.
+def free : Array.array truth → Array.array bool → ℕ → bool where
+  free values active v =
+    (Maybe.default Fails (Array.get values (positive v)) == Unassigned) &&
+      Maybe.default False (Array.get active v)
+
+/// Walk backwards from the variable coded `c` to the first free variable, for
+/// at most `remaining` steps; `0` when there is none.
+fun walk : ℕ → queue → Array.array truth → Array.array bool → ℕ → ℕ where
+  walk Zero q values active c = 0 |
+  walk (Suc remaining) q values active c =
+    (if c == 0 then 0
+     else if free values active (c - 1) then c
+     else (let p = entry (previous q) (c - 1) in walk remaining q values active p))
+
+/// The code of the free variable latest in the list, the most recently
+/// bumped one if any is, `0` when every variable in the list is assigned or
+/// inactive, with the cursor moved to it.
+def candidate : queue → Array.array truth → Array.array bool → queue × ℕ where
+  candidate q values active =
+    (let n = Array.length (stamps q) in
+     let s = search q in
+     let c = walk n q values active s in
+     (with_search c q, c))
+
+section Growth
+
+/// Add the variable numbered by the current count at the front of the list,
+/// unstamped. It lies before the cursor, which stays where it is, unless no
+/// variable was free, when the new variable becomes the cursor; either way,
+/// every variable after the cursor stays assigned or inactive.
+def extend : queue → queue where
+  extend q =
+    (let n = Array.length (stamps q) in
+     let f = first q in
+     let previous' = Array.push (previous q) 0 in
+     Queue (if f == 0 then previous' else Array.set previous' (f - 1) (Suc n))
+       (Array.push (following q) f) (Array.push (stamps q) 0) (Suc n)
+       (if last q == 0 then Suc n else last q) (if search q == 0 then Suc n else search q)
+       (stamp q))

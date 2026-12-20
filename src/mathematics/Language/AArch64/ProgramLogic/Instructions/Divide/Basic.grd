@@ -1,0 +1,447 @@
+/// UDIV and SDIV on the Sail-generated Arm specification.
+///
+/// UDIV and SDIV read the dividend `X[n]` and the divisor `X[m]` and write to
+/// `X[d]` their quotient rounded towards zero: the unsigned word quotient
+/// `first div second` for UDIV and the signed quotient
+/// `signed_divide first second` for SDIV ([`theory@Data.Word.Division`]).
+/// A zero divisor gives zero, and the most negative word divided by minus one
+/// wraps to itself. The specification reads the operands as integers by
+/// `asl_int`, divides them as rationals and rounds the quotient towards zero
+/// with `round_towards_zero`; [`round_towards_zero_quotient`] identifies that
+/// rounding with the truncated quotient of
+/// [`theory@Arithmetic.Integer.Truncated`], and
+/// [`divide_unsigned_result`] and [`divide_signed_result`] identify the word
+/// written with the word quotients.
+///
+/// The source initializes an unspecified integer after reading the operands;
+/// the rules require a handler that answers its choice request.
+///
+/// Each rule is a weakest-precondition entailment of
+/// [`theory@Logic.Separation.Language.Program`], composed from the accessor
+/// rules of [`theory@Language.AArch64.ProgramLogic.Accessors`]: from a
+/// precondition that forces both source registers, an instruction with
+/// destination `rd ≠ 31` needs the exclusively owned destination and the
+/// postcondition once it holds the quotient. The execute rules
+/// ([`ResourceHeap.wp_execute_integer_arithmetic_div_unsigned_x`],
+/// [`ResourceHeap.wp_execute_integer_arithmetic_div_signed_x`],
+/// [`ResourceHeap.wp_execute_integer_arithmetic_div_unsigned_w`] and
+/// [`ResourceHeap.wp_execute_integer_arithmetic_div_signed_w`]) give the
+/// decoded rules, one for each instruction and register width.
+theory Language.AArch64.ProgramLogic.Instructions.Divide.Basic where
+
+open import Algebra.Field.Basic
+open import Algebra.Field.Floor
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.Numeral
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Algebra.Separation.Basic
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Cast
+open import Arithmetic.Integer.Division
+open import Arithmetic.Integer.Order
+open import Arithmetic.Integer.Truncated
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Arithmetic.Natural.Division as Natural
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.CharacteristicZero
+open import Arithmetic.Rational.Order
+open import Computability.Imperative.Basic as Expression
+open import Data.Boolean.Basic
+open import Data.Nat.Equality
+open import Data.Word.Division
+open import Data.Word.Order
+open import Data.Word.Resize
+open import Data.Word.Ring
+open import Data.Word.Signed
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.AArch64.ProgramLogic.Accessors
+open import Language.AArch64.ProgramLogic.Locations
+open import Language.AArch64.ProgramLogic.Machine
+open import Language.AArch64.ProgramLogic.Ownership
+open import Language.AArch64.ProgramLogic.Registers
+open import Language.AArch64.Specification.Functions.Integer
+open import Language.AArch64.Specification.Functions.Support
+open import Language.AArch64.Specification.State.Core
+open import Language.Sail.Basic
+open import Language.Sail.IntegerSlice
+open import Language.Sail.Register
+open import Language.Sail.Sequential
+open import Language.Sail.Weakest
+open import Logic.Separation.Basic
+open import Logic.Separation.Heaps.Permissioned
+open import Logic.Separation.Language.Program
+open import Order.Linear
+open import Relation.Type
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// The specification rounds a rational quotient towards zero: the rounding
+/// of an integer quotient is the truncated quotient.
+section Rounding
+
+/// Rounding a quotient by a positive divisor towards zero gives the truncated
+/// quotient: the floor of a nonnegative quotient and the ceiling of a
+/// negative one.
+lemma round_towards_zero_positive:
+    fixes a b : ℤ
+  assumes positive: 0 < b
+    shows round_towards_zero (of_int a / of_int b) = truncated_quotient a b
+proof -
+  have (of_int 0 : ℚ) < of_int b
+    using positive
+    by (simp only: of_int_less_iff)
+  then have denominator: (0 : ℚ) < of_int b
+    by (simp only: of_int_zero)
+  show ?thesis
+  proof (cases 0 ≤ a)
+    case True
+    have nonneg: (of_int 0 : ℚ) ≤ of_int a / of_int b
+      using True
+      by (simp only: le_fraction_iff[OF denominator] of_int_mul[symmetric] of_int_le_iff; arith)
+    have test: (of_int a / of_int b <? (of_int 0 : ℚ)) = False
+      using nonneg
+      by (simp only: compare_less_false)
+    show ?thesis
+      by (simp only: round_towards_zero.def test bool.case.simps floor_quotient_positive[OF positive]
+        truncated_quotient_nonneg[OF True])
+  next
+    case False
+    have negative: a < 0
+      using False
+      by (rule not_le_less)
+    have below: (of_int a / of_int b : ℚ) < of_int 0
+      using negative
+      by (simp only: fraction_less_iff[OF denominator] of_int_mul[symmetric] of_int_less_iff; arith)
+    have test: (of_int a / of_int b <? (of_int 0 : ℚ)) = True
+      using below
+      by (simp only: compare_less_true)
+    show ?thesis
+      by (simp only: round_towards_zero.def test bool.case.simps ceiling_quotient_positive[OF positive]
+        truncated_quotient_negative[OF negative])
+  qed
+qed
+
+/// Rounding a quotient of integers towards zero gives their truncated
+/// quotient, for every divisor: a negative divisor divides the negations, and
+/// a zero divisor gives zero on both sides.
+lemma round_towards_zero_quotient:
+  fixes a b : ℤ
+  shows round_towards_zero (of_int a / of_int b) = truncated_quotient a b
+proof (cases 0 < b)
+  case True
+  show ?thesis
+    by (rule round_towards_zero_positive[OF True])
+next
+  case False
+  show ?thesis
+  proof (cases b = 0)
+    case True
+    show ?thesis
+      by (simp add: True round_towards_zero.def fraction.def)
+  next
+    case False
+    have positive: 0 < -b
+      using ‹¬0 < b› False
+      by arith
+    have negated: (of_int a / of_int b : ℚ) = of_int (-a) / of_int (-b)
+      by (simp only: of_int_negate fraction.def inverse_negation; ring)
+    have signs: truncated_quotient (-a) (-b) = truncated_quotient a b
+      by (simp only: truncated_quotient_negate_divisor truncated_quotient_negate_dividend; arith)
+    show ?thesis
+      by (simp only: negated round_towards_zero_positive[OF positive] signs)
+  qed
+qed
+
+/// The word that the specification's unsigned division writes, from the
+/// unsigned values of the operands, is the unsigned word quotient.
+lemma divide_unsigned_result:
+  fixes x y : word α
+    and α : {dimension}
+  shows (of_int (if y == 0 then 0 else round_towards_zero (of_int (of_nat (unsigned x)) / of_int (of_nat (unsigned y))))
+      : word α) = x div y
+proof (cases (y == 0))
+  case True
+  have zero: y = 0
+    using True
+    by simp
+  show ?thesis
+    by (simp add: zero divide_word.unfoldings)
+next
+  case False
+  show ?thesis
+    by (simp only: False bool.case.simps round_towards_zero_quotient truncated_quotient_nonneg[OF of_nat_nonneg]
+        div_of_nat of_int_of_nat_word divide_word.unfoldings)
+qed
+
+/// The word that the specification's signed division writes, from the
+/// two's-complement values of the operands, is the signed word quotient.
+lemma divide_signed_result:
+  fixes x y : word α
+    and α : {dimension}
+  shows (of_int (if y == 0 then 0 else round_towards_zero (of_int (signed x) / of_int (signed y))) : word α) =
+    signed_divide x y
+proof (cases (y == 0))
+  case True
+  have zero: y = 0
+    using True
+    by simp
+  show ?thesis
+    by (simp add: zero signed_divide_zero)
+next
+  case False
+  show ?thesis
+    by (simp only: False bool.case.simps round_towards_zero_quotient signed_divide.def)
+qed
+
+context ResourceHeap where
+  include Notation
+
+  /// UDIV on 64-bit registers: from a precondition that forces the dividend
+  /// `X[n]` to `first` and the divisor `X[m]` to `second`, the instruction
+  /// needs the exclusively owned destination and the postcondition once it
+  /// holds the unsigned quotient `first div second`, which is zero for a zero
+  /// divisor.
+  lemma wp_execute_integer_arithmetic_div_unsigned_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] (first div second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_integer_arithmetic_div (unsigned rd) 64 (unsigned rm) (unsigned rn) True) {Q}
+  proof -
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (of_int (if second == 0 then 0
+          else round_towards_zero (of_int (of_nat (unsigned first)) / of_int (of_nat (unsigned second)))) : word 64)
+          −∗ Q ())
+      by (simp only: resize_self divide_unsigned_result; rule consumed)
+    show ?thesis
+      by (simp only: execute_integer_arithmetic_div.def integer_subrange.def integer_slice_full_width
+        of_int_of_nat_word is_zero.def data_size_sixty_four bool.case.simps asl_int_unsigned
+          Expression.bind_pure sequential_bind if_distrib[of (pure : ℤ → machine ℤ), symmetric]
+          sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_second];
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers]; intro;
+        rule wp_write_x[OF exclusive destination register_write_width_sixty_four replaced])
+  qed
+
+  /// SDIV on 64-bit registers: as UDIV, with the signed quotient
+  /// `signed_divide first second`, rounded towards zero.
+  lemma wp_execute_integer_arithmetic_div_signed_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] signed_divide first second −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_integer_arithmetic_div (unsigned rd) 64 (unsigned rm) (unsigned rn) False) {Q}
+  proof -
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (of_int (if second == 0 then 0
+          else round_towards_zero (of_int (signed first) / of_int (signed second))) : word 64) −∗ Q ())
+      by (simp only: resize_self divide_signed_result; rule consumed)
+    show ?thesis
+      by (simp only: execute_integer_arithmetic_div.def integer_subrange.def integer_slice_full_width
+        of_int_of_nat_word is_zero.def data_size_sixty_four bool.case.simps asl_int_signed
+          Expression.bind_pure sequential_bind if_distrib[of (pure : ℤ → machine ℤ), symmetric]
+          sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_sixty_four read_second];
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers]; intro;
+        rule wp_write_x[OF exclusive destination register_write_width_sixty_four replaced])
+  qed
+
+  /// UDIV on 32-bit registers: as on 64-bit registers, with the low words of
+  /// the sources and the destination receiving the quotient zero-extended.
+  lemma wp_execute_integer_arithmetic_div_unsigned_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize (first div second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_integer_arithmetic_div (unsigned rd) 32 (unsigned rm) (unsigned rn) True) {Q}
+  proof -
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (of_int (if second == 0 then 0
+          else round_towards_zero (of_int (of_nat (unsigned first)) / of_int (of_nat (unsigned second)))) : word 32)
+          −∗ Q ())
+      by (simp only: divide_unsigned_result; rule consumed)
+    show ?thesis
+      by (simp only: execute_integer_arithmetic_div.def integer_subrange.def integer_slice_full_width
+        of_int_of_nat_word is_zero.def equal_refl bool.case.simps asl_int_unsigned
+          Expression.bind_pure sequential_bind if_distrib[of (pure : ℤ → machine ℤ), symmetric]
+          sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_second];
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers]; intro;
+        rule wp_write_x[OF exclusive destination register_write_width_thirty_two replaced])
+  qed
+
+  /// SDIV on 32-bit registers: as UDIV on 32-bit registers, with the signed
+  /// quotient.
+  lemma wp_execute_integer_arithmetic_div_signed_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize (signed_divide first second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full]
+        sequential (execute_integer_arithmetic_div (unsigned rd) 32 (unsigned rm) (unsigned rn) False) {Q}
+  proof -
+    have replaced: P ⊢ X rd ↦[full] old ⋆
+        (X rd ↦[full] resize (of_int (if second == 0 then 0
+          else round_towards_zero (of_int (signed first) / of_int (signed second))) : word 32) −∗ Q ())
+      by (simp only: divide_signed_result; rule consumed)
+    show ?thesis
+      by (simp only: execute_integer_arithmetic_div.def integer_subrange.def integer_slice_full_width
+        of_int_of_nat_word is_zero.def equal_refl bool.case.simps asl_int_signed
+          Expression.bind_pure sequential_bind if_distrib[of (pure : ℤ → machine ℤ), symmetric]
+          sequential_pure;
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_first];
+        rule Logic.program_weakest_bind;
+        rule wp_read_x[OF register_field_bound register_read_width_thirty_two read_second];
+        rule Logic.program_weakest_bind;
+        rule Logic.weakest_unknown[OF answers]; intro;
+        rule wp_write_x[OF exclusive destination register_write_width_thirty_two replaced])
+  qed
+
+  /// Decoded UDIV on 64-bit registers, `o1` clear and `sf` set:
+  /// [`ResourceHeap.wp_execute_integer_arithmetic_div_unsigned_x`] at its
+  /// register fields.
+  lemma wp_decode_udiv_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and unsigned_division: o1 = 0
+        and wide: sf = 1
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] (first div second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_udiv rd rn o1 rm sf) {Q}
+  by (simp only: decode_udiv.def let_in.def unsigned_division wide equal_refl bool.case.simps;
+    rule wp_execute_integer_arithmetic_div_unsigned_x[OF answers exclusive destination read_first read_second consumed])
+
+  /// Decoded SDIV on 64-bit registers, `o1` and `sf` set:
+  /// [`ResourceHeap.wp_execute_integer_arithmetic_div_signed_x`] at its
+  /// register fields.
+  lemma wp_decode_sdiv_x:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old first second : word 64
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and signed_division: o1 = 1
+        and wide: sf = 1
+        and read_first: P ⊩[machine_interp full] (x_operand (unsigned rn) ∘ fst : configuration → word 64) = first
+        and read_second: P ⊩[machine_interp full] (x_operand (unsigned rm) ∘ fst : configuration → word 64) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] signed_divide first second −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_sdiv rd rn o1 rm sf) {Q}
+  by (simp only: decode_sdiv.def let_in.def signed_division wide equal_refl equal_other[OF one_ne_zero] bool.case.simps;
+    rule wp_execute_integer_arithmetic_div_signed_x[OF answers exclusive destination read_first read_second consumed])
+
+  /// Decoded UDIV on 32-bit registers, `o1` and `sf` clear:
+  /// [`ResourceHeap.wp_execute_integer_arithmetic_div_unsigned_w`] at its
+  /// register fields.
+  lemma wp_decode_udiv_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and unsigned_division: o1 = 0
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆ (X rd ↦[full] resize (first div second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_udiv rd rn o1 rm 0) {Q}
+  by (simp only: decode_udiv.def let_in.def unsigned_division equal_refl equal_other[OF zero_ne_one]
+      bool.case.simps;
+    rule wp_execute_integer_arithmetic_div_unsigned_w[OF answers exclusive destination read_first
+      read_second consumed])
+
+  /// Decoded SDIV on 32-bit registers, `o1` set and `sf` clear:
+  /// [`ResourceHeap.wp_execute_integer_arithmetic_div_signed_w`] at its
+  /// register fields.
+  lemma wp_decode_sdiv_w:
+      fixes H : relation machine_request machine_response
+        and full : π
+        and rd rn rm : word 5
+        and old : word 64
+        and first second : word 32
+        and Q : unit → set (machine_resource π)
+    assumes answers: answers_choices H
+        and exclusive: exclusive join full
+        and destination: rd ≠ 31
+        and signed_division: o1 = 1
+        and read_first: P ⊩[machine_interp full]
+          (x_operand (unsigned rn) ∘ fst : configuration → word 32) = first
+        and read_second: P ⊩[machine_interp full]
+          (x_operand (unsigned rm) ∘ fst : configuration → word 32) = second
+        and consumed: P ⊢ X rd ↦[full] old ⋆
+          (X rd ↦[full] resize (signed_divide first second) −∗ Q ())
+      shows P ⊢ 𝒲𝒫[H, machine_interp full] sequential (decode_sdiv rd rn o1 rm 0) {Q}
+  by (simp only: decode_sdiv.def let_in.def signed_division equal_other[OF one_ne_zero]
+      equal_other[OF zero_ne_one] bool.case.simps;
+    rule wp_execute_integer_arithmetic_div_signed_w[OF answers exclusive destination read_first
+      read_second consumed])
+end

@@ -1,0 +1,330 @@
+/// Recovering input models after vivification.
+///
+/// The solver tests learnt clauses first and irredundant clauses
+/// second. Both passes keep the original references in place.
+/// After returning to the root the solver can delete the replaced
+/// clauses together and rebuild the watches.
+theory Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Recovery where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Distinct
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Headers as Headers
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+import Logic.Propositional.SAT.CDCL.Inprocess.Occurrence as Occurrence
+open import Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Basic
+open import Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Candidate
+open import Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Decisions
+open import Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Deletion
+open import Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Invariants
+open import Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Marks
+open import Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Prefix
+open import Logic.Propositional.SAT.CDCL.Inprocess.Vivify.Traversal
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.Marks
+open import Logic.Propositional.SAT.CDCL.Propagate.Moving
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.Search.Explanations
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Propagation
+open import Logic.Propositional.SAT.CDCL.Search.Recovery
+open import Logic.Propositional.SAT.CDCL.Search.Retention
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Frame
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// While the search can continue, each pending deletion still has
+/// its replacement. All input witnesses and the fixed root prefix
+/// are retained from the beginning of the first pass.
+def testing : solver τ γ → solver τ γ → Vector.vector ℕ → prop where
+  testing s0 s v =
+    search_invariant s ∧ root_fixed s ∧ boolean_reasons s ∧ open_decisions s ∧ idle_marks s ∧
+    (inconsistent s = False ⇒ retains_root s0 s ∧ pending_deletions s v)
+
+/// The input witnesses and pending deletions survive changes to
+/// the header flags as well as backtracking to the root.
+lemma testing_transfer:
+  assumes before: testing s0 s v
+      and kept: round_keeps t s
+      and decisions: open_decisions t
+      and idle: idle_marks t
+      and same: inconsistent t = inconsistent s
+      and moved: reorders (arena s) (arena t)
+      and preserves: root_scan s ⇒ retains_root s t
+    shows testing s0 t v
+proof -
+  have valid: search_invariant t
+      and rooted: root_fixed t
+      and reasons: boolean_reasons t
+      and grown: ∀r. r ∈ Layout.references (arena s) ⇒ r ∈ Layout.references (arena t)
+    using kept before
+    by (auto simp: testing.def round_keeps.def)
+  have after: retains_root s0 t ∧ pending_deletions t v if consistent: inconsistent t = False
+  proof -
+    have previous: retains_root s0 s
+        and pending: pending_deletions s v
+      using before same consistent
+      by (auto simp: testing.def)
+    have scan: root_scan s
+      using previous
+      by (simp add: retains_root.def)
+    have step: retains_root s t
+      using preserves scan
+      by simp
+    have input: preserves_input s t
+      using step
+      by (simp add: retains_root.def)
+    show ?thesis
+      using retains_root_transitive[OF previous step] pending_transfer[OF pending grown moved input]
+      by simp
+  qed
+  show ?thesis
+    using valid rooted reasons decisions idle after
+    by (simp add: testing.def)
+qed
+
+/// Recording which candidates have been tried does not change
+/// decisions or the variables marked during analysis.
+lemma testing_headers:
+  assumes before: testing s0 s v
+      and same: Headers.same_clauses (arena s) a
+      and kept: round_keeps (with_arena a s) s
+    shows testing s0 (with_arena a s) v
+proof -
+  let ?t = with_arena a s
+  have decisions: open_decisions ?t
+      and idle: idle_marks ?t
+    using before
+    by (auto simp: testing.def open_decisions.def level_start.def trail_at.def reason_of.def
+      idle_marks.def marks_clear.def)
+  have moved: reorders (arena s) a
+    by (rule same_clauses_reorders[OF same])
+  have stable: root_scan s ⇒ retains_root s ?t
+    using retains_root_metadata[where s = s and a = a] same
+    by simp
+  show ?thesis
+    by (rule testing_transfer[OF before kept decisions idle]) (simp add: moved stable)
+qed
+
+/// Backtracking after a pass preserves the root witnesses needed
+/// to begin the next pass or to perform the pending deletions.
+lemma testing_backtrack:
+  assumes before: testing s0 s v
+    shows testing s0 (backtrack s 0) v
+proof -
+  let ?t = backtrack s 0
+  have valid: search_invariant s
+      and rooted: root_fixed s
+      and prior: open_decisions s
+      and clear: idle_marks s
+    using before
+    by (auto simp: testing.def)
+  have kept: round_keeps ?t s
+    by (rule round_keeps_backtrack[OF round_keeps_start[OF valid rooted]])
+  have decisions: open_decisions ?t
+    by (rule open_decisions_backtrack[OF prior])
+  have idle: idle_marks ?t
+    by (rule backtrack_idle_marks[OF clear])
+  have moved: reorders (arena s) (arena ?t)
+    using reorders_reflexive[of (arena s)] backtrack_arena[of s 0]
+    by simp
+  have stable: root_scan s ⇒ retains_root s ?t
+    using retains_root_backtrack[OF valid, where k = 0]
+    by simp
+  show ?thesis
+    by (rule testing_transfer[OF before kept decisions idle]) (simp add: moved stable)
+qed
+
+/// A successful shortening adds the new witness to the pending
+/// deletions. Other candidates leave this list unchanged.
+lemma testing_candidate:
+  assumes before: testing s0 t v
+      and consistent: inconsistent t = False
+      and member: r ∈ Layout.references (arena t)
+      and live: ¬lift (Arena.garbage (arena t) r)
+      and candidates: ∀l. l ∈ Arena.literals (arena t) r ⇔ l ∈ ordered
+      and unique: distinct ordered
+      and codes: ∀m. m ∈ ordered ⇒ m < variables t + variables t
+      and clause: vivify_clause t r ordered = (u, shortened)
+    shows testing s0 u (if shortened then Vector.push v r else v) ∧
+      reorders (arena t) (arena u) ∧ round_keeps u t
+proof -
+  have valid: search_invariant t
+      and rooted: root_fixed t
+      and boolean: boolean_reasons t
+      and prior: open_decisions t
+      and idle: idle_marks t
+      and earlier: retains_root s0 t
+      and pending: pending_deletions t v
+    using before consistent
+    by (auto simp: testing.def)
+  have scan: root_scan t
+    using earlier
+    by (simp add: retains_root.def)
+  note frame = valid idle scan rooted boolean prior
+  note candidate = member live candidates unique codes
+  have current: open_decisions u
+      and moved: reorders (arena t) (arena u)
+      and result: inconsistent u = True ∨ retains_root t u ∧ (shortened = True ⇒ has_replacement u r)
+    using vivify_clause_replacement[OF frame candidate clause]
+    by blast
+  have kept: round_keeps u t
+    using clause round_keeps_vivify_clause[OF round_keeps_start[OF valid rooted] unique codes, of r]
+    by simp
+  have clear: idle_marks u
+    using clause vivify_clause_idle_marks[OF idle, of r ordered]
+    by simp
+  let ?recorded = (if shortened then Vector.push v r else v)
+  have updated: retains_root s0 u ∧ pending_deletions u ?recorded if ok: inconsistent u = False
+  proof -
+    have step: retains_root t u
+        and replaced: shortened = True ⇒ has_replacement u r
+      using result ok
+      by auto
+    have grown: ∀d. d ∈ Layout.references (arena t) ⇒ d ∈ Layout.references (arena u)
+        and listed: r ∈ Layout.references (arena u)
+      using kept member
+      by (auto simp: round_keeps.def)
+    have input: preserves_input t u
+      using step
+      by (simp add: retains_root.def)
+    have previous: pending_deletions u v
+      by (rule pending_transfer[OF pending grown moved input])
+    show ?thesis
+      using previous replaced pending_push[OF previous listed] retains_root_transitive[OF earlier step]
+      by (cases shortened; simp)
+  qed
+  show ?thesis
+    using kept current clear updated boolean moved
+    by (simp add: testing.def round_keeps.def)
+qed
+
+/// Both passes preserve pending witnesses by the same induction.
+lemma testing_stable:
+  fixes s : solver τ γ
+  shows schedule_stable (testing s)
+proof -
+  have ready: search_invariant t ∧ root_fixed t if prior: testing s t v for t v
+    using prior
+    by (simp add: testing.def)
+  show ?thesis
+    by (simp only: schedule_stable.def; iprover only: ready testing_headers testing_backtrack testing_candidate)
+qed
+
+/// When either pass records a contradiction, no model is required.
+/// Otherwise backtracking restores full propagation support and the
+/// queued replacements account for every deleted input clause.
+lemma testing_finish:
+  assumes before: testing s t v
+      and root: level t = 0
+      and finished: u = (if inconsistent t then t else delete_from (Vector.size v) v 0 t)
+      and rebuilt: w = with_watches (Watch.rebuild (variables u) (arena u)) u
+    shows inconsistent w = True ∨ retained s w
+proof (cases (inconsistent t))
+  case True
+  show ?thesis
+    using True finished rebuilt
+    by simp
+next
+  case False
+  have ready: search_invariant t
+      and rooted: root_fixed t
+      and earlier: retains_root s t
+      and pending: pending_deletions t v
+    using before False
+    by (auto simp: testing.def)
+  have first: retained s t
+    by (rule root_retained[OF earlier rooted root])
+  have settled: assigned t ≤ fixed t
+      and scan: propagation_ready t
+      and deleted: delete_from (Vector.size v) v 0 t = u
+    using rooted root first finished False
+    by (simp add: root_fixed.def retained.def)
+  have last: retained t w
+    by (rule retained_deletions[OF ready settled scan pending deleted rebuilt])
+  show ?thesis
+    using retained_transitive[OF first last]
+    by simp
+qed
+
+/// Vivification preserves recovery of input models unless it
+/// establishes inconsistency. A skipped pass leaves the engine
+/// unchanged.
+theorem vivify_model_ready:
+  assumes ready: search_invariant s
+      and boolean: boolean_reasons s
+      and clear: marks_clear s
+      and previous: model_ready p s
+    shows inconsistent (vivify s effort) = True ∨ model_ready p (vivify s effort)
+proof (cases (notb (inconsistent s) && level s == 0 && propagated s == assigned s &&
+    fixed s == assigned s))
+  case False
+  show ?thesis
+    using False previous
+    by (simp add: vivify.def)
+next
+  case True
+  have rooted: root_fixed s
+      and root: level s = 0
+      and fixed: fixed s = assigned s
+      and done: propagated s = assigned s
+    using True
+    by (auto simp: root_fixed.def)
+  have bounds: scan_bounds s
+      and prepared: propagation_ready s
+    using previous
+    by (auto simp: model_ready.def)
+  have scan: root_scan s
+    by (rule root_scan_start[OF bounds prepared fixed done])
+  have start: testing s s Vector.empty
+    using ready rooted boolean open_decisions_root[OF root] search_idle_marks[OF ready clear]
+      retains_root_same[OF scan] pending_empty[of s]
+    by (simp add: testing.def)
+  let ?m = Arena.limit (arena s)
+  let ?share = effort ⋅ vivify_learned (parameters s) div 1000
+  let ?tier = tier_glue (parameters s)
+  let ?lists = Occurrence.build (arena s) (variables s)
+  let ?limit = ticks (counts s) + ?share
+  obtain s1 replaced where first:
+      vivify_pass ?lists s ?m ?limit ?tier True Vector.empty = (s1, replaced)
+    by (cases (vivify_pass ?lists s ?m ?limit ?tier True Vector.empty); auto)
+  have checked_1: testing s s1 replaced
+    by (rule vivify_pass_stable[OF testing_stable start first])
+  let ?limit_1 = ticks (counts s1) + (effort - ?share)
+  obtain s2 shortened where second:
+      vivify_pass ?lists s1 ?m ?limit_1 ?tier False replaced = (s2, shortened)
+    by (cases (vivify_pass ?lists s1 ?m ?limit_1 ?tier False replaced); auto)
+  have checked_2: testing s s2 shortened
+    by (rule vivify_pass_stable[OF testing_stable checked_1 second])
+  let ?t = (if inconsistent s2 then s2 else delete_from (Vector.size shortened) shortened 0 s2)
+  let ?w = Watch.rebuild (variables ?t) (arena ?t)
+  have finished: vivify s effort = with_watches ?w ?t
+    using True first second
+    by (simp add: vivify.def)
+  have root_2: level s2 = 0
+    using vivify_pass_level[of ?lists s1 ?m ?limit_1 ?tier False replaced]
+    by (simp only: second; simp)
+  have result: inconsistent (vivify s effort) = True ∨ retained s (vivify s effort)
+    using testing_finish[OF checked_2 root_2, where u = ?t and w = vivify s effort] finished
+    by simp
+  show ?thesis
+    using result model_ready_retained[OF previous, where t = vivify s effort]
+    by blast
+qed

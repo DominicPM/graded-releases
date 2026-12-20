@@ -1,0 +1,273 @@
+/// Bound propagation along the rows of a tableau: the atoms that the
+/// bounds of the other variables of a row decide.
+///
+/// Each row of a tableau is an equation $\sum_k b_k x_k = 0$ between its
+/// basic variable, with coefficient $-1$, and its nonbasic variables
+/// ([`row_equation`]). The bounds of the variables bound the sum of the
+/// other terms. Above, $\sum_{j \ne k} b_j x_j \le U_k$: each term $b_j x_j$
+/// contributes $b_j$ times the upper bound of $x_j$ when $b_j$ is positive
+/// and $b_j$ times its lower bound otherwise ([`contribution`]). So
+/// $b_k x_k \ge -U_k$, a lower bound on $x_k$ when $b_k$ is positive and an
+/// upper bound otherwise. Below, a sum $L_k$ gives $b_k x_k \le -L_k$ in the
+/// same way. A sum is known when every other term contributes. The sum of
+/// a row's contributions and the number of terms without one give every
+/// $U_k$ at once ([`extent`], [`rest_of`]). So a side with two terms
+/// without a contribution bounds nothing, and its scan stops at the second
+/// ([`side_terms`]); a side with one bounds only the variable of that term.
+/// Bounds are perturbed values, so a derived bound is strict when strict
+/// bounds contribute to it.
+///
+/// A derived bound on $x_k$ that the current bound on its side does not
+/// entail decides the atoms of $x_k$ that it entails and the current bound
+/// does not, as in unate propagation: an upper bound implies the positive
+/// literals of the atoms $x_k \le c$ at or above it, and a lower bound the
+/// negative literals of the atoms below it ([`term_implications`]).
+///
+/// The reason of an implied literal $p$ weights the complement of $p$ by
+/// $|b_k|$ and the literal of each contributing bound by $|b_j|$. These
+/// constraints add up to $0 \le c$ for a negative $c$, or to $0 < 0$,
+/// since the row makes the sum of the terms zero. So the clause of $p$ and
+/// the complements of those literals is a Farkas–Motzkin lemma. The
+/// [`derivations`] keep the reason of each literal implied through a row,
+/// and the variables whose bounds were asserted since the last propagation,
+/// whose rows are the ones to propagate along ([`propagate_rows`]).
+theory Logic.SMT.Linear.Rows where
+
+open import Algebra.LinearInequalities.Sparse.Basic
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Rational.Basic
+open import Arithmetic.Rational.Equality
+open import Arithmetic.Rational.Order
+open import Data.Array.Basic as Array
+open import Data.Array.Growth
+open import Data.Boolean.Basic
+import Data.Codec.OptionalNatural as Code
+open import Data.List.Basic as List
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Literal as Literal
+open import Logic.SMT.Linear.Atoms
+open import Logic.SMT.Linear.Basic
+open import Logic.SMT.Linear.Bounds
+open import Logic.SMT.Linear.Propagation
+open import Logic.SMT.Linear.Tableau
+open import Order.Linear
+
+/// Sums of rows.
+section Row sums
+
+/// The equation $\sum_k b_k x_k = 0$ of row `r`: its basic variable with
+/// coefficient $-1$ and its nonbasic variables with their coefficients.
+def row_equation : tableau → ℕ → sparse_form ℕ ℚ where
+  row_equation t r = (basic_of t r, -1) # row_form t r
+
+/// The contribution of the term $a x_j$ to the bound on a row's sum on the
+/// side `side`: $a$ times the bound of $x_j$ that bounds $a x_j$ on that
+/// side, which lies on the same side of $x_j$ when $a \ge 0$ and on the
+/// opposite side otherwise, as its standard and infinitesimal parts, with
+/// the literal that asserted the bound; nothing when $x_j$ has no such
+/// bound.
+def contribution : bounds → bound_side → ℕ → ℚ → maybe (ℚ × ℚ × ℕ) where
+  contribution b side j a =
+    (let own = (if 0 ≤? a then side else opposite_side side) in
+     let (s, d) = bound_parts b own j in
+     Maybe.map (λl. (a ⋅ s, a ⋅ d, l)) (Code.decode (bound_code b own j)))
+
+/// The known part of a bound on a row's sum.
+structure extent = Extent
+  /// The standard part of the sum of the contributions.
+  standard_sum : ℚ,
+  /// The infinitesimal part of the sum of the contributions.
+  infinitesimal_sum : ℚ,
+  /// The number of terms without a contribution.
+  missing : ℕ,
+  /// The variable of the last term without a contribution.
+  gap : ℕ
+
+/// Add the contribution `c` of the term of the variable `j` to an extent.
+fun add_contribution : extent → ℕ → maybe (ℚ × ℚ × ℕ) → extent where
+  add_contribution (Extent s d n _) j Nothing = Extent s d (Suc n) j |
+  add_contribution (Extent s d n g) _ (Just (cs, cd, _)) = Extent (s + cs) (d + cd) n g
+
+/// The bound on the sum of the terms of a row other than the term of `j`,
+/// whose contribution is `c`, from the extent `e` of the whole row: `e`
+/// less `c` when every term contributes, `e` itself when the term of `j`
+/// is the only one without a contribution, and nothing otherwise.
+def rest_of : extent → ℕ → maybe (ℚ × ℚ × ℕ) → maybe (ℚ × ℚ) where
+  rest_of e j c =
+    (case c of
+       Just (cs, cd, _) ⇒
+         (if missing e == 0 then Just (standard_sum e - cs, infinitesimal_sum e - cd)
+          else Nothing)
+     | Nothing ⇒
+         (if missing e == 1 && gap e == j then Just (standard_sum e, infinitesimal_sum e)
+          else Nothing))
+
+/// The literals of the contributions of the terms other than the term of
+/// `j`, each weighted by the magnitude of its coefficient.
+fun contributing_reasons : list (ℕ × ℚ × maybe (ℚ × ℚ × ℕ)) → ℕ → weights where
+  contributing_reasons [] _ = [] |
+  contributing_reasons ((_, _, Nothing) # rest) j = contributing_reasons rest j |
+  contributing_reasons ((i, a, Just (_, _, l)) # rest) j =
+    (if i == j then contributing_reasons rest j
+     else ((if a <? 0 then -a else a), l) # contributing_reasons rest j)
+
+/// Implied atoms.
+section Implied atoms
+
+/// The literals of the atoms of a variable-linked list from the code `code`
+/// on, at most `fuel` of them, whose bounds the bound $s + d\delta$ on the
+/// side `side` entails and the current bound $r + e\delta$ on that side,
+/// present when `bounded` holds, does not: the literals asserting their
+/// bounds on that side ([`side_literal`]), positive above and negative
+/// below.
+fun entailed_atoms : atoms → bound_side → ℚ → ℚ → bool → ℚ → ℚ → ℕ → ℕ → list ℕ where
+  entailed_atoms _ _ _ _ _ _ _ Zero _ = [] |
+  entailed_atoms _ _ _ _ _ _ _ (Suc _) Zero = [] |
+  entailed_atoms m side s d bounded r e (Suc fuel) (Suc a) =
+    (let k = constant_at m a in
+     let part = bound_part side (strict_at m a) in
+     let rest = entailed_atoms m side s d bounded r e fuel (atom_successor m a) in
+     if entails side s d k part && notb (bounded && entails side r e k part) then
+       side_literal side a # rest
+     else rest)
+
+/// The literals that a row implies on the variable of its term $a x_j$,
+/// with the contribution `c`, given the contributions `terms` of all its
+/// terms to its bound on the side `side`, and their extent `e`; each with
+/// its weighted reason. The row bounds $a x_j$ by the rest of the sum,
+/// which bounds $x_j$ on the side `side` when $a$ is negative and on the
+/// opposite side otherwise. A bound that the current bound of $x_j$ on
+/// that side entails implies nothing.
+fun term_implications :
+    bounds → atoms → bound_side → extent → list (ℕ × ℚ × maybe (ℚ × ℚ × ℕ)) →
+      ℕ × ℚ × maybe (ℚ × ℚ × ℕ) → list (ℕ × weights) where
+  term_implications b m side e terms (j, a, c) =
+    (case rest_of e j c of
+       Nothing ⇒ []
+     | Just (rs, rd) ⇒
+         (if atoms_start m j == 0 then []
+          else
+            (let own = (if 0 ≤? a then opposite_side side else side) in
+             let s = -rs ⋅ a⁻¹ in
+             let d = -rd ⋅ a⁻¹ in
+             let (r, f) = bound_parts b own j in
+             let bounded = notb (bound_code b own j == 0) in
+             if bounded && entails own r f s d then []
+             else
+               (let fuel = Array.length (atom_variable m) in
+                let literals = entailed_atoms m own s d bounded r f fuel (atoms_start m j) in
+                case literals of
+                  [] ⇒ []
+                | _ # _ ⇒
+                    (let reasons = contributing_reasons terms j in
+                     let w = (if a <? 0 then -a else a) in
+                     [(l, (w, Literal.complement l) # reasons) | l ← literals])))))
+
+/// The terms of the equation `p` of a row with their contributions to its
+/// bound on the side `side`, and their extent added to `e`, in order;
+/// nothing as soon as two terms lack a contribution, since such a side
+/// bounds no variable ([`rest_of`]).
+fun side_terms :
+    bounds → bound_side → extent → sparse_form ℕ ℚ →
+      maybe (extent × list (ℕ × ℚ × maybe (ℚ × ℚ × ℕ))) where
+  side_terms _ _ e [] = Just (e, []) |
+  side_terms b side e ((j, a) # rest) =
+    (let c = contribution b side j a in
+     let f = add_contribution e j c in
+     if missing f == 2 then Nothing
+     else
+       (case side_terms b side f rest of
+          Nothing ⇒ Nothing
+        | Just (g, terms) ⇒ Just (g, (j, a, c) # terms)))
+
+/// The literals that a row with the equation `p` implies through the bounds
+/// on its sum on the side `side`, each with its weighted reason. When
+/// every term contributes, any term's variable may be bounded; when one
+/// term does not, only its variable, the extent's gap.
+def row_side : bounds → atoms → sparse_form ℕ ℚ → bound_side → list (ℕ × weights) where
+  row_side b m p side =
+    (case side_terms b side (Extent 0 0 0 0) p of
+       Nothing ⇒ []
+     | Just (e, terms) ⇒
+         (let implied = term_implications b m side e terms in
+          if missing e == 0 then concat (List.map implied terms)
+          else concat (List.map implied (List.filter (λ(j, _, _). j == gap e) terms))))
+
+/// The literals that row `r` implies, each with its weighted reason, from
+/// both sides of its equation.
+def row_implications : tableau → bounds → atoms → ℕ → list (ℕ × weights) where
+  row_implications t b m r =
+    (let p = row_equation t r in
+     row_side b m p Upper ++ row_side b m p Lower)
+
+/// Derivations.
+section Derivations
+
+/// The state of propagation along rows.
+structure derivations = Derivations
+  /// The weighted reason of each literal implied through a row: empty for
+  /// none. The reasons are indexed by literal, so a literal's reason never
+  /// stands for its complement; a reason is overwritten when its literal is
+  /// implied again, so it is read only while its literal is on the trail.
+  derived : array weights,
+  /// The variables whose bounds were asserted since the last propagation,
+  /// the newest first.
+  touched_variables : list ℕ,
+  /// A mark for each row, all false between propagations, which a
+  /// propagation sets to keep each row once and clears again.
+  row_marks : array bool
+
+/// No derivations.
+def no_derivations : derivations where
+  no_derivations = Derivations empty [] empty
+
+/// Record that a bound of the variable `v` was asserted.
+def touch_variable : derivations → ℕ → derivations where
+  touch_variable n v = with_touched_variables (v # touched_variables n) n
+
+/// The rows of the variables `vs`: the row of a basic variable and every
+/// row in which a variable is nonbasic, with repeats.
+def touched_rows : tableau → list ℕ → list ℕ where
+  touched_rows t vs =
+    foldl
+      (λrows v.
+         (let column = fold_column (λrs e. row_at t e # rs) rows t v in
+          case row_code t v of
+            Zero ⇒ column
+          | Suc r ⇒ r # column))
+      [] vs
+
+/// The first `budget` distinct rows of a list, in the order of their first
+/// occurrence, with the marks `seen` of the rows met set: a row already
+/// marked is skipped, and the scan stops once `budget` rows are found.
+fun distinct_rows : ℕ → array bool → list ℕ → list ℕ × array bool where
+  distinct_rows Zero seen _ = ([], seen) |
+  distinct_rows (Suc _) seen [] = ([], seen) |
+  distinct_rows (Suc n) seen (r # rest) =
+    (if default False (get seen r) then distinct_rows (Suc n) seen rest
+     else
+       (let (rows, marked) = distinct_rows n (set seen r True) rest in
+        (r # rows, marked)))
+
+/// Propagate along the rows of the variables touched since the last
+/// propagation, at most `budget` rows: the literals implied, with their
+/// reasons recorded, and the derivations with no variable touched. The row
+/// marks, covering every row, select the rows and are cleared after.
+def propagate_rows : tableau → bounds → atoms → ℕ → derivations → derivations × list ℕ where
+  propagate_rows t b m budget n =
+    (let candidates = touched_rows t (touched_variables n) in
+     let marks = cover (row_marks n) (row_count t) False in
+     let (rows, marked) = distinct_rows budget marks candidates in
+     let cleared = foldl (λx r. set x r False) marked rows in
+     let implied = concat (List.map (row_implications t b m) rows) in
+     let record = (λx (l, w). set (cover x l []) l w) in
+     (Derivations (foldl record (derived n) implied) [] cleared, [l | (l, _) ← implied]))
+
+/// The weighted reason of the literal `l` implied through a row: empty
+/// when none is recorded. It is never the reason of the complement of
+/// `l`, whose reason is kept apart.
+def derivation_reasons : derivations → ℕ → weights where
+  derivation_reasons n l = default [] (get (derived n) l)

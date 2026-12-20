@@ -1,0 +1,629 @@
+/// A bound on uninterrupted intervals of the CDCL search.
+///
+/// Between maintenance rounds, each step that continues the search increases
+/// the trail potential or opens an empty level for an assumption that
+/// already holds. The current level serves as an extra digit so that both
+/// kinds of progress count towards the bound on the number of rounds.
+/// The bound allows arbitrary maintenance before and after the interval.
+/// It does not bound the number of such intervals or rule out failure.
+theory Logic.Propositional.SAT.CDCL.Search.Bounds where
+
+open import Algebra.Repetition
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Frame
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+open import Logic.Propositional.SAT.CDCL.Analyse.Progress
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+import Logic.Propositional.SAT.CDCL.Incremental.Assumptions as Assumptions
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Load.Problem
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Eager
+open import Logic.Propositional.SAT.CDCL.Search.Fuel
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Loop
+open import Logic.Propositional.SAT.CDCL.Search.Lucky
+open import Logic.Propositional.SAT.CDCL.Search.Progress
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Potential
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+/// Progress during conflict resolution and decisions.
+section Progress
+
+/// Learning keeps the variables, the control stack and the assumptions.
+/// The identity explanation leaves the engine unchanged.
+lemma dimensions_learn:
+  assumes learned: learn (λt v. t) s c = (w, True)
+    shows dimensions w = dimensions s
+proof -
+  have extended: extends_level s w
+    by (rule learn_extends_level[where explain = (λt v. t) and c = c]) (simp add: learned)
+  have same: control w = control s
+    using extended
+    by (simp add: extends_level.def)
+  have kept: keeps_variables w s
+    using learn_variables[of (λt v. t) s c] learned
+    by (simp add: keeps_variables.def)
+  have assumed: assumptions w = assumptions s
+    using learn_assumptions[of (λt v. t) s c] learned
+    by simp
+  show ?thesis
+    using same kept assumed
+    by (simp add: dimensions.def keeps_variables.def)
+qed
+
+/// Learning from a conflict and removing subsumed clauses preserve
+/// the dimensions and strictly increase the trail potential.
+lemma resolve_progress:
+  assumes ready: search_invariant s
+      and size: dimensions s = (n, h, a)
+      and resolved: resolve (λt v. t) s c = Next u
+    shows dimensions u = (n, h, a) ∧ potential n h s < potential n h u
+proof -
+  obtain w where learned: learn (λt v. t) s c = (w, True)
+             and named: u = subsume_learned w
+    using resolve_next[OF resolved]
+    by blast
+  have ordered: levels_ordered s
+    by (rule search_levels_ordered[OF ready])
+  have bounded: assigned s ≤ n
+    using search_assigned[OF ready] size
+    by (auto simp: dimensions.def)
+  have depth: level s < h
+    using ordered size
+    by (auto simp: levels_ordered.def dimensions.def)
+  have progress: potential n h s < potential n h w
+    by (rule learn_potential[OF ordered bounded depth, where explain = (λt v. t) and c = c])
+      (simp add: learned)
+  show ?thesis
+    using named dimensions_learn[OF learned] size progress
+    by (simp add: dimensions_subsume_learned potential_subsume_learned)
+qed
+
+/// Use the current level as the least significant digit. Its increase
+/// counts progress even if no literal was assigned at that level.
+def rank : ℕ → ℕ → solver τ γ → ℕ where
+  rank n h s = Suc h ⋅ potential n h s + level s
+
+/// The control stack bounds the least significant digit.
+lemma level_bound:
+  assumes ready: search_invariant s
+      and size: dimensions s = (n, h, a)
+    shows level s ≤ h
+proof -
+  have level s < h
+    using search_levels_ordered[OF ready] size
+    by (auto simp: levels_ordered.def dimensions.def)
+  then show ?thesis
+    by omega
+qed
+
+/// A strict increase in trail potential outweighs any loss of levels.
+lemma rank_increase:
+  assumes depth: level s ≤ h
+      and strict: potential n h s < potential n h t
+    shows rank n h s < rank n h t
+using potential_digit[OF strict depth]
+by (simp only: rank.def; omega)
+
+/// The trail occupies `h` digits in base `n + 1`. The final digit,
+/// recording the level, is in base `h + 1`.
+lemma rank_bound:
+  assumes ready: search_invariant s
+      and size: dimensions s = (n, h, a)
+    shows rank n h s < Suc h ⋅ Suc n ^ h
+proof -
+  have bounded: variables s ≤ n
+    using size
+    by (auto simp: dimensions.def)
+  have small: potential n h s < Suc n ^ h
+    by (rule search_potential_bound[OF ready bounded])
+  show ?thesis
+    using potential_digit[OF small level_bound[OF ready size]]
+    by (simp only: rank.def)
+qed
+
+/// Assuming a literal either opens an empty level or takes a decision
+/// at the new level. Both operations increase the rank.
+lemma assumption_progress:
+  assumes ready: search_invariant s
+      and size: dimensions s = (n, h, a)
+      and room: Suc (level s) < Array.length (control s)
+      and assumed: Assumptions.next_assumption explain s = Assumptions.Assumed u
+    shows dimensions u = (n, h, a) ∧ rank n h s < rank n h u
+proof -
+  have ordered: levels_ordered s
+    by (rule search_levels_ordered[OF ready])
+  have fit: assumptions_fit s
+    using ready
+    by (simp add: search_invariant.def)
+  have space: Suc (level s) < h
+    using size room
+    by (auto simp: dimensions.def)
+  have unchanged: dimensions (open_level s) = (n, h, a)
+    using size
+    by (simp add: dimensions.def open_level.def)
+  have opening: rank n h s < rank n h (open_level s)
+    by (simp add: rank.def potential_open_level[OF ordered room] open_level_fields)
+  have choosing: rank n h s < rank n h (decide_literal s l) for l
+  proof -
+    have increase: potential n h s < potential n h (decide_literal s l)
+      by (rule potential_decide_literal[OF ordered room space])
+    show ?thesis
+      by (rule rank_increase[OF level_bound[OF ready size] increase])
+  qed
+  have same: dimensions (decide_literal s l) = (n, h, a) for l
+    using size dimensions_decide_literal
+    by simp
+  show ?thesis
+    using next_assumption_assumed[OF fit assumed] opening unchanged choosing same
+    by blast
+qed
+
+/// A decision or assumption that fits on the stack preserves the
+/// invariant and increases the rank.
+lemma choice_progress:
+  assumes ready: search_invariant s
+      and size: dimensions s = (n, h, a)
+      and room: Suc (level s) < Array.length (control s)
+      and choice: Assumptions.next_assumption explain s = Assumptions.Assumed t ∨ decide s = (t, True)
+    shows search_invariant t ∧ dimensions t = (n, h, a) ∧ rank n h s < rank n h t
+proof -
+  have assumed: ?thesis if step: Assumptions.next_assumption explain s = Assumptions.Assumed t
+    using next_assumption_search[OF ready room step] assumption_progress[OF ready size room step]
+    by simp
+  have chosen: ?thesis if step: decide s = (t, True)
+  proof -
+    have space: Suc (level s) < h
+      using size room
+      by (auto simp: dimensions.def)
+    have increase: potential n h s < potential n h t
+      by (rule potential_decide[OF ready room space step])
+    have progress: rank n h s < rank n h t
+      by (rule rank_increase[OF level_bound[OF ready size] increase])
+    show ?thesis
+      using decide_search[OF ready room step] dimensions_decide[OF step] size progress
+      by simp
+  qed
+  show ?thesis
+    using choice assumed chosen
+    by blast
+qed
+
+/// Rounds in which no maintenance takes place.
+section Uninterrupted search
+
+/// A round is uninterrupted if propagation finds a conflict or the
+/// scheduler leaves the engine unchanged and lets the search decide.
+def uninterrupted : solver τ γ → prop where
+  uninterrupted s = ∀u. propagate s 0 = (u, 0) ⇒
+    maintain (derive_units (λt v. t) u) = (derive_units (λt v. t) u, False)
+
+/// No round reached in the next `fuel` steps performs maintenance.
+def uninterrupted_for : ℕ → solver τ γ → prop where
+  uninterrupted_for fuel s =
+    ∀k t. k < fuel ⇒ run k (λu v. u) s = Exhausted t ⇒ uninterrupted t
+
+/// Recover the last round of a search that consumed its entire budget.
+lemma exhausted_last:
+  assumes spent: run (Suc k) explain s = Exhausted t
+  obtains u where run k explain s = Exhausted u
+      and run (Suc Zero) explain u = Exhausted t
+proof -
+  have resumed: resume (run (Suc Zero) explain) (run k explain s) = Exhausted t
+    using spent
+    by (simp add: run_add)
+  show thesis
+    using resumed that
+    by (cases (run k explain s)) auto
+qed
+
+/// Any property preserved by a single uninterrupted round holds after
+/// every prefix of the interval that exhausts its fuel.
+lemma uninterrupted_prefix:
+    fixes P : solver τ γ → prop
+  assumes ready: search_invariant s
+      and before: P s
+      and step: ∀u v. search_invariant u ⇒ P u ⇒ uninterrupted u ⇒
+        run (Suc Zero) (λt i. t) u = Exhausted v ⇒ P v
+      and quiet: uninterrupted_for fuel s
+      and spent: run fuel (λu v. u) s = Exhausted t
+    shows P t
+using quiet spent
+proof (induct fuel arbitrary: t)
+  case Zero
+  then show ?case
+    using before
+    by auto
+next
+  case (Suc k u)
+  have quiet_k: uninterrupted_for (Suc k) s
+      and spent_k: run (Suc k) (λx v. x) s = Exhausted u
+    using Suc.prems
+    by auto
+  obtain w where earlier: run k (λx v. x) s = Exhausted w
+             and last: run (Suc Zero) (λx v. x) w = Exhausted u
+    by (rule exhausted_last[OF spent_k])
+  have weaker: j < Suc k if j < k for j
+    using that
+    by omega
+  have prefix: uninterrupted_for k s
+    using quiet_k weaker
+    by (auto simp: uninterrupted_for.def)
+  have last_index: k < Suc k
+    by omega
+  have final_round: uninterrupted w
+    using quiet_k earlier last_index
+    by (auto simp: uninterrupted_for.def)
+  have ready_w: search_invariant w
+    using run_search[OF ready explainer_identity, where fuel = k] earlier
+    by simp
+  show ?case
+    using step ready_w Suc.IH[OF prefix earlier] final_round last
+    by blast
+qed
+
+/// A successful search has a final round, even when it returns with
+/// unused fuel. Every earlier round continued the search.
+lemma satisfied_round:
+  assumes result: run fuel explain s = Satisfied t
+    shows ∃k < fuel. ∃u. run k explain s = Exhausted u ∧ run (Suc Zero) explain u = Satisfied t
+using result
+proof (induct fuel)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc n)
+  have resumed: resume (run (Suc Zero) explain) (run n explain s) = Satisfied t
+    using Suc.prems
+    by (simp add: run_add)
+  have alternatives: run n explain s = Satisfied t ∨
+      ∃u. run n explain s = Exhausted u ∧ run (Suc Zero) explain u = Satisfied t
+    using resumed
+    by (cases (run n explain s)) auto
+  have earlier: k < Suc n if k < n for k
+    using that
+    by omega
+  have last: n < Suc n
+    by simp
+  show ?case
+    using alternatives Suc.IH earlier last
+    by blast
+qed
+
+/// An invariant of continuing rounds supplies the precondition of the
+/// final successful round. Its postcondition may differ from the invariant.
+lemma uninterrupted_success:
+    fixes P Q : solver τ γ → prop
+  assumes ready: search_invariant s
+      and before: P s
+      and step: ∀u v. search_invariant u ⇒ P u ⇒ uninterrupted u ⇒
+        run (Suc Zero) (λt i. t) u = Exhausted v ⇒ P v
+      and terminal: ∀u v. search_invariant u ⇒ P u ⇒ uninterrupted u ⇒
+        run (Suc Zero) (λt i. t) u = Satisfied v ⇒ Q v
+      and quiet: uninterrupted_for fuel s
+      and result: run fuel (λu v. u) s = Satisfied t
+    shows Q t
+proof -
+  obtain k u where below: k < fuel
+               and spent: run k (λx i. x) s = Exhausted u
+               and found: run (Suc Zero) (λx i. x) u = Satisfied t
+    using satisfied_round[OF result]
+    by blast
+  have earlier: j < fuel if j < k for j
+    using that below
+    by omega
+  have prefix: uninterrupted_for k s
+      and final_round: uninterrupted u
+    using quiet earlier below spent
+    by (auto simp: uninterrupted_for.def)
+  have prior: P u
+    by (rule uninterrupted_prefix[where P = P, OF ready before step prefix spent])
+  have valid: search_invariant u
+    using run_search[OF ready explainer_identity, where fuel = k] spent
+    by simp
+  show ?thesis
+    using terminal valid prior final_round found
+    by blast
+qed
+
+/// Exhausting the budget in a round that encountered a conflict means
+/// that the engine learned a clause and continued.
+lemma exhausted_conflict:
+  assumes spent: run (Suc Zero) explain s = Exhausted t
+      and propagated: propagate s 0 = (u, c)
+      and found: 0 < c
+    shows resolve explain u c = Next t
+proof -
+  have detected: (0 <? c) = True
+    using found
+    by simp
+  have outcome: (case resolve explain u c of Next v ⇒ Exhausted v | Done r ⇒ r) = Exhausted t
+    using spent propagated detected
+    by (cases (inconsistent s)) (simp add: let_in.def)
+  show ?thesis
+    using outcome resolve_not_exhausted[of explain u c t]
+    by (cases (resolve explain u c)) auto
+qed
+
+/// With no conflict or maintenance, the only continuing steps are a
+/// decision and the processing of the next assumption.
+lemma exhausted_choice:
+  assumes spent: run (Suc Zero) explain s = Exhausted t
+      and propagated: propagate s 0 = (u, 0)
+      and derived: v = derive_units explain u
+      and idle: maintain v = (v, False)
+    shows Suc (level v) < Array.length (control v) ∧
+      (Assumptions.next_assumption explain v = Assumptions.Assumed t ∨ decide v = (t, True))
+proof -
+  have active: inconsistent s = False
+    using spent
+    by (cases (inconsistent s)) auto
+  have held: w = v if step: Assumptions.next_assumption explain v = Assumptions.AllHold w for w
+    using step
+    by (cases (Array.length (assumptions v) ≤? level v);
+      cases (value v (Maybe.default 0 (Array.get (assumptions v) (level v))));
+      simp add: Assumptions.next_assumption.def)
+  obtain w decided where picked: decide v = (w, decided)
+    by (cases (decide v)) auto
+  show ?thesis
+  proof (cases (Suc (level v) <? Array.length (control v)))
+    case True
+    then show ?thesis
+      using spent propagated derived idle active held picked
+      by (cases (Assumptions.next_assumption explain v); cases decided) (auto simp: let_in.def)
+  next
+    case False
+    then have ⊥
+      using spent propagated derived idle active held picked
+      by (cases (Assumptions.next_assumption explain v); cases decided) (auto simp: let_in.def)
+    then show ?thesis
+      by blast
+  qed
+qed
+
+/// A continuing round of propositional search preserves the dimensions
+/// and increases the rank when no maintenance intervenes.
+lemma round_progress:
+  assumes ready: search_invariant s
+      and size: dimensions s = (n, h, a)
+      and quiet: uninterrupted s
+      and spent: run (Suc Zero) (λu v. u) s = Exhausted t
+    shows search_invariant t ∧ dimensions t = (n, h, a) ∧ rank n h s < rank n h t
+proof -
+  let ?explain = λu v. u
+  obtain u c where propagated: propagate s 0 = (u, c)
+    by (cases (propagate s 0)) auto
+  have ready_u: search_invariant u
+    by (rule propagate_search[OF ready propagated])
+  have size_u: dimensions u = (n, h, a)
+    using size dimensions_propagate[OF propagated]
+    by simp
+  have growth: potential n h s ≤ potential n h u
+    by (rule potential_propagate[OF ready propagated])
+  show ?thesis
+  proof (cases (c = 0))
+    case False
+    have found: 0 < c
+      using False
+      by omega
+    have conflict: conflicting (values u) (arena u) c
+      by (rule propagate_conflict[OF ready propagated found])
+    have resolved: resolve ?explain u c = Next t
+      by (rule exhausted_conflict[OF spent propagated found])
+    have ready_t: search_invariant t
+      by (rule resolve_search[OF ready_u conflict explainer_identity resolved])
+    have same: dimensions t = (n, h, a)
+        and strict: potential n h u < potential n h t
+      using resolve_progress[OF ready_u size_u resolved]
+      by auto
+    have increase: potential n h s < potential n h t
+      using growth strict
+      by omega
+    show ?thesis
+      using ready_t same rank_increase[OF level_bound[OF ready size] increase]
+      by simp
+  next
+    case True
+    let ?v = derive_units ?explain u
+    have ready_v: search_invariant ?v
+      by (rule derive_units_search[OF ready_u explainer_identity])
+    have size_v: dimensions ?v = (n, h, a)
+      using size_u
+      by (simp add: dimensions_derive_units)
+    have clear: propagate s 0 = (u, 0)
+      using propagated True
+      by simp
+    have derived: ?v = derive_units ?explain u
+      by simp
+    have idle: maintain ?v = (?v, False)
+      using quiet clear
+      by (auto simp: uninterrupted.def)
+    have room: Suc (level ?v) < Array.length (control ?v)
+        and choice: Assumptions.next_assumption ?explain ?v = Assumptions.Assumed t ∨ decide ?v = (t, True)
+      using exhausted_choice[OF spent clear derived idle]
+      by auto
+    have ready_t: search_invariant t
+        and size_t: dimensions t = (n, h, a)
+        and strict: rank n h ?v < rank n h t
+      using choice_progress[OF ready_v size_v room choice]
+      by auto
+    have equal: rank n h ?v = rank n h u
+      using derive_units_levels[OF ready_u explainer_identity]
+      by (simp add: rank.def potential_derive_units[OF ready_u explainer_identity])
+    have depth: level u = level s
+      using propagate_frame[OF propagated]
+      by simp
+    have larger: Suc h ⋅ potential n h s ≤ Suc h ⋅ potential n h u
+      by (rule mul_le_mono_left[OF growth])
+    have movement: rank n h s ≤ rank n h u
+      using larger depth
+      by (simp only: rank.def; omega)
+    have progress: rank n h s < rank n h t
+      using movement equal strict
+      by omega
+    show ?thesis
+      using ready_t size_t progress
+      by simp
+  qed
+qed
+
+/// Each uninterrupted round that continues the search increases
+/// the rank by at least one. The result holds for arbitrary assumptions.
+theorem exhausted_rank:
+  assumes ready: search_invariant s
+      and size: dimensions s = (n, h, a)
+      and quiet: uninterrupted_for fuel s
+      and spent: run fuel (λu v. u) s = Exhausted t
+    shows search_invariant t ∧ dimensions t = (n, h, a) ∧ fuel + rank n h s ≤ rank n h t
+using quiet spent
+proof (induct fuel arbitrary: t)
+  case (Zero u)
+  then show ?case
+    using ready size
+    by auto
+next
+  case (Suc k u)
+  have quiet_k: uninterrupted_for (Suc k) s
+      and spent_k: run (Suc k) (λx v. x) s = Exhausted u
+    using Suc.prems
+    by auto
+  obtain w where before: run k (λu v. u) s = Exhausted w
+             and last: run (Suc Zero) (λu v. u) w = Exhausted u
+    by (rule exhausted_last[OF spent_k])
+  have weaker: j < Suc k if j < k for j
+    using that
+    by omega
+  have earlier_rounds: uninterrupted_for k s
+    using quiet_k weaker
+    by (auto simp: uninterrupted_for.def)
+  have last_index: k < Suc k
+    by omega
+  have final_round: uninterrupted w
+    using quiet_k before last_index
+    by (auto simp: uninterrupted_for.def)
+  have ready_w: search_invariant w
+      and size_w: dimensions w = (n, h, a)
+      and earlier: k + rank n h s ≤ rank n h w
+    using Suc.IH[OF earlier_rounds before]
+    by auto
+  have ready_u: search_invariant u
+      and size_u: dimensions u = (n, h, a)
+      and progress: rank n h w < rank n h u
+    using round_progress[OF ready_w size_w final_round last]
+    by auto
+  have later: Suc k + rank n h s ≤ rank n h u
+    using earlier progress
+    by omega
+  show ?case
+    using ready_u size_u later
+    by simp
+qed
+
+/// A search over `n` variables with `h` control entries cannot consume
+/// $(h+1)(n+1)^h$ rounds without maintenance.
+theorem exhausted_bound:
+  assumes ready: search_invariant s
+      and size: dimensions s = (n, h, a)
+      and quiet: uninterrupted_for fuel s
+      and spent: run fuel (λu v. u) s = Exhausted t
+    shows fuel + rank n h s < Suc h ⋅ Suc n ^ h
+proof -
+  have ready_t: search_invariant t
+      and size_t: dimensions t = (n, h, a)
+      and progress: fuel + rank n h s ≤ rank n h t
+    using exhausted_rank[OF ready size quiet spent]
+    by auto
+  show ?thesis
+    using progress rank_bound[OF ready_t size_t]
+    by omega
+qed
+
+/// Applying the interval bound to the search used by the solver.
+section Search from a loaded problem
+
+/// The outcome from which the solver reads its proposal.
+def search_outcome : ℕ → problem → outcome unit unit where
+  search_outcome fuel p =
+    let explain = (λt v. t) in
+    run_lucky (run fuel explain) explain (load defaults () p [])
+
+/// Projecting the outcome produces the raw answer before certification.
+lemma search_proposal:
+  shows search fuel p = proposal (length (clause_list p)) (search_outcome fuel p)
+by (simp add: search.def search_outcome.def let_in.def)
+
+/// Any engine at which the public search exhausts its budget satisfies
+/// the search invariant. The lucky phases can enter the loop only from
+/// such an engine, and each round preserves the invariant.
+lemma search_exhausted_invariant:
+  assumes formed: well_formed p
+      and spent: search_outcome fuel p = Exhausted t
+    shows search_invariant t
+proof -
+  let ?s = (load defaults () p [] : solver unit unit)
+  let ?explain = λu v. u
+  have checked: checked_search (variable_count p) (clause_list p) ?s
+    by (rule load_checked_search[OF formed]) simp
+  have ready: search_invariant ?s
+    using checked
+    by (simp add: checked_search.def)
+  have stack: variables ?s < Array.length (control ?s)
+    by (rule load_control)
+  have ran: run_lucky (run fuel ?explain) ?explain ?s = Exhausted t
+    using spent
+    by (simp add: search_outcome.def let_in.def)
+  obtain w where ready_w: search_invariant w
+             and entered: run fuel ?explain w = Exhausted t
+    by (rule run_lucky_exhausted[OF ready stack ran])
+  have kept: invariant_outcome (run fuel ?explain w)
+    by (rule run_search[OF ready_w explainer_identity])
+  show ?thesis
+    using kept entered
+    by simp
+qed
+
+/// In the public search the same bound holds after any prefix, including
+/// a prefix with restarts, reductions or inprocessing. The variable count
+/// and stack height are those at the start of the interval.
+theorem search_interval_bound:
+  assumes formed: well_formed p
+      and start: search_outcome offset p = Exhausted s
+      and size: dimensions s = (n, h, a)
+      and quiet: uninterrupted_for fuel s
+      and finish: search_outcome (offset + fuel) p = Exhausted t
+    shows fuel + rank n h s < Suc h ⋅ Suc n ^ h
+proof -
+  let ?explain = λu v. u
+  have resumed: resume (run fuel ?explain) (search_outcome offset p) = search_outcome (offset + fuel) p
+    by (simp add: search_outcome.def let_in.def run_lucky_add)
+  have spent: run fuel ?explain s = Exhausted t
+    using start finish resumed
+    by simp
+  have ready: search_invariant s
+    by (rule search_exhausted_invariant[OF formed start])
+  show ?thesis
+    by (rule exhausted_bound[OF ready size quiet spent])
+qed

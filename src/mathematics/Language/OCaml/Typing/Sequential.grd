@@ -1,0 +1,531 @@
+/// Compositional typing of sequential OCaml expressions.
+///
+/// A typed expression keeps its typing environment beside a returned
+/// value or a raised exception. Quantification over actual continuation
+/// stacks allows expressions to be sequenced under enclosing handlers.
+///
+/// A function `fun x -> c` has the type `a →[raised] b` when its body has
+/// the type `b` with the parameter of the type `a`
+/// ([`OCamlProgramLogic.contextual_type_function`]). Its closure captures
+/// only the bindings of its free atoms; the types of the others are
+/// discarded, as the logic is affine.
+theory Language.OCaml.Typing.Sequential where
+
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Equality
+open import Data.Maybe.Basic
+open import Foundations.DecidableEquality
+open import Function.Update
+open import Language.OCaml.ProgramLogic.Basic
+open import Language.OCaml.ProgramLogic.Context
+open import Language.OCaml.ProgramLogic.Lifting
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Constants
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Policy
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.Terms
+open import Language.OCaml.Typing.Basic
+open import Language.OCaml.Typing.Data
+open import Language.OCaml.Typing.Derivation
+open import Language.OCaml.Typing.Functions
+open import Language.OCaml.Typing.Judgement
+import Logic.Binding.Term as Named
+open import Logic.Separation.Basic
+open import Logic.Separation.Later
+open import Logic.Separation.Partial
+open import Sets.Set.Basic
+
+context OCamlProgramLogic where
+  include JudgementNotation
+
+  include Logic.Program.Notation
+
+  include SourceWPNotation
+
+  /// In any environment binding the free atoms and under any caller,
+  /// evaluating the expression returns a value of type `t` or raises a
+  /// value of type `raised`, keeping the environment in both branches.
+  def contextually_typed : type_assignment ρ α → semantic_type ρ α → term α → semantic_type ρ α → prop where
+    contextually_typed typing raised e t =
+      ∀env domain storage. bound env e ⇒ contextual (Evaluating e env) domain storage
+        (environment_type typing env) (λv. t v ⋆ environment_type typing env)
+        (λx. raised x ⋆ environment_type typing env)
+
+  /// Contextual typing entails the top-level judgement when the types of
+  /// outcomes and the typing environment are closed.
+  lemma contextually_typed_closed:
+    assumes typed: contextually_typed typing raised e t
+        and returned: semantic_type_laws t
+        and raising: semantic_type_laws raised
+      shows typing ⊨[raised] e : t
+  proof -
+    have environment_type typing env ⊢
+        𝒲𝒫 evaluation_thread e env domain storage
+          {λo. finished_type t raised o ⋆ environment_type typing env}
+      if binds: bound env e for env domain storage
+    proof -
+      have ctx: environment_type typing env ⊢ 𝒲𝒫[domain, storage] Evaluating e env
+          {λv. finished_type t raised (Returned v) ⋆ environment_type typing env,
+           λx. finished_type t raised (Uncaught x) ⋆ environment_type typing env}
+        using typed binds by (auto simp: contextually_typed.def contextual.def finished_type.simps)
+      have closed: ∀o. indexed_closed join units (finished_type t raised o ⋆ environment_type typing env)
+        using closed_finished_type[OF returned raising]
+        by (auto simp: indexed_closed.def intro: Indexed.closed_separating)
+      show ?thesis
+        using ctx closed
+        by (rule source_wp_evaluation[where
+          Q = (λo. finished_type t raised o ⋆ environment_type typing env)])
+    qed
+    then show ?thesis
+      by (simp only: typed.def; iprover)
+  qed
+
+  /// The immediate return of a typed value retains the environment for the
+  /// surrounding continuation, including when that continuation handles effects.
+  lemma contextual_type_immediate_value:
+    assumes laws: ∀x. semantic_type_laws (typing x)
+        and returns: ∀env. bound env e ⇒ ∃v. immediate_step env e (Return v) ∧
+          environment_type typing env ⊢ t v ⋆ environment_type typing env
+      shows contextually_typed typing raised e t
+  proof -
+    have contextual (Evaluating e env) domain storage (environment_type typing env)
+        (λv. t v ⋆ environment_type typing env) (λx. raised x ⋆ environment_type typing env)
+      if binds: bound env e for env domain storage
+    proof -
+      obtain v where immediate: immediate_step env e (Return v)
+                 and kept: environment_type typing env ⊢ t v ⋆ environment_type typing env
+        using binds returns by blast
+      have successor: contextual (Return v) domain storage (environment_type typing env)
+          (λv. t v ⋆ environment_type typing env) (λx. raised x ⋆ environment_type typing env)
+        by (rule contextual_consequence[where
+            R = (λv. t v ⋆ environment_type typing env) and
+            X = (λx. raised x ⋆ environment_type typing env)];
+          auto intro: contextual_return subset_refl simp: kept)
+      show ?thesis
+        by (rule contextual_consequence[OF contextual_immediate[OF immediate successor]
+          later_intro[OF closed_environment_type[OF laws]]]; auto intro: subset_refl)
+    qed
+    then show ?thesis
+      by (simp only: contextually_typed.def; iprover)
+  qed
+
+  /// A literal retains its type in every continuation.
+  lemma contextual_type_constant:
+    assumes laws: ∀x. semantic_type_laws (typing x)
+        and literal: constant_type c t
+      shows contextually_typed typing raised (constant_expression c) t
+  proof -
+    have kept: environment_type typing env ⊢ t (constant_value c) ⋆ environment_type typing env for env
+    proof -
+      have emp ⋆ environment_type typing env ⊢ t (constant_value c) ⋆ environment_type typing env
+        by (rule Indexed.separating_monotone[OF constant_value_type[OF literal] subset_refl])
+      then show ?thesis
+        using closed_environment_type[OF laws]
+        by (simp add: indexed_closed.def Indexed.separating_left_unit)
+    qed
+    show ?thesis
+      using kept by (auto intro: contextual_type_immediate_value[OF laws] immediate_step.intros)
+  qed
+
+  /// A resolved atom returns a copy of its assigned type.
+  lemma contextual_type_variable:
+    assumes laws: ∀x. semantic_type_laws (typing x)
+      shows contextually_typed typing raised (Named.var x) (typing x)
+  proof -
+    have ∃v. immediate_step env (Named.var x) (Return v) ∧
+        environment_type typing env ⊢ typing x v ⋆ environment_type typing env
+      if binds: bound env (Named.var x) for env
+    proof -
+      obtain v where found: atom_value env x = Just v
+        using binds by (auto simp: bound.def)
+      have (x, v) ∈ reverse env
+        using found by (auto simp: atom_value.def intro: lookup_member)
+      then have member: (x, v) ∈ env
+        by (simp add: member_reverse)
+      show ?thesis
+        using environment_type_member[OF laws member] found by (auto intro: immediate_step.intros)
+    qed
+    then show ?thesis
+      by (auto intro: contextual_type_immediate_value[OF laws])
+  qed
+
+  /// Typing composes through sequence: the unit value returned by the
+  /// first expression owns no resource, leaving the environment for the second.
+  lemma contextual_type_sequence:
+    assumes policy: lawful_policy policy
+        and laws: ∀x. semantic_type_laws (typing x)
+        and raising: semantic_type_laws raised
+        and first: contextually_typed typing raised e unit_type
+        and second: contextually_typed typing raised f t
+      shows contextually_typed typing raised (sequence e f) t
+  proof -
+    have contextual (Evaluating (sequence e f) env) domain storage (environment_type typing env)
+        (λv. t v ⋆ environment_type typing env) (λx. raised x ⋆ environment_type typing env)
+      if binds: bound env (sequence e f) for env domain storage
+    proof -
+      have left: bound env e and right: bound env f
+        using binds by (auto simp: bound.def sequence.def free_node)
+      have env_closed: indexed_closed join units (environment_type typing env)
+        by (rule closed_environment_type[OF laws])
+      have unit: unit_type v ⋆ environment_type typing env ⊢ environment_type typing env for v
+        using env_closed
+        by (auto simp: unit_type_values indexed_closed.def Indexed.separating_pure subset.def)
+      have delay: environment_type typing env ⊢ ▷▷environment_type typing env
+        using later_intro[OF env_closed] later_monotone[OF later_intro[OF env_closed]]
+        by (rule subset_trans)
+      have exn_closed: indexed_closed join units (raised x ⋆ environment_type typing env) for x
+        using raising env_closed
+        by (auto simp: semantic_type_laws.def assertion_laws.def indexed_closed.def intro: Indexed.closed_separating)
+      have before: contextual (Evaluating e env) domain storage (environment_type typing env)
+          (λv. unit_type v ⋆ environment_type typing env) (λx. raised x ⋆ environment_type typing env)
+        using first left by (simp only: contextually_typed.def; iprover)
+      have normal: ∀v. unit_type v ⋆ environment_type typing env ⊢ ▷▷environment_type typing env
+        using unit delay by (blast intro: subset_trans)
+      have exceptional: ∀x. raised x ⋆ environment_type typing env ⊢ ▷(raised x ⋆ environment_type typing env)
+        using later_intro[OF exn_closed] by blast
+      have operand: contextual (Evaluating e env) domain storage (environment_type typing env)
+          (λv. ▷▷environment_type typing env) (λx. ▷(raised x ⋆ environment_type typing env))
+        by (rule contextual_consequence[OF before subset_refl]; simp only: normal exceptional)
+      have successor: contextual (Evaluating f env) domain storage (environment_type typing env)
+          (λv. t v ⋆ environment_type typing env) (λx. raised x ⋆ environment_type typing env)
+        using second right by (auto simp: contextually_typed.def)
+      show ?thesis
+        by (rule contextual_consequence[OF contextual_sequence[where M = (environment_type typing env)
+          and X = (λx. raised x ⋆ environment_type typing env), OF policy operand successor]
+          later_intro[OF env_closed]]; auto intro: subset_refl)
+    qed
+    then show ?thesis
+      by (simp only: contextually_typed.def; iprover)
+  qed
+
+  /// An immediate wrapper preserves contextual typing when its operand's
+  /// free atoms are among those bound for the enclosing expression.
+  lemma contextual_type_operand:
+    assumes laws: ∀x. semantic_type_laws (typing x)
+        and operand: contextually_typed typing raised e t
+        and step: ∀env. immediate_step env outer (Evaluating e env)
+        and binds: ∀env. bound env outer ⇒ bound env e
+      shows contextually_typed typing raised outer t
+  proof -
+    have contextual (Evaluating outer env) domain storage (environment_type typing env)
+        (λv. t v ⋆ environment_type typing env) (λx. raised x ⋆ environment_type typing env)
+      if outer: bound env outer for env domain storage
+    proof -
+      have body: contextual (Evaluating e env) domain storage (environment_type typing env)
+          (λv. t v ⋆ environment_type typing env) (λx. raised x ⋆ environment_type typing env)
+        using operand binds outer by (auto simp: contextually_typed.def)
+      have immediate: immediate_step env outer (Evaluating e env)
+        using step by auto
+      show ?thesis
+        by (rule contextual_consequence[OF contextual_immediate[OF immediate body]
+          later_intro[OF closed_environment_type[OF laws]]]; auto intro: subset_refl)
+    qed
+    then show ?thesis
+      by (simp only: contextually_typed.def; iprover)
+  qed
+
+  /// A resolved path may occur as an expression.
+  lemma contextual_type_path:
+    assumes laws: ∀x. semantic_type_laws (typing x)
+        and operand: contextually_typed typing raised e t
+      shows contextually_typed typing raised (variable_expression e) t
+  by (rule contextual_type_operand[OF laws operand]; auto intro: immediate_step.intros
+    simp: bound.def variable_expression.def free_node)
+
+  /// Attributes preserve the contextual type of their expression.
+  lemma contextual_type_attributed:
+    assumes laws: ∀x. semantic_type_laws (typing x)
+        and operand: contextually_typed typing raised e t
+      shows contextually_typed typing raised (attributed attributes e) t
+  by (rule contextual_type_operand[OF laws operand]; auto intro: immediate_step.intros
+    simp: bound.def attributed.def free_node)
+
+  /// Fundamental theorem for the literal, variable, attribute and sequence
+  /// fragment: each source typing derivation validates the expression in
+  /// every actual continuation of the sequential machine.
+  theorem sequential_type_sound:
+    assumes derivation: sequential_type join units typing e t
+        and lawful: lawful_policy policy
+        and laws: ∀x. semantic_type_laws (typing x)
+        and raising: semantic_type_laws raised
+      shows contextually_typed typing raised e t
+  using derivation
+  by (induct rule: sequential_type.induct)
+    (auto intro: contextual_type_constant[OF laws] contextual_type_variable[OF laws]
+      contextual_type_path[OF laws] contextual_type_attributed[OF laws]
+      contextual_type_sequence[OF lawful laws raising])
+
+  /// At top level, the same source typing derivation guarantees that the
+  /// program returns or raises a value of its declared semantic type.
+  corollary sequential_type_top_level:
+    assumes derivation: sequential_type join units typing e t
+        and policy: lawful_policy policy
+        and laws: ∀x. semantic_type_laws (typing x)
+        and raising: semantic_type_laws raised
+      shows typing ⊨[raised] e : t
+  by (rule contextually_typed_closed[OF sequential_type_sound[OF derivation policy laws raising]
+    sequential_type_laws[OF derivation laws] raising])
+end
+
+context OCamlProgramLogic where
+  include PersistentStepIndexedLogic.Notation
+
+  include FunctionNotation
+
+  include JudgementNotation
+
+  include Logic.Program.Notation
+
+  section Functions
+
+  /// In an affine logic the type of an environment entails the type of the
+  /// bindings any filter keeps, the types of the others being discarded.
+  lemma environment_type_filter:
+    assumes laws: ∀x. semantic_type_laws (typing x)
+      shows environment_type typing env ⊢ environment_type typing (filter keep env)
+  proof (induct env)
+    case Nil
+    show ?case
+      by (simp add: environment_type.simps)
+  next
+    case (Cons entry rest)
+    obtain y u where entry: entry = (y, u)
+      by (cases entry; blast)
+    have kept: typing y u ⋆ environment_type typing rest ⊢
+        typing y u ⋆ environment_type typing (filter keep rest)
+      using Cons.hyps
+      by (rule Indexed.separating_monotone[OF subset_refl])
+    have typing y u ⋆ environment_type typing (filter keep rest) ⊢
+        environment_type typing (filter keep rest)
+      using Affine.affine_drop[OF closed_environment_type[OF laws]]
+      by (simp add: Indexed.separating_commutative)
+    then have dropped: typing y u ⋆ environment_type typing rest ⊢
+        environment_type typing (filter keep rest)
+      using kept
+      by (blast intro: subset_trans)
+    show ?case
+      using entry kept dropped
+      by (cases keep (y, u); simp add: environment_type.simps)
+  qed
+
+  /// The environment in which the body `e` of a writing `w -> e` of the
+  /// parameter case of `fun x -> c` runs: the bindings the closure captured
+  /// in `env`, which do not bind `w`, followed by `w`. When `env` binds the
+  /// free atoms of the function, this environment binds those of `e`, as
+  /// each other than `w` is free in the function.
+  lemma writing_bound:
+    assumes binds: bound env (function_expression (parameter label location
+          (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c])))
+        and same: clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+          clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c
+        and closure: closure = captured env (function_expression (parameter label location
+          (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c])))
+      shows (∀w'. (w, w') ∉ closure) ∧ bound (closure ++ [(w, v)]) e
+  proof -
+    have written: ys = [w] ∧
+        w ∉ Named.free (clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c) ∧
+        ∀z ∈ Named.free e. z ≠ w ⇒
+          z ∈ Named.free (clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c)
+      by (rule variable_writing[OF same])
+    have free: ∀z. z ∈ Named.free (function_expression (parameter label location
+          (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c]))) ⇔
+        z ∈ Named.free (clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c)
+      by (simp add: function_expression.def parameter.def scope.def free_node)
+    have fresh: ∀w'. (w, w') ∉ closure
+      using written free captured_free closure
+      by blast
+    have ∀z ∈ Named.free e. ∃u. atom_value (closure ++ [(w, v)]) z = Just u
+    proof intro
+         fix z
+      assume member: z ∈ Named.free e
+      show ∃u. atom_value (closure ++ [(w, v)]) z = Just u
+      proof (cases z = w)
+        case True
+        then show ?thesis
+          by (simp add: atom_value.def)
+      next
+        case False
+        then have needed: z ∈ Named.free (function_expression (parameter label location
+            (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c])))
+          using member written free
+          by auto
+        then obtain u where atom_value env z = Just u
+          using binds
+          by (auto simp: bound.def)
+        then obtain u' where found: atom_value closure z = Just u'
+          using captured_bound[OF needed] closure
+          by blast
+        have other: w ≠ z
+          using False
+          by auto
+        show ?thesis
+          using found other
+          by (simp add: atom_value.def)
+      qed
+    qed
+    then show ?thesis
+      using fresh
+      by (simp add: bound.def)
+  qed
+
+  /// The closure of `fun x -> c` in an environment binding its free atoms
+  /// has the type `a →[raised] b` when the body of every writing `w -> e`
+  /// of its parameter case has the contextual type `b` with `w` of the type
+  /// `a`. The closure's environment is the captured part of the
+  /// environment, whose type the environment's type entails by discarding
+  /// the rest; applying the closure under any caller takes two steps, to the
+  /// case and to its body, which keeps the caller's frames.
+  lemma function_closure_type:
+    assumes laws: ∀y. semantic_type_laws (typing y)
+        and domain: semantic_type_laws a
+        and codomain: semantic_type_laws b
+        and raising: semantic_type_laws raised
+        and body: ∀ys w e. clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+            clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c ⇒
+          contextually_typed typing(w := a) raised e b
+        and binds: bound env (function_expression (parameter label location
+          (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c])))
+      shows environment_type typing env ⊢
+        (a →[raised] b) (function_closure env (parameter label location
+          (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c]))) ⋆
+        environment_type typing env
+  proof -
+    obtain closure where closure: closure = captured env (function_expression (parameter label location
+        (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c])))
+      by blast
+    have returned_closed: ∀u. indexed_closed join units (b u)
+      using codomain
+      by (simp add: semantic_type_laws.def assertion_laws.def)
+    have raised_closed: ∀u. indexed_closed join units (raised u)
+      using raising
+      by (simp add: semantic_type_laws.def assertion_laws.def)
+    have applied: (environment_type typing closure ⋆ a v) ⋆ continuation K domain storage Q b raised ⊢
+        𝒲𝒫 mk_thread (Applying (Closure closure (function_expression (parameter label location
+          (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c])))) [v]) K () domain storage {Q}
+      for v domain storage K Q
+    proof -
+      let ?C = continuation K domain storage Q b raised
+      have continues: ∀ys w e. clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+            clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c ⇒
+          (environment_type typing closure ⋆ a v) ⋆ ?C ⊢
+          𝒲𝒫 mk_thread (Evaluating e (closure ++ [(w, v)])) (remaining [] K) () domain storage {Q}
+      proof intro
+           fix ys w e
+        assume same: clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+          clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c
+        let ?E = environment_type typing(w := a) (closure ++ [(w, v)])
+        have fresh: ∀w'. (w, w') ∉ closure
+          using writing_bound[OF binds same closure]
+          by blast
+        have extended: bound (closure ++ [(w, v)]) e
+          using writing_bound[OF binds same closure]
+          by blast
+        have typed: contextual (Evaluating e (closure ++ [(w, v)])) domain storage ?E
+            (λu. b u ⋆ ?E) (λu. raised u ⋆ ?E)
+          using body same extended
+          by (auto simp: contextually_typed.def)
+        have normal: ∀u. b u ⋆ ?E ⊢ b u
+          using Affine.affine_drop returned_closed
+          by blast
+        have exceptional: ∀u. raised u ⋆ ?E ⊢ raised u
+          using Affine.affine_drop raised_closed
+          by blast
+        have entered: (environment_type typing closure ⋆ a v) ⋆ ?C ⊢
+            ?E ⋆ continuation K domain storage Q (λu. b u ⋆ ?E) (λu. raised u ⋆ ?E)
+          using Indexed.separating_monotone[OF subset_refl[of (environment_type typing(w := a) (closure ++ [(w, v)]))]
+              continuation_monotone[OF normal exceptional]]
+            environment_type_fresh[OF laws domain fresh]
+          by simp
+        show (environment_type typing closure ⋆ a v) ⋆ ?C ⊢
+            𝒲𝒫 mk_thread (Evaluating e (closure ++ [(w, v)])) (remaining [] K) () domain storage {Q}
+          using subset_trans[OF entered contextual_elim[OF typed]]
+          by (simp add: remaining.simps)
+      qed
+      have closed: indexed_closed join units ((environment_type typing closure ⋆ a v) ⋆ ?C)
+        using closed_environment_type[OF laws] domain closed_continuation
+        by (auto simp: semantic_type_laws.def assertion_laws.def indexed_closed.def
+          intro: Indexed.closed_separating)
+      have delay: (environment_type typing closure ⋆ a v) ⋆ ?C ⊢
+          ▷▷((environment_type typing closure ⋆ a v) ⋆ ?C)
+        using later_intro[OF closed] later_monotone[OF later_intro[OF closed]]
+        by (rule subset_trans)
+      have unbound: ¬binding_symbol (Component (Parameter label location False))
+        by (simp add: binding_symbol.simps)
+      have ▷▷((environment_type typing closure ⋆ a v) ⋆ ?C) ⊢
+          𝒲𝒫 mk_thread (Applying (Closure closure (function_expression (parameter label location
+            (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c])))) [v]) K () domain storage {Q}
+        using later_monotone[OF wp_thread_variable_case[OF unbound continues]] wp_thread_parameter
+        by (rule subset_trans)
+      then show ?thesis
+        by (rule subset_trans[OF delay])
+    qed
+    have narrowed: environment_type typing env ⊢ environment_type typing closure
+      using environment_type_filter[OF laws] closure
+      by (simp add: captured.def)
+    have contract: contextual (Applying (function_closure env (parameter label location
+          (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c]))) [v]) domain storage
+        (environment_type typing env ⋆ a v) b raised
+      for v domain storage
+    proof -
+      have usable: (environment_type typing env ⋆ a v) ⋆ continuation K domain storage Q b raised ⊢
+          𝒲𝒫 mk_thread (Applying (function_closure env (parameter label location
+            (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c]))) [v]) K () domain storage {Q}
+        for K Q
+      proof -
+        have (environment_type typing env ⋆ a v) ⋆ continuation K domain storage Q b raised ⊢
+            (environment_type typing closure ⋆ a v) ⋆ continuation K domain storage Q b raised
+          by (rule Indexed.frame[OF Indexed.frame[OF narrowed]])
+        then show ?thesis
+          using applied[of v domain storage K Q] closure
+          by (auto simp: function_closure.def intro: subset_trans)
+      qed
+      show ?thesis
+        using usable
+        by (simp only: contextual_iff; iprover)
+    qed
+    have ∀v domain storage. environment_type typing env ⊢
+        a v −∗ contextual_assertion (Applying (function_closure env (parameter label location
+          (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c]))) [v]) domain storage b raised
+      using contract
+      by (simp add: contextual.def Indexed.separating_adjunction)
+    then have environment_type typing env ⊢ function_contract raised a b
+        (function_closure env (parameter label location
+          (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c])))
+      by (auto simp: function_contract_iff subset.def universal.def)
+    then have typed: environment_type typing env ⊢
+        (a →[raised] b) (function_closure env (parameter label location
+          (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c])))
+      by (rule function_type_intro[OF assertion_laws_environment_type[OF laws]])
+    have environment_type typing env ⋆ environment_type typing env ⊢
+        (a →[raised] b) (function_closure env (parameter label location
+          (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c]))) ⋆
+        environment_type typing env
+      by (rule Indexed.separating_monotone[OF typed subset_refl])
+    then show ?thesis
+      using assertion_laws_duplicate[OF assertion_laws_environment_type[OF laws]]
+      by (blast intro: subset_trans)
+  qed
+
+  /// The rule for `fun x -> c`: the function has the type `a →[raised] b`
+  /// in every continuation when the body of every writing `w -> e` of its
+  /// parameter case has the type `b` with `w` of the type `a`. The premise
+  /// ranges over every writing, as the machine opens the case up to
+  /// renaming its bound atom. Affinity discards the types of the bindings
+  /// the closure does not capture.
+  theorem contextual_type_function:
+    assumes laws: ∀y. semantic_type_laws (typing y)
+        and domain: semantic_type_laws a
+        and codomain: semantic_type_laws b
+        and raising: semantic_type_laws raised
+        and body: ∀ys w e. clause ys (node (Pattern (VariablePattern n)) [Named.var w]) Nothing e =
+            clause [x] (node (Pattern (VariablePattern n)) [Named.var x]) Nothing c ⇒
+          contextually_typed typing(w := a) raised e b
+      shows contextually_typed typing raised (function_expression (parameter label location
+        (scope [x] [node (Pattern (VariablePattern n)) [Named.var x]; c]))) (a →[raised] b)
+  using function_closure_type[OF laws domain codomain raising body]
+  by (auto intro: contextual_type_immediate_value[OF laws] immediate_step.intros)
+end

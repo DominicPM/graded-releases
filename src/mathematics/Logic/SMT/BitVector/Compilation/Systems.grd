@@ -1,0 +1,1029 @@
+/// Compilation and checked refutation of quantifier-free word-equation systems.
+///
+/// Premise equations and the negated conclusion share one input environment and
+/// one accumulated gate stack. The exported query is satisfiable exactly when a
+/// source environment satisfies every premise and violates the conclusion.
+theory Logic.SMT.BitVector.Compilation.Systems where
+
+open import Algebra.BigOperators.List
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.List.Enumeration
+open import Data.Maybe.Basic as Maybe
+import Data.Maybe.Combination as Combination
+open import Data.Word.Binary
+open import Data.Word.Bitvector.Basic as Word
+open import Data.Word.Bitvector.Bitwise
+open import Logic.Propositional.CNF.Basic as CNF
+import Logic.Propositional.CNF.Partial as Partial
+open import Logic.Propositional.CNF.Semantics as Propositional
+open import Logic.Propositional.Circuit.Clauses.Vector as Vector
+import Logic.SMT.BitVector.Basic as Wire
+open import Logic.SMT.BitVector.Compilation.Basic
+open import Logic.SMT.BitVector.Compilation.Models as Models
+import Logic.SMT.BitVector.Semantics as Meaning
+import Logic.SMT.BitVector.Syntax as Term
+
+/// The compiled premise equalities and final disequality miter of a word-equation system.
+structure system_translation = SystemTranslation
+  premise_wires : list (list ℕ),
+  conclusion_wires : list ℕ,
+  system_state : translation
+
+/// The first unused Boolean wire of a compiled equation system.
+def system_frontier : system_translation → ℕ where
+  system_frontier result = next_wire (system_state result)
+
+/// The charged input declarations and term visits of a compiled equation system.
+def system_visits : system_translation → ℕ where
+  system_visits result = visited_nodes (system_state result)
+
+/// Compile premise equalities in sequence over one shared input environment.
+fun compile_premises : limits →
+    list (list ℕ) → translation →
+    list (Term.term × Term.term) →
+    maybe (list (list ℕ) × translation) where
+  compile_premises bounds ports state [] =
+    Just ([], state) |
+  compile_premises bounds ports state ((left, right) # remaining) =
+    Maybe.bind
+      (compile bounds ports (pending state) (next_wire state) (visited_nodes state)
+        (Term.ExclusiveDisjunction left right))
+      (λfirst. Maybe.map
+        (λrest. (wires first # fst rest, snd rest))
+        (compile_premises bounds ports first remaining))
+
+/// Compile every premise equality followed by the negated conclusion.
+def compile_system : limits → list ℕ →
+    list (Term.term × Term.term) →
+    Term.term → Term.term →
+    maybe system_translation where
+  compile_system bounds signature premises left right =
+    with_inputs bounds 0 0 signature (λtotal count.
+      Maybe.bind
+        (compile_premises bounds (interval_blocks 0 signature)
+          (Translation [] [] total count) premises)
+        (λprefix. Maybe.map
+          (λresult. SystemTranslation (fst prefix)
+            (wires result)
+            result)
+          (compile bounds
+            (interval_blocks 0 signature)
+            (pending (snd prefix))
+            (next_wire (snd prefix))
+            (visited_nodes (snd prefix))
+            (Term.ExclusiveDisjunction left right))))
+
+/// The exact premise-equality and conclusion-disequality Boolean query.
+def system_clauses : system_translation → cnf ℕ where
+  system_clauses result =
+    translation_clauses (system_state result) ++
+    concat (List.map
+      (λblock. List.map (λwire. [Negative wire]) block)
+      (premise_wires result)) ++
+    [List.map Positive (conclusion_wires result)]
+
+/// Boolean negation is true exactly when its input is false.
+lemma negate_true_iff_false [simp]:
+  shows negate b = True ⇔ b = False
+by (cases b) auto
+
+/// Negative unit clauses force every wire in one premise XOR block low.
+lemma negative_units_correct:
+  fixes v : ℕ → bool
+    and block : list ℕ
+  shows evaluate v (List.map (λwire. [Negative wire]) block) = True ⇔
+    (∀i. i ∈ block ⇒ v i = False)
+by (induct block) auto
+
+/// The concatenated premise blocks force every premise XOR bit low.
+lemma premise_clauses_correct:
+  fixes v : ℕ → bool
+    and blocks : list (list ℕ)
+  shows evaluate v (concat (List.map
+      (λblock. List.map (λwire. [Negative wire]) block) blocks)) = True ⇔
+    (∀block. block ∈ blocks ⇒ ∀i. i ∈ block ⇒ v i = False)
+by (induct blocks) (auto simp: negative_units_correct)
+
+/// The system clauses are precisely the gate equations, zero premise XORs,
+/// and a nonzero conclusion XOR.
+lemma system_clauses_correct:
+    fixes v : ℕ → bool
+  assumes compatible: allb Wire.compatible
+      (pending (system_state result)) = True
+    shows evaluate v (system_clauses result) = True ⇔
+      ((∀c. c ∈ pending (system_state result) ⇒ Wire.holds v c) ∧
+       (∀block. block ∈ premise_wires result ⇒ ∀i. i ∈ block ⇒ v i = False) ∧
+       Word.value (decode v (conclusion_wires result)) ≠ Zero)
+proof -
+  have gates: evaluate v (translation_clauses
+      (system_state result)) = True ⇔
+      (∀c. c ∈ pending (system_state result) ⇒ Wire.holds v c)
+    using Wire.encode_correct[OF compatible, where v = v]
+    by (simp add: translation_clauses.def List.list.every_member)
+  have premises: evaluate v (concat (List.map
+      (λblock. List.map (λwire. [Negative wire]) block)
+      (premise_wires result))) = True ⇔
+      (∀block. block ∈ premise_wires result ⇒ ∀i. i ∈ block ⇒ v i = False)
+    by (rule premise_clauses_correct)
+  have conclusion: evaluate v
+      [List.map Positive (conclusion_wires result)] = True ⇔
+      Word.value (decode v (conclusion_wires result)) ≠ Zero
+    by (simp add: positive_clause_nonzero)
+  show ?thesis
+    using gates premises conclusion
+    by (simp add: system_clauses.def conjunction_true_iff)
+qed
+
+/// Sequential premise compilation preserves compatibility of every accumulated gate.
+lemma compile_premises_compatible:
+  assumes prior: ∀c. c ∈ pending state ⇒ Wire.compatible c = True
+      and run: compile_premises bounds ports state premises = Just result
+    shows ∀c. c ∈ pending (snd result) ⇒ Wire.compatible c = True
+using prior run
+proof (induct premises arbitrary: state result)
+  case Nil
+  then show ?case
+    by auto
+next
+  case (Cons pair remaining state' result' c')
+  obtain left right where pair: pair = (left, right)
+    by (cases pair) auto
+  obtain first rest where
+      compiled: compile bounds ports
+        (pending state') (next_wire state') (visited_nodes state')
+        (Term.ExclusiveDisjunction left right) = Just first
+      and continued: compile_premises bounds ports first remaining = Just rest
+      and result: result' = (wires first # fst rest, snd rest)
+    using Cons.prems(2)
+    by (auto simp only: pair compile_premises.simps Maybe.bind_eq_just
+      Maybe.map_eq_just)
+  have first_compatible: ∀c. c ∈ pending first ⇒ Wire.compatible c = True
+    by (rule compile_compatible[OF Cons.prems(1) compiled])
+  have rest_compatible: ∀c. c ∈ pending (snd rest) ⇒ Wire.compatible c = True
+    by (rule Cons.IH[OF first_compatible continued])
+  show ?case
+    using rest_compatible Cons.prems(3)
+    by (simp only: result snd_pair)
+qed
+
+/// A pointwise Boolean property yields the corresponding finite conjunction.
+lemma allb_compatible_intro:
+  assumes ∀c. c ∈ constraints ⇒ Wire.compatible c = True
+    shows allb Wire.compatible constraints = True
+using assms
+by (induct constraints) (auto simp: conjunction_true_iff)
+
+/// Every gate emitted by a successful equation-system compilation has matching widths.
+lemma compile_system_compatible:
+  assumes run: compile_system bounds signature premises left right = Just result
+    shows allb Wire.compatible (pending (system_state result)) = True
+proof -
+  have input_run: with_inputs bounds 0 0 signature
+      (λtotal count. Maybe.bind
+        (compile_premises bounds (interval_blocks 0 signature)
+          (Translation [] [] total count) premises)
+        (λprefix. Maybe.map
+          (λfinal. SystemTranslation (fst prefix) (wires final) final)
+          (compile bounds
+            (interval_blocks 0 signature)
+            (pending (snd prefix))
+            (next_wire (snd prefix))
+            (visited_nodes (snd prefix))
+            (Term.ExclusiveDisjunction left right)))) = Just result
+    using run
+    by (simp only: compile_system.def)
+  have expanded: Maybe.bind
+      (compile_premises bounds (interval_blocks 0 signature)
+        (Translation [] [] (Σn ← signature. n) (length signature)) premises)
+      (λprefix. Maybe.map
+        (λfinal. SystemTranslation (fst prefix) (wires final) final)
+        (compile bounds
+          (interval_blocks 0 signature)
+          (pending (snd prefix))
+          (next_wire (snd prefix))
+          (visited_nodes (snd prefix))
+          (Term.ExclusiveDisjunction left right))) = Just result
+    using with_inputs_result[OF input_run]
+    by simp
+  obtain prefix final where
+      premises_run: compile_premises bounds (interval_blocks 0 signature)
+        (Translation [] [] (Σn ← signature. n) (length signature)) premises =
+          Just prefix
+      and conclusion_run: compile bounds
+        (interval_blocks 0 signature)
+        (pending (snd prefix))
+        (next_wire (snd prefix))
+        (visited_nodes (snd prefix))
+        (Term.ExclusiveDisjunction left right) = Just final
+      and result: result = SystemTranslation (fst prefix) (wires final) final
+    using expanded
+    by (auto simp only: Maybe.bind_eq_just Maybe.map_eq_just)
+  have initial: ∀c.
+      c ∈ pending (Translation [] [] (Σn ← signature. n) (length signature)) ⇒
+      Wire.compatible c = True
+    by simp
+  have premises_compatible: ∀c.
+      c ∈ pending (snd prefix) ⇒ Wire.compatible c = True
+    by (rule compile_premises_compatible[OF initial premises_run])
+  have conclusion_compatible: ∀c.
+      c ∈ pending final ⇒ Wire.compatible c = True
+    by (rule compile_compatible[OF premises_compatible conclusion_run])
+  have all: allb Wire.compatible (pending final) = True
+    by (rule allb_compatible_intro[OF conclusion_compatible])
+  show ?thesis
+    using all
+    by (simp only: result system_state.simps)
+qed
+
+/// A source equation holds when both terms evaluate to the same finite word.
+def source_equation : list Word.bitvector →
+    (Term.term × Term.term) → prop where
+  source_equation words equation =
+    (∃value. Meaning.value words (fst equation) = Just value ∧
+      Meaning.value words (snd equation) = Just value)
+
+/// Validity of a word-equation system: every source environment satisfying
+/// every premise equality also satisfies the requested conclusion equality.
+def system_equivalent : list ℕ →
+    list (Term.term × Term.term) →
+    Term.term → Term.term → prop where
+  system_equivalent signature premises left right =
+    (∀words. List.map Word.size words = signature ⇒
+      (∀equation. equation ∈ premises ⇒ source_equation words equation) ⇒
+      (∃value. Meaning.value words left = Just value ∧
+        Meaning.value words right = Just value))
+
+/// Project the exact system clauses; failed compilation is the satisfiable empty query.
+def system_query_clauses : limits → list ℕ →
+    list (Term.term × Term.term) →
+    Term.term → Term.term →
+    CNF.cnf ℕ where
+  system_query_clauses bounds signature premises left right =
+    (case compile_system bounds signature premises left right of
+       Nothing ⇒ []
+     | Just result ⇒ system_clauses result)
+
+/// Project the exact native Boolean-variable frontier.
+def system_query_variables : limits → list ℕ →
+    list (Term.term × Term.term) →
+    Term.term → Term.term → ℕ where
+  system_query_variables bounds signature premises left right =
+    (case compile_system bounds signature premises left right of
+       Nothing ⇒ Zero
+     | Just result ⇒ system_frontier result)
+
+/// Closed computation evidence for the equation-system compiler and its
+/// query projections. The quantified conjunction occupies one reflection
+/// packet entry while exposing every defining equation to checked reduction.
+lemma system_computation:
+  shows
+    (∀bounds ports state.
+      compile_premises bounds ports state [] = Just ([], state)) ∧
+    (∀bounds ports state left right remaining.
+      compile_premises bounds ports state ((left, right) # remaining) =
+        Maybe.bind
+          (compile bounds ports
+            (pending state) (next_wire state) (visited_nodes state)
+            (Term.ExclusiveDisjunction left right))
+          (λfirst. Maybe.map
+            (λrest. (wires first # fst rest, snd rest))
+            (compile_premises bounds ports first remaining))) ∧
+    (∀bounds signature premises left right.
+      compile_system bounds signature premises left right =
+        with_inputs bounds 0 0 signature (λtotal count.
+          Maybe.bind
+            (compile_premises bounds (interval_blocks 0 signature)
+              (Translation [] [] total count) premises)
+            (λprefix. Maybe.map
+              (λresult. SystemTranslation (fst prefix) (wires result) result)
+              (compile bounds
+                (interval_blocks 0 signature)
+                (pending (snd prefix))
+                (next_wire (snd prefix))
+                (visited_nodes (snd prefix))
+                (Term.ExclusiveDisjunction left right))))) ∧
+    (∀result. system_clauses result =
+      translation_clauses (system_state result) ++
+      concat (List.map
+        (λblock. List.map (λwire. [Negative wire]) block)
+        (premise_wires result)) ++
+      [List.map Positive (conclusion_wires result)]) ∧
+    (∀bounds signature premises left right.
+      system_query_clauses bounds signature premises left right =
+        (case compile_system bounds signature premises left right of
+           Nothing ⇒ []
+         | Just result ⇒ system_clauses result)) ∧
+    (∀bounds signature premises left right.
+      system_query_variables bounds signature premises left right =
+        (case compile_system bounds signature premises left right of
+           Nothing ⇒ Zero
+         | Just result ⇒ system_frontier result)) ∧
+    (∀premises conclusion state.
+      premise_wires (SystemTranslation premises conclusion state) = premises) ∧
+    (∀premises conclusion state.
+      conclusion_wires (SystemTranslation premises conclusion state) = conclusion) ∧
+    (∀premises conclusion state.
+      system_state (SystemTranslation premises conclusion state) = state) ∧
+    (∀premises conclusion state.
+      system_frontier (SystemTranslation premises conclusion state) = next_wire state) ∧
+    (∀premises conclusion state.
+      system_visits (SystemTranslation premises conclusion state) = visited_nodes state)
+by (simp only: compile_premises.simps compile_system.def system_clauses.def
+  system_query_clauses.def system_query_variables.def premise_wires.simps
+  conclusion_wires.simps system_state.simps system_frontier.def system_visits.def)
+
+/// The recorded XOR blocks denote the corresponding source premise pairs.
+fun premise_outputs :
+    list Word.bitvector → (ℕ → bool) →
+    list (Term.term × Term.term) →
+    list (list ℕ) → prop where
+  premise_outputs words v [] [] = ⊤ |
+  premise_outputs words v ((left, right) # premises) (block # blocks) =
+    (Meaning.value words
+      (Term.ExclusiveDisjunction left right) =
+        Just (decode v block) ∧
+      premise_outputs words v premises blocks) |
+  premise_outputs words v _ _ = ⊥
+
+/// A completed premise sequence retains every gate equation from its input stack.
+lemma compile_premises_prior_holds:
+  assumes run: compile_premises bounds ports state premises = Just result
+      and holds: ∀c. c ∈ pending (snd result) ⇒ Wire.holds v c
+    shows ∀c. c ∈ pending state ⇒ Wire.holds v c
+using run holds
+proof (induct premises arbitrary: state result)
+  case Nil
+  then show ?case
+    by auto
+next
+  case (Cons pair remaining state' result')
+  obtain left right where pair: pair = (left, right)
+    by (cases pair) auto
+  obtain first rest where
+      compiled: compile bounds ports
+        (pending state') (next_wire state') (visited_nodes state')
+        (Term.ExclusiveDisjunction left right) = Just first
+      and continued: compile_premises bounds ports first remaining = Just rest
+      and result: result' = (wires first # fst rest, snd rest)
+    using Cons.prems(1)
+    by (auto simp only: pair compile_premises.simps Maybe.bind_eq_just
+      Maybe.map_eq_just)
+  have rest_holds: ∀c. c ∈ pending (snd rest) ⇒ Wire.holds v c
+    using Cons.prems(2)
+    by (simp only: result snd_pair)
+  have first_holds: ∀c. c ∈ pending first ⇒ Wire.holds v c
+    by (rule Cons.IH[OF continued rest_holds])
+  show ?case
+    by (rule compile_prior_holds[OF compiled first_holds])
+qed
+
+/// Every recorded premise block denotes its source XOR under any valuation
+/// satisfying the complete accumulated gate stack.
+lemma compile_premises_sound:
+  assumes run: compile_premises bounds ports state premises = Just result
+      and holds: ∀c. c ∈ pending (snd result) ⇒ Wire.holds v c
+    shows premise_outputs (List.map (decode v) ports) v premises (fst result)
+using run holds
+proof (induct premises arbitrary: state result)
+  case Nil
+  then show ?case
+    by auto
+next
+  case (Cons pair remaining state' result')
+  obtain left right where pair: pair = (left, right)
+    by (cases pair) auto
+  obtain first rest where
+      compiled: compile bounds ports
+        (pending state') (next_wire state') (visited_nodes state')
+        (Term.ExclusiveDisjunction left right) = Just first
+      and continued: compile_premises bounds ports first remaining = Just rest
+      and result: result' = (wires first # fst rest, snd rest)
+    using Cons.prems(1)
+    by (auto simp only: pair compile_premises.simps Maybe.bind_eq_just
+      Maybe.map_eq_just)
+  have rest_holds: ∀c. c ∈ pending (snd rest) ⇒ Wire.holds v c
+    using Cons.prems(2)
+    by (simp only: result snd_pair)
+  have first_holds: ∀c. c ∈ pending first ⇒ Wire.holds v c
+    by (rule compile_premises_prior_holds[OF continued rest_holds])
+  have first_value: Meaning.value (List.map (decode v) ports)
+      (Term.ExclusiveDisjunction left right) = Just (decode v (wires first))
+    by (rule compile_sound[OF compiled first_holds])
+  have rest_outputs: premise_outputs (List.map (decode v) ports) v
+      remaining (fst rest)
+    by (rule Cons.IH[OF continued rest_holds])
+  show ?case
+    using first_value rest_outputs
+    by (simp only: pair result fst_pair premise_outputs.simps)
+qed
+
+/// A decoded zero word has no true wire, at any width.
+lemma decode_zero_bits:
+  assumes zero: Word.value (decode v block) = Zero
+      and inside: i ∈ block
+    shows v i = False
+proof (cases (v i))
+  case False
+  then show ?case
+    by simp
+next
+  case True
+  have some: lift (anyb v block)
+    by (simp only: List.anyb_member; witness i; simp add: inside True)
+  have any: anyb v block = True
+    using some
+    by (simp only: true_iff)
+  have evaluated: evaluate_clause v (List.map Positive block) = True
+    using any
+    by (simp only: positive_clause_any)
+  have nonzero: Word.value (decode v block) ≠ Zero
+    using evaluated positive_clause_nonzero[where v = v and xs = block]
+    by blast
+  show ?case
+    using zero nonzero
+    by blast
+qed
+
+/// Source premise equalities force every recorded XOR-output bit low.
+lemma premise_outputs_zero:
+  assumes outputs: premise_outputs words v premises blocks
+      and equations: ∀equation. equation ∈ premises ⇒ source_equation words equation
+      and block: block ∈ blocks
+      and inside: i ∈ block
+    shows v i = False
+using outputs equations block inside
+proof (induct premises arbitrary: blocks block)
+  case Nil
+  then show ?case
+    by (cases blocks) auto
+next
+  case (Cons equation remaining blocks' target')
+  obtain left right where equation: equation = (left, right)
+    by (cases equation) auto
+  show ?case
+  proof (cases blocks')
+    case Nil
+    then show ?thesis
+      using Cons.prems(3)
+      by simp
+  next
+    case (Cons first rest)
+    have head_output: Meaning.value words
+        (Term.ExclusiveDisjunction left right) =
+          Just (decode v first)
+        and rest_outputs: premise_outputs words v remaining rest
+      using Cons.prems(2)
+      by (simp only: equation Cons premise_outputs.simps)
+    obtain word where
+        left_value: Meaning.value words left = Just word
+        and right_value: Meaning.value words right = Just word
+      using Cons.prems(3)
+      by (auto simp: equation source_equation.def)
+    have decoded: decode v first = word XOR word
+      using head_output
+      by (simp only: Meaning.value.simps left_value right_value
+        Combination.map2.simps Maybe.map.simps; auto)
+    have zero: Word.value (decode v first) = Zero
+    proof -
+      have same_width: Word.size word =
+          Word.size word
+        by simp
+      have Word.value (word XOR word) = Zero
+        using value_bitwise_xor_eq_zero[OF same_width]
+        by simp
+      then show ?thesis
+        using decoded
+        by simp
+    qed
+    have target_cases: target' = first ∨ target' ∈ rest
+      using Cons.prems(4) Cons
+      by auto
+    show ?thesis
+      using target_cases
+    proof
+      assume same: target' = first
+      have target_inside: i ∈ first
+        using Cons.prems(5) same
+        by simp
+      show ?thesis
+        by (rule decode_zero_bits[OF zero target_inside])
+    next
+      assume target_rest: target' ∈ rest
+      have rest_equations: ∀pair. pair ∈ remaining ⇒ source_equation words pair
+        using Cons.prems(3)
+        by auto
+      show ?thesis
+        by (rule Cons.IH[OF rest_outputs rest_equations target_rest Cons.prems(5)])
+    qed
+  qed
+qed
+
+/// A premise sequence extends every finite assignment that already realizes
+/// its shared inputs and prior gate stack.
+lemma compile_premises_realizes:
+  assumes run: compile_premises bounds ports state premises = Just result
+      and frontier: length prefix = next_wire state
+      and prior: forces prefix (pending state)
+      and inputs: ∀i. i ∈ concat ports ⇒ i < length prefix
+      and outputs: ∀i. i ∈ wires state ⇒ i < length prefix
+    shows ∃suffix. realizes (prefix ++ suffix) (snd result)
+using run frontier prior inputs outputs
+proof (induct premises arbitrary: state result prefix)
+  case Nil
+  then show ?case
+    by (witness ([]); auto simp: realizes.def)
+next
+  case (Cons equation remaining state' result' prefix')
+  obtain left right where equation: equation = (left, right)
+    by (cases equation) auto
+  obtain first rest where
+      compiled: compile bounds ports
+        (pending state') (next_wire state') (visited_nodes state')
+        (Term.ExclusiveDisjunction left right) = Just first
+      and continued: compile_premises bounds ports first remaining = Just rest
+      and result: result' = (wires first # fst rest, snd rest)
+    using Cons.prems(1)
+    by (auto simp only: equation compile_premises.simps Maybe.bind_eq_just
+      Maybe.map_eq_just)
+  obtain first_suffix where first_model: realizes (prefix' ++ first_suffix) first
+    using compile_realizes[OF compiled Cons.prems(2) Cons.prems(3) Cons.prems(4)]
+    by blast
+  have first_frontier: length (prefix' ++ first_suffix) = next_wire first
+      and first_forces: forces (prefix' ++ first_suffix) (pending first)
+      and first_outputs: ∀i. i ∈ wires first ⇒
+        i < length (prefix' ++ first_suffix)
+    using first_model
+    by (auto simp only: realizes.def)
+  have extended_inputs: ∀i. i ∈ concat ports ⇒ i < length (prefix' ++ first_suffix)
+    using Cons.prems(4)
+    by (rule wires_inside_append)
+  obtain rest_suffix where rest_model:
+      realizes ((prefix' ++ first_suffix) ++ rest_suffix) (snd rest)
+    using Cons.IH[
+      OF continued first_frontier first_forces extended_inputs first_outputs]
+    by blast
+  show ?case
+    using rest_model
+    by (witness (first_suffix ++ rest_suffix); simp only: result snd_pair append_assoc)
+qed
+
+/// A source counterexample extends constructively to a satisfying Boolean model.
+lemma system_counterexample_model:
+  assumes run: compile_system bounds signature premises left right = Just result
+      and widths: List.map Word.size words = signature
+      and equations: ∀equation. equation ∈ premises ⇒ source_equation words equation
+      and left_value: Meaning.value words left = Just first
+      and right_value: Meaning.value words right = Just second
+      and different: first ≠ second
+    shows satisfiable (system_clauses result)
+proof -
+  have actual_run: compile_system bounds (List.map Word.size words)
+        premises left right = Just result
+    using run
+    by (simp only: widths)
+
+  have input_run: with_inputs bounds 0 0
+        (List.map Word.size words)
+        (λtotal count. Maybe.bind
+          (compile_premises bounds
+            (interval_blocks 0 (List.map Word.size words))
+            (Translation [] [] total count) premises)
+          (λprefix. Maybe.map
+            (λfinal. SystemTranslation (fst prefix)
+              (wires final)
+              final)
+            (compile bounds
+              (interval_blocks 0 (List.map Word.size words))
+              (pending (snd prefix))
+              (next_wire (snd prefix))
+              (visited_nodes (snd prefix))
+              (Term.ExclusiveDisjunction left right)))) = Just result
+    using actual_run
+    by (simp only: compile_system.def)
+
+  have expanded: Maybe.bind
+        (compile_premises bounds
+          (interval_blocks 0 (List.map Word.size words))
+          (Translation [] [] (Σn ← List.map Word.size words. n)
+            (length words)) premises)
+        (λprefix. Maybe.map
+          (λfinal. SystemTranslation (fst prefix)
+            (wires final)
+            final)
+          (compile bounds
+            (interval_blocks 0 (List.map Word.size words))
+            (pending (snd prefix))
+            (next_wire (snd prefix))
+            (visited_nodes (snd prefix))
+            (Term.ExclusiveDisjunction left right))) = Just result
+    using with_inputs_result[OF input_run]
+    by simp
+
+  obtain prefix final where
+      premises_run: compile_premises bounds
+        (interval_blocks 0 (List.map Word.size words))
+        (Translation [] [] (Σn ← List.map Word.size words. n)
+          (length words)) premises = Just prefix
+      and conclusion_run: compile bounds
+        (interval_blocks 0 (List.map Word.size words))
+        (pending (snd prefix))
+        (next_wire (snd prefix))
+        (visited_nodes (snd prefix))
+        (Term.ExclusiveDisjunction left right) = Just final
+      and result_eq: result = SystemTranslation (fst prefix)
+        (wires final)
+        final
+    using expanded
+    by (auto simp only: Maybe.bind_eq_just Maybe.map_eq_just)
+  let ?ports = interval_blocks 0
+    (List.map Word.size words)
+  let ?input = concat (List.map
+    (λword. bits (Word.size word)
+      (Word.value word)) words)
+
+  have input_length: length ?input =
+      (Σn ← List.map Word.size words. n)
+    by (induct words) (simp add: length_bits)
+
+  have ports_end: concat ?ports =
+      [0 ..< (Σn ← List.map Word.size words. n)]
+    by (simp add: concat_interval_blocks)
+  have inputs: ∀i. i ∈ concat ?ports ⇒ i < length ?input
+    by (simp add: ports_end input_length member_interval_list)
+
+  have initial: Models.forces ?input []
+    by (rule Models.forces_nil)
+  have initial_forces: Models.forces ?input
+      (pending (Translation [] []
+        (Σn ← List.map Word.size words. n) (length words)))
+    using initial
+    by simp
+  have initial_frontier: length ?input =
+      next_wire (Translation [] []
+        (Σn ← List.map Word.size words. n) (length words))
+    using input_length
+    by simp
+  have initial_outputs: ∀i.
+      i ∈ wires (Translation [] []
+        (Σn ← List.map Word.size words. n) (length words)) ⇒
+      i < length ?input
+    by simp
+
+  obtain premise_digits where premise_model:
+      Models.realizes
+        (?input ++ premise_digits) (snd prefix)
+    using compile_premises_realizes[
+      OF premises_run initial_frontier initial_forces inputs initial_outputs]
+    by blast
+
+  have premise_frontier: length (?input ++ premise_digits) =
+      next_wire (snd prefix)
+      and premise_forces: Models.forces
+        (?input ++ premise_digits)
+        (pending (snd prefix))
+    using premise_model
+    by (auto simp only: Models.realizes.def)
+
+  have extended_inputs: ∀i. i ∈ concat ?ports ⇒
+      i < length (?input ++ premise_digits)
+    by (rule Models.wires_inside_append[OF inputs])
+
+  obtain conclusion_digits where conclusion_model:
+      Models.realizes
+        ((?input ++ premise_digits) ++ conclusion_digits) final
+    using Models.compile_realizes[
+      OF conclusion_run premise_frontier premise_forces extended_inputs]
+    by blast
+  let ?digits = ((?input ++ premise_digits) ++ conclusion_digits)
+  let ?valuation = Partial.complete False (nth ?digits)
+
+  have assigned: Partial.extends ?valuation (nth ?digits)
+    by (rule Partial.extends_complete)
+
+  have earlier: Partial.extends ?valuation
+      (nth (?input ++ premise_digits))
+    by (rule Partial.extends_nth_append[OF assigned])
+
+  have input_assignment: Partial.extends ?valuation (nth ?input)
+    by (rule Partial.extends_nth_append[OF earlier])
+
+  have original: List.map
+      (Vector.decode ?valuation) ?ports = words
+    by (rule Vector.decode_input_words_extends[
+      OF input_assignment])
+
+  have gate_holds: ∀c.
+      c ∈ pending final ⇒
+      Wire.holds ?valuation c
+    using conclusion_model assigned
+    by (auto simp only: Models.realizes.def
+      Models.forces.def)
+
+  have premise_holds: ∀c.
+      c ∈ pending (snd prefix) ⇒
+      Wire.holds ?valuation c
+    by (rule compile_prior_holds[
+      OF conclusion_run gate_holds])
+
+  have outputs: premise_outputs words ?valuation premises (fst prefix)
+    using compile_premises_sound[OF premises_run premise_holds]
+    by (simp only: original)
+
+  have premise_zero: ∀block. block ∈ fst prefix ⇒
+      ∀i. i ∈ block ⇒ ?valuation i = False
+    by (intro; rule premise_outputs_zero[OF outputs equations]; assumption)
+
+  have conclusion_meaning: Meaning.value words
+      (Term.ExclusiveDisjunction left right) =
+      Just (Vector.decode ?valuation
+        (wires final))
+    using compile_sound[
+      OF conclusion_run gate_holds]
+    by (simp only: original)
+
+  have output: Vector.decode ?valuation
+      (wires final) = first XOR second
+    using conclusion_meaning
+    by (simp only: Meaning.value.simps left_value right_value
+      Combination.map2.simps Maybe.map.simps; auto)
+  have inferred: Term.width
+      (List.map length ?ports)
+      (Term.ExclusiveDisjunction left right) =
+      Just (length (wires final))
+    by (rule compile_infers_width[
+      OF conclusion_run])
+
+  have port_widths: List.map length ?ports =
+      List.map Word.size words
+    by (rule lengths_interval_blocks)
+
+  have sorted: Term.width
+      (List.map Word.size words)
+      (Term.ExclusiveDisjunction left right) =
+      Just (length (wires final))
+    using inferred
+    by (simp only: port_widths)
+
+  have left_sorted: Term.width
+      (List.map Word.size words) left =
+      Just (length (wires final))
+      and right_sorted: Term.width
+      (List.map Word.size words) right =
+      Just (length (wires final))
+    using sorted
+    by auto
+
+  have same_width: Word.size first =
+      Word.size second
+    using Meaning.value_has_width[OF left_sorted]
+      Meaning.value_has_width[OF right_sorted]
+      left_value right_value
+    by auto
+
+  have nonzero: Word.value (first XOR second) ≠ Zero
+    using value_bitwise_xor_eq_zero[OF same_width] different
+    by simp
+  have compatible: allb Wire.compatible
+      (pending final) = True
+    using compile_system_compatible[OF actual_run]
+    by (simp only: result_eq system_state.simps)
+
+  have result_compatible: allb Wire.compatible
+      (pending (system_state result)) = True
+    using compatible
+    by (simp only: result_eq system_state.simps)
+
+  have exact: evaluate ?valuation (system_clauses result) = True ⇔
+      ((∀c. c ∈ pending (system_state result) ⇒ Wire.holds ?valuation c) ∧
+       (∀block. block ∈ premise_wires result ⇒
+         ∀i. i ∈ block ⇒ ?valuation i = False) ∧
+       Word.value
+         (Vector.decode ?valuation
+           (conclusion_wires result)) ≠ Zero)
+    by (rule system_clauses_correct[OF result_compatible])
+
+  have model: evaluate ?valuation (system_clauses result) = True
+    using exact gate_holds premise_zero nonzero output
+    by (simp only: result_eq system_state.simps premise_wires.simps
+      conclusion_wires.simps; auto)
+
+  have satisfied: ?valuation ⊨ system_clauses result
+    using model
+    by (simp only: satisfies_evaluate)
+
+  show ?thesis
+    by (rule satisfiable_intro[OF satisfied])
+qed
+
+/// Successful system compilation records the inferred conclusion width.
+lemma compile_system_width:
+  assumes run: compile_system bounds signature premises left right = Just result
+    shows Term.width signature
+      (Term.ExclusiveDisjunction left right) =
+      Just (length (conclusion_wires result))
+proof -
+  have input_run: with_inputs bounds 0 0 signature
+      (λtotal count. Maybe.bind
+        (compile_premises bounds (interval_blocks 0 signature)
+          (Translation [] [] total count) premises)
+        (λprefix. Maybe.map
+          (λfinal. SystemTranslation (fst prefix)
+            (wires final)
+            final)
+          (compile bounds
+            (interval_blocks 0 signature)
+            (pending (snd prefix))
+            (next_wire (snd prefix))
+            (visited_nodes (snd prefix))
+            (Term.ExclusiveDisjunction left right)))) = Just result
+    using run
+    by (simp only: compile_system.def)
+
+  have expanded: Maybe.bind
+      (compile_premises bounds (interval_blocks 0 signature)
+        (Translation [] [] (Σn ← signature. n) (length signature)) premises)
+      (λprefix. Maybe.map
+        (λfinal. SystemTranslation (fst prefix)
+          (wires final)
+          final)
+        (compile bounds
+          (interval_blocks 0 signature)
+          (pending (snd prefix))
+          (next_wire (snd prefix))
+          (visited_nodes (snd prefix))
+          (Term.ExclusiveDisjunction left right))) = Just result
+    using with_inputs_result[OF input_run]
+    by simp
+
+  obtain prefix final where
+      conclusion_run: compile bounds
+        (interval_blocks 0 signature)
+        (pending (snd prefix))
+        (next_wire (snd prefix))
+        (visited_nodes (snd prefix))
+        (Term.ExclusiveDisjunction left right) = Just final
+      and result_eq: result = SystemTranslation (fst prefix)
+        (wires final)
+        final
+    using expanded
+    by (auto simp only: Maybe.bind_eq_just Maybe.map_eq_just)
+
+  have inferred: Term.width
+      (List.map length (interval_blocks 0 signature))
+      (Term.ExclusiveDisjunction left right) =
+      Just (length (wires final))
+    by (rule compile_infers_width[
+      OF conclusion_run])
+
+  show ?thesis
+    using inferred
+    by (simp only: lengths_interval_blocks result_eq conclusion_wires.simps)
+qed
+
+/// Unsatisfiability of the compiled miter proves the source implication.
+theorem system_refutation_sound:
+  assumes run: compile_system bounds signature premises left right = Just result
+      and refuted: Propositional.unsatisfiable
+        (system_clauses result)
+    shows system_equivalent signature premises left right
+proof -
+  have same_value: ∃word.
+      Meaning.value words left = Just word ∧
+      Meaning.value words right = Just word
+      if widths: List.map Word.size words = signature
+        and equations: ∀equation. equation ∈ premises ⇒
+          source_equation words equation for words
+  proof -
+    have sorted: Term.width
+        (List.map Word.size words)
+        (Term.ExclusiveDisjunction left right) =
+        Just (length (conclusion_wires result))
+      using compile_system_width[OF run]
+      by (simp only: widths)
+    obtain output where evaluated:
+        Meaning.value words
+          (Term.ExclusiveDisjunction left right) = Just output
+      using Meaning.value_has_width[OF sorted]
+      by blast
+    obtain first second where
+        first_value: Meaning.value words left = Just first
+        and second_value: Meaning.value words right = Just second
+      using evaluated
+      by (auto simp: Meaning.value.simps
+        Combination.map2_eq_just)
+    have left_sorted: Term.width
+        (List.map Word.size words) left =
+        Just (length (conclusion_wires result))
+        and right_sorted: Term.width
+        (List.map Word.size words) right =
+        Just (length (conclusion_wires result))
+      using sorted
+      by auto
+    have same_width: Word.size first =
+        Word.size second
+      using Meaning.value_has_width[OF left_sorted]
+        Meaning.value_has_width[OF right_sorted]
+        first_value second_value
+      by auto
+    have same: first = second
+    proof (cases (Word.value (first XOR second)))
+      case Zero
+      then show ?thesis
+        using value_bitwise_xor_eq_zero[OF same_width]
+        by auto
+    next
+      case (Suc n)
+      then have nonzero:
+          Word.value (first XOR second) ≠ Zero
+        by simp
+      have different: first ≠ second
+        using value_bitwise_xor_eq_zero[OF same_width] nonzero
+        by auto
+      have model: Propositional.satisfiable
+          (system_clauses result)
+        by (rule system_counterexample_model[
+          OF run widths equations first_value second_value different])
+      show ?thesis
+        using refuted model
+        by (auto simp: Propositional.unsatisfiable_iff)
+    qed
+    show ?thesis
+      using first_value second_value same
+      by blast
+  qed
+
+  show ?thesis
+    using same_value
+    by (simp only: system_equivalent.def)
+qed
+
+/// Refuting the projected system query proves the source implication.
+theorem system_query_sound:
+  assumes refuted: Propositional.unsatisfiable
+      (system_query_clauses bounds signature premises left right)
+    shows system_equivalent signature premises left right
+proof (cases (compile_system bounds signature premises left right))
+  case Nothing
+  have impossible: Propositional.unsatisfiable
+      ([] : CNF.cnf ℕ)
+    using refuted
+    by (simp add: system_query_clauses.def Nothing)
+  show ?thesis
+    using impossible
+    by (simp add: Propositional.unsatisfiable_iff)
+next
+  case (Just result)
+  have exact: Propositional.unsatisfiable
+      (system_clauses result)
+    using refuted
+    by (simp add: system_query_clauses.def Just)
+  show ?thesis
+    by (rule system_refutation_sound[OF Just exact])
+qed
+
+/// Equal evaluated values establish one source premise equation.
+lemma source_equation_values:
+  assumes left_value: Meaning.value words left = Just first
+      and right_value: Meaning.value words right = Just second
+      and equal: first = second
+    shows source_equation words (left, right)
+by (simp add: source_equation.def left_value right_value equal)
+
+/// A valid system equates the two evaluated conclusion values.
+lemma system_equivalent_values:
+  assumes valid: system_equivalent signature premises left right
+      and widths: List.map Word.size words = signature
+      and equations: ∀equation. equation ∈ premises ⇒ source_equation words equation
+      and left_value: Meaning.value words left = Just first
+      and right_value: Meaning.value words right = Just second
+    shows first = second
+proof -
+  have result: ∃word.
+      Meaning.value words left = Just word ∧
+      Meaning.value words right = Just word
+    using valid widths equations
+    by (simp only: system_equivalent.def; blast)
+  obtain word where left_common:
+      Meaning.value words left = Just word
+      and right_common:
+      Meaning.value words right = Just word
+    using result
+    by blast
+  show ?thesis
+    using left_value right_value left_common right_common
+    by auto
+qed
+
+/// The empty premise list is satisfied vacuously.
+lemma source_equations_nil:
+  shows ∀equation. equation ∈ [] ⇒ source_equation words equation
+by simp
+
+/// A satisfied head and tail satisfy their combined premise list.
+lemma source_equations_cons:
+  assumes head: source_equation words equation
+      and tail: ∀candidate. candidate ∈ equations ⇒ source_equation words candidate
+    shows ∀candidate. candidate ∈ equation # equations ⇒ source_equation words candidate
+by (simp add: head tail)

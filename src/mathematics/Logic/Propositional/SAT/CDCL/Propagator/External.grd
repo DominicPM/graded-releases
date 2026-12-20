@@ -1,0 +1,245 @@
+/// The engine's side of the propagator protocol: theory propagation, lazy
+/// reasons, theory requests, decision hints and the final check.
+///
+/// The search consults the theory at four points, each first bringing the
+/// theory up to date with the trail
+/// ([`theory@Logic.Propositional.SAT.CDCL.Propagator.Notify`]). At a
+/// propagation fixpoint it calls [`theory_step`] until the answer is [`Quiet`].
+/// Each call takes one proposal of the theory: an open literal is assigned at
+/// the current level with reason `1`, *external*; a false one is explained at
+/// once and its explanation added as a lemma, which is then a conflict or, at a
+/// lower level, unit
+/// ([`theory@Logic.Propositional.SAT.CDCL.Propagator.Lemma`]). Without a
+/// proposal the call drains the theory's requests, adding the clauses,
+/// observing the variables asked for and putting the theory's declared case
+/// splits first in the decision order ([`prefer`]), and is quiet only when
+/// there was none. Before each decision [`decision_hint`] asks the theory for a
+/// literal, which counts only when it is open and is taken once, whereas a
+/// declared split stays first after backtracking unassigns it. When every
+/// variable is assigned, [`final_check`] asks whether the assignment is a
+/// model; a refusal must queue requests that make progress.
+///
+/// Conflict analysis and the root-level unit clauses need the reasons of
+/// literals with reason `1`; [`materialise`] asks the theory to explain the
+/// literal, logs the explanation as a forgettable lemma and makes it the
+/// reason, watched by the literal and its false literal of highest level,
+/// when it is causal: its other literals were assigned before the literal
+/// ([`earlier`]). An explanation that is not causal is counted
+/// ([`unexplained`]) and the literal keeps the reason `1`. A
+/// theory that breaks its contract, proposing a literal over a variable it
+/// does not observe or a literal already true, or failing to explain a
+/// proposal or to justify a refusal, makes the step [`GiveUp`], and the
+/// search answers that it does not know. Requests are drained at most
+/// `budget` at a time; the rest wait for the next step.
+///
+/// A lemma placed at the root level cites the unit clauses of root-level
+/// literals, and a request drained there may follow a lemma that has just
+/// assigned one. Every lemma is therefore added by [`place_lemma`], which at
+/// the root level first derives the unit clauses of the root-level literals
+/// assigned since the last derivation, materialising the reasons of theory
+/// literals ([`settle`]). A root-level theory literal that the theory cannot
+/// explain keeps no unit clause, and a refutation citing it fails the
+/// checker, as in conflict analysis.
+///
+/// Inprocessing may remove a variable that the theory does not yet observe.
+/// A lemma or an observation that mentions one first restores it, with the
+/// clauses removed with it, at the root level
+/// ([`theory@Logic.Propositional.SAT.CDCL.Inprocess.Restore`]).
+theory Logic.Propositional.SAT.CDCL.Propagator.External where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic as List
+open import Data.Maybe.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Decide.Activity as Activity
+import Logic.Propositional.SAT.CDCL.Decide.Queue as Queue
+import Logic.Propositional.SAT.CDCL.Inprocess.Restore as Restore
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+import Logic.Propositional.SAT.CDCL.Propagator.Basic as Propagator
+open import Logic.Propositional.SAT.CDCL.Propagator.Lemma
+open import Logic.Propositional.SAT.CDCL.Propagator.Notify
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Order.Linear
+
+/// What a step of the protocol did.
+section Steps
+
+/// The outcome of consulting the theory.
+data step
+  /// Nothing changed: the theory implies nothing new and requests nothing.
+  = Quiet
+  /// The engine changed: a literal was assigned, a clause added or a
+  /// variable observed, so propagation runs again.
+  | Progress
+  /// The clause at this reference is false under the trail.
+  | Conflict ℕ
+  /// The engine is inconsistent: the log derives the empty clause.
+  | Refuted
+  /// The theory accepts the complete assignment as a model.
+  | Accepted
+  /// The theory broke its contract: the search does not know the answer.
+  | GiveUp
+  deriving eq
+
+/// The step after adding a clause: a refutation, a conflict, or progress.
+def added : solver τ γ → ℕ → solver τ γ × step where
+  added s conflict =
+    if inconsistent s then (s, Refuted)
+    else if conflict == 0 then (s, Progress)
+    else (s, Conflict conflict)
+
+/// Reasons of theory literals and the lemmas of the theory.
+section Lemmas
+
+/// Whether the clause `c` explaining the literal `l` of variable `v` is
+/// causal: `v` lies above the fixed part of the trail, whose reasons are
+/// `0` or `1`, and every other literal of `c` precedes `v` on the trail.
+def earlier : solver τ γ → ℕ → ℕ → list ℕ → bool where
+  earlier s v l c =
+    fixed s ≤? position_of s v &&
+      allb (λm. m == l || position_of s (variable m) <? position_of s v) c
+
+/// Make the theory's explanation of the literal of variable `v`, assigned
+/// with reason `1`, its reason. A clause of the literal alone, at the root
+/// level, becomes its unit clause. A longer clause containing the literal,
+/// whose other literals are false at levels no higher than its own, is
+/// stored as a forgettable lemma watched by the literal and the false
+/// literal of highest level when it is causal ([`earlier`]); otherwise it is
+/// counted ([`unexplained`]). In every other case the reason stays `1`.
+def materialise : Propagator.propagator τ γ → solver τ γ → ℕ → solver τ γ where
+  materialise p s v =
+    (let l = (if value s (positive v) == Holds then positive v else negative v) in
+     let s1 = synchronise p s in
+     let (t, answer) = Basic.explain p (theory s1) l in
+     let s2 = with_theory t s1 in
+     case answer of
+       Nothing ⇒ s2
+     | Just (c, g) ⇒
+         let d = level_of s2 v in
+         let sum = summarise c (values s2) (levels s2) nothing in
+         let unit = free sum == 1 && falses sum == 0 && d == 0 in
+         let reason = free sum == 1 && 1 ≤? falses sum && first_level sum ≤? d in
+         let usable = reason_of s2 v == 1 && first_free sum == l && (unit || reason) in
+         if notb usable then s2
+         else if notb unit && notb (earlier s2 v l c) then
+           (let k = counts s2 in with_counts (with_unexplained (Suc (unexplained k)) k) s2)
+         else
+           let i = next_id s2 in
+           let s3 = with_next_id (Suc i) (with_log (Proof.add_lemma (log s2) i c g) s2) in
+           if unit then
+             (let s4 = with_units (Array.set (units s3) v i) s3 in
+              with_reasons (Array.set (reasons s4) v 0) s4)
+           else
+             let order = watching c l (first_false sum) in
+             let (s4, r) = store s3 i True (free sum + falses sum) order in
+             with_reasons (Array.set (reasons s4) v r) s4)
+
+/// At the root level, derive the unit clauses of the root-level literals
+/// assigned since the last derivation, explaining each theory literal by the
+/// theory first; above the root level nothing changes.
+def settle : Propagator.propagator τ γ → solver τ γ → solver τ γ where
+  settle p s = derive_units (materialise p) s
+
+/// Add a theory lemma, forgettable when the flag says so, once the
+/// variables it mentions that inprocessing removed are restored and the unit
+/// clauses its placement may cite are derived.
+def place_lemma : Propagator.propagator τ γ → solver τ γ → list ℕ → γ → bool →
+    solver τ γ × step where
+  place_lemma p s c g f =
+    let s0 = Restore.restore s (List.map variable c) in
+    let (s1, conflict) = add_clause (settle p s0) c g f in
+    added s1 conflict
+
+/// Requests and theory propagation.
+section Propagation
+
+/// Put variable `v` first in the decision order, creating it and every
+/// variable below it when it is new, as a theory's declared case split: the
+/// stable mode's activities serve it before every other variable, and the
+/// focused mode's queue moves it to its end and makes it the cursor, so that
+/// either mode decides it next.
+def prefer : solver τ γ → ℕ → solver τ γ where
+  prefer s v =
+    let s1 = ensure_variables s (Suc v) in
+    let s2 = with_activity (Activity.put_first (activity s1) v) s1 in
+    with_queue (Queue.bump (queue s2) v True) s2
+
+/// Drain at most `budget` requests of the theory, synchronising it before
+/// each. The result is quiet when no request was waiting and nothing had
+/// `changed`, and progress when the budget ran out first.
+fun drain : ℕ → Propagator.propagator τ γ → solver τ γ → bool → solver τ γ × step where
+  drain Zero p s changed = (s, Progress) |
+  drain (Suc budget) p s changed =
+    (let s1 = synchronise p s in
+     let (t, asked) = Basic.request p (theory s1) in
+     let s2 = with_theory t s1 in
+     case asked of
+       Nothing ⇒ (s2, if changed then Progress else Quiet)
+     | Just r ⇒
+         (case r of
+            Propagator.Clause c g f ⇒
+              (let (s3, outcome) = place_lemma p s2 c g f in
+               if outcome == Progress then drain budget p s3 True else (s3, outcome))
+          | Propagator.Observe v ⇒ drain budget p (observe p (Restore.restore s2 [v]) v) True
+          | Propagator.Prefer v ⇒ drain budget p (prefer s2 v) True))
+
+/// Take one proposal of the theory, or drain its requests when it proposes
+/// nothing. An open literal is assigned with reason `1`; a false literal is
+/// explained, and the explanation added as a forgettable lemma. A literal
+/// over a variable that the engine does not have, or that the theory does
+/// not observe, is ignored, and the step gives up.
+def theory_step : Propagator.propagator τ γ → ℕ → solver τ γ → solver τ γ × step where
+  theory_step p budget s =
+    (let s1 = synchronise p s in
+     let (t, proposal) = Basic.propagate p (theory s1) in
+     let s2 = with_theory t s1 in
+     case proposal of
+       Nothing ⇒ drain budget p s2 False
+     | Just l ⇒
+         let truth = value s2 l in
+         if notb (variable l <? variables s2 && is_observed s2 (variable l)) || truth == Holds then
+           (s2, GiveUp)
+         else if truth == Unassigned then (assign s2 l 1, Progress)
+         else
+           (let (t1, answer) = Basic.explain p (theory s2) l in
+            let s3 = with_theory t1 s2 in
+            case answer of
+              Nothing ⇒ (s3, GiveUp)
+            | Just (c, g) ⇒ place_lemma p s3 c g True))
+
+/// Decisions and complete assignments.
+section Decisions
+
+/// The theory's suggestion for the next decision, when it is an open
+/// literal over an active variable.
+def decision_hint : Propagator.propagator τ γ → solver τ γ → solver τ γ × maybe ℕ where
+  decision_hint p s =
+    (let s1 = synchronise p s in
+     let (t, hint) = Basic.decide p (theory s1) in
+     let s2 = with_theory t s1 in
+     case hint of
+       Nothing ⇒ (s2, Nothing)
+     | Just l ⇒
+         let v = variable l in
+         if v <? variables s2 && is_active s2 v && value s2 l == Unassigned then (s2, Just l)
+         else (s2, Nothing))
+
+/// Ask the theory whether the complete assignment is a model. A refusal
+/// drains the requests it queued; one that queued none gives up.
+def final_check : Propagator.propagator τ γ → ℕ → solver τ γ → solver τ γ × step where
+  final_check p budget s =
+    let s1 = synchronise p s in
+    let (t, accepted) = Basic.check p (theory s1) in
+    let s2 = with_theory t s1 in
+    if accepted then (s2, Accepted)
+    else
+      let (s3, outcome) = drain budget p s2 False in
+      if outcome == Quiet then (s3, GiveUp) else (s3, outcome)

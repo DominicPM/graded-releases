@@ -1,0 +1,904 @@
+/// **Loading a problem gives a checked engine.**
+///
+/// The initial engine of a problem has the invariants of the search and a
+/// log that replays to the problem's clauses
+/// ([`initial_search`], [`initial_checked`]). Loading the input clauses one
+/// by one under their own identifiers keeps the log checked, since the
+/// clauses still to be loaded lie in the store under identifiers that no
+/// live clause and no unit carries ([`add_inputs_checked`]); loading the
+/// extra lemmas logs each under the next identifier first
+/// ([`add_lemma_checked`]). Hence the engine that
+/// [`load`][`Logic.Propositional.SAT.CDCL.Solver.load`] gives a well-formed
+/// problem is checked ([`load_checked_search`]).
+///
+/// Loading records any refutation in the log: the log of the initial engine
+/// is settled and reads as checker steps, and loading a clause or a lemma
+/// appends steps to it, among them a derivation of the empty clause
+/// whenever the engine becomes inconsistent
+/// ([`load_clause_refutation_logged`]); an inconsistent engine loads
+/// nothing more. Hence an inconsistent engine that `load` gives a
+/// well-formed problem has a refuted log ([`load_refuted_log`]). Loading
+/// keeps the observed variables and the number of variables, so the
+/// loaded engine observes no variable beyond its own
+/// ([`load_observed`]).
+theory Logic.Propositional.SAT.CDCL.Proof.Load.Problem where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Parity
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Index
+open import Data.Maybe.Basic
+import Data.Vector.Basic as Vector
+import Data.Vector.Pool.Laws as PoolLaws
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+open import Logic.Propositional.CNF.Proof.LRAT
+open import Logic.Propositional.CNF.Proof.Propagation
+open import Logic.Propositional.SAT.CDCL.Analyse.Basic
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Proof.Basic as Proof
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Load.Clause
+open import Logic.Propositional.SAT.CDCL.Proof.Replay
+open import Logic.Propositional.SAT.CDCL.Proof.Root
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+import Logic.Propositional.SAT.CDCL.Propagate.Saved as Saved
+open import Logic.Propositional.SAT.CDCL.Search.Eager
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses
+open import Logic.Propositional.SAT.CDCL.State.Fixed
+open import Logic.Propositional.SAT.CDCL.State.Frame
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Reasons
+open import Logic.Propositional.SAT.CDCL.State.Trail as Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.State.Watched
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Logic.Propositional.SAT.CDCL.Watch.Invariants
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+/// The initial engine.
+section The initial engine
+
+/// The empty watch lists of `n` variables are formed over any arena: they
+/// hold no watches.
+lemma watches_formed_make:
+  shows watches_formed a (Watch.make n)
+by (simp add: watches_formed.def Watch.make.def)
+
+/// The empty arena has no clauses.
+lemma references_empty:
+  shows Layout.references Arena.empty = []
+proof -
+  have ends: Arena.limit Arena.empty = Arena.first
+    by (simp add: Arena.limit.def Arena.empty.def Arena.first.def)
+  have bare: Layout.tiles Arena.empty Arena.first [] (Arena.limit Arena.empty)
+    using ends
+    by simp
+  show ?thesis
+    by (rule Layout.references_tiles[OF bare])
+qed
+
+/// A ring of zeros holds no clause references.
+lemma ring_references_zeros:
+  shows d ∉ ring_references (Array.make k 0)
+by (simp add: member_ring_references)
+
+/// **The initial engine has the invariants of the search**: it has no
+/// assigned literal, no clause, no watch, no saved literal and no
+/// assumption, and its marks have room for every variable.
+theorem initial_search:
+  fixes o : options
+    and n i : ℕ
+    and t : τ
+  shows search_invariant (initial o n i t : solver τ γ)
+proof -
+  let ?s = (initial o n i t : solver τ γ)
+  have kept: trail_invariant ?s
+    using trail_consistent_initial levels_recorded_initial levels_ordered_initial decisions_first_initial
+      reasons_causal_initial reasons_watched_initial reasons_levelled_initial
+    by (simp add: trail_invariant.def)
+  have engine: engine_invariant ?s
+    using kept watches_formed_make references_empty
+    by (simp add: engine_invariant.def initial.def clauses_fit.def saved_fits.def Saved.reason.def Saved.empty.def
+      Vector.empty.def)
+  have fixed_kept: fixed_invariant ?s
+    using reasons_fixed_initial
+    by (simp add: fixed_invariant.def initial.def)
+  show ?thesis
+    using engine fixed_kept ring_references_zeros
+    by (simp add: search_invariant.def idle_invariant.def assumptions_fit.def initial.def Vector.empty.def)
+qed
+
+/// **The log of the initial engine of a list of clauses is checked**, with
+/// the initial store of the clauses: it has no records, its next identifier
+/// is the number of clauses, and it has no assigned literal and no clause.
+theorem initial_checked:
+  fixes o : options
+    and n : ℕ
+    and clauses : cnf ℕ
+    and t : τ
+  shows checked_log n clauses (initial_store clauses) (initial o n (length clauses) t : solver τ γ)
+using empty_replays[of n clauses] references_empty
+by (simp add: checked_log.def initial.def units_stored.def arena_stored.def identifiers_apart.def)
+
+/// The initial engine is at the root level with clear marks, every
+/// variable active and no assigned literal.
+lemma initial_frame:
+  fixes o : options
+    and n i : ℕ
+    and t : τ
+  shows level (initial o n i t : solver τ γ) = 0 ∧ marks_clear (initial o n i t : solver τ γ) ∧
+    all_active (initial o n i t : solver τ γ) ∧ variables (initial o n i t : solver τ γ) = n ∧
+    (∀k. Trail.value (initial o n i t : solver τ γ) k = Unassigned) ∧
+    Layout.references (arena (initial o n i t : solver τ γ)) = []
+proof -
+  have zeros: default 0 (Array.get (Array.make n (0 : ℕ)) v) = 0 for v
+    by (cases (v <? n); simp add: Array.get_make_eq)
+  have actives: Array.get (Array.make n True) v ≠ Just False for v
+    by (cases (v <? n); simp add: Array.get_make_eq)
+  have unset: default Unassigned (Array.get (Array.make (n + n) Unassigned) k) = Unassigned for k
+    by (cases (k <? n + n); simp add: Array.get_make_eq)
+  show level (initial o n i t : solver τ γ) = 0 ∧ marks_clear (initial o n i t : solver τ γ) ∧
+      all_active (initial o n i t : solver τ γ) ∧ variables (initial o n i t : solver τ γ) = n ∧
+      (∀k. Trail.value (initial o n i t : solver τ γ) k = Unassigned) ∧
+      Layout.references (arena (initial o n i t : solver τ γ)) = []
+    using references_empty zeros actives unset
+    by (simp add: initial.def marks_clear.def mark_of.def all_active.def Trail.value.def)
+qed
+
+/// Loading.
+section Loading
+
+/// The invariants of loading the engine `s` with at most `n` variables:
+/// the invariants of the search hold at the root level, the marks are
+/// clear, every variable is active and no assigned variable has a reason.
+def load_invariant : ℕ → solver τ γ → prop where
+  load_invariant n s =
+    search_invariant s ∧ level s = 0 ∧ marks_clear s ∧ all_active s ∧ variables s ≤ n ∧
+    ∀k. Trail.value s k ≠ Unassigned ⇒ reason_of s (variable k) = 0
+
+/// Loading a clause of codes of the variables keeps the invariants of
+/// loading ([`load_clause_search`]).
+lemma load_clause_invariant:
+  assumes invariant: load_invariant n s
+      and codes: ∀x. x ∈ ls ⇒ x < variables s + variables s
+    shows load_invariant n (load_clause s i ls) ∧ variables (load_clause s i ls) = variables s
+proof -
+  have ready: search_invariant s
+    and root: level s = 0
+    and clear: marks_clear s
+    and active_all: all_active s
+    and bound: variables s ≤ n
+    and unreasoned: ∀k. Trail.value s k ≠ Unassigned ⇒ reason_of s (variable k) = 0
+    using invariant
+    by (auto simp: load_invariant.def)
+  show ?thesis
+    using load_clause_search[OF ready root unreasoned clear codes] active_all bound
+    by (simp add: load_invariant.def all_active.def)
+qed
+
+/// **Loading input clauses keeps the log checked and the invariants of
+/// loading**, when the store holds each clause under its identifier from
+/// `i` on, no live clause and no unit carries an identifier of them, and
+/// the next identifier lies past them: each clause is loaded under its
+/// identifier ([`load_clause_checked`]), which keeps the later clauses
+/// stored and moves the range past it ([`load_clause_outside`]).
+theorem add_inputs_checked:
+  assumes invariant: load_invariant n s
+      and checked: checked_log n clauses database s
+      and held: ∀k c. nth cs k = Just c ⇒ lookup_clause database (i + k) = Just (Proof.decode c)
+      and codes: ∀c x. c ∈ cs ⇒ x ∈ c ⇒ x < variables s + variables s
+      and outside: identifiers_outside i (i + length cs) s
+      and numbered: i + length cs ≤ next_id s
+    shows load_invariant n (add_inputs s i cs) ∧ variables (add_inputs s i cs) = variables s ∧
+      ∃store1. checked_log n clauses store1 (add_inputs s i cs)
+using invariant checked held codes outside numbered
+proof (induct cs arbitrary: s i database)
+  case Nil
+  show ?case
+    using Nil.prems
+    by (auto simp: add_inputs.simps)
+next
+  case (Cons c rest s1 i1 database1)
+  have ready: search_invariant s1
+    and root: level s1 = 0
+    and clear: marks_clear s1
+    and bound: variables s1 ≤ n
+    and unreasoned: ∀k. Trail.value s1 k ≠ Unassigned ⇒ reason_of s1 (variable k) = 0
+    using Cons.prems(1)
+    by (auto simp: load_invariant.def)
+  have checked_s: checked_log n clauses database1 s1
+    using Cons.prems(2)
+    by simp
+  have room: variables s1 ≤ Array.length (units s1)
+    using checked_s
+    by (simp add: checked_log.def)
+  have codes_c: ∀x. x ∈ c ⇒ x < variables s1 + variables s1
+    using Cons.prems(4)
+    by simp
+  have first: nth (c # rest) 0 = Just c
+    by simp
+  have held_first: lookup_clause database1 (i1 + 0) = Just (Proof.decode c)
+    using Cons.prems(3) first
+    by blast
+  have held_c: lookup_clause database1 i1 = Just (Proof.decode c)
+    using held_first
+    by simp
+  have lower: i1 ≤ i1
+    by simp
+  have long: length (c # rest) = Suc (length rest)
+    by simp
+  have wider: Suc i1 ≤ i1 + length (c # rest)
+    using long
+    by omega
+  have outside_c: identifiers_outside i1 (Suc i1) s1
+    by (rule identifiers_outside_narrow[OF Cons.prems(5) lower wider])
+  obtain store1 where checked_1: checked_log n clauses store1 (load_clause s1 i1 c)
+                  and agreed: ∀k. k ≠ i1 ⇒ k < Array.length database1 ⇒
+                    lookup_clause store1 k = lookup_clause database1 k
+    using load_clause_checked[OF checked_s ready root unreasoned clear bound codes_c held_c outside_c]
+    by blast
+  have invariant_1: load_invariant n (load_clause s1 i1 c)
+   and counted: variables (load_clause s1 i1 c) = variables s1
+    using load_clause_invariant[OF Cons.prems(1) codes_c]
+    by auto
+  have moved: identifiers_outside (Suc i1) (i1 + length (c # rest)) (load_clause s1 i1 c) ∧
+      i1 + length (c # rest) ≤ next_id (load_clause s1 i1 c)
+    by (rule load_clause_outside[OF ready clear codes_c room Cons.prems(5) Cons.prems(6)])
+  have outside_1: identifiers_outside (Suc i1) (Suc i1 + length rest) (load_clause s1 i1 c)
+   and numbered_1: Suc i1 + length rest ≤ next_id (load_clause s1 i1 c)
+    using moved
+    by auto
+  have held_1: ∀k d. nth rest k = Just d ⇒ lookup_clause store1 (Suc i1 + k) = Just (Proof.decode d)
+  proof -
+    have each: lookup_clause store1 (Suc i1 + k) = Just (Proof.decode d)
+        if found: nth rest k = Just d for k d
+    proof -
+      have found_c: nth (c # rest) (Suc k) = Just d
+        using found
+        by simp
+      have original: lookup_clause database1 (i1 + Suc k) = Just (Proof.decode d)
+        using Cons.prems(3) found_c
+        by blast
+      have inside: i1 + Suc k < Array.length database1
+        by (rule lookup_clause_present_bound[OF original])
+      have apart: i1 + Suc k ≠ i1
+        by omega
+      have same: lookup_clause store1 (i1 + Suc k) = lookup_clause database1 (i1 + Suc k)
+        using agreed apart inside
+        by blast
+      show ?thesis
+        using same original
+        by simp
+    qed
+    show ?thesis
+      using each
+      by blast
+  qed
+  have codes_1: ∀d x. d ∈ rest ⇒ x ∈ d ⇒ x < variables (load_clause s1 i1 c) + variables (load_clause s1 i1 c)
+    using Cons.prems(4) counted
+    by simp
+  have step: add_inputs s1 i1 (c # rest) = add_inputs (load_clause s1 i1 c) (Suc i1) rest
+    by (simp add: add_inputs.simps)
+  have later: load_invariant n (add_inputs (load_clause s1 i1 c) (Suc i1) rest) ∧
+      variables (add_inputs (load_clause s1 i1 c) (Suc i1) rest) = variables (load_clause s1 i1 c) ∧
+      ∃store2. checked_log n clauses store2 (add_inputs (load_clause s1 i1 c) (Suc i1) rest)
+    using Cons.IH invariant_1 checked_1 held_1 codes_1 outside_1 numbered_1
+    by blast
+  show ?case
+    using later step counted
+    by simp
+qed
+
+/// **Logging a lemma under the next identifier keeps the log checked**,
+/// with the clause added to the store
+/// ([`add_lemma_replays`][`Logic.Propositional.SAT.CDCL.Proof.Replay.add_lemma_replays`]).
+lemma lemma_checked:
+  assumes checked: checked_log n clauses database s
+    shows checked_log n clauses (Array.push database (Just (Proof.decode ls)))
+      (with_next_id (Suc (next_id s)) (with_log (Proof.add_lemma (log s) (next_id s) ls g) s))
+proof -
+  let ?database = Array.push database (Just (Proof.decode ls))
+  let ?v = with_next_id (Suc (next_id s)) (with_log (Proof.add_lemma (log s) (next_id s) ls g) s)
+  have replayed: replays n clauses (log s) database
+   and fresh: next_id s = Array.length database
+   and stored: units_stored database s
+   and listed: arena_stored database s
+    using checked
+    by (auto simp: checked_log.def)
+  have replayed_v: replays n clauses (log ?v) ?database
+    using add_lemma_replays[OF replayed, of ls g] fresh
+    by simp
+  have stored_v: units_stored ?database ?v
+    using units_stored_push[OF stored]
+    by (simp add: units_stored.def trail_at.def level_of.def reason_of.def unit_of.def)
+  have listed_v: arena_stored ?database ?v
+    using arena_stored_push[OF listed]
+    by (simp add: arena_stored.def)
+  show ?thesis
+    using checked replayed_v stored_v listed_v fresh
+    by (simp add: checked_log.def)
+qed
+
+/// The live clauses and the units of a checked engine at the root level,
+/// whose assigned variables have no reasons, carry identifiers below the
+/// next one.
+lemma checked_identifiers_outside:
+  assumes checked: checked_log n clauses database s
+      and invariant: engine_invariant s
+      and root: level s = 0
+      and unreasoned: ∀k. Trail.value s k ≠ Unassigned ⇒ reason_of s (variable k) = 0
+    shows identifiers_outside (next_id s) (Suc (next_id s)) s
+proof -
+  have numbered: next_id s = Array.length database
+   and stored: units_stored database s
+   and listed: arena_stored database s
+    using checked
+    by (auto simp: checked_log.def)
+  have consistent: trail_consistent s
+   and recorded: levels_recorded s
+    using invariant
+    by (auto simp: engine_invariant.def trail_invariant.def)
+  have live: Arena.identifier (arena s) c < next_id s
+      if listed_c: c ∈ Layout.references (arena s)
+     and live_c: ¬lift (Arena.garbage (arena s) c) for c
+    using arena_stored_below[OF listed listed_c live_c] numbered
+    by simp
+  have unit: unit_of s (variable k) < next_id s
+      if assigned_k: Trail.value s k ≠ Unassigned for k
+  proof -
+    obtain q where position: q < assigned s
+               and same: variable (trail_at s q) = variable k
+      using assigned_on_trail[OF consistent assigned_k]
+      by blast
+    have holding: Trail.value s (trail_at s q) ≠ Unassigned
+      using trail_at_holds[OF consistent position]
+      by simp
+    have levelled: level_of s (variable (trail_at s q)) = 0
+      by (rule root_level_of[OF consistent recorded root holding])
+    have reasonless: reason_of s (variable (trail_at s q)) = 0
+      using unreasoned holding
+      by blast
+    have lookup_clause database (unit_of s (variable (trail_at s q))) = Just [read_literal (trail_at s q)]
+      using stored position levelled reasonless
+      by (simp add: units_stored.def let_in.def)
+    then have unit_of s (variable (trail_at s q)) < Array.length database
+      by (rule lookup_clause_present_bound)
+    then show ?thesis
+      using same numbered
+      by simp
+  qed
+  show ?thesis
+    using live unit
+    by (simp add: identifiers_outside.def)
+qed
+
+/// **Adding a lemma keeps the log checked and the invariants of loading**:
+/// it is logged under the next identifier, under which the store then holds
+/// it ([`lemma_checked`]), and which no live clause and no unit carries
+/// ([`checked_identifiers_outside`]), and loaded under it
+/// ([`load_clause_checked`]).
+theorem add_lemma_checked:
+  assumes invariant: load_invariant n s
+      and checked: checked_log n clauses database s
+      and codes: ∀x. x ∈ ls ⇒ x < variables s + variables s
+    shows load_invariant n (add_lemma s ls g) ∧ variables (add_lemma s ls g) = variables s ∧
+      ∃store1. checked_log n clauses store1 (add_lemma s ls g)
+proof (cases (inconsistent s))
+  case True
+  show ?thesis
+    using True invariant checked
+    by (auto simp: add_lemma.def)
+next
+  case False
+  let ?j = next_id s
+  let ?t = with_next_id (Suc ?j) (with_log (Proof.add_lemma (log s) ?j ls g) s)
+  let ?database = Array.push database (Just (Proof.decode ls))
+  have named: add_lemma s ls g = load_clause ?t ?j ls
+    using False
+    by (simp add: add_lemma.def let_in.def)
+  have ready: search_invariant s
+    and root: level s = 0
+    and unreasoned: ∀k. Trail.value s k ≠ Unassigned ⇒ reason_of s (variable k) = 0
+    using invariant
+    by (auto simp: load_invariant.def)
+  have same: keeps_engine ?t s
+    by (simp add: keeps_engine.def)
+  have long: Array.length (marks ?t) = Array.length (marks s)
+    by simp
+  have untouched: touched ?t = touched s
+    by simp
+  have ready_t: search_invariant ?t
+    by (rule keeps_engine_search[OF same long untouched ready])
+  have invariant_t: load_invariant n ?t
+    using invariant ready_t
+    by (simp add: load_invariant.def marks_clear.def mark_of.def all_active.def Trail.value.def reason_of.def)
+  have checked_t: checked_log n clauses ?database ?t
+    by (rule lemma_checked[OF checked])
+  have numbered: ?j = Array.length database
+    using checked
+    by (simp add: checked_log.def)
+  have held: lookup_clause ?database ?j = Just (Proof.decode ls)
+    using numbered
+    by simp
+  have engine: engine_invariant s
+    using ready
+    by (simp add: search_invariant.def idle_invariant.def)
+  have outside: identifiers_outside ?j (Suc ?j) s
+    by (rule checked_identifiers_outside[OF checked engine root unreasoned])
+  have outside_t: identifiers_outside ?j (Suc ?j) ?t
+    by (rule identifiers_outside_same[OF outside]; simp)
+  have codes_t: ∀x. x ∈ ls ⇒ x < variables ?t + variables ?t
+    using codes
+    by simp
+  have loaded: load_invariant n (load_clause ?t ?j ls) ∧ variables (load_clause ?t ?j ls) = variables ?t
+    by (rule load_clause_invariant[OF invariant_t codes_t])
+  have root_t: level ?t = 0
+   and clear_t: marks_clear ?t
+   and bound_t: variables ?t ≤ n
+   and unreasoned_t: ∀k. Trail.value ?t k ≠ Unassigned ⇒ reason_of ?t (variable k) = 0
+    using invariant_t
+    by (auto simp: load_invariant.def)
+  have stored: ∃store1. checked_log n clauses store1 (load_clause ?t ?j ls)
+    using load_clause_checked[OF checked_t ready_t root_t unreasoned_t clear_t bound_t codes_t held outside_t]
+    by blast
+  show ?thesis
+    using named loaded stored
+    by simp
+qed
+
+/// **Adding lemmas keeps the log checked and the invariants of loading**
+/// ([`add_lemma_checked`]).
+theorem add_lemmas_checked:
+  assumes invariant: load_invariant n s
+      and checked: checked_log n clauses database s
+      and codes: ∀ls g x. (ls, g) ∈ extra ⇒ x ∈ ls ⇒ x < variables s + variables s
+    shows load_invariant n (add_lemmas s extra) ∧ ∃store1. checked_log n clauses store1 (add_lemmas s extra)
+using invariant checked codes
+proof (induct extra arbitrary: s database)
+  case Nil
+  show ?case
+    using Nil.prems
+    by (auto simp: add_lemmas.simps)
+next
+  case (Cons item rest s1 database1)
+  obtain ls g where shaped: item = (ls, g)
+    by (cases item) auto
+  have codes_item: ∀x. x ∈ ls ⇒ x < variables s1 + variables s1
+    using Cons.prems(3) shaped
+    by auto
+  obtain store1 where invariant_1: load_invariant n (add_lemma s1 ls g)
+                  and counted: variables (add_lemma s1 ls g) = variables s1
+                  and checked_1: checked_log n clauses store1 (add_lemma s1 ls g)
+    using add_lemma_checked[OF Cons.prems(1) Cons.prems(2) codes_item, of g]
+    by blast
+  have codes_1: ∀ms h x. (ms, h) ∈ rest ⇒ x ∈ ms ⇒
+      x < variables (add_lemma s1 ls g) + variables (add_lemma s1 ls g)
+    using Cons.prems(3) counted
+    by auto
+  have step: add_lemmas s1 (item # rest) = add_lemmas (add_lemma s1 ls g) rest
+    using shaped
+    by (simp add: add_lemmas.simps let_in.def)
+  have later: load_invariant n (add_lemmas (add_lemma s1 ls g) rest) ∧
+      ∃store2. checked_log n clauses store2 (add_lemmas (add_lemma s1 ls g) rest)
+    using Cons.IH invariant_1 checked_1 codes_1
+    by blast
+  show ?case
+    using later step
+    by simp
+qed
+
+/// The problem.
+section Loading a problem
+
+/// The literal codes of a list of literals decode to it.
+lemma decode_codes:
+  shows Proof.decode [literal_code l | l ← c] = c
+proof (induct c)
+  case Nil
+  show ?case
+    by (simp add: Proof.decode.def)
+next
+  case (Cons l rest)
+  show ?case
+    using Cons.IH
+    by (cases l; simp add: Proof.decode.def)
+qed
+
+/// The code of a literal of a variable below `n` is a code of the first
+/// `n` variables.
+lemma literal_code_below:
+  assumes bounded: literal_index l < n
+    shows literal_code l < n + n
+using bounded code_below_iff[of (literal_code l) n]
+by (cases l; simp)
+
+/// Loading the input clauses and extra lemmas preserves the loading
+/// invariants and the checked log. In particular, every assignment at
+/// this stage is a root unit with reason zero.
+theorem load_invariants:
+    fixes t : τ
+      and extra : list (list ℕ × γ)
+  assumes formed: well_formed p
+      and fitting: ∀ls g x. (ls, g) ∈ extra ⇒ x ∈ ls ⇒ x < variable_count p + variable_count p
+    shows load_invariant (variable_count p) (load o t p extra) ∧
+      checked_search (variable_count p) (clause_list p) (load o t p extra)
+proof -
+  let ?n = variable_count p
+  let ?clauses = clause_list p
+  let ?s = (initial o ?n (length ?clauses) t : solver τ γ)
+  have frame: level ?s = 0 ∧ marks_clear ?s ∧ all_active ?s ∧ variables ?s = ?n ∧
+      (∀k. Trail.value ?s k = Unassigned) ∧ Layout.references (arena ?s) = []
+    by (rule initial_frame)
+  have invariant: load_invariant ?n ?s
+    using initial_search[of o ?n (length ?clauses) t] frame
+    by (simp add: load_invariant.def)
+  have checked: checked_log ?n ?clauses (initial_store ?clauses) ?s
+    by (rule initial_checked)
+  have held: ∀k c. nth (codes ?clauses) k = Just c ⇒
+      lookup_clause (initial_store ?clauses) (0 + k) = Just (Proof.decode c)
+  proof -
+    have each: lookup_clause (initial_store ?clauses) k = Just (Proof.decode c)
+        if found: nth (codes ?clauses) k = Just c for k c
+    proof -
+      obtain d where listed: nth ?clauses k = Just d
+                 and coded: c = [literal_code l | l ← d]
+        using found
+        by (cases (nth ?clauses k); auto simp: codes.def)
+      show ?thesis
+        using listed coded decode_codes[of d] lookup_initial_store[of ?clauses k]
+        by simp
+    qed
+    show ?thesis
+      using each
+      by simp
+  qed
+  have codes_inputs: ∀c x. c ∈ codes ?clauses ⇒ x ∈ c ⇒ x < variables ?s + variables ?s
+  proof -
+    have each: x < ?n + ?n
+        if listed_c: c ∈ codes ?clauses
+       and listed_x: x ∈ c for c x
+    proof -
+      obtain d l where listed_d: d ∈ ?clauses
+                   and listed_l: l ∈ d
+                   and coded: x = literal_code l
+        using listed_c listed_x
+        by (auto simp: codes.def)
+      have bounds: ∀e. e ∈ ?clauses ⇒ ∀m. m ∈ e ⇒ literal_index m < ?n
+        using formed
+        by (simp add: well_formed.def bounded_variables.def all_member)
+      have literal_index l < ?n
+        using bounds listed_d listed_l
+        by blast
+      then show ?thesis
+        using coded literal_code_below
+        by simp
+    qed
+    show ?thesis
+      using each frame
+      by simp
+  qed
+  have outside: identifiers_outside 0 (0 + length (codes ?clauses)) ?s
+    using frame
+    by (simp add: identifiers_outside.def)
+  have numbered: 0 + length (codes ?clauses) ≤ next_id ?s
+    by (simp add: codes.def initial.def)
+  let ?u = add_inputs ?s 0 (codes ?clauses)
+  obtain store1 where invariant_1: load_invariant ?n ?u
+                  and counted: variables ?u = variables ?s
+                  and checked_1: checked_log ?n ?clauses store1 ?u
+    using add_inputs_checked[OF invariant checked held codes_inputs outside numbered]
+    by blast
+  have codes_lemmas: ∀ls g x. (ls, g) ∈ extra ⇒ x ∈ ls ⇒ x < variables ?u + variables ?u
+    using fitting counted frame
+    by simp
+  obtain store2 where invariant_2: load_invariant ?n (add_lemmas ?u extra)
+                  and checked_2: checked_log ?n ?clauses store2 (add_lemmas ?u extra)
+    using add_lemmas_checked[OF invariant_1 checked_1 codes_lemmas]
+    by blast
+  have named: load o t p extra = add_lemmas ?u extra
+    by (simp add: load.def let_in.def)
+  show ?thesis
+    using named invariant_2 checked_2
+    by (auto simp: checked_search.def load_invariant.def)
+qed
+
+/// The loaded engine is ready for search when the problem is well formed
+/// and the extra lemmas use only its variables.
+theorem load_checked_search:
+    fixes t : τ
+      and extra : list (list ℕ × γ)
+  assumes formed: well_formed p
+      and fitting: ∀ls g x. (ls, g) ∈ extra ⇒ x ∈ ls ⇒ x < variable_count p + variable_count p
+    shows checked_search (variable_count p) (clause_list p) (load o t p extra)
+using load_invariants[OF formed fitting, where o = o and t = t]
+by simp
+
+/// Refutations and observed variables of the loaded engine.
+section Refutations
+
+/// **The log of the engine `s` records its refutation**: it is settled
+/// and reads as checker steps, one of which adds the empty clause when the
+/// engine is inconsistent.
+def refutation_logged : solver τ γ → prop where
+  refutation_logged s =
+    settled (log s) ∧
+      ∃ss. Proof.steps (log s) = Just ss ∧ (inconsistent s = True ⇒ ∃event. event ∈ ss ∧ adds_empty event)
+
+/// **Loading a clause keeps the refutation recorded in the log.** A
+/// satisfied clause logs its deletion, a clause whose literals are all
+/// false logs the derivation of the empty clause and makes the engine
+/// inconsistent, and a changed clause logs the derivation of its kept
+/// literals and the deletion of the original before it is placed; placing
+/// a nonempty clause keeps the flag of inconsistency and the log.
+lemma load_clause_refutation_logged:
+  assumes logged: refutation_logged s
+    shows refutation_logged (load_clause s i ls)
+proof (cases (inconsistent s))
+  case True
+  then show ?thesis
+    using logged
+    by (simp add: load_clause.def)
+next
+  case False
+  note consistent = False
+  obtain ss where settled_s: settled (log s)
+              and listed: Proof.steps (log s) = Just ss
+    using logged
+    by (auto simp: refutation_logged.def)
+  obtain ms kept hints changed satisfied
+    where normalised: normalise ls (values s) (units s) (marks s) [] [] False False =
+        (ms, kept, hints, changed, satisfied)
+    by (cases (normalise ls (values s) (units s) (marks s) [] [] False False)) auto
+  let ?j = next_id s
+  let ?derived = Proof.add_derived (log s) ?j kept (hints ++ [i])
+  have deleted: settled (Proof.add_deletion (log s) [i]) ∧
+      Proof.steps (Proof.add_deletion (log s) [i]) = Just (ss ++ [Delete [i]])
+    by (rule add_deletion_steps[OF settled_s listed])
+  have settled_d: settled ?derived
+   and listed_d: Proof.steps ?derived = Just (ss ++ [Add ?j (Proof.decode kept) (hints ++ [i])])
+    using add_derived_steps[OF settled_s listed]
+    by auto
+  have rederived: settled (Proof.add_deletion ?derived [i]) ∧
+      Proof.steps (Proof.add_deletion ?derived [i]) =
+        Just ((ss ++ [Add ?j (Proof.decode kept) (hints ++ [i])]) ++ [Delete [i]])
+    by (rule add_deletion_steps[OF settled_d listed_d])
+  have placed: inconsistent (place u k (l # rest)) = inconsistent u ∧ log (place u k (l # rest)) = log u
+      for u k l rest
+    by (cases rest) (simp add: place.def let_in.def)
+  show ?thesis
+  proof (cases satisfied)
+    case True
+    then show ?thesis
+      using consistent normalised deleted
+      by (auto simp: refutation_logged.def load_clause.def let_in.def)
+  next
+    case False
+    note unsatisfied = False
+    show ?thesis
+    proof (cases kept)
+      case Nil
+      have empty: adds_empty (Add ?j (Proof.decode kept) (hints ++ [i]))
+        using Nil
+        by (simp add: Proof.decode.def)
+      show ?thesis
+        using consistent normalised unsatisfied Nil settled_d listed_d empty
+        by (auto simp: refutation_logged.def load_clause.def let_in.def)
+    next
+      case (Cons l rest)
+      show ?thesis
+        using consistent normalised unsatisfied Cons settled_s listed rederived placed
+        by (cases changed) (auto simp: refutation_logged.def load_clause.def let_in.def)
+    qed
+  qed
+qed
+
+/// Loading input clauses keeps the refutation recorded in the log
+/// ([`load_clause_refutation_logged`]).
+lemma add_inputs_refutation_logged:
+  assumes logged: refutation_logged s
+    shows refutation_logged (add_inputs s i cs)
+using logged
+proof (induct cs arbitrary: s i)
+  case Nil
+  show ?case
+    using Nil.prems
+    by simp
+next
+  case (Cons c rest u j)
+  have refutation_logged (load_clause u j c)
+    by (rule load_clause_refutation_logged[OF Cons.prems])
+  then show ?case
+    using Cons.IH
+    by simp
+qed
+
+/// Adding a lemma keeps the refutation recorded in the log: it is logged
+/// under the next identifier and then loaded as a clause.
+lemma add_lemma_refutation_logged:
+  assumes logged: refutation_logged s
+    shows refutation_logged (add_lemma s ls g)
+proof (cases (inconsistent s))
+  case True
+  then show ?thesis
+    using logged
+    by (simp add: add_lemma.def)
+next
+  case False
+  obtain ss where settled_s: settled (log s)
+              and listed: Proof.steps (log s) = Just ss
+    using logged
+    by (auto simp: refutation_logged.def)
+  let ?t = with_next_id (Suc (next_id s)) (with_log (Proof.add_lemma (log s) (next_id s) ls g) s)
+  have refutation_logged ?t
+    using False add_lemma_steps[OF settled_s listed]
+    by (auto simp: refutation_logged.def)
+  then have refutation_logged (load_clause ?t (next_id s) ls)
+    by (rule load_clause_refutation_logged)
+  then show ?thesis
+    using False
+    by (simp add: add_lemma.def let_in.def)
+qed
+
+/// Adding lemmas keeps the refutation recorded in the log
+/// ([`add_lemma_refutation_logged`]).
+lemma add_lemmas_refutation_logged:
+  assumes logged: refutation_logged s
+    shows refutation_logged (add_lemmas s extra)
+using logged
+proof (induct extra arbitrary: s)
+  case Nil
+  show ?case
+    using Nil.prems
+    by (simp add: add_lemmas.simps)
+next
+  case (Cons item rest u)
+  obtain ls g where shaped: item = (ls, g)
+    by (cases item) auto
+  have refutation_logged (add_lemma u ls g)
+    by (rule add_lemma_refutation_logged[OF Cons.prems])
+  then show ?case
+    using Cons.IH shaped
+    by (simp add: add_lemmas.simps let_in.def)
+qed
+
+/// **An inconsistent engine loaded from a well-formed problem has a
+/// refuted log**: the log of the initial engine replays
+/// ([`initial_checked`]), loading keeps the refutation recorded in it
+/// ([`add_inputs_refutation_logged`], [`add_lemmas_refutation_logged`]),
+/// and the loaded log replays to a store whose identifiers lie below the
+/// next identifier ([`load_checked_search`]).
+theorem load_refuted_log:
+    fixes t : τ
+      and extra : list (list ℕ × γ)
+  assumes formed: well_formed p
+      and fitting: ∀ls g x. (ls, g) ∈ extra ⇒ x ∈ ls ⇒ x < variable_count p + variable_count p
+      and refuted: inconsistent (load o t p extra) = True
+    shows refuted_log (variable_count p) (clause_list p) (load o t p extra)
+proof -
+  let ?n = variable_count p
+  let ?clauses = clause_list p
+  let ?s = (initial o ?n (length ?clauses) t : solver τ γ)
+  have checked_log ?n ?clauses (initial_store ?clauses) ?s
+    by (rule initial_checked)
+  then have initial_logged: refutation_logged ?s
+    by (auto simp: refutation_logged.def checked_log.def replays.def initial.def)
+  have refutation_logged (load o t p extra)
+    using add_lemmas_refutation_logged[OF add_inputs_refutation_logged[OF initial_logged]]
+    by (simp add: load.def let_in.def)
+  then obtain ss event where listed: Proof.steps (log (load o t p extra)) = Just ss
+                         and member: event ∈ ss
+                         and empty: adds_empty event
+    using refuted
+    by (auto simp: refutation_logged.def)
+  obtain store where logged: checked_log ?n ?clauses store (load o t p extra)
+    using load_checked_search[OF formed fitting]
+    by (auto simp: checked_search.def)
+  show ?thesis
+    using logged listed member empty
+    by (auto simp: refuted_log.def checked_log.def)
+qed
+
+/// Loading a clause keeps the number of variables.
+lemma load_clause_variables [simp]:
+  shows variables (load_clause s i ls) = variables s
+proof -
+  obtain ms kept hints changed satisfied
+    where normalised: normalise ls (values s) (units s) (marks s) [] [] False False =
+        (ms, kept, hints, changed, satisfied)
+    by (cases (normalise ls (values s) (units s) (marks s) [] [] False False)) auto
+  show ?thesis
+    using normalised place_frame
+    by (cases kept) (simp add: load_clause.def let_in.def if_distrib[of variables])
+qed
+
+/// Loading input clauses keeps the number of variables.
+lemma add_inputs_variables [simp]:
+  shows variables (add_inputs s i cs) = variables s
+by (induct cs arbitrary: s i) simp
+
+/// Adding a lemma keeps the number of variables.
+lemma add_lemma_variables [simp]:
+  shows variables (add_lemma s ls g) = variables s
+by (simp add: add_lemma.def let_in.def if_distrib[of variables])
+
+/// Adding lemmas keeps the number of variables and the observed
+/// variables.
+lemma add_lemmas_observed [simp]:
+  shows variables (add_lemmas s extra) = variables s ∧ observed (add_lemmas s extra) = observed s
+proof (induct extra arbitrary: s)
+  case Nil
+  show ?case
+    by (simp add: add_lemmas.simps)
+next
+  case (Cons item rest u)
+  obtain ls g where shaped: item = (ls, g)
+    by (cases item) auto
+  show ?case
+    using Cons.IH shaped
+    by (simp add: add_lemmas.simps let_in.def)
+qed
+
+/// Placing a clause may assign a root literal or add watches. Neither
+/// operation changes the control stack.
+lemma place_control:
+  shows control (place s i ls) = control s
+proof (cases ls)
+  case Nil
+  then show ?thesis
+    by (simp add: place.def)
+next
+  case (Cons l rest)
+  then show ?thesis
+    by (cases rest) (simp add: place.def assign.def assign_at.def store.def let_in.def
+      Prelude.Product.uncurry.def)
+qed
+
+/// Loading an input clause or lemma preserves the control stack.
+lemma load_clause_control [simp]:
+  shows control (load_clause s i ls) = control s
+proof -
+  obtain ms kept hints changed satisfied
+    where normalised: normalise ls (values s) (units s) (marks s) [] [] False False =
+        (ms, kept, hints, changed, satisfied)
+    by (cases (normalise ls (values s) (units s) (marks s) [] [] False False)) auto
+  show ?thesis
+    using normalised place_control
+    by (cases kept) (simp add: load_clause.def let_in.def if_distrib[of control])
+qed
+
+/// Loading preserves the stack allocated at initialisation. It has
+/// one slot for the root and one for each variable.
+theorem load_control:
+  shows variables (load o t p extra) < Array.length (control (load o t p extra))
+proof -
+  have inputs: control (add_inputs s i cs) = control s for s i cs
+    by (induct cs arbitrary: s i) simp
+  have added: control (add_lemma s ls g) = control s for s ls g
+    by (simp add: add_lemma.def let_in.def if_distrib[of control])
+  have extras: control (add_lemmas s more) = control s for s more
+    by (induct more arbitrary: s) (simp add: add_lemmas.simps let_in.def Prelude.Product.uncurry.def added)
+  show ?thesis
+    by (simp add: load.def let_in.def initial.def inputs extras)
+qed
+
+/// **The loaded engine observes no variable beyond its own**: the initial
+/// engine observes none of its variables, and loading keeps both the
+/// observed variables and the number of variables.
+theorem load_observed:
+  shows Array.length (observed (load o t p extra)) ≤ variables (load o t p extra)
+by (simp add: load.def let_in.def initial.def)

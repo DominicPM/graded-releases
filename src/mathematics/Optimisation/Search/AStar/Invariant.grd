@@ -1,0 +1,823 @@
+/// The invariant of A* search: every way to a goal is still covered.
+///
+/// A state is [covered][`covered`] at a cost if a route to it waits in the
+/// queue at no greater cost or the state has already been expanded at no
+/// greater cost. The start stays covered at zero, and every expanded state
+/// has all its successors covered at the corresponding costs ([`searching`]).
+/// For any walk from the start to an unexpanded state, some queued route
+/// can continue to that state at no greater total cost ([`covered_walk`]).
+///
+/// Taking an entry from the queue keeps the invariant, whether the entry is skipped
+/// ([`searching_skip`]) or expanded ([`searching_expand`]).
+theory Optimisation.Search.AStar.Invariant where
+
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Data.Boolean.Basic
+open import Data.Hash.Basic
+import Data.Hash.Entries as Entries
+import Data.Hash.Map as Map
+import Data.Hash.Probing.Basic as Probing
+import Data.Hash.Probing.Insertion as Insertion
+import Data.Heap.Binary.Basic as Heap
+import Data.Heap.Binary.Order as HeapOrder
+open import Data.Heap.Order
+open import Data.List.Basic
+import Data.List.Permutation as Permutation
+open import Data.Maybe.Basic
+import Data.Vector.Laws as VectorLaws
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Optimisation.Search.AStar.Basic
+open import Order.Linear
+import Relation.Basic as Relation
+open import Relation.Labelled
+
+/// Ways and walks.
+section Ways
+
+/// One more step at the end of a way adds its cost.
+lemma way_extend:
+    fixes ω : {additive_comm_monoid}
+      and successors : σ → list (σ × ω)
+  assumes along: way successors route cost
+      and ending: last route = Just x
+      and step: (y, w) ∈ successors x
+    shows way successors (route ++ [y]) (cost + w)
+proof -
+  have ∀route cost. way successors route cost ⇒ last route = Just x ⇒
+      way successors (route ++ [y]) (cost + w)
+  proof (induct rule: way.induct)
+    case (case1 z)
+    then show ?case
+      using way_step[OF step way_start]
+      by simp
+  next
+    case (case2 z v u rest spent)
+    have first: (z, v) ∈ successors u
+      using case2
+      by iprover
+    have later: way successors (z # (rest ++ [y])) (spent + w)
+      using case2
+      by simp
+    show ?case
+      using way_step[OF first later]
+      by (simp add: additive_monoid.assoc)
+  qed
+  then show ?thesis
+    using along ending
+    by iprover
+qed
+
+/// A way from one state to another is a walk of the same cost.
+lemma way_walk:
+    fixes ω : {zero, plus}
+      and successors : σ → list (σ × ω)
+  assumes along: way successors route cost
+      and beginning: head route = Just x
+      and ending: last route = Just z
+    shows weighted_walk (steps successors) x z cost
+proof -
+  have ∀route cost. way successors route cost ⇒
+      ∀x. head route = Just x ⇒ last route = Just z ⇒ weighted_walk (steps successors) x z cost
+  proof (induct rule: way.induct)
+    case (case1 y)
+    then show ?case
+      by (auto intro: weighted_refl)
+  next
+    case (case2 y w u rest spent)
+    then show ?case
+      by (auto simp: steps.def intro: weighted_step)
+  qed
+  then show ?thesis
+    using along beginning ending
+    by iprover
+qed
+
+/// States that are still covered.
+section Coverage
+
+/// A way to a state waits among the nodes at no greater cost, or the state was
+/// expanded at no greater cost.
+def covered : preorder ω ⇒ list (node σ ω) → (σ → maybe ω) → σ → ω → prop where
+  covered nodes known state cost =
+    (∃waiting. waiting ∈ nodes ∧ place waiting = state ∧ distance waiting ≤ cost) ∨
+    ∃earlier. known state = Just earlier ∧ earlier ≤ cost
+
+/// No expanded state is a goal, and every successor of an expanded state
+/// is covered at the recorded cost plus the step cost.
+def closed : (preorder ω, plus ω) ⇒ (σ → list (σ × ω)) → (σ → bool) →
+    list (node σ ω) → (σ → maybe ω) → prop where
+  closed successors goal nodes known =
+    ∀x cost. known x = Just cost ⇒
+      ¬lift (goal x) ∧ ∀y w. (y, w) ∈ successors x ⇒ covered nodes known y (cost + w)
+
+/// A node with the estimate, the way and the cost that its fields claim.
+def genuine : (zero ω, plus ω) ⇒ (σ → list (σ × ω)) → (σ → ω) → σ → node σ ω → prop where
+  genuine successors heuristic start waiting =
+    estimate waiting = distance waiting + heuristic (place waiting) ∧
+    way successors (reverse (trail waiting)) (distance waiting) ∧
+    head (reverse (trail waiting)) = Just start ∧
+    last (reverse (trail waiting)) = Just (place waiting)
+
+/// A state covered at a cost is covered at every greater cost.
+lemma covered_weaken:
+    fixes ω : {preorder}
+      and nodes : list (node σ ω)
+  assumes cover: covered nodes known state cost
+      and greater: cost ≤ other
+    shows covered nodes known state other
+proof -
+  have earlier ≤ cost ⇒ earlier ≤ other for earlier
+    using le_trans greater
+    by iprover
+  then show ?thesis
+    using cover
+    by (simp only: covered.def; iprover)
+qed
+
+/// Taking one node away keeps every state covered, if the state of that node is
+/// recorded at no greater cost and no record is lost or becomes more costly.
+lemma covered_take:
+    fixes ω : {preorder}
+      and nodes : list (node σ ω)
+  assumes cover: covered nodes known state cost
+      and kept: ∀waiting. waiting ∈ nodes ⇒ waiting = current ∨ waiting ∈ others
+      and recorded: ∃earlier. recent (place current) = Just earlier ∧ earlier ≤ distance current
+      and improved: ∀x old. known x = Just old ⇒ ∃new. recent x = Just new ∧ new ≤ old
+    shows covered others recent state cost
+proof -
+  have sources: (∃waiting. waiting ∈ nodes ∧ place waiting = state ∧ distance waiting ≤ cost) ∨
+      ∃old. known state = Just old ∧ old ≤ cost
+    using cover
+    by (simp only: covered.def)
+  have by_record: covered others recent state cost
+      if found: known state = Just old
+     and old_bound: old ≤ cost for old
+  proof -
+    obtain new where fresh: recent state = Just new
+                 and new_bound: new ≤ old
+      using improved found
+      by iprover
+    have new ≤ cost
+      by (rule le_trans[OF new_bound old_bound])
+    then show ?thesis
+      using fresh
+      by (simp only: covered.def; iprover)
+  qed
+  have by_current: covered others recent state cost
+      if named: place current = state
+     and bounded: distance current ≤ cost
+  proof -
+    obtain earlier where record: recent (place current) = Just earlier
+                     and earlier_bound: earlier ≤ distance current
+      using recorded
+      by iprover
+    have recent state = Just earlier ∧ earlier ≤ cost
+      using record le_trans[OF earlier_bound bounded] named
+      by simp
+    then show ?thesis
+      by (simp only: covered.def; iprover)
+  qed
+  have by_waiting: covered others recent state cost
+      if listed: waiting ∈ nodes
+     and named: place waiting = state
+     and bounded: distance waiting ≤ cost for waiting
+  proof -
+    have covered others recent state cost if alike: waiting = current
+    proof -
+      have place current = state ∧ distance current ≤ cost
+        using named bounded alike
+        by simp
+      then show ?thesis
+        using by_current
+        by iprover
+    qed
+    moreover have waiting ∈ others ⇒ covered others recent state cost
+      using named bounded
+      by (simp only: covered.def; iprover)
+    ultimately show ?thesis
+      using kept listed
+      by iprover
+  qed
+  show ?thesis
+    using sources by_record by_waiting
+    by iprover
+qed
+
+/// **On a walk from a covered state to one that is not yet expanded, some node
+/// waits, and it continues to the end at no greater total cost.**
+lemma covered_walk:
+    fixes ω : {ordered_additive_comm_monoid}
+      and successors : σ → list (σ × ω)
+  assumes walk: weighted_walk (steps successors) x z remaining
+      and closure: closed successors goal nodes known
+      and cover: covered nodes known x cost
+      and fresh: known z = Nothing
+  obtains waiting others where waiting ∈ nodes
+      and weighted_walk (steps successors) (place waiting) z others
+      and distance waiting + others ≤ cost + remaining
+proof -
+  have ∀x y remaining. weighted_walk (steps successors) x y remaining ⇒ y = z ⇒
+      weighted_walk (steps successors) x z remaining ∧ ∀cost. covered nodes known x cost ⇒
+        ∃waiting others. waiting ∈ nodes ∧
+          weighted_walk (steps successors) (place waiting) z others ∧
+          distance waiting + others ≤ cost + remaining
+  proof (induct rule: weighted_walk.induct)
+    case (case1 u)
+    have ending: u = z
+      using case1
+      by iprover
+    have base: weighted_walk (steps successors) u z 0
+      using weighted_refl[of (steps successors) u] ending
+      by simp
+    have first: ∃waiting others. waiting ∈ nodes ∧
+        weighted_walk (steps successors) (place waiting) z others ∧
+        distance waiting + others ≤ spent + 0
+        if start: covered nodes known u spent for spent
+    proof -
+      obtain waiting where listed: waiting ∈ nodes
+                       and named: place waiting = u
+                       and bounded: distance waiting ≤ spent
+        using start fresh ending
+        by (auto simp: covered.def)
+      have onward: weighted_walk (steps successors) (place waiting) z 0
+        using base named
+        by simp
+      show ?thesis
+        using listed onward add_right_mono[OF bounded, of (0)]
+        by iprover
+    qed
+    show ?case
+      using base first
+      by iprover
+  next
+    case (case2 u v w t rest)
+    have ending: t = z
+      using case2
+      by iprover
+    have edge: steps successors u v w
+      using case2
+      by iprover
+    have tail: weighted_walk (steps successors) v z rest
+      using case2
+      by iprover
+    have later: ∀spent. covered nodes known v spent ⇒
+        ∃waiting others. waiting ∈ nodes ∧
+          weighted_walk (steps successors) (place waiting) z others ∧
+          distance waiting + others ≤ spent + rest
+      using case2
+      by iprover
+    have whole: weighted_walk (steps successors) u z (w + rest)
+      by (rule weighted_step[OF edge tail])
+    have first: ∃waiting others. waiting ∈ nodes ∧
+        weighted_walk (steps successors) (place waiting) z others ∧
+        distance waiting + others ≤ spent + (w + rest)
+        if start: covered nodes known u spent for spent
+    proof -
+      have by_record: ?thesis
+          if record: known u = Just earlier
+         and bounded: earlier ≤ spent for earlier
+      proof -
+        have step: (v, w) ∈ successors u
+          using edge
+          by (simp only: steps.def)
+        have further: covered nodes known v (earlier + w)
+          using closure record step
+          by (simp only: closed.def; iprover)
+        obtain waiting others where listed: waiting ∈ nodes
+                                and onward: weighted_walk (steps successors) (place waiting) z others
+                                and total: distance waiting + others ≤ earlier + w + rest
+          using later further
+          by iprover
+        have earlier + w + rest ≤ spent + (w + rest)
+          using add_right_mono[OF bounded, of (w + rest)]
+          by (simp add: additive_monoid.assoc)
+        then have distance waiting + others ≤ spent + (w + rest)
+          by (rule le_trans[OF total])
+        then show ?thesis
+          using listed onward
+          by iprover
+      qed
+      have by_waiting: ?thesis
+          if listed: waiting ∈ nodes
+         and named: place waiting = u
+         and bounded: distance waiting ≤ spent for waiting
+      proof -
+        have weighted_walk (steps successors) (place waiting) z (w + rest)
+          using whole named
+          by simp
+        then show ?thesis
+          using listed add_right_mono[OF bounded]
+          by iprover
+      qed
+      show ?thesis
+        using start by_record by_waiting
+        by (simp only: covered.def; iprover)
+    qed
+    show ?case
+      using whole first
+      by iprover
+  qed
+  then show ?thesis
+    using walk cover that
+    by iprover
+qed
+
+/// The queue and the record of expanded states, together.
+section Searching
+
+/// The queue is an ordered heap of genuine nodes and the expansion table
+/// is well formed. The start is covered at zero. No expanded state is a
+/// goal, and each has all its successors covered ([`closed`]).
+def searching : (hashable σ, eq σ, decidable_order ω, zero ω, plus ω) ⇒
+    (σ → list (σ × ω)) → (σ → bool) → (σ → ω) → σ →
+    Heap.binary_heap (node σ ω) → Map.hash_map σ ω → prop where
+  searching successors goal heuristic start queue expanded =
+    VectorLaws.well_formed (Heap.entries queue) ∧ HeapOrder.heap_ordered sooner queue ∧
+    Probing.well_formed expanded ∧
+    (∀waiting. waiting ∈ Heap.to_list queue ⇒ genuine successors heuristic start waiting) ∧
+    covered (Heap.to_list queue) (Map.lookup expanded) start 0 ∧
+    closed successors goal (Heap.to_list queue) (Map.lookup expanded)
+
+/// The entries of the queue form a vector.
+lemma searching_formed:
+    fixes ω : {decidable_order, ordered_additive_comm_monoid}
+      and σ : {eq, hashable}
+      and successors : σ → list (σ × ω)
+  assumes state: searching successors goal heuristic start queue expanded
+    shows VectorLaws.well_formed (Heap.entries queue)
+using state
+by (simp only: searching.def; iprover)
+
+/// The queue is an ordered heap.
+lemma searching_heap:
+    fixes ω : {decidable_order, ordered_additive_comm_monoid}
+      and σ : {eq, hashable}
+      and successors : σ → list (σ × ω)
+  assumes state: searching successors goal heuristic start queue expanded
+    shows HeapOrder.heap_ordered sooner queue
+using state
+by (simp only: searching.def; iprover)
+
+/// The record of expanded states is a hash table.
+lemma searching_table:
+    fixes ω : {decidable_order, ordered_additive_comm_monoid}
+      and σ : {eq, hashable}
+      and successors : σ → list (σ × ω)
+  assumes state: searching successors goal heuristic start queue expanded
+    shows Probing.well_formed expanded
+using state
+by (simp only: searching.def; iprover)
+
+/// Every node in the queue is genuine.
+lemma searching_honest:
+    fixes ω : {decidable_order, ordered_additive_comm_monoid}
+      and σ : {eq, hashable}
+      and successors : σ → list (σ × ω)
+  assumes state: searching successors goal heuristic start queue expanded
+    shows ∀waiting. waiting ∈ Heap.to_list queue ⇒ genuine successors heuristic start waiting
+using state
+by (simp only: searching.def; iprover)
+
+/// The start is covered at zero.
+lemma searching_cover:
+    fixes ω : {decidable_order, ordered_additive_comm_monoid}
+      and σ : {eq, hashable}
+      and successors : σ → list (σ × ω)
+  assumes state: searching successors goal heuristic start queue expanded
+    shows covered (Heap.to_list queue) (Map.lookup expanded) start 0
+using state
+by (simp only: searching.def; iprover)
+
+/// The expanded states are closed.
+lemma searching_closed:
+    fixes ω : {decidable_order, ordered_additive_comm_monoid}
+      and σ : {eq, hashable}
+      and successors : σ → list (σ × ω)
+  assumes state: searching successors goal heuristic start queue expanded
+    shows closed successors goal (Heap.to_list queue) (Map.lookup expanded)
+using state
+by (simp only: searching.def; iprover)
+
+/// Serving smaller estimates first is a strict weak order.
+lemma sooner_order:
+  fixes ω : {decidable_order}
+  shows strict_weak_order (sooner : node σ ω → node σ ω → bool)
+proof -
+  have ¬y < x if ahead: x < y for x y : ω
+    by (simp only: not_less_iff; rule less_le[OF ahead])
+  then show ?thesis
+    by (auto simp: strict_weak_order.def sooner.def Relation.asymmetric.def intro: less_cotransitive)
+qed
+
+/// The entry at the top has a least estimate.
+lemma top_estimate:
+    fixes ω : {decidable_order}
+      and queue : Heap.binary_heap (node σ ω)
+  assumes formed: VectorLaws.well_formed (Heap.entries queue)
+      and heap: HeapOrder.heap_ordered sooner queue
+      and first: Heap.top queue = Just current
+      and listed: waiting ∈ Heap.to_list queue
+    shows estimate current ≤ estimate waiting
+using HeapOrder.top_first[OF sooner_order formed heap first listed]
+by (simp add: sooner.def not_less_iff)
+
+/// The entries of a queue are its top and those that remain without it.
+lemma member_remove_top:
+  assumes formed: VectorLaws.well_formed (Heap.entries queue)
+      and first: Heap.top queue = Just current
+    shows waiting ∈ Heap.to_list queue ⇔
+      waiting = current ∨ waiting ∈ Heap.to_list (Heap.remove_top before queue)
+proof -
+  have ∀x. x ∈ Heap.to_list queue ⇔ x ∈ current # Heap.to_list (Heap.remove_top before queue)
+    using Permutation.member HeapOrder.remove_top_permutation[OF formed first, of before]
+    by iprover
+  then show ?thesis
+    by simp
+qed
+
+/// After insertion, the queue contains exactly the old and newly inserted nodes.
+lemma member_insert_all:
+  assumes formed: VectorLaws.well_formed (Heap.entries queue)
+    shows waiting ∈ Heap.to_list (foldl (Heap.insert before) queue nodes) ⇔
+      waiting ∈ nodes ∨ waiting ∈ Heap.to_list queue
+proof -
+  have ∀x. x ∈ Heap.to_list (foldl (Heap.insert before) queue nodes) ⇔
+      x ∈ nodes ++ Heap.to_list queue
+    using Permutation.member HeapOrder.insert_all_permutation[OF formed, of before nodes]
+    by iprover
+  then show ?thesis
+    by simp
+qed
+
+/// The extensions of a genuine node are genuine.
+lemma genuine_extensions:
+    fixes ω : {additive_comm_monoid}
+      and current : node σ ω
+  assumes honest: genuine successors heuristic start current
+      and listed: waiting ∈ extensions successors heuristic current
+    shows genuine successors heuristic start waiting
+proof -
+  obtain y w where step: (y, w) ∈ successors (place current)
+               and shape: waiting = Node (distance current + w + heuristic y) (distance current + w)
+                 y (y # trail current)
+    using listed
+    by (auto simp: extensions.def let_in.def list.member_map)
+  have before: way successors (reverse (trail current)) (distance current)
+    using honest
+    by (simp only: genuine.def)
+  have ending: last (reverse (trail current)) = Just (place current)
+    using honest
+    by (simp only: genuine.def)
+  have along: way successors (reverse (trail current) ++ [y]) (distance current + w)
+    by (rule way_extend[OF before ending step])
+  have beginning: head (reverse (trail current) ++ [y]) = Just start
+    using honest
+    by (cases (reverse (trail current))) (auto simp: genuine.def)
+  show ?thesis
+    using shape along beginning
+    by (simp add: genuine.def)
+qed
+
+/// The search starts with the start alone in the queue.
+lemma searching_start:
+  fixes ω : {decidable_order, ordered_additive_comm_monoid}
+    and σ : {eq, hashable}
+    and successors : σ → list (σ × ω)
+  shows searching successors goal heuristic start
+    (Heap.insert sooner Heap.empty (Node (heuristic start) 0 start [start])) Map.empty
+proof -
+  let ?node = Node (heuristic start) 0 start [start]
+  let ?queue = Heap.insert sooner Heap.empty ?node
+  have blank: VectorLaws.well_formed (Heap.entries (Heap.empty : Heap.binary_heap (node σ ω))) ∧
+      HeapOrder.heap_ordered sooner (Heap.empty : Heap.binary_heap (node σ ω))
+    by (rule HeapOrder.empty_ordered)
+  have formed: VectorLaws.well_formed (Heap.entries ?queue)
+    using HeapOrder.insert_well_formed blank
+    by iprover
+  have heap: HeapOrder.heap_ordered sooner ?queue
+    using HeapOrder.insert_ordered[OF sooner_order] blank
+    by iprover
+  have single: waiting ∈ Heap.to_list ?queue ⇔ waiting = ?node for waiting
+    using member_insert_all[of Heap.empty waiting sooner ([?node])] blank
+    by (simp add: Heap.empty.def Heap.to_list.def)
+  have honest: genuine successors heuristic start ?node
+    by (simp add: genuine.def way.intros(1))
+  show ?thesis
+    using formed heap honest
+    by (simp add: searching.def single Probing.well_formed_empty Entries.lookup_empty covered.def
+      closed.def)
+qed
+
+/// A state is settled at a cost when it is recorded at no greater cost.
+lemma settled_iff:
+  fixes ω : {decidable_order}
+    and σ : {eq, hashable}
+    and expanded : Map.hash_map σ ω
+  shows lift (settled expanded state cost) ⇔
+    ∃earlier. Map.lookup expanded state = Just earlier ∧ earlier ≤ cost
+by (cases (Map.lookup expanded state)) (auto simp: settled.def)
+
+/// Removing a node preserves [`closed`] if its state is recorded at no
+/// greater cost, earlier records are retained at no greater cost and each
+/// new or changed record satisfies the closure condition.
+lemma closed_take:
+    fixes ω : {preorder, plus}
+      and nodes : list (node σ ω)
+  assumes closure: closed successors goal nodes known
+      and kept: ∀waiting. waiting ∈ nodes ⇒ waiting = current ∨ waiting ∈ others
+      and recorded: ∃earlier. recent (place current) = Just earlier ∧ earlier ≤ distance current
+      and improved: ∀x old. known x = Just old ⇒ ∃new. recent x = Just new ∧ new ≤ old
+      and renewed: ∀x cost. recent x = Just cost ⇒ known x = Just cost ∨
+        ¬lift (goal x) ∧ ∀y w. (y, w) ∈ successors x ⇒ covered others recent y (cost + w)
+    shows closed successors goal others recent
+proof -
+  have passed: covered nodes known y cost ⇒ covered others recent y cost for y cost
+    using covered_take kept recorded improved
+    by iprover
+  have ¬lift (goal x) ∧ ∀y w. (y, w) ∈ successors x ⇒ covered others recent y (cost + w)
+      if record: recent x = Just cost for x cost
+  proof -
+    have old: known x = Just cost ⇒ ¬lift (goal x) ∧
+        ∀y w. (y, w) ∈ successors x ⇒ covered others recent y (cost + w)
+      using closure passed
+      by (simp only: closed.def; iprover)
+    show ?thesis
+      using renewed record old
+      by iprover
+  qed
+  then show ?thesis
+    by (simp only: closed.def; iprover)
+qed
+
+/// Skipping the entry at the top keeps the invariant when its state is settled.
+lemma searching_skip:
+    fixes ω : {decidable_order, ordered_additive_comm_monoid}
+      and σ : {eq, hashable}
+      and successors : σ → list (σ × ω)
+  assumes state: searching successors goal heuristic start queue expanded
+      and first: Heap.top queue = Just current
+      and old: lift (settled expanded (place current) (distance current))
+    shows searching successors goal heuristic start (Heap.remove_top sooner queue) expanded
+proof -
+  let ?rest = Heap.remove_top sooner queue
+  have formed: VectorLaws.well_formed (Heap.entries queue)
+    by (rule searching_formed[OF state])
+  have heap: HeapOrder.heap_ordered sooner queue
+    by (rule searching_heap[OF state])
+  have table: Probing.well_formed expanded
+    by (rule searching_table[OF state])
+  have honest: ∀waiting. waiting ∈ Heap.to_list queue ⇒ genuine successors heuristic start waiting
+    by (rule searching_honest[OF state])
+  have cover: covered (Heap.to_list queue) (Map.lookup expanded) start 0
+    by (rule searching_cover[OF state])
+  have closure: closed successors goal (Heap.to_list queue) (Map.lookup expanded)
+    by (rule searching_closed[OF state])
+  have listed: waiting ∈ Heap.to_list queue ⇔
+      waiting = current ∨ waiting ∈ Heap.to_list ?rest for waiting
+    by (rule member_remove_top[OF formed first])
+  have kept: ∀waiting. waiting ∈ Heap.to_list queue ⇒
+      waiting = current ∨ waiting ∈ Heap.to_list ?rest
+    using listed
+    by iprover
+  have recorded: ∃earlier. Map.lookup expanded (place current) = Just earlier ∧
+      earlier ≤ distance current
+    using old
+    by (simp only: settled_iff)
+  have improved: ∀x old. Map.lookup expanded x = Just old ⇒
+      ∃new. Map.lookup expanded x = Just new ∧ new ≤ old
+    using le_refl
+    by iprover
+  have rest_formed: VectorLaws.well_formed (Heap.entries ?rest)
+    by (rule HeapOrder.remove_top_well_formed[OF formed])
+  have rest_heap: HeapOrder.heap_ordered sooner ?rest
+    by (rule HeapOrder.remove_top_ordered[OF sooner_order formed heap])
+  have rest_honest: ∀waiting. waiting ∈ Heap.to_list ?rest ⇒
+      genuine successors heuristic start waiting
+    using honest listed
+    by iprover
+  have rest_cover: covered (Heap.to_list ?rest) (Map.lookup expanded) start 0
+    by (rule covered_take[OF cover kept recorded improved])
+  have renewed: ∀x cost. Map.lookup expanded x = Just cost ⇒
+      Map.lookup expanded x = Just cost ∨
+      ¬lift (goal x) ∧ ∀y w. (y, w) ∈ successors x ⇒
+        covered (Heap.to_list ?rest) (Map.lookup expanded) y (cost + w)
+    by iprover
+  have rest_closure: closed successors goal (Heap.to_list ?rest) (Map.lookup expanded)
+    by (rule closed_take[OF closure kept recorded improved renewed])
+  show ?thesis
+    using rest_formed rest_heap table rest_honest rest_cover rest_closure
+    by (simp only: searching.def; iprover)
+qed
+
+/// Every step from the state of a node gives an extension of the node.
+lemma extension_listed:
+    fixes ω : {plus}
+      and current : node σ ω
+  assumes step: (y, w) ∈ successors (place current)
+  obtains waiting where waiting ∈ extensions successors heuristic current
+      and place waiting = y
+      and distance waiting = distance current + w
+proof -
+  let ?waiting = Node (distance current + w + heuristic y) (distance current + w)
+    y (y # trail current)
+  have ?waiting ∈ extensions successors heuristic current
+    using step
+    by (force simp: extensions.def let_in.def list.member_map)
+  then show ?thesis
+    using that[of ?waiting]
+    by simp
+qed
+
+/// Every cost in the record after an insertion is the new one or was there before.
+lemma insert_sources:
+    fixes σ : {eq, hashable}
+      and expanded : Map.hash_map σ ω
+  assumes table: Probing.well_formed expanded
+      and record: Map.lookup (Map.insert expanded state cost) x = Just other
+    shows Map.lookup expanded x = Just other ∨ x = state ∧ other = cost
+proof (cases (x == state))
+  case True
+  have alike: x = state
+    using True
+    by simp
+  have other = cost
+    using record Insertion.lookup_insert_same[OF table, of state cost]
+    by (simp add: alike)
+  then show ?thesis
+    using alike
+    by iprover
+next
+  case False
+  have apart: x ≠ state
+    using False
+    by simp
+  have Map.lookup expanded x = Just other
+    using record
+    by (simp only: Insertion.lookup_insert_other[OF table apart])
+  then show ?thesis
+    by left
+qed
+
+/// Recording a state that is not settled raises no cost in the record.
+lemma insert_improves:
+    fixes ω : {decidable_order}
+      and σ : {eq, hashable}
+      and expanded : Map.hash_map σ ω
+  assumes table: Probing.well_formed expanded
+      and cheaper: ¬lift (settled expanded state cost)
+      and record: Map.lookup expanded x = Just old
+    shows ∃new. Map.lookup (Map.insert expanded state cost) x = Just new ∧ new ≤ old
+proof (cases (x == state))
+  case True
+  have alike: x = state
+    using True
+    by simp
+  have ¬old ≤ cost
+    using cheaper record
+    by (simp only: settled_iff alike; iprover)
+  then have cost < old
+    by (simp only: not_le_iff)
+  then have bound: cost ≤ old
+    by (rule less_le)
+  have Map.lookup (Map.insert expanded state cost) x = Just cost
+    by (simp only: alike; rule Insertion.lookup_insert_same[OF table])
+  then show ?thesis
+    using bound
+    by iprover
+next
+  case False
+  have apart: x ≠ state
+    using False
+    by simp
+  have Map.lookup (Map.insert expanded state cost) x = Just old
+    using record
+    by (simp only: Insertion.lookup_insert_other[OF table apart])
+  then show ?thesis
+    using le_refl
+    by iprover
+qed
+
+/// Expanding the entry at the top keeps the invariant when its state is no goal and
+/// not settled.
+lemma searching_expand:
+    fixes ω : {decidable_order, ordered_additive_comm_monoid}
+      and σ : {eq, hashable}
+      and successors : σ → list (σ × ω)
+  assumes state: searching successors goal heuristic start queue expanded
+      and first: Heap.top queue = Just current
+      and missed: ¬lift (goal (place current))
+      and cheaper: ¬lift (settled expanded (place current) (distance current))
+    shows searching successors goal heuristic start
+      (foldl (Heap.insert sooner) (Heap.remove_top sooner queue)
+        (extensions successors heuristic current))
+      (Map.insert expanded (place current) (distance current))
+proof -
+  let ?rest = Heap.remove_top sooner queue
+  let ?more = extensions successors heuristic current
+  let ?queue = foldl (Heap.insert sooner) ?rest ?more
+  let ?expanded = Map.insert expanded (place current) (distance current)
+  have formed: VectorLaws.well_formed (Heap.entries queue)
+    by (rule searching_formed[OF state])
+  have heap: HeapOrder.heap_ordered sooner queue
+    by (rule searching_heap[OF state])
+  have table: Probing.well_formed expanded
+    by (rule searching_table[OF state])
+  have honest: ∀waiting. waiting ∈ Heap.to_list queue ⇒ genuine successors heuristic start waiting
+    by (rule searching_honest[OF state])
+  have cover: covered (Heap.to_list queue) (Map.lookup expanded) start 0
+    by (rule searching_cover[OF state])
+  have closure: closed successors goal (Heap.to_list queue) (Map.lookup expanded)
+    by (rule searching_closed[OF state])
+  have rest_formed: VectorLaws.well_formed (Heap.entries ?rest)
+    by (rule HeapOrder.remove_top_well_formed[OF formed])
+  have rest_heap: HeapOrder.heap_ordered sooner ?rest
+    by (rule HeapOrder.remove_top_ordered[OF sooner_order formed heap])
+  have taken: waiting ∈ Heap.to_list queue ⇔
+      waiting = current ∨ waiting ∈ Heap.to_list ?rest for waiting
+    by (rule member_remove_top[OF formed first])
+  have added: waiting ∈ Heap.to_list ?queue ⇔
+      waiting ∈ ?more ∨ waiting ∈ Heap.to_list ?rest for waiting
+    by (rule member_insert_all[OF rest_formed])
+  have kept: ∀waiting. waiting ∈ Heap.to_list queue ⇒
+      waiting = current ∨ waiting ∈ Heap.to_list ?queue
+    using taken added
+    by iprover
+  have same: Map.lookup ?expanded (place current) = Just (distance current)
+    by (rule Insertion.lookup_insert_same[OF table])
+  have recorded: ∃earlier. Map.lookup ?expanded (place current) = Just earlier ∧
+      earlier ≤ distance current
+    using same le_refl
+    by iprover
+  have improved: ∀x old. Map.lookup expanded x = Just old ⇒
+      ∃new. Map.lookup ?expanded x = Just new ∧ new ≤ old
+    by (intro; rule insert_improves[OF table cheaper]; assumption)
+  have onward: covered (Heap.to_list ?queue) (Map.lookup ?expanded) y (distance current + w)
+      if step: (y, w) ∈ successors (place current) for y w
+  proof -
+    obtain waiting where listed: waiting ∈ ?more
+                     and named: place waiting = y
+                     and spent: distance waiting = distance current + w
+      using extension_listed[OF step]
+      by iprover
+    have waiting ∈ Heap.to_list ?queue
+      using added listed
+      by iprover
+    moreover have distance waiting ≤ distance current + w
+      using spent
+      by simp
+    ultimately show ?thesis
+      using named
+      by (simp only: covered.def; iprover)
+  qed
+  have renewed: ∀x cost. Map.lookup ?expanded x = Just cost ⇒
+      Map.lookup expanded x = Just cost ∨
+      ¬lift (goal x) ∧ ∀y w. (y, w) ∈ successors x ⇒
+        covered (Heap.to_list ?queue) (Map.lookup ?expanded) y (cost + w)
+  proof -
+    have Map.lookup expanded x = Just cost ∨
+        ¬lift (goal x) ∧ ∀y w. (y, w) ∈ successors x ⇒
+          covered (Heap.to_list ?queue) (Map.lookup ?expanded) y (cost + w)
+        if record: Map.lookup ?expanded x = Just cost for x cost
+    proof -
+      have sources: Map.lookup expanded x = Just cost ∨ x = place current ∧ cost = distance current
+        by (rule insert_sources[OF table record])
+      have recent: ?thesis if alike: x = place current ∧ cost = distance current
+        using alike missed onward
+        by simp
+      show ?thesis
+        using sources recent
+        by iprover
+    qed
+    then show ?thesis
+      by iprover
+  qed
+  have new_formed: VectorLaws.well_formed (Heap.entries ?queue)
+    by (rule HeapOrder.insert_all_well_formed[OF rest_formed])
+  have new_heap: HeapOrder.heap_ordered sooner ?queue
+    by (rule HeapOrder.insert_all_ordered[OF sooner_order rest_formed rest_heap])
+  have new_table: Probing.well_formed ?expanded
+    by (rule Insertion.well_formed_insert[OF table])
+  have current_honest: genuine successors heuristic start current
+    using honest taken
+    by iprover
+  have rest_honest: genuine successors heuristic start waiting
+      if listed: waiting ∈ Heap.to_list ?rest for waiting
+    using honest taken listed
+    by iprover
+  have more_honest: genuine successors heuristic start waiting
+      if listed: waiting ∈ ?more for waiting
+    by (rule genuine_extensions[OF current_honest listed])
+  have new_honest: ∀waiting. waiting ∈ Heap.to_list ?queue ⇒
+      genuine successors heuristic start waiting
+    using rest_honest more_honest
+    by (simp only: added; iprover)
+  have new_cover: covered (Heap.to_list ?queue) (Map.lookup ?expanded) start 0
+    by (rule covered_take[OF cover kept recorded improved])
+  have new_closure: closed successors goal (Heap.to_list ?queue) (Map.lookup ?expanded)
+    by (rule closed_take[OF closure kept recorded improved renewed])
+  show ?thesis
+    using new_formed new_heap new_table new_honest new_cover new_closure
+    by (simp only: searching.def; iprover)
+qed

@@ -1,0 +1,571 @@
+/// The memory rules of OCaml's mutable data.
+///
+/// Every mutable OCaml value lives in a block of the memory of
+/// [`theory@Language.Memory.Sequential`], whose header is a
+/// [`block_header`] of the machine: a `ref` and a record with a mutable field
+/// are a [`constant@MutableBlock`] whose cells are the fields, an array is an
+/// [`constant@ArrayBlock`] whose cells are its elements, a byte sequence of
+/// type `bytes` is a [`constant@ByteBlock`] whose cells hold its characters,
+/// and an `Atomic.t`, which in OCaml 5 is a record with one atomic field, is
+/// a block with the header of a `ref`. Between
+/// accesses, each cell of such data is an initialised, unclaimed
+/// [`mutable_cell`], and in the logic of [`theory@Language.Memory.Ownership`]
+/// the data is owned by [`OCamlMemory.mutable_points_to`], written
+/// `b ↦∗[h] vs` in [`OCamlMemory.DataNotation`] after the points-to of arrays
+/// in separation logic: the knowledge of the header `h` and the length of
+/// `vs` beside the ownership of the cells. An array holding `vs` is
+/// `b ↦∗[ArrayBlock] vs`, a byte sequence holding the character codes `cs`
+/// is `b ↦∗[ByteBlock] [Char c | c ← cs]`, and a `ref` or an `Atomic.t`
+/// holding `v` is `r ↦∗[reference_header] [v]`, written `r ↦ v`.
+///
+/// The rules are access triples, which describe single accesses under the
+/// state interpretation:
+///
+/// | Operation | Access | Rule |
+/// | --- | --- | --- |
+/// | `Array.make`, `Bytes.make`, a record with a mutable field | allocation | [`OCamlMemory.mutable_allocate_rule`] |
+/// | `a.(i)`, `Bytes.get`, `r.f`, `Atomic.get` | load, atomic for an atomic location | [`OCamlMemory.mutable_load_rule`] |
+/// | `a.(i) <- v`, `Bytes.set`, `r.f <- v` | claim, then store | [`OCamlMemory.mutable_claim_rule`], [`OCamlMemory.mutable_store_rule`] |
+/// | `ref v`, `Atomic.make v`, `!r`, `r := v` | allocation, load, claim and store | [`OCamlMemory.reference_allocate_rule`], [`OCamlMemory.reference_load_rule`], [`OCamlMemory.reference_claim_rule`], [`OCamlMemory.reference_store_rule`] |
+/// | an assignment to an atomic field | atomic store | [`OCamlMemory.mutable_atomic_store_rule`] |
+/// | `Atomic.exchange`, `Atomic.Loc.exchange` | update | [`OCamlMemory.atomic_exchange_rule`] |
+/// | `Atomic.compare_and_set`, `Atomic.Loc.compare_and_set` | update | [`OCamlMemory.atomic_compare_and_set_rule`] |
+/// | `Atomic.fetch_and_add`, `Atomic.Loc.fetch_and_add` | update | [`OCamlMemory.atomic_fetch_and_add_rule`] |
+/// | `Array.length`, `Bytes.length`, bounds checks | header | [`OCamlMemory.mutable_header`], [`OCamlMemory.mutable_bounds`] |
+///
+/// A nonatomic store is two accesses: the claim marks the cell, which
+/// [`OCamlMemory.claimed_points_to`] owns, and the store completes it. The
+/// bounds checks of `a.(i)`, `Bytes.get` and their setters read the length
+/// from the header, which the ownership of the data fixes
+/// ([`OCamlMemory.mutable_header`]); an index at or beyond it names no cell
+/// ([`OCamlMemory.mutable_bounds`]), so the operation raises
+/// `Invalid_argument "index out of bounds"` instead of accessing memory.
+/// The atomic operations act on an atomic location, the cell `k` of owned
+/// data `b ↦∗[h] vs`: cell 0 of an `Atomic.t`, or an atomic record field
+/// named by `[%atomic.loc r.f]`. `Atomic.compare_and_set` compares the value read with the expected one
+/// by physical equality, which is a relation on immutable values, so its
+/// rule is stated for any relation answering every comparison
+/// ([`compare_and_set_change`]); physical equality is one
+/// ([`OCamlMemory.atomic_compare_and_set_physical_rule`]). The rules become
+/// those of the machine's memory steps through its step relation.
+theory Language.OCaml.ProgramLogic.Memory where
+
+open import Algebra.Separation.Basic
+open import Algebra.Separation.RationalShares as Shares
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Index
+open import Data.List.Update
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Data.Word.Ring
+open import Data.Word.Signed
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Language.Memory.Basic
+open import Language.Memory.Ownership
+open import Language.Memory.Sequential
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Primitives
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Values
+open import Logic.Separation.Basic
+open import Logic.Separation.Updates
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+/// Replacing an entry of a mapped list maps the replaced list.
+///
+/// This belongs in [`theory@Data.List.Update`], where it is to be moved.
+lemma map_replace:
+  shows replace [f y | y ← xs] i (f x) = [f y | y ← replace xs i x]
+by (induct xs arbitrary: i) (auto simp: nat.case.simps)
+
+section Cells of mutable data
+
+/// The ghost memory of the OCaml machine over the atoms `α`: its headers
+/// are the machine's block headers and its cells hold OCaml values.
+alias machine_ghost α = ghost_memory (block_header α) (value α)
+
+/// A cell of the OCaml machine's memory.
+alias machine_cell α = cell (value α)
+
+/// The cell of mutable data holding `v` between accesses: mutable,
+/// initialised and unclaimed.
+def mutable_cell : value α → machine_cell α where
+  mutable_cell v = mk_cell Ordinary (Just v) False
+
+/// The cell of mutable data holding `x` while a nonatomic store to it is in
+/// progress.
+def claimed_cell : maybe (value α) → machine_cell α where
+  claimed_cell x = mk_cell Ordinary x True
+
+/// The discipline and initial value of a cell of mutable data allocated to
+/// hold `v`.
+def mutable_initial : value α → discipline × maybe (value α) where
+  mutable_initial v = (Ordinary, Just v)
+
+section Ownership of mutable data
+
+/// The memory logic of the OCaml machine: the logic of
+/// [`locale@MemoryOwnership`] for its block headers and values.
+locale OCamlMemory = MemoryOwnership [types η = block_header α, α = value α] join units own +
+    fixes join : resource_join ρ
+      and units : set ρ
+      and own : set (machine_ghost α) → set ρ
+where
+  include Notation
+  include UpdateNotation
+  include OwnershipNotation
+
+  /// An existential assertion over a cell guarded by its value is the
+  /// assertion at that value.
+  lemma existential_point:
+    shows (∃ₐc'. ⌜p ∧ c' = c⌝ ⋆ P c') = ⌜p⌝ ⋆ P c
+  by (auto simp: set_eq separating_conjunction.def satisfaction_pure)
+
+  /// The mutable data in block `b` with header `h`, its cells holding `vs`:
+  /// the knowledge of the header and length beside the ownership of the
+  /// cells.
+  def mutable_points_to : block → block_header α → list (value α) → set ρ where
+    mutable_points_to b h vs =
+      block_header b h (length vs) ⋆ block_points_to b [mutable_cell v | v ← vs]
+
+  /// The mutable data in block `b` with header `h` holding `vs`, while a
+  /// nonatomic store to its cell `k` is in progress.
+  def claimed_points_to : block → block_header α → list (value α) → ℕ → set ρ where
+    claimed_points_to b h vs k =
+      block_header b h (length vs) ⋆
+        block_points_to b (replace [mutable_cell v | v ← vs] k (claimed_cell (nth vs k)))
+
+  /// Owned mutable data: `b ↦∗[h] vs` for data with header `h` holding `vs`,
+  /// `b ↦∗[h] vs claimed k` while a nonatomic store to its cell `k` is in
+  /// progress, and `r ↦ v` for a `ref` holding `v`. The cell notation
+  /// `l ↦[q] c` of [`MemoryOwnership.OwnershipNotation`] stays distinct.
+  bundle DataNotation where
+    notation mutable_data : b:10 "↦∗" "[" h:0 "]" vs:10 at 9 = mutable_points_to b h vs
+    notation claimed_data : b:10 "↦∗" "[" h:0 "]" vs:10 "claimed" k:10 at 9 =
+      claimed_points_to b h vs k
+    notation reference_data : r:10 "↦" v:10 at 9 = mutable_points_to r reference_header [v]
+  end
+
+  include DataNotation
+
+  /// The header of owned mutable data is the memory's header and length of
+  /// its block.
+  lemma mutable_header:
+    assumes x ⊨ memory_interp m ⋆ b ↦∗[h] vs
+      shows sequential_header m b = Just (h, length vs)
+  proof -
+    have x ⊨ (memory_interp m ⋆ block_header b h (length vs)) ⋆
+        block_points_to b [mutable_cell v | v ← vs]
+      using assms
+      by (simp add: mutable_points_to.def separating_associative)
+    then obtain y where y ⊨ memory_interp m ⋆ block_header b h (length vs)
+      by (auto simp: separating_conjunction.def)
+    then show ?thesis
+      by (rule interp_block_header)
+  qed
+
+  /// The block of owned mutable data has no cell at or beyond its length.
+  lemma mutable_bounds:
+    assumes owned: x ⊨ memory_interp m ⋆ b ↦∗[h] vs
+        and beyond: length vs ≤ i
+      shows cell_at m (mk_location b i) = Nothing
+  using header_bounds[OF mutable_header[OF owned] beyond]
+  by simp
+
+  /// A cell of owned mutable data is the memory's cell, holding the value
+  /// that the ownership names.
+  lemma mutable_known_cell:
+    assumes owned: x ⊨ memory_interp m ⋆ b ↦∗[h] vs
+        and present: nth vs k = Just v
+      shows cell_at m (mk_location b k) = Just (mutable_cell v)
+  proof -
+    let ?cs = [mutable_cell w | w ← vs]
+    let ?header = block_header b h (length vs)
+    have cell: nth ?cs k = Just (mutable_cell v)
+      using present
+      by simp
+    obtain F where taken: block_points_to b ?cs ⊢ mk_location b k ↦[Shares.full_permission] mutable_cell v ⋆ F
+      using block_points_to_access[OF cell]
+      by blast
+    have x ⊨ (memory_interp m ⋆ block_points_to b ?cs) ⋆ ?header
+      using owned
+      by (simp add: mutable_points_to.def separating_associative separating_commutative[of ?header])
+    then obtain x' where x' ⊨ memory_interp m ⋆ block_points_to b ?cs
+      by (auto simp: separating_conjunction.def)
+    then have x' ⊨ memory_interp m ⋆ mk_location b k ↦[Shares.full_permission] mutable_cell v ⋆ F
+      using separating_monotone[OF subset_refl taken]
+      by (auto simp: subset.def)
+    then have x' ⊨ (memory_interp m ⋆ mk_location b k ↦[Shares.full_permission] mutable_cell v) ⋆ F
+      by (simp add: separating_associative)
+    then obtain z where z ⊨ memory_interp m ⋆ mk_location b k ↦[Shares.full_permission] mutable_cell v
+      by (auto simp: separating_conjunction.def)
+    then show ?thesis
+      by (rule interp_points_to)
+  qed
+
+  /// An access to a cell of a block, owned with the full share, that leaves
+  /// some cell `c'` there with `P r c'` for its response `r`, is an access to
+  /// the block with its header, which then holds `c'` in its place.
+  lemma header_block_access:
+      fixes b : block
+        and cs : list (machine_cell α)
+        and P : response (value α) → machine_cell α → set ρ
+    assumes present: nth cs k = Just c
+        and triple: access_triple (mk_location b k ↦[Shares.full_permission] c) a
+          (λr. ∃ₐc'. P r c' ⋆ mk_location b k ↦[Shares.full_permission] c')
+      shows access_triple (block_header b h n ⋆ block_points_to b cs) a
+        (λr. ∃ₐc'. P r c' ⋆ block_header b h n ⋆ block_points_to b (replace cs k c'))
+  proof -
+    have access_triple (block_points_to b cs ⋆ block_header b h n) a
+        (λr. (∃ₐc'. P r c' ⋆ block_points_to b (replace cs k c')) ⋆ block_header b h n)
+      using block_access[OF present triple]
+      by (rule access_frame)
+    then show ?thesis
+      by (simp add: separating_commutative[of (block_header b h n)] separating_existential
+        separating_associative)
+  qed
+
+  section Accesses to mutable data
+
+  /// Allocating mutable data with header `h` holding `vs` needs no ownership
+  /// and gives the ownership of the new block.
+  theorem mutable_allocate_rule:
+    fixes h : block_header α
+      and vs : list (value α)
+    shows access_triple emp (Allocate h [mutable_initial v | v ← vs])
+      (λr. ∃ₐb. ⌜r = Allocated b⌝ ⋆ b ↦∗[h] vs)
+  proof -
+    have cells: [new_cell c | c ← [mutable_initial v | v ← vs]] = [mutable_cell v | v ← vs]
+      by (induct vs) (auto simp: new_cell.simps mutable_initial.def mutable_cell.def)
+    have initialised_mutable [mutable_initial v | v ← vs]
+      by (induct vs) (auto simp: initialised_mutable.def mutable_initial.def)
+    then have access_triple emp (Allocate h [mutable_initial v | v ← vs])
+        (λr. ∃ₐb. ⌜r = Allocated b⌝ ⋆ block_header b h (length [mutable_initial v | v ← vs]) ⋆
+          block_points_to b [new_cell c | c ← [mutable_initial v | v ← vs]])
+      by (rule allocate_rule)
+    then show ?thesis
+      by (simp add: cells mutable_points_to.def)
+  qed
+
+  /// A load of the cell `k` of owned mutable data, atomic or not, reads the
+  /// value there.
+  theorem mutable_load_rule:
+    assumes present: nth vs k = Just v
+      shows access_triple (b ↦∗[h] vs) (Load kind (mk_location b k))
+        (λr. ⌜r = Loaded v⌝ ⋆ b ↦∗[h] vs)
+  proof -
+    let ?cs = [mutable_cell v | v ← vs]
+    have cell: nth ?cs k = Just (mutable_cell v)
+      using present
+      by simp
+    have access_triple (mk_location b k ↦[Shares.full_permission] mutable_cell v)
+        (Load kind (mk_location b k))
+        (λr. ∃ₐc'. ⌜r = Loaded v ∧ c' = mutable_cell v⌝ ⋆
+          mk_location b k ↦[Shares.full_permission] c')
+      using load_rule[where l = mk_location b k and q = Shares.full_permission and d = Ordinary
+        and v = v and k = kind]
+      by (simp add: existential_point mutable_cell.def)
+    then have access_triple (block_header b h (length vs) ⋆ block_points_to b ?cs)
+        (Load kind (mk_location b k))
+        (λr. ∃ₐc'. ⌜r = Loaded v ∧ c' = mutable_cell v⌝ ⋆ block_header b h (length vs) ⋆
+          block_points_to b (replace ?cs k c'))
+      by (rule header_block_access[OF cell])
+    then show ?thesis
+      by (simp add: existential_point replace_lookup[OF cell] mutable_points_to.def)
+  qed
+
+  /// A claim of the cell `k` of owned mutable data begins a nonatomic store
+  /// to it.
+  theorem mutable_claim_rule:
+    assumes present: nth vs k = Just v
+      shows access_triple (b ↦∗[h] vs) (Claim (mk_location b k))
+        (λr. ⌜r = Done⌝ ⋆ b ↦∗[h] vs claimed k)
+  proof -
+    let ?cs = [mutable_cell v | v ← vs]
+    have cell: nth ?cs k = Just (mutable_cell v)
+      using present
+      by simp
+    have access_triple (mk_location b k ↦[Shares.full_permission] mutable_cell v)
+        (Claim (mk_location b k))
+        (λr. ∃ₐc'. ⌜r = Done ∧ c' = claimed_cell (nth vs k)⌝ ⋆
+          mk_location b k ↦[Shares.full_permission] c')
+      using claim_rule[where l = mk_location b k and v = v] present
+      by (simp add: existential_point mutable_cell.def claimed_cell.def)
+    then have access_triple (block_header b h (length vs) ⋆ block_points_to b ?cs)
+        (Claim (mk_location b k))
+        (λr. ∃ₐc'. ⌜r = Done ∧ c' = claimed_cell (nth vs k)⌝ ⋆ block_header b h (length vs) ⋆
+          block_points_to b (replace ?cs k c'))
+      by (rule header_block_access[OF cell])
+    then show ?thesis
+      by (simp add: existential_point mutable_points_to.def claimed_points_to.def)
+  qed
+
+  /// A nonatomic store of `w` to the claimed cell `k` completes, and the
+  /// data then holds `w` there.
+  theorem mutable_store_rule:
+    assumes inside: k < length vs
+      shows access_triple (b ↦∗[h] vs claimed k) (Store Nonatomic (mk_location b k) w)
+        (λr. ⌜r = Done⌝ ⋆ b ↦∗[h] replace vs k w)
+  proof -
+    let ?cs = replace [mutable_cell v | v ← vs] k (claimed_cell (nth vs k))
+    obtain v where present: nth vs k = Just v
+      using nth_exists[OF inside]
+      by blast
+    have cell: nth ?cs k = Just (claimed_cell (nth vs k))
+      using present
+      by (simp add: nth_replace)
+    have access_triple (mk_location b k ↦[Shares.full_permission] claimed_cell (nth vs k))
+        (Store Nonatomic (mk_location b k) w)
+        (λr. ∃ₐc'. ⌜r = Done ∧ c' = mutable_cell w⌝ ⋆
+          mk_location b k ↦[Shares.full_permission] c')
+      using store_rule[where l = mk_location b k and x = nth vs k and w = w]
+      by (simp add: existential_point mutable_cell.def claimed_cell.def)
+    then have access_triple (block_header b h (length vs) ⋆ block_points_to b ?cs)
+        (Store Nonatomic (mk_location b k) w)
+        (λr. ∃ₐc'. ⌜r = Done ∧ c' = mutable_cell w⌝ ⋆ block_header b h (length vs) ⋆
+          block_points_to b (replace ?cs k c'))
+      by (rule header_block_access[OF cell])
+    then show ?thesis
+      by (simp add: existential_point mutable_points_to.def claimed_points_to.def replace_replace
+        map_replace)
+  qed
+
+  /// An atomic store of `w` to the cell `k` of owned mutable data replaces
+  /// its value by `w`.
+  theorem mutable_atomic_store_rule:
+    assumes inside: k < length vs
+      shows access_triple (b ↦∗[h] vs) (Store Atomic (mk_location b k) w)
+        (λr. ⌜r = Done⌝ ⋆ b ↦∗[h] replace vs k w)
+  proof -
+    let ?cs = [mutable_cell v | v ← vs]
+    obtain v where present: nth vs k = Just v
+      using nth_exists[OF inside]
+      by blast
+    have cell: nth ?cs k = Just (mutable_cell v)
+      using present
+      by simp
+    have access_triple (mk_location b k ↦[Shares.full_permission] mutable_cell v)
+        (Store Atomic (mk_location b k) w)
+        (λr. ∃ₐc'. ⌜r = Done ∧ c' = mutable_cell w⌝ ⋆
+          mk_location b k ↦[Shares.full_permission] c')
+      using atomic_store_rule[where l = mk_location b k and x = Just v and w = w]
+      by (simp add: existential_point mutable_cell.def)
+    then have access_triple (block_header b h (length vs) ⋆ block_points_to b ?cs)
+        (Store Atomic (mk_location b k) w)
+        (λr. ∃ₐc'. ⌜r = Done ∧ c' = mutable_cell w⌝ ⋆ block_header b h (length vs) ⋆
+          block_points_to b (replace ?cs k c'))
+      by (rule header_block_access[OF cell])
+    then show ?thesis
+      by (simp add: existential_point mutable_points_to.def map_replace)
+  qed
+
+  /// An update of the cell `k` of owned mutable data with a relation
+  /// `change` that relates its value `v` to some outcome responds with `v`
+  /// and an outcome `w` that `change` relates to it, and stores
+  /// `default v w`.
+  theorem mutable_update_rule:
+    assumes present: nth vs k = Just v
+        and possible: change v w₀
+      shows access_triple (b ↦∗[h] vs) (Update (mk_location b k) change)
+        (λr. ∃ₐw. ⌜r = Updated v w ∧ change v w⌝ ⋆
+          b ↦∗[h] replace vs k (default v w))
+  proof -
+    let ?cs = [mutable_cell v | v ← vs]
+    have cell: nth ?cs k = Just (mutable_cell v)
+      using present
+      by simp
+    have updated: access_triple (mk_location b k ↦[Shares.full_permission] mutable_cell v)
+        (Update (mk_location b k) change)
+        (λr. ∃ₐw. ⌜r = Updated v w ∧ change v w⌝ ⋆
+          mk_location b k ↦[Shares.full_permission] mk_cell Ordinary (Just (default v w)) False)
+      using update_rule[where l = mk_location b k and v = v and w₀ = w₀ and d = Ordinary] possible
+      by (simp add: mutable_cell.def)
+    have named: ∀r. (∃ₐw. ⌜r = Updated v w ∧ change v w⌝ ⋆
+          mk_location b k ↦[Shares.full_permission] mk_cell Ordinary (Just (default v w)) False) ⊢
+        ∃ₐc'. (∃ₐw. ⌜r = Updated v w ∧ change v w ∧ c' = mutable_cell (default v w)⌝) ⋆
+          mk_location b k ↦[Shares.full_permission] c'
+      by (auto simp: subset.def separating_conjunction.def satisfaction_pure mutable_cell.def)
+    have access_triple (mk_location b k ↦[Shares.full_permission] mutable_cell v)
+        (Update (mk_location b k) change)
+        (λr. ∃ₐc'. (∃ₐw. ⌜r = Updated v w ∧ change v w ∧ c' = mutable_cell (default v w)⌝) ⋆
+          mk_location b k ↦[Shares.full_permission] c')
+      using updated named
+      by (rule access_consequence)
+    then have block: access_triple (block_header b h (length vs) ⋆ block_points_to b ?cs)
+        (Update (mk_location b k) change)
+        (λr. ∃ₐc'. (∃ₐw. ⌜r = Updated v w ∧ change v w ∧ c' = mutable_cell (default v w)⌝) ⋆
+          block_header b h (length vs) ⋆ block_points_to b (replace ?cs k c'))
+      by (rule header_block_access[OF cell])
+    have ∀r. (∃ₐc'. (∃ₐw. ⌜r = Updated v w ∧ change v w ∧ c' = mutable_cell (default v w)⌝) ⋆
+          block_header b h (length vs) ⋆ block_points_to b (replace ?cs k c')) ⊢
+        ∃ₐw. ⌜r = Updated v w ∧ change v w⌝ ⋆ b ↦∗[h] replace vs k (default v w)
+      by (auto simp: subset.def separating_conjunction.def satisfaction_pure mutable_points_to.def
+        map_replace)
+    then show ?thesis
+      using block
+      by (auto simp: mutable_points_to.def intro: access_consequence)
+  qed
+
+  section References
+
+  /// `ref v` allocates a reference holding `v`.
+  corollary reference_allocate_rule:
+    fixes v : value α
+    shows access_triple emp (Allocate reference_header [mutable_initial v])
+      (λr. ∃ₐb. ⌜r = Allocated b⌝ ⋆ b ↦ v)
+  using mutable_allocate_rule[where h = reference_header and vs = [v]]
+  by simp
+
+  /// `!b` reads the value of the reference `b`.
+  corollary reference_load_rule:
+    fixes b : block
+      and v : value α
+    shows access_triple (b ↦ v) (Load Nonatomic (mk_location b 0)) (λr. ⌜r = Loaded v⌝ ⋆ b ↦ v)
+  by (rule mutable_load_rule) simp
+
+  /// `b := w` first claims the cell of the reference `b`.
+  corollary reference_claim_rule:
+    fixes b : block
+      and v : value α
+    shows access_triple (b ↦ v) (Claim (mk_location b 0))
+      (λr. ⌜r = Done⌝ ⋆ b ↦∗[reference_header] [v] claimed 0)
+  by (rule mutable_claim_rule) simp
+
+  /// `b := w` then stores `w` in the claimed cell of the reference `b`.
+  corollary reference_store_rule:
+    fixes b : block
+      and v w : value α
+    shows access_triple (b ↦∗[reference_header] [v] claimed 0) (Store Nonatomic (mk_location b 0) w)
+      (λr. ⌜r = Done⌝ ⋆ b ↦ w)
+  using mutable_store_rule[where vs = [v] and k = 0 and h = reference_header and w = w]
+  by simp
+
+  section Atomics
+
+  /// `Atomic.exchange` with `w` of the atomic location at the cell `k` of
+  /// owned data, holding `v`, reads `v` and stores `w`.
+  theorem atomic_exchange_rule:
+    assumes present: nth vs k = Just v
+      shows access_triple (b ↦∗[h] vs) (Update (mk_location b k) (exchange_change w))
+        (λr. ⌜r = Updated v (Just w)⌝ ⋆ b ↦∗[h] replace vs k w)
+  proof -
+    have possible: exchange_change w v (Just w)
+      by (simp add: exchange_change.def)
+    have updated: access_triple (b ↦∗[h] vs) (Update (mk_location b k) (exchange_change w))
+        (λr. ∃ₐx. ⌜r = Updated v x ∧ exchange_change w v x⌝ ⋆ b ↦∗[h] replace vs k (default v x))
+      using present possible
+      by (rule mutable_update_rule)
+    have ∀r. (∃ₐx. ⌜r = Updated v x ∧ exchange_change w v x⌝ ⋆ b ↦∗[h] replace vs k (default v x)) ⊢
+        ⌜r = Updated v (Just w)⌝ ⋆ b ↦∗[h] replace vs k w
+      by (auto simp: subset.def separating_conjunction.def satisfaction_pure exchange_change.def)
+    then show ?thesis
+      using updated
+      by (auto intro: access_consequence)
+  qed
+
+  /// `Atomic.compare_and_set` of the atomic location at the cell `k` of
+  /// owned data, holding `v`, replacing `expected` by `desired`, under a
+  /// comparison `equality` that answers the comparison of `v` with
+  /// `expected`, returns an answer the comparison may give and stores
+  /// `desired` exactly when that answer is true.
+  theorem atomic_compare_and_set_rule:
+    assumes present: nth vs k = Just v
+        and total: ∃answer. equality v expected answer
+      shows access_triple (b ↦∗[h] vs)
+        (Update (mk_location b k) (compare_and_set_change equality expected desired))
+        (λr. ∃ₐanswer. ⌜equality v expected answer ∧
+          r = Updated v (if answer then Just desired else Nothing)⌝ ⋆
+          b ↦∗[h] replace vs k (if answer then desired else v))
+  proof -
+    obtain answer where answered: equality v expected answer
+      using total
+      by blast
+    have possible: compare_and_set_change equality expected desired v
+        (if answer then Just desired else Nothing)
+      using answered
+      by (auto simp: compare_and_set_change.def)
+    have updated: access_triple (b ↦∗[h] vs)
+        (Update (mk_location b k) (compare_and_set_change equality expected desired))
+        (λr. ∃ₐx. ⌜r = Updated v x ∧ compare_and_set_change equality expected desired v x⌝ ⋆
+          b ↦∗[h] replace vs k (default v x))
+      using present possible
+      by (rule mutable_update_rule)
+    have settled: y ⊨ ∃ₐanswer. ⌜equality v expected answer ∧
+          r = Updated v (if answer then Just desired else Nothing)⌝ ⋆
+          b ↦∗[h] replace vs k (if answer then desired else v)
+        if read: y ⊨ ⌜r = Updated v x ∧ compare_and_set_change equality expected desired v x⌝ ⋆
+          b ↦∗[h] replace vs k (default v x) for r x y
+    proof -
+      obtain result where compared: equality v expected result
+          and outcome: x = (if result then Just desired else Nothing)
+        using read
+        by (auto simp: separating_conjunction.def satisfaction_pure compare_and_set_change.def)
+      have y ⊨ ⌜equality v expected result ∧
+          r = Updated v (if result then Just desired else Nothing)⌝ ⋆
+          b ↦∗[h] replace vs k (if result then desired else v)
+        using read compared outcome
+        by (cases result) (auto simp: separating_conjunction.def satisfaction_pure)
+      then show ?thesis
+        by (simp only: satisfaction_existential; witness result; assumption)
+    qed
+    have ∀r. (∃ₐx. ⌜r = Updated v x ∧ compare_and_set_change equality expected desired v x⌝ ⋆
+          b ↦∗[h] replace vs k (default v x)) ⊢
+        ∃ₐanswer. ⌜equality v expected answer ∧
+          r = Updated v (if answer then Just desired else Nothing)⌝ ⋆
+          b ↦∗[h] replace vs k (if answer then desired else v)
+      using settled
+      by (auto simp: subset.def)
+    then show ?thesis
+      using updated
+      by (auto intro: access_consequence)
+  qed
+
+  /// `Atomic.compare_and_set` compares by physical equality, which answers
+  /// every comparison.
+  corollary atomic_compare_and_set_physical_rule:
+      fixes M : machine_memory σ ν α
+    assumes present: nth vs k = Just v
+      shows access_triple (b ↦∗[h] vs)
+        (Update (mk_location b k)
+          (compare_and_set_change (physically_equal header_shape M s) expected desired))
+        (λr. ∃ₐanswer. ⌜physically_equal header_shape M s v expected answer ∧
+          r = Updated v (if answer then Just desired else Nothing)⌝ ⋆
+          b ↦∗[h] replace vs k (if answer then desired else v))
+  using present physically_equal_total
+  by (rule atomic_compare_and_set_rule)
+
+  /// `Atomic.fetch_and_add` of `increment` to the atomic location at the
+  /// cell `k` of owned data, holding the integer `x`, reads `x` and stores
+  /// the sum, wrapping around as `int` does.
+  theorem atomic_fetch_and_add_rule:
+    assumes present: nth vs k = Just (int_value x)
+      shows access_triple (b ↦∗[h] vs) (Update (mk_location b k) (fetch_and_add_change increment))
+        (λr. ⌜r = Updated (int_value x) (Just (int_value (x + increment)))⌝ ⋆
+          b ↦∗[h] replace vs k (int_value (x + increment)))
+  proof -
+    have possible: fetch_and_add_change increment (int_value x) (Just (int_value (x + increment)))
+      by (auto simp: fetch_and_add_change.def)
+    have updated: access_triple (b ↦∗[h] vs) (Update (mk_location b k) (fetch_and_add_change increment))
+        (λr. ∃ₐo. ⌜r = Updated (int_value x) o ∧ fetch_and_add_change increment (int_value x) o⌝ ⋆
+          b ↦∗[h] replace vs k (default (int_value x) o))
+      using present possible
+      by (rule mutable_update_rule)
+    have same: y = x if read: int_value x = int_value y for y
+      using read
+      by (auto simp: int_value.def intro: signed_injective)
+    have ∀r. (∃ₐo. ⌜r = Updated (int_value x) o ∧ fetch_and_add_change increment (int_value x) o⌝ ⋆
+          b ↦∗[h] replace vs k (default (int_value x) o)) ⊢
+        ⌜r = Updated (int_value x) (Just (int_value (x + increment)))⌝ ⋆
+          b ↦∗[h] replace vs k (int_value (x + increment))
+      using same
+      by (auto simp: subset.def separating_conjunction.def satisfaction_pure fetch_and_add_change.def)
+    then show ?thesis
+      using updated
+      by (auto intro: access_consequence)
+  qed
+end

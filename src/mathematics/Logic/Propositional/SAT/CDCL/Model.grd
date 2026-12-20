@@ -1,0 +1,1582 @@
+/// Turning the final assignment into a checked model.
+///
+/// With no eliminated variables the solver keeps every assignment and
+/// sets open variables to false. In this case it suffices to show that
+/// the search covers every input clause and leaves no conflict.
+/// With elimination, each block must restore the clauses removed at
+/// that step without invalidating any previously restored clause.
+theory Logic.Propositional.SAT.CDCL.Model where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Enumeration
+open import Data.List.Index
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Pool.Basic as Pool
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Logic.Propositional.CNF.Basic
+open import Logic.Propositional.CNF.Encoding
+import Logic.Propositional.CNF.Partial as Partial
+import Logic.Propositional.CNF.Proof.Propagation as Propagation
+open import Logic.Propositional.CNF.Semantics
+import Logic.Propositional.CNF.Verification as Verification
+open import Logic.Propositional.SAT.CDCL.Analyse.Frame
+open import Logic.Propositional.SAT.CDCL.Analyse.Invariants
+open import Logic.Propositional.SAT.CDCL.Analyse.Learn
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Decide.Completeness
+open import Logic.Propositional.SAT.CDCL.Decide.Decision
+open import Logic.Propositional.SAT.CDCL.Decide.Lucky
+import Logic.Propositional.SAT.CDCL.Incremental.Assumptions as Assumptions
+open import Logic.Propositional.SAT.CDCL.Inprocess.Models
+open import Logic.Propositional.SAT.CDCL.Inprocess.Reconstruct as Reconstruct
+import Logic.Propositional.SAT.CDCL.Inprocess.Restore as Restore
+import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Basic as Substitute
+open import Logic.Propositional.SAT.CDCL.Inprocess.Substitute.Models
+open import Logic.Propositional.SAT.CDCL.Literal
+open import Logic.Propositional.SAT.CDCL.Proof.Correct
+open import Logic.Propositional.SAT.CDCL.Proof.External
+open import Logic.Propositional.SAT.CDCL.Proof.Interval
+open import Logic.Propositional.SAT.CDCL.Proof.Load.Coverage
+open import Logic.Propositional.SAT.CDCL.Proof.Load.Problem
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Replay
+import Logic.Propositional.SAT.CDCL.Propagate.Saved as Saved
+open import Logic.Propositional.SAT.CDCL.Propagate.Sweep
+open import Logic.Propositional.SAT.CDCL.Search.Accounting
+open import Logic.Propositional.SAT.CDCL.Search.Assignment
+open import Logic.Propositional.SAT.CDCL.Search.Basic
+open import Logic.Propositional.SAT.CDCL.Search.Bounds
+open import Logic.Propositional.SAT.CDCL.Search.Counters
+open import Logic.Propositional.SAT.CDCL.Search.Coverage
+open import Logic.Propositional.SAT.CDCL.Search.Dimensions
+open import Logic.Propositional.SAT.CDCL.Search.Eager
+open import Logic.Propositional.SAT.CDCL.Search.Explanations
+open import Logic.Propositional.SAT.CDCL.Search.Frame
+open import Logic.Propositional.SAT.CDCL.Search.Fuel
+open import Logic.Propositional.SAT.CDCL.Search.Initial
+open import Logic.Propositional.SAT.CDCL.Search.Invariants
+open import Logic.Propositional.SAT.CDCL.Search.Lucky
+open import Logic.Propositional.SAT.CDCL.Search.Propagation
+open import Logic.Propositional.SAT.CDCL.Search.Strengthening
+open import Logic.Propositional.SAT.CDCL.Solver
+open import Logic.Propositional.SAT.CDCL.State.Accounting
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Clauses as Clauses
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.Certify
+open import Logic.Propositional.SAT.Problem
+open import Order.Linear
+
+/// The model contains one entry per variable, independently of the
+/// number of blocks that reconstruction restores.
+lemma length_model [simp]:
+  shows length (model s) = variables s
+by (simp add: model.def let_in.def)
+
+/// Setting an open variable to false leaves the set of true positive
+/// literals unchanged.
+lemma default_step_positive:
+  assumes inside: positive v < Array.length vs
+      and open_variable: value_at vs (positive i) = Unassigned
+    shows value_at (satisfy vs (negative i)) (positive v) = Holds ⇔
+      value_at vs (positive v) = Holds
+proof (cases (i = v))
+  case True
+  have written: value_at (satisfy vs (negative i)) (positive v) = Fails
+    using True inside
+    by (simp add: value_at.def satisfy.def)
+  show ?thesis
+    using True written open_variable
+    by simp
+next
+  case False
+  have distinct: positive i ≠ positive v
+      and different: negative i ≠ positive v
+    using False
+    by (simp add: positive.def negative.def; omega)
+  show ?thesis
+    using distinct different
+    by (simp add: value_at.def satisfy.def)
+qed
+
+/// Setting open variables to false preserves exactly the positive
+/// literals that held before the pass.
+lemma default_false_positive:
+  assumes inside: positive v < Array.length vs
+    shows value_at (default_false k i vs) (positive v) = Holds ⇔
+      value_at vs (positive v) = Holds
+using inside
+proof (induct k arbitrary: i vs)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc j x values)
+  show ?case
+  proof (cases (value_at values (positive x) = Unassigned))
+    case True
+    have room: positive v < Array.length (satisfy values (negative x))
+      using Suc.prems
+      by (simp add: satisfy.def)
+    show ?thesis
+      using True Suc.IH[OF room, of (Suc x)] default_step_positive[OF Suc.prems True]
+      by simp
+  next
+    case False
+    then show ?thesis
+      using Suc.IH[OF Suc.prems, of (Suc x)]
+      by simp
+  qed
+qed
+
+/// Complementary values cannot both hold in an engine whose value
+/// arrays agree with its partial assignment.
+lemma consistent_assignment:
+  assumes agree: values_agree s
+    shows consistent_values (values s)
+proof -
+  have other: value s (complement l) ≠ Holds if holding: value s l = Holds for l
+  proof -
+    have code: l < variables s + variables s
+      using value_code[OF agree, of l] holding
+      by simp
+    show ?thesis
+      using holding value_complement[OF agree code]
+      by simp
+  qed
+  show ?thesis
+    using other
+    by (simp add: consistent_values.def value_at.def value.def)
+qed
+
+/// Each entry of the returned Boolean model reads the positive literal
+/// from the reconstructed array.
+lemma valuation_reconstructed:
+  assumes small: v < variables s
+    shows Verification.valuation (model s) v =
+      (value_at (extend (extension s) (variables s) (values s)) (positive v) == Holds)
+proof -
+  have copied: Array.Array (Array.to_list (values s)) = values s
+    by (cases (values s)) simp
+  show ?thesis
+    using copied small
+    by (simp add: model.def let_in.def Verification.valuation.def)
+qed
+
+/// The Boolean model makes every true reconstructed literal true.
+lemma reconstructed_literal:
+  assumes consistent: consistent_values (extend (extension s) (variables s) (values s))
+      and small: literal_index l < variables s
+      and holding: value_at (extend (extension s) (variables s) (values s)) (literal_code l) = Holds
+    shows lift (evaluate_literal (Verification.valuation (model s)) l)
+proof (cases l)
+  case (Positive v)
+  show ?thesis
+    using holding small Positive valuation_reconstructed[of v s]
+    by simp
+next
+  case (Negative v)
+  let ?vs = extend (extension s) (variables s) (values s)
+  have set: value_at ?vs (negative v) = Holds
+    using Negative holding
+    by simp
+  have value_at ?vs (complement (negative v)) ≠ Holds
+    using consistent set
+    by (simp only: consistent_values.def; blast)
+  then show ?thesis
+    using small Negative valuation_reconstructed[of v s]
+    by simp
+qed
+
+/// Before elimination the Boolean entry of a variable records whether
+/// its positive literal holds.
+lemma valuation_model:
+  assumes agree: values_agree s
+      and plain: blocks (extension s) = 0
+      and small: v < variables s
+    shows Verification.valuation (model s) v = (value s (positive v) == Holds)
+proof -
+  have inside: positive v < Array.length (values s)
+    using agree small
+    by (simp add: values_agree.def positive.def; omega)
+  have holds: value_at (default_false (variables s) 0 (values s)) (positive v) = Holds ⇔
+      value s (positive v) = Holds
+    using default_false_positive[OF inside, of (variables s) 0]
+    by (simp add: value_at.def value.def)
+  show ?thesis
+    using valuation_reconstructed[OF small] plain holds
+    by (simp add: extend.def boolean_eq_iff)
+qed
+
+/// Once the restored literal codes satisfy the original clauses,
+/// reading the positive signs gives a Boolean model accepted by the checker.
+lemma accepts_restored_values:
+  assumes formed: well_formed p
+      and size: variables s = variable_count p
+      and consistent: consistent_values (extend (extension s) (variables s) (values s))
+      and modelled: ∀d ← codes (clause_list p).
+        clause_holds (extend (extension s) (variables s) (values s)) d
+    shows accepts_model p (model s) = True
+proof -
+  let ?vs = extend (extension s) (variables s) (values s)
+  have bounds: ∀c. c ∈ clause_list p ⇒ ∀l. l ∈ c ⇒ literal_index l < variables s
+    using formed size
+    by (simp add: well_formed.def bounded_variables.def all_member)
+  have each: Verification.valuation (model s) ⊨ c if member: c ∈ clause_list p for c
+  proof -
+    have listed: [literal_code l | l ← c] ∈ codes (clause_list p)
+      using member
+      by (auto simp: codes.def list.member_map)
+    have clause_holds ?vs [literal_code l | l ← c]
+      using listed modelled
+      by (auto simp: all_member)
+    then obtain l where inside: l ∈ c
+                    and holding: value_at ?vs (literal_code l) = Holds
+      by (auto simp: clause_holds.def any_member list.member_map)
+    have small: literal_index l < variables s
+      using bounds member inside
+      by blast
+    show ?thesis
+      using inside reconstructed_literal[OF consistent small holding]
+      by (auto simp: satisfies_clause_iff any_member)
+  qed
+  have count: length (model s) = variable_count p
+    using size
+    by simp
+  have checked: Verification.valuation (model s) ⊨ clause_list p
+    using each
+    by (auto simp: satisfies_iff all_member)
+  show ?thesis
+    by (rule accepts_model_complete[OF formed count checked])
+qed
+
+/// Reconstruction gives an accepted model when each block has the
+/// required resolvents and the initial values model the final formula.
+theorem accepts_reconstructed_model:
+  assumes formed: well_formed p
+      and size: variables s = variable_count p
+      and agree: values_agree s
+      and input: cs 0 = codes (clause_list p)
+      and steps: ∀i < blocks (extension s).
+        reconstruction_step (Array.length (values s)) (extension s) i (cs i) (cs (Suc i))
+      and final: ∀c ← cs (blocks (extension s)).
+        clause_holds (default_false (variables s) 0 (values s)) c
+    shows accepts_model p (model s) = True
+proof -
+  let ?vs = extend (extension s) (variables s) (values s)
+  have consistent: consistent_values ?vs
+      and modelled: ∀d ← cs 0. clause_holds ?vs d
+    using extend_model[OF consistent_assignment[OF agree] steps final]
+    by simp
+  have checked: ∀d ← codes (clause_list p). clause_holds ?vs d
+    using modelled input
+    by simp
+  show ?thesis
+    by (rule accepts_restored_values[OF formed size consistent checked])
+qed
+
+/// A residual assignment accepted by the reconstruction invariant
+/// produces a model of the original problem, regardless of how the
+/// intervening passes represented their clauses.
+theorem accepts_recovered_model:
+  assumes formed: well_formed p
+      and size: variables s = variable_count p
+      and agree: values_agree s
+      and recover: recovers (extension s) (codes (clause_list p)) P
+      and residual: P (default_false (variables s) 0 (values s))
+    shows accepts_model p (model s) = True
+proof -
+  let ?e = extension s
+  let ?vs = default_false (variables s) 0 (values s)
+  let ?restored = extend ?e (variables s) (values s)
+  have ready: consistent_values ?vs
+    using default_false_consistent[OF consistent_assignment[OF agree], of (variables s) 0]
+    by simp
+  have consistent: consistent_values ?restored
+    using extend_below_consistent[OF ready, of (blocks ?e) ?e]
+    by (simp add: extend.def)
+  have modelled: ∀d ← codes (clause_list p). clause_holds ?restored d
+    using recover residual
+    by (auto simp: recovers.def extend.def)
+  show ?thesis
+    by (rule accepts_restored_values[OF formed size consistent modelled])
+qed
+
+section Completing a partial assignment
+
+/// Defaulting an unassigned positive sign cannot turn a true literal
+/// false. The only sign that the write can falsify was unassigned.
+lemma default_false_keeps:
+  assumes held: value_at vs l = Holds
+    shows value_at (default_false k i vs) l = Holds
+using held
+proof (induct k arbitrary: i vs)
+  case Zero
+  then show ?case
+    by simp
+next
+  case (Suc n j us)
+  show ?case
+  proof (cases (value_at us (positive j) = Unassigned))
+    case True
+    have away: complement (negative j) ≠ l
+      using True Suc.prems
+      by auto
+    show ?thesis
+      using True Suc.IH[OF satisfy_keeps[OF Suc.prems away], of (Suc j)]
+      by simp
+  next
+    case False
+    then show ?thesis
+      using Suc.IH[OF Suc.prems, of (Suc j)]
+      by simp
+  qed
+qed
+
+/// Defaulting a range sets each previously unassigned variable in it
+/// to false, provided the negative sign fits in the array.
+lemma default_false_sets:
+  assumes unset: value_at vs (positive v) = Unassigned
+      and inside: negative v < Array.length vs
+      and lower: i ≤ v
+      and upper: v < i + k
+    shows value_at (default_false k i vs) (negative v) = Holds
+using unset inside lower upper
+proof (induct k arbitrary: i vs)
+  case Zero
+  then show ?case
+    by omega
+next
+  case (Suc n j us)
+  show ?case
+  proof (cases (j = v))
+    case True
+    then show ?thesis
+      using Suc.prems(1) default_false_keeps[OF satisfy_holds[OF Suc.prems(2)],
+        where k = n and i = Suc v]
+      by simp
+  next
+    case False
+    have left: Suc j ≤ v
+        and right: v < Suc j + n
+      using Suc.prems False
+      by omega
+    have different: positive j ≠ positive v
+        and apart: negative j ≠ positive v
+      using False
+      by (simp add: positive.def negative.def; omega)
+    let ?later = satisfy us (negative j)
+    have unchanged: value_at ?later (positive v) = Unassigned
+      using Suc.prems(1) different apart
+      by (simp add: value_at.def satisfy.def)
+    have room: negative v < Array.length ?later
+      using Suc.prems
+      by simp
+    show ?thesis
+      using Suc.IH[OF unchanged room left right]
+        Suc.IH[OF Suc.prems(1) Suc.prems(2) left right]
+      by (cases (value_at us (positive j) = Unassigned)) simp
+  qed
+qed
+
+/// Once open variables have been set to false, at least one sign of
+/// every variable holds.
+lemma default_false_total:
+  assumes agree: values_agree s
+      and small: v < variables s
+    shows value_at (default_false (variables s) 0 (values s)) (positive v) = Holds ∨
+      value_at (default_false (variables s) 0 (values s)) (negative v) = Holds
+proof (cases (value s (positive v)))
+  case Holds
+  have value_at (values s) (positive v) = Holds
+    using Holds
+    by (simp add: value_at.def value.def)
+  then show ?thesis
+    using default_false_keeps
+    by blast
+next
+  case Fails
+  have value_at (values s) (negative v) = Holds
+    using agree small Fails
+    by (simp add: values_agree.def value_at.def value.def)
+  then show ?thesis
+    using default_false_keeps
+    by blast
+next
+  case Unassigned
+  have unset: value_at (values s) (positive v) = Unassigned
+    using Unassigned
+    by (simp add: value_at.def value.def)
+  have inside: negative v < Array.length (values s)
+    using small agree
+    by (simp add: values_agree.def negative.def; omega)
+  have value_at (default_false (variables s) 0 (values s)) (negative v) = Holds
+    by (rule default_false_sets[OF unset inside]) (simp add: small)
+  then show ?thesis
+    by simp
+qed
+
+/// A tautological clause is true even when its variable had been
+/// removed from the search before any decision was made on it.
+lemma default_false_pair:
+  assumes agree: values_agree s
+      and code: l < variables s + variables s
+    shows value_at (default_false (variables s) 0 (values s)) l = Holds ∨
+      value_at (default_false (variables s) 0 (values s)) (complement l) = Holds
+proof -
+  have small: variable l < variables s
+    using code_below[OF code]
+    by simp
+  show ?thesis
+  proof (cases (read_literal l))
+    case (Positive v)
+    then show ?thesis
+      using code_positive[OF Positive] default_false_total[OF agree small]
+      by simp
+  next
+    case (Negative v)
+    then show ?thesis
+      using code_negative[OF Negative] default_false_total[OF agree small]
+      by auto
+  qed
+qed
+
+section Residual models
+
+/// A residual assignment is consistent, has one slot per literal and
+/// satisfies every covered clause over the variables of the solver.
+/// This includes the true root literals, the live irredundant clauses
+/// and both-sign tautologies, even for inactive variables.
+def residual : solver τ γ → Array.array truth → prop where
+  residual s vs =
+    consistent_values vs ∧ Array.length vs = variables s + variables s ∧
+    ∀ls. covered s ls ⇒ (∀l ← ls. l < variables s + variables s) ⇒ clause_holds vs ls
+
+/// A covered input needs no reconstruction if the stack is empty.
+lemma recovers_covered:
+  assumes plain: extension s = empty
+      and bounded: ∀ls ← cs. ∀l ← ls. l < variables s + variables s
+      and covers: ∀ls ← cs. covered s ls
+    shows recovers (extension s) cs (residual s)
+proof -
+  have initial: ∀vs. residual s vs ⇒ ∀ls ← cs. clause_holds vs ls
+    using bounded covers
+    by (auto simp: residual.def all_member)
+  show ?thesis
+    using plain recovers_empty[OF initial]
+    by simp
+qed
+
+/// Preserving coverage preserves the reconstruction invariant if the
+/// number of variables and the stack have not changed.
+lemma recovers_transfer:
+  assumes before: recovers (extension s) cs (residual s)
+      and stack: extension u = extension s
+      and same: variables u = variables s
+      and preserved: ∀ls. covered s ls ⇒ covered u ls
+    shows recovers (extension u) cs (residual u)
+proof -
+  have stronger: ∀vs. residual u vs ⇒ residual s vs
+    using same preserved
+    by (auto simp: residual.def)
+  show ?thesis
+    using recovers_strengthen[OF before stronger] stack
+    by simp
+qed
+
+/// With a value for every active variable, every enabled literal
+/// either holds or fails.
+lemma enabled_value:
+  assumes agree: values_agree s
+      and total: ∀v < variables s. is_active s v = True ⇒ value s (positive v) ≠ Unassigned
+      and code: l < variables s + variables s
+      and enabled: is_active s (variable l) = True
+    shows value s l ≠ Unassigned
+proof -
+  have small: variable l < variables s
+    using code_below[OF code]
+    by simp
+  have known: value s (positive (variable l)) ≠ Unassigned
+    using total small enabled
+    by simp
+  show ?thesis
+  proof (cases (read_literal l))
+    case (Positive v)
+    then show ?thesis
+      using known code_positive[OF Positive]
+      by simp
+  next
+    case (Negative v)
+    have negative: value s (negative (variable l)) = opposite (value s (positive (variable l)))
+      using agree small
+      by (simp add: values_agree.def)
+    have value s (negative (variable l)) ≠ Unassigned
+      using known negative
+      by (cases (value s (positive (variable l)))) auto
+    then show ?thesis
+      using code_negative[OF Negative]
+      by simp
+  qed
+qed
+
+/// No conflict on a live irredundant clause means that one of its
+/// literals holds, provided all its variables are active and assigned.
+lemma live_clause_holds:
+  assumes agree: values_agree s
+      and total: ∀v < variables s. is_active s v = True ⇒ value s (positive v) ≠ Unassigned
+      and clear: ∀r. ¬conflicting (values s) (arena s) r
+      and listed: r ∈ Layout.references (arena s)
+      and live: ¬lift (Arena.garbage (arena s) r)
+      and enabled: ∀l ← Arena.literals (arena s) r. is_active s (variable l) = True
+      and bounded: ∀l ← Arena.literals (arena s) r. l < variables s + variables s
+    shows ∃l ← Arena.literals (arena s) r. value s l = Holds
+proof -
+  let ?ls = Arena.literals (arena s) r
+  have decided: value s l = Holds ∨ value s l = Fails if inside: l ∈ ?ls for l
+  proof -
+    have code: l < variables s + variables s
+        and active: is_active s (variable l) = True
+      using inside enabled bounded
+      by (auto simp: all_member)
+    show ?thesis
+      using enabled_value[OF agree total code active]
+      by (cases (value s l)) auto
+  qed
+  have holds_or_fails: (∃l ← ?ls. value s l = Holds) ∨ (∀l ← ?ls. value s l = Fails)
+  proof -
+    have split: (∃l ← xs. value s l = Holds) ∨ (∀l ← xs. value s l = Fails)
+        if subset: ∀l ← xs. l ∈ ?ls for xs
+      using subset
+    proof (induct xs)
+      case Nil
+      show ?case
+        by simp
+    next
+      case (Cons l ls)
+      have first: l ∈ ?ls
+          and rest: ∀m ← ls. m ∈ ?ls
+        using Cons.prems
+        by auto
+      show ?case
+        using decided[OF first] Cons.IH[OF rest]
+        by auto
+    qed
+    show ?thesis
+      by (rule split) (simp add: all_member)
+  qed
+  have ¬(∀l ← ?ls. value s l = Fails)
+    using clear listed live
+    by (auto simp: conflicting.def all_member truth_at.def value.def)
+  then show ?thesis
+    using holds_or_fails
+    by auto
+qed
+
+/// A variable may be inactive. It suffices for every live irredundant
+/// clause to use only active variables.
+def active_clauses : solver τ γ → prop where
+  active_clauses s =
+    ∀r ← Layout.references (arena s). ¬lift (Arena.garbage (arena s) r) ⇒
+      Arena.redundant (arena s) r = False ⇒
+      ∀l ← Arena.literals (arena s) r. is_active s (variable l) = True
+
+/// If every declared variable is active, then every literal in a live
+/// clause belongs to an active variable.
+lemma all_active_clauses:
+  assumes ready: search_invariant s
+      and active: all_active s
+    shows active_clauses s
+proof -
+  have fit: clauses_fit (arena s) (variables s)
+    using ready
+    by (simp add: search_invariant.def idle_invariant.def engine_invariant.def)
+  have enabled: is_active s (variable l) = True
+      if listed: r ∈ Layout.references (arena s)
+     and live: ¬lift (Arena.garbage (arena s) r)
+     and member: l ∈ Arena.literals (arena s) r for r l
+  proof -
+    have code: l < variables s + variables s
+      using clauses_fit_clause[OF fit listed live] member
+      by auto
+    have small: variable l < variables s
+      using code_below[OF code]
+      by simp
+    show ?thesis
+      using small all_active_removed[OF active, of (variable l)]
+      by (cases (is_active s (variable l))) (simp add: Restore.removed.def; omega)
+  qed
+  show ?thesis
+    using enabled
+    by (auto simp: active_clauses.def all_member)
+qed
+
+/// A step that preserves the input and leaves the activity flags
+/// unchanged cannot introduce an inactive variable into an irredundant
+/// clause.
+lemma active_clauses_transfer:
+  assumes before: active_clauses s
+      and same: active t = active s
+      and kept: preserves_input s t
+    shows active_clauses t
+proof -
+  let ?P = λl. is_active s (variable l) = True
+  have initial: irredundant_literals (arena s) ?P
+    using before
+    by (simp add: active_clauses.def all_member irredundant_literals.def)
+  have irredundant_literals (arena t) ?P
+    using kept initial
+    by (auto simp: preserves_input.def)
+  then show ?thesis
+    using same
+    by (simp add: active_clauses.def all_member irredundant_literals.def is_active.def)
+qed
+
+/// Each represented clause inherits a true literal from its witness.
+lemma represented_holds:
+  assumes agree: values_agree s
+      and total: ∀v < variables s. is_active s v = True ⇒ value s (positive v) ≠ Unassigned
+      and clear: ∀r. ¬conflicting (values s) (arena s) r
+      and enabled: active_clauses s
+      and bounded: ∀l ← ls. l < variables s + variables s
+      and stored: represented (arena s) ls
+    shows ∃l ← ls. value s l = Holds
+proof -
+  obtain r where listed: r ∈ Layout.references (arena s)
+             and live: ¬lift (Arena.garbage (arena s) r)
+             and original: Arena.redundant (arena s) r = False
+             and subset: ∀l. l ∈ Arena.literals (arena s) r ⇒ l ∈ ls
+    using stored
+    by (auto simp: represented.def)
+  have active: ∀l ← Arena.literals (arena s) r. is_active s (variable l) = True
+    using enabled listed live original
+    by (auto simp: active_clauses.def all_member)
+  have room: ∀l ← Arena.literals (arena s) r. l < variables s + variables s
+    using bounded subset
+    by (auto simp: all_member)
+  show ?thesis
+    using subset live_clause_holds[OF agree total clear listed live active room]
+    by (auto simp: any_member)
+qed
+
+/// Defaulting the remaining open variables satisfies the residual
+/// formula when every live clause has been checked by propagation.
+theorem residual_default:
+  assumes agree: values_agree s
+      and total: ∀v < variables s. is_active s v = True ⇒ value s (positive v) ≠ Unassigned
+      and clear: ∀r. ¬conflicting (values s) (arena s) r
+      and enabled: active_clauses s
+    shows residual s (default_false (variables s) 0 (values s))
+proof -
+  let ?vs = default_false (variables s) 0 (values s)
+  have consistent: consistent_values ?vs
+      and size: Array.length ?vs = variables s + variables s
+    using default_false_consistent[OF consistent_assignment[OF agree], of (variables s) 0] agree
+    by (simp add: values_agree.def)
+  have kept: value_at ?vs l = Holds if held: value s l = Holds for l
+    using held default_false_keeps[where vs = values s and l = l and k = variables s and i = 0]
+    by (simp add: value_at.def value.def)
+  have model: clause_holds ?vs ls
+      if cover: covered s ls
+     and bounded: ∀l ← ls. l < variables s + variables s for ls
+  proof -
+    have tautology: clause_holds ?vs ls if listed: l ∈ ls
+                                       and other: complement l ∈ ls for l
+    proof -
+      have code: l < variables s + variables s
+        using listed bounded
+        by (auto simp: all_member)
+      show ?thesis
+        using default_false_pair[OF agree code] listed other
+        by (auto simp: clause_holds.def any_member)
+    qed
+    show ?thesis
+      using cover tautology kept represented_holds[OF agree total clear enabled bounded]
+      by (auto simp: covered.def clause_holds.def any_member)
+  qed
+  show ?thesis
+    using consistent size model
+    by (auto simp: residual.def)
+qed
+
+/// Once inprocessing has transported the reconstruction invariant, a
+/// completed search produces an accepted model of the original problem.
+theorem accepts_residual_model:
+  assumes formed: well_formed p
+      and size: variables s = variable_count p
+      and agree: values_agree s
+      and total: ∀v < variables s. is_active s v = True ⇒ value s (positive v) ≠ Unassigned
+      and clear: ∀r. ¬conflicting (values s) (arena s) r
+      and enabled: active_clauses s
+      and recover: recovers (extension s) (codes (clause_list p)) (residual s)
+    shows accepts_model p (model s) = True
+by (rule accepts_recovered_model[OF formed size agree recover
+  residual_default[OF agree total clear enabled]])
+
+section Models after substitution
+
+/// Each witness for coverage of a subclause also witnesses coverage of
+/// any clause containing it.
+lemma covered_superset:
+  assumes before: covered s xs
+      and subset: ∀l ← xs. l ∈ ys
+    shows covered s ys
+using before subset
+by (auto simp: covered.def represented.def all_member)
+
+/// To transport coverage through a substitution it suffices to check
+/// the images of the root literals and the live irredundant clauses.
+/// Complementary pairs remain complementary by the choice of targets.
+lemma covered_translation:
+  assumes signed: signed_projection (variables s) f
+      and roots: ∀l. value s l = Holds ⇒ level_of s (variable l) = 0 ⇒ covered u [f l]
+      and live: ∀r ← Layout.references (arena s). ¬lift (Arena.garbage (arena s) r) ⇒
+        Arena.redundant (arena s) r = False ⇒ covered u [f l | l ← Arena.literals (arena s) r]
+      and before: covered s ls
+      and bounded: ∀l ← ls. l < variables s + variables s
+    shows covered u [f l | l ← ls]
+proof -
+  let ?ys = [f l | l ← ls]
+  have pair: covered u ?ys if named: l ∈ ls
+                          and other: complement l ∈ ls for l
+  proof -
+    have code: l < variables s + variables s
+      using named bounded
+      by (auto simp: all_member)
+    have present: f l ∈ ?ys
+        and opposite: complement (f l) ∈ ?ys
+      using named other projection_complement[OF signed code]
+      by (auto simp: list.member_map)
+    show ?thesis
+      using present opposite
+      by (auto simp: covered.def)
+  qed
+  have root: covered u ?ys
+      if named: l ∈ ls
+     and held: value s l = Holds
+     and fixed: level_of s (variable l) = 0 for l
+  proof -
+    have singleton: covered u [f l]
+      using roots held fixed
+      by blast
+    have subset: ∀x ← [f l]. x ∈ ?ys
+      by (simp add: list.member_map; witness l; simp add: named)
+    show ?thesis
+      by (rule covered_superset[OF singleton subset])
+  qed
+  have stored: covered u ?ys if represented: represented (arena s) ls
+  proof -
+    obtain r where listed: r ∈ Layout.references (arena s)
+               and kept: ¬lift (Arena.garbage (arena s) r)
+               and original: Arena.redundant (arena s) r = False
+               and subset: ∀l. l ∈ Arena.literals (arena s) r ⇒ l ∈ ls
+      using represented
+      by (auto simp: represented.def)
+    have translated: covered u [f l | l ← Arena.literals (arena s) r]
+      using listed kept original live
+      by (auto simp: all_member)
+    have wider: ∀l ← [f l | l ← Arena.literals (arena s) r]. l ∈ ?ys
+      using subset
+      by (auto simp: all_member list.member_map)
+    show ?thesis
+      by (rule covered_superset[OF translated wider])
+  qed
+  show ?thesis
+    using before pair root stored
+    by (auto simp: covered.def)
+qed
+
+/// If each covered clause remains covered after translating its
+/// literals, the residual model of the rewritten arena is a model of
+/// the translated formula. It may assign arbitrary values to variables
+/// already removed from the search.
+lemma residual_translated:
+  assumes same: variables u = variables s
+      and fits: ∀l < variables s + variables s. f l < variables s + variables s
+      and rewritten: ∀ls. covered s ls ⇒ (∀l ← ls. l < variables s + variables s) ⇒
+        covered u [f l | l ← ls]
+      and model: residual u vs
+    shows translated (variables s) f (residual s) vs
+proof -
+  let ?n = variables s
+  have consistent: consistent_values vs
+      and size: Array.length vs = ?n + ?n
+    using model same
+    by (simp add: residual.def)
+  have previous: residual s us
+      if ready: consistent_values us
+     and slots: Array.length us = ?n + ?n
+     and copied: ∀l < ?n + ?n. value_at vs (f l) = Holds ⇒ value_at us l = Holds
+      for us
+  proof -
+    have each: clause_holds us ls
+        if covered: covered s ls
+       and bounded: ∀l ← ls. l < ?n + ?n for ls
+    proof -
+      let ?ys = [f l | l ← ls]
+      have target: covered u ?ys
+        using rewritten covered bounded
+        by blast
+      have room: ∀m ← ?ys. m < variables u + variables u
+        using same fits bounded
+        by (auto simp: all_member list.member_map)
+      have clause_holds vs ?ys
+        using model target room
+        by (auto simp: residual.def)
+      then obtain l where listed: l ∈ ls
+                      and true_sign: value_at vs (f l) = Holds
+        by (auto simp: clause_holds.def any_member list.member_map)
+      have small: l < ?n + ?n
+        using listed bounded
+        by (auto simp: all_member)
+      show ?thesis
+        using listed copied small true_sign
+        by (auto simp: clause_holds.def any_member)
+    qed
+    show ?thesis
+      using ready slots each
+      by (auto simp: residual.def)
+  qed
+  show ?thesis
+    using consistent size previous
+    by (auto simp: translated.def)
+qed
+
+/// Once the rewritten clauses cover the images of the old ones, the
+/// two recorded implications per removed variable suffice to restore
+/// a model of the original input.
+theorem recovers_rewritten:
+  assumes before: recovers (extension s) cs (residual s)
+      and same: variables u = variables s
+      and stack: extension u =
+        extension (Substitute.eliminate_from (variables s) component implications s 0)
+      and signed: signed_projection (variables s) (Substitute.target component implications)
+      and fits: ∀l < variables s + variables s.
+        Substitute.target component implications l < variables s + variables s
+      and rewritten: ∀ls. covered s ls ⇒ (∀l ← ls. l < variables s + variables s) ⇒
+        covered u [Substitute.target component implications l | l ← ls]
+    shows recovers (extension u) cs (residual u)
+proof -
+  let ?f = Substitute.target component implications
+  let ?P = translated (variables s) ?f (residual s)
+  have extended: recovers (extension u) cs ?P
+    using recovers_substitution[OF signed before] stack
+    by simp
+  have transferred: ∀vs. residual u vs ⇒ ?P vs
+    using residual_translated[OF same fits rewritten]
+    by blast
+  show ?thesis
+    by (rule recovers_strengthen[OF extended transferred])
+qed
+
+/// Without eliminated variables the returned valuation agrees with
+/// every value already fixed on the trail.
+theorem model_extends:
+  assumes agree: values_agree s
+      and plain: blocks (extension s) = 0
+    shows Partial.extends (Verification.valuation (model s)) (Propagation.value (assignment s))
+proof -
+  have each: Verification.valuation (model s) v = b
+      if set: Propagation.value (assignment s) v = Just b for v b
+  proof -
+    have small: v < variables s
+      using set value_assignment[of s v]
+      by (cases (v <? variables s)) auto
+    have known: known (value s (positive v)) = Just b
+      using set value_assignment_below[OF small]
+      by simp
+    show ?thesis
+      using known valuation_model[OF agree plain small]
+      by (cases (value s (positive v))) auto
+  qed
+  show ?thesis
+    using each
+    by (simp add: Partial.extends.def)
+qed
+
+/// If every input clause has a true literal, the strict model checker
+/// accepts the reconstructed assignment, even if some variables remain open.
+theorem accepts_unextended_model:
+  assumes formed: well_formed p
+      and size: variables s = variable_count p
+      and agree: values_agree s
+      and plain: blocks (extension s) = 0
+      and satisfied: ∀c ← clause_list p.
+        Partial.status (Propagation.value (assignment s)) c = Partial.Satisfied
+    shows accepts_model p (model s) = True
+proof -
+  have count: length (model s) = variable_count p
+    using size
+    by simp
+  have extended: Partial.extends (Verification.valuation (model s))
+      (Propagation.value (assignment s))
+    by (rule model_extends[OF agree plain])
+  have each: Verification.valuation (model s) ⊨ c if member: c ∈ clause_list p for c
+  proof -
+    have true_clause: Partial.status (Propagation.value (assignment s)) c = Partial.Satisfied
+      using satisfied member
+      by (auto simp: all_member)
+    show ?thesis
+      by (rule Partial.status_satisfied[OF true_clause extended])
+  qed
+  have checked: Verification.valuation (model s) ⊨ clause_list p
+    using each
+    by (auto simp: satisfies_iff all_member)
+  show ?thesis
+    by (rule accepts_model_complete[OF formed count checked])
+qed
+
+/// If every variable is active and assigned, coverage and the absence
+/// of a conflict ensure that each input clause has a true literal.
+theorem accepts_covered_model:
+  assumes formed: well_formed p
+      and size: variables s = variable_count p
+      and agree: values_agree s
+      and plain: blocks (extension s) = 0
+      and active: all_active s
+      and total: ∀v < variables s. is_active s v = True ⇒ value s (positive v) ≠ Unassigned
+      and cover: ∀c ← clause_list p. covered s [literal_code l | l ← c]
+      and clear: ∀r. ¬conflicting (values s) (arena s) r
+    shows accepts_model p (model s) = True
+proof -
+  have live: is_active s v = True if below: v < variables s for v
+    using below all_active_removed[OF active, of v]
+    by (cases (is_active s v)) (simp add: Restore.removed.def; omega)
+  have satisfied: Partial.status (Propagation.value (assignment s)) c = Partial.Satisfied
+      if member: c ∈ clause_list p for c
+  proof -
+    have bounded: ∀l ← c. literal_index l < variables s
+      using formed member size
+      by (auto simp: well_formed.def bounded_variables.def all_member)
+    have codes: ∀l. l ∈ c ⇒ literal_code l < variables s + variables s
+      using bounded
+      by (auto simp: all_member intro: literal_code_below)
+    have present: covered s [literal_code l | l ← c]
+      using cover member
+      by (auto simp: all_member)
+    have unfalsified: Partial.status (Propagation.value (assignment s)) c ≠ Partial.Falsified
+      by (rule covered_status[OF agree present codes clear])
+    have enabled: ∀l ← c. is_active s (literal_index l) = True
+      using bounded live
+      by (auto simp: all_member)
+    show ?thesis
+      by (rule assigned_status[OF total bounded enabled unfalsified])
+  qed
+  have all: ∀c ← clause_list p. Partial.status (Propagation.value (assignment s)) c = Partial.Satisfied
+    using satisfied
+    by (auto simp: all_member)
+  show ?thesis
+    by (rule accepts_unextended_model[OF formed size agree plain all])
+qed
+
+/// A successful search from a well-formed input assigns all active
+/// variables. If none has been eliminated, the declared size is unchanged
+/// and the input clauses remain covered without a conflict, the proposed
+/// model passes the strict checker and the solver returns it.
+theorem search_model_accepted:
+  assumes formed: well_formed p
+      and result: search_outcome fuel p = Satisfied s
+      and size: variables s = variable_count p
+      and plain: blocks (extension s) = 0
+      and active: all_active s
+      and cover: ∀c ← clause_list p. covered s [literal_code l | l ← c]
+      and clear: ∀r. ¬conflicting (values s) (arena s) r
+    shows solve fuel p = Sat (model s)
+proof -
+  let ?initial = (load defaults () p [] : solver unit unit)
+  let ?explain = λt v. t
+  have checked: checked_search (variable_count p) (clause_list p) ?initial
+    by (rule load_checked_search[OF formed]) simp
+  have ready: search_invariant ?initial
+    using checked
+    by (simp add: checked_search.def)
+  have stack: variables ?initial < Array.length (control ?initial)
+    by (rule load_control)
+  have ran: run_lucky (run fuel ?explain) ?explain ?initial = Satisfied s
+    using result
+    by (simp add: search_outcome.def let_in.def)
+  have valid: search_invariant s
+      and total: ∀v < variables s. is_active s v = True ⇒ value s (positive v) ≠ Unassigned
+    using run_lucky_assigned[OF ready stack ran]
+    by simp
+  have agree: values_agree s
+    using valid
+    by (simp add: search_invariant.def idle_invariant.def engine_invariant.def
+      trail_invariant.def trail_consistent.def)
+  have accepted: accepts_model p (model s) = True
+    by (rule accepts_covered_model[OF formed size agree plain active total cover clear])
+  show ?thesis
+    using accepted result
+    by (simp add: solve.def search_proposal)
+qed
+
+/// The variable count, activity flags and reconstruction stack record
+/// which variables the search must assign and which it can restore.
+def model_data : solver τ γ → ℕ × Array.array bool × Reconstruct.extension where
+  model_data s = (variables s, active s, extension s)
+
+/// Placing an input clause may append a root literal or allocate a
+/// watched clause. Neither changes the data for reconstruction.
+lemma model_data_place:
+  shows model_data (place s i ls) = model_data s
+proof (cases ls)
+  case Nil
+  then show ?thesis
+    by (simp add: place.def model_data.def)
+next
+  case (Cons l rest)
+  then show ?thesis
+    by (cases rest) (simp add: place.def assign.def assign_at.def Clauses.store.def model_data.def
+      let_in.def Prelude.Product.uncurry.def)
+qed
+
+/// Loading a clause does not eliminate variables.
+lemma model_data_load_clause:
+  shows model_data (load_clause s i ls) = model_data s
+proof -
+  obtain ms retained hints changed satisfied
+    where normalised: normalise ls (values s) (units s) (marks s) [] [] False False =
+        (ms, retained, hints, changed, satisfied)
+    by (cases (normalise ls (values s) (units s) (marks s) [] [] False False)) auto
+  show ?thesis
+    using normalised
+    by (cases retained) (simp add: load_clause.def let_in.def if_distrib[of model_data]
+      model_data_place; simp add: model_data.def)
+qed
+
+/// Loading the original problem leaves the reconstruction data as it
+/// was at initialisation.
+lemma model_data_load:
+  fixes t : τ
+  shows model_data (load o t p [] : solver τ γ) =
+    model_data (initial o (variable_count p) (length (clause_list p)) t : solver τ γ)
+proof -
+  have inputs: model_data (add_inputs s i cs) = model_data s for s i cs
+    by (induct cs arbitrary: s i) (simp add: model_data_load_clause)
+  show ?thesis
+    by (simp add: load.def let_in.def inputs)
+qed
+
+/// Propagation changes assignments and watches, leaving the set of
+/// active variables and the reconstruction stack alone.
+lemma model_data_propagate:
+  assumes result: propagate s ignore = (u, c)
+    shows model_data u = model_data s
+proof -
+  obtain vs ls rs ps ts n p a w x t c' where
+      run: sweep (Suc (variables s) ⋅ (4 + Pool.live (watches s))) ignore (level s) (saved s) Take 0 0
+        0 0 (values s) (levels s) (reasons s) (positions s) (trail s) (assigned s) (propagated s)
+        (arena s) (watches s) (Saved.replayed (saved s)) (ticks (counts s)) =
+        (vs, ls, rs, ps, ts, n, p, a, w, x, t, c')
+    by (rule sweep_outcome)
+  show ?thesis
+    using propagate_result[OF run] result
+    by (simp add: with_propagation.def model_data.def)
+qed
+
+/// Deriving units from propositional reasons does not change the model
+/// data.
+lemma model_data_derive_units:
+  shows model_data (derive_units (λt v. t) s) = model_data s
+proof -
+  have justified: model_data (justify_unit t l r) = model_data t for t l r
+    by (simp add: model_data.def justify_unit.def derive_unit_updates if_distrib[of variables]
+      if_distrib[of active] if_distrib[of extension])
+  have derived: model_data (derive_from k (λt v. t) t p) = model_data t for k t p
+    by (induct k arbitrary: t p) (simp add: let_in.def if_distrib[of model_data] justified)
+  have fixed: model_data (with_fixed n t) = model_data t for n t
+    by (simp add: model_data.def)
+  show ?thesis
+    by (simp add: derive_units.def let_in.def if_distrib[of model_data] fixed derived)
+qed
+
+/// A decision extends the trail without changing which variables need
+/// values or how the solver will reconstruct the others.
+lemma model_data_literal:
+  shows model_data (decide_literal s l) = model_data s
+by (simp add: model_data.def decide_literal.def assign.def assign_at.def open_level.def)
+
+/// A lucky attempt assigns variables without eliminating them. Returning
+/// to the root also leaves the model data unchanged.
+lemma model_data_lucky:
+  assumes ready: search_invariant s
+      and stack: variables s < Array.length (control s)
+      and result: lucky s = (u, found)
+    shows search_invariant u ∧ model_data u = model_data s
+proof -
+  let ?P = λt. search_invariant t ∧ model_data t = model_data s
+  have advance: ?P w ∧ dimensions w = dimensions t ∧ level w = Suc (level t)
+      if valid: ?P t
+     and small: i < variables t
+     and free: undecided t i = True
+     and room: Suc (level t) < Array.length (control t)
+     and step: propagate (decide_literal t (if b then positive i else negative i)) 0 = (w, c)
+      for t i b w c
+  proof -
+    have ready_t: search_invariant t
+      using valid
+      by simp
+    show ?thesis
+      using valid lucky_step[OF ready_t small free room step] model_data_propagate[OF step]
+        model_data_literal
+      by simp
+  qed
+  have reset: model_data (backtrack t 0) = model_data t for t
+    by (simp add: backtrack.def let_in.def model_data.def if_distrib[of variables]
+      if_distrib[of active] if_distrib[of extension])
+  have closed: lucky_stable ?P
+    using advance reset backtrack_search
+    by (auto simp: lucky_stable.def)
+  have initial: ?P s
+    using ready
+    by simp
+  show ?thesis
+    using lucky_preserves[where P = ?P, OF closed ready stack initial result]
+    by simp
+qed
+
+/// Before the main loop, the solver still covers all input clauses,
+/// has every declared variable active and has eliminated none. If a
+/// sequence of attempts fails, the loop starts from its final state.
+theorem search_model_source:
+  assumes formed: well_formed p
+      and result: search_outcome fuel p = Satisfied u
+  obtains w where search_invariant w
+      and variables w = variable_count p
+      and all_active w
+      and extension w = empty
+      and ∀c ← clause_list p. covered w [literal_code l | l ← c]
+      and scan_bounds w
+      and propagation_ready w
+      and ∀r. ¬conflicting (values w) (arena w) r
+      and u = w ∨ search_outcome 0 p = Exhausted w ∧ run fuel (λt v. t) w = Satisfied u
+proof -
+  let ?s = (load defaults () p [] : solver unit unit)
+  let ?explain = λt v. t
+  have loaded: load_invariant (variable_count p) ?s ∧
+      checked_search (variable_count p) (clause_list p) ?s
+    by (rule load_invariants[OF formed]) simp
+  have ready: search_invariant ?s
+      and root: level ?s = 0
+      and enabled: all_active ?s
+    using loaded
+    by (auto simp: load_invariant.def)
+  have stack: variables ?s < Array.length (control ?s)
+    by (rule load_control)
+  have success: run_lucky (run fuel ?explain) ?explain ?s = Satisfied u
+    using result
+    by (simp add: search_outcome.def let_in.def)
+  obtain t w found where consistent: inconsistent ?s = False
+                     and propagated: propagate ?s 0 = (t, 0)
+                     and tried: lucky (derive_units ?explain t) = (w, found)
+    by (rule run_lucky_success[OF ready root success]) blast
+  have finish: u = w ∨ search_outcome 0 p = Exhausted w ∧ run fuel ?explain w = Satisfied u
+    using success consistent propagated tried
+    by (cases found) (auto simp: search_outcome.def run_lucky.def let_in.def)
+  have ready_t: search_invariant t
+    by (rule propagate_search[OF ready propagated])
+  let ?r = derive_units ?explain t
+  have recorded: search_invariant ?r
+    by (rule derive_units_search[OF ready_t explainer_identity])
+  have room: variables ?r < Array.length (control ?r)
+    using stack dimensions_propagate[OF propagated] dimensions_derive_units[of t]
+    by (simp add: dimensions.def)
+  have valid: search_invariant w
+      and same: model_data w = model_data ?s
+    using model_data_lucky[OF recorded room tried] model_data_propagate[OF propagated]
+      model_data_derive_units[of t]
+    by simp
+  let ?initial = (initial defaults (variable_count p) (length (clause_list p)) () : solver unit unit)
+  have unchanged: model_data ?s = model_data ?initial
+    by (rule model_data_load)
+  have size: variables w = variable_count p
+      and plain: extension w = empty
+    using same unchanged
+    by (simp add: model_data.def initial.def)
+  have active: all_active w
+    using same enabled
+    by (simp add: model_data.def all_active.def)
+  have each: covered w [literal_code l | l ← c] if member: c ∈ clause_list p for c
+  proof -
+    have initial: ?s = load defaults () p []
+      by simp
+    have cover: covered ?s [literal_code l | l ← c]
+      by (rule covered_load[OF formed initial consistent member])
+    show ?thesis
+      using initial_coverage[OF ready root stack cover propagated tried]
+      by simp
+  qed
+  have all: ∀c ← clause_list p. covered w [literal_code l | l ← c]
+    using each
+    by (auto simp: all_member)
+  have bounds: scan_bounds ?s
+    using scan_bounds_load[where o = defaults and t = () and p = p and extra = ([] : list (list ℕ × unit))]
+    by simp
+  have before: propagation_ready ?s
+    by (rule propagation_load[OF formed]) simp
+  have counted: scan_bounds w
+      and prepared: propagation_ready w
+      and clear: ∀r. ¬conflicting (values w) (arena w) r
+    using propagation_initial[OF ready stack bounds before propagated tried]
+    by auto
+  show thesis
+    by (rule that[OF valid size active plain all counted prepared clear finish])
+qed
+
+/// A model returned before the first search round passes the strict
+/// checker. Increasing the fuel leaves that answer unchanged.
+theorem lucky_model_accepted:
+  assumes formed: well_formed p
+      and result: search_outcome 0 p = Satisfied u
+    shows solve fuel p = Sat (model u)
+proof -
+  obtain w where size: variables w = variable_count p
+             and active: all_active w
+             and plain: extension w = empty
+             and covered_w: ∀c ← clause_list p. covered w [literal_code l | l ← c]
+             and clear: ∀r. ¬conflicting (values w) (arena w) r
+             and finish: u = w ∨ run 0 (λt v. t) w = Satisfied u
+    using search_model_source[OF formed result]
+    by blast
+  have same: u = w
+    using finish
+    by simp
+  have accepted: solve 0 p = Sat (model u)
+    using size active plain covered_w same search_model_accepted[OF formed result] clear
+    by (simp add: Reconstruct.empty.def blocks.def Vector.empty.def)
+  have answered: solve 0 p ≠ Unknown
+    using accepted
+    by simp
+  show ?thesis
+    using solve_more_fuel[OF answered, of fuel] accepted
+    by simp
+qed
+
+/// The model data throughout a search interval.
+section Search intervals
+
+/// Picking a variable updates only the decision heuristic. Even the
+/// unsuccessful pick that ends the search preserves the model data.
+lemma model_data_decide:
+  assumes result: decide s = (u, found)
+    shows model_data u = model_data s
+proof -
+  obtain t c where picked: pick s = (t, c)
+    by (cases (pick s)) auto
+  have chosen: model_data t = model_data s
+    using pick_counters[OF picked] pick_keeps[OF picked]
+    by (simp add: model_data.def keeps_engine.def)
+  show ?thesis
+    using result picked chosen
+    by (cases (c = 0)) (auto simp: decide.def model_data_literal)
+qed
+
+/// An assumption opens an empty level or decides a single literal.
+lemma model_data_assume:
+  assumes ready: search_invariant s
+      and result: Assumptions.next_assumption explain s = Assumptions.Assumed u
+    shows model_data u = model_data s
+proof -
+  have fit: assumptions_fit s
+    using ready
+    by (simp add: search_invariant.def)
+  have opened: model_data (open_level s) = model_data s
+    by (simp add: model_data.def open_level.def)
+  show ?thesis
+    using next_assumption_assumed[OF fit result] opened
+    by (auto simp: model_data_literal)
+qed
+
+/// Learning may change the trail and remove subsumed clauses, but it
+/// neither eliminates variables nor changes the reconstruction stack.
+lemma model_data_resolve:
+  assumes resolved: resolve (λt v. t) s c = Next u
+    shows model_data u = model_data s
+proof -
+  obtain w where learned: learn (λt v. t) s c = (w, True)
+             and named: u = subsume_learned w
+    using resolve_next[OF resolved]
+    by blast
+  have kept: keeps_variables w s
+    using learn_variables[of (λt v. t) s c] learned
+    by (simp add: keeps_variables.def)
+  show ?thesis
+    using resolve_counters[OF resolved] kept
+    by (simp add: named model_data.def keeps_variables.def)
+qed
+
+/// Between maintenance rounds, a continuing round preserves the model
+/// data whether it resolves a conflict or chooses a new literal.
+lemma model_data_round:
+  assumes ready: search_invariant s
+      and quiet: uninterrupted s
+      and spent: run (Suc Zero) (λt v. t) s = Exhausted t
+    shows model_data t = model_data s
+proof -
+  let ?explain = λu v. u
+  obtain u c where propagated: propagate s 0 = (u, c)
+    by (cases (propagate s 0)) auto
+  have same: model_data u = model_data s
+    by (rule model_data_propagate[OF propagated])
+  show ?thesis
+  proof (cases (c = 0))
+    case False
+    have found: 0 < c
+      using False
+      by omega
+    have resolved: resolve ?explain u c = Next t
+      by (rule exhausted_conflict[OF spent propagated found])
+    show ?thesis
+      using model_data_resolve[OF resolved] same
+      by simp
+  next
+    case True
+    let ?v = derive_units ?explain u
+    have ready_v: search_invariant ?v
+      by (rule derive_units_search[OF propagate_search[OF ready propagated] explainer_identity])
+    have clear: propagate s 0 = (u, 0)
+      using propagated True
+      by simp
+    have named: ?v = derive_units ?explain u
+      by simp
+    have idle: maintain ?v = (?v, False)
+      using quiet clear
+      by (auto simp: uninterrupted.def)
+    have picked: model_data t = model_data ?v
+      using exhausted_choice[OF spent clear named idle]
+        model_data_assume[OF ready_v, where explain = ?explain] model_data_decide
+      by blast
+    show ?thesis
+      using same picked model_data_derive_units[of u]
+      by simp
+  qed
+qed
+
+/// A successful round ends after propagation, root unit derivation
+/// and one last attempt to choose a decision variable.
+lemma model_data_terminal:
+  assumes quiet: uninterrupted s
+      and found: run (Suc Zero) (λt v. t) s = Satisfied t
+    shows model_data t = model_data s
+proof -
+  obtain u where clear: propagate s 0 = (u, 0)
+             and stopped: decide (derive_units (λt v. t) u) = (t, False)
+    by (rule terminal_choice[OF quiet found])
+  show ?thesis
+    using model_data_decide[OF stopped] model_data_propagate[OF clear] model_data_derive_units[of u]
+    by simp
+qed
+
+/// A continuing round preserves reconstruction because it keeps the
+/// model data and every covered clause.
+lemma recovers_round:
+  assumes ready: search_invariant s
+      and before: recovers (extension s) cs (residual s)
+      and quiet: uninterrupted s
+      and spent: run (Suc Zero) (λt v. t) s = Exhausted t
+    shows recovers (extension t) cs (residual t)
+proof -
+  have stack: extension t = extension s
+      and size: variables t = variables s
+    using model_data_round[OF ready quiet spent]
+    by (simp add: model_data.def)
+  have covers: ∀ls. covered s ls ⇒ covered t ls
+    using covered_round[OF ready, where t = t] quiet spent
+    by iprover
+  show ?thesis
+    by (rule recovers_transfer[OF before stack size covers])
+qed
+
+/// Every uninterrupted interval that exhausts its fuel preserves both
+/// the model data and the reconstruction of the original clauses. The
+/// next maintenance step can therefore use the same reconstruction stack.
+theorem recovers_interval:
+    fixes s : solver τ γ
+  assumes ready: search_invariant s
+      and before: recovers (extension s) cs (residual s)
+      and quiet: uninterrupted_for fuel s
+      and spent: run fuel (λt v. t) s = Exhausted t
+    shows model_data t = model_data s ∧ recovers (extension t) cs (residual t)
+proof -
+  let ?P = λu : solver τ γ. model_data u = model_data s ∧ recovers (extension u) cs (residual u)
+  have initial: ?P s
+    using before
+    by simp
+  have advance: ?P v if valid: search_invariant u
+                    and prior: ?P u
+                    and idle: uninterrupted u
+                    and next_step: run (Suc Zero) (λt i. t) u = Exhausted v for u v
+  proof -
+    have previous: recovers (extension u) cs (residual u)
+      using prior
+      by simp
+    show ?P v
+      using prior model_data_round[OF valid idle next_step]
+        recovers_round[OF valid previous idle next_step]
+      by simp
+  qed
+  have step: ∀u v. search_invariant u ⇒ ?P u ⇒ uninterrupted u ⇒
+      run (Suc Zero) (λt i. t) u = Exhausted v ⇒ ?P v
+    using advance
+    by iprover
+  show ?thesis
+    by (rule uninterrupted_prefix[where P = ?P, OF ready initial step quiet spent])
+qed
+
+/// The final successful round also preserves reconstruction, so the
+/// original clauses can be recovered from any residual model it leaves.
+theorem recovers_success:
+  assumes ready: search_invariant s
+      and before: recovers (extension s) cs (residual s)
+      and quiet: uninterrupted_for fuel s
+      and found: run fuel (λt v. t) s = Satisfied t
+    shows model_data t = model_data s ∧ recovers (extension t) cs (residual t)
+proof -
+  obtain k u where below: k < fuel
+               and spent: run k (λt v. t) s = Exhausted u
+               and last: run (Suc Zero) (λt v. t) u = Satisfied t
+    using satisfied_round[OF found]
+    by blast
+  have earlier: j < fuel if j < k for j
+    using that below
+    by omega
+  have prefix: uninterrupted_for k s
+      and final_round: uninterrupted u
+    using quiet earlier below spent
+    by (auto simp: uninterrupted_for.def)
+  have same: model_data t = model_data s
+    using recovers_interval[OF ready before prefix spent] model_data_terminal[OF final_round last]
+    by simp
+  have stack: extension t = extension s
+      and size: variables t = variables s
+    using same
+    by (simp add: model_data.def)
+  have covers: ∀ls. covered s ls ⇒ covered t ls
+    using covered_success[OF ready, where t = t] quiet found
+    by iprover
+  show ?thesis
+    using same recovers_transfer[OF before stack size covers]
+    by simp
+qed
+
+/// Once the residual clauses use only active variables, a successful
+/// search interval returns a model that passes the original checker.
+/// The interval may start after elimination and substitution.
+theorem accepts_interval:
+  assumes formed: well_formed p
+      and size: variables s = variable_count p
+      and recover: recovers (extension s) (codes (clause_list p)) (residual s)
+      and ready: search_invariant s
+      and marked: marks_clear s
+      and explained: boolean_reasons s
+      and bounds: scan_bounds s
+      and before: propagation_ready s
+      and quiet: uninterrupted_for fuel s
+      and found: run fuel (λt v. t) s = Satisfied t
+      and enabled: active_clauses t
+    shows accepts_model p (model t) = True
+proof -
+  have final: variables t = variable_count p
+      and restored: recovers (extension t) (codes (clause_list p)) (residual t)
+    using recovers_success[OF ready recover quiet found] size
+    by (simp add: model_data.def)
+  have valid: search_invariant t
+      and total: ∀v < variables t. is_active t v = True ⇒ value t (positive v) ≠ Unassigned
+    using run_assigned[OF ready explainer_identity found]
+    by simp
+  have agree: values_agree t
+    using valid
+    by (simp add: search_invariant.def idle_invariant.def engine_invariant.def
+      trail_invariant.def trail_consistent.def)
+  have clear: ∀r. ¬conflicting (values t) (arena t) r
+    by (rule propagation_success[OF ready marked explained bounds before quiet found])
+  show ?thesis
+    by (rule accepts_residual_model[OF formed final agree total clear enabled restored])
+qed
+
+/// At loop entry the reconstruction stack is empty. Each original
+/// clause is still covered and its literal codes are within range.
+lemma recovers_initial:
+  assumes formed: well_formed p
+      and size: variables s = variable_count p
+      and plain: extension s = empty
+      and cover: ∀c ← clause_list p. covered s [literal_code l | l ← c]
+    shows recovers (extension s) (codes (clause_list p)) (residual s)
+proof -
+  have small: ∀c ← clause_list p. ∀l ← c. literal_index l < variables s
+    using formed size
+    by (simp add: well_formed.def bounded_variables.def)
+  have bounded: ∀ls ← codes (clause_list p). ∀l ← ls. l < variables s + variables s
+    using small literal_code_below[where n = variables s]
+    by (auto simp: codes.def all_member list.member_map)
+  have input: ∀ls ← codes (clause_list p). covered s ls
+    using cover
+    by (auto simp: codes.def all_member list.member_map)
+  show ?thesis
+    by (rule recovers_covered[OF plain bounded input])
+qed
+
+/// On a well-formed input, if no maintenance interrupts the main loop,
+/// every model found by the public search passes the strict checker.
+/// This includes a model found during the initial attempts.
+theorem uninterrupted_model_accepted:
+  assumes formed: well_formed p
+      and quiet: ∀s. search_outcome 0 p = Exhausted s ⇒ uninterrupted_for fuel s
+      and result: search_outcome fuel p = Satisfied t
+    shows solve fuel p = Sat (model t)
+proof -
+  obtain s where ready: search_invariant s
+             and size: variables s = variable_count p
+             and active: all_active s
+             and plain: extension s = empty
+             and cover: ∀c ← clause_list p. covered s [literal_code l | l ← c]
+             and bounds: scan_bounds s
+             and before: propagation_ready s
+             and clear: ∀r. ¬conflicting (values s) (arena s) r
+             and finish: t = s ∨ search_outcome 0 p = Exhausted s ∧ run fuel (λt v. t) s = Satisfied t
+    by (rule search_model_source[OF formed result])
+  have early: solve fuel p = Sat (model t) if same: t = s
+    using same size active plain cover clear search_model_accepted[OF formed result]
+    by (simp add: Reconstruct.empty.def blocks.def Vector.empty.def)
+  have later: solve fuel p = Sat (model t)
+      if start: search_outcome 0 p = Exhausted s
+     and found: run fuel (λt v. t) s = Satisfied t
+  proof -
+    have recover: recovers (extension s) (codes (clause_list p)) (residual s)
+      by (rule recovers_initial[OF formed size plain cover])
+    have enabled: active_clauses s
+      by (rule all_active_clauses[OF ready active])
+    have marked: marks_clear s
+      by (rule initial_marks_clear[OF formed start])
+    have explained: boolean_reasons s
+      using search_initialised[OF formed start]
+      by simp
+    have interval: uninterrupted_for fuel s
+      using quiet start
+      by simp
+    have flags: active t = active s
+      using recovers_success[OF ready recover interval found]
+      by (simp add: model_data.def)
+    have final: active_clauses t
+      by (rule active_clauses_transfer[OF enabled flags success_input[OF ready interval found]])
+    have accepted: accepts_model p (model t) = True
+      by (rule accepts_interval[OF formed size recover ready marked explained bounds before
+        interval found final])
+    show ?thesis
+      using accepted result
+      by (simp add: solve.def search_proposal)
+  qed
+  show ?thesis
+    using finish early later
+    by blast
+qed

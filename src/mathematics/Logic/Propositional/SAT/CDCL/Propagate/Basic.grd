@@ -1,0 +1,335 @@
+/// Boolean constraint propagation: the unit consequences of the trail under
+/// two watched literals.
+///
+/// Every clause of the arena is watched by its first two literals
+/// ([`theory@Logic.Propositional.SAT.CDCL.Watch.Watch`]). When a literal `l`
+/// becomes true, only the clauses watching its complement `k` can become
+/// unit or conflicting, so propagation visits the watch lists of `k`: first
+/// its binary watches, whose blocking literal is the clause's other literal,
+/// then its long watches.
+///
+/// A long watch is skipped without reading its clause when its blocking
+/// literal is true. Otherwise the clause's other watched literal is read;
+/// if it is true it becomes the blocking literal. Failing that, a
+/// replacement for `k` is sought among the clause's other literals, starting
+/// where the last search of the clause stopped (Gent, *Optimal implementation
+/// of watched literals*, 2013) and wrapping around; a true replacement
+/// becomes the blocking literal, and an unassigned one takes over the watch,
+/// which moves to the replacement's list. Without a replacement, the clause
+/// is unit, assigning its other watched literal with the clause as reason, or
+/// conflicting. The watch list of `k` is compacted in place as watches move.
+///
+/// Propagation also replays the trail that the last backjump after a
+/// conflict saved ([`theory@Logic.Propositional.SAT.CDCL.Propagate.Saved`];
+/// Hickey and Bacchus, *Trail saving on backtrack*, 2020). When the literal
+/// taken from the trail is the next saved one, the saved literals after it
+/// are assigned at once with their saved reasons, before any watch list is
+/// visited ([`replay`]). A saved reason is used only while it implies its
+/// literal: it is a clause of the arena watching the literal, neither
+/// `ignore` nor garbage, whose other literals are false ([`implies`]). A
+/// replayed literal therefore has a reason that propagation could have
+/// found, and a false one makes its reason conflicting. Replaying passes
+/// literals that are already true and stops at a decision, a theory
+/// assignment or a reason that no longer applies; it resumes there when
+/// that entry's literal is taken from the trail. The replayed literals are
+/// then propagated as usual.
+///
+/// The loop ([`sweep`]) holds the arrays it changes as separate arguments
+/// and runs as one tail-recursive state machine over the trail and the watch
+/// lists, so it allocates nothing per step; [`propagate`] writes the
+/// arrays back into the engine once. A clause reference given as `ignore`
+/// is treated as absent, as vivification requires. The number of steps is
+/// bounded by fuel computed from the number of variables and the size of
+/// the watch lists, which suffices for a complete pass.
+theory Logic.Propositional.SAT.CDCL.Propagate.Basic where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.Maybe.Basic as Maybe
+import Data.Nat.Equality
+import Data.Vector.Basic as Vector
+import Data.Vector.Pool.Basic as Pool
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Propagate.Saved as Saved
+open import Logic.Propositional.SAT.CDCL.State.Basic
+import Logic.Propositional.SAT.CDCL.Watch.Basic as Watch
+open import Order.Linear
+
+/// Reading literal values and watch words.
+section Reading
+
+/// The value of a literal under literal values; `Unassigned` outside them.
+def truth_at : Array.array truth → ℕ → truth where
+  truth_at values l = Maybe.default Unassigned (Array.get values l)
+
+/// The word at offset `o` of the watch storage.
+def watch_word : Watch.watches → ℕ → ℕ where
+  watch_word w o = Maybe.default 0 (Vector.get (Pool.words w) o)
+
+/// Replace the word at offset `o` of the watch storage.
+def set_watch_word : Watch.watches → ℕ → ℕ → Watch.watches where
+  set_watch_word w o x = Pool.with_words (Vector.set (Pool.words w) o x) w
+
+/// Keep a watch of blocking literal `b` and reference `r` at offset `j`.
+def keep : Watch.watches → ℕ → ℕ → ℕ → Watch.watches where
+  keep w j b r = set_watch_word (set_watch_word w j b) (Suc j) r
+
+/// Move the `k` words from offset `i` on down to offset `j`.
+fun shift : ℕ → Watch.watches → ℕ → ℕ → Watch.watches where
+  shift Zero w i j = w |
+  shift (Suc k) w i j = (let x = watch_word w i in shift k (set_watch_word w j x) (Suc i) (Suc j))
+
+/// Seeking a replacement for a false watched literal.
+section Replacement watches
+
+/// The first position from `q` below `e` of a literal of the clause at `r`
+/// that is not false, or `0` when there is none.
+fun seek : ℕ → Array.array truth → Arena.arena → ℕ → ℕ → ℕ where
+  seek Zero values a r q = 0 |
+  seek (Suc k) values a r q =
+    (let l = Arena.literal a r q in
+     case truth_at values l of
+       Fails ⇒ seek k values a r (Suc q)
+     | Holds ⇒ q
+     | Unassigned ⇒ q)
+
+/// The position of a replacement watch of the clause at `r`: a literal
+/// other than the two watched ones that is not false, searched from the
+/// saved position to the end and then from position `2`; `0` when there is
+/// none.
+def replacement : Array.array truth → Arena.arena → ℕ → ℕ where
+  replacement values a r =
+    (let n = Arena.size a r in
+     let saved = Arena.position a r in
+     let p = (if saved <? n then saved else 2) in
+     let q = seek (n - p) values a r p in
+     if q == 0 then seek (p - 2) values a r 2 else q)
+
+/// Replaying the saved trail.
+section Replay
+
+/// Whether the `k` literals of the clause at `r` from position `p` on are
+/// false, apart from the one at position `skip`.
+fun others_false : ℕ → Array.array truth → Arena.arena → ℕ → ℕ → ℕ → bool where
+  others_false Zero _ _ _ _ _ = True |
+  others_false (Suc k) values a r skip p =
+    (if (p == skip) || (truth_at values (Arena.literal a r p) == Fails) then
+       others_false k values a r skip (Suc p)
+     else False)
+
+/// Whether the saved reason `r` implies `q` under the literal values: it is
+/// a clause, neither `ignore` nor garbage, that watches `q` and whose other
+/// literals are false. The reasons `0` and `1` of decisions and theory
+/// assignments are not clauses.
+def implies : Array.array truth → Arena.arena → ℕ → ℕ → ℕ → bool where
+  implies values a ignore r q =
+    (if (r ≤? 1) || (r == ignore) || Arena.garbage a r then False
+     else
+       (let n = Arena.size a r in
+        if Arena.literal a r 0 == q then others_false n values a r 0 0
+        else if Arena.literal a r 1 == q then others_false n values a r 1 0
+        else False))
+
+/// Replay the saved trail from entry `x` on, for at most `k` entries, at
+/// level `d`, treating the clause at `ignore` as absent. An entry whose
+/// literal is true is passed. An entry whose saved reason still implies its
+/// literal assigns the literal with that reason, at the cost of a tick, or
+/// is a conflict on the reason when the literal is false. Any other entry,
+/// such as a decision, stops the replay. The result is the changed arrays,
+/// the number of assigned literals, the entry at which the replay stopped,
+/// the ticks and the conflicting clause, `0` for none.
+fun replay : ℕ → ℕ → ℕ → Saved.saved → ℕ → Array.array truth → Array.array ℕ →
+    Array.array ℕ → Array.array ℕ → Array.array ℕ → ℕ → Arena.arena → ℕ →
+    Array.array truth × Array.array ℕ × Array.array ℕ × Array.array ℕ × Array.array ℕ × ℕ × ℕ ×
+      ℕ × ℕ where
+  replay Zero _ _ _ x values levels reasons positions trail assigned _ ticks =
+    (values, levels, reasons, positions, trail, assigned, x, ticks, 0) |
+  replay (Suc k) ignore d saved x values levels reasons positions trail assigned a ticks =
+    (let q = Saved.literal saved x in
+     let r = Saved.reason saved x in
+     let state = truth_at values q in
+     if state == Holds then
+       replay k ignore d saved (Suc x) values levels reasons positions trail assigned a ticks
+     else if notb (implies values a ignore r q) then
+       (values, levels, reasons, positions, trail, assigned, x, ticks, 0)
+     else if state == Fails then
+       (values, levels, reasons, positions, trail, assigned, x, Suc ticks, r)
+     else
+       (let u = variable q in
+        let c = complement q in
+        replay k ignore d saved (Suc x) (Array.set (Array.set values q Holds) c Fails)
+          (Array.set levels u d) (Array.set reasons u r) (Array.set positions u assigned)
+          (Array.set trail assigned q) (Suc assigned) a (Suc ticks)))
+
+/// The propagation loop and its entry point.
+section Propagation
+
+/// The stages of the propagation loop.
+data stage
+  /// Take the next unpropagated trail literal.
+  = Take
+  /// Visit the binary watches of the complement of the literal taken.
+  | Binaries
+  /// Visit the long watches of the complement of the literal taken.
+  | Longs
+
+/// The propagation loop, with fuel. The stage says what the next step does:
+/// `Take` takes the next unpropagated trail literal, replaying the saved
+/// trail `saved` from entry `replayed` on first when the literal is that
+/// entry's, and then starts on the binary watches of its complement `k`;
+/// `Binaries` visits the binary watch at offset `i` of the vector ending at
+/// `e`; `Longs` visits the long watch at offset `i`, keeping the watches
+/// retained so far below offset `j`. The level `d` is the current decision
+/// level and `ignore` a clause treated as absent. The result is the changed
+/// arrays and counters, the number of propagated trail literals, the next
+/// saved entry to replay, the ticks and the conflicting clause, `0` for
+/// none. A conflict met by replaying leaves the literal taken unpropagated.
+/// When the fuel runs out during the scan of long watches, the scan is
+/// finished as at a conflict: the watches still to visit move down after
+/// those kept and the vector is truncated, since otherwise it would keep
+/// stale copies of watches already kept or moved, and the watch lists would
+/// no longer be formed.
+fun sweep : ℕ → ℕ → ℕ → Saved.saved → stage → ℕ → ℕ → ℕ → ℕ → Array.array truth →
+    Array.array ℕ → Array.array ℕ → Array.array ℕ → Array.array ℕ → ℕ → ℕ → Arena.arena →
+    Watch.watches → ℕ → ℕ →
+    Array.array truth × Array.array ℕ × Array.array ℕ × Array.array ℕ × Array.array ℕ × ℕ × ℕ ×
+      Arena.arena × Watch.watches × ℕ × ℕ × ℕ where
+  sweep Zero _ _ _ Longs k i j e values levels reasons positions trail assigned propagated a w
+      replayed ticks =
+    (let v = Watch.longs k in
+     let o = Pool.start_of w v in
+     (values, levels, reasons, positions, trail, assigned, propagated, a,
+      Pool.truncate_to (shift (e - i) w i j) v (j + (e - i) - o), replayed, ticks, 0)) |
+  sweep Zero _ _ _ (Take | Binaries) _ _ _ _ values levels reasons positions trail assigned
+      propagated a w replayed ticks =
+    (values, levels, reasons, positions, trail, assigned, propagated, a, w, replayed, ticks, 0) |
+  sweep (Suc fuel) ignore d saved Take _ _ _ _ values levels reasons positions trail assigned
+      propagated a w replayed ticks =
+    (if assigned ≤? propagated then
+       (values, levels, reasons, positions, trail, assigned, propagated, a, w, replayed, ticks,
+        0)
+     else
+       (let l = Maybe.default 0 (Array.get trail propagated) in
+        if (replayed <? Saved.length saved) && (Saved.literal saved replayed == l) then
+          (let (vs, ls, rs, ps, ts, n, x, t, conflict) =
+             replay (Saved.length saved - Suc replayed) ignore d saved (Suc replayed) values
+               levels reasons positions trail assigned a ticks in
+           if conflict == 0 then
+             sweep fuel ignore d saved Take 0 0 0 0 vs ls rs ps ts n propagated a w x t
+           else (vs, ls, rs, ps, ts, n, propagated, a, w, x, t, conflict))
+        else
+          (let c = complement l in
+           let b = Watch.binaries c in
+           let o = Pool.start_of w b in
+           let n = Pool.size_of w b in
+           sweep fuel ignore d saved Binaries c o o (o + n) values levels reasons positions trail
+             assigned (Suc propagated) a w replayed (Suc ticks)))) |
+  sweep (Suc fuel) ignore d saved Binaries k i j e values levels reasons positions trail assigned
+      propagated a w replayed ticks =
+    (if e ≤? i then
+       (let v = Watch.longs k in
+        let o = Pool.start_of w v in
+        let n = Pool.size_of w v in
+        sweep fuel ignore d saved Longs k o o (o + n) values levels reasons positions trail assigned
+          propagated a w replayed ticks)
+     else
+       (let blocker = watch_word w i in
+        let r = watch_word w (Suc i) in
+        case truth_at values blocker of
+          Holds ⇒
+            sweep fuel ignore d saved Binaries k (i + 2) j e values levels reasons positions trail
+              assigned propagated a w replayed ticks
+        | Fails ⇒
+            (if r == ignore then
+               sweep fuel ignore d saved Binaries k (i + 2) j e values levels reasons positions
+                 trail assigned propagated a w replayed ticks
+             else
+               (values, levels, reasons, positions, trail, assigned, propagated, a, w, replayed,
+                ticks, r))
+        | Unassigned ⇒
+            (if r == ignore then
+               sweep fuel ignore d saved Binaries k (i + 2) j e values levels reasons positions
+                 trail assigned propagated a w replayed ticks
+             else
+               (let u = variable blocker in
+                let c = complement blocker in
+                sweep fuel ignore d saved Binaries k (i + 2) j e
+                  (Array.set (Array.set values blocker Holds) c Fails) (Array.set levels u d)
+                  (Array.set reasons u r) (Array.set positions u assigned)
+                  (Array.set trail assigned blocker) (Suc assigned) propagated a w replayed
+                  ticks)))) |
+  sweep (Suc fuel) ignore d saved Longs k i j e values levels reasons positions trail assigned
+      propagated a w replayed ticks =
+    (if e ≤? i then
+       (let v = Watch.longs k in
+        let o = Pool.start_of w v in
+        sweep fuel ignore d saved Take 0 0 0 0 values levels reasons positions trail assigned
+          propagated a (Pool.truncate_to w v (j - o)) replayed ticks)
+     else
+       (let blocker = watch_word w i in
+        let r = watch_word w (Suc i) in
+        if (truth_at values blocker == Holds) || (r == ignore) then
+          sweep fuel ignore d saved Longs k (i + 2) (j + 2) e values levels reasons positions trail
+            assigned propagated a (keep w j blocker r) replayed ticks
+        else
+          (let first = Arena.literal a r 0 in
+           let second = Arena.literal a r 1 in
+           let other = (if first == k then second else first) in
+           let state = truth_at values other in
+           if state == Holds then
+             sweep fuel ignore d saved Longs k (i + 2) (j + 2) e values levels reasons positions
+               trail assigned propagated a (keep w j other r) replayed (Suc ticks)
+           else
+             (let q = replacement values a r in
+              if q == 0 then
+                (if state == Unassigned then
+                   (let u = variable other in
+                    let c = complement other in
+                    sweep fuel ignore d saved Longs k (i + 2) (j + 2) e
+                      (Array.set (Array.set values other Holds) c Fails) (Array.set levels u d)
+                      (Array.set reasons u r) (Array.set positions u assigned)
+                      (Array.set trail assigned other) (Suc assigned) propagated a
+                      (keep w j other r) replayed (Suc ticks))
+                 else
+                   (let v = Watch.longs k in
+                    let o = Pool.start_of w v in
+                    let kept = shift (e - (i + 2)) (keep w j other r) (i + 2) (j + 2) in
+                    (values, levels, reasons, positions, trail, assigned, propagated, a,
+                     Pool.truncate_to kept v (j + 2 + (e - (i + 2)) - o), replayed, Suc ticks,
+                     r)))
+              else
+                (let found = Arena.literal a r q in
+                 let placed = Arena.set_position a r q in
+                 if truth_at values found == Holds then
+                   sweep fuel ignore d saved Longs k (i + 2) (j + 2) e values levels reasons
+                     positions trail assigned propagated placed (keep w j found r) replayed
+                     (Suc ticks)
+                 else
+                   (let moved =
+                      Arena.set_literal
+                        (Arena.set_literal (Arena.set_literal placed r 0 other) r 1 found) r q k in
+                    sweep fuel ignore d saved Longs k (i + 2) j e values levels reasons positions
+                      trail assigned propagated moved (Watch.add w (Watch.longs found) other r)
+                      replayed (Suc ticks)))))))
+
+/// Propagate the unpropagated trail literals, replaying the saved trail,
+/// and treating the clause at `ignore` as absent. The result is the engine
+/// and the conflicting clause, `0` when there is none.
+def propagate : solver τ γ → ℕ → solver τ γ × ℕ where
+  propagate s ignore =
+    (let d = level s in
+     let p = propagated s in
+     let c = counts s in
+     let st = saved s in
+     let fuel = Suc (variables s) ⋅ (4 + Pool.live (watches s)) in
+     let (vs, ls, rs, ps, ts, n, p', a, w, x, t, conflict) =
+       sweep fuel ignore d st Take 0 0 0 0 (values s) (levels s) (reasons s) (positions s)
+         (trail s) (assigned s) p (arena s) (watches s) (Saved.replayed st) (ticks c) in
+     let s1 = with_propagation vs ls rs ps ts n p' a w (Saved.with_replayed x st) s in
+     (with_counts (with_ticks t (with_propagations (propagations c + (p' - p)) c)) s1, conflict))

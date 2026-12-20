@@ -1,0 +1,504 @@
+/// Conflicts and the prefixes of the trail that have already propagated.
+///
+/// Each live clause watches its first two literals. Once both have become
+/// false and their watches have been processed, another literal of the
+/// clause must hold. During propagation the witness may be later on the
+/// trail than the two false watches. At a decision boundary the witness
+/// must already precede the boundary, so backtracking cannot erase it
+/// without also removing at least one of the two false literals.
+theory Logic.Propositional.SAT.CDCL.Propagate.Saturation where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+import Data.Array.Basic as Array
+open import Data.Boolean.Basic
+open import Data.List.Basic
+import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic
+import Logic.Propositional.SAT.CDCL.Arena.Basic as Arena
+open import Logic.Propositional.SAT.CDCL.Arena.Fitting
+import Logic.Propositional.SAT.CDCL.Arena.Layout as Layout
+open import Logic.Propositional.SAT.CDCL.Literal
+import Logic.Propositional.SAT.CDCL.Mode as Mode
+open import Logic.Propositional.SAT.CDCL.Propagate.Basic
+open import Logic.Propositional.SAT.CDCL.Propagate.Blockers
+open import Logic.Propositional.SAT.CDCL.Propagate.Moving
+open import Logic.Propositional.SAT.CDCL.Propagate.Watching
+open import Logic.Propositional.SAT.CDCL.State.Basic
+open import Logic.Propositional.SAT.CDCL.State.Levels
+open import Logic.Propositional.SAT.CDCL.State.Trail
+open import Logic.Propositional.SAT.CDCL.State.Views
+open import Logic.Propositional.SAT.CDCL.Watch.Coverage
+open import Order.Linear
+
+section Trail prefixes
+
+/// The first `p` trail entries make literal `l` false.
+def false_before : solver τ γ → ℕ → ℕ → prop where
+  false_before s p l = ∃i < p. trail_at s i = complement l
+
+/// If the first `p` trail entries falsify both watches of a live clause,
+/// one of its literals occurs among the first `q` entries.
+def supported : solver τ γ → ℕ → ℕ → prop where
+  supported s p q =
+    ∀r. r ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) r) ⇒
+      (∀l ← take 2 (Arena.literals (arena s) r). false_before s p l) ⇒
+      ∃i < q. trail_at s i ∈ Arena.literals (arena s) r
+
+/// A false literal has its complement on a consistent trail.
+lemma fails_before_end:
+  assumes consistent: trail_consistent s
+      and failed: value s l = Fails
+    shows false_before s (assigned s) l
+proof -
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have code: l < variables s + variables s
+    using failed value_code[OF agree, of l]
+    by simp
+  have held: value s (complement l) = Holds
+    using failed value_complement[OF agree code]
+    by simp
+  show ?thesis
+    using holds_on_trail[OF consistent held]
+    by (auto simp: false_before.def)
+qed
+
+/// A literal falsified by an entry on a consistent trail is false in
+/// the corresponding assignment array.
+lemma false_before_value:
+  assumes consistent: trail_consistent s
+      and failed: false_before s (assigned s) l
+    shows value s l = Fails
+proof -
+  obtain i where position: i < assigned s
+             and seen: trail_at s i = complement l
+    using failed
+    by (auto simp: false_before.def)
+  have agree: values_agree s
+    using consistent
+    by (simp add: trail_consistent.def)
+  have code: trail_at s i < variables s + variables s
+   and held: value s (trail_at s i) = Holds
+    using trail_at_holds[OF consistent position]
+    by auto
+  show ?thesis
+    using value_complement[OF agree code] seen held
+    by simp
+qed
+
+/// A literal with an unassigned variable cannot have been falsified by
+/// an earlier entry on a consistent trail.
+lemma unassigned_not_false_before:
+  assumes consistent: trail_consistent s
+      and bound: p ≤ assigned s
+      and unset: value s l = Unassigned
+    shows ¬false_before s p l
+proof
+  assume false_before s p l
+  then obtain i where earlier: i < p
+                  and same: trail_at s i = complement l
+    by (auto simp: false_before.def)
+  have position: i < assigned s
+    using earlier bound
+    by omega
+  show ⊥
+    using trail_variable_unassigned[OF consistent position unset] same complement_code[of l]
+    by simp
+qed
+
+/// There is nothing to check before the first propagation. Each live
+/// clause has at least two watched literals.
+lemma supported_zero:
+  assumes fit: clauses_fit (arena s) n
+    shows supported s 0 q
+proof -
+  have first: Arena.literal (arena s) r 0 ∈ take 2 (Arena.literals (arena s) r)
+      if listed: r ∈ Layout.references (arena s)
+     and live: ¬lift (Arena.garbage (arena s) r) for r
+  proof -
+    have long: 2 ≤ Arena.size (arena s) r
+      using clauses_fit_clause[OF fit listed live]
+      by simp
+    show ?thesis
+      by (simp add: first_two_literals[OF long])
+  qed
+  show ?thesis
+    using first
+    by (auto simp: supported.def all_member false_before.def)
+qed
+
+section Advancing propagation
+
+/// If an additional trail entry makes every literal in a list false,
+/// either they were already false or the new entry falsified one of them.
+lemma false_before_step:
+  assumes after: ∀l ← ls. false_before s (Suc p) l
+    shows (∀l ← ls. false_before s p l) ∨ ∃l ← ls. trail_at s p = complement l
+using after
+proof (induct ls)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest)
+  obtain i where position: i < Suc p
+             and seen: trail_at s i = complement l
+    using Cons.prems
+    by (auto simp: false_before.def)
+  show ?case
+  proof (cases (i = p))
+    case True
+    then show ?thesis
+      using seen
+      by auto
+  next
+    case False
+    have earlier: i < p
+      using position False
+      by omega
+    have old: false_before s p l
+      using earlier seen
+      by (auto simp: false_before.def)
+    show ?thesis
+      using Cons.prems Cons.IH old
+      by auto
+  qed
+qed
+
+/// After scanning the watches of the next false literal, each live
+/// clause that still watches it has a true literal. This suffices to
+/// advance the propagated prefix by one.
+lemma supported_step:
+  assumes before: supported s p q
+      and scanned: ∀r. r ∈ Layout.references (arena s) ⇒ ¬lift (Arena.garbage (arena s) r) ⇒
+        (∃l ← take 2 (Arena.literals (arena s) r). trail_at s p = complement l) ⇒
+        ∃i < q. trail_at s i ∈ Arena.literals (arena s) r
+    shows supported s (Suc p) q
+proof -
+  have witness: ∃i < q. trail_at s i ∈ Arena.literals (arena s) r
+      if listed: r ∈ Layout.references (arena s)
+     and live: ¬lift (Arena.garbage (arena s) r)
+     and both: ∀l ← take 2 (Arena.literals (arena s) r). false_before s (Suc p) l for r
+    using before scanned listed live false_before_step[OF both]
+    by (auto simp: supported.def)
+  show ?thesis
+    using witness
+    by (simp add: supported.def)
+qed
+
+/// A complete scan of the newly false literal advances the supported
+/// prefix. Every remaining watch has a true blocker on the trail.
+theorem supported_scanned:
+  assumes before: supported s p (assigned s)
+      and consistent: trail_consistent s
+      and complete: watches_complete (arena s) (watches s)
+      and fit: clauses_fit (arena s) n
+      and scanned: scanned_literal (values s) (watches s) (complement (trail_at s p))
+    shows supported s (Suc p) (assigned s)
+by (rule supported_step[OF before scanned_discharge[OF consistent complete fit scanned]])
+
+/// Extending the trail preserves support for any two earlier prefixes.
+lemma supported_extend:
+  assumes before: supported s p q
+      and prefix: ∀i < q. trail_at u i = trail_at s i
+      and same: arena u = arena s
+      and processed: p ≤ q
+      and larger: q ≤ n
+    shows supported u p n
+proof -
+  have previous: false_before s p l if holds: false_before u p l for l
+  proof -
+    obtain i where early: i < p
+               and seen: trail_at u i = complement l
+      using holds
+      by (auto simp: false_before.def)
+    have i < q
+      using processed early
+      by omega
+    then show ?thesis
+      using seen prefix early
+      by (auto simp: false_before.def)
+  qed
+  have witness: ∃i < n. trail_at u i ∈ Arena.literals (arena s) r
+      if listed: r ∈ Layout.references (arena s)
+     and live: ¬lift (Arena.garbage (arena s) r)
+     and both: ∀l ← take 2 (Arena.literals (arena s) r). false_before u p l for r
+  proof -
+    have old: ∀l ← take 2 (Arena.literals (arena s) r). false_before s p l
+      using previous both
+      by (auto simp: all_member)
+    obtain i where earlier: i < q
+               and entry: trail_at s i ∈ Arena.literals (arena s) r
+      using before listed live old
+      by (auto simp: supported.def)
+    have i < n
+      using earlier larger
+      by omega
+    then show ?thesis
+      using earlier entry prefix
+      by auto
+  qed
+  show ?thesis
+    using witness same
+    by (simp add: supported.def)
+qed
+
+/// Moving a watch to an unassigned literal preserves support for every
+/// prefix already propagated. The replacement cannot be false in such
+/// a prefix and the other clauses keep the same literals.
+lemma supported_move:
+  assumes before: supported s p q
+      and consistent: trail_consistent s
+      and processed: p ≤ assigned s
+      and others: keeps_others (arena s) (arena u) r
+      and same: trail u = trail s
+      and watch: l ∈ take 2 (Arena.literals (arena u) r)
+      and unset: value s l = Unassigned
+    shows supported u p q
+proof -
+  have unchanged: trail_at u i = trail_at s i for i
+    using same
+    by (simp add: trail_at.def)
+  have witness: ∃i < q. trail_at u i ∈ Arena.literals (arena u) c
+      if listed: c ∈ Layout.references (arena u)
+     and live: ¬lift (Arena.garbage (arena u) c)
+     and both: ∀m ← take 2 (Arena.literals (arena u) c). false_before u p m for c
+  proof -
+    have references: Layout.references (arena u) = Layout.references (arena s)
+      using others
+      by (simp add: keeps_others.def)
+    have old: c ∈ Layout.references (arena s)
+      using listed
+      by (simp only: references)
+    have processed_both: ∀m ← take 2 (Arena.literals (arena u) c). false_before s p m
+      using both
+      by (simp add: false_before.def unchanged)
+    have apart: c ≠ r
+      using processed_both watch unassigned_not_false_before[OF consistent processed unset]
+      by (auto simp: all_member)
+    have active: ¬lift (Arena.garbage (arena s) c)
+        and equal: Arena.literals (arena u) c = Arena.literals (arena s) c
+      using keeps_others_clause[OF others old] live apart
+      by simp
+    show ?thesis
+      using before old active equal processed_both
+      by (auto simp: supported.def unchanged)
+  qed
+  show ?thesis
+    using witness
+    by (simp add: supported.def)
+qed
+
+section Backtracking
+
+/// At every saved level boundary the trail already contains a witness
+/// for each live clause whose two watches are false in that prefix.
+def supported_levels : solver τ γ → prop where
+  supported_levels s =
+    ∀k < level s. supported s (level_start s (Suc k)) (level_start s (Suc k))
+
+/// Support depends only on the physical trail and the clause arena.
+lemma supported_same:
+  assumes before: supported s p q
+      and entries: trail u = trail s
+      and same: arena u = arena s
+    shows supported u p q
+using before entries same
+by (simp add: supported.def false_before.def trail_at.def)
+
+/// Opening a decision level records a boundary at the end of the
+/// fully propagated trail.
+lemma supported_levels_open:
+  assumes ordered: levels_ordered s
+      and room: Suc (level s) < Array.length (control s)
+      and previous: supported_levels s
+      and complete: supported s (assigned s) (assigned s)
+    shows supported_levels (open_level s)
+proof -
+  let ?u = open_level s
+  have entries: trail ?u = trail s
+      and same: arena ?u = arena s
+      and raised: level ?u = Suc (level s)
+    by (simp add: open_level.def)
+  have recorded: level_start ?u (Suc (level s)) = assigned s
+      and old: ∀k ≤ level s. level_start ?u k = level_start s k
+    using levels_ordered_open_level[OF ordered room]
+    by simp
+  have each: supported ?u (level_start ?u (Suc k)) (level_start ?u (Suc k))
+      if below: k < level ?u for k
+  proof (cases (k = level s))
+    case True
+    then show ?thesis
+      using supported_same[OF complete entries same] recorded
+      by simp
+  next
+    case False
+    have earlier: k < level s
+        and inside: Suc k ≤ level s
+      using below raised False
+      by omega
+    have support: supported s (level_start s (Suc k)) (level_start s (Suc k))
+      using previous earlier
+      by (simp add: supported_levels.def)
+    show ?thesis
+      using supported_same[OF support entries same] old inside
+      by simp
+  qed
+  show ?thesis
+    using each
+    by (simp add: supported_levels.def)
+qed
+
+/// Backtracking cuts the trail at a recorded boundary, preserving
+/// every earlier boundary and the witnesses in the retained trail.
+lemma supported_levels_backtrack:
+  assumes previous: supported_levels s
+      and above: k < level s
+    shows supported_levels (backtrack s k) ∧
+      supported (backtrack s k) (assigned (backtrack s k)) (assigned (backtrack s k))
+proof -
+  let ?u = backtrack s k
+  have same: arena ?u = arena s
+    by (cases (Mode.stable (mode s))) (auto simp: backtrack.def)
+  have retained: trail ?u = trail s
+      and size: assigned ?u = level_start s (Suc k)
+      and stack: control ?u = control s
+      and cut: level ?u = k
+    using backtrack_fields[OF above] backtrack_levels[OF above]
+    by simp
+  have each: supported ?u (level_start s (Suc j)) (level_start s (Suc j))
+      if below: j < level s for j
+  proof -
+    have before: supported s (level_start s (Suc j)) (level_start s (Suc j))
+      using previous below
+      by (simp add: supported_levels.def)
+    show ?thesis
+      by (rule supported_same[OF before retained same])
+  qed
+  have earlier: supported ?u (level_start ?u (Suc j)) (level_start ?u (Suc j))
+      if below: j < level ?u for j
+  proof -
+    have j < level s
+      using below cut above
+      by omega
+    then show ?thesis
+      using each stack
+      by (simp add: level_start.def)
+  qed
+  show ?thesis
+    using earlier each[OF above] size
+    by (simp add: supported_levels.def)
+qed
+
+/// Appending a new assignment cannot alter an earlier position, even
+/// when chronological backtracking gives it a lower logical level.
+lemma trail_at_assign_earlier:
+  assumes earlier: i < assigned s
+    shows trail_at (assign_at s l r d) i = trail_at s i
+proof -
+  have assigned s ≠ i
+    using earlier
+    by omega
+  then show ?thesis
+    by (simp add: trail_at.def assign_at.def)
+qed
+
+/// Appending a literal at any level preserves the support recorded by
+/// the earlier boundaries.
+lemma supported_levels_assign:
+  assumes ordered: levels_ordered s
+      and previous: supported_levels s
+    shows supported_levels (assign_at s l r d)
+proof -
+  let ?u = assign_at s l r d
+  have same: arena ?u = arena s
+      and stack: control ?u = control s
+      and current: level ?u = level s
+    by (simp add: assign_at.def)
+  have each: supported ?u (level_start ?u (Suc k)) (level_start ?u (Suc k))
+      if below: k < level ?u for k
+  proof -
+    let ?p = level_start s (Suc k)
+    have older: k < level s
+        and inside: Suc k ≤ level s
+      using below current
+      by omega
+    have before: supported s ?p ?p
+      using previous older
+      by (simp add: supported_levels.def)
+    have boundary: ?p ≤ assigned s
+      by (rule level_start_assigned[OF ordered inside])
+    have kept: trail_at ?u i = trail_at s i if early: i < ?p for i
+    proof -
+      have i < assigned s
+        using early boundary
+        by omega
+      then show ?thesis
+        by (rule trail_at_assign_earlier)
+    qed
+    have prefix: ∀i < ?p. trail_at ?u i = trail_at s i
+      using kept
+      by auto
+    have support: supported ?u ?p ?p
+      by (rule supported_extend[OF before prefix same]) simp
+    show ?thesis
+      using stack support
+      by (simp add: level_start.def)
+  qed
+  show ?thesis
+    using each
+    by (simp add: supported_levels.def)
+qed
+
+/// Reassigning the out-of-order literals retains every recorded boundary.
+lemma supported_levels_reassign:
+  assumes ordered: levels_ordered s
+      and previous: supported_levels s
+    shows supported_levels (reassign ls s)
+using ordered previous
+proof (induct ls arbitrary: s)
+  case Nil
+  then show ?case
+    by simp
+next
+  case (Cons l rest t)
+  let ?r = reason_of t (variable l)
+  let ?d = level_of t (variable l)
+  have valid: levels_ordered (assign_at t l ?r ?d)
+    by (rule levels_ordered_assign_at[OF Cons.prems(1)])
+  have support: supported_levels (assign_at t l ?r ?d)
+    by (rule supported_levels_assign[OF Cons.prems])
+  show ?case
+    using Cons.IH[OF valid support]
+    by simp
+qed
+
+/// Chronological backtracking preserves all remaining decision boundaries.
+theorem supported_levels_backtrack_keeping:
+  assumes ordered: levels_ordered s
+      and previous: supported_levels s
+    shows supported_levels (backtrack_keeping s k)
+proof (cases (level s ≤ k))
+  case True
+  then show ?thesis
+    using previous
+    by (simp add: backtrack_keeping.def backtrack.def)
+next
+  case False
+  have above: k < level s
+    using False
+    by omega
+  have cut: supported_levels (backtrack s k)
+    using supported_levels_backtrack[OF previous above]
+    by simp
+  have valid: levels_ordered (backtrack s k)
+    by (rule levels_ordered_backtrack[OF ordered])
+  show ?thesis
+    using supported_levels_reassign[OF valid cut] False
+    by (simp add: backtrack_keeping.def)
+qed
